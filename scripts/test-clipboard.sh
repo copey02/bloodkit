@@ -2,9 +2,11 @@
 # Exercise the actual clipboard hosts and editor commands with only in-memory pasteboards.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dir="$(mktemp -d /tmp/bk_clipboard.XXXXXX)"
-trap 'rm -rf "$dir" "$dir.cache"' EXIT
-export BLOOD_CACHE_DIR="$dir.cache" # Blood rejects a cache inside the workspace
+tmp="$(mktemp -d /tmp/bk_clipboard.XXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+export BLOOD_CACHE_DIR="$tmp/blood-cache" # Blood rejects a cache inside the workspace
+dir="$tmp/ws"
+mkdir "$dir"
 cp -R bloodkit "$dir/"
 sed 's/members: .*/members: ["bloodkit"]/' workspace.blood > "$dir/workspace.blood"
 cd "$dir"

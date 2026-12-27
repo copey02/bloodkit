@@ -25,7 +25,7 @@ if [[ -n "$UDID" && ( "$MAC" == 1 || -n "$BUILD" ) ]] || [[ -z "$UDID" && "$MAC"
 fi
 
 ID=dev.bloodkit.test.widthparity
-WS="$(mktemp -d /tmp/bk_width_parity.XXXXXX)"
+TMP_DIR="$(mktemp -d /tmp/bk_width_parity.XXXXXX)"
 INSTALLED=0
 cleanup() {
     local failed=0
@@ -33,11 +33,12 @@ cleanup() {
         xcrun simctl terminate "$UDID" "$ID" >/dev/null 2>&1 || true
         xcrun simctl uninstall "$UDID" "$ID" >/dev/null || failed=1
     fi
-    rm -rf "$WS" "$WS.cache"
+    rm -rf "$TMP_DIR"
     if [[ $failed == 1 ]]; then echo "Could not uninstall $ID" >&2; exit 1; fi
 }
 trap cleanup EXIT
-export BLOOD_CACHE_DIR="$WS.cache" # Blood rejects a cache inside the workspace
+export BLOOD_CACHE_DIR="$TMP_DIR/blood-cache" # Blood rejects a cache inside the workspace
+WS="$TMP_DIR/ws"
 
 KIT="$ROOT/scripts/width-parity"
 BK="$WS/bloodkit"
