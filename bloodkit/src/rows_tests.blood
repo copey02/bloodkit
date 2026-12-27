@@ -8,9 +8,9 @@ priv fn test_line_text(n: u64) -> str {
     text
 }
 
-/// Draws a list until it is at rest, with its goals taken as the app's loop takes them. Returns the first section's rows built.
+/// Draws a list until it is at rest, with its goals taken as the app's loop takes them. Returns the most rows built in any pass.
 priv fn test_draw_lines(mut rt: UiWindowRuntime, mut app_st: AppController, count: u64, wraps: bool) -> u64 needs { BkHost } {
-    let built: u64 = 0u64
+    let most: u64 = 0u64
     let moving = true
     let frames: u64 = 0u64
     while moving && frames < 8u64 {
@@ -21,7 +21,7 @@ priv fn test_draw_lines(mut rt: UiWindowRuntime, mut app_st: AppController, coun
         inp.scroll_metrics = rt_build_scroll_metrics(rt, app_st.win.handle, app_st.win.height_pt)
         let plan = UiPlan.new()
         for pass in 0..4u64 {
-            built = 0u64
+            let built = 0u64
             rt_aim_inputs(rt, mut inp, app_st.win.handle, app_st.win.height_pt)
             let id = inp.goal_id.clone()
             let app = App.new<TestDeclMsg>(inp.clone())
@@ -34,13 +34,15 @@ priv fn test_draw_lines(mut rt: UiWindowRuntime, mut app_st: AppController, coun
                     r.on_tap(.Picked("l"))
                 }
             }
+            // A scan in the first pass would be hidden by the redraw at the target.
+            if built > most { most = built }
             plan = app.plan.clone()
             if !rt_find_goal_row(mut rt, plan, false, id) { break }
         }
         moving = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, plan, false) || rt.needs_settle
         frames = frames + 1u64
     }
-    built
+    most
 }
 
 /// Where a row can be clicked in the window; none if it isn't on screen.
@@ -198,6 +200,40 @@ test "the line at the top stays there when the window gets narrower, and when li
         let _ = test_draw_lines(mut rt, mut app_st, 30u64, true)
         assert(test_row_span(rt, 29u64).1 <= 700.0 && test_row_span(rt, 29u64).1 > 0.0)
         window_destroy(app_st.win)
+    }
+}
+
+test "scroll_to_row builds only a viewport of a 100000-row virtual list on every pass" {
+    provide { BkHost } {
+        let app_st = AppController.create(WindowConfig.headless("Jump", 900.0, 700.0))
+        let rt = UiWindowRuntime.new("Jump", "dev.bloodkit.jump")
+        let _ = test_draw_lines(mut rt, mut app_st, 100000u64, false)
+        let fx = Effects.new<TestDeclMsg>()
+        fx.scroll_to_row("lines", 99999u64, .Center, false)
+        test_run_effects(mut rt, app_st.win, move fx)
+        let most = test_draw_lines(mut rt, mut app_st, 100000u64, false)
+        assert(most > 0u64 && most < 40u64)
+        assert(rt.goals.len() == 0u64)
+        assert(test_row_on_screen(app_st.ctx, "lines::l_99999") is .Some(_))
+        window_destroy(app_st.win)
+    }
+}
+
+test "scroll_to_id searches every virtual list row for a hit or a miss" {
+    for target in ["row_49", "missing"] {
+        let inp = UiFrameInputs.empty()
+        inp.goal_list = "rows"
+        inp.goal_id = target.clone()
+        let app = App.new<TestDeclMsg>(move inp)
+        let built = 0u64
+        app.page("p", "Rows") { p =>
+            p.virtual_list("rows", 50u64) { r =>
+                built = built + 1u64
+                r.id("row_${r.index}")
+            }
+        }
+        assert(built == 50u64)
+        assert(app.plan.destinations[0].root_page.collections[0].goal_row == (if target == "missing" { -1i64 } else { 49i64 }))
     }
 }
 
