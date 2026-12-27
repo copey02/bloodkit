@@ -275,7 +275,10 @@ done
 
 # Full LTO leaves Blood's code generation to the linker. Keep its object file, or the dSYM has no lines of Blood.
 LTO_OBJ=()
-if [[ "$ARCHIVE" -eq 1 && "$SMALL" -eq 1 ]]; then LTO_OBJ=(-Xlinker -object_path_lto -Xlinker "$OUT_DIR/lto.o"); fi
+# The linker generates it for a plain arm64, and stops at the AES and SHA instructions in Blood's TLS. Every iPhone and iPad
+# that runs iOS 17.4 has them.
+if [[ "$SMALL" -eq 1 ]]; then LTO_OBJ=(-Xlinker -mllvm -Xlinker -mattr=+crypto); fi
+if [[ "$ARCHIVE" -eq 1 && "$SMALL" -eq 1 ]]; then LTO_OBJ+=(-Xlinker -object_path_lto -Xlinker "$OUT_DIR/lto.o"); fi
 
 echo "[4/6] Linking ${APP_NAME}.app ($TARGET)..."
 xcrun -sdk "$SDK" clang \
