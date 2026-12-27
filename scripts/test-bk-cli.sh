@@ -329,16 +329,55 @@ test_arguments() {
     expect "dev ios background audio" 0 "dev.sh [ios] [--background-audio]" bk dev ios --background-audio
     expect "run ios background audio" 0 "[--run] [--background-audio]" bk run ios --background-audio
     # Exercise the dev loop twice with the argument-printing builder and no simulator.
-    /usr/bin/python3 -B - ios --background-audio <<'PY'
-import sys
+    TMP="$TMP" /usr/bin/python3 -B - ios --background-audio <<'PY'
+import os, shutil, sys, tempfile
 from unittest.mock import patch
 sys.path.insert(0, "scripts")
 import dev_loop
+
+def contents(top):
+    return sorted((at, dirs, [(f, dev_loop.read(os.path.join(at, f))) for f in files]) for at, dirs, files in os.walk(top))
 
 def rebuild(loop):
     for _ in range(2):
         assert loop.make(loop.look())
         assert "[--background-audio]" in dev_loop.read(loop.dir + "/build.log")
+    # A folder of the loop that becomes a link between two saves leads nowhere: nothing outside is read, written or deleted.
+    outside = tempfile.mkdtemp(dir=os.environ["TMP"])
+    for path in ("mine", "ready", "error.txt", "state.json", "copy/mine", "copy/args_app/src/mine.blood", "state/ready"):
+        os.makedirs(os.path.dirname(os.path.join(outside, path)), exist_ok=True)
+        dev_loop.write(os.path.join(outside, path), "mine")
+    before = contents(outside)
+    build = os.path.join(dev_loop.ROOT, "build")
+    for folder in (loop.copy, loop.state, loop.dir, os.path.dirname(loop.dir), build):
+        os.rename(folder, folder + ".aside")
+        os.symlink(outside, folder)
+        assert loop.make(loop.look()) is False
+        try:
+            loop.workspace.update_copy(loop.look(), loop.copy, {})
+            assert folder == loop.state
+        except dev_loop.Stop as stop:
+            assert folder + " is a link" in str(stop), stop
+        assert contents(outside) == before, folder
+        os.remove(folder)
+        os.rename(folder + ".aside", folder)
+        assert loop.make(loop.look())
+    # It becomes one during the build
+    real = loop.run_build
+    def swap():
+        result = real()
+        os.rename(loop.state, loop.state + ".aside")
+        os.symlink(outside, loop.state)
+        return result
+    with patch.object(loop, "run_build", swap):
+        assert loop.make(loop.look()) is False
+    assert contents(outside) == before
+    os.remove(loop.state)
+    os.rename(loop.state + ".aside", loop.state)
+    # A copy that was thrown away is made again, whatever was copied before
+    shutil.rmtree(loop.copy)
+    assert loop.make(loop.look())
+    assert os.path.isfile(os.path.join(loop.copy, "args_app", "src", "state.blood"))
     return 0
 
 with patch.object(dev_loop, "SimulatorApp") as device, patch.object(dev_loop.Loop, "wait_for_frame", return_value=True), \
@@ -348,6 +387,7 @@ with patch.object(dev_loop, "SimulatorApp") as device, patch.object(dev_loop.Loo
     sys.exit(dev_loop.main())
 PY
     echo "ok    dev loop forwards background audio on first build and rebuild"
+    echo "ok    dev loop leaves what is outside alone when its folders become links between saves"
     expect "shaders" 0 "compile-metallib.sh [--bloodkit-dir] [$app/vendor/bloodkit]" bk shaders
     expect "app: run mac" 0 "[--app] [$app/args_app] [--name] [Args App] [--bundle-id] [com.example.args] [--run] [--accent] [8B3DFF]" \
         bk run mac --accent 8B3DFF
@@ -461,6 +501,14 @@ test_settings() {
     done
     refused "name like an option" '{ "app": "set_app", "name": "--upload", "bundle_id": "com.example.set" }' 'must not start with a dash'
     refused "framework like an option" "{ $base, \"ios\": { \"frameworks\": [\"--upload\"] } }" 'must not start with a dash'
+    # A build writes its entry point into the app's src
+    mkdir -p "$TMP/set/elsewhere/src" linked
+    cp set_app/package.blood "$TMP/set/elsewhere/"
+    cp set_app/package.blood linked/
+    ln -s "$TMP/set/elsewhere/src" linked/src
+    ln -s "$TMP/set/elsewhere" link
+    for c in linked link; do refused "app that leads out, $c" "{ \"app\": \"$c\", \"name\": \"Set App\", \"bundle_id\": \"com.example.set\" }" "but a link leads from $c"; done
+    rm -r linked link
     config "{ $base, \"app\": \"nope\" }"
     expect "bk.json refused by the dev loop" 1 '[dev] error: bk.json: "app" is there twice' ./bin/bk dev mac --once
 

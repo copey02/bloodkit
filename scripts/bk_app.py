@@ -70,6 +70,12 @@ def private_folder(root, *parts):
     return at
 
 
+def leads_out(root, path):
+    """Whether a path in the workspace ends up outside of it, through a link."""
+    real = os.path.realpath(root)
+    return not (os.path.realpath(os.path.join(root, path)) + os.sep).startswith(real + os.sep)
+
+
 def ignore_in_git(folder):
     """In place of whatever has that name, and never through a link."""
     path = os.path.join(folder, ".gitignore")
@@ -169,6 +175,10 @@ def read_bk_json(root, platform):
             there = os.path.join(root, path, "package.blood" if key == "app" else "")
             if not os.path.exists(there.rstrip("/")):
                 raise Stop('bk.json: "%s" names %s, but there is no %s' % (key, path, "package.blood in it" if key == "app" else "such file"))
+    for folder in (settings["app"], os.path.join(settings["app"], "src")):  # a build writes its entry point in there
+        if leads_out(root, folder):
+            raise Stop('bk.json: "app" must be a folder in the workspace, but a link leads from %s to %s'
+                       % (folder, os.path.realpath(os.path.join(root, folder))))
     return settings
 
 
@@ -366,6 +376,7 @@ class Workspace:
     def update_copy(self, seen, copy, done):
         """Makes the copy the same as `seen`. `done` remembers what was copied. What isn't in it, at the start or after an
         interrupted copy, is compared with the file that is there. It has no links: one could lead out of the copy."""
+        private_folder(self.root, *os.path.relpath(copy, self.root).split(os.sep))  # it may have become a link since the last time
         now = time.time_ns()
         real = os.path.realpath(copy)
         for at, dirs, files in os.walk(copy):
@@ -380,9 +391,9 @@ class Workspace:
                     done.pop(rel, None)
                     os.remove(os.path.join(at, f))
         for rel, (src, stamp) in seen.items():
-            if os.path.isabs(rel) or done.get(rel) == stamp:
-                continue
             dst = os.path.join(copy, rel)
+            if os.path.isabs(rel) or (done.get(rel) == stamp and os.path.lexists(dst)):
+                continue
             if not inside(rel) or not (os.path.realpath(os.path.dirname(dst)) + os.sep).startswith(real + os.sep):
                 raise Stop("%s would be written outside of the copy" % rel)
             there = os.path.isfile(dst)

@@ -231,13 +231,10 @@ class Loop:
         self.app_dir = choose_app(opts, self.workspace.members)
         if not os.path.exists(os.path.join(self.workspace.kit_source, "dev", "dev_hooks.blood.in")):
             raise Stop("this workspace's BloodKit has no dev code (bloodkit/dev). Update it.")
-        self.dir = private_folder(ROOT, "build", ".dev", "%s-%s" % (opts.platform, self.workspace.members[self.app_dir]))
-        self.copy = private_folder(self.dir, "copy")
-        self.state = private_folder(self.dir, "state")
-        for folder in (self.dir, self.state):  # what is written there must stay there
-            for f in os.listdir(folder):
-                if os.path.islink(os.path.join(folder, f)):
-                    os.remove(os.path.join(folder, f))
+        self.dir = os.path.join(ROOT, "build", ".dev", "%s-%s" % (opts.platform, self.workspace.members[self.app_dir]))
+        self.copy = os.path.join(self.dir, "copy")
+        self.state = os.path.join(self.dir, "state")
+        self.keep_inside()
         self.log_path = os.path.join(self.dir, "app.log")
         self.build_pid = os.path.join(self.dir, "build.pid")
         self.build = None       # the running build
@@ -251,6 +248,23 @@ class Loop:
         if opts.reset_state:
             remove(self.file("state.json"))
         self.device = MacApp(opts) if opts.platform == "mac" else SimulatorApp(opts)
+
+    def keep_inside(self):
+        """What the loop writes stays in its own folders. Looked at around each build: they can become links at any time."""
+        for name in ("copy", "state"):
+            private_folder(ROOT, "build", ".dev", os.path.basename(self.dir), name)
+        for folder in (self.dir, self.state):
+            for f in os.listdir(folder):
+                if os.path.islink(os.path.join(folder, f)):
+                    os.remove(os.path.join(folder, f))
+
+    def is_inside(self):
+        try:
+            self.keep_inside()
+            return True
+        except (Stop, OSError) as e:
+            say("error: %s" % e)  # nothing can be written for the app to show
+            return False
 
     def file(self, name):
         return os.path.join(self.state, name)
@@ -307,6 +321,8 @@ class Loop:
     def make(self, seen):
         """Builds what was seen and starts it. False if that failed, None if the sources changed on the way."""
         started = time.monotonic()
+        if not self.is_inside():
+            return False
         try:
             changed = self.workspace.refresh()
             if self.app_dir not in self.workspace.members:
@@ -326,6 +342,8 @@ class Loop:
             self.show_error("error: %s" % e)
             return False
         ok, out = self.run_build()
+        if not self.is_inside():
+            return False
         if stamps(self.look()) != stamps(seen):
             return None  # saved again during the build: that one counts
         if not ok:
