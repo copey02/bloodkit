@@ -14,7 +14,7 @@ Liquid Glass — is rendered by BloodKit in Metal so large lists and custom visu
 The goal is a simple way to ship native Apple apps: one codebase for every screen size, no Xcode project to maintain,
 and one CLI (`bin/bk`) to create, run, test, and build.
 
-> BloodKit is currently at [v0.3.1](CHANGELOG.md#031---2026-12-27). Both Blood and BloodKit are early-stage and APIs
+> BloodKit is currently at [v0.4.0](CHANGELOG.md#040---2026-12-27). Both Blood and BloodKit are early-stage and APIs
 > can still change before 1.0.
 
 ## Screenshots
@@ -140,8 +140,8 @@ with BloodKit's required API reasons. See `./bin/bk archive --help` for signing 
 #### Smaller release builds
 
 Add `--small` to `bk build`, `bk run` or `bk archive ios` to optimize Blood code for size (`--opt z --lto full`).
-With Blood 0.0.25 the `rows100k` binary shrinks by about 22% on macOS and 11% on iOS devices. A new starter app
-archived with `bk archive ios` shrinks by about 21%.
+With Blood 0.0.25 the `rows100k` binary shrinks by about 22% on macOS and 11% on iOS devices. In a new starter app
+archived with `bk archive ios`, the stripped executable shrinks by about 21%.
 
 **Measure your app before shipping with `--small`.** `--opt z` disables loop unrolling, so hot numeric loops that index
 small stack arrays, such as 4-element SIMD accumulators, can become much slower. Write those accumulators as scalar
@@ -152,7 +152,7 @@ variables instead. Native Objective-C code stays at `-O2`.
 From the repository root:
 
 ```sh
-./bin/bk check          # Type-check, unit tests, native hosts (all 3 SDKs), and shaders
+./bin/bk check          # Type-check, unit tests, native hosts (all 3 SDKs), shaders, and text-wrapping parity
 ./bin/bk check --all    # Also run AppKit and UIKit integration tests
 ./bin/bk run mac        # Build and launch examples/rows100k on macOS
 ./bin/bk run ios        # Build and launch examples/rows100k on the iOS Simulator
@@ -173,6 +173,7 @@ BloodKit scroll benchmarks and macOS input/render/present measurements.
 
 - **Automated checks:** `./bin/bk check` runs the Blood framework and example test suites, compiles the native host with
   `-Wall -Wextra -Werror` (zero warnings) for macOS, iOS Simulator, and iOS device, and verifies the Metal shaders.
+  In this repository, it also runs the text-wrapping parity test (#30).
   `./bin/bk check --all` adds live AppKit and UIKit suites covering text input, focus, sheets, undo, scrolling, memory,
   storage, media, downloads, and VoiceOver.
 - **Target platforms:** arm64 builds targeting macOS 15+ and iOS 17.4+. Intel Macs are not supported.
