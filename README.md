@@ -140,7 +140,7 @@ with BloodKit's required API reasons. See `./bin/bk archive --help` for signing 
 #### Smaller release builds
 
 Add `--small` to `bk build`, `bk run` or `bk archive ios` to optimize Blood code for size (`--opt z --lto full`).
-With Blood 0.0.24 the `rows100k` binary shrinks by about 20% on macOS and 11% on iOS devices. A new starter app
+With Blood 0.0.25 the `rows100k` binary shrinks by about 22% on macOS and 11% on iOS devices. A new starter app
 archived with `bk archive ios` shrinks by about 21%.
 
 **Measure your app before shipping with `--small`.** `--opt z` disables loop unrolling, so hot numeric loops that index
@@ -164,7 +164,7 @@ Only run one build at a time per workspace.
 ## Footprint & benchmarks
 
 Release `arm64` builds of `examples/rows100k` (including BloodKit and its precompiled Metal shaders) are around
-**2.0 MB** on macOS and **2.6 MB** on iOS.
+**2.1 MB** on macOS and **2.8 MB** on iOS.
 
 See [Benchmarks/](Benchmarks/README.md) and [Benchmarks/RESULTS.md](Benchmarks/RESULTS.md) for reproducible UIKit vs.
 BloodKit scroll benchmarks and macOS input/render/present measurements.
