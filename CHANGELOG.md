@@ -58,6 +58,7 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Fixed
 
+- 2026-12-27: Avoid caching blank glyphs or incomplete shaped lines when rasterization or R8 buffer allocation fails, so subsequent frames retry cleanly.
 - 2026-12-27: `BKIOSViewController` now allows all four orientations on iPad, including upside-down portrait,
   matching the generated `Info.plist`. iPhone orientations are unchanged (#28).
 - 2026-12-27: Reject carriage returns (CR) and line feeds (LF) in inherited app settings so they cannot introduce
