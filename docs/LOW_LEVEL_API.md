@@ -10,6 +10,9 @@ Use this low-level reference only when you need direct control over `RenderConte
 ## 1. Platform Entrypoints & Frame Loops
 
 ### macOS (`AppKit` + Metal)
+
+See [low.blood](https://github.com/copey02/bloodkit/blob/main/scripts/scroll-together/low.blood) for a complete Mac app that handles scroll events and redraws native controls as the page moves.
+
 1. Create a window via `AppController.create(WindowConfig.standard("Title", 1100.0, 700.0))` (or multi-window `AppHost` + `app_host_new_window` + `app_host_open_settings`) and install menus with `menu_bar_begin` .. `menu_bar_install`.
 2. Enable a real `NSSplitViewController` via `SplitChromeState.hosted(app.win, sidebar_w, inspector_w)` (use `0.0` for no inspector).
 3. Run the event loop with **`app_run`** / **`app_run_multi`** and export **`@export("bk_macos_live_tick")`** calling **`app_live_tick`** / **`app_live_tick_multi`** so AppKit redraws in lockstep during live window resize, open menus, and split-view slides:
