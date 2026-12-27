@@ -104,14 +104,6 @@ priv fn rect_isect(a: Rect, b: Rect) -> Rect {
     }
 }
 
-priv fn rect_join(a: Rect, b: Rect) -> Rect {
-    let x0 = fmin_f32(a.x, b.x)
-    let y0 = fmin_f32(a.y, b.y)
-    let x1 = fmax_f32(a.x + a.w, b.x + b.w)
-    let y1 = fmax_f32(a.y + a.h, b.y + b.h)
-    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
-}
-
 @overflow(wrap)
 priv fn fnv1a_u32(s: str) -> u32 {
     let h: u32 = 2166136261u32
@@ -174,7 +166,6 @@ pub struct RenderContext {
     pub draw_backdrop: bool
     pub scroll_pocket: ScrollEdgePocketUniforms
     pub has_scroll_pocket: bool
-    pub liquid_field: LiquidFieldUniforms
     pub needs_blur_pyramid: bool
     pub max_blur_mip: u32
     pub sync_tx: bool
@@ -439,7 +430,6 @@ pub fn RenderContext.new(handle: u64) -> RenderContext {
         draw_backdrop: true,
         scroll_pocket: ScrollEdgePocketUniforms.default(),
         has_scroll_pocket: false,
-        liquid_field: LiquidFieldUniforms.empty(),
         needs_blur_pyramid: false,
         max_blur_mip: 0u32,
         sync_tx: false,
@@ -898,7 +888,6 @@ pub fn ctx_begin_frame(
     ctx.sync_tx = false
     ctx.skip_metal_present = false
     ctx.draw_backdrop = true
-    ctx.liquid_field = LiquidFieldUniforms.empty()
 
     let base_c = ctx.palette.canvas_bg
     let acc_a = if is_light { Color.rgb(0.84, 0.89, 0.97) } else { Color.rgb(0.10, 0.24, 0.42) }
@@ -1151,32 +1140,6 @@ pub fn ctx_add_liquid_glass(mut ctx: RenderContext, layer: u32, r: Rect, radius:
     ctx.ui_layers[clamp_l(layer)].push(inst)
 }
 
-pub fn ctx_add_metaball_glass(mut ctx: RenderContext, layer: u32, bounds: Rect, a: Rect, rad_a: f32, b: Rect, rad_b: f32, smooth_k: f32, tint: Color, strength: f32) {
-    let u = if bounds.w > 1.0 && bounds.h > 1.0 {
-        bounds
-    } else {
-        let j = rect_join(a, b)
-        let pad = smooth_k * 0.85
-        Rect { x: j.x - pad, y: j.y - pad, w: j.w + pad * 2.0, h: j.h + pad * 2.0 }
-    }
-    ctx.needs_blur_pyramid = true
-    ctx.max_blur_mip = 6u32
-    let inst = UIInstance {
-        rect: ctx_to_px(ctx, u),
-        clip_rect: ctx_clip_px(ctx),
-        fill_color: color_to_vec4(tint),
-        fill_color_bottom: no_grad(),
-        border_color: color_to_vec4(ctx.palette.glass_border),
-        params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_METABALL_GLASS, w: 1.0 },
-        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: strength, z: ctx.time, w: ctx.scale },
-        params2: Vec4 { x: (a.x + a.w * 0.5) * ctx.scale, y: (a.y + a.h * 0.5) * ctx.scale, z: a.w * 0.5 * ctx.scale, w: a.h * 0.5 * ctx.scale },
-        params3: Vec4 { x: (b.x + b.w * 0.5) * ctx.scale, y: (b.y + b.h * 0.5) * ctx.scale, z: b.w * 0.5 * ctx.scale, w: b.h * 0.5 * ctx.scale },
-        params4: Vec4 { x: rad_a * ctx.scale, y: rad_b * ctx.scale, z: smooth_k * ctx.scale, w: 0.0 },
-        xform: id_xform(),
-    }
-    ctx.ui_layers[clamp_l(layer)].push(inst)
-}
-
 pub fn ctx_add_mac_spinner(mut ctx: RenderContext, layer: u32, r: Rect, col: Color) {
     if r.w <= 1.0 || r.h <= 1.0 { return }
     let inst = UIInstance {
@@ -1234,51 +1197,6 @@ pub fn ctx_add_apple_material(mut ctx: RenderContext, layer: u32, r: Rect, radiu
         params0: Vec4 { x: radius * ctx.scale, y: 0.0, z: UI_MODE_APPLE_MATERIAL, w: 1.0 },
         params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: 1.0, z: ctx.time, w: ctx.scale },
         params2: Vec4 { x: 1.0, y: variant.to_f32(), z: 1.0, w: 0.0 },
-        params3: Vec4.zero(),
-        params4: Vec4.zero(),
-        xform: id_xform(),
-    }
-    ctx.ui_layers[clamp_l(layer)].push(inst)
-}
-
-pub fn ctx_add_crystal_sphere(mut ctx: RenderContext, layer: u32, r: Rect, morph_3d: f32, tint: Color) {
-    if r.w <= 1.0 || r.h <= 1.0 { return }
-    let r_px = ctx_to_px(ctx, r)
-    let rad_px = fmin_f32(r_px.z, r_px.w) * 0.5
-    if ctx.prefs.reduce_transparency == 0u32 {
-        ctx.needs_blur_pyramid = true
-        if ctx.max_blur_mip < 3u32 { ctx.max_blur_mip = 3u32 }
-    }
-    let inst = UIInstance {
-        rect: r_px,
-        clip_rect: ctx_clip_px(ctx),
-        fill_color: color_to_vec4(tint),
-        fill_color_bottom: no_grad(),
-        border_color: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 0.45 },
-        params0: Vec4 { x: rad_px, y: 1.0 * ctx.scale, z: UI_MODE_CRYSTAL_SPHERE, w: 1.0 },
-        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: 0.0, z: ctx.time, w: ctx.scale },
-        params2: Vec4 { x: fclamp_f32(morph_3d, 0.0, 1.0), y: 0.0, z: 0.0, w: if ctx.prefs.reduce_transparency != 0u32 { 1.0 } else { 0.0 } },
-        params3: Vec4.zero(),
-        params4: Vec4.zero(),
-        xform: id_xform(),
-    }
-    ctx.ui_layers[clamp_l(layer)].push(inst)
-}
-
-pub fn ctx_add_liquid_field(mut ctx: RenderContext, layer: u32, bounds: Rect, field: LiquidFieldUniforms) {
-    if bounds.w <= 2.0 || bounds.h <= 2.0 { return }
-    ctx.needs_blur_pyramid = true
-    ctx.max_blur_mip = 6u32
-    ctx.liquid_field = field
-    let inst = UIInstance {
-        rect: ctx_to_px(ctx, bounds),
-        clip_rect: ctx_clip_px(ctx),
-        fill_color: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: fclamp_f32(field.meta.z, 0.0, 1.0) },
-        fill_color_bottom: no_grad(),
-        border_color: color_to_vec4(ctx.palette.glass_border),
-        params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_LIQUID_FIELD, w: 1.0 },
-        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: 1.0, z: ctx.time, w: ctx.scale },
-        params2: Vec4 { x: if ctx.prefs.reduce_transparency != 0u32 { 1.0 } else { 0.0 }, y: 0.0, z: 0.0, w: 0.0 },
         params3: Vec4.zero(),
         params4: Vec4.zero(),
         xform: id_xform(),
@@ -2929,7 +2847,6 @@ pub fn ctx_present_bench(mut ctx: RenderContext) -> u32 needs { BkHost } {
     hdr.flags = fl
     hdr.backdrop = ctx.backdrop
     hdr.scroll_pocket = ctx.scroll_pocket
-    hdr.liquid_field = ctx.liquid_field
 
     for l in 0..6u64 {
         let uo = ctx.flat_ui.len().to_u32()
@@ -3461,7 +3378,6 @@ priv fn ctx_present_active_surface(mut ctx: RenderContext, offscreen_png: Option
     hdr.flags = fl
     hdr.backdrop = ctx.backdrop
     hdr.scroll_pocket = ctx.scroll_pocket
-    hdr.liquid_field = ctx.liquid_field
 
     for l in 0..6u64 {
         let uo = ctx.flat_ui.len().to_u32()

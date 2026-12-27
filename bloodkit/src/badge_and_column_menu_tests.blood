@@ -1,0 +1,98 @@
+namespace bloodkit
+
+priv fn column_menu_title(m: ContextMenuBuilder, i: u64) -> str {
+    let it = m.items[i]
+    let from = it.title_off.to_u64()
+    m.strings[from..from + it.title_len.to_u64()].clone()
+}
+
+@tag("metal")
+test "mac_badge draws a tinted pill with its label centered, inside the clip and on the current layer" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Badge", 400.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 400.0, 200.0, 2.0, true, 0.0, win.prefs)
+        let tint = Color.rgb(0.8, 0.2, 0.1)
+        let base = LAYER_BASE_CHROME.to_u64()
+
+        ctx_push_clip(mut ctx, Rect.new(90.0, 40.0, 100.0, 50.0))
+        mac_badge(mut ctx, Rect.new(100.0, 50.0, 80.0, 20.0), "ALAC", tint)
+        ctx_pop_clip(mut ctx)
+
+        assert(ctx.ui_layers[base].len() == 1u64)
+        let pill = ctx.ui_layers[base][0]
+        assert(pill.rect.x == 200.0 && pill.rect.y == 100.0 && pill.rect.z == 160.0 && pill.rect.w == 40.0)
+        assert(pill.clip_rect.x == 180.0 && pill.clip_rect.y == 80.0 && pill.clip_rect.z == 200.0 && pill.clip_rect.w == 100.0)
+        assert(pill.params0.x == 20.0) // half the height: a full capsule
+        assert(pill.params0.y == 1.5)
+        assert(pill.fill_color.x == tint.r && pill.fill_color.y == tint.g && pill.fill_color.z == tint.b)
+        assert((pill.fill_color.w - 0.16).abs() < 0.001 && (pill.border_color.w - 0.35).abs() < 0.001)
+
+        // The label is opaque in the same tint, and its ink sits in the middle of the pill.
+        let n = ctx.glyph_layers[base].len()
+        assert(n == 4u64)
+        let left: f32 = 10000.0
+        let right: f32 = 0.0
+        for i in 0..n {
+            let g = ctx.glyph_layers[base][i]
+            assert(g.color.x == tint.r && g.color.y == tint.g && g.color.z == tint.b && g.color.w == 1.0)
+            assert(g.clip_rect.x == 180.0 && g.clip_rect.z == 200.0)
+            assert(g.rect.y >= 100.0 && g.rect.y + g.rect.w <= 140.0)
+            left = fmin_f32(left, g.rect.x)
+            right = fmax_f32(right, g.rect.x + g.rect.z)
+        }
+        assert(left > 200.0 && right < 360.0)
+        assert(((left + right) * 0.5 - 280.0).abs() < 4.0)
+
+        // Without a label only the pill is drawn, and a pushed layer takes it.
+        ctx_push_layer(mut ctx, LAYER_GLASS_CHROME)
+        mac_badge(mut ctx, Rect.new(10.0, 10.0, 8.0, 8.0), "", tint)
+        ctx_pop_layer(mut ctx)
+        assert(ctx.ui_layers[LAYER_GLASS_CHROME.to_u64()].len() == 1u64)
+        assert(ctx.glyph_layers[LAYER_GLASS_CHROME.to_u64()].len() == 0u64)
+        assert(ctx.ui_layers[base].len() == 1u64 && ctx.glyph_layers[base].len() == n)
+        window_destroy(win)
+    }
+}
+
+test "table_show_column_menu lists every column, checks the visible ones, and its IDs reach the action handler" {
+    let cols: Vec<TableColumn> = Vec.new()
+    cols.push(TableColumn.new("title", "Title", 240.0))
+    cols.push(TableColumn.new("artist", "Künstler", 180.0))
+    cols.push(TableColumn.right("time", "Time", 80.0))
+    let st = TableState.new(cols)
+    st.columns[1].visible = false
+    table_reorder_column(mut st, 0u64, 2u64) // the menu keeps the columns' own order, so an ID stays a column's index
+
+    let m = table_column_menu(st, 500u32)
+    assert(m.items.len() == 3u64)
+    for i in 0..3u64 { assert(m.items[i].item_id == 500u32 + i.to_u32()) }
+    assert(m.items[0].flags == CTX_MENU_FLAG_CHECKED)
+    assert(m.items[1].flags == 0u32)
+    assert(m.items[2].flags == CTX_MENU_FLAG_CHECKED)
+    assert(column_menu_title(m, 0u64) == "Title")
+    assert(column_menu_title(m, 1u64) == "Künstler")
+    assert(column_menu_title(m, 2u64) == "Time")
+
+    // Choosing an item toggles its column, and the next menu shows it.
+    assert(table_handle_column_menu_action(mut st, m.items[1].item_id, 500u32))
+    assert(table_handle_column_menu_action(mut st, m.items[0].item_id, 500u32))
+    assert(table_handle_column_menu_action(mut st, m.items[2].item_id, 500u32))
+    let after = table_column_menu(st, 500u32)
+    assert(after.items[0].flags == 0u32)
+    assert(after.items[1].flags == CTX_MENU_FLAG_CHECKED)
+    assert(after.items[2].flags == 0u32)
+    assert(table_handle_column_menu_action(mut st, 501u32, 500u32)) // the last visible column stays
+    assert(st.columns[1].visible)
+    assert(!table_handle_column_menu_action(mut st, 499u32, 500u32))
+    assert(!table_handle_column_menu_action(mut st, 503u32, 500u32))
+
+    // Showing the menu does nothing in a headless window, which has no canvas, or with a closed window's handle.
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Column Menu", 400.0, 200.0))
+        table_show_column_menu(st, win.handle, Point { x: 20.0, y: 10.0 }, 500u32)
+        window_destroy(win)
+        table_show_column_menu(st, win.handle, Point { x: 20.0, y: 10.0 }, 500u32)
+        assert(st.columns[1].visible && !st.columns[0].visible)
+    }
+}

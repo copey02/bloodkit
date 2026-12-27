@@ -117,6 +117,17 @@ static const BkCTLineEntry *bk_atlas_get_ctline(
         return NULL;
     }
 
+    // Grow the text before touching the rest of the entry: if there is no memory, `realloc` keeps the old block and the
+    // cached line stays whole.
+    uint8_t *victimText = (uint8_t *)realloc(victim->text, text_len);
+    if (!victimText) {
+        CFRelease(line);
+        CFRelease(cfStr);
+        return NULL;
+    }
+    memcpy(victimText, text, text_len);
+    victim->text = victimText;
+
     CGFloat asc = 0, desc = 0, lead = 0;
     float width_pt = (float)CTLineGetTypographicBounds(line, &asc, &desc, &lead);
 
@@ -135,8 +146,6 @@ static const BkCTLineEntry *bk_atlas_get_ctline(
     victim->height_pt = (float)(fe->ascent + fe->descent);
     victim->ascent_pt = fe->ascent;
     victim->last_used = ++a->ctline_use_tick;
-    victim->text = (uint8_t *)reallocf(victim->text, text_len);
-    memcpy(victim->text, text, text_len);
     if (out_fe) *out_fe = fe;
     return victim;
 }
@@ -294,6 +303,12 @@ static const BkShapedLineEntry *bk_atlas_lookup_or_shape_line(
         }
         if (!victim) victim = &a->line_cache[lidx];
     }
+    // As in `bk_atlas_get_ctline`: without memory the entry and the glyph slab stay as they were.
+    uint8_t *victimText = (uint8_t *)realloc(victim->text, text_len);
+    if (!victimText) return NULL;
+    memcpy(victimText, text, text_len);
+    victim->text = victimText;
+
     uint32_t slabOff = a->line_slab_used;
     if (gTotal > 0) {
         memcpy(&a->line_glyph_slab[slabOff], tmp, (size_t)gTotal * sizeof(BkCachedGlyph));
@@ -312,8 +327,6 @@ static const BkShapedLineEntry *bk_atlas_lookup_or_shape_line(
     victim->width_pt = width_pt;
     victim->height_pt = height_pt;
     victim->ascent_pt = ascent_pt;
-    victim->text = (uint8_t *)reallocf(victim->text, text_len);
-    memcpy(victim->text, text, text_len);
     return victim;
 }
 
