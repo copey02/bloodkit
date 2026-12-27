@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 
-FIELDS = ("frame phase width offset content_h passes owes_frame presents drawn_width glyphs "
+FIELDS = ("frame phase width offset first_row end_row content_h passes owes_frame presents drawn_width glyphs "
           "encode_ms gpu_ms wait_ms frame_ms").split()
 REAL = {"offset", "content_h", "encode_ms", "gpu_ms", "wait_ms", "frame_ms"}
 # Numbered as in bench.blood
@@ -74,6 +74,7 @@ def validate(rows, scenario):
         columns = 2 if scenario == "duo_width_flip" and r["width"] == 820 else 1
         require(r["presents"] == columns and r["drawn_width"] == r["width"], "wrong surfaces drawn")
         require(r["glyphs"] and r["passes"] and r["gpu_ms"], "empty frame")
+        require(r["owes_frame"] in (0, 1), "invalid frame request")
     widths = [r["width"] for r in measured]
     if scenario == "form_resize_200":
         require(len(set(widths)) == len(widths) and min(widths) == 360, "a width came twice or is missing")
@@ -82,12 +83,32 @@ def validate(rows, scenario):
     elif scenario == "mixed_rows_100k":
         require(len({r["offset"] for r in measured}) == len(measured), "the list did not move")
         require(set(widths) == {800}, "wrong width")
+        require(all(0 <= r["first_row"] < r["end_row"] <= 100_000 for r in measured), "invalid Mac viewport")
+        jumps = set()
+        for i in range(0, len(measured), 6):
+            group = measured[i:i + 6]
+            require([r["phase"] for r in group] == ["steady"] * 5 + ["jump"], "wrong jump cadence")
+            # A single 48 pt step can stay on the same row while heights settle.
+            require(group[4]["first_row"] > group[0]["first_row"], "steady viewport did not advance")
+            # Even the shorter jumps cover about 1.48 million points, tens of thousands of rows.
+            dest = group[5]["first_row"]
+            require(abs(dest - group[4]["first_row"]) >= 10_000, "no distant jump")
+            require(dest not in jumps, "repeated jump destination")
+            jumps.add(dest)
     else:
         require(widths == [820, 390] * 30, "wrong widths")
+        target = 0
+        previous = -1
         for before, r in zip(rows, rows[1:]):
             if r["phase"] in ("unfold", "fold"):
                 require(before["phase"] == "prepare" and not before["owes_frame"]
                         and before["width"] == (390 if r["phase"] == "unfold" else 820), "the list was not at rest")
+                require(before["first_row"] > previous, "prepared viewport did not advance")
+                previous = before["first_row"]
+                target += 60
+                for frame in (before, r):
+                    require(frame["first_row"] <= target < frame["end_row"] <= 4000,
+                            f"row {target} outside the {frame['phase']} viewport")
     return measured
 
 
@@ -105,6 +126,8 @@ def summarize(trials):
             encode_p50_ms=percentile([r["encode_ms"] for r in pooled], 50),
             gpu_p50_ms=percentile([r["gpu_ms"] for r in pooled], 50),
         )
+        if scenario == "duo_width_flip":
+            out[scenario]["wants_frame"] = sum(r["owes_frame"] for r in pooled)
     return out
 
 
@@ -115,6 +138,9 @@ def table(results):
         for name, s in [(f"`{scenario}`", result["all"]), *((f"– {p}", s) for p, s in result["phases"].items())]:
             times = " | ".join(f"{s[k]:.2f}" for k in ("p50_ms", "p95_ms", "p99_ms", "slowest_1pct_ms", "max_ms"))
             lines.append(f"| {name} | {s['frames']} | {times} | {s['over_8_33_ms']} | {s['over_16_67_ms']} |")
+    if "duo_width_flip" in results:
+        duo = results["duo_width_flip"]
+        lines.extend(["", f"{duo['wants_frame']} of {duo['all']['frames']} Duo transitions requested another frame."])
     return "\n".join(lines) + "\n"
 
 
