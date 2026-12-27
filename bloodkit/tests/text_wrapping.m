@@ -1,11 +1,14 @@
 // Run with scripts/test-text-wrapping.sh.
 #import "../mac/bloodkit_metal.m"
 #include <assert.h>
+#include <stdatomic.h>
 
 // The headless engine never wakes a window or draws scroll tiles.
 void bk_app_wake_window(uint64_t handle) { (void)handle; abort(); }
 void bk_scroll_log_record_tile_draw(double ms) { (void)ms; abort(); }
 void bk_scroll_log_record_tile_miss(uint32_t missing) { (void)missing; abort(); }
+
+static long g_checks; // paragraphs compared with TextKit
 
 // Get the reference byte ranges from NSString, independently of the renderer's offset table.
 static BKWrapLayout *check(BkMetalEngine *eng, NSString *string, float width, float size, uint32_t weight, uint32_t mono) {
@@ -69,6 +72,7 @@ static BKWrapLayout *check(BkMetalEngine *eng, NSString *string, float width, fl
         n++;
     }
     assert(count == n);
+    g_checks++;
     return warm;
 }
 
@@ -148,6 +152,7 @@ static void check_plain(BkMetalEngine *eng) {
             }
         }
     }
+    g_checks += plain;
     assert(plain > asked / 2); // Else the breaker is no longer worth having.
 }
 
@@ -167,6 +172,203 @@ static void check_reclaim(BkMetalEngine *eng) {
     for (int i = 0; i < 3; i++) {
         @autoreleasepool { check(eng, @"Reclaimed שלום text", 90 + (float)i, 13, 400, 0); }
     }
+    assert(g_wrapLayouts.count == 1);
+}
+
+// Widths around each place where a line can just hold or just lose a piece, both as measured on the whole line and as
+// measured alone. The two differ where the letters at the break were kerned or joined.
+static void check_close_widths(BkMetalEngine *eng) {
+    const struct { float size; uint32_t weight; } fonts[] = {{13, 400}, {17.25, 700}, {34, 400}};
+    NSArray *texts = @[
+        @"AV To AVATAR Wa. To", @"office fi ffi affluent fjord", @"a well-known AV-To fact",
+        @"state-of-the-art counter-revolutionary-anti-establishment ideas", @"from AV—To V–A office—fire on",
+        @"T—A Y-T V—A P-T L—Y T-V r—T A—V",
+    ];
+    for (NSString *text in texts) {
+        for (size_t f = 0; f < sizeof(fonts) / sizeof(fonts[0]); f++) {
+            @autoreleasepool {
+                float size = fonts[f].size;
+                BKWrapLayout *layout = check(eng, text, 2000, size, fonts[f].weight, 0);
+                assert(layout->pieces);
+                const float near = size * 0.06f, wide = size * 0.25f; // how close the plain breaker leaves to TextKit
+                const float gaps[] = {0, 0.001f, 0.02f, near - 0.01f, near + 0.01f, wide - 0.01f, wide + 0.01f};
+                const BkWrapPiece *p = layout->pieces.bytes;
+                NSUInteger n = layout->pieces.length / sizeof(BkWrapPiece);
+                NSMutableSet<NSNumber *> *widths = [NSMutableSet set];
+                NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+                for (NSUInteger from = 0; from < n; from++) {
+                    for (NSUInteger to = from; to < n; to++) {
+                        NSData *part = [utf8 subdataWithRange:NSMakeRange(p[from].start, p[to].end - p[from].start)];
+                        NSString *line = [[[NSString alloc] initWithData:part encoding:NSUTF8StringEncoding]
+                            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                        float alone = (float)[line sizeWithAttributes:@{NSFontAttributeName: layout->font}].width;
+                        for (size_t g = 0; g < sizeof(gaps) / sizeof(gaps[0]); g++) {
+                            for (int sign = -1; sign <= 1; sign += 2) {
+                                [widths addObject:@(p[to].x1 - p[from].x0 + (float)sign * gaps[g])];
+                                [widths addObject:@(alone + (float)sign * gaps[g])];
+                            }
+                        }
+                    }
+                }
+                NSUInteger plain = 0;
+                for (NSNumber *w in widths) {
+                    @autoreleasepool {
+                        assert(check(eng, text, w.floatValue, size, fonts[f].weight, 0) == layout);
+                        plain += bk_wrap_plain_lines(layout->pieces, MAX(w.floatValue, 8), size) != nil;
+                    }
+                }
+                assert(plain && plain < widths.count); // The widths reach both sides of the limit.
+            }
+        }
+    }
+}
+
+// A soft hyphen allows a break that the plain breaker doesn't know, so TextKit must break the whole text.
+static void check_soft_hyphens(BkMetalEngine *eng) {
+    for (NSString *text in @[@"An extra\u00ADordi\u00ADnary well-known of\u00ADfice", @"incom\u00ADpre\u00ADhen\u00ADsi\u00ADbil\u00ADi\u00ADties",
+                             @"\u00ADA\u00ADV To\u00AD \u00AD"]) {
+        @autoreleasepool {
+            NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+            BKWrapLayout *layout = check(eng, text, 400, 17, 400, 0);
+            assert(!layout->pieces);
+            BOOL broke = NO; // after a soft hyphen inside of the text
+            for (float w = 8; w < 300; w += 0.75f) {
+                @autoreleasepool {
+                    assert(check(eng, text, w, 17, 400, 0) == layout);
+                    uint32_t starts[64], ends[64];
+                    uint32_t n = bk_metal_text_wrap_lines(eng, utf8.bytes, utf8.length, w, 17, 400, 0, starts, ends, 64);
+                    for (uint32_t i = 0; i + 1 < n; i++)
+                        broke |= ends[i] >= 2 && !memcmp((const char *)utf8.bytes + ends[i] - 2, "\u00AD", 2);
+                }
+            }
+            assert(broke);
+        }
+    }
+}
+
+// Glyph positions are read 128 at a time, and a text of more than BK_LINE_MAX_BYTES isn't kept.
+static void check_long_lines(BkMetalEngine *eng) {
+    const NSUInteger lengths[] = {127, 128, 129, 255, 256, 257, BK_LINE_MAX_BYTES - 1, BK_LINE_MAX_BYTES, BK_LINE_MAX_BYTES + 1};
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        for (uint32_t mono = 0; mono <= 1; mono++) {
+            @autoreleasepool {
+                // Without ligatures, so each letter is a glyph.
+                NSString *text = [@"" stringByPaddingToLength:lengths[i] withString:@"AV To Wa. harbor lanterns " startingAtIndex:0];
+                BKWrapLayout *layout = check(eng, text, 200, 13, 400, mono);
+                for (float w = 201; w < 420; w += 13.5f) check(eng, text, w, 13, 400, mono);
+                if (lengths[i] > BK_LINE_MAX_BYTES) continue; // check() saw that it isn't kept
+                assert(layout->pieces);
+                NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+                CTLineRef line = bk_atlas_get_ctline(&eng->atlas, utf8.bytes, utf8.length, 13, 400, mono, NULL)->line;
+                CFArrayRef runs = CTLineGetGlyphRuns(line);
+                assert(CFArrayGetCount(runs) == 1);
+                CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, 0);
+                assert(CTRunGetGlyphCount(run) == (CFIndex)lengths[i]);
+                NSData *offsets = bk_wrap_offsets(line, text.length);
+                assert(offsets);
+                const float *x = offsets.bytes;
+                double end = 0;
+                for (NSUInteger at = 0; at < text.length; at++) {
+                    CGSize advance;
+                    CTRunGetAdvances(run, CFRangeMake((CFIndex)at, 1), &advance);
+                    end += advance.width;
+                    assert(fabs(x[at + 1] - end) < 0.05);
+                }
+            }
+        }
+    }
+}
+
+static NSString *row_text(int i) { return [NSString stringWithFormat:@"Kept row %d, well-known", i]; }
+
+static BKWrapLayout *kept_row(int i) {
+    NSString *row = row_text(i);
+    for (BKWrapLayout *entry in g_wrapLayouts.objectEnumerator)
+        if ([entry->string isEqualToString:row]) return entry;
+    return nil;
+}
+
+// A full cache drops the oldest text and nothing else, also after it has gone around.
+static void check_eviction(BkMetalEngine *eng) {
+    bk_wrap_clear_layouts();
+    for (int i = 0; i < BK_WRAP_LAYOUT_CAP; i++) {
+        @autoreleasepool { check(eng, row_text(i), 90, 13, 400, 0); }
+        assert(g_wrapLayouts.count == (NSUInteger)i + 1);
+    }
+    @autoreleasepool {
+        BKWrapLayout *first = kept_row(0);
+        assert(first && check(eng, row_text(0), 70, 13, 400, 0) == first); // A new width takes no new place.
+        assert(g_wrapLayouts.count == BK_WRAP_LAYOUT_CAP && kept_row(1));
+        check(eng, row_text(BK_WRAP_LAYOUT_CAP), 90, 13, 400, 0);
+        assert(!kept_row(0) && kept_row(1) && kept_row(BK_WRAP_LAYOUT_CAP));
+        assert(check(eng, row_text(0), 80, 13, 400, 0) != first); // Back again, in the place of the next oldest.
+        assert(kept_row(0) && !kept_row(1) && kept_row(2));
+    }
+    assert(g_wrapLayouts.count == BK_WRAP_LAYOUT_CAP);
+    for (int i = 0; i < BK_WRAP_LAYOUT_CAP; i++) assert(g_wrapLayouts[g_wrapLayoutKeys[i]]);
+}
+
+static void drain_main_queue(void) {
+    __block BOOL drained = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
+    CFAbsoluteTime limit = CFAbsoluteTimeGetCurrent() + 10;
+    while (!drained) {
+        assert(CFAbsoluteTimeGetCurrent() < limit);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+    }
+}
+
+static _Atomic(BOOL) g_stopClearing;
+
+// Off the main thread, dropping the layouts waits for the main queue, so it can't pull one away during a wrap.
+static void check_reclaim_off_main(BkMetalEngine *eng) {
+    __weak BKWrapLayout *old;
+    @autoreleasepool {
+        BKWrapLayout *layout = check(eng, @"Reclaimed elsewhere שלום text", 88, 13, 400, 0);
+        old = layout;
+        // Only one thread uses the engine at a time, so wait for this one.
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        [NSThread detachNewThreadWithBlock:^{
+            @autoreleasepool { bk_metal_reclaim_memory(eng); }
+            dispatch_semaphore_signal(done);
+        }];
+        assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
+        assert(check(eng, @"Reclaimed elsewhere שלום text", 89, 13, 400, 0) == layout); // still queued
+    }
+    @autoreleasepool { drain_main_queue(); }
+    assert(!old && g_wrapLayouts.count == 0);
+
+    // Clearing takes no engine, so it may come from several threads while the main thread wraps.
+    dispatch_group_t clearing = dispatch_group_create();
+    for (int t = 0; t < 4; t++) {
+        dispatch_group_enter(clearing);
+        [NSThread detachNewThreadWithBlock:^{
+            while (!g_stopClearing) {
+                @autoreleasepool { bk_wrap_clear_layouts(); }
+                usleep(100);
+            }
+            dispatch_group_leave(clearing);
+        }];
+    }
+    int cleared = 0;
+    for (int i = 0; i < 300; i++) {
+        @autoreleasepool {
+            // New widths, so that no line comes from the result cache.
+            float width = 60 + (float)i * 0.5f;
+            BKWrapLayout *plain = check(eng, @"A well-known office, cleared while AV To wraps", width, 13, 400, 0);
+            BKWrapLayout *mixed = check(eng, @"Cleared שלום while 👩🏽‍💻 wraps", width, 13, 400, 0);
+            assert(plain->pieces && !mixed->pieces);
+            if (i % 3 == 0) {
+                drain_main_queue();
+                cleared += g_wrapLayouts.count == 0;
+            }
+        }
+    }
+    g_stopClearing = YES;
+    assert(!dispatch_group_wait(clearing, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
+    @autoreleasepool { drain_main_queue(); }
+    assert(cleared && g_wrapLayouts.count == 0);
+    @autoreleasepool { check(eng, @"Reclaimed elsewhere שלום text", 90, 13, 400, 0); }
     assert(g_wrapLayouts.count == 1);
 }
 
@@ -211,7 +413,12 @@ int main(void) {
               300, 13, 400, 0);
         check_reclaim(eng);
         check_plain(eng);
+        check_close_widths(eng);
+        check_soft_hyphens(eng);
+        check_long_lines(eng);
+        check_eviction(eng);
+        check_reclaim_off_main(eng);
         bk_metal_destroy(eng);
-        puts("TextKit wrap parity passed");
+        printf("TextKit wrap parity passed (%ld paragraphs compared)\n", g_checks);
     }
 }
