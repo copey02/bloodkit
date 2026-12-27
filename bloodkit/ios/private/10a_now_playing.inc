@@ -210,6 +210,7 @@ static NSString *bk_now_clock(double s) {
 }
 - (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     (void)event;
+    if (!_held) return NO; // it started over
     CGFloat dx = [touch locationInView:self].x - _touchX;
     double was = _at;
     _at = fmin(_length, fmax(0.0, _from + dx / fmax(1.0, self.bounds.size.width) * _length));
@@ -221,6 +222,11 @@ static NSString *bk_now_clock(double s) {
     [CATransaction commit];
     if (_onMove) _onMove(_at);
     return YES;
+}
+/// Something else plays. A finger that is still down moved the slider for what played before, and says nothing more.
+- (void)startOver {
+    _letGo = 0.0;
+    if (_held) { _at = _from; self.held = NO; }
 }
 - (void)letGo:(BOOL)seek {
     if (!_held) return;
@@ -517,6 +523,7 @@ static __weak BKIOSNowPlayingView *g_now_view;
     BOOL was = (_flags & BK_NOW_IS_PLAYING) != 0u, plays = (c->flags & BK_NOW_IS_PLAYING) != 0u;
     _flags = c->flags;
     _generation = c->generation;
+    if (_track != c->track) [_slider startOver];
     _track = c->track;
     _surface = _owner.bkSurfaceCanvas.bkSurfaceId;
     [_title setText:BK_NOW_STR(title) font:[self font:21.0 weight:UIFontWeightBold style:UIFontTextStyleTitle3] color:UIColor.whiteColor];
@@ -633,7 +640,8 @@ static __weak BKIOSNowPlayingView *g_now_view;
         for (uint32_t o = 0; o < items[i].option_count && items[i].first_option + o < optionCount; o++) {
             const BkNowPlayingOption *op = &options[items[i].first_option + o];
             h = bk_hash_bytes_acc(h, &op->flags, sizeof op->flags);
-            if ((size_t)op->text_off + op->text_len <= length) h = bk_hash_bytes_acc(h, strings + op->text_off, op->text_len);
+            const uint32_t words[4] = { op->symbol_off, op->symbol_len, op->text_off, op->text_len };
+            for (int k = 0; k < 4; k += 2) if ((size_t)words[k] + words[k + 1] <= length) { h = bk_hash_bytes_acc(h, strings + words[k], words[k + 1]); h = bk_hash_bytes_acc(h, "|", 1); }
         }
     }
     if (h == _itemsHash && _itemViews) return;
@@ -1266,7 +1274,7 @@ enum { BK_NOW_SMALL = 48 };
     bk_spring_step(&_press, [self restingSize], calm ? 0.2 : 0.46, calm ? 1.0 : 0.66, dt);
     _artMix = fmin(1.0, _artMix + dt / 0.35);
     _colorMix = fmin(1.0, _colorMix + dt / 0.9);
-    if (_artMix >= 1.0) _artOld = nil;
+    if (_artMix >= 1.0) { _artOld = nil; if (!_hasArt) _artNew = nil; }
     if (_colorMix >= 1.0) _colOld = nil;
 
     BOOL there = _open && !_dragging && bk_spring_rests(_top, 1.0) && bk_spring_rests(_side, 1.0) && bk_spring_rests(_bottom, 1.0) && bk_spring_rests(_artAt, 1.0) && bk_spring_rests(_flood, 1.0);

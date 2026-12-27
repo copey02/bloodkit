@@ -106,6 +106,24 @@ static void lift(CGFloat far) {
     onMain(^{ go(UIGestureRecognizerStateEnded, -far); [bar removeGestureRecognizer:g]; });
 }
 
+/// A finger on the slider, as far as the slider asks one.
+@interface Finger : NSObject
+@property (nonatomic) CGFloat x;
+@end
+@implementation Finger
+- (CGPoint)locationInView:(UIView *)v { (void)v; return CGPointMake(_x, 9.0); }
+@end
+static UIControl *slider(void) { return (UIControl *)ofClass(player(), @"BKIOSNowSlider"); }
+static double at(NSString *key) { return [[slider() valueForKey:key] doubleValue]; }
+/// Puts a finger down and moves it by half of the slider.
+static BOOL drag(Finger *f) {
+    f.x = 0.0;
+    BOOL ok = [slider() beginTrackingWithTouch:(UITouch *)f withEvent:nil];
+    f.x = slider().bounds.size.width * 0.5;
+    return ok && [slider() continueTrackingWithTouch:(UITouch *)f withEvent:nil];
+}
+static void let_go(Finger *f) { [slider() endTrackingWithTouch:(UITouch *)f withEvent:nil]; }
+
 static void put(NSString *name, UIColor *c) {
     UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat defaultFormat];
     f.scale = 1.0;
@@ -158,8 +176,39 @@ static void run(void) {
     check(lit, @"VoiceOver hears that a lit button is selected");
     command("menu");
     check(until(2.0, ^BOOL{ return button(@"Either").menu != nil; }), @"and it becomes a menu again");
+    BOOL (^icon)(NSString *) = ^BOOL(NSString *name) {
+        UIMenuElement *e = button(@"Either").menu;
+        while ([e isKindOfClass:UIMenu.class]) e = ((UIMenu *)e).children.firstObject;
+        return [e.title isEqualToString:@"Slow"] && [e.image isEqual:[UIImage systemImageNamed:name]];
+    };
+    BOOL star = until(2.0, ^BOOL{ return icon(@"star"); });
+    command("icon heart");
+    check(star && until(2.0, ^BOOL{ return icon(@"heart.fill"); }), @"an option of a menu gets another symbol");
     command("forget");
     check(says(@""), @"nothing else was said");
+
+    // The slider, and another song that starts under the finger or right after it
+    Finger *f = [[Finger alloc] init];
+    __block BOOL moves = NO, over = NO, stops = NO;
+    onMain(^{ moves = drag(f) && fabs(at(@"at") - 110.0) < 0.5; let_go(f); });
+    check(moves && says(@" Song 110"), @"a finger that lets go of the slider seeks");
+    command("song Other");
+    over = until(0.6, ^BOOL{ return at(@"length") == 300.0 && at(@"at") == 50.0; });
+    check(over, @"the next song is at its own place at once, right after a seek in the last one");
+    command("forget");
+    onMain(^{ moves = drag(f) && fabs(at(@"at") - 200.0) < 0.5; });
+    command("song Song");
+    over = until(0.6, ^BOOL{ return at(@"length") == 200.0 && at(@"at") == 10.0 && at(@"held") == 0.0; });
+    onMain(^{
+        f.x += 20.0;
+        stops = ![slider() continueTrackingWithTouch:(UITouch *)f withEvent:nil] && at(@"at") == 10.0;
+        let_go(f);
+    });
+    rest(0.3);
+    check(moves && over && stops && says(@""), @"a finger that was on the slider when the song changed moves nothing in the next one");
+    onMain(^{ moves = drag(f); let_go(f); });
+    check(moves && says(@" Song 110"), @"and the next finger does");
+    command("forget");
 
     // The picture, while iOS allows no work on the GPU
     onMain(^{ bk_metal_allow_gpu(NO); });
@@ -173,6 +222,8 @@ static void run(void) {
     __block BOOL still = NO, let = NO;
     onMain(^{ still = shows(2); let = [player() valueForKey:@"_artOld"] == nil && [player() valueForKey:@"_colOld"] == nil; });
     check(still && let, @"and those before it are let go once they have faded");
+    command("art ");
+    check(until(3.0, ^BOOL{ return [player() valueForKey:@"_artNew"] == nil && [player() valueForKey:@"_artOld"] == nil; }), @"a song without a picture keeps none");
 
     // Close and Escape
     onMain(^{ (void)[player() accessibilityPerformEscape]; });
