@@ -198,11 +198,7 @@
         UIAccessibilityTraits traits = UIAccessibilityTraitNone;
         switch (n->role) {
             case 3: // AX_ROLE_SWITCH
-                if (@available(iOS 17.0, *)) {
-                    traits = UIAccessibilityTraitButton | UIAccessibilityTraitToggleButton;
-                } else {
-                    traits = UIAccessibilityTraitButton;
-                }
+                traits = UIAccessibilityTraitButton | UIAccessibilityTraitToggleButton;
                 break;
             case 1: case 2: case 4: case 8: case 9: case 10: case 15:
                 traits = UIAccessibilityTraitButton;
