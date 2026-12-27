@@ -242,11 +242,7 @@ uint32_t bk_action_sheet_show(uint64_t handle,
                 }
             }
             if (anchorItem) {
-                if (@available(iOS 16.0, *)) {
-                    pop.sourceItem = anchorItem;
-                } else {
-                    pop.barButtonItem = anchorItem;
-                }
+                pop.sourceItem = anchorItem;
             } else {
                 pop.sourceView = src;
                 CGFloat cx = (anchor_x > 0.5f || anchor_y > 0.5f)

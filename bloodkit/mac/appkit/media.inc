@@ -193,7 +193,7 @@ static NSString *bk_slice_utf8(const uint8_t *buf, size_t len, uint32_t off, uin
         self.wantsLayer = YES;
         _lastProgress = -1.0f;
 
-        // Real macOS 26 Liquid Glass / macOS 14-15 HUD within-window glass (zero opaque tint box! #8)
+        // Real macOS 26 Liquid Glass / macOS 15 HUD within-window glass (zero opaque tint box! #8)
         Class glassCls = NSClassFromString(@"NSGlassEffectView");
         if (glassCls) {
             _bgView = [[glassCls alloc] initWithFrame:self.bounds];
