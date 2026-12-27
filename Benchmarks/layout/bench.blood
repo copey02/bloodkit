@@ -1,0 +1,229 @@
+/// Headless frame-time scenarios. stage.py copies this file into a private copy of the framework, where it can drive the
+/// same per-frame functions as an app: `ui_mac_live_tick` and `ui_ios_frame`.
+namespace bloodkit
+
+pub extern service LayoutBench {
+    fn open(platform: u32) = "bk_layout_open"
+    fn surface(handle: u64, id: u32, w: f32, h: f32) = "bk_test_surface"
+    fn begin() = "bk_layout_begin"
+    fn end(phase: u32, width: f32, offset: f64, content_h: f64, passes: u64, owes_frame: bool) = "bk_layout_end"
+    fn close() = "bk_layout_close"
+    fn fail(reason: [u8]) = "bk_layout_fail"
+}
+
+priv const HEIGHT: f32 = 800.0
+priv const WARMUP: u64 = 20u64
+priv const RESIZE_FRAMES: u64 = 120u64
+priv const SCROLL_FRAMES: u64 = 120u64
+priv const FLIP_FRAMES: u64 = 60u64
+priv const FORM_ROWS: u64 = 200u64
+priv const LIST_ROWS: u64 = 100000u64
+priv const LIBRARY_SECTIONS: u64 = 20u64
+priv const LIBRARY_ROWS: u64 = 200u64
+
+// The numbers in the log's phase column. report.py has their names.
+priv const PHASE_WARMUP: u32 = 0u32
+priv const PHASE_NARROW: u32 = 1u32
+priv const PHASE_WIDEN: u32 = 2u32
+priv const PHASE_STEADY: u32 = 3u32
+priv const PHASE_JUMP: u32 = 4u32
+priv const PHASE_UNFOLD: u32 = 5u32
+priv const PHASE_FOLD: u32 = 6u32
+priv const PHASE_PREPARE: u32 = 7u32
+
+priv const LAYOUT_WORDS: [str; 16] = [
+    "harbor", "a", "quiet", "morning", "between", "the", "lanterns", "and", "every", "southbound", "ferry", "left", "on",
+    "time", "without", "passengers",
+]
+
+/// The same words for the same row in every frame and every run.
+priv fn layout_text(row: u64, words: u64) -> str {
+    let text = "${row + 1u64}"
+    for w in 0..words { text = "${text} ${LAYOUT_WORDS[(row * 7u64 + w * 5u64 + w * w) % 16u64]}" }
+    text
+}
+
+priv struct LayoutWin { scene: u32, draws: u64, book: u64 }
+
+priv fn layout_mixed_row(mut r: Row<str>, n: u64) {
+    r.title(layout_text(n, 2u64 + (n * 11u64) % 23u64))
+    r.title_lines(0u32)
+    if n % 3u64 != 0u64 {
+        r.subtitle(layout_text(n + 5u64, 3u64 + (n * 13u64) % 29u64))
+        r.subtitle_lines(if n % 2u64 == 0u64 { 0u32 } else { 2u32 })
+    }
+    if n % 4u64 == 1u64 { r.badge("star.fill", .Orange) }
+    if n % 5u64 == 2u64 { r.value(layout_text(n + 9u64, 1u64 + n % 9u64)) }
+}
+
+priv fn layout_draw(mut data: u32, mut win: LayoutWin, mut app: App<str>) {
+    win.draws = win.draws + 1u64
+    if win.scene == 0u32 {
+        app.page("form", "Form") { p => p.form { f => f.section("Rows") { s =>
+            for i in 0..FORM_ROWS { s.text(layout_text(i, 12u64 + (i * 7u64) % 25u64)) }
+        } } }
+    } else if win.scene == 1u32 {
+        app.page("list", "List") { p =>
+            p.virtual_list("rows", LIST_ROWS) { r =>
+                let n = r.index
+                r.id("row_${n}")
+                layout_mixed_row(mut r, n)
+            }
+        }
+    } else {
+        app.destination("library", "Library", "books.vertical") { d =>
+            d.form { f => f.section("Summary") { s =>
+                for i in 0..8u64 { s.text(layout_text(i, 8u64 + i * 3u64)) }
+            } }
+            d.collection("shelves", LIBRARY_SECTIONS * LIBRARY_ROWS) { c =>
+                for si in 0..LIBRARY_SECTIONS {
+                    c.section("s_${si}", "Shelf ${si + 1u64}", "", LIBRARY_ROWS) { r =>
+                        let n = si * LIBRARY_ROWS + r.index
+                        r.id("book_${n}")
+                        layout_mixed_row(mut r, n)
+                    }
+                }
+            }
+            d.detail("book", "Book") { p => p.form { f =>
+                for si in 0..5u64 { f.section("Part ${si + 1u64}") { s =>
+                    for i in 0..8u64 { s.text(layout_text(win.book * 40u64 + si * 8u64 + i, 12u64 + (i * 7u64) % 25u64)) }
+                } }
+            } }
+        }
+    }
+}
+
+priv fn layout_on(mut data: u32, mut win: LayoutWin, move msg: str, mut fx: Effects<str>) {}
+
+/// The height of the longest page drawn.
+priv fn layout_content_h(ctx: RenderContext, rt: UiWindowRuntime) -> f64 {
+    let h = 0.0f64
+    for s in ctx.native_scroll_pending { if s.content_h > h { h = s.content_h } }
+    h
+}
+
+// ---- Mac ----
+
+/// One frame of the app's own loop at `w` points. With `offset`, the page is first scrolled there.
+priv fn layout_mac_frame(bh: u64, h: u64, phase: u32, w: f32, offset: Option<f64>) needs { BkHost, LayoutBench } {
+    let draws = 0u64
+    if std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, LayoutWin, str>>>(bh) is .Some(bx) {
+        draws = bx.state.slots[0].win_state.draws
+        if offset is .Some(y) {
+            for i in 0..bx.state.slots[0].rt.scrolls.len() { bx.state.slots[0].rt.scrolls[i].mac_y.offset_f64 = y }
+        }
+        std.hot.box_put<LiveMultiAppBox<UiMacMultiState<u32, LayoutWin, str>>>(bh, move bx)
+    }
+    LayoutBench.begin()
+    BkHost.window_set_size(h, w, HEIGHT)
+    ui_mac_live_tick<u32, LayoutWin, str>(bh, h, layout_draw, layout_on)
+    // `end` reads the clock before anything else
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, LayoutWin, str>>>(bh) else {
+        LayoutBench.fail(std.bytes.of_str("no window state").view_of())
+        return
+    }
+    let y = offset ?? 0.0
+    LayoutBench.end(phase, w, y, layout_content_h(bx.host.windows[0].app.ctx, bx.state.slots[0].rt),
+        bx.state.slots[0].win_state.draws - draws, bx.state.slots[0].rt.needs_settle)
+    std.hot.box_put<LiveMultiAppBox<UiMacMultiState<u32, LayoutWin, str>>>(bh, move bx)
+}
+
+priv fn layout_mac_open(scene: u32, w: f32) -> (u64, u64) needs { BkHost } {
+    let host = AppHost.new()
+    let h = app_host_new_window(mut host, WindowConfig.headless("Layout", w, HEIGHT), "")
+    let state: UiMacMultiState<u32, LayoutWin, str> = UiMacMultiState {
+        app_name: "Layout", bundle_id: "dev.bloodkit.bench.layout", data: 0u32, slots: Vec.new(), timers: UiAppTimers.new<str>(),
+    }
+    ui_mac_add_slot(mut state, h, false, LayoutWin { scene, draws: 0u64, book: 0u64 })
+    (std.hot.box_new<LiveMultiAppBox<UiMacMultiState<u32, LayoutWin, str>>>(LiveMultiAppBox { state: move state, host: move host }), h)
+}
+
+/// 800 pt down to 360 and back up to 796, in whole points as AppKit resizes a window. The widths on the way back lie between
+/// those on the way down, so the line breaks of every frame are new.
+priv fn layout_form_resize() needs { BkHost, LayoutBench } {
+    let (bh, h) = layout_mac_open(0u32, 800.0)
+    for _ in 0..WARMUP { layout_mac_frame(bh, h, PHASE_WARMUP, 800.0, .None) }
+    let half = RESIZE_FRAMES / 2u64
+    for i in 1..(RESIZE_FRAMES + 1u64) {
+        let step = if i <= half { i.to_f32() } else { (RESIZE_FRAMES - i).to_f32() + 0.5 }
+        let w = 800.0 - (440.0 * step / half.to_f32()).round()
+        layout_mac_frame(bh, h, if i <= half { PHASE_NARROW } else { PHASE_WIDEN }, w, .None)
+    }
+}
+
+/// 48 pt a frame, and every sixth frame a jump to a far part of the list.
+priv fn layout_mixed_scroll() needs { BkHost, LayoutBench } {
+    let (bh, h) = layout_mac_open(1u32, 800.0)
+    for _ in 0..WARMUP { layout_mac_frame(bh, h, PHASE_WARMUP, 800.0, .Some(0.0)) }
+    let y = 0.0f64
+    for i in 1..(SCROLL_FRAMES + 1u64) {
+        let jumps = i % 6u64 == 0u64
+        // 37 and 100 have no common factor, so no two jumps go to the same place. The rows are 44 pt high on average.
+        if jumps { y = ((i / 6u64 * 37u64) % 100u64).to_f64() * 0.01 * LIST_ROWS.to_f64() * 40.0 } else { y = y + 48.0 }
+        layout_mac_frame(bh, h, if jumps { PHASE_JUMP } else { PHASE_STEADY }, 800.0, .Some(y))
+    }
+}
+
+// ---- iOS ----
+
+/// How far the page with the shelves is scrolled.
+priv fn layout_ios_offset(rt: UiWindowRuntime) -> f64 {
+    for s in rt.scrolls { if s.id.starts_with("p/") { return s.ios_y.offset_y_f64 } }
+    -1.0
+}
+
+/// A window that is 390 points wide when folded, and 820 when open, with its list in a 320 pt column beside the detail.
+priv fn layout_ios_frame(mut bx: UiIosSceneBox<u32, LayoutWin, str>, phase: u32, w: f32) needs { BkHost, LayoutBench } {
+    let h = bx.host.win.handle
+    let draws = bx.win_state.draws
+    LayoutBench.surface(h, 0u32, w, HEIGHT)
+    LayoutBench.surface(h, 1u32, w, HEIGHT)
+    // The two columns, which only the open window has
+    LayoutBench.surface(h, 32u32, 320.0, HEIGHT)
+    LayoutBench.surface(h, 48u32, w - 320.0, HEIGHT)
+    let ev = Event.zero()
+    ev.kind = EV_RESIZE
+    ev.x = w
+    ev.y = HEIGHT
+    LayoutBench.begin()
+    let _ = ui_ios_frame(mut bx, [ev], layout_draw, layout_on)
+    LayoutBench.end(phase, w, layout_ios_offset(bx.rt), 0.0, bx.win_state.draws - draws, bx.rt.needs_settle)
+}
+
+priv fn layout_width_flip() needs { BkHost, LayoutBench } {
+    let bx: UiIosSceneBox<u32, LayoutWin, str> = UiIosSceneBox {
+        data: 0u32, win_state: LayoutWin { scene: 2u32, draws: 0u64, book: 0u64 },
+        host: IOSHostState.from_window(window_create(WindowConfig.headless("Layout", 390.0, HEIGHT))),
+        rt: UiWindowRuntime.new("Layout", "dev.bloodkit.bench.layout"), q: UiMsgQueue.new<str>(), timers: UiAppTimers.new<str>(),
+    }
+    for _ in 0..WARMUP { layout_ios_frame(mut bx, PHASE_WARMUP, 390.0) }
+    for i in 0..FLIP_FRAMES {
+        let opens = i % 2u64 == 0u64
+        // Between two flips the user scrolls to rows not seen before and opens another book, at the old width. So nobody has
+        // worked out yet where the text breaks at the new one. These frames are not in the results.
+        bx.win_state.book = i + 1u64
+        let fx = Effects.new<str>()
+        fx.scroll_to_row("shelves", (i + 1u64) * 60u64, .Top, false)
+        ui_exec_effects(mut bx.rt, mut bx.q, mut bx.timers, bx.host.win, move fx)
+        let frames = 0u64
+        while frames < 3u64 || bx.rt.needs_settle {
+            if frames == 10u64 { LayoutBench.fail(std.bytes.of_str("the list did not come to rest").view_of()) }
+            layout_ios_frame(mut bx, PHASE_PREPARE, if opens { 390.0 } else { 820.0 })
+            frames = frames + 1u64
+        }
+        layout_ios_frame(mut bx, if opens { PHASE_UNFOLD } else { PHASE_FOLD }, if opens { 820.0 } else { 390.0 })
+    }
+}
+
+pub fn layout_bench() needs { BkHost, LayoutBench } {
+    let args = host_launch_args()
+    let name = ""
+    for i in 1..args.len() { if args[i - 1u64] == "--scenario" { name = args[i].clone() } }
+    LayoutBench.open(if name == "duo_width_flip" { PLATFORM_IOS } else { PLATFORM_MACOS })
+    host_tiled_scroll_set_enabled(false)
+    if name == "form_resize_200" { layout_form_resize() }
+    else if name == "mixed_rows_100k" { layout_mixed_scroll() }
+    else if name == "duo_width_flip" { layout_width_flip() }
+    else { LayoutBench.fail(std.bytes.of_str("unknown scenario").view_of()) }
+    LayoutBench.close()
+}

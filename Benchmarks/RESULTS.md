@@ -1,6 +1,6 @@
 # BloodKit benchmark results
 
-[Mac input and presentation](#mac-input-and-presentation) · [Album grid](#album-grid) · [First rotation](#first-rotation-in-a-fresh-process) · [iPhone 17 Simulator baseline](#iphone-17-simulator-baseline)
+[Mac input and presentation](#mac-input-and-presentation) · [Album grid](#album-grid) · [Resize, mixed heights and folding](#resize-mixed-heights-and-folding) · [First rotation](#first-rotation-in-a-fresh-process) · [iPhone 17 Simulator baseline](#iphone-17-simulator-baseline)
 
 ## Mac input and presentation
 
@@ -118,6 +118,26 @@ The stock cache kept 256 of the smaller covers and 244 of the larger ones. Retur
 | catalyst | 256 | retain | 93.06 / 631.12 | 0.31 / — | 0 | 0 |
 
 The second table groups forward steps by their final cache size and whether they evicted any entries. The highest combined time spent in successful lookups and accepted reply handlers in a single forward step was 260.04 µs. This excludes misses, background decoding, GPU work and time waiting for a frame. These samples alone give little reason to increase the default limits or replace the eviction algorithm.
+
+## Resize, mixed heights and folding
+
+On 2026-12-27 the [layout benchmark](layout/README.md) on top of `0f1be94` ran on an Apple M1 Pro with macOS 27.2 (26B123), Xcode 27.2 (27B52) and Blood 0.0.24. Each scenario ran in five fresh processes. Times are CPU milliseconds per frame in a headless window, from `draw` to the committed Metal commands. They leave out native views, the wait for a drawable and the GPU.
+
+| Scenario | Frames | p50 | p95 | p99 | Slowest 1% | Max | > 8.33 ms | > 16.67 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `form_resize_200` | 600 | 16.72 | 18.71 | 19.77 | 20.28 | 21.14 | 600 | 307 |
+| – narrow | 300 | 16.79 | 18.74 | 19.77 | 20.06 | 20.42 | 300 | 156 |
+| – widen | 300 | 16.68 | 18.71 | 19.82 | 20.50 | 21.14 | 300 | 151 |
+| `mixed_rows_100k` | 600 | 0.39 | 4.08 | 4.39 | 4.52 | 4.77 | 0 | 0 |
+| – steady | 500 | 0.37 | 0.56 | 0.79 | 0.85 | 0.91 | 0 | 0 |
+| – jump | 100 | 4.02 | 4.41 | 4.77 | 4.77 | 4.77 | 0 | 0 |
+| `duo_width_flip` | 300 | 7.48 | 8.39 | 9.27 | 10.80 | 13.86 | 17 | 0 |
+| – unfold | 150 | 7.89 | 8.70 | 9.28 | 11.57 | 13.86 | 17 | 0 |
+| – fold | 150 | 2.31 | 2.53 | 2.79 | 2.79 | 2.79 | 0 | 0 |
+
+Resizing a form of 200 wrapping rows misses the 120 Hz budget in every frame, and the 60 Hz budget in about half of them. Every row is measured again at every width, on screen or not. Encoding takes 0.03 ms of that at the median, so the time goes into `draw` and layout. The medians of the five runs were 16.71–16.77 ms.
+
+The list of 100,000 mixed rows stays within 8.33 ms, also when it jumps to rows not measured before. Opening the foldable costs more than closing it, because it lays out two columns and the whole detail form at a new width.
 
 ## First rotation in a fresh process
 
