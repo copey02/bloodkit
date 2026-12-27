@@ -12,7 +12,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -27,37 +27,45 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
-      code: ${{ steps.diff.outputs.code }}
+      mode: ${{ steps.diff.outputs.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: github.event_name == 'pull_request'
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
       - id: diff
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          code=true
+          mode=code
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             # A rename into docs must still count as a deletion from the source tree.
-            git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/files"
-            code=false
+            git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/files"
+            mode=docs
             while IFS= read -r -d '' path; do
               case "$path" in
                 README.md|CHANGELOG.md|AGENTS.md|CLAUDE.md|CONTRIBUTING.md|SECURITY.md) ;;
                 skills/*|docs/*|.github/ISSUE_TEMPLATE/*) ;;
-                *) code=true; break ;;
+                Benchmarks/*) mode=bench ;;
+                *) mode=code; break ;;
               esac
             done < "$RUNNER_TEMP/files"
           fi
-          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Test benchmark metrics and reports
+        if: steps.diff.outputs.mode != 'docs'
+        run: |
+          python3 -B Benchmarks/mac/test_metrics.py
+          python3 -B Benchmarks/albums/test_report.py
+          python3 -B Benchmarks/layout/test_report.py
 
   check:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.mode == 'code'
     runs-on: xcode-27
     timeout-minutes: 25
     steps:
@@ -182,7 +190,7 @@ jobs:
 
   starter:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.mode == 'code'
     runs-on: xcode-27
     timeout-minutes: 20
     steps:
@@ -235,7 +243,7 @@ jobs:
 
   ios:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.mode == 'code'
     runs-on: xcode-27
     timeout-minutes: 20
     steps:
@@ -262,16 +270,16 @@ jobs:
       - name: Require every expected job to pass
         env:
           CHANGES: ${{ needs.changes.result }}
-          CODE: ${{ needs.changes.outputs.code }}
+          MODE: ${{ needs.changes.outputs.mode }}
           CHECK: ${{ needs.check.result }}
           STARTER: ${{ needs.starter.result }}
           IOS: ${{ needs.ios.result }}
         run: |
-          echo "changes=$CHANGES code=$CODE check=$CHECK starter=$STARTER ios=$IOS"
+          echo "changes=$CHANGES mode=$MODE check=$CHECK starter=$STARTER ios=$IOS"
           [[ "$CHANGES" == success ]] || exit 1
-          case "$CODE" in
-            true) expected=success ;;
-            false) expected=skipped ;;
+          case "$MODE:$CHECK:$STARTER:$IOS" in
+            docs:skipped:skipped:skipped) ;;
+            bench:skipped:skipped:skipped) ;;
+            code:success:success:success) ;;
             *) exit 1 ;;
           esac
-          [[ "$CHECK" == "$expected" && "$STARTER" == "$expected" && "$IOS" == "$expected" ]]

@@ -60,6 +60,11 @@ These changes are breaking and will ship in v0.4.0.
 - 2026-12-27: `bk doctor` no longer tells you to set `DEVELOPMENT_TEAM`, which nothing reads. It names
   `CODESIGN_IDENTITY` instead (#14)
 
+### Performance
+
+- 2026-12-27: Cut median CPU time on the 200-row Mac form resize benchmark by about 20% by reusing prepared
+  TextKit layouts across width changes (#20).
+
 ## [0.3.1] - 2026-12-27
 
 ### Upgrading from 0.3.0
