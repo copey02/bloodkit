@@ -17,6 +17,25 @@ and one CLI (`bin/bk`) to create, run, test, and build.
 > BloodKit is currently at [v0.3.1](CHANGELOG.md#031---2026-12-27). Both Blood and BloodKit are early-stage and APIs
 > can still change before 1.0.
 
+## Screenshots
+
+Two of the built-in examples in the iOS Simulator, each from one `draw` function: iPhone, iPhone Duo folded, and iPhone Duo
+unfolded.
+
+**Roast Log** ([examples/log](examples/log/))
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/roast-log-dark.png">
+  <img src="docs/images/roast-log-light.png" alt="Roast Log: a list of coffee roasts on iPhone and folded iPhone Duo, and the list beside a roast's form on unfolded iPhone Duo">
+</picture>
+
+**Blood Tunes** ([examples/player](examples/player/))
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/blood-tunes-dark.png">
+  <img src="docs/images/blood-tunes-light.png" alt="Blood Tunes: a song library with a player bar and tabs on iPhone, folded iPhone Duo and unfolded iPhone Duo">
+</picture>
+
 ## How it works
 
 | Layer | What it handles | Rendered by |
