@@ -722,16 +722,14 @@ static CGRect bk_grown(CGRect r, UIEdgeInsets by) {
             sv.overrideUserInterfaceStyle = st;
         }
     }
-    if (@available(iOS 13.0, *)) {
-        UIWindowScene *scene = win.windowScene;
-        if (scene) {
-            for (UIWindow *w in scene.windows) {
-                if (w == win) continue;
-                NSString *cls = NSStringFromClass(w.class);
-                if ([cls containsString:@"ContextMenu"] || [cls containsString:@"Platter"] || [cls containsString:@"Effects"]) {
-                    if (w.overrideUserInterfaceStyle != st) {
-                        w.overrideUserInterfaceStyle = st;
-                    }
+    UIWindowScene *scene = win.windowScene;
+    if (scene) {
+        for (UIWindow *w in scene.windows) {
+            if (w == win) continue;
+            NSString *cls = NSStringFromClass(w.class);
+            if ([cls containsString:@"ContextMenu"] || [cls containsString:@"Platter"] || [cls containsString:@"Effects"]) {
+                if (w.overrideUserInterfaceStyle != st) {
+                    w.overrideUserInterfaceStyle = st;
                 }
             }
         }
