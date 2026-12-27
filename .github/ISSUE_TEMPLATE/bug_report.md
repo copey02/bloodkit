@@ -34,6 +34,8 @@ Simulator or physical device, and its OS version:
 
 **Logs or `./bin/bk doctor` output, if relevant**
 
+<!-- Before pasting output, redact device UDIDs, local paths, and signing team and certificate names. -->
+
 ```text
 
 ```

@@ -81,15 +81,18 @@ a single scene. BloodKit generates the platform entry points automatically.
 git clone https://github.com/copey02/bloodkit.git
 cd bloodkit
 BLOOD_VER=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood)
-curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VER}/tools/install/install.sh"
-sh install.sh --version "$BLOOD_VER"
+(
+  installer=$(mktemp) || exit 1
+  trap 'rm -f "$installer"' EXIT
+  curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VER}/tools/install/install.sh" -o "$installer" &&
+    sh "$installer" --version "$BLOOD_VER"
+)
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
 **Already have a newer Blood?** Keep it. BloodKit needs the exact version pinned in `workspace.blood`, and Blood installs
-each version in its own folder, so the two sit side by side. Run the same steps, but add `--no-default` to the
-`sh install.sh` line to leave your newer version as the default. Inside this repository, `blood` then uses the pinned
-version; `./bin/bk doctor` confirms it.
+each version in its own folder. To keep your newer version as the default, add `--no-default` after
+`--version "$BLOOD_VER"` above. Run `./bin/bk doctor` to confirm this repository uses the pinned version.
 
 ### Create and run an app
 
@@ -146,7 +149,6 @@ BloodKit scroll benchmarks and macOS input/render/present measurements.
 | `examples/rows100k/` | Minimal 100,000-row virtual list example |
 | `examples/log/` | Roast Log — keyed storage, safe autosave, retry, and undo |
 | `examples/player/` | Blood Tunes — declarative media commands, local `AudioPlayer` playback, player bar scrubbing, and Now Playing |
-| `crimson/` | Three-pane macOS app built directly on the low-level API |
 | [`Benchmarks/`](Benchmarks/README.md) | Reproducible macOS and iOS Simulator benchmarks and recorded results |
 | `bin/bk` & `scripts/` | CLI, build/dev scripts, and native test harnesses |
 
