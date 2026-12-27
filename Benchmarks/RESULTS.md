@@ -93,6 +93,8 @@ On 2026-12-26 the [grid benchmark](albums/README.md) at `4710363` ran on an Appl
 
 All [528 steps](albums/reference.csv) across 24 processes passed the texture binding and residency checks. The 8,028 requests yielded 8,028 accepted replies and 1,188 evictions. Every trial visited all 320 covers and revisited cover 240 without decoding another image. Run `python3 -B Benchmarks/albums/report.py Benchmarks/albums/reference.csv` to check the recorded steps and reproduce both tables.
 
+These measurements predate the 64 MiB per-window artwork budget introduced in #27.
+
 The stock cache kept 256 of the smaller covers and 244 of the larger ones. Returning to the first cover took 17.66–18.99 ms across the four stock medians, including reloading the first screen. Keeping all 320 covers reduced the corresponding medians to 1.93–2.90 ms and required another 5.33 MiB or 25.33 MiB of texture data including mipmaps. Forward p95 varied in both directions. These are times to a matching CPU submission, with no scanout or physical phone measurement.
 
 | Host | Side | Policy | Entries | Pool MiB | Forward p50 / p95 ms | Warm ms | Return ms | Reloaded |
@@ -122,6 +124,8 @@ The second table groups forward steps by their final cache size and whether they
 ## Resize, mixed heights and folding
 
 On 2026-12-27 the [layout benchmark](layout/README.md) on top of `0f1be94` ran on an Apple M1 Pro with macOS 27.2 (26B123), Xcode 27.2 (27B52) and Blood 0.0.24. Each scenario ran in five fresh processes. Times are CPU milliseconds per frame in a headless window, from `draw` to the committed Metal commands. They leave out native views, the wait for a drawable and the GPU.
+
+The `form_resize_200` baseline predates the text-wrapping optimizations in #20 and #24.
 
 | Scenario | Frames | p50 | p95 | p99 | Slowest 1% | Max | > 8.33 ms | > 16.67 ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
