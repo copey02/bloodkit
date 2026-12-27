@@ -116,10 +116,8 @@ static NSTextAlignment bk_text_align(uint32_t a) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (!self) return nil;
-    if (@available(iOS 17.0, *)) {
-        [self registerForTraitChanges:@[[UITraitPreferredContentSizeCategory class]]
-                           withAction:@selector(bkRebuildClearButtonForTraitChange)];
-    }
+    [self registerForTraitChanges:@[[UITraitPreferredContentSizeCategory class]]
+                       withAction:@selector(bkRebuildClearButtonForTraitChange)];
     return self;
 }
 // UIKit gives the keyboard back to a page that returns, also to a field that is out of sight there.

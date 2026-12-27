@@ -237,62 +237,23 @@ void bk_context_menu_show(uint64_t handle, float x_pt, float y_pt,
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot || !slot->canvas || !items || item_count == 0) return;
     @autoreleasepool {
-        if (@available(iOS 17.4, *)) {
-            if (g_activeMenuAnchor) {
-                [g_activeMenuAnchor removeFromSuperview];
-                g_activeMenuAnchor = nil;
-            }
-            UIMenu *menu = bk_build_ios_uimenu(handle, items, item_count, strings, strings_len);
-            if (!menu || menu.children.count == 0) return;
-            BKIOSMenuAnchorButton *anchor = [BKIOSMenuAnchorButton buttonWithType:UIButtonTypeSystem];
-            CGFloat cx = fmax(1.0, fmin((CGFloat)x_pt, CGRectGetWidth(slot->canvas.bounds) - 1.0));
-            CGFloat cy = fmax(1.0, fmin((CGFloat)y_pt, CGRectGetHeight(slot->canvas.bounds) - 1.0));
-            anchor.frame = CGRectMake(cx, cy, 1.0, 1.0);
-            anchor.alpha = 0.02;
-            anchor.isAccessibilityElement = NO;
-            anchor.showsMenuAsPrimaryAction = YES;
-            anchor.menu = menu;
-            [slot->canvas addSubview:anchor];
-            g_activeMenuAnchor = anchor;
-            [anchor performPrimaryAction];
-            return;
+        if (g_activeMenuAnchor) {
+            [g_activeMenuAnchor removeFromSuperview];
+            g_activeMenuAnchor = nil;
         }
-        // Fallback for iOS 17.0-17.3 only
-        UIViewController *vc = bk_top_view_controller(slot);
-        if (!vc) return;
-        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:nil message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-        for (size_t i = 0; i < item_count; i++) {
-            const BkContextMenuItem *it = &items[i];
-            if (it->flags & 1u) continue;
-            NSString *rawTitle = nil;
-            NSString *symName = nil;
-            bk_split_menu_title_symbol(it, strings, strings_len, &rawTitle, &symName);
-            (void)symName;
-            BOOL isChecked = (it->flags & 4u) != 0;
-            BOOL isDestructive = (it->flags & 8u) != 0;
-            NSString *title = isChecked ? [NSString stringWithFormat:@"✓ %@", rawTitle ?: @""] : (rawTitle ?: @"");
-            uint32_t itemId = it->item_id;
-            UIAlertAction *act = [UIAlertAction actionWithTitle:title
-                                                          style:(isDestructive ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault)
-                                                        handler:^(UIAlertAction *a) {
-                (void)a;
-                BkWindowSlot *s = bk_slot_get(handle);
-                if (!s) return;
-                BkEvent ev = {0};
-                ev.kind = BK_EV_MENU_ACTION;
-                ev.a = itemId;
-                bk_slot_push_event(s, ev);
-                [s->canvas requestDisplayLinkWake:YES];
-            }];
-            act.enabled = ((it->flags & 2u) == 0);
-            [sheet addAction:act];
-        }
-        [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        if (sheet.popoverPresentationController && slot && slot->canvas) {
-            sheet.popoverPresentationController.sourceView = slot->canvas;
-            sheet.popoverPresentationController.sourceRect = CGRectMake(x_pt, y_pt, 1, 1);
-        }
-        [vc presentViewController:sheet animated:YES completion:nil];
+        UIMenu *menu = bk_build_ios_uimenu(handle, items, item_count, strings, strings_len);
+        if (!menu || menu.children.count == 0) return;
+        BKIOSMenuAnchorButton *anchor = [BKIOSMenuAnchorButton buttonWithType:UIButtonTypeSystem];
+        CGFloat cx = fmax(1.0, fmin((CGFloat)x_pt, CGRectGetWidth(slot->canvas.bounds) - 1.0));
+        CGFloat cy = fmax(1.0, fmin((CGFloat)y_pt, CGRectGetHeight(slot->canvas.bounds) - 1.0));
+        anchor.frame = CGRectMake(cx, cy, 1.0, 1.0);
+        anchor.alpha = 0.02;
+        anchor.isAccessibilityElement = NO;
+        anchor.showsMenuAsPrimaryAction = YES;
+        anchor.menu = menu;
+        [slot->canvas addSubview:anchor];
+        g_activeMenuAnchor = anchor;
+        [anchor performPrimaryAction];
     }
 }
 
