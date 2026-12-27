@@ -348,7 +348,10 @@ static __weak BKIOSNowPlayingView *g_now_view;
     id<MTLTexture> _barWords;
     CGRect _wordsAt;
     // Artwork
-    uint32_t _artTex, _artVer;
+    uint32_t _artTex, _artAsk, _artTries;
+    __weak id<MTLTexture> _artSeen; // the picture under `_artTex`
+    id<MTLTexture> _artNext;        // the picture still to be made ready
+    BOOL _artBusy;
     BOOL _hasArt;
     id<MTLTexture> _artNew, _artOld, _colNew, _colOld;
     double _artMix, _colorMix;
@@ -743,21 +746,34 @@ static id<MTLTexture> bk_now_texture(id<MTLCommandQueue> queue, const uint8_t *p
     [t replaceRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:0 withBytes:px bytesPerRow:side * 4];
     return t;
 }
-/// The middle square of a picture, with smaller copies of itself so that it stays calm while it grows.
+/// The middle square of a picture, with smaller copies of itself so that it stays calm while it grows. Made without the GPU:
+/// an episode ends and its artwork changes while the screen is off, and iOS ends an app that uses the GPU then.
 static id<MTLTexture> bk_now_square(id<MTLCommandQueue> queue, id<MTLTexture> from) {
+    MTLPixelFormat f = from.pixelFormat;
+    if (f != MTLPixelFormatBGRA8Unorm && f != MTLPixelFormatBGRA8Unorm_sRGB && f != MTLPixelFormatRGBA8Unorm && f != MTLPixelFormatRGBA8Unorm_sRGB) return nil;
     NSUInteger side = from.width < from.height ? from.width : from.height;
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:from.pixelFormat width:side height:side mipmapped:YES];
+    if (from.storageMode == MTLStorageModePrivate || side < 1 || side > 8192) return nil;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:side height:side mipmapped:YES];
     d.usage = MTLTextureUsageShaderRead;
-    d.storageMode = MTLStorageModePrivate;
+    d.storageMode = MTLStorageModeShared;
     id<MTLTexture> t = [queue.device newTextureWithDescriptor:d];
-    if (!t) return nil;
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
-    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-    [b copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake((from.width - side) / 2, (from.height - side) / 2, 0)
-            sourceSize:MTLSizeMake(side, side, 1) toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    if (t.mipmapLevelCount > 1) [b generateMipmapsForTexture:t];
-    [b endEncoding];
-    [cb commit];
+    uint8_t *px = t ? malloc(side * side * 4) : NULL;
+    if (!px) return nil;
+    [from getBytes:px bytesPerRow:side * 4 fromRegion:MTLRegionMake2D((from.width - side) / 2, (from.height - side) / 2, side, side) mipmapLevel:0];
+    for (NSUInteger level = 0, n = side;; level++) {
+        [t replaceRegion:MTLRegionMake2D(0, 0, n, n) mipmapLevel:level withBytes:px bytesPerRow:n * 4];
+        if (level + 1 >= t.mipmapLevelCount) break;
+        // Each pixel of the next is four of this one. What is written is never ahead of what is read.
+        NSUInteger half = n / 2;
+        for (NSUInteger y = 0; y < half; y++) {
+            const uint8_t *r0 = px + 2 * y * n * 4, *r1 = r0 + n * 4;
+            uint8_t *w = px + y * half * 4;
+            for (NSUInteger x = 0; x < half; x++) for (NSUInteger c = 0; c < 4; c++)
+                w[x * 4 + c] = (uint8_t)((r0[x * 8 + c] + r0[x * 8 + 4 + c] + r1[x * 8 + c] + r1[x * 8 + 4 + c] + 2) / 4);
+        }
+        n = half;
+    }
+    free(px);
     return t;
 }
 /// The colours to swim in: the picture small and soft, richer than it is, and never so light that white text is lost on it.
@@ -798,44 +814,78 @@ static void bk_now_soften(uint8_t *px, size_t side) {
     free(a); free(b);
 }
 
+enum { BK_NOW_SMALL = 48 };
+
+/// Dark, with a breath of the app's own colour: for an episode without a picture, and for a picture that cannot be read.
+- (id<MTLTexture>)plainColours:(id<MTLCommandQueue>)queue {
+    CGFloat r = 0.5, g = 0.5, b = 0.5, a = 1.0;
+    [[self.tintColor resolvedColorWithTraitCollection:self.traitCollection] getRed:&r green:&g blue:&b alpha:&a];
+    uint8_t px[BK_NOW_SMALL * BK_NOW_SMALL * 4];
+    for (size_t i = 0; i < BK_NOW_SMALL * BK_NOW_SMALL; i++) {
+        CGFloat k = 0.10 + 0.22 * (CGFloat)(i / BK_NOW_SMALL) / (CGFloat)BK_NOW_SMALL;
+        px[i * 4] = (uint8_t)(255 * (0.08 + b * k)); px[i * 4 + 1] = (uint8_t)(255 * (0.08 + g * k)); px[i * 4 + 2] = (uint8_t)(255 * (0.08 + r * k)); px[i * 4 + 3] = 255;
+    }
+    return bk_now_texture(queue, px, BK_NOW_SMALL);
+}
+
 - (void)takeArtwork:(uint32_t)tex {
     BKIOSCanvasView *master = _master;
     BkWindowSlot *slot = master ? bk_slot_get(master.bkHandle) : NULL;
-    if (!slot || !slot->metal || (tex == _artTex && _colNew)) return;
+    if (!slot || !slot->metal) return;
+    id<MTLTexture> from = bk_metal_texture(slot->metal, tex);
+    // Another picture can be given the number of one that was let go. One that is only gone stays as it is shown.
+    if (_colNew && tex == _artTex && (!from || from == _artSeen)) return;
     id<MTLCommandQueue> queue = nil;
     if (!bk_metal_now_playing_pipeline(&queue)) return;
     _artTex = tex;
-    enum { small = 48 };
-    id<MTLTexture> from = bk_metal_texture(slot->metal, tex);
-    if (!from) {
-        // Dark, with a breath of the app's own colour
-        CGFloat r = 0.5, g = 0.5, b = 0.5, a = 1.0;
-        [[self.tintColor resolvedColorWithTraitCollection:self.traitCollection] getRed:&r green:&g blue:&b alpha:&a];
-        uint8_t px[small * small * 4];
-        for (size_t i = 0; i < small * small; i++) {
-            CGFloat k = 0.10 + 0.22 * (CGFloat)(i / small) / (CGFloat)small;
-            px[i * 4] = (uint8_t)(255 * (0.08 + b * k)); px[i * 4 + 1] = (uint8_t)(255 * (0.08 + g * k)); px[i * 4 + 2] = (uint8_t)(255 * (0.08 + r * k)); px[i * 4 + 3] = 255;
-        }
-        [self showArt:nil colours:bk_now_texture(queue, px, small)];
-        return;
-    }
+    _artSeen = _artNext = from;
+    _artAsk++;
+    _artTries = 0;
+    if (!from) [self showArt:nil colours:[self plainColours:queue]];
+    else [self makeArt:queue];
+}
+
+/// Makes what is asked for last. One picture is made at a time, and those that were passed over meanwhile never are.
+- (void)makeArt:(id<MTLCommandQueue>)queue {
+    id<MTLTexture> from = _artNext;
+    if (_artBusy || !from) return;
+    _artBusy = YES;
+    uint32_t ask = _artAsk;
     __weak typeof(self) weakSelf = self;
     dispatch_block_t work = ^{
         CGImageRef img = bk_texture_copy_cgimage(from, 256u);
-        uint8_t *soft = img ? bk_now_pixels(img, small) : NULL;
+        uint8_t *soft = img ? bk_now_pixels(img, BK_NOW_SMALL) : NULL;
         CGImageRelease(img);
-        if (!soft) return;
-        bk_now_soften(soft, small);
-        id<MTLTexture> art = bk_now_square(queue, from), colours = bk_now_texture(queue, soft, small);
-        free(soft);
-        dispatch_block_t show = ^{
-            BKIOSNowPlayingView *s = weakSelf;
-            if (s && s->_artTex == tex) [s showArt:art colours:colours];
-        };
+        id<MTLTexture> art = nil, colours = nil;
+        if (soft) {
+            bk_now_soften(soft, BK_NOW_SMALL);
+            colours = bk_now_texture(queue, soft, BK_NOW_SMALL);
+            art = colours ? bk_now_square(queue, from) : nil;
+            free(soft);
+        }
+        dispatch_block_t show = ^{ [weakSelf madeArt:art colours:colours ask:ask queue:queue]; };
         if (NSThread.isMainThread) show(); else dispatch_async(dispatch_get_main_queue(), show);
     };
     // The first has to be there before anything moves. One that comes later must not hold up what moves.
     if (!_colNew) work(); else dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), work);
+}
+
+- (void)madeArt:(id<MTLTexture>)art colours:(id<MTLTexture>)colours ask:(uint32_t)ask queue:(id<MTLCommandQueue>)queue {
+    _artBusy = NO;
+    if (ask != _artAsk) { [self makeArt:queue]; return; }
+    if (art) {
+        _artNext = nil;
+        [self showArt:art colours:colours];
+        return;
+    }
+    // Short of memory, most likely. The last episode's picture would be wrong, so none is shown until it works.
+    if (_artTries == 0) [self showArt:nil colours:[self plainColours:queue]];
+    if (++_artTries > 3) { _artNext = nil; return; }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)_artTries * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        BKIOSNowPlayingView *s = weakSelf;
+        if (s && s->_artAsk == ask) [s makeArt:queue];
+    });
 }
 
 - (void)showArt:(id<MTLTexture>)art colours:(id<MTLTexture>)colours {
