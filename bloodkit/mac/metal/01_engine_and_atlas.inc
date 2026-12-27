@@ -1155,6 +1155,53 @@ static BkGlyphEntry *bk_atlas_rasterize_glyph(id<MTLDevice> dev, BkAtlas *a, CTF
     const int bw = MIN(gw, BK_GLYPH_MAX_PX);
     const int bh = MIN(gh, BK_GLYPH_MAX_PX);
 
+    size_t rgbaBytes = (size_t)bw * (size_t)bh * 4;
+    uint8_t *rgba = (uint8_t *)calloc(1, rgbaBytes);
+    if (!rgba) return NULL;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGBitmapInfo bi = isColor
+        ? (kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast)
+        : (kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast);
+    CGContextRef cg = CGBitmapContextCreate(rgba, (size_t)bw, (size_t)bh, 8, (size_t)bw * 4, cs, bi);
+    CGColorSpaceRelease(cs);
+
+    if (!cg) {
+        free(rgba);
+        return NULL;
+    }
+    if (!isColor) {
+        // ZeroKit invariant: black-on-opaque-white RGB with CoreGraphics font smoothing
+        // then invert Rec.709 luminance to R8 for native macOS stem weight!
+        CGContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
+        CGContextFillRect(cg, CGRectMake(0, 0, bw, bh));
+        CGContextSetAllowsAntialiasing(cg, true);
+        CGContextSetShouldAntialias(cg, true);
+        CGContextSetAllowsFontSmoothing(cg, true);
+        CGContextSetShouldSmoothFonts(cg, true);
+        CGContextSetAllowsFontSubpixelPositioning(cg, true);
+        CGContextSetShouldSubpixelPositionFonts(cg, true);
+        CGContextSetAllowsFontSubpixelQuantization(cg, false);
+        CGContextSetShouldSubpixelQuantizeFonts(cg, false);
+        CGContextSetRGBFillColor(cg, 0.0, 0.0, 0.0, 1.0);
+    } else {
+        CGContextSetAllowsAntialiasing(cg, true);
+        CGContextSetShouldAntialias(cg, true);
+    }
+
+    CGContextScaleCTM(cg, (double)scale * bw / gw, (double)scale * bh / gh);
+    CGPoint drawPt = CGPointMake(((double)subX - (double)leftPx) / (double)scale,
+                                 -(double)bottomPx / (double)scale);
+    CTFontDrawGlyphs(runFont, &glyph, &drawPt, 1, cg);
+    CGContextRelease(cg);
+
+    uint8_t *r8 = isColor ? NULL : (uint8_t *)malloc((size_t)bw * (size_t)bh);
+    if (!isColor && !r8) {
+        free(rgba);
+        return NULL;
+    }
+
+    // Reserve atlas space only after all raster buffers are available.
     int ax = 0, ay = 0;
     if (isColor) {
         bk_atlas_ensure_color_tex(dev, a, BK_COLOR_INIT_SIZE);
@@ -1185,63 +1232,22 @@ static BkGlyphEntry *bk_atlas_rasterize_glyph(id<MTLDevice> dev, BkAtlas *a, CTF
         }
     }
 
-    size_t rgbaBytes = (size_t)bw * (size_t)bh * 4;
-    uint8_t *rgba = (uint8_t *)calloc(1, rgbaBytes);
-    if (!rgba) return NULL;
-
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGBitmapInfo bi = isColor
-        ? (kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast)
-        : (kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast);
-    CGContextRef cg = CGBitmapContextCreate(rgba, (size_t)bw, (size_t)bh, 8, (size_t)bw * 4, cs, bi);
-    CGColorSpaceRelease(cs);
-
-    if (cg) {
-        if (!isColor) {
-            // ZeroKit invariant: black-on-opaque-white RGB with CoreGraphics font smoothing
-            // then invert Rec.709 luminance to R8 for native macOS stem weight!
-            CGContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
-            CGContextFillRect(cg, CGRectMake(0, 0, bw, bh));
-            CGContextSetAllowsAntialiasing(cg, true);
-            CGContextSetShouldAntialias(cg, true);
-            CGContextSetAllowsFontSmoothing(cg, true);
-            CGContextSetShouldSmoothFonts(cg, true);
-            CGContextSetAllowsFontSubpixelPositioning(cg, true);
-            CGContextSetShouldSubpixelPositionFonts(cg, true);
-            CGContextSetAllowsFontSubpixelQuantization(cg, false);
-            CGContextSetShouldSubpixelQuantizeFonts(cg, false);
-            CGContextSetRGBFillColor(cg, 0.0, 0.0, 0.0, 1.0);
-        } else {
-            CGContextSetAllowsAntialiasing(cg, true);
-            CGContextSetShouldAntialias(cg, true);
-        }
-
-        CGContextScaleCTM(cg, (double)scale * bw / gw, (double)scale * bh / gh);
-        CGPoint drawPt = CGPointMake(((double)subX - (double)leftPx) / (double)scale,
-                                     -(double)bottomPx / (double)scale);
-        CTFontDrawGlyphs(runFont, &glyph, &drawPt, 1, cg);
-        CGContextRelease(cg);
-    }
-
     MTLRegion reg = MTLRegionMake2D((NSUInteger)ax, (NSUInteger)ay, (NSUInteger)bw, (NSUInteger)bh);
     if (isColor) {
         [a->colorTex replaceRegion:reg mipmapLevel:0 withBytes:rgba bytesPerRow:(NSUInteger)bw * 4];
     } else {
-        uint8_t *r8 = (uint8_t *)malloc((size_t)bw * (size_t)bh);
-        if (r8) {
-            for (int i = 0; i < bw * bh; i++) {
-                float r = (float)rgba[i * 4 + 0];
-                float g = (float)rgba[i * 4 + 1];
-                float b = (float)rgba[i * 4 + 2];
-                float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                float alpha = 255.0f - lum;
-                if (alpha < 0.0f) alpha = 0.0f;
-                if (alpha > 255.0f) alpha = 255.0f;
-                r8[i] = (uint8_t)(alpha + 0.5f);
-            }
-            [a->monoTex replaceRegion:reg mipmapLevel:0 withBytes:r8 bytesPerRow:(NSUInteger)bw];
-            free(r8);
+        for (int i = 0; i < bw * bh; i++) {
+            float r = (float)rgba[i * 4 + 0];
+            float g = (float)rgba[i * 4 + 1];
+            float b = (float)rgba[i * 4 + 2];
+            float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            float alpha = 255.0f - lum;
+            if (alpha < 0.0f) alpha = 0.0f;
+            if (alpha > 255.0f) alpha = 255.0f;
+            r8[i] = (uint8_t)(alpha + 0.5f);
         }
+        [a->monoTex replaceRegion:reg mipmapLevel:0 withBytes:r8 bytesPerRow:(NSUInteger)bw];
+        free(r8);
     }
     free(rgba);
 

@@ -255,7 +255,12 @@ static const BkShapedLineEntry *bk_atlas_lookup_or_shape_line(
                     if (tmp[k].page == 1) { tmp[k].u0 *= s; tmp[k].v0 *= s; tmp[k].u1 *= s; tmp[k].v1 *= s; }
                 }
             }
-            if (!ge || ge->width_px <= 0.0f || ge->height_px <= 0.0f) continue;
+            if (!ge) {
+                if (gCount > 256) { free(gArr); free(pArr); }
+                CFRelease(line);
+                return NULL; // Never cache a line missing a glyph that can be retried.
+            }
+            if (ge->width_px <= 0.0f || ge->height_px <= 0.0f) continue;
             BkCachedGlyph *cg = &tmp[gTotal++];
             cg->rel_x_px = useSubX ? ((float)pxInt + ge->bearing_x) : ((float)pArr[gi].x * scale + ge->bearing_x);
             // Store Y relative to the line's single rounded baseline (bearing_y is already an exact integer).
