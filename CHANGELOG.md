@@ -80,6 +80,11 @@ These changes are breaking.
 
 ### Fixed
 
+- 2026-12-27: Keep the pages an app has open when an iPhone Duo folds. With two or more pages above the first,
+  UIKit put them off and the app was told that somebody had gone back; opening two or more pages at once now
+  replaces the stack directly without sliding in (#38)
+- 2026-12-27: Link `--small` iOS builds of apps that use TLS. The linker stopped at the AES and SHA instructions
+  (#40)
 - 2026-12-27: Avoid caching blank glyphs or incomplete shaped lines when rasterization or R8 buffer allocation fails,
   so subsequent frames retry cleanly (#31)
 - 2026-12-27: Skip or retry text runs over 256 glyphs and symbols when memory runs out, instead of crashing or
