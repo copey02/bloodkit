@@ -24,6 +24,7 @@ BLOODKIT_PKG="$BLOODKIT_REPO/bloodkit"
 TOOLCHAIN="$("$SCRIPT_DIR/workspace-toolchain.sh")"
 source "$SCRIPT_DIR/app-metadata.sh"
 bk_check_app_identity "$APP_NAME" "$BUNDLE_ID"
+/usr/bin/python3 -B "$SCRIPT_DIR/bk_app.py" identity "$APP_NAME" "$BUNDLE_ID"  # the app's own bk has to take them too
 
 # Sanitize APP_NAME into a valid lowercase Blood package identifier (e.g. "Field Notes" -> "field_notes")
 PKG_NAME="$(python3 - "$APP_NAME" <<'PY'

@@ -453,6 +453,7 @@ test_settings() {
     refused "missing app" '{ "app": "nope", "name": "Set App", "bundle_id": "com.example.set" }' '"app" names nope'
     refused "missing icon" "{ $base, \"icon\": \"nope.png\" }" '"icon" names nope.png'
     refused "missing resource" "{ $base, \"ios\": { \"resources\": [\"nope\"] } }" '"resources" names nope'
+    refused "app from outside" '{ "app": "../clone", "name": "Set App", "bundle_id": "com.example.set" }' '"app" must be a folder in the workspace'
     refused "full path" "{ $base, \"icon\": \"/tmp/icon.png\" }" 'must be relative to bk.json'
     for bad in '\n--upload\n--team\nTEAM123456' '\r--upload' '\u0000' '\ud800'; do
         refused "name with $bad" "{ \"app\": \"set_app\", \"name\": \"Set${bad}\", \"bundle_id\": \"com.example.set\" }" 'CR, LF, NUL'
@@ -466,7 +467,18 @@ test_settings() {
     rm bk.json
     expect "without bk.json: the run script" 0 "[--app] [$app/old] [--name] [Old] [--bundle-id] [com.example.old] [--accent] [000000] [--icon] [$app/old.png]" \
         ./bin/bk build ios
+    printf '%s\n' '"$ROOT/scripts/build-ios.sh" --app "$ROOT/old" --name Old --accent "" --icon old.png' > scripts/run-ios.sh
+    expect "without bk.json: an empty value stays" 0 "[--name] [Old] [--accent] [] [--icon] [$app/old.png]" ./bin/bk build ios
     expect "with neither" 1 "has no bk.json" ./bin/bk build mac
+    for c in build run archive; do
+        expect "$c: --bloodkit-dir is bk's own" 2 "there is no option --bloodkit-dir" ./bin/bk "$c" ios --bloodkit-dir "$app/vendor/bloodkit"
+    done
+    expect "dev: --bloodkit-dir is bk's own" 2 "unrecognized arguments: --bloodkit-dir" ./bin/bk dev mac --bloodkit-dir "$app/vendor/bloodkit"
+    for c in --upload -x; do
+        expect "new: name $c" 1 'must not start with a dash' bk new "$c" com.example.dash "$TMP/set/dash"
+        expect "new: bundle id $c" 1 'must not start with a dash' bk new Dash "$c" "$TMP/set/dash"
+    done
+    [[ ! -e "$TMP/set/dash" ]] || { echo "FAIL  new: made a folder for a refused name"; return 1; }
 
     # Another BloodKit, in a copy of the app
     config "{ $base, \"icon\": \"assets/icon.png\", \"ios\": { \"resources\": [\"assets/words.bin\"] } }"
@@ -485,6 +497,53 @@ test_settings() {
     expect "--bloodkit: an app from outside" 1 "the app must be in" ./bin/bk build ios --bloodkit "$clone" --app "$clone/bloodkit"
     find . -type f -not -path './build/*' -exec cksum {} + | sort | diff "$TMP/set/before" - || { echo "FAIL  --bloodkit changed the app"; return 1; }
     echo "ok    --bloodkit leaves the app's files alone"
+
+    # What bk writes and deletes stays in the workspace, whatever links are in the way.
+    local outside="$TMP/set/outside" broken="$TMP/set/line
+break"
+    mkdir -p "$outside/src" "$outside/ios"
+    echo mine | tee "$outside/src/state.blood" "$outside/ios/keep" "$outside/.gitignore" "$outside/file" > /dev/null
+    find "$outside" -type f -exec cksum {} + | sort > "$TMP/set/outside.sums"
+    untouched() {
+        find "$outside" -type f -exec cksum {} + | sort | diff "$TMP/set/outside.sums" - || { echo "FAIL  $1 changed something outside"; return 1; }
+        echo "ok    $1 leaves what is outside alone"
+    }
+    rm -r "$copy/set_app/src" "$copy/workspace.blood"
+    ln -s "$outside/src" "$copy/set_app/src"
+    ln -s "$outside/file" "$copy/workspace.blood"
+    ln -s "$outside" "$copy/build"
+    ln -sf "$outside/file" build/.local/.gitignore
+    expect "--bloodkit: links in the copy" 0 "[$copy/set_app]" ./bin/bk build ios --bloodkit "$clone"
+    untouched "--bloodkit with links in the copy"
+    [[ ! -L "$copy/set_app/src" && ! -L "$copy/workspace.blood" && ! -e "$copy/build" && ! -L build/.local/.gitignore ]] \
+        || { echo "FAIL  --bloodkit kept a link"; return 1; }
+    diff set_app/src/state.blood "$copy/set_app/src/state.blood" || { echo "FAIL  --bloodkit: the copy is not the app"; return 1; }
+    rm -r build/.local
+    for c in build/.local build/.dev build; do
+        if [[ "$c" == build ]]; then rm -rf build; fi
+        ln -s "$outside" "$c"
+        [[ "$c" == build/.dev ]] || expect "--bloodkit: $c is a link" 1 "$app/$c is a link" ./bin/bk build ios --bloodkit "$clone"
+        [[ "$c" == build/.local ]] || expect "dev: $c is a link" 1 "$app/$c is a link" ./bin/bk dev mac --once
+        untouched "$c as a link"
+        rm "$c"
+    done
+    mkdir -p build/.dev/mac-set_app
+    ln -s "$outside" build/.dev/mac-set_app/copy
+    expect "dev: the copy is a link" 1 "$app/build/.dev/mac-set_app/copy is a link" ./bin/bk dev mac --once
+    untouched "the dev loop's copy as a link"
+    rm -r build
+    cp workspace.blood "$TMP/set/workspace.blood"
+    sed -i '' 's|members: \[|members: ["../clone/*", |' workspace.blood
+    expect "--bloodkit: a package from outside" 1 "the package ../clone/* must be in the workspace" ./bin/bk build ios --bloodkit "$clone"
+    cp "$TMP/set/workspace.blood" workspace.blood
+    printf 'Lock {\n  deps: [\n    LockedDep {\n      name: "bloodkit"\n      commit: "0123"\n    }\n  ]\n}\n' > package.lock
+    for c in "$ROOT/bin/bk" ./bin/bk; do expect "a BloodKit of its own, and one from Git" 1 "has two BloodKits" "$c" build ios; done
+    rm package.lock
+    cp -R "$app" "$broken"
+    (cd "$broken"; expect "a line break in the workspace's path" 0 \
+        "[--bloodkit-dir] [$broken/build/.local/ios/vendor/bloodkit] [--out-dir] [$broken/build] [--app] [$broken/build/.local/ios/set_app] [--name] [Set App] [--bundle-id] [com.example.set] [--icon] [$broken/assets/icon.png] [--resource] [$broken/assets/words.bin]" \
+        ./bin/bk build ios --bloodkit "$clone")
+
     expect "--bloodkit: nothing there" 1 "there is no BloodKit in $app/sub" ./bin/bk build mac --bloodkit "$app/sub"
     expect "--bloodkit without a folder" 2 "--bloodkit needs the folder" ./bin/bk run mac --bloodkit
     for c in build dev; do expect "$c --bloodkit with an empty one" 2 "--bloodkit needs the folder" ./bin/bk "$c" mac --bloodkit ""; done
@@ -493,34 +552,83 @@ test_settings() {
 
 # An app that has neither BloodKit's folder nor its scripts, only a Git dependency.
 test_git_app() {
-    local app="$TMP/git/app" sdk="$TMP/git/sdk" kit
+    local app="$TMP/git/app" sdk="$TMP/git/sdk" kit rev c
     export GIT_ALLOW_PROTOCOL=file
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
     mkdir -p "$sdk"
     "$ROOT/scripts/new-app.sh" "Git App" com.example.git "$app" > /dev/null
     mv "$app/vendor/bloodkit" "$sdk/bloodkit"
+    cp -R "$ROOT/bin" "$ROOT/scripts" "$ROOT/.gitignore" "$sdk/"
     git -C "$sdk" init -q
-    git -C "$sdk" -c core.excludesFile=/dev/null add bloodkit
-    git -C "$sdk" -c user.name=copey02 -c user.email=copey02@users.noreply.github.com -c commit.gpgsign=false commit -q -m BloodKit
+    save() {
+        git -C "$sdk" -c core.excludesFile=/dev/null add .
+        git -C "$sdk" -c user.name=copey02 -c user.email=copey02@users.noreply.github.com -c commit.gpgsign=false commit -q --allow-empty -m "$1"
+        rev="$(git -C "$sdk" rev-parse HEAD)"
+    }
+    save BloodKit
+    local first="$rev"
+    # The bk of the clone that the app's BloodKit comes from
+    bk() { /bin/bash "$sdk/bin/bk" "$@"; }
     cd "$app"
     rm -rf scripts bin vendor
     sed -i '' 's|, "vendor/bloodkit"||' workspace.blood
-    sed -i '' "s|name: \"bloodkit\",|name: \"bloodkit\", source: .Git { url: \"file://$sdk\", rev: \"$(git -C "$sdk" rev-parse HEAD)\", path: \"bloodkit\" },|" git_app/package.blood
+    sed -i '' "s|name: \"bloodkit\",|name: \"bloodkit\", source: .Git { url: \"file://$sdk\", rev: \"$rev\", path: \"bloodkit\" },|" git_app/package.blood
     export PATH="$HOME/.blood/bin:$PATH"
     expect "Git app: no lock yet" 1 "none from Git in its package.lock" bk build mac
     blood pkg lock > /dev/null 2>&1
     cksum package.lock workspace.blood git_app/package.blood > "$TMP/git/before"
-    expect "Git app: version" 0 "BloodKit:         $(git -C "$sdk" rev-parse HEAD | cut -c 1-12) ($BLOOD_CACHE_DIR" bk version
+    rm -rf "$BLOOD_CACHE_DIR"
+    expect "Git app: version, with nothing fetched yet" 0 "BloodKit:         ${rev:0:12} ($BLOOD_CACHE_DIR" bk version
+    kit="$(blood pkg info bloodkit --json | /usr/bin/python3 -c 'import json, sys; print(json.load(sys.stdin)["cache_path"])')"
+    find "$kit" -type f -exec cksum {} + | sort > "$TMP/git/cache"
+    # A folder that is no package of the workspace
+    mkdir -p vendor/bloodkit/src
+    cp "$kit/package.blood" vendor/bloodkit/
+    echo 'this is no Blood' > vendor/bloodkit/src/stray.blood
+    expect "Git app: version, with a folder nobody uses" 0 "BloodKit:         ${rev:0:12} ($BLOOD_CACHE_DIR" bk version
     expect "Git app: build ios" 0 "Built sim bundle: $app/build/ios-sim/Git App.app" bk build ios --dev-release
+    expect "Git app: the clone fits" 1 "error: --version needs one to three numbers" bk archive ios --version x --build 1
+    if bk build ios --version x 2>&1 | grep "warning: the app takes"; then echo "FAIL  Git app: a warning for the right clone"; return 1; fi
+
+    # The scripts of another revision, or changed ones
+    clone_is_wrong() {  # clone_is_wrong <name> <text>
+        expect "Git app, $1: archive" 1 "the app takes BloodKit $first from Git, but this bk is from $2. An archive needs" bk archive ios --version x --build 1
+        expect "Git app, $1: build" 1 "bk: warning: the app takes BloodKit $first from Git, but this bk is from $2. Its build" bk build ios --version x
+        expect "Git app, $1: dev" 2 "bk: warning: the app takes BloodKit $first from Git, but this bk is from $2. Its build" bk dev ios --nope
+    }
+    echo '# changed' >> "$sdk/scripts/doctor.sh"
+    clone_is_wrong "changed clone" "revision $first with changes that aren't committed"
+    save "Another revision"
+    clone_is_wrong "another revision" "revision $rev"
+    mv "$sdk/.git" "$TMP/git/dot-git"
+    clone_is_wrong "no clone" "$sdk, which has no git revision"
+    mv "$TMP/git/dot-git" "$sdk/.git"
+    git -C "$sdk" checkout -q "$first"
+    expect "Git app: the clone fits again" 1 "error: --version needs one to three numbers" bk archive ios --version x --build 1
     expect "Git app: no shaders to compile" 1 "takes BloodKit from Git" bk shaders
+    find "$kit" -type f -exec cksum {} + | sort | diff "$TMP/git/cache" - || { echo "FAIL  Git app: a build changed blood's cache"; return 1; }
     kit="$TMP/git/clone"
     cp -R "$sdk/bloodkit" "$kit"
     echo 'pub fn only_in_the_clone() -> u64 { 7u64 }' >> "$kit/src/app.blood"
     printf 'namespace git_app\n\npub fn seven() -> u64 { bloodkit.only_in_the_clone() }\n' > git_app/src/seven.blood
     expect "Git app: the published BloodKit lacks it" 1 "only_in_the_clone" bk build ios --dev-release
     expect "Git app: a clone in its place" 0 "Built sim bundle: $app/build/ios-sim/Git App.app" bk build ios --dev-release --bloodkit "$kit"
+    [[ ! -e build/.local/ios/vendor/bloodkit/src/stray.blood ]] || { echo "FAIL  Git app: the copy has the folder nobody uses"; return 1; }
     cksum package.lock workspace.blood git_app/package.blood | diff "$TMP/git/before" - || { echo "FAIL  Git app: a build changed it"; return 1; }
     echo "ok    Git app: its lock and packages stay as they are"
+
+    # A revision whose shaders were not compiled again: it must not be put right in blood's cache.
+    echo '// changed' >> "$sdk/bloodkit/shaders/liquid_glass.metal"
+    save "Change the shaders"
+    sed -i '' "s|$first|$rev|" git_app/package.blood
+    blood pkg lock > /dev/null 2>&1
+    kit="$(blood pkg info bloodkit --json | /usr/bin/python3 -c 'import json, sys; print(json.load(sys.stdin)["cache_path"])')"
+    blood pkg fetch > /dev/null 2>&1
+    find "$kit" -type f -exec cksum {} + | sort > "$TMP/git/cache"
+    for c in build archive; do expect "Git app: old shaders, $c" 1 "compiled shaders of BloodKit $rev don't belong" bk "$c" ios --version 1.0; done
+    expect "Git app: old shaders, dev" 1 "compiled shaders of BloodKit $rev don't belong" bk dev mac --once
+    find "$kit" -type f -exec cksum {} + | sort | diff "$TMP/git/cache" - || { echo "FAIL  Git app: bk changed blood's cache"; return 1; }
+    echo "ok    Git app: blood's cache stays as it is"
 }
 
 # Exercise run and dev --once with a fake compiler, signer and simulator inventory.

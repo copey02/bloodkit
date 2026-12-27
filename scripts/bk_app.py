@@ -21,10 +21,13 @@ bk.json, next to workspace.blood, names the app and what its bundle needs:
 
 Without a bk.json the settings come from scripts/run-mac.sh and scripts/run-ios.sh, as in apps made before it.
 
-    bk_app.py settings ROOT PLATFORM IN [APP]     the settings as arguments for the build scripts, one a line. The app
-                                                  is the one in the workspace IN: ROOT, or its copy
+    bk_app.py settings ROOT PLATFORM IN [APP]     the settings as arguments for the build scripts. The app is the one in
+                                                  the workspace IN: ROOT, or its copy
     bk_app.py kit ROOT                            the folder of the BloodKit that a Git dependency uses
     bk_app.py copy ROOT PLATFORM BLOODKIT_DIR     makes the private copy: its folder, and BloodKit's folder in it
+    bk_app.py identity NAME BUNDLE_ID             whether a bk.json can have them
+
+A NUL ends each argument and folder: a folder's name can have a line break in it, and an argument can be empty.
 """
 import ctypes, filecmp, glob, json, os, re, shlex, shutil, subprocess, sys, time
 
@@ -54,6 +57,31 @@ def remove(path):
         os.remove(path)
     except FileNotFoundError:
         pass
+
+
+def private_folder(root, *parts):
+    """Makes a folder in the workspace that bk writes to and deletes from. No link may lead it elsewhere."""
+    at = root
+    for part in parts:
+        at = os.path.join(at, part)
+        if os.path.islink(at):
+            raise Stop("%s is a link, and bk writes and deletes in there. Remove the link." % at)
+        os.makedirs(at, exist_ok=True)
+    return at
+
+
+def ignore_in_git(folder):
+    """In place of whatever has that name, and never through a link."""
+    path = os.path.join(folder, ".gitignore")
+    if os.path.islink(path) or read(path) != "*\n":
+        remove(path)
+        with open(path, "x", encoding="utf-8") as f:
+            f.write("*\n")
+
+
+def inside(path):
+    """Whether a path leads into the folder that it starts from, whatever the links in there are."""
+    return not os.path.isabs(path) and os.pardir not in path.split(os.sep)
 
 
 def package_name(folder):
@@ -102,6 +130,8 @@ def check_section(section, allowed, prefix=""):
             check_text(where, text)
             if key in PATHS and os.path.isabs(text):
                 raise Stop("bk.json: %s must be relative to bk.json: %s" % (where, text))
+            if key == "app" and not inside(text):
+                raise Stop("bk.json: %s must be a folder in the workspace: %s" % (where, text))
 
 
 def no_double(pairs):
@@ -192,6 +222,11 @@ def kit_folder(given):
     raise Stop("there is no BloodKit in " + given)
 
 
+def locked_kit(root):
+    """Whether the workspace takes BloodKit from Git. Then a folder that looks like BloodKit isn't what blood builds with."""
+    return bool(re.search(r'^\s*name:\s*"bloodkit"', read(os.path.join(root, "package.lock")), re.M))
+
+
 def git_kit(root):
     """Where blood keeps the BloodKit that this workspace takes from Git."""
     env = dict(os.environ, PATH=os.path.expanduser("~/.blood/bin") + ":/opt/homebrew/bin:" + os.environ.get("PATH", ""))
@@ -212,6 +247,7 @@ def git_kit(root):
 # --- The workspace and its copy ---
 
 libc = ctypes.CDLL(None)
+PACKAGE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 GIT_SOURCE = re.compile(r"source\s*:\s*\.(?:Git|Path)\s*\{[^{}]*\}\s*,?\s*")
 
 
@@ -255,10 +291,15 @@ class Workspace:
         self.outside = not self.kit
         if self.outside:
             self.kit = COPIED_KIT
-            if self.kit in self.members or os.path.exists(os.path.join(self.root, self.kit)):
-                raise Stop("%s is in the way: BloodKit's copy goes there" % self.kit)
+            # A folder there that is no package of the workspace is no part of the build, and doesn't get into the copy.
+            for folder in self.members:
+                if (folder + "/").startswith(self.kit + "/"):
+                    raise Stop("the package in %s is in the way: BloodKit's copy goes there" % folder)
             self.kit_source = self.given_kit or git_kit(self.root)
         else:
+            if locked_kit(self.root):
+                raise Stop("this workspace has two BloodKits: the package in %s, and one from Git in its package.lock. "
+                           "Remove one, and run 'blood pkg lock'." % self.kit)
             self.kit_source = self.given_kit or os.path.join(self.root, self.kit)
         # The scripts belong to BloodKit: those beside the given one, those of the app, or those that run now.
         self.scripts = next((s for s in (os.path.join(os.path.dirname(self.given_kit), "scripts") if self.given_kit else "",
@@ -274,9 +315,13 @@ class Workspace:
             raise Stop("no workspace.blood with members in " + self.root)
         found = {}
         for item in re.findall(r'"([^"]+)"', m.group(1)):
+            if not inside(item):
+                raise Stop("workspace.blood: the package %s must be in the workspace" % item)
             for folder in sorted(glob.glob(os.path.join(self.root, item))):
                 name = package_name(folder)
                 if name:
+                    if not PACKAGE.fullmatch(name):
+                        raise Stop("%s/package.blood: %r is no name for a package" % (os.path.relpath(folder, self.root), name))
                     found[os.path.relpath(folder, self.root)] = name
         return found
 
@@ -320,9 +365,14 @@ class Workspace:
 
     def update_copy(self, seen, copy, done):
         """Makes the copy the same as `seen`. `done` remembers what was copied. What isn't in it, at the start or after an
-        interrupted copy, is compared with the file that is there."""
+        interrupted copy, is compared with the file that is there. It has no links: one could lead out of the copy."""
         now = time.time_ns()
+        real = os.path.realpath(copy)
         for at, dirs, files in os.walk(copy):
+            for link in [f for f in dirs + files if os.path.islink(os.path.join(at, f))]:
+                os.remove(os.path.join(at, link))
+                done.clear()
+            files = [f for f in files if os.path.lexists(os.path.join(at, f))]
             dirs[:] = [d for d in dirs if d[0] != "." and not (at == copy and d == "build")]
             for f in files:
                 rel = os.path.relpath(os.path.join(at, f), copy)
@@ -333,6 +383,8 @@ class Workspace:
             if os.path.isabs(rel) or done.get(rel) == stamp:
                 continue
             dst = os.path.join(copy, rel)
+            if not inside(rel) or not (os.path.realpath(os.path.dirname(dst)) + os.sep).startswith(real + os.sep):
+                raise Stop("%s would be written outside of the copy" % rel)
             there = os.path.isfile(dst)
             text = None
             if self.outside and os.path.basename(rel) in ("package.blood", "workspace.blood", "package.lock"):
@@ -356,6 +408,10 @@ class Workspace:
             done[rel] = stamp
 
 
+def answer(texts):
+    sys.stdout.buffer.write(b"".join(os.fsencode(text) + b"\0" for text in texts))
+
+
 def main():
     command, args = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
     if command == "settings" and len(args) in (3, 4):
@@ -364,19 +420,20 @@ def main():
         # Another app than the one with the settings starts without any.
         if len(args) == 4 and os.path.realpath(args[3]) != os.path.realpath(os.path.join(root, settings.get("app", ""))):
             settings = {}
-        print(*settings_arguments(root, copy, settings), sep="\n")
+        answer(settings_arguments(root, copy, settings))
     elif command == "kit" and len(args) == 1:
-        print(git_kit(args[0]))
+        workspace = Workspace(args[0])
+        answer([workspace.kit_source])
+    elif command == "identity" and len(args) == 2:
+        check_text('"name"', args[0])
+        check_text('"bundle_id"', args[1])
     elif command == "copy" and len(args) == 3:
         root, platform, kit = args
         workspace = Workspace(root, kit_folder(kit))
-        top = os.path.join(root, "build", ".local")
-        copy = os.path.join(top, platform)
-        os.makedirs(copy, exist_ok=True)
-        with open(os.path.join(top, ".gitignore"), "w") as f:
-            f.write("*\n")
+        copy = private_folder(root, "build", ".local", platform)
+        ignore_in_git(os.path.dirname(copy))
         workspace.update_copy(workspace.look(), copy, {})
-        print(copy, os.path.join(copy, workspace.kit), sep="\n")
+        answer([copy, os.path.join(copy, workspace.kit)])
     else:
         sys.exit("bk_app.py is for bk and the dev loop. See the top of the file.")
 

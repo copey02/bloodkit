@@ -127,6 +127,8 @@ EOF
 # --- The workspace ---
 
 ROOT="" ; KIT="" ; IS_REPO=0 ; SCRIPTS=""
+LOCKED=""   # the commit of the BloodKit that the app takes from Git
+ANSWER=()
 
 find_workspace() {
     local at d
@@ -136,26 +138,71 @@ find_workspace() {
         at="$(dirname "$at")"
     done
     ROOT="$at"
-    # BloodKit itself, a copy in vendor/, or a git submodule that has the package one level deeper
-    for d in bloodkit vendor/bloodkit vendor/bloodkit/bloodkit; do
-        if [[ -f "$ROOT/$d/package.blood" ]]; then KIT="$ROOT/$d"; break; fi
-    done
+    if grep -qs '^[[:space:]]*name:[[:space:]]*"bloodkit"' "$ROOT/package.lock"; then
+        # From Git, whatever lies in vendor/: blood builds with this one
+        LOCKED="$(awk -F '"' '/^[[:space:]]*name:[[:space:]]*"bloodkit"/ { here = 1 } here && $1 ~ /commit:/ { print $2; exit }' "$ROOT/package.lock")"
+        LOCKED="${LOCKED:-unknown}"
+    else
+        # BloodKit itself, a copy in vendor/, or a git submodule that has the package one level deeper
+        for d in bloodkit vendor/bloodkit vendor/bloodkit/bloodkit; do
+            if [[ -f "$ROOT/$d/package.blood" ]]; then KIT="$ROOT/$d"; break; fi
+        done
+    fi
     if [[ -f "$ROOT/scripts/new-app.sh" ]]; then IS_REPO=1; fi
     SCRIPTS="$ROOT/scripts"
 }
 
-bk_app() { /usr/bin/python3 -B "$BK_HOME/scripts/bk_app.py" "$@"; }
+# ask_bk_app <command...>: puts what bk_app.py answers into ANSWER. A NUL ends each text, which $(...) can't hold.
+ask_bk_app() {
+    local file text rc=0
+    ANSWER=()
+    file="$(mktemp "${TMPDIR:-/tmp}/bk.XXXXXX")"
+    /usr/bin/python3 -B "$BK_HOME/scripts/bk_app.py" "$@" > "$file" || rc=$?
+    while IFS= read -r -d '' text; do ANSWER+=("$text"); done < "$file"
+    rm -f "$file"
+    return "$rc"
+}
 
 need_workspace() {
     find_workspace || die "no workspace.blood in this folder or above it. Go to your app or the BloodKit repository first, or make an app with 'bk new'."
     if [[ -z "$KIT" ]]; then
         # An app that takes BloodKit from Git has neither its folder nor its scripts. This bk brings the scripts.
-        grep -qs 'name:[[:space:]]*"bloodkit"' "$ROOT/package.lock" \
+        [[ -n "$LOCKED" ]] \
             || die "the workspace $ROOT has no BloodKit in bloodkit/ or vendor/bloodkit/, and none from Git in its package.lock."
-        [[ "$BK_HOME" != "$ROOT" && -f "$BK_HOME/scripts/bk_app.py" ]] || die "use the bk of a BloodKit clone for an app that takes BloodKit from Git."
-        KIT="$(bk_app kit "$ROOT")" || exit 1
+        local clone="use the bk of a BloodKit clone for an app that takes BloodKit from Git."
+        [[ -f "$BK_HOME/scripts/bk_app.py" ]] || die "$clone"
+        ask_bk_app kit "$ROOT" || exit 1
+        [[ "$BK_HOME" != "$ROOT" ]] || die "$clone"
+        KIT="${ANSWER[0]}"
         SCRIPTS="$BK_HOME/scripts"
     fi
+}
+
+# An app that takes BloodKit from Git is built by the scripts of the clone this bk is from. They belong to that clone's
+# revision, and the app's package.lock may name another one.
+check_clone() {  # check_clone <command>
+    local head="" problem
+    if [[ "$(git -C "$BK_HOME" rev-parse --show-toplevel 2>/dev/null)" == "$BK_HOME" ]]; then
+        head="$(git -C "$BK_HOME" rev-parse HEAD 2>/dev/null || true)"
+    fi
+    if [[ -z "$head" ]]; then
+        problem="this bk is from $BK_HOME, which has no git revision"
+    elif [[ "$head" != "$LOCKED" ]]; then
+        problem="this bk is from revision $head"
+    elif [[ -n "$(git -C "$BK_HOME" status --porcelain 2>/dev/null || echo unknown)" ]]; then
+        problem="this bk is from revision $head with changes that aren't committed"
+    else
+        return 0
+    fi
+    problem="the app takes BloodKit $LOCKED from Git, but $problem."
+    [[ "$1" != archive ]] || die "$problem An archive needs a clean clone at the app's revision."
+    echo "bk: warning: $problem Its build scripts may not fit." >&2
+}
+
+# The build scripts compile shaders that don't belong to their source, but blood's cache of Git packages stays as it is.
+check_git_shaders() {
+    "$SCRIPTS/compile-metallib.sh" --check --bloodkit-dir "$KIT" > /dev/null \
+        || die "the compiled shaders of BloodKit $LOCKED don't belong to their source ($KIT). Take another revision, or build with --bloodkit."
 }
 
 need_script() { [[ -f "$SCRIPTS/$1" ]] || die "$SCRIPTS/$1 is missing. Copy it from BloodKit's scripts folder."; }
@@ -180,12 +227,15 @@ cmd_dev() {
         *) misuse "'$1' is no platform. Use mac or ios." dev ;;
     esac
     need_workspace; need_script dev.sh; use_blood
-    if [[ "$SCRIPTS" != "$ROOT/scripts" ]]; then set -- "$@" --workspace "$ROOT"; fi
+    if [[ "$SCRIPTS" != "$ROOT/scripts" ]]; then
+        case " $* " in *" --bloodkit"[\ =]*) ;; *) check_clone dev; check_git_shaders ;; esac
+        set -- "$@" --workspace "$ROOT"
+    fi
     exec "$SCRIPTS/dev.sh" "$@"
 }
 
 cmd_build() {
-    local verb="$1" platform="${2:-}" own_app="" own_entry=0 device=0 flag="" local_kit="" copy="" app_at="" arg settings cmd
+    local verb="$1" platform="${2:-}" own_app="" own_entry=0 device=0 flag="" local_kit="" copy="" app_at="" arg cmd
     local args=() full=()  # What was typed without --bloodkit, and the same with full paths
     if [[ "$verb" == archive && "$platform" != ios ]]; then misuse "it only makes archives for ios: bk archive ios." archive; fi
     case "$platform" in
@@ -201,7 +251,7 @@ cmd_build() {
             esac
             args+=("$arg")
             case "$flag" in
-                --app|--icon|--out-dir|--bloodkit-dir|--entitlements|--resource|--privacy-manifest) case "$arg" in /*|"") ;; *) arg="$PWD/$arg" ;; esac ;;
+                --app|--icon|--out-dir|--entitlements|--resource|--privacy-manifest) case "$arg" in /*|"") ;; *) arg="$PWD/$arg" ;; esac ;;
             esac
             full+=("$arg"); flag=""
             continue
@@ -210,8 +260,10 @@ cmd_build() {
             --bloodkit)
                 [[ "$verb" != archive ]] || misuse "an archive can't be built with --bloodkit, so that no release has a BloodKit that isn't published." archive
                 flag="$arg"; continue ;;
+            --bloodkit-dir)  # bk gives the build scripts the BloodKit that blood builds with
+                misuse "there is no option --bloodkit-dir. To build with another BloodKit, give its clone to --bloodkit." "$verb" ;;
             --entry) own_entry=1; flag="$arg" ;;
-            --app|--name|--display-name|--bundle-id|--accent|--icon|--out-dir|--bloodkit-dir|--udid|--version|--build|--entitlements) flag="$arg" ;;
+            --app|--name|--display-name|--bundle-id|--accent|--icon|--out-dir|--udid|--version|--build|--entitlements) flag="$arg" ;;
             --framework|--resource)
                 [[ "$platform" == ios ]] || misuse "$arg is only for ios." "$verb"
                 flag="$arg" ;;
@@ -229,8 +281,8 @@ cmd_build() {
 
     if [[ -n "$local_kit" ]]; then
         [[ "$IS_REPO" -eq 0 ]] || die "--bloodkit is for apps. This is BloodKit itself."
-        settings="$(bk_app copy "$ROOT" "$platform" "$local_kit")" || exit 1
-        { IFS= read -r copy; IFS= read -r KIT; } <<< "$settings"
+        ask_bk_app copy "$ROOT" "$platform" "$local_kit" || exit 1
+        copy="${ANSWER[0]}" KIT="${ANSWER[1]}"
         SCRIPTS="$copy/scripts"; need_script "$script"
         args=(${full[@]+"${full[@]}"})
         if [[ -n "$app_at" ]]; then
@@ -238,6 +290,8 @@ cmd_build() {
             case "$own_app" in "$ROOT"/*) ;; *) die "with --bloodkit the app must be in $ROOT." ;; esac
             args[$app_at]="$copy${own_app#"$ROOT"}"
         fi
+    elif [[ -n "$LOCKED" ]]; then
+        check_clone "$verb"; check_git_shaders
     fi
 
     cmd=("$SCRIPTS/$script")
@@ -250,9 +304,9 @@ cmd_build() {
     elif [[ "$own_entry" -eq 0 && ( -z "$own_app" || -f "$ROOT/bk.json" ) ]]; then
         [[ -f "$ROOT/bk.json" || -f "$ROOT/scripts/run-$platform.sh" ]] \
             || die "$ROOT has no bk.json. It names the app: see 'bk $verb --help', or give --app, --name and --bundle-id."
-        settings="$(bk_app settings "$ROOT" "$platform" "${copy:-$ROOT}" ${own_app:+"$own_app"})" || exit 1
-        [[ -n "$own_app" || "$settings" == *--app* ]] || die "$ROOT/scripts/run-$platform.sh names no --app. Give one to 'bk $verb $platform'."
-        while IFS= read -r arg; do if [[ -n "$arg" ]]; then cmd+=("$arg"); fi; done <<< "$settings"
+        ask_bk_app settings "$ROOT" "$platform" "${copy:-$ROOT}" ${own_app:+"$own_app"} || exit 1
+        [[ -n "$own_app" || "${ANSWER[0]:-}" == --app ]] || die "$ROOT/scripts/run-$platform.sh names no --app. Give one to 'bk $verb $platform'."
+        cmd+=(${ANSWER[@]+"${ANSWER[@]}"})
     fi
     if [[ -n "$copy" ]]; then cd "$copy"; fi  # blood takes the workspace that it is in
     if [[ "$verb" == "run" && "$platform$device" == "ios1" ]]; then
@@ -292,9 +346,9 @@ cmd_shaders() {
 cmd_version() {
     find_workspace || { cd "$BK_HOME"; need_workspace; }
     local rev="" stamp
-    if [[ -z "$KIT" ]] && grep -qs 'name:[[:space:]]*"bloodkit"' "$ROOT/package.lock"; then
-        KIT="$(bk_app kit "$ROOT" 2>/dev/null || true)"
-        rev="$(awk -F '"' '/name: "bloodkit"/ { here = 1 } here && $1 ~ /commit:/ { print substr($2, 1, 12); exit }' "$ROOT/package.lock")"
+    if [[ -n "$LOCKED" ]]; then
+        ask_bk_app kit "$ROOT" 2>/dev/null || true
+        KIT="${ANSWER[0]:-}" rev="${LOCKED:0:12}"
     fi
     # A copy in vendor/ lies in the app's repository, whose revision says nothing about BloodKit
     if [[ -n "$KIT" && "$(git -C "$KIT" rev-parse --show-toplevel 2>/dev/null)" == "${KIT%/*}" ]]; then

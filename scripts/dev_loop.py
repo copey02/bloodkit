@@ -14,7 +14,7 @@ failures and restarts doesn't matter.
 import argparse, fcntl, glob, json, os, plistlib, re, signal, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bk_app import Stop, Workspace, app_settings, kit_folder, read, remove
+from bk_app import Stop, Workspace, app_settings, ignore_in_git, kit_folder, private_folder, read, remove
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOOK_EVERY = 0.15   # seconds between two looks at the sources
@@ -231,18 +231,21 @@ class Loop:
         self.app_dir = choose_app(opts, self.workspace.members)
         if not os.path.exists(os.path.join(self.workspace.kit_source, "dev", "dev_hooks.blood.in")):
             raise Stop("this workspace's BloodKit has no dev code (bloodkit/dev). Update it.")
-        self.dir = os.path.join(ROOT, "build", ".dev", "%s-%s" % (opts.platform, self.workspace.members[self.app_dir]))
-        self.copy = os.path.join(self.dir, "copy")
-        self.state = os.path.join(self.dir, "state")
+        self.dir = private_folder(ROOT, "build", ".dev", "%s-%s" % (opts.platform, self.workspace.members[self.app_dir]))
+        self.copy = private_folder(self.dir, "copy")
+        self.state = private_folder(self.dir, "state")
+        for folder in (self.dir, self.state):  # what is written there must stay there
+            for f in os.listdir(folder):
+                if os.path.islink(os.path.join(folder, f)):
+                    os.remove(os.path.join(folder, f))
         self.log_path = os.path.join(self.dir, "app.log")
         self.build_pid = os.path.join(self.dir, "build.pid")
         self.build = None       # the running build
         self.app = None         # the running app
         self.copied = {}
         self.log_read = 0
-        os.makedirs(self.state, exist_ok=True)
         self.lock()
-        write(os.path.join(ROOT, "build", ".dev", ".gitignore"), "*\n")
+        ignore_in_git(os.path.dirname(self.dir))
         self.end_old_build()
         remove(self.file("error.txt"))
         if opts.reset_state:
@@ -450,7 +453,7 @@ def end_group(pid):
 
 
 def main():
-    p = argparse.ArgumentParser(prog="dev.sh", description="Builds the app, starts it in the background and does it again on every save.")
+    p = argparse.ArgumentParser(prog="dev.sh", allow_abbrev=False, description="Builds the app, starts it in the background and does it again on every save.")
     p.add_argument("platform", choices=["mac", "ios"])
     p.add_argument("--app", default="", help="the folder of the app's package")
     p.add_argument("--name", default="", help="the app's name")
