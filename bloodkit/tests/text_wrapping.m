@@ -1,0 +1,152 @@
+// From the repo root on macOS:
+// xcrun clang -std=c23 -fobjc-arc -O2 -Wall -Wextra -Werror -Wl,-dead_strip bloodkit/tests/text_wrapping.m \
+//   -framework AppKit -framework Metal -framework CoreText -framework QuartzCore -framework CoreGraphics \
+//   -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers \
+//   -framework AVFAudio -framework CoreImage -framework Security -framework UserNotifications -framework LocalAuthentication \
+//   -o /tmp/bk-wrap-test && /tmp/bk-wrap-test
+#import "../mac/bloodkit_metal.m"
+#include <assert.h>
+
+// The headless engine never wakes a window or draws scroll tiles.
+void bk_app_wake_window(uint64_t handle) { (void)handle; abort(); }
+void bk_scroll_log_record_tile_draw(double ms) { (void)ms; abort(); }
+void bk_scroll_log_record_tile_miss(uint32_t missing) { (void)missing; abort(); }
+
+// Get the reference byte ranges from NSString, independently of the renderer's offset table.
+static BKWrapLayout *check(BkMetalEngine *eng, NSString *string, float width, float size, uint32_t weight, uint32_t mono) {
+    NSData *utf8 = [string dataUsingEncoding:NSUTF8StringEncoding];
+    const uint8_t *text = utf8.bytes;
+    size_t len = utf8.length;
+    uint32_t starts[512], ends[512], first, last;
+    // Start with a clamped request. The result cache must still have the entire paragraph.
+    assert(bk_metal_text_wrap_lines(eng, text, len, width, size, weight, mono, &first, &last, 1) == 1);
+    uint32_t count = bk_metal_text_wrap_lines(eng, text, len, width, size, weight, mono, starts, ends, 512);
+    assert(count && count < 512 && starts[0] == first && ends[0] == last);
+
+    id font = (__bridge id)bk_atlas_get_font(&eng->atlas, size, weight, mono)->font;
+    CGSize bounds = CGSizeMake(MAX(width, 8), CGFLOAT_MAX);
+    BKWrapLayout *cold = bk_wrap_prepare(text, len, font, bounds);
+    NSLayoutManager *lm = cold->manager;
+    [lm ensureLayoutForTextContainer:cold->container];
+    BKWrapLayout *warm = nil;
+    for (BKWrapLayout *entry in g_wrapLayouts.objectEnumerator) {
+        if (entry->font == font && [entry->storage.string isEqualToString:string]) {
+            warm = entry;
+            break;
+        }
+    }
+    if (len <= BK_LINE_MAX_BYTES) {
+        assert(warm && CGSizeEqualToSize(warm->container.size, bounds));
+        assert(CGRectEqualToRect([lm usedRectForTextContainer:cold->container],
+                                 [warm->manager usedRectForTextContainer:warm->container]));
+    } else {
+        assert(!warm);
+    }
+
+    uint32_t n = 0;
+    NSRange range = [lm glyphRangeForTextContainer:cold->container];
+    for (NSUInteger i = range.location; i < NSMaxRange(range); n++) {
+        NSRange glyphs;
+        CGRect used = [lm lineFragmentUsedRectForGlyphAtIndex:i effectiveRange:&glyphs];
+        if (warm) {
+            NSRange actual;
+            CGRect rect = [warm->manager lineFragmentUsedRectForGlyphAtIndex:i effectiveRange:&actual];
+            assert(NSEqualRanges(actual, glyphs) && CGRectEqualToRect(rect, used));
+        }
+        NSRange chars = [lm characterRangeForGlyphRange:glyphs actualGlyphRange:NULL];
+        while (chars.length) {
+            unichar c = [string characterAtIndex:NSMaxRange(chars) - 1];
+            if (c != '\r' && c != '\n') break;
+            chars.length--;
+        }
+        NSUInteger start = [[string substringToIndex:chars.location] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        NSData *line = [[string substringWithRange:chars] dataUsingEncoding:NSUTF8StringEncoding];
+        assert(n < count && starts[n] == start && ends[n] == start + line.length);
+        assert(!line.length || !memcmp(text + starts[n], line.bytes, line.length));
+        i = NSMaxRange(glyphs);
+    }
+    if (lm.extraLineFragmentTextContainer) {
+        assert(n < count && starts[n] == len && ends[n] == len);
+        n++;
+    }
+    assert(count == n);
+    return warm;
+}
+
+static void sweep(BkMetalEngine *eng, NSString *text, float size, uint32_t weight, uint32_t mono) {
+    BKWrapLayout *original = check(eng, text, 800, size, weight, mono);
+    for (float w = 780; w >= 180; w -= 20) {
+        @autoreleasepool {
+            assert(check(eng, text, w, size, weight, mono) == original);
+        }
+    }
+    for (NSNumber *w in @[@72.25, @18, @4, @72.5, @390, @799.75])
+        assert(check(eng, text, w.floatValue, size, weight, mono) == original);
+}
+
+static void check_isolation(BkMetalEngine *eng) {
+    NSString *text = @"A paragraph for two threads";
+    NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+    BKWrapLayout *layout = check(eng, text, 100, 13, 400, 0);
+    assert(check(eng, text, 200, 13, 400, 0) == layout);
+    uint32_t starts[32], ends[32];
+    assert(bk_metal_text_wrap_lines(eng, bytes.bytes, bytes.length, 100, 13, 400, 0, starts, ends, 32));
+    assert(layout->container.size.width == 200); // Repeated width skipped reflow.
+
+    // Only one thread uses the engine at a time. A new width off main must leave the shared layout alone.
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [NSThread detachNewThreadWithBlock:^{
+        @autoreleasepool {
+            uint32_t a[32], b[32];
+            assert(!NSThread.isMainThread);
+            assert(bk_metal_text_wrap_lines(eng, bytes.bytes, bytes.length, 150, 13, 400, 0, a, b, 32));
+        }
+        dispatch_semaphore_signal(done);
+    }];
+    assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
+    assert(layout->container.size.width == 200 && g_wrapLayouts.count == 1);
+}
+
+int main(void) {
+    @autoreleasepool {
+        BkMetalEngine *eng = bk_metal_create(nil, YES);
+        assert(eng);
+        NSArray *texts = @[
+            @"A single paragraph with a long final word, numbers 0123456789 and punctuation. Repeat until the last word wraps.",
+            @"مرحبا بالعالم، هذه جملة باللغة العربية مع الأرقام ١٢٣ والنص المختلط",
+            @"שָׁלוֹם עֲלֵיכֶם חֲבֵרִים שלום עולם, זה טקסט ארוך מאוד",
+            @"Version 12 (ملف جديد) — שלום 42 family 👨‍👩‍👧‍👦 and 👩🏽‍💻",
+            @"café cafe\u0301 🇯🇵 日本語のとても長い題名です 中文 한국어\n",
+            @"\nFirst\rsecond\r\n\r\nlast\r\n", @"one\rtwo\r", @"\n", @" \t  ",
+        ];
+        __weak BKWrapLayout *old;
+        @autoreleasepool {
+            check_isolation(eng);
+            old = g_wrapLayouts.allValues.firstObject;
+        }
+        for (NSString *string in texts) {
+            for (uint32_t mono = 0; mono <= 2; mono++) {
+                for (uint32_t weight = 400; weight <= 700; weight += 300) {
+                    @autoreleasepool {
+                        sweep(eng, string, 13, weight, mono);
+                        sweep(eng, string, 17.25, weight, mono);
+                    }
+                }
+            }
+        }
+        assert(g_wrapLayouts.count == 1 + texts.count * 12);
+        for (int i = 0; i <= BK_WRAP_LAYOUT_CAP; i++) {
+            @autoreleasepool {
+                NSString *row = [NSString stringWithFormat:@"Another row %d: שלום and 👩🏽‍💻", i];
+                check(eng, row, 88, 13, 400, 0);
+                assert(g_wrapLayouts.count <= BK_WRAP_LAYOUT_CAP);
+            }
+        }
+        assert(!old && g_wrapLayouts.count == BK_WRAP_LAYOUT_CAP);
+        check(eng, texts.firstObject, 193, 13, 400, 0);
+        check(eng, [@"abcdef " stringByPaddingToLength:BK_LINE_MAX_BYTES + 1 withString:@"xyz " startingAtIndex:0],
+              300, 13, 400, 0);
+        bk_metal_destroy(eng);
+        puts("TextKit wrap parity passed");
+    }
+}

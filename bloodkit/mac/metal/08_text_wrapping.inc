@@ -132,7 +132,7 @@ uint32_t bk_metal_text_truncate_bytes(BkMetalEngine *eng,
     }
 }
 
-typedef struct { uint64_t hash; float width, size; uint32_t weight, mono; } BkWrapKey;
+typedef struct { float width, size; uint64_t hash; uint32_t weight, mono; } BkWrapKey;
 typedef struct { uint32_t start, end; } BkWrapLine;
 
 // The lines of texts already laid out, so a text is laid out once and not on every frame. The key ends with the whole text,
@@ -158,6 +158,108 @@ static uint32_t bk_wrap_copy_lines(NSData *lines, uint32_t *out_starts, uint32_t
     return n;
 }
 
+// A width change invalidates the line fragments, but leaves the attributed text, glyphs and byte offsets reusable.
+@interface BKWrapLayout : NSObject {
+@public
+    id font;
+    NSTextStorage *storage;
+    NSLayoutManager *manager;
+    NSTextContainer *container;
+    NSData *offsets;
+}
+@end
+@implementation BKWrapLayout
+@end
+
+static BKWrapLayout *bk_wrap_prepare(const uint8_t *text, size_t text_len, id font, CGSize size) {
+    NSString *ns = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
+    if (!ns || ns.length == 0) return nil;
+
+    // Build UTF-16 code-unit -> UTF-8 byte offset table for O(1) exact range mapping
+    NSUInteger u16Len = ns.length;
+    NSMutableData *offsets = [NSMutableData dataWithLength:(u16Len + 1) * sizeof(uint32_t)];
+    uint32_t *u16ToU8 = offsets.mutableBytes;
+    uint32_t bPos = 0;
+    NSUInteger uPos = 0;
+    while (bPos < (uint32_t)text_len && uPos < u16Len) {
+        u16ToU8[uPos] = bPos;
+        uint8_t c = text[bPos];
+        uint32_t step = 1;
+        NSUInteger uStep = 1;
+        if ((c & 0x80u) == 0) {
+            step = 1; uStep = 1;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            step = 2; uStep = 1;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            step = 3; uStep = 1;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            step = 4; uStep = 2; // UTF-16 surrogate pair
+        }
+        if (bPos + step > (uint32_t)text_len) step = (uint32_t)text_len - bPos;
+        if (uStep == 2 && uPos + 1 < u16Len) {
+            u16ToU8[uPos + 1] = bPos;
+        }
+        bPos += step;
+        uPos += uStep;
+    }
+    while (uPos <= u16Len) {
+        u16ToU8[uPos++] = (uint32_t)text_len;
+    }
+
+    // Break lines as Apple's own labels do (no lone last word): NSTextField and UILabel use the standard strategy.
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.lineBreakMode = NSLineBreakByWordWrapping;
+    ps.lineBreakStrategy = NSLineBreakStrategyStandard;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: font,
+        NSParagraphStyleAttributeName: ps,
+    };
+    NSTextStorage *storage = [[NSTextStorage alloc] initWithString:ns attributes:attrs];
+    NSLayoutManager *lm = [[NSLayoutManager alloc] init];
+    NSTextContainer *tc = [[NSTextContainer alloc] initWithSize:size];
+    tc.lineFragmentPadding = 0.0;
+    [lm addTextContainer:tc];
+    [storage addLayoutManager:lm];
+
+    BKWrapLayout *layout = [BKWrapLayout new];
+    layout->font = font;
+    layout->storage = storage;
+    layout->manager = lm;
+    layout->container = tc;
+    layout->offsets = offsets;
+    return layout;
+}
+
+// Only the main thread shares mutable TextKit objects. Cap both the number of graphs and the text in each.
+#define BK_WRAP_LAYOUT_CAP 256
+static NSMutableDictionary<NSData *, BKWrapLayout *> *g_wrapLayouts;
+
+static BKWrapLayout *bk_wrap_layout(NSData *key, const uint8_t *text, size_t text_len, id font, CGSize size) {
+    if (![NSThread isMainThread] || text_len > BK_LINE_MAX_BYTES) return bk_wrap_prepare(text, text_len, font, size);
+
+    // Omit only the leading width from the result key. Keep the exact font arguments and all the text bytes.
+    NSData *identity = [key subdataWithRange:NSMakeRange(sizeof(float), key.length - sizeof(float))];
+    BKWrapLayout *layout = g_wrapLayouts[identity];
+    // The atlas buckets sizes in quarter points. Check the actual font too in case the bucket was repopulated.
+    if (layout && layout->font == font) {
+        layout->container.size = size;
+        return layout;
+    }
+
+    BKWrapLayout *fresh = bk_wrap_prepare(text, text_len, font, size);
+    if (!fresh) return nil;
+    if (!layout) {
+        static NSData *keys[BK_WRAP_LAYOUT_CAP];
+        static NSUInteger next;
+        if (!g_wrapLayouts) g_wrapLayouts = [NSMutableDictionary dictionary];
+        if (keys[next]) [g_wrapLayouts removeObjectForKey:keys[next]];
+        keys[next] = identity;
+        next = (next + 1) % BK_WRAP_LAYOUT_CAP;
+    }
+    g_wrapLayouts[identity] = fresh;
+    return fresh;
+}
+
 uint32_t bk_metal_text_wrap_lines(BkMetalEngine *eng,
                                   const uint8_t *text, size_t text_len,
                                   float max_w_pt, float font_size_pt, uint32_t weight, uint32_t mono,
@@ -166,7 +268,7 @@ uint32_t bk_metal_text_wrap_lines(BkMetalEngine *eng,
     if (max_w_pt < 8.0f) max_w_pt = 8.0f;
 
     @autoreleasepool {
-        BkWrapKey k = { bk_fnv1a64(text, text_len), max_w_pt, font_size_pt, weight, mono };
+        BkWrapKey k = { max_w_pt, font_size_pt, bk_fnv1a64(text, text_len), weight, mono };
         NSMutableData *key = [NSMutableData dataWithCapacity:sizeof(k) + text_len];
         [key appendBytes:&k length:sizeof(k)];
         [key appendBytes:text length:text_len];
@@ -174,54 +276,12 @@ uint32_t bk_metal_text_wrap_lines(BkMetalEngine *eng,
         if (known) return bk_wrap_copy_lines(known, out_starts, out_ends, max_lines);
 
         BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono);
-        NSString *ns = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
-        if (!ns || ns.length == 0) return 0;
-
-        // Build UTF-16 code-unit -> UTF-8 byte offset table for O(1) exact range mapping
-        NSUInteger u16Len = ns.length;
-        uint32_t *u16ToU8 = (uint32_t *)malloc((u16Len + 1) * sizeof(uint32_t));
-        if (!u16ToU8) return 0;
-        uint32_t bPos = 0;
-        NSUInteger uPos = 0;
-        while (bPos < (uint32_t)text_len && uPos < u16Len) {
-            u16ToU8[uPos] = bPos;
-            uint8_t c = text[bPos];
-            uint32_t step = 1;
-            NSUInteger uStep = 1;
-            if ((c & 0x80u) == 0) {
-                step = 1; uStep = 1;
-            } else if ((c & 0xE0u) == 0xC0u) {
-                step = 2; uStep = 1;
-            } else if ((c & 0xF0u) == 0xE0u) {
-                step = 3; uStep = 1;
-            } else if ((c & 0xF8u) == 0xF0u) {
-                step = 4; uStep = 2; // UTF-16 surrogate pair
-            }
-            if (bPos + step > (uint32_t)text_len) step = (uint32_t)text_len - bPos;
-            if (uStep == 2 && uPos + 1 < u16Len) {
-                u16ToU8[uPos + 1] = bPos;
-            }
-            bPos += step;
-            uPos += uStep;
-        }
-        while (uPos <= u16Len) {
-            u16ToU8[uPos++] = (uint32_t)text_len;
-        }
-
-        // Break lines as Apple's own labels do (no lone last word): NSTextField and UILabel use the standard strategy.
-        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-        ps.lineBreakMode = NSLineBreakByWordWrapping;
-        ps.lineBreakStrategy = NSLineBreakStrategyStandard;
-        NSDictionary *attrs = @{
-            NSFontAttributeName: (__bridge id)fe->font,
-            NSParagraphStyleAttributeName: ps,
-        };
-        NSTextStorage *storage = [[NSTextStorage alloc] initWithString:ns attributes:attrs];
-        NSLayoutManager *lm = [[NSLayoutManager alloc] init];
-        NSTextContainer *tc = [[NSTextContainer alloc] initWithSize:CGSizeMake((CGFloat)max_w_pt, CGFLOAT_MAX)];
-        tc.lineFragmentPadding = 0.0;
-        [lm addTextContainer:tc];
-        [storage addLayoutManager:lm];
+        BKWrapLayout *layout = bk_wrap_layout(key, text, text_len, (__bridge id)fe->font, CGSizeMake(max_w_pt, CGFLOAT_MAX));
+        if (!layout) return 0;
+        NSLayoutManager *lm = layout->manager;
+        NSTextContainer *tc = layout->container;
+        NSUInteger u16Len = layout->storage.length;
+        const uint32_t *u16ToU8 = layout->offsets.bytes;
         [lm ensureLayoutForTextContainer:tc];
 
         NSMutableData *lines = [NSMutableData data];
@@ -250,7 +310,7 @@ uint32_t bk_metal_text_wrap_lines(BkMetalEngine *eng,
         // Fallback to CTTypesetter if TextKit produced 0 lines (e.g. whitespace-only string)
         if (lines.length == 0) {
             NSDictionary *ctAttrs = @{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)fe->font };
-            NSAttributedString *as = [[NSAttributedString alloc] initWithString:ns attributes:ctAttrs];
+            NSAttributedString *as = [[NSAttributedString alloc] initWithString:layout->storage.string attributes:ctAttrs];
             CTTypesetterRef ts = CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)as);
             if (ts) {
                 CFIndex idx = 0;
@@ -272,7 +332,6 @@ uint32_t bk_metal_text_wrap_lines(BkMetalEngine *eng,
             }
         }
 
-        free(u16ToU8);
         [bk_wrap_cache() setObject:lines forKey:key cost:key.length + lines.length];
         return bk_wrap_copy_lines(lines, out_starts, out_ends, max_lines);
     }
