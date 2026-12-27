@@ -10,7 +10,7 @@ on:
     - cron: '17 4 * * 0'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 permissions:
@@ -64,17 +64,20 @@ jobs:
 
               # Keep scanning after the first code change. A path can select several checks.
               case "$path" in
-                bloodkit/shaders/*|bloodkit/mac/*.metallib|bloodkit/ios/*.metallib|scripts/compile-metallib.sh)
+                bloodkit/shaders/*|bloodkit/mac/*.metallib|bloodkit/ios/*.metallib|scripts/compile-metallib.sh|.github/workflows/ci.yml)
                   run_shaders=true ;;
               esac
               case "$path" in
-                bin/*|scripts/*|bloodkit/ios/*|bloodkit/mac/bloodkit_*.m|bloodkit/mac/metal/*|bloodkit/package.blood|workspace.blood|.github/workflows/ci.yml)
-                  run_ios_packaging=true
-                  run_starter_builds=true ;;
-                bloodkit/mac/*) run_starter_builds=true ;;
+                bin/*|scripts/*|bloodkit/ios/*|bloodkit/mac/bloodkit_*.[hm]|bloodkit/mac/metal/*|bloodkit/package.blood|workspace.blood|.github/workflows/ci.yml)
+                  run_ios_packaging=true ;;
               esac
               case "$path" in
-                examples/rows100k/*) run_examples_build=true ;;
+                bloodkit/*|bin/*|scripts/*|VERSION|workspace.blood|.github/workflows/ci.yml)
+                  run_starter_builds=true ;;
+              esac
+              case "$path" in
+                examples/rows100k/*|scripts/gen-entry.sh|scripts/build-mac.sh|scripts/build-ios.sh|bloodkit/package.blood|workspace.blood|.github/workflows/ci.yml)
+                  run_examples_build=true ;;
               esac
             done < "$RUNNER_TEMP/files"
           fi
@@ -293,9 +296,21 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           MODE: ${{ needs.changes.outputs.mode }}
           CHECK: ${{ needs.check.result }}
+          RUN_SHADERS: ${{ needs.changes.outputs.run_shaders }}
+          RUN_IOS_PACKAGING: ${{ needs.changes.outputs.run_ios_packaging }}
+          RUN_STARTER_BUILDS: ${{ needs.changes.outputs.run_starter_builds }}
+          RUN_EXAMPLES_BUILD: ${{ needs.changes.outputs.run_examples_build }}
         run: |
           echo "changes=$CHANGES mode=$MODE check=$CHECK"
           [[ "$CHANGES" == success ]] || exit 1
+          # A missing flag would skip its steps and still leave the check job green.
+          for flag in RUN_SHADERS RUN_IOS_PACKAGING RUN_STARTER_BUILDS RUN_EXAMPLES_BUILD; do
+            echo "$flag=${!flag}"
+            case "$GITHUB_EVENT_NAME:${!flag}" in
+              *:true|pull_request:false) ;;
+              *) echo "::error::Unexpected $flag '${!flag}' for $GITHUB_EVENT_NAME"; exit 1 ;;
+            esac
+          done
           case "$MODE:$CHECK" in
             docs:skipped) ;;
             bench:skipped) ;;
