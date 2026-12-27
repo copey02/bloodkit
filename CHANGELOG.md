@@ -24,7 +24,11 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 These changes are breaking.
 
-- Set `toolchain: "0.0.25"` in your app's `workspace.blood`.
+- Set `toolchain: "0.0.25"` in your app's `workspace.blood`. BloodKit 0.3.1 used Blood 0.0.22, so your own code
+  may need changes too: see the upgrade notes for Blood
+  [0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23),
+  [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), and
+  [0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
 - Apps now need iOS 17.4 or later. They no longer install on iOS 17.0–17.3.
 - If you set `BLOOD_CACHE_DIR`, point it outside the workspace. Blood 0.0.25 rejects a cache inside it.
 - Run `./bin/bk new` from v0.4.0 to generate a fresh app. Copy `vendor/bloodkit/`, `bin/bk`, `scripts/build-mac.sh`,
@@ -54,7 +58,7 @@ These changes are breaking.
 
 ### Changed
 
-- 2026-12-27: Pin BloodKit and new apps to Blood 0.0.25 (#33)
+- 2026-12-27: Move BloodKit and new apps from Blood 0.0.22 to 0.0.25 (#11, #33)
 - 2026-12-27: macOS raw-event listeners now receive `EV_MEMORY_WARNING` under system memory pressure (#27)
 - 2026-12-27: Make the iOS release optimization explicit (`--opt 3 --lto off`). Part of #1 (#22)
 - 2026-12-27: Declare all four iPad orientations in the iOS app's `Info.plist` (#14)
