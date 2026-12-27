@@ -31,6 +31,8 @@ APP_VERSION=""
 BUILD_NUMBER=""
 ENTITLEMENTS=""
 ARCHIVE=0
+NON_EXEMPT=false
+PRIVACY_MANIFEST=""
 ACCENT=""
 OUT_ROOT="$ROOT/build"
 DO_RUN=0
@@ -50,7 +52,8 @@ while [[ $# -gt 0 ]]; do
         --accent) ACCENT="$2"; shift 2 ;;
         --icon) ICON_PATH="$2"; shift 2 ;;
         --out-dir) OUT_ROOT="$2"; shift 2 ;;
-        --version|--build|--entitlements)
+        --uses-non-exempt-encryption) NON_EXEMPT=true; shift ;;
+        --version|--build|--entitlements|--privacy-manifest)
             if [[ -z "${2:-}" || "$2" == --* ]]; then
                 echo "error: $1 requires a value" >&2
                 exit 2
@@ -59,6 +62,7 @@ while [[ $# -gt 0 ]]; do
                 --version) APP_VERSION="$2" ;;
                 --build) BUILD_NUMBER="$2" ;;
                 --entitlements) ENTITLEMENTS="$2" ;;
+                --privacy-manifest) PRIVACY_MANIFEST="$2" ;;
             esac
             shift 2 ;;
         --archive) ARCHIVE=1; MODE="device"; shift ;;
@@ -88,7 +92,16 @@ fi
 
 source "$ROOT/scripts/app-metadata.sh"
 bk_check_app_identity "$APP_NAME" "$BUNDLE_ID"
-if [[ "$ARCHIVE" -eq 1 ]]; then bk_check_archive_input "$APP_VERSION" "$BUILD_NUMBER" "$ICON_PATH"; fi
+HOST_PRIVACY="$BLOODKIT_DIR/ios/PrivacyInfo.xcprivacy"
+if [[ "$ARCHIVE" -eq 1 ]]; then
+    bk_check_archive_input "$APP_VERSION" "$BUILD_NUMBER" "$ICON_PATH"
+    if [[ -n "$PRIVACY_MANIFEST" ]]; then
+        MERGED_PRIVACY="$(bk_merge_privacy "$HOST_PRIVACY" "$PRIVACY_MANIFEST")"
+    fi
+elif [[ -n "$PRIVACY_MANIFEST" || "$NON_EXEMPT" == true ]]; then
+    echo "error: --privacy-manifest and --uses-non-exempt-encryption are for 'bk archive ios'" >&2
+    exit 2
+fi
 APP_VERSION="${APP_VERSION:-1.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 bk_check_version --version "$APP_VERSION"
@@ -357,7 +370,7 @@ cat > "$APP_DIR/Info.plist" <<EOF
     <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>${MIN_IOS}</string>
-    <key>ITSAppUsesNonExemptEncryption</key><false/>
+    <key>ITSAppUsesNonExemptEncryption</key><${NON_EXEMPT}/>
     <key>UIRequiredDeviceCapabilities</key>
     <array><string>arm64</string></array>
     <key>CADisableMinimumFrameDurationOnPhone</key><true/>
@@ -442,7 +455,11 @@ if [[ "$MODE" == "device" ]]; then
     add_built_with DTCompiler "$(plutil -extract DefaultProperties.DEFAULT_COMPILER raw "$PLATFORM_DIR/Info.plist")"
     add_built_with BuildMachineOSBuild "$(sw_vers -buildVersion)"
     # Why BloodKit calls the APIs that Apple wants a reason for
-    cp "$BLOODKIT_DIR/ios/PrivacyInfo.xcprivacy" "$APP_DIR/"
+    if [[ -n "$PRIVACY_MANIFEST" ]]; then
+        printf '%s\n' "$MERGED_PRIVACY" > "$APP_DIR/PrivacyInfo.xcprivacy"
+    else
+        cp "$HOST_PRIVACY" "$APP_DIR/"
+    fi
 fi
 
 CATALOG_ICON=()

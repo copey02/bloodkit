@@ -79,3 +79,48 @@ bk_check_archive_input() {
         echo "warning: the icon '$3' has an alpha channel, and the App Store may refuse it. Export it without transparency" >&2
     fi
 }
+
+# bk_merge_privacy <host manifest> <app manifest>. Validate and merge before compiling.
+bk_merge_privacy() {
+    if [[ ! -f "$2" ]] || ! plutil -lint -s -- "$2" >&2; then
+        echo "error: --privacy-manifest needs a valid privacy property list" >&2
+        return 1
+    fi
+    /usr/bin/python3 -I - "$1" "$2" <<'PY'
+import plistlib, sys
+
+def load(path):
+    with open(path, "rb") as f:
+        manifest = plistlib.load(f)
+    if not isinstance(manifest, dict):
+        sys.exit("error: --privacy-manifest needs a dictionary")
+    return manifest
+
+types = "NSPrivacyAccessedAPITypes"
+category = "NSPrivacyAccessedAPIType"
+reasons = "NSPrivacyAccessedAPITypeReasons"
+try:
+    host, app = map(load, sys.argv[1:])
+    if "NSPrivacyTracking" in app and not isinstance(app["NSPrivacyTracking"], bool):
+        sys.exit("error: --privacy-manifest needs a boolean for NSPrivacyTracking")
+    merged = {}
+    for manifest in (host, app):
+        entries = manifest.get(types, [])
+        if not isinstance(entries, list):
+            raise ValueError
+        for entry in entries:
+            name, codes = entry[category], entry[reasons]
+            if not isinstance(name, str) or not name or not isinstance(codes, list) or not codes:
+                raise ValueError
+            target = merged.setdefault(name, {category: name, reasons: []})
+            for code in codes:
+                if not isinstance(code, str) or not code:
+                    raise ValueError
+                if code not in target[reasons]:
+                    target[reasons].append(code)
+    app[types] = list(merged.values())
+    sys.stdout.buffer.write(plistlib.dumps(app))
+except (KeyError, TypeError, ValueError, plistlib.InvalidFileException):
+    sys.exit("error: --privacy-manifest needs a plist with valid API categories and reason lists")
+PY
+}
