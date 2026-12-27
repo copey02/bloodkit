@@ -1,6 +1,6 @@
 # Resize, mixed heights and folding
 
-Time the CPU work of a frame while a window is resized, a long list of uneven rows scrolls, or a foldable opens and closes. The windows are headless: nothing appears on screen, and the benchmark runs with the display locked or over SSH. It needs a Mac with a Metal GPU.
+Time the CPU work of a frame while a window is resized, a long list of uneven rows scrolls, or a foldable opens and closes. The windows are headless: nothing appears on screen, and no unlocked desktop is needed. It needs a Mac with a Metal GPU.
 
 ## Reproduce
 
