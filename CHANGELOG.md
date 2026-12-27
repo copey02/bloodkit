@@ -28,6 +28,8 @@ These changes are breaking and will ship in v0.4.0.
 - Run `./bin/bk new` from v0.4.0 to generate a fresh app. Copy `vendor/bloodkit/`, `bin/bk`, `scripts/build-mac.sh`,
   `scripts/build-ios.sh`, `scripts/archive-ios.sh`, `scripts/accent-color.sh`, `scripts/app-metadata.sh`,
   `scripts/compile-metallib.sh`, and `scripts/doctor.sh` into your app together.
+- Remove any use of the liquid field demo helpers listed under Removed. They have no replacement. For glass, use
+  `ctx_add_liquid_glass`.
 
 ### Added
 
@@ -59,6 +61,14 @@ These changes are breaking and will ship in v0.4.0.
   extra command-line arguments such as `--upload` (#18)
 - 2026-12-27: `bk doctor` no longer tells you to set `DEVELOPMENT_TEAM`, which nothing reads. It names
   `CODESIGN_IDENTITY` instead (#14)
+- 2026-12-27: Skip caching a measured line of text when memory runs out, instead of crashing. Part of #9
+
+### Removed
+
+- 2026-12-27: **Breaking:** Remove the unreferenced liquid field demo helpers: `liquid_sim_spawn_ripple`,
+  `liquid_sim_step`, `liquid_sim_pack`, `LiquidFieldSim`, `LiquidOrb`, `LiquidRipple`, `ctx_add_liquid_field`,
+  `ctx_add_metaball_glass`, `ctx_add_crystal_sphere`, and `RenderContext.liquid_field`. `LiquidFieldUniforms` is now
+  internal. Part of #9
 
 ### Performance
 
