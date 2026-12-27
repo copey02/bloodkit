@@ -58,6 +58,8 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Fixed
 
+- 2026-12-27: Keep the pages an app has open when an iPhone Duo folds. With two or more pages above the first, UIKit put
+  them off, and the app was told that somebody had gone back.
 - 2026-12-27: Avoid caching blank glyphs or incomplete shaped lines when rasterization or R8 buffer allocation fails, so subsequent frames retry cleanly.
 - 2026-12-27: `BKIOSViewController` now allows all four orientations on iPad, including upside-down portrait,
   matching the generated `Info.plist`. iPhone orientations are unchanged (#28).
