@@ -28,18 +28,23 @@ EOF
 Usage: bk dev [mac|ios] [options]     (mac if you name neither)
 Builds the app, starts it in the background and does it again on every save.
 In the BloodKit repository, name the app: bk dev mac --app examples/rows100k
+The app's name, bundle id and so on come from its bk.json. Options win over it.
 Options: --app DIR, --name NAME, --bundle-id ID, --accent RRGGBB[,DARK_RRGGBB],
+         --bloodkit DIR (build with the BloodKit clone in DIR, and look for saves there too),
          --once, --release, --reset-state
-Only ios: --udid SIMULATOR, --background-audio (declare the audio background mode)
+Only ios: --udid SIMULATOR, --background-audio (declare the audio background mode),
+          --framework NAME, --resource PATH (both can repeat)
 EOF
         build|run) cat <<'EOF' ;;
 Usage: bk build <mac|ios> [options]   Release build in the workspace's build/ folder
        bk run <mac|ios> [options]     The same, and starts it on this Mac or in the iOS simulator
-An app's name, bundle id and so on come from its scripts/run-mac.sh or run-ios.sh. In the BloodKit repository it
-is examples/rows100k. For another app, give --app or --entry, and with it --name and --bundle-id:
+An app's name, bundle id, icon, frameworks and so on come from its bk.json, or without one from its scripts/run-mac.sh
+or run-ios.sh. Options win, and --framework and --resource add to the ones there. In the BloodKit repository the app is
+examples/rows100k. For another app, give --app or --entry, and with it --name and --bundle-id:
   bk run mac --app examples/other --name Other --bundle-id com.example.other
 Options: --app DIR, --entry PKG.main, --name NAME, --bundle-id ID, --accent RRGGBB[,DARK_RRGGBB], --out-dir DIR,
          --small (smaller Blood code, but hot numeric loops can be much slower)
+         --bloodkit DIR (build with the BloodKit clone in DIR. The app's own files stay as they are)
 Only ios: --sim (the default), --device, --display-name NAME, --icon FILE (a PNG, or a .icon from Icon Composer)
           --background-audio (declare the audio background mode)
           --version X.Y, --build N (1.0 and 1 without them), --entitlements FILE
@@ -121,7 +126,7 @@ EOF
 
 # --- The workspace ---
 
-ROOT="" ; KIT="" ; IS_REPO=0
+ROOT="" ; KIT="" ; IS_REPO=0 ; SCRIPTS=""
 
 find_workspace() {
     local at d
@@ -136,14 +141,24 @@ find_workspace() {
         if [[ -f "$ROOT/$d/package.blood" ]]; then KIT="$ROOT/$d"; break; fi
     done
     if [[ -f "$ROOT/scripts/new-app.sh" ]]; then IS_REPO=1; fi
+    SCRIPTS="$ROOT/scripts"
 }
+
+bk_app() { /usr/bin/python3 -B "$BK_HOME/scripts/bk_app.py" "$@"; }
 
 need_workspace() {
     find_workspace || die "no workspace.blood in this folder or above it. Go to your app or the BloodKit repository first, or make an app with 'bk new'."
-    [[ -n "$KIT" ]] || die "the workspace $ROOT has no BloodKit in bloodkit/ or vendor/bloodkit/."
+    if [[ -z "$KIT" ]]; then
+        # An app that takes BloodKit from Git has neither its folder nor its scripts. This bk brings the scripts.
+        grep -qs 'name:[[:space:]]*"bloodkit"' "$ROOT/package.lock" \
+            || die "the workspace $ROOT has no BloodKit in bloodkit/ or vendor/bloodkit/, and none from Git in its package.lock."
+        [[ "$BK_HOME" != "$ROOT" && -f "$BK_HOME/scripts/bk_app.py" ]] || die "use the bk of a BloodKit clone for an app that takes BloodKit from Git."
+        KIT="$(bk_app kit "$ROOT")" || exit 1
+        SCRIPTS="$BK_HOME/scripts"
+    fi
 }
 
-need_script() { [[ -f "$ROOT/scripts/$1" ]] || die "$ROOT/scripts/$1 is missing. Copy it from BloodKit's scripts folder."; }
+need_script() { [[ -f "$SCRIPTS/$1" ]] || die "$SCRIPTS/$1 is missing. Copy it from BloodKit's scripts folder."; }
 
 use_blood() {
     export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
@@ -165,30 +180,13 @@ cmd_dev() {
         *) misuse "'$1' is no platform. Use mac or ios." dev ;;
     esac
     need_workspace; need_script dev.sh; use_blood
-    exec "$ROOT/scripts/dev.sh" "$@"
-}
-
-# What the app's run-mac.sh or run-ios.sh gives to the build, one word a line. The dev loop reads it the same way.
-app_settings() {
-    /usr/bin/python3 -B - "$ROOT" "$1" <<'EOF'
-import os, sys
-root, platform = sys.argv[1:]
-sys.path.insert(0, os.path.join(root, "scripts"))
-import dev_loop
-args = []
-for flag, value in dev_loop.run_script_args(platform).items():
-    if flag in ("--app", "--icon"):
-        value = os.path.join(root, value)
-    # A line break would turn part of a setting into a separate command-line argument.
-    if any("\r" in arg or "\n" in arg for arg in (flag, value)):
-        sys.exit("bk: settings inherited from scripts/run-%s.sh must not contain CR or LF" % platform)
-    args.extend((flag, value))
-print(*args, sep="\n")
-EOF
+    if [[ "$SCRIPTS" != "$ROOT/scripts" ]]; then set -- "$@" --workspace "$ROOT"; fi
+    exec "$SCRIPTS/dev.sh" "$@"
 }
 
 cmd_build() {
-    local verb="$1" platform="${2:-}" own_app=0 device=0 skip_next=0 arg settings cmd
+    local verb="$1" platform="${2:-}" own_app="" own_entry=0 device=0 flag="" local_kit="" copy="" app_at="" arg settings cmd
+    local args=() full=()  # What was typed without --bloodkit, and the same with full paths
     if [[ "$verb" == archive && "$platform" != ios ]]; then misuse "it only makes archives for ios: bk archive ios." archive; fi
     case "$platform" in
         mac|ios) shift 2 ;;
@@ -196,44 +194,74 @@ cmd_build() {
         *) misuse "'$platform' is no platform. Use mac or ios." "$verb" ;;
     esac
     for arg in "$@"; do
-        if [[ "$skip_next" -eq 1 ]]; then
-            skip_next=0
+        if [[ -n "$flag" ]]; then
+            case "$flag" in
+                --bloodkit) [[ -n "$arg" ]] || break; local_kit="$arg"; flag=""; continue ;;
+                --app) own_app="$arg"; app_at="${#full[@]}" ;;
+            esac
+            args+=("$arg")
+            case "$flag" in
+                --app|--icon|--out-dir|--bloodkit-dir|--entitlements|--resource|--privacy-manifest) case "$arg" in /*|"") ;; *) arg="$PWD/$arg" ;; esac ;;
+            esac
+            full+=("$arg"); flag=""
             continue
         fi
         case "$arg" in
-            --app|--entry) own_app=1; skip_next=1 ;;
-            --name|--display-name|--bundle-id|--accent|--icon|--out-dir|--bloodkit-dir|--udid|--version|--build|--entitlements) skip_next=1 ;;
+            --bloodkit)
+                [[ "$verb" != archive ]] || misuse "an archive can't be built with --bloodkit, so that no release has a BloodKit that isn't published." archive
+                flag="$arg"; continue ;;
+            --entry) own_entry=1; flag="$arg" ;;
+            --app|--name|--display-name|--bundle-id|--accent|--icon|--out-dir|--bloodkit-dir|--udid|--version|--build|--entitlements) flag="$arg" ;;
             --framework|--resource)
                 [[ "$platform" == ios ]] || misuse "$arg is only for ios." "$verb"
-                skip_next=1 ;;
-            --team|--auth-key-path|--auth-key-id|--auth-issuer-id|--privacy-manifest) skip_next=1 ;;
+                flag="$arg" ;;
+            --team|--auth-key-path|--auth-key-id|--auth-issuer-id|--privacy-manifest) flag="$arg" ;;
             --device) device=1 ;;
             --sim) device=0 ;;
             --background-audio) [[ "$platform" == ios ]] || misuse "--background-audio is only for ios." "$verb" ;;
         esac
+        args+=("$arg"); full+=("$arg")
     done
+    if [[ "$flag" == --bloodkit ]]; then misuse "--bloodkit needs the folder of a BloodKit clone." "$verb"; fi
     local script="build-$platform.sh"
     if [[ "$verb" == archive ]]; then script=archive-ios.sh; fi
     need_workspace; need_script "$script"; use_blood
 
-    cmd=("$ROOT/scripts/$script")
+    if [[ -n "$local_kit" ]]; then
+        [[ "$IS_REPO" -eq 0 ]] || die "--bloodkit is for apps. This is BloodKit itself."
+        settings="$(bk_app copy "$ROOT" "$platform" "$local_kit")" || exit 1
+        { IFS= read -r copy; IFS= read -r KIT; } <<< "$settings"
+        SCRIPTS="$copy/scripts"; need_script "$script"
+        args=(${full[@]+"${full[@]}"})
+        if [[ -n "$app_at" ]]; then
+            own_app="$(cd "${full[$app_at]}" 2>/dev/null && pwd -P)" || die "there is no folder $own_app."
+            case "$own_app" in "$ROOT"/*) ;; *) die "with --bloodkit the app must be in $ROOT." ;; esac
+            args[$app_at]="$copy${own_app#"$ROOT"}"
+        fi
+    fi
+
+    cmd=("$SCRIPTS/$script")
     if [[ "$platform" == "ios" ]]; then cmd+=(--bloodkit-dir "$KIT"); fi
-    if [[ "$own_app" -eq 0 && "$IS_REPO" -eq 1 ]]; then
+    # Without this it would go beside the scripts
+    if [[ "$SCRIPTS" != "$ROOT/scripts" ]]; then cmd+=(--out-dir "$ROOT/build"); fi
+    if [[ -z "$own_app" && "$own_entry" -eq 0 && "$IS_REPO" -eq 1 ]]; then
         cmd+=(--app "$ROOT/examples/rows100k" --name Rows100k --bundle-id dev.bloodkit.rows100k)
         if [[ "$platform" == "ios" ]]; then cmd+=(--display-name "100k Rows"); fi
-    elif [[ "$own_app" -eq 0 ]]; then
-        need_script "run-$platform.sh"; need_script dev_loop.py
-        settings="$(app_settings "$platform")"
-        [[ "$settings" == *--app* ]] || die "$ROOT/scripts/run-$platform.sh names no --app. Give one to 'bk $verb $platform'."
-        while IFS= read -r arg; do cmd+=("$arg"); done <<< "$settings"
+    elif [[ "$own_entry" -eq 0 && ( -z "$own_app" || -f "$ROOT/bk.json" ) ]]; then
+        [[ -f "$ROOT/bk.json" || -f "$ROOT/scripts/run-$platform.sh" ]] \
+            || die "$ROOT has no bk.json. It names the app: see 'bk $verb --help', or give --app, --name and --bundle-id."
+        settings="$(bk_app settings "$ROOT" "$platform" "${copy:-$ROOT}" ${own_app:+"$own_app"})" || exit 1
+        [[ -n "$own_app" || "$settings" == *--app* ]] || die "$ROOT/scripts/run-$platform.sh names no --app. Give one to 'bk $verb $platform'."
+        while IFS= read -r arg; do if [[ -n "$arg" ]]; then cmd+=("$arg"); fi; done <<< "$settings"
     fi
+    if [[ -n "$copy" ]]; then cd "$copy"; fi  # blood takes the workspace that it is in
     if [[ "$verb" == "run" && "$platform$device" == "ios1" ]]; then
-        "${cmd[@]}" "$@"
+        "${cmd[@]}" ${args[@]+"${args[@]}"}
         echo "bk: built, but not started. To install it: xcrun devicectl device install app --device <DEVICE> <the .app above>" >&2
         return
     fi
     if [[ "$verb" == "run" ]]; then cmd+=(--run); fi
-    exec "${cmd[@]}" "$@"  # last, so they win over the ones above
+    exec "${cmd[@]}" ${args[@]+"${args[@]}"}  # last, so they win over the ones above
 }
 
 blood_check() { (cd "$ROOT" && blood check --all-errors "$@"); }
@@ -257,14 +285,19 @@ cmd_doctor() {
 
 cmd_shaders() {
     need_workspace; need_script compile-metallib.sh
+    [[ "$SCRIPTS" == "$ROOT/scripts" ]] || die "this app takes BloodKit from Git, with its shaders compiled. Change them in a clone, and build with --bloodkit."
     exec "$ROOT/scripts/compile-metallib.sh" --bloodkit-dir "$KIT"
 }
 
 cmd_version() {
     find_workspace || { cd "$BK_HOME"; need_workspace; }
     local rev="" stamp
+    if [[ -z "$KIT" ]] && grep -qs 'name:[[:space:]]*"bloodkit"' "$ROOT/package.lock"; then
+        KIT="$(bk_app kit "$ROOT" 2>/dev/null || true)"
+        rev="$(awk -F '"' '/name: "bloodkit"/ { here = 1 } here && $1 ~ /commit:/ { print substr($2, 1, 12); exit }' "$ROOT/package.lock")"
+    fi
     # A copy in vendor/ lies in the app's repository, whose revision says nothing about BloodKit
-    if [[ "$(git -C "$KIT" rev-parse --show-toplevel 2>/dev/null)" == "${KIT%/*}" ]]; then
+    if [[ -n "$KIT" && "$(git -C "$KIT" rev-parse --show-toplevel 2>/dev/null)" == "${KIT%/*}" ]]; then
         rev="$(git -C "$KIT" describe --always --dirty 2>/dev/null || true)"
     fi
     case "$KIT" in
@@ -319,7 +352,7 @@ check_headless() {
     step "native code, macosx" clang_result "$mac" mac
     step "native code, iphonesimulator" clang_result "$sim" sim
     step "native code, iphoneos" clang_result "$ios" ios
-    step "compiled shaders" "$ROOT/scripts/compile-metallib.sh" --check --bloodkit-dir "$KIT"
+    step "compiled shaders" "$SCRIPTS/compile-metallib.sh" --check --bloodkit-dir "$KIT"
     if [[ "$IS_REPO" -eq 1 ]]; then run_script test-text-wrapping.sh; fi
 }
 

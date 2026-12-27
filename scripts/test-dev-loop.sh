@@ -123,13 +123,13 @@ git -C "$APP" -c init.defaultBranch=main init -q
 # ---------------------------------------------------------------------------
 echo "=== [1/7] The loop: first start, idle, saves, mistakes ==="
 # ---------------------------------------------------------------------------
-# A package that apps share is listed first, and there is no run-mac.sh to say which one is the app.
+# A package that apps share is listed first, and there is no bk.json to say which one is the app.
 mkdir -p "$APP/shared/src" "$STATE"
 printf 'Package {\n    name: "shared"\n    caps: []\n}\n' > "$APP/shared/package.blood"
 printf 'namespace shared\n\npub fn twice(n: u64) -> u64 { n * 2u64 }\n' > "$APP/shared/src/shared.blood"
 TOOLCHAIN="$("$ROOT/scripts/workspace-toolchain.sh")"
 printf 'Workspace {\n    toolchain: "%s"\n    members: ["shared", "dev_loop_test", "vendor/*"]\n}\n' "$TOOLCHAIN" > "$APP/workspace.blood"
-mv "$APP/scripts/run-mac.sh" "$TMP/run-mac.sh"
+mv "$APP/bk.json" "$TMP/bk.json"
 # A lock left behind, with the number of a process that runs but isn't ours.
 echo 1 > "$DEV/lock"
 
@@ -254,9 +254,9 @@ def sleep(seconds):
     if now[0] > 110.0: open(ready, "w").close()
 class Clock: monotonic = staticmethod(lambda: now[0]); sleep = staticmethod(sleep)
 class Loop:
-    members, file, watch_app = {}, (lambda self, name: ready), (lambda self: True)
+    file, watch_app, look = (lambda self, name: ready), (lambda self: True), (lambda self: {})
     class device: where = "in a slow simulator"
-dev_loop.time, dev_loop.look = Clock, lambda members: {}
+dev_loop.time = Clock
 # Built in 3 s and started 97 s later. The first frame comes 10 s after that.
 sys.exit(0 if dev_loop.Loop.wait_for_frame(Loop(), 0.0, 3.0, {}) else 1)
 EOF
@@ -315,9 +315,18 @@ sed -i '' 's/^  <key>CFBundleIdentifier<\/key>/  <key>NSCameraUsageDescription<\
 &/' "$APP/scripts/bundle-app.sh"
 wait_for 90 "a start after a change to the bundle" said "ready in" 4
 plist_has "To scan" || fail "the app runs with the old Info.plist"
-sed 's/ --run$/ --accent 8B3DFF --run/' "$TMP/run-mac.sh" > "$APP/scripts/run-mac.sh"
+sed 's/^{$/{ "accent": "8B3DFF",/' "$TMP/bk.json" > "$APP/bk.json"
 wait_for 90 "a start with an accent color" said "ready in" 5
+plist_has "NSAccentColorName" || fail "the accent color in bk.json wasn't taken"
+echo '{ "nmae": "DevLoopTest" }' > "$APP/bk.json"
+wait_for 10 "word of a mistake in bk.json" said 'there is no setting "nmae"' 1
+[[ -f "$STATE/error.txt" && -n "$(app_pid)" ]] || fail "a mistake in bk.json must show on top of the running app"
+# An app from before bk.json
+rm "$APP/bk.json"
+echo '"$ROOT/scripts/build-mac.sh" --app "$ROOT/dev_loop_test" --name DevLoopTest --accent FF0000 --run' > "$APP/scripts/run-mac.sh"
+wait_for 90 "a start with run-mac.sh" said "ready in" 6
 plist_has "NSAccentColorName" || fail "the accent color in run-mac.sh wasn't taken"
+rm "$APP/scripts/run-mac.sh"
 pass "a new key in the Info.plist and a new accent color are there after a reload"
 stop_loop
 wait_for 5 "the app to end with the loop" gone
@@ -326,7 +335,7 @@ pass "a crash of the app is told and the next save starts it; ending the loop en
 # ---------------------------------------------------------------------------
 echo "=== [4/7] What the app keeps ==="
 # ---------------------------------------------------------------------------
-mv "$TMP/run-mac.sh" "$APP/scripts/run-mac.sh"
+mv "$TMP/bk.json" "$APP/bk.json"
 cat > "$SRC/state.blood" <<'EOF'
 namespace dev_loop_test
 
@@ -701,6 +710,7 @@ pass "the error shows on a sheet too, all of it, and the sheet works afterwards;
 
 # A page of forms and lists whose rows are as high as their text. A new start knows none of the heights, so the page has to
 # go back to the row that was at the top of the screen, and not to where that row was.
+cp "$SRC/draw.blood" "$TMP/two_pages.blood"
 cat > "$SRC/draw.blood" <<'EOF'
 namespace dev_loop_test
 
@@ -785,7 +795,7 @@ grep -q "✗.*Xcode" "$TMP/doctor.log" || fail "doctor.sh doesn't report a broke
     || { cat "$TMP/doctor.log" >&2; fail "doctor.sh advises something else than DEVELOPER_DIR when only that is broken"; }
 DOC="$TMP/ws"
 mkdir -p "$DOC/scripts"
-cp "$ROOT/scripts/doctor.sh" "$ROOT/scripts/dev_loop.py" "$DOC/scripts/"
+cp "$ROOT/scripts/doctor.sh" "$ROOT/scripts/"{dev_loop,bk_app}.py "$DOC/scripts/"
 doctor_pin() {
     doctor env > "$TMP/doctor.log"
     if grep -Eq "Traceback|Cannot read iOS Simulator devices" "$TMP/doctor.log"; then
@@ -823,6 +833,7 @@ sim_app() { xcrun simctl spawn "$SIM_UDID" launchctl list | grep "$TEST_BUNDLE" 
 sim_gone() { ! sim_app; }
 start_ios() { : > "$LOG"; /bin/bash "$APP/scripts/dev.sh" ios --udid "$SIM_UDID" "$@" >"$LOG" 2>&1 & LOOP=$!; }
 
+cp "$TMP/two_pages.blood" "$SRC/draw.blood"
 start_ios --reset-state
 wait_for 240 "the app in the simulator" said "ready in" 1
 echo "// ios" >> "$SRC/draw.blood"

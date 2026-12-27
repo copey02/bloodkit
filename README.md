@@ -128,6 +128,9 @@ cd ../my-app
 ./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # Make build/MyApp.xcarchive with your 1024x1024 icon
 ```
 
+`bk.json` in the new app has its name and bundle ID, and takes its icon, accent color, frameworks and more. See
+[the app's settings](docs/API.md#the-apps-settings-bkjson).
+
 **`bk archive ios` is experimental** until end-to-end App Store Connect processing is verified.
 The command above works offline. Add `--export --team TEAM_ID` to produce `build/MyApp.ipa` or
 `--upload --team TEAM_ID` to upload directly. Both contact Apple through Xcode. Only

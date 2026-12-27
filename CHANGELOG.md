@@ -22,6 +22,13 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 - 2026-12-27: Accept `--framework NAME`, `--resource PATH` and a layered `--icon App.icon` from Icon Composer in
   `bk build ios`, `bk run ios` and `bk archive ios`.
+- 2026-12-27: Add `bk.json`, one file for an app's name, bundle ID, icon, accent color, frameworks, resources, entitlements
+  and background audio. `bk dev`, `run`, `build` and `archive` all read it, and `bk new` writes it in place of
+  `scripts/run-mac.sh` and `scripts/run-ios.sh`. Apps without one keep using those scripts. When you copy new scripts into
+  an app, `scripts/bk_app.py` belongs with them.
+- 2026-12-27: Add `--bloodkit DIR` to `bk dev`, `bk run` and `bk build`, to try a local BloodKit clone in an app without
+  changing the app's files. `bk dev` also reloads when the clone is saved.
+- 2026-12-27: Let `bk` work in an app that takes BloodKit from Git, and let `bk dev ios` take `--framework` and `--resource`.
 
 ## [0.4.0] - 2026-12-27
 

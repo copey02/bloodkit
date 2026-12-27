@@ -42,7 +42,7 @@ test_usage() {
     local c
     cd "$ROOT"
     for c in bin/bk scripts/build-ios.sh scripts/archive-ios.sh scripts/test-bk-cli.sh; do /bin/bash -n "$ROOT/$c"; done
-    PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$ROOT/scripts/dev_loop.py"
+    PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$ROOT/scripts/dev_loop.py" "$ROOT/scripts/bk_app.py"
     [[ -x "$ROOT/bin/bk" ]] || { echo "FAIL  bin/bk is not executable"; return 1; }
     expect "bk --help" 0 "Usage: bk <command>" bk --help
     expect "bk without a command" 2 "Usage: bk <command>" bk
@@ -151,7 +151,7 @@ test_app() {
     rm field_notes/src/field_notes_tests.blood
     expect "app: check" 0 "bk check: all 6 passed." ./bin/bk check
 
-    # Its name and bundle id come from its run-mac.sh. From a folder further down, with the output where it was asked for.
+    # Its name and bundle id come from its bk.json. From a folder further down, with the output where it was asked for.
     cd field_notes/src
     expect "app: build mac with an inherited deployment target" 0 "Bundling Field Notes.app" \
         env MACOSX_DEPLOYMENT_TARGET=26.0 "$own" build mac --out-dir ../../out --accent 8B3DFF
@@ -337,7 +337,7 @@ import dev_loop
 
 def rebuild(loop):
     for _ in range(2):
-        assert loop.make(dev_loop.look(loop.members))
+        assert loop.make(loop.look())
         assert "[--background-audio]" in dev_loop.read(loop.dir + "/build.log")
     return 0
 
@@ -351,14 +351,14 @@ PY
     expect "shaders" 0 "compile-metallib.sh [--bloodkit-dir] [$app/vendor/bloodkit]" bk shaders
     expect "app: run mac" 0 "[--app] [$app/args_app] [--name] [Args App] [--bundle-id] [com.example.args] [--run] [--accent] [8B3DFF]" \
         bk run mac --accent 8B3DFF
-    expect "app: run ios" 0 "[--display-name] [Args App] [--bundle-id] [com.example.args] [--run]" bk run ios
+    expect "app: run ios" 0 "[--name] [Args App] [--bundle-id] [com.example.args] [--run]" bk run ios
     expect "app: run ios --device doesn't start it" 0 "built, but not started" bk run ios --device
     expect "app: build mac doesn't start it" 0 "[com.example.args] [--out-dir] [o p]" bk build mac --out-dir "o p"
     expect "app: Mac name looks like an iOS flag" 0 "[--name] [--background-audio]" bk build mac --name '--background-audio'
     expect "app: iOS name preserves launch" 0 "[--run] [--name] [--device]" bk run ios --name '--device'
     expect "app: display name preserves defaults" 0 "[com.example.args] [--display-name] [--app]" bk build ios --display-name '--app'
     expect "app: archive ios" 0 \
-        "archive-ios.sh [--bloodkit-dir] [$app/vendor/bloodkit] [--app] [$app/args_app] [--name] [Args App] [--display-name] [Args App] [--bundle-id] [com.example.args] [--version] [1.2]" \
+        "archive-ios.sh [--bloodkit-dir] [$app/vendor/bloodkit] [--app] [$app/args_app] [--name] [Args App] [--bundle-id] [com.example.args] [--version] [1.2]" \
         bk archive ios --version 1.2
     expect "app: versions and entitlements keep the app" 0 "[com.example.args] [--version] [2.0] [--build] [7] [--entitlements] [--app]" \
         bk build ios --version 2.0 --build 7 --entitlements --app
@@ -406,12 +406,129 @@ PY
     expect "repository: a test that fails" 1 "FAIL  test-mac-one.sh" bk check --mac
 }
 
+# bk.json, --bloodkit and the apps from before them, with build scripts that only print what they got.
+test_settings() {
+    local app="$TMP/set/my app" clone="$TMP/set/clone" f c bad
+    mkdir -p "$TMP/set"
+    "$ROOT/scripts/new-app.sh" "Set App" com.example.set "$app" > /dev/null
+    for f in build-mac.sh build-ios.sh archive-ios.sh; do print_arguments "$app/scripts/$f"; done
+    cd "$app"
+    mkdir -p assets other sub
+    touch assets/words.bin assets/icon.png app.entitlements
+    cp set_app/package.blood other/
+    config() { printf '%s\n' "$1" > bk.json; }
+    local base='"app": "set_app", "name": "Set App", "bundle_id": "com.example.set"'
+    local all="[--app] [$app/set_app] [--name] [Set App] [--display-name] [Set] [--bundle-id] [com.example.set] [--accent] [8B3DFF] [--icon] [$app/assets/icon.png] [--entitlements] [$app/app.entitlements] [--framework] [MediaPlayer] [--framework] [CoreMotion] [--resource] [$app/assets/words.bin] [--background-audio]"
+    config "{ $base, \"display_name\": \"Set\", \"accent\": \"8B3DFF\", \"icon\": \"assets/icon.png\", \"ios\": { \"background_audio\": true,
+        \"frameworks\": [\"MediaPlayer\", \"CoreMotion\"], \"resources\": [\"assets/words.bin\"], \"entitlements\": \"app.entitlements\" },
+        \"mac\": { \"app\": \"other\", \"name\": \"Set Mac\" } }"
+    # A script from before, which must not be looked at
+    echo '"$ROOT/scripts/build-ios.sh" --app "$ROOT/old" --name Old --bundle-id com.example.old --accent 000000 --icon old.png' > scripts/run-ios.sh
+    for c in build run archive; do expect "bk.json: $c ios" 0 "$all" ./bin/bk "$c" ios; done
+    expect "bk.json: the Mac's own app, without what is for iOS" 0 \
+        "build-mac.sh [--app] [$app/other] [--name] [Set Mac] [--bundle-id] [com.example.set] [--accent] [8B3DFF] [--small]" ./bin/bk build mac --small
+    expect "bk.json: options come last and win, or add to a list" 0 "$all [--name] [Other] [--framework] [WebKit] [--accent] [112233]" \
+        ./bin/bk build ios --name Other --framework WebKit --accent 112233
+    (cd sub; expect "bk.json: the same app by name keeps its settings" 0 "$all [--app] [../set_app]" ../bin/bk build ios --app ../set_app)
+    expect "bk.json: another app starts without settings" 0 "[$app/vendor/bloodkit] [--app] [other] [--small]" ./bin/bk build ios --app other --small
+    expect "bk.json: an entry point starts without settings" 0 "[$app/vendor/bloodkit] [--entry] [x.main] [--small]" ./bin/bk build ios --entry x.main --small
+
+    refused() { config "$2"; for c in build archive; do expect "bk.json refused, $c: $1" 1 "$3" ./bin/bk "$c" ios; done; }
+    refused "no JSON" '{ "app": ' "bk.json can't be read"
+    refused "a list" '[]' "it must be an object"
+    refused "unknown setting" "{ $base, \"nmae\": \"x\" }" 'there is no setting "nmae"'
+    refused "unknown iOS setting" "{ $base, \"ios\": { \"framework\": [] } }" 'there is no setting "ios.framework"'
+    refused "unknown Mac setting" "{ $base, \"mac\": { \"x\": 1 } }" 'there is no setting "mac.x"'
+    refused "iOS setting at the top" "{ $base, \"frameworks\": [] }" '"frameworks" belongs in "ios"'
+    refused "iOS setting for the Mac" "{ $base, \"mac\": { \"icon\": \"x.png\" } }" '"mac.icon" has no use'
+    refused "a setting twice" "{ $base, \"name\": \"Other\" }" '"name" is there twice'
+    refused "nothing named" '{}' '"app" is missing'
+    refused "no bundle id" '{ "app": "set_app", "name": "Set App" }' '"bundle_id" is missing'
+    refused "number for a text" "{ $base, \"accent\": 123456 }" '"accent" must be a text'
+    refused "text for yes or no" "{ $base, \"ios\": { \"background_audio\": \"no\" } }" '"ios.background_audio" must be true or false'
+    refused "text for a list" "{ $base, \"ios\": { \"resources\": \"assets\" } }" '"ios.resources" must be a list of texts'
+    refused "number in a list" "{ $base, \"ios\": { \"frameworks\": [1] } }" '"ios.frameworks" must be a list of texts'
+    refused "section that is a list" "{ $base, \"ios\": [] }" '"ios" must be an object'
+    refused "empty text" "{ $base, \"accent\": \"\" }" '"accent" must not be empty'
+    refused "missing app" '{ "app": "nope", "name": "Set App", "bundle_id": "com.example.set" }' '"app" names nope'
+    refused "missing icon" "{ $base, \"icon\": \"nope.png\" }" '"icon" names nope.png'
+    refused "missing resource" "{ $base, \"ios\": { \"resources\": [\"nope\"] } }" '"resources" names nope'
+    refused "full path" "{ $base, \"icon\": \"/tmp/icon.png\" }" 'must be relative to bk.json'
+    for bad in '\n--upload\n--team\nTEAM123456' '\r--upload' '\u0000' '\ud800'; do
+        refused "name with $bad" "{ \"app\": \"set_app\", \"name\": \"Set${bad}\", \"bundle_id\": \"com.example.set\" }" 'CR, LF, NUL'
+        refused "resource with $bad" "{ $base, \"ios\": { \"resources\": [\"assets${bad}\"] } }" 'CR, LF, NUL'
+    done
+    refused "name like an option" '{ "app": "set_app", "name": "--upload", "bundle_id": "com.example.set" }' 'must not start with a dash'
+    refused "framework like an option" "{ $base, \"ios\": { \"frameworks\": [\"--upload\"] } }" 'must not start with a dash'
+    config "{ $base, \"app\": \"nope\" }"
+    expect "bk.json refused by the dev loop" 1 '[dev] error: bk.json: "app" is there twice' ./bin/bk dev mac --once
+
+    rm bk.json
+    expect "without bk.json: the run script" 0 "[--app] [$app/old] [--name] [Old] [--bundle-id] [com.example.old] [--accent] [000000] [--icon] [$app/old.png]" \
+        ./bin/bk build ios
+    expect "with neither" 1 "has no bk.json" ./bin/bk build mac
+
+    # Another BloodKit, in a copy of the app
+    config "{ $base, \"icon\": \"assets/icon.png\", \"ios\": { \"resources\": [\"assets/words.bin\"] } }"
+    mkdir -p "$clone/scripts"
+    cp -R vendor/bloodkit "$clone/bloodkit"
+    echo '// from the clone' >> "$clone/bloodkit/src/app.blood"
+    for f in build-mac.sh build-ios.sh; do print_arguments "$clone/scripts/$f"; done
+    find . -type f -not -path './build/*' -exec cksum {} + | sort > "$TMP/set/before"
+    local copy="$app/build/.local/ios"
+    for c in "$clone" "$clone/bloodkit"; do
+        (cd sub; expect "--bloodkit: ${c##*/}" 0 "[--bloodkit-dir] [$copy/vendor/bloodkit] [--out-dir] [$app/build] [--app] [$copy/set_app] [--name] [Set App] [--bundle-id] [com.example.set] [--icon] [$app/assets/icon.png] [--resource] [$app/assets/words.bin] [--out-dir] [$app/sub/o p] [--name] [--app]" \
+            ../bin/bk build ios --out-dir "o p" --bloodkit "$c" --name --app)
+    done
+    grep -q 'from the clone' "$copy/vendor/bloodkit/src/app.blood" || { echo "FAIL  --bloodkit: the copy has the app's own BloodKit"; return 1; }
+    (cd sub; expect "--bloodkit: the app by name" 0 "[$app/assets/words.bin] [--run] [--app] [$copy/set_app]" ../bin/bk run ios --bloodkit "$clone" --app ../set_app)
+    expect "--bloodkit: an app from outside" 1 "the app must be in" ./bin/bk build ios --bloodkit "$clone" --app "$clone/bloodkit"
+    find . -type f -not -path './build/*' -exec cksum {} + | sort | diff "$TMP/set/before" - || { echo "FAIL  --bloodkit changed the app"; return 1; }
+    echo "ok    --bloodkit leaves the app's files alone"
+    expect "--bloodkit: nothing there" 1 "there is no BloodKit in $app/sub" ./bin/bk build mac --bloodkit "$app/sub"
+    expect "--bloodkit without a folder" 2 "--bloodkit needs the folder" ./bin/bk run mac --bloodkit
+    for c in build dev; do expect "$c --bloodkit with an empty one" 2 "--bloodkit needs the folder" ./bin/bk "$c" mac --bloodkit ""; done
+    expect "--bloodkit for an archive" 2 "an archive can't be built with --bloodkit" ./bin/bk archive ios --bloodkit "$clone" --version 1.0
+}
+
+# An app that has neither BloodKit's folder nor its scripts, only a Git dependency.
+test_git_app() {
+    local app="$TMP/git/app" sdk="$TMP/git/sdk" kit
+    export GIT_ALLOW_PROTOCOL=file
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    mkdir -p "$sdk"
+    "$ROOT/scripts/new-app.sh" "Git App" com.example.git "$app" > /dev/null
+    mv "$app/vendor/bloodkit" "$sdk/bloodkit"
+    git -C "$sdk" init -q
+    git -C "$sdk" -c core.excludesFile=/dev/null add bloodkit
+    git -C "$sdk" -c user.name=copey02 -c user.email=copey02@users.noreply.github.com -c commit.gpgsign=false commit -q -m BloodKit
+    cd "$app"
+    rm -rf scripts bin vendor
+    sed -i '' 's|, "vendor/bloodkit"||' workspace.blood
+    sed -i '' "s|name: \"bloodkit\",|name: \"bloodkit\", source: .Git { url: \"file://$sdk\", rev: \"$(git -C "$sdk" rev-parse HEAD)\", path: \"bloodkit\" },|" git_app/package.blood
+    export PATH="$HOME/.blood/bin:$PATH"
+    expect "Git app: no lock yet" 1 "none from Git in its package.lock" bk build mac
+    blood pkg lock > /dev/null 2>&1
+    cksum package.lock workspace.blood git_app/package.blood > "$TMP/git/before"
+    expect "Git app: version" 0 "BloodKit:         $(git -C "$sdk" rev-parse HEAD | cut -c 1-12) ($BLOOD_CACHE_DIR" bk version
+    expect "Git app: build ios" 0 "Built sim bundle: $app/build/ios-sim/Git App.app" bk build ios --dev-release
+    expect "Git app: no shaders to compile" 1 "takes BloodKit from Git" bk shaders
+    kit="$TMP/git/clone"
+    cp -R "$sdk/bloodkit" "$kit"
+    echo 'pub fn only_in_the_clone() -> u64 { 7u64 }' >> "$kit/src/app.blood"
+    printf 'namespace git_app\n\npub fn seven() -> u64 { bloodkit.only_in_the_clone() }\n' > git_app/src/seven.blood
+    expect "Git app: the published BloodKit lacks it" 1 "only_in_the_clone" bk build ios --dev-release
+    expect "Git app: a clone in its place" 0 "Built sim bundle: $app/build/ios-sim/Git App.app" bk build ios --dev-release --bloodkit "$kit"
+    cksum package.lock workspace.blood git_app/package.blood | diff "$TMP/git/before" - || { echo "FAIL  Git app: a build changed it"; return 1; }
+    echo "ok    Git app: its lock and packages stay as they are"
+}
+
 # Exercise run and dev --once with a fake compiler, signer and simulator inventory.
 test_simulators() {
     mkdir -p "$TMP/sims"
     cd "$TMP/sims"
     mkdir -p scripts bloodkit/{dev,ios} .blood/bin examples/rows100k
-    cp "$ROOT/scripts/"{app-metadata.sh,build-ios.sh,dev.sh,dev_loop.py,doctor.sh} scripts/
+    cp "$ROOT/scripts/"{app-metadata.sh,build-ios.sh,dev.sh,dev_loop.py,bk_app.py,doctor.sh} scripts/
     cp "$ROOT/workspace.blood" .
     echo 'name: "bloodkit"' > bloodkit/package.blood
     echo 'name: "rows100k"' > examples/rows100k/package.blood
@@ -594,7 +711,7 @@ print_arguments() {
 
 # None of them shares a workspace with another, so they run at the same time.
 PIDS=()
-for t in test_usage test_arguments test_simulators test_repo test_app test_app_names test_broken_app; do
+for t in test_usage test_arguments test_settings test_git_app test_simulators test_repo test_app test_app_names test_broken_app; do
     ( "$t" ) > "$TMP/$t.out" 2>&1 &
     PIDS+=($!)
 done
