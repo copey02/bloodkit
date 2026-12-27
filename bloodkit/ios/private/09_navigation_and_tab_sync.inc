@@ -567,7 +567,9 @@
                             if (pushVCs.count == nav.viewControllers.count + 1) {
                                 [nav pushViewController:topPush animated:anim];
                             } else {
-                                [nav setViewControllers:pushVCs animated:anim];
+                                // UIKit puts off several pages at once when they slide in, and has fewer than the app until then, as if
+                                // somebody had gone back. After a fold they were open already, so nothing has to slide.
+                                [nav setViewControllers:pushVCs animated:NO];
                             }
                             s.suppressPopEvent = NO;
                         });
@@ -584,7 +586,7 @@
                             if (pushVCs.count == nav.viewControllers.count + 1) {
                                 [nav pushViewController:pushVCs.lastObject animated:anim];
                             } else {
-                                [nav setViewControllers:pushVCs animated:anim];
+                                [nav setViewControllers:pushVCs animated:NO];
                             }
                             s.suppressPopEvent = NO;
                         });
