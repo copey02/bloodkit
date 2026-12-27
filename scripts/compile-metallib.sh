@@ -57,7 +57,7 @@ FAILED=0
 
 compile() {
     local sdk="$1" min="$2" output="$3"
-    if ! xcrun --sdk "$sdk" --show-sdk-path >/dev/null 2>&1; then
+    if [[ "$sdk" != macosx ]] && ! xcrun --sdk "$sdk" --show-sdk-path >/dev/null 2>&1; then
         if [[ -n "${CI:-}" || "$sdk" == macosx ]]; then
             echo "Error: $sdk SDK not found" >&2
             FAILED=1
