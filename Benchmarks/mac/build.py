@@ -31,6 +31,8 @@ def build(tmp, trace, wheel_drawable=False, present_hz=0):
         host = tmp
         # Clang resolves #embed relative to bloodkit_metal.m.
         shutil.copyfile(MAC / "shaders.metallib", tmp / "shaders.metallib")
+        # window_state.inc includes this header relative to its own folder.
+        shutil.copyfile(MAC / "bloodkit_event_ring.h", tmp / "bloodkit_event_ring.h")
         header = '#import "bloodkit_internal.h"'
         include = (header, header + '\n#import "trace.h"')
         shadow(tmp, "bloodkit_appkit.m", [include])
