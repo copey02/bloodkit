@@ -12,7 +12,7 @@ export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
 ## Main check suites
 
 ```sh
-./bin/bk check              # Type checks, unit tests, native hosts (all 3 SDKs), shaders; opens no window
+./bin/bk check              # Type checks, unit tests, native hosts (all 3 SDKs), shaders, text wrapping; opens no window
 ./bin/bk check --mac        # Background AppKit windows and pixel tests
 ./bin/bk check --ios        # iOS build cache and UIKit host tests on this Mac
 ./bin/bk check --all        # All three groups, without a simulator
@@ -35,6 +35,9 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-ios-archive.sh               # Also an app without options, and awkward app names
 ./scripts/test-ios-archive.sh --quick       # One real archive and one with --small, as on pull requests
 
+# Needs a GPU, opens no window. Part of ./bin/bk check and CI
+./scripts/test-text-wrapping.sh        # Line breaks match TextKit at any width, and memory warnings drop cached layouts
+
 # A booted iOS Simulator
 ./scripts/test-ios-swipe-scroll-sim.sh            # Swipe rows, scroll, VoiceOver, and split selection
 ./scripts/test-ios-button-row-sim.sh --udid UDID  # Dynamic Type while the app runs
@@ -54,7 +57,6 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-mac-scroll-together.sh  # Check that text and controls move together
 ./scripts/test-mac-focus.sh            # Text fields, caret, and Tab
 ./scripts/test-mac-empty-state.sh      # Long empty-state text, list headers, and VoiceOver headings
-./scripts/test-text-wrapping.sh        # Line breaks match TextKit at any width, and memory warnings drop cached layouts
 ./scripts/test-mac-toolbar.sh          # Toolbar buttons with and without a symbol
 
 # Add --ios to run these with UIKit on this Mac
