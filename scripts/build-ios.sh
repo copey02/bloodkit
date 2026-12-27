@@ -101,14 +101,16 @@ if [[ -z "$ENTRY" ]]; then
     exit 1
 fi
 
+# The oldest iOS an app runs on: for the compilers, Info.plist and the asset catalogue
+MIN_IOS="17.0"
 if [[ "$MODE" == "sim" ]]; then
     SDK="iphonesimulator"
-    TARGET="arm64-apple-ios17.0-simulator"
+    TARGET="arm64-apple-ios${MIN_IOS}-simulator"
     OUT_DIR="$OUT_ROOT/ios-sim"
     METALLIB="$BLOODKIT_DIR/ios/shaders_iossim.metallib"
 else
     SDK="iphoneos"
-    TARGET="arm64-apple-ios17.0"
+    TARGET="arm64-apple-ios${MIN_IOS}"
     OUT_DIR="$OUT_ROOT/ios-device"
     METALLIB="$BLOODKIT_DIR/ios/shaders_ios.metallib"
 fi
@@ -311,6 +313,7 @@ cat > "$APP_DIR/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSRequiresIPhoneOS</key><true/>
+    <key>MinimumOSVersion</key><string>${MIN_IOS}</string>
     <key>ITSAppUsesNonExemptEncryption</key><false/>
     <key>UIRequiredDeviceCapabilities</key>
     <array><string>arm64</string></array>
@@ -369,7 +372,7 @@ if [[ "$BACKGROUND_AUDIO" -eq 1 ]]; then
 fi
 
 if [[ -n "$ACCENT" ]]; then
-    "$ROOT/scripts/accent-color.sh" "$ACCENT" "$SDK" 17.0 "$APP_DIR" "$APP_DIR/Info.plist"
+    "$ROOT/scripts/accent-color.sh" "$ACCENT" "$SDK" "$MIN_IOS" "$APP_DIR" "$APP_DIR/Info.plist"
 fi
 
 plutil -lint -s "$APP_DIR/Info.plist"
