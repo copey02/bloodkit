@@ -2,6 +2,7 @@
 
 Run the [Mac input and presentation tests](mac/README.md) on a Mac with a visible display.
 The [album grid comparison](albums/README.md) exercises both AppKit and Mac Catalyst with 320 local covers.
+The [layout benchmark](layout/README.md) times window resizes, 100,000 rows of mixed heights and fold transitions without opening a window.
 The [results](RESULTS.md) include both platforms and the limits of each measurement.
 
 ## iOS Simulator
