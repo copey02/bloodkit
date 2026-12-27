@@ -1,0 +1,256 @@
+/// Many canvases on one page, canvases that come and go for ever, and an app that chooses a height by the width of a canvas in a
+/// sheet or cover. The host that records what is shown is in `ui_canvas_width_tests.blood`.
+namespace bloodkit
+
+priv struct LimitWin {
+    // Canvases on the page, and in a sheet over it
+    page_n: u64
+    sheet_n: u64
+    // The inspector shows this item, with a canvas of its own
+    item: u64
+    // A sheet or cover whose canvas is as high as its last width says
+    modal: str
+    kept_w: f32
+    // One more row above the canvas in every `draw`, so its place is always a new one
+    restless: bool
+    draws: u64
+    // How many canvases of the last `draw` were told another width than this
+    want_page_w: f32
+    want_sheet_w: f32
+    wrong: u64
+}
+
+priv fn limit_win() -> LimitWin {
+    LimitWin { page_n: 0u64, sheet_n: 0u64, item: 0u64, modal: "", kept_w: 0.0, restless: false, draws: 0u64, want_page_w: 0.0, want_sheet_w: 0.0, wrong: 0u64 }
+}
+
+priv fn limit_height(w: f32) -> f32 { if w >= 450.0 { 120.0 } else { 240.0 } }
+
+priv fn limit_modal_form(mut f: Form<str>, mut win: LimitWin) {
+    f.section("") { s =>
+        if win.restless { for i in 0..win.draws { s.text("Row ${i}") } }
+        let h = limit_height(win.kept_w)
+        s.canvas("wave", h, "") { cv =>
+            win.kept_w = cv.width
+            // The host reports how wide the marker is, so this tells the height the shown frame was planned with
+            cv.rect(0.0, 0.0, cv.height, 7.0, 0.0, .Blue)
+        }
+    }
+}
+
+priv fn limit_draw(mut data: u32, mut win: LimitWin, mut app: App<str>) {
+    win.draws = win.draws + 1u64
+    win.wrong = 0u64
+    app.destination("home", "Home", "house") { d =>
+        d.form { f => f.section("") { s =>
+            s.text("Page")
+            for i in 0..win.page_n {
+                s.canvas("c${i}", 10.0, "") { cv =>
+                    if (cv.width - win.want_page_w).abs() >= 0.5 { win.wrong = win.wrong + 1u64 }
+                    cv.rect(0.0, 0.0, cv.width, 7.0, 0.0, .Blue)
+                }
+            }
+        } }
+        if win.item > 0u64 {
+            d.detail("item${win.item}", "Item") { p => p.form { f => f.section("") { s => s.canvas("level", 10.0, "") { cv => cv.rect(0.0, 0.0, cv.width, 9.0, 0.0, .Blue) } } } }
+        }
+    }
+    if win.sheet_n > 0u64 {
+        app.sheet("many", "Many") { sh =>
+            sh.cancel("cancel")
+            sh.form { f => f.section("") { s =>
+                for i in 0..win.sheet_n {
+                    s.canvas("s${i}", 10.0, "") { cv => if (cv.width - win.want_sheet_w).abs() >= 0.5 { win.wrong = win.wrong + 1u64 } }
+                }
+            } }
+        }
+    }
+    if win.modal == "sheet" { app.sheet("edit", "Edit") { sh => sh.cancel("cancel"); sh.form { f => limit_modal_form(mut f, mut win) } } }
+    if win.modal == "cover" { app.cover("play") { c => c.form { f => limit_modal_form(mut f, mut win) } } }
+}
+
+priv fn limit_on(mut data: u32, mut win: LimitWin, move msg: str, mut fx: Effects<str>) {}
+
+priv fn limit_mac() -> (u64, u64) needs { BkHost, CanvasTestHost } {
+    let host = AppHost.new()
+    let h = app_host_new_window(mut host, WindowConfig.headless("Limit", 900.0, 700.0), "")
+    CanvasTestHost.surface(h, WINDOW, 900.0, 700.0)
+    CanvasTestHost.surface(h, SHEET, MAC_SHEET_W, 300.0)
+    let state: UiMacMultiState<u32, LimitWin, str> = UiMacMultiState {
+        app_name: "Limit", bundle_id: "dev.bloodkit.test.limit", data: 0u32, slots: Vec.new(), timers: UiAppTimers.new<str>(),
+    }
+    ui_mac_add_slot(mut state, h, false, limit_win())
+    (std.hot.box_new<LiveMultiAppBox<UiMacMultiState<u32, LimitWin, str>>>(LiveMultiAppBox { state: move state, host: move host }), h)
+}
+
+priv fn limit_look(bh: u64, look: (mut UiMacWindowSlot<LimitWin, str>) -> ()) {
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, LimitWin, str>>>(bh) else { assert(false); return }
+    look(mut bx.state.slots[0])
+    std.hot.box_put<LiveMultiAppBox<UiMacMultiState<u32, LimitWin, str>>>(bh, move bx)
+}
+
+priv fn limit_mac_close(bh: u64) needs { BkHost } {
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, LimitWin, str>>>(bh) else { assert(false); return }
+    app_host_destroy_all(mut bx.host)
+}
+
+priv fn limit_ios(w: f32) -> UiIosSceneBox<u32, LimitWin, str> needs { BkHost, CanvasTestHost } {
+    let bx: UiIosSceneBox<u32, LimitWin, str> = UiIosSceneBox {
+        data: 0u32, win_state: limit_win(),
+        host: IOSHostState.from_window(window_create(WindowConfig.headless("Limit", w, 1000.0))),
+        rt: UiWindowRuntime.new("Limit", "dev.bloodkit.test.limit"), q: UiMsgQueue.new<str>(), timers: UiAppTimers.new<str>(),
+    }
+    bx.rt.platform = PLATFORM_IOS
+    let handle = bx.host.win.handle
+    CanvasTestHost.surface(handle, WINDOW, w, 1000.0)
+    CanvasTestHost.surface(handle, PAGE, w, 1000.0)
+    CanvasTestHost.surface(handle, LIST_COLUMN, 320.0, 1000.0)
+    CanvasTestHost.surface(handle, DETAIL_COLUMN, w - 320.0, 1000.0)
+    CanvasTestHost.surface(handle, SHEET, if w > 580.0 { 580.0 } else { w }, 940.0)
+    CanvasTestHost.surface(handle, COVER, w, 1000.0)
+    bx
+}
+
+/// What a frame took. One with a new canvas may plan twice more, for the width and for what the app makes of it.
+priv fn limit_check(what: str, draws: u64, most: u64, wrong: u64) needs { std.sys.Stdio } {
+    let ok = draws <= most && wrong == 0u64
+    if !ok { std.sys.Stdio.eprintln("${what}: ${draws} draws, ${wrong} canvases told another width") }
+    assert(ok)
+}
+
+test "canvas page with more canvases than a window remembers is still drawn once a frame" {
+    provide { BkHost, CanvasTestHost, std.sys.Host } {
+        for (page_n, sheet_n) in [(1u64, 0u64), (128u64, 0u64), (129u64, 0u64), (300u64, 0u64), (100u64, 100u64)] {
+            let (bh, h) = limit_mac()
+            limit_look(bh) { slot =>
+                slot.win_state.page_n = page_n
+                slot.win_state.sheet_n = sheet_n
+                slot.win_state.want_page_w = 840.0
+                slot.win_state.want_sheet_w = 410.0
+            }
+            let bx = limit_ios(402.0)
+            bx.win_state.page_n = page_n
+            bx.win_state.sheet_n = sheet_n
+            bx.win_state.want_page_w = 330.0
+            bx.win_state.want_sheet_w = 330.0
+            for k in 0..4u32 {
+                let draws: u64 = 0u64
+                let wrong: u64 = 0u64
+                limit_look(bh) { slot => slot.win_state.draws = 0u64 }
+                ui_mac_live_tick<u32, LimitWin, str>(bh, h, limit_draw, limit_on)
+                limit_look(bh) { slot => draws = slot.win_state.draws; wrong = slot.win_state.wrong }
+                limit_check("Mac, ${page_n} on the page and ${sheet_n} in the sheet, frame ${k}", draws, if k == 0u32 { 3u64 } else { 1u64 }, wrong)
+                bx.win_state.draws = 0u64
+                let _ = ui_ios_frame(mut bx, [], limit_draw, limit_on)
+                // iOS measures a sheet after the page under it
+                let first = if sheet_n > 0u64 { 5u64 } else { 3u64 }
+                limit_check("iOS, ${page_n} on the page and ${sheet_n} in the sheet, frame ${k}", bx.win_state.draws, if k == 0u32 { first } else { 1u64 }, bx.win_state.wrong)
+            }
+            limit_mac_close(bh)
+            window_destroy(bx.host.win)
+        }
+    }
+}
+
+test "canvas widths of items that are gone are forgotten" {
+    provide { BkHost, CanvasTestHost, std.sys.Host } {
+        let (bh, h) = limit_mac()
+        defer { limit_mac_close(bh) }
+        limit_look(bh) { slot => slot.win_state.page_n = 5u64 }
+        let most: u64 = 0u64
+        for item in 1..400u64 {
+            limit_look(bh) { slot => slot.win_state.item = item }
+            ui_mac_live_tick<u32, LimitWin, str>(bh, h, limit_draw, limit_on)
+            limit_look(bh) { slot =>
+                let n = slot.rt.canvas_widths.len()
+                if n > most { most = n }
+                slot.win_state.draws = 0u64
+            }
+            if item % 50u64 == 0u64 {
+                ui_mac_live_tick<u32, LimitWin, str>(bh, h, limit_draw, limit_on)
+                limit_look(bh) { slot => limit_check("item ${item} again", slot.win_state.draws, 1u64, 0u64) }
+            }
+        }
+        if most > 140u64 { std.sys.Stdio.eprintln("a window remembers ${most} widths") }
+        assert(most <= 140u64)
+    }
+}
+
+test "canvas widths on screen are kept while one item after another is shown beside them" {
+    provide { BkHost, CanvasTestHost, std.sys.Host } {
+        let (bh, h) = limit_mac()
+        defer { limit_mac_close(bh) }
+        // Nearly as many as a window remembers, and wider than the inspector's, which would be the guess for a forgotten one
+        limit_look(bh) { slot => slot.win_state.page_n = 120u64; slot.win_state.want_page_w = 550.0 }
+        for item in 1..60u64 {
+            limit_look(bh) { slot => slot.win_state.item = item; slot.win_state.draws = 0u64 }
+            ui_mac_live_tick<u32, LimitWin, str>(bh, h, limit_draw, limit_on)
+            limit_look(bh) { slot => limit_check("item ${item} beside 120 canvases", slot.win_state.draws, 3u64, slot.win_state.wrong) }
+        }
+    }
+}
+
+test "canvas widths in a sheet are kept while one item after another is shown under it" {
+    provide { BkHost, CanvasTestHost, std.sys.Host } {
+        // The item is measured first, so the widths of the sheet are then all from the frame before
+        for sheet_n in [120u64, 200u64] {
+            let bx = limit_ios(834.0)
+            bx.win_state.sheet_n = sheet_n
+            bx.win_state.want_sheet_w = 508.0
+            for item in 1..60u64 {
+                bx.win_state.item = item
+                bx.win_state.draws = 0u64
+                let _ = ui_ios_frame(mut bx, [], limit_draw, limit_on)
+                // Two more for the item's canvas, but none for the sheet's
+                limit_check("item ${item} under ${sheet_n} canvases", bx.win_state.draws, if item == 1u64 { 5u64 } else { 3u64 }, bx.win_state.wrong)
+            }
+            assert(bx.rt.canvas_widths.len() <= sheet_n + 9u64)
+            window_destroy(bx.host.win)
+        }
+    }
+}
+
+test "canvas in a sheet or cover is first shown with the height the app chose by its width" {
+    provide { BkHost, CanvasTestHost, std.sys.Host } {
+        for (modal, surface) in [("sheet", SHEET), ("cover", COVER)] {
+            let bx = limit_ios(834.0)
+            let h = bx.host.win.handle
+            bx.win_state.modal = modal.clone()
+            let _ = ui_ios_frame(mut bx, [], limit_draw, limit_on)
+            // The width, and then the height
+            let shown = canvas_once(h, surface)
+            if shown != 120.0 || bx.win_state.draws > 3u64 { std.sys.Stdio.eprintln("${modal}: first shown ${shown} high, after ${bx.win_state.draws} draws") }
+            assert(shown == 120.0 && bx.win_state.draws <= 3u64 && bx.rt.present_count == 1u64)
+            // It gets narrow, and then wide again
+            for (w, high) in [(402.0f32, 240.0f32), (834.0f32, 120.0f32)] {
+                CanvasTestHost.surface(h, surface, w, 940.0)
+                let from = CanvasTestHost.presents(h)
+                bx.win_state.draws = 0u64
+                let _ = ui_ios_frame(mut bx, [], limit_draw, limit_on)
+                let next = canvas_once(h, surface, from)
+                if next != high || bx.win_state.draws > 3u64 { std.sys.Stdio.eprintln("${modal} at ${w}: shown ${next} high, after ${bx.win_state.draws} draws") }
+                assert(next == high && bx.win_state.draws <= 3u64)
+            }
+            window_destroy(bx.host.win)
+        }
+    }
+}
+
+test "canvas in a sheet or cover that is in a new place each time is shown all the same" {
+    provide { BkHost, CanvasTestHost, std.sys.Host } {
+        for (modal, surface) in [("sheet", SHEET), ("cover", COVER)] {
+            let bx = limit_ios(834.0)
+            bx.win_state.modal = modal.clone()
+            bx.win_state.restless = true
+            for k in 1..6u32 {
+                let before = bx.win_state.draws
+                let _ = ui_ios_frame(mut bx, [], limit_draw, limit_on)
+                let took = bx.win_state.draws - before
+                let shown = canvas_shown(bx.host.win.handle, surface).0
+                if took != 3u64 || shown != k { std.sys.Stdio.eprintln("${modal}, frame ${k}: ${took} draws, shown ${shown} times") }
+                assert(took == 3u64 && shown == k)
+            }
+            window_destroy(bx.host.win)
+        }
+    }
+}

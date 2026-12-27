@@ -1,0 +1,76 @@
+/// The app that scripts/test-ios-tiled-jumps.sh builds: a 100,000 row list with search, a second tab,
+/// a sheet and a pushed page, so that every way a list can move by a long way happens in a real app.
+/// "Fewer" leaves 40 rows in every window, and the next one brings all of them back. On the phone the test asks for it
+/// with a clock change, which reaches the app under a sheet and on every page.
+namespace tilejumps
+
+pub struct Data { pub count: u64 }
+pub struct Win {
+    pub tab: str
+    pub query: str
+    pub path: bloodkit.NavPath
+    pub sheet: bool
+}
+pub enum Msg { Open, Top, Fewer, Sheet }
+
+pub fn init_data() -> Data { Data { count: 100000u64 } }
+pub fn init_win() -> Win { Win { tab: "rows", query: "", path: bloodkit.NavPath.new(), sheet: false } }
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Tile Jumps")
+    app.active_destination(mut win.tab)
+    app.nav_path(mut win.path)
+    app.shortcut("j", bloodkit.MOD_CMD, "Fewer", .Fewer)
+    app.shortcut("k", bloodkit.MOD_CMD, "Sheet", .Sheet)
+    if app.time_changed() { app.emit(.Fewer) }
+    let phone = app.is_ios()
+    if win.sheet {
+        app.sheet("sheet", "Sheet") { sh =>
+            sh.cancel(.Sheet)
+            sh.form { f => f.section("") { s => s.button("fewer", "Fewer", .Fewer) } }
+        }
+    }
+    app.destination("rows", "Rows", "list.bullet") { d =>
+        d.search(mut win.query, "Search")
+        d.toolbar_button("open", "Open", "plus", .Plain, .Open)
+        d.toolbar_button("top", "Top", "arrow.up", .Plain, .Top)
+        if phone { d.toolbar_button("sheet", "Sheet", "square", .Plain, .Sheet) }
+        let n = if win.query.len() > 0u64 { 40u64 } else { data.count }
+        if win.query == "nothing" {
+            d.empty_state_plain("tray", "Nothing", "No row matches")
+        } else {
+            d.virtual_list("rows", n) { r => long_row(mut r) }
+        }
+        if !win.path.is_empty() {
+            d.pushed_page("page", "Page") { p =>
+                p.virtual_list("page_rows", 30u64) { r => long_row(mut r) }
+            }
+        }
+    }
+    app.destination("other", "Other", "gear") { d =>
+        d.virtual_list("other_rows", 30u64) { r => long_row(mut r) }
+    }
+    // Two lists side by side where there is room (iPad, open iPhone Duo).
+    app.destination("split", "Split", "sidebar.left") { d =>
+        d.virtual_list("split_rows", data.count) { r => long_row(mut r) }
+        d.detail("detail", "Detail") { p =>
+            p.virtual_list("detail_rows", data.count) { r => long_row(mut r) }
+        }
+    }
+}
+
+priv fn long_row(mut r: bloodkit.Row<Msg>) {
+    r.id("row_${r.index}")
+    r.title("Row number ${r.index} title text")
+    r.subtitle("A second line that fills the row")
+    r.value("${r.index}")
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Open => win.path.push("page", "Page"),
+        .Top => fx.scroll_to_top("rows"),
+        .Fewer => data.count = if data.count > 40u64 { 40u64 } else { 100000u64 },
+        .Sheet => win.sheet = !win.sheet,
+    }
+}

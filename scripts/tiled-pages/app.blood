@@ -1,0 +1,212 @@
+/// Pages of every kind around tiled lists, moved between by keys, so that a page that loses its drawing shows.
+namespace tilejumps
+
+pub struct Data { pub count: u64, pub tint: u32, pub bare: bool, pub away: Vec<u64> }
+pub struct Win {
+    pub tab: str
+    pub query: str
+    pub path: bloodkit.NavPath
+    pub sheet: bool
+    pub long: bool // the sheet is higher than the screen
+    pub name: str
+    pub on: bool
+    pub level: f32
+    pub dose: f64
+    pub sel: bloodkit.SelectionSet
+    pub folds: bool // a narrow window pushes the page that a wide one shows beside the list
+}
+pub enum Msg { Go(str), Count(u64), Bare(bool), Sheet(bool), LongSheet, Tint, Ask, Yes, Top, Pick(str), Back, Type, Folds, Remove(u64) }
+
+pub fn init_data() -> Data { Data { count: 1000u64, tint: 0u32, bare: false, away: Vec.new() } }
+pub fn init_win() -> Win { Win { tab: "rows", query: "", path: bloodkit.NavPath.new(), sheet: false, long: false, name: "", on: false, level: 0.5, dose: 18.0, sel: bloodkit.SelectionSet.new(), folds: false } }
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Tile Pages")
+    if data.tint == 1u32 { app.tint(bloodkit.Color.rgb(0.95, 0.2, 0.3)) }
+    if data.tint == 2u32 { app.tint(bloodkit.Color.rgb(0.1, 0.7, 0.3)) }
+    app.active_destination(mut win.tab)
+    app.nav_path(mut win.path)
+    app.shortcut("f", 0u32, "", .Go("form"))
+    app.shortcut("l", 0u32, "", .Go("list"))
+    app.shortcut("g", 0u32, "", .Go("long"))
+    app.shortcut("h", 0u32, "", .Go("touch"))
+    app.shortcut("e", 0u32, "", .Go("empty"))
+    app.shortcut("r", 0u32, "", .Go("away"))
+    app.shortcut("b", 0u32, "", .Back)
+    app.shortcut("n", 0u32, "", .Count(1000u64))
+    app.shortcut("k", 0u32, "", .Count(3u64))
+    app.shortcut("c", 0u32, "", .Count(0u64))
+    app.shortcut("z", 0u32, "", .Bare(true))
+    app.shortcut("x", 0u32, "", .Bare(false))
+    app.shortcut("s", 0u32, "", .Sheet(true))
+    app.shortcut("j", 0u32, "", .LongSheet)
+    app.shortcut("q", 0u32, "", .Sheet(false))
+    app.shortcut("y", 0u32, "", .Type)
+    app.shortcut("d", 0u32, "", .Folds)
+    app.shortcut("t", 0u32, "", .Tint)
+    app.shortcut("a", 0u32, "", .Ask)
+    app.shortcut("m", 0u32, "", .Top)
+    app.shortcut("p", 0u32, "", .Pick("row_2"))
+    app.shortcut("u", 0u32, "", .Pick("row_3"))
+    app.destination("rows", "Rows", "list.bullet") { d =>
+        d.search(mut win.query, "Search")
+        d.toolbar_button("open", "Open", "plus", .Plain, .Go("form"))
+        let n = if win.query == "zzz" { 0u64 } else if win.query.len() > 0u64 { 4u64 } else { data.count }
+        if n == 0u64 && !data.bare {
+            d.empty_state("tray", "Nothing Here", "The list is empty now", "Fill", .Count(1000u64))
+        } else {
+            d.collection("rows", n) { c =>
+                c.section("one", "FIRST HEADER", "A footer that explains the first section in a sentence", n) { r => long_row(mut r, win.sel) }
+                c.section("two", "SECOND HEADER", "", if n < 10u64 { 2u64 } else { 0u64 }) { r => long_row(mut r, win.sel) }
+            }
+        }
+        for lv in 0..win.path.depth() {
+            let id = win.path.at_id(lv)
+            if id == "form" {
+                d.pushed_page("form", "Form") { p =>
+                    p.form { f =>
+                        f.section("SETTINGS") { s =>
+                            s.text_field("name", "Name", mut win.name, "Type here")
+                            s.switch("on", "Switch", mut win.on)
+                            s.value("Label", "Value")
+                        }
+                        f.section("MORE") { s =>
+                            s.paragraph("A paragraph with enough words to fill two lines of the form on a phone, and maybe three.")
+                            s.button("go", "Open a list", .Go("list"))
+                        }
+                    }
+                }
+            } else if id == "long" {
+                d.pushed_page("long", "Long") { p => p.form { f => long_form(mut f, mut win.name) } }
+            } else if id == "touch" {
+                d.pushed_page("touch", "Touch") { p =>
+                    p.form { f =>
+                        f.section("TOUCH") { s =>
+                            s.slider("level", "Level", mut win.level, 0.0, 1.0)
+                            s.stepper("dose", "Dose", mut win.dose, 10.0, 30.0, 0.5)
+                        }
+                    }
+                }
+            } else if id == "away" {
+                d.pushed_page("away", "Away") { p =>
+                    let first = here(data, 0u64, 4u64)
+                    let rest = here(data, 4u64, 28u64)
+                    p.collection("away_rows", first.len() + rest.len()) { c =>
+                        c.section("three", "FIRST HEADER", "", first.len()) { r => away_row(mut r, first[r.index]) }
+                        c.section("four", "SECOND HEADER", "", rest.len()) { r => away_row(mut r, rest[r.index]) }
+                    }
+                }
+            } else if id == "empty" {
+                d.pushed_page("empty", "Empty") { p =>
+                    p.empty_state_plain("star", "No Stars", "There is nothing on this page")
+                }
+            } else {
+                d.pushed_page("list", "List") { p =>
+                    p.virtual_list("page_rows_${lv}", 30u64) { r => long_row(mut r, win.sel) }
+                }
+            }
+        }
+    }
+    app.destination("other", "Form", "gear") { d =>
+        d.form { f =>
+            f.section("SETTINGS") { s =>
+                s.switch("on2", "Switch", mut win.on)
+                s.value("Label", "Value")
+            }
+        }
+    }
+    let folds = win.folds && app.is_compact()
+    app.destination("split", "Split", "sidebar.left") { d =>
+        d.virtual_list("split_rows", 200u64) { r => long_row(mut r, win.sel) }
+        d.detail(if win.sel.contains("row_3") { "detail_3" } else { "detail" }, "Detail") { p =>
+            if win.folds { p.form { f => long_form(mut f, mut win.name) } } else {
+                p.virtual_list("detail_rows", 40u64) { r => long_row(mut r, win.sel) }
+            }
+        }
+        if folds {
+            d.pushed_page("detail", "Detail") { p => p.form { f => long_form(mut f, mut win.name) } }
+        }
+        for lv in 0..win.path.depth() {
+            if win.path.at_id(lv) == "long" { d.pushed_page("long", "Long") { p => p.form { f => long_form(mut f, mut win.name) } } }
+        }
+    }
+    app.destination("second", "More", "star") { d =>
+        d.virtual_list("second_rows", 25u64) { r => long_row(mut r, win.sel) }
+    }
+    if win.sheet {
+        app.sheet("edit", "Edit") { sh =>
+            sh.confirm("checkmark", true, .Sheet(false))
+            sh.cancel(.Sheet(false))
+            sh.form { f =>
+                f.section("SHEET") { s =>
+                    s.text_field("sname", "Name", mut win.name, "Type here")
+                    s.value("Label", "Value")
+                }
+                if win.long { long_form(mut f, mut win.name) }
+            }
+        }
+    }
+}
+
+/// Higher than any screen, with its only field at the very end.
+priv fn long_form(mut f: bloodkit.Form<Msg>, mut name: str) {
+    for k in 0..5 {
+        f.section("GROUP ${k}") { s => for i in 0..5 { s.value("Label ${i}", "Value") } }
+    }
+    f.section("LAST") { s => s.text_field("last", "Last", mut name, "Last field") }
+}
+
+/// The rows that were not deleted, of those from `from` to `to`.
+priv fn here(data: Data, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in from..to {
+        let gone = false
+        for k in 0..data.away.len() { if data.away[k] == i { gone = true } }
+        if !gone { out.push(i) }
+    }
+    out
+}
+
+/// Rows that no two of look alike, and that keep their name when others go.
+priv fn away_row(mut r: bloodkit.Row<Msg>, i: u64) {
+    let title = "Row "
+    for k in 0..8u64 { title = "${title}${if (i * 37u64 / (1u64 << k)) % 2u64 == 1u64 { "MM" } else { "ll" }}" }
+    r.id("away_${i}")
+    r.icon("star.fill", .Accent)
+    r.title(title)
+    r.subtitle("Number ${i}")
+    r.on_tap(.Pick("away_${i}"))
+    r.swipe_trailing("Delete", "trash", .Destructive, .Red, .Remove(i))
+}
+
+priv fn long_row(mut r: bloodkit.Row<Msg>, sel: bloodkit.SelectionSet) {
+    let id = "row_${r.index}"
+    r.id(id)
+    r.icon("star.fill", .Accent)
+    r.title("Row number ${r.index} title text")
+    r.subtitle("A second line that fills the row")
+    r.value("${r.index}")
+    r.selected(sel.contains(id))
+    r.on_tap(.Pick(id.clone()))
+    r.swipe_trailing("Delete", "trash", .Destructive, .Red, .Pick(id.clone()))
+    r.context_action("Pick", "star", .Plain, .Pick(id))
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Go(id) => { win.path.push(id, id); if id == "away" { data.away.clear() } },
+        .Back => { let _ = win.path.pop() },
+        .Count(n) => data.count = n,
+        .Bare(b) => data.bare = b,
+        .Sheet(b) => { win.sheet = b; win.long = false },
+        .LongSheet => { win.sheet = true; win.long = true },
+        .Tint => data.tint = (data.tint + 1u32) % 3u32,
+        .Ask => fx.confirm("Sure?", "A question over the list", "OK", .Yes),
+        .Yes => (),
+        .Type => fx.focus_field("last"), // on the long page and in the long sheet over it
+        .Top => fx.scroll_to_top("rows"),
+        .Pick(id) => win.sel.set_single(id),
+        .Folds => win.folds = !win.folds,
+        .Remove(i) => data.away.push(i),
+    }
+}

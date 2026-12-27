@@ -1,0 +1,185 @@
+/// The button of an iPhone's list row has a place of its own, for the eye and for the finger.
+namespace bloodkit
+
+priv struct ButtonRows {
+    /// A split view's list, which shows no chevrons
+    split: bool
+    /// Edit mode, with UIKit's grabber at the end of each row
+    editing: bool
+    swipes: bool
+    text_scale: f32
+}
+
+/// Draws 16 rows with a button, one for each way to have a value (1), a badge (2), a chevron (4) and a long title (8), and
+/// says how many of them have something in the wrong place.
+priv fn button_rows_wrong(mut host: IOSHostState, o: ButtonRows) -> u64 needs { BkHost, std.sys.Stdio } {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IOS
+    let app = App.new<TestDeclMsg>(move inp)
+    app.page("p", "") { p => p.collection("plants", 16u64) { c =>
+        if o.editing {
+            c.on_reorder { _, _ => .Saved }
+            c.reorder_edit_mode(true)
+        }
+        c.rows { r =>
+            r.id("n${r.index}")
+            r.title(if r.index < 8u64 { "Fern" } else { "Fern by the window in the kitchen that needs water every other day" })
+            r.subtitle("Kitchen")
+            r.inline_button("Water", "", .Blue, .Saved)
+            r.on_tap(.NewItem)
+            if r.index & 1u64 != 0u64 { r.value("9:41") }
+            if r.index & 2u64 != 0u64 { r.badge("star.fill", .Orange) }
+            r.chevron(r.index & 4u64 != 0u64)
+            if o.swipes { r.swipe_trailing("Delete", "trash", .Destructive, .Red, .Saved) }
+        }
+    } }
+    let page = app.plan.destinations[0].root_page.clone()
+    let rt = UiWindowRuntime.new("Row button", "dev.bloodkit.test.button")
+    rt.platform = PLATFORM_IOS
+    host.ctx.dynamic_type_override = o.text_scale
+    ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 9000.0, 2.0, true, 0.0, host.win.prefs)
+    let _ = ui_ios_draw_page_surface(mut rt, mut host, page, o.split)
+    let bad = 0u64
+    for i in 0..16u64 {
+        let id = "plants::n${i}"
+        let b = Rect.new(0.0, 0.0, 0.0, 0.0)
+        let r = b
+        for hit in host.ctx.hit_regions.view_of() {
+            if hit.id == "${id}::btn" { b = hit.rect }
+            if hit.id == id { r = hit.rect }
+        }
+        let chevron = i & 4u64 != 0u64 && !o.split
+        // The row was drawn without the grabber's 32 points
+        let end = r.x + r.w - (if chevron { 42.7 } else { 20.0 })
+        let drawn = 0u64
+        for u in host.ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+            if (u.rect.x * 0.5 - b.x).abs() < 0.1 && (u.rect.y * 0.5 - b.y).abs() < 0.1 && (u.rect.z * 0.5 - b.w).abs() < 0.1 { drawn = drawn + 1u64 }
+        }
+        let inside = 0u64
+        let before: f32 = 9999.0
+        let after: f32 = 9999.0
+        for g in host.ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+            let x0 = g.rect.x * 0.5
+            let x1 = (g.rect.x + g.rect.z) * 0.5
+            let y0 = g.rect.y * 0.5
+            let y1 = (g.rect.y + g.rect.w) * 0.5
+            if y1 <= b.y || y0 >= rect_bottom(b) { continue }
+            if x1 <= b.x { if b.x - x1 < before { before = b.x - x1 } }
+            else if x0 >= b.x + b.w { if x0 - b.x - b.w < after { after = x0 - b.x - b.w } }
+            else { inside = inside + 1u64 }
+        }
+        // Its own five letters. What comes before it is near by, but not touching. After it there is only the chevron
+        // At the accessibility sizes the value is under the title, and only the badge stays there
+        let near = i & 2u64 != 0u64 || (i & 1u64 != 0u64 && o.text_scale < 1.5)
+        let ok = drawn == 1u64 && inside == 5u64 && (b.x + b.w - end).abs() < 0.1 && before > 5.0 && (!near || before < 16.0)
+            && (if chevron { after > 5.0 && after < 16.0 } else { after > 999.0 })
+        // A tap on the button is the button's, and one beside it, or on the chevron, the row's
+        let cy = rect_center_y(b)
+        for (x, want) in [(b.x + 1.0, "${id}::btn"), (rect_center_x(b), "${id}::btn"), (b.x + b.w - 1.0, "${id}::btn"), (b.x - 4.0, id.clone()), (b.x + b.w + 4.0, id.clone()), (r.x + r.w - 26.2, if chevron { id.clone() } else { "${id}::btn" })] {
+            if ctx_hit_test(host.ctx, Point.new(x, cy)) is .Some(hit) { if hit.id != want { ok = false } } else { ok = false }
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("row ${i}, split ${o.split}, editing ${o.editing}, swipes ${o.swipes}, text ${o.text_scale}: ${inside} glyphs in the button, ${before} points before it, ${after} after it, ends at ${b.x + b.w} instead of ${end}")
+            bad = bad + 1u64
+        }
+    }
+    bad
+}
+
+@tag("metal")
+test "ios row button: covers no value, badge or chevron" {
+    provide { BkHost, std.sys.Host } {
+        host_tiled_scroll_set_enabled(false)
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Row button", 402.0, 9000.0)))
+        host.platform = PLATFORM_IOS
+        let bad = 0u64
+        for split in [false, true] { for editing in [false, true] { for swipes in [false, true] { for text_scale in [1.0f32, 1.35, 2.0, 3.1] {
+            bad = bad + button_rows_wrong(mut host, ButtonRows { split, editing, swipes, text_scale })
+        } } } }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "an iPhone row in edit mode ends before the grabber at every text size" {
+    provide { BkHost, std.sys.Host } {
+        host_tiled_scroll_set_enabled(false)
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Grabber", 402.0, 9000.0)))
+        host.platform = PLATFORM_IOS
+        let bad = 0u64
+        // Apple's body sizes, and where UIKit's grabber starts at each, from the row's end
+        for (body, starts) in [(14.0f32, 41.67f32), (15.0, 42.67), (16.0, 44.33), (17.0, 45.5), (19.0, 48.33), (21.0, 50.83), (23.0, 54.17),
+            (28.0, 54.33), (33.0, 60.67), (40.0, 59.33), (47.0, 66.0), (53.0, 72.0)] {
+            let inp = UiFrameInputs.empty()
+            inp.platform = PLATFORM_IOS
+            let app = App.new<TestDeclMsg>(move inp)
+            app.page("p", "") { p => p.collection("files", 6u64) { c =>
+                c.on_reorder { _, _ => .Saved }
+                c.reorder_edit_mode(true)
+                c.rows { r =>
+                    r.id("n${r.index}")
+                    r.title("Quarterly report of the whole company")
+                    if r.index == 0u64 { r.badge("star.fill", .Red) }
+                    if r.index == 1u64 { r.inline_button("Water", "", .Accent, .Saved) }
+                    if r.index == 2u64 || r.index == 5u64 { r.chevron(true) }
+                    if r.index == 3u64 || r.index == 5u64 { r.value("3 days") }
+                    if r.index == 4u64 { r.value(IOS_LONG_VALUE) }
+                    r.on_tap(.NewItem)
+                }
+            } }
+            let page = app.plan.destinations[0].root_page.clone()
+            let rt = UiWindowRuntime.new("Grabber", "dev.bloodkit.test.grabber")
+            rt.platform = PLATFORM_IOS
+            host.ctx.dynamic_type_override = body / 17.0
+            ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 9000.0, 2.0, true, 0.0, host.win.prefs)
+            let _ = ui_ios_draw_page_surface(mut rt, mut host, page, false)
+            let card_end = ios_card_x(ios_safe_layout(402.0, 9000.0, EdgeInsets.new(0.0, 0.0, 0.0, 0.0), 0.0, PLATFORM_IOS))
+            card_end = 402.0 - card_end
+            let grabber = card_end - starts
+            // The last thing drawn in each row: a badge, a button or a chevron, which stay right beside the grabber, or a value
+            for i in 0..6u64 {
+                let r = test_row_on_screen(host.ctx, "files::n${i}") ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+                let end: f32 = 0.0
+                for g in host.ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+                    let mid = (g.rect.y + g.rect.w * 0.5) * 0.5
+                    if mid < r.y || mid >= r.y + r.h { continue }
+                    if (g.rect.x + g.rect.z) * 0.5 > end { end = (g.rect.x + g.rect.z) * 0.5 }
+                }
+                if i == 1u64 { for hit in host.ctx.hit_regions.view_of() { if hit.id == "files::n1::btn" { end = hit.rect.x + hit.rect.w } } }
+                let gap = grabber - end
+                if r.h < 40.0 || gap < 6.0 || (gap > 14.0 && i != 3u64 && i != 4u64) || (body == 17.0 && (r.w - (card_end - r.x - 32.0)).abs() > 0.01) {
+                    std.sys.Stdio.eprintln("text ${body}, row ${i}: ends at ${end}, ${gap} before the grabber, row ${r.w} wide")
+                    bad = bad + 1u64
+                }
+            }
+        }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "an iPhone row in edit mode keeps a width on a card too narrow for the grabber" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Narrow", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        for editing in [false, true] {
+            let app = App.new<TestDeclMsg>(move UiFrameInputs.empty())
+            app.page("p", "") { p => p.collection("files", 1u64) { c =>
+                c.on_reorder { _, _ => .Saved }
+                c.reorder_edit_mode(editing)
+            } }
+            let page = app.plan.destinations[0].root_page
+            for text_scale in [1.0f32, 23.0 / 17.0, 53.0 / 17.0] {
+                ctx_set_dynamic_type_scale(mut ctx, text_scale)
+                let room = if editing { ui_ios_grabber_room(text_scale) } else { 0.0 }
+                for card_w in [1.0f32, 32.0, 36.0, 36.5, 45.0, 58.5, 62.5, 63.0, 361.0] {
+                    let w = ui_ios_row_width(ctx, page.collections[0], card_w)
+                    assert(w >= 1.0 && w == (if card_w > room + 4.0 { card_w - room } else { card_w }))
+                }
+            }
+        }
+        window_destroy(win)
+    }
+}

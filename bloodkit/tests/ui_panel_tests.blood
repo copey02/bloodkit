@@ -1,0 +1,225 @@
+namespace bloodkit
+
+priv enum PanelMsg { Pick }
+
+test "panel lifecycle rejects headless file requests without retaining export data" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Panels", 320.0, 200.0))
+        defer { window_destroy(win) }
+        let rt = UiWindowRuntime.new("Panels", "dev.bloodkit.panels")
+        let q = UiMsgQueue.new<PanelMsg>()
+        let timers = UiAppTimers.new<PanelMsg>()
+        let fx = Effects.new<PanelMsg>()
+        fx.export_file("export", "file.txt", "private contents")
+        fx.open_file("one", "")
+        fx.open_file_types("filtered", "Choose PNG", "png")
+        fx.open_files("many", "")
+        fx.open_folder("folder", "")
+        fx.save_file("save", "", "file.txt")
+        ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+        assert(rt.pending_panels.len() == 0u64 && rt.pending_export_content == "")
+    }
+}
+
+test "panel lifecycle ignores file drops after rejected and cancelled photo picks" {
+    provide { BkHost } {
+        let host = AppController.create(WindowConfig.headless("Panels", 320.0, 200.0))
+        defer { window_destroy(host.win) }
+        let rt = UiWindowRuntime.new("Panels", "dev.bloodkit.panels")
+        let q = UiMsgQueue.new<PanelMsg>()
+        let timers = UiAppTimers.new<PanelMsg>()
+        let fx = Effects.new<PanelMsg>()
+        fx.pick_photo("art")
+        ui_exec_effects(mut rt, mut q, mut timers, host.win, move fx)
+        assert(rt.pending_panels.len() == 0u64)
+        let drop = Event.zero()
+        drop.kind = EV_FILE_DROP
+        drop.text_len = 8u32
+        assert(host_event_text(host.win.handle, drop.text_off, drop.text_len).len() > 0u64)
+        let rejected = App.new<PanelMsg>(ui_ingest_events(mut rt, mut q, mut host, [drop], false))
+        assert(rejected.photo_picked("art") is .None)
+
+        ui_track_photo(mut rt, 7u32, "art")
+        let during = App.new<PanelMsg>(ui_ingest_events(mut rt, mut q, mut host, [drop], false))
+        assert(during.photo_picked("art") is .None && rt.pending_panels.len() == 1u64)
+        BkHost.async_test_enqueue_panel(host.win.handle, 7u32, 0u32, [])
+        let cancelled = App.new<PanelMsg>(ui_ingest_events(mut rt, mut q, mut host, [], false))
+        assert(rt.pending_panels.len() == 0u64 && cancelled.photo_picked("art") is .None)
+        let later = App.new<PanelMsg>(ui_ingest_events(mut rt, mut q, mut host, [drop], false))
+        assert(later.photo_picked("art") is .None)
+    }
+}
+
+test "panel lifecycle delivers the selected photo once through the iPhone queue" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Panels", 320.0, 640.0)))
+        defer { window_destroy(host.win) }
+        let rt = UiWindowRuntime.new("Panels", "dev.bloodkit.panels")
+        let q = UiMsgQueue.new<PanelMsg>()
+        let path = "/tmp/Café\ncover.png"
+        let bytes = std.bytes.of_str(path)
+        ui_track_photo(mut rt, 6u32, "p")
+        BkHost.async_test_enqueue_panel(host.win.handle, 6u32, 0u32, [])
+        let cancelled = App.new<PanelMsg>(ui_ingest_events_ios(mut rt, mut q, host, []))
+        assert(cancelled.photo_picked("p") is .None && rt.pending_panels.len() == 0u64)
+        ui_track_photo(mut rt, 7u32, "p")
+        BkHost.async_test_enqueue_panel(host.win.handle, 7u32, 1u32, bytes.view_of())
+        let picked = App.new<PanelMsg>(ui_ingest_events_ios(mut rt, mut q, host, []))
+        assert(rt.pending_panels.len() == 0u64)
+        let .Some(actual) = picked.photo_picked("p") else { assert(false); return }
+        assert(actual == path)
+        BkHost.async_test_enqueue_panel(host.win.handle, 7u32, 1u32, bytes.view_of())
+        let later = App.new<PanelMsg>(ui_ingest_events_ios(mut rt, mut q, host, []))
+        assert(later.photo_picked("p") is .None)
+    }
+}
+
+test "panel lifecycle only the last accepted photo request can finish" {
+    provide { BkHost } {
+        let host = AppController.create(WindowConfig.headless("Panels", 320.0, 200.0))
+        defer { window_destroy(host.win) }
+        let q = UiMsgQueue.new<PanelMsg>()
+        let bytes = std.bytes.of_str("/tmp/cover.png")
+        for key in ["art", "new"] {
+            let rt = UiWindowRuntime.new("Panels", "dev.bloodkit.panels")
+            rt.pending_panels.push(UiPendingPanel { req_id: 1u32, kind: 0u32, key: "file", content: "" })
+            ui_track_photo(mut rt, 2u32, "art")
+            ui_track_photo(mut rt, 3u32, key)
+            ui_track_photo(mut rt, 0u32, "rejected")
+            BkHost.async_test_enqueue_panel(host.win.handle, 2u32, 1u32, bytes.view_of())
+            BkHost.async_test_enqueue_panel(host.win.handle, 2u32, 0u32, [])
+            let stale = App.new<PanelMsg>(ui_ingest_events(mut rt, mut q, mut host, [], false))
+            assert(stale.photo_picked("art") is .None && stale.photo_picked(key) is .None)
+            assert(rt.pending_panels.len() == 2u64)
+            BkHost.async_test_enqueue_panel(host.win.handle, 3u32, 1u32, bytes.view_of())
+            let current = App.new<PanelMsg>(ui_ingest_events(mut rt, mut q, mut host, [], false))
+            let .Some(path) = current.photo_picked(key) else { assert(false); return }
+            assert(path == "/tmp/cover.png")
+            assert(rt.pending_panels.len() == 1u64 && rt.pending_panels[0].key == "file")
+        }
+    }
+}
+
+priv fn panel_test_enqueue(mut rt: UiWindowRuntime, handle: u64, req_id: u32, kind: u32, key: str, path: str) needs { BkHost } {
+    rt.pending_panels.push(UiPendingPanel { req_id, kind, key: key.clone(), content: "Café ${req_id}" })
+    let bytes = std.bytes.of_str(path)
+    BkHost.async_test_enqueue_panel(handle, req_id, 1u32, bytes.view_of())
+}
+
+test "panel export preserves existing documents on iPhone and iPad" {
+    provide { std.sys.Host, BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Panels", 320.0, 640.0)))
+        defer { window_destroy(host.win) }
+        let q = UiMsgQueue.new<PanelMsg>()
+        for platform in [PLATFORM_IOS, PLATFORM_IPADOS] {
+            let dir = std.r#test.TempDir.new_in("/tmp", "bk-export")?
+            let folder = dir.path()
+            defer std.r#test.TempDir.close(move dir)?
+            let path = "${folder}/report.txt"
+            assert(host_data_write_str(path, "original"))
+            let rt = UiWindowRuntime.new("Panels", "dev.bloodkit.panels")
+            rt.platform = platform
+            panel_test_enqueue(mut rt, host.win.handle, 8u32, 1u32, "save", path)
+            let choice = App.new<PanelMsg>(ui_ingest_events_ios(mut rt, mut q, host, []))
+            assert(choice.file_saved("save") is .Some(chosen) && chosen == path)
+            assert(choice.file_exported("save") is .None && std.sys.Fs.read_text(path)? == "original")
+
+            panel_test_enqueue(mut rt, host.win.handle, 1u32, 2u32, "new", path)
+            rt.pending_export_req = 2u32
+            rt.pending_export_key = "legacy"
+            rt.pending_export_content = "legacy text"
+            let bytes = std.bytes.of_str(path)
+            BkHost.async_test_enqueue_panel(host.win.handle, 2u32, 1u32, bytes.view_of())
+            let app = App.new<PanelMsg>(ui_ingest_events_ios(mut rt, mut q, host, []))
+            assert(std.sys.Fs.read_text(path)? == "original")
+            assert(app.file_exported("new") is .Some(saved) && saved == "${folder}/report 2.txt")
+            assert(std.sys.Fs.read_text("${folder}/report 2.txt")? == "Café 1")
+            assert(app.file_exported("legacy") is .Some(last) && last == "${folder}/report 3.txt")
+            assert(std.sys.Fs.read_text("${folder}/report 3.txt")? == "legacy text")
+            assert(app.inputs.export_key == "legacy" && app.inputs.export_path == "${folder}/report 3.txt")
+            assert(rt.pending_export_req == 0u32 && rt.pending_export_content == "")
+        }
+    }
+}
+
+test "panel export keeps distinct receipts from one poll" {
+    provide { std.sys.Host, BkHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-export")?
+        let folder = dir.path()
+        defer std.r#test.TempDir.close(move dir)?
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Panels", 320.0, 640.0)))
+        defer { window_destroy(host.win) }
+        let q = UiMsgQueue.new<PanelMsg>()
+        let rt = UiWindowRuntime.new("Panels", "dev.bloodkit.panels")
+        rt.platform = PLATFORM_IOS
+        panel_test_enqueue(mut rt, host.win.handle, 1u32, 2u32, "a", "${folder}/one")
+        panel_test_enqueue(mut rt, host.win.handle, 2u32, 2u32, "b", "${folder}/two")
+        let app = App.new<PanelMsg>(ui_ingest_events_ios(mut rt, mut q, host, []))
+        assert(std.sys.Fs.read_text("${folder}/one")? == "Café 1")
+        assert(std.sys.Fs.read_text("${folder}/two")? == "Café 2")
+        assert(app.file_exported("b") is .Some(b) && b == "${folder}/two")
+        assert(app.file_exported("a") is .Some(a) && a == "${folder}/one")
+        app.inputs.consumed = true
+        assert(app.file_exported("a") is .None && app.file_exported("b") is .None)
+        let next = App.new<PanelMsg>(ui_ingest_events_ios(mut rt, mut q, host, []))
+        assert(next.file_exported("a") is .None && next.file_exported("b") is .None)
+
+        panel_test_enqueue(mut rt, host.win.handle, 3u32, 2u32, "a", "${folder}/three")
+        panel_test_enqueue(mut rt, host.win.handle, 4u32, 2u32, "a", "${folder}/four")
+        let twice = App.new<PanelMsg>(ui_ingest_events_ios(mut rt, mut q, host, []))
+        assert(twice.file_exported("a") is .Some(latest) && latest == "${folder}/four")
+        assert(twice.inputs.exported_files.len() == 2u64)
+
+        panel_test_enqueue(mut rt, host.win.handle, 5u32, 2u32, "a", "${folder}/five")
+        panel_test_enqueue(mut rt, host.win.handle, 6u32, 2u32, "a", "${folder}/five/child")
+        let failed = App.new<PanelMsg>(ui_ingest_events_ios(mut rt, mut q, host, []))
+        assert(failed.file_exported("a") is .Some(ok) && ok == "${folder}/five")
+        assert(failed.inputs.exported_files.len() == 1u64 && failed.inputs.export_path == "${folder}/five")
+    }
+}
+
+test "panel export numbers names around extensions and skips links and directories" {
+    provide { std.sys.Host, BkHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-export")?
+        let folder = dir.path()
+        defer std.r#test.TempDir.close(move dir)?
+        let rt = UiWindowRuntime.new("Panels", "dev.bloodkit.panels")
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_IOS
+        std.sys.Fs.make_dir_all("${folder}/docs")?
+        std.sys.Fs.symlink("Makefile", "${folder}/link")?
+        let names = [".env", "Makefile", "foo.", "archive.tar.gz", "link", "docs"]
+        let copies = [".env 2", "Makefile 2", "foo. 2", "archive.tar 2.gz", "link 2", "docs 2"]
+        for i in 0..names.len() {
+            let path = "${folder}/${names[i]}"
+            if i < 4u64 { assert(host_data_write_str(path, "original")) }
+            test_export_answer(mut rt, mut inp, false, names[i], path)
+        }
+        let app = App.new<PanelMsg>(move inp)
+        for i in 0..names.len() {
+            let expected = "${folder}/${copies[i]}"
+            assert(app.file_exported(names[i]) is .Some(actual) && actual == expected)
+            assert(std.sys.Fs.read_text(expected)? == "Café\n${names[i]}\n")
+        }
+        assert(std.sys.Fs.read_link("${folder}/link")? == "Makefile")
+        assert(std.sys.Fs.read_text("${folder}/Makefile")? == "original")
+        assert(std.sys.Fs.list("${folder}/docs")?.len() == 0u64)
+    }
+}
+
+test "panel export replaces a file confirmed by the Mac save panel" {
+    provide { std.sys.Host, BkHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-export")?
+        let folder = dir.path()
+        defer std.r#test.TempDir.close(move dir)?
+        let path = "${folder}/report.txt"
+        assert(host_data_write_str(path, "original"))
+        let rt = UiWindowRuntime.new("Panels", "dev.bloodkit.panels")
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_MACOS
+        test_export_answer(mut rt, mut inp, false, "mac", path)
+        let app = App.new<PanelMsg>(move inp)
+        assert(app.file_exported("mac") is .Some(saved) && saved == path)
+        assert(std.sys.Fs.read_text(path)? == "Café\nmac\n")
+    }
+}

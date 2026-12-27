@@ -1,0 +1,151 @@
+/// Text with line breaks where it has only so many lines.
+namespace bloodkit
+
+/// A text, and what shows of it on one line.
+priv const BREAK_TEXTS: [(str, str); 14] = [
+    ("Hello\nWorld", "Hello..."), ("Meeting moved\r\nto Friday at 3", "Meeting moved..."), ("Old\rMac", "Old..."),
+    ("Milk\n\nEggs", "Milk..."), ("Spaces before  \nthe break", "Spaces before..."), ("\nStarts empty", "..."),
+    ("שלום\nעולם", "שלום..."), ("日本語\n題名", "日本語..."), ("👨‍👩‍👧‍👦\nfamily", "👨‍👩‍👧‍👦..."),
+    // Nothing follows
+    ("Ends with a break\n", "Ends with a break"), ("Two at the end\r\n\r\n", "Two at the end"), ("Only spaces follow\n \t \n", "Only spaces follow"),
+    ("שלום\r\n", "שלום"),
+    ("No break", "No break"),
+]
+
+/// Every glyph drawn so far: its place, its picture and its color.
+priv fn break_glyphs(ctx: RenderContext) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for g in ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+        for v in [g.rect.x, g.rect.y, g.rect.z, g.rect.w, g.uv_rect.x, g.uv_rect.y, g.color.w] { out.push(v) }
+    }
+    out
+}
+
+priv fn break_same(got: Vec<f32>, want: Vec<f32>, what: str) -> bool needs { std.sys.Stdio } {
+    let ok = got.len() == want.len() && want.len() > 0u64
+    if ok { for i in 0..got.len() { if (got[i] - want[i]).abs() > 0.01 { ok = false } } }
+    if !ok { std.sys.Stdio.eprintln("${what}: ${got.len() / 7u64} glyphs, not the ${want.len() / 7u64} expected ones") }
+    ok
+}
+
+@tag("metal")
+test "line break: a text on one line ends at its first break" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Break", 900.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        let bad = 0u64
+        // With room for all of it, with room for some, and where the text fits but the dots after it don't
+        for (text, shown) in BREAK_TEXTS { for room in [800.0f32, 60.0, -1.0] {
+            let max_w = room
+            if room < 0.0 { max_w = ctx_measure_text(mut ctx, shown, 13.0, 400u32, false).w - 2.0 }
+            if max_w <= 14.0 { continue }
+            ctx_begin_frame(mut ctx, win.handle, 900.0, 200.0, 2.0, true, 0.0, win.prefs)
+            let want_w = ctx_add_text_truncated(mut ctx, LAYER_BASE_CHROME, shown, 20.0, 40.0, max_w, 13.0, 400u32, false, Color.black(1.0), VIBRANCY_NONE)
+            let want = break_glyphs(ctx)
+            ctx_begin_frame(mut ctx, win.handle, 900.0, 200.0, 2.0, true, 0.0, win.prefs)
+            let w = ctx_add_text_truncated(mut ctx, LAYER_BASE_CHROME, text, 20.0, 40.0, max_w, 13.0, 400u32, false, Color.black(1.0), VIBRANCY_NONE)
+            if !break_same(break_glyphs(ctx), want, "'${text}' in ${max_w}") || (w - want_w).abs() > 0.01 { bad = bad + 1u64 }
+            // VoiceOver reads all of it, once
+            if ctx.hit_regions.len() != 1u64 || ctx.hit_regions[0].label != text {
+                std.sys.Stdio.eprintln("'${text}' in ${max_w}: ${ctx.hit_regions.len()} labels")
+                bad = bad + 1u64
+            }
+            // The same on a canvas
+            ctx_begin_frame(mut ctx, win.handle, 900.0, 200.0, 2.0, true, 0.0, win.prefs)
+            let _ = canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit(shown, 20.0, 30.0, max_w, 13.0, 400u32, .Blue) })
+            let on_canvas = break_glyphs(ctx)
+            let _ = canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit(text, 20.0, 30.0, max_w, 13.0, 400u32, .Blue) })
+            if !break_same(break_glyphs(ctx), on_canvas, "canvas '${text}' in ${max_w}") { bad = bad + 1u64 }
+            if ctx.hit_regions.len() != 1u64 || ctx.hit_regions[0].label != text {
+                std.sys.Stdio.eprintln("canvas '${text}' in ${max_w}: ${ctx.hit_regions.len()} labels")
+                bad = bad + 1u64
+            }
+        } }
+        assert(bad == 0u64)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "line break: a canvas shows a first line that fits where dots do not" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Break canvas", 900.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        // The dots alone are wider than the first room, and `ctx_add_text_truncated` draws nothing in the second
+        for (text, shown, max_w, size) in [("i\n", "i", 14.0f32, 44.0f32), ("Pe\nak", "Pe...", 3.9, 1.5)] {
+            let _ = canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit(shown, 20.0, 30.0, max_w, size, 600u32, .Blue) })
+            let want = break_glyphs(ctx)
+            let _ = canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit(text, 20.0, 30.0, max_w, size, 600u32, .Blue) })
+            assert(break_same(break_glyphs(ctx), want, "canvas '${text}'"))
+            assert(ctx.hit_regions.len() == 1u64 && ctx.hit_regions[0].label == text)
+        }
+        // Nothing but breaks shows nothing
+        assert(canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit("\r\n\n", 20.0, 30.0, 90.0, 13.0, 400u32, .Blue) }).n == 0u64)
+        assert(ctx_add_text_truncated(mut ctx, LAYER_BASE_CHROME, "\n", 20.0, 40.0, 90.0, 13.0, 400u32, false, Color.black(1.0), VIBRANCY_NONE) <= 0.0)
+        assert(ctx.hit_regions.len() == 0u64)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "line break: the last of a text's lines ends at its break" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Break lines", 900.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        let bad = 0u64
+        for (text, lines, shown) in [
+            ("First\nSecond\nThird\nFourth", 2u64, "First\nSecond..."), ("First\nSecond\nThird", 3u64, "First\nSecond\nThird"),
+            ("First\r\nSecond\r\nThird", 1u64, "First..."), ("First\nSecond\n", 2u64, "First\nSecond"), ("Milk\n\nEggs", 2u64, "Milk\n..."),
+        ] {
+            ctx_begin_frame(mut ctx, win.handle, 900.0, 200.0, 2.0, true, 0.0, win.prefs)
+            let _ = ctx_add_wrapped_text(mut ctx, LAYER_BASE_CHROME, shown, Rect.new(20.0, 20.0, 400.0, 0.0), 13.0, 400u32, false, Color.black(1.0), VIBRANCY_NONE, 16.0)
+            let want = break_glyphs(ctx)
+            ctx_begin_frame(mut ctx, win.handle, 900.0, 200.0, 2.0, true, 0.0, win.prefs)
+            let _ = ctx_add_wrapped_text_clamped(mut ctx, LAYER_BASE_CHROME, text, Rect.new(20.0, 20.0, 400.0, 0.0), 13.0, 400u32, false, Color.black(1.0), VIBRANCY_NONE, 16.0, lines)
+            if !break_same(break_glyphs(ctx), want, "'${text}' on ${lines} lines") { bad = bad + 1u64 }
+            if ctx.hit_regions.len() != 1u64 || ctx.hit_regions[0].label != text { bad = bad + 1u64 }
+        }
+        assert(bad == 0u64)
+        window_destroy(win)
+    }
+}
+
+/// The glyphs of one row of a list, as the Mac or an iPhone draws it.
+priv fn break_row(mut host: IOSHostState, platform: u32, title: str, subtitle: str) -> Vec<f32> needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    inp.platform = platform
+    let app = App.new<TestDeclMsg>(move inp)
+    app.page("p", "") { p => p.virtual_list("notes", 1u64) { r =>
+        r.id("n")
+        r.title(title)
+        r.subtitle(subtitle)
+        if platform == PLATFORM_IOS { r.title_lines(1u32); r.subtitle_lines(1u32) }
+        r.value("9:41")
+    } }
+    let page = app.plan.destinations[0].root_page.clone()
+    let rt = UiWindowRuntime.new("Break rows", "dev.bloodkit.test.break")
+    rt.platform = platform
+    ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 2.0, true, 0.0, host.win.prefs)
+    if platform == PLATFORM_IOS {
+        let _ = ui_ios_draw_page_surface(mut rt, mut host, page, false)
+    } else {
+        ui_mac_draw_list_row_visuals(mut host.ctx, SystemColors.fallback(true), Rect.new(0.0, 0.0, 402.0, 52.0), page.collections[0].sections[0].rows[0], (0u32, 0.0, 0.0), false)
+    }
+    break_glyphs(host.ctx)
+}
+
+@tag("metal")
+test "line break: a row shows the first line of its title and subtitle" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Break rows", 402.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        let bad = 0u64
+        for platform in [PLATFORM_MACOS, PLATFORM_IOS] {
+            let got = break_row(mut host, platform, "Meeting moved\nto Friday at 3", "First\r\nSecond\r\nThird")
+            let want = break_row(mut host, platform, "Meeting moved...", "First...")
+            if !break_same(got, want, if platform == PLATFORM_IOS { "iPhone" } else { "Mac" }) { bad = bad + 1u64 }
+        }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}

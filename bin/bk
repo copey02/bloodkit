@@ -1,0 +1,352 @@
+#!/bin/bash
+# One front door to BloodKit. Each command calls the scripts in scripts/, which go on working by themselves.
+# It works on the workspace you are in: the BloodKit repository, or an app made with `bk new`.
+# Runs on the bash 3.2 that comes with macOS.
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+while [[ -L "$SELF" ]]; do  # bk may be a symlink in a folder on PATH
+    LINK="$(readlink "$SELF")"
+    case "$LINK" in /*) SELF="$LINK" ;; *) SELF="$(dirname "$SELF")/$LINK" ;; esac
+done
+BK_HOME="$(cd "$(dirname "$SELF")/.." && pwd -P)"
+
+die() { echo "bk: $1" >&2; exit 1; }
+misuse() { echo "bk: $1" >&2; echo "Run 'bk ${2:+$2 }--help' to see how to use it." >&2; exit 2; }
+
+# --- Help ---
+
+help_for() {
+    case "$1" in
+        new) cat <<'EOF' ;;
+Usage: bk new <Name> <bundle-id> <dir>
+Makes an app that is ready to build, with its own copy of BloodKit. <dir> must be new or empty.
+  bk new FieldNotes com.example.fieldnotes ../field-notes
+EOF
+        dev) cat <<'EOF' ;;
+Usage: bk dev [mac|ios] [options]     (mac if you name neither)
+Builds the app, starts it in the background and does it again on every save.
+In the BloodKit repository, name the app: bk dev mac --app examples/rows100k
+Options: --app DIR, --name NAME, --bundle-id ID, --accent RRGGBB[,DARK_RRGGBB],
+         --once, --release, --reset-state
+Only ios: --udid SIMULATOR, --background-audio (declare the audio background mode)
+EOF
+        build|run) cat <<'EOF' ;;
+Usage: bk build <mac|ios> [options]   Release build in the workspace's build/ folder
+       bk run <mac|ios> [options]     The same, and starts it on this Mac or in the iOS simulator
+An app's name, bundle id and so on come from its scripts/run-mac.sh or run-ios.sh. In the BloodKit repository it
+is examples/rows100k. For another app, give --app or --entry, and with it --name and --bundle-id:
+  bk run mac --app examples/other --name Other --bundle-id com.example.other
+Options: --app DIR, --entry PKG.main, --name NAME, --bundle-id ID, --accent RRGGBB[,DARK_RRGGBB], --out-dir DIR
+Only ios: --sim (the default), --device, --display-name NAME, --icon FILE
+          --background-audio (declare the audio background mode)
+  bk run ios [--udid UDID]   Use a specific iOS simulator. See 'bk doctor' for booted simulator IDs.
+With --device, 'bk run' only builds: Xcode's devicectl installs the app on a device.
+EOF
+        test) cat <<'EOF' ;;
+Usage: bk test [package] [options of 'blood test']
+Runs 'blood check --all-errors' and 'blood test'. In the BloodKit repository it tests the package bloodkit unless
+you name another one, and in an app the whole workspace.
+  bk test -k scroll
+EOF
+        check) cat <<'EOF' ;;
+Usage: bk check [--headless] [--mac] [--ios] [--all]
+  --headless   the default, opens no window: blood check, blood test, the native code with clang for all three
+               SDKs with warnings as errors, and whether the compiled shaders belong to their source
+  --mac        Mac suites in background windows, including the player pixel test if cua-driver is installed
+  --ios        the iOS build cache and iPhone tests that run on this Mac without a simulator
+  --all        all three
+--mac and --ios are only in the BloodKit repository. Tests that need a simulator run separately.
+EOF
+        doctor) echo "Usage: bk doctor"
+                echo "Looks for Blood, Xcode, the SDKs, simulators and signing, and prints a fix for each problem." ;;
+        shaders) echo "Usage: bk shaders"
+                 echo "Compiles the Metal shaders for Mac, iPhone and simulator. Only needed after a change to their source." ;;
+        version) echo "Usage: bk version"
+                 echo "Prints BloodKit's git revision or VERSION stamp, the pinned Blood version and the installed one." ;;
+        "") cat <<'EOF' ;;
+Usage: bk <command> [arguments]
+
+  bk new <Name> <bundle-id> <dir>   Make a new app for Mac, iPhone and iPad
+  bk dev [mac|ios]                  Build, start, and do it again on every save
+  bk run <mac|ios>                  Release build, then start the app
+  bk build <mac|ios>                Release build
+  bk test                           Type check and unit tests
+  bk check                          Every check that opens no window: types, tests, native code, shaders
+  bk doctor                         Check Blood, Xcode, SDKs and simulators, with a fix for each problem
+  bk shaders                        Compile the Metal shaders again
+  bk version                        Versions of BloodKit and Blood
+
+For iOS audio apps, pass --background-audio to build, run or dev to declare background playback.
+
+'bk <command> --help' says more. bk works on the workspace you are in: your app, or the BloodKit repository.
+EOF
+        *) misuse "there is no command '$1'." ;;
+    esac
+}
+
+# --- The workspace ---
+
+ROOT="" ; KIT="" ; IS_REPO=0
+
+find_workspace() {
+    local at d
+    at="$(pwd -P)"
+    while [[ ! -f "$at/workspace.blood" ]]; do
+        if [[ "$at" == "/" ]]; then return 1; fi
+        at="$(dirname "$at")"
+    done
+    ROOT="$at"
+    # BloodKit itself, a copy in vendor/, or a git submodule that has the package one level deeper
+    for d in bloodkit vendor/bloodkit vendor/bloodkit/bloodkit; do
+        if [[ -f "$ROOT/$d/package.blood" ]]; then KIT="$ROOT/$d"; break; fi
+    done
+    if [[ -f "$ROOT/scripts/new-app.sh" ]]; then IS_REPO=1; fi
+}
+
+need_workspace() {
+    find_workspace || die "no workspace.blood in this folder or above it. Go to your app or the BloodKit repository first, or make an app with 'bk new'."
+    [[ -n "$KIT" ]] || die "the workspace $ROOT has no BloodKit in bloodkit/ or vendor/bloodkit/."
+}
+
+need_script() { [[ -f "$ROOT/scripts/$1" ]] || die "$ROOT/scripts/$1 is missing. Copy it from BloodKit's scripts folder."; }
+
+use_blood() {
+    export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
+    command -v blood >/dev/null || die "the blood compiler was not found. 'bk doctor' says how to install it."
+}
+
+# --- Commands ---
+
+cmd_new() {
+    [[ -f "$BK_HOME/scripts/new-app.sh" ]] || die "this is the bk of an app, and new apps are made from the BloodKit repository. Run './bin/bk new' there."
+    [[ $# -eq 3 ]] || misuse "it takes a name, a bundle id and a folder, but got $# argument(s)." new
+    exec "$BK_HOME/scripts/new-app.sh" "$@"
+}
+
+cmd_dev() {
+    case "${1:-}" in
+        mac|ios) ;;
+        ""|-*) set -- mac "$@" ;;
+        *) misuse "'$1' is no platform. Use mac or ios." dev ;;
+    esac
+    need_workspace; need_script dev.sh; use_blood
+    exec "$ROOT/scripts/dev.sh" "$@"
+}
+
+# What the app's run-mac.sh or run-ios.sh gives to the build, one word a line. The dev loop reads it the same way.
+app_settings() {
+    /usr/bin/python3 -B - "$ROOT" "$1" <<'EOF'
+import os, sys
+root, platform = sys.argv[1:]
+sys.path.insert(0, os.path.join(root, "scripts"))
+import dev_loop
+for flag, value in dev_loop.run_script_args(platform).items():
+    print(flag, os.path.join(root, value) if flag in ("--app", "--icon") else value, sep="\n")
+EOF
+}
+
+cmd_build() {
+    local verb="$1" platform="${2:-}" own_app=0 device=0 skip_next=0 arg settings cmd
+    case "$platform" in
+        mac|ios) shift 2 ;;
+        "") misuse "say which platform to $verb for: mac or ios." "$verb" ;;
+        *) misuse "'$platform' is no platform. Use mac or ios." "$verb" ;;
+    esac
+    for arg in "$@"; do
+        if [[ "$skip_next" -eq 1 ]]; then
+            skip_next=0
+            continue
+        fi
+        case "$arg" in
+            --app|--entry) own_app=1; skip_next=1 ;;
+            --name|--display-name|--bundle-id|--accent|--icon|--out-dir|--bloodkit-dir|--udid) skip_next=1 ;;
+            --device) device=1 ;;
+            --sim) device=0 ;;
+            --background-audio) [[ "$platform" == ios ]] || misuse "--background-audio is only for ios." "$verb" ;;
+        esac
+    done
+    need_workspace; need_script "build-$platform.sh"; use_blood
+
+    cmd=("$ROOT/scripts/build-$platform.sh")
+    if [[ "$platform" == "ios" ]]; then cmd+=(--bloodkit-dir "$KIT"); fi
+    if [[ "$own_app" -eq 0 && "$IS_REPO" -eq 1 ]]; then
+        cmd+=(--app "$ROOT/examples/rows100k" --name Rows100k --bundle-id dev.bloodkit.rows100k)
+        if [[ "$platform" == "ios" ]]; then cmd+=(--display-name "100k Rows"); fi
+    elif [[ "$own_app" -eq 0 ]]; then
+        need_script "run-$platform.sh"; need_script dev_loop.py
+        settings="$(app_settings "$platform")"
+        [[ "$settings" == *--app* ]] || die "$ROOT/scripts/run-$platform.sh names no --app. Give one to 'bk $verb $platform'."
+        while IFS= read -r arg; do cmd+=("$arg"); done <<< "$settings"
+    fi
+    if [[ "$verb" == "run" && "$platform$device" == "ios1" ]]; then
+        "${cmd[@]}" "$@"
+        echo "bk: built, but not started. To install it: xcrun devicectl device install app --device <DEVICE> <the .app above>" >&2
+        return
+    fi
+    if [[ "$verb" == "run" ]]; then cmd+=(--run); fi
+    exec "${cmd[@]}" "$@"  # last, so they win over the ones above
+}
+
+blood_check() { (cd "$ROOT" && blood check --all-errors "$@"); }
+
+blood_test() {
+    if [[ "$IS_REPO" -eq 1 ]]; then case "${1:-}" in ""|-*) set -- bloodkit "$@" ;; esac; fi
+    (cd "$ROOT" && blood test "$@")
+}
+
+cmd_test() {
+    need_workspace; use_blood
+    blood_check
+    blood_test "$@"
+}
+
+cmd_doctor() {
+    # Outside of a workspace it looks at BloodKit's own. PATH stays as it is: the doctor says so when blood isn't on it.
+    if ! find_workspace || [[ ! -f "$ROOT/scripts/doctor.sh" ]]; then ROOT="$BK_HOME"; fi
+    exec "$ROOT/scripts/doctor.sh" "$@"
+}
+
+cmd_shaders() {
+    need_workspace; need_script compile-metallib.sh
+    exec "$ROOT/scripts/compile-metallib.sh" --bloodkit-dir "$KIT"
+}
+
+cmd_version() {
+    find_workspace || { cd "$BK_HOME"; need_workspace; }
+    local rev="" stamp
+    # A copy in vendor/ lies in the app's repository, whose revision says nothing about BloodKit
+    if [[ "$(git -C "$KIT" rev-parse --show-toplevel 2>/dev/null)" == "${KIT%/*}" ]]; then
+        rev="$(git -C "$KIT" describe --always --dirty 2>/dev/null || true)"
+    fi
+    case "$KIT" in
+        "$ROOT/bloodkit") stamp="$ROOT/VERSION" ;;
+        "$ROOT/vendor/bloodkit"|"$ROOT/vendor/bloodkit/bloodkit") stamp="$ROOT/vendor/bloodkit/VERSION" ;;
+        *) stamp="" ;;
+    esac
+    if [[ -z "$rev" && -s "$stamp" ]]; then
+        rev="$(tr -s '[:space:]' ' ' < "$stamp" | sed 's/^ //;s/ $//')"
+    fi
+    echo "BloodKit:         ${rev:-no git revision} (${KIT:-not in this workspace})"
+    echo "Blood, pinned:    $(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/workspace.blood")"
+    export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
+    # Asking for the version must not download a compiler
+    echo "Blood, installed: $(cd "$ROOT" && BLOOD_TOOLCHAIN_AUTO=0 blood --version 2>/dev/null || echo "none that runs, see 'bk doctor'")"
+}
+
+# --- bk check ---
+
+TMP="" ; PASSED=0 ; FAILED=""
+
+step() {  # step <name> <command...>
+    if "${@:2}"; then PASSED=$((PASSED + 1)); echo "PASS  $1"; else FAILED="$FAILED  $1"$'\n'; echo "FAIL  $1"; fi
+}
+
+clang_check() {  # clang_check <sdk> <oldest system> <host file>
+    local f bad=0
+    for f in "$3" mac/bloodkit_{metal,audio,net,dev}.m; do
+        xcrun --sdk "$1" clang -arch arm64 "$2" -std=c23 -fobjc-arc -O2 -Wall -Wextra -Werror -Wno-c23-extensions \
+            -I"$KIT/mac" -fsyntax-only "$KIT/$f" || bad=1
+    done
+    return "$bad"
+}
+
+clang_result() { local rc=0; wait "$1" || rc=1; cat "$TMP/$2.log"; return "$rc"; }
+
+check_headless() {
+    local mac sim ios example
+    # clang goes on beside blood. Two bloods in one workspace can't.
+    clang_check macosx -mmacosx-version-min=14.0 mac/bloodkit_appkit.m > "$TMP/mac.log" 2>&1 & mac=$!
+    clang_check iphonesimulator -mios-simulator-version-min=17.0 ios/bloodkit_uikit.m > "$TMP/sim.log" 2>&1 & sim=$!
+    clang_check iphoneos -miphoneos-version-min=17.0 ios/bloodkit_uikit.m > "$TMP/ios.log" 2>&1 & ios=$!
+    step "blood check --all-errors" blood_check
+    step "blood test" blood_test
+    if [[ "$IS_REPO" -eq 1 ]]; then
+        # Blood 0.0.22 needs the directory path to run the log tests.
+        for example in examples/log examples/player; do
+            step "blood check --all-errors $example" blood_check "$example"
+            step "blood test $example" blood_test "$example"
+        done
+    fi
+    step "native code, macosx" clang_result "$mac" mac
+    step "native code, iphonesimulator" clang_result "$sim" sim
+    step "native code, iphoneos" clang_result "$ios" ios
+    step "compiled shaders" "$ROOT/scripts/compile-metallib.sh" --check --bloodkit-dir "$KIT"
+}
+
+run_script() { echo "== $*"; step "$*" "$ROOT/scripts/$1" "${@:2}"; }
+
+cmd_check() {
+    local headless=0 mac=0 ios=0 arg
+    for arg in "${@:---headless}"; do
+        case "$arg" in
+            --headless) headless=1 ;;
+            --mac) mac=1 ;;
+            --ios) ios=1 ;;
+            --all) headless=1; mac=1; ios=1 ;;
+            *) misuse "'bk check' doesn't know '$arg'." check ;;
+        esac
+    done
+    need_workspace; need_script compile-metallib.sh; use_blood
+    if [[ "$IS_REPO$mac$ios" == 0*1* ]]; then die "the --mac and --ios tests are only in the BloodKit repository. In an app, use 'bk check'."; fi
+    TMP="$(mktemp -d /tmp/bk_check.XXXXXX)"
+    trap 'rm -rf "$TMP"' EXIT
+
+    if [[ "$headless" -eq 1 ]]; then check_headless; fi
+    # One after the other: they open windows, and some measure time
+    if [[ "$mac" -eq 1 ]]; then
+        for arg in "$ROOT"/scripts/test-mac-*.sh; do run_script "${arg##*/}"; done
+        run_script test-worker.sh
+        if command -v cua-driver >/dev/null; then
+            run_script test-player.sh
+        else
+            echo "SKIP  test-player.sh (needs cua-driver to read the Mac window's pixels)"
+        fi
+        run_script test-together.sh
+        # Shared host tests also exercise Catalyst here, once even with --all.
+        run_script test-storage-host.sh
+        run_script test-clipboard.sh
+        run_script test-keychain-and-url.sh
+        run_script test-notify-cancel.sh
+        run_script test-net-download.sh
+        run_script test-picture-watch-budget.sh
+        run_script test-picture-cancel-race.sh
+        run_script test-audio-host.sh
+        run_script test-event-ring-pressure.sh
+        run_script test-control-events.sh
+        run_script test-panel-photo-lifecycle.sh
+        run_script test-undo-lifetime.sh
+    fi
+    if [[ "$ios" -eq 1 ]]; then
+        run_script test-ios-build-cache.sh
+        run_script test-ios-host-catalyst.sh
+        run_script test-ios-bg-audio-tick.sh
+        run_script test-ios-dynamic-tabs-catalyst.sh
+        for arg in "" --pages --sections; do run_script test-ios-tiled-jumps.sh --mac $arg; done
+        run_script test-ios-form-look.sh
+        run_script test-iphone-row-polish.sh
+        run_script test-worker.sh --ios
+        run_script test-player.sh --ios
+        run_script test-together.sh --ios
+    fi
+    if [[ -n "$FAILED" ]]; then printf 'bk check: %d passed. Failed:\n%s' "$PASSED" "$FAILED"; exit 1; fi
+    echo "bk check: all $PASSED passed."
+}
+
+# --- Which command ---
+if [[ $# -eq 0 ]]; then help_for "" >&2; exit 2; fi
+CMD="$1"; shift
+case "$CMD" in
+    -h|--help|help) help_for "${1:-}"; exit ;;
+    --version) CMD=version ;;
+    new|dev|build|run|test|check|doctor|shaders|version) ;;
+    *) misuse "there is no command '$CMD'." ;;
+esac
+for ARG in "$@"; do
+    case "$ARG" in -h|--help) help_for "$CMD"; exit ;; esac
+done
+case "$CMD" in
+    build|run) cmd_build "$CMD" "$@" ;;
+    doctor|shaders|version) [[ $# -eq 0 ]] || misuse "it takes no arguments, but got '$1'." "$CMD"; "cmd_$CMD" ;;
+    *) "cmd_$CMD" "$@" ;;
+esac

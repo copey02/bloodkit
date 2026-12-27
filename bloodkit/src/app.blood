@@ -1,0 +1,672 @@
+/// Reusable macOS Application Controller handling native titlebar drag/zoom,
+/// Tab/Shift-Tab keyboard focus traversal, Space/Enter activation, VoiceOver AX press,
+/// hover/cursor tracking, live appearance/DPI sync, and 120Hz -> 0Hz idle pacing.
+namespace bloodkit
+
+pub struct UiAction {
+    pub kind: u32
+    pub id: str
+    pub pt: Point
+    pub mods: u32
+    pub menu_id: u32
+    pub text: str
+}
+
+pub const ACTION_NONE: u32        = 0u32
+pub const ACTION_CLICK: u32       = 1u32
+pub const ACTION_RIGHT_CLICK: u32 = 2u32
+pub const ACTION_MENU: u32        = 3u32
+pub const ACTION_FILE_DROP: u32    = 4u32
+pub const ACTION_OPEN_URL: u32     = 5u32
+pub const ACTION_CLOSE: u32        = 6u32
+pub const ACTION_AX_INCREMENT: u32 = 7u32
+pub const ACTION_AX_DECREMENT: u32 = 8u32
+
+pub struct AppController {
+    pub win: Window
+    pub ctx: RenderContext
+    pub running: bool
+    pub needs_redraw: bool
+    pub idle_seconds: f64
+    pub start_time: f64
+}
+
+pub fn AppController.create(cfg: WindowConfig) -> AppController needs { BkHost } {
+    let win = window_create(cfg)
+    let ctx = RenderContext.new(win.handle)
+    AppController {
+        win,
+        ctx,
+        running: true,
+        needs_redraw: true,
+        idle_seconds: 0.0,
+        start_time: host_time_seconds(),
+    }
+}
+
+/// A Mac sheet is a surface of its own, named in `ev.d`. For the window itself `ev.d` is 0 or its handle.
+priv fn app_hit_test(app: AppController, ev: Event) -> Option<HitRegion> {
+    if ev.d != 0u32 && ev.d.to_u64() != app.win.handle { return ctx_hit_test_event(app.ctx, ev) }
+    ctx_hit_test(app.ctx, Point.new(ev.x, ev.y))
+}
+
+/// Processes a single raw `Event` through standard macOS interaction rules:
+/// - Empty titlebar drag (`performWindowDragWithEvent:`) & double-click zoom/minimize
+/// - Hover hit-testing & cursor updates
+/// - `Tab` / `Shift+Tab` keyboard focus traversal & `Space`/`Return` activation
+/// - VoiceOver `EV_AX_PRESS` -> `ACTION_CLICK`, `EV_AX_SHOW_MENU` -> `ACTION_RIGHT_CLICK`
+/// - Live Dark/Light appearance, accent color, and Retina DPI transitions
+pub fn app_route_event(mut app: AppController, ev: Event) -> UiAction needs { BkHost } {
+    let empty = UiAction { kind: ACTION_NONE, id: "", pt: Point.zero(), mods: ev.mods, menu_id: 0u32, text: "" }
+
+    if ev.kind == EV_CLOSE_REQUESTED {
+        app.running = false
+        // A live frame may take this event (a sliding sidebar, a drag): the loop must still see to it.
+        app.needs_redraw = true
+        return UiAction { kind: ACTION_CLOSE, id: "", pt: Point.zero(), mods: 0u32, menu_id: 0u32, text: "" }
+    }
+    if ev.kind == EV_MENU_ACTION {
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return UiAction { kind: ACTION_MENU, id: "", pt: Point.zero(), mods: ev.mods, menu_id: ev.a, text: "" }
+    }
+    if ev.kind == EV_RESIZE || ev.kind == EV_DPI_CHANGED || ev.kind == EV_APPEARANCE_CHANGED || ev.kind == EV_FOCUS_CHANGED || ev.kind == EV_REOPEN || ev.kind == EV_SAFE_AREA_CHANGED || ev.kind == EV_KEYBOARD_CHANGED || ev.kind == EV_LIFECYCLE || ev.kind == EV_MEMORY_WARNING || ev.kind == EV_ALERT_RESULT || ev.kind == EV_PANEL_RESULT || ev.kind == EV_WAKE || ev.kind == EV_HOSTED_NAV_ACTION || ev.kind == EV_NATIVE_CONTROL_CHANGED || ev.kind == EV_NATIVE_TEXT_CHANGED || ev.kind == EV_NATIVE_TEXT_SUBMITTED || ev.kind == EV_NATIVE_TEXT_FOCUSED {
+        if ev.kind == EV_APPEARANCE_CHANGED {
+            ctx_invalidate_system_colors(mut app.ctx)
+        }
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return empty
+    }
+    if ev.kind == EV_FILE_DROP {
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        let p = host_event_text(app.win.handle, ev.text_off, ev.text_len)
+        return UiAction { kind: ACTION_FILE_DROP, id: "", pt: Point.zero(), mods: 0u32, menu_id: 0u32, text: p }
+    }
+    if ev.kind == EV_OPEN_URL {
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        let u = host_event_text(app.win.handle, ev.text_off, ev.text_len)
+        return UiAction { kind: ACTION_OPEN_URL, id: "", pt: Point.zero(), mods: 0u32, menu_id: 0u32, text: u }
+    }
+    if ev.kind == EV_AX_PRESS || ev.kind == EV_AX_SHOW_MENU {
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        if ctx_find_hit_by_ax_id(app.ctx, ev.a) is .Some(hr) {
+            let center = Point.new(rect_center_x(hr.rect), rect_center_y(hr.rect))
+            let k = if ev.kind == EV_AX_PRESS { ACTION_CLICK } else { ACTION_RIGHT_CLICK }
+            return UiAction { kind: k, id: hr.id, pt: center, mods: 0u32, menu_id: 0u32, text: "" }
+        }
+        return empty
+    }
+    if ev.kind == EV_AX_INCREMENT || ev.kind == EV_AX_DECREMENT {
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        if ctx_find_hit_by_ax_id(app.ctx, ev.a) is .Some(hr) {
+            let center = Point.new(rect_center_x(hr.rect), rect_center_y(hr.rect))
+            let k = if ev.kind == EV_AX_INCREMENT { ACTION_AX_INCREMENT } else { ACTION_AX_DECREMENT }
+            return UiAction { kind: k, id: hr.id, pt: center, mods: 0u32, menu_id: 0u32, text: "" }
+        }
+        return empty
+    }
+    if ev.kind == EV_TOUCH_CANCELLED {
+        app.ctx.pressed_id = ""
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return empty
+    }
+    if ev.kind == EV_TEXTURE_LOADED {
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return empty
+    }
+    if ev.kind == EV_MOUSE_MOVE {
+        let pt = Point.new(ev.x, ev.y)
+        app.ctx.pointer_pt = pt
+        app.ctx.pointer_valid = true
+        if app_hit_test(app, ev) is .Some(hr) {
+            if app.ctx.hovered_id != hr.id {
+                app.ctx.hovered_id = hr.id
+                app.needs_redraw = true
+            }
+            window_set_cursor(app.win, hr.cursor)
+        } else {
+            if app.ctx.hovered_id.len() > 0u64 {
+                app.ctx.hovered_id = ""
+                app.needs_redraw = true
+            }
+            window_set_cursor(app.win, CURSOR_ARROW)
+        }
+        return empty
+    }
+    if ev.kind == EV_MOUSE_EXITED {
+        app.ctx.pointer_valid = false
+        if app.ctx.hovered_id.len() > 0u64 {
+            app.ctx.hovered_id = ""
+            app.needs_redraw = true
+        }
+        return empty
+    }
+    if ev.kind == EV_RIGHT_MOUSE_DOWN {
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        let pt = Point.new(ev.x, ev.y)
+        let hid = if app_hit_test(app, ev) is .Some(hr) { hr.id } else { "" }
+        return UiAction { kind: ACTION_RIGHT_CLICK, id: hid, pt, mods: ev.mods, menu_id: 0u32, text: "" }
+    }
+    if ev.kind == EV_MOUSE_DOWN {
+        let pt = Point.new(ev.x, ev.y)
+        app.ctx.pointer_pt = pt
+        app.ctx.pointer_valid = true
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        if app_hit_test(app, ev) is .Some(hr) {
+            if hr.id == "__bk_titlebar_drag" {
+                if ev.a >= 2u32 {
+                    window_titlebar_double_click(app.win)
+                } else {
+                    window_start_drag(app.win)
+                }
+                return empty
+            }
+            app.ctx.pressed_id = hr.id.clone()
+            app.ctx.focused_id = hr.id.clone()
+        } else {
+            app.ctx.pressed_id = ""
+        }
+        return empty
+    }
+    if ev.kind == EV_MOUSE_UP {
+        let pt = Point.new(ev.x, ev.y)
+        app.needs_redraw = true
+        let was_pressed = app.ctx.pressed_id.clone()
+        app.ctx.pressed_id = ""
+        if was_pressed.len() > 0u64 {
+            if app_hit_test(app, ev) is .Some(hr) {
+                if hr.id == was_pressed {
+                    if hr.role == AX_ROLE_BUTTON || hr.role == AX_ROLE_ROW {
+                        ctx_trigger_row_highlight(mut app.ctx, hr.id)
+                    }
+                    return UiAction { kind: ACTION_CLICK, id: hr.id, pt, mods: ev.mods, menu_id: 0u32, text: "" }
+                }
+            }
+        }
+        return empty
+    }
+    if ev.kind == EV_IME_COMMAND {
+        // Tab / Shift+Tab focus traversal handled once via IME_CMD_TAB/BACKTAB (never double-fired on EV_KEY_DOWN + IME)
+        if (ev.a == IME_CMD_TAB || ev.a == IME_CMD_BACKTAB) && !ctx_is_text_focused(app.ctx) {
+            app.needs_redraw = true
+            app.idle_seconds = 0.0
+            if ctx_focus_next(app.ctx, ev.a == IME_CMD_BACKTAB) is .Some(next_id) {
+                app.ctx.focused_id = next_id
+            }
+            return empty
+        }
+    }
+    if ev.kind == EV_KEY_DOWN {
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        // KeyCode 49 (Space) or 36 (Return) activates focused enabled non-text control
+        if (ev.a == 49u32 || ev.a == 36u32) && app.ctx.focused_id.len() > 0u64 {
+            for i in 0..app.ctx.hit_regions.len() {
+                let hr = app.ctx.hit_regions[i].clone()
+                if hr.id == app.ctx.focused_id && !hr.disabled && hr.role != AX_ROLE_TEXT_FIELD && hr.role != AX_ROLE_TEXT_AREA {
+                    let center = Point.new(rect_center_x(hr.rect), rect_center_y(hr.rect))
+                    return UiAction { kind: ACTION_CLICK, id: hr.id, pt: center, mods: ev.mods, menu_id: 0u32, text: "" }
+                }
+            }
+        }
+    }
+    empty
+}
+
+/// Automatically suspends `CADisplayLink` to 0 Hz as soon as nothing is animating so discrete
+/// state changes draw exactly 1 frame and idle GPU/CPU drops to ~0%.
+pub fn app_step_idle(mut app: AppController, dt: f64, animating: bool) needs { BkHost } {
+    if animating {
+        app.idle_seconds = 0.0
+        app.needs_redraw = true
+        window_set_idle(app.win, false)
+    } else {
+        app.idle_seconds = app.idle_seconds + dt
+        window_set_idle(app.win, true)
+    }
+}
+
+pub fn app_elapsed_f32(app: AppController) -> f32 needs { BkHost } {
+    (host_time_seconds() - app.start_time).to_f32()
+}
+
+// ----------------------------------------------------------------------------
+// Managed Live-Tick Event Loop (Owns std.hot Box, Poll Pacing & Re-Entrant Live Ticks)
+// ----------------------------------------------------------------------------
+
+/// Container stored inside `std.hot` by `app_run` so `app_live_tick` can safely borrow
+/// both the app's state `S` and `AppController` during AppKit live resize, open menus,
+/// and hosted `NSSplitViewController` slide steps.
+pub struct LiveAppBox<S> {
+    pub state: S
+    pub app: AppController
+}
+
+/// Dispatches a single re-entrant macOS live tick from `@export("bk_macos_live_tick")`
+/// for an app started with `app_run` / `app_run_window`.
+///
+/// Example (3 lines in your app, plus `symbols: ["bk_macos_live_tick"]` in `package.blood`):
+/// ```blood
+/// @export("bk_macos_live_tick")
+/// pub fn bk_macos_live_tick(app_handle: u64, win_handle: u64) {
+///     provide { bloodkit.BkHost } {
+///         bloodkit.app_live_tick<MyState>(app_handle, win_handle, { st, app, evs => process(mut st, mut app, evs) })
+///     }
+/// }
+/// ```
+@inline
+pub fn app_live_tick<S: std.Storable>(
+    app_handle: u64,
+    win_handle: u64,
+    on_events: (mut S, mut AppController, Vec<Event>) -> ()
+) needs { BkHost } {
+    let .Some(bx) = std.hot.try_box_take<LiveAppBox<S>>(app_handle) else { return }
+    defer { std.hot.box_put<LiveAppBox<S>>(app_handle, move bx) }
+    bx.app.win.handle = win_handle
+    let events = window_poll(mut bx.app.win, 0u32)
+    on_events(mut bx.state, mut bx.app, events)
+}
+
+/// Runs the full BloodKit event loop with automatic `std.hot` boxing and macOS live-tick
+/// registration (`window_set_live_tick_handle`). Pumps AppKit outside the box borrow so
+/// `app_live_tick` can redraw in lockstep during live resize, open menus, and split-view slides.
+///
+/// Returns `.Some(LiveAppBox { state, app })` on exit (after clearing the live-tick handle)
+/// so the caller can release custom resources and call `window_destroy(bx.app.win)`.
+@inline
+pub fn app_run<S: std.Storable>(
+    move state: S,
+    move app: AppController,
+    on_events: (mut S, mut AppController, Vec<Event>) -> ()
+) -> Option<LiveAppBox<S>> needs { BkHost } {
+    let live_win = app.win
+    let box_h = std.hot.box_new<LiveAppBox<S>>(LiveAppBox { state: move state, app: move app })
+    window_set_live_tick_handle(live_win, box_h)
+
+    let keep_going = true
+    while keep_going {
+        let wait_ms: u32 = 16u32
+        if std.hot.try_box_take<LiveAppBox<S>>(box_h) is .Some(b1) {
+            wait_ms = if b1.app.needs_redraw { 0u32 } else { 16u32 }
+            std.hot.box_put<LiveAppBox<S>>(box_h, move b1)
+        }
+        // Pump AppKit outside try_box_take so bk_macos_live_tick can borrow the box during live resize, menus & split slides
+        let events = window_poll(mut live_win, wait_ms)
+        if std.hot.try_box_take<LiveAppBox<S>>(box_h) is .Some(b2) {
+            on_events(mut b2.state, mut b2.app, events)
+            live_win = b2.app.win
+            keep_going = b2.app.running
+            std.hot.box_put<LiveAppBox<S>>(box_h, move b2)
+        } else {
+            keep_going = false
+        }
+    }
+
+    if std.hot.try_box_take<LiveAppBox<S>>(box_h) is .Some(bf) {
+        window_set_live_tick_handle(bf.app.win, 0u64)
+        return .Some(bf)
+    }
+    .None
+}
+
+/// Convenience wrapper around `app_run` that also destroys the window when the loop exits.
+@inline
+pub fn app_run_window<S: std.Storable>(
+    move state: S,
+    move app: AppController,
+    on_events: (mut S, mut AppController, Vec<Event>) -> ()
+) needs { BkHost } {
+    let live_win = app.win
+    let box_h = std.hot.box_new<LiveAppBox<S>>(LiveAppBox { state: move state, app: move app })
+    window_set_live_tick_handle(live_win, box_h)
+
+    let keep_going = true
+    while keep_going {
+        let wait_ms: u32 = 16u32
+        if std.hot.try_box_take<LiveAppBox<S>>(box_h) is .Some(b1) {
+            wait_ms = if b1.app.needs_redraw { 0u32 } else { 16u32 }
+            std.hot.box_put<LiveAppBox<S>>(box_h, move b1)
+        }
+        let events = window_poll(mut live_win, wait_ms)
+        if std.hot.try_box_take<LiveAppBox<S>>(box_h) is .Some(b2) {
+            on_events(mut b2.state, mut b2.app, events)
+            live_win = b2.app.win
+            keep_going = b2.app.running
+            std.hot.box_put<LiveAppBox<S>>(box_h, move b2)
+        } else {
+            keep_going = false
+        }
+    }
+
+    if std.hot.try_box_take<LiveAppBox<S>>(box_h) is .Some(bf) {
+        window_set_live_tick_handle(bf.app.win, 0u64)
+        window_destroy(bf.app.win)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Multi-Window + Native Settings Window Host (`app_run_multi` / `app_live_tick_multi`)
+// ----------------------------------------------------------------------------
+
+pub const WIN_KIND_MAIN: u32     = 0u32
+pub const WIN_KIND_DOCUMENT: u32 = 1u32
+pub const WIN_KIND_SETTINGS: u32 = 2u32
+pub const WIN_KIND_AUX: u32      = 3u32
+
+pub struct ManagedWindow {
+    pub handle: u64
+    pub kind: u32
+    pub tag: str
+    pub autosave_name: str
+    pub app: AppController
+}
+
+/// Manages multiple native macOS windows (main, `Cmd+N` document windows, singleton `Cmd+,`
+/// Settings window, auxiliary inspectors) with per-window autosave frame restore and automatic
+/// `bk_macos_live_tick` routing inside `app_run_multi`.
+pub struct AppHost {
+    pub windows: Vec<ManagedWindow>
+    pub running: bool
+    pub quit_when_last_closed: bool
+    pub live_box_h: u64
+    pub next_doc_num: u64
+}
+
+pub fn AppHost.new() -> AppHost {
+    AppHost {
+        windows: Vec.new(),
+        running: true,
+        quit_when_last_closed: true,
+        live_box_h: 0u64,
+        next_doc_num: 1u64,
+    }
+}
+
+/// Finds the index of `win_handle` in `host.windows`, or `-1` if not found.
+pub fn app_host_find(host: AppHost, win_handle: u64) -> i64 {
+    for i in 0..host.windows.len() {
+        if host.windows[i].handle == win_handle { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// Finds the first window matching `kind` (`WIN_KIND_SETTINGS`, etc.), or `-1` if none open.
+pub fn app_host_find_kind(host: AppHost, kind: u32) -> i64 {
+    for i in 0..host.windows.len() {
+        if host.windows[i].kind == kind { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// Creates a new managed window, restores its saved position & size (`autosave_name`),
+/// registers its live-tick handle if running inside `app_run_multi`, and returns its handle, or 0
+/// when as many windows are open as the host has room for (16).
+pub fn app_host_add_window(
+    mut host: AppHost,
+    kind: u32,
+    tag: str,
+    cfg: WindowConfig,
+    autosave_name: str
+) -> u64 needs { BkHost } {
+    let app = AppController.create(cfg)
+    if app.win.handle == 0u64 { return 0u64 } // kept, it could never be closed and the app would never quit
+    if autosave_name.len() > 0u64 {
+        window_restore_autosave(mut app.win, autosave_name)
+    }
+    if host.live_box_h != 0u64 {
+        window_set_live_tick_handle(app.win, host.live_box_h)
+    }
+    let h = app.win.handle
+    host.windows.push(ManagedWindow {
+        handle: h,
+        kind,
+        tag: tag.clone(),
+        autosave_name: autosave_name.clone(),
+        app: move app,
+    })
+    h
+}
+
+/// Opens a new `Cmd+N` document/main window with an automatically numbered autosave name
+/// (`"${autosave_prefix}_${n}"`) so each window remembers its own size and position. It takes the
+/// lowest number no open window has, so a window opened again comes back where it was closed.
+pub fn app_host_new_window(
+    mut host: AppHost,
+    cfg: WindowConfig,
+    autosave_prefix: str
+) -> u64 needs { BkHost } {
+    let num = host.next_doc_num
+    host.next_doc_num = num + 1u64
+    let place = 1u64
+    let i = 0u64
+    while i < host.windows.len() {
+        if host.windows[i].autosave_name == "${autosave_prefix}_${place}" {
+            place = place + 1u64
+            i = 0u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    let asave = if autosave_prefix.len() > 0u64 { "${autosave_prefix}_${place}" } else { "" }
+    let kind = if num == 1u64 { WIN_KIND_MAIN } else { WIN_KIND_DOCUMENT }
+    app_host_add_window(mut host, kind, "doc_${num}", cfg, asave)
+}
+
+/// Opens the singleton native macOS Settings (`Cmd+,`) window, or focuses it if already open.
+/// Restores its saved size & position via `autosave_name` (e.g. `"MyApp_Settings"`).
+pub fn app_host_open_settings(
+    mut host: AppHost,
+    title: str,
+    width: f32,
+    height: f32,
+    autosave_name: str
+) -> u64 needs { BkHost } {
+    let existing = app_host_find_kind(host, WIN_KIND_SETTINGS)
+    if existing >= 0i64 {
+        let idx = existing.to_u64()
+        let h = host.windows[idx].handle
+        window_focus(host.windows[idx].app.win)
+        host.windows[idx].app.needs_redraw = true
+        window_request_frame(host.windows[idx].app.win, true)
+        return h
+    }
+    let cfg = WindowConfig.settings(title, width, height)
+    app_host_add_window(mut host, WIN_KIND_SETTINGS, "settings", cfg, autosave_name)
+}
+
+/// Headless-friendly overload of `app_host_open_settings` accepting an explicit `WindowConfig`.
+pub fn app_host_open_settings_with_config(
+    mut host: AppHost,
+    cfg: WindowConfig,
+    autosave_name: str
+) -> u64 needs { BkHost } {
+    let existing = app_host_find_kind(host, WIN_KIND_SETTINGS)
+    if existing >= 0i64 {
+        let idx = existing.to_u64()
+        let h = host.windows[idx].handle
+        window_focus(host.windows[idx].app.win)
+        host.windows[idx].app.needs_redraw = true
+        window_request_frame(host.windows[idx].app.win, true)
+        return h
+    }
+    app_host_add_window(mut host, WIN_KIND_SETTINGS, "settings", cfg, autosave_name)
+}
+
+/// Brings `win_handle` to the front and marks it for redraw.
+pub fn app_host_focus(mut host: AppHost, win_handle: u64) needs { BkHost } {
+    let idx = app_host_find(host, win_handle)
+    if idx >= 0i64 {
+        let u = idx.to_u64()
+        window_focus(host.windows[u].app.win)
+        host.windows[u].app.needs_redraw = true
+        window_request_frame(host.windows[u].app.win, true)
+    }
+}
+
+/// Marks every managed window dirty for one redraw frame (without enabling continuous 120 Hz frames)
+/// so shared state changes (e.g. Settings edits) repaint across all windows immediately.
+pub fn app_host_request_redraw_all(mut host: AppHost) needs { BkHost } {
+    for i in 0..host.windows.len() {
+        host.windows[i].app.needs_redraw = true
+        host.windows[i].app.idle_seconds = 0.0
+        window_request_frame(host.windows[i].app.win, true)
+    }
+}
+
+/// Marks every managed window EXCEPT `except_handle` dirty for one redraw frame when shared state
+/// changed on `except_handle` (which already re-rendered the new state on this tick).
+pub fn app_host_request_redraw_others(mut host: AppHost, except_handle: u64) needs { BkHost } {
+    for i in 0..host.windows.len() {
+        if host.windows[i].handle == except_handle { continue }
+        host.windows[i].app.needs_redraw = true
+        host.windows[i].app.idle_seconds = 0.0
+        window_request_frame(host.windows[i].app.win, true)
+    }
+}
+
+/// Closes and destroys a single window. If `host.quit_when_last_closed` is true and no windows remain, stops the loop.
+pub fn app_host_close_window(mut host: AppHost, win_handle: u64) needs { BkHost } {
+    let idx = app_host_find(host, win_handle)
+    if idx < 0i64 { return }
+    let u = idx.to_u64()
+    window_set_live_tick_handle(host.windows[u].app.win, 0u64)
+    window_destroy(host.windows[u].app.win)
+    try { let _ = host.windows.remove(u)? } catch { std.NotFound { .. } => () }
+    if host.quit_when_last_closed && host.windows.len() == 0u64 {
+        host.running = false
+    }
+}
+
+/// Stops `app_run_multi` cleanly on the next iteration.
+pub fn app_host_quit(mut host: AppHost) {
+    host.running = false
+}
+
+/// Closes and destroys every remaining window in `host`. Call on return from `app_run_multi`.
+pub fn app_host_destroy_all(mut host: AppHost) needs { BkHost } {
+    while host.windows.len() > 0u64 {
+        let h = host.windows[0].handle
+        app_host_close_window(mut host, h)
+    }
+}
+
+pub struct LiveMultiAppBox<S> {
+    pub state: S
+    pub host: AppHost
+}
+
+/// Dispatches a re-entrant macOS live tick from `@export("bk_macos_live_tick")` to the exact
+/// window (`win_handle`) being resized, slid, or tracking a menu inside `app_run_multi`.
+@inline
+pub fn app_live_tick_multi<S: std.Storable>(
+    app_handle: u64,
+    win_handle: u64,
+    on_window: (mut S, mut AppHost, u64, Vec<Event>) -> ()
+) needs { BkHost } {
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<S>>(app_handle) else { return }
+    defer { std.hot.box_put<LiveMultiAppBox<S>>(app_handle, move bx) }
+    let idx = app_host_find(bx.host, win_handle)
+    if idx < 0i64 { return }
+    let u = idx.to_u64()
+    let evs = window_poll(mut bx.host.windows[u].app.win, 0u32)
+    on_window(mut bx.state, mut bx.host, win_handle, evs)
+}
+
+/// Runs a multi-window BloodKit macOS event loop with automatic `std.hot` boxing, per-window
+/// event routing, per-window `bk_macos_live_tick` registration (including windows opened dynamically
+/// via `app_host_add_window` / `app_host_new_window` / `app_host_open_settings`), and clean shutdown.
+@inline
+pub fn app_run_multi<S: std.Storable>(
+    move state: S,
+    move host: AppHost,
+    on_window: (mut S, mut AppHost, u64, Vec<Event>) -> ()
+) -> Option<LiveMultiAppBox<S>> needs { BkHost } {
+    let box_h = std.hot.box_new<LiveMultiAppBox<S>>(LiveMultiAppBox { state: move state, host: move host })
+    if std.hot.try_box_take<LiveMultiAppBox<S>>(box_h) is .Some(b0) {
+        b0.host.live_box_h = box_h
+        for i in 0..b0.host.windows.len() {
+            window_set_live_tick_handle(b0.host.windows[i].app.win, box_h)
+        }
+        std.hot.box_put<LiveMultiAppBox<S>>(box_h, move b0)
+    }
+
+    let keep_going = true
+    while keep_going {
+        let wait_ms: u32 = 16u32
+        if std.hot.try_box_take<LiveMultiAppBox<S>>(box_h) is .Some(b1) {
+            for i in 0..b1.host.windows.len() {
+                if b1.host.windows[i].app.needs_redraw {
+                    wait_ms = 0u32
+                    break
+                }
+            }
+            std.hot.box_put<LiveMultiAppBox<S>>(box_h, move b1)
+        }
+
+        // Pump AppKit across ALL windows outside try_box_take so bk_macos_live_tick can re-enter
+        let all_evs = app_poll_events(wait_ms)
+
+        if std.hot.try_box_take<LiveMultiAppBox<S>>(box_h) is .Some(b2) {
+            // Snapshot handles currently alive so callbacks can safely open or close windows
+            let handles: Vec<u64> = Vec.with_capacity(b2.host.windows.len())
+            for i in 0..b2.host.windows.len() {
+                handles.push(b2.host.windows[i].handle)
+            }
+            let first_h: u64 = if handles.len() > 0u64 { handles[0] } else { 0u64 }
+            if handles.len() == 0u64 && all_evs.len() > 0u64 {
+                handles.push(0u64)
+            }
+
+            for hi in 0..handles.len() {
+                let h = handles[hi]
+                let win_evs: Vec<Event> = Vec.new()
+                let should_call = false
+                if h == 0u64 {
+                    for ei in 0..all_evs.len() { win_evs.push(all_evs[ei]) }
+                    should_call = win_evs.len() > 0u64
+                } else {
+                    let cur_idx = app_host_find(b2.host, h)
+                    if cur_idx < 0i64 { continue }
+                    let u = cur_idx.to_u64()
+                    for ei in 0..all_evs.len() {
+                        let ev = all_evs[ei]
+                        let target_h = ev.d.to_u64()
+                        if target_h == h || (target_h == 0u64 && h == first_h) {
+                            window_apply_system_event(mut b2.host.windows[u].app.win, ev)
+                            win_evs.push(ev)
+                        }
+                    }
+                    should_call = win_evs.len() > 0u64 || b2.host.windows[u].app.needs_redraw
+                }
+                if should_call {
+                    on_window(mut b2.state, mut b2.host, h, win_evs)
+                }
+            }
+
+            keep_going = b2.host.running
+            std.hot.box_put<LiveMultiAppBox<S>>(box_h, move b2)
+        } else {
+            keep_going = false
+        }
+    }
+
+    if std.hot.try_box_take<LiveMultiAppBox<S>>(box_h) is .Some(bf) {
+        for i in 0..bf.host.windows.len() {
+            window_set_live_tick_handle(bf.host.windows[i].app.win, 0u64)
+            window_destroy(bf.host.windows[i].app.win)
+        }
+        bf.host.windows = Vec.new()
+        bf.host.live_box_h = 0u64
+        return .Some(bf)
+    }
+    .None
+}

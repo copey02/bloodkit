@@ -1,0 +1,346 @@
+/// Wide-gamut sRGB / OKLab color math and macOS 27 Dark & Light Aqua semantic palettes.
+namespace bloodkit
+
+@derive(Copy, Eq)
+pub struct Color {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+pub fn Color.rgba(r: f32, g: f32, b: f32, a: f32) -> Color { Color { r, g, b, a } }
+pub fn Color.rgb(r: f32, g: f32, b: f32) -> Color { Color { r, g, b, a: 1.0 } }
+pub fn Color.clear() -> Color { Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+pub fn Color.white(a: f32) -> Color { Color { r: 1.0, g: 1.0, b: 1.0, a } }
+pub fn Color.black(a: f32) -> Color { Color { r: 0.0, g: 0.0, b: 0.0, a } }
+
+pub fn Color.hex(hex_rgb: u32, a: f32) -> Color {
+    let r: f32 = ((hex_rgb >> 16) & 255u32).to_f32() / 255.0
+    let g: f32 = ((hex_rgb >> 8) & 255u32).to_f32() / 255.0
+    let b: f32 = (hex_rgb & 255u32).to_f32() / 255.0
+    Color { r, g, b, a }
+}
+
+pub fn color_with_alpha(c: Color, a: f32) -> Color {
+    Color { r: c.r, g: c.g, b: c.b, a }
+}
+
+pub fn color_to_vec4(c: Color) -> Vec4 {
+    Vec4 { x: c.r, y: c.g, z: c.b, w: c.a }
+}
+
+pub fn color_lerp(a: Color, b: Color, t: f32) -> Color {
+    let k: f32 = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let inv: f32 = 1.0 - k
+    Color {
+        r: a.r * inv + b.r * k,
+        g: a.g * inv + b.g * k,
+        b: a.b * inv + b.b * k,
+        a: a.a * inv + b.a * k,
+    }
+}
+
+priv fn clamp01_f32(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn srgb_to_linear_f32(c: f32) -> f32 {
+    let x: f32 = clamp01_f32(c)
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+priv fn linear_to_srgb_f32(c: f32) -> f32 {
+    let x: f32 = clamp01_f32(c)
+    if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+priv fn cbrt_f32(v: f32) -> f32 {
+    if v == 0.0 { return 0.0 }
+    if v < 0.0 { -std.f32.pow(-v, 1.0 / 3.0) } else { std.f32.pow(v, 1.0 / 3.0) }
+}
+
+@derive(Copy)
+pub struct Oklab {
+    pub l: f32
+    pub a: f32
+    pub b: f32
+}
+
+/// Converts sRGB `Color` to perceptual OKLab coordinates.
+pub fn rgb_to_oklab(c: Color) -> Oklab {
+    let r: f32 = srgb_to_linear_f32(c.r)
+    let g: f32 = srgb_to_linear_f32(c.g)
+    let b: f32 = srgb_to_linear_f32(c.b)
+
+    let l_c: f32 = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    let m_c: f32 = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    let s_c: f32 = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+
+    let l_: f32 = cbrt_f32(l_c)
+    let m_: f32 = cbrt_f32(m_c)
+    let s_: f32 = cbrt_f32(s_c)
+
+    Oklab {
+        l: 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        a: 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        b: 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    }
+}
+
+/// Converts OKLab coordinates back to sRGB `Color`.
+pub fn oklab_to_rgb(lab: Oklab, alpha: f32) -> Color {
+    let l_: f32 = lab.l + 0.3963377774 * lab.a + 0.2158037573 * lab.b
+    let m_: f32 = lab.l - 0.1055613458 * lab.a - 0.0638541728 * lab.b
+    let s_: f32 = lab.l - 0.0894841775 * lab.a - 1.2914855480 * lab.b
+
+    let l: f32 = l_ * l_ * l_
+    let m: f32 = m_ * m_ * m_
+    let s: f32 = s_ * s_ * s_
+
+    let r_lin: f32 =  4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    let g_lin: f32 = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    let b_lin: f32 = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+
+    Color {
+        r: linear_to_srgb_f32(r_lin),
+        g: linear_to_srgb_f32(g_lin),
+        b: linear_to_srgb_f32(b_lin),
+        a: alpha,
+    }
+}
+
+/// Perceptually uniform hover/press lightness shift in OKLab space.
+pub fn shift_oklab_lightness(c: Color, delta_l: f32) -> Color {
+    let lab = rgb_to_oklab(c)
+    let nl: f32 = clamp01_f32(lab.l + delta_l)
+    oklab_to_rgb(Oklab { l: nl, a: lab.a, b: lab.b }, c.a)
+}
+
+/// Exact WCAG 2.1 relative luminance in `[0.0, 1.0]` for an sRGB color.
+pub fn color_relative_luminance(c: Color) -> f32 {
+    0.2126 * srgb_to_linear_f32(c.r) + 0.7152 * srgb_to_linear_f32(c.g) + 0.0722 * srgb_to_linear_f32(c.b)
+}
+
+/// Exact WCAG 2.1 contrast ratio in `[1.0, 21.0]` between two opaque sRGB colors.
+pub fn color_contrast_ratio(a: Color, b: Color) -> f32 {
+    let la = color_relative_luminance(a)
+    let lb = color_relative_luminance(b)
+    let hi = if la > lb { la } else { lb }
+    let lo = if la > lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Composites a translucent foreground color over an opaque background color in sRGB.
+pub fn color_over(fg: Color, bg: Color) -> Color {
+    let a = clamp01_f32(fg.a)
+    let inv = 1.0 - a
+    Color.rgb(fg.r * a + bg.r * inv, fg.g * a + bg.g * inv, fg.b * a + bg.b * inv)
+}
+
+/// Lightens (on dark backgrounds) or darkens (on light backgrounds) `fg` in perceptual OKLab
+/// space just enough to meet `min_ratio` WCAG contrast against `bg`, preserving the app's tint hue.
+pub fn color_ensure_contrast(fg: Color, bg: Color, min_ratio: f32) -> Color {
+    let opaque_fg = Color.rgb(fg.r, fg.g, fg.b)
+    if color_contrast_ratio(opaque_fg, bg) >= min_ratio {
+        return Color.rgba(fg.r, fg.g, fg.b, fg.a)
+    }
+    let bg_luma = color_relative_luminance(bg)
+    let lighten = bg_luma < 0.35
+    let lab = rgb_to_oklab(opaque_fg)
+
+    // Binary search perceptual lightness first to preserve vivid chroma/hue
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let best = opaque_fg
+    for _ in 0..14u64 {
+        let mid = (lo + hi) * 0.5
+        let cand = if lighten {
+            let nl = lab.l + (1.0 - lab.l) * mid
+            // Ease chroma gently only near pure white so saturated hues (pink/blue) stay vivid
+            let chroma_scale = if nl > 0.88 { (1.0 - nl) / 0.12 } else { 1.0 }
+            oklab_to_rgb(Oklab { l: nl, a: lab.a * chroma_scale, b: lab.b * chroma_scale }, 1.0)
+        } else {
+            let nl = lab.l * (1.0 - mid)
+            oklab_to_rgb(Oklab { l: nl, a: lab.a, b: lab.b }, 1.0)
+        }
+        if color_contrast_ratio(cand, bg) >= min_ratio {
+            best = cand
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    if color_contrast_ratio(best, bg) < min_ratio {
+        // Fallback blend toward white/black if extreme gamut edge still falls slightly short
+        let target = if lighten { Color.white(1.0) } else { Color.black(1.0) }
+        let lo2: f32 = 0.0
+        let hi2: f32 = 1.0
+        best = target
+        for _ in 0..12u64 {
+            let mid = (lo2 + hi2) * 0.5
+            let cand = color_lerp(opaque_fg, target, mid)
+            if color_contrast_ratio(cand, bg) >= min_ratio {
+                best = cand
+                hi2 = mid
+            } else {
+                lo2 = mid
+            }
+        }
+    }
+    Color.rgba(best.r, best.g, best.b, fg.a)
+}
+
+// ----------------------------------------------------------------------------
+// macOS 27 Semantic Palette (Dark Aqua / Light Aqua / High Contrast / Inactive)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Palette {
+    pub canvas_bg: Color
+    pub sidebar_bg: Color
+    pub surface: Color
+    pub surface_subtle: Color
+    pub surface_elevated: Color
+    pub glass_tint: Color
+    pub glass_border: Color
+    pub border: Color
+    pub border_strong: Color
+    pub divider: Color
+    pub text_primary: Color
+    pub text_secondary: Color
+    pub text_tertiary: Color
+    pub accent: Color
+    pub accent_hover: Color
+    pub link: Color
+    pub destructive: Color
+    pub success: Color
+    pub warning: Color
+    pub selection_bg: Color
+    pub selection_row_bg: Color
+    pub selection_row_unfocused_bg: Color
+    pub alternating_row_bg: Color
+    pub form_card_bg: Color
+    pub focus_ring: Color
+}
+
+pub fn Palette.for_mode(is_light: bool, high_contrast: bool, is_active: bool, raw_accent: Color) -> Palette {
+    let accent = if is_active {
+        raw_accent
+    } else if is_light {
+        Color.hex(0xBDBDBF, 1.0)
+    } else {
+        Color.hex(0x515152, 1.0)
+    }
+    let accent_hover = shift_oklab_lightness(accent, if is_light { -0.05 } else { 0.06 })
+    // Native iOS 27 / macOS 27 systemBlue (0,136,255) light / (0,145,255) dark; stays blue when inactive
+    let link = if is_light {
+        Color.rgb(0.0, 136.0 / 255.0, 1.0)
+    } else {
+        Color.rgb(0.0, 145.0 / 255.0, 1.0)
+    }
+
+    if is_light {
+        Palette {
+            canvas_bg:                  Color.hex(0xFFFFFF, 1.0),
+            sidebar_bg:                 Color.rgba(0.95, 0.96, 0.98, 0.72),
+            surface:                    Color.rgb(1.0, 1.0, 1.0),
+            surface_subtle:             Color.rgba(0.0, 0.0, 0.0, 0.045),
+            surface_elevated:           Color.hex(0xFFFFFF, 0.96),
+            glass_tint:                 Color.rgba(1.0, 1.0, 1.0, 0.14),
+            glass_border:               if high_contrast { Color.rgba(0.0, 0.0, 0.0, 0.38) } else { Color.rgba(1.0, 1.0, 1.0, 0.55) },
+            border:                     if high_contrast { Color.rgba(0.0, 0.0, 0.0, 0.34) } else { Color.rgba(0.0, 0.0, 0.0, 0.10) },
+            border_strong:              if high_contrast { Color.rgba(0.0, 0.0, 0.0, 0.52) } else { Color.rgba(0.0, 0.0, 0.0, 0.18) },
+            divider:                    if high_contrast { Color.rgba(0.0, 0.0, 0.0, 0.28) } else { Color.rgba(0.0, 0.0, 0.0, 0.10) },
+            text_primary:               Color.rgba(0.0, 0.0, 0.0, 0.85),
+            text_secondary:             Color.rgba(0.0, 0.0, 0.0, if high_contrast { 0.72 } else { 0.50 }),
+            text_tertiary:              Color.rgba(0.0, 0.0, 0.0, if high_contrast { 0.50 } else { 0.26 }),
+            accent:                     accent,
+            accent_hover:               accent_hover,
+            link:                       link,
+            destructive:                Color.hex(0xFF383C, 1.0),
+            success:                    Color.hex(0x34C759, 1.0),
+            warning:                    Color.hex(0xFF8D28, 1.0),
+            selection_bg:               color_with_alpha(accent, 0.24),
+            selection_row_bg:           if is_active { Color.hex(0x0064E1, 1.0) } else { Color.hex(0xDCDCDC, 1.0) },
+            selection_row_unfocused_bg: Color.hex(0xDCDCDC, 1.0),
+            alternating_row_bg:         Color.hex(0xF4F5F5, 1.0),
+            form_card_bg:               Color.rgba(0.0, 0.0, 0.0, 0.035),
+            focus_ring:                 color_with_alpha(accent, if high_contrast { 0.90 } else { 0.52 }),
+        }
+    } else {
+        Palette {
+            canvas_bg:                  Color.hex(0x1E1E1E, 1.0),
+            sidebar_bg:                 Color.rgba(0.14, 0.14, 0.15, 0.72),
+            surface:                    Color.hex(0x1E1E1E, 1.0),
+            surface_subtle:             Color.rgba(1.0, 1.0, 1.0, 0.065),
+            surface_elevated:           Color.hex(0x262628, 0.96),
+            glass_tint:                 Color.rgba(1.0, 1.0, 1.0, 0.05),
+            glass_border:               if high_contrast { Color.rgba(1.0, 1.0, 1.0, 0.48) } else { Color.rgba(1.0, 1.0, 1.0, 0.22) },
+            border:                     if high_contrast { Color.rgba(1.0, 1.0, 1.0, 0.38) } else { Color.rgba(1.0, 1.0, 1.0, 0.11) },
+            border_strong:              if high_contrast { Color.rgba(1.0, 1.0, 1.0, 0.58) } else { Color.rgba(1.0, 1.0, 1.0, 0.22) },
+            divider:                    if high_contrast { Color.rgba(1.0, 1.0, 1.0, 0.30) } else { Color.rgba(1.0, 1.0, 1.0, 0.12) },
+            text_primary:               Color.rgba(1.0, 1.0, 1.0, 0.85),
+            text_secondary:             Color.rgba(1.0, 1.0, 1.0, if high_contrast { 0.75 } else { 0.55 }),
+            text_tertiary:              Color.rgba(1.0, 1.0, 1.0, if high_contrast { 0.50 } else { 0.25 }),
+            accent:                     accent,
+            accent_hover:               accent_hover,
+            link:                       link,
+            destructive:                Color.hex(0xFF4245, 1.0),
+            success:                    Color.hex(0x30D158, 1.0),
+            warning:                    Color.hex(0xFF9230, 1.0),
+            selection_bg:               color_with_alpha(accent, 0.34),
+            selection_row_bg:           if is_active { Color.hex(0x0059D1, 1.0) } else { Color.hex(0x464646, 1.0) },
+            selection_row_unfocused_bg: Color.hex(0x464646, 1.0),
+            alternating_row_bg:         Color.rgba(1.0, 1.0, 1.0, 0.047),
+            form_card_bg:               Color.rgba(1.0, 1.0, 1.0, 0.038),
+            focus_ring:                 color_with_alpha(accent, if high_contrast { 0.92 } else { 0.58 }),
+        }
+    }
+}
+
+/// Builds the live semantic `Palette` directly from OS `NSColor` / `UIColor` (`SystemColors`) so
+/// every background, label, separator, system tint, and row selection color matches Apple natively
+/// without drifting across OS updates.
+pub fn Palette.from_system(
+    sys: SystemColors,
+    is_light: bool,
+    high_contrast: bool,
+    is_active: bool,
+    raw_accent: Color,
+    is_ios: bool
+) -> Palette {
+    let p = Palette.for_mode(is_light, high_contrast, is_active, raw_accent)
+    if sys.label.a > 0.01 { p.text_primary = sys.label }
+    if sys.secondary_label.a > 0.01 { p.text_secondary = sys.secondary_label }
+    if sys.tertiary_label.a > 0.01 { p.text_tertiary = sys.tertiary_label }
+    if sys.separator.a > 0.01 { p.divider = sys.separator }
+    if sys.blue.a > 0.01 { p.link = sys.blue }
+    if sys.red.a > 0.01 { p.destructive = sys.red }
+    if sys.green.a > 0.01 { p.success = sys.green }
+    if sys.orange.a > 0.01 { p.warning = sys.orange }
+    if is_ios {
+        if sys.grouped_bg.a > 0.01 { p.canvas_bg = sys.grouped_bg }
+        if sys.secondary_grouped_bg.a > 0.01 { p.surface = sys.secondary_grouped_bg }
+    } else {
+        if sys.bg.a > 0.01 { p.canvas_bg = sys.bg }
+        if sys.secondary_bg.a > 0.01 { p.surface = sys.secondary_bg }
+    }
+    if sys.unemphasized_selected_bg.a > 0.01 {
+        p.selection_row_unfocused_bg = sys.unemphasized_selected_bg
+    }
+    if is_active {
+        if sys.selected_content_bg.a > 0.01 {
+            p.selection_row_bg = sys.selected_content_bg
+        }
+    } else {
+        p.selection_row_bg = p.selection_row_unfocused_bg
+    }
+    if sys.alternating_row_bg.a > 0.005 {
+        p.alternating_row_bg = sys.alternating_row_bg
+    }
+    if sys.quinary_label.a > 0.005 {
+        p.form_card_bg = sys.quinary_label
+    }
+    p
+}

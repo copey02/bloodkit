@@ -1,0 +1,1321 @@
+/// Lists whose rows differ in height, and scrolling to a given row.
+///
+/// `draw` builds only the rows near the screen, so nobody knows how high the others are. A list whose rows differ keeps a
+/// guess for them and the true height of each row it has built (`UiVariedList`). When a guess turns out wrong, the rows on
+/// screen must not move: they stay where they are in the scroll view, and the list's own top moves instead (`origin`).
+/// Before anybody can get to see that top, at rest, and in lists drawn without tiles right away, the page is scrolled by as
+/// much, and `origin` is 0 again.
+namespace bloodkit
+
+/// Where `Effects.scroll_to_row` puts a row: `Nearest` scrolls no further than it takes to see all of it.
+@derive(Copy, Eq)
+pub enum UiRowSpot {
+    Nearest,
+    Top,
+    Center,
+}
+
+priv const UI_GOAL_TOP: u32      = 1u32
+priv const UI_GOAL_CENTER: u32   = 2u32
+priv const UI_GOAL_ANIMATED: u32 = 4u32
+priv const UI_GOAL_FOLLOW: u32   = 8u32
+/// Not to a row: to the top of the list
+priv const UI_GOAL_LIST: u32     = 16u32
+/// For the arrow keys, which count as the user's own scrolling: as near as `NSTableView` puts a row
+priv const UI_GOAL_KEYS: u32     = 32u32
+
+pub fn ui_goal_flags(at: UiRowSpot, animated: bool, follow: bool) -> u32 {
+    (if at is .Top { UI_GOAL_TOP } else if at is .Center { UI_GOAL_CENTER } else { 0u32 })
+        | (if animated { UI_GOAL_ANIMATED } else { 0u32 })
+        | (if follow { UI_GOAL_FOLLOW } else { 0u32 })
+}
+
+/// A row an effect asked to scroll to, until its list is drawn.
+pub struct UiScrollGoal {
+    pub list: str
+    /// The id of a row whose index is not known yet
+    pub id: str
+    pub index: u64
+    /// How much further than the row's top, for the dev loop (`UI_GOAL_TOP`)
+    pub by: f64
+    pub flags: u32
+    /// The one list it is for (see `ui_list_block_id`), once the row was looked up by its id. Before that, the one in front.
+    pub block: str
+}
+
+/// A list or grid on screen. Several can have the app's id `list`: in the inspector, or on the page below on a phone.
+pub struct UiFrontList {
+    pub list: str
+    pub block: str
+    pub goal_row: i64
+}
+
+// ----------------------------------------------------------------------------
+// In `draw`
+// ----------------------------------------------------------------------------
+
+/// Whether a row makes the heights of a Mac list differ. An iPhone's rows are measured as they are drawn
+/// (`rt_ios_list_varies`).
+pub fn ui_row_varies(is_table: bool, row: UiRowPlan) -> bool {
+    if is_table { row.image_size > 20.0 } else { row.image_size > 44.0 || ui_row_wraps(row) }
+}
+
+/// Whether a Mac row says how many lines its text may take. Its height is then its own; any other row's is the usual one.
+pub fn ui_row_wraps(row: UiRowPlan) -> bool {
+    row.title_lines >= 0i32 || row.subtitle_lines >= 0i32
+}
+
+/// The lines a text of `lines` lines takes with this limit.
+pub fn ui_row_lines(lines: u64, limit: i32) -> u64 {
+    if limit == 0i32 { return lines }
+    let max: u64 = if limit < 0i32 { 1u64 } else { limit.to_u64() }
+    if lines < max { lines } else { max }
+}
+
+/// The rows to build of a section with `count` rows, by what the runtime knew before `draw`. Rows added at the end since
+/// then are built if the last one was, as many as the screen holds.
+pub fn ui_varied_range(r: UiVariedRange, count: u64, viewport_h: f32, row_h: f32) -> (u64, u64) {
+    let end = r.end
+    if count > r.count && r.end == r.count && (r.first < r.end || r.count == 0u64) {
+        end = r.end + (viewport_h / (if row_h > 12.0 { row_h } else { 12.0 })).to_u64() + 6u64
+    }
+    if end > count { end = count }
+    (if r.first < end { r.first } else { end }, end)
+}
+
+/// Height of a section's rows as far as it is known, 0 if all rows are equally high.
+pub fn ui_varied_rows_h(m: UiScrollMetric, section: u64, count: u64) -> f64 {
+    if m.varied.len() == 0u64 { return 0.0 }
+    let each = m.measured_row_h.to_f64()
+    if section >= m.varied.len() { return count.to_f64() * each }
+    let h = m.varied[section].rows_h + (count.to_f64() - m.varied[section].count.to_f64()) * each
+    if h > 0.0 { h } else { count.to_f64() * each }
+}
+
+/// Whether `Effects.scroll_to_id` waits for the index of a row in this list.
+pub fn ui_collection_seeks_row<Msg>(c: Collection<Msg>) -> bool {
+    c.pass == UI_PASS_FIRST && c.inputs.goal_id.len() > 0u64 && c.inputs.goal_list == ui_key_id(c.plan.id)
+}
+
+pub fn ui_collection_find_row<Msg>(c: Collection<Msg>, id: str) -> i64 {
+    for i in 0..c.full_row_ids.len() {
+        if c.full_row_ids[i] == id { return i.to_i64() }
+    }
+    let before: u64 = 0u64
+    for si in 0..c.plan.sections.len() {
+        for ri in 0..c.plan.sections[si].rows.len() {
+            if c.plan.sections[si].rows[ri].id == id { return (before + c.plan.sections[si].first_visible + ri).to_i64() }
+        }
+        before = before + c.plan.sections[si].total_count
+    }
+    -1i64
+}
+
+/// Whether the user has scrolled the page of this list (or grid) since the app last scrolled it, so that `fx.follow_row`
+/// leaves it alone. Good for showing a "Back to the current line" button, whose message calls `fx.scroll_to_row`.
+pub fn App.scrolled_away<Msg>(app: App<Msg>, list_id: str) -> bool {
+    for i in 0..app.inputs.scroll_metrics.len() {
+        for k in 0..app.inputs.scroll_metrics[i].away.len() {
+            if app.inputs.scroll_metrics[i].away[k] == list_id { return true }
+        }
+    }
+    false
+}
+
+// ----------------------------------------------------------------------------
+// Where the rows of a list are
+// ----------------------------------------------------------------------------
+
+pub struct UiVariedSection {
+    pub id: str
+    pub rows: VariableListLayout
+    /// Its header, its first row and its end, in points below the first section's top
+    pub header_y: f64
+    pub rows_y: f64
+    pub end_y: f64
+}
+
+/// What is remembered of a list whose rows differ in height.
+pub struct UiVariedList {
+    pub id: str
+    pub sections: Vec<UiVariedSection>
+    pub end_y: f64
+    /// The width and text size its rows were measured at
+    pub width: f32
+    pub dt_scale: f32
+    /// How far the list's top is from where it belongs in the scroll view (see the top of this file)
+    pub origin: f64
+    /// How many rows the estimate was made from
+    pub estimated_from: u64
+    pub last_offset: f64
+    /// It was on its way to the top then, for Home or a tap on the status bar
+    pub to_top: bool
+    /// The row an animated scroll goes to, and which part of it must not move until then: 0 its top, 1 its bottom
+    pub goal: Option<(u64, u64)>
+    pub goal_part: f64
+    /// What `origin` lacks for the middle of that row to be exactly where it was: the rest of rounding it
+    pub origin_rest: f64
+    /// An animated scroll was on its way then. Its last step may be a long one if frames were late
+    pub flew: bool
+    /// Tiles drawn before the rows moved don't fit. Counts such moves; the rows below are the outermost ones that tiles
+    /// show since the last, and where they were
+    pub layout_gen: u64
+    pub drawn: Vec<UiVariedMark>
+}
+
+@derive(Copy)
+pub struct UiVariedMark {
+    pub section: u64
+    /// A row, or the number of rows for the end of the last
+    pub row: u64
+    pub y: f64
+}
+
+priv fn varied_y(v: UiVariedList, section: u64, row: u64) -> f64 {
+    v.sections[section].rows_y + varlist_item_y(v.sections[section].rows, row)
+}
+
+/// Puts each section where it goes below the one before. `header_hs` and `footer_hs` are as in `ui_section_places`.
+priv fn varied_place_sections(mut v: UiVariedList, platform: u32, col: UiCollectionPlan, header_hs: [f32], footer_hs: [f32]) {
+    let y: f64 = 0.0
+    let above = UI_ABOVE_NOTHING
+    for si in 0..v.sections.len() {
+        if col.sections[si].total_count > 0u64 { y = y + ui_section_gap(platform, above, col.sections[si].header.len() > 0u64) }
+        above = ui_above_after(col.sections[si], above)
+        v.sections[si].header_y = y
+        // An iPhone list shows nothing of a section without rows
+        if platform == PLATFORM_MACOS || col.sections[si].total_count > 0u64 { y = y + ui_section_header_height(platform, col.columns.len() > 0u64, col.sections[si].header, ui_measured_h(header_hs, si)) }
+        v.sections[si].rows_y = y
+        y = y + varlist_total_height(v.sections[si].rows)
+        if platform != PLATFORM_MACOS && col.sections[si].total_count > 0u64 { y = y + ui_section_footer_height(platform, col.sections[si].footer, ui_measured_h(footer_hs, si)) }
+        v.sections[si].end_y = y
+    }
+    v.end_y = y
+}
+
+/// Which rows of each section lie between `y0` and `y1`, in points below the first section's top.
+priv fn varied_ranges(v: UiVariedList, y0: f64, y1: f64) -> Vec<UiVariedRange> {
+    let out: Vec<UiVariedRange> = Vec.with_capacity(v.sections.len())
+    for si in 0..v.sections.len() {
+        let rows = v.sections[si].rows
+        let top = v.sections[si].rows_y + v.origin
+        let h = varlist_total_height(rows)
+        let first: u64 = 0u64
+        let end: u64 = 0u64
+        if y0 >= top + h {
+            first = rows.count
+            end = rows.count
+        } else if y1 > top && rows.count > 0u64 {
+            first = varlist_index_at_y(rows, y0 - top)
+            end = varlist_index_at_y(rows, y1 - top) + 1u64
+        }
+        out.push(UiVariedRange { count: rows.count, rows_h: h, first, end })
+    }
+    out
+}
+
+/// Forgets the heights of a page's rows, except in the lists to `keep`. A page that opens at its top measures them anew.
+priv fn rt_forget_heights(mut rt: UiWindowRuntime, page_id: str, keep: [str]) {
+    let left: Vec<UiVariedList> = Vec.with_capacity(rt.varied.len())
+    for v in move std.mem.take(mut rt.varied) {
+        let stays = !v.id.starts_with("${page_id}::")
+        for i in 0..keep.len() { if v.id == "${page_id}::${keep[i]}" { stays = true } }
+        if stays { left.push(move v) }
+    }
+    rt.varied = move left
+}
+
+/// Remembers the heights of the rows of page `from` for page `to` too, which shows the same lists.
+priv fn rt_copy_heights(mut rt: UiWindowRuntime, from: str, page: UiPagePlan) {
+    let to = ui_page_scroll_id(page)
+    let prefix = "${from}::"
+    let more: Vec<UiVariedList> = Vec.new()
+    for i in 0..rt.varied.len() {
+        if !rt.varied[i].id.starts_with(prefix) { continue }
+        let v = rt.varied[i].clone()
+        let list = ui_key_id(v.id[prefix.len()..].clone())
+        v.id = ui_list_block_id(page, ui_pane_key(page.pane, UI_KEY_LIST, list))
+        more.push(move v)
+    }
+    let none: Vec<str> = Vec.new()
+    rt_forget_heights(mut rt, to, none.view_of())
+    for v in move more { rt.varied.push(move v) }
+}
+
+priv fn rt_find_varied(rt: UiWindowRuntime, id: str) -> i64 {
+    for i in 0..rt.varied.len() {
+        if rt.varied[i].id == id { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// A list or grid as it was drawn last, for scrolling to one of its rows.
+pub struct UiShownRows {
+    pub list: str
+    pub block_id: str
+    /// Its page's scroll, and how far that must be scrolled for the first section's top to be at the top of the screen
+    pub sc: u64
+    pub top: f64
+    /// The same for the whole list with its header
+    pub list_top: f64
+    pub view_h: f64
+    /// Space to leave below a row that comes in from below
+    pub pad: f64
+    pub row_h: f32
+    pub places: Vec<UiSectionPlace>
+    pub counts: Vec<u64>
+    /// Its rows differ in height, and at least one was built
+    pub varies: bool
+    /// Of a grid: tiles in a row, and a tile's height with its title
+    pub cols: u64
+    pub tile_h: f64
+    pub is_wide: bool
+}
+
+/// Notes where a list was drawn, in place of what was noted before.
+priv fn rt_note_rows(mut rt: UiWindowRuntime, move shown: UiShownRows) {
+    for i in 0..rt.shown_rows.len() {
+        if rt.shown_rows[i].block_id == shown.block_id {
+            rt.shown_rows[i] = move shown
+            return
+        }
+    }
+    rt.shown_rows.push(move shown)
+}
+
+priv fn ui_shown_list(col: UiCollectionPlan, varies: bool, block_id: str, sc: u64, places: [UiSectionPlace], row_h: f32, top: f64, list_top: f64, view_h: f64, pad: f64) -> UiShownRows {
+    let kept: Vec<UiSectionPlace> = Vec.with_capacity(places.len())
+    let counts: Vec<u64> = Vec.with_capacity(places.len())
+    for i in 0..places.len() {
+        kept.push(places[i].clone())
+        counts.push(col.sections[i].total_count)
+    }
+    UiShownRows {
+        list: ui_key_id(col.id), block_id: block_id.clone(), sc, top, list_top, view_h, pad, row_h,
+        places: move kept, counts: move counts, varies, cols: 0u64, tile_h: 0.0, is_wide: col.columns.len() > 0u64,
+    }
+}
+
+priv fn ui_shown_grid_rows(id: str, block_id: str, sc: u64, count: u64, cols: u64, tile_h: f64, row_h: f32, top: f64, list_top: f64, view_h: f64, pad: f64) -> UiShownRows {
+    let places: Vec<UiSectionPlace> = Vec.new()
+    places.push(UiSectionPlace { rows_before: 0u64, header_y: 0.0, rows_y: 0.0, end_y: 0.0, first: 0u64, ys: Vec.new() })
+    let counts: Vec<u64> = Vec.new()
+    counts.push(count)
+    UiShownRows {
+        list: ui_key_id(id), block_id: block_id.clone(), sc, top, list_top, view_h, pad, row_h,
+        places: move places, counts: move counts, varies: false, cols, tile_h, is_wide: false,
+    }
+}
+
+/// The section and row a goal is for: the last one if the list has fewer rows. None without rows.
+priv fn ui_goal_row(shown: UiShownRows, index: u64) -> Option<(u64, u64)> {
+    let left = index
+    let last: Option<(u64, u64)> = .None
+    for si in 0..shown.counts.len() {
+        if left < shown.counts[si] { return .Some((si, left)) }
+        left = left - shown.counts[si]
+        if shown.counts[si] > 0u64 { last = .Some((si, shown.counts[si] - 1u64)) }
+    }
+    last
+}
+
+/// The top of a row in points below the first section's top, and its height, as far as they are known.
+priv fn ui_shown_span(rt: UiWindowRuntime, shown: UiShownRows, section: u64, row: u64) -> (f64, f64) {
+    if shown.cols > 0u64 { return ((row / shown.cols).to_f64() * shown.row_h.to_f64(), shown.tile_h) }
+    let vi = rt_find_varied(rt, shown.block_id)
+    if vi >= 0i64 && section < rt.varied[vi.to_u64()].sections.len() {
+        let v = rt.varied[vi.to_u64()]
+        return (v.origin + varied_y(v, section, row), varlist_item_height(v.sections[section].rows, row).to_f64())
+    }
+    (ui_row_y(shown.places[section], row, shown.row_h), ui_row_h(shown.places[section], row, shown.row_h).to_f64())
+}
+
+/// How far a page at `offset` must be scrolled for a goal, by what is known of the row's place.
+priv fn ui_goal_offset(shown: UiShownRows, flags: u32, y: f64, h: f64, offset: f64) -> f64 {
+    let top = shown.top + y
+    if (flags & UI_GOAL_CENTER) != 0u32 { return top + (h - shown.view_h) * 0.5 }
+    if (flags & UI_GOAL_TOP) != 0u32 || top < offset { return top }
+    let pad = if (flags & UI_GOAL_KEYS) != 0u32 { 0.0 } else { shown.pad }
+    if top + h + pad <= offset + shown.view_h { return offset }
+    if h + pad > shown.view_h { top } else { top + h + pad - shown.view_h }
+}
+
+// ----------------------------------------------------------------------------
+// Before `draw`: which rows to build
+// ----------------------------------------------------------------------------
+
+/// Adds to the scroll metrics what lists whose rows differ need, and points those of a list that is about to be scrolled to
+/// a row at the place it will be at. `has_tiles`: lists alone on their page are drawn in tiles.
+priv fn rt_add_row_metrics(rt: UiWindowRuntime, mut out: Vec<UiScrollMetric>, has_tiles: bool) {
+    for gi in 0..rt.goals.len() {
+        let g = rt.goals[gi]
+        if g.id.len() > 0u64 || (g.flags & (UI_GOAL_LIST | UI_GOAL_ANIMATED)) != 0u32 { continue }
+        for i in 0..rt.shown_rows.len() {
+            if !rt_goal_is_for(rt, g, rt.shown_rows[i]) || rt.shown_rows[i].sc >= out.len() { continue }
+            let sc = rt.shown_rows[i].sc
+            let tiled = has_tiles && !rt.scrolls[sc].untiled
+            let at = ui_goal_row(rt.shown_rows[i], g.index) ?? continue
+            let span = ui_shown_span(rt, rt.shown_rows[i], at.0, at.1)
+            let to = ui_goal_offset(rt.shown_rows[i], g.flags, span.0, span.1, ui_scroll_offset(rt, sc))
+            if tiled {
+                let band = ui_tile_rows_band(to, rt.shown_rows[i].view_h.to_f32(), 0.0, 0.0, 0.0, rt.scrolls[sc].rows_y, ui_tile_h(rt.platform))
+                out[sc].offset_y = band.0
+                out[sc].viewport_h = band.1
+            } else {
+                out[sc].offset_y = if to > 0.0 { to } else { 0.0 }
+            }
+        }
+    }
+    for i in 0..rt.shown_rows.len() {
+        let shown = rt.shown_rows[i]
+        let vi = rt_find_varied(rt, shown.block_id)
+        if vi < 0i64 || shown.sc >= out.len() { continue }
+        let v = rt.varied[vi.to_u64()]
+        let tiled = has_tiles && !rt.scrolls[shown.sc].untiled
+        let est = if v.sections.len() > 0u64 { v.sections[0].rows.estimated_height } else { 52.0 }
+        // With tiles the offset counts from the first section already, and whole tiles leave nothing to spare for
+        let pad = if tiled { 60.0 } else if est * 3.0 > 200.0 { est * 3.0 } else { 200.0 }
+        let y0 = out[shown.sc].offset_y - (if tiled { 0.0 } else { shown.top })
+        let y1 = y0 + out[shown.sc].viewport_h.to_f64() + pad
+        y0 = y0 - pad
+        // On the way to a row nearby, all rows up to it: measured before the list sets out, none of them pushes it off course
+        for gi in 0..rt.goals.len() {
+            let g = rt.goals[gi]
+            if !rt_goal_is_for(rt, g, shown) || g.id.len() > 0u64 || (g.flags & UI_GOAL_LIST) != 0u32 { continue }
+            let at = ui_goal_row(shown, g.index) ?? continue
+            let span = ui_shown_span(rt, shown, at.0, at.1)
+            let reach = 100.0 * est
+            if span.0 > y1 { y1 = if span.0 + shown.view_h < y1 + reach { span.0 + shown.view_h } else { y1 + reach } }
+            if span.0 < y0 { y0 = if span.0 - shown.view_h > y0 - reach { span.0 - shown.view_h } else { y0 - reach } }
+        }
+        for k in 0..out.len() {
+            if rt.scrolls[k].id != shown.block_id { continue }
+            out[k].varied = varied_ranges(v, y0, y1)
+            out[k].measured_row_h = est.to_f32()
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// When a list is drawn
+// ----------------------------------------------------------------------------
+
+/// What `rt_vary_rows` has to know of a list besides its plan.
+priv struct UiVaryAt {
+    page_id: str
+    block_id: str
+    /// The page's scroll, and how far it is scrolled when the first section's top is at the top of the screen
+    sc: u64
+    top: f64
+    view_h: f64
+    /// The width the rows are drawn in
+    width: f32
+    is_tiled: bool
+}
+
+/// The most rows measured in one frame. Only `Cmd+A` and the like build more than those near the screen.
+priv const UI_VARY_AT_ONCE: u64 = 600u64
+
+/// Where the rows of a list are whose rows differ in height, measuring those that were built. Nothing on screen moves: if
+/// rows above it turned out higher or lower than thought, the page is scrolled by the difference.
+priv fn rt_vary_rows(mut rt: UiWindowRuntime, mut ctx: RenderContext, at: UiVaryAt, col: UiCollectionPlan, header_hs: [f32], footer_hs: [f32]) -> Vec<UiSectionPlace> needs { BkHost } {
+    let is_table = col.columns.len() > 0u64
+    rt_track_scroll(mut rt, ctx.handle, at.sc)
+    let live = rt_live_scroll(rt, ctx.handle, at.sc)
+    // Where `draw` finds which rows to build
+    let li = rt_ensure_scroll(mut rt, at.block_id)
+    let offset = live.0
+    let view_top = offset - at.top
+
+    // The rows built, with their heights now
+    let usual_h = ui_collection_usual_row_h(rt.platform, is_table)
+    let heights: Vec<Vec<f32>> = Vec.with_capacity(col.sections.len())
+    let froms: Vec<u64> = Vec.with_capacity(col.sections.len())
+    let vf = rt_find_varied(rt, at.block_id)
+    for si in 0..col.sections.len() {
+        let n = col.sections[si].rows.len()
+        let k0: u64 = 0u64
+        let k1 = n
+        if n > UI_VARY_AT_ONCE {
+            // Every row was built. Those on screen are enough
+            let guess = view_top / usual_h.to_f64()
+            if vf >= 0i64 && si < rt.varied[vf.to_u64()].sections.len() {
+                guess = varlist_index_at_y(rt.varied[vf.to_u64()].sections[si].rows, view_top - rt.varied[vf.to_u64()].origin - rt.varied[vf.to_u64()].sections[si].rows_y).to_f64()
+            }
+            let mid: u64 = if guess > 0.0 { guess.to_u64() } else { 0u64 }
+            k0 = if mid > col.sections[si].first_visible + 100u64 { mid - col.sections[si].first_visible - 100u64 } else { 0u64 }
+            if k0 > n { k0 = n }
+            if k0 + UI_VARY_AT_ONCE - 100u64 < n { k1 = k0 + UI_VARY_AT_ONCE - 100u64 }
+        }
+        let hs: Vec<f32> = Vec.with_capacity(k1 - k0)
+        for k in k0..k1 { hs.push(if rt.platform == PLATFORM_MACOS { ui_mac_own_row_height(mut ctx, is_table, col.sections[si].rows[k], at.width) } else { rt_ios_row_height(mut rt, mut ctx, li, col.sections[si].rows[k], at.width) }) }
+        heights.push(move hs)
+        froms.push(col.sections[si].first_visible + k0)
+    }
+
+    let is_new = vf < 0i64 || !varied_fits(rt.varied[vf.to_u64()], col)
+    // The rows had one height so far. On an iPhone a list whose rows were equally high until now goes on from that: what is on
+    // screen stays where it is. On the Mac a list out of sight takes the usual height for each row until one of them is built,
+    // and what is below it counts on that
+    let was_h: Option<f32> = .None
+    if vf < 0i64 {
+        for i in 0..rt.shown_before.len() {
+            if rt.shown_before[i].block_id == at.block_id && !rt.shown_before[i].varies { was_h = .Some(rt.shown_before[i].row_h) }
+        }
+        if rt.scrolls[li].equal_h > 0.0 { was_h = .Some(rt.scrolls[li].equal_h) }
+    }
+    if was_h is .Some(h) { rt_start_varied(mut rt, at.block_id, col, [], h) } else if is_new { rt_start_varied(mut rt, at.block_id, col, heights.view_of(), usual_h) }
+    let vi = rt_find_varied(rt, at.block_id).to_u64()
+    if was_h is .Some(_) && rt.scrolls[li].equal_h > 0.0 {
+        rt.varied[vi].last_offset = offset
+        // The rows above were as high as that when they were seen, so it takes as many others to change the guess for them
+        for si in 0..heights.len() { rt.varied[vi].estimated_from = rt.varied[vi].estimated_from + froms[si] }
+    }
+    if was_h is .Some(_) && rt_is_flying(rt, at.sc) && rt.scrolls[at.sc].goal_block == at.block_id {
+        rt.varied[vi].goal = .Some(rt.scrolls[at.sc].goal_row)
+        rt.varied[vi].goal_part = rt.scrolls[at.sc].goal_part
+    }
+    if is_new { varied_place_sections(mut rt.varied[vi], rt.platform, col, header_hs, footer_hs) }
+
+    // The part of a row that is to stay where it is
+    let flying = rt_is_flying(rt, at.sc)
+    // Where it arrives, it holds on to the row it went to until that has been built
+    if rt.scrolls[at.sc].away { rt.varied[vi].goal = .None }
+    let lands = !flying && rt.varied[vi].goal is .Some(_)
+    let was_at = rt.varied[vi].last_offset
+    let jumped = !flying && !lands && !rt.varied[vi].flew && (offset - was_at).abs() > at.view_h && (live.1 & (NSV_POLL_TO_TOP | NSV_POLL_TO_END)) == 0u32
+    rt.varied[vi].last_offset = offset
+    rt.varied[vi].flew = flying
+    if jumped && (live.1 & NSV_POLL_HELD) == 0u32 { rt.varied[vi].origin = 0.0 }
+    // On its way to the top the page can't be moved. The rows get to their places little by little, all of it when it is there
+    let to_top = (live.1 & NSV_POLL_TO_TOP) != 0u32
+    if (to_top || (rt.varied[vi].to_top && offset <= 0.5)) && rt.varied[vi].origin != 0.0 {
+        let left = if offset > 0.5 && was_at > 0.5 { offset / was_at } else if offset > 0.5 { 1.0 } else { 0.0 }
+        if left < 1.0 { rt.varied[vi].origin = (rt.varied[vi].origin * left).round() }
+    }
+    rt.varied[vi].to_top = to_top
+    // On its way past this list to something below it: the list's end is where that begins, so the end must not move
+    let passes = flying && rt.varied[vi].goal is .None && rt.scrolls[at.sc].land - at.top >= rt.varied[vi].origin + rt.varied[vi].end_y - 0.5
+    let keep: Option<(u64, u64, f64)> = if is_new && was_h is .None { .None } else if passes { varied_last_row(rt.varied[vi]) } else {
+        varied_anchor(rt.varied[vi], view_top, at.view_h, live.1, flying || lands, jumped && offset >= rt_max_offset(rt, at.sc) - 1.0, rt.platform != PLATFORM_MACOS)
+    }
+    let kept_y = if keep is .Some(k) { varied_part_y(rt.varied[vi], k) } else { 0.0 }
+
+    // Another number of rows, another width, and the heights just measured
+    let same_w = (rt.varied[vi].width - at.width).abs() < 0.5 && (rt.varied[vi].dt_scale - ctx.dynamic_type_scale).abs() < 0.005
+    let was: f64 = 0.0
+    let now: f64 = 0.0
+    for si in 0..col.sections.len() {
+        varlist_resize(mut rt.varied[vi].sections[si].rows, col.sections[si].total_count)
+        if same_w || is_new { continue }
+        for k in 0..heights[si].len() {
+            was = was + varlist_item_height(rt.varied[vi].sections[si].rows, froms[si] + k).to_f64()
+            now = now + heights[si][k].to_f64()
+        }
+    }
+    rt.varied[vi].width = at.width
+    rt.varied[vi].dt_scale = ctx.dynamic_type_scale
+    let n_measured: u64 = 0u64
+    let sum: f64 = 0.0
+    for si in 0..col.sections.len() {
+        if was > 0.0 && now > 0.0 && (was - now).abs() > 0.5 { varlist_scale(mut rt.varied[vi].sections[si].rows, now / was) }
+        for k in 0..heights[si].len() { let _ = varlist_set_height(mut rt.varied[vi].sections[si].rows, froms[si] + k, heights[si][k]) }
+        let rows = rt.varied[vi].sections[si].rows
+        n_measured = n_measured + rows.measured_count
+        sum = sum + varlist_mean_height(rows) * rows.measured_count.to_f64()
+    }
+    // Twice as many rows as the guess was made from: make a better one, where nobody is on the way
+    if !rt.tile_fill_only && !flying && n_measured >= rt.varied[vi].estimated_from * 2u64 && n_measured > 0u64 {
+        rt.varied[vi].estimated_from = n_measured
+        let mean = (sum / n_measured.to_f64()).round()
+        for si in 0..col.sections.len() {
+            let est = rt.varied[vi].sections[si].rows.estimated_height
+            if (mean - est).abs() > est * 0.05 { varlist_set_estimate(mut rt.varied[vi].sections[si].rows, mean) }
+        }
+    }
+    varied_place_sections(mut rt.varied[vi], rt.platform, col, header_hs, footer_hs)
+    if lands && (rt.varied[vi].goal is .Some(g) && (g.0 >= rt.varied[vi].sections.len() || g.1 >= rt.varied[vi].sections[g.0].rows.count || varlist_is_measured(rt.varied[vi].sections[g.0].rows, g.1))) { rt.varied[vi].goal = .None }
+    if keep is .Some(k) {
+        let origin = rt.varied[vi].origin + kept_y - varied_part_y(rt.varied[vi], k)
+        // Half of an odd height would put every row between two pixels. The rest is kept, as rows are measured on every
+        // frame of a long way
+        let exact = origin + rt.varied[vi].origin_rest
+        rt.varied[vi].origin = if k.2 == 0.5 { exact.round() } else { origin }
+        rt.varied[vi].origin_rest = if k.2 == 0.5 { exact - exact.round() } else { 0.0 }
+    }
+
+    // Nobody may see the list's top out of its place
+    let drift = rt.varied[vi].origin
+    let is_near_top = view_top < at.view_h * 2.0 + drift.abs()
+    let at_end = (live.1 & NSV_POLL_TO_END) != 0u32 && offset >= rt_max_offset(rt, at.sc) - 0.1
+    let is_free = !flying && (at_end || (live.1 & (NSV_POLL_TO_TOP | NSV_POLL_TO_END | NSV_POLL_HELD)) == 0u32)
+    if drift != 0.0 && is_free && (!at.is_tiled || !rt.tile_fill_only || is_near_top) {
+        rt.varied[vi].origin = 0.0
+        rt.varied[vi].last_offset = offset - drift
+        rt_move_page(mut rt, ctx, at.sc, at.page_id, offset - drift, false)
+        rt.scrolls[at.sc].land = rt.scrolls[at.sc].land - drift
+    }
+    varied_note_drawn(mut rt.varied[vi], col)
+    varied_places(rt.varied[vi], col)
+}
+
+/// Everything the height of an iPhone's row depends on.
+@overflow(wrap)
+priv fn ui_ios_row_key(ctx: RenderContext, row: UiRowPlan, width: f32, chevron: bool) -> u64 {
+    let looks = (if chevron { 1u64 } else { 0u64 }) | (if row.badge_symbol.len() > 0u64 { 2u64 } else { 0u64 })
+        | (if row.has_image { 4u64 } else if row.icon_symbol.len() > 0u64 { 8u64 } else { 0u64 })
+        | (if row.inline_btn_id.len() > 0u64 { fnv1a_u32(row.inline_btn_label).to_u64() << 4u64 } else { 0u64 })
+    let h = (fnv1a_u32(row.title).to_u64() | (fnv1a_u32(row.subtitle).to_u64() << 32u64)) * 1099511628211u64
+    h = (h ^ (h >> 29u64) ^ fnv1a_u32(row.value).to_u64()) * 1099511628211u64
+    h = (h ^ (h >> 29u64) ^ looks) * 1099511628211u64
+    h = (h ^ (h >> 29u64) ^ (row.title_lines.to_i64().to_u64() << 20u64) ^ row.subtitle_lines.to_i64().to_u64()) * 1099511628211u64
+    let size = (width * 16.0).to_u64() | ((ctx.dynamic_type_scale * 4096.0).to_u64() << 20u64) | ((row.image_size * 4.0).to_u64() << 40u64) | ((ctx.scale * 4.0).to_u64() << 56u64)
+    h = (h ^ (h >> 29u64) ^ size) * 1099511628211u64
+    (h ^ (h >> 29u64)) | 1u64
+}
+
+/// How many rows' heights a list remembers by their text: more than are ever on screen.
+priv const UI_ROW_SEEN: u64 = 256u64
+
+/// The height of an iPhone's row, measured only when its text, its looks or its width are new. `li` is what is remembered
+/// of its list.
+priv fn rt_ios_row_height(mut rt: UiWindowRuntime, mut ctx: RenderContext, li: u64, row: UiRowPlan, width: f32) -> f32 needs { BkHost } {
+    let chevron = row.show_chevron && !rt.hides_chevrons
+    let key = ui_ios_row_key(ctx, row, width, chevron)
+    let k = (key >> 8u64) % UI_ROW_SEEN
+    if rt.scrolls[li].row_seen.len() == 0u64 { for _ in 0..UI_ROW_SEEN { rt.scrolls[li].row_seen.push((0u64, 0.0)) } }
+    if rt.scrolls[li].row_seen[k].0 == key { return rt.scrolls[li].row_seen[k].1 }
+    let h = ui_ios_own_row_height(mut ctx, row, width, chevron)
+    rt.scrolls[li].row_seen[k] = (key, h)
+    h
+}
+
+/// Whether an iPhone's list has rows of different heights, as far as they were built: as soon as one is higher or lower than
+/// `row_h`, the usual one. Until then a list knows no more than that one height, however long it is. `li` is what is
+/// remembered of it, and `view_top` how far the top of the screen is below its first row.
+priv fn rt_ios_list_varies(mut rt: UiWindowRuntime, mut ctx: RenderContext, li: u64, col: UiCollectionPlan, width: f32, row_h: f32, view_top: f64) -> bool needs { BkHost } {
+    let varies = col.varies || rt_find_varied(rt, rt.scrolls[li].id) >= 0i64
+    for si in 0..col.sections.len() {
+        let n = col.sections[si].rows.len()
+        let k: u64 = 0u64
+        if varies { break }
+        if n > UI_VARY_AT_ONCE {
+            // Every row was built. Those on screen are enough
+            let guess = view_top / (if row_h > 12.0 { row_h } else { 12.0 }).to_f64() - 100.0
+            k = if guess > col.sections[si].first_visible.to_f64() { guess.to_u64() - col.sections[si].first_visible } else { 0u64 }
+            if n > k + UI_VARY_AT_ONCE - 100u64 { n = k + UI_VARY_AT_ONCE - 100u64 }
+        }
+        while k < n {
+            if (rt_ios_row_height(mut rt, mut ctx, li, col.sections[si].rows[k], width) - row_h).abs() > 0.25 { varies = true; break }
+            k = k + 1u64
+        }
+    }
+    // The rows to build next are found another way
+    if varies && !rt.scrolls[li].varies { rt.needs_settle = true }
+    rt.scrolls[li].varies = varies
+    varies
+}
+
+/// Height of every row of a list whose rows are equally high.
+priv fn ui_collection_usual_row_h(platform: u32, is_table: bool) -> f32 {
+    if platform == PLATFORM_MACOS { ui_mac_row_height(is_table) } else { 60.0 }
+}
+
+/// Whether what is remembered of a list is of the list it is now: the same sections.
+priv fn varied_fits(v: UiVariedList, col: UiCollectionPlan) -> bool {
+    if v.sections.len() != col.sections.len() { return false }
+    for i in 0..v.sections.len() {
+        if v.sections[i].id != col.sections[i].id { return false }
+    }
+    true
+}
+
+/// Begins to remember a list. Sections it had before keep what was measured.
+priv fn rt_start_varied(mut rt: UiWindowRuntime, id: str, col: UiCollectionPlan, heights: [Vec<f32>], usual_h: f32) {
+    let sum: f64 = 0.0
+    let n: u64 = 0u64
+    for si in 0..heights.len() {
+        for k in 0..heights[si].len() { sum = sum + heights[si][k].to_f64() }
+        n = n + heights[si].len()
+    }
+    let est: f32 = if n > 0u64 { (sum / n.to_f64()).round().to_f32() } else { usual_h }
+    let old = rt_find_varied(rt, id)
+    let sections: Vec<UiVariedSection> = Vec.with_capacity(col.sections.len())
+    for si in 0..col.sections.len() {
+        let rows: Option<VariableListLayout> = .None
+        if old >= 0i64 {
+            for k in 0..rt.varied[old.to_u64()].sections.len() {
+                if rt.varied[old.to_u64()].sections[k].id == col.sections[si].id { rows = .Some(rt.varied[old.to_u64()].sections[k].rows.clone()) }
+            }
+        }
+        sections.push(UiVariedSection {
+            id: col.sections[si].id.clone(),
+            rows: if rows is .Some(r) { r.clone() } else { VariableListLayout.new(col.sections[si].total_count, est, 0.0) },
+            header_y: 0.0, rows_y: 0.0, end_y: 0.0,
+        })
+    }
+    let v = UiVariedList {
+        id: id.clone(), sections: move sections, end_y: 0.0, width: 0.0, dt_scale: 0.0, origin: 0.0, estimated_from: n,
+        last_offset: 0.0, to_top: false, goal: .None, goal_part: 0.0, origin_rest: 0.0, flew: false, layout_gen: 0u64, drawn: Vec.new(),
+    }
+    if old >= 0i64 {
+        v.layout_gen = rt.varied[old.to_u64()].layout_gen + 1u64
+        v.last_offset = rt.varied[old.to_u64()].last_offset
+        rt.varied[old.to_u64()] = move v
+    } else {
+        rt.varied.push(move v)
+    }
+}
+
+/// The bottom of the last row.
+priv fn varied_last_row(v: UiVariedList) -> Option<(u64, u64, f64)> {
+    let last: Option<(u64, u64, f64)> = .None
+    for si in 0..v.sections.len() {
+        if v.sections[si].rows.count > 0u64 { last = .Some((si, v.sections[si].rows.count - 1u64, 1.0)) }
+    }
+    last
+}
+
+/// Which part of which row must not move when heights change; none leaves the list's top where it is. `view_top` is how far
+/// the top of the screen is below the first section's top.
+priv fn varied_anchor(v: UiVariedList, view_top: f64, view_h: f64, poll: u32, flying: bool, to_end: bool, keep_part: bool) -> Option<(u64, u64, f64)> {
+    let last = varied_last_row(v)
+    if flying {
+        let at = v.goal ?? return .None
+        return .Some((at.0, at.1, v.goal_part))
+    }
+    if (poll & NSV_POLL_TO_TOP) != 0u32 { return .None }
+    if (poll & NSV_POLL_TO_END) != 0u32 || to_end { return last }
+    let y = view_top - v.origin
+    if view_top <= 0.5 || y <= 0.0 { return .None }
+    let first: Option<(u64, u64, f64)> = .None
+    for si in 0..v.sections.len() {
+        let rows = v.sections[si].rows
+        if rows.count == 0u64 || v.sections[si].rows_y + varlist_total_height(rows) <= y { continue }
+        // A goal rounds to a point, so the intended first row can begin half a point below the edge.
+        let i = varlist_index_at_y(rows, y + 0.5001 - v.sections[si].rows_y)
+        let ry = varied_y(v, si, i)
+        // Keep the same fraction of a partly visible row. After rotation the whole row can be
+        // shorter than the text that was above the screen, leaving no way back to that row.
+        let part: f64 = 0.0
+        if keep_part && y > ry + 0.5 {
+            let height = varlist_item_height(rows, i).to_f64()
+            if y < ry + height { part = (y - ry) / height }
+        }
+        // A previously uniform list has an exact old height even before its first measured row.
+        if first is .None { first = .Some((si, i, part)) }
+        // A row that was measured is more likely to stay as it is
+        while i < rows.count && ry < y + view_h {
+            if varlist_is_measured(rows, i) { return .Some((si, i, part)) }
+            part = 0.0
+            ry = ry + varlist_item_height(rows, i).to_f64()
+            i = i + 1u64
+        }
+    }
+    if first is .None { last } else { first }
+}
+
+priv fn varied_part_y(v: UiVariedList, at: (u64, u64, f64)) -> f64 {
+    if at.0 >= v.sections.len() { return v.end_y }
+    let rows = v.sections[at.0].rows
+    if at.1 >= rows.count { return v.sections[at.0].rows_y + varlist_total_height(rows) }
+    varied_y(v, at.0, at.1) + varlist_item_height(rows, at.1).to_f64() * at.2
+}
+
+/// Counts a move of rows that tiles show already, and notes the rows they will show now.
+priv fn varied_note_drawn(mut v: UiVariedList, col: UiCollectionPlan) {
+    let moved = false
+    for i in 0..v.drawn.len() {
+        let m = v.drawn[i]
+        if m.section >= v.sections.len() || m.row > v.sections[m.section].rows.count || (varied_y(v, m.section, m.row) + v.origin - m.y).abs() > 0.01 { moved = true }
+    }
+    if moved {
+        v.layout_gen = v.layout_gen + 1u64
+        v.drawn = Vec.new()
+    }
+    for si in 0..col.sections.len() {
+        if col.sections[si].rows.len() == 0u64 { continue }
+        varied_mark(mut v, si, col.sections[si].first_visible)
+        varied_mark(mut v, si, col.sections[si].first_visible + col.sections[si].rows.len())
+    }
+}
+
+/// Keeps the outermost two of the rows marked.
+priv fn varied_mark(mut v: UiVariedList, section: u64, row: u64) {
+    let m = UiVariedMark { section, row, y: varied_y(v, section, row) + v.origin }
+    if v.drawn.len() < 2u64 { v.drawn.push(m); return }
+    let low: u64 = if v.drawn[0].y <= v.drawn[1].y { 0u64 } else { 1u64 }
+    if m.y < v.drawn[low].y { v.drawn[low] = m } else if m.y > v.drawn[1u64 - low].y { v.drawn[1u64 - low] = m }
+}
+
+priv fn varied_places(v: UiVariedList, col: UiCollectionPlan) -> Vec<UiSectionPlace> {
+    let out: Vec<UiSectionPlace> = Vec.with_capacity(v.sections.len())
+    let before: u64 = 0u64
+    for si in 0..v.sections.len() {
+        let rows = v.sections[si].rows
+        let first = col.sections[si].first_visible
+        let n = col.sections[si].rows.len()
+        let ys: Vec<f64> = Vec.with_capacity(n + 1u64)
+        let y = v.origin + varied_y(v, si, first)
+        ys.push(y)
+        for k in 0..n {
+            y = y + varlist_item_height(rows, first + k).to_f64()
+            ys.push(y)
+        }
+        out.push(UiSectionPlace {
+            rows_before: before, header_y: v.origin + v.sections[si].header_y, rows_y: v.origin + v.sections[si].rows_y,
+            end_y: v.origin + v.sections[si].end_y, first, ys: move ys,
+        })
+        before = before + rows.count
+    }
+    out
+}
+
+/// The same for a list measured already in this frame.
+priv fn rt_varied_places(rt: UiWindowRuntime, block_id: str, col: UiCollectionPlan) -> Vec<UiSectionPlace> {
+    let vi = rt_find_varied(rt, block_id)
+    if vi < 0i64 { return ui_section_places(rt.platform, col, ui_collection_usual_row_h(rt.platform, col.columns.len() > 0u64), [], []) }
+    varied_places(rt.varied[vi.to_u64()], col)
+}
+
+/// Before a Mac page of several blocks is drawn: measures a list in it that starts `above` points down the page, and returns
+/// the height it takes there.
+priv fn ui_mac_note_block_rows(mut rt: UiWindowRuntime, mut ctx: RenderContext, col: UiCollectionPlan, sc: u64, page_id: str, width: f32, above: f64, view_h: f64) -> f64 needs { BkHost } {
+    let is_table = col.columns.len() > 0u64
+    let row_h = ui_mac_row_height(is_table)
+    let block_id = "${page_id}::${col.id}"
+    // A table's header stays in sight above its rows
+    let top = above + (if is_table { 0.0 } else { UI_MAC_LIST_TOP })
+    let rows_view_h = view_h - (if is_table { 28.0 } else { 0.0 })
+    let places = if !col.varies { ui_section_places(PLATFORM_MACOS, col, row_h, [], []) } else {
+        rt_vary_rows(mut rt, mut ctx, UiVaryAt { page_id: page_id.clone(), block_id: block_id.clone(), sc, top, view_h: rows_view_h, width: if width > 20.0 { width - 20.0 } else { width }, is_tiled: false }, col, [], [])
+    }
+    rt_note_rows(mut rt, ui_shown_list(col, col.varies, block_id, sc, places.view_of(), row_h, top, above, rows_view_h, UI_MAC_LIST_TOP))
+    (if places.len() > 0u64 { places[places.len() - 1u64].end_y } else { 0.0 }) + (if is_table { 36.0 } else { 16.0 })
+}
+
+/// How far a list of equally tall rows moves when its rows or section headings wrap differently.
+priv fn ui_equal_row_shift(old: [UiSectionPlace], now: [UiSectionPlace], old_h: f32, row_h: f32, y: f64) -> f64 {
+    if old.len() == 0u64 || old.len() != now.len() { return 0.0 }
+    let si = ui_first_section_at(old, y)
+    if si == old.len() { return now[si - 1u64].end_y - old[si - 1u64].end_y }
+    let into = y - old[si].rows_y
+    if into < -0.5001 { return now[si].header_y - old[si].header_y }
+    now[si].rows_y - old[si].rows_y + into / old_h.to_f64() * (row_h - old_h).to_f64()
+}
+
+/// Measure sections before drawing either a whole page or one block. Rebase the position from the
+/// previous width before measuring wrapped rows, so a grid above the list cannot overwrite their correction.
+priv fn rt_ios_layout_list(mut rt: UiWindowRuntime, mut ctx: RenderContext, sc: u64, li: u64, col: UiCollectionPlan, card_w: f32, row_h: f32, above: f64, before: f64) -> bool needs { BkHost } {
+    let old_w = rt.scrolls[li].last_viewport_w
+    let old_top = rt.scrolls[li].top
+    let old_h = rt.scrolls[li].equal_h
+    // Match the grid's width change even when one step of a resize is less than a point.
+    let reflow = old_w > 0.0 && old_w != card_w && before >= old_top - 0.5 && before > 0.5
+    let into = if reflow { before - old_top } else { ui_scroll_offset(rt, sc) - above }
+    let varies = rt_ios_list_varies(mut rt, mut ctx, li, col, ui_ios_row_width(ctx, col, card_w), row_h, into)
+    let old = if reflow && old_h > 0.0 { std.mem.take(mut rt.scrolls[li].places) } else { Vec.new() }
+    // When uniform rows start wrapping differently, move just the headers and footers here.
+    // rt_vary_rows starts from the old row height and applies the individual changes once.
+    let section_h = if reflow && varies && old_h > 0.0 { old_h } else { row_h }
+    rt_ios_place_sections(mut rt, mut ctx, li, col, card_w, section_h)
+    rt.scrolls[li].last_viewport_w = card_w
+    rt.scrolls[li].top = above
+    if reflow {
+        rt.grid_go = .None
+        let vi = rt_find_varied(rt, rt.scrolls[li].id)
+        // A change in the height above this list is not a jump to the page's end.
+        if vi >= 0i64 { rt.varied[vi.to_u64()].last_offset = rt.varied[vi.to_u64()].last_offset + above - old_top }
+        let to = above + into + ui_equal_row_shift(old.view_of(), rt.scrolls[li].places.view_of(), old_h, section_h, into)
+        let shift = to - ui_scroll_offset(rt, sc)
+        if shift.abs() > 0.01 {
+            let page_id = rt.scrolls[sc].id.clone()
+            rt_move_page(mut rt, ctx, sc, page_id, to, false)
+            rt.scrolls[sc].land = rt.scrolls[sc].land + shift
+        }
+    }
+    varies
+}
+
+/// `ui_mac_note_block_rows` for a page on iOS. The height goes where the page finds that of every list.
+priv fn ui_ios_note_block_rows(mut rt: UiWindowRuntime, mut ctx: RenderContext, page: UiPagePlan, col: UiCollectionPlan, sc: u64, card_w: f32, above: f64, view_h: f64, before: f64 = 0.0) needs { BkHost } {
+    let block_id = ui_list_block_id(page, col.id)
+    let li = rt_ensure_scroll(mut rt, block_id)
+    let width = ui_ios_row_width(ctx, col, card_w)
+    let row_h = rt_ios_usual_row_height(mut rt, mut ctx, li, col, width)
+    let varies = rt_ios_layout_list(mut rt, mut ctx, sc, li, col, card_w, row_h, above, before)
+    let places = if !varies { std.mem.take(mut rt.scrolls[li].places) } else {
+        let heads = rt.scrolls[li].header_hs.clone()
+        let feet = rt.scrolls[li].footer_hs.clone()
+        rt_vary_rows(mut rt, mut ctx, UiVaryAt { page_id: ui_page_scroll_id(page), block_id: block_id.clone(), sc, top: above, view_h, width, is_tiled: false }, col, heads.view_of(), feet.view_of())
+    }
+    rt.scrolls[li].equal_h = if varies { 0.0 } else { row_h }
+    rt.scrolls[li].block_h = if places.len() > 0u64 { places[places.len() - 1u64].end_y } else { 0.0 }
+    rt_note_rows(mut rt, ui_shown_list(col, varies, block_id, sc, places.view_of(), row_h, above, above, view_h, 0.0))
+    if !varies { rt.scrolls[li].places = move places }
+}
+
+/// Notes an iPhone's page itself: `fx.scroll_to_top` takes a page's id too, and a second tap on the tab goes to its top.
+priv fn rt_note_page(mut rt: UiWindowRuntime, page: UiPagePlan, sc: u64, view_h: f64) {
+    rt_note_rows(mut rt, UiShownRows {
+        list: page.id.clone(), block_id: ui_page_scroll_id(page), sc, top: 0.0, list_top: 0.0, view_h, pad: 0.0, row_h: 0.0,
+        places: Vec.new(), counts: Vec.new(), varies: false, cols: 0u64, tile_h: 0.0, is_wide: false,
+    })
+}
+
+/// Sends a page to its top, in place of where its lists were to go. A page that shows no more than a message stays there.
+priv fn rt_go_to_page_top(mut rt: UiWindowRuntime, page: UiPagePlan) {
+    if page.blocks.len() == 0u64 || (page.blocks.len() == 1u64 && page.blocks[0].kind == UI_BLOCK_EMPTY) { return }
+    let block = ui_page_scroll_id(page)
+    let k: u64 = 0u64
+    while k < rt.goals.len() { if rt.goals[k].block == block { rt_drop_goal(mut rt, k) } else { k = k + 1u64 } }
+    rt.goals.push(UiScrollGoal { list: page.id.clone(), id: "", index: 0u64, by: 0.0, flags: UI_GOAL_LIST | UI_GOAL_ANIMATED, block })
+}
+
+/// Notes a grid that starts `above` points down its page.
+priv fn rt_note_grid_rows(mut rt: UiWindowRuntime, page: UiPagePlan, grid: UiGridPlan, sc: u64, m: UiGridMetrics, above: f64, view_h: f64) {
+    rt_note_rows(mut rt, ui_shown_grid_rows(grid.id, ui_list_block_id(page, grid.id), sc, grid.total_count, m.cols, (m.art_h + m.label_h).to_f64(), m.row_stride, above + UI_GRID_TOP, above, view_h, if rt.platform == PLATFORM_MACOS { 12.0 } else { 0.0 }))
+}
+
+/// A tiled list's generation: tiles drawn before rows moved don't fit any more.
+priv fn rt_varied_gen(rt: UiWindowRuntime, block_id: str, gen: u64) -> u64 {
+    let vi = rt_find_varied(rt, block_id)
+    if vi < 0i64 { return gen }
+    ui_tile_gen_for_rows(gen, rt.varied[vi.to_u64()].layout_gen.to_f64(), 1.0)
+}
+
+/// Whether what a section shows between `y0` and `y1` lacks rows that were not built. `top` is where the first section of
+/// its list starts.
+priv fn ui_section_rows_missing(sec: UiSectionListPlan, place: UiSectionPlace, top: f64, row_h: f32, y0: f64, y1: f64) -> bool {
+    let n = place.ys.len()
+    if n == 0u64 { return ui_tile_rows_missing(sec.first_visible, sec.rows.len(), sec.total_count, top + place.rows_y, row_h, y0, y1) }
+    if sec.total_count == 0u64 || y1 <= top + place.rows_y + 0.01 { return false }
+    if sec.first_visible > 0u64 && y0 < top + place.ys[0] - 0.01 { return true }
+    sec.first_visible + sec.rows.len() < sec.total_count && y1 > top + place.ys[n - 1u64] + 0.01 && y0 < top + place.end_y
+}
+
+// ----------------------------------------------------------------------------
+// Scrolling to a row
+// ----------------------------------------------------------------------------
+
+/// Where a page is scrolled to right now, and what the host says of it (`NSV_POLL_*`).
+priv fn rt_live_scroll(rt: UiWindowRuntime, win_handle: u64, sc: u64) -> (f64, u32) needs { BkHost } {
+    // A reflow can already have moved the page. The native scroll view gets that offset later in this frame.
+    let pending = if rt.platform == PLATFORM_MACOS {
+        rt.scrolls[sc].mac_y.pending_set && !rt.scrolls[sc].mac_y.pending_set_animated
+    } else { rt.scrolls[sc].ios_y.pending_set_offset && !rt.scrolls[sc].ios_y.pending_set_animated }
+    if pending { return (ui_scroll_offset(rt, sc), 0u32) }
+    let oy: [f64; 1] = [0.0]
+    let ty: [f64; 1] = [0.0]
+    let vy: [f32; 1] = [0.0]
+    let poll = if win_handle != 0u64 { BkHost.native_scroll_peek(win_handle, rt.scrolls[sc].surface_id, fnv1a_u32(rt.scrolls[sc].id), mut oy, mut ty, mut vy) } else { 0u32 }
+    if poll == 0u32 { (ui_scroll_offset(rt, sc), 0u32) } else { (oy[0], poll) }
+}
+
+priv fn rt_max_offset(rt: UiWindowRuntime, sc: u64) -> f64 {
+    if rt.platform == PLATFORM_MACOS { rt.scrolls[sc].mac_y.max_offset_f64 } else { rt.scrolls[sc].ios_y.max_scroll.to_f64() }
+}
+
+/// How long an animated scroll may stand still before it counts as over.
+priv const UI_FLY_WAIT: f64 = 0.25
+/// Distance from the destination at which the host has arrived, in points.
+priv const UI_FLY_ARRIVED: f64 = 0.75
+
+/// Whether a page is on its way to where an effect sent it.
+priv fn rt_is_flying(rt: UiWindowRuntime, sc: u64) -> bool { rt.scrolls[sc].fly_until > 0.0 }
+
+/// Whether the user has scrolled a page that is at `offset` now: it isn't where the app sent it last. Where the page ends
+/// sooner than that, it can't be.
+priv fn rt_is_scrolled_away(rt: UiWindowRuntime, sc: u64, offset: f64, poll: u32) -> bool {
+    if rt.scrolls[sc].away { return true }
+    if rt_is_flying(rt, sc) { return (poll & NSV_POLL_DRAGGING) != 0u32 }
+    let land = rt.scrolls[sc].land
+    (offset - land).abs() > 1.5 && !(land > offset && offset >= rt_max_offset(rt, sc) - 1.0)
+}
+
+priv fn rt_away_lists(rt: UiWindowRuntime, sc: u64, offset: f64, poll: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if rt_is_scrolled_away(rt, sc, offset, poll) {
+        for key in rt.scrolls[sc].lists {
+            let list = ui_key_id(key)
+            if rt_is_front_list(rt, list, "${rt.scrolls[sc].id}::${key}") { out.push(move list) }
+        }
+    }
+    out
+}
+
+/// Keeps up with a page before it is drawn: whether it has arrived, and whether the user has scrolled it.
+priv fn rt_track_scroll(mut rt: UiWindowRuntime, win_handle: u64, sc: u64) needs { BkHost } {
+    let live = rt_live_scroll(rt, win_handle, sc)
+    rt.scrolls[sc].away = rt_is_scrolled_away(rt, sc, live.0, live.1)
+    if rt.scrolls[sc].away { rt.scrolls[sc].fly_until = 0.0; return }
+    if rt_is_flying(rt, sc) {
+        // Busy Macs and phones let an animation take longer than it was given. It is over when it gets no closer
+        let left = (live.0 - rt.scrolls[sc].land).abs()
+        let now = host_time_seconds()
+        if left < UI_FLY_ARRIVED {
+            rt.scrolls[sc].fly_until = 0.0
+        } else if (left - rt.scrolls[sc].fly_left).abs() > 0.01 {
+            rt.scrolls[sc].fly_left = left
+            rt.scrolls[sc].fly_looks = 0u32
+            if rt.scrolls[sc].fly_until < now + UI_FLY_WAIT { rt.scrolls[sc].fly_until = now + UI_FLY_WAIT }
+        } else {
+            rt.scrolls[sc].fly_looks = rt.scrolls[sc].fly_looks + 1u32
+            if now > rt.scrolls[sc].fly_until && rt.scrolls[sc].fly_looks > 12u32 { rt.scrolls[sc].fly_until = 0.0 }
+        }
+        return
+    }
+    // The page ends sooner than it did
+    if rt.scrolls[sc].land > live.0 && live.0 >= rt_max_offset(rt, sc) - 1.0 { rt.scrolls[sc].land = live.0 }
+}
+
+priv fn rt_move_page(mut rt: UiWindowRuntime, ctx: RenderContext, sc: u64, page_id: str, to: f64, animated: bool) needs { BkHost } {
+    if rt.platform == PLATFORM_MACOS {
+        if rt.scrolls[sc].mac_y.max_offset_f64 < to { rt.scrolls[sc].mac_y.max_offset_f64 = to }
+        let side = rt.scrolls[sc].mac_x.offset_f64
+        mac_scroll_set_offset_2d(ctx, page_id, mut rt.scrolls[sc].mac_x, mut rt.scrolls[sc].mac_y, side, to, animated)
+    } else {
+        if rt.scrolls[sc].ios_y.max_scroll.to_f64() < to { rt.scrolls[sc].ios_y.max_scroll = to.to_f32() + 1.0 }
+        ios_scroll_set_offset(ctx, page_id, mut rt.scrolls[sc].ios_y, to, animated)
+    }
+}
+
+/// Takes the goals an effect set, one for each list: a later one replaces an earlier one.
+priv fn rt_set_goal(mut rt: UiWindowRuntime, list: str, index: str, id: str, flags: u32) {
+    let g = UiScrollGoal {
+        list: list.clone(), id: id.clone(), flags, block: "", by: 0.0,
+        index: try { std.num.parse_u64(index)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 },
+    }
+    for i in 0..rt.goals.len() {
+        if rt.goals[i].list == list { rt.goals[i] = move g; return }
+    }
+    rt.goals.push(move g)
+}
+
+/// Scrolls the page to the row the arrow keys went to in the list `block`, unless all of it is on screen. Returns whether it
+/// has to: `draw` is then to build the rows there.
+pub fn rt_reveal_for_keys(mut rt: UiWindowRuntime, ctx: RenderContext, block: str, index: u64) -> bool needs { BkHost } {
+    for i in 0..rt.shown_rows.len() {
+        if rt.shown_rows[i].block_id != block { continue }
+        let list = rt.shown_rows[i].list.clone()
+        let k: u64 = 0u64
+        while k < rt.goals.len() { if rt.goals[k].list == list { rt_drop_goal(mut rt, k) } else { k = k + 1u64 } }
+        rt.goals.push(UiScrollGoal { list, id: "", index, by: 0.0, flags: UI_GOAL_KEYS, block: block.clone() })
+        let at = ui_goal_row(rt.shown_rows[i], index) ?? return false
+        let span = ui_shown_span(rt, rt.shown_rows[i], at.0, at.1)
+        let offset = rt_live_scroll(rt, ctx.handle, rt.shown_rows[i].sc).0
+        return (ui_goal_offset(rt.shown_rows[i], UI_GOAL_KEYS, span.0, span.1, offset) - offset).abs() >= 0.5
+    }
+    false
+}
+
+/// Tells `draw` which row a goal looks for by its id, and which rows the list needs where it goes.
+priv fn rt_aim_inputs(rt: UiWindowRuntime, mut inp: UiFrameInputs, win_handle: u64, win_h: f32) needs { BkHost } {
+    inp.goal_list = ""
+    inp.goal_id = ""
+    if rt.goals.len() == 0u64 { return }
+    inp.scroll_metrics = rt_build_scroll_metrics(rt, win_handle, win_h)
+    for i in 0..rt.goals.len() {
+        if rt.goals[i].id.len() == 0u64 { continue }
+        inp.goal_list = rt.goals[i].list.clone()
+        inp.goal_id = rt.goals[i].id.clone()
+        return
+    }
+}
+
+priv fn rt_drop_goal(mut rt: UiWindowRuntime, i: u64) {
+    try { let _ = rt.goals.swap_remove(i)? } catch { std.NotFound { .. } => {} }
+}
+
+priv fn ui_note_front_lists(mut out: Vec<UiFrontList>, page: UiPagePlan) {
+    for i in 0..page.collections.len() {
+        let id = page.collections[i].id
+        out.push(UiFrontList { list: ui_key_id(id), block: ui_list_block_id(page, id), goal_row: page.collections[i].goal_row })
+    }
+    for i in 0..page.grids.len() {
+        let id = page.grids[i].id
+        out.push(UiFrontList { list: ui_key_id(id), block: ui_list_block_id(page, id), goal_row: page.grids[i].goal_row })
+    }
+}
+
+/// The lists on screen, those in front first: of a phone's pushed pages the last, on the Mac the page before its inspector.
+priv fn rt_front_lists(rt: UiWindowRuntime, plan: UiPlan, is_settings: bool) -> Vec<UiFrontList> {
+    let out: Vec<UiFrontList> = Vec.new()
+    if is_settings {
+        ui_note_front_lists(mut out, plan.settings.page)
+        return out
+    }
+    let is_mac = rt.platform == PLATFORM_MACOS
+    let di = ui_find_active_dest(plan, is_mac)
+    if di < 0i64 { return out }
+    let dest = plan.destinations[di.to_u64()]
+    let n = dest.pushed_pages.len()
+    for k in 0..n {
+        ui_note_front_lists(mut out, dest.pushed_pages[n - 1u64 - k])
+        if is_mac { break }
+    }
+    let is_split = !is_mac && rt.active_surface_split_both
+    if dest.has_detail && is_split { ui_note_front_lists(mut out, dest.detail_page) }
+    if n == 0u64 || !is_mac { ui_note_front_lists(mut out, dest.root_page) }
+    if dest.has_detail && !is_split { ui_note_front_lists(mut out, dest.detail_page) }
+    out
+}
+
+priv fn rt_note_front_lists(mut rt: UiWindowRuntime, plan: UiPlan, is_settings: bool) {
+    let now = rt_front_lists(rt, plan, is_settings)
+    let same = now.len() == rt.front_lists.len()
+    for i in 0..now.len() { if same && now[i].block != rt.front_lists[i].block { same = false } }
+    // This frame's `draw` was told of the lists that were in front before
+    if !same { for i in 0..rt.scrolls.len() { if rt.scrolls[i].away { rt.needs_settle = true } } }
+    rt.front_lists = move now
+}
+
+/// Whether a list is the one its id stands for: no other on screen that has the same id is before it.
+priv fn rt_is_front_list(rt: UiWindowRuntime, list: str, block: str) -> bool {
+    for i in 0..rt.front_lists.len() {
+        if rt.front_lists[i].list == list { return rt.front_lists[i].block == block }
+    }
+    true
+}
+
+priv fn rt_goal_is_for(rt: UiWindowRuntime, goal: UiScrollGoal, shown: UiShownRows) -> bool {
+    if goal.list != shown.list { return false }
+    if goal.block.len() > 0u64 { goal.block == shown.block_id } else { rt_is_front_list(rt, shown.list, shown.block_id) }
+}
+
+/// After `draw`: true if it found the row a goal asked for by id. That goal then has an index, and `draw` has to run once
+/// more for the rows there. A goal whose row isn't in its list is dropped.
+priv fn rt_find_goal_row(mut rt: UiWindowRuntime, plan: UiPlan, is_settings: bool, id: str) -> bool {
+    if id.len() == 0u64 { return false }
+    let gi: u64 = 0u64
+    while gi < rt.goals.len() && rt.goals[gi].id != id { gi = gi + 1u64 }
+    if gi >= rt.goals.len() { return false }
+    let lists = rt_front_lists(rt, plan, is_settings)
+    let seen = false
+    for i in 0..lists.len() { if lists[i].list == rt.goals[gi].list { seen = true } }
+    if !seen {
+        // On a page that isn't shown yet
+        for di in 0..plan.destinations.len() {
+            ui_note_front_lists(mut lists, plan.destinations[di].root_page)
+            for pi in 0..plan.destinations[di].pushed_pages.len() { ui_note_front_lists(mut lists, plan.destinations[di].pushed_pages[pi]) }
+            if plan.destinations[di].has_detail { ui_note_front_lists(mut lists, plan.destinations[di].detail_page) }
+        }
+    }
+    for i in 0..lists.len() {
+        if lists[i].list != rt.goals[gi].list { continue }
+        seen = true
+        if lists[i].goal_row < 0i64 { continue }
+        rt.goals[gi].index = lists[i].goal_row.to_u64()
+        rt.goals[gi].block = lists[i].block.clone()
+        rt.goals[gi].id = ""
+        return true
+    }
+    if seen { rt_drop_goal(mut rt, gi) }
+    seen
+}
+
+/// Before a page's scroll region is made: sends it to the row an effect asked for, if one of its lists or grids has it.
+/// `content_h` is the height of all it scrolls.
+priv fn rt_take_goals(mut rt: UiWindowRuntime, ctx: RenderContext, sc: u64, page_id: str, content_h: f64) needs { BkHost } {
+    rt_track_scroll(mut rt, ctx.handle, sc)
+    let gi: u64 = 0u64
+    while gi < rt.goals.len() {
+        let si: u64 = 0u64
+        while si < rt.shown_rows.len() && (rt.shown_rows[si].sc != sc || !rt_goal_is_for(rt, rt.goals[gi], rt.shown_rows[si])) { si = si + 1u64 }
+        if si >= rt.shown_rows.len() || rt.goals[gi].id.len() > 0u64 { gi = gi + 1u64; continue }
+        let goal = rt.goals[gi].clone()
+        let shown = rt.shown_rows[si].clone()
+        rt_drop_goal(mut rt, gi)
+        rt_go_to(mut rt, ctx, move shown, goal, page_id, content_h)
+    }
+}
+
+/// Where a goal takes a page that is at `offset`: how far it is scrolled then, and which part of which row must not move on the
+/// way there (`UiVariedList.goal_part`).
+priv fn rt_goal_place(rt: UiWindowRuntime, shown: UiShownRows, goal: UiScrollGoal, offset: f64, content_h: f64) -> Option<(f64, Option<(u64, u64)>, f64)> {
+    let by_keys = (goal.flags & UI_GOAL_KEYS) != 0u32
+    let max = if content_h > shown.view_h { content_h - shown.view_h } else { 0.0 }
+    let to = shown.list_top
+    let stay: Option<(u64, u64)> = .None
+    let part: f64 = 0.0
+    if (goal.flags & UI_GOAL_LIST) == 0u32 {
+        let at = ui_goal_row(shown, goal.index) ?? return .None
+        let span = ui_shown_span(rt, shown, at.0, at.1)
+        to = (ui_goal_offset(shown, goal.flags, span.0, span.1, offset) + goal.by).round()
+        // Above a list's first row there is nothing but its own margin
+        if rt.platform == PLATFORM_MACOS && goal.index == 0u64 && to > shown.list_top && (goal.flags & UI_GOAL_CENTER) == 0u32 && (to < offset || (by_keys && to == offset.round())) { to = shown.list_top }
+        if by_keys {
+            // The last row takes the margin below it along
+            let end = shown.top + span.0 + span.1
+            let is_last = at.1 + 1u64 == shown.counts[at.0]
+            for si in at.0 + 1u64..shown.counts.len() { if shown.counts[si] > 0u64 { is_last = false } }
+            let margin = if content_h - end < 16.0 { content_h - end } else { 16.0 }
+            if is_last && end + margin > to + shown.view_h && span.1 + margin <= shown.view_h { to = end + margin - shown.view_h }
+        }
+        stay = .Some(at)
+        part = if (goal.flags & UI_GOAL_CENTER) != 0u32 { 0.5 } else if (goal.flags & UI_GOAL_TOP) != 0u32 || to < offset { 0.0 } else { 1.0 }
+    }
+    if to > max {
+        to = max
+        stay = .None
+        for si in 0..shown.counts.len() {
+            if shown.counts[si] > 0u64 { stay = .Some((si, shown.counts[si] - 1u64)); part = 1.0 }
+        }
+    }
+    if to <= 0.0 { .Some((0.0, .None, part)) } else { .Some((to, stay, part)) }
+}
+
+priv fn rt_go_to(mut rt: UiWindowRuntime, ctx: RenderContext, move shown: UiShownRows, goal: UiScrollGoal, page_id: str, content_h: f64) needs { BkHost } {
+    let sc = shown.sc
+    if (goal.flags & UI_GOAL_FOLLOW) != 0u32 && rt.scrolls[sc].away { return }
+    let by_keys = (goal.flags & UI_GOAL_KEYS) != 0u32
+    let offset = rt_live_scroll(rt, ctx.handle, sc).0
+    let place = rt_goal_place(rt, shown, goal, offset, content_h) ?? return
+    let animated = (goal.flags & UI_GOAL_ANIMATED) != 0u32
+    // How far UIKit is told to go. A large title goes away on the way there, and the page below it gets that much higher.
+    // UIKit makes up for the lower bar where it jumps, but not where it scrolls
+    let far = place.0
+    let slack = if rt.platform == PLATFORM_MACOS || ctx.handle == 0u64 || place.0 <= 0.0 || (place.0 - offset).abs() < 0.5 { 0.0 } else {
+        BkHost.native_scroll_bar_slack(ctx.handle, rt.scrolls[sc].surface_id, fnv1a_u32(rt.scrolls[sc].id)).to_f64()
+    }
+    if slack > 0.0 {
+        shown.view_h = shown.view_h + slack
+        let lower = rt_goal_place(rt, shown, goal, offset, content_h) ?? return
+        if lower.0 > 0.0 { far = lower.0 + (if animated { slack } else { 0.0 }) } else if far > slack { far = slack }
+        place = move lower
+    }
+    let to = place.0
+    let stay = place.1
+    let part = place.2
+    // The row can still be visible when the key arrives. AppKit needs a nonanimated
+    // move even at the current offset to stop the earlier jump from carrying it away.
+    let stop_jump = by_keys && rt.platform == PLATFORM_MACOS && rt_is_flying(rt, sc)
+    if by_keys && !stop_jump && (to - offset).abs() < 0.5 { return }
+    rt.scrolls[sc].land = to
+    rt.scrolls[sc].away = by_keys
+    rt.scrolls[sc].fly_until = 0.0
+    // UIKit can rest at 0 with the large title still collapsed. Only the host knows the real top.
+    let to_top = is_uikit_platform(rt.platform) && to == 0.0 && (goal.flags & UI_GOAL_LIST) != 0u32
+    if (far - offset).abs() < 0.5 && !to_top && !stop_jump { return }
+    rt_move_page(mut rt, ctx, sc, page_id, far, animated)
+    if animated {
+        rt.scrolls[sc].fly_until = host_time_seconds() + (if rt.platform == PLATFORM_MACOS { 0.45 } else { 0.7 })
+        rt.scrolls[sc].fly_left = (to - offset).abs()
+        rt.scrolls[sc].fly_looks = 0u32
+    }
+    if stay is .Some(row) {
+        rt.scrolls[sc].goal_block = shown.block_id.clone()
+        rt.scrolls[sc].goal_row = row
+        rt.scrolls[sc].goal_part = part
+    } else { rt.scrolls[sc].goal_block = "" }
+    let vi = rt_find_varied(rt, shown.block_id)
+    if vi < 0i64 { return }
+    rt.varied[vi.to_u64()].goal = stay
+    rt.varied[vi.to_u64()].goal_part = part
+    rt.varied[vi.to_u64()].origin_rest = 0.0
+    if !animated { rt.varied[vi.to_u64()].last_offset = to }
+}
+
+// ----------------------------------------------------------------------------
+// Rows with a height of their own
+// ----------------------------------------------------------------------------
+
+/// Space between a row's picture and its text: SwiftUI's 8 pt beside artwork, more beside a small one.
+priv fn ui_mac_row_picture_gap(size: f32) -> f32 { if size >= 40.0 { 8.0 } else { 10.0 } }
+
+/// The size a table row draws its picture at.
+pub fn ui_mac_table_picture_size(row: UiRowPlan) -> f32 {
+    if row.image_size > 20.0 { row.image_size } else { 20.0 }
+}
+
+/// Lines a Mac row's text takes, title and subtitle, in a row `width` wide.
+priv fn ui_mac_row_lines(mut ctx: RenderContext, row: UiRowPlan, text_w: f32) -> (u64, u64) needs { BkHost } {
+    let t = if row.title.len() == 0u64 { 0u64 } else if row.title_lines < 0i32 || row.title_lines == 1i32 { 1u64 } else { ui_row_lines(ctx_wrap_lines(mut ctx, row.title, text_w, 13.0, 400u32, false), row.title_lines) }
+    let s = if row.subtitle.len() == 0u64 { 0u64 } else if row.subtitle_lines < 0i32 || row.subtitle_lines == 1i32 { 1u64 } else { ui_row_lines(ctx_wrap_lines(mut ctx, row.subtitle, text_w, 11.0, 400u32, false), row.subtitle_lines) }
+    (t, s)
+}
+
+/// Height of the text of a Mac row, as SwiftUI stacks it: 16 pt a line of the title, 14 pt a line of the subtitle.
+pub fn ui_mac_row_text_height(lines: (u64, u64)) -> f32 {
+    lines.0.to_f32() * 16.0 + lines.1.to_f32() * 14.0 + (if lines.0 > 0u64 && lines.1 > 0u64 { 2.0 } else { 0.0 })
+}
+
+/// How wide the title or subtitle of a Mac row is where it has all the room it needs. `limit` is that of its lines.
+priv fn ui_mac_row_text_need(mut ctx: RenderContext, text: str, limit: i32, size: f32, weight: u32) -> f32 needs { BkHost } {
+    if limit < 0i32 || limit == 1i32 { return ctx_measure_text(mut ctx, text_first_line(text) ?? text.clone(), size, weight, false).w }
+    let widest: f32 = 0.0
+    for line in text.replace("\r", "\n").split("\n") {
+        let w = ctx_measure_text(mut ctx, line, size, weight, false).w
+        if w > widest { widest = w }
+    }
+    widest
+}
+
+/// The widths of a Mac row's text and of its value, `width` being all of the row. Its height and its drawing both come from
+/// these. As in SwiftUI, a value longer than half of the room leaves the text what it needs, up to the other half, and is cut.
+priv fn ui_mac_row_widths(mut ctx: RenderContext, row: UiRowPlan, width: f32) -> (f32, f32) needs { BkHost } {
+    let w = width - 24.0
+    if row.image_path.len() > 0u64 || row.image_tex_id != 0u32 || row.icon_symbol.len() > 0u64 {
+        let size: f32 = if row.image_size > 8.0 { row.image_size } else { 28.0 }
+        w = w - size - ui_mac_row_picture_gap(size)
+    }
+    if row.inline_btn_label.len() > 0u64 && row.inline_btn_id.len() > 0u64 { w = w - mac_push_button_intrinsic_width(mut ctx, row.inline_btn_label, row.inline_btn_symbol) - 10.0 }
+    if row.badge_symbol.len() > 0u64 { w = w - 22.0 }
+    let value_w: f32 = 0.0
+    if row.value.len() > 0u64 {
+        w = w - 10.0
+        value_w = ctx_measure_text(mut ctx, text_first_line(row.value) ?? row.value.clone(), 12.0, 500u32, false).w
+        let text_w = if w > 48.0 { w * 0.5 } else { 24.0 }
+        if value_w > w - text_w {
+            // The sizes `ui_mac_draw_list_row_visuals` draws them in. A point more, so that rounding never cuts or wraps them
+            let wraps = ui_row_wraps(row)
+            let title_w = ui_mac_row_text_need(mut ctx, row.title, row.title_lines, 13.0, if wraps { 400u32 } else { 500u32 }) + 1.0
+            let sub_w = ui_mac_row_text_need(mut ctx, row.subtitle, row.subtitle_lines, if wraps { 11.0 } else { 11.5 }, 400u32) + 1.0
+            let need = if title_w > sub_w { title_w } else { sub_w }
+            let most = w - (if need < text_w { need } else { text_w })
+            if value_w > most { value_w = if most > 0.0 { most } else { 0.0 } }
+        }
+        w = w - value_w
+    }
+    (if w > 24.0 { w } else { 24.0 }, value_w)
+}
+
+/// Height of a Mac row in a list whose rows differ. One that limits its lines has 4 pt above and below what is in it, like
+/// SwiftUI's; any other the usual height, or what its picture needs.
+priv fn ui_mac_own_row_height(mut ctx: RenderContext, is_table: bool, row: UiRowPlan, width: f32) -> f32 needs { BkHost } {
+    if is_table {
+        let need = ui_mac_table_picture_size(row) + 8.0
+        return if need > 28.0 { need } else { 28.0 }
+    }
+    let h: f32 = if row.image_size > 44.0 { row.image_size + 8.0 } else { 52.0 }
+    if !ui_row_wraps(row) { return h }
+    h = 24.0
+    if row.image_path.len() > 0u64 || row.image_tex_id != 0u32 || row.icon_symbol.len() > 0u64 { h = (if row.image_size > 8.0 { row.image_size } else { 28.0 }) + 8.0 }
+    let (text_w, _) = ui_mac_row_widths(mut ctx, row, width)
+    let text_h = ui_mac_row_text_height(ui_mac_row_lines(mut ctx, row, text_w)) + 8.0
+    (if text_h > h { text_h } else { h }).ceil()
+}
+
+/// Draws the text of a Mac row that limits its lines as SwiftUI does, in its body and subheadline fonts, centred in `r`, `text_w` wide from `x` on.
+priv fn ui_mac_draw_wrapped_row_text(mut ctx: RenderContext, layer: u32, r: Rect, row: UiRowPlan, x: f32, text_w: f32, title_col: Color, sub_col: Color) needs { BkHost } {
+    let lines = ui_mac_row_lines(mut ctx, row, text_w)
+    let y = r.y + ((r.h - ui_mac_row_text_height(lines)) * 0.5).round()
+    if lines.0 > 0u64 {
+        let _ = ctx_add_wrapped_text_clamped(mut ctx, layer, row.title, Rect.new(x, y, text_w, 0.0), 13.0, 400u32, false, title_col, VIBRANCY_NONE, 16.0, lines.0)
+        y = y + lines.0.to_f32() * 16.0 + 2.0
+    }
+    if lines.1 > 0u64 {
+        let _ = ctx_add_wrapped_text_clamped(mut ctx, layer, row.subtitle, Rect.new(x, y, text_w, 0.0), 11.0, 400u32, false, sub_col, VIBRANCY_NONE, 14.0, lines.1)
+    }
+}
+
+/// Height of an iPhone row with its text at the current size, with its chevron if it has one.
+pub fn ui_ios_row_height(mut ctx: RenderContext, row: UiRowPlan, width: f32) -> f32 needs { BkHost } {
+    ios_list_row_height_for(mut ctx, ui_ios_list_row_text(mut ctx, row, row.show_chevron), width)
+}
+
+/// The same in whole pixels, like UIKit's cells. A split view draws its list without `chevron`s, which leaves more room for text.
+priv fn ui_ios_own_row_height(mut ctx: RenderContext, row: UiRowPlan, width: f32, chevron: bool) -> f32 needs { BkHost } {
+    let h = ios_list_row_height_for(mut ctx, ui_ios_list_row_text(mut ctx, row, chevron), width)
+    if ctx.scale > 0.0 { (h * ctx.scale).round() / ctx.scale } else { h }
+}

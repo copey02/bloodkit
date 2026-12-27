@@ -1,0 +1,1090 @@
+/// Lists whose rows differ in height, and scrolling to a given row. What only a real scroll view can show is in
+/// scripts/test-mac-varied-rows.sh and scripts/test-ios-varied-rows.sh.
+namespace bloodkit
+
+priv fn test_line_text(n: u64) -> str {
+    let text = "Line ${n}"
+    for w in 0..((n * 37u64) % 50u64) { text = "${text} ${if w % 3u64 == 0u64 { "lighthouse" } else { "and the" }}" }
+    text
+}
+
+/// Draws a list until it is at rest, with its goals taken as the app's loop takes them. Returns the first section's rows built.
+priv fn test_draw_lines(mut rt: UiWindowRuntime, mut app_st: AppController, count: u64, wraps: bool) -> u64 needs { BkHost } {
+    let built: u64 = 0u64
+    let moving = true
+    let frames: u64 = 0u64
+    while moving && frames < 8u64 {
+        rt.needs_settle = false
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_MACOS
+        inp.viewport_h = app_st.win.height_pt
+        inp.scroll_metrics = rt_build_scroll_metrics(rt, app_st.win.handle, app_st.win.height_pt)
+        let plan = UiPlan.new()
+        for pass in 0..4u64 {
+            built = 0u64
+            rt_aim_inputs(rt, mut inp, app_st.win.handle, app_st.win.height_pt)
+            let id = inp.goal_id.clone()
+            let app = App.new<TestDeclMsg>(inp.clone())
+            app.page("p", "P") { p =>
+                p.virtual_list("lines", count) { r =>
+                    built = built + 1u64
+                    r.id("l_${r.index}")
+                    r.title(if wraps { test_line_text(r.index) } else { "Line" })
+                    if wraps { r.title_lines(0u32) }
+                    r.on_tap(.Picked("l"))
+                }
+            }
+            plan = app.plan.clone()
+            if !rt_find_goal_row(mut rt, plan, false, id) { break }
+        }
+        moving = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, plan, false) || rt.needs_settle
+        frames = frames + 1u64
+    }
+    built
+}
+
+/// Where a row can be clicked in the window; none if it isn't on screen.
+priv fn test_row_on_screen(ctx: RenderContext, id: str) -> Option<Rect> {
+    for i in 0..ctx.hit_regions.len() {
+        if ctx.hit_regions[i].id == id { return .Some(ctx.hit_regions[i].rect) }
+    }
+    .None
+}
+
+/// Top and bottom of a row as its list has it, below the top of the visible part.
+priv fn test_row_span(rt: UiWindowRuntime, row: u64) -> (f64, f64) {
+    let shown = rt.shown_rows[0]
+    let at = ui_goal_row(shown, row) ?? return (0.0, 0.0)
+    let span = ui_shown_span(rt, shown, at.0, at.1)
+    let y = shown.top + span.0 - rt.scrolls[shown.sc].mac_y.offset_f64
+    (y, y + span.1)
+}
+
+priv fn test_run_effects(mut rt: UiWindowRuntime, win: Window, move fx: Effects<TestDeclMsg>) needs { BkHost } {
+    let q = UiMsgQueue.new<TestDeclMsg>()
+    let timers = UiAppTimers.new<TestDeclMsg>()
+    ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+}
+
+test "a list of rows that differ keeps what it measured when it gets longer, narrower or a better guess" {
+    let vl = VariableListLayout.new(1000u64, 50.0, 0.0)
+    let _ = varlist_set_height(mut vl, 10u64, 20.0)
+    let _ = varlist_set_height(mut vl, 900u64, 100.0)
+    assert(varlist_mean_height(vl) == 60.0)
+    varlist_set_estimate(mut vl, 60.0)
+    assert(varlist_item_height(vl, 0u64) == 60.0 && varlist_item_height(vl, 10u64) == 20.0 && varlist_item_height(vl, 900u64) == 100.0)
+    assert(varlist_total_height(vl) == 998.0 * 60.0 + 120.0 && varlist_item_y(vl, 901u64) == 899.0 * 60.0 + 120.0)
+    assert(varlist_mean_height(vl) == 60.0)
+    varlist_resize(mut vl, 2000u64)
+    assert(varlist_total_height(vl) == 1998.0 * 60.0 + 120.0 && varlist_item_height(vl, 900u64) == 100.0)
+    varlist_resize(mut vl, 500u64)
+    assert(varlist_total_height(vl) == 499.0 * 60.0 + 20.0 && vl.measured_count == 1u64)
+    varlist_scale(mut vl, 1.5)
+    assert(varlist_item_height(vl, 0u64) == 90.0 && varlist_item_height(vl, 10u64) == 30.0)
+    assert(varlist_total_height(vl) == 499.0 * 90.0 + 30.0 && varlist_index_at_y(vl, 10.0 * 90.0 + 29.0) == 10u64 && varlist_index_at_y(vl, 10.0 * 90.0 + 31.0) == 11u64)
+    varlist_resize(mut vl, 0u64)
+    assert(varlist_total_height(vl) == 0.0 && varlist_mean_height(vl) == 0.0)
+}
+
+@tag("metal")
+test "a Mac row is as high as its text and picture ask for, like SwiftUI's" {
+    provide { BkHost } {
+        let app_st = AppController.create(WindowConfig.headless("Heights", 900.0, 700.0))
+        let long = "A line of a transcript that is much longer than the width of the row it is in, so that it has to go on below, and then once more after that"
+        let app = App.for_test<TestDeclMsg>()
+        app.page("p", "P") { p =>
+            p.virtual_list("rows", 9u64) { r =>
+                r.id("r_${r.index}")
+                r.title(if r.index == 1u64 || r.index == 2u64 || r.index == 7u64 { long } else { "Short" })
+                if r.index == 0u64 || r.index == 1u64 { r.title_lines(0u32) }
+                if r.index == 2u64 { r.title_lines(2u32) }
+                if r.index == 3u64 { r.title_lines(1u32); r.subtitle(long); r.subtitle_lines(2u32) }
+                if r.index == 5u64 { r.image_ex("", 44.0, 6.0, "mic") }
+                if r.index == 6u64 { r.image_ex("", 60.0, 6.0, "mic") }
+                if r.index == 8u64 { r.image_ex("", 44.0, 6.0, "mic"); r.title_lines(3u32) }
+            }
+        }
+        let col = app.plan.destinations[0].root_page.collections[0].clone()
+        assert(col.varies)
+        let hs: Vec<f32> = Vec.new()
+        for row in col.sections[0].rows { hs.push(ui_mac_own_row_height(mut app_st.ctx, false, row, 324.0)) }
+        // One line 16 pt high with 4 above and below, and every further one 16 more
+        assert(hs[0] == 24.0 && hs[1] >= 24.0 + 32.0 && (hs[1] - 24.0) % 16.0 == 0.0)
+        assert(hs[2] == 24.0 + 16.0)
+        assert(hs[3] == 8.0 + 16.0 + 2.0 + 28.0)
+        // Without a limit a row is as high as ever, and a title is one line however long
+        assert(hs[4] == 52.0 && hs[7] == 52.0)
+        // Around a picture of 44 pt SwiftUI's rows have 4 pt
+        assert(hs[5] == 52.0 && hs[6] == 68.0 && hs[8] == 52.0)
+        // A table's rows are 28 high until a picture needs more
+        assert(ui_mac_own_row_height(mut app_st.ctx, true, col.sections[0].rows[0], 324.0) == 28.0)
+        assert(ui_mac_own_row_height(mut app_st.ctx, true, col.sections[0].rows[5], 324.0) == 52.0)
+        window_destroy(app_st.win)
+    }
+}
+
+@tag("metal")
+test "rows on screen stay where they are while others are measured, and only those near the screen are" {
+    provide { BkHost } {
+        let had_tiles = host_tiled_scroll_is_enabled()
+        for tiled in [false, true] {
+            host_tiled_scroll_set_enabled(tiled)
+            let app_st = AppController.create(WindowConfig.headless("Lines", 900.0, 700.0))
+            let rt = UiWindowRuntime.new("Lines", "dev.bloodkit.lines")
+            assert(test_draw_lines(mut rt, mut app_st, 100000u64, true) < 90u64)
+            assert(rt.varied.len() == 1u64)
+            let sc = rt.shown_rows[0].sc
+            // The scroll bar is about right from the start
+            let guess = rt.scrolls[sc].mac_y.max_offset_f64
+            assert(guess > 100000.0 * 30.0 && guess < 100000.0 * 90.0)
+            // Into the middle, and from there up over rows never seen before
+            rt.scrolls[sc].mac_y.offset_f64 = guess * 0.5
+            assert(test_draw_lines(mut rt, mut app_st, 100000u64, true) < 90u64)
+            let moved_page: u64 = 0u64
+            for step in 0..30u64 {
+                let mid: u64 = 0u64
+                while mid < 99999u64 && test_row_span(rt, mid).1 < 300.0 {
+                    let far = 300.0 - test_row_span(rt, mid).1
+                    mid = mid + (if far > 1000.0 { (far / 1000.0).to_u64() } else { 1u64 })
+                }
+                let before = test_row_span(rt, mid)
+                let offset = rt.scrolls[sc].mac_y.offset_f64 - 90.0
+                rt.scrolls[sc].mac_y.offset_f64 = offset
+                assert(test_draw_lines(mut rt, mut app_st, 100000u64, true) < 90u64)
+                let after = test_row_span(rt, mid)
+                assert((after.0 - before.0 - 90.0).abs() < 0.01 && (after.1 - before.1 - 90.0).abs() < 0.01)
+                // The rows the user clicks are where the list has them
+                let hit = test_row_on_screen(app_st.ctx, "lines::l_${mid}")
+                assert(hit is .Some(_))
+                if rt.scrolls[sc].mac_y.offset_f64 != offset { moved_page = moved_page + 1u64 }
+            }
+            // Guesses were wrong on the way, and the page made up for it
+            assert(moved_page > 3u64)
+            assert(rt.varied[0].sections[0].rows.measured_count < 400u64)
+            // All the way up the first row is at the top
+            rt.scrolls[sc].mac_y.offset_f64 = 0.0
+            let _ = test_draw_lines(mut rt, mut app_st, 100000u64, true)
+            assert(rt.varied[0].origin == 0.0 && test_row_span(rt, 0u64).0 == 8.0)
+            window_destroy(app_st.win)
+        }
+        host_tiled_scroll_set_enabled(had_tiles)
+    }
+}
+
+@tag("metal")
+test "the line at the top stays there when the window gets narrower, and when lines are added" {
+    provide { BkHost } {
+        let app_st = AppController.create(WindowConfig.headless("Narrow", 900.0, 700.0))
+        let rt = UiWindowRuntime.new("Narrow", "dev.bloodkit.narrow")
+        let _ = test_draw_lines(mut rt, mut app_st, 20000u64, true)
+        let fx = Effects.new<TestDeclMsg>()
+        fx.scroll_to_row("lines", 9000u64, .Top, false)
+        test_run_effects(mut rt, app_st.win, move fx)
+        let _ = test_draw_lines(mut rt, mut app_st, 20000u64, true)
+        assert(test_row_span(rt, 9000u64).0.abs() < 1.0)
+        let wide_max = rt.scrolls[rt.shown_rows[0].sc].mac_y.max_offset_f64
+        for w in [700.0f32, 420.0, 610.0, 900.0] {
+            BkHost.window_set_size(app_st.win.handle, w, 700.0)
+            let _ = test_draw_lines(mut rt, mut app_st, 20000u64, true)
+            assert(test_row_span(rt, 9000u64).0.abs() < 1.5)
+            // The scroll bar knows that rows not measured again get higher too
+            if w == 420.0 { assert(rt.scrolls[rt.shown_rows[0].sc].mac_y.max_offset_f64 > wide_max * 1.5) }
+        }
+        let _ = test_draw_lines(mut rt, mut app_st, 25000u64, true)
+        assert(test_row_span(rt, 9000u64).0.abs() < 1.5)
+        assert(rt.scrolls[rt.shown_rows[0].sc].mac_y.max_offset_f64 > 25000.0 * 30.0)
+        // Fewer lines than that: the end of the list
+        let _ = test_draw_lines(mut rt, mut app_st, 30u64, true)
+        let _ = test_draw_lines(mut rt, mut app_st, 30u64, true)
+        assert(test_row_span(rt, 29u64).1 <= 700.0 && test_row_span(rt, 29u64).1 > 0.0)
+        window_destroy(app_st.win)
+    }
+}
+
+test "scroll_to_row and scroll_to_id put a row where they are told, measured before or not" {
+    provide { BkHost } {
+        for wraps in [true, false] {
+            let app_st = AppController.create(WindowConfig.headless("Goals", 900.0, 700.0))
+            let rt = UiWindowRuntime.new("Goals", "dev.bloodkit.goals")
+            let _ = test_draw_lines(mut rt, mut app_st, 50000u64, wraps)
+            let view_h = rt.shown_rows[0].view_h
+            for step in 0..9u64 {
+                let fx = Effects.new<TestDeclMsg>()
+                if step == 0u64 { fx.scroll_to_row("lines", 30000u64, .Top, false) }
+                if step == 1u64 { fx.scroll_to_row("lines", 12345u64, .Center, false) }
+                if step == 2u64 { fx.scroll_to_row("lines", 20000u64, .Nearest, false) }
+                if step == 3u64 { fx.scroll_to_row("lines", 19000u64, .Nearest, false) }
+                if step == 4u64 { fx.scroll_to_row("lines", 19003u64, .Nearest, false) }
+                if step == 5u64 { fx.scroll_to_id("lines", "l_41234", .Center, false) }
+                if step == 6u64 { fx.scroll_to_id("lines", "l_missing", .Center, false) }
+                if step == 7u64 { fx.scroll_to_row("lines", 999999u64, .Top, false) }
+                if step == 8u64 { fx.scroll_to_row("lines", 0u64, .Nearest, false) }
+                let stay = if step == 4u64 { 19003u64 } else { 41234u64 }
+                let before = test_row_span(rt, stay).0
+                test_run_effects(mut rt, app_st.win, move fx)
+                let _ = test_draw_lines(mut rt, mut app_st, 50000u64, wraps)
+                assert(rt.goals.len() == 0u64)
+                let now = rt.scrolls[rt.shown_rows[0].sc].mac_y.offset_f64
+                if step == 0u64 { assert(test_row_span(rt, 30000u64).0.abs() <= 1.0) }
+                if step == 1u64 { let s = test_row_span(rt, 12345u64); assert(((s.0 + s.1) * 0.5 - view_h * 0.5).abs() <= 1.0) }
+                // From above it comes in at the bottom, with a little space below it as in AppKit, from below at the top
+                if step == 2u64 { let b = test_row_span(rt, 20000u64).1; assert(b <= view_h && b > view_h - 10.0) }
+                if step == 3u64 { assert(test_row_span(rt, 19000u64).0.abs() <= 1.0) }
+                // In sight already, and a row that isn't there
+                if step == 4u64 || step == 6u64 { assert((test_row_span(rt, stay).0 - before).abs() < 0.01) }
+                if step == 5u64 { let s = test_row_span(rt, 41234u64); assert(((s.0 + s.1) * 0.5 - view_h * 0.5).abs() <= 1.0) }
+                if step == 7u64 { let b = test_row_span(rt, 49999u64).1; assert(b <= view_h && b > view_h - 20.0) }
+                if step == 8u64 { assert(now == 0.0) }
+            }
+            window_destroy(app_st.win)
+        }
+    }
+}
+
+test "follow_row leaves a reader alone who has scrolled away, until the app scrolls again" {
+    provide { BkHost } {
+        let app_st = AppController.create(WindowConfig.headless("Follow", 900.0, 700.0))
+        let rt = UiWindowRuntime.new("Follow", "dev.bloodkit.follow")
+        let _ = test_draw_lines(mut rt, mut app_st, 5000u64, true)
+        let fx = Effects.new<TestDeclMsg>()
+        fx.scroll_to_row("lines", 1000u64, .Center, false)
+        test_run_effects(mut rt, app_st.win, move fx)
+        let _ = test_draw_lines(mut rt, mut app_st, 5000u64, true)
+        let sc = rt.shown_rows[0].sc
+        assert(!rt.scrolls[sc].away)
+        // The reader scrolls
+        rt.scrolls[sc].mac_y.offset_f64 = rt.scrolls[sc].mac_y.offset_f64 - 400.0
+        let _ = test_draw_lines(mut rt, mut app_st, 5000u64, true)
+        assert(rt.scrolls[sc].away)
+        let inp = UiFrameInputs.empty()
+        inp.scroll_metrics = rt_build_scroll_metrics(rt, app_st.win.handle, 700.0)
+        let app = App.new<TestDeclMsg>(move inp)
+        assert(app.scrolled_away("lines") && !app.scrolled_away("others"))
+        let offset = rt.scrolls[sc].mac_y.offset_f64
+        let follow = Effects.new<TestDeclMsg>()
+        follow.follow_row("lines", 1200u64, .Center)
+        test_run_effects(mut rt, app_st.win, move follow)
+        let _ = test_draw_lines(mut rt, mut app_st, 5000u64, true)
+        assert(rt.scrolls[sc].mac_y.offset_f64 == offset && rt.scrolls[sc].away && rt.goals.len() == 0u64)
+        // Asked to by the app
+        let back = Effects.new<TestDeclMsg>()
+        back.scroll_to_row("lines", 1200u64, .Center, false)
+        test_run_effects(mut rt, app_st.win, move back)
+        let _ = test_draw_lines(mut rt, mut app_st, 5000u64, true)
+        let s = test_row_span(rt, 1200u64)
+        assert(!rt.scrolls[sc].away && ((s.0 + s.1) * 0.5 - rt.shown_rows[0].view_h * 0.5).abs() <= 1.0)
+        window_destroy(app_st.win)
+    }
+}
+
+test "a list of equal rows remembers nothing about them" {
+    provide { BkHost } {
+        let app_st = AppController.create(WindowConfig.headless("Equal", 900.0, 700.0))
+        let rt = UiWindowRuntime.new("Equal", "dev.bloodkit.equal")
+        assert(test_draw_lines(mut rt, mut app_st, 100000u64, false) < 40u64)
+        assert(rt.varied.len() == 0u64)
+        assert(rt.shown_rows[0].places[0].ys.len() == 0u64)
+        window_destroy(app_st.win)
+    }
+}
+
+@tag("metal")
+test "an iPhone's rows have UIKit's sizes with a picture of 44 pt and with text of several lines" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("PhoneRows", 402.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 3.0, true, 0.0, host.win.prefs)
+        let long = "A line of a transcript that is much longer than the width of the row it is in, so that it has to go on below, and then once more after that"
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_IOS
+        let app = App.new<TestDeclMsg>(move inp)
+        app.page("p", "P") { p =>
+            p.virtual_list("rows", 5u64) { r =>
+                r.id("r_${r.index}")
+                if r.index == 0u64 { r.image_ex("", 44.0, 6.0, "mic"); r.title("Episode"); r.subtitle("12 min") }
+                if r.index == 1u64 { r.title("One line"); r.title_lines(0u32) }
+                if r.index == 2u64 { r.title(long); r.title_lines(0u32) }
+                if r.index == 3u64 { r.title(long); r.title_lines(2u32) }
+                if r.index == 4u64 { r.title(long); r.title_lines(3u32); r.image_ex("", 44.0, 6.0, "mic") }
+            }
+        }
+        let col = app.plan.destinations[0].root_page.collections[0].clone()
+        let hs: Vec<f32> = Vec.new()
+        for row in col.sections[0].rows { hs.push(ui_ios_own_row_height(mut host.ctx, row, 370.0, row.show_chevron)) }
+        assert(hs[0] == 74.0)
+        assert((hs[1] - 52.0).abs() < 0.7)
+        assert(hs[2] > hs[3] + 15.0 && (hs[3] - hs[1] - 22.0).abs() < 0.7)
+        assert(hs[4] >= 74.0)
+        window_destroy(host.win)
+    }
+}
+
+test "an iPhone list of rows that differ keeps the line the reader sees, and is scrolled to a row" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("PhoneLines", 402.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        let rt = UiWindowRuntime.new("PhoneLines", "dev.bloodkit.phonelines")
+        rt.platform = PLATFORM_IOS
+        let was_y: f32 = 0.0
+        let was_h: f32 = 0.0
+        for step in 0..25u64 {
+            if step == 1u64 {
+                let fx = Effects.new<TestDeclMsg>()
+                fx.scroll_to_row("lines", 25000u64, .Center, false)
+                test_run_effects(mut rt, host.win, move fx)
+            }
+            if step > 1u64 {
+                let sc = rt.shown_rows[0].sc
+                rt.scrolls[sc].ios_y.offset_y_f64 = rt.scrolls[sc].ios_y.offset_y_f64 - 9.0
+            }
+            let moving = true
+            let frames: u64 = 0u64
+            while moving && frames < 8u64 {
+                rt.needs_settle = false
+                let inp = UiFrameInputs.empty()
+                inp.platform = PLATFORM_IOS
+                inp.viewport_h = 874.0
+                rt_aim_inputs(rt, mut inp, host.win.handle, 874.0)
+                inp.scroll_metrics = rt_build_scroll_metrics(rt, host.win.handle, 874.0)
+                let app = App.new<TestDeclMsg>(move inp)
+                let built: u64 = 0u64
+                app.page("p", "P") { p =>
+                    p.virtual_list("lines", 50000u64) { r =>
+                        built = built + 1u64
+                        r.id("l_${r.index}")
+                        r.title(test_line_text(r.index))
+                        r.title_lines(0u32)
+                        r.on_tap(.Picked("l"))
+                    }
+                }
+                assert(built < 90u64)
+                ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 3.0, true, 0.0, host.win.prefs)
+                moving = ui_ios_draw_page_surface(mut rt, mut host, app.plan.destinations[0].root_page, false) || rt.needs_settle
+                frames = frames + 1u64
+            }
+            if step == 0u64 { continue }
+            let r = test_row_on_screen(host.ctx, "lines::l_25000") ?? Rect.new(0.0, -1000.0, 0.0, 0.0)
+            if step == 1u64 {
+                assert(r.y > 100.0 && (r.y + r.h * 0.5 - 437.0).abs() < 120.0)
+            } else {
+                assert((r.y - was_y - 9.0).abs() < 0.1 && (r.h - was_h).abs() < 0.1)
+            }
+            was_y = r.y
+            was_h = r.h
+        }
+        window_destroy(host.win)
+    }
+}
+
+/// Draws a list of 320 pt until it is at rest, in a split view or by itself, and returns how high its rows are.
+priv fn test_list_row_heights(mut rt: UiWindowRuntime, mut host: IOSHostState, names: [str], chevron: bool, split: bool) -> Vec<f32> needs { BkHost } {
+    let moving = true
+    let frames: u64 = 0u64
+    while moving && frames < 8u64 {
+        rt.needs_settle = false
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_IOS
+        let app = App.new<TestDeclMsg>(move inp)
+        app.page("p", "P") { p =>
+            p.virtual_list("beans", names.len()) { r =>
+                r.id("b_${r.index}")
+                r.icon("leaf", .Green)
+                r.title(names[r.index])
+                r.subtitle("Northside Roasters")
+                r.value("240 g")
+                r.on_tap(.Picked("b"))
+                r.chevron(chevron)
+            }
+        }
+        ctx_begin_frame(mut host.ctx, host.win.handle, 320.0, 874.0, 3.0, true, 0.0, host.win.prefs)
+        moving = ui_ios_draw_page_surface(mut rt, mut host, app.plan.destinations[0].root_page, split) || rt.needs_settle
+        frames = frames + 1u64
+    }
+    assert(!rt.hides_chevrons)
+    let hs: Vec<f32> = Vec.new()
+    for i in 0..names.len() { hs.push((test_row_on_screen(host.ctx, "beans::b_${i}") ?? Rect.new(0.0, 0.0, 0.0, 0.0)).h) }
+    hs
+}
+
+@tag("metal")
+test "an iPhone's rows in a split view are as high as rows without the chevron it hides" {
+    provide { BkHost, std.sys.Host } {
+        // Rows of different heights, and rows that are all equally high
+        for names in [["Guji Uraga", "Huila El Mirador", "Huehuetenango Bella Carmona"], ["Huila El Mirador", "Huila El Mirador", "Huila El Mirador"]] {
+            let host = IOSHostState.from_window(window_create(WindowConfig.headless("SplitRows", 320.0, 874.0)))
+            host.platform = PLATFORM_IOS
+            let bare_rt = UiWindowRuntime.new("SplitRows", "dev.bloodkit.splitrows")
+            bare_rt.platform = PLATFORM_IOS
+            let bare = test_list_row_heights(mut bare_rt, mut host, names, false, false)
+            let alone_rt = UiWindowRuntime.new("SplitRows", "dev.bloodkit.splitrows")
+            alone_rt.platform = PLATFORM_IOS
+            let alone = test_list_row_heights(mut alone_rt, mut host, names, true, false)
+            // The chevron takes room from this row's text
+            assert(bare[1] > 40.0 && alone[1] > bare[1] + 10.0)
+            // A window that changes between the two at the same width measures again
+            let rt = UiWindowRuntime.new("SplitRows", "dev.bloodkit.splitrows")
+            rt.platform = PLATFORM_IOS
+            for step in 0..4u64 {
+                let split = step % 2u64 == 0u64
+                let got = test_list_row_heights(mut rt, mut host, names, true, split)
+                let want = if split { bare.clone() } else { alone.clone() }
+                for i in 0..names.len() {
+                    if (got[i] - want[i]).abs() > 0.1 { std.sys.Stdio.eprintln("step ${step}, ${names[i]}: ${got[i]} pt high, not ${want[i]}") }
+                    assert((got[i] - want[i]).abs() <= 0.1)
+                }
+            }
+            window_destroy(host.win)
+        }
+    }
+}
+
+/// AppKit has been asked to animate but the clip view has not moved yet.
+priv fn test_start_row_jump(mut rt: UiWindowRuntime, host: AppController, list: str) -> u64 needs { BkHost } {
+    let sc = rt.shown_rows[0].sc
+    let page = rt.scrolls[sc].id.clone()
+    let height = rt.shown_rows[0].view_h + rt.scrolls[sc].mac_y.max_offset_f64
+    rt.scrolls[sc].mac_y.hosted = true
+    let fx = Effects.new<TestDeclMsg>()
+    fx.scroll_to_row(list, 200u64, .Center, true)
+    test_run_effects(mut rt, host.win, move fx)
+    rt_take_goals(mut rt, host.ctx, sc, page, height)
+    assert(rt_is_flying(rt, sc) && scroll_target_f64(rt.scrolls[sc].mac_y) > rt.shown_rows[0].view_h)
+    assert(rt.scrolls[sc].mac_y.offset_f64 == 0.0)
+    sc
+}
+
+test "a key choosing a visible row stops an animated Mac scroll before its first step" {
+    provide { BkHost } {
+        let host = AppController.create(WindowConfig.headless("Keys", 800.0, 600.0))
+        let rt = UiWindowRuntime.new("Keys", "dev.bloodkit.keys")
+        let _ = test_draw_lines(mut rt, mut host, 400u64, false)
+        let shown = rt.shown_rows[0].clone()
+        let sc = test_start_row_jump(mut rt, host, "lines")
+        let page = rt.scrolls[sc].id.clone()
+        let height = shown.view_h + rt.scrolls[sc].mac_y.max_offset_f64
+        assert(!rt_reveal_for_keys(mut rt, host.ctx, shown.block_id, 5u64))
+        rt_take_goals(mut rt, host.ctx, sc, page, height)
+        assert(!rt_is_flying(rt, sc) && rt.scrolls[sc].away)
+        assert(scroll_target_f64(rt.scrolls[sc].mac_y) == 0.0 && !rt.scrolls[sc].mac_y.pending_set_animated)
+        window_destroy(host.win)
+    }
+}
+
+test "a key choosing a visible tile stops an animated Mac grid scroll" {
+    provide { std.sys.Host, BkHost } {
+        let host = AppController.create(WindowConfig.headless("Keys", 900.0, 700.0))
+        let rt = UiWindowRuntime.new("Keys", "dev.bloodkit.keys")
+        let sel = SelectionSet.new()
+        let _ = test_grid_turn(mut rt, mut host, mut sel, [])
+        // AppKit reached the top since the last draw. Picking a visible tile here still allows follow.
+        let page_sc = rt.shown_rows[0].sc
+        rt.scrolls[page_sc].fly_until = 1.0e18
+        let _ = test_grid_turn(mut rt, mut host, mut sel, [test_key(125u32, 0u32)])
+        assert(sel.contains("a_0"))
+        assert(!rt.scrolls[page_sc].away && !rt_is_flying(rt, page_sc))
+        let sc = test_start_row_jump(mut rt, host, "albums")
+        let _ = test_grid_turn(mut rt, mut host, mut sel, [test_key(124u32, 0u32)])
+        assert(sel.contains("a_1"))
+        assert(!rt_is_flying(rt, sc) && rt.scrolls[sc].away)
+        assert(rt.scrolls[sc].mac_y.pending_offset == 0.0 && !rt.scrolls[sc].mac_y.pending_set_animated)
+        window_destroy(host.win)
+    }
+}
+
+test "an animated scroll that a busy Mac slows down is not taken for the user's" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Slow", "dev.bloodkit.slow")
+        let sc = rt_ensure_scroll(mut rt, "p::page0")
+        rt.scrolls[sc].mac_y.max_offset_f64 = 9000.0
+        rt.scrolls[sc].land = 1000.0
+        rt.scrolls[sc].fly_left = 1000.0
+        // Every look comes long after the time the animation was given
+        for i in 1..10u64 {
+            rt.scrolls[sc].fly_until = 0.001
+            rt.scrolls[sc].mac_y.offset_f64 = i.to_f64() * 100.0
+            rt_track_scroll(mut rt, 0u64, sc)
+            assert(rt_is_flying(rt, sc) && !rt.scrolls[sc].away)
+        }
+        rt.scrolls[sc].mac_y.offset_f64 = 1000.0
+        rt_track_scroll(mut rt, 0u64, sc)
+        assert(!rt_is_flying(rt, sc) && !rt.scrolls[sc].away)
+        // One that stops on the way was stopped by somebody
+        rt.scrolls[sc].land = 3000.0
+        rt.scrolls[sc].fly_left = 2000.0
+        rt.scrolls[sc].fly_until = 0.001
+        for i in 0..20u64 { rt_track_scroll(mut rt, 0u64, sc) }
+        assert(!rt_is_flying(rt, sc) && rt.scrolls[sc].away)
+    }
+}
+
+/// Lists that all have the id "lines", as apps write them: in two destinations, on a page pushed on the second, and in
+/// its detail. Row 4 of one list has the id that row 700, 500 or 300 has in the others.
+priv fn test_same_lists_app(rt: UiWindowRuntime, win: Window, active: str, pushed: bool) -> App<TestDeclMsg> needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    inp.platform = rt.platform
+    inp.pane = "window"
+    inp.viewport_h = win.height_pt
+    rt_aim_inputs(rt, mut inp, win.handle, win.height_pt)
+    inp.scroll_metrics = rt_build_scroll_metrics(rt, win.handle, win.height_pt)
+    let app = App.new<TestDeclMsg>(move inp)
+    app.destination("a", "A", "tray") { d =>
+        d.virtual_list("lines", 1000u64) { r => r.id("l_${r.index}"); r.title("A"); r.on_tap(.NewItem) }
+    }
+    app.destination("b", "B", "tray") { d =>
+        d.virtual_list("lines", 1000u64) { r => r.id("l_${if r.index >= 696u64 { r.index - 696u64 } else { r.index + 304u64 }}"); r.title("B"); r.on_tap(.NewItem) }
+        if pushed {
+            d.pushed_page("p", "P") { p => p.virtual_list("lines", 1000u64) { r => r.id("l_${if r.index >= 496u64 { r.index - 496u64 } else { r.index + 504u64 }}"); r.title("P"); r.on_tap(.NewItem) } }
+        }
+        d.detail("i", "I") { p => p.virtual_list("lines", 1000u64) { r => r.id("l_${if r.index >= 296u64 { r.index - 296u64 } else { r.index + 704u64 }}"); r.title("I"); r.on_tap(.NewItem) } }
+    }
+    app.plan.active_dest_id = active.clone()
+    app
+}
+
+/// Draws those lists until they are at rest. Returns how far each one that was drawn is scrolled, by its page.
+priv fn test_draw_same_lists(mut rt: UiWindowRuntime, mut host: IOSHostState, active: str, pushed: bool) -> Vec<(str, f64)> needs { BkHost } {
+    let moving = true
+    let frames: u64 = 0u64
+    while moving && frames < 8u64 {
+        rt.needs_settle = false
+        let app = test_same_lists_app(rt, host.win, active, pushed)
+        for pass in 0..3u64 {
+            if app.inputs.goal_id.len() == 0u64 || !rt_find_goal_row(mut rt, app.plan, false, app.inputs.goal_id) { break }
+            app = test_same_lists_app(rt, host.win, active, pushed)
+        }
+        if rt.platform == PLATFORM_MACOS {
+            moving = ui_render_mac(mut rt, mut host.win, mut host.ctx, app.plan, false)
+        } else {
+            // UIKit gives a test no pages to draw on, so they are drawn here, in the order the phone draws them
+            moving = ui_render_ios(mut rt, mut host, app.plan)
+            let dest = app.plan.destinations[1].clone()
+            ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 3.0, true, 0.0, host.win.prefs)
+            if ui_ios_draw_page_surface(mut rt, mut host, dest.root_page, false) { moving = true }
+            if !ios_is_compact_for_size_class(402.0, 874.0, host.horizontal_size_class) && ui_ios_draw_page_surface(mut rt, mut host, dest.detail_page, false) { moving = true }
+            for page in dest.pushed_pages { if ui_ios_draw_page_surface(mut rt, mut host, page, false) { moving = true } }
+        }
+        if rt.needs_settle { moving = true }
+        frames = frames + 1u64
+    }
+    let out: Vec<(str, f64)> = Vec.new()
+    for s in rt.shown_rows {
+        out.push((rt.scrolls[s.sc].id.clone(), if rt.platform == PLATFORM_MACOS { rt.scrolls[s.sc].mac_y.offset_f64 } else { rt.scrolls[s.sc].ios_y.offset_y_f64 }))
+    }
+    out
+}
+
+test "scrolling to a row means the list in front when others have the same id" {
+    provide { BkHost } {
+        for platform in [PLATFORM_MACOS, PLATFORM_IOS] {
+            // On a destination's own page, on one pushed on it, and in the detail beside it on an iPad
+            for step in 0..(if platform == PLATFORM_IOS { 6u64 } else { 4u64 }) {
+                let pushed = step / 2u64 == 1u64
+                let split = step / 2u64 == 2u64
+                let host = IOSHostState.from_window(window_create(WindowConfig.headless("Same", 402.0, 874.0)))
+                host.platform = platform
+                host.horizontal_size_class = if split { SIZE_CLASS_REGULAR } else { SIZE_CLASS_COMPACT }
+                let rt = UiWindowRuntime.new("Same", "dev.bloodkit.same")
+                rt.platform = platform
+                // Else the first frame asks UIKit for the size class
+                rt.layout_regions_inited = true
+                rt.last_width = 402.0
+                rt.last_height = 874.0
+                let _ = test_draw_same_lists(mut rt, mut host, "b", pushed)
+                // By its id, then by its number
+                let row = if pushed { 500u64 } else if split { 300u64 } else { 700u64 }
+                let fx = Effects.new<TestDeclMsg>()
+                if step % 2u64 == 0u64 { fx.scroll_to_id("lines", "l_4", .Top, false) } else { fx.scroll_to_row("lines", row, .Top, false) }
+                test_run_effects(mut rt, host.win, move fx)
+                let front = if pushed { "n0/" } else if split { "i/" } else { "p/" }
+                let seen = false
+                let drawn = test_draw_same_lists(mut rt, mut host, "b", pushed)
+                let row_h: f32 = 0.0
+                for s in rt.shown_rows { if s.list == "lines" { row_h = s.row_h } } // a phone's pages are among them too
+                assert(row_h > 20.0)
+                for l in drawn {
+                    let y = if l.0.starts_with(front) { row.to_f64() * row_h.to_f64() } else { 0.0 }
+                    if l.0.starts_with(front) { seen = true }
+                    assert((l.1 - y).abs() < 100.0)
+                }
+                assert(seen && rt.goals.len() == 0u64)
+                window_destroy(host.win)
+            }
+        }
+    }
+}
+
+test "scrolled_away is about the list in front when others have the same id" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Away", 402.0, 874.0)))
+        let rt = UiWindowRuntime.new("Away", "dev.bloodkit.away")
+        let _ = test_draw_same_lists(mut rt, mut host, "a", false)
+        rt.scrolls[rt.shown_rows[0].sc].mac_y.offset_f64 = 900.0
+        let _ = test_draw_same_lists(mut rt, mut host, "a", false)
+        assert(test_same_lists_app(rt, host.win, "a", false).scrolled_away("lines"))
+        // The reader leaves it there for lists where nobody has scrolled. `draw` hears of it without another event
+        for pushed in [false, true] {
+            let _ = test_draw_same_lists(mut rt, mut host, "b", pushed)
+            assert(!test_same_lists_app(rt, host.win, "b", pushed).scrolled_away("lines"))
+        }
+        rt.needs_settle = false
+        let _ = ui_render_mac(mut rt, mut host.win, mut host.ctx, test_same_lists_app(rt, host.win, "a", false).plan, false)
+        assert(rt.needs_settle && test_same_lists_app(rt, host.win, "a", false).scrolled_away("lines"))
+        window_destroy(host.win)
+    }
+}
+
+test "the heights of rows are forgotten with the page or the list they were in" {
+    provide { BkHost } {
+        let app_st = AppController.create(WindowConfig.headless("Forget", 900.0, 700.0))
+        let rt = UiWindowRuntime.new("Forget", "dev.bloodkit.forget")
+        for step in 0..12u64 {
+            // Another transcript every time, on the page itself and on one pushed on it, which is popped every third time
+            for frame in 0..3u64 {
+                let inp = UiFrameInputs.empty()
+                inp.platform = PLATFORM_MACOS
+                inp.pane = "window"
+                inp.viewport_h = 700.0
+                inp.scroll_metrics = rt_build_scroll_metrics(rt, app_st.win.handle, 700.0)
+                let app = App.new<TestDeclMsg>(move inp)
+                app.destination("p", "P", "tray") { d =>
+                    d.virtual_list("own_${step / 3u64}", 5000u64) { r => r.id("l_${r.index}"); r.title(test_line_text(r.index)); r.title_lines(0u32); r.on_tap(.NewItem) }
+                    if step % 3u64 != 2u64 {
+                        d.pushed_page("episode_${step}", "Episode") { p =>
+                            p.virtual_list("lines", 5000u64) { r => r.id("l_${r.index}"); r.title(test_line_text(r.index)); r.title_lines(0u32); r.on_tap(.NewItem) }
+                        }
+                    }
+                }
+                let _ = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, app.plan, false)
+                assert(rt.shown_rows.len() == 1u64 && rt_find_varied(rt, rt.shown_rows[0].block_id) >= 0i64)
+            }
+            // The page's own list, and that of the one pushed on it
+            assert(rt.varied.len() <= 2u64)
+        }
+        window_destroy(app_st.win)
+    }
+}
+
+/// Draws one frame of a page with a form, two lists of rows that differ in height and a grid.
+priv fn test_draw_two_lists(mut rt: UiWindowRuntime, mut app_st: AppController) needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    inp.viewport_h = app_st.win.height_pt
+    rt_aim_inputs(rt, mut inp, app_st.win.handle, app_st.win.height_pt)
+    inp.scroll_metrics = rt_build_scroll_metrics(rt, app_st.win.handle, app_st.win.height_pt)
+    let app = App.new<TestDeclMsg>(move inp)
+    app.page("p", "P") { p =>
+        p.form { f => f.section("Above") { s => s.text("A block above the lists") } }
+        p.virtual_list("first", 400u64) { r => r.id("a_${r.index}"); r.title(test_line_text(r.index)); r.title_lines(0u32) }
+        p.virtual_list("second", 300u64) { r => r.id("b_${r.index}"); r.title(test_line_text(r.index * 3u64)); r.title_lines(0u32) }
+        p.grid("tiles", 60u64, 150.0) { g => g.id("t_${g.index}"); g.title("T") }
+    }
+    let _ = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, app.plan, false)
+}
+
+test "an animated scroll lands on its row past another list whose rows are measured on the way" {
+    provide { BkHost } {
+        // Down to a row of the second list and to a tile of the grid, and from there up to a row of the first list
+        for list in ["second", "tiles", "first"] {
+            let app_st = AppController.create(WindowConfig.headless("Flight", 900.0, 700.0))
+            let rt = UiWindowRuntime.new("Flight", "dev.bloodkit.flight")
+            for _ in 0..3 { test_draw_two_lists(mut rt, mut app_st) }
+            let sc = rt.shown_rows[0].sc
+            let row = if list == "tiles" { 30u64 } else { 150u64 }
+            if list == "first" {
+                rt.scrolls[sc].mac_y.offset_f64 = rt.scrolls[sc].mac_y.max_offset_f64
+                for _ in 0..3 { test_draw_two_lists(mut rt, mut app_st) }
+            }
+            let from = rt.scrolls[sc].mac_y.offset_f64
+            let fx = Effects.new<TestDeclMsg>()
+            fx.scroll_to_row(list, row, .Top, true)
+            test_run_effects(mut rt, app_st.win, move fx)
+            test_draw_two_lists(mut rt, mut app_st)
+            let land = rt.scrolls[sc].land
+            // There is no scroll view here that would animate
+            for i in 1..41u64 {
+                rt.scrolls[sc].mac_y.offset_f64 = from + (land - from) * i.to_f64() / 40.0
+                if i < 40u64 { rt.scrolls[sc].fly_until = 1.0e18 }
+                test_draw_two_lists(mut rt, mut app_st)
+            }
+            for _ in 0..4 { test_draw_two_lists(mut rt, mut app_st) }
+            for shown in rt.shown_rows {
+                if shown.list != list { continue }
+                let at = ui_goal_row(shown, row) ?? (0u64, 0u64)
+                let y = shown.top + ui_shown_span(rt, shown, at.0, at.1).0 - rt.scrolls[sc].mac_y.offset_f64
+                assert(y.abs() < 1.0)
+            }
+            window_destroy(app_st.win)
+        }
+    }
+}
+
+priv fn fold_items(mut p: Page<TestDeclMsg>, list: str, grid: bool) {
+    if grid {
+        p.grid(list, 600u64, 150.0) { g => g.id("t_${g.index}"); g.title("Tile") }
+    } else {
+        p.virtual_list(list, 600u64) { r =>
+            r.id("r_${r.index}")
+            r.title(test_line_text(r.index))
+            r.title_lines(0u32)
+        }
+    }
+}
+
+priv fn fold_destination(mut rt: UiWindowRuntime, depth: u64, id: str, list: str, grid: bool) -> UiDestinationPlan {
+    let compact = depth > 0u64
+    let inp = UiFrameInputs.empty()
+    inp.platform = rt.platform
+    inp.pane = "window"
+    inp.is_compact = compact
+    let app = App.new<TestDeclMsg>(move inp)
+    app.destination("music", "Music", "music.note") { d =>
+        d.detail(id, "Artist") { p => fold_items(mut p, list, grid) }
+        for i in 0..depth { d.pushed_page(id, "Artist") { p => fold_items(mut p, list, grid) } }
+    }
+    ui_ios_forget_closed_pages(mut rt, app.plan, compact)
+    let dest = app.plan.destinations[0]
+    ui_forget_popped_pages(mut rt, dest)
+    dest.clone()
+}
+
+priv fn fold_page(mut rt: UiWindowRuntime, compact: bool, id: str, list: str, grid: bool) -> UiPagePlan {
+    let dest = fold_destination(mut rt, if compact { 1u64 } else { 0u64 }, id, list, grid)
+    if compact { dest.pushed_pages[0].clone() } else { dest.detail_page.clone() }
+}
+
+// Exercise a whole page at both widths, including rows built from the previous frame's measurements.
+priv fn fold_mixed_items(mut p: Page<TestDeclMsg>, layout: str, grid: bool) {
+    if layout == "form" {
+        p.form { f => f.section("Info") { s => s.text("Albums"); s.text("Music"); s.text("Songs") } }
+    }
+    if layout == "header" || layout == "first" || layout == "mixed" {
+        p.form { f =>
+            f.section_ex("Recently played albums and songs from this artist and other related live performances", "Choose an album to see the full track listing and credits for each performance.") { s => s.text("Albums") }
+            f.section("Updates") { s => s.text("Concerts") }
+        }
+    }
+    if layout == "list" || layout == "mixed" {
+        p.virtual_list("notes", 12u64) { r => r.id("note_${r.index}"); r.title(test_line_text(r.index)); r.title_lines(0u32) }
+    }
+    if layout == "grid" || layout == "tall" || layout == "mixed" {
+        p.grid("recent", if layout == "tall" { 24u64 } else { 12u64 }, 150.0) { g => g.id("a_${g.index}"); g.title("Recent") }
+    }
+    if layout == "sections" {
+        p.collection("albums", 600u64) { c =>
+            for k in 0..6u64 {
+                c.section("album_${k}", "Recently played albums and songs from this artist and other related live performances",
+                    "Choose an album to see the full track listing and credits for each performance.", 100u64) { r =>
+                    r.id("r_${k}_${r.index}")
+                    r.title(if r.index % 2u64 == 1u64 { "Short" } else { "A title that wraps only at the narrower width of the phone" })
+                }
+            }
+        }
+    } else if layout == "equal" || layout == "alternate" || layout == "partial-equal" {
+        p.virtual_list("albums", 600u64) { r =>
+            r.id("r_${r.index}")
+            if layout == "partial-equal" && r.index % 2u64 == 1u64 {
+                r.title("First line\nSecond line")
+            } else if layout == "alternate" && r.index % 2u64 == 1u64 {
+                r.title("Short")
+            } else { r.title("A title that wraps only at the narrower width of the phone") }
+        }
+    } else { fold_items(mut p, "albums", grid) }
+}
+
+priv fn fold_mixed_place(layout: str, grid: bool, request: bool, part: f64 = 0.0, start: u64 = 120u64, cards: Option<[f32; 3]> = .None) -> bool needs { std.sys.Stdio, BkHost } {
+    let host = IOSHostState.from_window(window_create(WindowConfig.headless("Fold", 670.0, 874.0)))
+    defer { window_destroy(host.win) }
+    host.platform = PLATFORM_IOS
+    let rt = UiWindowRuntime.new("Fold", "dev.bloodkit.fold")
+    rt.platform = host.platform
+    let ok = true
+    let narrow = layout == "partial" || layout == "partial-equal"
+    let row = if layout == "first" { 0u64 } else { start }
+    for step in 0..3u64 {
+        let compact = step == 1u64 && cards is .None
+        let w: f32 = if compact != narrow { 390.0 } else { 670.0 }
+        if step == 0u64 || (compact && request) {
+            if compact { row = 240u64 }
+            let fx = Effects.new<TestDeclMsg>()
+            fx.scroll_to_row("albums", row, .Top, false)
+            test_run_effects(mut rt, host.win, move fx)
+        }
+        let y: f64 = -10000.0
+        let built = false
+        let away = false
+        for frame in 0..6u64 {
+            let inp = UiFrameInputs.empty()
+            inp.platform = rt.platform
+            inp.pane = "window"
+            inp.is_compact = compact
+            inp.viewport_h = 874.0
+            rt_aim_inputs(rt, mut inp, host.win.handle, 874.0)
+            inp.scroll_metrics = rt_build_scroll_metrics(rt, host.win.handle, 874.0)
+            let app = App.new<TestDeclMsg>(move inp)
+            app.destination("music", "Music", "music.note") { d =>
+                d.detail("artist", "Artist") { p => fold_mixed_items(mut p, layout, grid) }
+                if compact { d.pushed_page("artist", "Artist") { p => fold_mixed_items(mut p, layout, grid) } }
+            }
+            ui_ios_forget_closed_pages(mut rt, app.plan, compact)
+            let dest = app.plan.destinations[0]
+            ui_forget_popped_pages(mut rt, dest)
+            let page = if compact { dest.pushed_pages[0].clone() } else { dest.detail_page.clone() }
+            ctx_begin_frame(mut host.ctx, host.win.handle, w, 874.0, 3.0, true, 0.0, host.win.prefs)
+            host.ctx.surface_insets.top = 100.0
+            if cards is .Some(widths) {
+                let lay = ios_surface_layout(host.ctx, host)
+                host.ctx.surface_insets.right = w - ios_card_x(lay) - lay.margin_trailing - widths[step]
+            }
+            let _ = ui_ios_draw_blocks(mut rt, mut host, page, 0.0, false)
+            let block = ui_list_block_id(page, ui_pane_key(page.pane, UI_KEY_LIST, "albums"))
+            for shown in rt.shown_rows {
+                if shown.block_id != block { continue }
+                let at = ui_goal_row(shown, row) ?? return false
+                let span = ui_shown_span(rt, shown, at.0, at.1)
+                let target = shown.top + span.0 + span.1 * part
+                if part > 0.0 && step == 0u64 && frame == 4u64 {
+                    rt.scrolls[shown.sc].ios_y.offset_y_f64 = target
+                    rt.scrolls[shown.sc].ios_y.offset_y = target.to_f32()
+                }
+                y = target - ui_scroll_offset(rt, shown.sc)
+                away = rt.scrolls[shown.sc].away
+                if grid {
+                    let g = page.grids[page.grids.len() - 1u64]
+                    built = g.first_visible <= row && row < g.first_visible + g.items.len()
+                } else {
+                    let sec = page.collections[page.collections.len() - 1u64].sections[at.0]
+                    built = sec.first_visible <= at.1 && at.1 < sec.first_visible + sec.rows.len()
+                }
+            }
+        }
+        if y.abs() >= 1.0 || !built || away != (part > 0.0) || rt.goals.len() != 0u64 {
+            std.sys.Stdio.eprintln("layout=${layout} grid=${grid} request=${request} part=${part} step=${step} row=${row} y=${y} built=${built} away=${away}")
+            ok = false
+        }
+    }
+    ok
+}
+
+test "a list or grid keeps its first row below another block through a fold" {
+    provide { std.sys.Host, BkHost } {
+        let passed = true
+        for layout in ["", "form", "grid", "header", "list", "mixed", "first", "tall"] {
+            for grid in [false, true] { if !fold_mixed_place(layout, grid, false) { passed = false } }
+        }
+        if !fold_mixed_place("equal", false, false) { passed = false }
+        if !fold_mixed_place("alternate", false, false) { passed = false }
+        if !fold_mixed_place("partial", false, false, 0.8) { passed = false }
+        if !fold_mixed_place("partial-equal", false, false, 0.8, 2u64) { passed = false }
+        if !fold_mixed_place("alternate", false, false, 0.8) { passed = false }
+        for part in [0.0f64, 0.8] {
+            for row in [120u64, 199u64] {
+                if !fold_mixed_place("sections", false, false, part, row) { passed = false }
+            }
+        }
+        assert(passed)
+    }
+}
+
+test "fractional width changes keep the top tile and the row below a grid" {
+    provide { std.sys.Host, BkHost } {
+        let passed = true
+        // Two 150 pt tiles and their 12 pt gap fit at 312, even if the width changed by only a quarter point.
+        for grid in [false, true] {
+            if !fold_mixed_place("tall", grid, false, 0.0, 120u64, .Some([312.125, 311.875, 312.125])) { passed = false }
+            // In a three-column grid, eight rows amplify two small changes into 2 1/3 points.
+            if !fold_mixed_place("tall", grid, false, 0.8, 120u64, .Some([527.875, 527.4375, 527.0])) { passed = false }
+        }
+        assert(passed)
+    }
+}
+
+test "a jump at the fold uses the new positions of all preceding blocks" {
+    provide { std.sys.Host, BkHost } {
+        let passed = true
+        for layout in ["", "form", "grid", "header", "list", "mixed", "first", "tall"] {
+            for grid in [false, true] { if !fold_mixed_place(layout, grid, true) { passed = false } }
+        }
+        assert(passed)
+    }
+}
+
+test "a split list or grid keeps its position through a fold and back" {
+    provide { BkHost } {
+        for grid in [false, true] {
+            let rt = UiWindowRuntime.new("Fold", "dev.bloodkit.fold")
+            rt.platform = PLATFORM_IOS
+            let y = 0.0
+            for compact in [false, true, false] {
+                let page = fold_page(mut rt, compact, "artist", "albums", grid)
+                let sc = rt_page_scroll(mut rt, page)
+                assert(rt.scrolls[sc].ios_y.offset_y_f64 == y)
+                y = y + 300.0
+                rt.scrolls[sc].ios_y.offset_y_f64 = y
+                rt.scrolls[sc].ios_y.offset_y = y.to_f32()
+            }
+        }
+    }
+}
+
+test "a grid keeps its leading tile and partial row as both its pane and column count change" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Grid", "dev.bloodkit.fold")
+        rt.platform = PLATFORM_IOS
+        let first = 104u64
+        for step in 0..5u64 {
+            let compact = step == 1u64 || step == 3u64
+            let page = fold_page(mut rt, compact, "artist", "covers", true)
+            let sc = rt_page_scroll(mut rt, page)
+            let grid = page.grids[0]
+            let w: f32 = if compact { 358.0 } else if step == 2u64 { 591.0 } else { 309.0 }
+            let m = ui_grid_layout(w, grid.min_tile_w, true)
+            ui_note_grid_place(mut rt, page, grid, w, 0.0)
+            let expected = UI_GRID_TOP + ((first / m.cols).to_f64() + 0.333) * m.row_stride.to_f64()
+            if step == 0u64 {
+                rt.scrolls[sc].ios_y.offset_y_f64 = expected
+                rt.scrolls[sc].land = expected
+            }
+            ui_scroll_to_kept(mut rt, sc, ui_grid_height(m, grid.total_count), 666.0)
+            assert((ui_scroll_offset(rt, sc) - expected).abs() < 0.5)
+            rt_track_scroll(mut rt, 0u64, sc)
+            assert(!rt.scrolls[sc].away)
+        }
+    }
+}
+
+test "a scroll requested at the fold takes precedence over the old grid position" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Fold", 402.0, 874.0)))
+        defer { window_destroy(host.win) }
+        let rt = UiWindowRuntime.new("Fold", "dev.bloodkit.fold")
+        rt.platform = PLATFORM_IOS
+        let detail = fold_page(mut rt, false, "artist", "covers", true)
+        let from = rt_page_scroll(mut rt, detail)
+        ui_note_grid_place(mut rt, detail, detail.grids[0], 591.0, 0.0)
+        rt.scrolls[from].ios_y.offset_y_f64 = 7000.0
+        let page = fold_page(mut rt, true, "artist", "covers", true)
+        let to = rt_page_scroll(mut rt, page)
+        let lay = ios_safe_layout(402.0, 874.0, EdgeInsets.new(100.0, 0.0, 0.0, 0.0), 0.0, PLATFORM_IOS)
+        let m = ui_grid_layout(ios_card_w(lay), page.grids[0].min_tile_w, true)
+        let fx = Effects.new<TestDeclMsg>()
+        fx.scroll_to_row("covers", 200u64, .Top, false)
+        test_run_effects(mut rt, host.win, move fx)
+        ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 3.0, true, 0.0, host.win.prefs)
+        let _ = ui_ios_draw_grid(mut rt, mut host.ctx, lay, 100.0, page, page.grids[0], .None)
+        let expected = UI_GRID_TOP + (200u64 / m.cols).to_f64() * m.row_stride.to_f64()
+        assert(rt.goals.len() == 0u64)
+        assert((ui_scroll_offset(rt, to) - expected).abs() < 1.0)
+        assert(!rt.scrolls[to].away)
+    }
+}
+
+test "folding a list leaves automatic following paused until the app scrolls again" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Following", "dev.bloodkit.fold")
+        rt.platform = PLATFORM_IOS
+        let page = fold_page(mut rt, false, "artist", "lyrics", false)
+        let start = rt_page_scroll(mut rt, page)
+        rt.scrolls[start].ios_y.offset_y_f64 = 300.0
+        rt_track_scroll(mut rt, 0u64, start)
+        assert(rt.scrolls[start].away)
+        for compact in [true, false] {
+            let next = fold_page(mut rt, compact, "artist", "lyrics", false)
+            let sc = rt_page_scroll(mut rt, next)
+            rt_track_scroll(mut rt, 0u64, sc)
+            assert(rt.scrolls[sc].away)
+        }
+    }
+}
+
+test "the same list takes its measured rows to its new pane" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Fold", "dev.bloodkit.fold")
+        rt.platform = PLATFORM_IPADOS
+        for step in 0..3u64 {
+            let page = fold_page(mut rt, step == 1u64, "artist", "albums", false)
+            let _ = rt_page_scroll(mut rt, page)
+            let col = page.collections[0]
+            let block = ui_list_block_id(page, col.id)
+            if step == 0u64 {
+                rt_start_varied(mut rt, block, col, [], 52.0)
+                let _ = varlist_set_height(mut rt.varied[0].sections[0].rows, 7u64, 98.0)
+            }
+            let vi = rt_find_varied(rt, block)
+            assert(vi >= 0i64)
+            assert(varlist_item_height(rt.varied[vi.to_u64()].sections[0].rows, 7u64) == 98.0)
+        }
+    }
+}
+
+test "a different page or list starts at the top after a fold" {
+    provide { BkHost } {
+        for change_page in [true, false] {
+            let rt = UiWindowRuntime.new("Fold", "dev.bloodkit.fold")
+            rt.platform = PLATFORM_IOS
+            let before = fold_page(mut rt, false, "artist", "albums", false)
+            let sc = rt_page_scroll(mut rt, before)
+            rt.scrolls[sc].ios_y.offset_y_f64 = 300.0
+            let after = fold_page(mut rt, true, if change_page { "second" } else { "artist" }, if change_page { "albums" } else { "tracks" }, false)
+            let target = rt_page_scroll(mut rt, after)
+            assert(rt.scrolls[target].ios_y.offset_y_f64 == 0.0)
+        }
+    }
+}
+
+test "a deeper push with the same page ID never takes the detail's place" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Nested", "dev.bloodkit.fold")
+        rt.platform = PLATFORM_IOS
+        let page = fold_page(mut rt, false, "artist", "albums", false)
+        let start = rt_page_scroll(mut rt, page)
+        rt.scrolls[start].ios_y.offset_y_f64 = 300.0
+        let dest = fold_destination(mut rt, 2u64, "artist", "albums", false)
+        let first = rt_page_scroll(mut rt, dest.pushed_pages[0])
+        let child = rt_page_scroll(mut rt, dest.pushed_pages[1])
+        assert(rt.scrolls[first].ios_y.offset_y_f64 == 300.0)
+        assert(rt.scrolls[child].ios_y.offset_y_f64 == 0.0)
+        rt.scrolls[first].ios_y.offset_y_f64 = 400.0
+        rt.scrolls[child].ios_y.offset_y_f64 = 700.0
+        let back = fold_page(mut rt, false, "artist", "albums", false)
+        let finish = rt_page_scroll(mut rt, back)
+        assert(rt.scrolls[finish].ios_y.offset_y_f64 == 400.0)
+    }
+}
+
+test "UIKit scrolls to the real top even at logical offset zero" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Top", 402.0, 800.0))
+        defer { window_destroy(win) }
+        let ctx = RenderContext.new(win.handle)
+        let app = App.new<TestDeclMsg>(move UiFrameInputs.empty())
+        app.page("p", "Plants") { p => p.virtual_list("list", 100u64) { r => r.title("Fern") } }
+        let col = app.plan.destinations[0].root_page.collections[0]
+        for platform in [PLATFORM_IOS, PLATFORM_IPADOS] {
+            let rt = UiWindowRuntime.new("Top", "dev.bloodkit.test.top")
+            rt.platform = platform
+            let sc = rt_ensure_scroll(mut rt, "p")
+            rt.scrolls[sc].ios_y.content_inset_top = 75.0
+            assert(ui_scroll_offset(rt, sc) == 0.0)
+            let shown = ui_shown_list(col, false, "list", sc, [], 60.0, 35.0, 0.0, 725.0, 0.0)
+            rt_set_goal(mut rt, "list", "", "", UI_GOAL_LIST | UI_GOAL_ANIMATED)
+            let goal = rt.goals[0].clone()
+            rt_go_to(mut rt, ctx, move shown, goal, "p", 6035.0)
+            assert(rt.scrolls[sc].fly_until > 0.0)
+        }
+    }
+}
+
+test "UIKit untiled lists build rows under the navigation bar" {
+    provide { BkHost } {
+        for platform in [PLATFORM_IOS, PLATFORM_IPADOS] {
+            let rt = UiWindowRuntime.new("Overscan", "dev.bloodkit.test.overscan")
+            rt.platform = platform
+            let sc = rt_ensure_scroll(mut rt, "p")
+            rt.scrolls[sc].untiled = true
+            rt.scrolls[sc].ios_y.content_inset_top = 75.0
+            rt.scrolls[sc].measured_row_h = 60.0
+            let metrics = rt_build_scroll_metrics(rt, 0u64, 800.0)
+            assert(metrics[sc].overscan_top == 170.0)
+        }
+    }
+}

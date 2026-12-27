@@ -1,0 +1,664 @@
+/// How an iPhone's rows look: pictures, text sizes, the tint and what VoiceOver reads. They look at what was drawn.
+namespace bloodkit
+
+priv enum LookMsg { Tap }
+
+/// A frame of an iPhone's page, one pixel a point, at this text size (1.0 is the default, 3.12 the largest).
+priv fn look_begin(mut ctx: RenderContext, win: Window, dt: f32) needs { BkHost } {
+    ctx_begin_frame(mut ctx, win.handle, 402.0, 6000.0, 1.0, true, 0.0, win.prefs)
+    ctx.is_ios_platform = true
+    ctx.dynamic_type_override = dt
+    ctx.dynamic_type_scale = dt
+}
+
+/// Glyphs and symbols drawn since `from` whose middle is in `r`.
+priv fn look_glyphs_in(ctx: RenderContext, from: u64, r: Rect) -> u64 {
+    let n = 0u64
+    for i in from..ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].len() {
+        let g = ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()][i].rect
+        let x = g.x + g.z * 0.5
+        let y = g.y + g.w * 0.5
+        if x > r.x && x < r.x + r.w && y > r.y && y < r.y + r.h { n = n + 1u64 }
+    }
+    n
+}
+
+@tag("metal")
+test "a picture in a phone's row has nothing on top of it, and its placeholder is faint" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Row Pictures", 402.0, 400.0))
+        let ctx = RenderContext.new(win.handle)
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_IOS
+        let app = App.new<LookMsg>(move inp)
+        app.page("p", "P") { p =>
+            p.virtual_list("l", 3u64) { r =>
+                match r.index {
+                    0u64 => r.image("", "leaf.fill"),
+                    1u64 => r.image_tinted("", "leaf.fill", .Green),
+                    _ => r.icon("leaf.fill", .Gray),
+                }
+                r.title("Fern")
+            }
+        }
+        look_begin(mut ctx, win, 1.0)
+        let sys = ios_system_colors(mut ctx)
+        let row_r = Rect.new(0.0, 0.0, 402.0, 60.0)
+        let box = Rect.new(0.0, 0.0, 60.0, 60.0)
+        let layer = LAYER_BASE_CHROME.to_u64()
+        let text_x: [f32; 4] = [0.0; 4]
+        for i in 0..4u64 {
+            let g0 = ctx.glyph_layers[layer].len()
+            let u0 = ctx.ui_layers[layer].len()
+            // The first one has its picture, the others wait for it or have none
+            let pic: (u32, f32, f32) = if i == 0u64 { (1u32, 36.0, 36.0) } else { (0u32, 0.0, 0.0) }
+            let row = app.plan.destinations[0].root_page.collections[0].sections[0].rows[if i == 0u64 { 0u64 } else { i - 1u64 }].clone()
+            ui_ios_row(mut ctx, row_r, row, pic, false, false, sys)
+            assert(look_glyphs_in(ctx, g0, box) == if i == 0u64 { 0u64 } else { 1u64 })
+            for g in g0..ctx.glyph_layers[layer].len() {
+                let x = ctx.glyph_layers[layer][g].rect.x
+                if x > 60.0 && (text_x[i] == 0.0 || x < text_x[i]) { text_x[i] = x }
+            }
+            if i == 0u64 { continue }
+            let fill = ctx.ui_layers[layer][u0].fill_color.w
+            // Faint, unless a colour was asked for
+            assert(if i == 1u64 { fill > 0.1 && fill < 0.3 } else { fill > 0.9 })
+        }
+        // Text starts 12 pt after a picture of 36 pt, there or not, and after an icon of 30
+        assert(text_x[0] > 66.5 && text_x[0] == text_x[1] && text_x[1] == text_x[2] && (text_x[2] - text_x[3] - 6.0).abs() < 0.6)
+        window_destroy(win)
+    }
+}
+
+/// The text sizes of the iPhone: small, default, extra-extra-extra-large, and three for accessibility.
+const LOOK_SCALES: [f32; 6] = [0.8235294, 1.0, 1.3529412, 1.6470588, 2.3529412, 3.1176471]
+
+/// One row of every kind that has text, on its own: the text it shows first, and its size at the default text size.
+priv fn look_controls(long: bool) -> Vec<(UiControlPlan, str, f32)> {
+    let out: Vec<(UiControlPlan, str, f32)> = Vec.new()
+    let kinds: [u32; 14] = [
+        UI_CTRL_TEXT, UI_CTRL_VALUE, UI_CTRL_PARAGRAPH, UI_CTRL_LOADING, UI_CTRL_PHOTO, UI_CTRL_LINK, UI_CTRL_SWITCH,
+        UI_CTRL_PICKER, UI_CTRL_DATE, UI_CTRL_TIME, UI_CTRL_COLOR, UI_CTRL_STEPPER, UI_CTRL_SLIDER, UI_CTRL_BUTTON,
+    ]
+    for k in kinds {
+        let label = if long { "Waterings of the plants in every week" } else { "Place" }
+        let c = ui_ctrl_base(k, "id", label)
+        if k == UI_CTRL_TEXT || k == UI_CTRL_PARAGRAPH { c.text = label.clone() }
+        if k == UI_CTRL_VALUE { c.text = if long { "Living Room by the window" } else { "Room" } }
+        if k == UI_CTRL_LINK && long { c.symbol = "clock"; c.text = "42 entries" }
+        if k == UI_CTRL_PICKER { c.options.push("One"); c.options.push("Two") }
+        if k == UI_CTRL_STEPPER { c.f64_val = 3.0; c.max_val = 9.0; c.step_val = 1.0 }
+        out.push((c, label, if k == UI_CTRL_LOADING { 16.0 } else { 17.0 }))
+    }
+    out
+}
+
+/// Draws a form of one row and returns where the row is. The scroll view's content is as high as the last number.
+priv fn look_row(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: Window, c: UiControlPlan, dt: f32) -> (Rect, f64) needs { BkHost } {
+    look_begin(mut ctx, win, dt)
+    let sec = UiFormSectionPlan { title: "", footer: "", controls: Vec.new() }
+    sec.controls.push(c.clone())
+    let secs: Vec<UiFormSectionPlan> = Vec.new()
+    secs.push(move sec)
+    let lay = ios_safe_layout(402.0, 6000.0, EdgeInsets { top: 0.0, left: 0.0, bottom: 0.0, right: 0.0 }, 0.0, PLATFORM_IOS)
+    let drawn_h: f64 = 0.0
+    let _ = ui_ios_draw_form(mut rt, mut ctx, win.handle, lay, 0.0, "look", secs.view_of(), .None, mut drawn_h)
+    let w = ios_card_w(lay)
+    let content = ctx.native_scroll_pending[0].content_h
+    (Rect.new(ios_card_x(lay), 35.0, w, ui_ios_ctrl_height(mut ctx, c, w, true)), content)
+}
+
+@tag("metal")
+test "the text of every form row on the phone follows the text size" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Text Sizes", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("TextSizes", "dev.bloodkit.test.textsizes")
+        let layer = LAYER_BASE_CHROME.to_u64()
+        for dt in LOOK_SCALES {
+            for entry in look_controls(false) {
+                let (c, text, pt) = entry
+                // The same text drawn at the size it should have: its letters are as big as the row's first ones
+                look_begin(mut ctx, win, dt)
+                let _ = ctx_add_text(mut ctx, LAYER_BASE_CHROME, text, 0.0, 0.0, pt * dt, 400u32, false, Color.black(1.0), VIBRANCY_NONE)
+                let want: Vec<Vec4> = Vec.new()
+                for i in 0..ctx.glyph_layers[layer].len() { want.push(ctx.glyph_layers[layer][i].rect) }
+                assert(want.len() == text.len())
+                let _ = look_row(mut rt, mut ctx, win, c, dt)
+                let first = if c.kind == UI_CTRL_LINK { 1u64 } else { 0u64 } // after the chevron
+                for i in 0..want.len() {
+                    let g = ctx.glyph_layers[layer][first + i].rect
+                    assert((g.w - want[i].w).abs() <= 1.0 && (g.z - want[i].z).abs() <= 1.0)
+                }
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "text on the phone is neither cut off nor under its control at any text size" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Large Text", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("LargeText", "dev.bloodkit.test.largetext")
+        let layer = LAYER_BASE_CHROME.to_u64()
+        for dt in LOOK_SCALES {
+            for long in 0..2 {
+                for entry in look_controls(long == 1) {
+                    let (c, text, _) = entry
+                    let (r, content) = look_row(mut rt, mut ctx, win, c, dt)
+                    let shown = 0u64
+                    for i in 0..ctx.glyph_layers[layer].len() {
+                        let g = ctx.glyph_layers[layer][i].rect
+                        assert(g.x >= r.x + 10.0 && g.x + g.z <= r.x + r.w - 10.0)
+                        assert(g.y >= r.y && g.y + g.w <= r.y + r.h)
+                        for n in 0..ctx.native_controls_pending.len() {
+                            let nr = ctx.native_controls_pending[n].rect
+                            let mx = g.x + g.z * 0.5
+                            let my = g.y + g.w * 0.5
+                            assert(!(mx > nr.x && mx < nr.x + nr.w && my > nr.y && my < nr.y + nr.h))
+                        }
+                        shown = shown + 1u64
+                    }
+                    // Every letter is there: spaces at the end of a line are the only ones that may be missing
+                    let letters = 0u64
+                    for b in std.bytes.of_str(text).view_of() { if b != 32u8 { letters = letters + 1u64 } }
+                    if c.kind == UI_CTRL_LINK { letters = letters + (if long == 1 { 11u64 } else { 1u64 }) } // its value, icon and chevron
+                    assert(shown >= letters)
+                    for n in 0..ctx.native_controls_pending.len() {
+                        let nr = ctx.native_controls_pending[n].rect
+                        assert(nr.x >= r.x && nr.x + nr.w <= r.x + r.w && nr.y >= r.y && nr.y + nr.h <= r.y + r.h)
+                    }
+                    assert(content >= (r.y + r.h).to_f64())
+                }
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "a line break in a phone's row makes the row higher" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Line Breaks", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("LineBreaks", "dev.bloodkit.test.linebreaks")
+        let layer = LAYER_BASE_CHROME.to_u64()
+        for dt in LOOK_SCALES {
+            for entry in look_controls(false) {
+                let (c, _, _) = entry
+                let one = look_row(mut rt, mut ctx, win, c, dt).0.h
+                if c.kind == UI_CTRL_TEXT || c.kind == UI_CTRL_PARAGRAPH { c.text = "A\nb\nc\nd" } else { c.label = "A\nb\nc\nd" }
+                let r = look_row(mut rt, mut ctx, win, c, dt).0
+                assert(r.h >= one + ios_body_line_height(dt))
+                for i in 0..ctx.glyph_layers[layer].len() {
+                    let g = ctx.glyph_layers[layer][i].rect
+                    assert(g.y >= r.y && g.y + g.w <= r.y + r.h)
+                }
+            }
+            // and one in a value, which goes under its label then
+            let v = ui_ctrl_base(UI_CTRL_VALUE, "", "Place")
+            v.text = "Room\nwindow"
+            assert(look_row(mut rt, mut ctx, win, v, dt).0.h == ios_body_line_height(dt) * 3.0 + 34.0)
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "a value without a label shows all of its text at every text size" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Only A Value", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("OnlyAValue", "dev.bloodkit.test.onlyavalue")
+        let layer = LAYER_BASE_CHROME.to_u64()
+        for dt in LOOK_SCALES {
+            let v = ui_ctrl_base(UI_CTRL_VALUE, "", "")
+            v.text = "Room"
+            assert(look_row(mut rt, mut ctx, win, v, dt).0.h == ios_body_line_height(dt) + 30.0)
+            v.text = "Living Room by the big window at the back"
+            let r = look_row(mut rt, mut ctx, win, v, dt).0
+            let lines = ctx_wrap_lines(mut ctx, v.text, r.w - 40.0, 17.0 * dt, 400u32, false)
+            assert((lines > 1u64 || dt <= 1.0) && r.h == ios_body_line_height(dt) * lines.to_f32() + 30.0)
+            // Every letter, and no ellipsis: the spaces aren't drawn
+            let letters = 0u64
+            for b in std.bytes.of_str(v.text).view_of() { if b != 32u8 { letters = letters + 1u64 } }
+            let _ = look_row(mut rt, mut ctx, win, v, dt)
+            let shown = 0u64
+            for i in 0..ctx.glyph_layers[layer].len() {
+                let g = ctx.glyph_layers[layer][i].rect
+                assert(g.y >= r.y && g.y + g.w <= r.y + r.h)
+                shown = shown + 1u64
+            }
+            assert(shown >= letters)
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "a picker's row on the phone has room for every line of its choice" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Choice", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Choice", "dev.bloodkit.test.choice")
+        for dt in LOOK_SCALES {
+            for value in ["Never", "Every two weeks", "On the first day of the month", "One\nor two"] {
+                for label in ["Repeat", "Repeat it for all the plants in the living room"] {
+                    let c = ui_ctrl_base(UI_CTRL_PICKER, "id", label)
+                    c.options.push(value.clone())
+                    let (r, _) = look_row(mut rt, mut ctx, win, c, dt)
+                    let b = ctx.native_controls_pending[0].rect
+                    // Beside the chevron, 10 pt wide, and 4 pt of space
+                    let lines = ctx_wrap_lines(mut ctx, value, b.w - 14.0, 17.0 * dt, 400u32, false)
+                    assert(lines >= 1u64 && lines.to_f32() * ios_body_line_height(dt) <= b.h)
+                    assert(b.y >= r.y && b.y + b.h <= r.y + r.h)
+                    // and no empty lines. A choice that doesn't fit beside its label is below it, 12 pt further in
+                    let lh = ios_body_line_height(dt)
+                    let label_w = ctx_measure_text(mut ctx, label, 17.0 * dt, 400u32, false).w
+                    let value_w = ctx_measure_text(mut ctx, value, 17.0 * dt, 400u32, false).w
+                    let below = dt >= 1.5 || value.contains("\n") || label_w + value_w + 28.0 > r.w - 40.0
+                    assert((b.x == r.x + 32.0) == below)
+                    let of_label = ctx_wrap_lines(mut ctx, label, r.w - 40.0, 17.0 * dt, 400u32, false)
+                    assert(r.h == if below { (of_label + lines).to_f32() * lh + 45.0 } else { fmax_f32(lh + 30.0, 52.0) })
+                }
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "form rows on the phone are as high as SwiftUI's at every text size" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Row Heights", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let at: [f32; 5] = [1.0, 1.3529412, 1.6470588, 2.3529412, 3.1176471]
+        // A line of text and 15 pt above and below it, where the control isn't higher
+        let line: [f32; 5] = [52.0, 59.0, 64.0, 78.0, 92.0]
+        for i in 0..5u64 {
+            look_begin(mut ctx, win, at[i])
+            for k in [UI_CTRL_TEXT, UI_CTRL_LOADING, UI_CTRL_SWITCH, UI_CTRL_PICKER, UI_CTRL_STEPPER, UI_CTRL_TEXT_FIELD, UI_CTRL_BUTTON, UI_CTRL_DESTRUCT_BTN] {
+                let c = ui_ctrl_base(k, "id", "On")
+                c.text = "On"
+                if k == UI_CTRL_PICKER && i > 1u64 { continue } // under its label
+                assert(ui_ios_ctrl_height(mut ctx, c, 370.0, false) == line[i])
+            }
+            assert(ui_ios_ctrl_height(mut ctx, ui_ctrl_base(UI_CTRL_COLOR, "id", "On"), 370.0, false) == if i == 0u64 { 58.0 } else { line[i] })
+            let link = ui_ctrl_base(UI_CTRL_LINK, "id", "On")
+            for sym in ["", "clock"] {
+                link.symbol = sym.clone()
+                link.text = ""
+                assert(ui_ios_ctrl_height(mut ctx, link, 370.0, false) == line[i])
+                link.text = "3"
+                assert(ui_ios_ctrl_height(mut ctx, link, 370.0, false) == if i < 2u64 { line[i] } else { (line[i] - 30.0) * 2.0 + 34.0 })
+            }
+            let photo = ui_ctrl_base(UI_CTRL_PHOTO, "id", "On")
+            assert(ui_ios_ctrl_height(mut ctx, photo, 370.0, false) == if line[i] > 78.0 { line[i] } else { 78.0 })
+            // A segmented control and pages of a fixed height don't grow
+            assert(ui_ios_ctrl_height(mut ctx, ui_ctrl_base(UI_CTRL_SEGMENTED, "id", ""), 370.0, false) == 61.0)
+            assert(ui_ios_ctrl_height(mut ctx, ui_ctrl_base(UI_CTRL_SLIDER, "id", ""), 370.0, false) >= 61.0)
+            if i == 0u64 {
+                assert((ui_ios_ctrl_height(mut ctx, ui_ctrl_base(UI_CTRL_DATE, "id", "On"), 370.0, false) - 64.3).abs() < 0.1)
+                assert((ui_ios_ctrl_height(mut ctx, ui_ctrl_base(UI_CTRL_TIME, "id", "On"), 370.0, false) - 66.0).abs() < 0.1)
+            }
+            // A filled button: its 50 pt, or its text
+            let b = ui_ctrl_base(UI_CTRL_PROMINENT_BTN, "id", "Go")
+            assert(ui_ios_ctrl_height(mut ctx, b, 370.0, true) == if line[i] > 50.0 { line[i] } else { 50.0 })
+            // A value goes under its label at the accessibility sizes, or where they don't fit side by side
+            let v = ui_ctrl_base(UI_CTRL_VALUE, "", "Place")
+            v.text = "Room"
+            let short = ui_ios_ctrl_height(mut ctx, v, 370.0, false)
+            assert(short == if i < 2u64 { line[i] } else { (line[i] - 30.0) * 2.0 + 34.0 })
+            v.text = "Living Room by the window"
+            v.label = "Favourite place"
+            let long = ui_ios_ctrl_height(mut ctx, v, 370.0, false)
+            assert(long >= (line[i] - 30.0) * 2.0 + 34.0)
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "an empty page on the phone shows all of its text at every size" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Empty", 402.0, 874.0))
+        let ctx = RenderContext.new(win.handle)
+        let es = UiEmptyStatePlan { enabled: true, symbol: "leaf", title: "No Plants In This Room", subtitle: "Add a plant to see it here, with its watering days.", button_label: "Add Plant", button_id: "add" }
+        let lay = ios_safe_layout(402.0, 874.0, EdgeInsets { top: 116.0, left: 0.0, bottom: 83.0, right: 0.0 }, 0.0, PLATFORM_IOS)
+        let layer = LAYER_BASE_CHROME.to_u64()
+        let before: f32 = 0.0
+        for dt in LOOK_SCALES {
+            look_begin(mut ctx, win, dt)
+            ui_ios_draw_empty_state(mut ctx, lay, es)
+            let tall: f32 = 0.0
+            for i in 1..ctx.glyph_layers[layer].len() {
+                let g = ctx.glyph_layers[layer][i].rect
+                assert(g.x >= 0.0 && g.x + g.z <= 402.0 && g.y >= 116.0 && g.y + g.w <= 874.0 - 83.0)
+                if g.w > tall { tall = g.w }
+            }
+            assert(tall > before)
+            before = tall
+            // Letters and the symbol
+            assert(ctx.glyph_layers[layer].len() >= 1u64 + 18u64 + 41u64 + 8u64)
+        }
+        window_destroy(win)
+    }
+}
+
+test "app.tint colours the phone's sliders and the icons of its link rows" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Tint", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Tint", "dev.bloodkit.test.tint")
+        let layer = LAYER_BASE_CHROME.to_u64()
+        let blue = win.prefs
+        // On an iPhone the accent is the tint, or the system's blue when there is none
+        look_begin(mut ctx, win, 1.0)
+        let sys = ios_system_colors(mut ctx)
+        blue.accent_r = sys.blue.r
+        blue.accent_g = sys.blue.g
+        blue.accent_b = sys.blue.b
+        let orange = Color.rgb(1.0, 0.5, 0.0)
+        for tinted in 0..2 {
+            let want = if tinted == 1 { orange } else { sys.blue }
+            win.prefs = blue
+            win.prefs.accent_r = want.r
+            win.prefs.accent_g = want.g
+            win.prefs.accent_b = want.b
+            let slider = ui_ctrl_base(UI_CTRL_SLIDER, "level", "Level")
+            let _ = look_row(mut rt, mut ctx, win, slider, 1.0)
+            assert(ctx.native_controls_pending[0].kind == NCTL_KIND_SLIDER)
+            assert(test_color_near(ctx.native_controls_pending[0].tint_color, want, 0.01))
+
+            let link = ui_ctrl_base(UI_CTRL_LINK, "history", "History")
+            link.symbol = "clock"
+            let _ = look_row(mut rt, mut ctx, win, link, 1.0)
+            let f = ctx.ui_layers[layer][1].fill_color // after the card
+            assert(test_color_near(Color.rgba(f.x, f.y, f.z, f.w), want, 0.01))
+
+            // An icon nobody gave a colour has the tint, one with a colour keeps it
+            for own in 0..2 {
+                look_begin(mut ctx, win, 1.0)
+                let inp = UiFrameInputs.empty()
+                inp.platform = PLATFORM_IOS
+                let app = App.new<LookMsg>(move inp)
+                app.page("p", "P") { p => p.virtual_list("l", 1u64) { r => r.icon("leaf.fill", if own == 1 { .Green } else { .Default }) } }
+                ui_ios_row(mut ctx, Rect.new(0.0, 0.0, 402.0, 60.0), app.plan.destinations[0].root_page.collections[0].sections[0].rows[0], (0u32, 0.0, 0.0), false, false, sys)
+                let b = ctx.ui_layers[layer][0].fill_color
+                assert(test_color_near(Color.rgba(b.x, b.y, b.z, b.w), if own == 1 { sys.green } else { want }, 0.01))
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+/// How many things on the page VoiceOver reads as exactly this.
+priv fn look_read(ctx: RenderContext, text: str) -> u64 {
+    let n = 0u64
+    for i in 0..ctx.hit_regions.len() { if ctx.hit_regions[i].label == text { n = n + 1u64 } }
+    n
+}
+
+@tag("metal")
+test "VoiceOver reads every row of a phone's form once" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Read Once", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("ReadOnce", "dev.bloodkit.test.readonce")
+        let kinds: [u32; 14] = [
+            UI_CTRL_BUTTON, UI_CTRL_DESTRUCT_BTN, UI_CTRL_PROMINENT_BTN, UI_CTRL_LINK, UI_CTRL_PHOTO, UI_CTRL_LOADING, UI_CTRL_SWITCH,
+            UI_CTRL_PICKER, UI_CTRL_COLOR, UI_CTRL_STEPPER, UI_CTRL_SLIDER, UI_CTRL_TEXT, UI_CTRL_PARAGRAPH, UI_CTRL_VALUE,
+        ]
+        for dt in LOOK_SCALES {
+            for drawn in 0..2 {
+                ctx.prefer_drawn_controls = drawn == 1
+                for k in kinds {
+                    let c = ui_ctrl_base(k, "id", "Place")
+                    if k == UI_CTRL_TEXT || k == UI_CTRL_PARAGRAPH { c.text = "Place" }
+                    if k == UI_CTRL_VALUE { c.text = "Room" }
+                    if k == UI_CTRL_PICKER { c.options.push("One"); c.options.push("Two") }
+                    if k == UI_CTRL_STEPPER { c.f64_val = 3.0; c.max_val = 9.0; c.step_val = 1.0 }
+                    let _ = look_row(mut rt, mut ctx, win, c, dt)
+                    // A drawn stepper's buttons are "Decrement Place" and "Increment Place"
+                    assert(look_read(ctx, "Place") == if k == UI_CTRL_STEPPER && drawn == 1 { 0u64 } else { 1u64 })
+                    if k == UI_CTRL_VALUE { assert(look_read(ctx, "Room") == 1u64) }
+                    if k == UI_CTRL_STEPPER { assert(look_read(ctx, "3") + look_read(ctx, "Place, 3") == 1u64) }
+                }
+            }
+            ctx.prefer_drawn_controls = false
+            // A UIDatePicker's parts don't say its name: the row does
+            let date = ui_ctrl_base(UI_CTRL_DATE, "id", "Place")
+            let _ = look_row(mut rt, mut ctx, win, date, dt)
+            let texts = 0u64
+            for i in 0..ctx.hit_regions.len() {
+                if ctx.hit_regions[i].label == "Place" && ctx.hit_regions[i].role == AX_ROLE_STATIC_TEXT { texts = texts + 1u64 }
+            }
+            assert(texts == 1u64)
+            // The button of an empty page
+            let es = UiEmptyStatePlan { enabled: true, symbol: "leaf", title: "No Plants", subtitle: "", button_label: "Place", button_id: "add" }
+            look_begin(mut ctx, win, dt)
+            ui_ios_draw_empty_state(mut ctx, ios_safe_layout(402.0, 874.0, EdgeInsets { top: 116.0, left: 0.0, bottom: 83.0, right: 0.0 }, 0.0, PLATFORM_IOS), es)
+            assert(look_read(ctx, "Place") == 1u64 && look_read(ctx, "No Plants") == 1u64)
+        }
+        window_destroy(win)
+    }
+}
+
+/// Draws `secs` as a page of an iPhone and gives VoiceOver its nodes, as the end of a frame does.
+priv fn look_spoken(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: Window, secs: [UiFormSectionPlan]) needs { BkHost } {
+    ctx_begin_frame(mut ctx, win.handle, 402.0, 874.0, 1.0, true, 0.0, win.prefs)
+    ctx.is_ios_platform = true
+    ctx.dynamic_type_scale = 1.0
+    let lay = ios_safe_layout(402.0, 874.0, EdgeInsets { top: 0.0, left: 0.0, bottom: 0.0, right: 0.0 }, 0.0, PLATFORM_IOS)
+    let drawn_h: f64 = 0.0
+    let _ = ui_ios_draw_form(mut rt, mut ctx, win.handle, lay, 0.0, "spoken", secs, .None, mut drawn_h)
+    ctx_resolve_native_text_layout(mut ctx)
+    ctx_resolve_native_control_layout(mut ctx)
+    ctx_sync_a11y(mut ctx)
+}
+
+test "VoiceOver finds every control of a phone's form at its row, also below the screen" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Spoken", 402.0, 874.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Spoken", "dev.bloodkit.test.spoken")
+        let sec = UiFormSectionPlan { title: "", footer: "", controls: Vec.new() }
+        // Each kind twice: on the screen, and far below it behind 30 switches
+        let kinds: [u32; 9] = [
+            UI_CTRL_SWITCH, UI_CTRL_COLOR, UI_CTRL_SLIDER, UI_CTRL_LOADING, UI_CTRL_PICKER,
+            UI_CTRL_SEGMENTED, UI_CTRL_TEXT_FIELD, UI_CTRL_TEXT_AREA, UI_CTRL_PROMINENT_BTN,
+        ]
+        for place in 0..2 {
+            for i in 0..kinds.len() {
+                let c = ui_ctrl_base(kinds[i], "c${place}_${i}", "Name ${place} ${i}")
+                c.placeholder = c.label.clone()
+                if c.kind == UI_CTRL_PICKER || c.kind == UI_CTRL_SEGMENTED { c.options.push("One"); c.options.push("Two") }
+                if c.kind == UI_CTRL_TEXT_AREA { c.height = 60.0 }
+                sec.controls.push(move c)
+            }
+            if place == 0 { for i in 0..30 { sec.controls.push(ui_ctrl_base(UI_CTRL_SWITCH, "s${i}", "Switch ${i}")) } }
+        }
+        let secs: Vec<UiFormSectionPlan> = Vec.new()
+        secs.push(move sec)
+        look_spoken(mut rt, mut ctx, win, secs.view_of())
+        let found = 0u64
+        for i in 0..ctx.ax_nodes.len() {
+            let n = ctx.ax_nodes[i]
+            if (n.flags & AX_FLAG_ROW) == 0u32 { assert((n.flags & AX_FLAG_NATIVE_HOSTED) == 0u32); continue }
+            // The row is as wide as the card. A field, a segmented control and a filled button are their own place
+            if n.role == AX_ROLE_SWITCH || n.role == AX_ROLE_SLIDER || n.role == AX_ROLE_STATIC_TEXT { assert(n.w > 360.0 && n.h >= 48.0) }
+            found = found + 1u64
+        }
+        assert(found == 48u64)
+        // A finger or the page's own hit test still finds only what is seen, at the control
+        for i in 0..ctx.hit_regions.len() {
+            let h = ctx.hit_regions[i]
+            if h.native_hosted && h.rect.y > 874.0 { assert(h.clip_rect.w == 0.0) }
+        }
+        // A control that is covered doesn't exist, as before
+        ctx.hit_layer_base = 100
+        ctx_add_hit(mut ctx, HitRegion.new("modal", Rect.new(0.0, 0.0, 402.0, 874.0), 0, AX_ROLE_GROUP, "Modal"))
+        ctx.hit_layer_base = 0
+        ctx_sync_a11y(mut ctx)
+        for i in 0..ctx.ax_nodes.len() { assert((ctx.ax_nodes[i].flags & AX_FLAG_NATIVE_HOSTED) == 0u32) }
+        window_destroy(win)
+    }
+}
+
+test "VoiceOver reads the label of a phone's text field and text area, not the placeholder" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Labels", 402.0, 874.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Labels", "dev.bloodkit.test.labels")
+        let sec = UiFormSectionPlan { title: "", footer: "", controls: Vec.new() }
+        let field = ui_ctrl_base(UI_CTRL_TEXT_FIELD, "field", "Name")
+        field.placeholder = "Monstera"
+        sec.controls.push(move field)
+        // The rows push the area off the screen, where VoiceOver knows it only by this name
+        for i in 0..30 { sec.controls.push(ui_ctrl_base(UI_CTRL_SWITCH, "s${i}", "Switch ${i}")) }
+        let area = ui_ctrl_base(UI_CTRL_TEXT_AREA, "area", "Notes")
+        area.height = 60.0
+        sec.controls.push(move area)
+        let secs: Vec<UiFormSectionPlan> = Vec.new()
+        secs.push(move sec)
+        look_spoken(mut rt, mut ctx, win, secs.view_of())
+        assert(look_read(ctx, "Name") == 1u64)
+        assert(look_read(ctx, "Monstera") == 0u64)
+        assert(look_read(ctx, "Notes") == 1u64)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "a short header of a phone's list gets a second line when it needs one" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Headers", 402.0, 874.0))
+        let ctx = RenderContext.new(win.handle)
+        look_begin(mut ctx, win, 1.0)
+        assert(ui_ios_header_height(mut ctx, 370.0, "ROOM 1") == 40.3)
+        // A line break, and capitals in a narrow column
+        for header in ["In\nthe hall", "WWWWWWWWWW WWWWWWWWW"] {
+            let one = ios_section_header_height(mut ctx, 1000.0, "ROOM 1")
+            let two = ios_section_header_height(mut ctx, 240.0, header)
+            assert(two > one)
+            assert(ui_ios_header_height(mut ctx, 240.0, header) >= two)
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "VoiceOver's headings are the titles of sections and nothing else" {
+    provide { BkHost, std.sys.Host } {
+        // The third is a Mac's inspector
+        for place in 0..3 { for w in [402.0f32, 200.0] {
+            let platform = if place == 0 { PLATFORM_IOS } else { PLATFORM_MACOS }
+            let host = IOSHostState.from_window(window_create(WindowConfig.headless("Headings", w, 1400.0)))
+            let inp = UiFrameInputs.empty()
+            inp.platform = platform
+            inp.viewport_h = 1400.0
+            let on = true
+            let app = App.new<TestDeclMsg>(move inp)
+            app.page("p", "Plants") { p =>
+                p.form { f =>
+                    f.section_ex("Form one", "Form footer") { s => s.text("Text"); s.value("Label", "Value"); s.switch("on", "Switch", mut on) }
+                    f.section("Form two, whose title is too long for one line") { s => s.paragraph("Paragraph") }
+                    f.section("") { s => s.loading("Loading") }
+                }
+                p.collection("c", 2u64) { c =>
+                    c.section("a", "List one, whose title is too long for one line", "List footer", 1u64) { r => r.id("a"); r.title("Row") }
+                    c.section("b", "List\ntwo", "", 1u64) { r => r.id("b"); r.title("Row") }
+                }
+            }
+            let rt = UiWindowRuntime.new("Headings", "dev.bloodkit.test.headings")
+            ctx_begin_frame(mut host.ctx, host.win.handle, w, 1400.0, 2.0, true, 0.0, host.win.prefs)
+            let page = app.plan.destinations[0].root_page.clone()
+            if platform == PLATFORM_IOS { host.ctx.is_ios_platform = true; let _ = ui_ios_draw_page_surface(mut rt, mut host, page, false) }
+            else { let _ = ui_mac_draw_page(mut rt, mut host.ctx, host.win.handle, Rect.new(0.0, 0.0, w, 1400.0), page, place == 2, false, 0.0) }
+            let got: Vec<str> = Vec.new()
+            for r in host.ctx.hit_regions.view_of() {
+                if r.role != AX_ROLE_HEADING { continue }
+                got.push(r.label.clone())
+                // A heading takes no clicks
+                if ctx_hit_test(host.ctx, Point.new(r.rect.x + 2.0, r.rect.y + 2.0)) is .Some(hit) { assert(hit.role != AX_ROLE_HEADING) }
+            }
+            let want = ["Form one", "Form two, whose title is too long for one line", "List one, whose title is too long for one line", "List\ntwo"]
+            if got.len() != want.len() { std.sys.Stdio.eprintln("place ${place}, ${w} wide: ${got.len()} headings") }
+            assert(got.len() == want.len())
+            for i in 0..want.len() { assert(got[i] == want[i] && look_read(host.ctx, want[i]) == 1u64) }
+            window_destroy(host.win)
+        } }
+    }
+}
+
+@tag("metal")
+test "the section headers that an app draws itself are headings too" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Drawn Headings", 402.0, 874.0))
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 402.0, 874.0, 2.0, true, 0.0, win.prefs)
+        let _ = mac_inspector_section_header(mut ctx, 0.0, 20.0, "Inspector")
+        ctx.is_ios_platform = true
+        let _ = ios_section_header(mut ctx, 16.0, 100.0, "Any")
+        let _ = ios_first_section_header_in(mut ctx, 16.0, 200.0, 361.0, "First")
+        let _ = ios_section_header_after_card_in(mut ctx, 16.0, 300.0, 361.0, "After a card")
+        let _ = ios_section_footer_in(mut ctx, 16.0, 400.0, 361.0, "Footer")
+        let want = ["Inspector", "Any", "First", "After a card", "Footer"]
+        assert(ctx.hit_regions.len() == want.len())
+        for i in 0..want.len() {
+            assert(ctx.hit_regions[i].label == want[i])
+            assert(ctx.hit_regions[i].role == if i < 4u64 { AX_ROLE_HEADING } else { AX_ROLE_STATIC_TEXT })
+        }
+        window_destroy(win)
+    }
+}
+
+/// The row with a break in its label, or in its value or choice, or in a value or choice that has no label.
+priv fn look_broken(row: UiControlPlan, part: u64, text: str) -> UiControlPlan {
+    let c = row.clone()
+    if part != 1 { c.label = if part == 0 { text.clone() } else { "" } }
+    if c.kind == UI_CTRL_PICKER && part > 0 { c.options[0] = text.clone() }
+    if part > 0 || c.kind == UI_CTRL_TEXT || c.kind == UI_CTRL_PARAGRAPH { c.text = text.clone() }
+    c
+}
+
+/// How high the row is, and where its letters, its control and what VoiceOver finds are.
+priv fn look_places(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: Window, c: UiControlPlan, dt: f32) -> Vec<f32> needs { BkHost } {
+    let out: Vec<f32> = Vec.new()
+    out.push(look_row(mut rt, mut ctx, win, c, dt).0.h)
+    for g in ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() { out.push(g.rect.x); out.push(g.rect.y) }
+    for h in ctx.hit_regions.view_of() { out.push(h.rect.x); out.push(h.rect.y); out.push(h.rect.w); out.push(h.rect.h) }
+    for n in ctx.native_controls_pending.view_of() { out.push(n.rect.y); out.push(n.rect.h) }
+    out
+}
+
+@tag("metal")
+test "a phone breaks a line at a carriage return as at a line feed" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Breaks", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Breaks", "dev.bloodkit.test.breaks")
+        let bad = 0u64
+        for dt in LOOK_SCALES { for br in ["\r\n", "\r"] {
+            for entry in look_controls(false) { for part in 0u64..3u64 {
+                let kind = entry.0.kind
+                if part > 0 && kind != UI_CTRL_VALUE && kind != UI_CTRL_LINK && kind != UI_CTRL_PICKER { continue }
+                let want = look_places(mut rt, mut ctx, win, look_broken(entry.0, part, "Ab\ncd"), dt)
+                let got = look_places(mut rt, mut ctx, win, look_broken(entry.0, part, "Ab${br}cd"), dt)
+                let same = got.len() == want.len()
+                if same { for i in 0..got.len() { if (got[i] - want[i]).abs() > 0.01 { same = false } } }
+                if !same { bad = bad + 1u64; std.sys.Stdio.eprintln("kind ${kind}, part ${part}, at ${dt}: ${got[0]} high, not ${want[0]}") }
+            } }
+            // A list's headers, titles and subtitles
+            look_begin(mut ctx, win, dt)
+            let header = ui_ios_header_height(mut ctx, 370.0, "Ab${br}cd") == ui_ios_header_height(mut ctx, 370.0, "Ab\ncd")
+            let title = ios_list_row_height(mut ctx, "Ab${br}cd", "", "", 370.0) == ios_list_row_height(mut ctx, "Ab\ncd", "", "", 370.0)
+            let subtitle = ios_list_row_height(mut ctx, "Ab", "Ab${br}cd", "", 370.0) == ios_list_row_height(mut ctx, "Ab", "Ab\ncd", "", 370.0)
+            if !header || !title || !subtitle { bad = bad + 1u64; std.sys.Stdio.eprintln("list at ${dt}: header ${header}, title ${title}, subtitle ${subtitle}") }
+        } }
+        assert(bad == 0u64)
+        window_destroy(win)
+    }
+}

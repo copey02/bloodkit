@@ -1,0 +1,791 @@
+/// Who has the keyboard in a Mac window, and what the arrow keys do in a list.
+///
+/// AppKit has one first responder: the sidebar, a field, or the page. The page is one view with any number of lists in it, so
+/// `UiWindowRuntime.key_list` names the list that gets the keys while the page has them. A sheet is a window of its own, with
+/// a keyboard of its own. The rules are `NSTableView`'s:
+/// Up and Down go on from the row picked last, Shift adds rows or takes them back, Option goes to the first or last row,
+/// letters go to the next row that begins with them, and Page Up, Page Down, Home and End only scroll.
+namespace bloodkit
+
+/// The row the arrow keys go on from in a list (`lead`), counted over all sections. The index is a guess that saves a search:
+/// it is -1, or wrong, once the rows have changed. `anchor_id` is the selection's anchor at the time: another one since
+/// means that the app has picked a row itself.
+@derive(Eq)
+pub struct UiKeyPlace {
+    pub list: str
+    pub lead: i64
+    pub lead_id: str
+    pub anchor_id: str
+}
+
+pub fn UiKeyPlace.none(list: str) -> UiKeyPlace {
+    UiKeyPlace { list: list.clone(), lead: -1i64, lead_id: "", anchor_id: "" }
+}
+
+/// More rows than any list has: Option+Up and Option+Down.
+pub const UI_KEY_TO_END: i64 = 1000000000000i64
+
+/// A row the keys had built, because it is not on screen or its message is wanted.
+pub struct UiKeyRow {
+    pub index: i64
+    pub id: str
+    pub can_select: bool
+    /// It begins with what was typed
+    pub matches: bool
+}
+
+/// What an arrow key does in one list, worked out while the list's rows are declared.
+pub struct UiKeyWork {
+    /// The row it goes on from, and the row it goes to (-1: none yet)
+    pub from: i64
+    pub from_id: str
+    pub to: i64
+    pub to_id: str
+    pub can_select: bool
+    /// Shift: how many rows are still to go, whether it is passing over rows that are selected already, the rows to add and to
+    /// take back, and the ends of the sections above. With Option it is `range`: everything from here to the end.
+    pub left: i64
+    pub passing: bool
+    pub near: u64
+    pub added: Vec<str>
+    pub dropped: Vec<str>
+    pub above: Vec<UiKeyRow>
+    pub range: bool
+    /// The row that was built last, because the keys asked for it
+    pub built: Option<UiKeyRow>
+    pub scan_id: str
+    pub scan: i64
+    /// The row it goes on from is in no section: not to be searched for again
+    pub gone: bool
+    /// Typing: the sections searched for that row, the next row to look at below it and above it, and the first match above it
+    pub searched: u64
+    pub below: i64
+    pub top: i64
+    pub top_match: Option<UiKeyRow>
+    /// The row being built is for the search from the top, and the row gone to was found there
+    pub for_top: bool
+    /// Several selected rows, to find the first of them
+    pub picked: Set<str>
+}
+
+pub fn UiKeyWork.none() -> UiKeyWork {
+    UiKeyWork {
+        from: -1i64, from_id: "", to: -1i64, to_id: "", can_select: false,
+        left: 0i64, passing: false, near: 0u64, added: Vec.new(), dropped: Vec.new(), above: Vec.new(), range: false,
+        built: .None, scan_id: "", scan: -1i64, gone: false,
+        searched: 0u64, below: 0i64, top: 0i64, top_match: .None, for_top: false, picked: Set.new(),
+    }
+}
+
+/// Whether this frame has an arrow key for this list.
+pub fn ui_collection_has_key<Msg>(c: Collection<Msg>) -> bool {
+    c.inputs.key_move != 0i64 && !c.inputs.consumed && c.inputs.platform == PLATFORM_MACOS && c.inputs.key_list == c.plan.id
+}
+
+/// Whether something was typed in this frame to find a row of this list.
+pub fn ui_collection_has_find<Msg>(c: Collection<Msg>) -> bool {
+    c.inputs.key_find.len() > 0u64 && !c.inputs.consumed && c.inputs.platform == PLATFORM_MACOS && c.inputs.key_list == c.plan.id
+}
+
+/// Whether this frame's `Cmd+A` is for this list: of several on a page, the one that has the keyboard.
+pub fn ui_collection_selects_all<Msg>(c: Collection<Msg>) -> bool {
+    c.inputs.platform == PLATFORM_MACOS && c.inputs.select_all_pressed && (c.inputs.key_list.len() == 0u64 || c.inputs.key_list == c.plan.id)
+}
+
+/// Whether this frame needs the id of every row, on screen or not: `Cmd+A`, a `Shift`-click, and Shift+Option with an arrow.
+pub fn ui_collection_needs_ids<Msg>(c: Collection<Msg>) -> bool {
+    if c.inputs.consumed || c.inputs.platform != PLATFORM_MACOS { return false }
+    ui_collection_selects_all(c) ||
+        ((c.inputs.click_mods & MOD_SHIFT) != 0u32 && c.inputs.clicked_id.starts_with("${c.plan.id}::")) ||
+        (ui_collection_has_key(c) && c.inputs.key_extend && (c.inputs.key_move == UI_KEY_TO_END || c.inputs.key_move == -UI_KEY_TO_END))
+}
+
+pub fn ui_collection_rows_before<Msg>(c: Collection<Msg>) -> i64 {
+    let n: u64 = 0u64
+    for i in 0..c.plan.sections.len() { n = n + c.plan.sections[i].total_count }
+    n.to_i64()
+}
+
+priv fn ui_key_picked<Msg>(c: Collection<Msg>, id: str) -> bool {
+    for i in 0..c.bound_sel_ids.len() { if c.bound_sel_ids[i] == id { return true } }
+    false
+}
+
+/// The same for rows that are asked for one after the other: they are neighbours in a selection too, mostly.
+priv fn ui_key_picked_near<Msg>(mut c: Collection<Msg>, id: str) -> bool {
+    let n = c.bound_sel_ids.len()
+    let lo = if c.key.near > 0u64 { c.key.near - 1u64 } else { 0u64 }
+    let hi = if c.key.near + 2u64 < n { c.key.near + 2u64 } else { n }
+    for i in lo..hi { if c.bound_sel_ids[i] == id { c.key.near = i; return true } }
+    for i in 0..n { if c.bound_sel_ids[i] == id { c.key.near = i; return true } }
+    false
+}
+
+/// The row at `i` of a section: one of those on screen, or the one just built for the keys.
+priv fn ui_key_known<Msg>(c: Collection<Msg>, sec: UiSectionListPlan, base: i64, i: i64) -> Option<UiKeyRow> {
+    let r = i - sec.first_visible.to_i64()
+    if r >= 0i64 && r < sec.rows.len().to_i64() {
+        let u = r.to_u64()
+        return .Some(UiKeyRow { index: base + i, id: sec.rows[u].id.clone(), can_select: sec.rows[u].can_select, matches: ui_key_matches(c, sec.rows[u]) })
+    }
+    let .Some(b) = c.key.built.clone() else { return .None }
+    if b.index == base + i { .Some(move b) } else { .None }
+}
+
+pub enum UiKeyFound {
+    At(i64)
+    Build(i64)
+    Missing
+}
+
+/// Finds a row by its id. The guess is right unless the rows changed; then those on screen are looked at, and then all.
+priv fn ui_key_find<Msg>(mut c: Collection<Msg>, sec: UiSectionListPlan, base: i64, id: str, guess: i64) -> UiKeyFound {
+    let n = sec.total_count.to_i64()
+    if c.key.scan_id != id {
+        if guess >= 0i64 && guess < n {
+            let .Some(r) = ui_key_known(c, sec, base, guess) else { return .Build(guess) }
+            if r.id == id { return .At(guess) }
+        }
+        for i in 0..sec.rows.len() { if sec.rows[i].id == id { return .At(sec.first_visible.to_i64() + i.to_i64()) } }
+        c.key.scan_id = id.clone()
+        c.key.scan = 0i64
+        return if n > 0i64 { .Build(0i64) } else { .Missing }
+    }
+    // Every row asked for in a search is the last one built
+    if c.key.built is .Some(b) && b.index == base + c.key.scan && b.id == id {
+        let at = c.key.scan
+        c.key.scan_id = ""
+        return .At(at)
+    }
+    c.key.scan = c.key.scan + 1i64
+    if c.key.scan < n { return .Build(c.key.scan) }
+    c.key.scan_id = ""
+    .Missing
+}
+
+/// Goes to a row, once it is known.
+priv fn ui_key_go<Msg>(mut c: Collection<Msg>, sec: UiSectionListPlan, base: i64, i: i64) -> i64 {
+    // A list that gives a message when a row is tapped has the row built once more, for that message
+    if !c.bound_sel_active && !(c.key.built is .Some(b) && b.index == base + i) { return i }
+    let .Some(r) = ui_key_known(c, sec, base, i) else { return i }
+    c.key.to = base + i
+    c.key.to_id = r.id
+    c.key.can_select = r.can_select
+    -1i64
+}
+
+/// The row picked last. If the app has picked one since, that one, and none once nothing is selected.
+priv fn ui_key_lead<Msg>(c: Collection<Msg>, sec: UiSectionListPlan) -> str {
+    let place = c.inputs.key_place.clone()
+    let lead_id = if c.bound_sel_active && c.bound_anchor != place.anchor_id { c.bound_anchor.clone() } else { place.lead_id.clone() }
+    if c.bound_sel_active && c.bound_sel_ids.len() == 0u64 { lead_id = "" }
+    if !c.bound_sel_active {
+        let seen = false
+        let first = ""
+        for i in 0..sec.rows.len() {
+            if sec.rows[i].selected {
+                if first.len() == 0u64 { first = sec.rows[i].id.clone() }
+                if sec.rows[i].id == lead_id { seen = true }
+            }
+        }
+        if !seen && first.len() > 0u64 { lead_id = first }
+    }
+    lead_id
+}
+
+/// The next row an arrow key or typing needs built from the section being declared, or -1 when that section is done.
+/// Called again after each row, so all it has learned is in `c.key`.
+priv fn ui_key_next<Msg>(mut c: Collection<Msg>, sec: UiSectionListPlan) -> i64 {
+    if sec.total_count == 0u64 { return -1i64 }
+    if ui_collection_has_find(c) { return ui_key_type(mut c, sec) }
+    if !ui_collection_has_key(c) { return -1i64 }
+    let base = ui_collection_rows_before(c)
+    let n = sec.total_count.to_i64()
+    let down = c.inputs.key_move > 0i64
+    let place = c.inputs.key_place.clone()
+    let extend = c.inputs.key_extend && c.bound_sel_active
+    let lead_id = ui_key_lead(c, sec)
+    let to_end = c.inputs.key_move == UI_KEY_TO_END || c.inputs.key_move == -UI_KEY_TO_END
+    c.key.from_id = lead_id.clone()
+    if to_end { c.key.range = extend }
+    if c.key.range && lead_id.len() == 0u64 { return -1i64 }
+    if to_end || lead_id.len() == 0u64 {
+        // Nothing picked yet: Down starts at the first row and Up at the last
+        if down != to_end { return if base == 0i64 && c.key.to < 0i64 { ui_key_go(mut c, sec, base, 0i64) } else { -1i64 } }
+        return if c.key.to == base + n - 1i64 { -1i64 } else { ui_key_go(mut c, sec, base, n - 1i64) }
+    }
+
+    if c.key.from < 0i64 {
+        if c.key.gone { return if c.key.to >= 0i64 { -1i64 } else { ui_key_go(mut c, sec, base, if down { 0i64 } else { n - 1i64 }) } }
+        let guess = if lead_id == place.lead_id { place.lead } else { -1i64 }
+        if guess >= base + n && sec.id.len() > 0u64 {
+            // It is in a section further down. Going up from the first row of a section leads to the last of the one before.
+            if extend { return if down { -1i64 } else { ui_key_above(mut c, sec, base, guess + c.inputs.key_move) } }
+            let want = if guess + c.inputs.key_move > 0i64 { guess + c.inputs.key_move } else { 0i64 }
+            if !down && want >= base && want < base + n && c.key.to != want { return ui_key_go(mut c, sec, base, want - base) }
+            return -1i64
+        }
+        match ui_key_find(mut c, sec, base, lead_id, guess - base) {
+            .Build(i) => return i,
+            .Missing => {
+                // Gone from the app's data: as if nothing were picked
+                if sec.id.len() > 0u64 { return -1i64 }
+                c.key.gone = true
+                return ui_key_next(mut c, sec)
+            }
+            .At(i) => {
+                c.key.from = base + i
+                if c.key.from != guess { c.key.to = -1i64 }
+                if extend {
+                    c.key.to = c.key.from
+                    c.key.to_id = lead_id.clone()
+                    c.key.left = if down { c.inputs.key_move } else { -c.inputs.key_move }
+                }
+            }
+        }
+    }
+
+    if extend { return ui_key_extend(mut c, sec, base, if down { 1i64 } else { -1i64 }) }
+
+    let from = c.key.from - base
+    let want = from + c.inputs.key_move
+    if want >= n {
+        // Past this section's end: its last row, unless another section follows
+        return if c.key.to == base + n - 1i64 { -1i64 } else { ui_key_go(mut c, sec, base, n - 1i64) }
+    }
+    if want < 0i64 {
+        // The row above, in the section before, is found already
+        return if from < 0i64 || c.key.to >= 0i64 { -1i64 } else { ui_key_go(mut c, sec, base, 0i64) }
+    }
+    if from < 0i64 { return if c.key.to == base + want { -1i64 } else { ui_key_go(mut c, sec, base, want) } }
+    if c.key.to >= 0i64 { return -1i64 }
+    ui_key_go(mut c, sec, base, want)
+}
+
+/// Shift with Up, when the row it goes on from is in a section further down: notes the end of this one, from `lowest` on.
+priv fn ui_key_above<Msg>(mut c: Collection<Msg>, sec: UiSectionListPlan, base: i64, lowest: i64) -> i64 {
+    let i = base + sec.total_count.to_i64() - 1i64
+    for k in 0..c.key.above.len() { if c.key.above[k].index == i { i = i - 1i64 } }
+    while i >= base && i >= lowest {
+        let .Some(r) = ui_key_known(c, sec, base, i - base) else { return i - base }
+        c.key.above.push(move r)
+        i = i - 1i64
+    }
+    -1i64
+}
+
+/// Shift with an arrow. If the next row is selected the one it is at is taken back, and otherwise the next one is added,
+/// together with the selected rows that follow it: they are one run then, and the keys go on from its end.
+priv fn ui_key_extend<Msg>(mut c: Collection<Msg>, sec: UiSectionListPlan, base: i64, step: i64) -> i64 {
+    while c.key.left > 0i64 || c.key.passing {
+        let t = c.key.to + step - base
+        if t >= sec.total_count.to_i64() { return -1i64 }
+        let id = ""
+        if t >= 0i64 {
+            let .Some(r) = ui_key_known(c, sec, base, t) else { return t }
+            id = r.id
+        } else {
+            for k in 0..c.key.above.len() { if c.key.above[k].index == base + t { id = c.key.above[k].id.clone() } }
+            if id.len() == 0u64 { return -1i64 }
+        }
+        let is_picked = ui_key_picked_near(mut c, id)
+        if c.key.passing {
+            if !is_picked { c.key.passing = false; continue }
+        } else {
+            c.key.left = c.key.left - 1i64
+            if is_picked { c.key.dropped.push(c.key.to_id.clone()) } else { c.key.added.push(id.clone()); c.key.passing = true }
+        }
+        c.key.to = base + t
+        c.key.to_id = id
+    }
+    -1i64
+}
+
+/// The text of a list's row that typing is compared with: its title, or in a table every column.
+priv fn ui_key_matches<Msg>(c: Collection<Msg>, row: UiRowPlan) -> bool {
+    let want = c.inputs.key_find.clone()
+    if want.len() == 0u64 { return false }
+    if c.plan.columns.len() == 0u64 { return ui_type_begins(row.title, want) }
+    for i in 0..c.plan.columns.len() { if ui_type_begins(ui_row_cell_value(row, c.plan.columns[i].name, i), want) { return true } }
+    false
+}
+
+/// The first row of a section from `from` on and before `end` that begins with what was typed, all counted over the list.
+priv fn ui_key_scan<Msg>(c: Collection<Msg>, sec: UiSectionListPlan, base: i64, from: i64, end: i64) -> UiKeyFound {
+    let last = base + sec.total_count.to_i64()
+    if end < last { last = end }
+    let i = if from > base { from } else { base }
+    while i < last {
+        let .Some(r) = ui_key_known(c, sec, base, i - base) else { return .Build(i) }
+        if r.matches { return .At(i) }
+        i = i + 1i64
+    }
+    .Missing
+}
+
+/// Of several selected rows typing goes on from the first, whichever was picked last. Returns the row to build, or -1.
+priv fn ui_key_first_picked<Msg>(mut c: Collection<Msg>, sec: UiSectionListPlan, base: i64) -> i64 {
+    if c.key.picked.len() == 0u64 { for i in 0..c.bound_sel_ids.len() { let _ = c.key.picked.insert(c.bound_sel_ids[i].clone()) } }
+    let end = base + sec.total_count.to_i64()
+    if c.key.top < base { c.key.top = base }
+    while c.key.top < end {
+        let i = c.key.top
+        let .Some(r) = ui_key_known(c, sec, base, i - base) else { return i - base }
+        if r.matches && c.key.top_match is .None { c.key.top_match = .Some(r.clone()) }
+        c.key.top = i + 1i64
+        if c.key.picked.contains_str(r.id) {
+            c.key.from = i
+            c.key.below = if c.inputs.key_find_new { i + 1i64 } else { i }
+            return -1i64
+        }
+    }
+    -1i64
+}
+
+/// Typing goes to the next row from the one picked last on, and from the end round to the top. The first letter leaves that
+/// row, and the letters after it stay as long as it fits. Without a match nothing changes.
+priv fn ui_key_type<Msg>(mut c: Collection<Msg>, sec: UiSectionListPlan) -> i64 {
+    if c.key.to >= 0i64 { return -1i64 }
+    let was_top = c.key.for_top
+    c.key.for_top = false
+    let base = ui_collection_rows_before(c)
+    let lead_id = ui_key_lead(c, sec)
+    if lead_id.len() == 0u64 { c.key.gone = true }
+    let here = c.plan.sections.len() + 1u64
+    if c.key.from < 0i64 && c.bound_sel_active && c.bound_sel_ids.len() > 1u64 {
+        let build = ui_key_first_picked(mut c, sec, base)
+        if build >= 0i64 || c.key.from < 0i64 { return build }
+    }
+    if c.key.from < 0i64 && !c.key.gone && c.key.searched < here {
+        let guess = if lead_id == c.inputs.key_place.lead_id { c.inputs.key_place.lead } else { -1i64 }
+        // It can be in a section further down
+        if guess < base + sec.total_count.to_i64() || sec.id.len() == 0u64 {
+            match ui_key_find(mut c, sec, base, lead_id, guess - base) {
+                .Build(i) => return i,
+                .At(i) => { c.key.from = base + i; c.key.below = if c.inputs.key_find_new { base + i + 1i64 } else { base + i } },
+                .Missing => if sec.id.len() == 0u64 { c.key.gone = true },
+            }
+        }
+        c.key.searched = here
+    }
+    if c.key.from >= 0i64 || c.key.gone {
+        match ui_key_scan(c, sec, base, c.key.below, UI_KEY_TO_END) {
+            .Build(i) => { c.key.below = i; return i - base }
+            .At(i) => { c.key.below = i; return ui_key_go(mut c, sec, base, i - base) }
+            .Missing => c.key.below = base + sec.total_count.to_i64(),
+        }
+        if c.key.gone { return -1i64 }
+    }
+    if c.key.top_match is .Some(_) { return -1i64 }
+    match ui_key_scan(c, sec, base, c.key.top, if c.key.from >= 0i64 { c.key.from + 1i64 } else { UI_KEY_TO_END }) {
+        .Build(i) => { c.key.top = i; c.key.for_top = true; return i - base }
+        .At(i) => {
+            c.key.top = i
+            // As in `ui_key_go`
+            if !c.bound_sel_active && !(was_top && c.key.built is .Some(b) && b.index == i) { c.key.for_top = true; return i - base }
+            c.key.top_match = ui_key_known(c, sec, base, i - base)
+        }
+        .Missing => c.key.top = base + sec.total_count.to_i64(),
+    }
+    -1i64
+}
+
+/// Typing found nothing below the row it began at: the first match above it.
+priv fn ui_key_round<Msg>(mut c: Collection<Msg>) {
+    if c.key.to >= 0i64 || !ui_collection_has_find(c) { return }
+    let .Some(r) = c.key.top_match.clone() else { return }
+    c.key.to = r.index
+    c.key.to_id = r.id
+    c.key.can_select = r.can_select
+    c.key.for_top = true
+}
+
+/// Starts a row that only the keys look at.
+priv fn ui_key_begin_row<Msg>(c: Collection<Msg>, sec_id: str, i: i64) -> Row<Msg> {
+    let r = ui_collection_begin_row(c, sec_id, i.to_u64())
+    r.inputs.key_pick = !c.bound_sel_active
+    r.inputs.clicked_id = ""
+    r.inputs.double_clicked_id = ""
+    r.inputs.swipe_row_hash = 0u32
+    r.inputs.swipe_action_hash = 0u32
+    r.inputs.menu_action_id = 0u32
+    r
+}
+
+priv fn ui_key_end_row<Msg>(mut c: Collection<Msg>, i: i64, move r: Row<Msg>) {
+    c.key.built = .Some(UiKeyRow { index: ui_collection_rows_before(c) + i, id: r.plan.id.clone(), can_select: r.plan.can_select, matches: ui_key_matches(c, r.plan) })
+    if c.key.for_top {
+        c.key_top_msgs = Vec.new()
+        for m in move r.emitted { c.key_top_msgs.push(move m) }
+        return
+    }
+    c.key_msgs = Vec.new()
+    for m in move r.emitted { c.key_msgs.push(move m) }
+}
+
+/// The rows of a section to declare, one after the other: those on screen, up to `end`, and then any that a key asks for.
+/// -1 once there are no more.
+pub fn ui_collection_first_row<Msg>(mut c: Collection<Msg>, sec: UiSectionListPlan, end: u64) -> i64 {
+    if sec.first_visible < end { sec.first_visible.to_i64() } else { ui_key_next(mut c, sec) }
+}
+
+pub fn ui_collection_open_row<Msg>(c: Collection<Msg>, sec: UiSectionListPlan, end: u64, i: i64) -> Row<Msg> {
+    if sec.first_visible + sec.rows.len() < end { ui_collection_begin_row(c, sec.id, i.to_u64()) } else { ui_key_begin_row(c, sec.id, i) }
+}
+
+pub fn ui_collection_next_row<Msg>(mut c: Collection<Msg>, mut sec: UiSectionListPlan, end: u64, i: i64, move r: Row<Msg>) -> i64 {
+    if sec.first_visible + sec.rows.len() < end {
+        ui_collection_finish_row(mut c, mut sec, move r)
+        if i + 1i64 < end.to_i64() { return i + 1i64 }
+    } else {
+        ui_key_end_row(mut c, i, move r)
+    }
+    ui_key_next(mut c, sec)
+}
+
+/// The part of `c.selection(mut sel)` for the arrow keys and typing. Returns whether there was a key.
+pub fn ui_key_select<Msg>(mut c: Collection<Msg>, mut sel: SelectionSet, ordered: [str]) -> bool {
+    ui_key_round(mut c)
+    if c.key.to < 0i64 { return false }
+    if !c.inputs.key_extend || !c.bound_sel_active || sel.items.len() == 0u64 {
+        sel.set_single(c.key.to_id)
+    } else if !c.key.range && c.key.from < 0i64 {
+        // The selected rows are gone from the app's data
+        sel.set_single(c.key.to_id)
+    } else if c.key.range {
+        sel.anchor = c.key.from_id.clone()
+        sel.select_range(ordered, c.key.to_id)
+    } else {
+        for i in 0..c.key.dropped.len() { sel.remove(c.key.dropped[i]) }
+        for i in 0..c.key.added.len() { sel.add(c.key.added[i]) }
+        if !sel.contains(sel.anchor) { sel.anchor = c.key.to_id.clone() }
+    }
+    true
+}
+
+/// Once a list is declared: where the keys go on from next time, and whether that row must be scrolled into sight.
+/// Returns whether the row's own message (`c.key_msgs`, or `c.key_top_msgs` with `for_top`) is due, in a list where a tap on a row changes the app's selection.
+pub fn ui_key_finish<Msg>(mut c: Collection<Msg>) -> bool {
+    if c.inputs.consumed || c.inputs.platform != PLATFORM_MACOS { return false }
+    ui_key_round(mut c)
+    let bound = c.plan.has_selection
+    let anchor_id = c.bound_anchor.clone()
+    if c.key.to >= 0i64 {
+        if !bound && !c.key.can_select { return false }
+        c.plan.key_place = UiKeyPlace { list: c.plan.id.clone(), lead: c.key.to, lead_id: c.key.to_id.clone(), anchor_id }
+        c.plan.key_scrolls = true
+        return !bound
+    }
+    if c.clicked_row >= 0i64 {
+        let was = c.inputs.key_place.clone()
+        if bound && (c.click_mods & MOD_CMD) != 0u32 && !ui_key_picked(c, c.clicked_row_id) {
+            // Taken out: the keys stay at the row they were at, or go to the last one that is still selected
+            c.plan.key_place = UiKeyPlace { list: c.plan.id.clone(), lead: -1i64, lead_id: anchor_id.clone(), anchor_id }
+            if ui_key_picked(c, was.lead_id) {
+                c.plan.key_place.lead = was.lead
+                c.plan.key_place.lead_id = was.lead_id.clone()
+            } else {
+                let base: u64 = 0u64
+                let seen: u64 = 0u64
+                let last = -1i64
+                let last_id = ""
+                for si in 0..c.plan.sections.len() {
+                    for ri in 0..c.plan.sections[si].rows.len() {
+                        if !ui_key_picked(c, c.plan.sections[si].rows[ri].id) { continue }
+                        seen = seen + 1u64
+                        last = (base + c.plan.sections[si].first_visible + ri).to_i64()
+                        last_id = c.plan.sections[si].rows[ri].id.clone()
+                    }
+                    base = base + c.plan.sections[si].total_count
+                }
+                // Unless some of them are not on screen, where only their ids are known
+                if seen > 0u64 && seen == c.bound_sel_ids.len() {
+                    c.plan.key_place.lead = last
+                    c.plan.key_place.lead_id = last_id
+                }
+            }
+        } else {
+            c.plan.key_place = UiKeyPlace { list: c.plan.id.clone(), lead: c.clicked_row, lead_id: c.clicked_row_id.clone(), anchor_id }
+        }
+    } else if ui_collection_has_key(c) {
+        // The row was not found, and there is none to go to: the next key starts at an end
+        c.plan.key_place = UiKeyPlace.none(c.plan.id)
+        c.plan.key_place.anchor_id = anchor_id
+    } else if bound && ui_collection_selects_all(c) && c.bound_sel_ids.len() > 0u64 {
+        let last = c.bound_sel_ids.len() - 1u64
+        c.plan.key_place = UiKeyPlace { list: c.plan.id.clone(), lead: ui_collection_rows_before(c) - 1i64, lead_id: c.bound_sel_ids[last].clone(), anchor_id }
+    }
+    false
+}
+
+// --- Which list of a window has the keyboard ---
+
+/// A list on the page being shown, and where its rows are.
+pub struct UiKeyList {
+    pub id: str
+    /// The part of it on screen
+    pub body: Rect
+    pub is_grid: bool
+    /// The page it scrolls with
+    pub scroll: str
+}
+
+/// Whether a list has the keyboard: its selected rows are then drawn in the accent colour, and otherwise in grey.
+pub fn ui_keys_in_list(rt: UiWindowRuntime, id: str) -> bool {
+    rt.page_has_keys && rt.key_list == id
+}
+
+/// A list was drawn at `body`.
+pub fn ui_keys_note_list(mut rt: UiWindowRuntime, id: str, body: Rect) {
+    for i in 0..rt.key_lists.len() { if rt.key_lists[i].id == id { rt.key_lists[i].body = body; return } }
+    rt.key_lists.push(UiKeyList { id: id.clone(), body, is_grid: false, scroll: id.clone() })
+}
+
+/// Whether the keys are for a grid, which has arrow keys of its own (`ui_grid_arrow`) and finds nothing by its letters.
+priv fn ui_keys_in_grid(rt: UiWindowRuntime) -> bool {
+    for i in 0..rt.key_lists.len() { if rt.key_lists[i].id == rt.key_list { return rt.key_lists[i].is_grid } }
+    false
+}
+
+/// Tab and Shift+Tab: the lists, or the drawn controls of a page without one, and beyond them whatever follows the page in
+/// the window. The host leaves the page out of Tab's way where it has nothing for it.
+priv fn ui_keys_tab(mut rt: UiWindowRuntime, mut app: AppController, back: bool, from_outside: bool) needs { BkHost } {
+    let n_lists = rt.key_lists.len().to_i64()
+    let controls: Vec<str> = Vec.new()
+    for i in 0..app.ctx.hit_regions.len() {
+        let r = app.ctx.hit_regions[i].clone()
+        if n_lists == 0i64 && is_focusable_role(r.role) && !r.disabled && r.id.len() > 0u64 { controls.push(r.id) }
+    }
+    let n = n_lists + controls.len().to_i64()
+    let at = if back { n } else { -1i64 }
+    if !from_outside {
+        for i in 0..rt.key_lists.len() { if rt.key_lists[i].id == rt.key_list { at = i.to_i64() } }
+        for i in 0..controls.len() { if controls[i] == app.ctx.focused_id { at = i.to_i64() } }
+    }
+    at = if back { at - 1i64 } else { at + 1i64 }
+    let leaves = at < 0i64 || at >= n
+    // Where nothing else in the window takes keys, Tab goes round the page
+    if leaves { at = if back { n - 1i64 } else { 0i64 } }
+    app.ctx.focused_id = ""
+    if at < n_lists {
+        rt.key_list = rt.key_lists[at.to_u64()].id.clone()
+    } else if at < n {
+        app.ctx.focused_id = controls[at.to_u64()].clone()
+    }
+    if leaves { BkHost.mac_keys_move(app.win.handle, if back { KEYS_PREVIOUS } else { KEYS_NEXT }) }
+}
+
+/// Looks at an event before the page does. Returns whether it is dealt with.
+pub fn ui_keys_event(mut rt: UiWindowRuntime, mut app: AppController, mut inp: UiFrameInputs, ev: Event) -> bool needs { BkHost } {
+    if ev.kind == EV_KEYS_MOVED {
+        rt.page_has_keys = ev.a != 0u32
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        if rt.page_has_keys {
+            if rt.keys_asked && ev.b != 0u32 { ui_keys_tab(mut rt, mut app, ev.b == 2u32, true) }
+        } else if rt.key_lists.len() == 0u64 {
+            app.ctx.focused_id = ""
+        }
+        return true
+    }
+    if !rt.keys_asked { return false }
+    if ev.kind == EV_IME_INSERT && rt.key_lists.len() > 0u64 && !ui_keys_in_grid(rt) {
+        ui_keys_typed(mut rt, mut inp, host_event_text(app.win.handle, ev.text_off, ev.text_len), host_time_seconds())
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return true
+    }
+    if ev.kind == EV_IME_COMMAND && (ev.a == IME_CMD_TAB || ev.a == IME_CMD_BACKTAB) {
+        ui_keys_tab(mut rt, mut app, ev.a == IME_CMD_BACKTAB, false)
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return true
+    }
+    if ev.kind != EV_KEY_DOWN || rt.key_lists.len() == 0u64 || ui_keys_in_grid(rt) { return false }
+    if ev.a == KEYCODE_DOWN || ev.a == KEYCODE_UP {
+        rt.typed = ""
+        inp.key_find = ""
+        let step = if ev.a == KEYCODE_DOWN { 1i64 } else { -1i64 }
+        if (ev.mods & MOD_ALT) != 0u32 {
+            inp.key_move = step * UI_KEY_TO_END
+        } else if inp.key_move != UI_KEY_TO_END && inp.key_move != -UI_KEY_TO_END {
+            inp.key_move = inp.key_move + step
+        }
+        inp.key_extend = (ev.mods & MOD_SHIFT) != 0u32
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return true
+    }
+    // Within a word that is being typed Space is a letter of it
+    if ev.a == KEYCODE_SPACE && ev.mods == 0u32 && ui_keys_is_typing(rt, host_time_seconds()) { return true }
+    if ev.a == KEYCODE_RETURN || ev.a == KEYCODE_SPACE {
+        // Not a click on the row the keys are at. The app can still have a shortcut on them.
+        inp.shortcut_key = keycode_to_str(ev.a)
+        inp.shortcut_mods = ev.mods
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return true
+    }
+    false
+}
+
+/// How long the letters typed into a list belong together, in seconds, measured in an `NSTableView`.
+const UI_TYPE_TOGETHER: f64 = 1.25
+
+priv fn ui_keys_is_typing(rt: UiWindowRuntime, now_s: f64) -> bool {
+    rt.typed.len() > 0u64 && rt.typed_list == rt.key_list && now_s - rt.typed_s < UI_TYPE_TOGETHER
+}
+
+/// Letters typed while a list has the keyboard: they find a row. A plain key that is a shortcut of the app stays that.
+pub fn ui_keys_typed(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, text: str, now_s: f64) {
+    let more = ui_keys_is_typing(rt, now_s)
+    let word = ui_type_fold(text)
+    if word.len() == 0u64 || (!more && word == " ") { return }
+    for i in 0..rt.plain_keys.len() { if rt.plain_keys[i] == word || (rt.plain_keys[i] == "space" && word == " " && !more) { return } }
+    // The first letters can be from this frame too
+    let first = !more || (inp.key_find.len() > 0u64 && inp.key_find_new)
+    rt.typed = if more { "${rt.typed}${word}" } else { word }
+    rt.typed_list = rt.key_list.clone()
+    rt.typed_s = now_s
+    inp.key_move = 0i64
+    inp.key_extend = false
+    inp.key_find = rt.typed.clone()
+    inp.key_find_new = first
+}
+
+/// Keys without Cmd, Control or Option that the app has a shortcut for.
+pub fn ui_keys_plain(plan: UiPlan) -> Vec<str> {
+    let keys: Vec<str> = Vec.new()
+    for i in 0..plan.shortcuts.len() {
+        if (plan.shortcuts[i].mods & (MOD_CMD | MOD_CTRL | MOD_ALT)) == 0u32 { keys.push(plan.shortcuts[i].key.lower()) }
+    }
+    for m in 0..plan.menus.len() {
+        for i in 0..plan.menus[m].items.len() {
+            let it = plan.menus[m].items[i]
+            if it.key.len() > 0u64 && (it.mods & (MOD_CMD | MOD_CTRL | MOD_ALT)) == 0u32 { keys.push(it.key.lower()) }
+        }
+    }
+    keys
+}
+
+/// After a press on the page: a list that was hit gets the keyboard, and anything else leaves it where it is.
+/// `before` is what had the focus.
+pub fn ui_keys_pressed(mut rt: UiWindowRuntime, mut app: AppController, ev: Event, act: UiAction, before: str) needs { BkHost } {
+    let hit = if ev.kind == EV_MOUSE_DOWN { app.ctx.pressed_id.clone() } else if act.kind == ACTION_CLICK { act.id.clone() } else { "" }
+    app.ctx.focused_id = before.clone()
+    if ev.d != 0u32 && ev.d == rt.sheet_surface { return }
+    for i in 0..rt.key_lists.len() {
+        let id = rt.key_lists[i].id.clone()
+        let inside = if ev.kind == EV_MOUSE_DOWN { rect_contains(rt.key_lists[i].body, Point.new(ev.x, ev.y)) } else { hit.starts_with("${id}::") }
+        if !inside { continue }
+        rt.key_list = id
+        rt.typed = ""
+        app.ctx.focused_id = hit
+        BkHost.mac_keys_move(app.win.handle, KEYS_TO_PAGE)
+        return
+    }
+}
+
+/// The last step of reading a frame's events: which list the keys are for, and where they go on from.
+pub fn ui_keys_inputs(rt: UiWindowRuntime, mut inp: UiFrameInputs) {
+    if rt.key_lists.len() == 0u64 { return }
+    if !rt.page_has_keys { inp.select_all_pressed = false }
+    inp.key_list = rt.key_list.clone()
+    if inp.key_move == 0i64 && inp.key_find.len() == 0u64 && inp.clicked_id.len() == 0u64 && !inp.select_all_pressed { return }
+    for i in 0..rt.key_places.len() {
+        if rt.key_places[i].list == rt.key_list { inp.key_place = rt.key_places[i].clone() }
+    }
+}
+
+/// Once the page is declared: remembers where the keys are now, and asks for just as much scrolling as shows that row.
+/// Returns whether the page has to scroll, so that the rows that come into sight must be declared.
+pub fn ui_keys_settle(mut rt: UiWindowRuntime, mut ctx: RenderContext, plan: UiPlan, inp: UiFrameInputs) -> bool needs { BkHost } {
+    if inp.key_move == 0i64 && inp.key_find.len() == 0u64 && inp.clicked_id.len() == 0u64 && !inp.select_all_pressed { return false }
+    let di = ui_find_active_dest(plan, true)
+    if di < 0i64 { return false }
+    let dest = plan.destinations[di.to_u64()]
+    let n = dest.pushed_pages.len()
+    let scrolled = if n > 0u64 { ui_keys_settle_page(mut rt, mut ctx, dest.pushed_pages[n - 1u64]) } else { ui_keys_settle_page(mut rt, mut ctx, dest.root_page) }
+    if dest.has_detail && ui_keys_settle_page(mut rt, mut ctx, dest.detail_page) { scrolled = true }
+    scrolled
+}
+
+priv fn ui_keys_settle_page(mut rt: UiWindowRuntime, mut ctx: RenderContext, page: UiPagePlan) -> bool needs { BkHost } {
+    let scrolled = false
+    for ci in 0..page.collections.len() {
+        let col = page.collections[ci]
+        let place = col.key_place.clone()
+        if place.list.len() == 0u64 { continue }
+        let known = false
+        for i in 0..rt.key_places.len() {
+            if rt.key_places[i].list == place.list { rt.key_places[i] = place.clone(); known = true }
+        }
+        if !known { rt.key_places.push(place.clone()) }
+        if !col.key_scrolls || place.lead < 0i64 { continue }
+
+        let left = place.lead
+        for si in 0..col.sections.len() {
+            let count = col.sections[si].total_count.to_i64()
+            if left >= 0i64 && left < count {
+                ctx.focused_id = if col.sections[si].id.len() > 0u64 { "${col.id}::${col.sections[si].id}::${place.lead_id}" } else { "${col.id}::${place.lead_id}" }
+            }
+            left = left - count
+        }
+        if rt_reveal_for_keys(mut rt, ctx, ui_list_block_id(page, col.id), place.lead.to_u64()) { scrolled = true }
+    }
+    scrolled
+}
+
+/// Notes the lists and grids of a page from the top down, which is the order Tab goes in.
+priv fn ui_keys_note_page(mut rt: UiWindowRuntime, page: UiPagePlan) {
+    for b in page.blocks {
+        if b.kind == UI_BLOCK_COLLECTION { rt.key_lists.push(UiKeyList { id: page.collections[b.first].id.clone(), body: Rect.zero(), is_grid: false, scroll: ui_page_scroll_id(page) }) }
+        if b.kind == UI_BLOCK_GRID { rt.key_lists.push(UiKeyList { id: page.grids[b.first].id.clone(), body: Rect.zero(), is_grid: true, scroll: ui_page_scroll_id(page) }) }
+    }
+}
+
+/// The list that gets the keys while none was clicked: the first one that can have a selection, or else the first.
+priv fn ui_keys_first(page: UiPagePlan) -> str {
+    let first = ""
+    for b in page.blocks {
+        let is_list = b.kind == UI_BLOCK_COLLECTION
+        if !is_list && b.kind != UI_BLOCK_GRID { continue }
+        let id = if is_list { page.collections[b.first].id.clone() } else { page.grids[b.first].id.clone() }
+        if if is_list { page.collections[b.first].has_selection } else { page.grids[b.first].has_selection } { return id }
+        if first.len() == 0u64 { first = id }
+    }
+    first
+}
+
+/// Before a page is drawn: which of its lists gets the keys, and the host is told if that changed. Settings has no lists.
+pub fn ui_keys_begin_page(mut rt: UiWindowRuntime, win: Window, plan: UiPlan, active: i64, sidebar: bool, inspector: bool) needs { BkHost } {
+    rt.key_lists = Vec.new()
+    let first = ""
+    if active >= 0i64 {
+        let dest = plan.destinations[active.to_u64()]
+        let n = dest.pushed_pages.len()
+        if n > 0u64 { ui_keys_note_page(mut rt, dest.pushed_pages[n - 1u64]) } else { ui_keys_note_page(mut rt, dest.root_page) }
+        if inspector { ui_keys_note_page(mut rt, dest.detail_page) }
+        for i in 0..rt.key_lists.len() { if rt.key_lists[i].id == rt.key_list { first = rt.key_list.clone() } }
+        if first.len() == 0u64 { first = if n > 0u64 { ui_keys_first(dest.pushed_pages[n - 1u64]) } else { ui_keys_first(dest.root_page) } }
+        if first.len() == 0u64 && inspector { first = ui_keys_first(dest.detail_page) }
+    }
+    let scroll: u32 = 0u32
+    for i in 0..rt.key_lists.len() { if rt.key_lists[i].id == first { scroll = fnv1a_u32(rt.key_lists[i].scroll) } }
+    // The window opens with the keyboard in the sidebar
+    if !rt.keys_asked { rt.page_has_keys = !sidebar }
+    if !rt.keys_asked || scroll != rt.key_scroll { BkHost.mac_page_keys(win.handle, scroll) }
+    rt.keys_asked = true
+    rt.key_scroll = scroll
+    rt.key_list = first
+}
+
+/// The same under a cover. The page's lists get no keys, and the one that had them has them again once the cover is gone.
+pub fn ui_keys_begin_cover(mut rt: UiWindowRuntime, win: Window) needs { BkHost } {
+    rt.key_lists = Vec.new()
+    if rt.keys_asked && rt.key_scroll == 0u32 { return }
+    if !rt.keys_asked { rt.page_has_keys = true }
+    BkHost.mac_page_keys(win.handle, 0u32)
+    rt.keys_asked = true
+    rt.key_scroll = 0u32
+}

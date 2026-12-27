@@ -1,0 +1,96 @@
+/// The app of scripts/test-worker.sh. Its worker and four tasks send numbered messages; `on` counts every one that is
+/// lost, doubled or out of order. The window's title says how it stands.
+namespace worktest
+
+pub struct Data {
+    pub got: u64
+    pub bad: u64
+    pub next: Vec<u64>
+    pub said: str
+}
+pub struct Win { pub mine: u64 }
+
+pub enum Msg {
+    Start,
+    Command(str),
+    Flood(u64),
+    Number(u64, u64),
+    Say(str),
+    Said(str),
+}
+
+pub fn init_data() -> Data { Data { got: 0u64, bad: 0u64, next: Vec.from_fn(5u64, { _ => 0u64 }), said: "" } }
+pub fn init_win() -> Win { Win { mine: 0u64 } }
+
+pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    while w.next() is .Some(m) {
+        match m {
+            .Flood(n) => flood(w, n)
+            .Say(s) => w.send(.Said(s))
+            _ => ()
+        }
+    }
+    // The app is quitting and waits for this
+    std.tasks.sleep(std.time.millis(300)) ?? ()
+    if std.sys.Env.var("BK_TEST_BYE") is .Some(path) { std.sys.write_text(path, "bye") ?? () }
+}
+
+fn flood(w: bloodkit.Worker<Msg>, n: u64) needs { bloodkit.Wake, std.tasks.Tasks } {
+    scope {
+        let a = fork { numbers(w, 0u64, n) }
+        let b = fork { numbers(w, 1u64, n) }
+        let c = fork { numbers(w, 2u64, n) }
+        let d = fork { numbers(w, 3u64, n) }
+        numbers(w, 4u64, n)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+    }
+    w.send(.Said("flood"))
+}
+
+fn numbers(w: bloodkit.Worker<Msg>, who: u64, n: u64) needs { bloodkit.Wake } {
+    for i in 0..n { w.send(.Number(who, i)) }
+}
+
+pub fn draw(mut d: Data, mut w: Win, mut app: bloodkit.App<Msg>) {
+    app.title("got=${d.got} bad=${d.bad} said=${d.said} mine=${w.mine}")
+    app.on_startup(.Start)
+    if app.wake_tag(900u32) is .Some(c) { app.emit(.Command(c.1)) }
+    app.settings_window("Settings", 420.0, 200.0) { p => p.form { f => f.section("Said") { s => s.value("Said", d.said) } } }
+    app.destination("a", "A", "star") { p =>
+        p.title("got=${d.got} bad=${d.bad} said=${d.said} mine=${w.mine}")
+        p.form { f => f.section("Worker") { s => s.value("Said", d.said) } }
+    }
+}
+
+pub fn on(mut d: Data, mut w: Win, move m: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match m {
+        .Start => fx.work(.Flood(20000u64))
+        .Command(c) => {
+            if c == "flood" {
+                d.next = Vec.from_fn(5u64, { _ => 0u64 })
+                d.got = 0u64
+                d.said = ""
+                fx.work(.Flood(20000u64))
+            } else if c == "settings" {
+                fx.open_settings()
+            } else if c == "quit" {
+                fx.quit()
+            } else {
+                fx.work(.Say(c))
+            }
+        }
+        .Number(who, i) => {
+            if d.next[who] != i { d.bad = d.bad + 1u64 }
+            d.next[who] = i + 1u64
+            d.got = d.got + 1u64
+        }
+        .Said(s) => {
+            d.said = s
+            w.mine = w.mine + 1u64
+        }
+        _ => ()
+    }
+}

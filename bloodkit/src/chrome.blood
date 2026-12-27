@@ -1,0 +1,2467 @@
+/// System-Adaptive Native macOS AppKit Split Chrome (Sidebar + Unified Toolbar + Multi-Tab Inspector).
+/// Automatically inherits the host macOS version's native layout conventions without apps specifying them:
+/// - macOS 27+ (and macOS 14-15): Full-height edge-to-edge flush Sidebar & Inspector with 1pt dividers.
+/// - macOS 26 (Tahoe): Floating 10pt-inset 16pt-radius Liquid Glass Sidebar & Inspector cards.
+namespace bloodkit
+
+@derive(Copy)
+pub struct ChromeLayout {
+    pub sidebar: Rect
+    pub content: Rect
+    pub inspector: Rect
+    pub pane_margin: f32
+    pub pane_radius: f32
+    pub floating_panes: bool
+    pub sidebar_visible: bool
+    pub inspector_visible: bool
+    pub hosted_split: bool
+    pub sidebar_safe_top: f32
+    pub content_safe_top: f32
+    pub inspector_safe_top: f32
+}
+
+pub struct SplitChromeState {
+    pub macos_major: u32
+    pub floating_panes: bool
+    pub desktop_glass: bool
+    pub sidebar_open: bool
+    pub inspector_open: bool
+    /// User's preferred inspector open/closed state, preserved when switching to a page without
+    /// an inspector and restored when returning to a page that has one.
+    pub user_inspector_open: bool
+    pub sidebar_target_w: f32
+    pub inspector_target_w: f32
+    pub sidebar_min_w: f32
+    pub sidebar_max_w: f32
+    pub inspector_min_w: f32
+    pub inspector_max_w: f32
+    pub content_min_w: f32
+    pub sidebar_anim: Spring1D
+    pub inspector_anim: Spring1D
+    pub dragging_sidebar: bool
+    pub dragging_inspector: bool
+    pub sidebar_bottom_inset: f32
+    // Hosted native macOS NSSplitViewController state (MacSplit)
+    pub hosted: bool
+    pub win_handle: u64
+    pub has_sidebar: bool
+    pub has_inspector: bool
+    pub inspector_full_height: bool
+    pub covered: bool
+    pub autosave_name: str
+    pub hosted_layout: MacSplitLayout
+    pub pending_sidebar_cmd: i32
+    pub pending_inspector_cmd: i32
+    pub pending_animated: bool
+}
+
+priv fn chrome_is_floating_os(major: u32) -> bool {
+    major == 26u32
+}
+
+/// Creates a native macOS split chrome controller that automatically inherits
+/// the running macOS version's native sidebar & inspector layout metrics.
+pub fn SplitChromeState.new(sidebar_w: f32, inspector_w: f32) -> SplitChromeState needs { BkHost } {
+    let major = host_macos_major_version()
+    SplitChromeState.for_os_version(major, sidebar_w, inspector_w)
+}
+
+/// Creates a split chrome controller backed by a real AppKit `NSSplitViewController`
+/// (`sidebarWithViewController:`, content, optional `inspectorWithViewController:`).
+/// Pass `sidebar_w > 0.0` for a sidebar and `inspector_w > 0.0` for an inspector.
+/// On headless/offscreen or non-macOS windows, automatically falls back to drawn split chrome.
+pub fn SplitChromeState.hosted(win: Window, sidebar_w: f32, inspector_w: f32) -> SplitChromeState needs { BkHost } {
+    let st = SplitChromeState.new(sidebar_w, inspector_w)
+    chrome_enable_hosted_split(mut st, win, sidebar_w > 0.0, inspector_w > 0.0, true, "")
+    st
+}
+
+pub fn SplitChromeState.for_os_version(major: u32, sidebar_w: f32, inspector_w: f32) -> SplitChromeState {
+    let sw = if sidebar_w > 0.0 { sidebar_w } else { 232.0 }
+    let iw = if inspector_w > 0.0 { inspector_w } else { 276.0 }
+    SplitChromeState {
+        macos_major: major,
+        floating_panes: chrome_is_floating_os(major),
+        desktop_glass: false,
+        sidebar_open: sidebar_w > 0.0,
+        inspector_open: inspector_w > 0.0,
+        user_inspector_open: true,
+        sidebar_target_w: sw,
+        inspector_target_w: iw,
+        sidebar_min_w: 185.0,
+        sidebar_max_w: 320.0,
+        inspector_min_w: 240.0,
+        inspector_max_w: 380.0,
+        content_min_w: 280.0,
+        sidebar_anim: Spring1D.apple(if sidebar_w > 0.0 { sw.to_f64() } else { 0.0 }, 0.28, 0.88),
+        inspector_anim: Spring1D.apple(if inspector_w > 0.0 { iw.to_f64() } else { 0.0 }, 0.28, 0.88),
+        dragging_sidebar: false,
+        dragging_inspector: false,
+        sidebar_bottom_inset: 0.0,
+        hosted: false,
+        win_handle: 0u64,
+        has_sidebar: sidebar_w > 0.0,
+        has_inspector: inspector_w > 0.0,
+        inspector_full_height: false,
+        covered: false,
+        autosave_name: "",
+        hosted_layout: MacSplitLayout.zero(),
+        pending_sidebar_cmd: -1i32,
+        pending_inspector_cmd: -1i32,
+        pending_animated: true,
+    }
+}
+
+priv fn chrome_sync_hosted_split_internal(mut st: SplitChromeState) needs { BkHost } {
+    if !st.hosted || st.win_handle == 0u64 { return }
+    let fl: u32 = MSPLIT_ENABLED
+        | (if st.has_sidebar { MSPLIT_HAS_SIDEBAR } else { 0u32 })
+        | (if st.has_inspector { MSPLIT_HAS_INSPECTOR } else { 0u32 })
+        | (if st.sidebar_open { MSPLIT_SIDEBAR_OPEN } else { 0u32 })
+        | (if st.inspector_open { MSPLIT_INSPECTOR_OPEN } else { 0u32 })
+        | (if st.inspector_full_height { MSPLIT_INSPECTOR_FULL_HEIGHT } else { 0u32 })
+        | (if st.covered { MSPLIT_COVERED } else { 0u32 })
+    let sb = std.bytes.of_str(st.autosave_name)
+    let cfg: [MacSplitConfigC; 1] = [MacSplitConfigC {
+        flags: fl,
+        sidebar_init_w: st.sidebar_target_w,
+        sidebar_min_w: st.sidebar_min_w,
+        sidebar_max_w: st.sidebar_max_w,
+        content_min_w: st.content_min_w,
+        inspector_init_w: st.inspector_target_w,
+        inspector_min_w: st.inspector_min_w,
+        inspector_max_w: st.inspector_max_w,
+        autosave_off: 0u32,
+        autosave_len: st.autosave_name.len().to_u32(),
+    }]
+    BkHost.mac_split_sync(st.win_handle, cfg, sb.view_of())
+    if st.pending_sidebar_cmd >= 0i32 || st.pending_inspector_cmd >= 0i32 {
+        BkHost.mac_split_set_open(st.win_handle, st.pending_sidebar_cmd, st.pending_inspector_cmd, if st.pending_animated { 1u32 } else { 0u32 })
+        st.pending_sidebar_cmd = -1i32
+        st.pending_inspector_cmd = -1i32
+    }
+    let out: [MacSplitLayout; 1] = [MacSplitLayout.zero()]
+    BkHost.mac_split_layout(st.win_handle, mut out)
+    if out[0].active != 0u32 {
+        st.hosted_layout = out[0]
+        st.sidebar_open = st.has_sidebar && out[0].sidebar_collapsed == 0u32
+        st.inspector_open = st.has_inspector && out[0].inspector_collapsed == 0u32
+        if st.has_inspector {
+            st.user_inspector_open = st.inspector_open
+        }
+    }
+}
+
+/// Attaches a real AppKit `NSSplitViewController` to `win` so AppKit owns the sidebar glass,
+/// inspector pane, dividers, 0.24 s sliding collapse/expand animations, `autosaveName`,
+/// `allowsFullHeightLayout`, and `NSTrackingSeparatorToolbarItem` toolbar alignment.
+/// `chrome_layout` then returns AppKit's live pane frames directly.
+pub fn chrome_enable_hosted_split(
+    mut st: SplitChromeState,
+    win: Window,
+    has_sidebar: bool,
+    has_inspector: bool,
+    inspector_full_height: bool,
+    autosave_name: str
+) needs { BkHost } {
+    st.win_handle = win.handle
+    st.has_sidebar = has_sidebar
+    st.has_inspector = has_inspector
+    st.inspector_full_height = inspector_full_height
+    st.autosave_name = autosave_name.clone()
+    if host_platform_kind() == PLATFORM_MACOS && win.handle != 0u64 {
+        st.hosted = true
+        chrome_sync_hosted_split_internal(mut st)
+        if st.hosted_layout.active == 0u32 {
+            // Headless / offscreen window: stay on drawn fallback smoothly
+            st.hosted = false
+        }
+    }
+}
+
+/// Configures `NSSplitViewItem.allowsFullHeightLayout` on the hosted inspector (`false` = sits
+/// below the toolbar like SwiftUI `.inspector`; `true` = runs full window height).
+pub fn chrome_set_inspector_full_height(mut st: SplitChromeState, full_height: bool) needs { BkHost } {
+    st.inspector_full_height = full_height
+    if st.hosted { chrome_sync_hosted_split_internal(mut st) }
+}
+
+/// Says that the canvas covers the whole window for now (a full-window player, a lightbox). The panes
+/// stay where they are behind it, but their dividers and the hosted sidebar take no clicks.
+pub fn chrome_set_covered(mut st: SplitChromeState, covered: bool) needs { BkHost } {
+    if st.covered == covered { return }
+    st.covered = covered
+    if st.hosted { chrome_sync_hosted_split_internal(mut st) }
+}
+
+/// Sets `NSSplitView.autosaveName` so AppKit persists user-resized pane widths across launches.
+pub fn chrome_set_autosave_name(mut st: SplitChromeState, name: str) needs { BkHost } {
+    st.autosave_name = name.clone()
+    if st.hosted { chrome_sync_hosted_split_internal(mut st) }
+}
+
+/// Updates whether the current page has a sidebar and/or inspector without forgetting the user's
+/// own open/closed inspector preference across A (inspector) -> B (no inspector) -> A transitions.
+pub fn chrome_set_panes(mut st: SplitChromeState, has_sidebar: bool, has_inspector: bool) {
+    let had_inspector = st.has_inspector
+    st.has_sidebar = has_sidebar
+    st.has_inspector = has_inspector
+    if has_inspector && !had_inspector {
+        st.inspector_open = st.user_inspector_open
+        let tgt = if st.inspector_open { st.inspector_target_w.to_f64() } else { 0.0 }
+        st.inspector_anim.value = tgt
+        st.inspector_anim.target = tgt
+        st.inspector_anim.velocity = 0.0
+    } else if !has_inspector && had_inspector {
+        st.inspector_open = false
+        st.inspector_anim.value = 0.0
+        st.inspector_anim.target = 0.0
+        st.inspector_anim.velocity = 0.0
+    }
+}
+
+/// Refreshes AppKit's live split-pane frames into `st.hosted_layout`. Call once per frame
+/// before `chrome_layout`, or use `chrome_layout_hosted(mut st, win)`.
+pub fn chrome_sync_hosted_split(mut st: SplitChromeState) needs { BkHost } {
+    if st.hosted { chrome_sync_hosted_split_internal(mut st) }
+}
+
+/// Syncs AppKit's live hosted `NSSplitViewController` geometry (if hosted) and returns the
+/// up-to-date `ChromeLayout` for `win`.
+pub fn chrome_layout_hosted(mut st: SplitChromeState, win: Window) -> ChromeLayout needs { BkHost } {
+    if st.hosted { chrome_sync_hosted_split_internal(mut st) }
+    chrome_layout(st, win.width_pt, win.height_pt)
+}
+
+pub fn chrome_toggle_sidebar(mut st: SplitChromeState, win: Window) needs { BkHost } {
+    if st.hosted && st.win_handle != 0u64 {
+        st.pending_sidebar_cmd = -1i32
+        BkHost.mac_split_toggle_sidebar(st.win_handle)
+        chrome_sync_hosted_split_internal(mut st)
+        return
+    }
+    st.sidebar_open = !st.sidebar_open
+    spring_set_target(mut st.sidebar_anim, if st.sidebar_open { st.sidebar_target_w.to_f64() } else { 0.0 })
+    window_haptic(win, 0u32)
+}
+
+pub fn chrome_toggle_inspector(mut st: SplitChromeState, win: Window) needs { BkHost } {
+    if st.hosted && st.win_handle != 0u64 {
+        st.pending_inspector_cmd = -1i32
+        BkHost.mac_split_toggle_inspector(st.win_handle)
+        chrome_sync_hosted_split_internal(mut st)
+        return
+    }
+    st.inspector_open = !st.inspector_open
+    st.user_inspector_open = st.inspector_open
+    spring_set_target(mut st.inspector_anim, if st.inspector_open { st.inspector_target_w.to_f64() } else { 0.0 })
+    window_haptic(win, 0u32)
+}
+
+pub fn chrome_set_sidebar_open(mut st: SplitChromeState, open: bool, animated: bool) {
+    st.sidebar_open = open
+    if st.hosted {
+        st.pending_sidebar_cmd = if open { 1i32 } else { 0i32 }
+        st.pending_animated = animated
+        return
+    }
+    let tgt = if open { st.sidebar_target_w.to_f64() } else { 0.0 }
+    if animated {
+        spring_set_target(mut st.sidebar_anim, tgt)
+    } else {
+        st.sidebar_anim.value = tgt
+        st.sidebar_anim.target = tgt
+        st.sidebar_anim.velocity = 0.0
+    }
+}
+
+pub fn chrome_set_inspector_open(mut st: SplitChromeState, open: bool, animated: bool) {
+    st.inspector_open = open
+    st.user_inspector_open = open
+    if st.hosted {
+        st.pending_inspector_cmd = if open { 1i32 } else { 0i32 }
+        st.pending_animated = animated
+        return
+    }
+    let tgt = if open { st.inspector_target_w.to_f64() } else { 0.0 }
+    if animated {
+        spring_set_target(mut st.inspector_anim, tgt)
+    } else {
+        st.inspector_anim.value = tgt
+        st.inspector_anim.target = tgt
+        st.inspector_anim.velocity = 0.0
+    }
+}
+
+pub fn chrome_set_reduce_motion(mut st: SplitChromeState, reduce_motion: bool) {
+    spring_set_reduce_motion(mut st.sidebar_anim, reduce_motion)
+    spring_set_reduce_motion(mut st.inspector_anim, reduce_motion)
+}
+
+pub fn chrome_step_reduced(mut st: SplitChromeState, dt: f64, reduce_motion: bool) -> bool needs { BkHost } {
+    if st.hosted {
+        // AppKit moves the panes by itself, so ask it now: the last frame's answer is from before it started.
+        chrome_sync_hosted_split_internal(mut st)
+        return st.hosted_layout.animating != 0u32
+    }
+    let moving = false
+    if spring_step_reduced(mut st.sidebar_anim, dt, reduce_motion) { moving = true }
+    if spring_step_reduced(mut st.inspector_anim, dt, reduce_motion) { moving = true }
+    moving
+}
+
+pub fn chrome_step(mut st: SplitChromeState, dt: f64) -> bool needs { BkHost } {
+    if st.hosted {
+        chrome_sync_hosted_split_internal(mut st)
+        return st.hosted_layout.animating != 0u32
+    }
+    let moving = false
+    if spring_step(mut st.sidebar_anim, dt) { moving = true }
+    if spring_step(mut st.inspector_anim, dt) { moving = true }
+    moving
+}
+
+/// Context-aware `chrome_step` that automatically honors `ctx_reduce_motion(ctx)` without calling `*_reduced`.
+pub fn ctx_chrome_step(ctx: RenderContext, mut st: SplitChromeState, dt: f64) -> bool needs { BkHost } {
+    chrome_step_reduced(mut st, dt, ctx_reduce_motion(ctx))
+}
+
+/// Computes native Sidebar, Content, and Inspector rectangles for the running macOS version.
+/// When a real AppKit `NSSplitViewController` is hosted (`st.hosted`), returns AppKit's live
+/// sliding pane frames directly (so sidebar & inspector text never reflow during collapse!).
+pub fn chrome_layout(st: SplitChromeState, win_w: f32, win_h: f32) -> ChromeLayout {
+    if st.hosted && st.hosted_layout.active != 0u32 {
+        let hl = st.hosted_layout
+        return ChromeLayout {
+            sidebar: Rect.new(hl.sidebar_x, hl.sidebar_y, hl.sidebar_w, hl.sidebar_h),
+            content: Rect.new(hl.content_x, hl.content_y, hl.content_w, hl.content_h),
+            inspector: Rect.new(hl.inspector_x, hl.inspector_y, hl.inspector_w, hl.inspector_h),
+            pane_margin: 0.0,
+            pane_radius: 0.0,
+            floating_panes: false,
+            sidebar_visible: hl.sidebar_visible != 0u32,
+            inspector_visible: hl.inspector_visible != 0u32,
+            hosted_split: true,
+            sidebar_safe_top: hl.sidebar_safe_top,
+            content_safe_top: hl.content_safe_top,
+            inspector_safe_top: hl.inspector_safe_top,
+        }
+    }
+    let sb_raw = st.sidebar_anim.value.to_f32()
+    let in_raw = st.inspector_anim.value.to_f32()
+    let sb_w = if sb_raw > 0.0 { sb_raw } else { 0.0 }
+    let in_w = if in_raw > 0.0 { in_raw } else { 0.0 }
+    let margin: f32 = if st.floating_panes { 10.0 } else { 0.0 }
+    let radius: f32 = if st.floating_panes { 16.0 } else { 0.0 }
+
+    let sb_r = Rect.new(margin, margin, sb_w, win_h - margin * 2.0)
+    let in_r = Rect.new(win_w - margin - in_w, margin, in_w, win_h - margin * 2.0)
+
+    let cx: f32 = if sb_w > 12.0 { margin + sb_w + margin } else { 0.0 }
+    let cr: f32 = if in_w > 12.0 { in_r.x - margin } else { win_w }
+    let avail: f32 = cr - cx
+    let cw: f32 = if avail > 1.0 { avail } else { 1.0 }
+
+    ChromeLayout {
+        sidebar: sb_r,
+        content: Rect.new(cx, 0.0, cw, win_h),
+        inspector: in_r,
+        pane_margin: margin,
+        pane_radius: radius,
+        floating_panes: st.floating_panes,
+        sidebar_visible: sb_w >= 48.0,
+        inspector_visible: in_w >= 64.0,
+        hosted_split: false,
+        sidebar_safe_top: 0.0,
+        content_safe_top: 0.0,
+        inspector_safe_top: 0.0,
+    }
+}
+
+/// Handles native edge-resize dragging for the Sidebar and Inspector split edges.
+/// When a real AppKit `NSSplitViewController` is hosted, AppKit owns divider dragging natively.
+pub fn chrome_handle_event(mut st: SplitChromeState, ctx: RenderContext, win_w: f32, ev: Event) -> bool {
+    if st.hosted { return false }
+    let margin: f32 = if st.floating_panes { 10.0 } else { 0.0 }
+    if ev.kind == EV_MOUSE_DOWN {
+        let pt = Point.new(ev.x, ev.y)
+        if ctx_hit_test(ctx, pt) is .Some(hr) {
+            if hr.id == "__bk_edge_sidebar" { st.dragging_sidebar = true; return true }
+            if hr.id == "__bk_edge_inspector" { st.dragging_inspector = true; return true }
+        }
+        return false
+    }
+    if ev.kind == EV_MOUSE_DRAGGED {
+        if st.dragging_sidebar {
+            let nw = ev.x - margin
+            let cl = if nw < st.sidebar_min_w { st.sidebar_min_w } else if nw > st.sidebar_max_w { st.sidebar_max_w } else { nw }
+            st.sidebar_target_w = cl
+            st.sidebar_anim.value = cl.to_f64()
+            st.sidebar_anim.target = cl.to_f64()
+            return true
+        }
+        if st.dragging_inspector {
+            let nw = win_w - margin - ev.x
+            let cl = if nw < st.inspector_min_w { st.inspector_min_w } else if nw > st.inspector_max_w { st.inspector_max_w } else { nw }
+            st.inspector_target_w = cl
+            st.inspector_anim.value = cl.to_f64()
+            st.inspector_anim.target = cl.to_f64()
+            return true
+        }
+        return false
+    }
+    if ev.kind == EV_MOUSE_UP || ev.kind == EV_TOUCH_CANCELLED {
+        let was = st.dragging_sidebar || st.dragging_inspector
+        st.dragging_sidebar = false
+        st.dragging_inspector = false
+        return was
+    }
+    false
+}
+
+/// Handles clicks on the built-in `sidebar.left` and `sidebar.right` collapse buttons.
+pub fn chrome_handle_click(mut st: SplitChromeState, win: Window, id: str) -> bool needs { BkHost } {
+    if id == "__bk_toggle_sidebar" {
+        chrome_toggle_sidebar(mut st, win)
+        return true
+    }
+    if id == "__bk_toggle_inspector" {
+        chrome_toggle_inspector(mut st, win)
+        return true
+    }
+    false
+}
+
+// ----------------------------------------------------------------------------
+// Native Unified Toolbar Header (with Automatic NSSplitViewController Handoff)
+// ----------------------------------------------------------------------------
+
+/// Returns the starting X coordinate in the unified toolbar right after the traffic lights
+/// (and optional collapsed-sidebar toggle button), so apps can place a leading Back/Forward
+/// `mac_toolbar_button_group` before the title via `mac_toolbar_header_ex`.
+pub fn mac_toolbar_leading_x(win: Window, lay: ChromeLayout) -> f32 needs { BkHost } {
+    let lights = window_stoplights(win)
+    let left_pad: f32 = if lay.floating_panes { 10.0 } else { 18.0 }
+    let left_x: f32 = if !lay.sidebar_visible { lights.x + lights.w + 18.0 } else { lay.content.x + left_pad }
+    if !lay.sidebar_visible { left_x + 44.0 } else { left_x }
+}
+
+/// Draws the unified toolbar header over the content pane, registers the empty titlebar drag zone,
+/// automatically hands off `sidebar.left` / `sidebar.right` buttons when collapsed, and returns
+/// the right-hand X anchor where the app can place additional toolbar controls.
+pub fn mac_toolbar_header(
+    st: SplitChromeState,
+    mut ctx: RenderContext,
+    win: Window,
+    lay: ChromeLayout,
+    title: str,
+    subtitle: str
+) -> f32 needs { BkHost } {
+    let top_inset: f32 = if host_platform_kind() == PLATFORM_MACOS { 0.0 } else { host_safe_area_insets(win.handle).top }
+    mac_toolbar_header_ex(st, mut ctx, win, lay, top_inset, 0.0, title, subtitle)
+}
+
+pub fn mac_toolbar_header_with_inset(
+    st: SplitChromeState,
+    mut ctx: RenderContext,
+    win: Window,
+    lay: ChromeLayout,
+    top_inset: f32,
+    title: str,
+    subtitle: str
+) -> f32 needs { BkHost } {
+    mac_toolbar_header_ex(st, mut ctx, win, lay, top_inset, 0.0, title, subtitle)
+}
+
+/// Unified toolbar header with explicit `leading_inset` so apps can place Back/Forward or transport
+/// button groups before the title without colliding with it.
+pub fn mac_toolbar_header_ex(
+    st: SplitChromeState,
+    mut ctx: RenderContext,
+    win: Window,
+    lay: ChromeLayout,
+    top_inset: f32,
+    leading_inset: f32,
+    title: str,
+    subtitle: str
+) -> f32 needs { BkHost } {
+    ctx_add_titlebar_drag_region(mut ctx, Rect.new(0.0, top_inset, win.width_pt, 56.0))
+    let lights = window_stoplights(win)
+    let left_pad: f32 = if lay.floating_panes { 10.0 } else { 18.0 }
+    let left_x: f32 = if !lay.sidebar_visible { lights.x + lights.w + 18.0 } else { lay.content.x + left_pad }
+
+    if !lay.sidebar_visible {
+        mac_icon_button(mut ctx, "__bk_toggle_sidebar", Rect.new(left_x, top_inset + 14.0, 34.0, 30.0), "sidebar.left", "Toggle Sidebar", ButtonStyleKind.Glass, false)
+        left_x = left_x + 44.0
+    }
+    if leading_inset > 0.0 {
+        left_x = left_x + leading_inset
+    }
+
+    if subtitle.len() > 0u64 {
+        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, title, left_x, top_inset + 12.0, 15.0, 700u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, subtitle, left_x, top_inset + 31.0, 11.0, 500u32, false, ctx.palette.text_secondary, VIBRANCY_NONE)
+    } else {
+        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, title, left_x, top_inset + 19.0, 15.0, 700u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+    }
+
+    let rx: f32 = lay.content.x + lay.content.w - left_pad
+    if !lay.inspector_visible {
+        rx = rx - 34.0
+        mac_icon_button(mut ctx, "__bk_toggle_inspector", Rect.new(rx, top_inset + 14.0, 34.0, 30.0), "sidebar.right", "Toggle Inspector", ButtonStyleKind.Glass, false)
+        rx = rx - 8.0
+    }
+    rx
+}
+
+// ----------------------------------------------------------------------------
+// Hosted Native macOS NSToolbar (Real AppKit NSToolbar, NSToolbarPlatterView,
+// NSSearchToolbarItem, NSMenuToolbarItem, ExtraLarge NSSegmentedControl,
+// Overflow Menu, Inactive Dimming & Automatic Headless Drawn Fallback)
+// ----------------------------------------------------------------------------
+
+pub struct MacToolbarFallbackItem {
+    pub id: str
+    pub kind: u32
+    pub label: str
+    pub title: str
+    pub symbol: str
+    pub options: Vec<str>
+    pub placeholder: str
+    pub query: str
+    pub selected: u64
+    pub preferred_w: f32
+    pub value: f64
+    pub min_val: f64
+    pub max_val: f64
+    pub disabled_mask: u32
+    pub disabled: bool
+    pub prominent: bool
+    pub centered: bool
+    pub navigational: bool
+}
+
+pub struct MacToolbarBuilder {
+    pub enabled: bool
+    pub compact: bool
+    pub show_title: bool
+    pub show_labels: bool
+    pub light_mode: bool
+    pub separator_style: u32
+    pub title: str
+    pub subtitle: str
+    pub title_off: u32
+    pub title_len: u32
+    pub subtitle_off: u32
+    pub subtitle_len: u32
+    pub items: Vec<MacToolbarItemC>
+    pub menu_items: Vec<ContextMenuItem>
+    pub strings: str
+    pub fb_items: Vec<MacToolbarFallbackItem>
+}
+
+priv fn mtb_push_str(mut tb: MacToolbarBuilder, s: str) -> (u32, u32) {
+    if s.len() == 0u64 { return (0u32, 0u32) }
+    let off = tb.strings.len().to_u32()
+    tb.strings.push(s)
+    (off, s.len().to_u32())
+}
+
+priv fn mtb_append_menu(mut tb: MacToolbarBuilder, menu: ContextMenuBuilder) -> (u32, u32) {
+    let m_off = tb.menu_items.len().to_u32()
+    let str_base = tb.strings.len().to_u32()
+    if menu.strings.len() > 0u64 {
+        tb.strings.push(menu.strings)
+    }
+    let cnt = menu.items.len()
+    for i in 0..cnt {
+        let it = menu.items[i]
+        tb.menu_items.push(ContextMenuItem {
+            item_id: it.item_id,
+            flags: it.flags,
+            title_off: if it.title_len > 0u32 { str_base + it.title_off } else { 0u32 },
+            title_len: it.title_len,
+        })
+    }
+    (m_off, cnt.to_u32())
+}
+
+/// Returns the deterministic 32-bit action identifier (`fnv1a_u32(id)`) used in
+/// `EV_HOSTED_NAV_ACTION.a`, `EV_NATIVE_CONTROL_CHANGED.a`, and `EV_NATIVE_TEXT_*.a`
+/// for hosted macOS `NSToolbar` items.
+pub fn mac_toolbar_action_id(id: str) -> u32 {
+    fnv1a_u32(id)
+}
+
+/// Begins building a real hosted macOS `NSToolbar` (`NSWindowToolbarStyleUnified`, 52pt tall)
+/// with native window title & subtitle, `NSToolbarPlatterView` Liquid Glass items,
+/// `NSSearchToolbarItem`, `NSMenuToolbarItem`, ExtraLarge capsule `NSSegmentedControl`,
+/// automatic narrow-window overflow menu, inactive window dimming, and scroll-edge integration.
+///
+/// Automatically falls back to a drawn BloodKit toolbar on headless/offscreen windows or when
+/// `ctx.prefer_drawn_controls == true`.
+pub fn mac_toolbar_begin(ctx: RenderContext, title: str, subtitle: str) -> MacToolbarBuilder {
+    let tb = MacToolbarBuilder {
+        enabled: true,
+        compact: false,
+        show_title: true,
+        show_labels: false,
+        light_mode: ctx.is_light_mode,
+        separator_style: MTB_SEP_AUTO,
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        title_off: 0u32,
+        title_len: 0u32,
+        subtitle_off: 0u32,
+        subtitle_len: 0u32,
+        items: Vec.new(),
+        menu_items: Vec.new(),
+        strings: "",
+        fb_items: Vec.new(),
+    }
+    let (to, tl) = mtb_push_str(mut tb, title)
+    let (so, sl) = mtb_push_str(mut tb, subtitle)
+    tb.title_off = to
+    tb.title_len = tl
+    tb.subtitle_off = so
+    tb.subtitle_len = sl
+    tb
+}
+
+pub fn mac_toolbar_set_compact(mut tb: MacToolbarBuilder, compact: bool) {
+    tb.compact = compact
+}
+
+pub fn mac_toolbar_set_show_title(mut tb: MacToolbarBuilder, show: bool) {
+    tb.show_title = show
+}
+
+pub fn mac_toolbar_set_show_labels(mut tb: MacToolbarBuilder, show: bool) {
+    tb.show_labels = show
+}
+
+/// Sets `window.titlebarSeparatorStyle`: `MTB_SEP_AUTO` (default, scroll-edge aware),
+/// `MTB_SEP_NONE`, `MTB_SEP_LINE`, or `MTB_SEP_SHADOW`.
+pub fn mac_toolbar_set_separator_style(mut tb: MacToolbarBuilder, style: u32) {
+    tb.separator_style = style
+}
+
+/// Adds a full-featured native `NSToolbarItem` button to `tb` and returns `true` if clicked since
+/// the previous frame (in addition to emitting `EV_HOSTED_NAV_ACTION`).
+pub fn mac_toolbar_item_ex(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    id: str,
+    label: str,
+    title: str,
+    symbol: str,
+    tooltip: str,
+    navigational: bool,
+    prominent: bool,
+    centered: bool,
+    has_tint: bool,
+    tint: Color,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let iid = fnv1a_u32(id)
+    let clicked = false
+    if id.len() > 0u64 && ctx_use_mac_native_controls(ctx) {
+        let out_v: [f64; 1] = [0.0]
+        let pf = BkHost.mac_toolbar_poll_item(ctx.handle, iid, mut out_v)
+        if (pf & MTB_POLL_CLICKED) != 0u32 {
+            clicked = true
+        }
+    }
+    let eff_lbl = if label.len() > 0u64 { label } else if title.len() > 0u64 { title } else { id }
+    let (lo, ll) = mtb_push_str(mut tb, eff_lbl)
+    let (to, tl) = mtb_push_str(mut tb, title)
+    let (so, sl) = mtb_push_str(mut tb, symbol)
+    let (po, pl) = mtb_push_str(mut tb, tooltip)
+    let fl: u32 = 0u32
+    if disabled { fl = fl | MTB_IFLAG_DISABLED }
+    if prominent { fl = fl | MTB_IFLAG_PROMINENT }
+    if navigational { fl = fl | MTB_IFLAG_NAVIGATIONAL }
+    if centered { fl = fl | MTB_IFLAG_CENTERED }
+    if has_tint { fl = fl | MTB_IFLAG_HAS_TINT }
+    tb.items.push(MacToolbarItemC {
+        item_id: iid,
+        kind: MTB_ITEM_BUTTON,
+        flags: fl,
+        menu_off: 0u32,
+        menu_count: 0u32,
+        label_off: lo, label_len: ll,
+        title_off: to, title_len: tl,
+        symbol_off: so, symbol_len: sl,
+        tooltip_off: po, tooltip_len: pl,
+        items_off: 0u32, items_len: 0u32,
+        preferred_w: 0.0,
+        value: 0.0,
+        min_val: 0.0,
+        max_val: 0.0,
+        tint_r: tint.r, tint_g: tint.g, tint_b: tint.b, tint_a: tint.a,
+        edit_rev: 0u32, _rev_pad: 0u32,
+    })
+    tb.fb_items.push(MacToolbarFallbackItem {
+        id: id.clone(), kind: MTB_ITEM_BUTTON, label: eff_lbl.clone(), title: title.clone(), symbol: symbol.clone(),
+        options: Vec.new(), placeholder: "", query: "",
+        selected: 0u64, preferred_w: 0.0,
+        value: 0.0, min_val: 0.0, max_val: 0.0, disabled_mask: 0u32,
+        disabled, prominent, centered, navigational,
+    })
+    clicked
+}
+
+/// Adds an icon-only bordered Liquid Glass `NSToolbarItem` button (`NSToolbarPlatterView`).
+/// Returns `true` on the frame it is clicked.
+pub fn mac_toolbar_item(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    id: str,
+    label: str,
+    symbol: str,
+    disabled: bool
+) -> bool needs { BkHost } {
+    mac_toolbar_item_ex(mut tb, ctx, id, label, "", symbol, label, false, false, false, false, Color.clear(), disabled)
+}
+
+/// Adds a navigational leading `NSToolbarItem` button (e.g. Sidebar toggle, Back/Forward).
+pub fn mac_toolbar_item_nav(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    id: str,
+    label: str,
+    symbol: str,
+    disabled: bool
+) -> bool needs { BkHost } {
+    mac_toolbar_item_ex(mut tb, ctx, id, label, "", symbol, label, true, false, false, false, Color.clear(), disabled)
+}
+
+/// Adds a titled `NSToolbarItem` button (text only, or SF Symbol + text).
+pub fn mac_toolbar_item_titled(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    id: str,
+    label: str,
+    title: str,
+    symbol: str,
+    disabled: bool
+) -> bool needs { BkHost } {
+    mac_toolbar_item_ex(mut tb, ctx, id, label, title, symbol, label, false, false, false, false, Color.clear(), disabled)
+}
+
+/// Convenience navigational `sidebar.left` toggle item that automatically toggles `st.sidebar_open`.
+/// When `st.hosted` is enabled, emits the native AppKit `NSToolbarToggleSidebarItemIdentifier`
+/// so AppKit drives the split view's `toggleSidebar:` animation directly.
+pub fn mac_toolbar_sidebar_toggle(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    mut st: SplitChromeState,
+    win: Window
+) -> bool needs { BkHost } {
+    if st.hosted && ctx_use_mac_native_controls(ctx) {
+        mac_toolbar_toggle_sidebar(mut tb)
+        return false
+    }
+    let clicked = mac_toolbar_item_nav(mut tb, ctx, "__bk_toggle_sidebar", "Toggle Sidebar", "sidebar.left", false)
+    if clicked {
+        chrome_toggle_sidebar(mut st, win)
+    }
+    clicked
+}
+
+/// Convenience `sidebar.right` toggle item that automatically toggles `st.inspector_open`.
+/// When `st.hosted` is enabled, emits the native AppKit `NSToolbarToggleInspectorItemIdentifier`
+/// so AppKit drives the split view's `toggleInspector:` animation directly.
+pub fn mac_toolbar_inspector_toggle(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    mut st: SplitChromeState,
+    win: Window
+) -> bool needs { BkHost } {
+    if st.hosted && ctx_use_mac_native_controls(ctx) {
+        mac_toolbar_toggle_inspector(mut tb)
+        return false
+    }
+    let clicked = mac_toolbar_item(mut tb, ctx, "__bk_toggle_inspector", "Toggle Inspector", "sidebar.right", false)
+    if clicked {
+        chrome_toggle_inspector(mut st, win)
+    }
+    clicked
+}
+
+/// Inserts the native macOS `NSToolbarToggleSidebarItemIdentifier` (drives `NSSplitViewController.toggleSidebar:`).
+pub fn mac_toolbar_toggle_sidebar(mut tb: MacToolbarBuilder) {
+    tb.items.push(MacToolbarItemC {
+        item_id: 0u32, kind: MTB_ITEM_TOGGLE_SIDEBAR, flags: MTB_IFLAG_NAVIGATIONAL,
+        menu_off: 0u32, menu_count: 0u32,
+        label_off: 0u32, label_len: 0u32,
+        title_off: 0u32, title_len: 0u32,
+        symbol_off: 0u32, symbol_len: 0u32,
+        tooltip_off: 0u32, tooltip_len: 0u32,
+        items_off: 0u32, items_len: 0u32,
+        preferred_w: 0.0, value: 0.0, min_val: 0.0, max_val: 0.0,
+        tint_r: 0.0, tint_g: 0.0, tint_b: 0.0, tint_a: 0.0,
+        edit_rev: 0u32, _rev_pad: 0u32,
+    })
+    tb.fb_items.push(MacToolbarFallbackItem {
+        id: "__bk_toggle_sidebar", kind: MTB_ITEM_TOGGLE_SIDEBAR, label: "Toggle Sidebar", title: "", symbol: "sidebar.left",
+        options: Vec.new(), placeholder: "", query: "",
+        selected: 0u64, preferred_w: 0.0,
+        value: 0.0, min_val: 0.0, max_val: 0.0, disabled_mask: 0u32,
+        disabled: false, prominent: false, centered: false, navigational: true,
+    })
+}
+
+/// Inserts the native macOS `NSToolbarToggleInspectorItemIdentifier` (drives `NSSplitViewController.toggleInspector:`).
+pub fn mac_toolbar_toggle_inspector(mut tb: MacToolbarBuilder) {
+    tb.items.push(MacToolbarItemC {
+        item_id: 0u32, kind: MTB_ITEM_TOGGLE_INSPECTOR, flags: 0u32,
+        menu_off: 0u32, menu_count: 0u32,
+        label_off: 0u32, label_len: 0u32,
+        title_off: 0u32, title_len: 0u32,
+        symbol_off: 0u32, symbol_len: 0u32,
+        tooltip_off: 0u32, tooltip_len: 0u32,
+        items_off: 0u32, items_len: 0u32,
+        preferred_w: 0.0, value: 0.0, min_val: 0.0, max_val: 0.0,
+        tint_r: 0.0, tint_g: 0.0, tint_b: 0.0, tint_a: 0.0,
+        edit_rev: 0u32, _rev_pad: 0u32,
+    })
+    tb.fb_items.push(MacToolbarFallbackItem {
+        id: "__bk_toggle_inspector", kind: MTB_ITEM_TOGGLE_INSPECTOR, label: "Toggle Inspector", title: "", symbol: "sidebar.right",
+        options: Vec.new(), placeholder: "", query: "",
+        selected: 0u64, preferred_w: 0.0,
+        value: 0.0, min_val: 0.0, max_val: 0.0, disabled_mask: 0u32,
+        disabled: false, prominent: false, centered: false, navigational: false,
+    })
+}
+
+/// Adds a real `NSSlider` inside an `NSToolbarItem` (e.g., volume slider in a unified macOS toolbar).
+/// Updates `value` in place and returns `true` when dragged/changed by the user.
+pub fn mac_toolbar_slider(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    id: str,
+    label: str,
+    mut value: f64,
+    min_val: f64,
+    max_val: f64,
+    width_pt: f32,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let iid = fnv1a_u32(id)
+    let hi = if max_val > min_val { max_val } else { min_val + 1.0 }
+    let changed = false
+    if id.len() > 0u64 && ctx_use_mac_native_controls(ctx) {
+        let out_v: [f64; 1] = [0.0]
+        let pf = BkHost.mac_toolbar_poll_item(ctx.handle, iid, mut out_v)
+        if (pf & MTB_POLL_CHANGED) != 0u32 {
+            let nv = if out_v[0] < min_val { min_val } else if out_v[0] > hi { hi } else { out_v[0] }
+            if (nv - value).abs() > 1e-6 {
+                value = nv
+                changed = true
+            }
+        }
+    }
+    let eff_lbl = if label.len() > 0u64 { label } else { id }
+    let (lo, ll) = mtb_push_str(mut tb, eff_lbl)
+    let fl: u32 = if disabled { MTB_IFLAG_DISABLED } else { 0u32 }
+    let pw: f32 = if width_pt > 24.0 { width_pt } else { 96.0 }
+    tb.items.push(MacToolbarItemC {
+        item_id: iid,
+        kind: MTB_ITEM_SLIDER,
+        flags: fl,
+        menu_off: 0u32,
+        menu_count: 0u32,
+        label_off: lo, label_len: ll,
+        title_off: 0u32, title_len: 0u32,
+        symbol_off: 0u32, symbol_len: 0u32,
+        tooltip_off: lo, tooltip_len: ll,
+        items_off: 0u32, items_len: 0u32,
+        preferred_w: pw,
+        value,
+        min_val,
+        max_val: hi,
+        tint_r: 0.0, tint_g: 0.0, tint_b: 0.0, tint_a: 0.0,
+        edit_rev: 0u32, _rev_pad: 0u32,
+    })
+    tb.fb_items.push(MacToolbarFallbackItem {
+        id: id.clone(), kind: MTB_ITEM_SLIDER, label: eff_lbl.clone(), title: "", symbol: "",
+        options: Vec.new(), placeholder: "", query: "",
+        selected: 0u64, preferred_w: pw,
+        value, min_val, max_val: hi, disabled_mask: 0u32,
+        disabled, prominent: false, centered: false, navigational: false,
+    })
+    changed
+}
+
+/// Adds a real `NSToolbarItemGroup` sharing one macOS 27 toolbar platter (e.g., Back / Forward buttons).
+/// Each bit `k` in `disabled_mask` disables subitem `k` independently.
+/// Returns `.Some(subitem_index)` on the frame a subitem is clicked.
+pub fn mac_toolbar_group(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    id: str,
+    label: str,
+    symbols: [str],
+    labels: [str],
+    disabled_mask: u32,
+    navigational: bool
+) -> Option<u64> needs { BkHost } {
+    let n = if symbols.len() >= labels.len() { symbols.len() } else { labels.len() }
+    if n == 0u64 { return .None }
+    let iid = fnv1a_u32(id)
+    let clicked_idx: Option<u64> = .None
+    if id.len() > 0u64 && ctx_use_mac_native_controls(ctx) {
+        let out_v: [f64; 1] = [0.0]
+        let pf = BkHost.mac_toolbar_poll_item(ctx.handle, iid, mut out_v)
+        if (pf & MTB_POLL_CLICKED) != 0u32 {
+            let idx = out_v[0].to_i64()
+            if idx >= 0i64 && idx.to_u64() < n {
+                clicked_idx = .Some(idx.to_u64())
+            }
+        }
+    }
+    let packed = ""
+    let fb_opts: Vec<str> = Vec.with_capacity(n)
+    for k in 0..n {
+        if k > 0u64 { packed.push("\t") }
+        let s = if k < symbols.len() { symbols[k] } else { "" }
+        let l = if k < labels.len() { labels[k] } else { s }
+        packed.push(s)
+        packed.push("\t")
+        packed.push(l)
+        fb_opts.push(if s.len() > 0u64 { s.clone() } else { l.clone() })
+    }
+    let eff_lbl = if label.len() > 0u64 { label } else { id }
+    let (lo, ll) = mtb_push_str(mut tb, eff_lbl)
+    let (io, il) = mtb_push_str(mut tb, packed)
+    let fl: u32 = if navigational { MTB_IFLAG_NAVIGATIONAL } else { 0u32 }
+    tb.items.push(MacToolbarItemC {
+        item_id: iid,
+        kind: MTB_ITEM_GROUP,
+        flags: fl,
+        menu_off: disabled_mask,
+        menu_count: n.to_u32(),
+        label_off: lo, label_len: ll,
+        title_off: 0u32, title_len: 0u32,
+        symbol_off: 0u32, symbol_len: 0u32,
+        tooltip_off: lo, tooltip_len: ll,
+        items_off: io, items_len: il,
+        preferred_w: 0.0,
+        value: 0.0,
+        min_val: 0.0,
+        max_val: 0.0,
+        tint_r: 0.0, tint_g: 0.0, tint_b: 0.0, tint_a: 0.0,
+        edit_rev: 0u32, _rev_pad: 0u32,
+    })
+    tb.fb_items.push(MacToolbarFallbackItem {
+        id: id.clone(), kind: MTB_ITEM_GROUP, label: eff_lbl.clone(), title: "", symbol: "",
+        options: fb_opts, placeholder: "", query: "",
+        selected: 0u64, preferred_w: 0.0,
+        value: 0.0, min_val: 0.0, max_val: 0.0, disabled_mask,
+        disabled: false, prominent: false, centered: false, navigational,
+    })
+    clicked_idx
+}
+
+/// Adds a real `NSSegmentedControl` (`NSControlSizeExtraLarge`, `NSSegmentStyleAutomatic`) inside an
+/// `NSToolbarItem` with automatic narrow-window overflow submenu and inactive-window dimming.
+/// Prefix an option with `"sf:"` (e.g. `"sf:list.bullet"`) to display an SF Symbol segment.
+/// Updates `selected_idx` in place and returns `true` when changed.
+pub fn mac_toolbar_segmented_item(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    id: str,
+    label: str,
+    options: [str],
+    mut selected_idx: u64,
+    centered: bool,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let n = options.len()
+    if n == 0u64 { return false }
+    let iid = fnv1a_u32(id)
+    let changed = false
+    if id.len() > 0u64 && ctx_use_mac_native_controls(ctx) {
+        let out_v: [f64; 1] = [0.0]
+        let pf = BkHost.mac_toolbar_poll_item(ctx.handle, iid, mut out_v)
+        if (pf & MTB_POLL_CHANGED) != 0u32 {
+            let ni = out_v[0].to_i64()
+            let u = if ni < 0i64 { 0u64 } else if ni.to_u64() >= n { n - 1u64 } else { ni.to_u64() }
+            if u != selected_idx {
+                selected_idx = u
+                changed = true
+            }
+        }
+    }
+    let joined = ""
+    let fb_opts: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        if i > 0u64 { joined.push("\t") }
+        joined.push(options[i])
+        fb_opts.push(options[i].clone())
+    }
+    let eff_lbl = if label.len() > 0u64 { label } else { id }
+    let (lo, ll) = mtb_push_str(mut tb, eff_lbl)
+    let (io, il) = mtb_push_str(mut tb, joined)
+    let fl: u32 = 0u32
+    if disabled { fl = fl | MTB_IFLAG_DISABLED }
+    if centered { fl = fl | MTB_IFLAG_CENTERED }
+    let clamped = if selected_idx < n { selected_idx } else { 0u64 }
+    tb.items.push(MacToolbarItemC {
+        item_id: iid,
+        kind: MTB_ITEM_SEGMENTED,
+        flags: fl,
+        menu_off: 0u32,
+        menu_count: 0u32,
+        label_off: lo, label_len: ll,
+        title_off: 0u32, title_len: 0u32,
+        symbol_off: 0u32, symbol_len: 0u32,
+        tooltip_off: lo, tooltip_len: ll,
+        items_off: io, items_len: il,
+        preferred_w: 0.0,
+        value: clamped.to_f64(),
+        min_val: 0.0,
+        max_val: 0.0,
+        tint_r: 0.0, tint_g: 0.0, tint_b: 0.0, tint_a: 0.0,
+        edit_rev: 0u32, _rev_pad: 0u32,
+    })
+    tb.fb_items.push(MacToolbarFallbackItem {
+        id: id.clone(), kind: MTB_ITEM_SEGMENTED, label: eff_lbl.clone(), title: "", symbol: "",
+        options: fb_opts, placeholder: "", query: "",
+        selected: clamped, preferred_w: 0.0,
+        value: clamped.to_f64(), min_val: 0.0, max_val: 0.0, disabled_mask: 0u32,
+        disabled, prominent: false, centered, navigational: false,
+    })
+    changed
+}
+
+/// Adds a real macOS `NSSearchToolbarItem` (native collapsing/expanding toolbar search field,
+/// Escape clears & ends search interaction, growable UTF-8 buffer with no length cap, app-driven
+/// query overrides while focused). Updates `query` in place and returns `true` when changed.
+/// Revision-tracked variant of `mac_toolbar_search`: passes `edit_rev` to AppKit so stale echoes
+/// never clobber fast typing while programmatic overrides (uppercase, clear, filter) still win.
+pub fn mac_toolbar_search_rev(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    id: str,
+    placeholder: str,
+    mut query: str,
+    preferred_w: f32,
+    disabled: bool,
+    mut edit_rev: u32
+) -> bool needs { BkHost } {
+    let iid = fnv1a_u32(id)
+    let changed = false
+    if id.len() > 0u64 && ctx_use_mac_native_controls(ctx) {
+        let out_fl: [u32; 1] = [0u32]
+        let empty_b: Vec<u8> = Vec.new()
+        let full_len = BkHost.mac_toolbar_poll_search(ctx.handle, iid, mut out_fl, mut empty_b)
+        let poll_rev = (out_fl[0] >> MTB_POLL_REV_SHIFT) & MTB_POLL_REV_MASK
+        let poll_is_newer = poll_rev == 0u32 || poll_rev != edit_rev
+        if (out_fl[0] & MTB_POLL_CHANGED) != 0u32 && poll_is_newer {
+            if full_len == 0u32 {
+                if poll_rev != 0u32 { edit_rev = poll_rev }
+                if query.len() > 0u64 {
+                    query = ""
+                    changed = true
+                }
+            } else {
+                let buf: Vec<u8> = Vec.with_capacity(full_len.to_u64())
+                for _ in 0..full_len.to_u64() { buf.push(0u8) }
+                let fl2: [u32; 1] = [0u32]
+                let n2 = BkHost.mac_toolbar_poll_search(ctx.handle, iid, mut fl2, mut buf)
+                let poll_rev2 = (fl2[0] >> MTB_POLL_REV_SHIFT) & MTB_POLL_REV_MASK
+                let eff_rev = if poll_rev2 != 0u32 { poll_rev2 } else { poll_rev }
+                if eff_rev != 0u32 { edit_rev = eff_rev }
+                let got = bytes_to_str_lossy(buf.view_of(), n2.to_u64())
+                if got != query {
+                    query = got
+                    changed = true
+                }
+            }
+        } else if poll_rev != 0u32 && edit_rev == 0u32 {
+            edit_rev = poll_rev
+        }
+    }
+    let eff_lbl = if placeholder.len() > 0u64 { placeholder } else { "Search" }
+    let packed = "${placeholder}\t${query}"
+    let (lo, ll) = mtb_push_str(mut tb, eff_lbl)
+    let (io, il) = mtb_push_str(mut tb, packed)
+    let fl: u32 = if disabled { MTB_IFLAG_DISABLED } else { 0u32 }
+    tb.items.push(MacToolbarItemC {
+        item_id: iid,
+        kind: MTB_ITEM_SEARCH,
+        flags: fl,
+        menu_off: 0u32,
+        menu_count: 0u32,
+        label_off: lo, label_len: ll,
+        title_off: 0u32, title_len: 0u32,
+        symbol_off: 0u32, symbol_len: 0u32,
+        tooltip_off: lo, tooltip_len: ll,
+        items_off: io, items_len: il,
+        preferred_w,
+        value: 0.0,
+        min_val: 0.0,
+        max_val: 0.0,
+        tint_r: 0.0, tint_g: 0.0, tint_b: 0.0, tint_a: 0.0,
+        edit_rev, _rev_pad: 0u32,
+    })
+    tb.fb_items.push(MacToolbarFallbackItem {
+        id: id.clone(), kind: MTB_ITEM_SEARCH, label: eff_lbl.clone(), title: "", symbol: "magnifyingglass",
+        options: Vec.new(), placeholder: placeholder.clone(), query: query.clone(),
+        selected: 0u64, preferred_w,
+        value: 0.0, min_val: 0.0, max_val: 0.0, disabled_mask: 0u32,
+        disabled, prominent: false, centered: false, navigational: false,
+    })
+    changed
+}
+
+pub fn mac_toolbar_search(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    id: str,
+    placeholder: str,
+    mut query: str,
+    preferred_w: f32,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let rev: u32 = 0u32
+    mac_toolbar_search_rev(mut tb, ctx, id, placeholder, mut query, preferred_w, disabled, mut rev)
+}
+
+/// Adds a real `NSMenuToolbarItem` (native pull-down `NSMenu` in toolbar platter).
+/// Returns `.Some(selected_menu_item_id)` on the frame an item was chosen (in addition to
+/// emitting `EV_HOSTED_NAV_ACTION` with `b = HNAV_ACTION_MENU`).
+pub fn mac_toolbar_menu(
+    mut tb: MacToolbarBuilder,
+    ctx: RenderContext,
+    id: str,
+    label: str,
+    title: str,
+    symbol: str,
+    menu: ContextMenuBuilder,
+    show_indicator: bool,
+    disabled: bool
+) -> Option<u32> needs { BkHost } {
+    let iid = fnv1a_u32(id)
+    let chosen: Option<u32> = .None
+    if id.len() > 0u64 && ctx_use_mac_native_controls(ctx) {
+        let out_v: [f64; 1] = [0.0]
+        let pf = BkHost.mac_toolbar_poll_item(ctx.handle, iid, mut out_v)
+        if (pf & MTB_POLL_CLICKED) != 0u32 {
+            chosen = .Some(out_v[0].to_i64().to_u32())
+        }
+    }
+    let (mo, mc) = mtb_append_menu(mut tb, menu)
+    let eff_lbl = if label.len() > 0u64 { label } else if title.len() > 0u64 { title } else { id }
+    let (lo, ll) = mtb_push_str(mut tb, eff_lbl)
+    let (to, tl) = mtb_push_str(mut tb, title)
+    let (so, sl) = mtb_push_str(mut tb, symbol)
+    let fl: u32 = 0u32
+    if disabled { fl = fl | MTB_IFLAG_DISABLED }
+    if !show_indicator { fl = fl | MTB_IFLAG_NO_INDICATOR }
+    tb.items.push(MacToolbarItemC {
+        item_id: iid,
+        kind: MTB_ITEM_MENU,
+        flags: fl,
+        menu_off: mo,
+        menu_count: mc,
+        label_off: lo, label_len: ll,
+        title_off: to, title_len: tl,
+        symbol_off: so, symbol_len: sl,
+        tooltip_off: lo, tooltip_len: ll,
+        items_off: 0u32, items_len: 0u32,
+        preferred_w: 0.0,
+        value: 0.0,
+        min_val: 0.0,
+        max_val: 0.0,
+        tint_r: 0.0, tint_g: 0.0, tint_b: 0.0, tint_a: 0.0,
+        edit_rev: 0u32, _rev_pad: 0u32,
+    })
+    tb.fb_items.push(MacToolbarFallbackItem {
+        id: id.clone(), kind: MTB_ITEM_MENU, label: eff_lbl.clone(), title: title.clone(), symbol: symbol.clone(),
+        options: Vec.new(), placeholder: "", query: "",
+        selected: 0u64, preferred_w: 0.0,
+        value: 0.0, min_val: 0.0, max_val: 0.0, disabled_mask: 0u32,
+        disabled, prominent: false, centered: false, navigational: false,
+    })
+    chosen
+}
+
+priv fn mtb_push_spacer(mut tb: MacToolbarBuilder, kind: u32) {
+    tb.items.push(MacToolbarItemC {
+        item_id: 0u32, kind, flags: 0u32,
+        menu_off: 0u32, menu_count: 0u32,
+        label_off: 0u32, label_len: 0u32,
+        title_off: 0u32, title_len: 0u32,
+        symbol_off: 0u32, symbol_len: 0u32,
+        tooltip_off: 0u32, tooltip_len: 0u32,
+        items_off: 0u32, items_len: 0u32,
+        preferred_w: 0.0, value: 0.0, min_val: 0.0, max_val: 0.0,
+        tint_r: 0.0, tint_g: 0.0, tint_b: 0.0, tint_a: 0.0,
+        edit_rev: 0u32, _rev_pad: 0u32,
+    })
+    tb.fb_items.push(MacToolbarFallbackItem {
+        id: "", kind, label: "", title: "", symbol: "",
+        options: Vec.new(), placeholder: "", query: "",
+        selected: 0u64, preferred_w: 0.0,
+        value: 0.0, min_val: 0.0, max_val: 0.0, disabled_mask: 0u32,
+        disabled: false, prominent: false, centered: false, navigational: false,
+    })
+}
+
+/// Inserts an `NSToolbarFlexibleSpaceItemIdentifier` spacer.
+pub fn mac_toolbar_flexible_space(mut tb: MacToolbarBuilder) {
+    mtb_push_spacer(mut tb, MTB_ITEM_FLEX_SPACE)
+}
+
+/// Inserts a fixed `NSToolbarSpaceItemIdentifier` spacer (also separates adjacent macOS 27 toolbar platters).
+pub fn mac_toolbar_space(mut tb: MacToolbarBuilder) {
+    mtb_push_spacer(mut tb, MTB_ITEM_SPACE)
+}
+
+/// Inserts an `NSToolbarSidebarTrackingSeparatorItemIdentifier`.
+///
+/// The sidebar button (`mac_toolbar_toggle_sidebar`) goes right before it, with no flexible space in front of the button. Then
+/// the button stands beside the traffic lights whether the sidebar is open or closed, and stays under the mouse: a second
+/// click opens again what the first one closed. SwiftUI's own order has the space and puts the button at the sidebar's edge.
+/// Never add or remove a flexible space here while the sidebar slides: the button jumps in the first frame, before the
+/// sidebar has moved. The items before the separator are the same in every frame, open or closed.
+pub fn mac_toolbar_sidebar_separator(mut tb: MacToolbarBuilder) {
+    mtb_push_spacer(mut tb, MTB_ITEM_SIDEBAR_TRACK)
+}
+
+/// Inserts an `NSToolbarInspectorTrackingSeparatorItemIdentifier`.
+pub fn mac_toolbar_inspector_separator(mut tb: MacToolbarBuilder) {
+    mtb_push_spacer(mut tb, MTB_ITEM_INSPECTOR_TRACK)
+}
+
+/// Queries the current live hosted macOS `NSToolbar` layout (active flag & height in points).
+pub fn mac_toolbar_layout(ctx: RenderContext) -> MacToolbarLayout needs { BkHost } {
+    let out: [MacToolbarLayout; 1] = [MacToolbarLayout.zero()]
+    BkHost.mac_toolbar_layout(ctx.handle, mut out)
+    out[0]
+}
+
+/// Disables the hosted `NSToolbar` items and restores `NSWindowTitleHidden` (e.g. for custom chrome pages).
+pub fn mac_toolbar_disable(ctx: RenderContext) needs { BkHost } {
+    let cfg: [MacToolbarConfigC; 1] = [MacToolbarConfigC {
+        flags: 0u32,
+        separator_style: MTB_SEP_NONE,
+        title_off: 0u32, title_len: 0u32,
+        subtitle_off: 0u32, subtitle_len: 0u32,
+    }]
+    let empty_it: Vec<MacToolbarItemC> = Vec.new()
+    let empty_mn: Vec<ContextMenuItem> = Vec.new()
+    let empty_st: Vec<u8> = Vec.new()
+    BkHost.mac_toolbar_sync(ctx.handle, cfg, empty_it.view_of(), empty_mn.view_of(), empty_st.view_of())
+}
+
+priv fn mtb_draw_fallback_item(
+    mut ctx: RenderContext,
+    it: MacToolbarFallbackItem,
+    x: f32,
+    cy: f32,
+    w: f32
+) needs { BkHost } {
+    let h: f32 = 32.0
+    let y: f32 = cy - h * 0.5
+    let r = Rect.new(x, y, w, h)
+    if it.kind == MTB_ITEM_SEGMENTED && it.options.len() > 0u64 {
+        let prev_drawn = ctx.prefer_drawn_controls
+        ctx.prefer_drawn_controls = true
+        mac_toolbar_segmented(mut ctx, it.id, r, it.options.view_of(), it.selected, it.disabled)
+        ctx.prefer_drawn_controls = prev_drawn
+    } else if it.kind == MTB_ITEM_SLIDER {
+        let span = if it.max_val > it.min_val { it.max_val - it.min_val } else { 1.0 }
+        let norm = ((it.value - it.min_val) / span).to_f32()
+        let prev_drawn = ctx.prefer_drawn_controls
+        ctx.prefer_drawn_controls = true
+        mac_slider(mut ctx, it.id, it.label, r, norm, 0.0, 0u64, it.disabled)
+        ctx.prefer_drawn_controls = prev_drawn
+    } else if it.kind == MTB_ITEM_GROUP && it.options.len() > 0u64 {
+        let bg = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.06) } else { Color.rgba(1.0, 1.0, 1.0, 0.10) }
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, r, bg, h * 0.5, 0.75, ctx.palette.glass_border)
+        let n = it.options.len()
+        let sw = w / n.to_f32()
+        for k in 0..n {
+            let sub_r = Rect.new(r.x + sw * k.to_f32(), r.y, sw, r.h)
+            let sub_dis = it.disabled || ((it.disabled_mask & (1u32 << k.to_u32())) != 0u32)
+            let col = if sub_dis { ctx.palette.text_tertiary } else { ctx.palette.text_primary }
+            ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, it.options[k], sub_r.x + sub_r.w * 0.5, cy, 13.0, 500u32, col, VIBRANCY_NONE)
+            let hr = HitRegion.new("${it.id}_${k}", sub_r, 58, AX_ROLE_BUTTON, it.options[k])
+            hr.disabled = sub_dis; hr.cursor = CURSOR_POINTER
+            ctx_add_hit(mut ctx, hr)
+        }
+    } else if it.kind == MTB_ITEM_SEARCH {
+        let bg = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.06) } else { Color.rgba(1.0, 1.0, 1.0, 0.10) }
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, r, bg, h * 0.5, 0.75, ctx.palette.glass_border)
+        ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, "magnifyingglass", r.x + 15.0, cy, 12.0, 500u32, ctx.palette.text_secondary, VIBRANCY_NONE)
+        let txt = if it.query.len() > 0u64 { it.query } else { it.placeholder }
+        let col = if it.query.len() > 0u64 { ctx.palette.text_primary } else { ctx.palette.text_tertiary }
+        let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, txt, r.x + 28.0, r.y + 8.0, w - 38.0, 13.0, 400u32, false, col, VIBRANCY_NONE)
+        let hr = HitRegion.new(it.id, r, 58, AX_ROLE_TEXT_FIELD, it.label)
+        hr.disabled = it.disabled; hr.cursor = CURSOR_IBEAM
+        ctx_add_hit(mut ctx, hr)
+    } else {
+        let prev_drawn = ctx.prefer_drawn_controls
+        ctx.prefer_drawn_controls = true
+        let sty = if it.prominent { ButtonStyleKind.Prominent } else { ButtonStyleKind.Glass }
+        let sym = if it.title.len() > 0u64 || it.symbol.len() > 0u64 { it.symbol } else { "ellipsis.circle" }
+        let label = if it.title.len() > 0u64 { it.title } else { it.label }
+        let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+        mac_push_button_a11y(mut ctx, layer, it.id, r, it.title, sym, label, sty, it.disabled)
+        ctx.prefer_drawn_controls = prev_drawn
+    }
+}
+
+priv fn mtb_fallback_item_width(mut ctx: RenderContext, it: MacToolbarFallbackItem) -> f32 needs { BkHost } {
+    if it.kind == MTB_ITEM_SPACE { return 12.0 }
+    if it.kind == MTB_ITEM_SLIDER {
+        return if it.preferred_w > 24.0 { it.preferred_w } else { 96.0 }
+    }
+    if it.kind == MTB_ITEM_GROUP {
+        let n = it.options.len()
+        return if n > 0u64 { n.to_f32() * 34.0 } else { 34.0 }
+    }
+    if it.kind == MTB_ITEM_SEARCH {
+        return if it.preferred_w > 60.0 { it.preferred_w } else { 190.0 }
+    }
+    if it.kind == MTB_ITEM_SEGMENTED {
+        let total: f32 = 12.0
+        for i in 0..it.options.len() {
+            let sz = ctx_measure_text(mut ctx, it.options[i], 13.0, 500u32, false)
+            total = total + sz.w + 22.0
+        }
+        return if total > 64.0 { total } else { 64.0 }
+    }
+    if it.title.len() > 0u64 {
+        let sz = ctx_measure_text(mut ctx, it.title, 13.0, 500u32, false)
+        return sz.w + 24.0
+    }
+    34.0
+}
+
+/// Finishes and syncs the hosted macOS `NSToolbar` (0.000 ms early return when unchanged on live
+/// windows). On headless/offscreen windows or when `ctx.prefer_drawn_controls` is `true`, draws
+/// a faithful BloodKit fallback toolbar in `LAYER_GLASS_CHROME` and registers hit regions.
+/// Returns the live `MacToolbarLayout` (`active`, `height_pt`, `content_top_y`).
+pub fn mac_toolbar_end(mut ctx: RenderContext, tb: MacToolbarBuilder) -> MacToolbarLayout needs { BkHost } {
+    if ctx_use_mac_native_controls(ctx) {
+        let fl: u32 = 0u32
+        if tb.enabled { fl = fl | MTB_ENABLED }
+        if tb.compact { fl = fl | MTB_COMPACT }
+        if tb.show_title { fl = fl | MTB_SHOW_TITLE }
+        if tb.light_mode { fl = fl | MTB_LIGHT_MODE }
+        if tb.show_labels { fl = fl | MTB_SHOW_LABELS }
+        let cfg: [MacToolbarConfigC; 1] = [MacToolbarConfigC {
+            flags: fl,
+            separator_style: tb.separator_style,
+            title_off: tb.title_off, title_len: tb.title_len,
+            subtitle_off: tb.subtitle_off, subtitle_len: tb.subtitle_len,
+        }]
+        let sb = std.bytes.of_str(tb.strings)
+        BkHost.mac_toolbar_sync(ctx.handle, cfg, tb.items.view_of(), tb.menu_items.view_of(), sb.view_of())
+        return mac_toolbar_layout(ctx)
+    }
+
+    // Headless / offscreen / prefer_drawn_controls fallback toolbar
+    let bar_h: f32 = if tb.compact { 38.0 } else { 52.0 }
+    let cy: f32 = bar_h * 0.5
+    let vw: f32 = if ctx.viewport.w > 1.0 { ctx.viewport.w } else { 960.0 }
+    ctx_add_titlebar_drag_region(mut ctx, Rect.new(0.0, 0.0, vw, bar_h))
+
+    if tb.separator_style == MTB_SEP_LINE || tb.separator_style == MTB_SEP_SHADOW {
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(0.0, bar_h - 1.0, vw, 1.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
+    }
+
+    let lx: f32 = 84.0 // clear traffic lights
+    let rx: f32 = vw - 14.0
+    let split_idx: u64 = tb.fb_items.len()
+    for i in 0..tb.fb_items.len() {
+        if tb.fb_items[i].kind == MTB_ITEM_FLEX_SPACE {
+            split_idx = i
+            break
+        }
+    }
+
+    // Leading navigational items first, then window title/subtitle, then remaining leading items
+    for i in 0..split_idx {
+        let it = tb.fb_items[i].clone()
+        if it.navigational && !it.centered && it.kind != MTB_ITEM_SIDEBAR_TRACK && it.kind != MTB_ITEM_INSPECTOR_TRACK {
+            let iw = mtb_fallback_item_width(mut ctx, it.clone())
+            mtb_draw_fallback_item(mut ctx, it, lx, cy, iw)
+            lx = lx + iw + 8.0
+        }
+    }
+    if tb.show_title && tb.title.len() > 0u64 {
+        let t_sz = ctx_measure_text(mut ctx, tb.title, 15.0, 700u32, false)
+        if tb.subtitle.len() > 0u64 {
+            let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, tb.title, lx, cy - 15.0, 15.0, 700u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+            let s_sz = ctx_measure_text(mut ctx, tb.subtitle, 11.0, 500u32, false)
+            let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, tb.subtitle, lx, cy + 3.0, 11.0, 500u32, false, ctx.palette.text_secondary, VIBRANCY_NONE)
+            let tw = if t_sz.w > s_sz.w { t_sz.w } else { s_sz.w }
+            lx = lx + tw + 16.0
+        } else {
+            let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, tb.title, lx, cy - t_sz.h * 0.5, 15.0, 700u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+            lx = lx + t_sz.w + 16.0
+        }
+    }
+    for i in 0..split_idx {
+        let it = tb.fb_items[i].clone()
+        if !it.navigational && !it.centered && it.kind != MTB_ITEM_FLEX_SPACE && it.kind != MTB_ITEM_SIDEBAR_TRACK && it.kind != MTB_ITEM_INSPECTOR_TRACK {
+            if it.kind == MTB_ITEM_SPACE {
+                lx = lx + 10.0
+            } else {
+                let iw = mtb_fallback_item_width(mut ctx, it.clone())
+                mtb_draw_fallback_item(mut ctx, it, lx, cy, iw)
+                lx = lx + iw + 8.0
+            }
+        }
+    }
+
+    // Centered items
+    let center_total: f32 = 0.0
+    for i in 0..tb.fb_items.len() {
+        let it = tb.fb_items[i].clone()
+        if it.centered {
+            let iw = mtb_fallback_item_width(mut ctx, it)
+            if center_total > 0.0 { center_total = center_total + 8.0 }
+            center_total = center_total + iw
+        }
+    }
+    if center_total > 0.0 {
+        let cx: f32 = (vw - center_total) * 0.5
+        for i in 0..tb.fb_items.len() {
+            let it = tb.fb_items[i].clone()
+            if it.centered {
+                let iw = mtb_fallback_item_width(mut ctx, it.clone())
+                mtb_draw_fallback_item(mut ctx, it, cx, cy, iw)
+                cx = cx + iw + 8.0
+            }
+        }
+    }
+
+    // Trailing items (right-to-left after flexible space)
+    if split_idx < tb.fb_items.len() {
+        let j: u64 = tb.fb_items.len()
+        while j > split_idx + 1u64 {
+            j = j - 1u64
+            let it = tb.fb_items[j].clone()
+            if it.centered || it.kind == MTB_ITEM_FLEX_SPACE || it.kind == MTB_ITEM_SIDEBAR_TRACK || it.kind == MTB_ITEM_INSPECTOR_TRACK {
+                continue
+            }
+            if it.kind == MTB_ITEM_SPACE {
+                rx = rx - 10.0
+                continue
+            }
+            let iw = mtb_fallback_item_width(mut ctx, it.clone())
+            rx = rx - iw
+            mtb_draw_fallback_item(mut ctx, it, rx, cy, iw)
+            rx = rx - 8.0
+        }
+    }
+
+    MacToolbarLayout { active: 0u32, height_pt: bar_h, content_top_y: bar_h, pad: 0u32 }
+}
+
+// ----------------------------------------------------------------------------
+// Native AppKit Sidebar Builders (Full-Height on macOS 27 / Floating on macOS 26)
+// ----------------------------------------------------------------------------
+
+/// Begins rendering the system-native AppKit Sidebar. Returns the inner rect below the stoplight header.
+pub fn mac_sidebar_begin(st: SplitChromeState, mut ctx: RenderContext, lay: ChromeLayout) -> Rect needs { BkHost } {
+    if !lay.sidebar_visible { return Rect.zero() }
+    let sb = lay.sidebar
+    let rad = lay.pane_radius
+
+    if lay.hosted_split {
+        // Punch transparent cutout in Metal over AppKit's live sidebar glass + 1pt divider
+        ctx_add_cutout(mut ctx, Rect.new(sb.x, sb.y, sb.w + 1.0, sb.h), 0.0, 1.0)
+        ctx.over_clear = true
+    } else {
+        if lay.floating_panes {
+            ctx_add_shadow(mut ctx, LAYER_GLASS_CHROME, sb, rad, 14.0, 4.0, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.10 } else { 0.34 }), false)
+        }
+        if st.desktop_glass {
+            ctx_add_cutout(mut ctx, sb, rad, 1.0)
+            ctx_add_native_glass(mut ctx, 9001u32, sb, rad, 1.0, if lay.floating_panes { GLASS_STYLE_REGULAR } else { GLASS_STYLE_SIDEBAR_VE })
+        } else {
+            ctx_add_apple_material(mut ctx, LAYER_GLASS_CHROME, sb, rad, 0u32)
+        }
+        if lay.floating_panes {
+            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, sb, Color.clear(), rad, 0.75, ctx.palette.glass_border)
+        } else {
+            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(sb.x + sb.w - 1.0, sb.y, 1.0, sb.h), ctx.palette.divider, 0.0, 0.0, Color.clear())
+        }
+    }
+
+    ctx_push_clip(mut ctx, sb)
+    ctx_push_layer(mut ctx, LAYER_GLASS_CHROME)
+
+    if !lay.hosted_split {
+        let btn_y: f32 = if lay.floating_panes { sb.y + 8.0 } else { sb.y + 13.0 }
+        mac_push_button_a11y(mut ctx, LAYER_GLASS_CHROME, "__bk_toggle_sidebar", Rect.new(sb.x + sb.w - 38.0, btn_y, 28.0, 26.0), "", "sidebar.left", "Toggle Sidebar", ButtonStyleKind.Subtle, false)
+    }
+
+    let top_off: f32 = if lay.hosted_split {
+        if lay.sidebar_safe_top > 1.0 { lay.sidebar_safe_top } else { 52.0 }
+    } else if lay.floating_panes {
+        46.0
+    } else {
+        52.0
+    }
+    let bot_ins: f32 = if st.sidebar_bottom_inset > 0.0 { st.sidebar_bottom_inset } else { 0.0 }
+    let avail_h: f32 = sb.h - top_off - bot_ins
+    Rect.new(sb.x, sb.y + top_off, sb.w, if avail_h > 1.0 { avail_h } else { 1.0 })
+}
+
+/// Returns the reserved bottom area inside the sidebar when `st.sidebar_bottom_inset > 0`
+/// (e.g. for a persistent mini-player or status dock beneath the sidebar scroll list).
+pub fn mac_sidebar_bottom_rect(st: SplitChromeState, lay: ChromeLayout) -> Rect {
+    if !lay.sidebar_visible || st.sidebar_bottom_inset <= 0.0 { return Rect.zero() }
+    let sb = lay.sidebar
+    let h = if st.sidebar_bottom_inset > sb.h { sb.h } else { st.sidebar_bottom_inset }
+    Rect.new(sb.x, sb.y + sb.h - h, sb.w, h)
+}
+
+pub fn mac_sidebar_section(mut ctx: RenderContext, id: str, y: f32, inner: Rect, title: str, expanded: bool) -> f32 needs { BkHost } {
+    let r = Rect.new(inner.x, y, inner.w, 22.0)
+    let sub = glass_ink_secondary(ctx.is_light_mode)
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, title, r.x + 14.0, r.y + 5.0, 10.5, 700u32, false, sub, vib)
+    let chev = if expanded { "chevron.down" } else { "chevron.right" }
+    ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, chev, r.x + r.w - 16.0, r.y + r.h * 0.5, 8.5, 700u32, sub, vib)
+    let hr = HitRegion.new(id, r, 55, AX_ROLE_BUTTON, title)
+    hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+    y + 24.0
+}
+
+pub fn mac_sidebar_row(
+    mut ctx: RenderContext,
+    id: str,
+    y: f32,
+    inner: Rect,
+    symbol: str,
+    icon_tint: Color,
+    label: str,
+    count: u64,
+    selected: bool
+) -> f32 needs { BkHost } {
+    let r = Rect.new(inner.x, y, inner.w, 29.0)
+    let pill = rect_inset(r, 8.0, 1.0)
+    let hov = ctx.hovered_id == id
+    let vib = glass_vibrancy(ctx.is_light_mode)
+
+    if selected {
+        // macOS 27 Liquid Glass sidebar selection: soft translucent neutral pill + bold text (not solid accent fill)
+        let sel_bg = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.095) } else { Color.rgba(1.0, 1.0, 1.0, 0.145) }
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, pill, sel_bg, 9.0, 0.0, Color.clear())
+    } else if hov {
+        let hbg = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.045) } else { Color.rgba(1.0, 1.0, 1.0, 0.065) }
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, pill, hbg, 9.0, 0.0, Color.clear())
+    }
+
+    let cy = r.y + r.h * 0.5
+    let tc = if selected { ctx.palette.text_primary } else { glass_ink(ctx.is_light_mode) }
+    let tv = if selected { VIBRANCY_NONE } else { vib }
+    let sc = if selected && icon_tint.a <= 0.01 { ctx.palette.accent } else { icon_tint }
+
+    if symbol.len() > 0u64 {
+        ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, symbol, pill.x + 14.0, cy, 13.0, if selected { 600u32 } else { 500u32 }, sc, VIBRANCY_NONE)
+    }
+    ctx_push_decorative(mut ctx)
+    let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, label, pill.x + 30.0, r.y + (r.h - 15.0) * 0.5, 13.0, if selected { 700u32 } else { 400u32 }, false, tc, tv)
+
+    if count > 0u64 {
+        let cs = "${count}"
+        let csz = ctx_measure_text(mut ctx, cs, 11.5, if selected { 600u32 } else { 500u32 }, true)
+        let cc = if selected { ctx.palette.text_secondary } else { glass_ink_secondary(ctx.is_light_mode) }
+        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, cs, pill.x + pill.w - csz.w - 10.0, r.y + (r.h - csz.h) * 0.5, 11.5, if selected { 600u32 } else { 500u32 }, true, cc, tv)
+    }
+    ctx_pop_decorative(mut ctx)
+
+    let hr = HitRegion.new(id, pill, 58, AX_ROLE_TAB, label)
+    hr.selected = selected; hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+    y + 30.0
+}
+
+pub fn mac_sidebar_tag_row(
+    mut ctx: RenderContext,
+    id: str,
+    y: f32,
+    inner: Rect,
+    dot_col: Color,
+    label: str,
+    count: u64,
+    selected: bool
+) -> f32 needs { BkHost } {
+    let r = Rect.new(inner.x, y, inner.w, 27.0)
+    let pill = rect_inset(r, 8.0, 1.0)
+    let hov = ctx.hovered_id == id
+    let vib = glass_vibrancy(ctx.is_light_mode)
+
+    if selected {
+        let sel_bg = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.095) } else { Color.rgba(1.0, 1.0, 1.0, 0.145) }
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, pill, sel_bg, 9.0, 0.0, Color.clear())
+    } else if hov {
+        let hbg = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.045) } else { Color.rgba(1.0, 1.0, 1.0, 0.065) }
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, pill, hbg, 9.0, 0.0, Color.clear())
+    }
+
+    let cy = r.y + r.h * 0.5
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(pill.x + 10.0, cy - 4.5, 9.0, 9.0), dot_col, 4.5, 0.5, Color.white(0.35))
+    let tc = if selected { ctx.palette.text_primary } else { glass_ink(ctx.is_light_mode) }
+    let tv = if selected { VIBRANCY_NONE } else { vib }
+    let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, label, pill.x + 28.0, r.y + (r.h - 15.0) * 0.5, 13.0, if selected { 700u32 } else { 400u32 }, false, tc, tv)
+
+    if count > 0u64 {
+        let cs = "${count}"
+        let csz = ctx_measure_text(mut ctx, cs, 11.5, if selected { 600u32 } else { 500u32 }, true)
+        let cc = if selected { ctx.palette.text_secondary } else { glass_ink_secondary(ctx.is_light_mode) }
+        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, cs, pill.x + pill.w - csz.w - 10.0, r.y + (r.h - csz.h) * 0.5, 11.5, if selected { 600u32 } else { 500u32 }, true, cc, tv)
+    }
+
+    let hr = HitRegion.new(id, pill, 58, AX_ROLE_TAB, label)
+    hr.selected = selected; hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+    y + 28.0
+}
+
+pub fn mac_sidebar_footer_meter(mut ctx: RenderContext, inner: Rect, label: str, fill_01: f32) needs { BkHost } {
+    let fy = inner.y + inner.h - 46.0
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    let sub = glass_ink_secondary(ctx.is_light_mode)
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(inner.x + 12.0, fy - 8.0, inner.w - 24.0, 1.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
+    let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, label, inner.x + 14.0, fy, 11.0, 500u32, false, sub, vib)
+    let bar_bg = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.10) } else { Color.rgba(1.0, 1.0, 1.0, 0.12) }
+    let bw = inner.w - 28.0
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(inner.x + 14.0, fy + 20.0, bw, 5.0), bar_bg, 2.5, 0.0, Color.clear())
+    let f = if fill_01 < 0.0 { 0.0 } else if fill_01 > 1.0 { 1.0 } else { fill_01 }
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(inner.x + 14.0, fy + 20.0, bw * f, 5.0), ctx.palette.accent, 2.5, 0.0, Color.clear())
+}
+
+pub fn mac_sidebar_end(mut ctx: RenderContext, lay: ChromeLayout) {
+    if !lay.sidebar_visible { return }
+    ctx_pop_layer(mut ctx)
+    ctx.over_clear = false
+    ctx_pop_clip(mut ctx)
+    if !lay.hosted_split {
+        let sb = lay.sidebar
+        let hr = HitRegion.new("__bk_edge_sidebar", Rect.new(sb.x + sb.w - 3.0, sb.y, 8.0, sb.h), 62, AX_ROLE_GROUP, "Resize Sidebar")
+        hr.cursor = CURSOR_RESIZE_EW
+        ctx_add_hit(mut ctx, hr)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Hosted Native macOS Source-List Sidebar (View-Based NSOutlineView .sourceList)
+// Lives directly inside NSSplitViewController's sidebar item: 32pt row pitch,
+// native icon/label alignment, hover-only section chevrons, inactive dimming,
+// Sidebar Icon Size (Small/Medium/Large), arrow keys, type-select, VoiceOver
+// AXOutline, native right-click context menus, and automatic drawn fallback on headless.
+// ----------------------------------------------------------------------------
+
+pub struct MacSidebarListFallbackItem {
+    pub id: str
+    pub item_id: u32
+    pub parent_id: u32
+    pub kind: u32
+    pub label: str
+    pub symbol: str
+    pub tint: Color
+    pub count: u64
+    pub expanded: bool
+    pub image: Option<TextureHandle> = .None
+}
+
+pub struct MacSidebarListBuilder {
+    pub selected_id: str
+    pub selected_hash: u32
+    pub force_selection: bool
+    pub keep_focus: bool
+    pub light_mode: bool
+    pub bottom_inset: f32
+    pub items: Vec<MacSidebarItemC>
+    pub menu_items: Vec<ContextMenuItem>
+    pub strings: str
+    pub fb_items: Vec<MacSidebarListFallbackItem>
+}
+
+pub struct MacSidebarListResult {
+    pub hosted: bool
+    pub selection_changed: bool
+    pub selected_id: str
+    pub section_toggled: bool
+    pub toggled_section_id: str
+    pub toggled_expanded: bool
+    pub menu_item_id: u32
+    pub menu_row_id: str
+}
+
+priv fn msbl_push_str(mut sb: MacSidebarListBuilder, s: str) -> (u32, u32) {
+    if s.len() == 0u64 { return (0u32, 0u32) }
+    let off = sb.strings.len().to_u32()
+    sb.strings.push(s)
+    (off, s.len().to_u32())
+}
+
+priv fn msbl_append_menu(mut sb: MacSidebarListBuilder, menu: ContextMenuBuilder) -> (u32, u32) {
+    let m_off = sb.menu_items.len().to_u32()
+    let str_base = sb.strings.len().to_u32()
+    if menu.strings.len() > 0u64 {
+        sb.strings.push(menu.strings)
+    }
+    let cnt = menu.items.len()
+    for i in 0..cnt {
+        let it = menu.items[i]
+        sb.menu_items.push(ContextMenuItem {
+            item_id: it.item_id,
+            flags: it.flags,
+            title_off: if it.title_len > 0u32 { str_base + it.title_off } else { 0u32 },
+            title_len: it.title_len,
+        })
+    }
+    (m_off, cnt.to_u32())
+}
+
+priv fn msbl_lookup_id(items: [MacSidebarListFallbackItem], hash: u32) -> str {
+    if hash == 0u32 { return "" }
+    for i in 0..items.len() {
+        if items[i].item_id == hash {
+            return items[i].id.clone()
+        }
+    }
+    ""
+}
+
+/// Begins building a native view-based macOS `NSOutlineView` (`style = .sourceList`) hosted
+/// inside the `NSSplitViewController` sidebar pane. Automatically falls back to BloodKit's
+/// drawn sidebar rows on headless/offscreen windows or when `ctx.prefer_drawn_controls` is true.
+/// Pass an empty `selected_id` when no row stands for the page being shown: nothing stays highlighted,
+/// and a click on any row then reports it.
+pub fn mac_sidebar_list_begin(
+    st: SplitChromeState,
+    ctx: RenderContext,
+    selected_id: str
+) -> MacSidebarListBuilder {
+    MacSidebarListBuilder {
+        selected_id: selected_id.clone(),
+        selected_hash: if selected_id.len() > 0u64 { fnv1a_u32(selected_id) } else { 0u32 },
+        force_selection: false,
+        keep_focus: false,
+        light_mode: ctx.is_light_mode,
+        bottom_inset: st.sidebar_bottom_inset,
+        items: Vec.new(),
+        menu_items: Vec.new(),
+        strings: "",
+        fb_items: Vec.new(),
+    }
+}
+
+/// Leaves the keyboard with the canvas when a row is clicked, for apps whose own keys (space to play,
+/// arrows through a list) should go on working. The rows then don't take arrow keys or type-select.
+pub fn mac_sidebar_list_keep_focus(mut sb: MacSidebarListBuilder, keep: bool) { sb.keep_focus = keep }
+
+/// Adds a collapsible section header to `sb` and returns its section handle (`u32`) to pass
+/// to `mac_sidebar_list_item` / `mac_sidebar_list_tag`.
+pub fn mac_sidebar_list_section_ex(
+    mut sb: MacSidebarListBuilder,
+    id: str,
+    title: str,
+    expanded: bool,
+    collapsible: bool
+) -> u32 {
+    let iid = fnv1a_u32(id)
+    let (lo, ll) = msbl_push_str(mut sb, title)
+    let fl: u32 = (if expanded { MSBL_IFLAG_EXPANDED } else { 0u32 })
+        | (if collapsible { MSBL_IFLAG_COLLAPSIBLE } else { 0u32 })
+    sb.items.push(MacSidebarItemC {
+        item_id: iid,
+        parent_id: 0u32,
+        kind: MSBL_ITEM_SECTION,
+        flags: fl,
+        label_off: lo, label_len: ll,
+        symbol_off: 0u32, symbol_len: 0u32,
+        badge_off: 0u32, badge_len: 0u32,
+        menu_off: 0u32, menu_count: 0u32,
+        tint_r: 0.0, tint_g: 0.0, tint_b: 0.0, tint_a: 0.0,
+        image_tex: 0u32, pad: 0u32,
+    })
+    sb.fb_items.push(MacSidebarListFallbackItem {
+        id: id.clone(), item_id: iid, parent_id: 0u32, kind: MSBL_ITEM_SECTION,
+        label: title.clone(), symbol: "", tint: Color.clear(), count: 0u64, expanded,
+    })
+    iid
+}
+
+pub fn mac_sidebar_list_section(mut sb: MacSidebarListBuilder, id: str, title: str, expanded: bool) -> u32 {
+    mac_sidebar_list_section_ex(mut sb, id, title, expanded, true)
+}
+
+/// Adds a full-featured row item (SF Symbol, optional custom tint or `Color.clear()` for native
+/// accent/inactive dimming, optional badge string, disabled flag, and optional right-click `NSMenu`).
+/// Pass `section_id = 0u32` for an unsectioned top-level row.
+pub fn mac_sidebar_list_item_ex(
+    mut sb: MacSidebarListBuilder,
+    section_id: u32,
+    id: str,
+    symbol: str,
+    icon_tint: Color,
+    label: str,
+    badge: str,
+    disabled: bool,
+    menu: Option<ContextMenuBuilder>
+) {
+    let iid = fnv1a_u32(id)
+    let (lo, ll) = msbl_push_str(mut sb, label)
+    let (so, sl) = msbl_push_str(mut sb, symbol)
+    let (bo, bl) = msbl_push_str(mut sb, badge)
+    let mo: u32 = 0u32
+    let mc: u32 = 0u32
+    if menu is .Some(m) {
+        let (o, c) = msbl_append_menu(mut sb, m)
+        mo = o; mc = c
+    }
+    let fl: u32 = 0u32
+    if icon_tint.a > 0.01 { fl = fl | MSBL_IFLAG_HAS_TINT }
+    if disabled { fl = fl | MSBL_IFLAG_DISABLED }
+    if badge.len() > 0u64 { fl = fl | MSBL_IFLAG_HAS_BADGE }
+    sb.items.push(MacSidebarItemC {
+        item_id: iid,
+        parent_id: section_id,
+        kind: MSBL_ITEM_ROW,
+        flags: fl,
+        label_off: lo, label_len: ll,
+        symbol_off: so, symbol_len: sl,
+        badge_off: bo, badge_len: bl,
+        menu_off: mo, menu_count: mc,
+        tint_r: icon_tint.r, tint_g: icon_tint.g, tint_b: icon_tint.b, tint_a: icon_tint.a,
+        image_tex: 0u32, pad: 0u32,
+    })
+    sb.fb_items.push(MacSidebarListFallbackItem {
+        id: id.clone(), item_id: iid, parent_id: section_id, kind: MSBL_ITEM_ROW,
+        label: label.clone(), symbol: symbol.clone(), tint: icon_tint, count: 0u64, expanded: false,
+    })
+}
+
+/// Adds a standard sidebar row with SF Symbol, optional custom tint (`Color.clear()` for native
+/// accent tint), label, and optional numeric badge (`count > 0`).
+pub fn mac_sidebar_list_item(
+    mut sb: MacSidebarListBuilder,
+    section_id: u32,
+    id: str,
+    symbol: str,
+    icon_tint: Color,
+    label: str,
+    count: u64
+) {
+    let badge = if count > 0u64 { "${count}" } else { "" }
+    mac_sidebar_list_item_ex(mut sb, section_id, id, symbol, icon_tint, label, badge, false, .None)
+    let n = sb.fb_items.len()
+    if n > 0u64 { sb.fb_items[n - 1u64].count = count }
+}
+
+/// Adds a sidebar row with a right-click context menu.
+pub fn mac_sidebar_list_item_menu(
+    mut sb: MacSidebarListBuilder,
+    section_id: u32,
+    id: str,
+    symbol: str,
+    icon_tint: Color,
+    label: str,
+    count: u64,
+    menu: ContextMenuBuilder
+) {
+    let badge = if count > 0u64 { "${count}" } else { "" }
+    mac_sidebar_list_item_ex(mut sb, section_id, id, symbol, icon_tint, label, badge, false, .Some(menu.clone()))
+    let n = sb.fb_items.len()
+    if n > 0u64 { sb.fb_items[n - 1u64].count = count }
+}
+
+/// Adds a sidebar row led by a small rounded picture (album art, an avatar), with an optional badge
+/// and right-click menu. While `image` is `.None` the row shows `symbol` instead.
+pub fn mac_sidebar_list_item_image(
+    mut sb: MacSidebarListBuilder,
+    section_id: u32,
+    id: str,
+    image: Option<TextureHandle>,
+    symbol: str,
+    label: str,
+    count: u64,
+    menu: Option<ContextMenuBuilder>
+) {
+    let badge = if count > 0u64 { "${count}" } else { "" }
+    mac_sidebar_list_item_ex(mut sb, section_id, id, symbol, Color.clear(), label, badge, false, menu)
+    let n = sb.items.len()
+    if n == 0u64 { return }
+    sb.fb_items[n - 1u64].count = count
+    if image is .Some(tex) {
+        sb.items[n - 1u64].image_tex = tex.id
+        sb.fb_items[n - 1u64].image = .Some(tex)
+    }
+}
+
+/// Adds a colored tag-dot row to `sb` with optional count badge and right-click context menu.
+pub fn mac_sidebar_list_tag_ex(
+    mut sb: MacSidebarListBuilder,
+    section_id: u32,
+    id: str,
+    dot_color: Color,
+    label: str,
+    count: u64,
+    menu: Option<ContextMenuBuilder>
+) {
+    let iid = fnv1a_u32(id)
+    let badge = if count > 0u64 { "${count}" } else { "" }
+    let (lo, ll) = msbl_push_str(mut sb, label)
+    let (bo, bl) = msbl_push_str(mut sb, badge)
+    let mo: u32 = 0u32
+    let mc: u32 = 0u32
+    if menu is .Some(m) {
+        let (o, c) = msbl_append_menu(mut sb, m)
+        mo = o; mc = c
+    }
+    let fl: u32 = MSBL_IFLAG_HAS_TINT | (if count > 0u64 { MSBL_IFLAG_HAS_BADGE } else { 0u32 })
+    sb.items.push(MacSidebarItemC {
+        item_id: iid,
+        parent_id: section_id,
+        kind: MSBL_ITEM_TAG,
+        flags: fl,
+        label_off: lo, label_len: ll,
+        symbol_off: 0u32, symbol_len: 0u32,
+        badge_off: bo, badge_len: bl,
+        menu_off: mo, menu_count: mc,
+        tint_r: dot_color.r, tint_g: dot_color.g, tint_b: dot_color.b, tint_a: dot_color.a,
+        image_tex: 0u32, pad: 0u32,
+    })
+    sb.fb_items.push(MacSidebarListFallbackItem {
+        id: id.clone(), item_id: iid, parent_id: section_id, kind: MSBL_ITEM_TAG,
+        label: label.clone(), symbol: "", tint: dot_color, count, expanded: false,
+    })
+}
+
+pub fn mac_sidebar_list_tag(
+    mut sb: MacSidebarListBuilder,
+    section_id: u32,
+    id: str,
+    dot_color: Color,
+    label: str,
+    count: u64
+) {
+    mac_sidebar_list_tag_ex(mut sb, section_id, id, dot_color, label, count, .None)
+}
+
+/// Finishes and syncs the hosted macOS `NSOutlineView` (`.sourceList`).
+/// On live hosted split windows, punches the Metal cutout over `lay.sidebar`, syncs the
+/// outline view in 0.003 ms when unchanged, and returns any selection / collapse / context-menu event.
+/// On headless/offscreen windows or `ctx.prefer_drawn_controls == true`, draws BloodKit's fallback sidebar.
+pub fn mac_sidebar_list_end(
+    st: SplitChromeState,
+    mut ctx: RenderContext,
+    lay: ChromeLayout,
+    sb: MacSidebarListBuilder
+) -> MacSidebarListResult needs { BkHost } {
+    if st.hosted && lay.hosted_split && ctx_use_mac_native_controls(ctx) {
+        if lay.sidebar_visible {
+            let sr = lay.sidebar
+            ctx_add_cutout(mut ctx, Rect.new(sr.x, sr.y, sr.w + 1.0, sr.h), 0.0, 1.0)
+        }
+        let fl: u32 = MSBL_ENABLED
+            | (if sb.light_mode { MSBL_LIGHT_MODE } else { 0u32 })
+            | (if sb.selected_hash != 0u32 { MSBL_HAS_SELECTION } else { 0u32 })
+            | (if sb.force_selection { MSBL_FORCE_SELECTION } else { 0u32 })
+            | (if sb.keep_focus { MSBL_KEEP_FOCUS } else { 0u32 })
+        let cfg: [MacSidebarConfigC; 1] = [MacSidebarConfigC {
+            flags: fl,
+            selected_id: sb.selected_hash,
+            bottom_inset: sb.bottom_inset,
+            pad: 0u32,
+        }]
+        let str_b = std.bytes.of_str(sb.strings)
+        BkHost.mac_sidebar_sync(ctx.handle, cfg, sb.items.view_of(), sb.menu_items.view_of(), str_b.view_of())
+
+        let pol: [MacSidebarPollC; 1] = [MacSidebarPollC.zero()]
+        BkHost.mac_sidebar_poll(ctx.handle, mut pol)
+        let pf = pol[0].flags
+        let sel_chg = (pf & MSBL_POLL_SELECTED) != 0u32
+        let tog_chg = (pf & MSBL_POLL_TOGGLED) != 0u32
+        let mnu_chg = (pf & MSBL_POLL_MENU) != 0u32
+        return MacSidebarListResult {
+            hosted: (pf & MSBL_POLL_ACTIVE) != 0u32,
+            selection_changed: sel_chg,
+            selected_id: if sel_chg { msbl_lookup_id(sb.fb_items.view_of(), pol[0].selected_id) } else { "" },
+            section_toggled: tog_chg,
+            toggled_section_id: if tog_chg { msbl_lookup_id(sb.fb_items.view_of(), pol[0].toggled_id) } else { "" },
+            toggled_expanded: pol[0].toggled_expanded != 0u32,
+            menu_item_id: if mnu_chg { pol[0].menu_item_id } else { 0u32 },
+            menu_row_id: if mnu_chg { msbl_lookup_id(sb.fb_items.view_of(), pol[0].menu_row_id) } else { "" },
+        }
+    }
+
+    // Headless / drawn fallback: draw using BloodKit's sidebar primitives
+    if lay.sidebar_visible {
+        let inner = mac_sidebar_begin(st, mut ctx, lay)
+        let y: f32 = inner.y + 4.0
+        for i in 0..sb.fb_items.len() {
+            let it = sb.fb_items[i].clone()
+            if it.kind == MSBL_ITEM_SECTION {
+                if i > 0u64 { y = y + 6.0 }
+                y = mac_sidebar_section(mut ctx, it.id, y, inner, it.label, it.expanded)
+            } else {
+                // Skip children of collapsed sections in drawn fallback
+                let vis = true
+                if it.parent_id != 0u32 {
+                    for s in 0..sb.fb_items.len() {
+                        if sb.fb_items[s].kind == MSBL_ITEM_SECTION && sb.fb_items[s].item_id == it.parent_id {
+                            if !sb.fb_items[s].expanded { vis = false }
+                            break
+                        }
+                    }
+                }
+                if vis {
+                    let is_sel = it.id == sb.selected_id
+                    if it.kind == MSBL_ITEM_TAG {
+                        y = mac_sidebar_tag_row(mut ctx, it.id, y, inner, it.tint, it.label, it.count, is_sel)
+                    } else {
+                        let row_y = y
+                        y = mac_sidebar_row(mut ctx, it.id, y, inner, if it.image is .Some(_) { "" } else { it.symbol }, it.tint, it.label, it.count, is_sel)
+                        if it.image is .Some(tex) {
+                            ctx_add_image(mut ctx, LAYER_GLASS_CHROME, Rect.new(inner.x + 12.0, row_y + 4.5, 20.0, 20.0), tex, 4.5, Color.clear(), 1.0)
+                        }
+                    }
+                }
+            }
+        }
+        mac_sidebar_end(mut ctx, lay)
+    }
+    MacSidebarListResult {
+        hosted: false,
+        selection_changed: false,
+        selected_id: "",
+        section_toggled: false,
+        toggled_section_id: "",
+        toggled_expanded: false,
+        menu_item_id: 0u32,
+        menu_row_id: "",
+    }
+}
+
+/// Hides the hosted macOS `NSOutlineView` sidebar (e.g. if an app switches to a custom drawn sidebar).
+pub fn mac_sidebar_list_disable(ctx: RenderContext) needs { BkHost } {
+    let cfg: [MacSidebarConfigC; 1] = [MacSidebarConfigC {
+        flags: 0u32, selected_id: 0u32, bottom_inset: 0.0, pad: 0u32,
+    }]
+    let empty_it: Vec<MacSidebarItemC> = Vec.new()
+    let empty_mn: Vec<ContextMenuItem> = Vec.new()
+    let empty_st: Vec<u8> = Vec.new()
+    BkHost.mac_sidebar_sync(ctx.handle, cfg, empty_it.view_of(), empty_mn.view_of(), empty_st.view_of())
+}
+
+// ----------------------------------------------------------------------------
+// Native AppKit Inspector Builders (Full-Height on macOS 27 / Floating on macOS 26)
+// ----------------------------------------------------------------------------
+
+/// The room between the sides of the inspector.
+priv fn mac_inspector_inner_w(lay: ChromeLayout) -> f32 { lay.inspector.w - 20.0 }
+
+/// Begins rendering the system-native AppKit Inspector. Returns the padded inner content rect below the header.
+pub fn mac_inspector_begin(st: SplitChromeState, mut ctx: RenderContext, lay: ChromeLayout, title: str) -> Rect needs { BkHost } {
+    if !lay.inspector_visible { return Rect.zero() }
+    let ir = lay.inspector
+    let rad = lay.pane_radius
+
+    if lay.hosted_split {
+        // When inspector_full_height is explicitly false, cover the titlebar strip above ir.y so it
+        // never shows a transparent hole through the Metal canvas.
+        if ir.y > 0.5 {
+            ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(ir.x - 1.0, 0.0, ir.w + 1.0, ir.y), ctx.palette.canvas_bg, 0.0, 0.0, Color.clear())
+        }
+        // Punch transparent cutout in Metal over AppKit's live inspector surface + 1pt divider
+        ctx_add_cutout(mut ctx, Rect.new(ir.x - 1.0, ir.y, ir.w + 1.0, ir.h), 0.0, 1.0)
+        ctx.over_clear = true
+    } else {
+        if lay.floating_panes {
+            ctx_add_shadow(mut ctx, LAYER_GLASS_CHROME, ir, rad, 14.0, 4.0, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.10 } else { 0.34 }), false)
+        }
+        if st.desktop_glass {
+            ctx_add_cutout(mut ctx, ir, rad, 1.0)
+            ctx_add_native_glass(mut ctx, 9002u32, ir, rad, 1.0, if lay.floating_panes { GLASS_STYLE_REGULAR } else { GLASS_STYLE_SIDEBAR_VE })
+        } else {
+            ctx_add_apple_material(mut ctx, LAYER_GLASS_CHROME, ir, rad, 0u32)
+        }
+        if lay.floating_panes {
+            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, ir, Color.clear(), rad, 0.75, ctx.palette.glass_border)
+        } else {
+            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(ir.x, ir.y, 1.0, ir.h), ctx.palette.divider, 0.0, 0.0, Color.clear())
+        }
+    }
+
+    ctx_push_clip(mut ctx, ir)
+    ctx_push_layer(mut ctx, LAYER_GLASS_CHROME)
+
+    let pad_x: f32 = 10.0
+    if lay.hosted_split {
+        let base_top: f32 = if lay.inspector_safe_top > 1.0 { lay.inspector_safe_top } else { 10.0 }
+        let top_off: f32 = base_top
+        if title.len() > 0u64 {
+            let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, title, ir.x + 14.0, ir.y + base_top, 13.5, 700u32, false, glass_ink(ctx.is_light_mode), glass_vibrancy(ctx.is_light_mode))
+            top_off = base_top + 26.0
+        }
+        let avail_h: f32 = ir.h - top_off
+        return Rect.new(ir.x + pad_x, ir.y + top_off, mac_inspector_inner_w(lay), if avail_h > 1.0 { avail_h } else { 1.0 })
+    }
+
+    let hdr_y: f32 = if lay.floating_panes { ir.y + 13.0 } else { ir.y + 18.0 }
+    let btn_y: f32 = if lay.floating_panes { ir.y + 8.0 } else { ir.y + 13.0 }
+    let top_off: f32 = if lay.floating_panes { 42.0 } else { 48.0 }
+
+    let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, title, ir.x + 16.0, hdr_y, 13.5, 700u32, false, glass_ink(ctx.is_light_mode), glass_vibrancy(ctx.is_light_mode))
+    mac_push_button_a11y(mut ctx, LAYER_GLASS_CHROME, "__bk_toggle_inspector", Rect.new(ir.x + ir.w - 38.0, btn_y, 28.0, 26.0), "", "sidebar.right", "Toggle Inspector", ButtonStyleKind.Subtle, false)
+
+    Rect.new(ir.x + pad_x, ir.y + top_off, mac_inspector_inner_w(lay), ir.h - top_off)
+}
+
+/// Measured macOS 27 SwiftUI grouped inspector row height (`37.0 pt`).
+pub const MAC_INSPECTOR_ROW_H: f32 = 37.0
+
+/// Measured macOS 27 SwiftUI grouped inspector right-aligned slider width (`137.0 pt`).
+pub const MAC_INSPECTOR_SLIDER_W: f32 = 137.0
+
+/// Computes the intrinsic label-fitted width for an inspector segmented/tab control (`Info | Notes` = 120pt, 60pt each).
+pub fn mac_inspector_segmented_width(mut ctx: RenderContext, labels: [str], symbols: [str]) -> f32 needs { BkHost } {
+    let n = labels.len()
+    if n == 0u64 { return 0.0 }
+    let max_item: f32 = 0.0
+    for i in 0..n {
+        let has_sym = i < symbols.len() && symbols[i].len() > 0u64
+        let lsz = ctx_measure_text(mut ctx, labels[i], 12.5, 600u32, false)
+        let iw = (if has_sym { 15.0 } else { 0.0 }) + lsz.w
+        if iw > max_item { max_item = iw }
+    }
+    let seg_w = max_item + 22.0
+    let eff_seg = if seg_w < 58.0 { 58.0 } else { seg_w }
+    eff_seg * n.to_f32() + 4.0
+}
+
+/// Inspector tab switcher sized intrinsically to its labels (`~120x24pt` for `"Info" | "Notes"`),
+/// left-aligned with grouped row labels inside `r`.
+pub fn mac_inspector_tabs(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    labels: [str],
+    symbols: [str],
+    selected_idx: u64
+) -> f32 needs { BkHost } {
+    let n = labels.len()
+    if n == 0u64 { return r.y }
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let ideal_w = mac_inspector_segmented_width(mut ctx, labels, symbols)
+    let ctrl_w = if ideal_w > 0.0 && ideal_w < r.w { ideal_w } else { r.w }
+    let ctrl_h: f32 = if r.h >= 20.0 && r.h <= 28.0 { r.h } else { 24.0 }
+    let ctrl_r = Rect.new(r.x, r.y + (r.h - ctrl_h) * 0.5, ctrl_w, ctrl_h)
+    let track = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.065) } else { Color.rgba(1.0, 1.0, 1.0, 0.085) }
+    ctx_add_rect(mut ctx, layer, ctrl_r, track, 7.0, 0.5, ctx.palette.border)
+
+    let sw: f32 = (ctrl_r.w - 4.0) / n.to_f32()
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    ctx_push_decorative(mut ctx)
+    for i in 0..n {
+        let sr = Rect.new(ctrl_r.x + 2.0 + sw * i.to_f32(), ctrl_r.y + 2.0, sw, ctrl_r.h - 4.0)
+        let is_sel = i == selected_idx
+        if is_sel {
+            let thumb = if ctx.is_light_mode { Color.white(0.95) } else { Color.rgba(1.0, 1.0, 1.0, 0.19) }
+            ctx_add_shadow(mut ctx, layer, sr, 5.5, 2.5, 1.0, Color.rgba(0.0, 0.0, 0.0, 0.14), false)
+            ctx_add_rect(mut ctx, layer, sr, thumb, 5.5, 0.5, ctx.palette.glass_border)
+        } else if i > 0u64 && (i - 1u64) != selected_idx {
+            ctx_add_rect(mut ctx, layer, Rect.new(sr.x - 0.5, ctrl_r.y + 5.0, 1.0, ctrl_r.h - 10.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
+        }
+        let ink = if is_sel { glass_ink(ctx.is_light_mode) } else { glass_ink_secondary(ctx.is_light_mode) }
+        let w: u32 = if is_sel { 600u32 } else { 500u32 }
+        let sym = if i < symbols.len() { symbols[i] } else { "" }
+        let has_sym = sym.len() > 0u64
+        let lsz = ctx_measure_text(mut ctx, labels[i], 12.5, w, false)
+        let tot = (if has_sym { 15.0 } else { 0.0 }) + lsz.w
+        let sx = sr.x + (sr.w - tot) * 0.5
+        let my = sr.y + sr.h * 0.5
+        if has_sym {
+            ctx_add_symbol(mut ctx, layer, sym, sx + 5.5, my, 10.5, 500u32, ink, vib)
+        }
+        let _ = ctx_add_text(mut ctx, layer, labels[i], sx + (if has_sym { 15.0 } else { 0.0 }), my - lsz.h * 0.5, 12.5, w, false, ink, vib)
+
+        let hr = HitRegion.new("${id_prefix}_${i}", sr, 60, AX_ROLE_TAB, labels[i])
+        hr.selected = is_sel; hr.cursor = CURSOR_POINTER
+        ctx_add_hit(mut ctx, hr)
+    }
+    ctx_pop_decorative(mut ctx)
+    ctx_add_rect(mut ctx, layer, Rect.new(r.x - 10.0, r.y + r.h + 8.0, r.w + 20.0, 1.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
+    r.y + r.h + 18.0
+}
+
+/// Compact macOS inspector segmented control sized intrinsically to its labels (`~120x24pt` for `"Info" | "Notes"`),
+/// left-aligned with grouped row labels inside `r`, with an explicit VoiceOver accessibility `ax_label`.
+pub fn mac_inspector_segmented_labeled(mut ctx: RenderContext, id_prefix: str, ax_label: str, r: Rect, labels: [str], selected_idx: u64) needs { BkHost } {
+    let n = labels.len()
+    if n == 0u64 { return }
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let empty_syms: Vec<str> = Vec.new()
+    let ideal_w = mac_inspector_segmented_width(mut ctx, labels, empty_syms.view_of())
+    let ctrl_w = if ideal_w > 0.0 && ideal_w < r.w { ideal_w } else { r.w }
+    let ctrl_h: f32 = if r.h >= 20.0 && r.h <= 28.0 { r.h } else { 24.0 }
+    let ctrl_r = Rect.new(r.x, r.y + (r.h - ctrl_h) * 0.5, ctrl_w, ctrl_h)
+    if ctx_use_mac_native_controls(ctx) && id_prefix.len() > 0u64 {
+        let fl: u32 = NCTL_SYNTH_CLICK
+            | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+        let joined = join_tabs(labels)
+        let sel_lbl = if selected_idx < n { labels[selected_idx] } else { "" }
+        let eff_ax = if ax_label.len() > 0u64 { ax_label } else { id_prefix }
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, id_prefix, NCTL_KIND_SEGMENTED, ctrl_r, 21, AX_ROLE_TAB, fl, selected_idx.to_f64(), 0.0, (n - 1u64).to_f64(), 1.0, ctx.palette.accent, eff_ax, sel_lbl, joined, false)
+        ctx_pop_layer(mut ctx)
+        let seg_w: f32 = ctrl_r.w / n.to_f32()
+        for i in 0..n {
+            let sr = Rect.new(ctrl_r.x + seg_w * i.to_f32(), ctrl_r.y, seg_w, ctrl_r.h)
+            let hr = HitRegion.new("${id_prefix}_${i}", sr, 22, AX_ROLE_TAB, labels[i])
+            hr.selected = (i == selected_idx); hr.native_hosted = true
+            hr.cursor = CURSOR_POINTER
+            ctx_add_hit(mut ctx, hr)
+        }
+        return
+    }
+    let track = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.07) } else { Color.rgba(1.0, 1.0, 1.0, 0.09) }
+    ctx_add_rect(mut ctx, layer, ctrl_r, track, 7.0, 0.5, ctx.palette.border)
+    let sw = (ctrl_r.w - 4.0) / n.to_f32()
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    ctx_push_decorative(mut ctx)
+    for i in 0..n {
+        let sr = Rect.new(ctrl_r.x + 2.0 + sw * i.to_f32(), ctrl_r.y + 2.0, sw, ctrl_r.h - 4.0)
+        let is_sel = i == selected_idx
+        if is_sel {
+            let thumb = if ctx.is_light_mode { Color.white(0.95) } else { Color.rgba(1.0, 1.0, 1.0, 0.20) }
+            ctx_add_shadow(mut ctx, layer, sr, 5.5, 2.0, 0.5, Color.rgba(0.0, 0.0, 0.0, 0.14), false)
+            ctx_add_rect(mut ctx, layer, sr, thumb, 5.5, 0.5, ctx.palette.glass_border)
+        } else if i > 0u64 && (i - 1u64) != selected_idx {
+            ctx_add_rect(mut ctx, layer, Rect.new(sr.x - 0.5, ctrl_r.y + 5.0, 1.0, ctrl_r.h - 10.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
+        }
+        let tc = if is_sel { glass_ink(ctx.is_light_mode) } else { glass_ink_secondary(ctx.is_light_mode) }
+        ctx_add_text_centered(mut ctx, layer, labels[i], sr, 12.5, if is_sel { 600u32 } else { 500u32 }, false, tc, vib)
+        let hr = HitRegion.new("${id_prefix}_${i}", sr, 60, AX_ROLE_TAB, labels[i])
+        hr.selected = is_sel; hr.cursor = CURSOR_POINTER
+        ctx_add_hit(mut ctx, hr)
+    }
+    ctx_pop_decorative(mut ctx)
+}
+
+/// Compact macOS inspector segmented control sized intrinsically to its labels (`~120x24pt` for `"Info" | "Notes"`),
+/// left-aligned with grouped row labels inside `r`.
+pub fn mac_inspector_segmented(mut ctx: RenderContext, id_prefix: str, r: Rect, labels: [str], selected_idx: u64) needs { BkHost } {
+    mac_inspector_segmented_labeled(mut ctx, id_prefix, "Inspector", r, labels, selected_idx)
+}
+
+/// Optional section title above a grouped macOS 27 inspector box (`Form { Section("...") { ... } }`).
+pub fn mac_inspector_section_header(mut ctx: RenderContext, x: f32, y: f32, title: str) -> f32 needs { BkHost } {
+    if title.len() == 0u64 { return y }
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let sub = glass_ink_secondary(ctx.is_light_mode)
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    let hits = ctx.hit_regions.len()
+    let _ = ctx_add_text(mut ctx, layer, title, x + 10.0, y, 12.0, 600u32, false, sub, vib)
+    ctx_mark_heading(mut ctx, hits)
+    y + 20.0
+}
+
+/// Grouped rounded container box matching macOS 27 SwiftUI `.formStyle(.grouped)` sections
+/// (10pt from inspector edges, 10pt inner content padding, 10pt continuous rounded rect with soft fill & no border).
+pub fn mac_inspector_group_box(mut ctx: RenderContext, r: Rect) {
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let hc = ctx.prefs.increase_contrast != 0u32
+    let fill = ctx.palette.form_card_bg
+    let bw: f32 = if hc { 0.75 } else { 0.0 }
+    let brd = if hc { ctx.palette.border } else { Color.clear() }
+    ctx_add_rect(mut ctx, layer, r, fill, 10.0, bw, brd)
+}
+
+/// Inset hairline horizontal separator between rows inside a `mac_inspector_group_box`.
+pub fn mac_inspector_group_divider(mut ctx: RenderContext, box_x: f32, y: f32, box_w: f32) {
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let sep = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.08) } else { Color.rgba(1.0, 1.0, 1.0, 0.09) }
+    let dw = if box_w > 20.0 { box_w - 20.0 } else { box_w }
+    ctx_add_rect(mut ctx, layer, Rect.new(box_x + 10.0, y, dw, 0.75), sep, 0.0, 0.0, Color.clear())
+}
+
+/// Computes total height of a `mac_inspector_group_box` containing `row_count` rows of height `row_h`
+/// (pass `<= 0.0` for standard macOS 27 SwiftUI grouped inspector height `MAC_INSPECTOR_ROW_H = 37.0`).
+pub fn mac_inspector_group_height(row_count: u64, row_h: f32) -> f32 {
+    let rh = if row_h > 4.0 { row_h } else { MAC_INSPECTOR_ROW_H }
+    row_count.to_f32() * rh
+}
+
+/// Key-value row inside a `mac_inspector_group_box` with explicit row height (`<= 0.0` uses `MAC_INSPECTOR_ROW_H = 37.0`),
+/// `13pt` primary label, `13pt` grey secondary value (`FONT_TABULAR`), `10pt` horizontal padding, and optional inset divider.
+pub fn mac_inspector_group_row_kv_h(
+    mut ctx: RenderContext,
+    box_x: f32,
+    y: f32,
+    box_w: f32,
+    key: str,
+    val: str,
+    row_h: f32,
+    show_sep: bool
+) -> f32 needs { BkHost } {
+    let rh: f32 = if row_h > 4.0 { row_h } else { MAC_INSPECTOR_ROW_H }
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let ink = glass_ink(ctx.is_light_mode)
+    let sub = glass_ink_secondary(ctx.is_light_mode)
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    let pad: f32 = 10.0
+    let ksz = ctx_measure_text(mut ctx, key, 13.0, 400u32, false)
+    let _ = ctx_add_text(mut ctx, layer, key, box_x + pad, y + (rh - ksz.h) * 0.5, 13.0, 400u32, false, ink, vib)
+    let vsz = ctx_measure_text_style(mut ctx, val, 13.0, 400u32, FONT_TABULAR)
+    let _ = ctx_add_text_style(mut ctx, layer, val, box_x + box_w - pad - vsz.w, y + (rh - vsz.h) * 0.5, 13.0, 400u32, FONT_TABULAR, sub, vib)
+    if show_sep {
+        mac_inspector_group_divider(mut ctx, box_x, y + rh - 0.75, box_w)
+    }
+    y + rh
+}
+
+/// Key-value row inside a `mac_inspector_group_box`: uniform `37pt` height, `13pt` primary label,
+/// `13pt` grey secondary value (`FONT_TABULAR`), `10pt` horizontal padding, and optional inset divider.
+pub fn mac_inspector_group_row_kv(
+    mut ctx: RenderContext,
+    box_x: f32,
+    y: f32,
+    box_w: f32,
+    key: str,
+    val: str,
+    show_sep: bool
+) -> f32 needs { BkHost } {
+    mac_inspector_group_row_kv_h(mut ctx, box_x, y, box_w, key, val, MAC_INSPECTOR_ROW_H, show_sep)
+}
+
+/// Monospaced key-value row inside a `mac_inspector_group_box` (`37pt` height, `13pt` primary label, grey mono value).
+pub fn mac_inspector_group_row_kv_mono(
+    mut ctx: RenderContext,
+    box_x: f32,
+    y: f32,
+    box_w: f32,
+    key: str,
+    val: str,
+    show_sep: bool
+) -> f32 needs { BkHost } {
+    let row_h: f32 = MAC_INSPECTOR_ROW_H
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let ink = glass_ink(ctx.is_light_mode)
+    let sub = glass_ink_secondary(ctx.is_light_mode)
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    let pad: f32 = 10.0
+    let ksz = ctx_measure_text(mut ctx, key, 13.0, 400u32, false)
+    let _ = ctx_add_text(mut ctx, layer, key, box_x + pad, y + (row_h - ksz.h) * 0.5, 13.0, 400u32, false, ink, vib)
+    let vsz = ctx_measure_text(mut ctx, val, 12.0, 400u32, true)
+    let _ = ctx_add_text(mut ctx, layer, val, box_x + box_w - pad - vsz.w, y + (row_h - vsz.h) * 0.5, 12.0, 400u32, true, sub, vib)
+    if show_sep {
+        mac_inspector_group_divider(mut ctx, box_x, y + row_h - 0.75, box_w)
+    }
+    y + row_h
+}
+
+/// Labeled control row inside a `mac_inspector_group_box`: uniform `37pt` default height (`row_h <= 0.0`),
+/// `13pt` primary label, optional inset divider, and returns the trailing control slot `Rect`
+/// (ready for `mac_switch`, `mac_popup_button_fitted`, `mac_inspector_slider_slot` + `mac_slider`, or `mac_push_button_fitted`).
+pub fn mac_inspector_group_row_control(
+    mut ctx: RenderContext,
+    box_x: f32,
+    y: f32,
+    box_w: f32,
+    label: str,
+    row_h: f32,
+    show_sep: bool
+) -> Rect needs { BkHost } {
+    let rh = if row_h > 4.0 { row_h } else { MAC_INSPECTOR_ROW_H }
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let ink = glass_ink(ctx.is_light_mode)
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    let pad: f32 = 10.0
+    let lsz = ctx_measure_text(mut ctx, label, 13.0, 400u32, false)
+    let _ = ctx_add_text(mut ctx, layer, label, box_x + pad, y + (rh - lsz.h) * 0.5, 13.0, 400u32, false, ink, vib)
+    if show_sep {
+        mac_inspector_group_divider(mut ctx, box_x, y + rh - 0.75, box_w)
+    }
+    let ctrl_x = box_x + pad + lsz.w + 10.0
+    let ctrl_w = (box_x + box_w - pad) - ctrl_x
+    Rect.new(ctrl_x, y, if ctrl_w > 24.0 { ctrl_w } else { 24.0 }, rh)
+}
+
+/// Returns a right-aligned `137pt` slider slot inside a `mac_inspector_group_row_control` rect
+/// (matching SwiftUI macOS 27 grouped inspector slider width).
+pub fn mac_inspector_slider_slot(ctrl_slot: Rect) -> Rect {
+    let w = if ctrl_slot.w > MAC_INSPECTOR_SLIDER_W { MAC_INSPECTOR_SLIDER_W } else { ctrl_slot.w }
+    Rect.new(ctrl_slot.x + ctrl_slot.w - w, ctrl_slot.y, w, ctrl_slot.h)
+}
+
+/// Convenience one-call grouped macOS 27 inspector box rendering all `keys[i]` / `vals[i]` rows
+/// at uniform `37pt` spacing with `13pt` primary labels, grey values, and inset dividers between them.
+pub fn mac_inspector_kv_box(
+    mut ctx: RenderContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    keys: [str],
+    vals: [str]
+) -> f32 needs { BkHost } {
+    let n = if keys.len() < vals.len() { keys.len() } else { vals.len() }
+    if n == 0u64 { return y }
+    let h = mac_inspector_group_height(n, MAC_INSPECTOR_ROW_H)
+    mac_inspector_group_box(mut ctx, Rect.new(x, y, w, h))
+    let cy = y
+    for i in 0..n {
+        cy = mac_inspector_group_row_kv(mut ctx, x, cy, w, keys[i], vals[i], i + 1u64 < n)
+    }
+    cy + 12.0
+}
+
+/// Inspector key-value metadata row (`13pt` primary label, `13pt` grey tabular value, matching SwiftUI).
+pub fn mac_inspector_meta_row(mut ctx: RenderContext, x: f32, y: f32, w: f32, key: str, val: str, is_last: bool) -> f32 needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let ink = glass_ink(ctx.is_light_mode)
+    let sub = glass_ink_secondary(ctx.is_light_mode)
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    let _ = ctx_add_text(mut ctx, layer, key, x, y + 4.0, 13.0, 400u32, false, ink, vib)
+    let vsz = ctx_measure_text_style(mut ctx, val, 13.0, 400u32, FONT_TABULAR)
+    let _ = ctx_add_text_style(mut ctx, layer, val, x + w - vsz.w, y + 4.0, 13.0, 400u32, FONT_TABULAR, sub, vib)
+    if !is_last {
+        ctx_add_rect(mut ctx, layer, Rect.new(x, y + 26.0, w, 0.75), ctx.palette.divider, 0.0, 0.0, Color.clear())
+    }
+    y + 28.0
+}
+
+/// Inspector key-value metadata row using an explicit monospaced font (`13pt` primary label, grey mono value).
+pub fn mac_inspector_meta_row_mono(mut ctx: RenderContext, x: f32, y: f32, w: f32, key: str, val: str, is_last: bool) -> f32 needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let ink = glass_ink(ctx.is_light_mode)
+    let sub = glass_ink_secondary(ctx.is_light_mode)
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    let _ = ctx_add_text(mut ctx, layer, key, x, y + 4.0, 13.0, 400u32, false, ink, vib)
+    let vsz = ctx_measure_text(mut ctx, val, 12.0, 400u32, true)
+    let _ = ctx_add_text(mut ctx, layer, val, x + w - vsz.w, y + 4.0, 12.0, 400u32, true, sub, vib)
+    if !is_last {
+        ctx_add_rect(mut ctx, layer, Rect.new(x, y + 26.0, w, 0.75), ctx.palette.divider, 0.0, 0.0, Color.clear())
+    }
+    y + 28.0
+}
+
+pub fn mac_inspector_end(mut ctx: RenderContext, lay: ChromeLayout) {
+    if !lay.inspector_visible { return }
+    ctx_pop_layer(mut ctx)
+    ctx.over_clear = false
+    ctx_pop_clip(mut ctx)
+    if !lay.hosted_split {
+        let ir = lay.inspector
+        let hr = HitRegion.new("__bk_edge_inspector", Rect.new(ir.x - 4.0, ir.y, 8.0, ir.h), 62, AX_ROLE_GROUP, "Resize Inspector")
+        hr.cursor = CURSOR_RESIZE_EW
+        ctx_add_hit(mut ctx, hr)
+    }
+}

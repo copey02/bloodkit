@@ -1,0 +1,256 @@
+/// The app of scripts/test-together.sh: everything a page can have at once. Two lists of rows as high as their text between
+/// forms, the player bar, a sheet, a cover and Settings, whose fields and buttons all have the same ids, rows to drag, steps
+/// to undo, and a worker that never stops sending. The window's title says how things stand.
+namespace together
+
+pub struct Data {
+    /// The numbers of the lines of the two lists of the page, and of the list alone
+    pub notes: Vec<u64>
+    pub more: Vec<u64>
+    pub songs: Vec<u64>
+    /// What the worker has sent, and how many of its numbers were not the next one
+    pub got: u64
+    pub bad: u64
+    pub name: str
+    pub loud: bool
+    pub at: f32
+    /// The last thing that was pressed, in Settings too, which has a `Win` of its own
+    pub said: str
+}
+pub struct Win {
+    tab: str, path: bloodkit.NavPath
+    in_notes: bloodkit.SelectionSet, in_more: bloodkit.SelectionSet, in_songs: bloodkit.SelectionSet, in_grid: bloodkit.SelectionSet
+    name: str, text: str, last: str, loud: bool
+    insp_name: str, sheet_name: str, sheet_text: str, cover_name: str, cover_text: str, push_name: str
+    sheet: bool, cover: bool, detail: bool, quick: bool, album: bool, dirty: bool
+    checking: bool = false
+}
+
+pub enum Msg { Start, Command(str), Number(u64), Moved(str, Vec<u64>, u64), Order(str, Vec<u64>), Said(str), Confirm, Save(bool), NoSheet, NoCover, Seek(f32, bool), Tick }
+
+pub fn init_data() -> Data {
+    Data { notes: Vec.from_fn(400u64, { i => i }), more: Vec.from_fn(300u64, { i => 1000u64 + i }), songs: Vec.from_fn(100000u64, { i => 200000u64 + i }), got: 0u64, bad: 0u64, name: "S", loud: false, at: 0.25, said: "" }
+}
+pub fn init_win() -> Win {
+    Win {
+        tab: "page", path: bloodkit.NavPath.new(),
+        in_notes: bloodkit.SelectionSet.new(), in_more: bloodkit.SelectionSet.new(), in_songs: bloodkit.SelectionSet.new(), in_grid: bloodkit.SelectionSet.new(),
+        name: "P", text: "T", last: "L", loud: false,
+        insp_name: "I", sheet_name: "H", sheet_text: "", cover_name: "C", cover_text: "", push_name: "U",
+        sheet: false, cover: false, detail: false, quick: false, album: false, dirty: false
+    }
+}
+
+/// Numbers from 0 on, for as long as the app runs.
+pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.tasks.Tasks } {
+    let .Some(_) = w.next() else { return }
+    let n = 0u64
+    while w.poll() is .None {
+        for _ in 0..5 { w.send(.Number(n)); n = n + 1u64 }
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+    }
+}
+
+fn state(d: Data, w: Win) -> str {
+    let texts = "name=${w.name}|text=${w.text}|last=${w.last}|insp=${w.insp_name}|sheet=${w.sheet_name}|sheettext=${w.sheet_text}|cover=${w.cover_name}|covertext=${w.cover_text}|push=${w.push_name}|set=${d.name}"
+    let picked = "notes=${picked_ids(w.in_notes)}|more=${picked_ids(w.in_more)}|songs=${picked_ids(w.in_songs)}|grid=${picked_ids(w.in_grid)}"
+    "got=${d.got}|bad=${d.bad}|said=${d.said}|loud=${w.loud},${d.loud}|open=${w.sheet},${w.cover}|${picked}|${texts}|order=${first_of(d.notes)}|songorder=${first_of(d.songs)}|"
+}
+fn picked_ids(s: bloodkit.SelectionSet) -> str {
+    if s.len() > 5u64 { return "${s.len()} rows" }
+    let out = ""
+    for id in s.ids() { out = if out.len() == 0u64 { id.clone() } else { "${out} ${id}" } }
+    out
+}
+/// The first twelve lines.
+fn first_of(v: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..12 { if i < v.len() { out = "${out} ${v[i]}" } }
+    out
+}
+
+pub fn draw(mut d: Data, mut w: Win, mut app: bloodkit.App<Msg>) {
+    let s = "${state(d, w)}vw=${app.inputs.viewport_w}|vh=${app.inputs.viewport_h}|compact=${app.is_compact()}|"
+    app.title(s)
+    app.on_startup(.Start)
+    if app.wake_tag(900u32) is .Some(c) { app.emit(.Command(c.1)) }
+    app.active_destination(mut w.tab)
+    app.nav_path(mut w.path)
+    app.settings_window("Settings", 420.0, 260.0) { p =>
+        p.form { f =>
+            f.section("Same names") { s =>
+                s.text_field("name", "Name", mut d.name, "")
+                s.switch("loud", "Loud", mut d.loud)
+                s.button("go", "Go", .Said("settings"))
+            }
+        }
+    }
+    app.destination("page", "Page", "doc") { p =>
+        p.title(s)
+        p.toolbar_button("go", "Go", "star", .Plain, .Said("toolbar"))
+        p.form { f =>
+            f.section("Above") { s =>
+                s.text_field("name", "Name", mut w.name, "")
+                s.switch("loud", "Loud", mut w.loud)
+                s.button("go", "Go", .Said("page"))
+            }
+        }
+        p.collection("notes", d.notes.len()) { c =>
+            c.on_reorder_many { sec, move rows, slot => .Moved("notes", move rows, slot) }
+            c.with_selection(mut w.in_notes) { c => c.id_at { i => "line${d.notes[i]}" }; c.rows { r => line(mut r, d.notes[r.index]) } }
+        }
+        p.form { f => f.section("Between") { s => s.text_area("text", "Text", mut w.text, 60.0) } }
+        p.collection("more", d.more.len()) { c =>
+            c.with_selection(mut w.in_more) { c => c.rows { r => line(mut r, d.more[r.index]) } }
+        }
+        p.form { f => f.section("Below") { s => s.text_field("last", "Last", mut w.last, "") } }
+        if w.detail {
+            p.detail("one", "One") { q =>
+                q.form { f =>
+                    f.section("Same names") { s =>
+                        s.text_field("name", "Name", mut w.insp_name, "")
+                        s.button("go", "Go", .Said("inspector"))
+                    }
+                }
+            }
+        }
+        if w.path.depth() > 0u64 {
+            p.pushed_page("deep", s) { q =>
+                q.form { f => f.section("Same names") { s => s.text_field("name", "Name", mut w.push_name, ""); s.button("go", "Go", .Said("pushed")) } }
+                q.collection("notes", d.more.len()) { c => c.rows { r => line(mut r, d.more[r.index]) } }
+            }
+        }
+    }
+    app.destination("mix", "Mix", "square.grid.2x2") { p =>
+        p.title(s)
+        p.form { f => f.section("Same names") { s => s.text_field("name", "Name", mut w.push_name, "") } }
+        p.grid_with_selection("notes", 40u64, 150.0, mut w.in_grid) { g => g.id("tile${g.index}"); g.title("Tile ${g.index}") }
+        p.collection("more", d.more.len()) { c =>
+            c.with_selection(mut w.in_more) { c => c.rows { r => line(mut r, d.more[r.index]) } }
+        }
+    }
+    app.destination("songs", "Songs", "music.note") { p =>
+        p.title(s)
+        p.collection("notes", d.songs.len()) { c =>
+            c.on_reorder_many { sec, move rows, slot => .Moved("songs", move rows, slot) }
+            c.with_selection(mut w.in_songs) { c => c.id_at { i => "line${d.songs[i]}" }; c.rows { r => line(mut r, d.songs[r.index]) } }
+        }
+    }
+    if w.checking {
+        app.sheet("controls", "Controls") { sh =>
+            sh.confirm("checkmark", true, .Save(w.loud))
+            sh.confirm_title("Save")
+            sh.form { f => f.section("") { s => s.switch("loud", "Loud", mut w.loud) } }
+        }
+    } else if w.sheet {
+        app.sheet(if w.quick { "quick" } else { "sheet" }, if w.quick { "Quick Edit" } else { "Sheet" }) { sh =>
+            if w.quick { sh.detent_medium() } else { sh.detent_large() }
+            sh.dirty(w.dirty, .AskDiscard)
+            sh.confirm("checkmark", w.sheet_name.len() > 0u64, .Confirm)
+            sh.cancel(.NoSheet)
+            sh.form { f =>
+                f.section("Same names") { s =>
+                    s.text_field("first", "First", mut w.sheet_text, "")
+                    s.text_field("name", "Name", mut w.sheet_name, "")
+                    s.button("go", "Go", .Said("sheet"))
+                }
+            }
+        }
+    }
+    if w.cover {
+        app.cover(if w.album { "album" } else { "now" }) { c =>
+            c.title(if w.album { "Album" } else { s })
+            c.on_dismiss(.NoCover)
+            c.form { f =>
+                f.section("Same names") { s =>
+                    s.text_field("first", "First", mut w.cover_text, "")
+                    s.text_field("name", "Name", mut w.cover_name, "")
+                    s.button("go", "Go", .Said("cover"))
+                }
+            }
+        }
+    }
+    app.accessory { a =>
+        a.title("Now")
+        a.subtitle("Playing")
+        a.artwork("", "music.note")
+        a.progress(d.at)
+        a.primary_button("play.fill", "Play", .Said("bar"))
+        a.on_seek { at, done => .Seek(at, done) }
+    }
+}
+
+/// A line of 1 to 40 words. The colours at its start tell the test which line is where.
+fn line(mut r: bloodkit.Row<Msg>, n: u64) {
+    r.id("line${n}")
+    let text = "Line ${n}."
+    let words = (n * 7919u64) % 40u64
+    if n % 3u64 == 0u64 { words = words % 6u64 }
+    for i in 0..words { text = "${text} ${word((n + i * i) % 6u64)}" }
+    let hue = (n * 7919u64 / 60u64 + n) % 5u64
+    r.icon("circle", if hue == 0u64 { .Red } else if hue == 1u64 { .Green } else if hue == 2u64 { .Blue } else if hue == 3u64 { .Orange } else { .Purple })
+    r.title(text)
+    r.title_lines(0u32)
+}
+fn word(i: u64) -> str { if i == 0u64 { "winter" } else if i == 1u64 { "island" } else if i == 2u64 { "a" } else if i == 3u64 { "conversation" } else if i == 4u64 { "of" } else { "lighthouse" } }
+
+fn lines(mut d: Data, list: str) -> Vec<u64> { if list == "songs" { d.songs.clone() } else { d.notes.clone() } }
+fn set_lines(mut d: Data, list: str, move v: Vec<u64>) { if list == "songs" { d.songs = move v } else { d.notes = move v } }
+
+pub fn on(mut d: Data, mut w: Win, move m: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match m {
+        .Start => { if d.got == 0u64 { fx.work(.Start) } } // each window starts
+        .Number(n) => {
+            if n != d.got { d.bad = d.bad + 1u64 }
+            d.got = n + 1u64
+        }
+        .Said(s) => { d.said = s }
+        .Command(c) => command(mut d, mut w, c, mut fx)
+        .Moved(list, rows, slot) => {
+            let old = lines(mut d, list)
+            let new = old.clone()
+            bloodkit.ui_vec_move_many(mut new, rows.view_of(), slot)
+            set_lines(mut d, list, new.clone())
+            fx.undo("Move", .Order(list.clone(), move old), .Order(list.clone(), move new))
+        }
+        .Order(list, v) => set_lines(mut d, list, move v)
+        .Confirm => { d.said = "confirmed"; w.sheet = false }
+        .Save(loud) => {
+            d.said = if loud { "${d.said}On" } else { "${d.said}Off" }
+            w.loud = false
+        }
+        .NoSheet => { d.said = "cancelled"; w.sheet = false }
+        .NoCover => { d.said = "closed"; w.cover = false }
+        .Tick => { d.at = if d.at > 0.99 { 0.0 } else { d.at + 0.001 } }
+        .Seek(at, done) => { d.at = at; if done { d.said = "sought" } }
+    }
+}
+
+fn command(mut d: Data, mut w: Win, c: str, mut fx: bloodkit.Effects<Msg>) {
+    if c == "sheet" { w.sheet = true; fx.focus_field("name") }
+    else if c == "controls" { w.sheet = true; w.checking = true; w.loud = false; d.said = "" }
+    else if c == "dirty" { w.sheet = true; w.quick = false; w.dirty = true }
+    else if c == "cover" { w.cover = true; fx.focus_field("name") }
+    else if c == "quick" { w.quick = true; d.said = "swapped"; fx.focus_field("name") }
+    else if c == "album" { w.album = true; d.said = "swapped" }
+    else if c == "both" { w.cover = true; w.sheet = true; w.quick = false; w.album = false }
+    else if c == "neither" { w.cover = false; w.sheet = false; w.checking = false; w.dirty = false }
+    else if c == "focus" { fx.focus_field("name") }
+    else if c == "last" { fx.focus_field("last") }
+    else if c == "unfocus" { fx.unfocus() }
+    else if c == "settings" { fx.open_settings(); fx.focus_field("name") }
+    else if c == "window" { fx.new_window() }
+    else if c == "detail" { w.detail = !w.detail }
+    else if c == "push" { w.path.push("deep", "x") }
+    else if c == "pop" { let _ = w.path.pop() }
+    else if c == "top" { fx.scroll_to_top("notes") }
+    else if c == "row" { fx.scroll_to_row("notes", 200u64, .Center, true) }
+    else if c == "more" { fx.scroll_to_row("more", 150u64, .Top, true) }
+    else if c == "end" { fx.scroll_to_row("more", d.more.len() - 1u64, .Nearest, false) }
+    else if c == "songs" || c == "page" || c == "mix" { w.tab = c.clone() }
+    else if c == "remove" { d.notes.clear(); for i in 0..400u64 { if !w.in_notes.contains("line${i}") { d.notes.push(i) } } }
+    else if c == "restore" { d.notes = Vec.from_fn(400u64, { i => i }) }
+    else if c == "clock" { fx.every("clock", 30u32, .Tick) }
+    else if c == "stop" { fx.stop("clock") }
+    else if c == "quit" { fx.quit() }
+}

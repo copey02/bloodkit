@@ -1,0 +1,275 @@
+/// Aligned and cut text in a canvas: `cv.text_right`, `cv.text_center` and `cv.text_fit`.
+namespace bloodkit
+
+struct CanvasInk { n: u64, left: f32, right: f32, top: f32 }
+
+/// The glyphs drawn so far, in points
+fn canvas_test_ink(ctx: RenderContext) -> CanvasInk {
+    let gs = ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of()
+    let out = CanvasInk { n: gs.len(), left: 1000000.0, right: -1000000.0, top: 1000000.0 }
+    for g in gs {
+        if g.rect.x / ctx.scale < out.left { out.left = g.rect.x / ctx.scale }
+        if (g.rect.x + g.rect.z) / ctx.scale > out.right { out.right = (g.rect.x + g.rect.z) / ctx.scale }
+        if g.rect.y / ctx.scale < out.top { out.top = g.rect.y / ctx.scale }
+    }
+    out
+}
+
+fn canvas_test_draw(mut ctx: RenderContext, win: Window, scale: f32, body: (mut CanvasScope) -> () from { body }) -> CanvasInk needs { BkHost } {
+    ctx_begin_frame(mut ctx, win.handle, 900.0, 200.0, scale, true, 0.0, win.prefs)
+    let cv = CanvasScope { cmds: Vec.new(), width: 800.0, height: 150.0 }
+    body(mut cv)
+    ui_draw_canvas_cmds(mut ctx, LAYER_BASE_CHROME, Rect.new(50.0, 20.0, 800.0, 150.0), cv.cmds.view_of(), SystemColors.fallback(true))
+    canvas_test_ink(ctx)
+}
+
+fn canvas_test_same(a: CanvasInk, b: CanvasInk, what: str) needs { std.sys.Stdio } {
+    let ok = a.n == b.n && a.n > 0u64 && (a.left - b.left).abs() < 0.02 && (a.right - b.right).abs() < 0.02 && (a.top - b.top).abs() < 0.02
+    if !ok { std.sys.Stdio.eprintln("${what}: ${a.n} glyphs ${a.left}..${a.right} top ${a.top}, expected ${b.n} glyphs ${b.left}..${b.right} top ${b.top}") }
+    assert(ok)
+}
+
+@tag("metal")
+test "canvas text is aligned by its real width" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Canvas text", 900.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        // Metric labels and letters whose widths vary sharply
+        let texts: [str; 9] = ["Peak 52.0%", "Free 152.4 MiB", "8 logical cores", "WWWW MMMM", "1111111111", "iiiillll", "Größe 1 °C", "日本語 99", "🔥 99"]
+        let sizes: [f32; 5] = [9.0, 11.0, 12.5, 20.0, 44.0]
+        let weights: [u32; 4] = [400u32, 500u32, 600u32, 700u32]
+        let scales: [f32; 3] = [1.0, 2.0, 3.0]
+        for scale in scales { for t in texts { for size in sizes { for weight in weights {
+            let what = "'${t}' ${size} pt ${weight} at ${scale}x"
+            ctx_begin_frame(mut ctx, win.handle, 900.0, 200.0, scale, true, 0.0, win.prefs)
+            let w = ctx_measure_text(mut ctx, t, size, weight, false).w
+            assert(w > 1.0)
+            let right = canvas_test_draw(mut ctx, win, scale, { cv => cv.text_right(t, 700.0, 30.0, size, weight, .Blue) })
+            // The ink ends at the edge: not past it by more than a pixel of smoothing, not short of it by more than a side bearing
+            if right.right > 750.0 + 2.0 / scale + size * 0.06 || right.right < 750.0 - size * 0.2 - 1.0 {
+                std.sys.Stdio.eprintln("${what}: ink ends at ${right.right}, not 750")
+                assert(false)
+            }
+            let same_right = canvas_test_draw(mut ctx, win, scale, { cv => cv.text(t, 700.0 - w, 30.0, size, weight, .Blue) })
+            canvas_test_same(right, same_right, what)
+            let mid = canvas_test_draw(mut ctx, win, scale, { cv => cv.text_center(t, 400.0, 30.0, size, weight, .Blue) })
+            let same_mid = canvas_test_draw(mut ctx, win, scale, { cv => cv.text(t, 400.0 - w * 0.5, 30.0, size, weight, .Blue) })
+            canvas_test_same(mid, same_mid, what)
+        } } } }
+        // Nothing for an empty text
+        assert(canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_right("", 700.0, 30.0, 12.0, 400u32, .Blue) }).n == 0u64)
+        assert(canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_center("", 400.0, 30.0, 12.0, 400u32, .Blue) }).n == 0u64)
+        assert(canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit("", 10.0, 30.0, 90.0, 12.0, 400u32, .Blue) }).n == 0u64)
+    }
+}
+
+@tag("metal")
+test "canvas text that has no room is cut within its width" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Canvas fit", 900.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        let texts: [str; 5] = ["com.apple.WebKit.WebContent (Prerendered)", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "日本語日本語日本語日本語日本語日本語", "🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥", "Größe Größe Größe Größe Größe Größe"]
+        let widths: [f32; 4] = [40.0, 75.5, 120.0, 160.0]
+        for t in texts { for max_w in widths { for size in [9.0f32, 12.5] {
+            let whole = canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text(t, 100.0, 30.0, size, 600u32, .Blue) })
+            let cut = canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit(t, 100.0, 30.0, max_w, size, 600u32, .Blue) })
+            if cut.n == 0u64 || cut.right > 150.0 + max_w + 1.0 + size * 0.06 || (cut.left - whole.left).abs() > 0.02 {
+                std.sys.Stdio.eprintln("'${t}' ${size} pt in ${max_w}: ${cut.n} glyphs, ${cut.left}..${cut.right}")
+                assert(false)
+            }
+            // It uses the room it has: no more than two wide letters stay empty
+            if whole.right > cut.right + 1.0 { assert(cut.right > 150.0 + max_w - size * 2.6) }
+        } } }
+        // With room it is the same as `cv.text`, also when it just fits
+        let w = ctx_measure_text(mut ctx, "Peak 52.0%", 12.5, 600u32, false).w
+        let plain = canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text("Peak 52.0%", 100.0, 30.0, 12.5, 600u32, .Blue) })
+        for room in [w + 0.01f32, w + 1.0, 500.0] {
+            canvas_test_same(canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit("Peak 52.0%", 100.0, 30.0, room, 12.5, 600u32, .Blue) }), plain, "fits in ${room}")
+        }
+        // Nothing where even the dots have no room, also in large text
+        let dots = ctx_measure_text(mut ctx, "...", 44.0, 600u32, false).w
+        for room in [0.0f32, -20.0, 6.0, dots - 0.1, 0.0f32 / 0.0f32] {
+            assert(canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit("Peak", 100.0, 30.0, room, 44.0, 600u32, .Blue) }).n == 0u64)
+            assert(ctx.hit_regions.len() == 0u64)
+        }
+        assert(canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit("Peak", 100.0, 30.0, dots + 0.1, 44.0, 600u32, .Blue) }).n > 0u64)
+        // Tiny dots fit in less than the 4 points in which `ctx_add_text_truncated` draws nothing
+        let tiny = ctx_measure_text(mut ctx, "...", 2.0, 600u32, false).w
+        assert(tiny < 3.9 && canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit("Peak 52.0%", 100.0, 30.0, 3.9, 2.0, 600u32, .Blue) }).n > 0u64)
+        assert(ctx.hit_regions.len() == 1u64 && ctx.hit_regions[0].label == "Peak 52.0%")
+        // A short text needs no room for dots
+        assert(canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit("i", 100.0, 30.0, 14.0, 44.0, 600u32, .Blue) }).n == 1u64)
+    }
+}
+
+@tag("metal")
+test "canvas text that is cut never ends past its width, and VoiceOver reads all of it once" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Canvas edge", 900.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        // Pairs that move closer together, so that a cut between them makes the rest wider
+        for t in ["AVAVAVAVAVAVAV To Ty", "TyToTaTeVoWaLTLYTyToTaTe", "P.A.T.A.F.A,Y.Y,"] { for size in [9.0f32, 12.5, 20.0, 44.0] { for i in 1..150u64 {
+            let max_w = i.to_f32() * 1.13
+            let full = ctx_measure_text(mut ctx, t, size, 600u32, false).w
+            let dots = ctx_measure_text(mut ctx, "...", size, 600u32, false).w
+            let cut = canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit(t, 100.0, 30.0, max_w, size, 600u32, .Blue) })
+            if full > max_w && dots > max_w { assert(cut.n == 0u64); continue }
+            assert(cut.n > 0u64 && ctx.hit_regions.len() == 1u64 && ctx.hit_regions[0].label == t)
+            if ctx.hit_regions[0].rect.w > max_w {
+                std.sys.Stdio.eprintln("'${t}' ${size} pt in ${max_w} is ${ctx.hit_regions[0].rect.w} wide")
+                assert(false)
+            }
+        } } }
+    }
+}
+
+@tag("metal")
+test "canvas text that runs from right to left is cut within its width and never blank while the dots fit" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Canvas right to left", 900.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        let bad = 0u64
+        for t in ["שלום עולם, זה טקסט ארוך", "مرحبا بالعالم مرحبا", "File מרחבא name long"] {
+            ctx_begin_frame(mut ctx, win.handle, 900.0, 200.0, 2.0, true, 0.0, win.prefs)
+            let full = ctx_measure_text(mut ctx, t, 13.0, 400u32, false).w
+            assert(ctx_measure_text(mut ctx, "...", 13.0, 400u32, false).w <= 15.0)
+            let widths = 0u64
+            let blank = 0u64
+            let widest: f32 = 0.0
+            let past = 0u64
+            let unread = 0u64
+            let max_w: f32 = 15.0
+            while max_w < full + 1.0 {
+                let cut = canvas_test_draw(mut ctx, win, 2.0, { cv => cv.text_fit(t, 100.0, 30.0, max_w, 13.0, 400u32, .Blue) })
+                widths = widths + 1u64
+                if cut.n == 0u64 { blank = blank + 1u64; widest = max_w }
+                else if ctx.hit_regions.len() != 1u64 || ctx.hit_regions[0].label != t { unread = unread + 1u64 }
+                else if ctx.hit_regions[0].rect.x + ctx.hit_regions[0].rect.w > 150.0 + max_w + 0.01 { past = past + 1u64 }
+                max_w = max_w + 1.0
+            }
+            if blank + past + unread > 0u64 {
+                std.sys.Stdio.eprintln("'${t}', ${full} wide: of ${widths} widths ${blank} are blank (up to ${widest}), ${past} end past the edge, ${unread} are not read whole")
+            }
+            bad = bad + blank + past + unread
+        }
+        assert(bad == 0u64)
+    }
+}
+
+test "canvas text commands keep the place and look they were given" {
+    let cv = CanvasScope { cmds: Vec.new(), width: 300.0, height: 40.0 }
+    cv.text("a", 1.0, 2.0, 11.0, 500u32, .Blue)
+    cv.text_right("b", 290.0, 3.0, 12.0, 600u32, .Red)
+    cv.text_center("c", 150.0, 4.0, 13.0, 700u32, .Green)
+    cv.text_fit("d", 5.0, 6.0, 70.0, 14.0, 400u32, .Accent)
+    assert(cv.cmds.len() == 4u64)
+    for i in 0..4u64 { for j in 0..i { assert(cv.cmds[i].kind != cv.cmds[j].kind) } }
+    assert(cv.cmds[0].kind == UI_CV_TEXT && cv.cmds[0].x == 1.0 && cv.cmds[0].y == 2.0)
+    assert(cv.cmds[1].text == "b" && cv.cmds[1].x == 290.0 && cv.cmds[1].y == 3.0 && cv.cmds[1].font_size == 12.0 && cv.cmds[1].weight == 600u32 && cv.cmds[1].tint == .Red)
+    assert(cv.cmds[2].text == "c" && cv.cmds[2].x == 150.0 && cv.cmds[2].y == 4.0 && cv.cmds[2].font_size == 13.0 && cv.cmds[2].weight == 700u32 && cv.cmds[2].tint == .Green)
+    assert(cv.cmds[3].text == "d" && cv.cmds[3].x == 5.0 && cv.cmds[3].y == 6.0 && cv.cmds[3].w == 70.0 && cv.cmds[3].font_size == 14.0 && cv.cmds[3].tint == .Accent)
+}
+
+// ---- On every surface that can hold a canvas ----
+
+priv const CANVAS_TEXT_LONG: str = "com.apple.WebKit.WebContent (Prerendered)"
+
+priv fn canvas_text_labels(mut cv: CanvasScope) {
+    cv.text("Left", 0.0, 10.0, 12.0, 400u32, .Blue)
+    cv.text_right("Free 152.4 MiB", cv.width, 10.0, 12.0, 600u32, .Blue)
+    cv.text_center("52.0%", cv.width * 0.5, 10.0, 20.0, 700u32, .Blue)
+    cv.text_fit(CANVAS_TEXT_LONG, 0.0, 40.0, 100.0, 12.0, 500u32, .Blue)
+    cv.text_fit("Fits", 0.0, 60.0, 100.0, 12.0, 500u32, .Blue)
+}
+
+/// `win` names where the canvas is.
+priv fn canvas_text_draw(mut data: u32, mut win: str, mut app: App<str>) {
+    app.destination("home", "Home", "house") { d =>
+        d.form { f => f.section("") { s => if win == "page" { s.canvas("c", 80.0, "") { cv => canvas_text_labels(mut cv) } } else { s.text("Page") } } }
+        if win == "detail" { d.detail("info", "Info") { p => p.form { f => f.section("") { s => s.canvas("c", 80.0, "") { cv => canvas_text_labels(mut cv) } } } } }
+    }
+    if win == "sheet" {
+        app.sheet("edit", "Edit") { sh =>
+            sh.cancel("cancel")
+            sh.form { f => f.section("") { s => s.canvas("c", 80.0, "") { cv => canvas_text_labels(mut cv) } } }
+        }
+    }
+    if win == "cover" { app.cover("play") { c => c.form { f => f.section("") { s => s.canvas("c", 80.0, "") { cv => canvas_text_labels(mut cv) } } } } }
+}
+
+priv fn canvas_text_on(mut data: u32, mut win: str, move msg: str, mut fx: Effects<str>) {}
+
+/// Where the frame has `text`. It has to be there once.
+priv fn canvas_text_rect(hits: Vec<HitRegion>, surface: u32, text: str) -> Rect {
+    let out = Rect.zero()
+    let n = 0u32
+    for h in hits { if h.label == text && h.surface_id == surface { out = h.rect; n = n + 1u32 } }
+    assert(n == 1u32)
+    out
+}
+
+/// The labels in a canvas `w` points wide
+priv fn canvas_text_look(hits: Vec<HitRegion>, surface: u32, w: f32, what: str) needs { std.sys.Stdio } {
+    let left = canvas_text_rect(hits, surface, "Left")
+    let right = canvas_text_rect(hits, surface, "Free 152.4 MiB")
+    let mid = canvas_text_rect(hits, surface, "52.0%")
+    let cut = canvas_text_rect(hits, surface, CANVAS_TEXT_LONG)
+    let fits = canvas_text_rect(hits, surface, "Fits")
+    let right_end = right.x + right.w - left.x
+    let middle = mid.x + mid.w * 0.5 - left.x
+    if (right_end - w).abs() > 0.02 || (middle - w * 0.5).abs() > 0.02 || cut.w > 100.0 || cut.w < 80.0 {
+        std.sys.Stdio.eprintln("${what}, ${w} wide: right ends at ${right_end}, middle at ${middle}, cut is ${cut.w} wide")
+        assert(false)
+    }
+    assert(right.w > 60.0 && mid.w > 30.0 && fits.w > 10.0 && fits.w < 40.0)
+    assert(right.y == left.y && mid.y == left.y && cut.x == left.x && fits.x == left.x)
+    assert((cut.y - left.y - 30.0).abs() < 0.01 && (fits.y - left.y - 50.0).abs() < 0.01)
+}
+
+@tag("metal")
+test "canvas text is aligned and cut in a page, inspector, sheet and cover on the Mac" {
+    provide { BkHost, CanvasTestHost, std.sys.Host } {
+        for (place, surface, w) in [("page", WINDOW, 840.0f32), ("detail", WINDOW, 230.0f32), ("sheet", SHEET, 410.0f32), ("cover", WINDOW, 500.0f32)] {
+            let host = AppHost.new()
+            let h = app_host_new_window(mut host, WindowConfig.headless("Canvas text", 900.0, 700.0), "")
+            CanvasTestHost.surface(h, WINDOW, 900.0, 700.0)
+            CanvasTestHost.surface(h, SHEET, MAC_SHEET_W, 300.0)
+            let state: UiMacMultiState<u32, str, str> = UiMacMultiState {
+                app_name: "Canvas text", bundle_id: "dev.bloodkit.test.canvas", data: 0u32, slots: Vec.new(), timers: UiAppTimers.new<str>(),
+            }
+            ui_mac_add_slot(mut state, h, false, place.clone())
+            let bh = std.hot.box_new<LiveMultiAppBox<UiMacMultiState<u32, str, str>>>(LiveMultiAppBox { state: move state, host: move host })
+            ui_mac_live_tick<u32, str, str>(bh, h, canvas_text_draw, canvas_text_on)
+            let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, str, str>>>(bh) else { assert(false); return }
+            canvas_text_look(if surface == SHEET { bx.host.windows[0].app.ctx.multi_surface_hits } else { bx.host.windows[0].app.ctx.hit_regions }, surface, w, "Mac ${place}")
+            app_host_destroy_all(mut bx.host)
+        }
+    }
+}
+
+@tag("metal")
+test "canvas text is aligned and cut in a page, detail column, sheet and cover on iPhone and iPad" {
+    provide { BkHost, CanvasTestHost, std.sys.Host } {
+        for (window_w, place, surface, w) in [
+            (402.0f32, "page", PAGE, 330.0f32), (402.0f32, "sheet", SHEET, 330.0f32), (402.0f32, "cover", COVER, 330.0f32),
+            (834.0f32, "page", PAGE, 762.0f32), (834.0f32, "detail", DETAIL_COLUMN, 442.0f32), (834.0f32, "sheet", SHEET, 508.0f32), (834.0f32, "cover", COVER, 762.0f32),
+        ] {
+            let bx: UiIosSceneBox<u32, str, str> = UiIosSceneBox {
+                data: 0u32, win_state: place.clone(),
+                host: IOSHostState.from_window(window_create(WindowConfig.headless("Canvas text", window_w, 1000.0))),
+                rt: UiWindowRuntime.new("Canvas text", "dev.bloodkit.test.canvas"), q: UiMsgQueue.new<str>(), timers: UiAppTimers.new<str>(),
+            }
+            defer { window_destroy(bx.host.win) }
+            bx.rt.platform = PLATFORM_IOS
+            let h = bx.host.win.handle
+            CanvasTestHost.surface(h, WINDOW, window_w, 1000.0)
+            CanvasTestHost.surface(h, PAGE, window_w, 1000.0)
+            CanvasTestHost.surface(h, LIST_COLUMN, 320.0, 1000.0)
+            CanvasTestHost.surface(h, DETAIL_COLUMN, window_w - 320.0, 1000.0)
+            CanvasTestHost.surface(h, SHEET, if window_w > 580.0 { 580.0 } else { window_w }, 940.0)
+            CanvasTestHost.surface(h, COVER, window_w, 1000.0)
+            let _ = ui_ios_frame(mut bx, [], canvas_text_draw, canvas_text_on)
+            canvas_text_look(bx.host.ctx.multi_surface_hits, surface, w, "iOS ${place} at ${window_w}")
+        }
+    }
+}

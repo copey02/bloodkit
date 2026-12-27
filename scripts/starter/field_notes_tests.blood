@@ -1,0 +1,1104 @@
+namespace field_notes
+
+priv fn save_new(mut data: Data, mut win: Win, name: str, mut fx: bloodkit.Effects<Msg>) {
+    on(mut data, mut win, .OpenAdd(data.store_revision), mut fx)
+    if win.draft is .Some(d0) {
+        let d = d0.clone()
+        d.title = name.clone()
+        win.draft = .Some(d)
+    }
+    on(mut data, mut win, .SaveDraft(data.store_revision), mut fx)
+}
+
+test "peer edits invalidate queued Settings taps, reset requests and confirmations" {
+    for edit in ["add", "favorite", "sheet", "inspector"] {
+        let data = init_data()
+        let a = init_win()
+        let b = init_win()
+        let startup = bloodkit.Effects.new<Msg>()
+        on(mut data, mut a, .LoadSaved, mut startup)
+        read_store_result(mut data, mut a, .Missing, "", "")
+        let personal = data.items[0].clone()
+        personal.title = "Personal"
+        data.items = Vec.new()
+        data.items.push(personal)
+        let revision = data.store_revision
+        let before = data.items_revision
+        let tap = reset_tap(false, revision, before)
+        let ask = dispatch_store(mut data, mut a, mut tap)
+        assert(ask.cmds.len() == 1u64 && ask.cmds[0].kind == bloodkit.UI_FX_CONFIRM_DESTRUCT)
+
+        let peer = bloodkit.Effects.new<Msg>()
+        if edit == "add" {
+            save_new(mut data, mut b, "Second", mut peer)
+            assert(data.items.len() == 2u64 && data.items[1].title == "Second")
+        } else if edit == "favorite" {
+            on(mut data, mut b, .ToggleFavorite(revision, 1u64), mut peer)
+            assert(!data.items[0].favorite)
+        } else if edit == "sheet" {
+            peer = rename_item(mut data, mut b, 1u64, "Renamed")
+            assert(data.items[0].title == "Renamed")
+        } else {
+            let slider = priority_event(0.796, false)
+            peer = dispatch_store(mut data, mut b, mut slider)
+            assert(data.items[0].priority == 0.796)
+        }
+        assert(data.store_revision == revision && data.items_revision == before + 1u64)
+        assert(store_writes(peer) == 1u64)
+        for ios in [false, true] {
+            let queued = reset_tap(ios, revision, before)
+            draw(mut data, mut a, mut queued)
+            assert(queued.emitted.len() == 0u64)
+        }
+        let stale = bloodkit.Effects.new<Msg>()
+        on(mut data, mut a, .AskReset(revision, before), mut stale)
+        on(mut data, mut a, ask.msgs[0].clone(), mut stale)
+        assert(stale.cmds.len() == 0u64 && stale.msgs.len() == 0u64)
+        assert(data.items_revision == before + 1u64)
+        // The complete store must still match the peer's write.
+        assert_store_save(data, peer)
+    }
+}
+
+test "store protection or a different store invalidates both reset steps" {
+    for protected in [true, false] {
+        let data = init_data()
+        let win = init_win()
+        let startup = bloodkit.Effects.new<Msg>()
+        on(mut data, mut win, .LoadSaved, mut startup)
+        read_store_result(mut data, mut win, .Missing, "", "")
+        let revision = data.store_revision
+        let before = data.items_revision
+        let ask = bloodkit.Effects.new<Msg>()
+        on(mut data, mut win, .AskReset(revision, before), mut ask)
+        assert(ask.cmds.len() == 1u64 && ask.cmds[0].kind == bloodkit.UI_FX_CONFIRM_DESTRUCT)
+        // Isolate each guard while keeping the item revision current.
+        if protected { data.store_protected = true }
+        else { data.store_revision = revision + 1u64 }
+        let ignored = bloodkit.Effects.new<Msg>()
+        on(mut data, mut win, .AskReset(revision, before), mut ignored)
+        on(mut data, mut win, ask.msgs[0].clone(), mut ignored)
+        assert(ignored.cmds.len() == 0u64 && ignored.msgs.len() == 0u64)
+        assert(data.items_revision == before && data.next_id == 5u64 && data.items[0].id == 1u64)
+    }
+}
+
+test "old undo messages cannot change replacement items in another window" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let add = bloodkit.Effects.new<Msg>()
+    let remove = bloodkit.Effects.new<Msg>()
+    let toggle = bloodkit.Effects.new<Msg>()
+    let edit = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut edit)
+    read_store_result(mut data, mut a, .Missing, "", "")
+    save_new(mut data, mut a, "First", mut add)
+    on(mut data, mut a, .ToggleFavorite(data.store_revision, 1u64), mut toggle)
+    on(mut data, mut a, .DeleteIds(data.store_revision, a.selected.ids()), mut remove)
+    let tap = reset_tap(false, data.store_revision, data.items_revision)
+    let ask = dispatch_store(mut data, mut b, mut tap)
+    on(mut data, mut b, ask.msgs[0].clone(), mut edit)
+    assert(store_writes(edit) == 1u64 && data.removed_by.len() == 0u64)
+    assert(data.first_live_id == 6u64 && data.items[0].id == 6u64)
+    save_new(mut data, mut b, "Second", mut edit)
+    let replay = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, add.msgs[0].clone(), mut replay)
+    assert(data.items.len() == 5u64 && data.items[4].title == "Second")
+    on(mut data, mut a, remove.msgs[0].clone(), mut replay)
+    on(mut data, mut a, toggle.msgs[1].clone(), mut replay)
+    assert(data.items.len() == 5u64 && data.items[0].favorite && replay.cmds.len() == 0u64)
+}
+
+test "windows load once and keep only surviving selections" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut fx)
+    assert(fx.cmds[0].kind == bloodkit.UI_FX_LOAD_DATA)
+    read_store_result(mut data, mut a, .Missing, "", "")
+    let peer = bloodkit.Effects.new<Msg>()
+    b.selected.add("item_2")
+    on(mut data, mut a, .DeleteIds(data.store_revision, a.selected.ids()), mut fx)
+    let app = bloodkit.App.for_test<Msg>()
+    draw(mut data, mut b, mut app)
+    assert(b.selected.contains("item_2") && b.selected.len() == 1u64)
+    assert(b.selected.anchor == "item_2")
+    b.selected.clear()
+    let next = bloodkit.App.for_test<Msg>()
+    draw(mut data, mut b, mut next)
+    assert(b.selected.is_empty())
+    on(mut data, mut b, .LoadSaved, mut peer)
+    assert(peer.cmds.len() == 0u64)
+}
+
+test "saving an edit whose item disappeared preserves the draft as a new item" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut b, .OpenEdit(data.store_revision, 1u64), mut fx)
+    if b.draft is .Some(original) {
+        let draft = original.clone()
+        draft.title = "Unfinished edit"
+        b.draft = .Some(draft)
+    }
+    on(mut data, mut a, .DeleteIds(data.store_revision, a.selected.ids()), mut fx)
+    on(mut data, mut b, .SaveDraft(data.store_revision), mut fx)
+    assert(data.items.len() == 4u64 && data.items[3].id == 5u64 && b.draft is .None)
+    assert(data.items[3].title == "Unfinished edit")
+}
+
+test "unfolding and choosing a different row updates the next compact detail" {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    for compact in [true, false] {
+        let tap = bloodkit.App.for_test<Msg>()
+        tap.inputs.platform = bloodkit.PLATFORM_IOS
+        tap.inputs.is_compact = compact
+        tap.inputs.shown_dest_id = "items"
+        tap.inputs.clicked_id = if compact { "items_0::pinned::item_1" } else { "items_0::all::item_2" }
+        draw(mut data, mut win, mut tap)
+        for msg in move tap.emitted { on(mut data, mut win, move msg, mut fx) }
+        if compact { assert(win.path.top_id() == "item_1") }
+        else { assert(win.path.top_id() == "item_2") }
+        let detail = bloodkit.App.for_test<Msg>()
+        detail.inputs.platform = bloodkit.PLATFORM_IOS
+        detail.inputs.is_compact = compact
+        draw(mut data, mut win, mut detail)
+        assert(detail.plan.destinations[0].detail_page.id == win.path.top_id())
+    }
+    for deleted in [false, true] {
+        if deleted { on(mut data, mut win, .DeleteIds(data.store_revision, win.selected.ids()), mut fx) }
+        let fold = bloodkit.App.for_test<Msg>()
+        fold.inputs.platform = bloodkit.PLATFORM_IOS
+        fold.inputs.is_compact = true
+        draw(mut data, mut win, mut fold)
+        let expected = if deleted { 0u64 } else { 1u64 }
+        assert(fold.plan.destinations[0].pushed_pages.len() == expected)
+        if !deleted {
+            assert(fold.plan.destinations[0].pushed_pages[0].id == "item_2")
+            assert(fold.plan.destinations[0].detail_page.id == "item_2")
+        }
+    }
+}
+
+priv fn store_writes(fx: bloodkit.Effects<Msg>) -> u64 {
+    let count = 0u64
+    for i in 0..fx.cmds.len() {
+        if fx.cmds[i].kind == bloodkit.UI_FX_SAVE_DATA { count = count + 1u64 }
+    }
+    count
+}
+
+priv fn favorite_action(mut data: Data, mut win: Win) -> u32 {
+    let app = bloodkit.App.for_test<Msg>()
+    app.inputs.shown_dest_id = "items"
+    draw(mut data, mut win, mut app)
+    let row = app.plan.destinations[0].root_page.collections[0].sections[0].rows[0]
+    assert(row.context_actions[1].title == "Unpin")
+    row.context_actions[1].menu_id
+}
+
+test "a queued row menu action cannot unpin a recovered item in another window" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let old = favorite_action(mut data, mut a)
+    repair_with_press(mut data, mut b, "retry_load")
+    let stale = bloodkit.App.for_test<Msg>()
+    stale.inputs.shown_dest_id = "items"
+    stale.inputs.menu_action_id = old
+    let ignored = dispatch_store(mut data, mut a, mut stale)
+    assert(a.selected.is_empty() && data.items[0].favorite && ignored.cmds.len() == 0u64)
+    let current = bloodkit.App.for_test<Msg>()
+    current.inputs.shown_dest_id = "items"
+    current.inputs.menu_action_id = favorite_action(mut data, mut a)
+    let changed = dispatch_store(mut data, mut a, mut current)
+    assert(!data.items[0].favorite && store_writes(changed) == 1u64)
+}
+
+test "a broken store survives a favorite change and its undo and redo" {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .LoadSaved, mut fx)
+    read_store_result(mut data, mut win, .Ok, "{broken", "")
+    on(mut data, mut win, .ToggleFavorite(data.store_revision, 1u64), mut fx)
+    assert(!data.items[0].favorite && store_writes(fx) == 0u64)
+    let replay = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, fx.msgs[0].clone(), mut replay)
+    assert(data.items[0].favorite)
+    on(mut data, mut win, fx.msgs[1].clone(), mut replay)
+    assert(!data.items[0].favorite && store_writes(replay) == 0u64)
+}
+
+test "another window can add, edit, delete and replay changes without replacing a broken store" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let startup = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut startup)
+    read_store_result(mut data, mut a, .Ok, "{broken", "")
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut b, .LoadSaved, mut fx)
+    assert(fx.cmds.len() == 0u64)
+    save_new(mut data, mut b, "Temporary", mut fx)
+    assert(data.items.len() == 5u64)
+    on(mut data, mut b, .OpenEdit(data.store_revision, 5u64), mut fx)
+    if b.draft is .Some(original) {
+        let draft = original.clone()
+        draft.title = "Edited"
+        b.draft = .Some(draft)
+    }
+    on(mut data, mut b, .SaveDraft(data.store_revision), mut fx)
+    assert(data.items[4].title == "Edited")
+    let del = bloodkit.Effects.new<Msg>()
+    on(mut data, mut b, .DeleteIds(data.store_revision, b.selected.ids()), mut del)
+    assert(data.items.len() == 4u64)
+    on(mut data, mut b, del.msgs[0].clone(), mut fx)
+    assert(data.items.len() == 5u64 && data.items[4].title == "Edited")
+    on(mut data, mut b, del.msgs[1].clone(), mut fx)
+    assert(data.items.len() == 4u64)
+    on(mut data, mut a, .PersistNow(data.store_revision), mut fx)
+    on(mut data, mut b, .ResetSamples(data.store_revision, data.items_revision), mut fx)
+    assert(store_writes(fx) == 0u64 && store_writes(del) == 0u64)
+}
+
+test "short, truncated and incompatible stores block saves" {
+    let future = r#"{"next_id":2,"items":[{"id":1,"title":"A","subtitle":"","category":0,"priority":0.5,"favorite":true,"notes":"","tags":[]}]}"#
+    for json in ["{", "{}", " ", "null", "[1]", r#"{"next_id":5,"items":["#, r#"{"next_id":5,"items":[],"version":2}"#, future] {
+        let data = init_data()
+        let win = init_win()
+        let fx = bloodkit.Effects.new<Msg>()
+        on(mut data, mut win, .LoadSaved, mut fx)
+        read_store_result(mut data, mut win, .Ok, json, "")
+        on(mut data, mut win, .PersistNow(data.store_revision), mut fx)
+        assert(store_writes(fx) == 0u64)
+    }
+}
+
+test "undoing an add cannot delete a saved item that used the next ID" {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    let saved = SavedStore { next_id: 1u64, items: Vec.new() }
+    saved.items.push(data.items[0].clone())
+    on(mut data, mut win, .LoadSaved, mut fx)
+    read_store_result(mut data, mut win, .Ok, std.json.encode(saved), "")
+    let before = data.items.len()
+    save_new(mut data, mut win, "Second", mut fx)
+    assert(data.items.len() == before + 1u64)
+    let undo = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, fx.msgs[0].clone(), mut undo)
+    assert(data.items.len() == before)
+    assert(data.store_protected && before == 4u64 && data.items[0].id == 1u64)
+    assert(store_writes(fx) == 0u64 && store_writes(undo) == 0u64)
+}
+
+priv fn assert_protected_ids(saved: SavedStore) {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .LoadSaved, mut fx)
+    read_store_result(mut data, mut win, .Ok, std.json.encode(saved), "")
+    assert(data.store_protected && data.next_id == 5u64 && data.items.len() == 4u64)
+    on(mut data, mut win, .ToggleFavorite(data.store_revision, 1u64), mut fx)
+    assert(!data.items[0].favorite && store_writes(fx) == 0u64)
+}
+
+test "zero and exhausted next IDs protect even an empty store" {
+    for next in [0u64, std.u64.MAX] {
+        assert_protected_ids(SavedStore { next_id: next, items: Vec.new() })
+    }
+}
+
+test "duplicate, zero and out of range item IDs protect the entire store" {
+    let saved = SavedStore { next_id: 10u64, items: seed_items() }
+    for id in [1u64, 0u64, 11u64] {
+        saved.items[3].id = id
+        assert_protected_ids(saved)
+    }
+}
+
+test "distinct saved IDs can have gaps and appear out of order" {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    let saved = SavedStore { next_id: 10u64, items: seed_items() }
+    saved.items[0].id = 9u64
+    on(mut data, mut win, .LoadSaved, mut fx)
+    read_store_result(mut data, mut win, .Ok, std.json.encode(saved), "")
+    assert(!data.store_protected && data.items[0].id == 9u64)
+    save_new(mut data, mut win, "Another", mut fx)
+    assert(data.items[4].id == 10u64 && store_writes(fx) == 1u64)
+}
+
+priv fn load_near_limit(mut data: Data, mut win: Win, next_id: u64) {
+    let saved = SavedStore { next_id, items: Vec.new() }
+    saved.items.push(data.items[1].clone())
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .LoadSaved, mut fx)
+    read_store_result(mut data, mut win, .Ok, std.json.encode(saved), "")
+    assert(!data.store_protected && data.next_id == next_id)
+    on(mut data, mut win, .OpenDetail(data.store_revision, "item_2"), mut fx)
+}
+
+priv fn assert_id_limit(next_id: u64, reset: bool) {
+    let data = init_data()
+    let win = init_win()
+    load_near_limit(mut data, mut win, next_id)
+    let revision = data.items_revision
+    let fx = bloodkit.Effects.new<Msg>()
+    if reset {
+        let ask = bloodkit.Effects.new<Msg>()
+        on(mut data, mut win, .AskReset(data.store_revision, revision), mut ask)
+        assert(ask.cmds.len() == 1u64 && ask.cmds[0].kind == bloodkit.UI_FX_ALERT)
+        assert(ask.cmds[0].a == "Can’t Reset Sample Data" && ask.msgs.len() == 0u64)
+        on(mut data, mut win, .ResetSamples(data.store_revision, revision), mut fx)
+        assert(win.draft is .None)
+    } else {
+        save_new(mut data, mut win, "Keep my draft", mut fx)
+        let kept = if win.draft is .Some(d) { d.is_new && d.title == "Keep my draft" } else { false }
+        assert(kept)
+    }
+    assert(data.next_id == next_id && data.first_live_id == 1u64 && data.items_revision == revision)
+    assert(data.items.len() == 1u64 && data.items[0].id == 2u64)
+    assert(win.selected.contains("item_2") && win.path.top_id() == "item_2")
+    assert(fx.cmds.len() == 1u64 && fx.cmds[0].kind == bloodkit.UI_FX_ALERT)
+    assert(fx.msgs.len() == 0u64 && store_writes(fx) == 0u64)
+}
+
+test "reset checks the full batch before an ID can overflow" {
+    assert_id_limit(std.u64.MAX - 3u64, true)
+}
+
+test "reset cannot save the reserved maximum next ID" {
+    assert_id_limit(std.u64.MAX - 4u64, true)
+}
+
+test "an add that would exhaust the counter keeps the draft open" {
+    assert_id_limit(std.u64.MAX - 1u64, false)
+}
+
+test "the last safe reset and add both save a store that can reopen" {
+    for reset in [true, false] {
+        let data = init_data()
+        let win = init_win()
+        let remaining = if reset { 5u64 } else { 2u64 }
+        load_near_limit(mut data, mut win, std.u64.MAX - remaining)
+        let fx = bloodkit.Effects.new<Msg>()
+        if reset { on(mut data, mut win, .ResetSamples(data.store_revision, data.items_revision), mut fx) }
+        else { save_new(mut data, mut win, "Last item", mut fx) }
+        assert(store_writes(fx) == 1u64 && win.draft is .None)
+        let write = fx.cmds[fx.cmds.len() - 1u64]
+        let fresh = init_data()
+        let other = init_win()
+        let startup = bloodkit.Effects.new<Msg>()
+        on(mut fresh, mut other, .LoadSaved, mut startup)
+        read_store_result(mut fresh, mut other, .Ok, write.c, "")
+        let count = if reset { 4u64 } else { 2u64 }
+        assert(!fresh.store_protected && fresh.next_id == std.u64.MAX - 1u64)
+        assert(fresh.items.len() == count && fresh.items[count - 1u64].id == std.u64.MAX - 2u64)
+    }
+}
+
+test "only confirming replacement saves the current items and resumes autosave across windows" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut fx)
+    read_store_result(mut data, mut a, .Ok, r#"{"version":2,"items":[],"next_id":1}"#, "")
+    let tap = bloodkit.App.for_test<Msg>()
+    tap.inputs.shown_dest_id = "items"
+    tap.inputs.clicked_id = "replace_store"
+    draw(mut data, mut b, mut tap)
+    let request = bloodkit.Effects.new<Msg>()
+    for msg in move tap.emitted { on(mut data, mut b, move msg, mut request) }
+    assert(request.cmds.len() == 1u64 && request.cmds[0].kind == bloodkit.UI_FX_CONFIRM_DESTRUCT)
+    save_new(mut data, mut a, "Keep this edit", mut fx)
+    assert(store_writes(fx) == 0u64)
+    let confirmed = bloodkit.Effects.new<Msg>()
+    on(mut data, mut b, request.msgs[0].clone(), mut confirmed)
+    assert(store_writes(confirmed) == 1u64)
+    assert_store_save(data, confirmed)
+    // A second window may still have an earlier confirmation open.
+    on(mut data, mut a, request.msgs[0].clone(), mut confirmed)
+    assert(store_writes(confirmed) == 1u64)
+    on(mut data, mut a, .ToggleFavorite(data.store_revision, 1u64), mut fx)
+    assert(store_writes(fx) == 1u64)
+}
+
+test "a missing file keeps the samples and the first edit saves normally" {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .LoadSaved, mut fx)
+    read_store_result(mut data, mut win, .Missing, "", "")
+    on(mut data, mut win, .ToggleFavorite(data.store_revision, 1u64), mut fx)
+    assert(data.items.len() == 4u64 && store_writes(fx) == 1u64)
+}
+
+test "empty saved lists stay empty and writable" {
+    for json in ["[]", " [ ] ", r#"{"next_id":12,"items":[]}"#] {
+        let data = init_data()
+        let win = init_win()
+        let fx = bloodkit.Effects.new<Msg>()
+        on(mut data, mut win, .LoadSaved, mut fx)
+        read_store_result(mut data, mut win, .Ok, json, "")
+        assert(data.items.len() == 0u64 && store_writes(fx) == 0u64)
+        save_new(mut data, mut win, "First edit", mut fx)
+        assert(data.items.len() == 1u64 && store_writes(fx) == 1u64)
+    }
+}
+
+test "the sheet lists every conflict and reloads all fields without saving" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut fx)
+    read_store_result(mut data, mut a, .Missing, "", "")
+    for peer in [false, true] {
+        let w = init_win()
+        on(mut data, mut w, .OpenEdit(data.store_revision, 1u64), mut fx)
+        if w.draft is .Some(original) {
+            let d = original.clone()
+            d.title = "Same title"
+            d.subtitle = if peer { "Peer" } else { "Mine" }
+            d.category = if peer { 1u64 } else { 2u64 }
+            d.priority = if peer { 0.2 } else { 0.4 }
+            d.notes = if peer { "Peer notes" } else { "My notes" }
+            w.draft = .Some(d)
+        }
+        if peer { b = move w } else { a = move w }
+    }
+    on(mut data, mut b, .SaveDraft(data.store_revision), mut fx)
+    assert_store_save(data, fx)
+    let blocked = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .SaveDraft(data.store_revision), mut blocked)
+    assert(store_writes(blocked) == 0u64 && blocked.msgs.len() == 0u64)
+    if a.draft is .Some(d) {
+        if d.conflict is .Some(c) {
+            assert(c.fields == "Subtitle, Category, Priority, Notes" && c.live == data.items[0])
+        } else { assert(false) }
+    } else { assert(false) }
+    on(mut data, mut b, .ToggleFavorite(data.store_revision, 1u64), mut fx)
+    let reload = tap_notice(mut data, mut a, "current_0_1")
+    assert(store_writes(reload) == 0u64 && data.items[0].subtitle == "Peer")
+    if a.draft is .Some(d) {
+        assert(!draft_is_dirty(d) && d.conflict is .None && !d.favorite)
+        assert(d.subtitle == "Peer" && d.category == 1u64 && d.priority == 0.2 && d.notes == "Peer notes")
+    } else { assert(false) }
+}
+
+test "Keep My Edits must account for a peer reverting the title and changing the favorite" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut fx)
+    read_store_result(mut data, mut a, .Missing, "", "")
+    on(mut data, mut a, .OpenEdit(data.store_revision, 1u64), mut fx)
+    draft_title(mut a, "Mine")
+    let original = data.items[0].title.clone()
+    let peer = rename_item(mut data, mut b, 1u64, "Theirs")
+    on(mut data, mut a, .SaveDraft(data.store_revision), mut fx)
+    assert_no_save(fx)
+    on(mut data, mut b, peer.msgs[0].clone(), mut fx)
+    on(mut data, mut b, .ToggleFavorite(data.store_revision, 1u64), mut fx)
+    let stale = tap_notice(mut data, mut a, "keep_0_1_1")
+    assert_no_save(stale)
+    assert(a.draft is .Some(_) && data.items[0].title == original)
+    let keep = tap_notice(mut data, mut a, "keep_0_1_2")
+    assert_store_save(data, keep)
+    assert(data.items[0].title == "Mine" && !data.items[0].favorite)
+    let fresh = init_data()
+    let win = init_win()
+    on(mut fresh, mut win, .LoadSaved, mut fx)
+    read_store_result(mut fresh, mut win, .Ok, keep.cmds[keep.cmds.len() - 1u64].c, "")
+    assert(!fresh.store_protected && fresh.items[0] == data.items[0])
+}
+
+test "a renamed item blocks stale favorite and edit replay and the entire delete redo" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut fx)
+    read_store_result(mut data, mut a, .Missing, "", "")
+    let toggle = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .ToggleFavorite(data.store_revision, 1u64), mut toggle)
+    let edit = rename_item(mut data, mut a, 1u64, "Before undo")
+    on(mut data, mut a, edit.msgs[0].clone(), mut fx)
+    a.selected.add("item_2")
+    let del = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .DeleteIds(data.store_revision, a.selected.ids()), mut del)
+    assert(data.items.len() == 2u64)
+    on(mut data, mut a, del.msgs[0].clone(), mut fx)
+    let _ = rename_item(mut data, mut b, 1u64, "Newer")
+    let replay = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, toggle.msgs[0].clone(), mut replay)
+    on(mut data, mut a, edit.msgs[1].clone(), mut replay)
+    on(mut data, mut a, del.msgs[1].clone(), mut replay)
+    assert(data.items.len() == 4u64 && store_writes(replay) == 0u64)
+    let item = data.items[find_item_idx(data, 1u64).to_u64()]
+    assert(!item.favorite && item.title == "Newer")
+}
+
+test "after a stale add or delete replay only the latest deletion restores to disk" {
+    for undo_add in [true, false] {
+        let json = check_stale_restore(undo_add)
+        let fresh = init_data()
+        let win = init_win()
+        let fx = bloodkit.Effects.new<Msg>()
+        on(mut fresh, mut win, .LoadSaved, mut fx)
+        read_store_result(mut fresh, mut win, .Ok, json, "")
+        let id = if undo_add { 5u64 } else { 1u64 }
+        assert(!fresh.store_protected && fresh.items[find_item_idx(fresh, id).to_u64()].title == "Latest")
+    }
+}
+
+test "only the pair that actually removed an item can restore it" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut fx)
+    read_store_result(mut data, mut a, .Missing, "", "")
+    save_new(mut data, mut a, "Old", mut fx)
+    let add_id = data.undo_id
+    b.selected.set_single("item_5")
+    let deletion = bloodkit.Effects.new<Msg>()
+    on(mut data, mut b, .DeleteIds(data.store_revision, b.selected.ids()), mut deletion)
+    let delete_id = data.undo_id
+    assert(delete_id != add_id && data.removed_by.lookup(5u64) == .Some(delete_id))
+    // Try the wrong restore directly, before either side of the add has failed.
+    let stale = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, fx.msgs[1].clone(), mut stale)
+    assert_no_save(stale)
+    assert(data.retired_undos.contains(add_id) && data.removed_by.lookup(5u64) == .Some(delete_id))
+    on(mut data, mut b, deletion.msgs[0].clone(), mut fx)
+    assert(data.items.len() == 5u64 && data.removed_by.len() == 0u64)
+    on(mut data, mut a, fx.msgs[0].clone(), mut stale)
+    assert_no_save(stale)
+    assert(data.items.len() == 5u64)
+}
+
+test "a peer toggling back retires both directions of the first toggle" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let first = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut first)
+    read_store_result(mut data, mut a, .Missing, "", "")
+    on(mut data, mut a, .ToggleFavorite(data.store_revision, 1u64), mut first)
+    let peer = bloodkit.Effects.new<Msg>()
+    on(mut data, mut b, .ToggleFavorite(data.store_revision, 1u64), mut peer)
+    assert_store_save(data, peer)
+    let stale = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, first.msgs[0].clone(), mut stale)
+    on(mut data, mut a, first.msgs[1].clone(), mut stale)
+    assert(data.items[0].favorite && data.retired_undos.len() == 1u64)
+    assert_no_save(stale)
+}
+
+test "a peer restoring the original title retires both directions of the first rename" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut fx)
+    read_store_result(mut data, mut a, .Missing, "", "")
+    let original = data.items[0].title.clone()
+    let first = rename_item(mut data, mut a, 1u64, "Changed")
+    let peer = rename_item(mut data, mut b, 1u64, original)
+    assert_store_save(data, peer)
+    let stale = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, first.msgs[0].clone(), mut stale)
+    on(mut data, mut a, first.msgs[1].clone(), mut stale)
+    assert(data.items[0].title == original && data.retired_undos.len() == 1u64)
+    assert_no_save(stale)
+}
+
+test "a dispatched delete keeps the selection captured by Command-Backspace" {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .LoadSaved, mut fx)
+    read_store_result(mut data, mut win, .Missing, "", "")
+    let key = delete_input(0u32, true)
+    draw(mut data, mut win, mut key)
+    assert(key.emitted.len() == 1u64)
+    win.selected.set_single("item_2")
+    on(mut data, mut win, key.emitted[0].clone(), mut fx)
+    assert(data.items.len() == 3u64 && data.items[0].id == 2u64 && win.selected.contains("item_2"))
+    assert_store_save(data, fx)
+}
+
+priv fn assert_no_item_commands(app: bloodkit.App<Msg>) {
+    let items = app.plan.menus[1].items
+    assert(!items[0].enabled && !items[1].enabled && !items[3].enabled)
+    assert(app.emitted.len() == 0u64)
+}
+
+test "no matches and Settings disable item commands and ignore queued clicks and shortcuts" {
+    for tab in ["items", "settings"] {
+        let data = init_data()
+        let win = init_win()
+        let fx = bloodkit.Effects.new<Msg>()
+        on(mut data, mut win, .LoadSaved, mut fx)
+        read_store_result(mut data, mut win, .Missing, "", "")
+        win.selected.add("item_2")
+        let shown = bloodkit.App.for_test<Msg>()
+        draw(mut data, mut win, mut shown)
+        let change = bloodkit.App.for_test<Msg>()
+        change.inputs.shown_dest_id = "items"
+        if tab == "items" {
+            change.inputs.search_changed = true
+            change.inputs.search_text = "zzzz-no-match"
+        } else { change.inputs.tab_selected_id = "settings" }
+        draw(mut data, mut win, mut change)
+        assert_no_item_commands(change)
+        assert(win.tab == tab && win.selected.is_empty() && win.selected.anchor == "")
+        for shortcut in [false, true] {
+            let queued = delete_input(shown.plan.menus[1].items[3].menu_id, shortcut)
+            queued.inputs.shown_dest_id = tab.clone()
+            draw(mut data, mut win, mut queued)
+            assert_no_item_commands(queued)
+            if tab == "items" {
+                assert(queued.plan.destinations[0].root_page.empty_state.title == "No Matches")
+                assert(!queued.plan.destinations[0].has_detail)
+            }
+        }
+        assert(data.items.len() == 4u64 && !data.save_pending)
+    }
+}
+
+test "a filter change and menu click together target only rows visible before and after" {
+    for mode in ["Welcome", "no results xyz", "clear", "leave favorites"] {
+        let data = init_data()
+        let win = init_win()
+        let fx = bloodkit.Effects.new<Msg>()
+        on(mut data, mut win, .LoadSaved, mut fx)
+        read_store_result(mut data, mut win, .Missing, "", "")
+        win.selected.set_single("item_2")
+        win.selected.add("item_1")
+        if mode == "clear" { win.search = "Welcome" }
+        if mode == "leave favorites" { win.tab = "favorites" }
+        let shown = bloodkit.App.for_test<Msg>()
+        draw(mut data, mut win, mut shown)
+        let click = delete_input(shown.plan.menus[1].items[3].menu_id, false)
+        if mode == "leave favorites" { click.inputs.sidebar_selected_id = "items" }
+        else {
+            click.inputs.search_changed = true
+            click.inputs.search_text = if mode == "clear" { "" } else { mode.clone() }
+        }
+        draw(mut data, mut win, mut click)
+        assert(win.tab == "items")
+        if mode == "no results xyz" {
+            assert_no_item_commands(click)
+            assert(click.plan.destinations[0].root_page.empty_state.title == "No Matches")
+            assert(!click.plan.destinations[0].has_detail && !data.save_pending && data.items.len() == 4u64)
+        } else {
+            if mode == "Welcome" {
+                assert(click.plan.destinations[0].detail_page.id == "item_1")
+                assert(click.plan.destinations[0].root_page.collections[0].sections.len() == 1u64)
+            } else { assert(win.search == "") }
+            assert(click.emitted.len() == 1u64)
+            on(mut data, mut win, click.emitted[0].clone(), mut fx)
+            assert(data.items.len() == 3u64 && data.items[0].id == 2u64)
+            assert_store_save(data, fx)
+        }
+    }
+}
+
+priv fn assert_item_target(app: bloodkit.App<Msg>, index: u64, expected: u64) {
+    assert(app.emitted.len() == 1u64)
+    match app.emitted[0].clone() {
+        .OpenEdit(_, id) => assert(index == 0u64 && id == expected),
+        .ToggleFavorite(_, id) => assert(index == 1u64 && id == expected),
+        _ => assert(false),
+    }
+}
+
+test "Favorites and Favorites Only scope the inspector and all Item commands" {
+    for tab in ["favorites", "items"] {
+        let data = init_data()
+        let win = init_win()
+        let fx = bloodkit.Effects.new<Msg>()
+        on(mut data, mut win, .LoadSaved, mut fx)
+        read_store_result(mut data, mut win, .Missing, "", "")
+        win.tab = tab.clone()
+        data.favorites_only = tab == "items"
+        win.selected.set_single("item_2")
+        let hidden = delete_input(0u32, true)
+        hidden.inputs.shown_dest_id = tab.clone()
+        draw(mut data, mut win, mut hidden)
+        assert_no_item_commands(hidden)
+        assert(win.selected.is_empty() && win.selected.anchor == "")
+        win.selected.set_single("item_1")
+        let shown = bloodkit.App.for_test<Msg>()
+        draw(mut data, mut win, mut shown)
+        for i in [0u64, 1u64] {
+            let click = bloodkit.App.for_test<Msg>()
+            click.inputs.shown_dest_id = tab.clone()
+            click.inputs.menu_action_id = shown.plan.menus[1].items[i].menu_id
+            draw(mut data, mut win, mut click)
+            let dest = if tab == "items" { 0u64 } else { 1u64 }
+            assert(click.plan.destinations[dest].detail_page.id == "item_1")
+            assert(click.plan.menus[1].items[1].checked)
+            assert_item_target(click, i, 1u64)
+        }
+        let key = delete_input(0u32, true)
+        key.inputs.shown_dest_id = tab.clone()
+        let save = dispatch_store(mut data, mut win, mut key)
+        assert(data.items.len() == 3u64 && data.items[0].id == 2u64)
+        assert_store_save(data, save)
+    }
+}
+
+test "a peer edit cannot expand a queued delete even across an intervening Sort press" {
+    for mode in ["items", "favorites", "sort"] {
+        let tab = if mode == "items" { "items" } else { "favorites" }
+        for shortcut in [false, true] {
+            let data = init_data()
+            let a = init_win()
+            let b = init_win()
+            let fx = bloodkit.Effects.new<Msg>()
+            on(mut data, mut a, .LoadSaved, mut fx)
+            read_store_result(mut data, mut a, .Missing, "", "")
+            a.selected.add("item_2")
+            a.tab = tab.clone()
+            if tab == "items" { a.search = "Welcome" }
+            let shown = bloodkit.App.for_test<Msg>()
+            shown.inputs.shown_dest_id = tab.clone()
+            draw(mut data, mut a, mut shown)
+            let queued = delete_input(shown.plan.menus[1].items[3].menu_id, shortcut)
+            queued.inputs.shown_dest_id = tab.clone()
+            if tab == "favorites" { on(mut data, mut b, .ToggleFavorite(data.store_revision, 2u64), mut fx) }
+            else { let _ = rename_item(mut data, mut b, 2u64, "Welcome newly matching") }
+            if mode == "sort" {
+                let sort = bloodkit.App.for_test<Msg>()
+                sort.inputs.shown_dest_id = "favorites"
+                sort.inputs.menu_action_id = shown.plan.destinations[1].root_page.toolbar[1].menu_options[1].item_id
+                let _ = dispatch_store(mut data, mut a, mut sort)
+                assert(data.sort_col == "Category")
+            }
+            let save = dispatch_store(mut data, mut a, mut queued)
+            assert(data.items.len() == 3u64 && a.selected.is_empty())
+            for i in 0..3u64 { assert(data.items[i].id == i + 2u64) }
+            assert_store_save(data, save)
+
+            // Clearing the filter must not revive the selection. Select item 2
+            // explicitly and present it before issuing a fresh command.
+            let clear = bloodkit.App.for_test<Msg>()
+            clear.inputs.shown_dest_id = tab.clone()
+            clear.inputs.search_changed = true
+            clear.inputs.search_text = ""
+            clear.inputs.sidebar_selected_id = "items"
+            draw(mut data, mut a, mut clear)
+            assert(a.selected.is_empty() && a.search == "" && a.tab == "items")
+            assert_no_item_commands(clear)
+            let pick = bloodkit.App.for_test<Msg>()
+            pick.inputs.shown_dest_id = "items"
+            pick.inputs.clicked_id = if tab == "items" { "items_0::all::item_2" } else { "items_0::pinned::item_2" }
+            draw(mut data, mut a, mut pick)
+            assert(a.selected.len() == 1u64 && a.selected.contains("item_2"))
+            let early = delete_input(shown.plan.menus[1].items[3].menu_id, shortcut)
+            draw(mut data, mut a, mut early)
+            assert_no_item_commands(early)
+            let settled = delete_input(shown.plan.menus[1].items[3].menu_id, shortcut)
+            settled.inputs.consumed = true
+            draw(mut data, mut a, mut settled)
+            assert(settled.emitted.len() == 0u64 && settled.plan.menus[1].items[3].enabled)
+            let next = delete_input(settled.plan.menus[1].items[3].menu_id, shortcut)
+            let second = dispatch_store(mut data, mut a, mut next)
+            assert(data.items.len() == 2u64 && data.items[0].id == 3u64 && data.items[1].id == 4u64)
+            assert_store_save(data, second)
+        }
+    }
+}
+
+test "a peer edit cannot redirect Edit or Favorite to a newly matching first selection" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    a.tab = "favorites"
+    a.selected.set_single("item_2")
+    a.selected.add("item_1")
+    let shown = bloodkit.App.for_test<Msg>()
+    draw(mut data, mut a, mut shown)
+    on(mut data, mut b, .ToggleFavorite(data.store_revision, 2u64), mut fx)
+    for i in [0u64, 1u64] {
+        let click = bloodkit.App.for_test<Msg>()
+        click.inputs.shown_dest_id = "favorites"
+        click.inputs.menu_action_id = shown.plan.menus[1].items[i].menu_id
+        draw(mut data, mut a, mut click)
+        assert_item_target(click, i, 1u64)
+    }
+}
+
+priv fn ios_items(compact: bool) -> bloodkit.App<Msg> {
+    let app = bloodkit.App.for_test<Msg>()
+    app.inputs.platform = bloodkit.PLATFORM_IOS
+    app.inputs.is_compact = compact
+    app.inputs.shown_dest_id = "items"
+    app
+}
+
+priv fn split_items() -> bloodkit.App<Msg> {
+    let app = ios_items(false)
+    app.inputs.is_split_showing_both = true
+    app
+}
+
+priv fn assert_split_selection(mut data: Data, mut win: Win, id: str) {
+    let split = split_items()
+    draw(mut data, mut win, mut split)
+    assert(win.selected.len() == 1u64 && win.selected.contains(id))
+    assert(split.plan.destinations[0].detail_page.id == id && win.path.is_empty())
+    let fold = ios_items(true)
+    draw(mut data, mut win, mut fold)
+    assert(fold.plan.destinations[0].pushed_pages.len() == 0u64 && win.path.is_empty())
+}
+
+test "split view Add replaces the previous detail and folds to the list" {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .OpenDetail(data.store_revision, "item_1"), mut fx)
+    let shown = split_items()
+    draw(mut data, mut win, mut shown)
+    assert(shown.plan.destinations[0].detail_page.id == "item_1")
+    let add = split_items()
+    add.inputs.toolbar_action_id = shown.plan.destinations[0].root_page.toolbar[0].action_id
+    let _ = dispatch_store(mut data, mut win, mut add)
+    let sheet = split_items()
+    draw(mut data, mut win, mut sheet)
+    assert(sheet.plan.sheet.open && !sheet.plan.sheet.confirm_enabled)
+    let edit = split_items()
+    edit.inputs.text_evs.push(bloodkit.UiTextInputEv {
+        id_hash: control_hash(sheet.plan.sheet.form_sections[0].controls[0].id),
+        text: "New note", submitted: false, edit_rev: 1u32,
+    })
+    let _ = dispatch_store(mut data, mut win, mut edit)
+    let ready = split_items()
+    draw(mut data, mut win, mut ready)
+    assert(ready.plan.sheet.confirm_enabled && win.path.top_id() == "item_1")
+    let confirm = split_items()
+    confirm.inputs.clicked_id = ready.plan.sheet.confirm_id.clone()
+    let _ = dispatch_store(mut data, mut win, mut confirm)
+    assert(win.draft is .None && data.items[4].title == "New note")
+    assert_split_selection(mut data, mut win, "item_5")
+}
+
+test "split view Undo replaces the previous detail and folds to the list" {
+    let data = init_data()
+    let win = init_win()
+    let deletion = bloodkit.Effects.new<Msg>()
+    win.selected.set_single("item_2")
+    on(mut data, mut win, .DeleteIds(data.store_revision, win.selected.ids()), mut deletion)
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .OpenDetail(data.store_revision, "item_1"), mut fx)
+    let shown = split_items()
+    draw(mut data, mut win, mut shown)
+    assert(shown.plan.destinations[0].detail_page.id == "item_1" && win.path.top_id() == "item_1")
+    on(mut data, mut win, deletion.msgs[0].clone(), mut fx)
+    assert_split_selection(mut data, mut win, "item_2")
+}
+
+priv fn unpin_detail() -> bloodkit.App<Msg> {
+    let app = ios_items(true)
+    app.inputs.shown_depth = 1u64
+    app.inputs.ctrl_evs.push(bloodkit.UiCtrlInputEv {
+        id_hash: control_hash("det_fav_0_1"), kind: bloodkit.NCTL_KIND_SWITCH, int_val: 0i64, f32_val: 0.0, f64_val: 0.0, color_val: bloodkit.Color.clear(),
+    })
+    app
+}
+
+priv fn check_unpin_through_folds(deleted: bool) {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    data.favorites_only = true
+    on(mut data, mut win, .OpenDetail(data.store_revision, "item_1"), mut fx)
+    let shown = ios_items(true)
+    draw(mut data, mut win, mut shown)
+    assert(shown.plan.destinations[0].pushed_pages.len() == 1u64)
+    let toggle = unpin_detail()
+    let _ = dispatch_store(mut data, mut win, mut toggle)
+    assert(!data.items[0].favorite && win.selected.is_empty())
+    for compact in [true, false, true] {
+        let settled = ios_items(compact)
+        draw(mut data, mut win, mut settled)
+        let dest = settled.plan.destinations[0]
+        assert(win.path.top_id() == "item_1" && dest.detail_page.id == win.path.top_id())
+        if compact {
+            assert(dest.pushed_pages.len() == 1u64 && dest.pushed_pages[0].id == win.path.top_id())
+        } else { assert(dest.pushed_pages.len() == 0u64) }
+        assert_no_item_commands(settled)
+    }
+    let root = ios_items(true)
+    if deleted {
+        let peer = init_win()
+        on(mut data, mut peer, .DeleteIds(data.store_revision, peer.selected.ids()), mut fx)
+    } else {
+        root.inputs.nav_popped = true
+        root.inputs.nav_shown_depth = 1u64
+        root.inputs.nav_new_depth = 0u64
+    }
+    draw(mut data, mut win, mut root)
+    assert(win.path.is_empty() && win.selected.is_empty())
+    assert(root.plan.destinations[0].pushed_pages.len() == 0u64 && !root.plan.destinations[0].has_detail)
+    data.favorites_only = false
+    let cleared = ios_items(true)
+    draw(mut data, mut win, mut cleared)
+    assert(cleared.plan.destinations[0].pushed_pages.len() == 0u64 && !cleared.plan.destinations[0].has_detail)
+    assert_no_item_commands(cleared)
+}
+
+test "unfavoriting an open detail keeps its page through folds until Back or deletion" {
+    check_unpin_through_folds(false)
+    check_unpin_through_folds(true)
+}
+
+priv fn delete_event(shown: bloodkit.App<Msg>, shortcut: bool) -> bloodkit.Event {
+    let delete = bloodkit.Event.zero()
+    if shortcut {
+        delete.kind = bloodkit.EV_KEY_DOWN
+        delete.a = 51u32
+        delete.mods = bloodkit.MOD_CMD
+    } else {
+        delete.kind = bloodkit.EV_MENU_ACTION
+        delete.a = shown.plan.menus[1].items[3].menu_id
+    }
+    delete
+}
+
+priv fn check_edit_before_delete(mut host: bloodkit.AppController, edit: str, shortcut: bool) needs { bloodkit.BkHost } {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut fx)
+    read_store_result(mut data, mut a, .Missing, "", "")
+    a.tab = "favorites"
+    a.selected.add("item_2")
+    if edit == "text" { on(mut data, mut a, .OpenAdd(data.store_revision), mut fx) }
+    let shown = bloodkit.App.for_test<Msg>()
+    shown.inputs.shown_dest_id = a.tab.clone()
+    shown.inputs.pane = "window"
+    draw(mut data, mut a, mut shown)
+    assert(shown.plan.menus[1].items[3].enabled)
+    let delete = delete_event(shown, shortcut)
+    on(mut data, mut b, .ToggleFavorite(data.store_revision, 2u64), mut fx)
+    let kept = data.items[1].clone()
+
+    let change = bloodkit.Event.zero()
+    if edit == "text" {
+        change.kind = bloodkit.EV_NATIVE_TEXT_CHANGED
+        change.a = control_hash(shown.plan.sheet.form_sections[0].controls[0].id)
+        change.c = 1u32
+    } else {
+        change.kind = bloodkit.EV_NATIVE_CONTROL_CHANGED
+        change.a = control_hash("14i/favorites\u{1f}det_pri_0_1")
+        change.b = bloodkit.NCTL_KIND_SLIDER
+        change.x = if edit == "changed" { 0.74 } else { 0.8 }
+    }
+
+    let rt = bloodkit.UiWindowRuntime.new("Field Notes", "com.example.fieldnotes")
+    rt.startup_sent = true
+    rt.shown_dest_id = a.tab.clone()
+    let q = bloodkit.UiMsgQueue.new<Msg>()
+    let first = bloodkit.ui_ingest_events(mut rt, mut q, mut host, [change, delete], false)
+    if edit == "text" { assert(first.text_evs.len() == 1u64) }
+    else { assert(first.ctrl_evs.len() == 1u64) }
+    let binding = bloodkit.App.new<Msg>(first.clone())
+    let write = dispatch_store(mut data, mut a, mut binding)
+    assert(binding.binding_changed == (edit == "changed"))
+    if edit == "text" { assert(binding.plan.sheet.form_sections[0].controls[0].edit_rev == 1u32) }
+    if edit == "changed" {
+        assert(data.items[0].priority == 0.74)
+        assert_store_save(data, write)
+    } else { assert_no_save(write) }
+
+    let .Some(press) = bloodkit.ui_pop_waiting_press(mut rt) else { assert(false); return }
+    let queued = bloodkit.App.new<Msg>(bloodkit.ui_next_press_inputs(first, mut rt, press))
+    assert(queued.inputs.ctrl_evs.len() == 0u64 && queued.inputs.text_evs.len() == 0u64)
+    let save = dispatch_store(mut data, mut a, mut queued)
+    assert(data.items.len() == 3u64 && data.items[0] == kept)
+    for i in 0..3u64 { assert(data.items[i].id == i + 2u64) }
+    assert_store_save(data, save)
+}
+
+test "native edits before a queued delete keep the last presented Favorites selection" {
+    provide { bloodkit.BkHost } {
+        let host = bloodkit.AppController.create(bloodkit.WindowConfig.headless("Field Notes", 800.0, 600.0))
+        defer bloodkit.window_destroy(host.win)
+        for edit in ["unchanged", "text", "changed"] {
+            for shortcut in [false, true] {
+                check_edit_before_delete(mut host, edit, shortcut)
+            }
+        }
+    }
+}
+
+priv fn check_delayed_delete(mut host: bloodkit.AppController, tab: str, shortcut: bool, count: u64) needs { bloodkit.BkHost } {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .LoadSaved, mut fx)
+    read_store_result(mut data, mut a, .Missing, "", "")
+    a.selected.set_single("item_2")
+    a.selected.add("item_1")
+    a.tab = tab.clone()
+    if tab == "items" { a.search = "Welcome" }
+    let shown = bloodkit.App.for_test<Msg>()
+    shown.inputs.shown_dest_id = tab.clone()
+    draw(mut data, mut a, mut shown)
+    assert(a.selected.len() == 1u64 && a.selected.contains("item_1") && a.selected.anchor == "item_1")
+
+    let filler = bloodkit.Event.zero()
+    filler.kind = bloodkit.EV_KEY_UP
+    let first: Vec<bloodkit.Event> = Vec.new()
+    for _ in 0..count { first.push(filler) }
+    let delete = delete_event(shown, shortcut)
+
+    if tab == "favorites" { on(mut data, mut b, .ToggleFavorite(data.store_revision, 2u64), mut fx) }
+    else { let _ = rename_item(mut data, mut b, 2u64, "Welcome newly matching") }
+    let kept = data.items[1].clone()
+    let rt = bloodkit.UiWindowRuntime.new("Field Notes", "com.example.fieldnotes")
+    rt.startup_sent = true
+    rt.shown_dest_id = tab.clone()
+    let q = bloodkit.UiMsgQueue.new<Msg>()
+    let idle = bloodkit.App.new<Msg>(bloodkit.ui_ingest_events(mut rt, mut q, mut host, first.view_of(), false))
+    draw(mut data, mut a, mut idle)
+    assert(idle.emitted.len() == 0u64 && !idle.binding_changed)
+
+    let queued = bloodkit.App.new<Msg>(bloodkit.ui_ingest_events(mut rt, mut q, mut host, [delete], false))
+    let save = dispatch_store(mut data, mut a, mut queued)
+    assert(data.items.len() == 3u64 && data.items[0] == kept)
+    for i in 0..3u64 { assert(data.items[i].id == i + 2u64) }
+    assert_store_save(data, save)
+}
+
+test "a queued delete crossing an idle poll cannot pick up a newly matching row" {
+    provide { bloodkit.BkHost } {
+        let host = bloodkit.AppController.create(bloodkit.WindowConfig.headless("Field Notes", 800.0, 600.0))
+        defer bloodkit.window_destroy(host.win)
+        for tab in ["items", "favorites"] {
+            for shortcut in [false, true] {
+                // Simulate a full window_poll or app_poll_events batch before Delete.
+                for count in [64u64, 576u64] {
+                    check_delayed_delete(mut host, tab, shortcut, count)
+                }
+            }
+        }
+    }
+}

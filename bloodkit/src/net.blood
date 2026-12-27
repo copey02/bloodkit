@@ -1,0 +1,255 @@
+/// Native Apple Networking (`NSURLSession` + persistent `NSURLCache`) for macOS & iOS.
+/// Honors App Transport Security, system proxies, VPNs, HTTP/2 & HTTP/3, and offline disk caching.
+/// Works directly inside `@export("bk_ios_app_*")` and `@export("bk_macos_live_tick")` via `BkHost`.
+namespace bloodkit
+
+pub const NET_INVALID: u32   = 0u32
+pub const NET_RUNNING: u32   = 1u32
+pub const NET_DONE: u32      = 2u32
+pub const NET_FAILED: u32    = 3u32
+pub const NET_CANCELLED: u32 = 4u32
+
+pub const NET_CACHE_DEFAULT: u32    = 0u32
+pub const NET_CACHE_RELOAD: u32     = 1u32
+pub const NET_CACHE_ELSE_LOAD: u32  = 2u32
+pub const NET_CACHE_ONLY: u32       = 3u32
+
+@repr(C, nopad) @derive(Copy)
+pub struct NetStatusC {
+    pub state: u32
+    pub status_code: u32
+    pub bytes_received: i64
+    pub bytes_expected: i64
+    pub body_len: u32
+    pub headers_len: u32
+    pub error_len: u32
+    pub from_cache: u32
+}
+
+@derive(Copy)
+pub struct NetStatus {
+    pub valid: bool
+    pub state: u32
+    pub status_code: u32
+    pub bytes_received: i64
+    pub bytes_expected: i64
+    pub progress_01: f32
+    pub body_len: u32
+    pub headers_len: u32
+    pub error_len: u32
+    pub from_cache: bool
+}
+
+pub fn NetStatus.empty() -> NetStatus {
+    NetStatus {
+        valid: false,
+        state: NET_INVALID,
+        status_code: 0u32,
+        bytes_received: 0i64,
+        bytes_expected: -1i64,
+        progress_01: 0.0,
+        body_len: 0u32,
+        headers_len: 0u32,
+        error_len: 0u32,
+        from_cache: false,
+    }
+}
+
+pub struct NetRequest {
+    pub method: str
+    pub url: str
+    pub headers: str
+    pub body: Vec<u8>
+    pub out_file: str
+    pub cache_policy: u32
+    pub timeout_s: f32
+}
+
+pub fn NetRequest.get(url: str) -> NetRequest {
+    NetRequest {
+        method: "GET",
+        url: url.clone(),
+        headers: "",
+        body: Vec.new(),
+        out_file: "",
+        cache_policy: NET_CACHE_DEFAULT,
+        timeout_s: 30.0,
+    }
+}
+
+pub fn NetRequest.post(url: str, body_text: str, content_type: str) -> NetRequest {
+    let req = NetRequest.get(url)
+    req.method = "POST"
+    let b = std.bytes.of_str(body_text)
+    for i in 0..b.len() { req.body.push(b[i]) }
+    if content_type.len() > 0u64 {
+        req.headers = "Content-Type: ${content_type}\n"
+    }
+    req
+}
+
+pub fn NetRequest.post_json(url: str, json_body: str) -> NetRequest {
+    NetRequest.post(url, json_body, "application/json")
+}
+
+pub fn NetRequest.download(url: str, out_file_path: str) -> NetRequest {
+    let req = NetRequest.get(url)
+    req.out_file = out_file_path.clone()
+    req
+}
+
+pub fn net_req_header(mut req: NetRequest, name: str, value: str) {
+    req.headers.push("${name}: ${value}\n")
+}
+
+pub fn net_req_body_str(mut req: NetRequest, text: str) {
+    req.body = Vec.new()
+    let b = std.bytes.of_str(text)
+    for i in 0..b.len() { req.body.push(b[i]) }
+}
+
+pub fn net_req_body_bytes(mut req: NetRequest, data: [u8]) {
+    req.body = Vec.with_capacity(data.len())
+    for i in 0..data.len() { req.body.push(data[i]) }
+}
+
+pub fn net_req_cache(mut req: NetRequest, cache_policy: u32) {
+    req.cache_policy = cache_policy
+}
+
+pub fn net_req_timeout(mut req: NetRequest, timeout_s: f32) {
+    req.timeout_s = timeout_s
+}
+
+/// Configures the shared persistent `NSURLCache` capacities (in megabytes).
+pub fn net_cache_configure(mem_mb: u32, disk_mb: u32) needs { BkHost } {
+    BkHost.net_cache_configure(mem_mb, disk_mb)
+}
+
+/// Clears all memory and disk cached responses from the shared `NSURLCache`.
+pub fn net_cache_clear() needs { BkHost } {
+    BkHost.net_cache_clear()
+}
+
+/// Starts an asynchronous `NSURLSession` request. Returns a non-zero request ID, or `0` on invalid URL.
+/// Progress updates arrive via `EV_NET_PROGRESS` and completion via `EV_NET_DONE` (plus `host_app_wake`).
+/// Call `net_release(req_id)` once you have read the response to free buffered bytes.
+pub fn net_start(win_handle: u64, req: NetRequest) -> u32 needs { BkHost } {
+    let mb = std.bytes.of_str(req.method)
+    let ub = std.bytes.of_str(req.url)
+    let hb = std.bytes.of_str(req.headers)
+    let ob = std.bytes.of_str(req.out_file)
+    BkHost.net_start(
+        win_handle,
+        mb.view_of(),
+        ub.view_of(),
+        hb.view_of(),
+        req.body.view_of(),
+        ob.view_of(),
+        req.cache_policy,
+        req.timeout_s
+    )
+}
+
+/// Convenience helper: starts an async GET request.
+pub fn net_get(win_handle: u64, url: str) -> u32 needs { BkHost } {
+    net_start(win_handle, NetRequest.get(url))
+}
+
+/// Convenience helper: starts an async POST JSON request.
+pub fn net_post_json(win_handle: u64, url: str, json_body: str) -> u32 needs { BkHost } {
+    net_start(win_handle, NetRequest.post_json(url, json_body))
+}
+
+/// Polls the live status, HTTP status code, byte counts, progress, and cache hit flag for `req_id`.
+pub fn net_status(req_id: u32) -> NetStatus needs { BkHost } {
+    let out: [NetStatusC; 1] = [NetStatusC {
+        state: 0u32, status_code: 0u32, bytes_received: 0i64, bytes_expected: -1i64,
+        body_len: 0u32, headers_len: 0u32, error_len: 0u32, from_cache: 0u32,
+    }]
+    let ok = BkHost.net_status(req_id, mut out)
+    if ok == 0u32 { return NetStatus.empty() }
+    let c = out[0]
+    let prog: f32 = if c.bytes_expected > 0i64 {
+        let p = (c.bytes_received.to_f64() / c.bytes_expected.to_f64()).to_f32()
+        if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+    } else if c.state == NET_DONE {
+        1.0
+    } else {
+        0.0
+    }
+    NetStatus {
+        valid: true,
+        state: c.state,
+        status_code: c.status_code,
+        bytes_received: c.bytes_received,
+        bytes_expected: c.bytes_expected,
+        progress_01: prog,
+        body_len: c.body_len,
+        headers_len: c.headers_len,
+        error_len: c.error_len,
+        from_cache: c.from_cache != 0u32,
+    }
+}
+
+/// Reads the full response body bytes for a completed in-memory request.
+pub fn net_response_bytes(req_id: u32) -> Vec<u8> needs { BkHost } {
+    let st = net_status(req_id)
+    if !st.valid || st.body_len == 0u32 { return Vec.new() }
+    let need = st.body_len.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(need)
+    for _ in 0..need { buf.push(0u8) }
+    let got = BkHost.net_read_body(req_id, mut buf).to_u64()
+    if got < buf.len() {
+        let trimmed: Vec<u8> = Vec.with_capacity(got)
+        for i in 0..got { trimmed.push(buf[i]) }
+        return trimmed
+    }
+    buf
+}
+
+/// Reads the full response body decoded as UTF-8 text (lossy on invalid sequences).
+pub fn net_response_text(req_id: u32) -> str needs { BkHost } {
+    let bytes = net_response_bytes(req_id)
+    if bytes.len() == 0u64 { return "" }
+    bytes_to_str_lossy(bytes.view_of(), bytes.len())
+}
+
+/// Reads all response HTTP headers formatted as `Name: Value\n` lines.
+pub fn net_response_headers(req_id: u32) -> str needs { BkHost } {
+    let st = net_status(req_id)
+    if !st.valid || st.headers_len == 0u32 { return "" }
+    let need = st.headers_len.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(need)
+    for _ in 0..need { buf.push(0u8) }
+    let got = BkHost.net_read_headers(req_id, mut buf).to_u64()
+    let eff = if got < buf.len() { got } else { buf.len() }
+    bytes_to_str_lossy(buf.view_of(), eff)
+}
+
+/// Reads the localized Apple `NSError` message if the request failed (`state == NET_FAILED`).
+pub fn net_response_error(req_id: u32) -> str needs { BkHost } {
+    let st = net_status(req_id)
+    if !st.valid || st.error_len == 0u32 { return "" }
+    let need = st.error_len.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(need)
+    for _ in 0..need { buf.push(0u8) }
+    let got = BkHost.net_read_error(req_id, mut buf).to_u64()
+    let eff = if got < buf.len() { got } else { buf.len() }
+    bytes_to_str_lossy(buf.view_of(), eff)
+}
+
+/// Cancels an in-flight `NSURLSessionTask`.
+pub fn net_cancel(req_id: u32) needs { BkHost } {
+    BkHost.net_cancel(req_id)
+}
+
+/// Releases native memory held for `req_id` (and cancels it if still running).
+pub fn net_release(req_id: u32) needs { BkHost } {
+    BkHost.net_release(req_id)
+}
+
+/// Lets a request nobody waits for any more finish by itself, then frees it (`net_release` stops it at once).
+pub fn net_abandon(req_id: u32) needs { BkHost } {
+    BkHost.net_abandon(req_id)
+}

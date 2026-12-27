@@ -1,0 +1,519 @@
+/// Unified Cross-Platform Adaptive Shell (macOS 27 / macOS 26 / iPadOS / iPhone).
+/// Write one Pure-Blood application shell and automatically inherit native Apple navigation & inspector chrome:
+/// - macOS 27+: Full-height edge-to-edge flush Sidebar + Unified Toolbar + right AppKit Inspector.
+/// - macOS 26 (Tahoe): Floating 10pt-inset Liquid Glass Sidebar + Unified Toolbar + right Inspector.
+/// - iPadOS (regular width >= 700pt): Full-height Split Sidebar + right Inspector / Bottom Sheet.
+/// - iPhone (compact width < 700pt): Collapsing Large Title `ios_nav_bar` + Floating Liquid Glass `ios_tab_bar`
+///   + draggable `BottomSheetState` Inspector.
+namespace bloodkit
+
+pub const ADAPTIVE_MODE_MAC_FULL: u32    = 0u32
+pub const ADAPTIVE_MODE_MAC_FLOAT: u32   = 1u32
+pub const ADAPTIVE_MODE_IPAD_SPLIT: u32  = 2u32
+pub const ADAPTIVE_MODE_IPHONE_TABS: u32 = 3u32
+pub const ADAPTIVE_MODE_IOS_SIDE_BAR: u32 = 4u32
+
+pub struct AdaptiveNavItem {
+    pub id: str
+    pub label: str
+    pub symbol: str
+    pub tint: Color
+    pub badge: u32
+}
+
+pub fn AdaptiveNavItem.new(id: str, label: str, symbol: str, tint: Color, badge: u32) -> AdaptiveNavItem {
+    AdaptiveNavItem {
+        id: id.clone(),
+        label: label.clone(),
+        symbol: symbol.clone(),
+        tint,
+        badge,
+    }
+}
+
+@derive(Copy)
+pub struct AdaptiveShellLayout {
+    pub mode: u32
+    pub content: Rect
+    pub sidebar: Rect
+    pub inspector: Rect
+    pub safe: SafeAreaLayout
+    pub chrome: ChromeLayout
+    pub vertical_bar_edge: u32
+    pub uses_tab_bar: bool
+    pub uses_side_bar: bool
+    pub uses_sidebar: bool
+    pub inspector_is_sheet: bool
+}
+
+pub struct AdaptiveShellState {
+    pub platform: u32
+    pub os_major: u32
+    pub horizontal_size_class: u32
+    pub vertical_bar_edge: u32
+    pub occlusion_regions: Vec<Rect>
+    pub active_idx: u64
+    pub tab_pill_anim: Spring1D
+    pub chrome: SplitChromeState
+    pub sheet: BottomSheetState
+    pub nav: NavStackState
+    pub inspector_title: str
+}
+
+/// Creates a system-adaptive shell controller automatically configured for the running Apple OS & form factor.
+pub fn AdaptiveShellState.new(sidebar_w: f32, inspector_w: f32) -> AdaptiveShellState needs { BkHost } {
+    let plat = host_platform_kind()
+    let major = host_os_major_version()
+    AdaptiveShellState.for_platform(plat, major, sidebar_w, inspector_w)
+}
+
+pub fn AdaptiveShellState.for_platform(platform: u32, os_major: u32, sidebar_w: f32, inspector_w: f32) -> AdaptiveShellState {
+    let chrome_major = if platform == PLATFORM_MACOS { os_major } else { 27u32 }
+    let chrome = SplitChromeState.for_os_version(chrome_major, sidebar_w, inspector_w)
+    AdaptiveShellState {
+        platform,
+        os_major,
+        horizontal_size_class: if platform == PLATFORM_MACOS { SIZE_CLASS_REGULAR } else { SIZE_CLASS_UNSPECIFIED },
+        vertical_bar_edge: VERTICAL_BAR_UNSPECIFIED,
+        occlusion_regions: Vec.new(),
+        active_idx: 0u64,
+        tab_pill_anim: Spring1D.apple(0.0, 0.28, 0.82),
+        chrome,
+        sheet: BottomSheetState.new(),
+        nav: NavStackState.new(),
+        inspector_title: "Inspector",
+    }
+}
+
+pub fn adaptive_shell_is_compact(st: AdaptiveShellState, win_w: f32, win_h: f32) -> bool {
+    if st.platform == PLATFORM_MACOS {
+        return false
+    }
+    ios_is_compact_for_size_class(win_w, win_h, st.horizontal_size_class)
+}
+
+/// Computes the exact cross-platform layout mode and safe/content/sidebar/inspector geometry.
+pub fn adaptive_shell_layout(
+    st: AdaptiveShellState,
+    win_w: f32,
+    win_h: f32,
+    insets: EdgeInsets,
+    kb_h: f32
+) -> AdaptiveShellLayout {
+    let compact = adaptive_shell_is_compact(st, win_w, win_h)
+    let safe = if st.platform == PLATFORM_MACOS {
+        SafeAreaLayout {
+            insets,
+            keyboard_height: 0.0,
+            win_w,
+            win_h,
+            is_compact: false,
+            is_compact_height: false,
+            is_pad: false,
+            margin_leading: 16.0,
+            margin_trailing: 16.0,
+        }
+    } else {
+        ios_safe_layout_for_size_class(win_w, win_h, insets, kb_h, st.platform, st.horizontal_size_class)
+    }
+
+    // iPhone Duo closed / open landscape / Split View: UIKit verticalBarEdge places tabs & bar buttons inside the safe-area strip!
+    if st.platform != PLATFORM_MACOS && st.vertical_bar_edge != VERTICAL_BAR_UNSPECIFIED {
+        let side_w: f32 = 60.0
+        let content = ios_content_rect_for_edge(safe, 48.0, 8.0, st.vertical_bar_edge, side_w)
+        let empty_chrome = ChromeLayout {
+            sidebar: Rect.zero(),
+            content,
+            inspector: Rect.zero(),
+            pane_margin: 0.0,
+            pane_radius: 0.0,
+            floating_panes: false,
+            sidebar_visible: false,
+            inspector_visible: false,
+            hosted_split: false,
+            sidebar_safe_top: 0.0,
+            content_safe_top: 0.0,
+            inspector_safe_top: 0.0,
+        }
+        return AdaptiveShellLayout {
+            mode: ADAPTIVE_MODE_IOS_SIDE_BAR,
+            content,
+            sidebar: Rect.zero(),
+            inspector: Rect.zero(),
+            safe,
+            chrome: empty_chrome,
+            vertical_bar_edge: st.vertical_bar_edge,
+            uses_tab_bar: false,
+            uses_side_bar: true,
+            uses_sidebar: false,
+            inspector_is_sheet: true,
+        }
+    }
+
+    if compact {
+        // Reserve full Large Title nav bar height (48pt bar + 66pt large title/subtitle clearance = 114pt)
+        let content = ios_content_rect(safe, 114.0, 74.0)
+        let empty_chrome = ChromeLayout {
+            sidebar: Rect.zero(),
+            content,
+            inspector: Rect.zero(),
+            pane_margin: 0.0,
+            pane_radius: 0.0,
+            floating_panes: false,
+            sidebar_visible: false,
+            inspector_visible: false,
+            hosted_split: false,
+            sidebar_safe_top: 0.0,
+            content_safe_top: 0.0,
+            inspector_safe_top: 0.0,
+        }
+        return AdaptiveShellLayout {
+            mode: ADAPTIVE_MODE_IPHONE_TABS,
+            content,
+            sidebar: Rect.zero(),
+            inspector: Rect.zero(),
+            safe,
+            chrome: empty_chrome,
+            vertical_bar_edge: VERTICAL_BAR_UNSPECIFIED,
+            uses_tab_bar: true,
+            uses_side_bar: false,
+            uses_sidebar: false,
+            inspector_is_sheet: true,
+        }
+    }
+
+    let chr = chrome_layout(st.chrome, win_w, win_h)
+    let mode: u32 = if st.platform == PLATFORM_MACOS {
+        if chr.floating_panes { ADAPTIVE_MODE_MAC_FLOAT } else { ADAPTIVE_MODE_MAC_FULL }
+    } else {
+        ADAPTIVE_MODE_IPAD_SPLIT
+    }
+    let content_top: f32 = if st.platform == PLATFORM_MACOS { 56.0 } else { safe.insets.top + 56.0 }
+    let bot_avoid: f32 = if safe.keyboard_height > safe.insets.bottom { safe.keyboard_height } else { safe.insets.bottom }
+    let content_bot: f32 = if st.platform == PLATFORM_MACOS { 0.0 } else { bot_avoid }
+    let ch = chr.content.h - content_top - content_bot
+    let content = Rect.new(chr.content.x, content_top, chr.content.w, if ch > 1.0 { ch } else { 1.0 })
+
+    AdaptiveShellLayout {
+        mode,
+        content,
+        sidebar: chr.sidebar,
+        inspector: chr.inspector,
+        safe,
+        chrome: chr,
+        vertical_bar_edge: VERTICAL_BAR_UNSPECIFIED,
+        uses_tab_bar: false,
+        uses_side_bar: false,
+        uses_sidebar: chr.sidebar_visible,
+        inspector_is_sheet: false,
+    }
+}
+
+pub fn adaptive_shell_select(mut st: AdaptiveShellState, idx: u64, win: Window) needs { BkHost } {
+    st.active_idx = idx
+    let rm = win.prefs.reduce_motion != 0u32
+    if rm {
+        spring_snap(mut st.tab_pill_anim, idx.to_f64())
+    } else {
+        spring_set_target(mut st.tab_pill_anim, idx.to_f64())
+    }
+    window_haptic(win, HAPTIC_LEVEL)
+}
+
+/// Syncs the shell's cached `horizontal_size_class`, `vertical_bar_edge`, `occlusion_regions`,
+/// and `reduce_motion` from the native host.
+pub fn adaptive_shell_sync_window(mut st: AdaptiveShellState, win: Window) needs { BkHost } {
+    let rm = win.prefs.reduce_motion != 0u32
+    spring_set_reduce_motion(mut st.tab_pill_anim, rm)
+    chrome_set_reduce_motion(mut st.chrome, rm)
+    sheet_set_reduce_motion(mut st.sheet, rm)
+    ios_nav_set_reduce_motion(mut st.nav, rm)
+    if st.platform == PLATFORM_MACOS {
+        st.horizontal_size_class = SIZE_CLASS_REGULAR
+        st.vertical_bar_edge = VERTICAL_BAR_UNSPECIFIED
+    } else {
+        st.horizontal_size_class = host_horizontal_size_class(win.handle)
+        st.vertical_bar_edge = host_vertical_bar_edge(win.handle)
+        st.occlusion_regions = host_reserved_regions(win.handle, RESERVED_REGION_OCCLUSION)
+    }
+}
+
+/// Toggles the inspector pane (right split Inspector on macOS/iPadOS, or `.medium` Liquid Glass Sheet on iPhone).
+pub fn adaptive_shell_toggle_inspector(mut st: AdaptiveShellState, win: Window) needs { BkHost } {
+    adaptive_shell_sync_window(mut st, win)
+    if adaptive_shell_is_compact(st, win.width_pt, win.height_pt) {
+        if sheet_is_visible(st.sheet) {
+            sheet_set_detent(mut st.sheet, SHEET_DETENT_CLOSED, win.height_pt)
+            window_haptic(win, HAPTIC_SOFT)
+        } else {
+            sheet_set_detent(mut st.sheet, SHEET_DETENT_MEDIUM, win.height_pt)
+            window_haptic(win, HAPTIC_GENERIC)
+        }
+    } else {
+        chrome_toggle_inspector(mut st.chrome, win)
+    }
+}
+
+pub fn adaptive_shell_step(mut st: AdaptiveShellState, dt: f64) -> bool needs { BkHost } {
+    let moving = false
+    if spring_step(mut st.tab_pill_anim, dt) { moving = true }
+    if chrome_step(mut st.chrome, dt) { moving = true }
+    if sheet_step(mut st.sheet, dt) { moving = true }
+    if ios_nav_step(mut st.nav, dt) { moving = true }
+    moving
+}
+
+/// Routes split-divider drag events (macOS/iPadOS), bottom-sheet grabber drag events,
+/// and interactive left-edge swipe-back navigation (iPhone), with proper cancel semantics.
+pub fn adaptive_shell_handle_event(
+    mut st: AdaptiveShellState,
+    ctx: RenderContext,
+    win_w: f32,
+    win_h: f32,
+    ev: Event
+) -> bool {
+    adaptive_shell_handle_event_at(mut st, ctx, win_w, win_h, ev, 0.0)
+}
+
+pub fn adaptive_shell_handle_event_at(
+    mut st: AdaptiveShellState,
+    ctx: RenderContext,
+    win_w: f32,
+    win_h: f32,
+    ev: Event,
+    now_s: f64
+) -> bool {
+    if ev.kind == EV_RESIZE {
+        sheet_sync_window_height(mut st.sheet, ev.y)
+        return false
+    }
+    if adaptive_shell_is_compact(st, win_w, win_h) {
+        if ev.kind == EV_TOUCH_CANCELLED {
+            let handled = false
+            if st.sheet.dragging {
+                sheet_drag_cancel(mut st.sheet, win_h)
+                handled = true
+            }
+            if st.nav.edge_swiping {
+                ios_nav_edge_cancel(mut st.nav)
+                handled = true
+            }
+            return handled
+        }
+        let is_primary_touch = (ev.kind != EV_TOUCH_BEGAN && ev.kind != EV_TOUCH_MOVED && ev.kind != EV_TOUCH_ENDED) || ev.c != 0u32
+        if !is_primary_touch {
+            return false
+        }
+        if sheet_is_visible(st.sheet) {
+            if ev.kind == EV_MOUSE_DOWN || ev.kind == EV_TOUCH_BEGAN {
+                if ctx_hit_test(ctx, Point.new(ev.x, ev.y)) is .Some(hr) {
+                    if hr.id == "__bk_sheet_grabber" {
+                        sheet_drag_begin(mut st.sheet, ev.y)
+                        return true
+                    }
+                }
+            } else if (ev.kind == EV_MOUSE_DRAGGED || ev.kind == EV_TOUCH_MOVED) && st.sheet.dragging {
+                sheet_drag_move(mut st.sheet, ev.y, win_h)
+                return true
+            } else if (ev.kind == EV_MOUSE_UP || ev.kind == EV_TOUCH_ENDED) && st.sheet.dragging {
+                let _ = sheet_drag_end(mut st.sheet, win_h)
+                return true
+            }
+        } else if st.nav.depth > 0u32 {
+            let ev_t = event_time_s(ev, now_s)
+            if ev.kind == EV_MOUSE_DOWN || ev.kind == EV_TOUCH_BEGAN {
+                // Do not steal taps on the Back button pill sitting near the left edge
+                let hit_back = if ctx_hit_test(ctx, Point.new(ev.x, ev.y)) is .Some(hr) { hr.id == "__bk_ios_back" } else { false }
+                if !hit_back && ios_nav_edge_begin(mut st.nav, ev.x, ev_t) {
+                    return true
+                }
+            } else if (ev.kind == EV_MOUSE_DRAGGED || ev.kind == EV_TOUCH_MOVED) && st.nav.edge_swiping {
+                let _ = ios_nav_edge_move(mut st.nav, ev.x, win_w, ev_t)
+                return true
+            } else if (ev.kind == EV_MOUSE_UP || ev.kind == EV_TOUCH_ENDED) && st.nav.edge_swiping {
+                let _ = ios_nav_edge_end(mut st.nav)
+                return true
+            }
+        }
+        return false
+    }
+    chrome_handle_event(mut st.chrome, ctx, win_w, ev)
+}
+
+/// Handles clicks on built-in adaptive shell controls (tabs, sidebar items, inspector toggle, sheet close/scrim).
+pub fn adaptive_shell_handle_click(
+    mut st: AdaptiveShellState,
+    win: Window,
+    id: str,
+    items: [AdaptiveNavItem]
+) -> bool needs { BkHost } {
+    if id == "__bk_adaptive_inspector" {
+        adaptive_shell_toggle_inspector(mut st, win)
+        return true
+    }
+    if id == "__bk_sheet_close" || id == "__bk_sheet_scrim" {
+        sheet_set_detent(mut st.sheet, SHEET_DETENT_CLOSED, win.height_pt)
+        window_haptic(win, HAPTIC_SOFT)
+        return true
+    }
+    if id == "__bk_ios_back" {
+        ios_nav_pop(mut st.nav)
+        window_haptic(win, HAPTIC_ALIGNMENT)
+        return true
+    }
+    if chrome_handle_click(mut st.chrome, win, id) {
+        return true
+    }
+    for i in 0..items.len() {
+        if id == "__bk_nav_${i}" || id == items[i].id {
+            adaptive_shell_select(mut st, i, win)
+            return true
+        }
+    }
+    false
+}
+
+/// Renders the platform-native navigation chrome (Sidebar + Unified Toolbar on macOS/iPadOS,
+/// or collapsing Large Title `ios_nav_bar` + floating Liquid Glass `ios_tab_bar` on iPhone)
+/// and returns the computed `AdaptiveShellLayout`.
+pub fn adaptive_shell_draw_chrome(
+    st: AdaptiveShellState,
+    mut ctx: RenderContext,
+    win: Window,
+    insets: EdgeInsets,
+    kb_h: f32,
+    section_title: str,
+    title: str,
+    subtitle: str,
+    scroll_y: f32,
+    items: [AdaptiveNavItem]
+) -> AdaptiveShellLayout needs { BkHost } {
+    let eff_st = st.clone()
+    if eff_st.platform != PLATFORM_MACOS {
+        eff_st.horizontal_size_class = host_horizontal_size_class(win.handle)
+        eff_st.vertical_bar_edge = host_vertical_bar_edge(win.handle)
+        eff_st.occlusion_regions = host_reserved_regions(win.handle, RESERVED_REGION_OCCLUSION)
+    }
+    let lay = adaptive_shell_layout(eff_st, win.width_pt, win.height_pt, insets, kb_h)
+
+    if lay.uses_side_bar {
+        // iPhone Duo (closed / open landscape) or Split View: vertical side tabs + side bar buttons!
+        let labels: Vec<str> = Vec.with_capacity(items.len())
+        let syms: Vec<str> = Vec.with_capacity(items.len())
+        let badges: Vec<u32> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            labels.push(items[i].label.clone())
+            syms.push(items[i].symbol.clone())
+            badges.push(items[i].badge)
+        }
+        let _ = ios_side_tab_bar(
+            mut ctx,
+            lay.safe,
+            lay.vertical_bar_edge,
+            eff_st.occlusion_regions.view_of(),
+            "__bk_nav",
+            labels.view_of(),
+            syms.view_of(),
+            badges.view_of(),
+            st.active_idx,
+            st.tab_pill_anim.value.to_f32()
+        )
+        let btn_ids: Vec<str> = Vec.new()
+        let btn_syms: Vec<str> = Vec.new()
+        let btn_lbls: Vec<str> = Vec.new()
+        btn_ids.push("__bk_adaptive_inspector")
+        btn_syms.push("sidebar.right")
+        btn_lbls.push("Toggle Inspector")
+        ios_side_bar_buttons(
+            mut ctx,
+            lay.safe,
+            lay.vertical_bar_edge,
+            eff_st.occlusion_regions.view_of(),
+            btn_ids.view_of(),
+            btn_syms.view_of(),
+            btn_lbls.view_of()
+        )
+        let title_x = lay.content.x + 16.0
+        let title_top = ios_occlusion_clear_top(eff_st.occlusion_regions.view_of(), title_x, lay.content.x + lay.content.w, lay.safe.insets.top + 8.0)
+        let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, title, title_x, title_top + 4.0, lay.content.w - 32.0, 20.0, 700u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+        lay.content = ios_content_rect_for_edge(lay.safe, (title_top - lay.safe.insets.top) + 36.0, 8.0, lay.vertical_bar_edge, 60.0)
+        return lay
+    }
+
+    if lay.uses_tab_bar {
+        // iPhone compact layout: collapsing Large Title Nav Bar + floating Liquid Glass Capsule Tab Bar
+        let back_lbl = if st.nav.depth > 0u32 { "Back" } else { "" }
+        let nav_bottom = ios_nav_bar(mut ctx, lay.safe, title, subtitle, back_lbl, scroll_y, "sidebar.right", "__bk_adaptive_inspector", "Toggle Inspector")
+        lay.content = ios_content_rect(lay.safe, nav_bottom - lay.safe.insets.top, 74.0)
+
+        let labels: Vec<str> = Vec.with_capacity(items.len())
+        let syms: Vec<str> = Vec.with_capacity(items.len())
+        let badges: Vec<u32> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            labels.push(items[i].label.clone())
+            syms.push(items[i].symbol.clone())
+            badges.push(items[i].badge)
+        }
+        ios_tab_bar(
+            mut ctx,
+            lay.safe,
+            "__bk_nav",
+            labels.view_of(),
+            syms.view_of(),
+            badges.view_of(),
+            st.active_idx,
+            st.tab_pill_anim.value.to_f32()
+        )
+        return lay
+    }
+
+    // macOS 27 / macOS 26 / iPadOS regular layout: native Split Sidebar + Unified Toolbar Header
+    let hdr_top: f32 = if st.platform == PLATFORM_MACOS { 0.0 } else { lay.safe.insets.top }
+    let _ = mac_toolbar_header_with_inset(st.chrome, mut ctx, win, lay.chrome, hdr_top, title, subtitle)
+    if lay.uses_sidebar {
+        let sb_inner = mac_sidebar_begin(st.chrome, mut ctx, lay.chrome)
+        let sy = sb_inner.y + 4.0
+        if section_title.len() > 0u64 {
+            sy = mac_sidebar_section(mut ctx, "__bk_nav_sec", sy, sb_inner, section_title, true)
+        }
+        for i in 0..items.len() {
+            sy = mac_sidebar_row(
+                mut ctx,
+                "__bk_nav_${i}",
+                sy,
+                sb_inner,
+                items[i].symbol,
+                items[i].tint,
+                items[i].label,
+                items[i].badge.to_u64(),
+                i == st.active_idx
+            )
+        }
+        mac_sidebar_end(mut ctx, lay.chrome)
+    }
+    lay
+}
+
+/// Begins rendering the Inspector in its native platform presentation:
+/// - macOS / iPadOS: right split AppKit Inspector pane
+/// - iPhone: draggable Liquid Glass Bottom Sheet in `LAYER_OVERLAY`
+/// Returns the padded inner rect (or `Rect.zero()` if hidden/closed).
+pub fn adaptive_shell_inspector_begin(
+    st: AdaptiveShellState,
+    mut ctx: RenderContext,
+    lay: AdaptiveShellLayout,
+    title: str
+) -> Rect needs { BkHost } {
+    if lay.inspector_is_sheet {
+        return ios_bottom_sheet_begin(mut ctx, st.sheet, lay.safe, title)
+    }
+    mac_inspector_begin(st.chrome, mut ctx, lay.chrome, title)
+}
+
+pub fn adaptive_shell_inspector_end(st: AdaptiveShellState, mut ctx: RenderContext, lay: AdaptiveShellLayout) {
+    if lay.inspector_is_sheet {
+        ios_bottom_sheet_end(mut ctx, st.sheet)
+        return
+    }
+    mac_inspector_end(mut ctx, lay.chrome)
+}

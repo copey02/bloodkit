@@ -1,0 +1,267 @@
+/// 3-Pane Crimson Studio UI: Liquid Glass Sidebar Outline, Sortable Artifact Table, Notes & Inspector.
+namespace crimson
+
+pub fn draw_studio_frame(mut st: StudioState, mut ctx: bloodkit.RenderContext, win: bloodkit.Window, time_s: f32) needs { bloodkit.BkHost } {
+    bloodkit.ctx_begin_frame(mut ctx, win.handle, win.width_pt, win.height_pt, win.scale, st.is_light_mode, time_s, win.prefs)
+
+    // Override accent palette with live crimson accent (changeable via native NSColorPanel!)
+    ctx.palette = bloodkit.Palette.for_mode(st.is_light_mode, win.prefs.increase_contrast != 0u32, win.prefs.is_active != 0u32, st.crimson_accent)
+
+    // Obsidian + subtle oxblood living backdrop in Dark Aqua, Alabaster + soft rose in Light Aqua
+    let base_c = if st.is_light_mode { bloodkit.Color.hex(0xF6F2F3, 1.0) } else { bloodkit.Color.hex(0x0B080A, 1.0) }
+    let acc_a  = if st.is_light_mode { bloodkit.Color.hex(0xF5D0D8, 1.0) } else { bloodkit.Color.hex(0x3B0914, 1.0) }
+    let acc_b  = if st.is_light_mode { bloodkit.Color.hex(0xEAE2E8, 1.0) } else { bloodkit.Color.hex(0x1E0D16, 1.0) }
+    bloodkit.ctx_set_backdrop(mut ctx, 1.0, 1.0, base_c, acc_a, acc_b)
+
+    // 3-Pane Resizable SplitView below the 56pt unified titlebar
+    let workspace_r = bloodkit.Rect.new(12.0, 62.0, win.width_pt - 24.0, win.height_pt - 74.0)
+    st.outer_bounds = workspace_r
+    let outer = bloodkit.split_layout_h(workspace_r, st.outer_split)
+    st.inner_bounds = outer.secondary
+    let inner = bloodkit.split_layout_h(outer.secondary, st.inner_split)
+
+    draw_sidebar_outline(st, mut ctx, outer.primary)
+    bloodkit.mac_split_divider(mut ctx, "split_outer", outer.divider, true)
+
+    draw_center_pane(mut st, mut ctx, inner.primary)
+    bloodkit.mac_split_divider(mut ctx, "split_inner", inner.divider, true)
+
+    draw_inspector_pane(mut st, mut ctx, inner.secondary)
+
+    // Unified Titlebar + Leading Back/Forward Glass Button Group + macOS 27 Capsule Segmented Picker
+    bloodkit.ctx_add_titlebar_drag_region(mut ctx, bloodkit.Rect.new(0.0, 0.0, win.width_pt, 56.0))
+    let lights = bloodkit.window_stoplights(win)
+    let nav_x = lights.x + lights.w + 16.0
+    let nav_syms: Vec<str> = Vec.new()
+    nav_syms.push("chevron.left"); nav_syms.push("chevron.right")
+    let nav_lbls: Vec<str> = Vec.new()
+    let nav_dis: Vec<bool> = Vec.new()
+    nav_dis.push(st.active_view == VIEW_BUILDS); nav_dis.push(st.active_view == VIEW_NOTES)
+    bloodkit.mac_toolbar_button_group(mut ctx, "studio_nav", bloodkit.Rect.new(nav_x, 13.0, 66.0, 30.0), nav_syms.view_of(), nav_lbls.view_of(), nav_dis.view_of())
+
+    let brand_x = nav_x + 78.0
+    bloodkit.ctx_add_symbol(mut ctx, bloodkit.LAYER_GLASS_CHROME, "drop.fill", brand_x + 5.0, 28.0, 13.5, 700u32, st.crimson_accent, bloodkit.VIBRANCY_NONE)
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_GLASS_CHROME, "Crimson Studio", brand_x + 18.0, 19.5, 14.0, 700u32, false, ctx.palette.text_primary, bloodkit.VIBRANCY_NONE)
+
+    // Centered macOS 27 Toolbar Capsule Segmented Picker
+    let tab_titles: Vec<str> = Vec.new()
+    tab_titles.push("Artifacts")
+    tab_titles.push("Blood Crucible")
+    tab_titles.push("Release Notes")
+    let bar_w: f32 = 340.0
+    let bar_r = bloodkit.Rect.new((win.width_pt - bar_w) * 0.5, 13.0, bar_w, 30.0)
+    bloodkit.mac_toolbar_segmented(mut ctx, "studio_tab", bar_r, tab_titles.view_of(), st.active_view, false)
+
+    // Right Toolbar Glass Action Pills
+    let snap_r = bloodkit.Rect.new(win.width_pt - 136.0, 13.0, 120.0, 32.0)
+    bloodkit.mac_push_button(mut ctx, "btn_snap_png", snap_r, "Export PNG", "camera.fill", bloodkit.ButtonStyleKind.Glass, false)
+    let theme_r = bloodkit.Rect.new(snap_r.x - 42.0, 13.0, 34.0, 32.0)
+    bloodkit.mac_icon_button(mut ctx, "btn_theme", theme_r, if st.is_light_mode { "moon.fill" } else { "sun.max.fill" }, "Toggle Appearance", bloodkit.ButtonStyleKind.Glass, false)
+
+    // Viscous Dripping Blood Canopy hugging the top edge!
+    draw_dripping_blood_canopy(mut ctx, st, win.width_pt)
+
+    // Floating Liquid Glass Toast notification
+    if st.toast_ttl > 0.0 && st.toast_msg.len() > 0u64 {
+        bloodkit.mac_toast(mut ctx, "drop.fill", st.toast_msg)
+    }
+}
+
+priv fn draw_sidebar_outline(st: StudioState, mut ctx: bloodkit.RenderContext, r: bloodkit.Rect) needs { bloodkit.BkHost } {
+    // Mode 8 Apple Material Sidebar Card
+    bloodkit.ctx_add_shadow(mut ctx, bloodkit.LAYER_BASE_CHROME, r, 16.0, 12.0, 5.0, bloodkit.Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.08 } else { 0.34 }), false)
+    let sb_bg = if ctx.is_light_mode { bloodkit.Color.rgba(1.0, 1.0, 1.0, 0.72) } else { bloodkit.Color.rgba(0.11, 0.08, 0.10, 0.82) }
+    bloodkit.ctx_add_rect(mut ctx, bloodkit.LAYER_BASE_CHROME, r, sb_bg, 16.0, 0.75, bloodkit.color_with_alpha(st.crimson_accent, 0.24))
+
+    // Uploaded GPU MTLTexture Crimson Crest at top of sidebar!
+    let crest_r = bloodkit.Rect.new(r.x + 14.0, r.y + 14.0, 44.0, 44.0)
+    bloodkit.ctx_add_image(mut ctx, bloodkit.LAYER_CARDS, crest_r, st.emblem_tex, 11.0, bloodkit.Color.white(1.0), 1.0)
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_BASE_CHROME, "Workspace", r.x + 68.0, r.y + 18.0, 13.5, 700u32, false, ctx.palette.text_primary, bloodkit.VIBRANCY_NONE)
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_BASE_CHROME, "blood 0.0.20", r.x + 68.0, r.y + 37.0, 11.0, 500u32, true, ctx.palette.text_secondary, bloodkit.VIBRANCY_NONE)
+
+    bloodkit.ctx_add_rect(mut ctx, bloodkit.LAYER_BASE_CHROME, bloodkit.Rect.new(r.x + 12.0, r.y + 68.0, r.w - 24.0, 1.0), ctx.palette.divider, 0.0, 0.0, bloodkit.Color.clear())
+
+    let y = r.y + 78.0
+    for i in 0..st.tree.len() {
+        let node = st.tree[i].clone()
+        if node.parent_id == "tr_apps" && !st.expanded_apps { continue }
+        if node.parent_id == "tr_bk" && !st.expanded_bloodkit { continue }
+        let exp = if node.id == "tr_apps" { st.expanded_apps } else if node.id == "tr_bk" { st.expanded_bloodkit } else { false }
+        let rr = bloodkit.Rect.new(r.x, y, r.w, 28.0)
+        bloodkit.mac_outline_row(mut ctx, node.id, rr, node.depth, node.is_folder, exp, node.symbol, node.label, st.selected_tree_id == node.id)
+        y = y + 30.0
+    }
+
+    // Bottom Live Telemetry Summary in Sidebar
+    let foot_y = r.y + r.h - 68.0
+    bloodkit.ctx_add_rect(mut ctx, bloodkit.LAYER_BASE_CHROME, bloodkit.Rect.new(r.x + 12.0, foot_y - 10.0, r.w - 24.0, 1.0), ctx.palette.divider, 0.0, 0.0, bloodkit.Color.clear())
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_BASE_CHROME, "GPU: ${st.device_name}", r.x + 14.0, foot_y, 10.5, 500u32, true, ctx.palette.text_secondary, bloodkit.VIBRANCY_NONE)
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_BASE_CHROME, "RSS: ${st.metrics.rss_mb.round().to_i64()} MB · ${st.metrics.draw_calls} draws", r.x + 14.0, foot_y + 18.0, 10.5, 500u32, true, ctx.palette.text_tertiary, bloodkit.VIBRANCY_NONE)
+    bloodkit.mac_badge(mut ctx, bloodkit.Rect.new(r.x + 14.0, foot_y + 38.0, r.w - 28.0, 20.0), "Metal 3.1 · 640 KB .app", st.crimson_accent)
+}
+
+priv fn draw_center_pane(mut st: StudioState, mut ctx: bloodkit.RenderContext, r: bloodkit.Rect) needs { bloodkit.BkHost } {
+    let card_bg = if ctx.is_light_mode { bloodkit.Color.rgba(1.0, 1.0, 1.0, 0.84) } else { bloodkit.Color.rgba(0.10, 0.08, 0.095, 0.86) }
+    bloodkit.ctx_add_rect(mut ctx, bloodkit.LAYER_BASE_CHROME, r, card_bg, 16.0, 0.75, ctx.palette.border)
+
+    if st.active_view == VIEW_CRUCIBLE {
+        draw_blood_crucible(mut st, mut ctx, bloodkit.rect_inset(r, 10.0, 10.0))
+        return
+    }
+
+    if st.active_view == VIEW_NOTES {
+        let pad = bloodkit.rect_inset(r, 18.0, 16.0)
+        let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_BASE_CHROME, "Crimson Release Notes & CoreText Engine", pad.x, pad.y, 17.0, 700u32, false, ctx.palette.text_primary, bloodkit.VIBRANCY_NONE)
+
+        // Inline RichSpan metadata strip
+        let spans: Vec<bloodkit.RichSpan> = Vec.new()
+        spans.push(bloodkit.RichSpan.plain("Target: ", ctx.palette.text_secondary))
+        spans.push(bloodkit.RichSpan.bold("macOS 27.2 Liquid Glass", ctx.palette.text_primary))
+        spans.push(bloodkit.RichSpan.plain(" · Compiler: ", ctx.palette.text_secondary))
+        spans.push(bloodkit.RichSpan.code("blood 0.0.20 --opt 3", st.crimson_accent))
+        spans.push(bloodkit.RichSpan.plain(" · ", ctx.palette.text_secondary))
+        spans.push(bloodkit.RichSpan.link("Zero-Alloc Pipeline", ctx.palette.link))
+        let _ = bloodkit.ctx_add_rich_spans(mut ctx, bloodkit.LAYER_BASE_CHROME, spans.view_of(), pad.x, pad.y + 28.0, 12.5, bloodkit.VIBRANCY_NONE)
+
+        // CoreText word-wrapped paragraph
+        let wrap_h = bloodkit.ctx_add_wrapped_text(
+            mut ctx, bloodkit.LAYER_BASE_CHROME,
+            "Every control in Crimson Studio—including the 3-pane resizable SplitView, sortable TableView, collapsible OutlineView, procedural MTLTexture crest, and live viscous dripping blood physics—runs natively in Blood over Metal 3.1 with zero SwiftUI or Electron dependencies.",
+            bloodkit.Rect.new(pad.x, pad.y + 56.0, pad.w, 80.0),
+            13.0, 400u32, false, ctx.palette.text_secondary, bloodkit.VIBRANCY_NONE, 19.0
+        )
+
+        // Editable multiline notes area
+        let ed_r = bloodkit.Rect.new(pad.x, pad.y + 68.0 + wrap_h, pad.w, pad.h - (76.0 + wrap_h))
+        let ime = bloodkit.mac_text_area(mut ctx, "studio_notes", ed_r, mut st.notes_ed, false)
+        if ctx.focused_id == "studio_notes" {
+            bloodkit.BkHost.set_ime_rect(ctx.handle, ime.x, ime.y, ime.w, ime.h)
+        }
+        return
+    }
+
+    // Default View: Build Artifacts Sortable Table + Search + Metrics Strip
+    let top_y = r.y + 16.0
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_BASE_CHROME, "Build Artifacts & Modules", r.x + 16.0, top_y, 16.5, 700u32, false, ctx.palette.text_primary, bloodkit.VIBRANCY_NONE)
+
+    let search_r = bloodkit.Rect.new(r.x + r.w - 256.0, top_y - 3.0, 240.0, 28.0)
+    let ime = bloodkit.mac_text_field(mut ctx, "studio_search", search_r, mut st.search_ed, true, false)
+    if ctx.focused_id == "studio_search" {
+        bloodkit.BkHost.set_ime_rect(ctx.handle, ime.x, ime.y, ime.w, ime.h)
+    }
+
+    // KPI Summary Strip (3 cards)
+    let kpi_y = top_y + 38.0
+    let kpi_gap: f32 = 10.0
+    let kpi_w = (r.w - 32.0 - kpi_gap * 2.0) / 3.0
+    draw_kpi_card(mut ctx, bloodkit.Rect.new(r.x + 16.0, kpi_y, kpi_w, 66.0), "BUNDLE SIZE", "640 KB", "24.5x smaller than Swift", st.crimson_accent)
+    draw_kpi_card(mut ctx, bloodkit.Rect.new(r.x + 16.0 + kpi_w + kpi_gap, kpi_y, kpi_w, 66.0), "SCENE BUILD", "0.008 ms", "13x faster p50 CPU", bloodkit.Color.hex(0xE11D48, 1.0))
+    draw_kpi_card(mut ctx, bloodkit.Rect.new(r.x + 16.0 + (kpi_w + kpi_gap) * 2.0, kpi_y, kpi_w, 66.0), "FOOTPRINT", "60.3 MB", "38.0 MB steady RSS", bloodkit.Color.hex(0xF43F5E, 1.0))
+
+    // Rich Virtualized macOS TableView (right-aligned Size, secondary Target, SF Symbol Status, bold playing row, resize/reorder/hide columns)
+    let tbl_y = kpi_y + 82.0
+    let tbl_w = r.w - 2.0
+    st.art_table.sort_col = st.sort_col
+    st.art_table.sort_asc = st.sort_asc
+
+    bloodkit.mac_table_header_rich(mut ctx, "art_tbl", bloodkit.Rect.new(r.x + 1.0, tbl_y, tbl_w, 28.0), mut st.art_table)
+
+    let idxs = filtered_sorted_indices(st)
+    let row_h: f32 = 32.0
+    let body_h: f32 = r.y + r.h - 10.0 - (tbl_y + 30.0)
+    let vis_rng = bloodkit.table_visible_range(idxs.len(), row_h, st.art_table.scroll_y, body_h, 1u64)
+    bloodkit.ctx_push_clip(mut ctx, bloodkit.Rect.new(r.x + 1.0, tbl_y + 29.0, tbl_w, body_h))
+    for k in vis_rng.start..vis_rng.end {
+        let idx = idxs[k]
+        let row = st.rows[idx].clone()
+        let is_playing = st.art_table.playing_row == idx.to_i64()
+        let is_sel = bloodkit.table_is_selected(st.art_table, k)
+        let cells: Vec<bloodkit.TableCell> = Vec.new()
+        if is_playing {
+            cells.push(bloodkit.TableCell.symbol("play.fill", row.name, st.crimson_accent, false))
+        } else {
+            cells.push(bloodkit.TableCell.primary(row.name))
+        }
+        cells.push(bloodkit.TableCell.secondary(row.target))
+        cells.push(bloodkit.TableCell.mono(row.size_label, true))
+        let st_sym = if is_playing { "bolt.fill" } else { "checkmark.seal.fill" }
+        cells.push(bloodkit.TableCell.symbol(st_sym, row.status, st.crimson_accent, true))
+        let ry = bloodkit.table_row_y(tbl_y + 30.0, k, row_h, st.art_table.scroll_y)
+        let rr = bloodkit.Rect.new(r.x + 1.0, ry, tbl_w, row_h)
+        bloodkit.mac_table_row_rich(mut ctx, "art_row_${k}_${idx}", rr, cells.view_of(), st.art_table, k, is_sel, is_playing)
+    }
+    bloodkit.ctx_pop_clip(mut ctx)
+}
+
+priv fn draw_kpi_card(mut ctx: bloodkit.RenderContext, r: bloodkit.Rect, label: str, val: str, sub: str, accent: bloodkit.Color) needs { bloodkit.BkHost } {
+    let bg = if ctx.is_light_mode { bloodkit.Color.rgba(0.95, 0.91, 0.92, 0.85) } else { bloodkit.Color.rgba(0.15, 0.10, 0.12, 0.85) }
+    bloodkit.ctx_add_rect(mut ctx, bloodkit.LAYER_BASE_CHROME, r, bg, 11.0, 0.75, bloodkit.color_with_alpha(accent, 0.26))
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_BASE_CHROME, label, r.x + 12.0, r.y + 8.0, 10.0, 700u32, false, accent, bloodkit.VIBRANCY_NONE)
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_BASE_CHROME, val, r.x + 12.0, r.y + 23.0, 18.0, 700u32, false, ctx.palette.text_primary, bloodkit.VIBRANCY_NONE)
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_BASE_CHROME, sub, r.x + 12.0, r.y + 46.0, 10.5, 400u32, false, ctx.palette.text_secondary, bloodkit.VIBRANCY_NONE)
+}
+
+priv fn draw_inspector_pane(mut st: StudioState, mut ctx: bloodkit.RenderContext, r: bloodkit.Rect) needs { bloodkit.BkHost } {
+    // True Mode 1 Liquid Glass Inspector Panel!
+    bloodkit.glass_panel(mut ctx, bloodkit.LAYER_GLASS_CHROME, r, 16.0, "Crimson Inspector", "Selected Artifact & Blood Physics", false)
+
+    let ink = bloodkit.glass_ink(ctx.is_light_mode)
+    let sub = bloodkit.glass_ink_secondary(ctx.is_light_mode)
+    let vib = bloodkit.glass_vibrancy(ctx.is_light_mode)
+
+    let x = r.x + 16.0
+    let w = r.w - 32.0
+    let y = r.y + 60.0
+
+    // Selected artifact details
+    if st.selected_row_idx < st.rows.len() {
+        let sel = st.rows[st.selected_row_idx].clone()
+        let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_GLASS_CHROME, sel.name, x, y, 14.5, 700u32, false, ink, vib)
+        let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_GLASS_CHROME, "${sel.target} · ${sel.size_label} · ${sel.build_ms}", x, y + 20.0, 11.5, 500u32, true, sub, vib)
+        let wrap_h = bloodkit.ctx_add_wrapped_text(
+            mut ctx, bloodkit.LAYER_GLASS_CHROME, sel.notes,
+            bloodkit.Rect.new(x, y + 42.0, w, 100.0),
+            12.0, 400u32, false, sub, vib, 17.0
+        )
+        y = y + 54.0 + wrap_h
+    }
+
+    bloodkit.ctx_add_rect(mut ctx, bloodkit.LAYER_GLASS_CHROME, bloodkit.Rect.new(x, y, w, 1.0), ctx.palette.divider, 0.0, 0.0, bloodkit.Color.clear())
+    y = y + 14.0
+
+    // Dripping Blood Physics Controls
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_GLASS_CHROME, "DRIPPING BLOOD OPTICS", x, y, 10.5, 700u32, false, st.crimson_accent, bloodkit.VIBRANCY_NONE)
+    y = y + 22.0
+
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_GLASS_CHROME, "Dripping Canopy", x, y + 4.0, 12.5, 500u32, false, ink, vib)
+    bloodkit.mac_switch_on_layer(mut ctx, bloodkit.LAYER_GLASS_CHROME, "sw_drips", "Dripping Canopy", bloodkit.Rect.new(x + w - 54.0, y, 54.0, 24.0), st.drips_enabled, st.drip_switch_pos.value.to_f32(), st.drip_switch_lift.value.to_f32(), true, false)
+    y = y + 36.0
+
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_GLASS_CHROME, "Drip Rate (${(st.drip_rate * 100.0).round().to_i64()}%)", x, y, 12.0, 500u32, false, ink, vib)
+    let sl0 = bloodkit.Rect.new(x, y + 18.0, w, 20.0)
+    st.slider_rects[0] = sl0
+    bloodkit.mac_slider_on_layer(mut ctx, bloodkit.LAYER_GLASS_CHROME, "sl_rate", "Drip Rate", sl0, st.drip_rate, st.slider_lift[0].value.to_f32(), 0u64, false)
+    y = y + 46.0
+
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_GLASS_CHROME, "Viscosity (${(st.viscosity * 100.0).round().to_i64()}%)", x, y, 12.0, 500u32, false, ink, vib)
+    let sl1 = bloodkit.Rect.new(x, y + 18.0, w, 20.0)
+    st.slider_rects[1] = sl1
+    bloodkit.mac_slider_on_layer(mut ctx, bloodkit.LAYER_GLASS_CHROME, "sl_visc", "Viscosity", sl1, st.viscosity, st.slider_lift[1].value.to_f32(), 5u64, false)
+    y = y + 48.0
+
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_GLASS_CHROME, "Crucible Frost (${(st.glass_frost * 100.0).round().to_i64()}%)", x, y, 12.0, 500u32, false, ink, vib)
+    let sl2 = bloodkit.Rect.new(x, y + 18.0, w, 20.0)
+    st.slider_rects[2] = sl2
+    bloodkit.mac_slider_on_layer(mut ctx, bloodkit.LAYER_GLASS_CHROME, "sl_frost", "Crucible Frost", sl2, st.glass_frost, st.slider_lift[2].value.to_f32(), 0u64, false)
+    y = y + 48.0
+
+    // Native NSColorPanel Swatch (rendered crisp on LAYER_GLASS_CHROME)
+    let _ = bloodkit.ctx_add_text(mut ctx, bloodkit.LAYER_GLASS_CHROME, "Blood Pigment", x, y + 4.0, 12.5, 500u32, false, ink, vib)
+    bloodkit.mac_color_well_on_layer(mut ctx, bloodkit.LAYER_GLASS_CHROME, "btn_color_well", bloodkit.Rect.new(x + w - 48.0, y, 48.0, 24.0), st.crimson_accent, false)
+    y = y + 40.0
+
+    // Native macOS Action Buttons (on LAYER_GLASS_CHROME so they sit crisp above the glass inspector!)
+    bloodkit.mac_push_button_on_layer(mut ctx, bloodkit.LAYER_GLASS_CHROME, "btn_drip_burst", bloodkit.Rect.new(x, y, w, 30.0), "Trigger Drip Burst", "drop.fill", bloodkit.ButtonStyleKind.Prominent, false)
+    y = y + 38.0
+    bloodkit.mac_push_button(mut ctx, "btn_reveal_finder", bloodkit.Rect.new(x, y, w, 30.0), "Reveal in Finder", "folder.fill", bloodkit.ButtonStyleKind.Glass, false)
+}

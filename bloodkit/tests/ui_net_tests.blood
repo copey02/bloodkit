@@ -1,0 +1,105 @@
+namespace bloodkit
+
+priv enum NetTestMsg { Start, Finished }
+priv struct NetTestData {
+    url: str
+    loading: bool
+    replies: u32
+}
+
+priv fn net_test_draw(mut data: NetTestData, mut showing_loading: bool, mut app: App<NetTestMsg>) {
+    app.on_startup(.Start)
+    showing_loading = data.loading
+    let key = if data.url == "http://[::1" { "submit" } else { "feed" }
+    if app.net_done(key) is .Some(result) {
+        assert(result.key == key && !result.ok && result.status == 0u32)
+        assert(result.error.len() > 0u64 && result.body == "" && !result.from_cache)
+        app.emit(.Finished)
+    }
+}
+
+priv fn net_test_on(mut data: NetTestData, mut showing_loading: bool, move msg: NetTestMsg, mut fx: Effects<NetTestMsg>) {
+    match move msg {
+        .Start => {
+            data.loading = true
+            if data.url == "http://[::1" { fx.net_post_json("submit", data.url, "{}") }
+            else { fx.net_get("feed", data.url) }
+        }
+        .Finished => {
+            data.loading = false
+            data.replies = data.replies + 1u32
+        }
+    }
+}
+
+test "a rejected URL ends loading within one iPhone tick" {
+    provide { BkHost } {
+        for url in ["", "not a url", "http://[::1"] {
+            let win = window_create(WindowConfig.headless("Net", 400.0, 800.0))
+            let data = NetTestData { url: url.clone(), loading: false, replies: 0u32 }
+            let box_h = ui_ios_open<NetTestData, bool, NetTestMsg>(win.handle, "Net", "dev.bloodkit.net", move data, false)
+            let _ = ui_ios_tick<NetTestData, bool, NetTestMsg>(box_h, win.handle, 1.0, net_test_draw, net_test_on)
+            let .Some(bx) = std.hot.try_box_take<UiIosSceneBox<NetTestData, bool, NetTestMsg>>(box_h) else { assert(false); return }
+            assert(bx.data.replies == 1u32 && !bx.data.loading && !bx.win_state)
+            std.hot.box_put<UiIosSceneBox<NetTestData, bool, NetTestMsg>>(box_h, move bx)
+            let _ = ui_ios_close<NetTestData, bool, NetTestMsg>(box_h)
+            window_destroy(win)
+        }
+    }
+}
+
+test "a rejected URL ends loading within one live Mac tick" {
+    provide { BkHost } {
+        let host = AppHost.new()
+        let h = app_host_new_window(mut host, WindowConfig.headless("Net", 320.0, 200.0), "bk_live_net")
+        let data = NetTestData { url: "", loading: false, replies: 0u32 }
+        let state: UiMacMultiState<NetTestData, bool, NetTestMsg> = UiMacMultiState {
+            app_name: "Net", bundle_id: "dev.bloodkit.net", data: move data, slots: Vec.new(), timers: UiAppTimers.new<NetTestMsg>()
+        }
+        ui_mac_add_slot(mut state, h, false, false)
+        let bh = std.hot.box_new<LiveMultiAppBox<UiMacMultiState<NetTestData, bool, NetTestMsg>>>(LiveMultiAppBox { state: move state, host: move host })
+        ui_mac_live_tick<NetTestData, bool, NetTestMsg>(bh, h, net_test_draw, net_test_on)
+        let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<NetTestData, bool, NetTestMsg>>>(bh) else { assert(false); return }
+        assert(bx.state.data.replies == 1u32 && !bx.state.data.loading && !bx.state.slots[0].win_state)
+        app_host_destroy_all(mut bx.host)
+    }
+}
+
+test "cancelling or replacing a rejected URL discards only that key" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Net", 320.0, 200.0))
+        let rt = UiWindowRuntime.new("Net", "dev.bloodkit.net")
+        let q = UiMsgQueue.new<NetTestMsg>()
+        let timers = UiAppTimers.new<NetTestMsg>()
+        let fx = Effects.new<NetTestMsg>()
+        fx.net_get("feed", "")
+        fx.net_cancel("feed")
+        fx.net_get("submit", "")
+        fx.net_post_json("submit", "http://[::1", "{}")
+        fx.net_get("local", "")
+        fx.net_get("local", "data:text/plain,hello")
+        ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+        let inp = ui_next_press_inputs(UiFrameInputs.empty(), mut rt, UiPress.none())
+        assert(inp.net_results.len() == 1u64 && inp.net_results[0].key == "submit")
+        assert(rt.pending_net.len() == 1u64 && rt.pending_net[0].key == "local")
+        let id = rt.pending_net[0].req_id
+        let again = Effects.new<NetTestMsg>()
+        again.net_get("local", "")
+        ui_exec_effects(mut rt, mut q, mut timers, win, move again)
+        assert(rt.pending_net.len() == 0u64 && !net_status(id).valid)
+        let next = ui_inputs_again(inp, mut rt)
+        assert(next.net_results.len() == 1u64 && next.net_results[0].key == "local")
+        assert(ui_inputs_again(inp, mut rt).net_results.len() == 0u64)
+        window_destroy(win)
+    }
+}
+
+test "a relative URL or HTTP URL without a host fails before starting a task" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Net", 320.0, 200.0))
+        for url in ["foo", "not a url", "http://", "HTTPS:///path"] {
+            assert(net_get(win.handle, url) == 0u32)
+        }
+        window_destroy(win)
+    }
+}

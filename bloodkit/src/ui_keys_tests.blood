@@ -1,0 +1,813 @@
+/// The arrow keys and typing in a Mac list, as measured in an `NSTableView` with the same rows and the same keys.
+namespace bloodkit
+
+/// One key or click in a list that binds its selection, and what the runtime keeps between them.
+struct TestKeyList {
+    sel: SelectionSet
+    place: UiKeyPlace
+    /// Rows the list was scrolled down by
+    top: u64
+    ids_asked: u64
+    rows_built: u64
+}
+
+fn TestKeyList.new() -> TestKeyList {
+    TestKeyList { sel: SelectionSet.new(), place: UiKeyPlace.none("t"), top: 0u64, ids_asked: 0u64, rows_built: 0u64 }
+}
+
+fn test_key_inputs(t: TestKeyList, move_by: i64, extend: bool, clicked: str, mods: u32) -> UiFrameInputs {
+    let inp = UiFrameInputs.empty()
+    inp.key_list = "t"
+    inp.key_move = move_by
+    inp.key_extend = extend
+    inp.key_place = t.place.clone()
+    inp.clicked_id = clicked.clone()
+    inp.click_mods = mods
+    inp.scroll_metrics.push(UiScrollMetric { id: "p::page0", offset_y: t.top.to_f64() * 52.0, viewport_w: 0.0, viewport_h: 780.0, measured_row_h: 52.0, overscan_top: 0.0, overscan_bottom: 0.0, block_h: 0.0, header_hs: Vec.new(), footer_hs: Vec.new(), needs_row: false, lists: Vec.new(), varied: Vec.new(), away: Vec.new() })
+    inp
+}
+
+/// Rows `r0`, `r1`, ... without those up to `gone`.
+fn test_key_draw(mut t: TestKeyList, move inp: UiFrameInputs, count: u64, gone: u64) {
+    let app = App.new<TestDeclMsg>(move inp)
+    let asked: u64 = 0u64
+    let built: u64 = 0u64
+    let sel = t.sel.clone()
+    app.page("p", "P") { p =>
+        p.collection("t", count - gone) { c =>
+            c.id_at { i =>
+                asked = asked + 1u64
+                "r${i + gone}"
+            }
+            c.with_selection(mut sel) { cc =>
+                cc.rows { r =>
+                    built = built + 1u64
+                    r.id("r${r.index + gone}")
+                    r.on_tap(.NewItem)
+                }
+            }
+        }
+    }
+    t.sel = move sel
+    t.ids_asked = asked
+    t.rows_built = built
+    let col = app.plan.destinations[0].root_page.collections[0].clone()
+    if col.key_place.list.len() > 0u64 { t.place = col.key_place.clone() }
+    // A key only changes a bound selection; the message is for a real tap
+    if col.key_scrolls { assert(app.emitted.len() == 0u64) }
+}
+
+
+fn TestKeyList.key(mut t: TestKeyList, move_by: i64, extend: bool) { test_key_draw(mut t, test_key_inputs(t, move_by, extend, "", 0u32), 200u64, 0u64) }
+
+fn TestKeyList.click(mut t: TestKeyList, row: u64, mods: u32) { test_key_draw(mut t, test_key_inputs(t, 0i64, false, "t::r${row}", mods), 200u64, 0u64) }
+
+/// The selected rows in order, as "7 8 9".
+fn TestKeyList.rows(t: TestKeyList) -> str {
+    let out = ""
+    for i in 0..200 { if t.sel.contains("r${i}") { out = if out.len() > 0u64 { "${out} ${i}" } else { "${i}" } } }
+    out
+}
+
+test "arrow keys move a list selection" {
+    let t = TestKeyList.new()
+    // Nothing picked: Down starts at the top and Up at the bottom
+    t.key(1i64, false); assert(t.rows() == "0")
+    t.key(-1i64, false); assert(t.rows() == "0")
+    let u = TestKeyList.new()
+    u.key(-1i64, false); assert(u.rows() == "199" && u.rows_built < 25u64)
+    u.key(1i64, false); assert(u.rows() == "199")
+
+    // From the row that was clicked, and on from there though it has been scrolled away
+    t.click(7u64, 0u32); t.key(1i64, false); assert(t.rows() == "8")
+    t.top = 150u64
+    t.key(1i64, false); assert(t.rows() == "9" && t.rows_built < 30u64 && t.ids_asked == 0u64)
+    // Two keys in one frame
+    t.key(2i64, false); assert(t.rows() == "11")
+    // Option goes to the ends
+    t.key(UI_KEY_TO_END, false); assert(t.rows() == "199")
+    t.key(-UI_KEY_TO_END, false); assert(t.rows() == "0" && t.ids_asked == 0u64)
+}
+
+test "arrow keys extend a list selection" {
+    let t = TestKeyList.new()
+    t.click(7u64, 0u32)
+    t.key(1i64, true); t.key(1i64, true); assert(t.rows() == "7 8 9")
+    t.key(-1i64, true); assert(t.rows() == "7 8")
+    t.key(-1i64, false); assert(t.rows() == "7")
+    t.key(-2i64, true); assert(t.rows() == "5 6 7")
+    t.key(3i64, true); assert(t.rows() == "7 8")
+
+    // Shift joins what it reaches, and then goes back the same way
+    t.click(8u64, 0u32); t.click(10u64, MOD_CMD); assert(t.rows() == "8 10")
+    t.key(-1i64, true); assert(t.rows() == "8 9 10")
+    t.key(-1i64, true); assert(t.rows() == "7 8 9 10")
+    t.key(1i64, true); assert(t.rows() == "8 9 10")
+    t.key(1i64, false); assert(t.rows() == "9")
+
+    // A row taken out with Cmd: on from one that is still selected
+    t.click(7u64, 0u32); t.click(9u64, MOD_CMD); t.click(9u64, MOD_CMD); t.key(1i64, false); assert(t.rows() == "8")
+    // The last one taken out: as if nothing had been picked
+    t.click(12u64, 0u32); t.click(12u64, MOD_CMD); assert(t.rows() == "")
+    t.key(1i64, true); assert(t.rows() == "0")
+    t.key(1i64, true); assert(t.rows() == "0 1")
+    // Another one taken out: on from the row the keys were at
+    t.click(4u64, 0u32); t.key(2i64, true); t.click(5u64, MOD_CMD); t.key(1i64, true); assert(t.rows() == "4 6 7")
+    // The row the keys were at taken out: on from the last one left
+    t.click(11u64, 0u32); t.click(3u64, MOD_CMD); t.click(16u64, MOD_CMD); t.click(16u64, MOD_CMD); t.key(1i64, true); assert(t.rows() == "3 11 12")
+    // Joined with a click: back over both
+    t.click(1u64, 0u32); t.click(2u64, MOD_CMD); t.key(-1i64, true); assert(t.rows() == "1")
+    t.key(-1i64, true); assert(t.rows() == "0 1")
+
+    // The first key in a list, or once the app has cleared the selection
+    t.sel.clear(); t.top = 60u64; t.key(1i64, true); assert(t.rows() == "0")
+    t.sel.clear(); t.key(-1i64, true); assert(t.rows() == "199" && t.ids_asked == 0u64)
+    t.sel.clear(); t.key(UI_KEY_TO_END, true); assert(t.rows() == "")
+    t.top = 0u64
+
+    // At the end of the list Shift changes nothing, wherever the anchor is
+    t.top = 190u64; t.click(198u64, 0u32); t.key(1i64, true); t.top = 60u64; t.key(1i64, true); assert(t.rows() == "198 199")
+
+    // Everything from the anchor to an end
+    t.top = 0u64
+    t.click(3u64, 0u32); t.key(-UI_KEY_TO_END, true); assert(t.rows() == "0 1 2 3" && t.ids_asked == 200u64)
+    t.key(UI_KEY_TO_END, true); assert(t.sel.count() == 200u64)
+    // From where the keys are, not from where the selection began
+    t.click(3u64, 0u32); t.key(2i64, true); t.key(-UI_KEY_TO_END, true); assert(t.rows() == "0 1 2 3 4 5")
+    // Shift and a click, then on from the row that was clicked
+    t.click(3u64, 0u32); t.click(6u64, MOD_SHIFT); t.key(1i64, true); assert(t.rows() == "3 4 5 6 7")
+}
+
+test "arrow keys after select all and changed rows" {
+    let t = TestKeyList.new()
+    t.click(5u64, 0u32)
+    let all = test_key_inputs(t, 0i64, false, "", 0u32)
+    all.select_all_pressed = true
+    test_key_draw(mut t, move all, 200u64, 0u64)
+    assert(t.sel.count() == 200u64)
+    t.key(-1i64, true); assert(t.sel.count() == 199u64 && !t.sel.contains("r199"))
+    t.key(-1i64, false); assert(t.rows() == "197")
+    // It goes on past the row that was picked before
+    t.click(198u64, 0u32)
+    let again = test_key_inputs(t, 0i64, false, "", 0u32)
+    again.select_all_pressed = true
+    test_key_draw(mut t, move again, 200u64, 0u64)
+    for i in 0..5 { t.key(-1i64, true) }
+    assert(t.sel.count() == 195u64)
+    t.sel.set_single("r197"); t.key(0i64, false)
+
+    // Another list has the keyboard: neither Cmd+A nor the arrows are for this one
+    let other = test_key_inputs(t, 1i64, false, "", 0u32)
+    other.key_list = "other"
+    other.select_all_pressed = true
+    test_key_draw(mut t, move other, 200u64, 0u64)
+    assert(t.rows() == "197" && t.ids_asked == 0u64)
+
+    // The app put rows away above it: the row is found again by its id
+    test_key_draw(mut t, test_key_inputs(t, 1i64, false, "", 0u32), 200u64, 50u64); assert(t.rows() == "198")
+    // The app picks a row itself
+    t.sel.set_single("r120"); t.key(1i64, false); assert(t.rows() == "121")
+    // The row is gone: as if nothing were picked
+    test_key_draw(mut t, test_key_inputs(t, 1i64, false, "", 0u32), 200u64, 150u64); assert(t.rows() == "150")
+    // Also when the first row left is not on screen
+    t.sel.set_single("r3"); t.top = 20u64
+    test_key_draw(mut t, test_key_inputs(t, 1i64, false, "", 0u32), 200u64, 150u64); assert(t.rows() == "150")
+    t.top = 0u64
+    // No rows at all
+    test_key_draw(mut t, test_key_inputs(t, 1i64, false, "", 0u32), 10u64, 10u64); assert(t.rows() == "150")
+}
+
+fn test_key_sections(mut t: TestKeyList, move_by: i64, extend: bool, clicked: str) {
+    let app = App.new<TestDeclMsg>(test_key_inputs(t, move_by, extend, clicked, 0u32))
+    let sel = t.sel.clone()
+    app.page("p", "P") { p =>
+        p.collection("t", 0u64) { c =>
+            c.section_id_at(3u64) { i => "r${i}" }
+            c.section_id_at(30u64) { i => "r${i + 3u64}" }
+            c.with_selection(mut sel) { cc =>
+                cc.section("a", "A", "", 3u64) { r => r.id("r${r.index}") }
+                cc.section("none", "", "", 0u64) { r => r.id("never") }
+                cc.section("b", "B", "", 30u64) { r => r.id("r${r.index + 3u64}") }
+            }
+        }
+    }
+    t.sel = move sel
+    let place = app.plan.destinations[0].root_page.collections[0].key_place.clone()
+    if place.list.len() > 0u64 { t.place = move place }
+}
+
+test "arrow keys cross sections" {
+    let t = TestKeyList.new()
+    test_key_sections(mut t, 1i64, false, ""); assert(t.rows() == "0")
+    test_key_sections(mut t, 1i64, false, ""); test_key_sections(mut t, 1i64, false, ""); assert(t.rows() == "2")
+    test_key_sections(mut t, 1i64, false, ""); assert(t.rows() == "3")
+    test_key_sections(mut t, 1i64, false, ""); assert(t.rows() == "4")
+    test_key_sections(mut t, -3i64, false, ""); assert(t.rows() == "1")
+    test_key_sections(mut t, 4i64, true, ""); assert(t.rows() == "1 2 3 4 5")
+    test_key_sections(mut t, -1i64, true, ""); assert(t.rows() == "1 2 3 4")
+    test_key_sections(mut t, -2i64, true, ""); assert(t.rows() == "1 2")
+    test_key_sections(mut t, UI_KEY_TO_END, false, ""); assert(t.rows() == "32")
+    test_key_sections(mut t, 1i64, false, ""); assert(t.rows() == "32")
+    test_key_sections(mut t, -UI_KEY_TO_END, false, ""); assert(t.rows() == "0")
+    test_key_sections(mut t, -1i64, false, ""); assert(t.rows() == "0")
+    test_key_sections(mut t, 0i64, false, "t::b::r3"); test_key_sections(mut t, -1i64, false, ""); assert(t.rows() == "2")
+    // Scrolled past the first section
+    t.top = 25u64; test_key_sections(mut t, 1i64, false, ""); assert(t.rows() == "3"); t.top = 0u64
+    t.sel.set_single("r10"); test_key_sections(mut t, 1i64, false, ""); assert(t.rows() == "11")
+    let u = TestKeyList.new()
+    test_key_sections(mut u, -1i64, false, ""); assert(u.rows() == "32")
+    // The rows below are gone, and the one the keys were at: the second key starts anew
+    u.sel.set_single("r90"); u.place = UiKeyPlace { list: "t", lead: 90i64, lead_id: "r90", anchor_id: "r90" }
+    test_key_sections(mut u, 1i64, false, ""); test_key_sections(mut u, 1i64, false, ""); assert(u.rows() == "0")
+}
+
+/// A list where the app keeps the selection: Down does what a tap on the next row does.
+test "arrow keys tap the rows of an unbound list" {
+    let picked = ""
+    let place = UiKeyPlace.none("t")
+    for step in 0..6 {
+        let t = TestKeyList.new()
+        t.place = place.clone()
+        t.top = if step == 3u64 { 100u64 } else { 0u64 }
+        let by = if step == 4u64 { UI_KEY_TO_END } else if step == 5u64 { -1i64 } else { 1i64 }
+        let app = App.new<TestDeclMsg>(test_key_inputs(t, by, false, "", 0u32))
+        app.page("p", "P") { p =>
+            p.virtual_list("t", 200u64) { r =>
+                r.id("r${r.index}")
+                r.selected(picked == "r${r.index}")
+                r.on_tap(.Picked("r${r.index}"))
+            }
+        }
+        assert(app.emitted.len() == 1u64)
+        for m in move app.emitted { if m is .Picked(id) { picked = id } }
+        place = app.plan.destinations[0].root_page.collections[0].key_place.clone()
+        let want = if step == 4u64 { "r199" } else if step == 5u64 { "r198" } else { "r${step}" }
+        assert(picked == want)
+    }
+
+    // The row the keys were at is gone, as after the app deleted it: once through all rows, and then as if none was picked
+    for down in [true, false] {
+        let t = TestKeyList.new()
+        t.place = UiKeyPlace { list: "t", lead: 500i64, lead_id: "deleted", anchor_id: "" }
+        t.top = 100u64
+        let app = App.new<TestDeclMsg>(test_key_inputs(t, if down { 1i64 } else { -1i64 }, false, "", 0u32))
+        app.page("p", "P") { p =>
+            p.virtual_list("t", 200u64) { r =>
+                r.id("r${r.index}")
+                r.selected(false)
+                r.on_tap(.Picked("r${r.index}"))
+            }
+        }
+        for m in move app.emitted { if m is .Picked(id) { picked = id } }
+        assert(picked == if down { "r0" } else { "r199" })
+    }
+
+    // Rows that open something and are never selected are left alone
+    let inp = UiFrameInputs.empty()
+    inp.key_list = "t"
+    inp.key_move = 1i64
+    let app = App.new<TestDeclMsg>(move inp)
+    app.page("p", "P") { p => p.virtual_list("t", 9u64) { r => r.on_tap(.NewItem) } }
+    assert(app.emitted.len() == 0u64)
+}
+
+const TEST_NAMES: [str; 11] = ["Apple", "Banana", "Bird", "Cat", "Dog", "Élan", "elbow", "New York", "Newt", "New Delhi", "Bee"]
+
+fn test_name(i: u64) -> str { if i < TEST_NAMES.len() { TEST_NAMES[i].clone() } else { "Row ${i}" } }
+
+/// What typing `find` does in a list of 200 names that binds its selection. `first`: these are the first letters of a word.
+fn TestKeyList.find(mut t: TestKeyList, find: str, first: bool) {
+    let inp = test_key_inputs(t, 0i64, false, "", 0u32)
+    inp.key_find = ui_type_fold(find)
+    inp.key_find_new = first
+    let app = App.new<TestDeclMsg>(move inp)
+    let built: u64 = 0u64
+    let sel = t.sel.clone()
+    app.page("p", "P") { p =>
+        p.collection("t", 200u64) { c =>
+            c.with_selection(mut sel) { cc =>
+                cc.rows { r =>
+                    built = built + 1u64
+                    r.id("r${r.index}")
+                    r.title(test_name(r.index))
+                    r.on_tap(.NewItem)
+                }
+            }
+        }
+    }
+    t.sel = move sel
+    t.rows_built = built
+    assert(app.emitted.len() == 0u64)
+    let place = app.plan.destinations[0].root_page.collections[0].key_place.clone()
+    if place.list.len() > 0u64 { t.place = move place }
+}
+
+test "typing finds a row" {
+    let t = TestKeyList.new()
+    // Nothing picked: from the top. A first letter goes on to the next row, and from the last match round to the first
+    t.find("b", true); assert(t.rows() == "1")
+    t.find("b", true); assert(t.rows() == "2" && t.rows_built < 25u64)
+    t.find("b", true); assert(t.rows() == "10")
+    t.find("b", true); assert(t.rows() == "1")
+    t.find("c", true); t.find("c", true); assert(t.rows() == "3")
+    // The letters after it stay where they are as long as the row fits
+    t.find("n", true); assert(t.rows() == "7")
+    t.find("new", false); assert(t.rows() == "7")
+    t.find("newt", false); assert(t.rows() == "8")
+    t.find("new ", false); assert(t.rows() == "9")
+    t.find("new y", false); assert(t.rows() == "7")
+    // Case and accents don't count
+    t.find("E", true); assert(t.rows() == "5")
+    t.find("el", true); assert(t.rows() == "6")
+    t.find("él", true); assert(t.rows() == "5")
+    // No match: nothing changes
+    t.find("zz", true); assert(t.rows() == "5")
+    // On from the row that was clicked, though it has been scrolled away, and the arrow keys go on from the row it found
+    t.click(3u64, 0u32); t.top = 150u64; t.find("b", true); assert(t.rows() == "10")
+    t.top = 0u64; t.key(1i64, false); assert(t.rows() == "11")
+    t.find("row 150", true); assert(t.rows() == "150"); t.key(1i64, true); assert(t.rows() == "150 151")
+    // Of several rows from the first on, whichever was picked last, and then only the row it finds is selected
+    t.click(4u64, 0u32); t.click(1u64, MOD_CMD); t.click(8u64, MOD_CMD); t.find("b", true); assert(t.rows() == "2")
+    t.click(9u64, 0u32); t.click(3u64, MOD_SHIFT); t.find("n", true); assert(t.rows() == "7")
+}
+
+test "typing finds a row in a table by any of its columns" {
+    let t = TestKeyList.new()
+    for step in 0..4 {
+        let inp = test_key_inputs(t, 0i64, false, "", 0u32)
+        inp.key_find = ["k3", "c", "k1", "k90"][step].clone()
+        inp.key_find_new = true
+        let app = App.new<TestDeclMsg>(move inp)
+        let sel = t.sel.clone()
+        app.page("p", "P") { p =>
+            p.collection("t", 100u64) { c =>
+                c.column("Name", 200.0, 100.0)
+                c.column("Kind", 120.0, 80.0)
+                c.with_selection(mut sel) { cc =>
+                    cc.rows { r =>
+                        r.id("r${r.index}")
+                        r.cell("Kind", "K${r.index}")
+                        r.cell("Name", test_name(r.index))
+                    }
+                }
+            }
+        }
+        t.sel = move sel
+        t.place = app.plan.destinations[0].root_page.collections[0].key_place.clone()
+        assert(t.rows() == ["3", "3", "10", "90"][step])
+    }
+}
+
+/// A list with sections where the app keeps the selection: typing does what a tap on the row it finds does, below the
+/// selected row or, from the end round, above it.
+test "typing taps the row it finds in an unbound list" {
+    let picked = "r3"
+    let place = UiKeyPlace.none("t")
+    let finds = ["b", "b", "row 35", "a", "zz", "new d"]
+    let wants = ["r10", "r1", "r35", "r0", "r0", "r9"]
+    for step in 0..finds.len() {
+        let t = TestKeyList.new()
+        t.place = place.clone()
+        let inp = test_key_inputs(t, 0i64, false, "", 0u32)
+        inp.key_find = finds[step].clone()
+        inp.key_find_new = true
+        let app = App.new<TestDeclMsg>(move inp)
+        app.page("p", "P") { p =>
+            p.collection("t", 0u64) { c =>
+                c.section("a", "A", "", 8u64) { r =>
+                    r.id("r${r.index}")
+                    r.title(test_name(r.index))
+                    r.selected(picked == "r${r.index}")
+                    r.on_tap(.Picked("r${r.index}"))
+                }
+                c.section("b", "B", "", 30u64) { r =>
+                    let i = r.index + 8u64
+                    r.id("r${i}")
+                    r.title(test_name(i))
+                    r.selected(picked == "r${i}")
+                    r.on_tap(.Picked("r${i}"))
+                }
+            }
+        }
+        assert(app.emitted.len() == (if finds[step] == "zz" { 0u64 } else { 1u64 }))
+        for m in move app.emitted { if m is .Picked(id) { picked = id } }
+        let next = app.plan.destinations[0].root_page.collections[0].key_place.clone()
+        if next.list.len() > 0u64 { place = move next }
+        assert(picked == wants[step])
+    }
+}
+
+test "letters belong together for a while" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Keys", "dev.bloodkit.keys")
+        rt.key_list = "t"
+        let steps: [(str, f64, str, bool)] = [
+            ("N", 10.0, "n", true), ("e", 11.2, "ne", false), (" ", 12.4, "ne ", false), ("É", 13.6, "ne e", false),
+            // Too long after the last one: a new word, which Space can't begin
+            ("t", 14.9, "t", true), (" ", 16.2, "", false), ("x", 20.0, "x", true),
+        ]
+        for (text, at, want, first) in steps {
+            let inp = UiFrameInputs.empty()
+            ui_keys_typed(mut rt, mut inp, text, at)
+            assert(inp.key_find == want && inp.key_find_new == first)
+        }
+        // Two letters in one frame are one step, and still its first
+        let inp = UiFrameInputs.empty()
+        ui_keys_typed(mut rt, mut inp, "a", 30.0)
+        ui_keys_typed(mut rt, mut inp, "b", 30.0)
+        assert(inp.key_find == "ab" && inp.key_find_new)
+        // Another list, and a key the app has a shortcut for
+        rt.key_list = "u"
+        rt.plain_keys = ["d"].to_vec()
+        ui_keys_typed(mut rt, mut inp, "c", 30.1)
+        assert(inp.key_find == "c" && inp.key_find_new)
+        inp = UiFrameInputs.empty()
+        ui_keys_typed(mut rt, mut inp, "D", 30.2)
+        assert(inp.key_find == "")
+    }
+}
+
+/// Where the page is once the keys went to `row` of the list `list`, coming from `from`.
+fn test_key_reveal(mut rt: UiWindowRuntime, mut win: Window, mut ctx: RenderContext, plan: UiPlan, list: str, row: u64, from: f64) -> f64 needs { BkHost } {
+    let page = plan.destinations[0].root_page
+    let sc = rt_ensure_scroll(mut rt, ui_page_scroll_id(page))
+    rt.scrolls[sc].mac_y.offset_f64 = from
+    let _ = ui_render_mac(mut rt, mut win, mut ctx, plan.clone(), false)
+    let moves = rt_reveal_for_keys(mut rt, ctx, ui_list_block_id(page, list), row)
+    let _ = ui_render_mac(mut rt, mut win, mut ctx, plan.clone(), false)
+    let to = rt.scrolls[sc].mac_y.offset_f64
+    assert(moves || (to - from).abs() < 9.0)
+    assert(rt.goals.len() == 0u64)
+    to
+}
+
+test "arrow keys scroll just enough" {
+    provide { BkHost } {
+        let was = host_tiled_scroll_is_enabled()
+        for tiled in [false, true] {
+            host_tiled_scroll_set_enabled(tiled)
+            let win = window_create(WindowConfig.headless("Keys", 800.0, 600.0))
+            let ctx = RenderContext.new(win.handle)
+            let rt = UiWindowRuntime.new("Keys", "dev.bloodkit.keys")
+            let app = App.for_test<TestDeclMsg>()
+            app.page("p", "P") { p =>
+                p.collection("t", 100u64) { c => c.column("Name", 100.0, 50.0); c.rows { r => r.id("r${r.index}") } }
+            }
+            assert(test_key_reveal(mut rt, mut win, mut ctx, app.plan, "t", 3u64, 0.0) == 0.0)
+            let h = rt.shown_rows[0].view_h
+            // A row above the screen comes to its top and one below it to its bottom, with no space around
+            assert(test_key_reveal(mut rt, mut win, mut ctx, app.plan, "t", 10u64, 1000.0) == 280.0)
+            assert(test_key_reveal(mut rt, mut win, mut ctx, app.plan, "t", 40u64, 0.0) == 41.0 * 28.0 - h)
+            // The first and the last take the list's margin along
+            assert(test_key_reveal(mut rt, mut win, mut ctx, app.plan, "t", 99u64, 0.0) == 2816.0 - h)
+            assert(test_key_reveal(mut rt, mut win, mut ctx, app.plan, "t", 0u64, 1000.0) == 0.0)
+
+            let two = App.for_test<TestDeclMsg>()
+            two.page("q", "Q") { p =>
+                p.collection("s", 0u64) { c => c.section("a", "A", "", 3u64) { r => r.id("a${r.index}") }; c.section("b", "B", "", 30u64) { r => r.id("b${r.index}") } }
+            }
+            assert(test_key_reveal(mut rt, mut win, mut ctx, two.plan, "s", 0u64, 300.0) == 0.0)
+            assert(test_key_reveal(mut rt, mut win, mut ctx, two.plan, "s", 0u64, 8.0) == 0.0)
+            assert(test_key_reveal(mut rt, mut win, mut ctx, two.plan, "s", 3u64, 900.0) == 216.0)
+            assert(test_key_reveal(mut rt, mut win, mut ctx, two.plan, "s", 32u64, 0.0) == 8.0 + 52.0 + 33.0 * 52.0 + 12.0 - h - 28.0)
+            window_destroy(win)
+        }
+        host_tiled_scroll_set_enabled(was)
+    }
+}
+
+/// A page of a form and two lists, the second one with rows of two heights, as it is described where it is scrolled to now.
+fn test_keys_blocks(rt: UiWindowRuntime, win: Window) -> UiPlan needs { BkHost } {
+    let app = App.for_test<TestDeclMsg>()
+    app.inputs.platform = PLATFORM_MACOS
+    app.inputs.scroll_metrics = rt_build_scroll_metrics(rt, win.handle, 600.0)
+    app.page("p", "P") { p =>
+        p.form { f => f.section("Form") { s => s.value("A", "B") } }
+        p.collection("one", 40u64) { c => c.rows { r => r.id("r${r.index}"); r.title("One") } }
+        p.collection("two", 40u64) { c =>
+            c.rows { r =>
+                r.id("r${r.index}")
+                if r.index % 3u64 == 0u64 { r.image_ex("", 92.0, 6.0, "mic") }
+            }
+        }
+    }
+    move app.plan
+}
+
+test "the keys go to any list on a page of blocks, and to rows of any height" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Keys", 800.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Keys", "dev.bloodkit.keys")
+        let _ = ui_render_mac(mut rt, mut win, mut ctx, test_keys_blocks(rt, win), false)
+        assert(rt.key_lists.len() == 2u64 && rt.key_list == "one")
+        for (list, row) in [("one", 30u64), ("two", 9u64), ("two", 39u64), ("two", 13u64), ("one", 0u64)] {
+            let page = test_keys_blocks(rt, win).destinations[0].root_page.clone()
+            let sc = rt_ensure_scroll(mut rt, ui_page_scroll_id(page))
+            assert(rt_reveal_for_keys(mut rt, ctx, ui_list_block_id(page, list), row))
+            // It takes a frame more once the row's own height is known
+            for _ in 0..3 { let _ = ui_render_mac(mut rt, mut win, mut ctx, test_keys_blocks(rt, win), false) }
+            assert(rt.goals.len() == 0u64 && rt.scrolls[sc].mac_y.offset_f64 >= 0.0 && rt.scrolls[sc].away)
+            let top = rt.last_content_r.y
+            let seen = false
+            for h in ctx.hit_regions {
+                if h.id != "${list}::r${row}" { continue }
+                seen = h.rect.y >= top - 0.5 && h.rect.y + h.rect.h <= top + rt.last_content_r.h + 0.5
+                assert(list == "one" || h.rect.h == (if row % 3u64 == 0u64 { 98.0 } else { 50.0 }))
+            }
+            assert(seen)
+        }
+        window_destroy(win)
+    }
+}
+
+test "a press gives the keyboard to the list it hits, but not one on a sheet over it" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Keys", "dev.bloodkit.keys")
+        let app = AppController.create(WindowConfig.headless("Keys", 800.0, 600.0))
+        rt.sheet_surface = 7u32
+        ui_keys_note_list(mut rt, "a", Rect.new(0.0, 0.0, 400.0, 600.0))
+        ui_keys_note_list(mut rt, "b", Rect.new(400.0, 0.0, 400.0, 600.0))
+        ui_keys_note_list(mut rt, "a", Rect.new(0.0, 0.0, 300.0, 600.0))
+        assert(rt.key_lists.len() == 2u64)
+        rt.key_list = "a"
+        let ev = Event.zero()
+        ev.kind = EV_MOUSE_DOWN
+        ev.x = 500.0
+        ev.d = 7u32
+        app.ctx.pressed_id = "b::r1"
+        let none = UiAction { kind: ACTION_NONE, id: "", pt: Point.new(0.0, 0.0), mods: 0u32, menu_id: 0u32, text: "" }
+        ui_keys_pressed(mut rt, mut app, ev, none, "a::r2")
+        assert(rt.key_list == "a" && app.ctx.focused_id == "a::r2")
+        ev.d = 0u32
+        ui_keys_pressed(mut rt, mut app, ev, none, "a::r2")
+        assert(rt.key_list == "b" && app.ctx.focused_id == "b::r1")
+        window_destroy(app.win)
+    }
+}
+
+test "Control changes nothing about an arrow key" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Keys", "dev.bloodkit.keys")
+        let app = AppController.create(WindowConfig.headless("Keys", 800.0, 600.0))
+        rt.keys_asked = true
+        ui_keys_note_list(mut rt, "a", Rect.new(0.0, 0.0, 400.0, 600.0))
+        let ev = Event.zero()
+        ev.kind = EV_KEY_DOWN
+        ev.a = KEYCODE_DOWN
+        for (mods, by, extend) in [(0u32, 1i64, false), (MOD_CTRL, 1i64, false), (MOD_CTRL | MOD_SHIFT, 1i64, true), (MOD_ALT, UI_KEY_TO_END, false)] {
+            let inp = UiFrameInputs.empty()
+            ev.mods = mods
+            assert(ui_keys_event(mut rt, mut app, mut inp, ev) && inp.key_move == by && inp.key_extend == extend)
+        }
+        window_destroy(app.win)
+    }
+}
+
+test "a list drawn by hand says which row is selected" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Keys", 800.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Keys", "dev.bloodkit.keys")
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_MACOS
+        let app = App.new<TestDeclMsg>(move inp)
+        let sel = SelectionSet.new()
+        sel.set_single("r1")
+        app.page("p", "P") { p =>
+            p.collection("t", 3u64) { c =>
+                c.selection(mut sel)
+                c.rows { r => r.id("r${r.index}"); r.title("Row ${r.index}") }
+            }
+        }
+        let _ = ui_render_mac(mut rt, mut win, mut ctx, app.plan, false)
+        let said = ""
+        for i in 0..ctx.hit_regions.len() {
+            let r = ctx.hit_regions[i].clone()
+            if r.role == AX_ROLE_ROW { said = "${said} ${r.id}=${r.selected}" }
+        }
+        assert(said == " t::r0=false t::r1=true t::r2=false")
+        window_destroy(win)
+    }
+}
+
+test "focus_field and unfocus: the last one counts, once the frame with the field is out" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Focus", 800.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Focus", "dev.bloodkit.focus")
+        let q = UiMsgQueue.new<TestDeclMsg>()
+        let timers = UiAppTimers.new<TestDeclMsg>()
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_MACOS
+        let app = App.new<TestDeclMsg>(move inp)
+        let one = "One"
+        app.page("p", "P") { p => p.form { f => f.section("S") { s => s.text_field("one", "One", mut one, "") } } }
+
+        let fx = Effects.new<TestDeclMsg>()
+        fx.focus_field("one")
+        fx.unfocus()
+        ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+        assert(rt.focus_field_req == "" && rt.unfocus_req)
+        let fx2 = Effects.new<TestDeclMsg>()
+        fx2.focus_field("one")
+        ui_exec_effects(mut rt, mut q, mut timers, win, move fx2)
+        assert(rt.focus_field_req == "one" && !rt.unfocus_req)
+
+        rt.needs_settle = true // this frame was drawn before the change
+        let _ = ui_render_mac(mut rt, mut win, mut ctx, app.plan.clone(), false)
+        assert(rt.focus_field_req == "one")
+        rt.needs_settle = false
+        rt.want_open_settings = true // the field may be in the window about to open
+        let _ = ui_render_mac(mut rt, mut win, mut ctx, app.plan.clone(), false)
+        assert(rt.focus_field_req == "one")
+        rt.want_open_settings = false
+        let _ = ui_render_mac(mut rt, mut win, mut ctx, app.plan, false)
+        assert(rt.focus_field_req == "")
+
+        let fx3 = Effects.new<TestDeclMsg>()
+        fx3.focus_field("") // no field: the same as unfocus
+        ui_exec_effects(mut rt, mut q, mut timers, win, move fx3)
+        assert(rt.unfocus_req)
+        window_destroy(win)
+    }
+}
+
+test "focus_field on iPhone: only a field on the page in view, and the form scrolls to it" {
+    provide { BkHost } {
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_IOS
+        let app = App.new<TestDeclMsg>(move inp)
+        let text = ""
+        app.destination("d", "D", "doc") { d =>
+            d.form { f => f.section("S") { s =>
+                s.text_field("root", "Root", mut text, "")
+                s.button("button", "Button", .NewItem)
+                for i in 0..30 { s.text("Row ${i}") }
+                s.text_area("far", "Far", mut text, 80.0)
+            } }
+            d.detail("detail", "Detail") { p => p.form { f => f.section("S") { s => s.text_field("side", "Side", mut text, "") } } }
+        }
+        let plan = app.plan.clone()
+        assert(ui_ios_field_key(plan, 0i64, false, "root") == "root" && ui_ios_field_key(plan, 0i64, false, "far") == "far")
+        assert(ui_ios_field_key(plan, 0i64, false, "button") == "" && ui_ios_field_key(plan, 0i64, false, "nosuch") == "")
+        assert(ui_ios_field_key(plan, 0i64, false, "side") == "" && ui_ios_field_key(plan, 0i64, true, "side") == "side")
+        assert(ui_ios_field_key(plan, -1i64, false, "root") == "")
+
+        // A pushed page covers the one before it, on an iPad only in the second column
+        let pushed = app.plan.clone()
+        pushed.destinations[0].pushed_pages.push(pushed.destinations[0].detail_page.clone())
+        assert(ui_ios_field_key(pushed, 0i64, false, "side") == "side" && ui_ios_field_key(pushed, 0i64, false, "root") == "")
+        assert(ui_ios_field_key(pushed, 0i64, true, "side") == "side" && ui_ios_field_key(pushed, 0i64, true, "root") == "root")
+
+        // A sheet covers them all
+        let covered = app.plan.clone()
+        covered.sheet.open = true
+        assert(ui_ios_field_key(covered, 0i64, false, "root") == "")
+        covered.sheet.form_sections = covered.destinations[0].detail_page.form_sections.clone()
+        assert(ui_ios_field_key(covered, 0i64, false, "side") == "side")
+
+        let win = window_create(WindowConfig.headless("Focus", 400.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Focus", "dev.bloodkit.focus")
+        let secs = plan.destinations[0].root_page.form_sections.view_of()
+        let lay = ios_safe_layout(400.0, 600.0, EdgeInsets { top: 50.0, left: 0.0, bottom: 30.0, right: 0.0 }, 0.0, PLATFORM_IOS)
+        for f in [("far", true), ("far", false), ("root", true), ("root", false)] {
+            rt.focus_field_req = f.0.clone()
+            rt.focus_field_key = f.0.clone()
+            rt.needs_settle = false
+            ctx_begin_frame(mut ctx, win.handle, 400.0, 600.0, 3.0, true, 0.0, win.prefs)
+            ctx.is_ios_platform = true
+            let h: f64 = 0.0
+            let _ = ui_ios_draw_form(mut rt, mut ctx, win.handle, lay, 100.0, "form", secs, .None, mut h)
+            // It asks until the field has the keyboard, which never comes here, but for no more frames once it is in view
+            assert(rt.focus_field_req == f.0 && rt.needs_settle == f.1)
+            let y = rt.scrolls[rt_ensure_scroll(mut rt, "form")].ios_y.offset_y_f64
+            assert(if f.0 == "far" { y > 1000.0 } else { y < 110.0 })
+        }
+        window_destroy(win)
+    }
+}
+
+/// Every place of a window with a text field `name` and most with a list `rows`, as pages written by one function have.
+fn test_same_ids(move inp: UiFrameInputs, sheet: bool, pages: u64, mut one: SelectionSet, mut two: SelectionSet) -> App<TestDeclMsg> {
+    let app = App.new<TestDeclMsg>(move inp)
+    let text = ""
+    app.active_destination(mut "form")
+    app.destination("form", "Form", "doc") { d =>
+        d.form { f => f.section("") { s => s.text_field("name", "Page", mut text, ""); s.button("go", "Go", .NewItem) } }
+        d.detail("side", "Side") { p => p.form { f => f.section("") { s =>
+            s.text_field("name", "Side", mut text, "")
+            s.text_field("note", "Note", mut text, "")
+        } } }
+        for i in 0..pages {
+            d.pushed_page("level", "Level") { p => p.form { f => f.section("") { s => s.text_area("name", "Level ${i}", mut text, 80.0) } } }
+        }
+    }
+    app.destination("one", "One", "leaf") { d =>
+        d.collection("rows", 9u64) { c => c.with_selection(mut one) { cc => cc.rows { r => r.id("r${r.index}"); r.title("Row") } } }
+        d.detail("side", "Side") { p => p.form { f => f.section("") { s => s.text_field("name", "Side", mut text, "") } } }
+    }
+    app.destination("two", "Two", "leaf") { d =>
+        d.collection("rows", 9u64) { c => c.with_selection(mut two) { cc => cc.rows { r => r.id("r${r.index}"); r.title("Row") } } }
+    }
+    if sheet { app.sheet("edit", "Edit") { sh => sh.form { f => f.section("") { s => s.text_field("name", "Sheet", mut text, "") } } } }
+    app.settings_window("Settings", 400.0, 300.0) { p => p.form { f => f.section("") { s =>
+        s.text_field("name", "Settings", mut text, "")
+        s.text_field("path", "Path", mut text, "")
+    } } }
+    app
+}
+
+test "focus_field takes the field in front where several places have the id" {
+    provide { BkHost } {
+        let none = SelectionSet.new()
+        let also = SelectionSet.new()
+        let live = UiFrameInputs.empty()
+        live.platform = PLATFORM_MACOS
+        live.pane = "window"
+        let plan = test_same_ids(live.clone(), false, 0u64, mut none, mut also).plan.clone()
+        let form = plan.destinations[0].clone()
+        let page = form.root_page.form_sections[0].controls[0].id.clone()
+        let side = form.detail_page.form_sections[0].controls[0].id.clone()
+        let set = plan.settings.page.form_sections[0].controls[0].id.clone()
+        assert(page != side && page != set && side != set)
+
+        // The Mac: the page and then its inspector, but the sheet alone, and Settings in its own window
+        assert(ui_mac_field_key(plan, false, true, "name") == page && ui_mac_field_key(plan, false, false, "name") == page)
+        let note = form.detail_page.form_sections[0].controls[1].id.clone()
+        assert(ui_mac_field_key(plan, false, true, "note") == note && ui_mac_field_key(plan, false, false, "note") == "")
+        assert(ui_mac_field_key(plan, false, true, "go") == "" && ui_mac_field_key(plan, false, true, "path") == "")
+        assert(ui_mac_field_key(plan, true, true, "name") == set && ui_mac_field_key(plan, true, true, "note") == "")
+        let listed = plan.clone()
+        listed.active_dest_id = "one" // a list has no field, its inspector has
+        assert(ui_mac_field_key(listed, false, true, "name") == listed.destinations[1].detail_page.form_sections[0].controls[0].id)
+        assert(ui_mac_field_key(listed, false, false, "name") == "")
+        let covered = test_same_ids(live.clone(), true, 0u64, mut none, mut also).plan.clone()
+        let sheet = covered.sheet.form_sections[0].controls[0].id.clone()
+        assert(sheet != page && ui_mac_field_key(covered, false, true, "name") == sheet && ui_mac_field_key(covered, false, true, "note") == "")
+
+        // The iPhone: the sheet, or the last page pushed; an iPad has the first column beside that
+        live.platform = PLATFORM_IOS
+        let deep = test_same_ids(live.clone(), false, 2u64, mut none, mut also).plan.clone()
+        let first = deep.destinations[0].root_page.form_sections[0].controls[0].id.clone()
+        let last = deep.destinations[0].pushed_pages[1].form_sections[0].controls[0].id.clone()
+        assert(first != last && deep.destinations[0].pushed_pages[0].form_sections[0].controls[0].id != last)
+        assert(ui_ios_field_key(deep, 0i64, false, "name") == last && ui_ios_field_key(deep, 0i64, true, "name") == first)
+        assert(ui_ios_field_key(deep, 0i64, false, "note") == "")
+        let over = test_same_ids(live.clone(), true, 2u64, mut none, mut also).plan.clone()
+        assert(ui_ios_field_key(over, 0i64, false, "name") == over.sheet.form_sections[0].controls[0].id)
+        assert(over.sheet.form_sections[0].controls[0].id != last)
+    }
+}
+
+test "focus_field on iPhone scrolls to the field of the page in view, not to its namesake" {
+    provide { std.sys.Host, BkHost } {
+        let none = SelectionSet.new()
+        let also = SelectionSet.new()
+        let live = UiFrameInputs.empty()
+        live.platform = PLATFORM_IOS
+        live.pane = "window"
+        let plan = test_same_ids(live.clone(), false, 1u64, mut none, mut also).plan.clone()
+        let win = window_create(WindowConfig.headless("Focus", 400.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Focus", "dev.bloodkit.focus")
+        let lay = ios_safe_layout(400.0, 600.0, EdgeInsets { top: 50.0, left: 0.0, bottom: 30.0, right: 0.0 }, 0.0, PLATFORM_IOS)
+        rt.focus_field_req = "name"
+        rt.focus_field_key = ui_ios_field_key(plan, 0i64, false, "name")
+        for under in [true, false] {
+            let secs = if under { plan.destinations[0].root_page.form_sections.view_of() } else { plan.destinations[0].pushed_pages[0].form_sections.view_of() }
+            rt.needs_settle = false
+            ctx_begin_frame(mut ctx, win.handle, 400.0, 600.0, 3.0, true, 0.0, win.prefs)
+            ctx.is_ios_platform = true
+            let h: f64 = 0.0
+            let _ = ui_ios_draw_form(mut rt, mut ctx, win.handle, lay, 580.0, "form ${under}", secs, .None, mut h)
+            assert(rt.needs_settle == !under)
+        }
+        window_destroy(win)
+    }
+}
+
+test "two pages with the same list id: a key goes to the one that has the keyboard" {
+    let live = UiFrameInputs.empty()
+    live.platform = PLATFORM_MACOS
+    live.pane = "window"
+    let one = SelectionSet.new()
+    let two = SelectionSet.new()
+    let lists: Vec<str> = Vec.new()
+    let first = test_same_ids(live.clone(), false, 0u64, mut one, mut two)
+    for i in 1..3 { lists.push(first.plan.destinations[i].root_page.collections[0].id.clone()) }
+    assert(lists[0] != lists[1])
+    for i in 0..2 {
+        let inp = live.clone()
+        inp.key_list = lists[i].clone()
+        inp.key_place = UiKeyPlace.none(lists[i])
+        inp.key_move = 1i64
+        let app = test_same_ids(move inp, false, 0u64, mut one, mut two)
+        assert(one.contains("r0") && two.contains("r0") == (i == 1))
+        for j in 0..2 {
+            let place = app.plan.destinations[j + 1].root_page.collections[0].key_place.list.clone()
+            assert(place == (if i == j { lists[i].clone() } else { "" }))
+        }
+    }
+}

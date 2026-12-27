@@ -1,0 +1,349 @@
+/// `cv.width` in the first frame that anyone sees, on every surface that can hold a canvas.
+namespace bloodkit
+
+// The headless host records what is presented on each surface. A frame is known by its marker, a rectangle 7 points high.
+priv extern service CanvasTestHost {
+    fn surface(handle: u64, id: u32, w: f32, h: f32) = "bk_test_surface"
+    fn presents(handle: u64) -> u32 = "bk_test_present_count"
+    fn surface_at(handle: u64, i: u32) -> u32 = "bk_test_present_surface"
+    fn marker_at(handle: u64, i: u32) -> f32 = "bk_test_present_marker"
+}
+
+priv const WINDOW: u32 = 0u32
+priv const PAGE: u32 = 1u32
+priv const LIST_COLUMN: u32 = 32u32
+priv const DETAIL_COLUMN: u32 = 48u32
+priv const SHEET: u32 = 64u32
+priv const COVER: u32 = 65u32
+
+priv struct CanvasWin {
+    // Where the app shows a canvas, in one letter each: p(age), i(nspector), s(heet), c(over). With n(ote) the page says so
+    // once it knows the width of the sheet's.
+    parts: str
+    // The width the page's canvas had when it was drawn last, as an app keeps it to choose its height
+    page_w: f32
+    page_h: f32
+    detail_w: f32
+    sheet_w: f32
+    draws: u64
+    // The inspector comes and goes with the width of the page's canvas, so neither ever fits
+    restless: bool
+}
+
+priv fn canvas_win(parts: str) -> CanvasWin {
+    CanvasWin { parts: parts.clone(), page_w: 0.0, page_h: 0.0, detail_w: 0.0, sheet_w: 0.0, draws: 0u64, restless: false }
+}
+
+priv fn canvas_draw(mut data: u32, mut win: CanvasWin, mut app: App<str>) {
+    win.draws = win.draws + 1u64
+    let on_mac = app.is_mac()
+    app.destination("home", "Home", "house") { d =>
+        if win.parts.contains("p") {
+            d.form { f => f.section("Chart") { s =>
+                win.page_h = if win.page_w >= 560.0 { 120.0 } else { 240.0 }
+                s.canvas("chart", win.page_h, "Chart") { cv =>
+                    win.page_w = cv.width
+                    cv.rect(0.0, 0.0, cv.width, 7.0, 0.0, .Blue)
+                }
+            } }
+        } else {
+            d.form { f => f.section("") { s => s.text(if win.parts.contains("n") && win.sheet_w > 0.0 { "Measured" } else { "No canvas" }) } }
+        }
+        if win.parts.contains("i") || (win.restless && win.page_w >= 600.0) {
+            d.detail("info", "Info") { p => p.form { f => f.section("Level") { s =>
+                s.canvas("level", 24.0, "") { cv =>
+                    win.detail_w = cv.width
+                    // The Mac draws both panes on one surface, where the marker is the page's
+                    cv.rect(0.0, 0.0, cv.width, if on_mac { 9.0 } else { 7.0 }, 0.0, .Blue)
+                }
+            } } }
+        }
+    }
+    if win.parts.contains("s") {
+        app.sheet("edit", "Edit") { sh =>
+            sh.cancel("cancel")
+            sh.form { f => f.section("") { s => s.canvas("wave", 40.0, "") { cv =>
+                win.sheet_w = cv.width
+                cv.rect(0.0, 0.0, cv.width, 7.0, 0.0, .Blue)
+            } } }
+        }
+    }
+    if win.parts.contains("c") {
+        app.cover("play") { c => c.form { f => f.section("") { s => s.canvas("wave", 40.0, "") { cv => cv.rect(0.0, 0.0, cv.width, 7.0, 0.0, .Blue) } } } }
+    }
+    app.settings_window("Settings", 520.0, 300.0) { p => p.form { f => f.section("") { s =>
+        s.canvas("scale", 40.0, "") { cv => cv.rect(0.0, 0.0, cv.width, 7.0, 0.0, .Blue) }
+    } } }
+}
+
+priv fn canvas_on(mut data: u32, mut win: CanvasWin, move msg: str, mut fx: Effects<str>) {}
+
+// ---- Mac ----
+
+/// One window with its state in a box, as the app's own loop and the live tick have it.
+priv fn canvas_mac(parts: str, w: f32, is_settings: bool = false) -> (u64, u64) needs { BkHost, CanvasTestHost } {
+    let host = AppHost.new()
+    let h = app_host_new_window(mut host, WindowConfig.headless("Canvas", w, 700.0), "")
+    CanvasTestHost.surface(h, WINDOW, w, 700.0)
+    let state: UiMacMultiState<u32, CanvasWin, str> = UiMacMultiState {
+        app_name: "Canvas", bundle_id: "dev.bloodkit.test.canvas", data: 0u32, slots: Vec.new(), timers: UiAppTimers.new<str>(),
+    }
+    ui_mac_add_slot(mut state, h, is_settings, canvas_win(parts))
+    (std.hot.box_new<LiveMultiAppBox<UiMacMultiState<u32, CanvasWin, str>>>(LiveMultiAppBox { state: move state, host: move host }), h)
+}
+
+priv fn canvas_tick(bh: u64, h: u64) needs { BkHost } { ui_mac_live_tick<u32, CanvasWin, str>(bh, h, canvas_draw, canvas_on) }
+
+/// Looks at the window, and may change what it shows next.
+priv fn canvas_look(bh: u64, look: (mut UiMacWindowSlot<CanvasWin, str>) -> ()) {
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, CanvasWin, str>>>(bh) else { assert(false); return }
+    look(mut bx.state.slots[0])
+    std.hot.box_put<LiveMultiAppBox<UiMacMultiState<u32, CanvasWin, str>>>(bh, move bx)
+}
+
+priv fn canvas_mac_close(bh: u64) needs { BkHost } {
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, CanvasWin, str>>>(bh) else { assert(false); return }
+    app_host_destroy_all(mut bx.host)
+}
+
+/// What the presents from `from` on showed on `surface`: how many there were, and the width of the canvas in the first and last.
+priv fn canvas_shown(h: u64, surface: u32, from: u32 = 0u32) -> (u32, f32, f32) needs { CanvasTestHost } {
+    let n = 0u32
+    let first: f32 = 0.0
+    let last: f32 = 0.0
+    for i in from..CanvasTestHost.presents(h) {
+        if CanvasTestHost.surface_at(h, i) != surface { continue }
+        last = CanvasTestHost.marker_at(h, i)
+        if n == 0u32 { first = last }
+        n = n + 1u32
+    }
+    (n, first, last)
+}
+
+/// The only present of `surface` from `from` on, and the width of its canvas.
+priv fn canvas_once(h: u64, surface: u32, from: u32 = 0u32) -> f32 needs { CanvasTestHost } {
+    let shown = canvas_shown(h, surface, from)
+    assert(shown.0 == 1u32)
+    shown.1
+}
+
+/// The next frame shows `surface` once, with its canvas `w` points wide, and asks for no further frame.
+priv fn canvas_mac_shows(bh: u64, h: u64, surface: u32, w: f32) needs { BkHost, CanvasTestHost } {
+    let from = CanvasTestHost.presents(h)
+    let before: u64 = 0u64
+    canvas_look(bh) { slot => before = slot.rt.present_count }
+    canvas_tick(bh, h)
+    assert(canvas_once(h, surface, from) == w)
+    canvas_look(bh) { slot =>
+        assert(slot.rt.present_count == before + 1u64)
+        assert(!slot.rt.needs_settle)
+    }
+}
+
+test "canvas on the Mac has its real width in the first frame, wherever it is" {
+    provide { BkHost, CanvasTestHost } {
+        for (parts, surface, w) in [("p", WINDOW, 840.0f32), ("pi", WINDOW, 550.0f32), ("s", SHEET, 410.0f32), ("ps", SHEET, 410.0f32), ("ps", WINDOW, 840.0f32), ("c", WINDOW, 500.0f32), ("S", WINDOW, 460.0f32)] {
+            let is_settings = parts == "S"
+            let (bh, h) = canvas_mac(if is_settings { "" } else { parts }, if is_settings { 520.0 } else { 900.0 }, is_settings)
+            defer { canvas_mac_close(bh) }
+            CanvasTestHost.surface(h, SHEET, MAC_SHEET_W, 300.0)
+            canvas_mac_shows(bh, h, surface, w)
+            canvas_look(bh) { slot =>
+                assert(slot.rt.present_count == 1u64)
+                // The width, and then the height the app chose by it
+                assert(slot.win_state.draws == 3u64)
+                if parts.contains("p") { assert(slot.win_state.page_h == if w == 550.0 { 240.0 } else { 120.0 }) }
+                if parts.contains("i") { assert(slot.win_state.detail_w == 230.0) }
+            }
+            // Nothing has changed, so nothing is planned twice
+            canvas_mac_shows(bh, h, surface, w)
+            canvas_look(bh) { slot => assert(slot.win_state.draws == 4u64) }
+        }
+    }
+}
+
+test "canvas on the Mac follows the window and the inspector in the same frame" {
+    provide { BkHost, CanvasTestHost } {
+        let (bh, h) = canvas_mac("p", 900.0)
+        defer { canvas_mac_close(bh) }
+        canvas_mac_shows(bh, h, WINDOW, 840.0)
+        CanvasTestHost.surface(h, WINDOW, 600.0, 700.0)
+        canvas_mac_shows(bh, h, WINDOW, 540.0)
+        canvas_look(bh) { slot => assert(slot.win_state.page_h == 240.0) }
+        CanvasTestHost.surface(h, WINDOW, 1000.0, 700.0)
+        canvas_mac_shows(bh, h, WINDOW, 940.0)
+        canvas_look(bh) { slot => assert(slot.win_state.page_h == 120.0); slot.win_state.parts = "pi" }
+        canvas_mac_shows(bh, h, WINDOW, 664.0)
+        canvas_look(bh) { slot => assert(slot.win_state.detail_w == 216.0); slot.win_state.parts = "p" }
+        canvas_mac_shows(bh, h, WINDOW, 940.0)
+    }
+}
+
+test "canvas on the Mac that never fits is shown all the same, and the app comes to rest" {
+    provide { BkHost, CanvasTestHost } {
+        let (bh, h) = canvas_mac("p", 900.0)
+        defer { canvas_mac_close(bh) }
+        canvas_look(bh) { slot => slot.win_state.restless = true }
+        let frames = 0u32
+        let resting = false
+        while !resting && frames < 20u32 {
+            canvas_tick(bh, h)
+            frames = frames + 1u32
+            // Each frame is shown, after no more than two further passes
+            assert(canvas_shown(h, WINDOW).0 == frames)
+            canvas_look(bh) { slot =>
+                assert(slot.win_state.draws <= frames.to_u64() * 3u64)
+                resting = !slot.rt.needs_settle
+            }
+        }
+        assert(resting && frames <= UI_CANVAS_LATE_RUNS + 1u32)
+        // Another frame, for whatever reason, does not wake it again
+        canvas_tick(bh, h)
+        canvas_look(bh) { slot =>
+            assert(!slot.rt.needs_settle)
+            slot.win_state.restless = false
+        }
+        canvas_mac_shows(bh, h, WINDOW, 840.0)
+    }
+}
+
+// ---- iOS ----
+
+priv fn canvas_ios(parts: str, w: f32, h: f32) -> UiIosSceneBox<u32, CanvasWin, str> needs { BkHost, CanvasTestHost } {
+    let bx: UiIosSceneBox<u32, CanvasWin, str> = UiIosSceneBox {
+        data: 0u32, win_state: canvas_win(parts),
+        host: IOSHostState.from_window(window_create(WindowConfig.headless("Canvas", w, h))),
+        rt: UiWindowRuntime.new("Canvas", "dev.bloodkit.test.canvas"), q: UiMsgQueue.new<str>(), timers: UiAppTimers.new<str>(),
+    }
+    bx.rt.platform = PLATFORM_IOS
+    let handle = bx.host.win.handle
+    CanvasTestHost.surface(handle, WINDOW, w, h)
+    CanvasTestHost.surface(handle, PAGE, w, h)
+    CanvasTestHost.surface(handle, LIST_COLUMN, 320.0, h)
+    CanvasTestHost.surface(handle, DETAIL_COLUMN, w - 320.0, h)
+    CanvasTestHost.surface(handle, SHEET, if w > 580.0 { 580.0 } else { w }, h - 60.0)
+    CanvasTestHost.surface(handle, COVER, w, h)
+    bx
+}
+
+/// The next frame shows `surface` once, with its canvas `w` points wide, and asks for no further frame.
+priv fn canvas_ios_shows(mut bx: UiIosSceneBox<u32, CanvasWin, str>, surface: u32, w: f32) needs { BkHost, CanvasTestHost } {
+    let from = CanvasTestHost.presents(bx.host.win.handle)
+    let before = bx.rt.present_count
+    assert(ui_ios_frame(mut bx, [], canvas_draw, canvas_on) == 0u32)
+    assert(canvas_once(bx.host.win.handle, surface, from) == w)
+    assert(bx.rt.present_count == before + 1u64 && !bx.rt.needs_settle)
+}
+
+test "canvas on iPhone and iPad has its real width in the first frame, wherever it is" {
+    provide { BkHost, CanvasTestHost } {
+        for (window_w, parts, surface, w) in [
+            (402.0f32, "p", PAGE, 330.0f32), (402.0f32, "s", SHEET, 330.0f32), (402.0f32, "c", COVER, 330.0f32),
+            (834.0f32, "p", PAGE, 762.0f32), (834.0f32, "pi", LIST_COLUMN, 248.0f32), (834.0f32, "pi", DETAIL_COLUMN, 442.0f32),
+            // The page under a sheet or cover is not shown a second time while that one waits for its width
+            (834.0f32, "s", SHEET, 508.0f32), (834.0f32, "s", PAGE, 0.0f32), (834.0f32, "ps", PAGE, 762.0f32),
+            (834.0f32, "psc", SHEET, 508.0f32), (834.0f32, "psc", COVER, 762.0f32), (834.0f32, "pis", LIST_COLUMN, 248.0f32),
+        ] {
+            let bx = canvas_ios(parts, window_w, 1000.0)
+            defer { window_destroy(bx.host.win) }
+            canvas_ios_shows(mut bx, surface, w)
+            assert(bx.rt.present_count == 1u64)
+            if parts.contains("p") { assert(bx.win_state.page_h == if w == 762.0 || parts == "psc" { 120.0 } else { 240.0 }) }
+            // Nothing has changed, so nothing is planned twice
+            let draws = bx.win_state.draws
+            assert(draws <= 5u64)
+            canvas_ios_shows(mut bx, surface, w)
+            assert(bx.win_state.draws == draws + 1u64)
+        }
+    }
+}
+
+test "canvas on iPad follows the window and the detail column in the same frame" {
+    provide { BkHost, CanvasTestHost } {
+        let bx = canvas_ios("p", 834.0, 1000.0)
+        let h = bx.host.win.handle
+        defer { window_destroy(bx.host.win) }
+        canvas_ios_shows(mut bx, PAGE, 762.0)
+        bx.win_state.parts = "pi"
+        canvas_ios_shows(mut bx, LIST_COLUMN, 248.0)
+        assert(bx.win_state.detail_w == 442.0 && bx.win_state.page_h == 240.0)
+        bx.win_state.parts = "p"
+        canvas_ios_shows(mut bx, PAGE, 762.0)
+        assert(bx.win_state.page_h == 120.0)
+        CanvasTestHost.surface(h, WINDOW, 1100.0, 800.0)
+        CanvasTestHost.surface(h, PAGE, 1100.0, 800.0)
+        let ev = Event.zero()
+        ev.kind = EV_RESIZE
+        ev.x = 1100.0
+        ev.y = 800.0
+        let from = CanvasTestHost.presents(h)
+        assert(ui_ios_frame(mut bx, [ev], canvas_draw, canvas_on) == 0u32)
+        assert(canvas_once(h, PAGE, from) == 1028.0)
+    }
+}
+
+test "canvas in a sheet that changes the page under it gets that page another frame" {
+    provide { BkHost, CanvasTestHost } {
+        let bx = canvas_ios("sn", 834.0, 1000.0)
+        defer { window_destroy(bx.host.win) }
+        // The page was shown before the sheet was measured, so it still lacks the note
+        assert(ui_ios_frame(mut bx, [], canvas_draw, canvas_on) == IOS_REQ_WANTS_FRAME)
+        assert(canvas_once(bx.host.win.handle, SHEET) == 508.0)
+        canvas_ios_shows(mut bx, PAGE, 0.0)
+    }
+}
+
+test "canvas in a cover gets its new width in the frame in which the sheet over it was pulled down" {
+    provide { BkHost, CanvasTestHost } {
+        let bx = canvas_ios("sc", 834.0, 1000.0)
+        let h = bx.host.win.handle
+        defer { window_destroy(bx.host.win) }
+        canvas_ios_shows(mut bx, COVER, 762.0)
+        CanvasTestHost.surface(h, COVER, 1100.0, 800.0)
+        CanvasTestHost.surface(h, SHEET, 580.0, -1.0)
+        let from = CanvasTestHost.presents(h)
+        let draws = bx.win_state.draws
+        let _ = ui_ios_frame(mut bx, [], canvas_draw, canvas_on)
+        assert(bx.rt.next_sheet_dismissed)
+        assert(bx.win_state.draws - draws <= 3u64)
+        assert(canvas_once(h, COVER, from) == 1028.0)
+        assert(bx.rt.present_count == 2u64)
+    }
+}
+
+test "canvas that is planned again leaves the last frame's hit regions for the tap that is still to come" {
+    provide { BkHost, CanvasTestHost } {
+        let bx = canvas_ios("p", 834.0, 1000.0)
+        defer { window_destroy(bx.host.win) }
+        canvas_ios_shows(mut bx, PAGE, 762.0)
+        let before = bx.host.ctx.multi_surface_hits.clone()
+        assert(before.len() > 0u64)
+        CanvasTestHost.surface(bx.host.win.handle, PAGE, 1100.0, 800.0)
+        canvas_ios_shows(mut bx, PAGE, 1028.0)
+        // A surface looks up a quick tap in what the frame before it had there
+        let kept = bx.host.ctx.prev_multi_surface_hits.view_of()
+        assert(kept.len() == before.len())
+        for i in 0..kept.len() { assert(kept[i].id == before[i].id && kept[i].rect.w == before[i].rect.w) }
+    }
+}
+
+test "canvas on iPad that never fits is shown all the same, and the app comes to rest" {
+    provide { BkHost, CanvasTestHost } {
+        let bx = canvas_ios("p", 834.0, 1000.0)
+        let h = bx.host.win.handle
+        defer { window_destroy(bx.host.win) }
+        bx.win_state.restless = true
+        let frames = 0u32
+        while frames < 20u32 {
+            let again = ui_ios_frame(mut bx, [], canvas_draw, canvas_on)
+            frames = frames + 1u32
+            assert(bx.rt.present_count == frames.to_u64() && bx.win_state.draws <= frames.to_u64() * 3u64)
+            assert(canvas_shown(h, PAGE).0 + canvas_shown(h, LIST_COLUMN).0 == frames)
+            if again == 0u32 { break }
+        }
+        assert(frames <= UI_CANVAS_LATE_RUNS + 1u32)
+        assert(ui_ios_frame(mut bx, [], canvas_draw, canvas_on) == 0u32)
+        bx.win_state.restless = false
+        canvas_ios_shows(mut bx, PAGE, 762.0)
+    }
+}

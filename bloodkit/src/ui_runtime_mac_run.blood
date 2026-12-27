@@ -1,0 +1,553 @@
+namespace bloodkit
+
+// ----------------------------------------------------------------------------
+// 7. Top-Level `@inline` Entrypoint Runners (Mac Multi-Window + iOS Scenes)
+// ----------------------------------------------------------------------------
+
+pub struct UiMacWindowSlot<Win, Msg> {
+    pub handle: u64
+    pub is_settings: bool
+    pub win_state: Win
+    pub rt: UiWindowRuntime
+    pub q: UiMsgQueue<Msg>
+}
+
+pub struct UiMacMultiState<Data, Win, Msg> {
+    pub app_name: str
+    pub bundle_id: str
+    pub data: Data
+    pub slots: Vec<UiMacWindowSlot<Win, Msg>>
+    pub timers: UiAppTimers<Msg>
+}
+
+pub fn ui_mac_find_slot<Data, Win, Msg>(st: UiMacMultiState<Data, Win, Msg>, handle: u64) -> i64 {
+    for i in 0..st.slots.len() {
+        if st.slots[i].handle == handle { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// What the app shows changed in one window, whose slot is out of `st` while it is drawn: every other one plans again.
+pub fn ui_mac_tell_windows<Data, Win, Msg>(mut st: UiMacMultiState<Data, Win, Msg>) {
+    for k in 0..st.slots.len() {
+        st.slots[k].rt.state_gen = st.slots[k].rt.state_gen + 1u64
+        st.slots[k].rt.peer_changed = true
+    }
+}
+
+/// A peer that was already due to draw later in this batch has consumed the change. Wake only the ones
+/// still waiting for it, on their own display links. Multiple changes share the same pending frame tick.
+priv fn ui_mac_wake_peers<Data, Win, Msg>(st: UiMacMultiState<Data, Win, Msg>) needs { BkHost } {
+    for k in 0..st.slots.len() {
+        if st.slots[k].rt.peer_changed { BkHost.request_frame(st.slots[k].handle, 1u32) }
+    }
+}
+
+pub fn ui_mac_add_slot<Data, Win, Msg>(mut st: UiMacMultiState<Data, Win, Msg>, handle: u64, is_settings: bool, move win_state: Win) needs { BkHost } {
+    let rt = UiWindowRuntime.new(st.app_name, st.bundle_id)
+    // The first window goes on where the app left off; every window but Settings keeps its state for the next launch
+    rt.win_state_sent = is_settings || st.slots.len() > 0u64
+    if is_settings { rt.win_state_key = "" }
+    ui_dev_open(mut rt, !rt.win_state_sent)
+    st.slots.push(UiMacWindowSlot {
+        handle,
+        is_settings,
+        win_state: move win_state,
+        rt,
+        q: UiMsgQueue.new<Msg>(),
+    })
+}
+
+/// A window with state of its own, or 0 when only Settings is open.
+priv fn ui_mac_main_slot<Data, Win, Msg>(st: UiMacMultiState<Data, Win, Msg>) -> u64 {
+    for i in 0..st.slots.len() { if !st.slots[i].is_settings { return st.slots[i].handle } }
+    0u64
+}
+
+/// A window to open or to close, or the end of the app, asked for in a live tick. Only the app's own loop can do these.
+priv fn ui_mac_wants_loop(rt: UiWindowRuntime, app: AppController) -> bool {
+    !app.running || rt.want_open_settings || rt.want_new_window || rt.want_quit
+}
+
+// Escape may follow another action in the same poll. Wait for the final
+// declaration before attaching a panel to the sheet that requested it.
+priv fn ui_mac_discard_ready(rt: UiWindowRuntime, sheet: UiSheetPlan, surface: u32) -> bool {
+    surface != 0u32 && surface == rt.sheet_surface && sheet.open && sheet.id == rt.last_plan.sheet.id &&
+        sheet.dirty && sheet.dirty_policy is .AskDiscard
+}
+
+/// Runs a complete declarative macOS application with multi-window (`Cmd+N`), singleton Settings
+/// (`Cmd+,`), live resize/menu/split redraws (`bk_macos_live_tick`), and 0 Hz idle.
+/// Single call site for `draw` and `on` for fast Blood 0.0.22 compilation.
+@inline
+pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.Storable + std.Clone + std.Portable>(
+    app_name: str,
+    bundle_id: str,
+    move data: Data,
+    move default_win: Win,
+    draw: (mut Data, mut Win, mut App<Msg>) -> (),
+    on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> ()
+) needs { BkHost } {
+    let host = AppHost.new()
+    let cfg = WindowConfig.standard(app_name, 1100.0, 700.0)
+    let main_h = app_host_new_window(mut host, cfg, "${bundle_id}_Win")
+    let st: UiMacMultiState<Data, Win, Msg> = UiMacMultiState {
+        app_name: app_name.clone(),
+        bundle_id: bundle_id.clone(),
+        data: move data,
+        slots: Vec.new(),
+        timers: UiAppTimers.new<Msg>(),
+    }
+    ui_mac_add_slot(mut st, main_h, false, default_win.clone())
+
+    let box_h = std.hot.box_new<LiveMultiAppBox<UiMacMultiState<Data, Win, Msg>>>(LiveMultiAppBox { state: move st, host: move host })
+    if std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<Data, Win, Msg>>>(box_h) is .Some(b0) {
+        b0.host.live_box_h = box_h
+        for i in 0..b0.host.windows.len() {
+            window_set_live_tick_handle(b0.host.windows[i].app.win, box_h)
+        }
+        std.hot.box_put<LiveMultiAppBox<UiMacMultiState<Data, Win, Msg>>>(box_h, move b0)
+    }
+
+    let keep_going = true
+    let last_loop_t = host_time_seconds()
+    while keep_going {
+        let now_t = host_time_seconds()
+        let dt = now_t - last_loop_t
+        last_loop_t = now_t
+        let wait_ms: u32 = 2000u32
+        if std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<Data, Win, Msg>>>(box_h) is .Some(b1) {
+            for i in 0..b1.host.windows.len() {
+                let slot_i = ui_mac_find_slot(b1.state, b1.host.windows[i].handle)
+                if b1.host.windows[i].app.ctx.frame_seq == 0u64 ||
+                   (slot_i >= 0i64 && (b1.state.slots[slot_i.to_u64()].rt.needs_settle || ui_mac_wants_loop(b1.state.slots[slot_i.to_u64()].rt, b1.host.windows[i].app))) {
+                    wait_ms = 0u32
+                    break
+                }
+                if b1.host.windows[i].app.needs_redraw {
+                    wait_ms = 16u32
+                }
+            }
+            std.hot.box_put<LiveMultiAppBox<UiMacMultiState<Data, Win, Msg>>>(box_h, move b1)
+        }
+
+        let all_evs = app_poll_events(wait_ms)
+
+        if std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<Data, Win, Msg>>>(box_h) is .Some(b2) {
+            let handles: Vec<u64> = Vec.with_capacity(b2.host.windows.len())
+            for i in 0..b2.host.windows.len() { handles.push(b2.host.windows[i].handle) }
+            let first_h: u64 = if handles.len() > 0u64 { handles[0] } else { 0u64 }
+
+            let notify_peers = false
+            for hi in 0..handles.len() {
+                let h = handles[hi]
+                let cur_idx = app_host_find(b2.host, h)
+                let slot_i = ui_mac_find_slot(b2.state, h)
+                if cur_idx < 0i64 || slot_i < 0i64 { continue }
+                let u = cur_idx.to_u64()
+                let su = slot_i.to_u64()
+
+                let win_evs: Vec<Event> = Vec.new()
+                for ei in 0..all_evs.len() {
+                    let ev = all_evs[ei]
+                    let th = ev.d.to_u64()
+                    if th == h || (th == 0u64 && h == first_h) || (ev.d != 0u32 && ev.d == b2.state.slots[su].rt.sheet_surface) {
+                        window_apply_system_event(mut b2.host.windows[u].app.win, ev)
+                        win_evs.push(ev)
+                    }
+                }
+                let slot_opt: Option<UiMacWindowSlot<Win, Msg>> = .None
+                try { slot_opt = .Some(b2.state.slots.swap_remove(su)?) } catch { std.NotFound { .. } => () }
+                let .Some(slot) = slot_opt else { continue }
+                // Only tick a window when it has its own events, its first reveal, a settle debt, or a loop
+                // action. Continuous animations and cross-window redraws each wake via their own window's
+                // CADisplayLink / EV_FRAME_TICK, so a 120 Hz window never forces a 60 Hz window off pace.
+                let should_tick = win_evs.len() > 0u64
+                    || b2.host.windows[u].app.ctx.frame_seq == 0u64
+                    || slot.rt.needs_settle
+                    || ui_mac_wants_loop(slot.rt, b2.host.windows[u].app)
+                if !should_tick {
+                    if !b2.host.windows[u].app.needs_redraw {
+                        app_step_idle(mut b2.host.windows[u].app, dt, false)
+                    }
+                    b2.state.slots.push(move slot)
+                    continue
+                }
+
+                window_sync_size(mut b2.host.windows[u].app.win)
+                // Only a timer fired, here or in another window, or the bar's progress is dragged: perhaps the player bar alone has something new to show
+                let quiet = slot.rt.present_count > 0u64 && !slot.rt.needs_settle && !b2.host.windows[u].app.needs_redraw
+                for wi in 0..win_evs.len() { if !ui_may_be_bar_only(win_evs[wi]) { quiet = false } }
+                // A window that still owes a frame gets a whole one: filling tiles alone would forget the debt.
+                let all_tile_wake = win_evs.len() > 0u64 && slot.rt.present_count > 0u64 && !slot.is_settings && !b2.host.windows[u].app.needs_redraw && !slot.rt.needs_settle && !slot.rt.peer_changed
+                slot.rt.peer_changed = false
+                slot.rt.last_now_s = now_t
+                slot.rt.needs_settle = false
+                let d_sid: u32 = 0u32
+                let d_y0: f32 = 0.0
+                let d_y1: f32 = 0.0
+                if all_tile_wake {
+                    for wi in 0..win_evs.len() {
+                        if !(win_evs[wi].kind == EV_WAKE && win_evs[wi].b == 1u32) {
+                            all_tile_wake = false
+                            break
+                        }
+                        d_sid = win_evs[wi].a
+                        if win_evs[wi].dy > win_evs[wi].dx {
+                            if d_y1 <= d_y0 || win_evs[wi].dx < d_y0 { d_y0 = win_evs[wi].dx }
+                            if win_evs[wi].dy > d_y1 { d_y1 = win_evs[wi].dy }
+                        }
+                    }
+                }
+                if all_tile_wake && d_y1 > d_y0 {
+                    slot.rt.tile_dirty_sid = d_sid
+                    slot.rt.tile_dirty_y0 = d_y0
+                    slot.rt.tile_dirty_y1 = d_y1
+                } else {
+                    slot.rt.tile_dirty_sid = 0u32
+                    slot.rt.tile_dirty_y0 = 0.0
+                    slot.rt.tile_dirty_y1 = 0.0
+                }
+                ui_canvas_begin_frame(mut slot.rt)
+                b2.state.timers.take_ticks(win_evs.view_of(), mut slot.q)
+                let inp = ui_ingest_events(mut slot.rt, mut slot.q, mut b2.host.windows[u].app, win_evs.view_of(), false)
+                ui_take_work_news(mut slot.rt, mut slot.q, if slot.is_settings { ui_mac_main_slot(b2.state) } else { 0u64 })
+                // Queued presses and text from this refresh will be drained in order inside the pass loop below.
+                if slot.rt.waiting_presses.len() > 0u64 { slot.rt.needs_settle = false }
+                slot.rt.tile_dirty_sid = 0u32
+                slot.rt.tile_dirty_y0 = 0.0
+                slot.rt.tile_dirty_y1 = 0.0
+
+                let final_plan = UiPlan.new()
+                let state_changed = false
+                let animating = false
+                let bar_only = false
+                let discard_surface = 0u32
+                let retakes = 0u32
+                let settle_passes = 0u32
+                let press_passes = 0u32
+                let goal_passes = 0u32
+                let has_press_input = true
+                let cur_inp = inp.clone()
+                for _ in 0..(UI_EXTRA_INPUT_PASSES + 14u32) {
+                    let app_scope = ui_app_for_press(mut slot.q, cur_inp)
+                    draw(mut b2.state.data, mut slot.win_state, mut app_scope)
+                    ui_finish_accessory(mut app_scope)
+                    let curr_resolved = ui_clock_resolve_currencies(slot.rt.clock)
+
+                    let pending_msgs: std.VecDeque<Msg> = std.VecDeque.new()
+                    let did_dispatch = false
+                    if has_press_input || cur_inp.fresh_loads {
+                        for m in slot.q.ready { pending_msgs.push_back(m.clone()) }
+                        slot.q.ready = Vec.new()
+                        for m in move app_scope.emitted { pending_msgs.push_back(move m) }
+                        // Effects run after each message, so a timer that has fired goes when a message before it cancels
+                        // or replaces it
+                        loop {
+                            let .Some(m) = ui_next_message(mut pending_msgs, mut slot.q) else { break }
+                            did_dispatch = true
+                            let fx = Effects.with_clock<Msg>(inp.clock.clone())
+                            on(mut b2.state.data, mut slot.win_state, move m, mut fx)
+                            if !ui_fx_only_timers(fx) { quiet = false }
+                            ui_exec_effects(mut slot.rt, mut slot.q, mut b2.state.timers, b2.host.windows[u].app.win, move fx)
+                        }
+                        if did_dispatch && ui_clock_resolve_currencies(slot.rt.clock) { curr_resolved = true }
+                    } else {
+                        ui_keep_late_messages(mut slot.rt, app_scope.emitted.len())
+                    }
+                    if app_scope.sheet_discard_prompt { discard_surface = slot.rt.sheet_surface }
+                    final_plan = move app_scope.plan
+                    let loaded = ui_has_loads(slot.rt)
+                    let scrolled = has_press_input && ui_keys_settle(mut slot.rt, mut b2.host.windows[u].app.ctx, final_plan, cur_inp)
+                    let any_change = loaded || curr_resolved || app_scope.binding_changed || did_dispatch || scrolled
+                    if any_change {
+                        state_changed = true
+                        slot.rt.state_gen = slot.rt.state_gen + 1u64
+                        ui_mac_tell_windows(mut b2.state)
+                        notify_peers = true
+                    }
+                    if press_passes < UI_EXTRA_INPUT_PASSES {
+                        if ui_pop_waiting_press(mut slot.rt) is .Some(next_p) {
+                            press_passes = press_passes + 1u32
+                            has_press_input = true
+                            cur_inp = ui_next_press_inputs(inp, mut slot.rt, next_p)
+                            rt_aim_inputs(slot.rt, mut cur_inp, h, b2.host.windows[u].app.win.height_pt)
+                            continue
+                        }
+                    }
+                    has_press_input = false
+                    if any_change {
+                        if settle_passes < 3u32 || (settle_passes < 5u32 && ui_dev_giving(slot.rt)) {
+                            settle_passes = settle_passes + 1u32
+                            cur_inp = ui_inputs_again(inp, mut slot.rt)
+                            rt_aim_inputs(slot.rt, mut cur_inp, h, b2.host.windows[u].app.win.height_pt)
+                            continue
+                        }
+                        slot.rt.needs_settle = true
+                    }
+                    if retakes == 0u32 && settle_passes < 5u32 && ui_dev_restore(mut slot.rt, final_plan, inp) {
+                        settle_passes = settle_passes + 1u32
+                        cur_inp = ui_inputs_again(inp, mut slot.rt)
+                        continue
+                    }
+                    if goal_passes < 4u32 && rt_find_goal_row(mut slot.rt, final_plan, slot.is_settings, cur_inp.goal_id) {
+                        goal_passes = goal_passes + 1u32
+                        cur_inp = ui_inputs_again(inp, mut slot.rt)
+                        rt_aim_inputs(slot.rt, mut cur_inp, h, b2.host.windows[u].app.win.height_pt)
+                        continue
+                    }
+                    if ui_mac_discard_ready(slot.rt, final_plan.sheet, discard_surface) {
+                        ui_prompt_sheet_discard(mut slot.rt, b2.host.windows[u].app.win)
+                    }
+                    ui_tune_async_batch(mut slot.rt)
+                    if quiet && retakes == 0u32 && !slot.rt.needs_settle && ui_only_bar_may_draw(slot.rt, b2.host.windows[u].app.win)
+                        && ui_only_bar_changed(mut slot.rt.last_plan, final_plan) {
+                        bar_only = true
+                        if !slot.is_settings { ui_mac_sync_hosted_accessory(mut slot.rt, b2.host.windows[u].app.win, final_plan) }
+                        ui_publish_accessory(mut slot.rt, mut slot.q, h, move app_scope.accessory_messages)
+                        break
+                    }
+                    // Every canvas is told its real width before anything is drawn or shown. What only fills tiles draws no canvas.
+                    if retakes == 0u32 && (state_changed || !all_tile_wake) && ui_mac_canvases_ask(mut slot.rt, mut b2.host.windows[u].app.win, final_plan, slot.is_settings) {
+                        cur_inp = ui_inputs_again(inp, mut slot.rt)
+                        rt_aim_inputs(slot.rt, mut cur_inp, h, b2.host.windows[u].app.win.height_pt)
+                        continue
+                    }
+                    slot.rt.tile_fill_only = retakes > 0u32 || (all_tile_wake && !state_changed)
+                    animating = ui_render_mac(mut slot.rt, mut b2.host.windows[u].app.win, mut b2.host.windows[u].app.ctx, final_plan, slot.is_settings) || retakes > 0u32
+                    ui_publish_accessory(mut slot.rt, mut slot.q, h, move app_scope.accessory_messages)
+                    slot.rt.tile_fill_only = false
+                    if !ui_tiles_are_short(mut slot.rt) { break }
+                    // A list moved while the frame was made: get the rows of the new place and fill its tiles before
+                    // anything is shown. The next frame then puts the clickable rows right as well.
+                    animating = true
+                    if retakes == 2u32 { break }
+                    retakes = retakes + 1u32
+                    cur_inp = ui_inputs_again(inp, mut slot.rt)
+                    cur_inp.scroll_metrics = rt_build_scroll_metrics(slot.rt, h, b2.host.windows[u].app.win.height_pt)
+                }
+                if slot.rt.waiting_presses.len() > 0u64 { slot.rt.needs_settle = true }
+
+                let settings_title = final_plan.settings.title.clone()
+                let settings_w = final_plan.settings.width
+                let settings_h = final_plan.settings.height
+                if !bar_only { slot.rt.last_plan = move final_plan }
+                b2.host.windows[u].app.needs_redraw = animating
+                app_step_idle(mut b2.host.windows[u].app, dt, animating)
+                let want_settings = slot.rt.want_open_settings
+                let want_newwin = slot.rt.want_new_window
+                let want_quit = slot.rt.want_quit
+                slot.rt.want_open_settings = false
+                slot.rt.want_new_window = false
+                let still_running = b2.host.windows[u].app.running
+                if still_running {
+                    b2.state.slots.push(move slot)
+                } else {
+                    rt_abandon_net(mut slot.rt)
+                    for k in 0..b2.state.slots.len() {
+                        if !b2.state.slots[k].is_settings { ui_dev_follow(mut b2.state.slots[k].rt, mut slot.rt) }
+                    }
+                    app_host_close_window(mut b2.host, h)
+                    // Ticks need a window's state to go with them, and Settings has none of its own
+                    let home: u64 = 0u64
+                    for k in 0..b2.state.slots.len() {
+                        if home == 0u64 || !b2.state.slots[k].is_settings { home = b2.state.slots[k].handle }
+                    }
+                    if home != 0u64 { b2.state.timers.move_home(h, home) }
+                }
+                if still_running {
+                    if want_settings {
+                        let sh = app_host_open_settings(mut b2.host, settings_title, settings_w, settings_h, "${b2.state.bundle_id}_Settings")
+                        if sh != 0u64 && ui_mac_find_slot(b2.state, sh) < 0i64 {
+                            ui_mac_add_slot(mut b2.state, sh, true, default_win.clone())
+                        }
+                        let from = ui_mac_find_slot(b2.state, h)
+                        let to = ui_mac_find_slot(b2.state, sh)
+                        if from >= 0i64 && to >= 0i64 {
+                            b2.state.slots[to.to_u64()].rt.focus_field_req = b2.state.slots[from.to_u64()].rt.focus_field_req.clone()
+                            b2.state.slots[from.to_u64()].rt.focus_field_req = ""
+                        }
+                    }
+                    if want_newwin {
+                        let nh = app_host_new_window(mut b2.host, WindowConfig.standard(b2.state.app_name, 1100.0, 700.0), "${b2.state.bundle_id}_Win")
+                        if nh != 0u64 { ui_mac_add_slot(mut b2.state, nh, false, default_win.clone()) }
+                    }
+                    if want_quit {
+                        app_host_quit(mut b2.host)
+                    }
+                }
+            }
+
+            if notify_peers { ui_mac_wake_peers(b2.state) }
+            keep_going = b2.host.running
+            std.hot.box_put<LiveMultiAppBox<UiMacMultiState<Data, Win, Msg>>>(box_h, move b2)
+        } else {
+            keep_going = false
+        }
+    }
+
+    if std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<Data, Win, Msg>>>(box_h) is .Some(bf) {
+        app_host_destroy_all(mut bf.host)
+    }
+}
+
+/// Re-entrant macOS live-tick handler for `@export("bk_macos_live_tick")`.
+@inline
+pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable + std.Clone + std.Portable>(
+    app_handle: u64,
+    win_handle: u64,
+    draw: (mut Data, mut Win, mut App<Msg>) -> (),
+    on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> ()
+) needs { BkHost } {
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<Data, Win, Msg>>>(app_handle) else { return }
+    defer { std.hot.box_put<LiveMultiAppBox<UiMacMultiState<Data, Win, Msg>>>(app_handle, move bx) }
+    let idx = app_host_find(bx.host, win_handle)
+    let si = ui_mac_find_slot(bx.state, win_handle)
+    if idx < 0i64 || si < 0i64 { return }
+    let u = idx.to_u64()
+    let su = si.to_u64()
+    let slot_opt: Option<UiMacWindowSlot<Win, Msg>> = .None
+    try { slot_opt = .Some(bx.state.slots.swap_remove(su)?) } catch { std.NotFound { .. } => () }
+    let .Some(slot) = slot_opt else { return }
+    let evs = window_poll(mut bx.host.windows[u].app.win, 0u32)
+    window_sync_size(mut bx.host.windows[u].app.win)
+    // A window that still owes a frame gets a whole one: filling tiles alone would forget the debt.
+    let all_tile_wake = evs.len() > 0u64 && slot.rt.present_count > 0u64 && !slot.is_settings && !bx.host.windows[u].app.needs_redraw && !slot.rt.needs_settle && !slot.rt.peer_changed
+    slot.rt.peer_changed = false
+    slot.rt.needs_settle = false
+    let d_sid: u32 = 0u32
+    let d_y0: f32 = 0.0
+    let d_y1: f32 = 0.0
+    if all_tile_wake {
+        for wi in 0..evs.len() {
+            if !(evs[wi].kind == EV_WAKE && evs[wi].b == 1u32) {
+                all_tile_wake = false
+                break
+            }
+            d_sid = evs[wi].a
+            if evs[wi].dy > evs[wi].dx {
+                if d_y1 <= d_y0 || evs[wi].dx < d_y0 { d_y0 = evs[wi].dx }
+                if evs[wi].dy > d_y1 { d_y1 = evs[wi].dy }
+            }
+        }
+    }
+    if all_tile_wake && d_y1 > d_y0 {
+        slot.rt.tile_dirty_sid = d_sid
+        slot.rt.tile_dirty_y0 = d_y0
+        slot.rt.tile_dirty_y1 = d_y1
+    } else {
+        slot.rt.tile_dirty_sid = 0u32
+        slot.rt.tile_dirty_y0 = 0.0
+        slot.rt.tile_dirty_y1 = 0.0
+    }
+    ui_canvas_begin_frame(mut slot.rt)
+    bx.state.timers.take_ticks(evs.view_of(), mut slot.q)
+    let inp = ui_ingest_events(mut slot.rt, mut slot.q, mut bx.host.windows[u].app, evs.view_of(), false)
+    ui_take_work_news(mut slot.rt, mut slot.q, if slot.is_settings { ui_mac_main_slot(bx.state) } else { 0u64 })
+    if slot.rt.waiting_presses.len() > 0u64 { slot.rt.needs_settle = false }
+    slot.rt.tile_dirty_sid = 0u32
+    slot.rt.tile_dirty_y0 = 0.0
+    slot.rt.tile_dirty_y1 = 0.0
+
+    // The same passes as in `ui_mac_run`: a message changes the state first, and the frame shows the new state.
+    let final_plan = UiPlan.new()
+    let state_changed = false
+    let animating = false
+    let tiles_only = false
+    let discard_surface = 0u32
+    let retakes = 0u32
+    let settle_passes = 0u32
+    let press_passes = 0u32
+    let goal_passes = 0u32
+    let has_press_input = true
+    let cur_inp = inp.clone()
+    for _ in 0..(UI_EXTRA_INPUT_PASSES + 9u32) {
+        let app_scope = ui_app_for_press(mut slot.q, cur_inp)
+        draw(mut bx.state.data, mut slot.win_state, mut app_scope)
+        ui_finish_accessory(mut app_scope)
+        let curr_resolved = ui_clock_resolve_currencies(slot.rt.clock)
+        let did_dispatch = false
+        if has_press_input || cur_inp.fresh_loads {
+            let pending_msgs: std.VecDeque<Msg> = std.VecDeque.new()
+            for m in slot.q.ready { pending_msgs.push_back(m.clone()) }
+            slot.q.ready = Vec.new()
+            for m in move app_scope.emitted { pending_msgs.push_back(move m) }
+            loop {
+                let .Some(m) = ui_next_message(mut pending_msgs, mut slot.q) else { break }
+                did_dispatch = true
+                let fx = Effects.with_clock<Msg>(inp.clock.clone())
+                on(mut bx.state.data, mut slot.win_state, move m, mut fx)
+                ui_exec_effects(mut slot.rt, mut slot.q, mut bx.state.timers, bx.host.windows[u].app.win, move fx)
+            }
+            if did_dispatch && ui_clock_resolve_currencies(slot.rt.clock) { curr_resolved = true }
+        } else {
+            ui_keep_late_messages(mut slot.rt, app_scope.emitted.len())
+        }
+        if app_scope.sheet_discard_prompt { discard_surface = slot.rt.sheet_surface }
+        final_plan = move app_scope.plan
+        let scrolled = has_press_input && ui_keys_settle(mut slot.rt, mut bx.host.windows[u].app.ctx, final_plan, cur_inp)
+        let any_change = did_dispatch || (has_press_input && (app_scope.binding_changed || scrolled)) || (settle_passes < 2u32 && curr_resolved)
+        if any_change {
+            state_changed = true
+            slot.rt.state_gen = slot.rt.state_gen + 1u64
+            ui_mac_tell_windows(mut bx.state)
+        }
+        if press_passes < UI_EXTRA_INPUT_PASSES {
+            if ui_pop_waiting_press(mut slot.rt) is .Some(next_p) {
+                press_passes = press_passes + 1u32
+                has_press_input = true
+                cur_inp = ui_next_press_inputs(inp, mut slot.rt, next_p)
+                rt_aim_inputs(slot.rt, mut cur_inp, win_handle, bx.host.windows[u].app.win.height_pt)
+                continue
+            }
+        }
+        has_press_input = false
+        if any_change && settle_passes >= 2u32 { slot.rt.needs_settle = true }
+        if any_change && settle_passes < 2u32 {
+            settle_passes = settle_passes + 1u32
+            cur_inp = ui_inputs_again(inp, mut slot.rt)
+            rt_aim_inputs(slot.rt, mut cur_inp, win_handle, bx.host.windows[u].app.win.height_pt)
+            continue
+        }
+        if goal_passes < 3u32 && rt_find_goal_row(mut slot.rt, final_plan, slot.is_settings, cur_inp.goal_id) {
+            goal_passes = goal_passes + 1u32
+            cur_inp = ui_inputs_again(inp, mut slot.rt)
+            rt_aim_inputs(slot.rt, mut cur_inp, win_handle, bx.host.windows[u].app.win.height_pt)
+            continue
+        }
+        if ui_mac_discard_ready(slot.rt, final_plan.sheet, discard_surface) {
+            ui_prompt_sheet_discard(mut slot.rt, bx.host.windows[u].app.win)
+        }
+        ui_tune_async_batch(mut slot.rt)
+        // Every canvas is told its real width before anything is drawn or shown. What only fills tiles draws no canvas.
+        if retakes == 0u32 && (state_changed || !all_tile_wake) && ui_mac_canvases_ask(mut slot.rt, mut bx.host.windows[u].app.win, final_plan, slot.is_settings) {
+            cur_inp = ui_inputs_again(inp, mut slot.rt)
+            rt_aim_inputs(slot.rt, mut cur_inp, win_handle, bx.host.windows[u].app.win.height_pt)
+            continue
+        }
+        slot.rt.tile_fill_only = retakes > 0u32 || (all_tile_wake && !state_changed)
+        tiles_only = slot.rt.tile_fill_only && retakes == 0u32
+        animating = ui_render_mac(mut slot.rt, mut bx.host.windows[u].app.win, mut bx.host.windows[u].app.ctx, final_plan, slot.is_settings) || retakes > 0u32
+        ui_publish_accessory(mut slot.rt, mut slot.q, win_handle, move app_scope.accessory_messages)
+        slot.rt.tile_fill_only = false
+        if !ui_tiles_are_short(mut slot.rt) { break }
+        // A list moved while the frame was made, as in `ui_mac_run`.
+        animating = true
+        tiles_only = false
+        if retakes == 1u32 { break }
+        retakes = retakes + 1u32
+        cur_inp = ui_inputs_again(inp, mut slot.rt)
+        cur_inp.scroll_metrics = rt_build_scroll_metrics(slot.rt, win_handle, bx.host.windows[u].app.win.height_pt)
+    }
+    slot.rt.last_plan = move final_plan
+    if slot.rt.waiting_presses.len() > 0u64 { slot.rt.needs_settle = true }
+    if !tiles_only {
+        // A menu or a drag holds up the app's own loop, so the display link has to know whether to go on.
+        bx.host.windows[u].app.needs_redraw = animating
+        app_step_idle(mut bx.host.windows[u].app, 0.0, animating)
+    }
+    if state_changed && bx.host.windows.len() > 1u64 {
+        ui_mac_wake_peers(bx.state)
+    }
+    bx.state.slots.push(move slot)
+}

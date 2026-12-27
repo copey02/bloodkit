@@ -1,0 +1,1606 @@
+/// Rich High-Performance Virtualized TableView (macOS 27 Native AppKit Look & Behavior, 100k+ rows @ <1.1 ms/frame).
+/// Supports:
+/// - `f64` scroll offsets for exact sub-pixel positioning at 100,000+ rows
+/// - O(log R) sorted disjoint range-based selection (O(1) Cmd+A & Shift-range even on 43,033+ songs)
+/// - Optional stable `u64` row keys so selection, cursor, anchor, and playing row survive re-sorting
+/// - Authentic AppKit typography & chrome: 13pt regular rows, 11pt header, full-width selection, alternating stripes
+/// - Column alignment (left / center / right), secondary text color, SF Symbol prefix, bold playing row
+/// - Drag-to-resize columns (`CURSOR_RESIZE_EW`), drag-to-reorder columns, header context menu show/hide
+/// - Accessibility-pressable column headers (`table_header_click` / `table_header_handle_ax_press`)
+/// - Keyboard navigation: Up/Down, Shift+Up/Down, Page Up/Down, Home/End, Cmd+A, and 700ms type-to-select
+/// - Native `AX_ROLE_ROW` (`NSAccessibilityRowRole`) VoiceOver semantics with single joined row label
+namespace bloodkit
+
+pub const TABLE_ALIGN_LEFT: u32   = 0u32
+pub const TABLE_ALIGN_CENTER: u32 = 1u32
+pub const TABLE_ALIGN_RIGHT: u32  = 2u32
+
+pub const TABLE_STYLE_FULL_WIDTH: u32 = 0u32
+pub const TABLE_STYLE_INSET: u32      = 1u32
+pub const TABLE_INSET_MARGIN_X: f32   = 10.0
+pub const TABLE_INSET_RADIUS: f32     = 6.0
+pub const TABLE_INSET_ROW_H: f32      = 24.0
+
+/// Half-open `[start, end)` range of row indices or stable `u64` row keys.
+@derive(Copy)
+pub struct TableRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub struct TableColumn {
+    pub id: str
+    pub title: str
+    pub width: f32
+    pub min_width: f32
+    pub ideal_width: f32
+    pub max_width: f32
+    pub flexible: bool
+    pub user_resized: bool
+    pub align: u32
+    pub visible: bool
+}
+
+pub fn TableColumn.new(id: str, title: str, width: f32) -> TableColumn {
+    TableColumn {
+        id: id.clone(), title: title.clone(), width, min_width: 48.0,
+        ideal_width: width, max_width: 0.0, flexible: false, user_resized: false,
+        align: TABLE_ALIGN_LEFT, visible: true,
+    }
+}
+
+pub fn TableColumn.right(id: str, title: str, width: f32) -> TableColumn {
+    TableColumn {
+        id: id.clone(), title: title.clone(), width, min_width: 48.0,
+        ideal_width: width, max_width: 0.0, flexible: false, user_resized: false,
+        align: TABLE_ALIGN_RIGHT, visible: true,
+    }
+}
+
+pub fn TableColumn.center(id: str, title: str, width: f32) -> TableColumn {
+    TableColumn {
+        id: id.clone(), title: title.clone(), width, min_width: 48.0,
+        ideal_width: width, max_width: 0.0, flexible: false, user_resized: false,
+        align: TABLE_ALIGN_CENTER, visible: true,
+    }
+}
+
+/// Fixed-width column matching SwiftUI `TableColumn.width(w)`.
+pub fn TableColumn.fixed(id: str, title: str, width: f32) -> TableColumn {
+    TableColumn {
+        id: id.clone(), title: title.clone(), width, min_width: width,
+        ideal_width: width, max_width: width, flexible: false, user_resized: false,
+        align: TABLE_ALIGN_LEFT, visible: true,
+    }
+}
+
+pub fn TableColumn.fixed_right(id: str, title: str, width: f32) -> TableColumn {
+    TableColumn {
+        id: id.clone(), title: title.clone(), width, min_width: width,
+        ideal_width: width, max_width: width, flexible: false, user_resized: false,
+        align: TABLE_ALIGN_RIGHT, visible: true,
+    }
+}
+
+pub fn TableColumn.fixed_center(id: str, title: str, width: f32) -> TableColumn {
+    TableColumn {
+        id: id.clone(), title: title.clone(), width, min_width: width,
+        ideal_width: width, max_width: width, flexible: false, user_resized: false,
+        align: TABLE_ALIGN_CENTER, visible: true,
+    }
+}
+
+/// Flexible-width column matching SwiftUI `TableColumn.width(min:ideal:max:)`.
+/// Pass `max_w <= 0.0` for unbounded growth. Flexible columns share spare viewport width equally,
+/// hold `min_w` when the window narrows, and engage horizontal scrolling when total width exceeds viewport.
+pub fn TableColumn.flex(id: str, title: str, min_w: f32, ideal_w: f32, max_w: f32) -> TableColumn {
+    let eff_min = if min_w > 24.0 { min_w } else { 24.0 }
+    let eff_ideal = if ideal_w >= eff_min { ideal_w } else { eff_min }
+    let eff_max = if max_w > 0.0 && max_w < eff_min { eff_min } else { max_w }
+    TableColumn {
+        id: id.clone(), title: title.clone(), width: eff_ideal, min_width: eff_min,
+        ideal_width: eff_ideal, max_width: eff_max, flexible: true, user_resized: false,
+        align: TABLE_ALIGN_LEFT, visible: true,
+    }
+}
+
+pub fn TableColumn.flex_right(id: str, title: str, min_w: f32, ideal_w: f32, max_w: f32) -> TableColumn {
+    let c = TableColumn.flex(id, title, min_w, ideal_w, max_w)
+    c.align = TABLE_ALIGN_RIGHT
+    c
+}
+
+pub fn TableColumn.flex_center(id: str, title: str, min_w: f32, ideal_w: f32, max_w: f32) -> TableColumn {
+    let c = TableColumn.flex(id, title, min_w, ideal_w, max_w)
+    c.align = TABLE_ALIGN_CENTER
+    c
+}
+
+pub struct TableCell {
+    pub text: str
+    pub symbol: str
+    pub secondary: bool
+    pub bold: bool
+    pub mono: bool
+    pub has_tint: bool
+    pub tint: Color
+}
+
+pub fn TableCell.primary(text: str) -> TableCell {
+    TableCell { text: text.clone(), symbol: "", secondary: false, bold: false, mono: false, has_tint: false, tint: Color.clear() }
+}
+
+pub fn TableCell.secondary(text: str) -> TableCell {
+    TableCell { text: text.clone(), symbol: "", secondary: true, bold: false, mono: false, has_tint: false, tint: Color.clear() }
+}
+
+pub fn TableCell.mono(text: str, secondary: bool) -> TableCell {
+    TableCell { text: text.clone(), symbol: "", secondary, bold: false, mono: true, has_tint: false, tint: Color.clear() }
+}
+
+pub fn TableCell.symbol(symbol: str, text: str, tint: Color, secondary: bool) -> TableCell {
+    TableCell { text: text.clone(), symbol: symbol.clone(), secondary, bold: false, mono: false, has_tint: tint.a > 0.001, tint }
+}
+
+pub struct TableState {
+    pub columns: Vec<TableColumn>
+    pub col_order: Vec<u64>
+    pub sort_col: i64
+    pub sort_asc: bool
+
+    // 64-bit scroll offset prevents f32 0.5pt stepping jitter at 100,000+ rows!
+    pub scroll_y: f64
+    // Horizontal scroll offset when column minimum widths exceed the viewport width
+    pub scroll_x: f32
+    pub content_width: f32
+    pub hosted_scroll: bool
+    /// Optional leading gutter width (in pt, e.g. 36.0 for a play-indicator column) before the first column.
+    /// Automatically accounted for in `table_layout_columns`, `table_max_scroll_x`, `mac_table_hscrollbar`,
+    /// and `mac_table_scroll_region`.
+    pub leading: f32
+
+    // Sorted, disjoint, coalesced `[start, end)` ranges of selected row indices (or stable row keys).
+    // When `all_selected == true`, `selected_ranges` stores deselected exceptions so Cmd+A is O(1)
+    // and per-row membership check is O(log R).
+    pub all_selected: bool
+    pub selected_ranges: Vec<TableRange>
+    pub cursor_row: i64
+    pub anchor_row: i64
+    pub playing_row: i64
+
+    // Optional stable `u64` row keys (preserved across sorts/filters)
+    pub cursor_key: u64
+    pub has_cursor_key: bool
+    pub anchor_key: u64
+    pub has_anchor_key: bool
+    pub playing_key: u64
+    pub has_playing_key: bool
+
+    // Interactive column resize & reorder state
+    pub resizing_col: i64
+    pub resize_start_x: f32
+    pub resize_start_w: f32
+    pub reordering_pos: i64
+    pub reorder_start_x: f32
+    pub reorder_drag_x: f32
+    pub reorder_dragging: bool
+    pub handled_mouse_click: bool
+    pub last_header_rect: Rect
+
+    // Presentation style: false = full-width edge-to-edge, true = macOS inset (10pt side inset, 6pt radius, 24pt rows)
+    pub inset_style: bool
+
+    // Type-to-select incremental prefix buffer (700ms timeout)
+    pub type_buf: str
+    pub type_last_s: f64
+}
+
+pub fn TableState.new(columns: Vec<TableColumn>) -> TableState {
+    let order: Vec<u64> = Vec.with_capacity(columns.len())
+    for i in 0..columns.len() {
+        order.push(i)
+    }
+    TableState {
+        columns: columns.clone(),
+        col_order: order,
+        sort_col: 0i64,
+        sort_asc: true,
+        scroll_y: 0.0,
+        scroll_x: 0.0,
+        content_width: 0.0,
+        hosted_scroll: false,
+        leading: 0.0,
+        all_selected: false,
+        selected_ranges: Vec.new(),
+        cursor_row: -1i64,
+        anchor_row: -1i64,
+        playing_row: -1i64,
+        cursor_key: 0u64,
+        has_cursor_key: false,
+        anchor_key: 0u64,
+        has_anchor_key: false,
+        playing_key: 0u64,
+        has_playing_key: false,
+        resizing_col: -1i64,
+        resize_start_x: 0.0,
+        resize_start_w: 0.0,
+        reordering_pos: -1i64,
+        reorder_start_x: 0.0,
+        reorder_drag_x: 0.0,
+        reorder_dragging: false,
+        handled_mouse_click: false,
+        last_header_rect: Rect.zero(),
+        inset_style: false,
+        type_buf: "",
+        type_last_s: 0.0,
+    }
+}
+
+/// Constructs a `TableState` preconfigured in macOS inset table style (10pt horizontal inset, 6pt rounded
+/// selection & alternating stripes, 24pt standard row height, trailing stripes below the last row).
+pub fn TableState.inset(columns: Vec<TableColumn>) -> TableState {
+    let st = TableState.new(columns)
+    st.inset_style = true
+    st
+}
+
+pub fn table_set_inset_style(mut st: TableState, inset: bool) {
+    st.inset_style = inset
+}
+
+// ----------------------------------------------------------------------------
+// High-Precision f64 Virtualized Scroll Math (O(1) at 100,000+ rows)
+// ----------------------------------------------------------------------------
+
+pub fn table_max_scroll(row_count: u64, row_h: f32, viewport_h: f32) -> f64 {
+    let total: f64 = row_count.to_f64() * row_h.to_f64()
+    let max_s: f64 = total - viewport_h.to_f64()
+    if max_s > 0.0 { max_s } else { 0.0 }
+}
+
+pub fn table_clamp_scroll(mut st: TableState, row_count: u64, row_h: f32, viewport_h: f32) {
+    let max_s = table_max_scroll(row_count, row_h, viewport_h)
+    if st.scroll_y < 0.0 { st.scroll_y = 0.0 }
+    else if st.scroll_y > max_s { st.scroll_y = max_s }
+}
+
+pub fn table_scroll_by(mut st: TableState, dy: f32, row_count: u64, row_h: f32, viewport_h: f32) {
+    st.scroll_y = st.scroll_y - dy.to_f64()
+    table_clamp_scroll(mut st, row_count, row_h, viewport_h)
+}
+
+pub fn table_scroll_to_row(mut st: TableState, row_idx: u64, row_h: f32, viewport_h: f32) {
+    if row_h <= 0.5 || viewport_h <= 0.5 { return }
+    let rh: f64 = row_h.to_f64()
+    let vh: f64 = viewport_h.to_f64()
+    let top: f64 = row_idx.to_f64() * rh
+    let bot: f64 = top + rh
+    if top < st.scroll_y {
+        st.scroll_y = top
+    } else if bot > st.scroll_y + vh {
+        st.scroll_y = bot - vh
+        if st.scroll_y < 0.0 { st.scroll_y = 0.0 }
+    }
+}
+
+pub fn table_visible_range(row_count: u64, row_h: f32, scroll_y: f64, viewport_h: f32, overscan: u64) -> TableRange {
+    if row_count == 0u64 || row_h <= 0.5 || viewport_h <= 0.5 {
+        return TableRange { start: 0u64, end: 0u64 }
+    }
+    let rh: f64 = row_h.to_f64()
+    let raw_start: u64 = if scroll_y > 0.0 { (scroll_y / rh).floor().to_u64() } else { 0u64 }
+    let start: u64 = if raw_start > overscan { raw_start - overscan } else { 0u64 }
+    let vis: u64 = (viewport_h.to_f64() / rh).ceil().to_u64() + 1u64 + overscan * 2u64
+    let end_raw: u64 = start + vis
+    let end: u64 = if end_raw > row_count { row_count } else { end_raw }
+    TableRange { start, end }
+}
+
+/// Computes exact screen Y for `row_idx` in `f64` before casting to `f32`, eliminating 0.5pt jitter at 100k+ rows.
+pub fn table_row_y(base_y: f32, row_idx: u64, row_h: f32, scroll_y: f64) -> f32 {
+    base_y + (row_idx.to_f64() * row_h.to_f64() - scroll_y).to_f32()
+}
+
+// ----------------------------------------------------------------------------
+// Flex Column Width Layout (`width(min:ideal:max:)`) & Horizontal Scrolling
+// ----------------------------------------------------------------------------
+
+/// Returns the sum of all visible column widths.
+pub fn table_total_columns_width(st: TableState) -> f32 {
+    let tot: f32 = 0.0
+    for pos in 0..st.col_order.len() {
+        let ci = st.col_order[pos]
+        if ci < st.columns.len() && st.columns[ci].visible {
+            tot = tot + st.columns[ci].width
+        }
+    }
+    tot
+}
+
+/// Returns the maximum horizontal scroll offset (`0.0` when all columns plus any `st.leading` gutter fit inside `viewport_w`).
+pub fn table_max_scroll_x(st: TableState, viewport_w: f32) -> f32 {
+    let margin: f32 = if st.inset_style { TABLE_INSET_MARGIN_X } else { 0.0 }
+    let inner_w: f32 = if viewport_w > margin * 2.0 { viewport_w - margin * 2.0 } else { viewport_w }
+    let lead: f32 = if st.leading > 0.0 { st.leading } else { 0.0 }
+    let max_x = lead + table_total_columns_width(st) - inner_w
+    if max_x > 0.0 { max_x } else { 0.0 }
+}
+
+pub fn table_clamp_scroll_x(mut st: TableState, viewport_w: f32) {
+    let max_x = table_max_scroll_x(st, viewport_w)
+    if st.scroll_x < 0.0 { st.scroll_x = 0.0 }
+    else if st.scroll_x > max_x { st.scroll_x = max_x }
+}
+
+pub fn table_scroll_x_by(mut st: TableState, dx: f32, viewport_w: f32) {
+    st.scroll_x = st.scroll_x - dx
+    table_clamp_scroll_x(mut st, viewport_w)
+}
+
+/// Applies both vertical (`dy`) and horizontal (`dx`) scroll deltas in one call.
+pub fn table_scroll_by_2d(
+    mut st: TableState,
+    dx: f32,
+    dy: f32,
+    row_count: u64,
+    row_h: f32,
+    viewport_w: f32,
+    viewport_h: f32
+) {
+    if dy.abs() > 0.0001 {
+        table_scroll_by(mut st, dy, row_count, row_h, viewport_h)
+    }
+    if dx.abs() > 0.0001 {
+        table_scroll_x_by(mut st, dx, viewport_w)
+    }
+}
+
+/// Resets any manual column resize flags so flexible columns automatically redistribute again.
+pub fn table_reset_user_resizes(mut st: TableState) {
+    for i in 0..st.columns.len() {
+        st.columns[i].user_resized = false
+    }
+}
+
+/// Lays out visible columns to fit `avail_w` using exact SwiftUI `TableColumn.width(min:ideal:max:)` rules:
+/// - Fixed columns (and user-resized columns) keep their width (`>= min_width`).
+/// - Flexible columns share the remaining spare width **equally** (water-filling against each column's
+///   `min_width` and optional `max_width > 0.0`).
+/// - When `avail_w` is narrower than the sum of fixed + flexible minimums, every flexible column holds its
+///   `min_width` so horizontal scrolling (`st.scroll_x`) engages cleanly without squashing columns.
+/// Returns the resulting total content width (`st.content_width`) and clamps `st.scroll_x`.
+pub fn table_layout_columns(mut st: TableState, avail_w: f32) -> f32 {
+    let margin: f32 = if st.inset_style { TABLE_INSET_MARGIN_X } else { 0.0 }
+    let lead: f32 = if st.leading > 0.0 { st.leading } else { 0.0 }
+    let inner_w: f32 = if avail_w > margin * 2.0 + lead { avail_w - margin * 2.0 - lead } else { 0.0 }
+
+    let n = st.columns.len()
+    let fixed_sum: f32 = 0.0
+    let locked: Vec<bool> = Vec.with_capacity(n)
+    let flex_count: u64 = 0u64
+
+    for i in 0..n {
+        let col = st.columns[i].clone()
+        if !col.visible {
+            locked.push(true)
+        } else if !col.flexible || col.user_resized {
+            let w = if col.width < col.min_width { col.min_width } else { col.width }
+            st.columns[i].width = w
+            fixed_sum = fixed_sum + w
+            locked.push(true)
+        } else {
+            locked.push(false)
+            flex_count = flex_count + 1u64
+        }
+    }
+
+    if flex_count > 0u64 {
+        let rem_budget: f32 = inner_w - fixed_sum
+        let rem_count: u64 = flex_count
+
+        // Iterative water-filling: lock any flexible column hitting its min_width or max_width,
+        // then redistribute the remaining budget strictly equally among unconstrained columns.
+        let done = false
+        while !done && rem_count > 0u64 {
+            let share: f32 = rem_budget / rem_count.to_f32()
+            let any_locked = false
+            for i in 0..n {
+                if locked[i] { continue }
+                let mn = st.columns[i].min_width
+                let mx = st.columns[i].max_width
+                if share <= mn {
+                    st.columns[i].width = mn
+                    locked[i] = true
+                    rem_budget = rem_budget - mn
+                    rem_count = rem_count - 1u64
+                    any_locked = true
+                } else if mx > 0.0 && share >= mx {
+                    st.columns[i].width = mx
+                    locked[i] = true
+                    rem_budget = rem_budget - mx
+                    rem_count = rem_count - 1u64
+                    any_locked = true
+                }
+            }
+            if !any_locked {
+                done = true
+            }
+        }
+
+        if rem_count > 0u64 {
+            let final_share: f32 = rem_budget / rem_count.to_f32()
+            for i in 0..n {
+                if !locked[i] {
+                    let mn = st.columns[i].min_width
+                    let w = if final_share < mn { mn } else { final_share }
+                    st.columns[i].width = w.round()
+                }
+            }
+        }
+    }
+
+    let total_w = lead + table_total_columns_width(st)
+    st.content_width = total_w
+    table_clamp_scroll_x(mut st, avail_w)
+    total_w
+}
+
+/// Convenience helper: runs `table_layout_columns` and returns the ordered widths vector for simple
+/// `mac_table_header_inset_scrolled` / `mac_table_row_inset_scrolled` callers.
+pub fn table_layout_widths(mut st: TableState, avail_w: f32) -> Vec<f32> {
+    let _ = table_layout_columns(mut st, avail_w)
+    let out: Vec<f32> = Vec.with_capacity(st.columns.len())
+    for i in 0..st.columns.len() {
+        out.push(st.columns[i].width)
+    }
+    out
+}
+
+/// Renders a subtle macOS overlay horizontal scrollbar along `bar_rect` when columns overflow `viewport_w`.
+/// Automatically skipped when `st.hosted_scroll` is active (AppKit's hosted `NSScrollView` draws the real scroller).
+pub fn mac_table_hscrollbar(mut ctx: RenderContext, bar_rect: Rect, st: TableState, viewport_w: f32) {
+    if st.hosted_scroll { return }
+    let max_x = table_max_scroll_x(st, viewport_w)
+    if max_x <= 0.5 || bar_rect.w <= 16.0 { return }
+    let margin: f32 = if st.inset_style { TABLE_INSET_MARGIN_X } else { 0.0 }
+    let inner_w: f32 = if viewport_w > margin * 2.0 { viewport_w - margin * 2.0 } else { viewport_w }
+    let lead: f32 = if st.leading > 0.0 { st.leading } else { 0.0 }
+    let total_w = lead + table_total_columns_width(st)
+    if total_w <= 1.0 { return }
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let track_x = bar_rect.x + margin
+    let track_w = if bar_rect.w > margin * 2.0 { bar_rect.w - margin * 2.0 } else { bar_rect.w }
+    let thumb_ratio = inner_w / total_w
+    let raw_tw = track_w * thumb_ratio
+    let thumb_w = if raw_tw < 32.0 { 32.0 } else if raw_tw > track_w { track_w } else { raw_tw }
+    let frac = if max_x > 0.0 { st.scroll_x / max_x } else { 0.0 }
+    let thumb_x = track_x + (track_w - thumb_w) * frac
+    let thumb_h: f32 = if bar_rect.h >= 6.0 { 6.0 } else { bar_rect.h }
+    let thumb_y = bar_rect.y + (bar_rect.h - thumb_h) * 0.5
+    let col = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.32) } else { Color.rgba(1.0, 1.0, 1.0, 0.34) }
+    ctx_add_rect(mut ctx, layer, Rect.new(thumb_x, thumb_y, thumb_w, thumb_h), col, thumb_h * 0.5, 0.0, Color.clear())
+}
+
+/// Hosts a native 2D AppKit `NSScrollView` for a Mac table body, driving both vertical (`sc_y` & `st.scroll_y`)
+/// and horizontal (`st.scroll_x`, enabled automatically whenever columns + `st.leading` exceed `rect.w`) scrolling with
+/// exact AppKit elastic bounce, overlay/legacy `NSScroller`s, and `f64` precision for 100,000+ rows.
+pub fn mac_table_scroll_region(
+    mut ctx: RenderContext,
+    id: str,
+    rect: Rect,
+    content_h: f64,
+    mut st: TableState,
+    mut sc_y: ScrollAxisState
+) -> f64 needs { BkHost } {
+    let margin: f32 = if st.inset_style { TABLE_INSET_MARGIN_X } else { 0.0 }
+    let lead: f32 = if st.leading > 0.0 { st.leading } else { 0.0 }
+    let total_w: f64 = (lead + table_total_columns_width(st) + margin * 2.0).to_f64()
+    let needs_h = total_w > rect.w.to_f64() + 0.5
+    let cfg = if needs_h { HostedScrollConfig.both() } else { HostedScrollConfig.vertical() }
+    cfg.content_width = if needs_h { total_w } else { rect.w.to_f64() }
+
+    let sc_x = ScrollAxisState.new()
+    sc_x.offset = st.scroll_x
+    sc_x.offset_f64 = st.scroll_x.to_f64()
+    let cy = mac_scroll_region_2d(mut ctx, id, rect, cfg.content_width, content_h, cfg, mut sc_x, mut sc_y)
+    st.hosted_scroll = sc_y.hosted
+    st.scroll_y = sc_y.offset_f64
+    if needs_h {
+        let max_x = table_max_scroll_x(st, rect.w)
+        let sx = sc_x.offset
+        st.scroll_x = if sx < 0.0 { 0.0 } else if sx > max_x { max_x } else { sx }
+    } else {
+        st.scroll_x = 0.0
+    }
+    cy
+}
+
+// ----------------------------------------------------------------------------
+// Sorted Disjoint Range Primitives (O(log R) lookup, O(1) Cmd+A & Shift-range)
+// ----------------------------------------------------------------------------
+
+priv fn ranges_contains(ranges: [TableRange], val: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let r = ranges[mid]
+        if val < r.start {
+            hi = mid
+        } else if val >= r.end {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ranges_total_len(ranges: [TableRange]) -> u64 {
+    let tot: u64 = 0u64
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        if r.end > r.start {
+            tot = tot + (r.end - r.start)
+        }
+    }
+    tot
+}
+
+priv fn ranges_insert(mut ranges: Vec<TableRange>, start: u64, end: u64) {
+    if start >= end { return }
+    let n = ranges.len()
+    let out: Vec<TableRange> = Vec.with_capacity(n + 1u64)
+    let ns = start
+    let ne = end
+    let inserted = false
+    for i in 0..n {
+        let r = ranges[i]
+        if r.end < ns {
+            out.push(r)
+        } else if r.start > ne {
+            if !inserted {
+                out.push(TableRange { start: ns, end: ne })
+                inserted = true
+            }
+            out.push(r)
+        } else {
+            if r.start < ns { ns = r.start }
+            if r.end > ne { ne = r.end }
+        }
+    }
+    if !inserted {
+        out.push(TableRange { start: ns, end: ne })
+    }
+    ranges.clear()
+    for i in 0..out.len() {
+        ranges.push(out[i])
+    }
+}
+
+priv fn ranges_remove(mut ranges: Vec<TableRange>, start: u64, end: u64) {
+    if start >= end || ranges.len() == 0u64 { return }
+    let n = ranges.len()
+    let out: Vec<TableRange> = Vec.with_capacity(n + 1u64)
+    for i in 0..n {
+        let r = ranges[i]
+        if r.end <= start || r.start >= end {
+            out.push(r)
+        } else {
+            if r.start < start {
+                out.push(TableRange { start: r.start, end: start })
+            }
+            if r.end > end {
+                out.push(TableRange { start: end, end: r.end })
+            }
+        }
+    }
+    ranges.clear()
+    for i in 0..out.len() {
+        ranges.push(out[i])
+    }
+}
+
+priv fn ranges_toggle_one(mut ranges: Vec<TableRange>, val: u64) {
+    if ranges_contains(ranges.view_of(), val) {
+        ranges_remove(mut ranges, val, val + 1u64)
+    } else {
+        ranges_insert(mut ranges, val, val + 1u64)
+    }
+}
+
+priv fn heapsort_u64(mut a: Vec<u64>) {
+    let n = a.len()
+    if n < 2u64 { return }
+    // Build max-heap
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start = start - 1u64
+        let root = start
+        while root * 2u64 + 1u64 < n {
+            let left = root * 2u64 + 1u64
+            let swap_idx = root
+            if a[swap_idx] < a[left] { swap_idx = left }
+            if left + 1u64 < n && a[swap_idx] < a[left + 1u64] { swap_idx = left + 1u64 }
+            if swap_idx == root { break }
+            let tmp = a[root]
+            a[root] = a[swap_idx]
+            a[swap_idx] = tmp
+            root = swap_idx
+        }
+    }
+    // Extract sorted
+    let end = n - 1u64
+    while end > 0u64 {
+        let tmp = a[end]
+        a[end] = a[0u64]
+        a[0u64] = tmp
+        let root: u64 = 0u64
+        while root * 2u64 + 1u64 < end {
+            let left = root * 2u64 + 1u64
+            let swap_idx = root
+            if a[swap_idx] < a[left] { swap_idx = left }
+            if left + 1u64 < end && a[swap_idx] < a[left + 1u64] { swap_idx = left + 1u64 }
+            if swap_idx == root { break }
+            let t2 = a[root]
+            a[root] = a[swap_idx]
+            a[swap_idx] = t2
+            root = swap_idx
+        }
+        end = end - 1u64
+    }
+}
+
+priv fn ranges_set_from_unsorted(mut ranges: Vec<TableRange>, mut vals: Vec<u64>) {
+    ranges.clear()
+    let n = vals.len()
+    if n == 0u64 { return }
+    heapsort_u64(mut vals)
+    let rs = vals[0u64]
+    let re = rs + 1u64
+    for i in 1..n {
+        let v = vals[i]
+        if v <= re {
+            if v + 1u64 > re { re = v + 1u64 }
+        } else {
+            ranges.push(TableRange { start: rs, end: re })
+            rs = v
+            re = v + 1u64
+        }
+    }
+    ranges.push(TableRange { start: rs, end: re })
+}
+
+// ----------------------------------------------------------------------------
+// Index-Based Multi-Selection (O(log R) check, O(1) Cmd+A & Shift-Range)
+// ----------------------------------------------------------------------------
+
+pub fn table_is_selected(st: TableState, row_idx: u64) -> bool {
+    let found = ranges_contains(st.selected_ranges.view_of(), row_idx)
+    if st.all_selected { !found } else { found }
+}
+
+pub fn table_selected_count(st: TableState, row_count: u64) -> u64 {
+    let rlen = ranges_total_len(st.selected_ranges.view_of())
+    if st.all_selected {
+        if rlen >= row_count { 0u64 } else { row_count - rlen }
+    } else {
+        if rlen > row_count { row_count } else { rlen }
+    }
+}
+
+pub fn table_clear_selection(mut st: TableState) {
+    st.all_selected = false
+    st.selected_ranges.clear()
+}
+
+pub fn table_select_all(mut st: TableState, row_count: u64) {
+    if row_count == 0u64 { return }
+    st.all_selected = true
+    st.selected_ranges.clear()
+    if st.cursor_row < 0i64 {
+        st.cursor_row = 0i64
+        st.anchor_row = 0i64
+    }
+}
+
+pub fn table_select_single(mut st: TableState, row_idx: u64) {
+    st.all_selected = false
+    st.selected_ranges.clear()
+    st.selected_ranges.push(TableRange { start: row_idx, end: row_idx + 1u64 })
+    st.cursor_row = row_idx.to_i64()
+    st.anchor_row = row_idx.to_i64()
+}
+
+pub fn table_toggle_row(mut st: TableState, row_idx: u64) {
+    ranges_toggle_one(mut st.selected_ranges, row_idx)
+    st.cursor_row = row_idx.to_i64()
+    st.anchor_row = row_idx.to_i64()
+}
+
+pub fn table_select_range(mut st: TableState, from_row: u64, to_row: u64) {
+    let lo = if from_row <= to_row { from_row } else { to_row }
+    let hi = if from_row <= to_row { to_row } else { from_row }
+    st.all_selected = false
+    st.selected_ranges.clear()
+    st.selected_ranges.push(TableRange { start: lo, end: hi + 1u64 })
+    st.cursor_row = to_row.to_i64()
+}
+
+pub fn table_handle_row_click(mut st: TableState, row_idx: u64, mods: u32, row_count: u64) {
+    if row_idx >= row_count { return }
+    if (mods & MOD_SHIFT) != 0u32 && st.anchor_row >= 0i64 {
+        let anchor = st.anchor_row.to_u64()
+        let clamped_anchor = if anchor >= row_count { row_count - 1u64 } else { anchor }
+        table_select_range(mut st, clamped_anchor, row_idx)
+    } else if (mods & MOD_CMD) != 0u32 {
+        table_toggle_row(mut st, row_idx)
+    } else {
+        table_select_single(mut st, row_idx)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stable Row-Key Selection (Survives Re-Sorting & Filtering in O(log R))
+// ----------------------------------------------------------------------------
+
+/// O(log R) selection test by stable `u64` row key (e.g., song/database ID).
+pub fn table_is_key_selected(st: TableState, row_key: u64) -> bool {
+    let found = ranges_contains(st.selected_ranges.view_of(), row_key)
+    if st.all_selected { !found } else { found }
+}
+
+pub fn table_select_single_key(mut st: TableState, row_idx: u64, row_key: u64) {
+    st.all_selected = false
+    st.selected_ranges.clear()
+    st.selected_ranges.push(TableRange { start: row_key, end: row_key + 1u64 })
+    st.cursor_row = row_idx.to_i64()
+    st.anchor_row = row_idx.to_i64()
+    st.cursor_key = row_key
+    st.has_cursor_key = true
+    st.anchor_key = row_key
+    st.has_anchor_key = true
+}
+
+pub fn table_toggle_key(mut st: TableState, row_idx: u64, row_key: u64) {
+    ranges_toggle_one(mut st.selected_ranges, row_key)
+    st.cursor_row = row_idx.to_i64()
+    st.anchor_row = row_idx.to_i64()
+    st.cursor_key = row_key
+    st.has_cursor_key = true
+    st.anchor_key = row_key
+    st.has_anchor_key = true
+}
+
+/// Selects the visual slice `[from_row..=to_row]` by stable row keys, sorting & coalescing into compact ranges.
+pub fn table_select_range_keys(mut st: TableState, from_row: u64, to_row: u64, row_keys: [u64]) {
+    let n = row_keys.len()
+    if n == 0u64 { return }
+    let lo_raw = if from_row <= to_row { from_row } else { to_row }
+    let hi_raw = if from_row <= to_row { to_row } else { from_row }
+    let lo = if lo_raw >= n { n - 1u64 } else { lo_raw }
+    let hi = if hi_raw >= n { n - 1u64 } else { hi_raw }
+    st.all_selected = false
+    if lo == 0u64 && hi + 1u64 == n {
+        st.all_selected = true
+        st.selected_ranges.clear()
+    } else {
+        let count = hi - lo + 1u64
+        let picked: Vec<u64> = Vec.with_capacity(count)
+        let i = lo
+        while i <= hi {
+            picked.push(row_keys[i])
+            i = i + 1u64
+        }
+        ranges_set_from_unsorted(mut st.selected_ranges, mut picked)
+    }
+    let cur = if to_row >= n { n - 1u64 } else { to_row }
+    st.cursor_row = cur.to_i64()
+    st.cursor_key = row_keys[cur]
+    st.has_cursor_key = true
+}
+
+/// Handles click on visual `row_idx` using stable `row_keys` (selection survives subsequent sorts!).
+pub fn table_handle_row_click_keyed(mut st: TableState, row_idx: u64, row_keys: [u64], mods: u32) {
+    let n = row_keys.len()
+    if row_idx >= n { return }
+    if (mods & MOD_SHIFT) != 0u32 && st.anchor_row >= 0i64 {
+        let anchor = st.anchor_row.to_u64()
+        let clamped_anchor = if anchor >= n { n - 1u64 } else { anchor }
+        table_select_range_keys(mut st, clamped_anchor, row_idx, row_keys)
+    } else if (mods & MOD_CMD) != 0u32 {
+        table_toggle_key(mut st, row_idx, row_keys[row_idx])
+    } else {
+        table_select_single_key(mut st, row_idx, row_keys[row_idx])
+    }
+}
+
+pub fn table_set_playing_key(mut st: TableState, row_idx: u64, row_key: u64) {
+    st.playing_row = row_idx.to_i64()
+    st.playing_key = row_key
+    st.has_playing_key = true
+}
+
+pub fn table_is_playing_key(st: TableState, row_key: u64) -> bool {
+    st.has_playing_key && st.playing_key == row_key
+}
+
+/// Re-maps `cursor_row`, `anchor_row`, and `playing_row` to their new visual indices after sorting/filtering
+/// while preserving every selected item in `selected_ranges` untouched!
+pub fn table_sync_after_sort(mut st: TableState, row_keys: [u64]) {
+    let found_cur: i64 = -1i64
+    let found_anc: i64 = -1i64
+    let found_ply: i64 = -1i64
+    let need_cur = st.has_cursor_key
+    let need_anc = st.has_anchor_key
+    let need_ply = st.has_playing_key
+    if !need_cur && !need_anc && !need_ply { return }
+    for i in 0..row_keys.len() {
+        let k = row_keys[i]
+        if need_cur && found_cur < 0i64 && k == st.cursor_key { found_cur = i.to_i64() }
+        if need_anc && found_anc < 0i64 && k == st.anchor_key { found_anc = i.to_i64() }
+        if need_ply && found_ply < 0i64 && k == st.playing_key { found_ply = i.to_i64() }
+        if (!need_cur || found_cur >= 0i64) && (!need_anc || found_anc >= 0i64) && (!need_ply || found_ply >= 0i64) {
+            break
+        }
+    }
+    if need_cur { st.cursor_row = found_cur }
+    if need_anc { st.anchor_row = found_anc }
+    if need_ply { st.playing_row = found_ply }
+}
+
+// ----------------------------------------------------------------------------
+// Keyboard Navigation (Up/Down, Shift+Up/Down, Page Up/Down, Home/End, Cmd+A)
+// ----------------------------------------------------------------------------
+
+priv fn table_move_cursor(mut st: TableState, target: u64, extend: bool, row_h: f32, viewport_h: f32) {
+    if extend && st.anchor_row >= 0i64 {
+        table_select_range(mut st, st.anchor_row.to_u64(), target)
+    } else {
+        table_select_single(mut st, target)
+    }
+    table_scroll_to_row(mut st, target, row_h, viewport_h)
+}
+
+priv fn table_move_cursor_keyed(mut st: TableState, target: u64, extend: bool, row_keys: [u64], row_h: f32, viewport_h: f32) {
+    if target >= row_keys.len() { return }
+    if extend && st.anchor_row >= 0i64 {
+        table_select_range_keys(mut st, st.anchor_row.to_u64(), target, row_keys)
+    } else {
+        table_select_single_key(mut st, target, row_keys[target])
+    }
+    table_scroll_to_row(mut st, target, row_h, viewport_h)
+}
+
+/// Handles macOS `EV_KEY_DOWN` keycodes: Up (126), Down (125), Page Up (116), Page Down (121),
+/// Home (115), End (119), and Cmd+A (keycode 0 + MOD_CMD). Returns `true` if handled.
+pub fn table_handle_key(
+    mut st: TableState,
+    key_code: u32,
+    mods: u32,
+    row_count: u64,
+    visible_rows: u64,
+    row_h: f32,
+    viewport_h: f32
+) -> bool {
+    if row_count == 0u64 { return false }
+    let shift = (mods & MOD_SHIFT) != 0u32
+    let cmd = (mods & MOD_CMD) != 0u32
+    let page: u64 = if visible_rows > 1u64 { visible_rows - 1u64 } else { 1u64 }
+    let cur: i64 = st.cursor_row
+
+    if cmd && key_code == 0u32 {
+        table_select_all(mut st, row_count)
+        return true
+    }
+    if key_code == 125u32 {
+        let next: u64 = if cur < 0i64 { 0u64 } else if cur.to_u64() + 1u64 < row_count { cur.to_u64() + 1u64 } else { row_count - 1u64 }
+        table_move_cursor(mut st, next, shift, row_h, viewport_h)
+        return true
+    }
+    if key_code == 126u32 {
+        let next: u64 = if cur <= 0i64 { 0u64 } else { cur.to_u64() - 1u64 }
+        table_move_cursor(mut st, next, shift, row_h, viewport_h)
+        return true
+    }
+    if key_code == 121u32 {
+        let base: u64 = if cur < 0i64 { 0u64 } else { cur.to_u64() }
+        let next: u64 = if base + page < row_count { base + page } else { row_count - 1u64 }
+        table_move_cursor(mut st, next, shift, row_h, viewport_h)
+        return true
+    }
+    if key_code == 116u32 {
+        let base: u64 = if cur < 0i64 { 0u64 } else { cur.to_u64() }
+        let next: u64 = if base > page { base - page } else { 0u64 }
+        table_move_cursor(mut st, next, shift, row_h, viewport_h)
+        return true
+    }
+    if key_code == 115u32 {
+        table_move_cursor(mut st, 0u64, shift, row_h, viewport_h)
+        return true
+    }
+    if key_code == 119u32 {
+        table_move_cursor(mut st, row_count - 1u64, shift, row_h, viewport_h)
+        return true
+    }
+    false
+}
+
+/// Stable-key variant of `table_handle_key` so keyboard selection survives re-sorting.
+pub fn table_handle_key_keyed(
+    mut st: TableState,
+    key_code: u32,
+    mods: u32,
+    row_keys: [u64],
+    visible_rows: u64,
+    row_h: f32,
+    viewport_h: f32
+) -> bool {
+    let row_count = row_keys.len()
+    if row_count == 0u64 { return false }
+    let shift = (mods & MOD_SHIFT) != 0u32
+    let cmd = (mods & MOD_CMD) != 0u32
+    let page: u64 = if visible_rows > 1u64 { visible_rows - 1u64 } else { 1u64 }
+    let cur: i64 = st.cursor_row
+
+    if cmd && key_code == 0u32 {
+        table_select_all(mut st, row_count)
+        return true
+    }
+    if key_code == 125u32 {
+        let next: u64 = if cur < 0i64 { 0u64 } else if cur.to_u64() + 1u64 < row_count { cur.to_u64() + 1u64 } else { row_count - 1u64 }
+        table_move_cursor_keyed(mut st, next, shift, row_keys, row_h, viewport_h)
+        return true
+    }
+    if key_code == 126u32 {
+        let next: u64 = if cur <= 0i64 { 0u64 } else { cur.to_u64() - 1u64 }
+        table_move_cursor_keyed(mut st, next, shift, row_keys, row_h, viewport_h)
+        return true
+    }
+    if key_code == 121u32 {
+        let base: u64 = if cur < 0i64 { 0u64 } else { cur.to_u64() }
+        let next: u64 = if base + page < row_count { base + page } else { row_count - 1u64 }
+        table_move_cursor_keyed(mut st, next, shift, row_keys, row_h, viewport_h)
+        return true
+    }
+    if key_code == 116u32 {
+        let base: u64 = if cur < 0i64 { 0u64 } else { cur.to_u64() }
+        let next: u64 = if base > page { base - page } else { 0u64 }
+        table_move_cursor_keyed(mut st, next, shift, row_keys, row_h, viewport_h)
+        return true
+    }
+    if key_code == 115u32 {
+        table_move_cursor_keyed(mut st, 0u64, shift, row_keys, row_h, viewport_h)
+        return true
+    }
+    if key_code == 119u32 {
+        table_move_cursor_keyed(mut st, row_count - 1u64, shift, row_keys, row_h, viewport_h)
+        return true
+    }
+    false
+}
+
+/// Handles `EV_IME_COMMAND` for tables (e.g., Cmd+A via standard Edit menu `selectAll:`).
+pub fn table_handle_ime_cmd(
+    mut st: TableState,
+    cmd: u32,
+    row_count: u64,
+    row_h: f32,
+    viewport_h: f32
+) -> bool {
+    if row_count == 0u64 { return false }
+    if cmd == IME_CMD_SELECT_ALL {
+        table_select_all(mut st, row_count)
+        return true
+    }
+    if cmd == IME_CMD_DOC_START {
+        table_move_cursor(mut st, 0u64, false, row_h, viewport_h)
+        return true
+    }
+    if cmd == IME_CMD_DOC_END {
+        table_move_cursor(mut st, row_count - 1u64, false, row_h, viewport_h)
+        return true
+    }
+    false
+}
+
+/// Appends typed text to the incremental type-to-select prefix buffer (resets after 700ms idle)
+/// and returns the lowercased prefix to match against row primary labels.
+pub fn table_type_append(mut st: TableState, ch: str, now_s: f64) -> str {
+    if ch.len() == 0u64 { return "" }
+    if now_s - st.type_last_s > 0.7 {
+        st.type_buf = ""
+    }
+    st.type_last_s = now_s
+    st.type_buf = "${st.type_buf}${ch.lower()}"
+    st.type_buf.clone()
+}
+
+/// Convenience helper: finds the first row whose label starts with `prefix` (case-insensitive),
+/// selects it, scrolls it into view, and returns its index (or `-1` if none matched).
+pub fn table_type_select_match(
+    mut st: TableState,
+    ch: str,
+    now_s: f64,
+    row_labels: [str],
+    row_h: f32,
+    viewport_h: f32
+) -> i64 {
+    let pfx = table_type_append(mut st, ch, now_s)
+    if pfx.len() == 0u64 { return -1i64 }
+    for i in 0..row_labels.len() {
+        if row_labels[i].lower().starts_with(pfx.clone()) {
+            table_select_single(mut st, i)
+            table_scroll_to_row(mut st, i, row_h, viewport_h)
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+// ----------------------------------------------------------------------------
+// Column Resize, Drag-Reorder, Sort Activation (Mouse + Accessibility) & Menu
+// ----------------------------------------------------------------------------
+
+pub fn table_resize_column(mut st: TableState, col_idx: u64, new_w: f32) {
+    if col_idx >= st.columns.len() { return }
+    let mw = st.columns[col_idx].min_width
+    let mx = st.columns[col_idx].max_width
+    let clamped = if new_w < mw { mw } else if mx > 0.0 && new_w > mx { mx } else if new_w > 1200.0 { 1200.0 } else { new_w }
+    st.columns[col_idx].width = clamped
+    st.columns[col_idx].user_resized = true
+}
+
+pub fn table_reorder_column(mut st: TableState, from_pos: u64, to_pos: u64) {
+    let n = st.col_order.len()
+    if from_pos >= n || to_pos >= n || from_pos == to_pos { return }
+    let moved = st.col_order[from_pos]
+    if from_pos < to_pos {
+        let i = from_pos
+        while i < to_pos {
+            st.col_order[i] = st.col_order[i + 1u64]
+            i = i + 1u64
+        }
+    } else {
+        let i = from_pos
+        while i > to_pos {
+            st.col_order[i] = st.col_order[i - 1u64]
+            i = i - 1u64
+        }
+    }
+    st.col_order[to_pos] = moved
+}
+
+pub fn table_toggle_column_visible(mut st: TableState, col_idx: u64) {
+    if col_idx >= st.columns.len() { return }
+    if st.columns[col_idx].visible {
+        let vis_count: u64 = 0u64
+        for i in 0..st.columns.len() {
+            if st.columns[i].visible { vis_count = vis_count + 1u64 }
+        }
+        if vis_count <= 1u64 { return }
+        st.columns[col_idx].visible = false
+    } else {
+        st.columns[col_idx].visible = true
+    }
+}
+
+/// Shows a native right-click context menu listing every column with visibility checkmarks.
+/// Menu item IDs are `menu_id_base + col_idx`.
+pub fn table_show_column_menu(st: TableState, handle: u64, pt: Point, menu_id_base: u32) needs { BkHost } {
+    let cm = ContextMenuBuilder.new()
+    for i in 0..st.columns.len() {
+        let col = st.columns[i].clone()
+        ctx_menu_checked(mut cm, menu_id_base + i.to_u32(), col.title, col.visible)
+    }
+    ctx_menu_show(cm, handle, pt)
+}
+
+/// Handles a menu action ID from `table_show_column_menu`. Returns `true` if handled.
+pub fn table_handle_column_menu_action(mut st: TableState, menu_id: u32, menu_id_base: u32) -> bool {
+    if menu_id < menu_id_base { return false }
+    let idx = (menu_id - menu_id_base).to_u64()
+    if idx >= st.columns.len() { return false }
+    table_toggle_column_visible(mut st, idx)
+    true
+}
+
+priv fn table_parse_u64_suffix(id: str, prefix: str) -> i64 {
+    if !id.starts_with(prefix.clone()) { return -1i64 }
+    let tail = id[prefix.len()..id.len()]
+    let v = try { std.num.parse_u64(tail)? } catch { std.Malformed { .. } => 999999u64, std.Overflow { .. } => 999999u64 }
+    if v >= 999999u64 { -1i64 } else { v.to_i64() }
+}
+
+priv fn table_toggle_sort_col(mut st: TableState, col_idx: i64) -> i64 {
+    if st.sort_col == col_idx {
+        st.sort_asc = !st.sort_asc
+    } else {
+        st.sort_col = col_idx
+        st.sort_asc = true
+    }
+    col_idx
+}
+
+/// Call on `EV_MOUSE_DOWN` with the hit region ID. Returns `true` if the table header captured the press.
+pub fn table_header_mouse_down(mut st: TableState, id_prefix: str, pt: Point, hit_id: str) -> bool {
+    st.handled_mouse_click = false
+    let rsz_col = table_parse_u64_suffix(hit_id.clone(), "${id_prefix}_rsz_")
+    if rsz_col >= 0i64 && rsz_col.to_u64() < st.columns.len() {
+        st.resizing_col = rsz_col
+        st.resize_start_x = pt.x
+        st.resize_start_w = st.columns[rsz_col.to_u64()].width
+        return true
+    }
+    let col_idx = table_parse_u64_suffix(hit_id, "${id_prefix}_col_")
+    if col_idx >= 0i64 && col_idx.to_u64() < st.columns.len() {
+        for pos in 0..st.col_order.len() {
+            if st.col_order[pos] == col_idx.to_u64() {
+                st.reordering_pos = pos.to_i64()
+                st.reorder_start_x = pt.x
+                st.reorder_drag_x = pt.x
+                st.reorder_dragging = false
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Call on `EV_MOUSE_DRAGGED`. Updates column resize or drag-reorder live and returns `true` if active.
+pub fn table_header_mouse_drag(mut st: TableState, pt: Point) -> bool {
+    if st.resizing_col >= 0i64 {
+        let dx = pt.x - st.resize_start_x
+        table_resize_column(mut st, st.resizing_col.to_u64(), st.resize_start_w + dx)
+        return true
+    }
+    if st.reordering_pos >= 0i64 {
+        st.reorder_drag_x = pt.x
+        if (pt.x - st.reorder_start_x).abs() > 6.0 {
+            st.reorder_dragging = true
+        }
+        if st.reorder_dragging {
+            let cx = st.last_header_rect.x + (if st.inset_style { TABLE_INSET_MARGIN_X } else { 0.0 }) - st.scroll_x
+            for pos in 0..st.col_order.len() {
+                let ci = st.col_order[pos]
+                if ci >= st.columns.len() || !st.columns[ci].visible { continue }
+                let cw = st.columns[ci].width
+                if pt.x >= cx && pt.x < cx + cw {
+                    if pos.to_i64() != st.reordering_pos {
+                        table_reorder_column(mut st, st.reordering_pos.to_u64(), pos)
+                        st.reordering_pos = pos.to_i64()
+                    }
+                    break
+                }
+                cx = cx + cw
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Call on `EV_MOUSE_UP`. Finishes resize/reorder. If the user clicked a header without dragging,
+/// updates `sort_col`/`sort_asc` and returns the clicked column index; otherwise returns `-1`.
+pub fn table_header_mouse_up(mut st: TableState) -> i64 {
+    if st.resizing_col >= 0i64 {
+        st.resizing_col = -1i64
+        st.handled_mouse_click = false
+        return -1i64
+    }
+    if st.reordering_pos >= 0i64 {
+        let pos = st.reordering_pos.to_u64()
+        let was_drag = st.reorder_dragging
+        st.reordering_pos = -1i64
+        st.reorder_dragging = false
+        if !was_drag && pos < st.col_order.len() {
+            st.handled_mouse_click = true
+            return table_toggle_sort_col(mut st, st.col_order[pos].to_i64())
+        }
+        st.handled_mouse_click = false
+    }
+    -1i64
+}
+
+/// Call on `ACTION_CLICK` (covers VoiceOver `EV_AX_PRESS`, keyboard Space/Return, and simple click routing).
+/// Automatically deduplicates against `table_header_mouse_up` so mouse clicks never double-toggle.
+/// Returns the sorted column index if activated, or `-1`.
+pub fn table_header_click(mut st: TableState, id_prefix: str, hit_id: str) -> i64 {
+    let col_idx = table_parse_u64_suffix(hit_id, "${id_prefix}_col_")
+    if col_idx < 0i64 || col_idx.to_u64() >= st.columns.len() {
+        return -1i64
+    }
+    if st.handled_mouse_click {
+        st.handled_mouse_click = false
+        return -1i64
+    }
+    table_toggle_sort_col(mut st, col_idx)
+}
+
+/// Direct `EV_AX_PRESS` helper for custom event loops that don't route through `app_route_event`.
+/// Returns the sorted column index if an accessibility press targeted a column header, or `-1`.
+pub fn table_header_handle_ax_press(mut st: TableState, ctx: RenderContext, id_prefix: str, ev: Event) -> i64 {
+    if ev.kind != EV_AX_PRESS { return -1i64 }
+    if ctx_find_hit_by_ax_id(ctx, ev.a) is .Some(hr) {
+        let col_idx = table_parse_u64_suffix(hr.id, "${id_prefix}_col_")
+        if col_idx >= 0i64 && col_idx.to_u64() < st.columns.len() {
+            st.handled_mouse_click = false
+            return table_toggle_sort_col(mut st, col_idx)
+        }
+    }
+    -1i64
+}
+
+/// Unified table header event handler covering `EV_MOUSE_DOWN`, `EV_MOUSE_DRAGGED`, `EV_MOUSE_UP`,
+/// and `EV_AX_PRESS` (VoiceOver/accessibility activation). Returns the sorted column index (`>= 0`)
+/// when a header click or accessibility press triggers a sort, or `-1` otherwise.
+pub fn table_header_handle_event(mut st: TableState, ctx: RenderContext, id_prefix: str, ev: Event) -> i64 {
+    if ev.kind == EV_AX_PRESS {
+        return table_header_handle_ax_press(mut st, ctx, id_prefix, ev)
+    }
+    if ev.kind == EV_MOUSE_DOWN {
+        let pt = Point.new(ev.x, ev.y)
+        if ctx_hit_test(ctx, pt) is .Some(hr) {
+            let _ = table_header_mouse_down(mut st, id_prefix, pt, hr.id)
+        }
+        return -1i64
+    }
+    if ev.kind == EV_MOUSE_DRAGGED {
+        let _ = table_header_mouse_drag(mut st, Point.new(ev.x, ev.y))
+        return -1i64
+    }
+    if ev.kind == EV_MOUSE_UP {
+        return table_header_mouse_up(mut st)
+    }
+    -1i64
+}
+
+// ----------------------------------------------------------------------------
+// Rich AppKit-Accurate Table Header & Row Rendering
+// (11pt Header, 13pt Regular Rows, Full-Width Selection, Alternating Stripes)
+// ----------------------------------------------------------------------------
+
+pub fn mac_table_header_rich(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    mut st: TableState
+) needs { BkHost } {
+    st.last_header_rect = r
+    st.content_width = table_total_columns_width(st)
+    table_clamp_scroll_x(mut st, r.w)
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    if !ctx.over_clear {
+        ctx_add_rect(mut ctx, layer, r, ctx.palette.canvas_bg, 0.0, 0.0, Color.clear())
+    }
+    ctx_add_rect(mut ctx, layer, Rect.new(r.x, r.y + r.h - 1.0, r.w, 1.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
+
+    let margin: f32 = if st.inset_style { TABLE_INSET_MARGIN_X } else { 0.0 }
+    let content_r = Rect.new(r.x + margin, r.y, if r.w > margin * 2.0 { r.w - margin * 2.0 } else { r.w }, r.h)
+    ctx_push_clip(mut ctx, content_r)
+    ctx_push_decorative(mut ctx)
+    let cx = content_r.x - st.scroll_x
+    for pos in 0..st.col_order.len() {
+        let ci = st.col_order[pos]
+        if ci >= st.columns.len() { continue }
+        let col = st.columns[ci].clone()
+        if !col.visible { continue }
+        let cw = col.width
+        let cr = Rect.new(cx, r.y, cw, r.h)
+        let cid = "${id_prefix}_col_${ci}"
+        let is_drag = st.reorder_dragging && st.reordering_pos == pos.to_i64()
+        let hov = ctx.hovered_id == cid
+        if is_drag {
+            ctx_add_rect(mut ctx, layer, cr, color_with_alpha(ctx.palette.accent, 0.16), 4.0, 1.0, color_with_alpha(ctx.palette.accent, 0.55))
+        } else if hov {
+            ctx_add_rect(mut ctx, layer, cr, ctx.palette.surface_elevated, 0.0, 0.0, Color.clear())
+        }
+
+        let is_sort = st.sort_col == ci.to_i64()
+        // AppKit NSTableHeaderCell draws all column titles in normal text_primary and the sort arrow in grey text_secondary
+        let tc = ctx.palette.text_primary
+        let hw: u32 = if is_sort { 600u32 } else { 500u32 }
+        let show_chev = is_sort && cw >= 24.0
+        let sort_pad: f32 = if show_chev { 16.0 } else { 0.0 }
+        let pad_l: f32 = if cw >= 26.0 { 10.0 } else { 4.0 }
+        let pad_r: f32 = if cw >= 26.0 { 8.0 } else { 4.0 }
+        let avail_w: f32 = if cw > pad_l + pad_r + sort_pad { cw - pad_l - pad_r - sort_pad } else { 0.0 }
+        let ty = r.y + (r.h - 13.0) * 0.5
+
+        ctx_push_clip(mut ctx, cr)
+        if avail_w > 2.0 {
+            if col.align == TABLE_ALIGN_RIGHT {
+                let m = ctx_measure_text(mut ctx, col.title.clone(), 11.0, hw, false)
+                let tw = if m.w > avail_w { avail_w } else { m.w }
+                let tx = cx + cw - pad_r - sort_pad - tw
+                let _ = ctx_add_text_truncated(mut ctx, layer, col.title.clone(), tx, ty, avail_w, 11.0, hw, false, tc, VIBRANCY_NONE)
+            } else if col.align == TABLE_ALIGN_CENTER {
+                let m = ctx_measure_text(mut ctx, col.title.clone(), 11.0, hw, false)
+                let tw = if m.w > avail_w { avail_w } else { m.w }
+                let tx = cx + (cw - sort_pad - tw) * 0.5
+                let _ = ctx_add_text_truncated(mut ctx, layer, col.title.clone(), tx, ty, avail_w, 11.0, hw, false, tc, VIBRANCY_NONE)
+            } else {
+                let _ = ctx_add_text_truncated(mut ctx, layer, col.title.clone(), cx + pad_l, ty, avail_w, 11.0, hw, false, tc, VIBRANCY_NONE)
+            }
+        }
+        if show_chev {
+            let sym = if st.sort_asc { "chevron.up" } else { "chevron.down" }
+            ctx_add_symbol(mut ctx, layer, sym, cx + cw - 12.0, r.y + r.h * 0.5, 8.5, 700u32, ctx.palette.text_secondary, VIBRANCY_NONE)
+        }
+        ctx_pop_clip(mut ctx)
+
+        // Column header button hit region (clipped to visible header viewport, pressable via mouse AND VoiceOver AXPress)
+        let vis_cr = rect_intersect(cr, content_r)
+        if vis_cr.w > 1.0 && vis_cr.h > 1.0 {
+            let hr = HitRegion.new(cid, vis_cr, 24, AX_ROLE_BUTTON, col.title)
+            if is_sort {
+                hr.value_str = if st.sort_asc { "ascending" } else { "descending" }
+            }
+            hr.cursor = if is_drag { CURSOR_CLOSED_HAND } else { CURSOR_POINTER }
+            ctx_add_hit(mut ctx, hr)
+        }
+
+        // Divider + 8pt resize grip at right edge of column
+        let div_x = cx + cw - 0.5
+        let rsz_id = "${id_prefix}_rsz_${ci}"
+        let rsz_hov = ctx.hovered_id == rsz_id || st.resizing_col == ci.to_i64()
+        let div_col = if rsz_hov { ctx.palette.accent } else { ctx.palette.divider }
+        ctx_add_rect(mut ctx, layer, Rect.new(div_x, r.y + 4.0, if rsz_hov { 2.0 } else { 1.0 }, r.h - 8.0), div_col, 0.0, 0.0, Color.clear())
+        let rsz_vis = rect_intersect(Rect.new(cx + cw - 4.0, r.y, 8.0, r.h), content_r)
+        if rsz_vis.w > 1.0 && rsz_vis.h > 1.0 {
+            let rhr = HitRegion.new(rsz_id, rsz_vis, 28, AX_ROLE_GROUP, "Resize Column")
+            rhr.cursor = CURSOR_RESIZE_EW
+            ctx_add_hit(mut ctx, rhr)
+        }
+
+        cx = cx + cw
+    }
+    ctx_pop_decorative(mut ctx)
+    ctx_pop_clip(mut ctx)
+}
+
+pub fn mac_table_row_rich(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    cells: [TableCell],
+    st: TableState,
+    row_index: u64,
+    selected: bool,
+    playing: bool
+) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let margin: f32 = if st.inset_style { TABLE_INSET_MARGIN_X } else { 0.0 }
+    let bg_r = if st.inset_style {
+        Rect.new(r.x + margin, r.y, if r.w > margin * 2.0 { r.w - margin * 2.0 } else { r.w }, r.h)
+    } else {
+        r
+    }
+    let rad: f32 = if st.inset_style { TABLE_INSET_RADIUS } else { 0.0 }
+    if selected {
+        // Authentic AppKit table selection using live selectedContentBackgroundColor (unfocused grey when inactive)
+        ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.selection_row_bg, rad, 0.0, Color.clear())
+    } else if row_index % 2u64 == 1u64 {
+        // Authentic AppKit alternating row stripe from live alternatingContentBackgroundColors
+        ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.alternating_row_bg, rad, 0.0, Color.clear())
+    }
+
+    // White text only on active blue selection or dark-mode grey; unfocused Light-mode grey uses dark primary ink!
+    let use_white_sel = selected && (ctx.prefs.is_active != 0u32 || !ctx.is_light_mode)
+    let prim_c = if use_white_sel { Color.white(0.98) } else { ctx.palette.text_primary }
+    let sec_c = if use_white_sel { Color.white(0.84) } else { ctx.palette.text_secondary }
+    let sx = if st.scroll_x > 0.0 { st.scroll_x } else { 0.0 }
+    let cx = bg_r.x - sx
+    let my = r.y + r.h * 0.5
+    let ty = r.y + (r.h - 16.0) * 0.5
+    let joined = ""
+
+    ctx_push_clip(mut ctx, bg_r)
+    ctx_push_decorative(mut ctx)
+    for pos in 0..st.col_order.len() {
+        let ci = st.col_order[pos]
+        if ci >= st.columns.len() { continue }
+        let col = st.columns[ci].clone()
+        if !col.visible { continue }
+        let cw = col.width
+        if ci < cells.len() {
+            let cell = cells[ci].clone()
+            let weight: u32 = if playing || cell.bold { 600u32 } else { 400u32 }
+            let tc = if selected {
+                if cell.secondary { sec_c } else { prim_c }
+            } else if cell.has_tint {
+                cell.tint
+            } else if cell.secondary {
+                sec_c
+            } else {
+                prim_c
+            }
+            let has_sym = cell.symbol.len() > 0u64
+            let sym_pad: f32 = if has_sym { 17.0 } else { 0.0 }
+            let pad_l: f32 = if cw >= 26.0 { 10.0 } else { 4.0 }
+            let pad_r: f32 = if cw >= 26.0 { 8.0 } else { 4.0 }
+            let avail_w: f32 = if cw > pad_l + pad_r + sym_pad { cw - pad_l - pad_r - sym_pad } else { 0.0 }
+
+            if cx + cw > bg_r.x && cx < bg_r.x + bg_r.w {
+                ctx_push_clip(mut ctx, Rect.new(cx, r.y, cw, r.h))
+                if col.align == TABLE_ALIGN_RIGHT {
+                    let m = ctx_measure_text(mut ctx, cell.text.clone(), 13.0, weight, cell.mono)
+                    let tw = if m.w > avail_w { avail_w } else { m.w }
+                    let tx = cx + cw - pad_r - tw
+                    if has_sym {
+                        let sym_c = if use_white_sel { Color.white(0.96) } else if cell.has_tint { cell.tint } else { ctx.palette.accent }
+                        ctx_add_symbol(mut ctx, layer, cell.symbol.clone(), tx - 10.0, my, 12.0, 600u32, sym_c, VIBRANCY_NONE)
+                    }
+                    if avail_w > 2.0 {
+                        let _ = ctx_add_text_truncated(mut ctx, layer, cell.text.clone(), tx, ty, avail_w, 13.0, weight, cell.mono, tc, VIBRANCY_NONE)
+                    }
+                } else if col.align == TABLE_ALIGN_CENTER {
+                    let m = ctx_measure_text(mut ctx, cell.text.clone(), 13.0, weight, cell.mono)
+                    let tw = if m.w > avail_w { avail_w } else { m.w }
+                    let tot = sym_pad + tw
+                    let rx = cx + (cw - tot) * 0.5
+                    if has_sym {
+                        let sym_c = if use_white_sel { Color.white(0.96) } else if cell.has_tint { cell.tint } else { ctx.palette.accent }
+                        ctx_add_symbol(mut ctx, layer, cell.symbol.clone(), rx + 6.0, my, 12.0, 600u32, sym_c, VIBRANCY_NONE)
+                    }
+                    if avail_w > 2.0 {
+                        let _ = ctx_add_text_truncated(mut ctx, layer, cell.text.clone(), rx + sym_pad, ty, avail_w, 13.0, weight, cell.mono, tc, VIBRANCY_NONE)
+                    }
+                } else {
+                    let rx = cx + pad_l
+                    if has_sym {
+                        let sym_c = if use_white_sel { Color.white(0.96) } else if cell.has_tint { cell.tint } else { ctx.palette.accent }
+                        ctx_add_symbol(mut ctx, layer, cell.symbol.clone(), rx + 6.0, my, 12.0, 600u32, sym_c, VIBRANCY_NONE)
+                    }
+                    if avail_w > 2.0 {
+                        let _ = ctx_add_text_truncated(mut ctx, layer, cell.text.clone(), rx + sym_pad, ty, avail_w, 13.0, weight, cell.mono, tc, VIBRANCY_NONE)
+                    }
+                }
+                ctx_pop_clip(mut ctx)
+            }
+
+            if cell.text.len() > 0u64 {
+                joined = if joined.len() == 0u64 { cell.text } else { "${joined}, ${cell.text}" }
+            }
+        }
+        cx = cx + cw
+    }
+    ctx_pop_decorative(mut ctx)
+    ctx_pop_clip(mut ctx)
+
+    let hr = HitRegion.new(id.clone(), bg_r, 18, AX_ROLE_ROW, if joined.len() > 0u64 { joined } else { id })
+    hr.selected = selected
+    hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+}
+
+/// Carries alternating alternating-row zebra stripes below the last populated row to fill the remaining
+/// table viewport, matching SwiftUI `Table` and AppKit `NSTableView` (both inset and full-width styles).
+pub fn mac_table_trailing_stripes(
+    mut ctx: RenderContext,
+    body_rect: Rect,
+    row_count: u64,
+    row_h: f32,
+    scroll_y: f64,
+    inset_style: bool
+) {
+    if row_h <= 1.0 || body_rect.h <= 1.0 || body_rect.w <= 1.0 { return }
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let margin: f32 = if inset_style { TABLE_INSET_MARGIN_X } else { 0.0 }
+    let rad: f32 = if inset_style { TABLE_INSET_RADIUS } else { 0.0 }
+    let stripe_x = body_rect.x + margin
+    let stripe_w = if body_rect.w > margin * 2.0 { body_rect.w - margin * 2.0 } else { body_rect.w }
+    let zebra = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.048) } else { Color.rgba(1.0, 1.0, 1.0, 0.048) }
+
+    let y = table_row_y(body_rect.y, row_count, row_h, scroll_y)
+    let bot = body_rect.y + body_rect.h
+    if y >= bot { return }
+
+    ctx_push_clip(mut ctx, body_rect)
+    let idx = row_count
+    while y < bot {
+        if y + row_h > body_rect.y && idx % 2u64 == 1u64 {
+            ctx_add_rect(mut ctx, layer, Rect.new(stripe_x, y, stripe_w, row_h), zebra, rad, 0.0, Color.clear())
+        }
+        idx = idx + 1u64
+        y = y + row_h
+    }
+    ctx_pop_clip(mut ctx)
+}
+
+// ----------------------------------------------------------------------------
+// Locale-Aware Natural Text Sorting (`localizedStandardCompare` order, 100k-ready)
+// ----------------------------------------------------------------------------
+
+/// Compares two UTF-8 strings using Apple `localizedStandardCompare:` order
+/// (`"Track 2"` before `"Track 10"`, `"é"` beside `"e"`). Returns `-1`, `0`, or `1`.
+pub fn locale_compare(a: str, b: str) -> i32 needs { BkHost } {
+    let ba: Vec<u8> = Vec.with_capacity(a.len())
+    ba.push_str(a)
+    let bb: Vec<u8> = Vec.with_capacity(b.len())
+    bb.push_str(b)
+    BkHost.locale_compare(ba.view_of(), bb.view_of())
+}
+
+/// Precomputed native collation key cache for instant re-sorting & filtered-subset sorting
+/// of 100,000+ table rows in `localizedStandardCompare` order (~10-20 ms per sort).
+pub struct LocaleSortCache {
+    pub handle: u64
+    pub count: u64
+}
+
+pub fn LocaleSortCache.empty() -> LocaleSortCache {
+    LocaleSortCache { handle: 0u64, count: 0u64 }
+}
+
+/// Builds a native `LocaleSortCache` from a column's strings. Call `locale_sort_cache_destroy` when replacing/freeing.
+pub fn LocaleSortCache.build(items: [str]) -> LocaleSortCache needs { BkHost } {
+    let n = items.len()
+    if n == 0u64 {
+        return LocaleSortCache.empty()
+    }
+    let total_bytes: u64 = 0u64
+    for i in 0..n {
+        total_bytes = total_bytes + items[i].len()
+    }
+    let arena: Vec<u8> = Vec.with_capacity(total_bytes)
+    let offs: Vec<u32> = Vec.with_capacity(n)
+    let lens: Vec<u32> = Vec.with_capacity(n)
+    let cur: u32 = 0u32
+    for i in 0..n {
+        let s = items[i]
+        let sl = s.len().to_u32()
+        offs.push(cur)
+        lens.push(sl)
+        arena.push_str(s)
+        cur = cur + sl
+    }
+    let h = BkHost.locale_sort_cache_create(arena.view_of(), offs.view_of(), lens.view_of())
+    LocaleSortCache { handle: h, count: n }
+}
+
+/// Frees the native sort-key cache.
+pub fn locale_sort_cache_destroy(mut cache: LocaleSortCache) needs { BkHost } {
+    if cache.handle != 0u64 {
+        BkHost.locale_sort_cache_destroy(cache.handle)
+        cache.handle = 0u64
+        cache.count = 0u64
+    }
+}
+
+/// Fills `out` (resized to `cache.count`) with row indices sorted in `localizedStandardCompare` order.
+pub fn locale_sort_cache_sort_u32(cache: LocaleSortCache, ascending: bool, mut out: Vec<u32>) needs { BkHost } {
+    out.clear()
+    if cache.handle == 0u64 || cache.count == 0u64 { return }
+    for _ in 0..cache.count {
+        out.push(0u32)
+    }
+    BkHost.locale_sort_cache_sort(cache.handle, if ascending { 1u32 } else { 0u32 }, mut out)
+}
+
+/// Returns a `Vec<u64>` permutation of `0..cache.count` sorted in `localizedStandardCompare` order.
+pub fn locale_sort_cache_sort(cache: LocaleSortCache, ascending: bool) -> Vec<u64> needs { BkHost } {
+    let tmp: Vec<u32> = Vec.with_capacity(cache.count)
+    locale_sort_cache_sort_u32(cache, ascending, mut tmp)
+    let out: Vec<u64> = Vec.with_capacity(tmp.len())
+    for i in 0..tmp.len() {
+        out.push(tmp[i].to_u64())
+    }
+    out
+}
+
+/// Sorts an arbitrary filtered subset of row indices in-place using the precomputed `LocaleSortCache`.
+pub fn locale_sort_cache_sort_subset(cache: LocaleSortCache, ascending: bool, mut indices: Vec<u32>) needs { BkHost } {
+    if cache.handle == 0u64 || indices.len() <= 1u64 { return }
+    BkHost.locale_sort_cache_sort_subset(cache.handle, if ascending { 1u32 } else { 0u32 }, mut indices)
+}
+
+/// One-shot locale-aware natural sort returning row indices `0..items.len()` in `localizedStandardCompare` order.
+pub fn table_sort_strings_locale(items: [str], ascending: bool) -> Vec<u64> needs { BkHost } {
+    let n = items.len()
+    if n == 0u64 { return Vec.new() }
+    let cache = LocaleSortCache.build(items)
+    let out = locale_sort_cache_sort(cache, ascending)
+    locale_sort_cache_destroy(mut cache)
+    out
+}

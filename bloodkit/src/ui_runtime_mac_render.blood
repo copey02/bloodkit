@@ -1,0 +1,2404 @@
+namespace bloodkit
+
+// ----------------------------------------------------------------------------
+// 5. Native macOS Renderer (AppKit + Metal)
+// ----------------------------------------------------------------------------
+
+priv fn ui_mac_append_menu_items(menu_idx: u32, items: [UiMenuBarItemPlan]) needs { BkHost } {
+    for i in 0..items.len() {
+        let it = items[i].clone()
+        if it.is_separator {
+            menu_bar_add_separator(menu_idx)
+        } else {
+            let flags: u32 = (if !it.enabled { 1u32 } else { 0u32 }) | (if it.checked { 2u32 } else { 0u32 })
+            menu_bar_add_item_ex(menu_idx, it.menu_id, it.title, it.key, it.mods, it.symbol, flags)
+        }
+    }
+}
+
+priv fn ui_mac_find_menu_idx(menus: [UiMenuBarPlan], title: str) -> i64 {
+    for i in 0..menus.len() {
+        if menus[i].title == title { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn ui_mac_key_claimed(plan: UiPlan, key_lo: str, key_hi: str, mods: u32) -> bool {
+    let mask = MOD_CMD | MOD_SHIFT | MOD_ALT | MOD_CTRL
+    let want = mods & mask
+    for i in 0..plan.shortcuts.len() {
+        if (plan.shortcuts[i].key == key_lo || plan.shortcuts[i].key == key_hi) &&
+           (plan.shortcuts[i].mods & mask) == want {
+            return true
+        }
+    }
+    for mi in 0..plan.menus.len() {
+        for ii in 0..plan.menus[mi].items.len() {
+            let it = plan.menus[mi].items[ii].clone()
+            if !it.is_separator &&
+               (it.key == key_lo || it.key == key_hi) &&
+               (it.mods & mask) == want {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn ui_mac_install_menus(mut rt: UiWindowRuntime, win_handle: u64, plan: UiPlan) needs { BkHost } {
+    // About/Hide/Quit/Help always use the app's own name from the build script / bundle, never the window title (`app.title(...)`).
+    let app_name = rt.app_name.clone()
+    let sig: u32 = fnv1a_u32(app_name) ^ (if plan.settings.enabled { 1u32 } else { 0u32 })
+    for i in 0..plan.shortcuts.len() {
+        sig = (sig ^ fnv1a_u32(plan.shortcuts[i].id)) * 16777619u32
+    }
+    for mi in 0..plan.menus.len() {
+        sig = (sig ^ fnv1a_u32(plan.menus[mi].title)) * 16777619u32
+        for ii in 0..plan.menus[mi].items.len() {
+            let it = plan.menus[mi].items[ii].clone()
+            let f: u32 = (if it.enabled { 1u32 } else { 0u32 }) |
+                         (if it.checked { 2u32 } else { 0u32 }) |
+                         (if it.is_separator { 4u32 } else { 0u32 })
+            sig = (sig ^ fnv1a_u32(it.title) ^ fnv1a_u32(it.key) ^ it.mods ^ (f << 24u32)) * 16777619u32
+        }
+    }
+    if rt.menu_installed && rt.menu_sig == sig { return }
+    rt.menu_installed = true
+    rt.menu_sig = sig
+    rt.plain_keys = ui_keys_plain(plan)
+
+    let app_claims_cmd_n = ui_mac_key_claimed(plan, "n", "N", MOD_CMD)
+    let app_claims_opt_cmd_n = ui_mac_key_claimed(plan, "n", "N", MOD_CMD | MOD_ALT)
+
+    menu_bar_begin()
+    // 1. Complete native macOS App menu (About, Settings…, Services, Hide, Hide Others, Show All, Quit)
+    let _ = menu_bar_add_standard_app_menu(app_name, plan.settings.enabled, UI_MENU_SETTINGS, UI_MENU_QUIT)
+
+    // 2. File menu (app's File items first, then New Window yielding Cmd+N when app claims it, then Close Window)
+    let file_m = menu_bar_add_menu("File")
+    let file_i = ui_mac_find_menu_idx(plan.menus.view_of(), "File")
+    if file_i >= 0i64 && plan.menus[file_i.to_u64()].items.len() > 0u64 {
+        ui_mac_append_menu_items(file_m, plan.menus[file_i.to_u64()].items.view_of())
+        menu_bar_add_separator(file_m)
+    }
+    if !app_claims_cmd_n {
+        menu_bar_add_item(file_m, UI_MENU_NEW_WINDOW, "New Window", "n", MOD_CMD)
+    } else if !app_claims_opt_cmd_n {
+        menu_bar_add_item(file_m, UI_MENU_NEW_WINDOW, "New Window", "n", MOD_CMD | MOD_ALT)
+    } else {
+        menu_bar_add_item(file_m, UI_MENU_NEW_WINDOW, "New Window", "", 0u32)
+    }
+    menu_bar_add_item(file_m, UI_MENU_CLOSE_WIN, "Close Window", "w", MOD_CMD)
+
+    // 3. Edit menu (standard Undo/Redo/Cut/Copy/Paste/Select All + any app Edit items)
+    let edit_m = menu_bar_add_standard_edit_menu()
+    let edit_i = ui_mac_find_menu_idx(plan.menus.view_of(), "Edit")
+    if edit_i >= 0i64 && plan.menus[edit_i.to_u64()].items.len() > 0u64 {
+        menu_bar_add_separator(edit_m)
+        ui_mac_append_menu_items(edit_m, plan.menus[edit_i.to_u64()].items.view_of())
+    }
+
+    // 4. View menu (if declared by the app)
+    let view_i = ui_mac_find_menu_idx(plan.menus.view_of(), "View")
+    if view_i >= 0i64 && plan.menus[view_i.to_u64()].items.len() > 0u64 {
+        let view_m = menu_bar_add_menu("View")
+        ui_mac_append_menu_items(view_m, plan.menus[view_i.to_u64()].items.view_of())
+    }
+
+    // 5. Custom top-level menus (e.g. "Plant", "Library", etc.) in declaration order
+    for mi in 0..plan.menus.len() {
+        let mt = plan.menus[mi].title.clone()
+        if mt == "File" || mt == "Edit" || mt == "View" || plan.menus[mi].items.len() == 0u64 {
+            continue
+        }
+        let cm = menu_bar_add_menu(mt)
+        ui_mac_append_menu_items(cm, plan.menus[mi].items.view_of())
+    }
+
+    // 6. Legacy Actions menu for standalone `app.shortcut(...)` declarations
+    if plan.shortcuts.len() > 0u64 {
+        let act_m = menu_bar_add_menu("Actions")
+        for i in 0..plan.shortcuts.len() {
+            let sc = plan.shortcuts[i].clone()
+            let title = if sc.menu_title.len() > 0u64 { sc.menu_title } else { sc.id }
+            menu_bar_add_item(act_m, sc.menu_id, title, sc.key, sc.mods)
+        }
+    }
+
+    let _ = menu_bar_add_standard_window_menu()
+    let _ = menu_bar_add_standard_help_menu(app_name)
+    menu_bar_install(win_handle)
+}
+
+/// What an empty state's parts take. One that isn't there takes nothing.
+@derive(Copy)
+priv struct UiMacEmptyFit {
+    text_w: f32
+    /// With the space between it and the subtitle
+    title_h: f32
+    text_h: f32
+    /// The button and the space above it
+    btn_h: f32
+    /// All of it, from the symbol's top
+    h: f32
+}
+
+/// The symbol and the space below it.
+priv const UI_MAC_EMPTY_SYMBOL_H: f32 = 50.0
+
+priv fn ui_mac_empty_fit(mut ctx: RenderContext, area_w: f32, es: UiEmptyStatePlan) -> UiMacEmptyFit needs { BkHost } {
+    let text_w = fmax_f32(area_w - 40.0, 40.0)
+    let sub_h = ctx_wrap_lines(mut ctx, es.subtitle, text_w, 13.0, 400u32, false).to_f32() * 16.0
+    let title_h = ctx_wrap_lines(mut ctx, es.title, text_w, 16.0, 600u32, false).to_f32() * 20.0
+    if title_h > 0.0 && sub_h > 0.0 { title_h = title_h + 4.0 }
+    let btn_h: f32 = if es.button_label.len() > 0u64 && es.button_id.len() > 0u64 { 36.0 } else { 0.0 }
+    let symbol_h = if es.symbol.len() > 0u64 { UI_MAC_EMPTY_SYMBOL_H } else { 0.0 }
+    UiMacEmptyFit { text_w, title_h, text_h: title_h + sub_h, btn_h, h: symbol_h + title_h + sub_h + btn_h }
+}
+
+/// The text of a page with nothing in it, as many lines as it needs. Where all of it has no room, long text goes without
+/// the symbol, as in SwiftUI.
+priv fn ui_mac_draw_empty_state(mut ctx: RenderContext, area: Rect, es: UiEmptyStatePlan) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let cx = rect_center_x(area)
+    let fit = ui_mac_empty_fit(mut ctx, area.w, es)
+    let has_room = fit.h + 16.0 <= area.h
+    // Below a symbol the text itself is in the middle
+    let y = rect_center_y(area) - fit.text_h * 0.5
+    if es.symbol.len() > 0u64 && (has_room || fit.text_h <= 40.0) {
+        if has_room { y = fmax_f32(y, area.y + 8.0 + UI_MAC_EMPTY_SYMBOL_H) }
+        ctx_add_symbol(mut ctx, layer, es.symbol, cx, y - 32.0, 36.0, 400u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
+    } else {
+        y = fmax_f32(y - fit.btn_h * 0.5, area.y + 8.0)
+    }
+    if es.title.len() > 0u64 {
+        let _ = ui_centered_text(mut ctx, layer, es.title, cx, y, fit.text_w, 16.0, 600u32, 20.0, ctx.palette.text_primary)
+    }
+    if es.subtitle.len() > 0u64 {
+        let _ = ui_centered_text(mut ctx, layer, es.subtitle, cx, y + fit.title_h, fit.text_w, 13.0, 400u32, 16.0, ctx.palette.text_secondary)
+    }
+    if fit.btn_h > 0.0 {
+        let bw = fmin_f32(mac_push_button_intrinsic_width(mut ctx, es.button_label, ""), fit.text_w)
+        mac_push_button_on_layer(mut ctx, layer, es.button_id, Rect.new(cx - bw * 0.5, y + fit.text_h + 12.0, bw, 24.0), es.button_label, "", .Prominent, false)
+    }
+}
+
+/// `bottom` is what the player bar covers: the page scrolls that much further, and its scroll bar ends above it.
+priv fn ui_mac_scroll_config(line_h: f32, bottom: f32) -> HostedScrollConfig {
+    let cfg = HostedScrollConfig.vertical()
+    cfg.top_edge_style = SCROLL_EDGE_NONE
+    cfg.bottom_edge_style = SCROLL_EDGE_NONE
+    cfg.line_scroll_y = line_h
+    cfg.inset_bottom = bottom
+    cfg
+}
+
+priv fn ui_mac_is_moving(sc: ScrollAxisState) -> bool {
+    !sc.hosted && (sc.dragging || sc.velocity.abs() > 0.5)
+}
+
+/// The stripes go on below the last row to the bottom of the table, as in `NSTableView` and SwiftUI's `Table`.
+priv fn ui_mac_empty_rows(mut ctx: RenderContext, r: Rect, content_y: f64, row_h: f32, rows: u64, wide: bool) {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let margin: f32 = if wide || r.w <= 20.0 { 0.0 } else { 10.0 }
+    let i = rows
+    loop {
+        let y = (content_y + i.to_f64() * row_h.to_f64()).to_f32()
+        if y >= r.y + r.h { break }
+        if y + row_h >= r.y && (i % 2u64) == 1u64 {
+            ctx_add_rect(mut ctx, layer, Rect.new(r.x + margin, y, r.w - margin * 2.0, row_h), ctx.palette.alternating_row_bg, if wide { 0.0 } else { 6.0 }, 0.0, Color.clear())
+        }
+        i = i + 1u64
+    }
+}
+
+// A Mac form has the sizes of SwiftUI's grouped form on macOS 27: 1 pt lines between the rows, and in every row 10 pt above
+// the label, which is 16 pt high.
+priv const MAC_FORM_LABEL_Y: f32 = 10.0
+priv const MAC_FORM_LABEL_MID: f32 = 18.0
+
+priv fn ui_mac_control_row_height(mut ctx: RenderContext, c: UiControlPlan, box_w: f32) -> f32 needs { BkHost } {
+    if c.fit_side > 0.0 { return ui_mac_form_row_height(c, 1u64) + ui_fit_side(c, box_w - 20.0) - c.height }
+    if c.kind == UI_CTRL_TEXT { return ui_mac_form_row_height(c, 1u64) + ui_mac_more_lines_h(mut ctx, c.text, box_w - 20.0, 13.0, 400u32) }
+    ui_mac_form_row_height(c, if c.kind == UI_CTRL_PARAGRAPH { ctx_wrap_lines(mut ctx, c.text, box_w - 20.0, 13.0, 400u32, false) } else { 1u64 })
+}
+
+/// SwiftUI gives a slider 55% of its row, on the right, wherever the label ends. 684 pt is its widest row, in a form 744 pt wide.
+priv fn ui_mac_slider_most_w(box_w: f32) -> f32 {
+    fmin_f32(box_w - 20.0, 684.0) * 0.55
+}
+
+/// A label that comes within 20 pt of the slider takes up to 10 pt from it.
+priv fn ui_mac_slider_w(mut ctx: RenderContext, label: str, box_w: f32) -> f32 needs { BkHost } {
+    let most = ui_mac_slider_most_w(box_w)
+    let over = ui_mac_longest_line_w(mut ctx, label) + 20.0 - (box_w - 20.0 - most)
+    most - fmin_f32(fmax_f32(over, 0.0), 10.0)
+}
+
+priv fn ui_mac_segmented_w(mut ctx: RenderContext, options: [str], box_w: f32) -> f32 needs { BkHost } {
+    fmin_f32(mac_segmented_control_intrinsic_width(mut ctx, options), box_w * 0.6)
+}
+
+priv fn ui_has_line_break(text: str) -> bool { text.contains("\n") || text.contains("\r") }
+
+/// How wide a form's text is when only its own line breaks end a line.
+priv fn ui_mac_longest_line_w(mut ctx: RenderContext, text: str) -> f32 needs { BkHost } {
+    if !ui_has_line_break(text) { return ctx_measure_text(mut ctx, text, 13.0, 400u32, false).w }
+    let w: f32 = 0.0
+    let start = 0u64
+    for i in 0u64..=text.len() {
+        if i < text.len() && text.byte(i) != 10u8 && text.byte(i) != 13u8 { continue }
+        w = fmax_f32(w, ctx_measure_text(mut ctx, text_slice(text, start, i), 13.0, 400u32, false).w)
+        start = i + 1u64
+    }
+    w
+}
+
+/// How wide a row's label can be beside its control. A longer one takes more lines, as in SwiftUI.
+priv fn ui_mac_label_w(mut ctx: RenderContext, c: UiControlPlan, box_w: f32) -> f32 needs { BkHost } {
+    let ctrl_w: f32 = if c.kind == UI_CTRL_SWITCH { 36.0 }
+        else if c.kind == UI_CTRL_PICKER {
+            let ideal = if c.options.len() == 0u64 { 0.0 } else { mac_popup_button_form_intrinsic_width(mut ctx, c.options[if c.u64_val < c.options.len() { c.u64_val } else { 0u64 }]) }
+            fmin_f32(ideal, box_w * 0.58 - 10.0)
+        }
+        else if c.kind == UI_CTRL_SEGMENTED { ui_mac_segmented_w(mut ctx, c.options.view_of(), box_w) }
+        else if c.kind == UI_CTRL_DATE || c.kind == UI_CTRL_TIME { 132.0 }
+        else if c.kind == UI_CTRL_COLOR { 48.0 }
+        else if c.kind == UI_CTRL_STEPPER { 24.0 + ctx_measure_text(mut ctx, ui_stepper_widest(c), 13.0, 400u32, true).w }
+        else if c.kind == UI_CTRL_SLIDER { ui_mac_slider_most_w(box_w) - 8.0 }
+        else if c.kind == UI_CTRL_TEXT_FIELD { (box_w - 28.0) * 0.5 }
+        else if c.kind == UI_CTRL_LOADING { 16.0 }
+        else if c.kind == UI_CTRL_PHOTO { 52.0 }
+        else { -8.0 }
+    fmax_f32(box_w - 28.0 - ctrl_w, 40.0)
+}
+
+/// What a link's chevron takes at the end of its row.
+priv const UI_MAC_LINK_TRAIL: f32 = 16.0
+
+/// Between a label and the value beside it.
+priv const UI_MAC_VALUE_GAP: f32 = 20.0
+
+/// How a row's text is laid out.
+@derive(Copy)
+priv struct UiMacRowFit {
+    label_w: f32
+    /// Lines of the value and how wide they may be. No lines in a row without a value.
+    value_lines: u64
+    value_w: f32
+    below: bool
+}
+
+/// A value is shown whole. As in SwiftUI it stays beside its label if both fit on a line, or if it takes no more than 55% of
+/// the row and the label wraps. Any other goes under the label. That depends on its width before it is wrapped: a wrapped
+/// one's changes back and forth with the row's, and the value would jump up and down while the window is resized.
+priv fn ui_mac_row_fit(mut ctx: RenderContext, c: UiControlPlan, box_w: f32) -> UiMacRowFit needs { BkHost } {
+    if c.kind != UI_CTRL_VALUE && c.kind != UI_CTRL_LINK {
+        return UiMacRowFit { label_w: ui_mac_label_w(mut ctx, c, box_w), value_lines: 0u64, value_w: 0.0, below: false }
+    }
+    let max_w = fmax_f32(box_w - 20.0 - (if c.kind == UI_CTRL_LINK { UI_MAC_LINK_TRAIL } else { 0.0 }), 40.0)
+    let fit = UiMacRowFit { label_w: max_w, value_lines: 0u64, value_w: max_w, below: false }
+    if c.text.len() == 0u64 { return fit }
+    let w = ui_mac_longest_line_w(mut ctx, c.text)
+    fit.value_lines = if w <= max_w && !ui_has_line_break(c.text) { 1u64 } else { ctx_wrap_lines(mut ctx, c.text, max_w, 13.0, 400u32, false) }
+    if c.label.len() == 0u64 { return fit }
+    let beside = max_w - UI_MAC_VALUE_GAP - w
+    fit.below = w > (max_w - UI_MAC_VALUE_GAP) * 0.55 && ui_mac_longest_line_w(mut ctx, c.label) > beside
+    if !fit.below { fit.label_w = beside }
+    fit
+}
+
+/// Draws a row's value with every line ending at `right`. VoiceOver reads it as one text.
+priv fn ui_mac_form_value(mut ctx: RenderContext, layer: u32, text: str, fit: UiMacRowFit, right: f32, y: f32) needs { BkHost } {
+    let col = ctx.palette.text_secondary
+    if fit.value_lines == 1u64 {
+        let w = ctx_measure_text(mut ctx, text, 13.0, 400u32, false).w
+        let _ = ctx_add_text(mut ctx, layer, text, right - w, y, 13.0, 400u32, false, col, VIBRANCY_NONE)
+    }
+    if fit.value_lines <= 1u64 { return }
+    let lines = ctx_wrap_lines(mut ctx, text, fit.value_w, 13.0, 400u32, false)
+    let widest: f32 = 0.0
+    ctx_push_decorative(mut ctx)
+    for i in 0..lines {
+        // The space a line was broken at would push it away from the edge
+        let start = ctx.wrap_starts[i].to_u64()
+        let end = ctx.wrap_ends[i].to_u64()
+        while end > start && is_space_b(text.byte(end - 1u64)) { end = end - 1u64 }
+        let line = text_slice(text, start, end)
+        let w = ctx_measure_text(mut ctx, line, 13.0, 400u32, false).w
+        let _ = ctx_add_text(mut ctx, layer, line, right - w, y + 16.0 * i.to_f32(), 13.0, 400u32, false, col, VIBRANCY_NONE)
+        widest = fmax_f32(widest, w)
+    }
+    ctx_pop_decorative(mut ctx)
+    if ctx.a11y_decorative_depth == 0u32 {
+        ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(right - widest, y, widest, 16.0 * lines.to_f32()), text)
+    }
+}
+
+/// Points that the lines after a text's first one take.
+priv fn ui_mac_more_lines_h(mut ctx: RenderContext, text: str, w: f32, size_pt: f32, weight: u32) -> f32 needs { BkHost } {
+    if text.len() == 0u64 || !ui_has_line_break(text) && ctx_measure_text(mut ctx, text, size_pt, weight, false).w <= w { return 0.0 }
+    let lines = ctx_wrap_lines(mut ctx, text, w, size_pt, weight, false)
+    if lines > 1u64 { 16.0 * (lines - 1u64).to_f32() } else { 0.0 }
+}
+
+/// What a row needs on top of its height `row_h` for more lines of its label and value.
+priv fn ui_mac_control_more_h(mut ctx: RenderContext, c: UiControlPlan, fit: UiMacRowFit, row_h: f32) -> f32 needs { BkHost } {
+    if c.kind != UI_CTRL_VALUE && c.kind != UI_CTRL_LOADING && c.kind != UI_CTRL_PHOTO && (c.kind < UI_CTRL_LINK || c.kind > UI_CTRL_TEXT_FIELD) { return 0.0 } // no label beside a control
+    let label_h = 16.0 + ui_mac_more_lines_h(mut ctx, c.label, fit.label_w, 13.0, 400u32)
+    let value_h = 16.0 * fit.value_lines.to_f32()
+    fmax_f32(20.0 + (if fit.below { label_h + 8.0 + value_h } else { fmax_f32(label_h, value_h) }) - row_h, 0.0)
+}
+
+priv fn ui_mac_form_box_w(area_w: f32, in_inspector: bool) -> f32 {
+    let pad_x: f32 = if in_inspector { 10.0 } else { 20.0 }
+    if area_w > pad_x * 2.0 + 40.0 { area_w - pad_x * 2.0 } else { area_w }
+}
+
+/// Heights of a Mac form in a pane: each row's and how much of it is for more lines, each heading's, each group's, each footer's,
+/// and all of it, with the layout of each row's text. Measured once a frame, as every paragraph is wrapped to find out.
+priv struct UiMacFormSize {
+    row_hs: Vec<f32>
+    more_hs: Vec<f32>
+    fits: Vec<UiMacRowFit>
+    head_hs: Vec<f32>
+    group_hs: Vec<f32>
+    foot_hs: Vec<f32>
+    h: f32
+}
+
+priv fn ui_mac_form_size(mut ctx: RenderContext, sections: [UiFormSectionPlan], area_w: f32, in_inspector: bool) -> UiMacFormSize needs { BkHost } {
+    let box_w = ui_mac_form_box_w(area_w, in_inspector)
+    let sz = UiMacFormSize { row_hs: Vec.new(), more_hs: Vec.new(), fits: Vec.new(), head_hs: Vec.new(), group_hs: Vec.new(), foot_hs: Vec.new(), h: 20.0 }
+    for si in 0..sections.len() {
+        sz.h = sz.h + ui_mac_form_gap(sections, si, in_inspector)
+        let head_h: f32 = if sections[si].title.len() == 0u64 { 0.0 }
+            else if in_inspector { 24.0 + ui_mac_more_lines_h(mut ctx, sections[si].title, box_w - 8.0, 12.0, 600u32) }
+            else { 26.0 + ui_mac_more_lines_h(mut ctx, sections[si].title, box_w - 20.0, 13.0, 600u32) }
+        sz.head_hs.push(head_h)
+        let group_h: f32 = 0.0
+        for ci in 0..sections[si].controls.len() {
+            let base_h = ui_mac_control_row_height(mut ctx, sections[si].controls[ci], box_w)
+            let fit = ui_mac_row_fit(mut ctx, sections[si].controls[ci], box_w)
+            let more = ui_mac_control_more_h(mut ctx, sections[si].controls[ci], fit, base_h)
+            let h = base_h + more
+            sz.row_hs.push(h)
+            sz.more_hs.push(more)
+            sz.fits.push(fit)
+            group_h = group_h + h + if ci > 0u64 { 1.0 } else { 0.0 }
+        }
+        sz.group_hs.push(group_h)
+        let lines = ctx_wrap_lines(mut ctx, sections[si].footer, box_w - 20.0, 11.0, 400u32, false)
+        let foot_h = if lines == 0u64 { 0.0 } else { ui_mac_form_footer_height(lines) }
+        sz.foot_hs.push(foot_h)
+        sz.h = sz.h + head_h + group_h + foot_h
+    }
+    sz
+}
+
+// An event already delivered at this revision owns the whole snapshot.
+// The app may have cleared or transformed it in on().
+priv fn ui_mac_apply_text_poll(
+    mut rt: UiWindowRuntime, handle: u64, owner: u32, fid: u32, flags: u32, len: u32, mut text: str, mut sync_rev: u32
+) needs { BkHost } {
+    let rev = (flags >> NTF_POLL_REV_SHIFT) & NTF_POLL_REV_MASK
+    if (flags & NTF_POLL_CHANGED) == 0u32 || rev == sync_rev { return }
+    let buf: Vec<u8> = Vec.with_capacity(len.to_u64())
+    for _ in 0..len.to_u64() { buf.push(0u8) }
+    let pf = [0u32]
+    let _ = BkHost.native_text_poll(handle, fid, mut pf, mut buf)
+    text = bytes_to_str_lossy(buf.view_of(), len.to_u64())
+    rt.next_text_evs.push(UiTextInputEv { id_hash: fid, surface_id: owner, text: text.clone(), submitted: false, edit_rev: rev })
+    sync_rev = 0u32
+    rt.needs_settle = true
+}
+
+/// A form's text field or text area: AppKit's own, with the typed text kept in step by edit revisions.
+priv fn ui_mac_form_text(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, c: UiControlPlan, r: Rect) needs { BkHost } {
+    let text = c.text.clone()
+    if !ctx_use_mac_native_controls(ctx) {
+        // Drawn only without a window (headless and offscreen)
+        let ed = TextEditorState.new(if c.secure { "" } else { text }, c.placeholder, c.kind == UI_CTRL_TEXT_AREA)
+        if c.kind == UI_CTRL_TEXT_AREA {
+            let _ = mac_text_area(mut ctx, c.id, r, mut ed, false)
+        } else {
+            let _ = mac_text_field(mut ctx, c.id, r, mut ed, false, false)
+        }
+        return
+    }
+    let pane: UiEditPane = if ctx.surface_id != 0u32 && ctx.surface_id == rt.sheet_surface { .Sheet } else { .Page }
+    let ti = rt_ensure_text_field(mut rt, c.id, c.text, pane)
+    if c.edit_rev != 0u32 { rt.text_fields[ti].edit_rev = c.edit_rev }
+    let fid = fnv1a_u32(c.id)
+    let owner = ui_form_surface(rt, ctx)
+    let waiting = ui_text_waiting(rt, fid, owner)
+    let sync_rev = rt.text_fields[ti].edit_rev
+    let focused = false
+    if waiting {
+        // No forced write and no matching revision while the app is behind.
+        sync_rev = 0u32
+        focused = BkHost.native_text_is_focused(ctx.handle, fid) != 0u32
+    } else {
+        let pf: [u32; 1] = [0u32]
+        let none: [u8; 0] = []
+        let len = BkHost.native_text_poll(ctx.handle, fid, mut pf, mut none)
+        ui_mac_apply_text_poll(mut rt, ctx.handle, owner, fid, pf[0], len, mut text, mut sync_rev)
+        focused = (pf[0] & NTF_POLL_FOCUSED) != 0u32
+    }
+    let area = c.kind == UI_CTRL_TEXT_AREA
+    let fl: u32 = (if area { NTF_MULTILINE } else { NTF_PLAIN })
+        | (if c.secure { NTF_SECURE } else { 0u32 })
+        | (if ctx.is_light_mode { NTF_LIGHT_MODE } else { 0u32 })
+        | (if c.disabled { NTF_DISABLED } else { 0u32 })
+    // NSTextField puts its text at the top and keeps 2 points free on both sides of it
+    let fr = if area { r } else { Rect.new(r.x - 2.0, r.y + (r.h - 16.0) * 0.5, r.w + 4.0, 20.0) }
+    ctx_push_layer(mut ctx, layer)
+    ctx_add_native_text_field_rev(
+        mut ctx, c.id, fr, 24, fl, 13.0, 400u32, if area { TEXT_ALIGN_LEADING } else { TEXT_ALIGN_TRAILING },
+        KB_DEFAULT, RET_DEFAULT, CONTENT_NONE, AUTOCORRECT_DEFAULT, AUTOCAP_NONE, CLEAR_NEVER,
+        ctx.palette.text_primary, ctx.palette.text_tertiary, ctx.palette.accent,
+        text, c.placeholder, c.label, focused, true, sync_rev
+    )
+    ctx_pop_layer(mut ctx)
+}
+
+/// A form's heading or label, on more lines when it has line breaks or is wider than `w`.
+priv fn ui_mac_form_label(mut ctx: RenderContext, layer: u32, text: str, x: f32, y: f32, w: f32, size_pt: f32, weight: u32, col: Color) needs { BkHost } {
+    if !ui_has_line_break(text) && ctx_measure_text(mut ctx, text, size_pt, weight, false).w <= w {
+        let _ = ctx_add_text(mut ctx, layer, text, x, y, size_pt, weight, false, col, VIBRANCY_NONE)
+    } else {
+        let _ = ctx_add_wrapped_text(mut ctx, layer, text, Rect.new(x, y, w, 0.0), size_pt, weight, false, col, VIBRANCY_NONE, 16.0)
+    }
+}
+
+/// Rows can be half a point high. Text, boxes and lines start on a whole pixel.
+priv fn ui_mac_on_pixel(ctx: RenderContext, y: f32) -> f32 {
+    (y * ctx.scale).round() / ctx.scale
+}
+
+/// Draws a form that scrolls in `area`, or, with `at`, one block of a page whose top is at that height on screen.
+/// `scroll_id` also names its loading rows, so no two forms may share it.
+priv fn ui_mac_draw_form_sections(
+    mut rt: UiWindowRuntime,
+    mut ctx: RenderContext,
+    win_handle: u64,
+    area: Rect,
+    scroll_id: str,
+    sections: [UiFormSectionPlan],
+    size: UiMacFormSize,
+    in_inspector: bool,
+    bottom: f32,
+    at: Option<f64>
+) -> bool needs { BkHost } {
+    let sys = ios_system_colors(mut ctx)
+    let pad_x: f32 = if in_inspector { 10.0 } else { 20.0 }
+    let first_control = ctx.native_controls_pending.len()
+    let box_w = ui_mac_form_box_w(area.w, in_inspector)
+    let moving = false
+    // Far off the screen the height has no room left for fractions of a point
+    let content_y = if at is .Some(y) { if y > 100000.0 { 100000.0 } else if y < -100000.0 { -100000.0 } else { y } } else {
+        let sc_idx = rt_ensure_scroll(mut rt, scroll_id)
+        rt.scrolls[sc_idx].last_viewport_h = area.h
+        let sc_cfg = ui_mac_scroll_config(37.0, bottom)
+        // At the very top of a window (Settings) the page scrolls under the title bar and rests below it. A sheet has no title bar
+        if area.y <= 0.0 && ctx.surface_id == 0u32 { sc_cfg.inset_top = host_safe_area_insets(win_handle).top }
+        let cy = mac_scroll_region(mut ctx, scroll_id, area, size.h.to_f64(), sc_cfg, mut rt.scrolls[sc_idx].mac_y)
+        moving = ui_mac_is_moving(rt.scrolls[sc_idx].mac_y)
+        cy
+    }
+
+    let layer = if in_inspector { LAYER_GLASS_CHROME } else { ctx_current_layer(ctx, LAYER_BASE_CHROME) }
+    ctx_push_clip(mut ctx, area)
+    let y = content_y.to_f32()
+    let drawn_spinner = false
+    let row_i: u64 = 0u64
+    let hc = ctx.prefs.increase_contrast != 0u32
+    let text_x = area.x + pad_x + if in_inspector { 4.0 } else { 10.0 }
+
+    for si in 0..sections.len() {
+        let sec = sections[si].clone()
+        y = y + ui_mac_form_gap(sections, si, in_inspector)
+        if sec.title.len() > 0u64 {
+            let hits = ctx.hit_regions.len()
+            if in_inspector {
+                ui_mac_form_label(mut ctx, layer, sec.title, text_x, y + 4.0, box_w - 8.0, 12.0, 600u32, ctx.palette.text_secondary)
+            } else {
+                ui_mac_form_label(mut ctx, layer, sec.title, text_x, ui_mac_on_pixel(ctx, y), box_w - 20.0, 13.0, 600u32, ctx.palette.text_primary)
+            }
+            ctx_mark_heading(mut ctx, hits)
+            y = y + size.head_hs[si]
+        }
+        let group_h = size.group_hs[si]
+        let box_y = ui_mac_on_pixel(ctx, y)
+        let box_r = Rect.new(area.x + pad_x, box_y, box_w, ui_mac_on_pixel(ctx, y + group_h) - box_y)
+        if ui_is_fitted_hero(sec) {
+            // on the page itself
+        } else if in_inspector {
+            mac_inspector_group_box(mut ctx, box_r)
+        } else {
+            let bw: f32 = if hc { 0.75 } else { 0.0 }
+            let brd = if hc { ctx.palette.border } else { Color.clear() }
+            let bg = if hc { ctx.palette.form_card_bg } else if ctx.is_light_mode { Color.black(0.027) } else { Color.white(0.041) }
+            ctx_add_rect(mut ctx, layer, box_r, bg, 12.0, bw, brd)
+        }
+
+        let row_y = y
+        for ci in 0..sec.controls.len() {
+            let row_h = size.row_hs[row_i]
+            let rh = row_h - size.more_hs[row_i] // controls stay beside the first line
+            let fit = size.fits[row_i]
+            let label_w = fit.label_w
+            row_i = row_i + 1u64
+            // A drawn row out of sight is skipped. AppKit's own controls go on: they must stay where the page puts them
+            let kind = sec.controls[ci].kind
+            let hosted = (kind >= UI_CTRL_SWITCH && kind <= UI_CTRL_DESTRUCT_BTN) || kind == UI_CTRL_PROMINENT_BTN || kind == UI_CTRL_BUTTON_ROW || kind == UI_CTRL_LOADING
+            if !hosted && (row_y + row_h + 1.0 < area.y || row_y > area.y + area.h) {
+                row_y = row_y + row_h + 1.0
+                continue
+            }
+            let c = sec.controls[ci].clone()
+            let ry = ui_mac_on_pixel(ctx, row_y)
+            let is_last = ci + 1u64 >= sec.controls.len()
+            let row_r = Rect.new(box_r.x, ry, box_r.w, row_h)
+            let inner_x = box_r.x + 10.0
+            let inner_r = box_r.x + box_r.w - 10.0
+            let value_y = ry + (if fit.below { row_h - 10.0 - 16.0 * fit.value_lines.to_f32() } else { MAC_FORM_LABEL_Y })
+
+            if c.kind == UI_CTRL_TEXT {
+                ui_mac_form_label(mut ctx, layer, c.text, inner_x, ry + MAC_FORM_LABEL_Y, box_r.w - 20.0, 13.0, 400u32, ctx.palette.text_primary)
+            } else if c.kind == UI_CTRL_VALUE {
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
+                ui_mac_form_value(mut ctx, layer, c.text, fit, inner_r, value_y)
+            } else if c.kind == UI_CTRL_PARAGRAPH {
+                let _ = ctx_add_wrapped_text(mut ctx, layer, c.text, Rect.new(inner_x, ry + MAC_FORM_LABEL_Y, box_r.w - 20.0, rh - 20.0), 13.0, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE, 16.0)
+            } else if c.kind == UI_CTRL_LOADING {
+                let sp_r = Rect.new(inner_x, ry + (rh - 16.0) * 0.5, 16.0, 16.0)
+                if !ctx_add_native_spinner(mut ctx, "${scroll_id}_loading_${si}_${ci}", layer, sp_r, c.label) {
+                    mac_spinner(mut ctx, sp_r)
+                    drawn_spinner = drawn_spinner || rects_overlap_strict(sp_r, area)
+                }
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x + 24.0, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_secondary)
+            } else if c.kind == UI_CTRL_PHOTO {
+                let text_h = 16.0 + ui_mac_more_lines_h(mut ctx, c.label, label_w, 13.0, 400u32)
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + (row_h - text_h) * 0.5, label_w, 13.0, 400u32, ctx.palette.text_primary)
+                let thumb_r = Rect.new(inner_r - 48.0, ry + (row_h - 48.0) * 0.5, 48.0, 48.0)
+                let pic = ui_load_photo_info(mut rt, win_handle, c.text, ui_photo_cover_px(48.0, 48.0, ctx.scale))
+                if pic.0 != 0u32 {
+                    ctx_add_image_fill(mut ctx, layer, thumb_r, pic.0, pic.1, pic.2, 8.0, 1.0)
+                } else {
+                    ctx_add_rect(mut ctx, layer, thumb_r, ctx.palette.surface_subtle, 8.0, 1.0, ctx.palette.divider)
+                    let sym = if c.symbol.len() > 0u64 { c.symbol } else { "photo" }
+                    ctx_add_symbol(mut ctx, layer, sym, rect_center_x(thumb_r), rect_center_y(thumb_r), 18.0, 400u32, ctx.palette.text_secondary, VIBRANCY_NONE)
+                }
+                if c.id.len() > 0u64 {
+                    let hr = HitRegion.new(c.id, row_r, 24, AX_ROLE_BUTTON, c.label)
+                    hr.cursor = CURSOR_POINTER
+                    ctx_add_hit(mut ctx, hr)
+                }
+            } else if c.kind == UI_CTRL_LINK {
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
+                ui_mac_form_value(mut ctx, layer, c.text, fit, inner_r - UI_MAC_LINK_TRAIL, value_y)
+                ctx_add_symbol(mut ctx, layer, "chevron.right", inner_r - 6.0, ry + row_h * 0.5, 11.0, 600u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
+                if c.id.len() > 0u64 {
+                    let hr = HitRegion.new(c.id, row_r, 24, AX_ROLE_BUTTON, c.label)
+                    hr.cursor = CURSOR_POINTER
+                    ctx_add_hit(mut ctx, hr)
+                }
+            } else if c.kind == UI_CTRL_SWITCH {
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
+                let sw_r = Rect.new(inner_r - 36.0, ry + (rh - 22.0) * 0.5, 36.0, 22.0)
+                let on_v = c.bool_val
+                if mac_switch_hosted(mut ctx, c.id, c.label, sw_r, mut on_v, c.disabled) {
+                    rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_SWITCH, int_val: if on_v { 1i64 } else { 0i64 }, f32_val: 0.0, f64_val: 0.0, color_val: Color.clear() })
+                    rt.needs_settle = true
+                }
+            } else if c.kind == UI_CTRL_PICKER {
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
+                let slot = Rect.new(box_r.x + box_r.w * 0.42, ui_mac_on_pixel(ctx, row_y + (rh - 24.0) * 0.5), box_r.w * 0.58 - 10.0, 24.0)
+                let sel_i = c.u64_val
+                if mac_popup_button_hosted_fitted_form(mut ctx, c.id, c.label, slot, c.options.view_of(), mut sel_i, true, c.disabled) {
+                    rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_MENU_BUTTON, int_val: sel_i.to_i64(), f32_val: 0.0, f64_val: 0.0, color_val: Color.clear() })
+                    rt.needs_settle = true
+                }
+            } else if c.kind == UI_CTRL_SEGMENTED {
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
+                let eff_w = ui_mac_segmented_w(mut ctx, c.options.view_of(), box_r.w)
+                let seg_r = Rect.new(inner_r - eff_w, ry + MAC_FORM_LABEL_MID - 12.0, eff_w, 24.0)
+                let sel_i = c.u64_val
+                if mac_segmented_hosted(mut ctx, c.id, seg_r, c.options.view_of(), mut sel_i, false, c.disabled) {
+                    rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_SEGMENTED, int_val: sel_i.to_i64(), f32_val: 0.0, f64_val: 0.0, color_val: Color.clear() })
+                    rt.needs_settle = true
+                }
+            } else if c.kind == UI_CTRL_DATE || c.kind == UI_CTRL_TIME {
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
+                let dr = Rect.new(inner_r - 132.0, ry + MAC_FORM_LABEL_MID - 12.0, 132.0, 24.0)
+                let ep = c.f64_val
+                let mode = if c.kind == UI_CTRL_TIME { DATE_PICKER_TIME } else { DATE_PICKER_DATE }
+                if mac_date_picker(mut ctx, c.id, c.label, dr, mut ep, mode, 0.0, 0.0, false, c.disabled) {
+                    rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_DATE_PICKER, int_val: 0i64, f32_val: 0.0, f64_val: ep, color_val: Color.clear() })
+                    rt.needs_settle = true
+                }
+            } else if c.kind == UI_CTRL_COLOR {
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
+                let cr = Rect.new(inner_r - 48.0, ry + (rh - 24.0) * 0.5, 48.0, 24.0)
+                let col = c.color
+                if mac_color_picker(mut ctx, c.id, c.label, cr, mut col, true, c.disabled) {
+                    rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_COLOR_WELL, int_val: 0i64, f32_val: 0.0, f64_val: 0.0, color_val: col })
+                    rt.needs_settle = true
+                }
+            } else if c.kind == UI_CTRL_STEPPER {
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
+                let vstr = ui_stepper_text(c, rt.clock)
+                let vm = ctx_measure_text(mut ctx, vstr, 13.0, 400u32, true)
+                let _ = ctx_add_text(mut ctx, layer, vstr, inner_r - 24.0 - vm.w, ry + MAC_FORM_LABEL_Y, 13.0, 400u32, true, ctx.palette.text_secondary, VIBRANCY_NONE)
+                let sv = c.f64_val
+                if mac_stepper_hosted(mut ctx, c.id, c.label, Point.new(inner_r - 19.0, ry + MAC_FORM_LABEL_MID - 11.0), mut sv, c.min_val, c.max_val, c.step_val, false, c.disabled) {
+                    rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_STEPPER, int_val: 0i64, f32_val: 0.0, f64_val: sv, color_val: Color.clear() })
+                    rt.needs_settle = true
+                }
+            } else if c.kind == UI_CTRL_SLIDER {
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
+                let sw = ui_mac_slider_w(mut ctx, c.label, box_r.w)
+                // Without a label beside it, it stands in the middle of the row, a point lower
+                let sr = Rect.new(inner_r - sw, ry + MAC_FORM_LABEL_MID - (if c.label.len() > 0u64 { 12.0 } else { 11.0 }), sw, 22.0)
+                let v01 = c.f32_val
+                if mac_slider_hosted(mut ctx, c.id, c.label, sr, mut v01, 0u64, c.disabled) {
+                    rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_SLIDER, int_val: 0i64, f32_val: v01, f64_val: v01.to_f64(), color_val: Color.clear() })
+                    rt.needs_settle = true
+                }
+            } else if c.kind == UI_CTRL_TEXT_FIELD {
+                ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
+                // From 8 pt after the label to the end of the row
+                let fw = fmax_f32(box_r.w - 28.0 - fmin_f32(ui_mac_longest_line_w(mut ctx, c.label), label_w), 40.0)
+                ui_mac_form_text(mut rt, mut ctx, layer, c, Rect.new(inner_r - fw, ry + (rh - 24.0) * 0.5, fw, 24.0))
+            } else if c.kind == UI_CTRL_TEXT_AREA {
+                ui_mac_form_text(mut rt, mut ctx, layer, c, Rect.new(inner_x, ry + 10.0, box_r.w - 20.0, c.height))
+            } else if c.kind == UI_CTRL_BUTTON || c.kind == UI_CTRL_DESTRUCT_BTN {
+                let bw = fmin_f32(mac_push_button_intrinsic_width(mut ctx, c.label, ""), box_r.w - 20.0)
+                let br = Rect.new(inner_x, ry + (rh - 24.0) * 0.5, bw, 24.0)
+                mac_push_button_on_layer(mut ctx, layer, c.id, br, c.label, "", if c.kind == UI_CTRL_DESTRUCT_BTN { .Destructive } else { .Bordered }, false)
+            } else if c.kind == UI_CTRL_BUTTON_ROW {
+                ui_draw_button_row(mut ctx, layer, Rect.new(inner_x, ry + 10.0, box_r.w - 20.0, 24.0), c)
+            } else if c.kind == UI_CTRL_PROMINENT_BTN {
+                ui_draw_prominent_button(mut ctx, layer, Rect.new(inner_x, ry + 10.0, box_r.w - 20.0, 28.0), c, sys)
+            } else if c.kind == UI_CTRL_IMAGE || c.kind == UI_CTRL_IMAGE_BTN {
+                let ir = Rect.new(inner_x, ry + 10.0, box_r.w - 20.0, c.height)
+                if c.fit_side > 0.0 {
+                    let side = ui_fit_side(c, ir.w)
+                    ir = Rect.new(((inner_x + (ir.w - side) * 0.5) * ctx.scale).round() / ctx.scale, ry + 10.0, side, side)
+                }
+                let rad = if c.fit_side > 0.0 { c.f32_val * UI_FIT_CORNER } else { c.f32_val }
+                let max_px = if c.image_fit { ui_photo_bucket_px(if ir.w > ir.h { ir.w } else { ir.h }, ctx.scale) } else { ui_photo_cover_px(ir.w, ir.h, ctx.scale) }
+                let tex_id: u32 = 0u32
+                let tex_w: f32 = ir.w
+                let tex_h: f32 = ir.h
+                if c.text.len() > 0u64 {
+                    let info = ui_load_photo_info(mut rt, win_handle, c.text, max_px)
+                    tex_id = info.0
+                    tex_w = info.1
+                    tex_h = info.2
+                } else if c.u64_val > 0u64 {
+                    tex_id = c.u64_val.to_u32()
+                }
+                if tex_id != 0u32 {
+                    if c.image_fit {
+                        ui_add_fitted_picture(mut ctx, layer, ir, if c.bool_val { .None } else { .Some(Rect.new(box_r.x, ry, box_r.w, rh)) }, c, tex_id, tex_w, tex_h, rad)
+                    } else {
+                        ctx_add_image_fill(mut ctx, layer, ir, tex_id, tex_w, tex_h, rad, 1.0)
+                    }
+                } else {
+                    ctx_add_rect(mut ctx, layer, ir, ctx.palette.surface_subtle, if c.fit_side > 0.0 { c.f32_val } else { rad }, 0.0, Color.clear())
+                    let sym = if c.symbol.len() > 0u64 { c.symbol } else { "photo" }
+                    ctx_add_symbol(mut ctx, layer, sym, rect_center_x(ir), rect_center_y(ir), 28.0, 400u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
+                }
+                if c.kind == UI_CTRL_IMAGE_BTN && c.id.len() > 0u64 {
+                    let lbl = if c.label.len() > 0u64 { c.label } else { "Image" }
+                    let hr = HitRegion.new(c.id, ir, 24, AX_ROLE_BUTTON, lbl)
+                    hr.cursor = CURSOR_ARROW
+                    ctx_add_hit(mut ctx, hr)
+                } else if c.label.len() > 0u64 {
+                    let hid = if c.id.len() > 0u64 { c.id } else { "img_${row_i}" }
+                    let hr = HitRegion.new(hid, ir, 10, AX_ROLE_GROUP, c.label)
+                    ctx_add_hit(mut ctx, hr)
+                }
+            } else if c.kind == UI_CTRL_BAR_CHART {
+                let cr = Rect.new(inner_x, ry + 10.0, box_r.w - 20.0, c.height)
+                ui_draw_bar_chart(mut ctx, layer, cr, c.id, c.options.view_of(), c.chart_values.view_of(), c.label, c.tint, rt.clock, sys)
+            } else if c.kind == UI_CTRL_CANVAS {
+                let cr = Rect.new(inner_x, ry + 10.0, box_r.w - 20.0, c.height)
+                ui_note_canvas_width(mut rt, c, cr.w)
+                ui_draw_canvas_cmds(mut ctx, layer, cr, c.canvas_cmds.view_of(), sys)
+                if c.label.len() > 0u64 {
+                    let hr = HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_GROUP, c.label)
+                    ctx_add_hit(mut ctx, hr)
+                }
+            }
+
+            row_y = row_y + row_h
+            if !is_last {
+                if in_inspector || hc {
+                    mac_inspector_group_divider(mut ctx, box_r.x, ui_mac_on_pixel(ctx, row_y), box_r.w)
+                } else {
+                    let line = if ctx.is_light_mode { Color.black(0.04) } else { Color.white(0.057) }
+                    ctx_add_rect(mut ctx, layer, Rect.new(inner_x, ui_mac_on_pixel(ctx, row_y), box_r.w - 20.0, 1.0), line, 0.0, 0.0, Color.clear())
+                }
+                row_y = row_y + 1.0
+            }
+        }
+
+        y = y + group_h
+        if sec.footer.len() > 0u64 {
+            let _ = ctx_add_wrapped_text(mut ctx, layer, sec.footer, Rect.new(text_x, ui_mac_on_pixel(ctx, y + 10.0), box_w - 20.0, 0.0), 11.0, 400u32, false, ctx.palette.text_secondary, VIBRANCY_NONE, 14.0)
+            y = y + size.foot_hs[si]
+        }
+    }
+    ctx_pop_clip(mut ctx)
+    ui_note_form_controls(rt, mut ctx, first_control)
+    moving || drawn_spinner
+}
+
+@overflow(wrap)
+priv fn ui_color_hash_u64(c: Color) -> u64 {
+    let r = (c.r * 255.0).to_i64().to_u64() & 255u64
+    let g = (c.g * 255.0).to_i64().to_u64() & 255u64
+    let b = (c.b * 255.0).to_i64().to_u64() & 255u64
+    let a = (c.a * 255.0).to_i64().to_u64() & 255u64
+    r | (g << 8u64) | (b << 16u64) | (a << 24u64)
+}
+
+@overflow(wrap)
+priv fn ui_tile_content_gen(
+    state_gen: u64,
+    is_light: bool,
+    is_active: u32,
+    high_contrast: u32,
+    dt_scale: f32,
+    width_pt: f32,
+    total_rows: u64,
+    accent: Color,
+    sel_bg: Color,
+    extra_hash: u32
+) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = (h ^ state_gen) * 1099511628211u64
+    let flags: u64 = (if is_light { 1u64 } else { 0u64 }) | (is_active.to_u64() << 1u64) | (high_contrast.to_u64() << 2u64)
+    h = (h ^ flags) * 1099511628211u64
+    h = (h ^ (dt_scale * 100.0).to_i64().to_u64()) * 1099511628211u64
+    h = (h ^ (width_pt * 10.0).to_i64().to_u64()) * 1099511628211u64
+    h = (h ^ total_rows) * 1099511628211u64
+    h = (h ^ ui_color_hash_u64(accent)) * 1099511628211u64
+    h = (h ^ ui_color_hash_u64(sel_bg)) * 1099511628211u64
+    h = (h ^ extra_hash.to_u64()) * 1099511628211u64
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Tiles drawn with the rows at another place or size no longer fit: on iPhone both follow the bars and
+/// the text size, which settle after a list has first been drawn.
+@overflow(wrap)
+pub fn ui_tile_gen_for_rows(gen: u64, at: f64, size: f32) -> u64 {
+    let h = (gen ^ (at * 8.0).to_i64().to_u64()) * 1099511628211u64
+    h = (h ^ (size * 100.0).to_i64().to_u64()) * 1099511628211u64
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn ui_row_ax_label(title: str, subtitle: str, value: str) -> str {
+    let out = title.clone()
+    if subtitle.len() > 0u64 {
+        out = if out.len() > 0u64 { "${out}, ${subtitle}" } else { subtitle.clone() }
+    }
+    if value.len() > 0u64 {
+        out = if out.len() > 0u64 { "${out}, ${value}" } else { value.clone() }
+    }
+    out
+}
+
+/// Caches Mac right-click context actions for one row (explicit `context_actions` or fallback `swipes`).
+/// Single source of truth shared by both tiled and non-tiled Mac tables and lists. Call it right after the row's hit region.
+priv fn ui_mac_cache_row_context(mut rt: UiWindowRuntime, mut ctx: RenderContext, row: UiRowPlan) {
+    if row.context_actions.len() + row.swipes.len() == 0u64 { return }
+    let n = ctx.hit_regions.len()
+    if n > 0u64 && ctx.hit_regions[n - 1u64].id == row.full_id { ctx.hit_regions[n - 1u64].has_menu = true }
+    if row.context_actions.len() > 0u64 {
+        let acts: Vec<UiSwipePlan> = Vec.new()
+        for ai in 0..row.context_actions.len() { acts.push(row.context_actions[ai].clone()) }
+        rt.row_contexts.push(UiRowContextCache { full_id: row.full_id.clone(), actions: move acts })
+    } else if row.swipes.len() > 0u64 {
+        let acts: Vec<UiSwipePlan> = Vec.new()
+        for ai in 0..row.swipes.len() { acts.push(row.swipes[ai].clone()) }
+        rt.row_contexts.push(UiRowContextCache { full_id: row.full_id.clone(), actions: move acts })
+    }
+}
+
+/// Draws the visuals (background, icon, inline button, value, badge, title, subtitle) of a single
+/// macOS list row into `ctx` (either `rt.tile_ctx` for tiled scroll or the main `ctx` for non-tiled).
+/// Single source of truth so tiled and non-tiled Mac lists can never drift!
+priv fn ui_mac_draw_list_row_visuals(
+    mut ctx: RenderContext,
+    sys: SystemColors,
+    row_r: Rect,
+    row: UiRowPlan,
+    pic: (u32, f32, f32),
+    is_alt: bool
+) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let is_sel = row.selected
+    if is_sel {
+        ctx_add_rect(mut ctx, layer, row_r, ctx.palette.selection_row_bg, 8.0, 0.0, Color.clear())
+    } else if is_alt {
+        ctx_add_rect(mut ctx, layer, row_r, ctx.palette.alternating_row_bg, 6.0, 0.0, Color.clear())
+    }
+    let sel_white = is_sel && ctx.prefs.is_active != 0u32
+    let title_col = if sel_white { Color.white(0.98) } else { ctx.palette.text_primary }
+    let sub_col = if sel_white { Color.white(0.80) } else { ctx.palette.text_secondary }
+    let tx = ui_mac_row_icon(mut ctx, layer, row_r, row, pic, sys)
+    // Row text is exposed through the AXRow HitRegion (title/subtitle in label, value in AXValue),
+    // so suppress redundant AXStaticText siblings.
+    ctx_push_decorative(mut ctx)
+    let (avail_w, value_w) = ui_mac_row_widths(mut ctx, row, row_r.w)
+    let rx = row_r.x + row_r.w - 12.0
+    if row.inline_btn_label.len() > 0u64 && row.inline_btn_id.len() > 0u64 {
+        let bw = mac_push_button_intrinsic_width(mut ctx, row.inline_btn_label, row.inline_btn_symbol)
+        let br = Rect.new(rx - bw, row_r.y + (row_r.h - 24.0) * 0.5, bw, 24.0)
+        // Behind other windows AppKit draws a tinted button like any other: a faint fill and the usual text
+        let front = ctx.prefs.is_active != 0u32
+        let fill = if front { ui_resolve_tint(row.inline_btn_tint, sys, ctx.palette.accent) } else if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.063) } else { Color.white(0.095) }
+        ctx_add_rect(mut ctx, layer, br, fill, 6.0, 0.0, Color.clear())
+        let tm = ctx_measure_text(mut ctx, row.inline_btn_label, 12.0, 500u32, false)
+        let _ = ctx_add_text(mut ctx, layer, row.inline_btn_label, rect_center_x(br) - tm.w * 0.5, br.y + (br.h - tm.h) * 0.5, 12.0, 500u32, false, if front { Color.white(0.98) } else { ctx.palette.text_primary }, VIBRANCY_NONE)
+        rx = rx - bw - 10.0
+    }
+    if row.value.len() > 0u64 {
+        let vh = ctx_measure_text(mut ctx, text_first_line(row.value) ?? row.value.clone(), 12.0, 500u32, false).h
+        let _ = ctx_add_text_truncated(mut ctx, layer, row.value, rx - value_w, row_r.y + (row_r.h - vh) * 0.5, value_w, 12.0, 500u32, false, sub_col, VIBRANCY_NONE)
+        rx = rx - value_w - 10.0
+    }
+    if row.badge_symbol.len() > 0u64 {
+        ctx_add_symbol(mut ctx, layer, row.badge_symbol, rx - 8.0, rect_center_y(row_r), 12.0, 500u32, if sel_white { Color.white(0.95) } else { ui_resolve_tint(row.badge_tint, sys, ui_shape_accent(ctx)) }, VIBRANCY_NONE)
+    }
+    if ui_row_wraps(row) {
+        ui_mac_draw_wrapped_row_text(mut ctx, layer, row_r, row, tx, avail_w, title_col, sub_col)
+    } else if row.subtitle.len() > 0u64 {
+        let _ = ctx_add_text_truncated(mut ctx, layer, row.title, tx, row_r.y + 8.0, avail_w, 13.0, 500u32, false, title_col, VIBRANCY_NONE)
+        let _ = ctx_add_text_truncated(mut ctx, layer, row.subtitle, tx, row_r.y + 26.0, avail_w, 11.5, 400u32, false, sub_col, VIBRANCY_NONE)
+    } else {
+        let _ = ctx_add_text_truncated(mut ctx, layer, row.title, tx, row_r.y + (row_r.h - 15.0) * 0.5, avail_w, 13.0, 500u32, false, title_col, VIBRANCY_NONE)
+    }
+    ctx_pop_decorative(mut ctx)
+}
+
+/// Registers interactive HitRegions (row + optional inline button) and right-click context actions
+/// for one macOS list row. Shared identically by both tiled and non-tiled Mac lists.
+priv fn ui_mac_register_list_row_region(
+    mut rt: UiWindowRuntime,
+    mut ctx: RenderContext,
+    row_r: Rect,
+    row: UiRowPlan
+) needs { BkHost } {
+    if row.inline_btn_label.len() > 0u64 && row.inline_btn_id.len() > 0u64 {
+        let rx = row_r.x + row_r.w - 12.0
+        let bw = mac_push_button_intrinsic_width(mut ctx, row.inline_btn_label, row.inline_btn_symbol)
+        let br = Rect.new(rx - bw, row_r.y + (row_r.h - 24.0) * 0.5, bw, 24.0)
+        let bhr = HitRegion.new(row.inline_btn_id, br, 28, AX_ROLE_BUTTON, row.inline_btn_label)
+        bhr.cursor = CURSOR_POINTER
+        ctx_add_hit(mut ctx, bhr)
+    }
+    let ax_lbl = ui_row_ax_label(row.title, row.subtitle, "")
+    let hr = HitRegion.new(row.full_id, row_r, 20, AX_ROLE_ROW, ax_lbl)
+    hr.selected = row.selected
+    hr.value_str = row.value.clone()
+    hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+    ui_mac_cache_row_context(mut rt, mut ctx, row)
+}
+
+priv fn ui_table_row_picture(mut rt: UiWindowRuntime, win_handle: u64, row: UiRowPlan, scale: f32) -> (u32, f32, f32) needs { BkHost } {
+    let size = ui_mac_table_picture_size(row)
+    if row.image_path.len() == 0u64 { return (row.image_tex_id, size, size) }
+    ui_load_photo_info(mut rt, win_handle, row.image_path, ui_photo_cover_px(size, size, scale))
+}
+
+/// What a table row's picture takes of the first column: beside a small one the text is nearer.
+priv fn ui_mac_table_picture_pad(row: UiRowPlan) -> f32 {
+    let size = ui_mac_table_picture_size(row)
+    size + (if size >= 40.0 { 8.0 } else { 6.0 })
+}
+
+/// Where a table row draws its picture, which starts at `x`.
+priv fn ui_mac_table_picture_rect(row: UiRowPlan, x: f32, y: f32, row_h: f32) -> Rect {
+    let size = ui_mac_table_picture_size(row)
+    Rect.new(x, y + (row_h - size) * 0.5, size, size)
+}
+
+priv fn ui_draw_table_row_picture(mut ctx: RenderContext, r: Rect, row: UiRowPlan, pic: (u32, f32, f32)) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let rad: f32 = if row.image_radius >= 0.0 { row.image_radius } else { 4.0 }
+    if pic.0 != 0u32 {
+        ctx_add_image_fill(mut ctx, layer, r, pic.0, pic.1, pic.2, rad, 1.0)
+        return
+    }
+    ctx_add_rect(mut ctx, layer, r, ctx.palette.surface_subtle, rad, 0.0, Color.clear())
+    ctx_add_symbol(mut ctx, layer, if row.icon_symbol.len() > 0u64 { row.icon_symbol } else { "photo" }, rect_center_x(r), rect_center_y(r), r.h * 0.5, 400u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
+}
+
+/// Notes a section whose rows can be dragged; `content_y` is where on screen the first section starts. Returns its number
+/// for `ui_mac_note_reorder_row`, or -1 if they can't be.
+priv fn ui_mac_note_reorder_area(mut rt: UiWindowRuntime, col: UiCollectionPlan, si: u64, place: UiSectionPlace, scroll_id: str, view: Rect, content_y: f64, offset: f64) -> i64 {
+    if !col.reorderable { return -1i64 }
+    let y = content_y + offset
+    let ys: Vec<f64> = Vec.with_capacity(place.ys.len())
+    for i in 0..place.ys.len() { ys.push(y + place.ys[i]) }
+    rt.reorder_areas.push(UiReorderArea {
+        col_id: col.id.clone(),
+        section_id: col.sections[si].id.clone(),
+        scroll_id: fnv1a_u32(scroll_id),
+        view,
+        place: UiSectionPlace { rows_before: place.rows_before, header_y: y + place.header_y, rows_y: y + place.rows_y, end_y: y + place.end_y, first: place.first, ys: move ys },
+        row_h: ui_mac_row_height(col.columns.len() > 0u64),
+        count: col.sections[si].total_count,
+    })
+    rt.reorder_areas.len().to_i64() - 1i64
+}
+
+/// Where a table draws the row that starts at `y`: beside the pane's edges, or up to them in a table that scrolls sideways.
+priv fn ui_mac_table_row_rect(body_r: Rect, y: f32, h: f32, wide: bool) -> Rect {
+    if wide { Rect.new(body_r.x, y, body_r.w, h) } else { ui_mac_row_rect_of(true, body_r, y, h) }
+}
+
+/// Notes a row on screen that can be dragged; `row_r` is where it is drawn.
+priv fn ui_mac_note_reorder_row(mut rt: UiWindowRuntime, area: i64, sec: UiSectionListPlan, ri: u64, row_r: Rect) {
+    if area < 0i64 { return }
+    rt.reorder_handles.push(UiReorderHandle {
+        area: area.to_u64(),
+        row_id: fnv1a_u32(sec.rows[ri].full_id),
+        row_id_str: sec.rows[ri].id.clone(),
+        row_idx: sec.first_visible + ri,
+        row_rect: row_r,
+    })
+}
+
+/// Under a page's last list, and under one that has the page to itself, the empty space takes rows for its end.
+priv fn ui_mac_reorder_to_bottom(mut rt: UiWindowRuntime, col: UiCollectionPlan) {
+    let n = rt.reorder_areas.len()
+    if col.reorderable && col.sections.len() > 0u64 && n > 0u64 { rt.reorder_areas[n - 1u64].place.end_y = 1.0e12 }
+}
+
+/// What EV_ROW_REORDERED says. The Mac names the slot between rows a row goes to, iOS the row's new index.
+pub fn ui_take_row_move(mut inp: UiFrameInputs, ev: Event, to_is_slot: bool) {
+    inp.reorder_col_hash = ev.a
+    inp.reorder_section_hash = ev.text_off
+    inp.reorder_row_hash = ev.text_len
+    inp.reorder_is_single_row = (ev.mods & 1u32) != 0u32
+    inp.reorder_from = ev.b.to_u64()
+    inp.reorder_to = ev.c.to_u64()
+    inp.reorder_dest_is_slot = to_is_slot
+}
+
+priv fn ui_forget_mac_drag(mut rt: UiWindowRuntime) {
+    rt.reorder_drag_col = ""
+    rt.reorder_drag_scroll = 0u32
+    rt.reorder_drag_section = ""
+    rt.reorder_drag_row = ""
+    rt.reorder_drag_ids = Vec.new()
+    rt.reorder_drag_from = 0u64
+    rt.reorder_drag_on = false
+    rt.reorder_mac_down_active = false
+}
+
+/// Draws the rows being picked up into the drag's picture, just as they look in the list, one below the other in
+/// `tile_ctx`. Only the rows on screen can be seen flying off; the others go along all the same.
+priv fn ui_mac_draw_picked_rows(
+    mut rt: UiWindowRuntime,
+    mut ctx: RenderContext,
+    col: UiCollectionPlan,
+    places: [UiSectionPlace],
+    view: Rect,
+    content_y: f64,
+    col_names: [str],
+    col_widths: [f32],
+    scroll_x: f32
+) needs { BkHost } {
+    if col.lifted.len() == 0u64 || col.id != rt.reorder_drag_col { return }
+    rt.reorder_drag_ids = col.lifted_ids.clone()
+    let is_table = col.columns.len() > 0u64
+    let wide = is_table && mac_table_is_wide(col_widths, view.w)
+    let row_h = ui_mac_row_height(is_table)
+    for si in 0..col.sections.len() {
+        if col.sections[si].id != rt.reorder_drag_section { continue }
+        let first = col.sections[si].first_visible
+        let picked: Vec<(u64, Rect)> = Vec.new()
+        for li in 0..col.lifted.len() {
+            let i = col.lifted[li]
+            if i < first || i - first >= col.sections[si].rows.len() { continue }
+            let ry = (content_y + ui_row_y(places[si], i, row_h)).to_f32()
+            let rh = ui_row_h(places[si], i, row_h)
+            let row_r = if is_table { ui_mac_table_row_rect(view, ry, rh, wide) } else { ui_mac_row_rect_of(false, view, ry, rh) }
+            if row_r.y + row_r.h > view.y && row_r.y < view.y + view.h { picked.push((i - first, row_r)) }
+        }
+        if picked.len() == 0u64 { return }
+        let w = picked[0].1.w
+        let sys = ios_system_colors(mut ctx)
+        let req = ScrollTileRequestC.zero()
+        req.width_pt = w
+        req.height_pt = 0.0
+        for k in 0..picked.len() { req.height_pt = req.height_pt + picked[k].1.h }
+        ctx_begin_tile(mut rt.tile_ctx, ctx, req)
+        let next_y: f32 = 0.0
+        for k in 0..picked.len() {
+            let r = Rect.new(0.0, next_y, w, picked[k].1.h)
+            next_y = next_y + r.h
+            let row = col.sections[si].rows[picked[k].0].clone()
+            let i = first + picked[k].0
+            let at = picked[k].1
+            // Without a stripe a row is see-through, and NSTableView puts the list's background behind it
+            let n = if is_table { places[si].rows_before + i } else { i }
+            if !row.selected && n % 2u64 == 0u64 {
+                let layer = ctx_current_layer(rt.tile_ctx, LAYER_BASE_CHROME)
+                ctx_add_rect(mut rt.tile_ctx, layer, r, ctx.palette.canvas_bg, if wide { 0.0 } else { 6.0 }, 0.0, Color.clear())
+            }
+            if is_table {
+                let cells: Vec<str> = Vec.with_capacity(col_names.len())
+                for ci in 0..col_names.len() { cells.push(ui_row_cell_value(row, col_names[ci], ci)) }
+                let has_pic = row.image_path.len() > 0u64 || row.image_tex_id != 0u32
+                let from_x = at.x - view.x + (if scroll_x > 0.0 { scroll_x } else { 0.0 })
+                mac_table_row_inset_tile_pad(mut rt.tile_ctx, r, cells.view_of(), col_widths, n, row.selected, from_x, view.w, if has_pic { ui_mac_table_picture_pad(row) } else { 0.0 })
+                if has_pic {
+                    let pic = ui_table_row_picture(mut rt, ctx.handle, row, ctx.scale)
+                    ui_draw_table_row_picture(mut rt.tile_ctx, ui_mac_table_picture_rect(row, 18.0 - from_x, r.y, r.h), row, pic)
+                }
+            } else {
+                let pic = ui_load_photo_info(mut rt, ctx.handle, row.image_path, ui_row_picture_px(row, PLATFORM_MACOS, ctx.scale))
+                ui_mac_draw_list_row_visuals(mut rt.tile_ctx, sys, r, row, pic, n % 2u64 == 1u64)
+            }
+            rt.reorder_picked.push(ReorderDragRowC { x: at.x, y: at.y, w: at.w, h: at.h, picture_y: r.y, pressed: if i == rt.reorder_drag_from { 1u32 } else { 0u32 } })
+        }
+        rt.reorder_picture = Size.new(w, req.height_pt)
+        return
+    }
+}
+
+/// After a frame was drawn: gives VoiceOver "Move Up" and "Move Down" on every row on screen that can be moved, of all
+/// lists, begins the drag this frame picked rows up for, and tells one that is under way where its section is now.
+priv fn ui_sync_mac_reorder(mut rt: UiWindowRuntime, win_handle: u64) needs { BkHost } {
+    if rt.reorder_handles.len() > 0u64 || rt.reorder_had_native {
+        let out: Vec<NativeReorderRowC> = Vec.with_capacity(rt.reorder_handles.len())
+        for i in 0..rt.reorder_handles.len() {
+            let h = rt.reorder_handles[i].clone()
+            let area = rt.reorder_areas[h.area].clone()
+            out.push(NativeReorderRowC {
+                row_id: h.row_id,
+                col_id_hash: fnv1a_u32(area.col_id),
+                row_index: h.row_idx.to_u32(),
+                total_rows: area.count.to_u32(),
+                flags: 0u32,
+                z_index: 20,
+                x: h.row_rect.x, y: h.row_rect.y, w: h.row_rect.w, h: h.row_rect.h,
+                clip_x: area.view.x, clip_y: area.view.y, clip_w: area.view.w, clip_h: area.view.h,
+                section_hash: fnv1a_u32(area.section_id), pad1: 0u32,
+            })
+        }
+        BkHost.native_reorder_sync(win_handle, out.view_of())
+        rt.reorder_had_native = out.len() > 0u64
+    }
+    if rt.reorder_drag_col.len() == 0u64 { return }
+    let found: Vec<ReorderAreaC> = Vec.new()
+    for i in 0..rt.reorder_areas.len() {
+        let a = rt.reorder_areas[i].clone()
+        // Another page may have a list with the same id
+        if a.col_id != rt.reorder_drag_col || a.section_id != rt.reorder_drag_section || a.scroll_id != rt.reorder_drag_scroll { continue }
+        found.push(ReorderAreaC {
+            top: a.place.header_y, rows_y: a.place.rows_y, bottom: a.place.end_y, row_h: a.row_h.to_f64(),
+            view_x: a.view.x, view_y: a.view.y, view_w: a.view.w, view_h: a.view.h,
+            scroll_id: a.scroll_id, count: a.count.to_u32(),
+        })
+        BkHost.mac_set_reorder_edges(win_handle, a.place.first.to_u32(), a.place.ys.view_of())
+        break
+    }
+    if rt.reorder_drag_on {
+        BkHost.mac_track_row_reorder_drag(win_handle, found.view_of())
+        return
+    }
+    if found.len() > 0u64 && rt.reorder_picked.len() > 0u64 {
+        rt.reorder_drag_on = ctx_begin_row_drag(
+            mut rt.tile_ctx, rt.reorder_picture, fnv1a_u32(rt.reorder_drag_col), rt.reorder_drag_from.to_u32(), rt.reorder_drag_ids.len().to_u32(),
+            found.view_of(), rt.reorder_picked.view_of())
+    }
+    if !rt.reorder_drag_on { ui_forget_mac_drag(mut rt) }
+}
+
+/// Hands the page's movable rows to UIKit, which lifts, drags and drops them, and to VoiceOver.
+priv fn ui_sync_ios_reorder_rows(mut rt: UiWindowRuntime, mut ctx: RenderContext) needs { BkHost } {
+    if rt.ios_reorder_rows.len() == 0u64 && !rt.reorder_had_native { return }
+    ctx_flush_native_scroll_for_tiles(mut ctx)
+    BkHost.native_reorder_sync(ctx.handle, rt.ios_reorder_rows.view_of())
+    rt.reorder_had_native = true // a page beside this one may have had some
+    rt.ios_reorder_rows.clear()
+}
+
+priv fn ui_ios_note_reorder_row(mut rt: UiWindowRuntime, ctx: RenderContext, lay: SafeAreaLayout, col: UiCollectionPlan, li: u64, sec: UiSectionListPlan, ri: u64, r: Rect) {
+    if !col.reorderable { return }
+    let flags: u32 = (if ctx.is_light_mode { REORDER_ROW_LIGHT_MODE } else { 0u32 })
+        | (if col.reorder_edit_mode { REORDER_ROW_EDIT_MODE } else { 0u32 }) | (if rt.scrolls[li].varies { REORDER_ROW_VARIED } else { 0u32 })
+    rt.ios_reorder_rows.push(NativeReorderRowC {
+        row_id: fnv1a_u32(sec.rows[ri].full_id),
+        col_id_hash: fnv1a_u32(col.id),
+        row_index: (sec.first_visible + ri).to_u32(),
+        total_rows: sec.total_count.to_u32(),
+        flags,
+        z_index: 20,
+        x: r.x, y: r.y, w: r.w, h: r.h,
+        clip_x: 0.0, clip_y: 0.0, clip_w: lay.win_w, clip_h: lay.win_h,
+        section_hash: fnv1a_u32(sec.id), pad1: 0u32,
+    })
+}
+
+/// How wide each column of a table is in `avail_w` points, and all of them together. The first one takes what is left
+/// over. Too little room shrinks each towards its `min_width`, by its share of all that can be given up. If the minimums
+/// don't fit either, the table is wider than its pane and scrolls sideways, or in a page, which can't, they shrink too.
+priv fn ui_mac_resolve_col_widths(columns: [UiColumnPlan], avail_w: f32, in_page: bool) -> (Vec<f32>, f32) {
+    let widths: Vec<f32> = Vec.with_capacity(columns.len())
+    let mins: Vec<f32> = Vec.with_capacity(columns.len())
+    let total_w: f32 = 0.0
+    let min_total: f32 = 0.0
+    for c in columns {
+        let min_w = if c.min_width > 0.0 { c.min_width } else { 0.0 }
+        let w = if c.width > min_w { c.width } else { min_w }
+        mins.push(min_w)
+        widths.push(w)
+        min_total = min_total + min_w
+        total_w = total_w + w
+    }
+    if widths.len() == 0u64 { return (widths, 0.0) }
+    if total_w < avail_w {
+        widths[0] = widths[0] + (avail_w - total_w)
+        return (widths, avail_w)
+    }
+    if min_total < avail_w {
+        let keep = (avail_w - min_total) / (total_w - min_total)
+        for i in 0..widths.len() { widths[i] = mins[i] + (widths[i] - mins[i]) * keep }
+        return (widths, avail_w)
+    }
+    if !in_page || avail_w <= 0.0 { return (mins, min_total) }
+    for i in 0..mins.len() { mins[i] = mins[i] * (avail_w / min_total) }
+    (mins, avail_w)
+}
+
+/// What a table's tiles were drawn from. Another width of any column draws them again, also in a pane as wide as before.
+@overflow(wrap)
+priv fn ui_mac_table_tile_gen(state_gen: u64, ctx: RenderContext, col: UiCollectionPlan, col_widths: [f32], pane_w: f32, total_rows: u64) -> u64 {
+    let h = fnv1a_u32(col.sort_col) ^ (if col.sort_asc { 1u32 } else { 0u32 }) ^ (col_widths.len().to_u32() << 4u32)
+    for w in col_widths { h = (h ^ (w * 10.0).round().to_u32()) * 16777619u32 }
+    ui_tile_content_gen(state_gen, ctx.is_light_mode, ctx.prefs.is_active, ctx.prefs.increase_contrast, 1.0, pane_w, total_rows, ctx.palette.accent, ctx.palette.selection_row_bg, h)
+}
+
+/// Draws the table rows inside `body_r`; the first one of all is at `content_y`.
+priv fn ui_mac_draw_table_rows(
+    mut rt: UiWindowRuntime,
+    mut ctx: RenderContext,
+    scroll_id: str,
+    body_r: Rect,
+    col: UiCollectionPlan,
+    places: [UiSectionPlace],
+    col_names: [str],
+    col_widths: [f32],
+    content_y: f64,
+    scroll_x: f32
+) needs { BkHost } {
+    let row_h = ui_mac_row_height(true)
+    let wide = mac_table_is_wide(col_widths, body_r.w)
+    let offset = rt.scrolls[rt_ensure_scroll(mut rt, scroll_id)].mac_y.offset_f64
+    ctx_push_clip(mut ctx, body_r)
+    for si in 0..col.sections.len() {
+        let drag_area = ui_mac_note_reorder_area(mut rt, col, si, places[si], scroll_id, body_r, content_y, offset)
+        for ri in 0..col.sections[si].rows.len() {
+            let i = col.sections[si].first_visible + ri
+            let ry = (content_y + ui_row_y(places[si], i, row_h)).to_f32()
+            let rh = ui_row_h(places[si], i, row_h)
+            if ry + rh < body_r.y || ry > body_r.y + body_r.h { continue }
+            let row_r = Rect.new(body_r.x, ry, body_r.w, rh)
+            let row = col.sections[si].rows[ri]
+            let cells: Vec<str> = Vec.with_capacity(col_names.len())
+            for ci in 0..col_names.len() {
+                cells.push(ui_row_cell_value(row, col_names[ci], ci))
+            }
+            // The picture stands before the first column's text, which VoiceOver still reads
+            let has_pic = row.image_path.len() > 0u64 || row.image_tex_id != 0u32
+            mac_table_row_inset_scrolled_pad(mut ctx, row.full_id, row_r, cells.view_of(), col_widths, places[si].rows_before + i, row.selected, scroll_x, if has_pic { ui_mac_table_picture_pad(row) } else { 0.0 })
+            if has_pic {
+                let px = if scroll_x > 0.0 { scroll_x } else { 0.0 }
+                let pic = ui_table_row_picture(mut rt, ctx.handle, row, ctx.scale)
+                ui_draw_table_row_picture(mut ctx, ui_mac_table_picture_rect(row, body_r.x + 18.0 - px, ry, rh), row, pic)
+            }
+            ui_mac_cache_row_context(mut rt, mut ctx, row)
+            ui_mac_note_reorder_row(mut rt, drag_area, col.sections[si], ri, ui_mac_table_row_rect(body_r, ry, rh, wide))
+        }
+    }
+    ui_mac_draw_picked_rows(mut rt, mut ctx, col, places, body_r, content_y, col_names, col_widths, scroll_x)
+    ctx_pop_clip(mut ctx)
+}
+
+/// The part of a page's block `h` high that can be seen in `area`, for one that starts at `y` on screen.
+priv fn ui_part_on_screen(area: Rect, y: f64, h: f64) -> Rect {
+    let top = fmax_f32(y.to_f32(), area.y)
+    Rect.new(area.x, top, area.w, fmax_f32(fmin_f32((y + h).to_f32(), area.y + area.h) - top, 0.0))
+}
+
+/// Draws a list or table that scrolls in `area`, or, with `at`, one block of a page whose top is at that height on screen.
+/// Only the window's own page may use tiles: a frame that just fills tiles draws nothing else.
+/// Selected rows are in the accent colour only where the keyboard is, as they are only in the window that has it.
+priv fn ui_mac_draw_collection(
+    mut rt: UiWindowRuntime,
+    mut ctx: RenderContext,
+    area: Rect,
+    scroll_id: str,
+    col: UiCollectionPlan,
+    tiled: bool,
+    bottom: f32,
+    at: Option<f64>
+) -> bool needs { BkHost } {
+    if ui_keys_in_list(rt, col.id) { return ui_mac_draw_rows(mut rt, mut ctx, area, scroll_id, col, tiled, bottom, at) }
+    let bg = ctx.palette.selection_row_bg
+    let is_active = ctx.prefs.is_active
+    ctx.palette.selection_row_bg = ctx.palette.selection_row_unfocused_bg
+    ctx.prefs.is_active = 0u32
+    let moving = ui_mac_draw_rows(mut rt, mut ctx, area, scroll_id, col, tiled, bottom, at)
+    ctx.palette.selection_row_bg = bg
+    ctx.prefs.is_active = is_active
+    moving
+}
+
+priv fn ui_mac_draw_rows(
+    mut rt: UiWindowRuntime,
+    mut ctx: RenderContext,
+    area: Rect,
+    scroll_id: str,
+    col: UiCollectionPlan,
+    tiled: bool,
+    bottom: f32,
+    at: Option<f64>
+) -> bool needs { BkHost } {
+    let sys = ios_system_colors(mut ctx)
+    let sc_idx = rt_ensure_scroll(mut rt, scroll_id)
+    let is_tiled = tiled && at is .None && host_tiled_scroll_is_enabled()
+    // Rows of different heights are measured here, or, in a page of several blocks, were for the page's height
+    let varies = col.varies
+    let block_id = "${scroll_id}::${col.id}"
+    let is_table = col.columns.len() > 0u64
+    let places = if !varies { ui_section_places(PLATFORM_MACOS, col, ui_mac_row_height(is_table), [], []) } else if at is .Some(_) { rt_varied_places(rt, block_id, col) } else {
+        let top: f64 = if is_table { 0.0 } else { UI_MAC_LIST_TOP }
+        let view_h = area.h - bottom - (if is_table { 28.0 } else { 0.0 })
+        rt_vary_rows(mut rt, mut ctx, UiVaryAt { page_id: scroll_id.clone(), block_id: block_id.clone(), sc: sc_idx, top, view_h: view_h.to_f64(), width: if area.w > 20.0 { area.w - 20.0 } else { area.w }, is_tiled }, col, [], [])
+    }
+    let rows_end: f64 = if places.len() > 0u64 { places[places.len() - 1u64].end_y } else { 0.0 }
+
+    // Multi-column macOS table mode (when columns declared)
+    if col.columns.len() > 0u64 {
+        let header_h: f32 = 28.0
+        let row_h = ui_mac_row_height(true)
+        rt.scrolls[sc_idx].measured_row_h = row_h
+
+        let col_names: Vec<str> = Vec.with_capacity(col.columns.len())
+        let (col_widths, total_w) = ui_mac_resolve_col_widths(col.columns.view_of(), if area.w > 20.0 { area.w - 20.0 } else { area.w }, at is .Some(_))
+        let sort_idx: i64 = -1i64
+        let hdr_prefix = "__bk_ui_tbl_${col.id}"
+        for i in 0..col.columns.len() {
+            let c = col.columns[i].clone()
+            col_names.push(c.name.clone())
+            if col.has_sort && c.name == col.sort_col { sort_idx = i.to_i64() }
+            rt.col_clicks.push(UiColClickMap { hit_id: "${hdr_prefix}_col_${i}", col_id: col.id.clone(), col_name: c.name })
+        }
+
+        if at is .Some(top) {
+            // The header stays in sight while its rows do.
+            let last_y = (top + 36.0 + rows_end).to_f32() - header_h - row_h
+            let pin_y = if top > area.y.to_f64() { top.to_f32() } else { area.y }
+            let hdr_r = Rect.new(area.x, if pin_y < last_y { pin_y } else { last_y }, area.w, header_h)
+            let below = hdr_r.y + header_h
+            ui_keys_note_list(mut rt, col.id, ui_part_on_screen(area, top, rows_end + 36.0))
+            rt_settle_missing_rows(mut rt, col, places.view_of(), top + header_h.to_f64(), row_h, below.to_f64(), (area.y + area.h).to_f64())
+            ui_mac_draw_table_rows(mut rt, mut ctx, scroll_id, Rect.new(area.x, below, area.w, area.y + area.h - below), col, places.view_of(), col_names.view_of(), col_widths.view_of(), top + header_h.to_f64(), 0.0)
+            ctx_push_clip(mut ctx, Rect.new(hdr_r.x + 10.0, hdr_r.y, hdr_r.w - 20.0, header_h))
+            mac_table_header_inset_scrolled(mut ctx, hdr_prefix, hdr_r, col_names.view_of(), col_widths.view_of(), sort_idx, col.sort_asc, 0.0)
+            ctx_pop_clip(mut ctx)
+            return false
+        }
+
+        let body_r = Rect.new(area.x, area.y + header_h, area.w, if area.h > header_h { area.h - header_h } else { 1.0 })
+        let total_rows = ui_collection_row_count(col)
+        let total_h: f64 = rows_end + 16.0
+        // Where the stripes below the last row would have started, had all rows been as high as those
+        let stripes_y = rows_end - total_rows.to_f64() * row_h.to_f64()
+
+        let sc_cfg = HostedScrollConfig.both()
+        sc_cfg.top_edge_style = SCROLL_EDGE_NONE
+        sc_cfg.bottom_edge_style = SCROLL_EDGE_NONE
+        sc_cfg.line_scroll_y = row_h
+        ui_keys_note_list(mut rt, col.id, body_r)
+        sc_cfg.inset_bottom = bottom
+        rt_note_rows(mut rt, ui_shown_list(col, col.varies, block_id, sc_idx, places.view_of(), row_h, 0.0, 0.0, (body_r.h - bottom).to_f64(), UI_MAC_LIST_TOP))
+        rt_take_goals(mut rt, ctx, sc_idx, scroll_id, total_h)
+        let content_y = mac_scroll_region_2d(
+            mut ctx,
+            scroll_id,
+            body_r,
+            total_w.to_f64() + 20.0,
+            total_h,
+            sc_cfg,
+            mut rt.scrolls[sc_idx].mac_x,
+            mut rt.scrolls[sc_idx].mac_y
+        )
+        let scroll_x = rt.scrolls[sc_idx].mac_x.offset_f64.to_f32()
+        let wide = mac_table_is_wide(col_widths.view_of(), body_r.w)
+
+        if tiled && host_tiled_scroll_is_enabled() {
+            let sid = fnv1a_u32(scroll_id)
+            ctx_flush_native_scroll_for_tiles(mut ctx)
+            let cgen = ui_mac_table_tile_gen(rt.state_gen, ctx, col, col_widths.view_of(), body_r.w, total_rows)
+            if varies { cgen = rt_varied_gen(rt, block_id, cgen) }
+            let tile_w = if wide { 512.0 } else { body_r.w }
+            let tflags: u32 = if ctx.is_light_mode { TILE_BEGIN_LIGHT_MODE } else { 0u32 }
+            let reqs: [ScrollTileRequestC; 16] = [
+                ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(),
+                ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(),
+                ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(),
+                ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(),
+            ]
+            rt.scrolls[sc_idx].rows_y = 0.0
+            let n_reqs = BkHost.scroll_tiles_begin(ctx.handle, sid, cgen, tile_w, 256.0, tflags, mut reqs)
+            for ti in 0..n_reqs.to_u64() {
+                let req = reqs[ti]
+                ctx_begin_tile(mut rt.tile_ctx, ctx, req)
+                let tile_y0 = req.origin_y_pt.to_f64()
+                let tile_y1 = tile_y0 + req.height_pt.to_f64()
+                for si in 0..col.sections.len() {
+                    for ri in 0..col.sections[si].rows.len() {
+                        let i = col.sections[si].first_visible + ri
+                        let abs_i = places[si].rows_before + i
+                        let abs_y = ui_row_y(places[si], i, row_h)
+                        let rh = ui_row_h(places[si], i, row_h)
+                        if abs_y + rh.to_f64() <= tile_y0 || abs_y >= tile_y1 { continue }
+                        let row_r = Rect.new(0.0, (abs_y - tile_y0).to_f32(), req.width_pt, rh)
+                        let row_ref = col.sections[si].rows[ri]
+                        let has_img = row_ref.image_path.len() > 0u64 || row_ref.image_tex_id != 0u32
+                        let img_pad: f32 = if has_img { ui_mac_table_picture_pad(row_ref) } else { 0.0 }
+                        let cells: Vec<str> = Vec.with_capacity(col_names.len())
+                        for ci in 0..col_names.len() {
+                            cells.push(ui_row_cell_value(row_ref, col_names[ci], ci))
+                        }
+                        mac_table_row_inset_tile_pad(mut rt.tile_ctx, row_r, cells.view_of(), col_widths.view_of(), abs_i, row_ref.selected, req.origin_x_pt, body_r.w, img_pad)
+                        if has_img {
+                            let pic = ui_table_row_picture(mut rt, ctx.handle, row_ref, ctx.scale)
+                            ui_draw_table_row_picture(mut rt.tile_ctx, ui_mac_table_picture_rect(row_ref, 18.0 - req.origin_x_pt, row_r.y, rh), row_ref, pic)
+                        }
+                    }
+                }
+                // Continuing zebra stripes past total_rows inside this tile strip (continuous across horizontal tiles!)
+                let fill_i: u64 = total_rows
+                let first_empty_y = rows_end
+                if first_empty_y < tile_y1 {
+                    if tile_y0 > first_empty_y {
+                        fill_i = ((tile_y0 - stripes_y) / row_h.to_f64()).to_u64()
+                        if fill_i < total_rows { fill_i = total_rows }
+                    }
+                    let sl = ctx_current_layer(rt.tile_ctx, LAYER_BASE_CHROME)
+                    ctx_push_clip(mut rt.tile_ctx, Rect.new(0.0, 0.0, req.width_pt, req.height_pt))
+                    loop {
+                        let ay = stripes_y + fill_i.to_f64() * row_h.to_f64()
+                        if ay >= tile_y1 { break }
+                        if ay + row_h.to_f64() > tile_y0 && (fill_i % 2u64) == 1u64 {
+                            let bar = if wide { Rect.new(0.0, (ay - tile_y0).to_f32(), req.width_pt, row_h) } else { Rect.new(10.0, (ay - tile_y0).to_f32(), total_w, row_h) }
+                            ctx_add_rect(mut rt.tile_ctx, sl, bar, rt.tile_ctx.palette.alternating_row_bg, if wide { 0.0 } else { 6.0 }, 0.0, Color.clear())
+                        }
+                        fill_i = fill_i + 1u64
+                    }
+                    ctx_pop_clip(mut rt.tile_ctx)
+                }
+                let tgen = rt_tile_gen(mut rt, col, places.view_of(), 0.0, row_h, tile_y0, tile_y1, cgen)
+                let _ = ctx_commit_tile(mut rt.tile_ctx, sid, req, tgen)
+            }
+            host_scroll_tiles_end(ctx.handle, sid)
+            ui_keep_tile_pictures(mut rt, ctx.handle, col, ctx.scale)
+            rt.tiled_render_ok = true
+
+            // Register lightweight visible HitRegions & context actions (0 text shaping, 0 Metal!) when not pure tile-fill
+            if !rt.tile_fill_only {
+                ctx_push_clip(mut ctx, body_r)
+                for si in 0..col.sections.len() {
+                    let drag_area = ui_mac_note_reorder_area(mut rt, col, si, places[si], scroll_id, body_r, content_y, rt.scrolls[sc_idx].mac_y.offset_f64)
+                    for ri in 0..col.sections[si].rows.len() {
+                        let ry = (content_y + ui_row_y(places[si], col.sections[si].first_visible + ri, row_h)).to_f32()
+                        let rh = ui_row_h(places[si], col.sections[si].first_visible + ri, row_h)
+                        if ry + rh < body_r.y || ry > body_r.y + body_r.h { continue }
+                        let bg_r = ui_mac_table_row_rect(body_r, ry, rh, wide)
+                        let joined = ""
+                        for ci in 0..col_names.len() {
+                            let cv = ui_row_cell_value(col.sections[si].rows[ri], col_names[ci], ci)
+                            if cv.len() > 0u64 {
+                                joined = if joined.len() == 0u64 { cv } else { "${joined}, ${cv}" }
+                            }
+                        }
+                        let ax_lbl = if joined.len() > 0u64 { joined } else if col.sections[si].rows[ri].title.len() > 0u64 { col.sections[si].rows[ri].title.clone() } else { col.sections[si].rows[ri].full_id.clone() }
+                        let hr = HitRegion.new(col.sections[si].rows[ri].full_id, bg_r, 18, AX_ROLE_ROW, ax_lbl)
+                        hr.selected = col.sections[si].rows[ri].selected
+                        hr.cursor = CURSOR_POINTER
+                        ctx_add_hit(mut ctx, hr)
+                        ui_mac_cache_row_context(mut rt, mut ctx, col.sections[si].rows[ri])
+                        ui_mac_note_reorder_row(mut rt, drag_area, col.sections[si], ri, bg_r)
+                    }
+                }
+                ui_mac_reorder_to_bottom(mut rt, col)
+                ui_mac_draw_picked_rows(mut rt, mut ctx, col, places.view_of(), body_r, content_y, col_names.view_of(), col_widths.view_of(), scroll_x)
+                ctx_pop_clip(mut ctx)
+                let hdr_r = Rect.new(area.x, area.y, area.w, header_h)
+                mac_table_header_inset_scrolled(mut ctx, hdr_prefix, hdr_r, col_names.view_of(), col_widths.view_of(), sort_idx, col.sort_asc, scroll_x)
+            }
+            return false
+        }
+
+        if varies { rt_settle_missing_rows(mut rt, col, places.view_of(), content_y, row_h, body_r.y.to_f64(), (body_r.y + body_r.h).to_f64()) }
+        ui_mac_draw_table_rows(mut rt, mut ctx, scroll_id, body_r, col, places.view_of(), col_names.view_of(), col_widths.view_of(), content_y, scroll_x)
+        ui_mac_reorder_to_bottom(mut rt, col)
+        ctx_push_clip(mut ctx, body_r)
+        ui_mac_empty_rows(mut ctx, body_r, content_y + stripes_y, row_h, total_rows, wide)
+        ctx_pop_clip(mut ctx)
+
+        // Draw table header on top of body so rows never bleed above it
+        let hdr_r = Rect.new(area.x, area.y, area.w, header_h)
+        mac_table_header_inset_scrolled(mut ctx, hdr_prefix, hdr_r, col_names.view_of(), col_widths.view_of(), sort_idx, col.sort_asc, scroll_x)
+        return ui_mac_is_moving(rt.scrolls[sc_idx].mac_y)
+    }
+
+    // Single-column macOS virtualised list (e.g. 100,000 rows!)
+    let row_h = ui_mac_row_height(false)
+    let total_rows = ui_collection_row_count(col)
+    // Where the first section starts
+    let content_y = UI_MAC_LIST_TOP + (if at is .Some(y) { y } else {
+        rt.scrolls[sc_idx].measured_row_h = row_h
+        let total_h = rows_end + 20.0
+        rt_note_rows(mut rt, ui_shown_list(col, col.varies, block_id, sc_idx, places.view_of(), row_h, UI_MAC_LIST_TOP, 0.0, (area.h - bottom).to_f64(), UI_MAC_LIST_TOP))
+        rt_take_goals(mut rt, ctx, sc_idx, scroll_id, total_h)
+        mac_scroll_region(mut ctx, scroll_id, area, total_h, ui_mac_scroll_config(row_h, bottom), mut rt.scrolls[sc_idx].mac_y)
+    })
+    ui_keys_note_list(mut rt, col.id, if at is .Some(y) { ui_part_on_screen(area, y, rows_end + 16.0) } else { area })
+    let offset = rt.scrolls[sc_idx].mac_y.offset_f64
+    let no_names: Vec<str> = Vec.new()
+    let no_widths: Vec<f32> = Vec.new()
+
+    if tiled && host_tiled_scroll_is_enabled() {
+        let sid = fnv1a_u32(scroll_id)
+        ctx_flush_native_scroll_for_tiles(mut ctx)
+        let cgen = ui_tile_content_gen(rt.state_gen, ctx.is_light_mode, ctx.prefs.is_active, ctx.prefs.increase_contrast, 1.0, area.w, total_rows, ctx.palette.accent, ctx.palette.selection_row_bg, (col.sections_sig >> 32u64).to_u32())
+        if varies { cgen = rt_varied_gen(rt, block_id, cgen) }
+        let tflags: u32 = if ctx.is_light_mode { TILE_BEGIN_LIGHT_MODE } else { 0u32 }
+        let reqs: [ScrollTileRequestC; 16] = [
+            ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(),
+            ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(),
+            ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(),
+            ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(), ScrollTileRequestC.zero(),
+        ]
+        rt.scrolls[sc_idx].rows_y = 8.0
+        let n_reqs = BkHost.scroll_tiles_begin(ctx.handle, sid, cgen, area.w, 256.0, tflags, mut reqs)
+        for ti in 0..n_reqs.to_u64() {
+            let req = reqs[ti]
+            ctx_begin_tile(mut rt.tile_ctx, ctx, req)
+            let tlayer = ctx_current_layer(rt.tile_ctx, LAYER_BASE_CHROME)
+            let tile_y0 = req.origin_y_pt.to_f64()
+            let tile_y1 = tile_y0 + req.height_pt.to_f64()
+            for si in 0..col.sections.len() {
+                let header_y = UI_MAC_LIST_TOP + places[si].header_y
+                if col.sections[si].header.len() > 0u64 && header_y + 24.0 > tile_y0 && header_y < tile_y1 {
+                    let _ = ctx_add_text_truncated(mut rt.tile_ctx, tlayer, col.sections[si].header, 18.0, (header_y - tile_y0).to_f32() + 4.0, req.width_pt - 36.0, 12.0, 600u32, false, rt.tile_ctx.palette.text_secondary, VIBRANCY_NONE)
+                }
+                for ri in 0..col.sections[si].rows.len() {
+                    let i = col.sections[si].first_visible + ri
+                    let abs_y = UI_MAC_LIST_TOP + ui_row_y(places[si], i, row_h)
+                    let rh = ui_row_h(places[si], i, row_h)
+                    if abs_y + rh.to_f64() <= tile_y0 || abs_y >= tile_y1 { continue }
+                    let row_r = ui_mac_row_rect_of(false, Rect.new(0.0, 0.0, req.width_pt, 0.0), (abs_y - tile_y0).to_f32(), rh)
+                    let rref = col.sections[si].rows[ri]
+                    let pic = ui_load_photo_info(mut rt, ctx.handle, rref.image_path, ui_row_picture_px(rref, PLATFORM_MACOS, ctx.scale))
+                    ui_mac_draw_list_row_visuals(mut rt.tile_ctx, sys, row_r, rref, pic, (i % 2u64) == 1u64)
+                }
+            }
+            let tgen = rt_tile_gen(mut rt, col, places.view_of(), UI_MAC_LIST_TOP, row_h, tile_y0, tile_y1, cgen)
+            let _ = ctx_commit_tile(mut rt.tile_ctx, sid, req, tgen)
+        }
+        host_scroll_tiles_end(ctx.handle, sid)
+        ui_keep_tile_pictures(mut rt, ctx.handle, col, ctx.scale)
+        rt.tiled_render_ok = true
+
+        // Lightweight visible HitRegions & context actions (0 text shaping, 0 Metal!)
+        if !rt.tile_fill_only {
+            ctx_push_clip(mut ctx, area)
+            for si in 0..col.sections.len() {
+                let hy = (content_y + places[si].header_y).to_f32()
+                if col.sections[si].header.len() > 0u64 && hy + 24.0 >= area.y && hy <= area.y + area.h {
+                    // The tile has the header's pixels: this is where VoiceOver finds it
+                    let hits = ctx.hit_regions.len()
+                    ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(area.x + 18.0, hy + 4.0, fmax_f32(area.w - 36.0, 0.0), 15.0), col.sections[si].header)
+                    ctx_mark_heading(mut ctx, hits)
+                }
+                let drag_area = ui_mac_note_reorder_area(mut rt, col, si, places[si], scroll_id, area, content_y, offset)
+                for ri in 0..col.sections[si].rows.len() {
+                    let ry = (content_y + ui_row_y(places[si], col.sections[si].first_visible + ri, row_h)).to_f32()
+                    let rh = ui_row_h(places[si], col.sections[si].first_visible + ri, row_h)
+                    if ry + rh < area.y || ry > area.y + area.h { continue }
+                    let row_r = ui_mac_row_rect_of(false, area, ry, rh)
+                    ui_mac_register_list_row_region(mut rt, mut ctx, row_r, col.sections[si].rows[ri])
+                    ui_mac_note_reorder_row(mut rt, drag_area, col.sections[si], ri, row_r)
+                }
+            }
+            ui_mac_reorder_to_bottom(mut rt, col)
+            ui_mac_draw_picked_rows(mut rt, mut ctx, col, places.view_of(), area, content_y, no_names.view_of(), no_widths.view_of(), 0.0)
+            ctx_pop_clip(mut ctx)
+        }
+        return false
+    }
+
+    if varies || at is .Some(_) { rt_settle_missing_rows(mut rt, col, places.view_of(), content_y, row_h, area.y.to_f64(), (area.y + area.h).to_f64()) }
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let header_x = area.x + (if at is .Some(_) { 14.0 } else { 18.0 }) // in line with a form's titles
+    ctx_push_clip(mut ctx, area)
+    for si in 0..col.sections.len() {
+        let hy = (content_y + places[si].header_y).to_f32()
+        if col.sections[si].header.len() > 0u64 && hy + 24.0 >= area.y && hy <= area.y + area.h {
+            let hits = ctx.hit_regions.len()
+            let _ = ctx_add_text_truncated(mut ctx, layer, col.sections[si].header, header_x, hy + 4.0, area.x + area.w - 18.0 - header_x, 12.0, 600u32, false, ctx.palette.text_secondary, VIBRANCY_NONE)
+            ctx_mark_heading(mut ctx, hits)
+        }
+        let drag_area = ui_mac_note_reorder_area(mut rt, col, si, places[si], scroll_id, area, content_y, offset)
+        for ri in 0..col.sections[si].rows.len() {
+            let i = col.sections[si].first_visible + ri
+            let ry = (content_y + ui_row_y(places[si], i, row_h)).to_f32()
+            let rh = ui_row_h(places[si], i, row_h)
+            if ry + rh < area.y || ry > area.y + area.h { continue }
+            let row_r = ui_mac_row_rect_of(false, area, ry, rh)
+            let rref = col.sections[si].rows[ri]
+            let pic = ui_load_photo_info(mut rt, ctx.handle, rref.image_path, ui_row_picture_px(rref, PLATFORM_MACOS, ctx.scale))
+            ui_mac_draw_list_row_visuals(mut ctx, sys, row_r, rref, pic, (i % 2u64) == 1u64)
+            ui_mac_register_list_row_region(mut rt, mut ctx, row_r, rref)
+            ui_mac_note_reorder_row(mut rt, drag_area, col.sections[si], ri, row_r)
+        }
+    }
+    if at is .None { ui_mac_reorder_to_bottom(mut rt, col) }
+    ui_mac_draw_picked_rows(mut rt, mut ctx, col, places.view_of(), area, content_y, no_names.view_of(), no_widths.view_of(), 0.0)
+    ctx_pop_clip(mut ctx)
+    at is .None && ui_mac_is_moving(rt.scrolls[sc_idx].mac_y)
+}
+
+/// The key (see `ui_key`) of the first text field with this id in the app's words, "" without one.
+priv fn ui_field_key(sections: [UiFormSectionPlan], id: str) -> str {
+    for si in 0..sections.len() {
+        for ci in 0..sections[si].controls.len() {
+            let c = sections[si].controls[ci]
+            if (c.kind == UI_CTRL_TEXT_FIELD || c.kind == UI_CTRL_TEXT_AREA) && ui_key_id(c.id) == id { return c.id.clone() }
+        }
+    }
+    ""
+}
+
+/// The same on a page.
+priv fn ui_page_field_key(page: UiPagePlan, id: str) -> str {
+    for b in page.blocks { if b.kind == UI_BLOCK_FORM { return ui_field_key(page.form_sections.view_of(), id) } }
+    ""
+}
+
+/// The field that `fx.focus_field` means on the Mac, where several can have the id: the one in the sheet or the cover, which
+/// hide the rest of the window, or else the page's, and then the inspector's.
+pub fn ui_mac_field_key(plan: UiPlan, is_settings_window: bool, inspector_visible: bool, id: str) -> str {
+    if is_settings_window { return ui_field_key(plan.settings.page.form_sections.view_of(), id) }
+    if plan.sheet.open { return ui_field_key(plan.sheet.form_sections.view_of(), id) }
+    if plan.cover.open { return ui_field_key(plan.cover.form_sections.view_of(), id) }
+    let di = ui_find_active_dest(plan, true)
+    if di < 0i64 { return "" }
+    let dest = plan.destinations[di.to_u64()]
+    let n = dest.pushed_pages.len()
+    let key = if n > 0u64 { ui_page_field_key(dest.pushed_pages[n - 1u64], id) } else { ui_page_field_key(dest.root_page, id) }
+    if key.len() == 0u64 && dest.has_detail && inspector_visible { key = ui_page_field_key(dest.detail_page, id) }
+    key
+}
+
+/// Does `fx.focus_field` and `fx.unfocus` once the frame is out: a field that came with the same update is there now, and
+/// one that went with it is not.
+priv fn ui_apply_focus(mut rt: UiWindowRuntime, handle: u64, plan: UiPlan, is_settings_window: bool, inspector_visible: bool) needs { BkHost } {
+    if rt.needs_settle { return } // the frame may be older than the request
+    if rt.unfocus_req { ios_text_unfocus_all(handle) }
+    rt.unfocus_req = false
+    if rt.focus_field_req.len() == 0u64 { return }
+    // The Settings window about to open may have the field, and is in front then
+    if !rt.want_open_settings || ui_mac_field_key(plan, true, false, rt.focus_field_req).len() == 0u64 {
+        ios_text_focus(handle, ui_mac_field_key(plan, is_settings_window, inspector_visible, rt.focus_field_req))
+    }
+    if !rt.want_open_settings { rt.focus_field_req = "" }
+}
+
+priv fn ui_mac_draw_page(
+    mut rt: UiWindowRuntime,
+    mut ctx: RenderContext,
+    win_handle: u64,
+    area: Rect,
+    page: UiPagePlan,
+    in_inspector: bool,
+    tiled: bool,
+    bottom: f32
+) -> bool needs { BkHost } {
+    let hero_h = ui_page_hero_height(PLATFORM_MACOS, page)
+    if hero_h > 0.0 {
+        let with_hero = ui_page_with_hero_in(mut rt, page, ui_mac_form_box_w(area.w, in_inspector) - 20.0)
+        return ui_mac_draw_blocks(mut rt, mut ctx, win_handle, area, with_hero, ui_page_hero_height(PLATFORM_MACOS, with_hero), in_inspector, tiled, bottom)
+    }
+    ui_mac_draw_blocks(mut rt, mut ctx, win_handle, area, page, 0.0, in_inspector, tiled, bottom)
+}
+
+/// Draws a page's blocks in the order they were declared. One alone fills `area` and scrolls itself; several scroll as
+/// one page, which is drawn without tiles.
+priv fn ui_mac_draw_blocks(
+    mut rt: UiWindowRuntime,
+    mut ctx: RenderContext,
+    win_handle: u64,
+    area: Rect,
+    page: UiPagePlan,
+    hero_h: f64,
+    in_inspector: bool,
+    tiled: bool,
+    bottom: f32
+) -> bool needs { BkHost } {
+    let n = page.blocks.len()
+    if n == 0u64 { return false }
+    if n == 1u64 && page.blocks[0].kind == UI_BLOCK_EMPTY {
+        ui_mac_draw_empty_state(mut ctx, Rect.new(area.x, area.y, area.w, area.h - bottom), page.empty_state)
+        return false
+    }
+    let page_id = ui_page_scroll_id(page)
+    let sc_idx = rt_page_scroll(mut rt, page)
+    rt.scrolls[sc_idx].last_viewport_h = area.h
+    if n == 1u64 {
+        let b = page.blocks[0].clone()
+        if b.kind == UI_BLOCK_COLLECTION { return ui_mac_draw_collection(mut rt, mut ctx, area, page_id, page.collections[b.first], tiled, bottom, .None) }
+        if b.kind == UI_BLOCK_GRID { return ui_mac_draw_grid(mut rt, mut ctx, area, page, page.grids[b.first], in_inspector, bottom, .None) }
+        let size = ui_mac_form_size(mut ctx, page.form_sections.view_of(), area.w, in_inspector)
+        return ui_mac_draw_form_sections(mut rt, mut ctx, win_handle, area, page_id, page.form_sections.view_of(), size, in_inspector, bottom, .None)
+    }
+
+    let heights: Vec<f64> = Vec.with_capacity(n)
+    let form_sizes: Vec<UiMacFormSize> = Vec.new()
+    let total_h: f64 = 0.0
+    // Beside a form, rows line up with its boxes
+    let list_r = area
+    for i in 0..n {
+        if page.blocks[i].kind == UI_BLOCK_FORM && !in_inspector { list_r = Rect.new(area.x + 10.0, area.y, area.w - 20.0, area.h) }
+    }
+    for i in 0..n {
+        let b = page.blocks[i].clone()
+        let h = if b.kind == UI_BLOCK_COLLECTION {
+            ui_mac_note_block_rows(mut rt, mut ctx, page.collections[b.first], sc_idx, page_id, list_r.w, total_h, (area.h - bottom).to_f64())
+        } else if b.kind == UI_BLOCK_FORM {
+            let size = ui_mac_form_size(mut ctx, page.form_sections[b.first..b.end], area.w, in_inspector)
+            let form_h = size.h.to_f64()
+            form_sizes.push(move size)
+            ui_note_form_height(mut rt, page, b, hero_h, form_h)
+            form_h
+        } else if b.kind == UI_BLOCK_GRID {
+            let grid = page.grids[b.first]
+            let w = ui_mac_form_box_w(area.w, in_inspector)
+            ui_note_grid_place(mut rt, page, grid, w, total_h)
+            rt_note_grid_rows(mut rt, page, grid, sc_idx, ui_grid_layout(w, grid.min_tile_w, false), total_h, (area.h - bottom).to_f64())
+            ui_grid_height(ui_grid_layout(w, grid.min_tile_w, false), grid.total_count)
+        } else {
+            let known = ui_empty_state_height(PLATFORM_MACOS)
+            let needs_h = (ui_mac_empty_fit(mut ctx, area.w, page.empty_state).h + 48.0).to_f64()
+            let least = if needs_h > known { needs_h } else { known }
+            rt_set_block_height(mut rt, ui_empty_block_id(page), least - known)
+            let left = (area.h - bottom).to_f64() - total_h
+            if i + 1u64 == n && left > least { left } else { least }
+        }
+        heights.push(h)
+        total_h = total_h + h
+    }
+
+    let end_pad: f64 = if page.blocks[n - 1u64].kind == UI_BLOCK_EMPTY { 0.0 } else { 12.0 }
+    ui_scroll_to_kept(mut rt, sc_idx, total_h + end_pad, (area.h - bottom).to_f64())
+    rt_take_goals(mut rt, ctx, sc_idx, page_id, total_h + end_pad)
+    let y = mac_scroll_region(mut ctx, page_id, area, total_h + end_pad, ui_mac_scroll_config(37.0, bottom), mut rt.scrolls[sc_idx].mac_y)
+    ctx_untile_last_scroll(mut ctx)
+
+    ctx_push_clip(mut ctx, area)
+    let moving = ui_mac_is_moving(rt.scrolls[sc_idx].mac_y)
+    let form_i: u64 = 0u64
+    for i in 0..n {
+        let b = page.blocks[i].clone()
+        let on_screen = y + heights[i] > area.y.to_f64() && y < (area.y + area.h).to_f64()
+        if b.kind == UI_BLOCK_FORM {
+            // Out of sight too: its AppKit controls stay where the page puts them, and a field being typed in keeps the focus
+            if ui_mac_draw_form_sections(mut rt, mut ctx, win_handle, area, ui_form_block_id(page, b.first), page.form_sections[b.first..b.end], form_sizes[form_i], in_inspector, 0.0, .Some(y)) { moving = true }
+            form_i = form_i + 1u64
+        } else if b.kind == UI_BLOCK_COLLECTION {
+            let is_table = page.collections[b.first].columns.len() > 0u64
+            if is_table && i + 1u64 == n {
+                // Like a table that fills what is left of its window: under the last block, the stripes run to the bottom
+                let rows = ui_collection_row_count(page.collections[b.first])
+                ui_mac_empty_rows(mut ctx, list_r, y + heights[i] - 8.0 - rows.to_f64() * ui_mac_row_height(true).to_f64(), ui_mac_row_height(true), rows, false)
+            }
+            if on_screen { let _ = ui_mac_draw_collection(mut rt, mut ctx, list_r, page_id, page.collections[b.first], false, 0.0, .Some(y)) }
+            if on_screen && i + 1u64 == n { ui_mac_reorder_to_bottom(mut rt, page.collections[b.first]) }
+        } else if b.kind == UI_BLOCK_GRID {
+            if on_screen { let _ = ui_mac_draw_grid(mut rt, mut ctx, area, page, page.grids[b.first], in_inspector, 0.0, .Some(y)) }
+        } else if on_screen {
+            ui_mac_draw_empty_state(mut ctx, Rect.new(area.x, y.to_f32(), area.w, heights[i].to_f32()), page.empty_state)
+        }
+        y = y + heights[i]
+    }
+    ctx_pop_clip(mut ctx)
+    moving
+}
+
+/// Helper for packing UTF-8 string slices into a byte buffer for Mac hosted C structs.
+priv fn ui_pack_str(mut buf: Vec<u8>, s: str) -> (u32, u32) {
+    let off = buf.len().to_u32()
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() { buf.push(bs[i]) }
+    (off, bs.len().to_u32())
+}
+
+priv fn ui_color_to_argb(c: Color) -> u32 {
+    let a = (if c.a < 0.0 { 0.0 } else if c.a > 1.0 { 1.0 } else { c.a } * 255.0).round().to_u32()
+    let r = (if c.r < 0.0 { 0.0 } else if c.r > 1.0 { 1.0 } else { c.r } * 255.0).round().to_u32()
+    let g = (if c.g < 0.0 { 0.0 } else if c.g > 1.0 { 1.0 } else { c.g } * 255.0).round().to_u32()
+    let b = (if c.b < 0.0 { 0.0 } else if c.b > 1.0 { 1.0 } else { c.b } * 255.0).round().to_u32()
+    (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+/// Syncs the real AppKit floating Liquid Glass player bar on macOS (`NSGlassEffectView` / `NSVisualEffectView`).
+priv fn ui_mac_sync_hosted_accessory(mut rt: UiWindowRuntime, win: Window, plan: UiPlan) needs { BkHost } {
+    let acc = plan.accessory
+    let strs: Vec<u8> = Vec.new()
+    if !acc.visible || plan.cover.open {
+        let cfg = MacAccessoryConfigC {
+            visible: 0u32, flags: 0u32,
+            content_x: 0.0, content_w: 0.0, progress_01: -1.0, tint_argb: 0u32,
+            title_off: 0u32, title_len: 0u32, subtitle_off: 0u32, subtitle_len: 0u32,
+            artwork_off: 0u32, artwork_len: 0u32, placeholder_off: 0u32, placeholder_len: 0u32,
+            btn1_sym_off: 0u32, btn1_sym_len: 0u32, btn1_lbl_off: 0u32, btn1_lbl_len: 0u32,
+            btn2_sym_off: 0u32, btn2_sym_len: 0u32, btn2_lbl_off: 0u32, btn2_lbl_len: 0u32,
+            artwork_tex: 0u32,
+        }
+        mac_accessory_sync(win.handle, cfg, strs.view_of())
+        return
+    }
+    let t = ui_pack_str(mut strs, acc.title)
+    let sub = ui_pack_str(mut strs, acc.subtitle)
+    // The bar's picture takes the same way as every other one, with its size limit, its retries and its cache.
+    let art_tex: u32 = if acc.artwork_path.len() > 0u64 {
+        ui_load_photo_info(mut rt, win.handle, acc.artwork_path, ui_photo_cover_px(40.0, 40.0, win.scale)).0
+    } else {
+        acc.artwork_tex_id
+    }
+    let art = ui_pack_str(mut strs, acc.artwork_path)
+    let ph = ui_pack_str(mut strs, acc.placeholder_symbol)
+    let b1s = ui_pack_str(mut strs, acc.primary_symbol)
+    let b1l = ui_pack_str(mut strs, acc.primary_label)
+    let b2s = ui_pack_str(mut strs, acc.secondary_symbol)
+    let b2l = ui_pack_str(mut strs, acc.secondary_label)
+    let fl: u32 = (if win.prefs.is_dark == 0u32 { 1u32 } else { 0u32 })
+        | (if acc.has_primary { 2u32 } else { 0u32 })
+        | (if acc.has_secondary { 4u32 } else { 0u32 })
+        | (if acc.has_tint { 8u32 } else { 0u32 })
+        | (if acc.can_seek && acc.progress_01 >= 0.0 { 16u32 } else { 0u32 })
+    let cx = if rt.last_content_r.w > 1.0 { rt.last_content_r.x } else { 0.0 }
+    let cw = if rt.last_content_r.w > 1.0 { rt.last_content_r.w } else { win.width_pt }
+    let cfg = MacAccessoryConfigC {
+        visible: 1u32,
+        flags: fl,
+        content_x: cx,
+        content_w: cw,
+        progress_01: acc.progress_01,
+        tint_argb: if acc.has_tint { ui_color_to_argb(acc.tint) } else { 0u32 },
+        title_off: t.0, title_len: t.1,
+        subtitle_off: sub.0, subtitle_len: sub.1,
+        artwork_off: art.0, artwork_len: art.1,
+        placeholder_off: ph.0, placeholder_len: ph.1,
+        btn1_sym_off: b1s.0, btn1_sym_len: b1s.1,
+        btn1_lbl_off: b1l.0, btn1_lbl_len: b1l.1,
+        btn2_sym_off: b2s.0, btn2_sym_len: b2s.1,
+        btn2_lbl_off: b2l.0, btn2_lbl_len: b2l.1,
+        artwork_tex: art_tex,
+    }
+    mac_accessory_sync(win.handle, cfg, strs.view_of())
+}
+
+/// Syncs the real AppKit modal Now Playing cover header & hides toolbar/splitView while open (Blocker 3, #12).
+priv fn ui_mac_sync_hosted_cover(mut rt: UiWindowRuntime, win: Window, plan: UiPlan) needs { BkHost } {
+    let strs: Vec<u8> = Vec.new()
+    if !plan.cover.open {
+        if rt.cover_was_open {
+            let cfg = MacCoverConfigC { open: 0u32, flags: 0u32, title_off: 0u32, title_len: 0u32 }
+            mac_cover_sync(win.handle, cfg, strs.view_of())
+            rt.cover_was_open = false
+        }
+        return
+    }
+    let ts = ui_pack_str(mut strs, plan.cover.title)
+    let fl: u32 = (if win.prefs.is_dark == 0u32 { 1u32 } else { 0u32 })
+    let cfg = MacCoverConfigC { open: 1u32, flags: fl, title_off: ts.0, title_len: ts.1 }
+    mac_cover_sync(win.handle, cfg, strs.view_of())
+    rt.cover_was_open = true
+}
+
+/// Notes the width a grid's tiles have, which the next `draw` needs to know how many there are in a row, and how far down its
+/// page it starts.
+priv fn ui_note_grid_place(mut rt: UiWindowRuntime, page: UiPagePlan, grid: UiGridPlan, w: f32, top: f64, before: Option<f64> = .None) {
+    let i = rt_ensure_scroll(mut rt, ui_list_block_id(page, grid.id))
+    let old_w = rt.scrolls[i].last_viewport_w
+    // Even a fraction of a point can change the column count. The next draw builds tiles for the new width.
+    if old_w != w {
+        rt.needs_settle = true
+        if old_w > 0.0 {
+            // The old geometry belongs to the offset before any preceding list was remeasured.
+            let at = before ?? ui_scroll_offset(rt, rt_ensure_scroll(mut rt, ui_page_scroll_id(page)))
+            ui_keep_grid_place(mut rt, at, i, grid, old_w, w, top)
+        }
+    }
+    rt.scrolls[i].last_viewport_w = w
+    rt.scrolls[i].top = top
+}
+
+priv fn ui_scroll_offset(rt: UiWindowRuntime, sc: u64) -> f64 {
+    if rt.platform == PLATFORM_MACOS { rt.scrolls[sc].mac_y.offset_f64 } else { rt.scrolls[sc].ios_y.offset_y_f64 }
+}
+
+/// Another width puts another number of tiles in a row, and makes each row higher or lower. Finds where the page has to go to
+/// keep the tiles at the top of the screen, or what is below the grid. `ui_scroll_to_kept` goes there.
+priv fn ui_keep_grid_place(mut rt: UiWindowRuntime, at: f64, i: u64, grid: UiGridPlan, old_w: f32, w: f32, top: f64) {
+    let from = ui_grid_layout(old_w, grid.min_tile_w, rt.platform != PLATFORM_MACOS)
+    let to = ui_grid_layout(w, grid.min_tile_w, rt.platform != PLATFORM_MACOS)
+    let into = at - rt.scrolls[i].top - UI_GRID_TOP
+    let old_h = ui_grid_height(from, grid.total_count)
+    if into < -0.5001 || grid.total_count == 0u64 { return }
+    if into >= old_h - UI_GRID_TOP - 0.5001 {
+        rt.grid_go = .Some((i, at + top - rt.scrolls[i].top + ui_grid_height(to, grid.total_count) - old_h))
+        return
+    }
+    if (rt.scrolls[i].keep_offset - at).abs() > 1.0 {
+        // A goal rounds to the nearest point. A tile less than half a point below the edge is still the top tile.
+        let stride = from.row_stride.to_f64()
+        let row = ((into + 0.5001) / stride).floor()
+        rt.scrolls[i].keep_item = row.to_u64() * from.cols
+        rt.scrolls[i].keep_part = into / stride - row
+    }
+    let row = (rt.scrolls[i].keep_item / to.cols).to_f64() + rt.scrolls[i].keep_part
+    rt.grid_go = .Some((i, top + UI_GRID_TOP + row * to.row_stride.to_f64()))
+}
+
+/// Before a page's scroll region is made: scrolls it to where `ui_keep_grid_place` found its grid's tiles.
+priv fn ui_scroll_to_kept(mut rt: UiWindowRuntime, sc: u64, content_h: f64, view_h: f64) {
+    let .Some(go) = rt.grid_go else { return }
+    rt.grid_go = .None
+    let before = ui_scroll_offset(rt, sc)
+    if rt.platform == PLATFORM_MACOS {
+        scroll_set_bounds_f64(mut rt.scrolls[sc].mac_y, content_h, view_h)
+        scroll_set_offset(mut rt.scrolls[sc].mac_y, go.1, false)
+    } else {
+        rt.scrolls[sc].ios_y.max_scroll = if content_h > view_h { (content_h - view_h).to_f32() } else { 0.0 }
+        touch_scroll_set_offset(mut rt.scrolls[sc].ios_y, go.1, false)
+    }
+    let after = ui_scroll_offset(rt, sc)
+    rt.scrolls[go.0].keep_offset = after
+    // A width change moves the app's destination by the same amount as the tiles.
+    rt.scrolls[sc].land = rt.scrolls[sc].land + (after - before)
+}
+
+/// Draws a grid that scrolls in `area`, or, with `at`, one block of a page whose top is at that height on screen. Its
+/// tiles line up with a form's boxes.
+priv fn ui_mac_draw_grid(
+    mut rt: UiWindowRuntime,
+    mut ctx: RenderContext,
+    area: Rect,
+    page: UiPagePlan,
+    grid: UiGridPlan,
+    in_inspector: bool,
+    bottom: f32,
+    at: Option<f64>
+) -> bool needs { BkHost } {
+    let w = ui_mac_form_box_w(area.w, in_inspector)
+    let left = area.x + (area.w - w) * 0.5
+    if at is .None { ui_note_grid_place(mut rt, page, grid, w, 0.0) }
+    let gm = ui_grid_layout(w, grid.min_tile_w, false)
+    let page_id = ui_page_scroll_id(page)
+    let sc_idx = rt_ensure_scroll(mut rt, page_id)
+    let content_y = if at is .Some(y) { y } else {
+        ui_scroll_to_kept(mut rt, sc_idx, ui_grid_height(gm, grid.total_count) + 4.0, (area.h - bottom).to_f64())
+        rt_note_grid_rows(mut rt, page, grid, sc_idx, gm, 0.0, (area.h - bottom).to_f64())
+        rt_take_goals(mut rt, ctx, sc_idx, page_id, ui_grid_height(gm, grid.total_count) + 4.0)
+        mac_scroll_region(mut ctx, page_id, area, ui_grid_height(gm, grid.total_count) + 4.0, ui_mac_scroll_config(gm.row_stride * 0.5, bottom), mut rt.scrolls[sc_idx].mac_y)
+    }
+
+    ui_keys_note_list(mut rt, grid.id, if at is .Some(y) { ui_part_on_screen(area, y, ui_grid_height(gm, grid.total_count)) } else { area })
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let max_px = ui_photo_cover_px(gm.tile_w, gm.art_h, ctx.scale)
+    ctx_push_clip(mut ctx, area)
+    for ii in 0..grid.items.len() {
+        let item = grid.items[ii]
+        let row_i = item.index / gm.cols
+        let col_i = item.index % gm.cols
+        let tx = left + col_i.to_f32() * (gm.tile_w + gm.gap)
+        let ty = (content_y + UI_GRID_TOP + row_i.to_f64() * gm.row_stride.to_f64()).to_f32()
+        if ty + gm.row_stride < area.y || ty > area.y + area.h { continue }
+
+        let art_r = Rect.new(tx, ty, gm.tile_w, gm.art_h)
+        let tile_r = Rect.new(tx, ty, gm.tile_w, gm.art_h + gm.label_h)
+
+        if item.selected {
+            ctx_add_rect(mut ctx, layer, Rect.new(art_r.x - 3.0, art_r.y - 3.0, art_r.w + 6.0, art_r.h + 6.0), Color.clear(), 11.0, 2.5, ctx.palette.accent)
+        }
+
+        let tex_id: u32 = 0u32
+        let tex_w: f32 = gm.tile_w
+        let tex_h: f32 = gm.art_h
+        if item.image_path.len() > 0u64 {
+            let pic = ui_load_photo_info(mut rt, ctx.handle, item.image_path, max_px)
+            tex_id = pic.0
+            tex_w = pic.1
+            tex_h = pic.2
+        } else if item.image_tex_id != 0u32 {
+            tex_id = item.image_tex_id
+        }
+
+        if tex_id != 0u32 {
+            if item.image_fit {
+                ctx_add_image_fit(mut ctx, layer, art_r, tex_id, tex_w, tex_h, 8.0, 1.0)
+            } else {
+                ctx_add_image_fill(mut ctx, layer, art_r, tex_id, tex_w, tex_h, 8.0, 1.0)
+            }
+        } else {
+            ctx_add_rect(mut ctx, layer, art_r, ctx.palette.surface_subtle, 8.0, 0.0, Color.clear())
+            let sym = if item.placeholder_symbol.len() > 0u64 { item.placeholder_symbol } else { "photo" }
+            ctx_add_symbol(mut ctx, layer, sym, rect_center_x(art_r), rect_center_y(art_r), gm.tile_w * 0.24, 400u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
+        }
+
+        ctx_push_decorative(mut ctx)
+        if item.badge.len() > 0u64 {
+            let bm = ctx_measure_text(mut ctx, item.badge, 10.5, 600u32, false)
+            let bw = bm.w + 12.0
+            let bh: f32 = 18.0
+            let br = Rect.new(art_r.x + art_r.w - bw - 6.0, art_r.y + 6.0, bw, bh)
+            ctx_add_rect_over_images(mut ctx, layer, br, Color.rgba(0.0, 0.0, 0.0, 0.68), 9.0)
+            let _ = ctx_add_text(mut ctx, layer, item.badge, br.x + 6.0, br.y + (bh - bm.h) * 0.5, 10.5, 600u32, false, Color.white(0.98), VIBRANCY_NONE)
+        }
+        if item.title.len() > 0u64 {
+            let _ = ctx_add_text_truncated(mut ctx, layer, item.title, tx, ty + gm.art_h + 6.0, gm.tile_w, 13.0, 500u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+        }
+        if item.subtitle.len() > 0u64 {
+            let _ = ctx_add_text_truncated(mut ctx, layer, item.subtitle, tx, ty + gm.art_h + 23.0, gm.tile_w, 11.5, 400u32, false, ctx.palette.text_secondary, VIBRANCY_NONE)
+        }
+        ctx_pop_decorative(mut ctx)
+
+        // Rich VoiceOver label joining title, subtitle, and badge (#13); normal Mac arrow pointer (#16)
+        let ax_lbl = ui_row_ax_label(item.title, item.subtitle, item.badge)
+        let hr = HitRegion.new(item.full_id, tile_r, 20, AX_ROLE_BUTTON, if ax_lbl.len() > 0u64 { ax_lbl } else { item.id })
+        hr.selected = item.selected
+        hr.cursor = CURSOR_ARROW
+        ctx_add_hit(mut ctx, hr)
+        if item.context_actions.len() > 0u64 {
+            let acts: Vec<UiSwipePlan> = Vec.new()
+            for ai in 0..item.context_actions.len() { acts.push(item.context_actions[ai].clone()) }
+            rt.row_contexts.push(UiRowContextCache { full_id: item.full_id.clone(), actions: move acts })
+        }
+    }
+    ctx_pop_clip(mut ctx)
+    at is .None && ui_mac_is_moving(rt.scrolls[sc_idx].mac_y)
+}
+
+/// What the player bar covers at the bottom of the page.
+priv fn ui_mac_bar_inset(plan: UiPlan) -> f32 {
+    if plan.accessory.visible { 76.0 } else { 0.0 }
+}
+
+/// Shows the plan's sheet, a window of its own over the page or over a cover. `true` while something in it moves.
+priv fn ui_mac_draw_sheet(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: Window, plan: UiPlan) -> bool needs { BkHost } {
+    let moving = false
+    // Form buttons travel in the same queue as edits. Only the app closes the sheet.
+    if plan.sheet.open || rt.sheet_surface != 0u32 {
+        let sheet = plan.sheet.clone()
+        let previous = rt.sheet_surface
+        rt.sheet_surface = 0u32
+        let size = ui_mac_form_size(mut ctx, sheet.form_sections.view_of(), MAC_SHEET_W, false)
+        let flags = mac_sheet_flags(sheet.confirm_enabled, sheet.cancel_id.len() > 0u64) | MAC_SHEET_QUEUE_ACTIONS
+        let (ready, _) = mac_begin_sheet_surface(
+            mut ctx, sheet.id, sheet.title, size.h,
+            if sheet.has_confirm { sheet.confirm_title } else { "" }, sheet.open, flags
+        )
+        if ready {
+            rt.sheet_surface = ctx.surface_id
+            let area = Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h)
+            if ui_mac_draw_form_sections(mut rt, mut ctx, win.handle, area, "__bk_mac_sheet_form", sheet.form_sections.view_of(), size, false, 0.0, .None) { moving = true }
+            mac_sheet_end(mut ctx)
+        }
+        if previous != rt.sheet_surface { rt.pending_discard_req = 0u32 }
+    }
+    moving
+}
+
+priv fn ui_note_id(mut seen: Set<str>, mut out: Vec<str>, what: str, place: str, id: str) {
+    if id.len() == 0u64 || seen.insert("${what}/${place}/${id}") { return }
+    out.push("two ${what}s in ${place} have the id \"${id}\", so one can answer for the other. Give each its own.")
+}
+
+priv fn ui_note_form(mut seen: Set<str>, mut out: Vec<str>, place: str, sections: [UiFormSectionPlan]) {
+    for s in sections {
+        for c in s.controls {
+            if c.kind != UI_CTRL_BUTTON_ROW { ui_note_id(mut seen, mut out, "control", place, ui_key_id(c.id)) }
+            for b in c.buttons { ui_note_id(mut seen, mut out, "control", place, ui_key_id(b.id)) }
+        }
+    }
+}
+
+priv fn ui_note_page(mut seen: Set<str>, mut out: Vec<str>, place: str, page: UiPagePlan) {
+    for t in page.toolbar { ui_note_id(mut seen, mut out, "toolbar button", place, ui_key_id(t.id)) }
+    for l in page.collections { ui_note_id(mut seen, mut out, "list", place, ui_key_id(l.id)) }
+    for g in page.grids { ui_note_id(mut seen, mut out, "list", place, ui_key_id(g.id)) }
+    ui_note_form(mut seen, mut out, place, page.form_sections.view_of())
+}
+
+/// One sentence for every id that is used twice in one place
+pub fn ui_id_clashes(plan: UiPlan) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = Vec.new()
+    for d in plan.destinations {
+        ui_note_id(mut seen, mut out, "destination", "the app", d.id)
+        ui_note_page(mut seen, mut out, "page ${d.id}", d.root_page)
+        if d.has_detail { ui_note_page(mut seen, mut out, "the detail of ${d.id}", d.detail_page) }
+        for i in 0..d.pushed_pages.len() { ui_note_page(mut seen, mut out, "pushed page ${i + 1u64} of ${d.id}", d.pushed_pages[i]) }
+    }
+    if plan.sheet.open { ui_note_form(mut seen, mut out, "sheet ${plan.sheet.id}", plan.sheet.form_sections.view_of()) }
+    if plan.cover.open { ui_note_form(mut seen, mut out, "cover ${plan.cover.id}", plan.cover.form_sections.view_of()) }
+    if plan.settings.enabled { ui_note_page(mut seen, mut out, "Settings", plan.settings.page) }
+    out
+}
+
+priv fn ui_warn_id_clashes(plan: UiPlan) needs { BkHost } {
+    if !host_dev_warn("") { return }
+    for w in ui_id_clashes(plan) { let _ = host_dev_warn(w) }
+}
+
+priv fn ui_page_titles(page: UiPagePlan) -> (str, str) { (page.title.clone(), page.subtitle.clone()) }
+
+/// The page's own buttons and search field in the window's toolbar.
+priv fn ui_mac_page_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, has_tint: bool, tint: Color) needs { BkHost } {
+    for ti in 0..page.toolbar.len() {
+        let item = page.toolbar[ti].clone()
+        // The window has one toolbar: AppKit keeps the button that the next page has too. A drawn one answers to its key.
+        let tb_id = if ctx_use_mac_native_controls(ctx) { ui_key_id(item.id) } else { item.id.clone() }
+        // Without a symbol the button shows its label, as on iOS
+        let words = if item.symbol.len() == 0u64 { item.label.clone() } else { "" }
+        if item.is_menu {
+            let mb = ui_build_menu_builder(item.menu_options.view_of())
+            if mac_toolbar_menu(mut tb, ctx, tb_id, item.label, words, item.symbol, mb, true, item.disabled) is .Some(mid) {
+                rt.next_menu_action = mid
+                rt.needs_settle = true
+            }
+        } else {
+            let primary = item.role is .Primary
+            let tinted = primary && has_tint
+            if mac_toolbar_item_ex(mut tb, ctx, tb_id, item.label, words, item.symbol, item.label,
+                false, primary, false, tinted, if tinted { tint } else { Color.clear() }, item.disabled) {
+                rt.next_toolbar_action = item.action_id
+                rt.needs_settle = true
+            }
+        }
+    }
+    if page.has_search {
+        let q = page.search_query.clone()
+        let srev = if page.search_rev != 0u32 { page.search_rev } else { rt.search_rev }
+        if mac_toolbar_search_rev(mut tb, ctx, "__bk_ui_search", page.search_placeholder, mut q, 210.0, false, mut srev) {
+            rt.search_rev = srev
+            rt.next_search_changed = true
+            rt.next_search_text = q
+            rt.needs_settle = true
+        } else if srev != 0u32 {
+            rt.search_rev = srev
+        }
+    }
+}
+
+/// Draws only the tiles that a scrolling list lacks. False if the page has none.
+priv fn ui_mac_fill_tiles(mut rt: UiWindowRuntime, mut ctx: RenderContext, win_handle: u64, page: UiPagePlan, plan: UiPlan) -> bool needs { BkHost } {
+    if page.blocks.len() != 1u64 || page.blocks[0].kind != UI_BLOCK_COLLECTION || ui_page_hero_height(PLATFORM_MACOS, page) != 0.0 { return false }
+    let _ = ui_mac_draw_page(mut rt, mut ctx, win_handle, rt.last_content_r, page, false, true, ui_mac_bar_inset(plan))
+    rt.tiled_render_ok
+}
+
+/// The part of the window that a cover's form takes.
+priv fn ui_mac_cover_rect(win: Window) -> Rect {
+    let w: f32 = if win.width_pt > 620.0 { 560.0 } else if win.width_pt > 80.0 { win.width_pt - 40.0 } else { win.width_pt }
+    Rect.new((win.width_pt - w) * 0.5, 56.0, w, if win.height_pt > 56.0 { win.height_pt - 56.0 } else { 1.0 })
+}
+
+/// Gives the window the panes that the plan has, and tells where they are.
+priv fn ui_mac_panes(mut rt: UiWindowRuntime, win: Window, want_sidebar: bool, want_inspector: bool) -> ChromeLayout needs { BkHost } {
+    if !rt.chrome_inited {
+        rt.chrome = SplitChromeState.hosted(win, if want_sidebar { 220.0 } else { 0.0 }, if want_inspector { 290.0 } else { 0.0 })
+        ui_dev_chrome(mut rt)
+        rt.chrome_inited = true
+    } else if rt.chrome.has_sidebar != want_sidebar || rt.chrome.has_inspector != want_inspector {
+        if want_sidebar && rt.chrome.sidebar_target_w < 120.0 { rt.chrome.sidebar_target_w = 220.0 }
+        if want_inspector && rt.chrome.inspector_target_w < 120.0 { rt.chrome.inspector_target_w = 290.0 }
+        // The person may have hidden or shown the inspector since the last frame. Hear about it while it is still there.
+        chrome_sync_hosted_split(mut rt.chrome)
+        chrome_set_panes(mut rt.chrome, want_sidebar, want_inspector)
+    }
+    chrome_layout_hosted(mut rt.chrome, win)
+}
+
+/// Measures the canvases that `ui_render_mac` is about to show, wherever they are. True if `draw` has to run again first, with
+/// `ui_inputs_again`, so that no frame ever shows a canvas at a width that was only a guess.
+priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPlan, is_settings_window: bool) -> bool needs { BkHost } {
+    let passes = rt.canvas_passes
+    let again = false
+    if is_settings_window {
+        let form = plan.settings.page.form_sections.view_of()
+        if !ui_has_canvas(form) { return false }
+        window_sync_size(mut win)
+        again = ui_canvases_ask(mut rt, form, ui_mac_form_box_w(win.width_pt, false) - 20.0, passes)
+    } else {
+        if plan.sheet.open && ui_canvases_ask(mut rt, plan.sheet.form_sections.view_of(), ui_mac_form_box_w(MAC_SHEET_W, false) - 20.0, passes) { again = true }
+        let di = ui_find_active_dest(plan, true)
+        if plan.cover.open {
+            if ui_has_canvas(plan.cover.form_sections.view_of()) {
+                window_sync_size(mut win)
+                if ui_canvases_ask(mut rt, plan.cover.form_sections.view_of(), ui_mac_form_box_w(ui_mac_cover_rect(win).w, false) - 20.0, passes) { again = true }
+            }
+        } else if di >= 0i64 {
+            let dest = plan.destinations[di.to_u64()]
+            let n = dest.pushed_pages.len()
+            let form = if n > 0u64 { dest.pushed_pages[n - 1u64].form_sections.view_of() } else { dest.root_page.form_sections.view_of() }
+            if ui_has_canvas(form) || (dest.has_detail && ui_has_canvas(dest.detail_page.form_sections.view_of())) {
+                window_sync_size(mut win)
+                ui_mac_sync_hosted_cover(mut rt, win, plan)
+                let shown: u64 = 0u64
+                for d in plan.destinations { if !d.ios_only { shown = shown + 1u64 } }
+                let lay = ui_mac_panes(mut rt, win, shown >= 2u64, dest.has_detail)
+                if ui_canvases_ask(mut rt, form, ui_mac_form_box_w(lay.content.w, false) - 20.0, passes) { again = true }
+                if dest.has_detail && lay.inspector_visible &&
+                    ui_canvases_ask(mut rt, dest.detail_page.form_sections.view_of(), ui_mac_form_box_w(mac_inspector_inner_w(lay), true) - 20.0, passes) { again = true }
+            }
+        }
+    }
+    if again { rt.canvas_passes = passes + 1u32 }
+    again
+}
+
+/// Renders one `UiPlan` frame on macOS (main/document window OR native `Cmd+,` Settings window).
+pub fn ui_render_mac(
+    mut rt: UiWindowRuntime,
+    mut win: Window,
+    mut ctx: RenderContext,
+    plan: UiPlan,
+    is_settings_window: bool
+) -> bool needs { BkHost } {
+    rt.col_clicks = Vec.new()
+    rt.row_contexts = Vec.new()
+    rt.tiled_render_ok = false
+    rt.tiles_short = false
+
+    // Ultra-fast tile-fill-only path during Mac scroll: nothing outside the scroll view changed,
+    // so skip ctx_begin_frame, menus, toolbar, sidebar, inspector, and full-screen CAMetalLayer present!
+    if rt.tile_fill_only && !is_settings_window && rt.last_content_r.w > 1.0 && !plan.sheet.open && !plan.cover.open && host_tiled_scroll_is_enabled() {
+        let active_fast = ui_find_active_dest(plan, true)
+        if active_fast >= 0i64 {
+            let dest = plan.destinations[active_fast.to_u64()]
+            let n = dest.pushed_pages.len()
+            let drew = if n > 0u64 { ui_mac_fill_tiles(mut rt, mut ctx, win.handle, dest.pushed_pages[n - 1u64], plan) } else { ui_mac_fill_tiles(mut rt, mut ctx, win.handle, dest.root_page, plan) }
+            if drew { return false }
+        }
+    }
+    rt.reorder_areas.clear()
+    rt.reorder_handles.clear()
+    rt.reorder_picked.clear()
+    std.mem.swap(mut rt.shown_rows, mut rt.shown_before)
+    rt.shown_rows.clear()
+    rt_note_front_lists(mut rt, plan, is_settings_window)
+
+    window_sync_size(mut win)
+    ui_apply_tint(mut rt, mut win, plan)
+    ui_warn_id_clashes(plan)
+
+    rt.prev_photo_frame = rt.photo_frame
+    rt.photo_frame = rt.photo_uses
+    ctx_begin_frame(mut ctx, win.handle, win.width_pt, win.height_pt, win.scale, win.prefs.is_dark == 0u32, rt.last_now_s.to_f32(), win.prefs)
+
+    if is_settings_window {
+        rt.shown_pane = plan.settings.page.pane.clone()
+        ui_keys_begin_page(mut rt, win, plan, -1i64, false, false)
+        let bg = ctx.palette.canvas_bg
+        ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, win.width_pt, win.height_pt), bg, 0.0, 0.0, Color.clear())
+        // A form scrolls under the title bar and rests below it; anything else starts below it
+        let blocks = plan.settings.page.blocks.view_of()
+        let form_only = blocks.len() == 1u64 && blocks[0].kind == UI_BLOCK_FORM
+        let top = if form_only { 0.0 } else { host_safe_area_insets(win.handle).top }
+        let area = Rect.new(0.0, top, win.width_pt, win.height_pt - top)
+        let moving = ui_mac_draw_page(mut rt, mut ctx, win.handle, area, plan.settings.page, false, false, 0.0)
+        ui_finish_pictures(mut rt, win.handle)
+        ui_sync_mac_reorder(mut rt, ctx.handle)
+        let _ = ctx_present(mut ctx, .None)
+        rt.present_count = rt.present_count + 1u64
+        rt.last_width = win.width_pt
+        rt.last_height = win.height_pt
+        rt.last_light = win.prefs.is_dark == 0u32
+        ui_apply_focus(mut rt, win.handle, plan, true, false)
+        return moving || rt.needs_settle
+    }
+
+    ui_mac_install_menus(mut rt, win.handle, plan)
+
+    // Full-window modal cover (e.g. Now Playing): hides NSToolbar & NSSplitViewController completely,
+    // mounts a real AppKit header + Close button + Escape monitor, and draws an opaque cover canvas (Blocker 3, #12).
+    if plan.cover.open {
+        ui_keys_begin_cover(mut rt, win)
+        ui_mac_sync_hosted_cover(mut rt, win, plan)
+        ui_mac_sync_hosted_accessory(mut rt, win, plan)
+        ctx.draw_backdrop = true
+        ctx.over_clear = false
+        ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, win.width_pt, win.height_pt), ctx.palette.canvas_bg, 0.0, 0.0, Color.clear())
+        let cover_r = ui_mac_cover_rect(win)
+        let secs = ui_cover_sections(plan.cover, ui_mac_form_box_w(cover_r.w, false) - 20.0)
+        let size = ui_mac_form_size(mut ctx, secs.view_of(), cover_r.w, false)
+        let moving = ui_mac_draw_form_sections(mut rt, mut ctx, win.handle, cover_r, "__bk_mac_cover_form", secs.view_of(), size, false, 0.0, .None)
+        if ui_mac_draw_sheet(mut rt, mut ctx, win, plan) { moving = true }
+        ui_finish_pictures(mut rt, win.handle)
+        ui_sync_mac_reorder(mut rt, ctx.handle)
+        let _ = ctx_present(mut ctx, .None)
+        rt.present_count = rt.present_count + 1u64
+        rt.last_width = win.width_pt
+        rt.last_height = win.height_pt
+        rt.last_light = win.prefs.is_dark == 0u32
+        ui_apply_focus(mut rt, win.handle, plan, false, false)
+        return moving || rt.needs_settle
+    }
+    ui_mac_sync_hosted_cover(mut rt, win, plan)
+
+    // Count Mac-visible destinations & check if active destination has detail/inspector
+    let mac_dests: Vec<u64> = Vec.new()
+    for i in 0..plan.destinations.len() {
+        if !plan.destinations[i].ios_only { mac_dests.push(i) }
+    }
+    let active_di = ui_find_active_dest(plan, true)
+    if active_di >= 0i64 { rt.shown_pane = plan.destinations[active_di.to_u64()].root_page.pane.clone() }
+    let want_sidebar = mac_dests.len() >= 2u64
+    let want_inspector = active_di >= 0i64 && plan.destinations[active_di.to_u64()].has_detail
+
+    let lay = ui_mac_panes(mut rt, win, want_sidebar, want_inspector)
+
+    // Native NSToolbar
+    // The page on top, which is not copied: it can hold a thousand rows
+    let pushed = if active_di >= 0i64 { plan.destinations[active_di.to_u64()].pushed_pages.len() } else { 0u64 }
+    let title = if active_di < 0i64 { ("", "") } else if pushed > 0u64 { ui_page_titles(plan.destinations[active_di.to_u64()].pushed_pages[pushed - 1u64]) } else { ui_page_titles(plan.destinations[active_di.to_u64()].root_page) }
+    let tb_title = if title.0.len() > 0u64 { title.0 } else { plan.app_title.clone() }
+    let tb_sub = if title.1.len() > 0u64 { title.1 } else { plan.app_subtitle.clone() }
+    let tb = mac_toolbar_begin(ctx, tb_title, tb_sub)
+    if want_sidebar {
+        mac_toolbar_toggle_sidebar(mut tb)
+        mac_toolbar_sidebar_separator(mut tb)
+    }
+    if active_di >= 0i64 {
+        let dest = plan.destinations[active_di.to_u64()]
+        ui_forget_popped_pages(mut rt, dest)
+        let depth = dest.pushed_pages.len()
+        if depth > 0u64 {
+            let from = if depth > 1u64 { dest.pushed_pages[depth - 2u64].back_title.clone() } else { dest.root_page.back_title.clone() }
+            if mac_toolbar_item_nav(mut tb, ctx, "__bk_ui_back", if from.len() > 0u64 { from } else { "Back" }, "chevron.left", false) {
+                rt.next_back_depth = .Some(depth - 1u64)
+                rt.needs_settle = true
+            }
+        }
+    }
+    mac_toolbar_flexible_space(mut tb)
+    if pushed > 0u64 {
+        ui_mac_page_toolbar(mut rt, ctx, mut tb, plan.destinations[active_di.to_u64()].pushed_pages[pushed - 1u64], plan.has_tint, plan.tint)
+    } else if active_di >= 0i64 {
+        ui_mac_page_toolbar(mut rt, ctx, mut tb, plan.destinations[active_di.to_u64()].root_page, plan.has_tint, plan.tint)
+    }
+    if want_inspector {
+        mac_toolbar_inspector_separator(mut tb)
+        mac_toolbar_toggle_inspector(mut tb)
+    }
+    let tb_lay = mac_toolbar_end(mut ctx, tb)
+    let top_inset = if tb_lay.content_top_y > 0.0 { tb_lay.content_top_y } else { lay.content_safe_top }
+
+    // When hosted NSSplitViewController is active, let AppKit's real wallpaper-tinted sidebar glass,
+    // NSVisualEffectMaterialContentBackground content pane, and inspector surface show through cleanly.
+    if lay.hosted_split {
+        ctx.draw_backdrop = false
+        ctx.over_clear = true
+    } else {
+        ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, win.width_pt, win.height_pt), ctx.palette.canvas_bg, 0.0, 0.0, Color.clear())
+    }
+
+    // Native macOS Sidebar (`NSOutlineView`) when >= 2 destinations
+    if want_sidebar && lay.sidebar_visible {
+        let sb = mac_sidebar_list_begin(rt.chrome, ctx, plan.active_dest_id)
+        let sec_id = mac_sidebar_list_section_ex(mut sb, "nav", plan.app_title, true, false)
+        let sb_px = ui_photo_cover_px(24.0, 24.0, ctx.scale)
+        for mi in 0..mac_dests.len() {
+            let d = plan.destinations[mac_dests[mi]]
+            let sb_badge = if d.badge > 0u32 { d.badge.to_u64() } else { d.count.to_u64() }
+            if d.image_path.len() > 0u64 || d.image_tex_id != 0u32 {
+                let pic: (u32, f32, f32) = if d.image_path.len() > 0u64 {
+                    ui_load_photo_info(mut rt, win.handle, d.image_path, sb_px)
+                } else {
+                    (d.image_tex_id, 24.0, 24.0)
+                }
+                let art_opt: Option<TextureHandle> = if pic.0 != 0u32 {
+                    .Some(TextureHandle { id: pic.0, width: pic.1.to_u32(), height: pic.2.to_u32() })
+                } else {
+                    .None
+                }
+                mac_sidebar_list_item_image(mut sb, sec_id, d.id, art_opt, d.symbol, d.label, sb_badge, .None)
+            } else {
+                mac_sidebar_list_item(mut sb, sec_id, d.id, d.symbol, Color.clear(), d.label, sb_badge)
+            }
+        }
+        let sres = mac_sidebar_list_end(rt.chrome, mut ctx, lay, sb)
+        if sres.selection_changed && sres.selected_id.len() > 0u64 && sres.selected_id != plan.active_dest_id {
+            rt.next_sidebar_selected = sres.selected_id
+            rt.needs_settle = true
+        }
+    }
+
+    // Center Content Pane (runs full height so content scrolls underneath real AppKit Liquid Glass player bar! #8)
+    ui_keys_begin_page(mut rt, win, plan, active_di, want_sidebar && lay.sidebar_visible, want_inspector && lay.inspector_visible)
+    let moving = false
+    let content_r = Rect.new(lay.content.x, lay.content.y + top_inset, lay.content.w, if lay.content.h > top_inset { lay.content.h - top_inset } else { 1.0 })
+    rt.last_content_r = content_r
+    if active_di >= 0i64 {
+        moving = if pushed > 0u64 {
+            ui_mac_draw_page(mut rt, mut ctx, win.handle, content_r, plan.destinations[active_di.to_u64()].pushed_pages[pushed - 1u64], false, true, ui_mac_bar_inset(plan))
+        } else {
+            ui_mac_draw_page(mut rt, mut ctx, win.handle, content_r, plan.destinations[active_di.to_u64()].root_page, false, true, ui_mac_bar_inset(plan))
+        }
+
+        // Right Native Inspector Pane (on LAYER_GLASS_CHROME!; title lives inside form so it never collides with NSToolbar)
+        if want_inspector && lay.inspector_visible {
+            let ir = mac_inspector_begin(rt.chrome, mut ctx, lay, "")
+            if ui_mac_draw_page(mut rt, mut ctx, win.handle, ir, plan.destinations[active_di.to_u64()].detail_page, true, false, 0.0) { moving = true }
+            mac_inspector_end(mut ctx, lay)
+        }
+    }
+    // Real AppKit floating Liquid Glass player bar over bottom of content pane (#7, #8)
+    ui_mac_sync_hosted_accessory(mut rt, win, plan)
+
+    if ui_mac_draw_sheet(mut rt, mut ctx, win, plan) { moving = true }
+
+    if !(rt.tile_fill_only && rt.tiled_render_ok && !plan.sheet.open) {
+        ui_finish_pictures(mut rt, win.handle)
+        ui_sync_mac_reorder(mut rt, ctx.handle)
+        let _ = ctx_present(mut ctx, .None)
+        rt.present_count = rt.present_count + 1u64
+        ui_apply_focus(mut rt, win.handle, plan, false, lay.inspector_visible)
+        rt.last_width = win.width_pt
+        rt.last_height = win.height_pt
+        rt.last_light = win.prefs.is_dark == 0u32
+    }
+    if lay.hosted_split && rt.chrome.hosted_layout.animating != 0u32 { moving = true }
+    ui_dev_rendered(mut rt, plan, moving, want_inspector, false)
+    moving || rt.needs_settle
+}

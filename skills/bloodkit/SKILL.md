@@ -1,0 +1,135 @@
+---
+name: bloodkit
+description: Build native Mac, iPhone and iPad apps in the Blood language with BloodKit (draw + on, real AppKit and UIKit controls, Metal content). Use when creating, changing, building or testing a BloodKit app, or when asked for a macOS or iOS app in Blood.
+---
+
+# BloodKit
+
+One pure-Blood source gives a Mac, iPhone and iPad app. **Read `AGENTS.md` for setup and rules, and `docs/API.md` for
+the full declarative API** before writing code — both are in the BloodKit repository and in every app made with `bk new`.
+Don't guess names from SwiftUI.
+
+**AppKit and UIKit own behavior and structure. BloodKit’s Metal renderer owns content, including list rows and glass, and schedules frames.**
+Never draw your own bar, scroll view, switch, text field, sheet or alert.
+
+Use it for apps with lists, tables, forms, a sidebar or tabs. For your own Metal passes, audio, video or raw events, read
+`docs/LOW_LEVEL_API.md` too. Widgets, App Intents and Live Activities need a Swift extension.
+
+## Start
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+./bin/bk new MyApp com.example.myapp ../my-app   # from the BloodKit repository
+cd ../my-app && ./bin/bk doctor
+```
+
+In the generated package (`my_app/` for `MyApp`), edit `src/state.blood` (`Data`, `Win`, `Msg`, `init_data`, `init_win`, `on`, tests) and
+`src/draw.blood` (`draw`). On macOS, all windows share `Data` and each has its own `Win`. On iOS and iPadOS, apps
+run in a single scene. Change state in `on` or through a control's `mut` binding. The build scripts generate `main()` and the `bk_*` entry points.
+
+## Three shapes
+
+### One page without tabs or a sidebar
+
+```blood
+app.page("rows", "Rows") { p =>
+    p.virtual_list("rows", data.items.len()) { r =>
+        r.id(data.items[r.index].id)
+        r.title(data.items[r.index].name)
+    }
+}
+```
+
+### List and detail
+
+Use the Mac inspector or the secondary column on a wide iOS screen. Keep a `bloodkit.NavPath.new()` in `Win`. On iOS, replace the current detail on each selection and declare the pushed page only in compact width. Use the same item ID in both layouts to preserve its scroll position through a fold. Read the iOS selection from the bound path so Back and swipe-back clear it.
+
+```blood
+// In draw, before declaring the destination
+app.active_destination(mut win.tab)
+app.nav_path(mut win.path)
+let compact = app.is_compact()
+let ios = app.is_ios()
+let selected = if ios { win.path.top_id() } else { win.selected_id.clone() }
+let title = if ios { win.path.top_title() } else { win.name.clone() }
+app.destination("plants", "Plants", "leaf.fill") { d =>
+    d.virtual_list("plants", data.items.len()) { r =>
+        let plant = data.items[r.index]
+        r.id(plant.id)
+        r.title(plant.name)
+        r.selected(plant.id == selected)
+        r.on_tap(.Pick(plant.id.clone(), plant.name.clone(), ios))
+    }
+    if selected.len() > 0u64 {
+        d.detail(selected.clone(), "Plant") { p => show_plant(mut p, title) }
+        if compact && !win.path.is_empty() {
+            d.pushed_page(selected.clone(), title.clone()) { p => show_plant(mut p, title) }
+        }
+    }
+}
+
+// In on, handle Pick(str, str, bool)
+.Pick(id, name, ios) => {
+    if ios {
+        win.path.pop_to_root()
+        win.path.push(id, name)
+    } else {
+        win.selected_id = id.clone()
+        win.name = name.clone()
+    }
+},
+```
+
+Here `show_plant` is an app helper that fills a `mut bloodkit.Page<Msg>` with the selected plant's details.
+
+### Show a form while editing
+
+```blood
+if win.editing {
+    app.sheet("edit", "Edit Plant") { sh =>
+        sh.cancel(.Cancel)
+        sh.confirm("checkmark", win.name.len() > 0u64, .Save)
+        sh.form { f => f.section("") { s => s.text_field("name", "Name", mut win.name, "Fern") } }
+    }
+}
+```
+
+## Storage and media
+
+Use `fx.load_data(key, filename)` and `fx.save_data(key, filename, text)` in `on`. In `draw`, match `app.data_read(key)` and `app.data_saved(key)` with `.Some(result)`. Each returns the latest result for that key in this pass. Only seed a new file on `.Missing`. Handle `.Empty` and `.Error` separately, parse `.Ok` text and check `ok` before marking edits saved. Legacy `fx.load_json` gives no reply for missing, empty or unreadable files.
+
+Claim remote controls with `fx.media_commands(bloodkit.MEDIA_CMD_ALL)` and release them with `fx.media_commands(0u32)`. Add `Media(bloodkit.MediaCommand)` to `Msg` and call `app.on_media_command { cmd => .Media(cmd.clone()) }` once in `draw`. Each command emits one message in native order, including duplicates. Redraws before presentation do not replay the batch. Use `app.media_commands()` for direct access instead. Publish metadata with `fx.now_playing(title, artist, album, duration_s, elapsed_s, playing)` and clear it with `fx.clear_now_playing()`.
+
+On Mac, the last window to claim remote controls owns them. Closing it clears the mask. A surviving window can reclaim them by calling `fx.media_commands(mask)` with a nonzero mask when the user presses Play.
+
+Pass `--background-audio` to `bk build ios`, `bk run ios` or `bk dev ios` for background playback. Background audio ticks run `draw`, `on` and effects without a Metal frame.
+
+### Repository examples
+
+- [`examples/rows100k`](../../examples/rows100k/src/app.blood) shows a virtual list with selection.
+- [`examples/log`](../../examples/log/src/state.blood) (Roast Log) handles keyed storage outcomes and retries.
+- [`examples/player`](../../examples/player/src/state.blood) (Blood Tunes) connects media commands to a player accessory and a Now Playing cover. It simulates built-in tracks and uses `AudioPlayer` for local audio files you open.
+
+## Every day
+
+```sh
+./bin/bk test          # type check and unit tests
+./bin/bk check         # check native source for all three SDKs and verify Metal shaders
+./bin/bk dev mac       # rebuild and restart on every save, or use dev ios
+./bin/bk run mac       # build and launch on Mac
+./bin/bk run ios --udid UDID  # omit --udid UDID for automatic selection
+./bin/bk build mac     # build only, or use build ios
+```
+
+`run ios` boots the selected simulator if needed. `./bin/bk dev ios --udid UDID` needs one already running. Find its ID with `./bin/bk doctor`.
+Run one `blood build` at a time in each workspace. In the repository, `./bin/bk dev` needs `--app`.
+Use `./bin/bk --help` for commands and `blood show bloodkit.<symbol> --sig` for an exact signature.
+The scripts in `scripts/` also work on their own.
+
+## Before you say it's done
+
+1. `./bin/bk test` passes, with a test for each new `Msg` in `on`.
+2. The Mac and the iOS Simulator builds both work.
+3. `bk dev` prints no warnings about repeated or changing ids.
+4. Check the Mac, an iPhone and an open and closed iPhone Duo. Try light and dark modes, the largest text size and both orientations where supported.
+5. Say what you did not run. A simulator does not prove scrolling, haptics, memory or launch time on a real phone.

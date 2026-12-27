@@ -1,0 +1,3653 @@
+/// 6-Layer Metal 3.1 Liquid Glass RenderContext, HitRegion routing, clip stack,
+/// CoreText + SF Symbols emission, per-region NSGlassEffectView sync, and lazy VoiceOver AX.
+namespace bloodkit
+
+pub struct HitRegion {
+    pub id: str
+    pub rect: Rect
+    pub z_order: i32
+    pub layer_base: i32
+    pub role: u32
+    pub cursor: u32
+    pub label: str
+    pub value_str: str
+    pub disabled: bool
+    pub selected: bool
+    pub focused: bool
+    pub native_hosted: bool
+    /// A right click shows a menu here, so VoiceOver offers Show Menu
+    pub has_menu: bool
+    pub no_scroll_cancel: bool
+    /// iOS: a whole row of a list or form that is pressed as one, so it turns grey under the finger
+    pub press_row: bool
+    /// With `press_row`: the card has another row above it, or below it, that may be no control
+    pub row_above: bool
+    pub row_below: bool
+    pub has_clip: bool
+    pub clip_rect: Rect
+    /// Where VoiceOver finds it, when that isn't `rect`: the whole row of a control. It stays there out of sight.
+    pub ax_rect: Rect
+    pub surface_id: u32
+}
+
+pub fn HitRegion.new(id: str, rect: Rect, z_order: i32, role: u32, label: str) -> HitRegion {
+    HitRegion {
+        id: id.clone(), rect, z_order, layer_base: 0, role,
+        cursor: CURSOR_ARROW,
+        label: label.clone(),
+        value_str: "",
+        disabled: false,
+        selected: false,
+        focused: false,
+        native_hosted: false,
+        has_menu: false,
+        no_scroll_cancel: false,
+        press_row: false,
+        row_above: false,
+        row_below: false,
+        has_clip: false,
+        clip_rect: Rect.zero(),
+        ax_rect: Rect.zero(),
+        surface_id: 0u32,
+    }
+}
+
+pub struct PendingNativeText {
+    pub id: str
+    pub field_id: u32
+    pub rect: Rect
+    pub has_clip: bool
+    pub clip_rect: Rect
+    pub draw_layer: u32
+    pub layer_base: i32
+    pub same_layer_ui_end: u64
+    pub hit_index: u64
+    pub z_index: i32
+    pub flags: u32
+    pub font_size_pt: f32
+    pub font_weight: u32
+    pub text_align: u32
+    pub keyboard_type: u32
+    pub return_key_type: u32
+    pub content_type: u32
+    pub autocorrect: u32
+    pub autocap: u32
+    pub clear_mode: u32
+    pub text_color: Color
+    pub ph_color: Color
+    pub tint_color: Color
+    pub text: str
+    pub placeholder: str
+    pub a11y_label: str
+    pub focused: bool
+    pub edit_rev: u32
+}
+
+pub struct NativeTextRevSlot {
+    pub field_id: u32
+    pub rev: u32
+}
+
+priv fn fmax_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+priv fn fmin_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+priv fn fclamp_f32(v: f32, lo: f32, hi: f32) -> f32 { fmax_f32(lo, fmin_f32(hi, v)) }
+
+priv fn rect_isect(a: Rect, b: Rect) -> Rect {
+    let x0 = fmax_f32(a.x, b.x)
+    let y0 = fmax_f32(a.y, b.y)
+    let x1 = fmin_f32(a.x + a.w, b.x + b.w)
+    let y1 = fmin_f32(a.y + a.h, b.y + b.h)
+    if x1 <= x0 || y1 <= y0 {
+        Rect { x: -1000000.0, y: -1000000.0, w: 0.0, h: 0.0 }
+    } else {
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    }
+}
+
+priv fn rect_join(a: Rect, b: Rect) -> Rect {
+    let x0 = fmin_f32(a.x, b.x)
+    let y0 = fmin_f32(a.y, b.y)
+    let x1 = fmax_f32(a.x + a.w, b.x + b.w)
+    let y1 = fmax_f32(a.y + a.h, b.y + b.h)
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+@overflow(wrap)
+priv fn fnv1a_u32(s: str) -> u32 {
+    let h: u32 = 2166136261u32
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u32()) * 16777619u32
+    }
+    h
+}
+
+priv fn id_xform() -> Vec4 { Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+/// What a shape drawn over a hosted control does to it: 0 is nothing, 1 hides it, and below 0 it is a
+/// fade downwards that is this strong at its top, such as the one behind a toolbar.
+priv fn ui_cover(inst: UIInstance, min_alpha: f32) -> f32 {
+    let mode = inst.params0.z
+    if mode == UI_MODE_SHADOW { return 0.0 }
+    if mode == UI_MODE_LIQUID_GLASS || mode == UI_MODE_METABALL_GLASS || mode == UI_MODE_APPLE_MATERIAL { return 1.0 }
+    let top = inst.fill_color.w * inst.params0.w
+    if top < min_alpha { return 0.0 }
+    // `no_grad` is -1.
+    let foot = inst.fill_color_bottom.w
+    if foot >= 0.0 && foot < 0.02 && inst.params1.y < 0.5 && inst.params0.x < 0.5 { return -top }
+    1.0
+}
+
+priv fn no_grad() -> Vec4 { Vec4 { x: 0.0, y: 0.0, z: 0.0, w: -1.0 } }
+
+pub struct RenderContext {
+    pub handle: u64
+    pub viewport: Size
+    pub scale: f32
+    pub is_light_mode: bool
+    pub time: f32
+    pub prev_time: f32
+    pub tap_flash_id: str
+    pub tap_flash_anim: Spring1D
+    pub tap_flash_fresh: bool
+    pub tap_flash_drawn: u64 // frame_seq of the last frame that drew the highlight
+    pub frame_seq: u64
+    pub control_anims: Vec<ControlMotionSlot>
+    pub era_progress: f32
+    pub era_timeline: f32
+    pub dynamic_type_scale: f32
+    pub dynamic_type_override: f32
+    pub palette: Palette
+    pub prefs: SystemPrefs
+    pub hovered_id: str
+    pub pressed_id: str
+    pub focused_id: str
+    pub pointer_pt: Point
+    pub pointer_valid: bool
+
+    pub ui_layers: Vec<Vec<UIInstance>>
+    pub card_layers: Vec<Vec<CardInstance>>
+    pub glyph_layers: Vec<Vec<GlyphInstance>>
+    pub cutouts: Vec<CutoutUniforms>
+    pub glass_regions: Vec<GlassRegion>
+    pub hit_regions: Vec<HitRegion>
+
+    pub backdrop: BackdropUniforms
+    pub draw_backdrop: bool
+    pub scroll_pocket: ScrollEdgePocketUniforms
+    pub has_scroll_pocket: bool
+    pub liquid_field: LiquidFieldUniforms
+    pub needs_blur_pyramid: bool
+    pub max_blur_mip: u32
+    pub sync_tx: bool
+    pub skip_metal_present: bool
+    pub clip_stack: Vec<Rect>
+    pub hit_layer_stack: Vec<i32>
+    pub hit_layer_base: i32
+    pub draw_layer_stack: Vec<u32>
+    pub palette_stack: Vec<Palette>
+    pub light_mode_stack: Vec<bool>
+    pub a11y_decorative_depth: u32
+    pub glyph_scratch: Vec<GlyphInstance>
+    pub str_scratch: std.bytes.Bytes
+    pub flat_ui: Vec<UIInstance>
+    pub flat_cards: Vec<CardInstance>
+    pub flat_glyphs: Vec<GlyphInstance>
+    pub ax_nodes: Vec<AxNode>
+    pub ax_strings: std.bytes.Bytes
+    pub last_ax_hash: u32
+    pub wrap_starts: Vec<u32>
+    pub wrap_ends: Vec<u32>
+    pub native_text_pending: Vec<PendingNativeText>
+    pub native_text_fields: Vec<NativeTextField>
+    pub native_text_occluders: Vec<TextOccluder>
+    pub native_text_strings: std.bytes.Bytes
+    pub had_native_text: bool
+    pub text_edit_revs: Vec<NativeTextRevSlot>
+    pub last_focused_text_rect: Rect
+    pub last_focused_text_id: str
+    pub has_focused_text_rect: bool
+    pub native_scroll_pending: Vec<PendingNativeScroll>
+    pub native_scroll_regions: Vec<NativeScrollRegion>
+    pub native_scroll_occluders: Vec<TextOccluder>
+    pub had_native_scroll: bool
+    pub native_controls_pending: Vec<PendingNativeControl>
+    pub native_controls: Vec<NativeControl>
+    pub native_control_occluders: Vec<TextOccluder>
+    pub native_control_strings: std.bytes.Bytes
+    pub had_native_controls: bool
+    pub context_menu_pending: Vec<PendingContextMenuRegion>
+    pub context_menu_regions: Vec<ContextMenuRegionC>
+    pub context_menu_items: Vec<ContextMenuItem>
+    pub context_menu_strings: std.bytes.Bytes
+    pub had_context_menus: bool
+    pub last_ctx_menu_hash: u32
+    pub native_swipe_pending: Vec<PendingSwipeRow>
+    pub native_swipe_rows: Vec<NativeSwipeRowC>
+    pub native_swipe_actions: Vec<NativeSwipeActionC>
+    pub native_swipe_strings: std.bytes.Bytes
+    pub had_native_swipe: bool
+    pub system_colors: SystemColors
+    pub system_colors_key: u32
+    pub system_colors_surface_id: u32
+    pub last_swiped_row_rect: Rect
+    pub last_swiped_row_shifted: bool
+    pub prefer_drawn_controls: bool
+    /// True while drawing over an AppKit pane that shows through a clear part of the canvas. Vibrant ink blends with the
+    /// canvas's own pixels, and there are none there, so it is drawn as ordinary ink of the same strength.
+    pub over_clear: bool
+    pub is_ios_platform: bool
+    pub use_native_mac_controls: bool
+    pub surface_id: u32
+    pub surface_insets: EdgeInsets
+    pub surface_flags: u32
+    pub surface_keyboard_h: f32
+    pub active_zoom_source_id: u32
+    pub used_multi_surface: bool
+    pub multi_surface_hits: Vec<HitRegion>
+    pub prev_multi_surface_hits: Vec<HitRegion>
+    pub surface_stack: Vec<SurfaceFrameSave>
+}
+
+pub struct SurfaceFrameSave {
+    pub viewport: Size
+    pub scale: f32
+    pub surface_id: u32
+    pub surface_insets: EdgeInsets
+    pub surface_flags: u32
+    pub surface_keyboard_h: f32
+    pub active_zoom_source_id: u32
+    pub ui_layers: Vec<Vec<UIInstance>>
+    pub card_layers: Vec<Vec<CardInstance>>
+    pub glyph_layers: Vec<Vec<GlyphInstance>>
+    pub cutouts: Vec<CutoutUniforms>
+    pub glass_regions: Vec<GlassRegion>
+    pub hit_regions: Vec<HitRegion>
+    pub clip_stack: Vec<Rect>
+    pub hit_layer_stack: Vec<i32>
+    pub hit_layer_base: i32
+    pub draw_layer_stack: Vec<u32>
+    pub native_text_pending: Vec<PendingNativeText>
+    pub native_scroll_pending: Vec<PendingNativeScroll>
+    pub native_controls_pending: Vec<PendingNativeControl>
+    pub context_menu_pending: Vec<PendingContextMenuRegion>
+    pub native_swipe_pending: Vec<PendingSwipeRow>
+    pub sync_tx: bool
+    pub skip_metal_present: bool
+    pub needs_blur_pyramid: bool
+    pub max_blur_mip: u32
+    pub has_scroll_pocket: bool
+    pub draw_backdrop: bool
+    pub backdrop: BackdropUniforms
+    pub last_ax_hash: u32
+    pub system_colors: SystemColors
+    pub system_colors_key: u32
+    pub system_colors_surface_id: u32
+    pub had_native_text: bool
+    pub had_native_scroll: bool
+    pub had_native_controls: bool
+    pub had_native_swipe: bool
+    pub had_context_menus: bool
+}
+
+pub struct PendingContextMenuRegion {
+    pub region_id: u32
+    pub flags: u32
+    pub rect: Rect
+    pub corner_radius: f32
+    pub z_index: i32
+    pub layer_base: i32
+    pub has_clip: bool
+    pub clip_rect: Rect
+    pub primary_action_id: u32
+    pub mask_rgba: u32
+    pub items: Vec<ContextMenuItem>
+    pub strings: str
+}
+
+pub struct PendingSwipeAction {
+    pub id: str
+    pub title: str
+    pub symbol: str
+    pub color: Color
+    pub destructive: bool
+    pub leading: bool
+    pub has_color: bool
+}
+
+pub struct PendingSwipeRow {
+    pub row_id_str: str
+    pub row_id: u32
+    pub flags: u32
+    pub rect: Rect
+    pub z_index: i32
+    pub layer_base: i32
+    pub has_clip: bool
+    pub clip_rect: Rect
+    pub actions: Vec<PendingSwipeAction>
+}
+
+/// Deferred hosted native iOS UIControl (`UISwitch`, `UISlider`, `UISegmentedControl`, `UIStepper`, `UIButton` menu)
+/// resolved right before `ctx_present` with identical clipping, scroll-pocket fade & modal occlusion as text fields.
+pub struct PendingNativeControl {
+    pub id: str
+    pub control_id: u32
+    pub kind: u32
+    pub flags: u32
+    pub rect: Rect
+    pub has_clip: bool
+    pub clip_rect: Rect
+    pub draw_layer: u32
+    pub layer_base: i32
+    pub same_layer_ui_end: u64
+    pub hit_index: u64
+    pub z_index: i32
+    pub value: f64
+    pub min_val: f64
+    pub max_val: f64
+    pub step_val: f64
+    pub tint_color: Color
+    pub a11y_label: str
+    pub items_joined: str
+}
+
+/// Deferred hosted native iOS UIScrollView entry resolved right before `ctx_present`
+/// so higher-z chrome (nav bar, tab bar, floating bars, modal sheets) automatically occlude hit-testing.
+pub struct PendingNativeScroll {
+    pub scroll_id: u32
+    pub flags: u32
+    pub rect: Rect
+    pub has_clip: bool
+    pub clip_rect: Rect
+    pub content_w: f64
+    pub content_h: f64
+    pub inset_top: f32
+    pub inset_left: f32
+    pub inset_bottom: f32
+    pub inset_right: f32
+    pub set_offset_x: f64
+    pub set_offset_y: f64
+    pub kb_dismiss_mode: u32
+    pub top_edge_style: u32
+    pub left_edge_style: u32
+    pub bottom_edge_style: u32
+    pub right_edge_style: u32
+    pub layer_base: i32
+    pub z_index: i32
+    pub nav_level: i32
+    pub extra_inset_bottom: f32
+    pub line_scroll_y: f32
+}
+
+pub struct ControlMotionSlot {
+    pub id_hash: u32
+    pub kind: u32
+    pub bool_val: bool
+    pub was_pressed: bool
+    pub a: Spring1D
+    pub b: Spring1D
+    pub c: Spring1D
+    pub timer_s: f64
+    pub last_frame: u64
+}
+
+pub fn RenderContext.new(handle: u64) -> RenderContext {
+    let ui: Vec<Vec<UIInstance>> = Vec.with_capacity(6u64)
+    let cards: Vec<Vec<CardInstance>> = Vec.with_capacity(6u64)
+    let glyphs: Vec<Vec<GlyphInstance>> = Vec.with_capacity(6u64)
+    for _ in 0..6u64 {
+        ui.push(Vec.new())
+        cards.push(Vec.new())
+        glyphs.push(Vec.new())
+    }
+    let g_scratch: Vec<GlyphInstance> = Vec.with_capacity(512u64)
+    for _ in 0..512u64 { g_scratch.push(GlyphInstance.zero()) }
+    let ws: Vec<u32> = Vec.with_capacity(512u64)
+    let we: Vec<u32> = Vec.with_capacity(512u64)
+    for _ in 0..512u64 { ws.push(0u32); we.push(0u32) }
+    let prefs = SystemPrefs.default_dark()
+    let pal = Palette.for_mode(false, false, true, Color.rgb(prefs.accent_r, prefs.accent_g, prefs.accent_b))
+    RenderContext {
+        handle,
+        viewport: Size.new(1280.0, 800.0),
+        scale: 2.0,
+        is_light_mode: false,
+        time: 0.0,
+        prev_time: 0.0,
+        tap_flash_id: "",
+        tap_flash_anim: Spring1D.ios_row_highlight(0.0),
+        tap_flash_fresh: false,
+        tap_flash_drawn: 0u64,
+        frame_seq: 0u64,
+        control_anims: Vec.new(),
+        era_progress: 5.0,
+        era_timeline: 1.0,
+        dynamic_type_scale: 1.0,
+        dynamic_type_override: 0.0,
+        palette: pal,
+        prefs,
+        hovered_id: "",
+        pressed_id: "",
+        focused_id: "",
+        pointer_pt: Point.zero(),
+        pointer_valid: false,
+        ui_layers: ui,
+        card_layers: cards,
+        glyph_layers: glyphs,
+        cutouts: Vec.new(),
+        glass_regions: Vec.new(),
+        hit_regions: Vec.new(),
+        backdrop: BackdropUniforms.default(),
+        draw_backdrop: true,
+        scroll_pocket: ScrollEdgePocketUniforms.default(),
+        has_scroll_pocket: false,
+        liquid_field: LiquidFieldUniforms.empty(),
+        needs_blur_pyramid: false,
+        max_blur_mip: 0u32,
+        sync_tx: false,
+        skip_metal_present: false,
+        clip_stack: Vec.new(),
+        hit_layer_stack: Vec.new(),
+        hit_layer_base: 0,
+        draw_layer_stack: Vec.new(),
+        palette_stack: Vec.new(),
+        light_mode_stack: Vec.new(),
+        a11y_decorative_depth: 0u32,
+        glyph_scratch: g_scratch,
+        str_scratch: std.bytes.Bytes.with_capacity(256u64),
+        flat_ui: Vec.with_capacity(256u64),
+        flat_cards: Vec.with_capacity(64u64),
+        flat_glyphs: Vec.with_capacity(2048u64),
+        ax_nodes: Vec.with_capacity(128u64),
+        ax_strings: std.bytes.Bytes.with_capacity(2048u64),
+        last_ax_hash: 0u32,
+        wrap_starts: ws,
+        wrap_ends: we,
+        native_text_pending: Vec.new(),
+        native_text_fields: Vec.new(),
+        native_text_occluders: Vec.new(),
+        native_text_strings: std.bytes.Bytes.with_capacity(512u64),
+        had_native_text: false,
+        text_edit_revs: Vec.new(),
+        last_focused_text_rect: Rect.zero(),
+        last_focused_text_id: "",
+        has_focused_text_rect: false,
+        native_scroll_pending: Vec.new(),
+        native_scroll_regions: Vec.new(),
+        native_scroll_occluders: Vec.new(),
+        had_native_scroll: false,
+        native_controls_pending: Vec.new(),
+        native_controls: Vec.new(),
+        native_control_occluders: Vec.new(),
+        native_control_strings: std.bytes.Bytes.with_capacity(512u64),
+        had_native_controls: false,
+        context_menu_pending: Vec.new(),
+        context_menu_regions: Vec.new(),
+        context_menu_items: Vec.new(),
+        context_menu_strings: std.bytes.Bytes.with_capacity(512u64),
+        had_context_menus: false,
+        last_ctx_menu_hash: 0u32,
+        native_swipe_pending: Vec.new(),
+        native_swipe_rows: Vec.new(),
+        native_swipe_actions: Vec.new(),
+        native_swipe_strings: std.bytes.Bytes.with_capacity(512u64),
+        had_native_swipe: false,
+        system_colors: SystemColors.fallback(false),
+        system_colors_key: 0xFFFFFFFFu32,
+        system_colors_surface_id: 0xFFFFFFFFu32,
+        last_swiped_row_rect: Rect.zero(),
+        last_swiped_row_shifted: false,
+        prefer_drawn_controls: false,
+        over_clear: false,
+        is_ios_platform: false,
+        use_native_mac_controls: false,
+        surface_id: 0u32,
+        surface_insets: EdgeInsets.zero(),
+        surface_flags: 0u32,
+        surface_keyboard_h: 0.0,
+        active_zoom_source_id: 0u32,
+        used_multi_surface: false,
+        multi_surface_hits: Vec.new(),
+        prev_multi_surface_hits: Vec.new(),
+        surface_stack: Vec.new(),
+    }
+}
+
+/// Switches iOS standard controls (`ios_switch`, `ios_slider`, `ios_segmented_control`, `ios_stepper`)
+/// between hosted native UIKit views (`false`, default on iOS) and drawn Metal controls (`true`).
+pub fn ctx_set_prefer_drawn_controls(mut ctx: RenderContext, prefer_drawn: bool) {
+    ctx.prefer_drawn_controls = prefer_drawn
+}
+
+pub fn ctx_reduce_motion(ctx: RenderContext) -> bool {
+    ctx.prefs.reduce_motion != 0u32
+}
+
+/// Triggers an iOS-authentic row tap highlight that peaks at `1.0` on the tap frame and fades out
+/// smoothly on Apple's measured `0.30, 1.0` spring (used automatically by `ios_list_row` and quick taps).
+pub fn ctx_trigger_row_highlight(mut ctx: RenderContext, id: str) {
+    if id.len() == 0u64 { return }
+    ctx.tap_flash_id = id.clone()
+    spring_snap(mut ctx.tap_flash_anim, 1.0)
+    ctx.tap_flash_anim.target = 0.0
+    ctx.tap_flash_fresh = true
+}
+
+/// Returns the current `[0.0, 1.0]` highlight intensity for row `id`, combining live press state
+/// (`ctx.pressed_id == id`) with the automatic `0.30, 1.0` UIKit tap/release highlight fade.
+pub fn ctx_row_highlight_alpha(mut ctx: RenderContext, id: str) -> f32 {
+    if id.len() == 0u64 { return 0.0 }
+    if (ctx.surface_flags & SURFACE_ROW_PRESS) != 0u32 {
+        ctx.tap_flash_id = ""
+        return 0.0
+    }
+    if ctx.pressed_id == id {
+        ctx.tap_flash_id = id.clone()
+        spring_snap(mut ctx.tap_flash_anim, 1.0)
+        ctx.tap_flash_anim.target = 0.0
+        ctx.tap_flash_fresh = false
+        ctx.tap_flash_drawn = ctx.frame_seq
+        return 1.0
+    }
+    if ctx.tap_flash_id == id {
+        ctx.tap_flash_drawn = ctx.frame_seq
+        let v = ctx.tap_flash_anim.value.to_f32()
+        return if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    }
+    0.0
+}
+
+/// Returns `true` while `RenderContext` has built-in micro-animations in flight
+/// (row tap highlight fade, switch/slider/glass-button Apple springs).
+pub fn ctx_has_active_animations(ctx: RenderContext) -> bool {
+    if ctx.tap_flash_id.len() > 0u64 && (ctx.tap_flash_fresh || ctx.tap_flash_anim.value > 0.005 || ctx.tap_flash_anim.velocity.abs() > 0.005) {
+        return true
+    }
+    for i in 0..ctx.control_anims.len() {
+        let s = ctx.control_anims[i]
+        if !spring_is_settled(s.a) || !spring_is_settled(s.b) || !spring_is_settled(s.c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Ends a frame's built-in motion. True while something this frame drew still moves: a tapped row's highlight fading out,
+/// or a drawn switch, slider or glass button. A highlight that no row drew is dropped, so it cannot show up later.
+pub fn ctx_drawn_motion_runs(mut ctx: RenderContext) -> bool {
+    for i in 0..ctx.control_anims.len() {
+        let s = ctx.control_anims[i]
+        if s.last_frame == ctx.frame_seq && (s.timer_s > 0.0 || !spring_is_settled(s.a) || !spring_is_settled(s.b) || !spring_is_settled(s.c)) {
+            return true
+        }
+    }
+    if ctx.tap_flash_id.len() == 0u64 { return false }
+    if ctx.tap_flash_drawn != ctx.frame_seq {
+        ctx.tap_flash_id = ""
+        ctx.tap_flash_fresh = false
+        spring_snap(mut ctx.tap_flash_anim, 0.0)
+        return false
+    }
+    // A finger that rests on the row keeps it lit without new frames.
+    ctx.pressed_id != ctx.tap_flash_id
+}
+
+priv fn ctx_find_control_slot(ctx: RenderContext, h: u32, kind: u32) -> i64 {
+    for i in 0..ctx.control_anims.len() {
+        if ctx.control_anims[i].id_hash == h && ctx.control_anims[i].kind == kind {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+/// Built-in Apple iOS 27.2 drawn `UISwitch` fallback motion controller keyed by control ID:
+/// - Center slides 22 pt on `0.30, 1.1` (zero overshoot, matches UIKit center within 0.3 pt)
+/// - Track color on `0.40, 1.0`
+/// - Thumb swells `37x24 -> 60x39` on `0.22, 0.65`, then from 230ms back down on `0.48, 0.65`
+///   (naturally dipping to ~`35.6x23.6` before settling); while held settles at `58x38`.
+/// Returns `(slide_pos, track_01, knob_w, knob_h)`.
+pub fn ctx_ios_switch_motion(mut ctx: RenderContext, id: str, on: bool, pressed: bool) -> (f32, f32, f32, f32) {
+    let rm = ctx_reduce_motion(ctx)
+    if rm || id.len() == 0u64 {
+        let v: f32 = if on { 1.0 } else { 0.0 }
+        return (v, v, 37.0, 24.0)
+    }
+    let h = fnv1a_u32(id)
+    let idx = ctx_find_control_slot(ctx, h, 1u32)
+    if idx < 0i64 {
+        let init_v: f64 = if on { 1.0 } else { 0.0 }
+        ctx.control_anims.push(ControlMotionSlot {
+            id_hash: h,
+            kind: 1u32,
+            bool_val: on,
+            was_pressed: pressed,
+            a: Spring1D.ios_switch_slide(init_v),
+            b: Spring1D.ios_switch_track(init_v),
+            c: Spring1D.ios_switch_swell_up(if pressed { 0.913 } else { 0.0 }),
+            timer_s: 0.0,
+            last_frame: ctx.frame_seq,
+        })
+        idx = (ctx.control_anims.len() - 1u64).to_i64()
+    }
+    let ui = idx.to_u64()
+    ctx.control_anims[ui].last_frame = ctx.frame_seq
+
+    if ctx.control_anims[ui].bool_val != on {
+        ctx.control_anims[ui].bool_val = on
+        let tgt: f64 = if on { 1.0 } else { 0.0 }
+        spring_set_target(mut ctx.control_anims[ui].a, tgt)
+        spring_set_target(mut ctx.control_anims[ui].b, tgt)
+        if !pressed {
+            // Swell 37x24 -> 60x39 on 0.22, 0.65, then at 230ms shrink back on 0.48, 0.65
+            spring_set_params(mut ctx.control_anims[ui].c, 0.22, 0.65)
+            spring_set_target(mut ctx.control_anims[ui].c, 1.0)
+            ctx.control_anims[ui].timer_s = 0.23
+        }
+    }
+    if pressed != ctx.control_anims[ui].was_pressed {
+        ctx.control_anims[ui].was_pressed = pressed
+        if pressed {
+            ctx.control_anims[ui].timer_s = 0.0
+            spring_set_params(mut ctx.control_anims[ui].c, 0.22, 0.65)
+            spring_set_target(mut ctx.control_anims[ui].c, 0.913) // 58x38 held
+        } else if ctx.control_anims[ui].timer_s <= 0.0 {
+            spring_set_params(mut ctx.control_anims[ui].c, 0.48, 0.65)
+            spring_set_target(mut ctx.control_anims[ui].c, 0.0)
+        }
+    }
+
+    let slide = ctx.control_anims[ui].a.value.to_f32()
+    let trk = ctx.control_anims[ui].b.value.to_f32()
+    let trk_cl = if trk < 0.0 { 0.0 } else if trk > 1.0 { 1.0 } else { trk }
+    let sw = ctx.control_anims[ui].c.value.to_f32()
+    let sw_cl = if sw < -0.15 { -0.15 } else if sw > 1.15 { 1.15 } else { sw }
+    let kw = 37.0 + 23.0 * sw_cl
+    let kh = 24.0 + 15.0 * sw_cl
+    (slide, trk_cl, kw, kh)
+}
+
+/// Returns the live animated slide progress for an `ios_switch` (`id`) driven by `ctx_ios_switch_motion`.
+pub fn ctx_switch_value(ctx: RenderContext, id: str) -> f32 {
+    let idx = ctx_find_control_slot(ctx, fnv1a_u32(id), 1u32)
+    if idx < 0i64 { return 0.0 }
+    ctx.control_anims[idx.to_u64()].a.value.to_f32()
+}
+
+/// Built-in Apple iOS 27.2 `UISlider` thumb motion controller keyed by control ID:
+/// - Held: swells `37x24 -> 61x38` and settles at `59x36`
+/// - Released: width returns on `0.54, 0.64`, height returns on `0.46, 0.80`.
+pub fn ctx_ios_slider_motion(mut ctx: RenderContext, id: str, pressed: bool) -> (f32, f32) {
+    let rm = ctx_reduce_motion(ctx)
+    if rm || id.len() == 0u64 {
+        return (37.0, 24.0)
+    }
+    let h = fnv1a_u32(id)
+    let idx = ctx_find_control_slot(ctx, h, 2u32)
+    if idx < 0i64 {
+        ctx.control_anims.push(ControlMotionSlot {
+            id_hash: h,
+            kind: 2u32,
+            bool_val: false,
+            was_pressed: false,
+            a: Spring1D.ios_slider_release_w(37.0),
+            b: Spring1D.ios_slider_release_h(24.0),
+            c: Spring1D.new(0.0, 100.0, 20.0),
+            timer_s: 0.0,
+            last_frame: ctx.frame_seq,
+        })
+        idx = (ctx.control_anims.len() - 1u64).to_i64()
+    }
+    let ui = idx.to_u64()
+    ctx.control_anims[ui].last_frame = ctx.frame_seq
+
+    if pressed != ctx.control_anims[ui].was_pressed {
+        ctx.control_anims[ui].was_pressed = pressed
+        if pressed {
+            spring_set_params(mut ctx.control_anims[ui].a, 0.26, 0.62)
+            spring_set_target(mut ctx.control_anims[ui].a, 59.0)
+            spring_set_params(mut ctx.control_anims[ui].b, 0.26, 0.56)
+            spring_set_target(mut ctx.control_anims[ui].b, 36.0)
+        } else {
+            spring_set_params(mut ctx.control_anims[ui].a, 0.54, 0.64)
+            spring_set_target(mut ctx.control_anims[ui].a, 37.0)
+            spring_set_params(mut ctx.control_anims[ui].b, 0.46, 0.80)
+            spring_set_target(mut ctx.control_anims[ui].b, 24.0)
+        }
+    }
+    let kw = ctx.control_anims[ui].a.value.to_f32()
+    let kh = ctx.control_anims[ui].b.value.to_f32()
+    (if kw < 28.0 { 28.0 } else { kw }, if kh < 18.0 { 18.0 } else { kh })
+}
+
+/// Built-in Apple iOS 27.2 glass bar button press bounce: grows `44 -> 54 pt` wide on press,
+/// settles on `0.48, 0.49` (`Spring1D.ios_bar_button`).
+pub fn ctx_ios_bar_button_width(mut ctx: RenderContext, id: str, base_w: f32, pressed: bool) -> f32 {
+    let rm = ctx_reduce_motion(ctx)
+    if rm || id.len() == 0u64 { return base_w }
+    let h = fnv1a_u32(id)
+    let idx = ctx_find_control_slot(ctx, h, 3u32)
+    if idx < 0i64 {
+        ctx.control_anims.push(ControlMotionSlot {
+            id_hash: h,
+            kind: 3u32,
+            bool_val: false,
+            was_pressed: false,
+            a: Spring1D.ios_bar_button(base_w.to_f64()),
+            b: Spring1D.new(0.0, 100.0, 20.0),
+            c: Spring1D.new(0.0, 100.0, 20.0),
+            timer_s: 0.0,
+            last_frame: ctx.frame_seq,
+        })
+        idx = (ctx.control_anims.len() - 1u64).to_i64()
+    }
+    let ui = idx.to_u64()
+    ctx.control_anims[ui].last_frame = ctx.frame_seq
+    if pressed != ctx.control_anims[ui].was_pressed {
+        ctx.control_anims[ui].was_pressed = pressed
+        spring_set_target(mut ctx.control_anims[ui].a, if pressed { (base_w + 10.0).to_f64() } else { base_w.to_f64() })
+    }
+    let w = ctx.control_anims[ui].a.value.to_f32()
+    if w < base_w * 0.85 { base_w * 0.85 } else { w }
+}
+
+pub fn ctx_begin_frame(
+    mut ctx: RenderContext,
+    handle: u64,
+    w_pt: f32,
+    h_pt: f32,
+    scale: f32,
+    is_light: bool,
+    time: f32,
+    prefs: SystemPrefs
+) needs { BkHost } {
+    let handle_changed = ctx.frame_seq == 0u64 || ctx.handle != handle
+    ctx.handle = handle
+    ctx.viewport = Size.new(w_pt, h_pt)
+    ctx.scale = fmax_f32(1.0, scale)
+    ctx.is_light_mode = is_light
+    ctx.is_ios_platform = BkHost.platform_kind() != PLATFORM_MACOS
+    if ctx.is_ios_platform {
+        ctx.use_native_mac_controls = false
+    } else if handle_changed {
+        let cap_probe: [f64; 1] = [0.0]
+        ctx.use_native_mac_controls = BkHost.native_control_poll(handle, 0u32, mut cap_probe) != 0u32
+    }
+    let raw_dt = if ctx.prev_time > 0.0 && time > ctx.prev_time { (time - ctx.prev_time).to_f64() } else { 0.0 }
+    let frame_dt = if raw_dt > 0.05 { 0.05 } else { raw_dt }
+    ctx.prev_time = time
+    ctx.time = time
+    ctx.frame_seq = ctx.frame_seq + 1u64
+    ctx.system_colors_key = 0xFFFFFFFFu32
+    let eff_prefs = prefs
+    // Automatically pick up live OS Reduce Motion (or test override) even if caller passed default SystemPrefs!
+    if eff_prefs.reduce_motion == 0u32 && BkHost.reduce_motion_enabled() != 0u32 {
+        eff_prefs.reduce_motion = 1u32
+    }
+    ctx.prefs = eff_prefs
+
+    // Step all built-in control micro-animation springs (switches, sliders, glass bar buttons)
+    if frame_dt > 0.0 && ctx.control_anims.len() > 0u64 {
+        let rm = ctx.prefs.reduce_motion != 0u32
+        let ci: u64 = 0u64
+        while ci < ctx.control_anims.len() {
+            if ctx.control_anims[ci].timer_s > 0.0 {
+                ctx.control_anims[ci].timer_s = ctx.control_anims[ci].timer_s - frame_dt
+                if ctx.control_anims[ci].timer_s <= 0.0 {
+                    ctx.control_anims[ci].timer_s = 0.0
+                    if ctx.control_anims[ci].kind == 1u32 && !ctx.control_anims[ci].was_pressed {
+                        spring_set_params(mut ctx.control_anims[ci].c, 0.48, 0.65)
+                        spring_set_target(mut ctx.control_anims[ci].c, 0.0)
+                    }
+                }
+            }
+            let _ = spring_step_reduced(mut ctx.control_anims[ci].a, frame_dt, rm)
+            let _ = spring_step_reduced(mut ctx.control_anims[ci].b, frame_dt, rm)
+            let _ = spring_step_reduced(mut ctx.control_anims[ci].c, frame_dt, rm)
+            if ctx.frame_seq > ctx.control_anims[ci].last_frame + 180u64 &&
+               ctx.control_anims[ci].timer_s <= 0.0 &&
+               spring_is_settled(ctx.control_anims[ci].a) &&
+               spring_is_settled(ctx.control_anims[ci].b) &&
+               spring_is_settled(ctx.control_anims[ci].c) {
+                let last_i = ctx.control_anims.len() - 1u64
+                if ci < last_i {
+                    ctx.control_anims[ci] = ctx.control_anims[last_i]
+                }
+                ctx.control_anims.truncate(last_i)
+            } else {
+                ci = ci + 1u64
+            }
+        }
+    }
+
+    // Detect quick taps delivered in a single tick (e.g. with UIScrollView delaysContentTouches = YES)
+    // BEFORE clearing the previous frame's hit_regions so tapped rows flash and fade out on Apple's 0.30, 1.0 spring.
+    let tap_x: [f32; 1] = [0.0]
+    let tap_y: [f32; 1] = [0.0]
+    if BkHost.window_consume_tap(handle, mut tap_x, mut tap_y) != 0u32 && ctx.pressed_id.len() == 0u64 {
+        if ctx_hit_test(ctx, Point.new(tap_x[0], tap_y[0])) is .Some(hr) {
+            if hr.role == AX_ROLE_BUTTON || hr.role == AX_ROLE_ROW {
+                ctx_trigger_row_highlight(mut ctx, hr.id)
+            }
+        }
+    }
+    if ctx.tap_flash_id.len() > 0u64 {
+        if ctx.pressed_id == ctx.tap_flash_id {
+            spring_snap(mut ctx.tap_flash_anim, 1.0)
+            ctx.tap_flash_anim.target = 0.0
+            ctx.tap_flash_fresh = false
+        } else if ctx.tap_flash_fresh {
+            ctx.tap_flash_fresh = false
+        } else if frame_dt > 0.0 {
+            if ctx.prefs.reduce_motion != 0u32 {
+                spring_snap(mut ctx.tap_flash_anim, 0.0)
+                ctx.tap_flash_id = ""
+            } else {
+                let moving = spring_step(mut ctx.tap_flash_anim, frame_dt)
+                if !moving && ctx.tap_flash_anim.value < 0.005 {
+                    ctx.tap_flash_id = ""
+                }
+            }
+        }
+    }
+    if ctx.dynamic_type_override > 0.0 {
+        ctx.dynamic_type_scale = ctx.dynamic_type_override
+    } else {
+        let dt_s = BkHost.dynamic_type_scale()
+        ctx.dynamic_type_scale = if dt_s > 0.5 { dt_s } else { 1.0 }
+    }
+    let accent = Color.rgb(prefs.accent_r, prefs.accent_g, prefs.accent_b)
+    let sys = ctx_system_colors(mut ctx)
+    ctx.palette = Palette.from_system(sys, is_light, prefs.increase_contrast != 0u32, prefs.is_active != 0u32, accent, ctx.is_ios_platform)
+
+    for i in 0..6u64 {
+        ctx.ui_layers[i].clear()
+        ctx.card_layers[i].clear()
+        ctx.glyph_layers[i].clear()
+    }
+    ctx.cutouts.clear()
+    ctx.glass_regions.clear()
+    ctx.hit_regions.clear()
+    ctx.prev_multi_surface_hits = ctx.multi_surface_hits
+    ctx.multi_surface_hits = Vec.new()
+    ctx.surface_stack.clear()
+    ctx.surface_id = 0u32
+    ctx.surface_insets = EdgeInsets.zero()
+    ctx.surface_flags = 0u32
+    ctx.surface_keyboard_h = 0.0
+    ctx.active_zoom_source_id = BkHost.zoom_active_source_id(handle)
+    ctx.used_multi_surface = false
+    ctx.native_text_pending.clear()
+    ctx.native_scroll_pending.clear()
+    ctx.native_controls_pending.clear()
+    ctx.context_menu_pending.clear()
+    ctx.native_swipe_pending.clear()
+    ctx.has_focused_text_rect = false
+    ctx.last_focused_text_rect = Rect.zero()
+    ctx.last_focused_text_id = ""
+    ctx.last_swiped_row_shifted = false
+    ctx.last_swiped_row_rect = Rect.zero()
+    ctx.clip_stack.clear()
+    ctx.hit_layer_stack.clear()
+    ctx.hit_layer_base = 0
+    ctx.draw_layer_stack.clear()
+    ctx.palette_stack.clear()
+    ctx.light_mode_stack.clear()
+    ctx.a11y_decorative_depth = 0u32
+    ctx.has_scroll_pocket = false
+    ctx.needs_blur_pyramid = false
+    ctx.max_blur_mip = 0u32
+    ctx.sync_tx = false
+    ctx.skip_metal_present = false
+    ctx.draw_backdrop = true
+    ctx.liquid_field = LiquidFieldUniforms.empty()
+
+    let base_c = ctx.palette.canvas_bg
+    let acc_a = if is_light { Color.rgb(0.84, 0.89, 0.97) } else { Color.rgb(0.10, 0.24, 0.42) }
+    let acc_b = if is_light { Color.rgb(0.92, 0.90, 0.95) } else { Color.rgb(0.18, 0.14, 0.26) }
+    ctx_set_backdrop(mut ctx, 1.0, 1.0, base_c, acc_a, acc_b)
+
+    BkHost.atlas_set_scale(handle, ctx.scale)
+    BkHost.atlas_begin_frame(handle)
+}
+
+/// Returns true when hosted native AppKit controls (`NSSwitch`, `NSSlider`, `NSSegmentedControl`,
+/// `NSButton` Glass, `NSPopUpButton`, `NSStepper`, `NSSearchField`) are active on this macOS window.
+/// Automatically `false` on headless/offscreen windows, iOS, or when `ctx.prefer_drawn_controls == true`.
+pub fn ctx_use_mac_native_controls(ctx: RenderContext) -> bool {
+    ctx.use_native_mac_controls && !ctx.prefer_drawn_controls && !ctx.is_ios_platform
+}
+
+/// Overrides Dynamic Type scaling for testing or macOS iOS-preview (pass `<= 0.0` to return to live system scale).
+pub fn ctx_set_dynamic_type_scale(mut ctx: RenderContext, scale: f32) {
+    if scale <= 0.0 {
+        ctx.dynamic_type_override = 0.0
+        ctx.dynamic_type_scale = 1.0
+    } else {
+        ctx.dynamic_type_override = scale
+        ctx.dynamic_type_scale = scale
+    }
+}
+
+/// Temporarily switches `ctx.is_light_mode` and `ctx.palette` for a scoped dark or light sub-tree
+/// (e.g., a dark Now Playing bar or dark album header over a light app). Pair with `ctx_pop_palette_mode`.
+pub fn ctx_push_palette_mode(mut ctx: RenderContext, is_light: bool) needs { BkHost } {
+    ctx.palette_stack.push(ctx.palette)
+    ctx.light_mode_stack.push(ctx.is_light_mode)
+    ctx.is_light_mode = is_light
+    let accent = Color.rgb(ctx.prefs.accent_r, ctx.prefs.accent_g, ctx.prefs.accent_b)
+    let sys = ctx_system_colors(mut ctx)
+    ctx.palette = Palette.from_system(sys, is_light, ctx.prefs.increase_contrast != 0u32, ctx.prefs.is_active != 0u32, accent, ctx.is_ios_platform)
+}
+
+/// Restores the previous palette and appearance mode pushed by `ctx_push_palette_mode`.
+pub fn ctx_pop_palette_mode(mut ctx: RenderContext) {
+    if ctx.palette_stack.len() > 0u64 {
+        let p = ctx.palette_stack.pop() ?? ctx.palette
+        ctx.palette = p
+    }
+    if ctx.light_mode_stack.len() > 0u64 {
+        let lm = ctx.light_mode_stack.pop() ?? ctx.is_light_mode
+        ctx.is_light_mode = lm
+    }
+}
+
+pub fn ctx_set_backdrop(mut ctx: RenderContext, style: f32, intensity: f32, base: Color, acc_a: Color, acc_b: Color) {
+    ctx.backdrop = BackdropUniforms {
+        resolution: Vec2 { x: ctx.viewport.w * ctx.scale, y: ctx.viewport.h * ctx.scale },
+        time: ctx.time,
+        light_mode: if ctx.is_light_mode { 1.0 } else { 0.0 },
+        style,
+        intensity,
+        pad0: 5.0 - ctx.era_progress,
+        pad1: ctx.era_timeline,
+        base_color: color_to_vec4(base),
+        accent_a: color_to_vec4(acc_a),
+        accent_b: color_to_vec4(acc_b),
+    }
+    ctx.draw_backdrop = base.a > 0.001
+}
+
+pub fn ctx_set_scroll_pocket(mut ctx: RenderContext, min_x: f32, max_x: f32, cutoff_pt: f32, intensity: f32, tint: Color) {
+    let k = fclamp_f32(intensity, 0.0, 1.0)
+    if k <= 0.002 { return }
+    if ctx.prefs.reduce_transparency != 0u32 {
+        let bw = fmax_f32(1.0, max_x - min_x)
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(min_x, 0.0, bw, fmax_f32(24.0, cutoff_pt * 1.38)),
+                     color_with_alpha(ctx.palette.canvas_bg, 0.96 * k), 0.0, 0.0, Color.clear())
+        return
+    }
+    ctx.scroll_pocket = ScrollEdgePocketUniforms {
+        resolution: Vec2 { x: ctx.viewport.w * ctx.scale, y: ctx.viewport.h * ctx.scale },
+        uv_scale: Vec2 { x: 1.0, y: 1.0 },
+        bounds_x: Vec2 { x: min_x * ctx.scale, y: max_x * ctx.scale },
+        cutoff_pt,
+        mask_sigma_pt: 20.0,
+        backing_scale: ctx.scale,
+        intensity: k,
+        is_light_mode: if ctx.is_light_mode { 1.0 } else { 0.0 },
+        pad0: 0.0,
+        tint_color: color_to_vec4(tint),
+    }
+    ctx.has_scroll_pocket = true
+    ctx.needs_blur_pyramid = true
+    if ctx.max_blur_mip < 4u32 { ctx.max_blur_mip = 4u32 }
+}
+
+pub fn ctx_push_clip(mut ctx: RenderContext, r: Rect) {
+    if ctx.clip_stack.len() == 0u64 {
+        ctx.clip_stack.push(r)
+    } else {
+        let top = ctx.clip_stack[ctx.clip_stack.len() - 1u64]
+        ctx.clip_stack.push(rect_isect(top, r))
+    }
+}
+
+pub fn ctx_pop_clip(mut ctx: RenderContext) {
+    if ctx.clip_stack.len() > 0u64 {
+        let _ = try { ctx.clip_stack.pop()? } catch { NotFound { .. } => Rect.zero() }
+    }
+}
+
+/// Pushes a modal / overlay hit-testing z-layer base so controls rendered inside a sheet,
+/// dialog, or popover automatically sit above its own backdrop/body blocker and scope Tab focus.
+pub fn ctx_push_hit_layer(mut ctx: RenderContext, base_z: i32) {
+    ctx.hit_layer_stack.push(ctx.hit_layer_base)
+    ctx.hit_layer_base = base_z
+}
+
+pub fn ctx_pop_hit_layer(mut ctx: RenderContext) {
+    if ctx.hit_layer_stack.len() > 0u64 {
+        ctx.hit_layer_base = try { ctx.hit_layer_stack.pop()? } catch { NotFound { .. } => 0 }
+    } else {
+        ctx.hit_layer_base = 0
+    }
+}
+
+/// Pushes an active render layer (e.g. `LAYER_GLASS_CHROME` inside an inspector or `LAYER_OVERLAY`
+/// inside a sheet) so controls that query `ctx_current_layer(ctx, default)` draw above their container.
+pub fn ctx_push_layer(mut ctx: RenderContext, layer: u32) {
+    ctx.draw_layer_stack.push(layer)
+}
+
+pub fn ctx_pop_layer(mut ctx: RenderContext) {
+    if ctx.draw_layer_stack.len() > 0u64 {
+        let _ = try { ctx.draw_layer_stack.pop()? } catch { NotFound { .. } => LAYER_BASE_CHROME }
+    }
+}
+
+/// Marks text drawn inside a balanced push/pop scope as decorative (omitted from auto-generated
+/// VoiceOver `AX_ROLE_STATIC_TEXT` nodes; used internally by controls that expose their own AX node
+/// and available to apps for purely decorative labels).
+pub fn ctx_push_decorative(mut ctx: RenderContext) {
+    ctx.a11y_decorative_depth = ctx.a11y_decorative_depth + 1u32
+}
+
+pub fn ctx_pop_decorative(mut ctx: RenderContext) {
+    if ctx.a11y_decorative_depth > 0u32 {
+        ctx.a11y_decorative_depth = ctx.a11y_decorative_depth - 1u32
+    }
+}
+
+pub fn ctx_current_layer(ctx: RenderContext, default_layer: u32) -> u32 {
+    let n = ctx.draw_layer_stack.len()
+    if n > 0u64 { ctx.draw_layer_stack[n - 1u64] } else { default_layer }
+}
+
+priv fn ctx_to_px(ctx: RenderContext, r: Rect) -> Vec4 {
+    Vec4 { x: r.x * ctx.scale, y: r.y * ctx.scale, z: r.w * ctx.scale, w: r.h * ctx.scale }
+}
+
+priv fn ctx_clip_px(ctx: RenderContext) -> Vec4 {
+    if ctx.clip_stack.len() == 0u64 { return Vec4.zero() }
+    let c = ctx.clip_stack[ctx.clip_stack.len() - 1u64]
+    if c.w <= 0.0 || c.h <= 0.0 {
+        return Vec4 { x: -1000000.0, y: -1000000.0, z: 1.0, w: 1.0 }
+    }
+    ctx_to_px(ctx, c)
+}
+
+priv fn clamp_l(layer: u32) -> u64 {
+    let i = layer.to_u64()
+    if i >= 6u64 { 5u64 } else { i }
+}
+
+pub fn ctx_add_rect(mut ctx: RenderContext, layer: u32, r: Rect, fill: Color, radius: f32, border_w: f32, border_col: Color) {
+    if r.w <= 0.1 || r.h <= 0.1 { return }
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        fill_color: color_to_vec4(fill),
+        fill_color_bottom: no_grad(),
+        border_color: color_to_vec4(border_col),
+        params0: Vec4 { x: radius * ctx.scale, y: border_w * ctx.scale, z: UI_MODE_SOLID, w: 1.0 },
+        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: 0.0, z: ctx.time, w: ctx.scale },
+        params2: Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 1.0 },
+        params3: Vec4.zero(),
+        params4: Vec4.zero(),
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(layer)].push(inst)
+}
+
+pub fn ctx_add_gradient(mut ctx: RenderContext, layer: u32, r: Rect, top: Color, bot: Color, radius: f32, axis: f32, border_w: f32, border_col: Color) {
+    if r.w <= 0.1 || r.h <= 0.1 { return }
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        fill_color: color_to_vec4(top),
+        fill_color_bottom: color_to_vec4(bot),
+        border_color: color_to_vec4(border_col),
+        params0: Vec4 { x: radius * ctx.scale, y: border_w * ctx.scale, z: UI_MODE_SOLID, w: 1.0 },
+        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: axis, z: ctx.time, w: ctx.scale },
+        params2: Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 1.0 },
+        params3: Vec4.zero(),
+        params4: Vec4.zero(),
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(layer)].push(inst)
+}
+
+pub fn ctx_add_shadow(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, sigma: f32, offset_y: f32, col: Color, hollow: bool) {
+    if r.w <= 0.5 || r.h <= 0.5 || col.a <= 0.002 { return }
+    let pad = fmax_f32(sigma * 2.6, 8.0)
+    let exp = Rect { x: r.x - pad, y: r.y + offset_y - pad, w: r.w + pad * 2.0, h: r.h + pad * 2.0 }
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, exp),
+        clip_rect: ctx_clip_px(ctx),
+        fill_color: color_to_vec4(col),
+        fill_color_bottom: no_grad(),
+        border_color: Vec4.zero(),
+        params0: Vec4 { x: radius * ctx.scale, y: 0.0, z: UI_MODE_SHADOW, w: 1.0 },
+        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: sigma * ctx.scale, z: 0.0, w: ctx.scale },
+        params2: Vec4 { x: pad * ctx.scale, y: if hollow { 1.0 } else { 0.0 }, z: offset_y * ctx.scale, w: 0.0 },
+        params3: Vec4.zero(),
+        params4: Vec4.zero(),
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(layer)].push(inst)
+}
+
+pub fn ctx_add_liquid_glass(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, tint: Color, strength: f32, nested: bool) {
+    if r.w <= 0.5 || r.h <= 0.5 { return }
+    if ctx.prefs.reduce_transparency != 0u32 {
+        ctx_add_rect(mut ctx, layer, r, ctx.palette.surface_elevated, radius, 1.0, ctx.palette.border_strong)
+        return
+    }
+    ctx.needs_blur_pyramid = true
+    let need_mips: u32 = if !nested && fmin_f32(r.w, r.h) <= 44.0 { 4u32 } else { 6u32 }
+    if ctx.max_blur_mip < need_mips { ctx.max_blur_mip = need_mips }
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        fill_color: color_to_vec4(tint),
+        fill_color_bottom: no_grad(),
+        border_color: color_to_vec4(ctx.palette.glass_border),
+        params0: Vec4 { x: radius * ctx.scale, y: 0.5 * ctx.scale, z: UI_MODE_LIQUID_GLASS, w: 1.0 },
+        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: strength, z: 0.0, w: ctx.scale },
+        params2: Vec4 { x: if nested { 1.0 } else { 0.0 }, y: 0.0, z: 0.0, w: 0.0 },
+        params3: Vec4.zero(),
+        params4: Vec4.zero(),
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(layer)].push(inst)
+}
+
+pub fn ctx_add_metaball_glass(mut ctx: RenderContext, layer: u32, bounds: Rect, a: Rect, rad_a: f32, b: Rect, rad_b: f32, smooth_k: f32, tint: Color, strength: f32) {
+    let u = if bounds.w > 1.0 && bounds.h > 1.0 {
+        bounds
+    } else {
+        let j = rect_join(a, b)
+        let pad = smooth_k * 0.85
+        Rect { x: j.x - pad, y: j.y - pad, w: j.w + pad * 2.0, h: j.h + pad * 2.0 }
+    }
+    ctx.needs_blur_pyramid = true
+    ctx.max_blur_mip = 6u32
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, u),
+        clip_rect: ctx_clip_px(ctx),
+        fill_color: color_to_vec4(tint),
+        fill_color_bottom: no_grad(),
+        border_color: color_to_vec4(ctx.palette.glass_border),
+        params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_METABALL_GLASS, w: 1.0 },
+        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: strength, z: ctx.time, w: ctx.scale },
+        params2: Vec4 { x: (a.x + a.w * 0.5) * ctx.scale, y: (a.y + a.h * 0.5) * ctx.scale, z: a.w * 0.5 * ctx.scale, w: a.h * 0.5 * ctx.scale },
+        params3: Vec4 { x: (b.x + b.w * 0.5) * ctx.scale, y: (b.y + b.h * 0.5) * ctx.scale, z: b.w * 0.5 * ctx.scale, w: b.h * 0.5 * ctx.scale },
+        params4: Vec4 { x: rad_a * ctx.scale, y: rad_b * ctx.scale, z: smooth_k * ctx.scale, w: 0.0 },
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(layer)].push(inst)
+}
+
+pub fn ctx_add_mac_spinner(mut ctx: RenderContext, layer: u32, r: Rect, col: Color) {
+    if r.w <= 1.0 || r.h <= 1.0 { return }
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        fill_color: color_to_vec4(col),
+        fill_color_bottom: no_grad(),
+        border_color: Vec4.zero(),
+        params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_MAC_SPINNER, w: 1.0 },
+        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: 0.0, z: ctx.time, w: ctx.scale },
+        params2: Vec4.zero(),
+        params3: Vec4.zero(),
+        params4: Vec4.zero(),
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(layer)].push(inst)
+}
+
+pub fn ctx_add_lift_lens(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, lift_alpha: f32) {
+    let op = fclamp_f32(lift_alpha, 0.0, 1.0)
+    if r.w <= 0.5 || r.h <= 0.5 || op <= 0.002 { return }
+    if ctx.prefs.reduce_transparency != 0u32 {
+        let f = if ctx.is_light_mode { Color.rgba(1.0, 1.0, 1.0, 0.96 * op) } else { Color.rgba(0.22, 0.22, 0.24, 0.96 * op) }
+        ctx_add_rect(mut ctx, layer, r, f, radius, 1.0, ctx.palette.border_strong)
+        return
+    }
+    ctx.needs_blur_pyramid = true
+    if ctx.max_blur_mip < 2u32 { ctx.max_blur_mip = 2u32 }
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        fill_color: Vec4.zero(),
+        fill_color_bottom: no_grad(),
+        border_color: Vec4.zero(),
+        params0: Vec4 { x: radius * ctx.scale, y: 0.0, z: UI_MODE_LIFT_LENS, w: op },
+        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: 1.0, z: ctx.time, w: ctx.scale },
+        params2: Vec4 { x: if ctx.prefs.increase_contrast != 0u32 { 1.0 } else { 0.0 }, y: 0.0, z: 0.0, w: 0.0 },
+        params3: Vec4.zero(),
+        params4: Vec4.zero(),
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(layer)].push(inst)
+}
+
+pub fn ctx_add_apple_material(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, variant: u32) {
+    if r.w <= 0.5 || r.h <= 0.5 { return }
+    ctx.needs_blur_pyramid = true
+    ctx.max_blur_mip = 6u32
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        fill_color: Vec4.zero(),
+        fill_color_bottom: no_grad(),
+        border_color: Vec4.zero(),
+        params0: Vec4 { x: radius * ctx.scale, y: 0.0, z: UI_MODE_APPLE_MATERIAL, w: 1.0 },
+        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: 1.0, z: ctx.time, w: ctx.scale },
+        params2: Vec4 { x: 1.0, y: variant.to_f32(), z: 1.0, w: 0.0 },
+        params3: Vec4.zero(),
+        params4: Vec4.zero(),
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(layer)].push(inst)
+}
+
+pub fn ctx_add_crystal_sphere(mut ctx: RenderContext, layer: u32, r: Rect, morph_3d: f32, tint: Color) {
+    if r.w <= 1.0 || r.h <= 1.0 { return }
+    let r_px = ctx_to_px(ctx, r)
+    let rad_px = fmin_f32(r_px.z, r_px.w) * 0.5
+    if ctx.prefs.reduce_transparency == 0u32 {
+        ctx.needs_blur_pyramid = true
+        if ctx.max_blur_mip < 3u32 { ctx.max_blur_mip = 3u32 }
+    }
+    let inst = UIInstance {
+        rect: r_px,
+        clip_rect: ctx_clip_px(ctx),
+        fill_color: color_to_vec4(tint),
+        fill_color_bottom: no_grad(),
+        border_color: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 0.45 },
+        params0: Vec4 { x: rad_px, y: 1.0 * ctx.scale, z: UI_MODE_CRYSTAL_SPHERE, w: 1.0 },
+        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: 0.0, z: ctx.time, w: ctx.scale },
+        params2: Vec4 { x: fclamp_f32(morph_3d, 0.0, 1.0), y: 0.0, z: 0.0, w: if ctx.prefs.reduce_transparency != 0u32 { 1.0 } else { 0.0 } },
+        params3: Vec4.zero(),
+        params4: Vec4.zero(),
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(layer)].push(inst)
+}
+
+pub fn ctx_add_liquid_field(mut ctx: RenderContext, layer: u32, bounds: Rect, field: LiquidFieldUniforms) {
+    if bounds.w <= 2.0 || bounds.h <= 2.0 { return }
+    ctx.needs_blur_pyramid = true
+    ctx.max_blur_mip = 6u32
+    ctx.liquid_field = field
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, bounds),
+        clip_rect: ctx_clip_px(ctx),
+        fill_color: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: fclamp_f32(field.meta.z, 0.0, 1.0) },
+        fill_color_bottom: no_grad(),
+        border_color: color_to_vec4(ctx.palette.glass_border),
+        params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_LIQUID_FIELD, w: 1.0 },
+        params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: 1.0, z: ctx.time, w: ctx.scale },
+        params2: Vec4 { x: if ctx.prefs.reduce_transparency != 0u32 { 1.0 } else { 0.0 }, y: 0.0, z: 0.0, w: 0.0 },
+        params3: Vec4.zero(),
+        params4: Vec4.zero(),
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(layer)].push(inst)
+}
+
+pub fn ctx_add_card(
+    mut ctx: RenderContext,
+    layer: u32,
+    r: Rect,
+    radius: f32,
+    hover: f32,
+    tilt_x: f32,
+    tilt_y: f32,
+    art_seed: f32,
+    tint: Color,
+    caption_h: f32,
+    selected: bool
+) {
+    if r.w <= 1.0 || r.h <= 1.0 { return }
+    let bc = if selected { color_with_alpha(ctx.palette.accent, 0.95) } else { ctx.palette.border }
+    let inst = CardInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        uv_rect: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 1.0 },
+        border_color: color_to_vec4(bc),
+        tint_color: color_to_vec4(tint),
+        params0: Vec4 { x: radius * ctx.scale, y: (if selected { 1.75 } else { 0.75 }) * ctx.scale, z: hover, w: 1.0 },
+        params1: Vec4 { x: tilt_x, y: tilt_y, z: 1.0 + hover * 0.025, w: 1.0 },
+        params2: Vec4 { x: 3.0, y: 1.0, z: art_seed, w: ctx.time },
+        params3: Vec4 { x: caption_h * ctx.scale, y: if caption_h > 0.5 { 0.72 } else { 0.0 }, z: 0.0, w: ctx.scale },
+        params4: Vec4 { x: 0.0, y: (if selected { 2.0 } else { 0.0 }) * ctx.scale, z: 0.0, w: 0.085 },
+        xform: id_xform(),
+    }
+    ctx.card_layers[clamp_l(layer)].push(inst)
+}
+
+pub fn ctx_add_cutout(mut ctx: RenderContext, r: Rect, radius: f32, opacity: f32) {
+    if r.w <= 1.0 || r.h <= 1.0 || opacity <= 0.002 { return }
+    ctx.cutouts.push(CutoutUniforms {
+        rect: ctx_to_px(ctx, r),
+        resolution: Vec2 { x: ctx.viewport.w * ctx.scale, y: ctx.viewport.h * ctx.scale },
+        radius_px: radius * ctx.scale,
+        opacity: fclamp_f32(opacity, 0.0, 1.0),
+    })
+}
+
+pub fn ctx_add_native_glass(mut ctx: RenderContext, id: u32, r: Rect, radius: f32, alpha: f32, style: u32) {
+    if r.w <= 1.0 || r.h <= 1.0 { return }
+    ctx.glass_regions.push(GlassRegion {
+        x: r.x, y: r.y, w: r.w, h: r.h,
+        radius_pt: radius,
+        alpha: fclamp_f32(alpha, 0.0, 1.0),
+        style, id,
+    })
+    ctx.sync_tx = true
+}
+
+pub const FONT_PROPORTIONAL: u32 = 0u32
+pub const FONT_MONO: u32         = 1u32
+pub const FONT_TABULAR: u32      = 2u32
+
+pub fn ctx_measure_text_style(mut ctx: RenderContext, text: str, size_pt: f32, weight: u32, font_style: u32) -> Size needs { BkHost } {
+    if text.len() == 0u64 { return Size.new(0.0, size_pt * 1.3) }
+    ctx.str_scratch.clear()
+    ctx.str_scratch.push_str(text)
+    let ow: [f32; 1] = [0.0]
+    let oh: [f32; 1] = [size_pt * 1.3]
+    BkHost.text_measure(ctx.handle, ctx.str_scratch.view_of(), size_pt, weight, font_style, mut ow, mut oh)
+    Size.new(ow[0], oh[0])
+}
+
+pub fn ctx_measure_text(mut ctx: RenderContext, text: str, size_pt: f32, weight: u32, mono: bool) -> Size needs { BkHost } {
+    ctx_measure_text_style(mut ctx, text, size_pt, weight, if mono { FONT_MONO } else { FONT_PROPORTIONAL })
+}
+
+/// The ink and blending to use where the canvas is clear, or both unchanged elsewhere. `PLUS_DARKER` subtracts the ink's
+/// brightness, so its ordinary equivalent is black at that strength.
+priv fn ink_over_clear(ctx: RenderContext, col: Color, vibrancy: u32) -> (Color, u32) {
+    if !ctx.over_clear || vibrancy == VIBRANCY_NONE { return (col, vibrancy) }
+    if vibrancy == VIBRANCY_PLUS_DARKER { return (Color.rgba(0.0, 0.0, 0.0, (col.r * 0.2126 + col.g * 0.7152 + col.b * 0.0722) * col.a), VIBRANCY_NONE) }
+    (col, VIBRANCY_NONE)
+}
+
+pub fn ctx_add_text_style(
+    mut ctx: RenderContext,
+    layer: u32,
+    text: str,
+    x_pt: f32,
+    y_pt: f32,
+    size_pt: f32,
+    weight: u32,
+    font_style: u32,
+    col: Color,
+    vibrancy: u32
+) -> Size needs { BkHost } {
+    if text.len() == 0u64 || col.a <= 0.002 { return Size.zero() }
+    ctx.str_scratch.clear()
+    ctx.str_scratch.push_str(text)
+    let ow: [f32; 1] = [0.0]
+    let oh: [f32; 1] = [size_pt * 1.3]
+    let cp = ctx_clip_px(ctx)
+    let (ink, blend) = ink_over_clear(ctx, col, vibrancy)
+    let emitted = BkHost.text_shape_line(
+        ctx.handle, ctx.str_scratch.view_of(), x_pt, y_pt, size_pt, weight,
+        font_style,
+        ink.r, ink.g, ink.b, ink.a, blend,
+        cp.x, cp.y, cp.z, cp.w,
+        mut ctx.glyph_scratch, mut ow, mut oh
+    )
+    let li = clamp_l(layer)
+    for i in 0..emitted.to_u64() {
+        ctx.glyph_layers[li].push(ctx.glyph_scratch[i])
+    }
+    if ctx.a11y_decorative_depth == 0u32 && ow[0] > 0.5 && oh[0] > 0.5 {
+        let tid = "__bk_txt_${ctx.hit_regions.len()}"
+        ctx_add_a11y_text(mut ctx, tid, Rect.new(x_pt, y_pt, ow[0], oh[0]), text)
+    }
+    Size.new(ow[0], oh[0])
+}
+
+pub fn ctx_add_text(
+    mut ctx: RenderContext,
+    layer: u32,
+    text: str,
+    x_pt: f32,
+    y_pt: f32,
+    size_pt: f32,
+    weight: u32,
+    mono: bool,
+    col: Color,
+    vibrancy: u32
+) -> Size needs { BkHost } {
+    ctx_add_text_style(mut ctx, layer, text, x_pt, y_pt, size_pt, weight, if mono { FONT_MONO } else { FONT_PROPORTIONAL }, col, vibrancy)
+}
+
+pub fn ctx_add_text_centered(
+    mut ctx: RenderContext,
+    layer: u32,
+    text: str,
+    r: Rect,
+    size_pt: f32,
+    weight: u32,
+    mono: bool,
+    col: Color,
+    vibrancy: u32
+) needs { BkHost } {
+    if text.len() == 0u64 { return }
+    ctx.str_scratch.clear()
+    ctx.str_scratch.push_str(text)
+    let ow: [f32; 1] = [0.0]
+    let oh: [f32; 1] = [size_pt * 1.3]
+    BkHost.text_measure(ctx.handle, ctx.str_scratch.view_of(), size_pt, weight, if mono { 1u32 } else { 0u32 }, mut ow, mut oh)
+    let tx = r.x + (r.w - ow[0]) * 0.5
+    let ty = r.y + (r.h - oh[0]) * 0.5
+    let _ = ctx_add_text(mut ctx, layer, text, tx, ty, size_pt, weight, mono, col, vibrancy)
+}
+
+/// What shows on one line of a text with a line break: its first line, and `...` if any text follows. Nothing without a break.
+priv fn text_first_line(text: str) -> Option<str> {
+    let n = text.len()
+    let end: u64 = 0u64
+    while end < n && text.byte(end) != 10u8 && text.byte(end) != 13u8 { end = end + 1u64 }
+    if end == n { return .None }
+    let next = end
+    while next < n && (text.byte(next) == 10u8 || is_space_b(text.byte(next))) { next = next + 1u64 }
+    while end > 0u64 && is_space_b(text.byte(end - 1u64)) { end = end - 1u64 }
+    let first = text_slice(text, 0u64, end)
+    .Some(if next < n { "${first}..." } else { first })
+}
+
+/// Emits single-line text cleanly truncated with a trailing ellipsis (`...`) if it exceeds `max_w`.
+/// Of a text with line breaks it shows the first line, and VoiceOver reads all of it.
+/// Uses single-call CoreText `bk_text_truncate_bytes` (zero binary-search FFI loops!).
+pub fn ctx_add_text_truncated(
+    mut ctx: RenderContext,
+    layer: u32,
+    text: str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    size_pt: f32,
+    weight: u32,
+    mono: bool,
+    col: Color,
+    vibrancy: u32
+) -> f32 needs { BkHost } {
+    if max_w <= 4.0 || text.len() == 0u64 { return 0.0 }
+    if text_first_line(text) is .Some(line) {
+        ctx_push_decorative(mut ctx)
+        let w = ctx_add_text_truncated(mut ctx, layer, line, x, y, max_w, size_pt, weight, mono, col, vibrancy)
+        ctx_pop_decorative(mut ctx)
+        if ctx.a11y_decorative_depth == 0u32 && w > 0.5 {
+            let h = ctx_measure_text(mut ctx, line, size_pt, weight, mono).h
+            ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(x, y, w, h), text)
+        }
+        return w
+    }
+    // Fast conservative upper bound: every UTF-8 byte contributes at most 1.05 em, so short strings
+    // guaranteed to fit skip the redundant measure FFI round-trip before shaping.
+    if (text.len().to_f32() * size_pt * 1.05) <= max_w {
+        return ctx_add_text(mut ctx, layer, text, x, y, size_pt, weight, mono, col, vibrancy).w
+    }
+    let emit_a11y = ctx.a11y_decorative_depth == 0u32
+    let full = ctx_measure_text(mut ctx, text, size_pt, weight, mono)
+    if full.w <= max_w {
+        return ctx_add_text(mut ctx, layer, text, x, y, size_pt, weight, mono, col, vibrancy).w
+    }
+    let ell = "..."
+    let ell_w = ctx_measure_text(mut ctx, ell, size_pt, weight, mono).w
+    let budget = max_w - ell_w
+    ctx_push_decorative(mut ctx)
+    let drawn_sz = if budget <= 1.0 {
+        ctx_add_text(mut ctx, layer, ell, x, y, size_pt, weight, mono, col, vibrancy)
+    } else {
+        ctx.str_scratch.clear()
+        ctx.str_scratch.push_str(text)
+        let cut = BkHost.text_truncate_bytes(ctx.handle, ctx.str_scratch.view_of(), budget, size_pt, weight, if mono { 1u32 } else { 0u32 }).to_u64()
+        let bs = std.bytes.of_str(text)
+        let final_cut = if cut > bs.len() { bs.len() } else { cut }
+        while final_cut > 0u64 && bs[final_cut - 1u64] == 32u8 {
+            final_cut = final_cut - 1u64
+        }
+        let prefix = bytes_to_str_lossy(bs.view_of(), final_cut)
+        let out = "${prefix}${ell}"
+        ctx_add_text(mut ctx, layer, out, x, y, size_pt, weight, mono, col, vibrancy)
+    }
+    ctx_pop_decorative(mut ctx)
+    if emit_a11y && drawn_sz.w > 0.5 && drawn_sz.h > 0.5 {
+        let tid = "__bk_txt_${ctx.hit_regions.len()}"
+        ctx_add_a11y_text(mut ctx, tid, Rect.new(x, y, drawn_sz.w, drawn_sz.h), text)
+    }
+    drawn_sz.w
+}
+
+pub fn ctx_add_symbol(
+    mut ctx: RenderContext,
+    layer: u32,
+    name: str,
+    x_pt: f32,
+    y_pt: f32,
+    size_pt: f32,
+    weight: u32,
+    col: Color,
+    vibrancy: u32
+) needs { BkHost } {
+    if name.len() == 0u64 || col.a <= 0.002 { return }
+    ctx.str_scratch.clear()
+    ctx.str_scratch.push_str(name)
+    let cp = ctx_clip_px(ctx)
+    let out: [GlyphInstance; 1] = [GlyphInstance.zero()]
+    let (ink, blend) = ink_over_clear(ctx, col, vibrancy)
+    let ok = BkHost.symbol_emit(
+        ctx.handle, ctx.str_scratch.view_of(), x_pt, y_pt, size_pt, weight,
+        ink.r, ink.g, ink.b, ink.a, blend,
+        cp.x, cp.y, cp.z, cp.w, mut out
+    )
+    if ok != 0u32 {
+        ctx.glyph_layers[clamp_l(layer)].push(out[0])
+    }
+}
+
+/// Renders a real GPU `TextureHandle` image (PNG/JPEG/HEIC/WebP/RGBA) with rounded squircle corners.
+pub fn ctx_add_image(
+    mut ctx: RenderContext,
+    layer: u32,
+    r: Rect,
+    tex: TextureHandle,
+    radius: f32,
+    tint: Color,
+    opacity: f32
+) {
+    if r.w <= 1.0 || r.h <= 1.0 || tex.id == 0u32 || opacity <= 0.002 { return }
+    let inst = CardInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        uv_rect: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 1.0 },
+        border_color: color_to_vec4(ctx.palette.border),
+        tint_color: color_to_vec4(tint),
+        params0: Vec4 { x: radius * ctx.scale, y: 0.5 * ctx.scale, z: 0.0, w: fclamp_f32(opacity, 0.0, 1.0) },
+        params1: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+        params2: Vec4 { x: 1.0, y: 1.0, z: tex.id.to_f32(), w: 0.0 },
+        params3: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: ctx.scale },
+        params4: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        xform: id_xform(),
+    }
+    ctx.card_layers[clamp_l(layer)].push(inst)
+}
+
+/// A plain rounded box above the pictures of its layer. One from `ctx_add_rect` lies below them, whatever comes first.
+pub fn ctx_add_rect_over_images(mut ctx: RenderContext, layer: u32, r: Rect, color: Color, radius: f32) {
+    if r.w <= 1.0 || r.h <= 1.0 || color.a <= 0.002 { return }
+    let inst = CardInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        uv_rect: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 1.0 },
+        border_color: color_to_vec4(Color.clear()),
+        tint_color: color_to_vec4(Color.rgba(color.r, color.g, color.b, 1.0)),
+        params0: Vec4 { x: radius * ctx.scale, y: 0.0, z: 0.0, w: color.a },
+        params1: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+        params2: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        params3: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: ctx.scale },
+        params4: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        xform: id_xform(),
+    }
+    ctx.card_layers[clamp_l(layer)].push(inst)
+}
+
+/// Draws a texture aspect-filled (`cover`, center-cropped with zero distortion) into `r`.
+pub fn ctx_add_image_fill(
+    mut ctx: RenderContext,
+    layer: u32,
+    r: Rect,
+    tex_id: u32,
+    tex_w: f32,
+    tex_h: f32,
+    radius: f32,
+    opacity: f32
+) {
+    if r.w <= 1.0 || r.h <= 1.0 || tex_id == 0u32 || opacity <= 0.002 { return }
+    let u0: f32 = 0.0
+    let v0: f32 = 0.0
+    let u1: f32 = 1.0
+    let v1: f32 = 1.0
+    if tex_w > 1.0 && tex_h > 1.0 {
+        let img_aspect = tex_w / tex_h
+        let dst_aspect = r.w / r.h
+        if img_aspect > dst_aspect {
+            let keep = dst_aspect / img_aspect
+            let pad = (1.0 - keep) * 0.5
+            u0 = pad
+            u1 = 1.0 - pad
+        } else if dst_aspect > img_aspect {
+            let keep = img_aspect / dst_aspect
+            let pad = (1.0 - keep) * 0.5
+            v0 = pad
+            v1 = 1.0 - pad
+        }
+    }
+    let inst = CardInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        uv_rect: Vec4 { x: u0, y: v0, z: u1, w: v1 },
+        border_color: color_to_vec4(Color.clear()),
+        tint_color: color_to_vec4(Color.clear()),
+        params0: Vec4 { x: radius * ctx.scale, y: 0.0, z: 0.0, w: fclamp_f32(opacity, 0.0, 1.0) },
+        params1: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+        params2: Vec4 { x: 1.0, y: 1.0, z: tex_id.to_f32(), w: 0.0 },
+        params3: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: ctx.scale },
+        params4: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        xform: id_xform(),
+    }
+    ctx.card_layers[clamp_l(layer)].push(inst)
+}
+
+/// Draws a texture aspect-fitted (`contain`, letterboxed cleanly with zero cropping or distortion) inside `r`.
+pub fn ctx_add_image_fit(
+    mut ctx: RenderContext,
+    layer: u32,
+    r: Rect,
+    tex_id: u32,
+    tex_w: f32,
+    tex_h: f32,
+    radius: f32,
+    opacity: f32
+) {
+    if r.w <= 1.0 || r.h <= 1.0 || tex_id == 0u32 || opacity <= 0.002 { return }
+    ctx_add_image_fill(mut ctx, layer, ui_fit_rect(r, tex_w, tex_h), tex_id, tex_w, tex_h, radius, opacity)
+}
+
+/// The largest rectangle in the middle of `r` with the shape of a picture of `tex_w` by `tex_h`.
+pub fn ui_fit_rect(r: Rect, tex_w: f32, tex_h: f32) -> Rect {
+    if tex_w <= 1.0 || tex_h <= 1.0 { return r }
+    let img_aspect = tex_w / tex_h
+    let box_aspect = r.w / r.h
+    if img_aspect > box_aspect {
+        let h = r.w / img_aspect
+        Rect.new(r.x, r.y + (r.h - h) * 0.5, r.w, h)
+    } else if box_aspect > img_aspect {
+        let w = r.h * img_aspect
+        Rect.new(r.x + (r.w - w) * 0.5, r.y, w, r.h)
+    } else {
+        r
+    }
+}
+
+/// Renders a mipmapped GPU texture card with 3D hover tilt, optional frosted caption scrim, and selection ring.
+pub fn ctx_add_image_card(
+    mut ctx: RenderContext,
+    layer: u32,
+    r: Rect,
+    radius: f32,
+    tex_id: u32,
+    hover: f32,
+    tilt_x: f32,
+    tilt_y: f32,
+    tint: Color,
+    caption_h: f32,
+    selected: bool
+) {
+    if r.w <= 1.0 || r.h <= 1.0 || tex_id == 0u32 { return }
+    let bc = if selected { color_with_alpha(ctx.palette.accent, 0.95) } else { ctx.palette.border }
+    let inst = CardInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        uv_rect: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 1.0 },
+        border_color: color_to_vec4(bc),
+        tint_color: color_to_vec4(tint),
+        params0: Vec4 { x: radius * ctx.scale, y: (if selected { 1.75 } else { 0.75 }) * ctx.scale, z: hover, w: 1.0 },
+        params1: Vec4 { x: tilt_x, y: tilt_y, z: 1.0 + hover * 0.025, w: 1.0 },
+        params2: Vec4 { x: 1.0, y: 1.0, z: tex_id.to_f32(), w: ctx.time },
+        params3: Vec4 { x: caption_h * ctx.scale, y: if caption_h > 0.5 { 0.72 } else { 0.0 }, z: 0.0, w: ctx.scale },
+        params4: Vec4 { x: 0.0, y: (if selected { 2.0 } else { 0.0 }) * ctx.scale, z: 0.0, w: 0.085 },
+        xform: id_xform(),
+    }
+    ctx.card_layers[clamp_l(layer)].push(inst)
+}
+
+/// Renders a zero-copy hardware-decoded YCbCr video card (`AVPlayer` + `CVPixelBuffer`) with optional
+/// 3D perspective hover tilt and frosted caption scrim.
+pub fn ctx_add_video_card(
+    mut ctx: RenderContext,
+    layer: u32,
+    r: Rect,
+    radius: f32,
+    video_id: u32,
+    hover: f32,
+    caption_h: f32
+) {
+    if r.w <= 1.0 || r.h <= 1.0 || video_id == 0u32 { return }
+    let inst = CardInstance {
+        rect: ctx_to_px(ctx, r),
+        clip_rect: ctx_clip_px(ctx),
+        uv_rect: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 1.0 },
+        border_color: color_to_vec4(ctx.palette.border),
+        tint_color: Vec4.zero(),
+        params0: Vec4 { x: radius * ctx.scale, y: 0.75 * ctx.scale, z: hover, w: 1.0 },
+        params1: Vec4 { x: 0.0, y: 0.0, z: 1.0 + hover * 0.02, w: 1.0 },
+        params2: Vec4 { x: 2.0, y: 1.0, z: video_id.to_f32(), w: ctx.time },
+        params3: Vec4 { x: caption_h * ctx.scale, y: if caption_h > 0.5 { 0.72 } else { 0.0 }, z: 0.0, w: ctx.scale },
+        params4: Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.06 },
+        xform: id_xform(),
+    }
+    ctx.card_layers[clamp_l(layer)].push(inst)
+}
+
+/// Breaks `text` into lines at `max_w` points, the way Apple's labels do. The lines' byte ranges go into `ctx.wrap_starts`
+/// and `ctx.wrap_ends`; returns how many there are. Known texts are remembered, so this is cheap to call on every frame.
+pub fn ctx_wrap_lines(mut ctx: RenderContext, text: str, max_w: f32, size_pt: f32, weight: u32, mono: bool) -> u64 needs { BkHost } {
+    if text.len() == 0u64 { return 0u64 }
+    ctx.str_scratch.clear()
+    ctx.str_scratch.push_str(text)
+    while true {
+        let n = BkHost.text_wrap_lines(
+            ctx.handle, ctx.str_scratch.view_of(), max_w, size_pt, weight,
+            if mono { 1u32 } else { 0u32 },
+            mut ctx.wrap_starts, mut ctx.wrap_ends
+        ).to_u64()
+        if n < ctx.wrap_starts.len() { return n }
+        // No room left, so there may be more lines: ask again with twice the room
+        for _ in 0..n { ctx.wrap_starts.push(0u32); ctx.wrap_ends.push(0u32) }
+    }
+    0u64
+}
+
+/// CoreText word-wrapped paragraph renderer (Unicode/CJK/emoji-aware via `CTTypesetter`).
+/// Returns the total rendered paragraph height in points.
+pub fn ctx_add_wrapped_text(
+    mut ctx: RenderContext,
+    layer: u32,
+    text: str,
+    r: Rect,
+    size_pt: f32,
+    weight: u32,
+    mono: bool,
+    col: Color,
+    vibrancy: u32,
+    line_height: f32
+) -> f32 needs { BkHost } {
+    ctx_add_wrapped_text_clamped(mut ctx, layer, text, r, size_pt, weight, mono, col, vibrancy, line_height, 0u64)
+}
+
+/// CoreText word-wrapped text with an optional maximum line count (`max_lines > 0`).
+/// When text exceeds `max_lines`, the final visible line is truncated cleanly with an ellipsis (`…`).
+pub fn ctx_add_wrapped_text_clamped(
+    mut ctx: RenderContext,
+    layer: u32,
+    text: str,
+    r: Rect,
+    size_pt: f32,
+    weight: u32,
+    mono: bool,
+    col: Color,
+    vibrancy: u32,
+    line_height: f32,
+    max_lines: u64
+) -> f32 needs { BkHost } {
+    if text.len() == 0u64 || r.w <= 4.0 || col.a <= 0.002 { return 0.0 }
+    let raw_count = ctx_wrap_lines(mut ctx, text, r.w, size_pt, weight, mono)
+    let raw_lh = if line_height <= 0.0 {
+        size_pt * 1.29
+    } else if line_height < 4.0 {
+        size_pt * line_height
+    } else {
+        line_height
+    }
+    // Round line spacing to whole points (e.g. 17pt * 1.29 = 21.93 -> 22.0pt) so lines stay on whole pixels!
+    let lh = raw_lh.round()
+    let truncated = max_lines > 0u64 && raw_count > max_lines
+    let draw_count = if truncated { max_lines } else { raw_count }
+    let emit_a11y = ctx.a11y_decorative_depth == 0u32
+    ctx_push_decorative(mut ctx)
+    // Lines out of sight keep their place but are not drawn (one line of slack for tall letters)
+    let seen = if ctx.clip_stack.len() > 0u64 { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h) }
+    let y = r.y
+    let drawn: u64 = 0u64
+    for i in 0..draw_count {
+        let s = ctx.wrap_starts[i].to_u64()
+        let e = ctx.wrap_ends[i].to_u64()
+        if y + lh * 2.0 < seen.y || y - lh > seen.y + seen.h {
+        } else if truncated && i + 1u64 == draw_count && s < text.len() {
+            // Final clamped line: truncate remaining tail cleanly with ellipsis ("…")
+            let tail = text_slice(text, s, text.len())
+            let _ = ctx_add_text_truncated(mut ctx, layer, tail, r.x, y, r.w, size_pt, weight, mono, col, vibrancy)
+        } else if e > s && e <= text.len() {
+            let line = text_slice(text, s, e)
+            let _ = ctx_add_text(mut ctx, layer, line, r.x, y, size_pt, weight, mono, col, vibrancy)
+        }
+        drawn = drawn + 1u64
+        y = y + lh
+        if r.h > 1.0 && y > r.y + r.h { break }
+    }
+    ctx_pop_decorative(mut ctx)
+    let total_h = drawn.to_f32() * lh
+    if emit_a11y && total_h > 0.5 {
+        let tid = "__bk_txt_${ctx.hit_regions.len()}"
+        let box_h = if r.h > 1.0 && total_h > r.h { r.h } else { total_h }
+        ctx_add_a11y_text(mut ctx, tid, Rect.new(r.x, r.y, r.w, box_h), text)
+    }
+    total_h
+}
+
+pub struct RichSpan {
+    pub text: str
+    pub weight: u32
+    pub mono: bool
+    pub color: Color
+    pub underline: bool
+}
+
+pub fn RichSpan.plain(text: str, col: Color) -> RichSpan {
+    RichSpan { text: text.clone(), weight: 400u32, mono: false, color: col, underline: false }
+}
+
+pub fn RichSpan.bold(text: str, col: Color) -> RichSpan {
+    RichSpan { text: text.clone(), weight: 600u32, mono: false, color: col, underline: false }
+}
+
+pub fn RichSpan.code(text: str, col: Color) -> RichSpan {
+    RichSpan { text: text.clone(), weight: 500u32, mono: true, color: col, underline: false }
+}
+
+pub fn RichSpan.link(text: str, accent: Color) -> RichSpan {
+    RichSpan { text: text.clone(), weight: 500u32, mono: false, color: accent, underline: true }
+}
+
+/// Renders an inline sequence of styled `RichSpan`s (bold, mono code, links, custom colors).
+pub fn ctx_add_rich_spans(
+    mut ctx: RenderContext,
+    layer: u32,
+    spans: [RichSpan],
+    x_pt: f32,
+    y_pt: f32,
+    size_pt: f32,
+    vibrancy: u32
+) -> Size needs { BkHost } {
+    let cx = x_pt
+    let max_h: f32 = size_pt * 1.3
+    for i in 0..spans.len() {
+        let sp = spans[i].clone()
+        if sp.text.len() == 0u64 { continue }
+        let sz = ctx_add_text(mut ctx, layer, sp.text, cx, y_pt, size_pt, sp.weight, sp.mono, sp.color, vibrancy)
+        if sp.underline && sz.w > 1.0 {
+            ctx_add_rect(mut ctx, layer, Rect.new(cx, y_pt + sz.h - 1.5, sz.w, 1.0), sp.color, 0.0, 0.0, Color.clear())
+        }
+        cx = cx + sz.w
+        if sz.h > max_h { max_h = sz.h }
+    }
+    Size.new(cx - x_pt, max_h)
+}
+
+/// Registers an empty titlebar drag & double-click zoom region beneath toolbar controls.
+pub fn ctx_add_titlebar_drag_region(mut ctx: RenderContext, r: Rect) {
+    let hr = HitRegion.new("__bk_titlebar_drag", r, -100, AX_ROLE_TOOLBAR, "Titlebar")
+    hr.cursor = CURSOR_ARROW
+    ctx_add_hit(mut ctx, hr)
+}
+
+pub fn ctx_add_hit(mut ctx: RenderContext, hr: HitRegion) {
+    let r = hr.clone()
+    r.layer_base = ctx.hit_layer_base
+    r.z_order = r.z_order + ctx.hit_layer_base
+    r.surface_id = ctx.surface_id
+    if !r.has_clip && ctx.clip_stack.len() > 0u64 {
+        r.clip_rect = ctx.clip_stack[ctx.clip_stack.len() - 1u64]
+        r.has_clip = true
+    }
+    ctx.hit_regions.push(r)
+}
+
+pub fn ctx_get_text_rev(ctx: RenderContext, field_id: u32) -> u32 {
+    for i in 0..ctx.text_edit_revs.len() {
+        if ctx.text_edit_revs[i].field_id == field_id { return ctx.text_edit_revs[i].rev }
+    }
+    0u32
+}
+
+pub fn ctx_set_text_rev(mut ctx: RenderContext, field_id: u32, rev: u32) {
+    for i in 0..ctx.text_edit_revs.len() {
+        if ctx.text_edit_revs[i].field_id == field_id {
+            ctx.text_edit_revs[i].rev = rev
+            return
+        }
+    }
+    ctx.text_edit_revs.push(NativeTextRevSlot { field_id, rev })
+}
+
+/// Registers a hosted native text field with explicit `edit_rev` (the latest native edit revision
+/// observed by the app, preventing stale echoes from overwriting newer keystrokes).
+pub fn ctx_add_native_text_field_rev(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    z_order: i32,
+    flags: u32,
+    font_size_pt: f32,
+    font_weight: u32,
+    text_align: u32,
+    keyboard_type: u32,
+    return_key_type: u32,
+    content_type: u32,
+    autocorrect: u32,
+    autocap: u32,
+    clear_mode: u32,
+    text_color: Color,
+    ph_color: Color,
+    tint_color: Color,
+    text: str,
+    placeholder: str,
+    a11y_label: str,
+    focused: bool,
+    native_hosted: bool,
+    edit_rev: u32
+) {
+    let draw_layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let hit_idx = ctx.hit_regions.len()
+    let role = if (flags & NTF_MULTILINE) != 0u32 { AX_ROLE_TEXT_AREA } else { AX_ROLE_TEXT_FIELD }
+    let eff_lbl = if a11y_label.len() > 0u64 { a11y_label.clone() } else { placeholder.clone() }
+    let hr = HitRegion.new(id.clone(), r, z_order, role, eff_lbl.clone())
+    hr.value_str = text.clone()
+    hr.disabled = (flags & NTF_DISABLED) != 0u32
+    hr.focused = focused
+    hr.native_hosted = native_hosted
+    hr.cursor = CURSOR_IBEAM
+    ctx_add_hit(mut ctx, hr)
+
+    if focused {
+        ctx.last_focused_text_rect = Rect.new(r.x.round(), r.y.round(), r.w.round(), r.h.round())
+        ctx.last_focused_text_id = id.clone()
+        ctx.has_focused_text_rect = true
+    }
+
+    let has_clip = ctx.clip_stack.len() > 0u64
+    let clip_rect = if has_clip { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.zero() }
+    let same_end = ctx.ui_layers[clamp_l(draw_layer)].len()
+    ctx.native_text_pending.push(PendingNativeText {
+        id: id.clone(),
+        field_id: fnv1a_u32(id),
+        rect: r,
+        has_clip,
+        clip_rect,
+        draw_layer,
+        layer_base: ctx.hit_layer_base,
+        same_layer_ui_end: same_end,
+        hit_index: hit_idx,
+        z_index: z_order + ctx.hit_layer_base,
+        flags,
+        font_size_pt,
+        font_weight,
+        text_align,
+        keyboard_type,
+        return_key_type,
+        content_type,
+        autocorrect,
+        autocap,
+        clear_mode,
+        text_color,
+        ph_color,
+        tint_color,
+        text: text.clone(),
+        placeholder: placeholder.clone(),
+        a11y_label: eff_lbl,
+        focused,
+        edit_rev,
+    })
+}
+
+/// Registers a hosted native iOS `UITextField` / `UITextView` at its exact draw/clip/reading-order slot.
+/// Automatically resolves higher-layer chrome, scroll-pocket, and modal/sheet occlusion during `ctx_present`.
+pub fn ctx_add_native_text_field(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    z_order: i32,
+    flags: u32,
+    font_size_pt: f32,
+    font_weight: u32,
+    text_align: u32,
+    keyboard_type: u32,
+    return_key_type: u32,
+    content_type: u32,
+    autocorrect: u32,
+    autocap: u32,
+    clear_mode: u32,
+    text_color: Color,
+    ph_color: Color,
+    tint_color: Color,
+    text: str,
+    placeholder: str,
+    a11y_label: str,
+    focused: bool,
+    native_hosted: bool
+) {
+    let rev = ctx_get_text_rev(ctx, fnv1a_u32(id))
+    ctx_add_native_text_field_rev(
+        mut ctx, id, r, z_order, flags,
+        font_size_pt, font_weight, text_align,
+        keyboard_type, return_key_type, content_type,
+        autocorrect, autocap, clear_mode,
+        text_color, ph_color, tint_color,
+        text, placeholder, a11y_label,
+        focused, native_hosted, rev
+    )
+}
+
+/// Returns the point-snapped frame rect of the currently focused hosted text input emitted during the current frame.
+pub fn ctx_focused_native_text_rect(ctx: RenderContext) -> Option<Rect> {
+    if ctx.has_focused_text_rect { .Some(ctx.last_focused_text_rect) } else { .None }
+}
+
+/// Returns the stable field `id` of the currently focused hosted text input emitted during the current frame
+/// (empty string when no hosted text field is focused). Unlike the frame rect, this never drifts while scrolling.
+pub fn ctx_focused_native_text_id(ctx: RenderContext) -> str {
+    if ctx.has_focused_text_rect { ctx.last_focused_text_id.clone() } else { "" }
+}
+
+priv fn rects_overlap_strict(a: Rect, b: Rect) -> bool {
+    a.x + a.w > b.x + 0.25 && b.x + b.w > a.x + 0.25 &&
+    a.y + a.h > b.y + 0.25 && b.y + b.h > a.y + 0.25
+}
+
+/// Resolves scroll clipping, scroll-pocket soft fade bands, higher-layer chrome (nav bars, tab bars,
+/// side rails, popovers), and modal/sheet occlusion for all hosted native text inputs emitted this frame.
+/// When a hosted field is covered by a drawn modal/sheet, draws its text/placeholder into Metal on its
+/// original draw layer so it remains cleanly visible (dimmed/blurred) behind the sheet like SwiftUI.
+pub fn ctx_resolve_native_text_layout(mut ctx: RenderContext) needs { BkHost } {
+    ctx.native_text_fields.clear()
+    ctx.native_text_occluders.clear()
+    ctx.native_text_strings.clear()
+
+    let n_pending = ctx.native_text_pending.len()
+    if n_pending == 0u64 { return }
+
+    let max_modal = ctx_top_modal_layer(ctx)
+    let vp = Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h)
+    let inv_scale = if ctx.scale > 0.5 { 1.0 / ctx.scale } else { 0.5 }
+    let is_ios = host_platform_kind() != PLATFORM_MACOS
+
+    for pi in 0..n_pending {
+        let p = ctx.native_text_pending[pi].clone()
+        let base_vis = if p.has_clip { rect_isect(p.rect, p.clip_rect) } else { p.rect }
+        base_vis = rect_isect(base_vis, vp)
+        let vis = base_vis
+        let occluded = false
+        let modal_occluded = max_modal > p.layer_base
+
+        // 1. Covered by any drawn modal, sheet, alert, or menu on a higher hit layer
+        if modal_occluded {
+            occluded = true
+            // Draw the hosted field's text (or placeholder) into Metal on its own layer so it stays
+            // visibly dimmed/blurred behind the sheet instead of disappearing!
+            if is_ios && base_vis.w > 0.5 && base_vis.h > 0.5 {
+                let has_txt = p.text.len() > 0u64
+                let draw_str = if has_txt {
+                    if (p.flags & NTF_SECURE) != 0u32 { "••••••••" } else { p.text.clone() }
+                } else {
+                    p.placeholder.clone()
+                }
+                if draw_str.len() > 0u64 {
+                    let col = if has_txt { p.text_color } else { p.ph_color }
+                    ctx_push_clip(mut ctx, base_vis)
+                    ctx_push_decorative(mut ctx)
+                    if (p.flags & NTF_MULTILINE) != 0u32 {
+                        let mh = if p.rect.h > 12.0 { p.rect.h - 12.0 } else { p.rect.h }
+                        let _ = ctx_add_wrapped_text(mut ctx, p.draw_layer, draw_str, Rect.new(p.rect.x, p.rect.y + 6.0, p.rect.w, mh), p.font_size_pt, p.font_weight, false, col, VIBRANCY_NONE, p.font_size_pt * 1.24)
+                    } else {
+                        let msz = ctx_measure_text(mut ctx, draw_str, p.font_size_pt, p.font_weight, false)
+                        let tx = if p.text_align == TEXT_ALIGN_CENTER && msz.w < p.rect.w {
+                            p.rect.x + (p.rect.w - msz.w) * 0.5
+                        } else if p.text_align == TEXT_ALIGN_TRAILING && msz.w < p.rect.w {
+                            p.rect.x + p.rect.w - msz.w
+                        } else {
+                            p.rect.x
+                        }
+                        let ty = rect_center_y(p.rect) - msz.h * 0.5
+                        let _ = ctx_add_text_truncated(mut ctx, p.draw_layer, draw_str, tx, ty, p.rect.w, p.font_size_pt, p.font_weight, false, col, VIBRANCY_NONE)
+                    }
+                    ctx_pop_decorative(mut ctx)
+                    ctx_pop_clip(mut ctx)
+                }
+            }
+        }
+
+        let occ_start = ctx.native_text_occluders.len().to_u32()
+
+        // 2. ScrollEdgePocket top bar soft gradient feathering (matches scrollEdgePocketFragment erfc falloff)
+        if !occluded && ctx.has_scroll_pocket && p.draw_layer < LAYER_GLASS_CHROME && vis.w > 0.5 && vis.h > 0.5 {
+            let px0 = ctx.scroll_pocket.bounds_x.x * inv_scale
+            let px1 = ctx.scroll_pocket.bounds_x.y * inv_scale
+            let cut = ctx.scroll_pocket.cutoff_pt
+            let hard_y = cut - 14.0
+            let fade_end = cut + 24.0
+            if vis.x + vis.w > px0 + 1.0 && vis.x < px1 - 1.0 && vis.y < fade_end {
+                let bot = vis.y + vis.h
+                if bot <= hard_y + 0.5 {
+                    occluded = true
+                } else {
+                    if vis.y < hard_y {
+                        vis.y = hard_y
+                        vis.h = bot - hard_y
+                    }
+                    // Emit soft top fade gradient occluder (radius_pt = -intensity < 0)
+                    let inten = if ctx.scroll_pocket.intensity > 0.05 { ctx.scroll_pocket.intensity } else { 0.95 }
+                    ctx.native_text_occluders.push(TextOccluder {
+                        x: px0, y: hard_y, w: px1 - px0, h: fade_end - hard_y, radius_pt: -inten
+                    })
+                }
+            }
+        }
+
+        // Scrolled out of sight, not covered: VoiceOver may still go there
+        let away = !modal_occluded && (occluded || vis.w <= 0.5 || vis.h <= 0.5)
+
+        // 3. Higher-layer drawn chrome & later opaque/glass rects on same layer (nav bars, tab bars, sheets, menus)
+        if !occluded && vis.w > 0.5 && vis.h > 0.5 {
+            let start_l = clamp_l(p.draw_layer)
+            for l in start_l..6u64 {
+                let layer_vec_len = ctx.ui_layers[l].len()
+                let j_start: u64 = if l == start_l { p.same_layer_ui_end } else { 0u64 }
+                let min_alpha: f32 = if l == start_l { 0.45 } else { 0.15 }
+                let min_dim: f32 = if l == start_l { 20.0 } else { 16.0 }
+                for j in j_start..layer_vec_len {
+                    let inst = ctx.ui_layers[l][j]
+                    let cover = ui_cover(inst, min_alpha)
+                    if cover == 0.0 { continue }
+
+                    let ox = inst.rect.x * inv_scale
+                    let oy = inst.rect.y * inv_scale
+                    let ow = inst.rect.z * inv_scale
+                    let oh = inst.rect.w * inv_scale
+                    if ow < min_dim || oh < min_dim { continue }
+                    let occ = Rect.new(ox, oy, ow, oh)
+                    // Honor the occluder's own clip rect if active
+                    if inst.clip_rect.z > 0.0 && inst.clip_rect.w > 0.0 {
+                        let oc = Rect.new(
+                            inst.clip_rect.x * inv_scale, inst.clip_rect.y * inv_scale,
+                            inst.clip_rect.z * inv_scale, inst.clip_rect.w * inv_scale
+                        )
+                        occ = rect_isect(occ, oc)
+                    }
+                    if !rects_overlap_strict(vis, occ) { continue }
+                    if cover < 0.0 {
+                        ctx.native_text_occluders.push(TextOccluder { x: occ.x, y: occ.y, w: occ.w, h: occ.h, radius_pt: cover })
+                        continue
+                    }
+
+                    // Complete coverage
+                    if occ.x <= vis.x + 0.5 && occ.y <= vis.y + 0.5 &&
+                       occ.x + occ.w >= vis.x + vis.w - 0.5 && occ.y + occ.h >= vis.y + vis.h - 0.5 {
+                        occluded = true
+                        break
+                    }
+
+                    let rad_pt = inst.params0.x * inv_scale
+                    // Edge-trim square / full-span bars cleanly into vis rect (zero mask overhead!)
+                    let covers_x = occ.x <= vis.x + 1.0 && occ.x + occ.w >= vis.x + vis.w - 1.0
+                    let covers_y = occ.y <= vis.y + 1.0 && occ.y + occ.h >= vis.y + vis.h - 1.0
+                    if covers_x && rad_pt <= 4.0 {
+                        let vbot = vis.y + vis.h
+                        let obot = occ.y + occ.h
+                        if occ.y <= vis.y + 1.0 && obot < vbot {
+                            vis.y = obot
+                            vis.h = vbot - obot
+                            continue
+                        } else if obot >= vbot - 1.0 && occ.y > vis.y {
+                            vis.h = occ.y - vis.y
+                            continue
+                        }
+                    }
+                    if covers_y && rad_pt <= 4.0 {
+                        let vr = vis.x + vis.w
+                        let or_ = occ.x + occ.w
+                        if occ.x <= vis.x + 1.0 && or_ < vr {
+                            vis.x = or_
+                            vis.w = vr - or_
+                            continue
+                        } else if or_ >= vr - 1.0 && occ.x > vis.x {
+                            vis.w = occ.x - vis.x
+                            continue
+                        }
+                    }
+                    // Partial or rounded floating chrome (glass tab capsule, circular button, popover, menu)
+                    ctx.native_text_occluders.push(TextOccluder {
+                        x: occ.x, y: occ.y, w: occ.w, h: occ.h, radius_pt: rad_pt
+                    })
+                }
+                if occluded { break }
+            }
+        }
+
+        if vis.w <= 0.5 || vis.h <= 0.5 {
+            occluded = true
+        }
+        let occ_cnt = ctx.native_text_occluders.len().to_u32() - occ_start
+
+        // Keep corresponding HitRegion's clip in exact sync for VoiceOver & hit-testing
+        if p.hit_index < ctx.hit_regions.len() {
+            if occluded {
+                if !away { ctx.hit_regions[p.hit_index].ax_rect = Rect.zero() }
+                ctx.hit_regions[p.hit_index].has_clip = true
+                ctx.hit_regions[p.hit_index].clip_rect = Rect.zero()
+            } else {
+                ctx.hit_regions[p.hit_index].has_clip = true
+                ctx.hit_regions[p.hit_index].clip_rect = vis
+            }
+        }
+
+        let t_off = ctx.native_text_strings.len().to_u32()
+        let t_len = p.text.len().to_u32()
+        ctx.native_text_strings.push_str(p.text)
+        let ph_off = ctx.native_text_strings.len().to_u32()
+        let ph_len = p.placeholder.len().to_u32()
+        ctx.native_text_strings.push_str(p.placeholder)
+        let l_off = ctx.native_text_strings.len().to_u32()
+        let l_len = p.a11y_label.len().to_u32()
+        ctx.native_text_strings.push_str(p.a11y_label)
+
+        let fl = p.flags | (if occluded { NTF_OCCLUDED } else { 0u32 })
+        ctx.native_text_fields.push(NativeTextField {
+            field_id: p.field_id,
+            flags: fl,
+            x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h,
+            clip_x: if occluded { 0.0 } else { vis.x },
+            clip_y: if occluded { 0.0 } else { vis.y },
+            clip_w: if occluded { 0.0 } else { vis.w },
+            clip_h: if occluded { 0.0 } else { vis.h },
+            font_size_pt: p.font_size_pt,
+            font_weight: p.font_weight,
+            text_align: p.text_align,
+            keyboard_type: p.keyboard_type,
+            return_key_type: p.return_key_type,
+            content_type: p.content_type,
+            autocorrect: p.autocorrect,
+            autocap: p.autocap,
+            clear_mode: p.clear_mode,
+            z_index: p.z_index,
+            text_r: p.text_color.r, text_g: p.text_color.g, text_b: p.text_color.b, text_a: p.text_color.a,
+            ph_r: p.ph_color.r, ph_g: p.ph_color.g, ph_b: p.ph_color.b, ph_a: p.ph_color.a,
+            tint_r: p.tint_color.r, tint_g: p.tint_color.g, tint_b: p.tint_color.b, tint_a: p.tint_color.a,
+            text_off: t_off, text_len: t_len,
+            ph_off, ph_len,
+            label_off: l_off, label_len: l_len,
+            occ_off: occ_start, occ_count: if occluded { 0u32 } else { occ_cnt },
+            edit_rev: p.edit_rev,
+        })
+    }
+}
+
+/// Registers a hosted native iOS `UIControl` (`UISwitch`, `UISlider`, `UISegmentedControl`, `UIStepper`)
+/// at its exact draw/clip/reading-order slot. Resolves higher-layer chrome, scroll-pocket fade, and
+/// modal/sheet occlusion during `ctx_present` and splices the real UIKit control into VoiceOver once.
+pub fn ctx_add_native_control(
+    mut ctx: RenderContext,
+    id: str,
+    kind: u32,
+    r: Rect,
+    z_order: i32,
+    role: u32,
+    flags: u32,
+    value: f64,
+    min_val: f64,
+    max_val: f64,
+    step_val: f64,
+    tint_color: Color,
+    a11y_label: str,
+    value_str: str,
+    items_joined: str,
+    selected: bool
+) {
+    let draw_layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let hit_idx = ctx.hit_regions.len()
+    let eff_lbl = ui_key_id(if a11y_label.len() > 0u64 { a11y_label } else { id })
+    let hr = HitRegion.new(id.clone(), r, z_order, role, eff_lbl.clone())
+    hr.value_str = value_str.clone()
+    hr.disabled = (flags & NCTL_DISABLED) != 0u32
+    hr.selected = selected
+    hr.native_hosted = true
+    hr.no_scroll_cancel = (kind == NCTL_KIND_SLIDER || kind == NCTL_KIND_STEPPER)
+    hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+
+    let has_clip = ctx.clip_stack.len() > 0u64
+    let clip_rect = if has_clip { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.zero() }
+    let same_end = ctx.ui_layers[clamp_l(draw_layer)].len()
+    ctx.native_controls_pending.push(PendingNativeControl {
+        id: id.clone(),
+        control_id: fnv1a_u32(id),
+        kind,
+        flags,
+        rect: r,
+        has_clip,
+        clip_rect,
+        draw_layer,
+        layer_base: ctx.hit_layer_base,
+        same_layer_ui_end: same_end,
+        hit_index: hit_idx,
+        z_index: z_order + ctx.hit_layer_base,
+        value,
+        min_val,
+        max_val,
+        step_val,
+        tint_color,
+        a11y_label: eff_lbl,
+        items_joined: items_joined.clone(),
+    })
+}
+
+/// Shows the system's own spinner at `r` (20 pt on iOS, 16 pt on the Mac). The system turns it, so it costs the app no
+/// frame, and it stops while it is scrolled away or covered. `id` must be unique in the window.
+/// Returns false where no native controls are hosted: draw one with `mac_spinner` then, and keep drawing frames.
+pub fn ctx_add_native_spinner(mut ctx: RenderContext, id: str, layer: u32, r: Rect, label: str) -> bool {
+    let hosted = if ctx.is_ios_platform { !ctx.prefer_drawn_controls } else { ctx_use_mac_native_controls(ctx) }
+    if !hosted || id.len() == 0u64 { return false }
+    // A place for VoiceOver to find it. Like text, it takes no clicks.
+    let hit_idx = ctx.hit_regions.len()
+    let hr = HitRegion.new(id, r, -200, AX_ROLE_STATIC_TEXT, label)
+    hr.native_hosted = true
+    ctx_add_hit(mut ctx, hr)
+
+    let has_clip = ctx.clip_stack.len() > 0u64
+    ctx.native_controls_pending.push(PendingNativeControl {
+        id: id.clone(),
+        control_id: fnv1a_u32(id),
+        kind: NCTL_KIND_SPINNER,
+        flags: if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 },
+        rect: r,
+        has_clip,
+        clip_rect: if has_clip { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.zero() },
+        draw_layer: layer,
+        layer_base: ctx.hit_layer_base,
+        same_layer_ui_end: ctx.ui_layers[clamp_l(layer)].len(),
+        hit_index: hit_idx,
+        z_index: 20 + ctx.hit_layer_base,
+        value: 0.0, min_val: 0.0, max_val: 0.0, step_val: 0.0,
+        tint_color: Color.clear(),
+        a11y_label: label.clone(),
+        items_joined: "",
+    })
+    true
+}
+
+/// Resolves exact visible clip rectangles and higher-z chrome/modal occluders for every queued
+/// hosted native iOS control (`UISwitch`, `UISlider`, `UISegmentedControl`, `UIStepper`).
+pub fn ctx_resolve_native_control_layout(mut ctx: RenderContext) {
+    ctx.native_controls.clear()
+    ctx.native_control_occluders.clear()
+    ctx.native_control_strings.clear()
+    let n = ctx.native_controls_pending.len()
+    if n == 0u64 { return }
+
+    let inv_scale: f32 = if ctx.scale > 0.5 { 1.0 / ctx.scale } else { 0.5 }
+    let vp = Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h)
+    let top_modal = ctx_top_modal_layer(ctx)
+
+    for i in 0..n {
+        let p = ctx.native_controls_pending[i].clone()
+        let ctrl_vis = rect_isect(p.rect, vp)
+        if p.has_clip {
+            ctrl_vis = rect_isect(ctrl_vis, p.clip_rect)
+        }
+        // Allow visual bleed margin outside p.rect (still strictly clipped by vp & p.clip_rect) so
+        // iOS 27 Liquid Glass UISwitch/UISlider thumbs (up to 61x40) swell freely without clipping!
+        let bleed: f32 = if p.kind == NCTL_KIND_SWITCH || p.kind == NCTL_KIND_SLIDER { 16.0 } else { 4.0 }
+        let vis = rect_isect(rect_inset(p.rect, -bleed, -bleed), vp)
+        if p.has_clip {
+            vis = rect_isect(vis, p.clip_rect)
+        }
+        let occluded = (ctrl_vis.w <= 0.5 || ctrl_vis.h <= 0.5) || (top_modal > p.layer_base)
+        let occ_start = ctx.native_control_occluders.len().to_u32()
+
+        if !occluded {
+            // Soft top ScrollEdgePocket fade band (radius_pt < 0 encodes fade intensity)
+            if ctx.has_scroll_pocket && p.draw_layer < LAYER_GLASS_CHROME && ctx.scroll_pocket.intensity > 0.02 {
+                let sp_x0 = ctx.scroll_pocket.bounds_x.x * inv_scale
+                let sp_x1 = ctx.scroll_pocket.bounds_x.y * inv_scale
+                let sp_cut = ctx.scroll_pocket.cutoff_pt
+                if sp_cut > 1.0 && vis.x + vis.w > sp_x0 && vis.x < sp_x1 {
+                    let fade_top = if sp_cut > 14.0 { sp_cut - 14.0 } else { 0.0 }
+                    let fade_bot = sp_cut + 24.0
+                    if vis.y < fade_bot {
+                        if vis.y + vis.h <= fade_top {
+                            occluded = true
+                        } else {
+                            let fx0 = fmax_f32(sp_x0, vis.x)
+                            let fx1 = fmin_f32(sp_x1, vis.x + vis.w)
+                            if fx1 > fx0 + 0.5 {
+                                ctx.native_control_occluders.push(TextOccluder {
+                                    x: fx0, y: fade_top, w: fx1 - fx0, h: fade_bot - fade_top,
+                                    radius_pt: -fclamp_f32(ctx.scroll_pocket.intensity, 0.05, 1.0),
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scrolled out of sight, not covered: VoiceOver may still go there
+        let away = occluded && top_modal <= p.layer_base
+
+        if !occluded {
+            let start_l = clamp_l(p.draw_layer)
+            for l in start_l..6u64 {
+                let layer_vec_len = ctx.ui_layers[l].len()
+                let j0: u64 = if l == start_l { p.same_layer_ui_end } else { 0u64 }
+                let min_alpha: f32 = if l == start_l { 0.45 } else { 0.15 }
+                let min_dim: f32 = if l == start_l { 20.0 } else { 16.0 }
+                for j in j0..layer_vec_len {
+                    let inst = ctx.ui_layers[l][j]
+                    let cover = ui_cover(inst, min_alpha)
+                    if cover == 0.0 { continue }
+                    let ox = inst.rect.x * inv_scale
+                    let oy = inst.rect.y * inv_scale
+                    let ow = inst.rect.z * inv_scale
+                    let oh = inst.rect.w * inv_scale
+                    if ow < min_dim || oh < min_dim { continue }
+                    let occ = Rect.new(ox, oy, ow, oh)
+                    if inst.clip_rect.z > 0.0 && inst.clip_rect.w > 0.0 {
+                        let oc = Rect.new(
+                            inst.clip_rect.x * inv_scale, inst.clip_rect.y * inv_scale,
+                            inst.clip_rect.z * inv_scale, inst.clip_rect.w * inv_scale
+                        )
+                        occ = rect_isect(occ, oc)
+                    }
+                    if !rects_overlap_strict(vis, occ) { continue }
+                    if cover < 0.0 {
+                        ctx.native_control_occluders.push(TextOccluder { x: occ.x, y: occ.y, w: occ.w, h: occ.h, radius_pt: cover })
+                        continue
+                    }
+                    if occ.x <= ctrl_vis.x + 0.5 && occ.y <= ctrl_vis.y + 0.5 &&
+                       occ.x + occ.w >= ctrl_vis.x + ctrl_vis.w - 0.5 && occ.y + occ.h >= ctrl_vis.y + ctrl_vis.h - 0.5 {
+                        occluded = true
+                        break
+                    }
+                    let rad_pt = inst.params0.x * inv_scale
+                    let covers_x = occ.x <= vis.x + 1.0 && occ.x + occ.w >= vis.x + vis.w - 1.0
+                    let covers_y = occ.y <= vis.y + 1.0 && occ.y + occ.h >= vis.y + vis.h - 1.0
+                    if covers_x && rad_pt <= 4.0 {
+                        let vbot = vis.y + vis.h
+                        let obot = occ.y + occ.h
+                        if occ.y <= vis.y + 1.0 && obot < vbot {
+                            vis.y = obot
+                            vis.h = vbot - obot
+                            continue
+                        } else if obot >= vbot - 1.0 && occ.y > vis.y {
+                            vis.h = occ.y - vis.y
+                            continue
+                        }
+                    }
+                    if covers_y && rad_pt <= 4.0 {
+                        let vr = vis.x + vis.w
+                        let or_ = occ.x + occ.w
+                        if occ.x <= vis.x + 1.0 && or_ < vr {
+                            vis.x = or_
+                            vis.w = vr - or_
+                            continue
+                        } else if or_ >= vr - 1.0 && occ.x > vis.x {
+                            vis.w = occ.x - vis.x
+                            continue
+                        }
+                    }
+                    ctx.native_control_occluders.push(TextOccluder {
+                        x: occ.x, y: occ.y, w: occ.w, h: occ.h, radius_pt: rad_pt
+                    })
+                }
+                if occluded { break }
+            }
+        }
+
+        if vis.w <= 0.5 || vis.h <= 0.5 {
+            occluded = true
+        }
+        let occ_cnt = ctx.native_control_occluders.len().to_u32() - occ_start
+
+        if p.hit_index < ctx.hit_regions.len() {
+            ctx.hit_regions[p.hit_index].has_clip = true
+            ctx.hit_regions[p.hit_index].clip_rect = if occluded { Rect.zero() } else { rect_isect(ctrl_vis, vis) }
+            if occluded && !away { ctx.hit_regions[p.hit_index].ax_rect = Rect.zero() }
+        }
+
+        let l_off = ctx.native_control_strings.len().to_u32()
+        let l_len = p.a11y_label.len().to_u32()
+        ctx.native_control_strings.push_str(p.a11y_label)
+        let it_off = ctx.native_control_strings.len().to_u32()
+        let it_len = p.items_joined.len().to_u32()
+        ctx.native_control_strings.push_str(p.items_joined)
+
+        let fl = p.flags | (if occluded { NCTL_OCCLUDED } else { 0u32 })
+        ctx.native_controls.push(NativeControl {
+            control_id: p.control_id,
+            kind: p.kind,
+            flags: fl,
+            z_index: p.z_index,
+            x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h,
+            clip_x: if occluded { 0.0 } else { vis.x },
+            clip_y: if occluded { 0.0 } else { vis.y },
+            clip_w: if occluded { 0.0 } else { vis.w },
+            clip_h: if occluded { 0.0 } else { vis.h },
+            value: p.value,
+            min_val: p.min_val,
+            max_val: p.max_val,
+            step_val: p.step_val,
+            tint_r: p.tint_color.r, tint_g: p.tint_color.g, tint_b: p.tint_color.b, tint_a: p.tint_color.a,
+            label_off: l_off, label_len: l_len,
+            items_off: it_off, items_len: it_len,
+            occ_off: occ_start, occ_count: if occluded { 0u32 } else { occ_cnt },
+        })
+    }
+}
+
+priv fn ctx_sync_native_controls(mut ctx: RenderContext) needs { BkHost } {
+    ctx_resolve_native_control_layout(mut ctx)
+    let has_now = ctx.native_controls.len() > 0u64
+    if has_now || ctx.had_native_controls {
+        BkHost.native_controls_sync(
+            ctx.handle,
+            ctx.native_controls.view_of(),
+            ctx.native_control_occluders.view_of(),
+            ctx.native_control_strings.view_of()
+        )
+        if has_now && host_platform_kind() != PLATFORM_MACOS {
+            ctx.sync_tx = true
+        }
+        ctx.had_native_controls = has_now
+    }
+}
+
+priv fn ctx_sync_native_text(mut ctx: RenderContext) needs { BkHost } {
+    ctx_resolve_native_text_layout(mut ctx)
+    let has_now = ctx.native_text_fields.len() > 0u64
+    if has_now || ctx.had_native_text {
+        BkHost.native_text_sync(
+            ctx.handle,
+            ctx.native_text_fields.view_of(),
+            ctx.native_text_occluders.view_of(),
+            ctx.native_text_strings.view_of()
+        )
+        // Lock Metal present to UIKit's CATransaction while hosted text views are mounted -> 0-frame lag!
+        if has_now && host_platform_kind() != PLATFORM_MACOS {
+            ctx.sync_tx = true
+        }
+        ctx.had_native_text = has_now
+    }
+}
+
+/// Resolves occlusion & higher-z chrome passthrough rects for every queued hosted `UIScrollView`.
+/// Separated from `ctx_sync_native_scroll` so unit tests can inspect `ctx.native_scroll_regions`
+/// and `ctx.native_scroll_occluders` deterministically on macOS headless hosts.
+pub fn ctx_resolve_native_scroll_layout(mut ctx: RenderContext) {
+    ctx.native_scroll_regions.clear()
+    ctx.native_scroll_occluders.clear()
+    let n = ctx.native_scroll_pending.len()
+    if n == 0u64 { return }
+
+    let top_modal = ctx_top_modal_layer(ctx)
+    let hr_n = ctx.hit_regions.len()
+
+    for i in 0..n {
+        let p = ctx.native_scroll_pending[i].clone()
+        let occluded = (top_modal > p.layer_base)
+        let occ_start = ctx.native_scroll_occluders.len().to_u32()
+
+        if !occluded {
+            // Collect higher-z interactive chrome (nav bar buttons, tab bar, floating bars, side rail)
+            // AND finger-tracking controls (sliders, steppers, or `no_scroll_cancel`) intersecting this
+            // scroll region so UIScrollView hitTest: lets chrome taps and slider drags pass straight
+            // through without 180ms delay or vertical-drift cancellation!
+            // On iOS the scroll view holds hosted sliders and steppers itself, so they can't be in its way.
+            for j in 0..hr_n {
+                let hr = ctx.hit_regions[j].clone()
+                if ax_role_is_text(hr.role) || hr.id.len() == 0u64 { continue }
+                let is_tracking_ctrl = (hr.layer_base == p.layer_base) && !(hr.native_hosted && ctx.is_ios_platform) &&
+                    (hr.role == AX_ROLE_SLIDER || hr.role == AX_ROLE_STEPPER || hr.no_scroll_cancel)
+                if hr.z_order <= p.z_index && !is_tracking_ctrl { continue }
+                let hrect = if hr.has_clip { rect_isect(hr.rect, hr.clip_rect) } else { hr.rect }
+                if hrect.w <= 0.5 || hrect.h <= 0.5 { continue }
+                let ov = rect_isect(hrect, p.rect)
+                if ov.w > 0.5 && ov.h > 0.5 {
+                    ctx.native_scroll_occluders.push(TextOccluder {
+                        x: ov.x, y: ov.y, w: ov.w, h: ov.h, radius_pt: 0.0,
+                    })
+                }
+            }
+        }
+
+        let occ_cnt = ctx.native_scroll_occluders.len().to_u32() - occ_start
+        let fl = p.flags | (if occluded { NSV_OCCLUDED } else { 0u32 })
+        ctx.native_scroll_regions.push(NativeScrollRegion {
+            scroll_id: p.scroll_id,
+            flags: fl,
+            x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h,
+            clip_x: if p.has_clip { p.clip_rect.x } else { 0.0 },
+            clip_y: if p.has_clip { p.clip_rect.y } else { 0.0 },
+            clip_w: if p.has_clip { p.clip_rect.w } else { 0.0 },
+            clip_h: if p.has_clip { p.clip_rect.h } else { 0.0 },
+            content_w: p.content_w,
+            content_h: p.content_h,
+            inset_top: p.inset_top,
+            inset_left: p.inset_left,
+            inset_bottom: p.inset_bottom,
+            inset_right: p.inset_right,
+            set_offset_x: p.set_offset_x,
+            set_offset_y: p.set_offset_y,
+            kb_dismiss_mode: p.kb_dismiss_mode,
+            top_edge_style: p.top_edge_style,
+            left_edge_style: p.left_edge_style,
+            bottom_edge_style: p.bottom_edge_style,
+            right_edge_style: p.right_edge_style,
+            z_index: p.z_index,
+            occ_off: occ_start,
+            occ_count: if occluded { 0u32 } else { occ_cnt },
+            nav_level: p.nav_level,
+            extra_inset_bottom: p.extra_inset_bottom,
+            line_scroll_y: p.line_scroll_y,
+            _pad_ls: 0u32,
+        })
+    }
+}
+
+priv fn ctx_sync_native_scroll(mut ctx: RenderContext) needs { BkHost } {
+    ctx_resolve_native_scroll_layout(mut ctx)
+    let has_now = ctx.native_scroll_regions.len() > 0u64
+    if has_now || ctx.had_native_scroll {
+        BkHost.native_scroll_sync(
+            ctx.handle,
+            ctx.native_scroll_regions.view_of(),
+            ctx.native_scroll_occluders.view_of()
+        )
+        // Lock Metal drawable commit to UIKit's CATransaction while hosted UIScrollViews are active -> 0-frame lag!
+        if has_now && host_platform_kind() != PLATFORM_MACOS {
+            ctx.sync_tx = true
+        }
+        ctx.had_native_scroll = has_now
+    }
+}
+
+/// Exposes a non-interactive static text region to VoiceOver without participating in pointer clicks.
+pub fn ctx_add_a11y_text(mut ctx: RenderContext, id: str, r: Rect, text: str) {
+    if text.len() == 0u64 || r.w <= 0.5 || r.h <= 0.5 { return }
+    // Keep value_str empty so VoiceOver announces static text once (not label + value twice)
+    let hr = HitRegion.new(id, r, -200, AX_ROLE_STATIC_TEXT, text)
+    ctx_add_hit(mut ctx, hr)
+}
+
+/// Makes the texts that VoiceOver got since there were `from` hit regions headings.
+priv fn ctx_mark_heading(mut ctx: RenderContext, from: u64) {
+    for i in from..ctx.hit_regions.len() {
+        if ctx.hit_regions[i].role == AX_ROLE_STATIC_TEXT { ctx.hit_regions[i].role = AX_ROLE_HEADING }
+    }
+}
+
+/// Gives VoiceOver `r` as the place of the control that was added last, also while it is scrolled out of sight.
+/// Without it a control that isn't seen doesn't exist for VoiceOver.
+pub fn ctx_set_last_ax_rect(mut ctx: RenderContext, r: Rect) {
+    let n = ctx.hit_regions.len()
+    if n == 0u64 { return }
+    let clips = ctx.clip_stack.len()
+    ctx.hit_regions[n - 1u64].ax_rect = if clips > 0u64 { rect_isect(r, ctx.clip_stack[clips - 1u64]) } else { r }
+}
+
+/// Where VoiceOver finds it. Empty when it doesn't.
+priv fn hit_ax_rect(r: HitRegion) -> Rect {
+    if r.ax_rect.w > 0.5 { r.ax_rect } else if r.has_clip { rect_isect(r.rect, r.clip_rect) } else { r.rect }
+}
+
+priv fn hit_test_vec(hits: Vec<HitRegion>, surface_filter: u32, pt: Point) -> Option<HitRegion> {
+    let best_idx: i64 = -1i64
+    let best_z: i32 = -2147483647i32
+    for i in 0..hits.len() {
+        let r = hits[i].clone()
+        // Static text a11y nodes are non-interactive; do not block pointer hits
+        if ax_role_is_text(r.role) { continue }
+        if surface_filter != 0u32 && r.surface_id != surface_filter { continue }
+        let ok_clip = if r.has_clip {
+            r.clip_rect.w > 0.0 && r.clip_rect.h > 0.0 && rect_contains(r.clip_rect, pt)
+        } else {
+            true
+        }
+        if ok_clip && rect_contains(r.rect, pt) {
+            if best_idx < 0i64 || r.z_order >= best_z {
+                best_idx = i.to_i64()
+                best_z = r.z_order
+            }
+        }
+    }
+    if best_idx >= 0i64 {
+        let win = hits[best_idx.to_u64()].clone()
+        // Disabled topmost controls absorb clicks instead of letting them fall through to controls beneath!
+        if win.disabled { return .None }
+        return .Some(win)
+    }
+    .None
+}
+
+/// Hit-tests `pt` against a specific multi-surface `surface_id` (`0` searches root hits, or falls back to multi-surface hits).
+pub fn ctx_hit_test_surface(ctx: RenderContext, surface_id: u32, pt: Point) -> Option<HitRegion> {
+    if surface_id != 0u32 {
+        return hit_test_vec(ctx.multi_surface_hits, surface_id, pt)
+    }
+    if ctx.hit_regions.len() > 0u64 {
+        return hit_test_vec(ctx.hit_regions, 0u32, pt)
+    }
+    hit_test_vec(ctx.multi_surface_hits, 0u32, pt)
+}
+
+/// Hit-tests a pointer/touch `Event` against the exact page or sheet surface (`ev.d`) that received it.
+pub fn ctx_hit_test_event(ctx: RenderContext, ev: Event) -> Option<HitRegion> {
+    ctx_hit_test_surface(ctx, ev.d, Point.new(ev.x, ev.y))
+}
+
+pub fn ctx_hit_test(ctx: RenderContext, pt: Point) -> Option<HitRegion> {
+    if ctx.hit_regions.len() > 0u64 {
+        return hit_test_vec(ctx.hit_regions, 0u32, pt)
+    }
+    hit_test_vec(ctx.multi_surface_hits, 0u32, pt)
+}
+
+pub fn is_focusable_role(role: u32) -> bool {
+    role == AX_ROLE_BUTTON || role == AX_ROLE_CHECKBOX || role == AX_ROLE_SWITCH ||
+    role == AX_ROLE_RADIO || role == AX_ROLE_SLIDER || role == AX_ROLE_TEXT_FIELD ||
+    role == AX_ROLE_TEXT_AREA || role == AX_ROLE_TAB || role == AX_ROLE_POPUP ||
+    role == AX_ROLE_STEPPER
+}
+
+/// Returns true if the currently focused `HitRegion` is a text input (`AX_ROLE_TEXT_FIELD` or `AX_ROLE_TEXT_AREA`).
+pub fn ctx_is_text_focused(ctx: RenderContext) -> bool {
+    if ctx.focused_id.len() == 0u64 { return false }
+    for i in 0..ctx.hit_regions.len() {
+        let r = ctx.hit_regions[i].clone()
+        if r.id == ctx.focused_id {
+            return r.role == AX_ROLE_TEXT_FIELD || r.role == AX_ROLE_TEXT_AREA
+        }
+    }
+    false
+}
+
+/// Cycles keyboard focus (`Tab` / `Shift+Tab`) across enabled, visible, deduplicated
+/// interactive `HitRegion`s in the topmost active modal hit-layer.
+pub fn ctx_focus_next(ctx: RenderContext, reverse: bool) -> Option<str> {
+    let max_layer: i32 = 0
+    for i in 0..ctx.hit_regions.len() {
+        let lb = ctx.hit_regions[i].layer_base
+        if lb > max_layer { max_layer = lb }
+    }
+    let ids: Vec<str> = Vec.new()
+    for i in 0..ctx.hit_regions.len() {
+        let r = ctx.hit_regions[i].clone()
+        if r.disabled || !is_focusable_role(r.role) || r.id.len() == 0u64 { continue }
+        if max_layer > 0 && r.layer_base < max_layer { continue }
+        if r.has_clip {
+            let vis = rect_isect(r.rect, r.clip_rect)
+            if vis.w <= 0.5 || vis.h <= 0.5 { continue }
+        }
+        let dup = false
+        for j in 0..ids.len() {
+            if ids[j] == r.id { dup = true; break }
+        }
+        if !dup { ids.push(r.id) }
+    }
+    let n = ids.len()
+    if n == 0u64 { return .None }
+    let cur: i64 = -1i64
+    for i in 0..n {
+        if ids[i] == ctx.focused_id {
+            cur = i.to_i64()
+            break
+        }
+    }
+    if cur < 0i64 {
+        return .Some(if reverse { ids[n - 1u64].clone() } else { ids[0u64].clone() })
+    }
+    let next_idx: u64 = if reverse {
+        if cur == 0i64 { n - 1u64 } else { (cur - 1i64).to_u64() }
+    } else {
+        let u = cur.to_u64() + 1u64
+        if u >= n { 0u64 } else { u }
+    }
+    .Some(ids[next_idx].clone())
+}
+
+priv fn ctx_top_modal_layer(ctx: RenderContext) -> i32 {
+    let max_layer: i32 = 0
+    for i in 0..ctx.hit_regions.len() {
+        let lb = ctx.hit_regions[i].layer_base
+        if lb > max_layer { max_layer = lb }
+    }
+    max_layer
+}
+
+/// Resolves a VoiceOver `EV_AX_PRESS`/`EV_AX_INCREMENT`/`EV_AX_DECREMENT` hashed node ID back to its `HitRegion`,
+/// respecting the topmost active modal/sheet layer so obscured background controls cannot be activated.
+pub fn ctx_find_hit_by_ax_id(ctx: RenderContext, ax_id: u32) -> Option<HitRegion> {
+    let max_layer = ctx_top_modal_layer(ctx)
+    for i in 0..ctx.hit_regions.len() {
+        let r = ctx.hit_regions[i].clone()
+        if max_layer > 0 && r.layer_base < max_layer { continue }
+        if !r.disabled && fnv1a_u32(r.id) == ax_id {
+            return .Some(r)
+        }
+    }
+    for i in 0..ctx.multi_surface_hits.len() {
+        let r = ctx.multi_surface_hits[i].clone()
+        if !r.disabled && fnv1a_u32(r.id) == ax_id {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn ctx_sync_a11y_hash(ctx: RenderContext) -> u32 {
+    let max_layer = ctx_top_modal_layer(ctx)
+    let h: u32 = 2166136261u32
+    h = (h ^ max_layer.to_u32()) * 16777619u32
+    for i in 0..ctx.hit_regions.len() {
+        let r = ctx.hit_regions[i].clone()
+        if max_layer > 0 && r.layer_base < max_layer { continue }
+        let vis = hit_ax_rect(r)
+        if vis.w <= 0.5 || vis.h <= 0.5 { continue }
+        let qx: u32 = (vis.x * 2.0).to_i32().to_u32()
+        let qy: u32 = (vis.y * 2.0).to_i32().to_u32()
+        let qw: u32 = (vis.w * 2.0).to_i32().to_u32()
+        let qh: u32 = (vis.h * 2.0).to_i32().to_u32()
+        let fl: u32 = (if r.disabled { AX_FLAG_DISABLED } else { 0u32 })
+            | (if r.selected { AX_FLAG_SELECTED } else { 0u32 })
+            | (if r.focused { AX_FLAG_FOCUSED } else { 0u32 })
+            | (if r.native_hosted { AX_FLAG_NATIVE_HOSTED } else { 0u32 })
+            | (if r.has_menu { AX_FLAG_HAS_MENU } else { 0u32 })
+            | (if r.ax_rect.w > 0.5 { AX_FLAG_ROW } else { 0u32 })
+            | (if r.press_row { AX_FLAG_PRESS_ROW } else { 0u32 })
+            | (if r.row_above { AX_FLAG_ROW_ABOVE } else { 0u32 })
+            | (if r.row_below { AX_FLAG_ROW_BELOW } else { 0u32 })
+        // Sequential FNV mixing so equal label and value_str NEVER cancel each other out!
+        h = (h ^ fnv1a_u32(r.id)) * 16777619u32
+        h = (h ^ fnv1a_u32(r.label)) * 16777619u32
+        h = (h ^ fnv1a_u32(r.value_str)) * 16777619u32
+        h = (h ^ ((r.role << 9u32) | fl)) * 16777619u32
+        h = (h ^ r.z_order.to_u32()) * 16777619u32
+        h = (h ^ qx) * 16777619u32
+        h = (h ^ qy) * 16777619u32
+        h = (h ^ qw) * 16777619u32
+        h = (h ^ qh) * 16777619u32
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn ctx_sync_a11y(mut ctx: RenderContext) needs { BkHost } {
+    let h: u32 = ctx_sync_a11y_hash(ctx)
+    if h == ctx.last_ax_hash { return }
+    ctx.last_ax_hash = h
+
+    let max_layer = ctx_top_modal_layer(ctx)
+    ctx.ax_nodes.clear()
+    ctx.ax_strings.clear()
+    for i in 0..ctx.hit_regions.len() {
+        let r = ctx.hit_regions[i].clone()
+        // When a sheet or modal hit layer is active, exclude everything behind it from VoiceOver!
+        if max_layer > 0 && r.layer_base < max_layer { continue }
+        let vis = hit_ax_rect(r)
+        if vis.w <= 0.5 || vis.h <= 0.5 { continue }
+        let lo = ctx.ax_strings.len().to_u32()
+        let ll = r.label.len().to_u32()
+        ctx.ax_strings.push_str(r.label)
+        let vo = ctx.ax_strings.len().to_u32()
+        let vl = r.value_str.len().to_u32()
+        ctx.ax_strings.push_str(r.value_str)
+        let fl: u32 = (if r.disabled { AX_FLAG_DISABLED } else { 0u32 })
+            | (if r.selected { AX_FLAG_SELECTED } else { 0u32 })
+            | (if r.focused { AX_FLAG_FOCUSED } else { 0u32 })
+            | (if r.native_hosted { AX_FLAG_NATIVE_HOSTED } else { 0u32 })
+            | (if r.has_menu { AX_FLAG_HAS_MENU } else { 0u32 })
+            | (if r.ax_rect.w > 0.5 { AX_FLAG_ROW } else { 0u32 })
+            | (if r.press_row { AX_FLAG_PRESS_ROW } else { 0u32 })
+            | (if r.row_above { AX_FLAG_ROW_ABOVE } else { 0u32 })
+            | (if r.row_below { AX_FLAG_ROW_BELOW } else { 0u32 })
+        ctx.ax_nodes.push(AxNode {
+            x: vis.x, y: vis.y, w: vis.w, h: vis.h,
+            id: fnv1a_u32(r.id), role: r.role, flags: fl,
+            label_off: lo, label_len: ll, val_off: vo, val_len: vl, z_index: r.z_order,
+        })
+    }
+    BkHost.set_a11y_nodes(ctx.handle, ctx.ax_nodes.view_of(), ctx.ax_strings.view_of())
+}
+
+pub fn ctx_present_bench(mut ctx: RenderContext) -> u32 needs { BkHost } {
+    ctx.flat_ui.clear()
+    ctx.flat_cards.clear()
+    ctx.flat_glyphs.clear()
+    let hdr = FrameHeader.empty()
+    hdr.width_pt = ctx.viewport.w
+    hdr.height_pt = ctx.viewport.h
+    hdr.backing_scale = ctx.scale
+    hdr.time = ctx.time
+    hdr.is_light_mode = if ctx.is_light_mode { 1.0 } else { 0.0 }
+    hdr.era_progress = ctx.era_progress
+    hdr.era_timeline = ctx.era_timeline
+
+    let fl: u32 = FRAME_OFFSCREEN
+    if ctx.needs_blur_pyramid {
+        fl = fl | FRAME_NEEDS_BLUR
+        let mips: u32 = if ctx.max_blur_mip > 0u32 && ctx.max_blur_mip <= 6u32 { ctx.max_blur_mip } else { 6u32 }
+        fl = fl | (mips << FRAME_BLUR_MIPS_SHIFT)
+    }
+    if ctx.has_scroll_pocket { fl = fl | FRAME_SCROLL_POCKET }
+    if ctx.draw_backdrop { fl = fl | FRAME_DRAW_BACKDROP }
+    hdr.flags = fl
+    hdr.backdrop = ctx.backdrop
+    hdr.scroll_pocket = ctx.scroll_pocket
+    hdr.liquid_field = ctx.liquid_field
+
+    for l in 0..6u64 {
+        let uo = ctx.flat_ui.len().to_u32()
+        let uc = ctx.ui_layers[l].len().to_u32()
+        for j in 0..ctx.ui_layers[l].len() { ctx.flat_ui.push(ctx.ui_layers[l][j]) }
+
+        let co = ctx.flat_cards.len().to_u32()
+        let cc = ctx.card_layers[l].len().to_u32()
+        for j in 0..ctx.card_layers[l].len() { ctx.flat_cards.push(ctx.card_layers[l][j]) }
+
+        let go = ctx.flat_glyphs.len().to_u32()
+        let gc = ctx.glyph_layers[l].len().to_u32()
+        for j in 0..ctx.glyph_layers[l].len() { ctx.flat_glyphs.push(ctx.glyph_layers[l][j]) }
+
+        frame_header_set_layer(mut hdr, l.to_u32(), uo, uc, co, cc, go, gc)
+    }
+
+    hdr.cutout_count = ctx.cutouts.len().to_u32()
+    hdr.glass_region_count = 0u32
+    let hdr_arr: [FrameHeader; 1] = [hdr]
+
+    BkHost.render_offscreen_bench(
+        ctx.handle, hdr_arr,
+        ctx.flat_ui.view_of(), ctx.flat_cards.view_of(), ctx.flat_glyphs.view_of(),
+        ctx.cutouts.view_of()
+    )
+}
+
+priv fn ctx_has_any_surface_content(ctx: RenderContext) -> bool {
+    for l in 0..6u64 {
+        if ctx.ui_layers[l].len() > 0u64 || ctx.card_layers[l].len() > 0u64 || ctx.glyph_layers[l].len() > 0u64 {
+            return true
+        }
+    }
+    ctx.native_text_pending.len() > 0u64 || ctx.native_scroll_pending.len() > 0u64 || ctx.native_controls_pending.len() > 0u64 || ctx.context_menu_pending.len() > 0u64 || ctx.native_swipe_pending.len() > 0u64
+}
+
+priv fn pack_argb_u32(c: Color) -> u32 {
+    let a = (fclamp_f32(c.a, 0.0, 1.0) * 255.0 + 0.5).to_i32().to_u32() & 0xFFu32
+    let r = (fclamp_f32(c.r, 0.0, 1.0) * 255.0 + 0.5).to_i32().to_u32() & 0xFFu32
+    let g = (fclamp_f32(c.g, 0.0, 1.0) * 255.0 + 0.5).to_i32().to_u32() & 0xFFu32
+    let b = (fclamp_f32(c.b, 0.0, 1.0) * 255.0 + 0.5).to_i32().to_u32() & 0xFFu32
+    (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+/// Registers a hosted iOS `UIContextMenuInteraction` region on the active surface with a pixel-exact
+/// lifted Metal preview. Menu selections and optional preview taps emit `EV_MENU_ACTION` with:
+/// - `ev.a` = `item_id` (or `primary_action_id` when tapping the lifted preview)
+/// - `ev.b` = `fnv1a_u32(id)` (the region id)
+/// - `ev.c` = `0` for menu item, `1` for primary preview tap
+/// - `ev.d` = `surface_id`
+pub fn ctx_add_context_menu_region(
+    mut ctx: RenderContext,
+    id: str,
+    rect: Rect,
+    corner_radius: f32,
+    z_order: i32,
+    menu: ContextMenuBuilder,
+    primary_action_id: u32,
+    mask_underneath: bool,
+    mask_color: Color
+) {
+    if id.len() == 0u64 || rect.w <= 0.5 || rect.h <= 0.5 || menu.items.len() == 0u64 { return }
+    let has_clip = ctx.clip_stack.len() > 0u64
+    let clip_rect = if has_clip { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.zero() }
+    let fl: u32 = if ctx.is_light_mode { CTXMENU_LIGHT_MODE } else { 0u32 }
+    if mask_underneath { fl = fl | CTXMENU_MASK_UNDERNEATH }
+    ctx.context_menu_pending.push(PendingContextMenuRegion {
+        region_id: fnv1a_u32(id),
+        flags: fl,
+        rect,
+        corner_radius,
+        z_index: ctx.hit_layer_base + z_order,
+        layer_base: ctx.hit_layer_base,
+        has_clip,
+        clip_rect,
+        primary_action_id,
+        mask_rgba: pack_argb_u32(mask_color),
+        items: menu.items.clone(),
+        strings: menu.strings.clone(),
+    })
+}
+
+/// Returns `true` while UIKit is lifting or showing the context menu preview for `id` on the active surface,
+/// so the app can skip drawing the underlying row contents cleanly while the preview is lifted.
+pub fn ctx_context_menu_is_lifted(ctx: RenderContext, id: str) -> bool needs { BkHost } {
+    if id.len() == 0u64 { return false }
+    let lifted = BkHost.context_menu_lifted_id(ctx.handle)
+    lifted != 0u32 && lifted == fnv1a_u32(id)
+}
+
+/// Returns the live OS `SystemColors` palette (`UIColor.system*` on iOS 26/27, `NSColor.system*` on macOS)
+/// matching `ctx.is_light_mode`, `ctx.prefs.increase_contrast`, and the active surface's traits (such as an
+/// expanded `UISplitViewController` sidebar column or elevated sheet), cached per surface per frame.
+pub fn ctx_invalidate_system_colors(mut ctx: RenderContext) {
+    ctx.system_colors_key = 0xFFFFFFFFu32
+}
+
+pub fn ctx_system_colors(mut ctx: RenderContext) -> SystemColors needs { BkHost } {
+    let is_l: u32 = if ctx.is_light_mode { 1u32 } else { 0u32 }
+    let hc: u32 = if ctx.prefs.increase_contrast != 0u32 { 1u32 } else { 0u32 }
+    let key: u32 = (is_l << 1u32) | hc
+    if ctx.system_colors_key != key || ctx.system_colors_surface_id != ctx.surface_id {
+        let out: [SystemColorsC; 1] = [SystemColorsC.zero()]
+        BkHost.get_system_colors(ctx.handle, is_l, hc, mut out)
+        if out[0].blue != 0u32 || out[0].label != 0u32 {
+            ctx.system_colors = SystemColors.from_c(out[0])
+        } else {
+            ctx.system_colors = SystemColors.fallback(ctx.is_light_mode)
+        }
+        ctx.system_colors_key = key
+        ctx.system_colors_surface_id = ctx.surface_id
+    }
+    ctx.system_colors
+}
+
+@overflow(wrap)
+priv fn ctx_sync_context_menus(mut ctx: RenderContext) needs { BkHost } {
+    let count = ctx.context_menu_pending.len()
+    if count == 0u64 && !ctx.had_context_menus { return }
+    ctx.had_context_menus = count > 0u64
+    ctx.context_menu_regions.clear()
+    ctx.context_menu_items.clear()
+    ctx.context_menu_strings.clear()
+
+    let max_modal = ctx_top_modal_layer(ctx)
+    let h: u32 = 2166136261u32
+    h = (h ^ count.to_u32()) * 16777619u32
+    for i in 0..count {
+        let p = ctx.context_menu_pending[i].clone()
+        let item_off = ctx.context_menu_items.len().to_u32()
+        let str_base = ctx.context_menu_strings.len().to_u32()
+        ctx.context_menu_strings.push_str(p.strings)
+        for j in 0..p.items.len() {
+            let it = p.items[j]
+            ctx.context_menu_items.push(ContextMenuItem {
+                item_id: it.item_id,
+                flags: it.flags,
+                title_off: if it.title_len > 0u32 { str_base + it.title_off } else { 0u32 },
+                title_len: it.title_len,
+            })
+            h = (h ^ it.item_id) * 16777619u32
+            h = (h ^ it.flags) * 16777619u32
+        }
+        let fl = p.flags
+        if max_modal > 0 && p.layer_base < max_modal {
+            fl = fl | CTXMENU_OCCLUDED
+        }
+        let cx = if p.has_clip { p.clip_rect.x } else { 0.0 }
+        let cy = if p.has_clip { p.clip_rect.y } else { 0.0 }
+        let cw = if p.has_clip { p.clip_rect.w } else { 0.0 }
+        let ch = if p.has_clip { p.clip_rect.h } else { 0.0 }
+        h = (h ^ p.region_id) * 16777619u32
+        h = (h ^ fl) * 16777619u32
+        h = (h ^ (p.rect.x * 2.0).to_i32().to_u32()) * 16777619u32
+        h = (h ^ (p.rect.y * 2.0).to_i32().to_u32()) * 16777619u32
+        h = (h ^ (p.rect.w * 2.0).to_i32().to_u32()) * 16777619u32
+        h = (h ^ (p.rect.h * 2.0).to_i32().to_u32()) * 16777619u32
+        h = (h ^ p.primary_action_id) * 16777619u32
+        ctx.context_menu_regions.push(ContextMenuRegionC {
+            region_id: p.region_id,
+            flags: fl,
+            x: p.rect.x,
+            y: p.rect.y,
+            w: p.rect.w,
+            h: p.rect.h,
+            corner_radius: p.corner_radius,
+            z_index: p.z_index,
+            item_off,
+            item_count: p.items.len().to_u32(),
+            primary_action_id: p.primary_action_id,
+            mask_rgba: p.mask_rgba,
+            clip_x: cx,
+            clip_y: cy,
+            clip_w: cw,
+            clip_h: ch,
+        })
+    }
+    if h == ctx.last_ctx_menu_hash && count > 0u64 { return }
+    ctx.last_ctx_menu_hash = h
+    BkHost.context_menu_regions_sync(
+        ctx.handle,
+        ctx.context_menu_regions.view_of(),
+        ctx.context_menu_items.view_of(),
+        ctx.context_menu_strings.view_of()
+    )
+}
+
+priv fn ctx_sync_native_swipe_rows(mut ctx: RenderContext) needs { BkHost } {
+    let count = ctx.native_swipe_pending.len()
+    if count == 0u64 && !ctx.had_native_swipe { return }
+    ctx.had_native_swipe = count > 0u64
+    ctx.native_swipe_rows.clear()
+    ctx.native_swipe_actions.clear()
+    ctx.native_swipe_strings.clear()
+
+    let max_modal = ctx_top_modal_layer(ctx)
+    for i in 0..count {
+        let p = ctx.native_swipe_pending[i].clone()
+        let act_off = ctx.native_swipe_actions.len().to_u32()
+        for j in 0..p.actions.len() {
+            let a = p.actions[j].clone()
+            let t_off = ctx.native_swipe_strings.len().to_u32()
+            let t_len = a.title.len().to_u32()
+            ctx.native_swipe_strings.push_str(a.title)
+            let s_off = ctx.native_swipe_strings.len().to_u32()
+            let s_len = a.symbol.len().to_u32()
+            ctx.native_swipe_strings.push_str(a.symbol)
+            let id_off = ctx.native_swipe_strings.len().to_u32()
+            let id_len = a.id.len().to_u32()
+            ctx.native_swipe_strings.push_str(a.id)
+            let afl: u32 = 0u32
+            if a.destructive { afl = afl | SWIPE_ACT_DESTRUCTIVE }
+            if a.leading { afl = afl | SWIPE_ACT_LEADING }
+            if a.has_color { afl = afl | SWIPE_ACT_HAS_COLOR }
+            ctx.native_swipe_actions.push(NativeSwipeActionC {
+                action_id: fnv1a_u32(a.id),
+                flags: afl,
+                title_off: t_off,
+                title_len: t_len,
+                symbol_off: s_off,
+                symbol_len: s_len,
+                id_str_off: id_off,
+                id_str_len: id_len,
+                r: a.color.r,
+                g: a.color.g,
+                b: a.color.b,
+                a: a.color.a,
+            })
+        }
+        let rid_off = ctx.native_swipe_strings.len().to_u32()
+        let rid_len = p.row_id_str.len().to_u32()
+        ctx.native_swipe_strings.push_str(p.row_id_str)
+        let rfl = p.flags
+        if max_modal > 0 && p.layer_base < max_modal {
+            rfl = rfl | SWIPE_ROW_OCCLUDED
+        }
+        let cx = if p.has_clip { p.clip_rect.x } else { 0.0 }
+        let cy = if p.has_clip { p.clip_rect.y } else { 0.0 }
+        let cw = if p.has_clip { p.clip_rect.w } else { 0.0 }
+        let ch = if p.has_clip { p.clip_rect.h } else { 0.0 }
+        ctx.native_swipe_rows.push(NativeSwipeRowC {
+            row_id: p.row_id,
+            flags: rfl,
+            z_index: p.z_index,
+            action_off: act_off,
+            action_count: p.actions.len().to_u32(),
+            id_str_off: rid_off,
+            id_str_len: rid_len,
+            pad: 0u32,
+            x: p.rect.x,
+            y: p.rect.y,
+            w: p.rect.w,
+            h: p.rect.h,
+            clip_x: cx,
+            clip_y: cy,
+            clip_w: cw,
+            clip_h: ch,
+        })
+    }
+    BkHost.native_swipe_rows_sync(
+        ctx.handle,
+        ctx.native_swipe_rows.view_of(),
+        ctx.native_swipe_actions.view_of(),
+        ctx.native_swipe_strings.view_of()
+    )
+}
+
+/// Pushes a secondary Metal surface (an iOS nav page or hosted sheet canvas) onto `ctx`,
+/// saving the outer frame buffers and binding `BkHost` to `info.surface_id`.
+/// Pair with `ctx_pop_surface_and_present`.
+pub fn ctx_push_surface(mut ctx: RenderContext, info: SurfaceInfo) needs { BkHost } {
+    let saved = SurfaceFrameSave {
+        viewport: ctx.viewport,
+        scale: ctx.scale,
+        surface_id: ctx.surface_id,
+        surface_insets: ctx.surface_insets,
+        surface_flags: ctx.surface_flags,
+        surface_keyboard_h: ctx.surface_keyboard_h,
+        active_zoom_source_id: ctx.active_zoom_source_id,
+        ui_layers: ctx.ui_layers,
+        card_layers: ctx.card_layers,
+        glyph_layers: ctx.glyph_layers,
+        cutouts: ctx.cutouts,
+        glass_regions: ctx.glass_regions,
+        hit_regions: ctx.hit_regions,
+        clip_stack: ctx.clip_stack,
+        hit_layer_stack: ctx.hit_layer_stack,
+        hit_layer_base: ctx.hit_layer_base,
+        draw_layer_stack: ctx.draw_layer_stack,
+        native_text_pending: ctx.native_text_pending,
+        native_scroll_pending: ctx.native_scroll_pending,
+        native_controls_pending: ctx.native_controls_pending,
+        context_menu_pending: ctx.context_menu_pending,
+        native_swipe_pending: ctx.native_swipe_pending,
+        sync_tx: ctx.sync_tx,
+        skip_metal_present: ctx.skip_metal_present,
+        needs_blur_pyramid: ctx.needs_blur_pyramid,
+        max_blur_mip: ctx.max_blur_mip,
+        has_scroll_pocket: ctx.has_scroll_pocket,
+        draw_backdrop: ctx.draw_backdrop,
+        backdrop: ctx.backdrop,
+        last_ax_hash: ctx.last_ax_hash,
+        system_colors: ctx.system_colors,
+        system_colors_key: ctx.system_colors_key,
+        system_colors_surface_id: ctx.system_colors_surface_id,
+        had_native_text: ctx.had_native_text,
+        had_native_scroll: ctx.had_native_scroll,
+        had_native_controls: ctx.had_native_controls,
+        had_native_swipe: ctx.had_native_swipe,
+        had_context_menus: ctx.had_context_menus,
+    }
+    ctx.surface_stack.push(saved)
+    // What the host shows on this surface is not known here, so even an empty list goes to it. The flags of the surface below
+    // come back with it: a sheet without buttons must not make the page forget the ones it still has to take away.
+    ctx.had_native_text = true
+    ctx.had_native_scroll = true
+    ctx.had_native_controls = true
+    ctx.had_native_swipe = true
+    ctx.had_context_menus = true
+
+    let ui: Vec<Vec<UIInstance>> = Vec.with_capacity(6u64)
+    let cards: Vec<Vec<CardInstance>> = Vec.with_capacity(6u64)
+    let glyphs: Vec<Vec<GlyphInstance>> = Vec.with_capacity(6u64)
+    for _ in 0..6u64 {
+        ui.push(Vec.new())
+        cards.push(Vec.new())
+        glyphs.push(Vec.new())
+    }
+    ctx.ui_layers = ui
+    ctx.card_layers = cards
+    ctx.glyph_layers = glyphs
+    ctx.cutouts = Vec.new()
+    ctx.glass_regions = Vec.new()
+    ctx.hit_regions = Vec.new()
+    ctx.clip_stack = Vec.new()
+    ctx.hit_layer_stack = Vec.new()
+    ctx.hit_layer_base = 0
+    ctx.draw_layer_stack = Vec.new()
+    ctx.native_text_pending = Vec.new()
+    ctx.native_scroll_pending = Vec.new()
+    ctx.native_controls_pending = Vec.new()
+    ctx.context_menu_pending = Vec.new()
+    ctx.native_swipe_pending = Vec.new()
+    ctx.sync_tx = (info.flags & SURFACE_SYNC_TX) != 0u32
+    ctx.skip_metal_present = false
+    ctx.needs_blur_pyramid = false
+    ctx.max_blur_mip = 0u32
+    ctx.has_scroll_pocket = false
+    ctx.draw_backdrop = true
+    ctx.last_ax_hash = 0u32
+
+    let w_pt = if info.width_pt > 1.0 { info.width_pt } else { ctx.viewport.w }
+    let h_pt = if info.height_pt > 1.0 { info.height_pt } else { ctx.viewport.h }
+    let sc = if info.backing_scale > 0.5 { info.backing_scale } else { ctx.scale }
+    ctx.viewport = Size.new(w_pt, h_pt)
+    ctx.scale = sc
+    ctx.surface_id = info.surface_id
+    ctx.surface_insets = EdgeInsets.new(info.safe_top, info.safe_left, info.safe_bottom, info.safe_right)
+    ctx.surface_keyboard_h = info.keyboard_height_pt
+    ctx.surface_flags = info.flags
+
+    let base_c = ctx.palette.canvas_bg
+    let acc_a = if ctx.is_light_mode { Color.rgb(0.84, 0.89, 0.97) } else { Color.rgb(0.10, 0.24, 0.42) }
+    let acc_b = if ctx.is_light_mode { Color.rgb(0.92, 0.90, 0.95) } else { Color.rgb(0.18, 0.14, 0.26) }
+    ctx_set_backdrop(mut ctx, 1.0, 1.0, base_c, acc_a, acc_b)
+
+    BkHost.surface_bind(ctx.handle, info.surface_id)
+    ctx.system_colors_key = 0xFFFFFFFFu32
+    let _ = ctx_system_colors(mut ctx)
+    ctx.active_zoom_source_id = BkHost.zoom_active_source_id(ctx.handle)
+
+    // Consume quick tap on this surface so tapped rows flash on Apple's 0.30, 1.0 highlight fade!
+    let tap_x: [f32; 1] = [0.0]
+    let tap_y: [f32; 1] = [0.0]
+    if BkHost.window_consume_tap(ctx.handle, mut tap_x, mut tap_y) != 0u32 && ctx.pressed_id.len() == 0u64 {
+        if hit_test_vec(ctx.prev_multi_surface_hits, info.surface_id, Point.new(tap_x[0], tap_y[0])) is .Some(hr) {
+            if hr.role == AX_ROLE_BUTTON || hr.role == AX_ROLE_ROW {
+                ctx_trigger_row_highlight(mut ctx, hr.id)
+            }
+        }
+    }
+}
+
+/// Presents the currently bound secondary surface (page or sheet), records its hit regions for next-frame
+/// event routing, restores the outer frame buffers, and re-binds the outer surface.
+pub fn ctx_pop_surface_and_present(mut ctx: RenderContext) needs { BkHost } {
+    if ctx.surface_stack.len() == 0u64 { return }
+    // Sync & present this surface to its own CAMetalLayer + UIScrollViews/UIControls/UITextFields/VoiceOver
+    let _ = ctx_present_active_surface(mut ctx, .None)
+
+    // Preserve hit regions stamped with this surface_id for next tick's event routing
+    for i in 0..ctx.hit_regions.len() {
+        ctx.multi_surface_hits.push(ctx.hit_regions[i].clone())
+    }
+
+    try {
+        let saved = ctx.surface_stack.pop()?
+        ctx.viewport = saved.viewport
+        ctx.scale = saved.scale
+        ctx.surface_id = saved.surface_id
+        ctx.surface_insets = saved.surface_insets
+        ctx.surface_flags = saved.surface_flags
+        ctx.surface_keyboard_h = saved.surface_keyboard_h
+        ctx.active_zoom_source_id = saved.active_zoom_source_id
+        ctx.ui_layers = saved.ui_layers
+        ctx.card_layers = saved.card_layers
+        ctx.glyph_layers = saved.glyph_layers
+        ctx.cutouts = saved.cutouts
+        ctx.glass_regions = saved.glass_regions
+        ctx.hit_regions = saved.hit_regions
+        ctx.clip_stack = saved.clip_stack
+        ctx.hit_layer_stack = saved.hit_layer_stack
+        ctx.hit_layer_base = saved.hit_layer_base
+        ctx.draw_layer_stack = saved.draw_layer_stack
+        ctx.native_text_pending = saved.native_text_pending
+        ctx.native_scroll_pending = saved.native_scroll_pending
+        ctx.native_controls_pending = saved.native_controls_pending
+        ctx.context_menu_pending = saved.context_menu_pending
+        ctx.native_swipe_pending = saved.native_swipe_pending
+        ctx.sync_tx = saved.sync_tx
+        ctx.skip_metal_present = saved.skip_metal_present
+        ctx.needs_blur_pyramid = saved.needs_blur_pyramid
+        ctx.max_blur_mip = saved.max_blur_mip
+        ctx.has_scroll_pocket = saved.has_scroll_pocket
+        ctx.draw_backdrop = saved.draw_backdrop
+        ctx.backdrop = saved.backdrop
+        ctx.last_ax_hash = saved.last_ax_hash
+        ctx.system_colors = saved.system_colors
+        ctx.system_colors_key = saved.system_colors_key
+        ctx.system_colors_surface_id = saved.system_colors_surface_id
+        ctx.had_native_text = saved.had_native_text
+        ctx.had_native_scroll = saved.had_native_scroll
+        ctx.had_native_controls = saved.had_native_controls
+        ctx.had_native_swipe = saved.had_native_swipe
+        ctx.had_context_menus = saved.had_context_menus
+    } catch {
+        std.NotFound { .. } => {}
+    }
+    ctx.last_ctx_menu_hash = 0u32
+
+    BkHost.surface_bind(ctx.handle, ctx.surface_id)
+}
+
+/// Pops a secondary surface opened by `ctx_push_surface` WITHOUT calling `present_frame` or
+/// overwriting `multi_surface_hits` / AX / hosted controls — used for pure IOSurface tile-fill
+/// passes on iOS where only dirty scroll tiles are updated at 0 full-screen drawable cost.
+pub fn ctx_pop_surface_skip_present(mut ctx: RenderContext) needs { BkHost } {
+    if ctx.surface_stack.len() == 0u64 { return }
+    try {
+        let saved = ctx.surface_stack.pop()?
+        ctx.viewport = saved.viewport
+        ctx.scale = saved.scale
+        ctx.surface_id = saved.surface_id
+        ctx.surface_insets = saved.surface_insets
+        ctx.surface_flags = saved.surface_flags
+        ctx.surface_keyboard_h = saved.surface_keyboard_h
+        ctx.active_zoom_source_id = saved.active_zoom_source_id
+        ctx.ui_layers = saved.ui_layers
+        ctx.card_layers = saved.card_layers
+        ctx.glyph_layers = saved.glyph_layers
+        ctx.cutouts = saved.cutouts
+        ctx.glass_regions = saved.glass_regions
+        ctx.hit_regions = saved.hit_regions
+        ctx.clip_stack = saved.clip_stack
+        ctx.hit_layer_stack = saved.hit_layer_stack
+        ctx.hit_layer_base = saved.hit_layer_base
+        ctx.draw_layer_stack = saved.draw_layer_stack
+        ctx.native_text_pending = saved.native_text_pending
+        ctx.native_scroll_pending = saved.native_scroll_pending
+        ctx.native_controls_pending = saved.native_controls_pending
+        ctx.context_menu_pending = saved.context_menu_pending
+        ctx.native_swipe_pending = saved.native_swipe_pending
+        ctx.sync_tx = saved.sync_tx
+        ctx.skip_metal_present = saved.skip_metal_present
+        ctx.needs_blur_pyramid = saved.needs_blur_pyramid
+        ctx.max_blur_mip = saved.max_blur_mip
+        ctx.has_scroll_pocket = saved.has_scroll_pocket
+        ctx.draw_backdrop = saved.draw_backdrop
+        ctx.backdrop = saved.backdrop
+        ctx.last_ax_hash = saved.last_ax_hash
+        ctx.system_colors = saved.system_colors
+        ctx.system_colors_key = saved.system_colors_key
+        ctx.system_colors_surface_id = saved.system_colors_surface_id
+        ctx.had_native_text = saved.had_native_text
+        ctx.had_native_scroll = saved.had_native_scroll
+        ctx.had_native_controls = saved.had_native_controls
+        ctx.had_native_swipe = saved.had_native_swipe
+        ctx.had_context_menus = saved.had_context_menus
+    } catch {
+        std.NotFound { .. } => {}
+    }
+    BkHost.surface_bind(ctx.handle, ctx.surface_id)
+}
+
+priv fn ctx_present_active_surface(mut ctx: RenderContext, offscreen_png: Option<str>) -> u32 needs { BkHost } {
+    ctx_sync_native_scroll(mut ctx)
+    ctx_sync_native_swipe_rows(mut ctx)
+    ctx_sync_native_controls(mut ctx)
+    ctx_sync_native_text(mut ctx)
+    ctx_sync_context_menus(mut ctx)
+    ctx_sync_a11y(mut ctx)
+    if ctx.skip_metal_present && offscreen_png is .None {
+        return 0u32
+    }
+
+    ctx.flat_ui.clear()
+    ctx.flat_cards.clear()
+    ctx.flat_glyphs.clear()
+    let hdr = FrameHeader.empty()
+    hdr.width_pt = ctx.viewport.w
+    hdr.height_pt = ctx.viewport.h
+    hdr.backing_scale = ctx.scale
+    hdr.time = ctx.time
+    hdr.is_light_mode = if ctx.is_light_mode { 1.0 } else { 0.0 }
+    hdr.era_progress = ctx.era_progress
+    hdr.era_timeline = ctx.era_timeline
+
+    let fl: u32 = 0u32
+    if ctx.needs_blur_pyramid {
+        fl = fl | FRAME_NEEDS_BLUR
+        let mips: u32 = if ctx.max_blur_mip > 0u32 && ctx.max_blur_mip <= 6u32 { ctx.max_blur_mip } else { 6u32 }
+        fl = fl | (mips << FRAME_BLUR_MIPS_SHIFT)
+    }
+    if ctx.has_scroll_pocket { fl = fl | FRAME_SCROLL_POCKET }
+    if ctx.sync_tx { fl = fl | FRAME_SYNC_TX }
+    if ctx.draw_backdrop { fl = fl | FRAME_DRAW_BACKDROP }
+    if offscreen_png is .Some(_) { fl = fl | FRAME_OFFSCREEN }
+    hdr.flags = fl
+    hdr.backdrop = ctx.backdrop
+    hdr.scroll_pocket = ctx.scroll_pocket
+    hdr.liquid_field = ctx.liquid_field
+
+    for l in 0..6u64 {
+        let uo = ctx.flat_ui.len().to_u32()
+        let uc = ctx.ui_layers[l].len().to_u32()
+        for j in 0..ctx.ui_layers[l].len() { ctx.flat_ui.push(ctx.ui_layers[l][j]) }
+
+        let co = ctx.flat_cards.len().to_u32()
+        let cc = ctx.card_layers[l].len().to_u32()
+        for j in 0..ctx.card_layers[l].len() { ctx.flat_cards.push(ctx.card_layers[l][j]) }
+
+        let go = ctx.flat_glyphs.len().to_u32()
+        let gc = ctx.glyph_layers[l].len().to_u32()
+        for j in 0..ctx.glyph_layers[l].len() { ctx.flat_glyphs.push(ctx.glyph_layers[l][j]) }
+
+        frame_header_set_layer(mut hdr, l.to_u32(), uo, uc, co, cc, go, gc)
+    }
+
+    hdr.cutout_count = ctx.cutouts.len().to_u32()
+    hdr.glass_region_count = ctx.glass_regions.len().to_u32()
+    let hdr_arr: [FrameHeader; 1] = [hdr]
+
+    if offscreen_png is .Some(png_path) {
+        let pb = std.bytes.of_str(png_path)
+        BkHost.render_offscreen_png(
+            ctx.handle, hdr_arr,
+            ctx.flat_ui.view_of(), ctx.flat_cards.view_of(), ctx.flat_glyphs.view_of(),
+            ctx.cutouts.view_of(), pb.view_of()
+        )
+    } else {
+        BkHost.present_frame(
+            ctx.handle, hdr_arr,
+            ctx.flat_ui.view_of(), ctx.flat_cards.view_of(), ctx.flat_glyphs.view_of(),
+            ctx.cutouts.view_of(), ctx.glass_regions.view_of()
+        )
+    }
+}
+
+pub fn ctx_present(mut ctx: RenderContext, offscreen_png: Option<str>) -> u32 needs { BkHost } {
+    // When multi-surface pages (`ios_page_begin`/`ios_page_end`) already presented all visible pages
+    // and nothing was drawn on the hidden root canvas, skip wasting a GPU present on the obscured root layer!
+    if ctx.used_multi_surface && ctx.surface_id == 0u32 && !ctx_has_any_surface_content(ctx) && offscreen_png is .None {
+        return 1u32
+    }
+    ctx_present_active_surface(mut ctx, offscreen_png)
+}
+
+/// Flushes pending native scroll regions immediately so frame 0 creates the native `NSScrollView` /
+/// `UIScrollView` before `bk_scroll_tiles_begin` queries visible tile strips. Uses `NSV_UPSERT_ONLY`
+/// so mid-frame tile sync never destroys other scroll views (e.g. macOS inspector or Duo secondary pane).
+pub fn ctx_flush_native_scroll_for_tiles(mut ctx: RenderContext) needs { BkHost } {
+    ctx_resolve_native_scroll_layout(mut ctx)
+    if ctx.native_scroll_regions.len() > 0u64 {
+        let tagged: Vec<NativeScrollRegion> = Vec.with_capacity(ctx.native_scroll_regions.len())
+        for i in 0..ctx.native_scroll_regions.len() {
+            let r = ctx.native_scroll_regions[i]
+            r.flags = r.flags | NSV_UPSERT_ONLY
+            tagged.push(r)
+        }
+        BkHost.native_scroll_sync(
+            ctx.handle,
+            tagged.view_of(),
+            ctx.native_scroll_occluders.view_of()
+        )
+        ctx.had_native_scroll = true
+        // The lists have moved. Asking again at the end of the frame would move them a second time, and past the
+        // end of a list that got shorter, because the host only checks the place it gives a new scroll view.
+        for i in 0..ctx.native_scroll_pending.len() {
+            ctx.native_scroll_pending[i].flags = ctx.native_scroll_pending[i].flags & (0xFFFFFFFFu32 ^ (NSV_SET_OFFSET | NSV_SET_ANIMATED | NSV_SHIFT_OFFSET))
+        }
+    }
+}
+
+/// Draws the scroll region queued last on the page itself, and drops the tiles it had if it was drawn with them before.
+pub fn ctx_untile_last_scroll(mut ctx: RenderContext) {
+    let n = ctx.native_scroll_pending.len()
+    if n > 0u64 { ctx.native_scroll_pending[n - 1u64].flags = ctx.native_scroll_pending[n - 1u64].flags | NSV_UNTILED }
+}
+
+/// Prepares a reusable scratch `RenderContext` (`tile_ctx`) to draw a single `IOSurface` strip tile
+/// with exact pixel dimensions `(req.width_pt, req.height_pt)` and zero per-tile buffer reallocations.
+pub fn ctx_begin_tile(mut tile_ctx: RenderContext, parent: RenderContext, req: ScrollTileRequestC) {
+    tile_ctx.handle = parent.handle
+    tile_ctx.viewport = Size.new(req.width_pt, req.height_pt)
+    tile_ctx.scale = parent.scale
+    tile_ctx.is_light_mode = parent.is_light_mode
+    tile_ctx.is_ios_platform = parent.is_ios_platform
+    tile_ctx.time = parent.time
+    tile_ctx.prefs = parent.prefs
+    tile_ctx.palette = parent.palette
+    tile_ctx.dynamic_type_scale = parent.dynamic_type_scale
+    tile_ctx.system_colors_key = parent.system_colors_key
+    tile_ctx.system_colors = parent.system_colors
+    // Never bake transient hover, focus, press, or tap-flash highlights into cached IOSurface tiles!
+    tile_ctx.hovered_id = ""
+    tile_ctx.focused_id = ""
+    tile_ctx.pressed_id = ""
+    tile_ctx.tap_flash_id = ""
+    tile_ctx.tap_flash_fresh = false
+    spring_snap(mut tile_ctx.tap_flash_anim, 0.0)
+    tile_ctx.draw_backdrop = false
+    tile_ctx.over_clear = true
+    tile_ctx.needs_blur_pyramid = false
+    tile_ctx.has_scroll_pocket = false
+    tile_ctx.sync_tx = false
+    tile_ctx.hit_layer_base = 0
+    tile_ctx.a11y_decorative_depth = 1u32 // tiles are pure pixels; hit/AX regions are emitted once by the host page!
+    tile_ctx.clip_stack.clear()
+    tile_ctx.hit_regions.clear()
+    tile_ctx.cutouts.clear()
+    tile_ctx.glass_regions.clear()
+    for l in 0..6u64 {
+        tile_ctx.ui_layers[l].clear()
+        tile_ctx.card_layers[l].clear()
+        tile_ctx.glyph_layers[l].clear()
+    }
+}
+
+/// Puts the layers of a picture drawn with `ctx_begin_tile` in a row and describes them for the renderer.
+priv fn ctx_flatten_tile(mut tile_ctx: RenderContext, w: f32, h: f32) -> FrameHeader {
+    tile_ctx.flat_ui.clear()
+    tile_ctx.flat_cards.clear()
+    tile_ctx.flat_glyphs.clear()
+    let hdr = FrameHeader.empty()
+    hdr.width_pt = w
+    hdr.height_pt = h
+    hdr.backing_scale = tile_ctx.scale
+    hdr.time = tile_ctx.time
+    hdr.is_light_mode = if tile_ctx.is_light_mode { 1.0 } else { 0.0 }
+    hdr.flags = if tile_ctx.draw_backdrop { FRAME_DRAW_BACKDROP } else { 0u32 }
+    hdr.backdrop = tile_ctx.backdrop
+
+    for l in 0..6u64 {
+        let uo = tile_ctx.flat_ui.len().to_u32()
+        let uc = tile_ctx.ui_layers[l].len().to_u32()
+        for j in 0..tile_ctx.ui_layers[l].len() { tile_ctx.flat_ui.push(tile_ctx.ui_layers[l][j]) }
+
+        let co = tile_ctx.flat_cards.len().to_u32()
+        let cc = tile_ctx.card_layers[l].len().to_u32()
+        for j in 0..tile_ctx.card_layers[l].len() { tile_ctx.flat_cards.push(tile_ctx.card_layers[l][j]) }
+
+        let go = tile_ctx.flat_glyphs.len().to_u32()
+        let gc = tile_ctx.glyph_layers[l].len().to_u32()
+        for j in 0..tile_ctx.glyph_layers[l].len() { tile_ctx.flat_glyphs.push(tile_ctx.glyph_layers[l][j]) }
+
+        frame_header_set_layer(mut hdr, l.to_u32(), uo, uc, co, cc, go, gc)
+    }
+    hdr
+}
+
+/// Flattens `tile_ctx` layers and renders them via Metal into an `IOSurface` strip tile attached to
+/// `scroll_id`'s native `UIScrollView` / `NSScrollView` tile container.
+pub fn ctx_commit_tile(
+    mut tile_ctx: RenderContext,
+    scroll_id: u32,
+    req: ScrollTileRequestC,
+    content_gen: u64
+) -> u32 needs { BkHost } {
+    let hdr = ctx_flatten_tile(mut tile_ctx, req.width_pt, req.height_pt)
+    hdr.cutout_count = tile_ctx.cutouts.len().to_u32()
+    let hdr_arr: [FrameHeader; 1] = [hdr]
+    BkHost.scroll_tile_commit(
+        tile_ctx.handle,
+        scroll_id,
+        req.tile_x,
+        req.tile_y,
+        content_gen,
+        hdr_arr,
+        tile_ctx.flat_ui.view_of(),
+        tile_ctx.flat_cards.view_of(),
+        tile_ctx.flat_glyphs.view_of(),
+        tile_ctx.cutouts.view_of()
+    )
+}
+
+/// Begins a native drag of list rows, `lifted_count` in all, with the picture in `tile_ctx`: `rows` tells which part of
+/// it belongs to which row on screen, `area` where they may land. False if it can't begin.
+pub fn ctx_begin_row_drag(
+    mut tile_ctx: RenderContext,
+    picture: Size,
+    col_id_hash: u32,
+    from_index: u32,
+    lifted_count: u32,
+    area: [ReorderAreaC],
+    rows: [ReorderDragRowC]
+) -> bool needs { BkHost } {
+    let hdr = ctx_flatten_tile(mut tile_ctx, picture.w, picture.h)
+    let hdr_arr: [FrameHeader; 1] = [hdr]
+    BkHost.mac_begin_row_reorder_drag(tile_ctx.handle, col_id_hash, from_index, lifted_count, area, rows, hdr_arr, tile_ctx.flat_ui.view_of(), tile_ctx.flat_cards.view_of(), tile_ctx.flat_glyphs.view_of()) != 0u32
+}

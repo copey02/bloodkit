@@ -1,0 +1,106 @@
+/// Pull to refresh on pages of every kind.
+namespace tilejumps
+
+pub struct Data {
+    pub pulls: u64
+    pub loading: bool
+    pub quick: bool   // the answer is there at once
+    pub off: bool     // nothing can be pulled
+    pub other: bool   // the first tab shows another list
+    pub empty: bool   // the first tab has no rows
+    pub short: bool   // or only three, and the other list twenty
+    pub alone: bool   // only the pages of the first tab load
+}
+pub struct Win { pub tab: str, pub query: str, pub path: bloodkit.NavPath }
+pub enum Msg { Reload, Done, Load, Quick, Off, Other, Empty, Short, Alone, Arrive, Push(str), Back, Tab(str) }
+
+pub fn init_data() -> Data { Data { pulls: 0u64, loading: false, quick: false, off: false, other: false, empty: false, short: false, alone: false } }
+pub fn init_win() -> Win { Win { tab: "rows", query: "", path: bloodkit.NavPath.new() } }
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Pull to Refresh")
+    app.active_destination(mut win.tab)
+    app.nav_path(mut win.path)
+    app.shortcut("d", 0u32, "", .Done)
+    app.shortcut("s", 0u32, "", .Load)
+    app.shortcut("q", 0u32, "", .Quick)
+    app.shortcut("z", 0u32, "", .Off)
+    app.shortcut("x", 0u32, "", .Other)
+    app.shortcut("e", 0u32, "", .Empty)
+    app.shortcut("t", 0u32, "", .Short)
+    app.shortcut("a", 0u32, "", .Alone)
+    app.shortcut("c", 0u32, "", .Arrive)
+    app.shortcut("h", 0u32, "", .Push("picture"))
+    app.shortcut("l", 0u32, "", .Push("list"))
+    app.shortcut("f", 0u32, "", .Push("form"))
+    app.shortcut("b", 0u32, "", .Back)
+    app.shortcut("y", 0u32, "", .Tab("few"))
+    app.shortcut("w", 0u32, "", .Tab("rows"))
+    app.destination("rows", "Rows", "list.bullet") { d =>
+        d.search(mut win.query, "Search")
+        if !data.off { d.refreshable(data.loading, .Reload) }
+        // A search for "none" finds nothing, and any other one three rows.
+        if win.query == "none" || (data.empty && win.query == "") {
+            d.empty_state_plain("tray", "Pulls ${data.pulls}", "There is nothing here")
+        } else {
+            let count: u64 = if win.query.len() > 0u64 { 3u64 } else if !data.short { 300u64 } else if data.other { 20u64 } else { 3u64 }
+            d.virtual_list(if data.other { "others" } else { "rows" }, count) { r => row(mut r, data.pulls) }
+        }
+        for lv in 0..win.path.depth() {
+            if win.path.at_id(lv) == "list" {
+                d.pushed_page("list", "List") { p =>
+                    p.refreshable(data.loading, .Reload)
+                    p.virtual_list("rows", 3u64) { r => row(mut r, data.pulls) }
+                }
+            } else {
+                d.pushed_page(win.path.at_id(lv), "Form") { p =>
+                    if win.path.at_id(lv) == "picture" { p.hero_image("", 160.0, "photo") }
+                    p.refreshable(data.loading, .Reload)
+                    p.form { f => words(mut f, data.pulls) }
+                }
+            }
+        }
+    }
+    app.destination("few", "Few", "star") { d =>
+        d.refreshable(data.loading && !data.alone, .Reload)
+        d.virtual_list("few", 2u64) { r => row(mut r, data.pulls) }
+    }
+    app.destination("form", "Form", "gear") { d =>
+        d.refreshable(data.loading, .Reload)
+        d.form { f => words(mut f, data.pulls) }
+    }
+    app.destination("plain", "Plain", "circle") { d =>
+        d.virtual_list("plain", 300u64) { r => row(mut r, data.pulls) }
+    }
+}
+
+priv fn row(mut r: bloodkit.Row<Msg>, pulls: u64) {
+    r.id("row_${r.index}")
+    r.title(if r.index == 0u64 { "Pulls ${pulls}" } else { "Row ${r.index}" })
+    r.subtitle("Second line")
+}
+
+priv fn words(mut f: bloodkit.Form<Msg>, pulls: u64) {
+    f.section("TEXT") { s =>
+        s.button("pulls", "Pulls ${pulls}", .Done)
+        s.paragraph("A paragraph with enough words to fill two lines of the form on a phone, and maybe three.")
+    }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Reload => { data.pulls = data.pulls + 1u64; data.loading = !data.quick },
+        .Done => data.loading = false,
+        .Load => data.loading = true,
+        .Quick => data.quick = !data.quick,
+        .Off => data.off = !data.off,
+        .Other => data.other = !data.other,
+        .Empty => data.empty = !data.empty,
+        .Short => data.short = !data.short,
+        .Alone => data.alone = !data.alone,
+        .Arrive => { data.empty = false; data.loading = false },
+        .Push(id) => win.path.push(id, id),
+        .Back => { let _ = win.path.pop() },
+        .Tab(id) => win.tab = id,
+    }
+}

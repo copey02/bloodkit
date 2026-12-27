@@ -1,0 +1,636 @@
+/// High-level Blood AppKit wrappers: Window, MenuBar, ContextMenu, FileDialog, Clipboard, StatusItem.
+namespace bloodkit
+
+pub struct WindowConfig {
+    pub title: str
+    pub width: f32
+    pub height: f32
+    pub min_w: f32
+    pub min_h: f32
+    pub style_mode: u32
+    pub behind_window_mode: u32
+    pub appearance: u32
+    /// `false` shows the window behind the app in front and leaves the focus there, for tools,
+    /// screenshots and tests that run while somebody is working.
+    pub activate: bool = true
+}
+
+pub fn WindowConfig.standard(title: str, width: f32, height: f32) -> WindowConfig {
+    WindowConfig {
+        title: title.clone(), width, height,
+        min_w: 640.0, min_h: 420.0,
+        style_mode: WIN_STANDARD,
+        behind_window_mode: BACKDROP_OPAQUE,
+        appearance: 0u32,
+    }
+}
+
+pub fn WindowConfig.headless(title: str, width: f32, height: f32) -> WindowConfig {
+    WindowConfig {
+        title: title.clone(), width, height,
+        min_w: width, min_h: height,
+        style_mode: WIN_HEADLESS,
+        behind_window_mode: BACKDROP_OPAQUE,
+        appearance: 0u32,
+    }
+}
+
+/// Native macOS Settings / Preferences window (`NSWindowToolbarStylePreference`, non-tabbing, visible title).
+pub fn WindowConfig.settings(title: str, width: f32, height: f32) -> WindowConfig {
+    WindowConfig {
+        title: title.clone(), width, height,
+        min_w: width, min_h: height,
+        style_mode: WIN_SETTINGS,
+        behind_window_mode: BACKDROP_OPAQUE,
+        appearance: 0u32,
+    }
+}
+
+@derive(Copy)
+pub struct Window {
+    pub handle: u64
+    pub width_pt: f32
+    pub height_pt: f32
+    pub scale: f32
+    pub prefs: SystemPrefs
+}
+
+pub fn window_create(cfg: WindowConfig) -> Window needs { BkHost } {
+    if cfg.style_mode != WIN_HEADLESS {
+        BkHost.app_init()
+    }
+    let tb = std.bytes.of_str(cfg.title)
+    let h: u64 = BkHost.window_create(
+        tb.view_of(), cfg.width, cfg.height, cfg.min_w, cfg.min_h, cfg.style_mode,
+        if cfg.activate { 0u32 } else { WINF_NO_ACTIVATE }
+    )
+    if cfg.behind_window_mode != BACKDROP_OPAQUE {
+        BkHost.window_set_behind_window_mode(h, cfg.behind_window_mode)
+    }
+    if cfg.appearance != 0u32 {
+        BkHost.window_set_appearance(h, cfg.appearance)
+    }
+    let ow: [f32; 1] = [cfg.width]
+    let oh: [f32; 1] = [cfg.height]
+    let os: [f32; 1] = [2.0]
+    BkHost.window_get_size(h, mut ow, mut oh, mut os)
+    let prefs = host_get_prefs(h)
+    Window {
+        handle: h,
+        width_pt: ow[0],
+        height_pt: oh[0],
+        scale: if os[0] > 0.5 { os[0] } else { 2.0 },
+        prefs,
+    }
+}
+
+pub fn window_stoplights(win: Window) -> Rect needs { BkHost } {
+    let r: [CRect; 1] = [CRect { x: 12.0, y: 12.0, w: 54.0, h: 14.0 }]
+    BkHost.window_stoplight_bounds(win.handle, mut r)
+    Rect { x: r[0].x, y: r[0].y, w: r[0].w, h: r[0].h }
+}
+
+pub fn window_set_title(win: Window, title: str) needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    BkHost.window_set_title(win.handle, tb.view_of())
+}
+
+pub fn window_set_behind_mode(win: Window, mode: u32) needs { BkHost } {
+    BkHost.window_set_behind_window_mode(win.handle, mode)
+}
+
+pub fn window_set_appearance(win: Window, mode: u32) needs { BkHost } {
+    BkHost.window_set_appearance(win.handle, mode)
+}
+
+pub fn window_set_cursor(win: Window, kind: u32) needs { BkHost } {
+    BkHost.set_cursor(win.handle, kind)
+}
+
+pub fn window_haptic(win: Window, pattern: u32) needs { BkHost } {
+    BkHost.haptic(win.handle, pattern)
+}
+
+/// Pre-warms the Taptic Engine on iOS ahead of a gesture (safe no-op on macOS).
+pub fn window_haptic_prepare(win: Window, pattern: u32) needs { BkHost } {
+    BkHost.haptic_prepare(win.handle, pattern)
+}
+
+/// Where the caret is of a text field the app draws itself: input methods put their list there, and on the Mac Undo then
+/// goes to that field. Give an empty rect when it loses the focus, so Undo works on `undo_register`'s steps again.
+pub fn window_set_ime_rect(win: Window, r: Rect) needs { BkHost } {
+    BkHost.set_ime_rect(win.handle, r.x, r.y, r.w, r.h)
+}
+
+pub fn window_set_idle(win: Window, paused: bool) needs { BkHost } {
+    BkHost.set_idle_paused(win.handle, if paused { 1u32 } else { 0u32 })
+}
+
+pub fn window_request_frame(win: Window, immediate: bool) needs { BkHost } {
+    BkHost.request_frame(win.handle, if immediate { 1u32 } else { 0u32 })
+}
+
+pub fn window_start_drag(win: Window) needs { BkHost } {
+    BkHost.window_start_drag(win.handle)
+}
+
+pub fn window_titlebar_double_click(win: Window) needs { BkHost } {
+    BkHost.window_titlebar_double_click(win.handle)
+}
+
+pub fn window_toggle_fullscreen(win: Window) needs { BkHost } {
+    BkHost.window_toggle_fullscreen(win.handle)
+}
+
+pub const TABBING_AUTO: u32       = 0u32
+pub const TABBING_PREFERRED: u32  = 1u32
+pub const TABBING_DISALLOWED: u32 = 2u32
+
+pub const MENU_FLAG_DISABLED: u32 = 1u32
+pub const MENU_FLAG_CHECKED: u32  = 2u32
+
+pub fn window_set_autosave_name(win: Window, name: str) needs { BkHost } {
+    let nb = std.bytes.of_str(name)
+    BkHost.window_set_autosave_name(win.handle, nb.view_of())
+}
+
+/// Refreshes `win.width_pt`, `win.height_pt`, and `win.scale` from the live native window slot.
+/// Prevents stale layout dimensions if a resize notification coalesced or arrived out of order.
+pub fn window_sync_size(mut win: Window) needs { BkHost } {
+    if win.handle == 0u64 { return }
+    let ow: [f32; 1] = [win.width_pt]
+    let oh: [f32; 1] = [win.height_pt]
+    let os: [f32; 1] = [win.scale]
+    BkHost.window_get_size(win.handle, mut ow, mut oh, mut os)
+    if ow[0] > 0.5 && oh[0] > 0.5 {
+        win.width_pt = ow[0]
+        win.height_pt = oh[0]
+    }
+    if os[0] > 0.5 { win.scale = os[0] }
+}
+
+/// Restores saved frame size & position under `name` and immediately refreshes `win.width_pt`, `win.height_pt`, and `win.scale`.
+pub fn window_restore_autosave(mut win: Window, name: str) needs { BkHost } {
+    if name.len() == 0u64 { return }
+    let nb = std.bytes.of_str(name)
+    BkHost.window_set_autosave_name(win.handle, nb.view_of())
+    window_sync_size(mut win)
+}
+
+/// Brings an existing window to the front (deminiaturizing it if needed) and makes it key.
+pub fn window_focus(win: Window) needs { BkHost } {
+    BkHost.window_focus(win.handle)
+}
+
+/// Applies window-level resize, DPI, appearance, and focus updates from a polled `Event` to `win`.
+pub fn window_apply_system_event(mut win: Window, ev: Event) needs { BkHost } {
+    if ev.kind == EV_RESIZE || ev.kind == EV_DPI_CHANGED {
+        if ev.x > 0.5 && ev.y > 0.5 {
+            win.width_pt = ev.x
+            win.height_pt = ev.y
+        }
+        if ev.dx > 0.5 { win.scale = ev.dx }
+    } else if ev.kind == EV_APPEARANCE_CHANGED || ev.kind == EV_FOCUS_CHANGED {
+        win.prefs = host_get_prefs(win.handle)
+    }
+}
+
+pub fn window_set_tabbing_mode(win: Window, mode: u32) needs { BkHost } {
+    BkHost.window_set_tabbing_mode(win.handle, mode)
+}
+
+pub fn window_merge_all_tabs(win: Window) needs { BkHost } {
+    BkHost.window_merge_all_tabs(win.handle)
+}
+
+pub fn app_poll_events(wait_ms: u32) -> Vec<Event> needs { BkHost } {
+    let raw: Vec<Event> = Vec.with_capacity(64u64)
+    for _ in 0..64u64 { raw.push(Event.zero()) }
+    let n: u32 = BkHost.app_poll_events(mut raw, wait_ms)
+    let out: Vec<Event> = Vec.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        out.push(raw[i])
+    }
+    let more = n == 64u32
+    let chunks = 0u32
+    while more && chunks < 8u32 {
+        // Ingest callbacks that own payloads before another poll can retire them.
+        for i in 0..64u64 {
+            let ev = raw[i]
+            let has_text = ev.text_off != 0u32 && ev.text_len != 0u32 && ev.kind != EV_ROW_REORDERED
+            if has_text || ev.kind == EV_UNDO || ev.kind == EV_HOSTED_ACCESSORY_TAP { return out }
+        }
+        // Pumping AppKit again could run a live tick that delivers the next
+        // Confirm before this batch of edits has even reached the app.
+        let m: u32 = BkHost.app_drain_events(mut raw)
+        for i in 0..m.to_u64() { out.push(raw[i]) }
+        more = m == 64u32
+        chunks = chunks + 1u32
+    }
+    out
+}
+
+pub fn window_poll(mut win: Window, wait_ms: u32) -> Vec<Event> needs { BkHost } {
+    let raw: Vec<Event> = Vec.with_capacity(64u64)
+    for _ in 0..64u64 { raw.push(Event.zero()) }
+    let n: u32 = BkHost.poll_events(win.handle, mut raw, wait_ms)
+    let out: Vec<Event> = Vec.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        let ev = raw[i]
+        if ev.kind == EV_RESIZE {
+            if ev.x > 0.5 && ev.y > 0.5 {
+                win.width_pt = ev.x
+                win.height_pt = ev.y
+            }
+            if ev.dx > 0.5 { win.scale = ev.dx }
+        } else if ev.kind == EV_DPI_CHANGED {
+            if ev.x > 0.5 && ev.y > 0.5 {
+                win.width_pt = ev.x
+                win.height_pt = ev.y
+            }
+            if ev.dx > 0.5 { win.scale = ev.dx }
+        } else if ev.kind == EV_APPEARANCE_CHANGED || ev.kind == EV_FOCUS_CHANGED {
+            win.prefs = host_get_prefs(win.handle)
+        }
+        out.push(ev)
+    }
+    out
+}
+
+pub fn window_destroy(win: Window) needs { BkHost } {
+    BkHost.window_destroy(win.handle)
+}
+
+// ----------------------------------------------------------------------------
+// Native macOS Application Menu Bar & Context Menu Builders
+// ----------------------------------------------------------------------------
+
+pub fn menu_bar_begin() needs { BkHost } { BkHost.menu_bar_begin() }
+
+pub fn menu_bar_add_menu(title: str) -> u32 needs { BkHost } {
+    let b = std.bytes.of_str(title)
+    BkHost.menu_bar_add_menu(b.view_of())
+}
+
+pub fn menu_bar_add_item(menu_idx: u32, item_id: u32, title: str, key: str, mods: u32) needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    let kb = std.bytes.of_str(key)
+    BkHost.menu_bar_add_item(menu_idx, item_id, tb.view_of(), kb.view_of(), mods)
+}
+
+pub fn menu_bar_add_separator(menu_idx: u32) needs { BkHost } {
+    BkHost.menu_bar_add_separator(menu_idx)
+}
+
+/// Adds a standard macOS Edit menu (Undo/Redo/Cut/Copy/Paste/Select All) targeting firstResponder
+/// and returns its menu index so callers can append app-specific items (such as Find...).
+pub fn menu_bar_add_standard_app_menu(app_name: str, has_settings: bool, settings_id: u32, quit_id: u32) -> u32 needs { BkHost } {
+    let nb = std.bytes.of_str(app_name)
+    BkHost.menu_bar_add_standard_app_menu(nb.view_of(), if has_settings { 1u32 } else { 0u32 }, settings_id, quit_id)
+}
+
+pub fn menu_bar_add_standard_edit_menu() -> u32 needs { BkHost } {
+    BkHost.menu_bar_add_standard_edit_menu()
+}
+
+/// Adds a standard macOS Window menu (Minimize, Zoom, Bring All to Front) and registers it with
+/// `NSApp.windowsMenu` so macOS automatically populates open windows and tiling items.
+pub fn menu_bar_add_standard_window_menu() -> u32 needs { BkHost } {
+    BkHost.menu_bar_add_standard_window_menu()
+}
+
+/// Adds a standard macOS Help menu (`"<app_name> Help"`) and registers it with `NSApp.helpMenu`
+/// so macOS automatically provides the native menu-bar Help search field.
+pub fn menu_bar_add_standard_help_menu(app_name: str) -> u32 needs { BkHost } {
+    let nb = std.bytes.of_str(app_name)
+    BkHost.menu_bar_add_standard_help_menu(nb.view_of())
+}
+
+pub fn menu_bar_add_submenu(parent_menu_idx: u32, title: str) -> u32 needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    BkHost.menu_bar_add_submenu(parent_menu_idx, tb.view_of())
+}
+
+pub fn menu_bar_add_item_ex(
+    menu_idx: u32,
+    item_id: u32,
+    title: str,
+    key: str,
+    mods: u32,
+    symbol: str,
+    flags: u32
+) needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    let kb = std.bytes.of_str(key)
+    let sb = std.bytes.of_str(symbol)
+    BkHost.menu_bar_add_item_ex(menu_idx, item_id, tb.view_of(), kb.view_of(), mods, sb.view_of(), flags)
+}
+
+pub fn menu_bar_install(handle: u64) needs { BkHost } {
+    BkHost.menu_bar_finish(handle)
+}
+
+pub struct ContextMenuBuilder {
+    pub items: Vec<ContextMenuItem>
+    pub strings: str
+}
+
+pub fn ContextMenuBuilder.new() -> ContextMenuBuilder {
+    ContextMenuBuilder { items: Vec.new(), strings: "" }
+}
+
+pub const CTX_MENU_FLAG_SEPARATOR: u32     = 1u32
+pub const CTX_MENU_FLAG_DISABLED: u32      = 2u32
+pub const CTX_MENU_FLAG_CHECKED: u32       = 4u32
+pub const CTX_MENU_FLAG_DESTRUCTIVE: u32   = 8u32
+pub const CTX_MENU_FLAG_HAS_SYMBOL: u32    = 16u32
+pub const CTX_MENU_FLAG_SUBMENU_BEGIN: u32 = 32u32
+pub const CTX_MENU_FLAG_SUBMENU_END: u32   = 64u32
+
+pub fn ctx_menu_item(mut m: ContextMenuBuilder, id: u32, title: str) {
+    let off = m.strings.len().to_u32()
+    let len = title.len().to_u32()
+    m.strings.push(title)
+    m.items.push(ContextMenuItem { item_id: id, flags: 0u32, title_off: off, title_len: len })
+}
+
+pub fn ctx_menu_checked(mut m: ContextMenuBuilder, id: u32, title: str, checked: bool) {
+    let off = m.strings.len().to_u32()
+    let len = title.len().to_u32()
+    m.strings.push(title)
+    m.items.push(ContextMenuItem { item_id: id, flags: if checked { CTX_MENU_FLAG_CHECKED } else { 0u32 }, title_off: off, title_len: len })
+}
+
+/// Adds a rich menu item with optional SF Symbol, checkmark state, destructive (red) role, and disabled state.
+/// Renders as a native `UIMenu` action on iOS 17.4+ and a native `NSMenuItem` on macOS.
+pub fn ctx_menu_item_ex(
+    mut m: ContextMenuBuilder,
+    id: u32,
+    title: str,
+    symbol: str,
+    checked: bool,
+    destructive: bool,
+    disabled: bool
+) {
+    let flags: u32 = 0u32
+    if disabled { flags = flags | CTX_MENU_FLAG_DISABLED }
+    if checked { flags = flags | CTX_MENU_FLAG_CHECKED }
+    if destructive { flags = flags | CTX_MENU_FLAG_DESTRUCTIVE }
+    let packed = if symbol.len() > 0u64 {
+        flags = flags | CTX_MENU_FLAG_HAS_SYMBOL
+        "${title}\t${symbol}"
+    } else {
+        title.clone()
+    }
+    let off = m.strings.len().to_u32()
+    let len = packed.len().to_u32()
+    m.strings.push(packed)
+    m.items.push(ContextMenuItem { item_id: id, flags, title_off: off, title_len: len })
+}
+
+pub fn ctx_menu_checked_symbol(mut m: ContextMenuBuilder, id: u32, title: str, symbol: str, checked: bool) {
+    ctx_menu_item_ex(mut m, id, title, symbol, checked, false, false)
+}
+
+pub fn ctx_menu_destructive(mut m: ContextMenuBuilder, id: u32, title: str, symbol: str) {
+    ctx_menu_item_ex(mut m, id, title, symbol, false, true, false)
+}
+
+pub fn ctx_menu_separator(mut m: ContextMenuBuilder) {
+    m.items.push(ContextMenuItem { item_id: 0u32, flags: CTX_MENU_FLAG_SEPARATOR, title_off: 0u32, title_len: 0u32 })
+}
+
+/// Begins a nested submenu (`UIMenu` on iOS, `NSMenu` submenu on macOS) with optional SF Symbol.
+/// Pair with `ctx_menu_submenu_end(mut m)`.
+pub fn ctx_menu_submenu_begin(mut m: ContextMenuBuilder, title: str, symbol: str) {
+    let flags: u32 = CTX_MENU_FLAG_SUBMENU_BEGIN
+    let packed = if symbol.len() > 0u64 {
+        flags = flags | CTX_MENU_FLAG_HAS_SYMBOL
+        "${title}\t${symbol}"
+    } else {
+        title.clone()
+    }
+    let off = m.strings.len().to_u32()
+    let len = packed.len().to_u32()
+    m.strings.push(packed)
+    m.items.push(ContextMenuItem { item_id: 0u32, flags, title_off: off, title_len: len })
+}
+
+/// Closes the current nested submenu opened by `ctx_menu_submenu_begin`.
+pub fn ctx_menu_submenu_end(mut m: ContextMenuBuilder) {
+    m.items.push(ContextMenuItem { item_id: 0u32, flags: CTX_MENU_FLAG_SUBMENU_END, title_off: 0u32, title_len: 0u32 })
+}
+
+pub fn ctx_menu_show(m: ContextMenuBuilder, handle: u64, pt: Point) needs { BkHost } {
+    let sb = std.bytes.of_str(m.strings)
+    BkHost.context_menu_show(handle, pt.x, pt.y, m.items.view_of(), sb.view_of())
+}
+
+/// Shows the menu of the button at `anchor`: under it, or over it when it is in the window's lower half.
+pub fn ctx_menu_show_from(m: ContextMenuBuilder, handle: u64, anchor: Rect) needs { BkHost } {
+    let sb = std.bytes.of_str(m.strings)
+    BkHost.context_menu_show_from(handle, anchor.x, anchor.y, anchor.w, anchor.h, m.items.view_of(), sb.view_of())
+}
+
+/// Shows a native multi-action confirmation dialog (`UIAlertControllerStyleActionSheet` on iOS,
+/// anchored at `anchor` on iPad / open iPhone Duo; non-blocking `NSAlert` sheet on macOS).
+/// Returns `ALERT_PENDING_ASYNC` (2) and delivers `EV_ALERT_RESULT` with `ev.a = chosen item_id`
+/// (`0` when cancelled) and `ev.b = request_id`.
+pub fn host_action_sheet_show(
+    handle: u64,
+    request_id: u32,
+    anchor: Point,
+    title: str,
+    msg: str,
+    cancel_label: str,
+    actions: ContextMenuBuilder
+) -> u32 needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    let mb = std.bytes.of_str(msg)
+    let cb = std.bytes.of_str(cancel_label)
+    let sb = std.bytes.of_str(actions.strings)
+    BkHost.action_sheet_show(handle, request_id, anchor.x, anchor.y, tb.view_of(), mb.view_of(), cb.view_of(), actions.items.view_of(), sb.view_of())
+}
+
+// ----------------------------------------------------------------------------
+// Native macOS Open/Save Panels & Status Item
+// ----------------------------------------------------------------------------
+
+pub fn open_file_dialog(handle: u64, title: str, allow_dirs: bool) -> Option<str> needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    let buf: Vec<u8> = Vec.with_capacity(1024u64)
+    for _ in 0..1024u64 { buf.push(0u8) }
+    let n = BkHost.open_panel(handle, tb.view_of(), if allow_dirs { 1u32 } else { 0u32 }, mut buf)
+    if n > 0u32 { .Some(bytes_to_str_lossy(buf.view_of(), n.to_u64())) } else { .None }
+}
+
+/// Multi-file open dialog (macOS NSOpenPanel allowsMultipleSelection / iOS UIDocumentPicker).
+/// Returns a newline-delimited list of selected paths, or `.None` if cancelled.
+pub fn open_file_dialog_multi(handle: u64, title: str, allow_dirs: bool) -> Option<str> needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    let buf: Vec<u8> = Vec.with_capacity(8192u64)
+    for _ in 0..8192u64 { buf.push(0u8) }
+    let n = BkHost.open_panel_multi(handle, tb.view_of(), if allow_dirs { 1u32 } else { 0u32 }, mut buf)
+    if n > 0u32 { .Some(bytes_to_str_lossy(buf.view_of(), n.to_u64())) } else { .None }
+}
+
+pub fn save_file_dialog(handle: u64, title: str, default_name: str) -> Option<str> needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    let db = std.bytes.of_str(default_name)
+    let buf: Vec<u8> = Vec.with_capacity(1024u64)
+    for _ in 0..1024u64 { buf.push(0u8) }
+    let n = BkHost.save_panel(handle, tb.view_of(), db.view_of(), mut buf)
+    if n > 0u32 { .Some(bytes_to_str_lossy(buf.view_of(), n.to_u64())) } else { .None }
+}
+
+/// Non-blocking native Open panel presented as a window sheet on macOS (or UIDocumentPicker on iOS).
+/// Never freezes the event loop or window resizing; delivers `EV_PANEL_RESULT` with
+/// `ev.a = 1` (confirmed) / `0` (cancelled), `ev.b = request_id`, and chosen path(s) via `host_event_text`.
+pub fn open_file_panel_async(handle: u64, request_id: u32, title: str, allow_dirs: bool, allow_multi: bool) -> bool needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    BkHost.open_panel_async(
+        handle,
+        request_id,
+        tb.view_of(),
+        if allow_dirs { 1u32 } else { 0u32 },
+        if allow_multi { 1u32 } else { 0u32 }
+    ) != 0u32
+}
+
+/// Non-blocking native Open panel filtered by comma-separated file extensions (e.g. `"opml,xml"`).
+pub fn open_file_panel_types_async(
+    handle: u64,
+    request_id: u32,
+    title: str,
+    exts_csv: str,
+    allow_dirs: bool,
+    allow_multi: bool
+) -> bool needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    let eb = std.bytes.of_str(exts_csv)
+    BkHost.open_panel_types_async(
+        handle,
+        request_id,
+        tb.view_of(),
+        eb.view_of(),
+        if allow_dirs { 1u32 } else { 0u32 },
+        if allow_multi { 1u32 } else { 0u32 }
+    ) != 0u32
+}
+
+/// Schedules a native 0 Hz idle one-shot GCD timer that delivers `EV_TIMER_FIRED` (`ev.a = timer_id`).
+pub fn host_timer_schedule(handle: u64, timer_id: u32, delay_ms: u32) needs { BkHost } {
+    BkHost.timer_schedule(handle, timer_id, delay_ms)
+}
+
+/// Cancels a pending timer scheduled with `host_timer_schedule`.
+pub fn host_timer_cancel(handle: u64, timer_id: u32) needs { BkHost } {
+    BkHost.timer_cancel(handle, timer_id)
+}
+
+/// Thread-safe background wake: safe to call from ANY OS / audio / worker thread without holding
+/// a `Window` or `RenderContext`. Wakes the key window, or else the first, from 0 Hz idle and delivers `payload`
+/// to `app.wake_message(key)` / `app.wake_messages(key)` on the next frame.
+pub fn post_wake(key: str, payload: str) needs { BkHost } {
+    let pb = std.bytes.of_str(payload)
+    BkHost.post_user_message(0u64, fnv1a_u32(key), 0u32, pb.view_of())
+}
+
+/// Thread-safe background wake targeting a specific window handle.
+pub fn post_wake_window(handle: u64, key: str, payload: str) needs { BkHost } {
+    let pb = std.bytes.of_str(payload)
+    BkHost.post_user_message(handle, fnv1a_u32(key), 0u32, pb.view_of())
+}
+
+/// Thread-safe background wake with a numeric tag, u32 arg, and UTF-8 payload (`app.wake_tag(tag)`).
+pub fn post_wake_tag(tag: u32, arg: u32, payload: str) needs { BkHost } {
+    let pb = std.bytes.of_str(payload)
+    BkHost.post_user_message(0u64, tag, arg, pb.view_of())
+}
+
+/// `post_wake_tag` for a specific window handle.
+pub fn post_wake_tag_window(handle: u64, tag: u32, arg: u32, payload: str) needs { BkHost } {
+    let pb = std.bytes.of_str(payload)
+    BkHost.post_user_message(handle, tag, arg, pb.view_of())
+}
+
+/// Non-blocking native Save panel presented as a window sheet on macOS.
+/// Never freezes the event loop or window resizing; delivers `EV_PANEL_RESULT` with
+/// `ev.a = 1` (confirmed) / `0` (cancelled), `ev.b = request_id`, and chosen path via `host_event_text`.
+pub fn save_file_panel_async(handle: u64, request_id: u32, title: str, default_name: str) -> bool needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    let db = std.bytes.of_str(default_name)
+    BkHost.save_panel_async(handle, request_id, tb.view_of(), db.view_of()) != 0u32
+}
+
+/// Registers an app handle for opt-in macOS live redraws during `NSEventTrackingRunLoopMode`
+/// (live window border dragging and open NSMenu tracking), invoking `@export("bk_macos_live_tick")`.
+pub fn window_set_live_tick_handle(win: Window, app_handle: u64) needs { BkHost } {
+    BkHost.window_set_live_tick_handle(win.handle, app_handle)
+}
+
+pub fn status_item_set(handle: u64, title: str, menu_item_id: u32) needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    BkHost.status_item_set(handle, tb.view_of(), menu_item_id)
+}
+
+// ----------------------------------------------------------------------------
+// Native Apple NSUndoManager (macOS Edit Menu + Cmd+Z, iOS Shake + 3-Finger Swipe)
+// ----------------------------------------------------------------------------
+
+/// Registers an undoable action with Apple's native `NSUndoManager` (`action_name` e.g. `"Water Plant"`).
+/// macOS Edit menu updates to `"Undo Water Plant"` / `"Redo Water Plant"`, and iOS Shake-to-Undo,
+/// 3-finger swipe, and iPadOS `Cmd+Z`/`Cmd+Shift+Z` deliver `EV_UNDO` (`ev.a = action_id`, `ev.b = 0` undo / `1` redo).
+pub fn undo_register(handle: u64, action_id: u32, action_name: str) needs { BkHost } {
+    let nb = std.bytes.of_str(action_name)
+    BkHost.undo_register(handle, action_id, nb.view_of())
+}
+
+/// Programmatically triggers the top undo step on Apple's `NSUndoManager`.
+pub fn undo_perform(handle: u64) needs { BkHost } {
+    BkHost.undo_perform(handle)
+}
+
+/// Programmatically triggers the top redo step on Apple's `NSUndoManager`.
+pub fn redo_perform(handle: u64) needs { BkHost } {
+    BkHost.redo_perform(handle)
+}
+
+/// Clears all actions from the window's `NSUndoManager`.
+pub fn undo_clear(handle: u64) needs { BkHost } {
+    BkHost.undo_clear(handle)
+}
+
+pub fn undo_can_undo(handle: u64) -> bool needs { BkHost } {
+    BkHost.undo_can_undo(handle) != 0u32
+}
+
+pub fn undo_can_redo(handle: u64) -> bool needs { BkHost } {
+    BkHost.undo_can_redo(handle) != 0u32
+}
+
+priv fn undo_read_str(handle: u64, is_redo: u32, menu_title: u32) -> str needs { BkHost } {
+    let buf: Vec<u8> = Vec.with_capacity(256u64)
+    for _ in 0..256u64 { buf.push(0u8) }
+    let n = BkHost.undo_action_name(handle, is_redo, menu_title, mut buf).to_u64()
+    if n == 0u64 { return "" }
+    let eff = if n < buf.len() { n } else { buf.len() }
+    bytes_to_str_lossy(buf.view_of(), eff)
+}
+
+/// Returns the current undo action name (e.g. `"Water Plant"`).
+pub fn undo_action_name(handle: u64) -> str needs { BkHost } { undo_read_str(handle, 0u32, 0u32) }
+
+/// Returns the current redo action name (e.g. `"Water Plant"`).
+pub fn redo_action_name(handle: u64) -> str needs { BkHost } { undo_read_str(handle, 1u32, 0u32) }
+
+/// Returns Apple's localized Edit menu title (e.g. `"Undo Water Plant"`).
+pub fn undo_menu_title(handle: u64) -> str needs { BkHost } { undo_read_str(handle, 0u32, 1u32) }
+
+/// Returns Apple's localized Edit menu title (e.g. `"Redo Water Plant"`).
+pub fn redo_menu_title(handle: u64) -> str needs { BkHost } { undo_read_str(handle, 1u32, 1u32) }
+
+/// Sets `NSUndoManager.levelsOfUndo` (`0` = unlimited).
+pub fn undo_set_levels_limit(handle: u64, limit: u32) needs { BkHost } {
+    BkHost.undo_set_levels_limit(handle, limit)
+}

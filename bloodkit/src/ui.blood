@@ -1,0 +1,836 @@
+/// Declarative, State-Driven Cross-Platform Apple UI Layer (`draw` + `on`).
+///
+/// Write one pure-Blood `draw(mut data, mut win, mut app)` and `on(mut data, mut win, move msg, mut fx)`
+/// and optionally a worker. AppKit and UIKit provide the controls, navigation and scrolling.
+/// BloodKit renders the plan’s content with Metal, measures rows for Dynamic Type, and pauses when idle.
+/// Mac windows share Data and each has its own Win. A direct `mut` field binding takes effect in the same frame.
+namespace bloodkit
+
+// ----------------------------------------------------------------------------
+// 1. Core Value Types: SelectionSet, NavPath, NetResult, Tints & Policies
+// ----------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct SelectionSet {
+    pub items: Vec<str>
+    pub anchor: str
+}
+
+pub fn SelectionSet.new() -> SelectionSet {
+    SelectionSet { items: Vec.new(), anchor: "" }
+}
+
+pub fn SelectionSet.single(id: str) -> SelectionSet {
+    let s = SelectionSet.new()
+    if id.len() > 0u64 {
+        s.items.push(id.clone())
+        s.anchor = id.clone()
+    }
+    s
+}
+
+pub fn SelectionSet.contains(s: SelectionSet, id: str) -> bool {
+    for i in 0..s.items.len() {
+        if s.items[i] == id { return true }
+    }
+    false
+}
+
+pub fn SelectionSet.count(s: SelectionSet) -> u64 {
+    s.items.len()
+}
+
+pub fn SelectionSet.is_empty(s: SelectionSet) -> bool {
+    s.items.len() == 0u64
+}
+
+pub fn SelectionSet.first(s: SelectionSet) -> Option<str> {
+    if s.items.len() > 0u64 { .Some(s.items[0].clone()) } else { .None }
+}
+
+pub fn SelectionSet.ids(s: SelectionSet) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(s.items.len())
+    for i in 0..s.items.len() { out.push(s.items[i].clone()) }
+    out
+}
+
+pub fn SelectionSet.clear(mut s: SelectionSet) {
+    s.items = Vec.new()
+    s.anchor = ""
+}
+
+pub fn SelectionSet.set_single(mut s: SelectionSet, id: str) {
+    s.items = Vec.new()
+    if id.len() > 0u64 {
+        s.items.push(id.clone())
+        s.anchor = id.clone()
+    } else {
+        s.anchor = ""
+    }
+}
+
+pub fn SelectionSet.toggle(mut s: SelectionSet, id: str) {
+    if id.len() == 0u64 { return }
+    for i in 0..s.items.len() {
+        if s.items[i] == id {
+            try { let _ = s.items.remove(i)? } catch { std.NotFound { .. } => () }
+            // The next range starts at a row that is still selected
+            if s.anchor == id && s.items.len() > 0u64 { s.anchor = s.items[s.items.len() - 1u64].clone() }
+            return
+        }
+    }
+    s.items.push(id.clone())
+    s.anchor = id.clone()
+}
+
+/// Adds a row and leaves the others and the anchor as they are.
+pub fn SelectionSet.add(mut s: SelectionSet, id: str) {
+    if id.len() > 0u64 && !s.contains(id) { s.items.push(id.clone()) }
+}
+
+/// Takes a row out and leaves the others and the anchor as they are.
+pub fn SelectionSet.remove(mut s: SelectionSet, id: str) {
+    for i in 0..s.items.len() {
+        if s.items[i] == id {
+            try { let _ = s.items.remove(i)? } catch { std.NotFound { .. } => () }
+            return
+        }
+    }
+}
+
+pub fn SelectionSet.select_all(mut s: SelectionSet, ordered_ids: [str]) {
+    s.items = Vec.with_capacity(ordered_ids.len())
+    for i in 0..ordered_ids.len() {
+        s.items.push(ordered_ids[i].clone())
+    }
+    if ordered_ids.len() > 0u64 && s.anchor.len() == 0u64 {
+        s.anchor = ordered_ids[0].clone()
+    }
+}
+
+pub fn SelectionSet.len(s: SelectionSet) -> u64 {
+    s.items.len()
+}
+
+pub fn SelectionSet.select_range(mut s: SelectionSet, ordered_ids: [str], target_id: str) {
+    let a_idx: i64 = -1i64
+    let t_idx: i64 = -1i64
+    for i in 0..ordered_ids.len() {
+        if ordered_ids[i] == s.anchor { a_idx = i.to_i64() }
+        if ordered_ids[i] == target_id { t_idx = i.to_i64() }
+    }
+    if t_idx < 0i64 { return }
+    if a_idx < 0i64 {
+        s.set_single(target_id)
+        return
+    }
+    let lo = if a_idx < t_idx { a_idx.to_u64() } else { t_idx.to_u64() }
+    let hi = if a_idx > t_idx { a_idx.to_u64() } else { t_idx.to_u64() }
+    s.items = Vec.with_capacity(hi - lo + 1u64)
+    for i in lo..=hi {
+        s.items.push(ordered_ids[i].clone())
+    }
+}
+
+@derive(std.Json)
+pub struct NavEntry {
+    pub id: str
+    pub title: str
+}
+
+@derive(std.Json)
+pub struct NavPath {
+    pub entries: Vec<NavEntry>
+}
+
+pub fn NavPath.new() -> NavPath {
+    NavPath { entries: Vec.new() }
+}
+
+pub fn NavPath.depth(p: NavPath) -> u64 {
+    p.entries.len()
+}
+
+pub fn NavPath.is_empty(p: NavPath) -> bool {
+    p.entries.len() == 0u64
+}
+
+pub fn NavPath.push(mut p: NavPath, id: str, title: str) {
+    p.entries.push(NavEntry { id: id.clone(), title: title.clone() })
+}
+
+pub fn NavPath.pop(mut p: NavPath) -> Option<NavEntry> {
+    if p.entries.len() == 0u64 { return .None }
+    let last = p.entries.len() - 1u64
+    let res: Option<NavEntry> = .None
+    try { res = .Some(p.entries.remove(last)?) } catch { std.NotFound { .. } => () }
+    res
+}
+
+pub fn NavPath.pop_to_depth(mut p: NavPath, depth: u64) {
+    while p.entries.len() > depth {
+        let last = p.entries.len() - 1u64
+        try { let _ = p.entries.remove(last)? } catch { std.NotFound { .. } => () }
+    }
+}
+
+pub fn NavPath.pop_to_root(mut p: NavPath) {
+    p.entries = Vec.new()
+}
+
+pub fn NavPath.top_id(p: NavPath) -> str {
+    if p.entries.len() == 0u64 { "" } else { p.entries[p.entries.len() - 1u64].id.clone() }
+}
+
+pub fn NavPath.top_title(p: NavPath) -> str {
+    if p.entries.len() == 0u64 { "" } else { p.entries[p.entries.len() - 1u64].title.clone() }
+}
+
+pub fn NavPath.at_id(p: NavPath, level: u64) -> str {
+    if level < p.entries.len() { p.entries[level].id.clone() } else { "" }
+}
+
+pub fn NavPath.at_title(p: NavPath, level: u64) -> str {
+    if level < p.entries.len() { p.entries[level].title.clone() } else { "" }
+}
+
+pub fn NavPath.contains(p: NavPath, id: str) -> bool {
+    for i in 0..p.entries.len() {
+        if p.entries[i].id == id { return true }
+    }
+    false
+}
+
+pub struct NetResult {
+    pub key: str
+    pub ok: bool
+    pub status: u32
+    pub body: str
+    pub error: str
+    pub from_cache: bool
+}
+
+@derive(Copy, Eq)
+pub enum UiTint {
+    Default,
+    Accent,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Indigo,
+    Purple,
+    Pink,
+    Gray,
+    Custom(Color),
+}
+
+@derive(Copy, Eq)
+pub enum UiButtonRole {
+    Plain,
+    Primary,
+    Destructive,
+}
+
+@derive(Copy, Eq)
+pub enum UiDirtyPolicy {
+    AllowDismiss,
+    AskDiscard,
+    PreventDismiss,
+}
+
+pub fn ui_resolve_tint(t: UiTint, sys: SystemColors, accent: Color) -> Color {
+    match t {
+        .Default => sys.blue,
+        .Accent => accent,
+        .Red => sys.red,
+        .Orange => sys.orange,
+        .Yellow => sys.yellow,
+        .Green => sys.green,
+        .Teal => sys.teal,
+        .Blue => sys.blue,
+        .Indigo => sys.indigo,
+        .Purple => sys.purple,
+        .Pink => sys.pink,
+        .Gray => sys.gray,
+        .Custom(c) => c,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1b. Time, Dates & Numbers (Works in `draw`, `on` & Tests)
+// ----------------------------------------------------------------------------
+
+/// Floor-divides `a` by positive `b` (exact for negative pre-1970 timestamps).
+priv fn ui_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+/// Howard Hinnant's exact civil-from-days algorithm: converts days since 1970-01-01 to `(year, month 1..12, day 1..31)`.
+priv fn ui_civil_from_day(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468i64
+    let era = ui_floor_div(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = if m <= 2i64 { y0 + 1i64 } else { y0 }
+    (y, m, d)
+}
+
+/// Returns day-of-week (`0` = Sun .. `6` = Sat) for days since 1970-01-01.
+priv fn ui_weekday_from_day(z: i64) -> i64 {
+    let w = (z + 4i64) % 7i64
+    if w < 0i64 { w + 7i64 } else { w }
+}
+
+/// The time and region an `App` or `Effects` sees, as plain data: dates and numbers come out as the user's settings want
+/// them, `draw` and `on` stay pure, and a test can stop the clock. Dates count years as the Gregorian calendar does (or the
+/// Buddhist one, which only shifts them).
+pub struct UiCurrencyEntry {
+    pub code: str
+    pub raw: str
+}
+
+pub struct UiCurrencyCache {
+    pub locale_id: str
+    pub entries: Vec<UiCurrencyEntry>
+    pub missing: Vec<str>
+}
+
+pub struct UiClock {
+    pub now_s: f64
+    /// (from epoch, offset from UTC) for each change of the time zone from 1900 to 2100, oldest first
+    pub zone: Vec<i64>
+    /// `bk_clock_text`: fields split by `|`, found with the `CLK_*` constants
+    pub text: str
+    pub ends: Vec<u32>
+    /// `std.hot` handle to `UiCurrencyCache` for live Foundation currency lookup (`0` for offline test clocks).
+    pub curr_box: u64
+}
+
+const CLK_MONTH_SHORT: u64 = 14u64 // before it, 14 date patterns: (date style * 3 + time style) - 1
+const CLK_MONTH: u64 = 26u64
+const CLK_WEEKDAY: u64 = 38u64
+const CLK_PERIOD: u64 = 45u64      // "AM" or the like for each hour
+const CLK_DECIMAL: u64 = 69u64
+const CLK_GROUP: u64 = 70u64
+const CLK_MINUS: u64 = 71u64
+const CLK_DIGITS: u64 = 72u64
+const CLK_GROUP_SIZE: u64 = 73u64  // then the size of the groups further left, and how many digits it takes to group at all
+const CLK_YEAR_OFFSET: u64 = 76u64
+const CLK_ERA: u64 = 77u64
+const CLK_RELATIVE: u64 = 78u64    // -29 to 29 days
+
+const CLK_TEST_TEXT: str = "h:mm a|h:mm:ss a|M/d/yy|M/d/yy, h:mm a|M/d/yy, h:mm:ss a|MMM d, y|MMM d, y 'at' h:mm a|MMM d, y 'at' h:mm:ss a|MMMM d, y|MMMM d, y 'at' h:mm a|MMMM d, y 'at' h:mm:ss a|EEEE, MMMM d, y|EEEE, MMMM d, y 'at' h:mm a|EEEE, MMMM d, y 'at' h:mm:ss a|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|January|February|March|April|May|June|July|August|September|October|November|December|Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|AM|AM|AM|AM|AM|AM|AM|AM|AM|AM|AM|AM|PM|PM|PM|PM|PM|PM|PM|PM|PM|PM|PM|PM|.|,|-|0123456789|3|0|1|0|AD"
+
+pub fn UiClock.of(now_s: f64, move zone: Vec<i64>, move text: str) -> UiClock {
+    let ends: Vec<u32> = Vec.with_capacity(140u64)
+    for i in 0..text.len() { if text.byte(i) == 124u8 { ends.push(i.to_u32()) } }
+    ends.push(text.len().to_u32())
+    UiClock { now_s, zone: move zone, text: move text, ends: move ends, curr_box: 0u64 }
+}
+
+/// A clock that stands still, in US English, for tests.
+pub fn UiClock.fixed(now_s: f64, tz_offset_s: i64) -> UiClock {
+    let zone: Vec<i64> = Vec.with_capacity(2u64)
+    zone.push(0i64); zone.push(tz_offset_s)
+    UiClock.of(now_s, move zone, move CLK_TEST_TEXT.clone())
+}
+
+/// A clock backed by Foundation currency rules for an explicit locale identifier (e.g. `"de_DE"`, `"fr_CH"`).
+/// Call `ui_clock_drop` when done in tests to release its cache box.
+pub fn UiClock.for_locale(now_s: f64, tz_offset_s: i64, locale_id: str) -> UiClock {
+    let c = UiClock.fixed(now_s, tz_offset_s)
+    c.curr_box = std.hot.box_new<UiCurrencyCache>(UiCurrencyCache {
+        locale_id: locale_id.clone(),
+        entries: Vec.new(),
+        missing: Vec.new(),
+    })
+    c
+}
+
+pub fn UiClock.running() -> UiClock needs { BkHost } {
+    let zone: Vec<i64> = Vec.with_capacity(1024u64) // 368 changes at most (Morocco)
+    for _ in 0..1024u64 { zone.push(0i64) }
+    zone.truncate(BkHost.clock_zone(mut zone).to_u64())
+    let buf: Vec<u8> = Vec.with_capacity(8192u64)
+    for _ in 0..8192u64 { buf.push(0u8) }
+    let n = BkHost.clock_text(mut buf).to_u64()
+    let c = UiClock.of(host_wall_clock_seconds(), move zone, move bytes_to_str_lossy(buf.view_of(), n))
+    c.curr_box = std.hot.box_new<UiCurrencyCache>(UiCurrencyCache {
+        locale_id: "",
+        entries: Vec.new(),
+        missing: Vec.new(),
+    })
+    c
+}
+
+/// Releases the currency cache box owned by a live `UiClock`.
+pub fn ui_clock_drop(mut c: UiClock) {
+    if c.curr_box != 0u64 {
+        let _ = std.hot.try_box_drop<UiCurrencyCache>(c.curr_box)
+        c.curr_box = 0u64
+    }
+}
+
+/// Queries Foundation (`bk_clock_currency`) for any currency codes requested during `draw`/`on`
+/// that were not yet cached. Returns `true` if at least one new code was resolved.
+pub fn ui_clock_resolve_currencies(c: UiClock) -> bool needs { BkHost } {
+    if c.curr_box == 0u64 { return false }
+    let .Some(cache) = std.hot.try_box_take<UiCurrencyCache>(c.curr_box) else { return false }
+    if cache.missing.len() == 0u64 {
+        std.hot.box_put<UiCurrencyCache>(c.curr_box, move cache)
+        return false
+    }
+    let lbytes: Vec<u8> = Vec.with_capacity(cache.locale_id.len())
+    lbytes.push_str(cache.locale_id)
+    let buf: Vec<u8> = Vec.with_capacity(192u64)
+    for _ in 0..192u64 { buf.push(0u8) }
+    for mi in 0..cache.missing.len() {
+        let code = cache.missing[mi].clone()
+        let already = false
+        for ei in 0..cache.entries.len() {
+            if cache.entries[ei].code == code { already = true; break }
+        }
+        if already { continue }
+        let cbytes: Vec<u8> = Vec.with_capacity(code.len())
+        cbytes.push_str(code)
+        let n = BkHost.clock_currency(cbytes.view_of(), lbytes.view_of(), mut buf).to_u64()
+        let capped = if n < buf.len() { n } else { buf.len() }
+        cache.entries.push(UiCurrencyEntry {
+            code: move code,
+            raw: bytes_to_str_lossy(buf.view_of(), capped),
+        })
+    }
+    cache.missing = Vec.new()
+    std.hot.box_put<UiCurrencyCache>(c.curr_box, move cache)
+    true
+}
+
+priv fn UiClock.field(c: UiClock, i: u64) -> str {
+    if i >= c.ends.len() { return "" }
+    let from = if i == 0u64 { 0u64 } else { c.ends[i - 1u64].to_u64() + 1u64 }
+    c.text[from..c.ends[i].to_u64()].clone()
+}
+
+priv fn UiClock.field_num(c: UiClock, i: u64) -> i64 { try { std.num.parse_i64(c.field(i))? } catch { _ => 0i64 } }
+
+/// The offset from UTC in force at `epoch_s`: summer time counts on summer dates only.
+pub fn UiClock.offset_at(c: UiClock, epoch_s: f64) -> i64 {
+    if c.zone.len() < 2u64 { return 0i64 }
+    let i = c.zone.len() - 2u64
+    while i > 0u64 && c.zone[i] > epoch_s.to_i64() { i = i - 2u64 }
+    c.zone[i + 1u64]
+}
+
+pub fn UiClock.local_day(c: UiClock, epoch_s: f64) -> i64 { ui_floor_div(epoch_s.to_i64() + c.offset_at(epoch_s), 86400i64) }
+pub fn UiClock.days_between(c: UiClock, from_s: f64, to_s: f64) -> i64 { c.local_day(to_s) - c.local_day(from_s) }
+
+/// "Today", "Tomorrow", "In 3 days", "2 days ago"
+pub fn UiClock.relative_day(c: UiClock, epoch_s: f64) -> str {
+    let days = c.days_between(c.now_s, epoch_s)
+    if c.ends.len() <= CLK_RELATIVE {
+        return if days == 0i64 { "Today" } else if days == 1i64 { "Tomorrow" } else if days == -1i64 { "Yesterday" }
+            else if days > 0i64 { "In ${c.format_number(days.to_f64(), 0u32)} days" } else { "${c.format_number(-days.to_f64(), 0u32)} days ago" }
+    }
+    let n = if days < 0i64 { -days } else { days }
+    let near = if n < 30i64 { n } else if n % 100i64 > 10i64 && n % 100i64 < 20i64 { n % 100i64 } else { 20i64 + n % 10i64 }
+    let words = c.field((CLK_RELATIVE.to_i64() + 29i64 + (if days < 0i64 { -near } else { near })).to_u64())
+    if near == n { words } else { words.replace(c.digits("${near}"), c.format_number(n.to_f64(), 0u32)) }
+}
+
+priv fn ui_map_digits(own: str, s: str) -> str {
+    if own == "0123456789" || own.len() % 10u64 != 0u64 { return s.clone() }
+    let w = own.len() / 10u64
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 { let d = (b - 48u8).to_u64(); out.push(own[d * w..(d + 1u64) * w]) } else { out.push(s[i..i + 1u64]) }
+    }
+    out
+}
+
+/// Western digits as the ones the region writes
+priv fn UiClock.digits(c: UiClock, s: str) -> str {
+    ui_map_digits(c.field(CLK_DIGITS), s)
+}
+
+/// `DATE_FMT_NONE`, `SHORT`, `MEDIUM`, `LONG`, `FULL`, and for the date `RELATIVE` ("Today", else as `MEDIUM`).
+/// Times know `NONE`, `SHORT` and `MEDIUM` (with seconds).
+pub fn UiClock.format_date(c: UiClock, epoch_s: f64, date_style: u32, time_style: u32) -> str {
+    let d: u64 = if date_style == DATE_FMT_RELATIVE { 2u64 } else { date_style.to_u64() }
+    let t: u64 = if time_style > 2u32 { 2u64 } else { time_style.to_u64() }
+    if (d == 0u64 && t == 0u64) || d > 4u64 { return "" }
+    let p = c.field(d * 3u64 + t - 1u64)
+    let away = c.days_between(c.now_s, epoch_s)
+    if date_style == DATE_FMT_RELATIVE && away >= -1i64 && away <= 1i64 { p = p.replace(c.field(5u64), "'${c.relative_day(epoch_s)}'") }
+
+    let local_s = epoch_s.to_i64() + c.offset_at(epoch_s)
+    let day = ui_floor_div(local_s, 86400i64)
+    let ymd = ui_civil_from_day(day)
+    let sec = local_s - day * 86400i64
+    let out = ""
+    let quoted = false
+    let i: u64 = 0u64
+    while i < p.len() {
+        let b = p.byte(i)
+        let j = i + 1u64
+        if b == 39u8 {
+            if j < p.len() && p.byte(j) == 39u8 { out.push("'"); j = j + 1u64 } else { quoted = !quoted }
+        } else if quoted || !ui_is_letter(b) {
+            while j < p.len() && p.byte(j) != 39u8 && (quoted || !ui_is_letter(p.byte(j))) { j = j + 1u64 }
+            out.push(p[i..j])
+        } else {
+            while j < p.len() && p.byte(j) == b { j = j + 1u64 }
+            out.push(c.date_part(b, j - i, ymd.0, ymd.1, ymd.2, ui_weekday_from_day(day), sec))
+        }
+        i = j
+    }
+    out
+}
+
+priv fn ui_is_letter(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+/// One field of a date pattern, by its Unicode letter
+priv fn UiClock.date_part(c: UiClock, letter: u8, width: u64, y: i64, mon: i64, d: i64, weekday: i64, sec: i64) -> str {
+    let h = sec / 3600i64
+    let month = (mon - 1i64).to_u64()
+    if letter == 69u8 || letter == 99u8 { return c.field(CLK_WEEKDAY + weekday.to_u64()) }                 // E c
+    if letter == 97u8 || letter == 98u8 || letter == 66u8 { return c.field(CLK_PERIOD + h.to_u64()) }       // a b B
+    if letter == 71u8 { return c.field(CLK_ERA) }                                                           // G
+    if (letter == 77u8 || letter == 76u8) && width == 3u64 { return c.field(CLK_MONTH_SHORT + month) }      // M L
+    if (letter == 77u8 || letter == 76u8) && width > 3u64 { return c.field(CLK_MONTH + month) }
+    let n = if letter == 121u8 || letter == 117u8 {                                                         // y u
+        let year = y + c.field_num(CLK_YEAR_OFFSET)
+        if width == 2u64 { year % 100i64 } else { year }
+    } else if letter == 77u8 || letter == 76u8 { mon }
+    else if letter == 100u8 { d }                                                                           // d
+    else if letter == 72u8 { h }                                                                            // H
+    else if letter == 104u8 { if h % 12i64 == 0i64 { 12i64 } else { h % 12i64 } }                           // h
+    else if letter == 75u8 { h % 12i64 }                                                                    // K
+    else if letter == 107u8 { if h == 0i64 { 24i64 } else { h } }                                           // k
+    else if letter == 109u8 { (sec % 3600i64) / 60i64 }                                                     // m
+    else if letter == 115u8 { sec % 60i64 }                                                                 // s
+    else { return "" }
+    c.digits(if width == 2u64 && n < 10i64 { "0${n}" } else { "${n}" })
+}
+
+/// `val` times `10^d` as a whole number, `scaled` being that product. It rounds the digits a person sees: 1.015 to two places
+/// is 1.02, though the nearest number a computer holds is a little less. Halves go to the even digit.
+priv fn ui_round_scaled(val: f64, d: u64, scaled: f64) -> i64 {
+    let s = "${val}"
+    let dot = s.find(".") ?? s.len()
+    if !s.contains("e") && s.len() > dot + 1u64 + d {
+        let whole = try { std.num.parse_i64("${s[0u64..dot]}${s[dot + 1u64..dot + 1u64 + d]}")? } catch { _ => 0i64 }
+        let next = s.byte(dot + 1u64 + d)
+        let half = next == 53u8 && s.len() == dot + 2u64 + d
+        return if next > 53u8 || (next == 53u8 && !half) || (half && whole % 2i64 == 1i64) { whole + 1i64 } else { whole }
+    }
+    let whole = scaled.to_i64()
+    let rest = scaled - whole.to_f64()
+    if rest > 0.5 || (rest == 0.5 && whole % 2i64 == 1i64) { whole + 1i64 } else { whole }
+}
+
+/// `12345.678` with 2 decimals is "12,345.68" in the US and "12.345,68" in Germany.
+pub fn UiClock.format_number(c: UiClock, val: f64, decimals: u32) -> str {
+    let d = if decimals > 6u32 { 6u32 } else { decimals }
+    let pow10: f64 = 1.0
+    for _ in 0..d { pow10 = pow10 * 10.0 }
+    let scaled = val.abs() * pow10
+    if !(scaled < 9.0e18) { return "${val}" }
+    let whole = ui_round_scaled(val.abs(), d.to_u64(), scaled)
+    let ones = "${whole / pow10.to_i64()}"
+    let first = c.field_num(CLK_GROUP_SIZE).to_u64()
+    let more = c.field_num(CLK_GROUP_SIZE + 1u64).to_u64()
+    let n = ones.len()
+    let grouped = first > 0u64 && n >= first + c.field_num(CLK_GROUP_SIZE + 2u64).to_u64()
+    let out = if val < 0.0 { c.field(CLK_MINUS) } else { "" }
+    for i in 0..n {
+        let left = n - i
+        if grouped && i > 0u64 && left >= first && (left - first) % (if more > 0u64 { more } else { first }) == 0u64 { out.push(c.field(CLK_GROUP)) }
+        out.push(c.digits(ones[i..i + 1u64].clone()))
+    }
+    if d == 0u32 { return out }
+    let frac = "${whole % pow10.to_i64()}"
+    while frac.len() < d.to_u64() { frac = "0${frac}" }
+    "${out}${c.field(CLK_DECIMAL)}${c.digits(frac)}"
+}
+
+priv fn ui_ascii_upper(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+    }
+    bytes_to_str_lossy(out.view_of(), out.len())
+}
+
+/// Offline US English table used only by `App.for_test_at` / `UiClock.fixed` (matching Apple's `en_US` `NSNumberFormatter`).
+/// Live apps (`UiClock.running()`) always query Foundation via `bk_clock_currency` (cached per code, invalidated on locale change).
+priv fn ui_currency_spec_en_us(raw_code: str) -> (str, u32) {
+    let code = ui_ascii_upper(raw_code)
+    if code.len() == 0u64 || code == "USD" { return ("$", 2u32) }
+    if code == "EUR" { return ("€", 2u32) }
+    if code == "GBP" { return ("£", 2u32) }
+    if code == "JPY" { return ("¥", 0u32) }
+    if code == "KRW" { return ("₩", 0u32) }
+    if code == "CNY" { return ("CN¥", 2u32) }
+    if code == "CAD" { return ("CA$", 2u32) }
+    if code == "AUD" { return ("A$", 2u32) }
+    if code == "NZD" { return ("NZ$", 2u32) }
+    if code == "HKD" { return ("HK$", 2u32) }
+    if code == "INR" { return ("₹", 2u32) }
+    if code == "MXN" { return ("MX$", 2u32) }
+    if code == "BRL" { return ("R$", 2u32) }
+    if code == "TWD" { return ("NT$", 2u32) }
+    if code == "ILS" { return ("₪", 2u32) }
+    if code == "PHP" { return ("₱", 2u32) }
+    if code == "VND" { return ("₫", 0u32) }
+    let nbsp = bytes_to_str_lossy([0xC2u8, 0xA0u8], 2u64)
+    if code == "XAF" { return ("FCFA${nbsp}", 0u32) }
+    if code == "XPF" { return ("CFPF${nbsp}", 0u32) }
+    if code == "KWD" || code == "BHD" || code == "OMR" || code == "JOD" || code == "TND" || code == "LYD" {
+        return ("${code}${nbsp}", 3u32)
+    }
+    if code == "CLP" || code == "ISK" || code == "HUF" || code == "IDR" || code == "COP" || code == "PYG" || code == "RWF" || code == "UGX" || code == "VUV" {
+        return ("${code}${nbsp}", 0u32)
+    }
+    ("${code}${nbsp}", 2u32)
+}
+
+priv fn ui_us_field(s: str, ends: [u32], idx: u64) -> str {
+    if idx >= ends.len() { return "" }
+    let from = if idx == 0u64 { 0u64 } else { ends[idx - 1u64].to_u64() + 1u64 }
+    s[from..ends[idx].to_u64()].clone()
+}
+
+priv fn ui_format_currency_fields(
+    val: f64,
+    decimals: u32,
+    pos_pre: str,
+    pos_suf: str,
+    neg_pre: str,
+    neg_suf: str,
+    dec_sep: str,
+    grp_sep: str,
+    first: u64,
+    more: u64,
+    min_grp: u64,
+    digits: str
+) -> str {
+    let d = if decimals > 6u32 { 6u32 } else { decimals }
+    let pow10: f64 = 1.0
+    for _ in 0..d { pow10 = pow10 * 10.0 }
+    let scaled = val.abs() * pow10
+    if !(scaled < 9.0e18) { return "${pos_pre}${val}${pos_suf}" }
+    let whole = ui_round_scaled(val.abs(), d.to_u64(), scaled)
+    let ones = "${whole / pow10.to_i64()}"
+    let n = ones.len()
+    let grouped = first > 0u64 && n >= first + min_grp
+    let num = ""
+    for i in 0..n {
+        let left = n - i
+        if grouped && i > 0u64 && left >= first && (left - first) % (if more > 0u64 { more } else { first }) == 0u64 {
+            num.push(grp_sep)
+        }
+        num.push(ui_map_digits(digits, ones[i..i + 1u64].clone()))
+    }
+    if d > 0u32 {
+        let frac = "${whole % pow10.to_i64()}"
+        while frac.len() < d.to_u64() { frac = "0${frac}" }
+        num = "${num}${dec_sep}${ui_map_digits(digits, frac)}"
+    }
+    if val < 0.0 { "${neg_pre}${num}${neg_suf}" } else { "${pos_pre}${num}${pos_suf}" }
+}
+
+priv fn ui_format_currency_from_raw(val: f64, raw: str) -> str {
+    let ends: Vec<u32> = Vec.with_capacity(12u64)
+    for i in 0..raw.len() {
+        if raw.byte(i) == 31u8 { ends.push(i.to_u32()) }
+    }
+    ends.push(raw.len().to_u32())
+    if ends.len() < 11u64 { return "${val}" }
+    let ev = ends.view_of()
+    let pos_pre = ui_us_field(raw, ev, 0u64)
+    let pos_suf = ui_us_field(raw, ev, 1u64)
+    let neg_pre = ui_us_field(raw, ev, 2u64)
+    let neg_suf = ui_us_field(raw, ev, 3u64)
+    let decs_i = try { std.num.parse_i64(ui_us_field(raw, ev, 4u64))? } catch { _ => 2i64 }
+    let decs: u32 = if decs_i >= 0i64 && decs_i <= 6i64 { decs_i.to_u32() } else { 2u32 }
+    let dec_sep = ui_us_field(raw, ev, 5u64)
+    let grp_sep = ui_us_field(raw, ev, 6u64)
+    let grp1 = (try { std.num.parse_i64(ui_us_field(raw, ev, 7u64))? } catch { _ => 3i64 }).to_u64()
+    let grp2 = (try { std.num.parse_i64(ui_us_field(raw, ev, 8u64))? } catch { _ => 0i64 }).to_u64()
+    let min_g = (try { std.num.parse_i64(ui_us_field(raw, ev, 9u64))? } catch { _ => 1i64 }).to_u64()
+    let digits = ui_us_field(raw, ev, 10u64)
+    ui_format_currency_fields(val, decs, pos_pre, pos_suf, neg_pre, neg_suf, dec_sep, grp_sep, grp1, grp2, min_g, digits)
+}
+
+priv fn ui_clock_lookup_currency(curr_box: u64, ucode: str) -> Option<str> {
+    if curr_box == 0u64 { return .None }
+    let .Some(cache) = std.hot.try_box_take<UiCurrencyCache>(curr_box) else { return .None }
+    let hit: Option<str> = .None
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].code == ucode {
+            hit = .Some(cache.entries[i].raw.clone())
+            break
+        }
+    }
+    if hit is .None {
+        let queued = false
+        for i in 0..cache.missing.len() {
+            if cache.missing[i] == ucode { queued = true; break }
+        }
+        if !queued { cache.missing.push(ucode.clone()) }
+    }
+    std.hot.box_put<UiCurrencyCache>(curr_box, move cache)
+    hit
+}
+
+/// Formats `val` as currency in the user's region (e.g. `"$1,234.50"` / `"-$12.34"` in US English,
+/// `"1.234,50 €"` in Germany, `"¥1,234"` in Japan). Uses US dollars in `App.for_test_at`.
+pub fn UiClock.format_currency(c: UiClock, val: f64) -> str {
+    if ui_clock_lookup_currency(c.curr_box, "") is .Some(raw) {
+        return ui_format_currency_from_raw(val, raw)
+    }
+    let spec = ui_currency_spec_en_us("USD")
+    let pos_pre = spec.0
+    let neg_pre = "${c.field(CLK_MINUS)}${pos_pre}"
+    let first = c.field_num(CLK_GROUP_SIZE).to_u64()
+    let more = c.field_num(CLK_GROUP_SIZE + 1u64).to_u64()
+    let min_g = c.field_num(CLK_GROUP_SIZE + 2u64).to_u64()
+    ui_format_currency_fields(val, spec.1, pos_pre, "", neg_pre, "", c.field(CLK_DECIMAL), c.field(CLK_GROUP), first, more, min_g, c.field(CLK_DIGITS))
+}
+
+/// Formats `val` for an explicit ISO 4217 currency code (e.g. `"USD"`, `"EUR"`, `"GBP"`, `"JPY"`),
+/// using Foundation's `NSNumberFormatter` rules for the user's region (cached on first use per code).
+pub fn UiClock.format_currency_code(c: UiClock, val: f64, code: str) -> str {
+    let ucode = ui_ascii_upper(code)
+    if ui_clock_lookup_currency(c.curr_box, ucode) is .Some(raw) {
+        return ui_format_currency_from_raw(val, raw)
+    }
+    let spec = ui_currency_spec_en_us(ucode)
+    let pos_pre = spec.0
+    let neg_pre = "${c.field(CLK_MINUS)}${pos_pre}"
+    let first = c.field_num(CLK_GROUP_SIZE).to_u64()
+    let more = c.field_num(CLK_GROUP_SIZE + 1u64).to_u64()
+    let min_g = c.field_num(CLK_GROUP_SIZE + 2u64).to_u64()
+    ui_format_currency_fields(val, spec.1, pos_pre, "", neg_pre, "", c.field(CLK_DECIMAL), c.field(CLK_GROUP), first, more, min_g, c.field(CLK_DIGITS))
+}
+
+// ----------------------------------------------------------------------------
+// 1c. Sorting Names as the Finder Does
+// ----------------------------------------------------------------------------
+
+/// The plain letter under each Latin letter from U+00C0 to U+017F (1 = ae, 2 = oe, 3 = ss)
+const LATIN_BASE: str = "aaaaaa1ceeeeiiiidnooooo*ouuuuyt3aaaaaa1ceeeeiiiidnooooo*ouuuuytyaaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiiiiijjkkkllllllllllnnnnnnnnnoooooo22rrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs"
+/// Marks in the order Apple sorts them
+const MARK_ORDER: str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+
+/// A key whose plain byte order is the names' natural order: letters without accent and case first, numbers by value,
+/// then accents, then small before capital letters, then fewer leading zeros.
+priv fn ui_natural_key(s: str) -> str {
+    let k: Vec<u8> = Vec.with_capacity(s.len() * 3u64 + 4u64)
+    let accents: Vec<u8> = Vec.with_capacity(s.len())
+    let cases: Vec<u8> = Vec.with_capacity(s.len())
+    let zeros: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            let at = i
+            while i < s.len() && s.byte(i) == 48u8 { i = i + 1u64 }
+            let from = i
+            zeros.push(if from - at < 60u64 { 2u8 + (from - at).to_u8() } else { 62u8 })
+            while i < s.len() && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 { i = i + 1u64 }
+            let n = if i - from < 60u64 { i - from } else { 60u64 }
+            k.push(36u8 + n.to_u8()) // a longer number is a larger one
+            for j in from..i { k.push(s.byte(j)) }
+            continue
+        }
+        let accent: u8 = 2u8
+        let upper = b >= 65u8 && b <= 90u8
+        if ui_is_letter(b) {
+            k.push(if upper { b + 32u8 } else { b })
+        } else if b < 128u8 {
+            let mark = MARK_ORDER.find(s[i..i + 1u64]) ?? 255u64
+            k.push(if mark == 255u64 { 2u8 } else { 3u8 + mark.to_u8() })
+        } else if b >= 195u8 && b <= 197u8 && !(b == 195u8 && s.byte(i + 1u64) < 128u8) {
+            i = i + 1u64
+            let at = (b - 195u8).to_u64() * 64u64 + (s.byte(i) - 128u8).to_u64()
+            let base = LATIN_BASE.byte(at)
+            if base == 49u8 { k.push(97u8); k.push(101u8) }
+            else if base == 50u8 { k.push(111u8); k.push(101u8) }
+            else if base == 51u8 { k.push(115u8); k.push(115u8) }
+            else { k.push(base) }
+            accent = 3u8 + (at % 64u64).to_u8()
+            upper = if at < 64u64 { at < 32u64 } else { at % 2u64 == 0u64 }
+        } else {
+            k.push(b)
+        }
+        accents.push(accent)
+        cases.push(if upper { 3u8 } else { 2u8 })
+        i = i + 1u64
+    }
+    k.push(1u8)
+    for a in accents { k.push(a) }
+    k.push(1u8)
+    for c in cases { k.push(c) }
+    k.push(1u8)
+    for z in zeros { k.push(z) }
+    bytes_to_str_lossy(k.view_of(), k.len())
+}
+
+/// Compares two names for `sort_by` in natural order: "Track 2" before "Track 10", "é" beside "e", small and capital letters
+/// together. For names in Latin letters; other scripts sort by their code points.
+pub fn natural_cmp(a: str, b: str) -> Ordering { std.text.cmp(ui_natural_key(a), ui_natural_key(b)) }
+
+/// Text as typing in a list compares it: in lower case, with the plain letter for each Latin one.
+pub fn ui_type_fold(s: str) -> str {
+    let low = s.lower()
+    let out: Vec<u8> = Vec.with_capacity(low.len() + 2u64)
+    let i: u64 = 0u64
+    while i < low.len() {
+        let b = low.byte(i)
+        let next = if i + 1u64 < low.len() { low.byte(i + 1u64) } else { 0u8 }
+        if b >= 195u8 && b <= 197u8 && next >= 128u8 {
+            i = i + 1u64
+            let base = LATIN_BASE.byte((b - 195u8).to_u64() * 64u64 + (next - 128u8).to_u64())
+            if base == 49u8 { out.push(97u8); out.push(101u8) }
+            else if base == 50u8 { out.push(111u8); out.push(101u8) }
+            else if base == 51u8 { out.push(115u8); out.push(115u8) }
+            else { out.push(base) }
+        } else if (b == 204u8 && next >= 128u8) || (b == 205u8 && next >= 128u8 && next < 176u8) {
+            i = i + 1u64 // an accent written after its letter
+        } else {
+            out.push(b)
+        }
+        i = i + 1u64
+    }
+    bytes_to_str_lossy(out.view_of(), out.len())
+}
+
+/// Whether a row's text begins with what was typed (`want`, folded). Long lists ask this of every row: most differ at once.
+pub fn ui_type_begins(text: str, want: str) -> bool {
+    if text.len() == 0u64 { return false }
+    let b = text.byte(0u64)
+    if b < 128u8 && (if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }) != want.byte(0u64) { return false }
+    ui_type_fold(text).starts_with(want)
+}
+
+/// The order that sorts `names` naturally, as indices. Quicker than `natural_cmp` for long lists.
+pub fn natural_order(names: [str], ascending: bool) -> Vec<u64> {
+    let keys: Vec<str> = Vec.with_capacity(names.len())
+    let order: Vec<u64> = Vec.with_capacity(names.len())
+    for i in 0..names.len() { keys.push(ui_natural_key(names[i])); order.push(i) }
+    order.sort_by() { a, b => if ascending { std.text.cmp(keys[a], keys[b]) } else { std.text.cmp(keys[b], keys[a]) } }
+    order
+}

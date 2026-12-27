@@ -1,0 +1,319 @@
+namespace bloodkit
+
+// ----------------------------------------------------------------------------
+// 2. Generic Async Callback Queue (`UiMsgQueue<Msg>`) for Confirm & Undo
+// ----------------------------------------------------------------------------
+
+pub struct UiPendingAlertMsg<Msg> {
+    pub req_id: u32
+    pub msg: Msg
+}
+
+pub struct UiUndoMsgEntry<Msg> {
+    pub action_id: u32
+    pub undo_msg: Msg
+    pub redo_msg: Msg
+}
+
+pub struct UiAppTimer<Msg> {
+    pub timer_id: u32
+    pub key: str
+    pub interval_ms: u32
+    pub msg: Msg
+    /// The window whose events bring the ticks
+    pub home: u64
+}
+
+/// The app's repeating timers, one for each key, whichever window started them.
+pub struct UiAppTimers<Msg> {
+    pub list: Vec<UiAppTimer<Msg>>
+    pub next_id: u32
+}
+
+pub fn UiAppTimers.new<Msg>() -> UiAppTimers<Msg> { UiAppTimers { list: Vec.new(), next_id: 1u32 } }
+
+priv fn UiAppTimers.alloc_id<Msg>(mut t: UiAppTimers<Msg>) -> u32 {
+    // At most one collision per live timer, plus zero and the picture retry timer.
+    for _ in 0..(t.list.len() + 3u64) {
+        let id = t.next_id
+        t.next_id = if id == 0xFFFFFFFFu32 { 1u32 } else { id + 1u32 }
+        if id == 0u32 || id == UI_TIMER_PICTURES { continue }
+        let live = false
+        for i in 0..t.list.len() {
+            if t.list[i].timer_id == id { live = true; break }
+        }
+        if !live { return id }
+    }
+    0u32
+}
+
+/// Starts the timer `key`, or gives the one that runs a new interval, message and window.
+pub fn UiAppTimers.start<Msg>(mut t: UiAppTimers<Msg>, key: str, interval_ms: u32, move msg: Msg, home: u64) needs { BkHost } {
+    // Allocate before stopping so ticks already queued under the old ID cannot match.
+    let id = t.alloc_id()
+    t.stop(key)
+    if id == 0u32 { return }
+    t.list.push(UiAppTimer { timer_id: id, key: key.clone(), interval_ms, msg: move msg, home })
+    repeat_timer_start(home, id, interval_ms)
+}
+
+pub fn UiAppTimers.stop<Msg>(mut t: UiAppTimers<Msg>, key: str) needs { BkHost } {
+    for i in 0..t.list.len() {
+        if t.list[i].key == key {
+            repeat_timer_stop(t.list[i].home, t.list[i].timer_id)
+            try { let _ = t.list.remove(i)? } catch { std.NotFound { .. } => () }
+            return
+        }
+    }
+}
+
+/// The window `gone` closed, which stops its timers: the ones of the app go on in the window `home`.
+pub fn UiAppTimers.move_home<Msg>(mut t: UiAppTimers<Msg>, gone: u64, home: u64) needs { BkHost } {
+    for i in 0..t.list.len() {
+        if t.list[i].home == gone {
+            t.list[i].home = home
+            repeat_timer_start(home, t.list[i].timer_id, t.list[i].interval_ms)
+        }
+    }
+}
+
+/// Puts the message of every timer that fired in `evs` in the queue of the window that brought the ticks.
+pub fn UiAppTimers.take_ticks<Msg: std.Clone>(t: UiAppTimers<Msg>, evs: [Event], mut q: UiMsgQueue<Msg>) {
+    for ei in 0..evs.len() {
+        if evs[ei].kind != EV_REPEAT_TICK { continue }
+        for i in 0..t.list.len() {
+            if t.list[i].timer_id == evs[ei].a { q.ready.push(t.list[i].msg.clone()) }
+        }
+    }
+}
+
+pub struct UiPendingTimerMsg<Msg> {
+    pub timer_id: u32
+    pub key: str
+    pub msg: Msg
+}
+
+pub struct UiMsgQueue<Msg> {
+    pub alerts: Vec<UiPendingAlertMsg<Msg>>
+    pub undos: Vec<UiUndoMsgEntry<Msg>>
+    pub timers: Vec<UiPendingTimerMsg<Msg>>
+    pub ready_timers: std.VecDeque<UiPendingTimerMsg<Msg>>
+    pub ready: Vec<Msg>
+    pub accessory_messages: Option<UiAccessoryMessages<Msg>> = .None
+    pub earlier_accessories: Option<Vec<UiAccessoryMessages<Msg>>> = .None
+    pub accessory_presses: Option<std.VecDeque<Option<Msg>>> = .None
+}
+
+pub fn UiMsgQueue.new<Msg>() -> UiMsgQueue<Msg> {
+    UiMsgQueue {
+        alerts: Vec.new(),
+        undos: Vec.new(),
+        timers: Vec.new(),
+        ready_timers: std.VecDeque.new(),
+        ready: Vec.new(),
+    }
+}
+
+pub fn ui_msg_queue_handle_timer<Msg>(mut q: UiMsgQueue<Msg>, timer_id: u32) {
+    for i in 0..q.timers.len() {
+        if q.timers[i].timer_id == timer_id {
+            let removed: Option<UiPendingTimerMsg<Msg>> = .None
+            try { removed = .Some(q.timers.swap_remove(i)?) } catch { std.NotFound { .. } => () }
+            if removed is .Some(entry) {
+                q.ready_timers.push_back(move entry)
+            }
+            return
+        }
+    }
+}
+
+pub fn ui_msg_queue_cancel_timer_key<Msg>(mut q: UiMsgQueue<Msg>, key: str) -> u32 {
+    // One that fired already but has not reached the app goes too, when a message before it cancels or replaces it
+    for _ in 0..q.ready_timers.len() {
+        let .Some(t) = q.ready_timers.pop_front() else { break }
+        if t.key != key { q.ready_timers.push_back(move t) }
+    }
+    for i in 0..q.timers.len() {
+        if q.timers[i].key == key {
+            let tid = q.timers[i].timer_id
+            try { let _ = q.timers.swap_remove(i)? } catch { std.NotFound { .. } => () }
+            return tid
+        }
+    }
+    0u32
+}
+
+/// Only the latest accepted picker owns the photo result. An older copy can finish after a new pick.
+priv fn ui_track_photo(mut rt: UiWindowRuntime, req_id: u32, key: str) {
+    if req_id == 0u32 { return }
+    let photo = UiPendingPanel { req_id, kind: 3u32, key: key.clone(), content: "" }
+    for i in 0..rt.pending_panels.len() {
+        if rt.pending_panels[i].kind == 3u32 {
+            rt.pending_panels[i] = photo
+            return
+        }
+    }
+    rt.pending_panels.push(photo)
+}
+
+priv fn ui_finish_export(mut inp: UiFrameInputs, key: str, path: str, content: str) needs { BkHost } {
+    // UIKit confirms only the folder. NSSavePanel also confirms replacement.
+    if is_uikit_platform(inp.platform) {
+        let .Some(actual) = host_data_export_unique_str(path, content) else { return }
+        inp.export_path = actual
+    } else {
+        if !host_data_write_str(path, content) { return }
+        inp.export_path = path.clone()
+    }
+    inp.export_key = key.clone()
+    inp.exported_files.push(UiKeyedStr { key: key.clone(), value: inp.export_path.clone() })
+}
+
+priv fn ui_handle_panel_paths(
+    mut rt: UiWindowRuntime,
+    mut inp: UiFrameInputs,
+    confirmed: bool,
+    req_id: u32,
+    move paths: Vec<str>
+) needs { BkHost } {
+    if req_id == 0u32 { return }
+    let first_path = if paths.len() > 0u64 { paths[0].clone() } else { "" }
+    for i in 0..rt.pending_panels.len() {
+        if rt.pending_panels[i].req_id == req_id {
+            let p = rt.pending_panels[i].clone()
+            try { let _ = rt.pending_panels.remove(i)? } catch { std.NotFound { .. } => () }
+            if confirmed && paths.len() > 0u64 {
+                if p.kind == 0u32 {
+                    inp.opened_files.push(UiKeyedStr { key: p.key.clone(), value: first_path.clone() })
+                    inp.opened_file_lists.push(UiKeyedStrList { key: p.key, values: move paths })
+                } else if p.kind == 1u32 {
+                    inp.saved_files.push(UiKeyedStr { key: p.key, value: first_path.clone() })
+                } else if p.kind == 2u32 {
+                    ui_finish_export(mut inp, p.key, first_path, p.content)
+                } else if p.kind == 3u32 {
+                    inp.photo_key = p.key
+                    inp.photo_path = first_path
+                }
+            }
+            return
+        }
+    }
+    if req_id == rt.pending_export_req && rt.pending_export_req != 0u32 {
+        if confirmed && first_path.len() > 0u64 {
+            ui_finish_export(mut inp, rt.pending_export_key, first_path, rt.pending_export_content)
+        }
+        rt.pending_export_req = 0u32
+        rt.pending_export_key = ""
+        rt.pending_export_content = ""
+    }
+}
+
+/// What the app handles next: the frame's messages in the order they came, then the timers that fired.
+pub fn ui_next_message<Msg>(mut pending: std.VecDeque<Msg>, mut q: UiMsgQueue<Msg>) -> Option<Msg> {
+    if pending.pop_front() is .Some(m) { return .Some(move m) }
+    let .Some(t) = q.ready_timers.pop_front() else { return .None }
+    .Some(move t.msg)
+}
+
+/// How many queued wakes, timers and panel answers the next frame takes, from how long this one worked on `took`. A
+/// flood is worked through in turns of a few milliseconds, so the window keeps drawing and answering clicks.
+pub fn ui_next_async_batch(batch: u64, took: u64, seconds: f64) -> u64 {
+    if seconds > 0.008 && took > 0u64 {
+        let less = (took.to_f64() * 0.006 / seconds).to_u64()
+        return if less > 16u64 { less } else { 16u64 }
+    }
+    if took >= batch && seconds < 0.004 && batch < 16384u64 { return batch * 2u64 }
+    batch
+}
+
+priv fn ui_tune_async_batch(mut rt: UiWindowRuntime) needs { BkHost } {
+    if rt.async_took == 0u64 { return }
+    rt.async_batch = ui_next_async_batch(rt.async_batch, rt.async_took, host_time_seconds() - rt.async_t0)
+    rt.async_took = 0u64
+}
+
+/// Takes what waits for this window, up to a frame's worth. What comes in meanwhile, and the rest, gets the next frame.
+priv fn ui_drain_async_queue<Msg>(
+    mut rt: UiWindowRuntime,
+    mut q: UiMsgQueue<Msg>,
+    mut inp: UiFrameInputs,
+    win_handle: u64
+) needs { BkHost } {
+    // Both hosts reach here after cloning all EV_UNDO messages in this poll.
+    ui_drain_retired_undos(mut q, win_handle)
+    let waiting = host_async_pending(win_handle)
+    rt.async_took = if waiting < rt.async_batch { waiting } else { rt.async_batch }
+    rt.async_t0 = host_time_seconds()
+    for _ in 0..rt.async_took {
+        let .Some(item) = host_async_pop_next(win_handle) else { break }
+        let kind = item.0
+        let a = item.1
+        let b = item.2
+        let count = item.3
+        if kind == BK_ASYNC_TIMER {
+            ui_msg_queue_handle_timer(mut q, a)
+        } else if kind == BK_ASYNC_WAKE {
+            let payload = host_async_current_str(0u32)
+            inp.wake_msgs.push(UiWakeMsg { tag: a, arg: b, payload })
+        } else if kind == BK_ASYNC_PANEL {
+            let paths: Vec<str> = Vec.with_capacity(count.to_u64())
+            for pi in 0..count {
+                let p = host_async_current_str(pi)
+                if p.len() > 0u64 { paths.push(p) }
+            }
+            ui_handle_panel_paths(mut rt, mut inp, a != 0u32, b, move paths)
+        } else if kind == BK_ASYNC_PICTURE {
+            ui_picture_changed(mut rt, win_handle, host_async_current_str(0u32))
+        }
+    }
+    host_async_finish(win_handle)
+}
+
+pub fn ui_msg_queue_handle_alert<Msg>(mut q: UiMsgQueue<Msg>, req_id: u32, confirmed: bool) {
+    for i in 0..q.alerts.len() {
+        if q.alerts[i].req_id == req_id {
+            let removed: Option<UiPendingAlertMsg<Msg>> = .None
+            try { removed = .Some(q.alerts.remove(i)?) } catch { std.NotFound { .. } => () }
+            if confirmed {
+                if removed is .Some(entry) {
+                    q.ready.push(move entry.msg)
+                }
+            }
+            return
+        }
+    }
+}
+
+// The newest action is usually the next undo, and the host retires higher IDs first.
+priv fn ui_undo_index<Msg>(q: UiMsgQueue<Msg>, action_id: u32) -> Option<u64> {
+    let i = q.undos.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if q.undos[i].action_id == action_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ui_msg_queue_retire_undo<Msg>(mut q: UiMsgQueue<Msg>, action_id: u32) {
+    if ui_undo_index(q, action_id) is .Some(i) {
+        try { let _ = q.undos.swap_remove(i)? } catch { std.NotFound { .. } => () }
+    }
+}
+
+priv fn ui_drain_retired_undos<Msg>(mut q: UiMsgQueue<Msg>, handle: u64) needs { BkHost } {
+    while q.undos.len() > 0u64 {
+        let aid = BkHost.undo_take_retired(handle)
+        if aid == 0u32 { break }
+        ui_msg_queue_retire_undo(mut q, aid)
+    }
+}
+
+pub fn ui_msg_queue_handle_undo<Msg: std.Clone>(mut q: UiMsgQueue<Msg>, action_id: u32, is_redo: bool) {
+    if ui_undo_index(q, action_id) is .Some(i) {
+        if is_redo {
+            q.ready.push(q.undos[i].redo_msg.clone())
+        } else {
+            q.ready.push(q.undos[i].undo_msg.clone())
+        }
+    }
+}

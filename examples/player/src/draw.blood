@@ -1,0 +1,162 @@
+namespace player
+
+priv fn time_label(seconds: f32) -> str {
+    let n = seconds.to_u64()
+    let m = n / 60u64
+    let s = n % 60u64
+    if s < 10u64 { "${m}:0${s}" } else { "${m}:${s}" }
+}
+
+priv fn matches(library: Vec<Track>, search: str) -> Vec<u64> {
+    let query = std.text.ascii_lower_str(std.text.trim(search))
+    let rows: Vec<u64> = Vec.new()
+    for i in 0..library.len() {
+        let t = library[i]
+        if query == "" || "${t.title} ${t.artist} ${t.album}".lower().contains(query) {
+            rows.push(i)
+        }
+    }
+    rows
+}
+
+priv fn track_row(mut r: bloodkit.Row<Msg>, t: Track) {
+    r.title(t.title)
+    if t.file_path != "" {
+        r.subtitle(t.artist)
+        r.icon("music.note", .Pink)
+        if t.duration_s > 0.0 { r.value(time_label(t.duration_s)) }
+        return
+    }
+    r.subtitle("${t.artist} · ${t.album}")
+    r.value(time_label(t.duration_s))
+    if t.album == "Shortwave" { r.icon("antenna.radiowaves.left.and.right", .Pink) }
+    else if t.album == "Low Tide" { r.icon("water.waves", .Teal) }
+    else { r.icon("tram.fill", .Indigo) }
+}
+
+priv fn library_page(data: Data, mut win: Win, mut p: bloodkit.Page<Msg>) {
+    p.toolbar_button("open_audio", "Open Audio File…", "folder", .Plain, .OpenFile)
+    p.search(mut win.search, "Songs, artists and albums")
+    let rows = matches(data.library, win.search)
+    if rows.len() == 0u64 {
+        p.empty_state_plain("magnifyingglass", "No Matching Songs", "Try another song, artist or album.")
+        return
+    }
+    p.collection("songs", rows.len()) { c =>
+        c.with_selection(mut win.selected) { c =>
+            c.id_at { i => "song_${rows[i]}" }
+            c.rows { r =>
+                let i = rows[r.index]
+                r.id("song_${i}")
+                track_row(mut r, data.library[i])
+                if i == data.current {
+                    r.badge(if data.playing { "waveform" } else { "pause.fill" }, .Pink)
+                }
+                r.on_tap(.PlayTrack(i))
+                r.context_action("Add to Up Next", "text.badge.plus", .Plain, .Enqueue(i))
+            }
+        }
+    }
+}
+
+priv fn queue_page(data: Data, mut win: Win, mut d: bloodkit.Destination<Msg>) {
+    d.count(data.queue.len().to_u32())
+    if data.queue.len() == 0u64 {
+        d.empty_state_plain("list.bullet", "Up Next Is Empty", "Choose Add to Up Next from a song’s menu in Library.")
+        return
+    }
+    d.collection("up_next", data.queue.len()) { c =>
+        c.with_selection(mut win.queue_selection) { c =>
+            c.on_reorder_many { sec, move indices, slot =>
+                // Resolve indices against the rows on screen before a pending tick can shift them.
+                let order = queue_ids(data.queue)
+                bloodkit.ui_vec_move_many(mut order, indices.view_of(), slot)
+                .Reorder(move order)
+            }
+            c.reorder_edit_mode(true)
+            c.id_at { i => "entry_${data.queue[i].id}" }
+            c.rows { r =>
+                let entry = data.queue[r.index]
+                r.id("entry_${entry.id}")
+                track_row(mut r, data.library[entry.track])
+            }
+        }
+    }
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Blood Tunes")
+    let tint = bloodkit.Color.hex(if app.is_light_mode() { 0xC32352u32 } else { 0xFF6688u32 }, 1.0)
+    app.tint(tint)
+    app.on_startup(.Startup)
+    app.on_media_command { cmd => .Remote(cmd.clone()) }
+    if app.file_opened("audio_file") is .Some(path) { app.emit(.FileOpened(move path)) }
+    if app.is_mac() {
+        app.menu("File") { m =>
+            m.item("Open Audio File…", "o", bloodkit.MOD_CMD, true, .OpenFile)
+        }
+        app.shortcut("p", bloodkit.MOD_CMD, "Play or Pause", .Media(.TogglePlayPause))
+        app.shortcut("]", bloodkit.MOD_CMD, "Next Song", .Media(.Next))
+        app.shortcut("[", bloodkit.MOD_CMD, "Previous Song", .Media(.Previous))
+    }
+    app.active_destination(mut win.destination)
+    app.destination("library", "Library", "music.note.list") { d =>
+        library_page(data, mut win, mut d.root)
+    }
+    app.destination("queue", "Up Next", "list.bullet") { d =>
+        queue_page(data, mut win, mut d)
+    }
+
+    let t = data.library[data.current]
+    let cue_gen = data.cue_gen
+    let symbol = if data.playing { "pause.fill" } else { "play.fill" }
+    let label = if data.playing { "Pause" } else { "Play" }
+    app.accessory { a =>
+        a.title(t.title)
+        a.subtitle(if data.audio_error != "" { data.audio_error } else { t.artist })
+        a.artwork("", "music.note")
+        a.tint(tint)
+        if data.audio_error != "" {
+            a.primary_button("arrow.clockwise", "Retry File", .RetryFile)
+        } else {
+            a.primary_button(symbol, label, .Media(.TogglePlayPause))
+        }
+        a.secondary_button("forward.fill", "Next", .Media(.Next))
+        if data.audio_error == "" && t.duration_s > 0.0 {
+            a.progress(data.elapsed / t.duration_s)
+            a.on_seek { at, done => .Scrub(cue_gen, at, done) }
+        }
+        a.on_tap(.OpenCover)
+    }
+    if win.show_cover {
+        let position = data.elapsed
+        let size = if app.is_compact() { 156.0f32 } else { 220.0f32 }
+        app.cover("now_playing") { c =>
+            c.title("Now Playing")
+            c.zoom_from_accessory(true)
+            c.on_dismiss(.CloseCover)
+            c.hero_image_fit("", size, 16.0, true, "music.note", t.album)
+            c.form { f =>
+                f.section("") { s =>
+                    s.text(t.title)
+                    s.value(t.artist, t.album)
+                    if data.audio_error != "" {
+                        s.paragraph(data.audio_error)
+                        s.button("retry", "Retry File", .RetryFile)
+                    } else if t.duration_s > 0.0 {
+                        s.slider("position", "${time_label(position)} / ${time_label(t.duration_s)}", mut position, 0.0, t.duration_s)
+                    }
+                    s.button_row { b =>
+                        b.icon("previous", "Previous", "backward.fill", .Plain, .Media(.Previous))
+                        b.icon("toggle", label, symbol, .Primary, .Media(.TogglePlayPause))
+                        b.icon("next", "Next", "forward.fill", .Plain, .Media(.Next))
+                    }
+                }
+                f.section("") { s =>
+                    s.destructive_button("stop", "Stop and Clear Queue", .StopAndClear)
+                }
+            }
+        }
+        if position != data.elapsed { app.emit(.CoverSeek(cue_gen, position)) }
+    }
+}

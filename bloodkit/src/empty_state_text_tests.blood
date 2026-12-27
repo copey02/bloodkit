@@ -1,0 +1,360 @@
+/// Text that is too long for its line in a Mac's empty state and in the headers of its lists.
+namespace bloodkit
+
+priv const EMPTY_TITLE: str = "Nothing has been shared with the whole finance team yet"
+priv const EMPTY_SUB: str = "Shared items show up here. Ask everyone in the Berlin office to share something with you, or start with a plant of your own."
+
+/// Draws an empty state alone on a Mac page `w` by `h` points.
+priv fn empty_draw(mut host: IOSHostState, title: str, sub: str, button: str, w: f32, h: f32) needs { BkHost } {
+    empty_draw_symbol(mut host, "leaf", title, sub, button, w, h)
+}
+
+priv fn empty_draw_symbol(mut host: IOSHostState, symbol: str, title: str, sub: str, button: str, w: f32, h: f32) needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    let app = App.new<TestDeclMsg>(move inp)
+    app.page("p", "") { p =>
+        if button.len() > 0u64 { p.empty_state(symbol, title, sub, button, .Saved) } else { p.empty_state_plain(symbol, title, sub) }
+    }
+    let rt = UiWindowRuntime.new("Empty", "dev.bloodkit.test.empty")
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, h, 2.0, true, 0.0, host.win.prefs)
+    let _ = ui_mac_draw_page(mut rt, mut host.ctx, host.win.handle, Rect.new(0.0, 0.0, w, h), app.plan.destinations[0].root_page.clone(), false, false, 0.0)
+}
+
+/// The place of the page's one button.
+priv fn empty_button(ctx: RenderContext) -> Rect {
+    for r in ctx.hit_regions.view_of() { if r.role == AX_ROLE_BUTTON { return r.rect } }
+    Rect.zero()
+}
+
+@tag("metal")
+test "a Mac's empty state wraps in the middle of a page of any width" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Empty", 800.0, 600.0)))
+        let bad = 0u64
+        for w in [200.0f32, 240.0, 300.0, 402.0, 560.0, 800.0] { for h in [600.0f32, 220.0] {
+            empty_draw(mut host, EMPTY_TITLE, EMPTY_SUB, FORM_LONG, w, h)
+            let a = form_text_box(host.ctx, host.ctx.palette.text_primary, 999u64)
+            let b = form_text_box(host.ctx, host.ctx.palette.text_secondary, 999u64)
+            let btn = empty_button(host.ctx)
+            let whole = a.glyphs == form_letters(EMPTY_TITLE) && b.glyphs == form_letters(EMPTY_SUB)
+            let inside = a.x0 > 18.0 && b.x0 > 18.0 && btn.x >= 20.0 && a.x1 < w - 18.0 && b.x1 < w - 18.0 && btn.x + btn.w <= w - 20.0 && a.y0 > 8.0
+            let middle = (a.x0 + a.x1 - w).abs() < 3.0 && (b.x0 + b.x1 - w).abs() < 3.0 && (btn.x * 2.0 + btn.w - w).abs() < 0.1
+            // Every line is in the middle, not only the longest one
+            let y = -99.0f32
+            let x0 = 0.0f32
+            let x1 = 0.0f32
+            let crooked = 0u64
+            for g in host.ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+                if (g.color.w - host.ctx.palette.text_secondary.a).abs() > 0.01 { continue }
+                if g.rect.x * 0.5 < x1 - 40.0 {
+                    if (x0 + x1 - w).abs() > 3.5 { crooked = crooked + 1u64 }
+                    x0 = g.rect.x * 0.5
+                    x1 = 0.0
+                }
+                if x1 == 0.0 { x0 = g.rect.x * 0.5 }
+                x1 = (g.rect.x + g.rect.z) * 0.5
+                y = g.rect.y
+            }
+            if (x0 + x1 - w).abs() > 3.5 { crooked = crooked + 1u64 }
+            if !whole || !inside || !middle || crooked > 0u64 || y < 0.0 || b.y0 < a.y1 - 1.0 || btn.y < b.y1 + 4.0 || btn.y > b.y1 + 24.0 || (h > 500.0 && ((a.y0 + btn.y + btn.h) * 0.5 - h * 0.5 - 25.0).abs() > 14.0) {
+                std.sys.Stdio.eprintln("${w} x ${h}: title ${a.x0}, ${a.y0} to ${a.x1}, ${a.y1}, ${a.glyphs}; text ${b.x0}, ${b.y0} to ${b.x1}, ${b.y1}, ${b.glyphs}; button ${btn.x}, ${btn.y} ${btn.w}; ${crooked} lines off")
+                bad = bad + 1u64
+            }
+        } }
+        assert(bad == 0u64)
+        // With one line each, all is where it was: the button 32 pt below the middle
+        empty_draw(mut host, "No Plants", "Add one to start.", "Add", 402.0, 600.0)
+        assert(empty_button(host.ctx).y == 332.0)
+        let a = form_text_box(host.ctx, host.ctx.palette.text_primary, 999u64)
+        assert(a.y0 > 279.0 && a.y1 < 301.0)
+        // The symbol goes only where wrapped text needs its room
+        for (title, h, symbols) in [("No Plants", 600.0f32, 1u64), ("No Plants", 130.0f32, 1u64), (EMPTY_TITLE, 600.0f32, 1u64), (EMPTY_TITLE, 150.0f32, 0u64)] {
+            empty_draw(mut host, title, "Add one to start.", "Add", 300.0, h)
+            assert(form_text_box(host.ctx, host.ctx.palette.text_tertiary, 999u64).glyphs == symbols)
+        }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "a Mac's empty state pushes down what is below it on the page" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Empty", 800.0, 900.0)))
+        for w in [220.0f32, 402.0, 800.0] {
+            let inp = UiFrameInputs.empty()
+            inp.platform = PLATFORM_MACOS
+            let app = App.new<TestDeclMsg>(move inp)
+            app.page("p", "") { p =>
+                p.empty_state("leaf", EMPTY_TITLE, "${EMPTY_SUB} ${EMPTY_SUB}", "Share", .Saved)
+                p.form { f => f.section("") { s => s.text("Below") } }
+            }
+            let rt = UiWindowRuntime.new("Empty", "dev.bloodkit.test.empty")
+            ctx_begin_frame(mut host.ctx, host.win.handle, w, 900.0, 2.0, true, 0.0, host.win.prefs)
+            let _ = ui_mac_draw_page(mut rt, mut host.ctx, host.win.handle, Rect.new(0.0, 0.0, w, 900.0), app.plan.destinations[0].root_page.clone(), false, false, 0.0)
+            let btn = empty_button(host.ctx)
+            let title = form_text_box(host.ctx, host.ctx.palette.text_primary, form_letters(EMPTY_TITLE))
+            let all = form_text_box(host.ctx, host.ctx.palette.text_primary, 999u64)
+            assert(all.glyphs == form_letters(EMPTY_TITLE) + 5u64)
+            // The symbol's room above the title, and the form's text below the button
+            assert(title.y0 >= 50.0 && all.y1 - 14.0 > btn.y + btn.h)
+        }
+        window_destroy(host.win)
+    }
+}
+
+/// Draws a Mac list whose headers don't fit on a line, alone or beside another block.
+priv fn empty_draw_headers(mut host: IOSHostState, w: f32, beside: bool) needs { BkHost } {
+    empty_draw_headers_in(mut host, w, beside, false)
+}
+
+priv fn empty_draw_headers_in(mut host: IOSHostState, w: f32, beside: bool, tiled: bool) needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    let app = App.new<TestDeclMsg>(move inp)
+    app.page("p", "") { p =>
+        p.collection("c", 2u64) { c =>
+            c.section("long", FORM_LONG, "", 1u64) { r => r.id("a") }
+            c.section("break", "Kitchen\nWindow", "", 1u64) { r => r.id("b") }
+        }
+        if beside { p.form { f => f.section("") { s => s.text("Below") } } }
+    }
+    let rt = UiWindowRuntime.new("Headers", "dev.bloodkit.test.headers")
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, 400.0, 2.0, true, 0.0, host.win.prefs)
+    let _ = ui_mac_draw_page(mut rt, mut host.ctx, host.win.handle, Rect.new(0.0, 0.0, w, 400.0), app.plan.destinations[0].root_page.clone(), false, tiled, 0.0)
+}
+
+@tag("metal")
+test "a Mac list's section header ends in its row" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Headers", 800.0, 400.0)))
+        for w in [220.0f32, 402.0, 800.0] { for beside in [false, true] {
+            empty_draw_headers(mut host, w, beside)
+            let t = form_text_box(host.ctx, host.ctx.palette.text_secondary, 999u64)
+            // "Kitchen..." and, where it fits, all of the other
+            assert(t.x1 <= w - 16.0 && t.glyphs > 10u64)
+            if w == 800.0 { assert(t.glyphs == form_letters(FORM_LONG) + 7u64 + 3u64 || t.glyphs == form_letters(FORM_LONG) + 7u64 + 1u64) }
+        } }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "VoiceOver reads each header of a Mac list before its rows, with and without tiles" {
+    provide { BkHost, std.sys.Host } {
+        let was = host_tiled_scroll_is_enabled()
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Headers", 800.0, 400.0)))
+        for tiled in [false, true] {
+            host_tiled_scroll_set_enabled(tiled)
+            for w in [0.0f32, 1.0, 20.0, 36.0, 37.0, 60.0, 220.0, 800.0] {
+                empty_draw_headers_in(mut host, w, false, tiled)
+                let order = ""
+                for r in host.ctx.hit_regions.view_of() {
+                    assert(r.rect.w >= 0.0)
+                    if r.role == AX_ROLE_ROW { order = "${order}r" }
+                    if r.role != AX_ROLE_HEADING { continue }
+                    order = "${order}${if r.label == FORM_LONG { "L" } else if r.label == "Kitchen\nWindow" { "K" } else { "?" }}"
+                    assert(!tiled || (r.rect.x == 18.0 && r.rect.x + r.rect.w <= w - 18.0))
+                }
+                // A pane that is all margins has no place for a header. Without tiles VoiceOver has what is drawn of it,
+                // which is nothing where "..." doesn't fit either
+                let ok = if w > (if tiled { 36.0f32 } else { 59.0f32 }) { order == "LrKr" } else { order == "rr" || (!tiled && order == "LrKr") }
+                if !ok {
+                    std.sys.Stdio.eprintln("tiles ${tiled}, ${w} wide: ${order}")
+                    assert(false)
+                }
+            }
+        }
+        window_destroy(host.win)
+        host_tiled_scroll_set_enabled(was)
+    }
+}
+
+/// One line of an empty state's text: its top and its middle, in points.
+@derive(Copy)
+priv struct EmptyLine { y: f32, mid: f32 }
+
+/// The lines drawn in one color. `ctx_add_text` puts all glyphs of a line on one baseline, so a new line starts where they
+/// go back to the left.
+priv fn empty_lines(ctx: RenderContext, col: Color) -> Vec<EmptyLine> {
+    let out: Vec<EmptyLine> = Vec.new()
+    let x0 = 0.0f32
+    let x1 = -1.0f32
+    let y = 0.0f32
+    for g in ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+        if (g.color.x - col.r).abs() + (g.color.y - col.g).abs() + (g.color.z - col.b).abs() + (g.color.w - col.a).abs() > 0.01 { continue }
+        let x = g.rect.x * 0.5
+        if x1 >= 0.0 && x < x1 - 20.0 { out.push(EmptyLine { y, mid: (x0 + x1) * 0.5 }); x1 = -1.0 }
+        if x1 < 0.0 { x0 = x; y = g.rect.y * 0.5 }
+        x1 = (g.rect.x + g.rect.z) * 0.5
+    }
+    if x1 >= 0.0 { out.push(EmptyLine { y, mid: (x0 + x1) * 0.5 }) }
+    out
+}
+
+@tag("metal")
+test "an iPhone's empty state has every line in the middle" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Empty", 440.0, 900.0))
+        let ctx = RenderContext.new(win.handle)
+        let es = UiEmptyStatePlan { enabled: true, symbol: "leaf", title: EMPTY_TITLE, subtitle: "${EMPTY_SUB} ${EMPTY_SUB}", button_id: "b", button_label: FORM_LONG }
+        let bad = 0u64
+        for w in [320.0f32, 375.0, 402.0, 440.0] {
+            ctx_begin_frame(mut ctx, win.handle, w, 900.0, 2.0, true, 0.0, win.prefs)
+            ui_ios_draw_empty_state(mut ctx, ios_safe_layout(w, 900.0, EdgeInsets.new(116.0, 0.0, 83.0, 0.0), 0.0, PLATFORM_IOS), es)
+            for col in [ctx.palette.text_primary, ctx.palette.text_secondary, Color.white(0.98)] {
+                let lines = empty_lines(ctx, col)
+                assert(lines.len() >= 2u64)
+                for l in lines { if (l.mid - w * 0.5).abs() > 1.3 {
+                    std.sys.Stdio.eprintln("${w}: a line's middle is ${l.mid - w * 0.5} from the page's")
+                    bad = bad + 1u64
+                } }
+            }
+        }
+        assert(bad == 0u64)
+        window_destroy(win)
+    }
+}
+
+/// Whether the page's texts are `want`, each once, and nothing else is a text for VoiceOver.
+priv fn empty_reads(ctx: RenderContext, want: [str]) -> bool needs { std.sys.Stdio } {
+    let got: Vec<str> = Vec.new()
+    for r in ctx.hit_regions.view_of() { if r.role == AX_ROLE_STATIC_TEXT { got.push(r.label.clone()) } }
+    let ok = got.len() == want.len()
+    if ok { for i in 0..got.len() { if got[i] != want[i] { ok = false } } }
+    if !ok { std.sys.Stdio.eprintln("${got.len()} texts, not ${want.len()}") }
+    ok
+}
+
+@tag("metal")
+test "a Mac's empty state without one of its parts leaves no hole" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Empty", 800.0, 600.0)))
+        let bad = 0u64
+        for (title, sub, button) in [
+            ("No Plants", "Add one to start.", "Add"), ("", "Add one to start.", "Add"), ("No Plants", "", "Add"), ("No Plants", "Add one to start.", ""),
+            ("No Plants", "", ""), ("", "Add one to start.", ""), ("", EMPTY_SUB, "Add"), (EMPTY_TITLE, "", "Add"), (EMPTY_TITLE, EMPTY_SUB, ""), (EMPTY_TITLE, "", "")
+        ] { for symbol in ["leaf", ""] {
+            empty_draw_symbol(mut host, symbol, title, sub, button, 240.0, 600.0)
+            let sym = form_text_box(host.ctx, host.ctx.palette.text_tertiary, 999u64)
+            let a = form_text_box(host.ctx, host.ctx.palette.text_primary, 999u64)
+            let b = form_text_box(host.ctx, host.ctx.palette.text_secondary, 999u64)
+            let btn = empty_button(host.ctx)
+            let top = if symbol.len() > 0u64 { sym.y0 } else if title.len() > 0u64 { a.y0 } else { b.y0 }
+            let text_top = if title.len() > 0u64 { a.y0 } else { b.y0 }
+            let text_end = if sub.len() > 0u64 { b.y1 } else { a.y1 }
+            let end = if button.len() > 0u64 { btn.y + btn.h } else { text_end }
+            let ok = (symbol.len() == 0u64 || (sym.glyphs == 1u64 && text_top - sym.y1 > 8.0 && text_top - sym.y1 < 24.0))
+                && (title.len() == 0u64 || sub.len() == 0u64 || (b.y0 - a.y1 > 1.0 && b.y0 - a.y1 < 12.0))
+                && (button.len() == 0u64 || (btn.y - text_end > 8.0 && btn.y - text_end < 20.0))
+                && ((top + end) * 0.5 - 300.0).abs() < 29.0
+            if !ok {
+                std.sys.Stdio.eprintln("'${symbol}' '${title}' '${sub}' '${button}': symbol to ${sym.y1}, title ${a.y0} to ${a.y1}, text ${b.y0} to ${b.y1}, button ${btn.y}, middle ${(top + end) * 0.5}")
+                bad = bad + 1u64
+            }
+            let want: Vec<str> = Vec.new()
+            if title.len() > 0u64 { want.push(title.clone()) }
+            if sub.len() > 0u64 { want.push(sub.clone()) }
+            assert(empty_reads(host.ctx, want.view_of()))
+        } }
+        assert(bad == 0u64)
+        // Without a button the symbol needs less room
+        empty_draw(mut host, EMPTY_TITLE, "", "", 200.0, 150.0)
+        assert(form_text_box(host.ctx, host.ctx.palette.text_tertiary, 999u64).glyphs == 1u64)
+        // and without both the text is in the middle
+        empty_draw_symbol(mut host, "", EMPTY_TITLE, "", "", 200.0, 600.0)
+        let alone = form_text_box(host.ctx, host.ctx.palette.text_primary, 999u64)
+        assert(((alone.y0 + alone.y1) * 0.5 - 300.0).abs() < 4.0)
+        // Widening a pane until all is on one line moves nothing by more than the lines it saves
+        for symbol in ["leaf", ""] {
+            let last = -1.0f32
+            for w in [380.0f32, 500.0] {
+                empty_draw_symbol(mut host, symbol, "Nothing has been shared with anyone in the team", "", "Add", w, 600.0)
+                let btn = empty_button(host.ctx).y
+                if last >= 0.0 { assert((last - btn).abs() <= 10.0) }
+                last = btn
+            }
+        }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "a Mac's empty state breaks where its text says so" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Empty", 800.0, 600.0)))
+        for br in ["\n", "\r\n", "\r", "  \n", " \t\r\n"] {
+            let title = "Kitchen${br}Window"
+            let sub = "First line of it${br}and the second"
+            empty_draw(mut host, title, sub, "Add", 402.0, 600.0)
+            for (col, step) in [(host.ctx.palette.text_primary, 20.0f32), (host.ctx.palette.text_secondary, 16.0f32)] {
+                let lines = empty_lines(host.ctx, col)
+                assert(lines.len() == 2u64)
+                assert((lines[0].mid - 201.0).abs() < 1.3 && (lines[1].mid - 201.0).abs() < 1.3)
+                assert((lines[1].y - lines[0].y - step).abs() < 5.0)
+            }
+            assert(empty_reads(host.ctx, [title, sub]))
+        }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "a Mac's empty state and list headers in a pane that is hardly there" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Narrow", 800.0, 400.0)))
+        for w in [0.0f32, 1.0, 20.0, 36.0, 41.0, 60.0] {
+            empty_draw(mut host, EMPTY_TITLE, EMPTY_SUB, "Add", w, 400.0)
+            assert(empty_button(host.ctx).w == 40.0)
+            for beside in [false, true] {
+                empty_draw_headers(mut host, w, beside)
+                assert(form_text_box(host.ctx, host.ctx.palette.text_secondary, 999u64).x1 <= fmax_f32(w, 0.0))
+            }
+        }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "a long list below a Mac's empty state has the rows on screen, and rests" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Below", 800.0, 600.0)))
+        for w in [220.0f32, 402.0] {
+            let rt = UiWindowRuntime.new("Below", "dev.bloodkit.test.below")
+            rt.platform = PLATFORM_MACOS
+            for at in [900.0f64, 2000.0, 40000.0] {
+                rt.scrolls[rt_ensure_scroll(mut rt, "p::page0")].mac_y.offset_f64 = at
+                let frames = 0u64
+                rt.needs_settle = true
+                while rt.needs_settle && frames < 6u64 {
+                    rt.needs_settle = false
+                    frames = frames + 1u64
+                    let inp = UiFrameInputs.empty()
+                    inp.platform = PLATFORM_MACOS
+                    inp.viewport_h = 600.0
+                    inp.scroll_metrics = rt_build_scroll_metrics(rt, host.win.handle, 600.0)
+                    let app = App.new<TestDeclMsg>(move inp)
+                    app.page("p", "") { p =>
+                        p.empty_state("leaf", EMPTY_TITLE, "${EMPTY_SUB} ${EMPTY_SUB} ${EMPTY_SUB} ${EMPTY_SUB}", "Share", .Saved)
+                        p.virtual_list("rows", 5000u64) { r => r.id("row_${r.index}"); r.title("Row"); r.on_tap(.Saved) }
+                    }
+                    let page = app.plan.destinations[0].root_page.clone()
+                    ctx_begin_frame(mut host.ctx, host.win.handle, w, 600.0, 2.0, true, 0.0, host.win.prefs)
+                    let _ = ui_mac_draw_page(mut rt, mut host.ctx, host.win.handle, Rect.new(0.0, 0.0, w, 600.0), page, false, false, 0.0)
+                }
+                let top = 9999.0f32
+                let end = 0.0f32
+                for r in host.ctx.hit_regions.view_of() {
+                    if !r.id.starts_with("rows::") { continue }
+                    top = fmin_f32(top, r.rect.y)
+                    end = fmax_f32(end, r.rect.y + r.rect.h)
+                }
+                if frames > 3u64 || end < 590.0 || top > 10.0 {
+                    std.sys.Stdio.eprintln("${w} wide, scrolled ${at}: rows from ${top} to ${end}, ${frames} frames")
+                    assert(false)
+                }
+            }
+        }
+        window_destroy(host.win)
+    }
+}

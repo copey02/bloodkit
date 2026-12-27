@@ -1,0 +1,211 @@
+/// Values of list rows that are too long for their row, or have line breaks.
+namespace bloodkit
+
+priv const LONG_VALUE: str = "Shared with the whole finance team and everyone in the Berlin office"
+
+/// One row, drawn as the Mac or an iPhone does: every glyph of its text (0) and of its value (1), whose color differs.
+/// Each is five numbers: left and right edge, top, and its picture.
+priv fn value_row(mut host: IOSHostState, platform: u32, title: str, value: str, w: f32, extras: bool) -> (Vec<f32>, Vec<f32>) needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    inp.platform = platform
+    let app = App.new<TestDeclMsg>(move inp)
+    app.page("p", "") { p => p.virtual_list("notes", 1u64) { r =>
+        r.id("n")
+        r.title(title)
+        if platform == PLATFORM_IOS { r.subtitle(" ") }
+        r.value(value)
+        if extras { r.icon("doc", .Blue); r.badge("star.fill", .Blue) }
+    } }
+    let page = app.plan.destinations[0].root_page.clone()
+    let rt = UiWindowRuntime.new("Row values", "dev.bloodkit.test.values")
+    rt.platform = platform
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, 874.0, 2.0, true, 0.0, host.win.prefs)
+    if platform == PLATFORM_IOS {
+        let _ = ui_ios_draw_page_surface(mut rt, mut host, page, false)
+    } else {
+        ui_mac_draw_list_row_visuals(mut host.ctx, SystemColors.fallback(true), Rect.new(0.0, 0.0, w, 52.0), page.collections[0].sections[0].rows[0], (0u32, 0.0, 0.0), false)
+    }
+    let texts: Vec<f32> = Vec.new()
+    let values: Vec<f32> = Vec.new()
+    let first = host.ctx.palette.text_primary
+    let second = host.ctx.palette.text_secondary
+    for g in host.ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+        // Places are in pixels
+        for v in [g.rect.x * 0.5, (g.rect.x + g.rect.z) * 0.5, g.rect.y * 0.5, g.uv_rect.x, g.uv_rect.y] {
+            if (g.color.x - first.r).abs() + (g.color.w - first.a).abs() < 0.01 { texts.push(v) }
+            else if (g.color.x - second.r).abs() + (g.color.w - second.a).abs() < 0.01 { values.push(v) }
+        }
+    }
+    (move texts, move values)
+}
+
+priv fn value_same(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() || a.len() == 0u64 { return false }
+    for i in 0..a.len() { if (a[i] - b[i]).abs() > 0.01 { return false } }
+    true
+}
+
+priv fn value_edges(v: Vec<f32>) -> (f32, f32) {
+    let out = (9999.0f32, -9999.0f32)
+    for i in 0..(v.len() / 5u64) {
+        if v[i * 5u64] < out.0 { out.0 = v[i * 5u64] }
+        if v[i * 5u64 + 1u64] > out.1 { out.1 = v[i * 5u64 + 1u64] }
+    }
+    out
+}
+
+@tag("metal")
+test "row value: a long one stays in its Mac row and off the title" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Row values", 900.0, 874.0)))
+        let bad = 0u64
+        for title in ["Report", "Quarterly report of the whole company for the board"] { for extras in [false, true] {
+            // The title alone, for how much of it a long value leaves
+            let whole = value_row(mut host, PLATFORM_MACOS, title, "", 900.0, extras).0
+            let whole_value = value_row(mut host, PLATFORM_MACOS, "A", LONG_VALUE, 900.0, extras).1
+            for step in 0..45u32 {
+                let w = 200.0 + step.to_f32() * 13.0
+                let got = value_row(mut host, PLATFORM_MACOS, title, LONG_VALUE, w, extras)
+                let t = value_edges(got.0)
+                let v = value_edges(got.1)
+                let left: f32 = if extras { 50.0 } else { 12.0 }
+                let right = w - 12.0
+                let half = (right - left - (if extras { 22.0 } else { 0.0 }) - 10.0) * 0.5
+                let ok = got.0.len() > 0u64 && got.1.len() > 0u64 && t.0 >= left - 1.5 && t.1 <= v.0 + 0.5 && v.1 <= right + 1.5
+                // Neither gives up more than it has to
+                let title_w = value_edges(whole).1 - left
+                if title_w < half - 2.0 && got.0.len() != whole.len() { ok = false }
+                if title_w > half + 30.0 && t.1 - left < half - 30.0 { ok = false }
+                if title_w < half - 2.0 && got.1.len() != whole_value.len() && v.0 - t.1 > (if extras { 36.0 } else { 14.0 }) { ok = false }
+                if v.1 < right - 30.0 { ok = false }
+                if !ok {
+                    std.sys.Stdio.eprintln("'${title}' in ${w}, icon ${extras}: title ${t.0} to ${t.1}, value ${v.0} to ${v.1}")
+                    bad = bad + 1u64
+                }
+            }
+        } }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "row value: one with line breaks shows its first line" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Row values", 900.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        let bad = 0u64
+        for platform in [PLATFORM_MACOS, PLATFORM_IOS] {
+            for (value, shown) in [("Due\nFriday", "Due..."), ("Due\r\nFriday", "Due..."), ("Due\rFriday", "Due..."), ("Due\n", "Due"), ("9:41", "9:41")] {
+                let got = value_row(mut host, platform, "Report", value, 402.0, false)
+                let want = value_row(mut host, platform, "Report", shown, 402.0, false)
+                if !value_same(got.0, want.0) || !value_same(got.1, want.1) {
+                    std.sys.Stdio.eprintln("${if platform == PLATFORM_IOS { "iPhone" } else { "Mac" }} '${value}' is not drawn as '${shown}'")
+                    bad = bad + 1u64
+                }
+                // VoiceOver reads all of it, as the row's value
+                if platform == PLATFORM_IOS {
+                    let _ = value_row(mut host, platform, "Report", value, 402.0, false)
+                    let heard = 0u64
+                    for hr in host.ctx.hit_regions { if hr.value_str == value { heard = heard + 1u64 } else { assert(hr.value_str.len() == 0u64 && !hr.label.contains("Due")) } }
+                    assert(heard == 1u64)
+                }
+            }
+        }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "row value: a Mac title's lines leave a long value the same room at every line break" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Row values", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 402.0, 800.0, 2.0, true, 0.0, win.prefs)
+        for size in [13.0f32, 11.0] {
+            let want = ui_mac_row_text_need(mut ctx, "Eggs and a", 0i32, size, 400u32)
+            for br in ["\n", "\r\n", "\r"] { assert((ui_mac_row_text_need(mut ctx, "Milk and${br}Eggs and a", 0i32, size, 400u32) - want).abs() < 0.01) }
+        }
+        window_destroy(win)
+    }
+}
+
+/// How many glyphs `text` has where nothing cuts it.
+priv fn value_glyph_count(mut ctx: RenderContext, win: Window, text: str) -> u64 needs { BkHost } {
+    ctx_begin_frame(mut ctx, win.handle, 900.0, 700.0, 2.0, true, 0.0, win.prefs)
+    for line in text.split("\n") { let _ = ctx_add_text(mut ctx, LAYER_BASE_CHROME, line, 0.0, 20.0, 13.0, 400u32, false, Color.black(1.0), VIBRANCY_NONE) }
+    ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].len()
+}
+
+@tag("metal")
+test "row value: a Mac row whose text wraps beside a long one is exactly as high as that text" {
+    provide { BkHost, std.sys.Host } {
+        let app_st = AppController.create(WindowConfig.headless("Row values", 900.0, 1400.0))
+        let long = "A note about the quarterly report that goes on for so long that it needs several lines beside anything else"
+        let values = [LONG_VALUE, "Due\nFriday, or whenever the whole finance team has had the time to read it", "9:41", ""]
+        // Title and subtitle
+        let texts = [("Report", ""), (long.clone(), ""), ("Report", long.clone()), (long.clone(), long.clone()), ("Milk\nEggs and a loaf of bread", "Shop")]
+        let bad = 0u64
+        for value in values { for step in 0..24u32 {
+            let w = 230.0 + step.to_f32() * 23.7
+            let inp = UiFrameInputs.empty()
+            inp.platform = PLATFORM_MACOS
+            let app = App.new<TestDeclMsg>(move inp)
+            app.page("p", "") { p => p.virtual_list("notes", 10u64) { r =>
+                let t = texts[r.index % 5u64]
+                r.id("${r.index}")
+                r.title(t.0)
+                r.title_lines(0u32)
+                if t.1.len() > 0u64 { r.subtitle(t.1); r.subtitle_lines(0u32) }
+                r.value(value)
+                if r.index >= 5u64 { r.icon("doc", .Blue); r.badge("star.fill", .Blue); r.inline_button("Open", "", .Accent, .NewItem) }
+            } }
+            let rt = UiWindowRuntime.new("Row values", "dev.bloodkit.test.values")
+            rt.platform = PLATFORM_MACOS
+            for _ in 0..3u32 {
+                ctx_begin_frame(mut app_st.ctx, app_st.win.handle, w, 1400.0, 2.0, true, 0.0, app_st.win.prefs)
+                let _ = ui_mac_draw_page(mut rt, mut app_st.ctx, app_st.win.handle, Rect.new(0.0, 0.0, w, 90000.0), app.plan.destinations[0].root_page, false, false, 0.0)
+            }
+            let glyphs = app_st.ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].clone()
+            let regions: Vec<HitRegion> = Vec.new()
+            for hr in app_st.ctx.hit_regions { regions.push(hr.clone()) }
+            for i in 0..10u64 {
+                let t = texts[i % 5u64]
+                let row = app.plan.destinations[0].root_page.collections[0].sections[0].rows[i].clone()
+                let r = Rect.new(0.0, 0.0, 0.0, 0.0)
+                for hr in regions { if hr.id == row.full_id { r = hr.rect; assert(hr.value_str == value) } }
+                assert(r.h > 0.0)
+                // Its text, between the icon and what comes after it
+                let from = r.x + (if i >= 5u64 { 50.0 } else { 12.0 })
+                let to = from + ui_mac_row_widths(mut app_st.ctx, row, r.w).0
+                let top: f32 = 1.0e6
+                let end: f32 = 0.0
+                let n = 0u64
+                for g in glyphs {
+                    let mid = (g.rect.x + g.rect.z * 0.5) * 0.5
+                    let y = g.rect.y * 0.5
+                    if mid < from || mid > to || y < r.y - 20.0 || y > rect_bottom(r) + 20.0 { continue }
+                    // One of a row above or below isn't this row's
+                    let other = false
+                    for hr in regions { if hr.id != row.full_id && hr.role == AX_ROLE_ROW && y + g.rect.w * 0.25 >= hr.rect.y && y + g.rect.w * 0.25 <= rect_bottom(hr.rect) { other = true } }
+                    if other { continue }
+                    n = n + 1u64
+                    if y < top { top = y }
+                    if y + g.rect.w * 0.5 > end { end = y + g.rect.w * 0.5 }
+                }
+                let want = value_glyph_count(mut app_st.ctx, app_st.win, t.0) + value_glyph_count(mut app_st.ctx, app_st.win, t.1)
+                let above = top - r.y
+                let below = rect_bottom(r) - end
+                // An icon needs 34 points, in which a single line is centred
+                let snug = above <= 6.0 && below <= 6.0 || i >= 5u64 && r.h == 34.0
+                if n != want || above < 2.5 || below < 2.5 || !snug {
+                    std.sys.Stdio.eprintln("'${value}' row ${i} in ${w}: ${n} of ${want} glyphs, ${above} above, ${below} below, in ${r.h}")
+                    bad = bad + 1u64
+                }
+            }
+        } }
+        assert(bad == 0u64)
+        window_destroy(app_st.win)
+    }
+}

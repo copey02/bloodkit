@@ -1,0 +1,365 @@
+namespace player
+
+pub struct Track {
+    pub title: str
+    pub artist: str
+    pub album: str
+    pub duration_s: f32
+    pub file_path: str
+}
+
+// Each addition gets its own row identity, even when a song appears twice.
+@derive(Copy, Eq)
+pub struct Entry { pub id: u64, pub track: u64 }
+
+pub struct Data {
+    pub library: Vec<Track>
+    pub audio: bloodkit.AudioPlayer
+    pub audio_error: str
+    pub queue: Vec<Entry>
+    pub next_id: u64
+    pub current: u64
+    pub cue_gen: u64
+    pub seek_gen: u64
+    pub stalled_ticks: u32
+    pub end_requested: bool
+    pub elapsed: f32
+    pub started: bool
+    pub playing: bool
+    pub scrubbing: bool
+    pub resume_after_interruption: bool
+}
+
+pub struct Win {
+    pub destination: str
+    pub search: str
+    pub selected: bloodkit.SelectionSet
+    pub queue_selection: bloodkit.SelectionSet
+    pub show_cover: bool
+}
+
+pub enum Msg {
+    Startup,
+    Media(bloodkit.MediaCommand),
+    Remote(bloodkit.MediaCommand),
+    OpenFile,
+    FileOpened(str),
+    RetryFile,
+    PlayTrack(u64),
+    Tick,
+    CoverSeek(u64, f32),
+    Scrub(u64, f32, bool),
+    OpenCover,
+    CloseCover,
+    Enqueue(u64),
+    Reorder(Vec<u64>),
+    RestoreOrder(Vec<u64>),
+    StopAndClear,
+}
+
+priv fn enqueue(mut data: Data, track: u64) {
+    data.queue.push(Entry { id: data.next_id, track })
+    data.next_id = data.next_id + 1u64
+}
+
+pub fn init_data() -> Data {
+    let library: Vec<Track> = Vec.new()
+    library.push(Track { file_path: "", title: "Signal Hill", artist: "June Vale", album: "Shortwave", duration_s: 204.0 })
+    library.push(Track { file_path: "", title: "After the Rain", artist: "Paper Islands", album: "Low Tide", duration_s: 178.0 })
+    library.push(Track { file_path: "", title: "Night Bus", artist: "Milo North", album: "Transfers", duration_s: 251.0 })
+    library.push(Track { file_path: "", title: "Glass Harbour", artist: "Paper Islands", album: "Low Tide", duration_s: 196.0 })
+    library.push(Track { file_path: "", title: "Radio Silence", artist: "June Vale", album: "Shortwave", duration_s: 223.0 })
+    library.push(Track { file_path: "", title: "Blue Line", artist: "Milo North", album: "Transfers", duration_s: 185.0 })
+    library.push(Track { file_path: "", title: "Channel Seven", artist: "June Vale", album: "Shortwave", duration_s: 244.0 })
+    library.push(Track { file_path: "", title: "Breakwater", artist: "Paper Islands", album: "Low Tide", duration_s: 212.0 })
+    let data = Data {
+        audio: bloodkit.AudioPlayer.empty(), audio_error: "",
+        library: move library, queue: Vec.new(), next_id: 1u64, current: 0u64, cue_gen: 0u64,
+        seek_gen: 0u64, stalled_ticks: 0u32, end_requested: false,
+        elapsed: 0.0, started: false, playing: false, scrubbing: false, resume_after_interruption: false,
+    }
+    for i in 1u64..5u64 { enqueue(mut data, i) }
+    data
+}
+
+pub fn init_win() -> Win {
+    Win {
+        destination: "library", search: "", selected: bloodkit.SelectionSet.new(),
+        queue_selection: bloodkit.SelectionSet.new(), show_cover: false,
+    }
+}
+
+priv fn queue_ids(queue: Vec<Entry>) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.with_capacity(queue.len())
+    for entry in queue { ids.push(entry.id) }
+    ids
+}
+
+// Both a drop and its undo can arrive after playback consumed a row.
+// Keep only surviving IDs and leave later additions at the end.
+priv fn restore_order(mut data: Data, order: Vec<u64>) {
+    let current: std.Map<u64, Entry> = std.Map.new()
+    for row in data.queue { current.insert(row.id, row) }
+    let pending: Vec<Entry> = Vec.new()
+    for id in order {
+        if current.remove(id) is .Some(entry) { pending.push(entry) }
+    }
+    for row in data.queue {
+        if current.contains(row.id) { pending.push(row) }
+    }
+    data.queue = move pending
+}
+
+priv fn cue(mut data: Data, track: u64) needs { bloodkit.BkHost } {
+    bloodkit.audio_close(mut data.audio)
+    data.audio_error = ""
+    // Even a restart of the same song invalidates seeks from the previous cue.
+    data.cue_gen = data.cue_gen + 1u64
+    data.seek_gen = 0u64
+    data.stalled_ticks = 0u32
+    data.end_requested = false
+    data.current = track
+    data.elapsed = 0.0
+    data.scrubbing = false
+}
+
+priv fn advance(mut data: Data) needs { bloodkit.BkHost } {
+    if data.queue.len() > 0u64 {
+        try {
+            let entry = data.queue.remove(0u64)?
+            cue(mut data, entry.track)
+        } catch { std.NotFound { .. } => return }
+    } else {
+        cue(mut data, (data.current + 1u64) % data.library.len())
+    }
+}
+
+priv fn fail_audio(mut data: Data, reason: str) needs { bloodkit.BkHost } {
+    bloodkit.audio_close(mut data.audio)
+    data.audio_error = reason.clone()
+    data.stalled_ticks = 0u32
+    data.end_requested = false
+    data.playing = false
+    data.scrubbing = false
+    data.resume_after_interruption = false
+}
+
+// Output latency can put the native clock just behind zero after a seek.
+priv fn position(seconds: f32, duration: f32) -> f32 {
+    if seconds < 0.0 { 0.0 } else if seconds > duration { duration } else { seconds }
+}
+
+// A cue owns exactly one handle. Stop and Clear leaves the track selected,
+// so a later Play or seek may have to reopen it.
+priv fn sync_audio(mut data: Data, was_playing: bool) needs { bloodkit.BkHost } {
+    if data.library[data.current].file_path == "" { return }
+    let opening = data.audio.id == 0u32
+    if opening {
+        if bloodkit.AudioPlayer.open(data.library[data.current].file_path) is .Some(player) {
+            data.audio = move player
+            data.audio_error = ""
+        } else {
+            fail_audio(mut data, "Can’t open this audio file. Check that it exists and is in a supported format.")
+            return
+        }
+        if data.elapsed > 0.0 { bloodkit.audio_seek(data.audio, data.elapsed.to_f64()) }
+    }
+    if data.playing && (opening || !was_playing) { bloodkit.audio_play(data.audio) }
+    if !data.playing && was_playing && !opening { bloodkit.audio_pause(data.audio) }
+    let status = bloodkit.audio_status(data.audio)
+    if !status.valid || status.duration <= 0.0 {
+        fail_audio(mut data, "Can’t play this audio file.")
+        return
+    }
+    data.library[data.current].duration_s = status.duration.to_f32()
+    if !data.playing && !data.scrubbing { data.elapsed = position(status.elapsed.to_f32(), status.duration.to_f32()) }
+}
+
+// Only accept status for the sampled cue and seek. Consuming EOF changes
+// the cue even when the next entry points to the very same file.
+priv fn audio_tick(mut data: Data, cue_gen: u64, seek_gen: u64, status: bloodkit.AudioStatus) -> bool needs { bloodkit.BkHost } {
+    if cue_gen != data.cue_gen || seek_gen != data.seek_gen || !data.playing || data.scrubbing { return false }
+    if !status.valid || status.duration <= 0.0 {
+        fail_audio(mut data, "Audio playback failed. Try opening the file again.")
+    } else if status.finished || data.end_requested {
+        advance(mut data)
+    } else if !status.playing {
+        // AVAudioPlayer can stop and rewind before its main-queue completion.
+        // Keep the last position and clock for two polls, then pause if still stopped.
+        if data.stalled_ticks < 2u32 {
+            data.stalled_ticks = data.stalled_ticks + 1u32
+            return false
+        }
+        data.stalled_ticks = 0u32
+        data.playing = false
+    } else {
+        data.stalled_ticks = 0u32
+        data.elapsed = position(status.elapsed.to_f32(), status.duration.to_f32())
+        data.library[data.current].duration_s = status.duration.to_f32()
+        return false
+    }
+    true
+}
+
+priv fn seek(mut data: Data, seconds: f32, commit: bool) needs { bloodkit.BkHost } {
+    let duration = data.library[data.current].duration_s
+    data.elapsed = position(seconds, duration)
+    data.scrubbing = !commit
+    data.stalled_ticks = 0u32
+    if commit && data.audio.id != 0u32 {
+        // Seeking replaces the native delegate, but later releases in this
+        // batch still target the same cue. Let a seek back cancel an end seek.
+        data.seek_gen = data.seek_gen + 1u64
+        data.end_requested = data.playing && seconds >= duration
+        bloodkit.audio_seek(data.audio, data.elapsed.to_f64())
+        let status = bloodkit.audio_status(data.audio)
+        if data.playing && status.valid && !status.playing && data.elapsed < duration {
+            bloodkit.audio_play(data.audio)
+        }
+    }
+}
+
+priv fn transport(mut data: Data, move cmd: bloodkit.MediaCommand) -> bool needs { bloodkit.BkHost } {
+    let was_playing = data.playing
+    let old_cue = data.cue_gen
+    let old_seek = data.seek_gen
+    let old_time = data.elapsed
+    // A sibling window may take over before a drag sends its release.
+    data.scrubbing = false
+    data.stalled_ticks = 0u32
+    match cmd {
+        .Play => { data.playing = true; data.resume_after_interruption = false }
+        .Pause => { data.playing = false; data.resume_after_interruption = false }
+        .TogglePlayPause => {
+            data.playing = !data.playing
+            data.resume_after_interruption = false
+        }
+        .Next => advance(mut data),
+        .Previous => {
+            let n = data.library.len()
+            cue(mut data, (data.current + n - 1u64) % n)
+        }
+        .Seek(seconds) => seek(mut data, seconds, true),
+        .InterruptionBegan => {
+            data.resume_after_interruption = data.playing
+            data.playing = false
+        }
+        .InterruptionEnded(should_resume) => {
+            if should_resume && data.resume_after_interruption { data.playing = true }
+            data.resume_after_interruption = false
+        }
+        .RouteUnplugged => { data.playing = false; data.resume_after_interruption = false }
+    }
+    if !data.playing { data.end_requested = false }
+    // A late interruption or pause must not republish a stopped track.
+    was_playing != data.playing || old_cue != data.cue_gen || old_seek != data.seek_gen || old_time != data.elapsed
+}
+
+// Only the first window claims on startup. The host forgets a closed owner,
+// so local transport actions always renew the claim, even during playback.
+priv fn claim_commands(mut data: Data, mut fx: bloodkit.Effects<Msg>) {
+    data.started = true
+    fx.media_commands(bloodkit.MEDIA_CMD_ALL)
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) needs { bloodkit.BkHost } {
+    let was_playing = data.playing
+    match msg {
+        .Startup => {
+            if !data.started { claim_commands(mut data, mut fx) }
+            return
+        }
+        .OpenFile => { fx.open_file("audio_file", "Open Audio File…"); return }
+        .FileOpened(path) => {
+            let title = try { std.path.file_name(path)? } catch { std.NotFound { .. } => path.clone() }
+            let i = data.library.len()
+            data.library.push(Track { title, artist: "Local File", album: "On Device", duration_s: 0.0, file_path: move path })
+            win.search = ""
+            win.selected.set_single("song_${i}")
+            cue(mut data, i)
+            data.playing = false
+            data.resume_after_interruption = false
+            claim_commands(mut data, mut fx)
+        }
+        .RetryFile => {
+            if data.audio_error == "" { return }
+            cue(mut data, data.current)
+            claim_commands(mut data, mut fx)
+        }
+        .OpenCover => { win.show_cover = true; return }
+        .CloseCover => { win.show_cover = false; return }
+        .Enqueue(i) => { enqueue(mut data, i); return }
+        .Reorder(order) => {
+            let before = queue_ids(data.queue)
+            restore_order(mut data, order)
+            let after = queue_ids(data.queue)
+            if before != after {
+                fx.undo("Reorder Up Next", .RestoreOrder(move before), .RestoreOrder(move after))
+            }
+            return
+        }
+        .RestoreOrder(order) => { restore_order(mut data, order); return }
+        .StopAndClear => {
+            data.queue = Vec.new()
+            win.queue_selection = bloodkit.SelectionSet.new()
+            win.show_cover = false
+            data.playing = false
+            data.resume_after_interruption = false
+            bloodkit.audio_stop(data.audio)
+            cue(mut data, data.current)
+            fx.stop("playback")
+            fx.clear_now_playing()
+            return
+        }
+        .PlayTrack(i) => {
+            claim_commands(mut data, mut fx)
+            cue(mut data, i)
+            data.playing = true
+            data.resume_after_interruption = false
+        }
+        .Media(cmd) => {
+            let claim = cmd is .Play || cmd is .Next || cmd is .Previous ||
+                (cmd is .TogglePlayPause && !was_playing) || (cmd is .Seek(_) && was_playing)
+            if !transport(mut data, move cmd) && !claim { return }
+            if claim { claim_commands(mut data, mut fx) }
+        }
+        .Remote(cmd) => {
+            // An event queued before a handoff must not take ownership back.
+            if !transport(mut data, move cmd) { return }
+        }
+        .CoverSeek(cue_gen, seconds) => {
+            if cue_gen != data.cue_gen { return }
+            seek(mut data, seconds, true)
+            if data.playing { claim_commands(mut data, mut fx) }
+        }
+        .Scrub(cue_gen, at, done) => {
+            if cue_gen != data.cue_gen { return }
+            seek(mut data, at * data.library[data.current].duration_s, done)
+            if !done { return }
+            if data.playing { claim_commands(mut data, mut fx) }
+        }
+        .Tick => {
+            // The system extrapolates elapsed time between transport changes.
+            if !data.playing || data.scrubbing { return }
+            if data.library[data.current].file_path != "" {
+                let cue_gen = data.cue_gen
+                let seek_gen = data.seek_gen
+                let status = bloodkit.audio_status(data.audio)
+                if !audio_tick(mut data, cue_gen, seek_gen, status) { return }
+            } else {
+                data.elapsed = data.elapsed + 1.0
+                if data.elapsed < data.library[data.current].duration_s { return }
+                advance(mut data)
+            }
+        }
+    }
+
+    if data.audio_error == "" || data.playing { sync_audio(mut data, was_playing) }
+    if data.playing != was_playing {
+        if data.playing { fx.every("playback", 1000u32, .Tick) }
+        else { fx.stop("playback") }
+    }
+    if data.audio_error != "" { fx.clear_now_playing(); return }
+    let t = data.library[data.current]
+    fx.now_playing(t.title, t.artist, t.album, t.duration_s.to_f64(), data.elapsed.to_f64(), data.playing)
+}

@@ -1,0 +1,243 @@
+/// 10,000-Item Declarative BloodKit app for scripts/bench-ios-scenarios.sh.
+/// Matches scripts/bench-ios-scenarios/uikit_app/main.m 1-to-1 in content,
+/// controls, chrome, and search filtering.
+namespace iosbench
+
+pub struct Item {
+    pub id: str
+    pub title: str
+    pub title_lower: str
+    pub subtitle: str
+    pub value: str
+    pub location: str
+    pub schedule: str
+    pub notes: str
+    pub favorite: bool
+    pub sunlight: f32
+    pub watered_count: u32
+}
+
+pub struct Data {
+    pub items: Vec<Item>
+}
+
+pub struct Win {
+    pub tab: str
+    pub path: bloodkit.NavPath
+    pub open_idx: u64
+    pub query: str
+    pub filtered_query: str
+    pub filtered: Vec<u64>
+    pub sheet_open: bool
+    pub draft_title: str
+    pub draft_subtitle: str
+    pub draft_favorite: bool
+    pub draft_interval: f64
+    pub draft_priority: f32
+}
+
+pub enum Msg {
+    Open(u64),
+    OpenSheet,
+    SaveSheet,
+    CancelSheet,
+    MarkWatered(u64),
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    bloodkit.bytes_to_str_lossy(out.view_of(), out.len())
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 { return true }
+    let hlen = hay.len()
+    if nlen > hlen { return false }
+    let first = needle.byte(0u64)
+    let limit = hlen - nlen + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        if hay.byte(i) == first {
+            let j: u64 = 1u64
+            while j < nlen && hay.byte(i + j) == needle.byte(j) {
+                j = j + 1u64
+            }
+            if j == nlen { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn species_name(idx: u64) -> str {
+    let k = idx % 10u64
+    if k == 0u64 { return "Monstera Deliciosa" }
+    if k == 1u64 { return "Philodendron Birkin" }
+    if k == 2u64 { return "Calathea Orbifolia" }
+    if k == 3u64 { return "Fiddle Leaf Fig" }
+    if k == 4u64 { return "Boston Fern" }
+    if k == 5u64 { return "Snake Plant" }
+    if k == 6u64 { return "String of Pearls" }
+    if k == 7u64 { return "Rubber Tree" }
+    if k == 8u64 { return "Peace Lily" }
+    "Alocasia Polly"
+}
+
+pub fn init_data() -> Data {
+    let items: Vec<Item> = Vec.with_capacity(10000u64)
+    for i in 0..10000u64 {
+        let n = i + 1u64
+        let bed = (i % 50u64) + 1u64
+        let days = (i % 14u64) + 1u64
+        let title = "${species_name(i)} - Bed ${bed} #${n}"
+        let title_lower = ascii_lower(title)
+        items.push(Item {
+            id: "item_${i}",
+            title: move title,
+            title_lower: move title_lower,
+            subtitle: "Water every ${days} days • Indoor",
+            value: "#${n}",
+            location: "Bed ${bed} • Indoor",
+            schedule: "Every ${days} days",
+            notes: "Keep soil lightly moist and place in bright indirect sunlight. Rotate pot every two weeks for even growth.",
+            favorite: (i % 5u64) == 0u64,
+            sunlight: ((i % 10u64).to_f32() + 1.0) / 10.0,
+            watered_count: 0u32,
+        })
+    }
+    Data { items: move items }
+}
+
+pub fn init_win() -> Win {
+    Win {
+        tab: "items",
+        path: bloodkit.NavPath.new(),
+        open_idx: 0u64,
+        query: "",
+        filtered_query: "",
+        filtered: Vec.new(),
+        sheet_open: false,
+        draft_title: "",
+        draft_subtitle: "",
+        draft_favorite: false,
+        draft_interval: 7.0,
+        draft_priority: 0.5,
+    }
+}
+
+priv fn sync_filter(data: Data, mut win: Win) {
+    if win.query == win.filtered_query { return }
+    win.filtered_query = win.query.clone()
+    win.filtered = Vec.new()
+    if win.query.len() == 0u64 { return }
+    let q = ascii_lower(win.query)
+    for i in 0..data.items.len() {
+        if str_contains(data.items[i].title_lower, q) {
+            win.filtered.push(i)
+        }
+    }
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Items")
+    app.active_destination(mut win.tab)
+    app.nav_path(mut win.path)
+
+    app.destination("items", "Items", "leaf.fill") { d =>
+        d.search(mut win.query, "Search 10,000 items")
+        d.toolbar_button("tb_new", "New", "plus", .Plain, .OpenSheet)
+
+        sync_filter(data, mut win)
+        let has_q = win.query.len() > 0u64
+        let count = if has_q { win.filtered.len() } else { data.items.len() }
+        if count == 0u64 {
+            d.empty_state_plain("magnifyingglass", "No Matches", "Try a different search term.")
+        } else {
+            d.virtual_list("items_list", count) { r =>
+                let idx = if has_q { win.filtered[r.index] } else { r.index }
+                let it = data.items[idx]
+                r.id(it.id)
+                r.icon("leaf.fill", .Green)
+                r.title(it.title)
+                r.subtitle(it.subtitle)
+                r.value(it.value)
+                r.chevron(true)
+                r.on_tap(.Open(idx))
+            }
+        }
+
+        if !win.path.is_empty() && win.open_idx < data.items.len() {
+            let idx = win.open_idx
+            let title = data.items[idx].title.clone()
+            d.pushed_page("detail", title) { p =>
+                p.form { f =>
+                    f.section("Details") { s =>
+                        s.value("Name", data.items[idx].title)
+                        s.value("Location", data.items[idx].location)
+                        s.value("Schedule", data.items[idx].schedule)
+                        s.switch("det_fav", "Favorite", mut data.items[idx].favorite)
+                        s.slider("det_sun", "Sunlight", mut data.items[idx].sunlight, 0.0, 1.0)
+                    }
+                    f.section("Notes") { s =>
+                        s.paragraph(data.items[idx].notes)
+                        s.button("det_water", "Mark Watered", .MarkWatered(idx))
+                    }
+                }
+            }
+        }
+    }
+
+    if win.sheet_open {
+        app.sheet("new_item", "New Item") { sh =>
+            sh.detent_medium()
+            sh.detent_large()
+            sh.cancel(.CancelSheet)
+            sh.confirm("checkmark", win.draft_title.len() > 0u64, .SaveSheet)
+            sh.form { f =>
+                f.section("Item") { s =>
+                    s.text_field("sh_title", "Title", mut win.draft_title, "Plant name")
+                    s.text_field("sh_sub", "Subtitle", mut win.draft_subtitle, "Care notes")
+                    s.switch("sh_fav", "Favorite", mut win.draft_favorite)
+                    s.stepper("sh_int", "Interval (days)", mut win.draft_interval, 1.0, 30.0, 1.0)
+                    s.slider("sh_pri", "Priority", mut win.draft_priority, 0.0, 1.0)
+                }
+            }
+        }
+    }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = fx
+    match msg {
+        .Open(idx) => {
+            if idx < data.items.len() {
+                win.open_idx = idx
+                win.path.push(data.items[idx].id.clone(), data.items[idx].title.clone())
+            }
+        }
+        .OpenSheet => {
+            win.draft_title = ""
+            win.draft_subtitle = ""
+            win.draft_favorite = false
+            win.draft_interval = 7.0
+            win.draft_priority = 0.5
+            win.sheet_open = true
+        }
+        .SaveSheet => {
+            win.sheet_open = false
+        }
+        .CancelSheet => {
+            win.sheet_open = false
+        }
+        .MarkWatered(idx) => {
+            if idx < data.items.len() {
+                data.items[idx].watered_count = data.items[idx].watered_count + 1u32
+            }
+        }
+    }
+}

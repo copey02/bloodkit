@@ -1,0 +1,478 @@
+namespace log
+
+priv fn dispatch(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>, mut fx: bloodkit.Effects<Msg>) {
+    draw(mut data, mut win, mut app)
+    for msg in move std.mem.take(mut app.emitted) { on(mut data, mut win, move msg, mut fx) }
+}
+
+priv fn read_result(mut data: Data, mut win: Win, state: bloodkit.DataLoadState, text: str, error: str) -> bloodkit.Effects<Msg> {
+    let app = bloodkit.App.for_test<Msg>()
+    app.inputs.storage.reads.push(bloodkit.DataLoadResult { key: "store", state, text: text.clone(), error: error.clone() })
+    let fx = bloodkit.Effects.new<Msg>()
+    dispatch(mut data, mut win, mut app, mut fx)
+    fx
+}
+
+priv fn launch(mut data: Data, mut win: Win, state: bloodkit.DataLoadState, text: str, error: str) -> bloodkit.Effects<Msg> {
+    let startup = bloodkit.App.for_test<Msg>()
+    startup.inputs.is_startup = true
+    let fx = bloodkit.Effects.new<Msg>()
+    dispatch(mut data, mut win, mut startup, mut fx)
+    assert(fx.cmds.len() == 1u64 && fx.cmds[0].kind == bloodkit.UI_FX_LOAD_DATA)
+    assert(fx.cmds[0].a == "store" && fx.cmds[0].b == "roast_log.json")
+    read_result(mut data, mut win, state, text, error)
+}
+
+priv fn assert_save(fx: bloodkit.Effects<Msg>, data: Data) {
+    let last = fx.cmds[fx.cmds.len() - 1u64]
+    assert(last.kind == bloodkit.UI_FX_SAVE_DATA && last.a == "store" && last.b == "roast_log.json")
+    assert(last.c == std.json.encode(data.journal))
+}
+
+test "only a missing file seeds and writes four samples once across windows" {
+    let data = init_data()
+    let win = init_win()
+    let fx = launch(mut data, mut win, .Missing, "", "")
+    assert(data.storage is .Ready && data.journal.next_id == 5u64 && data.journal.roasts.len() == 4u64)
+    assert(data.journal.roasts[0].origin == "Ethiopian Yirgacheffe")
+    assert(fx.cmds.len() == 1u64)
+    assert_save(fx, data)
+    let other = init_win()
+    on(mut data, mut other, .Start, mut fx)
+    assert(fx.cmds.len() == 1u64)
+}
+
+test "valid JSON round trips without a startup write and an empty journal stays empty" {
+    let journal = samples(1800000000.0)
+    journal.roasts[1].notes = "Crème brûlée, café"
+    for empty in [false, true] {
+        if empty { journal.roasts = Vec.new() }
+        let json = std.json.encode(journal)
+        let data = init_data()
+        let win = init_win()
+        let fx = launch(mut data, mut win, .Ok, json, "")
+        assert(data.storage is .Ready && fx.cmds.len() == 0u64)
+        assert(std.json.encode(data.journal) == json)
+        on(mut data, mut win, .NewRoast, mut fx)
+        assert(win.draft is .Some(_))
+    }
+}
+
+priv fn assert_paused(state: bloodkit.DataLoadState, json: str, error: str, expected: str) {
+    let data = init_data()
+    let win = init_win()
+    let fx = launch(mut data, mut win, state, json, error)
+    assert(data.storage is .Paused(reason) && std.text.contains(reason, expected))
+    let other = init_win()
+    on(mut data, mut other, .Start, mut fx)
+    on(mut data, mut other, .NewRoast, mut fx)
+    on(mut data, mut other, .RetrySave, mut fx)
+    on(mut data, mut win, .Replay(data.store_revision, 1u64, .Insert(blank_roast(0.0))), mut fx)
+    assert(other.draft is .None && data.journal.roasts.len() == 0u64 && fx.cmds.len() == 0u64)
+}
+
+test "empty and unreadable files pause autosave with the specific reason" {
+    assert_paused(.Empty, "", "", "roast_log.json is empty.")
+    for reason in ["Invalid UTF-8.", "Permission denied."] {
+        assert_paused(.Error, "", reason, reason)
+    }
+}
+
+test "malformed JSON and unknown fields in either record pause autosave" {
+    let saved = std.json.encode(samples(0.0))
+    for json in ["{", "", "null", "{}", r#"{"next_id":1,"roasts":[],"future":true}"#,
+        saved.replace(r#""notes":"#, r#""future":1,"notes":"#)] {
+        assert_paused(.Ok, json, "", "Invalid JSON")
+    }
+}
+
+test "zero duplicate out-of-range and exhausted IDs pause autosave" {
+    let j = samples(0.0)
+    j.roasts[3].id = 0u64
+    assert_paused(.Ok, std.json.encode(j), "", "zero")
+    j.roasts[3].id = 2u64
+    assert_paused(.Ok, std.json.encode(j), "", "Duplicate roast ID 2")
+    j.roasts[3].id = j.next_id
+    assert_paused(.Ok, std.json.encode(j), "", "below next_id")
+    j.roasts = Vec.new()
+    for next in [0u64, std.u64.MAX] {
+        j.next_id = next
+        assert_paused(.Ok, std.json.encode(j), "", "Invalid next_id")
+    }
+}
+
+priv fn tap(mut data: Data, mut win: Win, id: str) -> bloodkit.Effects<Msg> {
+    let app = bloodkit.App.for_test<Msg>()
+    app.inputs.shown_dest_id = "journal"
+    app.inputs.clicked_id = id.clone()
+    let fx = bloodkit.Effects.new<Msg>()
+    dispatch(mut data, mut win, mut app, mut fx)
+    fx
+}
+
+test "reset writes only after confirmation and an intervening retry invalidates the prompt" {
+    let data = init_data()
+    let win = init_win()
+    let _ = launch(mut data, mut win, .Empty, "", "")
+    let request = tap(mut data, mut win, "reset")
+    assert(request.cmds.len() == 1u64 && request.cmds[0].kind == bloodkit.UI_FX_CONFIRM_DESTRUCT)
+    let other = init_win()
+    let retry = tap(mut data, mut other, "retry_load")
+    assert(retry.cmds.len() == 1u64 && retry.cmds[0].kind == bloodkit.UI_FX_LOAD_DATA)
+    let fx = read_result(mut data, mut other, .Error, "", "Permission denied.")
+    on(mut data, mut win, request.msgs[0].clone(), mut fx)
+    assert(fx.cmds.len() == 0u64 && data.storage is .Paused(_))
+    let fresh = tap(mut data, mut win, "reset")
+    on(mut data, mut win, fresh.msgs[0].clone(), mut fx)
+    assert(data.storage is .Ready && data.journal.roasts.len() == 4u64 && fx.cmds.len() == 1u64)
+    assert_save(fx, data)
+}
+
+test "retry load reopens the repaired journal and enables autosave" {
+    let data = init_data()
+    let win = init_win()
+    let _ = launch(mut data, mut win, .Ok, "{", "")
+    let _ = tap(mut data, mut win, "retry_load")
+    let fx = read_result(mut data, mut win, .Ok, std.json.encode(samples(100.0)), "")
+    assert(fx.cmds.len() == 0u64 && data.storage is .Ready)
+    on(mut data, mut win, .Delete(data.journal.roasts[1].clone()), mut fx)
+    assert_save(fx, data)
+}
+
+priv fn saved(mut data: Data, mut win: Win, ok: bool, error: str) {
+    let app = bloodkit.App.for_test<Msg>()
+    app.inputs.storage.saves.push(bloodkit.DataSaveResult { key: "store", ok, error: error.clone() })
+    let fx = bloodkit.Effects.new<Msg>()
+    dispatch(mut data, mut win, mut app, mut fx)
+    assert(fx.cmds.len() == 0u64)
+}
+
+test "failed saves preserve edits and the retry button writes the latest journal" {
+    let data = init_data()
+    let win = init_win()
+    let _ = launch(mut data, mut win, .Missing, "", "")
+    saved(mut data, mut win, false, "Disk full.")
+    assert(data.storage is .SaveFailed(reason) && reason == "Disk full.")
+    let old = data.journal.roasts[0].clone()
+    let updated = old.clone()
+    updated.notes = "Blueberry"
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .Edit(old, updated), mut fx)
+    assert_save(fx, data)
+    saved(mut data, mut win, false, "Read-only volume.")
+    assert(data.storage is .SaveFailed(reason) && reason == "Read-only volume.")
+    let retry = tap(mut data, mut win, "retry_save")
+    assert(data.journal.roasts[0].notes == "Blueberry" && retry.cmds.len() == 1u64)
+    assert_save(retry, data)
+    saved(mut data, mut win, true, "")
+    assert(data.storage is .Ready && data.journal.roasts[0].notes == "Blueberry")
+}
+
+priv fn add_roast(mut data: Data, mut win: Win) -> bloodkit.Effects<Msg> {
+    let app = bloodkit.App.for_test<Msg>()
+    app.inputs.shortcut_key = "n"
+    app.inputs.shortcut_mods = bloodkit.MOD_CMD
+    let fx = bloodkit.Effects.new<Msg>()
+    dispatch(mut data, mut win, mut app, mut fx)
+    assert(win.draft is .Some(_))
+    if win.draft is .Some(draft) {
+        let roast = draft.clone()
+        roast.origin = "Rwanda Gakenke"
+        win.draft = .Some(roast)
+    }
+    on(mut data, mut win, .Add, mut fx)
+    fx
+}
+
+test "adding the last safe ID leaves a readable journal and the next draft stays open" {
+    let j = samples(0.0)
+    j.next_id = std.u64.MAX - 2u64
+    let data = init_data()
+    let win = init_win()
+    let _ = launch(mut data, mut win, .Ok, std.json.encode(j), "")
+    let add = add_roast(mut data, mut win)
+    assert_save(add, data)
+    let reopened = init_data()
+    let other = init_win()
+    let _ = launch(mut reopened, mut other, .Ok, add.cmds[1].c, "")
+    assert(reopened.storage is .Ready && reopened.journal.next_id == std.u64.MAX - 1u64)
+    let refused = add_roast(mut reopened, mut other)
+    assert(refused.cmds.len() == 1u64 && refused.cmds[0].kind == bloodkit.UI_FX_ALERT)
+    assert(other.draft is .Some(_) && reopened.journal.roasts.len() == 5u64)
+}
+
+priv fn replay(mut data: Data, mut win: Win, fx: bloodkit.Effects<Msg>, index: u64) {
+    assert(fx.cmds[0].kind == bloodkit.UI_FX_UNDO && fx.msgs.len() == 2u64)
+    let result = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, fx.msgs[index].clone(), mut result)
+    assert(result.cmds.len() == 1u64 && result.msgs.len() == 0u64)
+    assert_save(result, data)
+}
+
+test "undo and redo add edit and delete preserve IDs and persist without nested undo" {
+    let data = init_data()
+    let win = init_win()
+    let _ = launch(mut data, mut win, .Missing, "", "")
+    let add = add_roast(mut data, mut win)
+    assert(win.draft is .None && win.selected.contains("roast_5"))
+    replay(mut data, mut win, add, 0u64)
+    assert(data.journal.roasts.len() == 4u64 && data.journal.next_id == 6u64)
+    assert(data.removed_by.lookup(5u64) == .Some(data.undo_id))
+    replay(mut data, mut win, add, 1u64)
+    assert(data.removed_by.len() == 0u64)
+    let old = data.journal.roasts[4].clone()
+    assert(old.id == 5u64 && old.origin == "Rwanda Gakenke")
+    let updated = old.clone()
+    updated.rating = 5.0
+    let edit = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .Edit(old.clone(), updated.clone()), mut edit)
+    replay(mut data, mut win, edit, 0u64)
+    assert(data.journal.roasts[4] == old)
+    replay(mut data, mut win, edit, 1u64)
+    assert(data.journal.roasts[4] == updated)
+    let del = tap(mut data, mut win, "delete_5")
+    assert(data.journal.roasts.len() == 4u64 && win.path.is_empty())
+    replay(mut data, mut win, del, 0u64)
+    assert(data.journal.roasts[4] == updated)
+    replay(mut data, mut win, del, 1u64)
+    assert(data.journal.roasts.len() == 4u64)
+    assert(data.undo_id == 3u64 && data.retired_undos.len() == 0u64)
+    assert(data.removed_by.lookup(5u64) == .Some(data.undo_id))
+}
+
+priv fn reject_replay(mut data: Data, mut win: Win, action: bloodkit.Effects<Msg>, index: u64) {
+    let before = std.json.encode(data.journal)
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, action.msgs[index].clone(), mut fx)
+    assert(fx.cmds.len() == 0u64 && fx.msgs.len() == 0u64)
+    assert(std.json.encode(data.journal) == before)
+}
+
+priv fn check_stale_restore(undo_add: bool) {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let _ = launch(mut data, mut a, .Missing, "", "")
+    let action = bloodkit.Effects.new<Msg>()
+    if undo_add {
+        let draft = blank_roast(100.0)
+        draft.origin = "Old"
+        a.draft = .Some(draft)
+        on(mut data, mut a, .Add, mut action)
+    } else {
+        on(mut data, mut a, .Delete(data.journal.roasts[0].clone()), mut action)
+        replay(mut data, mut a, action, 0u64)
+    }
+    let old = data.journal.roasts[data.journal.roasts.len() - 1u64].clone()
+    assert(old.id == if undo_add { 5u64 } else { 1u64 })
+    let latest = old.clone()
+    latest.origin = "Latest"
+    let edit = bloodkit.Effects.new<Msg>()
+    on(mut data, mut b, .Edit(old, latest.clone()), mut edit)
+    let deletion = bloodkit.Effects.new<Msg>()
+    on(mut data, mut b, .Delete(latest.clone()), mut deletion)
+    assert_save(deletion, data)
+
+    let remove = if undo_add { 0u64 } else { 1u64 }
+    reject_replay(mut data, mut a, action, remove)
+    assert(data.retired_undos.len() == 1u64)
+    reject_replay(mut data, mut a, action, 1u64 - remove)
+    assert(find(data, row_id(latest.id)) is .None)
+    replay(mut data, mut b, deletion, 0u64)
+    assert(find(data, row_id(latest.id)) is .Some(i) && data.journal.roasts[i] == latest)
+}
+
+test "a rejected undo add cannot redo over another window's deletion" {
+    check_stale_restore(true)
+}
+
+test "a rejected redo delete cannot undo over another window's deletion" {
+    check_stale_restore(false)
+}
+
+test "only the window that removed the roast last can restore it" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let _ = launch(mut data, mut a, .Missing, "", "")
+    let roast = data.journal.roasts[0].clone()
+    let first = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .Delete(roast.clone()), mut first)
+    replay(mut data, mut a, first, 0u64)
+    let last = bloodkit.Effects.new<Msg>()
+    on(mut data, mut b, .Delete(roast), mut last)
+    reject_replay(mut data, mut a, first, 0u64)
+    replay(mut data, mut b, last, 0u64)
+    assert(data.removed_by.len() == 0u64)
+}
+
+test "a pause blocks replay and a reset or reload invalidates it even for identical samples" {
+    for reset in [true, false] {
+        let data = init_data()
+        let win = init_win()
+        let _ = launch(mut data, mut win, .Missing, "", "")
+        let roast = data.journal.roasts[0].clone()
+        let deletion = bloodkit.Effects.new<Msg>()
+        on(mut data, mut win, .Delete(roast.clone()), mut deletion)
+        replay(mut data, mut win, deletion, 0u64)
+        data.storage = .Paused("Read error")
+        reject_replay(mut data, mut win, deletion, 1u64)
+        assert(data.retired_undos.len() == 0u64)
+        let fx = bloodkit.Effects.new<Msg>()
+        if reset {
+            on(mut data, mut win, .ResetSamples(data.load_attempt), mut fx)
+        } else {
+            on(mut data, mut win, .RetryLoad, mut fx)
+            let _ = read_result(mut data, mut win, .Ok, std.json.encode(samples(0.0)), "")
+        }
+        assert(data.storage is .Ready && data.journal.roasts[0] == roast)
+        reject_replay(mut data, mut win, deletion, 1u64)
+        assert(data.retired_undos.len() == 1u64)
+    }
+}
+
+test "redo cannot overwrite another window's edit after undo failed" {
+    let data = init_data()
+    let a = init_win()
+    let b = init_win()
+    let _ = launch(mut data, mut a, .Missing, "", "")
+    let old = data.journal.roasts[0].clone()
+    let updated = old.clone()
+    updated.drop_c = 205.0
+    let edit = bloodkit.Effects.new<Msg>()
+    on(mut data, mut a, .Edit(old.clone(), updated.clone()), mut edit)
+    let peer = bloodkit.Effects.new<Msg>()
+    on(mut data, mut b, .Edit(updated, old.clone()), mut peer)
+    assert_save(peer, data)
+    reject_replay(mut data, mut a, edit, 0u64)
+    reject_replay(mut data, mut a, edit, 1u64)
+    assert(data.journal.roasts[0] == old && old.drop_c == 198.0)
+}
+
+test "search and compact navigation keep the selected roast across width changes" {
+    let data = init_data()
+    let win = init_win()
+    let fx = launch(mut data, mut win, .Missing, "", "")
+    assert(visible(data.journal, "BERGAMOT")[0] == 0u64)
+    assert(visible(data.journal, "ETHIOPIAN").len() == 1u64)
+    assert(visible(data.journal, "light").len() == 2u64)
+    for compact in [true, false] {
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs.platform = bloodkit.PLATFORM_IOS
+        app.inputs.shown_dest_id = "journal"
+        app.inputs.is_compact = compact
+        app.inputs.clicked_id = if compact { "roasts::roast_1" } else { "roasts::roast_3" }
+        dispatch(mut data, mut win, mut app, mut fx)
+        let rid = if compact { "roast_1" } else { "roast_3" }
+        assert(win.selected.contains(rid) && win.path.top_id() == rid)
+    }
+    let fold = bloodkit.App.for_test<Msg>()
+    fold.inputs.platform = bloodkit.PLATFORM_IOS
+    fold.inputs.is_compact = true
+    draw(mut data, mut win, mut fold)
+    assert(fold.plan.destinations[0].detail_page.id == "roast_3")
+    assert(fold.plan.destinations[0].pushed_pages[0].id == "roast_3")
+}
+
+// Native text events identify the control by the FNV-1a hash of its ID.
+@overflow(wrap)
+priv fn text_event(id: str, text: str) -> bloodkit.UiTextInputEv {
+    let h = 2166136261u32
+    for i in 0..id.len() { h = (h ^ id.byte(i).to_u32()) * 16777619u32 }
+    bloodkit.UiTextInputEv { id_hash: h, text: text.clone(), submitted: false, edit_rev: 1u32 }
+}
+
+test "a bound notes edit registers once and stale actions from another window do nothing" {
+    let data = init_data()
+    let win = init_win()
+    let _ = launch(mut data, mut win, .Missing, "", "")
+    let old = data.journal.roasts[0].clone()
+    let _ = tap(mut data, mut win, "roasts::roast_1")
+    let app = bloodkit.App.for_test<Msg>()
+    app.inputs.text_evs.push(text_event("notes_1", "Peach and honey"))
+    let fx = bloodkit.Effects.new<Msg>()
+    dispatch(mut data, mut win, mut app, mut fx)
+    assert(fx.cmds.len() == 2u64 && data.journal.roasts[0].notes == "Peach and honey")
+    assert_save(fx, data)
+    let stale = bloodkit.Effects.new<Msg>()
+    let other = init_win()
+    on(mut data, mut other, .Delete(old.clone()), mut stale)
+    on(mut data, mut other, .Edit(old.clone(), data.journal.roasts[0].clone()), mut stale)
+    assert(stale.cmds.len() == 0u64 && stale.msgs.len() == 0u64)
+    replay(mut data, mut win, fx, 0u64)
+    assert(data.journal.roasts[0] == old)
+}
+
+priv fn notes_frame(platform: u32, field: str) -> bloodkit.App<Msg> {
+    let app = bloodkit.App.for_test<Msg>()
+    app.inputs.platform = platform
+    app.inputs.pane = "window"
+    app.inputs.shown_dest_id = "journal"
+    app.inputs.text_evs.push(text_event(field, "updated note"))
+    app
+}
+
+test "Mac selection change saves the outgoing inspector edit in the same frame" {
+    let data = init_data()
+    let win = init_win()
+    let _ = launch(mut data, mut win, .Missing, "", "")
+    win.selected.set_single("roast_1")
+    let second = data.journal.roasts[1].clone()
+    let app = notes_frame(bloodkit.PLATFORM_MACOS, "16i/journal\u{1f}notes_1")
+    app.inputs.clicked_id = "30p/journal\u{1f}roasts::roast_2"
+    let fx = bloodkit.Effects.new<Msg>()
+    dispatch(mut data, mut win, mut app, mut fx)
+    assert(win.selected.contains("roast_2") && app.binding_changed)
+    assert(data.journal.roasts[0].notes == "updated note" && data.journal.roasts[1] == second)
+    assert(fx.cmds.len() == 2u64 && fx.cmds[0].kind == bloodkit.UI_FX_UNDO)
+    assert_save(fx, data)
+    let redraw = bloodkit.App.for_test<Msg>()
+    draw(mut data, mut win, mut redraw)
+    assert(redraw.plan.destinations[0].detail_page.id == "roast_2")
+}
+
+test "compact Back saves the outgoing pushed edit in the same frame" {
+    let data = init_data()
+    let win = init_win()
+    let _ = launch(mut data, mut win, .Missing, "", "")
+    select_roast(mut win, data.journal.roasts[0])
+    let app = notes_frame(bloodkit.PLATFORM_IOS, "16n0/journal\u{1f}notes_1")
+    app.inputs.is_compact = true
+    app.inputs.shown_depth = 1u64
+    app.inputs.nav_popped = true
+    app.inputs.nav_shown_depth = 1u64
+    app.inputs.nav_new_depth = 0u64
+    let fx = bloodkit.Effects.new<Msg>()
+    dispatch(mut data, mut win, mut app, mut fx)
+    assert(win.path.is_empty() && app.binding_changed)
+    assert(data.journal.roasts[0].notes == "updated note")
+    assert(fx.cmds.len() == 2u64 && fx.cmds[0].kind == bloodkit.UI_FX_UNDO)
+    assert_save(fx, data)
+    let redraw = bloodkit.App.for_test<Msg>()
+    redraw.inputs.platform = bloodkit.PLATFORM_IOS
+    redraw.inputs.is_compact = true
+    draw(mut data, mut win, mut redraw)
+    assert(redraw.plan.destinations[0].pushed_pages.len() == 0u64)
+}
+
+test "Delete in the same frame as a final edit restores the updated notes on undo" {
+    let data = init_data()
+    let win = init_win()
+    let _ = launch(mut data, mut win, .Missing, "", "")
+    win.selected.set_single("roast_1")
+    let old = data.journal.roasts[0].clone()
+    let app = notes_frame(bloodkit.PLATFORM_MACOS, "16i/journal\u{1f}notes_1")
+    app.inputs.clicked_id = "18i/journal\u{1f}delete_1"
+    let fx = bloodkit.Effects.new<Msg>()
+    dispatch(mut data, mut win, mut app, mut fx)
+    assert(data.journal.roasts.len() == 3u64 && find(data, "roast_1") is .None)
+    assert(fx.cmds.len() == 4u64 && fx.msgs.len() == 4u64)
+    assert(fx.cmds[0].a == "Edit Roast" && fx.cmds[2].a == "Delete Roast")
+    assert_save(fx, data)
+    let undo = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, fx.msgs[2].clone(), mut undo)
+    assert(find(data, "roast_1") is .Some(i) && data.journal.roasts[i].notes == "updated note")
+    assert_save(undo, data)
+    on(mut data, mut win, fx.msgs[0].clone(), mut undo)
+    assert(find(data, "roast_1") is .Some(i) && data.journal.roasts[i] == old)
+}

@@ -1,0 +1,170 @@
+/// Text edits and Return keep their original owner until the binding reads them.
+namespace bloodkit
+
+priv fn text_owner_draw(mut history: str, mut win: ComposeWin, mut app: App<str>) {
+    app.page("compose", "Compose") { _ => }
+    app.sheet("edit", "Edit") { sh =>
+        sh.confirm("checkmark", true, "replace")
+        sh.form { f => f.section("") { s =>
+            s.text_field_submit("draft", "Draft", mut win.draft, "", "submit")
+            s.text_field_secure("secure", "Secure", mut win.secure, "")
+        } }
+    }
+    app.cover(if win.marked || app.inputs.viewport_w > 660.0 { "new" } else { "old" }) { c =>
+        c.form { f => f.section("") { s =>
+            s.text_area("area", "Area", mut win.area, 80.0)
+        } }
+    }
+}
+
+priv fn text_owner_on(mut history: str, mut win: ComposeWin, move msg: str, mut fx: Effects<str>) {
+    history = "${history}/${msg}(${win.draft})"
+    if msg == "replace" { win.marked = true; win.draft = "replacement" }
+}
+
+test "text_owner_keeps_the_live_edit_in_either_order_in_a_mixed_batch" {
+    provide { BkHost, TextTestHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Text", 402.0, 874.0)))
+        defer { window_destroy(host.win) }
+        let mac = AppController.create(WindowConfig.headless("Text", 600.0, 600.0))
+        defer { window_destroy(mac.win) }
+        for platform in [PLATFORM_IOS, PLATFORM_IPADOS, PLATFORM_MACOS] {
+            for old_last in [true, false] {
+                let ios = is_uikit_platform(platform)
+                let h = if ios { host.win.handle } else { mac.win.handle }
+                let rt = UiWindowRuntime.new("Text", "dev.bloodkit.test.owner")
+                rt.platform = platform
+                rt.sheet_surface = 9u32
+                rt.cover_surface = 8u32
+                let ti = rt_ensure_text_field(mut rt, ui_pane_key("h/edit", UI_CTRL_TEXT_FIELD, "draft"), "before", .Sheet)
+                let area = rt_ensure_text_field(mut rt, ui_pane_key("c/old", UI_CTRL_TEXT_AREA, "area"), "", .Cover)
+                let q = UiMsgQueue.new<str>()
+                for stale in [!old_last, old_last] {
+                    if stale { send_text(h, "draft", "retired", false, 11u32, "h/edit", 7u32) }
+                    else { send_text(h, "draft", "live", false, 12u32, "h/edit", 9u32) }
+                }
+                send_text(h, "secure", "discard", false, 13u32, "h/edit", 7u32)
+                send_text(h, "area", "current", false, 14u32, "c/old", if ios { 8u32 } else { h.to_u32() })
+                if ios { send_text(h, "area", "old", false, 15u32, "c/old", 6u32) }
+                let inp = if ios {
+                    let events = window_poll(mut host.win, 0u32)
+                    ui_ingest_events_ios(mut rt, mut q, host, events.view_of())
+                } else {
+                    let events = window_poll(mut mac.win, 0u32)
+                    ui_ingest_events(mut rt, mut q, mut mac, events.view_of(), false)
+                }
+                let app = ui_app_for_press(mut q, inp)
+                let win = compose_win()
+                let history = ""
+                text_owner_draw(mut history, mut win, mut app)
+                assert(win.draft == "live" && win.secure == "" && win.area == "current")
+                assert(rt.text_fields[ti].edit_rev == 12u32 && rt.text_fields[ti].ios_st.edit_rev == 12u32)
+                assert(rt.text_fields[area].edit_rev == 14u32 && rt.text_fields[area].ios_st.edit_rev == 14u32)
+            }
+        }
+    }
+}
+
+test "text_owner_drops_a_return_after_an_action_replaces_the_parent" {
+    provide { BkHost, TextTestHost } {
+        for replace in [false, true] {
+            let (bx, confirm) = control_parent_scene("", false, false)
+            defer { window_destroy(bx.host.win) }
+            let h = bx.host.win.handle
+            let ti = rt_ensure_text_field(mut bx.rt, ui_pane_key("h/edit", UI_CTRL_TEXT_FIELD, "draft"), "before", .Sheet)
+            send_text(h, "draft", "typed", false, 31u32, "h/edit", 7u32)
+            if replace { TextTestHost.push(TextTestHost.slot(h), confirm) }
+            send_text(h, "draft", "sent", true, 32u32, "h/edit", 7u32)
+            let batch = window_poll(mut bx.host.win, 0u32)
+            let _ = ui_ios_frame(mut bx, batch.view_of(), text_owner_draw, text_owner_on)
+            assert(bx.data == if replace { "old/replace(typed)" } else { "old/submit(sent)" })
+            assert(bx.win_state.draft == if replace { "replacement" } else { "sent" })
+            assert(bx.rt.text_fields[ti].edit_rev == if replace { 31u32 } else { 32u32 })
+        }
+    }
+}
+
+test "text_owner_rechecks_return_across_a_background_resize_and_poll_boundary" {
+    provide { BkHost, TextTestHost, MediaTestHost } {
+        for width in [420.0f32, 1024.0] {
+            let (bx, _) = control_parent_scene("", false, false)
+            defer { window_destroy(bx.host.win) }
+            let h = bx.host.win.handle
+            let ti = rt_ensure_text_field(mut bx.rt, ui_pane_key("h/edit", UI_CTRL_TEXT_FIELD, "draft"), "before", .Sheet)
+            let size = Event.zero()
+            size.kind = EV_RESIZE
+            size.x = width
+            size.y = 874.0
+            TextTestHost.push(TextTestHost.slot(h), size)
+            for _ in 0..63 { TextTestHost.push(TextTestHost.slot(h), Event.zero()) }
+            send_text(h, "draft", "old", true, 33u32, "h/edit", 7u32)
+            let first = window_poll(mut bx.host.win, 0u32)
+            assert(first.len() == 64u64)
+            MediaTestHost.background_tick(h, 1u32)
+            let _ = ui_ios_frame(mut bx, first.view_of(), text_owner_draw, text_owner_on)
+            MediaTestHost.background_tick(h, 0u32)
+            let second = window_poll(mut bx.host.win, 0u32)
+            assert(second.len() == 1u64 && second[0].kind == EV_NATIVE_TEXT_SUBMITTED)
+            let _ = ui_ios_frame(mut bx, second.view_of(), text_owner_draw, text_owner_on)
+            assert(bx.data == if width > 660.0 { "old" } else { "old/submit(old)" })
+            assert(bx.win_state.draft == if width > 660.0 { "before" } else { "old" })
+            assert(bx.rt.text_fields[ti].ios_st.edit_rev == if width > 660.0 { 0u32 } else { 33u32 })
+        }
+    }
+}
+
+test "text_owner_delivery_and_render_wait_for_the_same_field_on_the_same_surface" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Draft", 402.0, 874.0))
+        defer { window_destroy(win) }
+        let ctx = RenderContext.new(win.handle)
+        for ios in [false, true] {
+            for cover in [false, true] {
+                let rt = UiWindowRuntime.new("Draft", "dev.bloodkit.test.wait")
+                rt.platform = if ios { PLATFORM_IOS } else { PLATFORM_MACOS }
+                rt.sheet_surface = 9u32
+                rt.cover_surface = if ios { 8u32 } else { 0u32 }
+                let owner = if cover { if ios { 8u32 } else { win.handle.to_u32() } } else { 9u32 }
+                let pane = if cover { "c/old" } else { "h/edit" }
+                let id = ui_pane_key(pane, UI_CTRL_TEXT_FIELD, "draft")
+                let c = ui_ctrl_base(UI_CTRL_TEXT_FIELD, id, "Draft")
+                c.edit_rev = 42u32
+                for queued in [true, false] {
+                    for live in [true, false] {
+                        // AppKit covers draw in the window. Also exercise untagged test inputs there.
+                        let untagged = !ios && cover && !live
+                        let ev = UiTextInputEv {
+                            id_hash: fnv1a_u32(id), surface_id: if live { owner } else if untagged { 0u32 } else { 0xfffffffeu32 },
+                            text: "earlier", submitted: false, edit_rev: 41u32,
+                        }
+                        if queued { ui_queue_text(mut rt.waiting_presses, ev.clone()) } else { rt.next_text_evs.push(ev.clone()) }
+                        if ios {
+                            look_begin(mut ctx, win, 1.0)
+                            ctx.surface_id = owner
+                            let form = if cover { UI_IOS_COVER_FORM } else { UI_IOS_SHEET_FORM }
+                            let lay = ios_safe_layout(402.0, 874.0, EdgeInsets { top: 0.0, left: 0.0, bottom: 0.0, right: 0.0 }, 0.0, PLATFORM_IOS)
+                            let section = UiFormSectionPlan { title: "", footer: "", controls: Vec.new() }
+                            section.controls.push(c.clone())
+                            let height = 0.0
+                            let _ = ui_ios_draw_form(mut rt, mut ctx, win.handle, lay, 0.0, form, [section], .None, mut height)
+                        } else {
+                            ctx_begin_frame(mut ctx, win.handle, 402.0, 874.0, 2.0, true, 0.0, win.prefs)
+                            ctx.surface_id = if cover { 0u32 } else { owner }
+                            ctx.use_native_mac_controls = true
+                            ui_mac_form_text(mut rt, mut ctx, LAYER_BASE_CHROME, c, Rect.new(12.0, 32.0, 360.0, 44.0))
+                        }
+                        assert(ctx.native_text_pending.len() == 1u64)
+                        assert(ctx.native_text_pending[0].edit_rev == if live || untagged { 0u32 } else { 42u32 })
+                        let inp = UiFrameInputs.empty()
+                        inp.platform = rt.platform
+                        let presses = ui_start_presses(mut rt)
+                        ui_take_presses(mut rt, mut inp, presses.view_of())
+                        let expected = if live || untagged { 41u32 } else { 42u32 }
+                        assert(rt.text_fields[0].edit_rev == expected)
+                        if ios { assert(rt.text_fields[0].ios_st.edit_rev == expected) }
+                    }
+                }
+            }
+        }
+    }
+}

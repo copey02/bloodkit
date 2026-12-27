@@ -1,0 +1,82 @@
+/// The app that scripts/test-mac-empty-state.sh builds: long text where a page has nothing else to show, on a page, in its
+/// inspector, between other blocks, above a long list and in Settings, a list whose section headers don't fit, and forms
+/// with a title in every place that can have one.
+namespace emptystate
+
+pub struct Data { pub shared: u64 }
+pub struct Win { pub tab: str, pub path: bloodkit.NavPath, pub step: u64 }
+pub enum Msg { Share, Next }
+
+pub fn init_data() -> Data { Data { shared: 0u64 } }
+pub fn init_win() -> Win { Win { tab: "headers", path: bloodkit.NavPath.new(), step: 0u64 } }
+
+const SUB: str = "Shared items show up here. Ask everyone in the Berlin office to share something with you, or start with a plant of your own."
+
+/// The texts of every place start with its name, so that the test can tell them apart.
+fn nothing(mut p: bloodkit.Page<Msg>, place: str) {
+    p.empty_state("leaf", "${place}: nothing has been shared with the whole finance team yet", "${place}: ${SUB}", "${place}: Share with Everyone in the Berlin Office", .Share)
+}
+
+/// A form whose title, row and footer start with its place, and a button that leads to the next place.
+fn titled(mut f: bloodkit.Form<Msg>, place: str) {
+    f.section_ex("${place} title", "${place} footer") { s => s.text("${place} row"); s.button("next", "${place}: Next", .Next) }
+    f.section("${place} title that is longer than one line of the narrowest pane that the user can make for it, and of a wide one too, as it goes on and on") { s => s.value("${place} label", "Value") }
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Empty State")
+    app.subtitle("Shared ${data.shared}")
+    app.active_destination(mut win.tab)
+    app.nav_path(mut win.path)
+    app.destination("headers", "Headers", "list.bullet") { d =>
+        d.collection("rows", 2000u64) { c =>
+            for s in 0..400u64 {
+                let header = if s % 2u64 == 0u64 { "Shared with the whole finance team and everyone else who works in the Berlin office on the second floor, or did so before" } else { "Kitchen\nWindow" }
+                c.section("s${s}", header, "", 5u64) { r => r.id("r${s}_${r.index}"); r.title("Row ${s * 5u64 + r.index}") }
+            }
+        }
+    }
+    app.destination("empty", "Empty", "leaf") { d =>
+        nothing(mut d.root, "Page")
+        d.detail("detail", "Detail") { p => nothing(mut p, "Inspector") }
+    }
+    app.destination("between", "Between", "square.stack") { d =>
+        d.form { f => f.section("Above") { s => s.value("Owner", "Ann") } }
+        nothing(mut d.root, "Between")
+        d.form { f => f.section("Below") { s => for i in 0..12u64 { s.button("b${i}", "Below ${i}", .Share) } } }
+    }
+    app.destination("list", "List", "list.number") { d =>
+        nothing(mut d.root, "List")
+        d.virtual_list("rows", 5000u64) { r => r.id("l${r.index}"); r.title("Row ${r.index}") }
+    }
+    app.destination("forms", "Forms", "doc") { d =>
+        d.form { f => titled(mut f, "Page") }
+        d.detail("side", "Side") { p => p.form { f => titled(mut f, "Inspector") } }
+        if win.step == 1u64 { d.pushed_page("deep", "Deep") { p => p.form { f => titled(mut f, "Pushed") } } }
+    }
+    if win.step == 2u64 {
+        app.sheet("sheet", "Sheet") { sh =>
+            sh.cancel(.Next)
+            sh.form { f => titled(mut f, "Sheet") }
+        }
+    }
+    if win.step == 3u64 {
+        app.cover("cover") { c =>
+            c.title("Cover")
+            c.on_dismiss(.Next)
+            c.form { f => titled(mut f, "Cover") }
+        }
+    }
+    app.settings_window("Settings", 420.0, 360.0) { p => if data.shared == 0u64 { nothing(mut p, "Settings") } else { p.form { f => titled(mut f, "Settings") } } }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Share => data.shared = data.shared + 1u64,
+        // The page, a page pushed on it, a sheet, a cover, and the page again
+        .Next => {
+            win.step = (win.step + 1u64) % 4u64
+            if win.step == 1u64 { win.path.push("deep", "Deep") } else { win.path.pop_to_root() }
+        },
+    }
+}

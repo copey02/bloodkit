@@ -1,0 +1,135 @@
+/// The app's own worker thread: `pub fn work(w: bloodkit.Worker<Msg>)` beside `draw` and `on`.
+/// The build script sees `work` and starts it on a thread of its own when the app opens. `w.send(msg)` hands `on` a
+/// message, `fx.work(msg)` hands the worker one, and `w.next()` sleeps until one comes. Both ways are queues that keep
+/// the order, lose nothing and send nothing twice, and nobody looks at them while they are empty.
+namespace bloodkit
+
+/// What sending from the worker needs: write `needs { bloodkit.Wake }` on `work` and on every function that sends.
+pub shareable extern service Wake {
+    fn wake() = "bk_work_wake"
+}
+
+/// The worker's end. It can be handed to tasks (`fork { feeds(w) }`), and any of them may send and take.
+pub struct Worker<Msg> {
+    news: std.sync.Shared<std.sync.Channel<Msg>>
+    jobs: std.sync.Channel<Msg>
+}
+
+/// The main thread's end.
+pub struct WorkMain<Msg> {
+    news: std.sync.Shared<std.sync.Channel<Msg>>
+    jobs: std.sync.Sink<Msg>
+}
+
+/// Hands `msg` to the app: `on` gets it on the main thread as soon as it can, also while a menu is open, a window is
+/// dragged or the app is hidden. Messages keep their order.
+pub fn Worker.send<Msg: std.Portable + std.Storable>(w: Worker<Msg>, move msg: Msg) needs { Wake } {
+    let slot: Option<Msg> = .Some(move msg)
+    w.news.with { ch => if slot.take() is .Some(m) { let _ = ch.send(move m) } }
+    Wake.wake()
+}
+
+/// Sleeps until the app sends something with `fx.work(msg)`. `.None` says the app is quitting: tidy up and return.
+pub fn Worker.next<Msg: std.Portable>(w: Worker<Msg>) -> Option<Msg> {
+    try { .Some(w.jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+}
+
+/// Takes what the app has sent, if anything, without waiting.
+pub fn Worker.poll<Msg: std.Portable>(w: Worker<Msg>) -> Option<Msg> {
+    if w.jobs.try_recv() is .Ok(m) { .Some(move m) } else { .None }
+}
+
+priv fn work_release_news<Msg: std.Portable>(move news: std.sync.Shared<std.sync.Channel<Msg>>) {
+    std.sync.Shared.release_with(move news) { move ch => std.sync.Channel.release(move ch) }
+}
+
+priv fn work_release_worker<Msg: std.Portable>(move w: Worker<Msg>) {
+    let Worker { news, jobs } = move w
+    std.sync.Channel.release(move jobs)
+    work_release_news(move news)
+}
+
+priv fn work_release_main<Msg: std.Portable>(move m: WorkMain<Msg>) {
+    let WorkMain { news, jobs } = move m
+    std.sync.Sink.release(move jobs)
+    work_release_news(move news)
+}
+
+/// Makes the two ends and gives a box for each: the main thread's, then the worker's. 0 for a box that had no room.
+pub fn work_open<Msg: std.Portable + std.Storable>() -> (u64, u64) {
+    let news = std.sync.Shared.new(std.sync.Channel.unbounded<Msg>())
+    let jobs = std.sync.Channel.unbounded<Msg>()
+    let their_news = news.share()
+    let our_jobs = jobs.sink()
+    let main_box = match std.hot.try_box_new(WorkMain { news: move news, jobs: move our_jobs }) {
+        .Ok(h) => h
+        .Err(m) => {
+            work_release_main(move m)
+            0u64
+        }
+    }
+    let worker_box = match std.hot.try_box_new_shared(Worker { news: move their_news, jobs: move jobs }) {
+        .Ok(h) => h
+        .Err(w) => {
+            work_release_worker(move w)
+            0u64
+        }
+    }
+    (main_box, worker_box)
+}
+
+/// The oldest message the worker sent that `on` has not had yet.
+pub fn work_take<Msg: std.Portable + std.Storable>(main_box: u64) -> Option<Msg> {
+    let got: Option<Option<Msg>> = std.hot.try_with_box<WorkMain<Msg>, Option<Msg>>(main_box, { m =>
+        if m.news.with({ ch => ch.try_recv() }) is .Ok(msg) { .Some(move msg) } else { .None }
+    })
+    if got is .Some(msg) { msg } else { .None }
+}
+
+/// Hands the worker a message. Without a worker, or once it has returned, it goes nowhere.
+pub fn work_give<Msg: std.Portable + std.Storable>(main_box: u64, move msg: Msg) {
+    let .Some(m) = std.hot.try_box_take<WorkMain<Msg>>(main_box) else { return }
+    let _ = m.jobs.send(move msg)
+    std.hot.box_put(main_box, move m)
+}
+
+/// Tells the worker that nothing more will come. It still gets what was sent before.
+pub fn work_close<Msg: std.Portable + std.Storable>(main_box: u64) {
+    if std.hot.try_box_into_inner<WorkMain<Msg>>(main_box) is .Some(m) { work_release_main(move m) }
+}
+
+/// The body of the worker's thread.
+@inline
+pub fn work_body<Msg: std.Portable + std.Storable>(worker_box: u64, body: (Worker<Msg>) -> () from { body }) {
+    let .Some(w) = std.hot.try_box_into_inner<Worker<Msg>>(worker_box) else { return }
+    body(w)
+    work_release_worker(move w)
+}
+
+/// Starts the app's worker, once for the whole app. The generated entry calls it before the first window.
+pub fn work_start<Msg: std.Portable + std.Storable>() needs { BkHost } {
+    if BkHost.work_started() != 0u32 { return }
+    let (main_box, worker_box) = work_open<Msg>()
+    BkHost.work_start(main_box, worker_box)
+}
+
+/// The app is quitting: the worker's `next` gives `.None`, and it gets up to two seconds to finish what it is doing.
+pub fn work_stop<Msg: std.Portable + std.Storable>() needs { BkHost } {
+    let main_box = BkHost.work_stop()
+    if main_box == 0u64 { return }
+    work_close<Msg>(main_box)
+    BkHost.work_wait(2000u32)
+}
+
+/// Moves the worker's messages to the front of the line for `on`, up to a frame's worth; the rest gets the next frame.
+/// `other` is a window to send them to instead, or 0: Settings has no window state of its own to go with them.
+priv fn ui_take_work_news<Msg: std.Portable + std.Storable>(mut rt: UiWindowRuntime, mut q: UiMsgQueue<Msg>, other: u64) needs { BkHost } {
+    let main_box = BkHost.work_news(other)
+    if main_box == 0u64 { return }
+    for _ in 0..rt.async_batch {
+        let .Some(msg) = work_take<Msg>(main_box) else { return }
+        q.ready.push(move msg)
+        rt.async_took = rt.async_took + 1u64
+    }
+    BkHost.work_wake()
+}

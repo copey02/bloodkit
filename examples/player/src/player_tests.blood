@@ -1,0 +1,757 @@
+namespace player
+
+priv fn send(mut data: Data, mut win: Win, move msg: Msg) -> bloodkit.Effects<Msg> needs { bloodkit.BkHost } {
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, move msg, mut fx)
+    fx
+}
+
+priv fn assert_claim(fx: bloodkit.Effects<Msg>) {
+    assert(fx.cmds[0].kind == bloodkit.UI_FX_MEDIA_COMMANDS && fx.cmds[0].u == bloodkit.MEDIA_CMD_ALL)
+}
+
+test "startup claims all transport commands" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs.is_startup = true
+        draw(mut data, mut win, mut app)
+        assert(app.emitted.len() == 1u64 && app.emitted[0] is .Startup)
+        let fx = send(mut data, mut win, app.emitted[0].clone())
+        assert(fx.cmds.len() == 1u64)
+        assert_claim(fx)
+    }
+}
+
+priv fn assert_handoff(data: Data, fx: bloodkit.Effects<Msg>) {
+    assert(fx.cmds.len() == 2u64)
+    assert_claim(fx)
+    let info = fx.cmds[1]
+    assert(info.kind == bloodkit.UI_FX_NOW_PLAYING && info.a == data.library[data.current].title)
+    assert(info.elapsed_s == data.elapsed.to_f64() && info.u == 1u32)
+}
+
+test "opening a window leaves commands alone and local playback reclaims them without restarting the clock" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win_a = init_win()
+        let win_b = init_win()
+        let startup = send(mut data, mut win_a, .Startup)
+        assert_claim(startup)
+        let play = send(mut data, mut win_a, .PlayTrack(0u64))
+        assert(play.cmds.len() == 3u64)
+        assert_claim(play)
+        let timer = play.cmds[1]
+        assert(timer.kind == bloodkit.UI_FX_REPEAT_EVERY && timer.a == "playback" && timer.u == 1000u32)
+        let tick = play.msgs[timer.msg_idx_a.to_u64()].clone()
+        assert(tick is .Tick && play.cmds[2].kind == bloodkit.UI_FX_NOW_PLAYING)
+
+        let opened = send(mut data, mut win_b, .Startup)
+        assert(opened.cmds.len() == 0u64)
+        let takeover = send(mut data, mut win_b, .PlayTrack(5u64))
+        assert_handoff(data, takeover)
+        let first = send(mut data, mut win_a, tick.clone())
+        assert(first.cmds.len() == 0u64 && data.elapsed == 1.0)
+
+        // Closing B clears the host mask without sending a message to A.
+        // Even Play while already playing must restore commands and metadata.
+        let reclaimed = send(mut data, mut win_a, .Media(.Play))
+        assert_handoff(data, reclaimed)
+        let next = send(mut data, mut win_a, .Media(.Next))
+        assert_handoff(data, next)
+        assert(data.current == 1u64 && data.queue.len() == 3u64 && data.elapsed == 0.0)
+        let second = send(mut data, mut win_a, move tick)
+        assert(second.cmds.len() == 0u64 && data.elapsed == 1.0)
+    }
+}
+
+test "resuming in another window claims commands and only restarts a paused clock" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win_a = init_win()
+        let win_b = init_win()
+        let _ = send(mut data, mut win_a, .Startup)
+        let opened = send(mut data, mut win_b, .Startup)
+        assert(opened.cmds.len() == 0u64)
+        let _ = send(mut data, mut win_a, .Media(.Play))
+        let pause = send(mut data, mut win_a, .Media(.TogglePlayPause))
+        assert(pause.cmds.len() == 2u64 && pause.cmds[0].kind == bloodkit.UI_FX_REPEAT_STOP)
+        let resume = send(mut data, mut win_b, .Media(.TogglePlayPause))
+        assert_claim(resume)
+        assert(resume.cmds.len() == 3u64 && resume.cmds[1].kind == bloodkit.UI_FX_REPEAT_EVERY)
+        assert(resume.cmds[2].kind == bloodkit.UI_FX_NOW_PLAYING && data.playing)
+        let previous = send(mut data, mut win_a, .Media(.Previous))
+        assert_handoff(data, previous)
+    }
+}
+
+priv fn remote_next_inputs() -> bloodkit.UiFrameInputs needs { bloodkit.BkHost } {
+    let host = bloodkit.AppController.create(bloodkit.WindowConfig.headless("Blood Tunes", 320.0, 200.0))
+    defer bloodkit.window_destroy(host.win)
+    let rt = bloodkit.UiWindowRuntime.new("Blood Tunes", "dev.bloodkit.bloodtunes.test")
+    rt.startup_sent = true
+    let q = bloodkit.UiMsgQueue.new<Msg>()
+    let ev = bloodkit.Event.zero()
+    ev.kind = bloodkit.EV_MEDIA_COMMAND
+    ev.a = bloodkit.MEDIA_EV_NEXT
+    let events: Vec<bloodkit.Event> = Vec.new()
+    events.push(ev)
+    bloodkit.ui_ingest_events(mut rt, mut q, mut host, events.view_of(), false)
+}
+
+test "EV_MEDIA_COMMAND reaches draw and on once even across a consumed redraw" {
+    provide { bloodkit.BkHost } {
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs = remote_next_inputs()
+        let data = init_data()
+        let win = init_win()
+        draw(mut data, mut win, mut app)
+        assert(app.emitted.len() == 1u64 && app.emitted[0] is .Remote(.Next))
+        let next = send(mut data, mut win, app.emitted[0].clone())
+        assert(next.cmds.len() == 1u64 && next.cmds[0].kind == bloodkit.UI_FX_NOW_PLAYING)
+        assert(data.current == 1u64 && data.queue.len() == 3u64)
+        let again = bloodkit.App.for_test<Msg>()
+        again.inputs = app.inputs.clone()
+        again.inputs.consumed = true
+        draw(mut data, mut win, mut again)
+        assert(again.inputs.media.commands.len() == 1u64 && again.emitted.len() == 0u64)
+    }
+}
+
+test "play starts one clock, pause stops it, and a late tick cannot advance" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let play = send(mut data, mut win, .Media(.Play))
+        assert(data.playing && play.cmds.len() == 3u64)
+        assert_claim(play)
+        let timer = play.cmds[1]
+        assert(timer.kind == bloodkit.UI_FX_REPEAT_EVERY && timer.a == "playback" && timer.u == 1000u32)
+        let info = play.cmds[2]
+        let t = data.library[0]
+        assert(info.kind == bloodkit.UI_FX_NOW_PLAYING && info.a == t.title && info.b == t.artist && info.c == t.album)
+        assert(info.f == t.duration_s.to_f64() && info.elapsed_s == 0.0 && info.u == 1u32)
+        let tick = play.msgs[timer.msg_idx_a.to_u64()].clone()
+        assert(tick is .Tick)
+        let fx = send(mut data, mut win, tick.clone())
+        assert(data.elapsed == 1.0 && fx.cmds.len() == 0u64)
+        let pause = send(mut data, mut win, .Media(.Pause))
+        assert(!data.playing && pause.cmds[0].kind == bloodkit.UI_FX_REPEAT_STOP && pause.cmds[0].a == "playback")
+        assert(pause.cmds[1].kind == bloodkit.UI_FX_NOW_PLAYING && pause.cmds[1].u == 0u32)
+        let late = send(mut data, mut win, move tick)
+        assert(data.elapsed == 1.0 && late.cmds.len() == 0u64)
+        let _ = send(mut data, mut win, .Media(.TogglePlayPause))
+        assert(data.playing)
+        let _ = send(mut data, mut win, .Media(.TogglePlayPause))
+        assert(!data.playing)
+    }
+}
+
+test "seek clamps seconds and a finishing tick advances through Up Next then wraps the library" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .Media(.Play))
+        let duration = data.library[0].duration_s
+        let high = send(mut data, mut win, .Remote(.Seek(duration + 10.0)))
+        assert(data.elapsed == duration && high.cmds[0].elapsed_s == duration.to_f64())
+        let low = send(mut data, mut win, .Remote(.Seek(-4.0)))
+        assert(data.elapsed == 0.0 && low.cmds[0].elapsed_s == 0.0)
+        let _ = send(mut data, mut win, .Media(.Seek(duration - 1.0)))
+        let next = send(mut data, mut win, .Tick)
+        assert(data.playing && data.elapsed == 0.0 && data.current == 1u64 && data.queue.len() == 3u64)
+        assert(next.cmds.len() == 1u64 && next.cmds[0].a == data.library[1].title)
+        let _ = send(mut data, mut win, .StopAndClear)
+        let _ = send(mut data, mut win, .PlayTrack(0u64))
+        let _ = send(mut data, mut win, .Media(.Seek(20.5)))
+        let _ = send(mut data, mut win, .Media(.Previous))
+        assert(data.current == data.library.len() - 1u64 && data.elapsed == 0.0)
+        let _ = send(mut data, mut win, .Tick)
+        let _ = send(mut data, mut win, .Media(.Next))
+        assert(data.current == 0u64 && data.elapsed == 0.0)
+    }
+}
+
+test "interruption resume requires prior playback and system consent" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .Media(.InterruptionBegan))
+        let _ = send(mut data, mut win, .Media(.InterruptionEnded(true)))
+        assert(!data.playing)
+        let _ = send(mut data, mut win, .Media(.Play))
+        let pause = send(mut data, mut win, .Media(.InterruptionBegan))
+        assert(!data.playing && data.resume_after_interruption && pause.cmds[0].kind == bloodkit.UI_FX_REPEAT_STOP)
+        let resume = send(mut data, mut win, .Media(.InterruptionEnded(true)))
+        assert(data.playing && !data.resume_after_interruption && resume.cmds[0].kind == bloodkit.UI_FX_REPEAT_EVERY)
+        let _ = send(mut data, mut win, .Media(.InterruptionBegan))
+        let _ = send(mut data, mut win, .Media(.InterruptionEnded(false)))
+        assert(!data.playing && !data.resume_after_interruption)
+    }
+}
+
+test "unplugging pauses immediately and cancels pending resume" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .Media(.Play))
+        let _ = send(mut data, mut win, .Media(.RouteUnplugged))
+        assert(!data.playing)
+        let _ = send(mut data, mut win, .Media(.Play))
+        let _ = send(mut data, mut win, .Media(.InterruptionBegan))
+        let _ = send(mut data, mut win, .Media(.RouteUnplugged))
+        assert(!data.resume_after_interruption)
+        let _ = send(mut data, mut win, .Media(.InterruptionEnded(true)))
+        assert(!data.playing)
+    }
+}
+
+test "one multi-row drag has one exact undo and redo, even with duplicate tracks" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .Enqueue(1u64))
+        let before = data.queue.clone()
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs.reorder_collection_id = "up_next"
+        app.inputs.reorder_lifted_ids.push("entry_1")
+        app.inputs.reorder_lifted_ids.push("entry_3")
+        app.inputs.reorder_dest_is_slot = true
+        app.inputs.reorder_to = 5u64
+        draw(mut data, mut win, mut app)
+        assert(app.emitted.len() == 1u64)
+        let fx = send(mut data, mut win, app.emitted[0].clone())
+        let after = data.queue.clone()
+        assert(after[0] == before[1] && after[1] == before[3] && after[2] == before[4])
+        assert(after[3] == before[0] && after[4] == before[2])
+        assert(fx.cmds.len() == 1u64 && fx.cmds[0].kind == bloodkit.UI_FX_UNDO)
+        let undo = fx.msgs[fx.cmds[0].msg_idx_a.to_u64()].clone()
+        let redo = fx.msgs[fx.cmds[0].msg_idx_b.to_u64()].clone()
+        let replay = send(mut data, mut win, undo.clone())
+        assert(data.queue == before && replay.cmds.len() == 0u64)
+        let _ = send(mut data, mut win, move redo)
+        assert(data.queue == after)
+        let _ = send(mut data, mut win, .Media(.Next))
+        assert(data.current == before[1].track)
+        let _ = send(mut data, mut win, .Enqueue(6u64))
+        let _ = send(mut data, mut win, move undo)
+        assert(data.queue.len() == 5u64 && data.queue[0] == before[0] && data.queue[1] == before[2])
+        assert(data.queue[4].track == 6u64)
+    }
+}
+
+@overflow(wrap)
+priv fn control_hash(id: str) -> u32 {
+    let h = 2166136261u32
+    for i in 0..id.len() { h = (h ^ id.byte(i).to_u32()) * 16777619u32 }
+    h
+}
+
+priv fn position_event(id: str) -> bloodkit.UiCtrlInputEv {
+    bloodkit.UiCtrlInputEv {
+        id_hash: control_hash(id), kind: bloodkit.UI_CTRL_SLIDER,
+        f32_val: 0.75, f64_val: 0.0, int_val: 0i64, color_val: bloodkit.Color.clear(),
+    }
+}
+
+test "bar previews seeks until release, cover slider seeks directly and stop clears Now Playing" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .Media(.Play))
+        let bar = bloodkit.App.for_test<Msg>()
+        bar.inputs.accessory_seeks.push((0.25, false))
+        draw(mut data, mut win, mut bar)
+        assert(bar.plan.accessory.can_seek && bar.plan.accessory.primary_label == "Pause")
+        let preview = send(mut data, mut win, bar.emitted[0].clone())
+        let _ = send(mut data, mut win, .Tick)
+        assert(preview.cmds.len() == 0u64 && data.elapsed == 51.0)
+        let commit = send(mut data, mut win, .Scrub(data.cue_gen, 0.5, true))
+        assert_handoff(data, commit)
+        assert(data.elapsed == 102.0)
+        let _ = send(mut data, mut win, .OpenCover)
+        let cover = bloodkit.App.for_test<Msg>()
+        cover.inputs.ctrl_evs.push(position_event("position"))
+        draw(mut data, mut win, mut cover)
+        assert(cover.plan.cover.open && cover.plan.cover.zoom_from_accessory)
+        assert(cover.plan.accessory.progress_01 == 0.5 && cover.emitted.len() == 1u64)
+        let slider = send(mut data, mut win, cover.emitted[0].clone())
+        assert_handoff(data, slider)
+        assert(data.elapsed == 153.0)
+        let stop = send(mut data, mut win, .StopAndClear)
+        assert(!win.show_cover && !data.playing && data.queue.len() == 0u64 && data.elapsed == 0.0)
+        assert(stop.cmds.len() == 2u64 && stop.cmds[0].kind == bloodkit.UI_FX_REPEAT_STOP && stop.cmds[1].kind == bloodkit.UI_FX_CLEAR_NOW_PLAYING)
+        let late = send(mut data, mut win, .Media(.InterruptionEnded(true)))
+        assert(!data.playing && late.cmds.len() == 0u64)
+    }
+}
+
+priv fn player_destination(platform: u32) needs { bloodkit.BkHost } {
+    let data = init_data()
+    let win = init_win()
+    let other = init_win()
+    let pick = bloodkit.App.for_test<Msg>()
+    pick.inputs.platform = platform
+    if pick.is_ios() { pick.inputs.tab_selected_id = "queue" }
+    else { pick.inputs.sidebar_selected_id = "queue" }
+    draw(mut data, mut win, mut pick)
+    assert(pick.plan.active_dest_id == "queue" && pick.binding_changed)
+
+    let _ = send(mut data, mut win, .OpenCover)
+    let _ = send(mut data, mut win, .Media(.Next))
+    let cover = bloodkit.App.for_test<Msg>()
+    cover.inputs.platform = platform
+    draw(mut data, mut win, mut cover)
+    assert(cover.plan.cover.open && cover.plan.active_dest_id == "queue")
+    let _ = send(mut data, mut win, .CloseCover)
+    let resized = bloodkit.App.for_test<Msg>()
+    resized.inputs.platform = platform
+    resized.inputs.is_compact = resized.is_ios()
+    draw(mut data, mut win, mut resized)
+    assert(resized.plan.active_dest_id == "queue" && !resized.binding_changed)
+    assert(resized.plan.destinations[1].root_page.collections[0].sections[0].total_count == 3u64)
+    let sibling = bloodkit.App.for_test<Msg>()
+    sibling.inputs.platform = platform
+    draw(mut data, mut other, mut sibling)
+    assert(sibling.plan.active_dest_id == "library")
+
+    let back = bloodkit.App.for_test<Msg>()
+    back.inputs.platform = platform
+    if back.is_ios() { back.inputs.tab_selected_id = "library" }
+    else { back.inputs.sidebar_selected_id = "library" }
+    draw(mut data, mut win, mut back)
+    assert(back.plan.active_dest_id == "library" && back.binding_changed)
+}
+
+test "iOS keeps Up Next selected in its window through the cover and a size change" {
+    provide { bloodkit.BkHost } { player_destination(bloodkit.PLATFORM_IOS) }
+}
+
+test "the Mac sidebar changes only its own window and keeps Up Next selected" {
+    provide { bloodkit.BkHost } { player_destination(bloodkit.PLATFORM_MACOS) }
+}
+
+test "filtered library taps play the original track on compact and regular layouts" {
+    provide { bloodkit.BkHost } {
+        for compact in [true, false] {
+            let data = init_data()
+            let win = init_win()
+            win.search = "  TRANSFERS "
+            let app = bloodkit.App.for_test<Msg>()
+            app.inputs.platform = bloodkit.PLATFORM_IOS
+            app.inputs.is_compact = compact
+            app.inputs.clicked_id = "songs::song_5"
+            draw(mut data, mut win, mut app)
+            assert(app.plan.destinations.len() == 2u64 && app.plan.accessory.visible)
+            assert(app.plan.destinations[0].root_page.collections[0].sections[0].total_count == 2u64)
+            assert(app.emitted.len() == 1u64 && win.selected.contains("song_5"))
+            let _ = send(mut data, mut win, app.emitted[0].clone())
+            assert(data.current == 5u64 && data.playing)
+        }
+    }
+}
+
+priv fn cover_frame(mut data: Data, move app: bloodkit.App<Msg>) -> bloodkit.Effects<Msg> needs { bloodkit.BkHost } {
+    let win = init_win()
+    let _ = send(mut data, mut win, .Media(.Play))
+    let _ = send(mut data, mut win, .OpenCover)
+    app.inputs.pane = "window"
+    app.inputs.ctrl_evs.push(position_event("14c/now_playing\u{1f}position"))
+    draw(mut data, mut win, mut app)
+    assert(app.emitted.len() == 2u64)
+    let fx = bloodkit.Effects.new<Msg>()
+    for msg in move app.emitted { on(mut data, mut win, move msg, mut fx) }
+    fx
+}
+
+test "Stop and Clear Queue wins over a cover slider change in the same frame" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs.clicked_id = "18c/now_playing\u{1f}stop"
+        let fx = cover_frame(mut data, move app)
+        assert(!data.playing && data.queue.len() == 0u64)
+        assert(data.elapsed == 0.0)
+        assert(fx.cmds.len() == 2u64 && fx.cmds[1].kind == bloodkit.UI_FX_CLEAR_NOW_PLAYING)
+    }
+}
+
+priv fn assert_next_at_start(data: Data, fx: bloodkit.Effects<Msg>) {
+    assert(data.playing && data.current == 1u64 && data.queue.len() == 3u64)
+    assert(data.elapsed == 0.0 && !data.scrubbing)
+    assert(fx.cmds.len() == 1u64 && fx.cmds[0].kind == bloodkit.UI_FX_NOW_PLAYING)
+    assert(fx.cmds[0].a == data.library[1].title && fx.cmds[0].elapsed_s == 0.0)
+}
+
+test "cover Next wins over a slider change in the same frame" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs.clicked_id = "24c/now_playing\u{1f}next"
+        let fx = cover_frame(mut data, move app)
+        assert_handoff(data, fx)
+        assert(data.current == 1u64 && data.queue.len() == 3u64 && data.elapsed == 0.0 && !data.scrubbing)
+    }
+}
+
+test "remote Next wins over a cover slider change in the same frame" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs = remote_next_inputs()
+        let fx = cover_frame(mut data, move app)
+        assert_next_at_start(data, fx)
+    }
+}
+
+test "remote Next invalidates both preview and release from the player bar" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .Media(.Play))
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs = remote_next_inputs()
+        app.inputs.accessory_seeks.push((0.25, false))
+        app.inputs.accessory_seeks.push((0.75, true))
+        draw(mut data, mut win, mut app)
+        assert(app.emitted.len() == 3u64)
+        let fx = bloodkit.Effects.new<Msg>()
+        for msg in move app.emitted { on(mut data, mut win, move msg, mut fx) }
+        assert_next_at_start(data, fx)
+    }
+}
+
+test "restarting the same song invalidates a pending player bar seek" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs.accessory_seeks.push((0.75, true))
+        draw(mut data, mut win, mut app)
+        let _ = send(mut data, mut win, .PlayTrack(0u64))
+        let fx = send(mut data, mut win, app.emitted[0].clone())
+        assert(data.current == 0u64 && data.elapsed == 0.0 && fx.cmds.len() == 0u64)
+    }
+}
+
+test "auto-advance during a drop moves the lifted entry and undo keeps the consumed song out" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .Media(.Play))
+        data.elapsed = data.library[0].duration_s - 1.0
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs.reorder_collection_id = "up_next"
+        app.inputs.reorder_lifted_row_id = "entry_3"
+        app.inputs.reorder_from = 2u64
+        app.inputs.reorder_to = 0u64
+        app.inputs.reorder_dest_is_slot = true
+        draw(mut data, mut win, mut app)
+        assert(app.emitted.len() == 1u64)
+        let _ = send(mut data, mut win, .Tick)
+        assert(data.current == 1u64 && data.queue.len() == 3u64)
+        let before = data.queue.clone()
+        let fx = send(mut data, mut win, app.emitted[0].clone())
+        assert(data.queue[0].id == 3u64 && data.queue[1].id == 2u64 && data.queue[2].id == 4u64)
+        assert(fx.cmds.len() == 1u64 && fx.cmds[0].kind == bloodkit.UI_FX_UNDO)
+        let _ = send(mut data, mut win, fx.msgs[fx.cmds[0].msg_idx_a.to_u64()].clone())
+        assert(data.queue == before)
+    }
+}
+
+// One second of mono 8 kHz, 16-bit PCM. No bundled samples or system sounds.
+priv fn silent_wav() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(16036u32)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(8000u32)
+    b.push_u32_le(16000u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(16000u32)
+    let wav = b.into_vec()
+    wav.resize_u8(16044u64, 0u8)
+    wav
+}
+
+priv fn temp_wav() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed("BloodTunes")
+    let path = "/tmp/Blood Tunes ${pid}-${seed}.wav"
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let wav = silent_wav()
+    std.sys.Fs.write_all(fd, wav.view_of())?
+    path
+}
+
+priv fn remove_wav(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => assert(false) }
+}
+
+test "file picker selects a paused local track and seeks the native player" {
+    provide { std.sys.Host, bloodkit.BkHost } {
+        let path = temp_wav()?
+        defer remove_wav(path)
+        let data = init_data()
+        let win = init_win()
+        let panel = send(mut data, mut win, .OpenFile)
+        assert(panel.cmds[0].kind == bloodkit.UI_FX_OPEN_FILE && panel.cmds[0].a == "audio_file")
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs.opened_files.push(bloodkit.UiKeyedStr { key: "audio_file", value: path.clone() })
+        draw(mut data, mut win, mut app)
+        assert(app.emitted.len() == 1u64)
+        let open = send(mut data, mut win, app.emitted[0].clone())
+        assert(data.current == 8u64 && win.selected.contains("song_8") && data.library.len() == 9u64)
+        assert(data.library[8].file_path == path && data.library[8].title == std.path.file_name(path)?)
+        assert(open.cmds.len() == 2u64 && !data.playing && data.audio_error == "")
+        bloodkit.audio_set_volume(data.audio, 0.0)
+        let status = bloodkit.audio_status(data.audio)
+        assert(status.valid && !status.playing && (status.duration - 1.0).abs() < 0.001)
+        let _ = send(mut data, mut win, .Remote(.Seek(0.25)))
+        assert((bloodkit.audio_status(data.audio).elapsed - 0.25).abs() < 0.001)
+        let _ = send(mut data, mut win, .StopAndClear)
+        assert(data.audio.id == 0u32)
+    }
+}
+
+test "scrub commits once, a seek past an old completion wins, and EOF consumes one queue entry" {
+    provide { std.sys.Host, bloodkit.BkHost } {
+        let path = temp_wav()?
+        defer remove_wav(path)
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .FileOpened(path.clone()))
+        bloodkit.audio_set_volume(data.audio, 0.0)
+        let _ = send(mut data, mut win, .CoverSeek(data.cue_gen, 0.25))
+        let _ = send(mut data, mut win, .Scrub(data.cue_gen, 0.5, false))
+        assert(data.scrubbing && data.elapsed == 0.5)
+        assert((bloodkit.audio_status(data.audio).elapsed - 0.25).abs() < 0.001)
+        let _ = send(mut data, mut win, .Scrub(data.cue_gen, 0.5, true))
+        assert(!data.scrubbing && (bloodkit.audio_status(data.audio).elapsed - 0.5).abs() < 0.001)
+
+        // Reproduce EOF between two ticks without sleeping or waiting for a delegate.
+        let _ = send(mut data, mut win, .Media(.Play))
+        let _ = send(mut data, mut win, .Media(.Seek(1.0)))
+        bloodkit.audio_pause(data.audio)
+        let old_seek = data.seek_gen
+        let eof = stopped_status(true)
+        let _ = send(mut data, mut win, .Remote(.Seek(0.25)))
+        assert(!audio_tick(mut data, data.cue_gen, old_seek, eof))
+        assert(data.current == 8u64 && bloodkit.audio_status(data.audio).playing)
+        // A simulated tick would skip this one-second track.
+        let _ = send(mut data, mut win, .Tick)
+        assert(data.current == 8u64 && data.elapsed < 1.0 && data.playing)
+        let sample = bloodkit.AudioStatus { valid: true, playing: true, finished: false, elapsed: 0.625, duration: 1.0 }
+        assert(!audio_tick(mut data, data.cue_gen, data.seek_gen, sample) && data.elapsed == 0.625)
+        let current = data.cue_gen
+        let seek_gen = data.seek_gen
+        assert(audio_tick(mut data, current, seek_gen, eof))
+        assert(!audio_tick(mut data, current, seek_gen, eof))
+        assert(data.current == 1u64 && data.queue.len() == 3u64 && data.audio.id == 0u32)
+    }
+}
+
+test "unreadable file stops the clock and Retry File reopens a repaired track without duplicating it" {
+    provide { std.sys.Host, bloodkit.BkHost } {
+        let path = temp_wav()?
+        defer remove_wav(path)
+        let data = init_data()
+        let win = init_win()
+        let missing = send(mut data, mut win, .FileOpened("${path}.missing"))
+        assert(!data.playing && data.audio_error != "" && data.audio.id == 0u32)
+        assert(missing.cmds.len() == 2u64 && missing.cmds[1].kind == bloodkit.UI_FX_CLEAR_NOW_PLAYING)
+        let _ = send(mut data, mut win, .PlayTrack(0u64))
+        assert(data.audio_error == "")
+        std.sys.Fs.write(path, b"invalid audio")?
+        let failed = send(mut data, mut win, .FileOpened(path.clone()))
+        assert(!data.playing && data.audio_error != "" && data.audio.id == 0u32)
+        assert(failed.cmds[1].kind == bloodkit.UI_FX_REPEAT_STOP && failed.cmds[2].kind == bloodkit.UI_FX_CLEAR_NOW_PLAYING)
+        let app = bloodkit.App.for_test<Msg>()
+        draw(mut data, mut win, mut app)
+        assert(app.plan.accessory.primary_label == "Retry File" && !app.plan.accessory.can_seek)
+        std.sys.Fs.write(path, silent_wav())?
+        let retry = send(mut data, mut win, .RetryFile)
+        assert(data.audio_error == "" && bloodkit.audio_status(data.audio).valid && !data.playing)
+        assert(data.library.len() == 10u64 && data.current == 9u64 && retry.cmds[1].f == 1.0)
+        let _ = send(mut data, mut win, .StopAndClear)
+    }
+}
+
+test "file transport hands off without restarting the clock and respects interruption and route events" {
+    provide { std.sys.Host, bloodkit.BkHost } {
+        let path = temp_wav()?
+        defer remove_wav(path)
+        let data = init_data()
+        let win = init_win()
+        let other = init_win()
+        let _ = send(mut data, mut win, .FileOpened(path.clone()))
+        bloodkit.audio_set_volume(data.audio, 0.0)
+        let play = send(mut data, mut win, .Remote(.Play))
+        assert(play.cmds[0].kind == bloodkit.UI_FX_REPEAT_EVERY && bloodkit.audio_status(data.audio).playing)
+        let handoff = send(mut data, mut other, .Media(.Play))
+        assert_handoff(data, handoff)
+        let pause = send(mut data, mut win, .Remote(.InterruptionBegan))
+        assert(!bloodkit.audio_status(data.audio).playing && data.resume_after_interruption)
+        assert(pause.cmds[0].kind == bloodkit.UI_FX_REPEAT_STOP)
+        let resume = send(mut data, mut win, .Remote(.InterruptionEnded(true)))
+        assert(bloodkit.audio_status(data.audio).playing && !data.resume_after_interruption)
+        assert(resume.cmds[0].kind == bloodkit.UI_FX_REPEAT_EVERY)
+        let _ = send(mut data, mut win, .Remote(.RouteUnplugged))
+        let _ = send(mut data, mut win, .Remote(.InterruptionEnded(true)))
+        assert(!bloodkit.audio_status(data.audio).playing && !data.playing && !data.resume_after_interruption)
+        let _ = send(mut data, mut win, .Media(.TogglePlayPause))
+        assert(bloodkit.audio_status(data.audio).playing)
+        let _ = send(mut data, mut win, .Remote(.Pause))
+        assert(!bloodkit.audio_status(data.audio).playing)
+        let first = data.audio.clone()
+        let _ = send(mut data, mut win, .FileOpened(path.clone()))
+        assert(!bloodkit.audio_status(first).valid && bloodkit.audio_status(data.audio).valid)
+        let second = data.audio.clone()
+        let _ = send(mut data, mut win, .PlayTrack(0u64))
+        assert(data.audio.id == 0u32 && !bloodkit.audio_status(second).valid && data.playing)
+    }
+}
+
+test "an invalid player during playback stops with an error instead of consuming Up Next" {
+    provide { std.sys.Host, bloodkit.BkHost } {
+        let path = temp_wav()?
+        defer remove_wav(path)
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .FileOpened(path.clone()))
+        bloodkit.audio_set_volume(data.audio, 0.0)
+        let _ = send(mut data, mut win, .Media(.Play))
+        let lost = data.audio.clone()
+        bloodkit.audio_close(mut lost)
+        let tick = send(mut data, mut win, .Tick)
+        assert(!data.playing && data.audio.id == 0u32 && data.audio_error != "")
+        assert(data.current == 8u64 && data.queue.len() == 4u64)
+        assert(tick.cmds[0].kind == bloodkit.UI_FX_REPEAT_STOP && tick.cmds[1].kind == bloodkit.UI_FX_CLEAR_NOW_PLAYING)
+        let late = send(mut data, mut win, .Tick)
+        assert(late.cmds.len() == 0u64)
+    }
+}
+
+priv fn stopped_status(finished: bool) -> bloodkit.AudioStatus {
+    bloodkit.AudioStatus { valid: true, playing: false, finished, elapsed: 0.0, duration: 1.0 }
+}
+
+test "a stopped native clock waits for delayed EOF and consumes the cue once" {
+    provide { std.sys.Host, bloodkit.BkHost } {
+        let path = temp_wav()?
+        defer remove_wav(path)
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .FileOpened(path.clone()))
+        bloodkit.audio_set_volume(data.audio, 0.0)
+        let _ = send(mut data, mut win, .Media(.Play))
+        let cue_gen = data.cue_gen
+        let seek_gen = data.seek_gen
+        data.elapsed = 0.875
+        assert(!audio_tick(mut data, cue_gen, seek_gen, stopped_status(false)))
+        assert(data.playing && data.elapsed == 0.875 && data.stalled_ticks == 1u32)
+        assert(audio_tick(mut data, cue_gen, seek_gen, stopped_status(true)))
+        assert(!audio_tick(mut data, cue_gen, seek_gen, stopped_status(true)))
+        assert(data.playing && data.current == 1u64 && data.queue.len() == 3u64)
+        assert(data.stalled_ticks == 0u32 && data.audio.id == 0u32)
+    }
+}
+
+test "a persistent native stop pauses after two grace ticks without consuming a track" {
+    provide { std.sys.Host, bloodkit.BkHost } {
+        let path = temp_wav()?
+        defer remove_wav(path)
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .FileOpened(path.clone()))
+        bloodkit.audio_set_volume(data.audio, 0.0)
+        let _ = send(mut data, mut win, .Media(.Play))
+        bloodkit.audio_pause(data.audio)
+        for i in 0u32..2u32 {
+            let tick = send(mut data, mut win, .Tick)
+            assert(tick.cmds.len() == 0u64 && data.playing && data.stalled_ticks == i + 1u32)
+        }
+        let pause = send(mut data, mut win, .Tick)
+        assert(!data.playing && data.current == 8u64 && data.queue.len() == 4u64)
+        assert(pause.cmds[0].kind == bloodkit.UI_FX_REPEAT_STOP && pause.cmds[1].u == 0u32)
+        let late = send(mut data, mut win, .Tick)
+        assert(late.cmds.len() == 0u64)
+        let _ = send(mut data, mut win, .StopAndClear)
+    }
+}
+
+test "the last release in one file cue wins while Next and Stop invalidate old releases" {
+    provide { std.sys.Host, bloodkit.BkHost } {
+        let path = temp_wav()?
+        defer remove_wav(path)
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .FileOpened(path.clone()))
+        let cue_gen = data.cue_gen
+        let fx = bloodkit.Effects.new<Msg>()
+        on(mut data, mut win, .Scrub(cue_gen, 0.25, true), mut fx)
+        on(mut data, mut win, .Scrub(cue_gen, 0.75, true), mut fx)
+        assert(data.cue_gen == cue_gen && !data.playing && data.elapsed == 0.75)
+        assert((bloodkit.audio_status(data.audio).elapsed - 0.75).abs() < 0.001)
+        let _ = send(mut data, mut win, .Media(.Next))
+        let stale = send(mut data, mut win, .Scrub(cue_gen, 0.5, true))
+        assert(stale.cmds.len() == 0u64 && data.current == 1u64 && data.elapsed == 0.0)
+        let _ = send(mut data, mut win, .FileOpened(path.clone()))
+        let before_stop = data.cue_gen
+        let _ = send(mut data, mut win, .StopAndClear)
+        let late = send(mut data, mut win, .CoverSeek(before_stop, 0.5))
+        assert(late.cmds.len() == 0u64 && data.audio.id == 0u32 && data.elapsed == 0.0)
+    }
+}
+
+test "seeking to the end stays paused or advances on the next playing tick even if the native player already stopped" {
+    provide { std.sys.Host, bloodkit.BkHost } {
+        let path = temp_wav()?
+        defer remove_wav(path)
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .FileOpened(path.clone()))
+        bloodkit.audio_set_volume(data.audio, 0.0)
+        let _ = send(mut data, mut win, .Scrub(data.cue_gen, 1.0, true))
+        let paused = send(mut data, mut win, .Tick)
+        assert(paused.cmds.len() == 0u64 && !data.playing && data.elapsed == 1.0)
+        assert(!bloodkit.audio_status(data.audio).playing && data.current == 8u64)
+        let _ = send(mut data, mut win, .CoverSeek(data.cue_gen, 0.0))
+        let _ = send(mut data, mut win, .Media(.Play))
+        // Reproduce the stopped player left when a seek replaces the EOF delegate.
+        bloodkit.audio_pause(data.audio)
+        let _ = send(mut data, mut win, .Remote(.Seek(1.0)))
+        let native = bloodkit.audio_status(data.audio)
+        assert(native.valid && !native.playing && !native.finished)
+        let next = send(mut data, mut win, .Tick)
+        assert_next_at_start(data, next)
+        assert(data.audio.id == 0u32 && data.queue.len() == 3u64)
+    }
+}
+
+test "a sibling pause and resume cancel an abandoned preview so EOF still advances" {
+    provide { std.sys.Host, bloodkit.BkHost } {
+        let path = temp_wav()?
+        defer remove_wav(path)
+        let data = init_data()
+        let win = init_win()
+        let sibling = init_win()
+        let _ = send(mut data, mut win, .FileOpened(path.clone()))
+        bloodkit.audio_set_volume(data.audio, 0.0)
+        let _ = send(mut data, mut win, .Media(.Play))
+        let _ = send(mut data, mut win, .Scrub(data.cue_gen, 0.5, false))
+        assert(data.scrubbing)
+        let _ = send(mut data, mut sibling, .Media(.Pause))
+        assert(!data.scrubbing && !data.playing)
+        let _ = send(mut data, mut sibling, .Media(.Play))
+        assert(!data.scrubbing && data.playing)
+        assert(audio_tick(mut data, data.cue_gen, data.seek_gen, stopped_status(true)))
+        assert(data.current == 1u64 && data.queue.len() == 3u64)
+    }
+}

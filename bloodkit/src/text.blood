@@ -1,0 +1,973 @@
+/// Pure-Blood UTF-8 single-line & multiline text editor with undo/redo, selection,
+/// word navigation, CJK IME marked text, search, and 10.6s AGX idle caret settle.
+namespace bloodkit
+
+@derive(Copy)
+pub struct TextRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn TextRange.new(start: u64, end: u64) -> TextRange {
+    if start <= end { TextRange { start, end } } else { TextRange { start: end, end: start } }
+}
+
+pub struct TextCmdResult {
+    pub changed: bool
+    pub handled: bool
+    pub needs_redraw: bool
+    pub copy_text: Option<str>
+    pub submitted: bool
+    pub escaped: bool
+    pub tab_next: bool
+    pub tab_prev: bool
+}
+
+pub fn TextCmdResult.empty() -> TextCmdResult {
+    TextCmdResult {
+        changed: false,
+        handled: false,
+        needs_redraw: false,
+        copy_text: .None,
+        submitted: false,
+        escaped: false,
+        tab_next: false,
+        tab_prev: false,
+    }
+}
+
+priv fn utf8_is_cont(b: u8) -> bool { (b & 0xC0u8) == 0x80u8 }
+
+priv fn clamp_boundary(s: str, idx: u64) -> u64 {
+    let n: u64 = s.len()
+    if idx >= n { return n }
+    s.floor_char_boundary(idx)
+}
+
+priv fn prev_boundary(s: str, idx: u64) -> u64 {
+    let pos: u64 = clamp_boundary(s, idx)
+    if pos == 0u64 { return 0u64 }
+    let p: u64 = pos - 1u64
+    while p > 0u64 && utf8_is_cont(s.byte(p)) {
+        p = p - 1u64
+    }
+    p
+}
+
+priv fn next_boundary(s: str, idx: u64) -> u64 {
+    let n: u64 = s.len()
+    let pos: u64 = clamp_boundary(s, idx)
+    if pos >= n { return n }
+    let p: u64 = pos + 1u64
+    while p < n && utf8_is_cont(s.byte(p)) {
+        p = p + 1u64
+    }
+    p
+}
+
+priv fn str_sub(s: str, start: u64, end: u64) -> str {
+    let n: u64 = s.len()
+    let a: u64 = clamp_boundary(s, if start > n { n } else { start })
+    let b: u64 = clamp_boundary(s, if end > n { n } else { end })
+    if b <= a { return "" }
+    let out: str = ""
+    out.push(s[a..b])
+    out
+}
+
+priv fn is_word_b(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+priv fn is_space_b(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 13u8 }
+
+priv fn ascii_lo(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+
+priv fn line_start_of(s: str, idx: u64) -> u64 {
+    let pos: u64 = clamp_boundary(s, idx)
+    while pos > 0u64 {
+        if s.byte(pos - 1u64) == 10u8 { return pos }
+        pos = pos - 1u64
+    }
+    0u64
+}
+
+priv fn line_end_of(s: str, idx: u64) -> u64 {
+    let n: u64 = s.len()
+    let pos: u64 = clamp_boundary(s, idx)
+    while pos < n {
+        if s.byte(pos) == 10u8 { return pos }
+        pos = pos + 1u64
+    }
+    n
+}
+
+priv fn strip_nl(s: str) -> str {
+    let n: u64 = s.len()
+    let out: str = ""
+    let seg: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = s.byte(i)
+        if b == 10u8 || b == 13u8 {
+            if i > seg { out.push(s[seg..i]) }
+            if b == 10u8 { out.push(" ") }
+            seg = i + 1u64
+        }
+    }
+    if seg < n { out.push(s[seg..n]) }
+    out
+}
+
+priv fn utf8_codepoint_at(s: str, idx: u64) -> u32 {
+    let n = s.len()
+    if idx >= n { return 0u32 }
+    let b0 = s.byte(idx).to_u32()
+    if b0 < 0x80u32 { return b0 }
+    if b0 >= 0xC2u32 && b0 <= 0xDFu32 && idx + 1u64 < n {
+        return ((b0 & 0x1Fu32) << 6u32) | (s.byte(idx + 1u64).to_u32() & 0x3Fu32)
+    }
+    if b0 >= 0xE0u32 && b0 <= 0xEFu32 && idx + 2u64 < n {
+        return ((b0 & 0x0Fu32) << 12u32) | ((s.byte(idx + 1u64).to_u32() & 0x3Fu32) << 6u32) | (s.byte(idx + 2u64).to_u32() & 0x3Fu32)
+    }
+    if b0 >= 0xF0u32 && b0 <= 0xF4u32 && idx + 3u64 < n {
+        return ((b0 & 0x07u32) << 18u32) | ((s.byte(idx + 1u64).to_u32() & 0x3Fu32) << 12u32) | ((s.byte(idx + 2u64).to_u32() & 0x3Fu32) << 6u32) | (s.byte(idx + 3u64).to_u32() & 0x3Fu32)
+    }
+    b0
+}
+
+priv fn is_grapheme_extend_cp(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32) ||   // Combining Diacritical Marks
+    (cp >= 0x1AB0u32 && cp <= 0x1AFFu32) ||   // Combining Diacritical Marks Extended
+    (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) ||   // Combining Diacritical Marks Supplement
+    (cp >= 0x20D0u32 && cp <= 0x20FFu32) ||   // Combining Marks for Symbols
+    (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) ||   // Variation Selectors
+    (cp >= 0xFE20u32 && cp <= 0xFE2Fu32) ||   // Combining Half Marks
+    (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32) || // Emoji Fitzpatrick skin tone modifiers
+    cp == 0x20E3u32                           // Combining Enclosing Keycap
+}
+
+priv fn is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32
+}
+
+/// Steps backward one extended grapheme cluster (combining marks, variation selectors, skin tones, ZWJ emoji, flags).
+pub fn prev_grapheme(s: str, idx: u64) -> u64 {
+    let pos = clamp_boundary(s, idx)
+    if pos == 0u64 { return 0u64 }
+    let p = prev_boundary(s, pos)
+    let cp = utf8_codepoint_at(s, p)
+    // Consume trailing combining marks / variation selectors / skin-tone modifiers
+    while p > 0u64 && is_grapheme_extend_cp(cp) {
+        p = prev_boundary(s, p)
+        cp = utf8_codepoint_at(s, p)
+    }
+    // Consume regional-indicator flag pair
+    if p > 0u64 && is_regional_indicator(cp) {
+        let pp = prev_boundary(s, p)
+        if is_regional_indicator(utf8_codepoint_at(s, pp)) {
+            p = pp
+        }
+    }
+    // Consume ZWJ emoji chains (e.g. family / profession ZWJ sequences)
+    while p > 0u64 {
+        let pp = prev_boundary(s, p)
+        let prev_cp = utf8_codepoint_at(s, pp)
+        if prev_cp == 0x200Du32 && pp > 0u64 {
+            p = prev_boundary(s, pp)
+            cp = utf8_codepoint_at(s, p)
+            while p > 0u64 && is_grapheme_extend_cp(cp) {
+                p = prev_boundary(s, p)
+                cp = utf8_codepoint_at(s, p)
+            }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+pub struct TextUndoSnap {
+    pub text: str
+    pub cursor: u64
+    pub anchor: u64
+}
+
+pub struct TextEditorState {
+    pub text: str
+    pub cursor: u64
+    pub anchor: u64
+    pub marked_text: str
+    pub scroll_x: f32
+    pub scroll_y: f32
+    pub undo_stack: Vec<TextUndoSnap>
+    pub redo_stack: Vec<TextUndoSnap>
+    pub last_edit_was_typing: bool
+    pub preferred_col: i64
+    pub caret_blink_elapsed: f64
+    pub idle_elapsed: f64
+    pub caret_visible: bool
+    pub multiline: bool
+    pub placeholder: str
+    pub read_only: bool
+    /// Cached soft-wrapped visual lines for multiline editors (populated by `mac_text_area` / `text_sync_wrap`).
+    pub visual_lines: Vec<TextRange>
+    pub wrap_width: f32
+    pub last_rect: Rect
+    pub last_is_search: bool
+    /// True when caret sits at the end of a soft-wrapped visual line rather than start of the next line.
+    pub caret_on_wrap_end: bool
+    /// True after keyboard/click caret activity so the next draw scrolls the caret into view; cleared by manual wheel scroll.
+    pub keep_caret_visible: bool
+}
+
+pub fn TextEditorState.new(initial: str, placeholder: str, multiline: bool) -> TextEditorState {
+    let end: u64 = initial.len()
+    TextEditorState {
+        text: initial.clone(),
+        cursor: end,
+        anchor: end,
+        marked_text: "",
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        undo_stack: Vec.new(),
+        redo_stack: Vec.new(),
+        last_edit_was_typing: false,
+        preferred_col: -1i64,
+        caret_blink_elapsed: 0.0,
+        idle_elapsed: 0.0,
+        caret_visible: true,
+        multiline,
+        placeholder: placeholder.clone(),
+        read_only: false,
+        visual_lines: Vec.new(),
+        wrap_width: 0.0,
+        last_rect: Rect.zero(),
+        last_is_search: false,
+        caret_on_wrap_end: false,
+        keep_caret_visible: true,
+    }
+}
+
+pub fn text_selection(ed: TextEditorState) -> TextRange {
+    TextRange.new(ed.cursor, ed.anchor)
+}
+
+pub fn text_has_selection(ed: TextEditorState) -> bool {
+    ed.cursor != ed.anchor
+}
+
+pub fn text_selected_str(ed: TextEditorState) -> str {
+    let sel = text_selection(ed)
+    if sel.start >= sel.end { return "" }
+    str_sub(ed.text, sel.start, sel.end)
+}
+
+pub fn text_reset_caret(mut ed: TextEditorState) {
+    ed.caret_blink_elapsed = 0.0
+    ed.idle_elapsed = 0.0
+    ed.caret_visible = true
+    ed.keep_caret_visible = true
+}
+
+/// Blinks at 0.56s cadence while idle < 10.6s, then settles solid-visible so macOS
+/// releases the ~193 MB AGX Metal driver heap at 0 Hz idle.
+pub fn text_step_caret(mut ed: TextEditorState, dt: f64) -> bool {
+    if dt <= 0.0 { return false }
+    ed.idle_elapsed = ed.idle_elapsed + dt
+    if ed.idle_elapsed >= 10.6 {
+        if !ed.caret_visible {
+            ed.caret_visible = true
+            return true
+        }
+        return false
+    }
+    ed.caret_blink_elapsed = ed.caret_blink_elapsed + dt
+    if ed.caret_blink_elapsed >= 0.56 {
+        while ed.caret_blink_elapsed >= 0.56 {
+            ed.caret_blink_elapsed = ed.caret_blink_elapsed - 0.56
+        }
+        ed.caret_visible = !ed.caret_visible
+        return true
+    }
+    false
+}
+
+priv fn text_push_undo(mut ed: TextEditorState, coalesce_typing: bool) {
+    if coalesce_typing && ed.last_edit_was_typing && ed.undo_stack.len() > 0u64 {
+        ed.redo_stack.clear()
+        return
+    }
+    if ed.undo_stack.len() >= 128u64 {
+        let trimmed: Vec<TextUndoSnap> = Vec.with_capacity(128u64)
+        for i in 1u64..ed.undo_stack.len() {
+            if ed.undo_stack.get_cloned(i) is .Some(s) { trimmed.push(s) }
+        }
+        ed.undo_stack = trimmed
+    }
+    ed.undo_stack.push(TextUndoSnap { text: ed.text.clone(), cursor: ed.cursor, anchor: ed.anchor })
+    ed.redo_stack.clear()
+    ed.last_edit_was_typing = coalesce_typing
+}
+
+priv fn text_replace_range(mut ed: TextEditorState, start: u64, end: u64, repl: str) {
+    let a: u64 = clamp_boundary(ed.text, start)
+    let b: u64 = clamp_boundary(ed.text, end)
+    let lo: u64 = if a <= b { a } else { b }
+    let hi: u64 = if a <= b { b } else { a }
+    let pre = str_sub(ed.text, 0u64, lo)
+    let suf = str_sub(ed.text, hi, ed.text.len())
+    ed.text = "$pre$repl$suf"
+    let np: u64 = lo + repl.len()
+    ed.cursor = np
+    ed.anchor = np
+    ed.preferred_col = -1i64
+    ed.caret_on_wrap_end = false
+    ed.visual_lines.clear()
+}
+
+pub fn text_insert(mut ed: TextEditorState, input: str) {
+    if ed.read_only { return }
+    let clean = if ed.multiline { input.clone() } else { strip_nl(input) }
+    ed.marked_text = ""
+    if clean.len() == 0u64 && !text_has_selection(ed) {
+        text_reset_caret(mut ed)
+        return
+    }
+    // Coalesce continuous non-whitespace single-character typing into one undo step,
+    // including when typing over an active selection so a single Undo restores the selection!
+    let has_sel = text_has_selection(ed)
+    let is_word_typing = clean.len() > 0u64 && clean.len() <= 4u64 &&
+        clean.byte(0u64) != 10u8 && clean.byte(0u64) != 32u8 && clean.byte(0u64) != 9u8
+    if has_sel {
+        ed.last_edit_was_typing = false
+    }
+    text_push_undo(mut ed, is_word_typing)
+    let sel = text_selection(ed)
+    text_replace_range(mut ed, sel.start, sel.end, clean)
+    text_reset_caret(mut ed)
+}
+
+pub fn text_set_marked(mut ed: TextEditorState, marked: str) {
+    if ed.read_only { return }
+    ed.marked_text = marked.clone()
+    text_reset_caret(mut ed)
+}
+
+pub fn text_delete_selection(mut ed: TextEditorState) -> bool {
+    if ed.read_only || !text_has_selection(ed) { return false }
+    text_push_undo(mut ed, false)
+    let sel = text_selection(ed)
+    text_replace_range(mut ed, sel.start, sel.end, "")
+    ed.marked_text = ""
+    text_reset_caret(mut ed)
+    true
+}
+
+pub fn text_delete_backward(mut ed: TextEditorState) -> bool {
+    if ed.read_only { return false }
+    if ed.marked_text.len() > 0u64 {
+        let prev = prev_grapheme(ed.marked_text, ed.marked_text.len())
+        ed.marked_text = str_sub(ed.marked_text, 0u64, prev)
+        text_reset_caret(mut ed)
+        return true
+    }
+    if text_has_selection(ed) { return text_delete_selection(mut ed) }
+    if ed.cursor == 0u64 { text_reset_caret(mut ed); return false }
+    text_push_undo(mut ed, false)
+    let prev = prev_grapheme(ed.text, ed.cursor)
+    text_replace_range(mut ed, prev, ed.cursor, "")
+    text_reset_caret(mut ed)
+    true
+}
+
+pub fn text_delete_forward(mut ed: TextEditorState) -> bool {
+    if ed.read_only { return false }
+    ed.marked_text = ""
+    if text_has_selection(ed) { return text_delete_selection(mut ed) }
+    if ed.cursor >= ed.text.len() { text_reset_caret(mut ed); return false }
+    text_push_undo(mut ed, false)
+    let next = next_boundary(ed.text, ed.cursor)
+    text_replace_range(mut ed, ed.cursor, next, "")
+    text_reset_caret(mut ed)
+    true
+}
+
+priv fn word_left_pos(s: str, from: u64) -> u64 {
+    let pos: u64 = clamp_boundary(s, from)
+    while pos > 0u64 {
+        let p = prev_boundary(s, pos)
+        let b = s.byte(p)
+        if is_space_b(b) || b == 10u8 { pos = p } else { break }
+    }
+    if pos == 0u64 { return 0u64 }
+    let target_w = is_word_b(s.byte(prev_boundary(s, pos)))
+    while pos > 0u64 {
+        let p = prev_boundary(s, pos)
+        let b = s.byte(p)
+        if is_space_b(b) || b == 10u8 || is_word_b(b) != target_w { break }
+        pos = p
+    }
+    pos
+}
+
+priv fn word_right_pos(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let pos = clamp_boundary(s, from)
+    if pos >= n { return n }
+    let b0 = s.byte(pos)
+    if is_space_b(b0) || b0 == 10u8 {
+        while pos < n {
+            let b = s.byte(pos)
+            if is_space_b(b) || b == 10u8 { pos = next_boundary(s, pos) } else { break }
+        }
+        return pos
+    }
+    let target_w = is_word_b(b0)
+    while pos < n {
+        let b = s.byte(pos)
+        if is_space_b(b) || b == 10u8 || is_word_b(b) != target_w { break }
+        pos = next_boundary(s, pos)
+    }
+    while pos < n && is_space_b(s.byte(pos)) {
+        pos = next_boundary(s, pos)
+    }
+    pos
+}
+
+/// Finds the visual line index containing `cursor`, respecting `caret_on_wrap_end` at soft-wrap boundaries.
+pub fn text_visual_line_index(lines: [TextRange], cursor: u64, on_wrap_end: bool) -> u64 {
+    let n = lines.len()
+    if n == 0u64 { return 0u64 }
+    for i in 0..n {
+        let lr = lines[i]
+        if cursor >= lr.start && cursor <= lr.end {
+            // Soft-wrap boundary: cursor == lr.end == lines[i + 1].start
+            if cursor == lr.end && i + 1u64 < n && lines[i + 1u64].start == cursor {
+                if on_wrap_end { return i }
+                return i + 1u64
+            }
+            return i
+        }
+    }
+    n - 1u64
+}
+
+priv fn move_vertical(mut ed: TextEditorState, dir_down: bool, keep_sel: bool) {
+    if ed.multiline && ed.visual_lines.len() > 0u64 {
+        let n = ed.visual_lines.len()
+        let vi = text_visual_line_index(ed.visual_lines.view_of(), ed.cursor, ed.caret_on_wrap_end)
+        let cur_lr = ed.visual_lines[vi]
+        let cur_col: u64 = if ed.cursor >= cur_lr.start { ed.cursor - cur_lr.start } else { 0u64 }
+        let col: u64 = if ed.preferred_col >= 0i64 { ed.preferred_col.to_u64() } else { cur_col }
+        ed.preferred_col = col.to_i64()
+
+        if !dir_down {
+            if vi == 0u64 {
+                ed.cursor = 0u64
+                ed.caret_on_wrap_end = false
+            } else {
+                let target = ed.visual_lines[vi - 1u64]
+                let tlen = target.end - target.start
+                let off = if col < tlen { col } else { tlen }
+                ed.cursor = clamp_boundary(ed.text, target.start + off)
+                ed.caret_on_wrap_end = (ed.cursor == target.end && target.end == cur_lr.start)
+            }
+        } else {
+            if vi + 1u64 >= n {
+                ed.cursor = ed.text.len()
+                ed.caret_on_wrap_end = false
+            } else {
+                let target = ed.visual_lines[vi + 1u64]
+                let tlen = target.end - target.start
+                let off = if col < tlen { col } else { tlen }
+                ed.cursor = clamp_boundary(ed.text, target.start + off)
+                let next_is_soft = vi + 2u64 < n && ed.visual_lines[vi + 2u64].start == target.end
+                ed.caret_on_wrap_end = (ed.cursor == target.end && next_is_soft)
+            }
+        }
+        if !keep_sel { ed.anchor = ed.cursor }
+        return
+    }
+
+    let ls = line_start_of(ed.text, ed.cursor)
+    let le = line_end_of(ed.text, ed.cursor)
+    let cur_col: u64 = ed.cursor - ls
+    let col: u64 = if ed.preferred_col >= 0i64 { ed.preferred_col.to_u64() } else { cur_col }
+    ed.preferred_col = col.to_i64()
+
+    if !dir_down {
+        if ls == 0u64 {
+            ed.cursor = 0u64
+        } else {
+            let prev_end = ls - 1u64
+            let prev_start = line_start_of(ed.text, prev_end)
+            let prev_len = prev_end - prev_start
+            let off = if col < prev_len { col } else { prev_len }
+            ed.cursor = clamp_boundary(ed.text, prev_start + off)
+        }
+    } else {
+        if le >= ed.text.len() {
+            ed.cursor = ed.text.len()
+        } else {
+            let next_start = le + 1u64
+            let next_end = line_end_of(ed.text, next_start)
+            let next_len = next_end - next_start
+            let off = if col < next_len { col } else { next_len }
+            ed.cursor = clamp_boundary(ed.text, next_start + off)
+        }
+    }
+    ed.caret_on_wrap_end = false
+    if !keep_sel { ed.anchor = ed.cursor }
+}
+
+pub fn text_undo(mut ed: TextEditorState) -> bool {
+    if ed.read_only || ed.undo_stack.len() == 0u64 { return false }
+    let prev = try { ed.undo_stack.pop()? } catch { NotFound { .. } => return false }
+    ed.redo_stack.push(TextUndoSnap { text: ed.text.clone(), cursor: ed.cursor, anchor: ed.anchor })
+    ed.text = prev.text
+    ed.cursor = clamp_boundary(ed.text, prev.cursor)
+    ed.anchor = clamp_boundary(ed.text, prev.anchor)
+    ed.last_edit_was_typing = false
+    ed.preferred_col = -1i64
+    ed.caret_on_wrap_end = false
+    ed.visual_lines.clear()
+    ed.marked_text = ""
+    text_reset_caret(mut ed)
+    true
+}
+
+pub fn text_redo(mut ed: TextEditorState) -> bool {
+    if ed.read_only || ed.redo_stack.len() == 0u64 { return false }
+    let next = try { ed.redo_stack.pop()? } catch { NotFound { .. } => return false }
+    ed.undo_stack.push(TextUndoSnap { text: ed.text.clone(), cursor: ed.cursor, anchor: ed.anchor })
+    ed.text = next.text
+    ed.cursor = clamp_boundary(ed.text, next.cursor)
+    ed.anchor = clamp_boundary(ed.text, next.anchor)
+    ed.last_edit_was_typing = false
+    ed.preferred_col = -1i64
+    ed.caret_on_wrap_end = false
+    ed.visual_lines.clear()
+    ed.marked_text = ""
+    text_reset_caret(mut ed)
+    true
+}
+
+pub fn text_handle_cmd(mut ed: TextEditorState, cmd: u32, clipboard_in: str) -> TextCmdResult {
+    let res = TextCmdResult.empty()
+    if cmd == IME_CMD_LEFT || cmd == IME_CMD_LEFT_SELECT {
+        let sel = cmd == IME_CMD_LEFT_SELECT
+        if !sel && text_has_selection(ed) {
+            let r = text_selection(ed)
+            ed.cursor = r.start; ed.anchor = r.start
+        } else {
+            ed.cursor = prev_boundary(ed.text, ed.cursor)
+            if !sel { ed.anchor = ed.cursor }
+        }
+        ed.preferred_col = -1i64; ed.last_edit_was_typing = false; ed.caret_on_wrap_end = false
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_RIGHT || cmd == IME_CMD_RIGHT_SELECT {
+        let sel = cmd == IME_CMD_RIGHT_SELECT
+        if !sel && text_has_selection(ed) {
+            let r = text_selection(ed)
+            ed.cursor = r.end; ed.anchor = r.end
+        } else {
+            ed.cursor = next_boundary(ed.text, ed.cursor)
+            if !sel { ed.anchor = ed.cursor }
+        }
+        ed.preferred_col = -1i64; ed.last_edit_was_typing = false; ed.caret_on_wrap_end = false
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_UP || cmd == IME_CMD_UP_SELECT {
+        move_vertical(mut ed, false, cmd == IME_CMD_UP_SELECT)
+        ed.last_edit_was_typing = false
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_DOWN || cmd == IME_CMD_DOWN_SELECT {
+        move_vertical(mut ed, true, cmd == IME_CMD_DOWN_SELECT)
+        ed.last_edit_was_typing = false
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_LINE_START {
+        if ed.multiline && ed.visual_lines.len() > 0u64 {
+            let vi = text_visual_line_index(ed.visual_lines.view_of(), ed.cursor, ed.caret_on_wrap_end)
+            ed.cursor = ed.visual_lines[vi].start
+        } else {
+            ed.cursor = line_start_of(ed.text, ed.cursor)
+        }
+        ed.anchor = ed.cursor
+        ed.caret_on_wrap_end = false
+        ed.preferred_col = -1i64; ed.last_edit_was_typing = false
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_LINE_END {
+        if ed.multiline && ed.visual_lines.len() > 0u64 {
+            let vi = text_visual_line_index(ed.visual_lines.view_of(), ed.cursor, ed.caret_on_wrap_end)
+            let lr = ed.visual_lines[vi]
+            ed.cursor = lr.end
+            let next_is_soft = vi + 1u64 < ed.visual_lines.len() && ed.visual_lines[vi + 1u64].start == lr.end
+            ed.caret_on_wrap_end = next_is_soft
+        } else {
+            ed.cursor = line_end_of(ed.text, ed.cursor)
+            ed.caret_on_wrap_end = false
+        }
+        ed.anchor = ed.cursor
+        ed.preferred_col = -1i64; ed.last_edit_was_typing = false
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_DOC_START {
+        ed.cursor = 0u64; ed.anchor = 0u64; ed.caret_on_wrap_end = false
+        ed.preferred_col = -1i64; ed.last_edit_was_typing = false
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_DOC_END {
+        ed.cursor = ed.text.len(); ed.anchor = ed.cursor; ed.caret_on_wrap_end = false
+        ed.preferred_col = -1i64; ed.last_edit_was_typing = false
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_WORD_LEFT {
+        ed.cursor = word_left_pos(ed.text, ed.cursor); ed.anchor = ed.cursor; ed.caret_on_wrap_end = false
+        ed.preferred_col = -1i64; ed.last_edit_was_typing = false
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_WORD_RIGHT {
+        ed.cursor = word_right_pos(ed.text, ed.cursor); ed.anchor = ed.cursor; ed.caret_on_wrap_end = false
+        ed.preferred_col = -1i64; ed.last_edit_was_typing = false
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_DELETE_BACKWARD {
+        res.changed = text_delete_backward(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_DELETE_FORWARD {
+        res.changed = text_delete_forward(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_DELETE_WORD {
+        if !ed.read_only {
+            if ed.marked_text.len() > 0u64 {
+                ed.marked_text = ""
+                res.changed = true
+            } else if text_has_selection(ed) {
+                res.changed = text_delete_selection(mut ed)
+            } else if ed.cursor > 0u64 {
+                let t = word_left_pos(ed.text, ed.cursor)
+                if t < ed.cursor {
+                    text_push_undo(mut ed, false)
+                    text_replace_range(mut ed, t, ed.cursor, "")
+                    res.changed = true
+                }
+            }
+        }
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_NEWLINE {
+        res.handled = true; res.needs_redraw = true
+        if ed.multiline {
+            if !ed.read_only { text_insert(mut ed, "\n"); res.changed = true }
+        } else {
+            res.submitted = true
+        }
+    } else if cmd == IME_CMD_TAB {
+        res.handled = true; res.needs_redraw = true
+        if ed.multiline {
+            if !ed.read_only { text_insert(mut ed, "    "); res.changed = true }
+        } else {
+            res.tab_next = true
+        }
+    } else if cmd == IME_CMD_BACKTAB {
+        res.handled = true; res.tab_prev = true
+    } else if cmd == IME_CMD_ESCAPE {
+        res.handled = true; res.needs_redraw = true
+        if ed.marked_text.len() > 0u64 { ed.marked_text = "" } else { res.escaped = true }
+    } else if cmd == IME_CMD_SELECT_ALL {
+        ed.anchor = 0u64; ed.cursor = ed.text.len()
+        ed.preferred_col = -1i64; ed.last_edit_was_typing = false
+        text_reset_caret(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_COPY {
+        res.handled = true
+        if text_has_selection(ed) { res.copy_text = .Some(text_selected_str(ed)) }
+    } else if cmd == IME_CMD_CUT {
+        res.handled = true
+        if text_has_selection(ed) {
+            res.copy_text = .Some(text_selected_str(ed))
+            res.changed = text_delete_selection(mut ed)
+            res.needs_redraw = true
+        }
+    } else if cmd == IME_CMD_PASTE {
+        res.handled = true
+        if !ed.read_only && clipboard_in.len() > 0u64 {
+            text_insert(mut ed, clipboard_in); res.changed = true; res.needs_redraw = true
+        }
+    } else if cmd == IME_CMD_UNDO {
+        res.changed = text_undo(mut ed); res.handled = true; res.needs_redraw = true
+    } else if cmd == IME_CMD_REDO {
+        res.changed = text_redo(mut ed); res.handled = true; res.needs_redraw = true
+    }
+    res
+}
+
+pub fn text_find_matches(ed: TextEditorState, query: str) -> Vec<TextRange> {
+    let out: Vec<TextRange> = Vec.new()
+    let ql = query.len()
+    let tl = ed.text.len()
+    if ql == 0u64 || ql > tl { return out }
+    let i: u64 = 0u64
+    while i + ql <= tl {
+        let ok = true
+        for j in 0..ql {
+            if ascii_lo(ed.text.byte(i + j)) != ascii_lo(query.byte(j)) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            out.push(TextRange.new(i, i + ql))
+            i = i + ql
+        } else {
+            i = next_boundary(ed.text, i)
+        }
+    }
+    out
+}
+
+pub fn text_display_str(ed: TextEditorState) -> str {
+    if ed.marked_text.len() == 0u64 { return ed.text.clone() }
+    let sel = text_selection(ed)
+    let lo = clamp_boundary(ed.text, sel.start)
+    let hi = clamp_boundary(ed.text, sel.end)
+    let pre = str_sub(ed.text, 0u64, lo)
+    let suf = str_sub(ed.text, hi, ed.text.len())
+    let m = ed.marked_text.clone()
+    "$pre$m$suf"
+}
+
+pub fn text_line_ranges(ed: TextEditorState) -> Vec<TextRange> {
+    let out: Vec<TextRange> = Vec.new()
+    let n = ed.text.len()
+    let start: u64 = 0u64
+    for i in 0..n {
+        if ed.text.byte(i) == 10u8 {
+            out.push(TextRange.new(start, i))
+            start = i + 1u64
+        }
+    }
+    out.push(TextRange.new(start, n))
+    out
+}
+
+pub fn text_slice(s: str, start: u64, end: u64) -> str {
+    str_sub(s, start, end)
+}
+
+/// Selects the word surrounding `byte_idx` (standard macOS double-click selection).
+pub fn text_select_word_at(mut ed: TextEditorState, byte_idx: u64) {
+    let n = ed.text.len()
+    if n == 0u64 { ed.anchor = 0u64; ed.cursor = 0u64; return }
+    let pos = clamp_boundary(ed.text, if byte_idx >= n { prev_boundary(ed.text, n) } else { byte_idx })
+    let cls_w = is_word_b(ed.text.byte(pos))
+    let cls_s = is_space_b(ed.text.byte(pos))
+    let lo = pos
+    while lo > 0u64 {
+        let p = prev_boundary(ed.text, lo)
+        let b = ed.text.byte(p)
+        if b == 10u8 || is_word_b(b) != cls_w || is_space_b(b) != cls_s { break }
+        lo = p
+    }
+    let hi = next_boundary(ed.text, pos)
+    while hi < n {
+        let b = ed.text.byte(hi)
+        if b == 10u8 || is_word_b(b) != cls_w || is_space_b(b) != cls_s { break }
+        hi = next_boundary(ed.text, hi)
+    }
+    ed.anchor = lo
+    ed.cursor = hi
+    text_reset_caret(mut ed)
+}
+
+/// Selects the entire line containing `byte_idx` (standard macOS triple-click selection).
+pub fn text_select_line_at(mut ed: TextEditorState, byte_idx: u64) {
+    let lo = line_start_of(ed.text, byte_idx)
+    let hi = line_end_of(ed.text, byte_idx)
+    ed.anchor = lo
+    ed.cursor = hi
+    ed.caret_on_wrap_end = false
+    text_reset_caret(mut ed)
+}
+
+/// Computes CoreText soft-wrapped visual lines for `text` at `max_w` points, preserving explicit
+/// `\n` paragraphs and empty lines (including trailing newlines) for accurate multiline editing.
+pub fn text_compute_visual_lines(
+    mut ctx: RenderContext,
+    text: str,
+    max_w: f32,
+    font_sz: f32
+) -> Vec<TextRange> needs { BkHost } {
+    let out: Vec<TextRange> = Vec.new()
+    let n = text.len()
+    let p_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let is_break = i == n || text.byte(i) == 10u8
+        if is_break {
+            let p_end = i
+            if p_end <= p_start || max_w <= 8.0 {
+                out.push(TextRange { start: p_start, end: p_end })
+            } else {
+                let para = text_slice(text, p_start, p_end)
+                let count = ctx_wrap_lines(mut ctx, para, max_w, font_sz, 400u32, false)
+                if count == 0u64 {
+                    out.push(TextRange { start: p_start, end: p_end })
+                } else {
+                    let last_e: u64 = p_start
+                    for li in 0..count {
+                        let s = p_start + ctx.wrap_starts[li].to_u64()
+                        let e = p_start + ctx.wrap_ends[li].to_u64()
+                        let cs = clamp_boundary(text, if s > p_end { p_end } else { s })
+                        let ce = clamp_boundary(text, if e > p_end { p_end } else { e })
+                        out.push(TextRange { start: cs, end: ce })
+                        if ce > last_e { last_e = ce }
+                    }
+                    if last_e < p_end {
+                        out.push(TextRange { start: last_e, end: p_end })
+                    }
+                }
+            }
+            p_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if out.len() == 0u64 {
+        out.push(TextRange { start: 0u64, end: 0u64 })
+    }
+    out
+}
+
+/// Refreshes `ed.visual_lines` for a given inner wrap width & font size (called automatically by `mac_text_area`).
+pub fn text_sync_wrap(mut ctx: RenderContext, mut ed: TextEditorState, max_w: f32, font_sz: f32) needs { BkHost } {
+    ed.wrap_width = max_w
+    ed.visual_lines = text_compute_visual_lines(mut ctx, ed.text, max_w, font_sz)
+}
+
+/// Maps a local X offset (in points from the start of a single visual line) to the closest UTF-8 byte boundary.
+priv fn text_x_to_offset(mut ctx: RenderContext, line_text: str, rel_x: f32, font_sz: f32) -> u64 needs { BkHost } {
+    let n = line_text.len()
+    if n == 0u64 || rel_x <= 0.0 { return 0u64 }
+
+    // Collect UTF-8 char boundaries for O(log N) CoreText binary search
+    let offs: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let p: u64 = 0u64
+    offs.push(0u64)
+    while p < n {
+        p = next_boundary(line_text, p)
+        offs.push(p)
+    }
+    let count = offs.len()
+    if count <= 1u64 { return 0u64 }
+
+    let full_w = ctx_measure_text(mut ctx, line_text, font_sz, 400u32, false).w
+    if rel_x >= full_w { return n }
+
+    let lo: u64 = 0u64
+    let hi: u64 = count - 1u64
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let w = ctx_measure_text(mut ctx, text_slice(line_text, 0u64, offs[mid]), font_sz, 400u32, false).w
+        if w <= rel_x {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let w_lo = if lo == 0u64 { 0.0 } else { ctx_measure_text(mut ctx, text_slice(line_text, 0u64, offs[lo]), font_sz, 400u32, false).w }
+    let w_hi = ctx_measure_text(mut ctx, text_slice(line_text, 0u64, offs[hi]), font_sz, 400u32, false).w
+    if (rel_x - w_lo) <= (w_hi - rel_x) { offs[lo] } else { offs[hi] }
+}
+
+/// Converts a pointer coordinate inside a `mac_text_field` or `mac_text_area` rect into the closest
+/// UTF-8 byte offset, accounting for horizontal scroll (`scroll_x`), search-icon padding, vertical
+/// scroll (`scroll_y`), and soft-wrapped visual lines.
+pub fn text_hit_offset(
+    mut ctx: RenderContext,
+    ed: TextEditorState,
+    field_rect: Rect,
+    pt: Point,
+    is_search: bool
+) -> u64 needs { BkHost } {
+    if !ed.multiline {
+        let pad_l: f32 = if is_search { 28.0 } else { 10.0 }
+        let rel_x = (pt.x - (field_rect.x + pad_l)) + ed.scroll_x
+        return text_x_to_offset(mut ctx, ed.text, rel_x, 13.0)
+    }
+    let inner = rect_inset(field_rect, 14.0, 12.0)
+    let font_sz: f32 = 13.5
+    let line_h: f32 = 22.0
+    let lines = if ed.visual_lines.len() > 0u64 {
+        ed.visual_lines.clone()
+    } else {
+        text_compute_visual_lines(mut ctx, ed.text, inner.w, font_sz)
+    }
+    if lines.len() == 0u64 { return 0u64 }
+    let rel_y = (pt.y - inner.y) + ed.scroll_y
+    let vi: u64 = if rel_y <= 0.0 {
+        0u64
+    } else {
+        let idx = (rel_y / line_h).to_u64()
+        if idx >= lines.len() { lines.len() - 1u64 } else { idx }
+    }
+    let lr = lines[vi]
+    let line_str = text_slice(ed.text, lr.start, lr.end)
+    let local_off = text_x_to_offset(mut ctx, line_str, pt.x - inner.x, font_sz)
+    clamp_boundary(ed.text, lr.start + local_off)
+}
+
+/// Places the caret (or selects word on double-click / line on triple-click, or extends selection with Shift)
+/// at pointer coordinate `pt` inside `field_rect` (pass `ed.last_rect` if you don't track rects separately).
+pub fn text_click_caret(
+    mut ctx: RenderContext,
+    mut ed: TextEditorState,
+    field_rect: Rect,
+    pt: Point,
+    is_search: bool,
+    extend_sel: bool,
+    click_count: u32
+) needs { BkHost } {
+    let r = if field_rect.w > 1.0 { field_rect } else { ed.last_rect }
+    let off = text_hit_offset(mut ctx, ed, r, pt, is_search)
+    ed.marked_text = ""
+    ed.preferred_col = -1i64
+    ed.last_edit_was_typing = false
+    if click_count >= 3u32 {
+        text_select_line_at(mut ed, off)
+        return
+    }
+    if click_count == 2u32 {
+        text_select_word_at(mut ed, off)
+        return
+    }
+    ed.cursor = off
+    if !extend_sel {
+        ed.anchor = off
+    }
+    // Preserve soft-wrap end affinity when clicking past the right end of a wrapped visual line
+    ed.caret_on_wrap_end = false
+    if ed.multiline && ed.visual_lines.len() > 0u64 {
+        let inner = rect_inset(r, 14.0, 12.0)
+        let rel_y = (pt.y - inner.y) + ed.scroll_y
+        let vi: u64 = if rel_y <= 0.0 {
+            0u64
+        } else {
+            let idx = (rel_y / 22.0).to_u64()
+            if idx >= ed.visual_lines.len() { ed.visual_lines.len() - 1u64 } else { idx }
+        }
+        let lr = ed.visual_lines[vi]
+        if off == lr.end && vi + 1u64 < ed.visual_lines.len() && ed.visual_lines[vi + 1u64].start == lr.end {
+            ed.caret_on_wrap_end = true
+        }
+    }
+    text_reset_caret(mut ed)
+}
+
+/// Extends the text selection during pointer drag while keeping `ed.anchor` fixed.
+pub fn text_drag_select(
+    mut ctx: RenderContext,
+    mut ed: TextEditorState,
+    field_rect: Rect,
+    pt: Point,
+    is_search: bool
+) needs { BkHost } {
+    text_click_caret(mut ctx, mut ed, field_rect, pt, is_search, true, 1u32)
+}
+
+/// Scrolls a multiline `TextEditorState` vertically via trackpad/mouse wheel without snapping back to caret.
+pub fn text_scroll_wheel(mut ed: TextEditorState, dy: f32) {
+    if !ed.multiline { return }
+    ed.scroll_y = ed.scroll_y - dy
+    if ed.scroll_y < 0.0 { ed.scroll_y = 0.0 }
+    ed.keep_caret_visible = false
+}

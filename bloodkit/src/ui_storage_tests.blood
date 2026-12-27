@@ -1,0 +1,262 @@
+namespace bloodkit
+
+test "storage reads one snapshot across buffer boundaries" {
+    provide { std.sys.Host, BkHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-snapshot")?
+        let path = "${dir.path()}/text"
+        defer std.r#test.TempDir.close(move dir)?
+        let name = std.bytes.of_str(path)
+        for n in [4097u64, 65537u64] {
+            let text = ""
+            for _ in 0..n { text.push("x") }
+            text.push(" café 世界")
+            let saved = host_data_write_result(path, text)
+            assert(saved.ok && saved.error == "")
+            let read = host_data_read_result(path)
+            assert(read.is_ok() && read.text == text && read.error == "")
+            assert(host_data_read_str(path) is .Some(got) && got == text)
+
+            let status = [0u32]
+            let len = [0u32]
+            let err = [0u8]
+            let err_len = [0u32]
+            let token = BkHost.app_data_read_begin(name.view_of(), mut status, mut len, mut err, mut err_len)
+            assert(token != 0u64 && status[0] == BK_DATA_OK && err_len[0] == 0u32)
+            assert(host_data_write_str(path, "changed"))
+            let buf = Vec.zeroed_u8(len[0].to_u64())
+            assert(BkHost.app_data_read_finish(token, mut buf) == len[0])
+            assert(bytes_to_str_lossy(buf.view_of(), buf.len()) == text)
+        }
+    }
+}
+
+priv fn storage_run(mut rt: UiWindowRuntime, move fx: Effects<TestDeclMsg>) needs { BkHost } {
+    let win = Window { handle: 0u64, width_pt: 0.0, height_pt: 0.0, scale: 1.0, prefs: SystemPrefs.default_dark() }
+    let q = UiMsgQueue.new<TestDeclMsg>()
+    let timers = UiAppTimers.new<TestDeclMsg>()
+    ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+}
+
+test "storage rejects malformed UTF-8 in keyed reads and keeps legacy decoding" {
+    provide { std.sys.Host, BkHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-utf8")?
+        let path = "${dir.path()}/text"
+        defer std.r#test.TempDir.close(move dir)?
+        let name = std.bytes.of_str(path)
+        let rt = UiWindowRuntime.new("Storage", "dev.bloodkit.storage")
+        for truncated in [true, false] {
+            let bytes = Vec.new<u8>()
+            if truncated {
+                bytes.push(0xE2u8)
+            } else {
+                bytes.push(0x61u8)
+                bytes.push(0xFFu8)
+                bytes.push(0x62u8)
+            }
+            assert(BkHost.app_data_write(name.view_of(), bytes.view_of()) == 1u32)
+            let fx = Effects.new<TestDeclMsg>()
+            fx.load_data("strict", path)
+            fx.load_json("legacy", path)
+            storage_run(mut rt, move fx)
+            let app = App.new<TestDeclMsg>(ui_inputs_again(UiFrameInputs.empty(), mut rt))
+            let legacy = bytes_to_str_lossy(bytes.view_of(), bytes.len())
+            assert(app.data_loaded("legacy") is .Some(text) && text == legacy)
+            assert(app.data_read("strict") is .Some(read) && read.is_error() && read.error != "" && read.text == "")
+        }
+        let valid = Effects.new<TestDeclMsg>()
+        valid.save_data("save", path, "café 世界")
+        valid.load_data("strict", path)
+        storage_run(mut rt, move valid)
+        let app = App.new<TestDeclMsg>(ui_inputs_again(UiFrameInputs.empty(), mut rt))
+        assert(app.data_read("strict") is .Some(read) && read.is_ok() && read.text == "café 世界")
+    }
+}
+
+test "storage keyed outcomes arrive in order once before presentation" {
+    provide { std.sys.Host, BkHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-storage")?
+        let folder = dir.path()
+        defer std.r#test.TempDir.close(move dir)?
+        let path = "${folder}/state"
+        let rt = UiWindowRuntime.new("Storage", "dev.bloodkit.storage")
+        let other = UiWindowRuntime.new("Storage", "dev.bloodkit.storage")
+        let fx = Effects.new<TestDeclMsg>()
+        fx.load_data("first", path)
+        fx.save_data("save", path, "")
+        fx.load_data("blank", path)
+        fx.save_data("second", path, "new")
+        fx.load_data("latest", path)
+        fx.save_data("save", folder, "fail")
+        fx.load_data("failed", folder)
+        fx.load_data("latest", ".")
+        storage_run(mut rt, move fx)
+        assert(rt.needs_settle && ui_has_loads(rt) && !ui_has_loads(other))
+        let inp = UiFrameInputs.empty()
+        let app = App.new<TestDeclMsg>(ui_inputs_again(inp, mut rt))
+        assert(app.inputs.consumed && app.inputs.fresh_loads && !ui_has_loads(rt))
+        assert(app.inputs.storage.saves.len() == 3u64 && app.inputs.storage.reads.len() == 5u64)
+        assert(app.inputs.storage.saves[0].key == "save" && app.inputs.storage.saves[0].ok)
+        assert(app.inputs.storage.reads[2].is_ok() && app.inputs.storage.reads[2].text == "new")
+        assert(app.data_read("first") is .Some(first) && first.is_missing() && first.error == "")
+        assert(app.data_read("blank") is .Some(blank) && blank.is_empty() && blank.error == "")
+        assert(app.data_read("failed") is .Some(failed) && failed.is_error() && failed.error != "")
+        assert(app.data_read("latest") is .Some(last) && last.is_error() && last.error != "")
+        assert(app.data_saved("save") is .Some(save) && !save.ok && save.error != "")
+        assert(app.data_saved("second") is .Some(second) && second.ok && second.error == "")
+        assert(app.data_loaded("first") is .None)
+        let next = App.new<TestDeclMsg>(ui_inputs_again(app.inputs, mut rt))
+        assert(!next.inputs.fresh_loads && next.inputs.storage.saves.len() == 0u64 && next.inputs.storage.reads.len() == 0u64)
+        assert(next.data_saved("save") is .None && next.data_read("first") is .None)
+        app.inputs.fresh_loads = false
+        assert(app.data_saved("save") is .None && app.data_read("first") is .None)
+    }
+}
+
+test "storage save and read each settle their own window with the same key" {
+    provide { std.sys.Host, BkHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-windows")?
+        let path = "${dir.path()}/state"
+        defer std.r#test.TempDir.close(move dir)?
+        let writer = UiWindowRuntime.new("Storage", "dev.bloodkit.storage")
+        let reader = UiWindowRuntime.new("Storage", "dev.bloodkit.storage")
+        let save = Effects.new<TestDeclMsg>()
+        save.save_data("state", path, "saved")
+        storage_run(mut writer, move save)
+        let load = Effects.new<TestDeclMsg>()
+        load.load_data("state", path)
+        storage_run(mut reader, move load)
+        assert(writer.needs_settle && reader.needs_settle)
+        let inp = UiFrameInputs.empty()
+        let a = App.new<TestDeclMsg>(ui_inputs_again(inp, mut writer))
+        assert(a.data_saved("state") is .Some(saved) && saved.ok)
+        assert(a.data_read("state") is .None && ui_has_loads(reader))
+        let b = App.new<TestDeclMsg>(ui_inputs_again(a.inputs, mut reader))
+        assert(b.data_read("state") is .Some(read) && read.is_ok() && read.text == "saved")
+        assert(b.data_saved("state") is .None)
+    }
+}
+
+test "storage legacy JSON effects stay silent on missing empty and failed reads" {
+    provide { std.sys.Host, BkHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-json")?
+        let folder = dir.path()
+        defer std.r#test.TempDir.close(move dir)?
+        let path = "${folder}/state"
+        let rt = UiWindowRuntime.new("JSON", "dev.bloodkit.json")
+        let fx = Effects.new<TestDeclMsg>()
+        fx.load_json("missing", path)
+        fx.save_json(path, "")
+        fx.load_json("blank", path)
+        fx.save_json(folder, "fail")
+        fx.load_json("failed", folder)
+        storage_run(mut rt, move fx)
+        assert(!rt.needs_settle && !ui_has_loads(rt))
+        let silent = App.new<TestDeclMsg>(ui_inputs_again(UiFrameInputs.empty(), mut rt))
+        assert(silent.data_loaded("missing") is .None && silent.data_loaded("blank") is .None)
+        assert(silent.data_loaded("failed") is .None)
+        let good = Effects.new<TestDeclMsg>()
+        good.save_json(path, "{}")
+        good.load_json("state", path)
+        storage_run(mut rt, move good)
+        let app = App.new<TestDeclMsg>(ui_inputs_again(silent.inputs, mut rt))
+        assert(app.data_loaded("state") is .Some(json) && json == "{}")
+        assert(app.data_read("state") is .None)
+    }
+}
+
+priv fn defaults_text(n: u64) -> str {
+    let text = ""
+    for _ in 0..n { text.push("x") }
+    text
+}
+
+priv fn defaults_json() -> str {
+    // The first byte of the euro sign fills the initial 4096-byte buffer.
+    let text = defaults_text(4093u64)
+    "[\"${text}€世界\"]"
+}
+
+priv extern service DefaultsTestHost {
+    fn unique_id() -> u64 = "bk_test_unique_id"
+    fn remove(key: [u8]) = "bk_test_defaults_remove"
+}
+
+priv fn defaults_test_key(name: str) -> str needs { DefaultsTestHost } {
+    "dev.bloodkit.test.defaults.${name}.${DefaultsTestHost.unique_id()}"
+}
+
+priv fn defaults_test_remove(key: str) needs { DefaultsTestHost } {
+    DefaultsTestHost.remove(std.bytes.of_str(key).view_of())
+}
+
+test "storage defaults host reads across buffer boundaries" {
+    provide { BkHost, DefaultsTestHost } {
+        let key = defaults_test_key("boundaries")
+        defer { defaults_test_remove(key) }
+        assert(host_defaults_get(defaults_test_key("never-set")) is .None)
+        host_defaults_set(key, "")
+        assert(host_defaults_get(key) is .None)
+        for n in [4095u64, 4096u64, 4097u64, 65537u64] {
+            let value = defaults_text(n)
+            host_defaults_set(key, value)
+            assert(host_defaults_get(key) is .Some(got) && got == value)
+        }
+        let json = defaults_json()
+        assert(std.bytes.of_str(json).len() == 4106u64)
+        host_defaults_set(key, json)
+        assert(host_defaults_get(key) is .Some(got) && got == json)
+    }
+}
+
+test "storage defaults effects return complete strings" {
+    provide { BkHost, DefaultsTestHost } {
+        let key = defaults_test_key("effects")
+        defer { defaults_test_remove(key) }
+        let rt = UiWindowRuntime.new("Defaults", "dev.bloodkit.test.defaults")
+        for value in [defaults_json(), defaults_text(65537u64)] {
+            let fx = Effects.new<TestDeclMsg>()
+            fx.defaults_set(key, value)
+            fx.defaults_get("result", key)
+            storage_run(mut rt, move fx)
+            let app = App.new<TestDeclMsg>(ui_inputs_again(UiFrameInputs.empty(), mut rt))
+            assert(app.defaults_loaded("result") is .Some(got) && got == value)
+        }
+    }
+}
+
+test "storage defaults restore window state on the first Mac and iOS draw only" {
+    provide { BkHost, DefaultsTestHost } {
+        let bundle = defaults_test_key("restore")
+        let writer = UiWindowRuntime.new("Defaults", bundle)
+        defer { defaults_test_remove(writer.win_state_key) }
+        let json = defaults_json()
+        let fx = Effects.new<TestDeclMsg>()
+        fx.save_win_state(json)
+        storage_run(mut writer, move fx)
+
+        let mac = AppController.create(WindowConfig.headless("Defaults", 600.0, 600.0))
+        defer { window_destroy(mac.win) }
+        let ios = IOSHostState.from_window(window_create(WindowConfig.headless("Defaults", 402.0, 874.0)))
+        defer { window_destroy(ios.win) }
+        for platform in [PLATFORM_MACOS, PLATFORM_IOS] {
+            let rt = UiWindowRuntime.new("Defaults", bundle)
+            rt.platform = platform
+            let q = UiMsgQueue.new<TestDeclMsg>()
+            for first in [true, false] {
+                let inp = if platform == PLATFORM_IOS {
+                    ui_ingest_events_ios(mut rt, mut q, ios, [])
+                } else {
+                    ui_ingest_events(mut rt, mut q, mut mac, [], false)
+                }
+                let app = App.new<TestDeclMsg>(move inp)
+                if first {
+                    assert(app.win_state_loaded() is .Some(got) && got == json)
+                    let again = App.new<TestDeclMsg>(ui_inputs_again(app.inputs, mut rt))
+                    assert(again.win_state_loaded() is .None)
+                } else {
+                    assert(app.win_state_loaded() is .None)
+                }
+            }
+        }
+    }
+}

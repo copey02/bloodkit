@@ -1,0 +1,226 @@
+/// iOS layout tests that need a Metal device to draw or measure text.
+namespace bloodkit
+
+priv enum MetalPhoneMsg { Tap }
+
+/// The y of every card's top and bottom edge in a drawn page, from the top.
+priv fn phone_cards(ctx: RenderContext, w: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = Vec.new()
+    for u in ctx.ui_layers[LAYER_BASE_CHROME.to_u64()] {
+        if (u.rect.z - w).abs() < 0.1 && u.rect.w > 20.0 { out.push((u.rect.y, u.rect.y + u.rect.w)) }
+    }
+    out
+}
+
+@tag("metal")
+test "sections of a phone's form and list stand where UIKit has them" {
+    provide { BkHost } {
+        host_tiled_scroll_set_enabled(false)
+        let win = window_create(WindowConfig.headless("Sections", 402.0, 2000.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Sections", "dev.bloodkit.test.sections")
+        rt.platform = PLATFORM_IOS
+        // Header, footer: from the bar's edge, SwiftUI on an iPhone with iOS 27, one line of 13 pt for each footer
+        let heads: [str; 5] = ["", "Header", "", "", "Header"]
+        let foots: [str; 5] = ["", "Footer", "Footer", "", ""]
+        for flush in [false, true] {
+            let top: f32 = if flush { 100.0 } else { 135.0 }
+            let want: [f32; 5] = [top, top + 52.0 + 58.0, top + 162.0 + 47.4, top + 261.4 + 47.4, top + 360.8 + 58.0]
+            for list in [false, true] {
+                let app = App.new<MetalPhoneMsg>(move UiFrameInputs.empty())
+                app.page("p", "P") { p =>
+                    if list {
+                        p.collection("l", 5u64) { c =>
+                            for i in 0..5u64 { c.section("s${i}", heads[i], foots[i], 1u64) { r => r.title("One") } }
+                        }
+                    } else {
+                        p.form { f => for i in 0..5u64 { f.section_ex(heads[i], foots[i]) { s => s.text("One") } } }
+                    }
+                }
+                ctx_begin_frame(mut ctx, win.handle, 402.0, 2000.0, 1.0, true, 0.0, win.prefs)
+                ctx.is_ios_platform = true
+                ctx.dynamic_type_override = 1.0
+                ctx.dynamic_type_scale = 1.0
+                ctx.surface_flags = if flush { SURFACE_TOP_FLUSH } else { 0u32 }
+                let lay = ios_safe_layout(402.0, 2000.0, EdgeInsets.new(100.0, 0.0, 0.0, 0.0), 0.0, PLATFORM_IOS)
+                let page = app.plan.destinations[0].root_page
+                let form_h: f64 = 0.0
+                if list {
+                    let _ = ui_ios_draw_collection(mut rt, mut ctx, lay, 100.0, page, page.collections[0], false, .None)
+                } else {
+                    let _ = ui_ios_draw_form(mut rt, mut ctx, win.handle, lay, 100.0, "f", page.form_sections.view_of(), .None, mut form_h)
+                }
+                let cards = phone_cards(ctx, ios_card_w(lay))
+                assert(cards.len() == 5u64)
+                for i in 0..5u64 {
+                    assert((cards[i].0 - want[i]).abs() < 0.5)
+                    assert((cards[i].1 - cards[i].0 - 52.0).abs() < 0.1)
+                }
+                // 20 pt below the last card
+                assert((ctx.native_scroll_pending[ctx.native_scroll_pending.len() - 1u64].content_h - (want[4] + 72.0).to_f64()).abs() < 0.6)
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+const PHONE_LONG: str = "A very long name of a plant that needs more than one line on every phone there is today"
+
+priv fn phone_list(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: Window, offset: f64) needs { BkHost } {
+    if rt.scrolls.len() > 0u64 { rt.scrolls[0].ios_y.offset_y_f64 = offset }
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IOS
+    inp.scroll_metrics = rt_build_scroll_metrics(rt, 0u64, 800.0)
+    let app = App.new<MetalPhoneMsg>(move inp)
+    app.page("p", "P") { p =>
+        p.virtual_list("l", 400u64) { r =>
+            r.id("${r.index}")
+            r.title(if r.index % 2u64 == 1u64 { PHONE_LONG } else { "Fern" })
+            if r.index % 4u64 == 3u64 { r.subtitle(PHONE_LONG) }
+            if r.index == 4u64 { r.value("Beside") }
+            if r.index == 5u64 { r.value("Below") }
+        }
+    }
+    ctx_begin_frame(mut ctx, win.handle, 402.0, 800.0, 3.0, true, 0.0, win.prefs)
+    ctx.is_ios_platform = true
+    ctx.dynamic_type_override = 1.0
+    ctx.dynamic_type_scale = 1.0
+    let lay = ios_safe_layout(402.0, 800.0, EdgeInsets.new(100.0, 0.0, 0.0, 0.0), 0.0, PLATFORM_IOS)
+    let page = app.plan.destinations[0].root_page
+    let _ = ui_ios_draw_collection(mut rt, mut ctx, lay, 100.0, page, page.collections[0], false, .None)
+}
+
+@tag("metal")
+test "a phone's rows make room for the grabber only while editing" {
+    provide { BkHost } {
+        host_tiled_scroll_set_enabled(false)
+        let win = window_create(WindowConfig.headless("Edit Rows", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let lay = ios_safe_layout(402.0, 800.0, EdgeInsets.new(100.0, 0.0, 0.0, 0.0), 0.0, PLATFORM_IOS)
+        for block in [false, true] {
+            for same in [true, false] {
+                let rt = UiWindowRuntime.new("Edit Rows", "dev.bloodkit.test.edit")
+                rt.platform = PLATFORM_IOS
+                for editing in [false, true, false] {
+                    let app = App.new<MetalPhoneMsg>(move UiFrameInputs.empty())
+                    app.page("p", "P") { p =>
+                        if block { p.form { f => f.section("") { s => s.text("Plants") } } }
+                        p.collection("l", 2u64) { c =>
+                            c.on_reorder { _, _ => .Tap }
+                            c.reorder_edit_mode(editing)
+                            c.rows { r =>
+                                r.id("plant${r.index}")
+                                if same || r.index == 0u64 { r.title("Keep this fern near a sunny window today") }
+                                else { r.title("Aloe"); r.inline_button("Go", "", .Accent, .Tap) }
+                            }
+                        }
+                    }
+                    ctx_begin_frame(mut ctx, win.handle, 402.0, 800.0, 3.0, true, 0.0, win.prefs)
+                    ctx.is_ios_platform = true
+                    ctx.dynamic_type_override = 1.0
+                    ctx.dynamic_type_scale = 1.0
+                    let page = app.plan.destinations[0].root_page
+                    let col = page.collections[0]
+                    if block {
+                        let sc = rt_ensure_scroll(mut rt, ui_page_scroll_id(page))
+                        ui_ios_note_block_rows(mut rt, mut ctx, page, col, sc, ios_card_w(lay), 80.0, 700.0)
+                    }
+                    rt.ios_reorder_rows.clear()
+                    let _ = ui_ios_draw_collection(mut rt, mut ctx, lay, 100.0, page, col, false, if block { .Some(180.0) } else { .None })
+                    // Only the first title wraps beside the grabber when the second row is short.
+                    let h: f32 = if editing { 74.0 } else { 52.0 }
+                    assert(rt.ios_reorder_rows.len() == 2u64)
+                    assert(rt.ios_reorder_rows[0].h == h)
+                    assert(rt.ios_reorder_rows[1].y == rt.ios_reorder_rows[0].y + h)
+                    assert(rt.ios_reorder_rows[1].h == (if same { h } else { 52.0 }))
+                    if same { assert(rt.varied.len() == 0u64) }
+                    else {
+                        let end: f32 = 0.0
+                        for hr in ctx.hit_regions { if hr.id.ends_with("::btn") { end = hr.rect.x + hr.rect.w } }
+                        assert((end - (ios_card_x(lay) + ios_card_w(lay) - 20.0 - (if editing { 32.0 } else { 0.0 }))).abs() < 0.1)
+                    }
+                }
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "a row of a phone's list is as tall as its text" {
+    provide { BkHost } {
+        host_tiled_scroll_set_enabled(false)
+        let win = window_create(WindowConfig.headless("Row Heights", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Row Heights", "dev.bloodkit.test.heights")
+        rt.platform = PLATFORM_IOS
+        phone_list(mut rt, mut ctx, win, 0.0)
+        // One line, three lines of title, one line, three of title and two of the smaller subtitle
+        let tall: [f32; 6] = [0.0; 6]
+        let y: f32 = -1.0
+        for hr in ctx.hit_regions {
+            if !hr.press_row { continue }
+            if y >= 0.0 { assert((hr.rect.y - y).abs() < 0.1) }
+            y = hr.rect.y + hr.rect.h
+            for k in 0..6u64 { if hr.id.ends_with("::${k}") && tall[k] == 0.0 { tall[k] = hr.rect.h } }
+        }
+        assert((tall[0] - 52.0).abs() < 0.1 && (tall[2] - 52.0).abs() < 0.1)
+        assert((tall[1] - 96.0).abs() < 0.1)
+        assert((tall[3] - 134.67).abs() < 0.1)
+        // A value goes under a title that leaves it no room
+        assert((tall[4] - 52.0).abs() < 0.1 && (tall[5] - 119.0).abs() < 0.1)
+
+        // From far down, back over rows nobody saw yet: what is on screen moves as far as the finger, wherever that leaves the page
+        phone_list(mut rt, mut ctx, win, 12000.0)
+        let row = ""
+        let at: f32 = 0.0
+        for hr in ctx.hit_regions { if hr.press_row && hr.rect.y > 110.0 && row.len() == 0u64 { row = hr.id.clone(); at = hr.rect.y } }
+        for step in 1..6u64 {
+            let to = rt.scrolls[0].ios_y.offset_y_f64 - 250.0
+            phone_list(mut rt, mut ctx, win, to)
+            let now: f32 = -1.0
+            for hr in ctx.hit_regions { if hr.id == row { now = hr.rect.y } }
+            if step <= 2u64 { assert((now - at - 250.0 * step.to_f32()).abs() < 0.2) }
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "an empty page beside a sidebar is centred in its pane" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Empty Pane", 951.0, 669.0))
+        let ctx = RenderContext.new(win.handle)
+        let es = UiEmptyStatePlan { enabled: true, symbol: "books.vertical", title: "Nothing Picked", subtitle: "Pick something in the list.", button_label: "", button_id: "" }
+        let layer = LAYER_BASE_CHROME.to_u64()
+        // An open iPhone Duo: the sidebar and the controls at the side are insets of the page
+        for ins in [EdgeInsets.new(82.0, 320.0, 21.0, 84.0), EdgeInsets.new(24.0, 0.0, 21.0, 84.0), EdgeInsets.new(116.0, 0.0, 83.0, 0.0)] {
+            ctx_begin_frame(mut ctx, win.handle, 951.0, 669.0, 1.0, true, 0.0, win.prefs)
+            ctx.is_ios_platform = true
+            ctx.dynamic_type_override = 1.0
+            ctx.dynamic_type_scale = 1.0
+            ui_ios_draw_empty_state(mut ctx, ios_safe_layout(951.0, 669.0, ins, 0.0, PLATFORM_IOS), es)
+            let x0: f32 = 9999.0
+            let x1: f32 = 0.0
+            for g in ctx.glyph_layers[layer] {
+                if g.rect.x < x0 { x0 = g.rect.x }
+                if g.rect.x + g.rect.z > x1 { x1 = g.rect.x + g.rect.z }
+            }
+            assert(((x0 + x1) * 0.5 - (ins.left + 951.0 - ins.right) * 0.5).abs() < 2.0)
+        }
+        // With the keyboard up it stands in the middle of what the keyboard leaves
+        let mid: Vec<f32> = Vec.new()
+        for kb in [0.0f32, 336.0f32] {
+            ctx_begin_frame(mut ctx, win.handle, 402.0, 874.0, 1.0, true, 0.0, win.prefs)
+            ctx.is_ios_platform = true
+            ctx.dynamic_type_override = 1.0
+            ctx.dynamic_type_scale = 1.0
+            ui_ios_draw_empty_state(mut ctx, ios_safe_layout(402.0, 874.0, EdgeInsets.new(116.0, 0.0, 83.0, 0.0), kb, PLATFORM_IOS), es)
+            let y0: f32 = 9999.0
+            for g in ctx.glyph_layers[layer] { if g.rect.y < y0 { y0 = g.rect.y } }
+            mid.push(y0)
+        }
+        assert((mid[0] - mid[1] - (336.0 - 83.0) * 0.5).abs() < 1.0)
+        window_destroy(win)
+    }
+}

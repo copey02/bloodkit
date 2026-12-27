@@ -1,0 +1,250 @@
+namespace bloodkit
+
+/// Snaps a requested display dimension (points * backing scale) to a crisp power-of-two/aligned bucket
+/// so sidebar (96 px), list (128 px), grid (256/512 px), and cover (512/768/1024 px) never blur or duplicate (#5).
+pub fn ui_photo_bucket_px(display_pt: f32, scale: f32) -> u32 {
+    let sc = if scale < 1.0 { 1.0 } else if scale > 3.0 { 3.0 } else { scale }
+    let need = display_pt * sc
+    if need <= 64.0 { 64u32 }
+    else if need <= 128.0 { 128u32 }
+    else if need <= 256.0 { 256u32 }
+    else if need <= 512.0 { 512u32 }
+    else if need <= 768.0 { 768u32 }
+    else if need <= 1024.0 { 1024u32 }
+    else { 1536u32 }
+}
+
+/// How large to load a picture that fills a box and is cut off at two sides: large enough on its short side too. The host reads
+/// two sizes in one number, the width in the upper half.
+pub fn ui_photo_cover_px(w_pt: f32, h_pt: f32, scale: f32) -> u32 {
+    (ui_photo_bucket_px(w_pt, scale) << 16u32) | ui_photo_bucket_px(h_pt, scale)
+}
+
+priv fn ui_photo_best_loaded_fallback(mut rt: UiWindowRuntime, path: str) -> (u32, f32, f32) {
+    let best_i: i64 = -1i64
+    let best_px: f32 = -1.0
+    for i in 0..rt.photo_cache.len() {
+        if rt.photo_cache[i].path == path && rt.photo_cache[i].status == 1u32 && rt.photo_cache[i].tex_id != 0u32 {
+            let px = rt.photo_cache[i].tex_w * rt.photo_cache[i].tex_h
+            if px > best_px {
+                best_px = px
+                best_i = i.to_i64()
+            }
+        }
+    }
+    if best_i >= 0i64 {
+        let bi = best_i.to_u64()
+        rt.photo_cache[bi].used = rt.photo_uses
+        return (rt.photo_cache[bi].tex_id, rt.photo_cache[bi].tex_w, rt.photo_cache[bi].tex_h)
+    }
+    (0u32, 0.0, 0.0)
+}
+
+/// Asks for a picture, and to hear when its file comes later or changes.
+priv fn ui_ask_for_picture(win_handle: u64, req_id: u32, path: str, max_px: u32) needs { BkHost } {
+    let pb = std.bytes.of_str(path)
+    BkHost.picture_watch(win_handle, pb.view_of())
+    let _ = texture_load_file_async(win_handle, req_id, path, max_px)
+}
+
+/// A picture's file came, or has something else in it now. The old picture stays on screen until the new one is there.
+pub fn ui_picture_changed(mut rt: UiWindowRuntime, win_handle: u64, path: str) needs { BkHost } {
+    for i in 0..rt.photo_cache.len() {
+        if rt.photo_cache[i].path != path { continue }
+        if rt.photo_cache[i].status == 0u32 { texture_cancel_request(win_handle, rt.photo_cache[i].req_id) }
+        let rid = rt_alloc_req_id(mut rt)
+        rt.photo_cache[i].req_id = rid
+        if rt.photo_cache[i].status != 1u32 { rt.photo_cache[i].status = 0u32 }
+        ui_ask_for_picture(win_handle, rid, path, rt.photo_cache[i].max_px)
+    }
+}
+
+/// Takes a picture out of the cache. The last one of its file also ends the watch on that file.
+priv fn ui_forget_picture(mut rt: UiWindowRuntime, win_handle: u64, i: u64) needs { BkHost } {
+    // A retained tile can come back without another paint. It must ask for this file again.
+    rt.photo_dropped_gen = rt.state_gen
+    let path = rt.photo_cache[i].path.clone()
+    try { let _ = rt.photo_cache.remove(i)? } catch { std.NotFound { .. } => () }
+    for k in 0..rt.photo_cache.len() { if rt.photo_cache[k].path == path { return } }
+    let pb = std.bytes.of_str(path)
+    BkHost.picture_forget(win_handle, pb.view_of())
+}
+
+priv fn ui_load_photo_info(mut rt: UiWindowRuntime, win_handle: u64, path: str, max_px: u32) -> (u32, f32, f32) needs { BkHost } {
+    if path.len() == 0u64 { return (0u32, 0.0, 0.0) }
+    rt.photo_uses = rt.photo_uses + 1u64
+    for i in 0..rt.photo_cache.len() {
+        if rt.photo_cache[i].path == path && rt.photo_cache[i].max_px == max_px {
+            rt.photo_cache[i].used = rt.photo_uses
+            if rt.photo_cache[i].status == 1u32 {
+                return (rt.photo_cache[i].tex_id, rt.photo_cache[i].tex_w, rt.photo_cache[i].tex_h)
+            }
+            // Retry transient network errors (timeout / outage / 5xx) after exponential backoff (#4)
+            if rt.photo_cache[i].status == 3u32 && rt.last_now_s >= rt.photo_cache[i].retry_after_s {
+                let rid = rt_alloc_req_id(mut rt)
+                ui_ask_for_picture(win_handle, rid, path, max_px)
+                rt.photo_cache[i].req_id = rid
+                rt.photo_cache[i].status = 0u32
+                rt.photo_cache[i].retries = rt.photo_cache[i].retries + 1u32
+            }
+            return ui_photo_best_loaded_fallback(mut rt, path)
+        }
+    }
+    let rid = rt_alloc_req_id(mut rt)
+    ui_ask_for_picture(win_handle, rid, path, max_px)
+    rt.photo_cache.push(UiPhotoTexCache {
+        path: path.clone(),
+        max_px,
+        tex_id: 0u32,
+        tex_w: 0.0,
+        tex_h: 0.0,
+        req_id: rid,
+        used: rt.photo_uses,
+        status: 0u32,
+        retries: 0u32,
+        retry_after_s: 0.0,
+    })
+    ui_photo_best_loaded_fallback(mut rt, path)
+}
+
+priv fn ui_picture_loaded(mut rt: UiWindowRuntime, win_handle: u64, ev: Event) needs { BkHost } {
+    rt.state_gen = rt.state_gen + 1u64
+    for i in 0..rt.photo_cache.len() {
+        if rt.photo_cache[i].req_id == ev.b {
+            if ev.a != 0u32 {
+                if rt.photo_cache[i].tex_id != 0u32 { texture_release_id(win_handle, rt.photo_cache[i].tex_id) }
+                rt.photo_cache[i].tex_id = ev.a
+                rt.photo_cache[i].tex_w = ev.x
+                rt.photo_cache[i].tex_h = ev.y
+                rt.photo_cache[i].status = 1u32
+                rt.photo_cache[i].retries = 0u32
+                rt.photo_cache[i].retry_after_s = 0.0
+            } else if rt.photo_cache[i].status == 1u32 {
+                // The file changed into something that is no picture: the old one stays
+            } else if ev.c == 2u32 {
+                // Transient outage/timeout: schedule exponential backoff retry (1s, 2s, 4s, 8s cap) (#4)
+                rt.photo_cache[i].status = 3u32
+                let r = rt.photo_cache[i].retries
+                let delay: f64 = if r == 0u32 { 1.0 } else if r == 1u32 { 2.0 } else if r == 2u32 { 4.0 } else { 8.0 }
+                rt.photo_cache[i].retry_after_s = rt.last_now_s + delay
+            } else {
+                // Permanent failure (404 / corrupt / truncated / >20 MB)
+                rt.photo_cache[i].status = 2u32
+            }
+            // A failed request still occupies an entry and owns a file watch.
+            if ev.a != 0u32 || rt.photo_cache.len() > UI_PHOTO_CACHE_MAX {
+                ui_drop_old_pictures(mut rt, win_handle, UI_PHOTO_CACHE_MAX, UI_PHOTO_PIXELS_MAX)
+            }
+            return
+        }
+    }
+    if ev.a != 0u32 {
+        texture_release_id(win_handle, ev.a)
+    }
+}
+
+/// Lets pictures go, the one not drawn for longest first, until at most `count` are left, with at most `pixels`.
+/// Never evicts a picture used in the current frame (`used > rt.photo_frame`), preventing reload loops in large windows (Blocker 2).
+pub fn ui_drop_old_pictures(mut rt: UiWindowRuntime, win_handle: u64, count: u64, pixels: f32) needs { BkHost } {
+    let total: f32 = 0.0
+    for i in 0..rt.photo_cache.len() { total = total + rt.photo_cache[i].tex_w * rt.photo_cache[i].tex_h }
+    while rt.photo_cache.len() > count || (total > pixels && rt.photo_cache.len() > 0u64) {
+        let n = rt.photo_cache.len()
+        let oldest = n
+        for i in 0..n {
+            let used = rt.photo_cache[i].used
+            if used > rt.photo_frame { continue }
+            // An outstanding request or retry frees no pixels. Under the entry limit keep its backoff.
+            if n <= count && rt.photo_cache[i].tex_w * rt.photo_cache[i].tex_h == 0.0 { continue }
+            // Allow the usual two missed frames unless the OS asked for everything off screen.
+            if count > 0u64 && rt.photo_cache[i].status == 0u32 && used > rt.prev_photo_frame { continue }
+            if oldest == n || used < rt.photo_cache[oldest].used { oldest = i }
+        }
+        if oldest == n {
+            // A resize can hide more pictures without another reply.
+            rt.photo_recheck = true
+            return
+        }
+        total = total - rt.photo_cache[oldest].tex_w * rt.photo_cache[oldest].tex_h
+        if rt.photo_cache[oldest].status == 0u32 && rt.photo_cache[oldest].req_id != 0u32 {
+            texture_cancel_request(win_handle, rt.photo_cache[oldest].req_id)
+        }
+        texture_release_id(win_handle, rt.photo_cache[oldest].tex_id)
+        ui_forget_picture(mut rt, win_handle, oldest)
+    }
+}
+
+/// Cancels in-flight network/decode requests for pictures that scrolled off-screen for >= 2 full frames
+/// so slow-server backlog never starves newly visible rows (#4). Already-loaded pictures stay cached.
+priv fn ui_cancel_stale_photo_requests(mut rt: UiWindowRuntime, win_handle: u64) needs { BkHost } {
+    if rt.prev_photo_frame == 0u64 { return }
+    let i: u64 = 0u64
+    while i < rt.photo_cache.len() {
+        if rt.photo_cache[i].status == 0u32 && rt.photo_cache[i].used <= rt.prev_photo_frame {
+            if rt.photo_cache[i].req_id != 0u32 {
+                texture_cancel_request(win_handle, rt.photo_cache[i].req_id)
+            }
+            ui_forget_picture(mut rt, win_handle, i)
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+/// Asks for the pictures of a list drawn with tiles. A finished tile is not drawn again, so on its own it would neither hold on
+/// to the requests it waits for, nor ask again for one that was dropped or failed. `px` 0: each row's own picture size.
+/// Free while every picture is there: a tile drawn since the last drop has asked for its own.
+priv fn ui_keep_tile_pictures(mut rt: UiWindowRuntime, win_handle: u64, col: UiCollectionPlan, scale: f32) needs { BkHost } {
+    let is_table = rt.platform == PLATFORM_MACOS && col.columns.len() > 0u64
+    let wanted = rt.photo_recheck || rt.photo_dropped_gen == rt.state_gen
+    for i in 0..rt.photo_cache.len() { if rt.photo_cache[i].status == 0u32 || rt.photo_cache[i].status == 3u32 { wanted = true } }
+    if !wanted { return }
+    for si in 0..col.sections.len() {
+        for ri in 0..col.sections[si].rows.len() {
+            let row = col.sections[si].rows[ri]
+            if row.image_path.len() == 0u64 { continue }
+            let _ = ui_load_photo_info(mut rt, win_handle, row.image_path, if is_table { ui_photo_cover_px(ui_mac_table_picture_size(row), ui_mac_table_picture_size(row), scale) } else { ui_row_picture_px(row, rt.platform, scale) })
+        }
+    }
+}
+
+/// How large to load a list row's picture.
+priv fn ui_row_picture_px(row: UiRowPlan, platform: u32, scale: f32) -> u32 {
+    let pt: f32 = if row.image_size > 8.0 { row.image_size } else if platform == PLATFORM_MACOS { 28.0 } else { 36.0 }
+    ui_photo_cover_px(pt, pt, scale)
+}
+
+/// Run after every surface in a full frame has had a chance to pin its pictures.
+priv fn ui_finish_pictures(mut rt: UiWindowRuntime, win_handle: u64) needs { BkHost } {
+    ui_cancel_stale_photo_requests(mut rt, win_handle)
+    if rt.photo_recheck {
+        rt.photo_recheck = false
+        ui_drop_old_pictures(mut rt, win_handle, UI_PHOTO_CACHE_MAX, UI_PHOTO_PIXELS_MAX)
+    }
+    ui_wake_for_photo_retry(mut rt, win_handle)
+}
+
+/// Wakes the window when the first picture on screen that failed for a while may be asked for again: at rest nothing else
+/// would draw it.
+priv fn ui_wake_for_photo_retry(mut rt: UiWindowRuntime, win_handle: u64) needs { BkHost } {
+    let at: f64 = 0.0
+    for i in 0..rt.photo_cache.len() {
+        if rt.photo_cache[i].status != 3u32 || rt.photo_cache[i].used <= rt.photo_frame { continue }
+        if at == 0.0 || rt.photo_cache[i].retry_after_s < at { at = rt.photo_cache[i].retry_after_s }
+    }
+    if at == rt.photo_retry_at { return }
+    rt.photo_retry_at = at
+    if at == 0.0 { repeat_timer_stop(win_handle, UI_TIMER_PICTURES); return }
+    let wait = at - host_time_seconds()
+    repeat_timer_start(win_handle, UI_TIMER_PICTURES, if wait > 0.02 { (wait * 1000.0).to_u32() + 10u32 } else { 20u32 })
+}
+
+/// Whether a timer's tick was for the pictures; the app hears of the others.
+priv fn ui_take_photo_retry(mut rt: UiWindowRuntime, win_handle: u64, ev: Event) -> bool needs { BkHost } {
+    if ev.kind != EV_REPEAT_TICK || ev.a != UI_TIMER_PICTURES { return false }
+    repeat_timer_stop(win_handle, UI_TIMER_PICTURES)
+    rt.photo_retry_at = 0.0
+    // The loop took its time before it went to wait for this
+    rt.last_now_s = host_time_seconds()
+    true
+}

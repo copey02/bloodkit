@@ -1,0 +1,556 @@
+/// Zero-dependency Flexbox, Grid, and O(log N) prefix-sum VirtualList layout engine.
+namespace bloodkit
+
+@derive(Copy, Eq)
+pub enum FlexDirection {
+    Row
+    Column
+}
+
+@derive(Copy, Eq)
+pub enum FlexAlign {
+    Start
+    Center
+    End
+    Stretch
+}
+
+@derive(Copy, Eq)
+pub enum FlexJustify {
+    Start
+    Center
+    End
+    SpaceBetween
+}
+
+@derive(Copy)
+pub struct FlexItem {
+    pub basis: f32
+    pub grow: f32
+    pub cross: f32
+    pub min_main: f32
+    pub max_main: f32
+}
+
+pub fn FlexItem.fixed(main: f32, cross: f32) -> FlexItem {
+    FlexItem { basis: main, grow: 0.0, cross, min_main: 0.0, max_main: 100000.0 }
+}
+
+pub fn FlexItem.grow(weight: f32, min_main: f32, cross: f32) -> FlexItem {
+    FlexItem { basis: min_main, grow: weight, cross, min_main, max_main: 100000.0 }
+}
+
+/// Solves a horizontal Row or vertical Column flexbox container in two linear passes.
+pub fn flex_layout(
+    bounds: Rect,
+    dir: FlexDirection,
+    gap: f32,
+    align: FlexAlign,
+    justify: FlexJustify,
+    items: [FlexItem]
+) -> Vec<Rect> {
+    let n: u64 = items.len()
+    let out: Vec<Rect> = Vec.with_capacity(n)
+    if n == 0u64 { return out }
+
+    let is_row: bool = dir is .Row
+    let container_main: f32 = if is_row { bounds.w } else { bounds.h }
+    let container_cross: f32 = if is_row { bounds.h } else { bounds.w }
+    let total_gap: f32 = gap * (n - 1u64).to_f32()
+
+    let used_main: f32 = total_gap
+    let total_grow: f32 = 0.0
+    for i in 0..n {
+        used_main = used_main + items[i].basis
+        total_grow = total_grow + items[i].grow
+    }
+
+    let extra: f32 = container_main - used_main
+    let sizes: Vec<f32> = Vec.with_capacity(n)
+    let sum_main: f32 = total_gap
+    for i in 0..n {
+        let it = items[i]
+        let sz: f32 = it.basis
+        if extra > 0.0 && total_grow > 0.0 && it.grow > 0.0 {
+            sz = sz + extra * (it.grow / total_grow)
+        }
+        if sz < it.min_main { sz = it.min_main }
+        if sz > it.max_main { sz = it.max_main }
+        sizes.push(sz)
+        sum_main = sum_main + sz
+    }
+
+    let rem: f32 = container_main - sum_main
+    let cursor: f32 = 0.0
+    let step_gap: f32 = gap
+    if rem > 0.0 {
+        match justify {
+            .Start => {}
+            .Center => { cursor = rem * 0.5 }
+            .End => { cursor = rem }
+            .SpaceBetween => {
+                if n > 1u64 {
+                    step_gap = gap + rem / (n - 1u64).to_f32()
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        let m_sz: f32 = sizes[i]
+        let c_req: f32 = items[i].cross
+        let c_sz: f32 = if (align is .Stretch) || c_req <= 0.0 { container_cross } else { c_req }
+        let c_off: f32 = match align {
+            .Start => 0.0
+            .Stretch => 0.0
+            .Center => (container_cross - c_sz) * 0.5
+            .End => container_cross - c_sz
+        }
+        if is_row {
+            out.push(Rect { x: bounds.x + cursor, y: bounds.y + c_off, w: m_sz, h: c_sz })
+        } else {
+            out.push(Rect { x: bounds.x + c_off, y: bounds.y + cursor, w: c_sz, h: m_sz })
+        }
+        cursor = cursor + m_sz + step_gap
+    }
+    out
+}
+
+/// Computes responsive multi-column grid cell rects for `count` items inside `bounds`.
+pub fn grid_layout(bounds: Rect, count: u64, min_col_w: f32, row_h: f32, gap_x: f32, gap_y: f32) -> Vec<Rect> {
+    let out: Vec<Rect> = Vec.with_capacity(count)
+    if count == 0u64 || bounds.w <= 1.0 { return out }
+    let cols_f: f32 = ((bounds.w + gap_x) / (min_col_w + gap_x)).floor()
+    let cols: u64 = if cols_f < 1.0 { 1u64 } else { cols_f.to_u64() }
+    let cell_w: f32 = (bounds.w - gap_x * (cols - 1u64).to_f32()) / cols.to_f32()
+
+    for i in 0..count {
+        let col: u64 = i % cols
+        let row: u64 = i / cols
+        let x: f32 = bounds.x + col.to_f32() * (cell_w + gap_x)
+        let y: f32 = bounds.y + row.to_f32() * (row_h + gap_y)
+        out.push(Rect { x, y, w: cell_w, h: row_h })
+    }
+    out
+}
+
+// ----------------------------------------------------------------------------
+// O(log N) Prefix-Sum Virtualized List Layout (supports 10k-1M+ mixed-height rows)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct VisibleRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub struct VirtualListLayout {
+    pub prefix_y: Vec<f32>
+    pub gap: f32
+}
+
+pub fn VirtualListLayout.new(gap: f32) -> VirtualListLayout {
+    let p: Vec<f32> = Vec.new()
+    p.push(0.0)
+    VirtualListLayout { prefix_y: p, gap }
+}
+
+pub fn vlist_set_heights(mut vl: VirtualListLayout, heights: [f32]) {
+    let n: u64 = heights.len()
+    vl.prefix_y.clear()
+    vl.prefix_y.push(0.0)
+    let acc: f32 = 0.0
+    for i in 0..n {
+        acc = acc + heights[i]
+        if i + 1u64 < n {
+            acc = acc + vl.gap
+        }
+        vl.prefix_y.push(acc)
+    }
+}
+
+pub fn vlist_count(vl: VirtualListLayout) -> u64 {
+    if vl.prefix_y.len() > 0u64 { vl.prefix_y.len() - 1u64 } else { 0u64 }
+}
+
+pub fn vlist_total_height(vl: VirtualListLayout) -> f32 {
+    let n: u64 = vl.prefix_y.len()
+    if n > 0u64 { vl.prefix_y[n - 1u64] } else { 0.0 }
+}
+
+pub fn vlist_item_y(vl: VirtualListLayout, idx: u64) -> f32 {
+    if idx < vl.prefix_y.len() { vl.prefix_y[idx] } else { 0.0 }
+}
+
+pub fn vlist_item_height(vl: VirtualListLayout, idx: u64) -> f32 {
+    let cnt: u64 = vlist_count(vl)
+    if idx >= cnt { return 0.0 }
+    let span: f32 = vl.prefix_y[idx + 1u64] - vl.prefix_y[idx]
+    if idx + 1u64 < cnt { span - vl.gap } else { span }
+}
+
+/// Binary searches visible `[start, end)` indices in O(log N) with `overscan` rows.
+pub fn vlist_visible_range(vl: VirtualListLayout, scroll_y: f32, viewport_h: f32, overscan: u64) -> VisibleRange {
+    let cnt: u64 = vlist_count(vl)
+    if cnt == 0u64 { return VisibleRange { start: 0u64, end: 0u64 } }
+
+    // Lower bound: first index where prefix_y[idx + 1] > scroll_y
+    let lo: u64 = 0u64
+    let hi: u64 = cnt
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if vl.prefix_y[mid + 1u64] <= scroll_y {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let start: u64 = if lo > overscan { lo - overscan } else { 0u64 }
+
+    // Upper bound: first index where prefix_y[idx] >= scroll_y + viewport_h
+    let target_end: f32 = scroll_y + viewport_h
+    let lo2: u64 = lo
+    let hi2: u64 = cnt
+    while lo2 < hi2 {
+        let mid: u64 = lo2 + (hi2 - lo2) / 2u64
+        if vl.prefix_y[mid] < target_end {
+            lo2 = mid + 1u64
+        } else {
+            hi2 = mid
+        }
+    }
+    let end: u64 = if lo2 + overscan < cnt { lo2 + overscan } else { cnt }
+    VisibleRange { start, end }
+}
+
+// ----------------------------------------------------------------------------
+// Lazy Variable-Height Virtualized List (O(log N) Fenwick Tree, f64 Offsets)
+// ----------------------------------------------------------------------------
+
+/// O(log N) variable-height virtualized list layout.
+/// Starts every row at `estimated_height` without touching off-screen rows, then updates individual
+/// row heights as they appear on screen using a Fenwick tree (BIT) over `(measured - estimated)`.
+/// Uses `f64` offsets throughout to avoid `f32` stepping jitter at 100,000+ rows.
+pub struct VariableListLayout {
+    pub count: u64
+    pub estimated_height: f64
+    pub gap: f64
+    pub total_delta: f64
+    pub measured: Vec<f32>
+    pub bit_delta: Vec<f64>
+    pub measured_count: u64
+}
+
+pub fn VariableListLayout.new(count: u64, estimated_height: f32, gap: f32) -> VariableListLayout {
+    let est = if estimated_height > 1.0 { estimated_height.to_f64() } else { 1.0 }
+    let g = if gap > 0.0 { gap.to_f64() } else { 0.0 }
+    let m: Vec<f32> = Vec.with_capacity(count)
+    for _ in 0..count { m.push(0.0) }
+    let b: Vec<f64> = Vec.with_capacity(count + 1u64)
+    for _ in 0..(count + 1u64) { b.push(0.0) }
+    VariableListLayout {
+        count,
+        estimated_height: est,
+        gap: g,
+        total_delta: 0.0,
+        measured: m,
+        bit_delta: b,
+        measured_count: 0u64,
+    }
+}
+
+/// Resets list item count, estimated height, and gap (clears cached measurements).
+pub fn varlist_reset(mut vl: VariableListLayout, count: u64, estimated_height: f32, gap: f32) {
+    vl.count = count
+    vl.estimated_height = if estimated_height > 1.0 { estimated_height.to_f64() } else { 1.0 }
+    vl.gap = if gap > 0.0 { gap.to_f64() } else { 0.0 }
+    vl.total_delta = 0.0
+    vl.measured_count = 0u64
+    vl.measured.clear()
+    for _ in 0..count { vl.measured.push(0.0) }
+    vl.bit_delta.clear()
+    for _ in 0..(count + 1u64) { vl.bit_delta.push(0.0) }
+}
+
+/// Invalidates all cached row heights (e.g. after a viewport width or Dynamic Type change)
+/// and updates `estimated_height` so rows lazily re-measure as they appear.
+pub fn varlist_invalidate_all(mut vl: VariableListLayout, new_estimated_height: f32) {
+    vl.estimated_height = if new_estimated_height > 1.0 { new_estimated_height.to_f64() } else { 1.0 }
+    vl.total_delta = 0.0
+    vl.measured_count = 0u64
+    for i in 0..vl.measured.len() { vl.measured[i] = 0.0 }
+    for i in 0..vl.bit_delta.len() { vl.bit_delta[i] = 0.0 }
+}
+
+/// Takes row `idx` out and keeps what was measured for the others, so the list doesn't change height by
+/// more than the row that left. O(N).
+pub fn varlist_remove(mut vl: VariableListLayout, idx: u64) {
+    if idx >= vl.count { return }
+    let _ = vl.measured.remove(idx) ?? return
+    vl.count = vl.count - 1u64
+    varlist_rebuild(mut vl)
+}
+
+/// Gives the list another number of rows and keeps what was measured for those that stay. O(N).
+pub fn varlist_resize(mut vl: VariableListLayout, count: u64) {
+    if count == vl.count { return }
+    if count < vl.count { vl.measured.truncate(count) }
+    while vl.measured.len() < count { vl.measured.push(0.0) }
+    vl.count = count
+    varlist_rebuild(mut vl)
+}
+
+/// Makes every height, measured or estimated, `factor` times what it was, in whole points: a good guess for rows whose text
+/// wraps at another width, until they are measured again. O(N).
+pub fn varlist_scale(mut vl: VariableListLayout, factor: f64) {
+    vl.estimated_height = (vl.estimated_height * factor).round()
+    if vl.estimated_height < 1.0 { vl.estimated_height = 1.0 }
+    for i in 0..vl.measured.len() {
+        if vl.measured[i] > 0.0 {
+            let h = (vl.measured[i] * factor.to_f32()).round()
+            vl.measured[i] = if h > 1.0 { h } else { 1.0 }
+        }
+    }
+    varlist_rebuild(mut vl)
+}
+
+/// The mean height of the rows measured so far, 0 without any.
+pub fn varlist_mean_height(vl: VariableListLayout) -> f64 {
+    if vl.measured_count == 0u64 { return 0.0 }
+    vl.estimated_height + vl.total_delta / vl.measured_count.to_f64()
+}
+
+/// Takes another height for the rows not measured yet and keeps the others. O(N).
+pub fn varlist_set_estimate(mut vl: VariableListLayout, height: f64) {
+    vl.estimated_height = if height > 1.0 { height } else { 1.0 }
+    varlist_rebuild(mut vl)
+}
+
+priv fn varlist_rebuild(mut vl: VariableListLayout) {
+    vl.total_delta = 0.0
+    vl.measured_count = 0u64
+    vl.bit_delta.clear()
+    for _ in 0..(vl.count + 1u64) { vl.bit_delta.push(0.0) }
+    for i in 1u64..(vl.count + 1u64) {
+        let m = vl.measured[i - 1u64]
+        if m > 0.0 {
+            let dh = m.to_f64() - vl.estimated_height
+            vl.total_delta = vl.total_delta + dh
+            vl.measured_count = vl.measured_count + 1u64
+            vl.bit_delta[i] = vl.bit_delta[i] + dh
+        }
+        let up = i + ((i ^ (i - 1u64)) & i)
+        if up <= vl.count { vl.bit_delta[up] = vl.bit_delta[up] + vl.bit_delta[i] }
+    }
+}
+
+pub fn varlist_count(vl: VariableListLayout) -> u64 {
+    vl.count
+}
+
+pub fn varlist_total_height(vl: VariableListLayout) -> f64 {
+    if vl.count == 0u64 { return 0.0 }
+    let base = vl.count.to_f64() * vl.estimated_height + (vl.count - 1u64).to_f64() * vl.gap + vl.total_delta
+    if base > 0.0 { base } else { 0.0 }
+}
+
+pub fn varlist_item_height(vl: VariableListLayout, idx: u64) -> f32 {
+    if idx >= vl.count { return 0.0 }
+    let m = vl.measured[idx]
+    if m > 0.0 { m } else { vl.estimated_height.to_f32() }
+}
+
+pub fn varlist_is_measured(vl: VariableListLayout, idx: u64) -> bool {
+    idx < vl.count && vl.measured[idx] > 0.0
+}
+
+priv fn varlist_bit_sum(bit: [f64], count_items: u64) -> f64 {
+    let sum: f64 = 0.0
+    let k = count_items
+    while k > 0u64 {
+        sum = sum + bit[k]
+        k = k & (k - 1u64)
+    }
+    sum
+}
+
+priv fn varlist_bit_add(mut bit: Vec<f64>, idx_1based: u64, delta: f64) {
+    let n = bit.len()
+    let k = idx_1based
+    while k < n {
+        bit[k] = bit[k] + delta
+        let lowbit = (k ^ (k - 1u64)) & k
+        k = k + lowbit
+    }
+}
+
+/// Returns the exact `f64` top Y coordinate of row `idx` in O(log N).
+pub fn varlist_item_y(vl: VariableListLayout, idx: u64) -> f64 {
+    if vl.count == 0u64 || idx == 0u64 { return 0.0 }
+    let clamped = if idx > vl.count { vl.count } else { idx }
+    let unit = vl.estimated_height + vl.gap
+    clamped.to_f64() * unit + varlist_bit_sum(vl.bit_delta.view_of(), clamped)
+}
+
+/// Computes exact screen Y for `idx` in `f64` before casting to `f32` (no 0.5pt jitter at 100k rows).
+pub fn varlist_row_y(base_y: f32, vl: VariableListLayout, idx: u64, scroll_y: f64) -> f32 {
+    base_y + (varlist_item_y(vl, idx) - scroll_y).to_f32()
+}
+
+/// Records the true measured height of row `idx` in O(log N) and returns the height delta `new_h - old_h`.
+/// No-op in O(1) if `measured_h` already matches the current stored/estimated height.
+pub fn varlist_set_height(mut vl: VariableListLayout, idx: u64, measured_h: f32) -> f64 {
+    if idx >= vl.count { return 0.0 }
+    let mh = if measured_h > 1.0 { measured_h } else { 1.0 }
+    let prev = vl.measured[idx]
+    let was_measured = prev > 0.0
+    let old_h: f64 = if was_measured { prev.to_f64() } else { vl.estimated_height }
+    let new_h: f64 = mh.to_f64()
+    let dh = new_h - old_h
+    if !was_measured {
+        vl.measured_count = vl.measured_count + 1u64
+    }
+    vl.measured[idx] = mh
+    if dh.abs() < 0.001 {
+        return 0.0
+    }
+    vl.total_delta = vl.total_delta + dh
+    varlist_bit_add(mut vl.bit_delta, idx + 1u64, dh)
+    dh
+}
+
+/// Records the measured height of row `idx` and returns an adjusted `scroll_y` that keeps rows
+/// inside the viewport visually anchored whenever a row above `scroll_y` changes height.
+pub fn varlist_set_height_anchored(mut vl: VariableListLayout, idx: u64, measured_h: f32, scroll_y: f64) -> f64 {
+    if idx >= vl.count { return scroll_y }
+    let top_y = varlist_item_y(vl, idx)
+    let dh = varlist_set_height(mut vl, idx, measured_h)
+    if dh != 0.0 && top_y < scroll_y {
+        let next = scroll_y + dh
+        if next > 0.0 { next } else { 0.0 }
+    } else {
+        scroll_y
+    }
+}
+
+/// Finds the largest row index `i` in `[0, count - 1]` with `varlist_item_y(vl, i) <= y` in O(log N).
+pub fn varlist_index_at_y(vl: VariableListLayout, y: f64) -> u64 {
+    if vl.count == 0u64 || y <= 0.0 { return 0u64 }
+    let cnt = vl.count
+    let unit = vl.estimated_height + vl.gap
+    let idx: u64 = 0u64
+    let acc: f64 = 0.0
+    let step: u64 = 1u64
+    while step * 2u64 <= cnt {
+        step = step * 2u64
+    }
+    while step > 0u64 {
+        let next = idx + step
+        if next <= cnt {
+            let block_h = step.to_f64() * unit + vl.bit_delta[next]
+            if acc + block_h <= y {
+                idx = next
+                acc = acc + block_h
+            }
+        }
+        step = step / 2u64
+    }
+    if idx >= cnt { cnt - 1u64 } else { idx }
+}
+
+/// Computes the visible `[start, end)` range in O(log N + visible_rows) without touching off-screen rows.
+pub fn varlist_visible_range(vl: VariableListLayout, scroll_y: f64, viewport_h: f32, overscan: u64) -> VisibleRange {
+    let cnt = vl.count
+    if cnt == 0u64 || viewport_h <= 0.5 {
+        return VisibleRange { start: 0u64, end: 0u64 }
+    }
+    let eff_scroll = if scroll_y > 0.0 { scroll_y } else { 0.0 }
+    let first_vis = varlist_index_at_y(vl, eff_scroll)
+    let y_cur = varlist_item_y(vl, first_vis)
+    let target_end = eff_scroll + viewport_h.to_f64()
+
+    let end_vis = first_vis
+    while end_vis < cnt && y_cur < target_end {
+        let m = vl.measured[end_vis]
+        let ih: f64 = if m > 0.0 { m.to_f64() } else { vl.estimated_height }
+        y_cur = y_cur + ih + vl.gap
+        end_vis = end_vis + 1u64
+    }
+    let start: u64 = if first_vis > overscan { first_vis - overscan } else { 0u64 }
+    let end: u64 = if end_vis + overscan < cnt { end_vis + overscan } else { cnt }
+    VisibleRange { start, end }
+}
+
+// ----------------------------------------------------------------------------
+// SplitView Layout (Horizontal / Vertical Resizable Panes)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct SplitState {
+    pub ratio: f32
+    pub min_primary: f32
+    pub min_secondary: f32
+    pub divider_size: f32
+    pub dragging: bool
+}
+
+pub fn SplitState.new(ratio: f32, min_primary: f32, min_secondary: f32) -> SplitState {
+    SplitState { ratio, min_primary, min_secondary, divider_size: 6.0, dragging: false }
+}
+
+@derive(Copy)
+pub struct SplitLayout {
+    pub primary: Rect
+    pub divider: Rect
+    pub secondary: Rect
+}
+
+priv fn split_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn split_layout_h(bounds: Rect, st: SplitState) -> SplitLayout {
+    let div_w = if st.divider_size > 1.0 { st.divider_size } else { 6.0 }
+    let avail = if bounds.w > div_w { bounds.w - div_w } else { 0.0 }
+    let max_p = if avail > st.min_secondary { avail - st.min_secondary } else { avail * 0.5 }
+    let min_p = if st.min_primary < max_p { st.min_primary } else { max_p }
+    let p_w = split_clamp_f32(avail * st.ratio, min_p, max_p)
+    let s_w = if avail > p_w { avail - p_w } else { 0.0 }
+    SplitLayout {
+        primary: Rect.new(bounds.x, bounds.y, p_w, bounds.h),
+        divider: Rect.new(bounds.x + p_w, bounds.y, div_w, bounds.h),
+        secondary: Rect.new(bounds.x + p_w + div_w, bounds.y, s_w, bounds.h),
+    }
+}
+
+pub fn split_layout_v(bounds: Rect, st: SplitState) -> SplitLayout {
+    let div_h = if st.divider_size > 1.0 { st.divider_size } else { 6.0 }
+    let avail = if bounds.h > div_h { bounds.h - div_h } else { 0.0 }
+    let max_p = if avail > st.min_secondary { avail - st.min_secondary } else { avail * 0.5 }
+    let min_p = if st.min_primary < max_p { st.min_primary } else { max_p }
+    let p_h = split_clamp_f32(avail * st.ratio, min_p, max_p)
+    let s_h = if avail > p_h { avail - p_h } else { 0.0 }
+    SplitLayout {
+        primary: Rect.new(bounds.x, bounds.y, bounds.w, p_h),
+        divider: Rect.new(bounds.x, bounds.y + p_h, bounds.w, div_h),
+        secondary: Rect.new(bounds.x, bounds.y + p_h + div_h, bounds.w, s_h),
+    }
+}
+
+pub fn split_drag_h(mut st: SplitState, bounds: Rect, pointer_x: f32) {
+    let avail = bounds.w - st.divider_size
+    if avail <= 1.0 { return }
+    let raw = (pointer_x - bounds.x - st.divider_size * 0.5) / avail
+    let lo = st.min_primary / avail
+    let hi = 1.0 - (st.min_secondary / avail)
+    st.ratio = split_clamp_f32(raw, lo, if hi > lo { hi } else { lo })
+}
+
+pub fn split_drag_v(mut st: SplitState, bounds: Rect, pointer_y: f32) {
+    let avail = bounds.h - st.divider_size
+    if avail <= 1.0 { return }
+    let raw = (pointer_y - bounds.y - st.divider_size * 0.5) / avail
+    let lo = st.min_primary / avail
+    let hi = 1.0 - (st.min_secondary / avail)
+    st.ratio = split_clamp_f32(raw, lo, if hi > lo { hi } else { lo })
+}

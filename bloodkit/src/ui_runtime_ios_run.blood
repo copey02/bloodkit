@@ -1,0 +1,820 @@
+namespace bloodkit
+
+// --- iOS / iPhone Duo / iPadOS Scene Box & Entrypoints ---
+
+pub struct UiIosSceneBox<Data, Win, Msg> {
+    pub data: Data
+    pub win_state: Win
+    pub host: IOSHostState
+    pub rt: UiWindowRuntime
+    pub q: UiMsgQueue<Msg>
+    pub timers: UiAppTimers<Msg>
+}
+
+pub fn ui_ios_open<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(
+    win_handle: u64,
+    app_name: str,
+    bundle_id: str,
+    move data: Data,
+    move win_state: Win
+) -> u64 needs { BkHost } {
+    let win = window_attach(win_handle)
+    let host = IOSHostState.from_window(move win)
+    let bx: UiIosSceneBox<Data, Win, Msg> = UiIosSceneBox {
+        data: move data,
+        win_state: move win_state,
+        host: move host,
+        rt: UiWindowRuntime.new(app_name, bundle_id),
+        q: UiMsgQueue.new<Msg>(),
+        timers: UiAppTimers.new<Msg>(),
+    }
+    ui_dev_open(mut bx.rt, true)
+    std.hot.box_new<UiIosSceneBox<Data, Win, Msg>>(move bx)
+}
+
+/// One press by a finger, VoiceOver, a bar button, a menu, a swiped row or a key. Only the part it is about is set.
+pub struct UiPress {
+    pub page_tab: str
+    pub shown_depth: Option<u64>
+    pub clicked_id: str
+    pub double: bool
+    pub mods: u32
+    pub toolbar_action_id: u32
+    pub menu_action_id: u32
+    pub swipe_row_hash: u32
+    pub swipe_action_hash: u32
+    pub key: str
+    pub grid_return: Option<(str, i64)> = .None
+    pub accessory_action: i32 = -1i32
+    pub sheet_surface: u32 = 0u32
+    pub cover_surface: u32 = 0u32
+    pub sheet_dismiss_owner: str = ""
+    pub sheet_dismissed: bool = false
+    /// One run of binding edits or a Return, in place of a tap.
+    pub text_evs: Option<Vec<UiTextInputEv>> = .None
+    pub ctrl_evs: Option<Vec<UiCtrlInputEv>> = .None
+}
+
+pub fn UiPress.none() -> UiPress {
+    UiPress { page_tab: "", shown_depth: .None, clicked_id: "", double: false, mods: 0u32, toolbar_action_id: 0u32, menu_action_id: 0u32, swipe_row_hash: 0u32, swipe_action_hash: 0u32, key: "" }
+}
+
+priv fn ui_ios_event_tab(inp: UiFrameInputs) -> str {
+    if inp.tab_selected_id.len() > 0u64 { inp.tab_selected_id.clone() } else { inp.shown_dest_id.clone() }
+}
+
+priv fn ui_ios_page_press(inp: UiFrameInputs, depth: u64) -> UiPress {
+    let p = UiPress.none()
+    p.page_tab = ui_ios_event_tab(inp)
+    if p.page_tab == inp.shown_dest_id { p.shown_depth = .Some(depth) }
+    p
+}
+
+priv fn ui_press_at_depth(depth: u64) -> UiPress {
+    let p = UiPress.none()
+    p.shown_depth = .Some(depth)
+    p
+}
+
+priv fn ui_bar_action<Msg: std.Clone>(bar: UiAccessoryMessages<Msg>, id: u32) -> Option<Msg> {
+    if id == 0u32 { bar.body.clone() } else if id == 1u32 { bar.primary.clone() } else { bar.secondary.clone() }
+}
+
+// The player bar belongs to the window. Its taps follow the user across tabs and pages.
+priv fn ui_accessory_press<Msg: std.Clone>(mut presses: Vec<UiPress>, mut q: UiMsgQueue<Msg>, id: u32, generation: u32) {
+    if id > 2u32 { return }
+    let action: Option<Msg> = .None
+    if q.accessory_messages is .Some(bar) && (generation == 0u32 || generation == bar.generation) {
+        action = ui_bar_action(bar, id)
+    } else if q.earlier_accessories is .Some(earlier) {
+        for i in 0..earlier.len() {
+            if generation == earlier[i].generation { action = ui_bar_action(earlier[i], id); break }
+        }
+    }
+    let pending = match move q.accessory_presses {
+        .Some(old) => move old,
+        .None => std.VecDeque.new<Option<Msg>>(),
+    }
+    pending.push_back(move action)
+    q.accessory_presses = .Some(move pending)
+    let p = UiPress.none()
+    p.accessory_action = id.to_i32()
+    presses.push(move p)
+}
+
+// The press queue orders the taps. Its typed messages stay with this window, including across frames.
+priv fn ui_app_for_press<Msg: std.Storable>(mut q: UiMsgQueue<Msg>, inp: UiFrameInputs) -> App<Msg> {
+    let app = App.new<Msg>(inp.clone())
+    if !inp.consumed && inp.accessory_action >= 0i32 {
+        if q.accessory_presses.take() is .Some(pending) {
+            if pending.pop_front() is .Some(action) {
+                if action is .None { app.inputs.accessory_action = -1i32 }
+                app.pending_accessory = move action
+            }
+            q.accessory_presses = .Some(move pending)
+        }
+    }
+    app
+}
+
+// A press still belongs to the window if a previous press removed the whole bar.
+priv fn ui_finish_accessory<Msg: std.Storable>(mut app: App<Msg>) {
+    if app.pending_accessory.take() is .Some(m) { app.emitted.push(move m) }
+}
+
+// A native poll may split two taps across frames. Keep the buttons that were visible at enqueue
+// until the oldest unread tap moves past them. A skipped or deferred sync leaves the binding alone.
+priv fn ui_publish_accessory<Msg: std.Storable>(mut rt: UiWindowRuntime, mut q: UiMsgQueue<Msg>, handle: u64, move messages: Option<UiAccessoryMessages<Msg>>) needs { BkHost } {
+    let versions = BkHost.accessory_generations(handle)
+    if versions == 0u64 { return }
+    let current = (versions >> 32u64).to_u32()
+    let oldest = (versions & 0xffffffffu64).to_u32()
+    if oldest != 0u32 { rt.needs_settle = true }
+    if oldest == 0u32 || oldest == current {
+        q.earlier_accessories = .None
+    } else {
+        let keep: Vec<UiAccessoryMessages<Msg>> = Vec.new()
+        if q.earlier_accessories.take() is .Some(earlier) {
+            for bar in move earlier {
+                if bar.generation == oldest || keep.len() > 0u64 { keep.push(move bar) }
+            }
+        }
+        if q.accessory_messages.take() is .Some(previous) && previous.generation != current { keep.push(move previous) }
+        q.earlier_accessories = .Some(move keep)
+    }
+    if messages is .Some(bar) {
+        bar.generation = current
+        q.accessory_messages = .Some(move bar)
+    } else { q.accessory_messages = .None }
+}
+
+priv fn ui_give_press(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, p: UiPress) {
+    if p.sheet_surface != 0u32 && p.sheet_surface != rt.sheet_surface { return }
+    if p.cover_surface != 0u32 && p.cover_surface != rt.cover_surface { return }
+    if p.sheet_dismiss_owner.len() > 0u64 {
+        inp.sheet_dismiss_owner = p.sheet_dismiss_owner.clone()
+        inp.sheet_dismissed = p.sheet_dismissed
+        inp.sheet_dismiss_attempt = !p.sheet_dismissed
+    }
+    if p.ctrl_evs is .Some(_) || p.text_evs is .Some(_) {
+        inp.sheet_surface = rt.sheet_surface
+        inp.cover_surface = rt.cover_surface
+    }
+    if p.ctrl_evs is .Some(controls) { inp.ctrl_evs = controls.clone() }
+    if p.text_evs is .Some(edits) {
+        inp.text_evs = edits.clone()
+        // Acknowledge only this draw's edits. A settle draw has no events
+        // but must keep the revision if the handler cleared the binding.
+        for ev in edits {
+            for i in 0..rt.text_fields.len() {
+                if fnv1a_u32(rt.text_fields[i].id) == ev.id_hash && ui_owns_edit(inp, rt.text_fields[i].pane, ev.surface_id) {
+                    rt.text_fields[i].edit_rev = ev.edit_rev
+                    rt.text_fields[i].ios_st.edit_rev = ev.edit_rev
+                }
+            }
+        }
+    }
+    if p.shown_depth is .Some(depth) { inp.shown_depth = depth }
+    if p.clicked_id.len() > 0u64 {
+        inp.clicked_id = p.clicked_id.clone()
+        inp.click_mods = p.mods
+        if p.double { inp.double_clicked_id = p.clicked_id.clone() }
+    }
+    if p.toolbar_action_id != 0u32 { inp.toolbar_action_id = p.toolbar_action_id }
+    if p.menu_action_id != 0u32 { inp.menu_action_id = p.menu_action_id }
+    if p.accessory_action >= 0i32 { inp.accessory_action = p.accessory_action }
+    if p.swipe_row_hash != 0u32 {
+        inp.swipe_row_hash = p.swipe_row_hash
+        inp.swipe_action_hash = p.swipe_action_hash
+    }
+    if p.grid_return is .Some(target) {
+        inp.grid_list = target.0.clone()
+        inp.grid_open = target.1
+    }
+    if p.key.len() > 0u64 {
+        inp.shortcut_key = p.key.clone()
+        inp.shortcut_mods = p.mods
+    }
+}
+
+/// Give the first press or edit batch its own draw. A button can capture a
+/// binding in its message before the form that declares that binding.
+pub fn ui_take_presses(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, presses: [UiPress]) {
+    let carried = rt.waiting_presses.len()
+    let reserved = false
+    let at_start = inp.shown_depth
+    let waiting = move rt.waiting_presses
+    for i in 0..presses.len() { waiting.push(presses[i].clone()) }
+    rt.waiting_presses = Vec.new()
+    for i in 0..waiting.len() {
+        // Another press may have moved this sheet to a new controller in the meantime.
+        if waiting[i].sheet_surface != 0u32 && waiting[i].sheet_surface != rt.sheet_surface { continue }
+        if waiting[i].cover_surface != 0u32 && waiting[i].cover_surface != rt.cover_surface { continue }
+        let owner = waiting[i].page_tab
+        if owner.len() > 0u64 {
+            // A deferred action is stale if its tab is already being left. Drop it without
+            // blocking a fresh press. A newly selected tab needs a frame before its first press.
+            if i < carried && inp.tab_selected_id.len() > 0u64 && owner != inp.tab_selected_id { continue }
+            if owner != inp.shown_dest_id {
+                if i >= carried && owner == inp.tab_selected_id {
+                    rt.waiting_presses.push(waiting[i].clone())
+                    reserved = true
+                }
+                continue
+            }
+        }
+        if !reserved {
+            reserved = true
+            ui_give_press(mut rt, mut inp, waiting[i])
+            // A push since the last poll can hide the tapped page. A fresh tap after a pop keeps its own depth.
+            if i < carried && inp.shown_depth < at_start { inp.shown_depth = at_start }
+        } else { rt.waiting_presses.push(waiting[i].clone()) }
+    }
+    if rt.waiting_presses.len() > 0u64 { rt.needs_settle = true }
+}
+
+// A native bar button can wait behind a full poll while its surface is replaced.
+// Only the current frame's header on that exact surface can accept the action.
+priv fn ui_ios_ax_hit(ctx: RenderContext, ev: Event) -> Option<HitRegion> {
+    if ev.d == 0u32 { return ctx_find_hit_by_ax_id(ctx, ev.a) }
+    for hr in ctx.multi_surface_hits {
+        if hr.surface_id == ev.d && !hr.disabled && fnv1a_u32(hr.id) == ev.a {
+            return .Some(hr.clone())
+        }
+    }
+    .None
+}
+
+// A form button lives on the same controller as its header. Keep its
+// owner with the press even when a binding changes the parent before draw.
+priv fn ui_ios_hit_press(rt: UiWindowRuntime, inp: UiFrameInputs, depth: u64, hr: HitRegion) -> UiPress {
+    let p = ui_ios_page_press(inp, depth)
+    p.clicked_id = hr.id.clone()
+    if hr.surface_id == rt.sheet_surface || hr.id.starts_with("__bk_ui_sheet_") { p.sheet_surface = hr.surface_id }
+    if hr.surface_id == rt.cover_surface { p.cover_surface = hr.surface_id }
+    p
+}
+
+pub fn ui_ingest_events_ios<Msg: std.Clone>(
+    mut rt: UiWindowRuntime,
+    mut q: UiMsgQueue<Msg>,
+    host: IOSHostState,
+    evs: [Event]
+) -> UiFrameInputs needs { BkHost } {
+    let (inp, presses) = ui_ios_collect_inputs(mut rt, mut q, host, evs)
+    ui_take_presses(mut rt, mut inp, presses.view_of())
+    ui_drain_async_queue(mut rt, mut q, mut inp, host.win.handle)
+    inp
+}
+
+// Read hits against the surface map that was visible when they arrived.
+// A system event in this poll may retire one of those owners before delivery.
+priv fn ui_ios_collect_inputs<Msg: std.Clone>(
+    mut rt: UiWindowRuntime,
+    mut q: UiMsgQueue<Msg>,
+    host: IOSHostState,
+    evs: [Event]
+) -> (UiFrameInputs, Vec<UiPress>) needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    inp.pane = "window"
+    inp.platform = rt.platform
+    inp.is_light_mode = host.win.prefs.is_dark == 0u32
+    inp.dynamic_type_scale = if host.ctx.dynamic_type_scale > 0.5 { host.ctx.dynamic_type_scale } else { 1.0 }
+    inp.viewport_w = host.win.width_pt
+    inp.viewport_h = host.win.height_pt
+    inp.clock = rt.clock.clone()
+    inp.clock.now_s = host_wall_clock_seconds()
+    inp.notify_auth_denied = rt.notify_auth_denied
+    inp.launch_args = rt.launch_args.clone()
+    inp.canvas_width = if rt.last_canvas_w > 40.0 {
+        rt.last_canvas_w
+    } else if host.win.width_pt > 80.0 {
+        host.win.width_pt - 72.0
+    } else {
+        300.0
+    }
+    inp.canvas_widths = rt.canvas_widths.clone()
+    inp.keyboard_h = host.kb_height
+    inp.margin_leading = host.margin_leading
+    inp.margin_trailing = host.margin_trailing
+    if !rt.win_state_sent {
+        rt.win_state_sent = true
+        inp.win_state_loaded = host_defaults_get(rt.win_state_key)
+    }
+    let sc = host_horizontal_size_class(host.win.handle)
+    inp.is_compact = ios_is_compact_for_size_class(host.win.width_pt, host.win.height_pt, sc)
+    inp.is_split_showing_both = !inp.is_compact && rt.active_surface_split_both
+    inp.scroll_metrics = rt_build_scroll_metrics(rt, host.win.handle, host.win.height_pt)
+    inp.shown_dest_id = rt.shown_dest_id.clone()
+    inp.shown_depth = rt.shown_pushed.len()
+
+    let presses = ui_start_presses(mut rt)
+    inp.shown_pane = rt.shown_pane.clone()
+    inp.search_rev = rt.search_rev
+    if rt.next_search_changed {
+        inp.search_changed = true
+        inp.search_text = rt.next_search_text.clone()
+        rt.next_search_changed = false
+    }
+    ui_take_loads(mut rt, mut inp)
+    if !rt.startup_sent {
+        rt.startup_sent = true
+        inp.is_startup = true
+    }
+    if rt.next_sheet_dismissed {
+        inp.sheet_dismissed = true
+        rt.next_sheet_dismissed = false
+    }
+    if rt.next_cover_dismissed {
+        inp.cover_dismissed = true
+        rt.next_cover_dismissed = false
+    }
+    inp.refreshed_id = rt.next_refreshed.clone()
+    rt.next_refreshed = ""
+
+    // A pop and taps on either side of it can arrive together. Each tap belongs to the page shown at that instant.
+    inp.nav_path_tab = inp.shown_dest_id.clone()
+    let cur_depth = inp.shown_depth
+    for i in 0..evs.len() {
+        let ev = evs[i]
+        let _ = ui_ingest_media_event(mut rt.media, mut inp.media, ev)
+        if ev.kind == EV_NET_DONE {
+            let rid = ev.a
+            for ni in 0..rt.pending_net.len() {
+                if rt.pending_net[ni].req_id == rid {
+                    let key = rt.pending_net[ni].key.clone()
+                    try { let _ = rt.pending_net.remove(ni)? } catch { std.NotFound { .. } => () }
+                    let st = net_status(rid)
+                    let body = if st.state == NET_DONE { net_response_text(rid) } else { "" }
+                    let err = if st.state == NET_FAILED { net_response_error(rid) } else { "" }
+                    net_release(rid)
+                    inp.net_results.push(NetResult {
+                        key,
+                        ok: st.state == NET_DONE && st.status_code >= 200u32 && st.status_code < 400u32,
+                        status: st.status_code,
+                        body,
+                        error: err,
+                        from_cache: st.from_cache,
+                    })
+                    break
+                }
+            }
+            continue
+        }
+        if ev.kind == EV_SIGNIFICANT_TIME_CHANGE {
+            ui_clock_drop(mut rt.clock)
+            rt.clock = UiClock.running()
+            inp.clock = rt.clock.clone()
+            inp.time_changed = true
+            continue
+        }
+        if ev.kind == EV_NOTIFY_AUTH {
+            let granted = ev.a != 0u32
+            inp.notify_auth_changed = true
+            inp.notify_auth_granted = granted
+            rt.notify_auth_denied = !granted
+            inp.notify_auth_denied = rt.notify_auth_denied
+            continue
+        }
+        if ev.kind == EV_ALERT_RESULT {
+            let confirmed = ev.a == 1u32
+            let req_id = ev.b
+            if req_id != 0u32 && req_id == rt.pending_discard_req {
+                rt.pending_discard_req = 0u32
+                if confirmed {
+                    inp.sheet_dismissed = true
+                    rt.sheet_open_flag = false
+                }
+            } else {
+                if !ui_take_prompt_answer(mut rt, mut inp, host.win.handle, ev, confirmed) {
+                    ui_msg_queue_handle_alert(mut q, req_id, confirmed)
+                }
+            }
+            continue
+        }
+        if ev.kind == EV_UNDO { ui_msg_queue_handle_undo(mut q, ev.a, ev.b != 0u32); continue }
+        if ev.kind == EV_TIMER_FIRED { ui_msg_queue_handle_timer(mut q, ev.a); continue }
+        if ev.kind == EV_USER_MSG {
+            let payload = host_event_text(host.win.handle, ev.text_off, ev.text_len)
+            inp.wake_msgs.push(UiWakeMsg { tag: ev.a, arg: ev.b, payload })
+            continue
+        }
+        if ev.kind == EV_PANEL_RESULT || ev.kind == EV_FILE_DROP { continue }
+        if ev.kind == EV_TEXTURE_LOADED {
+            ui_picture_loaded(mut rt, host.win.handle, ev)
+            continue
+        }
+        if ev.kind == EV_MEMORY_WARNING {
+            ui_drop_old_pictures(mut rt, host.win.handle, 0u64, 0.0)
+            continue
+        }
+        if ev.kind == EV_NATIVE_TEXT_CHANGED || ev.kind == EV_NATIVE_TEXT_SUBMITTED {
+            ui_native_text(mut presses, host.win.handle, ev)
+            continue
+        }
+        if ev.kind == EV_NATIVE_CONTROL_CHANGED {
+            ui_queue_control(mut presses, ui_control_change(ev))
+            continue
+        }
+        if ev.kind == EV_HOSTED_TAB_SELECTED {
+            // The tap can wait behind a full poll while the tabs move or disappear.
+            if ev.mods != 0u32 {
+                let .Some(id) = ui_ios_live_owner(rt, ev.mods) else { continue }
+                inp.tab_selected_id = move id
+            } else {
+                let ti = ev.a.to_u64()
+                if ti >= rt.dest_tab_ids.len() { continue }
+                inp.tab_selected_id = rt.dest_tab_ids[ti].clone()
+            }
+            if (ev.b & HTAB_EV_RESELECTED) != 0u32 { rt.tab_tapped_again = inp.tab_selected_id.clone() }
+            continue
+        }
+        if ev.kind == EV_HOSTED_NAV_ACTION {
+            if ev.b == HNAV_ACTION_BACK_POP {
+                let owner = if ev.mods == 0u32 {
+                    ui_ios_event_tab(inp)
+                } else {
+                    let .Some(id) = ui_ios_live_owner(rt, ev.mods) else { continue }
+                    move id
+                }
+                inp.nav_popped = true
+                inp.nav_new_depth = ev.a.to_u64() // the pages left above the first one
+                inp.nav_shown_depth = rt.nav_shown_depth
+                if owner == inp.shown_dest_id && cur_depth > 0u64 { cur_depth = cur_depth - 1u64 }
+                inp.nav_pop_tabs.push(move owner)
+            } else {
+                let p = ui_ios_page_press(inp, cur_depth)
+                if ev.b == 1u32 { p.menu_action_id = ev.a } else { p.toolbar_action_id = ev.a }
+                presses.push(p)
+            }
+            continue
+        }
+        if ev.kind == EV_HOSTED_SEARCH_CHANGED || ev.kind == EV_HOSTED_SEARCH_SUBMITTED {
+            let srev = ev.c & NTF_POLL_REV_MASK
+            if srev != 0u32 { rt.search_rev = srev }
+            inp.search_changed = true
+            inp.search_text = host_event_text(host.win.handle, ev.text_off, ev.text_len)
+            inp.search_rev = rt.search_rev
+            continue
+        }
+        if ev.kind == EV_MENU_ACTION {
+            // Row menus carry a region or surface. Window popups carry only an action id.
+            let p = if ev.b != 0u32 || ev.d != 0u32 { ui_ios_page_press(inp, cur_depth) } else { ui_press_at_depth(cur_depth) }
+            p.menu_action_id = ev.a
+            presses.push(p)
+            continue
+        }
+        if ev.kind == EV_SWIPE_ACTION {
+            let p = ui_ios_page_press(inp, cur_depth)
+            p.swipe_row_hash = ev.a
+            p.swipe_action_hash = ev.b
+            presses.push(p)
+            continue
+        }
+        if ev.kind == EV_SHEET_DISMISS_ATTEMPT {
+            if ev.d != 0u32 && ev.d == rt.sheet_surface && ev.a == fnv1a_u32(rt.sheet_last_id) {
+                inp.sheet_dismiss_attempt = true
+            }
+            continue
+        }
+        if ev.kind == EV_HOSTED_ACCESSORY_TAP {
+            // UIKit tags the primary and secondary buttons 10 and 11. The bar itself sends 0.
+            let id = if ev.a == 10u32 { 1u32 } else if ev.a == 11u32 { 2u32 } else { ev.a }
+            ui_accessory_press(mut presses, mut q, id, ev.c)
+            continue
+        }
+        if ev.kind == EV_COVER_DISMISSED { inp.cover_dismissed = true; continue }
+        if ui_take_photo_retry(mut rt, host.win.handle, ev) { continue }
+        if ev.kind == EV_AX_PRESS {
+            if ui_ios_ax_hit(host.ctx, ev) is .Some(hr) {
+                if hr.id == "__bk_ios_cover_close" {
+                    if hr.surface_id == ev.d && ev.d == rt.cover_surface { inp.cover_dismissed = true }
+                    continue
+                }
+                if ui_ios_event_tab(inp) != inp.shown_dest_id { continue }
+                let p = ui_ios_hit_press(rt, inp, cur_depth, hr)
+                if (p.sheet_surface != 0u32 || p.cover_surface != 0u32) && ev.d != hr.surface_id { continue }
+                presses.push(move p)
+            }
+            continue
+        }
+        if ev.kind == EV_ROW_REORDERED {
+            ui_take_row_move(mut inp, ev, false)
+            rt.state_gen = rt.state_gen + 1u64
+            continue
+        }
+        // The first finger (`c`) ends with both events, and only the second of them counts taps: `a` of the other is the
+        // number of the touch.
+        if ev.kind == EV_MOUSE_UP || (ev.kind == EV_TOUCH_ENDED && ev.c == 0u32) {
+            if ctx_hit_test_event(host.ctx, ev) is .Some(hr) {
+                if hr.id == "__bk_ios_cover_close" {
+                    inp.cover_dismissed = true
+                    continue
+                }
+                // The hit map belongs to the last frame. It cannot identify a row on the new tab.
+                if ui_ios_event_tab(inp) != inp.shown_dest_id { continue }
+                let p = ui_ios_hit_press(rt, inp, cur_depth, hr)
+                p.mods = ev.mods
+                p.double = ev.kind == EV_MOUSE_UP && ev.a >= 2u32
+                presses.push(p)
+            }
+        } else if ev.kind == EV_KEY_DOWN {
+            let ks = keycode_to_str(ev.a)
+            if ks.len() > 0u64 {
+                let p = ui_press_at_depth(cur_depth)
+                p.key = ks
+                p.mods = ev.mods
+                presses.push(p)
+            }
+        }
+    }
+    // A resize in this poll can change the declaration before the first draw.
+    // A completed pull has already closed its controller. Consume its ID once.
+    if inp.sheet_dismissed || inp.sheet_dismiss_attempt {
+        inp.sheet_dismiss_owner = rt.sheet_last_id.clone()
+        if !rt.sheet_was_open { rt.sheet_last_id = "" }
+    }
+    if inp.cover_dismissed {
+        inp.cover_dismiss_owner = rt.cover_last_id.clone()
+        if !rt.cover_was_open { rt.cover_last_id = "" }
+    }
+    (move inp, move presses)
+}
+
+// A resize, action or binding can replace the cover under a same-ID
+// sheet. Resolve both declarations without input or presentation, even
+// when the app declares the sheet before the cover.
+priv fn ui_ios_recheck_owners<Data: std.Storable, Win: std.Storable, Msg: std.Storable + std.Clone + std.Portable>(
+    mut bx: UiIosSceneBox<Data, Win, Msg>, inp: UiFrameInputs,
+    draw: (mut Data, mut Win, mut App<Msg>) -> ()
+) needs { BkHost } {
+    if bx.rt.sheet_surface == 0u32 && bx.rt.cover_surface == 0u32 { return }
+    let after = App.new<Msg>(ui_frame_environment(inp))
+    draw(mut bx.data, mut bx.win_state, mut after)
+    let _ = ui_ios_sync_modals(mut bx.rt, mut bx.host, after.plan, false)
+}
+
+@inline
+pub fn ui_ios_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable + std.Clone + std.Portable>(
+    app_handle: u64,
+    win_handle: u64,
+    now_s: f64,
+    draw: (mut Data, mut Win, mut App<Msg>) -> (),
+    on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> ()
+) -> u32 needs { BkHost } {
+    let .Some(bx) = std.hot.try_box_take<UiIosSceneBox<Data, Win, Msg>>(app_handle) else { return 0u32 }
+    defer { std.hot.box_put<UiIosSceneBox<Data, Win, Msg>>(app_handle, move bx) }
+    bx.host.win.handle = win_handle
+    bx.rt.last_now_s = now_s
+    let evs = window_poll(mut bx.host.win, 0u32)
+    ui_ios_frame<Data, Win, Msg>(
+        mut bx, evs.view_of(),
+        { d, w, a => draw(mut d, mut w, mut a) },
+        { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }
+    )
+}
+
+/// Process one poll, including any redraws needed before this frame can be presented.
+priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + std.Clone + std.Portable>(
+    mut bx: UiIosSceneBox<Data, Win, Msg>,
+    evs: [Event],
+    draw: (mut Data, mut Win, mut App<Msg>) -> (),
+    on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> ()
+) -> u32 needs { BkHost } {
+    let win_handle = bx.host.win.handle
+    let environment_changed = false
+    for ei in 0..evs.len() {
+        if ios_host_route_system_event(mut bx.host, evs[ei]) { environment_changed = true }
+    }
+
+    let all_tile_wake = host_tiled_scroll_is_enabled() && evs.len() > 0u64 && bx.rt.present_count > 0u64
+        && !bx.rt.sheet_open_flag && !bx.rt.sheet_was_open && !bx.rt.cover_was_open
+        && bx.rt.next_ctrl_evs.len() == 0u64 && bx.rt.next_text_evs.len() == 0u64
+        && !bx.rt.next_search_changed && !ui_has_loads(bx.rt)
+        && bx.rt.startup_sent && !bx.rt.next_sheet_dismissed && bx.rt.next_refreshed.len() == 0u64
+        && bx.q.ready.len() == 0u64 && bx.rt.waiting_presses.len() == 0u64
+    let d_sid: u32 = 0u32
+    let d_y0: f32 = 0.0
+    let d_y1: f32 = 0.0
+    if all_tile_wake {
+        for ei in 0..evs.len() {
+            if evs[ei].kind != EV_WAKE || evs[ei].b != 1u32 {
+                all_tile_wake = false
+                break
+            }
+            d_sid = evs[ei].a
+            if evs[ei].dy > evs[ei].dx {
+                if d_y1 <= d_y0 || evs[ei].dx < d_y0 { d_y0 = evs[ei].dx }
+                if evs[ei].dy > d_y1 { d_y1 = evs[ei].dy }
+            }
+        }
+    }
+    if all_tile_wake && d_y1 > d_y0 {
+        bx.rt.tile_dirty_sid = d_sid
+        bx.rt.tile_dirty_y0 = d_y0
+        bx.rt.tile_dirty_y1 = d_y1
+    } else {
+        bx.rt.tile_dirty_sid = 0u32
+        bx.rt.tile_dirty_y0 = 0.0
+        bx.rt.tile_dirty_y1 = 0.0
+    }
+
+    bx.rt.needs_settle = false
+    ui_canvas_begin_frame(mut bx.rt)
+    bx.timers.take_ticks(evs, mut bx.q)
+    let (inp, presses) = ui_ios_collect_inputs(mut bx.rt, mut bx.q, bx.host, evs)
+    if environment_changed && (presses.len() > 0u64 || bx.rt.waiting_presses.len() > 0u64) {
+        ui_ios_recheck_owners(mut bx, inp, draw)
+    }
+    ui_take_presses(mut bx.rt, mut inp, presses.view_of())
+    ui_drain_async_queue(mut bx.rt, mut bx.q, mut inp, win_handle)
+    if bx.rt.waiting_presses.len() > 0u64 { bx.rt.needs_settle = false }
+    ui_take_work_news(mut bx.rt, mut bx.q, 0u64)
+    bx.rt.tile_dirty_sid = 0u32
+    bx.rt.tile_dirty_y0 = 0.0
+    bx.rt.tile_dirty_y1 = 0.0
+
+    // The last rendered destination can differ from the bound path after a
+    // programmatic change or when the selected tab disappears. Bind each owner
+    // before applying its pops, even when that owner is still on screen.
+    if inp.nav_pop_tabs.len() > 0u64 {
+        let final_tab = ui_ios_event_tab(inp)
+        let pending = std.mem.take(mut inp.nav_pop_tabs)
+        while pending.len() > 0u64 {
+            let owner = pending[0].clone()
+            let binding = ui_frame_environment(inp)
+            let remaining: Vec<str> = Vec.new()
+            for id in pending {
+                if id == owner { binding.nav_pop_tabs.push(id.clone()) } else { remaining.push(id.clone()) }
+            }
+            pending = move remaining
+
+            // Exchange the actual selection in a separate draw so both binding
+            // orders see the owner's path. Only the pop draw sends observer messages.
+            let enter = ui_frame_environment(inp)
+            enter.swap_nav_tab = true
+            enter.tab_selected_id = owner.clone()
+            let selection = App.new<Msg>(move enter)
+            draw(mut bx.data, mut bx.win_state, mut selection)
+            if selection.inputs.swap_nav_tab {
+                // No active_destination binding. The normal draw owns the single path.
+                if owner == final_tab {
+                    inp.nav_path_tab = owner.clone()
+                    inp.nav_pop_tabs = move binding.nav_pop_tabs
+                }
+                continue
+            }
+            let previous = move selection.inputs.tab_selected_id
+            binding.nav_path_tab = owner.clone()
+            binding.nav_popped = true
+            let scope = App.new<Msg>(move binding)
+            draw(mut bx.data, mut bx.win_state, mut scope)
+            if scope.binding_changed {
+                bx.rt.state_gen = bx.rt.state_gen + 1u64
+                for m in move scope.emitted { bx.q.ready.push(move m) }
+            }
+            if previous != owner {
+                let leave = ui_frame_environment(inp)
+                leave.swap_nav_tab = true
+                leave.tab_selected_id = move previous
+                let restore = App.new<Msg>(move leave)
+                draw(mut bx.data, mut bx.win_state, mut restore)
+            }
+        }
+        inp.nav_popped = inp.nav_pop_tabs.len() > 0u64
+    }
+
+    let final_plan = UiPlan.new()
+    let state_changed = false
+    let animating = false
+    let retakes = 0u32
+    let discard_surface = 0u32
+    let cur_inp = inp.clone()
+    let had_press = inp.text_evs.len() == 0u64 && inp.ctrl_evs.len() == 0u64
+    let extra_inputs = 0u32
+    // The plan whose pages are on their surfaces already, while a sheet or cover over them waits for its canvases
+    let shown_plan: Option<UiPlan> = .None
+    let shown_cover = false
+    for pass in 0u32..(UI_EXTRA_INPUT_PASSES + 12u32) {
+        let settle = pass - extra_inputs
+        let app_scope = ui_app_for_press(mut bx.q, cur_inp)
+        draw(mut bx.data, mut bx.win_state, mut app_scope)
+        ui_finish_accessory(mut app_scope)
+        let curr_resolved = ui_clock_resolve_currencies(bx.rt.clock)
+
+        let pending_msgs: std.VecDeque<Msg> = std.VecDeque.new()
+        let did_dispatch = false
+        if settle == 0u32 || cur_inp.fresh_loads {
+            for m in bx.q.ready { pending_msgs.push_back(m.clone()) }
+            bx.q.ready = Vec.new()
+            for m in move app_scope.emitted { pending_msgs.push_back(move m) }
+            loop {
+                let .Some(m) = ui_next_message(mut pending_msgs, mut bx.q) else { break }
+                did_dispatch = true
+                let fx = Effects.with_clock<Msg>(inp.clock.clone())
+                on(mut bx.data, mut bx.win_state, move m, mut fx)
+                ui_exec_effects(mut bx.rt, mut bx.q, mut bx.timers, bx.host.win, move fx)
+            }
+            if did_dispatch && ui_clock_resolve_currencies(bx.rt.clock) { curr_resolved = true }
+        } else {
+            ui_keep_late_messages(mut bx.rt, app_scope.emitted.len())
+        }
+        if pass == 0u32 && app_scope.sheet_discard_prompt { discard_surface = bx.rt.sheet_surface }
+        final_plan = move app_scope.plan
+        let loaded = ui_has_loads(bx.rt)
+        let changed = loaded || curr_resolved || app_scope.binding_changed || did_dispatch
+        if changed {
+            state_changed = true
+            bx.rt.state_gen = bx.rt.state_gen + 1u64
+        }
+        // Keep UIKit's one tap per frame and tab ownership rules. Edits on
+        // either side of that tap can run now, even for an unchanged binding.
+        if settle == 0u32 && bx.rt.waiting_presses.len() > 0u64 {
+            let next = bx.rt.waiting_presses[0]
+            if extra_inputs < UI_EXTRA_INPUT_PASSES && (next.text_evs is .Some(_) || next.ctrl_evs is .Some(_) ||
+                (!had_press && (next.page_tab == "" || next.page_tab == inp.shown_dest_id))) {
+                if ui_pop_waiting_press(mut bx.rt) is .Some(p) {
+                    if changed { ui_ios_recheck_owners(mut bx, inp, draw) }
+                    if p.text_evs is .None && p.ctrl_evs is .None { had_press = true }
+                    extra_inputs = extra_inputs + 1u32
+                    cur_inp = ui_next_press_inputs(inp, mut bx.rt, p)
+                    rt_aim_inputs(bx.rt, mut cur_inp, bx.host.win.handle, bx.host.win.height_pt)
+                    continue
+                }
+            }
+            bx.rt.needs_settle = true
+        }
+        if changed {
+            if settle < 3u32 || (settle < 5u32 && ui_dev_giving(bx.rt)) {
+                cur_inp = ui_inputs_again(inp, mut bx.rt)
+                rt_aim_inputs(bx.rt, mut cur_inp, bx.host.win.handle, bx.host.win.height_pt)
+                continue
+            }
+            bx.rt.needs_settle = true
+        }
+        if retakes == 0u32 && settle < 5u32 && ui_dev_restore(mut bx.rt, final_plan, inp) {
+            cur_inp = ui_inputs_again(inp, mut bx.rt)
+            continue
+        }
+        if settle < 4u32 && rt_find_goal_row(mut bx.rt, final_plan, false, cur_inp.goal_id) {
+            cur_inp = ui_inputs_again(inp, mut bx.rt)
+            rt_aim_inputs(bx.rt, mut cur_inp, bx.host.win.handle, bx.host.win.height_pt)
+            continue
+        }
+        ui_tune_async_batch(mut bx.rt)
+        // In the background the app only takes its messages. The first frame back draws what they changed.
+        if BkHost.window_is_suspended(win_handle) != 0u32 || BkHost.window_in_background_tick(win_handle) != 0u32 {
+            let _ = ui_ios_sync_modals(mut bx.rt, mut bx.host, final_plan, false)
+            return 0u32
+        }
+        let sheet = final_plan.sheet.open || bx.rt.sheet_open_flag || bx.rt.sheet_was_open || final_plan.cover.open || bx.rt.cover_was_open
+        bx.rt.tile_fill_only = if retakes > 0u32 { !sheet } else { all_tile_wake && !state_changed }
+        bx.rt.tile_dirty_sid = if retakes == 0u32 && bx.rt.tile_fill_only { d_sid } else { 0u32 }
+        animating = ui_render_ios(mut bx.rt, mut bx.host, final_plan) || retakes > 0u32
+        if bx.rt.canvas_again {
+            // Every canvas is told its real width before its surface is shown. Nothing else of this pass counts.
+            bx.rt.canvas_again = false
+            bx.rt.tile_fill_only = false
+            bx.rt.tile_dirty_sid = 0u32
+            cur_inp = ui_inputs_again(inp, mut bx.rt)
+            rt_aim_inputs(bx.rt, mut cur_inp, bx.host.win.handle, bx.host.win.height_pt)
+            cur_inp.scroll_metrics = rt_build_scroll_metrics(bx.rt, bx.host.win.handle, bx.host.win.height_pt)
+            if bx.rt.shown_surfaces.len() > 0u64 && shown_plan.is_none() {
+                shown_cover = bx.rt.shown_surfaces.contains(bx.rt.cover_surface)
+                shown_plan = .Some(move final_plan)
+                final_plan = UiPlan.new()
+            }
+            continue
+        }
+        // What is on screen came from an earlier plan, so a page that differs now gets another frame.
+        if shown_plan.take() is .Some(shown) {
+            if shown.destinations != final_plan.destinations || (shown_cover && shown.cover != final_plan.cover) { bx.rt.needs_settle = true }
+        }
+        bx.rt.shown_surfaces.clear()
+        ui_publish_accessory(mut bx.rt, mut bx.q, win_handle, move app_scope.accessory_messages)
+        bx.rt.tile_fill_only = false
+        bx.rt.tile_dirty_sid = 0u32
+        if !ui_tiles_are_short(mut bx.rt) { break }
+        // A list moved while the frame was made: get the rows of the new place and fill its tiles before
+        // anything is shown. The next frame then puts the rows a finger or VoiceOver can reach right as well.
+        animating = true
+        if retakes == 2u32 { break }
+        retakes = retakes + 1u32
+        cur_inp = ui_inputs_again(inp, mut bx.rt)
+        cur_inp.scroll_metrics = rt_build_scroll_metrics(bx.rt, bx.host.win.handle, bx.host.win.height_pt)
+    }
+    // A message in the same poll can replace the sheet or save its changes.
+    if discard_surface != 0u32 && discard_surface == bx.rt.sheet_surface &&
+        final_plan.sheet.dirty && final_plan.sheet.dirty_policy is .AskDiscard {
+        ui_prompt_sheet_discard(mut bx.rt, bx.host.win)
+    }
+    if animating || bx.rt.needs_settle { IOS_REQ_WANTS_FRAME } else { 0u32 }
+}
+
+pub fn ui_ios_close<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(app_handle: u64) -> bool needs { BkHost } {
+    if std.hot.try_box_take<UiIosSceneBox<Data, Win, Msg>>(app_handle) is .Some(bx) {
+        rt_abandon_net(mut bx.rt)
+        std.hot.box_put<UiIosSceneBox<Data, Win, Msg>>(app_handle, move bx)
+    }
+    std.hot.try_box_drop<UiIosSceneBox<Data, Win, Msg>>(app_handle)
+}

@@ -1,0 +1,302 @@
+namespace log
+
+// A newer journal may have fields this version would silently discard on save.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Roast {
+    pub id: u64
+    pub origin: str
+    pub roaster: str
+    pub date: f64
+    pub level: u64
+    pub grams: f64
+    pub drop_c: f64
+    pub rating: f64
+    pub notes: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Journal {
+    pub next_id: u64
+    pub roasts: Vec<Roast>
+}
+
+pub enum Storage {
+    Startup,
+    Loading,
+    Paused(str),
+    Ready,
+    SaveFailed(str),
+}
+
+pub struct Data {
+    pub journal: Journal
+    pub storage: Storage
+    pub load_attempt: u64
+    pub store_revision: u64
+    pub undo_id: u64
+    pub retired_undos: std.Set<u64>
+    pub removed_by: std.Map<u64, u64>
+}
+
+pub struct Win {
+    pub search: str
+    pub selected: bloodkit.SelectionSet
+    pub path: bloodkit.NavPath
+    pub draft: Option<Roast>
+    pub draft_started: f64
+}
+
+pub enum Change {
+    Insert(Roast),
+    Remove(Roast),
+    Replace(Roast, Roast),
+}
+
+pub enum Msg {
+    Start,
+    Loaded(bloodkit.DataLoadResult),
+    Saved(bloodkit.DataSaveResult),
+    RetryLoad,
+    AskReset,
+    ResetSamples(u64),
+    RetrySave,
+    Open(str),
+    NewRoast,
+    Cancel,
+    Add,
+    Edit(Roast, Roast),
+    Delete(Roast),
+    Replay(u64, u64, Change),
+}
+
+pub fn init_data() -> Data {
+    Data {
+        journal: Journal { next_id: 1u64, roasts: Vec.new() },
+        storage: .Startup,
+        load_attempt: 0u64,
+        store_revision: 0u64,
+        undo_id: 0u64,
+        retired_undos: std.Set.new(),
+        removed_by: std.Map.new(),
+    }
+}
+
+pub fn init_win() -> Win {
+    Win { search: "", selected: bloodkit.SelectionSet.new(), path: bloodkit.NavPath.new(), draft: .None, draft_started: 0.0 }
+}
+
+priv fn blank_roast(now: f64) -> Roast {
+    Roast { id: 0u64, origin: "", roaster: "", date: now, level: 1u64,
+        grams: 250.0, drop_c: 207.0, rating: 4.0, notes: "" }
+}
+
+priv fn samples(now: f64) -> Journal {
+    let roasts: Vec<Roast> = Vec.new()
+    roasts.push(Roast { id: 1u64, origin: "Ethiopian Yirgacheffe", roaster: "Aillio Bullet · Drum",
+        date: now - 86400.0, level: 0u64, grams: 500.0, drop_c: 198.0, rating: 5.0,
+        notes: "Jasmine and bergamot. A little peach as the cup cools. Try a longer rest." })
+    roasts.push(Roast { id: 2u64, origin: "Colombia Huila", roaster: "Aillio Bullet · Drum",
+        date: now - 345600.0, level: 1u64, grams: 600.0, drop_c: 207.0, rating: 4.0,
+        notes: "Red apple, caramel and a soft cocoa finish. Pulled well at 1:2." })
+    roasts.push(Roast { id: 3u64, origin: "Kenya Nyeri", roaster: "Fresh Roast SR800 · Air",
+        date: now - 604800.0, level: 0u64, grams: 200.0, drop_c: 201.0, rating: 4.0,
+        notes: "Blackcurrant and grapefruit. Ease off the heat sooner at first crack." })
+    roasts.push(Roast { id: 4u64, origin: "Guatemala Antigua", roaster: "Aillio Bullet · Drum",
+        date: now - 950400.0, level: 2u64, grams: 500.0, drop_c: 219.0, rating: 3.0,
+        notes: "Dark chocolate and toasted almond. A hint of smoke. Drop 3 °C earlier next time." })
+    Journal { next_id: 5u64, roasts }
+}
+
+priv fn validation_error(j: Journal) -> str {
+    if j.next_id == 0u64 || j.next_id == std.u64.MAX { return "Invalid next_id: ${j.next_id}." }
+    let seen = std.Set.with_capacity<u64>(j.roasts.len())
+    for i in 0..j.roasts.len() {
+        let id = j.roasts[i].id
+        if id == 0u64 { return "Roast ID cannot be zero." }
+        if id >= j.next_id { return "Roast ID ${id} must be below next_id (${j.next_id})." }
+        if !seen.insert(id) { return "Duplicate roast ID ${id}." }
+        if j.roasts[i].level > 2u64 { return "Unknown roast level for roast ${id}." }
+    }
+    ""
+}
+
+priv fn replace_journal(mut data: Data, move journal: Journal) {
+    data.journal = move journal
+    data.storage = .Ready
+    data.store_revision = data.store_revision + 1u64
+    data.retired_undos = std.Set.new()
+    data.removed_by = std.Map.new()
+}
+
+priv fn decode_journal(mut data: Data, json: str) {
+    try {
+        let journal = std.json.decode<Journal>(json)?
+        let reason = validation_error(journal)
+        if reason != "" {
+            data.storage = .Paused(reason)
+        } else {
+            replace_journal(mut data, move journal)
+        }
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let where = if field is .Some(name) { " in ${name}" } else { "" }
+            data.storage = .Paused("Invalid JSON${where} at byte ${at}. Expected ${expected}, found ${found}.")
+        }
+    }
+}
+
+priv fn writable(data: Data) -> bool {
+    data.storage is .Ready || data.storage is .SaveFailed(_)
+}
+
+priv fn save(data: Data, mut fx: bloodkit.Effects<Msg>) {
+    if writable(data) { fx.save_data("store", "roast_log.json", std.json.encode(data.journal)) }
+}
+
+priv fn seed(mut data: Data, mut fx: bloodkit.Effects<Msg>) {
+    replace_journal(mut data, samples(fx.now()))
+    save(data, mut fx)
+}
+
+priv fn load(mut data: Data, mut fx: bloodkit.Effects<Msg>) {
+    data.load_attempt = data.load_attempt + 1u64
+    data.storage = .Loading
+    fx.load_data("store", "roast_log.json")
+}
+
+priv fn row_id(id: u64) -> str { "roast_${id}" }
+
+priv fn find(data: Data, rid: str) -> Option<u64> {
+    for i in 0..data.journal.roasts.len() {
+        if row_id(data.journal.roasts[i].id) == rid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn select_roast(mut win: Win, roast: Roast) {
+    let rid = row_id(roast.id)
+    win.selected.set_single(rid.clone())
+    win.path.pop_to_root()
+    win.path.push(rid, roast.origin.clone())
+}
+
+priv fn register_undo(mut data: Data, label: str, move undo: Change, move redo: Change, mut fx: bloodkit.Effects<Msg>) -> u64 {
+    data.undo_id = data.undo_id + 1u64
+    fx.undo(label, .Replay(data.store_revision, data.undo_id, undo), .Replay(data.store_revision, data.undo_id, redo))
+    data.undo_id
+}
+
+priv fn apply(mut data: Data, mut win: Win, move change: Change, replay: Option<u64>, mut fx: bloodkit.Effects<Msg>) -> bool {
+    if !writable(data) { return false }
+    match change {
+        .Insert(roast) => {
+            if find(data, row_id(roast.id)) is .Some(_) { return false }
+            if replay is .Some(id) {
+                if data.removed_by.lookup(roast.id) != .Some(id) { return false }
+                let _ = data.removed_by.remove(roast.id)
+            } else {
+                let _ = register_undo(mut data, "Add Roast", .Remove(roast.clone()), .Insert(roast.clone()), mut fx)
+            }
+            select_roast(mut win, roast)
+            data.journal.roasts.push(roast)
+        }
+        .Remove(roast) => {
+            let rid = row_id(roast.id)
+            if find(data, rid) is .Some(i) {
+                if data.journal.roasts[i] != roast { return false }
+                try { let _ = data.journal.roasts.remove(i)? } catch { std.NotFound { .. } => return false }
+                let roast_id = roast.id
+                let token = if replay is .Some(id) { id } else {
+                    register_undo(mut data, "Delete Roast", .Insert(roast.clone()), .Remove(roast), mut fx)
+                }
+                data.removed_by.insert(roast_id, token)
+                win.selected.remove(rid)
+                if win.path.top_id() == rid { win.path.pop_to_root() }
+            } else { return false }
+        }
+        .Replace(old, updated) => {
+            if find(data, row_id(old.id)) is .Some(i) {
+                if data.journal.roasts[i] != old || old.id != updated.id || old == updated { return false }
+                if replay is .None {
+                    let _ = register_undo(mut data, "Edit Roast", .Replace(updated.clone(), old.clone()),
+                        .Replace(old, updated.clone()), mut fx)
+                }
+                data.journal.roasts[i] = updated
+            } else { return false }
+        }
+    }
+    save(data, mut fx)
+    true
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Start => {
+            if data.storage is .Startup { load(mut data, mut fx) }
+        }
+        .Loaded(res) => {
+            if !(data.storage is .Loading) { return }
+            match res.state {
+                .Missing => seed(mut data, mut fx),
+                .Ok => decode_journal(mut data, res.text),
+                .Empty => data.storage = .Paused("roast_log.json is empty."),
+                .Error => data.storage = .Paused(res.error),
+            }
+        }
+        .RetryLoad => {
+            if data.storage is .Paused(_) { load(mut data, mut fx) }
+        }
+        .AskReset => {
+            if data.storage is .Paused(_) {
+                fx.confirm_destructive("Reset to Samples?",
+                    "This replaces roast_log.json with four sample roasts. You can’t undo this.",
+                    "Reset to Samples", .ResetSamples(data.load_attempt))
+            }
+        }
+        .ResetSamples(attempt) => {
+            // Another window may have retried while the confirmation was open.
+            if data.storage is .Paused(_) && attempt == data.load_attempt { seed(mut data, mut fx) }
+        }
+        .Saved(res) => {
+            if writable(data) { data.storage = if res.ok { .Ready } else { .SaveFailed(res.error) } }
+        }
+        .RetrySave => save(data, mut fx),
+        .Open(rid) => {
+            if find(data, rid) is .Some(i) { select_roast(mut win, data.journal.roasts[i]) }
+        }
+        .NewRoast => {
+            if writable(data) && win.draft is .None {
+                win.draft_started = fx.now()
+                win.draft = .Some(blank_roast(win.draft_started))
+            }
+        }
+        .Cancel => win.draft = .None,
+        .Add => {
+            if !writable(data) { return }
+            if win.draft is .Some(draft) {
+                if std.text.trim(draft.origin) == "" { return }
+                if data.journal.next_id >= std.u64.MAX - 1u64 {
+                    fx.alert("Can’t Add Roast", "No more roast IDs are available. Your draft is still open.")
+                    return
+                }
+                let roast = draft.clone()
+                roast.id = data.journal.next_id
+                data.journal.next_id = roast.id + 1u64
+                win.draft = .None
+                win.search = ""
+                let _ = apply(mut data, mut win, .Insert(roast), .None, mut fx)
+            }
+        }
+        .Delete(roast) => { let _ = apply(mut data, mut win, .Remove(roast), .None, mut fx) }
+        .Edit(old, updated) => { let _ = apply(mut data, mut win, .Replace(old, updated), .None, mut fx) }
+        .Replay(revision, undo_id, change) => {
+            if !writable(data) || data.retired_undos.contains(undo_id) { return }
+            // NSUndoManager has already queued the inverse, so reject both directions together.
+            if revision != data.store_revision || !apply(mut data, mut win, move change, .Some(undo_id), mut fx) {
+                let _ = data.retired_undos.insert(undo_id)
+            }
+        }
+    }
+}

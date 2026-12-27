@@ -1,0 +1,448 @@
+# Changelog
+
+What changed in BloodKit, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Pull request numbers up to v0.3.0 refer to the development repository used before BloodKit was published.
+
+<!--
+For a release: rename [Unreleased] to the version, put a new empty [Unreleased] above it, and leave out empty groups.
+List only what is merged on main. Take the entry from the pull request's title.
+
+## [X.Y.Z] - YYYY-MM-DD
+### Added
+### Changed
+### Fixed
+### Performance
+### Removed
+- YYYY-MM-DD: What changed for people who use BloodKit (#123)
+-->
+
+## [Unreleased]
+
+## [0.3.0] - 2026-12-26
+
+**Upgrade notes**
+
+- To upgrade a v0.2.3 app, run `./bin/bk new` from v0.3.0 to make a fresh app and replace your app's `vendor/bloodkit/`,
+  `bin/bk`, `scripts/build-ios.sh`, and `scripts/compile-metallib.sh` together (keep your app's own `scripts/run-mac.sh`
+  and `scripts/run-ios.sh`). Blood sources, native host files, and shader scripts must update together: `bin/bk` and
+  `scripts/build-ios.sh` now verify precompiled shaders via `scripts/compile-metallib.sh --check` against
+  `vendor/bloodkit/shaders/compiled.sha256` (#297), and `AX_ROLE_HEADING` updates both Blood and native hosts (#286).
+- Section titles now use `AX_ROLE_HEADING` (16) instead of `AX_ROLE_STATIC_TEXT` (13), and on Mac their accessibility
+  role changes from `AXStaticText` to `AXHeading` (#286). Code or UI tests that match section headers by
+  `AX_ROLE_STATIC_TEXT` or `AXStaticText` should update to accept `AX_ROLE_HEADING` / `AXHeading`.
+- `fx.notify_cancel("")` used to cancel all pending reminders and now does nothing (#266). Apps that relied on it must
+  call `fx.notify_cancel_all()` instead. Reminders scheduled with an empty key get a random ID, so only
+  `fx.notify_cancel_all()` removes them.
+
+### Added
+
+- 2026-12-26: Expose list and form section titles as accessibility headings (`AX_ROLE_HEADING = 16`: `AXHeading` on Mac,
+  `UIAccessibilityTraitHeader` on iOS) so VoiceOver's headings rotor can jump between sections (#286)
+- 2026-12-26: Align and cut canvas text by its real width with `cv.text_right`, `cv.text_center` and `cv.text_fit`, and
+  document that `y` is the top of a `size * 1.3` line box (#268)
+
+### Changed
+
+- 2026-12-26: Verify precompiled Metal shaders against `bloodkit/shaders/compiled.sha256` instead of file timestamps
+  and compiler-specific recompile bytes, stopping false `bk check` failures and silent `.metallib` rewrites across
+  Metal compiler versions (#297)
+- 2026-12-26: Split the declarative API reference into `docs/API.md` (copied into generated apps) and repository test
+  harnesses into `docs/TESTING.md`, trimming `AGENTS.md` and removing hardcoded Blood compiler versions from current
+  docs (#294)
+- 2026-12-26: Wrap long `s.text` rows in forms on Mac, iPhone and iPad instead of truncating to one line; short
+  single-line rows keep their height, and longer or multi-line rows grow taller to match SwiftUI (#284)
+
+### Fixed
+
+- 2026-12-26: On iPhone and iPad, keep list row content and the reorder handle's touch area clear of the wider reorder
+  grabber at larger Dynamic Type sizes (#298)
+- 2026-12-26: On iPhone and iPad, keep drawing a list row's badge at accessibility text sizes when its value stacks
+  below the title; rows with long text beside a badge can be taller than before (#295)
+- 2026-12-26: On iPhone and iPad, a lone carriage return now starts a new line in form values, pickers, list rows and
+  section headers. On Mac, a long value beside a wrapping list title with a carriage return is no longer cut too early
+  (#287)
+- 2026-12-26: On Mac, expose list section headers to VoiceOver when tiled scrolling is enabled (#285)
+- 2026-12-26: On Mac, show the label on toolbar buttons and menus that have no symbol (or an unknown symbol name)
+  instead of drawing a blank button (#283)
+- 2026-12-26: On Mac, wrap long titles and subtitles in empty states and cut long section headers in lists, instead of
+  running off the page (#282)
+- 2026-12-26: On iPhone and iPad, move a form picker's choice below its label when they do not fit on one line,
+  matching SwiftUI; low-level callers using `ios_picker_row_height` with long labels should use
+  `ios_picker_row_height_ex` (#281)
+- 2026-12-26: On Mac, show long form values in full, wrapped and right-aligned as in SwiftUI, and start a new line at
+  line breaks in form labels and values; such rows are taller than before (#280)
+- 2026-12-26: On iPhone and iPad, wrap long form labels and move long values below them instead of drawing over each
+  other; such rows are taller than before. On Mac, keep long photo, loading and button labels inside the form (#278)
+- 2026-12-26: On iPhone and iPad, move a long row value below the title and subtitle instead of squeezing them; such
+  rows are taller than before (#276)
+- 2026-12-26: On iPhone and iPad, stop a row's inline button from covering its value, badge or chevron (#275)
+- 2026-12-26: Keep Mac row values inside the row (cutting long values while preserving up to half the width for title
+  and subtitle) and end single-line row values at their first line break on Mac and iOS (#274)
+- 2026-12-26: Text cut to one line now ends at its first line break, with `...` if more follows, instead of running the
+  lines together. VoiceOver still reads all of it (#273)
+- 2026-12-26: Cut Hebrew, Arabic and mixed text to the room it has, so titles no longer run into the value beside them
+  or shrink to a bare `...` (#271)
+- 2026-12-26: Ignore empty keys in `fx.notify_cancel("")` instead of cancelling every pending reminder; keep
+  `fx.notify_cancel_all()` for clearing all reminders (#266)
+
+## [0.2.3] - 2026-12-26
+
+**Upgrade notes**
+
+- To upgrade a v0.2.2 app, run `./bin/bk new` from v0.2.3 to make a fresh app and replace your app's entire
+  `vendor/bloodkit/` directory with the new app's copy. No public Blood signatures, C host headers or starter files
+  changed since v0.2.2.
+
+### Fixed
+
+- 2026-12-26: Measure split-view iOS list rows without the chevron they hide beside a detail page, so unfolded iPhone
+  Duo and iPad rows no longer get uneven heights (#270)
+- 2026-12-26: Fix crashes when a worker thread and the main thread use audio players or Now Playing at the same time, and
+  keep a player silent if it is closed, stopped or paused while its audio session starts (#269)
+- 2026-12-26: Keep active canvas widths past 128 so pages and sheets with many canvases stop redrawing three times a
+  frame (#267)
+
+## [0.2.2] - 2026-12-26
+
+**Upgrade notes**
+
+- To upgrade a v0.2.1 app, run `./bin/bk new` from v0.2.2 to make a fresh app and replace your app's entire
+  `vendor/bloodkit/` directory with the new app's copy. Blood sources and native host files must update together: there
+  are new host headers (`bloodkit_clipboard.h` and `bloodkit_notify.h`), and `BkHost` adds the internal raw host symbols
+  `bk_clipboard_read_begin`, `bk_clipboard_read_finish`, `bk_app_data_export_unique` and `bk_app_drain_events`.
+- Existing v0.2.0 and v0.2.1 public Blood function signatures are unchanged, and the new struct fields have defaults.
+- Mac tables whose columns have slack (`width` above `min_width`) now shrink in proportion to that slack in a narrow
+  pane instead of clipping (#259). To keep the old fixed widths and sideways scrolling in a table by itself, set
+  `min_width` equal to `width`. A table on a page with other blocks can't scroll sideways and still shrinks to fit.
+- A canvas now has its real width in the first frame (#262). When a canvas appears or changes width, `draw` can run up
+  to twice more in that frame, and up to twice again for one in an iOS sheet or cover. Keep `draw` idempotent and don't
+  count its calls.
+- Low-level apps that read events themselves should copy text with `host_event_text` before polling again. Each window
+  has a 32 MiB budget for retained text, and under pressure the host can reclaim delivered text after that (#236).
+- For downloads saved straight to a file, `body_len` is now 0. Low-level apps that used it as the file's size should
+  read `bytes_received` (#246).
+- Starter fixes for sample resets and detail edits (#241) and for item commands (#243) live in the generated app's own
+  `state.blood` and `draw.blood`; new `./bin/bk new` apps include them automatically, and existing apps can port them
+  selectively.
+
+### Added
+
+- 2026-12-26: Support using BloodKit as a Git dependency with Blood 0.0.23, tested with a Mac program by
+  `./scripts/test-git-consumer.sh`. The SDK itself stays on Blood 0.0.22 (#238)
+
+### Changed
+
+- 2026-12-26: Launch the Catalyst page-stack test behind the active Mac app, stop only its own build, and fail when
+  `--only` matches no case (#260)
+- 2026-12-26: Keep Catalyst test windows behind the active Mac app, and fail a run if a test app takes focus (#248)
+- 2026-12-26: Give each defaults test its own key and remove it afterwards so overlapping test runs cannot overwrite
+  each other's values (#256)
+- 2026-12-26: Wait for the parent list, sheet and build-error overlay in the Mac dev loop test instead of checking once
+  (#245)
+- 2026-12-26: Read the Blood version for generated apps, test workspaces and the album benchmark from `workspace.blood`,
+  and remove the compiler caches of disposable test builds with their workspaces (#239)
+
+### Fixed
+
+- 2026-12-26: Canvases have their real width in the first frame, including sheets, covers, inspectors and Settings.
+  `draw` can run up to twice more in a frame to measure them, and up to twice again for an iOS sheet or cover (#262)
+- 2026-12-26: Fixed a rare crash when pictures were still loading while you scrolled or closed a window (#263)
+- 2026-12-26: Fixed reminders that still arrived after being cancelled right after they were scheduled (#261)
+- 2026-12-26: Shrink Mac table columns proportionally toward `min_width` in narrow panes instead of clipping, and hash
+  resolved widths into tiled table keys (#259)
+- 2026-12-26: Keep Mac context menus responsive to the mouse by scheduling them on a default-mode timer instead of a
+  run-loop block (#257)
+- 2026-12-26: Read complete keychain secrets instead of cutting them at 4,096 bytes, returning `.None` at 16 MiB or
+  more, and deliver incoming URLs such as OAuth callbacks whole or not at all (#258)
+- 2026-12-26: Paste complete clipboard text on Mac and iOS, up to 16 MiB, instead of cutting it at 8,192 bytes or, on
+  Mac, at an embedded NUL (#251)
+- 2026-12-26: Return complete `fx.prompt` answers, report an answer that cannot be kept as a cancellation, and stop
+  tracking prompts the host refused (#250)
+- 2026-12-26: Read complete defaults and restored window state instead of cutting them at 4,096 bytes, returning `.None`
+  at 16 MiB or more (#249)
+- 2026-12-26: Limit picture file and folder watches together to a quarter of the process's file descriptor limit, at
+  most 256, so many covers cannot block saves. Pictures over the limit are watched when a slot opens (#247)
+- 2026-12-26: Keep text edits and Return with the sheet or cover that sent them so they cannot reach a replacement that
+  reuses the field ID (#244)
+- 2026-12-26: Report zero buffered bytes for file downloads so `net_response_bytes` no longer allocates the size of the
+  file, and reject malformed download paths and request bodies before the request starts (#246)
+- 2026-12-26: Limit Edit, Favorite and Delete in the `./bin/bk new` starter's Item menu to selected items that are
+  visible, so queued commands cannot reach hidden or replacement rows (#243)
+- 2026-12-26: Deliver native form edits once and in order with Save, Return and Cancel, reject those from a replaced
+  sheet or cover, and keep small fractional stepper increments (#240)
+- 2026-12-26: Keep existing files when `fx.export_file` writes to a chosen folder on iPhone and iPad by numbering the
+  new one, and report every export that finishes in the same poll (#242)
+- 2026-12-26: Ask before the `./bin/bk new` starter resets its sample data, refuse a reset that is out of date after
+  edits in another window, and save small priority changes (#241)
+- 2026-12-26: Keep complete native text edits and submissions, up to 16 MiB each, instead of cutting them at 4,096 bytes
+  on Mac and 65,535 on iOS (#236)
+- 2026-12-26: Keep the iOS app's window size and size class current under a full-screen cover while the device rotates,
+  resizes or folds (#237)
+- 2026-12-26: Submit the text as it was at each Return, in input order, when more typing or presses arrive in the same
+  poll (#234)
+- 2026-12-26: Save the latest switch, picker, stepper, color, date and time values when a sheet confirms in the same
+  poll (#235)
+
+## [0.2.1] - 2026-12-26
+
+**Upgrade notes**
+
+- To upgrade a v0.2.0 app, run `./bin/bk new` from v0.2.1 to make a fresh app and replace your app's entire
+  `vendor/bloodkit/` directory with the new app's copy so Blood sources and native host files update together
+  (`BkHost` adds the internal raw host symbols `bk_accessory_generations` and `bk_surface_sheet_dismissing`).
+- To pick up the unified iOS simulator filtering and ranking fixes, also copy `scripts/build-ios.sh`,
+  `scripts/dev_loop.py` and `scripts/doctor.sh` together from the new app (`bin/bk` and the run scripts are unchanged).
+- Existing v0.2.0 public Blood function signatures are unchanged, and the new internal struct fields have defaults so
+  existing struct literals continue to compile.
+- Starter improvements for keyed storage (#214) and concurrent edits/undo (#220) live in the generated app's own
+  `state.blood` and `draw.blood`; new `./bin/bk new` apps include them automatically, and existing apps can port them
+  selectively.
+
+### Added
+
+- 2026-12-26: Play local audio files in Blood Tunes (`examples/player`) via `AudioPlayer` alongside its built-in
+  simulated tracks (#215)
+
+### Changed
+
+- 2026-12-26: Exercise simulator inventory parsing and valid `simctl` JSON in the doctor toolchain tests (#224)
+- 2026-12-26: Share iOS simulator filtering, clone exclusion and ranking with `./bin/bk doctor` (#223)
+- 2026-12-26: Share iOS simulator selection across `./bin/bk dev ios` and `./bin/bk run ios`, preferring ordinary booted
+  iPhones and excluding internal check clones (#219)
+- 2026-12-26: Document local `AudioPlayer` playback, Mac remote-control handoff and non-blocking FIFO rejection (#217)
+- 2026-12-26: Mark Metal-only tests with `@tag("metal")` so CI requires every GPU-free framework test and both example
+  suites when no Metal device is available (#216)
+- 2026-12-26: Upgrade the `./bin/bk new` starter template from legacy JSON reads and writes to keyed reads
+  (`fx.load_data`), acknowledged saves (`fx.save_data`) and retry recovery (#214)
+
+### Fixed
+
+- 2026-12-26: Bind iOS cover Close, sheet Cancel/Confirm, swipe-dismiss attempts and discard prompts to the presenting
+  surface and declarative modal ID so queued events, reparenting, background ticks and same-poll resizes cannot dismiss
+  a replacement modal (#233)
+- 2026-12-26: Replace visible iOS sheets and covers cleanly when their IDs change, serializing top-down teardown,
+  bottom-up presentation and cover scroll resets while preserving in-progress swipe dismissals (#231)
+- 2026-12-26: Skip presenting iOS sheets withdrawn or replaced under the same ID during their pre-transition draw (#230)
+- 2026-12-26: Reject trailing slashes, final-component symlinks, directories, FIFOs and sockets before creating parent
+  directories or performing atomic writes in `bk_app_data_write` and `bk_app_data_write_ex` (#229)
+- 2026-12-26: Break the `bkSheetNav` retain cycle so closed UIKit sheet and cover navigation stacks release their pages,
+  canvases and zoom handles (#228)
+- 2026-12-26: Exclude player bar transport button touches from the iOS bar tap recognizer so Play, Pause and Next do
+  not also open Now Playing (#227)
+- 2026-12-26: Reject trailing-slash, symlink and non-regular download destinations in `NetRequest.download` and commit
+  staged downloads with atomic `rename` to protect existing directories and links (#226)
+- 2026-12-26: Bind `app.active_destination` per window in Blood Tunes so Up Next stays selected across playback, cover
+  dismissal and navigation (#225)
+- 2026-12-26: Queue player bar presses in FIFO order and stamp their bar generation at native enqueue time so rapid
+  presses and 64-event poll boundaries cannot drop or rebind actions (#218)
+- 2026-12-26: Allocate fresh wrap-safe timer IDs and stop the previous timer unconditionally when replacing a repeating
+  `fx.every` timer (#222)
+- 2026-12-26: Retire failed undo/redo pairs and verify per-item removal tombstones in Roast Log so stale cross-window
+  replays cannot resurrect deleted or edited roasts (#221)
+- 2026-12-26: Add per-field three-way merge with explicit conflict resolution and retired-pair undo guards to the
+  `./bin/bk new` starter template (#220)
+- 2026-12-26: Keep Blood Tunes Mac remote media controls with the active playback window when opening additional
+  windows and hand ownership back on local playback actions (#213)
+
+## [0.2.0] - 2026-12-26
+
+**Upgrade notes**
+
+- To upgrade a v0.1.0 app, run `./bin/bk new` from v0.2.0 to make a fresh app. Replace your app's entire
+  `vendor/bloodkit/` directory with the new app's copy. The split updated `ui.blood`, `ui_runtime.blood` and
+  `bloodkit_metal.m` and added new Blood and `.inc` files. Copying individual files can leave the two versions
+  mixed. The generated copy includes `VERSION`, `LICENSE` and `THIRD-PARTY-NOTICES.md`, which live outside
+  `bloodkit/` in the repository.
+- In low-level struct literals, initialize `UiEffectCmd.elapsed_s`, `UiFrameInputs.media`, `UiFrameInputs.storage`,
+  `UiWindowRuntime.media`, `UiWindowRuntime.storage` and `UiWindowRuntime.photo_recheck`. Existing public function
+  signatures are unchanged.
+
+### Added
+
+- 2026-12-26: Add Blood Tunes (`examples/player`) to show declarative media commands, scrubbing in the player bar
+  and a Now Playing cover with a simulated playback clock. For real background playback, see
+  [docs/API.md](docs/API.md#media-commands-and-background-audio) (#203)
+- 2026-12-26: Receive media commands with `app.media_commands` or `app.on_media_command`, choose which to handle with
+  `fx.media_commands` and update Now Playing with `fx.now_playing` and `fx.clear_now_playing`. Closing a window releases
+  its audio ownership. iOS background audio ticks skip Metal rendering (#200)
+- 2026-12-26: Add Roast Log (`examples/log`) to show keyed storage, safe autosave, retry and undo (#199)
+- 2026-12-26: Report the result of `fx.load_data` in `app.data_read` and of `fx.save_data` in `app.data_saved`, by key.
+  Each read takes one snapshot and requires valid UTF-8. Storage is synchronous and suited to small app state
+  in regular files (#198)
+- 2026-12-26: Add typed runtime hooks for media and storage (#195)
+
+### Changed
+
+- 2026-12-26: Move iOS layout tests that need Metal to `ui_ios_metal_tests.blood` so CI can require the rest to
+  pass without a GPU (#209)
+- 2026-12-26: Include `bloodkit_dev.m` in CI checks for all three SDKs and run type checks and tests for both examples (#207)
+- 2026-12-26: Run `examples/log` and `examples/player` tests in `./bin/bk check` and add eight native regression
+  suites across `--mac` and `--ios` (#206)
+- 2026-12-26: Document keyed storage, media commands and native event delivery (#204)
+- 2026-12-26: Split `bloodkit_metal.m` into 14 ordered private `.inc` files (#189)
+- 2026-12-26: Split `ui_runtime.blood` into ten Blood files (#187)
+- 2026-12-26: Split `ui.blood` by responsibility into five Blood files (#188)
+
+### Fixed
+
+- 2026-12-26: Observe background audio ticks in the tiled page test (#212)
+- 2026-12-26: Open storage snapshots with `O_NONBLOCK` and check `S_ISREG` to reject FIFOs and other non-regular
+  files without blocking (#210)
+- 2026-12-26: Keep audio teardown optional with `__attribute__((weak))` so standalone native hosts can still link
+  without `bloodkit_audio.m` (#208)
+- 2026-12-26: Recheck picture cache budgets and restore file watches on retained tiles after memory warnings (#205)
+- 2026-12-26: Expire delivered event text after 12 further nonzero-capacity polls of its window, or sooner if
+  displaced from the last 1,024 delivered payloads (#201)
+- 2026-12-26: Preserve the order of durable native events under queue pressure, coalesce download progress and
+  limit how many events iOS drains per background audio tick. Each queued text event owns its bytes (#197)
+
+### Performance
+
+- 2026-12-26: Measure album-grid cache pressure on Mac and Catalyst in `Benchmarks/albums` (#202)
+- 2026-12-26: Measure the first rotation in a fresh iOS benchmark process (#196)
+
+## [0.1.0] - 2026-12-26
+
+The first commits (2026-12-23) brought the Metal renderer with its Liquid Glass shaders, the Mac and iOS hosts, the
+showcases and the adaptive Mac chrome.
+
+### Added
+
+- 2026-12-25: Select iOS simulators by UDID and report archived BloodKit versions (#173)
+- 2026-12-25: Test iPad selection and editing across width changes (#172)
+- 2026-12-25: Measure lazy framework opens at the iOS host boundary (#168)
+- 2026-12-25: Include BloodKit’s license, notices and revision in new apps (#154)
+- 2026-12-25: Smoke-test generated apps in CI and expand bk checks (#151)
+- 2026-12-25: Add grids, a player bar, covers, rows of any height, timers and a worker thread (#143)
+- 2026-12-25: Copy bin/bk into apps generated by new-app.sh (#142)
+- 2026-12-25: Let declarative pages be pulled to refresh (#123)
+- 2026-12-25: Add unified bin/bk CLI wrapper (#136)
+- 2026-12-25: Work a Mac list from the keyboard, and let an app focus a field (#121)
+- 2026-12-25: Currency formatting (Foundation-backed) & AGENTS.md notes (shared IDs, dark tint) (#110)
+- 2026-12-25: Reload an app on every save, and check a Mac's set-up (#107)
+- 2026-12-25: Add dates, pictures, charts, prompts and window restore to draw and on (#104)
+- 2026-12-25: Use a real AppKit sheet on the Mac (#102)
+- 2026-12-25: Make app.tint and accent colours work on the Mac (#99)
+- 2026-12-25: Opt-in IOSurface Metal strip-tile scroll, Mac resize fix, --bk-background & scroll log refinements (#92)
+- 2026-12-24: Add opt-in BKScrollLog frame diagnostics, fix Duo sheet AX & Mac menu app name (#91)
+- 2026-12-24: Full-order selection, real macOS menus with Cmd+N precedence, and iOS lifted row context menus (#90)
+- 2026-12-24: Rewrite starter onto declarative draw/on + rewrite AGENTS.md (#85)
+- 2026-12-24: Declarative state-driven draw/on layer + 30-line 100k-row app (#84)
+- 2026-12-24: Native NSUndoManager integration on macOS and iOS (#79)
+- 2026-12-24: Multi-window app_run_multi, native macOS Settings window & iPadOS scene activation (#78)
+- 2026-12-24: Add native NSURLSession networking with offline NSURLCache (macOS + iOS) (#77)
+- 2026-12-24: Add scripts/new-app.sh starter generator and atomic host_data storage (#75)
+- 2026-12-24: Add hosted NSDatePicker/UIDatePicker, NSColorWell/UIColorWell & macOS trackpad gestures (#73)
+- 2026-12-24: Add first-class native audio playback, Now Playing, and hardware media keys (macOS + iOS) (#72)
+- 2026-12-24: Add native action sheets, text-input prompt alerts, and macOS destructive alert styling (#71)
+- 2026-12-24: Host native UIKit swipe actions and animated delete collapse on iOS (#67)
+- 2026-12-24: Host real two-column UISplitViewController for open iPhone Duo & iPad (#59)
+- 2026-12-24: Host real view-based NSOutlineView (.sourceList) inside NSSplitViewController sidebar + app_run_window & warning fixes (#58)
+- 2026-12-24: Host real NSSplitViewController, toolbar slider/group/toggles, form pop-up & VoiceOver AX fixes (#55)
+- 2026-12-24: Native UIKit zoom transitions (push/sheet/full-screen cover) + exact UITouch row-swipe pan (#50)
+- 2026-12-24: Hosted UIContextMenuInteraction with lifted Metal preview & hosted picker UIButton (#46)
+- 2026-12-24: Multi-surface UIKit-driven pages & sheets (#44)
+- 2026-12-24: Host real UIKit controls, UISearchController, and scroll fixes (#43)
+- 2026-12-24: Hosted native UINavigationBar, UITabBarController & UITabAccessory (#40)
+- 2026-12-24: Hosted real UIScrollView regions with UIKit physics, bounce, edge effects & refresh (#38)
+- 2026-12-24: Live OS Reduce Motion synced by default across ctx, springs, nav, sheets & chrome (#36)
+- 2026-12-24: Host native iOS UITextField/UITextView in BloodKit with zero-lag sync, occlusion & VoiceOver (#31)
+- 2026-12-24: Rich virtualized TableView with f64 scroll, alignment, resize/reorder/hide, multi-select & AX_ROLE_ROW (#14)
+- 2026-12-24: Full Dynamic Type scaling, adaptive stacked ios_list_row & ios_list_row_height across AX5 (#12)
+- 2026-12-23: Native submenus, SF Symbol menu items, window tabs, file drag-out, Dock progress, Handoff & NSGlassEffectView tinting (#3)
+- 2026-12-23: Add iOS CJK IME & hardware shortcuts, iPadOS multi-scene/rotation/pointer/context-menu, and zero-copy AVPlayer YCbCr video cards (#2)
+
+### Changed
+
+- 2026-12-26: Measure Mac input, drawable waits and presentation separately (#184)
+- 2026-12-26: Make iOS background audio an explicit build option (#181)
+- 2026-12-25: Document iOS simulator selection and declarative BloodKit helpers (#176)
+- 2026-12-25: Teach the bundled CLI and adaptive navigation in the app guides (#166)
+- 2026-12-25: Split the AppKit host into focused private includes (#164)
+- 2026-12-25: Split the UIKit host into ordered private includes (#162)
+- 2026-12-25: Default iOS and iPadOS apps to a single scene (#152)
+- 2026-12-25: Make iPhone and Duo pages look and move like UIKit's (#145)
+
+### Fixed
+
+- 2026-12-26: Exercise host teardown when closing a Mac window with a sheet (#194)
+- 2026-12-26: Check the clipped row fraction after a Catalyst resize (#193)
+- 2026-12-26: Keep Mac keyboard selection visible during an animated scroll (#192)
+- 2026-12-26: Match the Mac bundle minimum to macOS 15 (#191)
+- 2026-12-26: Keep flag-like names intact in bk and update the low-level API guide (#186)
+- 2026-12-26: Release undo payloads when native history drops them (#185)
+- 2026-12-26: Retire cancelled photo picks and discard rejected panel requests (#182)
+- 2026-12-26: Keep the visible tile through fractional width changes (#183)
+- 2026-12-26: Fix VoiceOver selection in untiled lists and iPadOS scrolling (#180)
+- 2026-12-26: Keep UIKit Back events with their destinations as tabs change (#175)
+- 2026-12-26: Keep list and grid positions when a detail changes columns (#174)
+- 2026-12-26: Keep iOS lock-screen commands moving across event batches (#178)
+- 2026-12-26: Wait for Catalyst to restore its window before testing portrait (#179)
+- 2026-12-26: Guard lazy media loading and route audio callbacks to their owners (#177)
+- 2026-12-25: Protect unreadable starter data from autosave (#170)
+- 2026-12-25: Keep committed Back actions with the tab that owned each page (#167)
+- 2026-12-25: Keep page-stack taps clear of tabs and verify swipe cancellation (#171)
+- 2026-12-25: Protect download destinations from HTTP errors and cancellation (#169)
+- 2026-12-25: Preserve starter app names through generation and signing (#165)
+- 2026-12-25: Keep queued taps on the visible split detail (#163)
+- 2026-12-25: Open the album that was tapped, and close deleted rows like UIKit (#148)
+- 2026-12-25: Keep starter selection and saved items consistent across windows and folds (#161)
+- 2026-12-25: Recognize worker hooks only in Blood declarations (#160)
+- 2026-12-25: Measure worker idle cost after Catalyst window restoration (#159)
+- 2026-12-25: Honor glass button and primary toolbar tints on Mac (#157)
+- 2026-12-25: Report file exports only after a successful write (#158)
+- 2026-12-25: Move Mac controls and drawn text as one while a page scrolls (#141)
+- 2026-12-25: Build Metal shaders in the selected BloodKit package (#156)
+- 2026-12-25: Report rejected URLs through net_done so loading can finish (#155)
+- 2026-12-25: Read the active Metal canvas in the Catalyst page-end test (#153)
+- 2026-12-25: Verify iOS benchmark search results and transition completion (#150)
+- 2026-12-25: Match iOS app callbacks to the UIKit host ABI (#149)
+- 2026-12-25: Fix bench-ios-scenarios measurement bugs and add Benchmarks harness (#147)
+- 2026-12-25: Track nested iOS host dependencies and list all booted simulators (#146)
+- 2026-12-25: Stop at the real top of a page, and go there on a second tap of its tab (#140)
+- 2026-12-25: Keep a page's scroll place when an iPhone Duo folds or unfolds (#138)
+- 2026-12-25: Open an iPhone sheet with the right layout from its first frame (#134)
+- 2026-12-25: Fix touch, paging, sleep and background music on iPhone (#131)
+- 2026-12-25: Leave other apps' music alone until something plays (#128)
+- 2026-12-25: Go back one page, not two (#127)
+- 2026-12-25: Open iPhone menus without the keyboard (#126)
+- 2026-12-25: Let iPhone forms follow the text size, the app's tint and VoiceOver (#122)
+- 2026-12-25: Give iPhone switches the app's own colour (#117)
+- 2026-12-25: Let an id name a control only in its own place (#116)
+- 2026-12-25: Host iOS form sheet header on native UINavigationBar (zero Metal blur) (#115)
+- 2026-12-25: Draw the right rows after a jump, and make scroll_to_top work (#111)
+- 2026-12-25: Unclipped landscape hold-menu preview, rotation mid-scroll aspect & VoiceOver row subtitles (#106)
+- 2026-12-25: Keep a sidebar section open when its heading is clicked (#105)
+- 2026-12-25: Draw one frame for one change (#101)
+- 2026-12-25: Lay out wrapped text once and give paragraphs their real height (#98)
+- 2026-12-24: Let phone pages scroll at 120 Hz (#93)
+- 2026-12-24: Per-field edit revisions prevent fast-typing text loss across iOS and macOS (#88)
+- 2026-12-24: Retain swipe AX elements, make sheets modal without phantom toolbar, split d.count vs d.badge (#87)
+- 2026-12-24: Fix blind-test visual/system-color parity, idle perf, and swipe button accessibility (#86)
+- 2026-12-24: Open Duo split preservation + Sprout iOS fixes (#83)
+- 2026-12-24: Eliminate black flash and 3x oversized cold launch on iOS and macOS (#76)
+- 2026-12-24: Tag CAMetalLayer, PNG export, ImageIO decode & video sRGB to fix oversaturation (#16)
+
+### Performance
+
+- 2026-12-25: Give back a Mac window's memory in apps with their own loop (#144)
+- 2026-12-25: Pace Mac syncTx frames to 0.25 refresh for 120 Hz input (#133)
+- 2026-12-25: Make long lists with many sections as cheap as one section, and let the scroll log see tiles (#130)
+- 2026-12-25: Pace Mac input bursts to each window's display refresh (#129)
+- 2026-12-25: Give back the spare window buffers of a Mac window at rest (#125)
+- 2026-12-25: Host iOS CAMetalLayer as a child sublayer so resting layers hide from backboardd (#120)
+- 2026-12-25: Free off-screen tiles once a Mac list stops moving (#118)
+- 2026-12-25: Stop spinning CADisplayLink during multi-surface iOS nav and sheet transitions (#114)
+- 2026-12-25: Lazy-load SafariServices, PhotosUI, and MediaPlayer on first use (#113)
+- 2026-12-25: Free a Mac window's memory when it closes (#109)
+- 2026-12-25: Make iPhone lists scroll cheaper and end where UIKit's do (#108)
+- 2026-12-25: Reduce idle memory footprint and cold/warm launch latency (#96)
+- 2026-12-24: CADisplayLink scroll pacing, system-color cache, and zero-CATransaction scroll sync (#89)
+- 2026-12-24: Enable CAMetalLayer.framebufferOnly on iOS and macOS (#82)
+- 2026-12-24: Defer hidden iOS swipe UICollectionView layout until touch and deduplicate action models (#69)
+- 2026-12-24: Add O(log N) lazy VariableListLayout with Fenwick tree and scroll anchoring (#23)
+- 2026-12-23: Perf Pass 3: compute blur pyramid, Pass 0+1 static-scene cache, dynamic 2<->3 iOS drawables, zero-alloc wrapped text & cached C truncation (#1)
+
+### Removed
+
+- 2026-12-25: Remove the early showcase and ios_showcase apps, and the scripts that only served them (#137)

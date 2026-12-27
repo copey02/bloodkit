@@ -1,0 +1,1131 @@
+namespace bloodkit
+
+// ----------------------------------------------------------------------------
+// 3. Event Ingestion -> `UiFrameInputs` + Effect Execution
+// ----------------------------------------------------------------------------
+
+pub fn keycode_to_str(kc: u32) -> str {
+    if kc == 0u32 { "a" }
+    else if kc == 1u32 { "s" }
+    else if kc == 2u32 { "d" }
+    else if kc == 3u32 { "f" }
+    else if kc == 4u32 { "h" }
+    else if kc == 5u32 { "g" }
+    else if kc == 6u32 { "z" }
+    else if kc == 7u32 { "x" }
+    else if kc == 8u32 { "c" }
+    else if kc == 9u32 { "v" }
+    else if kc == 11u32 { "b" }
+    else if kc == 12u32 { "q" }
+    else if kc == 13u32 { "w" }
+    else if kc == 14u32 { "e" }
+    else if kc == 15u32 { "r" }
+    else if kc == 16u32 { "y" }
+    else if kc == 17u32 { "t" }
+    else if kc == 31u32 { "o" }
+    else if kc == 32u32 { "u" }
+    else if kc == 34u32 { "i" }
+    else if kc == 35u32 { "p" }
+    else if kc == 36u32 { "return" }
+    else if kc == 37u32 { "l" }
+    else if kc == 38u32 { "j" }
+    else if kc == 40u32 { "k" }
+    else if kc == 45u32 { "n" }
+    else if kc == 46u32 { "m" }
+    else if kc == 49u32 { "space" }
+    else if kc == 51u32 { "backspace" }
+    else if kc == 53u32 { "escape" }
+    else if kc == 43u32 { "," }
+    else { "" }
+}
+
+pub const UI_MENU_SETTINGS: u32   = 0x41000001u32
+pub const UI_MENU_NEW_WINDOW: u32 = 0x41000002u32
+pub const UI_MENU_CLOSE_WIN: u32  = 0x41000003u32
+pub const UI_MENU_QUIT: u32       = 0x41000004u32
+pub const UI_MENU_SELECT_ALL: u32 = 0x41000005u32
+
+/// `true` when an alert's answer belongs to `fx.prompt`. Cancel is an answer too, but tells the app nothing.
+priv fn ui_take_prompt_answer(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, win_handle: u64, ev: Event, confirmed: bool) -> bool needs { BkHost } {
+    for i in 0..rt.pending_prompts.len() {
+        if rt.pending_prompts[i].req_id != ev.b { continue }
+        if confirmed {
+            inp.prompt_results.push(UiKeyedStr { key: rt.pending_prompts[i].key.clone(), value: host_event_text(win_handle, ev.text_off, ev.text_len) })
+        }
+        try { let _ = rt.pending_prompts.remove(i)? } catch { std.NotFound { .. } => () }
+        return true
+    }
+    false
+}
+
+priv fn ui_has_loads(rt: UiWindowRuntime) -> bool {
+    rt.next_loaded_data.len() > 0u64 || rt.next_loaded_defaults.len() > 0u64 || rt.next_net_results.len() > 0u64
+        || ui_storage_has_loads(rt.storage)
+}
+
+/// Replace even a cloned frame's replies, so an earlier completion can't fire again on a later pass.
+priv fn ui_take_loads(mut rt: UiWindowRuntime, mut inp: UiFrameInputs) {
+    inp.fresh_loads = ui_has_loads(rt)
+    inp.loaded_data = std.mem.take(mut rt.next_loaded_data)
+    inp.loaded_defaults = std.mem.take(mut rt.next_loaded_defaults)
+    inp.net_results = std.mem.take(mut rt.next_net_results)
+    ui_storage_take_loads(mut rt.storage, mut inp.storage)
+}
+
+/// Copy the window and its layout without replaying input, replies or loaded state.
+priv fn ui_frame_environment(inp: UiFrameInputs) -> UiFrameInputs {
+    let next = UiFrameInputs.empty()
+    next.pane = inp.pane.clone()
+    next.platform = inp.platform
+    next.is_compact = inp.is_compact
+    next.is_split_showing_both = inp.is_split_showing_both
+    next.is_light_mode = inp.is_light_mode
+    next.dynamic_type_scale = inp.dynamic_type_scale
+    next.viewport_w = inp.viewport_w
+    next.viewport_h = inp.viewport_h
+    next.canvas_width = inp.canvas_width
+    next.canvas_widths = inp.canvas_widths.clone()
+    next.keyboard_h = inp.keyboard_h
+    next.margin_leading = inp.margin_leading
+    next.margin_trailing = inp.margin_trailing
+    next.clock = inp.clock.clone()
+    next.shown_pane = inp.shown_pane.clone()
+    next.shown_dest_id = inp.shown_dest_id.clone()
+    next.shown_depth = inp.shown_depth
+    next.launch_args = inp.launch_args.clone()
+    next.notify_auth_denied = inp.notify_auth_denied
+    next.search_rev = inp.search_rev
+    next.scroll_metrics = inp.scroll_metrics.clone()
+    next
+}
+
+// Leave room for settle and tile passes in each frame loop.
+priv const UI_EXTRA_INPUT_PASSES: u32 = 64u32
+
+/// Builds a clean pass input carrying the next queued `UiPress` so multiple presses that arrived
+/// within one refresh are each processed through `draw` + `on` in order before presenting one frame.
+pub fn ui_next_press_inputs(inp: UiFrameInputs, mut rt: UiWindowRuntime, p: UiPress) -> UiFrameInputs {
+    let next = ui_frame_environment(inp)
+    ui_take_loads(mut rt, mut next)
+    if p.page_tab.len() == 0u64 || p.page_tab == next.shown_dest_id { ui_give_press(mut rt, mut next, p) }
+    if next.platform == PLATFORM_MACOS {
+        ui_keys_inputs(rt, mut next)
+        ui_grid_clicked(mut rt, mut next)
+    }
+    next
+}
+
+pub fn ui_pop_waiting_press(mut rt: UiWindowRuntime) -> Option<UiPress> {
+    if rt.waiting_presses.len() == 0u64 { return .None }
+    try { .Some(rt.waiting_presses.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+}
+
+// A Return or a press ends the current run of edits. Keep the snapshots in the
+// same FIFO as clicks so draw and on finish before the next binding changes.
+priv fn ui_edit_batch(mut presses: Vec<UiPress>, submitting: bool = false) -> u64 {
+    let n = presses.len()
+    // Return builds its message during draw, possibly before a later field
+    // or switch is declared. Let the preceding edits bind first.
+    if n > 0u64 && !submitting {
+        if presses[n - 1u64].text_evs is .Some(edits) {
+            if !edits[edits.len() - 1u64].submitted { return n - 1u64 }
+        } else if presses[n - 1u64].ctrl_evs is .Some(_) { return n - 1u64 }
+    }
+    presses.push(UiPress.none())
+    n
+}
+
+priv fn ui_queue_text(mut presses: Vec<UiPress>, move ev: UiTextInputEv) {
+    let i = ui_edit_batch(mut presses, ev.submitted)
+    let edits: Vec<UiTextInputEv> = if presses[i].text_evs.take() is .Some(batch) { move batch } else { Vec.new() }
+    let n = edits.len()
+    if n > 0u64 && edits[n - 1u64].id_hash == ev.id_hash && edits[n - 1u64].surface_id == ev.surface_id {
+        edits[n - 1u64] = move ev
+    } else { edits.push(move ev) }
+    presses[i].text_evs = .Some(move edits)
+}
+
+priv fn ui_bound_control(kind: u32) -> bool {
+    kind == NCTL_KIND_SWITCH || kind == NCTL_KIND_SLIDER || kind == NCTL_KIND_SEGMENTED ||
+        kind == NCTL_KIND_STEPPER || kind == NCTL_KIND_MENU_BUTTON ||
+        kind == NCTL_KIND_DATE_PICKER || kind == NCTL_KIND_COLOR_WELL
+}
+
+priv fn ui_queue_control(mut presses: Vec<UiPress>, move ev: UiCtrlInputEv) {
+    // A push button also sends a click. It has no binding to update first.
+    if !ui_bound_control(ev.kind) { return }
+    let i = ui_edit_batch(mut presses)
+    let edits: Vec<UiCtrlInputEv> = if presses[i].ctrl_evs.take() is .Some(batch) { move batch } else { Vec.new() }
+    // A slider can post many values in one refresh. Only its last value
+    // before the next action can be observed by draw.
+    for j in 0..edits.len() {
+        if edits[j].id_hash == ev.id_hash && edits[j].kind == ev.kind && edits[j].surface_id == ev.surface_id {
+            edits[j] = move ev
+            presses[i].ctrl_evs = .Some(move edits)
+            return
+        }
+    }
+    edits.push(move ev)
+    presses[i].ctrl_evs = .Some(move edits)
+}
+
+priv fn ui_start_presses(mut rt: UiWindowRuntime) -> Vec<UiPress> {
+    let presses: Vec<UiPress> = Vec.new()
+    let pending = std.mem.take(mut rt.next_text_evs)
+    for te in move pending { ui_queue_text(mut presses, move te) }
+    let controls = std.mem.take(mut rt.next_ctrl_evs)
+    for ce in move controls { ui_queue_control(mut presses, move ce) }
+    presses
+}
+
+// A render can happen between two input passes. Leave the native field alone
+// until draw has seen its queued edits, including a poll from an earlier render.
+priv fn ui_text_waiting(rt: UiWindowRuntime, fid: u32, owner: u32) -> bool {
+    for ev in rt.next_text_evs {
+        if ev.id_hash == fid && (ev.surface_id == 0u32 || ev.surface_id == owner) { return true }
+    }
+    for p in rt.waiting_presses {
+        if p.text_evs is .Some(edits) {
+            for ev in edits {
+                if ev.id_hash == fid && (ev.surface_id == 0u32 || ev.surface_id == owner) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn ui_control_waiting(rt: UiWindowRuntime, owner: u32, id: u32, kind: u32) -> bool {
+    for ev in rt.next_ctrl_evs {
+        if ev.surface_id == owner && ev.id_hash == id && ev.kind == kind { return true }
+    }
+    for p in rt.waiting_presses {
+        if p.ctrl_evs is .Some(edits) {
+            for ev in edits {
+                if ev.surface_id == owner && ev.id_hash == id && ev.kind == kind { return true }
+            }
+        }
+    }
+    false
+}
+
+// AppKit stamps window-level events with the handle when polling the ring.
+priv fn ui_form_surface(rt: UiWindowRuntime, ctx: RenderContext) -> u32 {
+    if rt.platform == PLATFORM_MACOS && ctx.surface_id == 0u32 { ctx.handle.to_u32() } else { ctx.surface_id }
+}
+
+// Only form bindings consume the queued event in place of the low-level
+// control poll. Buttons, which use their own hit regions, keep the old path.
+priv fn ui_note_form_controls(rt: UiWindowRuntime, mut ctx: RenderContext, start: u64) {
+    let owner = ui_form_surface(rt, ctx)
+    for i in start..ctx.native_controls_pending.len() {
+        let kind = ctx.native_controls_pending[i].kind
+        if !ui_bound_control(kind) { continue }
+        let flags = ctx.native_controls_pending[i].flags | NCTL_EVENT_DRIVEN
+        if ui_control_waiting(rt, owner, ctx.native_controls_pending[i].control_id, kind) {
+            flags = flags | NCTL_DEFER_VALUE
+        }
+        ctx.native_controls_pending[i].flags = flags
+    }
+}
+
+priv fn ui_native_text(mut presses: Vec<UiPress>, handle: u64, ev: Event) needs { BkHost } {
+    let rev = ev.c & NTF_POLL_REV_MASK
+    ui_queue_text(mut presses, UiTextInputEv {
+        id_hash: ev.a, surface_id: ev.d, text: host_event_text(handle, ev.text_off, ev.text_len),
+        submitted: ev.kind == EV_NATIVE_TEXT_SUBMITTED, edit_rev: rev,
+    })
+}
+
+/// The inputs for drawing again within the same frame, so nothing appears a frame late: every event counts as seen,
+/// and replies available immediately from effects are handed over before the frame is shown.
+priv fn ui_inputs_again(inp: UiFrameInputs, mut rt: UiWindowRuntime) -> UiFrameInputs {
+    let next = inp.clone()
+    next.consumed = true
+    if rt.last_canvas_w > 40.0 { next.canvas_width = rt.last_canvas_w }
+    next.canvas_widths = rt.canvas_widths.clone()
+    ui_take_loads(mut rt, mut next)
+    ui_dev_feed(mut rt, mut next)
+    next
+}
+
+/// The bar's progress was dragged. Of several moves in one frame only the last counts, but each letting go does.
+pub fn ui_note_seek(mut inp: UiFrameInputs, at: f32, done: bool) {
+    let n = inp.accessory_seeks.len()
+    if n > 0u64 && !inp.accessory_seeks[n - 1u64].1 { inp.accessory_seeks[n - 1u64] = (at, done) } else { inp.accessory_seeks.push((at, done)) }
+}
+
+priv fn ui_control_change(ev: Event) -> UiCtrlInputEv {
+    let value = if ev.b == NCTL_KIND_DATE_PICKER || ev.b == NCTL_KIND_STEPPER {
+        ev.x.to_f64() + ev.dx.to_f64() + ev.dy.to_f64()
+    } else { ev.x.to_f64() }
+    UiCtrlInputEv {
+        id_hash: ev.a,
+        surface_id: ev.d,
+        kind: ev.b,
+        int_val: ev.c.to_i64(),
+        f32_val: ev.x,
+        f64_val: value,
+        color_val: if ev.b == NCTL_KIND_COLOR_WELL { color_unpack_argb32(ev.c) } else { Color.clear() },
+    }
+}
+
+/// Converts a batch of raw Apple `Event`s into a pure `UiFrameInputs`, handling macOS
+/// AppController routing, Mac right-click row context menus, iOS hosted bars/split/swipe/sheet
+/// events, async network/photo/export replies, and `EV_ALERT_RESULT` / `EV_UNDO` callbacks.
+pub fn ui_ingest_events<Msg: std.Clone>(
+    mut rt: UiWindowRuntime,
+    mut q: UiMsgQueue<Msg>,
+    mut app: AppController,
+    evs: [Event],
+    is_ios: bool
+) -> UiFrameInputs needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    inp.pane = "window"
+    inp.platform = rt.platform
+    inp.is_light_mode = app.win.prefs.is_dark == 0u32
+    inp.dynamic_type_scale = if app.ctx.dynamic_type_scale > 0.5 { app.ctx.dynamic_type_scale } else { 1.0 }
+    inp.viewport_w = app.win.width_pt
+    inp.viewport_h = app.win.height_pt
+    inp.clock = rt.clock.clone()
+    inp.clock.now_s = host_wall_clock_seconds()
+    inp.notify_auth_denied = rt.notify_auth_denied
+    inp.launch_args = rt.launch_args.clone()
+    inp.canvas_width = if rt.last_canvas_w > 40.0 {
+        rt.last_canvas_w
+    } else if is_ios {
+        if app.win.width_pt > 80.0 { app.win.width_pt - 72.0 } else { 300.0 }
+    } else {
+        260.0
+    }
+    inp.canvas_widths = rt.canvas_widths.clone()
+    if !rt.win_state_sent {
+        rt.win_state_sent = true
+        inp.win_state_loaded = host_defaults_get(rt.win_state_key)
+    }
+    if is_ios {
+        let sc = host_horizontal_size_class(app.win.handle)
+        inp.is_compact = ios_is_compact_for_size_class(app.win.width_pt, app.win.height_pt, sc)
+        inp.is_split_showing_both = !inp.is_compact && rt.active_surface_split_both
+    } else {
+        inp.is_compact = false
+        inp.is_split_showing_both = false
+    }
+    inp.scroll_metrics = rt_build_scroll_metrics(rt, app.win.handle, app.win.height_pt)
+    inp.shown_dest_id = rt.shown_dest_id.clone()
+    inp.shown_depth = rt.shown_pushed.len()
+
+    // Drain any deferred control/text/search/sidebar changes discovered during the previous render
+    let presses = ui_start_presses(mut rt)
+    inp.shown_pane = rt.shown_pane.clone()
+    inp.search_rev = rt.search_rev
+    if rt.next_search_changed {
+        inp.search_changed = true
+        inp.search_text = rt.next_search_text.clone()
+        rt.next_search_changed = false
+    }
+    ui_take_loads(mut rt, mut inp)
+    if !rt.startup_sent {
+        rt.startup_sent = true
+        inp.is_startup = true
+    }
+    if rt.next_sidebar_selected.len() > 0u64 {
+        inp.sidebar_selected_id = rt.next_sidebar_selected.clone()
+        rt.next_sidebar_selected = ""
+    }
+    if rt.next_back_depth is .Some(depth) {
+        inp.nav_popped = true
+        inp.nav_new_depth = depth
+        inp.nav_shown_depth = depth + 1u64
+        rt.next_back_depth = .None
+    }
+    if rt.next_toolbar_action != 0u32 {
+        let p = UiPress.none()
+        p.toolbar_action_id = rt.next_toolbar_action
+        presses.push(move p)
+        rt.next_toolbar_action = 0u32
+    }
+    if rt.next_menu_action != 0u32 {
+        let p = UiPress.none()
+        p.menu_action_id = rt.next_menu_action
+        presses.push(move p)
+        rt.next_menu_action = 0u32
+    }
+    if rt.next_clicked.len() > 0u64 {
+        let p = UiPress.none()
+        p.clicked_id = rt.next_clicked.clone()
+        presses.push(move p)
+        rt.next_clicked = ""
+    }
+    if rt.next_sheet_dismiss_attempt {
+        inp.sheet_dismiss_attempt = true
+        rt.next_sheet_dismiss_attempt = false
+    }
+    if rt.next_cover_dismissed {
+        inp.cover_dismissed = true
+        rt.next_cover_dismissed = false
+    }
+
+    for i in 0..evs.len() {
+        let ev = evs[i]
+        let _ = ui_ingest_media_event(mut rt.media, mut inp.media, ev)
+
+        // Async network completion
+        if ev.kind == EV_NET_DONE {
+            let rid = ev.a
+            for ni in 0..rt.pending_net.len() {
+                if rt.pending_net[ni].req_id == rid {
+                    let key = rt.pending_net[ni].key.clone()
+                    try { let _ = rt.pending_net.remove(ni)? } catch { std.NotFound { .. } => () }
+                    let st = net_status(rid)
+                    let body = if st.state == NET_DONE { net_response_text(rid) } else { "" }
+                    let err = if st.state == NET_FAILED { net_response_error(rid) } else { "" }
+                    net_release(rid)
+                    inp.net_results.push(NetResult {
+                        key,
+                        ok: st.state == NET_DONE && st.status_code >= 200u32 && st.status_code < 400u32,
+                        status: st.status_code,
+                        body,
+                        error: err,
+                        from_cache: st.from_cache,
+                    })
+                    break
+                }
+            }
+            continue
+        }
+
+        // Significant calendar day / clock / timezone change
+        if ev.kind == EV_SIGNIFICANT_TIME_CHANGE {
+            ui_clock_drop(mut rt.clock)
+            rt.clock = UiClock.running()
+            inp.clock = rt.clock.clone()
+            inp.time_changed = true
+            continue
+        }
+
+        // Scheduled notification permission result
+        if ev.kind == EV_NOTIFY_AUTH {
+            let granted = ev.a != 0u32
+            inp.notify_auth_changed = true
+            inp.notify_auth_granted = granted
+            rt.notify_auth_denied = !granted
+            inp.notify_auth_denied = rt.notify_auth_denied
+            continue
+        }
+
+        // Alert / confirmation / text prompt / sheet-discard result
+        if ev.kind == EV_ALERT_RESULT {
+            let confirmed = ev.a == 1u32
+            let req_id = ev.b
+            if req_id != 0u32 && req_id == rt.pending_discard_req {
+                rt.pending_discard_req = 0u32
+                if confirmed && rt.sheet_surface != 0u32 && rt.last_plan.sheet.open {
+                    let p = UiPress.none()
+                    p.sheet_surface = rt.sheet_surface
+                    p.sheet_dismiss_owner = ui_ios_sheet_key(rt.last_plan.sheet.id)
+                    p.sheet_dismissed = true
+                    presses.push(move p)
+                }
+            } else {
+                if !ui_take_prompt_answer(mut rt, mut inp, app.win.handle, ev, confirmed) {
+                    ui_msg_queue_handle_alert(mut q, req_id, confirmed)
+                }
+            }
+            continue
+        }
+
+        // Native Undo / Redo from NSUndoManager
+        if ev.kind == EV_UNDO {
+            ui_msg_queue_handle_undo(mut q, ev.a, ev.b != 0u32)
+            continue
+        }
+
+        // File and photo panels answer through the queue. Raw drops belong to low-level apps.
+        if ev.kind == EV_PANEL_RESULT || ev.kind == EV_FILE_DROP { continue }
+
+        // One-shot cancellable timer fired (`fx.after`)
+        if ev.kind == EV_TIMER_FIRED {
+            ui_msg_queue_handle_timer(mut q, ev.a)
+            continue
+        }
+
+        // Thread-safe background wake message (`post_wake` / `post_wake_tag`)
+        if ev.kind == EV_USER_MSG {
+            let payload = host_event_text(app.win.handle, ev.text_off, ev.text_len)
+            inp.wake_msgs.push(UiWakeMsg { tag: ev.a, arg: ev.b, payload })
+            continue
+        }
+
+        // Async photo texture loaded
+        if ev.kind == EV_TEXTURE_LOADED {
+            ui_picture_loaded(mut rt, app.win.handle, ev)
+            continue
+        }
+
+        // Native drag-to-reorder or VoiceOver "Move Up" / "Move Down" result (macOS NSDraggingSession & iOS UICollectionView)
+        if ev.kind == EV_ROW_REORDERED {
+            let dragged = (ev.mods & 1u32) == 0u32
+            let cancelled = ev.b == 4294967295u32 && ev.c == 4294967295u32
+            if !cancelled {
+                ui_take_row_move(mut inp, ev, true)
+                if dragged {
+                    inp.reorder_section_id = rt.reorder_drag_section.clone()
+                    inp.reorder_lifted_row_id = rt.reorder_drag_row.clone()
+                    inp.reorder_lifted_ids = rt.reorder_drag_ids.clone()
+                }
+                rt.state_gen = rt.state_gen + 1u64
+            }
+            if dragged { ui_forget_mac_drag(mut rt) }
+            continue
+        }
+
+        // macOS native row drag initiation: drag the row itself (no grabber!) past 4 pt -> real NSDraggingSession.
+        // Not from under a sheet or a cover
+        if !is_ios && !ui_page_is_covered(rt) {
+            if ev.kind == EV_MOUSE_DOWN {
+                rt.reorder_mac_down_active = false
+                let p = Point.new(ev.x, ev.y)
+                for hi in 0..rt.reorder_handles.len() {
+                    let area = rt.reorder_areas[rt.reorder_handles[hi].area].clone()
+                    if area.count > 1u64 && rect_contains(rt.reorder_handles[hi].row_rect, p) && rect_contains(area.view, p) {
+                        // A press on the row's button is the button's, as in an NSTableView
+                        rt.reorder_mac_down_active = !(ctx_hit_test(app.ctx, p) is .Some(hr) && hr.role == AX_ROLE_BUTTON)
+                        rt.reorder_mac_down_pt = p
+                        rt.reorder_mac_down_handle_idx = hi
+                        break
+                    }
+                }
+            } else if ev.kind == EV_MOUSE_DRAGGED && rt.reorder_mac_down_active {
+                let dx = ev.x - rt.reorder_mac_down_pt.x
+                let dy = ev.y - rt.reorder_mac_down_pt.y
+                if dx * dx + dy * dy >= 16.0 && rt.reorder_mac_down_handle_idx < rt.reorder_handles.len() {
+                    // This frame's draw tells which rows go along and gives their picture; the drag begins at its end
+                    let h = rt.reorder_handles[rt.reorder_mac_down_handle_idx].clone()
+                    let area = rt.reorder_areas[h.area].clone()
+                    ui_forget_mac_drag(mut rt)
+                    rt.reorder_drag_col = area.col_id.clone()
+                    rt.reorder_drag_scroll = area.scroll_id
+                    rt.reorder_drag_section = area.section_id.clone()
+                    rt.reorder_drag_row = h.row_id_str.clone()
+                    rt.reorder_drag_from = h.row_idx
+                    inp.reorder_lift_list = area.col_id
+                    inp.reorder_lift_section = area.section_id
+                    inp.reorder_lift_row = h.row_id_str
+                    continue
+                }
+            } else if ev.kind == EV_MOUSE_UP {
+                rt.reorder_mac_down_active = false
+            }
+        }
+
+        // Native text changed / submitted (both macOS & iOS)
+        if ev.kind == EV_NATIVE_TEXT_CHANGED || ev.kind == EV_NATIVE_TEXT_SUBMITTED {
+            ui_native_text(mut presses, app.win.handle, ev)
+            continue
+        }
+
+        // Native control changed (switch, slider, segmented, popup, stepper, date, color)
+        if ev.kind == EV_NATIVE_CONTROL_CHANGED {
+            ui_queue_control(mut presses, ui_control_change(ev))
+            continue
+        }
+
+        if ev.kind == EV_SHEET_ACTION {
+            let sheet = rt.last_plan.sheet
+            if ev.d == 0u32 || ev.d != rt.sheet_surface || !sheet.open || ev.a != fnv1a_u32(sheet.id) { continue }
+            let p = UiPress.none()
+            p.sheet_surface = ev.d
+            if ev.b == SURFACE_CONFIRMED && sheet.has_confirm && sheet.confirm_enabled {
+                p.clicked_id = sheet.confirm_id.clone()
+            } else if ev.b == SURFACE_CANCELLED && sheet.cancel_id.len() > 0u64 {
+                p.clicked_id = sheet.cancel_id.clone()
+            } else if ev.b == SURFACE_DISMISS_ATTEMPT {
+                p.sheet_dismiss_owner = ui_ios_sheet_key(sheet.id)
+            } else { continue }
+            presses.push(move p)
+            continue
+        }
+
+        // iOS hosted bars & split events
+        if ev.kind == EV_HOSTED_TAB_SELECTED {
+            let ti = ev.a.to_u64()
+            if ti < rt.dest_tab_ids.len() {
+                inp.tab_selected_id = rt.dest_tab_ids[ti].clone()
+                if (ev.b & HTAB_EV_RESELECTED) != 0u32 { rt.tab_tapped_again = inp.tab_selected_id.clone() }
+            }
+            continue
+        }
+        if ev.kind == EV_HOSTED_NAV_ACTION {
+            if ev.b == HNAV_ACTION_BACK_POP {
+                inp.nav_popped = true
+                inp.nav_new_depth = ev.a.to_u64() // the pages left above the first one
+                inp.nav_shown_depth = rt.nav_shown_depth
+            } else if ev.b == 1u32 {
+                let p = UiPress.none()
+                p.menu_action_id = ev.a
+                presses.push(move p)
+            } else {
+                let p = UiPress.none()
+                p.toolbar_action_id = ev.a
+                presses.push(move p)
+            }
+            continue
+        }
+        if ev.kind == EV_HOSTED_SEARCH_CHANGED || ev.kind == EV_HOSTED_SEARCH_SUBMITTED {
+            let srev = ev.c & NTF_POLL_REV_MASK
+            if srev != 0u32 { rt.search_rev = srev }
+            inp.search_changed = true
+            inp.search_text = host_event_text(app.win.handle, ev.text_off, ev.text_len)
+            inp.search_rev = rt.search_rev
+            continue
+        }
+        if ev.kind == EV_SWIPE_ACTION {
+            let p = UiPress.none()
+            p.swipe_row_hash = ev.a
+            p.swipe_action_hash = ev.b
+            presses.push(move p)
+            continue
+        }
+        if ev.kind == EV_SHEET_DISMISS_ATTEMPT {
+            inp.sheet_dismiss_attempt = true
+            continue
+        }
+        if ev.kind == EV_HOSTED_ACCESSORY_TAP {
+            if ev.a == 3u32 { ui_note_seek(mut inp, ev.x, ev.b == 1u32) } else { ui_accessory_press(mut presses, mut q, ev.a, ev.c) }
+            continue
+        }
+        if ev.kind == EV_COVER_DISMISSED {
+            inp.cover_dismissed = true
+            continue
+        }
+        if ui_take_photo_retry(mut rt, app.win.handle, ev) { continue }
+
+        // Platform-specific pointer / keyboard / menu routing
+        if is_ios {
+            if ev.kind == EV_MOUSE_UP || ev.kind == EV_TOUCH_ENDED {
+                if ctx_hit_test_event(app.ctx, ev) is .Some(hr) {
+                    let p = UiPress.none()
+                    p.clicked_id = hr.id.clone()
+                    p.mods = ev.mods
+                    p.double = ev.a >= 2u32
+                    presses.push(move p)
+                }
+            } else if ev.kind == EV_MENU_ACTION {
+                let p = UiPress.none()
+                p.menu_action_id = ev.a
+                presses.push(move p)
+            } else if ev.kind == EV_KEY_DOWN {
+                let ks = keycode_to_str(ev.a)
+                if ks.len() > 0u64 {
+                    let p = UiPress.none()
+                    p.key = ks
+                    p.mods = ev.mods
+                    presses.push(move p)
+                }
+            }
+        } else {
+            // macOS: split divider handling + AppController routing
+            if ev.d == 0u32 || ev.d != rt.sheet_surface {
+                let _ = chrome_handle_event(mut rt.chrome, app.ctx, app.win.width_pt, ev)
+                if ui_keys_event(mut rt, mut app, mut inp, ev) {
+                    if inp.shortcut_key.len() > 0u64 {
+                        let p = UiPress.none()
+                        p.key = inp.shortcut_key.clone()
+                        p.mods = inp.shortcut_mods
+                        presses.push(move p)
+                        inp.shortcut_key = ""
+                        inp.shortcut_mods = 0u32
+                    }
+                    continue
+                }
+            }
+            let focus_before = if ev.kind == EV_MOUSE_DOWN || ev.kind == EV_AX_PRESS { app.ctx.focused_id.clone() } else { "" }
+            let act = app_route_event(mut app, ev)
+            if ev.kind == EV_MOUSE_DOWN || ev.kind == EV_AX_PRESS { ui_keys_pressed(mut rt, mut app, ev, act, focus_before) }
+            if act.kind == ACTION_MENU {
+                if act.menu_id == UI_MENU_SETTINGS {
+                    rt.want_open_settings = true
+                } else if act.menu_id == UI_MENU_NEW_WINDOW {
+                    rt.want_new_window = true
+                } else if act.menu_id == UI_MENU_CLOSE_WIN {
+                    app.running = false
+                } else if act.menu_id == UI_MENU_QUIT {
+                    rt.want_quit = true
+                } else if act.menu_id == UI_MENU_SELECT_ALL {
+                    inp.select_all_pressed = true
+                } else if act.menu_id == UI_MENU_REORDER_UP && rt.reorder_ctx_col_hash != 0u32 && rt.reorder_ctx_row_idx > 0u64 {
+                    inp.reorder_col_hash = rt.reorder_ctx_col_hash
+                    inp.reorder_section_id = rt.reorder_ctx_section_id.clone()
+                    inp.reorder_lifted_row_id = rt.reorder_ctx_row_id.clone()
+                    inp.reorder_from = rt.reorder_ctx_row_idx
+                    inp.reorder_to = rt.reorder_ctx_row_idx - 1u64
+                    inp.reorder_dest_is_slot = true
+                    inp.reorder_is_single_row = true
+                } else if act.menu_id == UI_MENU_REORDER_DOWN && rt.reorder_ctx_col_hash != 0u32 {
+                    inp.reorder_col_hash = rt.reorder_ctx_col_hash
+                    inp.reorder_section_id = rt.reorder_ctx_section_id.clone()
+                    inp.reorder_lifted_row_id = rt.reorder_ctx_row_id.clone()
+                    inp.reorder_from = rt.reorder_ctx_row_idx
+                    inp.reorder_to = rt.reorder_ctx_row_idx + 2u64
+                    inp.reorder_dest_is_slot = true
+                    inp.reorder_is_single_row = true
+                } else {
+                    let p = UiPress.none()
+                    p.menu_action_id = act.menu_id
+                    presses.push(move p)
+                }
+            } else if act.kind == ACTION_CLICK {
+                // Check if click hit a table column header
+                let hit_col = false
+                for ci in 0..rt.col_clicks.len() {
+                    if rt.col_clicks[ci].hit_id == act.id {
+                        inp.sort_clicked_collection = rt.col_clicks[ci].col_id.clone()
+                        inp.sort_clicked_col = rt.col_clicks[ci].col_name.clone()
+                        hit_col = true
+                        break
+                    }
+                }
+                if !hit_col {
+                    let p = UiPress.none()
+                    p.clicked_id = act.id.clone()
+                    p.mods = act.mods
+                    p.double = ev.kind == EV_MOUSE_UP && ev.a >= 2u32
+                    presses.push(move p)
+                }
+            } else if act.kind == ACTION_RIGHT_CLICK {
+                // Show native NSMenu context menu for row swipe / context actions + automatic Move Up / Move Down on reorderable rows
+                let mb = ContextMenuBuilder.new()
+                let has_any_menu = false
+                for ri in 0..rt.row_contexts.len() {
+                    if rt.row_contexts[ri].full_id == act.id && rt.row_contexts[ri].actions.len() > 0u64 {
+                        for ai in 0..rt.row_contexts[ri].actions.len() {
+                            let ca = rt.row_contexts[ri].actions[ai].clone()
+                            if ca.role is .Destructive {
+                                ctx_menu_destructive(mut mb, ca.menu_id, ca.title, ca.symbol)
+                            } else {
+                                ctx_menu_item_ex(mut mb, ca.menu_id, ca.title, ca.symbol, false, false, false)
+                            }
+                            has_any_menu = true
+                        }
+                        break
+                    }
+                }
+                let act_hash = fnv1a_u32(act.id)
+                for hi in 0..rt.reorder_handles.len() {
+                    if rt.reorder_handles[hi].row_id == act_hash && rt.reorder_areas[rt.reorder_handles[hi].area].count > 1u64 {
+                        let rh = rt.reorder_handles[hi].clone()
+                        let area = rt.reorder_areas[rh.area].clone()
+                        rt.reorder_ctx_col_hash = fnv1a_u32(area.col_id)
+                        rt.reorder_ctx_section_id = area.section_id.clone()
+                        rt.reorder_ctx_row_id = rh.row_id_str.clone()
+                        rt.reorder_ctx_row_idx = rh.row_idx
+                        if has_any_menu { ctx_menu_separator(mut mb) }
+                        if rh.row_idx > 0u64 {
+                            ctx_menu_item_ex(mut mb, UI_MENU_REORDER_UP, "Move Up", "arrow.up", false, false, false)
+                            has_any_menu = true
+                        }
+                        if rh.row_idx + 1u64 < area.count {
+                            ctx_menu_item_ex(mut mb, UI_MENU_REORDER_DOWN, "Move Down", "arrow.down", false, false, false)
+                            has_any_menu = true
+                        }
+                        break
+                    }
+                }
+                if has_any_menu {
+                    ctx_menu_show(mb, app.win.handle, act.pt)
+                }
+            }
+            if ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_SELECT_ALL && !ctx_is_text_focused(app.ctx) {
+                inp.select_all_pressed = true
+            }
+            if ev.kind == EV_KEY_DOWN && !ctx_is_text_focused(app.ctx) {
+                let ks = keycode_to_str(ev.a)
+                if ks == "a" && (ev.mods & MOD_CMD) != 0u32 {
+                    inp.select_all_pressed = true
+                } else if ev.a == 123u32 && (ev.mods & MOD_CMD) == 0u32 {
+                    ui_grid_arrow(mut rt, app.ctx, mut inp, -1i32, (ev.mods & MOD_SHIFT) != 0u32)
+                } else if ev.a == 124u32 && (ev.mods & MOD_CMD) == 0u32 {
+                    ui_grid_arrow(mut rt, app.ctx, mut inp, 1i32, (ev.mods & MOD_SHIFT) != 0u32)
+                } else if ev.a == 126u32 && (ev.mods & MOD_CMD) == 0u32 {
+                    ui_grid_arrow(mut rt, app.ctx, mut inp, -2i32, (ev.mods & MOD_SHIFT) != 0u32)
+                } else if ev.a == 125u32 && (ev.mods & MOD_CMD) == 0u32 {
+                    ui_grid_arrow(mut rt, app.ctx, mut inp, 2i32, (ev.mods & MOD_SHIFT) != 0u32)
+                } else if (ev.a == 36u32 || ev.a == 76u32) && (ev.mods & MOD_CMD) == 0u32 {
+                    let p = UiPress.none()
+                    p.key = "return"
+                    p.mods = ev.mods
+                    // Capture the target now. A later arrow in this poll can move the lead.
+                    if ui_shown_grid(mut rt) is .Some(at) {
+                        p.grid_return = .Some((at.grid.id.clone(), ui_grid_lead(rt, inp, at)))
+                    }
+                    presses.push(move p)
+                } else if ks.len() > 0u64 {
+                    let p = UiPress.none()
+                    p.key = ks
+                    p.mods = ev.mods
+                    presses.push(move p)
+                }
+            }
+        }
+    }
+    ui_take_presses(mut rt, mut inp, presses.view_of())
+    ui_grid_clicked(mut rt, mut inp)
+    // `Cmd+A` and the keys over a cover or a sheet are not for the page behind it
+    if ui_page_is_covered(rt) { inp.select_all_pressed = false; inp.key_move = 0i64; inp.key_find = "" }
+    if !is_ios { ui_keys_inputs(rt, mut inp) }
+    ui_drain_async_queue(mut rt, mut q, mut inp, app.win.handle)
+    inp
+}
+
+/// How many ticks in a row may follow only because `draw` sent a message from the state it had just been given.
+const LATE_MESSAGE_TICKS: u32 = 60u32
+
+/// The second pass shows what the first one changed, and nothing handles a message that `draw` sends there. The next tick
+/// sends it again from its first pass, so it has to come even when nothing else asks for it. An app that sends the same
+/// message for ever would never rest, so the ticks that follow each other this way are counted.
+fn ui_keep_late_messages(mut rt: UiWindowRuntime, late: u64) {
+    if late == 0u64 {
+        rt.late_message_ticks = 0u32
+    } else if rt.late_message_ticks < LATE_MESSAGE_TICKS {
+        rt.late_message_ticks = rt.late_message_ticks + 1u32
+        rt.needs_settle = true
+    }
+}
+
+/// The grid the arrow keys are for, as it is on screen.
+priv struct UiShownGrid {
+    page: str
+    block: u64
+    grid: UiGridPlan
+    /// What the player bar covers of its page
+    bottom: f32
+}
+
+priv fn ui_page_is_covered(rt: UiWindowRuntime) -> bool { rt.cover_was_open || rt.last_plan.sheet.open }
+
+priv fn ui_shown_grid(mut rt: UiWindowRuntime) -> Option<UiShownGrid> {
+    if rt.key_list.len() == 0u64 || ui_page_is_covered(rt) { return .None }
+    let di = ui_find_active_dest(rt.last_plan, true)
+    if di < 0i64 { return .None }
+    let dest = rt.last_plan.destinations[di.to_u64()].clone()
+    let page = ui_mac_top_page(dest)
+    let bottom = ui_mac_bar_inset(rt.last_plan)
+    for side in 0..2 {
+        for i in 0..page.grids.len() {
+            if page.grids[i].id == rt.key_list {
+                return .Some(UiShownGrid { page: ui_page_scroll_id(page), block: rt_ensure_scroll(mut rt, ui_list_block_id(page, rt.key_list)), grid: page.grids[i].clone(), bottom })
+            }
+        }
+        if side == 1 || !dest.has_detail { return .None }
+        page = dest.detail_page.clone()
+        bottom = 0.0
+    }
+    .None
+}
+
+/// The tile the arrow keys go on from: the one they or a click went to last, unless the app has selected another since.
+priv fn ui_grid_lead(rt: UiWindowRuntime, inp: UiFrameInputs, at: UiShownGrid) -> i64 {
+    let lead = rt.scrolls[at.block].lead
+    if lead >= at.grid.total_count.to_i64() { lead = -1i64 }
+    if inp.grid_list == at.grid.id { return lead }
+    let picked = -1i64
+    for i in 0..at.grid.items.len() {
+        if !at.grid.items[i].selected {
+            if at.grid.items[i].index.to_i64() == lead { lead = -1i64 }
+        } else if picked < 0i64 {
+            picked = at.grid.items[i].index.to_i64()
+        }
+    }
+    if lead >= 0i64 { lead } else { picked }
+}
+
+/// An arrow key: takes the selection on by `delta` (see `ui_grid_keyboard_target`) and scrolls there.
+priv fn ui_grid_arrow(mut rt: UiWindowRuntime, ctx: RenderContext, mut inp: UiFrameInputs, delta: i32, extend: bool) needs { BkHost } {
+    let .Some(at) = ui_shown_grid(mut rt) else { return }
+    let lead = ui_grid_lead(rt, inp, at)
+    if !at.grid.has_selection && lead < 0i64 { return }
+    let m = ui_grid_layout(rt.scrolls[at.block].last_viewport_w, at.grid.min_tile_w, false)
+    let to = ui_grid_keyboard_target(lead, delta, m.cols, at.grid.total_count)
+    if to < 0i64 { return }
+    rt.scrolls[at.block].lead = to
+    inp.grid_list = at.grid.id.clone()
+    inp.grid_target = to
+    inp.grid_extend = extend && lead >= 0i64
+    if !inp.grid_extend { rt.scrolls[at.block].anchor = to }
+    inp.grid_anchor = rt.scrolls[at.block].anchor
+
+    let sc = rt_ensure_scroll(mut rt, at.page)
+    let y = rt.scrolls[at.block].top + UI_GRID_TOP + (to.to_u64() / m.cols).to_f64() * m.row_stride.to_f64()
+    let h = (m.art_h + m.label_h).to_f64()
+    // The key can arrive between native animation steps, or just after the last one.
+    let flying = rt_is_flying(rt, sc)
+    let off = if flying { rt_live_scroll(rt, ctx.handle, sc).0 } else { rt.scrolls[sc].mac_y.offset_f64 }
+    let view = (rt.scrolls[sc].last_viewport_h - at.bottom).to_f64()
+    let go = if y - UI_GRID_TOP < off { y - UI_GRID_TOP } else if y + h + 12.0 > off + view { y + h + 12.0 - view } else { off }
+    if go != off || (flying && (off - rt.scrolls[sc].land).abs() >= UI_FLY_ARRIVED) {
+        if flying {
+            rt.scrolls[sc].fly_until = 0.0
+            rt.scrolls[sc].away = true
+            rt.scrolls[sc].land = go
+        }
+        mac_scroll_set_offset(ctx, at.page, mut rt.scrolls[sc].mac_y, go, false)
+        inp.scroll_metrics = rt_build_scroll_metrics(rt, ctx.handle, ctx.viewport.h)
+    }
+}
+
+/// A click on a tile: the arrow keys go on from there.
+priv fn ui_grid_clicked(mut rt: UiWindowRuntime, mut inp: UiFrameInputs) {
+    let .Some(at) = ui_shown_grid(mut rt) else { return }
+    for i in 0..at.grid.items.len() {
+        let tile = at.grid.items[i]
+        if tile.full_id != inp.clicked_id { continue }
+        rt.scrolls[at.block].lead = tile.index.to_i64()
+        // As in `SelectionSet`: `Shift` leaves the anchor, and so does `Cmd` on a tile that is selected
+        let toggles_off = (inp.click_mods & MOD_CMD) != 0u32 && tile.selected
+        if (inp.click_mods & MOD_SHIFT) == 0u32 && !toggles_off { rt.scrolls[at.block].anchor = tile.index.to_i64() }
+        inp.grid_list = at.grid.id.clone()
+        inp.grid_target = -1i64
+        inp.grid_anchor = rt.scrolls[at.block].anchor
+        return
+    }
+}
+
+/// Whether an event may well change nothing but the player bar: a timer's, and its own progress being dragged.
+priv fn ui_may_be_bar_only(ev: Event) -> bool {
+    (ev.kind == EV_REPEAT_TICK && ev.a != UI_TIMER_PICTURES) || (ev.kind == EV_HOSTED_ACCESSORY_TAP && ev.a == 3u32)
+}
+
+/// Whether the window is as it was when its last frame was drawn, so a plan that differs only in the player bar needs no draw.
+priv fn ui_only_bar_may_draw(rt: UiWindowRuntime, win: Window) -> bool {
+    (win.width_pt - rt.last_width).abs() < 0.5 && (win.height_pt - rt.last_height).abs() < 0.5 && (win.prefs.is_dark == 0u32) == rt.last_light
+}
+
+/// Whether `fx` only starts or stops timers, which changes nothing on screen.
+priv fn ui_fx_only_timers<Msg>(fx: Effects<Msg>) -> bool {
+    for i in 0..fx.cmds.len() {
+        let k = fx.cmds[i].kind
+        if k != UI_FX_REPEAT_EVERY && k != UI_FX_REPEAT_STOP && k != UI_FX_TIMER_AFTER && k != UI_FX_TIMER_CANCEL { return false }
+    }
+    true
+}
+
+/// A key has at most one outstanding request, either in flight or rejected before it could start.
+priv fn ui_cancel_net(mut rt: UiWindowRuntime, key: str) needs { BkHost } {
+    for i in 0..rt.pending_net.len() {
+        if rt.pending_net[i].key == key {
+            net_cancel(rt.pending_net[i].req_id)
+            net_release(rt.pending_net[i].req_id)
+            try { let _ = rt.pending_net.remove(i)? } catch { std.NotFound { .. } => () }
+            return
+        }
+    }
+    for i in 0..rt.next_net_results.len() {
+        if rt.next_net_results[i].key == key {
+            try { let _ = rt.next_net_results.remove(i)? } catch { std.NotFound { .. } => () }
+            return
+        }
+    }
+}
+
+/// Executes every effect queued by `on(...)` via `BkHost`.
+pub fn ui_exec_effects<Msg: std.Clone + std.Storable + std.Portable>(
+    mut rt: UiWindowRuntime,
+    mut q: UiMsgQueue<Msg>,
+    mut timers: UiAppTimers<Msg>,
+    win: Window,
+    move fx: Effects<Msg>
+) needs { BkHost } {
+    // Move messages into Option slots so each effect can consume its own Msg cleanly
+    let msg_slots: Vec<Option<Msg>> = Vec.with_capacity(fx.msgs.len())
+    for m in move fx.msgs { msg_slots.push(.Some(move m)) }
+
+    for i in 0..fx.cmds.len() {
+        let cmd = fx.cmds[i].clone()
+        ui_dev_effect(mut rt, cmd.kind)
+        if ui_exec_storage_effect(mut rt, cmd) { continue }
+        if ui_exec_media_effect(mut rt, mut q, win, cmd) { continue }
+        if cmd.kind == UI_FX_HAPTIC {
+            window_haptic(win, cmd.u)
+        } else if cmd.kind == UI_FX_ALERT {
+            let rid = rt_alloc_req_id(mut rt)
+            let _ = host_alert_show_async(win.handle, rid, cmd.a, cmd.b, "OK", "", 0u32)
+        } else if cmd.kind == UI_FX_CONFIRM || cmd.kind == UI_FX_CONFIRM_DESTRUCT {
+            let rid = rt_alloc_req_id(mut rt)
+            let style = if cmd.kind == UI_FX_CONFIRM_DESTRUCT { 2u32 } else { 0u32 }
+            let ok_lbl = if cmd.c.len() > 0u64 { cmd.c } else { "OK" }
+            let _ = host_alert_show_async(win.handle, rid, cmd.a, cmd.b, ok_lbl, "Cancel", style)
+            if cmd.msg_idx_a >= 0i64 && cmd.msg_idx_a.to_u64() < msg_slots.len() {
+                let u = cmd.msg_idx_a.to_u64()
+                if msg_slots[u] is .Some(m) {
+                    q.alerts.push(UiPendingAlertMsg { req_id: rid, msg: m.clone() })
+                }
+            }
+        } else if cmd.kind == UI_FX_UNDO {
+            if cmd.msg_idx_a < 0i64 || cmd.msg_idx_b < 0i64 { continue }
+            let ua = cmd.msg_idx_a.to_u64()
+            let ub = cmd.msg_idx_b.to_u64()
+            if ua >= msg_slots.len() || ub >= msg_slots.len() { continue }
+            if msg_slots[ua] is .Some(um) {
+                if msg_slots[ub] is .Some(rm) {
+                    let aid = rt_alloc_undo_id(mut rt, q)
+                    if aid == 0u32 { continue }
+                    let name = std.bytes.of_str(cmd.a)
+                    if BkHost.undo_register_tracked(win.handle, aid, name.view_of()) == 0u32 { continue }
+                    // Registration can evict old edits or discard an entire redo branch.
+                    ui_drain_retired_undos(mut q, win.handle)
+                    q.undos.push(UiUndoMsgEntry { action_id: aid, undo_msg: um.clone(), redo_msg: rm.clone() })
+                }
+            }
+        } else if cmd.kind == UI_FX_NET_GET || cmd.kind == UI_FX_NET_POST_JSON {
+            ui_cancel_net(mut rt, cmd.a)
+            let req = if cmd.kind == UI_FX_NET_POST_JSON {
+                NetRequest.post_json(cmd.b, cmd.c)
+            } else {
+                let r = NetRequest.get(cmd.b)
+                r.cache_policy = cmd.u
+                r
+            }
+            let req_id = net_start(win.handle, req)
+            if req_id != 0u32 {
+                rt.pending_net.push(UiPendingNet { req_id, key: cmd.a })
+            } else {
+                // No task means no EV_NET_DONE. Give draw the failure on its next pass.
+                rt.next_net_results.push(NetResult {
+                    key: cmd.a, ok: false, status: 0u32, body: "", error: "invalid URL", from_cache: false,
+                })
+            }
+        } else if cmd.kind == UI_FX_NET_CANCEL {
+            ui_cancel_net(mut rt, cmd.a)
+        } else if cmd.kind == UI_FX_NOTIFY {
+            let _ = host_notify(cmd.a, cmd.b)
+        } else if cmd.kind == UI_FX_PICK_PHOTO {
+            let rid = rt_alloc_req_id(mut rt)
+            ui_track_photo(mut rt, BkHost.photo_picker_async(win.handle, rid), cmd.a)
+        } else if cmd.kind == UI_FX_EXPORT_FILE {
+            let rid = rt_alloc_req_id(mut rt)
+            if save_file_panel_async(win.handle, rid, "Export", cmd.b) {
+                rt.pending_panels.push(UiPendingPanel { req_id: rid, kind: 2u32, key: cmd.a, content: cmd.c })
+            }
+        } else if cmd.kind == UI_FX_OPEN_FILE {
+            let rid = rt_alloc_req_id(mut rt)
+            let allow_dirs = (cmd.u & 1u32) != 0u32
+            let allow_multi = (cmd.u & 2u32) != 0u32
+            let title = if cmd.b.len() > 0u64 { cmd.b } else { "Open" }
+            let accepted = if cmd.c.len() > 0u64 {
+                open_file_panel_types_async(win.handle, rid, title, cmd.c, allow_dirs, allow_multi)
+            } else {
+                open_file_panel_async(win.handle, rid, title, allow_dirs, allow_multi)
+            }
+            if accepted {
+                rt.pending_panels.push(UiPendingPanel { req_id: rid, kind: 0u32, key: cmd.a, content: "" })
+            }
+        } else if cmd.kind == UI_FX_SAVE_FILE {
+            let rid = rt_alloc_req_id(mut rt)
+            let title = if cmd.b.len() > 0u64 { cmd.b } else { "Save" }
+            if save_file_panel_async(win.handle, rid, title, cmd.c) {
+                rt.pending_panels.push(UiPendingPanel { req_id: rid, kind: 1u32, key: cmd.a, content: "" })
+            }
+        } else if cmd.kind == UI_FX_TIMER_AFTER {
+            let old_tid = ui_msg_queue_cancel_timer_key(mut q, cmd.a)
+            if old_tid != 0u32 { host_timer_cancel(win.handle, old_tid) }
+            let tid = rt_alloc_req_id(mut rt)
+            if cmd.msg_idx_a >= 0i64 && cmd.msg_idx_a.to_u64() < msg_slots.len() {
+                let u = cmd.msg_idx_a.to_u64()
+                if msg_slots[u] is .Some(m) {
+                    q.timers.push(UiPendingTimerMsg { timer_id: tid, key: cmd.a.clone(), msg: m.clone() })
+                    host_timer_schedule(win.handle, tid, cmd.u)
+                }
+            }
+        } else if cmd.kind == UI_FX_TIMER_CANCEL {
+            let old_tid = ui_msg_queue_cancel_timer_key(mut q, cmd.a)
+            if old_tid != 0u32 { host_timer_cancel(win.handle, old_tid) }
+        } else if cmd.kind == UI_FX_POST_WAKE {
+            if cmd.msg_idx_b == 1i64 {
+                post_wake_tag_window(win.handle, cmd.u, cmd.msg_idx_a.to_u32(), cmd.b)
+            } else {
+                post_wake_window(win.handle, cmd.a, cmd.b)
+            }
+        } else if cmd.kind == UI_FX_WORK {
+            if cmd.msg_idx_a >= 0i64 && cmd.msg_idx_a.to_u64() < msg_slots.len() {
+                if msg_slots[cmd.msg_idx_a.to_u64()].take() is .Some(m) { work_give(BkHost.work_box(), move m) }
+            }
+        } else if cmd.kind == UI_FX_SHARE_TEXT {
+            host_share_show(win.handle, Point.new(win.width_pt * 0.5, win.height_pt * 0.5), cmd.a, false)
+        } else if cmd.kind == UI_FX_SHARE_FILE {
+            host_share_show(win.handle, Point.new(win.width_pt * 0.5, win.height_pt * 0.5), cmd.a, true)
+        } else if cmd.kind == UI_FX_OPEN_URL {
+            if rt.platform == PLATFORM_MACOS {
+                let _ = host_open_url(cmd.a)
+            } else {
+                let _ = host_safari_open(win.handle, cmd.a)
+            }
+        } else if cmd.kind == UI_FX_OPEN_SETTINGS {
+            rt.want_open_settings = true
+        } else if cmd.kind == UI_FX_NEW_WINDOW {
+            rt.want_new_window = true
+        } else if cmd.kind == UI_FX_SET_TINT {
+            rt.fx_tint = cmd.color
+            if !rt.had_tint { window_set_tint_color(win.handle, cmd.color) }
+        } else if cmd.kind == UI_FX_SCROLL_TOP {
+            rt_set_goal(mut rt, cmd.a, "", "", UI_GOAL_LIST | UI_GOAL_ANIMATED)
+        } else if cmd.kind == UI_FX_SCROLL_ROW {
+            rt_set_goal(mut rt, cmd.a, cmd.b, cmd.c, cmd.u)
+        } else if cmd.kind == UI_FX_FOCUS_FIELD {
+            rt.focus_field_req = cmd.a.clone()
+            rt.unfocus_req = cmd.a.len() == 0u64
+        } else if cmd.kind == UI_FX_UNFOCUS {
+            rt.focus_field_req = ""
+            rt.unfocus_req = true
+        } else if cmd.kind == UI_FX_QUIT {
+            rt.want_quit = true
+        } else if cmd.kind == UI_FX_PROMPT {
+            let rid = rt_alloc_req_id(mut rt)
+            let status = host_alert_prompt(win.handle, rid, cmd.b, cmd.c, cmd.d, cmd.e, if cmd.ok_label.len() > 0u64 { cmd.ok_label } else { "OK" }, "Cancel", 0u32)
+            if status != 0u32 {
+                rt.pending_prompts.push(UiPendingNet { req_id: rid, key: cmd.a.clone() })
+            }
+        } else if cmd.kind == UI_FX_NOTIFY_AUTH {
+            let _ = host_notify_request_auth(win.handle, rt_alloc_req_id(mut rt))
+        } else if cmd.kind == UI_FX_NOTIFY_AT {
+            let _ = host_notify_schedule_at(win.handle, rt_alloc_req_id(mut rt), cmd.a, cmd.b, cmd.c, cmd.f)
+        } else if cmd.kind == UI_FX_NOTIFY_DAILY {
+            let _ = host_notify_schedule_daily(win.handle, rt_alloc_req_id(mut rt), cmd.a, cmd.b, cmd.c, cmd.i1, cmd.i2)
+        } else if cmd.kind == UI_FX_NOTIFY_CANCEL {
+            host_notify_cancel(cmd.a)
+        } else if cmd.kind == UI_FX_SAVE_WIN_STATE {
+            if rt.win_state_key.len() > 0u64 { let _ = host_defaults_set(rt.win_state_key, cmd.a) }
+        } else if cmd.kind == UI_FX_REPEAT_EVERY {
+            if cmd.msg_idx_a >= 0i64 && cmd.msg_idx_a.to_u64() < msg_slots.len() {
+                let u = cmd.msg_idx_a.to_u64()
+                if msg_slots[u] is .Some(m) { timers.start(cmd.a, cmd.u, m.clone(), win.handle) }
+            }
+        } else if cmd.kind == UI_FX_REPEAT_STOP {
+            timers.stop(cmd.a)
+        }
+    }
+}
+
+/// Triggers the native `.AskDiscard` sheet confirmation dialog when the user tries to swipe away a dirty sheet.
+pub fn ui_prompt_sheet_discard(mut rt: UiWindowRuntime, win: Window) needs { BkHost } {
+    if rt.pending_discard_req != 0u32 { return }
+    let rid = rt_alloc_req_id(mut rt)
+    rt.pending_discard_req = rid
+    if rt.platform != PLATFORM_MACOS {
+        // On iOS 26/27, present an ActionSheet anchored at (0, 0) so UIKit binds it directly
+        // to the sheet's leading close UIBarButtonItem (growing out of the glass button with no arrow!).
+        let mb = ContextMenuBuilder.new()
+        ctx_menu_destructive(mut mb, 1u32, "Discard Changes", "")
+        let result = host_action_sheet_show(win.handle, rid, Point.new(0.0, 0.0), "", "", "Keep Editing", mb)
+        if result != ALERT_PENDING_ASYNC { rt.pending_discard_req = 0u32 }
+        return
+    }
+    let _ = host_alert_show_async(
+        win.handle,
+        rid,
+        "Discard Changes?",
+        "You have unsaved changes. Are you sure you want to discard them?",
+        "Discard Changes",
+        "Keep Editing",
+        2u32
+    )
+}

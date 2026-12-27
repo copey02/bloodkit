@@ -1,0 +1,123 @@
+/// BloodKit Native Audio Playback, Lock Screen / Control Center Now Playing & Hardware Media Keys.
+/// Backed by Apple's AVAudioPlayer, AVAudioSession (iOS), MPNowPlayingInfoCenter & MPRemoteCommandCenter
+/// on both macOS and iOS — zero custom Objective-C needed in Blood apps.
+namespace bloodkit
+
+pub struct AudioStatus {
+    pub valid: bool
+    pub playing: bool
+    pub finished: bool
+    pub elapsed: f64
+    pub duration: f64
+}
+
+pub struct AudioPlayer {
+    pub id: u32
+}
+
+pub fn AudioPlayer.empty() -> AudioPlayer {
+    AudioPlayer { id: 0u32 }
+}
+
+/// Opens a local file with `AVAudioPlayer`. Returns `.None` if the file cannot be opened or decoded.
+/// On iOS, `AudioPlayer.open` installs interruption and route-change observers. `audio_play` activates `AVAudioSessionCategoryPlayback`
+/// to play with the mute switch on. Background and locked-screen audio require `--background-audio` (`UIBackgroundModes: audio`).
+pub fn AudioPlayer.open(path: str) -> Option<AudioPlayer> needs { BkHost } {
+    if path.len() == 0u64 { return .None }
+    let pb = std.bytes.of_str(path)
+    let pid = BkHost.audio_open_file(pb.view_of())
+    if pid == 0u32 { .None } else { .Some(AudioPlayer { id: pid }) }
+}
+
+pub fn audio_play(p: AudioPlayer) needs { BkHost } {
+    if p.id != 0u32 { BkHost.audio_play(p.id) }
+}
+
+pub fn audio_pause(p: AudioPlayer) needs { BkHost } {
+    if p.id != 0u32 { BkHost.audio_pause(p.id) }
+}
+
+pub fn audio_stop(p: AudioPlayer) needs { BkHost } {
+    if p.id != 0u32 { BkHost.audio_stop(p.id) }
+}
+
+pub fn audio_close(mut p: AudioPlayer) needs { BkHost } {
+    if p.id != 0u32 {
+        BkHost.audio_close(p.id)
+        p.id = 0u32
+    }
+}
+
+pub fn audio_seek(p: AudioPlayer, time_s: f64) needs { BkHost } {
+    if p.id != 0u32 { BkHost.audio_seek(p.id, time_s) }
+}
+
+pub fn audio_set_volume(p: AudioPlayer, volume_01: f32) needs { BkHost } {
+    if p.id != 0u32 { BkHost.audio_set_volume(p.id, volume_01) }
+}
+
+/// Sets playback speed (`0.5` to `2.0`, default `1.0`).
+pub fn audio_set_rate(p: AudioPlayer, rate: f32) needs { BkHost } {
+    if p.id != 0u32 { BkHost.audio_set_rate(p.id, rate) }
+}
+
+/// Sets loop count (`0` = play once, `-1` = loop forever, `N` = repeat `N` extra times).
+pub fn audio_set_loops(p: AudioPlayer, loops: i32) needs { BkHost } {
+    if p.id != 0u32 { BkHost.audio_set_loops(p.id, loops) }
+}
+
+pub fn audio_status(p: AudioPlayer) -> AudioStatus needs { BkHost } {
+    if p.id == 0u32 {
+        return AudioStatus { valid: false, playing: false, finished: false, elapsed: 0.0, duration: 0.0 }
+    }
+    let el: [f64; 1] = [0.0]
+    let dur: [f64; 1] = [0.0]
+    let fl = BkHost.audio_status(p.id, mut el, mut dur)
+    AudioStatus {
+        valid: (fl & AUDIO_STATUS_VALID) != 0u32,
+        playing: (fl & AUDIO_STATUS_PLAYING) != 0u32,
+        finished: (fl & AUDIO_STATUS_FINISHED) != 0u32,
+        elapsed: el[0],
+        duration: dur[0],
+    }
+}
+
+/// Updates macOS Control Center / Menu Bar and iOS Lock Screen / Dynamic Island / Control Center
+/// Now Playing metadata (`MPNowPlayingInfoCenter`). `artwork_path` is optional and cached by path.
+pub fn now_playing_set(
+    title: str,
+    artist: str,
+    album: str,
+    artwork_path: str,
+    duration_s: f64,
+    elapsed_s: f64,
+    rate: f32,
+    is_playing: bool
+) needs { BkHost } {
+    let tb = std.bytes.of_str(title)
+    let arb = std.bytes.of_str(artist)
+    let alb = std.bytes.of_str(album)
+    let awb = std.bytes.of_str(artwork_path)
+    BkHost.now_playing_set(
+        tb.view_of(),
+        arb.view_of(),
+        alb.view_of(),
+        awb.view_of(),
+        duration_s,
+        elapsed_s,
+        rate,
+        if is_playing { 1u32 } else { 0u32 }
+    )
+}
+
+/// Clears system Now Playing metadata and sets playback state to Stopped.
+pub fn now_playing_clear() needs { BkHost } {
+    BkHost.now_playing_clear()
+}
+
+/// Enables hardware media keys, AirPods taps, CarPlay & Lock Screen transport controls (`MEDIA_CMD_*` bitmask)
+/// routed to `handle` via `EV_MEDIA_COMMAND` (`ev.a = MEDIA_EV_*`, `ev.x = seek_position_s`).
+/// Pass `0u32` to disable remote commands.
+pub fn media_commands_enable(handle: u64, mask: u32) needs { BkHost } {
+    BkHost.media_commands_enable(handle, mask)
+}

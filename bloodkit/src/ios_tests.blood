@@ -1,0 +1,1362 @@
+/// Pure-Blood unit tests for BloodKit iOS / iPadOS safe area, touch scroll physics,
+/// swipe-action row detents, bottom sheet detents, and adaptive compact/regular breakpoints.
+namespace bloodkit
+
+test "ios safe area and keyboard avoidance" {
+    let insets = EdgeInsets.new(59.0, 0.0, 34.0, 0.0)
+    let lay = ios_safe_layout(393.0, 852.0, insets, 0.0, PLATFORM_IOS)
+    assert(lay.is_compact)
+    assert(!lay.is_pad)
+    let content = ios_content_rect(lay, 48.0, 68.0)
+    assert(content.y > 106.0 && content.y < 108.0)
+    assert(content.h > 640.0 && content.h < 645.0)
+
+    // Software keyboard overrides tab bar clearance
+    let kb_lay = ios_safe_layout(393.0, 852.0, insets, 336.0, PLATFORM_IOS)
+    let kb_content = ios_content_rect(kb_lay, 48.0, 68.0)
+    assert(kb_content.h < content.h - 200.0)
+
+    // iPad regular width switches out of compact phone layout
+    let pad_lay = ios_safe_layout(1024.0, 1366.0, EdgeInsets.new(24.0, 0.0, 20.0, 0.0), 0.0, PLATFORM_IPADOS)
+    assert(!pad_lay.is_compact)
+    assert(pad_lay.is_pad)
+}
+
+test "ios touch scroll rubber band and pull refresh" {
+    let rb = ios_rubber_band(100.0, 800.0)
+    assert(rb > 45.0 && rb < 60.0)
+
+    let sc = TouchScrollState.new()
+    sc.max_scroll = 600.0
+    touch_scroll_begin(mut sc, 180.0, 200.0, 1.0)
+    // Within 8pt slop -> ignored
+    let moved_small = touch_scroll_move(mut sc, 181.0, 204.0, 700.0, 1.01)
+    assert(!moved_small)
+    // Pull down past refresh threshold
+    let moved_pull = touch_scroll_move(mut sc, 180.0, 380.0, 700.0, 1.05)
+    assert(moved_pull)
+    assert(sc.offset_y < 0.0)
+    assert(sc.pull_progress >= 0.95)
+    let refreshed = touch_scroll_end_at(mut sc, 1.06)
+    assert(refreshed)
+    assert(sc.refreshing)
+}
+
+test "ios swipe row detents and full swipe" {
+    let row = SwipeRowState.new()
+    swipe_row_begin(mut row, 320.0)
+    let crossed1 = swipe_row_move(mut row, 220.0)
+    assert(!crossed1)
+    let res1 = swipe_row_end(mut row)
+    assert(res1 == 1u32)
+    assert(row.revealed)
+
+    // Continue to full-swipe threshold after settling open
+    for _ in 0..60 { let _ = swipe_row_step(mut row, 0.016) }
+    swipe_row_begin(mut row, 220.0)
+    let crossed2 = swipe_row_move(mut row, 40.0)
+    assert(crossed2)
+    assert(row.full_swipe_armed)
+    let res2 = swipe_row_end(mut row)
+    assert(res2 == 2u32)
+    assert(row.archived)
+}
+
+test "ios bottom sheet detents" {
+    let sh = BottomSheetState.new()
+    assert(!sheet_is_visible(sh))
+    sheet_set_detent(mut sh, SHEET_DETENT_MEDIUM, 852.0)
+    assert(sheet_is_visible(sh))
+    for _ in 0..80 {
+        let _ = sheet_step(mut sh, 1.0 / 120.0)
+    }
+    assert(sh.height_anim.value > 410.0 && sh.height_anim.value < 440.0)
+
+    // Drag upward past 68% -> snaps to .large
+    sheet_drag_begin(mut sh, 426.0)
+    sheet_drag_move(mut sh, 160.0, 852.0)
+    let next = sheet_drag_end(mut sh, 852.0)
+    assert(next == SHEET_DETENT_LARGE)
+
+    // Drag down below 28% -> dismisses to .closed
+    sheet_drag_begin(mut sh, 160.0)
+    sheet_drag_move(mut sh, 740.0, 852.0)
+    let closed = sheet_drag_end(mut sh, 852.0)
+    assert(closed == SHEET_DETENT_CLOSED)
+}
+
+test "ios nav stack interactive edge swipe back and parallax" {
+    let nav = NavStackState.new()
+    assert(!ios_nav_is_detail_visible(nav))
+    ios_nav_push(mut nav)
+    assert(nav.depth == 1u32)
+    for _ in 0..80 {
+        let _ = ios_nav_step(mut nav, 1.0 / 120.0)
+    }
+    assert(ios_nav_detail_offset_x(nav, 393.0) < 5.0)
+    assert(ios_nav_under_offset_x(nav, 393.0) < -100.0)
+
+    // Touch outside left 28pt edge -> rejected
+    assert(!ios_nav_edge_begin(mut nav, 120.0, 1.0))
+
+    // Start inside left edge, drag < 35% slowly -> cancels pop
+    assert(ios_nav_edge_begin(mut nav, 10.0, 1.0))
+    assert(ios_nav_edge_move(mut nav, 80.0, 393.0, 1.2))
+    assert(!ios_nav_edge_end(mut nav))
+    assert(nav.depth == 1u32)
+
+    // Drag > 35% -> commits pop
+    assert(ios_nav_edge_begin(mut nav, 8.0, 2.0))
+    assert(ios_nav_edge_move(mut nav, 200.0, 393.0, 2.15))
+    assert(ios_nav_edge_end(mut nav))
+    assert(nav.depth == 0u32)
+}
+
+test "ios gesture disambiguator and dynamic type clamp" {
+    let g = GestureState.new()
+    gesture_begin(mut g, 100.0, 200.0, 1.0)
+    gesture_move(mut g, 102.0, 203.0)
+    assert(!g.moved_past_slop)
+    assert(gesture_end(mut g, 1.08) == 1u32) // single tap
+    gesture_begin(mut g, 100.0, 200.0, 1.20)
+    assert(gesture_end(mut g, 1.25) == 2u32) // double tap
+
+    gesture_begin(mut g, 50.0, 50.0, 3.0)
+    assert(!gesture_check_long_press(mut g, 3.2))
+    assert(gesture_check_long_press(mut g, 3.5))
+    assert(gesture_end(mut g, 3.6) == 0u32) // consumed by long press
+
+    assert(ios_scaled_font_size(16.0, 0.5) > 13.5 && ios_scaled_font_size(16.0, 0.5) < 13.7)
+    assert(ios_scaled_font_size(16.0, 2.5) > 23.1 && ios_scaled_font_size(16.0, 2.5) < 23.3)
+}
+
+test "adaptive shell modes across macos27, macos26, ipados and iphone" {
+    let zero_insets = EdgeInsets.zero()
+    let phone_insets = EdgeInsets.new(59.0, 0.0, 34.0, 0.0)
+    let pad_insets = EdgeInsets.new(24.0, 0.0, 20.0, 0.0)
+
+    // macOS 27+: full-height flush sidebar + inspector
+    let sh27 = AdaptiveShellState.for_platform(PLATFORM_MACOS, 27u32, 232.0, 276.0)
+    let l27 = adaptive_shell_layout(sh27, 1280.0, 800.0, zero_insets, 0.0)
+    assert(l27.mode == ADAPTIVE_MODE_MAC_FULL)
+    assert(l27.uses_sidebar && !l27.uses_tab_bar && !l27.inspector_is_sheet)
+    assert(!l27.chrome.floating_panes)
+    assert(l27.sidebar.x < 0.5 && l27.sidebar.h > 799.0)
+
+    // macOS 26 (Tahoe): floating 10pt-inset sidebar + inspector
+    let sh26 = AdaptiveShellState.for_platform(PLATFORM_MACOS, 26u32, 232.0, 276.0)
+    let l26 = adaptive_shell_layout(sh26, 1280.0, 800.0, zero_insets, 0.0)
+    assert(l26.mode == ADAPTIVE_MODE_MAC_FLOAT)
+    assert(l26.chrome.floating_panes)
+    assert(l26.sidebar.x > 9.0 && l26.sidebar.x < 11.0)
+
+    // iPadOS regular width: split sidebar, non-sheet inspector
+    let sh_pad = AdaptiveShellState.for_platform(PLATFORM_IPADOS, 27u32, 240.0, 280.0)
+    let l_pad = adaptive_shell_layout(sh_pad, 1024.0, 1366.0, pad_insets, 0.0)
+    assert(l_pad.mode == ADAPTIVE_MODE_IPAD_SPLIT)
+    assert(l_pad.uses_sidebar && !l_pad.uses_tab_bar && !l_pad.inspector_is_sheet)
+
+    // iPhone compact width: floating Liquid Glass tab bar + bottom sheet inspector
+    let sh_phone = AdaptiveShellState.for_platform(PLATFORM_IOS, 27u32, 240.0, 280.0)
+    let l_phone = adaptive_shell_layout(sh_phone, 393.0, 852.0, phone_insets, 0.0)
+    assert(l_phone.mode == ADAPTIVE_MODE_IPHONE_TABS)
+    assert(l_phone.uses_tab_bar && !l_phone.uses_sidebar && l_phone.inspector_is_sheet)
+    // Content starts below Large Title nav bar (59 + 114 = 173pt)
+    assert(l_phone.content.y > 172.0 && l_phone.content.y < 174.0)
+
+    // Narrow macOS window (660pt) MUST stay macOS split chrome, never flip to iPhone tabs
+    let l_narrow_mac = adaptive_shell_layout(sh27, 660.0, 500.0, zero_insets, 0.0)
+    assert(l_narrow_mac.mode == ADAPTIVE_MODE_MAC_FULL)
+    assert(!l_narrow_mac.uses_tab_bar)
+
+    // iPhone landscape (852x393) stays compact tab bar (no sidebar under side notch)
+    let l_land_phone = adaptive_shell_layout(sh_phone, 852.0, 393.0, EdgeInsets.new(0.0, 59.0, 21.0, 59.0), 0.0)
+    assert(l_land_phone.mode == ADAPTIVE_MODE_IPHONE_TABS)
+    assert(l_land_phone.uses_tab_bar)
+
+    // Unfolded iPhone Duo (669x844, SIZE_CLASS_REGULAR) gets split layout
+    let sh_duo = AdaptiveShellState.for_platform(PLATFORM_IOS, 27u32, 240.0, 0.0)
+    sh_duo.horizontal_size_class = SIZE_CLASS_REGULAR
+    let l_duo = adaptive_shell_layout(sh_duo, 669.0, 844.0, EdgeInsets.new(24.0, 0.0, 20.0, 0.0), 0.0)
+    assert(l_duo.mode == ADAPTIVE_MODE_IPAD_SPLIT)
+    assert(l_duo.uses_sidebar)
+
+    // iPad split layout subtracts keyboard height
+    let l_pad_kb = adaptive_shell_layout(sh_pad, 1024.0, 1366.0, pad_insets, 340.0)
+    assert(l_pad_kb.content.h < l_pad.content.h - 300.0)
+
+    // Stepping animations settles cleanly
+    sheet_set_detent(mut sh_phone.sheet, SHEET_DETENT_MEDIUM, 852.0)
+    for _ in 0..100 {
+        provide { BkHost } { let _ = adaptive_shell_step(mut sh_phone, 1.0 / 120.0) }
+    }
+    assert(sheet_is_visible(sh_phone.sheet))
+}
+
+test "regression: incremental 60Hz pull-to-refresh and hold-then-release zero fling" {
+    // Opus H1 [P02]: 60 steps of 5pt (300pt total) MUST reach pull_progress >= 0.95
+    let sc = TouchScrollState.new()
+    sc.max_scroll = 600.0
+    touch_scroll_begin(mut sc, 180.0, 100.0, 1.0)
+    for i in 1..61u64 {
+        let y = 100.0 + i.to_f32() * 5.0
+        let t = 1.0 + i.to_f64() * (1.0 / 60.0)
+        let _ = touch_scroll_move(mut sc, 180.0, y, 800.0, t)
+    }
+    assert(sc.offset_y < -80.0)
+    assert(sc.pull_progress >= 0.95)
+    assert(touch_scroll_end_at(mut sc, 2.02))
+    assert(sc.refreshing)
+    touch_scroll_finish_refresh(mut sc)
+    assert(!sc.refreshing)
+
+    // Opus M3 [P15]: drag fast then hold still for 2s -> release MUST NOT fling
+    let sc2 = TouchScrollState.new()
+    sc2.max_scroll = 2000.0
+    touch_scroll_begin(mut sc2, 180.0, 500.0, 10.0)
+    let _ = touch_scroll_move(mut sc2, 180.0, 350.0, 800.0, 10.05)
+    assert(sc2.velocity_y.abs() > 100.0)
+    let _ = touch_scroll_end_at(mut sc2, 12.05) // 2.0s pause before release
+    assert(sc2.velocity_y.abs() < 0.01)
+}
+
+test "regression: nav stack depth-2 animation, edge-swipe pop and cancel" {
+    // Opus H2 [P03]: push to depth 2, edge-swipe pop MUST settle cleanly at depth 1 & offset 0
+    let nav = NavStackState.new()
+    ios_nav_push(mut nav)
+    for _ in 0..80 { let _ = ios_nav_step(mut nav, 1.0 / 120.0) }
+    ios_nav_push(mut nav)
+    assert(nav.depth == 2u32)
+    assert(nav.detail_anim.value < 0.1) // depth-2 push animates in!
+    for _ in 0..80 { let _ = ios_nav_step(mut nav, 1.0 / 120.0) }
+    assert(ios_nav_detail_offset_x(nav, 393.0) < 5.0)
+
+    assert(ios_nav_edge_begin(mut nav, 8.0, 1.0))
+    let _ = ios_nav_edge_move(mut nav, 220.0, 393.0, 1.15)
+    assert(ios_nav_edge_end(mut nav))
+    assert(nav.depth == 1u32)
+    for _ in 0..80 { let _ = ios_nav_step(mut nav, 1.0 / 120.0) }
+    assert(ios_nav_detail_offset_x(nav, 393.0) < 5.0)
+
+    // Opus H9: cancel restores state without popping
+    assert(ios_nav_edge_begin(mut nav, 8.0, 2.0))
+    let _ = ios_nav_edge_move(mut nav, 240.0, 393.0, 2.1)
+    ios_nav_edge_cancel(mut nav)
+    assert(!nav.edge_swiping)
+    assert(nav.depth == 1u32)
+}
+
+test "regression: bottom sheet rotation rescaling and hit-layer controls" {
+    // Opus H10 [P13]: large sheet opened at 852pt rotated to 393pt landscape stays on-screen
+    let sh = BottomSheetState.new()
+    sheet_set_detent(mut sh, SHEET_DETENT_LARGE, 852.0)
+    for _ in 0..80 { let _ = sheet_step(mut sh, 1.0 / 120.0) }
+    let eff_before_sync = sheet_effective_height(sh, 393.0)
+    assert(eff_before_sync <= 393.0 * 0.92 + 0.1)
+    sheet_sync_window_height(mut sh, 393.0)
+    assert(sh.height_anim.target <= 393.0 * 0.92 + 0.1)
+
+    // Opus C1 [P01]: controls inside ios_bottom_sheet_begin MUST win hit-test over __bk_sheet_body
+    provide { BkHost } {
+        let cfg = WindowConfig.headless("Sheet Hit Layer Test", 393.0, 852.0)
+        let win = window_create(cfg)
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 2.0, false, 0.0, win.prefs)
+        let lay = ios_safe_layout(393.0, 852.0, EdgeInsets.new(59.0, 0.0, 34.0, 0.0), 0.0, PLATFORM_IOS)
+        sheet_set_detent(mut sh, SHEET_DETENT_MEDIUM, 852.0)
+        sh.height_anim.value = 426.0
+        sh.height_anim.target = 426.0
+        let sr = ios_bottom_sheet_begin(mut ctx, sh, lay, "Inspector")
+        let btn_r = Rect.new(sr.x, sr.y + 10.0, 140.0, 38.0)
+        mac_push_button_on_layer(mut ctx, LAYER_OVERLAY, "btn_inside_sheet", btn_r, "Tap Me", "", ButtonStyleKind.Prominent, false)
+        ios_bottom_sheet_end(mut ctx, sh)
+        let hit = ctx_hit_test(ctx, Point.new(btn_r.x + 20.0, btn_r.y + 18.0))
+        assert(hit is .Some(hr) && hr.id == "btn_inside_sheet")
+        window_destroy(win)
+    }
+}
+
+test "regression: gesture double-tap distance and triple-tap reset" {
+    // Opus M14 [P21]: distant taps (>44pt) are not double-tap; triple-tap emits only one double-tap
+    let g = GestureState.new()
+    gesture_begin(mut g, 20.0, 20.0, 1.0)
+    assert(gesture_end(mut g, 1.05) == 1u32)
+    gesture_begin(mut g, 350.0, 600.0, 1.15)
+    assert(gesture_end(mut g, 1.20) == 1u32)
+
+    let g2 = GestureState.new()
+    gesture_begin(mut g2, 100.0, 100.0, 1.0)
+    assert(gesture_end(mut g2, 1.05) == 1u32)
+    gesture_begin(mut g2, 102.0, 101.0, 1.15)
+    assert(gesture_end(mut g2, 1.20) == 2u32)
+    gesture_begin(mut g2, 101.0, 100.0, 1.30)
+    assert(gesture_end(mut g2, 1.35) == 1u32) // reset after double-tap
+}
+
+test "regression: swipe row arm return value and cancel" {
+    // Opus L3 & H9: swipe_row_move returns true ONLY when arming (false when un-arming), cancel restores
+    let row = SwipeRowState.new()
+    swipe_row_begin(mut row, 320.0)
+    assert(swipe_row_move(mut row, 100.0)) // crosses -200pt -> armed -> true
+    assert(row.full_swipe_armed)
+    assert(!swipe_row_move(mut row, 200.0)) // un-arms -> must return false
+    assert(!row.full_swipe_armed)
+    swipe_row_cancel(mut row)
+    assert(!row.dragging)
+    assert(!row.archived)
+}
+
+priv fn batch1_launch_speed(frames: bool) -> f32 {
+    let sc = TouchScrollState.new()
+    sc.max_scroll = 50000.0
+    touch_scroll_begin(mut sc, 100.0, 800.0, 0.0)
+    let y: f32 = 800.0
+    let t: f64 = 0.0
+    for _ in 0..16u64 {
+        y = y - 25.0
+        t = t + 1.0 / 60.0
+        let _ = touch_scroll_move(mut sc, 100.0, y, 800.0, t)
+        if frames { let _ = touch_scroll_step(mut sc, 1.0 / 60.0) }
+    }
+    let _ = touch_scroll_end_at(mut sc, t)
+    sc.velocity_y
+}
+
+test "batch1: drawing frames during a drag does not slow the fling and gentle flick matches UIKit" {
+    assert(batch1_launch_speed(false) > 1400.0)
+    assert(batch1_launch_speed(true) > 1200.0)
+
+    // Gentle flick (40pt in 80ms) travels ~285pt (UIScrollViewDecelerationRateNormal)
+    let sc = TouchScrollState.new()
+    sc.max_scroll = 5000.0
+    touch_scroll_begin(mut sc, 100.0, 500.0, 0.0)
+    for i in 1..6u64 {
+        let _ = touch_scroll_move(mut sc, 100.0, 500.0 - i.to_f32() * 8.0, 800.0, i.to_f64() * 0.016)
+        let _ = touch_scroll_step(mut sc, 0.016)
+    }
+    let _ = touch_scroll_end_at(mut sc, 0.08)
+    for _ in 0..240u64 { let _ = touch_scroll_step(mut sc, 1.0 / 60.0) }
+    assert(sc.offset_y > 240.0 && sc.offset_y < 330.0)
+}
+
+test "batch1: popping from the second level animates and interrupted pop stays smooth" {
+    let nav = NavStackState.new()
+    ios_nav_push(mut nav)
+    for _ in 0..200u64 { let _ = ios_nav_step(mut nav, 1.0 / 60.0) }
+    ios_nav_push(mut nav)
+    for _ in 0..200u64 { let _ = ios_nav_step(mut nav, 1.0 / 60.0) }
+    ios_nav_pop(mut nav)
+    assert(nav.depth == 1u32)
+    assert(ios_nav_step(mut nav, 1.0 / 60.0))
+
+    // Interrupting pop mid-way with push reverses smoothly from current position
+    for _ in 0..5u64 { let _ = ios_nav_step(mut nav, 1.0 / 60.0) }
+    let mid_v = nav.pop_anim.value
+    assert(mid_v > 0.1 && mid_v < 0.99)
+    ios_nav_push(mut nav)
+    assert(nav.depth == 2u32)
+    assert((nav.detail_anim.value - mid_v).abs() < 0.05)
+}
+
+test "batch1: UIKit regular width wins on a short window" {
+    assert(!ios_is_compact_for_size_class(956.0, 440.0, SIZE_CLASS_REGULAR))
+    assert(ios_is_compact_for_size_class(852.0, 393.0, SIZE_CLASS_COMPACT))
+    assert(ios_is_compact_for_size_class(852.0, 393.0, SIZE_CLASS_UNSPECIFIED))
+}
+
+test "batch1: sheet keyboard clearance, draw layers and VoiceOver modal isolation" {
+    provide { BkHost } {
+        let cfg = WindowConfig.headless("Sheet A11y & Draw Layer Test", 393.0, 852.0)
+        let win = window_create(cfg)
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 2.0, false, 0.0, win.prefs)
+
+        // Background controls + static text BEFORE sheet opens
+        let _ = ctx_add_text(mut ctx, LAYER_BASE_CHROME, "Background Title", 20.0, 100.0, 16.0, 600u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+        mac_push_button(mut ctx, "bg_btn", Rect.new(20.0, 140.0, 120.0, 34.0), "Background", "", ButtonStyleKind.Bordered, false)
+
+        // Open sheet with keyboard visible (336pt) -> inner rect bottom MUST stay above keyboard top (516pt)
+        let lay = ios_safe_layout(393.0, 852.0, EdgeInsets.new(59.0, 0.0, 34.0, 0.0), 336.0, PLATFORM_IOS)
+        let sh = BottomSheetState.new()
+        sheet_set_detent(mut sh, SHEET_DETENT_MEDIUM, 852.0)
+        sh.height_anim.value = 426.0
+        sh.height_anim.target = 426.0
+        let sr = ios_bottom_sheet_begin(mut ctx, sh, lay, "Inspector")
+        assert(sr.y + sr.h <= 852.0 - 336.0 + 1.0)
+
+        // Controls inside sheet MUST draw on LAYER_OVERLAY (not underneath on BASE_CHROME / GLASS_CHROME)
+        let prev_ov_ui = ctx.ui_layers[LAYER_OVERLAY.to_u64()].len()
+        let ed = TextEditorState.new("Ethiopia", "Origin", false)
+        let _ = mac_text_field(mut ctx, "sheet_tf", Rect.new(sr.x, sr.y + 8.0, sr.w, 30.0), mut ed, false, false)
+        assert(ctx.ui_layers[LAYER_OVERLAY.to_u64()].len() > prev_ov_ui)
+
+        let seg_labels: [str; 2] = ["Info", "Notes"]
+        let prev_ov2 = ctx.ui_layers[LAYER_OVERLAY.to_u64()].len()
+        mac_inspector_segmented(mut ctx, "sheet_seg", Rect.new(sr.x, sr.y + 46.0, sr.w, 28.0), seg_labels, 0u64)
+        assert(ctx.ui_layers[LAYER_OVERLAY.to_u64()].len() > prev_ov2)
+
+        // Switch lift-lens inside sheet stays on LAYER_OVERLAY (does NOT drop to LAYER_GLASS_CHROME!)
+        let prev_gc = ctx.ui_layers[LAYER_GLASS_CHROME.to_u64()].len()
+        mac_switch(mut ctx, "sheet_sw", "Active", Rect.new(sr.x, sr.y + 84.0, 54.0, 24.0), true, 1.0, 1.0, false, false)
+        assert(ctx.ui_layers[LAYER_GLASS_CHROME.to_u64()].len() == prev_gc)
+
+        ios_bottom_sheet_end(mut ctx, sh)
+
+        // Background button behind open sheet MUST NOT be reachable via VoiceOver AX lookup!
+        assert(ctx_find_hit_by_ax_id(ctx, fnv1a_u32("bg_btn")) is .None)
+        assert(ctx_find_hit_by_ax_id(ctx, fnv1a_u32("sheet_sw")) is .Some(_))
+
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "batch2: iOS Dynamic Type scaling, ios_list_row_height stacking & compact nav/tab chrome" {
+    provide { BkHost } {
+        let cfg = WindowConfig.headless("Batch2 Dynamic Type", 393.0, 852.0)
+        let win = window_create(cfg)
+        let ctx = RenderContext.new(win.handle)
+
+        // Default Large (1.0x) row height stays compact (~48-56pt)
+        ctx_set_dynamic_type_scale(mut ctx, 1.0)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, false, 0.0, win.prefs)
+        let h_default = ios_list_row_height(mut ctx, "Origin", "", "Ethiopia", 361.0)
+        assert(h_default >= 48.0 && h_default <= 60.0)
+        let lay = ios_safe_layout(393.0, 852.0, EdgeInsets.new(59.0, 0.0, 34.0, 0.0), 0.0, PLATFORM_IOS)
+        let nav_top_1x = ios_nav_bar(mut ctx, lay, "Inbox", "", "", 0.0, "", "", "")
+
+        // Accessibility Large (1.94x) grows substantially and stacks value under title
+        ctx_set_dynamic_type_scale(mut ctx, 1.94)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, false, 0.0, win.prefs)
+        let h_ax_large = ios_list_row_height(mut ctx, "Origin", "", "Ethiopia", 361.0)
+        assert(h_ax_large > 95.0)
+        let nav_top_ax = ios_nav_bar(mut ctx, lay, "Inbox", "", "", 0.0, "", "", "")
+        // Nav bar grows only modestly (capped at 1.25x like UIKit)
+        assert(nav_top_ax - nav_top_1x < 24.0)
+
+        // Draw stacked row and verify title appears above value AND precedes value in a11y tree
+        let row_r = Rect.new(16.0, 120.0, 361.0, h_ax_large)
+        ios_list_row(mut ctx, "", row_r, "", Color.clear(), "Origin", "", "Ethiopia", false, false)
+        let origin_y: f32 = -1.0
+        let eth_y: f32 = -1.0
+        let origin_i: i64 = -1i64
+        let eth_i: i64 = -1i64
+        for i in 0..ctx.hit_regions.len() {
+            let hr = ctx.hit_regions[i].clone()
+            if hr.label == "Origin" { origin_y = hr.rect.y; origin_i = i.to_i64() }
+            if hr.label == "Ethiopia" { eth_y = hr.rect.y; eth_i = i.to_i64() }
+        }
+        assert(origin_i >= 0i64 && eth_i > origin_i)
+        assert(eth_y > origin_y + 20.0) // Value stacked vertically BELOW title!
+
+        // Largest Accessibility AX5 (3.12x -> clamped 2.45x) grows even taller with zero clipping
+        ctx_set_dynamic_type_scale(mut ctx, 3.12)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, false, 0.0, win.prefs)
+        let h_ax5 = ios_list_row_height_ex(mut ctx, "Liquid Glass Bottom Sheet", "Draggable .medium / .large detents", "Open", true, true, 361.0)
+        assert(h_ax5 > h_ax_large + 50.0)
+        assert(ios_search_bar_height(ctx) > 52.0)
+
+        window_destroy(win)
+    }
+}
+
+test "round2_item1: hosted iOS text input clipping, nav/tab occlusion, sheet isolation, VoiceOver order, recycled rows & keyboard avoidance" {
+    provide { BkHost } {
+        let cfg = WindowConfig.headless("Round2 Hosted Text", 393.0, 852.0)
+        let win = window_create(cfg)
+        let ctx = RenderContext.new(win.handle)
+        let lay = ios_safe_layout(393.0, 852.0, EdgeInsets.new(59.0, 0.0, 34.0, 0.0), 0.0, PLATFORM_IOS)
+
+        // 1. Dynamic Type scaling + config flags (secure, multiline, keyboard/return/content/autocorrect/autocap/clear)
+        ctx_set_dynamic_type_scale(mut ctx, 1.0)
+        let h_1x = ios_text_field_height(ctx, 17.0)
+        assert(h_1x >= 44.0 && h_1x <= 48.0)
+        ctx_set_dynamic_type_scale(mut ctx, 1.94)
+        assert(ios_text_field_height(ctx, 17.0) > h_1x + 15.0)
+        ctx_set_dynamic_type_scale(mut ctx, 1.0)
+
+        // 2. Scroll clipping + nav/tab occlusion + VoiceOver reading order between rows
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+        let area = Rect.new(0.0, 120.0, 393.0, 650.0)
+        ctx_push_clip(mut ctx, area)
+        ios_list_row(mut ctx, "row_0", Rect.new(16.0, 140.0, 361.0, 52.0), "", Color.clear(), "First Row", "", "", false, true)
+        let st_part = IOSTextFieldState.new("Partially Clipped")
+        let tf_cfg = IOSTextFieldConfig.new("Name")
+        tf_cfg.keyboard_type = KB_EMAIL
+        tf_cfg.return_key = RET_SEND
+        tf_cfg.content_type = CONTENT_EMAIL
+        tf_cfg.secure = true
+        tf_cfg.autocorrect = AUTOCORRECT_NO
+        tf_cfg.autocap = AUTOCAP_WORDS
+        tf_cfg.clear_button = CLEAR_ALWAYS
+        // Starts at y=104 (16pt above clip area top 120) -> must clip to y=120, h=28!
+        let _ = ios_text_field(mut ctx, "tf_top", Rect.new(16.0, 104.0, 361.0, 44.0), mut st_part, tf_cfg)
+
+        let st_mid = IOSTextFieldState.new("Middle Visible")
+        let mid_cfg = IOSTextFieldConfig.new("Middle")
+        let _ = ios_text_field(mut ctx, "tf_mid", Rect.new(16.0, 220.0, 361.0, 44.0), mut st_mid, mid_cfg)
+
+        let st_gone = IOSTextFieldState.new("Scrolled Past Top")
+        let _ = ios_text_field(mut ctx, "tf_gone", Rect.new(16.0, 20.0, 361.0, 44.0), mut st_gone, mid_cfg)
+
+        let st_notes = IOSTextFieldState.new("Line 1\nLine 2")
+        let notes_cfg = IOSTextFieldConfig.multiline("Notes")
+        let _ = ios_text_view(mut ctx, "tv_notes", Rect.new(16.0, 300.0, 361.0, 96.0), mut st_notes, notes_cfg)
+
+        // Field sitting under the floating bottom tab bar (y=791..853) WITHOUT scroll clip!
+        ios_list_row(mut ctx, "row_2", Rect.new(16.0, 420.0, 361.0, 52.0), "", Color.clear(), "After Rows", "", "", false, false)
+        ctx_pop_clip(mut ctx)
+
+        let st_under_tab = IOSTextFieldState.new("Behind Tab Bar")
+        let _ = ios_text_field(mut ctx, "tf_under_tab", Rect.new(16.0, 795.0, 361.0, 44.0), mut st_under_tab, mid_cfg)
+
+        let tlabels: [str; 3] = ["Beans", "Brews", "Settings"]
+        let tsyms: [str; 3] = ["cup.and.saucer.fill", "flame.fill", "gearshape.fill"]
+        let tbadges: [u32; 3] = [0u32, 0u32, 0u32]
+        ios_tab_bar(mut ctx, lay, "tab", tlabels, tsyms, tbadges, 0u64, 0.0)
+
+        ctx_resolve_native_text_layout(mut ctx)
+        assert(ctx.native_text_fields.len() == 5u64)
+
+        // tf_top clipped cleanly to area.y = 120, h = 28 (not floating above scroll area!)
+        let f_top = ctx.native_text_fields[0]
+        assert((f_top.flags & NTF_OCCLUDED) == 0u32)
+        assert((f_top.flags & NTF_SECURE) != 0u32)
+        assert(f_top.keyboard_type == KB_EMAIL && f_top.return_key_type == RET_SEND && f_top.content_type == CONTENT_EMAIL)
+        assert(f_top.autocorrect == AUTOCORRECT_NO && f_top.autocap == AUTOCAP_WORDS && f_top.clear_mode == CLEAR_ALWAYS)
+        assert((f_top.clip_y - 120.0).abs() < 0.5 && (f_top.clip_h - 28.0).abs() < 0.5)
+
+        // tf_mid fully visible, unoccluded
+        let f_mid = ctx.native_text_fields[1]
+        assert((f_mid.flags & NTF_OCCLUDED) == 0u32)
+        assert((f_mid.clip_y - 220.0).abs() < 0.5 && (f_mid.clip_h - 44.0).abs() < 0.5)
+
+        // tf_gone completely above clip area -> occluded!
+        assert((ctx.native_text_fields[2].flags & NTF_OCCLUDED) != 0u32)
+
+        // tv_notes multiline flag set!
+        assert((ctx.native_text_fields[3].flags & NTF_MULTILINE) != 0u32)
+
+        // tf_under_tab overlapped by floating Liquid Glass tab bar -> emits rounded occluder(s)!
+        let f_tab = ctx.native_text_fields[4]
+        assert(f_tab.occ_count > 0u32)
+
+        // VoiceOver reading order: row_0 < tf_mid < tv_notes < row_2 < tab_0 (each appears ONCE!)
+        let i_r0: i64 = -1i64
+        let i_mid: i64 = -1i64
+        let i_notes: i64 = -1i64
+        let i_r2: i64 = -1i64
+        let i_tab: i64 = -1i64
+        let mid_count: u32 = 0u32
+        for i in 0..ctx.hit_regions.len() {
+            let hr = ctx.hit_regions[i].clone()
+            if hr.id == "row_0" { i_r0 = i.to_i64() }
+            if hr.id == "tf_mid" { i_mid = i.to_i64(); mid_count = mid_count + 1u32 }
+            if hr.id == "tv_notes" { i_notes = i.to_i64() }
+            if hr.id == "row_2" { i_r2 = i.to_i64() }
+            if hr.id == "tab_0" { i_tab = i.to_i64() }
+        }
+        assert(mid_count == 1u32)
+        assert(i_r0 >= 0i64 && i_r0 < i_mid && i_mid < i_notes && i_notes < i_r2 && i_r2 < i_tab)
+
+        // 3. Sheet covers background UITextField while hosting its own UITextField unoccluded!
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+        let _ = ios_text_field(mut ctx, "bg_field", Rect.new(16.0, 200.0, 361.0, 44.0), mut st_mid, mid_cfg)
+        let sh = BottomSheetState.new()
+        sh.detent = SHEET_DETENT_LARGE
+        sh.height_anim.value = 760.0
+        sh.height_anim.target = 760.0
+        let sh_r = ios_bottom_sheet_begin_form(mut ctx, sh, lay, "New Bean", "sh_close", "sh_ok", "checkmark", true)
+        let st_sh = IOSTextFieldState.new("Inside Sheet")
+        let _ = ios_text_field(mut ctx, "sh_field", Rect.new(sh_r.x, sh_r.y + 20.0, sh_r.w, 44.0), mut st_sh, mid_cfg)
+        ios_bottom_sheet_end(mut ctx, sh)
+        ctx_resolve_native_text_layout(mut ctx)
+        assert(ctx.native_text_fields.len() == 2u64)
+        assert((ctx.native_text_fields[0].flags & NTF_OCCLUDED) != 0u32) // bg_field occluded by sheet!
+        assert((ctx.native_text_fields[1].flags & NTF_OCCLUDED) == 0u32) // sh_field visible inside sheet!
+
+        // 4. Recycled row text replacement automatically sets NTF_FORCE_TEXT (no stale row text!)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+        let st_rec = IOSTextFieldState.new("Ethiopia")
+        let _ = ios_text_field(mut ctx, "row_slot_0", Rect.new(16.0, 150.0, 361.0, 44.0), mut st_rec, mid_cfg)
+        ctx_resolve_native_text_layout(mut ctx)
+        assert((ctx.native_text_fields[0].flags & NTF_FORCE_TEXT) != 0u32) // initial mount
+        // Frame 2: unchanged -> no forced overwrite while typing
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+        let _ = ios_text_field(mut ctx, "row_slot_0", Rect.new(16.0, 150.0, 361.0, 44.0), mut st_rec, mid_cfg)
+        ctx_resolve_native_text_layout(mut ctx)
+        assert((ctx.native_text_fields[0].flags & NTF_FORCE_TEXT) == 0u32)
+        // Frame 3: recycled to another row's data -> forces immediate update!
+        st_rec.text = "Kenya"
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+        let _ = ios_text_field(mut ctx, "row_slot_0", Rect.new(16.0, 150.0, 361.0, 44.0), mut st_rec, mid_cfg)
+        ctx_resolve_native_text_layout(mut ctx)
+        assert((ctx.native_text_fields[0].flags & NTF_FORCE_TEXT) != 0u32)
+
+        // 5. Keyboard avoidance (portrait, landscape, Duo) keeps focused field above keyboard
+        let lay_kb = ios_safe_layout(393.0, 852.0, EdgeInsets.new(59.0, 0.0, 34.0, 0.0), 336.0, PLATFORM_IOS)
+        let kb_area = ios_content_rect(lay_kb, 48.0, 0.0)
+        // kb_area bottom is 852 - 336 = 516; field at y=600..644 needs 644 + 12 - 516 = 140pt scroll!
+        let sc = TouchScrollState.new()
+        sc.max_scroll = 400.0
+        assert(touch_scroll_ensure_visible(mut sc, Rect.new(16.0, 600.0, 361.0, 44.0), kb_area, 12.0))
+        assert((sc.offset_y - 140.0).abs() < 1.0)
+        assert((ios_keyboard_avoid_offset(Rect.new(16.0, 600.0, 361.0, 44.0), lay_kb, 12.0) - 140.0).abs() < 1.0)
+
+        // 6. ScrollEdgePocket soft top gradient fade occluder (radius_pt < 0.0) under nav bar!
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+        let _ = ios_nav_bar(mut ctx, lay, "Search", "", "", 60.0, "", "", "")
+        // scroll_pocket cutoff_pt is top_y(59) + 48 + 12 = 119; field at y=112..156 overlaps fade zone [105, 143]!
+        let st_fade = IOSTextFieldState.new("Fading Under Nav")
+        let _ = ios_text_field(mut ctx, "tf_fade", Rect.new(16.0, 112.0, 361.0, 44.0), mut st_fade, mid_cfg)
+        ctx_resolve_native_text_layout(mut ctx)
+        assert(ctx.native_text_fields.len() == 1u64)
+        assert((ctx.native_text_fields[0].flags & NTF_OCCLUDED) == 0u32)
+        assert(ctx.native_text_fields[0].occ_count >= 1u32)
+        let found_soft_fade = false
+        for oi in 0..ctx.native_text_occluders.len() {
+            if ctx.native_text_occluders[oi].radius_pt < 0.0 { found_soft_fade = true }
+        }
+        assert(found_soft_fade)
+
+        window_destroy(win)
+    }
+}
+
+test "round2_pra: hosted native UIScrollView regions, multi-pane Duo, chrome occlusion, sheet stacking & programmatic scroll" {
+    provide { BkHost } {
+        let cfg = WindowConfig.headless("Hosted UIScrollView", 940.0, 678.0)
+        let win = window_create(cfg)
+        let ctx = RenderContext.new(win.handle)
+        let lay_phone = ios_safe_layout(393.0, 852.0, EdgeInsets.new(59.0, 0.0, 34.0, 0.0), 0.0, PLATFORM_IOS)
+
+        // 1. Full-bleed scroll region with hard header edge, refresh control, interactive KB dismiss & 100k-row f64 content_h
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+        let sc = TouchScrollState.new()
+        let scfg = HostedScrollConfig.vertical()
+        scfg.inset_top = 107.0
+        scfg.inset_bottom = 96.0
+        scfg.top_edge_style = SCROLL_EDGE_HARD
+        scfg.bottom_edge_style = SCROLL_EDGE_SOFT
+        scfg.refresh_control = true
+        scfg.paging_enabled = false
+        scfg.kb_dismiss_mode = KB_DISMISS_INTERACTIVE
+        let _ = ios_scroll_region(mut ctx, "beans_list", Rect.new(0.0, 0.0, 393.0, 852.0), 6000000.0, scfg, mut sc)
+        // Content row (z=24) inside scroll region must NOT become a scroll occluder,
+        // while nav bar button (z=70) and tab bar (z=75) MUST become scroll occluders!
+        ios_list_row(mut ctx, "row_0", Rect.new(16.0, 140.0, 361.0, 60.0), "", Color.clear(), "Ethiopia", "Washed", "250 g", true, false)
+        let _ = ios_nav_bar(mut ctx, lay_phone, "Beans", "", "", 0.0, "plus", "btn_add", "Add")
+        let lbls: [str; 3] = ["Beans", "Brews", "Settings"]
+        let syms: [str; 3] = ["cup.and.saucer", "flame", "gear"]
+        let bdg: [u32; 3] = [0u32, 0u32, 0u32]
+        ios_tab_bar(mut ctx, lay_phone, "tb", lbls, syms, bdg, 0u64, 0.0)
+
+        ctx_resolve_native_scroll_layout(mut ctx)
+        assert(ctx.native_scroll_regions.len() == 1u64)
+        let sr = ctx.native_scroll_regions[0]
+        assert((sr.flags & NSV_BOUNCE_Y) != 0u32)
+        assert((sr.flags & NSV_SHOW_IND_Y) != 0u32)
+        assert((sr.flags & NSV_REFRESH_CTRL) != 0u32)
+        assert((sr.flags & NSV_SCROLLS_TO_TOP) != 0u32)
+        assert((sr.flags & NSV_OCCLUDED) == 0u32)
+        assert(sr.top_edge_style == SCROLL_EDGE_HARD && sr.bottom_edge_style == SCROLL_EDGE_SOFT)
+        assert(sr.kb_dismiss_mode == KB_DISMISS_INTERACTIVE)
+        assert((sr.content_h - 6000000.0).abs() < 0.5)
+        // Exactly 4 higher-z chrome occluders (btn_add + tb_0 + tb_1 + tb_2), ZERO rows!
+        assert(sr.occ_count == 4u32)
+
+        // 2. Programmatic scroll (scroll to row, scroll to top, direct offset mutation) propagates NSV_SET_OFFSET!
+        touch_scroll_to_row(mut sc, 1200.0, 60.0, 649.0, true)
+        assert((sc.offset_y_f64 - (1260.0 - 649.0)).abs() < 0.5)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+        let _ = ios_scroll_region(mut ctx, "beans_list", Rect.new(0.0, 0.0, 393.0, 852.0), 6000000.0, scfg, mut sc)
+        ctx_resolve_native_scroll_layout(mut ctx)
+        assert((ctx.native_scroll_regions[0].flags & NSV_SET_OFFSET) != 0u32)
+        assert((ctx.native_scroll_regions[0].flags & NSV_SET_ANIMATED) != 0u32)
+        assert((ctx.native_scroll_regions[0].set_offset_y - (1260.0 - 649.0)).abs() < 0.5)
+
+        touch_scroll_to_top(mut sc)
+        assert(sc.offset_y_f64.abs() < 0.01)
+
+        // 3. Multiple simultaneous scroll views (Duo split: list + detail) AND modal sheet occlusion!
+        ctx_begin_frame(mut ctx, win.handle, 940.0, 678.0, 3.0, true, 0.0, win.prefs)
+        let sc_l = TouchScrollState.new()
+        let sc_r = TouchScrollState.new()
+        let _ = ios_scroll_region(mut ctx, "duo_list", Rect.new(0.0, 0.0, 360.0, 678.0), 4000.0, scfg, mut sc_l)
+        let _ = ios_scroll_region(mut ctx, "duo_detail", Rect.new(360.0, 0.0, 504.0, 678.0), 2500.0, scfg, mut sc_r)
+        ctx_resolve_native_scroll_layout(mut ctx)
+        assert(ctx.native_scroll_regions.len() == 2u64)
+        assert(ctx.native_scroll_regions[0].scroll_id != ctx.native_scroll_regions[1].scroll_id)
+        assert((ctx.native_scroll_regions[0].flags & NSV_OCCLUDED) == 0u32)
+        assert((ctx.native_scroll_regions[1].flags & NSV_OCCLUDED) == 0u32)
+
+        // Open a bottom sheet with its own inner scroll view -> background scroll views become NSV_OCCLUDED,
+        // while the sheet's inner scroll view stays active at higher z!
+        let sh = BottomSheetState.new()
+        sh.detent = SHEET_DETENT_LARGE
+        sh.height_anim.value = 600.0
+        sh.height_anim.target = 600.0
+        let lay_duo = ios_safe_layout(940.0, 678.0, EdgeInsets.new(0.0, 0.0, 21.0, 76.0), 0.0, PLATFORM_IOS)
+        let sh_r = ios_bottom_sheet_begin_form(mut ctx, sh, lay_duo, "Edit", "c", "ok", "checkmark", true)
+        let sc_sh = TouchScrollState.new()
+        let _ = ios_scroll_region(mut ctx, "sheet_scroll", sh_r, 1400.0, scfg, mut sc_sh)
+        ios_bottom_sheet_end(mut ctx, sh)
+        ctx_resolve_native_scroll_layout(mut ctx)
+        assert(ctx.native_scroll_regions.len() == 3u64)
+        assert((ctx.native_scroll_regions[0].flags & NSV_OCCLUDED) != 0u32) // duo_list occluded!
+        assert((ctx.native_scroll_regions[1].flags & NSV_OCCLUDED) != 0u32) // duo_detail occluded!
+        assert((ctx.native_scroll_regions[2].flags & NSV_OCCLUDED) == 0u32) // sheet_scroll active!
+        assert(ctx.native_scroll_regions[2].z_index > ctx.native_scroll_regions[0].z_index)
+
+        window_destroy(win)
+    }
+}
+
+test "round2_pra_fixes: offset restore on recreation, row tap fade 0.30/1.0, slider scroll-passthrough & active-drag shift" {
+    provide { BkHost } {
+        let cfg = WindowConfig.headless("Hosted UIScrollView Fixes", 393.0, 852.0)
+        let win = window_create(cfg)
+        let ctx = RenderContext.new(win.handle)
+        let scfg = HostedScrollConfig.vertical()
+
+        // 1. Offset restore on scroll view recreation (coming back from a detail page must NOT jump to 0!)
+        let sc = TouchScrollState.new()
+        sc.offset_y = 420.0
+        sc.offset_y_f64 = 420.0
+        sc.offset_x = 12.0
+        sc.offset_x_f64 = 12.0
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 1.0, win.prefs)
+        let _ = ios_scroll_region(mut ctx, "beans_list", Rect.new(0.0, 0.0, 393.0, 852.0), 3000.0, scfg, mut sc)
+        ctx_resolve_native_scroll_layout(mut ctx)
+        assert(ctx.native_scroll_regions.len() == 1u64)
+        assert((ctx.native_scroll_regions[0].flags & NSV_SET_OFFSET) != 0u32)
+        assert((ctx.native_scroll_regions[0].flags & NSV_SET_ANIMATED) == 0u32)
+        assert((ctx.native_scroll_regions[0].set_offset_y - 420.0).abs() < 0.01)
+        assert((ctx.native_scroll_regions[0].set_offset_x - 12.0).abs() < 0.01)
+        assert((sc.offset_y_f64 - 420.0).abs() < 0.01)
+
+        // 2. Row quick-tap highlight peaks at 1.0 on tap frame and smoothly fades out on Apple's 0.30, 1.0 spring
+        ctx_trigger_row_highlight(mut ctx, "row_ethiopia")
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 1.016, win.prefs)
+        let a0 = ctx_row_highlight_alpha(mut ctx, "row_ethiopia")
+        assert((a0 - 1.0).abs() < 0.01) // first frame after tap shows full highlight!
+        assert(ctx_has_active_animations(ctx))
+        // Step ~150ms (10 frames at 15ms): highlight should be mid-fade (strictly between 0.05 and 0.90)
+        for fi in 1..11u64 {
+            let t = 1.016 + fi.to_f32() * 0.015
+            ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, t, win.prefs)
+        }
+        let a_mid = ctx_row_highlight_alpha(mut ctx, "row_ethiopia")
+        assert(a_mid > 0.05 && a_mid < 0.90)
+        // Step another 600ms: settles cleanly to 0
+        for fi in 0..40u64 {
+            let t = 1.18 + fi.to_f32() * 0.015
+            ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, t, win.prefs)
+        }
+        let a_end = ctx_row_highlight_alpha(mut ctx, "row_ethiopia")
+        assert(a_end < 0.01)
+        assert(!ctx_has_active_animations(ctx))
+
+        // While UIKit shows the grey of the pressed row, the page draws none of its own, then or after it
+        ctx_trigger_row_highlight(mut ctx, "row_ethiopia")
+        ctx.surface_flags = SURFACE_ROW_PRESS
+        assert(ctx_row_highlight_alpha(mut ctx, "row_ethiopia") == 0.0)
+        ctx.surface_flags = 0u32
+        assert(ctx_row_highlight_alpha(mut ctx, "row_ethiopia") == 0.0)
+
+        // 3. Sliders, steppers & no_scroll_cancel controls inside a scroll region are excluded from UIScrollView hitTest:
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 2.0, win.prefs)
+        let sc2 = TouchScrollState.new()
+        let _ = ios_scroll_region(mut ctx, "settings_scroll", Rect.new(0.0, 0.0, 393.0, 852.0), 1600.0, scfg, mut sc2)
+        ios_list_row(mut ctx, "plain_row", Rect.new(16.0, 120.0, 361.0, 56.0), "", Color.clear(), "Plain Row", "", "", true, false)
+        ios_slider(mut ctx, LAYER_BASE_CHROME, "roast_slider", "Roast", Rect.new(20.0, 220.0, 320.0, 32.0), 0.5, Color.rgb(0.0, 0.48, 1.0))
+        let custom_drag = HitRegion.new("custom_knob", Rect.new(20.0, 300.0, 120.0, 44.0), 30, AX_ROLE_BUTTON, "Drag Knob")
+        custom_drag.no_scroll_cancel = true
+        ctx_add_hit(mut ctx, custom_drag)
+        ctx_resolve_native_scroll_layout(mut ctx)
+        assert(ctx.native_scroll_regions.len() == 1u64)
+        // Slider + custom no_scroll_cancel control become occluders; plain_row does NOT!
+        assert(ctx.native_scroll_regions[0].occ_count == 2u32)
+
+        // On an iPhone the slider and the stepper are UIKit's own and lie inside the scroll view, so a finger reaches them there.
+        // Only what the app draws itself stands in the way, also when it lies above the slider.
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 2.008, win.prefs)
+        ctx.is_ios_platform = true
+        let sc_ios = TouchScrollState.new()
+        let _ = ios_scroll_region(mut ctx, "settings_scroll", Rect.new(0.0, 0.0, 393.0, 852.0), 1600.0, scfg, mut sc_ios)
+        ios_slider(mut ctx, LAYER_BASE_CHROME, "roast_slider", "Roast", Rect.new(20.0, 220.0, 320.0, 32.0), 0.5, Color.rgb(0.0, 0.48, 1.0))
+        let dose: f64 = 18.0
+        let _ = ios_stepper(mut ctx, LAYER_BASE_CHROME, "dose", "Dose", 270.0, 300.0, mut dose, 10.0, 30.0, 0.5, false)
+        ctx_resolve_native_scroll_layout(mut ctx)
+        assert(ctx.native_scroll_regions[0].occ_count == 0u32)
+        ctx_add_hit(mut ctx, HitRegion.new("own_bar", Rect.new(0.0, 210.0, 393.0, 60.0), 70, AX_ROLE_BUTTON, "Play"))
+        ctx_add_hit(mut ctx, custom_drag)
+        ctx_resolve_native_scroll_layout(mut ctx)
+        assert(ctx.native_scroll_regions[0].occ_count == 2u32)
+        assert(ctx.native_scroll_occluders[0].y == 210.0 && ctx.native_scroll_occluders[0].h == 60.0)
+        ctx.is_ios_platform = false
+
+        // 4. Relative offset shift (`touch_scroll_shift` & `ios_scroll_region_shift`) emits NSV_SHIFT_OFFSET cleanly
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 2.016, win.prefs)
+        let sc3 = TouchScrollState.new()
+        let _ = ios_scroll_region(mut ctx, "var_list", Rect.new(0.0, 0.0, 393.0, 852.0), 5000.0, scfg, mut sc3)
+        // Same-frame shift after ios_scroll_region (e.g. varlist_set_height_anchored measured a taller row above viewport)
+        ios_scroll_region_shift(mut ctx, "var_list", mut sc3, 38.5)
+        ctx_resolve_native_scroll_layout(mut ctx)
+        assert((ctx.native_scroll_regions[0].flags & NSV_SHIFT_OFFSET) != 0u32)
+        assert((ctx.native_scroll_regions[0].set_offset_y - 38.5).abs() < 0.01)
+        assert((sc3.offset_y_f64 - 38.5).abs() < 0.01)
+
+        // touch_scroll_shift accumulates across multiple calls before next sync
+        let sc4 = TouchScrollState.new()
+        touch_scroll_shift(mut sc4, 15.0)
+        touch_scroll_shift(mut sc4, 22.5)
+        assert((sc4.offset_y_f64 - 37.5).abs() < 0.01)
+        assert((sc4.pending_shift_y - 37.5).abs() < 0.01)
+
+        window_destroy(win)
+    }
+}
+
+test "round2_prb: HostedBarsBuilder nav stack, symbol/menu/tinted buttons, tabs, search tab, accessory & interactive pop" {
+    provide { BkHost } {
+        let cfg = WindowConfig.headless("Hosted Bars PR B", 393.0, 852.0)
+        let win = window_create(cfg)
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+
+        let b = HostedBarsBuilder.new()
+        hosted_bars_enable_nav(mut b, true, false)
+        hosted_bars_set_nav_tint(mut b, Color.hex(0xE2407F, 1.0))
+
+        // Level 0: Root ("Beans") with Add button + Sort UIMenu button
+        hosted_bars_push_level(mut b, "Beans", "14 Coffees", "Beans", HNAV_LARGE_ALWAYS)
+        let sort_menu = ContextMenuBuilder.new()
+        ctx_menu_checked_symbol(mut sort_menu, 101u32, "Name", "textformat", true)
+        ctx_menu_item_ex(mut sort_menu, 102u32, "Roast", "flame", false, false, false)
+        ctx_menu_separator(mut sort_menu)
+        ctx_menu_destructive(mut sort_menu, 103u32, "Clear All", "trash")
+        hosted_bars_add_menu_button(mut b, 10u32, "Sort", "arrow.up.arrow.down", true, sort_menu)
+        hosted_bars_add_button_tinted(mut b, 11u32, "Add", "plus", true, true, false, Color.hex(0xE2407F, 1.0))
+
+        // Level 1: Detail ("Ethiopia Yirgacheffe") with inline title + Share button (back button long-press shows "Beans"!)
+        hosted_bars_push_level(mut b, "Ethiopia Yirgacheffe", "", "", HNAV_LARGE_NEVER)
+        hosted_bars_add_button(mut b, 20u32, "Share", "square.and.arrow.up", true, false, false)
+        hosted_bars_set_interactive_pop(mut b, true, 0.42, false, false)
+
+        // Tabs + Search tab + Mini-player UITabAccessory + minimize on scroll down
+        hosted_bars_enable_tabs(mut b, 0u32, HTAB_MIN_ON_SCROLL_DOWN, false)
+        hosted_bars_set_tab_tint(mut b, Color.hex(0xE2407F, 1.0))
+        hosted_bars_add_tab(mut b, 0u32, "Library", "music.note.list", "3")
+        hosted_bars_add_owned_tab(mut b, 1u32, 487u32, "Albums", "square.stack", "")
+        hosted_bars_add_search_tab(mut b, 2u32)
+        hosted_bars_set_accessory(mut b, "Houdini", "Dua Lipa", "play.fill", 1u32, "forward.fill", 2u32)
+
+        assert(b.levels.len() == 2u64)
+        assert(b.levels[0].btn_count == 2u32 && b.levels[1].btn_count == 1u32)
+        assert(b.buttons.len() == 3u64)
+        assert((b.buttons[0].flags & HNAV_BTN_HAS_MENU) != 0u32 && b.buttons[0].menu_count == 4u32)
+        assert((b.buttons[1].flags & (HNAV_BTN_HAS_TINT | HNAV_BTN_PROMINENT)) == (HNAV_BTN_HAS_TINT | HNAV_BTN_PROMINENT))
+        assert(std.mem.size_of<HostedTabItemC>() == 36u64 && std.mem.size_of<Event>() == 56u64)
+        assert(b.tabs.len() == 3u64 && (b.tabs[2].flags & HTAB_ITEM_SEARCH) != 0u32)
+        assert(b.tabs[0].owner_token == 0u32 && b.tabs[1].owner_token == 487u32 && b.tabs[2].owner_token == 0u32)
+        assert((b.cfg.tab_flags & (HTAB_ENABLED | HTAB_HAS_ACCESSORY | HTAB_HAS_TINT)) == (HTAB_ENABLED | HTAB_HAS_ACCESSORY | HTAB_HAS_TINT))
+        assert(b.cfg.tab_minimize_behavior == HTAB_MIN_ON_SCROLL_DOWN)
+        assert((b.cfg.nav_flags & HNAV_INTERACTIVE_POP) != 0u32 && (b.cfg.swipe_back_progress - 0.42).abs() < 0.001)
+
+        // Sync cleanly over FFI & verify VoiceOver emits zero duplicate bar regions from Blood side
+        let lay = ios_hosted_bars_sync(mut ctx, b)
+        assert(lay.hosted_nav_active == 0u32) // headless macOS host stub
+        assert(ctx.hit_regions.len() == 0u64) // no duplicate drawn bar buttons!
+
+        ios_hosted_bars_disable(mut ctx)
+        window_destroy(win)
+    }
+}
+
+test "round2_prc: Apple MOTION.md springs (sheet caspring, tab lens, switch/slider swell, swipe-open, mid-screen swipe-back)" {
+    provide { BkHost } {
+        let cfg = WindowConfig.headless("Apple Motion Springs PR C", 393.0, 852.0)
+        let win = window_create(cfg)
+        let ctx = RenderContext.new(win.handle)
+
+        // 1. Sheet opening CASpringAnimation(mass=3, stiffness=1000, damping=500):
+        //    matches QuartzCore's exact 0.5448 @ 100ms, 0.9420 @ 250ms, 0.9989 @ 500ms!
+        let sh_s = Spring1D.ios_sheet_open(0.0)
+        spring_set_target(mut sh_s, 1.0)
+        for _ in 0..10u64 { let _ = spring_step(mut sh_s, 0.01) } // 100ms
+        assert((sh_s.value - 0.5448).abs() < 0.015)
+        for _ in 0..15u64 { let _ = spring_step(mut sh_s, 0.01) } // 250ms
+        assert((sh_s.value - 0.9420).abs() < 0.015)
+        for _ in 0..25u64 { let _ = spring_step(mut sh_s, 0.01) } // 500ms
+        assert(sh_s.value > 0.995 && sh_s.value <= 1.001)
+
+        // Distinct BottomSheetState springs for open, dismiss (keeping drag velocity), and snap-back
+        let sh = BottomSheetState.new()
+        sheet_set_detent(mut sh, SHEET_DETENT_LARGE, 852.0)
+        assert((sh.height_anim.stiffness - 333.333).abs() < 1.0)
+        sheet_drag_begin(mut sh, 100.0)
+        sheet_drag_move_at(mut sh, 260.0, 852.0, 1.0)
+        sheet_drag_move_at(mut sh, 340.0, 852.0, 1.05) // fast downward flick (-1600 pt/s height vel)
+        let next_d = sheet_drag_end(mut sh, 852.0)
+        assert(next_d == SHEET_DETENT_CLOSED)
+        assert(sh.height_anim.velocity < -200.0) // kept finger's downward speed!
+
+        // 2. Drawn tab lens (`Spring1D.ios_tab_lens`: 0.41, 0.71): ~76% @ 137ms, ~4% overshoot
+        let tl = Spring1D.ios_tab_lens(0.0)
+        spring_set_target(mut tl, 1.0)
+        let tl_137: f64 = 0.0
+        let tl_peak: f64 = 0.0
+        for fi in 1..600u64 {
+            let _ = spring_step(mut tl, 0.001)
+            if fi == 137u64 { tl_137 = tl.value }
+            if tl.value > tl_peak { tl_peak = tl.value }
+        }
+        assert((tl_137 - 0.76).abs() < 0.025)
+        assert(tl_peak > 1.03 && tl_peak < 1.055)
+
+        // 3. Switch built-in drawn fallback motion (`0.30, 1.1` zero-overshoot center slide +
+        //    `0.22, 0.65` swell -> ~60x39, then at 230ms `0.48, 0.65` back down dipping to ~35.6x23.6)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 1.0, win.prefs)
+        ios_switch_drawn(mut ctx, LAYER_BASE_CHROME, "sw_test", "Auto", 20.0, 100.0, false, 0.0)
+        let max_slide: f32 = 0.0
+        let max_kw: f32 = 0.0
+        let max_kh: f32 = 0.0
+        let min_kw_after: f32 = 100.0
+        for fi in 1..90u64 {
+            let t = 1.0 + fi.to_f32() * 0.01
+            ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, t, win.prefs)
+            let (sl, _, kw, kh) = ctx_ios_switch_motion(mut ctx, "sw_test", true, false)
+            if sl > max_slide { max_slide = sl }
+            if kw > max_kw { max_kw = kw }
+            if kh > max_kh { max_kh = kh }
+            if fi > 30u64 && kw < min_kw_after { min_kw_after = kw }
+        }
+        assert(max_slide > 0.99 && max_slide <= 1.005) // 0.30, 1.1 has zero overshoot!
+        assert(max_kw > 57.0 && max_kw < 64.0)
+        assert(max_kh > 36.5 && max_kh < 42.0)
+        assert(min_kw_after < 36.8) // 0.48, 0.65 release dips slightly below 37pt before settling!
+
+        // 4. Slider built-in thumb swell (`37x24 -> ~61x38 -> 59x36` held, `0.54, 0.64` / `0.46, 0.80` release)
+        let sl_max_w: f32 = 0.0
+        let sl_hold_w: f32 = 0.0
+        let sl_hold_h: f32 = 0.0
+        for fi in 0..45u64 {
+            let t = 2.0 + fi.to_f32() * 0.012
+            ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, t, win.prefs)
+            let (kw, kh) = ctx_ios_slider_motion(mut ctx, "sl_roast", true)
+            if kw > sl_max_w { sl_max_w = kw }
+            sl_hold_w = kw
+            sl_hold_h = kh
+        }
+        assert(sl_max_w > 59.5 && sl_max_w < 63.0)
+        assert((sl_hold_w - 59.0).abs() < 1.0)
+        assert((sl_hold_h - 36.0).abs() < 1.0)
+        // Release -> shrinks back smoothly to 37x24
+        for fi in 0..60u64 {
+            let t = 2.6 + fi.to_f32() * 0.015
+            ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, t, win.prefs)
+            let _ = ctx_ios_slider_motion(mut ctx, "sl_roast", false)
+        }
+        let (sl_end_w, sl_end_h) = ctx_ios_slider_motion(mut ctx, "sl_roast", false)
+        assert((sl_end_w - 37.0).abs() < 0.5 && (sl_end_h - 24.0).abs() < 0.5)
+
+        // 5. Row swipe-open uses SwiftUI `0.20, 0.80` drag chase into `0.50, 1.0` release spring preserving release velocity
+        let swr = SwipeRowState.new()
+        swipe_row_begin(mut swr, 300.0)
+        let _ = swipe_row_move_at(mut swr, 240.0, 0u64, 2u64, false, true, 1.00)
+        let _ = swipe_row_step(mut swr, 0.04)
+        let _ = swipe_row_move_at(mut swr, 140.0, 0u64, 2u64, false, true, 1.04)
+        let _ = swipe_row_step(mut swr, 0.04)
+        let res = swipe_row_end_ex(mut swr, 0u64, 2u64, false, true)
+        assert(res == 1)
+        assert(swr.offset_anim.velocity < -200.0)
+        for _ in 0..80u64 {
+            let _ = swipe_row_step(mut swr, 0.01)
+        }
+        assert((swr.offset_anim.value - (-148.0)).abs() < 2.0) // settles cleanly at -148pt for 2 actions!
+
+        // 6. Swipe-back from mid-screen works (when not on a slider), preserves finger speed on `0.30, 0.85`
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 4.0, win.prefs)
+        ios_slider(mut ctx, LAYER_BASE_CHROME, "detail_slider", "Roast", Rect.new(20.0, 200.0, 300.0, 32.0), 0.5, Color.rgb(0.0, 0.48, 1.0))
+        let nav = NavStackState.new()
+        ios_nav_push(mut nav)
+        spring_snap(mut nav.detail_anim, 1.0)
+        // Touch on slider must NOT arm mid-screen swipe-back!
+        assert(!ios_nav_swipe_begin(mut nav, ctx, Point.new(160.0, 216.0), 0.0, 4.0))
+        assert(!nav.edge_pending && !nav.edge_swiping)
+        // Touch in empty mid-screen (x=180, y=420) arms pending, promotes on rightward drag, and pops with finger speed!
+        assert(!ios_nav_swipe_begin(mut nav, ctx, Point.new(180.0, 420.0), 0.0, 4.0))
+        assert(nav.edge_pending)
+        assert(ios_nav_swipe_move(mut nav, 195.0, 422.0, 393.0, 4.02)) // promotes!
+        assert(nav.edge_swiping)
+        let _ = ios_nav_swipe_move(mut nav, 260.0, 422.0, 393.0, 4.06)
+        let _ = ios_nav_swipe_move(mut nav, 330.0, 422.0, 393.0, 4.10) // fast rightward flick!
+        assert(ios_nav_swipe_end(mut nav))
+        assert(nav.depth == 0u32)
+        assert(nav.detail_anim.velocity < -1.0) // kept finger's rightward speed on 0.30, 0.85!
+
+        window_destroy(win)
+    }
+}
+
+test "round2_prb_fixes: scroll nav_level, extra_inset_bottom on auto insets, per-level resting top & tab reselect flag" {
+    provide { BkHost } {
+        let cfg = WindowConfig.headless("Hosted Bars Fixes", 393.0, 852.0)
+        let win = window_create(cfg)
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+
+        // 1. HostedScrollConfig carries nav_level and extra_inset_bottom cleanly to NativeScrollRegion
+        let sc0 = TouchScrollState.new()
+        let sc1 = TouchScrollState.new()
+        let cfg0 = HostedScrollConfig.vertical()
+        cfg0.nav_level = 0
+        cfg0.extra_inset_bottom = 0.0
+        let cfg1 = HostedScrollConfig.vertical()
+        cfg1.nav_level = 1
+        cfg1.extra_inset_bottom = 336.0 // keyboard height on top of automatic insets!
+
+        let _ = ios_scroll_region(mut ctx, "list_root", Rect.new(0.0, 0.0, 393.0, 852.0), 4000.0, cfg0, mut sc0)
+        let _ = ios_scroll_region(mut ctx, "detail_form", Rect.new(0.0, 0.0, 393.0, 852.0), 1200.0, cfg1, mut sc1)
+        ctx_resolve_native_scroll_layout(mut ctx)
+        assert(ctx.native_scroll_regions.len() == 2u64)
+        assert(ctx.native_scroll_regions[0].nav_level == 0)
+        assert(ctx.native_scroll_regions[0].extra_inset_bottom.abs() < 0.01)
+        assert(ctx.native_scroll_regions[1].nav_level == 1)
+        assert((ctx.native_scroll_regions[1].extra_inset_bottom - 336.0).abs() < 0.01)
+
+        // 2. Per-level resting top helper & tab reselect bit flag
+        let lay = HostedBarsLayout.zero()
+        lay.nav_resting_top_y = 107.0
+        lay.nav_level_top_0 = 159.0
+        lay.nav_level_top_1 = 107.0
+        assert((hosted_bars_level_resting_top(lay, 0u32) - 159.0).abs() < 0.01)
+        assert((hosted_bars_level_resting_top(lay, 1u32) - 107.0).abs() < 0.01)
+        assert((hosted_bars_level_resting_top(lay, 2u32) - 107.0).abs() < 0.01) // falls back cleanly
+        assert((HTAB_EV_IS_SEARCH & HTAB_EV_RESELECTED) == 0u32)
+        assert(HTAB_EV_RESELECTED == 2u32)
+
+        window_destroy(win)
+    }
+}
+
+test "round2_prc_hosted_controls: hosted UISwitch/UISlider/UISegmentedControl/UIStepper, UISearchController, clip/modal occlusion, drawn fallback & scroll fixes" {
+    provide { BkHost } {
+        let cfg = WindowConfig.headless("Hosted Controls PR 43", 393.0, 852.0)
+        let win = window_create(cfg)
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+        ctx.is_ios_platform = true // simulate iOS host deterministically in headless tests
+
+        // 1. Emit all 4 hosted controls inside a scroll clip rect
+        ctx_push_clip(mut ctx, Rect.new(0.0, 100.0, 393.0, 660.0))
+        ios_switch(mut ctx, LAYER_BASE_CHROME, "sw_auto", "Auto-Roast", 300.0, 140.0, true, 1.0)
+        ios_slider(mut ctx, LAYER_BASE_CHROME, "sl_roast", "Roast", Rect.new(20.0, 200.0, 340.0, 32.0), 0.65, Color.hex(0xE2407F, 1.0))
+        let seg_labels: [str; 3] = ["Light", "Medium", "Dark"]
+        let seg_sel: u32 = 1u32
+        let _ = ios_segmented_control(mut ctx, LAYER_BASE_CHROME, "seg_roast", Rect.new(20.0, 260.0, 353.0, 34.0), seg_labels, mut seg_sel, false)
+        let step_v: f64 = 18.0
+        let _ = ios_stepper(mut ctx, LAYER_BASE_CHROME, "st_dose", "Dose", 270.0, 320.0, mut step_v, 10.0, 30.0, 0.5, false)
+        // Off-screen switch scrolled above clip rect -> must resolve occluded!
+        ios_switch(mut ctx, LAYER_BASE_CHROME, "sw_off", "Offscreen", 300.0, 20.0, false, 0.0)
+        ctx_pop_clip(mut ctx)
+
+        ctx_resolve_native_control_layout(mut ctx)
+        assert(ctx.native_controls.len() == 5u64)
+        assert(ctx.native_controls[0].kind == NCTL_KIND_SWITCH && (ctx.native_controls[0].flags & NCTL_OCCLUDED) == 0u32)
+        assert((ctx.native_controls[0].flags & NCTL_SYNTH_CLICK) != 0u32)
+        // Bleed margin expands switch clip_h beyond 28pt (up to 28+32=60pt) so iOS 27 Liquid Glass thumb never clips!
+        assert(ctx.native_controls[0].clip_h > 50.0)
+        assert(ctx.native_controls[1].kind == NCTL_KIND_SLIDER && (ctx.native_controls[1].flags & NCTL_HAS_TINT) != 0u32)
+        assert(ctx.native_controls[2].kind == NCTL_KIND_SEGMENTED && ctx.native_controls[2].items_len > 10u32)
+        assert(ctx.native_controls[3].kind == NCTL_KIND_STEPPER && (ctx.native_controls[3].step_val - 0.5).abs() < 0.001)
+        assert((ctx.native_controls[4].flags & NCTL_OCCLUDED) != 0u32) // clipped out!
+        // VoiceOver reading-order HitRegions carry native_hosted = true
+        assert(ctx.hit_regions.len() == 5u64 && ctx.hit_regions[0].native_hosted && ctx.hit_regions[3].native_hosted)
+
+        // 2. Modal sheet hit layer (100) occludes underlying hosted controls!
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.016, win.prefs)
+        ctx.is_ios_platform = true
+        ios_switch(mut ctx, LAYER_BASE_CHROME, "sw_bg", "Background", 300.0, 140.0, true, 1.0)
+        ctx_push_hit_layer(mut ctx, 100)
+        ios_switch(mut ctx, LAYER_OVERLAY, "sw_sheet", "In Sheet", 300.0, 240.0, false, 0.0)
+        ctx_pop_hit_layer(mut ctx)
+        ctx_resolve_native_control_layout(mut ctx)
+        assert((ctx.native_controls[0].flags & NCTL_OCCLUDED) != 0u32) // behind sheet -> occluded!
+        assert((ctx.native_controls[1].flags & NCTL_OCCLUDED) == 0u32) // inside sheet -> active!
+
+        // 3. prefer_drawn_controls = true falls back to Metal quads with zero native controls queued
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.032, win.prefs)
+        ctx.is_ios_platform = true
+        ctx_set_prefer_drawn_controls(mut ctx, true)
+        ios_switch(mut ctx, LAYER_BASE_CHROME, "sw_drawn", "Drawn", 20.0, 120.0, true, 1.0)
+        ios_slider(mut ctx, LAYER_BASE_CHROME, "sl_drawn", "Drawn Slider", Rect.new(20.0, 180.0, 260.0, 32.0), 0.4, Color.rgb(0.0, 0.5, 1.0))
+        ctx_resolve_native_control_layout(mut ctx)
+        assert(ctx.native_controls.len() == 0u64)
+        assert(ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].len() > 2u64)
+        ctx_set_prefer_drawn_controls(mut ctx, false)
+
+        // 4. HostedBarsBuilder UISearchController (.searchable) flags & per-level searchable bit
+        let hb = HostedBarsBuilder.new()
+        hosted_bars_enable_nav(mut hb, true, false)
+        hosted_bars_push_level(mut hb, "Beans", "", "Beans", HNAV_LARGE_ALWAYS)
+        hosted_bars_set_search(mut hb, "Search beans", "Ethiopia", true, true)
+        hosted_bars_set_search_active(mut hb, true)
+        hosted_bars_push_level(mut hb, "Detail", "", "", HNAV_LARGE_NEVER)
+        assert((hb.cfg.nav_flags & HNAV_HAS_SEARCH) != 0u32)
+        assert((hb.cfg.nav_flags & HNAV_SEARCH_HIDES_ON_SCROLL) != 0u32)
+        assert((hb.cfg.nav_flags & HNAV_SEARCH_FORCE_TEXT) != 0u32)
+        assert((hb.cfg.nav_flags & HNAV_SEARCH_ACTIVE) != 0u32)
+        assert((hb.levels[0].pad & HNAV_LV_SEARCHABLE) != 0u32)
+        assert((hb.levels[1].pad & HNAV_LV_SEARCHABLE) == 0u32)
+        assert(hb.cfg.search_ph_len == 12u32 && hb.cfg.search_text_len == 8u32)
+
+        // 5. Scroll fixes: touch_scroll_to_top animates when hosted (no 1-frame snap) & stale velocity cleared on recreation
+        let sc = TouchScrollState.new()
+        sc.hosted = true
+        sc.offset_y = 600.0
+        sc.offset_y_f64 = 600.0
+        sc.velocity_y = -8000.0
+        touch_scroll_to_top(mut sc)
+        assert(sc.pending_set_offset && sc.pending_set_animated)
+        assert(sc.pending_offset_y.abs() < 0.01)
+        assert((sc.offset_y - 600.0).abs() < 0.01) // no 1-frame snap flash before UIKit animates!
+        assert(sc.velocity_y.abs() < 0.01)
+
+        // Stale velocity cleared when scroll region is inactive/recreated
+        let sc2 = TouchScrollState.new()
+        sc2.velocity_y = -8000.0
+        let _ = ios_scroll_region(mut ctx, "recreated_list", Rect.new(0.0, 0.0, 393.0, 852.0), 3000.0, HostedScrollConfig.vertical(), mut sc2)
+        assert(sc2.velocity_y.abs() < 0.01)
+
+        // A page that was left while its refresh spinner held it above its top comes back at its top, from the first frame on
+        let sc3 = TouchScrollState.new()
+        sc3.hosted = true
+        sc3.offset_y = -60.0
+        sc3.offset_y_f64 = -60.0
+        ctx.native_scroll_pending = Vec.new()
+        let cfg3 = HostedScrollConfig.vertical()
+        cfg3.refresh_control = true
+        sc3.refreshing = true
+        let _ = ios_scroll_region(mut ctx, "left_while_loading", Rect.new(0.0, 0.0, 393.0, 852.0), 3000.0, cfg3, mut sc3)
+        assert(sc3.offset_y.abs() < 0.01 && (sc3.content_y - sc3.content_inset_top).abs() < 0.01)
+        let sent = ctx.native_scroll_pending[0].flags
+        assert((sent & NSV_SET_OFFSET) == 0u32 && (sent & NSV_REFRESHING) != 0u32 && (sent & NSV_REFRESH_CTRL) != 0u32)
+
+        window_destroy(win)
+    }
+}
+
+test "round2_prg_multi_surface: per-page & sheet surface stack isolation, hit-test routing, HNAV_MULTI_SURFACE & exact content_y" {
+    provide { BkHost } {
+        let cfg = WindowConfig.headless("Multi-Surface PR G", 393.0, 852.0)
+        let win = window_create(cfg)
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+
+        // 1. HostedBarsBuilder multi-surface flag
+        let hb = HostedBarsBuilder.new()
+        hosted_bars_enable_nav_pages(mut hb, true, false)
+        assert((hb.cfg.nav_flags & (HNAV_ENABLED | HNAV_PREFERS_LARGE | HNAV_MULTI_SURFACE)) == (HNAV_ENABLED | HNAV_PREFERS_LARGE | HNAV_MULTI_SURFACE))
+        hosted_bars_set_multi_surface(mut hb, false)
+        assert((hb.cfg.nav_flags & HNAV_MULTI_SURFACE) == 0u32)
+
+        // 2. Surface stack isolates viewport, safe area, layers, and stamps HitRegion.surface_id cleanly!
+        ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, 393.0, 852.0), Color.white(1.0), 0.0, 0.0, Color.clear())
+        let root_hr = HitRegion.new("root_btn", Rect.new(10.0, 10.0, 80.0, 40.0), 20, AX_ROLE_BUTTON, "Root")
+        ctx_add_hit(mut ctx, root_hr)
+
+        let page_info = SurfaceInfo {
+            surface_id: 11u32, flags: SURFACE_VISIBLE | SURFACE_NEEDS_DRAW,
+            width_pt: 393.0, height_pt: 852.0, backing_scale: 3.0,
+            safe_top: 159.0, safe_left: 0.0, safe_bottom: 34.0, safe_right: 0.0,
+            keyboard_height_pt: 0.0, selected_detent: 0u32, pad: 0u32,
+        }
+        ctx_push_surface(mut ctx, page_info)
+        assert(ctx.surface_id == 11u32 && (ctx.surface_insets.top - 159.0).abs() < 0.01)
+        assert(ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].len() == 0u64) // isolated from outer root!
+        // Scroll region computes exact content_y from surface inset and scroll offset
+        let sc = TouchScrollState.new()
+        sc.offset_y = 200.0
+        sc.offset_y_f64 = 200.0
+        let _ = ios_scroll_region(mut ctx, "beans_list", Rect.new(0.0, 0.0, 393.0, 852.0), 3000.0, HostedScrollConfig.vertical(), mut sc)
+        assert((sc.content_inset_top - 159.0).abs() < 0.01)
+        assert((sc.content_y - (-41.0)).abs() < 0.01) // 0 + 159 - 200 = -41!
+        let p_hr = HitRegion.new("bean_row_1", Rect.new(16.0, 180.0, 360.0, 56.0), 24, AX_ROLE_BUTTON, "Ethiopia")
+        ctx_add_hit(mut ctx, p_hr)
+        ctx_pop_surface_and_present(mut ctx)
+
+        // Sheet surface pushed & popped with independent geometry & hit routing
+        let sheet_info = SurfaceInfo {
+            surface_id: 22u32, flags: SURFACE_VISIBLE,
+            width_pt: 393.0, height_pt: 784.0, backing_scale: 3.0,
+            safe_top: 0.0, safe_left: 0.0, safe_bottom: 34.0, safe_right: 0.0,
+            keyboard_height_pt: 336.0, selected_detent: 2u32, pad: 0u32,
+        }
+        ctx_push_surface(mut ctx, sheet_info)
+        assert(ctx.surface_id == 22u32 && (ctx.viewport.h - 784.0).abs() < 0.01)
+        assert((ctx.surface_keyboard_h - 336.0).abs() < 0.01)
+        let s_hr = HitRegion.new("sheet_save", Rect.new(330.0, 16.0, 44.0, 44.0), 24, AX_ROLE_BUTTON, "Save")
+        ctx_add_hit(mut ctx, s_hr)
+        ctx_pop_surface_and_present(mut ctx)
+
+        // Outer root state completely restored!
+        assert(ctx.surface_id == 0u32)
+        assert(ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].len() == 1u64)
+        assert(ctx.hit_regions.len() == 1u64 && ctx.hit_regions[0].id == "root_btn")
+
+        // Event hit-testing dispatches to exact page or sheet surface by ev.d!
+        assert(ctx.multi_surface_hits.len() == 2u64)
+        let ev_page = Event.zero()
+        ev_page.x = 100.0; ev_page.y = 200.0; ev_page.d = 11u32
+        if ctx_hit_test_event(ctx, ev_page) is .Some(hr) {
+            assert(hr.id == "bean_row_1")
+        } else {
+            assert(false)
+        }
+        let ev_sheet = Event.zero()
+        ev_sheet.x = 350.0; ev_sheet.y = 32.0; ev_sheet.d = 22u32
+        if ctx_hit_test_event(ctx, ev_sheet) is .Some(hr) {
+            assert(hr.id == "sheet_save")
+        } else {
+            assert(false)
+        }
+        // Wrong surface_id must NOT match sheet button!
+        let ev_wrong = Event.zero()
+        ev_wrong.x = 350.0; ev_wrong.y = 32.0; ev_wrong.d = 11u32
+        assert(ctx_hit_test_event(ctx, ev_wrong) is .None)
+
+        // Headless ios_page_begin / ios_sheet_begin return false safely
+        assert(!ios_page_begin(mut ctx, 0u32))
+        let sh_open = true
+        assert(!ios_sheet_begin(mut ctx, "new_bean", HostedSheetConfig.large(), mut sh_open))
+
+        window_destroy(win)
+    }
+}
+
+test "round2_prd: hosted context menu regions, submenus & hosted picker menu button" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("PR D Context Menu", 393.0, 852.0))
+        let ctx = RenderContext.new(win.handle)
+        let prefs = SystemPrefs.default_dark()
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, false, 0.0, prefs)
+
+        // Submenus encode cleanly into ContextMenuBuilder with zero ABI struct change
+        let m = ContextMenuBuilder.new()
+        ctx_menu_item_ex(mut m, 1u32, "Share", "square.and.arrow.up", false, false, false)
+        ctx_menu_submenu_begin(mut m, "Move to", "folder")
+        ctx_menu_item_ex(mut m, 2u32, "Favorites", "star", true, false, false)
+        ctx_menu_item_ex(mut m, 3u32, "Archive", "archivebox", false, false, false)
+        ctx_menu_submenu_end(mut m)
+        ctx_menu_separator(mut m)
+        ctx_menu_destructive(mut m, 4u32, "Delete", "trash")
+        assert(m.items.len() == 7u64)
+        assert((m.items[1].flags & CTX_MENU_FLAG_SUBMENU_BEGIN) != 0u32)
+        assert((m.items[1].flags & CTX_MENU_FLAG_HAS_SYMBOL) != 0u32)
+        assert((m.items[4].flags & CTX_MENU_FLAG_SUBMENU_END) != 0u32)
+        assert((m.items[6].flags & CTX_MENU_FLAG_DESTRUCTIVE) != 0u32)
+
+        // Context menu region queues cleanly and isolates across multi-surface push/pop
+        let s1 = SurfaceInfo.zero()
+        s1.surface_id = 11u32
+        s1.flags = SURFACE_VISIBLE
+        s1.width_pt = 393.0; s1.height_pt = 852.0; s1.backing_scale = 3.0
+        ctx_push_surface(mut ctx, s1)
+        ios_context_menu_region(mut ctx, "row_0", Rect.new(16.0, 180.0, 361.0, 60.0), 16.0, m, 99u32)
+        assert(ctx.context_menu_pending.len() == 1u64)
+        assert(ctx.context_menu_pending[0].primary_action_id == 99u32)
+        assert(!ios_context_menu_is_lifted(ctx, "row_0"))
+        ctx_pop_surface_and_present(mut ctx)
+        assert(ctx.context_menu_pending.len() == 0u64)
+
+        // Hosted picker menu button (NCTL_KIND_MENU_BUTTON) queues cleanly on iOS & falls back cleanly on headless
+        let opts: Vec<str> = Vec.new()
+        opts.push("Ethiopia")
+        opts.push("Colombia")
+        opts.push("Kenya")
+        let sel = 1i64
+        ctx.is_ios_platform = true
+        let changed = ios_picker_row(mut ctx, 16.0, 300.0, 361.0, 44.0, "origin_picker", "Origin", opts, mut sel, true)
+        assert(!changed)
+        assert(sel == 1i64)
+        assert(ctx.native_controls_pending.len() == 1u64)
+        assert(ctx.native_controls_pending[0].kind == NCTL_KIND_MENU_BUTTON)
+        assert(ctx.native_controls_pending[0].items_joined == "Ethiopia\tColombia\tKenya")
+
+        // Drawn fallback path on non-iOS / prefer_drawn_controls
+        ctx_set_prefer_drawn_controls(mut ctx, true)
+        let _ = ios_picker_row(mut ctx, 16.0, 350.0, 361.0, 44.0, "origin_drawn", "Origin", opts, mut sel, false)
+        assert(ctx_hit_test(ctx, Point.new(300.0, 372.0)) is .Some(_))
+
+        let _ = ctx_present(mut ctx, .None)
+        window_destroy(win)
+    }
+}
+
+test "round2_ios_polish: live system colors, layout margins, form/section spacing, picker AX1+ & swipe actions" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("iOS Polish Round 2", 393.0, 852.0))
+        let ctx = RenderContext.new(win.handle)
+        let prefs_light = SystemPrefs.default_dark()
+        prefs_light.is_dark = 0u32
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, prefs_light)
+
+        // 1. Live OS system colors (light & dark mode) + cache invalidation across appearance changes
+        let sc_light = ios_system_colors(mut ctx)
+        assert(sc_light.red.r > 0.85 && sc_light.red.g < 0.35 && sc_light.red.a > 0.99)
+        assert(sc_light.blue.b > 0.80 && sc_light.orange.r > 0.85)
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, false, 0.016, SystemPrefs.default_dark())
+        let sc_dark = ios_system_colors(mut ctx)
+        assert(sc_dark.red.r > 0.85 && sc_dark.blue.b > 0.85)
+        assert((sc_dark.gray5.r - sc_light.gray5.r).abs() > 0.1) // distinct dark vs light systemGray5!
+
+        // 2. Surface layout margins & form/section spacing helpers
+        let host = IOSHostState.from_window(win)
+        ctx_begin_frame(mut ctx, host.win.handle, 393.0, 852.0, 3.0, true, 0.032, prefs_light)
+        let slay = ios_surface_layout(ctx, host)
+        assert((slay.margin_leading - 16.0).abs() < 0.01 && (slay.margin_trailing - 16.0).abs() < 0.01)
+        let hlay = ios_host_layout(host)
+        assert((hlay.margin_leading - 16.0).abs() < 0.01 && (hlay.margin_trailing - 16.0).abs() < 0.01)
+        assert((ios_form_top_gap(VERTICAL_BAR_UNSPECIFIED) - 35.0).abs() < 0.01)
+        assert(ios_form_top_gap(VERTICAL_BAR_TRAILING).abs() < 0.01)
+        assert((ios_card_gap() - 35.0).abs() < 0.01)
+        let y_after_card = ios_section_header_after_card_in(mut ctx, 16.0, 200.0, 361.0, "Roast")
+        // 32pt below card + ~16pt header + ~11pt -> ~59pt card-to-card span
+        assert(y_after_card >= 254.0 && y_after_card <= 264.0)
+
+        // 3. Picker row height & AX1+ stacking
+        ctx.dynamic_type_scale = 1.0
+        let h_std = ios_picker_row_height(ctx)
+        assert(h_std >= 50.0 && h_std <= 56.0)
+        ctx.dynamic_type_scale = 1.8
+        let h_ax = ios_picker_row_height(ctx)
+        assert(h_ax > h_std + 30.0) // stacked vertically at AX1+!
+
+        // 4. Row swipe actions: 80pt 1-action / 148pt 2-action, 0.50/1.0 critically damped spring, independent action_anim
+        assert((ios_swipe_open_width(1u64) - 80.0).abs() < 0.01)
+        assert((ios_swipe_open_width(2u64) - 148.0).abs() < 0.01)
+        let sw = SwipeRowState.new()
+        swipe_row_begin(mut sw, 300.0)
+        let _ = swipe_row_move_at(mut sw, 260.0, 0u64, 1u64, false, false, 1.000)
+        let _ = swipe_row_move_at(mut sw, 230.0, 0u64, 1u64, false, false, 1.040)
+        let res = swipe_row_end_ex(mut sw, 0u64, 1u64, false, false)
+        assert(res == 1 && sw.revealed)
+        assert((sw.offset_anim.target - (-80.0)).abs() < 0.01)
+        assert((sw.action_anim.target - 1.0).abs() < 0.01)
+        // Step 0.72s: action_anim should grow smoothly and slightly overshoot > 1.0 (0.53 / 0.71 spring)
+        let peak_scale: f32 = 0.0
+        for _ in 0..45 {
+            let _ = swipe_row_step(mut sw, 0.016)
+            let s = sw.action_anim.value.to_f32()
+            if s > peak_scale { peak_scale = s }
+        }
+        assert(peak_scale > 1.01 && peak_scale < 1.12)
+        assert((sw.offset_anim.value.to_f32() - (-80.0)).abs() < 1.5)
+        assert((sw.action_anim.value.to_f32() - 1.0).abs() < 0.05)
+
+        let _ = ctx_present(mut ctx, .None)
+        window_destroy(host.win)
+    }
+}

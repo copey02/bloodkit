@@ -1,0 +1,1894 @@
+/// iPhone pages built with `draw` and `on`: going back, lists, forms, empty states.
+namespace bloodkit
+
+priv enum PhoneMsg { Tap }
+
+test "a cover Close belongs to its visible surface, including the gap before a replacement" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Cover", 402.0, 874.0)))
+        defer { window_destroy(host.win) }
+        let rt = UiWindowRuntime.new("Cover", "dev.bloodkit.test.cover")
+        let q = UiMsgQueue.new<PhoneMsg>()
+        let id = "__bk_ios_cover_close"
+        let close = Event.zero()
+        close.kind = EV_AX_PRESS
+        close.a = fnv1a_u32(id)
+        close.d = 2u32
+        assert(!ui_ingest_events_ios(mut rt, mut q, host, [close]).cover_dismissed)
+
+        let button = HitRegion.new(id, Rect.zero(), 10, AX_ROLE_BUTTON, "Close")
+        button.surface_id = 3u32
+        rt.cover_surface = 3u32
+        host.ctx.multi_surface_hits.push(move button)
+        assert(!ui_ingest_events_ios(mut rt, mut q, host, [close]).cover_dismissed)
+        close.d = 0u32
+        assert(!ui_ingest_events_ios(mut rt, mut q, host, [close]).cover_dismissed)
+        close.d = 3u32
+        assert(ui_ingest_events_ios(mut rt, mut q, host, [close]).cover_dismissed)
+    }
+}
+
+test "a sheet's discard prompt and swipe attempts expire when its surface goes away" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Discard", 402.0, 874.0)))
+        defer { window_destroy(host.win) }
+        let rt = UiWindowRuntime.new("Discard", "dev.bloodkit.test.discard")
+        rt.platform = PLATFORM_IOS
+        let q = UiMsgQueue.new<PhoneMsg>()
+        rt.sheet_last_id = "__bk_sheet_first"
+        rt.sheet_was_open = true
+        rt.sheet_surface = 7u32
+        let swipe = Event.zero()
+        swipe.kind = EV_SHEET_DISMISS_ATTEMPT
+        swipe.a = fnv1a_u32(rt.sheet_last_id)
+        swipe.d = 7u32
+        assert(ui_ingest_events_ios(mut rt, mut q, host, [swipe]).sheet_dismiss_attempt)
+
+        rt.pending_discard_req = 41u32
+        let app = App.for_test<PhoneMsg>()
+        app.sheet("second", "Edit") { sh => sh.dirty(true, .AskDiscard); sh.cancel(.Tap) }
+        let _ = ui_ios_sync_modals(mut rt, mut host, app.plan, true)
+        assert(rt.pending_discard_req == 0u32 && rt.sheet_surface == 0u32)
+        assert(!ui_ingest_events_ios(mut rt, mut q, host, [swipe]).sheet_dismiss_attempt)
+
+        rt.sheet_surface = 8u32
+        rt.pending_discard_req = 42u32
+        // Even if the app uses the same sheet ID again, a swipe on its old
+        // controller cannot trigger a discard prompt on the new one.
+        swipe.a = fnv1a_u32(rt.sheet_last_id)
+        let reply = Event.zero()
+        reply.kind = EV_ALERT_RESULT
+        reply.a = 1u32
+        reply.b = 41u32
+        let late = ui_ingest_events_ios(mut rt, mut q, host, [swipe, reply])
+        assert(!late.sheet_dismiss_attempt && !late.sheet_dismissed && rt.pending_discard_req == 42u32)
+        reply.b = 42u32
+        assert(ui_ingest_events_ios(mut rt, mut q, host, [reply]).sheet_dismissed)
+        assert(rt.pending_discard_req == 0u32)
+        assert(!ui_ingest_events_ios(mut rt, mut q, host, [reply]).sheet_dismissed)
+
+        // A host that refuses the dialog sends no reply. A later attempt must be free to try again.
+        ui_prompt_sheet_discard(mut rt, host.win)
+        assert(rt.pending_discard_req == 0u32)
+    }
+}
+
+test "a sheet button waiting behind a key follows only its original controller" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Button", 402.0, 874.0)))
+        defer { window_destroy(host.win) }
+        let rt = UiWindowRuntime.new("Button", "dev.bloodkit.test.button")
+        let q = UiMsgQueue.new<PhoneMsg>()
+        let button = HitRegion.new("__bk_ui_sheet_cancel_edit", Rect.zero(), 10, AX_ROLE_BUTTON, "Close")
+        button.surface_id = 7u32
+        host.ctx.multi_surface_hits.push(button.clone())
+        let key = Event.zero()
+        key.kind = EV_KEY_DOWN
+        let close = Event.zero()
+        close.kind = EV_AX_PRESS
+        close.a = fnv1a_u32(button.id)
+        close.d = 7u32
+        for surface in [7u32, 0u32, 8u32] {
+            rt.sheet_surface = 7u32
+            let first = ui_ingest_events_ios(mut rt, mut q, host, [key, close])
+            assert(first.shortcut_key == "a" && rt.waiting_presses.len() == 1u64)
+            rt.sheet_surface = surface
+            if surface == 7u32 {
+                assert(ui_ingest_events_ios(mut rt, mut q, host, []).clicked_id == button.id)
+            } else {
+                let next = ui_ingest_events_ios(mut rt, mut q, host, [key])
+                assert(next.clicked_id == "" && next.shortcut_key == "a")
+            }
+            assert(rt.waiting_presses.len() == 0u64)
+        }
+    }
+}
+
+test "background changes retire modal input before UIKit can close the old controllers" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Background", 402.0, 874.0)))
+        defer { window_destroy(host.win) }
+        let rt = UiWindowRuntime.new("Background", "dev.bloodkit.test.background")
+        rt.sheet_was_open = true
+        rt.sheet_last_id = "__bk_sheet_edit"
+        rt.sheet_surface = 7u32
+        rt.cover_was_open = true
+        rt.cover_last_id = "__bk_cover_album"
+        rt.cover_surface = 6u32
+        rt.pending_discard_req = 41u32
+        for owner in [4u32, 6u32, 7u32] {
+            let hit = HitRegion.new("save", Rect.new(0.0, 0.0, 44.0, 44.0), 10, AX_ROLE_BUTTON, "Save")
+            hit.surface_id = owner
+            host.ctx.multi_surface_hits.push(move hit)
+        }
+        let app = App.for_test<PhoneMsg>()
+        app.sheet("edit", "Edit") { sh => sh.dirty(true, .AskDiscard); sh.cancel(.Tap) }
+        app.cover("album") { c => c.on_dismiss(.Tap) }
+        let _ = ui_ios_sync_modals(mut rt, mut host, app.plan, false)
+        assert(rt.sheet_surface == 7u32 && rt.cover_surface == 6u32 && rt.pending_discard_req == 41u32)
+        let pt = Point.new(20.0, 20.0)
+        assert(ctx_hit_test_surface(host.ctx, 7u32, pt) is .Some(_))
+        app.plan.sheet.id = "other"
+        let _ = ui_ios_sync_modals(mut rt, mut host, app.plan, false)
+        assert(ctx_hit_test_surface(host.ctx, 7u32, pt) is .None)
+        assert(ctx_hit_test_surface(host.ctx, 6u32, pt) is .Some(_))
+        app.plan.cover.id = "track"
+        let _ = ui_ios_sync_modals(mut rt, mut host, app.plan, false)
+        assert(ctx_hit_test_surface(host.ctx, 6u32, pt) is .None)
+        assert(ctx_hit_test_surface(host.ctx, 4u32, pt) is .Some(_))
+        assert(rt.sheet_surface == 0u32 && rt.cover_surface == 0u32 && rt.pending_discard_req == 0u32)
+        assert(rt.sheet_was_open && rt.sheet_last_id == "__bk_sheet_edit")
+        assert(rt.cover_was_open && rt.cover_last_id == "__bk_cover_album")
+    }
+}
+
+// Folding can replace a modal in the very draw that consumes its dismissal.
+priv fn resizing_modal_draw(mut seen: str, mut kind: str, mut app: App<str>) {
+    app.page("root", "Test") { _ => }
+    let id = if app.inputs.viewport_w < 660.0 { "phone" } else { "tablet" }
+    if kind == "cover" {
+        app.cover(id) { c => c.on_dismiss("close-${id}") }
+    } else {
+        app.sheet(id, "Edit") { sh =>
+            if kind == "discard" || kind == "attempt" { sh.dirty(true, .AskDiscard) }
+            sh.cancel("cancel-${id}")
+        }
+    }
+}
+
+priv fn resizing_modal_poll(kind: str, width: f32, completed: bool) -> str needs { BkHost } {
+    let bx = media_bar_scene()
+    defer { window_destroy(bx.host.win) }
+    bx.win_state = kind.clone()
+    let _ = ui_ios_frame(mut bx, [], resizing_modal_draw, media_bar_on)
+    let action = Event.zero()
+    if completed {
+        // UIKit reported a completed pull. A tile refill can render again before the next poll.
+        let refill = App.for_test<str>()
+        if kind == "cover" {
+            bx.rt.cover_was_open = false
+            bx.rt.next_cover_dismissed = true
+            refill.cover("phone") { c => c.on_dismiss("close-phone") }
+        } else {
+            bx.rt.sheet_was_open = false
+            bx.rt.next_sheet_dismissed = true
+            refill.cover("album") { c => c.on_dismiss("close-album") }
+            refill.sheet("phone", "Edit") { sh => sh.cancel("cancel-phone") }
+        }
+        let _ = ui_ios_sync_modals(mut bx.rt, mut bx.host, refill.plan, true)
+        assert(!bx.rt.sheet_was_open)
+        if kind == "cover" {
+            assert(!bx.rt.cover_was_open && bx.rt.cover_last_id == "__bk_cover_phone")
+        } else {
+            // The next poll must still be able to hit the cover below the dismissed sheet.
+            assert(bx.rt.cover_was_open && bx.rt.cover_last_id == "__bk_cover_album")
+            assert(bx.rt.sheet_last_id == "__bk_sheet_phone")
+        }
+    } else if kind == "cover" {
+        let button = HitRegion.new("__bk_ios_cover_close", Rect.zero(), 10, AX_ROLE_BUTTON, "Close")
+        button.surface_id = 15u32
+        bx.rt.cover_surface = button.surface_id
+        action.kind = EV_AX_PRESS
+        action.a = fnv1a_u32(button.id)
+        action.d = button.surface_id
+        bx.host.ctx.multi_surface_hits.push(move button)
+    } else if kind == "discard" {
+        bx.rt.sheet_surface = 17u32
+        bx.rt.pending_discard_req = 41u32
+        action.kind = EV_ALERT_RESULT
+        action.a = 1u32
+        action.b = 41u32
+    } else {
+        // The blocked swipe was on a dirty editor. A clean editor would allow dismissal.
+        bx.win_state = "clean"
+        bx.rt.sheet_surface = 17u32
+        action.kind = EV_SHEET_DISMISS_ATTEMPT
+        action.a = fnv1a_u32(bx.rt.sheet_last_id)
+        action.d = bx.rt.sheet_surface
+    }
+    let size = Event.zero()
+    size.kind = EV_RESIZE
+    size.x = width
+    size.y = 874.0
+    let _ = ui_ios_frame(mut bx, [size, action], resizing_modal_draw, media_bar_on)
+    if width > 660.0 {
+        if kind == "cover" { assert(bx.rt.cover_last_id == "__bk_cover_tablet") }
+        else { assert(bx.rt.sheet_last_id == "__bk_sheet_tablet") }
+    }
+    let _ = ui_ios_frame(mut bx, [], resizing_modal_draw, media_bar_on)
+    move bx.data
+}
+
+test "a resize in the same poll cannot pass a Discard or swipe attempt to a different sheet" {
+    provide { BkHost } {
+        for kind in ["discard", "attempt"] {
+            assert(resizing_modal_poll(kind, 402.0, false) == "/cancel-phone")
+            assert(resizing_modal_poll(kind, 1024.0, false) == "")
+        }
+    }
+}
+
+test "a resize in the same poll cannot pass Close to a different cover" {
+    provide { BkHost } {
+        assert(resizing_modal_poll("cover", 402.0, false) == "/close-phone")
+        assert(resizing_modal_poll("cover", 1024.0, false) == "")
+    }
+}
+
+test "a resize in the same poll keeps a completed pull with its original sheet or cover" {
+    provide { BkHost } {
+        assert(resizing_modal_poll("sheet", 402.0, true) == "/cancel-phone")
+        assert(resizing_modal_poll("cover", 402.0, true) == "/close-phone")
+        assert(resizing_modal_poll("sheet", 1024.0, true) == "")
+        assert(resizing_modal_poll("cover", 1024.0, true) == "")
+    }
+}
+
+/// A frame of an app with a list, its detail and this path, after these events.
+priv fn phone_nav_frame(mut rt: UiWindowRuntime, mut host: IOSHostState, mut path: NavPath, evs: [Event], detail_is_page: bool) needs { BkHost } {
+    let q = UiMsgQueue.new<PhoneMsg>()
+    let app = App.new<PhoneMsg>(ui_ingest_events_ios(mut rt, mut q, host, evs))
+    app.nav_path(mut path)
+    app.destination("plants", "Plants", "leaf.fill") { d =>
+        d.virtual_list("l", 3u64) { r => r.title("Fern") }
+        for lv in 0..path.depth() {
+            if lv == 0u64 && !detail_is_page { continue }
+            d.pushed_page("lv${lv}", "Level ${lv}") { p => p.form { f => f.section("") { s => s.text("Text") } } }
+        }
+    }
+    let _ = ui_render_ios(mut rt, mut host, app.plan)
+}
+
+test "back goes back one page" {
+    provide { BkHost } {
+        for detail_is_page in [true, false] {
+            let host = IOSHostState.from_window(window_create(WindowConfig.headless("Back", 402.0, 874.0)))
+            let rt = UiWindowRuntime.new("Back", "dev.bloodkit.test.back")
+            let path = NavPath.new()
+            path.push("plant", "Plant")
+            path.push("notes", "Notes")
+            let none: Vec<Event> = Vec.new()
+            phone_nav_frame(mut rt, mut host, mut path, none.view_of(), detail_is_page)
+            // UIKit tells how many pages are left above the first. Beside a list the plant is no page of its own.
+            let evs: Vec<Event> = Vec.new()
+            let ev = Event.zero()
+            ev.kind = EV_HOSTED_NAV_ACTION
+            ev.a = if detail_is_page { 1u32 } else { 0u32 }
+            ev.b = HNAV_ACTION_BACK_POP
+            evs.push(ev)
+            phone_nav_frame(mut rt, mut host, mut path, evs.view_of(), detail_is_page)
+            assert(path.depth() == 1u64 && path.top_id() == "plant")
+            window_destroy(host.win)
+        }
+    }
+}
+
+/// The returning tab can present the same path in a different layout before a delayed Back arrives.
+priv fn returned_nav_depth(compact: bool, twice: bool) -> u64 needs { BkHost } {
+    let host = IOSHostState.from_window(window_create(WindowConfig.headless("Return", 402.0, 874.0)))
+    defer { window_destroy(host.win) }
+    let rt = UiWindowRuntime.new("Return", "dev.bloodkit.test.return")
+    let path = NavPath.new()
+    path.push("plant", "Plant")
+    path.push("notes", "Notes")
+    phone_nav_frame(mut rt, mut host, mut path, [], compact)
+    let back = Event.zero()
+    back.kind = EV_HOSTED_NAV_ACTION
+    back.b = HNAV_ACTION_BACK_POP
+    back.a = if compact { 0u32 } else { 1u32 } // depth left in the previous layout
+    let events: Vec<Event> = Vec.new()
+    events.push(back.clone())
+    if twice { back.a = 0u32; events.push(move back) }
+    phone_nav_frame(mut rt, mut host, mut path, events.view_of(), compact)
+    path.depth()
+}
+
+test "a Back from the split detail removes only its pushed page on a compact return" {
+    provide { BkHost } { assert(returned_nav_depth(true, false) == 1u64) }
+}
+
+test "a compact stack can report one or two pops after a split return" {
+    provide { BkHost } {
+        assert(returned_nav_depth(false, false) == 1u64)
+        assert(returned_nav_depth(false, true) == 0u64)
+    }
+}
+
+priv enum TabMsg { Plants, Tools, Player, Inspect, Changed, Popped }
+priv struct PhoneTabs { hide_plants: bool, tools_first: bool, tab: str, plants: NavPath, tools: NavPath, path_first: bool, observe: bool, changes: u64, pops: u64 }
+
+priv fn phone_tabs_draw(mut count: u64, mut win: PhoneTabs, mut app: App<TabMsg>) {
+    let tab = win.tab.clone()
+    let depth = win.tools.depth() + win.plants.depth()
+    if !win.path_first { app.active_destination(mut win.tab) }
+    if win.tab == "tools" { app.nav_path(mut win.tools) } else { app.nav_path(mut win.plants) }
+    if win.path_first { app.active_destination(mut win.tab) }
+    if win.observe && tab != win.tab { app.emit(.Changed) }
+    if win.observe && depth != win.tools.depth() + win.plants.depth() { app.emit(.Popped) }
+    if !win.hide_plants && !win.tools_first { phone_plants_tab(win, mut app) }
+    app.destination("tools", "Tools", "hammer") { d =>
+        d.toolbar_button("info", "Inspect", "info.circle", .Plain, .Inspect)
+        d.virtual_list("items", 1u64) { r =>
+            r.id("spade")
+            r.title("Spade")
+            r.context_action("Inspect", "", .Plain, .Inspect)
+        }
+        for level in 0..win.tools.depth() { d.pushed_page("t${level}", "Tool") { _ => } }
+    }
+    if !win.hide_plants && win.tools_first { phone_plants_tab(win, mut app) }
+    app.accessory { a => a.on_tap(.Player) }
+}
+
+priv fn phone_plants_tab(win: PhoneTabs, mut app: App<TabMsg>) {
+    app.destination("plants", "Plants", "leaf") { d =>
+        for level in 0..win.plants.depth() { d.pushed_page("p${level}", "Plant") { _ => } }
+    }
+}
+
+priv fn phone_tabs_on(mut count: u64, mut win: PhoneTabs, move msg: TabMsg, mut fx: Effects<TabMsg>) {
+    count = count + 1u64
+    match move msg {
+        .Plants => { win.tab = "plants" }
+        .Tools => { win.tab = "tools" }
+        .Player => {
+            if win.tab == "tools" { win.tools.push("player", "Player") } else { win.plants.push("player", "Player") }
+        }
+        .Inspect => { assert(win.tab == "tools" && win.tools.is_empty()) }
+        .Changed => { win.changes = win.changes + 1u64 }
+        .Popped => { win.pops = win.pops + 1u64 }
+    }
+}
+
+priv fn phone_tabs(path_first: bool) -> UiIosSceneBox<u64, PhoneTabs, TabMsg> needs { BkHost } {
+    let win = PhoneTabs { hide_plants: false, tools_first: false, tab: "plants", plants: NavPath.new(), tools: NavPath.new(), path_first, observe: false, changes: 0u64, pops: 0u64 }
+    win.plants.push("fern", "Fern")
+    win.plants.push("notes", "Notes")
+    win.tools.push("spade", "Spade")
+    let bx: UiIosSceneBox<u64, PhoneTabs, TabMsg> = UiIosSceneBox {
+        data: 0u64,
+        win_state: move win,
+        host: IOSHostState.from_window(window_create(WindowConfig.headless("Tabs", 402.0, 874.0))),
+        rt: UiWindowRuntime.new("Tabs", "dev.bloodkit.test.backtabs"),
+        q: UiMsgQueue.new<TabMsg>(),
+        timers: UiAppTimers.new<TabMsg>(),
+    }
+    bx.rt.platform = PLATFORM_IOS
+    let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+    assert(bx.rt.shown_dest_id == "plants" && bx.rt.shown_pushed.len() == 2u64)
+    bx
+}
+
+priv fn phone_tab(index: u32) -> Event {
+    let ev = Event.zero()
+    ev.kind = EV_HOSTED_TAB_SELECTED
+    ev.a = index
+    ev
+}
+
+priv fn phone_back(depth: u32) -> Event {
+    let ev = Event.zero()
+    ev.kind = EV_HOSTED_NAV_ACTION
+    ev.b = HNAV_ACTION_BACK_POP
+    ev.a = depth
+    ev
+}
+
+priv fn phone_owned_back(token: u32) -> Event {
+    let ev = phone_back(0u32)
+    ev.mods = token
+    ev
+}
+
+test "owned Back after hiding the selected tab binds the surviving path" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            let bx = phone_tabs(path_first)
+            defer { window_destroy(bx.host.win) }
+            let tools = ui_ios_tab_token(mut bx.rt, "tools")
+            bx.win_state.hide_plants = true
+            bx.win_state.observe = true
+            let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+            assert(bx.rt.shown_dest_id == "tools" && bx.win_state.tab == "plants")
+            let _ = ui_ios_frame(mut bx, [phone_owned_back(tools)], phone_tabs_draw, phone_tabs_on)
+            assert(bx.win_state.plants.depth() == 2u64 && bx.win_state.tools.is_empty())
+            assert(bx.win_state.tab == "plants" && bx.rt.shown_dest_id == "tools")
+            assert(bx.win_state.changes == 0u64 && bx.win_state.pops == 1u64)
+        }
+    }
+}
+
+test "owned Back preserves a programmatic selection made since the last frame" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            let bx = phone_tabs(path_first)
+            defer { window_destroy(bx.host.win) }
+            let plants = ui_ios_tab_token(mut bx.rt, "plants")
+            bx.win_state.observe = true
+            bx.win_state.tab = "tools"
+            let _ = ui_ios_frame(mut bx, [phone_owned_back(plants)], phone_tabs_draw, phone_tabs_on)
+            assert(bx.win_state.plants.top_id() == "fern" && bx.win_state.tools.top_id() == "spade")
+            assert(bx.win_state.tab == "tools" && bx.rt.shown_dest_id == "tools")
+            assert(bx.win_state.changes == 0u64 && bx.win_state.pops == 1u64)
+        }
+    }
+}
+
+test "owned Back on the first visible tab restores an empty selection" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            let bx = phone_tabs(path_first)
+            defer { window_destroy(bx.host.win) }
+            let tools = ui_ios_tab_token(mut bx.rt, "tools")
+            bx.win_state.tab = ""
+            bx.win_state.tools_first = true
+            bx.win_state.observe = true
+            let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+            assert(bx.rt.shown_dest_id == "tools")
+            let _ = ui_ios_frame(mut bx, [phone_owned_back(tools)], phone_tabs_draw, phone_tabs_on)
+            assert(bx.win_state.tab == "" && bx.win_state.plants.depth() == 2u64 && bx.win_state.tools.is_empty())
+            assert(bx.win_state.changes == 0u64 && bx.win_state.pops == 1u64)
+        }
+    }
+}
+
+priv fn phone_path_draw(mut count: u64, mut win: PhoneTabs, mut app: App<TabMsg>) {
+    app.nav_path(mut win.plants)
+    phone_plants_tab(win, mut app)
+}
+
+test "owned Back with only a nav_path binding pops once" {
+    provide { BkHost } {
+        let bx = phone_tabs(false)
+        defer { window_destroy(bx.host.win) }
+        let _ = ui_ios_frame(mut bx, [], phone_path_draw, phone_tabs_on)
+        let plants = ui_ios_tab_token(mut bx.rt, "plants")
+        let _ = ui_ios_frame(mut bx, [phone_owned_back(plants)], phone_path_draw, phone_tabs_on)
+        assert(bx.rt.shown_pushed.len() == 1u64 && bx.win_state.plants.top_id() == "fern")
+    }
+}
+
+test "a queued tab tap follows its owner across a reorder and ignores removed or unknown owners" {
+    provide { BkHost } {
+        let bx = phone_tabs(false)
+        defer { window_destroy(bx.host.win) }
+        let tools = phone_tab(1u32)
+        tools.mods = ui_ios_tab_token(mut bx.rt, "tools")
+        let plants = phone_tab(0u32)
+        plants.mods = ui_ios_tab_token(mut bx.rt, "plants")
+        bx.win_state.observe = true
+        bx.win_state.tools_first = true
+        let batch: Vec<Event> = Vec.new()
+        for _ in 0..64 { batch.push(Event.zero()) }
+        let _ = ui_ios_frame(mut bx, batch.view_of(), phone_tabs_draw, phone_tabs_on)
+        assert(bx.rt.dest_tab_ids[1] == "plants" && bx.rt.shown_dest_id == "plants")
+        let _ = ui_ios_frame(mut bx, [tools], phone_tabs_draw, phone_tabs_on)
+        assert(bx.win_state.tab == "tools" && bx.rt.shown_dest_id == "tools" && bx.win_state.changes == 1u64)
+        bx.win_state.hide_plants = true
+        let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+        let unknown = phone_tab(0u32)
+        unknown.mods = 0xFFFFFFFFu32
+        plants.b = HTAB_EV_RESELECTED
+        unknown.b = HTAB_EV_RESELECTED
+        let inp = ui_ingest_events_ios(mut bx.rt, mut bx.q, bx.host, [plants, unknown])
+        assert(inp.tab_selected_id == "" && bx.rt.tab_tapped_again == "")
+        let legacy = ui_ingest_events_ios(mut bx.rt, mut bx.q, bx.host, [phone_tab(0u32)])
+        assert(legacy.tab_selected_id == "tools")
+    }
+}
+
+test "Back from a removed destination or unknown token never pops the remaining destination" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            let bx = phone_tabs(path_first)
+            defer { window_destroy(bx.host.win) }
+            let plants = ui_ios_tab_token(mut bx.rt, "plants")
+            let tools = ui_ios_tab_token(mut bx.rt, "tools")
+            assert(plants != 0u32 && tools != 0u32 && plants != tools)
+            let _ = ui_ios_frame(mut bx, [phone_tab(1u32)], phone_tabs_draw, phone_tabs_on)
+            bx.win_state.hide_plants = true
+            bx.win_state.observe = true
+            let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+            assert(bx.rt.dest_tab_ids.len() == 1u64 && bx.rt.shown_dest_id == "tools")
+            let _ = ui_ios_frame(mut bx, [phone_owned_back(plants), phone_owned_back(0xFFFFFFFFu32)], phone_tabs_draw, phone_tabs_on)
+            assert(bx.win_state.tools.top_id() == "spade" && bx.win_state.plants.top_id() == "notes")
+            assert(bx.data == 0u64)
+            let _ = ui_ios_frame(mut bx, [phone_owned_back(tools)], phone_tabs_draw, phone_tabs_on)
+            assert(bx.win_state.tools.is_empty() && bx.win_state.pops == 1u64 && bx.win_state.changes == 0u64)
+            bx.win_state.hide_plants = false
+            let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+            assert(ui_ios_tab_token(mut bx.rt, "plants") == plants)
+        }
+    }
+}
+
+test "a hidden Back across a reorder and a 64-event poll never presents the owner or emits a selection" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            for ahead in [63u64, 64u64] {
+                let bx = phone_tabs(path_first)
+                defer { window_destroy(bx.host.win) }
+                let tools = ui_ios_tab_token(mut bx.rt, "tools")
+                bx.win_state.tools_first = true
+                bx.win_state.observe = true
+                let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+                assert(bx.rt.dest_tab_ids[0] == "tools" && bx.rt.dest_tab_ids[1] == "plants")
+                assert(ui_ios_tab_token(mut bx.rt, "tools") == tools)
+                let batch: Vec<Event> = Vec.new()
+                for _ in 0..ahead { batch.push(Event.zero()) }
+                if ahead == 63u64 { batch.push(phone_owned_back(tools)) }
+                let _ = ui_ios_frame(mut bx, batch.view_of(), phone_tabs_draw, phone_tabs_on)
+                assert(bx.rt.shown_dest_id == "plants" && bx.win_state.tab == "plants")
+                if ahead == 64u64 {
+                    assert(bx.win_state.tools.top_id() == "spade")
+                    let _ = ui_ios_frame(mut bx, [phone_owned_back(tools)], phone_tabs_draw, phone_tabs_on)
+                }
+                assert(bx.rt.shown_dest_id == "plants" && bx.win_state.tab == "plants")
+                assert(bx.win_state.tools.is_empty() && bx.win_state.plants.top_id() == "notes")
+                assert(bx.win_state.changes == 0u64 && bx.win_state.pops == 1u64 && bx.data == 1u64)
+            }
+        }
+    }
+}
+
+test "tagged Back settles before an accessory tap and preserves the real tab selection" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            for select in [true, false] {
+                let bx = phone_tabs(path_first)
+                defer { window_destroy(bx.host.win) }
+                let tools = ui_ios_tab_token(mut bx.rt, "tools")
+                let player = Event.zero()
+                player.kind = EV_HOSTED_ACCESSORY_TAP
+                bx.win_state.observe = true
+                if select {
+                    let _ = ui_ios_frame(mut bx, [phone_owned_back(tools), phone_tab(1u32), player], phone_tabs_draw, phone_tabs_on)
+                    assert(bx.win_state.tab == "tools" && bx.win_state.tools.depth() == 1u64 && bx.win_state.tools.top_id() == "player")
+                    assert(bx.win_state.changes == 1u64 && bx.win_state.plants.top_id() == "notes")
+                } else {
+                    bx.win_state.tab = ""
+                    let _ = ui_ios_frame(mut bx, [phone_owned_back(tools), player], phone_tabs_draw, phone_tabs_on)
+                    assert(bx.win_state.tab == "" && bx.win_state.tools.is_empty() && bx.win_state.plants.top_id() == "player")
+                    assert(bx.win_state.changes == 0u64 && bx.rt.shown_dest_id == "plants")
+                }
+                assert(bx.win_state.pops == 1u64)
+            }
+        }
+    }
+}
+
+test "Back before selecting a tab changes only the original path on return" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            for via_message in [true, false] {
+                let bx = phone_tabs(path_first)
+                defer { window_destroy(bx.host.win) }
+                let _ = ui_ios_frame(mut bx, [phone_back(1u32), phone_tab(1u32)], phone_tabs_draw, phone_tabs_on)
+                let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+                assert(bx.rt.shown_dest_id == "tools" && bx.win_state.tools.top_id() == "spade")
+                if via_message {
+                    bx.q.ready.push(.Plants)
+                    let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+                } else {
+                    let _ = ui_ios_frame(mut bx, [phone_tab(0u32)], phone_tabs_draw, phone_tabs_on)
+                }
+                assert(bx.rt.shown_dest_id == "plants" && bx.rt.shown_pushed.len() == 1u64)
+                assert(bx.win_state.plants.top_id() == "fern")
+                assert(bx.win_state.tools.top_id() == "spade")
+            }
+        }
+    }
+}
+
+test "Back after selecting a tab changes only the new path in either binding order" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            let bx = phone_tabs(path_first)
+            defer { window_destroy(bx.host.win) }
+            let _ = ui_ios_frame(mut bx, [phone_tab(1u32), phone_back(0u32)], phone_tabs_draw, phone_tabs_on)
+            assert(bx.rt.shown_dest_id == "tools" && bx.rt.shown_pushed.len() == 0u64)
+            assert(bx.win_state.tools.is_empty())
+            let _ = ui_ios_frame(mut bx, [phone_tab(0u32)], phone_tabs_draw, phone_tabs_on)
+            assert(bx.rt.shown_dest_id == "plants" && bx.win_state.plants.top_id() == "notes")
+        }
+    }
+}
+
+test "a message emitted on each binding change is delivered once in either order" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            for select_first in [true, false] {
+                let bx = phone_tabs(path_first)
+                defer { window_destroy(bx.host.win) }
+                bx.win_state.observe = true
+                if select_first {
+                    let _ = ui_ios_frame(mut bx, [phone_tab(1u32), phone_back(0u32)], phone_tabs_draw, phone_tabs_on)
+                } else {
+                    let _ = ui_ios_frame(mut bx, [phone_back(1u32), phone_tab(1u32)], phone_tabs_draw, phone_tabs_on)
+                }
+                let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+                assert(bx.win_state.changes == 1u64 && bx.win_state.pops == 1u64 && bx.data == 2u64)
+            }
+        }
+    }
+}
+
+test "a message can select the owner of a pending Back with path bound first" {
+    provide { BkHost } {
+        let bx = phone_tabs(true)
+        defer { window_destroy(bx.host.win) }
+        bx.q.ready.push(.Tools)
+        let _ = ui_ios_frame(mut bx, [phone_tab(1u32), phone_back(0u32), phone_tab(0u32)], phone_tabs_draw, phone_tabs_on)
+        assert(bx.rt.shown_dest_id == "tools" && bx.rt.shown_pushed.len() == 0u64 && bx.data == 1u64)
+        assert(bx.win_state.tools.is_empty() && bx.win_state.plants.top_id() == "notes")
+    }
+}
+
+test "a message selecting a tab settles its Back before a later message pushes" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            for earlier in [0u64, 2u64, 8u64] {
+                let bx = phone_tabs(path_first)
+                defer { window_destroy(bx.host.win) }
+                for _ in 0..earlier { bx.q.ready.push(.Plants) }
+                bx.q.ready.push(.Tools)
+                bx.q.ready.push(.Player)
+                let _ = ui_ios_frame(mut bx, [phone_tab(1u32), phone_back(0u32), phone_tab(0u32)], phone_tabs_draw, phone_tabs_on)
+                assert(bx.rt.shown_pushed.len() == 1u64)
+                assert(bx.data == earlier + 2u64 && bx.rt.shown_dest_id == "tools")
+                assert(bx.win_state.tools.top_id() == "player" && bx.win_state.tools.depth() == 1u64)
+                assert(bx.q.ready.len() == 0u64)
+            }
+        }
+    }
+}
+
+test "Back on a hidden tab does not block worker messages or an already fired timer" {
+    provide { BkHost } {
+        let bx = phone_tabs(false)
+        defer { window_destroy(bx.host.win) }
+        for _ in 0..256 { bx.q.ready.push(.Tools) }
+        bx.q.ready_timers.push_back(UiPendingTimerMsg { timer_id: 1u32, key: "player", msg: TabMsg.Player })
+        let _ = ui_ios_frame(mut bx, [phone_back(1u32), phone_tab(1u32)], phone_tabs_draw, phone_tabs_on)
+        assert(bx.data == 257u64 && bx.win_state.tools.top_id() == "player")
+        assert(bx.q.ready.len() == 0u64 && bx.q.ready_timers.len() == 0u64)
+        let _ = ui_ios_frame(mut bx, [phone_tab(0u32)], phone_tabs_draw, phone_tabs_on)
+        assert(bx.win_state.plants.top_id() == "fern")
+    }
+}
+
+test "Back before any explicit tab selection goes to the default destination" {
+    provide { BkHost } {
+        let bx = phone_tabs(false)
+        defer { window_destroy(bx.host.win) }
+        bx.win_state.tab = ""
+        let _ = ui_ios_frame(mut bx, [phone_back(1u32)], phone_tabs_draw, phone_tabs_on)
+        assert(bx.rt.shown_dest_id == "plants" && bx.win_state.plants.top_id() == "fern")
+    }
+}
+
+test "Back on both sides of a tab switch consumes each event only once" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            let bx = phone_tabs(path_first)
+            defer { window_destroy(bx.host.win) }
+            let _ = ui_ios_frame(mut bx, [phone_back(1u32), phone_tab(1u32), phone_back(0u32)], phone_tabs_draw, phone_tabs_on)
+            assert(bx.rt.shown_dest_id == "tools" && bx.win_state.tools.is_empty())
+            let _ = ui_ios_frame(mut bx, [phone_tab(0u32)], phone_tabs_draw, phone_tabs_on)
+            assert(bx.win_state.plants.top_id() == "fern")
+            let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+            assert(bx.win_state.plants.depth() == 1u64 && bx.win_state.tools.is_empty())
+        }
+    }
+}
+
+test "Back binds before the accessory message pushes a different page" {
+    provide { BkHost } {
+        for path_first in [true, false] {
+            let bx = phone_tabs(path_first)
+            defer { window_destroy(bx.host.win) }
+            let player = Event.zero()
+            player.kind = EV_HOSTED_ACCESSORY_TAP
+            let _ = ui_ios_frame(mut bx, [phone_tab(1u32), phone_back(0u32), player], phone_tabs_draw, phone_tabs_on)
+            assert(bx.rt.shown_dest_id == "tools" && bx.rt.shown_pushed.len() == 1u64 && bx.data == 1u64)
+            assert(bx.win_state.tools.depth() == 1u64 && bx.win_state.tools.top_id() == "player")
+        }
+    }
+}
+
+test "a native toolbar or row menu action waits for its own tab and fires once" {
+    provide { BkHost } {
+        for menu in [true, false] {
+            let bx = phone_tabs(false)
+            defer { window_destroy(bx.host.win) }
+            bx.win_state.tools.pop_to_depth(0u64)
+            let app = App.new<TabMsg>(ui_ingest_events_ios(mut bx.rt, mut bx.q, bx.host, []))
+            phone_tabs_draw(mut bx.data, mut bx.win_state, mut app)
+            let root = app.plan.destinations[1].root_page
+            let ev = Event.zero()
+            if menu {
+                ev.kind = EV_MENU_ACTION
+                ev.d = 2u32
+                ev.a = root.collections[0].sections[0].rows[0].context_actions[0].menu_id
+            } else {
+                ev.kind = EV_HOSTED_NAV_ACTION
+                ev.a = root.toolbar[0].action_id
+            }
+            let next = ui_ios_frame(mut bx, [phone_back(1u32), phone_tab(1u32), ev], phone_tabs_draw, phone_tabs_on)
+            assert(next != 0u32 && bx.data == 0u64 && bx.rt.waiting_presses.len() == 1u64)
+            for _ in 0..3 { bx.q.ready.push(.Tools) }
+            let _ = ui_ios_frame(mut bx, [], phone_tabs_draw, phone_tabs_on)
+            assert(bx.data == 4u64 && bx.rt.waiting_presses.len() == 0u64 && bx.q.ready.len() == 0u64)
+            let _ = ui_ios_frame(mut bx, [phone_tab(0u32)], phone_tabs_draw, phone_tabs_on)
+            assert(bx.data == 4u64 && bx.win_state.plants.top_id() == "fern")
+        }
+    }
+}
+
+test "a window popup action stays global across a tab selection" {
+    provide { BkHost } {
+        let bx = phone_tabs(false)
+        defer { window_destroy(bx.host.win) }
+        let ev = Event.zero()
+        ev.kind = EV_MENU_ACTION
+        ev.a = 42u32
+        let inp = ui_ingest_events_ios(mut bx.rt, mut bx.q, bx.host, [phone_tab(1u32), ev])
+        assert(inp.menu_action_id == 42u32 && bx.rt.waiting_presses.len() == 0u64)
+    }
+}
+
+test "a deferred toolbar action cannot run after leaving the selected tab" {
+    provide { BkHost } {
+        let bx = phone_tabs(false)
+        defer { window_destroy(bx.host.win) }
+        let bar = Event.zero()
+        bar.kind = EV_HOSTED_NAV_ACTION
+        bar.a = 41u32
+        let _ = ui_ios_frame(mut bx, [phone_tab(1u32), bar], phone_tabs_draw, phone_tabs_on)
+        let menu = Event.zero()
+        menu.kind = EV_MENU_ACTION
+        menu.a = 42u32
+        let inp = ui_ingest_events_ios(mut bx.rt, mut bx.q, bx.host, [phone_tab(0u32), menu])
+        assert(inp.toolbar_action_id == 0u32 && inp.menu_action_id == 42u32)
+        assert(bx.rt.waiting_presses.len() == 0u64)
+    }
+}
+
+test "a later popup cannot overtake a toolbar action waiting for its tab" {
+    provide { BkHost } {
+        let bx = phone_tabs(false)
+        defer { window_destroy(bx.host.win) }
+        let bar = Event.zero()
+        bar.kind = EV_HOSTED_NAV_ACTION
+        bar.a = 41u32
+        let menu = Event.zero()
+        menu.kind = EV_MENU_ACTION
+        menu.a = 42u32
+        let _ = ui_ios_frame(mut bx, [phone_tab(1u32), bar, menu], phone_tabs_draw, phone_tabs_on)
+        assert(bx.rt.waiting_presses.len() == 2u64)
+        let second = ui_ingest_events_ios(mut bx.rt, mut bx.q, bx.host, [])
+        let third = ui_ingest_events_ios(mut bx.rt, mut bx.q, bx.host, [])
+        assert(second.toolbar_action_id == 41u32 && third.menu_action_id == 42u32)
+    }
+}
+
+test "a hit resolved against the old canvas is not replayed in a newly selected tab" {
+    provide { BkHost } {
+        let bx = phone_tabs(false)
+        defer { window_destroy(bx.host.win) }
+        ctx_add_hit(mut bx.host.ctx, HitRegion.new("album", Rect.new(0.0, 0.0, 100.0, 100.0), 20, AX_ROLE_ROW, "Album"))
+        let tap = Event.zero()
+        tap.kind = EV_MOUSE_UP
+        tap.x = 50.0
+        tap.y = 50.0
+        let ax = Event.zero()
+        ax.kind = EV_AX_PRESS
+        ax.a = fnv1a_u32("album")
+        let inp = ui_ingest_events_ios(mut bx.rt, mut bx.q, bx.host, [phone_tab(1u32), tap, ax])
+        assert(inp.clicked_id == "" && bx.rt.waiting_presses.len() == 0u64)
+    }
+}
+
+/// Both tabs have a pushed page and a row with the same local id.
+priv fn phone_tab_hits(carried: bool, fresh: bool) -> u64 needs { BkHost } {
+    let host = IOSHostState.from_window(window_create(WindowConfig.headless("Hits", 402.0, 874.0)))
+    defer { window_destroy(host.win) }
+    ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 3.0, true, 0.0, host.win.prefs)
+    ctx_add_hit(mut host.ctx, HitRegion.new("album", Rect.new(0.0, 0.0, 100.0, 100.0), 20, AX_ROLE_ROW, "Album"))
+    let rt = UiWindowRuntime.new("Hits", "dev.bloodkit.test.tabhits")
+    rt.shown_dest_id = "albums"
+    rt.dest_tab_ids.push("albums")
+    rt.dest_tab_ids.push("tools")
+    rt.shown_pushed.push("one")
+    rt.nav_shown_depth = 1u64
+    let q = UiMsgQueue.new<PhoneMsg>()
+    let tab = Event.zero()
+    tab.kind = EV_HOSTED_TAB_SELECTED
+    tab.a = 1u32
+    let tap = Event.zero()
+    tap.kind = EV_MOUSE_UP
+    tap.x = 50.0
+    tap.y = 50.0
+    let inp = UiFrameInputs.empty()
+    if carried {
+        let first = ui_ingest_events_ios(mut rt, mut q, host, [tap.clone(), tap.clone(), tab])
+        assert(first.clicked_id == "album" && rt.waiting_presses.len() == 1u64)
+        rt.shown_dest_id = "tools"
+        if fresh {
+            tap.a = 2u32
+            inp = ui_ingest_events_ios(mut rt, mut q, host, [tap])
+            assert(inp.double_clicked_id == "album")
+        } else {
+            inp = ui_ingest_events_ios(mut rt, mut q, host, [])
+        }
+        assert(rt.waiting_presses.len() == 0u64)
+    } else {
+        let back = Event.zero()
+        back.kind = EV_HOSTED_NAV_ACTION
+        back.b = HNAV_ACTION_BACK_POP
+        let home = Event.zero()
+        home.kind = EV_HOSTED_TAB_SELECTED
+        inp = ui_ingest_events_ios(mut rt, mut q, host, [tab, back, home, tap])
+    }
+    let app = App.new<PhoneMsg>(move inp)
+    let path = NavPath.new()
+    path.push("one", "One")
+    let selected = rt.shown_dest_id.clone()
+    app.active_destination(mut selected)
+    app.nav_path(mut path)
+    assert(path.depth() == 1u64)
+    let hits = 0u64
+    app.destination(selected, "Tab", "star") { d =>
+        if d.root.inputs.clicked_id == "album" { hits = hits + 1u64 }
+        d.pushed_page("one", "One") { p =>
+            if p.inputs.clicked_id == "album" { hits = hits + 2u64 }
+        }
+    }
+    hits
+}
+
+test "another tab's Back does not lower the depth of a tap on return" {
+    provide { BkHost } { assert(phone_tab_hits(false, false) == 2u64) }
+}
+
+test "a carried tap cannot reach the same row in another tab" {
+    provide { BkHost } { assert(phone_tab_hits(true, false) == 0u64) }
+}
+
+test "a stale carried tap leaves room for a fresh tap in the new tab" {
+    provide { BkHost } { assert(phone_tab_hits(true, true) == 2u64) }
+}
+
+/// The same album id appears on both pages. Count the root as 1 and the pushed page as 2.
+priv fn same_poll_album(depth: u64, before: bool, split: bool) -> u64 needs { BkHost } {
+    let w: f32 = if split { 1024.0 } else { 402.0 }
+    let host = IOSHostState.from_window(window_create(WindowConfig.headless("Albums", w, 874.0)))
+    defer { window_destroy(host.win) }
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, 874.0, 3.0, true, 0.0, host.win.prefs)
+    ctx_add_hit(mut host.ctx, HitRegion.new("album", Rect.new(0.0, 0.0, 100.0, 100.0), 20, AX_ROLE_ROW, "Album"))
+    let rt = UiWindowRuntime.new("Albums", "dev.bloodkit.test.albums")
+    rt.platform = PLATFORM_IOS
+    rt.active_surface_split_both = split
+    rt.shown_dest_id = "albums"
+    rt.nav_shown_depth = depth
+    let path = NavPath.new()
+    for i in 0..depth {
+        rt.shown_pushed.push("page${i}")
+        path.push("page${i}", "Album")
+    }
+    let pop = Event.zero()
+    pop.kind = EV_HOSTED_NAV_ACTION
+    pop.b = HNAV_ACTION_BACK_POP
+    pop.a = (depth - 1u64).to_u32()
+    let tap = Event.zero()
+    tap.kind = EV_MOUSE_UP
+    tap.x = 50.0
+    tap.y = 50.0
+    let q = UiMsgQueue.new<PhoneMsg>()
+    let evs = if before { [tap, pop] } else { [pop, tap] }
+    let app = App.new<PhoneMsg>(ui_ingest_events_ios(mut rt, mut q, host, evs))
+    app.nav_path(mut path)
+    assert(path.depth() == depth - 1u64 && app.inputs.is_split_showing_both == split)
+    let hits = 0u64
+    app.destination("albums", "Albums", "music.note") { d =>
+        if d.root.inputs.clicked_id == "album" { hits = hits + 1u64 }
+        if path.depth() > 0u64 {
+            d.pushed_page("page0", "Album") { p =>
+                if p.inputs.clicked_id == "album" { hits = hits + 2u64 }
+            }
+        }
+    }
+    hits
+}
+
+test "a new tap after pop to root survives the poll" {
+    provide { BkHost } { assert(same_poll_album(1u64, false, false) == 1u64) }
+}
+
+test "a new tap after pop to a pushed page survives the poll" {
+    provide { BkHost } { assert(same_poll_album(2u64, false, false) == 2u64) }
+}
+
+test "a departing page tap before a pop is not replayed on the root" {
+    provide { BkHost } { assert(same_poll_album(1u64, true, false) == 0u64) }
+}
+
+test "a list tap beside a detail pop still lands" {
+    provide { BkHost } { assert(same_poll_album(1u64, false, true) == 1u64) }
+}
+
+test "queued presses keep the depth on each side of a pop" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Albums", 402.0, 874.0)))
+        defer { window_destroy(host.win) }
+        ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 3.0, true, 0.0, host.win.prefs)
+        ctx_add_hit(mut host.ctx, HitRegion.new("album", Rect.new(0.0, 0.0, 100.0, 100.0), 20, AX_ROLE_ROW, "Album"))
+        let rt = UiWindowRuntime.new("Albums", "dev.bloodkit.test.albums")
+        rt.shown_pushed.push("page0")
+        rt.nav_shown_depth = 1u64
+        let q = UiMsgQueue.new<PhoneMsg>()
+        let tap = Event.zero()
+        tap.kind = EV_TOUCH_ENDED
+        tap.x = 50.0
+        tap.y = 50.0
+        let pop = Event.zero()
+        pop.kind = EV_HOSTED_NAV_ACTION
+        pop.b = HNAV_ACTION_BACK_POP
+        let ax = Event.zero()
+        ax.kind = EV_AX_PRESS
+        ax.a = fnv1a_u32("album")
+        let first = ui_ingest_events_ios(mut rt, mut q, host, [tap, pop, ax])
+        assert(first.clicked_id == "album" && first.shown_depth == 1u64)
+        let .Some(p) = ui_pop_waiting_press(mut rt) else { assert(false); return }
+        let next = ui_next_press_inputs(first, mut rt, p)
+        assert(next.clicked_id == "album" && next.shown_depth == 0u64 && !next.nav_popped)
+    }
+}
+
+priv fn album_taps_list(mut p: Page<str>) {
+    p.virtual_list("list", 2u64) { r =>
+        let id = if r.index == 0u64 { "A" } else { "B" }
+        r.id(id)
+        r.title(id)
+        r.on_tap(id)
+    }
+}
+
+priv fn album_taps_draw(move inp: UiFrameInputs, mut path: NavPath, detail: str) -> App<str> {
+    let app = App.new<str>(move inp)
+    app.nav_path(mut path)
+    app.destination("albums", "Albums", "music.note") { d =>
+        if detail.len() == 0u64 { album_taps_list(mut d.root) }
+        else { d.detail(detail, "Albums") { p => album_taps_list(mut p) } }
+        if path.depth() > 0u64 {
+            d.pushed_page("A", "Album A") { p => p.form { f => f.section("") { s => s.text("Tracks") } } }
+        }
+    }
+    app
+}
+
+/// Both rows were visible when tapped. A can hide the list before B reaches draw.
+priv fn queued_album_tap(platform: u32, push: bool, split: bool, detail: str, next_detail: str) -> Vec<str> needs { BkHost } {
+    let started_split = split || detail.len() > 0u64
+    let w: f32 = if started_split { 1024.0 } else { 402.0 }
+    let host = IOSHostState.from_window(window_create(WindowConfig.headless("Albums", w, 874.0)))
+    defer { window_destroy(host.win) }
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, 874.0, 3.0, true, 0.0, host.win.prefs)
+    let rt = UiWindowRuntime.new("Albums", "dev.bloodkit.test.albums")
+    rt.platform = platform
+    rt.active_surface_split_both = started_split
+    rt.shown_dest_id = "albums"
+    let path = NavPath.new()
+    let q = UiMsgQueue.new<str>()
+    let root = album_taps_draw(ui_ingest_events_ios(mut rt, mut q, host, []), mut path, detail)
+    let dest = root.plan.destinations[0]
+    let page = if detail.len() > 0u64 { dest.detail_page } else { dest.root_page }
+    for i in 0..2u64 {
+        let row = page.collections[0].sections[0].rows[i]
+        let hit = HitRegion.new(row.full_id, Rect.new(0.0, 100.0 * i.to_f32(), w, 100.0), 20, AX_ROLE_ROW, row.title)
+        hit.surface_id = 13u32
+        host.ctx.multi_surface_hits.push(move hit)
+    }
+    let a = Event.zero()
+    a.kind = EV_MOUSE_UP
+    a.d = 13u32
+    a.x = 50.0
+    a.y = 50.0
+    let b = a
+    b.kind = EV_TOUCH_ENDED
+    b.c = 0u32
+    b.y = 150.0
+    let first = album_taps_draw(ui_ingest_events_ios(mut rt, mut q, host, [a, b]), mut path, detail)
+    assert(first.emitted.len() == 1u64 && first.emitted[0] == "A" && rt.waiting_presses.len() == 1u64)
+    if push {
+        path.push("A", "Album A")
+        rt.shown_pushed.push("A")
+        rt.nav_shown_depth = 1u64
+    }
+    if !split {
+        host.win.width_pt = 402.0
+        rt.active_surface_split_both = false
+    }
+    let next = album_taps_draw(ui_ingest_events_ios(mut rt, mut q, host, []), mut path, next_detail)
+    assert(next.inputs.is_split_showing_both == split && rt.waiting_presses.len() == 0u64)
+    move next.emitted
+}
+
+test "a queued root tap cannot reach the list after a push hides it" {
+    provide { BkHost } { assert(queued_album_tap(PLATFORM_IOS, true, false, "", "").len() == 0u64) }
+}
+
+test "a queued root tap reaches the list when it stays at root" {
+    provide { BkHost } {
+        let said = queued_album_tap(PLATFORM_IOS, false, false, "", "")
+        assert(said.len() == 1u64 && said[0] == "B")
+    }
+}
+
+test "a queued root tap reaches the list beside a pushed page" {
+    provide { BkHost } {
+        let said = queued_album_tap(PLATFORM_IOS, true, true, "", "")
+        assert(said.len() == 1u64 && said[0] == "B")
+    }
+}
+
+test "a queued tap stops when a push covers the split detail" {
+    provide { BkHost } { assert(queued_album_tap(PLATFORM_IOS, true, true, "artist", "artist").len() == 0u64) }
+}
+
+test "a queued tap cannot reach the same row of a different split detail" {
+    provide { BkHost } { assert(queued_album_tap(PLATFORM_IOS, false, true, "first", "second").len() == 0u64) }
+}
+
+test "a queued tap stops when folding hides the split detail" {
+    provide { BkHost } { assert(queued_album_tap(PLATFORM_IOS, false, false, "artist", "artist").len() == 0u64) }
+}
+
+test "a queued tap reaches the split detail when it stays visible" {
+    provide { BkHost } {
+        let said = queued_album_tap(PLATFORM_IOS, false, true, "artist", "artist")
+        assert(said.len() == 1u64 && said[0] == "B")
+    }
+}
+
+test "an iPad sends a tap only to the same visible secondary" {
+    provide { BkHost } {
+        assert(queued_album_tap(PLATFORM_IPADOS, true, true, "artist", "artist").len() == 0u64)
+        assert(queued_album_tap(PLATFORM_IPADOS, false, true, "first", "second").len() == 0u64)
+        let said = queued_album_tap(PLATFORM_IPADOS, false, true, "artist", "artist")
+        assert(said.len() == 1u64 && said[0] == "B")
+    }
+}
+
+test "the Mac inspector remains interactive beside a pushed page" {
+    let inp = UiFrameInputs.empty()
+    inp.pane = "window"
+    inp.platform = PLATFORM_MACOS
+    inp.shown_dest_id = "albums"
+    inp.shown_depth = 1u64
+    let path = NavPath.new()
+    path.push("A", "Album A")
+    let before = album_taps_draw(inp.clone(), mut path, "artist")
+    inp.clicked_id = before.plan.destinations[0].detail_page.collections[0].sections[0].rows[1].full_id.clone()
+    let app = album_taps_draw(move inp, mut path, "artist")
+    assert(app.emitted.len() == 1u64 && app.emitted[0] == "B")
+}
+
+test "a form's row knows of the rows next to it that are no controls" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Row Edges", 402.0, 1000.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Row Edges", "dev.bloodkit.test.edges")
+        let app = App.new<PhoneMsg>(move UiFrameInputs.empty())
+        app.page("p", "P") { p =>
+            p.form { f =>
+                f.section("") { s =>
+                    s.button("first", "First", .Tap)
+                    s.text("Text")
+                    s.link_row("link", "Link", "", "link", .Tap)
+                    s.value("Value", "1")
+                    s.button("last", "Last", .Tap)
+                }
+                f.section("") { s => s.button("alone", "Alone", .Tap) }
+            }
+        }
+        ctx_begin_frame(mut ctx, win.handle, 402.0, 1000.0, 1.0, true, 0.0, win.prefs)
+        ctx.is_ios_platform = true
+        let lay = ios_safe_layout(402.0, 1000.0, EdgeInsets.new(100.0, 0.0, 0.0, 0.0), 0.0, PLATFORM_IOS)
+        let form_h: f64 = 0.0
+        let _ = ui_ios_draw_form(mut rt, mut ctx, win.handle, lay, 100.0, "f", app.plan.destinations[0].root_page.form_sections.view_of(), .None, mut form_h)
+        let edges: Vec<(bool, bool)> = Vec.new()
+        for hr in ctx.hit_regions { if hr.press_row { edges.push((hr.row_above, hr.row_below)) } }
+        assert(edges.len() == 4u64)
+        assert(!edges[0].0 && edges[0].1)
+        assert(edges[1].0 && edges[1].1)
+        assert(edges[2].0 && !edges[2].1)
+        assert(!edges[3].0 && !edges[3].1)
+        window_destroy(win)
+    }
+}
+
+/// Draws a phone's list of `count` rows scrolled to `offset`. Those `two` says so of have two lines. Returns how many rows
+/// were built.
+priv fn phone_rows(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: Window, count: u64, offset: f64, two: |u64| -> bool) -> u64 needs { BkHost } {
+    if rt.scrolls.len() > 0u64 { rt.scrolls[0].ios_y.offset_y_f64 = offset }
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IOS
+    inp.scroll_metrics = rt_build_scroll_metrics(rt, 0u64, 800.0)
+    let app = App.new<PhoneMsg>(move inp)
+    let built: u64 = 0u64
+    app.page("p", "P") { p =>
+        p.virtual_list("l", count) { r =>
+            built = built + 1u64
+            r.id("${r.index}")
+            r.title("Fern")
+            if two(r.index) { r.subtitle("Every week") }
+        }
+    }
+    ctx_begin_frame(mut ctx, win.handle, 402.0, 800.0, 3.0, true, 0.0, win.prefs)
+    ctx.is_ios_platform = true
+    ctx.dynamic_type_override = 1.0
+    ctx.dynamic_type_scale = 1.0
+    let lay = ios_safe_layout(402.0, 800.0, EdgeInsets.new(100.0, 0.0, 0.0, 0.0), 0.0, PLATFORM_IOS)
+    let page = app.plan.destinations[0].root_page
+    let _ = ui_ios_draw_collection(mut rt, mut ctx, lay, 100.0, page, page.collections[0], false, .None)
+    built
+}
+
+/// Nothing when rows cover the screen from the bar (100 pt) down, or else where they are.
+priv fn phone_rows_gap(ctx: RenderContext) -> str {
+    let top: f32 = 9999.0
+    let end: f32 = 0.0
+    for hr in ctx.hit_regions {
+        if !hr.press_row { continue }
+        if hr.rect.y < top { top = hr.rect.y }
+        if hr.rect.y + hr.rect.h > end { end = hr.rect.y + hr.rect.h }
+    }
+    if top <= 100.0 && end >= 800.0 { "" } else { "rows only from ${top} to ${end}" }
+}
+
+test "one short row leaves no hole further down a phone's list" {
+    provide { BkHost } {
+        host_tiled_scroll_set_enabled(false)
+        let win = window_create(WindowConfig.headless("Short Row", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        for only in [0u64, 2u64, 20u64] {
+            for others_two in [true, false] {
+                for offset in [1500.0f64, 5000.0, 12000.0] {
+                    let rt = UiWindowRuntime.new("Short Row", "dev.bloodkit.test.short")
+                    rt.platform = PLATFORM_IOS
+                    for off in [0.0f64, offset, offset] {
+                        let _ = phone_rows(mut rt, mut ctx, win, 400u64, off) { i => (i == only) != others_two }
+                    }
+                    assert(phone_rows_gap(ctx) == "")
+                }
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+test "a phone's list of equal rows knows one height, and only looks at the rows near the screen" {
+    provide { BkHost } {
+        host_tiled_scroll_set_enabled(false)
+        let win = window_create(WindowConfig.headless("Equal Rows", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        for differ in [false, true] {
+            let rt = UiWindowRuntime.new("Equal Rows", "dev.bloodkit.test.equal")
+            rt.platform = PLATFORM_IOS
+            let built: u64 = 0u64
+            for step in 0..40u64 {
+                built = built + phone_rows(mut rt, mut ctx, win, 100000u64, step.to_f64() * 100000.0) { i => differ && i % 3u64 == 0u64 }
+            }
+            assert(phone_rows_gap(ctx) == "")
+            assert(built < 40u64 * 90u64)
+            if !differ {
+                assert(rt.varied.len() == 0u64)
+                continue
+            }
+            assert(rt.varied.len() == 1u64)
+            assert(rt.varied[0].sections[0].rows.measured_count <= built)
+        }
+        window_destroy(win)
+    }
+}
+
+test "a phone's list keeps still when its first row of another height comes into sight" {
+    provide { BkHost } {
+        host_tiled_scroll_set_enabled(false)
+        let win = window_create(WindowConfig.headless("Turning Rows", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        for others_two in [false, true] {
+            let rt = UiWindowRuntime.new("Turning Rows", "dev.bloodkit.test.turning")
+            rt.platform = PLATFORM_IOS
+            // Far down first, then on by hand until that row has been built and a good way past it
+            let other: u64 = if others_two { 170u64 } else { 200u64 }
+            for off in [0.0f64, 7000.0] {
+                let _ = phone_rows(mut rt, mut ctx, win, 400u64, off) { i => (i == other) != others_two }
+            }
+            assert(rt.varied.len() == 0u64)
+            for _ in 0..60u64 {
+                let row = ""
+                let at: f32 = 0.0
+                for hr in ctx.hit_regions { if hr.press_row && hr.rect.y > 300.0 && row.len() == 0u64 { row = hr.id.clone(); at = hr.rect.y } }
+                assert(row.len() > 0u64)
+                let _ = phone_rows(mut rt, mut ctx, win, 400u64, rt.scrolls[0].ios_y.offset_y_f64 + 120.0) { i => (i == other) != others_two }
+                let now: f32 = -999.0
+                for hr in ctx.hit_regions { if hr.id == row { now = hr.rect.y } }
+                assert((now - at + 120.0).abs() < 0.2)
+                assert(phone_rows_gap(ctx) == "")
+            }
+            assert(rt.varied.len() == 1u64)
+        }
+        window_destroy(win)
+    }
+}
+
+test "search and tab bar follow UIKit unless the app says otherwise" {
+    let app: App<u32> = App.for_test()
+    let q = ""
+    app.page("list", "List") { p => p.search(mut q, "Search") }
+    assert(!app.plan.tab_bar_shrinks)
+    assert(!app.plan.destinations[0].root_page.search_stays)
+    let own: App<u32> = App.for_test()
+    own.tab_bar_shrinks()
+    own.page("list", "List") { p =>
+        p.search(mut q, "Search")
+        p.search_stays()
+    }
+    assert(own.plan.tab_bar_shrinks)
+    assert(own.plan.destinations[0].root_page.search_stays)
+}
+
+test "the words of an empty page stay where they are while its spinner comes and goes" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Empty Page", "dev.bloodkit.test.empty")
+        let sc = rt_ensure_scroll(mut rt, "p")
+        assert(rt_top_without_spinner(mut rt, sc, 222.0, 402.0, false) == 222.0)
+        // Under a large title the bar takes the spinner's 60 pt too, and gives them back a frame after it
+        assert(rt_top_without_spinner(mut rt, sc, 222.0, 402.0, true) == 222.0)
+        assert(rt_top_without_spinner(mut rt, sc, 282.0, 402.0, true) == 222.0)
+        assert(rt_top_without_spinner(mut rt, sc, 282.0, 402.0, false) == 222.0)
+        assert(rt_top_without_spinner(mut rt, sc, 222.0, 402.0, false) == 222.0)
+        // A search field that goes or comes, and a turned phone, do move them
+        assert(rt_top_without_spinner(mut rt, sc, 168.0, 402.0, false) == 168.0)
+        assert(rt_top_without_spinner(mut rt, sc, 222.0, 402.0, false) == 222.0)
+        assert(rt_top_without_spinner(mut rt, sc, 60.0, 874.0, true) == 60.0)
+    }
+}
+
+test "UIKit VoiceOver follows row selection independently of inline buttons" {
+    provide { BkHost } {
+        let had_tiles = host_tiled_scroll_is_enabled()
+        defer { host_tiled_scroll_set_enabled(had_tiles) }
+        let win = window_create(WindowConfig.headless("Selection", 402.0, 800.0))
+        defer { window_destroy(win) }
+        let lay = ios_safe_layout(402.0, 800.0, EdgeInsets.new(100.0, 0.0, 0.0, 0.0), 0.0, PLATFORM_IOS)
+        for tiled in [false, true] {
+            host_tiled_scroll_set_enabled(tiled)
+            let ctx = RenderContext.new(win.handle)
+            let rt = UiWindowRuntime.new("Selection", "dev.bloodkit.test.selection")
+            rt.platform = PLATFORM_IOS
+            for picked in ["A", "B", ""] {
+                let inp = UiFrameInputs.empty()
+                inp.platform = PLATFORM_IOS
+                let app = App.new<PhoneMsg>(move inp)
+                app.page("plants", "Plants") { p =>
+                    p.collection("list", 2u64) { c =>
+                        c.rows { r =>
+                            let id = if r.index == 0u64 { "A" } else { "B" }
+                            r.id(id)
+                            r.title(id)
+                            r.subtitle("Fern")
+                            r.value("Dry")
+                            r.selected(id == picked)
+                            r.inline_button("Water", "", .Accent, .Tap)
+                        }
+                    }
+                }
+                ctx_begin_frame(mut ctx, win.handle, 402.0, 800.0, 1.0, true, 0.0, win.prefs)
+                ctx.is_ios_platform = true
+                let page = app.plan.destinations[0].root_page
+                let col = page.collections[0]
+                let _ = ui_ios_draw_collection(mut rt, mut ctx, lay, 100.0, page, col, false, .None)
+                assert(rt.tiled_render_ok == tiled)
+                ctx_sync_a11y(mut ctx)
+                assert(col.sections[0].rows.len() == 2u64)
+                for row in col.sections[0].rows {
+                    let rows = 0u64
+                    let buttons = 0u64
+                    for node in ctx.ax_nodes {
+                        if node.id == fnv1a_u32(row.full_id) {
+                            rows = rows + 1u64
+                            assert((node.flags & AX_FLAG_PRESS_ROW) != 0u32)
+                            assert(((node.flags & AX_FLAG_SELECTED) != 0u32) == (row.title == picked))
+                            assert(node.label_len.to_u64() == row.title.len() + 2u64 + row.subtitle.len())
+                            assert(node.val_len.to_u64() == row.value.len())
+                        }
+                        if node.id == fnv1a_u32(row.inline_btn_id) {
+                            buttons = buttons + 1u64
+                            assert(node.role == AX_ROLE_BUTTON)
+                            assert((node.flags & (AX_FLAG_PRESS_ROW | AX_FLAG_SELECTED)) == 0u32)
+                        }
+                    }
+                    assert(rows == 1u64 && buttons == 1u64)
+                }
+            }
+        }
+    }
+}
+
+priv struct ControlDraft {
+    fav: bool
+    cat: u64
+    seg: u64
+    color: Color
+    date: f64
+    time: f64
+}
+
+priv struct ControlCheck {
+    argb: u32
+    epoch: f64
+    saved: bool
+}
+
+priv fn control_sheet_draw(mut saved: ControlCheck, mut draft: ControlDraft, mut app: App<bool>) {
+    app.page("root", "Test") { _ => }
+    app.sheet("edit", "Edit") { sh =>
+        // The app can capture the draft in its message before declaring the form.
+        sh.confirm("checkmark", true, draft.fav)
+        sh.form { f => f.section("") { s =>
+            s.switch("sh_fav", "Favorite", mut draft.fav)
+            s.picker("sh_cat", "Category", mut draft.cat, ["A", "B", "C"])
+            s.segmented("sh_seg", "Size", mut draft.seg, ["S", "M", "L"])
+            s.color_picker("color", "Color", mut draft.color)
+            s.date_picker("date", "Date", mut draft.date)
+            s.time_picker("time", "Time", mut draft.time)
+        } }
+    }
+}
+
+priv fn control_sheet_on(mut saved: ControlCheck, mut draft: ControlDraft, move msg: bool, mut fx: Effects<bool>) {
+    assert(msg && !saved.saved && draft.fav && draft.cat == 2u64 && draft.seg == 2u64)
+    let c = color_unpack_argb32(saved.argb)
+    assert(draft.color.r == c.r && draft.color.g == c.g && draft.color.b == c.b && draft.color.a == c.a)
+    assert(draft.date == saved.epoch && draft.time == saved.epoch)
+    saved.saved = true
+}
+
+priv fn sheet_change(id: str, key: u32, kind: u32, value: u32) -> Event {
+    let ev = Event.zero()
+    ev.kind = EV_NATIVE_CONTROL_CHANGED
+    ev.a = fnv1a_u32(ui_pane_key("h/edit", key, id))
+    ev.b = kind
+    ev.c = value
+    ev.x = value.to_f32()
+    ev.d = 7u32
+    ev
+}
+
+priv fn check_control_poll(ios: bool, argb: u32, epoch: f64, legacy: bool) needs { BkHost } {
+    // Even a subsecond edit must replace the previous binding.
+    let draft = ControlDraft {
+        fav: false, cat: 0u64, seg: 0u64, color: Color.white(1.0), date: epoch - 0.25, time: epoch + 0.5,
+    }
+    let check = ControlCheck { argb, epoch, saved: false }
+    let button = HitRegion.new("__bk_ui_sheet_confirm_edit", Rect.zero(), 10, AX_ROLE_BUTTON, "Done")
+    button.surface_id = 7u32
+    let confirm = Event.zero()
+    confirm.kind = EV_AX_PRESS
+    confirm.a = fnv1a_u32(button.id)
+    confirm.d = button.surface_id
+    let date = sheet_change("date", UI_CTRL_DATE, NCTL_KIND_DATE_PICKER, 0u32)
+    date.x = epoch.to_f32()
+    if !legacy {
+        let residual = epoch - date.x.to_f64()
+        date.dx = residual.to_f32()
+        date.dy = (residual - date.dx.to_f64()).to_f32()
+    }
+    let time = date.clone()
+    time.a = fnv1a_u32(ui_pane_key("h/edit", UI_CTRL_TIME, "time"))
+    let batch = [
+        sheet_change("sh_fav", UI_CTRL_SWITCH, NCTL_KIND_SWITCH, 1u32),
+        sheet_change("sh_cat", UI_CTRL_PICKER, NCTL_KIND_MENU_BUTTON, 2u32),
+        sheet_change("sh_seg", UI_CTRL_SEGMENTED, NCTL_KIND_SEGMENTED, 2u32),
+        sheet_change("color", UI_CTRL_COLOR, NCTL_KIND_COLOR_WELL, argb),
+        date, time, confirm,
+    ]
+    let rt = UiWindowRuntime.new("Edit", "dev.bloodkit.test.controls")
+    let q = UiMsgQueue.new<bool>()
+    // A different value from native polling must not override the queued change.
+    let polled = UiCtrlInputEv {
+        id_hash: batch[0].a, kind: NCTL_KIND_SWITCH, int_val: 0i64,
+        f32_val: 0.0, f64_val: 0.0, color_val: Color.clear(),
+    }
+    if ios {
+        rt.platform = PLATFORM_IOS
+        let bx: UiIosSceneBox<ControlCheck, ControlDraft, bool> = UiIosSceneBox {
+            data: move check, win_state: move draft,
+            host: IOSHostState.from_window(window_create(WindowConfig.headless("Edit", 402.0, 874.0))),
+            rt: move rt, q: move q, timers: UiAppTimers.new<bool>(),
+        }
+        defer { window_destroy(bx.host.win) }
+        let _ = ui_ios_frame(mut bx, [], control_sheet_draw, control_sheet_on)
+        bx.rt.sheet_surface = button.surface_id
+        bx.host.ctx.multi_surface_hits.push(move button)
+        bx.rt.next_ctrl_evs.push(move polled)
+        let _ = ui_ios_frame(mut bx, batch, control_sheet_draw, control_sheet_on)
+        assert(bx.data.saved)
+    } else {
+        let host = AppController.create(WindowConfig.headless("Edit", 800.0, 640.0))
+        defer { window_destroy(host.win) }
+        rt.sheet_surface = button.surface_id
+        host.ctx.multi_surface_hits.push(move button)
+        rt.next_ctrl_evs.push(move polled)
+        let inp = ui_ingest_events(mut rt, mut q, mut host, batch, false)
+        let cur = inp.clone()
+        loop {
+            let app = ui_app_for_press(mut q, cur)
+            control_sheet_draw(mut check, mut draft, mut app)
+            for msg in move app.emitted {
+                let fx = Effects.new<bool>()
+                control_sheet_on(mut check, mut draft, move msg, mut fx)
+            }
+            let .Some(p) = ui_pop_waiting_press(mut rt) else { break }
+            cur = ui_next_press_inputs(inp, mut rt, p)
+        }
+        assert(check.saved)
+    }
+}
+
+test "both hosts deliver exact queued controls to the first Confirm in the same poll" {
+    provide { BkHost } {
+        for ios in [false, true] {
+            check_control_poll(ios, 0x80123457u32, 1800000060.0, false)
+            check_control_poll(ios, 0u32, -86400.5, false)
+            check_control_poll(ios, 0u32, -100000000.25, false)
+            check_control_poll(ios, 0x80123457u32, 1800000064.123456, false)
+            check_control_poll(ios, 0u32, 1800000000.0, true)
+        }
+    }
+}
+
+// Use the host's own event text storage so ingestion must copy each snapshot.
+priv extern service TextTestHost {
+    fn slot(handle: u64) -> u64 = "bk_slot_get"
+    fn text(slot: u64, @ptr bytes: [u8], len: u64, @ptr mut written: [u32]) -> u32 = "bk_slot_push_native_text"
+    fn push(slot: u64, ev: Event) = "bk_slot_push_event"
+}
+
+priv fn send_text(h: u64, id: str, text: str, submitted: bool, rev: u32, pane: str = "p/compose", surface: u32 = 0u32) needs { TextTestHost } {
+    let slot = TextTestHost.slot(h)
+    let ev = Event.zero()
+    ev.kind = if submitted { EV_NATIVE_TEXT_SUBMITTED } else { EV_NATIVE_TEXT_CHANGED }
+    let kind = if id == "area" { UI_CTRL_TEXT_AREA } else { UI_CTRL_TEXT_FIELD }
+    ev.a = fnv1a_u32(ui_pane_key(pane, kind, id))
+    ev.c = rev
+    ev.d = surface
+    let written = [0u32]
+    ev.text_off = TextTestHost.text(slot, std.bytes.of_str(text).view_of(), text.len(), mut written)
+    ev.text_len = written[0]
+    TextTestHost.push(slot, ev)
+}
+
+priv struct ComposeWin { draft: str, other: str, secure: str, area: str, marked: bool = false }
+
+priv fn compose_draw(mut history: str, mut win: ComposeWin, mut app: App<str>) {
+    app.page("compose", "Compose") { p =>
+        p.form { f =>
+            f.section("") { s =>
+                s.button("confirm", "Confirm", "confirm")
+                s.text_field_submit("draft", "Draft", mut win.draft, "", if win.marked { "marked" } else { "submit" })
+                s.switch("mark", "Mark", mut win.marked)
+                s.text_field("other", "Other", mut win.other, "")
+                s.text_field_secure("secure", "Secure", mut win.secure, "")
+                s.text_area("area", "Area", mut win.area, 80.0)
+            }
+        }
+    }
+}
+
+priv fn compose_on(mut history: str, mut win: ComposeWin, move msg: str, mut fx: Effects<str>) {
+    history = "${history}/${msg}(${win.draft})"
+    if win.marked { history = "${history}*" }
+    if msg == "confirm" { win.marked = false }
+    if msg == "submit" || msg == "marked" { win.draft = "" }
+}
+
+priv fn compose_events(h: u64, events: [(str, str, bool)]) needs { TextTestHost } {
+    for i in 0..events.len() {
+        if events[i].0 == "confirm" {
+            let click = Event.zero()
+            click.kind = EV_AX_PRESS
+            click.a = fnv1a_u32(ui_pane_key("p/compose", UI_CTRL_BUTTON, "confirm"))
+            TextTestHost.push(TextTestHost.slot(h), click)
+        } else if events[i].0 == "mark" {
+            let ev = Event.zero()
+            ev.kind = EV_NATIVE_CONTROL_CHANGED
+            ev.a = fnv1a_u32(ui_pane_key("p/compose", UI_CTRL_SWITCH, "mark"))
+            ev.b = NCTL_KIND_SWITCH
+            ev.c = if events[i].1 == "on" { 1u32 } else { 0u32 }
+            TextTestHost.push(TextTestHost.slot(h), ev)
+        } else {
+            send_text(h, events[i].0, events[i].1, events[i].2, i.to_u32() + 1u32)
+        }
+    }
+}
+
+priv fn compose_win() -> ComposeWin {
+    ComposeWin { draft: "before", other: "", secure: "", area: "" }
+}
+
+priv fn compose_scene() -> UiIosSceneBox<str, ComposeWin, str> needs { BkHost } {
+    let bx: UiIosSceneBox<str, ComposeWin, str> = UiIosSceneBox {
+        data: "", win_state: compose_win(),
+        host: IOSHostState.from_window(window_create(WindowConfig.headless("Compose", 402.0, 874.0))),
+        rt: UiWindowRuntime.new("Compose", "dev.bloodkit.test.compose"),
+        q: UiMsgQueue.new<str>(), timers: UiAppTimers.new<str>(),
+    }
+    bx.rt.platform = PLATFORM_IOS
+    let _ = ui_ios_frame(mut bx, [], compose_draw, compose_on)
+    // The headless Mac host has no UIKit page surface to publish its hit map.
+    let key = ui_pane_key("p/compose", UI_CTRL_BUTTON, "confirm")
+    ctx_add_hit(mut bx.host.ctx, HitRegion.new(key, Rect.zero(), 24, AX_ROLE_BUTTON, "Confirm"))
+    bx
+}
+
+priv fn compose_frame(mut bx: UiIosSceneBox<str, ComposeWin, str>) -> u32 needs { BkHost } {
+    let batch = window_poll(mut bx.host.win, 0u32)
+    // AppKit tags events with the window handle. UIKit uses d for the modal surface.
+    for i in 0..batch.len() { batch[i].d = 0u32 }
+    ui_ios_frame(mut bx, batch.view_of(), compose_draw, compose_on)
+}
+
+priv fn compose_batch(ios: bool, events: [(str, str, bool)], expected: str, draft: str) -> ComposeWin needs { BkHost, TextTestHost } {
+    if ios {
+        let bx = compose_scene()
+        defer { window_destroy(bx.host.win) }
+        compose_events(bx.host.win.handle, events)
+        let _ = compose_frame(mut bx)
+        assert(bx.data == expected)
+        assert(bx.win_state.draft == draft)
+        assert(bx.rt.waiting_presses.len() == 0u64)
+        let _ = ui_ios_frame(mut bx, [], compose_draw, compose_on)
+        assert(bx.data == expected && bx.win_state.draft == draft)
+        return move bx.win_state
+    }
+    let host = AppHost.new()
+    let h = app_host_new_window(mut host, WindowConfig.headless("Compose", 700.0, 600.0), "bk_compose")
+    let state: UiMacMultiState<str, ComposeWin, str> = UiMacMultiState {
+        app_name: "Compose", bundle_id: "dev.bloodkit.test.compose", data: "",
+        slots: Vec.new(), timers: UiAppTimers.new<str>(),
+    }
+    ui_mac_add_slot(mut state, h, false, compose_win())
+    let bh = std.hot.box_new<LiveMultiAppBox<UiMacMultiState<str, ComposeWin, str>>>(LiveMultiAppBox { state: move state, host: move host })
+    ui_mac_live_tick<str, ComposeWin, str>(bh, h, compose_draw, compose_on)
+    compose_events(h, events)
+    ui_mac_live_tick<str, ComposeWin, str>(bh, h, compose_draw, compose_on)
+    // Run the next empty frame too, after any clear in compose_on.
+    ui_mac_live_tick<str, ComposeWin, str>(bh, h, compose_draw, compose_on)
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<str, ComposeWin, str>>>(bh) else { assert(false); return compose_win() }
+    defer { app_host_destroy_all(mut bx.host) }
+    assert(bx.state.data == expected)
+    assert(bx.state.slots[0].win_state.draft == draft)
+    assert(bx.state.slots[0].rt.waiting_presses.len() == 0u64)
+    bx.state.slots[0].win_state.clone()
+}
+
+priv fn compose_cases(ios: bool) needs { BkHost, TextTestHost } {
+    let first = ("draft", "first", true)
+    let second = ("draft", "second", true)
+    let third = ("draft", "third", false)
+    let confirm = ("confirm", "", false)
+    let both = "/submit(first)/submit(second)"
+    let _ = compose_batch(ios, [first.clone(), second.clone(), third.clone()], both, "third")
+    let _ = compose_batch(ios, [("draft", "a", false), ("draft", "b", false), first.clone(), ("draft", "c", false), second.clone(), third.clone()], both, "third")
+    let two = compose_batch(ios, [("draft", "a1", true), ("other", "b1", false), ("draft", "a2", true)], "/submit(a1)/submit(a2)", "")
+    assert(two.other == "b1")
+    for id in ["other", "secure", "area"] {
+        let plain = compose_batch(ios, [(id.clone(), "a", false), (id.clone(), "b", true), (id.clone(), "c", false)], "", "before")
+        assert((if id == "area" { plain.area } else if id == "secure" { plain.secure } else { plain.other }) == "c")
+    }
+    let unchanged = compose_batch(ios, [("other", "", true), ("other", "after", false)], "", "before")
+    assert(unchanged.other == "after")
+    let _ = compose_batch(ios, [("draft", "edited", false), confirm.clone()], "/confirm(edited)", "edited")
+    let _ = compose_batch(ios, [first.clone(), ("draft", "second", false), confirm.clone()], "/submit(first)/confirm(second)", "second")
+    let _ = compose_batch(ios, [confirm, first, second, third], "/confirm(before)/submit(first)/submit(second)", "third")
+}
+
+test "text_submit_ios_frame" {
+    provide { BkHost, TextTestHost } { compose_cases(true) }
+}
+
+test "text_submit_mac_live_tick" {
+    provide { BkHost, TextTestHost } { compose_cases(false) }
+}
+
+priv fn stock_text_snapshot() -> str {
+    let value = "x"
+    for _ in 0..24 { value = "${value}${value}" }
+    assert(value.len() == 16777216u64)
+    value
+}
+
+priv fn fill_text_chunk(slot: u64) needs { TextTestHost } {
+    let filler = Event.zero()
+    filler.kind = EV_NET_DONE
+    for _ in 0..63 { TextTestHost.push(slot, filler) }
+}
+
+test "app_poll_stops_before_pumping_again_with_uncopied_text" {
+    provide { BkHost, TextTestHost } {
+        let win = window_create(WindowConfig.headless("Poll", 402.0, 874.0))
+        defer { window_destroy(win) }
+        let slot = TextTestHost.slot(win.handle)
+        let alert = Event.zero()
+        alert.kind = EV_ALERT_RESULT
+        let written = [0u32]
+        alert.text_off = TextTestHost.text(slot, std.bytes.of_str("SAVE").view_of(), 4u64, mut written)
+        alert.text_len = written[0]
+        TextTestHost.push(slot, alert)
+        fill_text_chunk(slot)
+        let value = stock_text_snapshot()
+        send_text(win.handle, "draft", value, false, 1u32)
+        fill_text_chunk(slot)
+        let first = app_poll_events(0u32)
+        assert(first.len() == 64u64 && first[0].kind == EV_ALERT_RESULT)
+        assert(host_event_text(win.handle, first[0].text_off, first[0].text_len) == "SAVE")
+        // A producer can run between chunks and reclaim the copied alert.
+        send_text(win.handle, "draft", value, false, 2u32)
+        fill_text_chunk(slot)
+        for rev in [1u32, 2u32] {
+            let next = app_poll_events(0u32)
+            assert(next.len() == 64u64 && next[0].c == rev && next[0].text_len == 16777216u32)
+        }
+        // A reorder uses both text fields for hashes and can still be merged.
+        let reorder = Event.zero()
+        reorder.kind = EV_ROW_REORDERED
+        reorder.text_off = 1u32
+        reorder.text_len = 2u32
+        TextTestHost.push(slot, reorder)
+        fill_text_chunk(slot)
+        TextTestHost.push(slot, reorder)
+        assert(app_poll_events(0u32).len() == 65u64)
+    }
+}
+
+priv fn compose_keep_on(mut history: str, mut win: ComposeWin, move msg: str, mut fx: Effects<str>) {
+    history = "${history}/${msg}(${win.draft})"
+}
+
+test "copied_native_text_makes_room_for_immediate_submit_and_confirm" {
+    provide { BkHost, TextTestHost } {
+        for submit in [false, true] {
+            let bx = compose_scene()
+            defer { window_destroy(bx.host.win) }
+            let h = bx.host.win.handle
+            let value = stock_text_snapshot()
+            send_text(h, "other", value, false, 1u32)
+            send_text(h, "other", value, false, 2u32)
+            let previous = window_poll(mut bx.host.win, 0u32)
+            assert(previous.len() == 2u64)
+            let buf = std.bytes.of_str(value)
+            for i in 0..2 {
+                let ev = previous[i]
+                assert(BkHost.event_text_copy(h, ev.text_off, ev.text_len, mut buf) == 16777216u32)
+            }
+            send_text(h, "draft", "xxxxxx", false, 3u32)
+            if submit { send_text(h, "draft", "xxxxxx", true, 3u32) }
+            compose_events(h, [("confirm", "", false)])
+            let batch = window_poll(mut bx.host.win, 0u32)
+            for i in 0..batch.len() { batch[i].d = 0u32 }
+            let _ = ui_ios_frame(mut bx, batch.view_of(), compose_draw, compose_keep_on)
+            let expected = if submit { "/submit(xxxxxx)/confirm(xxxxxx)" } else { "/confirm(xxxxxx)" }
+            assert(bx.data == expected && bx.win_state.draft == "xxxxxx")
+        }
+    }
+}
+
+priv fn compose_long_text(n: u64, sentinel: u8) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { buf.push(97u8) }
+    // Put a three-byte character across each old limit when there is room.
+    for limit in [4096u64, 65535u64] {
+        if n > limit + 2u64 {
+            buf[limit - 1u64] = 0xE2u8
+            buf[limit] = 0x82u8
+            buf[limit + 1u64] = 0xACu8
+        }
+    }
+    buf[n - 1u64] = sentinel
+    let value = bytes_to_str_lossy(buf.view_of(), n)
+    assert(value.len() == n)
+    value
+}
+
+test "long_native_text_before_confirm_and_between_returns" {
+    provide { BkHost, TextTestHost } {
+        for ios in [false, true] {
+            for n in [4000u64, 4096u64, 4097u64, 65535u64, 65536u64, 70000u64] {
+                let value = compose_long_text(n, 33u8)
+                let _ = compose_batch(ios, [("draft", value.clone(), false), ("confirm", "", false)], "/confirm(${value})", value)
+            }
+            let first = compose_long_text(4100u64, 49u8)
+            let second = compose_long_text(70000u64, 50u8)
+            let draft = compose_long_text(70000u64, 51u8)
+            let _ = compose_batch(ios, [
+                ("draft", first.clone(), true), ("draft", second.clone(), true), ("draft", draft.clone(), false),
+            ], "/submit(${first})/submit(${second})", draft)
+        }
+    }
+}
+
+test "mac_long_return_clear_survives_same_revision_render_poll" {
+    provide { BkHost, TextTestHost } {
+        let value = compose_long_text(4000u64, 33u8)
+        let win = compose_batch(false, [("draft", value.clone(), true)], "/submit(${value})", "")
+        // Headless windows have no field to probe. Supply AppKit's dirty
+        // probe for the Return just consumed by compose_on, before sync.
+        let rt = UiWindowRuntime.new("Compose", "dev.bloodkit.test.compose")
+        let fid = fnv1a_u32(ui_pane_key("p/compose", UI_CTRL_TEXT_FIELD, "draft"))
+        let rev = 1u32
+        let flags = NTF_POLL_CHANGED | NTF_POLL_SUBMITTED | (rev << NTF_POLL_REV_SHIFT)
+        ui_mac_apply_text_poll(mut rt, 0u64, 0u32, fid, flags, value.len().to_u32(), mut win.draft, mut rev)
+        assert(win.draft == "" && rev == 1u32 && rt.next_text_evs.len() == 0u64)
+    }
+}
+
+test "text_submit_at_the_pass_limit_precedes_fresh_edits_next_frame" {
+    provide { BkHost, TextTestHost } {
+        let bx = compose_scene()
+        defer { window_destroy(bx.host.win) }
+        let id = ui_pane_key("p/compose", UI_CTRL_TEXT_FIELD, "draft")
+        let ti = rt_ensure_text_field(mut bx.rt, id, "")
+        let expected = ""
+        for i in 0u32..(UI_EXTRA_INPUT_PASSES + 1u32) {
+            bx.rt.next_text_evs.push(UiTextInputEv {
+                id_hash: fnv1a_u32(id), text: "${i}", submitted: true, edit_rev: i + 1u32,
+            })
+            expected = "${expected}/submit(${i})"
+        }
+        send_text(bx.host.win.handle, "draft", "last", true, 90u32)
+        let next = compose_frame(mut bx)
+        assert((next & IOS_REQ_WANTS_FRAME) != 0u32 && bx.rt.needs_settle)
+        assert(bx.data == expected && bx.rt.waiting_presses.len() == 1u64)
+        send_text(bx.host.win.handle, "draft", "fresh", false, 91u32)
+        let _ = compose_frame(mut bx)
+        assert(bx.data == "${expected}/submit(last)" && bx.win_state.draft == "fresh")
+        assert(bx.rt.text_fields[ti].ios_st.edit_rev == 91u32)
+        assert(bx.rt.waiting_presses.len() == 0u64 && bx.rt.next_text_evs.len() == 0u64)
+    }
+}
+
+test "text_submit_preserves_a_waiting_ios_tap_and_the_edits_after_it" {
+    provide { BkHost, TextTestHost } {
+        let bx = compose_scene()
+        defer { window_destroy(bx.host.win) }
+        compose_events(bx.host.win.handle, [
+            ("confirm", "", false), ("draft", "first", true), ("draft", "edited", false),
+            ("confirm", "", false), ("draft", "second", true), ("draft", "third", false),
+        ])
+        let next = compose_frame(mut bx)
+        assert((next & IOS_REQ_WANTS_FRAME) != 0u32)
+        assert(bx.data == "/confirm(before)/submit(first)" && bx.win_state.draft == "edited")
+        let _ = compose_frame(mut bx)
+        assert(bx.data == "/confirm(before)/submit(first)/confirm(edited)/submit(second)")
+        assert(bx.win_state.draft == "third" && bx.rt.waiting_presses.len() == 0u64)
+    }
+}
+
+test "text_submit_waiting_edit_keeps_the_last_delivered_revision" {
+    provide { BkHost, TextTestHost } {
+        for submit in [false, true] {
+            let bx = compose_scene()
+            defer { window_destroy(bx.host.win) }
+            let id = ui_pane_key("p/compose", UI_CTRL_TEXT_FIELD, "draft")
+            let ti = rt_ensure_text_field(mut bx.rt, id, "before")
+            bx.rt.text_fields[ti].edit_rev = 10u32
+            bx.rt.text_fields[ti].ios_st.edit_rev = 10u32
+            let h = bx.host.win.handle
+            let confirm = ("confirm", "", false)
+            compose_events(h, [confirm.clone()])
+            if submit { send_text(h, "draft", "sent", true, 11u32) }
+            compose_events(h, [confirm])
+            let delivered = if submit { 11u32 } else { 10u32 }
+            send_text(h, "draft", "new", false, delivered + 1u32)
+
+            let _ = compose_frame(mut bx)
+            assert(bx.rt.waiting_presses.len() == 2u64)
+            assert(bx.win_state.draft == if submit { "" } else { "before" })
+            assert(bx.rt.text_fields[ti].edit_rev == delivered)
+            assert(bx.rt.text_fields[ti].ios_st.edit_rev == delivered)
+            let _ = compose_frame(mut bx)
+            assert(bx.data == if submit { "/confirm(before)/submit(sent)/confirm()" } else { "/confirm(before)/confirm(before)" })
+            assert(bx.win_state.draft == "new")
+            assert(bx.rt.text_fields[ti].edit_rev == delivered + 1u32)
+            assert(bx.rt.text_fields[ti].ios_st.edit_rev == delivered + 1u32)
+        }
+    }
+}
+
+test "text_submit_render_waits_for_queued_text_on_both_hosts" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Deferred", 402.0, 874.0))
+        defer { window_destroy(win) }
+        let ctx = RenderContext.new(win.handle)
+        let r = Rect.new(12.0, 32.0, 360.0, 44.0)
+        for platform in [PLATFORM_MACOS, PLATFORM_IOS] {
+            for kind in [UI_CTRL_TEXT_FIELD, UI_CTRL_TEXT_AREA] {
+                let rt = UiWindowRuntime.new("Deferred", "dev.bloodkit.test.deferred")
+                rt.platform = platform
+                let c = ui_ctrl_base(kind, "draft", "Draft")
+                let fid = fnv1a_u32(c.id)
+                let ti = rt_ensure_text_field(mut rt, c.id, "sent")
+                // Two Returns can have the same native revision. After the first
+                // clears the binding, even rev 10 would authorize a stale write.
+                let presses: Vec<UiPress> = Vec.new()
+                for _ in 0..2 {
+                    ui_queue_text(mut presses, UiTextInputEv { id_hash: fid, text: "sent", submitted: true, edit_rev: 10u32 })
+                }
+                ui_queue_text(mut presses, UiTextInputEv { id_hash: fid, text: "new", submitted: false, edit_rev: 11u32 })
+                let inp = UiFrameInputs.empty()
+                inp.platform = platform
+                ui_take_presses(mut rt, mut inp, presses.view_of())
+                for pass in 0..3 {
+                    let waiting = pass < 2
+                    assert(ui_text_waiting(rt, fid, 0u32) == waiting)
+                    assert(!ui_text_waiting(rt, fnv1a_u32("other"), 0u32))
+                    if !waiting { c.text = "new" }
+                    ctx_begin_frame(mut ctx, win.handle, 402.0, 874.0, 2.0, true, 0.0, win.prefs)
+                    if platform == PLATFORM_MACOS {
+                        ctx.use_native_mac_controls = true
+                        ui_mac_form_text(mut rt, mut ctx, LAYER_BASE_CHROME, c, r)
+                    } else {
+                        let _ = ui_ios_form_text(mut rt, mut ctx, c, r)
+                    }
+                    assert(ctx.native_text_pending.len() == 1u64)
+                    assert(ctx.native_text_pending[0].edit_rev == if waiting { 0u32 } else { 11u32 })
+                    assert((ctx.native_text_pending[0].flags & NTF_FORCE_TEXT) == 0u32)
+                    assert(rt.text_fields[ti].edit_rev == if waiting { 10u32 } else { 11u32 })
+                    assert(rt.next_text_evs.len() == 0u64)
+                    if waiting {
+                        let .Some(p) = ui_pop_waiting_press(mut rt) else { assert(false); return }
+                        let next = ui_next_press_inputs(inp, mut rt, p)
+                        assert(next.text_evs[0].submitted == (pass == 0))
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "refused_headless_prompts_leave_no_pending_requests" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Rename", 400.0, 400.0))
+        defer { window_destroy(win) }
+        let rt = UiWindowRuntime.new("Rename", "dev.bloodkit.test.prompt")
+        let q = UiMsgQueue.new<str>()
+        let timers = UiAppTimers.new<str>()
+        let fx = Effects.new<str>()
+        for _ in 0..64 { fx.prompt("name", "Rename", "", "", "", "Save") }
+        ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+        assert(rt.pending_prompts.len() == 0u64)
+    }
+}

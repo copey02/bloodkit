@@ -1,0 +1,403 @@
+#!/usr/bin/env bash
+# Generic, reusable BloodKit iOS & iPadOS .app packager.
+# Works for any BloodKit app (internal workspace or external project using bloodkit!).
+#
+# Usage:
+#   ./scripts/build-ios.sh --app examples/rows100k --name Rows100k --display-name "100k Rows" \
+#       --bundle-id dev.bloodkit.rows100k [--sim|--device] [--background-audio] [--icon assets/icon.svg] [--accent 8B3DFF[,DARK]] [--run [--udid UDID]]
+#   With --entry PKG.main in place of --app, it builds an entry point you wrote yourself.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BLOOD="${BLOOD:-$(command -v blood 2>/dev/null || echo "$HOME/.blood/bin/blood")}"
+if [[ -z "${BLOODKIT_DIR:-}" ]]; then
+    BLOODKIT_DIR="$ROOT/bloodkit"
+    for d in bloodkit vendor/bloodkit vendor/bloodkit/bloodkit; do
+        if [[ -f "$ROOT/$d/package.blood" ]]; then BLOODKIT_DIR="$ROOT/$d"; break; fi
+    done
+fi
+
+APP_PKG_DIR=""
+ENTRY=""
+APP_NAME="BloodKitApp"
+DISPLAY_NAME=""
+BUNDLE_ID="dev.bloodkit.app"
+MODE="sim"
+BACKGROUND_AUDIO=0
+ICON_PATH="$ROOT/assets/icon.svg"
+ACCENT=""
+OUT_ROOT="$ROOT/build"
+DO_RUN=0
+UDID=""
+DEV=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --app) APP_PKG_DIR="$2"; shift 2 ;;
+        --entry) ENTRY="$2"; shift 2 ;;
+        --name) APP_NAME="$2"; shift 2 ;;
+        --display-name) DISPLAY_NAME="$2"; shift 2 ;;
+        --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
+        --sim) MODE="sim"; shift ;;
+        --device) MODE="device"; shift ;;
+        --background-audio) BACKGROUND_AUDIO=1; shift ;;
+        --accent) ACCENT="$2"; shift 2 ;;
+        --icon) ICON_PATH="$2"; shift 2 ;;
+        --out-dir) OUT_ROOT="$2"; shift 2 ;;
+        --bloodkit-dir) BLOODKIT_DIR="$2"; shift 2 ;;
+        --run) DO_RUN=1; shift ;;
+        --udid)
+            if [[ -z "${2:-}" || "$2" == --* ]]; then
+                echo "error: --udid requires a simulator UDID" >&2
+                exit 2
+            fi
+            UDID="$2"; shift 2 ;;
+        # For dev.sh, in its own copy of the code: keeps the bundle and the compiled host files that are still good.
+        --dev|--dev-release) DEV="$1"; shift ;;
+        -h|--help)
+            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--display-name Label] [--bundle-id id] [--sim|--device] [--background-audio] [--icon path] [--accent RRGGBB[,DARK_RRGGBB]] [--out-dir dir] [--run [--udid UDID]]"
+            echo "  --background-audio  Declare the audio background mode in Info.plist."
+            exit 0
+            ;;
+        *) echo "Unknown arg: $1" >&2; exit 1 ;;
+    esac
+done
+
+if [[ -n "$UDID" && ( "$MODE" != "sim" || "$DO_RUN" != 1 ) ]]; then
+    echo "error: --udid is only for simulator runs (--run --sim)" >&2
+    exit 2
+fi
+
+source "$ROOT/scripts/app-metadata.sh"
+bk_check_app_identity "$APP_NAME" "$BUNDLE_ID"
+DISPLAY_NAME="${DISPLAY_NAME:-$APP_NAME}"
+if [[ "$DISPLAY_NAME" == *[[:cntrl:]]* || ! "$DISPLAY_NAME" =~ [^[:space:]] ]]; then
+    echo "error: use a nonempty display name without control characters" >&2
+    exit 1
+fi
+
+GEN_FILE=""
+cleanup_gen() {
+    if [[ -n "$GEN_FILE" && -f "$GEN_FILE" ]]; then
+        rm -f "$GEN_FILE"
+    fi
+}
+trap cleanup_gen EXIT
+
+if [[ -n "$APP_PKG_DIR" ]]; then
+    PKG_ABS="$(cd "$APP_PKG_DIR" && pwd)"
+    PKG_NAME="$(sed -n 's/^[[:space:]]*name:[[:space:]]*"\([^"]*\)".*/\1/p' "$PKG_ABS/package.blood" | head -n 1)"
+    if [[ -z "$PKG_NAME" ]]; then
+        echo "error: could not parse package name from $PKG_ABS/package.blood" >&2
+        exit 1
+    fi
+    "$ROOT/scripts/gen-entry.sh" "$PKG_ABS" "$PKG_NAME" "$APP_NAME" "$BUNDLE_ID"
+    GEN_FILE="$PKG_ABS/src/bk_entry_gen.blood"
+    ENTRY="${PKG_NAME}.main"
+fi
+
+if [[ -z "$ENTRY" ]]; then
+    echo "error: specify --app <pkg_dir> or --entry <pkg.main>" >&2
+    exit 1
+fi
+
+if [[ "$MODE" == "sim" ]]; then
+    SDK="iphonesimulator"
+    TARGET="arm64-apple-ios17.0-simulator"
+    OUT_DIR="$OUT_ROOT/ios-sim"
+    METALLIB="$BLOODKIT_DIR/ios/shaders_iossim.metallib"
+else
+    SDK="iphoneos"
+    TARGET="arm64-apple-ios17.0"
+    OUT_DIR="$OUT_ROOT/ios-device"
+    METALLIB="$BLOODKIT_DIR/ios/shaders_ios.metallib"
+fi
+
+APP_DIR="$OUT_DIR/${APP_NAME}.app"
+# iOS puts the executable and all resources in the same directory.
+EXECUTABLE="$(bk_executable_name "$APP_NAME")"
+case "$(printf '%s' "$APP_NAME" | tr '[:upper:]' '[:lower:]')" in
+    info.plist|assets.car|appicon*.png|_codesignature|embedded.mobileprovision|pkginfo) EXECUTABLE="$EXECUTABLE.bin" ;;
+esac
+BIN_PATH="$APP_DIR/$EXECUTABLE"
+# All that is in the bundle next to the binary. The Info.plist is written further down in this file.
+MADE_WITH="$OUT_DIR/.${APP_NAME}.made-with"
+MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO")$(cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" "$ICON_PATH" 2>/dev/null | cksum || true)"
+KEEP_BUNDLE=0
+if [[ -n "$DEV" && -x "$BIN_PATH" && "$(cat "$MADE_WITH" 2>/dev/null)" == "$MADE_NOW" ]]; then
+    KEEP_BUNDLE=1
+else
+    rm -rf "$APP_DIR" "$MADE_WITH"
+fi
+mkdir -p "$APP_DIR"
+
+echo "[1/6] Ensuring precompiled Metal 3.1 shaders ($SDK)..."
+if ! "$ROOT/scripts/compile-metallib.sh" --check --bloodkit-dir "$BLOODKIT_DIR" > /dev/null; then
+    "$ROOT/scripts/compile-metallib.sh" --bloodkit-dir "$BLOODKIT_DIR"
+fi
+
+echo "[2/6] Cross-compiling Blood entry '$ENTRY' -> staticlib ($TARGET)..."
+OPT=()
+if [[ "$DEV" == "--dev" ]]; then OPT=(--opt 0); fi
+"$BLOOD" build "$ENTRY" --release ${OPT[@]+"${OPT[@]}"} --target "$TARGET" --emit staticlib -o "$OUT_DIR/libapp.a"
+
+echo "[3/6] Compiling BloodKit Metal 3.1 + UIKit native host (0 warnings)..."
+HOST_FILES=(mac/bloodkit_metal.m ios/bloodkit_uikit.m mac/bloodkit_audio.m mac/bloodkit_net.m mac/bloodkit_dev.m)
+# Check all host depfiles in one process. Bash 3.2's -nt loses subsecond changes.
+CACHED=""
+if [[ -n "$DEV" ]]; then
+    CACHED="$(/usr/bin/python3 - "$OUT_DIR" "$BLOODKIT_DIR" "$METALLIB" "$0" "${HOST_FILES[@]}" <<'PYTHON'
+import os, shlex, sys
+from pathlib import Path
+
+out, kit, shaders, script = sys.argv[1:5]
+for source in sys.argv[5:]:
+    obj = os.path.join(out, Path(source).stem + ".o")
+    try:
+        stamp = os.stat(obj).st_mtime_ns
+        # Clang writes a single Make rule, with continued lines and escaped spaces.
+        rule = Path(obj + ".d").read_text().replace("\\\n", " ").replace("$$", "$")
+        words = shlex.shlex(rule, posix=True)
+        words.whitespace_split = True
+        words.quotes = words.commenters = ""
+        target, *deps = words
+        if target != obj + ":" or os.path.join(kit, source) not in deps:
+            continue
+        if all(os.stat(path).st_mtime_ns < stamp for path in [*deps, shaders, script]):
+            print(source, end=" ")
+    except (OSError, ValueError):
+        pass  # Missing input or unreadable rule: let clang rebuild.
+PYTHON
+)"
+fi
+
+HOST_OBJS=()
+for f in "${HOST_FILES[@]}"; do
+    obj="$OUT_DIR/$(basename "$f" .m).o"
+    HOST_OBJS+=("$obj")
+    if [[ " $CACHED" == *" $f "* ]]; then continue; fi
+    # A failed compile must not leave a new dependency list beside an old object.
+    rm -f "$obj"
+    xcrun -sdk "$SDK" clang \
+        -arch arm64 -target "$TARGET" \
+        -std=c23 -fobjc-arc -O2 -Wall -Wextra -Werror \
+        -I"$BLOODKIT_DIR/mac" \
+        -MMD -MF "$obj.d" \
+        -c "$BLOODKIT_DIR/$f" \
+        -o "$obj"
+done
+
+echo "[4/6] Linking ${APP_NAME}.app ($TARGET)..."
+xcrun -sdk "$SDK" clang \
+    -arch arm64 -target "$TARGET" \
+    -fobjc-arc -O2 -Wl,-dead_strip \
+    "${HOST_OBJS[@]}" \
+    "$OUT_DIR/libapp.a" \
+    -framework UIKit \
+    -framework Foundation \
+    -framework Metal \
+    -framework QuartzCore \
+    -framework CoreText \
+    -framework CoreGraphics \
+    -framework ImageIO \
+    -framework UniformTypeIdentifiers \
+    -framework Security \
+    -framework UserNotifications \
+    -framework LocalAuthentication \
+    -framework AVFoundation \
+    -framework AVFAudio \
+    -framework CoreVideo \
+    -framework CoreMedia \
+    -o "$BIN_PATH"
+
+if [[ -z "$DEV" ]] && LC_ALL=C grep -aq "__bk_dev_build__" "$BIN_PATH"; then
+    rm -rf "$APP_DIR"
+    echo "error: this build has the dev loop's code in it. Build from the project itself, not from build/.dev." >&2
+    exit 1
+fi
+
+if [[ "$KEEP_BUNDLE" -eq 0 ]]; then
+echo "[5/6] Generating App Icon & Info.plist..."
+ICON_PNG="$APP_DIR/AppIcon60x60@3x.png"
+if [[ -f "$ICON_PATH" && "$ICON_PATH" == *.png ]]; then
+    sips -z 180 180 "$ICON_PATH" --out "$ICON_PNG" >/dev/null 2>&1 || cp "$ICON_PATH" "$ICON_PNG"
+    sips -z 120 120 "$ICON_PATH" --out "$APP_DIR/AppIcon60x60@2x.png" >/dev/null 2>&1 || true
+    sips -z 152 152 "$ICON_PATH" --out "$APP_DIR/AppIcon76x76@2x~ipad.png" >/dev/null 2>&1 || true
+else
+    # Render a crisp crimson Liquid Glass BloodKit icon via CoreGraphics (zero external tools required!)
+    python3 - "$APP_DIR" <<'PY'
+import sys, os, math, struct, zlib
+
+out_dir = sys.argv[1]
+
+def write_png(path, w, h, rgba):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    raw = bytearray()
+    stride = w * 4
+    for y in range(h):
+        raw.append(0)
+        raw.extend(rgba[y*stride:(y+1)*stride])
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(data)
+
+def render_icon(sz):
+    buf = bytearray(sz * sz * 4)
+    inv = 1.0 / sz
+    for y in range(sz):
+        ny = y * inv
+        for x in range(sz):
+            nx = x * inv
+            # Deep obsidian -> crimson radial aurora backdrop
+            dx, dy = nx - 0.5, ny - 0.48
+            d = math.hypot(dx, dy)
+            r = 0.08 + 0.34 * max(0.0, 1.0 - d * 1.45) + 0.14 * (1.0 - ny)
+            g = 0.04 + 0.05 * max(0.0, 1.0 - d * 1.5)
+            b = 0.11 + 0.14 * max(0.0, 1.0 - math.hypot(nx - 0.72, ny - 0.25) * 1.6)
+
+            # Teardrop / Liquid Glass droplet SDF centered at (0.5, 0.54)
+            px = (nx - 0.5) * 2.4
+            py = (ny - 0.56) * 2.4
+            if py < 0.0:
+                t = max(0.0, min(1.0, -py / 0.85))
+                rad = 0.52 * ((1.0 - t) ** 1.15)
+                drop = abs(px) - rad
+                if py < -0.82:
+                    drop = math.hypot(px, py + 0.82)
+            else:
+                drop = math.hypot(px, py) - 0.52
+
+            if drop < 0.02:
+                edge = max(0.0, min(1.0, (0.02 - drop) / 0.04))
+                # Glossy ruby glass interior + specular top-left rim
+                glow = max(0.0, 1.0 - math.hypot(px + 0.18, py + 0.12) * 1.2)
+                rim = math.exp(-abs(drop) * 28.0) * (0.45 + 0.55 * max(0.0, -px * 0.6 - py * 0.8))
+                dr = min(1.0, 0.84 + 0.16 * glow + rim * 0.7)
+                dg = min(1.0, 0.10 + 0.24 * glow + rim * 0.65)
+                db = min(1.0, 0.20 + 0.22 * glow + rim * 0.75)
+                r = r * (1.0 - edge) + dr * edge
+                g = g * (1.0 - edge) + dg * edge
+                b = b * (1.0 - edge) + db * edge
+
+            idx = (y * sz + x) * 4
+            buf[idx]     = int(max(0, min(255, r * 255)))
+            buf[idx + 1] = int(max(0, min(255, g * 255)))
+            buf[idx + 2] = int(max(0, min(255, b * 255)))
+            buf[idx + 3] = 255
+    return buf
+
+for name, sz in [("AppIcon60x60@2x.png", 120), ("AppIcon60x60@3x.png", 180), ("AppIcon76x76@2x~ipad.png", 152)]:
+    write_png(os.path.join(out_dir, name), sz, sz, render_icon(sz))
+PY
+fi
+
+PLIST_NAME="$(bk_plist_text "$APP_NAME")"
+PLIST_EXECUTABLE="$(bk_plist_text "$EXECUTABLE")"
+PLIST_DISPLAY="$(bk_plist_text "$DISPLAY_NAME")"
+cat > "$APP_DIR/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleExecutable</key><string>${PLIST_EXECUTABLE}</string>
+    <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>${PLIST_NAME}</string>
+    <key>CFBundleDisplayName</key><string>${PLIST_DISPLAY}</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSRequiresIPhoneOS</key><true/>
+    <key>ITSAppUsesNonExemptEncryption</key><false/>
+    <key>UIRequiredDeviceCapabilities</key>
+    <array><string>arm64</string></array>
+    <key>CADisableMinimumFrameDurationOnPhone</key><true/>
+    <key>NSFaceIDUsageDescription</key><string>Authenticate with Face ID in ${PLIST_DISPLAY}.</string>
+    <key>CFBundleIcons</key>
+    <dict>
+        <key>CFBundlePrimaryIcon</key>
+        <dict>
+            <key>CFBundleIconFiles</key>
+            <array>
+                <string>AppIcon60x60</string>
+            </array>
+        </dict>
+    </dict>
+    <key>CFBundleIcons~ipad</key>
+    <dict>
+        <key>CFBundlePrimaryIcon</key>
+        <dict>
+            <key>CFBundleIconFiles</key>
+            <array>
+                <string>AppIcon60x60</string>
+                <string>AppIcon76x76</string>
+            </array>
+        </dict>
+    </dict>
+    <key>UILaunchScreen</key><dict/>
+    <key>UIDeviceFamily</key>
+    <array><integer>1</integer><integer>2</integer></array>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key><false/>
+        <key>UISceneConfigurations</key>
+        <dict>
+            <key>UIWindowSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneConfigurationName</key><string>Default Configuration</string>
+                    <key>UISceneDelegateClassName</key><string>BKIOSSceneDelegate</string>
+                </dict>
+            </array>
+        </dict>
+    </dict>
+</dict>
+</plist>
+EOF
+
+if [[ "$BACKGROUND_AUDIO" -eq 1 ]]; then
+    plutil -insert UIBackgroundModes -json '["audio"]' "$APP_DIR/Info.plist"
+fi
+
+if [[ -n "$ACCENT" ]]; then
+    "$ROOT/scripts/accent-color.sh" "$ACCENT" "$SDK" 17.0 "$APP_DIR" "$APP_DIR/Info.plist"
+fi
+
+plutil -lint -s "$APP_DIR/Info.plist"
+if [[ -n "$DEV" ]]; then echo "$MADE_NOW" > "$MADE_WITH"; fi
+fi
+
+echo "[6/6] Signing $APP_DIR..."
+codesign --force --sign "${CODESIGN_IDENTITY:--}" "$APP_DIR"
+
+echo "Built $MODE bundle: $APP_DIR ($(du -sh "$BIN_PATH" | awk '{print $1}') binary)"
+file "$BIN_PATH"
+
+if [[ "$DO_RUN" -eq 1 && "$MODE" == "sim" ]]; then
+    UDID="$(/usr/bin/python3 -B - "$ROOT/scripts" "$UDID" <<'PYTHON'
+import sys
+sys.path.insert(0, sys.argv[1])
+import dev_loop
+
+try:
+    device, _ = dev_loop.choose_ios_simulator(sys.argv[2], allow_boot=True)
+except dev_loop.Stop as error:
+    sys.exit(str(error))
+print(device["udid"])
+PYTHON
+)"
+    # Boot if necessary and wait until the chosen device can install the app.
+    xcrun simctl bootstatus "$UDID" -b
+    xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true
+    xcrun simctl install "$UDID" "$APP_DIR"
+    xcrun simctl launch "$UDID" "$BUNDLE_ID"
+fi

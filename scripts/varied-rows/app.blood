@@ -1,0 +1,149 @@
+/// The app that scripts/test-mac-varied-rows.sh builds: a transcript of 100,000 lines, each as high as its text, and the
+/// other lists a row can be scrolled to: with pictures, a table, a grid, and a list among other blocks of a page.
+///
+/// The test drives it by what it types in the search field: a number whose digits are, from the last, the list (0 to 5),
+/// the place (0 nearest, 1 top, 2 centre), whether to animate, and what to do; the rest is the row.
+namespace variedrows
+
+pub struct Data {
+    /// The lines are numbered on from `first`, so that lines added in front leave the others their names
+    pub first: u64
+    pub count: u64
+    /// The numbers of the lines on the page of blocks, which can be selected and dragged
+    pub notes: Vec<u64>
+}
+pub struct Win {
+    pub tab: str
+    pub query: str
+    pub done: str
+    pub picked: bloodkit.SelectionSet
+}
+pub enum Msg { Command, Moved(u64, u64), Quit }
+
+pub fn init_data() -> Data {
+    let notes: Vec<u64> = Vec.new()
+    for i in 0..400u64 { notes.push(i) }
+    Data { first: 200000u64, count: 100000u64, notes: move notes }
+}
+pub fn init_win() -> Win { Win { tab: "lines", query: "", done: "", picked: bloodkit.SelectionSet.new() } }
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Varied Rows")
+    app.active_destination(mut win.tab)
+    if win.query != win.done { app.emit(.Command) }
+    let art = app.launch_arg_value("-art") ?? ""
+    let away = app.scrolled_away("lines")
+    app.destination("lines", "Lines", "text.quote") { d =>
+        d.search(mut win.query, "Search")
+        d.subtitle(if away { "away" } else { "following" })
+        d.virtual_list("lines", data.count) { r => line(mut r, data.first + r.index) }
+    }
+    app.destination("casts", "Casts", "mic") { d =>
+        d.search(mut win.query, "Search")
+        d.collection("casts", 5020u64) { c =>
+            for si in 0..2 {
+                let first = if si == 0 { 0u64 } else { 20u64 }
+                c.section(if si == 0 { "new" } else { "old" }, if si == 0 { "New" } else { "Old" }, "", if si == 0 { 20u64 } else { 5000u64 }) { r =>
+                    r.id("cast${first + r.index}")
+                    r.image_ex(art, 44.0, 6.0, "mic")
+                    r.title("Episode ${first + r.index}")
+                    r.subtitle("12 min")
+                }
+            }
+        }
+    }
+    app.destination("table", "Table", "tablecells") { d =>
+        d.search(mut win.query, "Search")
+        d.collection("table", 5000u64) { c =>
+            c.column("Name", 300.0, 120.0)
+            c.column("Time", 100.0, 60.0)
+            c.rows { r =>
+                r.id("t${r.index}")
+                r.image_ex(art, 44.0, 6.0, "mic")
+                r.title("Show ${r.index}")
+                r.cell("Name", "Show ${r.index}")
+                r.cell("Time", "${r.index} min")
+            }
+        }
+    }
+    app.destination("grid", "Grid", "square.grid.2x2") { d =>
+        d.search(mut win.query, "Search")
+        d.grid("grid", 5000u64, 150.0) { g =>
+            g.id("g${g.index}")
+            g.title("Tile ${g.index}")
+            g.image(art, "mic")
+        }
+    }
+    app.destination("page", "Page", "doc") { d =>
+        d.search(mut win.query, "Search")
+        d.form { f => f.section("Above") { s => s.text("A block above the list") } }
+        d.subtitle("${win.picked.len()} selected, first ${win.picked.first() ?? "none"}")
+        d.collection("notes", data.notes.len()) { c =>
+            c.on_reorder { from, to => .Moved(from, to) }
+            c.with_selection(mut win.picked) { c => c.rows { r => line(mut r, data.notes[r.index]) } }
+        }
+        d.form { f => f.section("Below") { s => s.text("A block below the list") } }
+    }
+    app.destination("same", "Same", "list.bullet") { d =>
+        d.search(mut win.query, "Search")
+        d.virtual_list("same", 100000u64) { r =>
+            r.id("s${r.index}")
+            r.title("Same ${r.index}")
+            r.subtitle("As high as every other")
+        }
+    }
+}
+
+/// A line of 1 to 60 words. The colours at its start tell the test which line is where.
+priv fn line(mut r: bloodkit.Row<Msg>, n: u64) {
+    r.id("line${n}")
+    let text = "Line ${n}."
+    let words = (n * 7919u64) % 60u64
+    if n % 5u64 == 0u64 { words = words % 6u64 }
+    for w in 0..words { text = "${text} ${word((n + w * w) % 8u64)}" }
+    let hue = (n * 7919u64 / 60u64 + n) % 5u64
+    r.icon("circle", if hue == 0u64 { .Red } else if hue == 1u64 { .Green } else if hue == 2u64 { .Blue } else if hue == 3u64 { .Orange } else { .Purple })
+    r.title(text)
+    r.title_lines(0u32)
+    if n % 7u64 == 3u64 {
+        r.subtitle("Note ${n} with a second text that is long enough for more than one line of a narrow window, and is cut after two of them, however long it goes on after that")
+        r.subtitle_lines(2u32)
+    }
+}
+
+priv fn word(i: u64) -> str {
+    if i == 0u64 { "winter" } else if i == 1u64 { "island" } else if i == 2u64 { "a" } else if i == 3u64 { "conversation" } else if i == 4u64 { "of" } else if i == 5u64 { "the" } else if i == 6u64 { "lighthouse" } else { "and" }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Command => {
+            win.done = win.query.clone()
+            let n = try { std.num.parse_u64(win.query)? } catch { std.Malformed { .. } => return, std.Overflow { .. } => return }
+            let li = n % 10u64
+            let list = if li == 0u64 { "lines" } else if li == 1u64 { "casts" } else if li == 2u64 { "table" } else if li == 3u64 { "grid" } else if li == 4u64 { "notes" } else { "same" }
+            let si = n / 10u64 % 10u64
+            let at: bloodkit.UiRowSpot = if si == 0u64 { .Nearest } else if si == 1u64 { .Top } else { .Center }
+            let animated = n / 100u64 % 10u64 == 1u64
+            let what = n / 1000u64 % 10u64
+            let row = n / 10000u64
+            if what == 0u64 {
+                fx.scroll_to_row(list, row, at, animated)
+            } else if what == 1u64 {
+                fx.scroll_to_id(list, "line${row}", at, animated)
+            } else if what == 2u64 {
+                fx.follow_row(list, row, at)
+            } else if what == 3u64 {
+                data.first = data.first - row
+                data.count = data.count + row
+            } else if what == 4u64 {
+                data.first = data.first + row
+                data.count = data.count - row
+            } else if what == 5u64 {
+                fx.scroll_to_top(list)
+            }
+        }
+        .Moved(from, to) => bloodkit.ui_vec_move(mut data.notes, from, to),
+        .Quit => fx.quit(),
+    }
+}

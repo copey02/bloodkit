@@ -1,0 +1,341 @@
+# BloodKit Declarative API Reference
+
+Complete reference for BloodKit's declarative API (`draw`, `on`, and optional `work`).
+For setup, CLI commands, and Blood language rules, see [AGENTS.md](../AGENTS.md).
+For `RenderContext`, custom Metal passes, audio/video, and raw events, see [LOW_LEVEL_API.md](LOW_LEVEL_API.md).
+
+
+## App & Navigation (`App<Msg>`, `Destination<Msg>`, `Page<Msg>`)
+
+On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut for New Item, so New Window uses `Option+Cmd+N`. If the app claims both, use the menu.
+
+| Call | Purpose |
+|---|---|
+| `app.title(t)` / `app.subtitle(s)` / `app.tint(col)` | Window / app title, subtitle, and tint color, as SwiftUI's `.tint`: controls, buttons, sliders, icons of link rows, drawn accents, and on iOS icons, bars and shapes with the tint `.Default`. Mac sidebar icons, selection & search text keep the accent color (`build-mac.sh --accent`). A dark `app.tint` makes buttons unreadable in dark mode — pick a lighter shade when `!app.is_light_mode()` |
+| `app.active_destination(mut win.tab)` | Bind active tab (iOS) / sidebar selection (Mac) |
+| `app.nav_path(mut win.path)` | Bind multi-level `NavPath` (synced with UIKit swipe-back) |
+| `win.path.depth()` / `win.path.top_id()` / `win.path.top_title()` | Number of pushed pages (`u64`) and the last page's ID and title (`str`). At the root, depth is zero and both strings are empty |
+| `win.path.at_id(level)` / `win.path.at_title(level)` | Read the ID or title (`str`) at a zero-based `u64` level. Level 0 is the first pushed page. Out-of-range reads return `""` |
+| `win.path.pop_to_depth(depth)` | Keep the first `depth` pushed pages (`u64`). Pass `0u64` to return to the root. A depth at or above the current depth changes nothing |
+| `app.shortcut(key, mods, menu_title, msg)` | Keyboard shortcut + automatic macOS menu command |
+| `app.on_startup(msg)` / `app.time_changed()` | Once in each window, when it opens / calendar-day & timezone change |
+| `app.launch_args()` / `app.has_launch_arg(flag)` / `app.launch_arg_value(flag)` | The arguments the app was started with |
+| `app.win_state_loaded()` | What `fx.save_win_state` kept, once, at the first draw of the first window (later windows start fresh) |
+| `app.now()` / `app.today()` / `app.local_day(t)` / `app.days_between(a, b)` / `app.days_from_today(t)` | Time in seconds since 1970, and whole days in the user's time zone, for dates from 1900 to 2100. The same calls are on `fx` |
+| `app.relative_day(t)` / `app.format_date(t, date_style, time_style)` / `app.format_number(n, decimals)` / `app.format_currency(n)` / `app.format_currency_code(n, code)` | "Tomorrow", dates, numbers, and money (locale currency or ISO 4217 code like `"EUR"`, `"JPY"`) as the user's region writes them (`DATE_FMT_NONE/SHORT/MEDIUM/LONG/FULL/RELATIVE`). Years are Gregorian, or Buddhist in Thailand; a `LONG` or `FULL` time is a `MEDIUM` one |
+| `app.clock()` | The same calls for use inside `app.destination { d => ... }` and in rows, where `app` can't be named |
+| `app.keyboard_height()` / `app.margin_leading()` / `app.margin_trailing()` | Points the keyboard covers (0 on Mac) and the system's side margins (20 on Mac), for pages laid out by hand; forms and lists do this themselves |
+| `app.data_loaded(key)` / `app.defaults_loaded(key)` | Read results from `fx.load_json` / `fx.defaults_get` |
+| `app.prompt_done(key)` | The text given to `fx.prompt` (nothing arrives after Cancel) |
+| `app.notify_permission_changed()` / `app.notify_permission_denied()` | The answer to a permission request / whether notifications are refused |
+| `app.net_done(key)` / `app.photo_picked(key)` / `app.file_exported(key)` | Read a `NetResult` or a file path. `file_exported` reports the path only after the write succeeds. A cancellation or failed write sends no path. |
+| `app.file_opened(key)` / `app.files_opened(key)` / `app.file_saved(key)` | Read native Open / Multi-Open / Folder / Save panel paths (intact, no 4 KB cap or newline split) |
+| `app.wake_message(key)` / `app.wake_messages(key)` / `app.wake_tag(tag)` | Read FIFO payloads posted by `fx.post_wake` or background threads (`bk_post_user_message` / `post_wake`), in the order they were posted. A flood of them is handled over several frames, so the window stays quick; `wake_message` and `wake_tag` return the last one of the frame |
+| `app.scrolled_away(list_id)` | The user has scrolled this list since the app last did, so `fx.follow_row` leaves it alone: time for a "Back to Now" button |
+| `app.is_mac()` / `app.is_ios()` / `app.is_compact()` / `app.is_split()` / `app.is_light_mode()` | Query the platform, size class and appearance. In regular width, `is_split()` reflects the previous iOS layout with a detail column. It is false on Mac |
+| `app.page(id, title) { p => ... }` | Single-page app shorthand (no tabs/sidebar) |
+| `app.destination(id, label, symbol) { d => ... }` | Tab on iOS, sidebar row on macOS |
+| `d.sidebar_only()` / `d.ios_only()` / `d.count(n)` / `d.badge(n)` | Platform visibility, sidebar-only item count (`count`), and red attention badge (`badge`) |
+| `d.image(path_or_url)` / `d.image_tex(tex_id)` | Async thumbnail artwork (local file or HTTP(S) URL, 512 MB disk cache) for macOS sidebar rows |
+| `d.form { f => ... }`, `d.collection(...)`, `d.virtual_list(...)`, `d.grid(...)`, `d.empty_state(...)` (also on `p`) | Any number per page, drawn in the order declared and scrolled as one; long lists and grids stay lazy anywhere on the page. Beside other blocks an empty list or grid takes no room, a Mac table fits the page's width (as the last block its stripes run to the bottom), and the page is drawn without tiles. Blocks may come and go while the page keeps its place; when none of its lists is left (another list id), it opens at its top. One empty state per page |
+| `p.grid(id, count, min_tile_w) { g => ... }` / `d.grid(...)` / `_with_selection(..., mut sel)` | Pictures with titles below, a block like the others: a hero picture, a form as heading, a grid and a list can share one page (`g.id`, `g.title`, `g.subtitle`, `g.badge`, `g.image`, `g.image_fit`, `g.selected`, `g.on_tap`, `g.on_double_tap`, `g.context_action`). With a selection, on the Mac: click, `Cmd`- and `Shift`-click, arrows (with `Shift` they extend) which scroll to the tile, Select All, and Return for `on_double_tap`. `g.context_action` is a right click on the Mac and a long press on the iPhone. When the width changes, the tiles at the top of the screen stay there |
+| `d.detail(id, title) { p => ... }` | Mac inspector or the secondary column of an iOS split view. Bind the path and declare a pushed page in compact width. Give both the same stable item ID to keep the scroll position through a fold |
+| `d.pushed_page(id, title) { p => ... }` | Multi-level pushed navigation page (`NavPath`). On the Mac it replaces the destination's page, title and toolbar, with a back button in the toolbar. A popped page forgets how far it was scrolled. Levels may share page, list and control ids |
+| `p.hero_image(path, height, placeholder_sym)` | Large picture above everything else on the page (a form, lists, grids), loaded off the main thread; it scrolls with them |
+| `p.hero_image_fit(path, size, radius, shadow, placeholder_sym, ax_label)` | The same shown whole and centred on the page itself, like an album's art: at most `size` points wide and high, smaller where the page or the inspector is narrower |
+| `app.accessory { a => ... }` | Persistent player bar. On Mac, the native bar can update progress without a Metal redraw. On iOS 26 and later, `UITabAccessory` needs at least two visible destinations. Use `a.title`, `a.subtitle`, `a.artwork`, `a.progress`, `a.tint`, `a.primary_button`, `a.secondary_button` and `a.on_tap` |
+| `a.artwork_tex(tex_id, placeholder_symbol)` | Supply player artwork from a texture ID (`u32`). An empty placeholder symbol (`str`) defaults to `"music.note"` |
+| `a.on_seek { at, done => .Seek(at, done) }` | The Mac bar reports a fraction from 0 to 1. Each release sends `done == true`. Within a frame, a later move or the release replaces the pending move. Update the displayed time on every message and seek the player on release. VoiceOver exposes a slider. On iPhone, put `s.slider` in the cover the bar opens |
+| `app.cover(id) { c => ... }` | Full-window modal cover e.g. Now Playing (`c.title`, `c.on_dismiss`, `c.form`, and `c.hero_image_fit(path, size, radius, shadow, placeholder_sym, ax_label)` above the form, on the cover itself as `p.hero_image_fit` is on a page; hides Mac toolbar & split view with real Close button + Escape). On iPhone it has Apple's navigation bar with a Close button, and `c.zoom_from_accessory(true)` grows it out of the player bar: a pull down from its top shrinks it back. `c.on_dismiss` comes with Close, where the cover stays until your state no longer declares it, and once after a pull; still declared then, it comes back. Without `c.on_dismiss`, or with `c.pull_to_dismiss(false)` (something is unsaved), a pull does nothing |
+| `d.refreshable(refreshing, msg)` / `p.refreshable(refreshing, msg)` | Pull to refresh with the system's `UIRefreshControl`, over any page: a list, a grid, a form, several of them, or an empty state. A pull sends `msg` once, and the spinner stays while `refreshing` is true. No gesture on the Mac, as with SwiftUI: offer the message as View > Reload there |
+| `p.search(mut query, placeholder)` | Use `d.search` or the root page on iOS. The native search controller scrolls away by default. On Mac the toolbar search field follows the root or pushed page |
+| `p.search_stays()` / `d.search_stays()` | Keep the iOS root search field in sight while scrolling |
+| `app.tab_bar_shrinks()` | On iOS 26 and later with at least two iOS-visible destinations, ask UIKit to minimize the tab bar on scroll down |
+| `p.toolbar_button(id, label, sym, role, msg)` / `_disabled(...)` | Native toolbar or navigation bar button (`.Plain`, `.Primary`, `.Destructive`). Use `.Plain` for Add. Reserve `.Primary` for a confirmation such as Done, at most once per page. On macOS 26 and later it gets a prominent background in `app.tint` or the system accent. |
+| `p.toolbar_menu(id, label, sym) { m => m.option(lbl, checked, msg) }` | Native pull-down `UIMenu` / `NSMenu` (`m.option_ex`, `m.separator`) |
+| `p.back_title(title)` | Optional back-button label (empty = iOS 27 chevron-only default). The Mac button is always a chevron; there it is the button's name and tooltip |
+| `p.empty_state(sym, title, sub, btn_lbl, msg)` / `_plain(...)` | Centered empty state with optional action pill |
+| `app.settings_window(title, w, h) { p => ... }` | Singleton native macOS `Cmd+,` Settings window; `w` x `h` is the page, below the title bar |
+
+## Collections & Rows (`Collection<Msg>`, `Row<Msg>`, `SelectionSet`)
+| Call | Purpose |
+|---|---|
+| `p.virtual_list(id, count) { r => ... }` | Virtualised single-section list (100k+ rows, on iPhone each as tall as its text) |
+| `p.collection(id, count) { c => ... }` | Full collection (sections, Mac table columns, sort, selection); `count` is the rows of all sections |
+| `c.column(name, width, min_width)` | Declare macOS table column. The first one takes the width that is left over, like Name in the Finder, so put the text that needs it there. In a narrower pane each shrinks towards its `min_width`. A table by itself then scrolls sideways, and one on a page with other blocks shrinks further |
+| `c.sort(mut col_name, mut asc)` | Bind sortable Mac table header column & direction |
+| `natural_order(names, ascending)` / `natural_cmp(a, b)` | The order to show names in, as Finder sorts: `Track 2` before `Track 10`, `Élan` beside `elan` (Latin letters) |
+| `c.with_selection(mut win.selected) { c => ... }` | Multi-select on Mac (`⌘A`, Shift, Cmd, and the arrow keys and typing as in `NSTableView`); split grey highlight on Duo/iPad (off on iPhone). Declare the rows inside it: `⌘A` and Shift-click then reach every row. They build all rows once; `c.id_at { i => id }` before `c.rows` (`c.section_id_at(count) { i => id }` per section) builds only their ids. With several lists or grids on a page, `⌘A`, the arrow keys and typing are for the one clicked last, at first for the first one that binds a selection |
+| `c.id_at { i => ... }` / `c.section_id_at(n) { i => ... }` | The ids of all rows in order, asked for only when `⌘A`, Shift-click or a dragged row needs those out of sight. A shortcut: without it the rows themselves are built for their ids |
+| `c.on_reorder { from, to => ... }` | Lets the user drag rows; `ui_vec_move(mut v, from, to)` does the move. Before or after `c.rows`, with or without `c.id_at`. Selected rows of a section go together, those out of sight too, one message each. Omit while sorted/filtered |
+| `c.on_reorder_many { sec, move idxs, slot => ... }` | The same with one message for each drop, so that one `fx.undo` takes it back: `.Moved(sec.clone(), move idxs, slot)`, then `ui_vec_move_many(mut v, idxs.view_of(), slot)`. Rows stay in their section; the blank under the last one is its end |
+| `c.on_reorder_section { sec, from, to => ... }` / `c.reorder_edit_mode(on)` | `c.on_reorder` with the section's id / iOS edit-mode reorder grabbers (ignored on Mac) |
+| `c.section(id, header, footer, count) { r => ... }` / `c.rows { r => ... }` | Sectioned or flat virtualised rows; only those near the screen are built, in every section (100k+ rows each). Footers are iOS only, and Mac tables draw no section headers |
+| `r.id(id)` / `r.icon(sym, tint)` / `r.title(t)` / `r.subtitle(s)` / `r.value(v)` | Row identity, squircle symbol badge, text & trailing value |
+| `r.title_lines(max)` / `r.subtitle_lines(max)` | How many lines the text may take, `0` for as many as it needs. On iPhone and iPad that is what every row does by itself, so there they only limit it; on the Mac, where a row stays on one line, they let it wrap, in body text as SwiftUI sets it. The row is as high as its text and picture. On the Mac call one of them on every row of such a list, for one look. Only rows near the screen are measured, so 100k+ of them stay quick, and what the user reads stays in place while the others get their height. Lists only, not Mac tables |
+| `r.image(path_or_url, placeholder_sym)` / `r.image_ex(path_or_url, size_pt, radius_pt, placeholder_sym)` / `r.image_tex(...)` | Async thumbnail (local file or HTTP(S) URL, crisp scale-aware downsampling, 20 MB streaming cap & 512 MB disk cache) in both lists and Mac tables (preserves column 0 in VoiceOver). With 44 pt artwork the minimum row height is 52 pt on Mac and 74 pt on iPhone. Wrapped text can increase it. iOS measures rows near the screen individually when their heights differ. To reserve space for missing artwork, pass an empty path and the same size |
+| `r.image_tinted(path, placeholder_symbol, tint)` | Load a thumbnail from a file or URL (`str`). The `UiTint` sets the placeholder background while the image is missing or loading. An empty symbol (`str`) defaults to `"photo"` |
+| `r.badge(sym, tint)` / `r.chevron(show)` / `r.selected(on)` | Trailing SF Symbol badge (8+ pt gap), disclosure chevron, selection. In a list without `with_selection`, Up, Down and typing on a Mac send the `r.on_tap` of the row they go to, if it has `r.selected` |
+| `r.cell(col_name, text)` | Set macOS table cell **by column name** (never positional) |
+| `r.inline_button(label, sym, tint, msg)` | Inline row action pill (e.g. `"Water"`) |
+| `r.swipe_trailing(title, sym, role, tint, msg)` / `r.swipe_leading(title, sym, tint, msg)` | **UIKit exact order** (first listed sits at edge & answers full swipe) + Mac right-click menu |
+| `r.context_action(title, sym, role, msg)` | Additional context menu item for a long press on iOS or a right-click on Mac |
+| `r.on_tap(msg)` / `r.on_double_tap(msg)` | Row tap / double-click action |
+
+## Form Controls (`Form<Msg>`, `Section<Msg>`, `CanvasScope`)
+On iOS a form's text follows the user's text size, except in a segmented control, as in UIKit, and a chart's numbers grow to 16 pt. A label that has no room beside its control takes more lines, and at the accessibility sizes a value, date, stepper or slider goes below its label. Text drawn in `s.canvas` has the size you give it.
+
+| Call | Purpose |
+|---|---|
+| `f.section(title) { s => ... }` / `f.section_ex(title, footer) { s => ... }` | Inset-grouped card (iOS) / grouped form box (Mac) |
+| `s.text(t)` / `s.value(label, val)` / `s.paragraph(t)` / `s.loading(label)` | Wrapping static text, key/value row, wrapping paragraph (same behavior as `s.text`), spinner row |
+| `s.photo_row(id, label, path, placeholder_sym, msg)` | Async-loaded thumbnail row, its picture cut to a square + tap action |
+| `s.image(id, path_or_url, height, placeholder_sym)` / `s.image_ex(id, path_or_url, height, radius, fit, placeholder_sym, ax_label)` / `s.image_button(id, label, path_or_url, height, radius, placeholder_sym, msg)` | Full-width async image (crop-to-fill or `fit = true` letterbox, explicit VoiceOver label, or clickable image button) |
+| `s.image_fit(id, path_or_url, size, radius, shadow, placeholder_sym, ax_label)` | Picture shown whole in the middle of its row, at most `size` points wide and high and smaller in a narrow pane. `radius` is SwiftUI's `.rect(cornerRadius:)`, `shadow` its `.shadow(radius: 8, y: 4)` |
+| `s.bar_chart(id, labels, values, tint, height)` / `s.bar_chart_ex(id, labels, values, unit, tint, height)` | Bar chart drawn like Swift Charts'. Values below zero are drawn as zero. At least 40 points high |
+| `s.link_row(id, label, value, sym, msg)` | Disclosure navigation row |
+| `s.switch(id, label, mut on)` | Hosted `UISwitch` / `NSSwitch` |
+| `s.picker(id, label, mut idx, options)` | Hosted `UIButton`+`UIMenu` / `NSPopUpButton` |
+| `s.segmented(id, label, mut idx, options)` | Hosted `UISegmentedControl` / `NSSegmentedControl` |
+| `s.date_picker(id, label, mut epoch_s)` / `s.time_picker(...)` | Hosted `UIDatePicker` / `NSDatePicker` |
+| `s.color_picker(id, label, mut color)` | Hosted `UIColorWell` / `NSColorWell` |
+| `s.stepper(id, label, mut val, min, max, step)` | Hosted `UIStepper` / `NSStepper` |
+| `s.slider(id, label, mut val, min, max)` | Hosted `UISlider` / `NSSlider` |
+| `s.text_field(id, label, mut text, placeholder)` / `_secure(...)` | Hosted `UITextField` / `NSTextField` (IME safe) |
+| `s.text_field_submit(id, label, mut text, placeholder, move on_submit)` | Bind a single-line field (all four text arguments are `str`). Return updates the binding before sending `on_submit` (`Msg`). Read the submitted text from state in `on` |
+| `s.text_area(id, label, mut text, height)` | Hosted `UITextView` / `NSTextView` |
+| `s.button(id, label, msg)` / `s.destructive_button(id, label, msg)` | Standard / destructive action row: red on iOS; on the Mac a plain push button, as SwiftUI's |
+| `s.prominent_button(id, label, sym, msg)` / `s.prominent_button_tinted(id, label, sym, tint, msg)` | Filled button as wide as the form (`UIButton` / `NSButton`). Alone in its section on iOS it takes the place of the card |
+| `s.button_row { b => ... }` | Two to five buttons side by side, as an `HStack` of buttons in SwiftUI: `b.button(id, label, sym, role, msg)`, `b.icon(id, label, sym, role, msg)` for a symbol alone (`label` is its tooltip and VoiceOver name), `b.button_ex(id, label, sym, icon_only, role, tooltip, disabled, msg)`. `.Primary` is the filled one. On iPhone, buttons that don't fit side by side come closer first and then go on to a second line, whole; on Mac their texts are cut. Works in a page, an inspector, a sheet, a cover and Settings |
+| `s.canvas(id, h, ax_label) { cv => cv.rect/line/circle/text/text_right/text_center/text_fit(...) }` | Custom Metal canvas slot inside a form, `cv.width` by `cv.height` points. `cv.width` is the real width from the first frame on. To choose the height by it, keep it in `Win`: `draw` runs again before the frame is shown. `cv.text(text, x, y, size, weight, tint)` starts at `x`, `cv.text_right(text, right_x, y, ...)` ends at `right_x` and `cv.text_center(text, center_x, y, ...)` has its middle at `center_x`, both by the text's real width. `cv.text_fit(text, x, y, max_w, size, weight, tint)` cuts text wider than `max_w` with `...`, and draws nothing if even that has no room. For all four, `y` is the top of a line box `size * 1.3` high, not the baseline or the middle |
+
+A player in an inspector or on a page:
+
+```blood
+s.image_fit("art", data.art, 200.0, 12.0, true, "music.note", "Album art")
+s.button_row { b =>
+    b.icon("back", "Back 15 Seconds", "gobackward.15", .Plain, .Skip(-15.0))
+    b.button("play", "Play", "play.fill", .Primary, .Play)
+    b.button_ex("next", "Next", "forward.end.fill", true, .Plain, "Nothing left in the queue", data.queue.len() == 0u64, .Next)
+}
+```
+
+## Sheets (`Sheet<Msg>`)
+| Call | Purpose |
+|---|---|
+| `app.sheet(id, title) { sh => ... }` | Hosted `UISheetPresentationController` (iOS) / AppKit sheet on its window, as high as its form (Mac) |
+| `sh.confirm(symbol, enabled, msg)` / `sh.cancel(msg)` | iOS: centered title, 44 pt glass close left, confirm tick right (grey when disabled). Mac: Cancel and confirm in the bottom right corner, Return confirms. Always give `sh.cancel`: without it the Mac shows no Cancel, and the close button on iOS does nothing |
+| `sh.confirm_title(title)` | Words on the Mac's confirm button, and what VoiceOver says for the tick on iOS (`"Done"` unless set) |
+| `sh.dirty(has_changes, .AskDiscard)` | Native `"Discard Changes?"` guard on swipe-down (iOS) or Escape (Mac) (`.AllowDismiss`, `.AskDiscard`, `.PreventDismiss`) |
+| `sh.detent_medium()` / `sh.detent_large()` / `sh.form { f => ... }` | Detent sizing (iOS only) and scrollable form body |
+
+## Effects (`Effects<Msg>` in `on`)
+| Call | Purpose |
+|---|---|
+| `fx.save_data(key, filename, text)` / `fx.load_data(key, filename)` | Save UTF-8 text atomically or read one snapshot. All arguments are `str`. Check `app.data_saved(key)` or `app.data_read(key)` in `draw` |
+| `fx.save_json(filename, json)` / `fx.load_json(key, filename)` | Legacy atomic saves give no acknowledgement. Startup loads arrive before the first frame. `app.data_loaded(key)` uses lossy UTF-8 decoding and gives no reply for missing, empty or unreadable files |
+| `fx.media_commands(mask)` | Claim the selected remote controls for this window with a `u32` mask of `MEDIA_CMD_*` flags. Use `bloodkit.MEDIA_CMD_ALL` for all controls or `0u32` to release them |
+| `fx.now_playing(title, artist, album, duration_s, elapsed_s, playing)` / `fx.clear_now_playing()` | Publish or clear system metadata. The first three arguments are `str`, both times are `f64` seconds and `playing` is `bool`. The app controls playback separately |
+| `fx.defaults_set(key, val)` / `fx.defaults_get(key, def_key)` | `NSUserDefaults` preference persistence |
+| `fx.undo(label, undo_msg, redo_msg)` | Real `NSUndoManager` (`Cmd+Z`, Edit `"Undo <label>"`, Shake-to-Undo) |
+| `fx.alert(title, msg)` / `fx.confirm(t, m, ok, msg)` / `fx.confirm_destructive(...)` | Native `UIAlertController` / `NSAlert` |
+| `fx.prompt(key, title, msg, placeholder, initial, ok_label)` | Alert with a text field; the answer arrives in `app.prompt_done(key)` |
+| `fx.net_get(key, url)` / `fx.net_get_cached(...)` / `fx.net_post_json(...)` / `fx.net_cancel(key)` | Keyed `NSURLSession` + persistent `NSURLCache` (cancels stale requests for same key) |
+| `fx.haptic(kind)` / `fx.notify(title, body)` / `fx.set_tint_color(col)` | Taptic Engine, local notification, window tint. `app.tint` takes precedence. On Mac a native `.Primary` toolbar item uses `app.tint` or the system accent, independently of the window tint. |
+| `fx.notify_request_permission()` | Ask to send notifications (scheduling one asks by itself) |
+| `fx.notify_schedule_at(key, title, body, t)` / `fx.notify_schedule_daily(key, title, body, hour, minute)` / `fx.notify_cancel(key)` / `fx.notify_cancel_all()` | Local notifications that arrive when the app is closed too. The same `key` replaces the one before |
+| `fx.save_win_state(json)` | Save one snapshot per app for the first window on the next launch. The last ordinary window to save wins. Settings does not save or restore it |
+| `fx.pick_photo(key)` / `fx.export_file(key, name, utf8)` | Pick a single image or write UTF-8 to a chosen location. On Mac, export uses a Save panel. On iOS, the user chooses the folder and the app supplies the filename |
+| `fx.open_file(k, t)` / `fx.open_file_types(k, t, csv)` / `fx.open_files(k, t)` / `fx.open_folder(k, t)` / `fx.save_file(k, t, name)` | Use `app.file_opened`, `files_opened` or `file_saved` to get the chosen paths. `save_file` only supplies a path. The app writes the contents |
+| `fx.after(key, delay_ms, msg)` / `fx.cancel_timer(key)` | Native 0 Hz idle cancellable GCD timers (window-scoped; setting the same key replaces/cancels prior timer) |
+| `fx.post_wake(key, payload)` / `fx.post_wake_tag(tag, arg, payload)` | Post a wake to the window that handles the message, without `BkHost`. A thread calls `bk_post_user_message(window_handle, ...)` or `post_wake_window`; with handle 0 (`post_wake`) the key window gets it, or else the first |
+| `fx.work(msg)` | Hand `msg` to the app's worker thread, whose `w.next()` gives it (see "A worker thread") |
+| `fx.share_text(t)` / `fx.share_file(p)` / `fx.open_url(url)` | Native Share sheet, Safari / browser |
+| `fx.open_settings()` / `fx.new_window()` / `fx.scroll_to_top(id)` / `fx.quit()` | Opening Settings, creating a window and quitting are Mac-only. On both platforms `scroll_to_top` takes the id of a list or grid, and among other blocks scrolls the page to it. On iOS it also takes a page's id, for the top of the page, and a second tap on the current tab goes there by itself |
+| `fx.focus_field(id)` / `fx.unfocus()` | Put the keyboard in a text field, or take it out of the one that has it |
+| `fx.scroll_to_row(list_id, index, at, animated)` / `fx.scroll_to_id(list_id, row_id, at, animated)` | Scrolls a list, table or grid to a row or tile, whether it was ever on screen or not; `index` counts through all sections. `at` is `.Nearest` (no further than it takes to see it), `.Top` or `.Center`. If several lists on screen have that id, it is the one in front: the page pushed last, and before the inspector the page. For a row out of sight `scroll_to_id` asks `c.id_at`, or else builds every row once |
+| `fx.follow_row(list_id, index, at)` | The same, animated, for a row that changes by itself, like the line being spoken. Does nothing once the user has scrolled away, until the next `scroll_to_row`, `scroll_to_id` or `scroll_to_top` |
+| `fx.every(key, interval_ms, msg)` / `fx.every_s(key, seconds, msg)` / `fx.stop(key)` | Repeating timer of the app, e.g. a playback clock. One for each `key`, whichever window starts or stops it; it goes on when that window closes, so keep what a tick changes in the app's data. A tick that changes only `app.accessory` draws no Metal frame on the Mac |
+
+**`fx.focus_field(id)`** works for a `text_field` or `text_area` on the page, sheet, inspector or Settings window in view, also when the field appears in the same update or the same `on` calls `fx.open_settings()`. If several places have the `id`, it means the one in front: the sheet, or else the page on screen, or else its inspector; `fx.open_settings()` in the same `on` puts Settings before them. The form scrolls to it. On the Mac the text of a single-line field is selected, as in SwiftUI; a text area keeps its caret, at first at the end. An id that is no text field in view, and the field that has the keyboard already, change nothing.
+
+**`fx.unfocus()`** takes the caret out of any text field, the search field too, and closes the phone's keyboard. What an input method was still composing stays in the text. On the Mac the page's list has the arrow keys then. With `focus_field` in the same `on`, the last call counts.
+
+**Keys on the Mac:** Tab and Shift+Tab go from the sidebar to the page's list, the fields of the page and then of the inspector, the search field, and round again, and with the system's Keyboard navigation on to every switch, button and other control too; in a sheet and in Settings from field to field. A text area takes Tab as a letter, and Control+Tab leaves it. Only one view has the keyboard, and one window at a time shows a caret, so don't draw a focus of your own. Letters typed in a list go to the next row whose `r.title`, or in a table any `r.cell`, begins with them; a shortcut of the app without Cmd, Control or Option comes first.
+
+**Scrolling on the Mac:** an app does nothing for its controls to stay with the text. While a page, sheet or inspector scrolls, what BloodKit draws and the switches, buttons, sliders and fields that AppKit draws beside it are on screen in the same frame, at every scale and refresh rate and while the window changes size. A page without controls is on screen just as soon. Don't change the code of a page to make it look steadier, with controls drawn by hand for example: if text and controls ever come apart, `./scripts/test-mac-scroll-together.sh` shows by how much, and it is a fault of BloodKit's.
+
+## Keyed storage results
+
+For both storage APIs, relative paths keep only the filename under `Documents/` on iOS or `Application Support/<bundle-id>/` on Mac. Accessible absolute paths work too. For keyed reads and saves, `draw` sees the latest result for each key in this window's current pass. Use distinct keys if you need every result.
+
+- `app.data_saved(key: str) -> Option<DataSaveResult>` reports `{ key: str, ok: bool, error: str }`. Mark edits saved only when `ok` is true.
+- `app.data_read(key: str) -> Option<DataLoadResult>` reports `{ key: str, state: DataLoadState, text: str, error: str }`. `.None` means no reply this pass.
+
+`DataLoadState` distinguishes `.Ok` (use `text`), `.Missing` (no file), `.Empty` (zero bytes) and `.Error` (inspect `error`). Test these states with `is_ok()`, `is_missing()`, `is_empty()` and `is_error()` on the result. The host rejects non-regular files such as FIFOs without blocking. It rejects regular files larger than `UINT32_MAX` bytes before allocating the snapshot. Malformed UTF-8 is an error. Keep the original file intact when reading or parsing fails.
+
+## Media commands and background audio
+
+In `draw`, use `app.media_commands() -> Vec<MediaCommand>` or `app.on_media_command { cmd => .Media(cmd.clone()) }` with a `Media(bloodkit.MediaCommand)` case in `Msg`. The mapper emits one message per command in native order, including duplicates. Both APIs expose the same batch on the first draw only. Redraws before presentation do not replay it.
+
+`MediaCommand` includes the transport commands `Play`, `Pause`, `TogglePlayPause`, `Next`, `Previous` and `Seek(f32)` (position in seconds).
+
+On iOS, windows that own an `AudioPlayer` receive `InterruptionBegan`, `InterruptionEnded(bool)` and `RouteUnplugged`. Opening a player installs the audio session observers. Calling `fx.media_commands(mask)` alone does not install them. The host sends `InterruptionEnded(true)` when iOS sets `shouldResume` and sends no end event otherwise.
+
+Blood Tunes (`examples/player`) simulates playback of its built-in library without an audio session. **Open Audio File…** loads a local file into an `AudioPlayer` and leaves it paused. The example declares `on(...) needs { bloodkit.BkHost }` to call the audio API. On iOS, pressing Play calls `audio_play`, which activates the audio session with `AVAudioSessionCategoryPlayback`. Pass `--background-audio` to keep playing while the screen is locked.
+
+On Mac, the last window to call `fx.media_commands(mask)` with a nonzero mask owns the remote controls. Closing it clears the mask. Playback ownership can transfer to another window, but that window must call `fx.media_commands(mask)` again to reclaim remote input, for example when the user presses Play. With no replacement window, the player detaches.
+
+For background playback, add `--background-audio` to `./bin/bk build ios`, `./bin/bk run ios` or `./bin/bk dev ios`. Background audio ticks run `draw`, `on` and effects without rendering a Metal frame. The first foreground frame shows the updated state.
+
+## Pictures whose file comes later
+Give the path right away, wherever a picture can go (row, grid, form, hero, player bar, sidebar), and write the file when you have it: the picture appears by itself a tenth of a second or so after its last byte. The same goes for a file that is replaced or written over; until the new picture is there the old one stays, also when the file is deleted. Nothing polls, and a picture that never changes costs nothing after it has loaded. (Of more than 64 to 256 pictures at a time, the oldest are noticed when their file is replaced, but not when it is written over in place. So write to another name and rename.) Web addresses are not watched.
+
+## A worker thread
+For audio, sync or anything else that must not wait for the window. Write `work`, and the build scripts start it on a thread of its own when the app opens, on the Mac and the iPhone:
+
+```blood
+pub enum Msg { Refresh(str), Loaded(str), Failed }
+
+pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Fs } {
+    while w.next() is .Some(m) {                    // sleeps until `fx.work(...)`; .None: the app is quitting
+        match m {
+            .Refresh(path) => {
+                let text = std.sys.Fs.read_text(path) ?? ""
+                w.send(if text.len() > 0u64 { .Loaded(text) } else { .Failed })
+            }
+            _ => ()
+        }
+    }
+}
+// In on:   .Refresh(p) => fx.work(.Refresh(p))     and `.Loaded(text)` arrives in `on` like any other message
+```
+
+- `w.send(msg)` works from any task. Each sender’s messages keep their order. On Mac, messages arrive during menu tracking, window drags and while hidden. When iOS allows the app to run in the background, it can handle messages without drawing to the screen. `w.poll()` takes a waiting job without sleeping.
+- Every function that sends says `needs { bloodkit.Wake }`. `Msg` is one enum for both ways, and holds only plain values (`str`, numbers, `Vec`, structs).
+- `package.blood` needs `"bk_app_work"` in `symbols` (new apps have it), and for tasks and the clock also `caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]`. The generator checks the worker symbol and the compiler checks the capabilities.
+- Whatever else `work` needs (`std.sys.*`, `std.tasks.Tasks`, an `extern service` of yours) is provided for it. If a service needs setup, supply the provider yourself and declare the thread entry. Replace `my.Player.Live` below with your provider.
+
+```blood
+@export("bk_app_work")
+pub fn bk_app_work(worker_box: u64) {
+    provide { bloodkit.Wake, std.sys.Host, std.tasks.PoolTasks, my.Player.Live } {
+        bloodkit.work_body<Msg>(worker_box, { w => work(w) })
+    }
+}
+```
+
+- On Quit (`Cmd+Q`, `fx.quit()`) `w.next()` gives `.None`, and the app waits up to two seconds for `work` to return. When the Dock, a logout or iOS ends the app there is no such moment, so save as you go.
+- On the Mac, the first ordinary window to collect a reply runs `on` for it. Settings can handle a reply itself when it is the only window left. Keep shared results in `Data` and include an identifier in `Msg` for window-specific work. On iPhone and iPad, apps use a single scene.
+
+## Examples
+
+### One selection across a split view and a compact screen
+
+Keep a Mac selection and a `bloodkit.NavPath.new()` in `Win`. On iOS, read the selection from the bound path after calling `app.nav_path`. Back clears it, and folding with a plant selected keeps that plant open. The helper `find_plant(data, id)` looks up the stable ID that both presentations use.
+
+```blood
+// In draw
+app.active_destination(mut win.tab)
+app.nav_path(mut win.path)
+let compact = app.is_compact()
+let ios = app.is_ios()
+let selected = if ios { win.path.top_id() } else { win.selected_id.clone() }
+let clock = app.clock()
+let names = Vec.from_fn(data.plants.len(), { i => data.plants[i].name.clone() })
+let order = bloodkit.natural_order(names.view_of(), win.asc)
+app.destination("plants", "Plants", "leaf.fill") { d =>
+    d.virtual_list("plants", order.len()) { r =>
+        let q = data.plants[order[r.index]]
+        r.id(q.id)
+        r.image(q.photo, "leaf.fill")
+        r.title(q.name)
+        r.value(clock.relative_day(q.due))
+        r.selected(q.id == selected)
+        r.on_tap(.PickPlant(q.id.clone(), q.name.clone(), ios))
+    }
+    if find_plant(data, selected) is .Some(plant) {
+        d.detail(plant.id.clone(), plant.name.clone()) { p => show_plant(mut p, plant) }
+        if compact && !win.path.is_empty() {
+            d.pushed_page(plant.id.clone(), plant.name.clone()) { p => show_plant(mut p, plant) }
+        }
+    }
+}
+```
+
+```blood
+// In on, handle PickPlant(str, str, bool)
+.PickPlant(id, name, ios) => {
+    if ios {
+        win.path.pop_to_root()
+        win.path.push(id, name)
+    } else { win.selected_id = id.clone() }
+},
+```
+
+```blood
+// Shared by both presentations. The plant has matching lists of week labels and watering counts.
+fn show_plant(mut p: bloodkit.Page<Msg>, plant: Plant) {
+    p.hero_image(plant.photo, 200.0, "leaf.fill")
+    p.form { f =>
+        f.section("Waterings per Week") { s =>
+            s.bar_chart_ex("weeks", plant.weeks.view_of(), plant.counts.view_of(), "waterings", .Accent, 180.0)
+        }
+        f.section("Picture") { s => s.image("pic", plant.photo, 160.0, "photo") }
+        f.section("Level") { s =>
+            s.canvas("level", 24.0, "Water level") { cv => cv.rect(0.0, 0.0, cv.width * 0.4, cv.height, 6.0, .Blue) }
+        }
+        f.section("") { s => s.prominent_button("water", "Water Now", "drop.fill", .Water) }
+    }
+}
+```
+
+### Messages, scrolling and effects
+
+```blood
+// In draw, bind the tab before declaring the two destinations. Initialize win.tab to "transcript".
+app.active_destination(mut win.tab)
+if app.win_state_loaded() is .Some(json) { app.emit(.Restore(json)) }
+app.on_startup(.Load(app.launch_arg_value("-data") ?? "plants.json"))
+if app.data_loaded("plants") is .Some(json) { app.emit(.Loaded(json)) }
+if app.prompt_done("rename") is .Some(name) { app.emit(.Renamed(name)) }
+if app.notify_permission_changed() is .Some(ok) { app.emit(.CanNotify(ok)) }
+
+// A transcript that follows playback until the user scrolls away
+let away = app.scrolled_away("lines")
+app.destination("transcript", "Transcript", "text.quote") { d =>
+    if away { d.toolbar_button("now", "Back to Now", "arrow.down.to.line", .Plain, .BackToNow) }
+    d.virtual_list("lines", data.lines.len()) { r =>
+        r.id("line${r.index}")
+        r.title(data.lines[r.index].text)
+        r.title_lines(0u32)                                             // as high as its text on the Mac too
+        r.selected(r.index == data.line)
+        r.on_tap(.Seek(r.index))
+    }
+}
+
+// Pull to refresh, and Cmd+R on the Mac
+if app.net_done("feed") is .Some(r) { app.emit(.FeedLoaded(r)) }  // Clear data.loading on success and on error.
+app.menu("View") { m => m.item("Reload", "r", bloodkit.MOD_CMD, !data.loading, .Reload) }  // on: data.loading = true; fx.net_get("feed", url)
+app.destination("feed", "Feed", "list.bullet") { d =>
+    d.refreshable(data.loading, .Reload)
+    d.virtual_list("feed", data.lines.len()) { r => r.title(data.lines[r.index].text) }
+}
+```
+
+```blood
+// In the corresponding arms of on
+fx.load_json("plants", path)
+fx.follow_row("lines", data.line, .Center)                              // .Tick: another line is spoken
+fx.scroll_to_row("lines", data.line, .Center, true)                     // .BackToNow
+fx.save_win_state(std.json.encode(Kept { tab: win.tab.clone() }))
+fx.prompt("rename", "Rename Plant", "", "Name", old_name, "Rename")
+fx.notify_schedule_at("fern", "Water the fern", "It's due today", fx.now() + 3600.0)
+fx.notify_schedule_daily("morning", "Good Morning", "Look at the plants", 8i32, 30i32)
+```
+
+```blood
+// In a test, use a fixed clock in US English, one hour east of UTC
+let app = bloodkit.App.for_test_at<Msg>(1767225600.0, 3600i64)
+assert(app.relative_day(app.now() + 86400.0) == "Tomorrow")
+```

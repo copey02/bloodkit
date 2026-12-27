@@ -1,0 +1,3607 @@
+namespace bloodkit
+
+// ----------------------------------------------------------------------------
+// 5. Declarative Scope Builders (`App<Msg>`, `Destination<Msg>`, `Page<Msg>`,
+//    `Collection<Msg>`, `Row<Msg>`, `Menu<Msg>`, `Form<Msg>`, `Section<Msg>`,
+//    `Sheet<Msg>`, `CanvasScope`)
+// ----------------------------------------------------------------------------
+
+pub struct App<Msg> {
+    pub plan: UiPlan
+    pub inputs: UiFrameInputs
+    pub emitted: Vec<Msg>
+    pub binding_changed: bool
+    pub sheet_discard_prompt: bool
+    pub sheet_cancel_pending: bool
+    pub accessory_messages: Option<UiAccessoryMessages<Msg>> = .None
+    pub pending_accessory: Option<Msg> = .None
+}
+
+pub fn App.new<Msg>(move inputs: UiFrameInputs) -> App<Msg> {
+    App {
+        plan: UiPlan.new(),
+        inputs: move inputs,
+        emitted: Vec.new(),
+        binding_changed: false,
+        sheet_discard_prompt: false,
+        sheet_cancel_pending: false,
+    }
+}
+
+pub fn App.for_test<Msg>() -> App<Msg> { App.for_test_at<Msg>(0.0, 0i64) }
+
+/// An `App` for a test, with the time standing still at `now_epoch_s`.
+pub fn App.for_test_at<Msg>(now_epoch_s: f64, tz_offset_s: i64) -> App<Msg> {
+    let inp = UiFrameInputs.empty()
+    inp.clock = UiClock.fixed(now_epoch_s, tz_offset_s)
+    App.new(move inp)
+}
+
+/// The clock itself, for use inside `app.destination { d => ... }`, where `app` can't be named:
+/// `let clock = app.clock()` first, then `clock.relative_day(due)` in a row.
+pub fn App.clock<Msg>(app: App<Msg>) -> UiClock { app.inputs.clock.clone() }
+pub fn App.now<Msg>(app: App<Msg>) -> f64 { app.inputs.clock.now_s }
+pub fn App.today<Msg>(app: App<Msg>) -> i64 { app.inputs.clock.local_day(app.inputs.clock.now_s) }
+pub fn App.local_day<Msg>(app: App<Msg>, epoch_s: f64) -> i64 { app.inputs.clock.local_day(epoch_s) }
+pub fn App.days_between<Msg>(app: App<Msg>, from_epoch_s: f64, to_epoch_s: f64) -> i64 { app.inputs.clock.days_between(from_epoch_s, to_epoch_s) }
+pub fn App.days_from_today<Msg>(app: App<Msg>, epoch_s: f64) -> i64 { app.inputs.clock.days_between(app.inputs.clock.now_s, epoch_s) }
+pub fn App.relative_day<Msg>(app: App<Msg>, epoch_s: f64) -> str { app.inputs.clock.relative_day(epoch_s) }
+pub fn App.format_date<Msg>(app: App<Msg>, epoch_s: f64, date_style: u32, time_style: u32) -> str { app.inputs.clock.format_date(epoch_s, date_style, time_style) }
+pub fn App.format_number<Msg>(app: App<Msg>, val: f64, decimals: u32) -> str { app.inputs.clock.format_number(val, decimals) }
+pub fn App.format_currency<Msg>(app: App<Msg>, val: f64) -> str { app.inputs.clock.format_currency(val) }
+pub fn App.format_currency_code<Msg>(app: App<Msg>, val: f64, code: str) -> str { app.inputs.clock.format_currency_code(val, code) }
+
+/// How much of the window's bottom the software keyboard covers, in points (`0` when it's away, and on the Mac).
+pub fn App.keyboard_height<Msg>(app: App<Msg>) -> f32 { app.inputs.keyboard_h }
+/// The space the system keeps free at the window's leading and trailing edge, side bars and camera included.
+pub fn App.margin_leading<Msg>(app: App<Msg>) -> f32 { app.inputs.margin_leading }
+pub fn App.margin_trailing<Msg>(app: App<Msg>) -> f32 { app.inputs.margin_trailing }
+
+/// The launch arguments without the program's name, there from the first `draw`.
+pub fn App.launch_args<Msg>(app: App<Msg>) -> Vec<str> { app.inputs.launch_args.clone() }
+
+pub fn App.has_launch_arg<Msg>(app: App<Msg>, flag: str) -> bool {
+    let prefix = "${flag}="
+    for i in 0..app.inputs.launch_args.len() {
+        if app.inputs.launch_args[i] == flag || app.inputs.launch_args[i].starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// The value of `-flag value` or `-flag=value`.
+pub fn App.launch_arg_value<Msg>(app: App<Msg>, flag: str) -> Option<str> {
+    let prefix = "${flag}="
+    let n = app.inputs.launch_args.len()
+    for i in 0..n {
+        let a = app.inputs.launch_args[i].clone()
+        if a == flag && i + 1u64 < n { return .Some(app.inputs.launch_args[i + 1u64].clone()) }
+        if a.starts_with(prefix) { return .Some(a[prefix.len()..a.len()].clone()) }
+    }
+    .None
+}
+
+/// Returns the submitted text from `fx.prompt(key, ...)` on the frame the user confirms.
+pub fn App.prompt_done<Msg>(app: App<Msg>, key: str) -> Option<str> {
+    if app.inputs.consumed { return .None }
+    for i in 0..app.inputs.prompt_results.len() {
+        if app.inputs.prompt_results[i].key == key {
+            return .Some(app.inputs.prompt_results[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns `.Some(true)` when notification permission is granted or `.Some(false)` when refused.
+pub fn App.notify_permission_changed<Msg>(app: App<Msg>) -> Option<bool> {
+    if !app.inputs.consumed && app.inputs.notify_auth_changed {
+        return .Some(app.inputs.notify_auth_granted)
+    }
+    .None
+}
+
+/// Returns `true` if notification permission has been refused by the user.
+pub fn App.notify_permission_denied<Msg>(app: App<Msg>) -> bool {
+    app.inputs.notify_auth_denied
+}
+
+/// What `fx.save_win_state` kept, once, in the first `draw` of the first window. Later windows start fresh.
+pub fn App.win_state_loaded<Msg>(app: App<Msg>) -> Option<str> {
+    if app.inputs.consumed { return .None }
+    if app.inputs.win_state_loaded is .Some(s) { return .Some(s.clone()) }
+    .None
+}
+
+pub fn App.title<Msg>(mut app: App<Msg>, title: str) {
+    app.plan.app_title = title.clone()
+}
+
+pub fn App.subtitle<Msg>(mut app: App<Msg>, subtitle: str) {
+    app.plan.app_subtitle = subtitle.clone()
+}
+
+pub fn App.tint<Msg>(mut app: App<Msg>, color: Color) {
+    app.plan.has_tint = true
+    app.plan.tint = color
+}
+
+/// iPhone: the tab bar shrinks to a button while the page scrolls down, as with SwiftUI's
+/// `tabBarMinimizeBehavior(.onScrollDown)`. Without this it stays as it is, which is UIKit's default.
+pub fn App.tab_bar_shrinks<Msg>(mut app: App<Msg>) {
+    app.plan.tab_bar_shrinks = true
+}
+
+pub fn App.emit<Msg>(mut app: App<Msg>, move msg: Msg) {
+    app.emitted.push(move msg)
+}
+
+pub fn App.is_mac<Msg>(app: App<Msg>) -> bool { app.inputs.platform == PLATFORM_MACOS }
+pub fn App.is_ios<Msg>(app: App<Msg>) -> bool { app.inputs.platform != PLATFORM_MACOS }
+pub fn App.is_compact<Msg>(app: App<Msg>) -> bool { app.inputs.is_compact }
+/// Whether the previous iOS render used a split view and the current width is regular. Always false on Mac.
+pub fn App.is_split<Msg>(app: App<Msg>) -> bool { app.inputs.is_split_showing_both }
+pub fn App.is_light_mode<Msg>(app: App<Msg>) -> bool { app.inputs.is_light_mode }
+
+pub fn App.on_startup<Msg>(mut app: App<Msg>, move msg: Msg) {
+    if !app.inputs.consumed && app.inputs.is_startup {
+        app.emitted.push(move msg)
+    }
+}
+
+/// Commands delivered to this window on the first draw of this frame.
+pub fn App.media_commands<Msg>(app: App<Msg>) -> Vec<MediaCommand> {
+    if app.inputs.consumed { return Vec.new() }
+    app.inputs.media.commands.clone()
+}
+
+/// Emit one message per command, preserving duplicates and native delivery order.
+pub fn App.on_media_command<Msg>(mut app: App<Msg>, map: (MediaCommand) -> Msg) {
+    if app.inputs.consumed { return }
+    for cmd in app.inputs.media.commands { app.emitted.push(map(cmd)) }
+}
+
+/// Latest save_data result for this key in the current pass.
+pub fn App.data_saved<Msg>(app: App<Msg>, key: str) -> Option<DataSaveResult> {
+    if app.inputs.consumed && !app.inputs.fresh_loads { return .None }
+    let i = app.inputs.storage.saves.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if app.inputs.storage.saves[i].key == key { return .Some(app.inputs.storage.saves[i].clone()) }
+    }
+    .None
+}
+
+/// Latest load_data result for this key in the current pass.
+pub fn App.data_read<Msg>(app: App<Msg>, key: str) -> Option<DataLoadResult> {
+    if app.inputs.consumed && !app.inputs.fresh_loads { return .None }
+    let i = app.inputs.storage.reads.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if app.inputs.storage.reads[i].key == key { return .Some(app.inputs.storage.reads[i].clone()) }
+    }
+    .None
+}
+
+pub fn App.data_loaded<Msg>(app: App<Msg>, key: str) -> Option<str> {
+    if app.inputs.consumed && !app.inputs.fresh_loads { return .None }
+    for i in 0..app.inputs.loaded_data.len() {
+        if app.inputs.loaded_data[i].key == key {
+            return .Some(app.inputs.loaded_data[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn App.defaults_loaded<Msg>(app: App<Msg>, key: str) -> Option<str> {
+    if app.inputs.consumed && !app.inputs.fresh_loads { return .None }
+    for i in 0..app.inputs.loaded_defaults.len() {
+        if app.inputs.loaded_defaults[i].key == key {
+            return .Some(app.inputs.loaded_defaults[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn App.net_done<Msg>(app: App<Msg>, key: str) -> Option<NetResult> {
+    if app.inputs.consumed && !app.inputs.fresh_loads { return .None }
+    for i in 0..app.inputs.net_results.len() {
+        if app.inputs.net_results[i].key == key {
+            return .Some(app.inputs.net_results[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn App.photo_picked<Msg>(app: App<Msg>, key: str) -> Option<str> {
+    if app.inputs.consumed { return .None }
+    if app.inputs.photo_key == key && app.inputs.photo_path.len() > 0u64 {
+        return .Some(app.inputs.photo_path.clone())
+    }
+    .None
+}
+
+pub fn App.file_exported<Msg>(app: App<Msg>, key: str) -> Option<str> {
+    if app.inputs.consumed { return .None }
+    let i = app.inputs.exported_files.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if app.inputs.exported_files[i].key == key {
+            return .Some(app.inputs.exported_files[i].value.clone())
+        }
+    }
+    if app.inputs.export_key == key && app.inputs.export_path.len() > 0u64 {
+        return .Some(app.inputs.export_path.clone())
+    }
+    .None
+}
+
+/// Returns the chosen path from `fx.open_file(key, ...)` / `fx.open_folder(key, ...)`.
+pub fn App.file_opened<Msg>(app: App<Msg>, key: str) -> Option<str> {
+    if app.inputs.consumed { return .None }
+    for i in 0..app.inputs.opened_file_lists.len() {
+        if app.inputs.opened_file_lists[i].key == key && app.inputs.opened_file_lists[i].values.len() > 0u64 {
+            return .Some(app.inputs.opened_file_lists[i].values[0].clone())
+        }
+    }
+    for i in 0..app.inputs.opened_files.len() {
+        if app.inputs.opened_files[i].key == key && app.inputs.opened_files[i].value.len() > 0u64 {
+            return .Some(app.inputs.opened_files[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns all chosen paths from `fx.open_files(key, ...)` intact (no 4 KB cap and safe with
+/// newlines inside filenames).
+pub fn App.files_opened<Msg>(app: App<Msg>, key: str) -> Option<Vec<str>> {
+    if app.inputs.consumed { return .None }
+    for i in 0..app.inputs.opened_file_lists.len() {
+        if app.inputs.opened_file_lists[i].key == key && app.inputs.opened_file_lists[i].values.len() > 0u64 {
+            return .Some(app.inputs.opened_file_lists[i].values.clone())
+        }
+    }
+    for i in 0..app.inputs.opened_files.len() {
+        if app.inputs.opened_files[i].key == key && app.inputs.opened_files[i].value.len() > 0u64 {
+            let raw = std.bytes.of_str(app.inputs.opened_files[i].value)
+            let out: Vec<str> = Vec.new()
+            let start: u64 = 0u64
+            let n = raw.len()
+            for j in 0..=n {
+                if j == n || raw[j] == 10u8 {
+                    if j > start {
+                        let seg: Vec<u8> = Vec.with_capacity(j - start)
+                        for k in start..j { seg.push(raw[k]) }
+                        out.push(bytes_to_str_lossy(seg.view_of(), seg.len()))
+                    }
+                    start = j + 1u64
+                }
+            }
+            if out.len() > 0u64 { return .Some(out) }
+        }
+    }
+    .None
+}
+
+/// Returns the chosen destination path from `fx.save_file(key, title, suggested_name)`.
+pub fn App.file_saved<Msg>(app: App<Msg>, key: str) -> Option<str> {
+    if app.inputs.consumed { return .None }
+    for i in 0..app.inputs.saved_files.len() {
+        if app.inputs.saved_files[i].key == key && app.inputs.saved_files[i].value.len() > 0u64 {
+            return .Some(app.inputs.saved_files[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the latest payload posted from a background thread via `bloodkit.post_wake(key, payload)`.
+pub fn App.wake_message<Msg>(app: App<Msg>, key: str) -> Option<str> {
+    if app.inputs.consumed { return .None }
+    let h = fnv1a_u32(key)
+    let found = false
+    let latest: str = ""
+    for i in 0..app.inputs.wake_msgs.len() {
+        if app.inputs.wake_msgs[i].tag == h {
+            latest = app.inputs.wake_msgs[i].payload.clone()
+            found = true
+        }
+    }
+    if found { .Some(latest) } else { .None }
+}
+
+/// Returns every payload posted via `bloodkit.post_wake(key, payload)` since the previous frame, in FIFO order.
+pub fn App.wake_messages<Msg>(app: App<Msg>, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if app.inputs.consumed { return out }
+    let h = fnv1a_u32(key)
+    for i in 0..app.inputs.wake_msgs.len() {
+        if app.inputs.wake_msgs[i].tag == h {
+            out.push(app.inputs.wake_msgs[i].payload.clone())
+        }
+    }
+    out
+}
+
+/// Returns the latest `(arg, payload)` posted via `bloodkit.post_wake_tag(tag, arg, payload)`.
+pub fn App.wake_tag<Msg>(app: App<Msg>, tag: u32) -> Option<(u32, str)> {
+    if app.inputs.consumed { return .None }
+    let found = false
+    let arg_out: u32 = 0u32
+    let latest: str = ""
+    for i in 0..app.inputs.wake_msgs.len() {
+        if app.inputs.wake_msgs[i].tag == tag {
+            arg_out = app.inputs.wake_msgs[i].arg
+            latest = app.inputs.wake_msgs[i].payload.clone()
+            found = true
+        }
+    }
+    if found { .Some((arg_out, latest)) } else { .None }
+}
+
+pub fn App.time_changed<Msg>(app: App<Msg>) -> bool {
+    !app.inputs.consumed && app.inputs.time_changed
+}
+
+/// Binds the active tab / sidebar destination ID directly (`mut win.tab`).
+pub fn App.active_destination<Msg>(mut app: App<Msg>, mut dest_id: str) {
+    if !app.inputs.consumed {
+        if app.inputs.swap_nav_tab {
+            std.mem.swap(mut dest_id, mut app.inputs.tab_selected_id)
+            app.inputs.swap_nav_tab = false
+        } else if app.inputs.tab_selected_id.len() > 0u64 && app.inputs.tab_selected_id != dest_id {
+            dest_id = app.inputs.tab_selected_id.clone()
+            app.binding_changed = true
+        } else if app.inputs.sidebar_selected_id.len() > 0u64 && app.inputs.sidebar_selected_id != dest_id {
+            dest_id = app.inputs.sidebar_selected_id.clone()
+            app.binding_changed = true
+        }
+    }
+    if ui_dev_tab(app.inputs, mut dest_id) { app.binding_changed = true }
+    app.plan.active_dest_id = dest_id.clone()
+}
+
+/// Binds a multi-level `NavPath` directly so interactive UIKit swipe-back updates `win.path`.
+pub fn App.nav_path<Msg>(mut app: App<Msg>, mut path: NavPath) {
+    if !app.inputs.consumed && app.inputs.nav_popped {
+        // A tab may now be showing the detail beside the list, or may have folded it onto the stack.
+        // UIKit reports one event per removed page. Its absolute depths belong to the old layout.
+        let shown = app.inputs.nav_shown_depth
+        let depth = app.inputs.nav_new_depth
+        if app.inputs.nav_pop_tabs.len() > 0u64 {
+            // Before active_destination, the caller still has the previously bound path.
+            let tab = if app.plan.active_dest_id.len() > 0u64 { app.plan.active_dest_id.clone() } else { app.inputs.nav_path_tab.clone() }
+            let backs = std.mem.take(mut app.inputs.nav_pop_tabs)
+            let count = 0u64
+            for id in backs {
+                if id == tab { count = count + 1u64 } else { app.inputs.nav_pop_tabs.push(id.clone()) }
+            }
+            app.inputs.nav_popped = app.inputs.nav_pop_tabs.len() > 0u64
+            depth = if path.depth() > count { path.depth() - count } else { 0u64 }
+        } else if path.depth() > shown && shown > depth { depth = path.depth() - (shown - depth) }
+        if path.depth() > depth {
+            path.pop_to_depth(depth)
+            app.binding_changed = true
+        }
+    }
+    if ui_dev_path(app.inputs, mut path) { app.binding_changed = true }
+    ui_dev_note_path(mut app.plan.dev, path)
+}
+
+/// Declares a keyboard shortcut that also automatically generates a native macOS menu command.
+pub fn App.shortcut<Msg>(mut app: App<Msg>, key: str, mods: u32, menu_title: str, move msg: Msg) {
+    let sc_id = "sc_${key}_${mods}_${menu_title}"
+    let mid = 0x51000000u32 | (fnv1a_u32(sc_id) & 0x00FFFFFFu32)
+    app.plan.shortcuts.push(UiShortcutPlan {
+        id: sc_id,
+        key: key.clone(),
+        mods,
+        menu_title: menu_title.clone(),
+        menu_id: mid,
+    })
+    if !app.inputs.consumed {
+        let hit_menu = app.inputs.menu_action_id == mid
+        let hit_key = app.inputs.shortcut_key == key && (app.inputs.shortcut_mods & (MOD_CMD | MOD_SHIFT | MOD_ALT | MOD_CTRL)) == (mods & (MOD_CMD | MOD_SHIFT | MOD_ALT | MOD_CTRL))
+        if hit_menu || hit_key {
+            app.emitted.push(move msg)
+        }
+    }
+}
+
+// --- Native macOS Menu Bar Scope (`app.menu("Plant") { m => ... }`) ---
+
+pub struct MenuBarScope<Msg> {
+    pub menu_title: str
+    pub items: Vec<UiMenuBarItemPlan>
+    pub inputs: UiFrameInputs
+    pub emitted: Vec<Msg>
+}
+
+pub fn MenuBarScope.item_ex<Msg>(
+    mut m: MenuBarScope<Msg>,
+    title: str,
+    symbol: str,
+    key: str,
+    mods: u32,
+    enabled: bool,
+    checked: bool,
+    move msg: Msg
+) {
+    let idx = m.items.len()
+    let mid = 0x56000000u32 | (fnv1a_u32("${m.menu_title}::${idx}::${title}") & 0x00FFFFFFu32)
+    m.items.push(UiMenuBarItemPlan {
+        title: title.clone(),
+        symbol: symbol.clone(),
+        key: key.clone(),
+        mods,
+        enabled,
+        checked,
+        is_separator: false,
+        menu_id: mid,
+    })
+    if !m.inputs.consumed && enabled {
+        let hit_menu = m.inputs.menu_action_id == mid
+        let mod_mask = MOD_CMD | MOD_SHIFT | MOD_ALT | MOD_CTRL
+        let hit_key = key.len() > 0u64 && m.inputs.shortcut_key == key && (m.inputs.shortcut_mods & mod_mask) == (mods & mod_mask)
+        if hit_menu || hit_key {
+            m.emitted.push(move msg)
+        }
+    }
+}
+
+pub fn MenuBarScope.item<Msg>(mut m: MenuBarScope<Msg>, title: str, key: str, mods: u32, enabled: bool, move msg: Msg) {
+    m.item_ex(title, "", key, mods, enabled, false, move msg)
+}
+
+pub fn MenuBarScope.checked_item<Msg>(mut m: MenuBarScope<Msg>, title: str, key: str, mods: u32, enabled: bool, checked: bool, move msg: Msg) {
+    m.item_ex(title, "", key, mods, enabled, checked, move msg)
+}
+
+pub fn MenuBarScope.separator<Msg>(mut m: MenuBarScope<Msg>) {
+    m.items.push(UiMenuBarItemPlan {
+        title: "",
+        symbol: "",
+        key: "",
+        mods: 0u32,
+        enabled: true,
+        checked: false,
+        is_separator: true,
+        menu_id: 0u32,
+    })
+}
+
+/// Declares or extends a native macOS menu bar menu (`"File"`, `"Edit"`, `"View"`, or any custom
+/// top-level menu like `"Plant"`). Items support key equivalents, enabled state, and checkmarks.
+/// If any menu item declares `Cmd+N`, it takes precedence over BloodKit's default `"New Window"`
+/// shortcut (which moves to `Opt+Cmd+N`).
+@inline
+pub fn App.menu<Msg>(
+    mut app: App<Msg>,
+    title: str,
+    body: (mut MenuBarScope<Msg>) -> () from { body }
+) {
+    let scope = MenuBarScope<Msg> {
+        menu_title: title.clone(),
+        items: Vec.new(),
+        inputs: app.inputs.clone(),
+        emitted: Vec.new(),
+    }
+    body(mut scope)
+    for m in move scope.emitted { app.emitted.push(move m) }
+    // Merge into existing menu of the same title if declared across multiple calls
+    for i in 0..app.plan.menus.len() {
+        if app.plan.menus[i].title == title {
+            for it in move scope.items { app.plan.menus[i].items.push(move it) }
+            return
+        }
+    }
+    app.plan.menus.push(UiMenuBarPlan { title: title.clone(), items: move scope.items })
+}
+
+// --- Menu Scope ---
+
+pub struct Menu<Msg> {
+    pub options: Vec<UiMenuOptionPlan>
+    pub menu_action_id: u32
+    pub consumed: bool
+    pub emitted: Vec<Msg>
+    pub prefix: str
+}
+
+pub fn Menu.option<Msg>(mut m: Menu<Msg>, label: str, checked: bool, move msg: Msg) {
+    m.option_ex(label, "", checked, false, false, move msg)
+}
+
+pub fn Menu.option_ex<Msg>(
+    mut m: Menu<Msg>,
+    label: str,
+    symbol: str,
+    checked: bool,
+    disabled: bool,
+    destructive: bool,
+    move msg: Msg
+) {
+    let idx = m.options.len()
+    let item_id = 0x52000000u32 | (fnv1a_u32("${m.prefix}_${idx}_${label}") & 0x00FFFFFFu32)
+    m.options.push(UiMenuOptionPlan {
+        item_id,
+        label: label.clone(),
+        symbol: symbol.clone(),
+        checked,
+        disabled,
+        destructive,
+        is_separator: false,
+    })
+    if !m.consumed && !disabled && m.menu_action_id == item_id {
+        m.emitted.push(move msg)
+    }
+}
+
+pub fn Menu.separator<Msg>(mut m: Menu<Msg>) {
+    m.options.push(UiMenuOptionPlan {
+        item_id: 0u32,
+        label: "",
+        symbol: "",
+        checked: false,
+        disabled: false,
+        destructive: false,
+        is_separator: true,
+    })
+}
+
+// --- Canvas Scope (for `s.canvas(id, height, ax_label)`) ---
+
+pub struct CanvasScope {
+    pub cmds: Vec<UiCanvasDraw>
+    pub width: f32
+    pub height: f32
+}
+
+pub fn CanvasScope.rect(mut cv: CanvasScope, x: f32, y: f32, w: f32, h: f32, radius: f32, tint: UiTint) {
+    cv.cmds.push(UiCanvasDraw { kind: UI_CV_RECT, x, y, w, h, radius, stroke: 0.0, font_size: 0.0, weight: 400u32, tint, text: "" })
+}
+
+pub fn CanvasScope.line(mut cv: CanvasScope, x1: f32, y1: f32, x2: f32, y2: f32, stroke: f32, tint: UiTint) {
+    cv.cmds.push(UiCanvasDraw { kind: UI_CV_LINE, x: x1, y: y1, w: x2, h: y2, radius: 0.0, stroke, font_size: 0.0, weight: 400u32, tint, text: "" })
+}
+
+pub fn CanvasScope.circle(mut cv: CanvasScope, cx: f32, cy: f32, r: f32, tint: UiTint) {
+    cv.cmds.push(UiCanvasDraw { kind: UI_CV_CIRCLE, x: cx, y: cy, w: r, h: r, radius: r, stroke: 0.0, font_size: 0.0, weight: 400u32, tint, text: "" })
+}
+
+/// One line of text that starts at `x`. `y` is the top of its line box, which is `size * 1.3` high. It is not the baseline or
+/// the middle. The other `cv.text_*` calls place `y` the same way.
+pub fn CanvasScope.text(mut cv: CanvasScope, text: str, x: f32, y: f32, size: f32, weight: u32, tint: UiTint) {
+    cv.cmds.push(UiCanvasDraw { kind: UI_CV_TEXT, x, y, w: 0.0, h: 0.0, radius: 0.0, stroke: 0.0, font_size: size, weight, tint, text: text.clone() })
+}
+
+/// Text that ends at `right_x`, by its real width in the font. `y` is the top of its `size * 1.3` line box, as in `cv.text`.
+pub fn CanvasScope.text_right(mut cv: CanvasScope, text: str, right_x: f32, y: f32, size: f32, weight: u32, tint: UiTint) {
+    cv.cmds.push(UiCanvasDraw { kind: UI_CV_TEXT_RIGHT, x: right_x, y, w: 0.0, h: 0.0, radius: 0.0, stroke: 0.0, font_size: size, weight, tint, text: text.clone() })
+}
+
+/// Text with its middle at `center_x`, by its real width in the font. `y` is the top of its `size * 1.3` line box, as in `cv.text`.
+pub fn CanvasScope.text_center(mut cv: CanvasScope, text: str, center_x: f32, y: f32, size: f32, weight: u32, tint: UiTint) {
+    cv.cmds.push(UiCanvasDraw { kind: UI_CV_TEXT_CENTER, x: center_x, y, w: 0.0, h: 0.0, radius: 0.0, stroke: 0.0, font_size: size, weight, tint, text: text.clone() })
+}
+
+/// Text that starts at `x` and is cut with `...` if it is wider than `max_w`. It never ends past `x + max_w`, and draws nothing
+/// if even the `...` has no room. `y` is the top of its `size * 1.3` line box, as in `cv.text`.
+pub fn CanvasScope.text_fit(mut cv: CanvasScope, text: str, x: f32, y: f32, max_w: f32, size: f32, weight: u32, tint: UiTint) {
+    cv.cmds.push(UiCanvasDraw { kind: UI_CV_TEXT_FIT, x, y, w: max_w, h: 0.0, radius: 0.0, stroke: 0.0, font_size: size, weight, tint, text: text.clone() })
+}
+
+// --- Row Scope (virtualised: only constructed for visible rows!) ---
+
+/// Lightweight per-row input slice (zero Vecs, zero wasted allocations on scroll frames).
+pub struct UiRowInputs {
+    pub consumed: bool
+    pub clicked_id: str
+    pub double_clicked_id: str
+    pub swipe_row_hash: u32
+    pub swipe_action_hash: u32
+    pub menu_action_id: u32
+    /// Up or Down leads to this row, in a list that keeps its own selection: do what a tap does
+    pub key_pick: bool
+}
+
+pub struct Row<Msg> {
+    pub index: u64
+    pub plan: UiRowPlan
+    pub col_prefix: str
+    pub inputs: UiRowInputs
+    pub emitted: Vec<Msg>
+}
+
+pub fn Row.id<Msg>(mut r: Row<Msg>, id: str) {
+    r.plan.id = id.clone()
+    r.plan.full_id = "${r.col_prefix}::${id}"
+}
+
+pub fn Row.icon<Msg>(mut r: Row<Msg>, symbol: str, tint: UiTint) {
+    r.plan.icon_symbol = symbol.clone()
+    r.plan.icon_tint = tint
+    r.plan.image_plain = false
+    r.plan.has_image = false
+}
+
+/// Displays an async off-main-thread downsampled thumbnail image on the row, falling back to
+/// `placeholder_symbol` until loaded or when `path` is empty.
+pub fn Row.image<Msg>(mut r: Row<Msg>, path: str, placeholder_symbol: str) {
+    r.image_tinted(path, placeholder_symbol, .Gray)
+    r.plan.image_plain = true
+}
+
+pub fn Row.image_tinted<Msg>(mut r: Row<Msg>, path: str, placeholder_symbol: str, tint: UiTint) {
+    r.plan.image_path = path.clone()
+    r.plan.icon_symbol = if placeholder_symbol.len() > 0u64 { placeholder_symbol.clone() } else { "photo" }
+    r.plan.icon_tint = tint
+    r.plan.image_plain = false
+    r.plan.has_image = true
+}
+
+/// Displays an async thumbnail image (local file or `http(s)://` URL) with custom size & corner radius.
+pub fn Row.image_ex<Msg>(mut r: Row<Msg>, path_or_url: str, size_pt: f32, radius_pt: f32, placeholder_symbol: str) {
+    r.plan.image_path = path_or_url.clone()
+    r.plan.image_size = if size_pt > 8.0 { size_pt } else { 0.0 }
+    r.plan.image_radius = if radius_pt >= 0.0 { radius_pt } else { 6.0 }
+    r.plan.icon_symbol = if placeholder_symbol.len() > 0u64 { placeholder_symbol.clone() } else { "photo" }
+    r.plan.icon_tint = .Gray
+    r.plan.image_plain = false
+    r.plan.has_image = true
+}
+
+/// Displays a pre-loaded GPU texture handle ID on the row.
+pub fn Row.image_tex<Msg>(mut r: Row<Msg>, tex_id: u32, size_pt: f32, radius_pt: f32, placeholder_symbol: str) {
+    r.plan.image_tex_id = tex_id
+    r.plan.image_size = if size_pt > 8.0 { size_pt } else { 0.0 }
+    r.plan.image_radius = if radius_pt >= 0.0 { radius_pt } else { 6.0 }
+    r.plan.icon_symbol = if placeholder_symbol.len() > 0u64 { placeholder_symbol.clone() } else { "photo" }
+    r.plan.icon_tint = .Gray
+    r.plan.image_plain = false
+    r.plan.has_image = true
+}
+
+pub fn Row.title<Msg>(mut r: Row<Msg>, title: str) {
+    r.plan.title = title.clone()
+}
+
+pub fn Row.subtitle<Msg>(mut r: Row<Msg>, subtitle: str) {
+    r.plan.subtitle = subtitle.clone()
+}
+
+/// How many lines the title may take, 0 for as many as it needs. An iPhone's rows wrap by themselves, so there this only
+/// limits them; a Mac row stays on one line without it. The row is as high as its text and picture ask for, so the rows of
+/// the list may differ; it stays quick at any length, as only rows on screen are measured.
+pub fn Row.title_lines<Msg>(mut r: Row<Msg>, max: u32) {
+    r.plan.title_lines = if max > 999u32 { 0i32 } else { max.to_i32() }
+}
+
+/// `title_lines` for the subtitle.
+pub fn Row.subtitle_lines<Msg>(mut r: Row<Msg>, max: u32) {
+    r.plan.subtitle_lines = if max > 999u32 { 0i32 } else { max.to_i32() }
+}
+
+pub fn Row.value<Msg>(mut r: Row<Msg>, value: str) {
+    r.plan.value = value.clone()
+}
+
+pub fn Row.badge<Msg>(mut r: Row<Msg>, symbol: str, tint: UiTint) {
+    r.plan.badge_symbol = symbol.clone()
+    r.plan.badge_tint = tint
+}
+
+pub fn Row.chevron<Msg>(mut r: Row<Msg>, show: bool) {
+    r.plan.show_chevron = show
+}
+
+pub fn Row.selected<Msg>(mut r: Row<Msg>, is_selected: bool) {
+    r.plan.selected = is_selected
+    r.plan.can_select = true
+}
+
+/// Sets a macOS table cell value by column name (never positional!).
+pub fn Row.cell<Msg>(mut r: Row<Msg>, col_name: str, text: str) {
+    r.plan.cells.push(UiCellPlan { col_name: col_name.clone(), text: text.clone() })
+}
+
+/// Adds an inline action button inside the row (e.g. `"Water"`).
+pub fn Row.inline_button<Msg>(mut r: Row<Msg>, label: str, symbol: str, tint: UiTint, move msg: Msg) {
+    let bid = "${r.plan.full_id}::btn"
+    r.plan.inline_btn_id = bid.clone()
+    r.plan.inline_btn_label = label.clone()
+    r.plan.inline_btn_symbol = symbol.clone()
+    r.plan.inline_btn_tint = tint
+    if !r.inputs.consumed && r.inputs.clicked_id == bid {
+        r.emitted.push(move msg)
+    }
+}
+
+/// Adds a trailing swipe action in **UIKit's exact order** (first action listed sits at the
+/// trailing edge and answers full swipe). Also added to the row's Mac right-click menu.
+pub fn Row.swipe_trailing<Msg>(mut r: Row<Msg>, title: str, symbol: str, role: UiButtonRole, tint: UiTint, move msg: Msg) {
+    let act_idx = r.plan.swipes.len()
+    let aid = "t_${act_idx}_${title}"
+    let mid = 0x53000000u32 | (fnv1a_u32("${r.plan.full_id}::${aid}") & 0x00FFFFFFu32)
+    r.plan.swipes.push(UiSwipePlan {
+        action_id: aid.clone(),
+        title: title.clone(),
+        symbol: symbol.clone(),
+        role,
+        tint,
+        leading: false,
+        menu_id: mid,
+    })
+    if !r.inputs.consumed {
+        let hit_swipe = r.inputs.swipe_row_hash == fnv1a_u32(r.plan.full_id) && r.inputs.swipe_action_hash == fnv1a_u32(aid)
+        let hit_menu = r.inputs.menu_action_id == mid
+        if hit_swipe || hit_menu {
+            r.emitted.push(move msg)
+        }
+    }
+}
+
+/// Adds a leading swipe action in **UIKit's exact order** (first action listed sits at the
+/// leading edge and answers full swipe). Also added to the row's Mac right-click menu.
+pub fn Row.swipe_leading<Msg>(mut r: Row<Msg>, title: str, symbol: str, tint: UiTint, move msg: Msg) {
+    let act_idx = r.plan.swipes.len()
+    let aid = "l_${act_idx}_${title}"
+    let mid = 0x53000000u32 | (fnv1a_u32("${r.plan.full_id}::${aid}") & 0x00FFFFFFu32)
+    r.plan.swipes.push(UiSwipePlan {
+        action_id: aid.clone(),
+        title: title.clone(),
+        symbol: symbol.clone(),
+        role: .Plain,
+        tint,
+        leading: true,
+        menu_id: mid,
+    })
+    if !r.inputs.consumed {
+        let hit_swipe = r.inputs.swipe_row_hash == fnv1a_u32(r.plan.full_id) && r.inputs.swipe_action_hash == fnv1a_u32(aid)
+        let hit_menu = r.inputs.menu_action_id == mid
+        if hit_swipe || hit_menu {
+            r.emitted.push(move msg)
+        }
+    }
+}
+
+pub fn Row.context_action<Msg>(mut r: Row<Msg>, title: str, symbol: str, role: UiButtonRole, move msg: Msg) {
+    let act_idx = r.plan.context_actions.len()
+    let aid = "c_${act_idx}_${title}"
+    let mid = 0x54000000u32 | (fnv1a_u32("${r.plan.full_id}::${aid}") & 0x00FFFFFFu32)
+    r.plan.context_actions.push(UiSwipePlan {
+        action_id: aid,
+        title: title.clone(),
+        symbol: symbol.clone(),
+        role,
+        tint: .Default,
+        leading: false,
+        menu_id: mid,
+    })
+    if !r.inputs.consumed && r.inputs.menu_action_id == mid {
+        r.emitted.push(move msg)
+    }
+}
+
+pub fn Row.on_tap<Msg>(mut r: Row<Msg>, move msg: Msg) {
+    if !r.inputs.consumed && (r.inputs.key_pick || r.inputs.clicked_id == r.plan.full_id) {
+        r.emitted.push(move msg)
+    }
+}
+
+pub fn Row.on_double_tap<Msg>(mut r: Row<Msg>, move msg: Msg) {
+    if !r.inputs.consumed && r.inputs.double_clicked_id == r.plan.full_id {
+        r.emitted.push(move msg)
+    }
+}
+
+// --- Collection Scope (virtualised 100k+ list / sectioned list / Mac multi-column table) ---
+
+pub struct Collection<Msg> {
+    pub plan: UiCollectionPlan
+    pub inputs: UiFrameInputs
+    pub emitted: Vec<Msg>
+    pub binding_changed: bool
+    pub bound_sel_active: bool
+    pub bound_sel_ids: Vec<str>
+    pub visible_row_ids: Vec<str>
+    pub full_row_ids: Vec<str>
+    pub clicked_row_id: str
+    pub click_mods: u32
+    pub clicked_row: i64
+    pub bound_anchor: str
+    pub key: UiKeyWork
+    pub key_msgs: Vec<Msg>
+    /// The messages of the row built for `key.top_match`
+    pub key_top_msgs: Vec<Msg>
+    /// The scroll of the page this list is in, and how far down that page the next section starts
+    pub metric: UiScrollMetric
+    pub next_y: f64
+    /// What that section stands below there (`UI_ABOVE_*`)
+    pub above: u32
+    /// Which time the list is being described in this frame (`ui_collection_again`), and its plan from the first time
+    pub pass: u32
+    pub kept: Option<UiCollectionPlan>
+    pub kept_y: f64
+    pub kept_above: u32
+    pub gives_ids: bool
+    pub moves: bool
+    pub moved: UiResolvedReorder
+    pub move_msgs: Vec<Msg>
+}
+
+/// A list is described once a frame. Only in the frame a row is picked up or dropped may it be described again: to
+/// learn the ids of the rows out of sight, and then to ask `on_reorder` for its messages. So those may stand before or
+/// after the rows, and `id_at` is not needed.
+priv const UI_PASS_FIRST: u32 = 0u32
+priv const UI_PASS_IDS: u32   = 1u32
+priv const UI_PASS_ROWS: u32  = 2u32
+priv const UI_PASS_MOVE: u32  = 3u32
+
+pub fn Collection.column<Msg>(mut c: Collection<Msg>, name: str, width: f32, min_width: f32) {
+    c.plan.columns.push(UiColumnPlan { name: name.clone(), width, min_width })
+}
+
+pub fn Collection.sort<Msg>(mut c: Collection<Msg>, mut col_name: str, mut asc: bool) {
+    if !c.inputs.consumed && c.inputs.sort_clicked_collection == c.plan.id && c.inputs.sort_clicked_col.len() > 0u64 {
+        if col_name == c.inputs.sort_clicked_col {
+            asc = !asc
+        } else {
+            col_name = c.inputs.sort_clicked_col.clone()
+            asc = true
+        }
+        c.binding_changed = true
+    }
+    if ui_dev_sort(c.inputs, c.plan.id, mut col_name, mut asc) { c.binding_changed = true }
+    c.plan.has_sort = true
+    c.plan.sort_col = col_name.clone()
+    c.plan.sort_asc = asc
+}
+
+/// Computes the visible row range `[first, end)` for a virtualised list using the retained
+/// scroll offset & measured Dynamic Type row height so only visible rows run their closure.
+pub fn ui_visible_range(total_count: u64, offset_y: f64, viewport_h: f32, row_h: f32) -> (u64, u64) {
+    ui_visible_range_overscan(total_count, offset_y, viewport_h, row_h, 0.0, 0.0)
+}
+
+/// Computes the visible row range `[first, end)` including optional tiled-scroll directional lookahead
+/// (`overscan_top`, `overscan_bottom` in points) so fast flicks never miss a lookahead tile strip.
+/// `offset_y` is how far the list's top is above the screen's, and is below zero for a list further down.
+pub fn ui_visible_range_overscan(
+    total_count: u64,
+    offset_y: f64,
+    viewport_h: f32,
+    row_h: f32,
+    overscan_top: f32,
+    overscan_bottom: f32
+) -> (u64, u64) {
+    if total_count == 0u64 { return (0u64, 0u64) }
+    let rh = if row_h > 12.0 { row_h.to_f64() } else { 44.0 }
+    let pad_top = if overscan_top > 0.0 { overscan_top.to_f64() } else { rh * 3.0 }
+    let pad_bot = if overscan_bottom > 0.0 { overscan_bottom.to_f64() } else { rh * 6.0 }
+    let y0 = offset_y - pad_top
+    let first: u64 = if y0 > 0.0 { (y0 / rh).to_u64() } else { 0u64 }
+    let y1 = offset_y + viewport_h.to_f64() + pad_bot
+    if y1 <= 0.0 { return (0u64, 0u64) }
+    let end_raw = (y1 / rh).to_u64() + 2u64
+    let end = if end_raw < total_count { end_raw } else { total_count }
+    let safe_first = if first < end { first } else { end }
+    (safe_first, end)
+}
+
+pub fn ui_collection_begin_row<Msg>(c: Collection<Msg>, sec_id: str, idx: u64) -> Row<Msg> {
+    let default_id = "${sec_id}_${idx}"
+    let prefix = if sec_id.len() > 0u64 { "${c.plan.id}::${sec_id}" } else { c.plan.id.clone() }
+    let full_id = "${prefix}::${default_id}"
+    let is_sel = false
+    if c.bound_sel_active && c.pass == UI_PASS_FIRST {
+        for i in 0..c.bound_sel_ids.len() {
+            if c.bound_sel_ids[i] == default_id { is_sel = true; break }
+        }
+    }
+    Row {
+        index: idx,
+        plan: UiRowPlan {
+            index: idx,
+            id: default_id,
+            full_id,
+            icon_symbol: "",
+            icon_tint: .Default,
+            image_path: "",
+            image_size: 0.0,
+            image_radius: -1.0,
+            image_tex_id: 0u32,
+            image_plain: false,
+            has_image: false,
+            title: "",
+            subtitle: "",
+            title_lines: UI_LINES_UNSET,
+            subtitle_lines: UI_LINES_UNSET,
+            value: "",
+            badge_symbol: "",
+            badge_tint: .Orange,
+            show_chevron: false,
+            selected: is_sel,
+            can_select: false,
+            cells: Vec.new(),
+            inline_btn_id: "",
+            inline_btn_label: "",
+            inline_btn_symbol: "",
+            inline_btn_tint: .Accent,
+            swipes: Vec.new(),
+            context_actions: Vec.new(),
+        },
+        col_prefix: prefix,
+        inputs: UiRowInputs {
+            consumed: c.inputs.consumed,
+            clicked_id: if c.inputs.consumed || c.inputs.clicked_id.len() == 0u64 { "" } else { c.inputs.clicked_id.clone() },
+            double_clicked_id: if c.inputs.consumed || c.inputs.double_clicked_id.len() == 0u64 { "" } else { c.inputs.double_clicked_id.clone() },
+            swipe_row_hash: if c.inputs.consumed { 0u32 } else { c.inputs.swipe_row_hash },
+            swipe_action_hash: if c.inputs.consumed { 0u32 } else { c.inputs.swipe_action_hash },
+            menu_action_id: if c.inputs.consumed { 0u32 } else { c.inputs.menu_action_id },
+            key_pick: false,
+        },
+        emitted: Vec.new(),
+    }
+}
+
+pub fn ui_collection_finish_row<Msg>(mut c: Collection<Msg>, mut sec: UiSectionListPlan, move r: Row<Msg>) {
+    let rid = r.plan.id.clone()
+    let tapped = !c.inputs.consumed && c.inputs.clicked_id.len() > 0u64 && c.inputs.clicked_id == r.plan.full_id
+    // Sync selection state if row explicitly changed its ID from default
+    let row_plan = r.plan
+    if c.bound_sel_active && c.pass == UI_PASS_FIRST && !row_plan.selected {
+        for i in 0..c.bound_sel_ids.len() {
+            if c.bound_sel_ids[i] == rid {
+                row_plan.selected = true
+                break
+            }
+        }
+    }
+    if tapped {
+        c.clicked_row_id = rid.clone()
+        c.clicked_row = ui_collection_rows_before(c) + (sec.first_visible + sec.rows.len()).to_i64()
+        c.click_mods = c.inputs.click_mods
+    }
+    c.visible_row_ids.push(rid)
+    for m in move r.emitted { c.emitted.push(move m) }
+    if !c.plan.varies && c.inputs.platform == PLATFORM_MACOS && ui_row_varies(c.plan.columns.len() > 0u64, row_plan) { c.plan.varies = true }
+    sec.rows.push(move row_plan)
+}
+
+/// On the Mac a row's height is known; on iOS it is measured.
+pub fn ui_collection_row_height<Msg>(c: Collection<Msg>) -> f32 {
+    if c.inputs.platform == PLATFORM_MACOS && c.metric.varied.len() == 0u64 { ui_mac_row_height(c.plan.columns.len() > 0u64) } else { c.metric.measured_row_h }
+}
+
+/// The rows of the next section to build: those near the screen. On the one frame that `Cmd+A`, a `Shift`-click or a
+/// moved row needs the ids of a list which gave none (`id_at`), every row.
+pub fn ui_collection_visible_rows<Msg>(c: Collection<Msg>, header: str, count: u64) -> (u64, u64) {
+    if c.pass == UI_PASS_ROWS { return (0u64, count) }
+    let si = c.plan.sections.len()
+    if c.full_row_ids.len() == 0u64 && (((c.bound_sel_active || si > 0u64) && ui_collection_needs_ids(c)) || ui_collection_seeks_row(c)) { return (0u64, count) }
+    let m = c.metric
+    if si < m.varied.len() { return ui_varied_range(m.varied[si], count, m.viewport_h, m.measured_row_h) }
+    let rows_y = c.next_y + ui_section_gap(c.inputs.platform, c.above, header.len() > 0u64) + ui_section_header_height(c.inputs.platform, c.plan.columns.len() > 0u64, header, ui_measured_h(m.header_hs.view_of(), si))
+    let range = ui_visible_range_overscan(count, m.offset_y - rows_y, m.viewport_h, ui_collection_row_height(c), m.overscan_top, m.overscan_bottom)
+    if m.needs_row && range.0 == range.1 && count > 0u64 { (0u64, 1u64) } else { range }
+}
+
+/// Adds a section to the plan, and works out where the next one starts.
+@overflow(wrap)
+pub fn ui_collection_end_section<Msg>(mut c: Collection<Msg>, move sec: UiSectionListPlan) {
+    let si = c.plan.sections.len()
+    let h = (c.plan.sections_sig ^ sec.total_count) * 1099511628211u64
+    if sec.header.len() > 0u64 { h = (h ^ (fnv1a_u32(sec.header).to_u64() | (1u64 << 40u64))) * 1099511628211u64 }
+    if sec.footer.len() > 0u64 { h = (h ^ (fnv1a_u32(sec.footer).to_u64() | (1u64 << 41u64))) * 1099511628211u64 }
+    c.plan.sections_sig = h
+    sec.rows_h = ui_varied_rows_h(c.metric, si, sec.total_count)
+    if sec.total_count > 0u64 { c.next_y = c.next_y + ui_section_gap(c.inputs.platform, c.above, sec.header.len() > 0u64) }
+    c.above = ui_above_after(sec, c.above)
+    c.next_y = c.next_y + ui_section_height(c.inputs.platform, c.plan.columns.len() > 0u64, sec, ui_collection_row_height(c), ui_measured_h(c.metric.header_hs.view_of(), si), ui_measured_h(c.metric.footer_hs.view_of(), si))
+    if sec.rows.len() > 0u64 { c.metric.needs_row = false }
+    c.plan.sections.push(move sec)
+}
+
+/// Emits a section inside a `Collection`, only invoking `row_body` for visible rows.
+@inline
+pub fn Collection.section<Msg>(
+    mut c: Collection<Msg>,
+    id: str,
+    header: str,
+    footer: str,
+    count: u64,
+    row_body: (mut Row<Msg>) -> () from { row_body }
+) {
+    let range = ui_collection_visible_rows(c, header, count)
+    let sec = UiSectionListPlan {
+        id: id.clone(),
+        header: header.clone(),
+        footer: footer.clone(),
+        total_count: count,
+        first_visible: range.0,
+        rows_h: 0.0,
+        rows: Vec.with_capacity(range.1 - range.0),
+    }
+    let i = ui_collection_first_row(mut c, sec, range.1)
+    while i >= 0i64 {
+        let r = ui_collection_open_row(c, sec, range.1, i)
+        row_body(mut r)
+        i = ui_collection_next_row(mut c, mut sec, range.1, i, move r)
+    }
+    ui_collection_end_section(mut c, move sec)
+}
+
+/// Emits single-section rows for the `total_count` given to `collection(id, count)`.
+@inline
+pub fn Collection.rows<Msg>(
+    mut c: Collection<Msg>,
+    row_body: (mut Row<Msg>) -> () from { row_body }
+) {
+    let total = c.plan.total_count
+    let range = ui_collection_visible_rows(c, "", total)
+    let sec = UiSectionListPlan {
+        id: "",
+        header: "",
+        footer: "",
+        total_count: total,
+        first_visible: range.0,
+        rows_h: 0.0,
+        rows: Vec.with_capacity(range.1 - range.0),
+    }
+    let i = ui_collection_first_row(mut c, sec, range.1)
+    while i >= 0i64 {
+        let r = ui_collection_open_row(c, sec, range.1, i)
+        row_body(mut r)
+        i = ui_collection_next_row(mut c, mut sec, range.1, i, move r)
+    }
+    ui_collection_end_section(mut c, move sec)
+}
+
+/// Whether this frame's move of a row is in this list.
+pub fn ui_collection_is_reordered<Msg>(c: Collection<Msg>) -> bool {
+    if c.inputs.consumed { return false }
+    (c.inputs.reorder_collection_id.len() > 0u64 && c.inputs.reorder_collection_id == c.plan.id)
+        || (c.inputs.reorder_col_hash != 0u32 && c.inputs.reorder_col_hash == fnv1a_u32(c.plan.id))
+}
+
+pub fn ui_collection_needs_full_ids<Msg>(mut c: Collection<Msg>) -> bool {
+    c.gives_ids = true
+    c.pass == UI_PASS_IDS || (c.pass == UI_PASS_FIRST && (ui_collection_needs_ids(c) || ui_collection_seeks_row(c)))
+}
+
+/// The id of every row in order. `id_fn` runs only when `Cmd+A`, a `Shift`-click, Shift+Option with an arrow or a moved row
+/// needs rows that are out of sight. Without it those rows are built for their ids, which gives the same and takes longer.
+@inline
+pub fn Collection.id_at<Msg>(
+    mut c: Collection<Msg>,
+    id_fn: (u64) -> str from { id_fn }
+) {
+    if !ui_collection_needs_full_ids(mut c) { return }
+    let total = c.plan.total_count
+    c.full_row_ids = Vec.with_capacity(total)
+    for i in 0..total {
+        c.full_row_ids.push(id_fn(i))
+    }
+}
+
+/// `id_at` for one section after the other: call it for each, in the order of the sections.
+@inline
+pub fn Collection.section_id_at<Msg>(
+    mut c: Collection<Msg>,
+    count: u64,
+    id_fn: (u64) -> str from { id_fn }
+) {
+    if !ui_collection_needs_full_ids(mut c) { return }
+    for i in 0..count {
+        c.full_row_ids.push(id_fn(i))
+    }
+}
+
+/// `id_at` from a list of all ids.
+pub fn Collection.all_ids<Msg>(mut c: Collection<Msg>, ids: [str]) {
+    if !ui_collection_needs_full_ids(mut c) { return }
+    c.full_row_ids = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        c.full_row_ids.push(ids[i].clone())
+    }
+}
+
+/// Binds a `SelectionSet` directly to a `Collection`:
+/// - macOS: single-click, `Cmd`-click toggle, `Shift`-click range, `Cmd+A` select all, and the arrow keys and typing as in a Mac table.
+/// - iPadOS / open Duo (both split columns visible): single-selection with edge-to-edge grey highlight.
+/// - iPhone (compact): single-selection without permanent row highlight.
+pub fn Collection.selection<Msg>(mut c: Collection<Msg>, mut sel: SelectionSet) {
+    if ui_dev_selection(c.inputs, c.plan.id, mut sel) { c.binding_changed = true }
+    c.plan.has_selection = true
+    c.bound_sel_active = true
+    c.bound_sel_ids = sel.ids()
+    c.bound_anchor = sel.anchor.clone()
+    // Apply pending click or Cmd+A using full_row_ids (from `c.id_at` / `c.all_ids`) when present,
+    // falling back to visible_row_ids: every row, if the selection was bound before them.
+    if !c.inputs.consumed {
+        let ordered = if c.full_row_ids.len() > 0u64 { c.full_row_ids.view_of() } else { c.visible_row_ids.view_of() }
+        if ui_collection_selects_all(c) && ordered.len() > 0u64 {
+            sel.select_all(ordered)
+            c.bound_sel_ids = sel.ids()
+            c.binding_changed = true
+        } else if c.clicked_row_id.len() > 0u64 {
+            let is_mac = c.inputs.platform == PLATFORM_MACOS
+            if is_mac && (c.click_mods & MOD_CMD) != 0u32 {
+                sel.toggle(c.clicked_row_id)
+            } else if is_mac && (c.click_mods & MOD_SHIFT) != 0u32 {
+                sel.select_range(ordered, c.clicked_row_id)
+            } else {
+                sel.set_single(c.clicked_row_id)
+            }
+            c.bound_sel_ids = sel.ids()
+            c.binding_changed = true
+        } else if ui_key_select(mut c, mut sel, ordered) {
+            c.bound_sel_ids = sel.ids()
+            c.binding_changed = true
+        }
+        c.bound_anchor = sel.anchor.clone()
+    }
+    ui_dev_note_selection(mut c.plan.dev, sel)
+}
+
+/// Pre-binds `SelectionSet` before `c.rows` / `c.section`, then call `c.selection(mut sel)`
+/// after `rows` (or use `c.with_selection(mut sel) { ... }`) to apply multi-select clicks.
+@inline
+pub fn Collection.with_selection<Msg>(
+    mut c: Collection<Msg>,
+    mut sel: SelectionSet,
+    body: (mut Collection<Msg>) -> () from { body }
+) {
+    if ui_dev_selection(c.inputs, c.plan.id, mut sel) { c.binding_changed = true }
+    c.plan.has_selection = true
+    c.bound_sel_active = true
+    c.bound_sel_ids = sel.ids()
+    c.bound_anchor = sel.anchor.clone()
+    body(mut c)
+    c.selection(mut sel)
+}
+
+/// Enables edit-mode `UICellAccessoryReorder` grabbers on iPhone / iPhone Duo.
+/// Outside edit mode (the default), iOS shows no grabber and lets the user hold anywhere on a row to lift and drag.
+/// Ignored on macOS (macOS never displays grabbers; drag the row itself).
+pub fn Collection.reorder_edit_mode<Msg>(mut c: Collection<Msg>, editing: bool) {
+    c.plan.reorder_edit_mode = editing
+}
+
+/// Decomposes moving a sorted set of `indices` to between-row insertion slot `dest_slot`
+/// into sequential valid `(from, to)` single-element moves that preserve relative order.
+pub fn ui_reorder_decompose_multi(indices: [u64], dest_slot: u64) -> Vec<(u64, u64)> {
+    let moves: Vec<(u64, u64)> = Vec.new()
+    let left: Vec<u64> = Vec.new()
+    let right: Vec<u64> = Vec.new()
+    for i in 0..indices.len() {
+        let idx = indices[i]
+        if idx < dest_slot { left.push(idx) } else { right.push(idx) }
+    }
+    // Pack left (< dest_slot) contiguously immediately before dest_slot in descending order
+    let ln = left.len()
+    let k: u64 = 0u64
+    while k < ln {
+        let rev = ln - 1u64 - k
+        let from_i = left[rev]
+        let to_i = dest_slot - 1u64 - k
+        if from_i != to_i {
+            moves.push((from_i, to_i))
+        }
+        k = k + 1u64
+    }
+    // Pack right (>= dest_slot) contiguously starting at dest_slot in ascending order
+    for j in 0..right.len() {
+        let from_i = right[j]
+        let to_i = dest_slot + j
+        if from_i != to_i {
+            moves.push((from_i, to_i))
+        }
+    }
+    moves
+}
+
+pub struct UiResolvedReorder {
+    pub valid: bool
+    pub section_id: str
+    pub indices: Vec<u64>
+    pub dest_slot: u64
+}
+
+pub fn UiResolvedReorder.none() -> UiResolvedReorder {
+    UiResolvedReorder { valid: false, section_id: "", indices: Vec.new(), dest_slot: 0u64 }
+}
+
+/// The section with this id, or else this hash of its id. A list of one section need not name it.
+priv fn ui_find_section(sections: [UiSectionListPlan], id: str, hash: u32) -> Option<u64> {
+    for i in 0..sections.len() {
+        if id.len() > 0u64 { if sections[i].id == id { return .Some(i) } }
+        else if hash != 0u32 { if fnv1a_u32(sections[i].id) == hash { return .Some(i) } }
+        else { return .Some(i) }
+    }
+    .None
+}
+
+/// Which rows of a section are wanted, in order, as `is_wanted(id)` and `most`, the number there can be at most, tell.
+/// `.None` when the rows on screen do not answer it and the list has yet to give the ids of the others.
+priv fn ui_find_rows<Msg>(c: Collection<Msg>, si: u64, most: u64, is_wanted: (str) -> bool) -> Option<Vec<u64>> {
+    let out: Vec<u64> = Vec.new()
+    let count = c.plan.sections[si].total_count
+    if c.pass == UI_PASS_IDS {
+        let before: u64 = 0u64
+        let all: u64 = 0u64
+        for i in 0..c.plan.sections.len() {
+            if i < si { before = before + c.plan.sections[i].total_count }
+            all = all + c.plan.sections[i].total_count
+        }
+        if c.full_row_ids.len() < all { return .None }
+        for i in 0..count {
+            if is_wanted(c.full_row_ids[before + i]) { out.push(i) }
+        }
+        return .Some(move out)
+    }
+    let shown = c.plan.sections[si].rows.len()
+    for i in 0..shown {
+        if out.len() < most && is_wanted(c.plan.sections[si].rows[i].id) { out.push(c.plan.sections[si].first_visible + i) }
+    }
+    if out.len() >= most || shown >= count { return .Some(move out) }
+    .None
+}
+
+/// The rows this frame's drop or VoiceOver move is about, found by their ids: the list may have changed since they were
+/// picked up. A row that is gone by then moves nothing.
+priv fn ui_find_moved_rows<Msg>(c: Collection<Msg>, si: u64) -> Option<Vec<u64>> {
+    if !c.inputs.reorder_is_single_row && c.inputs.reorder_lifted_ids.len() > 1u64 {
+        let wanted: std.Set<str> = std.Set.new()
+        for i in 0..c.inputs.reorder_lifted_ids.len() { let _ = wanted.insert(c.inputs.reorder_lifted_ids[i].clone()) }
+        return ui_find_rows(c, si, wanted.len()) { id => wanted.contains(id) }
+    }
+    if c.inputs.reorder_lifted_row_id.len() > 0u64 {
+        let wanted = c.inputs.reorder_lifted_row_id.clone()
+        return ui_find_rows(c, si, 1u64) { id => id == wanted }
+    }
+    if c.inputs.reorder_row_hash != 0u32 {
+        let wanted = c.inputs.reorder_row_hash
+        let sec_id = c.plan.sections[si].id
+        let prefix = if sec_id.len() > 0u64 { "${c.plan.id}::${sec_id}" } else { c.plan.id.clone() }
+        return ui_find_rows(c, si, 1u64) { id => fnv1a_u32("${prefix}::${id}") == wanted }
+    }
+    let out: Vec<u64> = Vec.new()
+    if c.inputs.reorder_from < c.plan.sections[si].total_count { out.push(c.inputs.reorder_from) }
+    .Some(move out)
+}
+
+/// This frame's move as `on_reorder` reports it, or `.None` as long as the rows can't be told.
+priv fn ui_collection_resolve_reorder<Msg>(c: Collection<Msg>) -> Option<UiResolvedReorder> {
+    let .Some(si) = ui_find_section(c.plan.sections.view_of(), c.inputs.reorder_section_id, c.inputs.reorder_section_hash) else { return .Some(UiResolvedReorder.none()) }
+    let .Some(rows) = ui_find_moved_rows(c, si) else { return .None }
+    let total = c.plan.sections[si].total_count
+    if rows.len() == 0u64 || total <= 1u64 { return .Some(UiResolvedReorder.none()) }
+    let to = c.inputs.reorder_to
+    let from = c.inputs.reorder_from
+    // "Move Up" and "Move Down" are about the row itself, so they go along with it
+    if c.inputs.reorder_is_single_row && rows[0] != from {
+        if to + rows[0] < from { return .Some(UiResolvedReorder.none()) }
+        to = to + rows[0] - from
+        from = rows[0]
+    }
+    // iOS names the row's new index, which is one less than the slot when the row leaves from above it
+    let slot = if !c.inputs.reorder_dest_is_slot && to > from { to + 1u64 } else { to }
+    let dest_slot = if slot > total { total } else { slot }
+    if ui_reorder_decompose_multi(rows.view_of(), dest_slot).len() == 0u64 { return .Some(UiResolvedReorder.none()) }
+    .Some(UiResolvedReorder { valid: true, section_id: c.plan.sections[si].id.clone(), indices: move rows, dest_slot })
+}
+
+/// The rows a drag that begins on `reorder_lift_row` takes along: that one, or if it is selected every selected row of
+/// its section. `.None` as long as they can't be told.
+priv fn ui_find_lifted_rows<Msg>(c: Collection<Msg>) -> Option<Vec<u64>> {
+    let .Some(si) = ui_find_section(c.plan.sections.view_of(), c.inputs.reorder_lift_section, 0u32) else { return .Some(Vec.new()) }
+    let row = c.inputs.reorder_lift_row.clone()
+    if c.bound_sel_active {
+        let picked: std.Set<str> = std.Set.new()
+        for i in 0..c.bound_sel_ids.len() { let _ = picked.insert(c.bound_sel_ids[i].clone()) }
+        if picked.len() <= 1u64 || !picked.contains(row) { return ui_find_rows(c, si, 1u64) { id => id == row } }
+        // Those of the other sections stay, so the ones on screen there need not be looked for here
+        let most = picked.len()
+        for i in 0..c.plan.sections.len() {
+            for j in 0..c.plan.sections[i].rows.len() {
+                if i != si && most > 0u64 && picked.contains(c.plan.sections[i].rows[j].id) { most = most - 1u64 }
+            }
+        }
+        return ui_find_rows(c, si, most) { id => picked.contains(id) }
+    }
+    // The app marks the rows itself (`r.selected`), so only a row that was built can tell
+    let marked = false
+    let out: Vec<u64> = Vec.new()
+    for i in 0..c.plan.sections[si].rows.len() {
+        if c.plan.sections[si].rows[i].id == row && c.plan.sections[si].rows[i].selected { marked = true }
+        if c.plan.sections[si].rows[i].selected { out.push(c.plan.sections[si].first_visible + i) }
+    }
+    if !marked { return ui_find_rows(c, si, 1u64) { id => id == row } }
+    if c.plan.sections[si].rows.len() < c.plan.sections[si].total_count { return .None }
+    .Some(move out)
+}
+
+/// The id of a section's row: from the rows that were built, or the ids the list gave.
+priv fn ui_collection_row_id<Msg>(c: Collection<Msg>, si: u64, index: u64) -> str {
+    if c.pass == UI_PASS_IDS {
+        let before: u64 = 0u64
+        for i in 0..si { before = before + c.plan.sections[i].total_count }
+        return c.full_row_ids[before + index].clone()
+    }
+    c.plan.sections[si].rows[index - c.plan.sections[si].first_visible].id.clone()
+}
+
+/// After a list was described: whether to describe it once more in this frame. In the end its plan is that of the first
+/// time, with the rows a drag takes along, and `move_msgs` has the messages of the rows moved.
+pub fn ui_collection_again<Msg>(mut c: Collection<Msg>) -> bool {
+    if c.pass == UI_PASS_MOVE {
+        ui_collection_end_passes(mut c)
+        return false
+    }
+    let lifts = c.inputs.reorder_lift_list.len() > 0u64 && c.inputs.reorder_lift_list == c.plan.id
+    if c.pass == UI_PASS_FIRST { c.moves = ui_collection_is_reordered(c) }
+    if !c.plan.reorderable || (!lifts && !c.moves) { return false }
+    let rows: Option<Vec<u64>> = if lifts { ui_find_lifted_rows(c) } else { .Some(Vec.new()) }
+    let known = rows is .Some(_)
+    if known && c.moves {
+        if ui_collection_resolve_reorder(c) is .Some(res) { c.moved = move res } else { known = false }
+    }
+    if !known && c.pass != UI_PASS_ROWS {
+        ui_collection_restart(mut c, if c.pass == UI_PASS_FIRST && c.gives_ids { UI_PASS_IDS } else { UI_PASS_ROWS })
+        return true
+    }
+    if rows is .Some(lifted) {
+        if lifted.len() > 0u64 {
+            let ids: Vec<str> = Vec.with_capacity(lifted.len())
+            if ui_find_section(c.plan.sections.view_of(), c.inputs.reorder_lift_section, 0u32) is .Some(si) {
+                for i in 0..lifted.len() { ids.push(ui_collection_row_id(c, si, lifted[i])) }
+            }
+            if c.kept.clone() is .Some(first) {
+                first.lifted = move lifted
+                first.lifted_ids = move ids
+                c.kept = .Some(move first)
+            } else {
+                c.plan.lifted = move lifted
+                c.plan.lifted_ids = move ids
+            }
+        }
+    }
+    if c.moved.valid {
+        ui_collection_restart(mut c, UI_PASS_MOVE)
+        return true
+    }
+    ui_collection_end_passes(mut c)
+    false
+}
+
+priv fn ui_collection_restart<Msg>(mut c: Collection<Msg>, pass: u32) {
+    let blank = ui_empty_collection_plan(c.plan.id, c.plan.total_count)
+    if c.pass == UI_PASS_FIRST { c.kept = .Some(c.plan.clone()) }
+    c.plan = move blank
+    c.visible_row_ids = Vec.new()
+    c.full_row_ids = Vec.new()
+    c.next_y = c.kept_y
+    c.above = c.kept_above
+    c.inputs.consumed = true // so that only `on_reorder` has something to say
+    c.pass = pass
+}
+
+priv fn ui_collection_end_passes<Msg>(mut c: Collection<Msg>) {
+    let .Some(first) = c.kept.clone() else { return }
+    c.plan = move first
+}
+
+/// Lets the user drag this list's rows, the way NSTableView and UICollectionView do: `build_msg(from, to)` gets a row's
+/// index and its new one, as `ui_vec_move` takes them. Several selected rows come as one message each. For a list with
+/// sections use `on_reorder_section`, and for a move that one `fx.undo` takes back `on_reorder_many`.
+@inline
+pub fn Collection.on_reorder<Msg>(
+    mut c: Collection<Msg>,
+    build_msg: (u64, u64) -> Msg from { build_msg }
+) {
+    c.plan.reorderable = true
+    if c.pass != UI_PASS_MOVE { return }
+    let moves = ui_reorder_decompose_multi(c.moved.indices.view_of(), c.moved.dest_slot)
+    for mi in 0..moves.len() {
+        c.move_msgs.push(build_msg(moves[mi].0, moves[mi].1))
+    }
+}
+
+/// `on_reorder` with one message for each drop: the section's id, the rows moved (indexes in that section, ascending,
+/// those out of sight too) and the slot between rows they go to, as `ui_vec_move_many(mut vec, indices, slot)` takes them.
+@inline
+pub fn Collection.on_reorder_many<Msg>(
+    mut c: Collection<Msg>,
+    build_msg: (str, move Vec<u64>, u64) -> Msg from { build_msg }
+) {
+    c.plan.reorderable = true
+    if c.pass != UI_PASS_MOVE { return }
+    c.move_msgs.push(build_msg(c.moved.section_id, c.moved.indices.clone(), c.moved.dest_slot))
+}
+
+/// `on_reorder` with the section's id: `build_msg(section_id, from, to)`.
+@inline
+pub fn Collection.on_reorder_section<Msg>(
+    mut c: Collection<Msg>,
+    build_msg: (str, u64, u64) -> Msg from { build_msg }
+) {
+    c.plan.reorderable = true
+    if c.pass != UI_PASS_MOVE { return }
+    let moves = ui_reorder_decompose_multi(c.moved.indices.view_of(), c.moved.dest_slot)
+    for mi in 0..moves.len() {
+        c.move_msgs.push(build_msg(c.moved.section_id.clone(), moves[mi].0, moves[mi].1))
+    }
+}
+
+/// Moves the elements at `indices` (ascending) together to the slot `dest_slot` between elements, in the order they have.
+pub fn ui_vec_move_many<T: std.Clone>(mut v: Vec<T>, indices: [u64], dest_slot: u64) {
+    if indices.len() == 0u64 || dest_slot > v.len() || indices[indices.len() - 1u64] >= v.len() { return }
+    let first = if indices[0] < dest_slot { indices[0] } else { dest_slot }
+    let last = indices[indices.len() - 1u64]
+    let end = if last + 1u64 > dest_slot { last + 1u64 } else { dest_slot }
+    // Only what lies between the outermost row and the slot changes place
+    let out: Vec<T> = Vec.with_capacity(end - first)
+    let k: u64 = 0u64
+    for i in first..dest_slot {
+        if k < indices.len() && indices[k] == i { k = k + 1u64 } else { out.push(v[i].clone()) }
+    }
+    for i in 0..indices.len() { out.push(v[indices[i]].clone()) }
+    for i in dest_slot..end {
+        if k < indices.len() && indices[k] == i { k = k + 1u64 } else { out.push(v[i].clone()) }
+    }
+    let at = first
+    for x in move out {
+        v[at] = move x
+        at = at + 1u64
+    }
+}
+
+/// Moves the element at `from` to index `to` in `v`, shifting intermediate items cleanly.
+pub fn ui_vec_move<T: std.Clone>(mut v: Vec<T>, from: u64, to: u64) {
+    let n = v.len()
+    if from >= n || to >= n || from == to { return }
+    let item = v[from].clone()
+    if from < to {
+        let i = from
+        while i < to {
+            v[i] = v[i + 1u64].clone()
+            i = i + 1u64
+        }
+    } else {
+        let i = from
+        while i > to {
+            v[i] = v[i - 1u64].clone()
+            i = i - 1u64
+        }
+    }
+    v[to] = move item
+}
+
+// --- Section & Form Scopes (all 19 native Apple controls + direct `mut` bindings!) ---
+
+pub struct Section<Msg> {
+    pub plan: UiFormSectionPlan
+    pub inputs: UiFrameInputs
+    pub emitted: Vec<Msg>
+    pub binding_changed: bool
+}
+
+priv fn ui_ctrl_base(kind: u32, id: str, label: str) -> UiControlPlan {
+    UiControlPlan {
+        kind,
+        id: id.clone(),
+        label: label.clone(),
+        text: "",
+        placeholder: "",
+        symbol: "",
+        bool_val: false,
+        u64_val: 0u64,
+        f32_val: 0.0,
+        f64_val: 0.0,
+        min_val: 0.0,
+        max_val: 1.0,
+        step_val: 1.0,
+        height: 44.0,
+        image_fit: false,
+        fit_side: 0.0,
+        shadow: false,
+        secure: false,
+        disabled: false,
+        color: Color.clear(),
+        tint: .Accent,
+        options: Vec.new(),
+        chart_values: Vec.new(),
+        canvas_cmds: Vec.new(),
+        edit_rev: 0u32,
+        buttons: Vec.new(),
+    }
+}
+
+/// A row of text. It takes more lines where it is wider than the row or has line breaks.
+pub fn Section.text<Msg>(mut s: Section<Msg>, text: str) {
+    let c = ui_ctrl_base(UI_CTRL_TEXT, "", text)
+    c.text = text.clone()
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.value<Msg>(mut s: Section<Msg>, label: str, value: str) {
+    let c = ui_ctrl_base(UI_CTRL_VALUE, "", label)
+    c.text = value.clone()
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.paragraph<Msg>(mut s: Section<Msg>, text: str) {
+    let c = ui_ctrl_base(UI_CTRL_PARAGRAPH, "", "")
+    c.text = text.clone()
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.loading<Msg>(mut s: Section<Msg>, label: str) {
+    let c = ui_ctrl_base(UI_CTRL_LOADING, "", label)
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.photo_row<Msg>(mut s: Section<Msg>, id: str, label: str, image_path: str, placeholder_symbol: str, move msg: Msg) {
+    let id = ui_key(s.inputs, UI_CTRL_PHOTO, id)
+    let c = ui_ctrl_base(UI_CTRL_PHOTO, id, label)
+    c.text = image_path.clone()
+    c.symbol = placeholder_symbol.clone()
+    s.plan.controls.push(move c)
+    if !s.inputs.consumed && s.inputs.clicked_id == id {
+        s.emitted.push(move msg)
+    }
+}
+
+pub fn Section.link_row<Msg>(mut s: Section<Msg>, id: str, label: str, value: str, symbol: str, move msg: Msg) {
+    let id = ui_key(s.inputs, UI_CTRL_LINK, id)
+    let c = ui_ctrl_base(UI_CTRL_LINK, id, label)
+    c.text = value.clone()
+    c.symbol = symbol.clone()
+    s.plan.controls.push(move c)
+    if !s.inputs.consumed && s.inputs.clicked_id == id {
+        s.emitted.push(move msg)
+    }
+}
+
+pub fn Section.switch<Msg>(mut s: Section<Msg>, id: str, label: str, mut on: bool) {
+    let id = ui_key(s.inputs, UI_CTRL_SWITCH, id)
+    if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
+        let nv = ev.int_val != 0i64
+        if nv != on {
+            on = nv
+            s.binding_changed = true
+        }
+    }
+    let c = ui_ctrl_base(UI_CTRL_SWITCH, id, label)
+    c.bool_val = on
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.picker<Msg>(mut s: Section<Msg>, id: str, label: str, mut selected_idx: u64, options: [str]) {
+    let id = ui_key(s.inputs, UI_CTRL_PICKER, id)
+    if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
+        if ev.int_val >= 0i64 {
+            let nv = ev.int_val.to_u64()
+            if nv < options.len() && nv != selected_idx {
+                selected_idx = nv
+                s.binding_changed = true
+            }
+        }
+    }
+    let c = ui_ctrl_base(UI_CTRL_PICKER, id, label)
+    c.u64_val = selected_idx
+    for i in 0..options.len() { c.options.push(options[i].clone()) }
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.segmented<Msg>(mut s: Section<Msg>, id: str, label: str, mut selected_idx: u64, options: [str]) {
+    let id = ui_key(s.inputs, UI_CTRL_SEGMENTED, id)
+    if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
+        if ev.int_val >= 0i64 {
+            let nv = ev.int_val.to_u64()
+            if nv < options.len() && nv != selected_idx {
+                selected_idx = nv
+                s.binding_changed = true
+            }
+        }
+    }
+    let c = ui_ctrl_base(UI_CTRL_SEGMENTED, id, label)
+    c.u64_val = selected_idx
+    for i in 0..options.len() { c.options.push(options[i].clone()) }
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.date_picker<Msg>(mut s: Section<Msg>, id: str, label: str, mut epoch_s: f64) {
+    let id = ui_key(s.inputs, UI_CTRL_DATE, id)
+    if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
+        if ev.f64_val != epoch_s {
+            epoch_s = ev.f64_val
+            s.binding_changed = true
+        }
+    }
+    let c = ui_ctrl_base(UI_CTRL_DATE, id, label)
+    c.f64_val = epoch_s
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.time_picker<Msg>(mut s: Section<Msg>, id: str, label: str, mut epoch_s: f64) {
+    let id = ui_key(s.inputs, UI_CTRL_TIME, id)
+    if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
+        if ev.f64_val != epoch_s {
+            epoch_s = ev.f64_val
+            s.binding_changed = true
+        }
+    }
+    let c = ui_ctrl_base(UI_CTRL_TIME, id, label)
+    c.f64_val = epoch_s
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.color_picker<Msg>(mut s: Section<Msg>, id: str, label: str, mut color: Color) {
+    let id = ui_key(s.inputs, UI_CTRL_COLOR, id)
+    if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
+        color = ev.color_val
+        s.binding_changed = true
+    }
+    let c = ui_ctrl_base(UI_CTRL_COLOR, id, label)
+    c.color = color
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.stepper<Msg>(mut s: Section<Msg>, id: str, label: str, mut val: f64, min_val: f64, max_val: f64, step: f64) {
+    let id = ui_key(s.inputs, UI_CTRL_STEPPER, id)
+    if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
+        let nv = if ev.f64_val < min_val { min_val } else if ev.f64_val > max_val { max_val } else { ev.f64_val }
+        if nv != val {
+            val = nv
+            s.binding_changed = true
+        }
+    }
+    let c = ui_ctrl_base(UI_CTRL_STEPPER, id, label)
+    c.f64_val = val
+    c.min_val = min_val
+    c.max_val = max_val
+    c.step_val = step
+    s.plan.controls.push(move c)
+}
+
+/// How many decimals a stepper's step and its lowest value have.
+priv fn ui_stepper_places(c: UiControlPlan) -> u32 {
+    let places: u32 = 0u32
+    let unit: f64 = 1.0
+    loop {
+        let off = (c.step_val * unit - (c.step_val * unit).round()).abs() + (c.min_val * unit - (c.min_val * unit).round()).abs()
+        if off < 0.000001 || places == 6u32 { return places }
+        places = places + 1u32
+        unit = unit * 10.0
+    }
+}
+
+/// A stepper's value with as many decimals as its step or its lowest value has: 7.5 for steps of a half.
+pub fn ui_stepper_text(c: UiControlPlan, clock: UiClock) -> str {
+    let places = ui_stepper_places(c)
+    if places == 0u32 { return "${c.f64_val.to_i64()}" }
+    let unit: f64 = 1.0
+    for _ in 0..places { unit = unit * 10.0 }
+    clock.format_number(if c.f64_val.abs() * unit < 0.5 { 0.0 } else { c.f64_val }, places) // Never "-0.0"
+}
+
+/// A text as wide as that one, to know how much room is left for the label. Its digits are all equally wide.
+pub fn ui_stepper_widest(c: UiControlPlan) -> str {
+    let places = ui_stepper_places(c)
+    let text = "${c.f64_val.to_i64()}"
+    if places == 0u32 { return text }
+    if c.f64_val < 0.0 && c.f64_val > -1.0 { text = "-0" }
+    if c.f64_val.abs() >= 1000.0 { text = "${text}.." } // the separators of thousands and millions
+    text = "${text}."
+    for _ in 0..places { text = "${text}0" }
+    text
+}
+
+pub fn Section.slider<Msg>(mut s: Section<Msg>, id: str, label: str, mut val: f32, min_val: f32, max_val: f32) {
+    let id = ui_key(s.inputs, UI_CTRL_SLIDER, id)
+    let span = if max_val > min_val { max_val - min_val } else { 1.0 }
+    if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
+        let nv = min_val + ev.f32_val * span
+        let clamped = if nv < min_val { min_val } else if nv > max_val { max_val } else { nv }
+        if clamped != val {
+            val = clamped
+            s.binding_changed = true
+        }
+    }
+    let norm = (val - min_val) / span
+    let c = ui_ctrl_base(UI_CTRL_SLIDER, id, label)
+    c.f32_val = if norm < 0.0 { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
+    c.min_val = min_val.to_f64()
+    c.max_val = max_val.to_f64()
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.text_field<Msg>(mut s: Section<Msg>, id: str, label: str, mut text: str, placeholder: str) {
+    let id = ui_key(s.inputs, UI_CTRL_TEXT_FIELD, id)
+    let rev: u32 = 0u32
+    if ui_find_text_ev(s.inputs, id) is .Some(ev) {
+        rev = ev.edit_rev
+        if ev.text != text {
+            text = ev.text
+            s.binding_changed = true
+        }
+    }
+    let c = ui_ctrl_base(UI_CTRL_TEXT_FIELD, id, label)
+    c.text = text.clone()
+    c.placeholder = placeholder.clone()
+    c.edit_rev = rev
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.text_field_submit<Msg>(mut s: Section<Msg>, id: str, label: str, mut text: str, placeholder: str, move on_submit: Msg) {
+    let id = ui_key(s.inputs, UI_CTRL_TEXT_FIELD, id)
+    let rev: u32 = 0u32
+    let did_sub = false
+    if ui_find_text_ev(s.inputs, id) is .Some(ev) {
+        rev = ev.edit_rev
+        if ev.text != text {
+            text = ev.text
+            s.binding_changed = true
+        }
+        if ev.submitted { did_sub = true }
+    }
+    if did_sub {
+        s.emitted.push(move on_submit)
+    }
+    let c = ui_ctrl_base(UI_CTRL_TEXT_FIELD, id, label)
+    c.text = text.clone()
+    c.placeholder = placeholder.clone()
+    c.edit_rev = rev
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.text_field_secure<Msg>(mut s: Section<Msg>, id: str, label: str, mut text: str, placeholder: str) {
+    let id = ui_key(s.inputs, UI_CTRL_TEXT_FIELD, id)
+    let rev: u32 = 0u32
+    if ui_find_text_ev(s.inputs, id) is .Some(ev) {
+        rev = ev.edit_rev
+        if ev.text != text {
+            text = ev.text
+            s.binding_changed = true
+        }
+    }
+    let c = ui_ctrl_base(UI_CTRL_TEXT_FIELD, id, label)
+    c.text = text.clone()
+    c.placeholder = placeholder.clone()
+    c.secure = true
+    c.edit_rev = rev
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.text_area<Msg>(mut s: Section<Msg>, id: str, label: str, mut text: str, height: f32) {
+    let id = ui_key(s.inputs, UI_CTRL_TEXT_AREA, id)
+    let rev: u32 = 0u32
+    if ui_find_text_ev(s.inputs, id) is .Some(ev) {
+        rev = ev.edit_rev
+        if ev.text != text {
+            text = ev.text
+            s.binding_changed = true
+        }
+    }
+    let c = ui_ctrl_base(UI_CTRL_TEXT_AREA, id, label)
+    c.text = text.clone()
+    c.height = if height > 44.0 { height } else { 88.0 }
+    c.edit_rev = rev
+    s.plan.controls.push(move c)
+}
+
+pub fn Section.button<Msg>(mut s: Section<Msg>, id: str, label: str, move msg: Msg) {
+    let id = ui_key(s.inputs, UI_CTRL_BUTTON, id)
+    let c = ui_ctrl_base(UI_CTRL_BUTTON, id, label)
+    s.plan.controls.push(move c)
+    if !s.inputs.consumed && s.inputs.clicked_id == id {
+        s.emitted.push(move msg)
+    }
+}
+
+pub fn Section.destructive_button<Msg>(mut s: Section<Msg>, id: str, label: str, move msg: Msg) {
+    let id = ui_key(s.inputs, UI_CTRL_DESTRUCT_BTN, id)
+    let c = ui_ctrl_base(UI_CTRL_DESTRUCT_BTN, id, label)
+    s.plan.controls.push(move c)
+    if !s.inputs.consumed && s.inputs.clicked_id == id {
+        s.emitted.push(move msg)
+    }
+}
+
+/// Prominent accented action button (e.g. `"Water Now"`), matching Apple's `.borderedProminent` style.
+pub fn Section.prominent_button<Msg>(mut s: Section<Msg>, id: str, label: str, symbol: str, move msg: Msg) {
+    s.prominent_button_tinted(id, label, symbol, .Accent, move msg)
+}
+
+pub fn Section.prominent_button_tinted<Msg>(mut s: Section<Msg>, id: str, label: str, symbol: str, tint: UiTint, move msg: Msg) {
+    let id = ui_key(s.inputs, UI_CTRL_PROMINENT_BTN, id)
+    let c = ui_ctrl_base(UI_CTRL_PROMINENT_BTN, id, label)
+    c.symbol = symbol.clone()
+    c.tint = tint
+    s.plan.controls.push(move c)
+    if !s.inputs.consumed && s.inputs.clicked_id == id {
+        s.emitted.push(move msg)
+    }
+}
+
+// --- A row of buttons side by side (`s.button_row`) ---
+
+pub struct ButtonRow<Msg> {
+    pub buttons: Vec<UiRowButtonPlan>
+    /// `UiFrameInputs.pane`
+    pub pane: str
+    pub clicked_id: str
+    pub emitted: Vec<Msg>
+}
+
+/// A button with text, and a symbol in front unless `symbol` is "". `.Primary` fills it with the tint.
+pub fn ButtonRow.button<Msg>(mut b: ButtonRow<Msg>, id: str, label: str, symbol: str, role: UiButtonRole, move msg: Msg) {
+    b.button_ex(id, label, symbol, false, role, "", false, move msg)
+}
+
+/// A button that shows only its symbol. `label` is what the pointer and VoiceOver get to know of it.
+pub fn ButtonRow.icon<Msg>(mut b: ButtonRow<Msg>, id: str, label: str, symbol: str, role: UiButtonRole, move msg: Msg) {
+    b.button_ex(id, label, symbol, true, role, label, false, move msg)
+}
+
+pub fn ButtonRow.button_ex<Msg>(
+    mut b: ButtonRow<Msg>,
+    id: str,
+    label: str,
+    symbol: str,
+    icon_only: bool,
+    role: UiButtonRole,
+    tooltip: str,
+    disabled: bool,
+    move msg: Msg
+) {
+    let id = ui_pane_key(b.pane, UI_CTRL_BUTTON_ROW, id)
+    b.buttons.push(UiRowButtonPlan {
+        id: id.clone(),
+        label: label.clone(),
+        symbol: symbol.clone(),
+        icon_only: icon_only && symbol.len() > 0u64,
+        role,
+        tooltip: tooltip.clone(),
+        disabled,
+    })
+    if !disabled && id.len() > 0u64 && b.clicked_id == id { b.emitted.push(move msg) }
+}
+
+pub fn ui_section_begin_button_row<Msg>(s: Section<Msg>) -> ButtonRow<Msg> {
+    ButtonRow { buttons: Vec.new(), pane: s.inputs.pane.clone(), clicked_id: if s.inputs.consumed { "" } else { s.inputs.clicked_id.clone() }, emitted: Vec.new() }
+}
+
+pub fn ui_section_end_button_row<Msg>(mut s: Section<Msg>, move b: ButtonRow<Msg>) {
+    for m in move b.emitted { s.emitted.push(move m) }
+    if b.buttons.len() == 0u64 { return }
+    let c = ui_ctrl_base(UI_CTRL_BUTTON_ROW, b.buttons[0].id, "")
+    c.buttons = move b.buttons
+    s.plan.controls.push(move c)
+}
+
+/// Two to five buttons side by side, each as wide as what it shows, as SwiftUI's `HStack` of buttons in a form.
+@inline
+pub fn Section.button_row<Msg>(mut s: Section<Msg>, body: (mut ButtonRow<Msg>) -> () from { body }) {
+    let b = ui_section_begin_button_row(s)
+    body(mut b)
+    ui_section_end_button_row(mut s, move b)
+}
+
+/// Where the lines of a row of buttons end when they don't fit side by side: as few lines as can be, and of those the ones
+/// whose widest is the narrowest, the first lines rather fuller than the last. Each number is one past the last button of a line.
+pub fn ui_button_row_lines(widths: [f32], gap: f32, avail: f32) -> Vec<u64> {
+    let n = widths.len()
+    let best: Vec<u64> = Vec.new()
+    let best_w: f32 = 0.0
+    // Bit i of the cuts: a line ends after button i
+    let all = if n > 1u64 { 1u32 << (if n < 9u64 { n - 1u64 } else { 8u64 }).to_u32() } else { 1u32 }
+    for k in 0u32..all {
+        let cuts = all - 1u32 - k
+        let ends: Vec<u64> = Vec.new()
+        let widest: f32 = 0.0
+        let line: f32 = 0.0
+        let fits = true
+        let first = 0u64
+        for i in 0..n {
+            line = line + widths[i] + (if i > first { gap } else { 0.0 })
+            if i + 1u64 < n && (i >= 8u64 || (cuts & (1u32 << i.to_u32())) == 0u32) { continue }
+            // A button wider than the row has a line of its own, and is cut
+            if line > avail && i > first { fits = false }
+            if line > widest { widest = line }
+            ends.push(i + 1u64)
+            first = i + 1u64
+            line = 0.0
+        }
+        if !fits { continue }
+        if best.len() == 0u64 || ends.len() < best.len() || (ends.len() == best.len() && widest < best_w - 0.5) {
+            best = move ends
+            best_w = widest
+        }
+    }
+    if best.len() == 0u64 && n > 0u64 { best.push(n) }
+    best
+}
+
+/// How wide the buttons of a row are, `gap` apart, in `avail` points. `ideal` is what each would like, `least` what it can
+/// do with. If they don't fit, the widest ones give way first, and no button leaves the row.
+pub fn ui_button_row_widths(ideal: [f32], least: [f32], gap: f32, avail: f32) -> Vec<f32> {
+    let room = avail - gap * (if ideal.len() > 1u64 { ideal.len() - 1u64 } else { 0u64 }).to_f32()
+    let sum: f32 = 0.0
+    let least_sum: f32 = 0.0
+    for i in 0..ideal.len() {
+        sum = sum + ideal[i]
+        least_sum = least_sum + least[i]
+    }
+    let out: Vec<f32> = Vec.with_capacity(ideal.len())
+    if sum <= room {
+        for w in ideal { out.push(w) }
+        return out
+    }
+    if least_sum >= room {
+        for w in least { out.push((w * (if room > 0.0 { room / least_sum } else { 0.0 })).floor()) }
+        return out
+    }
+    // The width that all too wide ones are cut to
+    let low: f32 = 0.0
+    let high: f32 = room
+    for _ in 0..24 {
+        let mid = (low + high) * 0.5
+        let used: f32 = 0.0
+        for i in 0..ideal.len() { used = used + ui_row_button_cut(ideal[i], least[i], mid) }
+        if used > room { high = mid } else { low = mid }
+    }
+    for i in 0..ideal.len() { out.push(ui_row_button_cut(ideal[i], least[i], low).floor()) }
+    out
+}
+
+priv fn ui_row_button_cut(ideal: f32, least: f32, cut: f32) -> f32 {
+    if ideal <= cut { ideal } else if cut < least { least } else { cut }
+}
+
+/// Large async off-main-thread downsampled image inside a form section (aspect-fill, rounded corners).
+pub fn Section.image<Msg>(mut s: Section<Msg>, id: str, path: str, height: f32, placeholder_symbol: str) {
+    s.image_ex(id, path, height, 8.0, false, placeholder_symbol, "")
+}
+
+/// Full-featured async image inside a form section with custom corner radius, fit/fill mode (`fit = true`
+/// letterboxes without cropping; `fit = false` aspect-fills), and VoiceOver label (`ax_label`).
+pub fn Section.image_ex<Msg>(
+    mut s: Section<Msg>,
+    id: str,
+    path_or_url: str,
+    height: f32,
+    radius: f32,
+    fit: bool,
+    placeholder_symbol: str,
+    ax_label: str
+) {
+    let id = ui_key(s.inputs, UI_CTRL_IMAGE, id)
+    let c = ui_ctrl_base(UI_CTRL_IMAGE, id, ax_label)
+    c.text = path_or_url.clone()
+    c.symbol = placeholder_symbol.clone()
+    c.height = if height > 1.0 { height } else { 1.0 }
+    c.f32_val = if radius >= 0.0 { radius } else { 8.0 }
+    c.image_fit = fit
+    s.plan.controls.push(move c)
+}
+
+/// A picture shown whole, in the middle of its row, like album art: at most `size` points wide and high, and smaller where
+/// there is less room. It keeps its place while it loads, and `shadow` lifts it off the row.
+pub fn Section.image_fit<Msg>(
+    mut s: Section<Msg>,
+    id: str,
+    path_or_url: str,
+    size: f32,
+    radius: f32,
+    shadow: bool,
+    placeholder_symbol: str,
+    ax_label: str
+) {
+    s.image_ex(id, path_or_url, size, radius, true, placeholder_symbol, ax_label)
+    let n = s.plan.controls.len()
+    s.plan.controls[n - 1u64].fit_side = s.plan.controls[n - 1u64].height
+    s.plan.controls[n - 1u64].shadow = shadow
+}
+
+/// Pre-loaded GPU texture image inside a form section.
+pub fn Section.image_tex<Msg>(mut s: Section<Msg>, id: str, tex_id: u32, height: f32, radius: f32, placeholder_symbol: str) {
+    let id = ui_key(s.inputs, UI_CTRL_IMAGE, id)
+    let c = ui_ctrl_base(UI_CTRL_IMAGE, id, "")
+    c.u64_val = tex_id.to_u64()
+    c.symbol = placeholder_symbol.clone()
+    c.height = if height > 1.0 { height } else { 1.0 }
+    c.f32_val = if radius >= 0.0 { radius } else { 8.0 }
+    s.plan.controls.push(move c)
+}
+
+/// Clickable image button inside a form section with an explicit human-readable VoiceOver `label`.
+pub fn Section.image_button<Msg>(
+    mut s: Section<Msg>,
+    id: str,
+    label: str,
+    path_or_url: str,
+    height: f32,
+    radius: f32,
+    placeholder_symbol: str,
+    move msg: Msg
+) {
+    let id = ui_key(s.inputs, UI_CTRL_IMAGE_BTN, id)
+    let c = ui_ctrl_base(UI_CTRL_IMAGE_BTN, id, label)
+    c.text = path_or_url.clone()
+    c.symbol = placeholder_symbol.clone()
+    c.height = if height > 1.0 { height } else { 1.0 }
+    c.f32_val = if radius >= 0.0 { radius } else { 8.0 }
+    s.plan.controls.push(move c)
+    if !s.inputs.consumed && s.inputs.clicked_id == id {
+        s.emitted.push(move msg)
+    }
+}
+
+/// Native Swift Charts-style bar chart with Y-axis scale, subtle horizontal grid lines,
+/// X-axis labels, and per-bar VoiceOver accessibility.
+pub fn Section.bar_chart<Msg>(
+    mut s: Section<Msg>,
+    id: str,
+    labels: [str],
+    values: [f32],
+    tint: UiTint,
+    height: f32
+) {
+    s.bar_chart_ex(id, labels, values, "", tint, height)
+}
+
+pub fn Section.bar_chart_ex<Msg>(
+    mut s: Section<Msg>,
+    id: str,
+    labels: [str],
+    values: [f32],
+    unit: str,
+    tint: UiTint,
+    height: f32
+) {
+    let id = ui_key(s.inputs, UI_CTRL_BAR_CHART, id)
+    let c = ui_ctrl_base(UI_CTRL_BAR_CHART, id, unit)
+    c.tint = tint
+    c.height = if height > 40.0 { height } else { 40.0 }
+    for i in 0..labels.len() { c.options.push(labels[i].clone()) }
+    for i in 0..values.len() { c.chart_values.push(values[i]) }
+    s.plan.controls.push(move c)
+}
+
+@inline
+pub fn Section.canvas<Msg>(
+    mut s: Section<Msg>,
+    id: str,
+    height: f32,
+    ax_label: str,
+    body: (mut CanvasScope) -> () from { body }
+) {
+    let id = ui_key(s.inputs, UI_CTRL_CANVAS, id)
+    let w = s.inputs.canvas_width
+    let place = "${s.inputs.place}/${s.plan.controls.len()}"
+    for cw in s.inputs.canvas_widths { if cw.place == place { w = cw.w } }
+    let h = if height > 1.0 { height } else { 1.0 }
+    let cv = CanvasScope { cmds: Vec.new(), width: w, height: h }
+    body(mut cv)
+    let c = ui_ctrl_base(UI_CTRL_CANVAS, id, ax_label)
+    c.height = h
+    c.f32_val = w
+    c.text = move place
+    c.canvas_cmds = move cv.cmds
+    s.plan.controls.push(move c)
+}
+
+// --- Form Scope ---
+
+pub struct Form<Msg> {
+    pub sections: Vec<UiFormSectionPlan>
+    pub inputs: UiFrameInputs
+    pub emitted: Vec<Msg>
+    pub binding_changed: bool
+}
+
+pub fn ui_form_begin_section<Msg>(f: Form<Msg>, title: str, footer: str) -> Section<Msg> {
+    let inputs = f.inputs.clone()
+    inputs.place = "${inputs.place}/${f.sections.len()}"
+    Section {
+        plan: UiFormSectionPlan {
+            title: title.clone(),
+            footer: footer.clone(),
+            controls: Vec.new(),
+        },
+        inputs: move inputs,
+        emitted: Vec.new(),
+        binding_changed: false,
+    }
+}
+
+pub fn ui_form_end_section<Msg>(mut f: Form<Msg>, move s: Section<Msg>) {
+    if s.binding_changed { f.binding_changed = true }
+    for m in move s.emitted { f.emitted.push(move m) }
+    f.sections.push(move s.plan)
+}
+
+@inline
+pub fn Form.section<Msg>(
+    mut f: Form<Msg>,
+    title: str,
+    body: (mut Section<Msg>) -> () from { body }
+) {
+    let s = ui_form_begin_section(f, title, "")
+    body(mut s)
+    ui_form_end_section(mut f, move s)
+}
+
+@inline
+pub fn Form.section_ex<Msg>(
+    mut f: Form<Msg>,
+    title: str,
+    footer: str,
+    body: (mut Section<Msg>) -> () from { body }
+) {
+    let s = ui_form_begin_section(f, title, footer)
+    body(mut s)
+    ui_form_end_section(mut f, move s)
+}
+
+// --- Page Scope ---
+
+pub struct Page<Msg> {
+    pub plan: UiPagePlan
+    pub inputs: UiFrameInputs
+    pub emitted: Vec<Msg>
+    /// Messages of rows moved (`ui_app_moves_first`)
+    pub move_msgs: Vec<Msg>
+    pub binding_changed: bool
+    /// How far down the page the next block starts
+    pub next_y: f64
+}
+
+/// Whether a block is a list without rows or a grid without tiles.
+priv fn ui_block_is_vacant(page: UiPagePlan, kind: u32, first: u64) -> bool {
+    if kind == UI_BLOCK_COLLECTION { return ui_collection_row_count(page.collections[first]) == 0u64 }
+    kind == UI_BLOCK_GRID && page.grids[first].total_count == 0u64
+}
+
+/// Adds a block below the page's others. Beside them a list without rows takes no room, so it is left out.
+priv fn ui_page_add_block<Msg>(mut p: Page<Msg>, kind: u32, first: u64, end: u64, height: f64) {
+    let n = p.plan.blocks.len()
+    if n == 1u64 && ui_block_is_vacant(p.plan, p.plan.blocks[0].kind, p.plan.blocks[0].first) {
+        p.plan.blocks.clear()
+        p.next_y = ui_page_hero_height(p.inputs.platform, p.plan)
+    } else if n > 0u64 && ui_block_is_vacant(p.plan, kind, first) {
+        return
+    }
+    let b = UiBlockPlan { kind, first, end }
+    p.next_y = p.next_y + ui_block_gap(p.inputs.platform, p.plan, b, ui_page_above(p.plan, ui_page_hero_height(p.inputs.platform, p.plan) > 0.0)) + height
+    p.plan.blocks.push(b)
+}
+
+priv fn ui_inputs_in_pane(move inp: UiFrameInputs, pane: str) -> UiFrameInputs {
+    if inp.pane.len() > 0u64 { inp.pane = pane.clone() }
+    inp
+}
+
+priv fn ui_page_in_pane<Msg>(move inp: UiFrameInputs, pane: str, id: str, title: str) -> Page<Msg> {
+    let inputs = ui_inputs_in_pane(move inp, pane)
+    let plan = UiPagePlan.new(id, title)
+    plan.pane = inputs.pane.clone()
+    Page { plan: move plan, inputs: move inputs, emitted: Vec.new(), move_msgs: Vec.new(), binding_changed: false, next_y: 0.0 }
+}
+
+pub fn Page.subtitle<Msg>(mut p: Page<Msg>, subtitle: str) {
+    p.plan.subtitle = subtitle.clone()
+}
+
+pub fn Page.back_title<Msg>(mut p: Page<Msg>, back_title: str) {
+    p.plan.back_title = back_title.clone()
+}
+
+/// Displays a large async off-main-thread downsampled hero photo at the top of a page, above its first block.
+pub fn Page.hero_image<Msg>(mut p: Page<Msg>, path: str, height: f32, placeholder_symbol: str) {
+    p.next_y = p.next_y - ui_page_first_y(p.inputs.platform, p.plan)
+    p.plan.hero_fit_side = 0.0
+    p.plan.hero_image_path = path.clone()
+    p.plan.hero_image_height = if height > 1.0 { height } else { 1.0 }
+    p.plan.hero_image_placeholder = placeholder_symbol.clone()
+    p.plan.hero_image_late = p.plan.collections.len() > 0u64 || p.plan.grids.len() > 0u64
+    p.next_y = p.next_y + ui_page_first_y(p.inputs.platform, p.plan)
+}
+
+/// The same with a picture that is shown whole, in the middle, like the art of an album: at most `size` points wide and high,
+/// and smaller where the page is narrower. It has no box behind it.
+pub fn Page.hero_image_fit<Msg>(mut p: Page<Msg>, path: str, size: f32, radius: f32, shadow: bool, placeholder_symbol: str, ax_label: str) {
+    // How much room there was in the last frame: what stands below has to know before this one is drawn
+    let room = ui_find_scroll_metric(p.inputs, ui_hero_block_id(p.plan)).block_h.to_f32()
+    p.hero_image(path, if room > 0.0 && room < size { room } else { size }, placeholder_symbol)
+    p.plan.hero_fit_side = if size > 1.0 { size } else { 1.0 }
+    p.plan.hero_radius = if radius >= 0.0 { radius } else { 8.0 }
+    p.plan.hero_shadow = shadow
+    p.plan.hero_label = ax_label.clone()
+}
+
+/// Does the window's search field and its Select All belong to another page than the one being described?
+priv fn ui_other_page_shown(inp: UiFrameInputs) -> bool {
+    inp.shown_pane.len() > 0u64 && inp.shown_pane != inp.pane
+}
+
+/// Lets the user pull the page down to load it anew, as SwiftUI's `.refreshable` does: `msg` is sent once a pull. The
+/// system's spinner stays for as long as `refreshing` is true and then leaves, so set a bool of your state where the
+/// message starts to load and clear it where the answer arrives, or the failure. A second pull meanwhile sends nothing.
+///
+/// Nothing on the Mac, which has no such gesture: SwiftUI's `.refreshable` shows nothing there either, and Apple's apps have
+/// a command. Give the same message to `app.menu("View") { m => m.item("Reload", "r", bloodkit.MOD_CMD, true, .Reload) }`.
+/// BloodKit adds no such command by itself: which page it would reload, and its name, are the app's to say.
+pub fn Page.refreshable<Msg>(mut p: Page<Msg>, refreshing: bool, move msg: Msg) {
+    p.plan.refresh_id = ui_key(p.inputs, UI_KEY_REFRESH, p.plan.id)
+    p.plan.refreshing = refreshing
+    // UIKit takes its refresh control away while a search is on, and lets every pull through then.
+    if !refreshing && !p.inputs.consumed && p.inputs.refreshed_id == p.plan.refresh_id {
+        p.emitted.push(move msg)
+    }
+}
+
+pub fn Page.search<Msg>(mut p: Page<Msg>, mut query: str, placeholder: str) {
+    if !p.inputs.consumed && p.inputs.search_changed && !ui_other_page_shown(p.inputs) {
+        if p.inputs.search_text != query {
+            query = p.inputs.search_text.clone()
+            p.binding_changed = true
+        }
+    }
+    if ui_dev_search(p.inputs, p.plan.id, mut query) { p.binding_changed = true }
+    p.plan.has_search = true
+    p.plan.search_query = query.clone()
+    p.plan.search_placeholder = placeholder.clone()
+    p.plan.search_rev = p.inputs.search_rev
+}
+
+/// iPhone: the search field of `p.search` stays in sight while the page scrolls, as with SwiftUI's
+/// `navigationBarDrawer(displayMode: .always)`. Without this UIKit moves it away with the page, and it comes back at
+/// the top.
+pub fn Page.search_stays<Msg>(mut p: Page<Msg>) {
+    p.plan.search_stays = true
+}
+
+pub fn Page.toolbar_button<Msg>(mut p: Page<Msg>, id: str, label: str, symbol: str, role: UiButtonRole, move msg: Msg) {
+    p.toolbar_button_disabled(id, label, symbol, role, false, move msg)
+}
+
+pub fn Page.toolbar_button_disabled<Msg>(mut p: Page<Msg>, id: str, label: str, symbol: str, role: UiButtonRole, disabled: bool, move msg: Msg) {
+    let id = ui_key(p.inputs, UI_KEY_TOOLBAR, id)
+    let aid = 0x50000000u32 | (fnv1a_u32("${p.plan.id}::tb::${id}") & 0x00FFFFFFu32)
+    p.plan.toolbar.push(UiToolbarItemPlan {
+        id: id.clone(),
+        action_id: aid,
+        label: label.clone(),
+        symbol: symbol.clone(),
+        role,
+        disabled,
+        is_menu: false,
+        menu_options: Vec.new(),
+    })
+    if !p.inputs.consumed && !disabled && (p.inputs.toolbar_action_id == aid || p.inputs.clicked_id == id) {
+        p.emitted.push(move msg)
+    }
+}
+
+pub fn ui_page_begin_menu<Msg>(p: Page<Msg>, id: str) -> Menu<Msg> {
+    let id = ui_key(p.inputs, UI_KEY_TOOLBAR, id)
+    Menu {
+        options: Vec.new(),
+        menu_action_id: p.inputs.menu_action_id,
+        consumed: p.inputs.consumed,
+        emitted: Vec.new(),
+        prefix: "${p.plan.id}::menu::${id}",
+    }
+}
+
+pub fn ui_page_end_menu<Msg>(mut p: Page<Msg>, id: str, label: str, symbol: str, move m: Menu<Msg>) {
+    let id = ui_key(p.inputs, UI_KEY_TOOLBAR, id)
+    let aid = 0x50000000u32 | (fnv1a_u32("${p.plan.id}::tb::${id}") & 0x00FFFFFFu32)
+    for msg in move m.emitted { p.emitted.push(move msg) }
+    p.plan.toolbar.push(UiToolbarItemPlan {
+        id: id.clone(),
+        action_id: aid,
+        label: label.clone(),
+        symbol: symbol.clone(),
+        role: .Plain,
+        disabled: false,
+        is_menu: true,
+        menu_options: move m.options,
+    })
+}
+
+@inline
+pub fn Page.toolbar_menu<Msg>(
+    mut p: Page<Msg>,
+    id: str,
+    label: str,
+    symbol: str,
+    body: (mut Menu<Msg>) -> () from { body }
+) {
+    let m = ui_page_begin_menu(p, id)
+    body(mut m)
+    ui_page_end_menu(mut p, id, label, symbol, move m)
+}
+
+pub fn ui_empty_collection_plan(id: str, count: u64) -> UiCollectionPlan {
+    UiCollectionPlan {
+        id: id.clone(),
+        total_count: count,
+        columns: Vec.new(),
+        sort_col: "",
+        sort_asc: true,
+        has_sort: false,
+        has_selection: false,
+        reorderable: false,
+        reorder_edit_mode: false,
+        lifted: Vec.new(),
+        lifted_ids: Vec.new(),
+        varies: false,
+        goal_row: -1i64,
+        dev: UiDevNote.new(),
+        sections: Vec.new(),
+        sections_sig: 14695981039346656037u64,
+        key_place: UiKeyPlace.none(""),
+        key_scrolls: false,
+    }
+}
+
+pub fn ui_page_begin_collection<Msg>(p: Page<Msg>, id: str, count: u64) -> Collection<Msg> {
+    let id = ui_key(p.inputs, UI_KEY_LIST, id)
+    let plan = ui_empty_collection_plan(id, count)
+    // The row height is the list's own; where it has scrolled to is the page's
+    let own = ui_find_scroll_metric(p.inputs, ui_list_block_id(p.plan, id))
+    let metric = ui_page_scroll_metric(p.inputs, p.plan, id)
+    metric.measured_row_h = own.measured_row_h
+    metric.needs_row = own.needs_row
+    metric.header_hs = own.header_hs
+    metric.footer_hs = own.footer_hs
+    metric.varied = own.varied
+    plan.varies = metric.varied.len() > 0u64
+    if p.plan.blocks.len() > 0u64 {
+        // Beside other blocks there are no tiles to fill, and room to spare for what those measure anew
+        metric.overscan_top = 0.0
+        metric.overscan_bottom = 0.0
+    }
+    let late_hero_h = if p.plan.hero_image_height > 0.0 { 0.0 } else { metric.block_h }
+    let above = ui_page_above(p.plan, late_hero_h > 0.0 || ui_page_hero_height(p.inputs.platform, p.plan) > 0.0)
+    let inputs = p.inputs.clone()
+    if ui_other_page_shown(inputs) { inputs.select_all_pressed = false }
+    ui_dev_enter_page(mut inputs, p.plan.id)
+    Collection {
+        plan: move plan,
+        inputs: move inputs,
+        emitted: Vec.new(),
+        binding_changed: false,
+        bound_sel_active: false,
+        bound_sel_ids: Vec.new(),
+        visible_row_ids: Vec.new(),
+        full_row_ids: Vec.new(),
+        clicked_row_id: "",
+        click_mods: 0u32,
+        clicked_row: -1i64,
+        bound_anchor: "",
+        key: UiKeyWork.none(),
+        key_msgs: Vec.new(),
+        key_top_msgs: Vec.new(),
+        metric,
+        next_y: p.next_y + late_hero_h,
+        above,
+        pass: UI_PASS_FIRST,
+        kept: .None,
+        kept_y: p.next_y + late_hero_h,
+        kept_above: above,
+        gives_ids: false,
+        moves: false,
+        moved: UiResolvedReorder.none(),
+        move_msgs: Vec.new(),
+    }
+}
+
+pub fn ui_page_end_collection<Msg>(mut p: Page<Msg>, move c: Collection<Msg>) {
+    if ui_collection_seeks_row(c) { c.plan.goal_row = ui_collection_find_row(c, c.inputs.goal_id) }
+    if c.binding_changed { p.binding_changed = true }
+    let tapped = ui_key_finish(mut c)
+    let height = ui_collection_height(c.inputs.platform, c.plan, ui_collection_row_height(c), c.metric.header_hs.view_of(), c.metric.footer_hs.view_of())
+    for m in move c.emitted { p.emitted.push(move m) }
+    let from_top = c.key.for_top
+    if tapped && !from_top { for m in move c.key_msgs { p.emitted.push(move m) } }
+    if tapped && from_top { for m in move c.key_top_msgs { p.emitted.push(move m) } }
+    for m in move c.move_msgs { p.move_msgs.push(move m) }
+    p.plan.collections.push(move c.plan)
+    let n = p.plan.collections.len()
+    ui_page_add_block(mut p, UI_BLOCK_COLLECTION, n - 1u64, n, height)
+}
+
+@inline
+pub fn Page.collection<Msg>(
+    mut p: Page<Msg>,
+    id: str,
+    count: u64,
+    body: (mut Collection<Msg>) -> () from { body }
+) {
+    let c = ui_page_begin_collection(p, id, count)
+    loop {
+        body(mut c)
+        if !ui_collection_again(mut c) { break }
+    }
+    ui_page_end_collection(mut p, move c)
+}
+
+@inline
+pub fn Page.virtual_list<Msg>(
+    mut p: Page<Msg>,
+    id: str,
+    count: u64,
+    row_body: (mut Row<Msg>) -> () from { row_body }
+) {
+    let c = ui_page_begin_collection(p, id, count)
+    let range = ui_collection_visible_rows(c, "", count)
+    let sec = UiSectionListPlan {
+        id: "",
+        header: "",
+        footer: "",
+        total_count: count,
+        first_visible: range.0,
+        rows_h: 0.0,
+        rows: Vec.with_capacity(range.1 - range.0),
+    }
+    let i = ui_collection_first_row(mut c, sec, range.1)
+    while i >= 0i64 {
+        let r = ui_collection_open_row(c, sec, range.1, i)
+        row_body(mut r)
+        i = ui_collection_next_row(mut c, mut sec, range.1, i, move r)
+    }
+    ui_collection_end_section(mut c, move sec)
+    ui_page_end_collection(mut p, move c)
+}
+
+pub fn ui_page_begin_form<Msg>(p: Page<Msg>) -> Form<Msg> {
+    let inputs = p.inputs.clone()
+    inputs.place = "${inputs.place}/${p.plan.id}/${p.plan.form_sections.len()}"
+    Form {
+        sections: Vec.new(),
+        inputs: move inputs,
+        emitted: Vec.new(),
+        binding_changed: false,
+    }
+}
+
+/// Height of a form in a page. The Mac's is known but for its wrapped text; that, and all of it on iOS, is what the
+/// runtime measured when it last drew the form.
+priv fn ui_page_form_height<Msg>(p: Page<Msg>, first: u64, end: u64) -> f64 {
+    let least: f64 = if p.inputs.platform == PLATFORM_MACOS { ui_mac_form_least_height(p.plan.form_sections[first..end]).to_f64() } else { 0.0 }
+    least + ui_find_scroll_metric(p.inputs, ui_form_block_id(p.plan, first)).block_h
+}
+
+pub fn ui_page_end_form<Msg>(mut p: Page<Msg>, move f: Form<Msg>) {
+    if f.binding_changed { p.binding_changed = true }
+    for m in move f.emitted { p.emitted.push(move m) }
+    let first = p.plan.form_sections.len()
+    for s in move f.sections { p.plan.form_sections.push(move s) }
+    let end = p.plan.form_sections.len()
+    if first == end { return }
+    let n = p.plan.blocks.len()
+    if n > 0u64 && p.plan.blocks[n - 1u64].kind == UI_BLOCK_FORM {
+        let b0 = p.plan.blocks[n - 1u64].first
+        p.next_y = p.next_y + ui_page_form_height(p, b0, end) - ui_page_form_height(p, b0, first)
+        p.plan.blocks[n - 1u64].end = end
+        return
+    }
+    ui_page_add_block(mut p, UI_BLOCK_FORM, first, end, ui_page_form_height(p, first, end))
+}
+
+@inline
+pub fn Page.form<Msg>(
+    mut p: Page<Msg>,
+    body: (mut Form<Msg>) -> () from { body }
+) {
+    let f = ui_page_begin_form(p)
+    body(mut f)
+    ui_page_end_form(mut p, move f)
+}
+
+priv fn ui_page_set_empty_state<Msg>(mut p: Page<Msg>, move es: UiEmptyStatePlan) {
+    let is_new = !p.plan.empty_state.enabled
+    p.plan.empty_state = move es
+    if !is_new { return }
+    let more = ui_find_scroll_metric(p.inputs, ui_empty_block_id(p.plan)).block_h
+    ui_page_add_block(mut p, UI_BLOCK_EMPTY, 0u64, 0u64, ui_empty_state_height(p.inputs.platform) + more)
+}
+
+pub fn Page.empty_state<Msg>(mut p: Page<Msg>, symbol: str, title: str, subtitle: str, button_label: str, move msg: Msg) {
+    let bid = ui_key(p.inputs, UI_KEY_EMPTY, "${p.plan.id}::empty_btn")
+    ui_page_set_empty_state(mut p, UiEmptyStatePlan {
+        enabled: true,
+        symbol: symbol.clone(),
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        button_id: bid.clone(),
+        button_label: button_label.clone(),
+    })
+    if !p.inputs.consumed && p.inputs.clicked_id == bid {
+        p.emitted.push(move msg)
+    }
+}
+
+pub fn Page.empty_state_plain<Msg>(mut p: Page<Msg>, symbol: str, title: str, subtitle: str) {
+    ui_page_set_empty_state(mut p, UiEmptyStatePlan {
+        enabled: true,
+        symbol: symbol.clone(),
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        button_id: "",
+        button_label: "",
+    })
+}
+
+// --- Destination Scope (Tab on iOS, Sidebar entry on macOS, Split container on iPad / open Duo) ---
+
+pub struct Destination<Msg> {
+    pub plan: UiDestinationPlan
+    pub root: Page<Msg>
+    pub app_inputs: UiFrameInputs
+    pub emitted: Vec<Msg>
+    pub binding_changed: bool
+}
+
+pub fn Destination.sidebar_only<Msg>(mut d: Destination<Msg>) {
+    d.plan.sidebar_only = true
+}
+
+pub fn Destination.ios_only<Msg>(mut d: Destination<Msg>) {
+    d.plan.ios_only = true
+}
+
+/// Sidebar item count (shown muted in Mac & open Duo/iPad sidebars; never shows a red iPhone tab badge).
+pub fn Destination.count<Msg>(mut d: Destination<Msg>, count: u32) {
+    d.plan.count = count
+}
+
+/// Real attention badge (shows a red badge on iPhone/iPad tab bar and badge on sidebar).
+pub fn Destination.badge<Msg>(mut d: Destination<Msg>, count: u32) {
+    d.plan.badge = count
+}
+
+/// Sets an async thumbnail artwork (local file or `http(s)://` URL) for this sidebar destination.
+pub fn Destination.image<Msg>(mut d: Destination<Msg>, path_or_url: str) {
+    d.plan.image_path = path_or_url.clone()
+}
+
+/// Sets a pre-loaded GPU texture artwork for this sidebar destination.
+pub fn Destination.image_tex<Msg>(mut d: Destination<Msg>, tex_id: u32) {
+    d.plan.image_tex_id = tex_id
+}
+
+pub fn Destination.title<Msg>(mut d: Destination<Msg>, title: str) {
+    d.root.plan.title = title.clone()
+}
+
+pub fn Destination.subtitle<Msg>(mut d: Destination<Msg>, subtitle: str) {
+    d.root.plan.subtitle = subtitle.clone()
+}
+
+pub fn Destination.hero_image<Msg>(mut d: Destination<Msg>, path: str, height: f32, placeholder_symbol: str) {
+    d.root.hero_image(path, height, placeholder_symbol)
+}
+
+pub fn Destination.hero_image_fit<Msg>(mut d: Destination<Msg>, path: str, size: f32, radius: f32, shadow: bool, placeholder_symbol: str, ax_label: str) {
+    d.root.hero_image_fit(path, size, radius, shadow, placeholder_symbol, ax_label)
+}
+
+pub fn Destination.back_title<Msg>(mut d: Destination<Msg>, back_title: str) {
+    d.root.plan.back_title = back_title.clone()
+}
+
+pub fn Destination.search<Msg>(mut d: Destination<Msg>, mut query: str, placeholder: str) {
+    d.root.search(mut query, placeholder)
+}
+
+/// See `Page.refreshable`.
+pub fn Destination.refreshable<Msg>(mut d: Destination<Msg>, refreshing: bool, move msg: Msg) {
+    d.root.refreshable(refreshing, move msg)
+}
+
+/// iPhone: `d.search`'s field stays in sight while the page scrolls (see `Page.search_stays`).
+pub fn Destination.search_stays<Msg>(mut d: Destination<Msg>) {
+    d.root.search_stays()
+}
+
+pub fn Destination.toolbar_button<Msg>(mut d: Destination<Msg>, id: str, label: str, symbol: str, role: UiButtonRole, move msg: Msg) {
+    d.root.toolbar_button(id, label, symbol, role, move msg)
+}
+
+pub fn Destination.toolbar_button_disabled<Msg>(mut d: Destination<Msg>, id: str, label: str, symbol: str, role: UiButtonRole, disabled: bool, move msg: Msg) {
+    d.root.toolbar_button_disabled(id, label, symbol, role, disabled, move msg)
+}
+
+@inline
+pub fn Destination.toolbar_menu<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    label: str,
+    symbol: str,
+    body: (mut Menu<Msg>) -> () from { body }
+) {
+    let m = ui_page_begin_menu(d.root, id)
+    body(mut m)
+    ui_page_end_menu(mut d.root, id, label, symbol, move m)
+}
+
+@inline
+pub fn Destination.collection<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    count: u64,
+    body: (mut Collection<Msg>) -> () from { body }
+) {
+    let c = ui_page_begin_collection(d.root, id, count)
+    loop {
+        body(mut c)
+        if !ui_collection_again(mut c) { break }
+    }
+    ui_page_end_collection(mut d.root, move c)
+}
+
+@inline
+pub fn Destination.virtual_list<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    count: u64,
+    row_body: (mut Row<Msg>) -> () from { row_body }
+) {
+    let c = ui_page_begin_collection(d.root, id, count)
+    let range = ui_collection_visible_rows(c, "", count)
+    let sec = UiSectionListPlan {
+        id: "",
+        header: "",
+        footer: "",
+        total_count: count,
+        first_visible: range.0,
+        rows_h: 0.0,
+        rows: Vec.with_capacity(range.1 - range.0),
+    }
+    let i = ui_collection_first_row(mut c, sec, range.1)
+    while i >= 0i64 {
+        let r = ui_collection_open_row(c, sec, range.1, i)
+        row_body(mut r)
+        i = ui_collection_next_row(mut c, mut sec, range.1, i, move r)
+    }
+    ui_collection_end_section(mut c, move sec)
+    ui_page_end_collection(mut d.root, move c)
+}
+
+@inline
+pub fn Destination.form<Msg>(
+    mut d: Destination<Msg>,
+    body: (mut Form<Msg>) -> () from { body }
+) {
+    let f = ui_page_begin_form(d.root)
+    body(mut f)
+    ui_page_end_form(mut d.root, move f)
+}
+
+pub fn Destination.empty_state<Msg>(mut d: Destination<Msg>, symbol: str, title: str, subtitle: str, button_label: str, move msg: Msg) {
+    d.root.empty_state(symbol, title, subtitle, button_label, move msg)
+}
+
+pub fn Destination.empty_state_plain<Msg>(mut d: Destination<Msg>, symbol: str, title: str, subtitle: str) {
+    d.root.empty_state_plain(symbol, title, subtitle)
+}
+
+pub fn ui_dest_begin_subpage<Msg>(d: Destination<Msg>, pane: str, id: str, title: str) -> Page<Msg> {
+    // A push covers the secondary column on iOS. The Mac inspector stays beside every level.
+    let ios = d.app_inputs.platform != PLATFORM_MACOS
+    let visible = !ios || (d.app_inputs.is_split_showing_both && d.app_inputs.shown_depth == 0u64)
+    // A new detail can reuse all the previous detail's local row and control IDs.
+    let key = if ios { "${pane}/${d.root.plan.id}\u{1f}${id}" } else { "${pane}/${d.root.plan.id}" }
+    let p = ui_page_in_pane(ui_page_inputs(d.app_inputs, d.plan.id, visible), key, id, title)
+    p.inputs.place = d.root.plan.id.clone()
+    p
+}
+
+pub fn ui_dest_begin_pushed<Msg>(d: Destination<Msg>, id: str, title: str) -> Page<Msg> {
+    let depth = d.plan.pushed_pages.len() + 1u64
+    let p = ui_page_in_pane(ui_page_inputs(d.app_inputs, d.plan.id, depth >= d.app_inputs.shown_depth), "n${depth - 1u64}/${d.root.plan.id}", id, title)
+    p.plan.depth = depth
+    p.inputs.place = "${d.root.plan.id}/${p.plan.depth}"
+    p
+}
+
+pub fn ui_dest_end_detail<Msg>(mut d: Destination<Msg>, move p: Page<Msg>) {
+    if p.binding_changed { d.binding_changed = true }
+    for m in move p.emitted { d.emitted.push(move m) }
+    for m in move p.move_msgs { d.root.move_msgs.push(move m) }
+    d.plan.has_detail = true
+    d.plan.detail_page = move p.plan
+}
+
+pub fn ui_dest_end_pushed<Msg>(mut d: Destination<Msg>, move p: Page<Msg>) {
+    if p.binding_changed { d.binding_changed = true }
+    for m in move p.emitted { d.emitted.push(move m) }
+    for m in move p.move_msgs { d.root.move_msgs.push(move m) }
+    d.plan.pushed_pages.push(move p.plan)
+}
+
+/// Declares the inspector on macOS or the secondary split column on iPadOS and open iPhone Duo.
+/// For compact iOS, bind `app.nav_path` and use `d.pushed_page` for the selected row.
+/// Give both pages the same stable item ID so a fold preserves the scroll position.
+@inline
+pub fn Destination.detail<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    title: str,
+    body: (mut Page<Msg>) -> () from { body }
+) {
+    let p = ui_dest_begin_subpage(d, "i", id, title)
+    body(mut p)
+    ui_dest_end_detail(mut d, move p)
+}
+
+/// Declares a multi-level pushed page inside this destination's navigation stack.
+@inline
+pub fn Destination.pushed_page<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    title: str,
+    body: (mut Page<Msg>) -> () from { body }
+) {
+    let p = ui_dest_begin_pushed(d, id, title)
+    body(mut p)
+    ui_dest_end_pushed(mut d, move p)
+}
+
+// --- Sheet Scope (UISheetPresentationController on iOS, NSWindow sheet on macOS) ---
+
+pub struct Sheet<Msg> {
+    pub plan: UiSheetPlan
+    pub inputs: UiFrameInputs
+    pub emitted: Vec<Msg>
+    pub binding_changed: bool
+    pub discard_prompt_needed: bool
+}
+
+pub fn Sheet.confirm<Msg>(mut sh: Sheet<Msg>, symbol: str, enabled: bool, move msg: Msg) {
+    let cid = "__bk_ui_sheet_confirm_${sh.plan.id}"
+    sh.plan.has_confirm = true
+    sh.plan.confirm_id = cid.clone()
+    sh.plan.confirm_symbol = symbol.clone()
+    sh.plan.confirm_enabled = enabled
+    if !sh.inputs.consumed && enabled && sh.inputs.clicked_id == cid {
+        sh.emitted.push(move msg)
+    }
+}
+
+/// The words on the confirm button on the Mac, and what VoiceOver says for its symbol on iOS. "Done" unless set.
+pub fn Sheet.confirm_title<Msg>(mut sh: Sheet<Msg>, title: str) {
+    sh.plan.confirm_title = title.clone()
+}
+
+pub fn Sheet.cancel<Msg>(mut sh: Sheet<Msg>, move msg: Msg) {
+    let cid = "__bk_ui_sheet_cancel_${sh.plan.id}"
+    sh.plan.cancel_id = cid.clone()
+    if !sh.inputs.consumed {
+        let clicked_close = sh.inputs.clicked_id == cid
+        let dismissed = sh.inputs.sheet_dismissed
+        let attempt_allow = sh.inputs.sheet_dismiss_attempt && (!sh.plan.dirty || sh.plan.dirty_policy is .AllowDismiss)
+        if clicked_close || dismissed || attempt_allow {
+            sh.emitted.push(move msg)
+        } else if sh.inputs.sheet_dismiss_attempt && sh.plan.dirty && sh.plan.dirty_policy is .AskDiscard {
+            sh.discard_prompt_needed = true
+        }
+    }
+}
+
+pub fn Sheet.dirty<Msg>(mut sh: Sheet<Msg>, is_dirty: bool, policy: UiDirtyPolicy) {
+    sh.plan.dirty = is_dirty
+    sh.plan.dirty_policy = policy
+}
+
+pub fn Sheet.detent_medium<Msg>(mut sh: Sheet<Msg>) {
+    sh.plan.medium_detent = true
+}
+
+pub fn Sheet.detent_large<Msg>(mut sh: Sheet<Msg>) {
+    sh.plan.medium_detent = false
+}
+
+pub fn ui_sheet_begin_form<Msg>(sh: Sheet<Msg>) -> Form<Msg> {
+    let inputs = sh.inputs.clone()
+    inputs.place = "sheet/${sh.plan.form_sections.len()}"
+    Form {
+        sections: Vec.new(),
+        inputs: move inputs,
+        emitted: Vec.new(),
+        binding_changed: false,
+    }
+}
+
+pub fn ui_sheet_end_form<Msg>(mut sh: Sheet<Msg>, move f: Form<Msg>) {
+    if f.binding_changed { sh.binding_changed = true }
+    for m in move f.emitted { sh.emitted.push(move m) }
+    for s in move f.sections { sh.plan.form_sections.push(move s) }
+}
+
+@inline
+pub fn Sheet.form<Msg>(
+    mut sh: Sheet<Msg>,
+    body: (mut Form<Msg>) -> () from { body }
+) {
+    let f = ui_sheet_begin_form(sh)
+    body(mut f)
+    ui_sheet_end_form(mut sh, move f)
+}
+
+// --- Top-Level App Container Methods ---
+
+pub fn ui_app_begin_dest<Msg>(app: App<Msg>, id: str, label: str, symbol: str) -> Destination<Msg> {
+    Destination {
+        plan: UiDestinationPlan {
+            id: id.clone(),
+            label: label.clone(),
+            symbol: symbol.clone(),
+            image_path: "",
+            image_tex_id: 0u32,
+            count: 0u32,
+            badge: 0u32,
+            sidebar_only: false,
+            ios_only: false,
+            root_page: UiPagePlan.new(id, label),
+            has_detail: false,
+            detail_page: UiPagePlan.new("", ""),
+            pushed_pages: Vec.new(),
+        },
+        root: ui_page_in_pane(ui_page_inputs(app.inputs, id, app.inputs.shown_depth == 0u64 || app.inputs.is_split_showing_both), "p/${id}", id, label),
+        app_inputs: app.inputs.clone(),
+        emitted: Vec.new(),
+        binding_changed: false,
+    }
+}
+
+/// A move names rows by where they were as the frame began, so it goes before the frame's other messages: one of those may
+/// add or remove a row.
+priv fn ui_app_moves_first<Msg>(mut app: App<Msg>, move moves: Vec<Msg>) {
+    let at: u64 = 0u64
+    for m in move moves {
+        try { app.emitted.insert(at, move m)? } catch { std.NotFound { .. } => () }
+        at = at + 1u64
+    }
+}
+
+pub fn ui_app_end_dest<Msg>(mut app: App<Msg>, move d: Destination<Msg>) {
+    if d.binding_changed || d.root.binding_changed { app.binding_changed = true }
+    for m in move d.root.emitted { app.emitted.push(move m) }
+    for m in move d.emitted { app.emitted.push(move m) }
+    ui_app_moves_first(mut app, move d.root.move_msgs)
+    let dp = d.plan
+    dp.root_page = move d.root.plan
+    if app.plan.active_dest_id.len() == 0u64 {
+        app.plan.active_dest_id = dp.id.clone()
+    }
+    app.plan.destinations.push(move dp)
+}
+
+@inline
+pub fn App.destination<Msg>(
+    mut app: App<Msg>,
+    id: str,
+    label: str,
+    symbol: str,
+    body: (mut Destination<Msg>) -> () from { body }
+) {
+    let d = ui_app_begin_dest(app, id, label, symbol)
+    body(mut d)
+    ui_app_end_dest(mut app, move d)
+}
+
+/// Single-page convenience wrapper (creates one destination with no tab/sidebar chrome).
+@inline
+pub fn App.page<Msg>(
+    mut app: App<Msg>,
+    id: str,
+    title: str,
+    body: (mut Page<Msg>) -> () from { body }
+) {
+    let d = ui_app_begin_dest(app, id, title, "list.bullet")
+    body(mut d.root)
+    ui_app_end_dest(mut app, move d)
+}
+
+pub fn ui_app_begin_settings<Msg>(app: App<Msg>, title: str) -> Page<Msg> {
+    ui_page_in_pane(app.inputs.clone(), "s", "__bk_settings", title)
+}
+
+pub fn ui_app_end_settings<Msg>(mut app: App<Msg>, title: str, width: f32, height: f32, move p: Page<Msg>) {
+    if p.binding_changed { app.binding_changed = true }
+    for m in move p.emitted { app.emitted.push(move m) }
+    ui_app_moves_first(mut app, move p.move_msgs)
+    app.plan.settings = UiSettingsPlan {
+        enabled: true,
+        title: title.clone(),
+        width,
+        height,
+        page: move p.plan,
+    }
+}
+
+@inline
+pub fn App.settings_window<Msg>(
+    mut app: App<Msg>,
+    title: str,
+    width: f32,
+    height: f32,
+    body: (mut Page<Msg>) -> () from { body }
+) {
+    let p = ui_app_begin_settings(app, title)
+    body(mut p)
+    ui_app_end_settings(mut app, title, width, height, move p)
+}
+
+pub fn ui_app_begin_sheet<Msg>(app: App<Msg>, id: str, title: str) -> Sheet<Msg> {
+    let sh_plan = UiSheetPlan.closed()
+    sh_plan.open = true
+    sh_plan.id = id.clone()
+    sh_plan.title = title.clone()
+    let inputs = ui_inputs_in_pane(app.inputs.clone(), "h/${id}")
+    if inputs.sheet_dismiss_owner.len() > 0u64 && inputs.sheet_dismiss_owner != ui_ios_sheet_key(id) {
+        inputs.sheet_dismissed = false
+        inputs.sheet_dismiss_attempt = false
+    }
+    Sheet {
+        plan: move sh_plan,
+        inputs: move inputs,
+        emitted: Vec.new(),
+        binding_changed: false,
+        discard_prompt_needed: false,
+    }
+}
+
+pub fn ui_app_end_sheet<Msg>(mut app: App<Msg>, move sh: Sheet<Msg>) {
+    if sh.binding_changed { app.binding_changed = true }
+    if sh.discard_prompt_needed { app.sheet_discard_prompt = true }
+    for m in move sh.emitted { app.emitted.push(move m) }
+    app.plan.sheet = move sh.plan
+}
+
+@inline
+pub fn App.sheet<Msg>(
+    mut app: App<Msg>,
+    id: str,
+    title: str,
+    body: (mut Sheet<Msg>) -> () from { body }
+) {
+    let sh = ui_app_begin_sheet(app, id, title)
+    body(mut sh)
+    ui_app_end_sheet(mut app, move sh)
+}
+
+// --- Virtualised Artwork Grid (`Page.grid`, `Destination.grid`, `GridItem<Msg>`) ---
+
+pub fn ui_grid_cols(avail_w: f32, min_tile_w: f32, gap: f32) -> u64 {
+    let mw = if min_tile_w > 48.0 { min_tile_w } else { 120.0 }
+    let g = if gap >= 0.0 { gap } else { 12.0 }
+    if avail_w <= mw { return 1u64 }
+    let c = ((avail_w + g) / (mw + g)).floor().to_u64()
+    if c < 1u64 { 1u64 } else { c }
+}
+
+/// How a grid lays its tiles out in `w` points. The plan of a page and both renderers ask here, so they agree.
+pub fn ui_grid_layout(w: f32, min_tile_w: f32, is_ios: bool) -> UiGridMetrics {
+    let gap: f32 = if is_ios { 12.0 } else { 16.0 }
+    let label_h: f32 = if is_ios { 46.0 } else { 44.0 }
+    let avail_w: f32 = if w > 64.0 { w } else { 64.0 }
+    let cols = ui_grid_cols(avail_w, min_tile_w, gap)
+    let tile_w = (avail_w - gap * (cols - 1u64).to_f32()) / cols.to_f32()
+    UiGridMetrics { cols, gap, tile_w, art_h: tile_w, label_h, row_stride: tile_w + label_h + gap }
+}
+
+/// Space above a grid's first row.
+pub const UI_GRID_TOP: f64 = 16.0
+
+/// Height a whole grid takes in a page.
+pub fn ui_grid_height(m: UiGridMetrics, count: u64) -> f64 {
+    if count == 0u64 { return 0.0 }
+    UI_GRID_TOP + ((count + m.cols - 1u64) / m.cols).to_f64() * m.row_stride.to_f64()
+}
+
+/// The tiles on screen and `overscan_rows` more above and below. `offset_y` is how far the grid's top is above the
+/// screen's, and is below zero for a grid further down.
+pub fn ui_grid_visible_range(
+    total_count: u64,
+    cols: u64,
+    offset_y: f64,
+    viewport_h: f32,
+    row_stride: f32,
+    overscan_rows: u64
+) -> (u64, u64) {
+    if total_count == 0u64 || cols == 0u64 { return (0u64, 0u64) }
+    let stride = if row_stride > 16.0 { row_stride.to_f64() } else { 160.0 }
+    let over = overscan_rows.to_f64() * stride
+    let y0 = offset_y - UI_GRID_TOP - over
+    let y1 = offset_y - UI_GRID_TOP + (if viewport_h > 100.0 { viewport_h.to_f64() } else { 800.0 }) + over
+    if y1 <= 0.0 { return (0u64, 0u64) }
+    let first = (if y0 > 0.0 { (y0 / stride).floor().to_u64() } else { 0u64 }) * cols
+    let end = ((y1 / stride).floor().to_u64() + 1u64) * cols
+    (if first < total_count { first } else { total_count }, if end < total_count { end } else { total_count })
+}
+
+/// Where an arrow key goes from the tile `at` (-1 for none): `delta` -1 and 1 for left and right, -2 and 2 for up and down.
+/// The selection stays where there is no tile, but down from the last row but one reaches the last tile.
+pub fn ui_grid_keyboard_target(at: i64, delta: i32, cols: u64, total_count: u64) -> i64 {
+    if total_count == 0u64 { return -1i64 }
+    if at < 0i64 { return 0i64 }
+    let n = total_count.to_i64()
+    let c = cols.to_i64()
+    if delta == -1i32 { return if at > 0i64 { at - 1i64 } else { at } }
+    if delta == 1i32 { return if at + 1i64 < n { at + 1i64 } else { at } }
+    if delta == -2i32 { return if at >= c { at - c } else { at } }
+    if delta != 2i32 || at / c == (n - 1i64) / c { return at }
+    if at + c < n { at + c } else { n - 1i64 }
+}
+
+pub struct GridItem<Msg> {
+    pub index: u64
+    pub plan: UiGridItemPlan
+    pub grid_prefix: str
+    pub inputs: UiRowInputs
+    pub nav_select_this: bool
+    pub nav_activate_this: bool
+    pub emitted: Vec<Msg>
+}
+
+pub fn GridItem.id<Msg>(mut g: GridItem<Msg>, id: str) {
+    g.plan.id = id.clone()
+    g.plan.full_id = "${g.grid_prefix}::${id}"
+}
+
+pub fn GridItem.title<Msg>(mut g: GridItem<Msg>, title: str) {
+    g.plan.title = title.clone()
+}
+
+pub fn GridItem.subtitle<Msg>(mut g: GridItem<Msg>, subtitle: str) {
+    g.plan.subtitle = subtitle.clone()
+}
+
+pub fn GridItem.badge<Msg>(mut g: GridItem<Msg>, badge: str) {
+    g.plan.badge = badge.clone()
+}
+
+pub fn GridItem.image<Msg>(mut g: GridItem<Msg>, path_or_url: str, placeholder_symbol: str) {
+    g.plan.image_path = path_or_url.clone()
+    g.plan.image_fit = false
+    g.plan.placeholder_symbol = if placeholder_symbol.len() > 0u64 { placeholder_symbol.clone() } else { "photo" }
+}
+
+pub fn GridItem.image_fit<Msg>(mut g: GridItem<Msg>, path_or_url: str, placeholder_symbol: str) {
+    g.plan.image_path = path_or_url.clone()
+    g.plan.image_fit = true
+    g.plan.placeholder_symbol = if placeholder_symbol.len() > 0u64 { placeholder_symbol.clone() } else { "photo" }
+}
+
+pub fn GridItem.image_tex<Msg>(mut g: GridItem<Msg>, tex_id: u32, placeholder_symbol: str) {
+    g.plan.image_tex_id = tex_id
+    g.plan.placeholder_symbol = if placeholder_symbol.len() > 0u64 { placeholder_symbol.clone() } else { "photo" }
+}
+
+pub fn GridItem.selected<Msg>(mut g: GridItem<Msg>, is_selected: bool) {
+    g.plan.selected = is_selected
+}
+
+pub fn GridItem.on_tap<Msg>(mut g: GridItem<Msg>, move msg: Msg) {
+    if !g.inputs.consumed && (g.inputs.clicked_id == g.plan.full_id || g.nav_select_this) {
+        g.emitted.push(move msg)
+    }
+}
+
+pub fn GridItem.on_double_tap<Msg>(mut g: GridItem<Msg>, move msg: Msg) {
+    if !g.inputs.consumed && (g.inputs.double_clicked_id == g.plan.full_id || g.nav_activate_this) {
+        g.emitted.push(move msg)
+    }
+}
+
+pub fn GridItem.context_action<Msg>(mut g: GridItem<Msg>, title: str, symbol: str, role: UiButtonRole, move msg: Msg) {
+    let mid = 0x38000000u32 | (fnv1a_u32("${g.plan.full_id}::ctx::${title}") & 0x00FFFFFFu32)
+    g.plan.context_actions.push(UiSwipePlan {
+        action_id: "${g.plan.full_id}::ctx::${title}",
+        title: title.clone(),
+        symbol: symbol.clone(),
+        role,
+        tint: if role is .Destructive { .Red } else { .Default },
+        leading: false,
+        menu_id: mid,
+    })
+    if !g.inputs.consumed && g.inputs.menu_action_id == mid {
+        g.emitted.push(move msg)
+    }
+}
+
+/// One grid while its tiles are being declared.
+pub struct UiGridScope {
+    pub plan: UiGridPlan
+    /// The tiles to build: those to show, `shown_end` being behind the last, and any the selection has to know of
+    pub first: u64
+    pub end: u64
+    pub shown_end: u64
+    pub height: f64
+    pub target: i64
+    pub open: i64
+    /// Select everything, or from the selection's anchor to `range_to`
+    pub select_all: bool
+    pub select_range: bool
+    pub range_to: str
+    pub ids: Vec<str>
+}
+
+pub fn ui_page_begin_grid<Msg>(p: Page<Msg>, id: str, count: u64, min_tile_w: f32, has_selection: bool) -> UiGridScope {
+    let id = ui_key(p.inputs, UI_KEY_LIST, id)
+    let metric = ui_page_scroll_metric(p.inputs, p.plan, id)
+    // The width is the grid's own, as it was drawn last; before that, nearly the window's
+    let own_w = ui_find_scroll_metric(p.inputs, ui_list_block_id(p.plan, id)).viewport_w
+    let min_w: f32 = if min_tile_w > 48.0 { min_tile_w } else { 120.0 }
+    let m = ui_grid_layout(own_w, min_w, p.inputs.platform != PLATFORM_MACOS)
+    let late_hero_h = if p.plan.hero_image_height > 0.0 { 0.0 } else { metric.block_h }
+    let above = ui_page_above(p.plan, late_hero_h > 0.0 || ui_page_hero_height(p.inputs.platform, p.plan) > 0.0)
+    let gap = ui_block_gap(p.inputs.platform, p.plan, UiBlockPlan { kind: UI_BLOCK_GRID, first: 0u64, end: 0u64 }, above)
+    let range = ui_grid_visible_range(count, m.cols, metric.offset_y - p.next_y - late_hero_h - gap, metric.viewport_h, m.row_stride, 2u64)
+    let sc = UiGridScope {
+        plan: UiGridPlan {
+            id: id.clone(),
+            total_count: count,
+            min_tile_w: min_w,
+            first_visible: range.0,
+            has_selection,
+            goal_row: -1i64,
+            items: Vec.with_capacity(range.1 - range.0),
+        },
+        first: range.0,
+        end: range.1,
+        shown_end: range.1,
+        height: ui_grid_height(m, count),
+        target: -1i64,
+        open: -1i64,
+        select_all: false,
+        select_range: false,
+        range_to: "",
+        ids: Vec.new(),
+    }
+    if p.inputs.goal_id.len() > 0u64 && p.inputs.goal_list == ui_key_id(id) {
+        sc.first = 0u64
+        sc.end = count
+    }
+    if p.inputs.consumed || p.inputs.platform != PLATFORM_MACOS { return sc }
+    if has_selection && p.inputs.select_all_pressed && (p.inputs.key_list.len() == 0u64 || p.inputs.key_list == id) {
+        sc.select_all = true
+        sc.first = 0u64
+        sc.end = count
+    }
+    if p.inputs.grid_list != id { return sc }
+    sc.target = p.inputs.grid_target
+    sc.open = p.inputs.grid_open
+    ui_grid_also_build(mut sc, sc.target)
+    ui_grid_also_build(mut sc, sc.open)
+    if has_selection && (if sc.target >= 0i64 { p.inputs.grid_extend } else { (p.inputs.click_mods & MOD_SHIFT) != 0u32 }) {
+        sc.select_range = true
+        if p.inputs.grid_anchor >= 0i64 {
+            ui_grid_also_build(mut sc, p.inputs.grid_anchor)
+        } else {
+            sc.first = 0u64
+            sc.end = count
+        }
+    }
+    sc
+}
+
+priv fn ui_grid_also_build(mut sc: UiGridScope, index: i64) {
+    if index < 0i64 || index.to_u64() >= sc.plan.total_count { return }
+    let i = index.to_u64()
+    if sc.first >= sc.end { sc.first = i; sc.end = i + 1u64 }
+    if i < sc.first { sc.first = i }
+    if i >= sc.end { sc.end = i + 1u64 }
+}
+
+pub fn ui_page_begin_grid_item<Msg>(p: Page<Msg>, sc: UiGridScope, index: u64) -> GridItem<Msg> {
+    let live = !p.inputs.consumed
+    GridItem {
+        index,
+        plan: UiGridItemPlan {
+            index,
+            id: "tile_${index}",
+            full_id: "${sc.plan.id}::tile_${index}",
+            title: "",
+            subtitle: "",
+            badge: "",
+            image_path: "",
+            image_tex_id: 0u32,
+            image_fit: false,
+            placeholder_symbol: "photo",
+            selected: false,
+            context_actions: Vec.new(),
+        },
+        grid_prefix: sc.plan.id.clone(),
+        inputs: UiRowInputs {
+            consumed: !live,
+            clicked_id: if live { p.inputs.clicked_id.clone() } else { "" },
+            double_clicked_id: if live { p.inputs.double_clicked_id.clone() } else { "" },
+            swipe_row_hash: 0u32,
+            swipe_action_hash: 0u32,
+            menu_action_id: if live { p.inputs.menu_action_id } else { 0u32 },
+            key_pick: false,
+        },
+        nav_select_this: sc.target == index.to_i64(),
+        nav_activate_this: sc.open == index.to_i64(),
+        emitted: Vec.new(),
+    }
+}
+
+pub fn ui_page_finish_grid_item<Msg>(mut p: Page<Msg>, mut sc: UiGridScope, mut sel: SelectionSet, move g: GridItem<Msg>) {
+    if sc.plan.has_selection {
+        let clicked = !p.inputs.consumed && p.inputs.clicked_id == g.plan.full_id
+        if sc.select_all || sc.select_range {
+            sc.ids.push(g.plan.id.clone())
+            if clicked || g.nav_select_this { sc.range_to = g.plan.id.clone() }
+        } else if clicked || g.nav_select_this {
+            if clicked && (p.inputs.click_mods & MOD_CMD) != 0u32 { sel.toggle(g.plan.id) } else { sel.set_single(g.plan.id) }
+            p.binding_changed = true
+        }
+        g.plan.selected = sel.contains(g.plan.id)
+    }
+    for m in move g.emitted { p.emitted.push(move m) }
+    if p.inputs.goal_id.len() > 0u64 && p.inputs.goal_list == ui_key_id(sc.plan.id) && g.plan.id == p.inputs.goal_id { sc.plan.goal_row = g.index.to_i64() }
+    if g.index >= sc.plan.first_visible && g.index < sc.shown_end { sc.plan.items.push(move g.plan) }
+}
+
+pub fn ui_page_end_grid<Msg>(mut p: Page<Msg>, move sc: UiGridScope, mut sel: SelectionSet) {
+    if sc.select_all || (sc.select_range && sc.range_to.len() > 0u64) {
+        if sc.select_all { sel.select_all(sc.ids.view_of()) } else { sel.select_range(sc.ids.view_of(), sc.range_to) }
+        for i in 0..sc.plan.items.len() { sc.plan.items[i].selected = sel.contains(sc.plan.items[i].id) }
+        p.binding_changed = true
+    }
+    let height = sc.height
+    p.plan.grids.push(move sc.plan)
+    let n = p.plan.grids.len()
+    ui_page_add_block(mut p, UI_BLOCK_GRID, n - 1u64, n, height)
+}
+
+@inline
+pub fn ui_page_grid<Msg>(
+    mut p: Page<Msg>,
+    id: str,
+    count: u64,
+    min_tile_w: f32,
+    has_selection: bool,
+    mut sel: SelectionSet,
+    item_body: (mut GridItem<Msg>) -> () from { item_body }
+) {
+    let sc = ui_page_begin_grid(p, id, count, min_tile_w, has_selection)
+    for i in sc.first..sc.end {
+        let g = ui_page_begin_grid_item(p, sc, i)
+        item_body(mut g)
+        ui_page_finish_grid_item(mut p, mut sc, mut sel, move g)
+    }
+    ui_page_end_grid(mut p, move sc, mut sel)
+}
+
+// As in virtual_list, call the block directly in each builder. A Git consumer
+// on Blood 0.0.23 cannot expand a block forwarded through ui_page_grid.
+/// A grid of pictures with a title below each, one more block of the page. Only the tiles near the screen are built.
+@inline
+pub fn Page.grid<Msg>(
+    mut p: Page<Msg>,
+    id: str,
+    count: u64,
+    min_tile_w: f32,
+    item_body: (mut GridItem<Msg>) -> () from { item_body }
+) {
+    let none = SelectionSet.new()
+    let sc = ui_page_begin_grid(p, id, count, min_tile_w, false)
+    for i in sc.first..sc.end {
+        let g = ui_page_begin_grid_item(p, sc, i)
+        item_body(mut g)
+        ui_page_finish_grid_item(mut p, mut sc, mut none, move g)
+    }
+    ui_page_end_grid(mut p, move sc, mut none)
+}
+
+/// A grid whose selection is `sel`: click, `Cmd`-click, `Shift`-click, arrows, `Shift` with arrows and Select All. Return is
+/// `on_double_tap`. A tile outside the screen is built only when one of them needs its id.
+@inline
+pub fn Page.grid_with_selection<Msg>(
+    mut p: Page<Msg>,
+    id: str,
+    count: u64,
+    min_tile_w: f32,
+    mut sel: SelectionSet,
+    item_body: (mut GridItem<Msg>) -> () from { item_body }
+) {
+    let sc = ui_page_begin_grid(p, id, count, min_tile_w, true)
+    for i in sc.first..sc.end {
+        let g = ui_page_begin_grid_item(p, sc, i)
+        item_body(mut g)
+        ui_page_finish_grid_item(mut p, mut sc, mut sel, move g)
+    }
+    ui_page_end_grid(mut p, move sc, mut sel)
+}
+
+@inline
+pub fn Destination.grid<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    count: u64,
+    min_tile_w: f32,
+    item_body: (mut GridItem<Msg>) -> () from { item_body }
+) {
+    let none = SelectionSet.new()
+    let sc = ui_page_begin_grid(d.root, id, count, min_tile_w, false)
+    for i in sc.first..sc.end {
+        let g = ui_page_begin_grid_item(d.root, sc, i)
+        item_body(mut g)
+        ui_page_finish_grid_item(mut d.root, mut sc, mut none, move g)
+    }
+    ui_page_end_grid(mut d.root, move sc, mut none)
+}
+
+@inline
+pub fn Destination.grid_with_selection<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    count: u64,
+    min_tile_w: f32,
+    mut sel: SelectionSet,
+    item_body: (mut GridItem<Msg>) -> () from { item_body }
+) {
+    let sc = ui_page_begin_grid(d.root, id, count, min_tile_w, true)
+    for i in sc.first..sc.end {
+        let g = ui_page_begin_grid_item(d.root, sc, i)
+        item_body(mut g)
+        ui_page_finish_grid_item(mut d.root, mut sc, mut sel, move g)
+    }
+    ui_page_end_grid(mut d.root, move sc, mut sel)
+}
+
+// --- Floating Native Player Bar (`App.accessory`, `Accessory<Msg>`) ---
+
+/// What the window's visible buttons do. The next draw can put a different action in the same place.
+pub struct UiAccessoryMessages<Msg> {
+    pub generation: u32 = 0u32
+    pub body: Option<Msg> = .None
+    pub primary: Option<Msg> = .None
+    pub secondary: Option<Msg> = .None
+}
+
+pub struct Accessory<Msg> {
+    pub plan: UiAccessoryPlan
+    pub action: i32
+    pub seeks: Vec<(f32, bool)>
+    pub consumed: bool
+    pub emitted: Vec<Msg>
+    pub messages: UiAccessoryMessages<Msg> = UiAccessoryMessages { generation: 0u32, body: .None, primary: .None, secondary: .None }
+    pub bound_action: i32 = -1i32
+    pub bound_at: Option<u64> = .None
+}
+
+pub fn Accessory.title<Msg>(mut a: Accessory<Msg>, title: str) {
+    a.plan.title = title.clone()
+}
+
+pub fn Accessory.subtitle<Msg>(mut a: Accessory<Msg>, subtitle: str) {
+    a.plan.subtitle = subtitle.clone()
+}
+
+pub fn Accessory.artwork<Msg>(mut a: Accessory<Msg>, path_or_url: str, placeholder_symbol: str) {
+    a.plan.artwork_path = path_or_url.clone()
+    a.plan.has_artwork = true
+    a.plan.placeholder_symbol = if placeholder_symbol.len() > 0u64 { placeholder_symbol.clone() } else { "music.note" }
+}
+
+pub fn Accessory.artwork_tex<Msg>(mut a: Accessory<Msg>, tex_id: u32, placeholder_symbol: str) {
+    a.plan.artwork_tex_id = tex_id
+    a.plan.has_artwork = true
+    a.plan.placeholder_symbol = if placeholder_symbol.len() > 0u64 { placeholder_symbol.clone() } else { "music.note" }
+}
+
+pub fn Accessory.progress<Msg>(mut a: Accessory<Msg>, fraction_01: f32) {
+    a.plan.progress_01 = if fraction_01 < 0.0 { 0.0 } else if fraction_01 > 1.0 { 1.0 } else { fraction_01 }
+}
+
+/// Lets people drag the progress of the Mac's bar, or click into it: `build_msg(at, done)` gets where they are, from 0 to 1,
+/// at each move, and once more with `done` when they let go. Meanwhile the bar shows the drag and not `a.progress`. The
+/// iPhone's bar has no progress, as the system's own has none: put a slider in the cover it opens.
+@inline
+pub fn Accessory.on_seek<Msg>(mut a: Accessory<Msg>, build_msg: (f32, bool) -> Msg from { build_msg }) {
+    a.plan.can_seek = true
+    if a.consumed { return }
+    for i in 0..a.seeks.len() { a.emitted.push(build_msg(a.seeks[i].0, a.seeks[i].1)) }
+}
+
+pub fn Accessory.tint<Msg>(mut a: Accessory<Msg>, col: Color) {
+    a.plan.has_tint = true
+    a.plan.tint = col
+}
+
+pub fn Accessory.primary_button<Msg>(mut a: Accessory<Msg>, symbol: str, label: str, move msg: Msg) {
+    a.plan.has_primary = true
+    a.plan.primary_symbol = symbol.clone()
+    a.plan.primary_label = label.clone()
+    ui_accessory_message(mut a, 1i32, move msg)
+}
+
+pub fn Accessory.secondary_button<Msg>(mut a: Accessory<Msg>, symbol: str, label: str, move msg: Msg) {
+    a.plan.has_secondary = true
+    a.plan.secondary_symbol = symbol.clone()
+    a.plan.secondary_label = label.clone()
+    ui_accessory_message(mut a, 2i32, move msg)
+}
+
+pub fn Accessory.on_tap<Msg>(mut a: Accessory<Msg>, move msg: Msg) {
+    ui_accessory_message(mut a, 0i32, move msg)
+}
+
+priv fn ui_accessory_message<Msg>(mut a: Accessory<Msg>, id: i32, move msg: Msg) {
+    if !a.consumed && a.action == id {
+        a.emitted.push(move msg)
+        return
+    }
+    // Insert a bound press here so any earlier seek releases still arrive first.
+    if a.bound_action == id { a.bound_at = .Some(a.emitted.len()) }
+    if id == 0i32 { a.messages.body = .Some(move msg) }
+    else if id == 1i32 { a.messages.primary = .Some(move msg) }
+    else { a.messages.secondary = .Some(move msg) }
+}
+
+pub fn ui_app_begin_accessory<Msg>(app: App<Msg>) -> Accessory<Msg> {
+    let p = UiAccessoryPlan.none()
+    p.visible = true
+    Accessory {
+        plan: move p,
+        action: if app.pending_accessory is .Some(_) { -1i32 } else { app.inputs.accessory_action },
+        bound_action: if app.pending_accessory is .Some(_) { app.inputs.accessory_action } else { -1i32 },
+        seeks: app.inputs.accessory_seeks.clone(),
+        consumed: app.inputs.consumed,
+        emitted: Vec.new(),
+    }
+}
+
+pub fn ui_app_end_accessory<Msg>(mut app: App<Msg>, move a: Accessory<Msg>) {
+    if a.bound_at is .Some(at) {
+        let bound = move app.pending_accessory
+        app.pending_accessory = .None
+        app.inputs.accessory_action = -1i32
+        if bound is .Some(msg) {
+            try { a.emitted.insert(at, move msg)? } catch { std.NotFound { .. } => () }
+        }
+    }
+    for m in move a.emitted { app.emitted.push(move m) }
+    app.accessory_messages = .Some(move a.messages)
+    app.plan.accessory = move a.plan
+}
+
+/// Persistent floating Liquid Glass player bar: hosted `NSGlassEffectView` on macOS (0 Metal redraws on tick)
+/// and native `UITabAccessory` on iOS.
+@inline
+pub fn App.accessory<Msg>(
+    mut app: App<Msg>,
+    body: (mut Accessory<Msg>) -> () from { body }
+) {
+    let a = ui_app_begin_accessory(app)
+    body(mut a)
+    ui_app_end_accessory(mut app, move a)
+}
+
+// --- Full-Window Modal Cover (`App.cover`, `Cover<Msg>`) ---
+
+pub struct Cover<Msg> {
+    pub plan: UiCoverPlan
+    pub answers: bool
+    pub no_pull: bool
+    pub inputs: UiFrameInputs
+    pub emitted: Vec<Msg>
+    pub binding_changed: bool
+}
+
+pub fn Cover.title<Msg>(mut c: Cover<Msg>, title: str) {
+    c.plan.title = title.clone()
+}
+
+/// On the iPhone the cover grows out of the player bar, and a pull down from the top of its content shrinks it back into it.
+pub fn Cover.zoom_from_accessory<Msg>(mut c: Cover<Msg>, zoom: bool) {
+    c.plan.zoom_from_accessory = zoom
+}
+
+/// Whether a pull may close a cover that grew out of the player bar, for example `false` while something is unsaved. Its
+/// Close button still sends `on_dismiss`, which may ask first.
+pub fn Cover.pull_to_dismiss<Msg>(mut c: Cover<Msg>, on: bool) {
+    c.no_pull = !on
+}
+
+/// `msg` when the Close button or Escape is pressed, where the cover stays until your state no longer declares it, and once
+/// when a pull closed it. Without this a pull does nothing. A cover that is still declared after a pull comes back.
+pub fn Cover.on_dismiss<Msg>(mut c: Cover<Msg>, move msg: Msg) {
+    c.answers = true
+    if !c.inputs.consumed && c.inputs.cover_dismissed {
+        c.emitted.push(move msg)
+    }
+}
+
+/// A picture that is shown whole above the cover's form, in the middle and without a box behind it, like the art of an album:
+/// at most `size` points wide and high, and smaller where the cover is narrower. It works like `p.hero_image_fit`.
+pub fn Cover.hero_image_fit<Msg>(mut c: Cover<Msg>, path: str, size: f32, radius: f32, shadow: bool, placeholder_symbol: str, ax_label: str) {
+    c.plan.hero = .None
+    if path.len() == 0u64 && placeholder_symbol.len() == 0u64 { return }
+    let h = ui_ctrl_base(UI_CTRL_IMAGE, "${c.plan.id}_cover_hero", ax_label)
+    h.text = path.clone()
+    h.symbol = placeholder_symbol.clone()
+    h.bool_val = true
+    h.image_fit = true
+    h.fit_side = if size > 1.0 { size } else { 1.0 }
+    h.height = h.fit_side
+    h.f32_val = if radius >= 0.0 { radius } else { 8.0 }
+    h.shadow = shadow
+    c.plan.hero = .Some(move h)
+}
+
+pub fn ui_cover_begin_form<Msg>(c: Cover<Msg>) -> Form<Msg> {
+    let inputs = c.inputs.clone()
+    inputs.place = "cover/${c.plan.form_sections.len()}"
+    Form {
+        sections: Vec.new(),
+        inputs: move inputs,
+        emitted: Vec.new(),
+        binding_changed: false,
+    }
+}
+
+pub fn ui_cover_end_form<Msg>(mut c: Cover<Msg>, move f: Form<Msg>) {
+    if f.binding_changed { c.binding_changed = true }
+    for m in move f.emitted { c.emitted.push(move m) }
+    for s in move f.sections { c.plan.form_sections.push(move s) }
+}
+
+@inline
+pub fn Cover.form<Msg>(
+    mut c: Cover<Msg>,
+    body: (mut Form<Msg>) -> () from { body }
+) {
+    let f = ui_cover_begin_form(c)
+    body(mut f)
+    ui_cover_end_form(mut c, move f)
+}
+
+pub fn ui_app_begin_cover<Msg>(app: App<Msg>, id: str) -> Cover<Msg> {
+    let cp = UiCoverPlan.closed()
+    cp.open = true
+    cp.id = id.clone()
+    let inputs = ui_inputs_in_pane(app.inputs.clone(), "c/${id}")
+    if inputs.cover_dismiss_owner.len() > 0u64 && inputs.cover_dismiss_owner != ui_ios_cover_key(id) {
+        inputs.cover_dismissed = false
+    }
+    Cover {
+        plan: move cp,
+        answers: false,
+        no_pull: false,
+        inputs: move inputs,
+        emitted: Vec.new(),
+        binding_changed: false,
+    }
+}
+
+pub fn ui_app_end_cover<Msg>(mut app: App<Msg>, move c: Cover<Msg>) {
+    if c.binding_changed { app.binding_changed = true }
+    for m in move c.emitted { app.emitted.push(move m) }
+    c.plan.can_pull = c.answers && !c.no_pull
+    app.plan.cover = move c.plan
+}
+
+/// Full-window modal cover (e.g. Now Playing): hides toolbar & split view with a real AppKit Close button + Escape
+/// on macOS, and a full-screen `UINavigationController` (with optional zoom from the player bar) on iOS.
+@inline
+pub fn App.cover<Msg>(
+    mut app: App<Msg>,
+    id: str,
+    body: (mut Cover<Msg>) -> () from { body }
+) {
+    let c = ui_app_begin_cover(app, id)
+    body(mut c)
+    ui_app_end_cover(mut app, move c)
+}

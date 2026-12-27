@@ -1,0 +1,244 @@
+namespace bloodkit
+
+priv fn undo_edit(mut rt: UiWindowRuntime, mut q: UiMsgQueue<str>, win: Window, before: str, after: str) needs { BkHost } {
+    let timers = UiAppTimers.new<str>()
+    let fx = Effects.new<str>()
+    fx.undo("Edit", before.clone(), after.clone())
+    ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+}
+
+priv fn undo_poll(mut rt: UiWindowRuntime, mut q: UiMsgQueue<str>, mut app: AppController) needs { BkHost } {
+    let events = window_poll(mut app.win, 0u32)
+    let _ = ui_ingest_events(mut rt, mut q, mut app, events.view_of(), false)
+}
+
+test "undo lifetime follows a two-level manager through 256 edits, replay and clear" {
+    provide { BkHost } {
+        let app = AppController.create(WindowConfig.headless("Undo", 320.0, 200.0))
+        let rt = UiWindowRuntime.new("Undo", "dev.bloodkit.undo")
+        let q = UiMsgQueue.new<str>()
+        let h = app.win.handle
+        undo_set_levels_limit(h, 2u32)
+        for i in 0..256 {
+            let next = i + 1
+            undo_edit(mut rt, mut q, app.win, "value ${i}", "value ${next}")
+        }
+        assert(undo_can_undo(h) && q.undos.len() == 2u64)
+        undo_perform(h)
+        undo_perform(h)
+        undo_poll(mut rt, mut q, mut app)
+        assert(!undo_can_undo(h) && undo_can_redo(h))
+        assert(q.ready.len() == 2u64 && q.ready[0] == "value 255" && q.ready[1] == "value 254")
+        redo_perform(h)
+        redo_perform(h)
+        undo_poll(mut rt, mut q, mut app)
+        assert(q.ready.len() == 4u64 && q.ready[2] == "value 255" && q.ready[3] == "value 256")
+        assert(q.undos.len() == 2u64)
+        undo_clear(h)
+        undo_poll(mut rt, mut q, mut app)
+        assert(q.undos.len() == 0u64 && !undo_can_undo(h) && !undo_can_redo(h))
+        window_destroy(app.win)
+    }
+}
+
+test "undo lifetime preserves unread messages across a branch and immediate clear" {
+    provide { BkHost } {
+        let app = AppController.create(WindowConfig.headless("Undo", 320.0, 200.0))
+        let rt = UiWindowRuntime.new("Undo", "dev.bloodkit.undo")
+        let q = UiMsgQueue.new<str>()
+        let h = app.win.handle
+        undo_edit(mut rt, mut q, app.win, "initial", "A")
+        undo_edit(mut rt, mut q, app.win, "A", "B")
+        undo_edit(mut rt, mut q, app.win, "B", "C")
+        undo_perform(h)
+        undo_perform(h)
+        undo_edit(mut rt, mut q, app.win, "A", "D")
+        assert(!undo_can_redo(h))
+        undo_poll(mut rt, mut q, mut app)
+        assert(q.ready.len() == 2u64 && q.ready[0] == "B" && q.ready[1] == "A")
+        assert(q.undos.len() == 2u64)
+        assert(q.undos[0].redo_msg == "A" && q.undos[1].redo_msg == "D")
+        undo_perform(h)
+        undo_perform(h)
+        undo_clear(h)
+        undo_poll(mut rt, mut q, mut app)
+        assert(q.ready.len() == 4u64 && q.ready[2] == "A" && q.ready[3] == "initial")
+        assert(q.undos.len() == 0u64)
+        window_destroy(app.win)
+    }
+}
+
+test "undo lifetime survives repeated iOS replay and ignores registration on a closed handle" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Undo", 320.0, 200.0)))
+        let rt = UiWindowRuntime.new("Undo", "dev.bloodkit.undo")
+        let q = UiMsgQueue.new<str>()
+        let h = host.win.handle
+        undo_edit(mut rt, mut q, host.win, "before", "after")
+        for i in 0..12u64 {
+            undo_perform(h)
+            redo_perform(h)
+            let events = window_poll(mut host.win, 0u32)
+            let _ = ui_ingest_events_ios(mut rt, mut q, host, events.view_of())
+            let j = i * 2u64
+            assert(q.undos.len() == 1u64 && q.ready.len() == j + 2u64)
+            assert(q.ready[j] == "before" && q.ready[j + 1u64] == "after")
+        }
+        undo_perform(h)
+        undo_clear(h)
+        let events = window_poll(mut host.win, 0u32)
+        let _ = ui_ingest_events_ios(mut rt, mut q, host, events.view_of())
+        assert(q.ready.len() == 25u64 && q.ready[24] == "before" && q.undos.len() == 0u64)
+        window_destroy(host.win)
+        undo_edit(mut rt, mut q, host.win, "rejected", "invalid")
+        assert(q.undos.len() == 0u64)
+    }
+}
+
+test "undo lifetime retirement drops only the matching pair and keeps already queued messages" {
+    let q = UiMsgQueue.new<str>()
+    q.undos.push(UiUndoMsgEntry { action_id: 1u32, undo_msg: "first", redo_msg: "second" })
+    q.undos.push(UiUndoMsgEntry { action_id: 2u32, undo_msg: "third", redo_msg: "fourth" })
+    ui_msg_queue_handle_undo(mut q, 1u32, false)
+    ui_msg_queue_handle_undo(mut q, 1u32, true)
+    ui_msg_queue_retire_undo(mut q, 1u32)
+    ui_msg_queue_retire_undo(mut q, 1u32)
+    ui_msg_queue_handle_undo(mut q, 1u32, false)
+    ui_msg_queue_handle_undo(mut q, 2u32, false)
+    assert(q.undos.len() == 1u64 && q.undos[0].action_id == 2u32)
+    assert(q.ready.len() == 3u64 && q.ready[0] == "first" && q.ready[1] == "second" && q.ready[2] == "third")
+}
+
+test "undo lifetime is local to each Mac window even with the same action ID" {
+    provide { BkHost } {
+        let app = AppController.create(WindowConfig.headless("Sibling", 320.0, 200.0))
+        let rt = UiWindowRuntime.new("Undo", "dev.bloodkit.undo")
+        let q = UiMsgQueue.new<str>()
+        undo_edit(mut rt, mut q, app.win, "before", "after")
+        assert(undo_can_undo(app.win.handle))
+        close_undo_window(q.undos[0].action_id)
+        undo_perform(app.win.handle)
+        undo_poll(mut rt, mut q, mut app)
+        redo_perform(app.win.handle)
+        undo_poll(mut rt, mut q, mut app)
+        assert(q.undos.len() == 1u64 && q.ready.len() == 2u64)
+        assert(q.ready[0] == "before" && q.ready[1] == "after")
+        window_destroy(app.win)
+    }
+}
+
+priv fn close_undo_window(sibling_id: u32) needs { BkHost } {
+    let other = AppController.create(WindowConfig.headless("Closing", 320.0, 200.0))
+    let other_rt = UiWindowRuntime.new("Undo", "dev.bloodkit.undo")
+    let other_q = UiMsgQueue.new<str>()
+    undo_edit(mut other_rt, mut other_q, other.win, "A", "B")
+    assert(other_q.undos[0].action_id == sibling_id)
+    undo_perform(other.win.handle)
+    window_destroy(other.win)
+    assert(!undo_can_redo(other.win.handle))
+}
+
+test "undo lifetime spans a partial poll even after clearing all native actions" {
+    provide { BkHost } {
+        let app = AppController.create(WindowConfig.headless("Undo", 320.0, 200.0))
+        let rt = UiWindowRuntime.new("Undo", "dev.bloodkit.undo")
+        let q = UiMsgQueue.new<str>()
+        let h = app.win.handle
+        undo_edit(mut rt, mut q, app.win, "before", "after")
+        undo_perform(h)
+        redo_perform(h)
+        undo_clear(h)
+        let first: [Event; 1] = [Event.zero()]
+        assert(BkHost.poll_events(h, mut first, 0u32) == 1u32)
+        let _ = ui_ingest_events(mut rt, mut q, mut app, first, false)
+        assert(q.undos.len() == 1u64 && q.ready.len() == 1u64 && q.ready[0] == "before")
+        undo_poll(mut rt, mut q, mut app)
+        assert(q.undos.len() == 0u64 && q.ready.len() == 2u64 && q.ready[1] == "after")
+        window_destroy(app.win)
+    }
+}
+
+test "undo lifetime skips live IDs after the counter wraps" {
+    provide { BkHost } {
+        let app = AppController.create(WindowConfig.headless("Undo", 320.0, 200.0))
+        let rt = UiWindowRuntime.new("Undo", "dev.bloodkit.undo")
+        let q = UiMsgQueue.new<str>()
+        undo_edit(mut rt, mut q, app.win, "zero", "one")
+        rt.next_undo_id = 0xFFFFFFFFu32
+        undo_edit(mut rt, mut q, app.win, "one", "two")
+        undo_edit(mut rt, mut q, app.win, "two", "three")
+        for _ in 0..3 { undo_perform(app.win.handle) }
+        undo_poll(mut rt, mut q, mut app)
+        assert(q.ready.len() == 3u64)
+        assert(q.ready[0] == "two" && q.ready[1] == "one" && q.ready[2] == "zero")
+        assert(q.undos[2].action_id == 2u32)
+        window_destroy(app.win)
+    }
+}
+
+// Wake events coalesce. Use the host's synchronous media callback to fill a whole chunk.
+priv extern service UndoTestHost {
+    fn push_media_event(handle: u64, cmd: u32, value: f32) = "bk_host_push_media_event"
+}
+
+priv fn queue_cleared_undos(mut rt: UiWindowRuntime, mut q: UiMsgQueue<str>, win: Window) needs { BkHost } {
+    for i in 0..65u64 { undo_edit(mut rt, mut q, win, "before ${i}", "after ${i}") }
+    for _ in 0..65u64 { undo_perform(win.handle) }
+    undo_clear(win.handle)
+}
+
+priv fn undo_tick_draw(mut data: Vec<str>, mut win: bool, mut app: App<str>) {}
+
+priv fn undo_tick_on(mut data: Vec<str>, mut win: bool, move msg: str, mut fx: Effects<str>) {
+    data.push(move msg)
+}
+
+test "undo lifetime returns a full chunk before a live Mac tick can drain its payloads" {
+    provide { BkHost } {
+        let host = AppHost.new()
+        let h = app_host_new_window(mut host, WindowConfig.headless("Undo", 320.0, 200.0), "")
+        let state: UiMacMultiState<Vec<str>, bool, str> = UiMacMultiState {
+            app_name: "Undo", bundle_id: "dev.bloodkit.undo", data: Vec.new(), slots: Vec.new(), timers: UiAppTimers.new<str>()
+        }
+        ui_mac_add_slot(mut state, h, false, false)
+        let slot = state.slots.pop()?
+        queue_cleared_undos(mut slot.rt, mut slot.q, host.windows[0].app.win)
+        let first = app_poll_events(0u32)
+        assert(first.len() == 64u64)
+        let _ = ui_ingest_events(mut slot.rt, mut slot.q, mut host.windows[0].app, first.view_of(), false)
+        assert(slot.q.ready.len() == 64u64 && slot.q.undos.len() == 1u64)
+        state.slots.push(move slot)
+        // The live tick polls the 65th event and dispatches the already ingested messages first.
+        let bh = std.hot.box_new<LiveMultiAppBox<UiMacMultiState<Vec<str>, bool, str>>>(LiveMultiAppBox { state: move state, host: move host })
+        ui_mac_live_tick<Vec<str>, bool, str>(bh, h, undo_tick_draw, undo_tick_on)
+        let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<Vec<str>, bool, str>>>(bh) else { assert(false); return }
+        assert(bx.state.slots[0].q.undos.len() == 0u64 && bx.state.data.len() == 65u64)
+        for i in 0..65u64 {
+            let n = 64u64 - i
+            assert(bx.state.data[i] == "before ${n}")
+        }
+        app_host_destroy_all(mut bx.host)
+    }
+}
+
+test "undo lifetime stops app polling after a full second chunk containing undo" {
+    provide { BkHost, UndoTestHost } {
+        let app = AppController.create(WindowConfig.headless("Undo", 320.0, 200.0))
+        let rt = UiWindowRuntime.new("Undo", "dev.bloodkit.undo")
+        let q = UiMsgQueue.new<str>()
+        for _ in 0..64 { UndoTestHost.push_media_event(app.win.handle, 1u32, 0.0) }
+        queue_cleared_undos(mut rt, mut q, app.win)
+        let first = app_poll_events(0u32)
+        assert(first.len() == 128u64)
+        for i in 0..64u64 {
+            assert(first[i].kind == EV_MEDIA_COMMAND && first[i + 64u64].kind == EV_UNDO)
+        }
+        let _ = ui_ingest_events(mut rt, mut q, mut app, first.view_of(), false)
+        assert(q.ready.len() == 64u64 && q.undos.len() == 1u64)
+        let last = app_poll_events(0u32)
+        assert(last.len() == 1u64 && last[0].kind == EV_UNDO)
+        let _ = ui_ingest_events(mut rt, mut q, mut app, last.view_of(), false)
+        assert(q.ready.len() == 65u64 && q.ready[64] == "before 0" && q.undos.len() == 0u64)
+        window_destroy(app.win)
+    }
+}

@@ -1,0 +1,513 @@
+#!/bin/bash
+# Tests bin/bk with the bash that comes with macOS: help, mistakes, the checks of this repository, and a new app in
+# /tmp that is tested, checked and built from inside. Opens no window. Takes about a minute.
+#
+# Usage: ./scripts/test-bk-cli.sh
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+TMP="$(cd "$(mktemp -d /tmp/bk_cli_test.XXXXXX)" && pwd -P)"
+trap 'rm -rf "$TMP"' EXIT
+export BLOOD_CACHE_DIR="$TMP/blood-cache"
+APP="$TMP/my apps/field-notes"  # with a space, as people have them
+COMMANDS="new dev build run test check doctor shaders version"
+
+bk() { /bin/bash "$ROOT/bin/bk" "$@"; }
+
+# expect <name> <exit code> <text in the output> <command...>
+expect() {
+    local name="$1" want="$2" text="$3" rc=0 log
+    shift 3
+    log="$(mktemp "$TMP/log.XXXXXX")"
+    "$@" > "$log" 2>&1 || rc=$?
+    if [[ "$rc" -ne "$want" || "$(cat "$log")" != *"$text"* ]]; then
+        echo "FAIL  $name: exit code $rc, expected $want, with '$text' in:"
+        cat "$log"
+        return 1
+    fi
+    echo "ok    $name"
+}
+
+test_usage() {
+    local c
+    cd "$ROOT"
+    for c in bin/bk scripts/build-ios.sh scripts/test-bk-cli.sh; do /bin/bash -n "$ROOT/$c"; done
+    PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$ROOT/scripts/dev_loop.py"
+    [[ -x "$ROOT/bin/bk" ]] || { echo "FAIL  bin/bk is not executable"; return 1; }
+    expect "bk --help" 0 "Usage: bk <command>" bk --help
+    expect "bk without a command" 2 "Usage: bk <command>" bk
+    for c in $COMMANDS; do
+        expect "bk $c --help" 0 "bk $c" bk "$c" --help
+        expect "bk help $c" 0 "bk $c" bk help "$c"
+    done
+    expect "unknown command" 2 "there is no command 'nope'" bk nope
+    expect "help of an unknown command" 2 "there is no command 'nope'" bk help nope
+    expect "new without arguments" 2 "got 0 argument(s)" bk new
+    expect "new with two arguments" 2 "got 2 argument(s)" bk new App com.example.app
+    expect "dev for a wrong platform" 2 "'windows' is no platform" bk dev windows
+    expect "build without a platform" 2 "say which platform" bk build
+    expect "run for a wrong platform" 2 "'windows' is no platform" bk run windows
+    expect "run ios help" 0 "--udid UDID" bk run ios --help
+    expect "background audio help" 0 "--background-audio" bk --help
+    expect "build-ios.sh help" 0 "--background-audio" "$ROOT/scripts/build-ios.sh" --help
+    for c in build run dev; do
+        expect "$c ios background audio help" 0 "--background-audio" bk "$c" ios --help
+        expect "$c mac rejects background audio" 2 "--background-audio is only for ios" bk "$c" mac --background-audio
+    done
+    expect "check with a wrong option" 2 "doesn't know '--nope'" bk check --nope
+    expect "doctor with an argument" 2 "takes no arguments" bk doctor nope
+    (cd "$TMP"; expect "test outside of a workspace" 1 "no workspace.blood" bk test)
+    (cd "$TMP"; expect "version outside of a workspace" 0 "Blood, pinned:" bk version)
+    ln -s "$ROOT/bin/bk" "$TMP/bk"
+    (cd "$TMP"; expect "bk through a symlink" 0 "$ROOT/bloodkit" "$TMP/bk" version)
+}
+
+test_repo() {
+    cd "$ROOT"
+    expect "version" 0 "BloodKit:         $(git describe --always --dirty)" bk version
+    expect "doctor" 0 "0 failed" bk doctor
+    # Hands over to dev.sh, which wants to know the app
+    expect "dev in the repository, mac by default" 1 "Name it with --app" bk dev
+    expect "check --headless" 0 "bk check: all 10 passed." bk check --headless
+    cd bloodkit/src
+    expect "test from a folder further down" 0 "failed=0" bk test
+}
+
+test_app() {
+    cd "$TMP"
+    expect "new" 0 "Created BloodKit starter app" bk new "Field Notes" com.example.fieldnotes "my apps/field-notes"
+    expect "new in a folder that is not empty" 1 "not empty" bk new "Field Notes" com.example.fieldnotes "my apps/field-notes"
+    cd "$APP"
+    local file rev version
+    for file in LICENSE THIRD-PARTY-NOTICES.md VERSION; do
+        [[ -s "vendor/bloodkit/$file" ]] || { echo "FAIL  app: missing or empty vendor/bloodkit/$file"; return 1; }
+    done
+    rev="$(git -C "$ROOT" describe --always --dirty)"
+    [[ "$(cat vendor/bloodkit/VERSION)" == "$rev" ]] || { echo "FAIL  app: expected BloodKit revision $rev"; return 1; }
+    version="BloodKit:         $rev ($APP/vendor/bloodkit)"
+    expect "app: inherits the SDK toolchain" 0 "Blood, pinned:    $("$ROOT/scripts/workspace-toolchain.sh")" bk version
+    expect "app: version with the repository's bk" 0 "$version" bk version
+    expect "app: doctor with the repository's bk" 0 "vendor/bloodkit" bk doctor
+
+    # From here on the app's own copy, started as a person does
+    local own="$APP/bin/bk"
+    expect "app: version" 0 "$version" ./bin/bk version
+    (cd "$TMP"; expect "app: version from outside" 0 "$version" "$own" version)
+    git init -q
+    git -c user.name=copey02 -c user.email=copey02@users.noreply.github.com -c commit.gpgsign=false \
+        commit -q --allow-empty -m "Start Field Notes"
+    expect "app: version in the app's own git repository" 0 "$version" ./bin/bk version
+    # Older copies may have a multi-line stamp or none at all.
+    printf 'v0.1.0\n(abc1234)\n' > vendor/bloodkit/VERSION
+    expect "app: multi-line stamp" 0 "BloodKit:         v0.1.0 (abc1234) ($APP/vendor/bloodkit)" ./bin/bk version
+    echo app-version-9.4.1 > VERSION
+    printf '  \n\t\n' > vendor/bloodkit/VERSION
+    expect "app: ignore app version with blank stamp" 0 "no git revision ($APP/vendor/bloodkit)" ./bin/bk version
+    rm vendor/bloodkit/VERSION
+    expect "app: ignore app version without a stamp" 0 "no git revision ($APP/vendor/bloodkit)" ./bin/bk version
+    expect "app: doctor" 0 "vendor/bloodkit" ./bin/bk doctor
+    expect "app: dev --help" 0 "Usage: bk dev" ./bin/bk dev --help
+    expect "app: new without arguments" 1 "made from the BloodKit repository" ./bin/bk new
+    expect "app: new" 1 "made from the BloodKit repository" ./bin/bk new Other com.example.other "$TMP/other"
+    [[ ! -e "$TMP/other" ]] || { echo "FAIL  app: new made a folder"; return 1; }
+    expect "app: check --mac" 1 "only in the BloodKit repository" ./bin/bk check --mac
+    expect "app: check --ios" 1 "only in the BloodKit repository" ./bin/bk check --ios
+    expect "app: test" 0 "failed=0" ./bin/bk test
+    # Exercise multiple windows and a Duo fold without shipping the larger fixtures in every new app.
+    cp "$ROOT/scripts/starter/field_notes_tests.blood" field_notes/src/
+    expect "app: shared state and compact navigation" 0 "failed=0" ./bin/bk test
+    rm field_notes/src/field_notes_tests.blood
+    expect "app: check" 0 "bk check: all 6 passed." ./bin/bk check
+
+    # Its name and bundle id come from its run-mac.sh. From a folder further down, with the output where it was asked for.
+    cd field_notes/src
+    expect "app: build mac with an inherited deployment target" 0 "Bundling Field Notes.app" \
+        env MACOSX_DEPLOYMENT_TARGET=26.0 "$own" build mac --out-dir ../../out --accent 8B3DFF
+    local contents="$APP/out/Field Notes.app/Contents" minimum minos
+    expect "app: bundle id" 0 com.example.fieldnotes \
+        plutil -extract CFBundleIdentifier raw "$contents/Info.plist"
+    minimum="$(plutil -extract LSMinimumSystemVersion raw "$contents/Info.plist")"
+    minos="$(xcrun vtool -show-build "$contents/MacOS/Field Notes" | awk '$1 == "minos" { print $2 }')"
+    if [[ "$minimum" != 15.0 || "$minos" != "$minimum" ]]; then
+        echo "FAIL  app: expected macOS 15.0, got LSMinimumSystemVersion=$minimum and minos=$minos"
+        return 1
+    fi
+    echo "ok    app: macOS minimum matches the executable ($minos)"
+    cd "$APP"
+    local scenes="UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes"
+    # A shader source with a newer date must not make a build write the libraries again
+    local before libs
+    libs=(vendor/bloodkit/mac/shaders.metallib vendor/bloodkit/ios/shaders_ios.metallib vendor/bloodkit/ios/shaders_iossim.metallib)
+    touch -t 203001010000 vendor/bloodkit/shaders/liquid_glass.metal
+    before="$(stat -f '%Fm %z' "${libs[@]}")"
+    expect "app: build ios" 0 "Built sim bundle" ./bin/bk build ios --background-audio
+    expect "app: simulator background audio" 0 '["audio"]' \
+        plutil -extract UIBackgroundModes json -o - "build/ios-sim/Field Notes.app/Info.plist"
+    expect "app: single scene on simulator" 0 false \
+        plutil -extract "$scenes" raw -expect bool "build/ios-sim/Field Notes.app/Info.plist"
+    expect "app: build ios --device" 0 "Built device bundle" ./bin/bk build ios --device
+    [[ "$(stat -f '%Fm %z' "${libs[@]}")" == "$before" ]] || { echo "FAIL  app: an iOS build wrote the shader libraries"; return 1; }
+    echo "ok    app: iOS builds leave the shader libraries alone"
+    expect "app: no device background modes by default" 1 "UIBackgroundModes" \
+        plutil -extract UIBackgroundModes raw "build/ios-device/Field Notes.app/Info.plist"
+    expect "app: single scene on device" 0 false \
+        plutil -extract "$scenes" raw -expect bool "build/ios-device/Field Notes.app/Info.plist"
+
+    # A submodule puts the package one folder deeper. Rebuild its missing shaders in place.
+    mv vendor/bloodkit vendor/kit
+    mkdir vendor/bloodkit
+    mv vendor/kit vendor/bloodkit/bloodkit
+    sed -i '' 's|"vendor/bloodkit"|"vendor/bloodkit/bloodkit"|' workspace.blood
+    local kit="$APP/vendor/bloodkit/bloodkit"
+    echo 0.1.1 > vendor/bloodkit/VERSION
+    expect "submodule: stamp beside package" 0 "BloodKit:         0.1.1 ($kit)" ./bin/bk version
+    rm "$kit/mac/shaders.metallib"
+    expect "submodule: shaders" 0 "Compiled $kit/mac/shaders.metallib" ./bin/bk shaders
+    expect "submodule: standalone compiler" 0 "Compiled $kit/mac/shaders.metallib" ./scripts/compile-metallib.sh
+    expect "submodule: missing override" 1 "not found under $APP/custom kit" \
+        ./scripts/compile-metallib.sh --bloodkit-dir "$APP/custom kit"
+    rm "$kit/ios/shaders_iossim.metallib"
+    expect "submodule: iOS rebuild" 0 "Compiled $kit/ios/shaders_iossim.metallib" \
+        ./scripts/build-ios.sh --app field_notes --name "Field Notes" --bundle-id com.example.fieldnotes
+    expect "explicit package uses its own name on iOS" 0 "Field Notes" \
+        plutil -extract CFBundleDisplayName raw "build/ios-sim/Field Notes.app/Info.plist"
+}
+
+test_app_names() {
+    cd "$TMP"
+    local word dest
+    for word in Build Bloodkit Vendor Std Test Region Recur; do
+        dest="$TMP/names/$word"
+        bk new "$word" com.example.app "$dest" >/dev/null
+        [[ -s "$dest/app_$(echo "$word" | tr '[:upper:]' '[:lower:]')/src/state.blood" ]] || return 1
+    done
+    echo "ok    package names avoid the output, dependencies and keywords"
+    expect "app name with a slash" 1 "app name" bk new "One/Two" com.example.app "$TMP/rejected"
+    expect "invalid bundle ID" 1 "bundle ID" bk new App 'com.example.bad id' "$TMP/rejected"
+    [[ ! -e "$TMP/rejected" ]] || return 1
+
+    local name='Sam'"'"'s "R&D" <Café 日> ${total} \Notes __PKG_NAME__'
+    bk new "$name" com.example.quoted "$TMP/quoted" >/dev/null
+    cd "$TMP/quoted"
+    local pkg=sam_s_r_d_caf_total_notes_pkg_name
+    printf 'namespace %s\ntest "exact name" { assert(APP_TITLE == r#"%s"#) }\n' "$pkg" "$name" > "$pkg/src/title_test.blood"
+    expect "literal product name in Blood" 0 "failed=0" ./bin/bk test "$pkg"
+    expect "quoted Mac build" 0 "ok: bundled" ./bin/bk build mac --dev-release
+    expect "quoted Mac name" 0 "$name" plutil -extract CFBundleName raw "build/$name.app/Contents/Info.plist"
+    expect "quoted iOS build" 0 "Built sim bundle" ./bin/bk build ios --dev-release
+    local plist="build/ios-sim/$name.app/Info.plist"
+    expect "quoted iOS name" 0 "$name" plutil -extract CFBundleDisplayName raw "$plist"
+    expect "quoted Face ID description" 0 "Authenticate with Face ID in $name." plutil -extract NSFaceIDUsageDescription raw "$plist"
+    codesign --verify --strict "build/$name.app"
+    codesign --verify --strict "build/ios-sim/$name.app"
+
+    # A case-only rename can hit the same cached bundle. Keep the iOS display name fixed.
+    local renamed="${name/Sam/SAM}"
+    expect "rename Mac app" 0 "ok: bundled" ./bin/bk build mac --dev-release --name "$renamed"
+    expect "new Mac name" 0 "$renamed" plutil -extract CFBundleName raw "build/$renamed.app/Contents/Info.plist"
+    expect "rename iOS app" 0 "Built sim bundle" ./bin/bk build ios --dev-release --name "$renamed" --display-name "$name"
+    expect "new iOS name" 0 "$renamed" plutil -extract CFBundleName raw "build/ios-sim/$renamed.app/Info.plist"
+    codesign --verify --strict "build/$renamed.app"
+    codesign --verify --strict "build/ios-sim/$renamed.app"
+}
+
+# The check finds what is wrong with an app's BloodKit.
+test_broken_app() {
+    local kit="$TMP/broken/vendor/bloodkit"
+    "$ROOT/scripts/new-app.sh" Broken com.example.broken "$TMP/broken" > /dev/null
+    cd "$TMP/broken"
+    # The shaders as they come pass with any date and any Metal compiler
+    touch -t 203001010000 "$kit/shaders/liquid_glass.metal"
+    expect "app: check with a newer date" 0 "PASS  compiled shaders" bk check
+    # A source or a library that is different doesn't, however old it looks
+    local compile=./scripts/compile-metallib.sh
+    cp "$kit/ios/shaders_ios.metallib" other.metallib
+    echo >> "$kit/ios/shaders_ios.metallib"
+    expect "app: another library" 1 "  ios/shaders_ios.metallib" "$compile" --check
+    mv other.metallib "$kit/ios/shaders_ios.metallib"
+    expect "app: the library as it was" 0 "" "$compile" --check
+    expect "app: relative folder with CDPATH" 0 "" env CDPATH=. "$compile" --check --bloodkit-dir vendor/bloodkit
+    cp "$kit/shaders/compiled.sha256" record
+    echo '<<<<<<< HEAD' >> "$kit/shaders/compiled.sha256"
+    expect "app: a record with a merge conflict" 1 "  shaders/compiled.sha256
+Run './bin/bk shaders'" "$compile" --check
+    rm "$kit/shaders/compiled.sha256"
+    expect "app: no record" 1 "compiled.sha256 is missing or empty." "$compile" --check
+    mv record "$kit/shaders/compiled.sha256"
+    echo '// another comment' >> "$kit/shaders/liquid_glass.metal"
+    touch -t 200001010000 "$kit/shaders/liquid_glass.metal"
+    expect "app: another source with an older date" 1 "  shaders/liquid_glass.metal" "$compile" --check
+    ./bin/bk shaders > /dev/null
+    expect "app: shaders compiled again" 0 "" "$compile" --check
+    # Without the iOS SDKs the iOS libraries stay as they were, and may not pass for new ones
+    echo '// one more' >> "$kit/shaders/liquid_glass.metal"
+    mkdir no-ios
+    printf '#!/bin/bash\ncase "$*" in *--show-sdk-path*) exit 1 ;; esac\nexec /usr/bin/xcrun "$@"\n' > no-ios/xcrun
+    chmod +x no-ios/xcrun
+    expect "app: shaders without the iOS SDKs" 0 "compiled.sha256 not updated" env PATH="$TMP/broken/no-ios:$PATH" ./bin/bk shaders
+    expect "app: old iOS libraries" 1 "  shaders/liquid_glass.metal" "$compile" --check
+    ./bin/bk shaders > /dev/null
+    echo 'fragment float4 bk_cli_test() { return float4(1); }' >> "$kit/shaders/liquid_glass.metal"
+    echo 'int bk_cli_test(void) { int unused; return 0; }' >> "$kit/mac/bloodkit_net.m"
+    expect "app: check with other shaders and a warning in C" 1 "bk check: 2 passed. Failed:
+  native code, macosx
+  native code, iphonesimulator
+  native code, iphoneos
+  compiled shaders" bk check
+}
+
+# What each command hands over, with scripts that only print it, so nothing starts.
+test_arguments() {
+    local f app="$TMP/args-app" repo="$TMP/args-repo"
+    local mac_hosts=(test-storage-host.sh test-clipboard.sh test-keychain-and-url.sh test-notify-cancel.sh test-net-download.sh test-picture-watch-budget.sh test-picture-cancel-race.sh test-audio-host.sh test-event-ring-pressure.sh
+        test-control-events.sh test-panel-photo-lifecycle.sh test-undo-lifetime.sh)
+    local ios_hosts=(test-ios-bg-audio-tick.sh test-ios-dynamic-tabs-catalyst.sh)
+    "$ROOT/scripts/new-app.sh" "Args App" com.example.args "$app" > /dev/null
+    mkdir -p "$repo/bloodkit" "$repo/scripts"
+    cp "$ROOT/workspace.blood" "$repo/"
+    touch "$repo/bloodkit/package.blood"
+    for f in new-app.sh compile-metallib.sh build-mac.sh build-ios.sh test-mac-one.sh test-mac-rest-memory.sh \
+        test-worker.sh test-player.sh test-together.sh test-ios-build-cache.sh \
+        test-ios-host-catalyst.sh test-ios-tiled-jumps.sh test-ios-form-look.sh test-iphone-row-polish.sh \
+        "${mac_hosts[@]}" "${ios_hosts[@]}"; do
+        print_arguments "$repo/scripts/$f"
+    done
+    for f in dev.sh build-mac.sh build-ios.sh compile-metallib.sh; do print_arguments "$app/scripts/$f"; done
+
+    cd "$app"
+    expect "dev is mac by default" 0 "dev.sh [mac] [--once]" bk dev --once
+    expect "dev ios" 0 "dev.sh [ios] [--udid] [X Y]" bk dev ios --udid "X Y"
+    expect "dev ios background audio" 0 "dev.sh [ios] [--background-audio]" bk dev ios --background-audio
+    expect "run ios background audio" 0 "[--run] [--background-audio]" bk run ios --background-audio
+    # Exercise the dev loop twice with the argument-printing builder and no simulator.
+    /usr/bin/python3 -B - ios --background-audio <<'PY'
+import sys
+from unittest.mock import patch
+sys.path.insert(0, "scripts")
+import dev_loop
+
+def rebuild(loop):
+    for _ in range(2):
+        assert loop.make(dev_loop.look(loop.members))
+        assert "[--background-audio]" in dev_loop.read(loop.dir + "/build.log")
+    return 0
+
+with patch.object(dev_loop, "SimulatorApp") as device, patch.object(dev_loop.Loop, "wait_for_frame", return_value=True), \
+     patch.object(dev_loop.Loop, "run", rebuild):
+    device.return_value.where = "in the test fixture"
+    device.return_value.ended.return_value = None
+    sys.exit(dev_loop.main())
+PY
+    echo "ok    dev loop forwards background audio on first build and rebuild"
+    expect "shaders" 0 "compile-metallib.sh [--bloodkit-dir] [$app/vendor/bloodkit]" bk shaders
+    expect "app: run mac" 0 "[--app] [$app/args_app] [--name] [Args App] [--bundle-id] [com.example.args] [--run] [--accent] [8B3DFF]" \
+        bk run mac --accent 8B3DFF
+    expect "app: run ios" 0 "[--display-name] [Args App] [--bundle-id] [com.example.args] [--run]" bk run ios
+    expect "app: run ios --device doesn't start it" 0 "built, but not started" bk run ios --device
+    expect "app: build mac doesn't start it" 0 "[com.example.args] [--out-dir] [o p]" bk build mac --out-dir "o p"
+    expect "app: Mac name looks like an iOS flag" 0 "[--name] [--background-audio]" bk build mac --name '--background-audio'
+    expect "app: iOS name preserves launch" 0 "[--run] [--name] [--device]" bk run ios --name '--device'
+    expect "app: display name preserves defaults" 0 "[com.example.args] [--display-name] [--app]" bk build ios --display-name '--app'
+    expect "app: another app" 0 "build-mac.sh [--app] [other] [--name] [Other]" bk build mac --app other --name Other
+    cd "$repo"
+    printf '\n  0.1.0  \r\n\r\n' > VERSION
+    mkdir -p vendor/bloodkit
+    echo stale > vendor/bloodkit/VERSION
+    expect "unpacked source version" 0 "BloodKit:         0.1.0 ($repo/bloodkit)" bk version
+    git init -q
+    expect "source version before first commit" 0 "BloodKit:         0.1.0 ($repo/bloodkit)" bk version
+    expect "repository: run mac" 0 \
+        "build-mac.sh [--app] [$repo/examples/rows100k] [--name] [Rows100k] [--bundle-id] [dev.bloodkit.rows100k] [--run]" bk run mac
+    expect "repository: run ios" 0 \
+        "[--app] [$repo/examples/rows100k] [--name] [Rows100k] [--bundle-id] [dev.bloodkit.rows100k] [--display-name] [100k Rows] [--run]" \
+        bk run ios
+    expect "repository: another app" 0 "build-mac.sh [--app] [other] [--name] [Other]" bk build mac --app other --name Other
+    # Stub the Mac player's screenshot helper and the headless checks for --all.
+    export HOME="$repo"
+    mkdir -p .blood/bin bloodkit/mac bloodkit/ios
+    for f in cua-driver blood xcrun; do print_arguments ".blood/bin/$f"; done
+    for f in mac/shaders.metallib ios/shaders_ios.metallib ios/shaders_iossim.metallib; do echo stub > "bloodkit/$f"; done
+    for f in examples/log examples/player; do
+        expect "repository: check $f" 0 "blood [check] [--all-errors] [$f]" bk check --headless
+        expect "repository: test $f" 0 "blood [test] [$f]" bk check --headless
+    done
+    expect "repository: check --mac" 0 "bk check: all 17 passed." bk check --mac
+    expect "repository: Mac rest memory" 0 "PASS  test-mac-rest-memory.sh" bk check --mac
+    for f in "${mac_hosts[@]}"; do expect "repository: Mac $f" 0 "PASS  $f" bk check --mac; done
+    expect "repository: check --ios" 0 "test-ios-tiled-jumps.sh [--mac] [--pages]" bk check --ios
+    expect "repository: iOS build cache" 0 "PASS  test-ios-build-cache.sh" bk check --ios
+    for f in "${ios_hosts[@]}"; do expect "repository: Catalyst $f" 0 "PASS  $f" bk check --ios; done
+    for f in test-worker.sh test-player.sh test-together.sh; do
+        expect "repository: Mac $f" 0 $'\n'"$f"$'\n' bk check --mac
+        expect "repository: Catalyst $f" 0 "$f [--ios]" bk check --ios
+    done
+    expect "repository: check --all" 0 "bk check: all 39 passed." bk check --all
+    echo 'exit 3' >> scripts/test-mac-one.sh
+    expect "repository: a test that fails" 1 "FAIL  test-mac-one.sh" bk check --mac
+}
+
+# Exercise run and dev --once with a fake compiler, signer and simulator inventory.
+test_simulators() {
+    mkdir -p "$TMP/sims"
+    cd "$TMP/sims"
+    mkdir -p scripts bloodkit/{dev,ios} .blood/bin examples/rows100k
+    cp "$ROOT/scripts/"{app-metadata.sh,build-ios.sh,dev.sh,dev_loop.py,doctor.sh} scripts/
+    cp "$ROOT/workspace.blood" .
+    echo 'name: "bloodkit"' > bloodkit/package.blood
+    echo 'name: "rows100k"' > examples/rows100k/package.blood
+    touch bloodkit/dev/{dev_hooks.blood.in,bloodkit_dev.m} bloodkit/ios/shaders_iossim.metallib
+    print_arguments scripts/gen-entry.sh
+    print_arguments scripts/compile-metallib.sh
+    export PATH="$PWD/.blood/bin:$PATH" BLOOD=/usr/bin/true
+    print_arguments .blood/bin/codesign
+    cat > .blood/bin/xcrun <<'EOF'
+#!/bin/bash
+case "$*" in
+    "-sdk iphonesimulator clang "*) touch "${!#}" && chmod +x "${!#}" ;;
+    "simctl list devices available -j") cat devices.json ;;
+    "simctl list runtimes"*) echo "iOS 27.0" ;;
+    "simctl launch --terminate-running-process "*)
+        # Signal the first frame so dev --once can finish.
+        touch "$SIMCTL_CHILD_BK_DEV_DIR/ready"
+        echo "app: $PPID" ;;
+    "simctl "*) echo "$*" ;;
+    "--sdk "*) exec /usr/bin/xcrun "$@" ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x .blood/bin/xcrun
+    cat > devices.json <<'EOF'
+{"devices":{
+  "com.apple.CoreSimulator.SimRuntime.watchOS-28":[{"name":"Watch","udid":"WATCH","isAvailable":true,"state":"Booted"}],
+  "com.apple.CoreSimulator.SimRuntime.tvOS-28":[{"name":"TV","udid":"TV","isAvailable":true,"state":"Booted"}],
+  "com.apple.CoreSimulator.SimRuntime.visionOS-28":[{"name":"Vision","udid":"VISION","isAvailable":true,"state":"Booted"}],
+  "com.apple.CoreSimulator.SimRuntime.iOS-28":[
+    {"name":"BKCheck iPhone","udid":"CHECK","isAvailable":true,"state":"Booted"},
+    {"name":"BKAll iPhone","udid":"ALL","isAvailable":true,"state":"Booted"},
+    {"name":"Clone 1 of BKCheck iPhone 17","udid":"CLONE","isAvailable":true,"state":"Booted"},
+    {"name":"Clone 2 of BKAll iPhone 17","udid":"CLONE2","isAvailable":true,"state":"Booted"},
+    {"name":"iPad","udid":"PAD","isAvailable":true,"state":"Booted"},
+    {"name":"iPhone Duo","udid":"DUO","isAvailable":true,"state":"Booted"},
+    {"name":"iPhone Fold","udid":"FOLD","isAvailable":true,"state":"Booted"}],
+  "com.apple.CoreSimulator.SimRuntime.iOS-26-9":[{"name":"iPhone 16","udid":"OLD","isAvailable":true,"state":"Booted"}],
+  "com.apple.CoreSimulator.SimRuntime.iOS-26-10":[{"name":"iPhone 17","udid":"NEW","isAvailable":true,"state":"Shutdown"}]
+}}
+EOF
+    # Change just the audio flag while reusing the dev bundle.
+    local build=(./scripts/build-ios.sh --entry example.main --sim --dev)
+    local plist="build/ios-sim/BloodKitApp.app/Info.plist"
+    expect "default iOS build" 0 "Built sim bundle" "${build[@]}"
+    expect "no default background modes" 1 "UIBackgroundModes" plutil -extract UIBackgroundModes raw "$plist"
+    expect "enable background audio" 0 "Built sim bundle" "${build[@]}" --background-audio
+    expect "background audio plist" 0 "OK" plutil -lint "$plist"
+    expect "only audio mode" 0 '["audio"]' plutil -extract UIBackgroundModes json -o - "$plist"
+    expect "audio mode string" 0 audio plutil -extract UIBackgroundModes.0 raw -expect string "$plist"
+    expect "disable background audio" 0 "Built sim bundle" "${build[@]}"
+    expect "no cached background modes" 1 "UIBackgroundModes" plutil -extract UIBackgroundModes raw "$plist"
+
+    # bk puts $HOME/.blood/bin first. Keep every run inside the fixture.
+    local run=(env HOME="$PWD" /bin/bash "$ROOT/bin/bk" run ios --entry example.main)
+    local dev=(env HOME="$PWD" /bin/bash "$ROOT/bin/bk" dev ios --app examples/rows100k --once)
+    expect_target() {
+        local name="$1" id="$2"
+        shift 2
+        expect "run: $name" 0 "simctl launch $id " "${run[@]}" "$@"
+        expect "dev: $name" 0 "($id)" "${dev[@]}" "$@"
+    }
+    expect_rejected() {
+        local name="$1" error="$2"
+        shift 2
+        expect "run: $name" 1 "$error" "${run[@]}" "$@"
+        expect "dev: $name" 1 "$error" "${dev[@]}" "$@"
+    }
+    expect "run ios without a UDID" 2 "--udid requires" "${run[@]}" --udid
+    expect "run ios with an empty UDID" 2 "--udid requires" "${run[@]}" --udid ""
+    expect "run ios with an option as UDID" 2 "--udid requires" "${run[@]}" --udid --sim
+    expect "dev ios without a UDID" 2 "expected one argument" "${dev[@]}" --udid
+    expect "dev ios with an empty UDID" 2 "--udid requires" "${dev[@]}" --udid ""
+    expect_target "prefer booted ordinary iPhone over Fold" OLD
+    expect_target "explicit iPhone" OLD --udid old
+    expect_target "explicit iPad" PAD --udid pad
+    expect_target "explicit Duo" DUO --udid dUo
+    expect "run: explicit shutdown device" 0 "simctl bootstatus NEW -b" "${run[@]}" --udid new
+    expect "dev: no fallback for shutdown device" 1 "NEW is not booted" "${dev[@]}" --udid new
+    local id
+    for id in CHECK ALL CLONE CLONE2 WATCH TV VISION UNKNOWN; do
+        expect_rejected "no fallback for $id" "No available iOS simulator" --udid "$id"
+    done
+    bk doctor > doctor.log
+    grep 'Booted Simulator:' doctor.log | sed 's/.*Booted Simulator: //' > booted
+    diff -u - booted <<'EOF'
+iPad (PAD)
+iPhone Duo (DUO)
+iPhone Fold (FOLD)
+iPhone 16 (OLD)
+EOF
+    echo "ok    doctor lists every booted user iOS device"
+    sed -i '' -E '/"udid":"(OLD|DUO|FOLD)"/s/Booted/Shutdown/' devices.json
+    expect_target "prefer running iPad to booting iPhone" PAD
+    expect "doctor warns with only iPad booted" 0 "No iPhone Simulator currently booted" bk doctor
+    sed -i '' '/"udid":"PAD"/s/Booted/Shutdown/' devices.json
+    expect "doctor recommends newest ordinary iPhone" 0 "available: iPhone 17 (NEW) (Shutdown)" bk doctor
+    expect "doctor gives matching boot command" 0 "xcrun simctl boot NEW &&" bk doctor
+    expect "run: boot newest ordinary iPhone" 0 "simctl bootstatus NEW -b" "${run[@]}"
+    expect "dev: no booted user device" 1 "No booted iOS simulator" "${dev[@]}"
+    sed -i '' 's/iPhone 16/iPad/;s/iPhone 17/iPad/' devices.json
+    expect_rejected "no ordinary iPhone available" "No booted iOS simulator"
+    expect "doctor falls back to Fold" 0 "available: iPhone Fold (FOLD) (Shutdown)" bk doctor
+
+    cat > devices.json <<'EOF'
+{"devices":{"com.apple.CoreSimulator.SimRuntime.watchOS-28":[
+    {"name":"Watch","udid":"WATCH","isAvailable":true,"state":"Booted"}]}}
+EOF
+    expect_rejected "watch only" "No booted iOS simulator"
+    expect "doctor ignores watchOS" 1 "No available iPhone Simulator device found" bk doctor
+
+    cat > devices.json <<'EOF'
+{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-28":[
+    {"name":"iPhone 18","udid":"OFF","isAvailable":false,"state":"Booted"},
+    {"name":"iPhone 19","udid":"MISSING","state":"Booted"}]}}
+EOF
+    expect_rejected "no available devices" "No booted iOS simulator"
+    expect_rejected "explicit unavailable iPhone" "No available iOS simulator" --udid OFF
+    expect "doctor ignores false and missing availability" 1 "No available iPhone Simulator device found" bk doctor
+    : > devices.json
+    expect "doctor warns on missing JSON" 0 "Cannot read iOS Simulator devices" bk doctor
+
+    # Names can hide the device family or suggest a different model.
+    cat > devices.json <<'EOF'
+{"devices":{
+  "com.apple.CoreSimulator.SimRuntime.iOS-28":[
+    {"name":"QA iPhone 99","deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPad-Pro","udid":"PAD","isAvailable":true,"state":"Booted"},
+    {"name":"iPhone 98","deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-Duo","udid":"DUO","isAvailable":true,"state":"Booted"}],
+  "com.apple.CoreSimulator.SimRuntime.iOS-27":[
+    {"name":"iPhone 97","deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-16","udid":"OLDER","isAvailable":true,"state":"Booted"},
+    {"name":"Garden QA","deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17","udid":"GARDEN","isAvailable":true,"state":"Booted"}]
+}}
+EOF
+    expect_target "rank renamed phones by device type" GARDEN
+    sed -i '' '/"udid":"GARDEN"/!s/Booted/Shutdown/' devices.json
+    bk doctor > doctor.log
+    grep -q 'Booted Simulator: Garden QA (GARDEN)' doctor.log
+    if grep -q 'No iPhone Simulator currently booted' doctor.log; then cat doctor.log; return 1; fi
+    echo "ok    doctor recognizes renamed iPhone"
+    sed -i '' '/"udid":"GARDEN"/s/Booted/Shutdown/; /"udid":"PAD"/s/Shutdown/Booted/' devices.json
+    expect "doctor recognizes renamed iPad" 0 "No iPhone Simulator currently booted" bk doctor
+}
+
+print_arguments() {
+    printf '#!/bin/bash\nprintf %%s "${0##*/}"; if [[ $# -gt 0 ]]; then printf " [%%s]" "$@"; fi; echo\n' > "$1"
+    chmod +x "$1"
+}
+
+# None of them shares a workspace with another, so they run at the same time.
+PIDS=()
+for t in test_usage test_arguments test_simulators test_repo test_app test_app_names test_broken_app; do
+    ( "$t" ) > "$TMP/$t.out" 2>&1 &
+    PIDS+=($!)
+done
+BAD=0
+for pid in "${PIDS[@]}"; do wait "$pid" || BAD=1; done
+cat "$TMP"/test_*.out
+if [[ "$BAD" -ne 0 ]]; then echo "BK_CLI_FAIL"; exit 1; fi
+echo "BK_CLI_PASS"

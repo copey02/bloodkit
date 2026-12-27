@@ -1,0 +1,761 @@
+/// Native Apple Runtime (AppKit + UIKit + Metal) for the Declarative `draw` + `on` UI Layer.
+///
+/// Renders non-generic `UiPlan` frames using 100% real Apple controls:
+/// - macOS: `NSSplitViewController`, `NSToolbar`, `NSMenu`, `NSScrollView`, `NSTextField`,
+///   `NSSwitch`, `NSSlider`, `NSSegmentedControl`, `NSPopUpButton`, `NSStepper`, `NSDatePicker`,
+///   `NSColorWell`, `NSUndoManager`, multi-window (`Cmd+N`), and singleton Settings (`Cmd+,`).
+/// - iPhone / iPhone Duo / iPadOS: `UITabBarController`, `UINavigationController` (chevron-only back
+///   button default), `UISearchController`, `UISplitViewController` (with edge-to-edge split selection
+///   fill on regular widths only), `UIScrollView`, `UICollectionView` swipe rows in UIKit's exact order,
+///   `UISheetPresentationController` with dirty-dismiss guard, and Dynamic Type measured row heights.
+namespace bloodkit
+
+// ----------------------------------------------------------------------------
+// 1. Retained Per-Window Runtime State (Non-Generic, 0 Hz Idle)
+// ----------------------------------------------------------------------------
+
+pub struct UiNamedScroll {
+    pub id: str
+    pub mac_x: ScrollAxisState
+    pub mac_y: ScrollAxisState
+    pub ios_y: TouchScrollState
+    pub measured_row_h: f32
+    pub measured_dt_scale: f32
+    pub measured_card_w: f32
+    /// Whether `measured_row_h` leaves out the chevron
+    measured_bare: bool = false
+    pub last_viewport_w: f32
+    pub last_viewport_h: f32
+    /// The surface (page, split column, sheet) the list was last drawn on. 0 = the window itself.
+    pub surface_id: u32
+    /// Where the first section was last drawn, in the scroll view's own coordinates.
+    pub rows_y: f64
+    /// A page of several blocks, which is drawn without tiles.
+    pub untiled: bool
+    pub block_h: f64
+    pub needs_row: bool
+    /// Ids of the lists a page had when it was drawn last
+    pub lists: Vec<str>
+    /// How far down a page this list or grid starts.
+    pub top: f64
+    /// The tile the arrow keys go on from and the one a `Shift` selection starts at (-1 for none).
+    pub lead: i64
+    pub anchor: i64
+    /// Of a grid whose width changed: the tile that stays at the top of the screen, how much of its row is above that, and
+    /// where the page was scrolled to for it. While the page is still there, the next width goes from the same tile.
+    pub keep_item: u64
+    pub keep_part: f64
+    pub keep_offset: f64
+    /// Of a page: where the app scrolled it last, until when it is on its way there (0 at rest), and whether the user has
+    /// scrolled it since
+    pub land: f64
+    pub fly_until: f64
+    /// How far it had to go when it last came closer, and how often it was looked at since
+    pub fly_left: f64
+    pub fly_looks: u32
+    /// The list and the row it goes to, and which part of the row (`UiVariedList.goal_part`)
+    pub goal_block: str
+    pub goal_row: (u64, u64)
+    pub goal_part: f64
+    pub away: bool
+    /// Where each section of the list is. Worked out again only when `places_key` changes: with the number of rows, a header
+    /// or a footer of any section, the size of the text, the width or the height of a row
+    pub places: Vec<UiSectionPlace>
+    pub places_key: u64
+    /// Of an iPhone's list: whether its rows differ in height, their one height while they don't, and the heights of the rows
+    /// seen last, by what they depend on
+    pub varies: bool
+    pub equal_h: f32
+    /// A page that shows only a message: how high the bar stands without the spinner's room, with it, and the page's width
+    rest_top: f32
+    spin_top: f32
+    rest_w: f32
+    pub row_seen: Vec<(u64, f32)>
+    /// See `UiScrollMetric.header_hs`
+    pub header_hs: Vec<f32>
+    pub footer_hs: Vec<f32>
+    /// Frames in a row that lacked rows on screen (without tiles)
+    pub short_runs: u32
+}
+
+/// A pushed page or a second column of the last frame, and the list or form that scrolls in it.
+pub struct UiOpenPage {
+    pub dest: str
+    pub page: str
+    /// What the app calls it
+    pub id: str
+    pub beside: bool // the second column's page
+    pub depth: u64
+    pub scroll: str
+}
+
+pub struct UiNamedTextField {
+    pub id: str
+    // Check the live surface at delivery, even if no draw followed retirement.
+    pane: UiEditPane = .Page
+    pub ios_st: IOSTextFieldState
+    pub last_app_text: str
+    pub edit_rev: u32
+}
+
+pub struct UiPendingNet {
+    pub req_id: u32
+    pub key: str
+}
+
+pub struct UiColClickMap {
+    pub hit_id: str
+    pub col_id: str
+    pub col_name: str
+}
+
+pub struct UiRowContextCache {
+    pub full_id: str
+    pub actions: Vec<UiSwipePlan>
+}
+
+pub struct UiPendingPanel {
+    pub req_id: u32
+    pub kind: u32   // 0=open_file, 1=save_file, 2=export_file, 3=pick_photo
+    pub key: str
+    pub content: str
+}
+
+/// Where the rows of one section that can be dragged are, and where they can be dropped. All heights count from the top of
+/// what the list scrolls, so they hold while it does.
+pub struct UiReorderArea {
+    pub col_id: str
+    pub section_id: str
+    pub scroll_id: u32
+    /// The part of the window the list shows in
+    pub view: Rect
+    pub place: UiSectionPlace
+    pub row_h: f32
+    pub count: u64
+}
+
+/// A row on screen that can be dragged.
+pub struct UiReorderHandle {
+    pub area: u64
+    pub row_id: u32
+    pub row_id_str: str
+    pub row_idx: u64
+    pub row_rect: Rect
+}
+
+pub const UI_MENU_REORDER_UP: u32   = 0x7F000001u32
+pub const UI_MENU_REORDER_DOWN: u32 = 0x7F000002u32
+
+pub struct UiPhotoTexCache {
+    pub path: str
+    pub max_px: u32
+    pub tex_id: u32
+    pub tex_w: f32
+    pub tex_h: f32
+    pub req_id: u32
+    pub used: u64
+    /// 0 = loading, 1 = loaded, 2 = permanent failure (404/corrupt/>20MB), 3 = transient failure (timeout/offline/5xx)
+    pub status: u32
+    pub retries: u32
+    pub retry_after_s: f64
+}
+
+pub struct UiCanvasWidth {
+    pub place: str
+    pub w: f32
+    /// The last frame that measured it
+    seen: u64 = 0u64
+}
+
+priv const UI_IOS_SHEET_FORM: str = "__bk_ios_sheet_form"
+priv const UI_IOS_COVER_FORM: str = "__bk_ios_cover_form"
+
+/// The pictures a window keeps ready, and their pixels (64 MB). The one not drawn for longest goes first, never one on screen.
+priv const UI_PHOTO_CACHE_MAX: u64 = 256u64
+priv const UI_PHOTO_PIXELS_MAX: f32 = 16.0e6
+/// The timer that asks again for pictures that failed. `UiAppTimers` counts up from 1.
+pub const UI_TIMER_PICTURES: u32 = 0xFFFF0001u32
+
+pub struct UiWindowRuntime {
+    pub platform: u32
+    pub app_name: str
+    pub bundle_id: str
+    pub win_state_key: str
+    pub win_state_sent: bool
+    pub launch_args: Vec<str>
+    pub clock: UiClock
+    pub notify_auth_denied: bool
+    pub last_canvas_w: f32
+    pub canvas_widths: Vec<UiCanvasWidth>
+    /// How often this frame was planned again for the widths of its canvases: on the Mac or in iOS pages, and in an iOS modal
+    canvas_passes: u32 = 0u32
+    canvas_modal_passes: u32 = 0u32
+    /// Counts the frames, to tell which canvases are still there
+    canvas_frame: u64 = 0u64
+    /// The iOS render stopped because `draw` has to run again with the widths it just measured.
+    canvas_again: bool = false
+    /// The iOS page being drawn is a split view's list, which shows no chevrons.
+    hides_chevrons: bool = false
+    /// A canvas was still drawn at another width than its own, and in how many frames in a row
+    canvas_late: bool = false
+    canvas_late_runs: u32 = 0u32
+    /// The hosted iOS surfaces that this frame has presented already
+    shown_surfaces: Vec<u32> = Vec.new()
+    pub chrome: SplitChromeState
+    pub chrome_inited: bool
+    pub scrolls: Vec<UiNamedScroll>
+    pub text_fields: Vec<UiNamedTextField>
+    pub photo_cache: Vec<UiPhotoTexCache>
+    pub photo_uses: u64
+    /// `photo_uses` when the last frame began: a picture used since is on screen
+    pub photo_frame: u64
+    pub prev_photo_frame: u64
+    /// The next full frame must revisit pictures on cached tiles and check the budget again.
+    pub photo_recheck: bool
+    pub pending_net: Vec<UiPendingNet>
+    pub pending_prompts: Vec<UiPendingNet>
+    pub pending_export_key: str
+    pub pending_export_content: str
+    pub pending_export_req: u32
+    pub pending_panels: Vec<UiPendingPanel>
+    pub pending_discard_req: u32
+    pub next_req_id: u32
+    pub next_undo_id: u32
+    pub undo_ids_wrapped: bool
+    pub dest_tab_ids: Vec<str>
+    /// Append-only. A destination's one-based position is its native Back token for this window.
+    pub tab_owner_ids: Vec<str>
+    pub shown_dest_id: str
+    pub shown_pushed: Vec<str>
+    pub next_back_depth: Option<u64>
+    pub menu_installed: bool
+    pub menu_sig: u32
+    pub col_clicks: Vec<UiColClickMap>
+    pub row_contexts: Vec<UiRowContextCache>
+    pub next_ctrl_evs: Vec<UiCtrlInputEv>
+    pub next_text_evs: Vec<UiTextInputEv>
+    pub next_search_changed: bool
+    pub next_search_text: str
+    pub search_rev: u32
+    /// The pane of the page on screen since the last frame, for `UiFrameInputs.shown_pane`
+    pub shown_pane: str
+    /// The pushed pages of the last frame on an iPhone
+    pub nav_shown_depth: u64
+    pub next_sidebar_selected: str
+    pub next_toolbar_action: u32
+    pub next_menu_action: u32
+    pub next_loaded_data: Vec<UiKeyedStr>
+    pub next_loaded_defaults: Vec<UiKeyedStr>
+    pub next_net_results: Vec<NetResult>
+    pub startup_sent: bool
+    pub sheet_open_flag: bool
+    pub sheet_was_open: bool
+    pub sheet_last_id: str
+    pub open_pages: Vec<UiOpenPage>
+    pub last_compact: bool
+    pub next_sheet_dismissed: bool
+    /// The page that was pulled down since the last frame
+    pub next_refreshed: str
+    pub sheet_surface: u32 // the sheet that can receive input, 0 without one
+    pub next_clicked: str
+    /// Presses that came in the same moment as another one. An app hears of one a frame.
+    pub waiting_presses: Vec<UiPress>
+    pub next_sheet_dismiss_attempt: bool
+    pub needs_settle: bool
+    pub late_message_ticks: u32
+    pub had_tint: bool  // the last frame called `app.tint`
+    pub fx_tint: Color
+    pub want_open_settings: bool
+    pub want_new_window: bool
+    pub want_quit: bool
+    pub tab_tapped_again: str // the destination whose tab was tapped while it was the current one
+    pub focus_field_req: str // the app's id
+    pub focus_field_key: str // on the iPhone, the field it means in this frame
+    /// Rows and lists that effects asked to scroll to, the lists and grids as they were drawn last, and those of them
+    /// whose rows differ in height (rows.blood)
+    pub goals: Vec<UiScrollGoal>
+    pub shown_rows: Vec<UiShownRows>
+    /// The same in the frame before
+    pub shown_before: Vec<UiShownRows>
+    pub front_lists: Vec<UiFrontList>
+    pub varied: Vec<UiVariedList>
+    pub unfocus_req: bool
+    pub last_now_s: f64
+    pub last_width: f32
+    pub last_height: f32
+    pub last_light: bool
+    pub last_dt_scale: f32
+    pub active_surface_split_both: bool
+    pub layout_regions_inited: bool
+    pub present_count: u64
+    pub swipe_dummy: SwipeRowState
+    pub tile_ctx: RenderContext
+    pub state_gen: u64
+    pub tile_fill_only: bool
+    pub tiled_render_ok: bool
+    pub last_content_r: Rect
+    pub tile_dirty_sid: u32
+    pub tile_dirty_y0: f32
+    pub tile_dirty_y1: f32
+    /// A tile was drawn without all of its rows in this render.
+    pub tiles_short: bool
+    pub tiles_short_runs: u32
+    pub dev: UiDev
+    pub media: UiMediaRuntime
+    pub storage: UiStorageRuntime
+    // The keyboard on macOS: see ui_keys.blood
+    pub page_has_keys: bool
+    pub key_lists: Vec<UiKeyList>
+    pub key_list: str
+    pub key_scroll: u32 // the page it scrolls with, as the host was told
+    pub key_places: Vec<UiKeyPlace>
+    pub keys_asked: bool
+    /// The letters typed to find a row, in which list and when, and the plain keys the app has shortcuts for
+    pub typed: str
+    pub typed_list: str
+    pub typed_s: f64
+    pub plain_keys: Vec<str>
+    pub cover_was_open: bool
+    pub cover_last_id: str
+    pub cover_surface: u32 = 0u32
+    pub next_cover_dismissed: bool
+    /// When `UI_TIMER_PICTURES` fires, 0 while it does not run
+    pub photo_retry_at: f64
+    pub grid_go: Option<(u64, f64)> // the scroll of a grid whose width just changed, and where its page is to go
+    pub photo_dropped_gen: u64 // the `state_gen` in which a picture's request was dropped last
+    /// The plan on screen
+    pub last_plan: UiPlan
+    /// Another window changed what the app shows, so this one has to plan again
+    pub peer_changed: bool
+    /// Queued wakes, timers and panel answers: the most a frame takes, how many this one took, and when
+    pub async_batch: u64
+    pub async_took: u64
+    pub async_t0: f64
+    pub reorder_areas: Vec<UiReorderArea>
+    pub reorder_handles: Vec<UiReorderHandle>
+    pub reorder_had_native: bool
+    pub ios_reorder_rows: Vec<NativeReorderRowC>
+    pub reorder_mac_down_active: bool
+    pub reorder_mac_down_pt: Point
+    pub reorder_mac_down_handle_idx: u64
+    /// The rows being dragged: their list, the page's scroll it is in, section and ids, the first one's index, and whether
+    /// the drag has begun
+    pub reorder_drag_col: str
+    pub reorder_drag_scroll: u32
+    pub reorder_drag_section: str
+    pub reorder_drag_row: str
+    pub reorder_drag_ids: Vec<str>
+    pub reorder_drag_from: u64
+    pub reorder_drag_on: bool
+    /// Where the rows picked up in this frame are, and their part of the picture in `tile_ctx`
+    pub reorder_picked: Vec<ReorderDragRowC>
+    pub reorder_picture: Size
+    pub reorder_ctx_col_hash: u32
+    pub reorder_ctx_section_id: str
+    pub reorder_ctx_row_id: str
+    pub reorder_ctx_row_idx: u64
+}
+
+pub fn UiWindowRuntime.new(app_name: str, bundle_id: str) -> UiWindowRuntime needs { BkHost } {
+    let plat = host_platform_kind()
+    UiWindowRuntime {
+        platform: plat,
+        app_name: app_name.clone(),
+        bundle_id: bundle_id.clone(),
+        win_state_key: "${bundle_id}_win_state",
+        win_state_sent: false,
+        launch_args: host_launch_args(),
+        clock: UiClock.running(),
+        notify_auth_denied: false,
+        last_canvas_w: 0.0,
+        canvas_widths: Vec.new(),
+        chrome: SplitChromeState.for_os_version(27u32, 220.0, 290.0),
+        chrome_inited: false,
+        scrolls: Vec.new(),
+        text_fields: Vec.new(),
+        photo_cache: Vec.new(),
+        photo_uses: 0u64,
+        photo_frame: 0u64,
+        prev_photo_frame: 0u64,
+        photo_recheck: false,
+        pending_net: Vec.new(),
+        pending_prompts: Vec.new(),
+        pending_export_key: "",
+        pending_export_content: "",
+        pending_export_req: 0u32,
+        pending_panels: Vec.new(),
+        pending_discard_req: 0u32,
+        next_req_id: 100u32,
+        next_undo_id: 1u32,
+        undo_ids_wrapped: false,
+        dest_tab_ids: Vec.new(),
+        tab_owner_ids: Vec.new(),
+        shown_dest_id: "",
+        shown_pushed: Vec.new(),
+        next_back_depth: .None,
+        menu_installed: false,
+        menu_sig: 0u32,
+        col_clicks: Vec.new(),
+        row_contexts: Vec.new(),
+        next_ctrl_evs: Vec.new(),
+        next_text_evs: Vec.new(),
+        next_search_changed: false,
+        next_search_text: "",
+        search_rev: 0u32,
+        shown_pane: "",
+        nav_shown_depth: 0u64,
+        next_sidebar_selected: "",
+        next_toolbar_action: 0u32,
+        next_menu_action: 0u32,
+        next_loaded_data: Vec.new(),
+        next_loaded_defaults: Vec.new(),
+        next_net_results: Vec.new(),
+        startup_sent: false,
+        sheet_open_flag: false,
+        sheet_was_open: false,
+        sheet_last_id: "",
+        open_pages: Vec.new(),
+        last_compact: false,
+        next_sheet_dismissed: false,
+        next_refreshed: "",
+        sheet_surface: 0u32,
+        next_clicked: "",
+        waiting_presses: Vec.new(),
+        next_sheet_dismiss_attempt: false,
+        needs_settle: false,
+        late_message_ticks: 0u32,
+        had_tint: false,
+        fx_tint: Color.clear(),
+        want_open_settings: false,
+        want_new_window: false,
+        want_quit: false,
+        goals: Vec.new(),
+        shown_rows: Vec.new(),
+        shown_before: Vec.new(),
+        front_lists: Vec.new(),
+        varied: Vec.new(),
+        tab_tapped_again: "",
+        focus_field_req: "",
+        focus_field_key: "",
+        unfocus_req: false,
+        last_now_s: 0.0,
+        last_width: 0.0,
+        last_height: 0.0,
+        last_light: true,
+        last_dt_scale: 1.0,
+        active_surface_split_both: false,
+        layout_regions_inited: false,
+        present_count: 0u64,
+        swipe_dummy: SwipeRowState.new(),
+        tile_ctx: RenderContext.new(0u64),
+        state_gen: 1u64,
+        tile_fill_only: false,
+        tiled_render_ok: false,
+        last_content_r: Rect.zero(),
+        tile_dirty_sid: 0u32,
+        tile_dirty_y0: 0.0,
+        tile_dirty_y1: 0.0,
+        tiles_short: false,
+        tiles_short_runs: 0u32,
+        dev: UiDev.new(),
+        media: UiMediaRuntime.new(),
+        storage: UiStorageRuntime.new(),
+        page_has_keys: true,
+        key_lists: Vec.new(),
+        key_list: "",
+        key_scroll: 0u32,
+        key_places: Vec.new(),
+        keys_asked: false,
+        typed: "",
+        typed_list: "",
+        typed_s: 0.0,
+        plain_keys: Vec.new(),
+        cover_was_open: false,
+        cover_last_id: "",
+        next_cover_dismissed: false,
+        photo_retry_at: 0.0,
+        grid_go: .None,
+        photo_dropped_gen: 0xFFFFFFFFFFFFFFFFu64,
+        last_plan: UiPlan.new(),
+        peer_changed: false,
+        async_batch: 256u64,
+        async_took: 0u64,
+        async_t0: 0.0,
+        reorder_areas: Vec.new(),
+        reorder_handles: Vec.new(),
+        reorder_had_native: false,
+        ios_reorder_rows: Vec.new(),
+        reorder_mac_down_active: false,
+        reorder_mac_down_pt: Point.zero(),
+        reorder_mac_down_handle_idx: 0u64,
+        reorder_drag_col: "",
+        reorder_drag_scroll: 0u32,
+        reorder_drag_section: "",
+        reorder_drag_row: "",
+        reorder_drag_ids: Vec.new(),
+        reorder_drag_from: 0u64,
+        reorder_drag_on: false,
+        reorder_picked: Vec.new(),
+        reorder_picture: Size.zero(),
+        reorder_ctx_col_hash: 0u32,
+        reorder_ctx_section_id: "",
+        reorder_ctx_row_id: "",
+        reorder_ctx_row_idx: 0u64,
+    }
+}
+
+pub fn rt_ensure_scroll(mut rt: UiWindowRuntime, id: str) -> u64 {
+    for i in 0..rt.scrolls.len() {
+        if rt.scrolls[i].id == id { return i }
+    }
+    let idx = rt.scrolls.len()
+    let def_h: f32 = if rt.platform == PLATFORM_MACOS { 28.0 } else { 60.0 }
+    rt.scrolls.push(UiNamedScroll {
+        id: id.clone(),
+        mac_x: ScrollAxisState.new(),
+        mac_y: ScrollAxisState.new(),
+        ios_y: TouchScrollState.new(),
+        measured_row_h: def_h,
+        measured_dt_scale: 0.0,
+        measured_card_w: 0.0,
+        last_viewport_w: 0.0,
+        last_viewport_h: 700.0,
+        surface_id: 0u32,
+        rows_y: 0.0,
+        untiled: false,
+        block_h: 0.0,
+        needs_row: rt.platform != PLATFORM_MACOS,
+        lists: Vec.new(),
+        top: 0.0,
+        lead: -1i64,
+        anchor: -1i64,
+        keep_item: 0u64,
+        keep_part: 0.0,
+        keep_offset: -1.0,
+        land: 0.0,
+        fly_until: 0.0,
+        fly_left: 0.0,
+        fly_looks: 0u32,
+        goal_block: "",
+        goal_row: (0u64, 0u64),
+        goal_part: 0.0,
+        away: false,
+        places: Vec.new(),
+        places_key: 0u64,
+        varies: false,
+        equal_h: 0.0, rest_top: 0.0, spin_top: 0.0, rest_w: 0.0,
+        row_seen: Vec.new(),
+        header_hs: Vec.new(),
+        footer_hs: Vec.new(),
+        short_runs: 0u32,
+    })
+    idx
+}
+
+/// The scroll of a page about to be drawn. It goes to the top when none of the lists the page had is left.
+priv fn rt_page_scroll(mut rt: UiWindowRuntime, page: UiPagePlan) -> u64 {
+    let id = ui_page_scroll_id(page)
+    let i = rt_ensure_scroll(mut rt, id)
+    rt.scrolls[i].untiled = page.blocks.len() > 1u64
+    rt_set_block_height(mut rt, id, if page.hero_image_late { ui_page_hero_height(rt.platform, page) } else { 0.0 })
+    let ids = ui_page_list_ids(page)
+    if ids.len() > 0u64 {
+        if !ui_page_keeps_scroll(rt.scrolls[i].lists.view_of(), ids.view_of()) {
+            scroll_set_offset(mut rt.scrolls[i].mac_x, 0.0, false)
+            scroll_set_offset(mut rt.scrolls[i].mac_y, 0.0, false)
+            touch_scroll_set_offset_2d(mut rt.scrolls[i].ios_y, 0.0, 0.0, false)
+            rt.scrolls[i].land = 0.0
+            rt.scrolls[i].fly_until = 0.0
+            rt.scrolls[i].away = false
+            rt_forget_heights(mut rt, id, ids.view_of())
+        }
+        rt.scrolls[i].lists = move ids
+    }
+    i
+}
+
+/// Remembers what a form measured (see `UiScrollMetric.block_h`), from which the next `draw` knows which rows of a list
+/// below it are on screen.
+priv fn rt_set_block_height(mut rt: UiWindowRuntime, id: str, h: f64) {
+    let i = rt_ensure_scroll(mut rt, id)
+    rt.scrolls[i].block_h = h
+}
+
+/// Asks for one more frame when rows between `y0` and `y1` on screen were not built, because what is above them
+/// turned out higher or lower than `draw` thought. `top` is where the first section is on screen. On the Mac the missing
+/// rows of a list whose rows differ in height are drawn before the frame is shown.
+priv fn rt_settle_missing_rows(mut rt: UiWindowRuntime, col: UiCollectionPlan, places: [UiSectionPlace], top: f64, row_h: f32, y0: f64, y1: f64) {
+    if !ui_list_rows_missing(col, places, top, row_h, y0, y1) { return }
+    if rt.platform == PLATFORM_MACOS && col.varies && rt.tiles_short_runs < 6u32 { rt.tiles_short = true } else { rt.needs_settle = true }
+}
+
+priv fn rt_ensure_text_field(mut rt: UiWindowRuntime, id: str, initial: str, pane: UiEditPane = .Page) -> u64 {
+    for i in 0..rt.text_fields.len() {
+        if rt.text_fields[i].id == id { return i }
+    }
+    let idx = rt.text_fields.len()
+    rt.text_fields.push(UiNamedTextField {
+        id: id.clone(),
+        pane: pane.clone(),
+        ios_st: IOSTextFieldState.new(initial),
+        last_app_text: initial.clone(),
+        edit_rev: 0u32,
+    })
+    idx
+}
+
+/// How tall a tile is. Fewer, taller tiles cost the phone's compositor less.
+pub fn ui_tile_h(platform: u32) -> f32 {
+    if platform == PLATFORM_IOS { 512.0 } else { 256.0 }
+}
+
+/// Which rows a tiled list needs, as an offset and a height measured from its first row: all whole tiles
+/// of `tile_h` that touch the screen (`top`, `height`, in the scroll view's own coordinates), those the host
+/// draws ahead at this speed, or only the `dirty` band the host asked for.
+/// The host keeps drawing ahead until a list is slower than 15 pt/s (one tile) or 1800 pt/s (two), so ask for as many.
+pub fn ui_tile_rows_band(top: f64, height: f32, velocity: f32, dirty_y0: f32, dirty_y1: f32, rows_y: f64, tile_h: f32) -> (f64, f32) {
+    let th = tile_h.to_f64()
+    let y0 = dirty_y0.to_f64()
+    let y1 = dirty_y1.to_f64()
+    if y1 <= y0 {
+        y0 = if velocity <= -1500.0 { top - th * 2.0 } else if velocity <= -10.0 { top - th } else { top }
+        y1 = top + height.to_f64()
+        if velocity >= 1500.0 { y1 = y1 + th * 2.0 } else if velocity >= 10.0 { y1 = y1 + th }
+    }
+    let t0 = if y0 > 0.0 { ((y0 / th).to_i64()).to_f64() * th } else { 0.0 }
+    let t1 = if y1 > 0.0 { ((y1 / th).to_i64() + 1i64).to_f64() * th } else { th }
+    let off = if t0 > rows_y { t0 - rows_y } else { 0.0 }
+    let end = if t1 > rows_y { t1 - rows_y } else { 0.0 }
+    (off, if end > off { (end - off).to_f32() } else { 0.0 })
+}
+
+/// True when the tile `[tile_y0, tile_y1)` shows rows that are not among the `have` rows from `first` on.
+/// Such a tile must not count as filled, or the holes stay until something else changes.
+pub fn ui_tile_rows_missing(first: u64, have: u64, total: u64, rows_y: f64, row_h: f32, tile_y0: f64, tile_y1: f64) -> bool {
+    let rh = row_h.to_f64()
+    if total == 0u64 || rh < 1.0 || tile_y1 <= rows_y + 0.01 { return false }
+    let need0: u64 = if tile_y0 > rows_y { ((tile_y0 - rows_y + 0.01) / rh).to_u64() } else { 0u64 }
+    if need0 >= total { return false }
+    let need1: u64 = ((tile_y1 - rows_y - 0.01) / rh).to_u64() + 1u64
+    if need1 > total { need1 = total }
+    need0 < first || need1 > first + have
+}
+
+/// Whether a list shows rows between `y0` and `y1` that were not built. `top` is where its first section starts.
+priv fn ui_list_rows_missing(col: UiCollectionPlan, places: [UiSectionPlace], top: f64, row_h: f32, y0: f64, y1: f64) -> bool {
+    if y1 <= y0 { return false }
+    let i = ui_first_section_at(places, y0 - top)
+    while i < places.len() && top + places[i].header_y < y1 {
+        if ui_section_rows_missing(col.sections[i], places[i], top, row_h, y0, y1) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// The content generation to file a tile under. A tile that lacks rows gets another one, so the host asks for it again.
+priv fn rt_tile_gen(mut rt: UiWindowRuntime, col: UiCollectionPlan, places: [UiSectionPlace], top: f64, row_h: f32, tile_y0: f64, tile_y1: f64, cgen: u64) -> u64 {
+    if rt.tiles_short_runs >= 6u32 || !ui_list_rows_missing(col, places, top, row_h, tile_y0, tile_y1) { return cgen }
+    rt.tiles_short = true
+    cgen ^ 1u64
+}
+
+/// Call after a render. True when a list moved while the frame was made (a restored position, a list that
+/// got shorter, a turned phone), so its tiles lack rows: fetch the scroll positions again and draw once more
+/// before the frame is shown. It gives up after some tries in a row, so a list can never keep the app awake.
+pub fn ui_tiles_are_short(mut rt: UiWindowRuntime) -> bool {
+    rt.tiles_short_runs = if rt.tiles_short { rt.tiles_short_runs + 1u32 } else { 0u32 }
+    rt.tiles_short
+}
+
+priv fn is_uikit_platform(platform: u32) -> bool {
+    platform == PLATFORM_IOS || platform == PLATFORM_IPADOS
+}
+
+/// Where every list stands and which of its rows this frame needs.
+pub fn rt_build_scroll_metrics(rt: UiWindowRuntime, win_handle: u64, win_h: f32) -> Vec<UiScrollMetric> needs { BkHost } {
+    let tiled = host_tiled_scroll_is_enabled()
+    let out: Vec<UiScrollMetric> = Vec.with_capacity(rt.scrolls.len())
+    for i in 0..rt.scrolls.len() {
+        let sid = fnv1a_u32(rt.scrolls[i].id)
+        let oy: [f64; 1] = [0.0]
+        let ty: [f64; 1] = [0.0]
+        let vy: [f32; 1] = [0.0]
+        // Look on the surface the list lives on: no surface is bound yet, and the window's own has no such list.
+        let poll = if win_handle != 0u64 { BkHost.native_scroll_peek(win_handle, rt.scrolls[i].surface_id, sid, mut oy, mut ty, mut vy) } else { 0u32 }
+        if poll == 0u32 {
+            if rt.platform == PLATFORM_MACOS {
+                oy[0] = rt.scrolls[i].mac_y.offset_f64
+                ty[0] = oy[0]
+            } else {
+                oy[0] = rt.scrolls[i].ios_y.offset_y_f64
+                ty[0] = oy[0] - rt.scrolls[i].ios_y.content_inset_top.to_f64()
+            }
+        }
+        // Always honor live window height growth immediately on resize frames (never clip to stale pre-resize viewport!)
+        let base_vh: f32 = if win_h > rt.scrolls[i].last_viewport_h { win_h } else { rt.scrolls[i].last_viewport_h }
+        let use_dirty_band = rt.tile_dirty_sid == sid && rt.tile_dirty_y1 > rt.tile_dirty_y0
+            && (win_h <= rt.scrolls[i].last_viewport_h + 1.0)
+        let req_off: f64 = oy[0]
+        let req_vh: f32 = base_vh
+        let spare: f32 = 0.0
+        // UIKit lists extend under the bars above them.
+        let spare_top: f32 = if is_uikit_platform(rt.platform) { (oy[0] - ty[0]).to_f32() + 35.0 + rt.scrolls[i].measured_row_h } else { 0.0 }
+        if tiled && !rt.scrolls[i].untiled {
+            let d0 = if use_dirty_band { rt.tile_dirty_y0 } else { 0.0 }
+            let d1 = if use_dirty_band { rt.tile_dirty_y1 } else { 0.0 }
+            let band = ui_tile_rows_band(ty[0], base_vh, vy[0], d0, d1, rt.scrolls[i].rows_y, ui_tile_h(rt.platform))
+            req_off = band.0
+            req_vh = band.1
+            spare = rt.scrolls[i].measured_row_h
+            spare_top = spare
+        }
+        out.push(UiScrollMetric {
+            id: rt.scrolls[i].id.clone(),
+            offset_y: req_off,
+            viewport_w: rt.scrolls[i].last_viewport_w,
+            viewport_h: req_vh,
+            measured_row_h: rt.scrolls[i].measured_row_h,
+            overscan_top: spare_top,
+            overscan_bottom: spare,
+            block_h: rt.scrolls[i].block_h,
+            needs_row: rt.scrolls[i].needs_row,
+            lists: rt.scrolls[i].lists.clone(),
+            varied: Vec.new(),
+            away: rt_away_lists(rt, i, oy[0], poll),
+            header_hs: rt.scrolls[i].header_hs.clone(),
+            footer_hs: rt.scrolls[i].footer_hs.clone(),
+        })
+    }
+    rt_add_row_metrics(rt, mut out, tiled)
+    out
+}
+
+/// A closed window reads no more answers.
+pub fn rt_abandon_net(mut rt: UiWindowRuntime) needs { BkHost } {
+    for i in 0..rt.pending_net.len() { net_abandon(rt.pending_net[i].req_id) }
+    rt.pending_net = Vec.new()
+    ui_clock_drop(mut rt.clock)
+}
+
+priv fn rt_alloc_req_id(mut rt: UiWindowRuntime) -> u32 {
+    let id = rt.next_req_id
+    rt.next_req_id = rt.next_req_id + 1u32
+    id
+}
+
+priv fn rt_alloc_undo_id<Msg>(mut rt: UiWindowRuntime, q: UiMsgQueue<Msg>) -> u32 {
+    // IDs are fresh until the first wrap. After that even a discarded action
+    // may still own its ID while its callback waits in the event ring.
+    if q.undos.len() >= 0xFFFFFFFFu64 { return 0u32 }
+    loop {
+        let id = rt.next_undo_id
+        let wrapped = rt.undo_ids_wrapped
+        if id == 0xFFFFFFFFu32 {
+            rt.next_undo_id = 1u32
+            rt.undo_ids_wrapped = true
+        } else {
+            rt.next_undo_id = id + 1u32
+        }
+        if !wrapped || ui_undo_index(q, id) is .None { return id }
+    }
+}

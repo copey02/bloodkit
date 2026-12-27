@@ -1,0 +1,112 @@
+namespace bloodkit
+
+// Pump the main run loop through another window, leaving the clock's ticks queued.
+priv fn pump_repeat_timer(mut other: Window) needs { BkHost } {
+    let until = host_time_seconds() + 0.090
+    while host_time_seconds() < until {
+        let _ = window_poll(mut other, 10u32)
+    }
+}
+
+priv fn assert_stale_ticks_ignored(mut win: Window, timers: UiAppTimers<str>, old_id: u32) needs { BkHost } {
+    let events = window_poll(mut win, 0u32)
+    let saw_old = false
+    for ev in events.view_of() {
+        if ev.kind == EV_REPEAT_TICK && ev.a == old_id { saw_old = true }
+    }
+    assert(saw_old)
+    let q = UiMsgQueue.new<str>()
+    timers.take_ticks(events.view_of(), mut q)
+    assert(q.ready.len() == 0u64)
+}
+
+priv fn check_repeat_replacement(same_window: bool) needs { BkHost } {
+    let a = window_create(WindowConfig.headless("A", 320.0, 200.0))
+    let b = window_create(WindowConfig.headless("B", 320.0, 200.0))
+    let timers = UiAppTimers.new<str>()
+    timers.start("clock", 16u32, "old", a.handle)
+    let old_id = timers.list[0].timer_id
+    pump_repeat_timer(mut b)
+    timers.start("clock", 60000u32, "new", if same_window { a.handle } else { b.handle })
+    assert_stale_ticks_ignored(mut a, timers, old_id)
+    // A fresh ID alone would hide an old native timer left running.
+    pump_repeat_timer(mut b)
+    for ev in window_poll(mut a, 0u32) {
+        assert(ev.kind != EV_REPEAT_TICK)
+    }
+    timers.stop("clock")
+    window_destroy(b)
+    window_destroy(a)
+}
+
+test "replacing a repeating timer in another window ignores ticks queued in the first" {
+    provide { BkHost } { check_repeat_replacement(false) }
+}
+
+test "replacing a repeating timer in the same window ignores ticks queued before replacement" {
+    provide { BkHost } { check_repeat_replacement(true) }
+}
+
+priv fn assert_new_tick(mut win: Window, timers: UiAppTimers<str>) needs { BkHost } {
+    let q = UiMsgQueue.new<str>()
+    let until = host_time_seconds() + 1.0
+    while q.ready.len() == 0u64 && host_time_seconds() < until {
+        timers.take_ticks(window_poll(mut win, 10u32).view_of(), mut q)
+    }
+    assert(q.ready.len() > 0u64 && q.ready[0] == "new")
+}
+
+test "a fast replacement starts ticking with its new message" {
+    provide { BkHost } {
+        let a = window_create(WindowConfig.headless("A", 320.0, 200.0))
+        let timers = UiAppTimers.new<str>()
+        timers.start("clock", 60000u32, "old", a.handle)
+        timers.start("clock", 16u32, "new", a.handle)
+        assert_new_tick(mut a, timers)
+        timers.stop("clock")
+        window_destroy(a)
+    }
+}
+
+test "repeating timer IDs skip zero, pictures, live timers and the timer being replaced on wrap" {
+    provide { BkHost } {
+        let a = window_create(WindowConfig.headless("A", 320.0, 200.0))
+        let timers = UiAppTimers.new<str>()
+        timers.next_id = 0u32
+        timers.start("first", 60000u32, "first", a.handle)
+        assert(timers.list[0].timer_id == 1u32)
+        timers.next_id = UI_TIMER_PICTURES - 1u32
+        timers.start("before", 60000u32, "before", a.handle)
+        timers.start("after", 60000u32, "after", a.handle)
+        assert(timers.list[1].timer_id == UI_TIMER_PICTURES - 1u32)
+        assert(timers.list[2].timer_id == UI_TIMER_PICTURES + 1u32)
+        timers.next_id = 0xFFFFFFFFu32
+        timers.start("last", 60000u32, "last", a.handle)
+        assert(timers.list[3].timer_id == 0xFFFFFFFFu32)
+        timers.start("clock", 60000u32, "old", a.handle)
+        assert(timers.list[4].timer_id == 2u32)
+        timers.next_id = 2u32
+        timers.start("clock", 60000u32, "new", a.handle)
+        assert(timers.list.len() == 5u64 && timers.list[4].timer_id == 3u32)
+        window_destroy(a)
+    }
+}
+
+test "a repeating timer follows its new home and ignores ticks queued before stop" {
+    provide { BkHost } {
+        let a = window_create(WindowConfig.headless("A", 320.0, 200.0))
+        let b = window_create(WindowConfig.headless("B", 320.0, 200.0))
+        let timers = UiAppTimers.new<str>()
+        timers.start("clock", 16u32, "new", a.handle)
+        let id = timers.list[0].timer_id
+        window_destroy(a)
+        timers.move_home(a.handle, b.handle)
+        assert_new_tick(mut b, timers)
+        let other = window_create(WindowConfig.headless("Other", 320.0, 200.0))
+        pump_repeat_timer(mut other)
+        timers.stop("clock")
+        assert_stale_ticks_ignored(mut b, timers, id)
+        window_destroy(other)
+        window_destroy(b)
+    }
+}

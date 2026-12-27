@@ -1,0 +1,653 @@
+/// Rows of a form whose text has no room on one line.
+namespace bloodkit
+
+priv const FORM_LONG: str = "Shared with the whole finance team and everyone in the Berlin office"
+priv const FORM_VALUE: str = "Tuesday afternoon in the small meeting room on the second floor"
+
+@derive(Copy)
+priv struct FormTextBox { x0: f32, y0: f32, x1: f32, y1: f32, glyphs: u64 }
+
+/// Where the first `most` glyphs of one color are, in points.
+priv fn form_text_box(ctx: RenderContext, col: Color, most: u64) -> FormTextBox {
+    let b = FormTextBox { x0: 9999.0, y0: 9999.0, x1: -9999.0, y1: -9999.0, glyphs: 0u64 }
+    for g in ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+        if b.glyphs == most || (g.color.x - col.r).abs() + (g.color.y - col.g).abs() + (g.color.z - col.b).abs() + (g.color.w - col.a).abs() > 0.01 { continue }
+        b.x0 = fmin_f32(b.x0, g.rect.x * 0.5)
+        b.y0 = fmin_f32(b.y0, g.rect.y * 0.5)
+        b.x1 = fmax_f32(b.x1, (g.rect.x + g.rect.z) * 0.5)
+        b.y1 = fmax_f32(b.y1, (g.rect.y + g.rect.w) * 0.5)
+        b.glyphs = b.glyphs + 1u64
+    }
+    b
+}
+
+/// Draws a form of one row, 874 points high.
+priv fn form_draw(mut host: IOSHostState, platform: u32, kind: u32, label: str, value: str, w: f32) needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    inp.platform = platform
+    let app = App.new<TestDeclMsg>(move inp)
+    let on = true
+    let n = 3.0f64
+    let v = 0.5f32
+    let when = 0.0f64
+    let col = Color.black(1.0)
+    app.page("p", "") { p => p.form { f => f.section("") { s =>
+        if kind == UI_CTRL_VALUE { s.value(label, value) }
+        if kind == UI_CTRL_LINK { s.link_row("c", label, value, "", .Saved) }
+        if kind == UI_CTRL_PHOTO { s.photo_row("c", label, "", "", .Saved) }
+        if kind == UI_CTRL_LOADING { s.loading(label) }
+        if kind == UI_CTRL_BUTTON { s.button("c", label, .Saved) }
+        if kind == UI_CTRL_SWITCH { s.switch("c", label, mut on) }
+        if kind == UI_CTRL_DATE { s.date_picker("c", label, mut when) }
+        if kind == UI_CTRL_COLOR { s.color_picker("c", label, mut col) }
+        if kind == UI_CTRL_STEPPER { s.stepper("c", label, mut n, 0.0, 9.0, 1.0) }
+        if kind == UI_CTRL_SLIDER { s.slider("c", label, mut v, 0.0, 1.0) }
+    } } }
+    let page = app.plan.destinations[0].root_page.clone()
+    let rt = UiWindowRuntime.new("Form", "dev.bloodkit.test.form")
+    rt.platform = platform
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, 874.0, 2.0, true, 0.0, host.win.prefs)
+    if platform == PLATFORM_IOS { let _ = ui_ios_draw_page_surface(mut rt, mut host, page, false) }
+    else { let _ = ui_mac_draw_page(mut rt, mut host.ctx, host.win.handle, Rect.new(0.0, 0.0, w, 874.0), page, false, false, 0.0) }
+}
+
+priv fn form_letters(text: str) -> u64 {
+    let n = 0u64
+    for i in 0..text.len() { if text.byte(i) != 32u8 && text.byte(i) != 10u8 && text.byte(i) != 13u8 { n = n + 1u64 } }
+    n
+}
+
+/// Height of a one-row form's card, from the largest rectangle that is as wide as the card.
+priv fn form_card_h(ctx: RenderContext, card_w: f32) -> f32 {
+    let h = 0.0f32
+    for r in ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+        if (r.rect.z * 0.5 - card_w).abs() < 1.5 && r.rect.w * 0.5 < 800.0 { h = fmax_f32(h, r.rect.w * 0.5) }
+    }
+    h
+}
+
+@tag("metal")
+test "form long text: an iPhone's label wraps beside its control at the default text size and below" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        let letters = form_letters(FORM_LONG)
+        let bad = 0u64
+        // Kind, and what its control takes at the end of the row
+        for (kind, side) in [(UI_CTRL_PHOTO, 48.0f32), (UI_CTRL_SWITCH, IOS_SWITCH_W), (UI_CTRL_COLOR, 28.0f32), (UI_CTRL_DATE, 140.0f32), (UI_CTRL_STEPPER, 104.0f32), (UI_CTRL_SLIDER, 120.0f32), (UI_CTRL_LINK, 22.7f32), (UI_CTRL_LOADING, 0.0f32), (UI_CTRL_BUTTON, 0.0f32)] {
+            for w in [320.0f32, 375.0, 402.0, 440.0] { for scale in [0.82f32, 1.0] {
+                host.ctx.dynamic_type_override = scale
+                form_draw(mut host, PLATFORM_IOS, kind, FORM_LONG, "", w)
+                let col = if kind == UI_CTRL_LOADING { host.ctx.palette.text_secondary } else if kind == UI_CTRL_BUTTON { host.ctx.palette.accent } else { host.ctx.palette.text_primary }
+                let t = form_text_box(host.ctx, col, letters)
+                let end = w - ios_card_x(ios_surface_layout(host.ctx, host)) - 20.0 - side
+                // Nor under the control, wherever it is
+                for r in host.ctx.hit_regions.view_of() {
+                    if r.id.starts_with("c") && r.rect.x > t.x0 { end = fmin_f32(end, r.rect.x) }
+                }
+                if t.x1 > end || t.y1 - t.y0 < 25.0 || t.glyphs != letters {
+                    std.sys.Stdio.eprintln("kind ${kind} in ${w} at ${scale}: ${t.x0}, ${t.y0} to ${t.x1}, ${t.y1}, may go to ${end}, ${t.glyphs} of ${letters} glyphs")
+                    bad = bad + 1u64
+                }
+            } }
+        }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: an iPhone's long value goes below its label, whole" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        let bad = 0u64
+        for kind in [UI_CTRL_VALUE, UI_CTRL_LINK] { for w in [320.0f32, 402.0] {
+            for (label, value) in [("Meeting", FORM_VALUE), (FORM_LONG, "Yes"), (FORM_LONG, FORM_VALUE), ("Meeting", "Tuesday\nat noon")] {
+                form_draw(mut host, PLATFORM_IOS, kind, label, value, w)
+                let a = form_text_box(host.ctx, host.ctx.palette.text_primary, 999u64)
+                let b = form_text_box(host.ctx, host.ctx.palette.text_secondary, form_letters(value))
+                let end = w - ios_card_x(ios_surface_layout(host.ctx, host)) - 20.0
+                if a.glyphs != form_letters(label) || b.glyphs != form_letters(value) || b.y0 < a.y1 - 1.0 || (b.x0 - a.x0).abs() > 3.0 || a.x1 > end || b.x1 > end {
+                    std.sys.Stdio.eprintln("kind ${kind} in ${w}, ${label}: ${a.glyphs} glyphs to ${a.x1}, ${a.y1}; ${value}: ${b.glyphs} from ${b.x0}, ${b.y0} to ${b.x1}, may go to ${end}")
+                    bad = bad + 1u64
+                }
+            }
+        } }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: an iPhone's picker goes below a label it doesn't fit beside" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Picker", 402.0, 874.0))
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 402.0, 874.0, 2.0, true, 0.0, win.prefs)
+        ctx.is_ios_platform = true
+        // SwiftUI's rows in a card of 370 pt, to the point: the label and choice, lines of the label (0: beside it) and height
+        for (label, value, lines, h) in [("Repeat", "Weekly", 0u32, 52.0f32), (FORM_LONG, "Weekly", 2u32, 110.7f32), (FORM_LONG, "On the first day", 2u32, 110.7f32), ("Shared with the finance team", "On the first day", 1u32, 89.0f32)] {
+            let c = ui_ctrl_base(UI_CTRL_PICKER, "c", label)
+            c.options.push(value.clone())
+            let got = ui_ios_ctrl_height(mut ctx, c, 370.0, false)
+            assert((got - h).abs() <= 1.0)
+            let first = ctx.native_controls_pending.len()
+            let glyphs = ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].len()
+            let sel = 0i64
+            let _ = ios_picker_row(mut ctx, 16.0, 100.0, 370.0, got, "c${first}", label, c.options, mut sel, false)
+            let b = ctx.native_controls_pending[first]
+            assert((b.flags & NCTL_FIT_LEADING != 0u32) == (lines > 0u32))
+            let bottom = 0.0f32
+            for i in glyphs..ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].len() {
+                let g = ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()][i].rect
+                assert((g.x + g.z) * 0.5 <= 366.5)
+                bottom = fmax_f32(bottom, (g.y + g.w) * 0.5)
+            }
+            if lines > 0u32 { assert(b.rect.x == 48.0 && b.rect.y >= bottom - 2.0) } else { assert(b.rect.x + b.rect.w == 366.0) }
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "form long text: an iPhone's picker without a label has room for every line of its choice" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Choice", 402.0, 874.0))
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 402.0, 874.0, 2.0, true, 0.0, win.prefs)
+        ctx.is_ios_platform = true
+        for dt in [1.0f32, 1.2f32, 1.4f32, 2.0f32] {
+            ctx.dynamic_type_scale = dt
+            let value = "On"
+            for _ in 0..40 {
+                value = "${value} ab"
+                let c = ui_ctrl_base(UI_CTRL_PICKER, "c", "")
+                c.options.push(value.clone())
+                let got = ui_ios_ctrl_height(mut ctx, c, 370.0, false)
+                let first = ctx.native_controls_pending.len()
+                let sel = 0i64
+                let _ = ios_picker_row(mut ctx, 16.0, 100.0, 370.0, got, "c${first}", "", c.options, mut sel, false)
+                // The button's text has 16 pt less for the chevron
+                let lines = ctx_wrap_lines(mut ctx, value, ctx.native_controls_pending[first].rect.w - 16.0, 17.0 * dt, 400u32, false)
+                assert((got - fmax_f32(lines.to_f32() * ios_body_line_height(dt) + 30.0, 52.0)).abs() <= 2.0)
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "form long text: an iPhone's rows that fit keep their one line and height" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        for (kind, h) in [(UI_CTRL_TEXT, 52.0f32), (UI_CTRL_VALUE, 52.0f32), (UI_CTRL_LINK, 52.0f32), (UI_CTRL_SWITCH, 52.0f32), (UI_CTRL_BUTTON, 52.0f32), (UI_CTRL_LOADING, 52.0f32), (UI_CTRL_COLOR, 0.0f32), (UI_CTRL_DATE, 0.0f32), (UI_CTRL_SLIDER, 0.0f32)] {
+            let c = ui_ctrl_base(kind, "c", "Meeting")
+            if kind == UI_CTRL_VALUE || kind == UI_CTRL_LINK { c.text = "Tuesday" }
+            if kind == UI_CTRL_TEXT { c.text = "Meeting" }
+            let fit = ui_ios_row_fit(mut host.ctx, c, 370.0, false)
+            assert(fit.lines == 0u64 && fit.below == 0.0)
+            assert(fit.h == ui_ios_one_line_h(kind, ios_body_line_height(1.0)))
+            if h > 0.0 { assert(fit.h == h) }
+        }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: a Mac's photo, spinner and button labels stay in their row" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        host.platform = PLATFORM_MACOS
+        let bad = 0u64
+        for w in [240.0f32, 300.0, 420.0] {
+            let end = w - 20.0 - 10.0
+            for (kind, side) in [(UI_CTRL_PHOTO, 48.0f32), (UI_CTRL_LOADING, 0.0f32)] {
+                form_draw(mut host, PLATFORM_MACOS, kind, FORM_LONG, "", w)
+                let t = form_text_box(host.ctx, if kind == UI_CTRL_PHOTO { host.ctx.palette.text_primary } else { host.ctx.palette.text_secondary }, 999u64)
+                let card = form_card_h(host.ctx, w - 40.0)
+                if t.glyphs != form_letters(FORM_LONG) || t.x1 > end - side || t.y1 - t.y0 > card - 12.0 {
+                    std.sys.Stdio.eprintln("kind ${kind} in ${w}: ${t.glyphs} glyphs, ${t.y0} to ${t.x1}, ${t.y1}, may go to ${end - side}, card ${card}")
+                    bad = bad + 1u64
+                }
+            }
+            form_draw(mut host, PLATFORM_MACOS, UI_CTRL_BUTTON, FORM_LONG, "", w)
+            for r in host.ctx.hit_regions.view_of() {
+                if r.id == "c" && r.rect.x + r.rect.w > end + 0.01 { std.sys.Stdio.eprintln("button in ${w} goes to ${r.rect.x + r.rect.w}"); bad = bad + 1u64 }
+            }
+            for g in host.ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+                if (g.rect.x + g.rect.z) * 0.5 > end { std.sys.Stdio.eprintln("button's text in ${w} goes to ${(g.rect.x + g.rect.z) * 0.5}"); bad = bad + 1u64 }
+            }
+        }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: an iPhone's value with or without a label is whole at every length" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        let bad = 0u64
+        for kind in [UI_CTRL_VALUE, UI_CTRL_LINK] { for scale in [0.8235294f32, 1.0] { for label in ["", "Due"] {
+            host.ctx.dynamic_type_override = scale
+            for n in 1u64..=FORM_VALUE.len() {
+                let value = text_slice(FORM_VALUE, 0u64, n)
+                form_draw(mut host, PLATFORM_IOS, kind, label, value, 402.0)
+                let end = 402.0 - ios_card_x(ios_surface_layout(host.ctx, host)) - (if kind == UI_CTRL_LINK { UI_IOS_LINK_TRAIL } else { 20.0 })
+                let a = form_text_box(host.ctx, host.ctx.palette.text_primary, 999u64)
+                let b = form_text_box(host.ctx, host.ctx.palette.text_secondary, form_letters(value))
+                // Beside the label or below it, never over it, and no ellipsis: that has three glyphs more or letters less
+                let clear = label.len() == 0u64 || b.x0 >= a.x1 + 8.0 || b.y0 >= a.y1 - 1.0
+                if a.glyphs != form_letters(label) || b.glyphs != form_letters(value) || !clear || b.x1 > end + 1.5 {
+                    std.sys.Stdio.eprintln("kind ${kind} at ${scale}, ${label}: ${value}: ${b.glyphs} glyphs from ${b.x0}, ${b.y0} to ${b.x1}, ${b.y1}, may go to ${end}")
+                    bad = bad + 1u64
+                }
+            }
+        } } }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: a line break in an iPhone's label leaves a short value beside it" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        for scale in [0.8235294f32, 1.0, 1.1176471] {
+            host.ctx.dynamic_type_override = scale
+            for kind in [UI_CTRL_VALUE, UI_CTRL_LINK] {
+                form_draw(mut host, PLATFORM_IOS, kind, "Owner\nName", "9:41", 402.0)
+                let a = form_text_box(host.ctx, host.ctx.palette.text_primary, 999u64)
+                let b = form_text_box(host.ctx, host.ctx.palette.text_secondary, 4u64)
+                assert(a.glyphs == 9u64 && b.glyphs == 4u64 && a.y1 - a.y0 > 25.0)
+                assert(b.x0 > a.x1 && b.y0 > a.y0 && b.y1 < a.y1)
+            }
+        }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: an iPhone's date stays in its row and clear of its label in a card of any width" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        for scale in [0.8235294f32, 0.9411765, 1.0] { for kind in [UI_CTRL_DATE, UI_CTRL_TIME] { for label in ["Due", FORM_LONG] {
+            host.ctx.dynamic_type_override = scale
+            form_draw(mut host, PLATFORM_IOS, UI_CTRL_DATE, label, "", 402.0)
+            let lh = ios_body_line_height(scale)
+            for w in [200.0f32, 240.0, 247.0, 249.0, 288.0, 343.0, 370.0] {
+                let fit = ui_ios_row_fit(mut host.ctx, ui_ctrl_base(kind, "c", label), w, false)
+                let one = ctx_measure_text(mut host.ctx, label, 17.0 * scale, 400u32, false).w
+                if fit.below > 0.0 {
+                    // 34 pt high as beside the label, with the row's 15 pt under it
+                    assert(fit.below >= 15.0 + fit.lines.to_f32() * lh && fit.h >= fit.below + 34.0 + 15.0)
+                } else {
+                    assert(fit.h >= fit.lines.to_f32() * lh + 30.0 && fit.h >= 34.0 + 15.0)
+                    assert((if fit.lines == 0u64 { one } else { fit.label_w }) <= w - 40.0 - 140.0 - 8.0)
+                }
+            }
+        } } }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: a Mac's photo row grows from four lines on, with picture and text in its middle" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        host.platform = PLATFORM_MACOS
+        let seen = 0u64
+        let word = "Wide"
+        for n in 1u64..=6u64 {
+            let label = ""
+            for i in 0..n { label = if i == 0u64 { word.clone() } else { "${label}\n${word}" } }
+            // Line breaks are not what is tested: a label too wide for its row is
+            label = "${label} ${FORM_LONG}"
+            form_draw(mut host, PLATFORM_MACOS, UI_CTRL_PHOTO, label, "", 300.0)
+            let c = ui_ctrl_base(UI_CTRL_PHOTO, "c", label)
+            let lines = ctx_wrap_lines(mut host.ctx, label, ui_mac_label_w(mut host.ctx, c, 260.0), 13.0, 400u32, false)
+            let t = form_text_box(host.ctx, host.ctx.palette.text_primary, 999u64)
+            let card = form_card_h(host.ctx, 260.0)
+            let want = fmax_f32(68.0, lines.to_f32() * 16.0 + 20.0)
+            let row = Rect.zero()
+            for r in host.ctx.hit_regions.view_of() { if r.id == "c" { row = r.rect } }
+            assert((card - want).abs() < 0.6 && (row.h - want).abs() < 0.6)
+            assert(t.y0 >= row.y + 9.0 && t.y1 <= row.y + row.h - 7.0)
+            assert(((t.y0 + t.y1) * 0.5 - (row.y + row.h * 0.5)).abs() < 3.0)
+            for r in host.ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+                if (r.rect.z * 0.5 - 48.0).abs() < 0.1 && (r.rect.w * 0.5 - 48.0).abs() < 0.1 {
+                    assert((r.rect.y * 0.5 + 24.0 - (row.y + row.h * 0.5)).abs() < 0.6)
+                    assert(t.x1 <= r.rect.x * 0.5)
+                    seen = seen + 1u64
+                }
+            }
+        }
+        assert(seen == 6u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: a Mac's drawn button is cut only where its label doesn't fit" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Buttons", 440.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        for style in [ButtonStyleKind.Bordered, ButtonStyleKind.Destructive, ButtonStyleKind.Glass] { for symbol in ["", "trash"] {
+            for label in ["OK", "Delete Bean", FORM_LONG] {
+                let most = 0u64
+                // From as wide as it wants to be, over just wide enough, to too narrow
+                for spare in [26.0f32, 1.0, -1.0, -40.0] {
+                    ctx_begin_frame(mut ctx, win.handle, 440.0, 200.0, 2.0, true, 0.0, win.prefs)
+                    let weight: u32 = if style is .Glass { 600u32 } else if style is .Destructive { 500u32 } else { 400u32 }
+                    let w = ctx_measure_text(mut ctx, label, 13.0, weight, false).w + spare + (if symbol.len() > 0u64 { 19.0 } else { 0.0 })
+                    if w < 20.0 || w > 600.0 { continue }
+                    mac_push_button_on_layer(mut ctx, LAYER_BASE_CHROME, "b", Rect.new(0.0, 0.0, w, 24.0), label, symbol, style, false)
+                    let n = ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].len()
+                    if spare == 26.0 { most = n }
+                    assert(if spare > 0.0 { n == form_letters(label) + (if symbol.len() > 0u64 { 1u64 } else { 0u64 }) && n == most } else { true })
+                    for g in ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() { assert(g.rect.x * 0.5 >= -1.0 && (g.rect.x + g.rect.z) * 0.5 <= w + 1.0) }
+                }
+            }
+        } }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "form long text: a Mac's value is whole, ends at the right edge, and goes below its label where SwiftUI's does" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        let bad = 0u64
+        for kind in [UI_CTRL_VALUE, UI_CTRL_LINK] { for w in [240.0f32, 260.0, 284.0, 300.0, 330.0, 360.0, 402.0] {
+            let end = w - 30.0 - (if kind == UI_CTRL_LINK { 16.0 } else { 0.0 })
+            // Label, value, whether the value is below, and its lines at least
+            for (label, value, below, lines) in [("Meeting", "9:41", false, 1u64), ("Meeting", FORM_VALUE, true, 2u64), (FORM_LONG, "9:41", false, 1u64), (FORM_LONG, FORM_VALUE, true, 2u64), ("Meeting", "Tuesday\nat noon", false, 2u64), ("Meeting", "Tuesday\r\nat noon", false, 2u64), ("Meeting", "Tuesday\rat\rnoon", false, 3u64), ("Meeting", "At  \nnoon", false, 2u64), ("Meeting\nroom", "9:41", false, 1u64), ("Meeting\rroom", "9:41", false, 1u64), ("", "9:41", false, 1u64), ("", FORM_VALUE, false, 2u64)] {
+                form_draw(mut host, PLATFORM_MACOS, kind, label, value, w)
+                let a = form_text_box(host.ctx, host.ctx.palette.text_primary, 999u64)
+                let b = form_text_box(host.ctx, host.ctx.palette.text_secondary, 999u64)
+                // Every line ends at the right edge: as many glyphs do as there are lines. A glyph's picture is a point wider than it
+                let ends = 0u64
+                for g in host.ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+                    let x = (g.rect.x + g.rect.z) * 0.5
+                    if (g.color.w - host.ctx.palette.text_secondary.a).abs() < 0.01 && x > end - 2.0 && x < end + 1.5 { ends = ends + 1u64 }
+                }
+                let card = form_card_h(host.ctx, w - 40.0)
+                let bottom = fmax_f32(a.y1, b.y1)
+                let top = fmin_f32(a.y0, b.y0)
+                let placed = if below { b.y0 > a.y1 } else { label.len() == 0u64 || (b.y0 - a.y0).abs() < 4.0 && b.x0 > a.x1 }
+                let high = ((b.y1 - b.y0) / 16.0).round().to_u64()
+                if b.glyphs != form_letters(value) || a.glyphs != form_letters(label) || b.x1 > end + 1.5 || a.x1 > end + 1.5 || b.x0 < 28.0 || !placed || high < lines || ends != high || bottom - top > card - 14.0 || bottom - top < card - 32.0 {
+                    std.sys.Stdio.eprintln("kind ${kind} in ${w}, ${label} / ${value}: ${a.glyphs} glyphs ${a.x0}, ${a.y0} to ${a.x1}, ${a.y1}; ${b.glyphs} glyphs ${b.x0}, ${b.y0} to ${b.x1}, ${b.y1}, end ${end}, ${ends} of ${high} lines end there, card ${card}")
+                    bad = bad + 1u64
+                }
+                let said = 0u64
+                for h in host.ctx.hit_regions.view_of() { if h.label == value { said = said + 1u64 } }
+                assert(said == 1u64)
+            }
+        } }
+        // Measured in SwiftUI on macOS 27: the widest value beside a label, and the narrowest below it, by the width of the row
+        for (label, w, beside, below) in [(FORM_LONG, 200.0f32, 96.0f32, 100.0f32), (FORM_LONG, 240.0f32, 120.0f32, 124.0f32), (FORM_LONG, 342.0f32, 176.0f32, 180.0f32), (FORM_LONG, 500.0f32, 264.0f32, 268.0f32), ("Quarterly report", 342.0f32, 224.0f32, 228.0f32), ("Meeting room for everyone", 500.0f32, 316.0f32, 320.0f32)] {
+            let c = ui_ctrl_base(UI_CTRL_VALUE, "", label)
+            for i in 1u64..90u64 {
+                c.text = "${c.text}${if i % 2u64 == 0u64 { "i" } else { "l" }}"
+                let value_w = ctx_measure_text(mut host.ctx, c.text, 13.0, 400u32, false).w
+                let fit = ui_mac_row_fit(mut host.ctx, c, w + 20.0)
+                if value_w <= beside { assert(!fit.below) }
+                if value_w >= below { assert(fit.below) }
+            }
+        }
+        // Only the longest line of a value counts
+        let c = ui_ctrl_base(UI_CTRL_VALUE, "", "Meeting room for everyone")
+        c.text = "Tuesday afternoon\nWednesday afternoon"
+        assert(!ui_mac_row_fit(mut host.ctx, c, 362.0).below)
+        assert(ui_mac_row_fit(mut host.ctx, c, 260.0).below)
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: a Mac's value that went below its label stays there while the row gets narrower" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        for kind in [UI_CTRL_VALUE, UI_CTRL_LINK] { for label in ["A", "Due", "Meeting", "Meeting\nroom", FORM_LONG] { for value in ["9:41", "Tuesday afternoon", FORM_VALUE, "Tuesday\nin the small meeting room on the second floor"] {
+            let c = ui_ctrl_base(kind, "c", label)
+            c.text = value.clone()
+            let below = false
+            for i in 0u64..1000u64 {
+                let box_w = 700.0 - i.to_f32() * 0.5
+                let fit = ui_mac_row_fit(mut host.ctx, c, box_w)
+                assert(fit.below || !below)
+                below = fit.below
+                // The label, its gap and the value never take more than the row has
+                if !below { assert(fit.label_w + UI_MAC_VALUE_GAP + ui_mac_longest_line_w(mut host.ctx, value) <= fit.value_w + 0.01) }
+            }
+            if value == "9:41" { assert(!below) }
+            if value.len() > 20u64 { assert(below) }
+        } } }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: line breaks in a Mac's headings and labels start a new line" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        let ctx = host.ctx
+        let rt = UiWindowRuntime.new("Form", "dev.bloodkit.test.form")
+        let area = Rect.new(0.0, 0.0, 440.0, 874.0)
+        for in_inspector in [false, true] {
+            let heads: Vec<f32> = Vec.new()
+            for title in ["Team room", "Team\nroom", "Team\r\nroom", "Team\rroom"] {
+                let sections = [UiFormSectionPlan { title: title.clone(), footer: "", controls: Vec.new() }]
+                let size = ui_mac_form_size(mut ctx, sections, area.w, in_inspector)
+                heads.push(size.head_hs[0])
+                ctx_begin_frame(mut ctx, host.win.handle, 440.0, 874.0, 2.0, true, 0.0, host.win.prefs)
+                let _ = ui_mac_draw_form_sections(mut rt, mut ctx, host.win.handle, area, "form", sections, size, in_inspector, 0.0, .None)
+                let ys: Vec<f32> = Vec.new()
+                for g in ctx.glyph_layers[(if in_inspector { LAYER_GLASS_CHROME } else { LAYER_BASE_CHROME }).to_u64()].view_of() { ys.push(g.rect.y * 0.5) }
+                // "T" and "r", one above the other or side by side
+                assert(ys.len() == 8u64 && (ys[4] - ys[0] > 12.0) == (title != "Team room"))
+            }
+            for i in 1u64..4u64 { assert(heads[i] == heads[0] + 16.0) }
+        }
+        // Labels, beside a control too
+        for kind in [UI_CTRL_VALUE, UI_CTRL_LINK, UI_CTRL_SWITCH, UI_CTRL_STEPPER, UI_CTRL_SLIDER, UI_CTRL_TEXT_FIELD, UI_CTRL_DATE, UI_CTRL_LOADING] { for label in ["Team\nroom", "Team\r\nroom", "Team\rroom"] {
+            let c = ui_ctrl_base(kind, "c", label)
+            let one = ui_ctrl_base(kind, "c", "Team room")
+            assert(ui_mac_control_more_h(mut ctx, c, ui_mac_row_fit(mut ctx, c, 400.0), 36.0) == 16.0)
+            assert(ui_mac_control_more_h(mut ctx, one, ui_mac_row_fit(mut ctx, one, 400.0), 36.0) == 0.0)
+        } }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: a Mac's tall link is one button with its chevron in the middle, in an inspector too" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        let ctx = host.ctx
+        let rt = UiWindowRuntime.new("Form", "dev.bloodkit.test.form")
+        for (in_inspector, layer) in [(false, LAYER_BASE_CHROME), (true, LAYER_GLASS_CHROME)] { for w in [200.0f32, 220.0, 240.0, 400.0] {
+            for (label, value) in [("Room", FORM_VALUE), (FORM_LONG, ""), (FORM_LONG, "9:41"), (FORM_LONG, FORM_VALUE), ("", FORM_VALUE), ("Room", "a\n\nb"), ("Room", "Ends with a break\n")] {
+                let c = ui_ctrl_base(UI_CTRL_LINK, "link", label)
+                c.text = value.clone()
+                let next = ui_ctrl_base(UI_CTRL_LINK, "next", "Next")
+                let controls: Vec<UiControlPlan> = Vec.new()
+                controls.push(move c)
+                controls.push(move next)
+                let sections = [UiFormSectionPlan { title: "", footer: "", controls: move controls }]
+                let area = Rect.new(0.0, 0.0, w, 874.0)
+                let size = ui_mac_form_size(mut ctx, sections, w, in_inspector)
+                ctx_begin_frame(mut ctx, host.win.handle, w, 874.0, 2.0, true, 0.0, host.win.prefs)
+                let _ = ui_mac_draw_form_sections(mut rt, mut ctx, host.win.handle, area, "form", sections, size, in_inspector, 0.0, .None)
+                let row = Rect.zero()
+                let next_y = 0.0f32
+                let said = 0u64
+                let label_r = Rect.zero()
+                let value_r = Rect.zero()
+                for h in ctx.hit_regions.view_of() {
+                    if h.id == "link" { row = h.rect }
+                    if h.id == "next" { next_y = h.rect.y }
+                    if h.role != AX_ROLE_STATIC_TEXT { continue }
+                    if h.label == value { said = said + 1u64; value_r = h.rect }
+                    if h.label == label { label_r = h.rect }
+                }
+                assert(said == (if value.len() > 0u64 { 1u64 } else { 0u64 }))
+                assert(row.h == size.row_hs[0] && next_y == row.y + row.h + 1.0)
+                // Both texts are in the row, and apart
+                for t in [label_r, value_r] { if t.w > 0.0 { assert(t.x >= row.x + 9.9 && t.x + t.w <= row.x + row.w - 9.9 && t.y >= row.y + 9.9 && t.y + t.h <= row.y + row.h - 9.0) } }
+                assert(!rects_overlap_strict(label_r, value_r) || label.len() == 0u64 || value.len() == 0u64)
+                // Top and bottom of the row press the same button
+                for y in [row.y + 2.0, row.y + row.h * 0.5, row.y + row.h - 2.0] {
+                    assert(if ctx_hit_test(ctx, Point.new(row.x + row.w * 0.5, y)) is .Some(h) { h.id == "link" } else { false })
+                }
+                let chevrons = 0u64
+                for g in ctx.glyph_layers[layer.to_u64()].view_of() {
+                    if (g.color.w - ctx.palette.text_tertiary.a).abs() > 0.01 || (g.rect.y * 0.5) > row.y + row.h { continue }
+                    assert(((g.rect.y + g.rect.w * 0.5) * 0.5 - (row.y + row.h * 0.5)).abs() < 1.1)
+                    chevrons = chevrons + 1u64
+                }
+                assert(chevrons == 1u64)
+            }
+        } }
+        window_destroy(host.win)
+    }
+}
+
+/// Draws `text` in a row of its own with a link below it, and checks both rows. Returns how high the text's row is, or 0.
+priv fn form_check_text_row(mut host: IOSHostState, platform: u32, in_inspector: bool, text: str, w: f32) -> f32 needs { BkHost, std.sys.Stdio } {
+    let ios = platform == PLATFORM_IOS
+    let c = ui_ctrl_base(UI_CTRL_TEXT, "", text)
+    c.text = text.clone()
+    let controls: Vec<UiControlPlan> = Vec.new()
+    controls.push(move c)
+    controls.push(ui_ctrl_base(UI_CTRL_LINK, "next", "Next"))
+    let sections = [UiFormSectionPlan { title: "", footer: "", controls: move controls }]
+    let rt = UiWindowRuntime.new("Form", "dev.bloodkit.test.form")
+    rt.platform = platform
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, 2400.0, 2.0, true, 0.0, host.win.prefs)
+    let row_h = 0.0f32
+    let row_w = 0.0f32
+    let row_x = 0.0f32
+    let pad = if ios { 20.0f32 } else { 10.0f32 }
+    let line_h = 16.0f32
+    let size_pt = 13.0f32
+    let layer = LAYER_BASE_CHROME
+    if ios {
+        host.ctx.is_ios_platform = true
+        let dt = ios_clamped_dt_scale(host.ctx.dynamic_type_scale)
+        line_h = ios_body_line_height(dt)
+        size_pt = 17.0 * dt
+        let lay = ios_safe_layout(w, 2400.0, EdgeInsets { top: 0.0, left: 0.0, bottom: 0.0, right: 0.0 }, 0.0, PLATFORM_IOS)
+        row_w = ios_card_w(lay)
+        row_x = ios_card_x(lay)
+        row_h = ui_ios_ctrl_height(mut host.ctx, sections[0].controls[0], row_w, false)
+        let drawn_h: f64 = 0.0
+        let _ = ui_ios_draw_form(mut rt, mut host.ctx, host.win.handle, lay, 0.0, "form", sections, .None, mut drawn_h)
+    } else {
+        let size = ui_mac_form_size(mut host.ctx, sections, w, in_inspector)
+        row_w = ui_mac_form_box_w(w, in_inspector)
+        row_x = if in_inspector { 10.0 } else { 20.0 }
+        row_h = size.row_hs[0]
+        if in_inspector { layer = LAYER_GLASS_CHROME }
+        let _ = ui_mac_draw_form_sections(mut rt, mut host.ctx, host.win.handle, Rect.new(0.0, 0.0, w, 2400.0), "form", sections, size, in_inspector, 0.0, .None)
+    }
+    let next = Rect.zero()
+    let said = 0u64
+    let said_r = Rect.zero()
+    for h in host.ctx.hit_regions.view_of() {
+        if h.id == "next" { next = h.rect }
+        if h.role == AX_ROLE_STATIC_TEXT && h.label != "Next" {
+            said = said + 1u64
+            if h.label == text { said_r = h.rect }
+        }
+    }
+    let top = next.y - row_h - (if ios { 0.0 } else { 1.0 })
+    // Every letter is in the row, and no dots are
+    let letters = 0u64
+    let inside = true
+    for g in host.ctx.glyph_layers[layer.to_u64()].view_of() {
+        if g.rect.y * 0.5 >= next.y { continue }
+        letters = letters + 1u64
+        inside = inside && g.rect.x * 0.5 >= row_x + pad - 2.0 && (g.rect.x + g.rect.z) * 0.5 <= row_x + row_w - pad + 2.0
+        inside = inside && g.rect.y * 0.5 >= top + 6.0 && (g.rect.y + g.rect.w) * 0.5 <= next.y - 4.0
+    }
+    // An empty row is as high as one line, and VoiceOver has nothing to read there
+    let lines = ctx_wrap_lines(mut host.ctx, text, row_w - pad * 2.0, size_pt, 400u32, false)
+    if lines == 0u64 { lines = 1u64 }
+    let want_h = lines.to_f32() * line_h + (if ios { 30.0 } else { 20.0 })
+    let spoken = if text.len() == 0u64 { said == 0u64 } else { said == 1u64 && said_r.y >= top && said_r.y + said_r.h <= next.y && said_r.h > line_h * (lines.to_f32() - 1.0) }
+    let good = next.h > 0.0 && letters == form_letters(text) && inside && spoken && (row_h - want_h).abs() < 0.01
+    if !good {
+        let place = if ios { "iPhone" } else if in_inspector { "inspector" } else { "Mac" }
+        std.sys.Stdio.eprintln("${place} ${w} at ${host.ctx.dynamic_type_scale}, ${text}: ${letters} of ${form_letters(text)} letters, inside ${inside}, read ${said} times at ${said_r.y}, ${said_r.h} high, row ${top} to ${next.y}, ${lines} lines, want ${want_h}")
+    }
+    if good { row_h } else { 0.0 }
+}
+
+@tag("metal")
+test "form long text: a Mac's text is whole in a page and an inspector, and keeps its height on one line" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        let bad = 0u64
+        for in_inspector in [false, true] { for w in [200.0f32, 220.0, 240.0, 440.0, 900.0] {
+            // The text and how high its row is, 0 where that depends on the width
+            for (text, h) in [("Meeting", 36.0f32), ("", 36.0f32), ("Team\nroom", 52.0f32), ("Team\r\nroom", 52.0f32), ("Team\rroom", 52.0f32), ("Team\n\nroom", 68.0f32), (FORM_LONG, if w > 800.0 { 36.0f32 } else { 0.0f32 }), ("${FORM_LONG}\n${FORM_VALUE}", 0.0f32)] {
+                let got = form_check_text_row(mut host, PLATFORM_MACOS, in_inspector, text, w)
+                if got == 0.0 || (if h > 0.0 { got != h } else { got < 52.0 }) { bad = bad + 1u64 }
+            }
+        } }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "form long text: an iPhone's text is whole at every text size, and keeps its height on one line" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        let bad = 0u64
+        for scale in LOOK_SCALES { for w in [240.0f32, 320.0, 402.0, 820.0] {
+            host.ctx.dynamic_type_override = scale
+            let lh = ios_body_line_height(ios_clamped_dt_scale(scale))
+            // The text and its lines, 0 where they depend on the width
+            for (text, lines) in [("On", 1u64), ("", 1u64), ("A\nb", 2u64), ("A\r\nb", 2u64), ("A\rb", 2u64), ("A\n\nb", 3u64), (FORM_LONG, if w > 800.0 && scale < 1.5 { 1u64 } else { 0u64 }), ("${FORM_LONG}\n${FORM_VALUE}", 0u64)] {
+                let got = form_check_text_row(mut host, PLATFORM_IOS, false, text, w)
+                if scale == 1.0 && lines == 1u64 { assert(got == 52.0) }
+                if got == 0.0 || (if lines > 0u64 { got != lines.to_f32() * lh + 30.0 } else { got < lh * 2.0 + 30.0 }) { bad = bad + 1u64 }
+            }
+        } }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+test "a Mac toolbar button without a symbol shows its label, and one with a symbol only that" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Toolbar", 800.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Toolbar", "dev.bloodkit.test.toolbar")
+        let app = App.new<TestDeclMsg>(UiFrameInputs.empty())
+        app.page("p", "P") { p =>
+            p.toolbar_button("archive", "Archive", "", .Plain, .Saved)
+            p.toolbar_button("add", "Add", "plus", .Primary, .NewItem)
+            p.toolbar_menu("sort", "Sort", "") { m => m.option("Name", false, .Saved) }
+            p.toolbar_menu("show", "Show", "eye") { m => m.option("All", false, .Saved) }
+        }
+        let tb = mac_toolbar_begin(ctx, "P", "")
+        ui_mac_page_toolbar(mut rt, ctx, mut tb, app.plan.destinations[0].root_page, false, Color.clear())
+        assert(tb.fb_items.len() == 4u64)
+        for (i, title, label) in [(0u64, "Archive", "Archive"), (1u64, "", "Add"), (2u64, "Sort", "Sort"), (3u64, "", "Show")] {
+            assert(tb.fb_items[i].title == title && tb.fb_items[i].label == label)
+            assert(tb.items[i].title_len.to_u64() == title.len())
+        }
+        window_destroy(win)
+    }
+}

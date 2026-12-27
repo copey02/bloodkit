@@ -1,0 +1,363 @@
+namespace bloodkit
+
+priv fn media_bar_event(id: u32) -> Event {
+    let ev = Event.zero()
+    ev.kind = EV_HOSTED_ACCESSORY_TAP
+    ev.a = id
+    ev
+}
+
+priv fn media_bar_draw(mut seen: str, mut tab: str, mut app: App<str>) {
+    app.active_destination(mut tab)
+    app.on_media_command { _ => "remote" }
+    app.destination("songs", "Songs", "music.note") { _ => }
+    app.destination("queue", "Queue", "list.bullet") { _ => }
+    if seen == "hidden" { return }
+    if seen == "multiple" {
+        app.accessory { a => a.primary_button("heart", "Favorite", "favorite") }
+    }
+    app.accessory { a =>
+        if seen == "failed" {
+            a.primary_button("arrow.clockwise", "Retry File", "retry")
+        } else if seen == "another" {
+            a.primary_button("play.fill", "Play", "another")
+        } else {
+            a.primary_button("play.fill", "Play", "play")
+        }
+        a.secondary_button("forward.fill", "Next", "next")
+        a.on_seek { at, done => "seek" }
+        a.on_tap("body")
+    }
+}
+
+priv fn media_bar_on(mut seen: str, mut tab: str, move msg: str, mut fx: Effects<str>) {
+    seen = "${seen}/${msg}"
+}
+
+priv fn media_bar_scene() -> UiIosSceneBox<str, str, str> needs { BkHost } {
+    let bx: UiIosSceneBox<str, str, str> = UiIosSceneBox {
+        data: "", win_state: "songs",
+        host: IOSHostState.from_window(window_create(WindowConfig.headless("Bar", 402.0, 874.0))),
+        rt: UiWindowRuntime.new("Bar", "dev.bloodkit.test.accessory"),
+        q: UiMsgQueue.new<str>(), timers: UiAppTimers.new<str>(),
+    }
+    bx.rt.platform = PLATFORM_IOS
+    bx
+}
+
+test "iOS accessory presses survive the next tab and precede fresh taps without replay" {
+    provide { BkHost } {
+        let bx = media_bar_scene()
+        defer { window_destroy(bx.host.win) }
+        let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+        let tab = Event.zero()
+        tab.kind = EV_HOSTED_TAB_SELECTED
+        tab.a = 1u32
+        let batch = [media_bar_event(10u32), media_bar_event(0u32), media_bar_event(99u32), tab]
+        let next = ui_ios_frame(mut bx, batch, media_bar_draw, media_bar_on)
+        assert(bx.data == "/play" && bx.win_state == "queue")
+        assert((next & IOS_REQ_WANTS_FRAME) != 0u32)
+        let taps = [media_bar_event(11u32), media_bar_event(11u32), media_bar_event(1u32), media_bar_event(2u32)]
+        next = ui_ios_frame(mut bx, taps, media_bar_draw, media_bar_on)
+        assert(bx.data == "/play/body")
+        for _ in 0..taps.len() {
+            assert((next & IOS_REQ_WANTS_FRAME) != 0u32)
+            next = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+        }
+        assert(bx.data == "/play/body/next/next/play/next" && bx.rt.waiting_presses.len() == 0u64)
+        let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+        assert(bx.data == "/play/body/next/next/play/next")
+    }
+}
+
+test "two Retry File presses keep the displayed action even when Play takes its place" {
+    provide { BkHost } {
+        let bx = media_bar_scene()
+        defer { window_destroy(bx.host.win) }
+        // A successful Retry File replaces the first button with Play. Both taps hit Retry.
+        bx.data = "failed"
+        let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+        let retry = media_bar_event(10u32)
+        let _ = ui_ios_frame(mut bx, [retry.clone(), retry.clone()], media_bar_draw, media_bar_on)
+        assert(bx.data == "failed/retry")
+        let _ = ui_ios_frame(mut bx, [retry], media_bar_draw, media_bar_on)
+        assert(bx.data == "failed/retry/retry")
+        let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+        assert(bx.data == "failed/retry/retry/play")
+
+        let remote = Event.zero()
+        remote.kind = EV_MEDIA_COMMAND
+        remote.a = MEDIA_EV_NEXT
+        let _ = ui_ios_frame(mut bx, [remote, media_bar_event(0u32)], media_bar_draw, media_bar_on)
+        assert(bx.data == "failed/retry/retry/play/remote/body")
+    }
+}
+
+test "a background draw cannot replace a visible bar action and removing the bar cannot lose a queued tap" {
+    provide { BkHost, MediaTestHost } {
+        let bx = media_bar_scene()
+        defer { window_destroy(bx.host.win) }
+        bx.data = "failed"
+        let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+        let shown = bx.rt.present_count
+        MediaTestHost.background_tick(bx.host.win.handle, 1u32)
+        bx.data = "recovered"
+        let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+        MediaTestHost.background_tick(bx.host.win.handle, 0u32)
+        assert(bx.rt.present_count == shown)
+        let _ = ui_ios_frame(mut bx, [media_bar_event(10u32), media_bar_event(11u32)], media_bar_draw, media_bar_on)
+        assert(bx.data == "recovered/retry")
+        bx.data = "hidden"
+        let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+        assert(bx.data == "hidden/next")
+    }
+}
+
+test "shared and page-specific bars dispatch each displayed action just once" {
+    provide { BkHost } {
+        let bx = media_bar_scene()
+        defer { window_destroy(bx.host.win) }
+        for button in [10u32, 11u32] {
+            bx.data = "multiple"
+            let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+            let _ = ui_ios_frame(mut bx, [media_bar_event(button)], media_bar_draw, media_bar_on)
+            assert(bx.data == if button == 10u32 { "multiple/play" } else { "multiple/next" })
+        }
+    }
+}
+
+test "Mac accessory and menu presses share one queue and later passes do not repeat seeks" {
+    provide { BkHost } {
+        let host = AppController.create(WindowConfig.headless("Bar", 720.0, 600.0))
+        defer { window_destroy(host.win) }
+        let rt = UiWindowRuntime.new("Bar", "dev.bloodkit.test.accessory")
+        let q = UiMsgQueue.new<str>()
+        let seen = "failed"
+        let tab = "songs"
+        let initial = App.for_test<str>()
+        media_bar_draw(mut seen, mut tab, mut initial)
+        q.accessory_messages = move initial.accessory_messages
+        let menu = Event.zero()
+        menu.kind = EV_MENU_ACTION
+        menu.a = 42u32
+        let seek = media_bar_event(3u32)
+        seek.x = 0.25
+        seek.b = 1u32
+        let batch = [media_bar_event(0u32), seek, menu, media_bar_event(99u32), media_bar_event(1u32), media_bar_event(2u32), media_bar_event(2u32)]
+        let first = ui_ingest_events(mut rt, mut q, mut host, batch, false)
+        assert(first.accessory_action == 0i32 && first.menu_action_id == 0u32)
+        assert(first.accessory_seeks.len() == 1u64 && first.accessory_seeks[0].0 == 0.25 && first.accessory_seeks[0].1)
+        let app = ui_app_for_press(mut q, first)
+        media_bar_draw(mut seen, mut tab, mut app)
+        assert(app.emitted.len() == 2u64 && app.emitted[0] == "seek" && app.emitted[1] == "body")
+        seen = "recovered"
+        let history = ""
+        for action in [-1i32, 1i32, 2i32, 2i32] {
+            let .Some(p) = ui_pop_waiting_press(mut rt) else { assert(false); return }
+            let inp = ui_next_press_inputs(first, mut rt, p)
+            assert(inp.accessory_action == action && inp.accessory_seeks.len() == 0u64)
+            assert(inp.menu_action_id == if action < 0i32 { 42u32 } else { 0u32 })
+            let next = ui_app_for_press(mut q, inp)
+            media_bar_draw(mut seen, mut tab, mut next)
+            for msg in next.emitted { history = "${history}/${msg}" }
+        }
+        assert(history == "/retry/next/next")
+        assert(ui_pop_waiting_press(mut rt) is .None)
+    }
+}
+
+priv extern service MediaTestHost {
+    fn push_bar(handle: u64, kind: u32, button: u32) = "bk_test_push_bar_event"
+    fn push(handle: u64, code: u32, value: f32) = "bk_host_push_media_event"
+    fn background_tick(handle: u64, active: u32) = "bk_test_background_tick"
+}
+
+test "native taps 64 and 65 keep Retry across the poll boundary and a later Play stays Play" {
+    provide { BkHost, MediaTestHost } {
+        for padding in [62u64, 63u64] {
+            let bx = media_bar_scene()
+            defer { window_destroy(bx.host.win) }
+            bx.data = "failed"
+            let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+            let h = bx.host.win.handle
+            for _ in 0..padding { MediaTestHost.push_bar(h, EV_KEY_UP, 0u32) }
+            for _ in 0..2 { MediaTestHost.push_bar(h, EV_HOSTED_ACCESSORY_TAP, 10u32) }
+            let first = window_poll(mut bx.host.win, 0u32)
+            assert(first.len() == 64u64)
+            let again = ui_ios_frame(mut bx, first.view_of(), media_bar_draw, media_bar_on)
+            assert(bx.data == "failed/retry")
+            MediaTestHost.push_bar(h, EV_HOSTED_ACCESSORY_TAP, 10u32)
+            let second = window_poll(mut bx.host.win, 0u32)
+            assert(second.len() == if padding == 63u64 { 2u64 } else { 1u64 })
+            let _ = ui_ios_frame(mut bx, second.view_of(), media_bar_draw, media_bar_on)
+            assert(bx.data == "failed/retry/retry")
+            assert((again & IOS_REQ_WANTS_FRAME) != 0u32)
+            let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+            assert(bx.data == "failed/retry/retry/play")
+        }
+    }
+}
+
+test "only unread native taps keep earlier bar bindings even when the button looks the same" {
+    provide { BkHost, MediaTestHost } {
+        let bx = media_bar_scene()
+        defer { window_destroy(bx.host.win) }
+        let h = bx.host.win.handle
+        let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on)
+        for _ in 0..128 { MediaTestHost.push_bar(h, EV_KEY_UP, 0u32) }
+        for state in ["another", "failed"] {
+            MediaTestHost.push_bar(h, EV_HOSTED_ACCESSORY_TAP, 10u32)
+            let padding = window_poll(mut bx.host.win, 0u32)
+            assert(padding.len() == 64u64)
+            bx.data = state.clone()
+            let req = ui_ios_frame(mut bx, padding.view_of(), media_bar_draw, media_bar_on)
+            assert((req & IOS_REQ_WANTS_FRAME) != 0u32)
+        }
+        assert(bx.q.earlier_accessories is .Some(saved) && saved.len() == 2u64)
+        MediaTestHost.push_bar(h, EV_HOSTED_ACCESSORY_TAP, 10u32)
+        let taps = window_poll(mut bx.host.win, 0u32)
+        assert(taps.len() == 3u64)
+        let _ = ui_ios_frame(mut bx, taps.view_of(), media_bar_draw, media_bar_on)
+        assert(bx.q.earlier_accessories is .None)
+        for _ in 0..2 { let _ = ui_ios_frame(mut bx, [], media_bar_draw, media_bar_on) }
+        assert(bx.data == "failed/play/another/retry")
+    }
+}
+
+priv fn media_test_commands(commands: Vec<MediaCommand>) {
+    assert(commands.len() == 10u64)
+    assert(commands[0] is .Play && commands[1] is .Pause && commands[2] is .TogglePlayPause)
+    assert(commands[3] is .Next && commands[4] is .Previous)
+    assert(commands[5] is .Seek(seconds) && seconds == 123.75)
+    assert(commands[6] is .InterruptionBegan)
+    assert(commands[7] is .InterruptionEnded(resume) && resume)
+    assert(commands[8] is .InterruptionEnded(stay) && !stay)
+    assert(commands[9] is .RouteUnplugged)
+}
+
+test "media event codes preserve order and payloads independently of command masks" {
+    let inp = UiFrameInputs.empty()
+    let media = UiMediaRuntime.new()
+    let ev = Event.zero()
+    assert(!ui_ingest_media_event(mut media, mut inp.media, ev))
+    ev.kind = EV_MEDIA_COMMAND
+    for event in [
+        (MEDIA_EV_PLAY, 0.0f32), (MEDIA_EV_PAUSE, 0.0f32), (MEDIA_EV_TOGGLE_PLAY_PAUSE, 0.0f32),
+        (MEDIA_EV_NEXT, 0.0f32), (MEDIA_CMD_SEEK, 0.0f32), (MEDIA_EV_PREV, 0.0f32),
+        (MEDIA_EV_SEEK, 123.75f32), (MEDIA_EV_INTERRUPTION_BEGAN, 0.0f32),
+        (MEDIA_EV_INTERRUPTION_ENDED, 1.0f32), (MEDIA_EV_INTERRUPTION_ENDED, 0.5f32),
+        (MEDIA_EV_ROUTE_UNPLUGGED, 0.0f32), (99u32, 0.0f32),
+    ] {
+        ev.a = event.0
+        ev.x = event.1
+        assert(ui_ingest_media_event(mut media, mut inp.media, ev))
+    }
+    assert(MEDIA_CMD_TOGGLE == MEDIA_EV_NEXT && MEDIA_CMD_NEXT == MEDIA_EV_INTERRUPTION_ENDED)
+    assert(ui_frame_environment(inp).media.commands.len() == 0u64)
+    let app = App.new<MediaCommand>(move inp)
+    media_test_commands(app.media_commands())
+    app.on_media_command { cmd => cmd.clone() }
+    media_test_commands(app.emitted)
+}
+
+priv struct MediaTestData {
+    path: str
+    skips: u32
+    reads: u32
+}
+
+priv fn media_test_draw(mut data: MediaTestData, mut passes: u32, mut app: App<MediaCommand>) {
+    let commands = app.media_commands()
+    app.on_media_command { cmd => cmd.clone() }
+    if passes == 0u32 {
+        assert(commands.len() == 1u64 && commands[0] is .Next && app.emitted.len() == 1u64)
+    } else {
+        assert(app.inputs.consumed && commands.len() == 0u64 && app.emitted.len() == 0u64)
+    }
+    if app.data_read("track") is .Some(read) {
+        assert(passes == 1u32 && app.inputs.fresh_loads && read.is_ok() && read.text == "Side B")
+        data.reads = data.reads + 1u32
+    }
+    passes = passes + 1u32
+}
+
+priv fn media_test_on(mut data: MediaTestData, mut passes: u32, move msg: MediaCommand, mut fx: Effects<MediaCommand>) {
+    assert(msg is .Next && passes == 1u32)
+    data.skips = data.skips + 1u32
+    fx.load_data("track", data.path)
+}
+
+test "media Next loads a track once without replay on the fresh load pass" {
+    provide { std.sys.Host, BkHost, MediaTestHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-media")?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = MediaTestData { path: "${dir.path()}/track", skips: 0u32, reads: 0u32 }
+        assert(host_data_write_str(data.path, "Side B"))
+        let host = AppController.create(WindowConfig.headless("Media", 320.0, 200.0))
+        let rt = UiWindowRuntime.new("Media", "dev.bloodkit.media")
+        let q = UiMsgQueue.new<MediaCommand>()
+        let timers = UiAppTimers.new<MediaCommand>()
+        MediaTestHost.push(host.win.handle, MEDIA_EV_NEXT, 0.0)
+        let events = window_poll(mut host.win, 0u32)
+        let inp = ui_ingest_events(mut rt, mut q, mut host, events.view_of(), false)
+        let app = App.new<MediaCommand>(inp.clone())
+        let passes = 0u32
+        media_test_draw(mut data, mut passes, mut app)
+        for msg in move app.emitted {
+            let fx = Effects.new<MediaCommand>()
+            media_test_on(mut data, mut passes, move msg, mut fx)
+            ui_exec_effects(mut rt, mut q, mut timers, host.win, move fx)
+        }
+        for _ in 0..2 {
+            let again = App.new<MediaCommand>(ui_inputs_again(inp, mut rt))
+            media_test_draw(mut data, mut passes, mut again)
+        }
+        assert(data.skips == 1u32 && data.reads == 1u32)
+        window_destroy(host.win)
+    }
+}
+
+test "media effects enable, publish, clear and disable in order" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Media", 320.0, 200.0))
+        let rt = UiWindowRuntime.new("Media", "dev.bloodkit.media")
+        let q = UiMsgQueue.new<MediaCommand>()
+        let fx = Effects.new<MediaCommand>()
+        fx.media_commands(MEDIA_CMD_NEXT)
+        fx.now_playing("Track", "Artist", "Album", 300.25, 17.75, true)
+        fx.clear_now_playing()
+        fx.media_commands(0u32)
+        assert(fx.cmds.len() == 4u64)
+        assert(fx.cmds[0].kind == UI_FX_MEDIA_COMMANDS && fx.cmds[0].u == MEDIA_CMD_NEXT)
+        let info = fx.cmds[1].clone()
+        assert(info.kind == UI_FX_NOW_PLAYING && info.a == "Track" && info.b == "Artist" && info.c == "Album")
+        assert(info.f == 300.25 && info.elapsed_s == 17.75 && info.u == 1u32)
+        assert(fx.cmds[2].kind == UI_FX_CLEAR_NOW_PLAYING)
+        assert(fx.cmds[3].kind == UI_FX_MEDIA_COMMANDS && fx.cmds[3].u == 0u32)
+        for cmd in fx.cmds { assert(ui_exec_media_effect(mut rt, mut q, win, cmd)) }
+        window_destroy(win)
+    }
+}
+
+test "media background iOS tick runs draw, on and loads without beginning a frame" {
+    provide { std.sys.Host, BkHost, MediaTestHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-bg-media")?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = MediaTestData { path: "${dir.path()}/track", skips: 0u32, reads: 0u32 }
+        assert(host_data_write_str(data.path, "Side B"))
+        let win = window_create(WindowConfig.headless("Media", 400.0, 800.0))
+        let h = ui_ios_open<MediaTestData, u32, MediaCommand>(win.handle, "Media", "dev.bloodkit.media", move data, 0u32)
+        MediaTestHost.push(win.handle, MEDIA_EV_NEXT, 0.0)
+        assert(BkHost.window_in_background_tick(win.handle) == 0u32)
+        MediaTestHost.background_tick(win.handle, 1u32)
+        assert(BkHost.window_is_suspended(win.handle) == 0u32 && BkHost.window_in_background_tick(win.handle) == 1u32)
+        let req = ui_ios_tick<MediaTestData, u32, MediaCommand>(h, win.handle, 1.0, media_test_draw, media_test_on)
+        MediaTestHost.background_tick(win.handle, 0u32)
+        let .Some(bx) = std.hot.try_box_take<UiIosSceneBox<MediaTestData, u32, MediaCommand>>(h) else { assert(false); return }
+        assert(req == 0u32 && bx.win_state >= 2u32 && bx.data.skips == 1u32 && bx.data.reads == 1u32)
+        assert(bx.host.ctx.frame_seq == 0u64 && bx.rt.present_count == 0u64)
+        std.hot.box_put<UiIosSceneBox<MediaTestData, u32, MediaCommand>>(h, move bx)
+        assert(ui_ios_close<MediaTestData, u32, MediaCommand>(h))
+        window_destroy(win)
+    }
+}

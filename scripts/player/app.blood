@@ -1,0 +1,156 @@
+/// The app of scripts/test-player.sh: pictures in every place an app can put one. `--pics DIR` is where their files are,
+/// or will be.
+namespace player
+
+pub struct Data {
+    pub dir: str
+    pub rows: u64
+    pub said: str
+    pub draws: u64
+    /// How far the song of the bar has played, and what its line was dragged to
+    pub at: f32
+    pub seeks: str
+    /// The title says nothing, so that only the bar changes
+    pub still: bool
+}
+pub struct Win { pub tab: str, pub picked: str, sheet: bool, cover: bool, refuse: bool }
+
+pub enum Msg { Start(str, str), Command(str), Pick(str), Said(str), Tick, Seek(f32, bool), CoverGone }
+
+pub fn init_data() -> Data { Data { dir: "", rows: 12u64, said: "", draws: 0u64, at: 0.25, seeks: "", still: false } }
+pub fn init_win() -> Win { Win { tab: "list", picked: "r0", sheet: false, cover: false, refuse: false } }
+
+pub fn draw(mut d: Data, mut w: Win, mut app: bloodkit.App<Msg>) {
+    d.draws = d.draws + 1u64
+    app.title("Player")
+    let state = if d.still { "draws=0 seeks= said=" } else { "draws=${d.draws} seeks=${d.seeks} said=${d.said}" }
+    app.on_startup(.Start(app.launch_arg_value("--pics") ?? "/nowhere", app.launch_arg_value("--tab") ?? "list"))
+    if app.wake_tag(900u32) is .Some(c) { app.emit(.Command(c.1)) }
+    app.active_destination(mut w.tab)
+    let dir = d.dir
+    app.destination("list", "List", "star") { p =>
+        p.title(state)
+        p.virtual_list("rows", d.rows) { r =>
+            r.id("r${r.index}")
+            r.title("Row ${r.index}")
+            r.image("${dir}/row${r.index}.png", "music.note")
+            r.on_tap(.Pick("r${r.index}"))
+        }
+        if w.picked.len() > 0u64 {
+            p.detail("one", "One") { q =>
+                q.hero_image("${dir}/hero.png", 160.0, "photo")
+                q.form { f =>
+                    f.section("Picture") { s => s.image("pic", "${dir}/form.png", 120.0, "photo") }
+                }
+            }
+        }
+    }
+    app.destination("grid", "Grid", "square") { p =>
+        p.image("${dir}/sidebar.png")
+        p.title(state)
+        p.grid("cells", 8u64, 140.0) { g =>
+            g.id("g${g.index}")
+            g.title("Cell ${g.index}")
+            g.image("${dir}/grid${g.index}.png", "photo")
+            g.context_action("Play", "play", .Plain, .Said("tile ${g.index}"))
+        }
+    }
+    app.destination("player", "Player", "play") { p =>
+        p.title(state)
+        p.detail("two", "Two") { q => player_form(mut q, d, "i") }
+        player_form(mut p.root, d, "p")
+    }
+    app.destination("hero", "Hero", "photo") { p =>
+        p.title(state)
+        p.hero_image_fit("${dir}/art.png", 260.0, 12.0, true, "music.note", "Album art")
+        p.form { f => f.section("Below") { s => s.value("Speed", "1.5") } }
+        p.detail("three", "Three") { q =>
+            q.hero_image_fit("${dir}/art.png", 400.0, 12.0, true, "music.note", "Album art")
+            q.form { f => f.section("Below") { s => s.value("Speed", "1.5") } }
+        }
+    }
+    if w.sheet {
+        app.sheet("sheet", "Sheet") { sh =>
+            sh.cancel(.Said("gone"))
+            sh.form { f => buttons(mut f, "s") }
+        }
+    }
+    if w.cover {
+        app.cover("now") { c =>
+            c.title("Now Playing")
+            c.zoom_from_accessory(true)
+            c.on_dismiss(.CoverGone)
+            c.hero_image_fit("${dir}/art.png", 240.0, 0.0, false, "music.note", "Album art")
+            c.form { f => buttons(mut f, "c") }
+        }
+    }
+    app.accessory { a =>
+        a.title("Now")
+        a.subtitle("Playing")
+        a.artwork("${dir}/bar.png", "music.note")
+        a.progress(d.at)
+        a.on_seek { at, done => .Seek(at, done) }
+    }
+}
+
+/// What an inspector or a page of a player has: buttons side by side, and the art.
+fn player_form(mut p: bloodkit.Page<Msg>, d: Data, at: str) {
+    let dir = d.dir
+    p.form { f =>
+        buttons(mut f, at)
+        f.section("Picture") { s => s.image_fit("art", "${dir}/art.png", 200.0, 12.0, true, "music.note", "Album art") }
+    }
+}
+
+fn buttons(mut f: bloodkit.Form<Msg>, at: str) {
+    f.section("Player") { s =>
+        s.button_row { b =>
+            b.icon("${at}back", "Back 15 Seconds", "gobackward.15", .Plain, .Said("${at} back"))
+            b.button("${at}play", "Play", "play.fill", .Primary, .Said("${at} play"))
+            b.icon("${at}forward", "Forward 30 Seconds", "goforward.30", .Plain, .Said("${at} forward"))
+        }
+        s.button_row { b =>
+            b.button("${at}play2", "Play", "", .Primary, .Said("${at} play2"))
+            b.button("${at}queue", "Queue", "", .Plain, .Said("${at} queue"))
+            b.button_ex("${at}remove", "Remove", "", false, .Plain, "Not in the queue", true, .Said("${at} remove"))
+        }
+        s.button_row { b =>
+            b.button("${at}load", "Download", "arrow.down.circle", .Plain, .Said("${at} load"))
+            b.button("${at}share", "Share", "square.and.arrow.up", .Plain, .Said("${at} share"))
+        }
+        s.value("Speed", "1.5")
+    }
+}
+
+/// Goes to a destination, or shows the sheet above the one that is there.
+fn show(mut w: Win, what: str) {
+    w.sheet = what == "sheet"
+    if !w.sheet { w.tab = what.clone() }
+}
+
+pub fn on(mut d: Data, mut w: Win, move m: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match m {
+        .Start(dir, tab) => {
+            d.dir = dir
+            show(mut w, tab)
+        }
+        .Command(c) => {
+            if c == "quit" { fx.quit() } else if c == "tick" { fx.every("clock", 50u32, .Tick) } else if c == "rest" { fx.stop("clock") } else if c == "cover" { w.cover = true } else if c == "close" { w.cover = false } else if c == "refuse" { w.refuse = !w.refuse } else if c == "still" { d.still = !d.still } else { show(mut w, c) }
+        }
+        .Pick(id) => { w.picked = id }
+        .CoverGone => {
+            d.said = "${d.said}+"
+            if !w.refuse { w.cover = false }
+        }
+        .Tick => { d.at = d.at + 0.001 }
+        .Seek(at, done) => {
+            d.at = at
+            let mark = if done { "!" } else { "" }
+            d.seeks = "${d.seeks},${(at * 100.0).round().to_i32()}${mark}"
+        }
+        .Said(s) => {
+            if s == "gone" { w.sheet = false }
+            d.said = s
+        }
+    }
+}

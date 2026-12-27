@@ -1,0 +1,410 @@
+namespace bloodkit
+
+/// The picture or symbol at the start of a Mac row. Returns where the text starts.
+priv fn ui_mac_row_icon(mut ctx: RenderContext, layer: u32, r: Rect, row: UiRowPlan, pic: (u32, f32, f32), sys: SystemColors) -> f32 needs { BkHost } {
+    let x = r.x + 12.0
+    let sz: f32 = if row.image_size > 8.0 { row.image_size } else { 28.0 }
+    let rad: f32 = if row.image_radius >= 0.0 { row.image_radius } else { 7.0 }
+    let box = Rect.new(x, r.y + (r.h - sz) * 0.5, sz, sz)
+    if pic.0 != 0u32 {
+        ctx_add_image_fill(mut ctx, layer, box, pic.0, pic.1, pic.2, rad, 1.0)
+    } else if row.image_tex_id != 0u32 {
+        ctx_add_image_fill(mut ctx, layer, box, row.image_tex_id, sz, sz, rad, 1.0)
+    } else if row.icon_symbol.len() > 0u64 {
+        ctx_add_rect(mut ctx, layer, box, ui_resolve_tint(row.icon_tint, sys, ui_shape_accent(ctx)), rad, 0.0, Color.clear())
+        ctx_add_symbol(mut ctx, layer, row.icon_symbol, rect_center_x(box), rect_center_y(box), sz * 0.5, 500u32, Color.white(0.98), VIBRANCY_NONE)
+    } else {
+        return x
+    }
+    x + sz + ui_mac_row_picture_gap(sz)
+}
+
+/// Size of an iPhone row's picture, 0 without one. An item without a picture in a list of pictures (`image_ex` with an empty
+/// path) takes as much room as the others, and so does the frame of one that is still to come (`image`).
+priv fn ui_ios_row_picture_size(row: UiRowPlan) -> f32 {
+    if !row.has_image { 0.0 } else if row.image_size > 8.0 { row.image_size } else { IOS_ROW_SMALL_PICTURE }
+}
+
+/// What decides the height of an iPhone row.
+priv fn ui_ios_list_row_text(mut ctx: RenderContext, row: UiRowPlan, chevron: bool) -> IOSRowText needs { BkHost } {
+    let t = IOSRowText.new(row.title, row.subtitle, row.value, row.icon_symbol.len() > 0u64, chevron)
+    t.picture = ui_ios_row_picture_size(row)
+    t.title_lines = row.title_lines
+    t.subtitle_lines = row.subtitle_lines
+    t.has_badge = row.badge_symbol.len() > 0u64
+    if row.inline_btn_label.len() > 0u64 && row.inline_btn_id.len() > 0u64 { t.trailing = ctx_measure_text(mut ctx, row.inline_btn_label, 14.0, 600u32, false).w + 32.0 }
+    t
+}
+
+/// One iOS list row. A picture is drawn where the symbol goes, or, if it is larger, where UIKit puts it. Until the picture of
+/// a `Row.image` is there, its symbol stands on a grey frame in its place.
+priv fn ui_ios_row(mut ctx: RenderContext, r: Rect, row: UiRowPlan, pic: (u32, f32, f32), chevron: bool, separator: bool, sys: SystemColors) needs { BkHost } {
+    let has_pic = pic.0 != 0u32 || row.image_tex_id != 0u32
+    let is_plain = !has_pic && row.image_plain
+    let sz = ui_ios_row_picture_size(row)
+    let rad: f32 = if row.image_radius >= 0.0 { row.image_radius } else { 8.0 }
+    // The symbol in place of a picture has a box as large
+    let is_stand_in = !has_pic && !is_plain && sz > 0.0 && row.icon_symbol.len() > 0u64
+    let icon_bg = ui_shape_tint(ctx, row.icon_tint, sys)
+    ios_list_row_of_state(
+        mut ctx, row.full_id, r, ui_ios_list_row_text(mut ctx, row, chevron),
+        if has_pic || is_plain || is_stand_in { "" } else { row.icon_symbol }, icon_bg,
+        row.badge_symbol, ui_shape_tint(ctx, row.badge_tint, sys), separator, row.selected
+    )
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let box = Rect.new(r.x + IOS_ROW_PICTURE_X, r.y + (r.h - sz) * 0.5, sz, sz)
+    if pic.0 != 0u32 {
+        ctx_add_image_fill(mut ctx, layer, box, pic.0, pic.1, pic.2, rad, 1.0)
+    } else if row.image_tex_id != 0u32 {
+        ctx_add_image_fill(mut ctx, layer, box, row.image_tex_id, sz, sz, rad, 1.0)
+    } else if is_plain {
+        ctx_add_rect(mut ctx, layer, box, Color.rgba(0.47, 0.47, 0.5, 0.2), rad, 0.0, Color.clear())
+        ctx_add_symbol(mut ctx, layer, row.icon_symbol, rect_center_x(box), rect_center_y(box), sz * 17.0 / 36.0, 400u32, ctx.palette.text_secondary, VIBRANCY_NONE)
+    } else if is_stand_in {
+        ctx_add_rect(mut ctx, layer, box, icon_bg, rad, 0.0, Color.clear())
+        ctx_add_symbol(mut ctx, layer, row.icon_symbol, rect_center_x(box), rect_center_y(box), sz * 0.5, 500u32, Color.white(0.98), VIBRANCY_NONE)
+    }
+}
+
+/// How often one frame may plan again for the widths of its canvases before it is shown as it is.
+priv const UI_CANVAS_PASSES: u32 = 2u32
+/// How many frames in a row may ask for another one because a canvas still has the wrong width.
+priv const UI_CANVAS_LATE_RUNS: u32 = 3u32
+/// How many canvases a window remembers the width of, or more while it shows more. A detail page has its item's id in its
+/// canvas's place, so there is no end to them.
+priv const UI_CANVAS_WIDTHS_MAX: u64 = 128u64
+
+/// Call before the first `draw` of a frame.
+priv fn ui_canvas_begin_frame(mut rt: UiWindowRuntime) {
+    rt.canvas_frame = rt.canvas_frame + 1u64
+    rt.canvas_passes = 0u32
+    rt.canvas_modal_passes = 0u32
+    rt.canvas_again = false
+    rt.canvas_late_runs = if rt.canvas_late { rt.canvas_late_runs + 1u32 } else { 0u32 }
+    rt.canvas_late = false
+    rt.shown_surfaces.clear()
+}
+
+/// Remembers a canvas's width for the next `draw`. True if this one was told another, or could only guess.
+priv fn ui_keep_canvas_width(mut rt: UiWindowRuntime, c: UiControlPlan, w: f32) -> bool {
+    let moved = (c.f32_val - w).abs() >= 0.5
+    for i in 0..rt.canvas_widths.len() {
+        if rt.canvas_widths[i].place == c.text {
+            rt.canvas_widths[i].seen = rt.canvas_frame
+            if moved { rt.canvas_widths[i].w = w; rt.last_canvas_w = w }
+            return moved
+        }
+    }
+    // Also if the guess was right: it is another one as soon as some other canvas is measured
+    if rt.canvas_widths.len() >= UI_CANVAS_WIDTHS_MAX {
+        let oldest: u64 = 0u64
+        for i in 1..rt.canvas_widths.len() { if rt.canvas_widths[i].seen < rt.canvas_widths[oldest].seen { oldest = i } }
+        // One of the last frame may still be on screen and not measured yet, as a sheet's comes after its page's. Then remember more.
+        if rt.canvas_widths[oldest].seen + 1u64 < rt.canvas_frame {
+            try { let _ = rt.canvas_widths.remove(oldest)? } catch { std.NotFound { .. } => () }
+        }
+    }
+    rt.canvas_widths.push(UiCanvasWidth { place: c.text.clone(), w, seen: rt.canvas_frame })
+    rt.last_canvas_w = w
+    true
+}
+
+priv fn ui_has_canvas(sections: [UiFormSectionPlan]) -> bool {
+    for s in sections { for c in s.controls { if c.kind == UI_CTRL_CANVAS { return true } } }
+    false
+}
+
+/// Measures the canvases of a form that gives them `w` points. True if `draw` has to run again before the form is shown, which
+/// this frame has done `passes` times for canvases: first with the real widths, and then once more, because an app that keeps
+/// `cv.width` to choose a height by only has it by then.
+priv fn ui_canvases_ask(mut rt: UiWindowRuntime, sections: [UiFormSectionPlan], w: f32, passes: u32) -> bool {
+    let has_canvas = false
+    let moved = false
+    for s in sections {
+        for c in s.controls {
+            if c.kind != UI_CTRL_CANVAS { continue }
+            has_canvas = true
+            if ui_keep_canvas_width(mut rt, c, w) { moved = true }
+        }
+    }
+    has_canvas && passes < UI_CANVAS_PASSES && (moved || passes > 0u32)
+}
+
+/// A canvas is drawn at `w` points. Normally it was told so before. If its width still changes with every `draw`, the next frames
+/// try again, but not for ever: the app has to come to rest.
+priv fn ui_note_canvas_width(mut rt: UiWindowRuntime, c: UiControlPlan, w: f32) {
+    let _ = ui_keep_canvas_width(mut rt, c, w)
+    if (c.f32_val - w).abs() < 0.5 { return }
+    rt.canvas_late = true
+    if rt.canvas_late_runs < UI_CANVAS_LATE_RUNS { rt.needs_settle = true }
+}
+
+/// Apple's own filled button: an `NSButton` or a `UIButton`.
+priv fn ui_draw_prominent_button(mut ctx: RenderContext, layer: u32, r: Rect, c: UiControlPlan, sys: SystemColors) needs { BkHost } {
+    let tint = ui_resolve_tint(c.tint, sys, ctx.palette.accent)
+    if ctx_use_mac_native_controls(ctx) || (ctx.is_ios_platform && !ctx.prefer_drawn_controls) {
+        let fl = NCTL_SYNTH_CLICK | NCTL_STYLE_PROMINENT | NCTL_STYLE_CAPSULE
+            | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if c.tint is .Accent { 0u32 } else { NCTL_HAS_TINT })
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, c.id, NCTL_KIND_BUTTON, r, 24, AX_ROLE_BUTTON, fl, 0.0, 0.0, 1.0, 1.0, tint, c.label, "", "${c.label}\t${c.symbol}", false)
+        ctx_pop_layer(mut ctx)
+        return
+    }
+    ctx_add_rect(mut ctx, layer, r, tint, r.h * 0.5, 0.0, Color.clear())
+    let sz = if ctx.is_ios_platform { ctx_ios_font(ctx, 13.0) } else { 13.0 }
+    let tm = ctx_measure_text(mut ctx, c.label, sz, 500u32, false)
+    ctx_push_decorative(mut ctx)
+    let _ = ctx_add_text(mut ctx, layer, c.label, rect_center_x(r) - tm.w * 0.5, r.y + (r.h - tm.h) * 0.5, sz, 500u32, false, Color.white(0.98), VIBRANCY_NONE)
+    ctx_pop_decorative(mut ctx)
+    ctx_add_hit(mut ctx, HitRegion.new(c.id, r, 24, AX_ROLE_BUTTON, c.label))
+}
+
+/// Between the buttons of `s.button_row`, and between its lines on the iPhone
+const UI_ROW_BUTTON_GAP: f32 = 8.0
+
+/// The buttons of `s.button_row` side by side in `avail` points. On the iPhone they have the spaces of SwiftUI's buttons in a
+/// form where they fit on one line, else those SwiftUI gives them anywhere else, on as many lines as they need. A Mac cuts
+/// their texts.
+struct UiButtonRowFit {
+    hosted: bool
+    narrow: bool
+    ends: Vec<u64>
+    widths: Vec<f32>
+    line_h: f32
+}
+
+priv fn ui_button_row_fit(mut ctx: RenderContext, c: UiControlPlan, avail: f32) -> UiButtonRowFit needs { BkHost } {
+    let phone = ctx.is_ios_platform
+    let fit = UiButtonRowFit {
+        hosted: ctx_use_mac_native_controls(ctx) || (phone && !ctx.prefer_drawn_controls),
+        narrow: false,
+        ends: Vec.new(),
+        widths: Vec.new(),
+        line_h: if phone { host_row_button_size("Ag", "", 0u32).h } else { 24.0 }
+    }
+    for narrow in [false, true] {
+        let sum = UI_ROW_BUTTON_GAP * c.buttons.len().to_f32() - UI_ROW_BUTTON_GAP
+        fit.widths = Vec.with_capacity(c.buttons.len())
+        for i in 0..c.buttons.len() {
+            let b = c.buttons[i]
+            let label = if b.icon_only { "" } else { b.label.clone() }
+            let w = if fit.hosted {
+                host_row_button_size(label, b.symbol, (if b.role is .Primary { 1u32 } else { 0u32 }) | (if narrow { 2u32 } else { 0u32 })).w
+            } else { mac_push_button_intrinsic_width(mut ctx, label, b.symbol) }
+            fit.widths.push(w)
+            sum = sum + w
+        }
+        fit.narrow = narrow
+        if !phone || sum <= avail { break }
+    }
+    if phone { fit.ends = ui_button_row_lines(fit.widths.view_of(), UI_ROW_BUTTON_GAP, avail) } else { fit.ends.push(c.buttons.len()) }
+    fit
+}
+
+/// The buttons of `s.button_row` in `r`: the system's own, or drawn where the host has none.
+priv fn ui_draw_button_row(mut ctx: RenderContext, layer: u32, r: Rect, c: UiControlPlan) needs { BkHost } {
+    let fit = ui_button_row_fit(mut ctx, c, r.w)
+    let y = r.y
+    let first = 0u64
+    for end in fit.ends {
+        let least: Vec<f32> = Vec.with_capacity(end - first)
+        for i in first..end { least.push(if fit.widths[i] < fit.line_h * 1.5 || c.buttons[i].icon_only { fit.widths[i] } else { fit.line_h * 1.5 }) }
+        let ws = ui_button_row_widths(fit.widths[first..end], least.view_of(), UI_ROW_BUTTON_GAP, r.w)
+        let x = r.x
+        for i in first..end {
+            let b = c.buttons[i]
+            let br = Rect.new(x, y, ws[i - first], fit.line_h)
+            x = x + br.w + UI_ROW_BUTTON_GAP
+            let label = if b.icon_only { "" } else { b.label.clone() }
+            if !fit.hosted {
+                mac_push_button_a11y(mut ctx, layer, b.id, br, label, b.symbol, b.label, if b.role is .Primary { .Prominent } else if b.role is .Destructive { .Destructive } else { .Bordered }, b.disabled)
+                continue
+            }
+            let fl = NCTL_SYNTH_CLICK
+                | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+                | (if b.disabled { NCTL_DISABLED } else { 0u32 })
+                | (if b.role is .Primary { NCTL_STYLE_PROMINENT } else if b.role is .Destructive { NCTL_STYLE_DESTRUCTIVE } else { 0u32 })
+            ctx_push_layer(mut ctx, layer)
+            // A third part marks a button in a row, a fourth one with little room
+            let more = if fit.narrow { "\tnarrow" } else { "" }
+            ctx_add_native_control(mut ctx, b.id, NCTL_KIND_BUTTON, br, 24, AX_ROLE_BUTTON, fl, 0.0, 0.0, 1.0, 1.0, ctx.palette.accent, b.label, "", "${label}\t${b.symbol}\t${b.tooltip}${more}", false)
+            ctx_pop_layer(mut ctx)
+        }
+        first = end
+        y = y + fit.line_h + UI_ROW_BUTTON_GAP
+    }
+}
+
+/// The top of a chart's scale and the step between its lines, as Swift Charts picks them: at most four steps.
+pub fn ui_chart_scale(max: f32) -> (f32, f32) {
+    if max <= 0.0 { return (1.0, 0.5) }
+    let mag: f32 = 1.0
+    while mag * 10.0 <= max { mag = mag * 10.0 }
+    while mag > max { mag = mag * 0.1 }
+    mag = mag * 0.1
+    let steps: [f32; 8] = [1.0, 2.0, 2.5, 5.0, 10.0, 20.0, 25.0, 50.0]
+    for m in steps {
+        let step = m * mag
+        if (m == 2.5 || m == 25.0) && step < 9.9 { continue }
+        let n = (max / step - 0.001).ceil()
+        // Three steps of 25 before four of 20
+        if n == 4.0 && step > 19.9 && (m == 2.0 || m == 20.0) && max <= step * 3.7501 { continue }
+        if n <= 4.0 { return (n * step, step) }
+    }
+    (max, max)
+}
+
+/// A bar chart with the look of Swift Charts': lines across at round numbers, dashed lines between the bars.
+priv fn ui_draw_bar_chart(
+    mut ctx: RenderContext,
+    layer: u32,
+    r: Rect,
+    id: str,
+    labels: [str],
+    values: [f32],
+    unit: str,
+    tint: UiTint,
+    clock: UiClock,
+    sys: SystemColors
+) needs { BkHost } {
+    let n = if labels.len() < values.len() { labels.len() } else { values.len() }
+    if n == 0u64 || r.w < 40.0 || r.h < 40.0 { return }
+    let most: f32 = 0.0
+    for i in 0..n { if values[i] > most { most = values[i] } }
+    let (top, step) = ui_chart_scale(most)
+    let places: u32 = if step >= 1.0 { 0u32 } else if step >= 0.1 { 1u32 } else { 2u32 }
+    let font: f32 = if ctx.is_ios_platform { ctx_ios_font_capped(ctx, 10.0, 1.6) } else { 10.0 }
+    let grey = ctx.palette.text_secondary
+    let line = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.26) } else { Color.white(0.25) }
+
+    let px = if ctx.scale > 0.5 { 1.0 / ctx.scale } else { 0.5 }
+    ctx_push_decorative(mut ctx) // VoiceOver reads the bars, not the scale
+    let widest = ctx_measure_text(mut ctx, clock.format_number(top.to_f64(), places), font, 400u32, false)
+    let plot_w = r.w - widest.w - 5.0
+    let base_y = r.y + r.h - widest.h - 6.0
+    let plot_h = base_y - r.y
+    for i in 0..=(top / step + 0.5).to_i64() {
+        let v = i.to_f32() * step
+        let y = base_y - v / top * plot_h
+        ctx_add_rect(mut ctx, layer, Rect.new(r.x, (y / px).floor() * px, plot_w, px), line, 0.0, 0.0, Color.clear())
+        let _ = ctx_add_text(mut ctx, layer, clock.format_number(v.to_f64(), if i == 0i64 { 0u32 } else { places }), r.x + plot_w + 4.5, y - widest.h * 0.5, font, 400u32, false, grey, VIBRANCY_NONE)
+    }
+
+    // The accent of an active window: a chart's bars don't turn grey behind other windows
+    let col = ui_shape_tint(ctx, tint, sys)
+    let slot_w = plot_w / n.to_f32()
+    if slot_w >= 8.0 {
+        for i in 0..=n {
+            let x = ((r.x + i.to_f32() * slot_w) / px).floor() * px
+            let y = r.y
+            while y < r.y + r.h {
+                ctx_add_rect(mut ctx, layer, Rect.new(x, y, px, 3.0), line, 0.0, 0.0, Color.clear())
+                y = y + 6.0
+            }
+        }
+    }
+    for i in 0..n {
+        let x = r.x + i.to_f32() * slot_w
+        let v = if values[i] > 0.0 { values[i] } else { 0.0 }
+        let bar = Rect.new(x + slot_w * 0.15, base_y - v / top * plot_h, slot_w * 0.7, v / top * plot_h)
+        if bar.h > 2.0 {
+            ctx_add_rect(mut ctx, layer, bar, col, if bar.w < 8.0 { bar.w * 0.25 } else { 2.0 }, 0.0, Color.clear())
+            ctx_add_rect(mut ctx, layer, Rect.new(bar.x, bar.y + 2.0, bar.w, bar.h - 2.0), col, 0.0, 0.0, Color.clear())
+        } else if bar.h > 0.0 {
+            ctx_add_rect(mut ctx, layer, bar, col, 0.0, 0.0, Color.clear())
+        }
+        if slot_w > 8.0 {
+            let lm = ctx_measure_text(mut ctx, labels[i], font, 400u32, false)
+            let lw = if lm.w < slot_w - 2.0 { lm.w } else { slot_w - 2.0 }
+            let _ = ctx_add_text_truncated(mut ctx, layer, labels[i], x + (slot_w - lw) * 0.5, base_y + 5.0, lw, font, 400u32, false, grey, VIBRANCY_NONE)
+        }
+        let spoken = clock.format_number(values[i].to_f64(), if (values[i] - values[i].round()).abs() > 0.05 { 1u32 } else { 0u32 })
+        let ax = if unit.len() > 0u64 { "${labels[i]}: ${spoken} ${unit}" } else { "${labels[i]}: ${spoken}" }
+        ctx_add_hit(mut ctx, HitRegion.new("${id}_bar_${i}", Rect.new(x, r.y, slot_w, r.h), 12, AX_ROLE_STATIC_TEXT, ax))
+    }
+    ctx_pop_decorative(mut ctx)
+}
+
+/// The page with its hero picture as a section above its first block. The other sections move down by one.
+priv fn ui_page_with_hero(page: UiPagePlan) -> UiPagePlan {
+    let out = page.clone()
+    if ui_page_hero_height(PLATFORM_MACOS, page) > 0.0 {
+        let hc = ui_ctrl_base(UI_CTRL_IMAGE, "${page.id}_hero", "")
+        hc.text = page.hero_image_path.clone()
+        hc.symbol = page.hero_image_placeholder.clone()
+        hc.bool_val = true
+        hc.f32_val = 8.0
+        hc.height = page.hero_image_height
+        if page.hero_fit_side > 0.0 {
+            hc.label = page.hero_label.clone()
+            hc.image_fit = true
+            hc.fit_side = page.hero_fit_side
+            hc.f32_val = page.hero_radius
+            hc.shadow = page.hero_shadow
+        }
+        let ctrls: Vec<UiControlPlan> = Vec.with_capacity(1u64)
+        ctrls.push(move hc)
+        out.form_sections = Vec.with_capacity(page.form_sections.len() + 1u64)
+        out.form_sections.push(UiFormSectionPlan { title: "", footer: "", controls: move ctrls })
+        for i in 0..page.form_sections.len() { out.form_sections.push(page.form_sections[i].clone()) }
+        out.blocks = Vec.with_capacity(page.blocks.len() + 1u64)
+        if page.blocks.len() == 0u64 || page.blocks[0].kind != UI_BLOCK_FORM { out.blocks.push(UiBlockPlan { kind: UI_BLOCK_FORM, first: 0u64, end: 1u64 }) }
+        for i in 0..page.blocks.len() {
+            let b = page.blocks[i].clone()
+            if b.kind == UI_BLOCK_FORM {
+                b.first = if i == 0u64 { 0u64 } else { b.first + 1u64 }
+                b.end = b.end + 1u64
+            }
+            out.blocks.push(move b)
+        }
+    }
+    out
+}
+
+/// The same where the hero has `avail` points to fit in, which it remembers: when they changed, what is below stands
+/// somewhere else than `draw` thought.
+priv fn ui_page_with_hero_in(mut rt: UiWindowRuntime, page: UiPagePlan, avail: f32) -> UiPagePlan {
+    let out = ui_page_with_hero(page)
+    if page.hero_fit_side <= 0.0 { return out }
+    let side = ui_fit_side(out.form_sections[0].controls[0], avail)
+    out.hero_image_height = side
+    out.form_sections[0].controls[0].height = side
+    rt_set_block_height(mut rt, ui_hero_block_id(page), avail.to_f64())
+    if (side - page.hero_image_height).abs() > 0.25 { rt.needs_settle = true }
+    out
+}
+
+/// Whether a section is a page's fitted hero, which stands on the page itself and not in a box.
+priv fn ui_is_fitted_hero(sec: UiFormSectionPlan) -> bool {
+    sec.controls.len() == 1u64 && sec.controls[0].fit_side > 0.0 && sec.controls[0].bool_val
+}
+
+/// SwiftUI's rounded corner takes 1.53 times its radius along each side, and a picture's corner here takes exactly its radius.
+const UI_FIT_CORNER: f32 = 1.528665
+
+/// A picture that fits its box, with its shadow, which a row (`row`) cuts off as a grouped form's does.
+priv fn ui_add_fitted_picture(mut ctx: RenderContext, layer: u32, r: Rect, row: Option<Rect>, c: UiControlPlan, tex_id: u32, tex_w: f32, tex_h: f32, radius: f32) {
+    if c.shadow {
+        if row is .Some(clip) { ctx_push_clip(mut ctx, clip) }
+        ctx_add_shadow(mut ctx, layer, ui_fit_rect(r, tex_w, tex_h), radius, 8.0, 4.0, Color.rgba(0.0, 0.0, 0.0, 0.29), false)
+        if row.is_some() { ctx_pop_clip(mut ctx) }
+    }
+    ctx_add_image_fit(mut ctx, layer, r, tex_id, tex_w, tex_h, radius, 1.0)
+}
+
+/// The room between a hero picture, the first section of a page's first form (`ui_page_with_hero`), and the section below it.
+priv fn ui_hero_gap(platform: u32, page: UiPagePlan, b: UiBlockPlan, hero_h: f64) -> f64 {
+    if hero_h <= 0.0 || b.end < 2u64 { return 0.0 }
+    ui_section_gap(platform, UI_ABOVE_CARD, page.form_sections[1].title.len() > 0u64)
+}
+
+/// Remembers of a form in a page (`ui_page_with_hero`) what `ui_page_form_height` can't know, once it has been measured.
+/// A hero picture alone above the first block has nothing to remember.
+priv fn ui_note_form_height(mut rt: UiWindowRuntime, page: UiPagePlan, b: UiBlockPlan, hero_h: f64, h: f64) {
+    let hero_n: u64 = if hero_h > 0.0 { 1u64 } else { 0u64 }
+    let first = if b.first == 0u64 { hero_n } else { b.first }
+    if first >= b.end { return }
+    let known: f64 = (if b.first == 0u64 { hero_h + ui_hero_gap(rt.platform, page, b, hero_h) } else { 0.0 }) + (if rt.platform == PLATFORM_MACOS { ui_mac_form_least_height(page.form_sections[first..b.end]).to_f64() } else { 0.0 })
+    rt_set_block_height(mut rt, ui_form_block_id(page, first - hero_n), h - known)
+}

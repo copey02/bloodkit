@@ -1,0 +1,545 @@
+// ----------------------------------------------------------------------------
+// Hosted Native macOS NSSearchField / NSTextField (bk_native_text_*)
+// ----------------------------------------------------------------------------
+
+- (BKMacHostedTextEntry *)findTextEntryForObject:(id)obj {
+    for (BKMacHostedTextEntry *e in _hostedTexts.allValues) {
+        if (e.field == obj || e.textView == obj) return e;
+    }
+    return nil;
+}
+
+- (BOOL)pushTextFieldEvent:(uint32_t)kind entry:(BKMacHostedTextEntry *)entry b:(uint32_t)b {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || !entry) return NO;
+    double ts = CACurrentMediaTime();
+    BkEvent ev = {0};
+    ev.kind = kind;
+    ev.a = entry.fieldId;
+    ev.b = b;
+    ev.c = entry.nativeRev;
+    ev.d = self.bkSurfaceId;
+    ev.timestamp_s = ts;
+    if (!bk_ring_set_field_text(slot, &ev, entry.liveText)) return NO;
+    bk_slot_push_event(slot, ev);
+
+    BkEvent wk = {0};
+    wk.kind = BK_EV_WAKE;
+    wk.a = entry.fieldId;
+    wk.d = self.bkSurfaceId;
+    wk.timestamp_s = ts;
+    bk_slot_push_event(slot, wk);
+    [self requestDisplayLinkWake:YES];
+    return YES;
+}
+
+- (void)controlTextDidBeginEditing:(NSNotification *)obj {
+    BKMacHostedTextEntry *e = [self findTextEntryForObject:obj.object];
+    if (!e) return;
+    if (!e.isFocused) {
+        e.isFocused = YES;
+        [self pushTextFieldEvent:BK_EV_NATIVE_TEXT_FOCUSED entry:e b:1u];
+    }
+}
+
+- (void)controlTextDidEndEditing:(NSNotification *)obj {
+    BKMacHostedTextEntry *e = [self findTextEntryForObject:obj.object];
+    if (!e) return;
+    if (e.isFocused) {
+        e.isFocused = NO;
+        [self pushTextFieldEvent:BK_EV_NATIVE_TEXT_FOCUSED entry:e b:0u];
+    }
+}
+
+- (void)controlTextDidChange:(NSNotification *)obj {
+    BKMacHostedTextEntry *e = [self findTextEntryForObject:obj.object];
+    if (!e || e.suppressing) return;
+    NSString *cur = [e.currentText copy];
+    e.liveText = cur;
+    e.lastNativeText = cur;
+    e.nativeRev = bk_next_text_rev();
+    e.dirtyChanged = YES;
+    _lastTextBytes = nil;
+    [self pushTextFieldEvent:BK_EV_NATIVE_TEXT_CHANGED entry:e b:0u];
+}
+
+- (void)textDidBeginEditing:(NSNotification *)obj { [self controlTextDidBeginEditing:obj]; }
+- (void)textDidEndEditing:(NSNotification *)obj { [self controlTextDidEndEditing:obj]; }
+- (void)textDidChange:(NSNotification *)obj { [self controlTextDidChange:obj]; }
+
+- (void)onHostedSearchFieldAction:(NSSearchField *)sender {
+    BKMacHostedTextEntry *e = [self findTextEntryForObject:sender];
+    if (!e || e.suppressing) return;
+    NSString *cur = sender.stringValue ?: @"";
+    if (![cur isEqualToString:(e.liveText ?: @"")]) {
+        e.liveText = cur;
+        e.lastNativeText = cur;
+        e.nativeRev = bk_next_text_rev();
+        e.dirtyChanged = YES;
+        _lastTextBytes = nil;
+        [self pushTextFieldEvent:BK_EV_NATIVE_TEXT_CHANGED entry:e b:0u];
+    }
+}
+
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
+    BKMacHostedTextEntry *e = [self findTextEntryForObject:control];
+    if (!e) return NO;
+    if (commandSelector == @selector(insertNewline:)) {
+        e.liveText = e.field.stringValue ?: @"";
+        if (e.nativeRev == 0u) e.nativeRev = bk_next_text_rev();
+        // Consume Return even on failure so the default button cannot save stale text.
+        if (![self pushTextFieldEvent:BK_EV_NATIVE_TEXT_SUBMITTED entry:e b:1u]) return YES;
+        e.dirtySubmitted = YES;
+        if (_inSheet) {
+            BKCanvasView *master = _masterCanvas;
+            BKMacHostedSheet *sheet = master ? master->_sheet : nil;
+            if (sheet.subCanvas == self && !sheet.confirm.hidden) [sheet.confirm performClick:nil];
+        } else [self.window makeFirstResponder:e.field]; // as in AppKit all of the text is selected then, and the typing is done
+        return YES;
+    }
+    if (commandSelector == @selector(cancelOperation:)) {
+        if (_inSheet || !e.isSearch) return NO; // goes on to the sheet's window, and leaves the keyboard in the field
+        // SwiftUI macOS search field clears query on Escape AND drops focus!
+        if ((e.field.stringValue && e.field.stringValue.length > 0) || (e.liveText && e.liveText.length > 0)) {
+            e.suppressing = YES;
+            e.field.stringValue = @"";
+            if (textView) textView.string = @"";
+            e.suppressing = NO;
+            e.liveText = @"";
+            e.lastNativeText = @"";
+            e.nativeRev = bk_next_text_rev();
+            e.dirtyChanged = YES;
+            _lastTextBytes = nil;
+            [self pushTextFieldEvent:BK_EV_NATIVE_TEXT_CHANGED entry:e b:0u];
+        }
+        if (self.window) [self.window makeFirstResponder:self];
+        return YES;
+    }
+    return NO;
+}
+
+- (void)syncNativeTextFields:(const BkNativeTextField *)fields count:(size_t)fieldCount
+                   occluders:(const BkTextOccluder *)occluders occluderCount:(size_t)occCount
+                     strings:(const uint8_t *)strings stringsLen:(size_t)stringsLen {
+    if (!self.textHost) return;
+    if (!NSEqualRects(self.textHost.frame, self.bounds)) {
+        self.textHost.frame = self.bounds;
+    }
+    size_t fldBytes = fieldCount * sizeof(BkNativeTextField);
+    size_t occBytes = occCount * sizeof(BkTextOccluder);
+    if (bk_bytes_match_data(_lastTextBytes, fields, fldBytes) &&
+        bk_bytes_match_data(_lastTextOccBytes, occluders, occBytes) &&
+        bk_bytes_match_data(_lastTextStrBytes, strings, stringsLen)) {
+        return;
+    }
+    _lastTextBytes = bk_copy_bytes_data(fields, fldBytes);
+    _lastTextOccBytes = bk_copy_bytes_data(occluders, occBytes);
+    _lastTextStrBytes = bk_copy_bytes_data(strings, stringsLen);
+
+    for (BKMacHostedTextEntry *e in _hostedTexts.allValues) {
+        e.usedThisFrame = NO;
+    }
+
+    [self beginSyncTransaction];
+    _hostedMovedAt = CACurrentMediaTime();
+
+    for (size_t i = 0; i < fieldCount; i++) {
+        const BkNativeTextField *f = &fields[i];
+        NSNumber *key = @(f->field_id);
+        BOOL isSearch = ((f->flags & BK_NTF_SEARCH) != 0u) || (f->return_key_type == 1u);
+        BOOL isPlain = (f->flags & BK_NTF_PLAIN) != 0u;
+        uint32_t kind = (f->flags & (BK_NTF_MULTILINE | BK_NTF_SECURE)) | (isSearch ? BK_NTF_SEARCH : 0u);
+        BKMacHostedTextEntry *entry = _hostedTexts[key];
+        NSString *txtStr = (f->text_len > 0 && strings && (size_t)f->text_off + (size_t)f->text_len <= stringsLen)
+            ? [[NSString alloc] initWithBytes:strings + f->text_off length:f->text_len encoding:NSUTF8StringEncoding]
+            : @"";
+        NSString *phStr = (f->ph_len > 0 && strings && (size_t)f->ph_off + (size_t)f->ph_len <= stringsLen)
+            ? [[NSString alloc] initWithBytes:strings + f->ph_off length:f->ph_len encoding:NSUTF8StringEncoding]
+            : @"";
+
+        // "Show password" turns a secure field into a plain one: another AppKit class, the same text, focus and selection.
+        BKMacHostedTextEntry *old = nil;
+        NSString *startStr = txtStr;
+        BOOL refocus = NO;
+        NSRange oldSel = NSMakeRange(0, 0);
+        if (entry && entry.kind != kind) {
+            old = entry;
+            entry = nil;
+            NSText *editor = bk_editor_of(old.keyView);
+            refocus = editor && self.window.firstResponder == editor;
+            if (refocus) oldSel = editor.selectedRange;
+            startStr = [old.currentText copy];
+            [self dropTextEntry:old];
+        }
+
+        BOOL isNew = NO;
+        if (!entry) {
+            isNew = !old;
+            entry = [[BKMacHostedTextEntry alloc] init];
+            entry.fieldId = f->field_id;
+            entry.isSearch = isSearch;
+            entry.kind = kind;
+            entry.nativeRev = old.nativeRev;
+            entry.dirtyChanged = old.dirtyChanged;
+            entry.liveText = startStr;
+            entry.lastEmittedText = startStr;
+            entry.lastNativeText = startStr;
+            entry.lastRect = CGRectZero;
+            entry.lastClip = CGRectZero;
+
+            BKMacHostedClipContainer *clip = [[BKMacHostedClipContainer alloc] initWithFrame:NSMakeRect(f->x, f->y, fmaxf(20.0f, f->w), fmaxf(20.0f, f->h))];
+            clip.wantsLayer = YES;
+            clip.bkZIndex = f->z_index;
+            entry.clipView = clip;
+
+            __weak typeof(self) weakSelf = self;
+            __weak BKMacHostedTextEntry *weakEntry = entry;
+            void (^onFocus)(void) = ^{
+                BKCanvasView *s = weakSelf;
+                BKMacHostedTextEntry *e = weakEntry;
+                if (!s || !e) return;
+                if (!e.isFocused) {
+                    e.isFocused = YES;
+                    [s pushTextFieldEvent:BK_EV_NATIVE_TEXT_FOCUSED entry:e b:1u];
+                }
+                [s revealEntry:e];
+            };
+
+            NSRect box = NSMakeRect(0, 0, fmaxf(20.0f, f->w), fmaxf(20.0f, f->h));
+            NSTextField *tf = nil;
+            if ((f->flags & BK_NTF_MULTILINE) != 0u) {
+                NSScrollView *sv = [[BKMacTextAreaScrollView alloc] initWithFrame:box];
+                sv.hasVerticalScroller = YES;
+                sv.autohidesScrollers = YES;
+                BKMacHostedTextView *tv = [[BKMacHostedTextView alloc] initWithFrame:box];
+                tv.bkOnFocus = onFocus;
+                tv.verticallyResizable = YES;
+                tv.autoresizingMask = NSViewWidthSizable;
+                tv.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+                tv.richText = NO;
+                tv.allowsUndo = YES;
+                entry.typing = [[NSUndoManager alloc] init];
+                tv.font = [NSFont systemFontOfSize:f->font_size_pt];
+                tv.delegate = self;
+                tv.string = startStr;
+                sv.documentView = tv;
+                entry.textView = tv;
+                entry.view = sv;
+            } else if ((f->flags & BK_NTF_SECURE) != 0u) {
+                BKMacHostedSecureField *pf = [[BKMacHostedSecureField alloc] initWithFrame:box];
+                pf.bkOnFocus = onFocus;
+                tf = pf;
+            } else if (isSearch) {
+                BKMacHostedSearchField *sf = [[BKMacHostedSearchField alloc] initWithFrame:box];
+                sf.sendsWholeSearchString = NO;
+                sf.sendsSearchStringImmediately = YES;
+                sf.target = self;
+                sf.action = @selector(onHostedSearchFieldAction:);
+                sf.bkOnFocus = onFocus;
+                tf = sf;
+            } else {
+                BKMacHostedTextField *htf = [[BKMacHostedTextField alloc] initWithFrame:box];
+                htf.bezeled = YES;
+                htf.bezelStyle = NSTextFieldRoundedBezel;
+                htf.drawsBackground = YES;
+                htf.bkOnFocus = onFocus;
+                tf = htf;
+            }
+            if (isPlain) {
+                tf.bezeled = NO;
+                tf.drawsBackground = NO;
+                tf.focusRingType = NSFocusRingTypeNone;
+                tf.usesSingleLineMode = YES;
+                tf.cell.scrollable = YES;
+            }
+            if (tf) entry.view = tf;
+            entry.view.wantsLayer = YES;
+            tf.delegate = self;
+            tf.stringValue = startStr;
+            tf.placeholderString = phStr;
+            entry.lastPlaceholder = phStr;
+            entry.field = tf;
+            [clip addSubview:entry.view];
+            [self.textHost addSubview:clip];
+            _hostedTexts[key] = entry;
+        }
+        entry.usedThisFrame = YES;
+
+        BOOL occluded = (f->flags & BK_NTF_OCCLUDED) != 0u;
+        // Only scrolled out of sight, not covered: clip it away instead, because Tab skips hidden views.
+        BOOL scrolledAway = occluded && [self isScrolledAway:CGRectMake(f->x, f->y, f->w, f->h)];
+        if (entry.clipView.hidden != (occluded && !scrolledAway)) entry.clipView.hidden = occluded && !scrolledAway;
+
+        if (!occluded && f->occ_count > 0 && occluders && (size_t)f->occ_off + (size_t)f->occ_count <= occCount) {
+            NSMutableArray<NSValue *> *arr = [NSMutableArray arrayWithCapacity:f->occ_count];
+            for (uint32_t oi = 0; oi < f->occ_count; oi++) {
+                const BkTextOccluder *o = &occluders[f->occ_off + oi];
+                [arr addObject:[NSValue valueWithRect:NSMakeRect(o->x, o->y, o->w, o->radius_pt < 0.0f ? o->h * 0.5f : o->h)]];
+            }
+            entry.clipView.bkOccluders = arr;
+        } else if (entry.clipView.bkOccluders.count > 0) {
+            entry.clipView.bkOccluders = nil;
+        }
+
+        CGRect rawRect = CGRectMake(f->x, f->y, fmaxf(20.0f, f->w), fmaxf(20.0f, f->h));
+        CGRect rawClip = (f->clip_w > 0.5f && f->clip_h > 0.5f)
+            ? CGRectMake(f->clip_x, f->clip_y, f->clip_w, f->clip_h)
+            : (scrolledAway ? CGRectMake(f->x, f->y, 0.0, 0.0) : rawRect);
+        CGRect rect = [self backingAlignedRect:rawRect options:NSAlignAllEdgesNearest];
+        CGRect clipR = [self backingAlignedRect:[self clipBelowSettingsTitleBar:rawClip] options:NSAlignAllEdgesNearest];
+        if (!CGRectEqualToRect(entry.lastRect, rect) || !CGRectEqualToRect(entry.lastClip, clipR)) {
+            entry.clipView.frame = clipR;
+            entry.clipView.clipsToBounds = !CGRectContainsRect(clipR, rect); // a whole field keeps its focus ring
+            entry.view.frame = NSMakeRect(rect.origin.x - clipR.origin.x, rect.origin.y - clipR.origin.y, rect.size.width, rect.size.height);
+            entry.lastRect = rect;
+            entry.lastClip = clipR;
+        }
+        BOOL cuts = !occluded && f->occ_count > 0 && occluders && (size_t)f->occ_off + (size_t)f->occ_count <= occCount;
+        [entry.clipView bkCutOut:(cuts ? occluders + f->occ_off : NULL) count:(cuts ? f->occ_count : 0u) origin:clipR.origin];
+
+        if (@available(macOS 26.0, *)) {
+            NSControlSize cs = (rect.size.height >= 32.0) ? NSControlSizeExtraLarge : NSControlSizeRegular;
+            if (entry.field && entry.field.controlSize != cs) entry.field.controlSize = cs;
+        }
+
+        BOOL isLight = (f->flags & BK_NTF_LIGHT_MODE) != 0u;
+        NSAppearance *app = [NSAppearance appearanceNamed:(isLight ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua)];
+        if (entry.view.appearance != app) entry.view.appearance = app;
+
+        BOOL disabled = (f->flags & BK_NTF_DISABLED) != 0u;
+        if (entry.field && entry.field.enabled == disabled) entry.field.enabled = !disabled;
+        if (entry.textView && entry.textView.editable == disabled) entry.textView.editable = !disabled;
+        NSTextAlignment align = f->text_align == 2u ? NSTextAlignmentRight : (f->text_align == 1u ? NSTextAlignmentCenter : NSTextAlignmentNatural);
+        if (entry.field && entry.field.alignment != align) entry.field.alignment = align;
+        if (f->label_len > 0 && strings && (size_t)f->label_off + (size_t)f->label_len <= stringsLen) {
+            NSString *lbl = [[NSString alloc] initWithBytes:strings + f->label_off length:f->label_len encoding:NSUTF8StringEncoding];
+            if (![entry.keyView.accessibilityLabel isEqualToString:lbl]) entry.keyView.accessibilityLabel = lbl;
+        }
+        if (![entry.lastPlaceholder isEqualToString:phStr]) {
+            entry.field.placeholderString = phStr;
+            entry.lastPlaceholder = phStr;
+        }
+
+        // Revision-checked sync from Blood -> AppKit: stale app echoes never overwrite newer typing,
+        // while genuine app changes built on the latest native edit (uppercase, reject char, clear on submit) win!
+        // AppKit says "begin editing" once more for a field that is left while an input method composes in it.
+        NSText *fe = bk_editor_of(entry.keyView);
+        BOOL hasKeys = fe && self.window.firstResponder == fe;
+        if (entry.textView) entry.isFocused = hasKeys;
+        else if (entry.isFocused && !hasKeys) [self controlTextDidEndEditing:[NSNotification notificationWithName:NSControlTextDidEndEditingNotification object:entry.field]];
+        BOOL hasMarked = ([fe isKindOfClass:[NSTextView class]] && [(NSTextView *)fe hasMarkedText]);
+        BOOL forceText = (f->flags & BK_NTF_FORCE_TEXT) != 0u;
+        uint32_t appRev = f->edit_rev & BK_NTF_POLL_REV_MASK;
+        NSString *curNative = (entry.isFocused && fe && fe.string) ? fe.string : entry.currentText;
+        BOOL shouldWrite = bk_should_apply_app_text(isNew, forceText, hasMarked, entry.isFocused,
+                                                    appRev, entry.nativeRev, txtStr, curNative);
+        // A forced write with revision zero can otherwise replace unread typing.
+        if (shouldWrite && (entry.dirtyChanged || entry.dirtySubmitted) &&
+            bk_ring_has_unread_field_rev(bk_slot_get(self.bkHandle), entry.fieldId, entry.nativeRev)) {
+            shouldWrite = NO;
+            _lastTextBytes = nil;
+        }
+        if (shouldWrite) {
+            entry.suppressing = YES;
+            bk_set_mac_field_preserving_caret(entry.field, (entry.isFocused || entry.textView) ? fe : nil, txtStr);
+            entry.liveText = txtStr;
+            entry.lastEmittedText = txtStr;
+            entry.lastNativeText = txtStr;
+            entry.dirtyChanged = NO;
+            entry.suppressing = NO;
+            // The steps belong to the old text: Undo would put them into another record's.
+            [entry.typing removeAllActions];
+        } else {
+            entry.lastEmittedText = txtStr;
+            if (entry.nativeRev != 0u && appRev != entry.nativeRev && entry.dirtyChanged) {
+                [self requestDisplayLinkWake:YES];
+            }
+        }
+        if (refocus) [self giveKeysBackTo:entry.keyView selection:oldSel];
+    }
+
+    NSMutableArray<NSNumber *> *toRemove = nil;
+    for (NSNumber *k in _hostedTexts) {
+        if (!_hostedTexts[k].usedThisFrame) {
+            if (!toRemove) toRemove = [NSMutableArray array];
+            [toRemove addObject:k];
+        }
+    }
+    for (NSNumber *k in toRemove) [self dropTextEntry:_hostedTexts[k]];
+    if (self.textHost.layer) self.textHost.layer.zPosition = 35.0;
+}
+
+- (void)dropControlEntry:(BKMacHostedControlEntry *)e {
+    // As for a field
+    if (e.keyView && e.keyView == [self viewWithKeys]) [self.window makeFirstResponder:_inSheet ? nil : self];
+    [e.clipView removeFromSuperview];
+    [_hostedControls removeObjectForKey:@(e.controlId)];
+}
+
+- (void)dropTextEntry:(BKMacHostedTextEntry *)e {
+    // The keyboard goes from a field that is gone to the page
+    if (e.keyView == [self viewWithKeys]) [self.window makeFirstResponder:_inSheet ? nil : self];
+    e.field.delegate = nil;
+    e.textView.delegate = nil;
+    [e.clipView removeFromSuperview];
+    [_hostedTexts removeObjectForKey:@(e.fieldId)];
+}
+
+/// The window's own undo manager holds the app's steps, and does not take typing.
+- (NSUndoManager *)undoManagerForTextView:(NSTextView *)view { return [self findTextEntryForObject:view].typing; }
+
+/// AppKit tells nobody that Undo or Redo changed a text, so the app would keep the old one and write it back.
+- (void)noteUndoneTyping {
+    for (BKMacHostedTextEntry *e in _hostedTexts.allValues) {
+        if (!e.isFocused || [e.currentText isEqualToString:e.liveText ?: @""]) continue;
+        [self controlTextDidChange:[NSNotification notificationWithName:NSTextDidChangeNotification object:e.keyView]];
+    }
+}
+
+/// What Cmd+Z works on: the typing in the field that has the focus, or else the app's own steps, which a sheet covers.
+/// As in AppKit, a field with no typing left to undo does not stand in the way of the app's steps.
+- (NSUndoManager *)focusedUndoManagerForUndo:(BOOL)undo {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    BOOL textFocused = (_imeRectPt.size.width > 0.5 && _imeRectPt.size.height > 0.5);
+    NSUndoManager *steps = slot && !textFocused && !_inSheet ? slot->undo_mgr : nil;
+    NSResponder *r = self.window.firstResponder;
+    if (![r isKindOfClass:[NSTextView class]] || ![(NSView *)r isDescendantOf:self.textHost]) return steps;
+    NSUndoManager *typing = r.undoManager;
+    return !steps || (undo ? typing.canUndo : typing.canRedo) ? typing : steps;
+}
+
+/// The hosted fields and controls from top to bottom, one scroll region (a page, the inspector) after the other.
+- (NSArray<BKMacHostedEntry *> *)hostedInOrder {
+    NSMutableArray<NSArray *> *found = [NSMutableArray array];
+    for (NSDictionary *d in @[_hostedTexts, _hostedControls]) {
+        for (BKMacHostedEntry *e in d.allValues) {
+            if (!e.view) continue;
+            CGFloat column = [self scrollEntryAround:e.lastRect].scrollView.frame.origin.x;
+            [found addObject:@[@(column * 1e9 + e.lastRect.origin.y * 1e4 + e.lastRect.origin.x), e]];
+        }
+    }
+    [found sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) { return [a[0] compare:b[0]]; }];
+    NSMutableArray<BKMacHostedEntry *> *entries = [NSMutableArray array];
+    for (NSArray *f in found) [entries addObject:f[1]];
+    return entries;
+}
+
+/// Tab goes through the fields and controls in that order, in a window from the sidebar and the page's list to the search
+/// field, and in a sheet then to its buttons.
+- (NSArray<NSView *> *)keyViewsInOrder {
+    NSView *sidebar = _sidebarMgr.active ? _sidebarMgr.outlineView : nil, *search = _toolbarMgr.searchField;
+    NSMutableArray<NSView *> *views = [NSMutableArray array];
+    if (sidebar) [views addObject:sidebar];
+    if (_pageAsksForKeys) [views addObject:self];
+    for (BKMacHostedEntry *e in [self hostedInOrder]) [views addObject:e.keyView];
+    if (search) [views addObject:search];
+    BKMacHostedSheet *sheet = _inSheet ? _masterCanvas->_sheet : nil;
+    if (sheet) [views addObjectsFromArray:@[sheet.cancel, sheet.confirm]];
+    return views;
+}
+
+/// Linked anew for each Tab, because AppKit links in the parts of its own views.
+- (void)linkKeyViews {
+    NSArray<NSView *> *views = [self keyViewsInOrder];
+    for (NSUInteger i = 0; i < views.count; i++) {
+        NSView *next = views[(i + 1) % views.count];
+        if (views[i].nextKeyView != next) views[i].nextKeyView = next;
+    }
+}
+
+/// Where Shift+Tab goes. AppKit follows these links forwards, but on the way back it passes some fields by.
+- (NSView *)keyViewBefore:(NSView *)view {
+    NSArray<NSView *> *views = [self keyViewsInOrder];
+    NSUInteger at = [views indexOfObjectIdenticalTo:view], n = views.count;
+    if (at == NSNotFound) return nil;
+    for (NSUInteger k = 1; k < n; k++) {
+        NSView *v = views[(at + n - k) % n];
+        if (v.canBecomeKeyView) return v;
+    }
+    return nil;
+}
+
+/// The scroll region a hosted field or control lies in. It may be scrolled out of sight, so only its x counts.
+- (BKMacHostedScrollEntry *)scrollEntryAround:(CGRect)r {
+    for (BKMacHostedScrollEntry *s in _hostedScrolls.allValues) {
+        CGRect f = s.scrollView.frame;
+        if (r.origin.x >= f.origin.x && CGRectGetMaxX(r) <= CGRectGetMaxX(f)) return s;
+    }
+    return nil;
+}
+
+- (BOOL)isScrolledAway:(CGRect)r {
+    NSView *around = [self scrollEntryAround:r].scrollView;
+    return around && !CGRectIntersectsRect(around.frame, r);
+}
+
+/// After Tab: the control that has the keyboard now, if it is one. Fields say so themselves.
+- (void)revealControlWithKeys {
+    NSView *has = [self viewWithKeys];
+    if (!has) return;
+    for (BKMacHostedControlEntry *e in _hostedControls.allValues) if (e.keyView == has) [self revealEntry:e];
+}
+
+/// Scrolls the form so that a field or control that got the focus can be seen.
+- (void)revealEntry:(BKMacHostedEntry *)entry {
+    CGRect r = entry.lastRect;
+    BKMacHostedScrollEntry *s = [self scrollEntryAround:r];
+    CGRect f = s.scrollView.frame;
+    CGFloat below = CGRectGetMaxY(r) + 14.0 - CGRectGetMaxY(f), above = r.origin.y - 14.0 - f.origin.y;
+    CGFloat by = above < 0.0 ? above : (below > 0.0 ? fmin(below, above) : 0.0);
+    if (s && by != 0.0) [self setNativeScrollOffset:s.scrollId offsetX:s.offsetX offsetY:fmax(0.0, s.offsetY + by) animated:NO];
+}
+
+- (uint32_t)pollNativeTextField:(uint32_t)fieldId outFlags:(uint32_t *)outFlags outBuf:(uint8_t *)outBuf cap:(size_t)cap {
+    BKMacHostedTextEntry *e = _hostedTexts[@(fieldId)];
+    if (!e) {
+        if (outFlags) *outFlags = 0u;
+        return 0u;
+    }
+    if ((e.dirtyChanged || e.dirtySubmitted) &&
+        bk_ring_has_unread_field_rev(bk_slot_get(self.bkHandle), fieldId, e.nativeRev)) {
+        if (outFlags) *outFlags = e.isFocused ? 4u : 0u;
+        return 0u;
+    }
+    NSString *value = e.liveText ?: @"";
+    size_t len = [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    uint32_t fl = 0u;
+    if (e.dirtyChanged) fl |= 1u;   // NTF_POLL_CHANGED
+    if (e.dirtySubmitted) fl |= 2u; // NTF_POLL_SUBMITTED
+    if (e.isFocused) fl |= 4u;      // NTF_POLL_FOCUSED
+    fl |= ((e.nativeRev & BK_NTF_POLL_REV_MASK) << BK_NTF_POLL_REV_SHIFT);
+    if (outFlags) *outFlags = fl;
+
+    // Only consume dirty flags when caller reads the buffer (or text is empty) so 2-step probe->copy works!
+    if (outBuf && cap && len) {
+        NSData *utf8 = [value dataUsingEncoding:NSUTF8StringEncoding];
+        memcpy(outBuf, utf8.bytes, MIN(cap, len));
+    }
+    if ((outBuf && cap >= len) || len == 0) {
+        e.dirtyChanged = NO;
+        e.dirtySubmitted = NO;
+    }
+    return (uint32_t)len;
+}
+
+/// Gives a field the keyboard, or takes it back: from any text field for id 0. A sheet covers the fields of its window. An id
+/// without a field that can be seen, and the field that has the keyboard already, change nothing.
+- (void)setNativeTextFocus:(uint32_t)fieldId focused:(BOOL)focused {
+    if (_sheet) { [_sheet.subCanvas setNativeTextFocus:fieldId focused:focused]; return; }
+    BKMacHostedTextEntry *e = _hostedTexts[@(fieldId)];
+    NSView *has = [self viewWithKeys];
+    if (!focused) {
+        BOOL text = [has isKindOfClass:[NSTextField class]] || [has isKindOfClass:[NSTextView class]];
+        if (text && (fieldId == 0u || has == e.keyView)) [self.window makeFirstResponder:_inSheet ? nil : self];
+        return;
+    }
+    if (!e || e.clipView.hidden || has == e.keyView || !e.keyView.acceptsFirstResponder) return;
+    // A sheet that has yet to slide in takes its first responder then
+    if (_inSheet) self.window.initialFirstResponder = e.keyView;
+    [self.window makeFirstResponder:e.keyView];
+}
+
+- (BOOL)isNativeTextFocused:(uint32_t)fieldId {
+    BKMacHostedTextEntry *e = _hostedTexts[@(fieldId)];
+    return e ? e.isFocused : NO;
+}

@@ -1,0 +1,253 @@
+/// How wide a Mac table's columns are: in its header, its rows, its tiles and what can be clicked, as the pane changes.
+namespace bloodkit
+
+priv const TABLE_NAMES: [str; 4] = ["Name", "PID", "Memory", "User"]
+/// Together 620 pt wide, and 240 pt at the least. The PID stays as it is.
+priv const TABLE_WIDTHS: [f32; 4] = [300.0, 60.0, 120.0, 140.0]
+priv const TABLE_MINS: [f32; 4] = [80.0, 60.0, 50.0, 50.0]
+priv const TABLE_LONG_NAME: str = "Chromium Helper (Aperitif Renderer) 0123456789 end"
+
+priv struct TableTest { st: AppController, rt: UiWindowRuntime }
+
+priv fn TableTest.new(w: f32) -> TableTest needs { BkHost } {
+    let rt = UiWindowRuntime.new("Table", "dev.bloodkit.test.table")
+    rt.platform = PLATFORM_MACOS
+    TableTest { st: AppController.create(WindowConfig.headless("Table", w, 600.0)), rt }
+}
+
+/// Draws the table by itself, or with `on_page` below a form, and with `detail` beside an inspector.
+priv fn TableTest.draw(mut t: TableTest, on_page: bool, detail: bool, mins: [f32]) -> UiCollectionPlan needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    inp.viewport_w = t.st.win.width_pt
+    inp.viewport_h = t.st.win.height_pt
+    let app = App.new<str>(move inp)
+    app.destination("p", "Processes", "cpu") { d =>
+        if on_page { d.form { f => f.section("Above") { s => s.text("A block above the table") } } }
+        d.collection("t", 6u64) { c =>
+            for i in 0..4u64 { c.column(TABLE_NAMES[i], TABLE_WIDTHS[i], mins[i]) }
+            c.rows { r =>
+                r.id("r${r.index}")
+                r.cell("Name", TABLE_LONG_NAME)
+                r.cell("PID", "123")
+                r.cell("Memory", "9 MB")
+                r.cell("User", "root")
+            }
+        }
+        if detail { d.detail("i", "Info") { p => p.form { f => f.section("") { s => s.text("Info") } } } }
+    }
+    let _ = ui_render_mac(mut t.rt, mut t.st.win, mut t.st.ctx, app.plan, false)
+    app.plan.destinations[0].root_page.collections[0].clone()
+}
+
+/// The part of each column's heading that can be clicked. One out of sight is 0 wide.
+priv fn TableTest.header(t: TableTest) -> Vec<Rect> {
+    let out: Vec<Rect> = Vec.new()
+    for i in 0..4u64 {
+        let r = Rect.new(0.0, 0.0, 0.0, 0.0)
+        for hr in t.st.ctx.hit_regions { if hr.id == "__bk_ui_tbl_t_col_${i}" { r = hr.rect } }
+        out.push(r)
+    }
+    out
+}
+
+/// How wide the pane is in which every column fits: its rows are 10 pt inside it.
+priv fn TableTest.pane_w(t: TableTest) -> f32 {
+    for hr in t.st.ctx.hit_regions { if hr.id == "t::r0" { return hr.rect.w + 20.0 } }
+    0.0
+}
+
+/// How far the table can be scrolled sideways.
+priv fn TableTest.sideways(t: TableTest) -> f64 {
+    let far: f64 = 0.0
+    for sc in t.rt.scrolls { if sc.mac_x.max_offset_f64 > far { far = sc.mac_x.max_offset_f64 } }
+    far
+}
+
+/// Glyphs in the rows below the header that are cut to exactly this column.
+priv fn table_row_glyphs(ctx: RenderContext, column: Rect) -> u64 {
+    let n = 0u64
+    for g in ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()] {
+        let c = g.clip_rect
+        let k = ctx.scale
+        if (c.x - column.x * k).abs() < 0.1 && (c.z - column.w * k).abs() < 0.1 && c.y >= (column.y + column.h) * k - 0.1 { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn table_columns(mins: [f32]) -> Vec<UiColumnPlan> {
+    let out: Vec<UiColumnPlan> = Vec.new()
+    for i in 0..4u64 { out.push(UiColumnPlan { name: TABLE_NAMES[i].clone(), width: TABLE_WIDTHS[i], min_width: mins[i] }) }
+    out
+}
+
+priv fn table_near(got: [f32], want: [f32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() { if !((got[i] - want[i]).abs() < 0.01) { return false } } // false for NaN too
+    true
+}
+
+priv fn table_sum(widths: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for w in widths { sum = sum + w }
+    sum
+}
+
+/// Letters and digits of the four cells of one row.
+priv fn table_cell_glyphs(i: u64) -> u64 { [45u64, 3u64, 3u64, 4u64][i] }
+
+/// The header, the rows' text and the rows themselves agree on where these columns are, and nothing is cut off.
+priv fn table_agrees(t: TableTest, x: f32, want: [f32]) -> bool {
+    let head = t.header()
+    let left = x
+    for i in 0..4u64 {
+        if (head[i].x - left).abs() > 0.01 || (head[i].w - want[i]).abs() > 0.01 { return false }
+        let n = table_row_glyphs(t.st.ctx, head[i])
+        // Only the long name may end in an ellipsis
+        if i == 0u64 { if n < 6u64 { return false } } else if n != 6u64 * table_cell_glyphs(i) { return false }
+        left = left + want[i]
+    }
+    let rows = 0u64
+    for hr in t.st.ctx.hit_regions {
+        if hr.role != AX_ROLE_ROW || !hr.id.starts_with("t::") { continue }
+        if (hr.rect.x - x).abs() > 0.01 || (hr.rect.w - table_sum(want)).abs() > 0.01 { return false }
+        rows = rows + 1u64
+    }
+    rows == 6u64
+}
+
+test "table columns shrink by the room each can give up, down to their minimum" {
+    let cols = table_columns(TABLE_MINS)
+    for in_page in [false, true] {
+        // 140 pt too many, of the 380 that can go: 220 of the name, 70 of the memory and 90 of the user
+        let (w, total) = ui_mac_resolve_col_widths(cols.view_of(), 480.0, in_page)
+        assert(total == 480.0 && (table_sum(w.view_of()) - 480.0).abs() < 0.01)
+        assert(table_near(w.view_of(), [218.947, 60.0, 94.211, 106.842]))
+        assert(w[1] == 60.0)
+        for i in 0..4u64 { assert(w[i] >= TABLE_MINS[i] && w[i] <= TABLE_WIDTHS[i]) }
+        assert(!mac_table_is_wide(w.view_of(), 500.0))
+
+        // As declared, and at the minimum, when that is just what fits
+        let (all, all_w) = ui_mac_resolve_col_widths(cols.view_of(), 620.0, in_page)
+        assert(all_w == 620.0 && table_near(all.view_of(), TABLE_WIDTHS))
+        let (least, least_w) = ui_mac_resolve_col_widths(cols.view_of(), 240.0, in_page)
+        assert(least_w == 240.0 && table_near(least.view_of(), TABLE_MINS))
+
+        // The first one takes what is left over
+        let (more, more_w) = ui_mac_resolve_col_widths(cols.view_of(), 880.0, in_page)
+        assert(more_w == 880.0 && table_near(more.view_of(), [560.0, 60.0, 120.0, 140.0]))
+    }
+}
+
+test "table columns narrower than their minimums scroll sideways, and in a page still fit" {
+    let cols = table_columns(TABLE_MINS)
+    let (w, total) = ui_mac_resolve_col_widths(cols.view_of(), 180.0, false)
+    assert(total == 240.0 && table_near(w.view_of(), TABLE_MINS))
+    assert(mac_table_is_wide(w.view_of(), 200.0))
+    let (p, page_w) = ui_mac_resolve_col_widths(cols.view_of(), 180.0, true)
+    assert(page_w == 180.0 && table_near(p.view_of(), [60.0, 45.0, 37.5, 37.5]))
+    assert(!mac_table_is_wide(p.view_of(), 200.0))
+}
+
+test "table columns stay finite with no room, no columns and odd widths" {
+    let zero: f32 = 0.0
+    let nan = zero / zero
+    for in_page in [false, true] {
+        let (none, none_w) = ui_mac_resolve_col_widths([], 480.0, in_page)
+        assert(none.len() == 0u64 && none_w == 0.0)
+        for avail in [0.0f32, -20.0] {
+            let (w, total) = ui_mac_resolve_col_widths(table_columns(TABLE_MINS).view_of(), avail, in_page)
+            assert(total == 240.0 && table_near(w.view_of(), TABLE_MINS))
+            let empty = [UiColumnPlan { name: "A", width: 0.0, min_width: 0.0 }]
+            let (z, z_w) = ui_mac_resolve_col_widths(empty, avail, in_page)
+            assert(z_w == 0.0 && z[0] == 0.0)
+        }
+        let odd = [
+            UiColumnPlan { name: "A", width: 100.0, min_width: -5.0 },
+            UiColumnPlan { name: "B", width: 30.0, min_width: 50.0 }, // wider at the least than it wants to be
+            UiColumnPlan { name: "C", width: nan, min_width: nan },
+        ]
+        let (w, total) = ui_mac_resolve_col_widths(odd, 100.0, in_page)
+        assert(total == 100.0 && table_near(w.view_of(), [50.0, 50.0, 0.0]))
+    }
+}
+
+test "a narrow table draws its header, text and rows in the same shrunken columns" {
+    provide { BkHost } {
+        let t = TableTest.new(500.0)
+        let _ = t.draw(false, false, TABLE_MINS)
+        assert(table_agrees(t, 10.0, [218.947, 60.0, 94.211, 106.842]))
+        assert(t.sideways() == 0.0)
+        // 10 pt narrower on both sides in a page
+        let _ = t.draw(true, false, TABLE_MINS)
+        assert(table_agrees(t, 20.0, [207.368, 60.0, 90.526, 102.105]))
+
+        // Minimums that don't fit: by itself the table keeps them and its rows run from edge to edge, with the user out
+        // of sight to the right. In a page they shrink.
+        let mins: [f32; 4] = [200.0, 60.0, 120.0, 140.0]
+        let _ = t.draw(false, false, mins)
+        let head = t.header()
+        assert(head[0].w == 200.0 && head[1].w == 60.0 && head[2].w == 120.0)
+        assert(head[3].x == 390.0 && head[3].w == 110.0)
+        assert(t.sideways() == 40.0)
+        for hr in t.st.ctx.hit_regions { if hr.role == AX_ROLE_ROW && hr.id.starts_with("t::") { assert(hr.rect.x == 0.0 && hr.rect.w == 500.0) } }
+        let _ = t.draw(true, false, mins)
+        let k: f32 = 460.0 / 520.0
+        assert(table_agrees(t, 20.0, [200.0 * k, 60.0 * k, 120.0 * k, 140.0 * k]))
+        window_destroy(t.st.win)
+    }
+}
+
+test "a table's first column shows a long name in all of the width left over, also in a tile" {
+    provide { BkHost } {
+        let t = TableTest.new(900.0)
+        let _ = t.draw(false, false, TABLE_MINS)
+        assert(table_agrees(t, 10.0, [560.0, 60.0, 120.0, 140.0]))
+        let name = t.header()[0]
+        assert(TABLE_LONG_NAME.len() == 50u64)
+        assert(ctx_measure_text(mut t.st.ctx, TABLE_LONG_NAME, 13.0, 400u32, false).w > 300.0 - 18.0) // too long for the declared width
+        assert(table_row_glyphs(t.st.ctx, name) == 6u64 * table_cell_glyphs(0u64))
+
+        let (w, _) = ui_mac_resolve_col_widths(table_columns(TABLE_MINS).view_of(), 880.0, false)
+        let req = ScrollTileRequestC.zero()
+        req.width_pt = 900.0
+        req.height_pt = 256.0
+        ctx_begin_tile(mut t.rt.tile_ctx, t.st.ctx, req)
+        mac_table_row_inset_tile_pad(mut t.rt.tile_ctx, Rect.new(0.0, 28.0, 900.0, 28.0), [TABLE_LONG_NAME, "123", "9 MB", "root"], w.view_of(), 1u64, false, 0.0, 900.0, 0.0)
+        let left: f32 = 10.0
+        for i in 0..4u64 {
+            assert(table_row_glyphs(t.rt.tile_ctx, Rect.new(left, 0.0, w[i], 28.0)) == table_cell_glyphs(i))
+            left = left + w[i]
+        }
+        window_destroy(t.st.win)
+    }
+}
+
+test "a table's columns and tiles follow the inspector as it opens and closes" {
+    provide { BkHost } {
+        let t = TableTest.new(840.0)
+        let _ = t.draw(false, true, TABLE_MINS)
+        let gens: Vec<u64> = Vec.new()
+        for open in [false, true, false] {
+            chrome_set_inspector_open(mut t.rt.chrome, open, false)
+            let col = t.draw(false, true, TABLE_MINS)
+            let pane = t.pane_w()
+            assert(if open { pane > 480.0 && pane < 640.0 } else { pane == 840.0 })
+            let (w, total) = ui_mac_resolve_col_widths(table_columns(TABLE_MINS).view_of(), pane - 20.0, false)
+            assert(total == pane - 20.0)
+            assert(table_agrees(t, 10.0, w.view_of()))
+            if open { assert(w[0] < TABLE_WIDTHS[0] && w[1] == 60.0) } else { assert(w[0] == 500.0) }
+            gens.push(ui_mac_table_tile_gen(7u64, t.st.ctx, col, w.view_of(), pane, 6u64))
+        }
+        assert(gens[0] != gens[1] && gens[0] == gens[2])
+
+        // Other widths draw the tiles again in the same pane and state, and no change leaves them alone
+        let col = t.draw(false, true, TABLE_MINS)
+        let base = ui_mac_table_tile_gen(7u64, t.st.ctx, col, [560.0, 60.0, 120.0, 140.0], 900.0, 6u64)
+        assert(ui_mac_table_tile_gen(7u64, t.st.ctx, col, [560.0, 60.0, 120.0, 140.0], 900.0, 6u64) == base)
+        assert(ui_mac_table_tile_gen(7u64, t.st.ctx, col, [550.0, 70.0, 120.0, 140.0], 900.0, 6u64) != base)
+        assert(ui_mac_table_tile_gen(7u64, t.st.ctx, col, [560.0, 120.0, 60.0, 140.0], 900.0, 6u64) != base)
+        assert(ui_mac_table_tile_gen(7u64, t.st.ctx, col, [559.9, 60.1, 120.0, 140.0], 900.0, 6u64) != base)
+        window_destroy(t.st.win)
+    }
+}

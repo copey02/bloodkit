@@ -1,0 +1,175 @@
+/// Text that has no room, also when it runs from right to left.
+namespace bloodkit
+
+priv const CUT_TEXTS: [str; 15] = [
+    // From right to left, and both ways in one line
+    "האוניברסיטאיות", "والاستقلاليةالكبرى", "שלום עולם, זה טקסט ארוך", "مرحبا بالعالم مرحبا", "File מרחבא name long", "שלום World 123 עולם", "نسخة 2 (final) من الملف",
+    // Marks and emoji that belong to the letter before them
+    "שָׁלוֹם עֲלֵיכֶם חֲבֵרִים", "מִשְׁפָּחָה 👨‍👩‍👧‍👦 שלי 👩🏽‍💻 טוב", "بِسْمِ اللَّهِ الرَّحْمَٰنِ",
+    // A line break inside
+    "שלום עולם\nשורה שנייה ארוכה",
+    // From left to right
+    "Bohemian Rhapsody (2011 Remaster)", "AVAVA To. Ty. WAVE Yo", "日本語のとても長い題名です", "👨‍👩‍👧‍👦 family 👩🏽‍💻 code 🇯🇵🇫🇷",
+]
+
+/// Whether a text may be cut before byte `at`: not inside a character, before a mark or inside an emoji.
+priv fn cut_is_clean(bs: [u8], at: u64) -> bool {
+    if at == 0u64 || at >= bs.len() { return true }
+    let b = bs[at]
+    if (b & 0xC0u8) == 0x80u8 { return false }
+    let next = if at + 1u64 < bs.len() { bs[at + 1u64] } else { 0u8 }
+    // Hebrew points: U+0591 to U+05BD, U+05BF, U+05C1 and U+05C2
+    if b == 0xD6u8 && next >= 0x91u8 && next != 0xBEu8 { return false }
+    if b == 0xD7u8 && (next == 0x81u8 || next == 0x82u8) { return false }
+    // Arabic vowel marks: U+064B to U+0652 and U+0670
+    if b == 0xD9u8 && ((next >= 0x8Bu8 && next <= 0x92u8) || next == 0xB0u8) { return false }
+    // A joiner before or after, and a skin tone
+    if b == 0xE2u8 && next == 0x80u8 && at + 2u64 < bs.len() && bs[at + 2u64] == 0x8Du8 { return false }
+    if at >= 3u64 && bs[at - 3u64] == 0xE2u8 && bs[at - 2u64] == 0x80u8 && bs[at - 1u64] == 0x8Du8 { return false }
+    !(b == 0xF0u8 && next == 0x9Fu8 && at + 3u64 < bs.len() && bs[at + 2u64] == 0x8Fu8 && bs[at + 3u64] >= 0xBBu8)
+}
+
+@tag("metal")
+test "rtl: text is cut to the room it has, whichever way it runs" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Cut", 900.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        let bad = 0u64
+        for t in CUT_TEXTS { for size in [11.0f32, 13.0, 17.0] { for weight in [400u32, 600u32] {
+            ctx_begin_frame(mut ctx, win.handle, 900.0, 200.0, 2.0, true, 0.0, win.prefs)
+            let bs = std.bytes.of_str(t)
+            let full = ctx_measure_text(mut ctx, t, size, weight, false).w
+            let past = 0u64
+            let unused = 0u64
+            let split = 0u64
+            let room: f32 = 2.0
+            while room < full {
+                let cut = BkHost.text_truncate_bytes(win.handle, bs.view_of(), room, size, weight, 0u32).to_u64()
+                let w = if cut == 0u64 { 0.0 } else { ctx_measure_text(mut ctx, bytes_to_str_lossy(bs.view_of(), cut), size, weight, false).w }
+                // Kerning can add a point
+                if w > room + 1.5 { past = past + 1u64 }
+                // The widest here is an emoji, with a space before it
+                if w < room - size * 1.8 { unused = unused + 1u64 }
+                if !cut_is_clean(bs.view_of(), cut) { split = split + 1u64 }
+                room = room + 0.7
+            }
+            if past + unused + split > 0u64 {
+                std.sys.Stdio.eprintln("'${t}' ${size} pt ${weight}: ${past} cuts are too wide, ${unused} leave room unused, ${split} split a character")
+                bad = bad + 1u64
+            }
+        } } }
+        assert(bad == 0u64)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "rtl: a text too long for the line cache is cut the same way" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Cut long", 900.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 900.0, 200.0, 2.0, true, 0.0, win.prefs)
+        for t in ["שלום עולם, זה טקסט ארוך ", "مرحبا بالعالم مرحبا ", "Lorem ipsum dolor sit amet "] {
+            // The cache takes lines of up to 2048 bytes
+            let long = t.clone()
+            while long.len() <= 2048u64 { long = "${long}${long}" }
+            let short = "${t}${t}${t}${t}"
+            let ls = std.bytes.of_str(long)
+            let ss = std.bytes.of_str(short)
+            for room in [40.0f32, 90.0, 155.5] {
+                let a = BkHost.text_truncate_bytes(win.handle, ls.view_of(), room, 13.0, 400u32, 0u32)
+                let b = BkHost.text_truncate_bytes(win.handle, ss.view_of(), room, 13.0, 400u32, 0u32)
+                if a != b || a == 0u32 { std.sys.Stdio.eprintln("'${t}' in ${room}: ${a} bytes of the long text, ${b} of the short one") }
+                assert(a == b && a > 0u32)
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "rtl: no room, or a width that is no number, leaves no text" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Cut edges", 900.0, 200.0))
+        let zero: f32 = 0.0
+        for t in ["שלום עולם", "مرحبا بالعالم", "Lorem ipsum"] {
+            let long = t.clone()
+            while long.len() <= 2048u64 { long = "${long}${long}" }
+            for text in [t.clone(), long] {
+                let bs = std.bytes.of_str(text)
+                for room in [zero, -40.0, 0.5, 1.0, zero / zero] {
+                    assert(BkHost.text_truncate_bytes(win.handle, bs.view_of(), room, 13.0, 400u32, 0u32) == 0u32)
+                }
+                assert(BkHost.text_truncate_bytes(win.handle, bs.view_of(), 1000000.0, 13.0, 400u32, 0u32).to_u64() == text.len())
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+/// Where the title's ink ends, and where it has to: at the value beside it, or at `edge` if the value is on a line of its own.
+/// Only the title has the primary color.
+priv fn cut_row_edges(ctx: RenderContext, edge: f32) -> (f32, f32) {
+    let title = ctx.palette.text_primary
+    let end: f32 = 0.0
+    let bottom: f32 = 0.0
+    for g in ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+        if (g.color.w - title.a).abs() > 0.01 { continue }
+        if (g.rect.x + g.rect.z) / ctx.scale > end { end = (g.rect.x + g.rect.z) / ctx.scale }
+        if (g.rect.y + g.rect.w) / ctx.scale > bottom { bottom = (g.rect.y + g.rect.w) / ctx.scale }
+    }
+    let limit = edge
+    for g in ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+        if (g.color.w - title.a).abs() > 0.01 && g.rect.y / ctx.scale < bottom && g.rect.x / ctx.scale < limit { limit = g.rect.x / ctx.scale }
+    }
+    (end, limit)
+}
+
+@tag("metal")
+test "rtl: a row's title never runs into its value, whichever way it runs" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Cut rows", 402.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        let bad = 0u64
+        for t in CUT_TEXTS { for platform in [PLATFORM_MACOS, PLATFORM_IOS] {
+            let past = 0u64
+            let short = 0u64
+            for step in 0..60u32 {
+                let w = 190.0 + step.to_f32() * 3.5
+                let inp = UiFrameInputs.empty()
+                inp.platform = platform
+                let app = App.new<TestDeclMsg>(move inp)
+                app.page("p", "") { p => p.virtual_list("files", 1u64) { r =>
+                    r.id("f")
+                    r.title("${t} ${t} ${t} ${t}")
+                    r.title_lines(1u32)
+                    r.value("128 KB")
+                    // Without a badge, an iPhone puts the value below a long title
+                    if step % 2u32 == 1u32 { r.badge("star.fill", .Orange) }
+                } }
+                let page = app.plan.destinations[0].root_page.clone()
+                let rt = UiWindowRuntime.new("Cut rows", "dev.bloodkit.test.cut")
+                rt.platform = platform
+                ctx_begin_frame(mut host.ctx, host.win.handle, w, 874.0, 2.0, true, 0.0, host.win.prefs)
+                if platform == PLATFORM_IOS {
+                    let _ = ui_ios_draw_page_surface(mut rt, mut host, page, false)
+                } else {
+                    let row = page.collections[0].sections[0].rows[0].clone()
+                    row.title_lines = -1i32
+                    ui_mac_draw_list_row_visuals(mut host.ctx, SystemColors.fallback(true), Rect.new(0.0, 0.0, w, 34.0), row, (0u32, 0.0, 0.0), false)
+                }
+                // Kerning and smooth edges can add a point each. The text of an iPhone's row ends 36 points before the screen does
+                let edges = cut_row_edges(host.ctx, if platform == PLATFORM_IOS { w - 36.0 } else { w - 12.0 })
+                if edges.0 > edges.1 + 2.0 { past = past + 1u64 }
+                // A title with a line break ends there
+                if !t.contains("\n") && edges.0 < edges.1 - 60.0 { short = short + 1u64 }
+            }
+            if past + short > 0u64 {
+                std.sys.Stdio.eprintln("${if platform == PLATFORM_IOS { "iPhone" } else { "Mac" }} '${t}': at ${past} of 60 widths the title is too long, at ${short} far too short")
+                bad = bad + 1u64
+            }
+        } }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}

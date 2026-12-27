@@ -1,0 +1,482 @@
+namespace bloodkit
+
+// Tests of the dev loop's Blood side. scripts/test-dev-loop.sh runs them in a copy where the real hooks are in.
+
+enum DevTestMsg { Edit, Tap(str) }
+
+struct DevTestWin {
+    tab: str
+    path: NavPath
+    find_a: str
+    find_b: str
+    col_a: str
+    up_a: bool
+    col_b: str
+    up_b: bool
+    sel_a: SelectionSet
+    sel_b: SelectionSet
+    rows: Vec<str>
+    has_other: bool
+    list_id: str
+    pushes: bool
+}
+
+fn dev_test_win() -> DevTestWin {
+    DevTestWin {
+        tab: "a",
+        path: NavPath.new(),
+        find_a: "",
+        find_b: "",
+        col_a: "Name",
+        up_a: true,
+        col_b: "Name",
+        up_b: true,
+        sel_a: SelectionSet.single("r1"),
+        sel_b: SelectionSet.new(),
+        rows: ["r1", "r2", "r3"],
+        has_other: true,
+        list_id: "list",
+        pushes: true,
+    }
+}
+
+fn dev_test_list(mut d: Destination<DevTestMsg>, id: str, rows: Vec<str>, mut col: str, mut up: bool, mut sel: SelectionSet) {
+    d.collection(id, rows.len()) { c =>
+        c.column("Name", 200.0, 100.0)
+        c.column("Date", 100.0, 60.0)
+        c.sort(mut col, mut up)
+        c.with_selection(mut sel) { c =>
+            c.rows { r =>
+                r.id(rows[r.index])
+                r.cell("Name", rows[r.index])
+            }
+        }
+    }
+}
+
+/// The page of an item, as many apps have it: one function for the Mac's inspector and the iPhone's pushed page.
+fn dev_test_item(mut p: Page<DevTestMsg>) {
+    p.toolbar_button("edit", "Edit", "pencil", .Plain, .Edit)
+    p.form { f => f.section("") { s => s.button("remove", "Remove", .Edit) } }
+}
+
+fn dev_test_draw(mut w: DevTestWin, mut app: App<DevTestMsg>) {
+    app.active_destination(mut w.tab)
+    app.nav_path(mut w.path)
+    app.destination("a", "A", "star") { d =>
+        d.search(mut w.find_a, "Search")
+        dev_test_list(mut d, w.list_id, w.rows, mut w.col_a, mut w.up_a, mut w.sel_a)
+        d.detail("item", "Item") { p => dev_test_item(mut p) }
+        if w.pushes && w.path.depth() > 0u64 {
+            d.pushed_page("item_pushed", "Item") { p => dev_test_item(mut p) }
+        }
+    }
+    if w.has_other {
+        app.destination("b", "B", "star") { d =>
+            d.search(mut w.find_b, "Search")
+            dev_test_list(mut d, "list", w.rows, mut w.col_b, mut w.up_b, mut w.sel_b)
+        }
+    }
+}
+
+/// One tick, as the run loops do it. Gives back the settled plan.
+fn dev_test_tick(mut rt: UiWindowRuntime, mut w: DevTestWin, inp: UiFrameInputs) -> UiPlan needs { BkHost } {
+    let cur = inp.clone()
+    let plan = UiPlan.new()
+    for pass in 0..6 {
+        let app = App.new<DevTestMsg>(cur.clone())
+        dev_test_draw(mut w, mut app)
+        plan = move app.plan
+        if app.binding_changed && (pass < 3 || (pass < 5 && ui_dev_giving(rt))) {
+            cur = ui_inputs_again(inp, mut rt)
+            continue
+        }
+        if pass < 5 && ui_dev_restore(mut rt, plan, inp) {
+            cur = ui_inputs_again(inp, mut rt)
+            continue
+        }
+        break
+    }
+    plan
+}
+
+fn dev_test_inputs(compact: bool) -> UiFrameInputs {
+    let inp = UiFrameInputs.empty()
+    inp.platform = if compact { PLATFORM_IOS } else { PLATFORM_MACOS }
+    inp.is_compact = compact
+    inp.pane = "window" // as in a running app: the ids in its plans are keys
+    inp
+}
+
+/// The scroll view of the page `id`
+fn dev_test_scroll(mut rt: UiWindowRuntime, id: str) -> u64 { rt_ensure_scroll(mut rt, "p/${id}\u{1f}${id}::page0") }
+
+/// What a window that was used for a while leaves behind, through JSON as the file has it.
+fn dev_test_used() -> Vec<DevKept> needs { BkHost } {
+    let w = dev_test_win()
+    w.tab = "b"
+    w.path.push("r2", "Two")
+    w.find_b = "r"
+    w.col_b = "Date"
+    w.up_b = false
+    w.sel_a = SelectionSet.new()
+    w.sel_b.select_all(["r2", "r3"])
+    let rt = UiWindowRuntime.new("T", "dev.bloodkit.t")
+    rt.scrolls[dev_test_scroll(mut rt, "a")].mac_y.offset_f64 = 840.0
+    rt.scrolls[dev_test_scroll(mut rt, "b")].mac_y.offset_f64 = 280.0
+    dev_keep(mut rt, dev_test_tick(mut rt, mut w, dev_test_inputs(false)))
+    let json = std.json.encode(DevKeptState { kept: rt.dev.kept.clone() })
+    try { return std.json.decode<DevKeptState>(json)?.kept } catch { _ => () }
+    Vec.new()
+}
+
+fn dev_test_reloaded(kept: Vec<DevKept>) -> UiWindowRuntime needs { BkHost } {
+    let rt = UiWindowRuntime.new("T", "dev.bloodkit.t")
+    rt.dev.kept = kept.clone()
+    dev_start(mut rt)
+    rt
+}
+
+test "dev loop: a reload gives each page its own state back in the first tick" {
+    provide { BkHost } {
+        let rt = dev_test_reloaded(dev_test_used())
+        let w = dev_test_win()
+        let plan = dev_test_tick(mut rt, mut w, dev_test_inputs(false))
+        assert(w.tab == "b" && plan.active_dest_id == "b")
+        assert(w.path.depth() == 1u64 && w.path.top_id() == "r2" && w.path.top_title() == "Two")
+        assert(w.find_a == "" && w.find_b == "r")
+        assert(w.col_a == "Name" && w.up_a && w.col_b == "Date" && !w.up_b)
+        // Nothing was selected on the first page, though the app starts with a row
+        assert(w.sel_a.is_empty())
+        assert(w.sel_b.count() == 2u64 && w.sel_b.contains("r2") && w.sel_b.contains("r3"))
+        assert(plan.destinations[1].root_page.collections[0].sections[0].rows[1].selected)
+        assert(rt.scrolls[dev_test_scroll(mut rt, "a")].mac_y.offset_f64 == 840.0)
+        assert(rt.scrolls[dev_test_scroll(mut rt, "b")].mac_y.offset_f64 == 280.0)
+        // Once is enough: what the person does next stays
+        w.tab = "a"
+        w.sel_b.clear()
+        let _ = dev_test_tick(mut rt, mut w, dev_test_inputs(false))
+        assert(w.tab == "a" && w.sel_b.is_empty())
+    }
+}
+
+test "dev loop: code or rows that are gone leave the app as it starts" {
+    provide { BkHost } {
+        let kept = dev_test_used()
+        // The page is gone
+        let rt = dev_test_reloaded(kept)
+        let w = dev_test_win()
+        w.has_other = false
+        let _ = dev_test_tick(mut rt, mut w, dev_test_inputs(false))
+        assert(w.tab == "a" && w.find_a == "" && w.col_a == "Name")
+        // One of the selected rows is gone, then both
+        let rt2 = dev_test_reloaded(kept)
+        let w2 = dev_test_win()
+        w2.rows = ["r1", "r3"]
+        let _ = dev_test_tick(mut rt2, mut w2, dev_test_inputs(false))
+        assert(w2.sel_b.count() == 1u64 && w2.sel_b.contains("r3"))
+        let rt3 = dev_test_reloaded(kept)
+        let w3 = dev_test_win()
+        w3.rows = ["r1"]
+        w3.sel_b = SelectionSet.single("r1")
+        let _ = dev_test_tick(mut rt3, mut w3, dev_test_inputs(false))
+        assert(w3.sel_b.count() == 1u64 && w3.sel_b.contains("r1"))
+        // The column is gone
+        let i = dev_find(kept, "sort p/b/b/list")
+        kept[i.to_u64()].text = "Size"
+        let rt4 = dev_test_reloaded(kept)
+        let w4 = dev_test_win()
+        let _ = dev_test_tick(mut rt4, mut w4, dev_test_inputs(false))
+        assert(w4.col_b == "Name" && w4.up_b)
+    }
+}
+
+test "dev loop: a pushed page that is gone from the code takes the path back to the page" {
+    provide { BkHost } {
+        let kept = dev_test_used()
+        dev_remove(mut kept, "tab")
+        let rt = dev_test_reloaded(kept)
+        let w = dev_test_win()
+        let _ = dev_test_tick(mut rt, mut w, dev_test_inputs(true))
+        assert(w.path.depth() == 1u64)
+        let rt2 = dev_test_reloaded(kept)
+        let w2 = dev_test_win()
+        w2.pushes = false
+        let _ = dev_test_tick(mut rt2, mut w2, dev_test_inputs(true))
+        assert(w2.path.depth() == 0u64)
+    }
+}
+
+test "dev loop: rows from the network get their selection when they come, unless the person was faster" {
+    provide { BkHost } {
+        let kept = dev_test_used()
+        let rt = dev_test_reloaded(kept)
+        let w = dev_test_win()
+        w.rows = Vec.new()
+        let plan = dev_test_tick(mut rt, mut w, dev_test_inputs(false))
+        assert(w.tab == "b" && w.sel_b.is_empty())
+        // Another reload now must not lose the selection that still waits
+        dev_keep(mut rt, plan)
+        let i = dev_find(rt.dev.kept, "pick p/b/b/list")
+        assert(rt.dev.kept[i.to_u64()].ids.len() == 2u64)
+        // The file says so, and no longer when it is back
+        let told = rt.dev.kept[dev_find(rt.dev.kept, "waiting").to_u64()].ids.clone()
+        assert(told.contains("pick p/b/b/list") && !told.contains("search p/b/b"))
+        w.rows = ["r1", "r2", "r3"]
+        dev_keep(mut rt, dev_test_tick(mut rt, mut w, dev_test_inputs(false)))
+        assert(w.sel_b.count() == 2u64)
+        assert(!rt.dev.kept[dev_find(rt.dev.kept, "waiting").to_u64()].ids.contains("pick p/b/b/list"))
+
+        let rt2 = dev_test_reloaded(kept)
+        let w2 = dev_test_win()
+        w2.rows = Vec.new()
+        let _ = dev_test_tick(mut rt2, mut w2, dev_test_inputs(false))
+        let press = dev_test_inputs(false)
+        press.sidebar_selected_id = "a"
+        let _ = dev_test_tick(mut rt2, mut w2, press)
+        w2.rows = ["r1", "r2", "r3"]
+        let _ = dev_test_tick(mut rt2, mut w2, dev_test_inputs(false))
+        assert(w2.tab == "a" && w2.sel_b.is_empty())
+    }
+}
+
+test "dev loop: a list that was empty at first is scrolled when it has grown" {
+    provide { BkHost } {
+        let rt = dev_test_reloaded(dev_test_used())
+        let w = dev_test_win()
+        let plan = dev_test_tick(mut rt, mut w, dev_test_inputs(false))
+        rt.dev.on = true
+        let k = dev_test_scroll(mut rt, "a")
+        // The scroll view was made with one screen of content and so stands at the top
+        rt.scrolls[k].mac_y.hosted = true
+        rt.scrolls[k].mac_y.offset_f64 = 0.0
+        rt.scrolls[k].mac_y.max_offset_f64 = 0.0
+        dev_scroll_on(mut rt)
+        assert(!rt.scrolls[k].mac_y.pending_set)
+        dev_keep(mut rt, plan)
+        assert(rt.dev.kept[dev_find(rt.dev.kept, "scroll ${rt.scrolls[k].id}").to_u64()].y == 840.0)
+        rt.scrolls[k].mac_y.max_offset_f64 = 5000.0
+        dev_scroll_on(mut rt)
+        assert(rt.scrolls[k].mac_y.pending_set && rt.scrolls[k].mac_y.pending_offset == 840.0)
+        rt.scrolls[k].mac_y.pending_set = false
+        dev_scroll_on(mut rt)
+        assert(!rt.scrolls[k].mac_y.pending_set)
+    }
+}
+
+test "dev loop: a page with lists of rows of their own height comes back to the row at the top of the screen" {
+    provide { BkHost } {
+        let app_st = AppController.create(WindowConfig.headless("Loop", 900.0, 700.0))
+        let rt = UiWindowRuntime.new("Loop", "dev.bloodkit.loop")
+        rt.dev.keeps = true
+        for _ in 0..3 { test_draw_two_lists(mut rt, mut app_st) }
+        let sc = rt.shown_rows[0].sc
+        let id = rt.scrolls[sc].id.clone()
+        // As someone scrolls who looks at everything on the way, to a place in the second list
+        let to = rt.shown_rows[1].top + 3000.0
+        while rt.scrolls[sc].mac_y.offset_f64 < to {
+            rt.scrolls[sc].mac_y.offset_f64 = rt.scrolls[sc].mac_y.offset_f64 + 500.0
+            test_draw_two_lists(mut rt, mut app_st)
+        }
+        dev_keep(mut rt, UiPlan.new())
+        let was = rt.dev.kept[dev_find(rt.dev.kept, "scroll ${id}").to_u64()].clone()
+        assert(was.ids.len() == 3u64 && was.ids[0].ends_with("second") && was.ids[1] != "0")
+
+        // The next start knows no heights
+        let app2 = AppController.create(WindowConfig.headless("Loop", 900.0, 700.0))
+        let rt2 = UiWindowRuntime.new("Loop", "dev.bloodkit.loop")
+        rt2.dev.keeps = true
+        rt2.dev.kept = rt.dev.kept.clone()
+        dev_start(mut rt2)
+        for _ in 0..8 {
+            test_draw_two_lists(mut rt2, mut app2)
+            let k = rt_ensure_scroll(mut rt2, id)
+            rt2.scrolls[k].mac_y.hosted = true
+            dev_scroll_on(mut rt2)
+        }
+        dev_keep(mut rt2, UiPlan.new())
+        let now = rt2.dev.kept[dev_find(rt2.dev.kept, "scroll ${id}").to_u64()].clone()
+        assert(now.ids == was.ids)
+        window_destroy(app_st.win)
+        window_destroy(app2.win)
+    }
+}
+
+test "dev loop: a list on the iPhone draws from the top once and then goes to its place, also after Back" {
+    provide { BkHost } {
+        let kept = dev_test_used()
+        dev_remove(mut kept, "tab")
+        let rt = UiWindowRuntime.new("T", "dev.bloodkit.t")
+        rt.platform = PLATFORM_IOS
+        rt.dev.kept = kept.clone()
+        dev_start(mut rt)
+        rt.dev.on = true
+        let w = dev_test_win()
+        let _ = dev_test_tick(mut rt, mut w, dev_test_inputs(true))
+        let k = dev_test_scroll(mut rt, "a")
+        assert(w.path.depth() == 1u64)
+        assert(rt.scrolls[k].ios_y.offset_y_f64 == 0.0)
+        // The pushed page is in front and the list has no scroll view yet. The person goes back
+        dev_scroll_on(mut rt)
+        assert(!rt.scrolls[k].ios_y.pending_set_offset)
+        let back = dev_test_inputs(true)
+        back.nav_popped = true
+        let _ = dev_test_tick(mut rt, mut w, back)
+        rt.scrolls[k].ios_y.hosted = true
+        rt.scrolls[k].ios_y.max_scroll = 5000.0
+        dev_scroll_on(mut rt)
+        assert(rt.scrolls[k].ios_y.pending_set_offset && rt.scrolls[k].ios_y.pending_offset_y == 840.0)
+    }
+}
+
+test "dev loop: the form of a sheet forgets its place, a page whose name ends with sheet doesn't" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("T", "dev.bloodkit.t")
+        let app = App.new<DevTestMsg>(dev_test_inputs(false))
+        app.page("time_sheet", "Hours") { p => dev_test_item(mut p) }
+        let page = app.plan.destinations[0].root_page.clone()
+        let form = ui_page_scroll_id(page)
+        for id in [form.clone(), "__bk_mac_sheet_form", "__bk_ios_sheet_form"] { rt.scrolls[rt_ensure_scroll(mut rt, id)].mac_y.offset_f64 = 300.0 }
+        dev_keep(mut rt, app.plan)
+        let i = dev_find(rt.dev.kept, "scroll ${form}")
+        assert(i >= 0i64 && rt.dev.kept[i.to_u64()].y == 300.0)
+        for e in rt.dev.kept { assert(!e.key.contains("__bk_")) }
+    }
+}
+
+struct DevTestPage { find: str, col: str, up: bool, sel: SelectionSet }
+
+fn dev_test_page(find: str, col: str, up: bool, row: str) -> DevTestPage {
+    DevTestPage { find: find.clone(), col: col.clone(), up, sel: if row.len() > 0u64 { SelectionSet.single(row) } else { SelectionSet.new() } }
+}
+
+fn dev_test_same(mut p: Page<DevTestMsg>, mut st: DevTestPage) {
+    p.search(mut st.find, "Search")
+    p.collection("list", 3u64) { c =>
+        c.column("Name", 200.0, 100.0)
+        c.column("Date", 100.0, 60.0)
+        c.sort(mut st.col, mut st.up)
+        c.with_selection(mut st.sel) { c => c.rows { r => r.id("r${r.index}"); r.cell("Name", "x") } }
+    }
+}
+
+/// Two pages, an inspector and two pushed levels, whose page and list all have the same id where the app may do that.
+fn dev_test_same_draw(mut w: Vec<DevTestPage>, inp: UiFrameInputs) -> App<DevTestMsg> {
+    let app = App.new<DevTestMsg>(inp.clone())
+    app.destination("x", "X", "star") { d =>
+        dev_test_same(mut d.root, mut w[0])
+        d.detail("x", "X") { p => dev_test_same(mut p, mut w[1]) }
+        d.pushed_page("x", "X") { p => dev_test_same(mut p, mut w[2]) }
+        d.pushed_page("x", "X") { p => dev_test_same(mut p, mut w[3]) }
+    }
+    app.destination("y", "Y", "star") { d => dev_test_same(mut d.root, mut w[4]) }
+    app
+}
+
+test "dev loop: pages, panes and levels with the same ids each get their own state back" {
+    provide { BkHost } {
+        let used: Vec<DevTestPage> = Vec.new()
+        used.push(dev_test_page("one", "Date", true, "r0"))
+        used.push(dev_test_page("two", "Name", false, "r1"))
+        used.push(dev_test_page("three", "Date", false, "r2"))
+        used.push(dev_test_page("four", "Name", true, ""))
+        used.push(dev_test_page("five", "Date", true, "r1"))
+        let inp = dev_test_inputs(false)
+        let kept: Vec<DevKept> = Vec.new()
+        dev_keep_plan(mut kept, dev_test_same_draw(mut used, inp).plan)
+        try { kept = std.json.decode<DevKeptState>(std.json.encode(DevKeptState { kept: kept.clone() }))?.kept } catch { _ => assert(false) }
+
+        let fresh: Vec<DevTestPage> = Vec.new()
+        for _ in 0..5 { fresh.push(dev_test_page("", "Name", true, "r0")) }
+        let rt = dev_test_reloaded(kept)
+        let first = dev_test_same_draw(mut fresh, inp)
+        assert(ui_dev_restore(mut rt, first.plan, inp))
+        let again = dev_test_same_draw(mut fresh, ui_inputs_again(inp, mut rt))
+        assert(again.binding_changed && rt.dev.waiting.len() == 0u64)
+        for i in 0..5 {
+            assert(fresh[i].find == used[i].find && fresh[i].col == used[i].col && fresh[i].up == used[i].up)
+            assert(fresh[i].sel.count() == used[i].sel.count())
+            for id in used[i].sel.ids() { assert(fresh[i].sel.contains(id)) }
+        }
+        let dev = UiDev.new()
+        dev_check_plan(mut dev, again.plan, PLATFORM_IOS, 1u64, true, true)
+        assert(dev.warned.len() == 0u64)
+    }
+}
+
+test "dev loop: only the first window keeps anything, and only when dev.sh started the app" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("T", "dev.bloodkit.t")
+        ui_dev_open(mut rt, true)
+        assert(!rt.dev.on && !rt.dev.keeps && !rt.dev.warns)
+    }
+}
+
+fn dev_test_warnings(mut w: DevTestWin, compact: bool, detail: bool) -> Vec<str> needs { BkHost } {
+    let rt = UiWindowRuntime.new("T", "dev.bloodkit.t")
+    rt.platform = if compact || !detail { PLATFORM_IOS } else { PLATFORM_MACOS }
+    for _ in 0..4 {
+        let plan = dev_test_tick(mut rt, mut w, dev_test_inputs(compact))
+        dev_check_plan(mut rt.dev, plan, rt.platform, rt.state_gen, detail, rt.platform == PLATFORM_IOS)
+    }
+    rt.dev.warned.clone()
+}
+
+test "dev loop: one function for the inspector and the pushed page is no mistake" {
+    provide { BkHost } {
+        let w = dev_test_win()
+        w.path.push("r2", "Two")
+        assert(dev_test_warnings(mut w, false, true).len() == 0u64) // the Mac shows the inspector
+        assert(dev_test_warnings(mut w, true, false).len() == 0u64) // the iPhone shows the pushed page
+    }
+}
+
+test "dev loop: a click may change an id, a frame may not" {
+    provide { BkHost } {
+        let dev = UiDev.new()
+        let w = dev_test_win()
+        let rt = UiWindowRuntime.new("T", "dev.bloodkit.t")
+        for i in 0u64..8u64 {
+            w.list_id = "folder_${i}"
+            dev_check_plan(mut dev, dev_test_tick(mut rt, mut w, dev_test_inputs(false)), PLATFORM_MACOS, i + 1u64, true, false)
+        }
+        assert(dev.warned.len() == 0u64)
+        for i in 0u64..4u64 {
+            w.list_id = "again_${i}"
+            dev_check_plan(mut dev, dev_test_tick(mut rt, mut w, dev_test_inputs(false)), PLATFORM_MACOS, 9u64, true, false)
+        }
+        assert(dev.warned.len() == 1u64 && dev.warned[0] == "list_id_changes")
+    }
+}
+
+test "dev loop: real mistakes are told, each once" {
+    provide { BkHost } {
+        let app = App.for_test<DevTestMsg>()
+        app.destination("a", "A", "star") { d =>
+            d.toolbar_button("save", "Save", "star", .Plain, .Edit)
+            d.collection("list", 3u64) { c =>
+                c.column("Name", 100.0, 50.0)
+                c.rows { r =>
+                    r.id(if r.index < 2u64 { "same" } else { "" })
+                    r.cell("Nam", "x")
+                    r.swipe_trailing("", "", .Plain, .Red, .Edit)
+                }
+            }
+            // The same id as in the toolbar is no mistake, but two buttons of one form are
+            d.detail("item", "Item") { p => p.form { f => f.section("") { s => s.button("save", "Save", .Edit); s.button("undo", "One", .Edit) }
+                                                    f.section("") { s => s.button("undo", "Two", .Edit) } } }
+        }
+        app.destination("a", "Again", "star") { d => d.empty_state_plain("star", "", "") }
+        let dev = UiDev.new()
+        dev_check_plan(mut dev, app.plan, PLATFORM_MACOS, 1u64, true, false)
+        dev_check_plan(mut dev, app.plan, PLATFORM_MACOS, 1u64, true, false)
+        for key in ["two controls in the detail of a have the id \"undo\"", "two destinations in the app have the id \"a\"", "dup_row list same", "no_row_id list", "no_column list Nam", "empty_swipe list"] {
+            let found = 0u64
+            for i in 0..dev.warned.len() { if dev.warned[i].starts_with(key) { found = found + 1u64 } }
+            assert(found == 1u64)
+        }
+        assert(dev.warned.len() == 6u64)
+        dev_check_effect(mut dev, UI_FX_QUIT)
+        assert(dev.warned.len() == 7u64)
+    }
+}

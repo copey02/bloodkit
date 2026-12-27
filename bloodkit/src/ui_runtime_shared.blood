@@ -1,0 +1,210 @@
+namespace bloodkit
+
+// ----------------------------------------------------------------------------
+// 4. Shared Helpers (Plan Lookup, Cell Lookup, Canvas Drawing, Photo Loading)
+// ----------------------------------------------------------------------------
+
+pub fn ui_find_active_dest(plan: UiPlan, for_mac: bool) -> i64 {
+    let first_vis: i64 = -1i64
+    for i in 0..plan.destinations.len() {
+        let d = plan.destinations[i]
+        if for_mac && d.ios_only { continue }
+        if !for_mac && d.sidebar_only { continue }
+        if first_vis < 0i64 { first_vis = i.to_i64() }
+        if d.id == plan.active_dest_id { return i.to_i64() }
+    }
+    first_vis
+}
+
+/// The page a destination shows on the Mac: the last one pushed, or its own.
+priv fn ui_mac_top_page(dest: UiDestinationPlan) -> UiPagePlan {
+    let n = dest.pushed_pages.len()
+    if n > 0u64 { dest.pushed_pages[n - 1u64].clone() } else { dest.root_page.clone() }
+}
+
+/// Forgets how far down the scroll view `id` was, so what it shows next opens at its top.
+priv fn ui_forget_scroll(mut rt: UiWindowRuntime, id: str) {
+    for si in 0..rt.scrolls.len() {
+        if rt.scrolls[si].id == id {
+            rt.scrolls[si].mac_x = ScrollAxisState.new()
+            rt.scrolls[si].mac_y = ScrollAxisState.new()
+            rt.scrolls[si].ios_y = TouchScrollState.new()
+            rt.scrolls[si].lists = Vec.new()
+            rt.scrolls[si].land = 0.0
+            rt.scrolls[si].fly_until = 0.0
+            rt.scrolls[si].away = false
+        }
+    }
+}
+
+/// The same for the page whose scroll view is `id`, with the heights of its rows.
+priv fn ui_forget_page(mut rt: UiWindowRuntime, id: str) {
+    let none: Vec<str> = Vec.new()
+    rt_forget_heights(mut rt, id, none.view_of())
+    ui_forget_scroll(mut rt, id)
+}
+
+/// Forgets how far down a page was when it is popped, so it opens at its top the next time.
+priv fn ui_forget_popped_pages(mut rt: UiWindowRuntime, dest: UiDestinationPlan) {
+    let now: Vec<str> = Vec.new()
+    for i in 0..dest.pushed_pages.len() { now.push(ui_page_scroll_id(dest.pushed_pages[i])) }
+    if rt.shown_dest_id == dest.id {
+        for i in 0..rt.shown_pushed.len() {
+            if i < now.len() && now[i] == rt.shown_pushed[i] { continue }
+            let popped = rt.shown_pushed[i].clone()
+            ui_forget_page(mut rt, popped)
+        }
+    }
+    rt.shown_dest_id = dest.id.clone()
+    rt.shown_pushed = move now
+}
+
+pub fn ui_row_cell_value(row: UiRowPlan, col_name: str, col_idx: u64) -> str {
+    for i in 0..row.cells.len() {
+        if row.cells[i].col_name == col_name {
+            return row.cells[i].text.clone()
+        }
+    }
+    // Fallback if caller set title/subtitle/value without explicit cells
+    if col_idx == 0u64 { return row.title.clone() }
+    if col_idx == 1u64 { return if row.value.len() > 0u64 { row.value.clone() } else { row.subtitle.clone() } }
+    ""
+}
+
+priv fn ui_build_menu_builder(options: [UiMenuOptionPlan]) -> ContextMenuBuilder {
+    let mb = ContextMenuBuilder.new()
+    for i in 0..options.len() {
+        let o = options[i].clone()
+        if o.is_separator {
+            ctx_menu_separator(mut mb)
+        } else {
+            ctx_menu_item_ex(mut mb, o.item_id, o.label, o.symbol, o.checked, o.destructive, o.disabled)
+        }
+    }
+    mb
+}
+
+/// `app.tint`: colours Apple's controls, and `palette.accent` for what this frame draws itself.
+/// A frame that stops calling it goes back to `fx.set_tint_color`'s colour, or to none.
+priv fn ui_apply_tint(mut rt: UiWindowRuntime, mut win: Window, plan: UiPlan) needs { BkHost } {
+    if !plan.has_tint && !rt.had_tint { return }
+    rt.had_tint = plan.has_tint
+    let tint = if plan.has_tint { plan.tint } else { rt.fx_tint }
+    window_set_tint_color(win.handle, tint)
+    if tint.a > 0.001 {
+        win.prefs.accent_r = tint.r
+        win.prefs.accent_g = tint.g
+        win.prefs.accent_b = tint.b
+    } else {
+        // Use the restored system accent in this frame, before the next appearance event.
+        let prefs = host_get_prefs(win.handle)
+        win.prefs.accent_r = prefs.accent_r
+        win.prefs.accent_g = prefs.accent_g
+        win.prefs.accent_b = prefs.accent_b
+    }
+}
+
+/// The accent colour for shapes, icons and text. Like SwiftUI's `.tint` it stays when the window goes to the back;
+/// `palette.accent` turns grey then, as buttons do.
+priv fn ui_shape_accent(ctx: RenderContext) -> Color {
+    Color.rgb(ctx.prefs.accent_r, ctx.prefs.accent_g, ctx.prefs.accent_b)
+}
+
+/// The colour of a shape, icon or bar. On the iPhone `.Default` is the tint, as an icon or a chart in SwiftUI has it when
+/// nobody gave it a colour.
+priv fn ui_shape_tint(ctx: RenderContext, t: UiTint, sys: SystemColors) -> Color {
+    if t is .Default && ctx.is_ios_platform { return ui_shape_accent(ctx) }
+    ui_resolve_tint(t, sys, ui_shape_accent(ctx))
+}
+
+/// `ctx_add_text_truncated` can end a point or two past the width it gets, and draws its `...` even where that has no room.
+/// The edge of the canvas would clip it there, so this cuts again until all of it is within `c.w`. A text that runs from right
+/// to left can end far past it at every cut, and then only the `...` is drawn.
+priv fn ui_draw_canvas_text_fit(mut ctx: RenderContext, layer: u32, c: UiCanvasDraw, x: f32, y: f32, col: Color) needs { BkHost } {
+    if text_first_line(c.text) is .Some(line) {
+        // Its first line may fit where the dots alone, or `ctx_add_text_truncated`, have no room
+        if ctx_measure_text(mut ctx, line, c.font_size, c.weight, false).w <= c.w {
+            ctx_push_decorative(mut ctx)
+            let size = ctx_add_text(mut ctx, layer, line, x, y, c.font_size, c.weight, false, col, VIBRANCY_NONE)
+            ctx_pop_decorative(mut ctx)
+            if ctx.a11y_decorative_depth == 0u32 { ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(x, y, size.w, size.h), c.text) }
+            return
+        }
+    } else if ctx_measure_text(mut ctx, c.text, c.font_size, c.weight, false).w <= c.w {
+        let _ = ctx_add_text(mut ctx, layer, c.text, x, y, c.font_size, c.weight, false, col, VIBRANCY_NONE)
+        return
+    }
+    let dots = ctx_measure_text(mut ctx, "...", c.font_size, c.weight, false).w
+    // Written this way round, a width that is no number has no room either
+    if !(dots <= c.w) { return }
+    let li = clamp_l(layer)
+    let glyphs = ctx.glyph_layers[li].len()
+    let hits = ctx.hit_regions.len()
+    let room = c.w
+    for _ in 0..8u32 {
+        if room <= dots { break }
+        let w = ctx_add_text_truncated(mut ctx, layer, c.text, x, y, room, c.font_size, c.weight, false, col, VIBRANCY_NONE)
+        if w > 0.0 && w <= c.w { return }
+        ctx.glyph_layers[li].truncate(glyphs)
+        ctx.hit_regions.truncate(hits)
+        // It draws nothing in 4 points or less
+        if w <= 0.0 { break }
+        // The host keeps its cuts by the half point
+        room = room - (w - c.w) - 0.5
+    }
+    // VoiceOver still reads the whole text
+    ctx_push_decorative(mut ctx)
+    let size = ctx_add_text(mut ctx, layer, "...", x, y, c.font_size, c.weight, false, col, VIBRANCY_NONE)
+    ctx_pop_decorative(mut ctx)
+    if ctx.a11y_decorative_depth == 0u32 { ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(x, y, size.w, size.h), c.text) }
+}
+
+priv fn ui_draw_canvas_cmds(mut ctx: RenderContext, layer: u32, r: Rect, cmds: [UiCanvasDraw], sys: SystemColors) needs { BkHost } {
+    ctx_push_clip(mut ctx, r)
+    for i in 0..cmds.len() {
+        let c = cmds[i].clone()
+        let col = ui_shape_tint(ctx, c.tint, sys)
+        if c.kind == UI_CV_RECT {
+            ctx_add_rect(mut ctx, layer, Rect.new(r.x + c.x, r.y + c.y, c.w, c.h), col, c.radius, 0.0, Color.clear())
+        } else if c.kind == UI_CV_LINE {
+            let x1 = r.x + c.x
+            let y1 = r.y + c.y
+            let x2 = r.x + c.w
+            let y2 = r.y + c.h
+            let st = if c.stroke > 0.5 { c.stroke } else { 1.5 }
+            let dx = x2 - x1
+            let dy = y2 - y1
+            let dist = (dx * dx + dy * dy).sqrt()
+            if dist <= 0.5 {
+                ctx_add_rect(mut ctx, layer, Rect.new(x1 - st * 0.5, y1 - st * 0.5, st, st), col, st * 0.5, 0.0, Color.clear())
+            } else if dy.abs() < 0.5 {
+                let lx = if x1 < x2 { x1 } else { x2 }
+                ctx_add_rect(mut ctx, layer, Rect.new(lx, y1 - st * 0.5, dx.abs(), st), col, st * 0.5, 0.0, Color.clear())
+            } else if dx.abs() < 0.5 {
+                let ly = if y1 < y2 { y1 } else { y2 }
+                ctx_add_rect(mut ctx, layer, Rect.new(x1 - st * 0.5, ly, st, dy.abs()), col, st * 0.5, 0.0, Color.clear())
+            } else {
+                let steps = (dist / (st * 0.65)).to_u64()
+                let n = if steps < 2u64 { 2u64 } else if steps > 200u64 { 200u64 } else { steps }
+                for si in 0..=n {
+                    let t = si.to_f32() / n.to_f32()
+                    let px = x1 + dx * t
+                    let py = y1 + dy * t
+                    ctx_add_rect(mut ctx, layer, Rect.new(px - st * 0.5, py - st * 0.5, st, st), col, st * 0.5, 0.0, Color.clear())
+                }
+            }
+        } else if c.kind == UI_CV_CIRCLE {
+            let d = c.radius * 2.0
+            ctx_add_rect(mut ctx, layer, Rect.new(r.x + c.x - c.radius, r.y + c.y - c.radius, d, d), col, c.radius, 0.0, Color.clear())
+        } else if c.kind == UI_CV_TEXT {
+            let _ = ctx_add_text(mut ctx, layer, c.text, r.x + c.x, r.y + c.y, c.font_size, c.weight, false, col, VIBRANCY_NONE)
+        } else if c.kind == UI_CV_TEXT_RIGHT || c.kind == UI_CV_TEXT_CENTER {
+            let w = ctx_measure_text(mut ctx, c.text, c.font_size, c.weight, false).w
+            let x = c.x - (if c.kind == UI_CV_TEXT_RIGHT { w } else { w * 0.5 })
+            let _ = ctx_add_text(mut ctx, layer, c.text, r.x + x, r.y + c.y, c.font_size, c.weight, false, col, VIBRANCY_NONE)
+        } else if c.kind == UI_CV_TEXT_FIT {
+            ui_draw_canvas_text_fit(mut ctx, layer, c, r.x + c.x, r.y + c.y, col)
+        }
+    }
+    ctx_pop_clip(mut ctx)
+}

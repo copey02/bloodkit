@@ -1,0 +1,212 @@
+/// Viscous dripping blood physics, glossy header drip canopy, and Mode 10 refractive Blood Crucible.
+namespace crimson
+
+priv fn d_clamp(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+/// Advances the dripping tendrils, gravity-accelerated falling droplets, and Crucible metaballs.
+pub fn step_blood_physics(mut st: StudioState, dt: f32, viewport_h: f32) -> bool {
+    let moving = false
+    if st.toast_ttl > 0.0 {
+        st.toast_ttl = st.toast_ttl - dt.to_f64()
+        if st.toast_ttl < 0.0 { st.toast_ttl = 0.0; st.toast_msg = "" }
+        moving = true
+    }
+
+    if !st.drips_enabled { return moving }
+    moving = true
+
+    let rate = 0.45 + st.drip_rate * 1.45
+    let grav = 220.0 + (1.0 - st.viscosity) * 340.0
+    let max_drop_y = if viewport_h > 220.0 { viewport_h - 48.0 } else { 520.0 }
+
+    for i in 0..st.tendrils.len() {
+        let tr = st.tendrils[i]
+        tr.phase = tr.phase + dt * tr.speed * rate
+        let swell = (tr.phase.sin() * 0.5 + 0.5)
+        let target_len = tr.base_len * (0.78 + swell * 0.58)
+        tr.cur_len = tr.cur_len + (target_len - tr.cur_len) * d_clamp(dt * 4.5, 0.0, 1.0)
+
+        if tr.drop_active {
+            tr.drop_vy = tr.drop_vy + grav * dt
+            tr.drop_y = tr.drop_y + tr.drop_vy * dt
+            if tr.drop_y > max_drop_y {
+                tr.drop_active = false
+                tr.splash_age = 0.0
+                tr.splash_y = max_drop_y
+                tr.cur_len = tr.base_len * 0.62
+            }
+        } else {
+            // Detach a new viscous blood droplet whenever tendril reaches peak swell
+            if swell > 0.96 && tr.cur_len > tr.base_len * 1.05 {
+                tr.drop_active = true
+                tr.drop_y = 52.0 + tr.cur_len
+                tr.drop_vy = 28.0 + (1.0 - st.viscosity) * 35.0
+                tr.drop_r = tr.width * 0.54
+                tr.cur_len = tr.base_len * 0.68
+            }
+        }
+
+        if tr.splash_age < 1.2 {
+            tr.splash_age = tr.splash_age + dt
+        }
+        st.tendrils[i] = tr
+    }
+
+    if st.active_view == VIEW_CRUCIBLE && st.crucible_inited {
+        let _ = bloodkit.liquid_sim_step(mut st.crucible_sim, dt, st.crucible_rect)
+        // Add gentle downward viscous pull + top-ledge refilling so droplets continually drip & fuse!
+        let r = st.crucible_rect
+        for i in 0..st.crucible_sim.orbs.len() {
+            if i.to_i64() == st.crucible_sim.dragged_idx { continue }
+            let o = st.crucible_sim.orbs[i]
+            if i >= 3u64 {
+                // Free-dripping crimson orbs slowly descend under viscous gravity, then cycle back to the top rim
+                o.vy = o.vy + (36.0 + (1.0 - st.viscosity) * 65.0) * dt
+                if o.y > r.y + r.h - o.radius_pt - 18.0 {
+                    bloodkit.liquid_sim_spawn_ripple(mut st.crucible_sim, o.x, r.y + r.h - 24.0, 0.85)
+                    o.y = r.y + 42.0
+                    o.vy = 18.0
+                    o.jiggle_amp = 0.24
+                }
+            } else {
+                // Top ceiling blood reservoir pools gently sway along the upper ledge
+                let anchor_x = r.x + r.w * (0.24 + i.to_f32() * 0.26)
+                let anchor_y = r.y + 44.0
+                o.vx = o.vx + (anchor_x - o.x) * 4.2 * dt
+                o.vy = o.vy + (anchor_y - o.y) * 5.0 * dt
+            }
+            st.crucible_sim.orbs[i] = o
+        }
+    }
+
+    moving
+}
+
+/// Renders the glossy, viscous dripping crimson blood canopy hugging the top window edge
+/// on LAYER_CARD_OVERLAYS so floating Liquid Glass pills & Inspector optically refract the crimson drips!
+pub fn draw_dripping_blood_canopy(mut ctx: bloodkit.RenderContext, st: StudioState, width_pt: f32) {
+    if !st.drips_enabled { return }
+
+    let layer = bloodkit.LAYER_CARD_OVERLAYS
+    let dark_crimson = bloodkit.shift_oklab_lightness(st.crimson_accent, -0.26)
+    let mid_crimson  = st.crimson_accent
+    let bright_ruby  = bloodkit.shift_oklab_lightness(st.crimson_accent, 0.10)
+    let wet_spec     = bloodkit.Color.rgba(1.0, 0.84, 0.87, if ctx.is_light_mode { 0.72 } else { 0.58 })
+    let drip_shadow  = bloodkit.Color.rgba(0.18, 0.0, 0.03, if ctx.is_light_mode { 0.22 } else { 0.48 })
+
+    // Thin glossy crimson meniscus rim along the very top edge of the window
+    bloodkit.ctx_add_gradient(
+        mut ctx, layer,
+        bloodkit.Rect.new(0.0, 0.0, width_pt, 6.0),
+        dark_crimson, mid_crimson, 0.0, 0.0, 0.0, bloodkit.Color.clear()
+    )
+
+    for i in 0..st.tendrils.len() {
+        let tr = st.tendrils[i]
+        let cx = tr.x_frac * width_pt
+        if cx < 88.0 { continue }
+
+        let stem_w = tr.width * 0.58
+        let stem_r = bloodkit.Rect.new(cx - stem_w * 0.5, 2.0, stem_w, tr.cur_len)
+        let bulb_d = tr.width * 1.15
+        let bulb_h = tr.width * 1.36
+        let bulb_r = bloodkit.Rect.new(cx - bulb_d * 0.5, tr.cur_len - bulb_h * 0.56, bulb_d, bulb_h)
+
+        bloodkit.ctx_add_shadow(mut ctx, layer, bulb_r, bulb_d * 0.5, 4.5, 2.5, drip_shadow, false)
+
+        // Tapered upper pool shoulder
+        let shoulder = bloodkit.Rect.new(cx - tr.width * 1.05, 0.0, tr.width * 2.1, 10.5)
+        bloodkit.ctx_add_gradient(mut ctx, layer, shoulder, dark_crimson, mid_crimson, 5.25, 0.0, 0.0, bloodkit.Color.clear())
+
+        // Viscous stem + bulbous tip
+        bloodkit.ctx_add_gradient(mut ctx, layer, stem_r, dark_crimson, mid_crimson, stem_w * 0.5, 0.0, 0.0, bloodkit.Color.clear())
+        bloodkit.ctx_add_gradient(mut ctx, layer, bulb_r, mid_crimson, bright_ruby, bulb_d * 0.5, 0.0, 0.5, bloodkit.Color.rgba(1.0, 0.45, 0.52, 0.28))
+
+        // Glossy wet specular crescent on each hanging bead
+        let spec_r = bloodkit.Rect.new(bulb_r.x + bulb_d * 0.22, bulb_r.y + bulb_h * 0.22, bulb_d * 0.26, bulb_h * 0.34)
+        bloodkit.ctx_add_rect(mut ctx, layer, spec_r, wet_spec, spec_r.w * 0.5, 0.0, bloodkit.Color.clear())
+
+        // Falling detached droplet (velocity-stretched glossy ruby teardrop)
+        if tr.drop_active {
+            let stretch = 1.0 + d_clamp(tr.drop_vy * 0.0028, 0.0, 0.72)
+            let dw = tr.drop_r * 1.85
+            let dh = tr.drop_r * 2.1 * stretch
+            let dr = bloodkit.Rect.new(cx - dw * 0.5, tr.drop_y - dh * 0.5, dw, dh)
+            bloodkit.ctx_add_shadow(mut ctx, layer, dr, dw * 0.5, 5.0, 3.0, drip_shadow, false)
+            bloodkit.ctx_add_gradient(mut ctx, layer, dr, dark_crimson, bright_ruby, dw * 0.5, 0.0, 0.5, bloodkit.Color.rgba(1.0, 0.55, 0.60, 0.32))
+            let ds = bloodkit.Rect.new(dr.x + dw * 0.22, dr.y + dh * 0.26, dw * 0.24, dh * 0.28)
+            bloodkit.ctx_add_rect(mut ctx, layer, ds, wet_spec, ds.w * 0.5, 0.0, bloodkit.Color.clear())
+        }
+
+        // Subtle impact ripple ring at bottom of drop lane
+        if tr.splash_age < 0.85 {
+            let t = tr.splash_age / 0.85
+            let rw = 8.0 + t * 34.0
+            let rh = 3.0 + t * 8.0
+            let alpha = (1.0 - t) * (1.0 - t) * 0.55
+            let sr = bloodkit.Rect.new(cx - rw * 0.5, tr.splash_y - rh * 0.5, rw, rh)
+            bloodkit.ctx_add_rect(mut ctx, layer, sr, bloodkit.Color.clear(), rh * 0.5, 1.25, bloodkit.color_with_alpha(bright_ruby, alpha))
+        }
+    }
+}
+
+/// Renders the interactive Mode 10 Refractive Crimson Blood Crucible (10-orb metaball glass + ripples).
+pub fn draw_blood_crucible(mut st: StudioState, mut ctx: bloodkit.RenderContext, area: bloodkit.Rect) needs { bloodkit.BkHost } {
+    st.crucible_rect = area
+    if !st.crucible_inited {
+        st.crucible_inited = true
+        st.crucible_sim.orbs.clear()
+        // 3 top reservoir pools + 5 dripping/fusing crimson metaball drops
+        st.crucible_sim.orbs.push(bloodkit.LiquidOrb.new(area.x + area.w * 0.24, area.y + 44.0, 56.0, 28.0, 26.0))
+        st.crucible_sim.orbs.push(bloodkit.LiquidOrb.new(area.x + area.w * 0.50, area.y + 44.0, 68.0, 30.0, 28.0))
+        st.crucible_sim.orbs.push(bloodkit.LiquidOrb.new(area.x + area.w * 0.76, area.y + 44.0, 54.0, 28.0, 26.0))
+        st.crucible_sim.orbs.push(bloodkit.LiquidOrb.new(area.x + area.w * 0.30, area.y + 135.0, 32.0, 42.0, 30.0))
+        st.crucible_sim.orbs.push(bloodkit.LiquidOrb.new(area.x + area.w * 0.52, area.y + 215.0, 38.0, 46.0, 34.0))
+        st.crucible_sim.orbs.push(bloodkit.LiquidOrb.new(area.x + area.w * 0.70, area.y + 150.0, 30.0, 38.0, 28.0))
+        st.crucible_sim.orbs.push(bloodkit.LiquidOrb.new(area.x + area.w * 0.42, area.y + 310.0, 44.0, 34.0, 32.0))
+        st.crucible_sim.orbs.push(bloodkit.LiquidOrb.new(area.x + area.w * 0.62, area.y + 290.0, 36.0, 36.0, 34.0))
+        bloodkit.liquid_sim_spawn_ripple(mut st.crucible_sim, area.x + area.w * 0.5, area.y + area.h * 0.55, 0.9)
+    }
+
+    // Glowing obsidian-to-oxblood optical backdrop stage so Mode 10 refraction glows like liquid ruby!
+    let top_c = if ctx.is_light_mode { bloodkit.Color.hex(0xFCE8EC, 1.0) } else { bloodkit.Color.hex(0x16060A, 1.0) }
+    let bot_c = if ctx.is_light_mode { bloodkit.Color.hex(0xF6C6D0, 1.0) } else { bloodkit.Color.hex(0x3B0814, 1.0) }
+    bloodkit.ctx_add_gradient(mut ctx, bloodkit.LAYER_CARDS, area, top_c, bot_c, 16.0, 0.0, 1.0, bloodkit.color_with_alpha(st.crimson_accent, 0.35))
+
+    // Procedural high-contrast crimson prism cards behind the metaballs so refraction bends light visibly
+    let c1 = bloodkit.Rect.new(area.x + 28.0, area.y + 72.0, area.w * 0.44, area.h * 0.38)
+    let c2 = bloodkit.Rect.new(area.x + area.w * 0.52, area.y + 72.0, area.w * 0.43, area.h * 0.38)
+    let c3 = bloodkit.Rect.new(area.x + 28.0, area.y + area.h * 0.54, area.w - 56.0, area.h * 0.38)
+    bloodkit.ctx_add_card(mut ctx, bloodkit.LAYER_CARDS, c1, 14.0, 0.0, 0.0, 0.0, 3.1, st.crimson_accent, 0.0, false)
+    bloodkit.ctx_add_card(mut ctx, bloodkit.LAYER_CARDS, c2, 14.0, 0.0, 0.0, 0.0, 4.4, bloodkit.Color.hex(0x9B0A28, 1.0), 0.0, false)
+    bloodkit.ctx_add_card(mut ctx, bloodkit.LAYER_CARDS, c3, 14.0, 0.0, 0.0, 0.0, 2.2, bloodkit.Color.hex(0xDC143C, 1.0), 0.0, false)
+
+    // Real Mode 10 N-body smin Metaball Refractive Blood Field!
+    st.crucible_sim.smooth_k_pt = 26.0 + st.viscosity * 34.0
+    st.crucible_sim.frost = st.glass_frost
+    let field = bloodkit.liquid_sim_pack(st.crucible_sim, ctx.is_light_mode, ctx.time)
+    bloodkit.ctx_add_liquid_field(mut ctx, bloodkit.LAYER_GLASS_CHROME, area, field)
+
+    // Draggable hit regions for each refractive Mode 10 orb (no opaque rect overlay — pure GPU liquid metaballs!)
+    for i in 0..st.crucible_sim.orbs.len() {
+        let o = st.crucible_sim.orbs[i]
+        let or_rect = bloodkit.Rect.new(o.x - o.base_rx, o.y - o.base_ry, o.base_rx * 2.0, o.base_ry * 2.0)
+        let hr = bloodkit.HitRegion.new("crucible_orb_${i}", or_rect, 45, bloodkit.AX_ROLE_BUTTON, "Blood Orb")
+        hr.cursor = bloodkit.CURSOR_OPEN_HAND
+        bloodkit.ctx_add_hit(mut ctx, hr)
+    }
+
+    let bg_hr = bloodkit.HitRegion.new("crucible_stage", area, 12, bloodkit.AX_ROLE_GROUP, "Blood Crucible Stage")
+    bg_hr.cursor = bloodkit.CURSOR_POINTER
+    bloodkit.ctx_add_hit(mut ctx, bg_hr)
+
+    // Floating status pill positioned cleanly inside top-right corner of Crucible (clear of bottom Toast!)
+    let hint_r = bloodkit.Rect.new(area.x + 18.0, area.y + area.h - 84.0, 386.0, 32.0)
+    bloodkit.ctx_add_liquid_glass(mut ctx, bloodkit.LAYER_GLASS_CHROME, hint_r, 16.0, ctx.palette.glass_tint, 1.0, false)
+    let _ = bloodkit.ctx_add_text(
+        mut ctx, bloodkit.LAYER_GLASS_CHROME,
+        "Drag refractive orbs or click to trigger capillary ripples",
+        hint_r.x + 14.0, hint_r.y + 8.0, 12.0, 500u32, false,
+        bloodkit.glass_ink(ctx.is_light_mode), bloodkit.glass_vibrancy(ctx.is_light_mode)
+    )
+}

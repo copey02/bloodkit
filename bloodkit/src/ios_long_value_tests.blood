@@ -1,0 +1,487 @@
+/// iPhone rows whose value has no room beside their text.
+namespace bloodkit
+
+priv const IOS_LONG_VALUE: str = "Shared with the whole finance team and everyone in the Berlin office"
+
+/// Draws a row as high as it asks to be, or `h` high, and gives the glyphs of its text and of its value (left, top, right and
+/// bottom of each, in points) and its height.
+priv fn long_value_row(mut ctx: RenderContext, win: Window, t: IOSRowText, w: f32, h: f32) -> (Vec<f32>, Vec<f32>, f32) needs { BkHost } {
+    ctx_begin_frame(mut ctx, win.handle, 1000.0, 600.0, 2.0, true, 0.0, win.prefs)
+    let own = if h > 0.0 { h } else { ios_list_row_height_for(mut ctx, t, w) }
+    ios_list_row_of(mut ctx, "row", Rect.new(0.0, 0.0, w, own), t, "", Color.clear(), if t.has_badge { "star.fill" } else { "" }, Color.black(1.0), false)
+    let first = ctx.palette.text_primary
+    let second = ctx.palette.text_secondary
+    let titles: Vec<f32> = Vec.new()
+    let others: Vec<f32> = Vec.new()
+    for g in ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+        for v in [g.rect.x * 0.5, g.rect.y * 0.5, (g.rect.x + g.rect.z) * 0.5, (g.rect.y + g.rect.w) * 0.5] {
+            if (g.color.x - first.r).abs() + (g.color.w - first.a).abs() < 0.01 { titles.push(v) }
+            else if (g.color.x - second.r).abs() + (g.color.w - second.a).abs() < 0.01 { others.push(v) }
+        }
+    }
+    (move titles, move others, own)
+}
+
+/// Left, top, right and bottom of all of these glyphs.
+priv fn long_value_box(v: Vec<f32>) -> (f32, f32, f32, f32) {
+    let b = (1.0e6f32, 1.0e6f32, -1.0e6f32, -1.0e6f32)
+    for i in 0..(v.len() / 4u64) {
+        let k = i * 4u64
+        if v[k] < b.0 { b.0 = v[k] }
+        if v[k + 1u64] < b.1 { b.1 = v[k + 1u64] }
+        if v[k + 2u64] > b.2 { b.2 = v[k + 2u64] }
+        if v[k + 3u64] > b.3 { b.3 = v[k + 3u64] }
+    }
+    b
+}
+
+@tag("metal")
+test "ios long value: goes below the title and subtitle, whole" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Long value", 1000.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        let bad = 0u64
+        let checked = 0u64
+        // Values from ones that just have no room to ones on two lines, at widths from the iPhone SE's to a split view's
+        for value in ["Shared with the team", "Shared with the finance team", IOS_LONG_VALUE] { for step in 0..12u32 {
+            let w = 288.0 + step.to_f32() * 14.0
+            for subtitle in ["Finance", ""] {
+                let t = IOSRowText.new("Quarterly report", subtitle, value, false, false)
+                let val_w = ctx_measure_text(mut ctx, value, 17.0, 400u32, false).w
+                let title_w = ctx_measure_text(mut ctx, "Quarterly report", 17.0, 400u32, false).w
+                if title_w + 16.0 + val_w <= w - 40.0 { continue }
+                checked = checked + 1u64
+                let got = long_value_row(mut ctx, win, t, w, 0.0)
+                let title = long_value_box(got.0)
+                // Nothing beside the title, whose one line is whole, and nothing past the row
+                let ok = title.3 - title.1 < 24.0
+                for i in 0..(got.1.len() / 4u64) { if got.1[i * 4u64 + 1u64] < title.1 + 14.0 { ok = false } }
+                let rest = long_value_box(got.1)
+                if rest.0 < 18.0 || rest.2 > w - 18.0 || rest.3 > got.2 - 8.0 { ok = false }
+                // All its letters, those of the subtitle too
+                let letters = 0u64
+                for c in [value.clone(), subtitle.clone()] { for i in 0..c.len() { if c.byte(i) != 32u8 { letters = letters + 1u64 } } }
+                if got.1.len() / 4u64 + 6u64 < letters { ok = false }
+                if !ok {
+                    std.sys.Stdio.eprintln("'${value}' under '${subtitle}' in ${w}: title ${title.1} to ${title.3}, the rest ${rest.0}, ${rest.1} to ${rest.2}, ${rest.3} of ${got.2}, ${got.1.len() / 4u64} glyphs for ${letters} letters")
+                    bad = bad + 1u64
+                }
+            }
+        } }
+        assert(bad == 0u64 && checked >= 40u64)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "ios long value: a short one stays at the end beside any subtitle" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Short value", 1000.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        for (title, subtitle) in [("Quarterly report", "Finance"), ("Quarterly report", IOS_LONG_VALUE), ("Quarterly report of the whole company for the board", IOS_LONG_VALUE)] {
+            for value in ["9:41", "1 hr 24 min"] { for w in [320.0f32, 370.0, 440.0] {
+                let with_value = long_value_row(mut ctx, win, IOSRowText.new(title, subtitle, value, false, false), w, 0.0)
+                let without = long_value_row(mut ctx, win, IOSRowText.new(title, subtitle, "", false, false), w - 16.0 - ctx_measure_text(mut ctx, value, 17.0, 400u32, false).w, 0.0)
+                // The text takes the lines it has in a row that is narrower by the value
+                assert((with_value.2 - without.2).abs() < 0.5)
+                assert(long_value_box(with_value.1).2 > w - 23.0)
+            } }
+        }
+        // One narrow letter in the smallest text is drawn too
+        ctx.dynamic_type_override = 0.82
+        let one = long_value_row(mut ctx, win, IOSRowText.new("Chapter", "Finance", "I", false, false), 320.0, 0.0)
+        assert(one.1.len() / 4u64 == 8u64 && long_value_box(one.1).2 > 296.0)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "ios long value: leaves the title whole where it can't go below" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Cut value", 1000.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        let bad = 0u64
+        for kind in 0..3u32 { for step in 0..12u32 {
+            let w = 330.0 + step.to_f32() * 14.0
+            // Before a badge, before a button, and in a row too low for another line
+            let t = IOSRowText.new("Quarterly report", "Finance", IOS_LONG_VALUE, false, false)
+            if kind == 0u32 { t.has_badge = true }
+            if kind == 1u32 { t.trailing = 20.0 }
+            let got = long_value_row(mut ctx, win, t, w, if kind == 2u32 { 71.0 } else { 0.0 })
+            let title = long_value_box(got.0)
+            let rest = long_value_box(got.1)
+            // The value's glyphs are those that start past the title
+            let value_x = 9999.0f32
+            for i in 0..(got.1.len() / 4u64) { if got.1[i * 4u64] > title.2 && got.1[i * 4u64] < value_x { value_x = got.1[i * 4u64] } }
+            let gap: f32 = if kind == 0u32 { 38.0 } else { 16.0 }
+            if title.3 - title.1 > 24.0 || value_x < title.2 + gap - 3.0 || value_x > title.2 + gap + 5.0 || rest.2 > w - 18.0 || (got.2 - 70.67).abs() > 1.0 {
+                std.sys.Stdio.eprintln("kind ${kind} in ${w}: title ${title.0} to ${title.2}, ${title.3 - title.1} high, value ${value_x} to ${rest.2}, row ${got.2}")
+                bad = bad + 1u64
+            }
+        } }
+        assert(bad == 0u64)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "ios long value: stays inside a row whose height the caller fixed" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Fixed height", 1000.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        let bad = 0u64
+        // From too low for a second line of the value to high enough for all of it
+        for title in ["Quarterly report", "Quarterly report of the whole company for the board"] { for step in 0..30u32 {
+            let h = 60.0 + step.to_f32() * 4.0
+            let got = long_value_row(mut ctx, win, IOSRowText.new(title, "Finance", IOS_LONG_VALUE, false, false), 330.0, h)
+            let title_box = long_value_box(got.0)
+            let rest = long_value_box(got.1)
+            if title_box.1 < 0.0 || rest.1 < 0.0 || title_box.3 > h || rest.3 > h || rest.2 > 312.0 {
+                std.sys.Stdio.eprintln("'${title}', ${h} high: title ${title_box.1} to ${title_box.3}, the rest ${rest.1} to ${rest.3}")
+                bad = bad + 1u64
+            }
+        } }
+        assert(bad == 0u64)
+        window_destroy(win)
+    }
+}
+
+/// What stands at the start of a row.
+priv enum LongValueArt { Nothing, Icon, Picture(f32) }
+
+/// Draws a list whose rows are these arts, each with a short value and then with a long one, and says how many rows are not
+/// as they should be.
+priv fn long_value_list_wrong(mut host: IOSHostState, w: f32, text_scale: f32, chevron: bool) -> u64 needs { BkHost, std.sys.Stdio } {
+    let arts: [LongValueArt; 5] = [.Nothing, .Icon, .Picture(36.0), .Picture(44.0), .Picture(72.0)]
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IOS
+    let app = App.new<TestDeclMsg>(move inp)
+    app.page("p", "") { p => p.virtual_list("files", 10u64) { r =>
+        r.id("n${r.index}")
+        match arts[r.index / 2u64] {
+            .Nothing => (),
+            .Icon => r.icon("doc", .Blue),
+            .Picture(size) => r.image_ex("", size, 6.0, "doc"),
+        }
+        r.title("Quarterly report")
+        r.subtitle("Finance")
+        r.value(if r.index % 2u64 == 0u64 { "9:41" } else { IOS_LONG_VALUE })
+        r.chevron(chevron)
+        r.on_tap(.NewItem)
+    } }
+    let page = app.plan.destinations[0].root_page.clone()
+    let rt = UiWindowRuntime.new("Long values", "dev.bloodkit.test.longvalues")
+    rt.platform = PLATFORM_IOS
+    host.ctx.dynamic_type_override = text_scale
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, 9000.0, 2.0, true, 0.0, host.win.prefs)
+    let _ = ui_ios_draw_page_surface(mut rt, mut host, page, false)
+    let first = host.ctx.palette.text_primary
+    let second = host.ctx.palette.text_secondary
+    let below: f32 = -1.0
+    let bad = 0u64
+    for i in 0..10u64 {
+        let r = test_row_on_screen(host.ctx, "files::n${i}") ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+        // As high as it was measured, and right below the row before
+        let measured = ui_ios_own_row_height(mut host.ctx, page.collections[0].sections[0].rows[i], r.w, chevron)
+        let ok = r.h > 50.0 && (r.h - measured).abs() < 0.01 && (below < 0.0 || (r.y - below).abs() < 0.01)
+        below = r.y + r.h
+        let size: f32 = match arts[i / 2u64] { .Nothing => 0.0, .Icon => 30.0, .Picture(s) => s }
+        let left: f32 = r.x + 20.0 + (if size == 0.0 { 0.0 } else if size > 36.0 { size + 16.0 } else { size + 12.0 })
+        let right: f32 = r.x + r.w - (if chevron { 42.7 } else { 20.0 })
+        // The text: nothing over the picture or past the end, all of it in the row, with as much space above as below
+        let top: f32 = 9999.0
+        let bottom: f32 = -9999.0
+        let title_bottom: f32 = -9999.0
+        let rest_top: f32 = 9999.0
+        let n_glyphs = 0u64
+        for g in host.ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+            let y0 = g.rect.y * 0.5
+            let y1 = (g.rect.y + g.rect.w) * 0.5
+            let x0 = g.rect.x * 0.5
+            let is_title = (g.color.x - first.r).abs() + (g.color.w - first.a).abs() < 0.01
+            let is_rest = (g.color.x - second.r).abs() + (g.color.w - second.a).abs() < 0.01
+            if (y0 + y1) * 0.5 < r.y || (y0 + y1) * 0.5 >= r.y + r.h || (!is_title && !is_rest) { continue }
+            // The symbol of a picture that isn't there
+            if size > 30.0 && x0 < r.x + 20.0 + size { continue }
+            if x0 < left - 2.0 || (g.rect.x + g.rect.z) * 0.5 > right + 2.0 { ok = false }
+            if y0 < top { top = y0 }
+            if y1 > bottom { bottom = y1 }
+            if is_title && y1 > title_bottom { title_bottom = y1 }
+            if is_rest && y0 < rest_top { rest_top = y0 }
+            n_glyphs = n_glyphs + 1u64
+        }
+        let above = top - r.y
+        let under = r.y + r.h - bottom
+        if above < 8.0 || under < 8.0 { ok = false }
+        let stacks = i % 2u64 == 1u64 || text_scale >= 1.5
+        // Boxes of glyphs are a little higher than their ink
+        if stacks && rest_top < title_bottom - 4.0 { ok = false }
+        // 15 letters, 7 and 4 or 57; some fonts join a few of them
+        if n_glyphs + 6u64 < (if i % 2u64 == 0u64 { 26u64 } else { 79u64 }) { ok = false }
+        if size > 0.0 {
+            let boxes = 0u64
+            for u in host.ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+                let y = (u.rect.y + u.rect.w * 0.5) * 0.5
+                // At the accessibility sizes an icon is beside the first line, a picture in the middle as always
+                let mid = if size == 30.0 && text_scale >= 1.5 { y - r.y < 45.0 && y > r.y } else { (y - r.y - r.h * 0.5).abs() < 0.6 }
+                if (u.rect.x * 0.5 - r.x - 20.0).abs() < 0.6 && (u.rect.z * 0.5 - size).abs() < 0.6 && (u.rect.w * 0.5 - size).abs() < 0.6 && mid { boxes = boxes + 1u64 }
+            }
+            if boxes != 1u64 { ok = false }
+        }
+        // VoiceOver has all of it, wherever it is drawn
+        for hr in host.ctx.hit_regions.view_of() {
+            if hr.id == "files::n${i}" && (hr.label != "Quarterly report, Finance" || hr.value_str != (if i % 2u64 == 0u64 { "9:41" } else { IOS_LONG_VALUE })) { ok = false }
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("row ${i}, ${w} wide, text ${text_scale}, chevron ${chevron}: ${r.h} high for ${measured}, ${above} above and ${under} below the text, title to ${title_bottom - r.y}, the rest from ${rest_top - r.y}, ${n_glyphs} glyphs")
+            bad = bad + 1u64
+        }
+    }
+    bad
+}
+
+@tag("metal")
+test "ios long value: beside a picture, with a chevron and at every text size" {
+    provide { BkHost, std.sys.Host } {
+        host_tiled_scroll_set_enabled(false)
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Long values", 402.0, 9000.0)))
+        host.platform = PLATFORM_IOS
+        let bad = 0u64
+        for w in [320.0f32, 402.0, 440.0] { for text_scale in [0.82f32, 1.0, 1.12, 1.24, 1.35, 1.65, 2.35, 3.1] { for chevron in [false, true] {
+            bad = bad + long_value_list_wrong(mut host, w, text_scale, chevron)
+        } } }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+/// Draws a list until it is at rest. Every third row from `tall_from` on has a value that goes below. Gives the rows on
+/// screen: number, top and height of each.
+priv fn long_value_frame(mut rt: UiWindowRuntime, mut host: IOSHostState, tall_from: u64) -> Vec<(u64, f32, f32)> needs { BkHost } {
+    let moving = true
+    let frames = 0u64
+    while moving && frames < 8u64 {
+        rt.needs_settle = false
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_IOS
+        inp.viewport_h = 874.0
+        rt_aim_inputs(rt, mut inp, host.win.handle, 874.0)
+        inp.scroll_metrics = rt_build_scroll_metrics(rt, host.win.handle, 874.0)
+        let app = App.new<TestDeclMsg>(move inp)
+        app.page("p", "P") { p => p.virtual_list("files", 50000u64) { r =>
+            r.id("${r.index}")
+            r.image_ex("", 44.0, 6.0, "doc")
+            r.title("Quarterly report")
+            r.subtitle("Finance")
+            r.value(if r.index >= tall_from && r.index % 3u64 == 0u64 { IOS_LONG_VALUE } else { "9:41" })
+            r.on_tap(.Picked("l"))
+        } }
+        ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 3.0, true, 0.0, host.win.prefs)
+        moving = ui_ios_draw_page_surface(mut rt, mut host, app.plan.destinations[0].root_page, false) || rt.needs_settle
+        frames = frames + 1u64
+    }
+    let rows: Vec<(u64, f32, f32)> = Vec.new()
+    for hr in host.ctx.hit_regions.view_of() {
+        if hr.id.starts_with("files::") {
+            let n = try { std.num.parse_u64(text_slice(hr.id, 7u64, hr.id.len()))? } catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+            rows.push((n, hr.rect.y, hr.rect.h))
+        }
+    }
+    rows
+}
+
+@tag("metal")
+test "ios long value: a list with some taller rows scrolls without a jump" {
+    provide { BkHost, std.sys.Host } {
+        host_tiled_scroll_set_enabled(false)
+        let bad = 0u64
+        // Down from the top, where all rows are equally high at first, and up from the middle, past rows not measured yet
+        for (tall_from, start, by) in [(40u64, 0u64, 37.0f64), (0u64, 0u64, 61.0f64), (0u64, 25000u64, -43.0f64)] {
+            let host = IOSHostState.from_window(window_create(WindowConfig.headless("Long value list", 402.0, 874.0)))
+            host.platform = PLATFORM_IOS
+            let rt = UiWindowRuntime.new("Long value list", "dev.bloodkit.test.longvaluelist")
+            rt.platform = PLATFORM_IOS
+            let was = long_value_frame(mut rt, mut host, tall_from)
+            if start > 0u64 {
+                let fx = Effects.new<TestDeclMsg>()
+                fx.scroll_to_row("files", start, .Center, false)
+                test_run_effects(mut rt, host.win, move fx)
+                was = long_value_frame(mut rt, mut host, tall_from)
+            }
+            let seen_tall = 0u64
+            for _ in 0..150u64 {
+                let sc = rt.shown_rows[0].sc
+                rt.scrolls[sc].ios_y.offset_y_f64 = rt.scrolls[sc].ios_y.offset_y_f64 + by
+                let now = long_value_frame(mut rt, mut host, tall_from)
+                let same = 0u64
+                for a in was.view_of() { for b in now.view_of() {
+                    if a.0 != b.0 { continue }
+                    same = same + 1u64
+                    if (b.1 - a.1 + by.to_f32()).abs() > 0.1 || (a.2 - b.2).abs() > 0.01 {
+                        std.sys.Stdio.eprintln("from ${start} by ${by}: row ${a.0} went from ${a.1}, ${a.2} high, to ${b.1}, ${b.2} high")
+                        bad = bad + 1u64
+                    }
+                } }
+                assert(same > 3u64)
+                for b in now.view_of() {
+                    let is_tall = b.0 >= tall_from && b.0 % 3u64 == 0u64
+                    if (is_tall && b.2 < 110.0) || (!is_tall && (b.2 - 74.0).abs() > 0.1) { bad = bad + 1u64 }
+                    if is_tall { seen_tall = seen_tall + 1u64 }
+                }
+                was = move now
+            }
+            assert(seen_tall > 100u64)
+            window_destroy(host.win)
+        }
+        assert(bad == 0u64)
+    }
+}
+
+@tag("metal")
+test "ios long value: a badge stays beside the text at every text size" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Badge", 1000.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        let bad = 0u64
+        let long = "Quarterly report of the whole company for the board"
+        for text_scale in [0.82f32, 1.0, 1.35, 1.49, 1.5, 1.65, 2.35, 3.1] { for w in [288.0f32, 361.0, 440.0] { for kind in 0..16u32 {
+            // A short or long title, with or without a subtitle, with a short or long value, with or without a chevron
+            let title = if kind % 2u32 == 0u32 { "Fern" } else { long }
+            let value = if (kind / 4u32) % 2u32 == 0u32 { "3 days" } else { IOS_LONG_VALUE }
+            let t = IOSRowText.new(title, if (kind / 2u32) % 2u32 == 0u32 { "" } else { long }, value, false, kind >= 8u32)
+            t.has_badge = true
+            ctx.dynamic_type_override = text_scale
+            ctx_begin_frame(mut ctx, win.handle, 1000.0, 600.0, 2.0, true, 0.0, win.prefs)
+            let h = ios_list_row_height_for(mut ctx, t, w)
+            ios_list_row_of(mut ctx, "row", Rect.new(0.0, 0.0, w, h), t, "", Color.clear(), "star.fill", Color.rgb(1.0, 0.0, 0.0), false)
+            let badges: Vec<f32> = Vec.new()
+            let text: Vec<f32> = Vec.new()
+            for g in ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+                let is_badge = g.color.x > 0.9 && g.color.y < 0.1
+                let is_text = (g.color.w - ctx.palette.text_primary.a).abs() < 0.01 || (g.color.w - ctx.palette.text_secondary.a).abs() < 0.01
+                for v in [g.rect.x * 0.5, g.rect.y * 0.5, (g.rect.x + g.rect.z) * 0.5, (g.rect.y + g.rect.w) * 0.5] {
+                    if is_badge { badges.push(v) } else if is_text { text.push(v) }
+                }
+            }
+            let badge = long_value_box(badges)
+            let end = w - (if kind >= 8u32 { 42.7 } else { 20.0 })
+            let ok = badges.len() == 4u64 && badge.2 <= end + 1.0
+            // Below the first line's value it stands at the end, in the middle of the row
+            if text_scale >= 1.5 && (badge.2 < end - 8.0 || ((badge.1 + badge.3) * 0.5 - h * 0.5).abs() > 1.5) { ok = false }
+            let letters = 0u64
+            for i in 0..(text.len() / 4u64) {
+                let k = i * 4u64
+                letters = letters + 1u64
+                // No letter in the badge, past the end or out of the row
+                if text[k] < badge.2 && text[k + 2u64] > badge.0 { ok = false }
+                if text[k + 2u64] > end + 2.0 || text[k + 1u64] < 0.0 || text[k + 3u64] > h { ok = false }
+            }
+            if letters < 6u64 { ok = false }
+            if !ok {
+                std.sys.Stdio.eprintln("text ${text_scale}, ${w} wide, kind ${kind}: ${badges.len() / 4u64} badges at ${badge.0}, ${badge.1} to ${badge.2}, ${badge.3}, ${letters} letters, row ${h}")
+                bad = bad + 1u64
+            }
+        } } }
+        assert(bad == 0u64)
+        window_destroy(win)
+    }
+}
+
+/// Draws 8 rows with a badge and a value, one for each way to have a long value (1), a button (2) and a chevron (4), and says
+/// how many of them have the badge or text in the wrong place.
+priv fn badge_rows_wrong(mut host: IOSHostState, w: f32, text_scale: f32, art: LongValueArt, split: bool, editing: bool) -> u64 needs { BkHost, std.sys.Stdio } {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IOS
+    let app = App.new<TestDeclMsg>(move inp)
+    app.page("p", "") { p => p.collection("files", 8u64) { c =>
+        if editing {
+            c.on_reorder { _, _ => .Saved }
+            c.reorder_edit_mode(true)
+        }
+        c.rows { r =>
+            r.id("n${r.index}")
+            match art {
+                .Nothing => (),
+                .Icon => r.icon("doc", .Gray),
+                .Picture(size) => r.image_ex("", size, 6.0, ""),
+            }
+            r.title("Quarterly report of the whole company")
+            r.subtitle("Finance")
+            r.value(if r.index & 1u64 != 0u64 { IOS_LONG_VALUE } else { "3 days" })
+            r.badge("star.fill", .Red)
+            if r.index & 2u64 != 0u64 { r.inline_button("Water", "", .Gray, .Saved) }
+            r.chevron(r.index & 4u64 != 0u64)
+            r.on_tap(.NewItem)
+        }
+    } }
+    let page = app.plan.destinations[0].root_page.clone()
+    let rt = UiWindowRuntime.new("Badges", "dev.bloodkit.test.badges")
+    rt.platform = PLATFORM_IOS
+    host.ctx.dynamic_type_override = text_scale
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, 30000.0, 2.0, true, 0.0, host.win.prefs)
+    let _ = ui_ios_draw_page_surface(mut rt, mut host, page, split)
+    let first = host.ctx.palette.text_primary
+    let second = host.ctx.palette.text_secondary
+    let below: f32 = -1.0
+    let bad = 0u64
+    for i in 0..8u64 {
+        let r = Rect.new(0.0, 0.0, 0.0, 0.0)
+        let button_x: f32 = -1.0
+        for hit in host.ctx.hit_regions.view_of() {
+            if hit.id == "files::n${i}" { r = hit.rect }
+            if hit.id == "files::n${i}::btn" { button_x = hit.rect.x }
+        }
+        let chevron = i & 4u64 != 0u64 && !split
+        // The row's touch target ends before the grabber
+        let measured = ui_ios_own_row_height(mut host.ctx, page.collections[0].sections[0].rows[i], r.w, chevron)
+        let ok = r.h > 50.0 && (r.h - measured).abs() < 0.01 && (below < 0.0 || (r.y - below).abs() < 0.01) && (button_x > 0.0) == (i & 2u64 != 0u64)
+        below = r.y + r.h
+        let badges: Vec<f32> = Vec.new()
+        let text: Vec<f32> = Vec.new()
+        for g in host.ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+            let mid = (g.rect.y + g.rect.w * 0.5) * 0.5
+            if mid < r.y || mid >= r.y + r.h { continue }
+            let is_text = (g.color.x - first.r).abs() + (g.color.w - first.a).abs() < 0.01 || (g.color.x - second.r).abs() + (g.color.w - second.a).abs() < 0.01
+            for v in [g.rect.x * 0.5, g.rect.y * 0.5, (g.rect.x + g.rect.z) * 0.5, (g.rect.y + g.rect.w) * 0.5] {
+                if g.color.x > g.color.y + 0.4 { badges.push(v) } else if is_text { text.push(v) }
+            }
+        }
+        let badge = long_value_box(badges)
+        // One badge, in the middle of the row. At the accessibility sizes it is right before the button, the chevron or the row's end
+        let end = if button_x > 0.0 { button_x - 10.0 } else { r.x + r.w - (if chevron { 42.7 } else { 20.0 }) }
+        if badges.len() != 4u64 || badge.2 > end + 1.0 || ((badge.1 + badge.3) * 0.5 - r.y - r.h * 0.5).abs() > 1.5 { ok = false }
+        if text_scale >= 1.5 && badge.2 < end - 8.0 { ok = false }
+        // No letter in the badge, the button or the chevron, and none out of the row
+        let letters = text.len() / 4u64
+        for j in 0..letters {
+            let k = j * 4u64
+            if text[k] < badge.2 && text[k + 2u64] > badge.0 { ok = false }
+            if text[k + 2u64] > end + 2.0 || text[k + 1u64] < r.y || text[k + 3u64] > r.y + r.h { ok = false }
+        }
+        // 33 letters, 7 and 5 or 57; some fonts join a few of them, and below 1.5 a long value is cut off
+        if letters + 6u64 < (if i % 2u64 == 0u64 || text_scale < 1.5 { 45u64 } else { 97u64 }) { ok = false }
+        if !ok {
+            std.sys.Stdio.eprintln("row ${i}, ${w} wide, text ${text_scale}, split ${split}, editing ${editing}: ${badges.len() / 4u64} badges from ${badge.0} to ${badge.2} before ${end}, ${(badge.1 + badge.3) * 0.5 - r.y} down of ${r.h} for ${measured}, ${letters} letters")
+            bad = bad + 1u64
+        }
+    }
+    bad
+}
+
+@tag("metal")
+test "ios long value: a badge has its place before a button, a chevron and a grabber" {
+    provide { BkHost, std.sys.Host } {
+        host_tiled_scroll_set_enabled(false)
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Badges", 440.0, 30000.0)))
+        host.platform = PLATFORM_IOS
+        let bad = 0u64
+        for w in [375.0f32, 402.0, 440.0] { for text_scale in [1.0f32, 1.35, 1.5, 1.65, 2.35, 3.1] { for split in [false, true] { for editing in [false, true] {
+            for kind in 0..3u32 {
+                let art: LongValueArt = if kind == 0u32 { .Nothing } else if kind == 1u32 { .Icon } else { .Picture(44.0) }
+                bad = bad + badge_rows_wrong(mut host, w, text_scale, art, split, editing)
+            }
+        } } } }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}

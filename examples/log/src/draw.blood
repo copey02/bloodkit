@@ -1,0 +1,168 @@
+namespace log
+
+priv fn level_name(level: u64) -> str {
+    if level == 0u64 { "Light" } else if level == 1u64 { "Medium" } else { "Dark" }
+}
+
+priv fn title(roast: Roast) -> str {
+    if std.text.trim(roast.origin) == "" { "Untitled Roast" } else { roast.origin.clone() }
+}
+
+priv fn visible(j: Journal, search: str) -> Vec<u64> {
+    let q = std.text.ascii_lower_str(std.text.trim(search))
+    let indices: Vec<u64> = Vec.new()
+    for i in 0..j.roasts.len() {
+        if q != "" {
+            let r = j.roasts[i]
+            let text = "${r.origin} ${r.roaster} ${level_name(r.level)} ${r.notes}"
+            if !std.text.contains(std.text.ascii_lower_str(text), q) { continue }
+        }
+        indices.push(i)
+    }
+    indices.sort_by() { a, b =>
+        if j.roasts[a].date > j.roasts[b].date { .Less }
+        else if j.roasts[a].date < j.roasts[b].date { .Greater }
+        else if j.roasts[a].id > j.roasts[b].id { .Less }
+        else if j.roasts[a].id < j.roasts[b].id { .Greater }
+        else { .Equal }
+    }
+    indices
+}
+
+priv fn roast_form(mut f: bloodkit.Form<Msg>, mut roast: Roast) {
+    let id = roast.id
+    f.section("Coffee") { s =>
+        s.text_field("origin_${id}", "Origin", mut roast.origin, "Country and region")
+        s.text_field("roaster_${id}", "Roaster", mut roast.roaster, "Machine or method")
+        s.date_picker("date_${id}", "Roasted", mut roast.date)
+    }
+    f.section("Roast profile") { s =>
+        s.picker("level_${id}", "Level", mut roast.level, ["Light", "Medium", "Dark"])
+        s.stepper("weight_${id}", "Batch (g)", mut roast.grams, 5.0, 5000.0, 5.0)
+        s.stepper("drop_${id}", "Drop (°C)", mut roast.drop_c, 150.0, 260.0, 1.0)
+    }
+    f.section("Tasting") { s =>
+        s.stepper("rating_${id}", "Rating / 5", mut roast.rating, 1.0, 5.0, 1.0)
+        s.text_area("notes_${id}", "Notes", mut roast.notes, 96.0)
+    }
+}
+
+priv fn save_notice(mut f: bloodkit.Form<Msg>, reason: str) {
+    f.section("Save Failed") { s =>
+        s.paragraph(reason)
+        s.paragraph("Your changes are only in memory. Retry before closing Roast Log.")
+        s.button("retry_save", "Save Failed — Retry", .RetrySave)
+    }
+}
+
+priv fn draw_list(data: Data, mut win: Win, clock: bloodkit.UiClock, ios: bool, mut p: bloodkit.Page<Msg>) {
+    if data.storage is .Paused(reason) {
+        p.form { f =>
+            f.section("Autosave Paused") { s =>
+                s.paragraph(reason)
+                s.paragraph("Roast Log left your file untouched. Retry after fixing the file, or replace it with samples.")
+                s.button("retry_load", "Retry Load", .RetryLoad)
+                s.destructive_button("reset", "Reset to Samples", .AskReset)
+            }
+        }
+        return
+    }
+    if !writable(data) {
+        p.form { f => f.section("") { s => s.loading("Loading roasts…") } }
+        return
+    }
+    p.search(mut win.search, "Search roasts and notes")
+    p.toolbar_button("new_roast", "New Roast", "plus", .Plain, .NewRoast)
+    if data.storage is .SaveFailed(reason) { p.form { f => save_notice(mut f, reason) } }
+    let rows = visible(data.journal, win.search)
+    if rows.len() == 0u64 {
+        if win.search != "" {
+            p.empty_state_plain("magnifyingglass", "No Matching Roasts", "Try an origin, roast level or tasting note.")
+        } else {
+            p.empty_state("cup.and.saucer", "No Roasts Yet", "Record your first batch.", "New Roast", .NewRoast)
+        }
+        return
+    }
+    p.collection("roasts", rows.len()) { c =>
+        c.with_selection(mut win.selected) { c =>
+            c.id_at { i => row_id(data.journal.roasts[rows[i]].id) }
+            c.rows { r =>
+                let roast = data.journal.roasts[rows[r.index]]
+                let rid = row_id(roast.id)
+                let date = clock.format_date(roast.date, bloodkit.DATE_FMT_MEDIUM, bloodkit.DATE_FMT_NONE)
+                r.id(rid.clone())
+                r.title(title(roast))
+                r.subtitle("${date} · ${roast.drop_c.to_i64()} °C · ${level_name(roast.level)}")
+                r.value("${roast.rating.to_i64()}/5 · ${roast.grams.to_i64()} g")
+                if roast.level == 0u64 { r.badge("sun.max.fill", .Orange) }
+                else if roast.level == 1u64 { r.badge("sun.haze.fill", .Custom(bloodkit.Color.hex(0xC17842u32, 1.0))) }
+                else { r.badge("moon.fill", .Indigo) }
+                if ios {
+                    r.chevron(true)
+                    r.on_tap(.Open(rid))
+                }
+                r.swipe_trailing("Delete", "trash", .Destructive, .Red, .Delete(roast.clone()))
+            }
+        }
+    }
+}
+
+priv fn detail(mut p: bloodkit.Page<Msg>, old: Roast, storage: Storage) {
+    let roast = old.clone()
+    p.form { f =>
+        if storage is .SaveFailed(reason) { save_notice(mut f, reason) }
+        roast_form(mut f, mut roast)
+        // Delete checks the stored roast against its snapshot, so commit the fields first.
+        if old != roast { f.emitted.push(.Edit(old.clone(), roast.clone())) }
+        f.section("") { s =>
+            s.destructive_button("delete_${roast.id}", "Delete Roast", .Delete(roast.clone()))
+        }
+    }
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Roast Log")
+    app.tint(if app.is_light_mode() { bloodkit.Color.hex(0x934421u32, 1.0) } else { bloodkit.Color.hex(0xFFA86Du32, 1.0) })
+    app.on_startup(.Start)
+    if app.data_read("store") is .Some(res) { app.emit(.Loaded(res)) }
+    if app.data_saved("store") is .Some(res) { app.emit(.Saved(res)) }
+    if writable(data) { app.shortcut("n", bloodkit.MOD_CMD, "New Roast", .NewRoast) }
+    // A deletion in another Mac window can invalidate this window’s selection.
+    let selected = win.selected.ids()
+    for i in 0..selected.len() {
+        if find(data, selected[i]) is .None { win.selected.remove(selected[i]) }
+    }
+    if !win.path.is_empty() && !win.selected.contains(win.path.top_id()) { win.path.pop_to_root() }
+
+    // Final field events belong to the page that was visible before Back or a row click.
+    // The binding redraw picks up the new path and selection.
+    let shown: Option<str> = if win.selected.len() == 1u64 { win.selected.first() } else { .None }
+    let prev_depth = win.path.depth()
+    app.nav_path(mut win.path)
+    let ios = app.is_ios()
+    let compact = app.is_compact()
+    let clock = app.clock()
+    app.destination("journal", "Roast Log", "cup.and.saucer.fill") { d =>
+        draw_list(data, mut win, clock, ios, mut d.root)
+        if shown is .Some(rid) && find(data, rid) is .Some(i) {
+            let roast = data.journal.roasts[i]
+            d.detail(rid.clone(), title(roast)) { p => detail(mut p, roast, data.storage) }
+            if compact && prev_depth > 0u64 {
+                d.pushed_page(rid, title(roast)) { p => detail(mut p, roast, data.storage) }
+            }
+        }
+    }
+
+    if win.draft is .Some(original) {
+        let draft = original.clone()
+        app.sheet("add", "New Roast") { sh =>
+            sh.detent_large()
+            sh.dirty(draft != blank_roast(win.draft_started), .AskDiscard)
+            sh.confirm("checkmark", std.text.trim(draft.origin) != "", .Add)
+            sh.confirm_title("Add Roast")
+            sh.cancel(.Cancel)
+            sh.form { f => roast_form(mut f, mut draft) }
+        }
+        win.draft = .Some(draft)
+    }
+}

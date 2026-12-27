@@ -1,0 +1,618 @@
+/// Spring physics (Float64 2ms substepped + SwiftUI response/damping presets),
+/// inertial scroll with outward rubber-banding, hover 3D tilt, and N-body Liquid Glass physics.
+namespace bloodkit
+
+priv const PI_F64: f64 = 3.141592653589793
+
+// ----------------------------------------------------------------------------
+// Automatic System Reduce Motion Query & Test Override (macOS & iOS)
+// ----------------------------------------------------------------------------
+
+/// Returns `true` when system Reduce Motion is enabled (automatically synced from macOS
+/// `NSWorkspace.accessibilityDisplayShouldReduceMotion` / iOS `UIAccessibilityIsReduceMotionEnabled`,
+/// or overridden via `reduce_motion_set_override`).
+pub fn reduce_motion_enabled() -> bool needs { BkHost } {
+    BkHost.reduce_motion_enabled() != 0u32
+}
+
+/// Overrides process-wide Reduce Motion (`-1` = follow system, `0` = force off, `1` = force on).
+pub fn reduce_motion_set_override(mode: i32) needs { BkHost } {
+    BkHost.reduce_motion_set_override(mode)
+}
+
+// ----------------------------------------------------------------------------
+// Damped Harmonic Spring (Float64 substepped <= 2ms for 60/120Hz invariance)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Spring1D {
+    pub value: f64
+    pub velocity: f64
+    pub target: f64
+    pub stiffness: f64
+    pub damping: f64
+    pub reduce_motion: bool
+}
+
+pub fn Spring1D.new(initial: f64, stiffness: f64, damping: f64) -> Spring1D {
+    Spring1D { value: initial, velocity: 0.0, target: initial, stiffness, damping, reduce_motion: false }
+}
+
+/// SwiftUI-style `Spring(response, dampingFraction)` parameterization.
+pub fn Spring1D.apple(initial: f64, response: f64, damping_fraction: f64) -> Spring1D {
+    let r: f64 = if response < 0.05 { 0.05 } else { response }
+    let omega: f64 = (2.0 * PI_F64) / r
+    let k: f64 = omega * omega
+    let c: f64 = 2.0 * damping_fraction * omega
+    Spring1D { value: initial, velocity: 0.0, target: initial, stiffness: k, damping: c, reduce_motion: false }
+}
+
+/// Physical `(mass, stiffness, damping)` spring parameterization (`a = -(k/m)*x - (c/m)*v`).
+pub fn Spring1D.mass_stiffness_damping(initial: f64, mass: f64, stiffness: f64, damping: f64) -> Spring1D {
+    let m: f64 = if mass > 0.001 { mass } else { 1.0 }
+    Spring1D { value: initial, velocity: 0.0, target: initial, stiffness: stiffness / m, damping: damping / m, reduce_motion: false }
+}
+
+/// Exact QuartzCore `CASpringAnimation(mass, stiffness, damping)` parameterization.
+/// Matches Core Animation's critical-damping clamp (`damping <= 2 * sqrt(mass * stiffness)`) so
+/// Apple's `UISheetPresentationController` (`mass=3, stiffness=1000, damping=500`) settles in 0.5s.
+pub fn Spring1D.caspring(initial: f64, mass: f64, stiffness: f64, damping: f64) -> Spring1D {
+    let m: f64 = if mass > 0.001 { mass } else { 1.0 }
+    let k: f64 = if stiffness > 0.001 { stiffness } else { 1.0 }
+    let crit: f64 = 2.0 * std.f64.sqrt(m * k)
+    let eff_c: f64 = if damping > crit { crit } else if damping < 0.0 { 0.0 } else { damping }
+    Spring1D { value: initial, velocity: 0.0, target: initial, stiffness: k / m, damping: eff_c / m, reduce_motion: false }
+}
+
+/// Updates spring `response` & `damping_fraction` in place without clearing `value` or `velocity`.
+pub fn spring_set_params(mut s: Spring1D, response: f64, damping_fraction: f64) {
+    let r: f64 = if response < 0.05 { 0.05 } else { response }
+    let omega: f64 = (2.0 * PI_F64) / r
+    s.stiffness = omega * omega
+    s.damping = 2.0 * damping_fraction * omega
+}
+
+/// Updates spring parameters in place using QuartzCore `CASpringAnimation` semantics without clearing `value` or `velocity`.
+pub fn spring_set_caspring(mut s: Spring1D, mass: f64, stiffness: f64, damping: f64) {
+    let m: f64 = if mass > 0.001 { mass } else { 1.0 }
+    let k: f64 = if stiffness > 0.001 { stiffness } else { 1.0 }
+    let crit: f64 = 2.0 * std.f64.sqrt(m * k)
+    let eff_c: f64 = if damping > crit { crit } else if damping < 0.0 { 0.0 } else { damping }
+    s.stiffness = k / m
+    s.damping = eff_c / m
+}
+
+// Named Apple iOS 27.2 Measured Spring Presets (from MOTION.md)
+pub fn Spring1D.ios_default(initial: f64) -> Spring1D            { Spring1D.caspring(initial, 1.0, 333.33, 29.212) }
+pub fn Spring1D.ios_push(initial: f64) -> Spring1D               { Spring1D.apple(initial, 0.30, 1.0) }
+pub fn Spring1D.ios_swipe_back(initial: f64) -> Spring1D         { Spring1D.apple(initial, 0.30, 0.85) }
+pub fn Spring1D.ios_sheet_open(initial: f64) -> Spring1D         { Spring1D.caspring(initial, 3.0, 1000.0, 500.0) }
+pub fn Spring1D.ios_sheet_dismiss(initial: f64) -> Spring1D      { Spring1D.caspring(initial, 1.0, 333.33, 29.212) }
+pub fn Spring1D.ios_sheet_snap_back(initial: f64) -> Spring1D    { Spring1D.apple(initial, 0.36, 0.98) }
+pub fn Spring1D.ios_row_highlight(initial: f64) -> Spring1D      { Spring1D.apple(initial, 0.30, 1.0) }
+pub fn Spring1D.ios_swipe_action(initial: f64) -> Spring1D       { Spring1D.apple(initial, 0.50, 0.71) }
+pub fn Spring1D.ios_row_delete_leave(initial: f64) -> Spring1D   { Spring1D.apple(initial, 0.288, 1.0) }
+pub fn Spring1D.ios_row_delete_collapse(initial: f64) -> Spring1D { Spring1D.apple(initial, 0.272, 1.0) }
+pub fn Spring1D.ios_switch_slide(initial: f64) -> Spring1D       { Spring1D.apple(initial, 0.30, 1.1) }
+pub fn Spring1D.ios_switch_track(initial: f64) -> Spring1D       { Spring1D.apple(initial, 0.40, 1.0) }
+pub fn Spring1D.ios_switch_swell_up(initial: f64) -> Spring1D    { Spring1D.apple(initial, 0.22, 0.65) }
+pub fn Spring1D.ios_switch_swell_down(initial: f64) -> Spring1D  { Spring1D.apple(initial, 0.48, 0.65) }
+pub fn Spring1D.ios_slider_release_w(initial: f64) -> Spring1D   { Spring1D.apple(initial, 0.54, 0.64) }
+pub fn Spring1D.ios_slider_release_h(initial: f64) -> Spring1D   { Spring1D.apple(initial, 0.46, 0.80) }
+pub fn Spring1D.ios_tab_lens(initial: f64) -> Spring1D           { Spring1D.apple(initial, 0.41, 0.71) }
+pub fn Spring1D.ios_bar_button(initial: f64) -> Spring1D         { Spring1D.apple(initial, 0.48, 0.49) }
+pub fn Spring1D.ios_menu_open(initial: f64) -> Spring1D          { Spring1D.apple(initial, 0.344, 0.78) }
+pub fn Spring1D.ios_menu_close(initial: f64) -> Spring1D         { Spring1D.apple(initial, 0.35, 0.85) }
+
+pub fn spring_set_reduce_motion(mut s: Spring1D, reduce_motion: bool) {
+    s.reduce_motion = reduce_motion
+    if reduce_motion {
+        s.velocity = 0.0
+    }
+}
+
+pub fn spring_set_target(mut s: Spring1D, target: f64) {
+    s.target = target
+    if s.reduce_motion {
+        s.velocity = 0.0
+    }
+}
+
+pub fn spring_set_target_reduced(mut s: Spring1D, target: f64, reduce_motion: bool) {
+    s.reduce_motion = reduce_motion
+    s.target = target
+    if reduce_motion {
+        s.velocity = 0.0
+    }
+}
+
+pub fn spring_snap(mut s: Spring1D, val: f64) {
+    s.value = val
+    s.target = val
+    s.velocity = 0.0
+}
+
+pub fn spring_impulse(mut s: Spring1D, dv: f64) {
+    if s.reduce_motion { return }
+    s.velocity = s.velocity + dv
+}
+
+pub fn spring_is_settled(s: Spring1D) -> bool {
+    (s.value - s.target).abs() < 0.0005 && s.velocity.abs() < 0.002
+}
+
+/// Advances `s` by `dt` seconds. When `reduce_motion` (or `s.reduce_motion`) is true, uses a
+/// monotonic critically-fast non-bouncing cross-fade (zero overshoot, velocity = 0).
+pub fn spring_step_reduced(mut s: Spring1D, dt: f64, reduce_motion: bool) -> bool {
+    if reduce_motion || s.reduce_motion {
+        s.velocity = 0.0
+        let diff = s.target - s.value
+        if diff.abs() < 0.002 {
+            s.value = s.target
+            return false
+        }
+        let clamped: f64 = if dt <= 0.0 { 0.0 } else if dt > 0.05 { 0.05 } else { dt }
+        let blend = 1.0 - std.f64.exp(-28.0 * clamped)
+        s.value = s.value + diff * blend
+        if (s.target - s.value).abs() < 0.002 {
+            s.value = s.target
+            return false
+        }
+        return true
+    }
+    if spring_is_settled(s) {
+        s.value = s.target
+        s.velocity = 0.0
+        return false
+    }
+    let clamped: f64 = if dt <= 0.0 { 0.0 } else if dt > 0.05 { 0.05 } else { dt }
+    let max_sub: f64 = 0.002
+    let rem: f64 = clamped
+    while rem > 0.000001 {
+        let h: f64 = if rem > max_sub { max_sub } else { rem }
+        let disp: f64 = s.value - s.target
+        let acc: f64 = -(s.stiffness * disp) - (s.damping * s.velocity)
+        s.velocity = s.velocity + acc * h
+        s.value = s.value + s.velocity * h
+        rem = rem - h
+    }
+    if spring_is_settled(s) {
+        s.value = s.target
+        s.velocity = 0.0
+        return false
+    }
+    true
+}
+
+/// Advances `s` by `dt` seconds using <= 2ms substeps (or monotonic non-bouncing fade if `s.reduce_motion`).
+pub fn spring_step(mut s: Spring1D, dt: f64) -> bool {
+    spring_step_reduced(mut s, dt, s.reduce_motion)
+}
+
+/// Context-aware `spring_step`: automatically honors system Reduce Motion from `ctx` without calling `*_reduced`.
+pub fn ctx_spring_step(ctx: RenderContext, mut s: Spring1D, dt: f64) -> bool {
+    spring_step_reduced(mut s, dt, s.reduce_motion || ctx_reduce_motion(ctx))
+}
+
+// ----------------------------------------------------------------------------
+// Inertial Scroll Axis with Outward-Only Rubber-Band Overscroll
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct ScrollAxisState {
+    pub offset: f32
+    pub offset_f64: f64
+    pub velocity: f32
+    pub max_offset: f32
+    pub max_offset_f64: f64
+    pub viewport_len: f32
+    pub dragging: bool
+    pub hosted: bool
+    pub hosted_id: u32
+    pub pending_set: bool
+    pub pending_set_animated: bool
+    pub pending_offset: f64
+}
+
+pub fn ScrollAxisState.new() -> ScrollAxisState {
+    ScrollAxisState {
+        offset: 0.0,
+        offset_f64: 0.0,
+        velocity: 0.0,
+        max_offset: 0.0,
+        max_offset_f64: 0.0,
+        viewport_len: 600.0,
+        dragging: false,
+        hosted: false,
+        hosted_id: 0u32,
+        pending_set: false,
+        pending_set_animated: false,
+        pending_offset: 0.0,
+    }
+}
+
+pub fn scroll_set_bounds(mut sc: ScrollAxisState, content_len: f32, viewport_len: f32) {
+    scroll_set_bounds_f64(mut sc, content_len.to_f64(), viewport_len.to_f64())
+}
+
+pub fn scroll_set_bounds_f64(mut sc: ScrollAxisState, content_len: f64, viewport_len: f64) {
+    let vp = if viewport_len > 1.0 { viewport_len } else { 1.0 }
+    sc.viewport_len = vp.to_f32()
+    let max_off: f64 = content_len - vp
+    sc.max_offset_f64 = if max_off > 0.0 { max_off } else { 0.0 }
+    sc.max_offset = sc.max_offset_f64.to_f32()
+    if !sc.dragging && !sc.hosted {
+        if sc.offset_f64 < 0.0 && sc.velocity.abs() < 1.0 {
+            sc.offset_f64 = 0.0
+            sc.offset = 0.0
+        }
+        if sc.offset_f64 > sc.max_offset_f64 && sc.velocity.abs() < 1.0 {
+            sc.offset_f64 = sc.max_offset_f64
+            sc.offset = sc.max_offset
+        }
+    }
+}
+
+priv fn scroll_eff_max_f64(mut sc: ScrollAxisState) -> f64 {
+    // Support legacy callers that mutate `sc.max_offset` directly without calling `scroll_set_bounds`
+    if (sc.max_offset.to_f64() - sc.max_offset_f64).abs() > 1.0 && sc.max_offset_f64 <= 0.0001 {
+        sc.max_offset_f64 = sc.max_offset.to_f64()
+    }
+    if (sc.offset.to_f64() - sc.offset_f64).abs() > 1.0 && sc.offset_f64.abs() <= 0.0001 {
+        sc.offset_f64 = sc.offset.to_f64()
+    }
+    sc.max_offset_f64
+}
+
+pub fn scroll_snap_to_f64(mut sc: ScrollAxisState, off: f64) {
+    let max_off = scroll_eff_max_f64(mut sc)
+    let c: f64 = if off < 0.0 { 0.0 } else if off > max_off { max_off } else { off }
+    sc.offset_f64 = c
+    sc.offset = c.to_f32()
+    sc.velocity = 0.0
+    sc.dragging = false
+    if sc.hosted {
+        sc.pending_set = true
+        sc.pending_set_animated = false
+        sc.pending_offset = c
+    }
+}
+
+pub fn scroll_snap_to(mut sc: ScrollAxisState, off: f32) {
+    scroll_snap_to_f64(mut sc, off.to_f64())
+}
+
+pub fn scroll_set_offset(mut sc: ScrollAxisState, off: f64, animated: bool) {
+    let max_off = scroll_eff_max_f64(mut sc)
+    let c: f64 = if off < 0.0 { 0.0 } else if off > max_off { max_off } else { off }
+    if sc.hosted {
+        sc.pending_set = true
+        sc.pending_set_animated = animated
+        sc.pending_offset = c
+        if !animated {
+            sc.offset_f64 = c
+            sc.offset = c.to_f32()
+        }
+    } else {
+        sc.offset_f64 = c
+        sc.offset = c.to_f32()
+    }
+    sc.velocity = 0.0
+    sc.dragging = false
+}
+
+/// Where the last `scroll_set_offset` wants the list to go. In an animated move of a hosted list,
+/// `offset_f64` is still the place it starts from.
+pub fn scroll_target_f64(sc: ScrollAxisState) -> f64 {
+    if sc.hosted { sc.pending_offset } else { sc.offset_f64 }
+}
+
+pub fn scroll_apply_delta(mut sc: ScrollAxisState, delta_pt: f32, is_momentum: bool) {
+    if sc.hosted { return }
+    let max_off = scroll_eff_max_f64(mut sc)
+    let next_raw: f64 = sc.offset_f64 - delta_pt.to_f64()
+    let limit: f64 = if sc.viewport_len.to_f64() * 0.45 > 120.0 { sc.viewport_len.to_f64() * 0.45 } else { 120.0 }
+
+    // Outward-only progressive rubber-band resistance
+    let d: f64 = -delta_pt.to_f64()
+    if sc.offset_f64 < 0.0 && d < 0.0 {
+        let over: f64 = -sc.offset_f64
+        let factor: f64 = 1.0 / (1.0 + 2.4 * over / limit)
+        sc.offset_f64 = sc.offset_f64 + d * factor
+    } else if sc.offset_f64 > max_off && d > 0.0 {
+        let over: f64 = sc.offset_f64 - max_off
+        let factor: f64 = 1.0 / (1.0 + 2.4 * over / limit)
+        sc.offset_f64 = sc.offset_f64 + d * factor
+    } else {
+        sc.offset_f64 = next_raw
+    }
+    sc.offset = sc.offset_f64.to_f32()
+
+    if is_momentum {
+        // OS momentum events already deliver the full deceleration curve; do not double-integrate synthetic velocity!
+        sc.dragging = false
+        sc.velocity = 0.0
+    } else {
+        sc.dragging = true
+        sc.velocity = 0.0
+    }
+}
+
+/// Applies a macOS `EV_SCROLL` event with full `NSEventPhase` (`phase`, `momentum_phase`) semantics.
+/// Discrete mouse wheels (`phase == 0 && momentum_phase == 0`) immediately clear `dragging` so overscroll snaps back.
+pub fn scroll_apply_wheel(mut sc: ScrollAxisState, delta_pt: f32, phase: u32, momentum_phase: u32) {
+    if sc.hosted { return }
+    let is_mom = momentum_phase != 0u32
+    scroll_apply_delta(mut sc, delta_pt, is_mom)
+    if phase == SCROLL_PHASE_NONE || phase == SCROLL_PHASE_ENDED || phase == SCROLL_PHASE_CANCELLED {
+        sc.dragging = false
+    }
+}
+
+pub fn scroll_end_gesture(mut sc: ScrollAxisState) {
+    sc.dragging = false
+}
+
+/// Steps scroll momentum & overscroll spring return. Returns `true` if still animating.
+pub fn scroll_step(mut sc: ScrollAxisState, dt: f64) -> bool {
+    if sc.hosted { return sc.dragging }
+    let max_off = scroll_eff_max_f64(mut sc)
+    let dt_f: f64 = if dt <= 0.0 { 0.0 } else if dt > 0.05 { 0.05 } else { dt }
+    if dt_f <= 0.0 { return false }
+
+    if !sc.dragging {
+        if sc.offset_f64 < 0.0 {
+            let decay: f64 = (-18.0 * dt_f).exp()
+            sc.offset_f64 = sc.offset_f64 * decay
+            sc.offset = sc.offset_f64.to_f32()
+            sc.velocity = (sc.velocity.to_f64() * (-14.0 * dt_f).exp()).to_f32()
+            if sc.offset_f64.abs() < 0.15 {
+                sc.offset_f64 = 0.0
+                sc.offset = 0.0
+                sc.velocity = 0.0
+                return false
+            }
+            return true
+        } else if sc.offset_f64 > max_off {
+            let over: f64 = sc.offset_f64 - max_off
+            let decay: f64 = (-18.0 * dt_f).exp()
+            let next_over: f64 = over * decay
+            sc.offset_f64 = max_off + next_over
+            sc.offset = sc.offset_f64.to_f32()
+            sc.velocity = (sc.velocity.to_f64() * (-14.0 * dt_f).exp()).to_f32()
+            if next_over.abs() < 0.15 {
+                sc.offset_f64 = max_off
+                sc.offset = max_off.to_f32()
+                sc.velocity = 0.0
+                return false
+            }
+            return true
+        } else if sc.velocity.abs() > 0.5 {
+            sc.offset_f64 = sc.offset_f64 + sc.velocity.to_f64() * dt_f
+            sc.velocity = (sc.velocity.to_f64() * (-7.5 * dt_f).exp()).to_f32()
+            if sc.offset_f64 < 0.0 {
+                sc.offset_f64 = sc.offset_f64 * 0.5
+                sc.velocity = sc.velocity * 0.35
+            } else if sc.offset_f64 > max_off {
+                let over: f64 = sc.offset_f64 - max_off
+                sc.offset_f64 = max_off + over * 0.5
+                sc.velocity = sc.velocity * 0.35
+            }
+            sc.offset = sc.offset_f64.to_f32()
+            if sc.velocity.abs() < 0.5 && sc.offset_f64 >= 0.0 && sc.offset_f64 <= max_off {
+                sc.velocity = 0.0
+                return false
+            }
+            return true
+        }
+    }
+    false
+}
+
+// ----------------------------------------------------------------------------
+// N-Body Liquid Glass Field Physics (Mode 10: up to 10 orbs + 3 ripples)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct LiquidOrb {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub home_x: f32
+    pub home_y: f32
+    pub base_rx: f32
+    pub base_ry: f32
+    pub radius_pt: f32
+    pub jiggle_amp: f32
+    pub jiggle_phase: f32
+    pub active: bool
+}
+
+pub fn LiquidOrb.new(x: f32, y: f32, rx: f32, ry: f32, radius_pt: f32) -> LiquidOrb {
+    LiquidOrb {
+        x, y, vx: 0.0, vy: 0.0,
+        home_x: x, home_y: y,
+        base_rx: rx, base_ry: ry,
+        radius_pt,
+        jiggle_amp: 0.0, jiggle_phase: 0.0,
+        active: true,
+    }
+}
+
+@derive(Copy)
+pub struct LiquidRipple {
+    pub x: f32
+    pub y: f32
+    pub age: f32
+    pub amplitude: f32
+}
+
+pub fn LiquidRipple.empty() -> LiquidRipple {
+    LiquidRipple { x: 0.0, y: 0.0, age: 99.0, amplitude: 0.0 }
+}
+
+pub struct LiquidFieldSim {
+    pub orbs: Vec<LiquidOrb>
+    pub ripples: [LiquidRipple; 3]
+    pub ripple_cursor: u64
+    pub dragged_idx: i64
+    pub smooth_k_pt: f32
+    pub frost: f32
+    pub chroma_strength: f32
+    pub shadow_strength: f32
+}
+
+pub fn LiquidFieldSim.new() -> LiquidFieldSim {
+    let r = LiquidRipple.empty()
+    LiquidFieldSim {
+        orbs: Vec.new(),
+        ripples: [r, r, r],
+        ripple_cursor: 0u64,
+        dragged_idx: -1i64,
+        smooth_k_pt: 34.0,
+        frost: 0.55,
+        chroma_strength: 0.45,
+        shadow_strength: 1.0,
+    }
+}
+
+pub fn liquid_sim_spawn_ripple(mut sim: LiquidFieldSim, x: f32, y: f32, amp: f32) {
+    let idx: u64 = sim.ripple_cursor % 3u64
+    sim.ripples[idx] = LiquidRipple { x, y, age: 0.0, amplitude: amp }
+    sim.ripple_cursor = sim.ripple_cursor + 1u64
+}
+
+pub fn liquid_sim_step(mut sim: LiquidFieldSim, dt: f32, bounds: Rect) -> bool {
+    let h: f32 = if dt <= 0.0 { 0.0 } else if dt > 0.033 { 0.033 } else { dt }
+    if h <= 0.0 { return false }
+
+    let moving: bool = false
+    let n: u64 = sim.orbs.len()
+    let cap_n: u64 = if n > 10u64 { 10u64 } else { n }
+
+    // Pairwise soft repulsion so orbs kiss & form liquid bridges without collapsing
+    for i in 0..cap_n {
+        if !sim.orbs[i].active { continue }
+        let fx: f32 = 0.0
+        let fy: f32 = 0.0
+
+        if sim.dragged_idx != i.to_i64() {
+            // Spring back gently toward home
+            let dx_h: f32 = sim.orbs[i].home_x - sim.orbs[i].x
+            let dy_h: f32 = sim.orbs[i].home_y - sim.orbs[i].y
+            fx = fx + dx_h * 42.0
+            fy = fy + dy_h * 42.0
+        }
+
+        for j in 0..cap_n {
+            if i == j || !sim.orbs[j].active { continue }
+            let dx: f32 = sim.orbs[i].x - sim.orbs[j].x
+            let dy: f32 = sim.orbs[i].y - sim.orbs[j].y
+            let d2: f32 = dx * dx + dy * dy + 0.01
+            let dist: f32 = d2.sqrt()
+            let min_d: f32 = (sim.orbs[i].base_rx + sim.orbs[j].base_rx) * 0.92
+            if dist < min_d && dist > 0.001 {
+                let push: f32 = (min_d - dist) * 140.0
+                fx = fx + (dx / dist) * push
+                fy = fy + (dy / dist) * push
+            }
+        }
+
+        if sim.dragged_idx != i.to_i64() {
+            let damp: f32 = (-7.5 * h).exp()
+            sim.orbs[i].vx = (sim.orbs[i].vx + fx * h) * damp
+            sim.orbs[i].vy = (sim.orbs[i].vy + fy * h) * damp
+            sim.orbs[i].x = sim.orbs[i].x + sim.orbs[i].vx * h
+            sim.orbs[i].y = sim.orbs[i].y + sim.orbs[i].vy * h
+
+            // Soft bounds bounce with jiggle
+            let pad_x: f32 = sim.orbs[i].base_rx + 12.0
+            let pad_y: f32 = sim.orbs[i].base_ry + 12.0
+            let min_x: f32 = bounds.x + pad_x
+            let max_x: f32 = bounds.x + bounds.w - pad_x
+            let min_y: f32 = bounds.y + pad_y
+            let max_y: f32 = bounds.y + bounds.h - pad_y
+            if sim.orbs[i].x < min_x { sim.orbs[i].x = min_x; sim.orbs[i].vx = sim.orbs[i].vx.abs() * 0.5; sim.orbs[i].jiggle_amp = 0.14 }
+            if sim.orbs[i].x > max_x { sim.orbs[i].x = max_x; sim.orbs[i].vx = -(sim.orbs[i].vx.abs()) * 0.5; sim.orbs[i].jiggle_amp = 0.14 }
+            if sim.orbs[i].y < min_y { sim.orbs[i].y = min_y; sim.orbs[i].vy = sim.orbs[i].vy.abs() * 0.5; sim.orbs[i].jiggle_amp = 0.14 }
+            if sim.orbs[i].y > max_y { sim.orbs[i].y = max_y; sim.orbs[i].vy = -(sim.orbs[i].vy.abs()) * 0.5; sim.orbs[i].jiggle_amp = 0.14 }
+        }
+
+        if sim.orbs[i].jiggle_amp > 0.002 {
+            sim.orbs[i].jiggle_phase = sim.orbs[i].jiggle_phase + h * 26.0
+            sim.orbs[i].jiggle_amp = sim.orbs[i].jiggle_amp * (-5.2 * h).exp()
+            moving = true
+        } else {
+            sim.orbs[i].jiggle_amp = 0.0
+        }
+
+        let speed: f32 = (sim.orbs[i].vx * sim.orbs[i].vx + sim.orbs[i].vy * sim.orbs[i].vy).sqrt()
+        if speed > 0.8 || sim.dragged_idx == i.to_i64() {
+            moving = true
+        }
+    }
+
+    for r in 0..3u64 {
+        if sim.ripples[r].amplitude > 0.002 && sim.ripples[r].age < 2.2 {
+            sim.ripples[r].age = sim.ripples[r].age + h
+            moving = true
+        } else {
+            sim.ripples[r].amplitude = 0.0
+        }
+    }
+
+    moving
+}
+
+pub fn liquid_sim_pack(sim: LiquidFieldSim, is_light: bool, time: f32) -> LiquidFieldUniforms {
+    let u = LiquidFieldUniforms.empty()
+    let count: u64 = 0u64
+    let n: u64 = sim.orbs.len()
+    let cap_n: u64 = if n > 10u64 { 10u64 } else { n }
+
+    for i in 0..cap_n {
+        let o = sim.orbs[i]
+        if !o.active { continue }
+        let speed: f32 = (o.vx * o.vx + o.vy * o.vy).sqrt()
+        let stretch_raw: f32 = speed / 1250.0
+        let stretch: f32 = if stretch_raw > 0.24 { 0.24 } else { stretch_raw }
+        let rx: f32 = o.base_rx * (1.0 + stretch)
+        let ry: f32 = o.base_ry / (1.0 + stretch * 0.65)
+
+        let sin_a: f32 = 0.0
+        let cos_a: f32 = 1.0
+        if speed > 12.0 {
+            sin_a = o.vy / speed
+            cos_a = o.vx / speed
+        }
+        let jiggle: f32 = 1.0 + o.jiggle_amp * (o.jiggle_phase).sin()
+
+        u.shapes[count] = Vec4 { x: o.x, y: o.y, z: rx, w: ry }
+        u.radii[count] = Vec4 { x: o.radius_pt, y: sin_a, z: cos_a, w: jiggle }
+        count = count + 1u64
+    }
+
+    let rcount: u64 = 0u64
+    for r in 0..3u64 {
+        let rp = sim.ripples[r]
+        if rp.amplitude > 0.002 && rp.age < 2.2 {
+            u.ripples[rcount] = Vec4 { x: rp.x, y: rp.y, z: rp.age, w: rp.amplitude }
+            rcount = rcount + 1u64
+        }
+    }
+
+    u.meta = Vec4 {
+        x: count.to_f32(),
+        y: sim.smooth_k_pt,
+        z: sim.frost,
+        w: rcount.to_f32(),
+    }
+    u.style = Vec4 {
+        x: if is_light { 1.0 } else { 0.0 },
+        y: time,
+        z: sim.chroma_strength,
+        w: sim.shadow_strength,
+    }
+    u
+}

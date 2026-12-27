@@ -1,0 +1,244 @@
+namespace bloodkit
+
+priv fn next_picture_frame(mut rt: UiWindowRuntime) {
+    rt.prev_photo_frame = rt.photo_frame
+    rt.photo_frame = rt.photo_uses
+}
+
+test "photo cache bounds transient failures without losing visible retries" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Images", "dev.bloodkit.images")
+        rt.last_now_s = 100.0
+        for batch in 0..20u64 {
+            next_picture_frame(mut rt)
+            for j in 0..20u64 {
+                let path = "/nowhere/album_${batch}_${j}.png"
+                let _ = ui_load_photo_info(mut rt, 0u64, path, 128u32)
+                let ev = picture_reply(rt.photo_cache[rt.photo_cache.len() - 1u64].req_id, 0u32)
+                ev.c = 2u32
+                ui_picture_loaded(mut rt, 0u64, ev)
+            }
+            ui_finish_pictures(mut rt, 0u64)
+        }
+        let current = 0u64
+        for i in 0..rt.photo_cache.len() {
+            if rt.photo_cache[i].used > rt.photo_frame {
+                assert(rt.photo_cache[i].status == 3u32 && rt.photo_cache[i].retry_after_s == 101.0)
+                current = current + 1u64
+            }
+        }
+        assert(current == 20u64)
+        assert(rt.photo_cache.len() == UI_PHOTO_CACHE_MAX)
+        let last = rt.photo_cache.len() - 1u64
+        let kept = rt.photo_cache[last].req_id
+        let _ = ui_load_photo_info(mut rt, 0u64, "/nowhere/album_19_19.png", 128u32)
+        assert(rt.photo_cache[last].req_id == kept)
+        rt.last_now_s = 101.0
+        let _ = ui_load_photo_info(mut rt, 0u64, "/nowhere/album_19_19.png", 128u32)
+        assert(rt.photo_cache[last].req_id != kept && rt.photo_cache[last].retries == 1u32)
+    }
+}
+
+test "photo cache schedules retries for visible pictures in Settings and regular windows" {
+    provide { std.sys.Host, BkHost } {
+        for settings in [false, true] {
+            let st = AppController.create(WindowConfig.headless("Photos", 700.0, 600.0))
+            let rt = UiWindowRuntime.new("Albums", "dev.bloodkit.albums")
+            rt.platform = PLATFORM_MACOS
+            rt.last_now_s = host_time_seconds()
+            let app = App.for_test<TestDeclMsg>()
+            app.page("home", "Home") { p =>
+                p.grid("main", 1u64, 150.0) { g => g.id("a"); g.image("/nowhere/a.png", "photo") }
+            }
+            app.settings_window("Options", 700.0, 600.0) { p =>
+                p.grid("options", 1u64, 150.0) { g => g.id("a"); g.image("/nowhere/a.png", "photo") }
+            }
+            let _ = ui_render_mac(mut rt, mut st.win, mut st.ctx, app.plan.clone(), settings)
+            assert(rt.photo_cache.len() == 1u64)
+            let ev = picture_reply(rt.photo_cache[0].req_id, 0u32)
+            ev.c = 2u32
+            ui_picture_loaded(mut rt, st.win.handle, ev)
+            let _ = ui_render_mac(mut rt, mut st.win, mut st.ctx, app.plan, settings)
+            assert(rt.photo_cache[0].status == 3u32 && rt.photo_cache[0].used > rt.photo_frame)
+            let expected = rt.photo_cache[0].retry_after_s
+            assert(expected > 0.0)
+            window_destroy(st.win)
+            assert(rt.photo_retry_at == expected)
+        }
+    }
+}
+
+test "photo cache releases excess pixels when the window shrinks without new replies" {
+    provide { BkHost } {
+        let st = AppController.create(WindowConfig.headless("Photos", 1840.0, 1900.0))
+        let rt = UiWindowRuntime.new("Photos", "dev.bloodkit.photos")
+        rt.platform = PLATFORM_MACOS
+        let input = UiFrameInputs.empty()
+        input.platform = PLATFORM_MACOS
+        input.viewport_w = 1840.0
+        input.viewport_h = 1900.0
+        let app = App.new<TestDeclMsg>(move input)
+        app.page("photos", "Albums") { p =>
+            p.grid("albums", 144u64, 150.0) { g =>
+                g.id("a${g.index}")
+                g.image("/nowhere/cover_${g.index}.png", "photo")
+            }
+        }
+        let _ = ui_render_mac(mut rt, mut st.win, mut st.ctx, app.plan.clone(), false)
+        let initial = rt.photo_cache.len()
+        assert(initial > 61u64)
+        for i in 0..initial {
+            assert(rt.photo_cache[i].max_px == ui_photo_cover_px(256.0, 256.0, 2.0))
+            let ev = picture_reply(rt.photo_cache[i].req_id, i.to_u32() + 1u32)
+            ev.x = 512.0
+            ev.y = 512.0
+            ui_picture_loaded(mut rt, st.win.handle, ev)
+        }
+        // The oversized window stays open. None of its pictures may be requested again.
+        for _ in 0..3 {
+            let _ = ui_render_mac(mut rt, mut st.win, mut st.ctx, app.plan.clone(), false)
+            assert(rt.photo_cache.len() == initial)
+            for i in 0..initial { assert(rt.photo_cache[i].tex_id == i.to_u32() + 1u32) }
+        }
+        BkHost.window_set_size(st.win.handle, 1840.0, 700.0)
+        let _ = ui_render_mac(mut rt, mut st.win, mut st.ctx, app.plan, false)
+        let visible = 0u64
+        for i in 0..rt.photo_cache.len() {
+            if rt.photo_cache[i].used > rt.photo_frame { visible = visible + 1u64 }
+        }
+        assert(visible > 0u64 && visible < 61u64)
+        window_destroy(st.win)
+        assert(rt.photo_cache.len() == 61u64)
+        assert(!rt.photo_recheck)
+    }
+}
+
+test "photo cache restores a missing file watch on a clean iOS tile after a memory warning" {
+    provide { BkHost } {
+        let previous = host_tiled_scroll_is_enabled()
+        host_tiled_scroll_set_enabled(true)
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("PhoneImages", 402.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        let rt = UiWindowRuntime.new("PhoneImages", "dev.bloodkit.phoneimages")
+        rt.platform = PLATFORM_IOS
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_IOS
+        inp.viewport_h = 874.0
+        inp.viewport_w = 402.0
+        let app = App.new<TestDeclMsg>(move inp)
+        app.page("p", "P") { p =>
+            p.virtual_list("main", 9u64) { r =>
+                r.id("m_${r.index}")
+                r.title("Entry ${r.index}")
+                if r.index == 3u64 { r.image("/nowhere/later.png", "photo") }
+            }
+        }
+        // In a headless window, no dirty tiles are returned by the host.
+        rt.photo_dropped_gen = rt.state_gen
+        next_picture_frame(mut rt)
+        let _ = test_refresh_flags(mut rt, mut host, app.plan.clone())
+        assert(rt.tiled_render_ok)
+        assert(rt.photo_cache.len() == 1u64)
+        let ev = picture_reply(rt.photo_cache[0].req_id, 0u32)
+        ui_picture_loaded(mut rt, host.win.handle, ev)
+        assert(rt.photo_cache[0].status == 2u32)
+        // The reply dirties the tile once. A later clean frame leaves it in place.
+        next_picture_frame(mut rt)
+        let px = rt.photo_cache[0].max_px
+        let _ = ui_load_photo_info(mut rt, host.win.handle, "/nowhere/later.png", px)
+        assert(rt.photo_cache[0].used > rt.photo_frame)
+        next_picture_frame(mut rt)
+        let _ = test_refresh_flags(mut rt, mut host, app.plan.clone())
+        assert(rt.photo_uses == rt.photo_frame)
+        let memory = Event.zero()
+        memory.kind = EV_MEMORY_WARNING
+        let q = UiMsgQueue.new<TestDeclMsg>()
+        let _ = ui_ingest_events_ios(mut rt, mut q, host, [memory])
+        next_picture_frame(mut rt)
+        let _ = test_refresh_flags(mut rt, mut host, app.plan)
+        ui_finish_pictures(mut rt, host.win.handle)
+        window_destroy(host.win)
+        host_tiled_scroll_set_enabled(previous)
+        assert(rt.photo_cache.len() == 1u64)
+        assert(rt.photo_cache[0].req_id != ev.b && !rt.photo_recheck)
+    }
+}
+
+test "photo cache allows two missed frames under entry pressure and ignores a late reply" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Images", "dev.bloodkit.images")
+        let _ = ui_load_photo_info(mut rt, 0u64, "/nowhere/slow.png", 128u32)
+        let old = rt.photo_cache[0].req_id
+        next_picture_frame(mut rt)
+        for i in 0..UI_PHOTO_CACHE_MAX {
+            let _ = ui_load_photo_info(mut rt, 0u64, "/${i}", 128u32)
+            let id = rt.photo_cache[i + 1u64].req_id
+            ui_picture_loaded(mut rt, 0u64, picture_reply(id, i.to_u32() + 1u32))
+        }
+        ui_finish_pictures(mut rt, 0u64)
+        assert(rt.photo_cache.len() == UI_PHOTO_CACHE_MAX + 1u64 && rt.photo_recheck)
+        next_picture_frame(mut rt)
+        ui_finish_pictures(mut rt, 0u64)
+        assert(rt.photo_cache.len() == UI_PHOTO_CACHE_MAX && !rt.photo_recheck)
+        let _ = ui_load_photo_info(mut rt, 0u64, "/nowhere/slow.png", 128u32)
+        ui_picture_loaded(mut rt, 0u64, picture_reply(old, 300u32))
+        let last = rt.photo_cache.len() - 1u64
+        assert(rt.photo_cache[last].req_id != old && rt.photo_cache[last].tex_id == 0u32)
+    }
+}
+
+test "photo cache reopens a file watch when an evicted row returns on a retained tile" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Images", "dev.bloodkit.images")
+        rt.platform = PLATFORM_MACOS
+        let app = App.for_test<TestDeclMsg>()
+        app.page("p", "P") { p =>
+            p.virtual_list("rows", 1u64) { r => r.id("one"); r.image("/row", "photo") }
+        }
+        let col = app.plan.destinations[0].root_page.collections[0].clone()
+        let px = ui_row_picture_px(col.sections[0].rows[0], PLATFORM_MACOS, 2.0)
+        let _ = ui_load_photo_info(mut rt, 0u64, "/row", px)
+        let old = rt.photo_cache[0].req_id
+        ui_picture_loaded(mut rt, 0u64, picture_reply(old, 1u32))
+        let _ = ui_load_photo_info(mut rt, 0u64, "/other", px)
+        ui_picture_loaded(mut rt, 0u64, picture_reply(rt.photo_cache[1].req_id, 2u32))
+        next_picture_frame(mut rt)
+        let _ = ui_load_photo_info(mut rt, 0u64, "/other", px)
+        ui_drop_old_pictures(mut rt, 0u64, 1u64, UI_PHOTO_PIXELS_MAX)
+        assert(rt.photo_cache.len() == 1u64 && !rt.photo_recheck)
+        next_picture_frame(mut rt)
+        ui_keep_tile_pictures(mut rt, 0u64, col, 2.0)
+        assert(rt.photo_cache.len() == 2u64)
+        assert(rt.photo_cache[1].path == "/row" && rt.photo_cache[1].req_id != old)
+    }
+}
+
+test "photo cache preserves pending requests and backoff under pixel pressure" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Images", "dev.bloodkit.images")
+        rt.last_now_s = 100.0
+        let _ = ui_load_photo_info(mut rt, 0u64, "/slow", 128u32)
+        let _ = ui_load_photo_info(mut rt, 0u64, "/outage", 128u32)
+        let pending = rt.photo_cache[0].req_id
+        let ev = picture_reply(rt.photo_cache[1].req_id, 0u32)
+        ev.c = 2u32
+        ui_picture_loaded(mut rt, 0u64, ev)
+        for i in 0u32..62u32 {
+            let _ = ui_load_photo_info(mut rt, 0u64, "/${i}", 512u32)
+            let loaded = picture_reply(rt.photo_cache[i.to_u64() + 2u64].req_id, i + 1u32)
+            loaded.x = 512.0
+            loaded.y = 512.0
+            ui_picture_loaded(mut rt, 0u64, loaded)
+        }
+        next_picture_frame(mut rt)
+        for i in 0u32..62u32 { let _ = ui_load_photo_info(mut rt, 0u64, "/${i}", 512u32) }
+        ui_finish_pictures(mut rt, 0u64)
+        next_picture_frame(mut rt)
+        let _ = ui_load_photo_info(mut rt, 0u64, "/slow", 128u32)
+        let _ = ui_load_photo_info(mut rt, 0u64, "/outage", 128u32)
+        ui_finish_pictures(mut rt, 0u64)
+        assert(rt.photo_cache.len() == 63u64 && !rt.photo_recheck)
+        assert(rt.photo_cache[0].req_id == pending)
+        assert(rt.photo_cache[1].req_id == ev.b && rt.photo_cache[1].retry_after_s == 101.0)
+    }
+}

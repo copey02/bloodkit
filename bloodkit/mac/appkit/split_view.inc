@@ -1,0 +1,569 @@
+// ----------------------------------------------------------------------------
+// Hosted Native macOS NSSplitViewController (3-pane Sidebar + Content + Inspector)
+// Sibling of BKCanvasView inside root contentViewController so AppKit owns the
+// native sidebar glass, inspector material, dividers, 0.24s sliding collapse/expand,
+// autosaveName, inspector allowsFullHeightLayout, and NSTrackingSeparatorToolbarItem!
+// ----------------------------------------------------------------------------
+
+@interface BKMacSplitPaneVC : NSViewController
+@property (nonatomic, weak) BKMacHostedSplitManager *splitMgr;
+@end
+
+@implementation BKMacSplitPaneVC
+- (void)loadView {
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 200, 400)];
+    v.postsFrameChangedNotifications = YES;
+    self.view = v;
+}
+// The safe area can change while the frame stays, for one when the toolbar appears.
+- (void)viewDidLayout {
+    [super viewDidLayout];
+    [self.splitMgr paneDidLayout];
+}
+@end
+
+/// Tells the manager about every slide, also one that AppKit's own toolbar buttons and menu items start.
+@interface BKMacSplitVC : NSSplitViewController
+@property (nonatomic, weak) BKMacHostedSplitManager *splitMgr;
+@end
+
+@implementation BKMacSplitVC
+- (IBAction)toggleSidebar:(id)sender {
+    [self.splitMgr slide:^{ [super toggleSidebar:sender]; }];
+}
+- (IBAction)toggleInspector:(id)sender {
+    [self.splitMgr slide:^{ [super toggleInspector:sender]; }];
+}
+@end
+
+@implementation BKMacHostedSplitManager {
+    uint64_t _handle;
+    __weak BKCanvasView *_canvas;
+    BOOL _active;
+    BOOL _hasSidebar;
+    BOOL _hasInspector;
+    BOOL _inspectorFullHeight;
+    BOOL _covered;
+    NSViewController *_rootVC;
+    BKMacSplitVC *_splitVC;
+    NSSplitViewItem *_sidebarItem;
+    NSSplitViewItem *_contentItem;
+    NSSplitViewItem *_inspectorItem;
+    BkMacSplitLayout _lastRead;
+    double _lastMotionTime;
+    int _slides;             // running, each ends in its completion handler
+    double _slideDeadline;   // in case one never does
+    BOOL _paneChangeWaits;   // a pane is to come or go once the slide has ended
+    BOOL _inspectorWanted;   // open or hidden, for an inspector that is not there yet
+    float _sidebarW, _inspectorW;          // as the person left them, 0 when not known
+    float _sidebarInitW, _inspectorInitW;  // the app's widths at that time
+    NSData *_lastCfgBytes;
+    NSData *_lastStrBytes;
+}
+
+- (instancetype)initWithHandle:(uint64_t)handle canvas:(BKCanvasView *)canvas {
+    self = [super init];
+    if (!self) return nil;
+    _handle = handle;
+    _canvas = canvas;
+    return self;
+}
+
+- (BOOL)active { return _active; }
+- (NSSplitView *)splitView { return _splitVC ? _splitVC.splitView : nil; }
+- (BOOL)hasSidebar { return _hasSidebar; }
+- (BOOL)hasInspector { return _hasInspector; }
+- (BOOL)covered { return _covered; }
+- (NSInteger)sidebarDividerIndex { return 0; }
+- (NSInteger)inspectorDividerIndex { return _hasSidebar ? 1 : 0; }
+- (NSView *)sidebarContainerView { return (_active && _sidebarItem) ? _sidebarItem.viewController.view : nil; }
+- (BOOL)sidebarCollapsed { return (_sidebarItem && _sidebarItem.isCollapsed); }
+
+- (void)shutdown {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    _active = NO;
+    _sidebarItem = nil;
+    _contentItem = nil;
+    _inspectorItem = nil;
+    _splitVC = nil;
+    _rootVC = nil;
+    _slides = 0;
+    _paneChangeWaits = NO;
+}
+
+/// Runs `start`, which sets off an AppKit slide, and notes when it has come to rest.
+- (void)slide:(void (^)(void))start {
+    double now = CACurrentMediaTime();
+    _slides++;
+    _slideDeadline = now + 1.0;
+    _lastMotionTime = now;
+    [_canvas requestDisplayLinkWake:YES];
+    __weak typeof(self) weakSelf = self;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        (void)ctx;
+        start();
+    } completionHandler:^{
+        BKMacHostedSplitManager *me = weakSelf;
+        if (!me || me->_slides == 0) return;
+        me->_slides--;
+        if (me->_slides == 0 && me->_paneChangeWaits) [me->_canvas requestDisplayLinkWake:YES];
+    }];
+}
+
+- (BOOL)isSliding { return _slides > 0 && CACurrentMediaTime() < _slideDeadline; }
+
+- (void)onSplitGeometryChanged:(NSNotification *)note {
+    (void)note;
+    _lastMotionTime = CACurrentMediaTime();
+    // The step itself draws; waking the app's loop as well would draw the same frame twice and run out of drawables.
+    [_canvas requestDisplayLinkWake:NO];
+    [_canvas drawMovedPanesInThisTransaction];
+}
+
+- (void)paneDidLayout {
+    if ([self panesMovedSinceRead]) [_canvas drawMovedPanesInThisTransaction];
+}
+
+/// Keeps the widths a person dragged, so a pane that comes back is as wide as it was. Not in a slide: panes are narrow then.
+- (void)noteWidths {
+    if ([self isSliding]) return;
+    if (_sidebarItem && !_sidebarItem.isCollapsed) {
+        CGFloat w = _sidebarItem.viewController.view.bounds.size.width;
+        if (w > _sidebarItem.minimumThickness - 0.5) _sidebarW = (float)w;
+    }
+    if (_inspectorItem && !_inspectorItem.isCollapsed) {
+        CGFloat w = _inspectorItem.viewController.view.bounds.size.width;
+        if (w > _inspectorItem.minimumThickness - 0.5) _inspectorW = (float)w;
+    }
+}
+
+- (void)syncSplit:(const BkMacSplitConfig *)cfg strings:(const uint8_t *)strings stringsLen:(size_t)stringsLen {
+    BkWindowSlot *slot = bk_slot_get(_handle);
+    if (!slot || !slot->window || !slot->canvas || slot->is_headless || !cfg) return;
+
+    size_t cfgBytes = sizeof(BkMacSplitConfig);
+    if (bk_bytes_match_data(_lastCfgBytes, cfg, cfgBytes) &&
+        bk_bytes_match_data(_lastStrBytes, strings, stringsLen)) {
+        return;
+    }
+    _lastCfgBytes = bk_copy_bytes_data(cfg, cfgBytes);
+    _lastStrBytes = bk_copy_bytes_data(strings, stringsLen);
+
+    _covered = (cfg->flags & BK_MSPLIT_COVERED) != 0u;
+    BOOL enabled = (cfg->flags & BK_MSPLIT_ENABLED) != 0u;
+    if (!enabled) {
+        if (_active) {
+            NSWindow *win = slot->window;
+            NSRect savedFrame = win.frame;
+            [[NSNotificationCenter defaultCenter] removeObserver:self];
+            if (_canvas.superview) [_canvas removeFromSuperview];
+            win.contentViewController = nil;
+            win.contentView = _canvas;
+            [win setFrame:savedFrame display:NO];
+            [win makeFirstResponder:_canvas];
+            _canvas.metalLayer.opaque = YES;
+            _active = NO;
+            _splitVC = nil;
+            _rootVC = nil;
+            _sidebarItem = nil;
+            _contentItem = nil;
+            _inspectorItem = nil;
+        }
+        return;
+    }
+
+    BOOL wantSidebar = (cfg->flags & BK_MSPLIT_HAS_SIDEBAR) != 0u;
+    BOOL wantInspector = (cfg->flags & BK_MSPLIT_HAS_INSPECTOR) != 0u;
+    BOOL wantInspFullH = (cfg->flags & BK_MSPLIT_INSPECTOR_FULL_HEIGHT) != 0u;
+    float sbInit = (cfg->sidebar_init_w > 40.0f) ? cfg->sidebar_init_w : 220.0f;
+    float sbMin  = (cfg->sidebar_min_w > 40.0f) ? cfg->sidebar_min_w : 180.0f;
+    float sbMax  = (cfg->sidebar_max_w >= sbMin) ? cfg->sidebar_max_w : 320.0f;
+    float ctMin  = (cfg->content_min_w > 40.0f) ? cfg->content_min_w : 280.0f;
+    float inInit = (cfg->inspector_init_w > 40.0f) ? cfg->inspector_init_w : 290.0f;
+    float inMin  = (cfg->inspector_min_w > 40.0f) ? cfg->inspector_min_w : 240.0f;
+    float inMax  = (cfg->inspector_max_w >= inMin) ? cfg->inspector_max_w : 400.0f;
+    NSString *autosave = bk_tb_str(strings, stringsLen, cfg->autosave_off, cfg->autosave_len);
+    _inspectorWanted = (cfg->flags & BK_MSPLIT_INSPECTOR_OPEN) != 0u;
+
+    // Adding or removing a pane lays all of them out from their present widths, and in a slide those are not the real ones.
+    BOOL panesChange = _active && _splitVC && (_hasSidebar != wantSidebar || _hasInspector != wantInspector);
+    _paneChangeWaits = panesChange && [self isSliding];
+    if (_paneChangeWaits) {
+        _lastCfgBytes = nil;
+        return;
+    }
+    if (panesChange) [self noteWidths];
+    // A width the app has changed since counts for more than the one the person left.
+    if (fabsf(_sidebarInitW - sbInit) > 0.5f) { _sidebarInitW = sbInit; _sidebarW = 0.0f; }
+    if (fabsf(_inspectorInitW - inInit) > 0.5f) { _inspectorInitW = inInit; _inspectorW = 0.0f; }
+    if (_sidebarW > 0.0f) sbInit = fminf(fmaxf(_sidebarW, sbMin), sbMax);
+    if (_inspectorW > 0.0f) inInit = fminf(fmaxf(_inspectorW, inMin), inMax);
+
+    // Fast in-place inspector add/remove when sidebar topology is unchanged: keeps NSSplitView,
+    // sidebar item, and sidebar tracking separator intact (no sidebar-button jump!).
+    if (_active && _splitVC && (_hasSidebar == wantSidebar) && (_hasInspector != wantInspector)) {
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        if (wantInspector && !_inspectorItem) {
+            BKMacSplitPaneVC *inVC = [[BKMacSplitPaneVC alloc] init];
+            inVC.splitMgr = self;
+            NSSplitViewItem *inItem = nil;
+            if (@available(macOS 11.0, *)) {
+                inItem = [NSSplitViewItem inspectorWithViewController:inVC];
+                inItem.allowsFullHeightLayout = wantInspFullH;
+            } else {
+                inItem = [NSSplitViewItem splitViewItemWithViewController:inVC];
+            }
+            inItem.canCollapse = YES;
+            inItem.minimumThickness = inMin;
+            inItem.maximumThickness = inMax;
+            [_splitVC addSplitViewItem:inItem];
+            inItem.viewController.view.postsFrameChangedNotifications = YES;
+            [nc addObserver:self selector:@selector(onSplitGeometryChanged:) name:NSViewFrameDidChangeNotification object:inItem.viewController.view];
+            [_splitVC.view layoutSubtreeIfNeeded];
+            CGFloat curW = _rootVC ? _rootVC.view.bounds.size.width : _splitVC.view.bounds.size.width;
+            NSInteger divIdx = _hasSidebar ? 1 : 0;
+            CGFloat sbW = (_sidebarItem && !_sidebarItem.collapsed) ? sbInit : 0.0;
+            CGFloat pos = fmax(sbW + ctMin, curW - inInit);
+            [_splitVC.splitView setPosition:pos ofDividerAtIndex:divIdx];
+            inItem.collapsed = ((cfg->flags & BK_MSPLIT_INSPECTOR_OPEN) == 0u);
+            [_splitVC.view layoutSubtreeIfNeeded];
+            _inspectorItem = inItem;
+            _hasInspector = YES;
+            _inspectorFullHeight = wantInspFullH;
+        } else if (!wantInspector && _inspectorItem) {
+            [nc removeObserver:self name:NSViewFrameDidChangeNotification object:_inspectorItem.viewController.view];
+            [_splitVC removeSplitViewItem:_inspectorItem];
+            _inspectorItem = nil;
+            _hasInspector = NO;
+            [_splitVC.view layoutSubtreeIfNeeded];
+        }
+        _lastMotionTime = CACurrentMediaTime();
+        [_canvas drawMovedPanesInThisTransaction];
+        return;
+    }
+
+    BOOL needsBuild = !_active || !_splitVC || (_hasSidebar != wantSidebar) || (_hasInspector != wantInspector);
+    if (needsBuild) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self];
+        NSWindow *win = slot->window;
+        NSRect savedWinFrame = win.frame;
+        NSRect bounds = win.contentView ? win.contentView.bounds : NSMakeRect(0, 0, slot->width_pt, slot->height_pt);
+
+        BKMacSplitVC *svc = [[BKMacSplitVC alloc] init];
+        svc.splitMgr = self;
+        NSSplitViewItem *sbItem = nil;
+        NSSplitViewItem *ctItem = nil;
+        NSSplitViewItem *inItem = nil;
+
+        if (wantSidebar) {
+            BKMacSplitPaneVC *sbVC = [[BKMacSplitPaneVC alloc] init];
+            sbVC.splitMgr = self;
+            sbItem = [NSSplitViewItem sidebarWithViewController:sbVC];
+            sbItem.canCollapse = YES;
+            sbItem.minimumThickness = sbMin;
+            sbItem.maximumThickness = sbMax;
+            if (@available(macOS 11.0, *)) sbItem.allowsFullHeightLayout = YES;
+            [svc addSplitViewItem:sbItem];
+        }
+
+        BKMacSplitPaneVC *ctVC = [[BKMacSplitPaneVC alloc] init];
+        ctVC.splitMgr = self;
+        NSVisualEffectView *ctBg = [[NSVisualEffectView alloc] initWithFrame:ctVC.view.bounds];
+        ctBg.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        ctBg.material = NSVisualEffectMaterialContentBackground;
+        ctBg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        ctBg.state = NSVisualEffectStateFollowsWindowActiveState;
+        [ctVC.view addSubview:ctBg];
+        ctItem = [NSSplitViewItem splitViewItemWithViewController:ctVC];
+        ctItem.minimumThickness = ctMin;
+        [svc addSplitViewItem:ctItem];
+
+        if (wantInspector) {
+            BKMacSplitPaneVC *inVC = [[BKMacSplitPaneVC alloc] init];
+            inVC.splitMgr = self;
+            if (@available(macOS 11.0, *)) {
+                inItem = [NSSplitViewItem inspectorWithViewController:inVC];
+                inItem.allowsFullHeightLayout = wantInspFullH;
+            } else {
+                inItem = [NSSplitViewItem splitViewItemWithViewController:inVC];
+            }
+            inItem.canCollapse = YES;
+            inItem.minimumThickness = inMin;
+            inItem.maximumThickness = inMax;
+            [svc addSplitViewItem:inItem];
+        }
+
+        // Sibling hierarchy: plain rootView holds splitVC.view underneath and BKCanvasView on top
+        // (adding BKCanvasView into NSSplitView directly would make it a pane instead of an overlay!).
+        NSViewController *rvc = [[NSViewController alloc] init];
+        NSView *rootView = [[NSView alloc] initWithFrame:bounds];
+        rvc.view = rootView;
+        [rvc addChildViewController:svc];
+
+        if (_canvas.superview) [_canvas removeFromSuperview];
+        svc.view.frame = rootView.bounds;
+        svc.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [rootView addSubview:svc.view];
+
+        _canvas.frame = rootView.bounds;
+        _canvas.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [rootView addSubview:_canvas];
+
+        // Clear Metal canvas over sidebar & inspector so AppKit's native sidebar glass & inspector
+        // surface show straight through underneath!
+        _canvas.metalLayer.opaque = NO;
+
+        win.contentViewController = rvc;
+        [win setFrame:savedWinFrame display:NO];
+        [win makeFirstResponder:_canvas];
+
+        BOOL hasAutosaved = NO;
+        if (autosave.length > 0) {
+            svc.splitView.autosaveName = autosave;
+            NSString *key = [NSString stringWithFormat:@"NSSplitView Subview Frames %@", autosave];
+            hasAutosaved = ([[NSUserDefaults standardUserDefaults] objectForKey:key] != nil);
+        }
+        [svc.view layoutSubtreeIfNeeded];
+        if (!hasAutosaved) {
+            CGFloat curW = rootView.bounds.size.width;
+            if (wantSidebar) {
+                [svc.splitView setPosition:sbInit ofDividerAtIndex:0];
+            }
+            if (wantInspector) {
+                NSInteger divIdx = wantSidebar ? 1 : 0;
+                CGFloat pos = fmax(sbInit + ctMin, curW - inInit);
+                [svc.splitView setPosition:pos ofDividerAtIndex:divIdx];
+            }
+            if (sbItem) sbItem.collapsed = ((cfg->flags & BK_MSPLIT_SIDEBAR_OPEN) == 0u);
+            if (inItem) inItem.collapsed = ((cfg->flags & BK_MSPLIT_INSPECTOR_OPEN) == 0u);
+            [svc.view layoutSubtreeIfNeeded];
+        }
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:self selector:@selector(onSplitGeometryChanged:) name:NSSplitViewDidResizeSubviewsNotification object:svc.splitView];
+        for (NSSplitViewItem *it in svc.splitViewItems) {
+            it.viewController.view.postsFrameChangedNotifications = YES;
+            [nc addObserver:self selector:@selector(onSplitGeometryChanged:) name:NSViewFrameDidChangeNotification object:it.viewController.view];
+        }
+
+        _rootVC = rvc;
+        _splitVC = svc;
+        _sidebarItem = sbItem;
+        _contentItem = ctItem;
+        _inspectorItem = inItem;
+        _hasSidebar = wantSidebar;
+        _hasInspector = wantInspector;
+        _inspectorFullHeight = wantInspFullH;
+        _active = YES;
+        _lastMotionTime = CACurrentMediaTime();
+        [_canvas drawMovedPanesInThisTransaction];
+    } else {
+        if (_sidebarItem) {
+            if (fabs(_sidebarItem.minimumThickness - sbMin) > 0.5) _sidebarItem.minimumThickness = sbMin;
+            if (fabs(_sidebarItem.maximumThickness - sbMax) > 0.5) _sidebarItem.maximumThickness = sbMax;
+        }
+        if (_contentItem && fabs(_contentItem.minimumThickness - ctMin) > 0.5) {
+            _contentItem.minimumThickness = ctMin;
+        }
+        if (_inspectorItem) {
+            if (fabs(_inspectorItem.minimumThickness - inMin) > 0.5) _inspectorItem.minimumThickness = inMin;
+            if (fabs(_inspectorItem.maximumThickness - inMax) > 0.5) _inspectorItem.maximumThickness = inMax;
+            if (@available(macOS 11.0, *)) {
+                if (_inspectorItem.allowsFullHeightLayout != wantInspFullH) {
+                    _inspectorItem.allowsFullHeightLayout = wantInspFullH;
+                    _inspectorFullHeight = wantInspFullH;
+                }
+            }
+        }
+        if (autosave.length > 0 && ![_splitVC.splitView.autosaveName isEqualToString:autosave]) {
+            _splitVC.splitView.autosaveName = autosave;
+        }
+    }
+}
+
+- (NSRect)paneRectForItem:(NSSplitViewItem *)item safeTop:(float *)outSafeTop {
+    if (outSafeTop) *outSafeTop = 0.0f;
+    if (!item || !_canvas) return NSZeroRect;
+    NSView *v = item.viewController.view;
+    if (!v || v.isHiddenOrHasHiddenAncestor) return NSZeroRect;
+    if (outSafeTop) {
+        if (@available(macOS 11.0, *)) {
+            *outSafeTop = (float)v.safeAreaInsets.top;
+        }
+    }
+    return [_canvas convertRect:v.bounds fromView:v];
+}
+
+- (void)readLayout:(BkMacSplitLayout *)outLayout {
+    if (!outLayout) return;
+    [self getLayout:outLayout];
+    _lastRead = *outLayout;
+    if (_active) [self noteWidths];
+}
+
+/// NO when the app has already read the panes as they are now.
+- (BOOL)panesMovedSinceRead {
+    if (!_active) return NO;
+    BkMacSplitLayout now;
+    [self getLayout:&now];
+    now.animating = _lastRead.animating;
+    return memcmp(&now, &_lastRead, sizeof(now)) != 0;
+}
+
+- (void)getLayout:(BkMacSplitLayout *)outLayout {
+    memset(outLayout, 0, sizeof(BkMacSplitLayout));
+    if (!_active || !_splitVC || !_canvas) return;
+
+    float sbSafe = 0.0f, ctSafe = 0.0f, inSafe = 0.0f;
+    NSRect sbR = [self paneRectForItem:_sidebarItem safeTop:&sbSafe];
+    NSRect ctR = [self paneRectForItem:_contentItem safeTop:&ctSafe];
+    NSRect inR = [self paneRectForItem:_inspectorItem safeTop:&inSafe];
+
+    BOOL sbVis = !NSIsEmptyRect(sbR) && (sbR.origin.x + sbR.size.width) > 0.5;
+    BOOL inVis = !NSIsEmptyRect(inR) && inR.origin.x < (_canvas.bounds.size.width - 0.5);
+
+    outLayout->active = 1u;
+    outLayout->sidebar_visible = sbVis ? 1u : 0u;
+    outLayout->inspector_visible = inVis ? 1u : 0u;
+    outLayout->sidebar_collapsed = (_sidebarItem && _sidebarItem.isCollapsed) ? 1u : 0u;
+    outLayout->inspector_collapsed = (_inspectorItem ? _inspectorItem.isCollapsed : !_inspectorWanted) ? 1u : 0u;
+    outLayout->animating = [self isAnimating] ? 1u : 0u;
+
+    outLayout->sidebar_x = (float)sbR.origin.x;
+    outLayout->sidebar_y = (float)sbR.origin.y;
+    outLayout->sidebar_w = (float)sbR.size.width;
+    outLayout->sidebar_h = (float)sbR.size.height;
+
+    outLayout->content_x = (float)ctR.origin.x;
+    outLayout->content_y = (float)ctR.origin.y;
+    outLayout->content_w = (float)ctR.size.width;
+    outLayout->content_h = (float)ctR.size.height;
+
+    outLayout->inspector_x = (float)inR.origin.x;
+    outLayout->inspector_y = (float)inR.origin.y;
+    outLayout->inspector_w = (float)inR.size.width;
+    outLayout->inspector_h = (float)inR.size.height;
+
+    outLayout->sidebar_safe_top = sbSafe;
+    outLayout->content_safe_top = ctSafe;
+    outLayout->inspector_safe_top = inSafe;
+}
+
+- (void)toggleSidebar {
+    if (!_active || !_splitVC || !_sidebarItem) return;
+    [_splitVC toggleSidebar:nil];
+}
+
+- (void)toggleInspector {
+    if (!_active || !_splitVC || !_inspectorItem) return;
+    if (@available(macOS 14.0, *)) {
+        [_splitVC toggleInspector:nil];
+    } else {
+        [self slide:^{ self->_inspectorItem.animator.collapsed = !self->_inspectorItem.isCollapsed; }];
+    }
+}
+
+- (void)setOpenSidebar:(int32_t)sidebarOpen inspector:(int32_t)inspectorOpen animated:(BOOL)animated {
+    if (!_active || !_splitVC) return;
+    if (_sidebarItem && sidebarOpen >= 0) {
+        BOOL wantCol = (sidebarOpen == 0);
+        if (_sidebarItem.isCollapsed != wantCol) {
+            _lastMotionTime = CACurrentMediaTime();
+            if (_canvas) [_canvas requestDisplayLinkWake:YES];
+            if (animated) {
+                [_splitVC toggleSidebar:nil];
+            } else {
+                _sidebarItem.collapsed = wantCol;
+            }
+        }
+    }
+    if (_inspectorItem && inspectorOpen >= 0) {
+        BOOL wantCol = (inspectorOpen == 0);
+        if (_inspectorItem.isCollapsed != wantCol) {
+            _lastMotionTime = CACurrentMediaTime();
+            if (_canvas) [_canvas requestDisplayLinkWake:YES];
+            if (animated) {
+                if (@available(macOS 14.0, *)) {
+                    [_splitVC toggleInspector:nil];
+                } else {
+                    [self slide:^{ self->_inspectorItem.animator.collapsed = wantCol; }];
+                }
+            } else {
+                _inspectorItem.collapsed = wantCol;
+            }
+        }
+    }
+}
+
+- (BOOL)isPointOnDivider:(NSPoint)localPt {
+    if (!_active || !_splitVC || !_canvas || _covered) return NO;
+    if (_sidebarItem && !_sidebarItem.isCollapsed) {
+        NSRect sbR = [self paneRectForItem:_sidebarItem safeTop:NULL];
+        if (!NSIsEmptyRect(sbR) && fabs(localPt.x - NSMaxX(sbR)) < 5.0 &&
+            localPt.y >= sbR.origin.y && localPt.y <= NSMaxY(sbR)) {
+            return YES;
+        }
+    }
+    if (_inspectorItem && !_inspectorItem.isCollapsed) {
+        NSRect inR = [self paneRectForItem:_inspectorItem safeTop:NULL];
+        if (!NSIsEmptyRect(inR) && fabs(localPt.x - NSMinX(inR)) < 5.0 &&
+            localPt.y >= inR.origin.y && localPt.y <= NSMaxY(inR)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// YES while the app has to go on asking for the panes: AppKit slides one, or one waits to come or go.
+- (BOOL)isAnimating { return _active && (_paneChangeWaits || [self isSliding]); }
+
+/// Content is shown together with AppKit's own views as long as those may still move.
+- (BOOL)movedLately { return _active && (CACurrentMediaTime() - _lastMotionTime) < 0.30; }
+
+@end
+
+void bk_mac_split_sync(uint64_t handle, const BkMacSplitConfig *cfg,
+                       const uint8_t *strings, size_t strings_len) {
+    BK_CALL_POOL;
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->canvas || slot->is_headless) return;
+    [slot->canvas syncMacSplit:cfg strings:strings stringsLen:strings_len];
+}
+
+void bk_mac_split_layout(uint64_t handle, BkMacSplitLayout *out_layout) {
+    BK_CALL_POOL;
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->canvas || slot->is_headless) {
+        if (out_layout) memset(out_layout, 0, sizeof(BkMacSplitLayout));
+        return;
+    }
+    [slot->canvas getMacSplitLayout:out_layout];
+}
+
+void bk_mac_page_keys(uint64_t handle, uint32_t scroll_id) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (slot && slot->canvas) [slot->canvas setPageKeyScrollId:scroll_id];
+}
+
+void bk_mac_keys_move(uint64_t handle, uint32_t to) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (slot && slot->canvas) [slot->canvas moveKeys:to];
+}
+
+void bk_mac_split_toggle_sidebar(uint64_t handle) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->canvas || slot->is_headless) return;
+    [slot->canvas toggleMacSplitSidebar];
+}
+
+void bk_mac_split_toggle_inspector(uint64_t handle) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->canvas || slot->is_headless) return;
+    [slot->canvas toggleMacSplitInspector];
+}
+
+void bk_mac_split_set_open(uint64_t handle, int32_t sidebar_open, int32_t inspector_open, uint32_t animated) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->canvas || slot->is_headless) return;
+    [slot->canvas setMacSplitOpenSidebar:sidebar_open inspector:inspector_open animated:(animated != 0u)];
+}

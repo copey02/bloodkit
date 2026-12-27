@@ -1,0 +1,2603 @@
+/// Pixel-calibrated macOS 27 Liquid Glass Control Kit in pure Blood.
+/// Includes Push Buttons, LiftLayer Switches & Sliders, Checkboxes, Radios, Segmented Controls,
+/// Pop-Up Buttons & Liquid Glass Menus, Steppers, Progress Bars, GPU 8-Spoke Spinners,
+/// Text Fields/Areas (CJK IME + Selection + Caret), Scrollbars, Badges, Floating Tab Bars,
+/// Command Palettes, Modal Glass Sheets, and Glass Popovers.
+namespace bloodkit
+
+@derive(Copy, Eq)
+pub enum ButtonStyleKind {
+    Prominent
+    Bordered
+    Destructive
+    Glass
+    Pill
+    Subtle
+}
+
+/// Paired ink colors and hardware blend vibrancy for text rendered directly on top of Liquid Glass.
+/// Always pass `style.vibrancy` alongside `style.primary` / `style.secondary` (or use `ctx_add_glass_text`).
+@derive(Copy)
+pub struct GlassTextStyle {
+    pub primary: Color
+    pub secondary: Color
+    pub vibrancy: u32
+}
+
+pub fn glass_vibrancy(is_light: bool) -> u32 {
+    if is_light { VIBRANCY_PLUS_DARKER } else { VIBRANCY_PLUS_LIGHTER }
+}
+
+/// Primary vibrant ink for text over Liquid Glass.
+/// WARNING: ONLY pair with `glass_vibrancy(is_light)`! In Light mode this returns bright white
+/// because `VIBRANCY_PLUS_DARKER` uses Metal `ReverseSubtract` (white subtracts full luma -> crisp dark ink),
+/// so pairing `glass_ink(true)` with `VIBRANCY_NONE` draws invisible white-on-white text.
+/// For standard alpha-blended text (`VIBRANCY_NONE`), use `ctx.palette.text_primary`, or call
+/// `glass_text_style(is_light)` / `ctx_add_glass_text(...)` so color and vibrancy stay paired.
+pub fn glass_ink(is_light: bool) -> Color {
+    if is_light { Color.rgba(1.0, 1.0, 1.0, 0.84) } else { Color.rgba(0.95, 0.96, 0.99, 0.94) }
+}
+
+/// Secondary vibrant ink for text over Liquid Glass.
+/// WARNING: ONLY pair with `glass_vibrancy(is_light)`. For `VIBRANCY_NONE`, use `ctx.palette.text_secondary`.
+pub fn glass_ink_secondary(is_light: bool) -> Color {
+    if is_light { Color.rgba(0.62, 0.62, 0.64, 0.72) } else { Color.rgba(0.55, 0.58, 0.64, 0.84) }
+}
+
+/// Returns paired primary/secondary ink colors AND the matching hardware vibrancy mode for Liquid Glass text.
+pub fn glass_text_style(is_light: bool) -> GlassTextStyle {
+    GlassTextStyle {
+        primary: glass_ink(is_light),
+        secondary: glass_ink_secondary(is_light),
+        vibrancy: glass_vibrancy(is_light),
+    }
+}
+
+/// Draws vibrant text on top of a Liquid Glass surface with the exact paired ink color + Metal vibrancy mode.
+pub fn ctx_add_glass_text(
+    mut ctx: RenderContext,
+    layer: u32,
+    text: str,
+    x: f32,
+    y: f32,
+    size_pt: f32,
+    weight: u32,
+    mono: bool,
+    secondary: bool
+) -> Size needs { BkHost } {
+    let gs = glass_text_style(ctx.is_light_mode)
+    let col = if secondary { gs.secondary } else { gs.primary }
+    ctx_add_text(mut ctx, layer, text, x, y, size_pt, weight, mono, col, gs.vibrancy)
+}
+
+priv fn c_clamp01(v: f32) -> f32 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+priv fn hc_col(ctx: RenderContext) -> Color {
+    if ctx.prefs.increase_contrast == 0u32 { return Color.clear() }
+    if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.46) } else { Color.rgba(1.0, 1.0, 1.0, 0.50) }
+}
+
+priv fn hc_w(ctx: RenderContext) -> f32 { if ctx.prefs.increase_contrast != 0u32 { 1.0 } else { 0.0 } }
+
+priv fn ctrl_bg(ctx: RenderContext, pressed: bool, disabled: bool) -> Color {
+    if disabled {
+        if ctx.is_light_mode { Color.hex(0xEBEBED, 1.0) } else { Color.hex(0x262627, 1.0) }
+    } else if pressed {
+        if ctx.is_light_mode { Color.hex(0xCDCDCF, 1.0) } else { Color.hex(0x434344, 1.0) }
+    } else {
+        if ctx.is_light_mode { Color.hex(0xE3E3E5, 1.0) } else { Color.hex(0x2F2F30, 1.0) }
+    }
+}
+
+priv fn track_off_bg(ctx: RenderContext, pressed: bool) -> Color {
+    if pressed {
+        if ctx.is_light_mode { Color.hex(0xC8C8CA, 1.0) } else { Color.hex(0x484849, 1.0) }
+    } else {
+        if ctx.is_light_mode { Color.hex(0xDEDEE0, 1.0) } else { Color.hex(0x343435, 1.0) }
+    }
+}
+
+priv fn acc_bg(ctx: RenderContext, pressed: bool, disabled: bool) -> Color {
+    if disabled { return color_with_alpha(ctx.palette.accent, 0.52) }
+    if pressed { shift_oklab_lightness(ctx.palette.accent, if ctx.is_light_mode { -0.07 } else { 0.08 }) }
+    else { ctx.palette.accent }
+}
+
+priv fn lbl_col(ctx: RenderContext, disabled: bool) -> Color {
+    if disabled {
+        if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.30) } else { Color.rgba(1.0, 1.0, 1.0, 0.34) }
+    } else {
+        ctx.palette.text_primary
+    }
+}
+
+priv fn draw_focus(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32) {
+    let ring = Rect.new(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0)
+    ctx_add_rect(mut ctx, layer, ring, Color.clear(), radius + 3.0, 3.0, ctx.palette.focus_ring)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Push Button & Glass Button
+// ----------------------------------------------------------------------------
+
+pub fn mac_push_button(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    label: str,
+    symbol: str,
+    style_kind: ButtonStyleKind,
+    disabled: bool
+) needs { BkHost } {
+    let is_glass = style_kind is .Glass
+    let default_layer = if is_glass { LAYER_GLASS_CHROME } else { LAYER_BASE_CHROME }
+    let layer = ctx_current_layer(ctx, default_layer)
+    mac_push_button_a11y(mut ctx, layer, id, r, label, symbol, if label.len() > 0u64 { label } else { id }, style_kind, disabled)
+}
+
+/// Icon-only push button with an explicit readable VoiceOver accessibility label (never falls back to raw `id`).
+pub fn mac_icon_button(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    symbol: str,
+    a11y_label: str,
+    style_kind: ButtonStyleKind,
+    disabled: bool
+) needs { BkHost } {
+    let is_glass = style_kind is .Glass
+    let default_layer = if is_glass { LAYER_GLASS_CHROME } else { LAYER_BASE_CHROME }
+    let layer = ctx_current_layer(ctx, default_layer)
+    mac_push_button_a11y(mut ctx, layer, id, r, "", symbol, a11y_label, style_kind, disabled)
+}
+
+pub fn mac_push_button_on_layer(
+    mut ctx: RenderContext,
+    layer: u32,
+    id: str,
+    r: Rect,
+    label: str,
+    symbol: str,
+    style_kind: ButtonStyleKind,
+    disabled: bool
+) needs { BkHost } {
+    mac_push_button_a11y(mut ctx, layer, id, r, label, symbol, if label.len() > 0u64 { label } else { id }, style_kind, disabled)
+}
+
+priv fn join_tabs(items: [str]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0u64 { out = "${out}\t${items[i]}" } else { out = items[i].clone() }
+    }
+    out
+}
+
+pub fn mac_push_button_a11y(
+    mut ctx: RenderContext,
+    layer: u32,
+    id: str,
+    r: Rect,
+    label: str,
+    symbol: str,
+    a11y_label: str,
+    style_kind: ButtonStyleKind,
+    disabled: bool
+) needs { BkHost } {
+    if ctx_use_mac_native_controls(ctx) && id.len() > 0u64 {
+        let is_glass = style_kind is .Glass
+        let fl: u32 = NCTL_SYNTH_CLICK
+            | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+        match style_kind {
+            .Prominent => { fl = fl | NCTL_STYLE_PROMINENT }
+            .Destructive => { fl = fl | NCTL_STYLE_DESTRUCTIVE }
+            .Glass => {
+                fl = fl | NCTL_STYLE_GLASS
+                let is_circ = label.len() == 0u64 && (r.w - r.h).abs() <= 4.0
+                fl = fl | (if is_circ { NCTL_STYLE_CIRCLE } else { NCTL_STYLE_CAPSULE })
+            }
+            .Pill => { fl = fl | NCTL_STYLE_CAPSULE }
+            .Subtle => { fl = fl | NCTL_STYLE_SUBTLE }
+            .Bordered => {}
+        }
+        let ax_lbl = if a11y_label.len() > 0u64 { a11y_label } else if label.len() > 0u64 { label } else { id }
+        let items = "${label}\t${symbol}"
+        let z_ord: i32 = if is_glass { 58 } else { 20 }
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, id, NCTL_KIND_BUTTON, r, z_ord, AX_ROLE_BUTTON, fl, 0.0, 0.0, 1.0, 1.0, ctx.palette.accent, ax_lbl, "", items, false)
+        ctx_pop_layer(mut ctx)
+        return
+    }
+
+    let hovered = !disabled && id.len() > 0u64 && ctx.hovered_id == id
+    let pressed = !disabled && id.len() > 0u64 && ctx.pressed_id == id
+    let focused = !disabled && id.len() > 0u64 && ctx.focused_id == id && ctx.prefs.is_active != 0u32
+    let is_glass = style_kind is .Glass
+    let is_pill = (style_kind is .Pill) || is_glass
+    let radius: f32 = if is_pill { r.h * 0.5 } else { 6.0 }
+
+    if focused { draw_focus(mut ctx, layer, r, radius) }
+
+    let text_col = lbl_col(ctx, disabled)
+    let vib = VIBRANCY_NONE
+    let weight: u32 = 400u32
+
+    match style_kind {
+        .Prominent => {
+            ctx_add_rect(mut ctx, layer, r, acc_bg(ctx, pressed, disabled), radius, hc_w(ctx), hc_col(ctx))
+            text_col = Color.rgba(1.0, 1.0, 1.0, if disabled { 0.62 } else { 0.98 })
+            weight = 500u32
+        }
+        .Destructive => {
+            let base = ctx.palette.destructive
+            let fill = if disabled { ctrl_bg(ctx, false, true) } else if pressed { shift_oklab_lightness(base, -0.07) } else { base }
+            ctx_add_rect(mut ctx, layer, r, fill, radius, hc_w(ctx), hc_col(ctx))
+            text_col = if disabled { lbl_col(ctx, true) } else { Color.rgba(1.0, 1.0, 1.0, 0.98) }
+            weight = 500u32
+        }
+        .Glass => {
+            let tint = if pressed {
+                if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.14) } else { Color.rgba(1.0, 1.0, 1.0, 0.22) }
+            } else if hovered {
+                if ctx.is_light_mode { Color.rgba(1.0, 1.0, 1.0, 0.22) } else { Color.rgba(1.0, 1.0, 1.0, 0.12) }
+            } else {
+                ctx.palette.glass_tint
+            }
+            ctx_add_shadow(mut ctx, layer, r, radius, 6.0, 3.0, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.08 } else { 0.24 }), false)
+            ctx_add_liquid_glass(mut ctx, layer, r, radius, tint, 1.0, false)
+            text_col = if disabled { lbl_col(ctx, true) } else { glass_ink(ctx.is_light_mode) }
+            vib = if disabled { VIBRANCY_NONE } else { glass_vibrancy(ctx.is_light_mode) }
+            weight = 600u32
+        }
+        .Pill => {
+            let fill = if pressed {
+                if ctx.is_light_mode { Color.rgba(0.06, 0.07, 0.10, 0.18) } else { Color.rgba(1.0, 1.0, 1.0, 0.20) }
+            } else if hovered {
+                if ctx.is_light_mode { Color.rgba(0.06, 0.07, 0.10, 0.09) } else { Color.rgba(1.0, 1.0, 1.0, 0.11) }
+            } else {
+                ctx.palette.surface_subtle
+            }
+            ctx_add_rect(mut ctx, layer, r, fill, radius, 0.75, ctx.palette.border)
+            weight = 500u32
+        }
+        .Subtle => {
+            if pressed || hovered {
+                let a = if pressed { 0.14 } else { 0.07 }
+                let fill = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, a) } else { Color.rgba(1.0, 1.0, 1.0, a) }
+                ctx_add_rect(mut ctx, layer, r, fill, radius, 0.0, Color.clear())
+            }
+            weight = 500u32
+        }
+        .Bordered => {
+            ctx_add_rect(mut ctx, layer, r, ctrl_bg(ctx, pressed, disabled), radius, hc_w(ctx), hc_col(ctx))
+        }
+    }
+
+    let has_sym = symbol.len() > 0u64
+    let has_lbl = label.len() > 0u64
+    let sym_w: f32 = if has_sym { 14.0 } else { 0.0 }
+    let gap: f32 = if has_sym && has_lbl { 5.0 } else { 0.0 }
+    let lsz = if has_lbl { ctx_measure_text(mut ctx, label, 13.0, weight, false) } else { Size.zero() }
+    // A label that doesn't fit in the button is cut 5 pt before its edges, as AppKit's
+    let room = r.w - sym_w - gap
+    let lbl_w = if lsz.w <= room { lsz.w } else { fmax_f32(room - 10.0, 0.0) }
+    let tot_w = sym_w + gap + lbl_w
+    let sx = r.x + (r.w - tot_w) * 0.5
+    let my = r.y + r.h * 0.5
+
+    if has_sym {
+        ctx_add_symbol(mut ctx, layer, symbol, sx + sym_w * 0.5, my, 12.0, 500u32, text_col, vib)
+    }
+    if has_lbl {
+        ctx_push_decorative(mut ctx)
+        let _ = ctx_add_text_truncated(mut ctx, layer, label, sx + sym_w + gap, my - lsz.h * 0.5, lbl_w, 13.0, weight, false, text_col, vib)
+        ctx_pop_decorative(mut ctx)
+    }
+
+    let ax_lbl = if a11y_label.len() > 0u64 { a11y_label } else if has_lbl { label } else { id }
+    let hr = HitRegion.new(id.clone(), r, 20, AX_ROLE_BUTTON, ax_lbl)
+    hr.disabled = disabled
+    hr.focused = focused
+    hr.cursor = if disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+    ctx_add_hit(mut ctx, hr)
+}
+
+/// Returns the intrinsic label-fitted width for a compact macOS push button (matching SwiftUI
+/// inspector buttons like `"Delete Bean"` at ~108x24pt instead of stretching full width).
+pub fn mac_push_button_intrinsic_width(mut ctx: RenderContext, label: str, symbol: str) -> f32 needs { BkHost } {
+    let has_sym = symbol.len() > 0u64
+    let has_lbl = label.len() > 0u64
+    let sym_w: f32 = if has_sym { 14.0 } else { 0.0 }
+    let gap: f32 = if has_sym && has_lbl { 5.0 } else { 0.0 }
+    let lsz = if has_lbl { ctx_measure_text(mut ctx, label, 13.0, 500u32, false) } else { Size.zero() }
+    let w = sym_w + gap + lsz.w + 26.0
+    if w < 44.0 { 44.0 } else { w }
+}
+
+/// Renders a label-fitted `mac_push_button` (`24pt` tall, intrinsic width capped to `slot_r.w`),
+/// either left-aligned (`right_align == false`) or right-aligned (`right_align == true`) inside `slot_r`.
+pub fn mac_push_button_fitted(
+    mut ctx: RenderContext,
+    id: str,
+    slot_r: Rect,
+    label: str,
+    symbol: str,
+    style: ButtonStyleKind,
+    right_align: bool,
+    disabled: bool
+) needs { BkHost } {
+    let ideal_w = mac_push_button_intrinsic_width(mut ctx, label, symbol)
+    let bw = if ideal_w < slot_r.w { ideal_w } else { slot_r.w }
+    let bh: f32 = if slot_r.h >= 20.0 && slot_r.h <= 28.0 { slot_r.h } else { 24.0 }
+    let bx = if right_align { slot_r.x + slot_r.w - bw } else { slot_r.x }
+    let by = slot_r.y + (slot_r.h - bh) * 0.5
+    mac_push_button(mut ctx, id, Rect.new(bx, by, bw, bh), label, symbol, style, disabled)
+}
+
+// ----------------------------------------------------------------------------
+// 2. macOS 27 Switch (36x16pt native NSSwitch) with Mode 7 Clear Refractive LiftLayer
+// ----------------------------------------------------------------------------
+
+pub const MAC_SWITCH_W: f32 = 36.0
+pub const MAC_SWITCH_H: f32 = 16.0
+
+pub fn mac_switch(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    r: Rect,
+    is_on: bool,
+    thumb_progress: f32,
+    lift_amount: f32,
+    show_labels: bool,
+    disabled: bool
+) needs { BkHost } {
+    mac_switch_on_layer(mut ctx, ctx_current_layer(ctx, LAYER_BASE_CHROME), id, label, r, is_on, thumb_progress, lift_amount, show_labels, disabled)
+}
+
+pub fn mac_switch_on_layer(
+    mut ctx: RenderContext,
+    layer: u32,
+    id: str,
+    label: str,
+    r: Rect,
+    is_on: bool,
+    thumb_progress: f32,
+    lift_amount: f32,
+    show_labels: bool,
+    disabled: bool
+) needs { BkHost } {
+    let eff_layer = ctx_current_layer(ctx, layer)
+    let pressed = !disabled && id.len() > 0u64 && ctx.pressed_id == id
+    let focused = !disabled && id.len() > 0u64 && ctx.focused_id == id && ctx.prefs.is_active != 0u32
+    // Authentic macOS 27 NSSwitch sizing: 36x16pt (right-aligned & vertically centered inside wider slots)
+    let sw_w: f32 = if r.w >= 28.0 && r.w <= 42.0 { r.w } else { MAC_SWITCH_W }
+    let sw_h: f32 = if r.h >= 14.0 && r.h <= 19.0 { r.h } else { MAC_SWITCH_H }
+    let tx: f32 = if r.w > sw_w + 0.5 { r.x + r.w - sw_w } else { r.x }
+    let ty: f32 = if r.h > sw_h + 0.5 { r.y + (r.h - sw_h) * 0.5 } else { r.y }
+    let track = Rect.new(tx, ty, sw_w, sw_h)
+    let ax_lbl = if label.len() > 0u64 { label } else { id }
+    if ctx_use_mac_native_controls(ctx) && id.len() > 0u64 {
+        let fl: u32 = NCTL_SYNTH_CLICK
+            | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+            | (if sw_h <= 18.0 { NCTL_STYLE_SMALL } else { 0u32 })
+        let val: f64 = if is_on { 1.0 } else { 0.0 }
+        ctx_push_layer(mut ctx, eff_layer)
+        ctx_add_native_control(mut ctx, id, NCTL_KIND_SWITCH, track, 48, AX_ROLE_SWITCH, fl, val, 0.0, 1.0, 1.0, ctx.palette.accent, ax_lbl, if is_on { "1" } else { "0" }, "", is_on)
+        ctx_pop_layer(mut ctx)
+        return
+    }
+    let rm = ctx_reduce_motion(ctx)
+    let p = if rm { if is_on { 1.0 } else { 0.0 } } else { c_clamp01(thumb_progress) }
+    let lift = if disabled || rm { 0.0 } else { c_clamp01(lift_amount) }
+
+    if focused { draw_focus(mut ctx, eff_layer, track, sw_h * 0.5) }
+
+    let on_c = acc_bg(ctx, pressed, disabled)
+    let off_c = if disabled { ctrl_bg(ctx, false, true) } else { track_off_bg(ctx, pressed) }
+    let track_col = color_lerp(off_c, on_c, p)
+    ctx_add_rect(mut ctx, eff_layer, track, track_col, sw_h * 0.5, hc_w(ctx), hc_col(ctx))
+
+    if show_labels {
+        let ind_h = sw_h * 0.40
+        if p > 0.35 {
+            let bar = Rect.new(track.x + sw_w * 0.20, track.y + (sw_h - ind_h) * 0.5, 1.5, ind_h)
+            ctx_add_rect(mut ctx, eff_layer, bar, Color.rgba(1.0, 1.0, 1.0, 0.85 * p), 0.75, 0.0, Color.clear())
+        }
+        if p < 0.65 {
+            let o_d = sw_h * 0.36
+            let o_r = Rect.new(track.x + sw_w - o_d - 5.5, track.y + (sw_h - o_d) * 0.5, o_d, o_d)
+            let o_col = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.38 * (1.0 - p)) } else { Color.rgba(1.0, 1.0, 1.0, 0.42 * (1.0 - p)) }
+            ctx_add_rect(mut ctx, eff_layer, o_r, Color.clear(), o_d * 0.5, 1.25, o_col)
+        }
+    }
+
+    // Rest thumb: ~20x16pt pill inside 36x20pt track; LiftLayer lens inflates smoothly on press
+    let rest_h: f32 = sw_h - 4.0
+    let rest_w: f32 = if sw_w * 0.56 > rest_h { sw_w * 0.56 } else { rest_h }
+    let travel: f32 = sw_w - rest_w - 4.0
+    let cx = track.x + 2.0 + rest_w * 0.5 + travel * p
+    let cy = track.y + sw_h * 0.5
+
+    let opaque_a = 1.0 - lift
+    if opaque_a > 0.01 {
+        let th_r = Rect.new(cx - rest_w * 0.5, cy - rest_h * 0.5, rest_w, rest_h)
+        ctx_add_shadow(mut ctx, eff_layer, th_r, rest_h * 0.5, 2.5, 1.0, Color.rgba(0.0, 0.0, 0.0, 0.22 * opaque_a), false)
+        ctx_add_rect(mut ctx, eff_layer, th_r, Color.rgba(1.0, 1.0, 1.0, (if disabled { 0.65 } else { 1.0 }) * opaque_a), rest_h * 0.5, 0.0, Color.clear())
+    }
+    if lift > 0.01 {
+        let lens_w: f32 = rest_w + (rest_w * 0.45) * lift
+        let lens_h: f32 = rest_h + (rest_h * 0.45) * lift
+        let lens_r = Rect.new(cx - lens_w * 0.5, cy - lens_h * 0.5, lens_w, lens_h)
+        let lens_layer = if eff_layer >= LAYER_GLASS_CHROME { LAYER_OVERLAY } else { LAYER_GLASS_CHROME }
+        ctx_add_shadow(mut ctx, lens_layer, lens_r, lens_h * 0.5, 5.0, 2.5, Color.rgba(0.0, 0.0, 0.0, 0.22 * lift), false)
+        ctx_add_lift_lens(mut ctx, lens_layer, lens_r, lens_h * 0.5, lift)
+    }
+
+    let hr = HitRegion.new(id.clone(), track, 48, AX_ROLE_SWITCH, ax_lbl)
+    hr.disabled = disabled
+    hr.selected = is_on
+    hr.focused = focused
+    hr.value_str = if is_on { "1" } else { "0" }
+    hr.cursor = if disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+    ctx_add_hit(mut ctx, hr)
+}
+
+/// Stateful macOS 27 switch hosting a real AppKit `NSSwitch` on live macOS windows (with automatic
+/// drawn Metal fallback on headless/offscreen windows). Updates `is_on` and returns `true` on change.
+pub fn mac_switch_hosted(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    r: Rect,
+    mut is_on: bool,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let changed = false
+    if id.len() > 0u64 {
+        let out_v: [f64; 1] = [0.0]
+        let pf = BkHost.native_control_poll(ctx.handle, fnv1a_u32(id), mut out_v)
+        if (pf & NCTL_POLL_CHANGED) != 0u32 {
+            let nv = out_v[0] > 0.5
+            if nv != is_on {
+                is_on = nv
+                changed = true
+            }
+        }
+    }
+    if ctx_use_mac_native_controls(ctx) && id.len() > 0u64 {
+        let eff_layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+        let sw_w: f32 = if r.w >= 28.0 && r.w <= 42.0 { r.w } else { MAC_SWITCH_W }
+        let sw_h: f32 = if r.h >= 14.0 && r.h <= 19.0 { r.h } else { MAC_SWITCH_H }
+        let tx: f32 = if r.w > sw_w + 0.5 { r.x + r.w - sw_w } else { r.x }
+        let ty: f32 = if r.h > sw_h + 0.5 { r.y + (r.h - sw_h) * 0.5 } else { r.y }
+        let track = Rect.new(tx, ty, sw_w, sw_h)
+        let fl: u32 = (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+            | (if sw_h <= 18.0 { NCTL_STYLE_SMALL } else { 0u32 })
+        let ax_lbl = if label.len() > 0u64 { label } else { id }
+        ctx_push_layer(mut ctx, eff_layer)
+        ctx_add_native_control(mut ctx, id, NCTL_KIND_SWITCH, track, 48, AX_ROLE_SWITCH, fl, if is_on { 1.0 } else { 0.0 }, 0.0, 1.0, 1.0, ctx.palette.accent, ax_lbl, if is_on { "1" } else { "0" }, "", is_on)
+        ctx_pop_layer(mut ctx)
+        return changed
+    }
+    mac_switch(mut ctx, id, label, r, is_on, if is_on { 1.0 } else { 0.0 }, 0.0, false, disabled)
+    changed
+}
+
+// ----------------------------------------------------------------------------
+// 3. Checkbox (16x16pt 5.5pt squircle: 0=Off, 1=On, 2=Mixed) & Radio Button
+// ----------------------------------------------------------------------------
+
+pub fn mac_checkbox(mut ctx: RenderContext, id: str, pt: Point, state: u32, label: str, disabled: bool) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let pressed = !disabled && id.len() > 0u64 && ctx.pressed_id == id
+    let focused = !disabled && id.len() > 0u64 && ctx.focused_id == id && ctx.prefs.is_active != 0u32
+    let box_r = Rect.new(pt.x, pt.y, 16.0, 16.0)
+    if focused { draw_focus(mut ctx, layer, box_r, 5.5) }
+
+    if state != 0u32 {
+        ctx_add_rect(mut ctx, layer, box_r, acc_bg(ctx, pressed, disabled), 5.5, hc_w(ctx), hc_col(ctx))
+        let sym = if state == 2u32 { "minus" } else { "checkmark" }
+        ctx_add_symbol(mut ctx, layer, sym, box_r.x + 8.0, box_r.y + 8.0, 10.0, 700u32, Color.white(0.98), VIBRANCY_NONE)
+    } else {
+        ctx_add_rect(mut ctx, layer, box_r, ctrl_bg(ctx, pressed, disabled), 5.5, 1.0, ctx.palette.border_strong)
+    }
+
+    let hit_w: f32 = 16.0
+    if label.len() > 0u64 {
+        let lsz = ctx_measure_text(mut ctx, label, 13.0, 400u32, false)
+        ctx_push_decorative(mut ctx)
+        let _ = ctx_add_text(mut ctx, layer, label, pt.x + 24.0, pt.y + (16.0 - lsz.h) * 0.5, 13.0, 400u32, false, lbl_col(ctx, disabled), VIBRANCY_NONE)
+        ctx_pop_decorative(mut ctx)
+        hit_w = 24.0 + lsz.w
+    }
+
+    let hr = HitRegion.new(id.clone(), Rect.new(pt.x, pt.y - 2.0, hit_w, 20.0), 20, AX_ROLE_CHECKBOX, if label.len() > 0u64 { label } else { id })
+    hr.disabled = disabled; hr.selected = state != 0u32; hr.focused = focused
+    hr.value_str = if state == 2u32 { "Mixed" } else if state != 0u32 { "On" } else { "Off" }
+    hr.cursor = if disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+    ctx_add_hit(mut ctx, hr)
+}
+
+pub fn mac_radio(mut ctx: RenderContext, id: str, pt: Point, selected: bool, label: str, disabled: bool) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let pressed = !disabled && id.len() > 0u64 && ctx.pressed_id == id
+    let focused = !disabled && id.len() > 0u64 && ctx.focused_id == id && ctx.prefs.is_active != 0u32
+    let dot_r = Rect.new(pt.x, pt.y, 16.0, 16.0)
+    if focused { draw_focus(mut ctx, layer, dot_r, 8.0) }
+
+    if selected {
+        ctx_add_rect(mut ctx, layer, dot_r, acc_bg(ctx, pressed, disabled), 8.0, hc_w(ctx), hc_col(ctx))
+        ctx_add_rect(mut ctx, layer, Rect.new(pt.x + 5.5, pt.y + 5.5, 5.0, 5.0), Color.white(0.98), 2.5, 0.0, Color.clear())
+    } else {
+        ctx_add_rect(mut ctx, layer, dot_r, ctrl_bg(ctx, pressed, disabled), 8.0, 1.0, ctx.palette.border_strong)
+    }
+
+    let hit_w: f32 = 16.0
+    if label.len() > 0u64 {
+        let lsz = ctx_measure_text(mut ctx, label, 13.0, 400u32, false)
+        ctx_push_decorative(mut ctx)
+        let _ = ctx_add_text(mut ctx, layer, label, pt.x + 24.0, pt.y + (16.0 - lsz.h) * 0.5, 13.0, 400u32, false, lbl_col(ctx, disabled), VIBRANCY_NONE)
+        ctx_pop_decorative(mut ctx)
+        hit_w = 24.0 + lsz.w
+    }
+
+    let hr = HitRegion.new(id.clone(), Rect.new(pt.x, pt.y - 2.0, hit_w, 20.0), 20, AX_ROLE_RADIO, if label.len() > 0u64 { label } else { id })
+    hr.disabled = disabled; hr.selected = selected; hr.focused = focused
+    hr.cursor = if disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+    ctx_add_hit(mut ctx, hr)
+}
+
+// ----------------------------------------------------------------------------
+// 4. Segmented Control (24pt height, hidden adjacent dividers, elevated thumb)
+// ----------------------------------------------------------------------------
+
+/// Returns the intrinsic label-fitted width for a compact macOS segmented control (like SwiftUI
+/// `Picker(...).pickerStyle(.segmented)` in an inspector, sized only as wide as its labels).
+pub fn mac_segmented_control_intrinsic_width(mut ctx: RenderContext, labels: [str]) -> f32 needs { BkHost } {
+    let n = labels.len()
+    if n == 0u64 { return 0.0 }
+    let max_lw: f32 = 0.0
+    for i in 0..n {
+        let lw = ctx_measure_text(mut ctx, labels[i], 12.5, 600u32, false).w
+        if lw > max_lw { max_lw = lw }
+    }
+    let seg_w = max_lw + 22.0
+    let eff_seg = if seg_w < 44.0 { 44.0 } else { seg_w }
+    eff_seg * n.to_f32() + 4.0
+}
+
+pub fn mac_segmented_control(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    labels: [str],
+    selected_idx: u64,
+    disabled: bool
+) needs { BkHost } {
+    let n = labels.len()
+    if n == 0u64 { return }
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    if ctx_use_mac_native_controls(ctx) && id_prefix.len() > 0u64 {
+        let fl: u32 = NCTL_SYNTH_CLICK
+            | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+        let joined = join_tabs(labels)
+        let sel_lbl = if selected_idx < n { labels[selected_idx] } else { "" }
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, id_prefix, NCTL_KIND_SEGMENTED, r, 21, AX_ROLE_TAB, fl, selected_idx.to_f64(), 0.0, (n - 1u64).to_f64(), 1.0, ctx.palette.accent, id_prefix, sel_lbl, joined, false)
+        ctx_pop_layer(mut ctx)
+        let seg_w: f32 = r.w / n.to_f32()
+        for i in 0..n {
+            let sr = Rect.new(r.x + seg_w * i.to_f32(), r.y, seg_w, r.h)
+            let hr = HitRegion.new("${id_prefix}_${i}", sr, 22, AX_ROLE_TAB, labels[i])
+            hr.disabled = disabled; hr.selected = (i == selected_idx); hr.native_hosted = true
+            hr.cursor = if disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+            ctx_add_hit(mut ctx, hr)
+        }
+        return
+    }
+    let rad: f32 = 7.0
+    ctx_add_rect(mut ctx, layer, r, track_off_bg(ctx, false), rad, hc_w(ctx), hc_col(ctx))
+
+    let seg_w: f32 = r.w / n.to_f32()
+    for i in 0..n {
+        let sx = r.x + seg_w * i.to_f32()
+        let sr = Rect.new(sx, r.y, seg_w, r.h)
+        let seg_id = "${id_prefix}_${i}"
+        let is_sel = i == selected_idx
+        let pressed = !disabled && ctx.pressed_id == seg_id
+
+        if is_sel {
+            let thumb = Rect.new(sx + 2.0, r.y + 2.0, seg_w - 4.0, r.h - 4.0)
+            let tcol = if ctx.is_light_mode { Color.white(0.98) } else { Color.hex(0x46464A, 1.0) }
+            ctx_add_shadow(mut ctx, layer, thumb, rad - 1.5, 2.0, 0.5, Color.rgba(0.0, 0.0, 0.0, 0.16), false)
+            ctx_add_rect(mut ctx, layer, thumb, tcol, rad - 1.5, 0.5, ctx.palette.border)
+        } else if pressed {
+            let pcol = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.07) } else { Color.rgba(1.0, 1.0, 1.0, 0.08) }
+            ctx_add_rect(mut ctx, layer, Rect.new(sx + 2.0, r.y + 2.0, seg_w - 4.0, r.h - 4.0), pcol, rad - 1.5, 0.0, Color.clear())
+        }
+
+        // 1x14pt divider hidden adjacent to selected segment
+        if i > 0u64 && i != selected_idx && (i - 1u64) != selected_idx {
+            let div_r = Rect.new(sx - 0.5, r.y + (r.h - 14.0) * 0.5, 1.0, 14.0)
+            ctx_add_rect(mut ctx, layer, div_r, ctx.palette.divider, 0.0, 0.0, Color.clear())
+        }
+
+        let w: u32 = if is_sel { 600u32 } else { 400u32 }
+        let tc = if is_sel { lbl_col(ctx, disabled) } else { ctx.palette.text_secondary }
+        ctx_push_decorative(mut ctx)
+        ctx_add_text_centered(mut ctx, layer, labels[i], sr, 12.5, w, false, tc, VIBRANCY_NONE)
+        ctx_pop_decorative(mut ctx)
+
+        let hr = HitRegion.new(seg_id, sr, 22, AX_ROLE_TAB, labels[i])
+        hr.disabled = disabled; hr.selected = is_sel
+        hr.cursor = if disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+        ctx_add_hit(mut ctx, hr)
+    }
+}
+
+/// macOS 27 Toolbar Segmented Picker (full outer Liquid Glass capsule + full inner capsule selection pill).
+/// Use this in toolbars; use `mac_segmented_control` (compact rounded-rect) inside inspectors & forms.
+pub fn mac_toolbar_segmented(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    labels: [str],
+    selected_idx: u64,
+    disabled: bool
+) needs { BkHost } {
+    let n = labels.len()
+    if n == 0u64 { return }
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    if ctx_use_mac_native_controls(ctx) && id_prefix.len() > 0u64 {
+        let fl: u32 = NCTL_SYNTH_CLICK | NCTL_STYLE_GLASS | NCTL_STYLE_CAPSULE
+            | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+        let joined = join_tabs(labels)
+        let sel_lbl = if selected_idx < n { labels[selected_idx] } else { "" }
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, id_prefix, NCTL_KIND_SEGMENTED, r, 57, AX_ROLE_TAB, fl, selected_idx.to_f64(), 0.0, (n - 1u64).to_f64(), 1.0, ctx.palette.accent, id_prefix, sel_lbl, joined, false)
+        ctx_pop_layer(mut ctx)
+        let seg_w: f32 = r.w / n.to_f32()
+        for i in 0..n {
+            let sr = Rect.new(r.x + seg_w * i.to_f32(), r.y, seg_w, r.h)
+            let hr = HitRegion.new("${id_prefix}_${i}", sr, 58, AX_ROLE_TAB, labels[i])
+            hr.disabled = disabled; hr.selected = (i == selected_idx); hr.native_hosted = true
+            hr.cursor = if disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+            ctx_add_hit(mut ctx, hr)
+        }
+        return
+    }
+    let rad: f32 = r.h * 0.5
+    ctx_add_shadow(mut ctx, layer, r, rad, 8.0, 3.0, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.10 } else { 0.28 }), false)
+    ctx_add_liquid_glass(mut ctx, layer, r, rad, ctx.palette.glass_tint, 1.0, false)
+
+    let pad: f32 = 3.0
+    let inner_w: f32 = if r.w > pad * 2.0 { r.w - pad * 2.0 } else { r.w }
+    let seg_w: f32 = inner_w / n.to_f32()
+    let thumb_h: f32 = if r.h > pad * 2.0 { r.h - pad * 2.0 } else { r.h }
+    let thumb_rad: f32 = thumb_h * 0.5
+    let vib = glass_vibrancy(ctx.is_light_mode)
+
+    for i in 0..n {
+        let sx = r.x + pad + seg_w * i.to_f32()
+        let sr = Rect.new(sx, r.y + pad, seg_w, thumb_h)
+        let seg_id = "${id_prefix}_${i}"
+        let is_sel = i == selected_idx
+        let hov = !disabled && ctx.hovered_id == seg_id
+        let pressed = !disabled && ctx.pressed_id == seg_id
+
+        if is_sel {
+            let pill_col = if ctx.is_light_mode { Color.rgba(1.0, 1.0, 1.0, 0.78) } else { Color.rgba(1.0, 1.0, 1.0, 0.20) }
+            ctx_add_shadow(mut ctx, layer, sr, thumb_rad, 3.0, 1.0, Color.rgba(0.0, 0.0, 0.0, 0.14), false)
+            ctx_add_rect(mut ctx, layer, sr, pill_col, thumb_rad, 0.5, ctx.palette.glass_border)
+        } else if pressed {
+            let pcol = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.09) } else { Color.rgba(1.0, 1.0, 1.0, 0.12) }
+            ctx_add_rect(mut ctx, layer, sr, pcol, thumb_rad, 0.0, Color.clear())
+        } else if hov {
+            let hcol = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.05) } else { Color.rgba(1.0, 1.0, 1.0, 0.07) }
+            ctx_add_rect(mut ctx, layer, sr, hcol, thumb_rad, 0.0, Color.clear())
+        }
+
+        let w: u32 = if is_sel { 600u32 } else { 500u32 }
+        let tc = if disabled {
+            ctx.palette.text_tertiary
+        } else if is_sel {
+            ctx.palette.text_primary
+        } else {
+            glass_ink_secondary(ctx.is_light_mode)
+        }
+        let tv = if is_sel { VIBRANCY_NONE } else { vib }
+        ctx_push_decorative(mut ctx)
+        ctx_add_text_centered(mut ctx, layer, labels[i], sr, 12.5, w, false, tc, tv)
+        ctx_pop_decorative(mut ctx)
+
+        let hr = HitRegion.new(seg_id, sr, 58, AX_ROLE_TAB, labels[i])
+        hr.disabled = disabled; hr.selected = is_sel
+        hr.cursor = if disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+        ctx_add_hit(mut ctx, hr)
+    }
+}
+
+/// Stateful macOS 27 segmented control hosting a real AppKit `NSSegmentedControl` (capsule +
+/// `NSGlassEffectView` when `toolbar_glass == true`, rounded-rect otherwise) with explicit VoiceOver `label`.
+/// Updates `selected_idx` and returns `true` on selection change.
+pub fn mac_segmented_hosted_labeled(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    r: Rect,
+    labels: [str],
+    mut selected_idx: u64,
+    toolbar_glass: bool,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let n = labels.len()
+    if n == 0u64 { return false }
+    let changed = false
+    if id.len() > 0u64 {
+        let out_v: [f64; 1] = [0.0]
+        let pf = BkHost.native_control_poll(ctx.handle, fnv1a_u32(id), mut out_v)
+        if (pf & NCTL_POLL_CHANGED) != 0u32 {
+            let ni = (out_v[0] + 0.5).to_i64()
+            if ni >= 0i64 && ni.to_u64() < n && ni.to_u64() != selected_idx {
+                selected_idx = ni.to_u64()
+                changed = true
+            }
+        }
+    }
+    if ctx_use_mac_native_controls(ctx) && id.len() > 0u64 {
+        let layer = ctx_current_layer(ctx, if toolbar_glass { LAYER_GLASS_CHROME } else { LAYER_BASE_CHROME })
+        let fl: u32 = (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+            | (if toolbar_glass { NCTL_STYLE_GLASS | NCTL_STYLE_CAPSULE } else { 0u32 })
+        let joined = join_tabs(labels)
+        let sel_lbl = if selected_idx < n { labels[selected_idx] } else { "" }
+        let ax_lbl = if label.len() > 0u64 { label } else { id }
+        let z_ord: i32 = if toolbar_glass { 57 } else { 21 }
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, id, NCTL_KIND_SEGMENTED, r, z_ord, AX_ROLE_TAB, fl, selected_idx.to_f64(), 0.0, (n - 1u64).to_f64(), 1.0, ctx.palette.accent, ax_lbl, sel_lbl, joined, false)
+        ctx_pop_layer(mut ctx)
+        return changed
+    }
+    if toolbar_glass {
+        mac_toolbar_segmented(mut ctx, id, r, labels, selected_idx, disabled)
+    } else {
+        mac_segmented_control(mut ctx, id, r, labels, selected_idx, disabled)
+    }
+    changed
+}
+
+/// Stateful macOS 27 segmented control hosting a real AppKit `NSSegmentedControl` (capsule +
+/// `NSGlassEffectView` when `toolbar_glass == true`, rounded-rect otherwise). Updates `selected_idx`
+/// and returns `true` on selection change. Use `mac_segmented_hosted_labeled` to supply an explicit VoiceOver label.
+pub fn mac_segmented_hosted(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    labels: [str],
+    mut selected_idx: u64,
+    toolbar_glass: bool,
+    disabled: bool
+) -> bool needs { BkHost } {
+    mac_segmented_hosted_labeled(mut ctx, id, id, r, labels, mut selected_idx, toolbar_glass, disabled)
+}
+
+/// Unified macOS 27 Liquid Glass Toolbar Button Group (single capsule pill with crisp 1pt vertical dividers).
+/// Ideal for Back/Forward navigation, transport controls, or grouped toolbar actions.
+/// Each button registers hit ID `"${id_prefix}_${i}"` (`AX_ROLE_BUTTON`).
+pub fn mac_toolbar_button_group(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    symbols: [str],
+    labels: [str],
+    disabled: [bool]
+) needs { BkHost } {
+    let n = if symbols.len() > labels.len() { symbols.len() } else { labels.len() }
+    if n == 0u64 { return }
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    if ctx_use_mac_native_controls(ctx) && id_prefix.len() > 0u64 {
+        let light_fl: u32 = if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 }
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, "${id_prefix}__glass", NCTL_KIND_GLASS_GROUP, r, 56, AX_ROLE_GROUP, light_fl, 8.0, 0.0, 0.0, 0.0, ctx.palette.accent, "", "", "", false)
+        let seg_w: f32 = r.w / n.to_f32()
+        for i in 0..n {
+            let sr = Rect.new(r.x + seg_w * i.to_f32(), r.y, seg_w, r.h)
+            let bid = "${id_prefix}_${i}"
+            let is_dis = if i < disabled.len() { disabled[i] } else { false }
+            let sym = if i < symbols.len() { symbols[i] } else { "" }
+            let lbl = if i < labels.len() { labels[i] } else { "" }
+            let ax_lbl = if lbl.len() > 0u64 { lbl } else if sym.len() > 0u64 { sym } else { bid.clone() }
+            let fl_b: u32 = NCTL_SYNTH_CLICK | NCTL_STYLE_SUBTLE | light_fl | (if is_dis { NCTL_DISABLED } else { 0u32 })
+            ctx_add_native_control(mut ctx, bid, NCTL_KIND_BUTTON, sr, 58, AX_ROLE_BUTTON, fl_b, 0.0, 0.0, 1.0, 1.0, ctx.palette.accent, ax_lbl, "", "${lbl}\t${sym}", false)
+        }
+        ctx_pop_layer(mut ctx)
+        return
+    }
+    let rad: f32 = r.h * 0.5
+    ctx_add_shadow(mut ctx, layer, r, rad, 8.0, 3.0, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.10 } else { 0.28 }), false)
+    ctx_add_liquid_glass(mut ctx, layer, r, rad, ctx.palette.glass_tint, 1.0, false)
+
+    let seg_w: f32 = r.w / n.to_f32()
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    let my: f32 = r.y + r.h * 0.5
+
+    for i in 0..n {
+        let sx = r.x + seg_w * i.to_f32()
+        let sr = Rect.new(sx, r.y, seg_w, r.h)
+        let bid = "${id_prefix}_${i}"
+        let is_dis = if i < disabled.len() { disabled[i] } else { false }
+        let hov = !is_dis && ctx.hovered_id == bid
+        let pressed = !is_dis && ctx.pressed_id == bid
+        let hi_r = rect_inset(sr, 2.5, 2.5)
+        let hi_rad = hi_r.h * 0.5
+
+        if pressed {
+            let pcol = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.11) } else { Color.rgba(1.0, 1.0, 1.0, 0.16) }
+            ctx_add_rect(mut ctx, layer, hi_r, pcol, hi_rad, 0.0, Color.clear())
+        } else if hov {
+            let hcol = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.06) } else { Color.rgba(1.0, 1.0, 1.0, 0.09) }
+            ctx_add_rect(mut ctx, layer, hi_r, hcol, hi_rad, 0.0, Color.clear())
+        }
+
+        // Crisp 1pt vertical internal divider between buttons
+        if i > 0u64 {
+            let div_h: f32 = if r.h > 14.0 { r.h - 14.0 } else { r.h * 0.5 }
+            let div_col = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.14) } else { Color.rgba(1.0, 1.0, 1.0, 0.16) }
+            ctx_add_rect(mut ctx, layer, Rect.new(sx - 0.5, my - div_h * 0.5, 1.0, div_h), div_col, 0.0, 0.0, Color.clear())
+        }
+
+        let sym = if i < symbols.len() { symbols[i] } else { "" }
+        let lbl = if i < labels.len() { labels[i] } else { "" }
+        let ink = if is_dis { ctx.palette.text_tertiary } else { glass_ink(ctx.is_light_mode) }
+        let tv = if is_dis { VIBRANCY_NONE } else { vib }
+        ctx_push_decorative(mut ctx)
+        if sym.len() > 0u64 && lbl.len() > 0u64 {
+            let lsz = ctx_measure_text(mut ctx, lbl, 12.0, 500u32, false)
+            let tot = 17.0 + lsz.w
+            let bx = sx + (seg_w - tot) * 0.5
+            ctx_add_symbol(mut ctx, layer, sym, bx + 6.5, my, 12.5, 500u32, ink, tv)
+            let _ = ctx_add_text(mut ctx, layer, lbl, bx + 17.0, my - lsz.h * 0.5, 12.0, 500u32, false, ink, tv)
+        } else if sym.len() > 0u64 {
+            ctx_add_symbol(mut ctx, layer, sym, sx + seg_w * 0.5, my, 13.0, 500u32, ink, tv)
+        } else if lbl.len() > 0u64 {
+            ctx_add_text_centered(mut ctx, layer, lbl, sr, 12.0, 500u32, false, ink, tv)
+        }
+        ctx_pop_decorative(mut ctx)
+
+        let ax_lbl = if lbl.len() > 0u64 { lbl } else if sym.len() > 0u64 { sym } else { bid.clone() }
+        let hr = HitRegion.new(bid, sr, 58, AX_ROLE_BUTTON, ax_lbl)
+        hr.disabled = is_dis
+        hr.cursor = if is_dis { CURSOR_ARROW } else { CURSOR_POINTER }
+        ctx_add_hit(mut ctx, hr)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. Slider (6pt track + optional ticks + 20x16pt thumb -> 26x21pt Mode 7 LiftLayer lens!)
+// ----------------------------------------------------------------------------
+
+pub fn mac_slider(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    r: Rect,
+    value_01: f32,
+    lift_amount: f32,
+    tick_count: u64,
+    disabled: bool
+) needs { BkHost } {
+    mac_slider_on_layer(mut ctx, ctx_current_layer(ctx, LAYER_BASE_CHROME), id, label, r, value_01, lift_amount, tick_count, disabled)
+}
+
+pub fn mac_slider_on_layer(
+    mut ctx: RenderContext,
+    layer: u32,
+    id: str,
+    label: str,
+    r: Rect,
+    value_01: f32,
+    lift_amount: f32,
+    tick_count: u64,
+    disabled: bool
+) needs { BkHost } {
+    let eff_layer = ctx_current_layer(ctx, layer)
+    let v = c_clamp01(value_01)
+    let cy = r.y + r.h * 0.5
+    if ctx_use_mac_native_controls(ctx) && id.len() > 0u64 {
+        let fl: u32 = NCTL_SYNTH_CLICK | NCTL_CONTINUOUS
+            | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+        let ctrl_r = Rect.new(r.x, cy - 11.0, r.w, 22.0)
+        let pct = (v * 100.0 + 0.5).to_i32()
+        let ax_lbl = if label.len() > 0u64 { label } else { id }
+        ctx_push_layer(mut ctx, eff_layer)
+        ctx_add_native_control(mut ctx, id, NCTL_KIND_SLIDER, ctrl_r, 48, AX_ROLE_SLIDER, fl, v.to_f64(), 0.0, 1.0, tick_count.to_f64(), ctx.palette.accent, ax_lbl, "${pct}%", "", false)
+        ctx_pop_layer(mut ctx)
+        return
+    }
+    let lift = if disabled { 0.0 } else { c_clamp01(lift_amount) }
+    let track_r = Rect.new(r.x, cy - 3.0, r.w, 6.0)
+    let tr_bg = if eff_layer == LAYER_GLASS_CHROME {
+        if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.16) } else { Color.rgba(1.0, 1.0, 1.0, 0.20) }
+    } else {
+        track_off_bg(ctx, false)
+    }
+    ctx_add_rect(mut ctx, eff_layer, track_r, tr_bg, 3.0, hc_w(ctx), hc_col(ctx))
+
+    let fill_w = r.w * v
+    if fill_w > 1.0 {
+        ctx_add_rect(mut ctx, eff_layer, Rect.new(r.x, cy - 3.0, fill_w, 6.0), acc_bg(ctx, false, disabled), 3.0, 0.0, Color.clear())
+    }
+
+    if tick_count >= 2u64 {
+        for i in 0..tick_count {
+            let frac = i.to_f32() / (tick_count - 1u64).to_f32()
+            let tx = r.x + 10.0 + (r.w - 20.0) * frac
+            ctx_add_rect(mut ctx, eff_layer, Rect.new(tx - 1.0, cy + 7.0, 2.0, 2.0), ctx.palette.text_tertiary, 1.0, 0.0, Color.clear())
+        }
+    }
+
+    let rest_w: f32 = 20.0
+    let rest_h: f32 = 16.0
+    let cx = r.x + rest_w * 0.5 + (r.w - rest_w) * v
+    let op_a = 1.0 - lift
+
+    if op_a > 0.01 {
+        let th = Rect.new(cx - rest_w * 0.5, cy - rest_h * 0.5, rest_w, rest_h)
+        ctx_add_shadow(mut ctx, eff_layer, th, rest_h * 0.5, 2.5, 1.0, Color.rgba(0.0, 0.0, 0.0, 0.24 * op_a), false)
+        ctx_add_rect(mut ctx, eff_layer, th, Color.rgba(1.0, 1.0, 1.0, (if disabled { 0.6 } else { 1.0 }) * op_a), rest_h * 0.5, 0.5, ctx.palette.border)
+    }
+    if lift > 0.01 {
+        let lw = rest_w + (28.0 - rest_w) * lift
+        let lh = rest_h + (22.0 - rest_h) * lift
+        let lr = Rect.new(cx - lw * 0.5, cy - lh * 0.5, lw, lh)
+        let lens_layer = if eff_layer >= LAYER_GLASS_CHROME { LAYER_OVERLAY } else { LAYER_GLASS_CHROME }
+        ctx_add_shadow(mut ctx, lens_layer, lr, lh * 0.5, 4.5, 2.0, Color.rgba(0.0, 0.0, 0.0, 0.22 * lift), false)
+        ctx_add_lift_lens(mut ctx, lens_layer, lr, lh * 0.5, lift)
+    }
+
+    let hit_r = Rect.new(r.x - 4.0, cy - 13.0, r.w + 8.0, 26.0)
+    let pct = (v * 100.0 + 0.5).to_i32()
+    let ax_lbl = if label.len() > 0u64 { label } else { id }
+    let hr = HitRegion.new(id.clone(), hit_r, 48, AX_ROLE_SLIDER, ax_lbl)
+    hr.disabled = disabled
+    hr.value_str = "${pct}%"
+    hr.cursor = if disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+    ctx_add_hit(mut ctx, hr)
+}
+
+/// Stateful macOS 27 slider hosting a real AppKit `NSSlider` (with macOS 27 Liquid Glass thumb
+/// stretch on drag, tick marks, and native VoiceOver adjustable actions). Updates `value_01` and
+/// returns `true` whenever the slider moves.
+pub fn mac_slider_hosted(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    r: Rect,
+    mut value_01: f32,
+    tick_count: u64,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let changed = false
+    if id.len() > 0u64 {
+        let out_v: [f64; 1] = [0.0]
+        let pf = BkHost.native_control_poll(ctx.handle, fnv1a_u32(id), mut out_v)
+        if (pf & NCTL_POLL_CHANGED) != 0u32 {
+            let nv = c_clamp01(out_v[0].to_f32())
+            if (nv - value_01).abs() > 0.0001 {
+                value_01 = nv
+                changed = true
+            }
+        }
+    }
+    if ctx_use_mac_native_controls(ctx) && id.len() > 0u64 {
+        let eff_layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+        let v = c_clamp01(value_01)
+        let cy = r.y + r.h * 0.5
+        let ctrl_r = Rect.new(r.x, cy - 11.0, r.w, 22.0)
+        let fl: u32 = NCTL_CONTINUOUS
+            | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+        let pct = (v * 100.0 + 0.5).to_i32()
+        let ax_lbl = if label.len() > 0u64 { label } else { id }
+        ctx_push_layer(mut ctx, eff_layer)
+        ctx_add_native_control(mut ctx, id, NCTL_KIND_SLIDER, ctrl_r, 48, AX_ROLE_SLIDER, fl, v.to_f64(), 0.0, 1.0, tick_count.to_f64(), ctx.palette.accent, ax_lbl, "${pct}%", "", false)
+        ctx_pop_layer(mut ctx)
+        return changed
+    }
+    mac_slider(mut ctx, id, label, r, value_01, 0.0, tick_count, disabled)
+    changed
+}
+
+// ----------------------------------------------------------------------------
+// 6. Pop-Up Button + Floating Liquid Glass Menu, Stepper, Progress, Spinner
+// ----------------------------------------------------------------------------
+
+/// Returns the intrinsic label-fitted width for a macOS pop-up button (~96pt for `"Washed"`).
+pub fn mac_popup_button_intrinsic_width(mut ctx: RenderContext, selected_label: str) -> f32 needs { BkHost } {
+    let lsz = ctx_measure_text(mut ctx, selected_label, 13.0, 400u32, false)
+    let w = lsz.w + 46.0
+    if w < 68.0 { 68.0 } else { w }
+}
+
+/// Renders a label-fitted `mac_popup_button` (`24pt` tall, intrinsic width capped to `slot_r.w`),
+/// right-aligned (`right_align == true`, matching SwiftUI inspector pickers) or left-aligned inside `slot_r`.
+pub fn mac_popup_button_fitted(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    slot_r: Rect,
+    selected_label: str,
+    right_align: bool,
+    disabled: bool
+) needs { BkHost } {
+    let ideal_w = mac_popup_button_intrinsic_width(mut ctx, selected_label)
+    let bw = if ideal_w < slot_r.w { ideal_w } else { slot_r.w }
+    let bh: f32 = if slot_r.h >= 20.0 && slot_r.h <= 26.0 { slot_r.h } else { 24.0 }
+    let bx = if right_align { slot_r.x + slot_r.w - bw } else { slot_r.x }
+    let by = slot_r.y + (slot_r.h - bh) * 0.5
+    mac_popup_button(mut ctx, id, label, Rect.new(bx, by, bw, bh), selected_label, disabled)
+}
+
+pub fn mac_popup_button(mut ctx: RenderContext, id: str, label: str, r: Rect, selected_label: str, disabled: bool) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let ax_lbl = if label.len() > 0u64 { label } else { selected_label }
+    if ctx_use_mac_native_controls(ctx) && id.len() > 0u64 {
+        let fl: u32 = NCTL_SYNTH_CLICK
+            | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, id, NCTL_KIND_MENU_BUTTON, r, 22, AX_ROLE_POPUP, fl, 0.0, 0.0, 0.0, 1.0, ctx.palette.accent, ax_lbl, selected_label, selected_label, false)
+        ctx_pop_layer(mut ctx)
+        return
+    }
+    let pressed = !disabled && id.len() > 0u64 && ctx.pressed_id == id
+    ctx_add_rect(mut ctx, layer, r, ctrl_bg(ctx, pressed, disabled), 6.0, hc_w(ctx), hc_col(ctx))
+    let lsz = ctx_measure_text(mut ctx, selected_label, 13.0, 400u32, false)
+    ctx_push_decorative(mut ctx)
+    let _ = ctx_add_text_truncated(mut ctx, layer, selected_label, r.x + 10.0, r.y + (r.h - lsz.h) * 0.5, r.w - 34.0, 13.0, 400u32, false, lbl_col(ctx, disabled), VIBRANCY_NONE)
+    ctx_pop_decorative(mut ctx)
+
+    let chev_box = Rect.new(r.x + r.w - 20.0, r.y + 3.0, 17.0, r.h - 6.0)
+    ctx_add_rect(mut ctx, layer, chev_box, acc_bg(ctx, pressed, disabled), 4.5, 0.0, Color.clear())
+    ctx_add_symbol(mut ctx, layer, "chevron.up.chevron.down", chev_box.x + 8.5, chev_box.y + chev_box.h * 0.5, 9.0, 700u32, Color.white(0.98), VIBRANCY_NONE)
+
+    let hr = HitRegion.new(id.clone(), r, 22, AX_ROLE_POPUP, ax_lbl)
+    hr.disabled = disabled
+    hr.value_str = selected_label.clone()
+    hr.cursor = if disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+    ctx_add_hit(mut ctx, hr)
+}
+
+/// Stateful macOS 27 pop-up button hosting a real AppKit `NSPopUpButton` with its own native
+/// `NSMenu` (checkmarks, keyboard navigation, macOS 27 Liquid Glass menu animation, and VoiceOver).
+/// Updates `selected_idx` and returns `true` when the user chooses an item.
+pub fn mac_popup_button_hosted(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    r: Rect,
+    options: [str],
+    mut selected_idx: u64,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let n = options.len()
+    if n == 0u64 { return false }
+    if selected_idx >= n { selected_idx = 0u64 }
+    let changed = false
+    if id.len() > 0u64 {
+        let out_v: [f64; 1] = [0.0]
+        let pf = BkHost.native_control_poll(ctx.handle, fnv1a_u32(id), mut out_v)
+        if (pf & NCTL_POLL_CHANGED) != 0u32 {
+            let ni = (out_v[0] + 0.5).to_i64()
+            if ni >= 0i64 && ni.to_u64() < n && ni.to_u64() != selected_idx {
+                selected_idx = ni.to_u64()
+                changed = true
+            }
+        }
+    }
+    let sel_lbl = options[selected_idx]
+    if ctx_use_mac_native_controls(ctx) && id.len() > 0u64 {
+        let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+        let fl: u32 = (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+        let ax_lbl = if label.len() > 0u64 { label } else { sel_lbl }
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, id, NCTL_KIND_MENU_BUTTON, r, 22, AX_ROLE_POPUP, fl, selected_idx.to_f64(), 0.0, (n - 1u64).to_f64(), 1.0, ctx.palette.accent, ax_lbl, sel_lbl, join_tabs(options), false)
+        ctx_pop_layer(mut ctx)
+        return changed
+    }
+    mac_popup_button(mut ctx, id, label, r, sel_lbl, disabled)
+    changed
+}
+
+/// Label-fitted companion to `mac_popup_button_hosted` (`24pt` tall, intrinsic width capped to `slot_r.w`,
+/// right- or left-aligned inside `slot_r`).
+pub fn mac_popup_button_hosted_fitted(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    slot_r: Rect,
+    options: [str],
+    mut selected_idx: u64,
+    right_align: bool,
+    disabled: bool
+) -> bool needs { BkHost } {
+    if options.len() == 0u64 { return false }
+    let idx = if selected_idx < options.len() { selected_idx } else { 0u64 }
+    let ideal_w = mac_popup_button_intrinsic_width(mut ctx, options[idx])
+    let bw = if ideal_w < slot_r.w { ideal_w } else { slot_r.w }
+    let bh: f32 = if slot_r.h >= 20.0 && slot_r.h <= 26.0 { slot_r.h } else { 24.0 }
+    let bx = if right_align { slot_r.x + slot_r.w - bw } else { slot_r.x }
+    let by = slot_r.y + (slot_r.h - bh) * 0.5
+    mac_popup_button_hosted(mut ctx, id, label, Rect.new(bx, by, bw, bh), options, mut selected_idx, disabled)
+}
+
+/// Borderless grouped-form pop-up button matching SwiftUI macOS 27 `.formStyle(.grouped)` pickers:
+/// right-aligned title with a subtle circular grey chevron pill and native `NSMenu` (no outer bezel).
+pub fn mac_popup_button_hosted_form(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    r: Rect,
+    options: [str],
+    mut selected_idx: u64,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let n = options.len()
+    if n == 0u64 { return false }
+    if selected_idx >= n { selected_idx = 0u64 }
+    let changed = false
+    if id.len() > 0u64 {
+        let out_v: [f64; 1] = [0.0]
+        let pf = BkHost.native_control_poll(ctx.handle, fnv1a_u32(id), mut out_v)
+        if (pf & NCTL_POLL_CHANGED) != 0u32 {
+            let ni = (out_v[0] + 0.5).to_i64()
+            if ni >= 0i64 && ni.to_u64() < n && ni.to_u64() != selected_idx {
+                selected_idx = ni.to_u64()
+                changed = true
+            }
+        }
+    }
+    let sel_lbl = options[selected_idx]
+    let ax_lbl = if label.len() > 0u64 { label } else { sel_lbl }
+    if ctx_use_mac_native_controls(ctx) && id.len() > 0u64 {
+        let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+        let fl: u32 = NCTL_STYLE_SUBTLE
+            | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, id, NCTL_KIND_MENU_BUTTON, r, 22, AX_ROLE_POPUP, fl, selected_idx.to_f64(), 0.0, (n - 1u64).to_f64(), 1.0, ctx.palette.accent, ax_lbl, sel_lbl, join_tabs(options), false)
+        ctx_pop_layer(mut ctx)
+        return changed
+    }
+    // Drawn fallback for headless / offscreen: borderless right-aligned title + 20pt circular grey chevron
+    // centered 13pt from right edge with 13pt gap after the title (matching SwiftUI macOS 27 grouped forms).
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let chev_d: f32 = 20.0
+    let chev_cx: f32 = r.x + r.w - 13.0
+    let chev_r = Rect.new(chev_cx - chev_d * 0.5, r.y + (r.h - chev_d) * 0.5, chev_d, chev_d)
+    let pill_col = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.075) } else { Color.rgba(1.0, 1.0, 1.0, 0.13) }
+    ctx_add_rect(mut ctx, layer, chev_r, pill_col, chev_d * 0.5, 0.0, Color.clear())
+    ctx_add_symbol(mut ctx, layer, "chevron.up.chevron.down", chev_cx, chev_r.y + chev_d * 0.5, 10.0, 500u32, lbl_col(ctx, disabled), VIBRANCY_NONE)
+    let lsz = ctx_measure_text(mut ctx, sel_lbl, 13.0, 400u32, false)
+    let text_right = chev_r.x - 13.0
+    let avail_w = if text_right - r.x > 8.0 { text_right - r.x } else { 8.0 }
+    let tx = text_right - (if lsz.w < avail_w { lsz.w } else { avail_w })
+    ctx_push_decorative(mut ctx)
+    let _ = ctx_add_text_truncated(mut ctx, layer, sel_lbl, tx, r.y + (r.h - lsz.h) * 0.5, avail_w, 13.0, 400u32, false, lbl_col(ctx, disabled), VIBRANCY_NONE)
+    ctx_pop_decorative(mut ctx)
+    let hr = HitRegion.new(id.clone(), r, 22, AX_ROLE_POPUP, ax_lbl)
+    hr.disabled = disabled; hr.value_str = sel_lbl.clone(); hr.cursor = if disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+    ctx_add_hit(mut ctx, hr)
+    changed
+}
+
+/// Intrinsic width for a grouped-form borderless pop-up button (`label + 13pt gap + 20pt circle + 3pt trailing + 8pt leading`).
+pub fn mac_popup_button_form_intrinsic_width(mut ctx: RenderContext, selected_label: str) -> f32 needs { BkHost } {
+    let sz = ctx_measure_text(mut ctx, selected_label, 13.0, 400u32, false)
+    let w = sz.w + 44.0
+    if w < 72.0 { 72.0 } else { w }
+}
+
+/// Label-fitted grouped-form companion to `mac_popup_button_hosted_form` (`24pt` tall, intrinsic width
+/// capped to `slot_r.w`, right- or left-aligned inside `slot_r`, matching SwiftUI `.formStyle(.grouped)`).
+pub fn mac_popup_button_hosted_fitted_form(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    slot_r: Rect,
+    options: [str],
+    mut selected_idx: u64,
+    right_align: bool,
+    disabled: bool
+) -> bool needs { BkHost } {
+    if options.len() == 0u64 { return false }
+    let idx = if selected_idx < options.len() { selected_idx } else { 0u64 }
+    let ideal_w = mac_popup_button_form_intrinsic_width(mut ctx, options[idx])
+    let bw = if ideal_w < slot_r.w { ideal_w } else { slot_r.w }
+    let bh: f32 = if slot_r.h >= 20.0 && slot_r.h <= 26.0 { slot_r.h } else { 24.0 }
+    let bx = if right_align { slot_r.x + slot_r.w - bw } else { slot_r.x }
+    let by = slot_r.y + (slot_r.h - bh) * 0.5
+    mac_popup_button_hosted_form(mut ctx, id, label, Rect.new(bx, by, bw, bh), options, mut selected_idx, disabled)
+}
+
+pub fn mac_popup_menu(mut ctx: RenderContext, id_prefix: str, anchor: Rect, items: [str], selected_idx: u64) needs { BkHost } {
+    let n = items.len()
+    if n == 0u64 { return }
+    let row_h: f32 = 26.0
+    let pad: f32 = 5.0
+    let mh = row_h * n.to_f32() + pad * 2.0
+    let mw = if anchor.w > 160.0 { anchor.w } else { 160.0 }
+    let mr = Rect.new(anchor.x, anchor.y + anchor.h + 4.0, mw, mh)
+
+    ctx_add_shadow(mut ctx, LAYER_OVERLAY, mr, 12.0, 14.0, 8.0, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.16 } else { 0.42 }), false)
+    ctx_add_liquid_glass(mut ctx, LAYER_OVERLAY, mr, 12.0, ctx.palette.glass_tint, 1.0, false)
+
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    for i in 0..n {
+        let rr = Rect.new(mr.x + pad, mr.y + pad + row_h * i.to_f32(), mw - pad * 2.0, row_h)
+        let iid = "${id_prefix}_${i}"
+        let hov = ctx.hovered_id == iid
+        let is_sel = i == selected_idx
+        if hov {
+            ctx_add_rect(mut ctx, LAYER_OVERLAY, rr, ctx.palette.accent, 6.0, 0.0, Color.clear())
+        }
+        let tc = if hov { Color.white(0.98) } else { glass_ink(ctx.is_light_mode) }
+        let tv = if hov { VIBRANCY_NONE } else { vib }
+        if is_sel {
+            ctx_add_symbol(mut ctx, LAYER_OVERLAY, "checkmark", rr.x + 12.0, rr.y + row_h * 0.5, 10.0, 700u32, tc, tv)
+        }
+        let lsz = ctx_measure_text(mut ctx, items[i], 13.0, 500u32, false)
+        let _ = ctx_add_text(mut ctx, LAYER_OVERLAY, items[i], rr.x + 24.0, rr.y + (row_h - lsz.h) * 0.5, 13.0, 500u32, false, tc, tv)
+
+        let hr = HitRegion.new(iid, rr, 210, AX_ROLE_BUTTON, items[i])
+        hr.selected = is_sel; hr.cursor = CURSOR_POINTER
+        ctx_add_hit(mut ctx, hr)
+    }
+}
+
+pub fn mac_stepper(mut ctx: RenderContext, id_prefix: str, pt: Point, disabled: bool) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let r = Rect.new(pt.x, pt.y, 20.0, 24.0)
+    let id_inc = "${id_prefix}_inc"
+    let id_dec = "${id_prefix}_dec"
+    if ctx_use_mac_native_controls(ctx) && id_prefix.len() > 0u64 {
+        let fl: u32 = NCTL_SYNTH_CLICK
+            | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, id_prefix, NCTL_KIND_STEPPER, r, 21, AX_ROLE_STEPPER, fl, 0.0, -1000000.0, 1000000.0, 1.0, ctx.palette.accent, id_prefix, "", "", false)
+        ctx_pop_layer(mut ctx)
+        let h1 = HitRegion.new(id_inc, Rect.new(r.x, r.y, 20.0, 12.0), 22, AX_ROLE_STEPPER, "Increment")
+        h1.disabled = disabled; h1.native_hosted = true; h1.cursor = CURSOR_POINTER
+        let h2 = HitRegion.new(id_dec, Rect.new(r.x, r.y + 12.0, 20.0, 12.0), 22, AX_ROLE_STEPPER, "Decrement")
+        h2.disabled = disabled; h2.native_hosted = true; h2.cursor = CURSOR_POINTER
+        ctx_add_hit(mut ctx, h1)
+        ctx_add_hit(mut ctx, h2)
+        return
+    }
+    let p_inc = !disabled && ctx.pressed_id == id_inc
+    let p_dec = !disabled && ctx.pressed_id == id_dec
+    ctx_add_rect(mut ctx, layer, r, ctrl_bg(ctx, p_inc || p_dec, disabled), 6.0, hc_w(ctx), hc_col(ctx))
+    ctx_add_rect(mut ctx, layer, Rect.new(r.x + 3.0, r.y + 11.5, 14.0, 1.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
+    ctx_add_symbol(mut ctx, layer, "chevron.up", r.x + 10.0, r.y + 6.0, 8.0, 700u32, lbl_col(ctx, disabled), VIBRANCY_NONE)
+    ctx_add_symbol(mut ctx, layer, "chevron.down", r.x + 10.0, r.y + 18.0, 8.0, 700u32, lbl_col(ctx, disabled), VIBRANCY_NONE)
+
+    let h1 = HitRegion.new(id_inc, Rect.new(r.x, r.y, 20.0, 12.0), 22, AX_ROLE_STEPPER, "Increment")
+    h1.disabled = disabled; h1.cursor = CURSOR_POINTER
+    let h2 = HitRegion.new(id_dec, Rect.new(r.x, r.y + 12.0, 20.0, 12.0), 22, AX_ROLE_STEPPER, "Decrement")
+    h2.disabled = disabled; h2.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, h1)
+    ctx_add_hit(mut ctx, h2)
+}
+
+/// Stateful macOS 27 stepper hosting a real AppKit `NSStepper`. Updates `value` and returns `true` on change.
+pub fn mac_stepper_hosted(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    pt: Point,
+    mut value: f64,
+    min_val: f64,
+    max_val: f64,
+    step: f64,
+    wrap: bool,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let changed = false
+    if id.len() > 0u64 {
+        let out_v: [f64; 1] = [0.0]
+        let pf = BkHost.native_control_poll(ctx.handle, fnv1a_u32(id), mut out_v)
+        if (pf & NCTL_POLL_CHANGED) != 0u32 {
+            let nv = out_v[0]
+            if nv < min_val { nv = min_val }
+            if nv > max_val { nv = max_val }
+            if (nv - value).abs() > 1e-6 {
+                value = nv
+                changed = true
+            }
+        }
+    }
+    if ctx_use_mac_native_controls(ctx) && id.len() > 0u64 {
+        let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+        let r = Rect.new(pt.x, pt.y, 20.0, 24.0)
+        let fl: u32 = (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NCTL_DISABLED } else { 0u32 })
+            | (if wrap { NCTL_WRAP } else { 0u32 })
+        let ax_lbl = if label.len() > 0u64 { label } else { id }
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_control(mut ctx, id, NCTL_KIND_STEPPER, r, 21, AX_ROLE_STEPPER, fl, value, min_val, max_val, step, ctx.palette.accent, ax_lbl, "", "", false)
+        ctx_pop_layer(mut ctx)
+        return changed
+    }
+    mac_stepper(mut ctx, id, pt, disabled)
+    changed
+}
+
+pub fn mac_progress_bar(mut ctx: RenderContext, r: Rect, value_01: f32) {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let v = c_clamp01(value_01)
+    let h = if r.h >= 4.0 { r.h } else { 8.0 }
+    let bar = Rect.new(r.x, r.y, r.w, h)
+    ctx_add_rect(mut ctx, layer, bar, track_off_bg(ctx, false), h * 0.5, hc_w(ctx), hc_col(ctx))
+    let fw = r.w * v
+    if fw > 1.0 {
+        ctx_add_rect(mut ctx, layer, Rect.new(r.x, r.y, fw, h), ctx.palette.accent, h * 0.5, 0.0, Color.clear())
+    }
+}
+
+pub fn mac_spinner(mut ctx: RenderContext, r: Rect) {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    ctx_add_mac_spinner(mut ctx, layer, r, ctx.palette.text_secondary)
+}
+
+pub fn mac_badge(mut ctx: RenderContext, r: Rect, label: str, tint: Color) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    ctx_add_rect(mut ctx, layer, r, color_with_alpha(tint, 0.16), r.h * 0.5, 0.75, color_with_alpha(tint, 0.35))
+    ctx_add_text_centered(mut ctx, layer, label, r, 11.0, 600u32, false, tint, VIBRANCY_NONE)
+}
+
+pub fn mac_scrollbar(mut ctx: RenderContext, id: str, track: Rect, content_h: f32, viewport_h: f32, scroll_y: f32) {
+    if content_h <= viewport_h + 1.0 { return }
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let hov = id.len() > 0u64 && (ctx.hovered_id == id || ctx.pressed_id == id)
+    let w: f32 = if hov { 9.0 } else { 6.5 }
+    let ratio = c_clamp01(viewport_h / content_h)
+    let thumb_h_raw = track.h * ratio
+    let thumb_h: f32 = if thumb_h_raw < 28.0 { 28.0 } else { thumb_h_raw }
+    let max_sc = content_h - viewport_h
+    let frac = if max_sc > 0.0 { c_clamp01(scroll_y / max_sc) } else { 0.0 }
+    let ty = track.y + (track.h - thumb_h) * frac
+    let tr = Rect.new(track.x + track.w - w - 2.0, ty, w, thumb_h)
+    let col = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, if hov { 0.44 } else { 0.24 }) }
+              else { Color.rgba(1.0, 1.0, 1.0, if hov { 0.48 } else { 0.26 }) }
+    ctx_add_rect(mut ctx, layer, tr, col, w * 0.5, 0.0, Color.clear())
+    let hr = HitRegion.new(id, Rect.new(track.x + track.w - 14.0, track.y, 14.0, track.h), 40, AX_ROLE_GROUP, "Scrollbar")
+    hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+}
+
+/// Companion to `mac_scrollbar` that automatically skips drawing when `sc.hosted` is `true`
+/// (because AppKit's hosted `NSScrollView` already renders the real native `NSScroller`).
+pub fn mac_scrollbar_for(mut ctx: RenderContext, id: str, track: Rect, content_h: f32, sc: ScrollAxisState) {
+    if sc.hosted { return }
+    mac_scrollbar(mut ctx, id, track, content_h, sc.viewport_len, sc.offset)
+}
+
+/// Hosts a native clear AppKit `NSScrollView` over the macOS Metal canvas for `rect`, giving exact
+/// AppKit rubber-band bounce (`14/27/37/70/38 pt` stretch, `0.52/1.0` spring-back), real overlay/legacy
+/// `NSScroller`s honoring System Settings, Page Up/Down/Home/End, and optional unified-toolbar edge blur
+/// while clicks fall through directly to the Metal canvas.
+///
+/// Updates `sc_x` and `sc_y` in `f64` precision (exact at 100,000+ rows / 6,000,000+ pt) and returns
+/// the exact screen Y (`content_y`) where scroll content `0.0` sits (`rect.y + contentInsets.top - offset_y`).
+pub fn mac_scroll_region_2d(
+    mut ctx: RenderContext,
+    id: str,
+    rect: Rect,
+    content_w: f64,
+    content_h: f64,
+    cfg: HostedScrollConfig,
+    mut sc_x: ScrollAxisState,
+    mut sc_y: ScrollAxisState
+) -> f64 needs { BkHost } {
+    let sid = fnv1a_u32(id)
+    let eff_ch = if content_h > 0.0 { content_h } else { 0.0 }
+    let eff_cw = if content_w > 0.5 { content_w } else { rect.w.to_f64() }
+
+    let ox: [f64; 1] = [0.0]
+    let oy: [f64; 1] = [0.0]
+    let cy: [f64; 1] = [0.0]
+    let vy: [f32; 1] = [0.0]
+    let poll = BkHost.native_scroll_poll(ctx.handle, sid, mut ox, mut oy, mut cy, mut vy)
+    let is_active = (poll & NSV_POLL_ACTIVE) != 0u32
+
+    let send_set = sc_y.pending_set || sc_x.pending_set
+    let send_anim = sc_y.pending_set_animated || sc_x.pending_set_animated
+    let send_ox: f64 = if sc_x.pending_set { sc_x.pending_offset } else if is_active { ox[0] } else { sc_x.offset_f64 }
+    let send_oy: f64 = if sc_y.pending_set { sc_y.pending_offset } else if is_active { oy[0] } else { sc_y.offset_f64 }
+    sc_x.pending_set = false
+    sc_x.pending_set_animated = false
+    sc_y.pending_set = false
+    sc_y.pending_set_animated = false
+
+    // Preserve existing offset if a scroll view is newly created (e.g. switching back to a tab/view)
+    if !is_active && !send_set && (sc_y.offset_f64.abs() > 0.01 || sc_x.offset_f64.abs() > 0.01) {
+        send_set = true
+        send_anim = false
+        send_ox = sc_x.offset_f64
+        send_oy = sc_y.offset_f64
+    }
+
+    let content_y: f64 = if is_active {
+        sc_x.hosted = true
+        sc_x.hosted_id = sid
+        sc_y.hosted = true
+        sc_y.hosted_id = sid
+        if send_set && !send_anim {
+            sc_x.offset_f64 = send_ox
+            sc_x.offset = send_ox.to_f32()
+            sc_y.offset_f64 = send_oy
+            sc_y.offset = send_oy.to_f32()
+            rect.y.to_f64() + cfg.inset_top.to_f64() - send_oy
+        } else {
+            sc_x.offset_f64 = ox[0]
+            sc_x.offset = ox[0].to_f32()
+            sc_y.offset_f64 = oy[0]
+            sc_y.offset = oy[0].to_f32()
+            cy[0]
+        }
+    } else {
+        sc_x.hosted = false
+        sc_x.hosted_id = sid
+        sc_y.hosted = false
+        sc_y.hosted_id = sid
+        if send_set {
+            sc_x.offset_f64 = send_ox
+            sc_x.offset = send_ox.to_f32()
+            sc_y.offset_f64 = send_oy
+            sc_y.offset = send_oy.to_f32()
+        }
+        rect.y.to_f64() + cfg.inset_top.to_f64() - sc_y.offset_f64
+    }
+
+    sc_y.velocity = if is_active { vy[0] } else { sc_y.velocity }
+    sc_y.dragging = if is_active { (poll & (NSV_POLL_DRAGGING | NSV_POLL_DECELERATING)) != 0u32 } else { sc_y.dragging }
+    sc_x.dragging = sc_y.dragging
+    scroll_set_bounds_f64(mut sc_y, eff_ch, (rect.h - cfg.inset_top - cfg.inset_bottom).to_f64())
+    scroll_set_bounds_f64(mut sc_x, eff_cw, (rect.w - cfg.inset_left - cfg.inset_right).to_f64())
+
+    let fl: u32 = 0u32
+    if cfg.bounce_vertical { fl = fl | NSV_BOUNCE_Y }
+    if cfg.bounce_horizontal { fl = fl | NSV_BOUNCE_X }
+    if cfg.show_vertical_indicator { fl = fl | NSV_SHOW_IND_Y }
+    if cfg.show_horizontal_indicator { fl = fl | NSV_SHOW_IND_X }
+    if ctx.is_light_mode { fl = fl | NSV_LIGHT_MODE }
+    if cfg.allow_horizontal_scroll { fl = fl | NSV_ALLOW_H_SCROLL }
+    if send_set {
+        fl = fl | NSV_SET_OFFSET
+        if send_anim { fl = fl | NSV_SET_ANIMATED }
+    }
+
+    let has_c = ctx.clip_stack.len() > 0u64
+    let cr = if has_c { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.zero() }
+
+    ctx.native_scroll_pending.push(PendingNativeScroll {
+        scroll_id: sid,
+        flags: fl,
+        rect,
+        has_clip: has_c,
+        clip_rect: cr,
+        content_w: eff_cw,
+        content_h: eff_ch,
+        inset_top: cfg.inset_top,
+        inset_left: cfg.inset_left,
+        inset_bottom: cfg.inset_bottom,
+        inset_right: cfg.inset_right,
+        set_offset_x: if send_set { send_ox } else { 0.0 },
+        set_offset_y: if send_set { send_oy } else { 0.0 },
+        kb_dismiss_mode: 0u32,
+        top_edge_style: cfg.top_edge_style,
+        left_edge_style: cfg.left_edge_style,
+        bottom_edge_style: cfg.bottom_edge_style,
+        right_edge_style: cfg.right_edge_style,
+        layer_base: ctx.hit_layer_base,
+        z_index: ctx.hit_layer_base + 55,
+        nav_level: -1,
+        extra_inset_bottom: cfg.extra_inset_bottom,
+        line_scroll_y: cfg.line_scroll_y,
+    })
+
+    content_y
+}
+
+/// Hosts a native vertical AppKit `NSScrollView` over `rect` and syncs `sc_y` (`ScrollAxisState`).
+/// Returns `content_y` (`rect.y + contentInsets.top - sc_y.offset_f64`).
+pub fn mac_scroll_region(
+    mut ctx: RenderContext,
+    id: str,
+    rect: Rect,
+    content_h: f64,
+    cfg: HostedScrollConfig,
+    mut sc_y: ScrollAxisState
+) -> f64 needs { BkHost } {
+    let dummy_x = ScrollAxisState.new()
+    mac_scroll_region_2d(mut ctx, id, rect, cfg.content_width, content_h, cfg, mut dummy_x, mut sc_y)
+}
+
+/// Immediately sets a hosted macOS scroll region's vertical offset (animated or instant) and updates `sc_y`.
+pub fn mac_scroll_set_offset(ctx: RenderContext, id: str, mut sc_y: ScrollAxisState, offset_y: f64, animated: bool) needs { BkHost } {
+    scroll_set_offset(mut sc_y, offset_y, animated)
+    sc_y.pending_set = false
+    BkHost.native_scroll_set_offset(ctx.handle, fnv1a_u32(id), 0.0, scroll_target_f64(sc_y), if animated { 1u32 } else { 0u32 })
+}
+
+/// Immediately sets a hosted macOS scroll region's 2D offset and updates `sc_x` & `sc_y`.
+pub fn mac_scroll_set_offset_2d(
+    ctx: RenderContext,
+    id: str,
+    mut sc_x: ScrollAxisState,
+    mut sc_y: ScrollAxisState,
+    offset_x: f64,
+    offset_y: f64,
+    animated: bool
+) needs { BkHost } {
+    scroll_set_offset(mut sc_x, offset_x, animated)
+    scroll_set_offset(mut sc_y, offset_y, animated)
+    sc_x.pending_set = false
+    sc_y.pending_set = false
+    BkHost.native_scroll_set_offset(ctx.handle, fnv1a_u32(id), scroll_target_f64(sc_x), scroll_target_f64(sc_y), if animated { 1u32 } else { 0u32 })
+}
+
+/// Smoothly scrolls a hosted macOS scroll region to the top (`0.0`).
+pub fn mac_scroll_to_top(ctx: RenderContext, id: str, mut sc_y: ScrollAxisState, animated: bool) needs { BkHost } {
+    mac_scroll_set_offset(ctx, id, mut sc_y, 0.0, animated)
+}
+
+// ----------------------------------------------------------------------------
+// 7. Single-Line TextField / SearchField & Multiline TextArea (IME + Caret!)
+// ----------------------------------------------------------------------------
+
+pub fn mac_text_field(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    mut ed: TextEditorState,
+    is_search: bool,
+    use_glass: bool
+) -> Rect needs { BkHost } {
+    ed.last_rect = r
+    ed.last_is_search = is_search
+    let focused = id.len() > 0u64 && ctx.focused_id == id
+    let rad: f32 = if is_search { r.h * 0.5 } else { 8.0 }
+    let default_layer = if use_glass { LAYER_GLASS_CHROME } else { LAYER_BASE_CHROME }
+    let layer = ctx_current_layer(ctx, default_layer)
+
+    if focused { draw_focus(mut ctx, layer, r, rad) }
+    if use_glass {
+        ctx_add_liquid_glass(mut ctx, layer, r, rad, ctx.palette.glass_tint, 1.0, false)
+    } else {
+        let bg = if ctx.is_light_mode { Color.rgba(1.0, 1.0, 1.0, 0.92) } else { Color.rgba(0.11, 0.12, 0.15, 0.92) }
+        ctx_add_rect(mut ctx, layer, r, bg, rad, 1.0, if focused { ctx.palette.accent } else { ctx.palette.border_strong })
+    }
+
+    let pad_l: f32 = if is_search { 28.0 } else { 10.0 }
+    if is_search {
+        ctx_add_symbol(mut ctx, layer, "magnifyingglass", r.x + 15.0, r.y + r.h * 0.5, 12.0, 500u32, ctx.palette.text_secondary, VIBRANCY_NONE)
+    }
+
+    let inner = Rect.new(r.x + pad_l, r.y + 2.0, if r.w > pad_l + 10.0 { r.w - pad_l - 10.0 } else { 8.0 }, r.h - 4.0)
+    ctx_push_clip(mut ctx, inner)
+    ctx_push_decorative(mut ctx)
+
+    let disp = text_display_str(ed)
+    let font_sz: f32 = 13.0
+    let text_y = r.y + (r.h - font_sz * 1.28) * 0.5
+    let caret_rel_x: f32 = 0.0
+    let vis_w: f32 = if inner.w > 6.0 { inner.w - 4.0 } else { 4.0 }
+
+    if disp.len() == 0u64 {
+        ed.scroll_x = 0.0
+        let _ = ctx_add_text(mut ctx, layer, ed.placeholder, inner.x, text_y, font_sz, 400u32, false, ctx.palette.text_tertiary, VIBRANCY_NONE)
+    } else {
+        let total_w = ctx_measure_text(mut ctx, disp, font_sz, 400u32, false).w
+        if focused && ed.marked_text.len() > 0u64 {
+            let mk_anchor = if text_has_selection(ed) { text_selection(ed).start } else { ed.cursor }
+            let pre_m = ctx_measure_text(mut ctx, text_slice(ed.text, 0u64, mk_anchor), font_sz, 400u32, false)
+            let mk_s = ctx_measure_text(mut ctx, ed.marked_text, font_sz, 400u32, false)
+            caret_rel_x = pre_m.w + mk_s.w
+        } else {
+            let pre_c = ctx_measure_text(mut ctx, text_slice(ed.text, 0u64, ed.cursor), font_sz, 400u32, false)
+            caret_rel_x = pre_c.w
+        }
+
+        // Keep caret horizontally visible inside inner rect (Item #3)
+        if caret_rel_x - ed.scroll_x > vis_w {
+            ed.scroll_x = caret_rel_x - vis_w
+        } else if caret_rel_x - ed.scroll_x < 0.0 {
+            ed.scroll_x = caret_rel_x
+        }
+        let max_sx = if total_w > vis_w { total_w - vis_w } else { 0.0 }
+        if ed.scroll_x > max_sx { ed.scroll_x = max_sx }
+        if ed.scroll_x < 0.0 { ed.scroll_x = 0.0 }
+
+        let draw_x = inner.x - ed.scroll_x
+
+        // Selection highlight
+        if focused && text_has_selection(ed) && ed.marked_text.len() == 0u64 {
+            let sel = text_selection(ed)
+            let pre_s = ctx_measure_text(mut ctx, text_slice(ed.text, 0u64, sel.start), font_sz, 400u32, false)
+            let sel_s = ctx_measure_text(mut ctx, text_slice(ed.text, sel.start, sel.end), font_sz, 400u32, false)
+            ctx_add_rect(mut ctx, layer, Rect.new(draw_x + pre_s.w, text_y, sel_s.w, font_sz * 1.32), ctx.palette.selection_bg, 3.0, 0.0, Color.clear())
+        }
+        let ink = ctx.palette.text_primary
+        let _ = ctx_add_text(mut ctx, layer, disp, draw_x, text_y, font_sz, 400u32, false, ink, VIBRANCY_NONE)
+
+        // CJK IME marked underline
+        if focused && ed.marked_text.len() > 0u64 {
+            let mk_anchor = if text_has_selection(ed) { text_selection(ed).start } else { ed.cursor }
+            let pre_m = ctx_measure_text(mut ctx, text_slice(ed.text, 0u64, mk_anchor), font_sz, 400u32, false)
+            let mk_s = ctx_measure_text(mut ctx, ed.marked_text, font_sz, 400u32, false)
+            ctx_add_rect(mut ctx, layer, Rect.new(draw_x + pre_m.w, text_y + font_sz * 1.24, mk_s.w, 1.5), ctx.palette.accent, 0.0, 0.0, Color.clear())
+        }
+    }
+
+    let caret_x = inner.x + caret_rel_x - ed.scroll_x
+    let ime_rect = Rect.new(caret_x, text_y, 2.0, font_sz * 1.3)
+    if focused && ed.caret_visible {
+        ctx_add_rect(mut ctx, layer, ime_rect, ctx.palette.accent, 1.0, 0.0, Color.clear())
+    }
+    ctx_pop_decorative(mut ctx)
+    ctx_pop_clip(mut ctx)
+
+    let hr = HitRegion.new(id.clone(), r, 24, AX_ROLE_TEXT_FIELD, ed.placeholder)
+    hr.focused = focused; hr.value_str = ed.text.clone(); hr.cursor = CURSOR_IBEAM
+    ctx_add_hit(mut ctx, hr)
+    ime_rect
+}
+
+pub fn mac_text_area(mut ctx: RenderContext, id: str, r: Rect, mut ed: TextEditorState, use_glass: bool) -> Rect needs { BkHost } {
+    ed.last_rect = r
+    ed.last_is_search = false
+    let focused = id.len() > 0u64 && ctx.focused_id == id
+    let default_layer = if use_glass { LAYER_GLASS_CHROME } else { LAYER_BASE_CHROME }
+    let layer = ctx_current_layer(ctx, default_layer)
+    if focused { draw_focus(mut ctx, layer, r, 10.0) }
+    if use_glass {
+        ctx_add_liquid_glass(mut ctx, layer, r, 10.0, ctx.palette.glass_tint, 1.0, false)
+    } else {
+        let bg = if ctx.is_light_mode { Color.rgba(1.0, 1.0, 1.0, 0.90) } else { Color.rgba(0.09, 0.10, 0.13, 0.92) }
+        ctx_add_rect(mut ctx, layer, r, bg, 10.0, 1.0, if focused { ctx.palette.accent } else { ctx.palette.border_strong })
+    }
+
+    let inner = rect_inset(r, 14.0, 12.0)
+    let font_sz: f32 = 13.5
+    let line_h: f32 = 22.0
+    ed.wrap_width = inner.w
+    let lines = text_compute_visual_lines(mut ctx, ed.text, inner.w, font_sz)
+    ed.visual_lines = lines.clone()
+
+    let caret_vi = text_visual_line_index(lines.view_of(), ed.cursor, ed.caret_on_wrap_end)
+    let total_h = lines.len().to_f32() * line_h
+    let max_sy = if total_h > inner.h { total_h - inner.h } else { 0.0 }
+    if ed.keep_caret_visible {
+        let caret_top = caret_vi.to_f32() * line_h
+        let caret_bot = caret_top + line_h
+        if caret_top < ed.scroll_y {
+            ed.scroll_y = caret_top
+        } else if caret_bot > ed.scroll_y + inner.h {
+            ed.scroll_y = caret_bot - inner.h
+        }
+        ed.keep_caret_visible = false
+    }
+    if ed.scroll_y > max_sy { ed.scroll_y = max_sy }
+    if ed.scroll_y < 0.0 { ed.scroll_y = 0.0 }
+
+    ctx_push_clip(mut ctx, inner)
+    ctx_push_decorative(mut ctx)
+    let ink = ctx.palette.text_primary
+    let ime_rect = Rect.new(inner.x, inner.y, 2.0, 18.0)
+
+    if ed.text.len() == 0u64 && ed.marked_text.len() == 0u64 && ed.placeholder.len() > 0u64 {
+        let _ = ctx_add_text(mut ctx, layer, ed.placeholder, inner.x, inner.y, font_sz, 400u32, false, ctx.palette.text_tertiary, VIBRANCY_NONE)
+    }
+
+    for li in 0..lines.len() {
+        let lr = lines[li]
+        let ly = inner.y + li.to_f32() * line_h - ed.scroll_y
+        let is_caret_line = focused && li == caret_vi
+        if !is_caret_line && (ly + line_h < inner.y || ly > inner.y + inner.h) { continue }
+
+        let line_str = text_slice(ed.text, lr.start, lr.end)
+        if focused && text_has_selection(ed) && ed.marked_text.len() == 0u64 {
+            let sel = text_selection(ed)
+            if sel.end > lr.start && sel.start < lr.end {
+                let s0 = if sel.start > lr.start { sel.start } else { lr.start }
+                let s1 = if sel.end < lr.end { sel.end } else { lr.end }
+                let pre_w = ctx_measure_text(mut ctx, text_slice(ed.text, lr.start, s0), font_sz, 400u32, false).w
+                let sel_w = ctx_measure_text(mut ctx, text_slice(ed.text, s0, s1), font_sz, 400u32, false).w
+                ctx_add_rect(mut ctx, layer, Rect.new(inner.x + pre_w, ly, if sel_w < 6.0 { 6.0 } else { sel_w }, 18.5), ctx.palette.selection_bg, 3.0, 0.0, Color.clear())
+            } else if sel.start <= lr.start && sel.end > lr.end && lr.start == lr.end {
+                // Highlight empty line inside multiline selection
+                ctx_add_rect(mut ctx, layer, Rect.new(inner.x, ly, 6.0, 18.5), ctx.palette.selection_bg, 3.0, 0.0, Color.clear())
+            }
+        }
+
+        if is_caret_line && ed.marked_text.len() > 0u64 {
+            let pre_s = text_slice(ed.text, lr.start, ed.cursor)
+            let suf_s = text_slice(ed.text, ed.cursor, lr.end)
+            let cur_x = inner.x
+            if pre_s.len() > 0u64 {
+                let psz = ctx_add_text(mut ctx, layer, pre_s, cur_x, ly, font_sz, 400u32, false, ink, VIBRANCY_NONE)
+                cur_x = cur_x + psz.w
+            }
+            let msz = ctx_add_text(mut ctx, layer, ed.marked_text, cur_x, ly, font_sz, 500u32, false, ctx.palette.accent, VIBRANCY_NONE)
+            ctx_add_rect(mut ctx, layer, Rect.new(cur_x, ly + 17.5, msz.w, 1.5), ctx.palette.accent, 0.0, 0.0, Color.clear())
+            cur_x = cur_x + msz.w
+            ime_rect = Rect.new(cur_x, ly, 2.0, 18.0)
+            if suf_s.len() > 0u64 {
+                let _ = ctx_add_text(mut ctx, layer, suf_s, cur_x, ly, font_sz, 400u32, false, ink, VIBRANCY_NONE)
+            }
+            if ed.caret_visible {
+                ctx_add_rect(mut ctx, layer, ime_rect, ctx.palette.accent, 1.0, 0.0, Color.clear())
+            }
+        } else {
+            if line_str.len() > 0u64 {
+                let _ = ctx_add_text(mut ctx, layer, line_str, inner.x, ly, font_sz, 400u32, false, ink, VIBRANCY_NONE)
+            }
+            if is_caret_line {
+                let pre_c = ctx_measure_text(mut ctx, text_slice(ed.text, lr.start, ed.cursor), font_sz, 400u32, false)
+                let cx = inner.x + pre_c.w
+                ime_rect = Rect.new(cx, ly, 2.0, 18.0)
+                if ed.caret_visible {
+                    ctx_add_rect(mut ctx, layer, ime_rect, ctx.palette.accent, 1.0, 0.0, Color.clear())
+                }
+            }
+        }
+    }
+    ctx_pop_decorative(mut ctx)
+    ctx_pop_clip(mut ctx)
+
+    if total_h > inner.h + 1.0 {
+        mac_scrollbar(mut ctx, "${id}_sb", Rect.new(r.x, r.y + 6.0, r.w - 2.0, r.h - 12.0), total_h, inner.h, ed.scroll_y)
+    }
+
+    let hr = HitRegion.new(id.clone(), r, 24, AX_ROLE_TEXT_AREA, ed.placeholder)
+    hr.focused = focused; hr.value_str = ed.text.clone(); hr.cursor = CURSOR_IBEAM
+    ctx_add_hit(mut ctx, hr)
+    ime_rect
+}
+
+/// Hosts a real macOS 27 AppKit `NSSearchField` (glass pill bezel, clear button, native IME,
+/// spellcheck, Cut/Copy/Paste, focus ring, and VoiceOver) with an automatic drawn fallback on
+/// headless/offscreen windows. Updates `query` and returns `true` whenever the search text changes.
+pub fn mac_search_field(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    placeholder: str,
+    mut query: str,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let changed = false
+    if ctx_use_mac_native_controls(ctx) && id.len() > 0u64 {
+        let fid = fnv1a_u32(id)
+        let pf: [u32; 1] = [0u32]
+        let empty_b: [u8; 0] = []
+        let full_len = BkHost.native_text_poll(ctx.handle, fid, mut pf, mut empty_b)
+        let poll_rev = (pf[0] >> NTF_POLL_REV_SHIFT) & NTF_POLL_REV_MASK
+        let is_focused = (pf[0] & NTF_POLL_FOCUSED) != 0u32
+        if (pf[0] & NTF_POLL_CHANGED) != 0u32 {
+            if full_len == 0u32 {
+                if poll_rev != 0u32 { ctx_set_text_rev(mut ctx, fid, poll_rev) }
+                if query.len() > 0u64 {
+                    query = ""
+                    changed = true
+                }
+            } else {
+                let buf: Vec<u8> = Vec.with_capacity(full_len.to_u64())
+                for _ in 0..full_len.to_u64() { buf.push(0u8) }
+                let pf2: [u32; 1] = [0u32]
+                let n2 = BkHost.native_text_poll(ctx.handle, fid, mut pf2, mut buf)
+                let poll_rev2 = (pf2[0] >> NTF_POLL_REV_SHIFT) & NTF_POLL_REV_MASK
+                let eff_rev = if poll_rev2 != 0u32 { poll_rev2 } else { poll_rev }
+                if eff_rev != 0u32 { ctx_set_text_rev(mut ctx, fid, eff_rev) }
+                let got = bytes_to_str_lossy(buf.view_of(), n2.to_u64())
+                if got != query {
+                    query = got
+                    changed = true
+                }
+            }
+        } else if poll_rev != 0u32 && ctx_get_text_rev(ctx, fid) == 0u32 {
+            ctx_set_text_rev(mut ctx, fid, poll_rev)
+        }
+        let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+        let fl: u32 = NTF_SEARCH
+            | (if ctx.is_light_mode { NTF_LIGHT_MODE } else { 0u32 })
+            | (if disabled { NTF_DISABLED } else { 0u32 })
+        ctx_push_layer(mut ctx, layer)
+        ctx_add_native_text_field_rev(
+            mut ctx, id, r, 58, fl, 13.0, 400u32, TEXT_ALIGN_LEADING,
+            KB_DEFAULT, RET_SEARCH, CONTENT_NONE, AUTOCORRECT_DEFAULT, AUTOCAP_NONE, CLEAR_WHILE_EDITING,
+            ctx.palette.text_primary, ctx.palette.text_tertiary, ctx.palette.accent,
+            query, placeholder, placeholder, is_focused, true, ctx_get_text_rev(ctx, fid)
+        )
+        ctx_pop_layer(mut ctx)
+        return changed
+    }
+
+    // Drawn fallback for headless / offscreen / prefer_drawn_controls
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let rad = r.h * 0.5
+    ctx_add_liquid_glass(mut ctx, layer, r, rad, ctx.palette.glass_tint, 1.0, false)
+    ctx_add_symbol(mut ctx, layer, "magnifyingglass", r.x + 15.0, r.y + r.h * 0.5, 12.0, 500u32, ctx.palette.text_secondary, VIBRANCY_NONE)
+    let disp = if query.len() > 0u64 { query } else { placeholder }
+    let col = if query.len() > 0u64 { ctx.palette.text_primary } else { ctx.palette.text_tertiary }
+    let inner_w = if r.w > 38.0 { r.w - 38.0 } else { 8.0 }
+    ctx_push_decorative(mut ctx)
+    let _ = ctx_add_text_truncated(mut ctx, layer, disp, r.x + 28.0, r.y + (r.h - 16.5) * 0.5, inner_w, 13.0, 400u32, false, col, VIBRANCY_NONE)
+    ctx_pop_decorative(mut ctx)
+    let hr = HitRegion.new(id.clone(), r, 58, AX_ROLE_TEXT_FIELD, placeholder)
+    hr.disabled = disabled; hr.value_str = query.clone(); hr.cursor = CURSOR_IBEAM
+    ctx_add_hit(mut ctx, hr)
+    changed
+}
+
+/// Hosts a real macOS 27 `NSPopover` (with native Liquid Glass material, arrow, transient click-away /
+/// Escape dismissal, and its own Metal sub-surface so you can draw any BloodKit controls inside it).
+/// Returns `true` when the popover is open and ready to draw — pair every `true` return with `mac_popover_end`.
+/// Automatically sets `open = false` when the user dismisses the popover.
+pub fn mac_popover_begin(
+    mut ctx: RenderContext,
+    id: str,
+    anchor: Rect,
+    content_w: f32,
+    content_h: f32,
+    preferred_edge: u32,
+    transient: bool,
+    mut open: bool
+) -> bool needs { BkHost } {
+    if id.len() == 0u64 { return false }
+    let pid = fnv1a_u32(id)
+    let fl: u32 = (if ctx.is_light_mode { 1u32 } else { 0u32 })
+        | (if !transient { 2u32 } else { 0u32 })
+    let info: [SurfaceInfo; 1] = [SurfaceInfo.zero()]
+    let active = BkHost.mac_popover_sync(
+        ctx.handle, pid, if open { 1u32 } else { 0u32 },
+        anchor.x, anchor.y, anchor.w, anchor.h,
+        content_w, content_h, preferred_edge, fl, mut info
+    )
+    if (info[0].flags & SURFACE_DISMISSED) != 0u32 {
+        open = false
+        return false
+    }
+    if active == 0u32 || !open {
+        return false
+    }
+    ctx_push_surface(mut ctx, info[0])
+    // Let macOS 27 NSPopover's own Liquid Glass material & arrow shine through our transparent Metal layer!
+    ctx.draw_backdrop = false
+    true
+}
+
+/// Finishes and presents the Metal sub-surface started by `mac_popover_begin`.
+pub fn mac_popover_end(mut ctx: RenderContext) needs { BkHost } {
+    ctx_pop_surface_and_present(mut ctx)
+}
+
+/// Hosts a real AppKit sheet (`beginSheet:`) on the window: `title`, a Metal sub-surface for a form of `form_h`
+/// points, and `confirm_title` (no confirm button when it is empty) in the bottom right corner, after Cancel if
+/// `has_cancel`.
+/// The sheet is as high as its form, up to the window's height; put the form in a `mac_scroll_region`.
+/// Returns `true` when the sheet is open and ready to draw: pair every `true` with `mac_sheet_end`.
+/// `pressed` becomes `SURFACE_CONFIRMED`, `SURFACE_CANCELLED` or `SURFACE_DISMISS_ATTEMPT` (Escape) once per press;
+/// the sheet stays until the app calls with `open == false`.
+pub fn mac_sheet_begin(
+    mut ctx: RenderContext,
+    id: str,
+    title: str,
+    form_h: f32,
+    confirm_title: str,
+    confirm_enabled: bool,
+    has_cancel: bool,
+    open: bool,
+    mut pressed: u32
+) -> bool needs { BkHost } {
+    let flags = mac_sheet_flags(confirm_enabled, has_cancel)
+    let (ready, actions) = mac_begin_sheet_surface(mut ctx, id, title, form_h, confirm_title, open, flags)
+    pressed = actions
+    ready
+}
+
+priv fn mac_sheet_flags(enabled: bool, cancel: bool) -> u32 {
+    (if enabled { MAC_SHEET_CONFIRM_ENABLED } else { 0u32 }) | (if cancel { MAC_SHEET_HAS_CANCEL } else { 0u32 })
+}
+
+priv fn mac_begin_sheet_surface(mut ctx: RenderContext, id: str, title: str, form_h: f32,
+                               confirm_title: str, open: bool, flags: u32) -> (bool, u32) needs { BkHost } {
+    let info: [SurfaceInfo; 1] = [SurfaceInfo.zero()]
+    let active = BkHost.mac_sheet_sync(
+        ctx.handle, fnv1a_u32(id), if open { 1u32 } else { 0u32 }, form_h,
+        std.bytes.of_str(title), std.bytes.of_str(confirm_title), flags, mut info
+    )
+    let pressed = info[0].flags & (SURFACE_CONFIRMED | SURFACE_CANCELLED | SURFACE_DISMISS_ATTEMPT)
+    if active == 0u32 { return (false, pressed) }
+    ctx_push_surface(mut ctx, info[0])
+    ctx.draw_backdrop = false
+    (true, pressed)
+}
+
+/// Finishes and presents the form started by `mac_sheet_begin`.
+pub fn mac_sheet_end(mut ctx: RenderContext) needs { BkHost } {
+    ctx_pop_surface_and_present(mut ctx)
+}
+
+priv fn clamp_u8_f32(v: f32) -> u32 {
+    let cl = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    (cl * 255.0 + 0.5).to_u32() & 0xFFu32
+}
+
+/// Packs a `Color` into `0xAARRGGBB` (`u32`) for native `NSColorWell` / `UIColorWell` interop.
+pub fn color_pack_argb32(c: Color) -> u32 {
+    let a = clamp_u8_f32(c.a)
+    let r = clamp_u8_f32(c.r)
+    let g = clamp_u8_f32(c.g)
+    let b = clamp_u8_f32(c.b)
+    (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+/// Unpacks `0xAARRGGBB` (`u32`) into a `Color`.
+pub fn color_unpack_argb32(argb: u32) -> Color {
+    let a = ((argb >> 24u32) & 0xFFu32).to_f32() / 255.0
+    let r = ((argb >> 16u32) & 0xFFu32).to_f32() / 255.0
+    let g = ((argb >> 8u32) & 0xFFu32).to_f32() / 255.0
+    let b = (argb & 0xFFu32).to_f32() / 255.0
+    Color.rgba(r, g, b, a)
+}
+
+/// Hosts a native macOS `NSDatePicker` (textual+stepper by default, or graphical clock/calendar when `graphical == true`).
+/// `epoch_s` is Unix timestamp in seconds; `mode` is `DATE_PICKER_DATE_TIME` (0), `DATE_PICKER_DATE` (1), or `DATE_PICKER_TIME` (2).
+/// Pass `0.0` for `min_epoch_s` / `max_epoch_s` when unbounded. Returns `true` when the user changed the date/time.
+pub fn mac_date_picker(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    r: Rect,
+    mut epoch_s: f64,
+    mode: u32,
+    min_epoch_s: f64,
+    max_epoch_s: f64,
+    graphical: bool,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let cid = fnv1a_u32(id)
+    let out_v: [f64; 1] = [epoch_s]
+    let pflags = BkHost.native_control_poll(ctx.handle, cid, mut out_v)
+    let changed = (pflags & NCTL_POLL_CHANGED) != 0u32
+    if changed {
+        epoch_s = out_v[0]
+    }
+    let fl: u32 = (if disabled { NCTL_DISABLED } else { 0u32 })
+        | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+        | (if graphical { NCTL_STYLE_SUBTLE } else { 0u32 })
+    ctx_add_native_control(
+        mut ctx, id, NCTL_KIND_DATE_PICKER, r, 10, AX_ROLE_GROUP,
+        fl, epoch_s, min_epoch_s, max_epoch_s, mode.to_f64(), Color.clear(), label, "", "", false
+    )
+    changed
+}
+
+/// Hosts a native macOS `NSColorWell` opening the system color panel. Returns `true` when the user picks a new color.
+pub fn mac_color_picker(
+    mut ctx: RenderContext,
+    id: str,
+    label: str,
+    r: Rect,
+    mut color: Color,
+    supports_alpha: bool,
+    disabled: bool
+) -> bool needs { BkHost } {
+    let cid = fnv1a_u32(id)
+    let cur_argb = color_pack_argb32(color)
+    let out_v: [f64; 1] = [cur_argb.to_f64()]
+    let pflags = BkHost.native_control_poll(ctx.handle, cid, mut out_v)
+    let changed = (pflags & NCTL_POLL_CHANGED) != 0u32
+    if changed {
+        let next_argb = if out_v[0] >= 0.0 { out_v[0].to_u32() } else { cur_argb }
+        color = color_unpack_argb32(next_argb)
+    }
+    let fl: u32 = (if disabled { NCTL_DISABLED } else { 0u32 })
+        | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+        | (if supports_alpha { NCTL_CONTINUOUS } else { 0u32 })
+    ctx_add_native_control(
+        mut ctx, id, NCTL_KIND_COLOR_WELL, r, 10, AX_ROLE_BUTTON,
+        fl, color_pack_argb32(color).to_f64(), 0.0, 0.0, 0.0, Color.clear(), label, "", "", false
+    )
+    changed
+}
+
+// ----------------------------------------------------------------------------
+// 8. Liquid Glass Chrome: Panels, Floating Capsule Tab Bar, Command Palette, Sheets, Popovers
+// ----------------------------------------------------------------------------
+
+pub fn glass_panel(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, title: str, subtitle: str, nested: bool) needs { BkHost } {
+    ctx_add_shadow(mut ctx, layer, r, radius, 12.0, 6.0, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.10 } else { 0.34 }), false)
+    ctx_add_liquid_glass(mut ctx, layer, r, radius, ctx.palette.glass_tint, 1.0, nested)
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    if title.len() > 0u64 {
+        let _ = ctx_add_text(mut ctx, layer, title, r.x + 16.0, r.y + 13.0, 14.0, 600u32, false, glass_ink(ctx.is_light_mode), vib)
+    }
+    if subtitle.len() > 0u64 {
+        let _ = ctx_add_text(mut ctx, layer, subtitle, r.x + 16.0, r.y + 33.0, 12.0, 400u32, false, glass_ink_secondary(ctx.is_light_mode), vib)
+    }
+}
+
+pub fn floating_tab_bar(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    titles: [str],
+    symbols: [str],
+    selected_idx: u64
+) needs { BkHost } {
+    let n = titles.len()
+    if n == 0u64 { return }
+    let rad = r.h * 0.5
+    ctx_add_shadow(mut ctx, LAYER_GLASS_CHROME, r, rad, 10.0, 4.0, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.11 } else { 0.32 }), false)
+    ctx_add_liquid_glass(mut ctx, LAYER_GLASS_CHROME, r, rad, ctx.palette.glass_tint, 1.0, false)
+
+    let pad: f32 = 4.0
+    let slot_w: f32 = (r.w - pad * 2.0) / n.to_f32()
+    let vib = glass_vibrancy(ctx.is_light_mode)
+
+    for i in 0..n {
+        let sr = Rect.new(r.x + pad + slot_w * i.to_f32(), r.y + pad, slot_w, r.h - pad * 2.0)
+        let tid = "${id_prefix}_${i}"
+        let is_sel = i == selected_idx
+        let hov = ctx.hovered_id == tid
+
+        if is_sel {
+            let pill_col = if ctx.is_light_mode { Color.rgba(1.0, 1.0, 1.0, 0.68) } else { Color.rgba(1.0, 1.0, 1.0, 0.18) }
+            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, sr, pill_col, sr.h * 0.5, 0.5, ctx.palette.glass_border)
+        } else if hov {
+            let hcol = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.06) } else { Color.rgba(1.0, 1.0, 1.0, 0.08) }
+            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, sr, hcol, sr.h * 0.5, 0.0, Color.clear())
+        }
+
+        let ink = if is_sel { glass_ink(ctx.is_light_mode) } else { glass_ink_secondary(ctx.is_light_mode) }
+        let sym = if i < symbols.len() { symbols[i] } else { "" }
+        let lsz = ctx_measure_text(mut ctx, titles[i], 12.0, if is_sel { 600u32 } else { 500u32 }, false)
+        let has_sym = sym.len() > 0u64
+        let tot = (if has_sym { 17.0 } else { 0.0 }) + lsz.w
+        let sx = sr.x + (sr.w - tot) * 0.5
+        let my = sr.y + sr.h * 0.5
+        if has_sym {
+            ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, sym, sx + 6.5, my, 11.5, 500u32, ink, vib)
+        }
+        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, titles[i], sx + (if has_sym { 17.0 } else { 0.0 }), my - lsz.h * 0.5, 12.0, if is_sel { 600u32 } else { 500u32 }, false, ink, vib)
+
+        let hr = HitRegion.new(tid, sr, 60, AX_ROLE_TAB, titles[i])
+        hr.selected = is_sel; hr.cursor = CURSOR_POINTER
+        ctx_add_hit(mut ctx, hr)
+    }
+}
+
+pub fn command_palette(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    items: [str],
+    symbols: [str],
+    selected_idx: u64
+) needs { BkHost } {
+    ctx_push_hit_layer(mut ctx, 180)
+    let vp = Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h)
+    ctx_add_rect(mut ctx, LAYER_OVERLAY, vp, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.18 } else { 0.44 }), 0.0, 0.0, Color.clear())
+    let bg_hr = HitRegion.new("${id_prefix}_dismiss", vp, 10, AX_ROLE_GROUP, "Dismiss Palette")
+    ctx_add_hit(mut ctx, bg_hr)
+
+    let pw: f32 = 520.0
+    let row_h: f32 = 34.0
+    let ph: f32 = 54.0 + items.len().to_f32() * row_h + 12.0
+    let pr = Rect.new((ctx.viewport.w - pw) * 0.5, 108.0, pw, ph)
+    // Body blocker prevents clicks inside the palette header/padding from dismissing the modal
+    let body_hr = HitRegion.new("${id_prefix}_body", pr, 20, AX_ROLE_GROUP, "Command Palette")
+    ctx_add_hit(mut ctx, body_hr)
+
+    ctx_add_shadow(mut ctx, LAYER_OVERLAY, pr, 18.0, 22.0, 12.0, Color.rgba(0.0, 0.0, 0.0, 0.42), false)
+    ctx_add_liquid_glass(mut ctx, LAYER_OVERLAY, pr, 18.0, ctx.palette.glass_tint, 1.0, false)
+
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    ctx_add_symbol(mut ctx, LAYER_OVERLAY, "magnifyingglass", pr.x + 24.0, pr.y + 26.0, 15.0, 500u32, glass_ink_secondary(ctx.is_light_mode), vib)
+    let _ = ctx_add_text(mut ctx, LAYER_OVERLAY, "Command Palette — Jump to Lab or Action (Esc to close)", pr.x + 42.0, pr.y + 18.0, 14.0, 500u32, false, glass_ink(ctx.is_light_mode), vib)
+    ctx_add_rect(mut ctx, LAYER_OVERLAY, Rect.new(pr.x + 12.0, pr.y + 48.0, pw - 24.0, 1.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
+
+    ctx_push_decorative(mut ctx)
+    for i in 0..items.len() {
+        let rr = Rect.new(pr.x + 8.0, pr.y + 54.0 + i.to_f32() * row_h, pw - 16.0, row_h - 2.0)
+        let iid = "${id_prefix}_item_${i}"
+        let is_sel = i == selected_idx || ctx.hovered_id == iid
+        if is_sel {
+            ctx_add_rect(mut ctx, LAYER_OVERLAY, rr, ctx.palette.accent, 8.0, 0.0, Color.clear())
+        }
+        let tc = if is_sel { Color.white(0.98) } else { glass_ink(ctx.is_light_mode) }
+        let tv = if is_sel { VIBRANCY_NONE } else { vib }
+        if i < symbols.len() && symbols[i].len() > 0u64 {
+            ctx_add_symbol(mut ctx, LAYER_OVERLAY, symbols[i], rr.x + 18.0, rr.y + rr.h * 0.5, 13.0, 500u32, tc, tv)
+        }
+        let _ = ctx_add_text(mut ctx, LAYER_OVERLAY, items[i], rr.x + 36.0, rr.y + 8.0, 13.0, 500u32, false, tc, tv)
+
+        let hr = HitRegion.new(iid, rr, 30, AX_ROLE_BUTTON, items[i])
+        hr.selected = is_sel; hr.cursor = CURSOR_POINTER
+        ctx_add_hit(mut ctx, hr)
+    }
+    ctx_pop_decorative(mut ctx)
+    ctx_pop_hit_layer(mut ctx)
+}
+
+pub fn glass_sheet(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    title: str,
+    body: str,
+    primary_label: str,
+    secondary_label: str
+) needs { BkHost } {
+    ctx_push_hit_layer(mut ctx, 180)
+    let vp = Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h)
+    ctx_add_rect(mut ctx, LAYER_OVERLAY, vp, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.20 } else { 0.48 }), 0.0, 0.0, Color.clear())
+    let bg_hr = HitRegion.new("${id_prefix}_dismiss", vp, 15, AX_ROLE_GROUP, "Dismiss Sheet")
+    ctx_add_hit(mut ctx, bg_hr)
+
+    let sw: f32 = 440.0
+    let sh: f32 = 196.0
+    let sr = Rect.new((ctx.viewport.w - sw) * 0.5, (ctx.viewport.h - sh) * 0.5, sw, sh)
+    // Body blocker prevents clicking inside the sheet content from dismissing it
+    let body_hr = HitRegion.new("${id_prefix}_body", sr, 25, AX_ROLE_GROUP, title)
+    ctx_add_hit(mut ctx, body_hr)
+    ctx_add_shadow(mut ctx, LAYER_OVERLAY, sr, 20.0, 24.0, 14.0, Color.rgba(0.0, 0.0, 0.0, 0.45), false)
+    ctx_add_liquid_glass(mut ctx, LAYER_OVERLAY, sr, 20.0, ctx.palette.glass_tint, 1.0, false)
+
+    let _ = ctx_add_glass_text(mut ctx, LAYER_OVERLAY, title, sr.x + 22.0, sr.y + 20.0, 16.0, 600u32, false, false)
+    let _ = ctx_add_glass_text(mut ctx, LAYER_OVERLAY, body, sr.x + 22.0, sr.y + 52.0, 13.0, 400u32, false, true)
+
+    let p_btn = Rect.new(sr.x + sw - 122.0, sr.y + sh - 46.0, 100.0, 28.0)
+    let s_btn = Rect.new(sr.x + sw - 232.0, sr.y + sh - 46.0, 100.0, 28.0)
+    ctx_push_decorative(mut ctx)
+    ctx_add_rect(mut ctx, LAYER_OVERLAY, s_btn, ctrl_bg(ctx, ctx.pressed_id == "${id_prefix}_cancel", false), 7.0, 0.5, ctx.palette.border)
+    ctx_add_text_centered(mut ctx, LAYER_OVERLAY, secondary_label, s_btn, 13.0, 500u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+    let h_s = HitRegion.new("${id_prefix}_cancel", s_btn, 35, AX_ROLE_BUTTON, secondary_label)
+    h_s.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, h_s)
+
+    ctx_add_rect(mut ctx, LAYER_OVERLAY, p_btn, acc_bg(ctx, ctx.pressed_id == "${id_prefix}_ok", false), 7.0, 0.0, Color.clear())
+    ctx_add_text_centered(mut ctx, LAYER_OVERLAY, primary_label, p_btn, 13.0, 600u32, false, Color.white(0.98), VIBRANCY_NONE)
+    let h_p = HitRegion.new("${id_prefix}_ok", p_btn, 35, AX_ROLE_BUTTON, primary_label)
+    h_p.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, h_p)
+    ctx_pop_decorative(mut ctx)
+    ctx_pop_hit_layer(mut ctx)
+}
+
+pub fn glass_popover(mut ctx: RenderContext, anchor: Rect, size: Size, title: str, lines: [str]) needs { BkHost } {
+    let pr = Rect.new(anchor.x + anchor.w - size.w, anchor.y + anchor.h + 8.0, size.w, size.h)
+    ctx_add_shadow(mut ctx, LAYER_OVERLAY, pr, 14.0, 16.0, 8.0, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.14 } else { 0.42 }), false)
+    ctx_add_liquid_glass(mut ctx, LAYER_OVERLAY, pr, 14.0, ctx.palette.glass_tint, 1.0, false)
+    let _ = ctx_add_glass_text(mut ctx, LAYER_OVERLAY, title, pr.x + 14.0, pr.y + 12.0, 13.0, 600u32, false, false)
+    for i in 0..lines.len() {
+        let _ = ctx_add_glass_text(mut ctx, LAYER_OVERLAY, lines[i], pr.x + 14.0, pr.y + 34.0 + i.to_f32() * 18.0, 11.5, 400u32, true, true)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 9. Desktop App Containers: Split Divider, TableView, OutlineView, ColorWell, Toast
+// ----------------------------------------------------------------------------
+
+pub fn mac_split_divider(mut ctx: RenderContext, id: str, r: Rect, horizontal: bool) {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let active = id.len() > 0u64 && (ctx.hovered_id == id || ctx.pressed_id == id)
+    let col = if active { color_with_alpha(ctx.palette.accent, 0.75) } else { ctx.palette.divider }
+    let line = if horizontal {
+        Rect.new(r.x + (r.w - 1.0) * 0.5, r.y, if active { 2.0 } else { 1.0 }, r.h)
+    } else {
+        Rect.new(r.x, r.y + (r.h - 1.0) * 0.5, r.w, if active { 2.0 } else { 1.0 })
+    }
+    ctx_add_rect(mut ctx, layer, line, col, 0.5, 0.0, Color.clear())
+    let hr = HitRegion.new(id, r, 35, AX_ROLE_GROUP, "Split Divider")
+    hr.cursor = if horizontal { CURSOR_RESIZE_EW } else { CURSOR_RESIZE_NS }
+    ctx_add_hit(mut ctx, hr)
+}
+
+pub fn mac_table_header(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    columns: [str],
+    widths: [f32],
+    sort_col: i64,
+    sort_asc: bool
+) needs { BkHost } {
+    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, false, 0.0)
+}
+
+/// Inset-style companion to `mac_table_row_inset`: draws a full-width header background & bottom divider
+/// while aligning columns 10pt in from the left edge so callers never need to fill the left gap by hand.
+pub fn mac_table_header_inset(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    columns: [str],
+    widths: [f32],
+    sort_col: i64,
+    sort_asc: bool
+) needs { BkHost } {
+    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, true, 0.0)
+}
+
+/// Horizontally-scrolled companion to `mac_table_header_inset` (header and rows move together by `scroll_x`).
+pub fn mac_table_header_inset_scrolled(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    columns: [str],
+    widths: [f32],
+    sort_col: i64,
+    sort_asc: bool,
+    scroll_x: f32
+) needs { BkHost } {
+    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, true, scroll_x)
+}
+
+pub fn mac_table_header_scrolled(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    columns: [str],
+    widths: [f32],
+    sort_col: i64,
+    sort_asc: bool,
+    scroll_x: f32
+) needs { BkHost } {
+    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, false, scroll_x)
+}
+
+/// AppKit draws an inset table's rows rounded and 10 pt inside the pane while the columns fit. Once they are wider than
+/// that, every row runs from edge to edge, wherever the table is scrolled.
+pub fn mac_table_is_wide(widths: [f32], pane_w: f32) -> bool {
+    let w: f32 = 0.0
+    for i in 0..widths.len() { w = w + widths[i] }
+    w + 20.0 > pane_w + 1.0
+}
+
+priv fn mac_table_header_styled(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    columns: [str],
+    widths: [f32],
+    sort_col: i64,
+    sort_asc: bool,
+    inset_style: bool,
+    scroll_x: f32
+) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    // Match AppKit NSTableHeaderView / SwiftUI Table: same background as the table with a hairline bottom divider
+    if !ctx.over_clear {
+        ctx_add_rect(mut ctx, layer, r, ctx.palette.canvas_bg, 0.0, 0.0, Color.clear())
+    }
+    ctx_add_rect(mut ctx, layer, Rect.new(r.x, r.y + r.h - 1.0, r.w, 1.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
+    let margin: f32 = if inset_style { 10.0 } else { 0.0 }
+    let clip_r = if inset_style && !mac_table_is_wide(widths, r.w) { rect_inset(r, margin, 0.0) } else { r }
+    let sx = if scroll_x > 0.0 { scroll_x } else { 0.0 }
+    let cx = r.x + margin - sx
+    ctx_push_clip(mut ctx, clip_r)
+    ctx_push_decorative(mut ctx)
+    for i in 0..columns.len() {
+        let cw = if i < widths.len() { widths[i] } else { 120.0 }
+        let cr = Rect.new(cx, r.y, cw, r.h)
+        let cid = "${id_prefix}_col_${i}"
+        let hov = ctx.hovered_id == cid
+        if hov {
+            ctx_add_rect(mut ctx, layer, cr, ctx.palette.surface_elevated, 0.0, 0.0, Color.clear())
+        }
+        let is_sort = sort_col == i.to_i64()
+        let show_chev = is_sort && cw >= 24.0
+        let sort_pad: f32 = if show_chev { 16.0 } else { 0.0 }
+        let pad_l: f32 = if cw >= 26.0 { 10.0 } else { 4.0 }
+        let pad_r: f32 = if cw >= 26.0 { 8.0 } else { 4.0 }
+        let avail_w: f32 = if cw > pad_l + pad_r + sort_pad { cw - pad_l - pad_r - sort_pad } else { 0.0 }
+        let tc = ctx.palette.text_primary
+        ctx_push_clip(mut ctx, cr)
+        if avail_w > 2.0 {
+            let _ = ctx_add_text_truncated(mut ctx, layer, columns[i], cx + pad_l, r.y + (r.h - 13.0) * 0.5, avail_w, 11.0, if is_sort { 600u32 } else { 500u32 }, false, tc, VIBRANCY_NONE)
+        }
+        if show_chev {
+            let sym = if sort_asc { "chevron.up" } else { "chevron.down" }
+            ctx_add_symbol(mut ctx, layer, sym, cx + cw - 12.0, r.y + r.h * 0.5, 8.5, 700u32, ctx.palette.text_secondary, VIBRANCY_NONE)
+        }
+        ctx_pop_clip(mut ctx)
+        if i + 1u64 < columns.len() {
+            ctx_add_rect(mut ctx, layer, Rect.new(cx + cw - 0.5, r.y + 5.0, 1.0, r.h - 10.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
+        }
+        let vis_cr = rect_intersect(cr, clip_r)
+        if vis_cr.w > 1.0 && vis_cr.h > 1.0 {
+            let hr = HitRegion.new(cid, vis_cr, 24, AX_ROLE_BUTTON, columns[i])
+            if is_sort { hr.value_str = if sort_asc { "ascending" } else { "descending" } }
+            hr.cursor = CURSOR_POINTER
+            ctx_add_hit(mut ctx, hr)
+        }
+        cx = cx + cw
+    }
+    ctx_pop_decorative(mut ctx)
+    ctx_pop_clip(mut ctx)
+}
+
+pub fn mac_table_row(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    cells: [str],
+    widths: [f32],
+    row_index: u64,
+    selected: bool
+) needs { BkHost } {
+    mac_table_row_styled(mut ctx, id, r, cells, widths, row_index, selected, false, 0.0)
+}
+
+pub fn mac_table_row_inset(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    cells: [str],
+    widths: [f32],
+    row_index: u64,
+    selected: bool
+) needs { BkHost } {
+    mac_table_row_styled(mut ctx, id, r, cells, widths, row_index, selected, true, 0.0)
+}
+
+pub fn mac_table_row_scrolled(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    cells: [str],
+    widths: [f32],
+    row_index: u64,
+    selected: bool,
+    scroll_x: f32
+) needs { BkHost } {
+    mac_table_row_styled(mut ctx, id, r, cells, widths, row_index, selected, false, scroll_x)
+}
+
+pub fn mac_table_row_inset_scrolled(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    cells: [str],
+    widths: [f32],
+    row_index: u64,
+    selected: bool,
+    scroll_x: f32
+) needs { BkHost } {
+    mac_table_row_styled_pad(mut ctx, id, r, cells, widths, row_index, selected, true, scroll_x, 0.0)
+}
+
+pub fn mac_table_row_inset_scrolled_pad(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    cells: [str],
+    widths: [f32],
+    row_index: u64,
+    selected: bool,
+    scroll_x: f32,
+    col0_extra_l: f32
+) needs { BkHost } {
+    mac_table_row_styled_pad(mut ctx, id, r, cells, widths, row_index, selected, true, scroll_x, col0_extra_l)
+}
+
+/// Draws the part of an inset table's row that lies in the tile starting at `tile_x0`, as it looks in a pane `pane_w` wide.
+pub fn mac_table_row_inset_tile(
+    mut ctx: RenderContext,
+    r: Rect,
+    cells: [str],
+    widths: [f32],
+    row_index: u64,
+    selected: bool,
+    tile_x0: f32,
+    pane_w: f32
+) needs { BkHost } {
+    mac_table_row_inset_tile_pad(mut ctx, r, cells, widths, row_index, selected, tile_x0, pane_w, 0.0)
+}
+
+pub fn mac_table_row_inset_tile_pad(
+    mut ctx: RenderContext,
+    r: Rect,
+    cells: [str],
+    widths: [f32],
+    row_index: u64,
+    selected: bool,
+    tile_x0: f32,
+    pane_w: f32,
+    col0_extra_l: f32
+) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let wide = mac_table_is_wide(widths, pane_w)
+    let bg_r = if wide { r } else { Rect.new(10.0 - tile_x0, r.y, pane_w - 20.0, r.h) }
+    let rad: f32 = if wide { 0.0 } else { 6.0 }
+    if selected {
+        ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.selection_row_bg, rad, 0.0, Color.clear())
+    } else if row_index % 2u64 == 1u64 {
+        ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.alternating_row_bg, rad, 0.0, Color.clear())
+    }
+    let use_white_sel = selected && (ctx.prefs.is_active != 0u32 || !ctx.is_light_mode)
+    let tc = if use_white_sel { Color.white(0.98) } else { ctx.palette.text_primary }
+    let cx = 10.0 - tile_x0
+    ctx_push_clip(mut ctx, bg_r)
+    ctx_push_decorative(mut ctx)
+    for i in 0..cells.len() {
+        let cw = if i < widths.len() { widths[i] } else { 120.0 }
+        let base_l: f32 = if cw >= 26.0 { 10.0 } else { 4.0 }
+        let pad_l: f32 = if i == 0u64 { base_l + col0_extra_l } else { base_l }
+        let pad_r: f32 = if cw >= 26.0 { 8.0 } else { 4.0 }
+        let cell_w = if cw > pad_l + pad_r { cw - pad_l - pad_r } else { 0.0 }
+        if cell_w > 2.0 && cx + cw > 0.0 && cx < r.w {
+            ctx_push_clip(mut ctx, Rect.new(cx, r.y, cw, r.h))
+            let _ = ctx_add_text_truncated(mut ctx, layer, cells[i], cx + pad_l, r.y + (r.h - 16.0) * 0.5, cell_w, 13.0, 400u32, false, tc, VIBRANCY_NONE)
+            ctx_pop_clip(mut ctx)
+        }
+        cx = cx + cw
+    }
+    ctx_pop_decorative(mut ctx)
+    ctx_pop_clip(mut ctx)
+}
+
+priv fn mac_table_row_styled(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    cells: [str],
+    widths: [f32],
+    row_index: u64,
+    selected: bool,
+    inset_style: bool,
+    scroll_x: f32
+) needs { BkHost } {
+    mac_table_row_styled_pad(mut ctx, id, r, cells, widths, row_index, selected, inset_style, scroll_x, 0.0)
+}
+
+priv fn mac_table_row_styled_pad(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    cells: [str],
+    widths: [f32],
+    row_index: u64,
+    selected: bool,
+    inset_style: bool,
+    scroll_x: f32,
+    col0_extra_l: f32
+) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let margin: f32 = if inset_style { 10.0 } else { 0.0 }
+    let inset_bar = inset_style && !mac_table_is_wide(widths, r.w)
+    let bg_r = if inset_bar { rect_inset(r, margin, 0.0) } else { r }
+    let rad: f32 = if inset_bar { 6.0 } else { 0.0 }
+    if selected {
+        ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.selection_row_bg, rad, 0.0, Color.clear())
+    } else if row_index % 2u64 == 1u64 {
+        ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.alternating_row_bg, rad, 0.0, Color.clear())
+    }
+    // SwiftUI Table and AppKit NSTableView use primary text color for every column;
+    // white ink is only for active blue selection (unfocused Light-mode grey selection uses dark primary ink!)
+    let use_white_sel = selected && (ctx.prefs.is_active != 0u32 || !ctx.is_light_mode)
+    let tc = if use_white_sel { Color.white(0.98) } else { ctx.palette.text_primary }
+    let sx = if scroll_x > 0.0 { scroll_x } else { 0.0 }
+    let cx = r.x + margin - sx
+    let joined = ""
+    // Cells are drawn decoratively and exposed once via the row's joined label so VoiceOver never reads rows twice!
+    ctx_push_clip(mut ctx, bg_r)
+    ctx_push_decorative(mut ctx)
+    for i in 0..cells.len() {
+        let cw = if i < widths.len() { widths[i] } else { 120.0 }
+        let base_l: f32 = if cw >= 26.0 { 10.0 } else { 4.0 }
+        let pad_l: f32 = if i == 0u64 { base_l + col0_extra_l } else { base_l }
+        let pad_r: f32 = if cw >= 26.0 { 8.0 } else { 4.0 }
+        let cell_w = if cw > pad_l + pad_r { cw - pad_l - pad_r } else { 0.0 }
+        if cell_w > 2.0 && cx + cw > bg_r.x && cx < bg_r.x + bg_r.w {
+            ctx_push_clip(mut ctx, Rect.new(cx, r.y, cw, r.h))
+            let _ = ctx_add_text_truncated(mut ctx, layer, cells[i], cx + pad_l, r.y + (r.h - 16.0) * 0.5, cell_w, 13.0, 400u32, false, tc, VIBRANCY_NONE)
+            ctx_pop_clip(mut ctx)
+        }
+        if cells[i].len() > 0u64 {
+            joined = if joined.len() == 0u64 { cells[i].clone() } else { "${joined}, ${cells[i]}" }
+        }
+        cx = cx + cw
+    }
+    ctx_pop_decorative(mut ctx)
+    ctx_pop_clip(mut ctx)
+    let hr = HitRegion.new(id.clone(), bg_r, 18, AX_ROLE_ROW, if joined.len() > 0u64 { joined } else { id })
+    hr.selected = selected; hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+}
+
+pub fn mac_outline_row(
+    mut ctx: RenderContext,
+    id: str,
+    r: Rect,
+    depth: u32,
+    has_children: bool,
+    expanded: bool,
+    symbol: str,
+    label: str,
+    selected: bool
+) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let hov = id.len() > 0u64 && ctx.hovered_id == id
+    if selected {
+        let sel_bg = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.095) } else { Color.rgba(1.0, 1.0, 1.0, 0.145) }
+        ctx_add_rect(mut ctx, layer, rect_inset(r, 6.0, 1.0), sel_bg, 8.0, 0.0, Color.clear())
+    } else if hov {
+        ctx_add_rect(mut ctx, layer, rect_inset(r, 6.0, 1.0), ctx.palette.surface_subtle, 8.0, 0.0, Color.clear())
+    }
+    let indent = 12.0 + depth.to_f32() * 16.0
+    let my = r.y + r.h * 0.5
+    let tc = ctx.palette.text_primary
+    let ic = ctx.palette.text_secondary
+
+    if has_children {
+        let chev = if expanded { "chevron.down" } else { "chevron.right" }
+        ctx_add_symbol(mut ctx, layer, chev, r.x + indent + 5.0, my, 9.0, 600u32, ic, VIBRANCY_NONE)
+    }
+    let sx = r.x + indent + 16.0
+    if symbol.len() > 0u64 {
+        ctx_add_symbol(mut ctx, layer, symbol, sx + 6.0, my, 12.0, if selected { 600u32 } else { 500u32 }, ctx.palette.accent, VIBRANCY_NONE)
+        sx = sx + 19.0
+    }
+    ctx_push_decorative(mut ctx)
+    let _ = ctx_add_text(mut ctx, layer, label, sx, r.y + (r.h - 15.0) * 0.5, 13.0, if selected { 700u32 } else { 400u32 }, false, tc, VIBRANCY_NONE)
+    ctx_pop_decorative(mut ctx)
+
+    let hr = HitRegion.new(id, r, 20, AX_ROLE_LIST, label)
+    hr.selected = selected; hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+}
+
+pub fn mac_color_well(mut ctx: RenderContext, id: str, r: Rect, col: Color, selected: bool) {
+    mac_color_well_on_layer(mut ctx, ctx_current_layer(ctx, LAYER_BASE_CHROME), id, r, col, selected)
+}
+
+pub fn mac_color_well_on_layer(mut ctx: RenderContext, layer: u32, id: str, r: Rect, col: Color, selected: bool) {
+    let bw: f32 = if selected { 2.0 } else { 1.0 }
+    let bc = if selected { ctx.palette.accent } else { ctx.palette.border_strong }
+    ctx_add_rect(mut ctx, layer, r, ctx.palette.surface_elevated, 7.0, bw, bc)
+    ctx_add_rect(mut ctx, layer, rect_inset(r, 3.5, 3.5), col, 4.0, 0.5, Color.rgba(0.0, 0.0, 0.0, 0.18))
+    let hr = HitRegion.new(id, r, 48, AX_ROLE_BUTTON, "Color Well")
+    hr.selected = selected; hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+}
+
+pub fn mac_toast(mut ctx: RenderContext, symbol: str, message: str) needs { BkHost } {
+    if message.len() == 0u64 { return }
+    let msz = ctx_measure_text(mut ctx, message, 12.5, 500u32, false)
+    let has_sym = symbol.len() > 0u64
+    let tw = msz.w + (if has_sym { 46.0 } else { 28.0 })
+    let th: f32 = 34.0
+    let tr = Rect.new((ctx.viewport.w - tw) * 0.5, ctx.viewport.h - th - 20.0, tw, th)
+    let rad = th * 0.5
+    ctx_add_shadow(mut ctx, LAYER_OVERLAY, tr, rad, 12.0, 6.0, Color.rgba(0.0, 0.0, 0.0, if ctx.is_light_mode { 0.14 } else { 0.40 }), false)
+    ctx_add_liquid_glass(mut ctx, LAYER_OVERLAY, tr, rad, ctx.palette.glass_tint, 1.0, false)
+    let vib = glass_vibrancy(ctx.is_light_mode)
+    let ink = glass_ink(ctx.is_light_mode)
+    let tx = tr.x + 14.0
+    if has_sym {
+        ctx_add_symbol(mut ctx, LAYER_OVERLAY, symbol, tx + 6.0, tr.y + th * 0.5, 12.5, 600u32, ink, vib)
+        tx = tx + 20.0
+    }
+    let _ = ctx_add_text(mut ctx, LAYER_OVERLAY, message, tx, tr.y + (th - msz.h) * 0.5, 12.5, 500u32, false, ink, vib)
+}

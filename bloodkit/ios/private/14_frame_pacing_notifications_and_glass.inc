@@ -1,0 +1,718 @@
+
+// ----------------------------------------------------------------------------
+// Frame Pacing, Idle Suspend & Memory Reclamation
+// ----------------------------------------------------------------------------
+
+- (void)syncRenderForTransition {
+    if (_suspended || _inTick || !_appOpened || !bk_ios_app_tick) return;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    [self layoutIfNeeded];
+    [self updateDrawableMetrics];
+    for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+        if (!sub.window) continue;
+        [sub layoutIfNeeded];
+        [sub updateSubSurfaceDrawableMetrics];
+    }
+    BOOL prevForce = slot->force_sync_present;
+    slot->force_sync_present = YES;
+    [self runBloodTick:CACurrentMediaTime()];
+    slot->force_sync_present = prevForce;
+}
+
+/// Runs an app that plays sound in the background so that it starts the next song and follows the buttons on the lock
+/// screen. Nobody sees it and iOS allows no GPU work there, so nothing is drawn. The first frame back in the foreground shows
+/// what changed. Without the background mode "audio" iOS gives the app no time for this, and it waits.
+/// Returns whether the audio tick handled the wake, including a tick already queued.
+- (BOOL)runBackgroundTick {
+    if (_isSubSurface) return [_masterCanvas runBackgroundTick];
+    return [self runBackgroundTickWithTurnsLeft:0];
+}
+
+- (BOOL)runBackgroundTickWithTurnsLeft:(unsigned)turnsLeft {
+    if (!_suspended || !_reclaimedBackgroundDrawables || _inTick) return NO;
+    if (![[NSBundle.mainBundle objectForInfoDictionaryKey:@"UIBackgroundModes"] containsObject:@"audio"]) return NO;
+    uint64_t handle = self.bkHandle;
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || slot->canvas != self || !_appOpened) return NO;
+    // Only an external wake sizes the budget. Allow one extra turn for a
+    // command arriving during a tick, even after 256 full 64-event polls.
+    if (!turnsLeft) {
+        uint32_t waiting = (slot->ev_head + slot->ev_cap - slot->ev_tail) % slot->ev_cap;
+        unsigned turns = (waiting + 63u) / 64u + 1u;
+        if (slot->background_turns_pending) {
+            // The scheduled block will pick up this wake's backlog too.
+            slot->background_turns_pending = MAX(slot->background_turns_pending, turns);
+            return YES;
+        }
+        turnsLeft = MAX(33u, turns);
+    }
+    uint64_t polled = slot->ev_polled;
+    bk_ask_background_time();
+    _suspended = NO;
+    BOOL previous = g_in_background_tick;
+    g_in_background_tick = YES;
+    [self runBloodTick:CACurrentMediaTime() backgroundAudio:YES];
+    g_in_background_tick = previous;
+    if (!_reclaimedBackgroundDrawables) return YES; // Resumed during the tick.
+    _suspended = YES;
+    _displayLink.paused = YES;
+
+    // Only a poll counts as progress. Overflow also moves the tail, and a real
+    // poll can be followed by enough new events to fill the ring again.
+    if (slot->handle != handle || slot->canvas != self) return YES;
+    if (turnsLeft == 1 || slot->ev_polled == polled || slot->ev_tail == slot->ev_head) return YES;
+    slot->background_turns_pending = turnsLeft - 1;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BkWindowSlot *live = bk_slot_get(handle);
+        if (!live) return;
+        unsigned remaining = live->background_turns_pending;
+        live->background_turns_pending = 0;
+        BKIOSCanvasView *canvas = weakSelf;
+        if (live->canvas == canvas && live->ev_tail != live->ev_head) {
+            [canvas runBackgroundTickWithTurnsLeft:remaining];
+        }
+    });
+    return YES;
+}
+
+/// Something was handed to this window from another thread: a worker's messages, a timer, a wake. For as long as iOS lets an
+/// app run in the background it takes those, also one that plays no sound. That one sees that it is suspended
+/// (`bk_window_is_suspended`) and stops before it would draw. Should it draw all the same, nothing reaches the GPU.
+- (void)runBackgroundTickForNews {
+    if (_isSubSurface) { [_masterCanvas runBackgroundTickForNews]; return; }
+    if ([self runBackgroundTick]) return;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || slot->ev_head == slot->ev_tail) return; // it was read
+    if (!_suspended || _inTick || _inPreTransitionDraw || !_appOpened || !bk_ios_app_tick) return;
+    _inTick = YES;
+    g_in_background_tick = YES;
+    (void)bk_ios_app_tick(_appHandle, self.bkHandle, CACurrentMediaTime());
+    g_in_background_tick = NO;
+    _inTick = NO;
+}
+
+- (void)runBloodTick:(double)now {
+    [self runBloodTick:now backgroundAudio:NO];
+}
+
+- (void)runBloodTick:(double)now backgroundAudio:(BOOL)backgroundAudio {
+    if (_suspended || _inTick || !_appOpened || !bk_ios_app_tick) return;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || slot->width_pt < 1.0f || slot->height_pt < 1.0f) return;
+
+    _inTick = YES;
+    g_in_frame_tick = YES;
+    _wakeAsked = NO;  // this frame answers everything asked for until now
+    uint64_t polled = slot->ev_polled;
+    double tickStart = CACurrentMediaTime();
+    bk_scroll_log_begin_tick(slot->metal, tickStart);
+    // Wrap the entire tick (native text sync + Metal present) in one atomic CATransaction so
+    // hosted UITextField/UITextView frames commit in the exact same vsync as [drawable present]!
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    slot->background_tick_active = backgroundAudio;
+    uint32_t req = bk_ios_app_tick(_appHandle, self.bkHandle, now);
+    slot->background_tick_active = NO;
+    [CATransaction commit];
+    bk_scroll_log_end_tick(slot->metal, CACurrentMediaTime());
+    g_in_frame_tick = NO;
+    // Drain UIKit animations queued during the frame right after CATransaction commit so
+    // pushes, pops, sheets, detent changes, animated scrolls, and switch toggles animate natively!
+    if (g_after_frame.count > 0) {
+        NSArray<dispatch_block_t> *after = [g_after_frame copy];
+        [g_after_frame removeAllObjects];
+        for (dispatch_block_t b in after) {
+            b();
+        }
+    }
+    _inTick = NO;
+
+    BOOL wantsFrame = (req & BK_IOS_REQ_WANTS_FRAME) != 0;
+    BOOL wantsKb = (req & BK_IOS_REQ_WANTS_KEYBOARD) != 0;
+    if (wantsKb != _wantsKeyboard) {
+        [self setKeyboardVisible:wantsKb keyboardType:0 returnKeyType:0];
+    }
+
+    // A push that changes the safe area, or a field that takes the keyboard, can ask for the next frame while this one is
+    // drawn. Pausing now would leave that change waiting for the next touch. (An app that reads no events gets no more ticks.)
+    BOOL queued = slot->ev_head != slot->ev_tail && slot->ev_polled != polled;
+    if (wantsFrame || _wakeAsked || queued || [self hasActiveTouches] || [self hasActiveHostedScrollMotion] ||
+        _turning || (_hostedBars && [_hostedBars hasActiveSplitAnimation])) {
+        _reclaimedIdle = NO;
+        _idlePurgeGen++;
+        _displayLink.paused = NO;
+        if (self.metalLayer.maximumDrawableCount != 3) {
+            self.metalLayer.maximumDrawableCount = 3;
+        }
+    } else {
+        // Nothing is animating: pause CADisplayLink immediately so discrete state changes draw
+        // 1 frame instead of spinning at 120 fps for 0.75 s! Keep the 0.75 s delay only for
+        // dropping maximumDrawableCount and marking ring buffers volatile.
+        _displayLink.paused = YES;
+        if (!_reclaimedIdle) {
+            uint64_t gen = ++_idlePurgeGen;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                BKIOSCanvasView *s = weakSelf;
+                if (!s || s->_idlePurgeGen != gen || !s->_displayLink.paused || s->_suspended || s->_reclaimedIdle) return;
+                if (s.metalLayer.maximumDrawableCount != 2) {
+                    s.metalLayer.maximumDrawableCount = 2;
+                }
+                BkWindowSlot *sl = bk_slot_get(s.bkHandle);
+                if (sl && sl->metal) {
+                    bk_metal_set_volatile(sl->metal, YES);
+                    s->_reclaimedIdle = YES;
+                }
+            });
+        }
+    }
+}
+
+- (BOOL)isSuspended {
+    return _suspended;
+}
+
+- (void)runPreTransitionDrawPass {
+    if (_suspended || _inPreTransitionDraw || !_appOpened || !bk_ios_app_tick) return;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || slot->width_pt < 1.0f || slot->height_pt < 1.0f) return;
+    _inPreTransitionDraw = YES;
+    BOOL prevInFrame = g_in_frame_tick;
+    g_in_frame_tick = YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    uint32_t req = bk_ios_app_tick(_appHandle, self.bkHandle, CACurrentMediaTime());
+    [CATransaction commit];
+    g_in_frame_tick = prevInFrame;
+    if (g_after_frame.count > 0) {
+        NSArray<dispatch_block_t> *after = [g_after_frame copy];
+        [g_after_frame removeAllObjects];
+        for (dispatch_block_t b in after) b();
+    }
+    _inPreTransitionDraw = NO;
+    if ((req & BK_IOS_REQ_WANTS_FRAME) != 0u) {
+        [self requestDisplayLinkWake:YES];
+    }
+}
+
+- (void)settleTileHitAxIfNeeded {
+    if (!_tileHitAxStale || g_in_frame_tick || _inTick || _inPreTransitionDraw) return;
+    _tileHitAxStale = NO;
+    BKIOSCanvasView *master = _isSubSurface ? _masterCanvas : self;
+    if (master) [master runPreTransitionDrawPass];
+}
+
+- (void)runTileFillPassForScrollId:(uint32_t)scrollId dirtyY0:(float)dirtyY0 dirtyY1:(float)dirtyY1 {
+    if (_suspended || _inTick || _inPreTransitionDraw || !_appOpened || !bk_ios_app_tick) return;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || slot->width_pt < 1.0f || slot->height_pt < 1.0f) return;
+    BkEvent ev = {0};
+    ev.kind = BK_EV_WAKE;
+    ev.a = scrollId;
+    ev.b = 1u;
+    ev.dx = dirtyY0;
+    ev.dy = dirtyY1;
+    bk_slot_push_event(slot, ev);
+
+    _inTick = YES;
+    g_in_frame_tick = YES;
+    double tickStart = CACurrentMediaTime();
+    bk_scroll_log_begin_tick(slot->metal, tickStart);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    uint32_t req = bk_ios_app_tick(_appHandle, self.bkHandle, tickStart);
+    [CATransaction commit];
+    bk_scroll_log_end_tick(slot->metal, CACurrentMediaTime());
+    g_in_frame_tick = NO;
+    if (g_after_frame.count > 0) {
+        NSArray<dispatch_block_t> *after = [g_after_frame copy];
+        [g_after_frame removeAllObjects];
+        for (dispatch_block_t b in after) b();
+    }
+    _inTick = NO;
+    if ((req & BK_IOS_REQ_WANTS_FRAME) != 0u) {
+        [self requestDisplayLinkWake:YES];
+    }
+}
+
+/// Frees every tile nobody can see. A page under another one or in another tab gives up all of its own, and is
+/// drawn again right before it comes back (see redrawDroppedTiles). What is on screen stays: iOS takes its
+/// picture for the app switcher after the app has gone to the background.
+- (void)reclaimTiledScrollMemory {
+    for (BKIOSHostedScrollEntry *e in _hostedScrolls.allValues) {
+        if (!e.tilePool) continue;
+        BKIOSHostedScrollView *sv = e.scrollView;
+        if (!self.window || self.hidden || !sv || sv.hidden) {
+            [e.tilePool clearAll];
+            _tilesDropped = _tiledBgOnly;
+        } else {
+            CGRect visR = CGRectMake(sv.contentOffset.x, sv.contentOffset.y,
+                                     sv.bounds.size.width, sv.bounds.size.height);
+            [e.tilePool trimIdleForVisibleRect:visR contentSize:sv.contentSize];
+        }
+    }
+    if (!_isSubSurface && _subSurfaces.count > 0) {
+        for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+            [sub reclaimTiledScrollMemory];
+        }
+    }
+}
+
+/// Call when a page is about to come back, before UIKit shows it: an empty page would flash otherwise, or one that still
+/// shows what was true when it was covered (light, after a change to dark).
+- (void)redrawDroppedTiles {
+    BKIOSCanvasView *master = _isSubSurface ? _masterCanvas : self;
+    if (!master || g_in_frame_tick || master->_inTick || master->_inPreTransitionDraw) return;
+    if (!_bkOutOfSight && !_tilesDropped && (_tiledBgOnly || !_bkNeedsDraw)) return;
+    _bkOutOfSight = NO;
+    _bkNeedsDraw = YES;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    BOOL prevForce = slot ? slot->force_sync_present : NO;
+    if (slot && !_tiledBgOnly) slot->force_sync_present = YES;
+    [master runPreTransitionDrawPass];
+    if (slot && !_tiledBgOnly) slot->force_sync_present = prevForce;
+}
+
+/// Synchronously draws this page before UIKit commits a tab change so neither tiled nor untiled
+/// pages flash a blank or stale first frame.
+- (void)redrawSynchronouslyBeforeTransition {
+    BKIOSCanvasView *master = _isSubSurface ? _masterCanvas : self;
+    if (!master || g_in_frame_tick || master->_inTick || master->_inPreTransitionDraw) return;
+    _bkNeedsDraw = YES;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    BOOL prevForce = slot ? slot->force_sync_present : NO;
+    if (slot) slot->force_sync_present = YES;
+    [master runPreTransitionDrawPass];
+    if (slot) slot->force_sync_present = prevForce;
+}
+
+/// Draws and commits the finished first frame synchronously with `presentsWithTransaction`
+/// inside `scene:willConnectToSession:` so UIKit fades the launch screen directly into the
+/// settled app (final scale, bars, safe areas, and status bar style) with zero black or oversized flash.
+- (void)renderSynchronousLaunchFrame {
+    if (_isSubSurface || !self.window) return;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || !slot->metal) return;
+
+    _suspended = NO;
+    _reclaimedBackgroundDrawables = NO;
+    slot->window = self.window;
+    if (slot->pending_appearance == 1) {
+        self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    } else if (slot->pending_appearance == 2) {
+        self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+    }
+
+    [self.window layoutIfNeeded];
+    [self updateDrawableMetrics];
+    [self checkLayoutRegionsChanged:NO];
+
+    if (!_appOpened && bk_ios_app_open) {
+        _appHandle = bk_ios_app_open(self.bkHandle);
+        _appOpened = YES;
+    }
+    if (!_appOpened || !bk_ios_app_tick) return;
+
+    BOOL prevForce = slot->force_sync_present;
+    slot->force_sync_present = YES;
+
+    BOOL hadHostedBars = (_hostedBars != nil);
+    NSUInteger prevSubs = _subSurfaces.count;
+    [self runBloodTick:CACurrentMediaTime()];
+
+    // If pass 1 attached hosted UITabBarController / UINavigationController / UISplitViewController
+    // or created page sub-surfaces, lay them out immediately so UIKit populates exact safe areas & bounds,
+    // then run a second synchronous pass so the committed first frame is 100% settled!
+    [self.window layoutIfNeeded];
+    [self updateDrawableMetrics];
+    for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+        [sub updateSubSurfaceDrawableMetrics];
+    }
+    if ((!hadHostedBars && _hostedBars != nil) || _subSurfaces.count > prevSubs) {
+        [self checkLayoutRegionsChanged:NO];
+        [self runBloodTick:CACurrentMediaTime()];
+    }
+
+    slot->force_sync_present = prevForce;
+    if (self.window.rootViewController) {
+        [self.window.rootViewController setNeedsStatusBarAppearanceUpdate];
+    }
+    [self requestDisplayLinkWake:YES];
+}
+
+/// Restores full-resolution drawables and synchronously presents a fresh frame with
+/// `presentsWithTransaction` when returning from background so the first foreground commit is crisp.
+- (void)renderSynchronousResumeFrame {
+    if (_isSubSurface) return;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    if (!_suspended && !_reclaimedBackgroundDrawables) return;
+
+    bk_end_background_time();
+    bk_metal_allow_gpu(YES);
+    _suspended = NO;
+    _reclaimedBackgroundDrawables = NO;
+    if (self.window) {
+        slot->window = self.window;
+        [self.window layoutIfNeeded];
+    }
+    [self updateDrawableMetrics];
+    for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+        [sub updateSubSurfaceDrawableMetrics];
+        sub.bkNeedsDraw = YES;
+    }
+    BkEvent ev = {0};
+    ev.kind = BK_EV_LIFECYCLE;
+    ev.a = 3;
+    bk_slot_push_event(slot, ev);
+    BkEvent aev = {0};
+    aev.kind = BK_EV_APPEARANCE_CHANGED;
+    aev.b = (self.bkSystemTraits.userInterfaceStyle == UIUserInterfaceStyleDark) ? 1u : 0u;
+    bk_slot_push_event(slot, aev);
+
+    if (_appOpened && bk_ios_app_tick && slot->metal) {
+        BOOL prevForce = slot->force_sync_present;
+        slot->force_sync_present = YES;
+        [self runBloodTick:CACurrentMediaTime()];
+        slot->force_sync_present = prevForce;
+    }
+    [self requestDisplayLinkWake:YES];
+}
+
+/// When the frame being drawn is due on screen.
+- (double)bkFrameTarget { return fmax(_displayLink.targetTimestamp, CACurrentMediaTime()); }
+
+- (void)onDisplayLink:(CADisplayLink *)link {
+    if (_suspended) return;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    bk_scroll_log_note_display_link(link.timestamp, link.targetTimestamp);
+    [self tickHostedSwipeRows];
+    double now = CACurrentMediaTime();
+    BkEvent ev = {0};
+    ev.kind = BK_EV_FRAME_TICK;
+    ev.dy = (float)now;
+    bk_slot_push_event(slot, ev);
+    [self runBloodTick:now];
+}
+
+- (void)requestDisplayLinkWake:(BOOL)immediate {
+    if (_isSubSurface && _masterCanvas) {
+        [_masterCanvas requestDisplayLinkWake:immediate];
+        return;
+    }
+    (void)immediate;
+    _wakeAsked = YES;
+    _reclaimedIdle = NO;
+    _idlePurgeGen++;
+    if (_suspended) return;
+    // Unpause CADisplayLink so the next vsync tick renders once (avoids extra synchronous present per touch event)
+    _displayLink.paused = NO;
+}
+
+- (void)setDisplayLinkPaused:(BOOL)paused {
+    if (!paused) {
+        [self requestDisplayLinkWake:YES];
+        return;
+    }
+    // Inside a tick the end of the tick decides. Outside, a frame that was asked for comes first.
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (_inTick || _wakeAsked || (slot && slot->ev_head != slot->ev_tail)) return;
+    _displayLink.paused = YES;
+}
+
+/// The system had no drawable to give. The frame is still owed, so it is asked for again, a few times at most.
+- (void)notePresent:(BOOL)ok {
+    if (_isSubSurface && _masterCanvas) {
+        if (!ok) self.bkNeedsDraw = YES;
+        [_masterCanvas notePresent:ok];
+        return;
+    }
+    if (ok) {
+        _failedPresents = 0;
+    } else if (self.window && !_suspended && ++_failedPresents <= 3) {
+        [self requestDisplayLinkWake:YES];
+    }
+}
+
+- (BOOL)isDisplayLinkPaused {
+    return _displayLink ? _displayLink.paused : YES;
+}
+
+// ----------------------------------------------------------------------------
+// Lifecycle, Keyboard & Accessibility Notifications
+// ----------------------------------------------------------------------------
+
+- (void)onAppDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    _suspended = NO;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (slot) {
+        [self updateDrawableMetrics];
+        for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+            [sub updateSubSurfaceDrawableMetrics];
+        }
+        BkEvent ev = {0};
+        ev.kind = BK_EV_LIFECYCLE;
+        ev.a = 0;
+        bk_slot_push_event(slot, ev);
+        BkEvent aev = {0};
+        aev.kind = BK_EV_APPEARANCE_CHANGED;
+        aev.b = (self.bkSystemTraits.userInterfaceStyle == UIUserInterfaceStyleDark) ? 1u : 0u;
+        bk_slot_push_event(slot, aev);
+    }
+    [self requestDisplayLinkWake:YES];
+}
+
+- (UITraitCollection *)bkSystemTraits {
+    BKIOSCanvasView *root = _isSubSurface ? _masterCanvas : self;
+    UIViewController *vc = root.bkRootViewController;
+    return vc ? vc.traitCollection : (root.superview ? root.superview.traitCollection : self.traitCollection);
+}
+
+- (void)bkSystemAppearanceChanged {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    BkEvent ev = {0};
+    ev.kind = BK_EV_APPEARANCE_CHANGED;
+    ev.b = (self.bkSystemTraits.userInterfaceStyle == UIUserInterfaceStyleDark) ? 1u : 0u;
+    bk_slot_push_event(slot, ev);
+    [self requestDisplayLinkWake:YES];
+}
+
+- (void)cancelActiveReorderAndContextMenus {
+    [self cleanupLiftedContextMenuPreview];
+    for (BKIOSHostedScrollEntry *e in _hostedScrolls.allValues) {
+        if (e.swipeHost) {
+            [e.swipeHost endReorderSnapshotMode];
+        }
+    }
+    for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+        [sub cancelActiveReorderAndContextMenus];
+    }
+}
+
+- (void)onAppWillResignActive:(NSNotification *)note {
+    (void)note;
+    [self cancelActiveReorderAndContextMenus];
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (slot) {
+        BkEvent ev = {0};
+        ev.kind = BK_EV_LIFECYCLE;
+        ev.a = 1;
+        bk_slot_push_event(slot, ev);
+        [self requestDisplayLinkWake:YES];
+    }
+}
+
+- (void)onAppDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    [self cancelActiveReorderAndContextMenus];
+    _suspended = YES;
+    _displayLink.paused = YES;
+    [_hostedBars endAllSplitSlides];
+    _touchCount = 0;
+    _primaryTouchId = 0;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (slot) {
+        BkEvent ev = {0};
+        ev.kind = BK_EV_LIFECYCLE;
+        ev.a = 2;
+        bk_slot_push_event(slot, ev);
+        if (slot->metal) {
+            // Reclaim iOS GPU surfaces immediately so Jetsam keeps our background footprint tiny
+            _reclaimedBackgroundDrawables = YES;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            self.metalLayer.drawableSize = CGSizeMake(1.0, 1.0);
+            for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+                sub.metalLayer.drawableSize = CGSizeMake(1.0, 1.0);
+                sub.bkNeedsDraw = YES;
+            }
+            [CATransaction commit];
+            [self reclaimTiledScrollMemory];
+            bk_metal_reclaim_memory(slot->metal);
+            bk_metal_allow_gpu(NO);
+        }
+    }
+}
+
+- (void)onAppWillEnterForeground:(NSNotification *)note {
+    (void)note;
+    [self renderSynchronousResumeFrame];
+}
+
+- (void)onPowerStateChanged:(NSNotification *)note {
+    (void)note;
+    [self configureDisplayLinkRate];
+}
+
+- (void)onSignificantTimeChanged:(NSNotification *)note {
+    (void)note;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (slot) {
+        BkEvent ev = {0};
+        ev.kind = BK_EV_SIGNIFICANT_TIME_CHANGE;
+        ev.timestamp_s = CACurrentMediaTime();
+        bk_slot_push_event(slot, ev);
+    }
+    [self requestDisplayLinkWake:YES];
+}
+
+- (void)onA11yChanged:(NSNotification *)note {
+    (void)note;
+    bk_reduce_motion_set_system(UIAccessibilityIsReduceMotionEnabled() ? 1u : 0u);
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    BkEvent ev = {0};
+    ev.kind = BK_EV_APPEARANCE_CHANGED;
+    ev.b = (self.bkSystemTraits.userInterfaceStyle == UIUserInterfaceStyleDark) ? 1u : 0u;
+    ev.c = UIAccessibilityIsReduceTransparencyEnabled() ? 1u : 0u;
+    bk_slot_push_event(slot, ev);
+    [self requestDisplayLinkWake:YES];
+}
+
+/// Whether the cursor is in the search field of one of the pages.
+- (BOOL)searchHasKeyboard {
+    for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+        if (sub.bkOwnerVC.navigationItem.searchController.searchBar.searchTextField.isFirstResponder) return YES;
+    }
+    return NO;
+}
+
+- (void)onKeyboardWillChangeFrame:(NSNotification *)note {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    double dur = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    BOOL anyFocused = _wantsKeyboard || (_hiddenInput && _hiddenInput.isFirstResponder) || [self hasFocusedHostedTextInput] || [self searchHasKeyboard];
+    // Guard against ghost keyboard frames fired during iPhone Duo fold/unfold when nothing is focused!
+    CGFloat overlap = 0.0;
+    if (anyFocused) {
+        CGRect local = [self convertRect:endFrame fromView:nil];
+        CGRect inter = CGRectIntersection(self.bounds, local);
+        if (!CGRectIsNull(inter) && inter.size.height > 0.5 && inter.size.width > 0.5) {
+            overlap = fmax(0.0, CGRectGetMaxY(self.bounds) - CGRectGetMinY(inter));
+        }
+    }
+    // Also compute exact local keyboard overlap for every active sub-surface (pages & sheets)!
+    for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+        CGFloat subOv = 0.0;
+        if (anyFocused && sub.window) {
+            CGRect sloc = [sub convertRect:endFrame fromView:nil];
+            CGRect sinter = CGRectIntersection(sub.bounds, sloc);
+            if (!CGRectIsNull(sinter) && sinter.size.height > 0.5 && sinter.size.width > 0.5) {
+                subOv = fmax(0.0, CGRectGetMaxY(sub.bounds) - CGRectGetMinY(sinter));
+            }
+        }
+        sub.bkKeyboardHeightPt = subOv;
+    }
+    if (fabsf(slot->keyboard_height_pt - (float)overlap) < 0.5f && overlap == 0.0 && _subSurfaces.count == 0) return;
+    slot->keyboard_height_pt = (float)overlap;
+    BkEvent ev = {0};
+    ev.kind = BK_EV_KEYBOARD_CHANGED;
+    ev.x = (float)overlap;
+    ev.y = (float)dur;
+    ev.a = overlap > 1.0 ? 1u : 0u;
+    bk_slot_push_event(slot, ev);
+    [self requestDisplayLinkWake:YES];
+}
+
+- (void)onKeyboardWillHide:(NSNotification *)note {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    double dur = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    slot->keyboard_height_pt = 0.0f;
+    for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+        sub.bkKeyboardHeightPt = 0.0;
+    }
+    BkEvent ev = {0};
+    ev.kind = BK_EV_KEYBOARD_CHANGED;
+    ev.x = 0.0f;
+    ev.y = (float)dur;
+    ev.a = 0u;
+    bk_slot_push_event(slot, ev);
+    [self requestDisplayLinkWake:YES];
+}
+
+// ----------------------------------------------------------------------------
+// Behind-Canvas Native UIGlassEffect (iOS 26+) / UIVisualEffectView Pool
+// ----------------------------------------------------------------------------
+
+- (void)setBehindWindowMode:(uint32_t)mode {
+    BOOL opaque = (mode == BK_BACKDROP_OPAQUE);
+    self.opaque = opaque;
+    self.backgroundColor = opaque ? [UIColor systemBackgroundColor] : [UIColor clearColor];
+    self.metalLayer.opaque = opaque;
+    _hasCachedPageBg = NO;
+}
+
+- (void)syncGlassRegions:(const BkGlassRegion *)regions count:(size_t)count {
+    if (!_materialHost) return;
+    NSMutableSet<NSNumber *> *seen = [NSMutableSet setWithCapacity:count];
+    Class glassCls = NSClassFromString(@"UIGlassEffect");
+
+    for (size_t i = 0; i < count; i++) {
+        const BkGlassRegion *r = &regions[i];
+        uint64_t compositeKey = (uint64_t)r->id | ((uint64_t)r->style << 32);
+        NSNumber *key = @(compositeKey);
+        [seen addObject:key];
+        UIVisualEffectView *vev = _glassViews[key];
+        if (!vev) {
+            UIVisualEffect *fx = nil;
+            if (glassCls && (r->style == 0 || r->style == 1)) {
+                NSInteger stVal = (r->style == 1) ? 1 : 0; // 0=Regular, 1=Clear
+                SEL effStyleSel = NSSelectorFromString(@"effectWithStyle:");
+                SEL initStyleSel = NSSelectorFromString(@"initWithStyle:");
+                if ([glassCls respondsToSelector:effStyleSel]) {
+                    fx = ((id (*)(id, SEL, NSInteger))objc_msgSend)(glassCls, effStyleSel, stVal);
+                } else if ([glassCls instancesRespondToSelector:initStyleSel]) {
+                    id allocObj = [glassCls alloc];
+                    fx = ((id (*)(id, SEL, NSInteger))objc_msgSend)(allocObj, initStyleSel, stVal);
+                }
+                if (!fx) fx = [[glassCls alloc] init];
+            } else {
+                UIBlurEffectStyle bs = (r->style == 2) ? UIBlurEffectStyleSystemMaterial : UIBlurEffectStyleSystemUltraThinMaterial;
+                fx = [UIBlurEffect effectWithStyle:bs];
+            }
+            vev = [[UIVisualEffectView alloc] initWithEffect:fx];
+            vev.clipsToBounds = YES;
+            vev.userInteractionEnabled = NO;
+            [_materialHost addSubview:vev];
+            _glassViews[key] = vev;
+        }
+        vev.frame = CGRectMake(r->x, r->y, r->w, r->h);
+        vev.layer.cornerRadius = r->radius_pt;
+        vev.layer.cornerCurve = kCACornerCurveContinuous;
+        vev.alpha = r->alpha;
+    }
+
+    NSArray<NSNumber *> *allKeys = [_glassViews.allKeys copy];
+    for (NSNumber *k in allKeys) {
+        if (![seen containsObject:k]) {
+            [_glassViews[k] removeFromSuperview];
+            [_glassViews removeObjectForKey:k];
+        }
+    }
+}
+
+- (void)setGlassRegionTint:(uint32_t)regionId r:(float)r g:(float)g b:(float)b a:(float)a interactive:(BOOL)interactive {
+    for (NSNumber *k in _glassViews) {
+        if ((uint32_t)(k.unsignedLongLongValue & 0xFFFFFFFFULL) != regionId) continue;
+        UIVisualEffectView *vev = _glassViews[k];
+        if (!vev || !vev.effect) continue;
+        UIVisualEffect *fx = vev.effect;
+        SEL tintSel = NSSelectorFromString(@"setTintColor:");
+        if ([fx respondsToSelector:tintSel]) {
+            UIColor *col = (a > 0.001f) ? [UIColor colorWithRed:r green:g blue:b alpha:a] : nil;
+            ((void (*)(id, SEL, id))objc_msgSend)(fx, tintSel, col);
+        }
+        SEL intSel = NSSelectorFromString(@"setInteractive:");
+        if ([fx respondsToSelector:intSel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(fx, intSel, interactive);
+        }
+        vev.effect = fx;
+    }
+}
