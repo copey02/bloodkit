@@ -61,7 +61,8 @@ These changes are breaking and will ship in v0.4.0.
   extra command-line arguments such as `--upload` (#18)
 - 2026-12-27: `bk doctor` no longer tells you to set `DEVELOPMENT_TEAM`, which nothing reads. It names
   `CODESIGN_IDENTITY` instead (#14)
-- 2026-12-27: Skip caching a measured line of text when memory runs out, instead of crashing. Part of #9
+- 2026-12-27: Skip caching a measured or shaped line of text when memory runs out, instead of crashing.
+  Part of #9
 
 ### Removed
 

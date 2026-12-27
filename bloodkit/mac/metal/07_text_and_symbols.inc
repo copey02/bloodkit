@@ -303,6 +303,12 @@ static const BkShapedLineEntry *bk_atlas_lookup_or_shape_line(
         }
         if (!victim) victim = &a->line_cache[lidx];
     }
+    // As in `bk_atlas_get_ctline`: without memory the entry and the glyph slab stay as they were.
+    uint8_t *victimText = (uint8_t *)realloc(victim->text, text_len);
+    if (!victimText) return NULL;
+    memcpy(victimText, text, text_len);
+    victim->text = victimText;
+
     uint32_t slabOff = a->line_slab_used;
     if (gTotal > 0) {
         memcpy(&a->line_glyph_slab[slabOff], tmp, (size_t)gTotal * sizeof(BkCachedGlyph));
@@ -321,8 +327,6 @@ static const BkShapedLineEntry *bk_atlas_lookup_or_shape_line(
     victim->width_pt = width_pt;
     victim->height_pt = height_pt;
     victim->ascent_pt = ascent_pt;
-    victim->text = (uint8_t *)reallocf(victim->text, text_len);
-    memcpy(victim->text, text, text_len);
     return victim;
 }
 
