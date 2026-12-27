@@ -18,21 +18,35 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+### Fixed
+
+- 2026-12-27: Link `--small` iOS builds of apps that use TLS. The linker stopped at the AES and SHA instructions.
+
+## [0.4.0] - 2026-12-27
+
 ### Upgrading from 0.3.1
 
-These changes are breaking and will ship in v0.4.0.
+These changes are breaking.
 
-- Set `toolchain: "0.0.25"` in your app's `workspace.blood`.
+- Set `toolchain: "0.0.25"` in your app's `workspace.blood`. BloodKit 0.3.1 used Blood 0.0.22, so your own code
+  may need changes too: see the upgrade notes for Blood
+  [0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23),
+  [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), and
+  [0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
 - Apps now need iOS 17.4 or later. They no longer install on iOS 17.0–17.3.
 - If you set `BLOOD_CACHE_DIR`, point it outside the workspace. Blood 0.0.25 rejects a cache inside it.
 - Run `./bin/bk new` from v0.4.0 to generate a fresh app. Copy `vendor/bloodkit/`, `bin/bk`, `scripts/build-mac.sh`,
   `scripts/build-ios.sh`, `scripts/archive-ios.sh`, `scripts/accent-color.sh`, `scripts/app-metadata.sh`,
   `scripts/compile-metallib.sh`, and `scripts/doctor.sh` into your app together.
+  To refresh the guides, also copy `AGENTS.md` and `docs/API.md`.
 - Remove any use of the liquid field demo helpers listed under Removed. They have no replacement. For glass, use
   `ctx_add_liquid_glass`.
+- Remove calls to the 48 undocumented layout and scrolling helpers in `ui_plan.blood` and `rows.blood`.
+  These helpers are now private (#32)
 
 ### Added
 
+- 2026-12-27: Document three-tier row-by-ID scrolling guidance for 100,000-row virtual lists in `docs/API.md` (#16)
 - 2026-12-27: Add opt-in `--small` to `bk build`, `bk run`, and `bk archive ios`, which optimizes Blood code for size.
   It disables loop unrolling, so hot numeric loops that index small stack arrays can become much slower. Part of #1
   (#22)
@@ -43,13 +57,13 @@ These changes are breaking and will ship in v0.4.0.
 - 2026-12-27: Add `bk archive ios`, which makes an `.xcarchive` offline with your version, build number, 1024x1024 icon,
   optional entitlements, and a dSYM that covers Blood and native code (#14)
 - 2026-12-27: Accept `--version`, `--build`, and `--entitlements` in `bk build ios` and `bk run ios` (#14)
-- 2026-12-27: Put a privacy manifest for BloodKit's own use of `UserDefaults` and `stat`, and the Xcode and SDK versions,
-  in iOS device builds (#14)
+- 2026-12-27: Put a privacy manifest for BloodKit's own use of `UserDefaults` and `stat`, and the Xcode and SDK
+  versions, in iOS device builds (#14)
 
 ### Changed
 
-- 2026-12-27: Pin BloodKit and new apps to Blood 0.0.25.
-- 2026-12-27: macOS raw-event listeners now receive `EV_MEMORY_WARNING` under system memory pressure.
+- 2026-12-27: Move BloodKit and new apps from Blood 0.0.22 to 0.0.25 (#11, #33)
+- 2026-12-27: macOS raw-event listeners now receive `EV_MEMORY_WARNING` under system memory pressure (#27)
 - 2026-12-27: Make the iOS release optimization explicit (`--opt 3 --lto off`). Part of #1 (#22)
 - 2026-12-27: Declare all four iPad orientations in the iOS app's `Info.plist` (#14)
 - 2026-12-27: Raise the minimum iOS version from 17.0 to 17.4 (#11)
@@ -58,34 +72,37 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Fixed
 
-- 2026-12-27: Link `--small` iOS builds of apps that use TLS. The linker stopped at the AES and SHA instructions.
-- 2026-12-27: Avoid caching blank glyphs or incomplete shaped lines when rasterization or R8 buffer allocation fails, so subsequent frames retry cleanly.
+- 2026-12-27: Avoid caching blank glyphs or incomplete shaped lines when rasterization or R8 buffer allocation fails,
+  so subsequent frames retry cleanly (#31)
+- 2026-12-27: Skip or retry text runs over 256 glyphs and symbols when memory runs out, instead of crashing or
+  caching a blank symbol (#29)
 - 2026-12-27: `BKIOSViewController` now allows all four orientations on iPad, including upside-down portrait,
-  matching the generated `Info.plist`. iPhone orientations are unchanged (#28).
+  matching the generated `Info.plist`. iPhone orientations are unchanged (#28)
 - 2026-12-27: Reject carriage returns (CR) and line feeds (LF) in inherited app settings so they cannot introduce
   extra command-line arguments such as `--upload` (#18)
 - 2026-12-27: `bk doctor` no longer tells you to set `DEVELOPMENT_TEAM`, which nothing reads. It names
   `CODESIGN_IDENTITY` instead (#14)
 - 2026-12-27: Skip caching a measured or shaped line of text when memory runs out, instead of crashing.
-  Part of #9
+  Part of #9 (#25)
 
 ### Removed
 
-- 2026-12-27: **Breaking:** Make 48 undocumented layout and scrolling helpers in `ui_plan.blood` and `rows.blood` private. Part of #9.
+- 2026-12-27: **Breaking:** Make 48 undocumented layout and scrolling helpers in `ui_plan.blood` and `rows.blood`
+  private. Part of #9 (#32)
 - 2026-12-27: **Breaking:** Remove the unreferenced liquid field demo helpers: `liquid_sim_spawn_ripple`,
   `liquid_sim_step`, `liquid_sim_pack`, `LiquidFieldSim`, `LiquidOrb`, `LiquidRipple`, `ctx_add_liquid_field`,
   `ctx_add_metaball_glass`, `ctx_add_crystal_sphere`, and `RenderContext.liquid_field`. `LiquidFieldUniforms` is now
-  internal. Part of #9
+  internal. Part of #9 (#25)
 
 ### Performance
 
 - 2026-12-27: Budget resident artwork at 64 MiB per window including mipmaps, with a 320-entry ceiling.
   Visible artwork stays pinned. BloodKit evicts off-screen artwork in least-recently-used order and trims
-  off-screen artwork under memory pressure on macOS and iOS.
+  off-screen artwork under memory pressure on macOS and iOS (#27)
 - 2026-12-27: Precompute plain-text wrap breakpoints to make `form_resize_200` about 5× faster (2.78 ms p50,
-  5.76 ms p99). Clear cached TextKit layouts when reclaiming memory (#24).
+  5.76 ms p99). Clear cached TextKit layouts when reclaiming memory (#24)
 - 2026-12-27: Cut median CPU time on the 200-row Mac form resize benchmark by about 20% by reusing prepared
-  TextKit layouts across width changes (#20).
+  TextKit layouts across width changes (#20)
 
 ## [0.3.1] - 2026-12-27
 
@@ -122,7 +139,7 @@ Run `./bin/bk new` from v0.3.1 to generate a fresh app. Copy `vendor/bloodkit/`,
   `bin/bk`, `scripts/build-ios.sh`, and `scripts/compile-metallib.sh` together (keep your app's own `scripts/run-mac.sh`
   and `scripts/run-ios.sh`). Blood sources, native host files, and shader scripts must update together: `bin/bk` and
   `scripts/build-ios.sh` now verify precompiled shaders via `scripts/compile-metallib.sh --check` against
-  `vendor/bloodkit/shaders/compiled.sha256` (#297), and `AX_ROLE_HEADING` updates both Blood and native hosts (#286).
+  `vendor/bloodkit/shaders/compiled.sha256` (#297), and `AX_ROLE_HEADING` updates both Blood and native hosts (#286)
 - Section titles now use `AX_ROLE_HEADING` (16) instead of `AX_ROLE_STATIC_TEXT` (13), and on Mac their accessibility
   role changes from `AXStaticText` to `AXHeading` (#286). Code or UI tests that match section headers by
   `AX_ROLE_STATIC_TEXT` or `AXStaticText` should update to accept `AX_ROLE_HEADING` / `AXHeading`.
@@ -214,9 +231,9 @@ Run `./bin/bk new` from v0.3.1 to generate a fresh app. Copy `vendor/bloodkit/`,
   to twice more in that frame, and up to twice again for one in an iOS sheet or cover. Keep `draw` idempotent and don't
   count its calls.
 - Low-level apps that read events themselves should copy text with `host_event_text` before polling again. Each window
-  has a 32 MiB budget for retained text, and under pressure the host can reclaim delivered text after that (#236).
+  has a 32 MiB budget for retained text, and under pressure the host can reclaim delivered text after that (#236)
 - For downloads saved straight to a file, `body_len` is now 0. Low-level apps that used it as the file's size should
-  read `bytes_received` (#246).
+  read `bytes_received` (#246)
 - Starter fixes for sample resets and detail edits (#241) and for item commands (#243) live in the generated app's own
   `state.blood` and `draw.blood`; new `./bin/bk new` apps include them automatically, and existing apps can port them
   selectively.
