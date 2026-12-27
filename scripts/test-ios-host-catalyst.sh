@@ -23,6 +23,7 @@
 #  15. a row under the finger is grey as a whole, and round where its card is; a button in it leaves it as it is.
 #  16. disconnecting the scene closes the app once and releases the window slot.
 #  17. a player bar button and the bar around it each send just their own tap.
+#  18. the root controller allows upside-down portrait on iPad and excludes it on iPhone.
 # It opens a window behind the others for about two minutes.
 #   scripts/test-ios-host-catalyst.sh                 build and run
 #   scripts/test-ios-host-catalyst.sh --build-only D  only leave D/BKHostTest.app (run it with "-log FILE")
@@ -807,7 +808,23 @@ static BOOL unhosted(void) {
         ![barManager valueForKey:@"interactivePop"];
 }
 
+// Ask the real controller under both idioms, restoring Catalyst's before returning to the run loop.
+static UIUserInterfaceIdiom phone(id device, SEL cmd) { return UIUserInterfaceIdiomPhone; }
+static UIUserInterfaceIdiom pad(id device, SEL cmd) { return UIUserInterfaceIdiomPad; }
+static BOOL orientations(void) {
+    UIViewController *root = bk_slot_get(win)->canvas.window.rootViewController;
+    Class device = UIDevice.currentDevice.class;
+    SEL idiom = @selector(userInterfaceIdiom);
+    IMP original = instead(device, idiom, (IMP)phone);
+    UIInterfaceOrientationMask phoneMask = root.supportedInterfaceOrientations;
+    instead(device, idiom, (IMP)pad);
+    UIInterfaceOrientationMask padMask = root.supportedInterfaceOrientations;
+    instead(device, idiom, original);
+    return phoneMask == UIInterfaceOrientationMaskAllButUpsideDown && padMask == UIInterfaceOrientationMaskAll;
+}
+
 static const Step steps[] = {
+    { "iPhone and iPad orientation masks", rest, 0.1, 0, 0, orientations },
     { "rest", rest, 0.5, 0, 0, NULL },
     { "one change", oneChange, 0.4, 1, 1, NULL },
     { "a frame asked for in a tick", wakeInTick, 0.4, 2, 2, NULL },

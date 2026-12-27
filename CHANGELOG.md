@@ -58,6 +58,8 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Fixed
 
+- 2026-12-27: `BKIOSViewController` now allows all four orientations on iPad, including upside-down portrait,
+  matching the generated `Info.plist`. iPhone orientations are unchanged (#28).
 - 2026-12-27: Reject carriage returns (CR) and line feeds (LF) in inherited app settings so they cannot introduce
   extra command-line arguments such as `--upload` (#18)
 - 2026-12-27: `bk doctor` no longer tells you to set `DEVELOPMENT_TEAM`, which nothing reads. It names
@@ -77,6 +79,8 @@ These changes are breaking and will ship in v0.4.0.
 - 2026-12-27: Budget resident artwork at 64 MiB per window including mipmaps, with a 320-entry ceiling.
   Visible artwork stays pinned. BloodKit evicts off-screen artwork in least-recently-used order and trims
   off-screen artwork under memory pressure on macOS and iOS.
+- 2026-12-27: Precompute plain-text wrap breakpoints to make `form_resize_200` about 5× faster (2.78 ms p50,
+  5.76 ms p99). Clear cached TextKit layouts when reclaiming memory (#24).
 - 2026-12-27: Cut median CPU time on the 200-row Mac form resize benchmark by about 20% by reusing prepared
   TextKit layouts across width changes (#20).
 
