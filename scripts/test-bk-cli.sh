@@ -140,18 +140,31 @@ test_app() {
     libs=(vendor/bloodkit/mac/shaders.metallib vendor/bloodkit/ios/shaders_ios.metallib vendor/bloodkit/ios/shaders_iossim.metallib)
     touch -t 203001010000 vendor/bloodkit/shaders/liquid_glass.metal
     before="$(stat -f '%Fm %z' "${libs[@]}")"
-    expect "app: build ios" 0 "Built sim bundle" ./bin/bk build ios --background-audio
+    expect "app: build ios" 0 "Built sim bundle" ./bin/bk build ios --background-audio --accent 8B3DFF
     expect "app: simulator background audio" 0 '["audio"]' \
         plutil -extract UIBackgroundModes json -o - "build/ios-sim/Field Notes.app/Info.plist"
     expect "app: single scene on simulator" 0 false \
         plutil -extract "$scenes" raw -expect bool "build/ios-sim/Field Notes.app/Info.plist"
-    expect "app: build ios --device" 0 "Built device bundle" ./bin/bk build ios --device
+    expect "app: build ios --device" 0 "Built device bundle" ./bin/bk build ios --device --accent 8B3DFF
     [[ "$(stat -f '%Fm %z' "${libs[@]}")" == "$before" ]] || { echo "FAIL  app: an iOS build wrote the shader libraries"; return 1; }
     echo "ok    app: iOS builds leave the shader libraries alone"
     expect "app: no device background modes by default" 1 "UIBackgroundModes" \
         plutil -extract UIBackgroundModes raw "build/ios-device/Field Notes.app/Info.plist"
     expect "app: single scene on device" 0 false \
         plutil -extract "$scenes" raw -expect bool "build/ios-device/Field Notes.app/Info.plist"
+    # The bundle, the executable and the accent colour's asset catalogue must agree on the oldest iOS
+    local out bundle catalogue
+    for out in ios-sim ios-device; do
+        bundle="build/$out/Field Notes.app"
+        minimum="$(plutil -extract MinimumOSVersion raw "$bundle/Info.plist" 2>/dev/null)" || minimum=missing
+        minos="$(xcrun vtool -show-build "$bundle/Field Notes" | awk '$1 == "minos" { print $2 }')"
+        catalogue="$(xcrun assetutil -I "$bundle/Assets.car" | plutil -extract 0.PlatformVersion raw -)"
+        if [[ "$minimum" != 17.0 || "$minos" != "$minimum" || "$catalogue" != "$minimum" ]]; then
+            echo "FAIL  app: expected iOS 17.0 in $out, got MinimumOSVersion=$minimum, minos=$minos and Assets.car=$catalogue"
+            return 1
+        fi
+        echo "ok    app: iOS minimum matches the executable and accent colour, $out ($minos)"
+    done
 
     # A submodule puts the package one folder deeper. Rebuild its missing shaders in place.
     mv vendor/bloodkit vendor/kit
