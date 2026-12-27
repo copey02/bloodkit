@@ -61,13 +61,12 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | Call | Purpose |
 |---|---|
 | `p.virtual_list(id, count) { r => ... }` | Virtualised single-section list (100k+ rows, on iPhone each as tall as its text) |
-| `p.virtual_list_with_lookup(id, count, { row_id => ... }) { r => ... }` | Like `virtual_list`, with a [fast lookup for scroll_to_id](#jumping-to-a-row-by-id). Also available on `d` |
 | `p.collection(id, count) { c => ... }` | Full collection (sections, Mac table columns, sort, selection); `count` is the rows of all sections |
 | `c.column(name, width, min_width)` | Declare macOS table column. The first one takes the width that is left over, like Name in the Finder, so put the text that needs it there. In a narrower pane each shrinks towards its `min_width`. A table by itself then scrolls sideways, and one on a page with other blocks shrinks further |
 | `c.sort(mut col_name, mut asc)` | Bind sortable Mac table header column & direction |
 | `natural_order(names, ascending)` / `natural_cmp(a, b)` | The order to show names in, as Finder sorts: `Track 2` before `Track 10`, `Élan` beside `elan` (Latin letters) |
 | `c.with_selection(mut win.selected) { c => ... }` | Multi-select on Mac (`⌘A`, Shift, Cmd, and the arrow keys and typing as in `NSTableView`); split grey highlight on Duo/iPad (off on iPhone). Declare the rows inside it: `⌘A` and Shift-click then reach every row. They build all rows once; `c.id_at { i => id }` before `c.rows` (`c.section_id_at(count) { i => id }` per section) builds only their ids. With several lists or grids on a page, `⌘A`, the arrow keys and typing are for the one clicked last, at first for the first one that binds a selection |
-| `c.id_at { i => ... }` / `c.section_id_at(n) { i => ... }` | The ids of all rows in order, asked for only when `scroll_to_id`, `⌘A`, Shift-click or a dragged row needs those out of sight. A shortcut: without it the rows themselves are built for their ids |
+| `c.id_at { i => ... }` / `c.section_id_at(n) { i => ... }` | Supply IDs in display order before building rows. BloodKit requests them for `scroll_to_id`, range selection, `⌘A` or a drag that needs offscreen rows. Without them it builds the rows to read their IDs |
 | `c.on_reorder { from, to => ... }` | Lets the user drag rows; `ui_vec_move(mut v, from, to)` does the move. Before or after `c.rows`, with or without `c.id_at`. Selected rows of a section go together, those out of sight too, one message each. Omit while sorted/filtered |
 | `c.on_reorder_many { sec, move idxs, slot => ... }` | The same with one message for each drop, so that one `fx.undo` takes it back: `.Moved(sec.clone(), move idxs, slot)`, then `ui_vec_move_many(mut v, idxs.view_of(), slot)`. Rows stay in their section; the blank under the last one is its end |
 | `c.on_reorder_section { sec, from, to => ... }` / `c.reorder_edit_mode(on)` | `c.on_reorder` with the section's id / iOS edit-mode reorder grabbers (ignored on Mac) |
@@ -85,21 +84,37 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 
 ### Jumping to a row by ID
 
-If you already have a `std.Map<str, u64>` from stable row IDs to zero-based indices, use it to resolve
-`fx.scroll_to_id("tracks", track_id, .Center, true)` in O(1) on average. Keep the map in sync with the displayed
-order when you sort or filter. Building it inside `draw` would take O(n) each frame.
+These approximate timings cover the effect, planning and a headless Mac render for 100,000 rows.
+
+**Fastest (about 10 µs).** Keep a `std.Map<str, u64>` from stable IDs to zero-based display indices.
+Update it when the display order changes and look up the ID in `on`. This works for lists, Mac tables and grids.
+Count rows across all sections, skipping headers.
 
 ```blood
-p.virtual_list_with_lookup("tracks", data.tracks.len(), { id => data.index_by_id.lookup(id) }) { r =>
-    r.id(data.tracks[r.index].id)
-    r.title(data.tracks[r.index].title)
+if data.index_by_id.lookup(id) is .Some(i) {
+    fx.scroll_to_row("tracks", i, .Center, true)
 }
 ```
 
-BloodKit calls the lookup only for a pending jump to this list. Return `.Some(index)` to check one candidate.
-BloodKit checks the bounds before building the row and compares its actual ID with the requested ID. An out-of-range
-index or a mismatched ID triggers the same linear search as `virtual_list`. Return `.None` only if the ID is absent.
-That skips the search and leaves the scroll position alone. The list still builds its usual rows near the viewport.
+Use the index only if it stays valid through `draw` — if a queued filter or sort could shrink or reorder the list,
+use `fx.scroll_to_id` with `c.id_at` so BloodKit resolves the ID against the final plan.
+
+**Without a map (about 0.3–0.4 ms).** Call `fx.scroll_to_id("tracks", id, .Center, true)` in `on`.
+In `draw`, give the collection the same IDs as the rows, in the same order. BloodKit scans the IDs and builds
+only rows near the viewport.
+
+```blood
+p.collection("tracks", data.tracks.len()) { c =>
+    c.id_at { i => data.tracks[i].id.clone() }
+    c.rows { r =>
+        r.id(data.tracks[r.index].id)
+        r.title(data.tracks[r.index].title)
+    }
+}
+```
+
+**Short lists.** Use `virtual_list` with `fx.scroll_to_id`. Each jump builds every row once to find its ID,
+even when the ID is missing.
 
 ## Form Controls (`Form<Msg>`, `Section<Msg>`, `CanvasScope`)
 On iOS a form's text follows the user's text size, except in a segmented control, as in UIKit, and a chart's numbers grow to 16 pt. A label that has no room beside its control takes more lines, and at the accessibility sizes a value, date, stepper or slider goes below its label. Text drawn in `s.canvas` has the size you give it.
@@ -172,7 +187,7 @@ s.button_row { b =>
 | `fx.share_text(t)` / `fx.share_file(p)` / `fx.open_url(url)` | Native Share sheet, Safari / browser |
 | `fx.open_settings()` / `fx.new_window()` / `fx.scroll_to_top(id)` / `fx.quit()` | Opening Settings, creating a window and quitting are Mac-only. On both platforms `scroll_to_top` takes the id of a list or grid, and among other blocks scrolls the page to it. On iOS it also takes a page's id, for the top of the page, and a second tap on the current tab goes there by itself |
 | `fx.focus_field(id)` / `fx.unfocus()` | Put the keyboard in a text field, or take it out of the one that has it |
-| `fx.scroll_to_row(list_id, index, at, animated)` / `fx.scroll_to_id(list_id, row_id, at, animated)` | Scrolls a list, table or grid to a row or tile, whether it was ever on screen or not; `index` counts through all sections. `at` is `.Nearest` (no further than it takes to see it), `.Top` or `.Center`. If several lists on screen have that id, it is the one in front: the page pushed last, and before the inspector the page. `scroll_to_id` uses [the virtual list lookup](#jumping-to-a-row-by-id) when supplied. Otherwise it scans the IDs from `c.id_at` or builds every row once |
+| `fx.scroll_to_row(list_id, index, at, animated)` / `fx.scroll_to_id(list_id, row_id, at, animated)` | Scrolls a list, table or grid to a row or tile, whether it was ever on screen or not; `index` counts through all sections. `at` is `.Nearest` (no further than it takes to see it), `.Top` or `.Center`. If several lists on screen have that id, it is the one in front: the page pushed last, and before the inspector the page. `scroll_to_id` scans the IDs from `c.id_at` or builds every row once. See [Jumping to a row by ID](#jumping-to-a-row-by-id) |
 | `fx.follow_row(list_id, index, at)` | The same, animated, for a row that changes by itself, like the line being spoken. Does nothing once the user has scrolled away, until the next `scroll_to_row`, `scroll_to_id` or `scroll_to_top` |
 | `fx.every(key, interval_ms, msg)` / `fx.every_s(key, seconds, msg)` / `fx.stop(key)` | Repeating timer of the app, e.g. a playback clock. One for each `key`, whichever window starts or stops it; it goes on when that window closes, so keep what a tick changes in the app's data. A tick that changes only `app.accessory` draws no Metal frame on the Mac |
 
