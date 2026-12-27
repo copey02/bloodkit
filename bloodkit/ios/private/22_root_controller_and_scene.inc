@@ -307,6 +307,9 @@ static BOOL bk_wants_landscape_launch(void) {
     if (bk_wants_landscape_launch()) {
         return UIInterfaceOrientationMaskLandscapeRight;
     }
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        return UIInterfaceOrientationMaskAll;
+    }
     return UIInterfaceOrientationMaskAllButUpsideDown;
 }
 
