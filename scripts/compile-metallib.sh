@@ -46,55 +46,55 @@ if [[ "$CHECK" -eq 1 ]]; then
 ${CHANGED:-  shaders/compiled.sha256}"
 fi
 
-TMP_DIR="$(mktemp -d /tmp/bloodkit_shaders.XXXXXX)"
+# Keep staged files on the destination filesystem so each rename is atomic.
+TMP_DIR="$(mktemp -d "$BK_DIR/.shaders.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
+mkdir -p "$TMP_DIR/mac" "$TMP_DIR/ios"
+
+PIDS=()
+OUTPUTS=()
+FAILED=0
+
+compile() {
+    local sdk="$1" min="$2" output="$3"
+    if [[ "$sdk" != macosx ]] && ! xcrun --sdk "$sdk" --show-sdk-path >/dev/null 2>&1; then
+        if [[ -n "${CI:-}" || "$sdk" == macosx ]]; then
+            echo "Error: $sdk SDK not found" >&2
+            FAILED=1
+        else
+            echo "Warning: $sdk SDK not found; skipping ${output##*/}" >&2
+        fi
+        return
+    fi
+    (
+        xcrun -sdk "$sdk" metal -std=metal3.1 "$min" -O2 -ffast-math -c "$METAL_SRC" -o "$TMP_DIR/$sdk.air"
+        xcrun -sdk "$sdk" metallib "$TMP_DIR/$sdk.air" -o "$TMP_DIR/$output"
+        test -s "$TMP_DIR/$output"
+    ) &
+    PIDS+=("$!")
+    OUTPUTS+=("$output")
+}
+
+compile macosx          -mmacosx-version-min=14.0        "${FILES[1]}"
+compile iphoneos        -mios-version-min=17.0           "${FILES[2]}"
+compile iphonesimulator -mios-simulator-version-min=17.0 "${FILES[3]}"
+
+# Reap every worker before publishing anything or cleaning up the staging directory.
+for ((i=0; i<${#PIDS[@]}; i++)); do
+    wait "${PIDS[i]}" || FAILED=1
+done
+if [[ "$FAILED" -ne 0 ]]; then exit 1; fi
 
 mkdir -p "$BK_DIR/mac" "$BK_DIR/ios"
-SKIPPED=0
+for output in "${OUTPUTS[@]}"; do
+    mv -f "$TMP_DIR/$output" "$BK_DIR/$output"
+    echo "Compiled $BK_DIR/$output ($(wc -c < "$BK_DIR/$output" | tr -d ' ') bytes)"
+done
 
-# 1. macOS (arm64 / macOS 14+)
-xcrun -sdk macosx metal \
-    -std=metal3.1 \
-    -mmacosx-version-min=14.0 \
-    -O2 -ffast-math \
-    -c "$METAL_SRC" \
-    -o "$TMP_DIR/shaders_mac.air"
-xcrun -sdk macosx metallib "$TMP_DIR/shaders_mac.air" -o "$BK_DIR/mac/shaders.metallib"
-echo "Compiled $BK_DIR/mac/shaders.metallib ($(wc -c < "$BK_DIR/mac/shaders.metallib" | tr -d ' ') bytes)"
-
-# 2. iOS Device (arm64 / iOS 17+)
-if xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
-    xcrun -sdk iphoneos metal \
-        -std=metal3.1 \
-        -mios-version-min=17.0 \
-        -O2 -ffast-math \
-        -c "$METAL_SRC" \
-        -o "$TMP_DIR/shaders_ios.air"
-    xcrun -sdk iphoneos metallib "$TMP_DIR/shaders_ios.air" -o "$BK_DIR/ios/shaders_ios.metallib"
-    echo "Compiled $BK_DIR/ios/shaders_ios.metallib ($(wc -c < "$BK_DIR/ios/shaders_ios.metallib" | tr -d ' ') bytes)"
-else
-    echo "Warning: iphoneos SDK not found; skipping shaders_ios.metallib" >&2
-    SKIPPED=1
-fi
-
-# 3. iOS Simulator (arm64 / iOS 17+ Simulator)
-if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
-    xcrun -sdk iphonesimulator metal \
-        -std=metal3.1 \
-        -mios-simulator-version-min=17.0 \
-        -O2 -ffast-math \
-        -c "$METAL_SRC" \
-        -o "$TMP_DIR/shaders_iossim.air"
-    xcrun -sdk iphonesimulator metallib "$TMP_DIR/shaders_iossim.air" -o "$BK_DIR/ios/shaders_iossim.metallib"
-    echo "Compiled $BK_DIR/ios/shaders_iossim.metallib ($(wc -c < "$BK_DIR/ios/shaders_iossim.metallib" | tr -d ' ') bytes)"
-else
-    echo "Warning: iphonesimulator SDK not found; skipping shaders_iossim.metallib" >&2
-    SKIPPED=1
-fi
-
-# Libraries of an older source must not pass for new ones
-if [[ "$SKIPPED" -eq 0 ]]; then
-    hashes > "$RECORD"
+# Libraries of an older source must not pass for new ones.
+if [[ "${#OUTPUTS[@]}" -eq 3 ]]; then
+    hashes > "$TMP_DIR/compiled.sha256"
+    mv -f "$TMP_DIR/compiled.sha256" "$RECORD"
 else
     echo "Warning: $RECORD not updated, because not all libraries were compiled" >&2
 fi
