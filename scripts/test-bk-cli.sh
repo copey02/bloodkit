@@ -601,7 +601,7 @@ break"
 # An app that has neither BloodKit's folder nor its scripts, only a Git dependency.
 test_git_app() {
     local app="$TMP/git/app" sdk="$TMP/git/sdk" kit rev c
-    export GIT_ALLOW_PROTOCOL=file
+    export GIT_ALLOW_PROTOCOL=file BLOOD_CACHE_DIR="$TMP/git/blood-cache"  # its own: the test throws it away
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
     mkdir -p "$sdk"
     "$ROOT/scripts/new-app.sh" "Git App" com.example.git "$app" > /dev/null
