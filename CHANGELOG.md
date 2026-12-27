@@ -46,6 +46,7 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Changed
 
+- 2026-12-27: macOS raw-event listeners now receive `EV_MEMORY_WARNING` under system memory pressure.
 - 2026-12-27: Make the iOS release optimization explicit (`--opt 3 --lto off`), the same as Blood 0.0.24's default.
   Part of #1 (#22)
 - 2026-12-27: Declare all four iPad orientations in the iOS app's `Info.plist` (#14)
@@ -62,6 +63,9 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Performance
 
+- 2026-12-27: Budget resident artwork at 64 MiB per window including mipmaps, with a 320-entry ceiling.
+  Visible artwork stays pinned. BloodKit evicts off-screen artwork in least-recently-used order and trims
+  off-screen artwork under memory pressure on macOS and iOS.
 - 2026-12-27: Cut median CPU time on the 200-row Mac form resize benchmark by about 20% by reusing prepared
   TextKit layouts across width changes (#20).
 
