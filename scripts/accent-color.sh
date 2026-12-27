@@ -14,6 +14,8 @@ if [[ $# -lt 5 || $# -gt 6 || ( ! "$1" =~ ^#?[0-9A-Fa-f]{6}(,#?[0-9A-Fa-f]{6})?$
 fi
 
 HEX="${1//#/}"
+# actool resolves a relative path in the folder of whoever started its server first
+OUT="$(cd "$4" && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 CATALOG="$TMP/Assets.xcassets"
@@ -34,9 +36,9 @@ if [[ -n "$HEX" ]]; then
   echo "{\"colors\":[$COLORS],\"info\":{\"author\":\"xcode\",\"version\":1}}" > "$CATALOG/AccentColor.colorset/Contents.json"
   WHAT+=(--accent-color AccentColor)
 fi
-if [[ "$ICON" == *.icon ]]; then
+if [[ "${ICON%/}" == *.icon ]]; then
   # actool takes it beside the catalogue, and its name is the icon's
-  cp -R "$ICON" "$TMP/AppIcon.icon"
+  cp -RL "${ICON%/}" "$TMP/AppIcon.icon"
   LAYERED=("$TMP/AppIcon.icon")
   WHAT+=(--app-icon AppIcon --target-device iphone --target-device ipad)
 elif [[ -n "$ICON" ]]; then
@@ -47,8 +49,8 @@ elif [[ -n "$ICON" ]]; then
   WHAT+=(--app-icon AppIcon --target-device iphone --target-device ipad)
 fi
 
-xcrun actool "$CATALOG" ${LAYERED[@]+"${LAYERED[@]}"} --compile "$4" --platform "$2" --minimum-deployment-target "$3" \
+xcrun actool "$CATALOG" ${LAYERED[@]+"${LAYERED[@]}"} --compile "$OUT" --platform "$2" --minimum-deployment-target "$3" \
   "${WHAT[@]}" --output-partial-info-plist "$TMP/partial.plist" --errors --warnings \
   --output-format human-readable-text </dev/null >"$TMP/log" 2>&1 || { cat "$TMP/log" >&2; exit 1; }
-[[ -f "$4/Assets.car" ]] || { cat "$TMP/log" >&2; exit 1; }
+[[ -f "$OUT/Assets.car" ]] || { cat "$TMP/log" >&2; exit 1; }
 /usr/libexec/PlistBuddy -c "Merge $TMP/partial.plist" "$5" >/dev/null

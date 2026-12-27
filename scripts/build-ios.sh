@@ -129,13 +129,15 @@ if [[ "${ICON_PATH%/}" == *.icon ]]; then
     LAYERED_ICON=1
     bk_check_layered_icon "$ICON_PATH"
 fi
+# Other tools run in other folders, and take a name that begins with a hyphen for an option
+absolute() { if [[ -z "$1" || "$1" == /* ]]; then printf '%s\n' "$1"; else printf '%s\n' "$PWD/$1"; fi; }
+ICON_PATH="$(absolute "$ICON_PATH")"
+OUT_ROOT="$(absolute "$OUT_ROOT")"
+ENTITLEMENTS="$(absolute "$ENTITLEMENTS")"
 EXTRA_FRAMEWORKS=()
 for f in ${FRAMEWORKS[@]+"${FRAMEWORKS[@]}"}; do
     if [[ ! "$f" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]; then echo "error: '$f' is no framework name. Write it as in MediaPlayer" >&2; exit 2; fi
     EXTRA_FRAMEWORKS+=(-framework "$f")
-done
-for r in ${RESOURCES[@]+"${RESOURCES[@]}"}; do
-    if [[ ! -e "$r" ]]; then echo "error: there is no resource at $r" >&2; exit 2; fi
 done
 DISPLAY_NAME="${DISPLAY_NAME:-$APP_NAME}"
 if [[ "$DISPLAY_NAME" == *[[:cntrl:]]* || ! "$DISPLAY_NAME" =~ [^[:space:]] ]]; then
@@ -189,21 +191,20 @@ case "$(printf '%s' "$APP_NAME" | tr '[:upper:]' '[:lower:]')" in
     info.plist|privacyinfo.xcprivacy|assets.car|appicon*.png|_codesignature|embedded.mobileprovision|pkginfo) EXECUTABLE="$EXECUTABLE.bin" ;;
 esac
 BIN_PATH="$APP_DIR/$EXECUTABLE"
-# A resource must not take the place of what the bundle is made of. iOS looks names up in any case.
-RESOURCE_NAMES=$'\n'
-for r in ${RESOURCES[@]+"${RESOURCES[@]}"}; do
-    name="$(basename "$r")"
-    lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
-    case "$lower" in
-        .|..|/|info.plist|privacyinfo.xcprivacy|assets.car|appicon*.png|_codesignature|embedded.mobileprovision|pkginfo|"$(printf '%s' "$EXECUTABLE" | tr '[:upper:]' '[:lower:]')")
-            echo "error: a resource can't be called '$name': the app's bundle has its own" >&2; exit 2 ;;
-    esac
-    if [[ "$RESOURCE_NAMES" == *$'\n'"$lower"$'\n'* ]]; then echo "error: there are two resources called '$name'" >&2; exit 2; fi
-    RESOURCE_NAMES+="$lower"$'\n'
-done
+# A resource must not take the place of what the bundle is made of
+RESOURCE_FROM=() RESOURCE_NAMES=()
+if [[ "${#RESOURCES[@]}" -gt 0 ]]; then
+    CHECKED="$(mktemp "${TMPDIR:-/tmp}/bk_resources.XXXXXX")"
+    bk_check_resources "$APP_DIR" "$EXECUTABLE" "${RESOURCES[@]}" > "$CHECKED" || { rm -f "$CHECKED"; exit 2; }
+    while IFS= read -r -d '' from && IFS= read -r -d '' name; do
+        RESOURCE_FROM+=("$from")
+        RESOURCE_NAMES+=("$name")
+    done < "$CHECKED"
+    rm -f "$CHECKED"
+fi
 # All that is in the bundle next to the binary. The Info.plist is written further down in this file.
 MADE_WITH="$OUT_DIR/.${APP_NAME}.made-with"
-MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO" "$APP_VERSION" "$BUILD_NUMBER" "$RESOURCE_NAMES")$( (cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" 2>/dev/null; find "$ICON_PATH" -type f -exec cat {} + 2>/dev/null) | cksum || true)"
+MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO" "$APP_VERSION" "$BUILD_NUMBER" ${RESOURCE_NAMES[@]+"${RESOURCE_NAMES[@]}"})$( (cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" 2>/dev/null; find "$ICON_PATH" -type f -exec cat {} + 2>/dev/null) | cksum || true)"
 KEEP_BUNDLE=0
 if [[ -n "$DEV" && -x "$BIN_PATH" && "$(cat "$MADE_WITH" 2>/dev/null)" == "$MADE_NOW" ]]; then
     KEEP_BUNDLE=1
@@ -524,10 +525,16 @@ plutil -lint -s "$APP_DIR/Info.plist"
 if [[ -n "$DEV" ]]; then echo "$MADE_NOW" > "$MADE_WITH"; fi
 fi
 
-for r in ${RESOURCES[@]+"${RESOURCES[@]}"}; do
-    to="$APP_DIR/$(basename "$r")"
-    rm -rf "$to"
-    cp -R "${r%/}" "$to"
+for ((i = 0; i < ${#RESOURCE_NAMES[@]}; i++)); do
+    to="$APP_DIR/${RESOURCE_NAMES[i]}"
+    # Only a bundle that the dev loop kept has it already
+    if [[ "$KEEP_BUNDLE" -eq 1 ]]; then
+        rm -rf "$to"
+    elif [[ -e "$to" || -L "$to" ]]; then
+        echo "error: the build made a '${RESOURCE_NAMES[i]}' of its own. Give the resource another name" >&2; exit 1
+    fi
+    # What links point to, as nothing they point to is on the phone
+    cp -RL "${RESOURCE_FROM[i]}" "$to"
 done
 
 echo "[6/6] Signing $APP_DIR..."
@@ -540,6 +547,11 @@ if [[ -n "$ENTITLEMENTS" ]]; then
     SIGN+=(--entitlements "$OUT_DIR/entitlements.plist")
 fi
 codesign "${SIGN[@]}" "$APP_DIR"
+codesign --verify --strict "$APP_DIR"
+if [[ "$ARCHIVE" -eq 1 && "$(xcrun dwarfdump --uuid "$BIN_PATH" | awk '{ print $2 }')" != "$DSYM_UUID" ]]; then
+    echo "error: the program in the signed app is not the one that was built" >&2
+    exit 1
+fi
 
 echo "Built $MODE bundle: $APP_DIR ($(du -sh "$BIN_PATH" | awk '{print $1}') binary)"
 file "$BIN_PATH"
