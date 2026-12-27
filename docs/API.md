@@ -125,7 +125,7 @@ s.button_row { b =>
 |---|---|
 | `app.sheet(id, title) { sh => ... }` | Hosted `UISheetPresentationController` (iOS) / AppKit sheet on its window, as high as its form (Mac) |
 | `sh.confirm(symbol, enabled, msg)` / `sh.cancel(msg)` | iOS: centered title, 44 pt glass close left, confirm tick right (grey when disabled). Mac: Cancel and confirm in the bottom right corner, Return confirms. Always give `sh.cancel`: without it the Mac shows no Cancel, and the close button on iOS does nothing |
-| `sh.confirm_title(title)` | Words on the Mac's confirm button, and what VoiceOver says for the tick on iOS (`"Done"` unless set) |
+| `sh.confirm_title(title)` | Mac confirm button title and iOS VoiceOver label for the tick (default `"Done"`). On Mac, long titles end in an ellipsis when space runs out. |
 | `sh.dirty(has_changes, .AskDiscard)` | Native `"Discard Changes?"` guard on swipe-down (iOS) or Escape (Mac) (`.AllowDismiss`, `.AskDiscard`, `.PreventDismiss`) |
 | `sh.detent_medium()` / `sh.detent_large()` / `sh.form { f => ... }` | Detent sizing (iOS only) and scrollable form body |
 
