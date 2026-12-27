@@ -31,6 +31,10 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Added
 
+- 2026-12-27: Add optional IPA export and direct App Store Connect upload to the experimental `bk archive ios`
+  command. Archives still work offline by default (#18)
+- 2026-12-27: Let apps declare non-exempt encryption for export compliance and merge their privacy manifest with
+  BloodKit's required API reasons in `bk archive ios` (#18)
 - 2026-12-27: Add `bk archive ios`, which makes an `.xcarchive` offline with your version, build number, 1024x1024 icon,
   optional entitlements, and a dSYM that covers Blood and native code (#14)
 - 2026-12-27: Accept `--version`, `--build`, and `--entitlements` in `bk build ios` and `bk run ios` (#14)

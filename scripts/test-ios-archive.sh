@@ -63,6 +63,64 @@ cat > good.plist <<'EOF'
 EOF
 cd app
 
+# Keep the real version probe for device metadata. No distribution request can reach Apple.
+mkdir "$TMP/tools"
+cat > "$TMP/tools/xcodebuild" <<'PY'
+#!/usr/bin/python3 -I
+import os, pathlib, plistlib, shutil, sys
+
+args = sys.argv[1:]
+if args == ["-version"]:
+    os.execv("/usr/bin/xcodebuild", ["xcodebuild", "-version"])
+tmp = pathlib.Path(os.environ["TMPDIR"])
+with (tmp / "calls").open("a") as calls:
+    calls.write("exportArchive\n")
+assert args[0] == "-exportArchive"
+def option(flag):
+    assert args.count(flag) == 1
+    return args[args.index(flag) + 1]
+
+archive = pathlib.Path(option("-archivePath"))
+assert archive == tmp / "out/Field Notes.xcarchive" and (archive / "Info.plist").is_file()
+out = pathlib.Path(option("-exportPath"))
+assert out.parent.parent == archive.parent and out.parent.name.startswith(".bk-archive.")
+options = pathlib.Path(option("-exportOptionsPlist"))
+shutil.copyfile(options, tmp / "ExportOptions.plist")
+settings = plistlib.loads(options.read_bytes())
+assert settings["method"] == "app-store-connect" and settings["teamID"] == "TEAM123"
+mode = settings["destination"]
+if "-allowProvisioningUpdates" in args:
+    (tmp / "updates").touch()
+if any(a.startswith("-authentication") for a in args):
+    assert option("-authenticationKeyPath") == str(tmp / "secret path.p8")
+    assert option("-authenticationKeyID") == "TESTKEY789"
+    assert option("-authenticationKeyIssuerID") == "11111111-2222-3333-4444-555555555555"
+    (tmp / "auth").touch()
+    # Simulate noisy diagnostics on both streams, including a synthetic key.
+    print(*args)
+    print(*args, "synthetic-private-material", file=sys.stderr)
+out.mkdir(exist_ok=True)
+(out / "DistributionSummary.plist").touch()
+result = os.environ.get("EXPORT_RESULT")
+if mode == "export" and result != "missing":
+    (out / "Xcode Output.ipa").write_text("partial" if result == "fail" else "new IPA")
+if result == "fail":
+    sys.exit(1)
+PY
+chmod +x "$TMP/tools/xcodebuild"
+export PATH="$TMP/tools:$PATH"
+[[ "$(PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH" command -v xcodebuild)" == "$TMP/tools/xcodebuild" ]] \
+    || fail "cannot intercept xcodebuild"
+
+KEY="$TMP/secret path.p8"
+echo "synthetic-private-material" > "$KEY"
+AUTH=(--auth-key-path "$KEY" --auth-key-id TESTKEY789 --auth-issuer-id 11111111-2222-3333-4444-555555555555)
+private() {
+    local rc=0
+    LC_ALL=C grep -aFrq -e "secret path.p8" -e "${AUTH[3]}" -e "${AUTH[5]}" -e "synthetic-private-material" -- "$@" || rc=$?
+    [[ "$rc" -eq 1 ]] || fail "API key detail leaked or could not check output"
+}
+
 # --- Mistakes, with a compiler that tells when it was called ---
 
 printf '#!/bin/bash\ntouch "%s"\nexit 1\n' "$TMP/compiled" > "$TMP/no-blood"
@@ -72,6 +130,7 @@ refuse() {  # refuse <name> <text in the output> <arguments...>
     local name="$1" text="$2" rc=0
     shift 2
     BLOOD="$TMP/no-blood" ./bin/bk archive ios "$@" > "$TMP/refuse.log" 2>&1 || rc=$?
+    if [[ "$*" == *--auth-* ]]; then private "$TMP/refuse.log"; fi
     if [[ "$rc" -eq 0 || "$(cat "$TMP/refuse.log")" != *"$text"* ]]; then
         cat "$TMP/refuse.log"
         fail "$name: exit code $rc, expected an error with '$text'"
@@ -108,6 +167,25 @@ done
 refuse "simulator" "without --sim" "${V[@]}" "${B[@]}" "${I[@]}" --sim
 refuse "run" "without --run" "${V[@]}" "${B[@]}" "${I[@]}" --run
 
+VALID=("${V[@]}" "${B[@]}" "${I[@]}")
+refuse "export without team" "--export needs --team" "${VALID[@]}" --export
+refuse "upload without team" "--upload needs --team" "${VALID[@]}" --upload
+refuse "both destinations" "either --export or --upload" "${VALID[@]}" --export --upload --team TEAM123
+refuse "no implicit export" "require --export or --upload" "${VALID[@]}" --team TEAM123
+refuse "no implicit provisioning" "require --export or --upload" "${VALID[@]}" --allow-provisioning-updates
+for skip in 0 2 4; do
+    partial=("${AUTH[@]}")
+    unset 'partial[skip]' 'partial[skip+1]'
+    refuse "missing ${AUTH[skip]}" "together" "${VALID[@]}" --export --team TEAM123 "${partial[@]}"
+done
+refuse "key ID cannot inject an Xcode flag" "requires a value" "${VALID[@]}" --export --team TEAM123 \
+    "${AUTH[@]}" --auth-key-id -allowProvisioningUpdates
+refuse "missing key" "readable key file" "${VALID[@]}" --upload --team TEAM123 --auth-key-path "$TMP/missing secret path.p8" "${AUTH[@]:2}"
+echo '<plist version="1.0"><dict><key>NSPrivacyAccessedAPITypes</key><string>bad</string></dict></plist>' > "$TMP/types.plist"
+for bad in missing broken array types; do
+    refuse "privacy manifest: $bad" "error: --privacy-manifest" "${VALID[@]}" --privacy-manifest "$TMP/$bad.plist"
+done
+
 # --- A whole archive ---
 
 if ! ./bin/bk archive ios "${V[@]}" "${B[@]}" --icon ../icon.png --entitlements ../good.plist --accent 8B3DFF \
@@ -127,6 +205,9 @@ same "only the archive in the output folder" "$(ls "$TMP/out")" "Field Notes.xca
 same "archive layout" "$(ls "$ARCHIVE" | LC_ALL=C sort | tr '\n' ' ')" "Info.plist Products dSYMs "
 plutil -lint -s "$ARCHIVE/Info.plist" "$BUNDLE/Info.plist"
 
+[[ ! -e "$TMP/calls" ]] || fail "archive-only or invalid input invoked distribution"
+ok "archive-only and invalid input never distribute"
+same "no non-exempt encryption by default" "$(get "$BUNDLE" ITSAppUsesNonExemptEncryption)" false
 same "ArchiveVersion" "$(get "$ARCHIVE" ArchiveVersion)" 2
 same "CreationDate is a date" "$(plutil -type CreationDate "$ARCHIVE/Info.plist")" date
 same "Name" "$(get "$ARCHIVE" Name)" "Field Notes"
@@ -270,6 +351,97 @@ rm -rf "$TMP/out/.Dotted.xcarchive"
 same "nothing left beside the archive" "$(ls -A "$TMP/out")" "Field Notes.xcarchive"
 same "nothing left in the temporary folder" "$(ls -d "$TMP"/bk_archive.* 2>/dev/null || true)" ""
 same "no build folder in the app" "$(ls -d build 2>/dev/null || true)" ""
+
+# --- Reuse the first binary and dSYM. Run the real metadata, asset and signing steps again. ---
+
+/usr/bin/python3 -I - "$TMP/app privacy.plist" <<'PY'
+import plistlib, sys
+def api(name, *reasons):
+    return {"NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategory" + name,
+            "NSPrivacyAccessedAPITypeReasons": list(reasons)}
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump({
+        "NSPrivacyTracking": False,
+        "NSPrivacyCollectedDataTypes": [{"NSPrivacyCollectedDataType": "NSPrivacyCollectedDataTypeName",
+            "NSPrivacyCollectedDataTypeLinked": True, "NSPrivacyCollectedDataTypeTracking": False,
+            "NSPrivacyCollectedDataTypePurposes": ["NSPrivacyCollectedDataTypePurposeAppFunctionality"]}],
+        "NSPrivacyAccessedAPITypes": [api("UserDefaults", "CA92.1"), api("UserDefaults", "1C8F.1", "1C8F.1"),
+                                      api("SystemBootTime", "35F9.1")],
+    }, f, fmt=plistlib.FMT_BINARY)
+PY
+mv scripts/build-ios.sh "$TMP/real-build"
+sed '/^echo "\[1\/6\]/,/^if \[\[ "\$KEEP_BUNDLE" -eq 0 \]\]; then/c\
+cp "$FROM/app/Field Notes" "$BIN_PATH"\
+cp -R "$FROM/dsym" "$OUT_DIR/$EXECUTABLE.dSYM"\
+if [[ "$KEEP_BUNDLE" -eq 0 ]]; then
+' "$TMP/real-build" > scripts/build-ios.sh
+chmod +x scripts/build-ios.sh
+FROM="$STUB" BLOOD="$TMP/no-blood" ./bin/bk archive ios "${VALID[@]}" --out-dir ../out \
+    --uses-non-exempt-encryption --privacy-manifest "$TMP/app privacy.plist" > "$TMP/metadata.log" 2>&1 \
+    || { cat "$TMP/metadata.log"; fail "app privacy and encryption"; }
+same "non-exempt encryption declared" "$(get "$BUNDLE" ITSAppUsesNonExemptEncryption)" true
+codesign --verify --strict "$BUNDLE" || fail "signature after privacy merge"
+ok "merged manifest covered by the signature"
+plutil -lint -s "$BUNDLE/PrivacyInfo.xcprivacy"
+/usr/bin/python3 -I - "$TMP/app privacy.plist" "$BUNDLE/PrivacyInfo.xcprivacy" <<'PY' || fail "merged privacy plist"
+import pathlib, plistlib, sys
+original, merged = [pathlib.Path(p).read_bytes() for p in sys.argv[1:]]
+assert merged.startswith(b"<?xml")
+app, result = map(plistlib.loads, (original, merged))
+types = "NSPrivacyAccessedAPITypes"
+del app[types]
+entries = result.pop(types)
+assert result == app
+assert len(entries) == 3
+assert {entry["NSPrivacyAccessedAPIType"][28:]: sorted(entry["NSPrivacyAccessedAPITypeReasons"])
+        for entry in entries} == {"UserDefaults": ["1C8F.1", "CA92.1"], "FileTimestamp": ["3B52.1", "C617.1"],
+                                  "SystemBootTime": ["35F9.1"]}
+PY
+ok "app data declarations and deduplicated app and host API reasons in XML"
+
+# --- Distribution with a copy of the signed app. Check every invocation and both output streams. ---
+
+cp "$STUB/scripts/build-ios.sh" scripts/build-ios.sh
+IPA="$TMP/out/Field Notes.ipa"
+echo "old IPA" > "$IPA"
+distribute() {  # distribute <destination> <result> [flags...]
+    local mode="$1" result="$2" rc=0
+    shift 2
+    rm -f "$TMP"/{calls,updates,auth,ExportOptions.plist}
+    FROM="$STUB" AS="Field Notes" EXPORT_RESULT="$result" ./bin/bk archive ios "${VALID[@]}" --out-dir ../out \
+        "--$mode" --team TEAM123 "$@" > "$TMP/stdout" 2> "$TMP/stderr" || rc=$?
+    private "$TMP/stdout" "$TMP/stderr" "$TMP/ExportOptions.plist" "$ARCHIVE"
+    same "$mode ($result): one xcodebuild call" "$(cat "$TMP/calls")" exportArchive
+    if [[ "$result" == ok ]]; then
+        [[ "$rc" -eq 0 ]] || { cat "$TMP/stdout" "$TMP/stderr"; fail "$mode"; }
+    else
+        [[ "$rc" -ne 0 ]] || fail "$mode accepted $result"
+    fi
+    same "$mode ($result): destination" "$(plutil -extract destination raw "$TMP/ExportOptions.plist")" "$mode"
+    same "$mode ($result): no staging files" "$(ls -A "$TMP/out" | LC_ALL=C sort)" $'Field Notes.ipa\nField Notes.xcarchive'
+}
+
+distribute export ok
+same "export method" "$(plutil -extract method raw "$TMP/ExportOptions.plist")" app-store-connect
+same "export team" "$(plutil -extract teamID raw "$TMP/ExportOptions.plist")" TEAM123
+same "preserve build number" "$(plutil -extract manageAppVersionAndBuildNumber raw "$TMP/ExportOptions.plist")" false
+same "published IPA" "$(cat "$IPA")" "new IPA"
+[[ ! -e "$TMP/updates" && ! -e "$TMP/auth" ]] || fail "export opted into provisioning or authentication"
+ok "no implicit provisioning or API key on export"
+echo "old IPA" > "$IPA"
+distribute upload ok
+same "upload leaves IPA alone" "$(cat "$IPA")" "old IPA"
+[[ ! -e "$TMP/updates" && ! -e "$TMP/auth" ]] || fail "upload opted into provisioning or authentication"
+ok "no implicit provisioning or API key on upload"
+distribute upload ok --allow-provisioning-updates "${AUTH[@]}"
+[[ -e "$TMP/updates" && -e "$TMP/auth" ]] || fail "missing provisioning or authentication arguments"
+ok "explicit provisioning and all three API key arguments passed privately"
+distribute export fail "${AUTH[@]}"
+[[ -e "$TMP/auth" && ! -e "$TMP/updates" ]] || fail "API key implied provisioning or was ignored"
+same "failed export hides key details and preserves IPA" "$(cat "$IPA")" "old IPA"
+distribute export missing
+same "missing export preserves IPA" "$(cat "$IPA")" "old IPA"
+mv "$TMP/real-build" scripts/build-ios.sh
 
 if [[ "$QUICK" -eq 1 ]]; then echo "BK_IOS_ARCHIVE_PASS (quick, $PASSED checks)"; exit 0; fi
 

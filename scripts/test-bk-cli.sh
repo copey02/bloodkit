@@ -57,6 +57,10 @@ test_usage() {
     expect "archive without a platform" 2 "only makes archives for ios" bk archive
     expect "archive for a wrong platform" 2 "only makes archives for ios" bk archive mac
     expect "archive help" 0 "--version X.Y" bk archive ios --help
+    expect "archive is experimental" 0 "experimental" bk archive --help
+    expect "archive contact warning" 0 "contact Apple" bk archive --help
+    expect "archive provisioning warning" 0 "create or update certificates and profiles" bk archive --help
+    expect "archive compliance default" 0 "defaults to false" bk archive --help
     expect "archive-ios.sh help" 0 "--icon FILE" "$ROOT/scripts/archive-ios.sh" --help
     expect "check with a wrong option" 2 "doesn't know '--nope'" bk check --nope
     expect "doctor with an argument" 2 "takes no arguments" bk doctor nope

@@ -1,33 +1,66 @@
 #!/bin/bash
 # Make an .xcarchive of a BloodKit app, as Xcode's Product > Archive does: a release build for devices with its dSYM.
-# It works offline and needs no Apple account.
+# It works offline and needs no Apple account unless you request --export or --upload.
 #
 # Usage:
 #   ./scripts/archive-ios.sh --app field_notes --name "Field Notes" --bundle-id com.example.fieldnotes \
 #       --version 1.2 --build 7 --icon AppIcon.png [--entitlements FILE] [--out-dir DIR]
 # The result is <out-dir>/<name>.xcarchive. The other options are those of build-ios.sh.
 # CODESIGN_IDENTITY names the identity to sign with. Without it the app is signed ad hoc.
+set +x  # The arguments can contain App Store Connect key details.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$ROOT/build"
 BUILD_ARGS=()
+DESTINATION="" TEAM="" ALLOW_UPDATES=0
+# Keep key arguments out of the build environment even if these names were exported.
+unset KEY_PATH KEY_ID ISSUER_ID
+KEY_PATH="" KEY_ID="" ISSUER_ID=""
+usage_error() { echo "error: $1" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --out-dir|--version|--build|--icon|--entitlements)
-            if [[ -z "${2:-}" || "$2" == --* ]]; then echo "error: $1 requires a value" >&2; exit 2; fi
-            if [[ "$1" == --out-dir ]]; then OUT_DIR="$2"; else BUILD_ARGS+=("$1" "$2"); fi
+        --export|--upload)
+            if [[ -n "$DESTINATION" && "$DESTINATION" != "${1#--}" ]]; then
+                usage_error "choose either --export or --upload"
+            fi
+            DESTINATION="${1#--}"; shift ;;
+        --allow-provisioning-updates) ALLOW_UPDATES=1; shift ;;
+        --out-dir|--version|--build|--icon|--entitlements|--privacy-manifest|--team|--auth-key-path|--auth-key-id|--auth-issuer-id)
+            if [[ -z "${2:-}" || "$2" == --* || ( "$1" == --auth-* && "$2" == -* ) ]]; then
+                usage_error "$1 requires a value"
+            fi
+            case "$1" in
+                --out-dir) OUT_DIR="$2" ;;
+                --team) TEAM="$2" ;;
+                --auth-key-path) KEY_PATH="$2" ;;
+                --auth-key-id) KEY_ID="$2" ;;
+                --auth-issuer-id) ISSUER_ID="$2" ;;
+                *) BUILD_ARGS+=("$1" "$2") ;;
+            esac
             shift 2 ;;
         --sim|--run|--udid|--dev|--dev-release) echo "error: an archive is a release build for devices, without $1" >&2; exit 2 ;;
         -h|--help)
-            echo "Usage: $0 --version X.Y --build N --icon FILE [--entitlements FILE] [--out-dir DIR] [options of build-ios.sh]"
-            exit 0 ;;
-        --device|--background-audio) BUILD_ARGS+=("$1"); shift ;;
+            exec "$ROOT/bin/bk" archive --help ;;
+        --device|--background-audio|--uses-non-exempt-encryption) BUILD_ARGS+=("$1"); shift ;;
         # The others have a value, which may look like an option. build-ios.sh checks them.
-        --*) BUILD_ARGS+=("$1"); shift; if [[ $# -gt 0 ]]; then BUILD_ARGS+=("$1"); shift; fi ;;
-        *) echo "Unknown arg: $1" >&2; exit 1 ;;
+        --app|--entry|--name|--display-name|--bundle-id|--accent|--bloodkit-dir)
+            [[ $# -gt 1 ]] || usage_error "$1 requires a value"
+            BUILD_ARGS+=("$1" "$2"); shift 2 ;;
+        *) usage_error "unknown archive argument. See 'bk archive --help'." ;;
     esac
 done
+
+if [[ -n "$DESTINATION" && -z "$TEAM" ]]; then usage_error "--$DESTINATION needs --team"; fi
+if [[ -n "$KEY_PATH$KEY_ID$ISSUER_ID" ]]; then
+    if [[ -z "$KEY_PATH" || -z "$KEY_ID" || -z "$ISSUER_ID" ]]; then
+        usage_error "give --auth-key-path, --auth-key-id and --auth-issuer-id together"
+    fi
+    [[ -f "$KEY_PATH" && -r "$KEY_PATH" ]] || usage_error "--auth-key-path needs a readable key file"
+fi
+if [[ -z "$DESTINATION" && ( -n "$TEAM$KEY_PATH" || "$ALLOW_UPDATES" -eq 1 ) ]]; then
+    usage_error "team, authentication and provisioning options require --export or --upload"
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bk_archive.XXXXXX")"
 STAGE="" DEST="" BACKUP="" PUBLISHED=0
@@ -111,3 +144,47 @@ if there "$DEST"; then mv "$DEST" "$BACKUP"; fi
 mv "$NEW" "$DEST"
 PUBLISHED=1
 echo "Archived: $DEST"
+
+[[ -n "$DESTINATION" ]] || exit 0
+
+# Keep the requested build number, even on upload. Only the IPA leaves the staging directory.
+OPTIONS="$STAGE/ExportOptions.plist"
+plutil -create xml1 "$OPTIONS"
+plutil -insert method -string app-store-connect "$OPTIONS"
+plutil -insert destination -string "$DESTINATION" "$OPTIONS"
+plutil -insert teamID -string "$TEAM" "$OPTIONS"
+plutil -insert manageAppVersionAndBuildNumber -bool NO "$OPTIONS"
+EXPORT_DIR="$STAGE/export"
+ARGS=(-exportArchive -archivePath "$DEST" -exportOptionsPlist "$OPTIONS" -exportPath "$EXPORT_DIR")
+if [[ "$ALLOW_UPDATES" -eq 1 ]]; then ARGS+=(-allowProvisioningUpdates); fi
+
+echo "Running xcodebuild for App Store Connect ($DESTINATION)..."
+if [[ -n "$KEY_PATH" ]]; then
+    # Xcode can echo its entire invocation, even on success. Never relay or log it.
+    if ! xcodebuild "${ARGS[@]}" -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$KEY_ID" \
+        -authenticationKeyIssuerID "$ISSUER_ID" >/dev/null 2>&1; then
+        echo "error: xcodebuild $DESTINATION failed. Output hidden to protect API key details." >&2
+        exit 1
+    fi
+else
+    xcodebuild "${ARGS[@]}"
+fi
+
+if [[ "$DESTINATION" == upload ]]; then
+    echo "Uploaded: $NAME"
+    exit 0
+fi
+
+# Xcode chooses the filename. Publish by a single rename on the destination volume.
+/usr/bin/python3 -I - "$EXPORT_DIR" "$OUT_DIR/$NAME.ipa" <<'PY'
+import os, pathlib, sys
+
+ipas = list(pathlib.Path(sys.argv[1]).glob("*.ipa"))
+if len(ipas) != 1 or ipas[0].is_symlink() or not ipas[0].is_file() or not ipas[0].stat().st_size:
+    sys.exit("error: expected one nonempty .ipa from xcodebuild")
+try:
+    os.replace(ipas[0], sys.argv[2])
+except OSError as error:
+    sys.exit("error: could not publish the .ipa: %s" % error)
+PY
+echo "Exported: $OUT_DIR/$NAME.ipa"

@@ -128,6 +128,15 @@ cd ../my-app
 ./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # Make build/MyApp.xcarchive with your 1024x1024 icon
 ```
 
+**`bk archive ios` is experimental** until end-to-end App Store Connect processing is verified.
+The command above works offline. Add `--export --team TEAM_ID` to produce `build/MyApp.ipa` or
+`--upload --team TEAM_ID` to upload directly. Both contact Apple through Xcode. Only
+`--allow-provisioning-updates` permits Xcode to create or update certificates and profiles.
+
+Check the default `ITSAppUsesNonExemptEncryption=false` for your app. Pass `--uses-non-exempt-encryption`
+to set it to true. Use `--privacy-manifest PrivacyInfo.xcprivacy` to combine your app's declarations
+with BloodKit's required API reasons. See `./bin/bk archive --help` for signing and API key options.
+
 ### Work on BloodKit itself
 
 From the repository root:
