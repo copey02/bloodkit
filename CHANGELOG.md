@@ -69,6 +69,7 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Removed
 
+- 2026-12-27: **Breaking:** Make 48 undocumented layout and scrolling helpers in `ui_plan.blood` and `rows.blood` private. Part of #9.
 - 2026-12-27: **Breaking:** Remove the unreferenced liquid field demo helpers: `liquid_sim_spawn_ripple`,
   `liquid_sim_step`, `liquid_sim_pack`, `LiquidFieldSim`, `LiquidOrb`, `LiquidRipple`, `ctx_add_liquid_field`,
   `ctx_add_metaball_glass`, `ctx_add_crystal_sphere`, and `RenderContext.liquid_field`. `LiquidFieldUniforms` is now
