@@ -2430,6 +2430,18 @@ pub fn Page.collection<Msg>(
     ui_page_end_collection(mut p, move c)
 }
 
+pub fn ui_virtual_list_section(count: u64, range: (u64, u64)) -> UiSectionListPlan {
+    UiSectionListPlan {
+        id: "",
+        header: "",
+        footer: "",
+        total_count: count,
+        first_visible: range.0,
+        rows_h: 0.0,
+        rows: Vec.with_capacity(range.1 - range.0),
+    }
+}
+
 @inline
 pub fn Page.virtual_list<Msg>(
     mut p: Page<Msg>,
@@ -2439,15 +2451,46 @@ pub fn Page.virtual_list<Msg>(
 ) {
     let c = ui_page_begin_collection(p, id, count)
     let range = ui_collection_visible_rows(c, "", count)
-    let sec = UiSectionListPlan {
-        id: "",
-        header: "",
-        footer: "",
-        total_count: count,
-        first_visible: range.0,
-        rows_h: 0.0,
-        rows: Vec.with_capacity(range.1 - range.0),
+    let sec = ui_virtual_list_section(count, range)
+    let i = ui_collection_first_row(mut c, sec, range.1)
+    while i >= 0i64 {
+        let r = ui_collection_open_row(c, sec, range.1, i)
+        row_body(mut r)
+        i = ui_collection_next_row(mut c, mut sec, range.1, i, move r)
     }
+    ui_collection_end_section(mut c, move sec)
+    ui_page_end_collection(mut p, move c)
+}
+
+/// A virtual list whose `scroll_to_id` can ask for the zero-based index of a row. `.None` means the row is absent.
+/// A stale index (out of range or a different row id) falls back to searching every row.
+pub fn Page.virtual_list_with_lookup<Msg>(
+    mut p: Page<Msg>,
+    id: str,
+    count: u64,
+    lookup: (str) -> Option<u64> from { lookup },
+    row_body: (mut Row<Msg>) -> () from { row_body }
+) {
+    let c = ui_page_begin_collection(p, id, count)
+    if ui_collection_seeks_row(c) {
+        // Clear only this collection's copy of the request. A stale answer leaves it for the usual scan.
+        match lookup(c.inputs.goal_id) {
+            .None => c.inputs.goal_id = "",
+            .Some(index) => {
+                if index < count {
+                    // The probe contributes only its id, never a click or a row to the visible section.
+                    let probe = ui_collection_begin_row(c, "", index)
+                    row_body(mut probe)
+                    if probe.plan.id == c.inputs.goal_id {
+                        c.plan.goal_row = index.to_i64()
+                        c.inputs.goal_id = ""
+                    }
+                }
+            },
+        }
+    }
+    let range = ui_collection_visible_rows(c, "", count)
+    let sec = ui_virtual_list_section(count, range)
     let i = ui_collection_first_row(mut c, sec, range.1)
     while i >= 0i64 {
         let r = ui_collection_open_row(c, sec, range.1, i)
@@ -2654,15 +2697,7 @@ pub fn Destination.virtual_list<Msg>(
 ) {
     let c = ui_page_begin_collection(d.root, id, count)
     let range = ui_collection_visible_rows(c, "", count)
-    let sec = UiSectionListPlan {
-        id: "",
-        header: "",
-        footer: "",
-        total_count: count,
-        first_visible: range.0,
-        rows_h: 0.0,
-        rows: Vec.with_capacity(range.1 - range.0),
-    }
+    let sec = ui_virtual_list_section(count, range)
     let i = ui_collection_first_row(mut c, sec, range.1)
     while i >= 0i64 {
         let r = ui_collection_open_row(c, sec, range.1, i)
@@ -2671,6 +2706,17 @@ pub fn Destination.virtual_list<Msg>(
     }
     ui_collection_end_section(mut c, move sec)
     ui_page_end_collection(mut d.root, move c)
+}
+
+/// See `Page.virtual_list_with_lookup`.
+pub fn Destination.virtual_list_with_lookup<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    count: u64,
+    lookup: (str) -> Option<u64> from { lookup },
+    row_body: (mut Row<Msg>) -> () from { row_body }
+) {
+    d.root.virtual_list_with_lookup(id, count, lookup, row_body)
 }
 
 @inline

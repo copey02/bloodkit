@@ -201,6 +201,89 @@ test "the line at the top stays there when the window gets narrower, and when li
     }
 }
 
+test "scroll_to_id probes one row for a virtual list hit and none for an authoritative miss" {
+    for target in ["row_100000", "missing", ""] {
+        let inp = UiFrameInputs.empty()
+        inp.goal_list = "rows"
+        inp.goal_id = target.clone()
+        let app = App.new<TestDeclMsg>(move inp)
+        let lookups = 0u64
+        let built = 0u64
+        app.page("p", "Rows") { p =>
+            // Put the list below the viewport to count only work done for the jump.
+            p.virtual_list_with_lookup("other", 100u64, { id => lookups = lookups + 1u64; .None }) { r => r.title("Other") }
+            p.virtual_list_with_lookup("rows", 100000u64, { id =>
+                lookups = lookups + 1u64
+                assert(id == target)
+                if id == "row_100000" { .Some(99999u64) } else { .None }
+            }) { r =>
+                built = built + 1u64
+                r.id("row_${r.index + 1u64}")
+            }
+        }
+        let col = app.plan.destinations[0].root_page.collections[1]
+        assert(lookups == (if target == "" { 0u64 } else { 1u64 }))
+        assert(built == (if target == "row_100000" { 1u64 } else { 0u64 }))
+        assert(col.goal_row == (if target == "row_100000" { 99999i64 } else { -1i64 }))
+        assert(col.sections[0].rows.len() == 0u64)
+    }
+}
+
+test "scroll_to_id verifies a visible row without duplicating its tap or its place in the list" {
+    let inp = UiFrameInputs.empty()
+    inp.goal_list = "rows"
+    inp.goal_id = "row_0"
+    inp.clicked_id = "rows::row_0"
+    let app = App.new<TestDeclMsg>(move inp)
+    app.destination("p", "Rows", "list.bullet") { d =>
+        d.virtual_list_with_lookup("rows", 100000u64, { id => .Some(0u64) }) { r =>
+            r.id("row_${r.index}")
+            r.on_tap(.Picked("tap"))
+        }
+    }
+    let col = app.plan.destinations[0].root_page.collections[0]
+    assert(col.goal_row == 0i64 && col.sections[0].rows.len() < 100u64)
+    assert(col.sections[0].rows[1].id == "row_1")
+    assert(app.emitted.len() == 1u64)
+}
+
+test "scroll_to_id checks stale virtual list indices against the current order and count" {
+    for target in ["moved", "filtered", "deleted"] {
+        let inp = UiFrameInputs.empty()
+        inp.goal_list = "rows"
+        inp.goal_id = target.clone()
+        let app = App.new<TestDeclMsg>(move inp)
+        app.destination("p", "Rows", "list.bullet") { d =>
+            d.virtual_list_with_lookup("rows", 50u64, { id =>
+                if id == "filtered" { .Some(50u64) } else { .Some(2u64) }
+            }) { r =>
+                assert(r.index < 50u64)
+                r.id(if r.index == 47u64 { "moved" } else if r.index == 48u64 { "filtered" } else { "row_${r.index}" })
+            }
+        }
+        let col = app.plan.destinations[0].root_page.collections[0]
+        assert(col.goal_row == (if target == "moved" { 47i64 } else if target == "filtered" { 48i64 } else { -1i64 }))
+    }
+}
+
+test "scroll_to_id still searches every virtual list row without a lookup" {
+    for target in ["row_49", "missing"] {
+        let inp = UiFrameInputs.empty()
+        inp.goal_list = "rows"
+        inp.goal_id = target.clone()
+        let app = App.new<TestDeclMsg>(move inp)
+        let built = 0u64
+        app.page("p", "Rows") { p =>
+            p.virtual_list("rows", 50u64) { r =>
+                built = built + 1u64
+                r.id("row_${r.index}")
+            }
+        }
+        assert(built == 50u64)
+        assert(app.plan.destinations[0].root_page.collections[0].goal_row == (if target == "missing" { -1i64 } else { 49i64 }))
+    }
+}
+
 test "scroll_to_row and scroll_to_id put a row where they are told, measured before or not" {
     provide { BkHost } {
         for wraps in [true, false] {
