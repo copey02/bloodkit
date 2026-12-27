@@ -143,7 +143,7 @@ APP_DIR="$OUT_DIR/${APP_NAME}.app"
 # iOS puts the executable and all resources in the same directory.
 EXECUTABLE="$(bk_executable_name "$APP_NAME")"
 case "$(printf '%s' "$APP_NAME" | tr '[:upper:]' '[:lower:]')" in
-    info.plist|assets.car|appicon*.png|_codesignature|embedded.mobileprovision|pkginfo) EXECUTABLE="$EXECUTABLE.bin" ;;
+    info.plist|privacyinfo.xcprivacy|assets.car|appicon*.png|_codesignature|embedded.mobileprovision|pkginfo) EXECUTABLE="$EXECUTABLE.bin" ;;
 esac
 BIN_PATH="$APP_DIR/$EXECUTABLE"
 # All that is in the bundle next to the binary. The Info.plist is written further down in this file.
