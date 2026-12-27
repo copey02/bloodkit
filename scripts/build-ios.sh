@@ -5,6 +5,8 @@
 # Usage:
 #   ./scripts/build-ios.sh --app examples/rows100k --name Rows100k --display-name "100k Rows" \
 #       --bundle-id dev.bloodkit.rows100k [--sim|--device] [--background-audio] [--icon assets/icon.svg] [--accent 8B3DFF[,DARK]] [--run [--udid UDID]]
+#   --version X.Y and --build N set the versions in Info.plist (1.0 and 1 without them). --entitlements FILE signs with them.
+#   --archive is for archive-ios.sh: a device build with the icon in Assets.car, and its dSYM beside the .app.
 #   With --entry PKG.main in place of --app, it builds an entry point you wrote yourself.
 set -euo pipefail
 
@@ -25,6 +27,10 @@ BUNDLE_ID="dev.bloodkit.app"
 MODE="sim"
 BACKGROUND_AUDIO=0
 ICON_PATH="$ROOT/assets/icon.svg"
+APP_VERSION=""
+BUILD_NUMBER=""
+ENTITLEMENTS=""
+ARCHIVE=0
 ACCENT=""
 OUT_ROOT="$ROOT/build"
 DO_RUN=0
@@ -44,6 +50,18 @@ while [[ $# -gt 0 ]]; do
         --accent) ACCENT="$2"; shift 2 ;;
         --icon) ICON_PATH="$2"; shift 2 ;;
         --out-dir) OUT_ROOT="$2"; shift 2 ;;
+        --version|--build|--entitlements)
+            if [[ -z "${2:-}" || "$2" == --* ]]; then
+                echo "error: $1 requires a value" >&2
+                exit 2
+            fi
+            case "$1" in
+                --version) APP_VERSION="$2" ;;
+                --build) BUILD_NUMBER="$2" ;;
+                --entitlements) ENTITLEMENTS="$2" ;;
+            esac
+            shift 2 ;;
+        --archive) ARCHIVE=1; MODE="device"; shift ;;
         --bloodkit-dir) BLOODKIT_DIR="$2"; shift 2 ;;
         --run) DO_RUN=1; shift ;;
         --udid)
@@ -55,7 +73,7 @@ while [[ $# -gt 0 ]]; do
         # For dev.sh, in its own copy of the code: keeps the bundle and the compiled host files that are still good.
         --dev|--dev-release) DEV="$1"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--display-name Label] [--bundle-id id] [--sim|--device] [--background-audio] [--icon path] [--accent RRGGBB[,DARK_RRGGBB]] [--out-dir dir] [--run [--udid UDID]]"
+            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--display-name Label] [--bundle-id id] [--sim|--device] [--background-audio] [--icon path] [--accent RRGGBB[,DARK_RRGGBB]] [--version X.Y] [--build N] [--entitlements file] [--out-dir dir] [--run [--udid UDID]]"
             echo "  --background-audio  Declare the audio background mode in Info.plist."
             exit 0
             ;;
@@ -70,6 +88,12 @@ fi
 
 source "$ROOT/scripts/app-metadata.sh"
 bk_check_app_identity "$APP_NAME" "$BUNDLE_ID"
+if [[ "$ARCHIVE" -eq 1 ]]; then bk_check_archive_input "$APP_VERSION" "$BUILD_NUMBER" "$ICON_PATH"; fi
+APP_VERSION="${APP_VERSION:-1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-1}"
+bk_check_version --version "$APP_VERSION"
+bk_check_version --build "$BUILD_NUMBER"
+if [[ -n "$ENTITLEMENTS" ]]; then bk_check_entitlements "$ENTITLEMENTS"; fi
 DISPLAY_NAME="${DISPLAY_NAME:-$APP_NAME}"
 if [[ "$DISPLAY_NAME" == *[[:cntrl:]]* || ! "$DISPLAY_NAME" =~ [^[:space:]] ]]; then
     echo "error: use a nonempty display name without control characters" >&2
@@ -119,12 +143,12 @@ APP_DIR="$OUT_DIR/${APP_NAME}.app"
 # iOS puts the executable and all resources in the same directory.
 EXECUTABLE="$(bk_executable_name "$APP_NAME")"
 case "$(printf '%s' "$APP_NAME" | tr '[:upper:]' '[:lower:]')" in
-    info.plist|assets.car|appicon*.png|_codesignature|embedded.mobileprovision|pkginfo) EXECUTABLE="$EXECUTABLE.bin" ;;
+    info.plist|privacyinfo.xcprivacy|assets.car|appicon*.png|_codesignature|embedded.mobileprovision|pkginfo) EXECUTABLE="$EXECUTABLE.bin" ;;
 esac
 BIN_PATH="$APP_DIR/$EXECUTABLE"
 # All that is in the bundle next to the binary. The Info.plist is written further down in this file.
 MADE_WITH="$OUT_DIR/.${APP_NAME}.made-with"
-MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO")$(cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" "$ICON_PATH" 2>/dev/null | cksum || true)"
+MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO" "$APP_VERSION" "$BUILD_NUMBER")$(cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" "$ICON_PATH" 2>/dev/null | cksum || true)"
 KEEP_BUNDLE=0
 if [[ -n "$DEV" && -x "$BIN_PATH" && "$(cat "$MADE_WITH" 2>/dev/null)" == "$MADE_NOW" ]]; then
     KEEP_BUNDLE=1
@@ -141,6 +165,9 @@ fi
 echo "[2/6] Cross-compiling Blood entry '$ENTRY' -> staticlib ($TARGET)..."
 OPT=()
 if [[ "$DEV" == "--dev" ]]; then OPT=(--opt 0); fi
+# Debug info for the dSYM. It is stripped from the app itself.
+DEBUG_INFO=()
+if [[ "$ARCHIVE" -eq 1 ]]; then OPT+=(--symbols); DEBUG_INFO=(-g); fi
 "$BLOOD" build "$ENTRY" --release ${OPT[@]+"${OPT[@]}"} --target "$TARGET" --emit staticlib -o "$OUT_DIR/libapp.a"
 
 echo "[3/6] Compiling BloodKit Metal 3.1 + UIKit native host (0 warnings)..."
@@ -182,7 +209,7 @@ for f in "${HOST_FILES[@]}"; do
     rm -f "$obj"
     xcrun -sdk "$SDK" clang \
         -arch arm64 -target "$TARGET" \
-        -std=c23 -fobjc-arc -O2 -Wall -Wextra -Werror \
+        -std=c23 -fobjc-arc -O2 ${DEBUG_INFO[@]+"${DEBUG_INFO[@]}"} -Wall -Wextra -Werror \
         -I"$BLOODKIT_DIR/mac" \
         -MMD -MF "$obj.d" \
         -c "$BLOODKIT_DIR/$f" \
@@ -218,10 +245,26 @@ if [[ -z "$DEV" ]] && LC_ALL=C grep -aq "__bk_dev_build__" "$BIN_PATH"; then
     exit 1
 fi
 
+if [[ "$ARCHIVE" -eq 1 ]]; then
+    # While the object files are still there: the binary only points at their debug info.
+    DSYM="$OUT_DIR/$EXECUTABLE.dSYM"
+    rm -rf "$DSYM"
+    xcrun dsymutil "$BIN_PATH" -o "$DSYM"
+    xcrun strip -S -x "$BIN_PATH"
+    BIN_UUID="$(xcrun dwarfdump --uuid "$BIN_PATH" | awk '{ print $2 }')"
+    DSYM_UUID="$(xcrun dwarfdump --uuid "$DSYM" | awk '{ print $2 }')"
+    if [[ -z "$BIN_UUID" || "$BIN_UUID" != "$DSYM_UUID" ]]; then
+        echo "error: the dSYM (${DSYM_UUID:-no UUID}) does not match the app (${BIN_UUID:-no UUID})" >&2
+        exit 1
+    fi
+fi
+
 if [[ "$KEEP_BUNDLE" -eq 0 ]]; then
 echo "[5/6] Generating App Icon & Info.plist..."
 ICON_PNG="$APP_DIR/AppIcon60x60@3x.png"
-if [[ -f "$ICON_PATH" && "$ICON_PATH" == *.png ]]; then
+if [[ "$ARCHIVE" -eq 1 ]]; then
+    :  # From the asset catalogue, below
+elif [[ -f "$ICON_PATH" && "$ICON_PATH" == *.png ]]; then
     sips -z 180 180 "$ICON_PATH" --out "$ICON_PNG" >/dev/null 2>&1 || cp "$ICON_PATH" "$ICON_PNG"
     sips -z 120 120 "$ICON_PATH" --out "$APP_DIR/AppIcon60x60@2x.png" >/dev/null 2>&1 || true
     sips -z 152 152 "$ICON_PATH" --out "$APP_DIR/AppIcon76x76@2x~ipad.png" >/dev/null 2>&1 || true
@@ -310,8 +353,8 @@ cat > "$APP_DIR/Info.plist" <<EOF
     <key>CFBundleName</key><string>${PLIST_NAME}</string>
     <key>CFBundleDisplayName</key><string>${PLIST_DISPLAY}</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
+    <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>${MIN_IOS}</string>
     <key>ITSAppUsesNonExemptEncryption</key><false/>
@@ -349,6 +392,13 @@ cat > "$APP_DIR/Info.plist" <<EOF
         <string>UIInterfaceOrientationLandscapeLeft</string>
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key><false/>
@@ -371,8 +421,38 @@ if [[ "$BACKGROUND_AUDIO" -eq 1 ]]; then
     plutil -insert UIBackgroundModes -json '["audio"]' "$APP_DIR/Info.plist"
 fi
 
-if [[ -n "$ACCENT" ]]; then
-    "$ROOT/scripts/accent-color.sh" "$ACCENT" "$SDK" "$MIN_IOS" "$APP_DIR" "$APP_DIR/Info.plist"
+if [[ "$MODE" == "device" ]]; then
+    # What Xcode writes about itself into every device build. App Store Connect reads it.
+    add_built_with() {
+        if [[ -z "$2" ]]; then echo "error: could not read $1 from the active Xcode ($(xcode-select -p))" >&2; exit 1; fi
+        plutil -insert "$1" -string "$2" "$APP_DIR/Info.plist"
+    }
+    PLATFORM_DIR="$(xcrun --sdk "$SDK" --show-sdk-platform-path)"
+    SDK_VERSION="$(xcrun --sdk "$SDK" --show-sdk-version)"
+    XCODE_VERSION="$(xcodebuild -version)"
+    plutil -insert CFBundleSupportedPlatforms -json '["iPhoneOS"]' "$APP_DIR/Info.plist"
+    # Xcode 27.2 is 2720, and 16.2.1 is 1621
+    add_built_with DTXcode "$(awk '$1 == "Xcode" { split($2, v, "."); printf "%02d%d%d", v[1], v[2], v[3] }' <<< "$XCODE_VERSION")"
+    add_built_with DTXcodeBuild "$(awk '/^Build version/ { print $3 }' <<< "$XCODE_VERSION")"
+    add_built_with DTSDKName "${SDK}${SDK_VERSION}"
+    add_built_with DTSDKBuild "$(xcrun --sdk "$SDK" --show-sdk-build-version)"
+    add_built_with DTPlatformName "$(plutil -extract AdditionalInfo.DTPlatformName raw "$PLATFORM_DIR/Info.plist")"
+    add_built_with DTPlatformVersion "$(plutil -extract AdditionalInfo.DTPlatformVersion raw "$PLATFORM_DIR/Info.plist")"
+    add_built_with DTPlatformBuild "$(plutil -extract ProductBuildVersion raw "$PLATFORM_DIR/version.plist")"
+    add_built_with DTCompiler "$(plutil -extract DefaultProperties.DEFAULT_COMPILER raw "$PLATFORM_DIR/Info.plist")"
+    add_built_with BuildMachineOSBuild "$(sw_vers -buildVersion)"
+    # Why BloodKit calls the APIs that Apple wants a reason for
+    cp "$BLOODKIT_DIR/ios/PrivacyInfo.xcprivacy" "$APP_DIR/"
+fi
+
+CATALOG_ICON=()
+if [[ "$ARCHIVE" -eq 1 ]]; then
+    plutil -remove CFBundleIcons "$APP_DIR/Info.plist"
+    plutil -remove CFBundleIcons~ipad "$APP_DIR/Info.plist"
+    CATALOG_ICON=("$ICON_PATH")
+fi
+if [[ -n "$ACCENT" || "$ARCHIVE" -eq 1 ]]; then
+    "$ROOT/scripts/accent-color.sh" "$ACCENT" "$SDK" "$MIN_IOS" "$APP_DIR" "$APP_DIR/Info.plist" ${CATALOG_ICON[@]+"${CATALOG_ICON[@]}"}
 fi
 
 plutil -lint -s "$APP_DIR/Info.plist"
@@ -380,7 +460,15 @@ if [[ -n "$DEV" ]]; then echo "$MADE_NOW" > "$MADE_WITH"; fi
 fi
 
 echo "[6/6] Signing $APP_DIR..."
-codesign --force --sign "${CODESIGN_IDENTITY:--}" "$APP_DIR"
+SIGN=(--force --sign "${CODESIGN_IDENTITY:--}")
+# An archive is made offline. The App Store signs again and needs no timestamp.
+if [[ "$ARCHIVE" -eq 1 ]]; then SIGN+=(--timestamp=none); fi
+if [[ -n "$ENTITLEMENTS" ]]; then
+    # codesign takes only XML, and no comments in it
+    plutil -convert xml1 -o "$OUT_DIR/entitlements.plist" "$ENTITLEMENTS"
+    SIGN+=(--entitlements "$OUT_DIR/entitlements.plist")
+fi
+codesign "${SIGN[@]}" "$APP_DIR"
 
 echo "Built $MODE bundle: $APP_DIR ($(du -sh "$BIN_PATH" | awk '{print $1}') binary)"
 file "$BIN_PATH"

@@ -210,8 +210,8 @@ if [[ -n "$SIGN_IDS" ]]; then
     ID_FIRST="$(printf "%s\n" "$SIGN_IDS" | head -n 1 | sed 's/^[[:space:]]*//')"
     ok "${ID_COUNT} Apple Development signing identity(ies) found (${ID_FIRST})"
 else
-    warn "No Apple Development signing identity found (needed only for --device / TestFlight)" \
-         "Open Xcode -> Settings -> Accounts, sign in with your Apple ID, click Manage Certificates -> '+' -> Apple Development, then set DEVELOPMENT_TEAM=<TEAM_ID>"
+    warn "No Apple Development signing identity found (needed only to install on an iPhone or iPad, not for ad hoc builds or 'bk archive ios')" \
+         "Open Xcode -> Settings -> Accounts, sign in with your Apple ID, click Manage Certificates -> '+' -> Apple Development, then sign a build with it: CODESIGN_IDENTITY='Apple Development' ./bin/bk build ios --device. The device also wants a provisioning profile for the app"
 fi
 
 if xcrun devicectl list devices >/dev/null 2>&1; then

@@ -40,8 +40,23 @@ is examples/rows100k. For another app, give --app or --entry, and with it --name
 Options: --app DIR, --entry PKG.main, --name NAME, --bundle-id ID, --accent RRGGBB[,DARK_RRGGBB], --out-dir DIR
 Only ios: --sim (the default), --device, --display-name NAME, --icon FILE
           --background-audio (declare the audio background mode)
+          --version X.Y, --build N (1.0 and 1 without them), --entitlements FILE
   bk run ios [--udid UDID]   Use a specific iOS simulator. See 'bk doctor' for booted simulator IDs.
 With --device, 'bk run' only builds: Xcode's devicectl installs the app on a device.
+EOF
+        archive) cat <<'EOF' ;;
+Usage: bk archive ios --version X.Y --build N --icon FILE [options]
+Makes <out-dir>/<Name>.xcarchive from a release build for devices: the app, its Info.plist and its dSYM.
+It works offline, and doesn't export or upload the app. An older archive with the same name is replaced.
+  bk archive ios --version 1.2 --build 7 --icon AppIcon.png
+  --version X.Y          the version people see
+  --build N              the build number, higher than in your last upload
+  --icon FILE            your app icon, a PNG of 1024x1024 pixels without transparency
+  --entitlements FILE    a property list to sign the app with
+  --out-dir DIR          build/ in the workspace without it
+Also: --app DIR, --entry PKG.main, --name NAME, --display-name NAME, --bundle-id ID, --accent RRGGBB[,DARK_RRGGBB],
+      --background-audio. The app is chosen as in 'bk build'.
+It is signed ad hoc, or with the identity in CODESIGN_IDENTITY.
 EOF
         test) cat <<'EOF' ;;
 Usage: bk test [package] [options of 'blood test']
@@ -71,6 +86,7 @@ Usage: bk <command> [arguments]
   bk dev [mac|ios]                  Build, start, and do it again on every save
   bk run <mac|ios>                  Release build, then start the app
   bk build <mac|ios>                Release build
+  bk archive ios                    Release build in an .xcarchive, with your version, icon and dSYM
   bk test                           Type check and unit tests
   bk check                          Every check that opens no window: types, tests, native code, shaders
   bk doctor                         Check Blood, Xcode, SDKs and simulators, with a fix for each problem
@@ -148,6 +164,7 @@ EOF
 
 cmd_build() {
     local verb="$1" platform="${2:-}" own_app=0 device=0 skip_next=0 arg settings cmd
+    if [[ "$verb" == archive && "$platform" != ios ]]; then misuse "it only makes archives for ios: bk archive ios." archive; fi
     case "$platform" in
         mac|ios) shift 2 ;;
         "") misuse "say which platform to $verb for: mac or ios." "$verb" ;;
@@ -160,15 +177,17 @@ cmd_build() {
         fi
         case "$arg" in
             --app|--entry) own_app=1; skip_next=1 ;;
-            --name|--display-name|--bundle-id|--accent|--icon|--out-dir|--bloodkit-dir|--udid) skip_next=1 ;;
+            --name|--display-name|--bundle-id|--accent|--icon|--out-dir|--bloodkit-dir|--udid|--version|--build|--entitlements) skip_next=1 ;;
             --device) device=1 ;;
             --sim) device=0 ;;
             --background-audio) [[ "$platform" == ios ]] || misuse "--background-audio is only for ios." "$verb" ;;
         esac
     done
-    need_workspace; need_script "build-$platform.sh"; use_blood
+    local script="build-$platform.sh"
+    if [[ "$verb" == archive ]]; then script=archive-ios.sh; fi
+    need_workspace; need_script "$script"; use_blood
 
-    cmd=("$ROOT/scripts/build-$platform.sh")
+    cmd=("$ROOT/scripts/$script")
     if [[ "$platform" == "ios" ]]; then cmd+=(--bloodkit-dir "$KIT"); fi
     if [[ "$own_app" -eq 0 && "$IS_REPO" -eq 1 ]]; then
         cmd+=(--app "$ROOT/examples/rows100k" --name Rows100k --bundle-id dev.bloodkit.rows100k)
@@ -339,14 +358,14 @@ CMD="$1"; shift
 case "$CMD" in
     -h|--help|help) help_for "${1:-}"; exit ;;
     --version) CMD=version ;;
-    new|dev|build|run|test|check|doctor|shaders|version) ;;
+    new|dev|build|run|archive|test|check|doctor|shaders|version) ;;
     *) misuse "there is no command '$CMD'." ;;
 esac
 for ARG in "$@"; do
     case "$ARG" in -h|--help) help_for "$CMD"; exit ;; esac
 done
 case "$CMD" in
-    build|run) cmd_build "$CMD" "$@" ;;
+    build|run|archive) cmd_build "$CMD" "$@" ;;
     doctor|shaders|version) [[ $# -eq 0 ]] || misuse "it takes no arguments, but got '$1'." "$CMD"; "cmd_$CMD" ;;
     *) "cmd_$CMD" "$@" ;;
 esac
