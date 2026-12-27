@@ -22,9 +22,9 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 These changes are breaking and will ship in v0.4.0.
 
-- Set `toolchain: "0.0.24"` in your app's `workspace.blood`.
+- Set `toolchain: "0.0.25"` in your app's `workspace.blood`.
 - Apps now need iOS 17.4 or later. They no longer install on iOS 17.0–17.3.
-- If you set `BLOOD_CACHE_DIR`, point it outside the workspace. Blood 0.0.24 rejects a cache inside it.
+- If you set `BLOOD_CACHE_DIR`, point it outside the workspace. Blood 0.0.25 rejects a cache inside it.
 - Run `./bin/bk new` from v0.4.0 to generate a fresh app. Copy `vendor/bloodkit/`, `bin/bk`, `scripts/build-mac.sh`,
   `scripts/build-ios.sh`, `scripts/archive-ios.sh`, `scripts/accent-color.sh`, `scripts/app-metadata.sh`,
   `scripts/compile-metallib.sh`, and `scripts/doctor.sh` into your app together.
@@ -48,11 +48,11 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Changed
 
+- 2026-12-27: Pin BloodKit and new apps to Blood 0.0.25.
 - 2026-12-27: macOS raw-event listeners now receive `EV_MEMORY_WARNING` under system memory pressure.
-- 2026-12-27: Make the iOS release optimization explicit (`--opt 3 --lto off`), the same as Blood 0.0.24's default.
-  Part of #1 (#22)
+- 2026-12-27: Make the iOS release optimization explicit (`--opt 3 --lto off`). Part of #1 (#22)
 - 2026-12-27: Declare all four iPad orientations in the iOS app's `Info.plist` (#14)
-- 2026-12-27: Move to Blood 0.0.24 and raise the minimum iOS version from 17.0 to 17.4 (#11)
+- 2026-12-27: Raise the minimum iOS version from 17.0 to 17.4 (#11)
 - 2026-12-27: Fail CI unless the rebuilt `.metallib` files match the committed ones byte for byte, along with
   `compiled.sha256` (#11)
 
