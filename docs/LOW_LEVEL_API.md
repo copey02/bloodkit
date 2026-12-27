@@ -36,7 +36,7 @@ Export the three C ABI hooks (`symbols: ["bk_ios_app_*"]` in `package.blood`):
 
 For background playback, pass `--background-audio` to `bk build ios`, `bk run ios` or `bk dev ios`. This sets `UIBackgroundModes = ["audio"]` in Info.plist. During a background audio tick, `uint32_t bk_window_in_background_tick(uint64_t handle)` returns 1 for that window even when `bk_window_is_suspended(handle)` returns 0. Drain events and apply state changes, then return `0u32` before beginning a Metal frame if either flag is set. The declarative loop runs `draw`, `on` and effects this way. UIKit can call back across batches to drain pending commands.
 
-An app that calls another Apple framework itself links it with `--framework MediaPlayer`. `--resource data/words.bin` puts a file or a folder in the bundle, next to the program: `std.sys.Process.self_path()` says where that is. Both can repeat.
+An app that calls another Apple framework itself links it with `--framework MediaPlayer`. `--resource data/words.bin` puts a file or a folder in the bundle, next to the program: `std.sys.Process.self_path()` says where that is. Both can repeat. A symbolic link goes in as what it points to. The build stops if two names would be the same file on an iPhone, or if one belongs to the bundle itself, like `Info.plist`.
 
 **Multi-surface frame order on iOS:**
 1. Sync native navigation chrome:
