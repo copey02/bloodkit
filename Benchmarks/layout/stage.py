@@ -45,6 +45,12 @@ def stage(ws):
                                       const BkCutoutUniforms *, size_t);
     if (slot && slot->is_headless && slot->metal && hdr)
         return bk_layout_present(slot->metal, hdr, ui, ui_count, cards, card_count, glyphs, glyph_count, cutouts, cutout_count);""")
+    # Only the staged benchmark submitter may supply timing for this present. The engine is opaque to driver.m.
+    metal = kit / "mac/metal/06_tiles_and_metrics.inc"
+    line = "        if (!eng->benchDstTex ||"
+    replace(metal, line, "        eng->lastGpuValid = NO;\n" + line)
+    line = "        eng->lastCpuMs = (tSubmit - t0) * 1000.0;"
+    replace(metal, line, "        if (cmdBuf.status != MTLCommandBufferStatusCompleted) return 0;\n" + line)
     # A phone has three pixels to a point, in its window as on its pages, and its own fonts and layout.
     replace(rendering, ".backing_scale = 1.0f", ".backing_scale = 3.0f")
     replace(kit / "mac/appkit/windows.inc", "    slot->backing_scale = 2.0f;",

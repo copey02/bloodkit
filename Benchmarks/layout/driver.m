@@ -37,7 +37,7 @@ void bk_layout_open(uint32_t kind) {
     // As an app's main thread has. Keeps a background shell's work off the efficiency cores.
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     platform = kind;
-    fprintf(logFile, "frame,phase,width,offset,content_h,passes,owes_frame,presents,drawn_width,glyphs,"
+    fprintf(logFile, "frame,phase,width,offset,first_row,end_row,content_h,passes,owes_frame,presents,drawn_width,glyphs,"
             "encode_ms,gpu_ms,wait_ms,frame_ms\n");
 }
 
@@ -69,12 +69,14 @@ uint32_t bk_layout_present(BkMetalEngine *eng, const BkFrameHeader *hdr,
     return 1;
 }
 
-void bk_layout_end(uint32_t phase, float width, double offset, double contentHeight, uint64_t passes, uint32_t owesFrame) {
+void bk_layout_end(uint32_t phase, float width, double offset, uint64_t firstRow, uint64_t endRow,
+                   double contentHeight, uint64_t passes, uint32_t owesFrame) {
     double total = (CACurrentMediaTime() - frame.start) * 1000;
     if (!frame.open) fail("end without a frame");
     frame.open = false;
-    fprintf(logFile, "%u,%u,%.0f,%.2f,%.2f,%llu,%u,%u,%.0f,%zu,%.4f,%.4f,%.4f,%.4f\n",
-            frameNumber++, phase, width, offset, contentHeight, passes, owesFrame, frame.presents, frame.width, frame.glyphs,
+    fprintf(logFile, "%u,%u,%.0f,%.2f,%llu,%llu,%.2f,%llu,%u,%u,%.0f,%zu,%.4f,%.4f,%.4f,%.4f\n",
+            frameNumber++, phase, width, offset, firstRow, endRow, contentHeight, passes, owesFrame,
+            frame.presents, frame.width, frame.glyphs,
             frame.encodeMs, frame.gpuMs, frame.waitMs, total - frame.waitMs);
 }
 

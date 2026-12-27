@@ -6,7 +6,7 @@ pub extern service LayoutBench {
     fn open(platform: u32) = "bk_layout_open"
     fn surface(handle: u64, id: u32, w: f32, h: f32) = "bk_test_surface"
     fn begin() = "bk_layout_begin"
-    fn end(phase: u32, width: f32, offset: f64, content_h: f64, passes: u64, owes_frame: bool) = "bk_layout_end"
+    fn end(phase: u32, width: f32, offset: f64, first_row: u64, end_row: u64, content_h: f64, passes: u64, owes_frame: bool) = "bk_layout_end"
     fn close() = "bk_layout_close"
     fn fail(reason: [u8]) = "bk_layout_fail"
 }
@@ -95,8 +95,30 @@ priv fn layout_draw(mut data: u32, mut win: LayoutWin, mut app: App<str>) {
 
 priv fn layout_on(mut data: u32, mut win: LayoutWin, move msg: str, mut fx: Effects<str>) {}
 
+/// The list's actual offset and visible [first, end) after the tick. Skip rows built only for overscan.
+/// A form or a page with no list rows in view reports an empty range.
+priv fn layout_viewport(rt: UiWindowRuntime) -> (f64, u64, u64) {
+    for shown in rt.shown_rows {
+        if shown.list != "rows" && shown.list != "shelves" { continue }
+        let offset = ui_scroll_offset(rt, shown.sc)
+        let top = offset - shown.top
+        let first = 0u64
+        let end = 0u64
+        for section in shown.places {
+            for i in 1..section.ys.len() {
+                if section.ys[i] <= top || section.ys[i - 1u64] >= top + shown.view_h { continue }
+                let row = section.rows_before + section.first + i - 1u64
+                if end == 0u64 { first = row }
+                end = row + 1u64
+            }
+        }
+        return (offset, first, end)
+    }
+    (0.0, 0u64, 0u64)
+}
+
 /// The height of the longest page drawn.
-priv fn layout_content_h(ctx: RenderContext, rt: UiWindowRuntime) -> f64 {
+priv fn layout_content_h(ctx: RenderContext) -> f64 {
     let h = 0.0f64
     for s in ctx.native_scroll_pending { if s.content_h > h { h = s.content_h } }
     h
@@ -122,8 +144,8 @@ priv fn layout_mac_frame(bh: u64, h: u64, phase: u32, w: f32, offset: Option<f64
         LayoutBench.fail(std.bytes.of_str("no window state").view_of())
         return
     }
-    let y = offset ?? 0.0
-    LayoutBench.end(phase, w, y, layout_content_h(bx.host.windows[0].app.ctx, bx.state.slots[0].rt),
+    let (y, first, end) = layout_viewport(bx.state.slots[0].rt)
+    LayoutBench.end(phase, w, y, first, end, layout_content_h(bx.host.windows[0].app.ctx),
         bx.state.slots[0].win_state.draws - draws, bx.state.slots[0].rt.needs_settle)
     std.hot.box_put<LiveMultiAppBox<UiMacMultiState<u32, LayoutWin, str>>>(bh, move bx)
 }
@@ -166,14 +188,8 @@ priv fn layout_mixed_scroll() needs { BkHost, LayoutBench } {
 
 // ---- iOS ----
 
-/// How far the page with the shelves is scrolled.
-priv fn layout_ios_offset(rt: UiWindowRuntime) -> f64 {
-    for s in rt.scrolls { if s.id.starts_with("p/") { return s.ios_y.offset_y_f64 } }
-    -1.0
-}
-
 /// A window that is 390 points wide when folded, and 820 when open, with its list in a 320 pt column beside the detail.
-priv fn layout_ios_frame(mut bx: UiIosSceneBox<u32, LayoutWin, str>, phase: u32, w: f32) needs { BkHost, LayoutBench } {
+priv fn layout_ios_frame(mut bx: UiIosSceneBox<u32, LayoutWin, str>, phase: u32, w: f32) -> bool needs { BkHost, LayoutBench } {
     let h = bx.host.win.handle
     let draws = bx.win_state.draws
     LayoutBench.surface(h, 0u32, w, HEIGHT)
@@ -186,8 +202,11 @@ priv fn layout_ios_frame(mut bx: UiIosSceneBox<u32, LayoutWin, str>, phase: u32,
     ev.x = w
     ev.y = HEIGHT
     LayoutBench.begin()
-    let _ = ui_ios_frame(mut bx, [ev], layout_draw, layout_on)
-    LayoutBench.end(phase, w, layout_ios_offset(bx.rt), 0.0, bx.win_state.draws - draws, bx.rt.needs_settle)
+    let requests = ui_ios_frame(mut bx, [ev], layout_draw, layout_on)
+    let owes_frame = (requests & IOS_REQ_WANTS_FRAME) != 0u32
+    let (y, first, end) = layout_viewport(bx.rt)
+    LayoutBench.end(phase, w, y, first, end, 0.0, bx.win_state.draws - draws, owes_frame)
+    owes_frame
 }
 
 priv fn layout_width_flip() needs { BkHost, LayoutBench } {
@@ -196,7 +215,7 @@ priv fn layout_width_flip() needs { BkHost, LayoutBench } {
         host: IOSHostState.from_window(window_create(WindowConfig.headless("Layout", 390.0, HEIGHT))),
         rt: UiWindowRuntime.new("Layout", "dev.bloodkit.bench.layout"), q: UiMsgQueue.new<str>(), timers: UiAppTimers.new<str>(),
     }
-    for _ in 0..WARMUP { layout_ios_frame(mut bx, PHASE_WARMUP, 390.0) }
+    for _ in 0..WARMUP { let _ = layout_ios_frame(mut bx, PHASE_WARMUP, 390.0) }
     for i in 0..FLIP_FRAMES {
         let opens = i % 2u64 == 0u64
         // Between two flips the user scrolls to rows not seen before and opens another book, at the old width. So nobody has
@@ -206,12 +225,13 @@ priv fn layout_width_flip() needs { BkHost, LayoutBench } {
         fx.scroll_to_row("shelves", (i + 1u64) * 60u64, .Top, false)
         ui_exec_effects(mut bx.rt, mut bx.q, mut bx.timers, bx.host.win, move fx)
         let frames = 0u64
-        while frames < 3u64 || bx.rt.needs_settle {
+        let owes_frame = false
+        while frames < 3u64 || owes_frame {
             if frames == 10u64 { LayoutBench.fail(std.bytes.of_str("the list did not come to rest").view_of()) }
-            layout_ios_frame(mut bx, PHASE_PREPARE, if opens { 390.0 } else { 820.0 })
+            owes_frame = layout_ios_frame(mut bx, PHASE_PREPARE, if opens { 390.0 } else { 820.0 })
             frames = frames + 1u64
         }
-        layout_ios_frame(mut bx, if opens { PHASE_UNFOLD } else { PHASE_FOLD }, if opens { 820.0 } else { 390.0 })
+        let _ = layout_ios_frame(mut bx, if opens { PHASE_UNFOLD } else { PHASE_FOLD }, if opens { 820.0 } else { 390.0 })
     }
 }
 
