@@ -86,6 +86,11 @@ sh install.sh --version "$BLOOD_VER"
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
+**Already have a newer Blood?** Keep it. BloodKit needs the exact version pinned in `workspace.blood`, and Blood installs
+each version in its own folder, so the two sit side by side. Run the same steps, but add `--no-default` to the
+`sh install.sh` line to leave your newer version as the default. Inside this repository, `blood` then uses the pinned
+version; `./bin/bk doctor` confirms it.
+
 ### Create and run an app
 
 Generated apps vendor their own copy of BloodKit and `bin/bk`, so they stand alone outside this repository:
@@ -153,6 +158,8 @@ BloodKit scroll benchmarks and macOS input/render/present measurements.
 - [docs/TESTING.md](docs/TESTING.md) — repository AppKit and UIKit test harnesses
 - [skills/bloodkit/SKILL.md](skills/bloodkit/SKILL.md) — compact coding-agent skill
 - [CHANGELOG.md](CHANGELOG.md) — version history and upgrade notes
+- [CONTRIBUTING.md](CONTRIBUTING.md) — local checks and pull request guidelines
+- [SECURITY.md](SECURITY.md) — how to report a vulnerability privately
 
 ## License
 
