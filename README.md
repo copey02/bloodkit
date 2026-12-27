@@ -146,7 +146,6 @@ BloodKit scroll benchmarks and macOS input/render/present measurements.
 | `examples/rows100k/` | Minimal 100,000-row virtual list example |
 | `examples/log/` | Roast Log — keyed storage, safe autosave, retry, and undo |
 | `examples/player/` | Blood Tunes — declarative media commands, local `AudioPlayer` playback, player bar scrubbing, and Now Playing |
-| `crimson/` | Three-pane macOS app built directly on the low-level API |
 | [`Benchmarks/`](Benchmarks/README.md) | Reproducible macOS and iOS Simulator benchmarks and recorded results |
 | `bin/bk` & `scripts/` | CLI, build/dev scripts, and native test harnesses |
 
