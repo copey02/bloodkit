@@ -64,14 +64,19 @@ pub struct UiNowPlayingPlan {
     pub items: Vec<UiNowItem> = []
 }
 
-/// One press in the full player: what it was on, which item and option, and the seconds a slider was let go at.
-@derive(Copy, Eq)
-pub struct UiNowEvent {
-    pub what: u32
-    pub item: u32 = 0u32
-    pub option: u32 = 0u32
-    pub seconds: f32 = 0.0
+/// What one button or menu option of a player says.
+pub struct UiNowAction<Msg> { what: u32, item: u32, option: u32, msg: Msg }
+
+/// What the buttons and menus of a player that was shown say. A press may wait while the app shows other ones in their place.
+pub struct UiNowMessages<Msg> {
+    pub generation: u32 = 0u32
+    pub surface: u32 = 0u32
+    pub actions: Vec<UiNowAction<Msg>>
 }
+
+/// Where a finger let go of the slider, and the player it did that in.
+@derive(Copy, Eq)
+pub struct UiNowSeek { pub seconds: f32, pub track: u32 }
 
 pub struct NowPlaying<Msg> {
     pub plan: UiNowPlayingPlan
@@ -81,6 +86,11 @@ pub struct NowPlaying<Msg> {
     pub on_mac: bool
     pub form: Form<Msg>
     pub transport: Vec<UiNowButton<Msg>>
+    pub actions: Vec<UiNowAction<Msg>>
+    /// The message of the slider, until it is known what plays
+    pub sought: Vec<Msg>
+    /// The Mac's button for the subtitle
+    pub on_subtitle: Vec<Msg>
 }
 
 /// A button of the Mac's form, kept until the row it stands in is known.
@@ -88,12 +98,7 @@ pub struct UiNowButton<Msg> { at: u32, id: str, label: str, symbol: str, role: U
 
 pub struct NowMenu<Msg> {
     options: Vec<UiNowOption>
-    /// The option that was picked, by number
-    picked: Option<u64>
     group: bool = false
-    emitted: Vec<Msg>
-    /// On the Mac, where the options are a picker or buttons of a form
-    keep: bool
     kept: Vec<Msg>
 }
 
@@ -114,6 +119,9 @@ pub fn ui_cover_begin_now_playing<Msg>(c: Cover<Msg>) -> NowPlaying<Msg> {
         on_mac: !is_uikit_platform(c.inputs.platform)
         form: ui_cover_begin_form(c)
         transport: Vec.new()
+        actions: Vec.new()
+        on_subtitle: Vec.new()
+        sought: Vec.new()
     }
 }
 
@@ -123,10 +131,12 @@ pub fn ui_cover_end_now_playing<Msg>(mut c: Cover<Msg>, move n: NowPlaying<Msg>)
         let f = move n.form
         // The form of the Mac: the artwork, what plays, and its buttons in a row
         let p = move n.plan
+        for m in move n.sought { c.emitted.push(move m) }
         c.hero_image_fit(p.artwork_path, 300.0, 14.0, true, p.placeholder, p.title)
         let buttons = move n.transport
         buttons.sort_by({ a, b => a.at.cmp(b.at) })
-        let s = ui_form_begin_section(f, p.title, p.subtitle)
+        let s = ui_form_begin_section(f, p.title, if n.on_subtitle.is_empty() { p.subtitle } else { "" })
+        for m in move n.on_subtitle { s.button("now/subtitle", p.subtitle, move m) }
         if !p.detail.is_empty() { s.text(p.detail) }
         if !p.note.is_empty() { s.text(p.note) }
         let row = ui_section_begin_button_row(s)
@@ -147,14 +157,19 @@ pub fn ui_cover_end_now_playing<Msg>(mut c: Cover<Msg>, move n: NowPlaying<Msg>)
         ui_cover_end_form(mut c, move f)
         return
     }
+    // A place in what played before is no place in this
+    if n.inputs.now_seek is .Some(seek) && seek.track == ui_now_track(n.plan) {
+        for m in move n.sought { c.emitted.push(move m) }
+    }
+    c.now_messages = .Some(UiNowMessages { actions: move n.actions })
     c.plan.now_playing = .Some(move n.plan)
 }
 
-/// Whether `what` was pressed since the last frame.
-priv fn ui_now_pressed(inputs: UiFrameInputs, what: u32) -> bool {
-    if inputs.consumed { return false }
-    for e in inputs.now_events { if e.what == what { return true } }
-    false
+/// What plays, for a slider that was let go just before something else did.
+priv fn ui_now_track(p: UiNowPlayingPlan) -> u32 { fnv1a_u32("${p.title}\n${p.subtitle}\n${p.artwork_path}") }
+
+priv fn ui_now_acts<Msg>(mut n: NowPlaying<Msg>, what: u32, item: u32, option: u32, move msg: Msg) {
+    n.actions.push(UiNowAction { what, item, option, msg: move msg })
 }
 
 /// The picture at `path`, a file or an address, and a symbol until it is there. The colours come from it too.
@@ -167,10 +182,10 @@ pub fn NowPlaying.artwork<Msg>(mut n: NowPlaying<Msg>, path: str, placeholder_sy
 pub fn NowPlaying.title<Msg>(mut n: NowPlaying<Msg>, text: str) { n.plan.title = text.clone() }
 pub fn NowPlaying.subtitle<Msg>(mut n: NowPlaying<Msg>, text: str) { n.plan.subtitle = text.clone() }
 
-/// Makes the subtitle a button, for example to the album.
+/// Makes the subtitle a button, for example to the album. On the Mac it is a button under the title.
 pub fn NowPlaying.on_subtitle<Msg>(mut n: NowPlaying<Msg>, move msg: Msg) {
     n.plan.subtitle_taps = true
-    if ui_now_pressed(n.inputs, NOW_SUBTITLE) { n.emitted.push(move msg) }
+    if n.on_mac { n.on_subtitle = [move msg] } else { ui_now_acts(mut n, NOW_SUBTITLE, 0u32, 0u32, move msg) }
 }
 
 /// A few words between the times, such as the chapter.
@@ -183,17 +198,15 @@ pub fn NowPlaying.position<Msg>(mut n: NowPlaying<Msg>, at_s: f32, length_s: f32
     n.plan.at_s = if at_s > 0.0 { at_s } else { 0.0 }
     n.plan.length_s = if length_s > 0.0 { length_s } else { 0.0 }
     n.plan.can_seek = length_s > 0.0
-    let moved: Option<f32> = .None
+    let let_go: Option<f32> = .None
     if n.on_mac {
         let v = n.plan.at_s
         let s = ui_form_begin_section(n.form, "", "")
         s.slider("now/at", "Position", mut v, 0.0, if length_s > 1.0 { length_s } else { 1.0 })
+        if ui_find_ctrl_ev(s.inputs, ui_key(s.inputs, UI_CTRL_SLIDER, "now/at")) is .Some(ev) && !ev.held { let_go = .Some(v) }
         ui_form_end_section(mut n.form, move s)
-        if v - n.plan.at_s > length_s * 0.0015 || n.plan.at_s - v > length_s * 0.0015 { moved = .Some(v) }
-    } else if !n.inputs.consumed {
-        for e in n.inputs.now_events { if e.what == NOW_SEEK { moved = .Some(e.seconds) } }
-    }
-    if moved is .Some(to) { n.emitted.push(build_msg(to)) }
+    } else if !n.inputs.consumed && n.inputs.now_seek is .Some(seek) { let_go = .Some(seek.seconds) }
+    if let_go is .Some(at) { n.sought = [build_msg(at)] }
 }
 
 /// A stretch of it, in seconds, that the slider shows cut out, such as an ad that will be skipped.
@@ -203,7 +216,7 @@ pub fn NowPlaying.mark<Msg>(mut n: NowPlaying<Msg>, from_s: f32, to_s: f32) {
 
 priv fn ui_now_transport<Msg>(mut n: NowPlaying<Msg>, what: u32, at: u32, id: str, label: str, symbol: str, role: UiButtonRole, move msg: Msg) {
     if n.on_mac { n.transport.push(UiNowButton { at, id: id.clone(), label: label.clone(), symbol: symbol.clone(), role, msg: move msg }) }
-    else if ui_now_pressed(n.inputs, what) { n.emitted.push(move msg) }
+    else { ui_now_acts(mut n, what, 0u32, 0u32, move msg) }
 }
 
 /// The large button in the middle. The artwork draws back while it is paused.
@@ -243,10 +256,7 @@ pub fn NowPlaying.button<Msg>(mut n: NowPlaying<Msg>, id: str, symbol: str, labe
     if n.on_mac {
         ui_now_transport(mut n, NOW_ITEM, 4u32 + n.plan.items.len().to_u32(), id, label, symbol, .Plain, move msg)
     } else {
-        let h = fnv1a_u32(id)
-        let hit = false
-        if !n.inputs.consumed { for e in n.inputs.now_events { if e.what == NOW_ITEM && e.item == h { hit = true } } }
-        if hit { n.emitted.push(move msg) }
+        ui_now_acts(mut n, NOW_ITEM, fnv1a_u32(id), 0u32, move msg)
     }
     n.plan.items.push(UiNowItem { kind: .Button, id: id.clone(), symbol: symbol.clone(), label: label.clone(), on })
 }
@@ -254,7 +264,7 @@ pub fn NowPlaying.button<Msg>(mut n: NowPlaying<Msg>, id: str, symbol: str, labe
 /// A menu in the row at the foot, shown as `text` ("1.5×") or, without one, as `symbol`. `on` fills it.
 @inline
 pub fn NowPlaying.menu<Msg>(mut n: NowPlaying<Msg>, id: str, symbol: str, text: str, label: str, on: bool, body: (mut NowMenu<Msg>) -> () from { body }) {
-    let m = ui_now_begin_menu(n, id)
+    let m = ui_now_begin_menu(n)
     body(mut m)
     ui_now_end_menu(mut n, UiNowItem { kind: .Menu, id: id.clone(), symbol: symbol.clone(), text: text.clone(), label: label.clone(), on }, move m)
 }
@@ -262,23 +272,22 @@ pub fn NowPlaying.menu<Msg>(mut n: NowPlaying<Msg>, id: str, symbol: str, text: 
 /// The menu behind the three dots next to the title.
 @inline
 pub fn NowPlaying.more_menu<Msg>(mut n: NowPlaying<Msg>, body: (mut NowMenu<Msg>) -> () from { body }) {
-    let m = ui_now_begin_menu(n, "more")
+    let m = ui_now_begin_menu(n)
     body(mut m)
     ui_now_end_menu(mut n, UiNowItem { kind: .More, id: "more", symbol: "ellipsis", label: "More" }, move m)
 }
 
-pub fn ui_now_begin_menu<Msg>(n: NowPlaying<Msg>, id: str) -> NowMenu<Msg> {
-    let picked: Option<u64> = .None
-    if !n.inputs.consumed {
-        let h = fnv1a_u32(id)
-        for e in n.inputs.now_events { if e.what == NOW_ITEM && e.item == h { picked = .Some(e.option.to_u64()) } }
-    }
-    NowMenu { options: Vec.new(), picked, emitted: Vec.new(), keep: n.on_mac, kept: Vec.new() }
-}
+pub fn ui_now_begin_menu<Msg>(_: NowPlaying<Msg>) -> NowMenu<Msg> { NowMenu { options: Vec.new(), kept: Vec.new() } }
 
 pub fn ui_now_end_menu<Msg>(mut n: NowPlaying<Msg>, move item: UiNowItem, move m: NowMenu<Msg>) {
-    for x in move m.emitted { n.emitted.push(move x) }
-    if n.on_mac && item.kind is .More {
+    if !n.on_mac {
+        let h = fnv1a_u32(item.id)
+        let i = 0u32
+        for x in move m.kept {
+            ui_now_acts(mut n, NOW_ITEM, h, i, move x)
+            i += 1u32
+        }
+    } else if item.kind is .More {
         let s = ui_form_begin_section(n.form, "", "")
         let i: u64 = 0u64
         for x in move m.kept {
@@ -286,7 +295,7 @@ pub fn ui_now_end_menu<Msg>(mut n: NowPlaying<Msg>, move item: UiNowItem, move m
             i += 1u64
         }
         ui_form_end_section(mut n.form, move s)
-    } else if n.on_mac && !m.options.is_empty() {
+    } else if !m.options.is_empty() {
         let names: Vec<str> = ["Choose…"]
         let was: u64 = 0u64
         for i in 0..m.options.len() {
@@ -311,11 +320,9 @@ pub fn ui_now_end_menu<Msg>(mut n: NowPlaying<Msg>, move item: UiNowItem, move m
 
 /// A line of the menu, with a tick if `checked`. `symbol` may be empty.
 pub fn NowMenu.option<Msg>(mut m: NowMenu<Msg>, text: str, symbol: str, checked: bool, move msg: Msg) {
-    let at = m.options.len()
     m.options.push(UiNowOption { symbol: symbol.clone(), text: text.clone(), checked, starts_group: m.group })
     m.group = false
-    if m.keep { m.kept.push(move msg) }
-    else if m.picked == .Some(at) { m.emitted.push(move msg) }
+    m.kept.push(move msg)
 }
 /// The next option starts a group of its own.
 pub fn NowMenu.divider<Msg>(mut m: NowMenu<Msg>) { m.group = !m.options.is_empty() }
@@ -326,6 +333,8 @@ pub fn NowMenu.divider<Msg>(mut m: NowMenu<Msg>) { m.group = !m.options.is_empty
 pub struct NowPlayingConfigC {
     pub flags: u32
     pub art_tex: u32
+    pub generation: u32
+    pub track: u32
     pub at_s: f32
     pub length_s: f32
     pub title: SpanC
@@ -351,8 +360,9 @@ priv fn ui_now_span(mut buf: Vec<u8>, s: str) -> SpanC {
     SpanC { off: at.0, len: at.1 }
 }
 
-/// Shows the plan in the cover's surface. `art` is the artwork's texture, 0 while there is none.
-priv fn ui_now_playing_sync(handle: u64, surface: u32, p: UiNowPlayingPlan, art: u32, can_pull: bool) needs { BkHost } {
+/// Shows the plan in the cover's surface. `art` is the artwork's texture, 0 while there is none. The presses in it come back
+/// with `generation`.
+priv fn ui_now_playing_sync(handle: u64, surface: u32, generation: u32, p: UiNowPlayingPlan, art: u32, can_pull: bool) needs { BkHost } {
     let strs: Vec<u8> = Vec.new()
     let items: Vec<NowPlayingItemC> = Vec.new()
     let options: Vec<NowPlayingOptionC> = Vec.new()
@@ -379,6 +389,8 @@ priv fn ui_now_playing_sync(handle: u64, surface: u32, p: UiNowPlayingPlan, art:
     let cfg: [NowPlayingConfigC; 1] = [NowPlayingConfigC {
         flags: (if p.playing { NOW_IS_PLAYING } else { 0u32 }) | (if p.subtitle_taps { NOW_SUBTITLE_TAPS } else { 0u32 }) | (if p.volume { NOW_VOLUME } else { 0u32 }) | (if can_pull { NOW_CAN_PULL } else { 0u32 }) | (if p.can_seek { NOW_CAN_SEEK } else { 0u32 })
         art_tex: art
+        generation
+        track: ui_now_track(p)
         at_s: p.at_s
         length_s: p.length_s
         title: ui_now_span(mut strs, p.title)
@@ -395,9 +407,50 @@ priv fn ui_now_playing_sync(handle: u64, surface: u32, p: UiNowPlayingPlan, art:
     BkHost.now_playing_sync(handle, surface, cfg, items.view_of(), options.view_of(), p.marks.view_of(), strs.view_of())
 }
 
-/// What a press in the full player says. One that was meant for a player that is gone says nothing.
-priv fn ui_now_note(mut inp: UiFrameInputs, ev: Event, surface: u32) {
-    if ev.d == 0u32 || ev.d != surface { return }
-    if ev.a == NOW_CLOSE { inp.cover_dismissed = true }
-    else { inp.now_events.push(UiNowEvent { what: ev.a, item: ev.b, option: ev.c, seconds: ev.x }) }
+// --- From the host ---
+
+/// A press in the full player. It says what the button said when it was pressed, in its turn among the other presses, also if
+/// the app has shown other buttons, a menu in another order or no player since. The slider and Close need the player to be there.
+priv fn ui_now_press<Msg: std.Clone>(mut presses: Vec<UiPress>, mut q: UiMsgQueue<Msg>, ev: Event, surface: u32) {
+    if ev.d == 0u32 { return }
+    let p = UiPress.none()
+    if ev.a == NOW_CLOSE || ev.a == NOW_SEEK {
+        if ev.d != surface { return }
+        p.cover_surface = surface
+        if ev.a == NOW_CLOSE { p.now_close = true } else { p.now_seek = .Some(UiNowSeek { seconds: ev.x, track: ev.mods }) }
+        presses.push(move p)
+        return
+    }
+    let said: Option<Msg> = .None
+    for m in q.now_messages {
+        if m.generation != ev.mods || m.surface != ev.d { continue }
+        for a in m.actions { if a.what == ev.a && a.item == ev.b && a.option == ev.c { said = .Some(a.msg.clone()) } }
+    }
+    let .Some(msg) = move said else { return }
+    q.now_presses.push_back(move msg)
+    p.now_action = true
+    presses.push(move p)
+}
+
+/// Every press the host still had when this poll began has been read, so those that come belong to the player that is shown.
+priv fn ui_now_caught_up<Msg: std.Storable>(mut q: UiMsgQueue<Msg>) {
+    let last = q.now_messages.len()
+    let i: u64 = 0u64
+    let keep: Vec<UiNowMessages<Msg>> = Vec.new()
+    let had = std.mem.take(mut q.now_messages)
+    for m in move had {
+        i += 1u64
+        if i == last { keep.push(move m) }
+    }
+    q.now_messages = move keep
+}
+
+/// Remembers what the player that was just shown says. Without a new one the last stays: a press in it may still come.
+priv fn ui_publish_now<Msg: std.Storable>(mut rt: UiWindowRuntime, mut q: UiMsgQueue<Msg>, move messages: Option<UiNowMessages<Msg>>) {
+    if !std.mem.replace(mut rt.now_shown, false) { return }
+    if move messages is .Some(m) {
+        m.generation = rt.now_generation
+        m.surface = rt.cover_surface
+        q.now_messages.push(move m)
+    }
 }

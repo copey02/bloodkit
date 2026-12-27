@@ -437,7 +437,7 @@
                         if (sheetNav.presentationController.presentedView) {
                             sheetNav.presentationController.presentedView.accessibilityViewIsModal = YES;
                         }
-                        UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, svc.bkSurfaceCanvas);
+                        UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, svc.bkNowPlaying.firstElement ?: svc.bkSurfaceCanvas);
                     }
                     if (zh && zh.sourceView) {
                         zh.sourceView.alpha = 0.0;

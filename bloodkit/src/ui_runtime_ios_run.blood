@@ -48,6 +48,9 @@ pub struct UiPress {
     pub accessory_action: i32 = -1i32
     pub sheet_surface: u32 = 0u32
     pub cover_surface: u32 = 0u32
+    pub now_action: bool = false
+    pub now_close: bool = false
+    pub now_seek: Option<UiNowSeek> = .None
     pub sheet_dismiss_owner: str = ""
     pub sheet_dismissed: bool = false
     /// One run of binding edits or a Return, in place of a tap.
@@ -114,6 +117,7 @@ priv fn ui_app_for_press<Msg: std.Storable>(mut q: UiMsgQueue<Msg>, inp: UiFrame
             q.accessory_presses = .Some(move pending)
         }
     }
+    if !inp.consumed && inp.now_action && q.now_presses.pop_front() is .Some(m) { app.emitted.push(move m) }
     app
 }
 
@@ -183,6 +187,12 @@ priv fn ui_give_press(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, p: UiPres
     if p.toolbar_action_id != 0u32 { inp.toolbar_action_id = p.toolbar_action_id }
     if p.menu_action_id != 0u32 { inp.menu_action_id = p.menu_action_id }
     if p.accessory_action >= 0i32 { inp.accessory_action = p.accessory_action }
+    if p.now_action { inp.now_action = true }
+    if p.now_seek is .Some(seek) { inp.now_seek = .Some(seek) }
+    if p.now_close {
+        inp.cover_dismissed = true
+        inp.cover_dismiss_owner = rt.cover_last_id.clone()
+    }
     if p.swipe_row_hash != 0u32 {
         inp.swipe_row_hash = p.swipe_row_hash
         inp.swipe_action_hash = p.swipe_action_hash
@@ -483,7 +493,7 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
             ui_accessory_press(mut presses, mut q, id, ev.c)
             continue
         }
-        if ev.kind == EV_NOW_PLAYING { ui_now_note(mut inp, ev, rt.cover_surface); continue }
+        if ev.kind == EV_NOW_PLAYING { ui_now_press(mut presses, mut q, ev, rt.cover_surface); continue }
         if ev.kind == EV_COVER_DISMISSED { inp.cover_dismissed = true; continue }
         if ui_take_photo_retry(mut rt, host.win.handle, ev) { continue }
         if ev.kind == EV_AX_PRESS {
@@ -624,6 +634,7 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
     ui_canvas_begin_frame(mut bx.rt)
     bx.timers.take_ticks(evs, mut bx.q)
     let (inp, presses) = ui_ios_collect_inputs(mut bx.rt, mut bx.q, bx.host, evs)
+    if evs.len() < WINDOW_POLL_EVENTS { ui_now_caught_up(mut bx.q) }
     if environment_changed && (presses.len() > 0u64 || bx.rt.waiting_presses.len() > 0u64) {
         ui_ios_recheck_owners(mut bx, inp, draw)
     }
@@ -793,6 +804,7 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
         }
         bx.rt.shown_surfaces.clear()
         ui_publish_accessory(mut bx.rt, mut bx.q, win_handle, move app_scope.accessory_messages)
+        ui_publish_now(mut bx.rt, mut bx.q, move app_scope.now_messages)
         bx.rt.tile_fill_only = false
         bx.rt.tile_dirty_sid = 0u32
         if !ui_tiles_are_short(mut bx.rt) { break }

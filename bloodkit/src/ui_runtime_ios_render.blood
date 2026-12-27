@@ -1845,7 +1845,9 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
     let sh_open = plan.sheet.open
     let sid = if sh_open { ui_ios_sheet_key(plan.sheet.id) } else { "" }
     let cid = if plan.cover.open { ui_ios_cover_key(plan.cover.id) } else { "" }
-    let cover_changed = rt.cover_last_id != cid
+    // A form cannot take the place of a full player, nor the other way round
+    let is_player = plan.cover.now_playing is .Some(_)
+    let cover_changed = rt.cover_last_id != cid || (plan.cover.open && rt.cover_was_open && rt.cover_is_player != is_player)
     let sheet_changed = rt.sheet_last_id != sid
     if !present {
         // Further background polls may follow before UIKit draws again. Retire input
@@ -1891,7 +1893,7 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
         ccfg.full_screen = true
         if plan.cover.zoom_from_accessory { hosted_sheet_set_zoom_from_accessory(mut ccfg) }
         ccfg.dismiss_disabled = !plan.cover.can_pull
-        ccfg.now_playing = plan.cover.now_playing is .Some(_)
+        ccfg.now_playing = is_player
         cover_ready = ios_sheet_begin(mut host.ctx, cid, ccfg, mut cov_open)
         if cover_ready {
             rt.cover_surface = host.ctx.surface_id
@@ -1901,7 +1903,9 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
             // UIKit and a Metal layer of its own show it. The canvas under them is not seen.
             let side = if host.win.width_pt < host.win.height_pt { host.win.width_pt } else { host.win.height_pt }
             let art = ui_load_photo_info(mut rt, host.win.handle, np.artwork_path, ui_photo_cover_px(side, side, host.win.scale)).0
-            ui_now_playing_sync(host.ctx.handle, rt.cover_surface, np, art, plan.cover.can_pull)
+            rt.now_generation = rt.now_generation.wrapping_add(1u32)
+            rt.now_shown = true
+            ui_now_playing_sync(host.ctx.handle, rt.cover_surface, rt.now_generation, np, art, plan.cover.can_pull)
             ctx_pop_surface_skip_present(mut host.ctx)
         } else if cover_ready && rt.canvas_again {
             ctx_pop_surface_skip_present(mut host.ctx)
@@ -1927,6 +1931,7 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
     rt.cover_was_open = cov_open
     // A completed pull still needs its ID for the next draw's dismissal message.
     rt.cover_last_id = move cid
+    rt.cover_is_player = is_player
     // Refresh the hit regions on a surviving cover before skipping the dismissed sheet.
     if rt.next_sheet_dismissed { return moving }
 

@@ -302,7 +302,7 @@ enum {
     BK_EV_AX_SHOW_MENU            = 65, // a: ax_id (VoiceOver's Show Menu, on a node with a context menu)
     BK_EV_COVER_DISMISSED         = 71, // Hosted full-window Now Playing cover closed via Close button or Escape
     BK_EV_SHEET_ACTION            = 72, // Mac form button or Escape (a=sheet_id, b=BK_SURFACE_*, d=surface)
-    BK_EV_NOW_PLAYING             = 73, // The iPhone's full player (a=BK_NOW_*, b=item id, c=option index, x=seconds, d=surface)
+    BK_EV_NOW_PLAYING             = 73, // The iPhone's full player (a=BK_NOW_*, b=item id, c=option index, x=seconds, d=surface, mods=generation, or track for a seek)
     BK_EV_REPEAT_TICK             = 69, // Native repeating timer fired (a=timer_id, d=window_handle)
     BK_EV_TIMER_FIRED             = 70, // One-shot cancellable timer fired (a=timer_id, d=window_handle)
     BK_EV_USER_MSG                = 66, // Thread-safe background wake message (a=tag_or_key_hash, b=arg, d=window_handle, text=UTF-8 payload)
@@ -607,6 +607,8 @@ enum { BK_NOW_KIND_BUTTON = 0, BK_NOW_KIND_MENU = 1, BK_NOW_KIND_ROUTE = 2, BK_N
 typedef struct BkNowPlayingConfig {
     uint32_t flags;             // BK_NOW_IS_PLAYING...
     uint32_t art_tex;           // 0 while there is none
+    uint32_t generation;        // goes back with every press, for what the buttons said when it was made
+    uint32_t track;             // goes back with a seek
     float    at_s, length_s;
     uint32_t title_off, title_len;
     uint32_t subtitle_off, subtitle_len;

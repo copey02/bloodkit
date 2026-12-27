@@ -327,6 +327,8 @@ static NSString *bk_now_spoken(double s) {
            strings:(const uint8_t *)strings length:(size_t)length;
 /// Back into the bar, then `done`. For when the app takes the player away.
 - (void)closeThen:(dispatch_block_t)done;
+/// What VoiceOver begins at.
+@property (nonatomic, readonly) UIView *firstElement;
 @end
 
 /// Where a finger that pulls the bar up is. The player takes over from it as soon as it is there.
@@ -356,7 +358,7 @@ static __weak BKIOSNowPlayingView *g_now_view;
     id<MTLTexture> _artNew, _artOld, _colNew, _colOld;
     double _artMix, _colorMix;
     // What it shows
-    uint32_t _flags, _surface;
+    uint32_t _flags, _surface, _generation, _track;
     uint64_t _itemsHash;
     double _length;
     UIButton *_grabber, *_note;
@@ -474,12 +476,14 @@ static __weak BKIOSNowPlayingView *g_now_view;
 }
 
 - (void)tell:(uint32_t)what item:(uint32_t)item option:(uint32_t)option seconds:(double)s {
+    if (_closed) return; // the app is taking it away
     BKIOSCanvasView *master = _master;
     BkWindowSlot *slot = master ? bk_slot_get(master.bkHandle) : NULL;
     if (!slot) return;
     BkEvent ev = {0};
     ev.kind = BK_EV_NOW_PLAYING;
     ev.a = what;
+    ev.mods = what == BK_NOW_SEEK ? _track : _generation;
     ev.b = item;
     ev.c = option;
     ev.d = _surface;
@@ -495,10 +499,11 @@ static __weak BKIOSNowPlayingView *g_now_view;
 - (void)tapSubtitle { [self tell:BK_NOW_SUBTITLE item:0u option:0u seconds:0.0]; }
 - (void)tapNote { [self tell:BK_NOW_NOTE item:0u option:0u seconds:0.0]; }
 - (void)tapItem:(UIView *)b { [self knock:UIImpactFeedbackStyleLight]; [self tell:BK_NOW_ITEM item:(uint32_t)b.tag option:0u seconds:0.0]; }
+- (UIView *)firstElement { return _title.label; }
 - (BOOL)accessibilityPerformEscape { [self tapClose]; return YES; }
 - (BOOL)accessibilityPerformMagicTap { [self tapPlay]; return YES; }
+/// The app hears of it, and takes the player away if it wants to.
 - (void)tapClose {
-    if ((_flags & BK_NOW_CAN_PULL) != 0u) { [self closeThen:nil]; return; }
     [self tell:BK_NOW_CLOSE item:0u option:0u seconds:0.0];
 }
 
@@ -511,6 +516,8 @@ static __weak BKIOSNowPlayingView *g_now_view;
 #define BK_NOW_STR(f) bk_hosted_str(strings, length, c->f##_off, c->f##_len)
     BOOL was = (_flags & BK_NOW_IS_PLAYING) != 0u, plays = (c->flags & BK_NOW_IS_PLAYING) != 0u;
     _flags = c->flags;
+    _generation = c->generation;
+    _track = c->track;
     _surface = _owner.bkSurfaceCanvas.bkSurfaceId;
     [_title setText:BK_NOW_STR(title) font:[self font:21.0 weight:UIFontWeightBold style:UIFontTextStyleTitle3] color:UIColor.whiteColor];
     NSString *sub = BK_NOW_STR(subtitle);
@@ -648,7 +655,7 @@ static __weak BKIOSNowPlayingView *g_now_view;
         UIView *v = nil;
         for (UIView *old in _itemViews) if ((uint32_t)old.tag == it->id) v = old;
         if (it->kind == BK_NOW_KIND_ROUTE) {
-            if (!v) v = [self makeRouteButton];
+            if (!v || [v isKindOfClass:BKIOSNowButton.class]) v = [self makeRouteButton];
             if (!v) continue;
             v.accessibilityLabel = label;
         } else {
@@ -664,10 +671,10 @@ static __weak BKIOSNowPlayingView *g_now_view;
             b.enabled = (it->flags & 2u) == 0u;
             b.accessibilityLabel = label;
             b.accessibilityValue = text;
-            if (it->kind == BK_NOW_KIND_MENU) {
-                b.menu = [self menuFor:it options:options count:optionCount strings:strings length:length];
-                b.showsMenuAsPrimaryAction = YES;
-            }
+            b.accessibilityTraits = UIAccessibilityTraitButton | (b.lit ? UIAccessibilityTraitSelected : 0) | (b.enabled ? 0 : UIAccessibilityTraitNotEnabled);
+            BOOL menu = it->kind == BK_NOW_KIND_MENU; // the same id may have been the other kind
+            b.menu = menu ? [self menuFor:it options:options count:optionCount strings:strings length:length] : nil;
+            b.showsMenuAsPrimaryAction = menu;
             v = b;
         }
         v.tag = (NSInteger)it->id;
@@ -738,17 +745,17 @@ static uint8_t *bk_now_pixels(CGImageRef img, size_t side) {
     CGContextRelease(ctx);
     return px;
 }
-static id<MTLTexture> bk_now_texture(id<MTLCommandQueue> queue, const uint8_t *px, size_t side) {
+static id<MTLTexture> bk_now_texture(id<MTLDevice> device, const uint8_t *px, size_t side) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:side height:side mipmapped:NO];
     d.usage = MTLTextureUsageShaderRead;
     d.storageMode = MTLStorageModeShared;
-    id<MTLTexture> t = [queue.device newTextureWithDescriptor:d];
+    id<MTLTexture> t = [device newTextureWithDescriptor:d];
     [t replaceRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:0 withBytes:px bytesPerRow:side * 4];
     return t;
 }
 /// The middle square of a picture, with smaller copies of itself so that it stays calm while it grows. Made without the GPU:
 /// an episode ends and its artwork changes while the screen is off, and iOS ends an app that uses the GPU then.
-static id<MTLTexture> bk_now_square(id<MTLCommandQueue> queue, id<MTLTexture> from) {
+static id<MTLTexture> bk_now_square(id<MTLDevice> device, id<MTLTexture> from) {
     MTLPixelFormat f = from.pixelFormat;
     if (f != MTLPixelFormatBGRA8Unorm && f != MTLPixelFormatBGRA8Unorm_sRGB && f != MTLPixelFormatRGBA8Unorm && f != MTLPixelFormatRGBA8Unorm_sRGB) return nil;
     NSUInteger side = from.width < from.height ? from.width : from.height;
@@ -756,7 +763,7 @@ static id<MTLTexture> bk_now_square(id<MTLCommandQueue> queue, id<MTLTexture> fr
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:side height:side mipmapped:YES];
     d.usage = MTLTextureUsageShaderRead;
     d.storageMode = MTLStorageModeShared;
-    id<MTLTexture> t = [queue.device newTextureWithDescriptor:d];
+    id<MTLTexture> t = [device newTextureWithDescriptor:d];
     uint8_t *px = t ? malloc(side * side * 4) : NULL;
     if (!px) return nil;
     [from getBytes:px bytesPerRow:side * 4 fromRegion:MTLRegionMake2D((from.width - side) / 2, (from.height - side) / 2, side, side) mipmapLevel:0];
@@ -817,7 +824,7 @@ static void bk_now_soften(uint8_t *px, size_t side) {
 enum { BK_NOW_SMALL = 48 };
 
 /// Dark, with a breath of the app's own colour: for an episode without a picture, and for a picture that cannot be read.
-- (id<MTLTexture>)plainColours:(id<MTLCommandQueue>)queue {
+- (id<MTLTexture>)plainColours:(id<MTLDevice>)device {
     CGFloat r = 0.5, g = 0.5, b = 0.5, a = 1.0;
     [[self.tintColor resolvedColorWithTraitCollection:self.traitCollection] getRed:&r green:&g blue:&b alpha:&a];
     uint8_t px[BK_NOW_SMALL * BK_NOW_SMALL * 4];
@@ -825,7 +832,7 @@ enum { BK_NOW_SMALL = 48 };
         CGFloat k = 0.10 + 0.22 * (CGFloat)(i / BK_NOW_SMALL) / (CGFloat)BK_NOW_SMALL;
         px[i * 4] = (uint8_t)(255 * (0.08 + b * k)); px[i * 4 + 1] = (uint8_t)(255 * (0.08 + g * k)); px[i * 4 + 2] = (uint8_t)(255 * (0.08 + r * k)); px[i * 4 + 3] = 255;
     }
-    return bk_now_texture(queue, px, BK_NOW_SMALL);
+    return bk_now_texture(device, px, BK_NOW_SMALL);
 }
 
 - (void)takeArtwork:(uint32_t)tex {
@@ -836,17 +843,19 @@ enum { BK_NOW_SMALL = 48 };
     // Another picture can be given the number of one that was let go. One that is only gone stays as it is shown.
     if (_colNew && tex == _artTex && (!from || from == _artSeen)) return;
     id<MTLCommandQueue> queue = nil;
-    if (!bk_metal_now_playing_pipeline(&queue)) return;
+    (void)bk_metal_now_playing_pipeline(&queue);
+    id<MTLDevice> device = queue.device;
+    if (!device) return;
     _artTex = tex;
     _artSeen = _artNext = from;
     _artAsk++;
     _artTries = 0;
-    if (!from) [self showArt:nil colours:[self plainColours:queue]];
-    else [self makeArt:queue];
+    if (!from) [self showArt:nil colours:[self plainColours:device]];
+    else [self makeArt:device];
 }
 
 /// Makes what is asked for last. One picture is made at a time, and those that were passed over meanwhile never are.
-- (void)makeArt:(id<MTLCommandQueue>)queue {
+- (void)makeArt:(id<MTLDevice>)device {
     id<MTLTexture> from = _artNext;
     if (_artBusy || !from) return;
     _artBusy = YES;
@@ -859,32 +868,32 @@ enum { BK_NOW_SMALL = 48 };
         id<MTLTexture> art = nil, colours = nil;
         if (soft) {
             bk_now_soften(soft, BK_NOW_SMALL);
-            colours = bk_now_texture(queue, soft, BK_NOW_SMALL);
-            art = colours ? bk_now_square(queue, from) : nil;
+            colours = bk_now_texture(device, soft, BK_NOW_SMALL);
+            art = colours ? bk_now_square(device, from) : nil;
             free(soft);
         }
-        dispatch_block_t show = ^{ [weakSelf madeArt:art colours:colours ask:ask queue:queue]; };
+        dispatch_block_t show = ^{ [weakSelf madeArt:art colours:colours ask:ask device:device]; };
         if (NSThread.isMainThread) show(); else dispatch_async(dispatch_get_main_queue(), show);
     };
     // The first has to be there before anything moves. One that comes later must not hold up what moves.
     if (!_colNew) work(); else dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), work);
 }
 
-- (void)madeArt:(id<MTLTexture>)art colours:(id<MTLTexture>)colours ask:(uint32_t)ask queue:(id<MTLCommandQueue>)queue {
+- (void)madeArt:(id<MTLTexture>)art colours:(id<MTLTexture>)colours ask:(uint32_t)ask device:(id<MTLDevice>)device {
     _artBusy = NO;
-    if (ask != _artAsk) { [self makeArt:queue]; return; }
+    if (ask != _artAsk) { [self makeArt:device]; return; }
     if (art) {
         _artNext = nil;
         [self showArt:art colours:colours];
         return;
     }
     // Short of memory, most likely. The last episode's picture would be wrong, so none is shown until it works.
-    if (_artTries == 0) [self showArt:nil colours:[self plainColours:queue]];
+    if (_artTries == 0) [self showArt:nil colours:[self plainColours:device]];
     if (++_artTries > 3) { _artNext = nil; return; }
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)_artTries * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         BKIOSNowPlayingView *s = weakSelf;
-        if (s && s->_artAsk == ask) [s makeArt:queue];
+        if (s && s->_artAsk == ask) [s makeArt:device];
     });
 }
 
@@ -999,6 +1008,7 @@ enum { BK_NOW_SMALL = 48 };
 
     CGFloat px = self.window ? self.window.screen.scale : self.traitCollection.displayScale;
     CGSize ds = CGSizeMake(ceil(b.size.width * px), ceil(b.size.height * px));
+    BOOL sized = NO;
     if (!CGRectEqualToRect(_metal.frame, b) || !CGSizeEqualToSize(_metal.drawableSize, ds)) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -1006,9 +1016,11 @@ enum { BK_NOW_SMALL = 48 };
         _metal.contentsScale = px;
         _metal.drawableSize = ds;
         [CATransaction commit];
+        sized = YES;
     }
     [self place];
-    [self draw];
+    // While it moves the next frame draws it anyway, and each drawing waits for the GPU's turn
+    if (sized || !_link || _link.paused) [self draw];
 }
 - (void)safeAreaInsetsDidChange { [super safeAreaInsetsDidChange]; [self setNeedsLayout]; }
 
@@ -1254,6 +1266,8 @@ enum { BK_NOW_SMALL = 48 };
     bk_spring_step(&_press, [self restingSize], calm ? 0.2 : 0.46, calm ? 1.0 : 0.66, dt);
     _artMix = fmin(1.0, _artMix + dt / 0.35);
     _colorMix = fmin(1.0, _colorMix + dt / 0.9);
+    if (_artMix >= 1.0) _artOld = nil;
+    if (_colorMix >= 1.0) _colOld = nil;
 
     BOOL there = _open && !_dragging && bk_spring_rests(_top, 1.0) && bk_spring_rests(_side, 1.0) && bk_spring_rests(_bottom, 1.0) && bk_spring_rests(_artAt, 1.0) && bk_spring_rests(_flood, 1.0);
     BOOL rests = there && bk_spring_rests(_press, [self restingSize]) && _artMix >= 1.0 && _colorMix >= 1.0;
@@ -1300,8 +1314,10 @@ enum { BK_NOW_SMALL = 48 };
     }];
 }
 
+/// The app took it away. `done` is called once, also if a finger is closing it already.
 - (void)closeThen:(dispatch_block_t)done {
     _closed = [done copy];
+    self.userInteractionEnabled = NO;
     // The bar may be another size than it was, or say something else
     [self findBar];
     [self takeWords];
@@ -1334,10 +1350,12 @@ enum { BK_NOW_SMALL = 48 };
     _top.v = fmin(9.0, fmax(-9.0, v));
     // A short flick is enough, either way
     _open = _top.x + _top.v * 0.14 > (_dragFrom < 0.5 ? 0.24 : 0.70);
-    if (_open && _closed) _open = NO; // the app already took it away
+    if ((_flags & BK_NOW_CAN_PULL) == 0u) _open = YES; // a short pull at the bar opened it all the same
+    if (_closed) _open = NO; // the app already took it away
     [self wake];
 }
 - (void)pull:(UIPanGestureRecognizer *)g {
+    if (_closed) return;
     double way = fmax(120.0, _bar.origin.y);
     double v = -[g velocityInView:self].y / way;
     switch (g.state) {

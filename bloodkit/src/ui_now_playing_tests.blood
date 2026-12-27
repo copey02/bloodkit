@@ -34,41 +34,69 @@ priv fn now_draw(mut app: App<NowMsg>) {
     }
 }
 
-priv fn now_phone(events: [UiNowEvent], consumed: bool) -> App<NowMsg> {
+priv fn now_phone(seek: Option<UiNowSeek>, consumed: bool) -> App<NowMsg> {
     let app = App.for_test<NowMsg>()
     app.inputs.platform = PLATFORM_IOS
     app.inputs.consumed = consumed
-    for e in events { app.inputs.now_events.push(e) }
+    app.inputs.now_seek = seek
     now_draw(mut app)
     move app
 }
 
-priv fn now_item(id: str, option: u32) -> UiNowEvent { UiNowEvent { what: NOW_ITEM, item: fnv1a_u32(id), option } }
+priv fn now_event(what: u32, item: str, option: u32, generation: u32) -> Event {
+    let ev = Event.zero()
+    ev.kind = EV_NOW_PLAYING
+    ev.a = what
+    if !item.is_empty() { ev.b = fnv1a_u32(item) }
+    ev.c = option
+    ev.d = 5u32
+    ev.mods = generation
+    ev
+}
 
-test "the full player says once what was pressed in it" {
-    let cases: Vec<(UiNowEvent, NowMsg)> = [
-        (UiNowEvent { what: NOW_PLAY }, .Toggle)
-        (UiNowEvent { what: NOW_BACK }, .Back)
-        (UiNowEvent { what: NOW_FORWARD }, .Forward)
-        (UiNowEvent { what: NOW_SUBTITLE }, .Album)
-        (UiNowEvent { what: NOW_NOTE }, .Undo)
-        (UiNowEvent { what: NOW_SEEK, seconds: 72.5 }, .Seek(72.5))
-        (now_item("lyrics", 0u32), .Lyrics)
-        (now_item("speed", 2u32), .Speed(200))
-        (now_item("more", 0u32), .Share)
+test "every button and option of the full player says its own" {
+    let app = now_phone(.None, false)
+    assert app.emitted.is_empty()
+    let .Some(m) = app.now_messages.take() else { assert false; return }
+    m.generation = 7u32
+    m.surface = 5u32
+    let q = UiMsgQueue.new<NowMsg>()
+    q.now_messages.push(move m)
+    let cases: Vec<(Event, NowMsg)> = [
+        (now_event(NOW_PLAY, "", 0u32, 7u32), .Toggle)
+        (now_event(NOW_BACK, "", 0u32, 7u32), .Back)
+        (now_event(NOW_FORWARD, "", 0u32, 7u32), .Forward)
+        (now_event(NOW_SUBTITLE, "", 0u32, 7u32), .Album)
+        (now_event(NOW_NOTE, "", 0u32, 7u32), .Undo)
+        (now_event(NOW_ITEM, "lyrics", 0u32, 7u32), .Lyrics)
+        (now_event(NOW_ITEM, "speed", 2u32, 7u32), .Speed(200))
+        (now_event(NOW_ITEM, "more", 0u32, 7u32), .Share)
     ]
-    for (e, said) in cases {
-        let app = now_phone([e], false)
-        assert app.emitted.len() == 1 && app.emitted[0] == said
-        // A frame drawn a second time has the same input, and must not say it again.
-        assert now_phone([e], true).emitted.is_empty()
+    for (ev, said) in cases {
+        let presses: Vec<UiPress> = []
+        ui_now_press(mut presses, mut q, ev, 5u32)
+        assert presses.len() == 1 && presses[0].now_action && q.now_presses.pop_front() == .Some(said)
     }
-    assert now_phone([], false).emitted.is_empty()
-    assert now_phone([now_item("speed", 9u32), now_item("gone", 0u32)], false).emitted.is_empty()
+    // No such option, no such button, and a player nobody remembers
+    for ev in [now_event(NOW_ITEM, "speed", 9u32, 7u32), now_event(NOW_ITEM, "gone", 0u32, 7u32), now_event(NOW_PLAY, "", 0u32, 6u32)] {
+        let presses: Vec<UiPress> = []
+        ui_now_press(mut presses, mut q, ev, 5u32)
+        assert presses.is_empty() && q.now_presses.is_empty()
+    }
+}
+
+test "a place on the slider counts once, and only for what played then" {
+    let .Some(plan) = now_phone(.None, false).plan.cover.now_playing else { assert false; return }
+    let seek = UiNowSeek { seconds: 72.5, track: ui_now_track(plan) }
+    let app = now_phone(.Some(seek), false)
+    assert app.emitted.len() == 1 && app.emitted[0] == .Seek(72.5)
+    // A frame drawn a second time has the same input, and must not say it again.
+    assert now_phone(.Some(seek), true).emitted.is_empty()
+    assert now_phone(.Some(UiNowSeek { seconds: 72.5, track: 1u32 }), false).emitted.is_empty()
 }
 
 test "the full player's plan has what was asked for and no form" {
-    let app = now_phone([], false)
+    let app = now_phone(.None, false)
     assert app.plan.cover.open && app.plan.cover.can_pull && app.plan.cover.form_sections.is_empty()
     let .Some(p) = app.plan.cover.now_playing else { assert false; return }
     assert p.title == "Song" && p.subtitle_taps && p.playing && p.can_seek && p.volume
@@ -81,47 +109,111 @@ test "the full player's plan has what was asked for and no form" {
     assert speeds[0].checked && !speeds[1].checked
 }
 
-test "a press counts only for the player that is open" {
-    let inp = UiFrameInputs.empty()
-    let ev = Event.zero()
-    ev.kind = EV_NOW_PLAYING
-    ev.a = NOW_SEEK
-    ev.x = 12.0
-    ui_now_note(mut inp, ev, 0u32)
-    ev.d = 5u32
-    ui_now_note(mut inp, ev, 0u32)
-    ui_now_note(mut inp, ev, 6u32)
-    assert inp.now_events.is_empty()
-    ui_now_note(mut inp, ev, 5u32)
-    assert inp.now_events.len() == 1 && inp.now_events[0].seconds == 12.0 && !inp.cover_dismissed
-    ev.a = NOW_CLOSE
-    ui_now_note(mut inp, ev, 5u32)
-    assert inp.now_events.len() == 1 && inp.cover_dismissed
+test "the slider and Close count only for the player that is open" {
+    let q = UiMsgQueue.new<NowMsg>()
+    for what in [NOW_SEEK, NOW_CLOSE] {
+        let ev = now_event(what, "", 0u32, 3u32)
+        ev.x = 12.0
+        let presses: Vec<UiPress> = []
+        ui_now_press(mut presses, mut q, ev, 6u32)
+        ev.d = 0u32
+        ui_now_press(mut presses, mut q, ev, 0u32)
+        assert presses.is_empty()
+        ev.d = 5u32
+        ui_now_press(mut presses, mut q, ev, 5u32)
+        assert presses.len() == 1 && presses[0].cover_surface == 5u32 && presses[0].now_close == (what == NOW_CLOSE)
+        if what == NOW_SEEK { assert presses[0].now_seek == .Some(UiNowSeek { seconds: 12.0, track: 3u32 }) }
+    }
 }
 
 priv fn now_scene_draw(mut seen: str, mut open: str, mut app: App<str>) {
     app.page("root", "Test") { _ => }
-    if open == "open" { app.cover("now") { c => c.now_playing { n => n.play_button(false, "play") } } }
+    if open.is_empty() { return }
+    let later = open == "later"
+    app.cover("now") { c =>
+        c.on_dismiss("close")
+        if open == "form" { c.form { _ => }; return }
+        c.now_playing { n =>
+            n.title(open)
+            n.position(0.0, 100.0) { at => "seek $at" }
+            n.back_button("backward", "Back", "back")
+            n.play_button(false, "play")
+            n.forward_button("forward", "Next", if later { "next later" } else { "next" })
+            n.menu("speed", "", "1×", "Speed", false) { m =>
+                // The same places say something else by then
+                if later { m.option("New", "", false, "new") }
+                m.option("Slow", "", false, "slow")
+                m.option("Fast", "", false, "fast")
+            }
+        }
+    }
 }
 
-test "a press reaches the app from the iPhone's events" {
+priv fn now_scene_on(mut seen: str, mut open: str, move msg: str, mut fx: Effects<str>) {
+    seen = "${seen}/${msg}"
+    if msg == "close" { open = "" }
+}
+
+test "presses in the full player keep their number, their order and what they said" {
     provide { BkHost } {
         let bx = media_bar_scene()
         defer { window_destroy(bx.host.win) }
-        bx.win_state = "open"
-        let _ = ui_ios_frame(mut bx, [], now_scene_draw, media_bar_on)
-        let before = bx.data.clone()
-        bx.rt.cover_surface = 9u32
-        let ev = Event.zero()
-        ev.kind = EV_NOW_PLAYING
-        ev.a = NOW_PLAY
-        ev.d = 8u32
-        let _ = ui_ios_frame(mut bx, [ev], now_scene_draw, media_bar_on)
-        assert bx.data == before
-        bx.rt.cover_surface = 9u32
-        ev.d = 9u32
-        let _ = ui_ios_frame(mut bx, [ev], now_scene_draw, media_bar_on)
-        assert bx.data != before && bx.data.contains("play")
+        bx.win_state = "now"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw, now_scene_on)
+        bx.rt.cover_surface = 5u32
+        let app = App.for_test<str>()
+        app.inputs.platform = PLATFORM_IOS
+        now_scene_draw(mut bx.data, mut bx.win_state, mut app)
+        let .Some(shown) = app.now_messages.take() else { assert false; return }
+        shown.generation = 1u32
+        shown.surface = 5u32
+        bx.q.now_messages = [move shown]
+        let next = now_event(NOW_FORWARD, "", 0u32, 1u32)
+        let batch = [next.clone(), next.clone(), now_event(NOW_BACK, "", 0u32, 1u32), now_event(NOW_ITEM, "speed", 1u32, 1u32), now_event(NOW_PLAY, "", 0u32, 1u32)]
+        let wants = ui_ios_frame(mut bx, batch, now_scene_draw, now_scene_on)
+        assert bx.data == "/next"
+        bx.win_state = "later"
+        for _ in 1..batch.len() {
+            assert (wants & IOS_REQ_WANTS_FRAME) != 0u32
+            wants = ui_ios_frame(mut bx, [], now_scene_draw, now_scene_on)
+        }
+        assert bx.data == "/next/next/back/fast/play"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw, now_scene_on)
+        assert bx.data == "/next/next/back/fast/play" && bx.q.now_presses.is_empty()
+    }
+}
+
+test "what an earlier draw said is kept until the host has nothing older" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Now", "dev.bloodkit.test.now")
+        let q = UiMsgQueue.new<str>()
+        for i in 1u32..4u32 {
+            rt.now_shown = true
+            rt.now_generation = i
+            rt.cover_surface = 5u32
+            ui_publish_now(mut rt, mut q, .Some(UiNowMessages { actions: [UiNowAction { what: NOW_PLAY, item: 0u32, option: 0u32, msg: "$i" }] }))
+            // A draw whose player did not reach the host says nothing about it
+            ui_publish_now(mut rt, mut q, .Some(UiNowMessages { actions: [] }))
+        }
+        assert q.now_messages.len() == 3
+        let presses: Vec<UiPress> = []
+        ui_now_press(mut presses, mut q, now_event(NOW_PLAY, "", 0u32, 1u32), 0u32)
+        assert q.now_presses.pop_front() == .Some("1")
+        ui_now_caught_up(mut q)
+        assert q.now_messages.len() == 1 && q.now_messages[0].generation == 3u32
+    }
+}
+
+test "a form in the place of a full player is a cover of its own" {
+    provide { BkHost } {
+        let bx = media_bar_scene()
+        defer { window_destroy(bx.host.win) }
+        bx.win_state = "now"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw, now_scene_on)
+        assert bx.rt.cover_is_player && bx.rt.cover_was_open
+        bx.win_state = "form"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw, now_scene_on)
+        assert !bx.rt.cover_is_player && bx.data.is_empty()
     }
 }
 
@@ -133,9 +225,28 @@ test "on the Mac a form stands in for the full player" {
     // What plays comes first, then the slider and the menus in the order they were given
     assert cover.form_sections.len() == 4
     let first = cover.form_sections[0]
-    assert first.title == "Song" && first.footer == "Album"
+    assert first.title == "Song" && first.footer == ""
+    assert first.controls[0].id.contains("now/subtitle") && first.controls[0].label == "Album"
     let row = first.controls[first.controls.len() - 1].buttons.clone()
     let ids: Vec<str> = []
     for b in row { ids.push(b.id.clone()) }
     assert ids == ["now/back", "now/play", "now/forward", "now/note", "lyrics"]
+}
+
+test "on the Mac the slider says a place when it is let go, however small the step" {
+    let at = now_mac_slider()
+    for (held, value, says) in [(true, 0.5f32, 0u64), (false, 0.151, 1), (false, 0.5, 1)] {
+        let app = App.for_test<NowMsg>()
+        app.inputs.ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(at), kind: NCTL_KIND_SLIDER, int_val: 0i64, f32_val: value, f64_val: value.to_f64(), color_val: Color.clear(), held })
+        now_draw(mut app)
+        assert app.emitted.len() == says
+        if says == 1 { assert app.emitted[0] == .Seek(value * 200.0) }
+    }
+}
+
+priv fn now_mac_slider() -> str {
+    let app = App.for_test<NowMsg>()
+    now_draw(mut app)
+    for s in app.plan.cover.form_sections { for c in s.controls { if c.id.contains("now/at") { return c.id.clone() } } }
+    ""
 }
