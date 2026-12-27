@@ -16,6 +16,7 @@ BUNDLE_ID="dev.bloodkit.app"
 OUT_ROOT="$ROOT/build"
 ACCENT=""
 DO_RUN=0
+SMALL=0
 DEV=""
 
 while [[ $# -gt 0 ]]; do
@@ -27,15 +28,22 @@ while [[ $# -gt 0 ]]; do
         --out-dir) OUT_ROOT="$2"; shift 2 ;;
         --accent) ACCENT="$2"; shift 2 ;;
         --run) DO_RUN=1; shift ;;
+        --small) SMALL=1; shift ;;
         # For dev.sh, in its own copy of the code: keeps the bundle and only puts the new binary in it.
         --dev|--dev-release) DEV="$1"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--bundle-id id] [--out-dir dir] [--accent RRGGBB[,DARK_RRGGBB]] [--run]"
+            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--bundle-id id] [--out-dir dir] [--accent RRGGBB[,DARK_RRGGBB]] [--small] [--run]"
+            echo "  --small  Optimize Blood code for size instead of speed."
             exit 0
             ;;
         *) echo "Unknown arg: $1" >&2; exit 1 ;;
     esac
 done
+
+if [[ "$SMALL" -eq 1 && "$DEV" == "--dev" ]]; then
+    echo "error: --small is for release builds and can't be combined with --dev" >&2
+    exit 2
+fi
 
 source "$ROOT/scripts/app-metadata.sh"
 bk_check_app_identity "$APP_NAME" "$BUNDLE_ID"
@@ -77,6 +85,7 @@ case "$(printf '%s' "$APP_NAME" | tr '[:upper:]' '[:lower:]')" in
 esac
 echo "[1/2] Building macOS binary '$ENTRY' -> $BIN_OUT..."
 OPT=(--opt 3 --lto thin)
+if [[ "$SMALL" -eq 1 ]]; then OPT=(--opt z --lto full); fi
 if [[ "$DEV" == "--dev" ]]; then OPT=(--opt 0); fi
 # Keep the executable in sync with bundle-app.sh even when the shell exports a newer target.
 MACOSX_DEPLOYMENT_TARGET=15.0 "$BLOOD" build "$ENTRY" --release "${OPT[@]}" -o "$BIN_OUT"

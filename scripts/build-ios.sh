@@ -37,6 +37,7 @@ ACCENT=""
 OUT_ROOT="$ROOT/build"
 DO_RUN=0
 UDID=""
+SMALL=0
 DEV=""
 
 while [[ $# -gt 0 ]]; do
@@ -68,6 +69,7 @@ while [[ $# -gt 0 ]]; do
         --archive) ARCHIVE=1; MODE="device"; shift ;;
         --bloodkit-dir) BLOODKIT_DIR="$2"; shift 2 ;;
         --run) DO_RUN=1; shift ;;
+        --small) SMALL=1; shift ;;
         --udid)
             if [[ -z "${2:-}" || "$2" == --* ]]; then
                 echo "error: --udid requires a simulator UDID" >&2
@@ -77,8 +79,9 @@ while [[ $# -gt 0 ]]; do
         # For dev.sh, in its own copy of the code: keeps the bundle and the compiled host files that are still good.
         --dev|--dev-release) DEV="$1"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--display-name Label] [--bundle-id id] [--sim|--device] [--background-audio] [--icon path] [--accent RRGGBB[,DARK_RRGGBB]] [--version X.Y] [--build N] [--entitlements file] [--out-dir dir] [--run [--udid UDID]]"
+            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--display-name Label] [--bundle-id id] [--sim|--device] [--background-audio] [--icon path] [--accent RRGGBB[,DARK_RRGGBB]] [--version X.Y] [--build N] [--entitlements file] [--out-dir dir] [--small] [--run [--udid UDID]]"
             echo "  --background-audio  Declare the audio background mode in Info.plist."
+            echo "  --small             Optimize Blood code for size instead of speed."
             exit 0
             ;;
         *) echo "Unknown arg: $1" >&2; exit 1 ;;
@@ -87,6 +90,11 @@ done
 
 if [[ -n "$UDID" && ( "$MODE" != "sim" || "$DO_RUN" != 1 ) ]]; then
     echo "error: --udid is only for simulator runs (--run --sim)" >&2
+    exit 2
+fi
+
+if [[ "$SMALL" -eq 1 && "$DEV" == "--dev" ]]; then
+    echo "error: --small is for release builds and can't be combined with --dev" >&2
     exit 2
 fi
 
@@ -176,12 +184,13 @@ if ! "$ROOT/scripts/compile-metallib.sh" --check --bloodkit-dir "$BLOODKIT_DIR" 
 fi
 
 echo "[2/6] Cross-compiling Blood entry '$ENTRY' -> staticlib ($TARGET)..."
-OPT=()
+OPT=(--opt 3 --lto off)
+if [[ "$SMALL" -eq 1 ]]; then OPT=(--opt z --lto full); fi
 if [[ "$DEV" == "--dev" ]]; then OPT=(--opt 0); fi
 # Debug info for the dSYM. It is stripped from the app itself.
 DEBUG_INFO=()
 if [[ "$ARCHIVE" -eq 1 ]]; then OPT+=(--symbols); DEBUG_INFO=(-g); fi
-"$BLOOD" build "$ENTRY" --release ${OPT[@]+"${OPT[@]}"} --target "$TARGET" --emit staticlib -o "$OUT_DIR/libapp.a"
+"$BLOOD" build "$ENTRY" --release "${OPT[@]}" --target "$TARGET" --emit staticlib -o "$OUT_DIR/libapp.a"
 
 echo "[3/6] Compiling BloodKit Metal 3.1 + UIKit native host (0 warnings)..."
 HOST_FILES=(mac/bloodkit_metal.m ios/bloodkit_uikit.m mac/bloodkit_audio.m mac/bloodkit_net.m mac/bloodkit_dev.m)
@@ -229,10 +238,14 @@ for f in "${HOST_FILES[@]}"; do
         -o "$obj"
 done
 
+# Full LTO leaves Blood's code generation to the linker. Keep its object file, or the dSYM has no lines of Blood.
+LTO_OBJ=()
+if [[ "$ARCHIVE" -eq 1 && "$SMALL" -eq 1 ]]; then LTO_OBJ=(-Xlinker -object_path_lto -Xlinker "$OUT_DIR/lto.o"); fi
+
 echo "[4/6] Linking ${APP_NAME}.app ($TARGET)..."
 xcrun -sdk "$SDK" clang \
     -arch arm64 -target "$TARGET" \
-    -fobjc-arc -O2 -Wl,-dead_strip \
+    -fobjc-arc -O2 -Wl,-dead_strip ${LTO_OBJ[@]+"${LTO_OBJ[@]}"} \
     "${HOST_OBJS[@]}" \
     "$OUT_DIR/libapp.a" \
     -framework UIKit \

@@ -33,7 +33,7 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 
 # bk archive ios: input validation, archive replacement, privacy and stubbed export/upload. No Apple account, simulator or windows
 ./scripts/test-ios-archive.sh               # Also an app without options, and awkward app names
-./scripts/test-ios-archive.sh --quick       # One real archive, as on pull requests
+./scripts/test-ios-archive.sh --quick       # One real archive and one with --small, as on pull requests
 
 # A booted iOS Simulator
 ./scripts/test-ios-swipe-scroll-sim.sh            # Swipe rows, scroll, VoiceOver, and split selection

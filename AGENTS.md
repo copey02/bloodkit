@@ -46,6 +46,7 @@ cd ../my-app
 - **One build at a time per workspace.** Overlapping `blood build` calls can fail with `source was superseded by a newer owner`. `bk dev` builds into a private copy under `build/.dev/`.
 - **Simulator selection:** without `--udid`, `run ios` prefers a booted ordinary iPhone, then any other booted simulator, or boots an available iPhone. Use `./bin/bk doctor` to list simulator UDIDs.
 - **App naming & options:** quote names with spaces (`./bin/bk new "Field Notes" com.example.notes ../notes`). Pass `--accent RRGGBB[,DARK_RRGGBB]` for an asset-catalog accent, and `--background-audio` for iOS background audio playback.
+- **Smaller releases:** `--small` on `build`, `run` or `archive ios` uses `--opt z --lto full` for Blood code (not with `--dev`). It disables loop unrolling, so hot numeric loops that index small stack arrays (e.g. 4-element SIMD accumulators) can regress heavily. Write them as scalar variables and measure.
 - **Dev reload state:** `bk dev` preserves window frame, sidebar/inspector state, scroll positions, and bound `active_destination`, `nav_path`, `p.search`, `c.sort`, and `c.with_selection`. Use `fx.save_win_state` for extra `Win` state, `--reset-state` to clear it, or `BK_DEV_WARN=0` to silence dev ID warnings.
 - **Offline vendoring:** generated apps use `vendor/bloodkit` with real `.Path` directories inside the workspace (no symlinks or `../`).
 

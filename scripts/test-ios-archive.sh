@@ -3,7 +3,7 @@
 # Works offline, without an Apple account, a simulator or a window.
 #
 # Usage: ./scripts/test-ios-archive.sh [--quick]
-#   --quick   builds one archive. Without it, also an app without the options, one named like a file in its bundle,
+#   --quick   builds one archive, and one with --small. Without it, also an app without the options, one named like a file in its bundle,
 #             one with a dot in front, and plain builds.
 set -euo pipefail
 
@@ -185,6 +185,7 @@ for bad in broken word array; do
         "${V[@]}" "${B[@]}" "${I[@]}" --entitlements "$TMP/$bad.plist"
 done
 refuse "simulator" "without --sim" "${V[@]}" "${B[@]}" "${I[@]}" --sim
+refuse "small dev build" "without --dev" "${V[@]}" "${B[@]}" "${I[@]}" --small --dev
 refuse "run" "without --run" "${V[@]}" "${B[@]}" "${I[@]}" --run
 
 VALID=("${V[@]}" "${B[@]}" "${I[@]}")
@@ -491,6 +492,28 @@ same "failed export hides key details and preserves IPA" "$(cat "$IPA")" "old IP
 distribute export missing
 same "missing export preserves IPA" "$(cat "$IPA")" "old IPA"
 mv "$TMP/real-build" scripts/build-ios.sh
+
+# --- A smaller archive ---
+
+./bin/bk archive ios "${VALID[@]}" --small --out-dir ../small > "$TMP/small.log" 2>&1 || { cat "$TMP/small.log"; fail "archive --small"; }
+SMALL_BIN="$TMP/small/Field Notes.xcarchive/Products/Applications/Field Notes.app/Field Notes"
+SMALL_DSYM="$TMP/small/Field Notes.xcarchive/dSYMs/Field Notes.dSYM"
+default_size="$(stat -f %z "$STUB/app/Field Notes")" small_size="$(stat -f %z "$SMALL_BIN")"
+[[ "$small_size" -lt $((default_size * 95 / 100)) ]] || fail "--small: $small_size bytes, default: $default_size"
+ok "--small is at least 5% smaller, both stripped ($small_size < $default_size bytes)"
+UUID="$(xcrun dwarfdump --uuid "$SMALL_BIN" | awk '{ print $2 }')"
+[[ -n "$UUID" ]] || fail "--small: the app has no UUID"
+same "--small: dSYM UUID" "$(xcrun dwarfdump --uuid "$SMALL_DSYM" | awk '{ print $2 }')" "$UUID"
+xcrun dwarfdump --show-sources "$SMALL_DSYM" > "$TMP/sources"
+for source in state.blood bloodkit_uikit.m; do
+    grep -qF "$source" "$TMP/sources" || fail "--small: the dSYM doesn't know $source"
+done
+ok "--small: dSYM has the lines of Blood and native code"
+xcrun nm -ap "$SMALL_BIN" > "$TMP/symbols"
+if grep -q ' OSO ' "$TMP/symbols"; then fail "--small: the app still points at object files on this Mac"; fi
+ok "--small: app has no debug map"
+codesign --verify --strict "${SMALL_BIN%/*}" || fail "--small: signature"
+ok "--small: signature"
 
 if [[ "$QUICK" -eq 1 ]]; then echo "BK_IOS_ARCHIVE_PASS (quick, $PASSED checks)"; exit 0; fi
 
