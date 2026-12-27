@@ -42,7 +42,7 @@ _Static_assert(sizeof(BkUIFrameUniforms) == 80, "BkUIFrameUniforms must be 80 by
 #define BK_LINE_CACHE_INIT      128
 #define BK_LINE_CACHE_MAX       1024
 #define BK_CTLINE_CACHE_INIT    64
-#define BK_CTLINE_CACHE_MAX     512
+#define BK_CTLINE_CACHE_MAX     1024 // a form measures each of its texts in every frame
 #define BK_LINE_MAX_GLYPHS      512   // as many as ctx.glyph_scratch holds
 #define BK_LINE_MAX_BYTES       (4 * BK_LINE_MAX_GLYPHS) // a longer line is shaped again on every frame
 #define BK_CTLINE_MAX_TOTAL     (128 * 1024) // bytes of text; a Hindi CTLine takes about 90 times its text

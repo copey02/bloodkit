@@ -158,20 +158,145 @@ static uint32_t bk_wrap_copy_lines(NSData *lines, uint32_t *out_starts, uint32_t
     return n;
 }
 
-// A width change invalidates the line fragments, but leaves the attributed text, glyphs and byte offsets reusable.
+// A piece of text that stays on one line, with the spaces after it. `x0` and `x1` are where it starts and where its last
+// letter ends when the whole text is on one line.
+typedef struct { uint32_t start, end; float x0, x1; BOOL word, spaced, hard; } BkWrapPiece;
+
+// What stays the same at every width. The TextKit objects are made only when a width needs them.
 @interface BKWrapLayout : NSObject {
 @public
     id font;
+    NSString *string;
+    NSData *offsets;
+    NSData *pieces; // nil if only TextKit may break this text
     NSTextStorage *storage;
     NSLayoutManager *manager;
     NSTextContainer *container;
-    NSData *offsets;
 }
 @end
 @implementation BKWrapLayout
 @end
 
-static BKWrapLayout *bk_wrap_prepare(const uint8_t *text, size_t text_len, id font, CGSize size) {
+// Letters, digits and punctuation that CoreText and TextKit break and measure alike. Any other script or symbol, and a tab
+// or carriage return, is left to TextKit.
+static BOOL bk_wrap_is_plain(unichar c) {
+    if (c < 0x80) return c == '\n' || (c >= 0x20 && c < 0x7F && !strchr("$+<=>\\^`|~", c));
+    if (c >= 0xC0 && c <= 0x17F) return c != 0xD7 && c != 0xF7;
+    if (c >= 0x386 && c <= 0x3CE) return c != 0x387 && c != 0x38B && c != 0x38D && c != 0x3A2; // the last three are unassigned
+    if (c >= 0x400 && c <= 0x45F) return YES;
+    return c == 0x2013 || c == 0x2014 || c == 0x2018 || c == 0x2019 || c == 0x201C || c == 0x201D || c == 0x2026;
+}
+
+static BOOL bk_wrap_is_plain_text(NSString *text) {
+    CFIndex len = (CFIndex)text.length;
+    CFStringInlineBuffer chars;
+    CFStringInitInlineBuffer((__bridge CFStringRef)text, &chars, CFRangeMake(0, len));
+    for (CFIndex i = 0; i < len; i++) {
+        if (!bk_wrap_is_plain(CFStringGetCharacterFromInlineBuffer(&chars, i))) return NO;
+    }
+    return YES;
+}
+
+/// Where each UTF-16 unit starts on a line that runs from left to right, and where the last one ends. Asking CoreText for one
+/// offset at a time takes longer than shaping the line.
+static NSData *bk_wrap_offsets(CTLineRef line, NSUInteger len) {
+    NSMutableData *offsets = [NSMutableData dataWithLength:(len + 1) * sizeof(float)];
+    float *x = offsets.mutableBytes;
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    for (CFIndex i = 0; i < CFArrayGetCount(runs); i++) {
+        CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, i);
+        if (CTRunGetStatus(run) & kCTRunStatusRightToLeft) return nil;
+        CFIndex at[128], glyphs = CTRunGetGlyphCount(run);
+        CGSize advances[128];
+        for (CFIndex g = 0; g < glyphs; g += 128) {
+            CFRange part = CFRangeMake(g, MIN(glyphs - g, 128));
+            CTRunGetStringIndices(run, part, at);
+            CTRunGetAdvances(run, part, advances);
+            for (CFIndex k = 0; k < part.length; k++) {
+                if (at[k] < 0 || (NSUInteger)at[k] >= len) return nil;
+                x[at[k] + 1] += (float)advances[k].width;
+            }
+        }
+    }
+    for (NSUInteger i = 0; i < len; i++) x[i + 1] += x[i];
+    return offsets;
+}
+
+/// Main thread only. `line` is the whole text on one line.
+static NSData *bk_wrap_pieces(NSString *text, CTLineRef line, const uint32_t *u16ToU8) {
+    static CFStringTokenizerRef breaks; // making one takes ten times as long as using it
+    CFIndex len = (CFIndex)text.length;
+    NSData *offsets = bk_wrap_offsets(line, text.length);
+    if (!offsets) return nil;
+    const float *x = offsets.bytes;
+    if (!breaks) breaks = CFStringTokenizerCreate(kCFAllocatorDefault, CFSTR(""), CFRangeMake(0, 0), kCFStringTokenizerUnitLineBreak, NULL);
+    if (!breaks) return nil;
+    CFStringTokenizerSetString(breaks, (__bridge CFStringRef)text, CFRangeMake(0, len));
+    CFStringInlineBuffer chars;
+    CFStringInitInlineBuffer((__bridge CFStringRef)text, &chars, CFRangeMake(0, len));
+    NSMutableData *pieces = [NSMutableData data];
+    CFIndex at = 0;
+    while (at < len && CFStringTokenizerAdvanceToNextToken(breaks) != kCFStringTokenizerTokenNone) {
+        CFRange r = CFStringTokenizerGetCurrentTokenRange(breaks);
+        if (r.location != at || r.length <= 0) break;
+        CFIndex end = at + r.length, ink = end;
+        BOOL hard = CFStringGetCharacterFromInlineBuffer(&chars, end - 1) == '\n';
+        while (ink > at) {
+            unichar c = CFStringGetCharacterFromInlineBuffer(&chars, ink - 1);
+            if (c != ' ' && c != '\n') break;
+            ink--;
+        }
+        BOOL word = NO;
+        for (CFIndex i = at; i < ink && !word; i++) {
+            unichar c = CFStringGetCharacterFromInlineBuffer(&chars, i);
+            word = c < 0x80 ? isalnum(c) != 0 : c < 0x2000;
+        }
+        [pieces appendBytes:&(BkWrapPiece){
+            .start = u16ToU8[at], .end = u16ToU8[hard ? end - 1 : end], .x0 = x[at], .x1 = x[ink],
+            .word = word, .spaced = ink < end, .hard = hard,
+        } length:sizeof(BkWrapPiece)];
+        at = end;
+    }
+    CFStringTokenizerSetString(breaks, CFSTR(""), CFRangeMake(0, 0)); // it would keep the text
+    return at == len ? pieces : nil;
+}
+
+// Breaks the text by adding up widths. Returns nil whenever TextKit could decide otherwise: a line within a hair of the
+// width (letters are spaced a little differently at the end of a line), a word wider than the line, or a paragraph whose
+// last line is a single word, which TextKit may give company from the line above. The hair is wider where a line starts or
+// ends without a space, after a dash for example: the two letters there may have been kerned.
+static NSMutableData *bk_wrap_plain_lines(NSData *pieces, float max_w, float font_size) {
+    const BkWrapPiece *p = pieces.bytes;
+    NSUInteger n = pieces.length / sizeof(BkWrapPiece);
+    NSMutableData *lines = [NSMutableData data];
+    BOOL first = YES; // of its paragraph
+    for (NSUInteger i = 0; i < n;) {
+        NSUInteger from = i;
+        BOOL hard = NO;
+        uint32_t words = 0;
+        for (; i < n && !hard; i++) {
+            float room = max_w - (p[i].x1 - p[from].x0);
+            BOOL spaced = (p[i].spaced || i + 1 == n) && (from == 0 || p[from - 1].spaced);
+            if (fabsf(room) < font_size * (spaced ? 0.06f : 0.25f)) return nil;
+            if (room < 0.0f) break;
+            hard = p[i].hard;
+            words += p[i].word && (p[i].spaced || hard || i + 1 == n); // “to—from” counts once
+        }
+        if (i == from) return nil;
+        BOOL last = hard || i == n;
+        if (last && !first && words < 2) return nil;
+        [lines appendBytes:&(BkWrapLine){ p[from].start, p[i - 1].end } length:sizeof(BkWrapLine)];
+        first = last;
+    }
+    // A text that ends in a line break has an empty last line, as in Apple's labels
+    if (n > 0 && p[n - 1].hard) {
+        uint32_t end = p[n - 1].end + 1;
+        [lines appendBytes:&(BkWrapLine){ end, end } length:sizeof(BkWrapLine)];
+    }
+    return lines;
+}
+
+static BKWrapLayout *bk_wrap_prepare(const uint8_t *text, size_t text_len, id font) {
     NSString *ns = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
     if (!ns || ns.length == 0) return nil;
 
@@ -206,55 +331,132 @@ static BKWrapLayout *bk_wrap_prepare(const uint8_t *text, size_t text_len, id fo
         u16ToU8[uPos++] = (uint32_t)text_len;
     }
 
+    BKWrapLayout *layout = [BKWrapLayout new];
+    layout->font = font;
+    layout->string = ns;
+    layout->offsets = offsets;
+    return layout;
+}
+
+static void bk_wrap_textkit(BKWrapLayout *layout, CGSize size) {
+    if (layout->manager) {
+        layout->container.size = size;
+        return;
+    }
     // Break lines as Apple's own labels do (no lone last word): NSTextField and UILabel use the standard strategy.
     NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
     ps.lineBreakMode = NSLineBreakByWordWrapping;
     ps.lineBreakStrategy = NSLineBreakStrategyStandard;
     NSDictionary *attrs = @{
-        NSFontAttributeName: font,
+        NSFontAttributeName: layout->font,
         NSParagraphStyleAttributeName: ps,
     };
-    NSTextStorage *storage = [[NSTextStorage alloc] initWithString:ns attributes:attrs];
-    NSLayoutManager *lm = [[NSLayoutManager alloc] init];
-    NSTextContainer *tc = [[NSTextContainer alloc] initWithSize:size];
-    tc.lineFragmentPadding = 0.0;
-    [lm addTextContainer:tc];
-    [storage addLayoutManager:lm];
-
-    BKWrapLayout *layout = [BKWrapLayout new];
-    layout->font = font;
-    layout->storage = storage;
-    layout->manager = lm;
-    layout->container = tc;
-    layout->offsets = offsets;
-    return layout;
+    layout->storage = [[NSTextStorage alloc] initWithString:layout->string attributes:attrs];
+    layout->manager = [[NSLayoutManager alloc] init];
+    layout->container = [[NSTextContainer alloc] initWithSize:size];
+    layout->container.lineFragmentPadding = 0.0;
+    [layout->manager addTextContainer:layout->container];
+    [layout->storage addLayoutManager:layout->manager];
 }
 
-// Only the main thread shares mutable TextKit objects. Cap both the number of graphs and the text in each.
-#define BK_WRAP_LAYOUT_CAP 256
-static NSMutableDictionary<NSData *, BKWrapLayout *> *g_wrapLayouts;
+static NSMutableData *bk_wrap_textkit_lines(BKWrapLayout *layout, const uint8_t *text, float max_w) {
+    bk_wrap_textkit(layout, CGSizeMake(max_w, CGFLOAT_MAX));
+    NSLayoutManager *lm = layout->manager;
+    NSTextContainer *tc = layout->container;
+    NSUInteger u16Len = layout->storage.length;
+    const uint32_t *u16ToU8 = layout->offsets.bytes;
+    [lm ensureLayoutForTextContainer:tc];
 
-static BKWrapLayout *bk_wrap_layout(NSData *key, const uint8_t *text, size_t text_len, id font, CGSize size) {
-    if (![NSThread isMainThread] || text_len > BK_LINE_MAX_BYTES) return bk_wrap_prepare(text, text_len, font, size);
+    NSMutableData *lines = [NSMutableData data];
+    NSRange glyphRange = [lm glyphRangeForTextContainer:tc];
+    if (glyphRange.length > 0) {
+        [lm enumerateLineFragmentsForGlyphRange:glyphRange usingBlock:^(CGRect rect, CGRect usedRect, NSTextContainer *container, NSRange gRange, BOOL *stop) {
+            (void)rect; (void)usedRect; (void)container; (void)stop;
+            NSRange cRange = [lm characterRangeForGlyphRange:gRange actualGlyphRange:NULL];
+            NSUInteger cStart = cRange.location;
+            NSUInteger cEnd = NSMaxRange(cRange);
+            if (cStart > u16Len) cStart = u16Len;
+            if (cEnd > u16Len) cEnd = u16Len;
+            uint32_t bStart = u16ToU8[cStart];
+            uint32_t bEnd = u16ToU8[cEnd];
+            while (bEnd > bStart && (text[bEnd - 1] == '\n' || text[bEnd - 1] == '\r')) {
+                bEnd--;
+            }
+            [lines appendBytes:&(BkWrapLine){ bStart, bEnd } length:sizeof(BkWrapLine)];
+        }];
+        // A text that ends in a line break has an empty last line, as in Apple's labels
+        if (lm.extraLineFragmentTextContainer) {
+            [lines appendBytes:&(BkWrapLine){ u16ToU8[u16Len], u16ToU8[u16Len] } length:sizeof(BkWrapLine)];
+        }
+    }
+
+    // Fallback to CTTypesetter if TextKit produced 0 lines (e.g. whitespace-only string)
+    if (lines.length == 0) {
+        NSDictionary *ctAttrs = @{ (__bridge NSString *)kCTFontAttributeName: layout->font };
+        NSAttributedString *as = [[NSAttributedString alloc] initWithString:layout->string attributes:ctAttrs];
+        CTTypesetterRef ts = CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+        if (ts) {
+            CFIndex idx = 0;
+            CFIndex total = (CFIndex)u16Len;
+            while (idx < total) {
+                CFIndex count = CTTypesetterSuggestLineBreak(ts, idx, (double)max_w);
+                if (count <= 0) count = 1;
+                CFIndex endIdx = idx + count;
+                if (endIdx > total) endIdx = total;
+                uint32_t bStart = u16ToU8[idx];
+                uint32_t bEnd = u16ToU8[endIdx];
+                while (bEnd > bStart && (text[bEnd - 1] == '\n' || text[bEnd - 1] == '\r')) {
+                    bEnd--;
+                }
+                [lines appendBytes:&(BkWrapLine){ bStart, bEnd } length:sizeof(BkWrapLine)];
+                idx = endIdx;
+            }
+            CFRelease(ts);
+        }
+    }
+    return lines;
+}
+
+// Only the main thread shares mutable TextKit objects. Cap both the number of texts and the length of each.
+#define BK_WRAP_LAYOUT_CAP 1024
+static NSMutableDictionary<NSData *, BKWrapLayout *> *g_wrapLayouts;
+static NSData *g_wrapLayoutKeys[BK_WRAP_LAYOUT_CAP]; // oldest first from g_wrapLayoutNext on
+static NSUInteger g_wrapLayoutNext;
+
+static void bk_wrap_clear_layouts(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ bk_wrap_clear_layouts(); });
+        return;
+    }
+    @autoreleasepool {
+        g_wrapLayouts = nil;
+        for (NSUInteger i = 0; i < BK_WRAP_LAYOUT_CAP; i++) g_wrapLayoutKeys[i] = nil;
+        g_wrapLayoutNext = 0;
+    }
+}
+
+static BKWrapLayout *bk_wrap_layout(BkMetalEngine *eng, NSData *key, const uint8_t *text, size_t text_len, id font) {
+    if (![NSThread isMainThread] || text_len > BK_LINE_MAX_BYTES) return bk_wrap_prepare(text, text_len, font);
 
     // Omit only the leading width from the result key. Keep the exact font arguments and all the text bytes.
     NSData *identity = [key subdataWithRange:NSMakeRange(sizeof(float), key.length - sizeof(float))];
     BKWrapLayout *layout = g_wrapLayouts[identity];
     // The atlas buckets sizes in quarter points. Check the actual font too in case the bucket was repopulated.
-    if (layout && layout->font == font) {
-        layout->container.size = size;
-        return layout;
-    }
+    if (layout && layout->font == font) return layout;
 
-    BKWrapLayout *fresh = bk_wrap_prepare(text, text_len, font, size);
+    BKWrapLayout *fresh = bk_wrap_prepare(text, text_len, font);
     if (!fresh) return nil;
+    if (bk_wrap_is_plain_text(fresh->string)) {
+        const BkWrapKey *k = key.bytes;
+        const BkCTLineEntry *whole = bk_atlas_get_ctline(&eng->atlas, text, text_len, k->size, k->weight, k->mono, NULL);
+        if (whole) fresh->pieces = bk_wrap_pieces(fresh->string, whole->line, fresh->offsets.bytes);
+    }
     if (!layout) {
-        static NSData *keys[BK_WRAP_LAYOUT_CAP];
-        static NSUInteger next;
         if (!g_wrapLayouts) g_wrapLayouts = [NSMutableDictionary dictionary];
-        if (keys[next]) [g_wrapLayouts removeObjectForKey:keys[next]];
-        keys[next] = identity;
-        next = (next + 1) % BK_WRAP_LAYOUT_CAP;
+        NSData *oldest = g_wrapLayoutKeys[g_wrapLayoutNext];
+        if (oldest) [g_wrapLayouts removeObjectForKey:oldest];
+        g_wrapLayoutKeys[g_wrapLayoutNext] = identity;
+        g_wrapLayoutNext = (g_wrapLayoutNext + 1) % BK_WRAP_LAYOUT_CAP;
     }
     g_wrapLayouts[identity] = fresh;
     return fresh;
@@ -276,62 +478,10 @@ uint32_t bk_metal_text_wrap_lines(BkMetalEngine *eng,
         if (known) return bk_wrap_copy_lines(known, out_starts, out_ends, max_lines);
 
         BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono);
-        BKWrapLayout *layout = bk_wrap_layout(key, text, text_len, (__bridge id)fe->font, CGSizeMake(max_w_pt, CGFLOAT_MAX));
+        BKWrapLayout *layout = bk_wrap_layout(eng, key, text, text_len, (__bridge id)fe->font);
         if (!layout) return 0;
-        NSLayoutManager *lm = layout->manager;
-        NSTextContainer *tc = layout->container;
-        NSUInteger u16Len = layout->storage.length;
-        const uint32_t *u16ToU8 = layout->offsets.bytes;
-        [lm ensureLayoutForTextContainer:tc];
-
-        NSMutableData *lines = [NSMutableData data];
-        NSRange glyphRange = [lm glyphRangeForTextContainer:tc];
-        if (glyphRange.length > 0) {
-            [lm enumerateLineFragmentsForGlyphRange:glyphRange usingBlock:^(CGRect rect, CGRect usedRect, NSTextContainer *container, NSRange gRange, BOOL *stop) {
-                (void)rect; (void)usedRect; (void)container; (void)stop;
-                NSRange cRange = [lm characterRangeForGlyphRange:gRange actualGlyphRange:NULL];
-                NSUInteger cStart = cRange.location;
-                NSUInteger cEnd = NSMaxRange(cRange);
-                if (cStart > u16Len) cStart = u16Len;
-                if (cEnd > u16Len) cEnd = u16Len;
-                uint32_t bStart = u16ToU8[cStart];
-                uint32_t bEnd = u16ToU8[cEnd];
-                while (bEnd > bStart && (text[bEnd - 1] == '\n' || text[bEnd - 1] == '\r')) {
-                    bEnd--;
-                }
-                [lines appendBytes:&(BkWrapLine){ bStart, bEnd } length:sizeof(BkWrapLine)];
-            }];
-            // A text that ends in a line break has an empty last line, as in Apple's labels
-            if (lm.extraLineFragmentTextContainer) {
-                [lines appendBytes:&(BkWrapLine){ (uint32_t)text_len, (uint32_t)text_len } length:sizeof(BkWrapLine)];
-            }
-        }
-
-        // Fallback to CTTypesetter if TextKit produced 0 lines (e.g. whitespace-only string)
-        if (lines.length == 0) {
-            NSDictionary *ctAttrs = @{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)fe->font };
-            NSAttributedString *as = [[NSAttributedString alloc] initWithString:layout->storage.string attributes:ctAttrs];
-            CTTypesetterRef ts = CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)as);
-            if (ts) {
-                CFIndex idx = 0;
-                CFIndex total = (CFIndex)u16Len;
-                while (idx < total) {
-                    CFIndex count = CTTypesetterSuggestLineBreak(ts, idx, (double)max_w_pt);
-                    if (count <= 0) count = 1;
-                    CFIndex endIdx = idx + count;
-                    if (endIdx > total) endIdx = total;
-                    uint32_t bStart = u16ToU8[idx];
-                    uint32_t bEnd = u16ToU8[endIdx];
-                    while (bEnd > bStart && (text[bEnd - 1] == '\n' || text[bEnd - 1] == '\r')) {
-                        bEnd--;
-                    }
-                    [lines appendBytes:&(BkWrapLine){ bStart, bEnd } length:sizeof(BkWrapLine)];
-                    idx = endIdx;
-                }
-                CFRelease(ts);
-            }
-        }
-
+        NSMutableData *lines = layout->pieces ? bk_wrap_plain_lines(layout->pieces, max_w_pt, font_size_pt) : nil;
+        if (!lines) lines = bk_wrap_textkit_lines(layout, text, max_w_pt);
         [bk_wrap_cache() setObject:lines forKey:key cost:key.length + lines.length];
         return bk_wrap_copy_lines(lines, out_starts, out_ends, max_lines);
     }

@@ -1,9 +1,4 @@
-// From the repo root on macOS:
-// xcrun clang -std=c23 -fobjc-arc -O2 -Wall -Wextra -Werror -Wl,-dead_strip bloodkit/tests/text_wrapping.m \
-//   -framework AppKit -framework Metal -framework CoreText -framework QuartzCore -framework CoreGraphics \
-//   -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers \
-//   -framework AVFAudio -framework CoreImage -framework Security -framework UserNotifications -framework LocalAuthentication \
-//   -o /tmp/bk-wrap-test && /tmp/bk-wrap-test
+// Run with scripts/test-text-wrapping.sh.
 #import "../mac/bloodkit_metal.m"
 #include <assert.h>
 
@@ -25,20 +20,24 @@ static BKWrapLayout *check(BkMetalEngine *eng, NSString *string, float width, fl
 
     id font = (__bridge id)bk_atlas_get_font(&eng->atlas, size, weight, mono)->font;
     CGSize bounds = CGSizeMake(MAX(width, 8), CGFLOAT_MAX);
-    BKWrapLayout *cold = bk_wrap_prepare(text, len, font, bounds);
+    BKWrapLayout *cold = bk_wrap_prepare(text, len, font);
+    bk_wrap_textkit(cold, bounds);
     NSLayoutManager *lm = cold->manager;
     [lm ensureLayoutForTextContainer:cold->container];
     BKWrapLayout *warm = nil;
+    BOOL shared = NO; // TextKit laid out the cached text at this width.
     for (BKWrapLayout *entry in g_wrapLayouts.objectEnumerator) {
-        if (entry->font == font && [entry->storage.string isEqualToString:string]) {
+        if (entry->font == font && [entry->string isEqualToString:string]) {
             warm = entry;
             break;
         }
     }
     if (len <= BK_LINE_MAX_BYTES) {
-        assert(warm && CGSizeEqualToSize(warm->container.size, bounds));
-        assert(CGRectEqualToRect([lm usedRectForTextContainer:cold->container],
-                                 [warm->manager usedRectForTextContainer:warm->container]));
+        assert(warm);
+        shared = warm->manager && CGSizeEqualToSize(warm->container.size, bounds);
+        assert(shared || warm->pieces); // Only plain text may skip TextKit.
+        if (shared) assert(CGRectEqualToRect([lm usedRectForTextContainer:cold->container],
+                                             [warm->manager usedRectForTextContainer:warm->container]));
     } else {
         assert(!warm);
     }
@@ -48,7 +47,7 @@ static BKWrapLayout *check(BkMetalEngine *eng, NSString *string, float width, fl
     for (NSUInteger i = range.location; i < NSMaxRange(range); n++) {
         NSRange glyphs;
         CGRect used = [lm lineFragmentUsedRectForGlyphAtIndex:i effectiveRange:&glyphs];
-        if (warm) {
+        if (shared) {
             NSRange actual;
             CGRect rect = [warm->manager lineFragmentUsedRectForGlyphAtIndex:i effectiveRange:&actual];
             assert(NSEqualRanges(actual, glyphs) && CGRectEqualToRect(rect, used));
@@ -85,7 +84,7 @@ static void sweep(BkMetalEngine *eng, NSString *text, float size, uint32_t weigh
 }
 
 static void check_isolation(BkMetalEngine *eng) {
-    NSString *text = @"A paragraph for two threads";
+    NSString *text = @"A paragraph for two threads שלום";
     NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
     BKWrapLayout *layout = check(eng, text, 100, 13, 400, 0);
     assert(check(eng, text, 200, 13, 400, 0) == layout);
@@ -105,6 +104,70 @@ static void check_isolation(BkMetalEngine *eng) {
     }];
     assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
     assert(layout->container.size.width == 200 && g_wrapLayouts.count == 1);
+}
+
+// Random text at random widths. Whenever the plain breaker answers, it must give TextKit's lines.
+static void check_plain(BkMetalEngine *eng) {
+    srand48(20);
+    NSArray *words = [@"harbor a quiet morning between the lanterns and every southbound ferry left on time AV To Wa. fi office, (hello) "
+        "well-known 3.14 it’s “quoted” — en–dash … e.g. I x 1 2 3 incomprehensibilities 12:30 A.M. résumé ! ?! ‘b’ and/or Привет мир "
+        "Ελληνικά user@example.com #tag 50% a&b [y] snake_case https://example.com/a?b -- T. P," componentsSeparatedByString:@" "];
+    NSString *letters = @"abcdefgh ijklmno pqrstuvw xyz ABCTVWY 0123456789 .,'\"()-:;!?/@#%&*[]{}_ éßŁžΩЖяё–—‘’“”… ";
+    const float sizes[] = {11, 13, 15.25, 17, 22, 34};
+    long asked = 0, plain = 0;
+    for (int t = 0; t < 1200; t++) {
+        @autoreleasepool {
+            NSMutableString *string = [NSMutableString string];
+            int n = 1 + (int)(drand48() * (t % 3 ? 45 : 160));
+            for (int i = 0; i < n; i++) {
+                double r = drand48();
+                if (t % 3 == 0) {
+                    [string appendFormat:@"%C", [letters characterAtIndex:(NSUInteger)(drand48() * (double)letters.length)]];
+                } else {
+                    [string appendString:words[(NSUInteger)(drand48() * (double)words.count)]];
+                    [string appendString:r < 0.03 ? @"\n" : r < 0.06 ? @"  " : r < 0.09 ? @"" : @" "];
+                }
+            }
+            NSData *utf8 = [string dataUsingEncoding:NSUTF8StringEncoding];
+            float size = sizes[t % 6];
+            uint32_t weight = t % 4 ? 400 : 600, mono = t % 19 ? 0 : 1;
+            id font = (__bridge id)bk_atlas_get_font(&eng->atlas, size, weight, mono)->font;
+            BKWrapLayout *layout = bk_wrap_prepare(utf8.bytes, utf8.length, font);
+            const BkCTLineEntry *whole = bk_atlas_get_ctline(&eng->atlas, utf8.bytes, utf8.length, size, weight, mono, NULL);
+            assert(bk_wrap_is_plain_text(string) && whole);
+            layout->pieces = bk_wrap_pieces(string, whole->line, layout->offsets.bytes);
+            assert(layout->pieces);
+            for (int i = 0; i < 30; i++) {
+                float width = size * (3 + (float)drand48() * 55);
+                if (i % 2) width = floorf(width);
+                NSData *lines = bk_wrap_plain_lines(layout->pieces, width, size);
+                asked++;
+                if (!lines) continue;
+                plain++;
+                assert([lines isEqualToData:bk_wrap_textkit_lines(layout, utf8.bytes, width)]);
+            }
+        }
+    }
+    assert(plain > asked / 2); // Else the breaker is no longer worth having.
+}
+
+static void check_reclaim(BkMetalEngine *eng) {
+    __weak BKWrapLayout *layout;
+    __weak NSLayoutManager *manager;
+    __weak NSTextStorage *storage;
+    @autoreleasepool {
+        BKWrapLayout *cached = check(eng, @"Reclaimed שלום text", 88, 13, 400, 0);
+        layout = cached;
+        manager = cached->manager;
+        storage = cached->storage;
+        assert(layout && manager && storage);
+    }
+    bk_metal_reclaim_memory(eng);
+    assert(!layout && !manager && !storage && g_wrapLayouts.count == 0);
+    for (int i = 0; i < 3; i++) {
+        @autoreleasepool { check(eng, @"Reclaimed שלום text", 90 + (float)i, 13, 400, 0); }
+    }
+    assert(g_wrapLayouts.count == 1);
 }
 
 int main(void) {
@@ -146,6 +209,8 @@ int main(void) {
         check(eng, texts.firstObject, 193, 13, 400, 0);
         check(eng, [@"abcdef " stringByPaddingToLength:BK_LINE_MAX_BYTES + 1 withString:@"xyz " startingAtIndex:0],
               300, 13, 400, 0);
+        check_reclaim(eng);
+        check_plain(eng);
         bk_metal_destroy(eng);
         puts("TextKit wrap parity passed");
     }

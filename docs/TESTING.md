@@ -54,6 +54,7 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-mac-scroll-together.sh  # Check that text and controls move together
 ./scripts/test-mac-focus.sh            # Text fields, caret, and Tab
 ./scripts/test-mac-empty-state.sh      # Long empty-state text, list headers, and VoiceOver headings
+./scripts/test-text-wrapping.sh        # Line breaks match TextKit at any width, and memory warnings drop cached layouts
 ./scripts/test-mac-toolbar.sh          # Toolbar buttons with and without a symbol
 
 # Add --ios to run these with UIKit on this Mac
