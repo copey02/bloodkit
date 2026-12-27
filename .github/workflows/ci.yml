@@ -88,8 +88,8 @@ jobs:
             return "$bad"
           }
           compile macosx -mmacosx-version-min=14.0 mac/bloodkit_appkit.m > "$RUNNER_TEMP/mac.log" 2>&1 & mac=$!
-          compile iphonesimulator -mios-simulator-version-min=17.0 ios/bloodkit_uikit.m > "$RUNNER_TEMP/sim.log" 2>&1 & sim=$!
-          compile iphoneos -miphoneos-version-min=17.0 ios/bloodkit_uikit.m > "$RUNNER_TEMP/ios.log" 2>&1 & ios=$!
+          compile iphonesimulator -mios-simulator-version-min=17.4 ios/bloodkit_uikit.m > "$RUNNER_TEMP/sim.log" 2>&1 & sim=$!
+          compile iphoneos -miphoneos-version-min=17.4 ios/bloodkit_uikit.m > "$RUNNER_TEMP/ios.log" 2>&1 & ios=$!
           (
             if [[ -n "${INSTALL_BLOOD:-}" ]]; then
               bash -eo pipefail -c "$INSTALL_BLOOD"
@@ -117,13 +117,29 @@ jobs:
         run: ./scripts/compile-metallib.sh --check
 
       - name: Shaders compile
+        id: shaders
         run: |
           xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
           ./scripts/compile-metallib.sh
-          # The same Xcode gives the same bytes. Another one may not, so this is no error.
-          git diff --quiet -- '*.metallib' ||
-            echo "::warning::The rebuilt shader libraries differ from the committed ones. Expected only if they were built with another Xcode."
-          git checkout -- '*.metallib' bloodkit/shaders/compiled.sha256 # go on with the committed ones
+          # The same Metal compiler gives the same bytes, so a difference means stale libraries or another compiler.
+          if ! git diff --exit-code --stat -- '*.metallib' bloodkit/shaders/compiled.sha256; then
+            echo "differ=true" >> "$GITHUB_OUTPUT"
+            xcrun metal --version
+            echo "::error::The rebuilt shader libraries differ from the committed ones. Run ./bin/bk shaders with this Metal compiler, or commit the files from the rebuilt-shaders artifact."
+            exit 1
+          fi
+
+      - name: Upload the rebuilt shaders
+        if: failure() && steps.shaders.outputs.differ == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rebuilt-shaders
+          path: |
+            bloodkit/mac/shaders.metallib
+            bloodkit/ios/shaders_ios.metallib
+            bloodkit/ios/shaders_iossim.metallib
+            bloodkit/shaders/compiled.sha256
+          if-no-files-found: error
 
       - &detect-metal
         name: Look for a Metal GPU

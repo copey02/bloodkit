@@ -58,7 +58,7 @@ FAILED=0
 compile() {
     local sdk="$1" min="$2" output="$3"
     if [[ "$sdk" != macosx ]] && ! xcrun --sdk "$sdk" --show-sdk-path >/dev/null 2>&1; then
-        if [[ -n "${CI:-}" || "$sdk" == macosx ]]; then
+        if [[ -n "${CI:-}" ]]; then
             echo "Error: $sdk SDK not found" >&2
             FAILED=1
         else
@@ -76,8 +76,8 @@ compile() {
 }
 
 compile macosx          -mmacosx-version-min=14.0        "${FILES[1]}"
-compile iphoneos        -mios-version-min=17.0           "${FILES[2]}"
-compile iphonesimulator -mios-simulator-version-min=17.0 "${FILES[3]}"
+compile iphoneos        -mios-version-min=17.4           "${FILES[2]}"
+compile iphonesimulator -mios-simulator-version-min=17.4 "${FILES[3]}"
 
 # Reap every worker before publishing anything or cleaning up the staging directory.
 for ((i=0; i<${#PIDS[@]}; i++)); do

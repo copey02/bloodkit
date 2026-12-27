@@ -5,7 +5,7 @@
 build_catalyst() {
     local WS="$1" PKG="$2" NAME="$3" ID="$4" HARNESS="$5"
     local BLOOD="${BLOOD:-$(command -v blood 2>/dev/null || echo "$HOME/.blood/bin/blood")}"
-    local BK="$WS/bloodkit" TARGET=arm64-apple-ios17.0-macabi OBJ="$WS/obj" APP="$WS/$NAME.app"
+    local BK="$WS/bloodkit" TARGET=arm64-apple-ios17.4-macabi OBJ="$WS/obj" APP="$WS/$NAME.app"
     local IOS; IOS="$(xcrun --sdk macosx --show-sdk-path)/System/iOSSupport"
     local FLAGS=(-isystem "$IOS/usr/include" -iframework "$IOS/System/Library/Frameworks" -L "$IOS/usr/lib") FW=() pids=() f p
     mkdir -p "$OBJ" "$APP/Contents/MacOS"

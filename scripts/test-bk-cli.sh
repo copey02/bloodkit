@@ -159,8 +159,8 @@ test_app() {
         minimum="$(plutil -extract MinimumOSVersion raw "$bundle/Info.plist" 2>/dev/null)" || minimum=missing
         minos="$(xcrun vtool -show-build "$bundle/Field Notes" | awk '$1 == "minos" { print $2 }')"
         catalogue="$(xcrun assetutil -I "$bundle/Assets.car" | plutil -extract 0.PlatformVersion raw -)"
-        if [[ "$minimum" != 17.0 || "$minos" != "$minimum" || "$catalogue" != "$minimum" ]]; then
-            echo "FAIL  app: expected iOS 17.0 in $out, got MinimumOSVersion=$minimum, minos=$minos and Assets.car=$catalogue"
+        if [[ "$minimum" != 17.4 || "$minos" != "$minimum" || "$catalogue" != "$minimum" ]]; then
+            echo "FAIL  app: expected iOS 17.4 in $out, got MinimumOSVersion=$minimum, minos=$minos and Assets.car=$catalogue"
             return 1
         fi
         echo "ok    app: iOS minimum matches the executable and accent colour, $out ($minos)"

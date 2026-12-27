@@ -405,7 +405,7 @@ for platform in macOS Catalyst; do
     flags=(-framework AppKit)
     if [[ "$platform" == Catalyst ]]; then
         source_file="$ROOT/bloodkit/ios/private/25_timers_alerts_and_sharing.inc"
-        flags=(-target "$(uname -m)-apple-ios17.0-macabi" -isystem "$IOS/usr/include"
+        flags=(-target "$(uname -m)-apple-ios17.4-macabi" -isystem "$IOS/usr/include"
                -iframework "$IOS/System/Library/Frameworks" -L"$IOS/usr/lib" -framework UIKit)
     fi
     # Compile the host's actual defaults functions without its window and dialog code.

@@ -438,7 +438,7 @@ EOF
 
 SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
 xcrun --sdk iphonesimulator clang -dynamiclib -fobjc-arc -isysroot "$SDK" \
-    -mios-simulator-version-min=17.0 -framework UIKit -framework Foundation \
+    -mios-simulator-version-min=17.4 -framework UIKit -framework Foundation \
     "$TMP_DIR/driver.m" -o "$TMP_DIR/driver.dylib"
 
 APP_PATH="$WS/build/ios-sim/SheetTest.app"

@@ -33,11 +33,11 @@ cleanup() {
         xcrun simctl terminate "$UDID" "$ID" >/dev/null 2>&1 || true
         xcrun simctl uninstall "$UDID" "$ID" >/dev/null || failed=1
     fi
-    rm -rf "$WS"
+    rm -rf "$WS" "$WS.cache"
     if [[ $failed == 1 ]]; then echo "Could not uninstall $ID" >&2; exit 1; fi
 }
 trap cleanup EXIT
-export BLOOD_CACHE_DIR="$WS/blood-cache"
+export BLOOD_CACHE_DIR="$WS.cache" # Blood rejects a cache inside the workspace
 
 KIT="$ROOT/scripts/width-parity"
 BK="$WS/bloodkit"
@@ -51,14 +51,14 @@ cp "$KIT"/*.blood "$WS/widthparity/src/"
 
 APP="$WS/WidthParity.app"
 if [[ $MAC == 1 ]]; then
-    SDK=macosx TARGET=arm64-apple-ios17.0-macabi
+    SDK=macosx TARGET=arm64-apple-ios17.4-macabi
     IOS="$(xcrun --sdk "$SDK" --show-sdk-path)/System/iOSSupport"
     FLAGS=(-target "$TARGET" -isystem "$IOS/usr/include" -iframework "$IOS/System/Library/Frameworks")
     LINK=(-L"$IOS/usr/lib")
     cp "$BK/mac/shaders.metallib" "$BK/ios/shaders_ios.metallib"
     BIN="$APP/Contents/MacOS/WidthParity" PLIST="$APP/Contents/Info.plist"
 else
-    SDK=iphonesimulator TARGET=arm64-apple-ios17.0-simulator
+    SDK=iphonesimulator TARGET=arm64-apple-ios17.4-simulator
     FLAGS=(-target "$TARGET") LINK=()
     BIN="$APP/WidthParity" PLIST="$APP/Info.plist"
 fi

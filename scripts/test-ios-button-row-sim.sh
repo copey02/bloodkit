@@ -6,7 +6,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [[ "${1:-}" == "--udid" && -n "${2:-}" ]] || { echo "usage: $0 --udid UDID" >&2; exit 2; }
-UDID="$2" ID=dev.bloodkit.test.buttonrow TARGET=arm64-apple-ios17.0-simulator
+UDID="$2" ID=dev.bloodkit.test.buttonrow TARGET=arm64-apple-ios17.4-simulator
 T="$(mktemp -d /tmp/bk_button_row.XXXXXX)"
 WAS="$(xcrun simctl ui "$UDID" content_size)"
 trap 'xcrun simctl ui "$UDID" content_size "$WAS" || true; xcrun simctl terminate "$UDID" $ID >/dev/null 2>&1 || true; xcrun simctl uninstall "$UDID" $ID >/dev/null 2>&1 || true; rm -rf "$T"' EXIT

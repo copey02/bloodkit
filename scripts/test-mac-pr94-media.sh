@@ -658,8 +658,8 @@ SIM_SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
 IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 clang -fobjc-arc -fmodules -isysroot "$MAC_SDK" -I "$ROOT/bloodkit/mac" -Wall -Wextra -Werror -Wno-c23-extensions -c "$ROOT/bloodkit/mac/bloodkit_metal.m" -o "$TMP/m_mac.o"
 clang -fobjc-arc -fmodules -isysroot "$MAC_SDK" -I "$ROOT/bloodkit/mac" -Wall -Wextra -Werror -Wno-c23-extensions -c "$ROOT/bloodkit/mac/bloodkit_appkit.m" -o "$TMP/a_mac.o"
-clang -fobjc-arc -fmodules -target arm64-apple-ios17.0-simulator -isysroot "$SIM_SDK" -I "$ROOT/bloodkit/mac" -Wall -Wextra -Werror -Wno-c23-extensions -c "$ROOT/bloodkit/mac/bloodkit_metal.m" -o "$TMP/m_sim.o"
-clang -fobjc-arc -fmodules -target arm64-apple-ios17.0-simulator -isysroot "$SIM_SDK" -I "$ROOT/bloodkit/mac" -Wall -Wextra -Werror -Wno-c23-extensions -c "$ROOT/bloodkit/ios/bloodkit_uikit.m" -o "$TMP/u_sim.o"
-clang -fobjc-arc -fmodules -target arm64-apple-ios17.0 -isysroot "$IOS_SDK" -I "$ROOT/bloodkit/mac" -Wall -Wextra -Werror -Wno-c23-extensions -c "$ROOT/bloodkit/mac/bloodkit_metal.m" -o "$TMP/m_ios.o"
-clang -fobjc-arc -fmodules -target arm64-apple-ios17.0 -isysroot "$IOS_SDK" -I "$ROOT/bloodkit/mac" -Wall -Wextra -Werror -Wno-c23-extensions -c "$ROOT/bloodkit/ios/bloodkit_uikit.m" -o "$TMP/u_ios.o"
+clang -fobjc-arc -fmodules -target arm64-apple-ios17.4-simulator -isysroot "$SIM_SDK" -I "$ROOT/bloodkit/mac" -Wall -Wextra -Werror -Wno-c23-extensions -c "$ROOT/bloodkit/mac/bloodkit_metal.m" -o "$TMP/m_sim.o"
+clang -fobjc-arc -fmodules -target arm64-apple-ios17.4-simulator -isysroot "$SIM_SDK" -I "$ROOT/bloodkit/mac" -Wall -Wextra -Werror -Wno-c23-extensions -c "$ROOT/bloodkit/ios/bloodkit_uikit.m" -o "$TMP/u_sim.o"
+clang -fobjc-arc -fmodules -target arm64-apple-ios17.4 -isysroot "$IOS_SDK" -I "$ROOT/bloodkit/mac" -Wall -Wextra -Werror -Wno-c23-extensions -c "$ROOT/bloodkit/mac/bloodkit_metal.m" -o "$TMP/m_ios.o"
+clang -fobjc-arc -fmodules -target arm64-apple-ios17.4 -isysroot "$IOS_SDK" -I "$ROOT/bloodkit/mac" -Wall -Wextra -Werror -Wno-c23-extensions -c "$ROOT/bloodkit/ios/bloodkit_uikit.m" -o "$TMP/u_ios.o"
 echo "=== PR #94 MEDIA LAYER REGRESSION SUITE: ALL PASSED ==="

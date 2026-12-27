@@ -46,7 +46,7 @@ OUT="${OUT:-$ROOT/build/bench-ios-scenarios}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
-TARGET="arm64-apple-ios17.0-simulator"
+TARGET="arm64-apple-ios17.4-simulator"
 SDK="iphonesimulator"
 
 # 1. Build BloodKit app (release) + shared driver.m

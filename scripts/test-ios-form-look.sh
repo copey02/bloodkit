@@ -48,7 +48,7 @@ sed "s|@PICTURE@|$TMP_DIR/pictures/picture.png|" "$ROOT/scripts/form-look/app.bl
 "$ROOT/scripts/gen-entry.sh" "$WS/formlook" formlook FormLook "$ID" >/dev/null
 
 # 2. Build it for this Mac as a Catalyst app.
-TARGET=arm64-apple-ios17.0-macabi
+TARGET=arm64-apple-ios17.4-macabi
 IOS="$(xcrun --sdk macosx --show-sdk-path)/System/iOSSupport"
 FLAGS=(-isystem "$IOS/usr/include" -iframework "$IOS/System/Library/Frameworks" -L "$IOS/usr/lib")
 cp "$BK/mac/shaders.metallib" "$BK/ios/shaders_ios.metallib"

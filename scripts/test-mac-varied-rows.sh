@@ -7,8 +7,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [[ "${1:-}" == "--shots" ]]; then mkdir -p "$2"; export BK_VARIED_SHOTS="$(cd "$2" && pwd)"; fi
 WS="$(mktemp -d /tmp/bk_varied_rows.XXXXXX)"
-trap 'rm -rf "$WS"' EXIT
-export BLOOD_CACHE_DIR="$WS/blood-cache"
+trap 'rm -rf "$WS" "$WS.cache"' EXIT
+export BLOOD_CACHE_DIR="$WS.cache" # Blood rejects a cache inside the workspace
 
 mkdir -p "$WS/variedrows/src"
 cp -R "$ROOT/bloodkit" "$WS/bloodkit"

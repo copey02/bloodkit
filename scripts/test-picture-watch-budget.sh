@@ -337,7 +337,7 @@ IOS="$(xcrun --sdk macosx --show-sdk-path)/System/iOSSupport"
 for platform in macOS Catalyst; do
     flags=(-framework AppKit)
     if [[ "$platform" == Catalyst ]]; then
-        flags=(-target "$(uname -m)-apple-ios17.0-macabi" -isystem "$IOS/usr/include"
+        flags=(-target "$(uname -m)-apple-ios17.4-macabi" -isystem "$IOS/usr/include"
                -iframework "$IOS/System/Library/Frameworks" -L"$IOS/usr/lib" -framework UIKit)
     fi
     xcrun --sdk macosx clang -std=c23 -fobjc-arc -Wall -Wextra -Werror -I"$ROOT/bloodkit/mac" \

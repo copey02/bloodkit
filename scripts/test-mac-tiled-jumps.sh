@@ -21,8 +21,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 WS="$(mktemp -d /tmp/bk_tile_jumps_mac.XXXXXX)"
-trap 'rm -rf "$WS"' EXIT
-export BLOOD_CACHE_DIR="$WS/blood-cache"
+trap 'rm -rf "$WS" "$WS.cache"' EXIT
+export BLOOD_CACHE_DIR="$WS.cache" # Blood rejects a cache inside the workspace
 
 mkdir -p "$WS/tilejumps/src"
 if [[ -n "$REF" ]]; then git -C "$ROOT" archive "$REF" bloodkit | tar -x -C "$WS"; else cp -R "$ROOT/bloodkit" "$WS/bloodkit"; fi

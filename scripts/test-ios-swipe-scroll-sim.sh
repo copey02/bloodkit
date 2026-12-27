@@ -38,7 +38,7 @@ TMP_DIR="$(mktemp -d /tmp/bk_swipe_scroll_test.XXXXXX)"
 trap 'xcrun simctl terminate "$UDID" dev.bloodkit.test.swipescroll 2>/dev/null || true; xcrun simctl uninstall "$UDID" dev.bloodkit.test.swipescroll 2>/dev/null || true; rm -rf "$TMP_DIR"' EXIT
 
 SDK="iphonesimulator"
-TARGET="arm64-apple-ios17.0-simulator"
+TARGET="arm64-apple-ios17.4-simulator"
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
 #import <UIKit/UIKit.h>

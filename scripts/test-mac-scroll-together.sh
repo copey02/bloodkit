@@ -14,8 +14,8 @@ REF=""
 if [[ "${1:-}" == "--ref" ]]; then REF="$2"; elif [[ $# -gt 0 ]]; then echo "unknown option: $1" >&2; exit 2; fi
 BLOOD="${BLOOD:-$(command -v blood 2>/dev/null || echo "$HOME/.blood/bin/blood")}"
 WS="$(mktemp -d /tmp/bk_scroll_together.XXXXXX)"
-trap 'rm -rf "$WS"' EXIT
-export BLOOD_CACHE_DIR="$WS/blood-cache"
+trap 'rm -rf "$WS" "$WS.cache"' EXIT
+export BLOOD_CACHE_DIR="$WS.cache" # Blood rejects a cache inside the workspace
 
 mkdir -p "$WS/scrolllow/src" "$WS/scrollform/src"
 if [[ -n "$REF" ]]; then git -C "$ROOT" archive "$REF" bloodkit | tar -x -C "$WS"; else cp -R "$ROOT/bloodkit" "$WS/bloodkit"; fi

@@ -7,8 +7,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WS="$(mktemp -d /tmp/bk_together.XXXXXX)"
-trap 'rm -rf "$WS"' EXIT
-export BLOOD_CACHE_DIR="$WS/blood-cache"
+trap 'rm -rf "$WS" "$WS.cache"' EXIT
+export BLOOD_CACHE_DIR="$WS.cache" # Blood rejects a cache inside the workspace
 mkdir -p "$WS/together/src"
 cp -R "$ROOT/bloodkit" "$ROOT/scripts" "$WS/"
 TOOLCHAIN="$("$ROOT/scripts/workspace-toolchain.sh")"

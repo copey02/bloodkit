@@ -271,7 +271,7 @@ export TSAN_OPTIONS="halt_on_error=1"
 compile() {
     local platform="$1" f flags=(-framework AppKit)
     if [[ "$platform" == Catalyst ]]; then
-        flags=(-target "$(uname -m)-apple-ios17.0-macabi" -isystem "$IOS/usr/include"
+        flags=(-target "$(uname -m)-apple-ios17.4-macabi" -isystem "$IOS/usr/include"
                -iframework "$IOS/System/Library/Frameworks" -L"$IOS/usr/lib" -framework UIKit)
     fi
     for f in Foundation Metal QuartzCore CoreText CoreGraphics ImageIO UniformTypeIdentifiers AVFoundation CoreVideo CoreMedia IOSurface; do

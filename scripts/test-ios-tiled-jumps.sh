@@ -102,14 +102,14 @@ sips -s format png /System/Library/CoreServices/CoreTypes.bundle/Contents/Resour
 
 # 2. Build it for the simulator, or for this Mac as a Catalyst app.
 if [[ "$MAC" -eq 1 ]]; then
-    TARGET=arm64-apple-ios17.0-macabi
+    TARGET=arm64-apple-ios17.4-macabi
     SDK=macosx
     IOS="$(xcrun --sdk macosx --show-sdk-path)/System/iOSSupport"
     FLAGS=(-isystem "$IOS/usr/include" -iframework "$IOS/System/Library/Frameworks" -L "$IOS/usr/lib")
     cp "$BK/mac/shaders.metallib" "$BK/ios/shaders_ios.metallib"
     APP="$TMP_DIR/TileJumps.app"; BIN="$APP/Contents/MacOS/TileJumps"; PLIST="$APP/Contents/Info.plist"
 else
-    TARGET=arm64-apple-ios17.0-simulator
+    TARGET=arm64-apple-ios17.4-simulator
     SDK=iphonesimulator
     FLAGS=(-Wall)
     APP="$TMP_DIR/TileJumps.app"; BIN="$APP/TileJumps"; PLIST="$APP/Info.plist"

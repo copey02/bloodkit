@@ -197,7 +197,7 @@ int main(void) {
 EOF
 
 IOS="$(xcrun --sdk macosx --show-sdk-path)/System/iOSSupport"
-xcrun --sdk macosx clang -target "$(uname -m)-apple-ios17.0-macabi" -std=c23 -fobjc-arc -Wall -Wextra -Werror \
+xcrun --sdk macosx clang -target "$(uname -m)-apple-ios17.4-macabi" -std=c23 -fobjc-arc -Wall -Wextra -Werror \
     -isystem "$IOS/usr/include" -iframework "$IOS/System/Library/Frameworks" -L"$IOS/usr/lib" \
     -I"$KIT/mac" -I"$KIT/ios" "$TMP/test.m" "$KIT/mac/bloodkit_metal.m" "$KIT/mac/bloodkit_audio.m" \
     -framework UIKit -framework Foundation -framework Metal -framework QuartzCore -framework CoreText \
