@@ -1,35 +1,15 @@
-# What runs where:
-#   check    Every push to main and every pull request: the native host compiles without warnings for three SDKs, the
-#            shader libraries are fresh, then blood check, blood test and a Mac build.
-#   ios-sim  Pull requests only: builds the example for the iOS Simulator. Nothing is launched.
-#   starter-smoke  Checks a generated app outside the checkout, builds all three targets and tests the iOS build cache.
-#
-# The runner is GitHub's xcode-27 image. The macos-15 and macos-26 images stop at Xcode 26, and the UIKit host uses
-# iPhone Duo API from the iOS 27.1 SDK, so it doesn't compile there.
-#
-# The check and starter jobs can land on different Macs. Each runs the whole suite unless its own
-# probe finds no Metal device. Only tests that need the device should carry @tag("metal").
-#
-# Tests that need a logged-in desktop or a booted simulator run locally.
+# The UIKit host needs the iOS 27.1 SDK on the xcode-27 image.
+# Each test job probes its own GPU before running tests tagged "metal".
 name: CI
 
 on:
   push:
     branches: [main]
-    paths-ignore: &docs
-      - README.md
-      - CHANGELOG.md
-      - LICENSE
-      - THIRD-PARTY-NOTICES.md
-      - AGENTS.md
-      - CLAUDE.md
-      - "skills/**"
-      - "docs/**"
   pull_request:
-    paths-ignore: *docs
   workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 0'
 
-# macOS minutes cost ten times as much as Linux ones in a private repository.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -45,32 +25,93 @@ env:
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          code=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # A rename into docs must still count as a deletion from the source tree.
+            git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/files"
+            code=false
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                README.md|CHANGELOG.md|AGENTS.md|CLAUDE.md|CONTRIBUTING.md|SECURITY.md) ;;
+                skills/*|docs/*|.github/ISSUE_TEMPLATE/*) ;;
+                *) code=true; break ;;
+              esac
+            done < "$RUNNER_TEMP/files"
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: xcode-27
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Compile the native host for three SDKs, warnings are errors
-        run: |
+      - name: Install Blood and check types alongside the three native SDKs
+        env:
+          KIT: bloodkit
+          INSTALL_BLOOD: &install-blood |
+            version="$(./scripts/workspace-toolchain.sh)"
+            # The installer verifies the archive against the release's SHA256SUMS.txt.
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/install-blood.sh" \
+              "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+            sh "$RUNNER_TEMP/install-blood.sh" --version "$version"
+            echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+            "$HOME/.blood/bin/blood" --version
+        run: &check-host |
           xcodebuild -version
-          compile() { # SDK, minimum version flag, files
-            local sdk="$1" min="$2" f; shift 2
-            for f in "$@"; do
-              echo "$sdk: $f"
-              xcrun -sdk "$sdk" clang -arch arm64 "$min" -std=c23 -fobjc-arc -O2 \
-                -Wall -Wextra -Werror -Wno-c23-extensions -Ibloodkit/mac -fsyntax-only "bloodkit/$f"
+          compile() {
+            local sdk="$1" min="$2" f bad=0
+            for f in "$3" mac/bloodkit_{metal,audio,net,dev}.m; do
+              xcrun --sdk "$sdk" clang -arch arm64 "$min" -std=c23 -fobjc-arc -O2 \
+                -Wall -Wextra -Werror -Wno-c23-extensions -I"$KIT/mac" -fsyntax-only "$KIT/$f" || bad=1
             done
+            return "$bad"
           }
-          shared=(mac/bloodkit_metal.m mac/bloodkit_audio.m mac/bloodkit_net.m mac/bloodkit_dev.m)
-          compile macosx          -mmacosx-version-min=14.0        mac/bloodkit_appkit.m "${shared[@]}" & a=$!
-          compile iphonesimulator -mios-simulator-version-min=17.0 ios/bloodkit_uikit.m  "${shared[@]}" & b=$!
-          compile iphoneos        -miphoneos-version-min=17.0      ios/bloodkit_uikit.m  "${shared[@]}" & c=$!
+          compile macosx -mmacosx-version-min=14.0 mac/bloodkit_appkit.m > "$RUNNER_TEMP/mac.log" 2>&1 & mac=$!
+          compile iphonesimulator -mios-simulator-version-min=17.0 ios/bloodkit_uikit.m > "$RUNNER_TEMP/sim.log" 2>&1 & sim=$!
+          compile iphoneos -miphoneos-version-min=17.0 ios/bloodkit_uikit.m > "$RUNNER_TEMP/ios.log" 2>&1 & ios=$!
+          (
+            if [[ -n "${INSTALL_BLOOD:-}" ]]; then
+              bash -eo pipefail -c "$INSTALL_BLOOD"
+              export PATH="$HOME/.blood/bin:$PATH"
+              blood check --all-errors
+              blood check --all-errors examples/log
+              blood check --all-errors examples/player
+            else
+              # Generated app on a runner without a GPU. bk check has no tag filter.
+              ./bin/bk test --skip-tag metal
+            fi
+          ) & types=$!
+
           bad=0
-          for p in $a $b $c; do wait "$p" || bad=1; done
-          exit $bad
+          wait "$types" || bad=1
+          for sdk in mac sim ios; do
+            wait "${!sdk}" || bad=1
+            echo "::group::Native check ($sdk)"
+            cat "$RUNNER_TEMP/$sdk.log"
+            echo "::endgroup::"
+          done
+          exit "$bad"
 
       - name: Shader libraries belong to their source
         run: ./scripts/compile-metallib.sh --check
@@ -83,23 +124,6 @@ jobs:
           git diff --quiet -- '*.metallib' ||
             echo "::warning::The rebuilt shader libraries differ from the committed ones. Expected only if they were built with another Xcode."
           git checkout -- '*.metallib' bloodkit/shaders/compiled.sha256 # go on with the committed ones
-
-      - &install-blood
-        name: Install the Blood version pinned in workspace.blood
-        run: |
-          version="$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)".*/\1/p' workspace.blood)"
-          # Blood's own installer at that tag. It checks the archive against the release's SHA256SUMS.txt.
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install-blood.sh" \
-            "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
-          sh "$RUNNER_TEMP/install-blood.sh" --version "$version"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
-
-      - name: blood check
-        run: |
-          blood check --all-errors
-          blood check --all-errors examples/log
-          blood check --all-errors examples/player
 
       - &detect-metal
         name: Look for a Metal GPU
@@ -140,48 +164,96 @@ jobs:
           ./scripts/build-mac.sh --app examples/rows100k --name Rows100k --bundle-id dev.bloodkit.rows100k
           stat -f '%z bytes' build/Rows100k.app/Contents/MacOS/Rows100k
 
-  ios-sim:
-    if: github.event_name == 'pull_request'
-    needs: check
+  starter:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: xcode-27
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - *install-blood
+      - *checkout
+      - &install
+        name: Install the Blood version pinned in workspace.blood
+        run: *install-blood
+      - *detect-metal
+      - name: Generate an app outside the checkout and verify shaders before builds can repair them
+        run: |
+          bin/bk new SmokeApp dev.bloodkit.smokeapp /tmp/bk_ci_smoke
+          cd /tmp/bk_ci_smoke
+          ./scripts/compile-metallib.sh --check
+
+      - name: Test the starter and verify discovery of the vendored library
+        if: github.event_name == 'pull_request'
+        working-directory: /tmp/bk_ci_smoke
+        run: |
+          blood check --all-errors
+          args=(smoke_app)
+          if [[ "${{ steps.gpu.outputs.found }}" == no ]]; then args+=(--skip-tag metal); fi
+          BLOOD_NO_VERDICT_CACHE=1 ./bin/bk test "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/starter.log"
+          grep -Eq ' executed=[1-9][0-9]* ' "$RUNNER_TEMP/starter.log"
+          ./bin/bk test --list > "$RUNNER_TEMP/tests" 2>&1
+          grep -q '^smoke_app\.' "$RUNNER_TEMP/tests"
+          grep -q '^bloodkit\.' "$RUNNER_TEMP/tests"
+
+      - name: Check the whole generated workspace
+        if: github.event_name != 'pull_request' && steps.gpu.outputs.found == 'yes'
+        working-directory: /tmp/bk_ci_smoke
+        run: ./bin/bk check
+
+      - name: Check the generated workspace and native host without a GPU
+        if: github.event_name != 'pull_request' && steps.gpu.outputs.found == 'no'
+        working-directory: /tmp/bk_ci_smoke
+        env:
+          KIT: vendor/bloodkit
+        run: *check-host
+
+      - name: Build the starter for Mac, iOS Simulator and iOS device
+        working-directory: /tmp/bk_ci_smoke
+        run: |
+          ./bin/bk build mac
+          ./bin/bk build ios
+          ./bin/bk build ios --device
+
+      - name: Test the Git consumer
+        if: github.event_name != 'pull_request'
+        run: /bin/bash scripts/test-git-consumer.sh
+
+  ios:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *install
+      - name: Check iOS dev build cache invalidation
+        run: |
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          /bin/bash scripts/test-ios-build-cache.sh
       - name: Build examples/rows100k for the iOS Simulator
+        if: github.event_name != 'push'
         run: |
           ./scripts/build-ios.sh --app examples/rows100k --name Rows100k --display-name "100k Rows" \
             --bundle-id dev.bloodkit.rows100k --sim
           stat -f '%z bytes' build/ios-sim/Rows100k.app/Rows100k
 
-  starter-smoke:
-    needs: check
-    runs-on: xcode-27
-    timeout-minutes: 20
+  ci-ok:
+    if: always()
+    needs: [changes, check, starter, ios]
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - *install-blood
-      - *detect-metal
-      - name: Generate an app outside the checkout and use its own bk
+      - name: Require every expected job to pass
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          CHECK: ${{ needs.check.result }}
+          STARTER: ${{ needs.starter.result }}
+          IOS: ${{ needs.ios.result }}
         run: |
-          bin/bk new SmokeApp dev.bloodkit.smokeapp /tmp/bk_ci_smoke
-          cd /tmp/bk_ci_smoke
-          if [[ "${{ steps.gpu.outputs.found }}" == no ]]; then
-            echo "::notice::No Metal device. Skipping tests tagged metal in the generated app."
-            ./bin/bk test --skip-tag metal
-          else
-            ./bin/bk test
-            ./bin/bk check
-          fi
-          ./bin/bk build mac
-          ./bin/bk build ios
-          ./bin/bk build ios --device
-      - name: Check iOS dev build cache invalidation
-        run: |
-          # The cache test makes its own copy and may recompile the shaders.
-          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
-          /bin/bash scripts/test-ios-build-cache.sh
+          echo "changes=$CHANGES code=$CODE check=$CHECK starter=$STARTER ios=$IOS"
+          [[ "$CHANGES" == success ]] || exit 1
+          case "$CODE" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *) exit 1 ;;
+          esac
+          [[ "$CHECK" == "$expected" && "$STARTER" == "$expected" && "$IOS" == "$expected" ]]
