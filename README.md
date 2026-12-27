@@ -140,8 +140,8 @@ with BloodKit's required API reasons. See `./bin/bk archive --help` for signing 
 #### Smaller release builds
 
 Add `--small` to `bk build`, `bk run` or `bk archive ios` to optimize Blood code for size (`--opt z --lto full`).
-With Blood 0.0.24 the `rows100k` binary shrinks by about 19.7% on macOS and 11% on iOS devices. The iOS starter app
-shrinks by 13%. Stripping, as `bk archive ios` does, brings the iOS savings to 31–33% of the unstripped default build.
+With Blood 0.0.24 the `rows100k` binary shrinks by about 20% on macOS and 11% on iOS devices. A new starter app
+archived with `bk archive ios` shrinks by about 21%.
 
 **Measure your app before shipping with `--small`.** `--opt z` disables loop unrolling, so hot numeric loops that index
 small stack arrays, such as 4-element SIMD accumulators, can become much slower. Write those accumulators as scalar

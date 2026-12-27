@@ -240,7 +240,7 @@ done
 
 # Full LTO leaves Blood's code generation to the linker. Keep its object file, or the dSYM has no lines of Blood.
 LTO_OBJ=()
-if [[ "$ARCHIVE" -eq 1 && "$SMALL" -eq 1 ]]; then LTO_OBJ=("-Wl,-object_path_lto,$OUT_DIR/lto.o"); fi
+if [[ "$ARCHIVE" -eq 1 && "$SMALL" -eq 1 ]]; then LTO_OBJ=(-Xlinker -object_path_lto -Xlinker "$OUT_DIR/lto.o"); fi
 
 echo "[4/6] Linking ${APP_NAME}.app ($TARGET)..."
 xcrun -sdk "$SDK" clang \
