@@ -218,12 +218,21 @@
         if (master->_closingSheets.count) [master dismissNextHostedSheet];
         else [master requestDisplayLinkWake:YES];
     };
+    if (sheet.bkNowPlaying && nav.presentingViewController) {
+        [sheet.bkNowPlaying closeThen:^{ [nav.presentingViewController dismissViewControllerAnimated:NO completion:done]; }];
+        return;
+    }
     // Asked of itself, it would only take away an alert that lies over it.
     if (nav.presentingViewController) {
         [nav.presentingViewController dismissViewControllerAnimated:!bk_reduce_motion_enabled() completion:done];
     } else {
         done();
     }
+}
+
+- (BKIOSHostedSheetVC *)hostedSheetWithSurface:(uint32_t)surfaceId {
+    for (BKIOSHostedSheetVC *s in _hostedSheets.objectEnumerator) if (s.bkSurfaceCanvas.bkSurfaceId == surfaceId) return s;
+    return nil;
 }
 
 - (BOOL)isDismissingSheet:(uint32_t)sheetId {
@@ -282,8 +291,10 @@
     BOOL showGrabber = (flags & BK_SHEET_GRABBER) != 0u;
     BOOL scrollExpands = (flags & BK_SHEET_SCROLL_EXPANDS) != 0u;
     BOOL isFullScreen = (flags & BK_SHEET_FULL_SCREEN) != 0u;
+    BOOL isPlayer = isFullScreen && (flags & BK_SHEET_NOW_PLAYING) != 0u;
+    if (isPlayer) { flags &= ~(BK_SHEET_LIGHT_MODE | BK_SHEET_ZOOM); isLight = NO; }
     BOOL zoomFromAcc = (flags & BK_SHEET_ZOOM_FROM_ACCESSORY) != 0u;
-    BOOL wantZoom = (flags & BK_SHEET_ZOOM) != 0u && cfg &&
+    BOOL wantZoom = !isPlayer && (flags & BK_SHEET_ZOOM) != 0u && cfg &&
                     (zoomFromAcc || (cfg->zoom_w > 0.5f && cfg->zoom_h > 0.5f));
 
     if (!svc) {
@@ -306,6 +317,7 @@
         svc.bkSheetId = sheetId;
         svc.bkMasterCanvas = self;
         svc.bkIsFullScreen = isFullScreen;
+        svc.bkIsPlayer = isPlayer;
         svc.bkSurfaceCanvas = [self createSubSurfaceForOwnerVC:svc];
 
         // Wrap in a BKIOSNavigationController (bar hidden by default) so calling ios_hosted_bars_sync
@@ -316,6 +328,13 @@
         sheetNav.toolbarHidden = YES;
         sheetNav.view.accessibilityViewIsModal = YES;
         sheetNav.modalPresentationStyle = isFullScreen ? UIModalPresentationFullScreen : UIModalPresentationPageSheet;
+        if (isPlayer) {
+            // The window stays under it, and shows around the player on its way
+            sheetNav.modalPresentationStyle = UIModalPresentationOverFullScreen;
+            sheetNav.modalPresentationCapturesStatusBarAppearance = YES;
+            sheetNav.view.backgroundColor = UIColor.clearColor;
+            sheetNav.view.opaque = NO;
+        }
         sheetNav.modalInPresentation = disDismiss;
         sheetNav.overrideUserInterfaceStyle = isLight ? UIUserInterfaceStyleLight : UIUserInterfaceStyleDark;
         sheetNav.presentationController.delegate = svc;
@@ -386,7 +405,7 @@
         svc.bkSurfaceCanvas.frame = CGRectMake(0, 0, fmax(1.0, estW), fmax(1.0, estH));
         [svc.bkSurfaceCanvas updateSubSurfaceDrawableMetrics];
 
-        BOOL anim = !bk_reduce_motion_enabled();
+        BOOL anim = !isPlayer && !bk_reduce_motion_enabled();
         __weak typeof(self) weakSelf = self;
         bk_after_frame(^{
             BKIOSCanvasView *master = weakSelf;

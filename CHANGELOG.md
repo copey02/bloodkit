@@ -33,6 +33,8 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Added
 
+- 2026-12-27: Add `c.now_playing { n => ... }`, a full player for the cover a player bar opens. On iPhone and iPad the bar
+  turns into it in one Metal pass and follows a finger up and down; on the Mac it is a form.
 - 2026-12-27: Add opt-in `--small` to `bk build`, `bk run`, and `bk archive ios`, which optimizes Blood code for size.
   It disables loop unrolling, so hot numeric loops that index small stack arrays can become much slower. Part of #1
   (#22)

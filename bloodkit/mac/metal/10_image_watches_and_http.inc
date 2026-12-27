@@ -792,9 +792,16 @@ uint32_t bk_metal_texture_version(BkMetalEngine *eng) {
     return eng ? eng->textureVersion : 0u;
 }
 
+id<MTLTexture> bk_metal_texture(BkMetalEngine *eng, uint32_t tex_id) {
+    return !eng || tex_id < 1u || tex_id > BK_MAX_TEXTURES ? nil : eng->textures[tex_id - 1u];
+}
+
 CGImageRef bk_metal_texture_copy_cgimage(BkMetalEngine *eng, uint32_t tex_id, uint32_t max_px) {
-    if (!eng || tex_id < 1u || tex_id > BK_MAX_TEXTURES) return NULL;
-    id<MTLTexture> tex = eng->textures[tex_id - 1u];
+    return bk_texture_copy_cgimage(bk_metal_texture(eng, tex_id), max_px);
+}
+
+// Any thread: a texture is not written again once it is there.
+CGImageRef bk_texture_copy_cgimage(id<MTLTexture> tex, uint32_t max_px) {
     if (!tex) return NULL;
     NSUInteger w = tex.width;
     NSUInteger h = tex.height;

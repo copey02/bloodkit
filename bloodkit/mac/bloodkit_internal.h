@@ -532,6 +532,12 @@ NSURLCache *bk_shared_image_url_cache(void);
 uint32_t bk_metal_texture_register(BkMetalEngine *eng, id<MTLTexture> tex);
 uint32_t bk_metal_texture_load_rgba(BkMetalEngine *eng, const uint8_t *rgba, size_t rgba_len, uint32_t w, uint32_t h);
 void     bk_metal_texture_release(BkMetalEngine *eng, uint32_t tex_id);
+#if TARGET_OS_IPHONE
+/// What the full player draws itself with, and the queue all windows share. nil without Metal.
+id<MTLRenderPipelineState> bk_metal_now_playing_pipeline(id<MTLCommandQueue> *queue);
+#endif
+id<MTLTexture> bk_metal_texture(BkMetalEngine *eng, uint32_t tex_id);
+CGImageRef bk_texture_copy_cgimage(id<MTLTexture> tex, uint32_t max_px);
 CGImageRef bk_metal_texture_copy_cgimage(BkMetalEngine *eng, uint32_t tex_id, uint32_t max_px);
 uint32_t bk_metal_texture_version(BkMetalEngine *eng);
 void     bk_metal_texture_pool_stats(BkMetalEngine *eng, uint32_t *out_count, uint32_t *out_capacity, uint64_t *out_bytes);
