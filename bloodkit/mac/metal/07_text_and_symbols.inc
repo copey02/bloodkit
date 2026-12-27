@@ -224,6 +224,12 @@ static const BkShapedLineEntry *bk_atlas_lookup_or_shape_line(
         CGPoint stackPos[256];
         CGGlyph *gArr = (gCount <= 256) ? stackGlyphs : (CGGlyph *)malloc((size_t)gCount * sizeof(CGGlyph));
         CGPoint *pArr = (gCount <= 256) ? stackPos : (CGPoint *)malloc((size_t)gCount * sizeof(CGPoint));
+        if (!gArr || !pArr) { // only the heap arrays can be NULL
+            free(gArr);
+            free(pArr);
+            CFRelease(line);
+            return NULL;
+        }
         CTRunGetGlyphs(run, CFRangeMake(0, gCount), gArr);
         CTRunGetPositions(run, CFRangeMake(0, gCount), pArr);
 
@@ -540,6 +546,11 @@ uint32_t bk_metal_text_shape_line(BkMetalEngine *eng,
             CGPoint stackPos[256];
             CGGlyph *gArr = (gCount <= 256) ? stackGlyphs : (CGGlyph *)malloc((size_t)gCount * sizeof(CGGlyph));
             CGPoint *pArr = (gCount <= 256) ? stackPos : (CGPoint *)malloc((size_t)gCount * sizeof(CGPoint));
+            if (!gArr || !pArr) { // only the heap arrays can be NULL; draw the other runs
+                free(gArr);
+                free(pArr);
+                continue;
+            }
 
             CTRunGetGlyphs(run, CFRangeMake(0, gCount), gArr);
             CTRunGetPositions(run, CFRangeMake(0, gCount), pArr);
@@ -702,16 +713,18 @@ uint32_t bk_metal_symbol_emit(BkMetalEngine *eng,
             // Pack monochrome SF Symbol alpha directly into monoTex (.r8Unorm, page 0)
             // so SF Symbols batch in the exact same Metal draw call as text!
             uint8_t *r8 = (uint8_t *)malloc((size_t)bw * (size_t)bh);
-            if (r8) {
-                for (int i = 0; i < bw * bh; i++) {
-                    r8[i] = rgba[i * 4 + 3];
-                }
-                [eng->atlas.monoTex replaceRegion:MTLRegionMake2D((NSUInteger)ax, (NSUInteger)ay, (NSUInteger)bw, (NSUInteger)bh)
-                                      mipmapLevel:0
-                                        withBytes:r8
-                                      bytesPerRow:(NSUInteger)bw];
-                free(r8);
+            if (!r8) { // keep no slot, so the symbol is drawn the next time
+                free(rgba);
+                return 0;
             }
+            for (int i = 0; i < bw * bh; i++) {
+                r8[i] = rgba[i * 4 + 3];
+            }
+            [eng->atlas.monoTex replaceRegion:MTLRegionMake2D((NSUInteger)ax, (NSUInteger)ay, (NSUInteger)bw, (NSUInteger)bh)
+                                  mipmapLevel:0
+                                    withBytes:r8
+                                  bytesPerRow:(NSUInteger)bw];
+            free(r8);
             free(rgba);
 
             if (!slot) slot = &eng->atlas.symbols[idx];
