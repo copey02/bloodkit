@@ -43,14 +43,13 @@ def stage(ws, retain_all):
     # The control is a separate build of the same grid, able to hold all 320 covers.
     if retain_all:
         runtime = src / "ui_runtime.blood"
-        replace(runtime, "UI_PHOTO_CACHE_MAX: u64 = 256u64", "UI_PHOTO_CACHE_MAX: u64 = 320u64")
-        replace(runtime, "UI_PHOTO_PIXELS_MAX: f32 = 16.0e6", "UI_PHOTO_PIXELS_MAX: f32 = 20971520.0")
+        replace(runtime, "UI_PHOTO_BYTES_MAX: u64 = 64u64", "UI_PHOTO_BYTES_MAX: u64 = 128u64")
         replace(kit / "mac/albums.m", "RetainAll = 0", "RetainAll = 1")
 
     # Instrument the existing calls. Both hosts run the same declarative grid.
     replace(src / "ffi.blood", 'pub extern service BkHost {', '''pub extern service BkHost {
     fn albums_begin(handle: u64) = "bk_albums_begin"
-    fn albums_lookup(index: u64, texture: u32, entries: u64, seconds: f64) = "bk_albums_lookup"
+    fn albums_lookup(index: u64, texture: u32, entries: u64, resident: u64, seconds: f64) = "bk_albums_lookup"
     fn albums_request(req: u32, path: [u8]) = "bk_albums_request"
     fn albums_received(req: u32, texture: u32, w: f32, h: f32, seconds: f64) = "bk_albums_received"
     fn albums_forget(req: u32, texture: u32) = "bk_albums_forget"''')
@@ -60,7 +59,7 @@ def stage(ws, retain_all):
         replace(render, line, line + "\n    BkHost.albums_begin(ctx.handle)")
         line = "let pic = ui_load_photo_info(mut rt, ctx.handle, item.image_path, max_px)"
         replace(render, line, "let began = host_time_seconds()\n            " + line +
-                "\n            BkHost.albums_lookup(item.index, pic.0, rt.photo_cache.len(), host_time_seconds() - began)")
+                "\n            BkHost.albums_lookup(item.index, pic.0, rt.photo_cache.len(), rt.photo_bytes, host_time_seconds() - began)")
     photos = src / "ui_runtime_photos.blood"
     line = "let _ = texture_load_file_async(win_handle, req_id, path, max_px)"
     replace(photos, line, "BkHost.albums_request(req_id, pb.view_of())\n    " + line)

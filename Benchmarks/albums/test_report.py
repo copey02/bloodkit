@@ -8,12 +8,12 @@ from report import POLICIES, STEP, parse, read_trial, summary, validate
 
 
 def trial(side=256, policy="stock"):
-    limit = 320 if policy == "retain" else 256 if side == 128 else 244
+    limit = 320 if policy == "retain" or side == 128 else 192
     rows = []
     prior = 0
     for index in range(12):
         forward, back = index < 10, index == 11
-        reload = back and policy == "stock"
+        reload = back and limit < 320
         visible = 32
         visited = min(320, (index + 1) * visible)
         entries = min(visited, limit)
