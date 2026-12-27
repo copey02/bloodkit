@@ -33,6 +33,8 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Added
 
+- 2026-12-27: Accept `--framework NAME`, `--resource PATH` and a layered `--icon App.icon` from Icon Composer in
+  `bk build ios`, `bk run ios` and `bk archive ios`.
 - 2026-12-27: Add opt-in `--small` to `bk build`, `bk run`, and `bk archive ios`, which optimizes Blood code for size.
   It disables loop unrolling, so hot numeric loops that index small stack arrays can become much slower. Part of #1
   (#22)

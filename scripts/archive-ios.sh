@@ -44,7 +44,7 @@ while [[ $# -gt 0 ]]; do
             exec "$ROOT/bin/bk" archive --help ;;
         --device|--background-audio|--small|--uses-non-exempt-encryption) BUILD_ARGS+=("$1"); shift ;;
         # The others have a value, which may look like an option. build-ios.sh checks them.
-        --app|--entry|--name|--display-name|--bundle-id|--accent|--bloodkit-dir)
+        --app|--entry|--name|--display-name|--bundle-id|--accent|--bloodkit-dir|--framework|--resource)
             [[ $# -gt 1 ]] || usage_error "$1 requires a value"
             BUILD_ARGS+=("$1" "$2"); shift 2 ;;
         *) usage_error "unknown archive argument. See 'bk archive --help'." ;;

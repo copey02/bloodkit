@@ -6,6 +6,8 @@
 #   ./scripts/build-ios.sh --app examples/rows100k --name Rows100k --display-name "100k Rows" \
 #       --bundle-id dev.bloodkit.rows100k [--sim|--device] [--background-audio] [--icon assets/icon.svg] [--accent 8B3DFF[,DARK]] [--run [--udid UDID]]
 #   --version X.Y and --build N set the versions in Info.plist (1.0 and 1 without them). --entitlements FILE signs with them.
+#   --framework NAME links another Apple framework, and --resource PATH puts a file or folder in the bundle. Both can repeat.
+#   --icon takes a PNG or a layered .icon from Icon Composer.
 #   --archive is for archive-ios.sh: a device build with the icon in Assets.car, and its dSYM beside the .app.
 #   With --entry PKG.main in place of --app, it builds an entry point you wrote yourself.
 set -euo pipefail
@@ -33,6 +35,9 @@ ENTITLEMENTS=""
 ARCHIVE=0
 NON_EXEMPT=false
 PRIVACY_MANIFEST=""
+FRAMEWORKS=()
+RESOURCES=()
+LAYERED_ICON=0
 ACCENT=""
 OUT_ROOT="$ROOT/build"
 DO_RUN=0
@@ -54,7 +59,7 @@ while [[ $# -gt 0 ]]; do
         --icon) ICON_PATH="$2"; shift 2 ;;
         --out-dir) OUT_ROOT="$2"; shift 2 ;;
         --uses-non-exempt-encryption) NON_EXEMPT=true; shift ;;
-        --version|--build|--entitlements|--privacy-manifest)
+        --version|--build|--entitlements|--privacy-manifest|--framework|--resource)
             if [[ -z "${2:-}" || "$2" == --* ]]; then
                 echo "error: $1 requires a value" >&2
                 exit 2
@@ -64,6 +69,8 @@ while [[ $# -gt 0 ]]; do
                 --build) BUILD_NUMBER="$2" ;;
                 --entitlements) ENTITLEMENTS="$2" ;;
                 --privacy-manifest) PRIVACY_MANIFEST="$2" ;;
+                --framework) FRAMEWORKS+=("$2") ;;
+                --resource) RESOURCES+=("$2") ;;
             esac
             shift 2 ;;
         --archive) ARCHIVE=1; MODE="device"; shift ;;
@@ -79,8 +86,10 @@ while [[ $# -gt 0 ]]; do
         # For dev.sh, in its own copy of the code: keeps the bundle and the compiled host files that are still good.
         --dev|--dev-release) DEV="$1"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--display-name Label] [--bundle-id id] [--sim|--device] [--background-audio] [--icon path] [--accent RRGGBB[,DARK_RRGGBB]] [--version X.Y] [--build N] [--entitlements file] [--out-dir dir] [--small] [--run [--udid UDID]]"
+            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--display-name Label] [--bundle-id id] [--sim|--device] [--background-audio] [--icon path] [--accent RRGGBB[,DARK_RRGGBB]] [--version X.Y] [--build N] [--entitlements file] [--framework Name]... [--resource path]... [--out-dir dir] [--small] [--run [--udid UDID]]"
             echo "  --background-audio  Declare the audio background mode in Info.plist."
+            echo "  --framework Name    Link another Apple framework, such as MediaPlayer. Can repeat."
+            echo "  --resource path     Copy a file or folder into the bundle, next to the program. Can repeat."
             echo "  --small             Optimize Blood code for size instead of speed."
             exit 0
             ;;
@@ -115,6 +124,19 @@ BUILD_NUMBER="${BUILD_NUMBER:-1}"
 bk_check_version --version "$APP_VERSION"
 bk_check_version --build "$BUILD_NUMBER"
 if [[ -n "$ENTITLEMENTS" ]]; then bk_check_entitlements "$ENTITLEMENTS"; fi
+if [[ "${ICON_PATH%/}" == *.icon ]]; then
+    ICON_PATH="${ICON_PATH%/}"
+    LAYERED_ICON=1
+    bk_check_layered_icon "$ICON_PATH"
+fi
+EXTRA_FRAMEWORKS=()
+for f in ${FRAMEWORKS[@]+"${FRAMEWORKS[@]}"}; do
+    if [[ ! "$f" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]; then echo "error: '$f' is no framework name. Write it as in MediaPlayer" >&2; exit 2; fi
+    EXTRA_FRAMEWORKS+=(-framework "$f")
+done
+for r in ${RESOURCES[@]+"${RESOURCES[@]}"}; do
+    if [[ ! -e "$r" ]]; then echo "error: there is no resource at $r" >&2; exit 2; fi
+done
 DISPLAY_NAME="${DISPLAY_NAME:-$APP_NAME}"
 if [[ "$DISPLAY_NAME" == *[[:cntrl:]]* || ! "$DISPLAY_NAME" =~ [^[:space:]] ]]; then
     echo "error: use a nonempty display name without control characters" >&2
@@ -167,9 +189,21 @@ case "$(printf '%s' "$APP_NAME" | tr '[:upper:]' '[:lower:]')" in
     info.plist|privacyinfo.xcprivacy|assets.car|appicon*.png|_codesignature|embedded.mobileprovision|pkginfo) EXECUTABLE="$EXECUTABLE.bin" ;;
 esac
 BIN_PATH="$APP_DIR/$EXECUTABLE"
+# A resource must not take the place of what the bundle is made of. iOS looks names up in any case.
+RESOURCE_NAMES=$'\n'
+for r in ${RESOURCES[@]+"${RESOURCES[@]}"}; do
+    name="$(basename "$r")"
+    lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+    case "$lower" in
+        .|..|/|info.plist|privacyinfo.xcprivacy|assets.car|appicon*.png|_codesignature|embedded.mobileprovision|pkginfo|"$(printf '%s' "$EXECUTABLE" | tr '[:upper:]' '[:lower:]')")
+            echo "error: a resource can't be called '$name': the app's bundle has its own" >&2; exit 2 ;;
+    esac
+    if [[ "$RESOURCE_NAMES" == *$'\n'"$lower"$'\n'* ]]; then echo "error: there are two resources called '$name'" >&2; exit 2; fi
+    RESOURCE_NAMES+="$lower"$'\n'
+done
 # All that is in the bundle next to the binary. The Info.plist is written further down in this file.
 MADE_WITH="$OUT_DIR/.${APP_NAME}.made-with"
-MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO" "$APP_VERSION" "$BUILD_NUMBER")$(cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" "$ICON_PATH" 2>/dev/null | cksum || true)"
+MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO" "$APP_VERSION" "$BUILD_NUMBER" "$RESOURCE_NAMES")$( (cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" 2>/dev/null; find "$ICON_PATH" -type f -exec cat {} + 2>/dev/null) | cksum || true)"
 KEEP_BUNDLE=0
 if [[ -n "$DEV" && -x "$BIN_PATH" && "$(cat "$MADE_WITH" 2>/dev/null)" == "$MADE_NOW" ]]; then
     KEEP_BUNDLE=1
@@ -263,6 +297,7 @@ xcrun -sdk "$SDK" clang \
     -framework AVFAudio \
     -framework CoreVideo \
     -framework CoreMedia \
+    ${EXTRA_FRAMEWORKS[@]+"${EXTRA_FRAMEWORKS[@]}"} \
     -o "$BIN_PATH"
 
 if [[ -z "$DEV" ]] && LC_ALL=C grep -aq "__bk_dev_build__" "$BIN_PATH"; then
@@ -288,7 +323,7 @@ fi
 if [[ "$KEEP_BUNDLE" -eq 0 ]]; then
 echo "[5/6] Generating App Icon & Info.plist..."
 ICON_PNG="$APP_DIR/AppIcon60x60@3x.png"
-if [[ "$ARCHIVE" -eq 1 ]]; then
+if [[ "$ARCHIVE" -eq 1 || "$LAYERED_ICON" -eq 1 ]]; then
     :  # From the asset catalogue, below
 elif [[ -f "$ICON_PATH" && "$ICON_PATH" == *.png ]]; then
     sips -z 180 180 "$ICON_PATH" --out "$ICON_PNG" >/dev/null 2>&1 || cp "$ICON_PATH" "$ICON_PNG"
@@ -476,18 +511,24 @@ if [[ "$MODE" == "device" ]]; then
 fi
 
 CATALOG_ICON=()
-if [[ "$ARCHIVE" -eq 1 ]]; then
+if [[ "$ARCHIVE" -eq 1 || "$LAYERED_ICON" -eq 1 ]]; then
     plutil -remove CFBundleIcons "$APP_DIR/Info.plist"
     plutil -remove CFBundleIcons~ipad "$APP_DIR/Info.plist"
     CATALOG_ICON=("$ICON_PATH")
 fi
-if [[ -n "$ACCENT" || "$ARCHIVE" -eq 1 ]]; then
+if [[ -n "$ACCENT" || "${#CATALOG_ICON[@]}" -gt 0 ]]; then
     "$ROOT/scripts/accent-color.sh" "$ACCENT" "$SDK" "$MIN_IOS" "$APP_DIR" "$APP_DIR/Info.plist" ${CATALOG_ICON[@]+"${CATALOG_ICON[@]}"}
 fi
 
 plutil -lint -s "$APP_DIR/Info.plist"
 if [[ -n "$DEV" ]]; then echo "$MADE_NOW" > "$MADE_WITH"; fi
 fi
+
+for r in ${RESOURCES[@]+"${RESOURCES[@]}"}; do
+    to="$APP_DIR/$(basename "$r")"
+    rm -rf "$to"
+    cp -R "${r%/}" "$to"
+done
 
 echo "[6/6] Signing $APP_DIR..."
 SIGN=(--force --sign "${CODESIGN_IDENTITY:--}")

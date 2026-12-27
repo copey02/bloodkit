@@ -104,6 +104,8 @@ On Mac, the last window to claim remote controls owns them. Closing it clears th
 
 Pass `--background-audio` to `bk build ios`, `bk run ios` or `bk dev ios` for background playback. Background audio ticks run `draw`, `on` and effects without a Metal frame.
 
+For your own files in an iOS bundle pass `--resource PATH`, for another Apple framework `--framework NAME` (both can repeat), and for a layered icon `--icon App.icon`.
+
 ### Repository examples
 
 - [`examples/rows100k`](../../examples/rows100k/src/app.blood) shows a virtual list with selection.
@@ -119,7 +121,7 @@ Pass `--background-audio` to `bk build ios`, `bk run ios` or `bk dev ios` for ba
 ./bin/bk run mac       # build and launch on Mac
 ./bin/bk run ios --udid UDID  # omit --udid UDID for automatic selection
 ./bin/bk build mac     # build only, or use build ios
-./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # .xcarchive with a dSYM, needs a 1024x1024 PNG
+./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # .xcarchive with a dSYM, needs a 1024x1024 PNG or a .icon
 ```
 
 `run ios` boots the selected simulator if needed. `./bin/bk dev ios --udid UDID` needs one already running. Find its ID with `./bin/bk doctor`.

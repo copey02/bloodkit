@@ -64,6 +64,13 @@ test_usage() {
         expect "$c ios background audio help" 0 "--background-audio" bk "$c" ios --help
         expect "$c mac rejects background audio" 2 "--background-audio is only for ios" bk "$c" mac --background-audio
     done
+    for c in framework resource; do
+        expect "build ios $c help" 0 "--$c" bk build ios --help
+        expect "archive $c help" 0 "--$c" bk archive ios --help
+        expect "build mac rejects --$c" 2 "--$c is only for ios" bk build mac "--$c" x
+        expect "--$c without a value" 2 "--$c requires a value" "$ROOT/scripts/build-ios.sh" "--$c"
+        expect "archive: --$c without a value" 2 "--$c requires a value" "$ROOT/scripts/archive-ios.sh" "--$c"
+    done
     for c in build run archive; do expect "$c small help" 0 "--small" bk "$c" --help; done
     for c in mac ios; do
         expect "build-$c.sh small help" 0 "--small" "$ROOT/scripts/build-$c.sh" --help
@@ -457,6 +464,31 @@ EOF
     expect "audio mode string" 0 audio plutil -extract UIBackgroundModes.0 raw -expect string "$plist"
     expect "disable background audio" 0 "Built sim bundle" "${build[@]}"
     expect "no cached background modes" 1 "UIBackgroundModes" plutil -extract UIBackgroundModes raw "$plist"
+
+    # Files for the bundle, frameworks for the linker and a layered icon
+    local bundle="${plist%/*}"
+    mkdir -p extra/sounds extra/more
+    echo one > extra/words.txt; echo two > extra/sounds/hit.wav; echo three > extra/more/Words.txt
+    expect "build with resources" 0 "Built sim bundle" "${build[@]}" --resource extra/words.txt --resource extra/sounds/
+    expect "a file in the bundle" 0 one cat "$bundle/words.txt"
+    expect "a folder in the bundle" 0 two cat "$bundle/sounds/hit.wav"
+    echo four > extra/words.txt
+    expect "build with a changed resource" 0 "Built sim bundle" "${build[@]}" --resource extra/words.txt --resource extra/sounds
+    expect "the new file in the bundle" 0 four cat "$bundle/words.txt"
+    expect "no folder in the folder" 1 "No such file" cat "$bundle/sounds/sounds/hit.wav"
+    expect "build without resources" 0 "Built sim bundle" "${build[@]}"
+    expect "no resource left behind" 1 "No such file" cat "$bundle/words.txt"
+    expect "missing resource" 2 "there is no resource at extra/nope" "${build[@]}" --resource extra/nope
+    expect "two resources with one name" 2 "two resources called 'Words.txt'" "${build[@]}" --resource extra/words.txt \
+        --resource extra/more/Words.txt
+    cp extra/words.txt extra/info.PLIST
+    expect "resource in the place of Info.plist" 2 "can't be called 'info.PLIST'" "${build[@]}" --resource extra/info.PLIST
+    cp extra/words.txt extra/bloodkitapp
+    expect "resource in the place of the program" 2 "can't be called 'bloodkitapp'" "${build[@]}" --resource extra/bloodkitapp
+    expect "framework that is no name" 2 "is no framework name" "${build[@]}" --framework "-lz"
+    mkdir -p extra/Drop.icon
+    expect "missing layered icon" 1 "there is no icon file" "${build[@]}" --icon extra/Nope.icon
+    expect "layered icon without icon.json" 1 "no readable icon.json" "${build[@]}" --icon extra/Drop.icon
 
     # What the compiler is asked for
     print_arguments blood-args

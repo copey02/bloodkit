@@ -52,6 +52,15 @@ bk_check_entitlements() {
     fi
 }
 
+# bk_check_layered_icon <file.icon>: Icon Composer saves a folder with an icon.json.
+bk_check_layered_icon() {
+    if [[ ! -d "$1" ]]; then echo "error: there is no icon file '$1'" >&2; return 1; fi
+    if [[ ! -f "$1/icon.json" ]] || ! /usr/bin/python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$1/icon.json" 2>/dev/null; then
+        echo "error: the icon '$1' has no readable icon.json. Save it with Icon Composer" >&2
+        return 1
+    fi
+}
+
 # bk_check_archive_input <version> <build> <icon>: what the App Store needs and only the developer knows.
 bk_check_archive_input() {
     if [[ -z "$1" ]]; then echo "error: an archive needs --version (for example, --version 1.2)" >&2; return 1; fi
@@ -59,15 +68,16 @@ bk_check_archive_input() {
     bk_check_version --version "$1" || return 1
     bk_check_version --build "$2" || return 1
     if [[ "$3" == *.svg ]]; then
-        echo "error: an archive needs --icon with your own 1024x1024 PNG. BloodKit's placeholder icon can't go to the App Store" >&2
+        echo "error: an archive needs --icon with your own 1024x1024 PNG or .icon file. BloodKit's placeholder icon can't go to the App Store" >&2
         return 1
     fi
+    if [[ "${3%/}" == *.icon ]]; then bk_check_layered_icon "${3%/}"; return; fi
     if [[ ! -f "$3" ]]; then echo "error: there is no icon file '$3'" >&2; return 1; fi
     local info size
     info="$(sips -g format -g pixelWidth -g pixelHeight -g hasAlpha "$3" 2>/dev/null)" || info=""
     # sips believes the name of a file that it can't read, and then has no size for it
     if [[ "$info" != *"format: png"* || "$info" == *"<nil>"* ]]; then
-        echo "error: the icon '$3' is not a PNG. Give a 1024x1024 PNG" >&2
+        echo "error: the icon '$3' is not a PNG. Give a 1024x1024 PNG or a .icon file" >&2
         return 1
     fi
     size="$(awk '$1 == "pixelWidth:" { w = $2 } $1 == "pixelHeight:" { h = $2 } END { print w "x" h }' <<< "$info")"
