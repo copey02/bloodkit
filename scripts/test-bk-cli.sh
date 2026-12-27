@@ -28,6 +28,16 @@ expect() {
     echo "ok    $name"
 }
 
+smaller() {  # smaller <name> <binary with --small> <default binary>
+    local small default
+    small="$(stat -f %z "$2")" default="$(stat -f %z "$3")"
+    if [[ "$small" -ge $((default * 95 / 100)) ]]; then
+        echo "FAIL  $1: --small made $small bytes, the default $default"
+        return 1
+    fi
+    echo "ok    $1: --small is at least 5% smaller ($small < $default bytes)"
+}
+
 test_usage() {
     local c
     cd "$ROOT"
@@ -54,6 +64,13 @@ test_usage() {
         expect "$c ios background audio help" 0 "--background-audio" bk "$c" ios --help
         expect "$c mac rejects background audio" 2 "--background-audio is only for ios" bk "$c" mac --background-audio
     done
+    for c in build run archive; do expect "$c small help" 0 "--small" bk "$c" --help; done
+    for c in mac ios; do
+        expect "build-$c.sh small help" 0 "--small" "$ROOT/scripts/build-$c.sh" --help
+        expect "build $c rejects --small with --dev" 2 "--small is for release builds" env BLOOD=/usr/bin/false \
+            /bin/bash "$ROOT/bin/bk" build "$c" --small --dev --out-dir "$TMP/small-dev"
+    done
+    [[ ! -e "$TMP/small-dev" ]] || { echo "FAIL  --small --dev started a build"; return 1; }
     expect "archive without a platform" 2 "only makes archives for ios" bk archive
     expect "archive for a wrong platform" 2 "only makes archives for ios" bk archive mac
     expect "archive help" 0 "--version X.Y" bk archive ios --help
@@ -142,6 +159,8 @@ test_app() {
     fi
     echo "ok    app: macOS minimum matches the executable ($minos)"
     cd "$APP"
+    expect "app: build mac --small" 0 "Bundling Field Notes.app" ./bin/bk build mac --small --out-dir out-small
+    smaller "app: Mac" "out-small/Field Notes.app/Contents/MacOS/Field Notes" "$contents/MacOS/Field Notes"
     local scenes="UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes"
     # A shader source with a newer date must not make a build write the libraries again
     local before libs
@@ -153,6 +172,8 @@ test_app() {
         plutil -extract UIBackgroundModes json -o - "build/ios-sim/Field Notes.app/Info.plist"
     expect "app: single scene on simulator" 0 false \
         plutil -extract "$scenes" raw -expect bool "build/ios-sim/Field Notes.app/Info.plist"
+    expect "app: build ios --small" 0 "Built sim bundle" ./bin/bk build ios --small --out-dir out-small
+    smaller "app: iOS simulator" "out-small/ios-sim/Field Notes.app/Field Notes" "build/ios-sim/Field Notes.app/Field Notes"
     expect "app: build ios --device" 0 "Built device bundle" ./bin/bk build ios --device --accent 8B3DFF
     [[ "$(stat -f '%Fm %z' "${libs[@]}")" == "$before" ]] || { echo "FAIL  app: an iOS build wrote the shader libraries"; return 1; }
     echo "ok    app: iOS builds leave the shader libraries alone"
@@ -334,6 +355,11 @@ PY
         bk archive ios --version 1.2
     expect "app: versions and entitlements keep the app" 0 "[com.example.args] [--version] [2.0] [--build] [7] [--entitlements] [--app]" \
         bk build ios --version 2.0 --build 7 --entitlements --app
+    expect "app: small Mac build" 0 "[com.example.args] [--small]" bk build mac --small
+    expect "app: small Mac run" 0 "[--run] [--small]" bk run mac --small
+    expect "app: small iOS device build" 0 "[com.example.args] [--device] [--small]" bk build ios --device --small
+    expect "app: small iOS run" 0 "[--run] [--small]" bk run ios --small
+    expect "app: small archive" 0 "[com.example.args] [--small]" bk archive ios --small
     expect "app: another app" 0 "build-mac.sh [--app] [other] [--name] [Other]" bk build mac --app other --name Other
     cd "$repo"
     printf '\n  0.1.0  \r\n\r\n' > VERSION
@@ -430,6 +456,13 @@ EOF
     expect "audio mode string" 0 audio plutil -extract UIBackgroundModes.0 raw -expect string "$plist"
     expect "disable background audio" 0 "Built sim bundle" "${build[@]}"
     expect "no cached background modes" 1 "UIBackgroundModes" plutil -extract UIBackgroundModes raw "$plist"
+
+    # What the compiler is asked for
+    print_arguments blood-args
+    build=(env BLOOD="$PWD/blood-args" ./scripts/build-ios.sh --entry example.main)
+    expect "iOS release optimization" 0 "[--release] [--opt] [3] [--lto] [off] [--target]" "${build[@]}"
+    expect "small iOS optimization" 0 "[--release] [--opt] [z] [--lto] [full] [--target]" "${build[@]}" --small
+    expect "dev iOS optimization" 0 "[--release] [--opt] [0] [--target]" "${build[@]}" --dev
 
     # bk puts $HOME/.blood/bin first. Keep every run inside the fixture.
     local run=(env HOME="$PWD" /bin/bash "$ROOT/bin/bk" run ios --entry example.main)

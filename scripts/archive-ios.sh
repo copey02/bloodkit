@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do
         --sim|--run|--udid|--dev|--dev-release) echo "error: an archive is a release build for devices, without $1" >&2; exit 2 ;;
         -h|--help)
             exec "$ROOT/bin/bk" archive --help ;;
-        --device|--background-audio|--uses-non-exempt-encryption) BUILD_ARGS+=("$1"); shift ;;
+        --device|--background-audio|--small|--uses-non-exempt-encryption) BUILD_ARGS+=("$1"); shift ;;
         # The others have a value, which may look like an option. build-ios.sh checks them.
         --app|--entry|--name|--display-name|--bundle-id|--accent|--bloodkit-dir)
             [[ $# -gt 1 ]] || usage_error "$1 requires a value"
