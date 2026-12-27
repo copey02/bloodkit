@@ -211,7 +211,7 @@ if [[ -n "$SIGN_IDS" ]]; then
     ok "${ID_COUNT} Apple Development signing identity(ies) found (${ID_FIRST})"
 else
     warn "No Apple Development signing identity found (needed only for --device / TestFlight)" \
-         "Open Xcode -> Settings -> Accounts, sign in with your Apple ID, click Manage Certificates -> '+' -> Apple Development, then set DEVELOPMENT_TEAM=<TEAM_ID>"
+         "Open Xcode -> Settings -> Accounts, sign in with your Apple ID, click Manage Certificates -> '+' -> Apple Development, then sign a build with it: CODESIGN_IDENTITY='Apple Development' ./bin/bk build ios --device"
 fi
 
 if xcrun devicectl list devices >/dev/null 2>&1; then
