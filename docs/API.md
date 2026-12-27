@@ -292,7 +292,7 @@ pub fn bk_app_work(worker_box: u64) {
 
 - `ios` and `mac` win over the settings at the top, so one workspace can have a different app for each.
 - Options win over `bk.json`. `--framework` and `--resource` add to its lists. `--app` with another app, or `--entry`, starts without its settings.
-- Paths are relative to `bk.json`. A missing file, an unknown setting or a wrong type stops the build.
+- Paths are relative to `bk.json`. `app` has to be in the workspace; the others can lead out of it. A missing file, an unknown setting or a wrong type stops the build.
 - An app without `bk.json` takes its settings from `scripts/run-mac.sh` and `scripts/run-ios.sh`. With one, those scripts are not read.
 
 **Trying a BloodKit change:** `./bin/bk dev ios --bloodkit ../bloodkit` builds the app with the BloodKit clone in that folder. `run` and `build` take it too, `archive` refuses it. The build happens in a copy under `build/`, so `package.blood` and `package.lock` stay as they are.

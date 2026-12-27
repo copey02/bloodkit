@@ -125,7 +125,7 @@ Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `ac
 ```
 
 `run ios` boots the selected simulator if needed. `./bin/bk dev ios --udid UDID` needs one already running. Find its ID with `./bin/bk doctor`.
-To try a BloodKit change in an app, add `--bloodkit DIR` with the folder of a clone. An app that takes BloodKit from Git runs the `bk` of a clone.
+To try a BloodKit change in an app, add `--bloodkit DIR` with the folder of a clone. An app that takes BloodKit from Git runs the `bk` of a clone. Archives need that clone clean and at the revision in the app's `package.lock`; other commands warn.
 Run one `blood build` at a time in each workspace. In the repository, `./bin/bk dev` needs `--app`.
 Use `./bin/bk --help` for commands and `blood show bloodkit.<symbol> --sig` for an exact signature.
 The scripts in `scripts/` also work on their own.
