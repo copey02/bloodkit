@@ -348,7 +348,7 @@ test_host() {
 
 test_host mac -framework AppKit > mac.out 2>&1 &
 mac_job=$!
-test_host catalyst -target "$(uname -m)-apple-ios17.0-macabi" \
+test_host catalyst -target "$(uname -m)-apple-ios17.4-macabi" \
     -isystem "$sdk/System/iOSSupport/usr/include" -iframework "$sdk/System/iOSSupport/System/Library/Frameworks" \
     -L"$sdk/System/iOSSupport/usr/lib" -framework UIKit > catalyst.out 2>&1 &
 catalyst_job=$!

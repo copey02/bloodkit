@@ -102,7 +102,7 @@ if [[ -z "$ENTRY" ]]; then
 fi
 
 # The oldest iOS an app runs on: for the compilers, Info.plist and the asset catalogue
-MIN_IOS="17.0"
+MIN_IOS="17.4"
 if [[ "$MODE" == "sim" ]]; then
     SDK="iphonesimulator"
     TARGET="arm64-apple-ios${MIN_IOS}-simulator"

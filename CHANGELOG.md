@@ -18,6 +18,22 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+### Upgrading from 0.3.1
+
+These changes are breaking and will ship in v0.4.0.
+
+- Set `toolchain: "0.0.24"` in your app's `workspace.blood`.
+- Apps now need iOS 17.4 or later. They no longer install on iOS 17.0–17.3.
+- If you set `BLOOD_CACHE_DIR`, point it outside the workspace. Blood 0.0.24 rejects a cache inside it.
+- Run `./bin/bk new` from v0.4.0 to generate a fresh app. Copy `vendor/bloodkit/`, `bin/bk`, `scripts/build-ios.sh`, and
+  `scripts/compile-metallib.sh` into your app together.
+
+### Changed
+
+- 2026-12-27: Move to Blood 0.0.24 and raise the minimum iOS version from 17.0 to 17.4 (#11)
+- 2026-12-27: Fail CI unless the rebuilt `.metallib` files match the committed ones byte for byte, along with
+  `compiled.sha256` (#11)
+
 ## [0.3.1] - 2026-12-27
 
 ### Upgrading from 0.3.0

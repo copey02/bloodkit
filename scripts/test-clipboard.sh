@@ -2,9 +2,11 @@
 # Exercise the actual clipboard hosts and editor commands with only in-memory pasteboards.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dir="$(mktemp -d /tmp/bk_clipboard.XXXXXX)"
-trap 'rm -rf "$dir"' EXIT
-export BLOOD_CACHE_DIR="$dir/blood-cache"
+tmp="$(mktemp -d /tmp/bk_clipboard.XXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+export BLOOD_CACHE_DIR="$tmp/blood-cache" # Blood rejects a cache inside the workspace
+dir="$tmp/ws"
+mkdir "$dir"
 cp -R bloodkit "$dir/"
 sed 's/members: .*/members: ["bloodkit"]/' workspace.blood > "$dir/workspace.blood"
 cd "$dir"
@@ -152,7 +154,7 @@ for fw in Foundation Metal QuartzCore CoreText CoreGraphics CoreImage IOSurface 
 done
 xcrun --sdk macosx clang "${flags[@]}" -framework AppKit -o mac
 ./mac
-xcrun --sdk macosx clang "${flags[@]}" -target "$(uname -m)-apple-ios17.0-macabi" \
+xcrun --sdk macosx clang "${flags[@]}" -target "$(uname -m)-apple-ios17.4-macabi" \
     -isystem "$sdk/System/iOSSupport/usr/include" -iframework "$sdk/System/iOSSupport/System/Library/Frameworks" \
     -L"$sdk/System/iOSSupport/usr/lib" -framework UIKit -o catalyst
 ./catalyst

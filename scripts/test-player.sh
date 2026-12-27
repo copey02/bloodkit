@@ -6,9 +6,10 @@
 #   ./scripts/test-player.sh --ios    the iPhone app, on this Mac (Mac Catalyst)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WS="$(mktemp -d /tmp/bk_player.XXXXXX)"; WS="$(cd "$WS" && pwd -P)"
-trap 'rm -rf "$WS"' EXIT
-export BLOOD_CACHE_DIR="$WS/blood-cache"
+TMP_DIR="$(mktemp -d /tmp/bk_player.XXXXXX)"; TMP_DIR="$(cd "$TMP_DIR" && pwd -P)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+export BLOOD_CACHE_DIR="$TMP_DIR/blood-cache" # Blood rejects a cache inside the workspace
+WS="$TMP_DIR/ws"
 mkdir -p "$WS/player/src"
 cp -R "$ROOT/bloodkit" "$ROOT/scripts" "$WS/"
 TOOLCHAIN="$("$ROOT/scripts/workspace-toolchain.sh")"

@@ -6,9 +6,10 @@
 #   ./scripts/test-together.sh --ios [--shots DIR]    the iPhone host on this Mac (Mac Catalyst), with tiles
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WS="$(mktemp -d /tmp/bk_together.XXXXXX)"
-trap 'rm -rf "$WS"' EXIT
-export BLOOD_CACHE_DIR="$WS/blood-cache"
+TMP_DIR="$(mktemp -d /tmp/bk_together.XXXXXX)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+export BLOOD_CACHE_DIR="$TMP_DIR/blood-cache" # Blood rejects a cache inside the workspace
+WS="$TMP_DIR/ws"
 mkdir -p "$WS/together/src"
 cp -R "$ROOT/bloodkit" "$ROOT/scripts" "$WS/"
 TOOLCHAIN="$("$ROOT/scripts/workspace-toolchain.sh")"

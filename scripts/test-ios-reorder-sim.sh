@@ -576,8 +576,8 @@ void bk_ios_app_close(uint64_t app_handle) { (void)app_handle; }
 EOF
 
 SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-echo "[test-ios-reorder-sim] Compiling native host + reorder test harness (arm64-apple-ios17.0-simulator, -Werror)..."
-xcrun clang -fobjc-arc -isysroot "$SIM_SDK" -target arm64-apple-ios17.0-simulator \
+echo "[test-ios-reorder-sim] Compiling native host + reorder test harness (arm64-apple-ios17.4-simulator, -Werror)..."
+xcrun clang -fobjc-arc -isysroot "$SIM_SDK" -target arm64-apple-ios17.4-simulator \
     -Wall -Wextra -Werror -Wno-c23-extensions \
     -I"$ROOT" -I"$ROOT/bloodkit/mac" \
     "$TMPW/main.m" "$ROOT/bloodkit/ios/bloodkit_uikit.m" "$ROOT/bloodkit/mac/bloodkit_metal.m" \

@@ -358,7 +358,7 @@ status=0
 for platform in macOS Catalyst; do
     flags=(-framework AppKit)
     if [[ "$platform" == Catalyst ]]; then
-        flags=(-target "$(uname -m)-apple-ios17.0-macabi" -isystem "$ios/usr/include"
+        flags=(-target "$(uname -m)-apple-ios17.4-macabi" -isystem "$ios/usr/include"
                -iframework "$ios/System/Library/Frameworks" -L"$ios/usr/lib" -framework UIKit)
     fi
     mkdir "$tmp/$platform"

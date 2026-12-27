@@ -122,7 +122,7 @@ echo "PASS: otool -L confirms SafariServices, PhotosUI, and MediaPlayer are abse
 
 # 2. Verify an app whose custom script STILL passes -framework SafariServices -framework PhotosUI -framework MediaPlayer still links cleanly
 echo "[2/4] Verifying backward-compatible linking when custom scripts still pass those flags ..."
-xcrun --sdk iphonesimulator clang -arch arm64 -target arm64-apple-ios17.0-simulator -fobjc-arc -O2 -Wl,-dead_strip \
+xcrun --sdk iphonesimulator clang -arch arm64 -target arm64-apple-ios17.4-simulator -fobjc-arc -O2 -Wl,-dead_strip \
     "$OUT_SIM/bloodkit_uikit.o" \
     "$OUT_SIM/bloodkit_metal.o" \
     "$OUT_SIM/bloodkit_audio.o" \
@@ -143,7 +143,7 @@ echo "[3/4] Building simulator test for first use of Safari, Photos and MediaPla
 HOST=()
 for src in ios/bloodkit_uikit.m mac/bloodkit_{metal,audio,net,dev}.m; do
     obj="$TMP_DIR/$(basename "$src" .m).o"
-    xcrun --sdk iphonesimulator clang -arch arm64 -target arm64-apple-ios17.0-simulator -std=c23 -fobjc-arc -O2 \
+    xcrun --sdk iphonesimulator clang -arch arm64 -target arm64-apple-ios17.4-simulator -std=c23 -fobjc-arc -O2 \
         -Wall -Wextra -Werror -Wno-c23-extensions -Ddlopen=bk_test_dlopen -I"$WS/bloodkit/mac" \
         -c "$WS/bloodkit/$src" -o "$obj"
     HOST+=("$obj")
@@ -414,12 +414,12 @@ __attribute__((constructor)) static void startLazyTest(void) {
 }
 EOF
 
-xcrun --sdk iphonesimulator clang -arch arm64 -target arm64-apple-ios17.0-simulator -std=c23 -fobjc-arc -O2 \
+xcrun --sdk iphonesimulator clang -arch arm64 -target arm64-apple-ios17.4-simulator -std=c23 -fobjc-arc -O2 \
     -I"$WS/bloodkit/mac" -c "$TMP_DIR/harness.m" -o "$TMP_DIR/harness.o"
 
 TEST_APP="$TMP_DIR/LazyTest.app"
 cp -R "$OUT_SIM/LazyApp.app" "$TEST_APP"
-xcrun --sdk iphonesimulator clang -arch arm64 -target arm64-apple-ios17.0-simulator -fobjc-arc -O2 -Wl,-dead_strip \
+xcrun --sdk iphonesimulator clang -arch arm64 -target arm64-apple-ios17.4-simulator -fobjc-arc -O2 -Wl,-dead_strip \
     "${HOST[@]}" \
     "$TMP_DIR/harness.o" \
     "$OUT_SIM/libapp.a" \

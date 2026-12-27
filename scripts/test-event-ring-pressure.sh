@@ -2,9 +2,11 @@
 # Exercise both native queues with real window slots, without launching a simulator.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dir="$(mktemp -d /tmp/bk_ring.XXXXXX)"
-trap 'rm -rf "$dir"' EXIT
-export BLOOD_CACHE_DIR="$dir/blood-cache"
+tmp="$(mktemp -d /tmp/bk_ring.XXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+export BLOOD_CACHE_DIR="$tmp/blood-cache" # Blood rejects a cache inside the workspace
+dir="$tmp/ws"
+mkdir "$dir"
 cat > "$dir/ring.m" <<'OBJC'
 #import <TargetConditionals.h>
 #include <assert.h>
@@ -1023,7 +1025,7 @@ done
 xcrun --sdk macosx clang "${flags[@]}" -framework AppKit -o "$dir/mac"
 status=0
 "$dir/mac" || status=1
-xcrun --sdk macosx clang "${flags[@]}" -target "$(uname -m)-apple-ios17.0-macabi" \
+xcrun --sdk macosx clang "${flags[@]}" -target "$(uname -m)-apple-ios17.4-macabi" \
     -isystem "$sdk/System/iOSSupport/usr/include" -iframework "$sdk/System/iOSSupport/System/Library/Frameworks" \
     -L"$sdk/System/iOSSupport/usr/lib" -framework UIKit -o "$dir/catalyst"
 "$dir/catalyst" || status=1
