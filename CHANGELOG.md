@@ -18,9 +18,32 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
+### Upgrading from 0.3.0
+
+Run `./bin/bk new` from v0.3.1 to generate a fresh app. Copy `vendor/bloodkit/`, `scripts/build-ios.sh`, and
+`scripts/compile-metallib.sh` into your app. To refresh the API guides, also copy `docs/API.md` and `docs/LOW_LEVEL_API.md`.
+
 ### Fixed
 
-- 2026-12-27: Keep both Mac sheet buttons visible when a long title needs an ellipsis (#6)
+- 2026-12-27: Set `MinimumOSVersion` in the iOS app's `Info.plist` from the same `MIN_IOS` setting as the Mach-O
+  `minos` and the asset catalog deployment target (#4)
+- 2026-12-27: Keep Mac confirm and cancel buttons within the sheet width. Long titles now end in an ellipsis so
+  the buttons stay visible without overlapping (#12)
+
+### Changed
+
+- 2026-12-27: Speed up GitHub Actions with three parallel macOS jobs, parallel Metal shader compilation, and a
+  fast path for documentation-only changes (#3)
+- 2026-12-27: Make the right-to-left row truncation test about 2.6 times faster with the same regression coverage (#2)
+- 2026-12-27: Add `CONTRIBUTING.md`, `SECURITY.md`, issue templates, and README setup tips. Remind bug reporters to
+  redact identifying details from logs (#2, #5, #10)
+
+### Removed
+
+- 2026-12-27: Remove the top-level `crimson/` demo. `docs/LOW_LEVEL_API.md` now links directly to the maintained
+  low-level Mac sample (#5, #10)
 
 ## [0.3.0] - 2026-12-26
 
