@@ -226,8 +226,11 @@ BOOL bk_metal_rest_buffers(BkMetalEngine *eng) {
     return all;
 }
 
+static void bk_wrap_clear_layouts(void);
+
 void bk_metal_reclaim_memory(BkMetalEngine *eng) {
     if (!eng) return;
+    bk_wrap_clear_layouts();
     // Wait for any in-flight command buffers before dropping scratch render targets
     for (int i = 0; i < BK_RING_SLOTS; i++) {
         id<MTLCommandBuffer> cb = eng->slotCmdBuf[i];
