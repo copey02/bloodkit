@@ -567,6 +567,7 @@ static NSText *bk_editor_of(NSView *v) {
 @property (nonatomic, strong) NSTextField *title;
 @property (nonatomic, strong) NSButton *cancel;
 @property (nonatomic, strong) NSButton *confirm;
+@property (nonatomic, assign) CGFloat buttonLayoutWidth;
 @property (nonatomic, assign) BOOL drawn;
 @property (nonatomic, assign) BOOL begun;
 @property (nonatomic, assign) BOOL queueActions;

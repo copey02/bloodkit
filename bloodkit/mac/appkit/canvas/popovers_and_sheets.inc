@@ -194,6 +194,7 @@ static void bk_cancel_sheets_on(NSWindow *window) {
 
     s.cancel = [NSButton buttonWithTitle:@"Cancel" target:s action:@selector(onCancel:)];
     s.confirm = [NSButton buttonWithTitle:@"" target:s action:@selector(onConfirm:)];
+    s.cancel.lineBreakMode = s.confirm.lineBreakMode = NSLineBreakByTruncatingTail;
     for (NSView *v in @[title, back, sub, shadow, bottomLine, s.cancel, s.confirm]) [root addSubview:v];
     return s;
 }
@@ -222,17 +223,25 @@ static void bk_cancel_sheets_on(NSWindow *window) {
         if (@available(macOS 26.0, *)) s.cancel.tintProminence = tint ? NSTintProminenceSecondary : NSTintProminenceAutomatic;
     }
     BOOL noCancel = (flags & BK_SHEET_HAS_CANCEL) == 0u;
-    if (made || s.cancel.hidden != noCancel || ![s.confirm.title isEqualToString:confirm]) {
+    CGFloat width = NSWidth(s.window.contentView.bounds);
+    if (made || s.buttonLayoutWidth != width || s.cancel.hidden != noCancel || ![s.confirm.title isEqualToString:confirm]) {
+        s.buttonLayoutWidth = width;
         s.cancel.hidden = noCancel;
         s.confirm.title = confirm;
         s.confirm.hidden = confirm.length == 0;
-        CGFloat right = kSheetW - 20.0;
-        for (NSButton *b in @[s.confirm, s.cancel]) {
-            if (b.hidden) continue;
-            CGFloat w = fmax(66.0, b.intrinsicContentSize.width);
-            b.frame = NSMakeRect(right - w, 20.0, w, 24.0);
-            right -= w + 8.0;
+        CGFloat margin = fmin(kSheetMargin, width / 4);
+        CGFloat gap = s.cancel.hidden || s.confirm.hidden ? 0 : fmin(8.0, width / 4);
+        CGFloat available = width - 2 * margin - gap;
+        CGFloat cancelW = s.cancel.hidden ? 0 : fmax(66.0, s.cancel.intrinsicContentSize.width);
+        CGFloat confirmW = s.confirm.hidden ? 0 : fmax(66.0, s.confirm.intrinsicContentSize.width);
+        if (cancelW + confirmW > available) {
+            // Keep the shorter title at its natural width, or share equally if neither fits in half.
+            cancelW = fmin(cancelW, fmax(available / 2, available - confirmW));
+            confirmW = available - cancelW;
         }
+        CGFloat right = width - margin;
+        if (!s.confirm.hidden) s.confirm.frame = NSMakeRect(right - confirmW, 20.0, confirmW, 24.0);
+        if (!s.cancel.hidden) s.cancel.frame = NSMakeRect(right - confirmW - gap - cancelW, 20.0, cancelW, 24.0);
     }
 
     [self fitSubSurface:s.subCanvas size:s.subCanvas.frame.size outInfo:outInfo];

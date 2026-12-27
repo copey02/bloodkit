@@ -18,6 +18,10 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+### Fixed
+
+- 2026-12-27: Keep both Mac sheet buttons visible when a long title needs an ellipsis (#6)
+
 ## [0.3.0] - 2026-12-26
 
 **Upgrade notes**

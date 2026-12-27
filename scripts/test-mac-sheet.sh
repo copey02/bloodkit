@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Tests the Mac sheet (bk_mac_sheet_sync) live against AppKit, with typed keys and no BloodKit drawing:
+#   --buttons-only runs just the button layout checks, without presenting the sheet.
 #   (1) it is an AppKit sheet on its window: size, titles, places of the buttons, first field, Tab order, focus, VoiceOver
 #   (2) Return confirms only when confirm is enabled, Escape asks to leave, a click on Cancel cancels
 #   (3) typed text is kept: bursts, slow frames, an app that changes the text, more than an event can carry
@@ -191,6 +192,67 @@ static NSButton *button(NSWindow *sheet, NSString *title) {
         NSButton *b = find(sheet.contentView, NSButton.class, i);
         if (!b || [b.title isEqualToString:title]) return b;
     }
+}
+
+// Sync without presenting so these checks need neither keyboard focus nor a sheet animation.
+static void buttonWidths(uint64_t win) {
+    BkSurfaceInfo info;
+    NSString *longTitle = [@"Confirm " stringByPaddingToLength:92 withString:@"another item " startingAtIndex:0];
+    NSWindow *sheet = nil;
+    NSButton *cancel = nil, *confirm = nil;
+    for (NSArray *test in @[
+        @[@470, @"Cancel", @"Save"], @[@470, @"Cancel", @"Delete"], @[@470, @"Cancel", @"Create Account"],
+        @[@470, @"Cancel", longTitle], @[@470, @"", longTitle], @[@470, longTitle, longTitle],
+        @[@200, longTitle, longTitle], @[@200, @"Cancel", @"Save"], @[@200, @"Cancel", longTitle],
+        @[@150, longTitle, @"Save"], @[@150, longTitle, @""], @[@470, longTitle, @"Save"]
+    ]) {
+        CGFloat width = [test[0] doubleValue];
+        NSString *left = test[1], *right = test[2];
+        if (sheet) {
+            [sheet setContentSize:NSMakeSize(width, NSHeight(sheet.contentView.bounds))];
+            cancel.title = left; // simulate a localized Cancel
+        }
+        uint32_t flags = BK_SHEET_CONFIRM_ENABLED | (left.length ? BK_SHEET_HAS_CANCEL : 0);
+        bk_mac_sheet_sync(win, 6, 1, 260, (const uint8_t *)"Widths", 6,
+                          (const uint8_t *)right.UTF8String, strlen(right.UTF8String), flags, &info);
+        if (!sheet) {
+            sheet = windowOf(@"Widths");
+            cancel = button(sheet, left);
+            confirm = button(sheet, right);
+        }
+        NSView *root = sheet.contentView;
+        CHECK(cancel && confirm && NSWidth(root.bounds) == width, "missing buttons or wrong sheet width %.1f", NSWidth(root.bounds));
+        CHECK(cancel.hidden == !left.length && confirm.hidden == !right.length, "wrong button visibility");
+        NSRect screen = [sheet convertRectToScreen:[root convertRect:root.bounds toView:nil]];
+        CGFloat edge = width - 20;
+        for (NSButton *b in @[confirm, cancel]) {
+            if (b.hidden) continue;
+            NSRect r = b.frame, ax = b.accessibilityFrame;
+            CHECK(NSMinX(r) >= 20 && NSMaxX(r) == edge && NSWidth(r) > 0, "button %@ outside %.0f pt sheet", NSStringFromRect(r), width);
+            CGFloat natural = fmax(66, b.intrinsicContentSize.width);
+            if (natural <= (width - 48) / 2) {
+                CHECK(NSEqualRects(r, NSMakeRect(edge - natural, 20, natural, 24)), "fitting button moved: %@", NSStringFromRect(r));
+            }
+            NSString *title = b == cancel ? left : right;
+            CHECK(b.lineBreakMode == NSLineBreakByTruncatingTail && [b.title isEqualToString:title],
+                  "expected tail truncation with the full title");
+            CHECK([root hitTest:NSMakePoint(NSMinX(r) + 3, NSMidY(r))] == b &&
+                  [root hitTest:NSMakePoint(NSMaxX(r) - 3, NSMidY(r))] == b, "button misses its edges");
+            // AppKit can include a point of bezel outside the view in the accessibility frame.
+            NSRect drawn = [sheet convertRectToScreen:[b convertRect:b.bounds toView:nil]];
+            CHECK(NSContainsRect(screen, ax) && NSContainsRect(NSInsetRect(drawn, -2, -2), ax) && NSContainsRect(ax, NSInsetRect(drawn, 2, 2)),
+                  "accessibility frame %@ does not follow %@", NSStringFromRect(ax), NSStringFromRect(drawn));
+            edge = NSMinX(r) - (b == confirm && left.length ? 8 : 0);
+        }
+        if ([left isEqualToString:longTitle] || [right isEqualToString:longTitle]) {
+            CHECK(edge == 20, "overflowing titles should use all available space");
+        }
+        if (left.length && right.length) {
+            CHECK(!NSIntersectsRect(cancel.accessibilityFrame, confirm.accessibilityFrame), "accessibility frames overlap");
+        }
+    }
+    bk_mac_sheet_sync(win, 6, 0, 0, NULL, 0, NULL, 0, 0, &info);
+    PASS("sheet button bounds, truncation, hit testing and VoiceOver");
 }
 
 /// A page can keep the same id and label as its action changes. A sheet has a separate control cache.
@@ -484,12 +546,19 @@ static void moreTests(void) {
     bk_window_destroy(h);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     @autoreleasepool {
         setenv("BK_BACKGROUND", "1", 1);
         uint64_t h = openWindow("One", 900, 700);
         NSWindow *win = windowOf(@"One");
         CHECK(win.visible, "the window is not visible");
+
+        buttonWidths(h);
+        if (argc == 2 && !strcmp(argv[1], "--buttons-only")) {
+            bk_window_destroy(h);
+            fprintf(stderr, "SHEET_MAC_PASS\n");
+            return 0;
+        }
 
         // (1) An AppKit sheet with its parts in place
         App a = makeApp(h);
@@ -724,7 +793,7 @@ clang -x objective-c -fobjc-arc -fmodules -O2 -Wall -Wextra -Werror \
     -o "$TMP_DIR/mac_sheet_test"
 
 echo "[test-mac-sheet] Running live macOS test..."
-OUT="$("$TMP_DIR/mac_sheet_test" 2>&1 || true)"
+OUT="$("$TMP_DIR/mac_sheet_test" "$@" 2>&1 || true)"
 echo "$OUT"
 if ! echo "$OUT" | grep -q "SHEET_MAC_PASS"; then
     echo "error: macOS sheet test failed" >&2
