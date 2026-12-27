@@ -18,11 +18,6 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
-### Fixed
-
-- 2026-12-27: Keep the pages an app has open when an iPhone Duo folds. With two or more pages above the first, UIKit put
-  them off, and the app was told that somebody had gone back.
-
 ## [0.4.0] - 2026-12-27
 
 ### Upgrading from 0.3.1
@@ -73,6 +68,9 @@ These changes are breaking.
 
 ### Fixed
 
+- 2026-12-27: Keep the pages an app has open when an iPhone Duo folds. With two or more pages above the first,
+  UIKit put them off and the app was told that somebody had gone back; opening two or more pages at once now
+  replaces the stack directly without sliding in (#38)
 - 2026-12-27: Link `--small` iOS builds of apps that use TLS. The linker stopped at the AES and SHA instructions
   (#40)
 - 2026-12-27: Avoid caching blank glyphs or incomplete shaped lines when rasterization or R8 buffer allocation fails,
