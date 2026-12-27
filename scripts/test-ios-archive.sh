@@ -225,6 +225,43 @@ done
 echo '<plist version="1.0"><dict><key>NSPrivacyTracking</key><string>yes</string></dict></plist>' > "$TMP/tracking.plist"
 refuse "tracking must be boolean" "boolean for NSPrivacyTracking" "${VALID[@]}" --privacy-manifest "$TMP/tracking.plist"
 
+# Resources: names the bundle has already, in any spelling macOS takes for the same, and things that can't be copied
+mkdir -p "$TMP/res/folder" "$TMP/res/loop" "$TMP/res/dangling" "$TMP/res/pipe" "$TMP/res/key" "$TMP/res/key-link" "$TMP/res/key-copy" "$TMP/res/two"
+echo "data" > "$TMP/res/data.bin"
+echo "data" > "$TMP/res/two/DATA.bin"
+echo "inner" > "$TMP/res/folder/inner.txt"
+ln -s "$TMP/res/data.bin" "$TMP/res/link.bin"
+ln -s "$TMP/res/folder" "$TMP/res/linked"
+ln -s . "$TMP/res/loop/up"
+ln -s "$TMP/nowhere" "$TMP/res/dangling/gone"
+mkfifo "$TMP/res/pipe/fifo"
+for name in info.plist "Field Notes" "FIELD NOTES" Assets.CAR AppIcon9.png _codesignature; do
+    echo "x" > "$TMP/res/two/$name"
+    refuse "resource called $name" "the app's bundle has its own" "${VALID[@]}" --resource "$TMP/res/two/$name"
+    rm "$TMP/res/two/$name"
+done
+for spelling in $'Caf\xc3\xa9' $'Cafe\xcc\x81' $'CAF\xc3\x89'; do
+    echo "x" > "$TMP/res/two/$spelling"
+    refuse "resource spelled like the program: $spelling" "the app's bundle has its own" "${VALID[@]}" --name $'Caf\xc3\xa9' --resource "$TMP/res/two/$spelling"
+    rm "$TMP/res/two/$spelling"
+done
+refuse "two resources of one name" "two resources called" "${VALID[@]}" --resource "$TMP/res/data.bin" --resource "$TMP/res/two/DATA.bin"
+refuse "missing resource" "there is no resource at" "${VALID[@]}" --resource "$TMP/res/nope"
+refuse "resource with a line break" "control characters" "${VALID[@]}" --resource "$TMP/res/a"$'\n'"b"
+refuse "resource called .." "is no name" "${VALID[@]}" --resource "$TMP/res/folder/.."
+refuse "resource with a link to its own folder" "a folder it is in" "${VALID[@]}" --resource "$TMP/res/loop"
+refuse "resource with a link to nothing" "a link to nothing" "${VALID[@]}" --resource "$TMP/res/dangling"
+refuse "resource with a pipe" "other than files and folders" "${VALID[@]}" --resource "$TMP/res/pipe"
+refuse "resource around the output" "in each other" "${VALID[@]}" --resource "$TMP"
+# The key of App Store Connect, itself, by a link and as a copy
+cp "$KEY" "$TMP/res/key/a"
+ln "$KEY" "$TMP/res/key-link/hard"
+ln -s "../../alias key.p8" "$TMP/res/key-copy/soft"
+for where in key key-link key-copy; do
+    refuse "API key inside a resource: $where" "key is in a --resource" "${VALID[@]}" --export --team TEAM123456 "${AUTH[@]}" --resource "$TMP/res/folder" --resource "$TMP/res/$where"
+done
+refuse "API key as a resource" "key is in a --resource" "${VALID[@]}" --upload --team TEAM123456 "${AUTH[@]}" --resource "../alias key.p8"
+
 # --- A whole archive ---
 
 if ! ./bin/bk archive ios "${V[@]}" "${B[@]}" --icon ../icon.png --entitlements ../good.plist --accent 8B3DFF \
@@ -493,9 +530,48 @@ distribute export missing
 same "missing export preserves IPA" "$(cat "$IPA")" "old IPA"
 mv "$TMP/real-build" scripts/build-ios.sh
 
-# --- A smaller archive ---
+# --- Asset catalogues made at the same time, each into a folder that is named from where its script runs ---
 
-./bin/bk archive ios "${VALID[@]}" --small --out-dir ../small > "$TMP/small.log" 2>&1 || { cat "$TMP/small.log"; fail "archive --small"; }
+pids=()
+for i in 1 2 3 4 5 6; do
+    mkdir -p "$TMP/at once/$i/out"
+    printf '<plist version="1.0"><dict/></plist>\n' > "$TMP/at once/$i/Info.plist"
+    (cd "$TMP/at once/$i" && "$ROOT/scripts/accent-color.sh" "8B3DF$i" iphoneos 17.4 out Info.plist) > "$TMP/at once/$i/log" 2>&1 &
+    pids+=($!)
+done
+for i in 1 2 3 4 5 6; do wait "${pids[i-1]}" || { cat "$TMP/at once/$i/log"; fail "catalogue $i of six made at once"; }; done
+for i in 1 2 3 4 5 6; do [[ -s "$TMP/at once/$i/out/Assets.car" ]] || fail "catalogue $i of six went somewhere else"; done
+ok "six asset catalogues at once are each in their own folder"
+
+# --- A smaller archive, with a layered icon and all that an app can bring ---
+
+mkdir -p "$TMP/Layers.icon/Assets"
+echo '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><circle cx="512" cy="512" r="300" fill="#fff"/></svg>' > "$TMP/Layers.icon/Assets/dot.svg"
+cat > "$TMP/Layers.icon/icon.json" <<'EOF'
+{"fill": {"solid": "srgb:0.10000,0.30000,0.80000,1.00000"},
+ "groups": [{"layers": [{"image-name": "dot.svg", "name": "dot"}], "shadow": {"kind": "neutral", "opacity": 0.5}, "translucency": {"enabled": true, "value": 0.5}}],
+ "supported-platforms": {"squares": ["iOS"]}}
+EOF
+./bin/bk archive ios "${V[@]}" "${B[@]}" --icon ../Layers.icon/ --accent 8B3DFF --small --out-dir ../small --privacy-manifest "$TMP/app privacy.plist" \
+    --framework MapKit --framework CoreLocation --resource ../res/data.bin --resource ../res/folder/ --resource ../res/link.bin --resource ../res/linked \
+    > "$TMP/small.log" 2>&1 || { cat "$TMP/small.log"; fail "archive --small"; }
+FULL="$TMP/small/Field Notes.xcarchive/Products/Applications/Field Notes.app"
+for name in data.bin link.bin folder/inner.txt linked/inner.txt; do [[ -f "$FULL/$name" ]] || fail "the resource $name is not in the app"; done
+same "links are copied as what they point to" "$(find "$FULL" -type l)" ""
+same "content of a linked file" "$(cat "$FULL/link.bin")" data
+for key in CFBundleIcons CFBundleIcons~ipad; do same "layered icon: $key" "$(get "$FULL" "$key.CFBundlePrimaryIcon.CFBundleIconName")" AppIcon; done
+for icon in AppIcon60x60@2x.png AppIcon76x76@2x~ipad.png; do [[ -s "$FULL/$icon" ]] || fail "layered icon: no $icon"; done
+xcrun assetutil -I "$FULL/Assets.car" > "$TMP/assets.json"
+/usr/bin/python3 -I - "$TMP/assets.json" <<'PY' || fail "layered icon: Assets.car"
+import json, sys
+assets = json.load(open(sys.argv[1]))
+assert any(a.get("AssetType") == "IconImageStack" and a.get("Name") == "AppIcon" for a in assets), {a.get("AssetType") for a in assets}
+assert any(a.get("Name") == "AccentColor" for a in assets), "no accent colour"
+PY
+ok "Assets.car has the layers of the icon, and the accent colour"
+grep -q "NSPrivacyAccessedAPICategorySystemBootTime" "$FULL/PrivacyInfo.xcprivacy" || fail "the app's own privacy manifest is not in it"
+grep -q "C617.1" "$FULL/PrivacyInfo.xcprivacy" || fail "BloodKit's privacy manifest is not in it"
+ok "both privacy manifests"
 SMALL_BIN="$TMP/small/Field Notes.xcarchive/Products/Applications/Field Notes.app/Field Notes"
 SMALL_DSYM="$TMP/small/Field Notes.xcarchive/dSYMs/Field Notes.dSYM"
 default_size="$(stat -f %z "$STUB/app/Field Notes")" small_size="$(stat -f %z "$SMALL_BIN")"

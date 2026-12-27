@@ -12,7 +12,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$ROOT/build"
-BUILD_ARGS=()
+BUILD_ARGS=() RESOURCES=()
 DESTINATION="" TEAM="" ALLOW_UPDATES=0
 # Keep key arguments out of the build environment even if these names were exported.
 unset KEY_PATH ORIGINAL_KEY_PATH KEY_ID ISSUER_ID
@@ -44,8 +44,9 @@ while [[ $# -gt 0 ]]; do
             exec "$ROOT/bin/bk" archive --help ;;
         --device|--background-audio|--small|--uses-non-exempt-encryption) BUILD_ARGS+=("$1"); shift ;;
         # The others have a value, which may look like an option. build-ios.sh checks them.
-        --app|--entry|--name|--display-name|--bundle-id|--accent|--bloodkit-dir)
+        --app|--entry|--name|--display-name|--bundle-id|--accent|--bloodkit-dir|--framework|--resource)
             [[ $# -gt 1 ]] || usage_error "$1 requires a value"
+            if [[ "$1" == --resource ]]; then RESOURCES+=("$2"); fi
             BUILD_ARGS+=("$1" "$2"); shift 2 ;;
         *) usage_error "unknown archive argument. See 'bk archive --help'." ;;
     esac
@@ -64,6 +65,8 @@ if [[ -n "$KEY_PATH$KEY_ID$ISSUER_ID" ]]; then
     KEY_PATH="$(/usr/bin/python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$ORIGINAL_KEY_PATH" 2>/dev/null)" \
         || usage_error "could not resolve --auth-key-path"
     [[ -f "$ORIGINAL_KEY_PATH" && -f "$KEY_PATH" && -r "$KEY_PATH" ]] || usage_error "--auth-key-path needs a readable key file"
+    source "$ROOT/scripts/app-metadata.sh"
+    bk_check_key_not_in "$KEY_PATH" ${RESOURCES[@]+"${RESOURCES[@]}"} || exit 2
 fi
 if [[ -z "$DESTINATION" && ( -n "$TEAM$KEY_PATH" || "$ALLOW_UPDATES" -eq 1 ) ]]; then
     usage_error "team, authentication and provisioning options require --export or --upload"

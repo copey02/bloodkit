@@ -18,6 +18,11 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-27: Accept `--framework NAME`, `--resource PATH` and a layered `--icon App.icon` from Icon Composer in
+  `bk build ios`, `bk run ios` and `bk archive ios`.
+
 ## [0.4.0] - 2026-12-27
 
 ### Upgrading from 0.3.1
