@@ -1,9 +1,18 @@
 #!/bin/bash
 # Tests `bk archive ios`: mistakes stop it before anything compiles, and a new app becomes a complete .xcarchive.
-# Works offline, without an Apple account, a simulator or a window. Takes less than a minute.
+# Works offline, without an Apple account, a simulator or a window.
 #
-# Usage: ./scripts/test-ios-archive.sh
+# Usage: ./scripts/test-ios-archive.sh [--quick]
+#   --quick   builds one archive. Without it, also an app without the options, one named like a file in its bundle,
+#             one with a dot in front, and plain builds.
 set -euo pipefail
+
+QUICK=0
+case "${1:-}" in
+    "") ;;
+    --quick) QUICK=1 ;;
+    *) echo "Usage: $0 [--quick]" >&2; exit 2 ;;
+esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 TMP="$(cd "$(mktemp -d /tmp/bk_archive_test.XXXXXX)" && pwd -P)"
@@ -180,7 +189,8 @@ import json, sys
 types = json.load(sys.stdin)["NSPrivacyAccessedAPITypes"]
 print(*sorted(t["NSPrivacyAccessedAPIType"][28:] + "=" + "+".join(t["NSPrivacyAccessedAPITypeReasons"]) for t in types))')" \
     "FileTimestamp=C617.1+3B52.1 UserDefaults=CA92.1"
-# A new use of these APIs, in BloodKit or Blood, needs a reason in the manifest
+# Only the symbols of this starter that are on Apple's list of APIs that need a reason, as far as a binary shows them.
+# It catches a new one in BloodKit or Blood. It says nothing about the privacy of an app: what it collects, or its own code.
 xcrun nm -u "$BIN" > "$TMP/imports"
 if grep -E '_(mach_absolute_time|f?statv?fs|f?getattrlist(at|bulk)?|NSURLVolume.*|NSFileSystem(Free)?Size|NSFile(Creation|Modification)Date|NSURL(Creation|ContentModification)DateKey)$' "$TMP/imports"; then
     fail "the app uses an API that the privacy manifest doesn't declare"
@@ -189,21 +199,81 @@ strings -a "$BIN" > "$TMP/strings"
 if grep -xE 'systemUptime|activeInputModes|fileModificationDate' "$TMP/strings"; then
     fail "the app uses a method that the privacy manifest doesn't declare"
 fi
-ok "no API outside the privacy manifest"
+ok "starter binary: no other known required-reason symbols"
 
 codesign --verify --strict "$BUNDLE" || fail "signature"
 ok "signature"
 codesign -d --entitlements - --xml "$BUNDLE" > "$TMP/signed.plist" 2>/dev/null
 same "entitlements" "$(plutil -convert json -o - "$TMP/signed.plist")" "$(plutil -convert json -o - "$TMP/good.plist")"
 
-# --- The same app again ---
+# --- Putting an archive in the place of an older one ---
 
+same "no staging folder left" "$(ls -A "$TMP/out")" "Field Notes.xcarchive"
 touch "$ARCHIVE/old"
+SUM="$(shasum "$BIN")"
+older_is_whole() {  # older_is_whole <name>
+    [[ -e "$ARCHIVE/old" && "$(shasum "$BIN")" == "$SUM" ]] || fail "$1: the older archive is gone or changed"
+    codesign --verify --strict "$BUNDLE" || fail "$1: the older app's signature"
+    ok "$1"
+}
 if BLOOD="$TMP/no-blood" ./bin/bk archive ios "${V[@]}" "${B[@]}" "${I[@]}" --out-dir ../out > "$TMP/failed.log" 2>&1; then
     fail "a compiler that fails made an archive"
 fi
-[[ -e "$ARCHIVE/old" && -x "$BIN" ]] || fail "a build that failed removed the older archive"
-ok "a build that fails keeps the older archive"
+older_is_whole "a build that fails keeps the older archive"
+
+# archive-ios.sh with a build that only copies the app from above, and an mv that can fail or stop the script
+STUB="$TMP/stub"
+mkdir -p "$STUB/scripts" "$STUB/bin"
+cp scripts/archive-ios.sh "$STUB/scripts/"
+cat > "$STUB/scripts/build-ios.sh" <<'EOF'
+#!/bin/bash
+mkdir -p "${!#}/ios-device"  # --out-dir comes last
+cp -R "$FROM/app" "${!#}/ios-device/$AS.app"
+cp -R "$FROM/dsym" "${!#}/ios-device/$AS.dSYM"
+EOF
+cat > "$STUB/bin/mv" <<'EOF'
+#!/bin/bash
+case "$BREAK ${1##*/}" in
+    "publish new.xcarchive"|"both new.xcarchive"|"both older.xcarchive") echo "mv: No space left on device" >&2; exit 1 ;;
+    "stop new.xcarchive") kill -TERM "$PPID"; exit 1 ;;
+esac
+exec /bin/mv "$@"
+EOF
+chmod +x "$STUB/scripts/build-ios.sh" "$STUB/bin/mv"
+cp -R "$BUNDLE" "$STUB/app"
+cp -R "$DSYM" "$STUB/dsym"
+stub() {  # stub <what mv does> <app name>
+    env PATH="$STUB/bin:$PATH" FROM="$STUB" BREAK="$1" AS="$2" "$STUB/scripts/archive-ios.sh" --out-dir ../out > "$TMP/stub.log" 2>&1
+}
+for how in publish stop; do
+    rc=0; stub "$how" "Field Notes" || rc=$?
+    same "$how: exit code" "$rc" "$([[ "$how" == stop ]] && echo 143 || echo 1)"
+    grep -q "The older archive is back" "$TMP/stub.log" || { cat "$TMP/stub.log"; fail "$how: it doesn't say so"; }
+    older_is_whole "$how: the older archive is back"
+    same "$how: no staging folder left" "$(ls -A "$TMP/out")" "Field Notes.xcarchive"
+done
+if stub both "Field Notes"; then fail "no way to move anything, and still an archive"; fi
+LEFT=("$TMP"/out/.bk-archive.*/older.xcarchive)
+[[ ! -e "$ARCHIVE" && -e "${LEFT[0]}/old" ]] || fail "the older archive isn't kept where it was moved to"
+grep -qF "It is in ${LEFT[0]}" "$TMP/stub.log" || { cat "$TMP/stub.log"; fail "it doesn't say where the older archive is"; }
+mv "${LEFT[0]}" "$ARCHIVE"
+rm -rf "$TMP"/out/.bk-archive.*
+older_is_whole "can't put it back: the older archive is kept, and the error names its folder"
+stub no ".Dotted" || { cat "$TMP/stub.log"; fail "name with a dot in front"; }
+[[ -d "$TMP/out/.Dotted.xcarchive/Products/Applications/.Dotted.app" && -d "$TMP/out/.Dotted.xcarchive/dSYMs/.Dotted.dSYM" ]] \
+    || fail "name with a dot in front: incomplete archive"
+ok "name with a dot in front"
+stub no "Field Notes" || { cat "$TMP/stub.log"; fail "replacement"; }
+[[ -x "$BIN" && ! -e "$ARCHIVE/old" ]] || fail "the older archive wasn't replaced"
+ok "the new archive replaces the older one"
+rm -rf "$TMP/out/.Dotted.xcarchive"
+same "nothing left beside the archive" "$(ls -A "$TMP/out")" "Field Notes.xcarchive"
+same "nothing left in the temporary folder" "$(ls -d "$TMP"/bk_archive.* 2>/dev/null || true)" ""
+same "no build folder in the app" "$(ls -d build 2>/dev/null || true)" ""
+
+if [[ "$QUICK" -eq 1 ]]; then echo "BK_IOS_ARCHIVE_PASS (quick, $PASSED checks)"; exit 0; fi
+
+# --- Other apps and plain builds ---
 
 # Without the options it can do without
 if ! ./bin/bk archive ios --version 2.0 --build 43 --icon ../alpha.png --out-dir ../out > "$TMP/archive.log" 2>&1; then
@@ -212,12 +282,25 @@ if ! ./bin/bk archive ios --version 2.0 --build 43 --icon ../alpha.png --out-dir
 fi
 [[ "$(cat "$TMP/archive.log")" == *"has an alpha channel"* ]] || fail "no warning about the alpha channel"
 ok "warning about an icon with an alpha channel"
-[[ ! -e "$ARCHIVE/old" ]] || fail "the older archive wasn't replaced"
-same "the new archive replaces the older one" "$(get "$ARCHIVE" ApplicationProperties.CFBundleShortVersionString)" 2.0
+same "version of the second archive" "$(get "$ARCHIVE" ApplicationProperties.CFBundleShortVersionString)" 2.0
 same "icon without an accent colour" "$(get "$BUNDLE" CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName)" AppIcon
 same "no entitlements by default" "$(codesign -d --entitlements - --xml "$BUNDLE" 2>/dev/null)" ""
-same "nothing left in the temporary folder" "$(ls -d "$TMP"/bk_archive.* 2>/dev/null || true)" ""
-same "no build folder in the app" "$(ls -d build 2>/dev/null || true)" ""
+
+# A name that is also a file in the bundle, and one that starts with a dot. "<app name>=<executable>"
+for pair in PrivacyInfo.xcprivacy=PrivacyInfo.xcprivacy.bin .Notes=.Notes; do
+    name="${pair%%=*}" exe="${pair#*=}"
+    ./bin/bk archive ios "${V[@]}" "${B[@]}" "${I[@]}" --name "$name" --out-dir ../names > "$TMP/archive.log" 2>&1 \
+        || { cat "$TMP/archive.log"; fail "$name: archive"; }
+    dir="$TMP/names/$name.xcarchive"
+    app="$dir/Products/Applications/$name.app"
+    same "$name: CFBundleExecutable" "$(get "$app" CFBundleExecutable)" "$exe"
+    same "$name: Mach-O minos" "$(xcrun vtool -show-build "$app/$exe" | awk '$1 == "minos" { print $2 }')" 17.4
+    plutil -extract NSPrivacyAccessedAPITypes json -o /dev/null "$app/PrivacyInfo.xcprivacy" || fail "$name: privacy manifest"
+    same "$name: dSYM UUID" "$(xcrun dwarfdump --uuid "$dir/dSYMs/$exe.dSYM" | awk '{ print $2 }')" \
+        "$(xcrun dwarfdump --uuid "$app/$exe" | awk '{ print $2 }')"
+    codesign --verify --strict "$app" || fail "$name: signature"
+    ok "$name: privacy manifest and signature"
+done
 
 # A plain build takes the versions too, and keeps its defaults
 ./bin/bk build ios --device > "$TMP/build.log" 2>&1 || { cat "$TMP/build.log"; fail "build ios --device"; }

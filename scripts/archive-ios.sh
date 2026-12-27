@@ -29,21 +29,52 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# An older archive stays until the new one is complete.
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bk_archive.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+STAGE="" DEST="" BACKUP="" PUBLISHED=0
+there() { [[ -e "$1" || -L "$1" ]]; }
+cleanup() {
+    rm -rf "$WORK"
+    [[ -n "$STAGE" ]] || return 0
+    # Stopped while the older archive was out of its place: put it back, and never delete the only copy.
+    if [[ "$PUBLISHED" -eq 0 ]] && there "$BACKUP"; then
+        if there "$DEST" || ! mv "$BACKUP" "$DEST"; then
+            echo "error: could not put the older archive back. It is in $BACKUP" >&2
+            return 0
+        fi
+        echo "The older archive is back in $DEST" >&2
+    fi
+    rm -rf "$STAGE"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Don't let blood download a compiler
 BLOOD_TOOLCHAIN_AUTO=0 "$ROOT/scripts/build-ios.sh" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} --archive --out-dir "$WORK"
 
+# The names may start with a dot, which a plain * skips
+shopt -s dotglob nullglob
 APPS=("$WORK"/ios-device/*.app)
-APP="${APPS[0]}"
-APP_FILE="${APP##*/}"
+DSYMS=("$WORK"/ios-device/*.dSYM)
+shopt -u dotglob nullglob
+if [[ "${#APPS[@]}" -ne 1 || "${#DSYMS[@]}" -ne 1 ]]; then
+    echo "error: expected one app and one dSYM from the build, got ${#APPS[@]} and ${#DSYMS[@]}" >&2
+    exit 1
+fi
+APP_FILE="${APPS[0]##*/}"
 NAME="${APP_FILE%.app}"
-NEW="$WORK/new.xcarchive"
+
+# Complete the archive on the disk it goes to. Then putting it in place is only a rename.
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+DEST="$OUT_DIR/$NAME.xcarchive"
+STAGE="$(mktemp -d "$OUT_DIR/.bk-archive.XXXXXX")"
+BACKUP="$STAGE/older.xcarchive"
+NEW="$STAGE/new.xcarchive"
 mkdir -p "$NEW/Products/Applications" "$NEW/dSYMs"
-mv "$APP" "$NEW/Products/Applications/"
-mv "$WORK"/ios-device/*.dSYM "$NEW/dSYMs/"
+mv "${APPS[0]}" "$NEW/Products/Applications/"
+mv "${DSYMS[0]}" "$NEW/dSYMs/"
 
 SIGNATURE="$(codesign -dvv "$NEW/Products/Applications/$APP_FILE" 2>&1)"
 /usr/bin/python3 -I - "$NEW" "$NAME" "$SIGNATURE" <<'PY'
@@ -76,8 +107,7 @@ with open(archive + "/Info.plist", "wb") as f:
     }, f)
 PY
 
-mkdir -p "$OUT_DIR"
-RESULT="$OUT_DIR/$NAME.xcarchive"
-rm -rf "$RESULT"
-mv "$NEW" "$RESULT"
-echo "Archived: $RESULT"
+if there "$DEST"; then mv "$DEST" "$BACKUP"; fi
+mv "$NEW" "$DEST"
+PUBLISHED=1
+echo "Archived: $DEST"
