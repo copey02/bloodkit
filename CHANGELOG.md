@@ -62,8 +62,8 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Performance
 
-- 2026-12-27: Resize windows with many wrapped rows about 20% faster by reusing prepared TextKit layouts across
-  width changes (#20).
+- 2026-12-27: Cut median CPU time on the 200-row Mac form resize benchmark by about 20% by reusing prepared
+  TextKit layouts across width changes (#20).
 
 ## [0.3.1] - 2026-12-27
 
