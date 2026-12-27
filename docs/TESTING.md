@@ -31,6 +31,9 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-git-consumer.sh              # Pinned workspace Blood toolchain
 ./scripts/test-git-consumer.sh <version>    # Another installed Blood version
 
+# bk archive ios: refused input and a whole .xcarchive. No Apple account, simulator or windows
+./scripts/test-ios-archive.sh
+
 # A booted iOS Simulator
 ./scripts/test-ios-swipe-scroll-sim.sh            # Swipe rows, scroll, VoiceOver, and split selection
 ./scripts/test-ios-button-row-sim.sh --udid UDID  # Dynamic Type while the app runs

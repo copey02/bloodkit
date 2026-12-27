@@ -10,7 +10,7 @@ TMP="$(cd "$(mktemp -d /tmp/bk_cli_test.XXXXXX)" && pwd -P)"
 trap 'rm -rf "$TMP"' EXIT
 export BLOOD_CACHE_DIR="$TMP/blood-cache"
 APP="$TMP/my apps/field-notes"  # with a space, as people have them
-COMMANDS="new dev build run test check doctor shaders version"
+COMMANDS="new dev build run archive test check doctor shaders version"
 
 bk() { /bin/bash "$ROOT/bin/bk" "$@"; }
 
@@ -31,7 +31,7 @@ expect() {
 test_usage() {
     local c
     cd "$ROOT"
-    for c in bin/bk scripts/build-ios.sh scripts/test-bk-cli.sh; do /bin/bash -n "$ROOT/$c"; done
+    for c in bin/bk scripts/build-ios.sh scripts/archive-ios.sh scripts/test-bk-cli.sh; do /bin/bash -n "$ROOT/$c"; done
     PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$ROOT/scripts/dev_loop.py"
     [[ -x "$ROOT/bin/bk" ]] || { echo "FAIL  bin/bk is not executable"; return 1; }
     expect "bk --help" 0 "Usage: bk <command>" bk --help
@@ -54,6 +54,10 @@ test_usage() {
         expect "$c ios background audio help" 0 "--background-audio" bk "$c" ios --help
         expect "$c mac rejects background audio" 2 "--background-audio is only for ios" bk "$c" mac --background-audio
     done
+    expect "archive without a platform" 2 "only makes archives for ios" bk archive
+    expect "archive for a wrong platform" 2 "only makes archives for ios" bk archive mac
+    expect "archive help" 0 "--version X.Y" bk archive ios --help
+    expect "archive-ios.sh help" 0 "--icon FILE" "$ROOT/scripts/archive-ios.sh" --help
     expect "check with a wrong option" 2 "doesn't know '--nope'" bk check --nope
     expect "doctor with an argument" 2 "takes no arguments" bk doctor nope
     (cd "$TMP"; expect "test outside of a workspace" 1 "no workspace.blood" bk test)
@@ -285,7 +289,7 @@ test_arguments() {
         "${mac_hosts[@]}" "${ios_hosts[@]}"; do
         print_arguments "$repo/scripts/$f"
     done
-    for f in dev.sh build-mac.sh build-ios.sh compile-metallib.sh; do print_arguments "$app/scripts/$f"; done
+    for f in dev.sh build-mac.sh build-ios.sh archive-ios.sh compile-metallib.sh; do print_arguments "$app/scripts/$f"; done
 
     cd "$app"
     expect "dev is mac by default" 0 "dev.sh [mac] [--once]" bk dev --once
@@ -321,6 +325,11 @@ PY
     expect "app: Mac name looks like an iOS flag" 0 "[--name] [--background-audio]" bk build mac --name '--background-audio'
     expect "app: iOS name preserves launch" 0 "[--run] [--name] [--device]" bk run ios --name '--device'
     expect "app: display name preserves defaults" 0 "[com.example.args] [--display-name] [--app]" bk build ios --display-name '--app'
+    expect "app: archive ios" 0 \
+        "archive-ios.sh [--bloodkit-dir] [$app/vendor/bloodkit] [--app] [$app/args_app] [--name] [Args App] [--display-name] [Args App] [--bundle-id] [com.example.args] [--version] [1.2]" \
+        bk archive ios --version 1.2
+    expect "app: versions and entitlements keep the app" 0 "[com.example.args] [--version] [2.0] [--build] [7] [--entitlements] [--app]" \
+        bk build ios --version 2.0 --build 7 --entitlements --app
     expect "app: another app" 0 "build-mac.sh [--app] [other] [--name] [Other]" bk build mac --app other --name Other
     cd "$repo"
     printf '\n  0.1.0  \r\n\r\n' > VERSION

@@ -106,6 +106,7 @@ cd ../my-app
 ./bin/bk dev mac                                # Rebuild and relaunch macOS app on every save
 ./bin/bk dev ios                                # Rebuild and relaunch on a booted iPhone simulator on every save
 ./bin/bk run mac                                # Build and launch a release macOS app
+./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # Make build/MyApp.xcarchive with your 1024x1024 icon
 ```
 
 ### Work on BloodKit itself
@@ -119,7 +120,7 @@ From the repository root:
 ./bin/bk run ios        # Build and launch examples/rows100k on the iOS Simulator
 ```
 
-Run `./bin/bk --help` for the full command list (`build`, `dev`, `run`, `test`, `check`, `doctor`, `shaders`, `version`).
+Run `./bin/bk --help` for the full command list (`build`, `archive`, `dev`, `run`, `test`, `check`, `doctor`, `shaders`, `version`).
 Only run one build at a time per workspace.
 
 ## Footprint & benchmarks

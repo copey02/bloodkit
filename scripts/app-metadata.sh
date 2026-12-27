@@ -31,3 +31,51 @@ bk_executable_name() {
         *) printf '%s\n' "$1" ;;
     esac
 }
+
+# bk_check_version <--version|--build> <value>. App Store Connect takes up to three numbers and 18 characters for both.
+bk_check_version() {
+    if [[ ! "$2" =~ ^[0-9]+(\.[0-9]+){0,2}$ || "${#2}" -gt 18 ]]; then
+        echo "error: $1 needs one to three numbers with dots between them (for example, 1.2.3), but got '$2'" >&2
+        return 1
+    fi
+}
+
+bk_check_entitlements() {
+    if [[ ! -f "$1" ]]; then
+        echo "error: there is no entitlements file '$1'" >&2
+        return 1
+    fi
+    # plutil also accepts a bare word as a property list
+    if ! plutil -lint -s "$1" >&2 || [[ "$(/usr/libexec/PlistBuddy -c Print "$1" 2>/dev/null)" != "Dict {"* ]]; then
+        echo "error: the entitlements file '$1' is not a property list with a dictionary" >&2
+        return 1
+    fi
+}
+
+# bk_check_archive_input <version> <build> <icon>: what the App Store needs and only the developer knows.
+bk_check_archive_input() {
+    if [[ -z "$1" ]]; then echo "error: an archive needs --version (for example, --version 1.2)" >&2; return 1; fi
+    if [[ -z "$2" ]]; then echo "error: an archive needs --build, higher than in your last upload (for example, --build 7)" >&2; return 1; fi
+    bk_check_version --version "$1" || return 1
+    bk_check_version --build "$2" || return 1
+    if [[ "$3" == *.svg ]]; then
+        echo "error: an archive needs --icon with your own 1024x1024 PNG. BloodKit's placeholder icon can't go to the App Store" >&2
+        return 1
+    fi
+    if [[ ! -f "$3" ]]; then echo "error: there is no icon file '$3'" >&2; return 1; fi
+    local info size
+    info="$(sips -g format -g pixelWidth -g pixelHeight -g hasAlpha "$3" 2>/dev/null)" || info=""
+    # sips believes the name of a file that it can't read, and then has no size for it
+    if [[ "$info" != *"format: png"* || "$info" == *"<nil>"* ]]; then
+        echo "error: the icon '$3' is not a PNG. Give a 1024x1024 PNG" >&2
+        return 1
+    fi
+    size="$(awk '$1 == "pixelWidth:" { w = $2 } $1 == "pixelHeight:" { h = $2 } END { print w "x" h }' <<< "$info")"
+    if [[ "$size" != 1024x1024 ]]; then
+        echo "error: the icon '$3' is $size. The App Store needs 1024x1024" >&2
+        return 1
+    fi
+    if [[ "$info" == *"hasAlpha: yes"* ]]; then
+        echo "warning: the icon '$3' has an alpha channel, and the App Store may refuse it. Export it without transparency" >&2
+    fi
+}

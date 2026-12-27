@@ -64,6 +64,7 @@ cp "$BLOODKIT_REPO/scripts/gen-entry.sh" \
    "$BLOODKIT_REPO/scripts/app-metadata.sh" \
    "$BLOODKIT_REPO/scripts/build-mac.sh" \
    "$BLOODKIT_REPO/scripts/build-ios.sh" \
+   "$BLOODKIT_REPO/scripts/archive-ios.sh" \
    "$BLOODKIT_REPO/scripts/bundle-app.sh" \
    "$BLOODKIT_REPO/scripts/accent-color.sh" \
    "$BLOODKIT_REPO/scripts/compile-metallib.sh" \
