@@ -70,9 +70,10 @@ cat > "$TMP/tools/xcodebuild" <<'PY'
 import os, pathlib, plistlib, shutil, sys
 
 args = sys.argv[1:]
+tmp = pathlib.Path(os.environ["TMPDIR"])
+(tmp / "called-xcodebuild").touch()
 if args == ["-version"]:
     os.execv("/usr/bin/xcodebuild", ["xcodebuild", "-version"])
-tmp = pathlib.Path(os.environ["TMPDIR"])
 with (tmp / "calls").open("a") as calls:
     calls.write("exportArchive\n")
 assert args[0] == "-exportArchive"
@@ -98,19 +99,25 @@ if any(a.startswith("-authentication") for a in args):
     assert option("-authenticationKeyID") == "TESTKEY789"
     assert option("-authenticationKeyIssuerID") == "11111111-2222-3333-4444-555555555555"
     (tmp / "auth").touch()
+    # Xcode prints UTF-8 even when the calling shell uses an ASCII locale.
+    assert os.environ["LC_ALL"] == "en_US.US-ASCII"
+    sys.stdout.reconfigure(encoding="utf-8")
     # Simulate noisy diagnostics on both streams, including a synthetic key.
     print(*args, flush=True)
     print(*args, "synthetic-private-material", file=sys.stderr)
     if os.environ.get("EXPORT_RESULT") == "fail":
-        print("error: exportArchive No profiles for com.example.fieldnotes were found", flush=True)
+        print("error: exportArchive No profiles for “com.example.fieldnotes” were found", flush=True)
         print("    Check", key, "and", option("-authenticationKeyID"), file=sys.stderr)
+        print("    -----BEGIN PRIVATE KEY-----", file=sys.stderr)
+        print("    synthetic-private-material", file=sys.stderr)
+        print("    -----END PRIVATE KEY-----", file=sys.stderr)
         print("\tIssuer:", option("-authenticationKeyIssuerID"), file=sys.stderr)
         print("unrelated output", file=sys.stderr)
         print("    unrelated detail", file=sys.stderr)
         print("xcodebuild: error: Invalid key at ../alias key.p8", file=sys.stderr)
         print("    Check alias key.p8 and", key.name, file=sys.stderr)
     else:
-        print("error: transient diagnostic on success", file=sys.stderr)
+        print("error: transient diagnostic for “Field Notes” on success", flush=True)
 out.mkdir(exist_ok=True)
 (out / "DistributionSummary.plist").touch()
 result = os.environ.get("EXPORT_RESULT")
@@ -181,6 +188,18 @@ refuse "simulator" "without --sim" "${V[@]}" "${B[@]}" "${I[@]}" --sim
 refuse "run" "without --run" "${V[@]}" "${B[@]}" "${I[@]}" --run
 
 VALID=("${V[@]}" "${B[@]}" "${I[@]}")
+# Never let a quoted setting supply distribution flags to an archive-only command.
+cp scripts/run-ios.sh "$TMP/run-ios.sh"
+for separator in LF CR; do
+    if [[ "$separator" == LF ]]; then newline=$'\n'; else newline=$'\r'; fi
+    cp "$TMP/run-ios.sh" scripts/run-ios.sh
+    printf '\n--display-name "Field Notes%s--upload%s--team%sTEAM123456"\n' "$newline" "$newline" "$newline" >> scripts/run-ios.sh
+    refuse "inherited $separator in display name" "must not contain CR or LF" "${VALID[@]}"
+done
+mv "$TMP/run-ios.sh" scripts/run-ios.sh
+[[ ! -e "$TMP/called-xcodebuild" ]] || fail "malformed settings reached xcodebuild"
+ok "malformed settings stop before any xcodebuild call"
+
 refuse "export without team" "--export needs --team" "${VALID[@]}" --export
 refuse "upload without team" "--upload needs --team" "${VALID[@]}" --upload
 for team in TEAM123 "Apple Team" TEAM-12345 TEAM1234567; do
@@ -230,6 +249,7 @@ same "no non-exempt encryption by default" "$(get "$BUNDLE" ITSAppUsesNonExemptE
 same "ArchiveVersion" "$(get "$ARCHIVE" ArchiveVersion)" 2
 same "CreationDate is a date" "$(plutil -type CreationDate "$ARCHIVE/Info.plist")" date
 same "Name" "$(get "$ARCHIVE" Name)" "Field Notes"
+same "inherited display name keeps spaces" "$(get "$BUNDLE" CFBundleDisplayName)" "Field Notes"
 same "SchemeName" "$(get "$ARCHIVE" SchemeName)" "Field Notes"
 same "ApplicationPath" "$(get "$ARCHIVE" ApplicationProperties.ApplicationPath)" "Applications/Field Notes.app"
 same "SigningIdentity" "$(get "$ARCHIVE" ApplicationProperties.SigningIdentity)" -
@@ -453,15 +473,15 @@ distribute upload ok
 same "upload leaves IPA alone" "$(cat "$IPA")" "old IPA"
 [[ ! -e "$TMP/updates" && ! -e "$TMP/auth" ]] || fail "upload opted into provisioning or authentication"
 ok "no implicit provisioning or API key on upload"
-distribute upload ok --allow-provisioning-updates "${AUTH[@]}"
+LC_ALL=en_US.US-ASCII distribute upload ok --allow-provisioning-updates "${AUTH[@]}"
 [[ -e "$TMP/updates" && -e "$TMP/auth" ]] || fail "missing provisioning or authentication arguments"
 ok "explicit provisioning and all three API key arguments passed privately"
-same "successful authentication hides Xcode diagnostics" "$(cat "$TMP/stderr")" ""
-distribute export fail --auth-key-path "../alias key.p8" "${AUTH[@]:2}"
+same "UTF-8 diagnostics stay quiet on success under an ASCII locale" "$(cat "$TMP/stderr")" ""
+LC_ALL=en_US.US-ASCII distribute export fail --auth-key-path "../alias key.p8" "${AUTH[@]:2}"
 [[ -e "$TMP/auth" && ! -e "$TMP/updates" ]] || fail "API key implied provisioning or was ignored"
-same "relative key resolved and only redacted error details shown" "$(cat "$TMP/stderr")" \
+same "UTF-8 error preserved without PEM or API key details under an ASCII locale" "$(cat "$TMP/stderr")" \
     "error: xcodebuild export failed
-error: exportArchive No profiles for com.example.fieldnotes were found
+error: exportArchive No profiles for “com.example.fieldnotes” were found
     Check [hidden] and [hidden]
 	Issuer: [hidden]
 xcodebuild: error: Invalid key at [hidden]

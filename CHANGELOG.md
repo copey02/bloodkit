@@ -50,6 +50,8 @@ These changes are breaking and will ship in v0.4.0.
 
 ### Fixed
 
+- 2026-12-27: Reject carriage returns (CR) and line feeds (LF) in inherited app settings so they cannot introduce
+  extra command-line arguments such as `--upload` (#18)
 - 2026-12-27: `bk doctor` no longer tells you to set `DEVELOPMENT_TEAM`, which nothing reads. It names
   `CODESIGN_IDENTITY` instead (#14)
 

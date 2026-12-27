@@ -175,6 +175,8 @@ if [[ -n "$KEY_PATH" ]]; then
 import os, re, sys
 from urllib.parse import quote
 
+for stream in (sys.stdin, sys.stdout):
+    stream.reconfigure(encoding="utf-8", errors="replace")
 paths = sys.argv[1:3]
 secrets = set(sys.argv[1:])
 for path in paths:
@@ -184,7 +186,14 @@ for value in list(secrets):
 # Match whole paths before shorter names or IDs embedded in them.
 redact = re.compile("|".join(re.escape(s) for s in sorted(secrets, key=len, reverse=True) if s))
 in_error = False
+in_pem = False
 for line in sys.stdin:
+    if re.search(r"-----BEGIN .+?-----", line):
+        in_pem = True
+    if in_pem:
+        if re.search(r"-----END .+?-----", line):
+            in_pem = False
+        continue
     error = re.search(r"\berror:", line, re.I)
     if error:
         in_error = True
