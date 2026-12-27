@@ -87,18 +87,30 @@ assert out.parent.parent == archive.parent and out.parent.name.startswith(".bk-a
 options = pathlib.Path(option("-exportOptionsPlist"))
 shutil.copyfile(options, tmp / "ExportOptions.plist")
 settings = plistlib.loads(options.read_bytes())
-assert settings["method"] == "app-store-connect" and settings["teamID"] == "TEAM123"
+assert settings["method"] == "app-store-connect" and settings["teamID"] == "TEAM123456"
+assert settings["signingStyle"] == "automatic"
 mode = settings["destination"]
 if "-allowProvisioningUpdates" in args:
     (tmp / "updates").touch()
 if any(a.startswith("-authentication") for a in args):
-    assert option("-authenticationKeyPath") == str(tmp / "secret path.p8")
+    key = pathlib.Path(option("-authenticationKeyPath"))
+    assert key.is_absolute() and key == tmp / "secret path.p8"
     assert option("-authenticationKeyID") == "TESTKEY789"
     assert option("-authenticationKeyIssuerID") == "11111111-2222-3333-4444-555555555555"
     (tmp / "auth").touch()
     # Simulate noisy diagnostics on both streams, including a synthetic key.
-    print(*args)
+    print(*args, flush=True)
     print(*args, "synthetic-private-material", file=sys.stderr)
+    if os.environ.get("EXPORT_RESULT") == "fail":
+        print("error: exportArchive No profiles for com.example.fieldnotes were found", flush=True)
+        print("    Check", key, "and", option("-authenticationKeyID"), file=sys.stderr)
+        print("\tIssuer:", option("-authenticationKeyIssuerID"), file=sys.stderr)
+        print("unrelated output", file=sys.stderr)
+        print("    unrelated detail", file=sys.stderr)
+        print("xcodebuild: error: Invalid key at ../alias key.p8", file=sys.stderr)
+        print("    Check alias key.p8 and", key.name, file=sys.stderr)
+    else:
+        print("error: transient diagnostic on success", file=sys.stderr)
 out.mkdir(exist_ok=True)
 (out / "DistributionSummary.plist").touch()
 result = os.environ.get("EXPORT_RESULT")
@@ -114,10 +126,11 @@ export PATH="$TMP/tools:$PATH"
 
 KEY="$TMP/secret path.p8"
 echo "synthetic-private-material" > "$KEY"
+ln -s "$KEY" "../alias key.p8"
 AUTH=(--auth-key-path "$KEY" --auth-key-id TESTKEY789 --auth-issuer-id 11111111-2222-3333-4444-555555555555)
 private() {
     local rc=0
-    LC_ALL=C grep -aFrq -e "secret path.p8" -e "${AUTH[3]}" -e "${AUTH[5]}" -e "synthetic-private-material" -- "$@" || rc=$?
+    LC_ALL=C grep -aFrq -e "alias key.p8" -e "secret path.p8" -e "${AUTH[3]}" -e "${AUTH[5]}" -e "synthetic-private-material" -- "$@" || rc=$?
     [[ "$rc" -eq 1 ]] || fail "API key detail leaked or could not check output"
 }
 
@@ -170,21 +183,27 @@ refuse "run" "without --run" "${V[@]}" "${B[@]}" "${I[@]}" --run
 VALID=("${V[@]}" "${B[@]}" "${I[@]}")
 refuse "export without team" "--export needs --team" "${VALID[@]}" --export
 refuse "upload without team" "--upload needs --team" "${VALID[@]}" --upload
-refuse "both destinations" "either --export or --upload" "${VALID[@]}" --export --upload --team TEAM123
-refuse "no implicit export" "require --export or --upload" "${VALID[@]}" --team TEAM123
+for team in TEAM123 "Apple Team" TEAM-12345 TEAM1234567; do
+    refuse "invalid team '$team'" "10-character alphanumeric team ID" "${VALID[@]}" --export --team "$team"
+done
+refuse "both destinations" "either --export or --upload" "${VALID[@]}" --export --upload --team TEAM123456
+refuse "no implicit export" "require --export or --upload" "${VALID[@]}" --team TEAM123456
 refuse "no implicit provisioning" "require --export or --upload" "${VALID[@]}" --allow-provisioning-updates
 for skip in 0 2 4; do
     partial=("${AUTH[@]}")
     unset 'partial[skip]' 'partial[skip+1]'
-    refuse "missing ${AUTH[skip]}" "together" "${VALID[@]}" --export --team TEAM123 "${partial[@]}"
+    refuse "missing ${AUTH[skip]}" "together" "${VALID[@]}" --export --team TEAM123456 "${partial[@]}"
 done
-refuse "key ID cannot inject an Xcode flag" "requires a value" "${VALID[@]}" --export --team TEAM123 \
+refuse "key ID cannot inject an Xcode flag" "requires a value" "${VALID[@]}" --export --team TEAM123456 \
     "${AUTH[@]}" --auth-key-id -allowProvisioningUpdates
-refuse "missing key" "readable key file" "${VALID[@]}" --upload --team TEAM123 --auth-key-path "$TMP/missing secret path.p8" "${AUTH[@]:2}"
+refuse "missing key" "readable key file" "${VALID[@]}" --upload --team TEAM123456 --auth-key-path "$TMP/missing secret path.p8" "${AUTH[@]:2}"
 echo '<plist version="1.0"><dict><key>NSPrivacyAccessedAPITypes</key><string>bad</string></dict></plist>' > "$TMP/types.plist"
 for bad in missing broken array types; do
     refuse "privacy manifest: $bad" "error: --privacy-manifest" "${VALID[@]}" --privacy-manifest "$TMP/$bad.plist"
 done
+
+echo '<plist version="1.0"><dict><key>NSPrivacyTracking</key><string>yes</string></dict></plist>' > "$TMP/tracking.plist"
+refuse "tracking must be boolean" "boolean for NSPrivacyTracking" "${VALID[@]}" --privacy-manifest "$TMP/tracking.plist"
 
 # --- A whole archive ---
 
@@ -409,7 +428,7 @@ distribute() {  # distribute <destination> <result> [flags...]
     shift 2
     rm -f "$TMP"/{calls,updates,auth,ExportOptions.plist}
     FROM="$STUB" AS="Field Notes" EXPORT_RESULT="$result" ./bin/bk archive ios "${VALID[@]}" --out-dir ../out \
-        "--$mode" --team TEAM123 "$@" > "$TMP/stdout" 2> "$TMP/stderr" || rc=$?
+        "--$mode" --team TEAM123456 "$@" > "$TMP/stdout" 2> "$TMP/stderr" || rc=$?
     private "$TMP/stdout" "$TMP/stderr" "$TMP/ExportOptions.plist" "$ARCHIVE"
     same "$mode ($result): one xcodebuild call" "$(cat "$TMP/calls")" exportArchive
     if [[ "$result" == ok ]]; then
@@ -417,13 +436,14 @@ distribute() {  # distribute <destination> <result> [flags...]
     else
         [[ "$rc" -ne 0 ]] || fail "$mode accepted $result"
     fi
+    same "$mode ($result): automatic signing" "$(plutil -extract signingStyle raw "$TMP/ExportOptions.plist")" automatic
     same "$mode ($result): destination" "$(plutil -extract destination raw "$TMP/ExportOptions.plist")" "$mode"
     same "$mode ($result): no staging files" "$(ls -A "$TMP/out" | LC_ALL=C sort)" $'Field Notes.ipa\nField Notes.xcarchive'
 }
 
 distribute export ok
 same "export method" "$(plutil -extract method raw "$TMP/ExportOptions.plist")" app-store-connect
-same "export team" "$(plutil -extract teamID raw "$TMP/ExportOptions.plist")" TEAM123
+same "export team" "$(plutil -extract teamID raw "$TMP/ExportOptions.plist")" TEAM123456
 same "preserve build number" "$(plutil -extract manageAppVersionAndBuildNumber raw "$TMP/ExportOptions.plist")" false
 same "published IPA" "$(cat "$IPA")" "new IPA"
 [[ ! -e "$TMP/updates" && ! -e "$TMP/auth" ]] || fail "export opted into provisioning or authentication"
@@ -436,8 +456,17 @@ ok "no implicit provisioning or API key on upload"
 distribute upload ok --allow-provisioning-updates "${AUTH[@]}"
 [[ -e "$TMP/updates" && -e "$TMP/auth" ]] || fail "missing provisioning or authentication arguments"
 ok "explicit provisioning and all three API key arguments passed privately"
-distribute export fail "${AUTH[@]}"
+same "successful authentication hides Xcode diagnostics" "$(cat "$TMP/stderr")" ""
+distribute export fail --auth-key-path "../alias key.p8" "${AUTH[@]:2}"
 [[ -e "$TMP/auth" && ! -e "$TMP/updates" ]] || fail "API key implied provisioning or was ignored"
+same "relative key resolved and only redacted error details shown" "$(cat "$TMP/stderr")" \
+    "error: xcodebuild export failed
+error: exportArchive No profiles for com.example.fieldnotes were found
+    Check [hidden] and [hidden]
+	Issuer: [hidden]
+xcodebuild: error: Invalid key at [hidden]
+    Check [hidden] and [hidden]"
+same "private diagnostics removed after failed export" "$(ls -d "$TMP"/bk_archive.* 2>/dev/null || true)" ""
 same "failed export hides key details and preserves IPA" "$(cat "$IPA")" "old IPA"
 distribute export missing
 same "missing export preserves IPA" "$(cat "$IPA")" "old IPA"

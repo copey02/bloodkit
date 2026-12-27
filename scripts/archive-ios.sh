@@ -15,7 +15,7 @@ OUT_DIR="$ROOT/build"
 BUILD_ARGS=()
 DESTINATION="" TEAM="" ALLOW_UPDATES=0
 # Keep key arguments out of the build environment even if these names were exported.
-unset KEY_PATH KEY_ID ISSUER_ID
+unset KEY_PATH ORIGINAL_KEY_PATH KEY_ID ISSUER_ID
 KEY_PATH="" KEY_ID="" ISSUER_ID=""
 usage_error() { echo "error: $1" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
@@ -52,11 +52,18 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -n "$DESTINATION" && -z "$TEAM" ]]; then usage_error "--$DESTINATION needs --team"; fi
+if [[ -n "$TEAM" && ! "$TEAM" =~ ^[A-Za-z0-9]{10}$ ]]; then
+    usage_error "--team needs a 10-character alphanumeric team ID"
+fi
 if [[ -n "$KEY_PATH$KEY_ID$ISSUER_ID" ]]; then
     if [[ -z "$KEY_PATH" || -z "$KEY_ID" || -z "$ISSUER_ID" ]]; then
         usage_error "give --auth-key-path, --auth-key-id and --auth-issuer-id together"
     fi
-    [[ -f "$KEY_PATH" && -r "$KEY_PATH" ]] || usage_error "--auth-key-path needs a readable key file"
+    # Xcode requires an absolute path. Retain both spellings for diagnostic redaction.
+    ORIGINAL_KEY_PATH="$KEY_PATH"
+    KEY_PATH="$(/usr/bin/python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$ORIGINAL_KEY_PATH" 2>/dev/null)" \
+        || usage_error "could not resolve --auth-key-path"
+    [[ -f "$ORIGINAL_KEY_PATH" && -f "$KEY_PATH" && -r "$KEY_PATH" ]] || usage_error "--auth-key-path needs a readable key file"
 fi
 if [[ -z "$DESTINATION" && ( -n "$TEAM$KEY_PATH" || "$ALLOW_UPDATES" -eq 1 ) ]]; then
     usage_error "team, authentication and provisioning options require --export or --upload"
@@ -153,6 +160,7 @@ plutil -create xml1 "$OPTIONS"
 plutil -insert method -string app-store-connect "$OPTIONS"
 plutil -insert destination -string "$DESTINATION" "$OPTIONS"
 plutil -insert teamID -string "$TEAM" "$OPTIONS"
+plutil -insert signingStyle -string automatic "$OPTIONS"
 plutil -insert manageAppVersionAndBuildNumber -bool NO "$OPTIONS"
 EXPORT_DIR="$STAGE/export"
 ARGS=(-exportArchive -archivePath "$DEST" -exportOptionsPlist "$OPTIONS" -exportPath "$EXPORT_DIR")
@@ -160,10 +168,33 @@ if [[ "$ALLOW_UPDATES" -eq 1 ]]; then ARGS+=(-allowProvisioningUpdates); fi
 
 echo "Running xcodebuild for App Store Connect ($DESTINATION)..."
 if [[ -n "$KEY_PATH" ]]; then
-    # Xcode can echo its entire invocation, even on success. Never relay or log it.
+    # Xcode echoes its invocation. Filter both streams before writing anything to disk.
+    # pipefail preserves the xcodebuild failure even when the filter succeeds.
     if ! xcodebuild "${ARGS[@]}" -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$KEY_ID" \
-        -authenticationKeyIssuerID "$ISSUER_ID" >/dev/null 2>&1; then
-        echo "error: xcodebuild $DESTINATION failed. Output hidden to protect API key details." >&2
+        -authenticationKeyIssuerID "$ISSUER_ID" 2>&1 | /usr/bin/python3 -I -c '
+import os, re, sys
+from urllib.parse import quote
+
+paths = sys.argv[1:3]
+secrets = set(sys.argv[1:])
+for path in paths:
+    secrets.add(os.path.basename(path))
+for value in list(secrets):
+    secrets.update((quote(value), value.replace(" ", "\\ ")))
+# Match whole paths before shorter names or IDs embedded in them.
+redact = re.compile("|".join(re.escape(s) for s in sorted(secrets, key=len, reverse=True) if s))
+in_error = False
+for line in sys.stdin:
+    error = re.search(r"\berror:", line, re.I)
+    if error:
+        in_error = True
+    elif not (in_error and line.startswith((" ", "\t"))):
+        in_error = False
+        continue
+    sys.stdout.write(redact.sub("[hidden]", line))
+' "$ORIGINAL_KEY_PATH" "$KEY_PATH" "$KEY_ID" "$ISSUER_ID" > "$WORK/errors"; then
+        echo "error: xcodebuild $DESTINATION failed" >&2
+        cat "$WORK/errors" >&2
         exit 1
     fi
 else

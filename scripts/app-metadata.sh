@@ -101,6 +101,8 @@ category = "NSPrivacyAccessedAPIType"
 reasons = "NSPrivacyAccessedAPITypeReasons"
 try:
     host, app = map(load, sys.argv[1:])
+    if "NSPrivacyTracking" in app and not isinstance(app["NSPrivacyTracking"], bool):
+        sys.exit("error: --privacy-manifest needs a boolean for NSPrivacyTracking")
     merged = {}
     for manifest in (host, app):
         entries = manifest.get(types, [])
