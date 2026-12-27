@@ -68,7 +68,7 @@ test "photo cache schedules retries for visible pictures in Settings and regular
     }
 }
 
-test "photo cache releases excess pixels when the window shrinks without new replies" {
+test "photo cache releases excess bytes when the window shrinks without new replies" {
     provide { BkHost } {
         let st = AppController.create(WindowConfig.headless("Photos", 1840.0, 1900.0))
         let rt = UiWindowRuntime.new("Photos", "dev.bloodkit.photos")
@@ -86,7 +86,7 @@ test "photo cache releases excess pixels when the window shrinks without new rep
         }
         let _ = ui_render_mac(mut rt, mut st.win, mut st.ctx, app.plan.clone(), false)
         let initial = rt.photo_cache.len()
-        assert(initial > 61u64)
+        assert(initial > 48u64)
         for i in 0..initial {
             assert(rt.photo_cache[i].max_px == ui_photo_cover_px(256.0, 256.0, 2.0))
             let ev = picture_reply(rt.photo_cache[i].req_id, i.to_u32() + 1u32)
@@ -106,9 +106,9 @@ test "photo cache releases excess pixels when the window shrinks without new rep
         for i in 0..rt.photo_cache.len() {
             if rt.photo_cache[i].used > rt.photo_frame { visible = visible + 1u64 }
         }
-        assert(visible > 0u64 && visible < 61u64)
+        assert(visible > 0u64 && visible < 48u64)
         window_destroy(st.win)
-        assert(rt.photo_cache.len() == 61u64)
+        assert(rt.photo_cache.len() == 48u64)
         assert(!rt.photo_recheck)
     }
 }
@@ -204,7 +204,7 @@ test "photo cache reopens a file watch when an evicted row returns on a retained
         ui_picture_loaded(mut rt, 0u64, picture_reply(rt.photo_cache[1].req_id, 2u32))
         next_picture_frame(mut rt)
         let _ = ui_load_photo_info(mut rt, 0u64, "/other", px)
-        ui_drop_old_pictures(mut rt, 0u64, 1u64, UI_PHOTO_PIXELS_MAX)
+        ui_trim_pictures(mut rt, 0u64, 1u64, UI_PHOTO_BYTES_MAX)
         assert(rt.photo_cache.len() == 1u64 && !rt.photo_recheck)
         next_picture_frame(mut rt)
         ui_keep_tile_pictures(mut rt, 0u64, col, 2.0)
@@ -213,7 +213,7 @@ test "photo cache reopens a file watch when an evicted row returns on a retained
     }
 }
 
-test "photo cache preserves pending requests and backoff under pixel pressure" {
+test "photo cache preserves pending requests and backoff under byte pressure" {
     provide { BkHost } {
         let rt = UiWindowRuntime.new("Images", "dev.bloodkit.images")
         rt.last_now_s = 100.0
@@ -237,8 +237,82 @@ test "photo cache preserves pending requests and backoff under pixel pressure" {
         let _ = ui_load_photo_info(mut rt, 0u64, "/slow", 128u32)
         let _ = ui_load_photo_info(mut rt, 0u64, "/outage", 128u32)
         ui_finish_pictures(mut rt, 0u64)
-        assert(rt.photo_cache.len() == 63u64 && !rt.photo_recheck)
+        assert(rt.photo_cache.len() == 50u64 && !rt.photo_recheck)
         assert(rt.photo_cache[0].req_id == pending)
         assert(rt.photo_cache[1].req_id == ev.b && rt.photo_cache[1].retry_after_s == 101.0)
+    }
+}
+
+test "photo cache counts the complete RGBA8 mip chain" {
+    assert(ui_photo_bytes(0u64, 64u64) == 0u64)
+    assert(ui_photo_bytes(1u64, 1u64) == 4u64)
+    assert(ui_photo_bytes(7u64, 3u64) == 100u64) // 7×3, 3×1, 1×1
+    assert(ui_photo_bytes(1u64, 8u64) == 60u64)
+    assert(ui_photo_bytes(64u64, 64u64) == 21844u64)
+    assert(ui_photo_bytes(1024u64, 1024u64) == 5592404u64)
+}
+
+test "photo cache evicts the least recently drawn cover when one thumbnail crosses the byte limit" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Albums", "dev.bloodkit.albums")
+        for i in 0u32..12u32 {
+            let _ = ui_load_photo_info(mut rt, 0u64, "/${i}", 1024u32)
+            let ev = picture_reply(rt.photo_cache[i.to_u64()].req_id, i + 1u32)
+            ev.x = 1024.0
+            ev.y = 1024.0
+            ui_picture_loaded(mut rt, 0u64, ev)
+        }
+        assert(rt.photo_bytes == UI_PHOTO_BYTES_MAX - 16u64)
+        // 0 was touched more recently than 2. Only 1 and the thumbnail are still on screen.
+        let _ = ui_load_photo_info(mut rt, 0u64, "/0", 1024u32)
+        next_picture_frame(mut rt)
+        let _ = ui_load_photo_info(mut rt, 0u64, "/1", 1024u32)
+        let _ = ui_load_photo_info(mut rt, 0u64, "/thumb", 64u32)
+        let thumb = picture_reply(rt.photo_cache[12].req_id, 13u32)
+        thumb.x = 64.0
+        thumb.y = 64.0
+        ui_picture_loaded(mut rt, 0u64, thumb)
+        assert(rt.photo_cache.len() == 12u64 && rt.photo_bytes == 11u64 * 5592404u64 + 21844u64)
+        assert(rt.photo_cache[0].path == "/0" && rt.photo_cache[1].path == "/1" && rt.photo_cache[2].path == "/3")
+        assert(rt.photo_cache[11].resident_bytes == 21844u64)
+        ui_trim_pictures(mut rt, 0u64, 0u64, 0u64)
+        assert(rt.photo_cache.len() == 2u64 && rt.photo_bytes == 5592404u64 + 21844u64)
+        assert(rt.photo_cache[0].path == "/1" && rt.photo_cache[1].path == "/thumb")
+    }
+}
+
+@tag("metal")
+test "photo cache releases Metal bytes on a memory warning and accepts a fresh upload" {
+    provide { BkHost } {
+        let st = AppController.create(WindowConfig.headless("Photos", 402.0, 874.0))
+        let h = st.win.handle
+        let rt = UiWindowRuntime.new("Photos", "dev.bloodkit.photos")
+        let q = UiMsgQueue.new<TestDeclMsg>()
+        let memory = Event.zero()
+        memory.kind = EV_MEMORY_WARNING
+        let rgba: Vec<u8> = Vec.with_capacity(16384u64)
+        for _ in 0..16384u64 { rgba.push(255u8) }
+        let old = 0u32
+        for _ in 0..2 {
+            // Request without a host to keep asynchronous file IO out of the test. Upload to the real pool.
+            let _ = ui_load_photo_info(mut rt, 0u64, "/cover", 64u32)
+            let request = rt.photo_cache[0].req_id
+            assert(request != old)
+            old = request
+            let tex = texture_load_rgba(h, rgba.view_of(), 64u32, 64u32)
+            assert(tex.id != 0u32)
+            let ev = picture_reply(request, tex.id)
+            ev.x = 64.0
+            ev.y = 64.0
+            ui_picture_loaded(mut rt, h, ev)
+            assert(rt.photo_bytes == 21844u64 && texture_pool_stats(h).bytes_used == rt.photo_bytes)
+            let _ = ui_ingest_events(mut rt, mut q, mut st, [memory], false)
+            assert(ui_load_photo_info(mut rt, h, "/cover", 64u32).0 == tex.id)
+            next_picture_frame(mut rt)
+            let _ = ui_ingest_events(mut rt, mut q, mut st, [memory], false)
+            assert(rt.photo_cache.len() == 0u64 && rt.photo_bytes == 0u64)
+            assert(texture_pool_stats(h).bytes_used == 0u64)
+        }
+        window_destroy(st.win)
     }
 }

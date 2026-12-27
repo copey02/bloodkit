@@ -249,6 +249,22 @@ void bk_app_init(void) {
                    name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
         bk_reduce_motion_set_system([NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceMotion ? 1u : 0u);
 
+        // Deliver pressure on the main queue so each window can release only artwork it owns.
+        static dispatch_source_t pressure;
+        pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_main_queue());
+        if (pressure) {
+            dispatch_source_set_event_handler(pressure, ^{
+                for (int i = 0; i < BK_MAX_WINDOWS; i++) {
+                    BkWindowSlot *slot = &g_slots[i];
+                    if (!slot->in_use || slot->is_headless) continue;
+                    bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_MEMORY_WARNING, .d = (uint32_t)slot->handle});
+                    [slot->canvas requestDisplayLinkWake:YES];
+                }
+            });
+            dispatch_activate(pressure);
+        }
+
         bk_watch_main_loop();
         [NSApp finishLaunching];
     }

@@ -39,10 +39,13 @@ def parse(row):
     return values
 
 
-def validate(rows, side, policy):
-    stock = policy == "stock"
-    limit = min(256, 16000000 // (side * side)) if stock else 320
+def validate(rows, side, policy, stock_bytes=64 << 20):
     mip_bytes = 4 * sum((side >> n) ** 2 for n in range(side.bit_length()))
+    # The published CSV and older manifests predate the resident-byte limit.
+    limit = 320
+    if policy == "stock":
+        limit = min(256, 16000000 // side**2) if stock_bytes is None else min(320, stock_bytes // mip_bytes)
+    fits = limit == 320
     require(len(rows) >= 4 and [r["phase"] for r in rows] ==
             ["forward"] * (len(rows) - 2) + ["warm", "return"], "incomplete step sequence")
     visited = entries = loaded = canceled = late = 0
@@ -50,7 +53,7 @@ def validate(rows, side, policy):
         require(r["frames"] and r["elapsed_ms"] and 0 < r["visible"] <= r["hits"], "empty submission")
         require(min(r["width"], r["height"], r["scale"]) > 0, "empty viewport")
         q = r["requests"]
-        require(r["first_loads"] == (2 if stock and r["phase"] == "return" else 1), "wrong first-cover load count")
+        require(r["first_loads"] == (2 if not fits and r["phase"] == "return" else 1), "wrong first-cover load count")
         canceled += r["canceled"]
         late += r["late"]
         require(q == r["replies"] + r["canceled"] and late <= canceled and q <= r["misses"]
@@ -65,7 +68,7 @@ def validate(rows, side, policy):
             warm = r["phase"] == "warm"
             require(visited == r["visited"] == loaded == 320, "incomplete forward sweep")
             require(r["target"] == (240 if warm else 0), "wrong revisit")
-            if warm or not stock:
+            if warm or fits:
                 require(q == r["evicted"] == 0, "unexpected change to a warm cache")
             else:
                 require(r["replies"] >= r["visible"] and r["visible"] == rows[0]["visible"],
@@ -76,11 +79,11 @@ def validate(rows, side, policy):
                 "cache count mismatch")
         require(r["base_pixels"] == entries * side ** 2 and r["pool_bytes"] == entries * mip_bytes,
                 "texture size mismatch")
-        require(stock or r["evicted"] == 0, "control evicted a cover")
+        require(not fits or r["evicted"] == 0, "unexpected eviction")
     require(rows[-3]["entries"] == limit, "wrong final capacity")
 
 
-def summary(groups, hosts, runs):
+def summary(groups, hosts, runs, stock_bytes=64 << 20):
     """One row per treatment, with every paired trial present exactly once."""
     expected = set(product(hosts, (128, 256), range(1, runs + 1), POLICIES))
     require(expected and set(groups) == expected, "incomplete or unexpected trial set")
@@ -88,7 +91,7 @@ def summary(groups, hosts, runs):
     for key, rows in groups.items():
         host, side, pair, policy = key
         try:
-            validate(rows, side, policy)
+            validate(rows, side, policy, stock_bytes)
             for r in rows:
                 size = (r["width"], r["height"], r["scale"])
                 require(size == geometry.setdefault(host, size), "viewport changed")
@@ -130,9 +133,11 @@ def summary(groups, hosts, runs):
 
 def report(path):
     groups = {}
+    stock_bytes = None
     if path.is_dir():
         data = json.loads((path / "run.json").read_text())
         hosts, runs = data["hosts"], data["runs"]
+        stock_bytes = data.get("stock_bytes")
         require(hosts in (["mac"], ["catalyst"], list(HOSTS)) and runs >= 1, "invalid run settings")
         names = {f"{h}-{s}-{n}-{p}.log": (h, s, n, p) for h, s, n, p in
                  product(hosts, (128, 256), range(1, runs + 1), POLICIES)}
@@ -144,18 +149,24 @@ def report(path):
         hosts, runs = HOSTS, 3
         with path.open() as f:
             reader = csv.DictReader(f)
-            require(reader.fieldnames == INFO + STEP, "wrong reference columns")
+            if reader.fieldnames == INFO + ["stock_bytes"] + STEP:
+                stock_bytes = 64 << 20
+            else:
+                require(reader.fieldnames == INFO + STEP, "wrong reference columns")
             for row in reader:
+                if stock_bytes is not None:
+                    require(row.pop("stock_bytes") == str(stock_bytes), "wrong stock budget")
                 key = row.pop("host"), int(row.pop("side")), int(row.pop("pair")), row.pop("policy")
                 groups.setdefault(key, []).append(parse(row))
-    table = summary(groups, hosts, runs)
+    table = summary(groups, hosts, runs, stock_bytes)
     if path.is_dir():
         with (path / "steps.csv").open("w") as f:
             writer = csv.writer(f, lineterminator="\n")
-            writer.writerow(INFO + STEP)
+            budget = {} if stock_bytes is None else {"stock_bytes": stock_bytes}
+            writer.writerow([*INFO, *budget, *STEP])
             for key, trial in groups.items():
                 for row in trial:
-                    writer.writerow([*key, *(row[name] for name in STEP)])
+                    writer.writerow([*key, *budget.values(), *(row[name] for name in STEP)])
         (path / "summary.md").write_text(table)
     return table
 

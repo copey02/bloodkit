@@ -77,7 +77,7 @@ def main():
         parser.error(f"use a new output directory: {out}")
     print(f"Saving results in {out}", flush=True)
     git = (ROOT / ".git").exists()
-    meta = dict(utc=start.isoformat(), hosts=hosts, runs=args.runs, blood=blood,
+    meta = dict(utc=start.isoformat(), hosts=hosts, runs=args.runs, blood=blood, stock_bytes=64 << 20,
                 macos=command("sw_vers"), xcode=command("xcodebuild", "-version"),
                 chip=command("sysctl", "-n", "machdep.cpu.brand_string"),
                 revision=command("git", "rev-parse", "HEAD") if git else None,

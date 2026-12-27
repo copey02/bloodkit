@@ -19,6 +19,7 @@ static struct {
 } step;
 static struct {
     unsigned count, entries, index[Albums];
+    uint64_t residentBytes;
     uint32_t bindings[Albums];
     unsigned bound;
     bool waiting;
@@ -126,11 +127,12 @@ void bk_albums_forget(uint32_t req, uint32_t texture) {
     library[i].request = library[i].texture = 0;
 }
 
-void bk_albums_lookup(uint64_t index, uint32_t texture, uint64_t entries, double seconds) {
+void bk_albums_lookup(uint64_t index, uint32_t texture, uint64_t entries, uint64_t residentBytes, double seconds) {
     if (index >= Albums || grid.count >= Albums || texture != library[index].texture)
         fail("wrong image returned");
     grid.index[grid.count++] = (unsigned)index;
     grid.entries = (unsigned)entries;
+    grid.residentBytes = residentBytes;
     if (texture) {
         step.hits++;
         step.hitTime += seconds;
@@ -199,9 +201,10 @@ void bk_albums_submit(const BkFrameHeader *h, const BkCardInstance *cards, size_
         }
     }
     unsigned pixels = live * side * side;
-    if (live != grid.entries || resident != live || !bytes) fail("cache and Metal pool disagree");
-    const unsigned limit = RetainAll ? Albums : (side == 128 ? 256u : 244u);
-    if (live > limit || (RetainAll && step.evictions)) fail("cache limit or eviction mismatch");
+    if (live != grid.entries || resident != live || !bytes || bytes != grid.residentBytes) fail("cache and Metal pool disagree");
+    const bool fits = RetainAll || side == 128;
+    const unsigned limit = fits ? Albums : 192u;
+    if (live > limit || (fits && step.evictions)) fail("cache limit or eviction mismatch");
     const char *name = phase == Forward ? "forward" : phase == Warm ? "warm" : "return";
     fprintf(logFile, "%s,%u,%.1f,%.1f,%.2f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%llu,%.4f,%u,%.3f,%u,%.3f,%.3f\n",
             name, target, h->width_pt, h->height_pt, h->backing_scale, step.frames, visible, visited,
@@ -213,7 +216,7 @@ void bk_albums_submit(const BkFrameHeader *h, const BkCardInstance *cards, size_
         for (unsigned i = 0; i < Albums; i++) {
             if (!library[i].seen) { advance(i); return; }
         }
-        if (!!library[0].texture != RetainAll || live != limit) fail("wrong limit or eviction order");
+        if (!!library[0].texture != fits || live != limit) fail("wrong limit or eviction order");
         if (showing[240]) fail("window too large for a distinct warm jump");
         phase = Warm;
         advance(240);
@@ -222,10 +225,10 @@ void bk_albums_submit(const BkFrameHeader *h, const BkCardInstance *cards, size_
         phase = Return;
         advance(0);
     } else {
-        if (library[0].loads != (RetainAll ? 1u : 2u) || visited != Albums)
+        if (library[0].loads != (fits ? 1u : 2u) || visited != Albums)
             fail("unexpected first cover load count");
         for (unsigned i = 0; i < Albums; i++) {
-            if (showing[i] && library[i].loads != (RetainAll ? 1u : 2u))
+            if (showing[i] && library[i].loads != (fits ? 1u : 2u))
                 fail("unexpected visible cover load count");
         }
         fprintf(logFile, "ALBUM_PASS\n");
