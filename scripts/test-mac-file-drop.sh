@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Exercise the registered AppKit drag destination and both windows' Blood state.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
-tmp="$(mktemp -d /tmp/bk_drop.XXXXXX)"
-trap 'rm -rf "$tmp"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_drop
+tmp="$TMP_DIR"
 "$ROOT/scripts/new-app.sh" DropLab dev.bloodkit.droplab "$tmp/app" >/dev/null
 cat > "$tmp/app/drop_lab/src/state.blood" <<'EOF'
 namespace drop_lab
@@ -103,5 +102,5 @@ __attribute__((constructor)) static void run(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ start(100); });
 }
 EOF
-xcrun --sdk macosx clang -dynamiclib -fobjc-arc -Wall -Wextra -Werror "$tmp/driver.m" -framework Cocoa -o "$tmp/driver.dylib"
+mac_driver_compile "$tmp/driver.m" "$tmp/driver.dylib"
 DYLD_INSERT_LIBRARIES="$tmp/driver.dylib" "$tmp/app/build/DropLab.app/Contents/MacOS/DropLab" --bk-background

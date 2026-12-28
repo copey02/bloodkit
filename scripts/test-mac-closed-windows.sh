@@ -12,27 +12,14 @@
 # A step that takes a minute ends the run as a failure.
 # SANITIZE=address runs it under AddressSanitizer (no footprint check then).
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOODKIT_DIR="$ROOT/bloodkit"
-TMP_DIR="$(mktemp -d /tmp/bk_closed_windows_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_closed_windows_mac
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
-#import <Cocoa/Cocoa.h>
-#import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
-#include "bloodkit_abi.h"
-
-#define CHECK(cond, fmt, ...) do { \
-    if (!(cond)) { \
-        NSString *_bkMsg = [NSString stringWithFormat:@fmt, ##__VA_ARGS__]; \
-        fprintf(stderr, "CLOSED_WINDOWS_FAIL: %s\n", _bkMsg.UTF8String); \
-        fflush(stderr); \
-        exit(1); \
-    } \
-} while (0)
+#define BK_HARNESS_FAIL_PREFIX "CLOSED_WINDOWS_FAIL"
+#include "mac_harness.h"
 
 #define W 900.0f
 #define H 600.0f
@@ -506,17 +493,6 @@ if [[ -n "${SANITIZE:-}" ]]; then
     export BK_SANITIZED=1
 fi
 
-xcrun --sdk macosx clang -std=gnu23 -fobjc-arc -O2 -Wall -Wextra -Werror ${SAN[@]+"${SAN[@]}"} \
-    -I"$BLOODKIT_DIR/mac" \
-    "$TMP_DIR/harness.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_metal.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_net.m" \
-    -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText \
-    -framework CoreGraphics -framework ImageIO -framework CoreVideo -framework CoreMedia -framework IOSurface \
-    -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers \
-    -framework UserNotifications -framework Security -framework LocalAuthentication \
-    -o "$TMP_DIR/bk_closed_windows"
+mac_host_compile "$TMP_DIR/bk_closed_windows" "$TMP_DIR/harness.m" -std=gnu23 -O2 ${SAN[@]+"${SAN[@]}"}
 
 BK_LATE_FILE="$TMP_DIR/late.txt" "$TMP_DIR/bk_closed_windows"

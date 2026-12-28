@@ -9,34 +9,24 @@
 #      scroll and without
 #   ./scripts/test-mac-scroll-together.sh [--ref REV]     REV: tests BloodKit as it was at that commit (dec64af has the fault)
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$(dirname "$0")/lib-test-harness.sh"
 REF=""
 if [[ "${1:-}" == "--ref" ]]; then REF="$2"; elif [[ $# -gt 0 ]]; then echo "unknown option: $1" >&2; exit 2; fi
+test_harness_init bk_scroll_together
 BLOOD="${BLOOD:-$(command -v blood 2>/dev/null || echo "$HOME/.blood/bin/blood")}"
-TMP_DIR="$(mktemp -d /tmp/bk_scroll_together.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-export BLOOD_CACHE_DIR="$TMP_DIR/blood-cache" # Blood rejects a cache inside the workspace
 WS="$TMP_DIR/ws"
 
 mkdir -p "$WS/scrolllow/src" "$WS/scrollform/src"
-if [[ -n "$REF" ]]; then git -C "$ROOT" archive "$REF" bloodkit | tar -x -C "$WS"; else cp -R "$ROOT/bloodkit" "$WS/bloodkit"; fi
-cp -R "$ROOT/scripts" "$WS/scripts"
-TOOLCHAIN="$("$ROOT/scripts/workspace-toolchain.sh")"
-printf 'Workspace {\n    toolchain: "%s"\n    members: ["bloodkit", "scrolllow", "scrollform"]\n}\n' "$TOOLCHAIN" > "$WS/workspace.blood"
-sed 's/rows100k/scrollform/' "$ROOT/examples/rows100k/package.blood" > "$WS/scrollform/package.blood"
+workspace_init "$WS" "$REF" scrolllow scrollform
+workspace_example_package "$WS" scrollform
 sed -e 's/rows100k/scrolllow/' -e 's/, "bk_ios_app_\*"//' "$ROOT/examples/rows100k/package.blood" > "$WS/scrolllow/package.blood"
 cp "$ROOT/scripts/scroll-together/low.blood" "$WS/scrolllow/src/app.blood"
 cp "$ROOT/scripts/scroll-together/form.blood" "$WS/scrollform/src/app.blood"
 (cd "$WS" && BLOOD="$BLOOD" ./scripts/build-mac.sh --entry scrolllow.main --name ScrollLow --bundle-id dev.bloodkit.test.scrolllow --out-dir "$WS/out" \
     && BLOOD="$BLOOD" ./scripts/build-mac.sh --app scrollform --name ScrollForm --bundle-id dev.bloodkit.test.scrollform --out-dir "$WS/out")
-xcrun --sdk macosx clang -target arm64-apple-macos14.0 -fobjc-arc -O2 -Wall -Wextra -Werror -dynamiclib "$ROOT/scripts/scroll-together/mac_harness.m" \
-    -framework Cocoa -framework QuartzCore -o "$WS/harness.dylib"
-xcrun --sdk macosx clang -target arm64-apple-macos14.0 -fobjc-arc -O2 -Wall -Wextra -Werror -Wno-c23-extensions -I"$WS/bloodkit/mac" \
-    "$ROOT/scripts/scroll-together/host.m" "$WS/bloodkit/mac/bloodkit_metal.m" "$WS/bloodkit/mac/bloodkit_appkit.m" "$WS/bloodkit/mac/bloodkit_audio.m" \
-    -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics -framework CoreImage \
-    -framework CoreVideo -framework IOSurface -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers \
-    -framework UserNotifications -framework ImageIO -framework CoreMedia -framework MediaPlayer -framework Security \
-    -framework LocalAuthentication -o "$WS/host"
+mac_driver_compile "$ROOT/scripts/scroll-together/mac_harness.m" "$WS/harness.dylib" \
+    -target arm64-apple-macos14.0 -framework QuartzCore
+mac_host_compile "$WS/host" "$ROOT/scripts/scroll-together/host.m" -target arm64-apple-macos14.0
 BAD=0
 echo "the host alone"
 E=0

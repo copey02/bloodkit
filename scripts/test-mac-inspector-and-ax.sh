@@ -10,14 +10,9 @@
 #      and offers VoiceOver's Show Menu where a right click shows one, and only there
 # Runs both with tiles OFF and tiles ON (--bk-tiled-scroll) in background (--bk-background).
 set -euo pipefail
-
-export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_mac_insp_ax
 BLOOD="${BLOOD:-$(command -v blood 2>/dev/null || echo "$HOME/.blood/bin/blood")}"
-
-TMP_DIR="$(mktemp -d /tmp/bk_mac_insp_ax.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-export BLOOD_CACHE_DIR="$TMP_DIR/blood-cache"
 
 # Create a self-contained real draw+on Blood app using new-app.sh (vendors bloodkit cleanly)
 "$ROOT/scripts/new-app.sh" InspLab dev.bloodkit.insplab "$TMP_DIR/app" >/dev/null
@@ -412,8 +407,7 @@ static void bk_insp_lab_driver_init(void) {
 }
 EOF
 
-xcrun --sdk macosx clang -dynamiclib -fobjc-arc -O2 -Wall -Wextra -Werror \
-    "$TMP_DIR/driver.m" -framework Cocoa -o "$TMP_DIR/libdriver.dylib"
+mac_driver_compile "$TMP_DIR/driver.m" "$TMP_DIR/libdriver.dylib"
 APP_BIN="$TMP_DIR/app/build/InspLab.app/Contents/MacOS/InspLab"
 
 echo "=== Running InspLab test (tiles OFF) ==="

@@ -9,43 +9,15 @@
 #   (6) Settings window: the page has the height asked for, below the title bar; --accent ends up in the bundle
 #   (7) A partial scroll sync (one list about to fill its tiles) keeps the window's other scroll views, a whole one does not
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOODKIT_DIR="$ROOT/bloodkit"
-TMP_DIR="$(mktemp -d /tmp/bk_tiled_resize_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_tiled_resize_mac
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
-#import <Cocoa/Cocoa.h>
-#import <QuartzCore/QuartzCore.h>
 #import <CoreImage/CoreImage.h>
 #import <objc/runtime.h>
-#include <math.h>
-#include "bloodkit_abi.h"
-#include "bloodkit_internal.h"
+#define BK_HARNESS_FAIL_PREFIX "TILED_RESIZE_MAC_FAIL"
+#include "mac_harness.h"
 
-#define CHECK(cond, fmt, ...) do { \
-    if (!(cond)) { \
-        NSString *_bkMsg = [NSString stringWithFormat:@fmt, ##__VA_ARGS__]; \
-        fprintf(stderr, "TILED_RESIZE_MAC_FAIL: %s\n", _bkMsg.UTF8String); \
-        fflush(stderr); \
-        exit(1); \
-    } \
-} while (0)
-
-static void pumpRunLoop(double seconds) {
-    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
-    while ([until timeIntervalSinceNow] > 0.0) {
-        @autoreleasepool {
-            NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                             untilDate:[NSDate dateWithTimeIntervalSinceNow:0.008]
-                                                inMode:NSDefaultRunLoopMode
-                                               dequeue:YES];
-            if (ev) [NSApp sendEvent:ev];
-            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.004]];
-        }
-    }
-}
 
 static void syncMacScroll(uint64_t handle, uint32_t sid, float x, float y, float w, float h, float cw, float ch) {
     BkNativeScrollRegion reg;
@@ -718,18 +690,7 @@ int main(int argc, const char *argv[]) {
 }
 EOF
 
-xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Wno-c23-extensions \
-    -I"$BLOODKIT_DIR/mac" \
-    "$TMP_DIR/harness.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_metal.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
-    -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText \
-    -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework IOSurface \
-    -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers \
-    -framework UserNotifications -framework ImageIO \
-    -framework CoreMedia -framework Security -framework LocalAuthentication \
-    -o "$TMP_DIR/test_tiled_resize_mac"
+mac_host_compile "$TMP_DIR/test_tiled_resize_mac" "$TMP_DIR/harness.m"
 
 "$TMP_DIR/test_tiled_resize_mac"
 

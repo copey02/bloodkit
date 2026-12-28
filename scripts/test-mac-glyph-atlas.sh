@@ -5,11 +5,9 @@
 #       starts afresh in the middle of a frame, and after macOS took its memory back; the same for a tile of the page
 #   (3) a page with eleven text styles at 2x needs no more than 1024 x 1024
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-MAC="$ROOT/bloodkit/mac"
-TMP_DIR="$(mktemp -d /tmp/bk_atlas_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_atlas_mac
+MAC="$BLOODKIT_DIR/mac"
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
 #include "bloodkit_metal.m"
@@ -226,14 +224,8 @@ int main(void) {
 EOF
 
 echo "[test-mac-glyph-atlas] Compiling the macOS host and its harness..."
-clang -x objective-c -std=gnu23 -fobjc-arc -fmodules -O2 -Wall -Wextra -Werror -I "$MAC" \
-    "$MAC/bloodkit_appkit.m" "$MAC/bloodkit_net.m" "$MAC/bloodkit_audio.m" "$TMP_DIR/harness.m" \
-    -framework Cocoa -framework Metal -framework QuartzCore \
-    -framework CoreGraphics -framework CoreText -framework ImageIO \
-    -framework AVFoundation -framework CoreMedia -framework CoreVideo \
-    -framework AudioToolbox -framework UserNotifications -framework LocalAuthentication \
-    -framework UniformTypeIdentifiers -framework Security \
-    -o "$TMP_DIR/atlas_test"
+mac_host_compile_inline "$TMP_DIR/atlas_test" "$TMP_DIR/harness.m" \
+    -std=gnu23 -fmodules -O2
 
 echo "[test-mac-glyph-atlas] Running..."
 OUT="$("$TMP_DIR/atlas_test" 2>&1 || true)"

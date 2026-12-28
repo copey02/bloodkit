@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
 # Exercise both sides of split-view installation in a real draw/on app.
 set -euo pipefail
-export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-TMP_DIR="$(mktemp -d /tmp/bk-notice.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-$TMP_DIR/cache}"
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk-notice
 "$ROOT/scripts/new-app.sh" NoticeLab dev.bloodkit.noticelab "$TMP_DIR/app" >/dev/null
 cat > "$TMP_DIR/app/notice_lab/src/state.blood" <<'EOF'
 namespace notice_lab
@@ -94,7 +91,6 @@ __attribute__((constructor)) static void start(void) {
     if (getenv("BK_TEST_NOTICE")) dispatch_async(dispatch_get_main_queue(), ^{ check(@"Startup", 100); });
 }
 EOF
-xcrun --sdk macosx clang -dynamiclib -fobjc-arc -Wall -Wextra -Werror "$TMP_DIR/driver.m" \
-    -framework Cocoa -framework QuartzCore -o "$TMP_DIR/driver.dylib"
+mac_driver_compile "$TMP_DIR/driver.m" "$TMP_DIR/driver.dylib" -framework QuartzCore
 DYLD_INSERT_LIBRARIES="$TMP_DIR/driver.dylib" BK_TEST_NOTICE=1 \
     "$TMP_DIR/app/build/NoticeLab.app/Contents/MacOS/NoticeLab" --bk-background

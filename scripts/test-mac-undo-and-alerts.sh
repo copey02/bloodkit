@@ -6,23 +6,12 @@
 #   (4) the same in a real draw/on app: Undo in a field, then fx.undo once the field has lost the focus
 #   (5) Escape answers an alert, an action sheet and a prompt with the cancel button, whatever its name
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOODKIT_DIR="$ROOT/bloodkit"
-TMP_DIR="$(mktemp -d /tmp/bk_undo_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-export BLOOD_CACHE_DIR="$TMP_DIR/blood-cache"
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_undo_mac
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
-#import <Cocoa/Cocoa.h>
-#include "bloodkit_abi.h"
-
-#define CHECK(cond, fmt, ...) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "UNDO_MAC_FAIL line %d: %s\n", __LINE__, [NSString stringWithFormat:@fmt, ##__VA_ARGS__].UTF8String); \
-        exit(1); \
-    } \
-} while (0)
+#define BK_HARNESS_FAIL_PREFIX "UNDO_MAC_FAIL"
+#include "mac_harness.h"
 #define PASS(msg) fprintf(stderr, "PASS: %s\n", msg)
 
 static NSString *g_text = @""; // what the app keeps for its one field
@@ -170,20 +159,7 @@ int main(void) {
 EOF
 
 echo "[test-mac-undo-and-alerts] Compiling native macOS host + test harness (-Werror)..."
-clang -x objective-c -fobjc-arc -fmodules -O2 -Wall -Wextra -Werror \
-    -Wno-deprecated-declarations -Wno-c23-extensions \
-    -I "$BLOODKIT_DIR/mac" \
-    "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_metal.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_net.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
-    "$TMP_DIR/harness.m" \
-    -framework Cocoa -framework Metal -framework IOSurface -framework QuartzCore \
-    -framework CoreGraphics -framework CoreText -framework ImageIO \
-    -framework AVFoundation -framework CoreMedia -framework CoreVideo \
-    -framework AudioToolbox -framework UserNotifications -framework LocalAuthentication \
-    -framework UniformTypeIdentifiers -framework Security \
-    -o "$TMP_DIR/mac_undo_test"
+mac_host_compile "$TMP_DIR/mac_undo_test" "$TMP_DIR/harness.m" -fmodules -O2 -Wno-deprecated-declarations
 
 echo "[test-mac-undo-and-alerts] Running live macOS test..."
 OUT="$("$TMP_DIR/mac_undo_test" 2>&1 || true)"
@@ -194,7 +170,6 @@ if ! echo "$OUT" | grep -q "UNDO_MAC_PASS"; then
 fi
 
 # A real app: Undo has to go through its run loop to its state
-export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
 "$ROOT/scripts/new-app.sh" UndoLab dev.bloodkit.undolab "$TMP_DIR/app" >/dev/null
 cat > "$TMP_DIR/app/undo_lab/src/state.blood" <<'EOF'
 namespace undo_lab
@@ -274,6 +249,6 @@ __attribute__((constructor)) static void init(void) {
     if (getenv("BK_RUN_UNDO_TEST")) dispatch_async(dispatch_get_main_queue(), ^{ start(100); });
 }
 EOF
-xcrun --sdk macosx clang -dynamiclib -fobjc-arc -O2 -Wall -Wextra -Werror "$TMP_DIR/driver.m" -framework Cocoa -o "$TMP_DIR/libdriver.dylib"
+mac_driver_compile "$TMP_DIR/driver.m" "$TMP_DIR/libdriver.dylib"
 DYLD_INSERT_LIBRARIES="$TMP_DIR/libdriver.dylib" BK_RUN_UNDO_TEST=1 "$TMP_DIR/app/build/UndoLab.app/Contents/MacOS/UndoLab" --bk-background
 echo "ALL_UNDO_AND_ALERT_TESTS_PASSED"

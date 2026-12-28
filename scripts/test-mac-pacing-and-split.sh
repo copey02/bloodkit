@@ -8,41 +8,13 @@
 #      - Keeps the sidebar toggle button on the left over the sidebar (NOT in the middle of the title bar)
 #      - Restores the 3-pane inspector cleanly when switching back
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOODKIT_DIR="$ROOT/bloodkit"
-TMP_DIR="$(mktemp -d /tmp/bk_pacing_split_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_pacing_split_mac
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
-#import <Cocoa/Cocoa.h>
-#import <QuartzCore/QuartzCore.h>
-#include <math.h>
-#include "bloodkit_abi.h"
-#include "bloodkit_internal.h"
+#define BK_HARNESS_FAIL_PREFIX "PACING_SPLIT_FAIL"
+#include "mac_harness.h"
 
-#define CHECK(cond, fmt, ...) do { \
-    if (!(cond)) { \
-        NSString *_bkMsg = [NSString stringWithFormat:@fmt, ##__VA_ARGS__]; \
-        fprintf(stderr, "PACING_SPLIT_FAIL: %s\n", _bkMsg.UTF8String); \
-        fflush(stderr); \
-        exit(1); \
-    } \
-} while (0)
-
-static void pumpRunLoop(double seconds) {
-    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
-    while ([until timeIntervalSinceNow] > 0.0) {
-        @autoreleasepool {
-            NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                             untilDate:[NSDate dateWithTimeIntervalSinceNow:0.004]
-                                                inMode:NSDefaultRunLoopMode
-                                               dequeue:YES];
-            if (ev) [NSApp sendEvent:ev];
-            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.004]];
-        }
-    }
-}
 
 static void syncToolbar(uint64_t h, BOOL withInspector, BOOL withAddBtn, uint32_t flags) {
     const char *strs = "AudioBooks\0Add\0plus\0";
@@ -80,26 +52,9 @@ static NSToolbarItem *addButton(NSWindow *win) {
 }
 
 static void syncSplit(uint64_t h, BOOL withInspector) {
-    BkMacSplitConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.flags = BK_MSPLIT_ENABLED | BK_MSPLIT_HAS_SIDEBAR | BK_MSPLIT_SIDEBAR_OPEN;
-    if (withInspector) {
-        cfg.flags |= BK_MSPLIT_HAS_INSPECTOR | BK_MSPLIT_INSPECTOR_OPEN;
-    }
-    cfg.sidebar_min_w = 180.0f; cfg.sidebar_max_w = 320.0f; cfg.sidebar_init_w = 220.0f;
-    cfg.content_min_w = 260.0f;
-    cfg.inspector_min_w = 220.0f; cfg.inspector_max_w = 380.0f; cfg.inspector_init_w = 290.0f;
-    bk_mac_split_sync(h, &cfg, NULL, 0);
-}
-
-static NSSplitView *findSplitView(NSView *v) {
-    if (!v) return nil;
-    if ([v isKindOfClass:[NSSplitView class]]) return (NSSplitView *)v;
-    for (NSView *sub in v.subviews) {
-        NSSplitView *f = findSplitView(sub);
-        if (f) return f;
-    }
-    return nil;
+    uint32_t flags = BK_MSPLIT_ENABLED | BK_MSPLIT_HAS_SIDEBAR | BK_MSPLIT_SIDEBAR_OPEN;
+    if (withInspector) flags |= BK_MSPLIT_HAS_INSPECTOR | BK_MSPLIT_INSPECTOR_OPEN;
+    bkSyncStandardSplit(h, flags, 260.0f);
 }
 
 int main(int argc, const char *argv[]) {
@@ -198,7 +153,7 @@ int main(int argc, const char *argv[]) {
                       "plain Add kept its prominent background or changed identity");
             }
 
-            NSSplitView *svBefore = findSplitView(win.contentView);
+            NSSplitView *svBefore = (NSSplitView *)bkFindView(win.contentView, NSSplitView.class);
             CHECK(svBefore != nil, "NSSplitView missing on 3-pane page");
             CHECK(svBefore.arrangedSubviews.count == 3u, "expected 3 split panes with inspector, got %lu",
                   (unsigned long)svBefore.arrangedSubviews.count);
@@ -225,7 +180,7 @@ int main(int argc, const char *argv[]) {
             syncToolbar(h, NO, NO, 0);
             pumpRunLoop(0.12);
 
-            NSSplitView *svAfter = findSplitView(win.contentView);
+            NSSplitView *svAfter = (NSSplitView *)bkFindView(win.contentView, NSSplitView.class);
             CHECK(svAfter == svBefore, "removing inspector unnecessarily destroyed NSSplitView!");
             CHECK(svAfter.arrangedSubviews.count == 2u, "expected 2 split panes without inspector, got %lu",
                   (unsigned long)svAfter.arrangedSubviews.count);
@@ -314,17 +269,6 @@ int main(int argc, const char *argv[]) {
 }
 EOF
 
-xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Wno-c23-extensions \
-    -I"$BLOODKIT_DIR/mac" \
-    "$TMP_DIR/harness.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_metal.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
-    -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText \
-    -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework IOSurface \
-    -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers \
-    -framework UserNotifications -framework ImageIO \
-    -framework CoreMedia -framework MediaPlayer -framework Security -framework LocalAuthentication \
-    -o "$TMP_DIR/test_pacing_split_mac"
+mac_host_compile "$TMP_DIR/test_pacing_split_mac" "$TMP_DIR/harness.m"
 
 "$TMP_DIR/test_pacing_split_mac"

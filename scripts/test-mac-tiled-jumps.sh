@@ -10,7 +10,7 @@
 #       --covered     tests this test: a window of its own covers the list all the time, which must end with SKIPPED
 #       --in-the-way  the same window stays where the list's opened: the list's moves aside, and all is checked
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$(dirname "$0")/lib-test-harness.sh"
 REF=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -20,21 +20,16 @@ while [[ $# -gt 0 ]]; do
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
-TMP_DIR="$(mktemp -d /tmp/bk_tile_jumps_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-export BLOOD_CACHE_DIR="$TMP_DIR/blood-cache" # Blood rejects a cache inside the workspace
+test_harness_init bk_tile_jumps_mac
 WS="$TMP_DIR/ws"
 
 mkdir -p "$WS/tilejumps/src"
-if [[ -n "$REF" ]]; then git -C "$ROOT" archive "$REF" bloodkit | tar -x -C "$WS"; else cp -R "$ROOT/bloodkit" "$WS/bloodkit"; fi
-cp -R "$ROOT/scripts" "$WS/scripts"
-TOOLCHAIN="$("$ROOT/scripts/workspace-toolchain.sh")"
-printf 'Workspace {\n    toolchain: "%s"\n    members: ["bloodkit", "tilejumps"]\n}\n' "$TOOLCHAIN" > "$WS/workspace.blood"
-sed 's/rows100k/tilejumps/' "$ROOT/examples/rows100k/package.blood" > "$WS/tilejumps/package.blood"
+workspace_init "$WS" "$REF" tilejumps
+workspace_example_package "$WS" tilejumps
 cp "$ROOT/scripts/tiled-jumps/app.blood" "$WS/tilejumps/src/app.blood"
 (cd "$WS" && ./scripts/build-mac.sh --app tilejumps --name TileJumpsMac --bundle-id dev.bloodkit.test.tilejumpsmac --out-dir "$WS/out")
-xcrun --sdk macosx clang -target arm64-apple-macos14.0 -fobjc-arc -O2 -Wall -Wextra -Werror -dynamiclib "$ROOT/scripts/tiled-jumps/mac_harness.m" \
-    -framework Cocoa -framework IOSurface -framework QuartzCore -o "$WS/harness.dylib"
+mac_driver_compile "$ROOT/scripts/tiled-jumps/mac_harness.m" "$WS/harness.dylib" \
+    -target arm64-apple-macos14.0 -framework IOSurface -framework QuartzCore
 BAD=0
 SKIPPED=""
 for tiled in 1 0; do

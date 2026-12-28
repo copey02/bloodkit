@@ -8,34 +8,20 @@
 #   (5) an app that never called `bk_mac_page_keys` keeps the old behaviour: a click gives the page the keyboard
 # The test never comes to the front.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOODKIT_DIR="$ROOT/bloodkit"
-TMP_DIR="$(mktemp -d /tmp/bk_keys_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_keys_mac
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
-#import <Cocoa/Cocoa.h>
 #import <objc/runtime.h>
-#include "bloodkit_abi.h"
-
-#define CHECK(cond, fmt, ...) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "KEYS_MAC_FAIL line %d: %s\n", __LINE__, [NSString stringWithFormat:@fmt, ##__VA_ARGS__].UTF8String); \
-        exit(1); \
-    } \
-} while (0)
+#define BK_HARNESS_FAIL_PREFIX "KEYS_MAC_FAIL"
+#include "mac_harness.h"
 
 static uint64_t h;
 static NSWindow *win;
 
 static void turn(void) { [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]]; }
 
-static NSView *find(NSView *root, NSString *cls) {
-    if ([root.className isEqualToString:cls]) return root;
-    for (NSView *v in root.subviews) { NSView *f = find(v, cls); if (f) return f; }
-    return nil;
-}
+static NSView *find(NSView *root, NSString *cls) { return bkFindViewNamed(root, cls); }
 
 static NSString *who(void) {
     NSResponder *r = win.firstResponder;
@@ -171,20 +157,8 @@ int main(void) {
 EOF
 
 echo "[test-mac-keys] Compiling native macOS host + test harness (-Werror)..."
-clang -x objective-c -fobjc-arc -fmodules -O2 -Wall -Wextra -Werror \
-    -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations -Wno-c23-extensions \
-    -I "$BLOODKIT_DIR/mac" \
-    "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_metal.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_net.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
-    "$TMP_DIR/harness.m" \
-    -framework Cocoa -framework Metal -framework IOSurface -framework QuartzCore \
-    -framework CoreGraphics -framework CoreText -framework ImageIO \
-    -framework AVFoundation -framework CoreMedia -framework CoreVideo \
-    -framework AudioToolbox -framework UserNotifications -framework LocalAuthentication \
-    -framework UniformTypeIdentifiers -framework Security \
-    -o "$TMP_DIR/keys_test"
+mac_host_compile "$TMP_DIR/keys_test" "$TMP_DIR/harness.m" \
+    -fmodules -O2 -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations
 
 echo "[test-mac-keys] Running live macOS test..."
 OUT="$("$TMP_DIR/keys_test" 2>&1 || true)"

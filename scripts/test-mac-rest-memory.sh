@@ -9,11 +9,8 @@
 #   6. what AppKit makes for a toolbar and controls that change goes away while such an app runs, with and without a live tick
 # BLOODKIT_DIR=path tests another copy of the host.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOODKIT_DIR="${BLOODKIT_DIR:-$ROOT/bloodkit}"
-TMP_DIR="$(mktemp -d /tmp/bk_rest_memory_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_rest_memory_mac
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
 #import <Cocoa/Cocoa.h>
@@ -401,16 +398,6 @@ int main(void) {
 }
 EOF
 
-xcrun --sdk macosx clang -std=gnu23 -fobjc-arc -O2 -Wall -Wextra -Werror \
-    -I"$BLOODKIT_DIR/mac" \
-    "$TMP_DIR/harness.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_net.m" \
-    -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText \
-    -framework CoreGraphics -framework ImageIO -framework CoreVideo -framework CoreMedia -framework IOSurface \
-    -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers \
-    -framework UserNotifications -framework Security -framework LocalAuthentication \
-    -o "$TMP_DIR/bk_rest_memory"
+mac_host_compile_inline "$TMP_DIR/bk_rest_memory" "$TMP_DIR/harness.m" -std=gnu23 -O2
 
 "$TMP_DIR/bk_rest_memory"
