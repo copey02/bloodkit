@@ -16,6 +16,13 @@ _bk_lock_dir="${BK_HEAVY_LOCK_DIR:-/tmp/bloodkit-heavy.lock}"
 
 _bk_lock_read() { cat "$_bk_lock_dir/$1" 2>/dev/null || true; }
 
+# mkdir can't be trusted as a mutex: uutils coreutils exits 0 when another process wins the race, so
+# two waiters both think they made the directory. A noclobber redirection is an atomic O_CREAT|O_EXCL
+# in the shell itself.
+_bk_lock_create() {  # _bk_lock_create <file> <line>
+    ( set -C; printf '%s\n' "$2" > "$1" ) 2>/dev/null
+}
+
 # When a process started. With it, another process that got the PID of a dead holder isn't taken for the holder.
 _bk_lock_started() {
     # On Linux ps works the time out again at each call, and it can be a second off.
@@ -38,17 +45,23 @@ _bk_lock_stale() {  # _bk_lock_stale <pid it names>
     [ -n "$(find "$_bk_lock_dir" -prune -mmin +1 2>/dev/null)" ]
 }
 
+_bk_lock_remove() {  # take the lock away in one step, so readers never see a half-deleted lock
+    _bk_lock_dead="$_bk_lock_dir.dead.$$"
+    rm -rf "$_bk_lock_dead" 2>/dev/null || true
+    if mv "$_bk_lock_dir" "$_bk_lock_dead" 2>/dev/null; then rm -rf "$_bk_lock_dead" 2>/dev/null || true; fi
+}
+
 _bk_lock_recover() {  # _bk_lock_recover <pid it named>
     # One at a time, and it looks again: another waiter may have replaced the stale lock with its own.
-    if ! mkdir "$_bk_lock_dir.recover" 2>/dev/null; then
-        if [ -n "$(find "$_bk_lock_dir.recover" -prune -mmin +1 2>/dev/null)" ]; then rmdir "$_bk_lock_dir.recover" 2>/dev/null || true; fi
+    if ! _bk_lock_create "$_bk_lock_dir.recover" "$$"; then
+        if [ -n "$(find "$_bk_lock_dir.recover" -prune -mmin +1 2>/dev/null)" ]; then rm -rf "$_bk_lock_dir.recover" 2>/dev/null || true; fi
         return 0
     fi
     if [ -d "$_bk_lock_dir" ] && [ "$(_bk_lock_read pid)" = "$1" ] && _bk_lock_stale "$1"; then
         echo "Removing the heavy-test lock of ${1:-a process} that is gone." >&2
-        rm -rf "$_bk_lock_dir" || true
+        _bk_lock_remove
     fi
-    rmdir "$_bk_lock_dir.recover" 2>/dev/null || true
+    rm -f "$_bk_lock_dir.recover" 2>/dev/null || true
 }
 
 bk_heavy_lock() {  # bk_heavy_lock <name to show to those who wait>
@@ -64,9 +77,10 @@ bk_heavy_lock() {  # bk_heavy_lock <name to show to those who wait>
     _bk_lock_since="$(date +%s)" _bk_lock_said=""
     while :; do
         if mkdir "$_bk_lock_dir" 2>/dev/null; then
-            # The PID comes last. Whoever reads it finds the rest.
-            { _bk_lock_started "$$" > "$_bk_lock_dir/started" && echo "${1:-$0}" > "$_bk_lock_dir/name" \
-                && echo "$$" > "$_bk_lock_dir/pid"; } 2>/dev/null || true
+            # `started` is the claim, made with O_EXCL so only one racer can own the directory. The PID comes last.
+            if _bk_lock_create "$_bk_lock_dir/started" "$(_bk_lock_started "$$")"; then
+                { echo "${1:-$0}" > "$_bk_lock_dir/name" && echo "$$" > "$_bk_lock_dir/pid"; } 2>/dev/null || true
+            fi
             if [ "$(_bk_lock_read pid)" = "$$" ]; then
                 BK_HEAVY_LOCK_OWNER="$$"; export BK_HEAVY_LOCK_OWNER
                 if [ -n "$_bk_lock_said" ]; then echo "Got the heavy-test lock." >&2; fi
@@ -92,6 +106,6 @@ bk_heavy_lock() {  # bk_heavy_lock <name to show to those who wait>
 
 # Only the process that took the lock gives it back. In every other one this does nothing.
 bk_heavy_unlock() {
-    if [ "${BK_HEAVY_LOCK_OWNER:-}" = "$$" ] && [ "$(_bk_lock_read pid)" = "$$" ]; then rm -rf "$_bk_lock_dir"; fi
+    if [ "${BK_HEAVY_LOCK_OWNER:-}" = "$$" ] && [ "$(_bk_lock_read pid)" = "$$" ]; then _bk_lock_remove; fi
     if [ "${BK_HEAVY_LOCK_OWNER:-}" = "$$" ]; then unset BK_HEAVY_LOCK_OWNER; fi
 }

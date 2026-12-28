@@ -26,6 +26,12 @@ List only what is merged on main. Take the entry from the pull request's title.
   and note fits, skipping redundant layout and layer reordering, and reusing measurements within a frame.
 - 2026-12-28: Remove unused FFI and text helpers, six orphaned iOS test scripts, and duplicated docs; point `AGENTS.md` at
   the `rows100k` example and mark iOS archive export/upload experimental.
+- 2026-12-28: Share UTF-8 string conversion, timer keys, flipped views and iOS dictionary reconciliation across the native
+  hosts, and move shared Blood runtime helpers into `ui_runtime_shared` with a `UiRowPlan` default constructor and one
+  visible-row builder loop.
+- 2026-12-28: Fold the PR-numbered media and control regressions into one Mac suite, share Mac harness setup and compile
+  helpers, reuse tiled workspace setup between the Mac and UIKit jump tests, and make `bk check --mac` run every
+  `scripts/test-mac-*.sh` suite.
 
 ### Fixed
 
@@ -34,6 +40,9 @@ List only what is merged on main. Take the entry from the pull request's title.
   `audio_session_set` still waits for its answer, so call it on a worker. Closes #59
 - 2026-12-28: Go back to the Metal layer after a scroll on a virtual Mac display, as remote desktop apps make. macOS never says
   there when a frame was shown, so the window kept a slower way of presenting. Closes #62
+- 2026-12-28: Fix the local heavy-test lock race on Linux, where uutils `mkdir` could report success to two waiters at once
+  and a cleanup could be seen half-deleted. Claim the lock and cleanup mutex with atomic shell redirections and move a
+  stale lock aside before removing it.
 
 ## [0.6.0] - 2026-12-28
 
