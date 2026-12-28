@@ -29,6 +29,19 @@ List only what is merged on main. Take the entry from the pull request's title.
 - 2026-12-27: Add `--bloodkit DIR` to `bk dev`, `bk run` and `bk build`, to try a local BloodKit clone in an app without
   changing the app's files. `bk dev` also reloads when the clone is saved.
 - 2026-12-27: Let `bk` work in an app that takes BloodKit from Git, and let `bk dev ios` take `--framework` and `--resource`.
+- 2026-12-27: Check in `bk check` and CI that both hosts account for every native event and that event and effect IDs
+  match and stay unique. `bk dev` also warns once per window about an event kind it doesn't know.
+
+### Changed
+
+- 2026-12-27: Document how to share C and Objective-C sources with `common: Link`, and how iOS sandbox paths, backups and
+  the flat app bundle work. The agent guides now start UI work with `bk dev`. Part of #36
+
+### Fixed
+
+- 2026-12-27: Say where app sources belong when `<pkg>/src/` is missing or has no `.blood` files, instead of failing in
+  `gen-entry.sh` without a useful path. Part of #36
+- 2026-12-27: Fix a race in `test-text-wrapping.sh` that could fail the test on a busy Mac.
 
 ## [0.4.0] - 2026-12-27
 

@@ -7,6 +7,8 @@
 Write state, `draw`, and `on` in Blood. Add `work` if the app needs a background worker thread. BloodKit generates the
 platform entry points and pauses the display link at rest.
 
+Start UI work with `./bin/bk dev mac` or `./bin/bk dev ios`. Show the user screenshots of the main screens before polishing individual screens.
+
 ## Documentation map
 
 - **[docs/API.md](docs/API.md)** — Full declarative API reference (`App`, `Destination`, `Page`, `Collection`, `Row`,
@@ -49,6 +51,7 @@ cd ../my-app
 - **Trying a BloodKit change in an app:** run `bk dev`, `run` or `build` with `--bloodkit DIR`, the folder of a BloodKit clone. It builds a private copy and never changes the app's `package.blood` or `package.lock`. `bk dev` then reloads on saves in the clone too. An app that takes BloodKit from Git has no `bin/bk`: run the one of a clone from inside the app. Archives need that clone clean and at the revision in the app's `package.lock`; other commands warn.
 - **Smaller releases:** `--small` on `build`, `run` or `archive ios` uses `--opt z --lto full` for Blood code (not with `--dev`). It disables loop unrolling, so hot numeric loops that index small stack arrays (e.g. 4-element SIMD accumulators) can regress heavily. Write them as scalar variables and measure.
 - **Dev reload state:** `bk dev` preserves window frame, sidebar/inspector state, scroll positions, and bound `active_destination`, `nav_path`, `p.search`, `c.sort`, and `c.with_selection`. Use `fx.save_win_state` for extra `Win` state, `--reset-state` to clear it, or `BK_DEV_WARN=0` to silence dev ID warnings.
+- **Native services:** In `package.blood`, use `common: Link` for shared C or Objective-C `extern service` sources and `macos: Link` for Mac frameworks. On iOS, use `--framework NAME` and `--resource PATH` for extra frameworks and bundle resources. See [iOS paths, backups and bundle resources](docs/API.md#native-services-and-the-ios-sandbox).
 - **Offline vendoring:** generated apps use `vendor/bloodkit` with real `.Path` directories inside the workspace (no symlinks or `../`).
 
 ---

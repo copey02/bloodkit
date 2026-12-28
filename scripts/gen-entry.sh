@@ -53,13 +53,20 @@ sub code {
     $s =~ s/$quoted/symbol($&)/ge;
     return $s;
 }
-my ($needs, $custom);
+my ($needs, $custom, $has_source);
+my $src = "$ARGV[0]/src";
 find({ no_chdir => 1, wanted => sub {
     return unless /\.blood\z/ && -f;
+    $has_source = 1;
     my $s = code($_);
     $custom = 1 if $s =~ /\@export\s*\(\s*"bk_app_work"\s*\)/;
     if ($s =~ /\bpub\s+fn\s+work\s*\([^)]*\)\s*(?:needs\s*\{([^}]*)\})?/) { $needs = $1 // ""; }
-}}, "$ARGV[0]/src");
+}}, $src) if -d $src;
+unless ($has_source) {
+    print STDERR "error: gen-entry.sh requires app sources under $src/ even though blood allows other layouts. " .
+        "Move your .blood files there and try again.\n";
+    exit 1;
+}
 exit unless defined $needs;
 my $manifest = code("$ARGV[0]/package.blood");
 if ($manifest !~ /\bsymbols\s*:\s*\[[^\]]*"bk_app_work"/) {

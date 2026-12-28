@@ -23,6 +23,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 cd ../my-app && ./bin/bk doctor
 ```
 
+Start UI work with `./bin/bk dev mac` or `./bin/bk dev ios`. Show the user screenshots of the main screens before polishing individual screens.
+
 In the generated package (`my_app/` for `MyApp`), edit `src/state.blood` (`Data`, `Win`, `Msg`, `init_data`, `init_win`, `on`, tests) and
 `src/draw.blood` (`draw`). On macOS, all windows share `Data` and each has its own `Win`. On iOS and iPadOS, apps
 run in a single scene. Change state in `on` or through a control's `mut` binding. The build scripts generate `main()` and the `bk_*` entry points.
