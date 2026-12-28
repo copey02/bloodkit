@@ -4,6 +4,7 @@ set -euo pipefail
 # Native macOS regression test for:
 # 1. Cancellable 0 Hz idle timers (bk_timer_schedule / bk_timer_cancel / replace / window destroy cleanup)
 # 2. Thread-safe background-to-UI wake messages (bk_post_user_message from a real background GCD queue waking poll_events_wait)
+# 3. Hiding and showing the app reaches every window once, and losing or gaining focus sends no lifecycle event
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMPDIR_WORK="$(mktemp -d /tmp/bk_effects_wake.XXXXXX)"
@@ -58,10 +59,10 @@ int main(void) {
             if (fired101 >= 1 && fired103 >= 1 && (CACurrentMediaTime() - t0) > 0.12) break;
         }
         if (fired101 != 1 || fired102 != 0 || fired103 != 1) {
-            fprintf(stderr, "FAIL [1/3]: timers fired101=%d fired102=%d fired103=%d\n", fired101, fired102, fired103);
+            fprintf(stderr, "FAIL [1/5]: timers fired101=%d fired102=%d fired103=%d\n", fired101, fired102, fired103);
             return 1;
         }
-        printf("PASS [1/3]: bk_timer_schedule + bk_timer_cancel + replace (0 Hz idle wake)\n");
+        printf("PASS [1/5]: bk_timer_schedule + bk_timer_cancel + replace (0 Hz idle wake)\n");
 
         // --------------------------------------------------------------------
         // Test 2: Background GCD thread wakes 0 Hz idle bk_poll_events with UTF-8 payload
@@ -94,10 +95,10 @@ int main(void) {
             if (gotMsg) break;
         }
         if (!gotMsg || wakeLatencyMs > 200.0) {
-            fprintf(stderr, "FAIL [2/3]: bg wake gotMsg=%d latency=%.1fms\n", (int)gotMsg, wakeLatencyMs);
+            fprintf(stderr, "FAIL [2/5]: bg wake gotMsg=%d latency=%.1fms\n", (int)gotMsg, wakeLatencyMs);
             return 1;
         }
-        printf("PASS [2/3]: bk_post_user_message from background thread woke idle poll in %.1f ms\n", wakeLatencyMs);
+        printf("PASS [2/5]: bk_post_user_message from background thread woke idle poll in %.1f ms\n", wakeLatencyMs);
 
         // --------------------------------------------------------------------
         // Test 3: Native macOS VoiceOver NSAccessibilityCustomAction ("Move Up" / "Move Down")
@@ -105,7 +106,7 @@ int main(void) {
         const char *axTitle = "ReorderAxTest";
         uint64_t axWin = bk_window_create((const uint8_t *)axTitle, strlen(axTitle), 640.0f, 480.0f, 320.0f, 240.0f, BK_WIN_STANDARD, BK_WINF_NO_ACTIVATE);
         if (axWin == 0) {
-            fprintf(stderr, "FAIL [3/4]: bk_window_create no-activate returned 0\n");
+            fprintf(stderr, "FAIL [3/5]: bk_window_create no-activate returned 0\n");
             return 1;
         }
         BkNativeReorderRow rrows[3];
@@ -151,7 +152,7 @@ int main(void) {
             }
         }
         if (!foundMoveUp || !moveDown || !moveDown.handler) {
-            fprintf(stderr, "FAIL [3/4]: macOS AX missing Move Up/Down on Track B (up=%d down=%p)\n", (int)foundMoveUp, moveDown);
+            fprintf(stderr, "FAIL [3/5]: macOS AX missing Move Up/Down on Track B (up=%d down=%p)\n", (int)foundMoveUp, moveDown);
             bk_window_destroy(axWin);
             return 1;
         }
@@ -166,18 +167,40 @@ int main(void) {
         }
         bk_window_destroy(axWin);
         if (!gotMacReorderEv) {
-            fprintf(stderr, "FAIL [3/4]: macOS Move Down AX action did not emit BK_EV_ROW_REORDERED(1->slot 3)\n");
+            fprintf(stderr, "FAIL [3/5]: macOS Move Down AX action did not emit BK_EV_ROW_REORDERED(1->slot 3)\n");
             return 1;
         }
-        printf("PASS [3/4]: macOS VoiceOver Move Up/Down NSAccessibilityCustomAction emitted BK_EV_ROW_REORDERED(1->slot 3)\n");
+        printf("PASS [3/5]: macOS VoiceOver Move Up/Down NSAccessibilityCustomAction emitted BK_EV_ROW_REORDERED(1->slot 3)\n");
 
         // --------------------------------------------------------------------
-        // Test 4: Window destroy cleans up pending timers safely
+        // Test 4: Hide / unhide is the Mac's background / foreground, in every window
+        // --------------------------------------------------------------------
+        uint64_t both[2];
+        for (int w = 0; w < 2; w++)
+            both[w] = bk_window_create((const uint8_t *)title, strlen(title), 640.0f, 480.0f, 320.0f, 240.0f, BK_WIN_STANDARD, BK_WINF_NO_ACTIVATE);
+        for (int w = 0; w < 2; w++) (void)bk_poll_events(both[w], evs, 64, 0u);
+        for (NSNotificationName name in @[ NSApplicationDidResignActiveNotification, NSApplicationDidHideNotification,
+                                           NSApplicationDidUnhideNotification, NSApplicationDidBecomeActiveNotification ])
+            [NSNotificationCenter.defaultCenter postNotificationName:name object:NSApp];
+        for (int w = 0; w < 2; w++) {
+            uint32_t phases[8] = {0}, count = 0, n = bk_poll_events(both[w], evs, 64, 0u);
+            for (uint32_t i = 0; i < n; i++)
+                if (evs[i].kind == BK_EV_LIFECYCLE && evs[i].d == (uint32_t)both[w] && count < 8) phases[count++] = evs[i].a;
+            if (count != 2 || phases[0] != 2u || phases[1] != 3u) {
+                fprintf(stderr, "FAIL [4/5]: window %d got %u lifecycle events (%u, %u)\n", w, count, phases[0], phases[1]);
+                return 1;
+            }
+        }
+        for (int w = 0; w < 2; w++) bk_window_destroy(both[w]);
+        printf("PASS [4/5]: hide and unhide reached both windows once, in order\n");
+
+        // --------------------------------------------------------------------
+        // Test 5: Window destroy cleans up pending timers safely
         // --------------------------------------------------------------------
         bk_timer_schedule(win, 200u, 20u);
         bk_window_destroy(win);
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
-        printf("PASS [4/4]: bk_window_destroy cleaned up pending timers cleanly\n");
+        printf("PASS [5/5]: bk_window_destroy cleaned up pending timers cleanly\n");
 
         printf("ALL_EFFECTS_WAKE_MAC_TESTS_PASSED\n");
         return 0;

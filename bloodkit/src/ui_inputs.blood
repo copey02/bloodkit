@@ -73,16 +73,27 @@ pub struct UiWakeMsg {
     pub payload: str
 }
 
+/// How wide an `adaptive_collection` was when it was last measured, and whether a detail pane stood beside it.
+pub struct UiAdaptivePlace {
+    pub block_id: str
+    pub width: f32
+    pub beside: bool
+}
+
 pub struct UiFrameInputs {
     pub platform: u32
     pub is_compact: bool
     pub is_split_showing_both: bool
     pub is_light_mode: bool
+    pub is_online: bool
+    pub is_on_cellular: bool
+    pub opened_urls: Vec<str>
     pub dynamic_type_scale: f32
     pub viewport_w: f32
     pub viewport_h: f32
     pub canvas_width: f32
     pub canvas_widths: Vec<UiCanvasWidth>
+    pub adaptive_places: Vec<UiAdaptivePlace> = Vec.new()
     /// The page, section and control being described: an id may be used on two pages
     pub place: str
     /// The part of the window being described: p/ a page, n0/ a page pushed on it, i/ its inspector, h/ a sheet, c/ a cover, s Settings.
@@ -98,6 +109,13 @@ pub struct UiFrameInputs {
     pub shown_pane: str
     pub fresh_loads: bool
     pub is_startup: bool
+    /// The app went to the background or came back in this frame
+    pub entered_background: bool = false
+    pub entered_foreground: bool = false
+    /// The app is in the background now, also in a frame without a change
+    pub in_background: bool = false
+    /// How often it went or came back in this frame. The changes take turns and end at `in_background`
+    pub lifecycle_changes: u32 = 0u32
     pub launch_args: Vec<str>
     pub win_state_loaded: Option<str>
 
@@ -201,6 +219,7 @@ pub struct UiFrameInputs {
     pub opened_files: Vec<UiKeyedStr>
     pub opened_file_lists: Vec<UiKeyedStrList>
     pub saved_files: Vec<UiKeyedStr>
+    pub dropped_files: Vec<str>
     pub wake_msgs: Vec<UiWakeMsg>
     pub time_changed: bool
 
@@ -220,6 +239,9 @@ pub fn UiFrameInputs.empty() -> UiFrameInputs {
         is_compact: false,
         is_split_showing_both: false,
         is_light_mode: true,
+        is_online: true,
+        is_on_cellular: false,
+        opened_urls: Vec.new(),
         dynamic_type_scale: 1.0,
         viewport_w: 1100.0,
         viewport_h: 700.0,
@@ -309,6 +331,7 @@ pub fn UiFrameInputs.empty() -> UiFrameInputs {
         opened_files: Vec.new(),
         opened_file_lists: Vec.new(),
         saved_files: Vec.new(),
+        dropped_files: Vec.new(),
         wake_msgs: Vec.new(),
         time_changed: false,
         scroll_metrics: Vec.new(),
@@ -420,13 +443,22 @@ priv fn ui_find_text_ev(inp: UiFrameInputs, id: str) -> Option<UiTextInputEv> {
     if latest < inp.text_evs.len() { .Some(inp.text_evs[latest].clone()) } else { .None }
 }
 
+priv fn ui_is_finite(v: f64) -> bool { v - v == 0.0 }
+
+/// Whether a slider or stepper event holds a usable number. Other kinds do not carry their value as a float.
+priv fn ui_ctrl_ev_is_usable(ev: UiCtrlInputEv) -> bool {
+    if ev.kind == NCTL_KIND_SLIDER { return ui_is_finite(ev.f32_val.to_f64()) }
+    if ev.kind == NCTL_KIND_STEPPER { return ui_is_finite(ev.f64_val) }
+    true
+}
+
 priv fn ui_find_ctrl_ev(inp: UiFrameInputs, id: str) -> Option<UiCtrlInputEv> {
     if inp.consumed { return .None }
     let h = fnv1a_u32(id)
     let found = false
     let latest = UiCtrlInputEv { id_hash: h, kind: 0u32, int_val: 0i64, f32_val: 0.0, f64_val: 0.0, color_val: Color.clear() }
     for i in 0..inp.ctrl_evs.len() {
-        if inp.ctrl_evs[i].id_hash == h && ui_owns_edit(inp, ui_edit_pane(inp.pane), inp.ctrl_evs[i].surface_id) {
+        if inp.ctrl_evs[i].id_hash == h && ui_ctrl_ev_is_usable(inp.ctrl_evs[i]) && ui_owns_edit(inp, ui_edit_pane(inp.pane), inp.ctrl_evs[i].surface_id) {
             latest = inp.ctrl_evs[i].clone()
             found = true
         }

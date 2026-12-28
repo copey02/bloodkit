@@ -83,7 +83,8 @@ pub fn audio_status(p: AudioPlayer) -> AudioStatus needs { BkHost } {
 }
 
 /// Updates macOS Control Center / Menu Bar and iOS Lock Screen / Dynamic Island / Control Center
-/// Now Playing metadata (`MPNowPlayingInfoCenter`). `artwork_path` is optional and cached by path.
+/// Now Playing metadata (`MPNowPlayingInfoCenter`). `artwork_path` is a file path, an http(s) address or `""`. The picture
+/// loads in the background and is kept for as long as the path stays the same.
 pub fn now_playing_set(
     title: str,
     artist: str,
@@ -120,4 +121,38 @@ pub fn now_playing_clear() needs { BkHost } {
 /// Pass `0u32` to disable remote commands.
 pub fn media_commands_enable(handle: u64, mask: u32) needs { BkHost } {
     BkHost.media_commands_enable(handle, mask)
+}
+
+/// The same, with buttons that skip by seconds (`MEDIA_EV_SKIP_*`, `ev.x = seconds`). `0.0` leaves that button out.
+pub fn media_commands_enable_skip(handle: u64, mask: u32, forward_s: f64, backward_s: f64) needs { BkHost } {
+    BkHost.media_commands_enable_skip(handle, mask, forward_s, backward_s)
+}
+
+/// How the app's sound behaves on iOS, for an app that plays through its own `AudioQueue` or `AVAudioEngine`.
+pub enum AudioSessionMode {
+    /// Give the sound back, so that the app it interrupted can go on.
+    Inactive,
+    /// Music: plays with the mute switch on, stops other apps and follows the long-form AirPlay route.
+    Playback,
+    /// Podcasts and audiobooks: like `Playback`, but a spoken prompt such as navigation pauses it instead of talking over it.
+    SpokenAudio,
+    /// Sounds that mix with other apps and obey the mute switch. No background playback.
+    Ambient,
+}
+
+priv fn audio_session_code(mode: AudioSessionMode) -> u32 {
+    match mode {
+        .Inactive => 0u32,
+        .Playback => 1u32,
+        .SpokenAudio => 2u32,
+        .Ambient => 3u32,
+    }
+}
+
+/// Sets up and activates the app's `AVAudioSession`, from any thread, and returns whether iOS agreed. Start your engine only
+/// after `true`. On `false`, don't start the engine. A refused `.Inactive` can be retried. Calls from several threads take
+/// turns, and `.Inactive` wins over an activation that began before it, which then returns `false`.
+/// `on` can call it too, right before it starts an engine. `fx.audio_session` runs only after `on`. Always `true` on the Mac, which has no audio session.
+pub fn audio_session_set(mode: AudioSessionMode) -> bool needs { BkHost } {
+    BkHost.audio_session_set(audio_session_code(mode)) != 0u32
 }

@@ -19,9 +19,11 @@ static const double kBKViewScrollBudget = 0.20;
 @property (nonatomic, weak) BKCanvasView *canvas;
 @end
 
-// The canvas layers of a window from back to front end with these two. Sheets and alerts are windows of their own.
+// The canvas layers of a window from back to front end with these overlays. Sheets and alerts are windows of their own.
 static const CGFloat BK_Z_PLAYER_BAR = 40.0;
 static const CGFloat BK_Z_COVER_HEADER = 45.0;
+static const CGFloat BK_Z_NOTICE = 50.0;
+static void bk_notice_layout(BKCanvasView *canvas);
 
 @interface BKCanvasView () <NSTextFieldDelegate, NSSearchFieldDelegate, NSTextViewDelegate, NSPopoverDelegate> {
     CADisplayLink *_displayLink;
@@ -142,6 +144,7 @@ static const CGFloat BK_Z_COVER_HEADER = 45.0;
     uint32_t _reorderFromIdx;
     uint32_t _reorderLiftedCount;
 }
+@property (nonatomic, weak) NSView *noticeView;
 - (void)drawInThisTransaction;
 - (void)drawMovedPanesInThisTransaction;
 - (void)drawStep;

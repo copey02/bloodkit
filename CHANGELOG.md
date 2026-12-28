@@ -20,12 +20,23 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-27: Add window lifecycle hooks that deliver background and foreground changes in order (#34)
+- 2026-12-27: Add form edit callbacks, slider release messages and backup exclusion for stored files
+- 2026-12-27: Add standalone iOS audio sessions and Now Playing artwork, playback rates and skips (#35)
+- 2026-12-27: Add adaptive collections, destination pages and keyed `app.emit_once` messages
+- 2026-12-27: Add network reachability and cellular status, incoming URL messages and actionable notices (#34, #44, #45)
+- 2026-12-27: Deliver dropped file and folder paths to a Mac window in pasteboard order through `app.on_file_drop` (#44)
 - 2026-12-27: Add `bk look ios`, which puts an app in light, dark and the largest text side by side in one labeled PNG, on an
   iPhone and an iPhone Duo if there is one. It reads `bk.json`, takes `--bloodkit DIR`, and gives the simulators their own
   settings back. `--scene NAME` starts the app with `BK_LOOK_SCENE=NAME`, which `init_data()` and `init_win()` can read on
   iOS. When you copy new scripts into an app, `scripts/look-ios.sh` and `scripts/contact-sheet.m` belong with them
 - 2026-12-27: Test a `--small` device link with HMAC and AES-GCM, and iOS stacks of several pages that open at once, fold
   and go back one page at a time (#43)
+
+### Changed
+
+- 2026-12-27: **Breaking:** exhaustive `MediaCommand` matches must handle `SkipForward`, `SkipBackward` and `SessionLost` (#35)
+- 2026-12-27: Deliver plain `app.emit` messages on additional input and load passes too
 
 ### Fixed
 

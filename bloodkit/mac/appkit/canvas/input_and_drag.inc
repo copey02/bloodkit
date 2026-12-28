@@ -535,13 +535,18 @@
         return YES;
     }
     NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
-    if (urls.count == 0) return NO;
-    const char *path = urls.firstObject.path.UTF8String;
-    if (!path) return NO;
-    BkEvent ev = {0};
-    ev.kind = BK_EV_FILE_DROP;
-    ev.text_off = bk_slot_push_text(slot, (const uint8_t *)path, (uint32_t)strlen(path), &ev.text_len);
-    bk_slot_push_event(slot, ev);
+    BOOL accepted = NO;
+    for (NSURL *url in urls) {
+        const char *path = url.path.UTF8String;
+        if (!path || !*path) continue;
+        BkEvent ev = {0};
+        ev.kind = BK_EV_FILE_DROP;
+        ev.text_off = bk_slot_push_text(slot, (const uint8_t *)path, (uint32_t)strlen(path), &ev.text_len);
+        if (!ev.text_len) continue;
+        bk_slot_push_event(slot, ev);
+        accepted = YES;
+    }
+    if (!accepted) return NO;
     [self requestDisplayLinkWake:YES];
     return YES;
 }

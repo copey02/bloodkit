@@ -404,6 +404,16 @@ static BOOL bk_wants_landscape_launch(void) {
     return YES;
 }
 
+// Without a scene manifest UIKit calls this after launch and for subsequent URLs.
+- (BOOL)application:(UIApplication *)application openURL:(NSURL *)url
+            options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
+    (void)application; (void)options;
+    BkWindowSlot *slot = bk_slot_get(g_primary_handle);
+    if (!slot || !url.absoluteString.length) return NO;
+    bk_slot_push_open_url(slot, url.absoluteString);
+    return YES;
+}
+
 - (UISceneConfiguration *)application:(UIApplication *)application
 configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
                               options:(UISceneConnectionOptions *)options {

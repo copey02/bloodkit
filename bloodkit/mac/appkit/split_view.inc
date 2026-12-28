@@ -538,6 +538,7 @@ void bk_mac_split_layout(uint64_t handle, BkMacSplitLayout *out_layout) {
         return;
     }
     [slot->canvas getMacSplitLayout:out_layout];
+    if (slot->canvas.noticeView) bk_notice_layout(slot->canvas);
 }
 
 void bk_mac_page_keys(uint64_t handle, uint32_t scroll_id) {

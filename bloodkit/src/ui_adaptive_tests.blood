@@ -1,0 +1,576 @@
+/// `d.pages` and `adaptive_collection` at both widths, and through a change from one to the other.
+namespace bloodkit
+
+priv enum NavMsg { Open(str), Menu(str), Next(str) }
+
+priv struct NavWin { path: NavPath, note: str, bodies: u64 }
+
+priv fn nav_win(depth: u64) -> NavWin {
+    let win = NavWin { path: NavPath.new(), note: "", bodies: 0u64 }
+    for i in 0..depth { win.path.push("id${i}", "Title ${i}") }
+    win
+}
+
+priv fn nav_draw(mut win: NavWin, mut app: App<NavMsg>) {
+    app.nav_path(mut win.path)
+    app.destination("music", "Music", "music.note") { d =>
+        d.virtual_list("albums", 3u64) { r => r.id("a${r.index}"); r.title("Album") }
+        d.pages(win.path) { p, move id =>
+            win.bodies = win.bodies + 1u64
+            p.toolbar_button("next", "Next", "plus", .Plain, .Next(id.clone()))
+            p.form { f => f.section(id) { s => s.text_field("note", "Note", mut win.note, "") } }
+        }
+    }
+}
+
+priv fn nav_plan(depth: u64, platform: u32, compact: bool) -> UiDestinationPlan {
+    let inp = UiFrameInputs.empty()
+    inp.platform = platform
+    inp.is_compact = compact
+    let win = nav_win(depth)
+    let app = App.new<NavMsg>(move inp)
+    nav_draw(mut win, mut app)
+    assert(win.bodies == depth)
+    app.plan.destinations[0].clone()
+}
+
+test "pages puts the first level beside the list in regular width and pushes every other one" {
+    for wide in [PLATFORM_IPADOS, PLATFORM_IOS, PLATFORM_MACOS] {
+        for depth in 0..4u64 {
+            let d = nav_plan(depth, wide, false)
+            assert(d.has_detail == (depth > 0u64))
+            assert(d.pushed_pages.len() == (if depth > 0u64 { depth - 1u64 } else { 0u64 }))
+            if depth > 0u64 { assert(d.detail_page.id == "id0" && d.detail_page.title == "Title 0" && d.detail_page.form_sections[0].title == "id0") }
+            for i in 0..d.pushed_pages.len() {
+                assert(d.pushed_pages[i].id == "id${i + 1u64}" && d.pushed_pages[i].title == "Title ${i + 1u64}" && d.pushed_pages[i].depth == i + 1u64)
+            }
+        }
+    }
+}
+
+test "pages pushes every level in compact width" {
+    for depth in 0..4u64 {
+        let d = nav_plan(depth, PLATFORM_IOS, true)
+        assert(!d.has_detail && d.pushed_pages.len() == depth)
+        for i in 0..depth { assert(d.pushed_pages[i].id == "id${i}" && d.pushed_pages[i].depth == i + 1u64) }
+    }
+}
+
+test "pages makes the same plan as detail and pushed_page" {
+    for compact in [false, true] {
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_IPADOS
+        inp.pane = "window"
+        inp.is_compact = compact
+        let path = nav_win(3u64).path
+        let app = App.new<NavMsg>(inp.clone())
+        app.destination("a", "A", "star") { d => d.pages(path) { p, move id => p.form { f => f.section(id) { s => s.text(id) } } } }
+        let by_hand = App.new<NavMsg>(move inp)
+        by_hand.destination("a", "A", "star") { d =>
+            for i in 0..path.depth() {
+                let id = path.at_id(i)
+                if i == 0u64 && !compact {
+                    d.detail(id, path.at_title(i)) { p => p.form { f => f.section(id) { s => s.text(id) } } }
+                } else {
+                    d.pushed_page(id, path.at_title(i)) { p => p.form { f => f.section(id) { s => s.text(id) } } }
+                }
+            }
+        }
+        assert(app.plan == by_hand.plan)
+    }
+}
+
+priv fn nav_frame(mut rt: UiWindowRuntime, mut host: IOSHostState, mut win: NavWin, evs: [Event]) -> UiPlan needs { BkHost } {
+    let q = UiMsgQueue.new<NavMsg>()
+    let inp = ui_ingest_events_ios(mut rt, mut q, host, evs)
+    // The headless host always reports a regular size class
+    inp.is_compact = host.win.width_pt < 500.0
+    let app = App.new<NavMsg>(move inp)
+    nav_draw(mut win, mut app)
+    let _ = ui_render_ios(mut rt, mut host, app.plan)
+    move app.plan
+}
+
+test "Back removes one level of pages at both widths, and an edit reaches the binding" {
+    provide { BkHost } {
+        for w in [402.0f32, 1024.0f32] {
+            let host = IOSHostState.from_window(window_create(WindowConfig.headless("Pages", w, 874.0)))
+            let rt = UiWindowRuntime.new("Pages", "dev.bloodkit.test.pages")
+            let win = nav_win(3u64)
+            let shown = nav_frame(mut rt, mut host, mut win, [])
+            let pushed = if w < 500.0 { 3u64 } else { 2u64 }
+            assert(shown.destinations[0].pushed_pages.len() == pushed)
+            let back = Event.zero()
+            back.kind = EV_HOSTED_NAV_ACTION
+            back.b = HNAV_ACTION_BACK_POP
+            back.a = (pushed - 1u64).to_u32()
+            let evs: Vec<Event> = Vec.new()
+            evs.push(move back)
+            let _ = nav_frame(mut rt, mut host, mut win, evs.view_of())
+            assert(win.path.depth() == 2u64 && win.path.top_id() == "id1")
+            window_destroy(host.win)
+        }
+    }
+}
+
+// ---- adaptive_collection ----
+
+priv fn mix_items(mut d: Destination<NavMsg>, count: u64, min_w: f32) {
+    d.adaptive_collection("mix", count, min_w) { i =>
+        i.id("m${i.index}")
+        i.title("Mix ${i.index}")
+        i.subtitle("Artist")
+        i.badge("New")
+        i.image("/tmp/none.jpg", "music.note")
+        i.selected(i.index == 1u64)
+        i.on_tap(.Open("m${i.index}"))
+        i.context_action("Share", "square.and.arrow.up", .Plain, .Menu("m${i.index}"))
+        if i.is_row { i.row.chevron(true) }
+    }
+}
+
+priv fn mix_page(move inp: UiFrameInputs, min_w: f32) -> App<NavMsg> {
+    let app = App.new<NavMsg>(move inp)
+    app.destination("home", "Home", "house") { d => mix_items(mut d, 40u64, min_w) }
+    app
+}
+
+priv fn mix_inputs(width: f32, beside: bool) -> UiFrameInputs {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IPADOS
+    inp.viewport_w = width
+    inp.is_split_showing_both = beside
+    inp
+}
+
+test "an adaptive collection is tiles with room for two and a list with small pictures otherwise" {
+    // (width, beside a detail, least tile, tiles)
+    for c in [(390.0f32, false, 150.0f32, true), (1024.0, false, 150.0, true), (390.0, true, 150.0, false), (1024.0, true, 150.0, false), (390.0, false, 240.0, false), (280.0, false, 150.0, false)] {
+        let page = mix_page(mix_inputs(c.0, c.1), c.2).plan.destinations[0].root_page.clone()
+        assert(page.adaptive.len() == 1u64 && page.adaptive[0].as_rows != c.3 && page.blocks.len() == 1u64)
+        if c.3 {
+            assert(page.grids.len() == 1u64 && page.collections.len() == 0u64 && page.grids[0].total_count == 40u64)
+            let t = page.grids[0].items[1].clone()
+            assert(t.id == "m1" && t.title == "Mix 1" && t.subtitle == "Artist" && t.badge == "New" && t.image_path == "/tmp/none.jpg" && t.selected && t.context_actions.len() == 1u64)
+        } else {
+            assert(page.collections.len() == 1u64 && page.grids.len() == 0u64 && page.collections[0].total_count == 40u64)
+            // Until a row was measured iOS asks for one
+            let r = page.collections[0].sections[0].rows[0].clone()
+            assert(r.id == "m0" && r.title == "Mix 0" && r.subtitle == "Artist" && r.value == "New" && r.image_path == "/tmp/none.jpg" && r.image_size == UI_ADAPTIVE_PICTURE && r.show_chevron && r.context_actions.len() == 1u64)
+        }
+    }
+}
+
+test "a measured width counts for more than the guess" {
+    let inp = mix_inputs(1024.0, false)
+    inp.adaptive_places.push(UiAdaptivePlace { block_id: ui_list_block_id(UiPagePlan.new("home", ""), "mix"), width: 280.0, beside: false })
+    assert(mix_page(inp.clone(), 150.0).plan.destinations[0].root_page.adaptive[0].as_rows)
+    inp.adaptive_places[0].width = 700.0
+    assert(!mix_page(inp.clone(), 150.0).plan.destinations[0].root_page.adaptive[0].as_rows)
+    inp.adaptive_places[0].beside = true
+    assert(mix_page(move inp, 150.0).plan.destinations[0].root_page.adaptive[0].as_rows)
+}
+
+test "only the list column of a split view is narrowed by its detail" {
+    let app = App.new<NavMsg>(mix_inputs(1024.0, true))
+    app.destination("home", "Home", "house") { d =>
+        d.detail("x", "X") { p => p.adaptive_collection("inside", 9u64, 150.0) { i => i.title("T") } }
+        d.pushed_page("y", "Y") { p => p.adaptive_collection("inside", 9u64, 150.0) { i => i.title("T") } }
+    }
+    assert(app.plan.destinations[0].detail_page.grids.len() == 1u64 && app.plan.destinations[0].pushed_pages[0].grids.len() == 1u64)
+}
+
+test "a tap and a menu reach the item in both kinds, and an empty one builds nothing" {
+    for beside in [false, true] {
+        let inp = mix_inputs(1024.0, beside)
+        inp.clicked_id = "mix::m0"
+        let app = mix_page(inp.clone(), 150.0)
+        assert(app.emitted.len() == 1u64 && app.emitted[0] is .Open(s) && s == "m0")
+        inp.clicked_id = ""
+        inp.menu_action_id = if beside { app.plan.destinations[0].root_page.collections[0].sections[0].rows[0].context_actions[0].menu_id } else { app.plan.destinations[0].root_page.grids[0].items[0].context_actions[0].menu_id }
+        let menu = mix_page(inp.clone(), 150.0)
+        assert(menu.emitted.len() == 1u64 && menu.emitted[0] is .Menu(s) && s == "m0")
+        let none = App.new<NavMsg>(move inp)
+        none.destination("home", "Home", "house") { d => d.adaptive_collection("mix", 0u64, 150.0) { _ => assert(false) } }
+        assert(none.plan.destinations[0].root_page.blocks.len() == 1u64)
+    }
+}
+
+// ---- Both in the app's own loop ----
+
+// `first` and `end` are the items that the last `draw` built
+priv struct MixWin { path: NavPath, rows: bool, first: u64, end: u64 }
+
+priv fn mix_draw(mut data: u32, mut win: MixWin, mut app: App<NavMsg>) {
+    win.end = 0u64
+    app.nav_path(mut win.path)
+    app.destination("home", "Home", "house") { d =>
+        // The list comes before the detail that narrows it
+        d.adaptive_collection("mix", 400u64, 150.0) { i =>
+            win.rows = i.is_row
+            if win.end == 0u64 { win.first = i.index }
+            win.end = i.index + 1u64
+            i.id("m${i.index}")
+            i.title("Mix ${i.index}")
+            i.image("", "music.note")
+        }
+        d.pages(win.path) { p, move id => p.form { f => f.section("") { s => s.text(id) } } }
+    }
+}
+
+priv fn mix_on(mut data: u32, mut win: MixWin, move msg: NavMsg, mut fx: Effects<NavMsg>) {
+    if msg is .Open(id) { win.path.pop_to_root(); win.path.push(id, "Mix") } else { win.path.pop_to_root() }
+}
+
+priv extern service MixTestHost {
+    fn surface(handle: u64, id: u32, w: f32, h: f32) = "bk_test_surface"
+}
+
+/// An open iPad window, 1024 points wide, with the sizes UIKit gives its columns.
+priv fn mix_box() -> UiIosSceneBox<u32, MixWin, NavMsg> needs { BkHost, MixTestHost } {
+    let bx: UiIosSceneBox<u32, MixWin, NavMsg> = UiIosSceneBox {
+        data: 0u32,
+        win_state: MixWin { path: NavPath.new(), rows: false, first: 0u64, end: 0u64 },
+        host: IOSHostState.from_window(window_create(WindowConfig.headless("Mix", 1024.0, 874.0))),
+        rt: UiWindowRuntime.new("Mix", "dev.bloodkit.test.mix"),
+        q: UiMsgQueue.new<NavMsg>(),
+        timers: UiAppTimers.new<NavMsg>(),
+    }
+    bx.rt.platform = PLATFORM_IPADOS
+    let h = bx.host.win.handle
+    for s in [(0u32, 1024.0f32), (1u32, 1024.0f32), (32u32, 320.0f32), (48u32, 704.0f32)] { MixTestHost.surface(h, s.0, s.1, 874.0) }
+    bx
+}
+
+test "a detail turns the tiles beside it into rows in the same frame, and going back restores them" {
+    provide { BkHost, MixTestHost } {
+        let bx = mix_box()
+        for _ in 0..4 { let _ = ui_ios_frame(mut bx, [], mix_draw, mix_on) }
+        assert(!bx.win_state.rows)
+        for _ in 0..3 {
+            let before = bx.rt.present_count
+            bx.q.ready.push(.Open("m7"))
+            let _ = ui_ios_frame(mut bx, [], mix_draw, mix_on)
+            assert(bx.rt.active_surface_split_both && bx.win_state.rows)
+            bx.q.ready.push(.Menu(""))
+            let _ = ui_ios_frame(mut bx, [], mix_draw, mix_on)
+            assert(!bx.rt.active_surface_split_both && !bx.win_state.rows)
+            // One present for each frame: the wrong kind was never shown
+            assert(bx.rt.present_count == before + 2u64)
+        }
+        // It comes to rest
+        let left = 0u64
+        while ui_ios_frame(mut bx, [], mix_draw, mix_on) != 0u32 { left = left + 1u64; assert(left < 20u64) }
+        window_destroy(bx.host.win)
+    }
+}
+
+test "the first item on screen stays when tiles become rows, and rows tiles" {
+    provide { BkHost, MixTestHost } {
+        let bx = mix_box()
+        for _ in 0..4 { let _ = ui_ios_frame(mut bx, [], mix_draw, mix_on) }
+        let fx = Effects.new<TestDeclMsg>()
+        fx.scroll_to_row("mix", 100u64, .Top, false)
+        test_run_effects(mut bx.rt, bx.host.win, move fx)
+        for _ in 0..8 { let _ = ui_ios_frame(mut bx, [], mix_draw, mix_on) }
+        let first = bx.win_state.first
+        assert(!bx.win_state.rows && first > 60u64 && first <= 100u64)
+        bx.q.ready.push(.Open("m7"))
+        for _ in 0..8 { let _ = ui_ios_frame(mut bx, [], mix_draw, mix_on) }
+        assert(bx.win_state.rows && bx.win_state.first <= 100u64 && bx.win_state.end > 100u64 && bx.win_state.first > 60u64)
+        bx.q.ready.push(.Menu(""))
+        for _ in 0..8 { let _ = ui_ios_frame(mut bx, [], mix_draw, mix_on) }
+        assert(!bx.win_state.rows && bx.win_state.first <= 100u64)
+        assert(bx.win_state.end > 100u64 && bx.win_state.first > 40u64)
+        window_destroy(bx.host.win)
+    }
+}
+
+priv fn wide_tiles_draw(mut data: u32, mut win: MixWin, mut app: App<NavMsg>) {
+    win.end = 0u64
+    app.destination("home", "Home", "house") { d =>
+        d.adaptive_collection("mix", 400u64, 400.0) { i =>
+            win.rows = i.is_row
+            if win.end == 0u64 { win.first = i.index }
+            win.end = i.index + 1u64
+            i.title("Mix ${i.index}")
+        }
+    }
+}
+
+test "a Mac window made narrower turns tiles into rows in the same frame, at the same item" {
+    provide { BkHost, MixTestHost } {
+        let host = AppHost.new()
+        let h = app_host_new_window(mut host, WindowConfig.headless("Mix", 1100.0, 700.0), "")
+        MixTestHost.surface(h, 0u32, 1100.0, 700.0)
+        let state: UiMacMultiState<u32, MixWin, NavMsg> = UiMacMultiState {
+            app_name: "Mix", bundle_id: "dev.bloodkit.test.mixmac", data: 0u32, slots: Vec.new(), timers: UiAppTimers.new<NavMsg>(),
+        }
+        ui_mac_add_slot(mut state, h, false, MixWin { path: NavPath.new(), rows: false, first: 0u64, end: 0u64 })
+        let bh = std.hot.box_new<LiveMultiAppBox<UiMacMultiState<u32, MixWin, NavMsg>>>(LiveMultiAppBox { state: move state, host: move host })
+        for step in 0..4u64 {
+            // Tiles, scrolled to the 100th, then rows, then tiles again
+            if step >= 2u64 { MixTestHost.surface(h, 0u32, if step == 2u64 { 600.0 } else { 1100.0 }, 700.0) }
+            for tick in 0..6u64 {
+                ui_mac_live_tick<u32, MixWin, NavMsg>(bh, h, wide_tiles_draw, mix_on)
+                let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, MixWin, NavMsg>>>(bh) else { assert(false); return }
+                assert(bx.state.slots[0].win_state.rows == (step == 2u64))
+                if step > 0u64 && tick == 5u64 {
+                    assert(bx.state.slots[0].win_state.first > 80u64 && bx.state.slots[0].win_state.first <= 100u64)
+                    assert(bx.state.slots[0].win_state.end > 100u64)
+                }
+                if step == 0u64 && tick == 5u64 {
+                    // What `fx.scroll_to_row(..., .Top, false)` does
+                    rt_set_goal(mut bx.state.slots[0].rt, "mix", "100", "", 1u32)
+                }
+                std.hot.box_put<LiveMultiAppBox<UiMacMultiState<u32, MixWin, NavMsg>>>(bh, move bx)
+            }
+        }
+        let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, MixWin, NavMsg>>>(bh) else { assert(false); return }
+        app_host_destroy_all(mut bx.host)
+    }
+}
+
+// ---- More than one block on the page ----
+
+/// `kinds` is the page from the top: a is an `adaptive_collection`, l a list and g a grid, each with 60 items, except that
+/// `l` has 400. A block's id is its place.
+priv struct StackWin { path: NavPath, kinds: str, min_w: f32, built: Vec<(u64, u64)>, away: bool }
+
+priv fn stack_win(kinds: str, min_w: f32) -> StackWin { StackWin { path: NavPath.new(), kinds: kinds.clone(), min_w, built: Vec.new(), away: false } }
+
+priv fn stack_draw(mut data: u32, mut win: StackWin, mut app: App<NavMsg>) {
+    app.nav_path(mut win.path)
+    win.away = app.scrolled_away("1")
+    win.built = Vec.new()
+    for _ in 0..win.kinds.len() { win.built.push((0u64, 0u64)) }
+    app.destination("home", "Home", "house") { d =>
+        for b in 0..win.kinds.len() {
+            let kind = win.kinds[b..b + 1u64].clone()
+            if kind == "a" {
+                d.adaptive_collection("${b}", 60u64, win.min_w) { i =>
+                    if win.built[b].1 == 0u64 { win.built[b].0 = i.index }
+                    win.built[b].1 = i.index + 1u64
+                    i.id("${b}_${i.index}")
+                    i.title("Mix ${i.index}")
+                }
+            } else if kind == "g" {
+                d.grid("${b}", 60u64, 150.0) { g =>
+                    if win.built[b].1 == 0u64 { win.built[b].0 = g.index }
+                    win.built[b].1 = g.index + 1u64
+                    g.title("Tile ${g.index}")
+                }
+            } else {
+                d.virtual_list("${b}", 400u64) { r =>
+                    if win.built[b].1 == 0u64 { win.built[b].0 = r.index }
+                    win.built[b].1 = r.index + 1u64
+                    r.id("${b}_${r.index}")
+                    r.title("Song ${r.index}")
+                }
+            }
+        }
+        d.pages(win.path) { p, move id => p.form { f => f.section("") { s => s.text(id) } } }
+    }
+}
+
+priv fn stack_on(mut data: u32, mut win: StackWin, move msg: NavMsg, mut fx: Effects<NavMsg>) {
+    if msg is .Open(id) { win.path.pop_to_root(); win.path.push(id, "Mix") } else { win.path.pop_to_root() }
+}
+
+/// The page with `kinds` in the real loop of iOS or the Mac.
+priv struct Stack {
+    ios: Option<UiIosSceneBox<u32, StackWin, NavMsg>>
+    mac: u64
+    h: u64
+}
+
+priv fn stack_open(kinds: str, mac: bool) -> Stack needs { BkHost, MixTestHost } {
+    if !mac {
+        let bx: UiIosSceneBox<u32, StackWin, NavMsg> = UiIosSceneBox {
+            data: 0u32, win_state: stack_win(kinds, 150.0),
+            host: IOSHostState.from_window(window_create(WindowConfig.headless("Stack", 1024.0, 874.0))),
+            rt: UiWindowRuntime.new("Stack", "dev.bloodkit.test.stack"),
+            q: UiMsgQueue.new<NavMsg>(), timers: UiAppTimers.new<NavMsg>(),
+        }
+        bx.rt.platform = PLATFORM_IPADOS
+        let h = bx.host.win.handle
+        for s in [(0u32, 1024.0f32), (1u32, 1024.0f32), (32u32, 320.0f32), (48u32, 704.0f32)] { MixTestHost.surface(h, s.0, s.1, 874.0) }
+        return Stack { ios: .Some(move bx), mac: 0u64, h }
+    }
+    let host = AppHost.new()
+    let h = app_host_new_window(mut host, WindowConfig.headless("Stack", 1100.0, 700.0), "")
+    MixTestHost.surface(h, 0u32, 1100.0, 700.0)
+    let state: UiMacMultiState<u32, StackWin, NavMsg> = UiMacMultiState {
+        app_name: "Stack", bundle_id: "dev.bloodkit.test.stackmac", data: 0u32, slots: Vec.new(), timers: UiAppTimers.new<NavMsg>(),
+    }
+    ui_mac_add_slot(mut state, h, false, stack_win(kinds, 400.0))
+    let bh = std.hot.box_new<LiveMultiAppBox<UiMacMultiState<u32, StackWin, NavMsg>>>(LiveMultiAppBox { state: move state, host: move host })
+    Stack { ios: .None, mac: bh, h }
+}
+
+/// One frame, with a look at the window before it and after it.
+priv fn stack_frame(mut s: Stack, before: (mut UiWindowRuntime) -> (), after: (mut UiWindowRuntime, StackWin) -> ()) needs { BkHost, MixTestHost } {
+    if s.mac == 0u64 {
+        let .Some(bx) = s.ios.take() else { assert(false); return }
+        before(mut bx.rt)
+        let _ = ui_ios_frame(mut bx, [], stack_draw, stack_on)
+        after(mut bx.rt, bx.win_state)
+        s.ios = .Some(move bx)
+        return
+    }
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, StackWin, NavMsg>>>(s.mac) else { assert(false); return }
+    before(mut bx.state.slots[0].rt)
+    std.hot.box_put<LiveMultiAppBox<UiMacMultiState<u32, StackWin, NavMsg>>>(s.mac, move bx)
+    ui_mac_live_tick<u32, StackWin, NavMsg>(s.mac, s.h, stack_draw, stack_on)
+    let .Some(now) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, StackWin, NavMsg>>>(s.mac) else { assert(false); return }
+    after(mut now.state.slots[0].rt, now.state.slots[0].win_state)
+    std.hot.box_put<LiveMultiAppBox<UiMacMultiState<u32, StackWin, NavMsg>>>(s.mac, move now)
+}
+
+/// Makes the page's column narrow, or wide again, from the next frame on.
+priv fn stack_width(mut s: Stack, narrow: bool) needs { BkHost, MixTestHost } {
+    if s.mac != 0u64 { MixTestHost.surface(s.h, 0u32, if narrow { 600.0 } else { 1100.0 }, 700.0); return }
+    let .Some(bx) = s.ios.take() else { return }
+    bx.q.ready.push(if narrow { .Open("m") } else { .Menu("") })
+    s.ios = .Some(move bx)
+}
+
+priv fn stack_close(mut s: Stack) needs { BkHost } {
+    if s.ios.take() is .Some(bx) { window_destroy(bx.host.win); return }
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, StackWin, NavMsg>>>(s.mac) else { return }
+    app_host_destroy_all(mut bx.host)
+}
+
+/// The item of block `b` at the top of the screen and how many points of it are above that. None if it isn't there.
+priv fn stack_top(rt: UiWindowRuntime, b: u64) -> Option<(u64, f64)> {
+    for shown in rt.shown_rows {
+        if shown.list != "${b}" { continue }
+        let y = ui_scroll_offset(rt, shown.sc) - shown.top
+        for i in 0..shown.counts[0] {
+            let at = ui_shown_span(rt, shown, 0u64, i)
+            if y >= at.0 - 0.5 && y < at.0 + at.1 - 0.5 { return .Some((i, y - at.0)) }
+        }
+    }
+    .None
+}
+
+priv fn stack_is_list(rt: UiWindowRuntime, b: u64) -> bool {
+    for shown in rt.shown_rows { if shown.list == "${b}" { return shown.cols == 0u64 } }
+    assert(false)
+    false
+}
+
+/// Scrolls to an item of block `b`, and `by` points further, as the user would.
+priv fn stack_scroll(mut s: Stack, b: u64, index: u64, by: f64) needs { BkHost, MixTestHost } {
+    for step in 0..8u64 {
+        stack_frame(mut s, { rt => if step == 2u64 { rt_set_goal(mut rt, "${b}", "${index}", "", UI_GOAL_TOP) } }, { rt, win => })
+    }
+    for step in 0..4u64 {
+        stack_frame(mut s, { rt =>
+            if step == 0u64 {
+                for k in 0..rt.shown_rows.len() {
+                    if rt.shown_rows[k].list != "${b}" { continue }
+                    let sc = rt.shown_rows[k].sc
+                    let to = ui_scroll_offset(rt, sc) + by
+                    if rt.platform == PLATFORM_MACOS { scroll_set_offset(mut rt.scrolls[sc].mac_y, to, false) } else { touch_scroll_set_offset(mut rt.scrolls[sc].ios_y, to, false) }
+                }
+            }
+        }, { rt, win => if step == 3u64 { assert(stack_top(rt, b) is .Some(t) && t.0 == index && (t.1 - by).abs() < 0.6) } })
+    }
+}
+
+/// Turns the page narrow and wide again, twice. From the first frame on, block `b` stays where it is and its rows are built.
+priv fn stack_stays(kinds: str, mac: bool, b: u64, index: u64) needs { BkHost, MixTestHost } {
+    let s = stack_open(kinds, mac)
+    stack_scroll(mut s, b, index, 20.0)
+    for turn in 0..4u64 {
+        let narrow = turn % 2u64 == 0u64
+        stack_width(mut s, narrow)
+        for tick in 0..4u64 {
+            stack_frame(mut s, { rt => }, { rt, win =>
+                assert(stack_is_list(rt, 0u64) == narrow)
+                assert(stack_top(rt, b) is .Some(t) && t.0 == index && (t.1 - 20.0).abs() < 1.1)
+                assert(win.built[b].0 <= index && win.built[b].1 > index + 8u64)
+                assert(rt.goals.len() == 0u64)
+                if tick == 3u64 { assert(win.away) }
+            })
+        }
+    }
+    stack_close(mut s)
+}
+
+test "a list stays in place when the adaptive collections above the screen change" {
+    provide { BkHost, MixTestHost } {
+        for mac in [false, true] {
+            stack_stays("al", mac, 1u64, 200u64)
+            stack_stays("al", mac, 1u64, 0u64)
+            stack_stays("aal", mac, 2u64, 200u64)
+        }
+    }
+}
+
+test "of two adaptive collections on a page the one on screen keeps its item" {
+    provide { BkHost, MixTestHost } {
+        for mac in [false, true] {
+            for b in 0..2u64 {
+                let s = stack_open("aa", mac)
+                stack_scroll(mut s, b, 24u64, 0.0)
+                for turn in 0..4u64 {
+                    let narrow = turn % 2u64 == 0u64
+                    stack_width(mut s, narrow)
+                    for _ in 0..4 {
+                        stack_frame(mut s, { rt => }, { rt, win =>
+                            assert(stack_is_list(rt, 0u64) == narrow && stack_is_list(rt, 1u64) == narrow)
+                            assert(stack_top(rt, b) is .Some(t) && t.0 <= 24u64 && t.0 + 6u64 > 24u64)
+                            assert(win.built[b].0 <= 24u64 && win.built[b].1 > 24u64)
+                        })
+                    }
+                }
+                stack_close(mut s)
+            }
+        }
+    }
+}
+
+test "a scroll the app asks for wins over the place an adaptive collection keeps" {
+    provide { BkHost, MixTestHost } {
+        for mac in [false, true] {
+            // From inside the collection, and from the list below it, to either of them and to the page's top
+            for from in [(0u64, 24u64), (1u64, 200u64)] {
+                for to in [(0u64, 12u64), (1u64, 90u64)] {
+                    let s = stack_open("al", mac)
+                    stack_scroll(mut s, from.0, from.1, 0.0)
+                    stack_width(mut s, true)
+                    for tick in 0..4u64 {
+                        stack_frame(mut s, { rt => if tick == 0u64 { rt_set_goal(mut rt, "${to.0}", "${to.1}", "", UI_GOAL_TOP) } }, { rt, win =>
+                            assert(stack_is_list(rt, 0u64))
+                            assert(stack_top(rt, to.0) is .Some(t) && t.0 == to.1 && t.1.abs() < 1.1)
+                            assert(win.built[to.0].0 <= to.1 && win.built[to.0].1 > to.1)
+                        })
+                    }
+                    stack_close(mut s)
+                }
+            }
+        }
+    }
+}
+
+test "a page on its way to a row still gets there when an adaptive collection changes" {
+    provide { BkHost, MixTestHost } {
+        for mac in [false, true] {
+            for to in [(0u64, 24u64), (1u64, 60u64)] {
+                let s = stack_open("al", mac)
+                stack_scroll(mut s, 0u64, 0u64, 0.0)
+                stack_frame(mut s, { rt => rt_set_goal(mut rt, "${to.0}", "${to.1}", "", UI_GOAL_TOP | UI_GOAL_ANIMATED) }, { rt, win =>
+                    assert(rt_is_flying(rt, rt.shown_rows[0].sc))
+                })
+                stack_width(mut s, true)
+                for _ in 0..4 { stack_frame(mut s, { rt => }, { rt, win => }) }
+                stack_frame(mut s, { rt => }, { rt, win =>
+                    assert(stack_is_list(rt, 0u64) && stack_top(rt, to.0) is .Some(t) && t.0 == to.1 && t.1.abs() < 1.1)
+                })
+                stack_close(mut s)
+            }
+        }
+    }
+}

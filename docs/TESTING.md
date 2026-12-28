@@ -65,9 +65,10 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-ios-swipe-scroll-sim.sh            # Swipe rows, scroll, VoiceOver, and split selection
 ./scripts/test-ios-button-row-sim.sh --udid UDID  # Dynamic Type while the app runs
 ./scripts/test-ios-search-text-size-sim.sh --udid UDID  # Dynamic Type and the search field. Needs an iPad simulator
+./scripts/test-ios-notice-keyboard-sim.sh         # Notices above the keyboard on a page, sheet, and cover
 
 # UIKit on this Mac
-./scripts/test-ios-host-catalyst.sh                 # Includes split collapse and compact multi-page navigation
+./scripts/test-ios-host-catalyst.sh                 # Frame pacing, input, split collapse, compact multi-page navigation, sheets, and notices over them
 ./scripts/test-ios-tiled-jumps.sh --mac             # Long jumps with and without tiles
 ./scripts/test-ios-tiled-jumps.sh --mac --refresh   # Pull to refresh
 ./scripts/test-ios-tiled-jumps.sh --mac --pages     # Deletion, mixed content, tabs, and split view
@@ -83,6 +84,8 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-mac-focus.sh            # Text fields, caret, and Tab
 ./scripts/test-mac-empty-state.sh      # Long empty-state text, list headers, and VoiceOver headings
 ./scripts/test-mac-toolbar.sh          # Toolbar buttons with and without a symbol
+./scripts/test-mac-file-drop.sh        # File drops reach the receiving Mac window in pasteboard order. Also in CI
+./scripts/test-mac-notice.sh           # Notices above the player bar, their action and outline. Also in CI
 
 # Add --ios to run these with UIKit on this Mac
 ./scripts/test-player.sh               # Artwork, buttons, and scrubbing (Mac needs cua-driver)

@@ -264,7 +264,7 @@ enum {
     BK_EV_KEYBOARD_CHANGED   = 34,
     BK_EV_STATUS_BAR_TAP     = 35,
     BK_EV_MEMORY_WARNING     = 36,
-    BK_EV_LIFECYCLE          = 37, // a: 0=active, 1=resignActive, 2=background, 3=foreground
+    BK_EV_LIFECYCLE          = 37, // a: 0=active, 1=resignActive, 2=background, 3=foreground. macOS: only 2=hidden, 3=unhidden
     BK_EV_PINCH              = 38, // x/y=centerPt, dx=normDelta, dy=scale, a: 0=began, 1=changed, 2=ended
     BK_EV_BIOMETRIC_RESULT   = 39, // a: 1=authenticated, 0=failed/cancelled
     BK_EV_ALERT_RESULT       = 40, // a: 1=confirmed/OK, 0=cancelled; b: request_id
@@ -724,6 +724,10 @@ void     bk_status_item_set(uint64_t handle,
                             uint32_t menu_item_id);
 
 // Native macOS/iOS System Services (Alerts, Workspace URLs, Finder Reveal, NSUserDefaults)
+// Bits 0/1/2: satisfied, cellular, expensive.
+uint32_t bk_network_flags(uint64_t handle);
+uint32_t bk_notice_show(uint64_t handle, uint32_t request_id, const uint8_t *message, size_t message_len,
+                        const uint8_t *action, size_t action_len);
 uint32_t bk_alert_show_id(uint64_t handle,
                           uint32_t request_id,
                           const uint8_t *title, size_t title_len,
@@ -767,6 +771,7 @@ uint32_t bk_alert_prompt(uint64_t handle,
                          const uint8_t *cancel_label, size_t cancel_len,
                          uint32_t flags);
 uint32_t bk_open_url(const uint8_t *url, size_t url_len);
+uint32_t bk_exclude_from_backup(const uint8_t *path, size_t path_len);
 uint32_t bk_reveal_in_finder(const uint8_t *path, size_t path_len);
 void     bk_defaults_set(const uint8_t *key, size_t key_len, const uint8_t *val, size_t val_len);
 uint32_t bk_defaults_get(const uint8_t *key, size_t key_len, uint8_t *out_buf, size_t cap);
@@ -1995,6 +2000,9 @@ enum {
     BK_MEDIA_CMD_PREV   = 1u << 4,
     BK_MEDIA_CMD_SEEK   = 1u << 5,
     BK_MEDIA_CMD_ALL    = 0x3Fu,
+    // Not in ALL: the lock screen shows these in place of next and previous. Set by bk_media_commands_enable_skip.
+    BK_MEDIA_CMD_SKIP_FORWARD  = 1u << 6,
+    BK_MEDIA_CMD_SKIP_BACKWARD = 1u << 7,
 };
 
 enum {
@@ -2005,8 +2013,18 @@ enum {
     BK_MEDIA_EV_PREV               = 5,
     BK_MEDIA_EV_SEEK               = 6, // ev.x = target position in seconds
     BK_MEDIA_EV_INTERRUPTION_BEGAN = 7, // iOS audio interruption (e.g. phone call)
-    BK_MEDIA_EV_INTERRUPTION_ENDED = 8, // iOS audio interruption ended (should resume)
+    BK_MEDIA_EV_INTERRUPTION_ENDED = 8, // iOS audio interruption ended, ev.x = 1 if the system says to resume
     BK_MEDIA_EV_ROUTE_UNPLUGGED    = 9, // iOS headphones / AirPods disconnected
+    BK_MEDIA_EV_SKIP_FORWARD       = 10, // ev.x = seconds
+    BK_MEDIA_EV_SKIP_BACKWARD      = 11, // ev.x = seconds
+    BK_MEDIA_EV_SESSION_LOST       = 12, // iOS refused bk_audio_session_set, or its media services restarted
+};
+
+enum {
+    BK_AUDIO_SESSION_INACTIVE     = 0,
+    BK_AUDIO_SESSION_PLAYBACK     = 1,
+    BK_AUDIO_SESSION_SPOKEN_AUDIO = 2,
+    BK_AUDIO_SESSION_AMBIENT      = 3,
 };
 
 uint32_t bk_audio_open_file(const uint8_t *path, size_t path_len);
@@ -2019,15 +2037,25 @@ void     bk_audio_set_volume(uint32_t player_id, float volume_01);
 void     bk_audio_set_rate(uint32_t player_id, float rate);
 void     bk_audio_set_loops(uint32_t player_id, int32_t loops);
 uint32_t bk_audio_status(uint32_t player_id, double *out_elapsed, double *out_duration);
+// iOS: sets up and activates the app's AVAudioSession, or gives it up with INACTIVE. Any thread; calls take turns, and INACTIVE
+// wins over an activation that began before it, which then returns 0. Returns 1 on success, and always 1 on macOS, which has no
+// audio session. A failure leaves the mode as it was.
+uint32_t bk_audio_session_set(uint32_t mode);
 
+// `artwork` is a file path or an http(s) address of up to 20 MiB. It loads in the background, at most 1024 pixels wide and high,
+// and joins the metadata when it is there.
 void     bk_now_playing_set(const uint8_t *title, size_t title_len,
                             const uint8_t *artist, size_t artist_len,
                             const uint8_t *album, size_t album_len,
-                            const uint8_t *artwork_path, size_t artwork_len,
+                            const uint8_t *artwork, size_t artwork_len,
                             double duration_s, double elapsed_s,
                             float rate, uint32_t is_playing);
 void     bk_now_playing_clear(void);
 void     bk_media_commands_enable(uint64_t handle, uint32_t mask);
+// The same, with buttons that skip by seconds. 0 leaves that button out.
+void     bk_media_commands_enable_skip(uint64_t handle, uint32_t mask, double forward_s, double backward_s);
+// Main thread: what a remote control or the audio session sends to a window, as BK_EV_MEDIA_COMMAND
+void     bk_host_push_media_event(uint64_t handle, uint32_t cmd, float value);
 
 // Atomic App Data File Storage (iOS: Documents/, macOS: Application Support/<BundleID>/)
 // Works inside @export("bk_ios_app_*") and @export("bk_macos_live_tick") via BkHost with no size limit.

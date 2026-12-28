@@ -70,7 +70,7 @@ An app that calls another Apple framework itself links it with `--framework Medi
 | `.contextMenu` | `ios_context_menu_region` (`UIContextMenuInteraction`) | `ContextMenuBuilder` + `ctx_menu_show` / `ctx_menu_show_from` |
 | `.alert` / `.confirmationDialog` | `host_alert_show_async`, `host_alert_prompt`, `host_action_sheet_show` | Same |
 | Dates & Locale Formatting | `host_local_date_parts`, `host_format_date` (`NSCalendar` / `NSDateFormatter`) | Same |
-| Audio + Now Playing | `AudioPlayer.open`, `audio_*`, `now_playing_set`, `now_playing_clear`, `media_commands_enable`. Closing a window releases its remote commands. Its players transfer to another available window or detach until the next Play. | Same audio APIs |
+| Audio + Now Playing | `AudioPlayer.open`, `audio_*`, `now_playing_set`, `now_playing_clear`, `media_commands_enable`, `media_commands_enable_skip`, `audio_session_set` (always `true` on Mac). Closing a window releases its remote commands. Its players transfer to another available window or detach until the next Play. | Same audio APIs |
 | Video playback | `video_open`, `video_set_playing`, `ctx_add_video_card` | Same (`AVPlayer` + zero-copy `CVMetalTextureCache`) |
 | Images (async) | `texture_load_file_async` + `ctx_add_image` | Same |
 | Networking | `net_start`, `net_get`, `net_post_json`, `NetRequest.download`, `net_cancel`, `net_cache_*` | Same (`NSURLSession` + persistent `NSURLCache`) |
@@ -94,7 +94,7 @@ Native field edits and Return carry the full UTF-8 snapshot, up to 16 MiB per ev
 | `EV_MENU_ACTION` | `item_id` | `b` = region id, `c` = `1` if preview tap | — |
 | `EV_ALERT_RESULT` | `1` = OK (or action sheet `item_id`), `0` = cancel | `b` = `request_id` | `text` = prompt input |
 | `EV_PANEL_RESULT` | `1` = confirmed, `0` = cancelled | `b` = `request_id` | `text` = path(s) separated by `\n`. Includes declarative photo picker results (`fx.pick_photo`), matched by request ID. |
-| `EV_FILE_DROP` | — | — | `text` = file path from drag-and-drop, a successful raw photo pick or the raw iOS document picker |
+| `EV_FILE_DROP` | — | — | `text` = file path from drag-and-drop, a successful raw photo pick or the raw iOS document picker. A multi-file drop delivers one `EV_FILE_DROP` per file. |
 | `EV_HOSTED_TAB_SELECTED` | `tab_index` at tap time | `b`: bit0 `HTAB_EV_IS_SEARCH`, bit1 `HTAB_EV_RESELECTED` | `ev.mods` holds the stable owner token (`0` for legacy positional tabs). |
 | `EV_HOSTED_NAV_ACTION` | Action ID or new depth after a pop | `b` is 0 for a button, 1 for a menu or 2 for `HNAV_ACTION_BACK_POP`. For Back, `c` identifies the split column. Buttons and menus use 0. `d` is the surface ID when available. | For Back, `ev.mods` holds the stack's owner token (`0` for legacy stacks). Remove one page per event from that stack. The active tab reports committed pops before the next touch. Hidden tabs can report them before a tab rebuild. A cancelled swipe sends none. |
 | `EV_HOSTED_SEARCH_CHANGED` / `_SUBMITTED` | `nav_level` | `b`: `1` active / `0` inactive | `text` = live/submitted query |
@@ -108,7 +108,7 @@ Native field edits and Return carry the full UTF-8 snapshot, up to 16 MiB per ev
 | `EV_SHEET_DISMISS_ATTEMPT` | `sheet_id` | `d` = `surface_id` | Fired when `dismiss_disabled: true` sheet swiped |
 | `EV_TEXTURE_LOADED` | `tex_id` (`0` = failed) | `b` = `request_id`, `c` = `1` ok, `mods` = dominant color | `x, y` = image width/height px |
 | `EV_BIOMETRIC_RESULT` | `1` = authenticated, `0` = failed/cancelled | — | — |
-| `EV_MEDIA_COMMAND` | `MEDIA_EV_*` | — | `x` = position in seconds for `MEDIA_EV_SEEK`, resume hint (`x > 0.5`) for `MEDIA_EV_INTERRUPTION_ENDED` |
+| `EV_MEDIA_COMMAND` | `MEDIA_EV_*` | — | `x` = position in seconds for `MEDIA_EV_SEEK`, seconds to skip for `MEDIA_EV_SKIP_FORWARD` / `_BACKWARD`, resume hint (`x > 0.5`) for `MEDIA_EV_INTERRUPTION_ENDED` |
 
 ---
 

@@ -127,8 +127,9 @@ xcrun --sdk iphonesimulator clang -arch arm64 -target arm64-apple-ios17.4-simula
     "$OUT_SIM/bloodkit_metal.o" \
     "$OUT_SIM/bloodkit_audio.o" \
     "$OUT_SIM/bloodkit_net.o" \
+    "$OUT_SIM/bloodkit_path.o" \
     "$OUT_SIM/libapp.a" \
-    -framework UIKit -framework Foundation -framework Metal -framework QuartzCore \
+    -framework UIKit -framework Foundation -framework Network -framework Metal -framework QuartzCore \
     -framework CoreText -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers \
     -framework Security -framework UserNotifications -framework LocalAuthentication \
     -framework SafariServices -framework PhotosUI -framework MediaPlayer \
@@ -141,7 +142,7 @@ echo "[3/4] Building simulator test for first use of Safari, Photos and MediaPla
 # Keep the shipping binary and the legacy link check above unmodified. Intercept dlopen
 # only in the test copies of the host objects. UIKit and the harness use the system loader.
 HOST=()
-for src in ios/bloodkit_uikit.m mac/bloodkit_{metal,audio,net,dev}.m; do
+for src in ios/bloodkit_uikit.m mac/bloodkit_{metal,audio,net,path,dev}.m; do
     obj="$TMP_DIR/$(basename "$src" .m).o"
     xcrun --sdk iphonesimulator clang -arch arm64 -target arm64-apple-ios17.4-simulator -std=c23 -fobjc-arc -O2 \
         -Wall -Wextra -Werror -Wno-c23-extensions -Ddlopen=bk_test_dlopen -I"$WS/bloodkit/mac" \
@@ -423,7 +424,7 @@ xcrun --sdk iphonesimulator clang -arch arm64 -target arm64-apple-ios17.4-simula
     "${HOST[@]}" \
     "$TMP_DIR/harness.o" \
     "$OUT_SIM/libapp.a" \
-    -framework UIKit -framework Foundation -framework Metal -framework QuartzCore \
+    -framework UIKit -framework Foundation -framework Network -framework Metal -framework QuartzCore \
     -framework CoreText -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers \
     -framework Security -framework UserNotifications -framework LocalAuthentication \
     -framework AVFoundation -framework AVFAudio -framework CoreVideo -framework CoreMedia \

@@ -96,11 +96,25 @@ if win.editing {
 }
 ```
 
+## Messages from `draw`
+
+`draw` can run several times for one frame. `app.emit(msg)` is for a message that follows from the state. It is handled on the first
+pass and on each further input or load pass, so it can arrive several times in one frame: keep its condition true until `on` clears it.
+
+```blood
+if data.loading { app.emit(.Load) }        // .Load sets data.loading = false in on
+```
+
+If `draw` clears the condition itself, use `app.emit_once(key, msg)`. It is handled whichever run sends it, at most once a frame for
+each key, in the order sent. What comes too late for its frame is handled first in the next one.
+
 ## Storage and media
 
 Use `fx.load_data(key, filename)` and `fx.save_data(key, filename, text)` in `on`. In `draw`, match `app.data_read(key)` and `app.data_saved(key)` with `.Some(result)`. Each returns the latest result for that key in this pass. Only seed a new file on `.Missing`. Handle `.Empty` and `.Error` separately, parse `.Ok` text and check `ok` before marking edits saved. Legacy `fx.load_json` gives no reply for missing, empty or unreadable files.
 
 Claim remote controls with `fx.media_commands(bloodkit.MEDIA_CMD_ALL)` and release them with `fx.media_commands(0u32)`. Add `Media(bloodkit.MediaCommand)` to `Msg` and call `app.on_media_command { cmd => .Media(cmd.clone()) }` once in `draw`. Each command emits one message in native order, including duplicates. Redraws before presentation do not replay the batch. Use `app.media_commands()` for direct access instead. Publish metadata with `fx.now_playing(title, artist, album, duration_s, elapsed_s, playing)` and clear it with `fx.clear_now_playing()`.
+
+For podcasts and other apps with their own audio engine, the worker calls `bloodkit.audio_session_set(.SpokenAudio)` before each start of the engine, starts it only if that returns `true`, and calls `.Inactive` when done. An app that starts the engine in `on` calls it there too: `fx.audio_session(mode)` runs only after `on`, and reports a refused activation as `.SessionLost` (a refused `.Inactive` not at all). Set `data.playing` and publish `playing: true` only when the worker answers that the engine has started, and ignore answers to an earlier start. After `false` or `.SessionLost`, build the engine again at the next Play. Interruptions, unplugged headphones and a restart of the media services (`.SessionLost`) arrive as `MediaCommand`s. After an interruption, resume only if the app was playing before it. `fx.media_commands_skip(mask, 30.0, 15.0)` adds skip buttons, and `fx.now_playing_info(bloodkit.NowPlayingInfo { title: t.clone(), playing: data.playing, rate: 1.5, artwork: path.clone() })` sets the speed and a picture. Publish it again with `playing: false` on every pause.
 
 On Mac, the last window to claim remote controls owns them. Closing it clears the mask. A surviving window can reclaim them by calling `fx.media_commands(mask)` with a nonzero mask when the user presses Play.
 

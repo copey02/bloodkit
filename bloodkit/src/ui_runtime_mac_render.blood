@@ -1672,6 +1672,8 @@ priv fn ui_mac_draw_blocks(
     let page_id = ui_page_scroll_id(page)
     let sc_idx = rt_page_scroll(mut rt, page)
     rt.scrolls[sc_idx].last_viewport_h = area.h
+    let shift = rt.scrolls[sc_idx].adaptive_shift.take()
+    rt.scrolls[sc_idx].block_tops.clear()
     if n == 1u64 {
         let b = page.blocks[0].clone()
         if b.kind == UI_BLOCK_COLLECTION { return ui_mac_draw_collection(mut rt, mut ctx, area, page_id, page.collections[b.first], tiled, bottom, .None) }
@@ -1688,8 +1690,14 @@ priv fn ui_mac_draw_blocks(
     for i in 0..n {
         if page.blocks[i].kind == UI_BLOCK_FORM && !in_inspector { list_r = Rect.new(area.x + 10.0, area.y, area.w - 20.0, area.h) }
     }
+    // Where the page was before the rows below an `adaptive_collection` moved with them
+    let before: Option<f64> = .None
     for i in 0..n {
         let b = page.blocks[i].clone()
+        if ui_adaptive_note_block(mut rt, sc_idx, page, i, total_h, shift) && b.kind == UI_BLOCK_COLLECTION {
+            before = .Some(ui_scroll_offset(rt, sc_idx))
+            ui_adaptive_move_rows(mut rt, ctx, sc_idx, page_id, page.collections[b.first].id)
+        }
         let h = if b.kind == UI_BLOCK_COLLECTION {
             ui_mac_note_block_rows(mut rt, mut ctx, page.collections[b.first], sc_idx, page_id, list_r.w, total_h, (area.h - bottom).to_f64())
         } else if b.kind == UI_BLOCK_FORM {
@@ -1701,7 +1709,7 @@ priv fn ui_mac_draw_blocks(
         } else if b.kind == UI_BLOCK_GRID {
             let grid = page.grids[b.first]
             let w = ui_mac_form_box_w(area.w, in_inspector)
-            ui_note_grid_place(mut rt, page, grid, w, total_h)
+            ui_note_grid_place(mut rt, page, grid, w, total_h, before)
             rt_note_grid_rows(mut rt, page, grid, sc_idx, ui_grid_layout(w, grid.min_tile_w, false), total_h, (area.h - bottom).to_f64())
             ui_grid_height(ui_grid_layout(w, grid.min_tile_w, false), grid.total_count)
         } else {
@@ -2149,16 +2157,17 @@ priv fn ui_mac_panes(mut rt: UiWindowRuntime, win: Window, want_sidebar: bool, w
     chrome_layout_hosted(mut rt.chrome, win)
 }
 
-/// Measures the canvases that `ui_render_mac` is about to show, wherever they are. True if `draw` has to run again first, with
-/// `ui_inputs_again`, so that no frame ever shows a canvas at a width that was only a guess.
+/// Measures the canvases and adaptive collections that `ui_render_mac` is about to show, wherever they are. True if `draw`
+/// has to run again first, with `ui_inputs_again`, so that no frame ever shows a canvas at a width that was only a guess.
 priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPlan, is_settings_window: bool) -> bool needs { BkHost } {
     let passes = rt.canvas_passes
     let again = false
     if is_settings_window {
         let form = plan.settings.page.form_sections.view_of()
-        if !ui_has_canvas(form) { return false }
+        if !ui_has_canvas(form) && plan.settings.page.adaptive.len() == 0u64 { return false }
         window_sync_size(mut win)
         again = ui_canvases_ask(mut rt, form, ui_mac_form_box_w(win.width_pt, false) - 20.0, passes)
+        if ui_adaptives_ask(mut rt, plan.settings.page, ui_mac_form_box_w(win.width_pt, false), false) { again = true }
     } else {
         if plan.sheet.open && ui_canvases_ask(mut rt, plan.sheet.form_sections.view_of(), ui_mac_form_box_w(MAC_SHEET_W, false) - 20.0, passes) { again = true }
         let di = ui_find_active_dest(plan, true)
@@ -2171,13 +2180,19 @@ priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPl
             let dest = plan.destinations[di.to_u64()]
             let n = dest.pushed_pages.len()
             let form = if n > 0u64 { dest.pushed_pages[n - 1u64].form_sections.view_of() } else { dest.root_page.form_sections.view_of() }
-            if ui_has_canvas(form) || (dest.has_detail && ui_has_canvas(dest.detail_page.form_sections.view_of())) {
+            let adapts = (if n > 0u64 { dest.pushed_pages[n - 1u64].adaptive.len() } else { dest.root_page.adaptive.len() }) > 0u64
+            if adapts || (dest.has_detail && dest.detail_page.adaptive.len() > 0u64) || ui_has_canvas(form) || (dest.has_detail && ui_has_canvas(dest.detail_page.form_sections.view_of())) {
                 window_sync_size(mut win)
                 ui_mac_sync_hosted_cover(mut rt, win, plan)
                 let shown: u64 = 0u64
                 for d in plan.destinations { if !d.ios_only { shown = shown + 1u64 } }
                 let lay = ui_mac_panes(mut rt, win, shown >= 2u64, dest.has_detail)
                 if ui_canvases_ask(mut rt, form, ui_mac_form_box_w(lay.content.w, false) - 20.0, passes) { again = true }
+                if adapts {
+                    let w = ui_mac_form_box_w(lay.content.w, false)
+                    if if n > 0u64 { ui_adaptives_ask(mut rt, dest.pushed_pages[n - 1u64], w, false) } else { ui_adaptives_ask(mut rt, dest.root_page, w, false) } { again = true }
+                }
+                if dest.has_detail && lay.inspector_visible && ui_adaptives_ask(mut rt, dest.detail_page, ui_mac_form_box_w(mac_inspector_inner_w(lay), true), false) { again = true }
                 if dest.has_detail && lay.inspector_visible &&
                     ui_canvases_ask(mut rt, dest.detail_page.form_sections.view_of(), ui_mac_form_box_w(mac_inspector_inner_w(lay), true) - 20.0, passes) { again = true }
             }

@@ -30,7 +30,7 @@ build() {
     echo "PASS: $label (host compiles: $count)"
 }
 
-build "cold" 5
+build "cold" 6
 dep=build/ios-sim/bloodkit_uikit.o.d
 grep -Fq 'private/row\ types.h' "$dep"
 build "unchanged" 0

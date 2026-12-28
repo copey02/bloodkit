@@ -1,0 +1,225 @@
+#import <objc/runtime.h>
+
+// Called on the main queue only when the path snapshot changes.
+void bk_network_changed(void) {
+    for (int i = 0; i < BK_MAX_WINDOWS; i++) {
+        BkWindowSlot *slot = &g_slots[i];
+        if (!slot->in_use || slot->is_headless) continue;
+        bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_WAKE, .d = (uint32_t)slot->handle});
+        [slot->canvas requestDisplayLinkWake:YES];
+    }
+}
+
+static char noticeKey;
+#if TARGET_OS_IPHONE
+@interface BKNotice : UIStackView
+@property (nonatomic, strong) NSLayoutConstraint *barLimit;
+@property (nonatomic, strong) NSLayoutConstraint *keyboardLimit;
+#else
+@interface BKNotice : NSStackView
+@property (nonatomic, strong) NSLayoutConstraint *horizontal;
+@property (nonatomic, strong) NSLayoutConstraint *bottom;
+@property (nonatomic, strong) NSLayoutConstraint *columnWidth;
+#endif
+@property uint64_t handle;
+@property uint32_t requestID;
+@end
+
+@implementation BKNotice
+#if TARGET_OS_IPHONE
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.layer.borderColor = [UIColor.separatorColor resolvedColorWithTraitCollection:self.traitCollection].CGColor;
+}
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) return;
+    // Its sheet closed, or a cover took the place of the page. Wait until UIKit is done with the view hierarchy.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.window) bk_notice_sync(bk_slot_get(self.handle));
+    });
+}
+#else
+- (void)refreshColors {
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+        self.layer.borderColor = NSColor.separatorColor.CGColor;
+    }];
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self refreshColors];
+}
+#endif
+- (void)finish:(BOOL)accepted {
+    BkWindowSlot *slot = bk_slot_get(self.handle);
+    if (!slot || objc_getAssociatedObject(slot->window, &noticeKey) != self) return;
+    objc_setAssociatedObject(slot->window, &noticeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#if !TARGET_OS_IPHONE
+    slot->canvas.noticeView = nil;
+#endif
+    [self removeFromSuperview];
+    bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_ALERT_RESULT, .a = accepted, .b = self.requestID,
+                                     .d = (uint32_t)self.handle});
+    [slot->canvas requestDisplayLinkWake:YES];
+}
+- (void)activateNotice:(id)sender {
+    (void)sender;
+    [self finish:YES];
+}
+@end
+
+#if TARGET_OS_IPHONE
+// VoiceOver stays inside the topmost sheet or cover, so a notice belongs to its page. The page's safe area leaves room
+// for the sheet's own bars. A system alert or picker on top is left alone: the notice waits on the page below it.
+static UIView *bk_notice_host(BkWindowSlot *slot) {
+    for (UIViewController *vc = bk_top_staying_view_controller(slot); vc; vc = vc.presentingViewController) {
+        if (![vc isKindOfClass:UINavigationController.class] || vc.isBeingDismissed) continue;
+        UIViewController *page = ((UINavigationController *)vc).viewControllers.firstObject;
+        if ([page isKindOfClass:BKIOSHostedSheetVC.class]) return page.view;
+    }
+    return slot->window;
+}
+
+// UIKit drops a limit itself when the view it belongs to leaves the window, so an inactive one is made again.
+static NSLayoutConstraint *bk_notice_limit(BKNotice *notice, NSLayoutConstraint *old, NSLayoutYAxisAnchor *limit) {
+    if (old.active && [old.secondAnchor isEqual:limit]) return old;
+    old.active = NO;
+    NSLayoutConstraint *new = limit ? [notice.bottomAnchor constraintLessThanOrEqualToAnchor:limit constant:-16] : nil;
+    new.active = YES;
+    return new;
+}
+
+static void bk_notice_sync(BkWindowSlot *slot) {
+    BKNotice *notice = slot && slot->window ? objc_getAssociatedObject(slot->window, &noticeKey) : nil;
+    if (!notice) return;
+    UIView *host = bk_notice_host(slot);
+    if (notice.superview != host) {
+        // Moving a view drops its constraints to the old place.
+        [host addSubview:notice];
+        UILayoutGuide *safe = host.safeAreaLayoutGuide;
+        // Without a keyboard, its guide ends at the safe area. A window's own guide puts the notice off the screen.
+        NSLayoutYAxisAnchor *end = host == slot->window ? safe.bottomAnchor : host.keyboardLayoutGuide.topAnchor;
+        NSLayoutConstraint *bottom = [notice.bottomAnchor constraintEqualToAnchor:end constant:-16];
+        bottom.priority = UILayoutPriorityDefaultHigh;
+        [NSLayoutConstraint activateConstraints:@[
+            [notice.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+            bottom,
+            [notice.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24]
+        ]];
+    }
+    // Startup effects can run before the tab controller attaches to the window.
+    UITabBarController *tabs = slot->canvas.hostedBars.tabController;
+    NSLayoutYAxisAnchor *limit = nil;
+    if (host == slot->window && tabs.viewIfLoaded.window == host) {
+        if (@available(iOS 26.0, *)) {
+            limit = tabs.contentLayoutGuide.bottomAnchor;
+        } else if (!tabs.tabBar.hidden) {
+            limit = tabs.tabBar.topAnchor;
+        }
+    }
+    notice.barLimit = bk_notice_limit(notice, notice.barLimit, limit);
+    // UIKit takes the root view out of the window under a full-screen cover, also while that closes. A limit to it would
+    // then raise an exception. The sync after the cover has closed brings it back.
+    UIView *root = slot->window.rootViewController.viewIfLoaded;
+    BOOL onRoot = host == slot->window && root.window == host;
+    notice.keyboardLimit = bk_notice_limit(notice, notice.keyboardLimit, onRoot ? root.keyboardLayoutGuide.topAnchor : nil);
+}
+#else
+// The canvas survives split installation. Its flipped coordinates put the bar's top at minY.
+static void bk_notice_layout(BKCanvasView *canvas) {
+    BKNotice *notice = (BKNotice *)canvas.noticeView;
+    NSView *bar = [canvas viewOverPage];
+    BOOL hasBar = [bar isKindOfClass:BKMacAccessoryBarView.class];
+    BkMacSplitLayout panes = {0};
+    if (!bar) [canvas.splitManager getLayout:&panes];
+    CGFloat width = panes.content_w > 0 ? panes.content_w : NSWidth(canvas.bounds);
+    CGFloat center = hasBar ? NSMidX(bar.frame) : panes.content_x + width / 2;
+    notice.horizontal.constant = center - NSMidX(canvas.bounds);
+    notice.columnWidth.constant = MIN(520, hasBar ? NSWidth(bar.frame) : MAX(0, width - 24));
+    notice.bottom.constant = -16 - (hasBar ? NSMaxY(canvas.bounds) - NSMinY(bar.frame) : 0);
+}
+#endif
+
+uint32_t bk_notice_show(uint64_t handle, uint32_t request_id, const uint8_t *message, size_t message_len,
+                        const uint8_t *action, size_t action_len) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || slot->is_headless || !slot->window || !message_len || !action_len) return 0;
+    NSString *text = [[NSString alloc] initWithBytes:message length:message_len encoding:NSUTF8StringEncoding];
+    NSString *title = [[NSString alloc] initWithBytes:action length:action_len encoding:NSUTF8StringEncoding];
+    if (!text || !title) return 0;
+    BKNotice *previous = objc_getAssociatedObject(slot->window, &noticeKey);
+    [previous finish:NO];
+    BKNotice *notice = [BKNotice new];
+    notice.handle = handle;
+    notice.requestID = request_id;
+    notice.spacing = 12;
+    notice.translatesAutoresizingMaskIntoConstraints = NO;
+    NSString *announcement = [NSString stringWithFormat:@"%@. %@", text, title];
+#if TARGET_OS_IPHONE
+    BOOL voiceOver = UIAccessibilityIsVoiceOverRunning();
+    notice.layer.borderWidth = 1;
+    notice.layer.shadowOpacity = 0.18;
+    notice.layer.shadowRadius = 6;
+    notice.layer.shadowOffset = CGSizeMake(0, 2);
+    notice.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    notice.layer.cornerRadius = 14;
+    notice.alignment = UIStackViewAlignmentCenter;
+    notice.layoutMarginsRelativeArrangement = YES;
+    notice.layoutMargins = UIEdgeInsetsMake(4, 16, 4, 16);
+    UILabel *label = [UILabel new];
+    label.text = text;
+    label.numberOfLines = 0;
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    label.adjustsFontForContentSizeCategory = YES;
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:title forState:UIControlStateNormal];
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [button setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [button addTarget:notice action:@selector(activateNotice:) forControlEvents:UIControlEventTouchUpInside];
+#else
+    BKCanvasView *parent = slot->canvas;
+    BOOL voiceOver = NSWorkspace.sharedWorkspace.isVoiceOverEnabled;
+    notice.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    notice.alignment = NSLayoutAttributeCenterY;
+    notice.edgeInsets = NSEdgeInsetsMake(10, 16, 10, 16);
+    notice.wantsLayer = YES;
+    notice.layer.cornerRadius = 12;
+    notice.layer.zPosition = BK_Z_NOTICE;
+    notice.layer.borderWidth = 1;
+    notice.layer.shadowOpacity = 0.18;
+    notice.layer.shadowRadius = 6;
+    notice.layer.shadowOffset = CGSizeMake(0, -2);
+    notice.layer.masksToBounds = NO;
+    NSTextField *label = [NSTextField wrappingLabelWithString:text];
+    NSButton *button = [NSButton buttonWithTitle:title target:notice action:@selector(activateNotice:)];
+    [button setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+#endif
+    [notice addArrangedSubview:label];
+    [notice addArrangedSubview:button];
+#if TARGET_OS_IPHONE
+    [notice.widthAnchor constraintLessThanOrEqualToConstant:520].active = YES;
+#else
+    [parent addSubview:notice];
+    [notice refreshColors];
+    parent.noticeView = notice;
+    notice.horizontal = [notice.centerXAnchor constraintEqualToAnchor:parent.centerXAnchor];
+    notice.bottom = [notice.bottomAnchor constraintEqualToAnchor:parent.safeAreaLayoutGuide.bottomAnchor];
+    notice.columnWidth = [notice.widthAnchor constraintLessThanOrEqualToConstant:520];
+    bk_notice_layout(parent);
+    [NSLayoutConstraint activateConstraints:@[notice.horizontal, notice.bottom, notice.columnWidth]];
+#endif
+    objc_setAssociatedObject(slot->window, &noticeKey, notice, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#if TARGET_OS_IPHONE
+    bk_notice_sync(slot);
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, announcement);
+#else
+    NSAccessibilityPostNotificationWithUserInfo(parent, NSAccessibilityAnnouncementRequestedNotification,
+        @{NSAccessibilityAnnouncementKey: announcement, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityHigh)});
+#endif
+    __weak BKNotice *weakNotice = notice;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (voiceOver ? 15 : 5) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [weakNotice finish:NO];
+    });
+    return 1;
+}

@@ -49,6 +49,33 @@ pub const UI_FX_LOAD_DATA: u32          = 47u32
 pub const UI_FX_MEDIA_COMMANDS: u32     = 48u32
 pub const UI_FX_NOW_PLAYING: u32        = 49u32
 pub const UI_FX_CLEAR_NOW_PLAYING: u32  = 50u32
+pub const UI_FX_NOTICE: u32            = 62u32
+pub const UI_FX_AUDIO_SESSION: u32      = 63u32
+
+/// What the lock screen and Control Center show. Name `title` and `playing`, and only what else you have:
+/// `NowPlayingInfo { title: "Episode 1", playing: true, rate: 1.5 }`.
+pub struct NowPlayingInfo {
+    pub title: str
+    /// `false` stops the clock of the lock screen, whatever `rate` is.
+    pub playing: bool
+    pub artist: str = ""
+    pub album: str = ""
+    pub duration_s: f64 = 0.0
+    pub elapsed_s: f64 = 0.0
+    /// The speed while it plays: `1.5` for one and a half times
+    pub rate: f64 = 1.0
+    /// A file path, an http(s) address or `""`. The picture loads in the background and is kept while this stays the same.
+    pub artwork: str = ""
+}
+
+pub const UI_FX_EXCLUDE_FROM_BACKUP: u32 = 61u32
+
+/// Best effort. Apply after creating or replacing the file or directory. A relative `path` is the plain name of a
+/// file or directory inside the app's data directory: only its final component counts, so it cannot be a subpath.
+/// An absolute path is used as given. Symbolic links and special files are ignored.
+pub fn Effects.exclude_from_backup<Msg>(mut fx: Effects<Msg>, path: str) {
+    fx_push_cmd(mut fx, UI_FX_EXCLUDE_FROM_BACKUP, path, "", "", 0u32, Color.clear(), -1i64, -1i64)
+}
 
 pub struct UiEffectCmd {
     pub kind: u32
@@ -63,6 +90,8 @@ pub struct UiEffectCmd {
     pub i2: i32
     pub f: f64
     pub elapsed_s: f64
+    /// Playback speed of UI_FX_NOW_PLAYING
+    pub rate: f64 = 1.0
     pub color: Color
     pub msg_idx_a: i64
     pub msg_idx_b: i64
@@ -127,12 +156,41 @@ pub fn Effects.media_commands<Msg>(mut fx: Effects<Msg>, mask: u32) {
     fx_push_cmd(mut fx, UI_FX_MEDIA_COMMANDS, "", "", "", mask, Color.clear(), -1i64, -1i64)
 }
 
+/// `media_commands` plus buttons that skip by seconds, which arrive as `.SkipForward(s)` and `.SkipBackward(s)`. `0.0` leaves
+/// that button out. The lock screen shows them in place of next and previous.
+pub fn Effects.media_commands_skip<Msg>(mut fx: Effects<Msg>, mask: u32, forward_s: f64, backward_s: f64) {
+    let cmd = fx_cmd(UI_FX_MEDIA_COMMANDS, "", "", "")
+    cmd.u = mask
+    cmd.f = forward_s
+    cmd.elapsed_s = backward_s
+    fx.cmds.push(move cmd)
+}
+
+/// iOS: set up and activate the audio session for an app with its own audio engine, or give it up with `.Inactive`.
+/// Interruptions and unplugged headphones arrive as `MediaCommand`s, and `.SessionLost` if iOS refuses to activate it. A refused
+/// `.Inactive` sends nothing. Nothing on the Mac. It runs after `on` has returned, so don't start an engine beside it: whoever
+/// starts one, `on` or a worker, calls `audio_session_set` right before, whose answer says whether to start.
+pub fn Effects.audio_session<Msg>(mut fx: Effects<Msg>, mode: AudioSessionMode) {
+    let cmd = fx_cmd(UI_FX_AUDIO_SESSION, "", "", "")
+    cmd.u = audio_session_code(mode)
+    fx.cmds.push(move cmd)
+}
+
 /// Publish system Now Playing metadata at normal playback speed.
 pub fn Effects.now_playing<Msg>(mut fx: Effects<Msg>, title: str, artist: str, album: str, duration_s: f64, elapsed_s: f64, playing: bool) {
-    let cmd = fx_cmd(UI_FX_NOW_PLAYING, title, artist, album)
-    cmd.f = duration_s
-    cmd.elapsed_s = elapsed_s
-    cmd.u = if playing { 1u32 } else { 0u32 }
+    fx.now_playing_info(NowPlayingInfo {
+        title: title.clone(), artist: artist.clone(), album: album.clone(), duration_s, elapsed_s, playing
+    })
+}
+
+/// `now_playing` with everything the system can show, such as the playback speed and a picture.
+pub fn Effects.now_playing_info<Msg>(mut fx: Effects<Msg>, info: NowPlayingInfo) {
+    let cmd = fx_cmd(UI_FX_NOW_PLAYING, info.title, info.artist, info.album)
+    cmd.d = info.artwork.clone()
+    cmd.f = info.duration_s
+    cmd.elapsed_s = info.elapsed_s
+    cmd.rate = info.rate
+    cmd.u = if info.playing { 1u32 } else { 0u32 }
     fx.cmds.push(move cmd)
 }
 
@@ -172,6 +230,13 @@ pub fn Effects.haptic<Msg>(mut fx: Effects<Msg>, kind: u32) {
 
 pub fn Effects.alert<Msg>(mut fx: Effects<Msg>, title: str, message: str) {
     fx_push_cmd(mut fx, UI_FX_ALERT, title, message, "", 0u32, Color.clear(), -1i64, -1i64)
+}
+
+/// A transient notice. Only pressing the button delivers the message.
+pub fn Effects.notice<Msg>(mut fx: Effects<Msg>, message: str, action_label: str, move on_action: Msg) {
+    let idx = fx.msgs.len().to_i64()
+    fx.msgs.push(move on_action)
+    fx_push_cmd(mut fx, UI_FX_NOTICE, message, action_label, "", 0u32, Color.clear(), idx, -1i64)
 }
 
 pub fn Effects.confirm<Msg>(mut fx: Effects<Msg>, title: str, message: str, confirm_label: str, move on_confirm: Msg) {

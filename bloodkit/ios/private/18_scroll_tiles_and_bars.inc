@@ -232,6 +232,7 @@
                       menuItems:menuItems menuItemCount:menuItemCount
                            tabs:tabs tabCount:tabCount
                         strings:strings stringsLen:stringsLen];
+    bk_notice_sync(bk_slot_get(self.bkHandle));
 }
 
 - (void)syncSheetHostedBars:(BKIOSHostedSheetVC *)svc

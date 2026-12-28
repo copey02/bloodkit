@@ -7,6 +7,7 @@ trap 'rm -rf "$dir"' EXIT
 cat > "$dir/test.m" <<'OBJC'
 #include <assert.h>
 #include <TargetConditionals.h>
+#include <sys/stat.h>
 #if TARGET_OS_MACCATALYST
 #define BK_IOS_NO_MAIN
 #import "ios/bloodkit_uikit.m"
@@ -217,15 +218,28 @@ static void delivery(BkWindowSlot *slot) {
     for (int later = 0; later <= 1; ++later) {
 #if TARGET_OS_MACCATALYST
         UISlider *slider = (id)volume.controlView;
+        [canvas onHostedControlTouchDown:volume.controlView];
         slider.value = 0.5002f;
         [canvas onHostedControlValueChanged:volume.controlView];
 #else
         NSSlider *slider = (id)volume.control;
+        ((BKMacFormSlider *)slider).trackingMouse = YES;
         slider.doubleValue = 0.50005;
         [canvas onHostedControlAction:slider];
 #endif
         ev = drainChange(canvas, 87, BK_NCTL_KIND_SLIDER);
-        assert(ev.x > 0.5f);
+        assert(ev.x > 0.5f && ev.c == 0);
+        float last = ev.x;
+#if TARGET_OS_MACCATALYST
+        [canvas onHostedControlTouchEnd:volume.controlView];
+        [canvas onHostedControlValueChanged:volume.controlView]; // UIKit's trailing repeat
+#else
+        assert([slider isKindOfClass:BKMacFormSlider.class]);
+        ((BKMacFormSlider *)slider).trackingMouse = NO;
+        [canvas onHostedControlAction:slider];
+#endif
+        ev = drainChange(canvas, 87, BK_NCTL_KIND_SLIDER);
+        assert(ev.c == 1 && ev.x == last);
         if (later) {
             level.value = ev.x;
             [canvas syncNativeControls:&level count:1 occluders:NULL occluderCount:0 strings:NULL stringsLen:0];
@@ -239,6 +253,35 @@ static void delivery(BkWindowSlot *slot) {
 #endif
         assert([canvas pollNativeControl:87 outValue:&value] == BK_NCTL_POLL_ACTIVE && value == level.value);
     }
+
+#if TARGET_OS_MACCATALYST
+    // A non-touch edit has no subsequent touch-up action.
+    ((UISlider *)volume.controlView).value = 0.6f;
+    [canvas onHostedControlValueChanged:volume.controlView];
+#else
+    [volume.control accessibilityPerformIncrement];
+#endif
+    ev = drainChange(canvas, 87, BK_NCTL_KIND_SLIDER);
+    assert(ev.c == 1 && ev.x > 0.5f);
+
+#if !TARGET_OS_MACCATALYST
+    // The same ID can go from a polled slider to a bound one and back. Only the bound class reports releases.
+    level.control_id = 89;
+    for (int pass = 0; pass < 4; ++pass) {
+        BOOL bound = pass % 2 != 0;
+        level.flags = bound ? events : 0;
+        level.value = 0.25 * pass;
+        [canvas syncNativeControls:&level count:1 occluders:NULL occluderCount:0 strings:NULL stringsLen:0];
+        Entry *swapped = [canvas valueForKey:@"hostedControls"][@89];
+        assert([swapped.control isKindOfClass:BKMacFormSlider.class] == bound);
+        assert(((NSSlider *)swapped.control).doubleValue == level.value);
+        [canvas syncNativeControls:&level count:1 occluders:NULL occluderCount:0 strings:NULL stringsLen:0];
+        assert([canvas valueForKey:@"hostedControls"][@89] == swapped); // Kept while nothing changes
+        if (!bound) continue;
+        [canvas onHostedControlAction:swapped.control];
+        assert(drainChange(canvas, 89, BK_NCTL_KIND_SLIDER).c == 1);
+    }
+#endif
 
     // Confirm can arrive a frame later. Even a very small step must
     // then reset to the model before the user makes the next increment.
@@ -283,12 +326,83 @@ static void delivery(BkWindowSlot *slot) {
     }
 }
 
+static BOOL isExcluded(NSURL *url) {
+    NSNumber *excluded = nil;
+    // A new URL, because each one caches the values it has read.
+    assert([[NSURL fileURLWithPath:url.path] getResourceValue:&excluded forKey:NSURLIsExcludedFromBackupKey error:nil]);
+    return excluded.boolValue;
+}
+
+static uint32_t exclude(NSString *path) {
+    return bk_exclude_from_backup((const uint8_t *)path.UTF8String, strlen(path.UTF8String));
+}
+
+/// Real files and directories in `dir` are excluded. Links and special files are refused and their targets kept.
+/// `prefix` is what goes before a name: nothing for app storage, or the path of `dir`.
+static void backupLinks(NSURL *dir, NSString *prefix) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *outside = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+    assert([fm createDirectoryAtURL:outside withIntermediateDirectories:NO attributes:nil error:nil]);
+    NSURL *target = [outside URLByAppendingPathComponent:@"target.json"];
+    assert([fm createFileAtPath:target.path contents:nil attributes:nil]);
+    NSURL *link = [dir URLByAppendingPathComponent:@"episode.json"];
+    for (NSURL *to in @[target, outside]) {
+        assert([fm createSymbolicLinkAtURL:link withDestinationURL:to error:nil]);
+        assert(!exclude([prefix stringByAppendingString:@"episode.json"]));
+        assert(!exclude([prefix stringByAppendingString:@"episode.json/"]));
+        assert(!isExcluded(to));
+        assert([fm removeItemAtURL:link error:nil]);
+    }
+    assert(mkfifo(link.fileSystemRepresentation, 0600) == 0);
+    assert(!exclude([prefix stringByAppendingString:@"episode.json"]));
+    assert([fm removeItemAtURL:link error:nil]);
+
+    assert([fm createFileAtPath:link.path contents:nil attributes:nil]);
+    assert(exclude([prefix stringByAppendingString:@"episode.json"]) == 1 && isExcluded(link));
+    NSURL *folder = [dir URLByAppendingPathComponent:@"episodes"];
+    assert([fm createDirectoryAtURL:folder withIntermediateDirectories:NO attributes:nil error:nil]);
+    assert(exclude([prefix stringByAppendingString:@"episodes"]) == 1 && isExcluded(folder));
+    assert([fm removeItemAtURL:link error:nil]);
+    assert([fm removeItemAtURL:folder error:nil]);
+    assert([fm removeItemAtURL:outside error:nil]);
+}
+
 int main(void) {
     @autoreleasepool {
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        const uint8_t *bytes = (const uint8_t *)path.UTF8String;
+        size_t len = strlen((const char *)bytes);
+        assert(!bk_exclude_from_backup(bytes, len));
+        assert([[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil]);
+        assert(bk_exclude_from_backup(bytes, len));
+        NSNumber *excluded = nil;
+        assert([[NSURL fileURLWithPath:path] getResourceValue:&excluded forKey:NSURLIsExcludedFromBackupKey error:nil]);
+        assert(excluded.boolValue);
+        assert([[NSFileManager defaultManager] removeItemAtPath:path error:nil]);
+        NSURL *own = [NSURL fileURLWithPath:path];
+        assert([[NSFileManager defaultManager] createDirectoryAtURL:own withIntermediateDirectories:NO attributes:nil error:nil]);
+        backupLinks(own, [path stringByAppendingString:@"/"]);
+        assert([[NSFileManager defaultManager] removeItemAtURL:own error:nil]);
         BkWindowSlot *slot = bk_slot_alloc();
         slot->is_headless = YES;
 #if !TARGET_OS_MACCATALYST
         [NSApplication sharedApplication];
+        // The command-line test has no bundle ID. Give it a private app data directory.
+        NSString *sub = NSUUID.UUID.UUIDString;
+        NSProcessInfo.processInfo.processName = sub;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSURL *base = [fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+        NSURL *dir = [base URLByAppendingPathComponent:sub isDirectory:YES];
+        NSURL *file = [dir URLByAppendingPathComponent:@"episode.json"];
+        const uint8_t name[] = "episode.json";
+        assert(bk_app_data_write(name, sizeof name - 1, NULL, 0));
+        assert(bk_exclude_from_backup(name, sizeof name - 1));
+        excluded = nil;
+        assert([file getResourceValue:&excluded forKey:NSURLIsExcludedFromBackupKey error:nil]);
+        assert(excluded.boolValue);
+        assert([fm removeItemAtURL:file error:nil]);
+        backupLinks(dir, @"");
+        assert([fm removeItemAtURL:dir error:nil]);
 #endif
         delivery(slot);
         Canvas *canvas = [[Canvas alloc] initWithFrame:CGRectZero];
@@ -316,7 +430,7 @@ int main(void) {
 OBJC
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
 flags=(-std=c23 -fobjc-arc -Wall -Wextra -Werror -Wno-c23-extensions -Ibloodkit/mac -Ibloodkit
-       "$dir/test.m" bloodkit/mac/bloodkit_{metal,audio}.m)
+       "$dir/test.m" bloodkit/mac/bloodkit_{metal,audio,net}.m)
 for fw in Foundation Metal QuartzCore CoreText CoreGraphics CoreImage IOSurface AVFoundation AVFAudio \
           UniformTypeIdentifiers UserNotifications ImageIO CoreMedia CoreVideo Security LocalAuthentication; do
     flags+=(-framework "$fw")
