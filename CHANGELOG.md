@@ -47,6 +47,7 @@ List only what is merged on main. Take the entry from the pull request's title.
 - 2026-12-27: Fit the navigation bar to the search field when the text size changes while an iPad app runs (#48)
 - 2026-12-27: Put a row's badge beside the value below its text at accessibility text sizes on iOS, so the title and subtitle
   have the whole width (#47)
+- 2026-12-27: Accept packages with a dot in their name, such as `notes.shots`, in `bk dev`, `run`, `build` and `archive`
 
 ## [0.5.0] - 2026-12-27
 

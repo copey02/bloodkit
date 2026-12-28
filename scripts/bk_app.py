@@ -257,7 +257,7 @@ def git_kit(root):
 # --- The workspace and its copy ---
 
 libc = ctypes.CDLL(None)
-PACKAGE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+PACKAGE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*")
 GIT_SOURCE = re.compile(r"source\s*:\s*\.(?:Git|Path)\s*\{[^{}]*\}\s*,?\s*")
 
 
