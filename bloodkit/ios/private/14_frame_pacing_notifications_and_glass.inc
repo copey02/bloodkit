@@ -574,6 +574,34 @@
     [self requestDisplayLinkWake:YES];
 }
 
+- (void)textSizeChanged {
+    // The navigation bar may get the new text size after this view.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf fitSearchBarToTextSize]; });
+}
+
+/// When the text size changes, UIKit gives an open search field another height but leaves the navigation bar and the page's
+/// inset as they are: larger text is squeezed into the old bar, and smaller text stands in a bar that is too high.
+- (void)fitSearchBarToTextSize {
+    if (!_isSubSurface && _hostedBars.multiSurface) return; // each page has a canvas that does this
+    UIViewController *page = _isSubSurface ? _bkOwnerVC : [_hostedBars activeContentViewController];
+    UINavigationController *nav = page.navigationController;
+    UISearchController *search = page.navigationItem.searchController;
+    if (!search || search.isActive || nav.topViewController != page || nav.navigationBarHidden || !nav.viewIfLoaded.window) return;
+    UINavigationBar *bar = nav.navigationBar;
+    UIScrollView *list = _primaryEdgeScroll;
+    for (BKIOSHostedScrollEntry *e in _hostedScrolls.allValues) {
+        if (e.scrollView == list && e.openBarHasSearch) e.openBar = [bar sizeThatFits:bar.bounds.size].height;
+    }
+    // A page that is scrolled down stays where it is: UIKit opens its bar to the right height on the way up. A field that is
+    // hidden at the top, as on iPhone until the page is pulled down, stays hidden.
+    if (list && list.contentOffset.y + list.adjustedContentInset.top > 1.0) return;
+    if (search.searchBar.bounds.size.height <= 1.0) return;
+    [bar sizeToFit];
+    [nav.view setNeedsLayout];
+    [nav.view layoutIfNeeded];
+}
+
 /// Whether the cursor is in the search field of one of the pages.
 - (BOOL)searchHasKeyboard {
     for (BKIOSCanvasView *sub in _subSurfaces.allValues) {

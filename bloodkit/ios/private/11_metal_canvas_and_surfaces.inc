@@ -300,6 +300,8 @@ static NSDictionary<NSString *, id<CAAction>> *bk_ios_no_layer_actions(void) {
         }
     }
 
+    [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class] withAction:@selector(textSizeChanged)];
+
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserver:self selector:@selector(onAppDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
     [nc addObserver:self selector:@selector(onAppWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
@@ -403,6 +405,7 @@ static NSDictionary<NSString *, id<CAAction>> *bk_ios_no_layer_actions(void) {
     [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
     [self addInteraction:[[UIContextMenuInteraction alloc] initWithDelegate:self]];
 
+    [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class] withAction:@selector(textSizeChanged)];
     return self;
 }
 

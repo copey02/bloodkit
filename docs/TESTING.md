@@ -62,6 +62,7 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 # A booted iOS Simulator
 ./scripts/test-ios-swipe-scroll-sim.sh            # Swipe rows, scroll, VoiceOver, and split selection
 ./scripts/test-ios-button-row-sim.sh --udid UDID  # Dynamic Type while the app runs
+./scripts/test-ios-search-text-size-sim.sh --udid UDID  # Dynamic Type and the search field. Needs an iPad simulator
 
 # UIKit on this Mac
 ./scripts/test-ios-host-catalyst.sh                 # Includes split collapse and compact multi-page navigation
