@@ -61,6 +61,8 @@ static Player *latest;
 static _Atomic BOOL live; // whether the session is active in the end
 #endif
 static BOOL playOK = YES;
+static _Atomic BOOL mainPlays; // main waits in `play` for a Play that ends on another thread
+static BOOL counts(void) { return NSThread.isMainThread || mainPlays; }
 // A slow step waits here until main has used the players.
 static dispatch_semaphore_t slowStarted, slowMayEnd;
 static _Atomic BOOL slowLoad, slowArtwork;
@@ -79,7 +81,7 @@ static void beSlow(void) {
 }
 - (BOOL)prepareToPlay { if (NSThread.isMainThread) prepares++; return YES; }
 - (BOOL)play {
-    if (NSThread.isMainThread) plays++;
+    if (counts()) plays++;
 #if TARGET_OS_IPHONE
     if (playOK) live = YES; // the real one activates the session if it isn't active
 #endif
@@ -111,7 +113,7 @@ static void leave(void) { inside--; }
 - (BOOL)setCategory:(NSString *)category error:(NSError **)error {
     CHECK([category isEqual:AVAudioSessionCategoryPlayback]);
     enter();
-    if (NSThread.isMainThread) categories++;
+    if (counts()) categories++;
     if (atomic_exchange(&slowCategory, NO)) beSlow();
     leave();
     return categoryOK;
@@ -140,7 +142,7 @@ static void leave(void) { inside--; }
     CHECK(active);
     enter();
     asked++;
-    if (NSThread.isMainThread) activations++;
+    if (counts()) activations++;
     if (atomic_exchange(&slowActivation, NO)) beSlow();
     if (atomic_exchange(&newsWhileActivating, NO))
         [NSNotificationCenter.defaultCenter postNotificationName:AVAudioSessionInterruptionNotification object:self
@@ -357,6 +359,26 @@ static void drain(void) {
     while (!done && until.timeIntervalSinceNow > 0)
         [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:until];
     CHECK(done);
+}
+
+#if TARGET_OS_IPHONE
+// Until the changes of the session that were asked for are done, and main has heard of them
+static void turnsEnd(void) {
+    dispatch_sync(bk_ios_session_queue(), ^{});
+    drain();
+}
+#endif
+
+// A Play from main, and what comes of it. On iOS it ends on the queue of the session.
+static void play(uint32_t pid) {
+#if TARGET_OS_IPHONE
+    mainPlays = YES;
+    bk_audio_play(pid);
+    turnsEnd();
+    mainPlays = NO;
+#else
+    bk_audio_play(pid);
+#endif
 }
 
 // Until no picture is on its way
@@ -621,7 +643,7 @@ static void playback(void) {
         wakes = 0;
         woken = 0;
         playOK = mode != 0;
-        bk_audio_play(pid);
+        play(pid);
         id<PlayerDelegate> delegate = player.delegate;
         player.isPlaying = NO;
         if (mode == 2) {
@@ -643,16 +665,16 @@ static void playback(void) {
         }
         if (mode == 0) bk_audio_close(openPlayer());
     }
-    bk_audio_play(pid);
+    play(pid);
     id<PlayerDelegate> old = player.delegate;
-    bk_audio_play(pid);
+    play(pid);
     [old audioPlayerDidFinishPlaying:player successfully:YES];
     CHECK(wakes == 1 && bk_audio_status(pid, NULL, NULL) == (BK_AUDIO_STATUS_VALID | BK_AUDIO_STATUS_PLAYING));
     old = player.delegate;
     bk_audio_stop(pid);
     [old audioPlayerDidFinishPlaying:player successfully:YES];
     CHECK(wakes == 1 && bk_audio_status(pid, NULL, NULL) == BK_AUDIO_STATUS_VALID);
-    bk_audio_play(pid);
+    play(pid);
     old = player.delegate;
     bk_audio_close(pid);
     [old audioPlayerDidFinishPlaying:player successfully:YES];
@@ -663,7 +685,7 @@ static void seekBeforeDelivery(void) {
     uint32_t pid = openPlayer();
     Player *player = latest;
     wakes = 0;
-    bk_audio_play(pid);
+    play(pid);
     for (int i = 0; i < 2; i++) {
         id<PlayerDelegate> delegate = player.delegate;
         CHECK(delegate != nil);
@@ -693,16 +715,16 @@ static void sessionTests(void) {
     categoryOK = NO;
     uint32_t pid = openPlayer();
     Player *playing = latest;
-    bk_audio_play(pid);
+    play(pid);
     CHECK(categories > 0 && !activations && !plays && wakes == 1 && !bk_audio_status(pid, NULL, NULL));
     int before = categories;
     categoryOK = YES;
     activeOK = NO;
-    bk_audio_play(pid);
+    play(pid);
     CHECK(categories == before + 1 && activations == 1 && !plays && wakes == 2);
     bk_audio_close(openPlayer());
     activeOK = YES;
-    bk_audio_play(pid);
+    play(pid);
     CHECK(categories == before + 1 && activations == 2 && plays == 1);
     id<PlayerDelegate> delegate = playing.delegate;
     uint32_t other = openPlayer();
@@ -723,11 +745,11 @@ static void sessionTests(void) {
     CHECK(!bk_audio_status(pid, NULL, NULL) && !bk_audio_status(other, NULL, NULL));
     CHECK(!playing.isPlaying && !playing.delegate && !latest.delegate);
     [delegate audioPlayerDidFinishPlaying:playing successfully:YES];
-    bk_audio_play(pid);
+    play(pid);
     CHECK(plays == 1 && activations == 2 && categories == before && events == 3 && wakes == 3);
     pid = openPlayer();
     CHECK(plays == 1 && activations == 2 && categories == before);
-    bk_audio_play(pid);
+    play(pid);
     CHECK(categories == before + 1 && activations == 3 && plays == 2);
     bk_audio_close(pid);
 }
@@ -775,7 +797,7 @@ static void ownSession(void) {
 
     // A player beside it keeps the app's mode, and one window hears each thing once
     uint32_t pid = openPlayer();
-    bk_audio_play(pid);
+    play(pid);
     CHECK(categories == 3 && activations == 5);
     notify(AVAudioSessionInterruptionNotification, began);
     CHECK(events == 5);
@@ -822,7 +844,7 @@ static void ownSession(void) {
     int before = categories;
     chosen = nil;
     pid = openPlayer();
-    bk_audio_play(pid);
+    play(pid);
     CHECK(categories == before + 1 && !chosen);
     notify(AVAudioSessionInterruptionNotification, ended);
     CHECK(!events);
@@ -831,13 +853,17 @@ static void ownSession(void) {
     events = 0;
     for (uint32_t mode = 0; mode < 4; mode++) CHECK(bk_audio_session_set(mode) == 1);
     CHECK(!bk_audio_session_set(4) && !events);
+    for (uint32_t mode = 0; mode < 4; mode++) bk_audio_session_request(11, mode);
+    CHECK(!events);
+    bk_audio_session_request(11, 4);
+    CHECK(events == 1 && command == BK_MEDIA_EV_SESSION_LOST && target == 11);
 #endif
 }
 
 static void destroyOwner(void) {
     window = 71;
     uint32_t pid = openPlayer();
-    bk_audio_play(pid);
+    play(pid);
     BKAudioPlayerSlot *slot = g_audioSlots[@(pid)];
     Player *player = latest;
     bk_media_commands_enable(window, BK_MEDIA_CMD_ALL);
@@ -863,7 +889,7 @@ static void destroyOwner(void) {
     bk_audio_session_event(BK_MEDIA_EV_INTERRUPTION_BEGAN, 0);
     CHECK(events == 1 && target == 72);
 #endif
-    bk_audio_play(pid);
+    play(pid);
     events = wakes = 0;
 #if TARGET_OS_IPHONE
     window = 0; // UIKit has already detached its canvas.
@@ -879,7 +905,7 @@ static void destroyOwner(void) {
     CHECK(!events && !wakes);
     // Play rebinds it even before the next window is up. The end then wakes the default window.
     window = 0;
-    bk_audio_play(pid);
+    play(pid);
     window = 73;
     [player.delegate audioPlayerDidFinishPlaying:player successfully:YES];
     CHECK(wakes == 1 && !woken);
@@ -1045,6 +1071,82 @@ static void sessionOrder(void) {
     drain();
     CHECK(events == 1 && command == BK_MEDIA_EV_INTERRUPTION_BEGAN);
 
+    // Play on main comes back too. The player counts as playing until iOS has answered, or something else came first.
+    for (int i = 0; i < 6; i++) {
+        CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1);
+        song = openPlayer();
+        player = latest;
+        wakes = 0;
+        activeOK = i != 1;
+        slowActivation = YES;
+        slowStarted = dispatch_semaphore_create(0);
+        slowMayEnd = dispatch_semaphore_create(0);
+        bk_audio_play(song);
+        CHECK(!dispatch_semaphore_wait(slowStarted, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) && !player.isPlaying);
+        CHECK(bk_audio_status(song, NULL, NULL) == (BK_AUDIO_STATUS_VALID | BK_AUDIO_STATUS_PLAYING));
+        if (i == 2) bk_audio_pause(song);
+        if (i == 3) bk_audio_stop(song);
+        if (i == 4) bk_audio_close(song);
+        if (i == 5) bk_audio_session_request(77, BK_AUDIO_SESSION_INACTIVE);
+        if (i == 2 || i == 3) CHECK(bk_audio_status(song, NULL, NULL) == BK_AUDIO_STATUS_VALID);
+        dispatch_semaphore_signal(slowMayEnd);
+        turnsEnd();
+        CHECK(player.isPlaying == (i == 0) && wakes == (i == 1)); // a refusal wakes the app
+        uint32_t then[] = {BK_AUDIO_STATUS_VALID | BK_AUDIO_STATUS_PLAYING, 0, BK_AUDIO_STATUS_VALID, BK_AUDIO_STATUS_VALID, 0, BK_AUDIO_STATUS_VALID};
+        CHECK(bk_audio_status(song, NULL, NULL) == then[i] && live == (i != 1 && i != 5));
+        activeOK = YES;
+        bk_audio_close(song);
+    }
+    // Pause and Play again before iOS has answered: one song, and it plays
+    song = openPlayer();
+    player = latest;
+    bk_audio_play(song);
+    bk_audio_pause(song);
+    bk_audio_play(song);
+    CHECK(bk_audio_status(song, NULL, NULL) & BK_AUDIO_STATUS_PLAYING);
+    turnsEnd();
+    CHECK(player.isPlaying && bk_audio_status(song, NULL, NULL) == (BK_AUDIO_STATUS_VALID | BK_AUDIO_STATUS_PLAYING));
+    bk_audio_close(song);
+
+    // A request comes back while iOS is still busy with it, and only a refusal is told
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1);
+    events = 0;
+    slowActivation = YES;
+    slowStarted = dispatch_semaphore_create(0);
+    slowMayEnd = dispatch_semaphore_create(0);
+    bk_audio_session_request(77, BK_AUDIO_SESSION_PLAYBACK);
+    CHECK(!dispatch_semaphore_wait(slowStarted, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) && !g_iosSessionUsed);
+    bk_audio_session_request(77, BK_AUDIO_SESSION_SPOKEN_AUDIO); // behind it, and it stays
+    dispatch_semaphore_signal(slowMayEnd);
+    turnsEnd();
+    CHECK(live && g_iosSessionMode == BK_AUDIO_SESSION_SPOKEN_AUDIO && !events);
+    activeOK = NO;
+    bk_audio_session_request(77, BK_AUDIO_SESSION_PLAYBACK);
+    turnsEnd();
+    CHECK(events == 1 && command == BK_MEDIA_EV_SESSION_LOST && target == 77 && g_iosSessionMode == BK_AUDIO_SESSION_SPOKEN_AUDIO);
+    activeOK = YES;
+    endRefusals = 1;
+    bk_audio_session_request(77, BK_AUDIO_SESSION_INACTIVE);
+    turnsEnd();
+    CHECK(events == 1 && g_iosSessionUsed && live); // the session is still the app's
+    bk_audio_session_request(77, BK_AUDIO_SESSION_INACTIVE);
+    turnsEnd();
+    CHECK(events == 1 && !g_iosSessionUsed && !live);
+    // The app gave it up again before iOS had answered. The other way round the activation stays.
+    for (int i = 0; i < 2; i++) {
+        bk_audio_session_request(77, i ? BK_AUDIO_SESSION_INACTIVE : BK_AUDIO_SESSION_PLAYBACK);
+        bk_audio_session_request(77, i ? BK_AUDIO_SESSION_PLAYBACK : BK_AUDIO_SESSION_INACTIVE);
+        turnsEnd();
+        CHECK(events == 1 && live == i && g_iosSessionUsed == i);
+    }
+    // One that waits takes its turn before a call that comes later
+    bk_audio_session_request(77, BK_AUDIO_SESSION_AMBIENT);
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_SPOKEN_AUDIO) == 1 && g_iosSessionMode == BK_AUDIO_SESSION_SPOKEN_AUDIO);
+    bk_audio_session_request(77, BK_AUDIO_SESSION_PLAYBACK);
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1 && !live);
+    turnsEnd();
+    CHECK(events == 1 && !live);
+
     // All at once: whatever the order, the last INACTIVE leaves nothing active
     for (int round = 0; round < 50; round++) {
         for (int t = 0; t < 3; t++)
@@ -1115,7 +1217,7 @@ static void threads(int rounds) {
         void (*end)(uint32_t) = halt[i];
         duringSlow(&slowActivation, ^{ bk_audio_play(song); }, ^{ end(song); });
         CHECK(!silent.isPlaying && bk_audio_status(song, NULL, NULL) == (i ? BK_AUDIO_STATUS_VALID : 0u));
-        bk_audio_play(song);
+        play(song);
         CHECK(silent.isPlaying == (i > 0));
         bk_audio_close(song);
     }
@@ -1137,10 +1239,10 @@ static void threads(int rounds) {
     uint32_t pid = openPlayer();
     playOK = NO;
     wakes = 0;
-    bk_audio_play(pid);
+    play(pid);
     CHECK(wakes == 1);
     playOK = YES;
-    bk_audio_play(pid);
+    play(pid);
     [latest.delegate audioPlayerDidFinishPlaying:latest successfully:YES];
     CHECK(wakes == 2);
 #if TARGET_OS_IPHONE

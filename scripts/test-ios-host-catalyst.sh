@@ -43,11 +43,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KIT="$ROOT/bloodkit"
+. "$ROOT/scripts/lib-local-lock.sh"
+bk_heavy_lock test-ios-host-catalyst.sh
+trap 'bk_heavy_unlock' EXIT
 if [[ "${1:-}" == "--build-only" ]]; then
     DIR="$2"; mkdir -p "$DIR"
 else
     DIR="$(mktemp -d /tmp/bk_ios_host.XXXXXX)"
-    trap 'rm -rf "$DIR"' EXIT
+    trap 'rm -rf "$DIR"; bk_heavy_unlock' EXIT
 fi
 APP="$DIR/BKHostTest.app"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS"

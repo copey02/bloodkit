@@ -1,0 +1,97 @@
+#!/bin/sh
+# Sourced by the heavy local tests, so that agents working beside each other queue instead of building all at once.
+#
+#   . scripts/lib-local-lock.sh
+#   bk_heavy_lock "my gate"            # waits for its turn
+#   trap 'bk_heavy_unlock' EXIT
+#   ./scripts/test-bk-cli.sh & ./scripts/test-now-playing.sh & wait     # these don't queue: this process has the lock
+#
+# The holder exports BK_HEAVY_LOCK_OWNER, its PID. A script that finds the lock held by that live process runs at once and
+# leaves the lock alone. Everyone else waits. The lock of a process that is gone is taken over.
+#
+# BK_NO_LOCK=1 or CI turns it off. BK_LOCK_TIMEOUT is how many seconds to wait, two hours by default.
+# BK_HEAVY_LOCK_DIR is another place for the lock, for tests.
+
+_bk_lock_dir="${BK_HEAVY_LOCK_DIR:-/tmp/bloodkit-heavy.lock}"
+
+_bk_lock_read() { cat "$_bk_lock_dir/$1" 2>/dev/null || true; }
+
+# When a process started. With it, another process that got the PID of a dead holder isn't taken for the holder.
+_bk_lock_started() {
+    # On Linux ps works the time out again at each call, and it can be a second off.
+    if [ -r "/proc/$1/stat" ]; then sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d ' ' -f 20
+    else LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null || true; fi
+}
+
+_bk_lock_alive() {  # _bk_lock_alive <pid>: is it the live process that took the lock?
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    _bk_lock_now="$(_bk_lock_started "$1")"
+    # kill can't signal another user's process, but ps sees it.
+    if [ -z "$_bk_lock_now" ]; then kill -0 "$1" 2>/dev/null; return; fi
+    _bk_lock_then="$(_bk_lock_read started)"
+    [ -z "$_bk_lock_then" ] || [ "$_bk_lock_now" = "$_bk_lock_then" ]
+}
+
+_bk_lock_stale() {  # _bk_lock_stale <pid it names>
+    if [ -n "$1" ]; then ! _bk_lock_alive "$1"; return; fi
+    # Without a PID its holder is writing it right now, or was killed before it could.
+    [ -n "$(find "$_bk_lock_dir" -prune -mmin +1 2>/dev/null)" ]
+}
+
+_bk_lock_recover() {  # _bk_lock_recover <pid it named>
+    # One at a time, and it looks again: another waiter may have replaced the stale lock with its own.
+    if ! mkdir "$_bk_lock_dir.recover" 2>/dev/null; then
+        if [ -n "$(find "$_bk_lock_dir.recover" -prune -mmin +1 2>/dev/null)" ]; then rmdir "$_bk_lock_dir.recover" 2>/dev/null || true; fi
+        return 0
+    fi
+    if [ -d "$_bk_lock_dir" ] && [ "$(_bk_lock_read pid)" = "$1" ] && _bk_lock_stale "$1"; then
+        echo "Removing the heavy-test lock of ${1:-a process} that is gone." >&2
+        rm -rf "$_bk_lock_dir" || true
+    fi
+    rmdir "$_bk_lock_dir.recover" 2>/dev/null || true
+}
+
+bk_heavy_lock() {  # bk_heavy_lock <name to show to those who wait>
+    if [ "${BK_NO_LOCK:-}" = 1 ]; then return 0; fi
+    case "${CI:-}" in ''|0|false) ;; *) return 0 ;; esac
+
+    if [ -n "${BK_HEAVY_LOCK_OWNER:-}" ] && [ "$BK_HEAVY_LOCK_OWNER" = "$(_bk_lock_read pid)" ] \
+        && _bk_lock_alive "$BK_HEAVY_LOCK_OWNER"; then
+        return 0
+    fi
+    unset BK_HEAVY_LOCK_OWNER
+
+    _bk_lock_since="$(date +%s)" _bk_lock_said=""
+    while :; do
+        if mkdir "$_bk_lock_dir" 2>/dev/null; then
+            # The PID comes last. Whoever reads it finds the rest.
+            { _bk_lock_started "$$" > "$_bk_lock_dir/started" && echo "${1:-$0}" > "$_bk_lock_dir/name" \
+                && echo "$$" > "$_bk_lock_dir/pid"; } 2>/dev/null || true
+            if [ "$(_bk_lock_read pid)" = "$$" ]; then
+                BK_HEAVY_LOCK_OWNER="$$"; export BK_HEAVY_LOCK_OWNER
+                if [ -n "$_bk_lock_said" ]; then echo "Got the heavy-test lock." >&2; fi
+                return 0
+            fi
+        fi
+        _bk_lock_pid="$(_bk_lock_read pid)"
+        if [ -d "$_bk_lock_dir" ] && _bk_lock_stale "$_bk_lock_pid"; then _bk_lock_recover "$_bk_lock_pid"; fi
+
+        _bk_lock_waited=$(($(date +%s) - _bk_lock_since))
+        if [ "$_bk_lock_waited" -ge "${BK_LOCK_TIMEOUT:-7200}" ]; then
+            echo "Gave up on the heavy-test lock $_bk_lock_dir after $_bk_lock_waited s. PID ${_bk_lock_pid:-unknown} has it ($(_bk_lock_read name)). BK_NO_LOCK=1 runs without it." >&2
+            return 75
+        fi
+        # Once a minute, so a log shows that this is a queue and not a hang.
+        if [ "$_bk_lock_said" != "$((_bk_lock_waited / 60))" ] && [ -n "$_bk_lock_pid" ]; then
+            _bk_lock_said="$((_bk_lock_waited / 60))"
+            echo "Queued behind $(_bk_lock_read name) (PID $_bk_lock_pid) for the heavy-test lock, $_bk_lock_waited s so far. BK_NO_LOCK=1 skips the queue." >&2
+        fi
+        sleep 1
+    done
+}
+
+# Only the process that took the lock gives it back. In every other one this does nothing.
+bk_heavy_unlock() {
+    if [ "${BK_HEAVY_LOCK_OWNER:-}" = "$$" ] && [ "$(_bk_lock_read pid)" = "$$" ]; then rm -rf "$_bk_lock_dir"; fi
+    if [ "${BK_HEAVY_LOCK_OWNER:-}" = "$$" ]; then unset BK_HEAVY_LOCK_OWNER; fi
+}

@@ -45,7 +45,8 @@ Run only one build at a time in each workspace.
 **Don't submit rebuilt `.metallib` files unless you meant to change
 [`liquid_glass.metal`](bloodkit/shaders/liquid_glass.metal).** Different Xcode versions produce different bytes from the
 same source, so a rebuild without a source change only adds noise. If you ran `./bin/bk shaders` by accident, restore the
-three `.metallib` files and [`compiled.sha256`](bloodkit/shaders/compiled.sha256) before you commit.
+three `.metallib` files and [`compiled.sha256`](bloodkit/shaders/compiled.sha256) before you commit. The command stops by
+itself if your Metal compiler isn't the one in [`metal-version.txt`](bloodkit/shaders/metal-version.txt).
 
 If you did change the shader source, run `./bin/bk shaders`, commit the source, the three `.metallib` files, and
 `compiled.sha256` together, and mention your Xcode version in the pull request. Maintainers verify shader binaries and

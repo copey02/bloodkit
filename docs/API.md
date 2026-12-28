@@ -263,7 +263,7 @@ On iOS, windows that own an `AudioPlayer` receive `InterruptionBegan`, `Interrup
 
 ### Your own audio engine
 
-An app that plays through `AudioQueue` or `AVAudioEngine` instead of `AudioPlayer` activates the audio session before each start of the engine, also when it resumes. The thread that starts the engine calls `bloodkit.audio_session_set(mode) -> bool`, and starts it only after `true`. This also goes for an app that starts it in `on`, declared as `on(...) needs { bloodkit.BkHost }`. Don't use `fx.audio_session(mode)` there: like all effects it runs after `on` has returned, so the engine would start before the session is active. It suits changes that no engine start in the same `on` depends on, such as `.Inactive` after the engine has stopped.
+An app that plays through `AudioQueue` or `AVAudioEngine` instead of `AudioPlayer` activates the audio session before each start of the engine, also when it resumes. The thread that starts the engine calls `bloodkit.audio_session_set(mode) -> bool`, and starts it only after `true`. Prefer a worker: the call waits for iOS, which can take long, and in `on` the app stands still until it answers. An app that starts the engine in `on` all the same declares it as `on(...) needs { bloodkit.BkHost }`. Don't use `fx.audio_session(mode)` there: like all effects it runs after `on` has returned, and it doesn't wait for iOS, so the engine would start before the session is active. It suits changes that no engine start in the same `on` depends on, such as `.Inactive` after the engine has stopped.
 
 | `AudioSessionMode` | Use |
 |---|---|

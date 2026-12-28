@@ -2080,6 +2080,9 @@ uint32_t bk_audio_status(uint32_t player_id, double *out_elapsed, double *out_du
 // wins over an activation that began before it, which then returns 0. Returns 1 on success, and always 1 on macOS, which has no
 // audio session. A failure leaves the mode as it was.
 uint32_t bk_audio_session_set(uint32_t mode);
+// Main thread. The same without waiting for iOS, which can take long. If it refuses to activate, or the mode is unknown, the
+// window gets BK_MEDIA_EV_SESSION_LOST. An activation that a later INACTIVE overtook tells nothing.
+void     bk_audio_session_request(uint64_t handle, uint32_t mode);
 
 // `artwork` is a file path or an http(s) address of up to 20 MiB. It loads in the background, at most 1024 pixels wide and high,
 // and joins the metadata when it is there.

@@ -20,8 +20,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+. "$ROOT/scripts/lib-local-lock.sh"
+bk_heavy_lock test-dev-loop.sh
 # A folder with a space and an accent, as people have them.
-TMP="$(cd "$(mktemp -d /tmp/bk_dev_loop_test.XXXXXX)" && pwd -P)"
+TMP="$(mktemp -d /tmp/bk_dev_loop_test.XXXXXX)"; TMP="$(cd "$TMP" && pwd -P)"
 APP="$TMP/Mes été apps/app"
 SRC="$APP/dev_loop_test/src"
 DEV="$APP/build/.dev/mac-dev_loop_test"
@@ -67,6 +69,7 @@ cleanup() {
         xcrun simctl uninstall "$SIM_UDID" "$TEST_BUNDLE" 2>/dev/null || true
     fi
     rm -rf "$TMP"
+    bk_heavy_unlock
 }
 trap cleanup EXIT
 export BLOOD_CACHE_DIR="$TMP/blood-cache"

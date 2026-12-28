@@ -382,6 +382,26 @@ static int barAt(const Lines *l) {
     return -1;
 }
 
+static BOOL g_takeTimes; // drawables say no time, as on a virtual display
+static atomic_bool g_sawTime; // this display gives times
+static IMP g_presentedTime;
+static CFTimeInterval presentedTime(id self, SEL cmd) {
+    CFTimeInterval t = ((CFTimeInterval (*)(id, SEL))g_presentedTime)(self, cmd);
+    if (g_takeTimes) return 0.0;
+    if (t > 0.0) g_sawTime = true;
+    return t;
+}
+static void watchTimes(void) {
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.device = MTLCreateSystemDefaultDevice();
+    layer.drawableSize = CGSizeMake(8, 8);
+    id<CAMetalDrawable> d = [layer nextDrawable];
+    Method m = d ? class_getInstanceMethod(object_getClass(d), @selector(presentedTime)) : NULL;
+    if (!m) { say(NO, @"no presentedTime on a drawable"); return; }
+    g_presentedTime = method_getImplementation(m);
+    class_replaceMethod(object_getClass(d), @selector(presentedTime), (IMP)presentedTime, method_getTypeEncoding(m));
+}
+
 /// Controls stand still, and something drawn moves on: the frames go back to the Metal layer's drawables, and no picture may
 /// show a frame from before, or stop for long. Nor may the window's edge change: the covered Metal layer waits just outside.
 static void wayBack(NSString *where, Page *p) {
@@ -430,7 +450,12 @@ static void wayBack(NSString *where, Page *p) {
     double maximum = windowOf(p).screen.maximumFramesPerSecond;
     say(advances > 15 && still < 0.25 && hz < maximum * 1.3, [NSString stringWithFormat:@"%@, hand-back: %d advances at %.1f fps on a %.0f Hz display", where, advances, hz, maximum]);
     say(back == 0 && ghosts == 0 && edges == 0 && shots > 30, [NSString stringWithFormat:@"%@, after the scroll: an older frame came back in %d of %d pictures and lay under the new one in %d; something stood at the edge in %d; the longest stop was %.0f ms", where, back, shots, ghosts, edges, still * 1000.0]);
-    say(metal.superlayer && !metal.hidden && CGRectEqualToRect(metal.frame, metal.superlayer.bounds), [where stringByAppendingString:@", after the scroll: frames go to the Metal layer again"]);
+    BOOL returned = metal.superlayer && !metal.hidden && CGRectEqualToRect(metal.frame, metal.superlayer.bounds);
+    // A display that gave times before has only lost these drawables, and the Metal layer may still hold an old picture.
+    // The same goes for a window that other windows cover.
+    BOOL visible = (windowOf(p).occlusionState & NSWindowOcclusionStateVisible) != 0;
+    if (g_takeTimes && (g_sawTime || !visible)) say(!returned, [NSString stringWithFormat:@"%@, after the scroll: the Metal layer stays covered (%s)", where, visible ? "visible" : "not visible"]);
+    else say(returned, [where stringByAppendingString:@", after the scroll: frames go to the Metal layer again"]);
 }
 
 /// Memory of this process that macOS may not take back, in MiB.
@@ -513,15 +538,28 @@ int main(void) {
         method_setImplementation(class_getInstanceMethod(NSPopover.class, @selector(showRelativeToRect:ofView:preferredEdge:)), (IMP)showPopover);
         method_setImplementation(class_getInstanceMethod(NSPopover.class, @selector(isShown)), (IMP)popoverShown);
         method_setImplementation(class_getInstanceMethod(NSPopover.class, @selector(close)), (IMP)closePopover);
+        watchTimes();
         for (g_scale = 1.0; g_scale <= 2.0; g_scale += 1.0) {
             method_setImplementation(m, (IMP)scaleOf); // both, whatever the display is
             NSString *at = [NSString stringWithFormat:@"%.0fx", g_scale];
             Page p[2] = { openPage("Together", 600, 560) };
             turnFor(0.8, p, 1, NO);
             checkRetry(at, &p[0]);
-            scroll(at, p, 1, NO);
-            wayBack(at, &p[0]);
-            turnFor(0.5, p, 1, NO);
+            for (int times = g_scale > 1.5; times < 2; times++) { // first without, before this display has given one
+                g_takeTimes = !times;
+                NSString *how = times ? at : [at stringByAppendingString:@", a display that gives no times"];
+                scroll(how, p, 1, NO);
+                wayBack(how, &p[0]);
+                turnFor(0.5, p, 1, NO);
+            }
+            if (g_scale > 1.5) {
+                g_takeTimes = YES;
+                NSString *lost = [at stringByAppendingString:@", drawables that got lost"];
+                scroll(lost, p, 1, NO);
+                wayBack(lost, &p[0]);
+                g_takeTimes = NO;
+                turnFor(0.8, p, 1, YES);
+            }
             if (g_scale > 1.5) {
                 p[0].offset = 0.0;
                 g_bare = YES;

@@ -24,6 +24,73 @@ always pass `--app` (e.g. `./bin/bk dev mac --app examples/rows100k`).
 
 CI retries jobs that never got a hosted runner. To turn that off, run `gh workflow disable retry-runner-timeout.yml`.
 
+## Before you push
+
+`./bin/bk check` also catches what used to fail only in CI:
+
+- **Privacy APIs** (`scripts/test-privacy-apis.py`): native source that calls an Apple API the privacy manifest doesn't
+  declare, such as `systemUptime`. `test-ios-archive.sh` refuses the same list in the finished app.
+- **Event dispatch** (`scripts/test-event-dispatch.py`): an event that a host or Blood doesn't handle.
+- **Public struct literals** (`examples/log/src/public_literals_tests.blood`): a private field, or a new one without a default,
+  in a struct that apps write as a literal. BloodKit's own tests can't see that, because they are in the same package.
+- **Metal version**: `bloodkit/shaders/metal-version.txt` names the compiler that made the committed shader libraries, the
+  one in CI. `./bin/bk shaders` stops with any other. `bk check` only wants the file to be there, so it passes on any Xcode.
+  To move to a new Xcode, change `DEVELOPER_DIR` in `ci.yml`, run `BK_UPDATE_METAL_VERSION=1 ./bin/bk shaders`, and commit the
+  libraries, `compiled.sha256` and `metal-version.txt` together.
+
+### What CI runs
+
+A push to `main`, the weekly run and a manual run check everything. A pull request gets the heaviest mode that one of its
+files needs, and a file the list doesn't know counts as code:
+
+| Mode | Files | Runs |
+|---|---|---|
+| `docs` | Guides, `docs/`, `skills/`, issue templates | Ubuntu: `VERSION`, changelog and README agree |
+| `bench`, `meta` | `Benchmarks/`, `VERSION`, the retry workflow, and local tests that CI doesn't run | Also on Ubuntu: syntax, the workflow's own test, event dispatch, privacy APIs, the lock, benchmark reports |
+| `tools` | `bin/bk`, the build and dev scripts | Also a Mac: `test-bk-cli.sh`, and the archive or shaders if their scripts changed |
+| `code` | Everything else | Also a Mac: types, tests, native code, and the builds that the files need |
+
+`./scripts/test-ci-workflow.py --print` shows the mode for typical changes, and fails if `ci-ok` would let a wrong result pass.
+
+### One heavy test at a time
+
+`test-bk-cli.sh`, `test-dev-loop.sh`, `test-ios-archive.sh`, `test-ios-host-catalyst.sh` and `test-now-playing.sh` share a lock
+on each Mac, `/tmp/bloodkit-heavy.lock`. A second one says who it is queued behind, and gives up after two hours
+(`BK_LOCK_TIMEOUT` in seconds). `BK_NO_LOCK=1` goes past it, and CI doesn't use it. A lock whose process is gone is taken over.
+
+A runner can take the lock once for a whole gate. Its children see `BK_HEAVY_LOCK_OWNER` and run side by side:
+
+```sh
+#!/bin/bash
+. scripts/lib-local-lock.sh
+bk_heavy_lock "release gate" || exit
+trap 'bk_heavy_unlock' EXIT
+./scripts/test-ios-archive.sh --quick & archive=$!
+./scripts/test-now-playing.sh & player=$!
+bad=0
+wait "$archive" || bad=1
+wait "$player" || bad=1
+exit "$bad"
+```
+
+## Tiered review
+
+- **Tier 1**: docs, tests, scripts, small fixes, and shader libraries rebuilt from an unchanged `.metal` source.
+  `./bin/bk check` and CI are enough.
+- **Tier 2**: any change to a `.metal` source, native host behavior, or public API. Also run `./bin/bk check --all` and the
+  focused tests of that area, and have somebody else look at it.
+
+A code commit that comes after the full gate runs its area's tests again, however small it is.
+
+### Before you hand over a UI change
+
+- [ ] Narrow: `199 pt`, an iPhone Duo closed and in landscape, and `375 pt` in portrait
+- [ ] Dynamic Type at AX Medium and AX XXXL
+- [ ] Long labels on actions and buttons
+- [ ] Right to left
+- [ ] VoiceOver: `accessibilityLabel` has the whole text, also where the screen shortens it
+- [ ] `./scripts/test-ios-archive.sh --quick` after any change to native code
+
 ## Look at an app
 
 ```sh

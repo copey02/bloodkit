@@ -15,8 +15,10 @@ case "${1:-}" in
 esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
-TMP="$(cd "$(mktemp -d /tmp/bk_archive_test.XXXXXX)" && pwd -P)"
-trap 'rm -rf "$TMP"' EXIT
+. "$ROOT/scripts/lib-local-lock.sh"
+bk_heavy_lock test-ios-archive.sh
+TMP="$(mktemp -d /tmp/bk_archive_test.XXXXXX)"; TMP="$(cd "$TMP" && pwd -P)"
+trap 'rm -rf "$TMP"; bk_heavy_unlock' EXIT
 export BLOOD_CACHE_DIR="$TMP/blood-cache" TMPDIR="$TMP"
 unset CODESIGN_IDENTITY
 PASSED=0
