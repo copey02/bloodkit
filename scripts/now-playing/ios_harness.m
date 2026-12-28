@@ -208,6 +208,15 @@ static void run(void) {
     check(moves && over && stops && says(@""), @"a finger that was on the slider when the song changed moves nothing in the next one");
     onMain(^{ moves = drag(f); let_go(f); });
     check(moves && says(@" Song 110"), @"and the next finger does");
+    rest(1.3); // the slider waits that long for the app to follow a seek
+    command("forget");
+    moves = until(1.0, ^BOOL{ return at(@"at") == 10.0; });
+    onMain(^{ moves = moves && drag(f); });
+    command("art green.png");
+    BOOL drawn = until(3.0, ^{ return shows(1); });
+    onMain(^{ over = at(@"held") == 1.0 && fabs(at(@"at") - 110.0) < 0.5; let_go(f); });
+    check(moves && drawn && over && says(@" Song 110"), @"a picture that comes for the same song leaves the finger on the slider alone");
+    command("art red.png");
     command("forget");
 
     // The picture, while iOS allows no work on the GPU
