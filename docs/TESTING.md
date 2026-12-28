@@ -22,6 +22,8 @@ The repository defaults to `examples/rows100k` for `./bin/bk build` and `./bin/b
 `--bundle-id` for a different example (`examples/log` or `examples/player`). For `./bin/bk dev` inside the repository,
 always pass `--app` (e.g. `./bin/bk dev mac --app examples/rows100k`).
 
+CI retries jobs that never got a hosted runner. To turn that off, run `gh workflow disable retry-runner-timeout.yml`.
+
 ## Look at an app
 
 ```sh
