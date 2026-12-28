@@ -141,6 +141,9 @@ Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `ac
 ./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # .xcarchive with a dSYM, needs a 1024x1024 PNG or a .icon
 ```
 
+`bk archive ios` is experimental (#7): offline `.xcarchive` creation works, while `--export` and `--upload` remain
+experimental until end-to-end App Store Connect processing is verified.
+
 `run ios` boots the selected simulator if needed. `./bin/bk dev ios --udid UDID` needs one already running. Find its ID with `./bin/bk doctor`.
 To try a BloodKit change in an app, add `--bloodkit DIR` with the folder of a clone. An app that takes BloodKit from Git runs the `bk` of a clone. Archives need that clone clean and at the revision in the app's `package.lock`; other commands warn.
 Run one `blood build` at a time in each workspace. In the repository, `./bin/bk dev` needs `--app`.

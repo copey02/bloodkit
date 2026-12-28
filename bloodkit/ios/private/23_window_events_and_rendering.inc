@@ -123,9 +123,6 @@ void bk_window_set_appearance(uint64_t handle, uint32_t mode) {
     else win.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
 }
 
-void bk_window_close(uint64_t handle) { (void)handle; }
-void bk_window_miniaturize(uint64_t handle) { (void)handle; }
-void bk_window_zoom(uint64_t handle) { (void)handle; }
 void bk_window_start_drag(uint64_t handle) { (void)handle; }
 void bk_window_titlebar_double_click(uint64_t handle) { (void)handle; }
 void bk_window_toggle_fullscreen(uint64_t handle) { (void)handle; }

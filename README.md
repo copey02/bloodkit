@@ -131,9 +131,10 @@ cd ../my-app
 `bk.json` in the new app has its name and bundle ID, and takes its icon, accent color, frameworks and more. See
 [the app's settings](docs/API.md#the-apps-settings-bkjson).
 
-**`bk archive ios` is experimental** until end-to-end App Store Connect processing is verified.
-The command above works offline. Add `--export --team TEAM_ID` to produce `build/MyApp.ipa` or
-`--upload --team TEAM_ID` to upload directly. Both contact Apple through Xcode. Only
+**`bk archive ios` is experimental (#7).** Making an offline `.xcarchive` with the command above works;
+export and upload are experimental until end-to-end App Store Connect processing is verified. Add
+`--export --team TEAM_ID` to produce `build/MyApp.ipa` or `--upload --team TEAM_ID` to upload directly. Both contact
+Apple through Xcode. Only
 `--allow-provisioning-updates` permits Xcode to create or update certificates and profiles.
 
 Check the default `ITSAppUsesNonExemptEncryption=false` for your app. Pass `--uses-non-exempt-encryption`
@@ -143,8 +144,8 @@ with BloodKit's required API reasons. See `./bin/bk archive --help` for signing 
 #### Smaller release builds
 
 Add `--small` to `bk build`, `bk run` or `bk archive ios` to optimize Blood code for size (`--opt z --lto full`).
-With Blood 0.0.25 the `rows100k` binary shrinks by about 22% on macOS and 11% on iOS devices. In a new starter app
-archived with `bk archive ios`, the stripped executable shrinks by about 21%.
+Measured on Blood 0.0.25: the `rows100k` binary shrinks by about 22% on macOS and 11% on iOS devices. In a new
+starter app archived with `bk archive ios`, the stripped executable shrinks by about 21%.
 
 **Measure your app before shipping with `--small`.** `--opt z` disables loop unrolling, so hot numeric loops that index
 small stack arrays, such as 4-element SIMD accumulators, can become much slower. Write those accumulators as scalar

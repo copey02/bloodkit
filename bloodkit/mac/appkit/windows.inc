@@ -527,21 +527,6 @@ void bk_window_set_appearance(uint64_t handle, uint32_t mode) {
     else slot->window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
 }
 
-void bk_window_close(uint64_t handle) {
-    BkWindowSlot *slot = bk_slot_get(handle);
-    if (slot && slot->window) [slot->window performClose:nil];
-}
-
-void bk_window_miniaturize(uint64_t handle) {
-    BkWindowSlot *slot = bk_slot_get(handle);
-    if (slot && slot->window) [slot->window miniaturize:nil];
-}
-
-void bk_window_zoom(uint64_t handle) {
-    BkWindowSlot *slot = bk_slot_get(handle);
-    if (slot && slot->window) [slot->window zoom:nil];
-}
-
 void bk_window_start_drag(uint64_t handle) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot || !slot->window || !slot->canvas) return;

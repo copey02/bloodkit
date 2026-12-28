@@ -327,19 +327,6 @@ void bk_locale_sort_cache_sort_subset(uint64_t cache_handle, uint32_t ascending,
     qsort_r(inout_indices, count, sizeof(uint32_t), &rctx, bk_cmp_cached_index);
 }
 
-void bk_locale_sort_indices(const uint8_t *arena, size_t arena_len,
-                            const uint32_t *offs, const uint32_t *lens, size_t count,
-                            uint32_t ascending, uint32_t *out_indices) {
-    if (!out_indices || count == 0) return;
-    uint64_t h = bk_locale_sort_cache_create(arena, arena_len, offs, lens, count);
-    if (!h) {
-        for (size_t i = 0; i < count; i++) out_indices[i] = (uint32_t)i;
-        return;
-    }
-    bk_locale_sort_cache_sort(h, ascending, out_indices, count);
-    bk_locale_sort_cache_destroy(h);
-}
-
 // ----------------------------------------------------------------------------
 // Global System Reduce Motion State (Atomic, Zero-Overhead, macOS & iOS)
 // ----------------------------------------------------------------------------

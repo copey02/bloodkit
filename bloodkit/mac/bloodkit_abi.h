@@ -473,9 +473,6 @@ void     bk_window_focus(uint64_t handle);
 uint32_t bk_ios_request_new_scene(const uint8_t *act_type, size_t act_len, const uint8_t *info, size_t info_len);
 void     bk_window_set_behind_window_mode(uint64_t handle, uint32_t mode);
 void     bk_window_set_appearance(uint64_t handle, uint32_t mode); // 0=system, 1=dark, 2=light
-void     bk_window_close(uint64_t handle);
-void     bk_window_miniaturize(uint64_t handle);
-void     bk_window_zoom(uint64_t handle);
 void     bk_window_start_drag(uint64_t handle);
 void     bk_window_titlebar_double_click(uint64_t handle);
 void     bk_window_toggle_fullscreen(uint64_t handle);
@@ -1728,9 +1725,6 @@ void     bk_locale_sort_cache_sort(uint64_t cache_handle, uint32_t ascending,
                                    uint32_t *out_indices, size_t count);
 void     bk_locale_sort_cache_sort_subset(uint64_t cache_handle, uint32_t ascending,
                                           uint32_t *inout_indices, size_t count);
-void     bk_locale_sort_indices(const uint8_t *arena, size_t arena_len,
-                                const uint32_t *offs, const uint32_t *lens, size_t count,
-                                uint32_t ascending, uint32_t *out_indices);
 
 // Global System Reduce Motion Query & Test Override (macOS & iOS)
 // Synced automatically from NSWorkspace / UIAccessibility so springs, sheets, nav stacks & chrome
