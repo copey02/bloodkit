@@ -632,4 +632,31 @@ same "build: default build number" "$(get "build/ios-device/Field Notes.app" CFB
 same "build: version" "$(get "build/ios-sim/Field Notes.app" CFBundleShortVersionString)" 3.1
 same "build: build number" "$(get "build/ios-sim/Field Notes.app" CFBundleVersion)" 9
 
+# Full LTO must be able to select the arm64 crypto instructions used by Blood TLS (#40).
+# Keep the result visible so the linker cannot discard the calls.
+cat > field_notes/src/state.blood <<'EOF'
+namespace field_notes
+
+pub struct Data { pub size: u64 }
+pub struct Win {}
+pub enum Msg { Idle }
+
+pub fn init_data() -> Data {
+    let nonce: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let key = std.crypto.hmac_sha256(nonce, nonce)
+    let sealed = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_seal(key, nonce, nonce, nonce, mut sealed)? } catch { _ => return Data { size: 0 } }
+    return Data { size: sealed.len() }
+}
+pub fn init_win() -> Win { Win {} }
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {}
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Sealed ${data.size} bytes")
+}
+EOF
+rm field_notes/src/draw.blood
+./bin/bk build ios --device --small > "$TMP/crypto.log" 2>&1 || { cat "$TMP/crypto.log"; fail "--small crypto link"; }
+same "--small: device link with HMAC and AES-GCM" \
+    "$(xcrun vtool -show-build "build/ios-device/Field Notes.app/Field Notes" | awk '$1 == "platform" { print $2 }')" IOS
+
 echo "BK_IOS_ARCHIVE_PASS ($PASSED checks)"

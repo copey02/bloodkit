@@ -1,0 +1,236 @@
+#!/bin/bash
+# Behind `bk look ios`: builds the app, starts it in the simulator, and puts it in light, dark and the largest
+# text side by side in one labeled PNG. Needs nothing but Xcode. The simulator gets its own settings back.
+#
+#   ./scripts/look-ios.sh --app examples/log --name Log --bundle-id dev.bloodkit.log [--scene NAME] [--out FILE.png]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+LARGEST=accessibility-extra-extra-extra-large
+
+die() { echo "bk look: $1" >&2; exit 1; }
+misuse() { echo "bk look: $1" >&2; echo "Run 'bk look --help' to see how to use it." >&2; exit 2; }
+
+NAME=BloodKitApp SCENE="" OUT="" OUT_ROOT="$ROOT/build" PHONE="" DUO="" RELEASE=0
+BUILD=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --release) RELEASE=1; shift; continue ;;
+        --background-audio) BUILD+=("$1"); shift; continue ;;
+        --scene|--out|--out-dir|--udid|--duo-udid)
+            if [[ -z "${2:-}" || "$2" == --* ]]; then misuse "$1 requires a value."; fi
+            # A line break could end up as an argument or a label of its own. Bash arguments never have a NUL.
+            if [[ "$2" == *[[:cntrl:]]* ]]; then misuse "$1 must not contain line breaks or other control characters."; fi ;;
+        --app|--entry|--name|--display-name|--bundle-id|--accent|--icon|--bloodkit-dir)
+            [[ $# -ge 2 ]] || misuse "$1 requires a value."
+            BUILD+=("$1" "$2") ;;
+        --entitlements|--framework|--resource)  # also from the app's settings; the build script checks them
+            if [[ -z "${2:-}" || "$2" == --* ]]; then misuse "$1 requires a value."; fi
+            BUILD+=("$1" "$2") ;;
+        *) misuse "it doesn't know '$1'." ;;
+    esac
+    case "$1" in
+        --scene) SCENE="$2" ;;
+        --out) OUT="$2" ;;
+        --out-dir) OUT_ROOT="$2" ;;
+        --udid|--duo-udid)
+            [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || misuse "$1 takes a simulator UDID, see 'bk doctor'."
+            if [[ "$1" == --udid ]]; then PHONE="$2"; else DUO="$2"; fi ;;
+        --name) NAME="$2" ;;
+    esac
+    shift 2
+done
+case "$OUT_ROOT" in /*) ;; *) OUT_ROOT="$PWD/$OUT_ROOT" ;; esac
+LOOK="$OUT_ROOT/look"
+TOOL="$LOOK/contact-sheet"
+OUT="${OUT:-$LOOK/contact-sheet.png}"
+[[ "$OUT" == *.png ]] || misuse "--out must name a .png file."
+[[ ! -d "$OUT" ]] || misuse "--out is a folder: $OUT"
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
+if [[ "$RELEASE" -eq 0 ]]; then BUILD+=(--dev); fi
+
+# --- The simulators ---
+
+# One line for each: UDID, tab, label. Without a UDID, the iPhone that `bk run ios` takes, and a Duo if there is one.
+DEVICES="$(/usr/bin/python3 -B - "$ROOT/scripts" "$PHONE" "$DUO" <<'PY'
+import json, re, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import dev_loop
+phone, duo = sys.argv[2:]
+try:
+    chosen = [dev_loop.choose_ios_simulator(udid, allow_boot=True)[0] for udid in ([phone] if phone else [""])]
+    if duo:
+        chosen.append(dev_loop.choose_ios_simulator(duo, allow_boot=True)[0])
+    out = subprocess.run(["xcrun", "simctl", "list", "devices", "available", "-j"], capture_output=True, text=True, check=True)
+    data = json.loads(out.stdout)
+    if not phone and not duo:
+        duos = [(rank, d) for _, _, rank, d in dev_loop.list_ios_simulators(data) if "Duo" in dev_loop.simulator_kind(d)]
+        if duos:
+            chosen.append(dev_loop.highest_ranked_device(duos))
+except dev_loop.Stop as error:
+    sys.exit("bk look: %s" % error)
+except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+    sys.exit("bk look: cannot read simulator devices. Run bk doctor.")
+seen = set()
+for d in chosen:
+    if d["udid"] not in seen:
+        seen.add(d["udid"])
+        print(d["udid"], re.sub(r"[\x00-\x1f\x7f]", " ", d["name"]), sep="\t")
+PY
+)"
+
+# --- Build ---
+
+mkdir -p "$LOOK" "$(dirname "$OUT")"
+# Two looks at once would take each other's dark mode for the setting to restore. The lock has one place for each user:
+# TMPDIR and XDG_CACHE_HOME can differ between two terminals. Nobody else can write there, so no link can be planted.
+LOCKS="$HOME/Library/Caches/bloodkit"
+mkdir -p "$LOCKS"
+if [[ -L "$LOCKS" || ! -O "$LOCKS" ]]; then die "$LOCKS must be a folder of your own, and not a link."; fi
+chmod 700 "$LOCKS"
+if [[ -L "$LOCKS/look.lock" ]]; then die "$LOCKS/look.lock must not be a link."; fi
+exec 9>>"$LOCKS/look.lock"  # >> leaves what is in the file
+lockf -s -t 0 9 || die "another 'bk look' is running on this Mac. Try again when it is done."
+if [[ ! -x "$TOOL" || "$ROOT/scripts/contact-sheet.m" -nt "$TOOL" ]]; then
+    xcrun --sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror "$ROOT/scripts/contact-sheet.m" -o "$TOOL" \
+        -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO
+fi
+# 9>&-: the compiler can leave a process running, which must not keep the lock.
+if ! "$ROOT/scripts/build-ios.sh" ${BUILD[@]+"${BUILD[@]}"} --sim --out-dir "$LOOK" > "$LOOK/build.log" 2>&1 9>&-; then
+    cat "$LOOK/build.log" >&2
+    die "the build failed."
+fi
+APP="$LOOK/ios-sim/$NAME.app"
+BUNDLE_ID="$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")"
+echo "Built $NAME in ${SECONDS}s"
+
+# --- Capture ---
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/bk_look.XXXXXX")"
+UDID="" OLD_APPEARANCE="" OLD_SIZE="" FAILED=0 DISPLAY_ARG=()
+
+# Tries both settings. What fails stays pending, so `finish` tries only that again: two times in all for each device.
+restore() {
+    if [[ -z "$UDID" ]]; then return 0; fi
+    xcrun simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+    if [[ -n "$OLD_APPEARANCE" ]]; then
+        if xcrun simctl ui "$UDID" appearance "$OLD_APPEARANCE"; then OLD_APPEARANCE=""
+        else echo "bk look: could not restore appearance $OLD_APPEARANCE on $UDID" >&2; fi
+    fi
+    if [[ -n "$OLD_SIZE" ]]; then
+        if xcrun simctl ui "$UDID" content_size "$OLD_SIZE"; then OLD_SIZE=""
+        else echo "bk look: could not restore content size $OLD_SIZE on $UDID" >&2; fi
+    fi
+    # Counted here, so a try that a signal cuts short is not one of the two
+    if [[ -n "$OLD_APPEARANCE$OLD_SIZE" ]]; then FAILED=$((FAILED + 1)); return 1; fi
+    UDID=""
+}
+finish() {
+    local rc=$?
+    trap '' HUP INT TERM PIPE  # a second Ctrl+C must not cut this short
+    set +e
+    until restore || [[ "$FAILED" -ge 2 ]]; do :; done
+    if [[ -n "$UDID" && "$rc" -eq 0 ]]; then rc=1; fi  # an earlier error or signal keeps its own exit code
+    rm -rf "$TMP"
+    exit "$rc"
+}
+trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
+
+shoot() { xcrun simctl io "$UDID" screenshot ${DISPLAY_ARG[@]+"${DISPLAY_ARG[@]}"} "$1" > "$TMP/shoot.log" 2>&1; }
+
+# Asks contact-sheet a yes or no question. Any other exit code than 0 and 1 is no answer.
+is() {
+    local rc=0
+    "$TOOL" "$@" || rc=$?
+    if [[ "$rc" -gt 1 ]]; then die "cannot read a screenshot of $DEVICE (contact-sheet $1: exit code $rc)."; fi
+    return "$rc"
+}
+
+# A Duo has two displays, and only the one in use is lit. simctl names them when it can't choose.
+find_display() {
+    local id
+    DISPLAY_ARG=()
+    if shoot "$TMP/display.png"; then return; fi
+    for id in $(sed -n 's/^ *--display=\([0-9][0-9]*\) .*/\1/p' "$TMP/shoot.log"); do
+        DISPLAY_ARG=(--display="$id")
+        if shoot "$TMP/display.png" && ! is --unlit "$TMP/display.png"; then return; fi
+    done
+    cat "$TMP/shoot.log" >&2
+    die "cannot take a screenshot of $DEVICE."
+}
+
+# settle <file> <before> <seconds>: takes shots until two in a row are the same, and not the same as <before>.
+# Returns 1 if the picture went on moving, 2 if it is still <before>, 3 if it is blank.
+settle() {
+    local file="$1" before="$2" until=$((SECONDS + $3)) why=1 last="$TMP/last.png"
+    rm -f "$last"
+    while :; do
+        shoot "$file" || { cat "$TMP/shoot.log" >&2; die "cannot take a screenshot of $DEVICE."; }
+        if [[ -n "$PID" ]] && ! kill -0 "$PID" 2>/dev/null; then die "$NAME ended on $DEVICE. Its crash report is in Console, under Crash Reports."; fi
+        if [[ -n "$before" ]] && is --same "$before" "$file"; then why=2
+        elif is --blank "$file"; then why=3
+        elif [[ -f "$last" ]] && is --same "$last" "$file"; then return 0
+        else why=1; fi
+        if [[ "$SECONDS" -ge "$until" ]]; then return "$why"; fi
+        cp "$file" "$last"
+        sleep 0.2
+    done
+}
+
+# pose <label> <file> <before> <seconds>
+pose() {
+    local rc=0
+    settle "$2" "$3" "$4" || rc=$?
+    case "$rc" in
+        1) echo "bk look: $DEVICE, $1: the picture is still moving, so this is one moment of it." >&2 ;;
+        2) echo "bk look: $DEVICE, $1: looks the same as the pose before it." >&2 ;;
+        3) echo "bk look: WARNING: $DEVICE, $1: nothing is drawn." >&2 ;;
+    esac
+    SHEET+=("$DEVICE · $1" "$2")
+}
+
+SHEET=() N=0
+unset SIMCTL_CHILD_BK_LOOK_SCENE
+if [[ -n "$SCENE" ]]; then export SIMCTL_CHILD_BK_LOOK_SCENE="$SCENE"; fi
+while IFS=$'\t' read -r NEXT DEVICE <&3; do
+    N=$((N + 1)) PID="" FAILED=0
+    xcrun simctl bootstatus "$NEXT" -b > /dev/null
+    # Without both settings there is nothing to give back, so then nothing may be changed.
+    OLD_APPEARANCE="$(xcrun simctl ui "$NEXT" appearance)" || OLD_APPEARANCE=""
+    OLD_SIZE="$(xcrun simctl ui "$NEXT" content_size)" || OLD_SIZE=""
+    case "$OLD_APPEARANCE" in
+        light|dark) ;;
+        *) die "cannot read the appearance of $DEVICE (got '$OLD_APPEARANCE'), so it was left as it is." ;;
+    esac
+    case "$OLD_SIZE" in
+        extra-[Ss]mall|[Ss]mall|medium|large|extra-large|extra-extra-large|extra-extra-extra-large) ;;
+        accessibility-medium|accessibility-large|accessibility-extra-large) ;;
+        accessibility-extra-extra-large|accessibility-extra-extra-extra-large) ;;
+        *) die "cannot read the text size of $DEVICE (got '$OLD_SIZE'), so it was left as it is." ;;
+    esac
+    UDID="$NEXT"  # from here on, `restore` has something to do
+    xcrun simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+    xcrun simctl install "$UDID" "$APP"
+    xcrun simctl ui "$UDID" appearance light
+    xcrun simctl ui "$UDID" content_size large
+    find_display
+    settle "$TMP/home.png" "" 5 || true  # what the app has to replace
+    PID="$(xcrun simctl launch "$UDID" "$BUNDLE_ID" | sed -n 's/^.*: \([0-9][0-9]*\)$/\1/p')"
+    [[ -n "$PID" ]] || die "$NAME did not start on $DEVICE."
+    pose Light "$TMP/$N-light.png" "$TMP/home.png" 15
+    if is --same "$TMP/home.png" "$TMP/$N-light.png"; then die "$NAME started on $DEVICE but never came on screen."; fi
+    xcrun simctl ui "$UDID" appearance dark
+    pose Dark "$TMP/$N-dark.png" "$TMP/$N-light.png" 5
+    xcrun simctl ui "$UDID" appearance light
+    xcrun simctl ui "$UDID" content_size "$LARGEST"
+    pose "Largest text" "$TMP/$N-text.png" "$TMP/$N-dark.png" 5
+    restore || die "$DEVICE did not get its settings back."
+done 3<<< "$DEVICES"
+
+"$TOOL" "$TMP/sheet.png" "$NAME${SCENE:+ · $SCENE}" 3 "${SHEET[@]}"
+mv -f "$TMP/sheet.png" "$OUT"
+echo "Contact sheet: $OUT (${SECONDS}s)"

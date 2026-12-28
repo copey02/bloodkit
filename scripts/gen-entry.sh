@@ -131,7 +131,7 @@ pub fn bk_macos_live_tick(app_handle: u64, win_handle: u64) {
 
 @export("bk_ios_app_open")
 pub fn bk_ios_app_open(win_handle: u64) -> u64 {
-    provide { bloodkit.BkHost } {${WORK_START}
+    provide { bloodkit.BkHost, std.sys.SystemEnv } {${WORK_START}
         bloodkit.ui_ios_open<Data, Win, Msg>(
             win_handle,
             "${APP_TITLE}",

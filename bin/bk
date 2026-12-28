@@ -53,6 +53,24 @@ Only ios: --sim (the default), --device, --display-name NAME, --icon FILE (a PNG
   bk run ios [--udid UDID]   Use a specific iOS simulator. See 'bk doctor' for booted simulator IDs.
 With --device, 'bk run' only builds: Xcode's devicectl installs the app on a device.
 EOF
+        look) cat <<'EOF' ;;
+Usage: bk look ios [options]
+Builds the app, starts it in the simulator, and puts light, dark and the largest text side by side in one labeled PNG:
+build/look/contact-sheet.png. Uses the iPhone that 'bk run ios' takes, and an iPhone Duo too if there is one, as it is
+folded now. Starts them if needed, leaves them on, and gives each its own appearance and text size back.
+  --scene NAME      start the app with BK_LOOK_SCENE=NAME, for an app that opens that screen by itself (see AGENTS.md)
+  --out FILE.png    where to write the picture
+  --out-dir DIR     build in DIR/look instead of build/look, and write the picture there without --out
+  --udid UDID       only this simulator, see 'bk doctor'
+  --duo-udid UDID   this one as well
+  --release         optimize as a release does; slower to build
+The app and its settings come from bk.json, as in 'bk build'. In the BloodKit repository, for another app than
+examples/rows100k:
+  bk look ios --app examples/log --name Log --bundle-id dev.bloodkit.log
+Also: --entry PKG.main, --display-name NAME, --accent RRGGBB[,DARK_RRGGBB], --icon FILE, --background-audio,
+      --entitlements FILE, --framework NAME, --resource PATH (both can repeat),
+      --bloodkit DIR (build with the BloodKit clone in DIR)
+EOF
         archive) cat <<'EOF' ;;
 Usage: bk archive ios --version X.Y --build N --icon FILE [options]
 Makes <out-dir>/<Name>.xcarchive from a release build for devices: the app, its Info.plist and its dSYM.
@@ -108,6 +126,7 @@ Usage: bk <command> [arguments]
   bk new <Name> <bundle-id> <dir>   Make a new app for Mac, iPhone and iPad
   bk dev [mac|ios]                  Build, start, and do it again on every save
   bk run <mac|ios>                  Release build, then start the app
+  bk look ios                       One picture of the app in light, dark and the largest text
   bk build <mac|ios>                Release build
   bk archive ios                    Make an .xcarchive, optionally export or upload (experimental)
   bk test                           Type check and unit tests
@@ -238,6 +257,7 @@ cmd_build() {
     local verb="$1" platform="${2:-}" own_app="" own_entry=0 device=0 flag="" local_kit="" copy="" app_at="" arg cmd
     local args=() full=()  # What was typed without --bloodkit, and the same with full paths
     if [[ "$verb" == archive && "$platform" != ios ]]; then misuse "it only makes archives for ios: bk archive ios." archive; fi
+    if [[ "$verb" == look && "$platform" != ios ]]; then misuse "it only looks at ios: bk look ios." look; fi
     case "$platform" in
         mac|ios) shift 2 ;;
         "") misuse "say which platform to $verb for: mac or ios." "$verb" ;;
@@ -251,7 +271,7 @@ cmd_build() {
             esac
             args+=("$arg")
             case "$flag" in
-                --app|--icon|--out-dir|--entitlements|--resource|--privacy-manifest) case "$arg" in /*|"") ;; *) arg="$PWD/$arg" ;; esac ;;
+                --app|--icon|--out|--out-dir|--entitlements|--resource|--privacy-manifest) case "$arg" in /*|"") ;; *) arg="$PWD/$arg" ;; esac ;;
             esac
             full+=("$arg"); flag=""
             continue
@@ -268,6 +288,7 @@ cmd_build() {
                 [[ "$platform" == ios ]] || misuse "$arg is only for ios." "$verb"
                 flag="$arg" ;;
             --team|--auth-key-path|--auth-key-id|--auth-issuer-id|--privacy-manifest) flag="$arg" ;;
+            --scene|--out|--duo-udid) flag="$arg" ;;
             --device) device=1 ;;
             --sim) device=0 ;;
             --background-audio) [[ "$platform" == ios ]] || misuse "--background-audio is only for ios." "$verb" ;;
@@ -277,6 +298,7 @@ cmd_build() {
     if [[ "$flag" == --bloodkit ]]; then misuse "--bloodkit needs the folder of a BloodKit clone." "$verb"; fi
     local script="build-$platform.sh"
     if [[ "$verb" == archive ]]; then script=archive-ios.sh; fi
+    if [[ "$verb" == look ]]; then script=look-ios.sh; fi
     need_workspace; need_script "$script"; use_blood
 
     if [[ -n "$local_kit" ]]; then
@@ -408,7 +430,10 @@ check_headless() {
     step "native code, iphonesimulator" clang_result "$sim" sim
     step "native code, iphoneos" clang_result "$ios" ios
     step "compiled shaders" "$SCRIPTS/compile-metallib.sh" --check --bloodkit-dir "$KIT"
-    if [[ "$IS_REPO" -eq 1 ]]; then run_script test-text-wrapping.sh; fi
+    if [[ "$IS_REPO" -eq 1 ]]; then
+        run_script test-text-wrapping.sh
+        run_script test-dev-host-dirfd.sh
+    fi
 }
 
 run_script() { echo "== $*"; step "$*" "$ROOT/scripts/$1" "${@:2}"; }
@@ -476,14 +501,14 @@ CMD="$1"; shift
 case "$CMD" in
     -h|--help|help) help_for "${1:-}"; exit ;;
     --version) CMD=version ;;
-    new|dev|build|run|archive|test|check|doctor|shaders|version) ;;
+    new|dev|build|run|look|archive|test|check|doctor|shaders|version) ;;
     *) misuse "there is no command '$CMD'." ;;
 esac
 for ARG in "$@"; do
     case "$ARG" in -h|--help) help_for "$CMD"; exit ;; esac
 done
 case "$CMD" in
-    build|run|archive) cmd_build "$CMD" "$@" ;;
+    build|run|look|archive) cmd_build "$CMD" "$@" ;;
     doctor|shaders|version) [[ $# -eq 0 ]] || misuse "it takes no arguments, but got '$1'." "$CMD"; "cmd_$CMD" ;;
     *) "cmd_$CMD" "$@" ;;
 esac

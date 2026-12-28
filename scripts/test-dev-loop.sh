@@ -96,7 +96,7 @@ app_pid() { pgrep -f "^$DEV_BIN" | head -n 1; }
 gone() { [[ -z "$(app_pid)" ]]; }
 start_loop() {
     : > "$LOG"
-    CFFIXED_USER_HOME="$ISO_HOME" /bin/bash "$APP/scripts/dev.sh" mac "$@" >"$LOG" 2>&1 &
+    CFFIXED_USER_HOME="$ISO_HOME" /bin/bash "$TMP/linked-app/scripts/dev.sh" mac "$@" >"$LOG" 2>&1 &
     LOOP=$!
 }
 stop_loop() { kill -TERM "$LOOP"; wait "$LOOP" 2>/dev/null || true; LOOP=""; }
@@ -117,6 +117,8 @@ PY
 }
 
 "$ROOT/scripts/new-app.sh" DevLoopTest "$TEST_BUNDLE" "$APP" >/dev/null
+# Exercise both the script path and the explicit workspace through a symlink.
+ln -s "$APP" "$TMP/linked-app"
 cp "$SRC/draw.blood" "$TMP/good_draw.blood"
 git -C "$APP" -c init.defaultBranch=main init -q
 
@@ -284,7 +286,7 @@ wait_for 20 "a build to interrupt" test -f "$DEV/build.pid"
 BUILD_GROUP="$(cat "$DEV/build.pid")"
 kill -9 "$LOOP"; wait "$LOOP" 2>/dev/null || true; LOOP=""
 wait_for 5 "the app of a killed loop to end" gone
-start_loop
+start_loop --workspace "$TMP/linked-app"
 new_build() { [[ -f "$DEV/build.pid" && "$(cat "$DEV/build.pid")" != "$BUILD_GROUP" ]]; }
 wait_for 20 "a new build" new_build
 if pgrep -g "$BUILD_GROUP" >/dev/null 2>&1; then fail "the old build still runs next to the new one"; fi

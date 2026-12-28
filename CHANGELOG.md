@@ -18,6 +18,23 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-27: Add `bk look ios`, which puts an app in light, dark and the largest text side by side in one labeled PNG, on an
+  iPhone and an iPhone Duo if there is one. It reads `bk.json`, takes `--bloodkit DIR`, and gives the simulators their own
+  settings back. `--scene NAME` starts the app with `BK_LOOK_SCENE=NAME`, which `init_data()` and `init_win()` can read on
+  iOS. When you copy new scripts into an app, `scripts/look-ios.sh` and `scripts/contact-sheet.m` belong with them
+- 2026-12-27: Test a `--small` device link with HMAC and AES-GCM, and iOS stacks of several pages that open at once, fold
+  and go back one page at a time (#43)
+
+### Fixed
+
+- 2026-12-27: Keep the app that `bk dev` runs from reading or writing its state through a symlink that takes the place of its
+  private folder. `bk dev` also works from a workspace that is reached through a symlink (#49)
+- 2026-12-27: Fit the navigation bar to the search field when the text size changes while an iPad app runs (#48)
+- 2026-12-27: Put a row's badge beside the value below its text at accessibility text sizes on iOS, so the title and subtitle
+  have the whole width (#47)
+
 ## [0.5.0] - 2026-12-27
 
 ### Upgrading from 0.4.0
