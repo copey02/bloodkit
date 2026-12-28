@@ -340,6 +340,20 @@ void bk_row_button_size(const uint8_t *label, size_t label_len, const uint8_t *s
 - (NSView *)keyView { return self.view; }
 @end
 
+// Continuous NSSlider actions need not include a final mouse-up action.
+@interface BKMacFormSlider : NSSlider
+@property (nonatomic) BOOL trackingMouse;
+@end
+
+@implementation BKMacFormSlider
+- (void)mouseDown:(NSEvent *)event {
+    self.trackingMouse = YES;
+    [super mouseDown:event];
+    self.trackingMouse = NO;
+    [self sendAction:self.action to:self.target];
+}
+@end
+
 @interface BKMacHostedControlEntry : BKMacHostedEntry
 @property (nonatomic, assign) uint32_t controlId;
 @property (nonatomic, assign) uint32_t kind;

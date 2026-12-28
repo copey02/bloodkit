@@ -19,6 +19,8 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `win.path.pop_to_depth(depth)` | Keep the first `depth` pushed pages (`u64`). Pass `0u64` to return to the root. A depth at or above the current depth changes nothing |
 | `app.shortcut(key, mods, menu_title, msg)` | Keyboard shortcut + automatic macOS menu command |
 | `app.on_startup(msg)` / `app.time_changed()` | Once in each window, when it opens / calendar-day & timezone change |
+| `app.on_background(msg)` / `app.on_foreground(msg)` | Once in each window, when the app goes to the background / comes back. See [Background and foreground](#background-and-foreground) |
+| `app.on_file_drop { path => .Import(path.clone()) }` | macOS only. Map each file dropped on this window to a message in pasteboard order, including duplicates. Sheets and popovers count as part of the window. Folders arrive as paths. Only the first draw sees the paths. Tests can push paths into `UiFrameInputs.dropped_files`. On iOS this does nothing. |
 | `app.launch_args()` / `app.has_launch_arg(flag)` / `app.launch_arg_value(flag)` | The arguments the app was started with |
 | `app.win_state_loaded()` | What `fx.save_win_state` kept, once, at the first draw of the first window (later windows start fresh) |
 | `app.now()` / `app.today()` / `app.local_day(t)` / `app.days_between(a, b)` / `app.days_from_today(t)` | Time in seconds since 1970, and whole days in the user's time zone, for dates from 1900 to 2100. The same calls are on `fx` |
@@ -32,6 +34,8 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `app.file_opened(key)` / `app.files_opened(key)` / `app.file_saved(key)` | Read native Open / Multi-Open / Folder / Save panel paths (intact, no 4 KB cap or newline split) |
 | `app.wake_message(key)` / `app.wake_messages(key)` / `app.wake_tag(tag)` | Read FIFO payloads posted by `fx.post_wake` or background threads (`bk_post_user_message` / `post_wake`), in the order they were posted. A flood of them is handled over several frames, so the window stays quick; `wake_message` and `wake_tag` return the last one of the frame |
 | `app.scrolled_away(list_id)` | The user has scrolled this list since the app last did, so `fx.follow_row` leaves it alone: time for a "Back to Now" button |
+| `app.is_online() -> bool` / `app.is_on_cellular() -> bool` | The current network path is satisfied / uses cellular. An expensive Wi-Fi hotspot alone does not count as cellular. A path cannot guarantee a server will respond. Both the initial and headless defaults are online and non-cellular. Tests can set `UiFrameInputs.is_online` and `.is_on_cellular`. |
+| `app.on_open_url { url => .Open(url.clone()) }` | Map each URL the OS delivered at launch or while running to a message, in delivery order, including duplicates. Register the scheme in the app bundle and validate incoming URLs. Only the first draw sees them. Tests can push strings into `UiFrameInputs.opened_urls`. |
 | `app.is_mac()` / `app.is_ios()` / `app.is_compact()` / `app.is_split()` / `app.is_light_mode()` | Query the platform, size class and appearance. In regular width, `is_split()` reflects the previous iOS layout with a detail column. It is false on Mac |
 | `app.page(id, title) { p => ... }` | Single-page app shorthand (no tabs/sidebar) |
 | `app.destination(id, label, symbol) { d => ... }` | Tab on iOS, sidebar row on macOS |
@@ -39,8 +43,10 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `d.image(path_or_url)` / `d.image_tex(tex_id)` | Async thumbnail artwork (local file or HTTP(S) URL, 512 MB disk cache) for macOS sidebar rows |
 | `d.form { f => ... }`, `d.collection(...)`, `d.virtual_list(...)`, `d.grid(...)`, `d.empty_state(...)` (also on `p`) | Any number per page, drawn in the order declared and scrolled as one; long lists and grids stay lazy anywhere on the page. Beside other blocks an empty list or grid takes no room, a Mac table fits the page's width (as the last block its stripes run to the bottom), and the page is drawn without tiles. Blocks may come and go while the page keeps its place; when none of its lists is left (another list id), it opens at its top. One empty state per page |
 | `p.grid(id, count, min_tile_w) { g => ... }` / `d.grid(...)` / `_with_selection(..., mut sel)` | Pictures with titles below, a block like the others: a hero picture, a form as heading, a grid and a list can share one page (`g.id`, `g.title`, `g.subtitle`, `g.badge`, `g.image`, `g.image_fit`, `g.selected`, `g.on_tap`, `g.on_double_tap`, `g.context_action`). With a selection, on the Mac: click, `Cmd`- and `Shift`-click, arrows (with `Shift` they extend) which scroll to the tile, Select All, and Return for `on_double_tap`. `g.context_action` is a right click on the Mac and a long press on the iPhone. When the width changes, the tiles at the top of the screen stay there |
+| `p.adaptive_collection(id, count, min_tile_w) { i => ... }` / `d.adaptive_collection(...)` | Tiles like a `grid` where two or more fit side by side, and otherwise a list whose rows have a small picture. On the iPhone and iPad it is always a list in the column beside a detail pane, so an open iPhone Duo shows tiles until a detail opens. It is chosen by the width the collection really has, before anything is shown. When it changes, the first item on screen stays, or the rows below it if it is scrolled out of sight, unless the app is scrolling somewhere else. Declare each item once: `i.index`, `i.id`, `i.title`, `i.subtitle`, `i.badge` (the value of a row), `i.image`, `i.image_tex`, `i.selected`, `i.on_tap`, `i.on_double_tap` and `i.context_action` do the same in both. `i.is_row` tells which it is, for what only `i.row` (a `Row`) or `i.tile` (a `GridItem`) can do |
 | `d.detail(id, title) { p => ... }` | Mac inspector or the secondary column of an iOS split view. Bind the path and declare a pushed page in compact width. Give both the same stable item ID to keep the scroll position through a fold |
 | `d.pushed_page(id, title) { p => ... }` | Multi-level pushed navigation page (`NavPath`). On the Mac it replaces the destination's page, title and toolbar, with a back button in the toolbar. A popped page forgets how far it was scrolled. Levels may share page, list and control ids |
+| `d.pages(path) { p, move id => ... }` | One page for each level of a `NavPath`, with the title the path has for it. The first level is `d.detail` in regular width (the Mac's inspector) and `d.pushed_page` in compact width; every further level is a `pushed_page`. Bind the same path with `app.nav_path`. It replaces the loop over the levels: don't also declare a detail or pushed pages for that path. Use `d.detail` and `d.pushed_page` where a wide window without a selection has a detail to show too |
 | `p.hero_image(path, height, placeholder_sym)` | Large picture above everything else on the page (a form, lists, grids), loaded off the main thread; it scrolls with them |
 | `p.hero_image_fit(path, size, radius, shadow, placeholder_sym, ax_label)` | The same shown whole and centred on the page itself, like an album's art: at most `size` points wide and high, smaller where the page or the inspector is narrower |
 | `app.accessory { a => ... }` | Persistent player bar. On Mac, the native bar can update progress without a Metal redraw. On iOS 26 and later, `UITabAccessory` needs at least two visible destinations. Use `a.title`, `a.subtitle`, `a.artwork`, `a.progress`, `a.tint`, `a.primary_button`, `a.secondary_button` and `a.on_tap` |
@@ -76,7 +82,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `r.title_lines(max)` / `r.subtitle_lines(max)` | How many lines the text may take, `0` for as many as it needs. On iPhone and iPad that is what every row does by itself, so there they only limit it; on the Mac, where a row stays on one line, they let it wrap, in body text as SwiftUI sets it. The row is as high as its text and picture. On the Mac call one of them on every row of such a list, for one look. Only rows near the screen are measured, so 100k+ of them stay quick, and what the user reads stays in place while the others get their height. Lists only, not Mac tables |
 | `r.image(path_or_url, placeholder_sym)` / `r.image_ex(path_or_url, size_pt, radius_pt, placeholder_sym)` / `r.image_tex(...)` | Async thumbnail (local file or HTTP(S) URL, crisp scale-aware downsampling, 20 MB streaming cap & 512 MB disk cache) in both lists and Mac tables (preserves column 0 in VoiceOver). With 44 pt artwork the minimum row height is 52 pt on Mac and 74 pt on iPhone. Wrapped text can increase it. iOS measures rows near the screen individually when their heights differ. To reserve space for missing artwork, pass an empty path and the same size |
 | `r.image_tinted(path, placeholder_symbol, tint)` | Load a thumbnail from a file or URL (`str`). The `UiTint` sets the placeholder background while the image is missing or loading. An empty symbol (`str`) defaults to `"photo"` |
-| `r.badge(sym, tint)` / `r.chevron(show)` / `r.selected(on)` | Trailing SF Symbol badge (8+ pt gap), disclosure chevron, selection. In a list without `with_selection`, Up, Down and typing on a Mac send the `r.on_tap` of the row they go to, if it has `r.selected` |
+| `r.badge(sym, tint)` / `r.chevron(show)` / `r.selected(on)` | Trailing SF Symbol badge (8+ pt gap; at accessibility text sizes on iOS it goes right before the value below the text), disclosure chevron, selection. In a list without `with_selection`, Up, Down and typing on a Mac send the `r.on_tap` of the row they go to, if it has `r.selected` |
 | `r.cell(col_name, text)` | Set macOS table cell **by column name** (never positional) |
 | `r.inline_button(label, sym, tint, msg)` | Inline row action pill (e.g. `"Water"`) |
 | `r.swipe_trailing(title, sym, role, tint, msg)` / `r.swipe_leading(title, sym, tint, msg)` | **UIKit exact order** (first listed sits at edge & answers full swipe) + Mac right-click menu |
@@ -144,6 +150,29 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `s.button_row { b => ... }` | Two to five buttons side by side, as an `HStack` of buttons in SwiftUI: `b.button(id, label, sym, role, msg)`, `b.icon(id, label, sym, role, msg)` for a symbol alone (`label` is its tooltip and VoiceOver name), `b.button_ex(id, label, sym, icon_only, role, tooltip, disabled, msg)`. `.Primary` is the filled one. On iPhone, buttons that don't fit side by side come closer first and then go on to a second line, whole; on Mac their texts are cut. Works in a page, an inspector, a sheet, a cover and Settings |
 | `s.canvas(id, h, ax_label) { cv => cv.rect/line/circle/text/text_right/text_center/text_fit(...) }` | Custom Metal canvas slot inside a form, `cv.width` by `cv.height` points. `cv.width` is the real width from the first frame on. To choose the height by it, keep it in `Win`: `draw` runs again before the frame is shown. `cv.text(text, x, y, size, weight, tint)` starts at `x`, `cv.text_right(text, right_x, y, ...)` ends at `right_x` and `cv.text_center(text, center_x, y, ...)` has its middle at `center_x`, both by the text's real width. `cv.text_fit(text, x, y, max_w, size, weight, tint)` cuts text wider than `max_w` with `...`, and draws nothing if even that has no room. For all four, `y` is the top of a line box `size * 1.3` high, not the baseline or the middle |
 
+### Controls backed by worker state
+
+Pass the current value and a message builder directly to the control. A changed value sends a message to `on`, where you can call `fx.work`. Keep the displayed value in sync while the worker catches up.
+
+```blood
+p.search_changed(win.query, "Search") { text => .Search(text.clone()) }
+p.form { f =>
+    f.section("Playback") { s =>
+        s.switch_changed("auto", "Autoplay", data.auto) { v => .Autoplay(v) }
+        s.picker_changed("output", "Output", data.output, outputs.view_of()) { i => .Output(i) }
+        s.segmented_changed("mode", "Mode", data.mode, modes.view_of()) { i => .Mode(i) }
+        s.picker_value_changed("skip", "Skip", data.seconds, labels.view_of(), seconds.view_of()) { v => .Skip(v) }
+        s.stepper_changed("count", "Episodes", data.count, 1.0, 10.0, 1.0) { v => .Count(v) }
+        s.slider_changed("speed", "Speed", data.speed, 0.5, 3.0) { v => .Speed(v) }
+        s.slider_edit("seek", "Time", win.position, 0.0, data.duration) { v, done => .Seek(v, done) }
+    }
+}
+```
+
+`d.search_changed` also works on a destination. Search passes a borrowed `str`, switches pass `bool`, indexed choices pass `u64`, and steppers pass `f64`. The value picker matches the first equal value (`T: std.Eq`), displays the first option if unmatched, and ignores unpaired labels or values. Clone borrowed values when storing them in a message.
+
+Sliders use continuous `f32` values in the supplied range. Edits within one frame can coalesce. Use `slider_edit` to preview changes and commit on mouse release or touch end (including cancellation). The last message has `done == true` even if the value hasn't moved. Keyboard and accessibility adjustments outside a drag each send `done == true`. Removing the slider from the UI mid-drag sends no final `done`.
+
 A player in an inspector or on a page:
 
 ```blood
@@ -167,12 +196,17 @@ s.button_row { b =>
 ## Effects (`Effects<Msg>` in `on`)
 | Call | Purpose |
 |---|---|
+| `fx.exclude_from_backup(path)` | Best effort on macOS and iOS. A relative name such as `"episode.json"` is a plain file or directory name inside the app's data directory, where `fx.save_data` writes. Only its final component is used, so don't pass a subpath. An absolute path is used as given, and the caller chooses what it points to. Rewriting a file with `fx.save_data` clears its exclusion. Reapply it after saving or exclude the parent directory. Missing paths, symbolic links and special files are ignored. No result message is sent |
 | `fx.save_data(key, filename, text)` / `fx.load_data(key, filename)` | Save UTF-8 text atomically or read one snapshot. All arguments are `str`. Check `app.data_saved(key)` or `app.data_read(key)` in `draw` |
 | `fx.save_json(filename, json)` / `fx.load_json(key, filename)` | Legacy atomic saves give no acknowledgement. Startup loads arrive before the first frame. `app.data_loaded(key)` uses lossy UTF-8 decoding and gives no reply for missing, empty or unreadable files |
 | `fx.media_commands(mask)` | Claim the selected remote controls for this window with a `u32` mask of `MEDIA_CMD_*` flags. Use `bloodkit.MEDIA_CMD_ALL` for all controls or `0u32` to release them |
+| `fx.media_commands_skip(mask, forward_s, backward_s)` | The same, with buttons that skip by seconds (`f64`, for example `30.0` and `15.0`). `0.0` leaves that button out. The lock screen shows them in place of next and previous, so leave `MEDIA_CMD_NEXT` and `MEDIA_CMD_PREV` out of the mask |
+| `fx.audio_session(mode)` | iOS: activate the audio session as `.Playback`, `.SpokenAudio` or `.Ambient`, or give it up with `.Inactive`. For an app with its own audio engine. Does nothing on Mac |
 | `fx.now_playing(title, artist, album, duration_s, elapsed_s, playing)` / `fx.clear_now_playing()` | Publish or clear system metadata. The first three arguments are `str`, both times are `f64` seconds and `playing` is `bool`. The app controls playback separately |
+| `fx.now_playing_info(info)` | The same from a `bloodkit.NowPlayingInfo { title, playing, artist, album, duration_s, elapsed_s, rate, artwork }`. Only `title` and `playing` are required. `rate` is the playback speed (`f64`, `1.0` if left out) and `artwork` a file path, an `http(s)` address or `""` |
 | `fx.defaults_set(key, val)` / `fx.defaults_get(key, def_key)` | `NSUserDefaults` preference persistence |
 | `fx.undo(label, undo_msg, redo_msg)` | Real `NSUndoManager` (`Cmd+Z`, Edit `"Undo <label>"`, Shake-to-Undo) |
+| `fx.notice("Removed", "Undo", .Undo)` | Show a native notice and announce it to VoiceOver. Only pressing the action sends the message. On iOS it moves into an open sheet or cover, where VoiceOver can reach it, and back when that closes, and it stays above the docked software keyboard. A new notice in the same window replaces it, and it expires after five seconds (15 seconds when VoiceOver is running). Headless tests can inspect `fx.cmds` and `fx.msgs`. |
 | `fx.alert(title, msg)` / `fx.confirm(t, m, ok, msg)` / `fx.confirm_destructive(...)` | Native `UIAlertController` / `NSAlert` |
 | `fx.prompt(key, title, msg, placeholder, initial, ok_label)` | Alert with a text field; the answer arrives in `app.prompt_done(key)` |
 | `fx.net_get(key, url)` / `fx.net_get_cached(...)` / `fx.net_post_json(...)` / `fx.net_cancel(key)` | Keyed `NSURLSession` + persistent `NSURLCache` (cancels stale requests for same key) |
@@ -209,19 +243,171 @@ For both storage APIs, relative paths keep only the filename under `Documents/` 
 
 `DataLoadState` distinguishes `.Ok` (use `text`), `.Missing` (no file), `.Empty` (zero bytes) and `.Error` (inspect `error`). Test these states with `is_ok()`, `is_missing()`, `is_empty()` and `is_error()` on the result. The host rejects non-regular files such as FIFOs without blocking. It rejects regular files larger than `UINT32_MAX` bytes before allocating the snapshot. Malformed UTF-8 is an error. Keep the original file intact when reading or parsing fails.
 
+## Native services and the iOS sandbox
+
+To share C or Objective-C `extern service` sources between macOS and iOS with Blood 0.0.25, put `c_sources` and `c_flags` in `common: Link { ... }` in `package.blood`. List Mac frameworks separately in `macos: Link { frameworks: [...] }`.
+
+Blood cannot embed frameworks in an iOS static archive. `bk` links them when it builds the app. Repeat `--framework NAME` for each Apple framework you need beyond the defaults in `scripts/build-ios.sh`. Repeat `--resource PATH` to copy extra files or folders into the root of the iOS `.app` alongside the executable.
+
+- **Resolve paths at runtime.** Treat the app container path as new on every install or update. Persist only the path relative to Application Support, Documents or Caches. Ask `NSFileManager` for the current directory URL and append the saved path when opening the file. For nested paths, pass the resulting absolute path to BloodKit since its relative-path storage APIs keep only the filename.
+- **Keep large downloads out of iCloud Backup.** Put replaceable media, models and other cached files in `Library/Caches/`. iOS can purge them. For downloads that must stay available offline, create a dedicated directory in Application Support and set `NSURLIsExcludedFromBackupKey` on that directory. Replacing an individual file can clear the flag on that file.
+- **Look up bundled resources with `NSBundle`.** An iOS `.app` is flat. A file at `MyApp.app/Contents/Resources/model.bin` on macOS lives at `MyApp.app/model.bin` on iOS.
+
 ## Media commands and background audio
 
 In `draw`, use `app.media_commands() -> Vec<MediaCommand>` or `app.on_media_command { cmd => .Media(cmd.clone()) }` with a `Media(bloodkit.MediaCommand)` case in `Msg`. The mapper emits one message per command in native order, including duplicates. Both APIs expose the same batch on the first draw only. Redraws before presentation do not replay it.
 
-`MediaCommand` includes the transport commands `Play`, `Pause`, `TogglePlayPause`, `Next`, `Previous` and `Seek(f32)` (position in seconds).
+`MediaCommand` includes the transport commands `Play`, `Pause`, `TogglePlayPause`, `Next`, `Previous`, `Seek(f32)` (position in seconds), `SkipForward(f32)` and `SkipBackward(f32)` (seconds to skip).
 
-On iOS, windows that own an `AudioPlayer` receive `InterruptionBegan`, `InterruptionEnded(bool)` and `RouteUnplugged`. Opening a player installs the audio session observers. Calling `fx.media_commands(mask)` alone does not install them. The host sends `InterruptionEnded(true)` when iOS sets `shouldResume` and sends no end event otherwise.
+On iOS, windows that own an `AudioPlayer` receive `InterruptionBegan`, `InterruptionEnded(bool)` and `RouteUnplugged`. Opening a player installs the audio session observers. Calling `fx.media_commands(mask)` alone does not install them. The host sends them `InterruptionEnded(true)` when iOS sets `shouldResume` and no end event otherwise.
+
+### Your own audio engine
+
+An app that plays through `AudioQueue` or `AVAudioEngine` instead of `AudioPlayer` activates the audio session before each start of the engine, also when it resumes. The thread that starts the engine calls `bloodkit.audio_session_set(mode) -> bool`, and starts it only after `true`. This also goes for an app that starts it in `on`, declared as `on(...) needs { bloodkit.BkHost }`. Don't use `fx.audio_session(mode)` there: like all effects it runs after `on` has returned, so the engine would start before the session is active. It suits changes that no engine start in the same `on` depends on, such as `.Inactive` after the engine has stopped.
+
+| `AudioSessionMode` | Use |
+|---|---|
+| `.Playback` | Music. Plays with the mute switch on, stops other apps and uses the long-form AirPlay route |
+| `.SpokenAudio` | Podcasts and audiobooks. As `.Playback`, but spoken prompts such as navigation interrupt it instead of talking over it |
+| `.Ambient` | Sounds that mix with other apps and obey the mute switch. No background playback |
+| `.Inactive` | Give the sound back, so that an interrupted app can go on. Stop your engine first: iOS can refuse while it runs, and then the session stays yours until you ask again |
+
+Until `.Inactive`, `app.on_media_command` receives `InterruptionBegan`, `InterruptionEnded(bool)` (here also with `false`, when the app should stay paused), `RouteUnplugged` and `SessionLost`.
+
+A refusal, for example during a call, and a lost session reach the app in two ways:
+
+| | How the app hears of it |
+|---|---|
+| `audio_session_set(mode)` is refused | It returns `false` at once. No `SessionLost` follows |
+| `fx.audio_session(mode)` is refused | `SessionLost` arrives as a `MediaCommand` |
+| `.Inactive` is refused | `audio_session_set(.Inactive)` returns `false`. `fx.audio_session(.Inactive)` tells the app nothing, and sends no `SessionLost`: the session is still yours. Call `audio_session_set` if you need the answer |
+| iOS restarts its media services later | `SessionLost` arrives as a `MediaCommand`, whichever call activated the session |
+
+If an activation is refused or the session is lost, show the app as paused, and build the engine again at the next Play rather than at once. A `false` can also mean that the media services restarted just then.
+
+Show the app as playing only once the engine has started. In this example each start has a number, and `on` ignores the answer to a start that a Pause, an interruption or a newer Play has overtaken.
+
+```blood
+pub enum Msg {
+    Media(bloodkit.MediaCommand),
+    StartEngine(u64), PauseEngine, LoseEngine, SeekBy(f32), // to the worker
+    EngineStarted(u64), EngineRefused(u64),                 // its answers
+}
+
+// In draw: app.on_media_command { cmd => .Media(cmd.clone()) }
+
+pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, bloodkit.BkHost } {
+    let engine = Engine.new() // yours. `start` returns whether it runs, `rebuild` makes a new queue at the same position
+    let lost = false
+    while w.next() is .Some(m) {
+        match m {
+            .StartEngine(id) => {
+                let active = bloodkit.audio_session_set(.SpokenAudio)
+                if active && lost {
+                    engine.rebuild()
+                    lost = false
+                }
+                if active && engine.start() {
+                    w.send(.EngineStarted(id))
+                } else {
+                    lost = true
+                    w.send(.EngineRefused(id))
+                }
+            }
+            .PauseEngine => engine.pause(),
+            .LoseEngine => {
+                engine.stop()
+                lost = true
+            }
+            .SeekBy(seconds) => engine.seek_by(seconds),
+            _ => (),
+        }
+    }
+}
+
+priv fn show_playing(data: Data, mut fx: bloodkit.Effects<Msg>) {
+    fx.now_playing_info(bloodkit.NowPlayingInfo {
+        title: data.title.clone(), artist: data.show.clone(), playing: data.playing,
+        duration_s: data.duration, elapsed_s: data.elapsed, rate: 1.5, artwork: data.cover_path.clone(),
+    })
+}
+
+priv fn play(mut data: Data, mut fx: bloodkit.Effects<Msg>) {
+    data.start_id += 1u64
+    data.starting = true // `playing` waits for EngineStarted
+    data.resume_after_interruption = false
+    fx.work(.StartEngine(data.start_id))
+    fx.media_commands_skip(bloodkit.MEDIA_CMD_PLAY | bloodkit.MEDIA_CMD_PAUSE, 30.0, 15.0)
+}
+
+priv fn pause(mut data: Data, mut fx: bloodkit.Effects<Msg>) {
+    data.start_id += 1u64 // an answer that is still on its way no longer counts
+    data.starting = false
+    data.playing = false
+    data.resume_after_interruption = false
+    fx.work(.PauseEngine)
+    show_playing(data, mut fx) // `playing: false`, or the lock screen goes on counting at 1.5x
+}
+
+// In on
+.EngineStarted(id) => if id == data.start_id {
+    data.starting = false
+    data.playing = true
+    show_playing(data, mut fx)
+},
+.EngineRefused(id) => if id == data.start_id { pause(mut data, mut fx) },
+.Media(cmd) => match cmd {
+    .Play => play(mut data, mut fx),
+    .Pause | .RouteUnplugged => pause(mut data, mut fx),
+    .SessionLost => {
+        pause(mut data, mut fx)
+        fx.work(.LoseEngine) // the next StartEngine builds it again
+    }
+    .InterruptionBegan => {
+        let was_playing = data.playing || data.starting
+        pause(mut data, mut fx)
+        data.resume_after_interruption = was_playing
+    }
+    .InterruptionEnded(should_resume) => {
+        // Not for someone who had paused, or whose headphones came out meanwhile
+        if should_resume && data.resume_after_interruption { play(mut data, mut fx) }
+        data.resume_after_interruption = false
+    }
+    .SkipForward(seconds) => fx.work(.SeekBy(seconds)),
+    .SkipBackward(seconds) => fx.work(.SeekBy(-seconds)),
+    _ => (),
+},
+```
+
+Media commands reach the worker through `fx.work`, as above, also in the background with `--background-audio`. Calls from several threads take turns, and `.Inactive` wins over an activation that began before it, which then returns `false`. An `AudioPlayer` in the same app uses the mode chosen here.
+
+The picture of `fx.now_playing_info` loads in the background, is made at most 1024 pixels wide and high, and joins the text when it is there. It is kept while `artwork` stays the same, so update the position as often as you like. A web address must give at most 20 MiB and can redirect only to another web address. A file that is missing is tried again at the next call, a web address that fails only after `artwork` changes.
 
 Blood Tunes (`examples/player`) simulates playback of its built-in library without an audio session. **Open Audio File…** loads a local file into an `AudioPlayer` and leaves it paused. The example declares `on(...) needs { bloodkit.BkHost }` to call the audio API. On iOS, pressing Play calls `audio_play`, which activates the audio session with `AVAudioSessionCategoryPlayback`. Pass `--background-audio` to keep playing while the screen is locked.
 
 On Mac, the last window to call `fx.media_commands(mask)` with a nonzero mask owns the remote controls. Closing it clears the mask. Playback ownership can transfer to another window, but that window must call `fx.media_commands(mask)` again to reclaim remote input, for example when the user presses Play. With no replacement window, the player detaches.
 
 For background playback, add `--background-audio` to `./bin/bk build ios`, `./bin/bk run ios` or `./bin/bk dev ios`. Background audio ticks run `draw`, `on` and effects without rendering a Metal frame. The first foreground frame shows the updated state.
+
+## Background and foreground
+
+```blood
+app.on_background(.Pause)     // stop heavy work, save
+app.on_foreground(.Resume)    // refresh
+```
+
+| | `on_background` | `on_foreground` |
+|---|---|---|
+| iOS | The app enters the background (Home, another app, screen locked) | It is about to come back |
+| Mac | The app is hidden (`Cmd+H`) | It is shown again |
+
+- Losing focus sends nothing: a call or Control Center on iOS, or another app in front, a minimized or a covered window on Mac.
+- On iOS, `on` gets the background message before the app can be suspended, with or without background audio. Nothing is drawn. Keep it short: `fx.save_data` finishes in time, but a network request may not. Use `fx.work(msg)` to tell a worker thread to stop.
+- On iOS, `on` gets the foreground message before the first frame back is shown. On both, it comes only after a background message, so not at launch; use `app.on_startup` there.
+- If the app leaves and comes back more than once before a frame, `on` gets one message for each change, in the order they happened.
+- Each window gets its own message, Settings included. For work on shared `Data`, make the message safe to handle more than once.
+- `app.inputs.in_background` tells whether the app is in the background now. It stays true in every draw from the background event to the foreground event. `entered_background` and `entered_foreground` are true only in the frame of the change.
+- In a unit test, set `inp.entered_background = true` or `inp.entered_foreground = true` on `UiFrameInputs.empty()`. With both set, `inp.in_background` tells which came last, and `inp.lifecycle_changes` how many there were if more than two.
 
 ## Pictures whose file comes later
 Give the path right away, wherever a picture can go (row, grid, form, hero, player bar, sidebar), and write the file when you have it: the picture appears by itself a tenth of a second or so after its last byte. The same goes for a file that is replaced or written over; until the new picture is there the old one stays, also when the file is deleted. Nothing polls, and a picture that never changes costs nothing after it has loaded. (Of more than 64 to 256 pictures at a time, the oldest are noticed when their file is replaced, but not when it is written over in place. So write to another name and rename.) Web addresses are not watched.
@@ -262,6 +448,43 @@ pub fn bk_app_work(worker_box: u64) {
 
 - On Quit (`Cmd+Q`, `fx.quit()`) `w.next()` gives `.None`, and the app waits up to two seconds for `work` to return. When the Dock, a logout or iOS ends the app there is no such moment, so save as you go.
 - On the Mac, the first ordinary window to collect a reply runs `on` for it. Settings can handle a reply itself when it is the only window left. Keep shared results in `Data` and include an identifier in `Msg` for window-specific work. On iPhone and iPad, apps use a single scene.
+
+## The app's settings (`bk.json`)
+
+`bk.json`, next to `workspace.blood`, says what the app is called and what its bundle needs. `bk dev`, `run`, `look`, `build` and `archive` read it.
+
+```json
+{
+  "app": "field_notes",
+  "name": "Field Notes",
+  "bundle_id": "com.example.fieldnotes",
+  "accent": "8B3DFF",
+  "icon": "assets/App.icon",
+  "ios": {
+    "background_audio": true,
+    "frameworks": ["MediaPlayer"],
+    "resources": ["assets/words.bin"]
+  }
+}
+```
+
+| Setting | Where | Meaning |
+|---|---|---|
+| `app`, `name`, `bundle_id` | anywhere | The folder of the app's package, its name and its bundle ID. All three are needed |
+| `accent` | anywhere | `RRGGBB`, or `RRGGBB,DARK_RRGGBB` |
+| `icon`, `display_name` | top or `ios` | A PNG or a layered `.icon`, and the name under the icon. Only iOS builds use them |
+| `background_audio` | `ios` | `true` declares the audio background mode |
+| `frameworks`, `resources` | `ios` | More Apple frameworks to link, and files or folders to put next to the program |
+| `entitlements` | `ios` | A property list to sign with |
+
+- `ios` and `mac` win over the settings at the top, so one workspace can have a different app for each.
+- Options win over `bk.json`. `--framework` and `--resource` add to its lists. `--app` with another app, or `--entry`, starts without its settings.
+- Paths are relative to `bk.json`. `app` has to be in the workspace; the others can lead out of it. A missing file, an unknown setting or a wrong type stops the build.
+- An app without `bk.json` takes its settings from `scripts/run-mac.sh` and `scripts/run-ios.sh`. With one, those scripts are not read.
+
+**Trying a BloodKit change:** `./bin/bk dev ios --bloodkit ../bloodkit` builds the app with the BloodKit clone in that folder. `run`, `look` and `build` take it too, `archive` refuses it. The build happens in a copy under `build/`, so `package.blood` and `package.lock` stay as they are.
+
+**BloodKit from Git:** such an app has no `bin/bk` and no `scripts/`. Run the `bk` of a clone from inside the app: `../bloodkit/bin/bk dev ios`. It builds with the revision in `package.lock`.
 
 ## Examples
 
@@ -325,7 +548,48 @@ fn show_plant(mut p: bloodkit.Page<Msg>, plant: Plant) {
 }
 ```
 
+When the path alone says what is open, on the Mac too, `d.pages` declares all levels at once. `move id` is needed, as in
+`c.on_reorder_many`:
+
+```blood
+app.nav_path(mut win.path)
+app.destination("music", "Music", "music.note") { d =>
+    // Tiles, or rows beside an album
+    d.adaptive_collection("albums", data.albums.len(), 150.0) { i =>
+        let a = data.albums[i.index]
+        i.id(a.id)
+        i.title(a.name)
+        i.subtitle(a.artist)
+        i.image(a.cover, "music.note")
+        i.on_tap(.Open(a.id.clone(), a.name.clone()))      // on: pop_to_root(), then push(id, name)
+    }
+    d.pages(win.path) { p, move id =>
+        if find_album(data, id) is .Some(a) { show_album(mut p, a) } else { show_track(mut p, data, id) }
+    }
+}
+```
+
+**Beside a detail pane, use list rows or `adaptive_collection`, not a `grid`.** The list column of an open iPhone Duo or an
+iPad is about 320 points wide, which leaves room for one or two cramped tiles.
+
 ### Messages, scrolling and effects
+
+`draw` can run several times for one frame: again after a message or an edit changed the state, and again once widths are
+known. Two calls send a message to `on` from `draw`, and they differ in which of these runs count:
+
+- **`app.emit(msg)` is for a message that follows from the state**, as `if data.loading { app.emit(.Load) }`. BloodKit handles
+  it on the first pass and on each further input or load pass, so it can arrive several times in one frame.
+  **Keep its condition true until `on` clears it.** If the condition only becomes true in a later run, the next
+  frame's first run sends the message. If `draw` clears the condition itself, a message of a later run is lost.
+- **`app.emit_once(key, msg)` is for a message that `draw` may send only once**, as `if win.just_opened { win.just_opened = false;
+  app.emit_once("opened", .Opened) }`. It is handled whichever run sends it, at most once in a frame for each `key`. The first
+  message with a key counts, so give different messages different keys.
+  Once per frame, not once ever. If the condition stays true, it is sent again in the next frame.
+
+Messages are handled in the order they were sent, both kinds together, and a later run's after an earlier one's. A message of
+`emit_once` that comes when the frame has no run left to show its effect is the first of the next frame, and none is lost. If
+`draw` sends messages for ever because `on` never changes their condition, BloodKit stops asking for new frames after about a
+second.
 
 ```blood
 // In draw, bind the tab before declaring the two destinations. Initialize win.tab to "transcript".

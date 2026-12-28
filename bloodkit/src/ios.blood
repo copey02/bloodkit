@@ -2947,6 +2947,9 @@ pub const IOS_ROW_SMALL_PICTURE: f32 = 36.0
 /// Width a row's badge takes: a 12 pt symbol and 10 pt of space
 pub const IOS_ROW_BADGE_W: f32 = 22.0
 
+/// From the outer edge of a badge beside a value below the text to the badge's middle
+priv const IOS_ROW_BADGE_MID: f32 = 7.0
+
 /// Where a row's symbol or picture starts, from the row's edge.
 pub const IOS_ROW_PICTURE_X: f32 = 20.0
 
@@ -2977,8 +2980,12 @@ priv struct IOSRowLayout {
     pad_v: f32
     left_x_off: f32
     right_x_pad: f32
-    /// Width of the title and the subtitle, and of a value below them
+    art_above_h: f32
+    /// Width of the title and the subtitle
     title_col_w: f32
+    /// The badge is on the first line of the value below the text, not at the end of the row
+    badge_by_value: bool
+    /// Width of the value, beside the text or below it
     val_w: f32
     val_h: f32
     title_lines: u64
@@ -3000,12 +3007,14 @@ priv fn ios_measure_wrapped_count(mut ctx: RenderContext, text: str, max_w: f32,
 /// The lines a text of `lines` lines takes with this limit.
 priv fn ios_row_lines(lines: u64, limit: i32) -> u64 { if limit <= 0i32 { lines } else { ui_row_lines(lines, limit) } }
 
-/// `room` is how high the row may get: that of a row which has its height already, and is drawn.
+/// `room` is how high the row may get: that of a row which has its height already, and is drawn. Only a `managed_picture`,
+/// one that BloodKit draws where the layout says, may go above the text. Other callers draw theirs in the middle of the row.
 priv fn ios_compute_row_layout(
     mut ctx: RenderContext,
     t: IOSRowText,
     row_w: f32,
-    room: f32
+    room: f32,
+    managed_picture: bool
 ) -> IOSRowLayout needs { BkHost } {
     let title = t.title
     let subtitle = t.subtitle
@@ -3029,8 +3038,16 @@ priv fn ios_compute_row_layout(
     let val_lh = ios_line_pitch(val_sz)
     let pad_v: f32 = if subtitle.len() > 0u64 { 13.83 } else { 15.0 }
 
-    let left_x_off = ios_row_text_x(t)
     let right_x_pad: f32 = ios_row_end_pad(t.show_chevron) + t.trailing
+    // Leave at least one em for large glyphs. Move the artwork above the text if it crowds out the badge and value.
+    let min_value_w = if val_sz > 40.0 { val_sz } else { 40.0 }
+    let left_x_off = ios_row_text_x(t)
+    let art_above_h: f32 = 0.0
+    if dt >= 1.5 && (t.picture <= 0.0 || managed_picture) && t.has_badge && value_text.len() > 0u64 && left_x_off > IOS_ROW_PICTURE_X
+        && row_w - left_x_off - right_x_pad < IOS_ROW_BADGE_W + min_value_w {
+        left_x_off = IOS_ROW_PICTURE_X
+        art_above_h = (if t.picture > 0.0 { t.picture } else { 30.0 }) + 12.0
+    }
     let raw_avail = row_w - left_x_off - right_x_pad
     let avail_w: f32 = if raw_avail > 40.0 { raw_avail } else { 40.0 }
 
@@ -3058,12 +3075,23 @@ priv fn ios_compute_row_layout(
     } else {
         val_sz_1.w
     }
-    // Long text never runs into the value beside it or the badge, which stays at the end when the value goes below
-    let beside = (if value_text.len() > 0u64 && !stacked { val_max_w + 16.0 } else { 0.0 }) + (if t.has_badge { IOS_ROW_BADGE_W } else { 0.0 })
+    // At accessibility sizes the badge goes below with the value, and leaves the title and the subtitle the whole width.
+    // Otherwise long text never runs into the value beside it or the badge.
+    let stacked_badge = stacked && big && t.has_badge
+    let badge_by_value = stacked_badge && avail_w >= IOS_ROW_BADGE_W + min_value_w
+    let badge_above = stacked_badge && !badge_by_value
+    let beside = (if value_text.len() > 0u64 && !stacked { val_max_w + 16.0 } else { 0.0 }) + (if t.has_badge && !stacked_badge { IOS_ROW_BADGE_W } else { 0.0 })
     let title_col_w = if avail_w - beside > 40.0 {
         avail_w - beside
     } else {
         40.0
+    }
+    let val_w = if !stacked {
+        val_max_w
+    } else if badge_by_value {
+        title_col_w - IOS_ROW_BADGE_W
+    } else {
+        title_col_w
     }
 
     let title_lines = ios_row_lines(ios_measure_wrapped_count(mut ctx, title, title_col_w, title_sz, 400u32), t.title_lines)
@@ -3071,12 +3099,13 @@ priv fn ios_compute_row_layout(
     let val_lines: u64 = if value_text.len() == 0u64 {
         0u64
     } else if stacked {
-        ios_measure_wrapped_count(mut ctx, value_text, title_col_w, val_sz, 400u32)
+        ios_measure_wrapped_count(mut ctx, value_text, val_w, val_sz, 400u32)
     } else {
         1u64
     }
 
-    let content_h: f32 = title_lines.to_f32() * title_lh
+    let content_h: f32 = art_above_h + title_lines.to_f32() * title_lh
+    if badge_above { content_h = content_h + IOS_ROW_BADGE_W }
     if sub_lines > 0u64 {
         content_h = content_h + 1.0 + sub_lines.to_f32() * sub_lh
     }
@@ -3091,7 +3120,7 @@ priv fn ios_compute_row_layout(
     let raw_h = ((pad_v * 2.0 + content_h) * 3.0).round() / 3.0
     let total_h = if raw_h > min_h { raw_h } else { min_h }
     // A row whose height the caller fixed may be too low for all of these lines: then the value stays at the end
-    if stacked && !big && subtitle.len() > 0u64 && total_h > room + 1.0 { return ios_compute_row_layout(mut ctx, t, row_w, 0.0) }
+    if stacked && !big && subtitle.len() > 0u64 && total_h > room + 1.0 { return ios_compute_row_layout(mut ctx, t, row_w, 0.0, managed_picture) }
 
     IOSRowLayout {
         stacked,
@@ -3104,9 +3133,11 @@ priv fn ios_compute_row_layout(
         val_lh,
         pad_v,
         left_x_off,
+        art_above_h,
         right_x_pad,
         title_col_w,
-        val_w: val_max_w,
+        badge_by_value,
+        val_w,
         val_h: val_sz_1.h,
         title_lines,
         sub_lines,
@@ -3132,7 +3163,12 @@ pub fn ios_list_row_height_ex(
 
 /// The same for a row with a picture or with limits to its lines.
 pub fn ios_list_row_height_for(mut ctx: RenderContext, t: IOSRowText, row_w: f32) -> f32 needs { BkHost } {
-    ios_compute_row_layout(mut ctx, t, row_w, 1.0e6).total_h
+    ios_compute_row_layout(mut ctx, t, row_w, 1.0e6, false).total_h
+}
+
+/// The height of a row whose picture BloodKit draws.
+priv fn ios_managed_row_height(mut ctx: RenderContext, t: IOSRowText, row_w: f32) -> f32 needs { BkHost } {
+    ios_compute_row_layout(mut ctx, t, row_w, 1.0e6, true).total_h
 }
 
 /// Convenience Dynamic-Type row height helper for standard rows (no leading symbol or chevron).
@@ -3199,7 +3235,8 @@ priv fn ios_row_text(mut ctx: RenderContext, layer: u32, text: str, x: f32, y: f
 }
 
 /// Draws a row all of whose text is in `t`, with a symbol, unless empty, on `icon_bg` at the start. The caller draws a
-/// picture. A trailing badge has its own space, so long text never collides with it.
+/// picture, in the middle of the row's height at `IOS_ROW_PICTURE_X`. A badge has its own space at the end, or before a
+/// value below the text at accessibility sizes, so text never collides with it.
 pub fn ios_list_row_of(
     mut ctx: RenderContext,
     id: str,
@@ -3211,9 +3248,10 @@ pub fn ios_list_row_of(
     badge_color: Color,
     show_sep: bool
 ) needs { BkHost } {
-    ios_list_row_of_state(mut ctx, id, r, t, symbol, icon_bg, badge_symbol, badge_color, show_sep, false)
+    let _ = ios_list_row_of_state(mut ctx, id, r, t, symbol, icon_bg, badge_symbol, badge_color, show_sep, false, false)
 }
 
+/// Returns the top of the picture for the caller that draws it, who measures the row with the same `managed_picture`.
 priv fn ios_list_row_of_state(
     mut ctx: RenderContext,
     id: str,
@@ -3224,8 +3262,9 @@ priv fn ios_list_row_of_state(
     badge_symbol: str,
     badge_color: Color,
     show_sep: bool,
-    selected: bool
-) needs { BkHost } {
+    selected: bool,
+    managed_picture: bool
+) -> f32 needs { BkHost } {
     let title = t.title
     let subtitle = t.subtitle
     let value_text = t.value
@@ -3236,7 +3275,7 @@ priv fn ios_list_row_of_state(
         ctx_add_rect(mut ctx, layer, rect_inset(r, 2.0, 1.0), pbg, 12.0, 0.0, Color.clear())
     }
     let has_sym = symbol.len() > 0u64
-    let m = ios_compute_row_layout(mut ctx, t, r.w, r.h)
+    let m = ios_compute_row_layout(mut ctx, t, r.w, r.h, managed_picture)
     let cy = rect_center_y(r)
     let text_x = r.x + m.left_x_off
     if has_sym && symbol != IOS_ROW_ICON_SPACE {
@@ -3263,6 +3302,9 @@ priv fn ios_list_row_of_state(
     }
     let cur_y = (if r.h > content_h + 2.0 { r.y + (r.h - content_h) * 0.5 } else { r.y + m.pad_v }) + (if subtitle.len() > 0u64 { 1.0 } else { 0.0 })
 
+    let picture_y = if m.art_above_h > 0.0 { cur_y } else { cy - t.picture * 0.5 }
+    cur_y = cur_y + m.art_above_h
+
     // Title and subtitle come before the value, so that VoiceOver reads them first
     if title.len() > 0u64 && m.title_col_w > 12.0 {
         ios_row_text(mut ctx, layer, title, text_x, cur_y, m.title_col_w, m.title_sz, m.title_lh, if wraps { m.title_lines } else { 1u64 }, ctx.palette.text_primary)
@@ -3274,18 +3316,42 @@ priv fn ios_list_row_of_state(
         cur_y = cur_y + (if wraps { m.sub_lines.to_f32() } else { 1.0 }) * m.sub_lh
     }
     let val_left = rx
+    let badge_x = rx - 12.0
+    let badge_y = cy
     if value_text.len() > 0u64 {
         if m.stacked {
             cur_y = cur_y + (if m.big { 4.0 } else { 2.0 })
-            let _ = ctx_add_wrapped_text(mut ctx, layer, value_text, Rect.new(text_x, cur_y, m.title_col_w, 0.0), m.val_sz, 400u32, false, ctx.palette.text_secondary, VIBRANCY_NONE, m.val_lh)
+            val_left = text_x
+            if m.badge_by_value {
+                // Before the first line, from where it is read: at its right if it runs from right to left
+                let lines = ctx_wrap_lines(mut ctx, value_text, m.val_w, m.val_sz, 400u32, false)
+                let start = if lines > 0u64 { ctx.wrap_starts[0].to_u64() } else { 0u64 }
+                let end = if lines > 0u64 { ctx.wrap_ends[0].to_u64() } else { value_text.len() }
+                // The space at which it breaks takes no room
+                while end > start && value_text.byte(end - 1u64) == 32u8 { end = end - 1u64 }
+                let first = text_slice(value_text, start, end)
+                if text_runs_from_right(first) {
+                    badge_x = text_x + ctx_measure_text(mut ctx, first, m.val_sz, 400u32, false).w + IOS_ROW_BADGE_W - IOS_ROW_BADGE_MID
+                } else {
+                    badge_x = text_x + IOS_ROW_BADGE_MID
+                    val_left = text_x + IOS_ROW_BADGE_W
+                }
+                badge_y = cur_y + m.val_h * 0.5
+            } else if m.big && t.has_badge {
+                badge_x = text_x + IOS_ROW_BADGE_MID
+                badge_y = cur_y + IOS_ROW_BADGE_W * 0.5
+                cur_y = cur_y + IOS_ROW_BADGE_W
+            }
+            let _ = ctx_add_wrapped_text(mut ctx, layer, value_text, Rect.new(val_left, cur_y, m.val_w, 0.0), m.val_sz, 400u32, false, ctx.palette.text_secondary, VIBRANCY_NONE, m.val_lh)
         } else {
             val_left = rx - m.val_w
+            badge_x = val_left - 12.0
             // Nothing is drawn in 4 points or less, which is all that a lone "I" needs in small text
             let _ = ctx_add_text_truncated(mut ctx, layer, value_text, val_left, cy - m.val_h * 0.5, if m.val_w > 8.0 { m.val_w } else { 8.0 }, m.val_sz, 400u32, false, ctx.palette.text_secondary, VIBRANCY_NONE)
         }
     }
     if badge_symbol.len() > 0u64 {
-        ctx_add_symbol(mut ctx, layer, badge_symbol, val_left - 12.0, cy, 12.0, 500u32, badge_color, VIBRANCY_NONE)
+        ctx_add_symbol(mut ctx, layer, badge_symbol, badge_x, badge_y, 12.0, 500u32, badge_color, VIBRANCY_NONE)
     }
     if is_interactive { ctx_pop_decorative(mut ctx) }
 
@@ -3316,6 +3382,7 @@ priv fn ios_list_row_of_state(
         hr.cursor = CURSOR_POINTER
         ctx_add_hit(mut ctx, hr)
     }
+    picture_y
 }
 
 priv fn ios_register_hosted_swipe_row(

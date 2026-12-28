@@ -14,6 +14,23 @@ namespace bloodkit
 // 1. Retained Per-Window Runtime State (Non-Generic, 0 Hz Idle)
 // ----------------------------------------------------------------------------
 
+/// Where a block of a page was drawn last: its list's or grid's `ui_list_block_id`, or "", and how far down the page it starts.
+priv struct UiBlockTop {
+    id: str
+    top: f64
+}
+
+/// A page whose `adaptive_collection`s above the screen turn from tiles into rows or back. What is on screen stays: `block`
+/// is the first one that is not above it, which was at `was_top` when the page was scrolled to `offset`.
+priv struct UiAdaptiveShift {
+    block: u64
+    id: str
+    was_top: f64
+    offset: f64
+    /// About how far the page will have to move, by which `draw` finds the rows to build
+    guess: f64
+}
+
 pub struct UiNamedScroll {
     pub id: str
     pub mac_x: ScrollAxisState
@@ -76,6 +93,9 @@ pub struct UiNamedScroll {
     pub footer_hs: Vec<f32>
     /// Frames in a row that lacked rows on screen (without tiles)
     pub short_runs: u32
+    /// Of a page of several blocks
+    block_tops: Vec<UiBlockTop> = Vec.new()
+    adaptive_shift: Option<UiAdaptiveShift> = .None
 }
 
 /// A pushed page or a second column of the last frame, and the list or form that scrolls in it.
@@ -189,6 +209,7 @@ pub struct UiWindowRuntime {
     pub notify_auth_denied: bool
     pub last_canvas_w: f32
     pub canvas_widths: Vec<UiCanvasWidth>
+    adaptive_places: Vec<UiAdaptivePlace> = Vec.new()
     /// How often this frame was planned again for the widths of its canvases: on the Mac or in iOS pages, and in an iOS modal
     canvas_passes: u32 = 0u32
     canvas_modal_passes: u32 = 0u32
@@ -251,6 +272,7 @@ pub struct UiWindowRuntime {
     pub next_loaded_defaults: Vec<UiKeyedStr>
     pub next_net_results: Vec<NetResult>
     pub startup_sent: bool
+    pub in_background: bool = false
     pub sheet_open_flag: bool
     pub sheet_was_open: bool
     pub sheet_last_id: str
@@ -697,6 +719,10 @@ pub fn rt_build_scroll_metrics(rt: UiWindowRuntime, win_handle: u64, win_h: f32)
                 oy[0] = rt.scrolls[i].ios_y.offset_y_f64
                 ty[0] = oy[0] - rt.scrolls[i].ios_y.content_inset_top.to_f64()
             }
+        }
+        if rt.scrolls[i].adaptive_shift is .Some(shift) {
+            oy[0] = if oy[0] + shift.guess > 0.0 { oy[0] + shift.guess } else { 0.0 }
+            ty[0] = if ty[0] + shift.guess > 0.0 { ty[0] + shift.guess } else { 0.0 }
         }
         // Always honor live window height growth immediately on resize frames (never clip to stale pre-resize viewport!)
         let base_vh: f32 = if win_h > rt.scrolls[i].last_viewport_h { win_h } else { rt.scrolls[i].last_viewport_h }

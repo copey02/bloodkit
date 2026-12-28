@@ -10,12 +10,16 @@ pub struct App<Msg> {
     pub plan: UiPlan
     pub inputs: UiFrameInputs
     pub emitted: Vec<Msg>
+    /// From `emit_once`, in order
+    pub emitted_once: Vec<UiOnceMsg<Msg>> = Vec.new()
     pub binding_changed: bool
     pub sheet_discard_prompt: bool
     pub sheet_cancel_pending: bool
     pub accessory_messages: Option<UiAccessoryMessages<Msg>> = .None
     pub pending_accessory: Option<Msg> = .None
     pub now_messages: Option<UiNowMessages<Msg>> = .None
+    /// For each lifecycle change of the frame, in order, where in `emitted` its messages end.
+    pub lifecycle_ends: Vec<u64> = Vec.new()
 }
 
 pub fn App.new<Msg>(move inputs: UiFrameInputs) -> App<Msg> {
@@ -131,8 +135,21 @@ pub fn App.tab_bar_shrinks<Msg>(mut app: App<Msg>) {
     app.plan.tab_bar_shrinks = true
 }
 
+/// Sends a message to `on` that follows from the state, as `if data.loading { app.emit(.Load) }`. It is handled on the first
+/// pass of a frame and on each further input or load pass, so it can arrive several times in one frame. Keep the condition
+/// true until `on` clears it: if it only becomes true in a later run, the next frame's first run sends the message. For a
+/// condition that `draw` clears itself, use `emit_once`, which sends at most once a frame for each key.
 pub fn App.emit<Msg>(mut app: App<Msg>, move msg: Msg) {
     app.emitted.push(move msg)
+}
+
+/// Sends a message to `on` whichever run of `draw` it comes from, at most once a frame for each `key`: the first message with
+/// a key counts, and others with the same key are left out until the next frame. A message that comes too late to be handled
+/// in its frame is the next frame's.
+pub fn App.emit_once<Msg>(mut app: App<Msg>, key: str, move msg: Msg) {
+    for i in 0..app.emitted_once.len() { if app.emitted_once[i].key == key { return } }
+    let at = app.emitted.len()
+    app.emitted_once.push(UiOnceMsg { key: key.clone(), at, msg: move msg })
 }
 
 pub fn App.is_mac<Msg>(app: App<Msg>) -> bool { app.inputs.platform == PLATFORM_MACOS }
@@ -142,10 +159,59 @@ pub fn App.is_compact<Msg>(app: App<Msg>) -> bool { app.inputs.is_compact }
 pub fn App.is_split<Msg>(app: App<Msg>) -> bool { app.inputs.is_split_showing_both }
 pub fn App.is_light_mode<Msg>(app: App<Msg>) -> bool { app.inputs.is_light_mode }
 
+pub fn App.is_online<Msg>(app: App<Msg>) -> bool { app.inputs.is_online }
+pub fn App.is_on_cellular<Msg>(app: App<Msg>) -> bool { app.inputs.is_on_cellular }
+
+/// Map each URL delivered to this window once, in host order.
+pub fn App.on_open_url<Msg>(mut app: App<Msg>, map: (str) -> Msg) {
+    if app.inputs.consumed { return }
+    for url in app.inputs.opened_urls { app.emitted.push(map(url)) }
+}
+
 pub fn App.on_startup<Msg>(mut app: App<Msg>, move msg: Msg) {
     if !app.inputs.consumed && app.inputs.is_startup {
         app.emitted.push(move msg)
     }
+}
+
+/// Sends `msg` once each time the app goes to the background. On iOS it reaches `on` before iOS suspends the app, without
+/// drawing. On the Mac the app is in the background while it is hidden. An inactive app that still shows is not.
+pub fn App.on_background<Msg: std.Clone>(mut app: App<Msg>, move msg: Msg) {
+    if app.inputs.consumed || !app.inputs.entered_background { return }
+    app.emit_lifecycle(msg, true)
+}
+
+/// Sends `msg` once each time the app comes back after `on_background`, on iOS before its first frame shows. Not at launch.
+pub fn App.on_foreground<Msg: std.Clone>(mut app: App<Msg>, move msg: Msg) {
+    if app.inputs.consumed || !app.inputs.entered_foreground { return }
+    app.emit_lifecycle(msg, false)
+}
+
+/// A frame can hold several changes, and background and foreground take turns in it. Each change gets the messages of its
+/// hook, in the order of the events, whichever hook `draw` calls first.
+priv fn App.emit_lifecycle<Msg: std.Clone>(mut app: App<Msg>, msg: Msg, to_background: bool) {
+    let both = app.inputs.entered_background && app.inputs.entered_foreground
+    // Inputs made by hand have no count
+    let n = if !both { 1u64 } else if app.inputs.lifecycle_changes > 2u32 { app.inputs.lifecycle_changes.to_u64() } else { 2u64 }
+    let last_to_background = if both { app.inputs.in_background } else { to_background }
+    if app.lifecycle_ends.len() == 0u64 { for _ in 0..n { app.lifecycle_ends.push(app.emitted.len()) } }
+    for i in 0..n {
+        let like_last = (n - 1u64 - i) % 2u64 == 0u64
+        if (like_last == last_to_background) != to_background { continue }
+        try { app.emitted.insert(app.lifecycle_ends[i], msg.clone())? } catch { std.NotFound { .. } => () }
+        for k in 0..app.emitted_once.len() {
+            if app.emitted_once[k].at > app.lifecycle_ends[i] {
+                app.emitted_once[k].at += 1u64
+            }
+        }
+        for j in i..n { app.lifecycle_ends[j] = app.lifecycle_ends[j] + 1u64 }
+    }
+}
+
+/// Map each file dropped on this Mac window once, in pasteboard order.
+pub fn App.on_file_drop<Msg>(mut app: App<Msg>, map: (str) -> Msg) {
+    if app.inputs.consumed || !app.is_mac() { return }
+    for path in app.inputs.dropped_files { app.emitted.push(map(path)) }
 }
 
 /// Commands delivered to this window on the first draw of this frame.
@@ -1578,11 +1644,17 @@ pub fn Section.switch<Msg>(mut s: Section<Msg>, id: str, label: str, mut on: boo
 }
 
 pub fn Section.picker<Msg>(mut s: Section<Msg>, id: str, label: str, mut selected_idx: u64, options: [str]) {
+    let _ = ui_picker_input(mut s, id, label, mut selected_idx, options)
+}
+
+priv fn ui_picker_input<Msg>(mut s: Section<Msg>, id: str, label: str, mut selected_idx: u64, options: [str]) -> bool {
+    let selected = false
     let id = ui_key(s.inputs, UI_CTRL_PICKER, id)
     if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
         if ev.int_val >= 0i64 {
             let nv = ev.int_val.to_u64()
-            if nv < options.len() && nv != selected_idx {
+            selected = nv < options.len()
+            if selected && nv != selected_idx {
                 selected_idx = nv
                 s.binding_changed = true
             }
@@ -1592,6 +1664,7 @@ pub fn Section.picker<Msg>(mut s: Section<Msg>, id: str, label: str, mut selecte
     c.u64_val = selected_idx
     for i in 0..options.len() { c.options.push(options[i].clone()) }
     s.plan.controls.push(move c)
+    selected
 }
 
 pub fn Section.segmented<Msg>(mut s: Section<Msg>, id: str, label: str, mut selected_idx: u64, options: [str]) {
@@ -1649,10 +1722,16 @@ pub fn Section.color_picker<Msg>(mut s: Section<Msg>, id: str, label: str, mut c
 }
 
 pub fn Section.stepper<Msg>(mut s: Section<Msg>, id: str, label: str, mut val: f64, min_val: f64, max_val: f64, step: f64) {
+    let _ = ui_stepper_input(mut s, id, label, mut val, min_val, max_val, step)
+}
+
+priv fn ui_stepper_input<Msg>(mut s: Section<Msg>, id: str, label: str, mut val: f64, min_val: f64, max_val: f64, step: f64) -> bool {
+    let changed = false
     let id = ui_key(s.inputs, UI_CTRL_STEPPER, id)
     if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
         let nv = if ev.f64_val < min_val { min_val } else if ev.f64_val > max_val { max_val } else { ev.f64_val }
         if nv != val {
+            changed = true
             val = nv
             s.binding_changed = true
         }
@@ -1663,6 +1742,7 @@ pub fn Section.stepper<Msg>(mut s: Section<Msg>, id: str, label: str, mut val: f
     c.max_val = max_val
     c.step_val = step
     s.plan.controls.push(move c)
+    changed
 }
 
 /// How many decimals a stepper's step and its lowest value have.
@@ -1699,22 +1779,116 @@ pub fn ui_stepper_widest(c: UiControlPlan) -> str {
 }
 
 pub fn Section.slider<Msg>(mut s: Section<Msg>, id: str, label: str, mut val: f32, min_val: f32, max_val: f32) {
+    let _ = ui_slider_input(mut s, id, label, mut val, min_val, max_val)
+}
+
+priv fn ui_slider_input<Msg>(mut s: Section<Msg>, id: str, label: str, mut val: f32, min_val: f32, max_val: f32) -> Option<bool> {
+    let ended: Option<bool> = .None
     let id = ui_key(s.inputs, UI_CTRL_SLIDER, id)
-    let span = if max_val > min_val { max_val - min_val } else { 1.0 }
+    // The span of two finite f32 bounds can overflow f32.
+    let lo = min_val.to_f64()
+    let hi = max_val.to_f64()
+    let span: f64 = if hi > lo { hi - lo } else { 1.0 }
     if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
-        let nv = min_val + ev.f32_val * span
-        let clamped = if nv < min_val { min_val } else if nv > max_val { max_val } else { nv }
-        if clamped != val {
-            val = clamped
-            s.binding_changed = true
+        let nv = if hi > lo && ev.f32_val >= 1.0 { hi } else { lo + ev.f32_val.to_f64() * span }
+        let clamped = if nv < lo { lo } else if nv > hi { hi } else { nv }
+        if ui_is_finite(clamped) {
+            // Both hosts reserve the slider integer payload for the end of tracking.
+            ended = .Some(ev.int_val == 1i64)
+            let next = clamped.to_f32()
+            if next != val {
+                val = next
+                s.binding_changed = true
+            }
         }
     }
-    let norm = (val - min_val) / span
+    let norm = (val.to_f64() - lo) / span
     let c = ui_ctrl_base(UI_CTRL_SLIDER, id, label)
-    c.f32_val = if norm < 0.0 { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
-    c.min_val = min_val.to_f64()
-    c.max_val = max_val.to_f64()
+    c.f32_val = if norm > 1.0 { 1.0 } else if norm > 0.0 { norm.to_f32() } else { 0.0 } // NaN shows the low end
+    c.min_val = lo
+    c.max_val = hi
     s.plan.controls.push(move c)
+    ended
+}
+
+@inline
+pub fn Section.switch_changed<Msg>(
+    mut s: Section<Msg>, id: str, label: str, value: bool,
+    build_msg: (bool) -> Msg from { build_msg }
+) {
+    let next = value
+    s.switch(id, label, mut next)
+    if next != value { s.emitted.push(build_msg(next)) }
+}
+
+@inline
+pub fn Section.picker_changed<Msg>(
+    mut s: Section<Msg>, id: str, label: str, value: u64, options: [str],
+    build_msg: (u64) -> Msg from { build_msg }
+) {
+    let next = value
+    s.picker(id, label, mut next, options)
+    if next != value { s.emitted.push(build_msg(next)) }
+}
+
+@inline
+pub fn Section.segmented_changed<Msg>(
+    mut s: Section<Msg>, id: str, label: str, value: u64, options: [str],
+    build_msg: (u64) -> Msg from { build_msg }
+) {
+    let next = value
+    s.segmented(id, label, mut next, options)
+    if next != value { s.emitted.push(build_msg(next)) }
+}
+
+@inline
+pub fn Section.stepper_changed<Msg>(
+    mut s: Section<Msg>, id: str, label: str, value: f64, min_val: f64, max_val: f64, step: f64,
+    build_msg: (f64) -> Msg from { build_msg }
+) {
+    let next = value
+    if ui_stepper_input(mut s, id, label, mut next, min_val, max_val, step) {
+        s.emitted.push(build_msg(next))
+    }
+}
+
+@inline
+pub fn Section.slider_changed<Msg>(
+    mut s: Section<Msg>, id: str, label: str, value: f32, min_val: f32, max_val: f32,
+    build_msg: (f32) -> Msg from { build_msg }
+) {
+    let next = value
+    if ui_slider_input(mut s, id, label, mut next, min_val, max_val) is .Some(_) {
+        if next != value { s.emitted.push(build_msg(next)) }
+    }
+}
+
+/// Like slider_changed, with a final message even when the thumb stopped moving before release.
+@inline
+pub fn Section.slider_edit<Msg>(
+    mut s: Section<Msg>, id: str, label: str, value: f32, min_val: f32, max_val: f32,
+    build_msg: (f32, bool) -> Msg from { build_msg }
+) {
+    let next = value
+    if ui_slider_input(mut s, id, label, mut next, min_val, max_val) is .Some(ended) {
+        if ended || next != value { s.emitted.push(build_msg(next, ended)) }
+    }
+}
+
+/// Match by value. Only paired labels and values can be selected.
+@inline
+pub fn Section.picker_value_changed<Msg, T: std.Eq>(
+    mut s: Section<Msg>, id: str, label: str, value: T, labels: [str], values: [T],
+    build_msg: (T) -> Msg from { build_msg }
+) {
+    let count = if labels.len() < values.len() { labels.len() } else { values.len() }
+    let index = 0u64
+    for i in 0..count {
+        if values[i] == value { index = i; break }
+    }
+    if ui_picker_input(mut s, id, label, mut index, labels[0..count]) {
+        if values[index] != value { s.emitted.push(build_msg(values[index])) }
+    }
 }
 
 pub fn Section.text_field<Msg>(mut s: Section<Msg>, id: str, label: str, mut text: str, placeholder: str) {
@@ -2157,6 +2331,8 @@ pub struct Page<Msg> {
     pub binding_changed: bool
     /// How far down the page the next block starts
     pub next_y: f64
+    /// An iOS destination's own page, which a detail pane can narrow to a list column
+    pub is_list_column: bool = false
 }
 
 /// Whether a block is a list without rows or a grid without tiles.
@@ -2241,6 +2417,16 @@ pub fn Page.refreshable<Msg>(mut p: Page<Msg>, refreshing: bool, move msg: Msg) 
     if !refreshing && !p.inputs.consumed && p.inputs.refreshed_id == p.plan.refresh_id {
         p.emitted.push(move msg)
     }
+}
+
+@inline
+pub fn Page.search_changed<Msg>(
+    mut p: Page<Msg>, query: str, placeholder: str,
+    build_msg: (str) -> Msg from { build_msg }
+) {
+    let next = query.clone()
+    p.search(mut next, placeholder)
+    if next != query { p.emitted.push(build_msg(next)) }
 }
 
 pub fn Page.search<Msg>(mut p: Page<Msg>, mut query: str, placeholder: str) {
@@ -2596,6 +2782,16 @@ pub fn Destination.back_title<Msg>(mut d: Destination<Msg>, back_title: str) {
     d.root.plan.back_title = back_title.clone()
 }
 
+@inline
+pub fn Destination.search_changed<Msg>(
+    mut d: Destination<Msg>, query: str, placeholder: str,
+    build_msg: (str) -> Msg from { build_msg }
+) {
+    let next = query.clone()
+    d.root.search(mut next, placeholder)
+    if next != query { d.root.emitted.push(build_msg(next)) }
+}
+
 pub fn Destination.search<Msg>(mut d: Destination<Msg>, mut query: str, placeholder: str) {
     d.root.search(mut query, placeholder)
 }
@@ -2754,6 +2950,32 @@ pub fn Destination.pushed_page<Msg>(
     ui_dest_end_pushed(mut d, move p)
 }
 
+priv fn ui_dest_begin_level<Msg>(d: Destination<Msg>, id: str, title: str, beside: bool) -> Page<Msg> {
+    if beside { ui_dest_begin_subpage(d, "i", id, title) } else { ui_dest_begin_pushed(d, id, title) }
+}
+
+priv fn ui_dest_end_level<Msg>(mut d: Destination<Msg>, move p: Page<Msg>, beside: bool) {
+    if beside { ui_dest_end_detail(mut d, move p) } else { ui_dest_end_pushed(mut d, move p) }
+}
+
+/// Declares every page of `path`, each from one body that gets the page and its id. In regular width the first is
+/// `d.detail` (beside the list on iPad and an open iPhone Duo, the inspector on the Mac) and the rest are `d.pushed_page`s.
+/// In compact width all of them are pushed. An empty path declares nothing. Bind the same path with `app.nav_path` first.
+@inline
+pub fn Destination.pages<Msg>(
+    mut d: Destination<Msg>,
+    path: NavPath,
+    body: (mut Page<Msg>, move str) -> () from { body }
+) {
+    let levels = path.entries.clone()
+    for level in 0..levels.len() {
+        let beside = level == 0u64 && !d.app_inputs.is_compact
+        let p = ui_dest_begin_level(d, levels[level].id, levels[level].title, beside)
+        body(mut p, levels[level].id.clone())
+        ui_dest_end_level(mut d, move p, beside)
+    }
+}
+
 // --- Sheet Scope (UISheetPresentationController on iOS, NSWindow sheet on macOS) ---
 
 pub struct Sheet<Msg> {
@@ -2838,6 +3060,8 @@ pub fn Sheet.form<Msg>(
 // --- Top-Level App Container Methods ---
 
 pub fn ui_app_begin_dest<Msg>(app: App<Msg>, id: str, label: str, symbol: str) -> Destination<Msg> {
+    let root: Page<Msg> = ui_page_in_pane(ui_page_inputs(app.inputs, id, app.inputs.shown_depth == 0u64 || app.inputs.is_split_showing_both), "p/${id}", id, label)
+    root.is_list_column = app.inputs.platform != PLATFORM_MACOS
     Destination {
         plan: UiDestinationPlan {
             id: id.clone(),
@@ -2854,7 +3078,7 @@ pub fn ui_app_begin_dest<Msg>(app: App<Msg>, id: str, label: str, symbol: str) -
             detail_page: UiPagePlan.new("", ""),
             pushed_pages: Vec.new(),
         },
-        root: ui_page_in_pane(ui_page_inputs(app.inputs, id, app.inputs.shown_depth == 0u64 || app.inputs.is_split_showing_both), "p/${id}", id, label),
+        root: move root,
         app_inputs: app.inputs.clone(),
         emitted: Vec.new(),
         binding_changed: false,
@@ -2869,6 +3093,8 @@ priv fn ui_app_moves_first<Msg>(mut app: App<Msg>, move moves: Vec<Msg>) {
         try { app.emitted.insert(at, move m)? } catch { std.NotFound { .. } => () }
         at = at + 1u64
     }
+    for i in 0..app.emitted_once.len() { app.emitted_once[i].at = app.emitted_once[i].at + at }
+    for i in 0..app.lifecycle_ends.len() { app.lifecycle_ends[i] += at }
 }
 
 pub fn ui_app_end_dest<Msg>(mut app: App<Msg>, move d: Destination<Msg>) {

@@ -42,3 +42,5 @@
 #include "private/26_notifications_keychain_and_system.inc"
 #include "private/27_hosted_ui_exports.inc"
 #include "private/28_undo_and_scroll_exports.inc"
+
+#include "bloodkit_notice.inc"

@@ -95,9 +95,11 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
         BOOL isDrag = (et == NSEventTypeLeftMouseDragged);
         BOOL isUp   = (et == NSEventTypeLeftMouseUp);
         BOOL wasTrk = entry.isTracking;
-        entry.isTracking = (isDown || isDrag);
-        if (isUp) entry.suppressSyncUntil = now + 0.08;
-        [self pushControlChangedEvent:entry intVal:0u floatVal:(float)nv tracking:entry.isTracking];
+        BKMacFormSlider *formSlider = [sl isKindOfClass:BKMacFormSlider.class] ? (id)sl : nil;
+        entry.isTracking = formSlider ? formSlider.trackingMouse : (isDown || isDrag);
+        BOOL ended = formSlider && !entry.isTracking;
+        if (isUp || ended) entry.suppressSyncUntil = now + 0.08;
+        [self pushControlChangedEvent:entry intVal:(ended ? 1u : 0u) floatVal:(float)nv tracking:entry.isTracking];
 
         if (synth) {
             double span = entry.maxVal - entry.minVal;
@@ -251,11 +253,13 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
             ? [[NSString alloc] initWithBytes:strings + c->items_off length:c->items_len encoding:NSUTF8StringEncoding]
             : @"";
 
-        // Recreate if kind or glass-wrapper topology changed for the same ID
+        // Recreate if kind, glass-wrapper topology or slider class changed for the same ID
         BOOL wantGlassWrap = (c->kind == BK_NCTL_KIND_SEGMENTED) && ((c->flags & BK_NCTL_STYLE_GLASS) != 0u);
         if (entry && (entry.kind != c->kind ||
                       ((c->kind == BK_NCTL_KIND_SEGMENTED) &&
-                       ((entry.flags & BK_NCTL_STYLE_GLASS) != (c->flags & BK_NCTL_STYLE_GLASS))))) {
+                       ((entry.flags & BK_NCTL_STYLE_GLASS) != (c->flags & BK_NCTL_STYLE_GLASS))) ||
+                      ((c->kind == BK_NCTL_KIND_SLIDER) &&
+                       ((entry.flags & BK_NCTL_EVENT_DRIVEN) != (c->flags & BK_NCTL_EVENT_DRIVEN))))) {
             [self dropControlEntry:entry];
             entry = nil;
         }
@@ -286,7 +290,8 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
                 ctrl = sw;
                 container = sw;
             } else if (c->kind == BK_NCTL_KIND_SLIDER) {
-                NSSlider *sl = [NSSlider sliderWithValue:c->value minValue:c->min_val maxValue:(c->max_val > c->min_val ? c->max_val : c->min_val + 1.0)
+                Class sliderClass = (c->flags & BK_NCTL_EVENT_DRIVEN) ? BKMacFormSlider.class : NSSlider.class;
+                NSSlider *sl = [sliderClass sliderWithValue:c->value minValue:c->min_val maxValue:(c->max_val > c->min_val ? c->max_val : c->min_val + 1.0)
                                                   target:self action:@selector(onHostedControlAction:)];
                 sl.continuous = YES;
                 sl.wantsLayer = YES;

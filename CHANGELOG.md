@@ -20,8 +20,74 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-27: Add window lifecycle hooks that deliver background and foreground changes in order (#34)
+- 2026-12-27: Add form edit callbacks, slider release messages and backup exclusion for stored files
+- 2026-12-27: Add standalone iOS audio sessions and Now Playing artwork, playback rates and skips (#35)
+- 2026-12-27: Add adaptive collections, destination pages and keyed `app.emit_once` messages
+- 2026-12-27: Add network reachability and cellular status, incoming URL messages and actionable notices (#34, #44, #45)
+- 2026-12-27: Deliver dropped file and folder paths to a Mac window in pasteboard order through `app.on_file_drop` (#44)
+- 2026-12-27: Add `bk look ios`, which puts an app in light, dark and the largest text side by side in one labeled PNG, on an
+  iPhone and an iPhone Duo if there is one. It reads `bk.json`, takes `--bloodkit DIR`, and gives the simulators their own
+  settings back. `--scene NAME` starts the app with `BK_LOOK_SCENE=NAME`, which `init_data()` and `init_win()` can read on
+  iOS. When you copy new scripts into an app, `scripts/look-ios.sh` and `scripts/contact-sheet.m` belong with them
+- 2026-12-27: Test a `--small` device link with HMAC and AES-GCM, and iOS stacks of several pages that open at once, fold
+  and go back one page at a time (#43)
 - 2026-12-27: Add `c.now_playing { n => ... }`, a full player for the cover a player bar opens. On iPhone and iPad the bar
   turns into it in one Metal pass and follows a finger up and down; on the Mac it is a form.
+
+### Changed
+
+- 2026-12-27: **Breaking:** exhaustive `MediaCommand` matches must handle `SkipForward`, `SkipBackward` and `SessionLost` (#35)
+- 2026-12-27: Deliver plain `app.emit` messages on additional input and load passes too
+
+### Fixed
+
+- 2026-12-27: Keep the app that `bk dev` runs from reading or writing its state through a symlink that takes the place of its
+  private folder. `bk dev` also works from a workspace that is reached through a symlink (#49)
+- 2026-12-27: Fit the navigation bar to the search field when the text size changes while an iPad app runs (#48)
+- 2026-12-27: Put a row's badge beside the value below its text at accessibility text sizes on iOS, so the title and subtitle
+  have the whole width (#47)
+
+## [0.5.0] - 2026-12-27
+
+### Upgrading from 0.4.0
+
+This release has no breaking changes. Blood stays at 0.0.25 and the minimum iOS version stays at 17.4.
+
+Run `./bin/bk new` from v0.5.0 to generate a fresh app, and copy its `vendor/bloodkit/`, `bin/bk` and `scripts/`
+into yours. To use `bk.json`, copy that too and fill in your app's settings. Without it, your `scripts/run-mac.sh`
+and `scripts/run-ios.sh` keep working. To refresh the guides, also copy `AGENTS.md`, `docs/API.md` and
+`skills/bloodkit/SKILL.md`.
+
+### Added
+
+- 2026-12-27: Accept `--framework NAME`, `--resource PATH` and a layered `--icon App.icon` from Icon Composer in
+  `bk build ios`, `bk run ios` and `bk archive ios` (#39)
+- 2026-12-27: Add `bk.json`, one file for an app's name, bundle ID, icon, accent color, frameworks, resources, entitlements
+  and background audio. `bk dev`, `run`, `build` and `archive` all read it, and `bk new` writes it in place of
+  `scripts/run-mac.sh` and `scripts/run-ios.sh`. Apps without one keep using those scripts. When you copy new scripts into
+  an app, `scripts/bk_app.py` belongs with them (#42)
+- 2026-12-27: Add `--bloodkit DIR` to `bk dev`, `bk run` and `bk build`, to try a local BloodKit clone in an app without
+  changing the app's files. `bk dev` also reloads when the clone is saved (#42)
+- 2026-12-27: Support Git dependencies on BloodKit in `bk` and accept `--framework` and `--resource` in `bk dev ios` (#42)
+- 2026-12-27: Check in `bk check` and CI that both hosts account for every native event and that event and `UI_FX_*` IDs
+  match and stay unique. `bk dev` also warns once per window about an event kind it doesn't know (#50)
+
+### Changed
+
+- 2026-12-27: Run CI on one macOS runner and select expensive pull request checks by changed path (#46)
+- 2026-12-27: Document how to share C and Objective-C sources with `common: Link`, and how iOS sandbox paths, backups and
+  the flat app bundle work. The agent guides now start UI work with `bk dev`. Part of #36 (#50)
+
+### Fixed
+
+- 2026-12-27: Use an absolute output path in `accent-color.sh` so parallel builds write assets to the right
+  bundle (#39)
+- 2026-12-27: Keep `bk dev` from writing through a symlink that takes the place of one of its private build
+  folders (#42)
+- 2026-12-27: Say where app sources belong when `<pkg>/src/` is missing or has no `.blood` files, instead of failing in
+  `gen-entry.sh` without a useful path. Part of #36 (#50)
+- 2026-12-27: Fix a race in `text_wrapping.m` that could fail the test on a busy Mac (#50)
 
 ## [0.4.0] - 2026-12-27
 
@@ -73,6 +139,11 @@ These changes are breaking.
 
 ### Fixed
 
+- 2026-12-27: Keep the pages an app has open when an iPhone Duo folds. With two or more pages above the first,
+  UIKit put them off and the app was told that somebody had gone back; opening two or more pages at once now
+  replaces the stack directly without sliding in (#38)
+- 2026-12-27: Link `--small` iOS builds of apps that use TLS. The linker stopped at the AES and SHA instructions
+  (#40)
 - 2026-12-27: Avoid caching blank glyphs or incomplete shaped lines when rasterization or R8 buffer allocation fails,
   so subsequent frames retry cleanly (#31)
 - 2026-12-27: Skip or retry text runs over 256 glyphs and symbols when memory runs out, instead of crashing or

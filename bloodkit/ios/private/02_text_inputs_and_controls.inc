@@ -629,6 +629,7 @@ BK_FOUND_AT_ITS_ROW(self.bounds)
 @property (nonatomic, assign) BOOL queuedChange;
 @property (nonatomic, assign) BOOL dirtyChanged;
 @property (nonatomic, assign) BOOL isTracking;
+@property (nonatomic) BOOL pendingSliderRepeat;
 @property (nonatomic, assign) double liveValue;
 @property (nonatomic, assign) double lastAppValue;
 @property (nonatomic, assign) uint64_t lastStyleHash;

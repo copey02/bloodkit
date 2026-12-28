@@ -1,5 +1,4 @@
 # The UIKit host needs the iOS 27.1 SDK on the xcode-27 image.
-# Each test job probes its own GPU before running tests tagged "metal".
 name: CI
 
 on:
@@ -11,8 +10,8 @@ on:
     - cron: '17 4 * * 0'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 permissions:
   contents: read
@@ -24,12 +23,17 @@ defaults:
 env:
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
 
+# Keep KNOWN_JOBS in retry-runner-timeout.yml in step with these job names, or CI stops retrying lost runners.
 jobs:
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       mode: ${{ steps.diff.outputs.mode }}
+      run_shaders: ${{ steps.diff.outputs.run_shaders }}
+      run_ios_packaging: ${{ steps.diff.outputs.run_ios_packaging }}
+      run_starter_builds: ${{ steps.diff.outputs.run_starter_builds }}
+      run_examples_build: ${{ steps.diff.outputs.run_examples_build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -41,7 +45,13 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           mode=code
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          full=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then full=false; fi
+          run_shaders=$full
+          run_ios_packaging=$full
+          run_starter_builds=$full
+          run_examples_build=$full
+          if [[ "$full" == false ]]; then
             # A rename into docs must still count as a deletion from the source tree.
             git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/files"
             mode=docs
@@ -49,12 +59,36 @@ jobs:
               case "$path" in
                 README.md|CHANGELOG.md|AGENTS.md|CLAUDE.md|CONTRIBUTING.md|SECURITY.md) ;;
                 skills/*|docs/*|.github/ISSUE_TEMPLATE/*) ;;
-                Benchmarks/*) mode=bench ;;
-                *) mode=code; break ;;
+                Benchmarks/*) if [[ "$mode" == docs ]]; then mode=bench; fi ;;
+                *) mode=code ;;
+              esac
+
+              # Keep scanning after the first code change. A path can select several checks.
+              case "$path" in
+                bloodkit/shaders/*|bloodkit/mac/*.metallib|bloodkit/ios/*.metallib|scripts/compile-metallib.sh|.github/workflows/ci.yml)
+                  run_shaders=true ;;
+              esac
+              case "$path" in
+                bin/*|scripts/*|bloodkit/ios/*|bloodkit/mac/bloodkit_*.[hm]|bloodkit/mac/metal/*|bloodkit/package.blood|workspace.blood|.github/workflows/ci.yml)
+                  run_ios_packaging=true ;;
+              esac
+              case "$path" in
+                bloodkit/*|bin/*|scripts/*|VERSION|workspace.blood|.github/workflows/ci.yml)
+                  run_starter_builds=true ;;
+              esac
+              case "$path" in
+                examples/rows100k/*|scripts/gen-entry.sh|scripts/build-mac.sh|scripts/build-ios.sh|bloodkit/package.blood|workspace.blood|.github/workflows/ci.yml)
+                  run_examples_build=true ;;
               esac
             done < "$RUNNER_TEMP/files"
           fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          {
+            echo "mode=$mode"
+            echo "run_shaders=$run_shaders"
+            echo "run_ios_packaging=$run_ios_packaging"
+            echo "run_starter_builds=$run_starter_builds"
+            echo "run_examples_build=$run_examples_build"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Test benchmark metrics and reports
         if: steps.diff.outputs.mode != 'docs'
@@ -67,17 +101,23 @@ jobs:
     needs: changes
     if: needs.changes.outputs.mode == 'code'
     runs-on: xcode-27
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      # bk check runs these two only in the repository, and CI runs bk check only in a generated app.
+      - name: Events and effect IDs match across the hosts and Blood
+        run: python3 scripts/test-event-dispatch.py
+
+      - name: The dev host keeps to its original directory
+        run: ./scripts/test-dev-host-dirfd.sh
 
       - name: Install Blood and check types alongside the three native SDKs
         env:
           KIT: bloodkit
-          INSTALL_BLOOD: &install-blood |
+          INSTALL_BLOOD: |
             version="$(./scripts/workspace-toolchain.sh)"
             # The installer verifies the archive against the release's SHA256SUMS.txt.
             curl -fsSL --retry 3 -o "$RUNNER_TEMP/install-blood.sh" \
@@ -89,7 +129,7 @@ jobs:
           xcodebuild -version
           compile() {
             local sdk="$1" min="$2" f bad=0
-            for f in "$3" mac/bloodkit_{metal,audio,net,dev}.m; do
+            for f in "$3" mac/bloodkit_{metal,audio,net,path,dev}.m; do
               xcrun --sdk "$sdk" clang -arch arm64 "$min" -std=c23 -fobjc-arc -O2 \
                 -Wall -Wextra -Werror -Wno-c23-extensions -I"$KIT/mac" -fsyntax-only "$KIT/$f" || bad=1
             done
@@ -124,10 +164,14 @@ jobs:
       - name: Shader libraries belong to their source
         run: ./scripts/compile-metallib.sh --check
 
+      - name: Ensure the Metal compiler is available
+        if: needs.changes.outputs.run_shaders == 'true' || needs.changes.outputs.run_ios_packaging == 'true'
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+
       - name: Shaders compile
         id: shaders
+        if: needs.changes.outputs.run_shaders == 'true'
         run: |
-          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
           ./scripts/compile-metallib.sh
           # The same Metal compiler gives the same bytes, so a difference means stale libraries or another compiler.
           if ! git diff --exit-code --stat -- '*.metallib' bloodkit/shaders/compiled.sha256; then
@@ -149,8 +193,7 @@ jobs:
             bloodkit/shaders/compiled.sha256
           if-no-files-found: error
 
-      - &detect-metal
-        name: Look for a Metal GPU
+      - name: Look for a Metal GPU
         id: gpu
         run: |
           cat > "$RUNNER_TEMP/gpu.m" <<'EOF'
@@ -180,29 +223,29 @@ jobs:
         if: steps.gpu.outputs.found != 'no'
         run: ./scripts/test-text-wrapping.sh
 
+      - name: Mac notices stay clear of the player bar
+        if: steps.gpu.outputs.found != 'no'
+        timeout-minutes: 5
+        run: ./scripts/test-mac-notice.sh
+
+      - name: Dropped files reach the receiving Mac window
+        if: steps.gpu.outputs.found != 'no'
+        timeout-minutes: 5
+        run: ./scripts/test-mac-file-drop.sh
+
       - name: blood test, without a GPU
         if: steps.gpu.outputs.found == 'no'
         run: |
-          echo "::notice::No Metal device. Run scripts/test-text-wrapping.sh and the following tests on a Mac with Metal before merging."
+          echo "::notice::No Metal device. Run scripts/test-text-wrapping.sh, scripts/test-mac-notice.sh, scripts/test-mac-file-drop.sh and the following tests on a Mac with Metal before merging."
           blood test bloodkit --tag metal --list
           blood test bloodkit --skip-tag metal
 
       - name: Build examples/rows100k for the Mac
+        if: needs.changes.outputs.run_examples_build == 'true'
         run: |
           ./scripts/build-mac.sh --app examples/rows100k --name Rows100k --bundle-id dev.bloodkit.rows100k
           stat -f '%z bytes' build/Rows100k.app/Contents/MacOS/Rows100k
 
-  starter:
-    needs: changes
-    if: needs.changes.outputs.mode == 'code'
-    runs-on: xcode-27
-    timeout-minutes: 20
-    steps:
-      - *checkout
-      - &install
-        name: Install the Blood version pinned in workspace.blood
-        run: *install-blood
-      - *detect-metal
       - name: Generate an app outside the checkout and verify shaders before builds can repair them
         run: |
           bin/bk new SmokeApp dev.bloodkit.smokeapp /tmp/bk_ci_smoke
@@ -235,6 +278,7 @@ jobs:
         run: *check-host
 
       - name: Build the starter for Mac, iOS Simulator and iOS device
+        if: needs.changes.outputs.run_starter_builds == 'true'
         working-directory: /tmp/bk_ci_smoke
         run: |
           ./bin/bk build mac
@@ -245,22 +289,16 @@ jobs:
         if: github.event_name != 'pull_request'
         run: /bin/bash scripts/test-git-consumer.sh
 
-  ios:
-    needs: changes
-    if: needs.changes.outputs.mode == 'code'
-    runs-on: xcode-27
-    timeout-minutes: 20
-    steps:
-      - *checkout
-      - *install
       - name: Check iOS dev build cache invalidation
-        run: |
-          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
-          /bin/bash scripts/test-ios-build-cache.sh
+        if: needs.changes.outputs.run_ios_packaging == 'true'
+        run: /bin/bash scripts/test-ios-build-cache.sh
+
       - name: Check bk archive ios
+        if: needs.changes.outputs.run_ios_packaging == 'true'
         run: /bin/bash scripts/test-ios-archive.sh ${{ github.event_name == 'pull_request' && '--quick' || '' }}
+
       - name: Build examples/rows100k for the iOS Simulator
-        if: github.event_name != 'push'
+        if: needs.changes.outputs.run_examples_build == 'true'
         run: |
           ./scripts/build-ios.sh --app examples/rows100k --name Rows100k --display-name "100k Rows" \
             --bundle-id dev.bloodkit.rows100k --sim
@@ -268,7 +306,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, check, starter, ios]
+    needs: [changes, check]
     runs-on: ubuntu-latest
     steps:
       - name: Require every expected job to pass
@@ -276,14 +314,24 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           MODE: ${{ needs.changes.outputs.mode }}
           CHECK: ${{ needs.check.result }}
-          STARTER: ${{ needs.starter.result }}
-          IOS: ${{ needs.ios.result }}
+          RUN_SHADERS: ${{ needs.changes.outputs.run_shaders }}
+          RUN_IOS_PACKAGING: ${{ needs.changes.outputs.run_ios_packaging }}
+          RUN_STARTER_BUILDS: ${{ needs.changes.outputs.run_starter_builds }}
+          RUN_EXAMPLES_BUILD: ${{ needs.changes.outputs.run_examples_build }}
         run: |
-          echo "changes=$CHANGES mode=$MODE check=$CHECK starter=$STARTER ios=$IOS"
+          echo "changes=$CHANGES mode=$MODE check=$CHECK"
           [[ "$CHANGES" == success ]] || exit 1
-          case "$MODE:$CHECK:$STARTER:$IOS" in
-            docs:skipped:skipped:skipped) ;;
-            bench:skipped:skipped:skipped) ;;
-            code:success:success:success) ;;
+          # A missing flag would skip its steps and still leave the check job green.
+          for flag in RUN_SHADERS RUN_IOS_PACKAGING RUN_STARTER_BUILDS RUN_EXAMPLES_BUILD; do
+            echo "$flag=${!flag}"
+            case "$GITHUB_EVENT_NAME:${!flag}" in
+              *:true|pull_request:false) ;;
+              *) echo "::error::Unexpected $flag '${!flag}' for $GITHUB_EVENT_NAME"; exit 1 ;;
+            esac
+          done
+          case "$MODE:$CHECK" in
+            docs:skipped) ;;
+            bench:skipped) ;;
+            code:success) ;;
             *) exit 1 ;;
           esac

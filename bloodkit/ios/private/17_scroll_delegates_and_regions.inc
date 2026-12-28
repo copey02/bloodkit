@@ -266,6 +266,7 @@ static void bk_mount_wrapper_in_container(UIView *wrapper, UIView *container, BK
         } else if (e.goesToTop && !scrollView.isTracking && fabs(scrollView.contentOffset.y - top) > 0.5) {
             // The bar now stands otherwise than when the page last rested at its top.
             e.openBar = bk_hosted_scroll_bar_height(scrollView);
+            e.openBarHasSearch = bk_hosted_scroll_shows_search(scrollView);
             [scrollView setContentOffset:CGPointMake(scrollView.contentOffset.x, top) animated:YES];
         }
         e.goesToTop = NO;

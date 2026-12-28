@@ -57,6 +57,9 @@ void bk_host_push_media_event(uint64_t handle, uint32_t cmd, float x) {
 @property NSInteger numberOfLoops;
 @end
 static Player *latest;
+#if TARGET_OS_IPHONE
+static _Atomic BOOL live; // whether the session is active in the end
+#endif
 static BOOL playOK = YES;
 // A slow step waits here until main has used the players.
 static dispatch_semaphore_t slowStarted, slowMayEnd;
@@ -75,14 +78,27 @@ static void beSlow(void) {
     return self;
 }
 - (BOOL)prepareToPlay { if (NSThread.isMainThread) prepares++; return YES; }
-- (BOOL)play { if (NSThread.isMainThread) plays++; self.isPlaying = playOK; return playOK; }
+- (BOOL)play {
+    if (NSThread.isMainThread) plays++;
+#if TARGET_OS_IPHONE
+    if (playOK) live = YES; // the real one activates the session if it isn't active
+#endif
+    return self.isPlaying = playOK;
+}
 - (void)pause { self.isPlaying = NO; }
 - (void)stop { self.isPlaying = NO; }
 @end
 
 #if TARGET_OS_IPHONE
-static int categories, activations;
-static BOOL categoryOK = YES, activeOK = YES;
+static _Atomic int categories, activations, deactivations;
+static _Atomic int asked;       // activations from any thread
+static _Atomic int endRefusals; // how many of the next deactivations fail
+static NSString *chosen;
+static BOOL categoryOK = YES, activeOK = YES, endOK = YES;
+static _Atomic BOOL newsWhileActivating;
+static _Atomic int inside; // threads in the session at once
+static void enter(void) { CHECK(atomic_fetch_add(&inside, 1) == 0); }
+static void leave(void) { inside--; }
 @interface Session : NSObject
 @end
 @implementation Session
@@ -94,13 +110,43 @@ static BOOL categoryOK = YES, activeOK = YES;
 }
 - (BOOL)setCategory:(NSString *)category error:(NSError **)error {
     CHECK([category isEqual:AVAudioSessionCategoryPlayback]);
+    enter();
     if (NSThread.isMainThread) categories++;
     if (atomic_exchange(&slowCategory, NO)) beSlow();
+    leave();
     return categoryOK;
 }
+- (BOOL)setCategory:(NSString *)category mode:(NSString *)mode routeSharingPolicy:(AVAudioSessionRouteSharingPolicy)policy
+            options:(AVAudioSessionCategoryOptions)options error:(NSError **)error {
+    CHECK(!options);
+    chosen = [NSString stringWithFormat:@"%@ %@ %d", category, mode, policy == AVAudioSessionRouteSharingPolicyLongFormAudio];
+    enter();
+    categories++;
+    if (atomic_exchange(&slowCategory, NO)) beSlow();
+    leave();
+    return categoryOK;
+}
+- (BOOL)setActive:(BOOL)active withOptions:(AVAudioSessionSetActiveOptions)options error:(NSError **)error {
+    CHECK(!active && options == AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation);
+    enter();
+    deactivations++;
+    BOOL ok = endOK;
+    if (endRefusals > 0) { endRefusals--; ok = NO; }
+    if (ok) live = NO;
+    leave();
+    return ok;
+}
 - (BOOL)setActive:(BOOL)active error:(NSError **)error {
-    if (active && NSThread.isMainThread) activations++;
-    if (active && atomic_exchange(&slowActivation, NO)) beSlow();
+    CHECK(active);
+    enter();
+    asked++;
+    if (NSThread.isMainThread) activations++;
+    if (atomic_exchange(&slowActivation, NO)) beSlow();
+    if (atomic_exchange(&newsWhileActivating, NO))
+        [NSNotificationCenter.defaultCenter postNotificationName:AVAudioSessionInterruptionNotification object:self
+            userInfo:@{AVAudioSessionInterruptionTypeKey:@(AVAudioSessionInterruptionTypeBegan)}];
+    if (activeOK) live = YES;
+    leave();
     return activeOK;
 }
 @end
@@ -110,6 +156,7 @@ typedef NSInteger (^Handler)(id);
 @interface Command : NSObject
 @property (copy) Handler handler;
 @property (getter=isEnabled) BOOL enabled;
+@property (copy) NSArray<NSNumber *> *preferredIntervals;
 @end
 @implementation Command
 - (id)addTargetWithHandler:(Handler)handler {
@@ -123,7 +170,8 @@ typedef NSInteger (^Handler)(id);
 @property NSUInteger playbackState;
 @property (strong) Command *playCommand, *pauseCommand, *togglePlayPauseCommand;
 @property (strong) Command *nextTrackCommand, *previousTrackCommand, *changePlaybackPositionCommand;
-@property double positionTime;
+@property (strong) Command *skipForwardCommand, *skipBackwardCommand;
+@property double positionTime, interval;
 @end
 @implementation Center
 + (instancetype)sharedCommandCenter {
@@ -137,6 +185,8 @@ typedef NSInteger (^Handler)(id);
         center.nextTrackCommand = [Command new];
         center.previousTrackCommand = [Command new];
         center.changePlaybackPositionCommand = [Command new];
+        center.skipForwardCommand = [Command new];
+        center.skipBackwardCommand = [Command new];
     });
     return center;
 }
@@ -148,10 +198,132 @@ static void *openMedia(const char *path, int mode) {
     opens++;
     return &opens;
 }
+// Each constant is a string with its own name.
+static void *mediaSymbol(const char *name) {
+    static NSMutableDictionary<NSString *, NSValue *> *all;
+    @synchronized (Center.class) {
+        if (!all) all = [NSMutableDictionary dictionary];
+        NSString *key = @(name);
+        if (!all[key]) {
+            void **constant = malloc(sizeof *constant);
+            *constant = (void *)CFBridgingRetain(key);
+            all[key] = [NSValue valueWithPointer:constant];
+        }
+        return all[key].pointerValue;
+    }
+}
+static _Atomic BOOL artworkOK;
+@interface Artwork : NSObject
+@property CGSize size;
+@end
+@implementation Artwork
+- (instancetype)initWithBoundsSize:(CGSize)size requestHandler:(id (^)(CGSize))handler {
+    if ((self = [super init])) {
+        self.size = size;
+        CHECK([handler(size) size].width == size.width && size.width <= 1024 && size.height <= 1024);
+    }
+    return self;
+}
+@end
+// Answers https://bk.test/<name> without a network.
+static _Atomic int requests, webNow, webMost, bytesSent;
+static dispatch_semaphore_t webMayAnswer; // holds /slow answers back
+@interface Web : NSURLProtocol
+@property (atomic) BOOL stopped, counted;
+@end
+@interface NSURLSessionConfiguration (Test)
+@end
+@implementation NSURLSessionConfiguration (Test)
++ (NSURLSessionConfiguration *)testSessionConfiguration {
+    NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.protocolClasses = @[Web.class];
+    return cfg;
+}
+@end
+static NSData *drawn(size_t w, size_t h) {
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGImageRef image = CGBitmapContextCreateImage(ctx);
+    NSMutableData *png = [NSMutableData data];
+    CGImageDestinationRef to = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)png, CFSTR("public.png"), 1, NULL);
+    CGImageDestinationAddImage(to, image, NULL);
+    CHECK(CGImageDestinationFinalize(to));
+    CFRelease(to);
+    CGImageRelease(image);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(rgb);
+    return png;
+}
+static NSString *secret; // a picture on this device that no redirect may reach
+static NSData *picture(void) {
+    return [[NSData alloc] initWithBase64EncodedString:@"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" options:0];
+}
+@implementation Web
++ (BOOL)canInitWithRequest:(NSURLRequest *)request { return [request.URL.host isEqual:@"bk.test"]; }
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
+- (void)startLoading {
+    requests++;
+    self.counted = YES;
+    int now = ++webNow;
+    if (now > webMost) webMost = now;
+    NSString *path = self.request.URL.path;
+    NSURL *to = [path isEqual:@"/to-file"] ? [NSURL fileURLWithPath:secret] :
+        [path isEqual:@"/to-web"] ? [NSURL URLWithString:@"https://bk.test/cover.png"] : nil;
+    if (to) {
+        NSHTTPURLResponse *moved = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL statusCode:302 HTTPVersion:@"HTTP/1.1"
+                                                             headerFields:@{@"Location":to.absoluteString}];
+        [self.client URLProtocol:self wasRedirectedToRequest:[NSURLRequest requestWithURL:to] redirectResponse:moved];
+        return;
+    }
+    if ([path hasPrefix:@"/slow"]) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            dispatch_semaphore_wait(webMayAnswer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            if (!self.stopped) [self answer:200 headers:nil body:drawn(5, 5)];
+        });
+        return;
+    }
+    if ([path isEqual:@"/declared"]) { // says it is too long, and would be a fine picture
+        [self answer:200 headers:@{@"Content-Length":@"20971521"} body:picture()];
+        return;
+    }
+    if ([path isEqual:@"/chunked"]) { // never says how long it is: a picture and then 64 MiB more
+        [self.client URLProtocol:self didReceiveResponse:[self response:200 headers:@{@"Transfer-Encoding":@"chunked"}]
+              cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+        [self.client URLProtocol:self didLoadData:picture()];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            for (int i = 0; i < 64 && !self.stopped; i++) {
+                [self.client URLProtocol:self didLoadData:[NSMutableData dataWithLength:1 << 20]];
+                bytesSent += 1 << 20;
+                usleep(2000);
+            }
+            if (!self.stopped) [self.client URLProtocolDidFinishLoading:self];
+        });
+        return;
+    }
+    NSDictionary<NSString *, NSData *> *bodies = @{@"/cover.png":picture(), @"/large.png":drawn(3000, 1500),
+                                                  @"/broken.png":[drawn(300, 300) subdataWithRange:NSMakeRange(0, 60)]};
+    [self answer:bodies[path] ? 200 : 404 headers:nil body:bodies[path] ?: picture()];
+}
+- (NSHTTPURLResponse *)response:(NSInteger)status headers:(NSDictionary *)headers {
+    return [[NSHTTPURLResponse alloc] initWithURL:self.request.URL statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
+}
+- (void)answer:(NSInteger)status headers:(NSDictionary *)headers body:(NSData *)body {
+    [self.client URLProtocol:self didReceiveResponse:[self response:status headers:headers]
+          cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+    [self.client URLProtocol:self didLoadData:body];
+    [self.client URLProtocolDidFinishLoading:self];
+}
+- (void)stopLoading {
+    self.stopped = YES;
+    if (self.counted) webNow--;
+    self.counted = NO;
+}
+@end
 static Class mediaClass(NSString *name) {
     if ([name isEqual:@"MPMediaItemArtwork"]) { // asked for right before the picture loads
+        CHECK(!NSThread.isMainThread); // a picture never keeps main waiting
         if (atomic_exchange(&slowArtwork, NO)) beSlow();
-        return nil;
+        return artworkOK ? Artwork.class : nil;
     }
     CHECK([name isEqual:@"MPRemoteCommandCenter"] || [name isEqual:@"MPNowPlayingInfoCenter"]);
     return Center.class;
@@ -160,8 +332,9 @@ static Class mediaClass(NSString *name) {
 #define AVAudioPlayerDelegate PlayerDelegate
 #define AVAudioSession Session
 #define dlopen openMedia
-#define dlsym(handle, key) ((void)(handle), (void)(key), NULL)
+#define dlsym(handle, key) ((void)(handle), mediaSymbol(key))
 #define NSClassFromString mediaClass
+#define defaultSessionConfiguration testSessionConfiguration
 #include "bloodkit_audio.m"
 
 // Keep main occupied until a real worker has returned, without running any queued callbacks.
@@ -184,6 +357,184 @@ static void drain(void) {
     while (!done && until.timeIntervalSinceNow > 0)
         [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:until];
     CHECK(done);
+}
+
+// Until no picture is on its way
+static void artworkDone(void) {
+    for (int i = 0; i < 400; i++) {
+        dispatch_sync(bk_artwork_queue(), ^{}); // also what nobody waits for any more
+        BK_AUDIO_LOCK { if (!g_artworkLoading) return; }
+        usleep(5000);
+    }
+    CHECK(0 && "a picture never finished loading");
+}
+static void show(const char *art, double elapsed, float rate, uint32_t playing) {
+    bk_now_playing_set((const uint8_t *)"t", 1, NULL, 0, NULL, 0, (const uint8_t *)art, strlen(art), 100, elapsed, rate, playing);
+}
+static id shown(NSString *key) { return Center.defaultCenter.nowPlayingInfo[key]; }
+
+static CGSize shownSize(void) { return [(Artwork *)shown(@"MPMediaItemPropertyArtwork") size]; }
+static void waitFor(_Atomic int *count, int value) {
+    for (int i = 0; i < 400 && *count < value; i++) usleep(5000);
+    CHECK(*count >= value);
+}
+static void webArtwork(void) {
+    webMayAnswer = dispatch_semaphore_create(0);
+    show("https://bk.test/large.png", 0, 1.0f, 1);
+    artworkDone();
+    CHECK(shownSize().width == 1024 && shownSize().height == 512);
+    show("HTTPS://bk.test/to-web", 0, 1.0f, 1);
+    artworkDone();
+    CHECK(shownSize().width == 1);
+
+    // What gives no picture, or must not: one request each, and nothing of the last picture stays
+    secret = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    CHECK([picture() writeToFile:secret atomically:YES]);
+    const char *bad[] = {"https://bk.test/to-file", "https://bk.test/declared", "https://bk.test/chunked",
+                         "https://bk.test/broken.png", "https:///no-host.png", "http://"};
+    for (int i = 0; i < 6; i++) {
+        int before = requests;
+        for (int again = 0; again < 2; again++) {
+            show(bad[i], 0, 1.0f, 1);
+            artworkDone();
+            if (shown(@"MPMediaItemPropertyArtwork") || !g_artworkRefused) { fprintf(stderr, "FAIL: %s\n", bad[i]); failures++; }
+        }
+        CHECK(requests == before + (i < 4));
+    }
+    CHECK(bytesSent >= 19 << 20 && bytesSent < 64 << 20); // given up on the way
+    [NSFileManager.defaultManager removeItemAtPath:secret error:nil];
+
+    // A, B and A again, while the first A is still on its way: only the last one counts
+    int before = requests;
+    show("https://bk.test/slow-a", 0, 1.0f, 1);
+    waitFor(&requests, before + 1);
+    uint64_t first = g_artworkGeneration;
+    show("https://bk.test/slow-b", 0, 1.0f, 1);
+    show("https://bk.test/slow-a", 0, 1.0f, 1);
+    CHECK(g_artworkGeneration == first + 2);
+    bk_artwork_loaded(first, YES, [Artwork new]); // the first A comes late, with a picture and without
+    bk_artwork_loaded(first, YES, nil);
+    CHECK(!shown(@"MPMediaItemPropertyArtwork") && g_artworkLoading && !g_artworkRefused);
+    for (int i = 0; i < 3; i++) dispatch_semaphore_signal(webMayAnswer);
+    artworkDone();
+    CHECK(shownSize().width == 5 && !g_artworkRefused);
+
+    // Cleared, and the same picture asked for again
+    webMayAnswer = dispatch_semaphore_create(0);
+    before = requests;
+    show("https://bk.test/slow-c", 0, 1.0f, 1);
+    waitFor(&requests, before + 1);
+    first = g_artworkGeneration;
+    bk_now_playing_clear();
+    CHECK(g_artworkGeneration == first + 1 && !g_artworkLoading);
+    show("https://bk.test/slow-c", 0, 1.0f, 1);
+    CHECK(g_artworkGeneration == first + 2 && g_artworkLoading);
+    bk_artwork_loaded(first, YES, nil);
+    CHECK(g_artworkLoading && !g_artworkRefused);
+    waitFor(&requests, before + 2); // the old request is given up without an answer
+    for (int i = 0; i < 2; i++) dispatch_semaphore_signal(webMayAnswer);
+    artworkDone();
+    CHECK(shownSize().width == 5);
+
+    // Many songs in a row do not pile up requests. The system ends a cancelled one a little after it says so.
+    for (int i = 0; i < 40; i++) {
+        char url[64];
+        snprintf(url, sizeof url, "https://bk.test/slow-%d", i);
+        show(url, 0, 1.0f, 1);
+        if (i % 4 == 0) usleep(3000);
+    }
+    show("https://bk.test/cover.png", 0, 1.0f, 1);
+    artworkDone();
+    CHECK(shownSize().width == 1 && webMost <= 4);
+    for (int i = 0; i < 40; i++) dispatch_semaphore_signal(webMayAnswer);
+}
+
+static void artwork(void) {
+    NSString *kArt = @"MPMediaItemPropertyArtwork", *kRate = @"MPNowPlayingInfoPropertyPlaybackRate";
+    NSString *kElapsed = @"MPNowPlayingInfoPropertyElapsedPlaybackTime";
+    NSString *file = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    CHECK([picture() writeToFile:file atomically:YES]);
+    artworkOK = YES;
+
+    // The words are there at once, the picture joins them, and the position goes on from where the song is by then
+    slowStarted = dispatch_semaphore_create(0);
+    slowMayEnd = dispatch_semaphore_create(0);
+    slowArtwork = YES;
+    show(file.UTF8String, 10, 2.0f, 1);
+    CHECK([shown(@"MPMediaItemPropertyTitle") isEqual:@"t"] && !shown(kArt) && [shown(kRate) isEqual:@2.0] && [shown(kElapsed) isEqual:@10.0]);
+    CHECK(!dispatch_semaphore_wait(slowStarted, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    usleep(50000);
+    dispatch_semaphore_signal(slowMayEnd);
+    artworkDone();
+    Artwork *first = shown(kArt);
+    CHECK([first isKindOfClass:Artwork.class] && first.size.width == 1);
+    CHECK([shown(kElapsed) doubleValue] >= 10.1 && [shown(kElapsed) doubleValue] < 20 && [shown(kRate) isEqual:@2.0]);
+    // The same picture is kept, also while paused, where the rate is 0
+    show(file.UTF8String, 30, 2.0f, 0);
+    CHECK(shown(kArt) == first && [shown(kRate) isEqual:@0.0] && [shown(kElapsed) isEqual:@30.0]);
+    show("", 0, 1.0f, 1);
+    CHECK(!shown(kArt) && !g_artwork);
+    // A file that isn't there yet is tried again
+    [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+    show(file.UTF8String, 0, 1.0f, 1);
+    artworkDone();
+    CHECK(!shown(kArt));
+    [picture() writeToFile:file atomically:YES];
+    show(file.UTF8String, 0, 1.0f, 1);
+    artworkDone();
+    CHECK(shown(kArt));
+    // A large one is made small, a broken one is refused, and a pipe is not waited for
+    NSData *large = drawn(1500, 3000);
+    [large writeToFile:file atomically:YES];
+    show("", 0, 1.0f, 1);
+    show(file.UTF8String, 0, 1.0f, 1);
+    artworkDone();
+    CHECK(shownSize().width == 512 && shownSize().height == 1024);
+    [[large subdataWithRange:NSMakeRange(0, 60)] writeToFile:file atomically:YES];
+    show("", 0, 1.0f, 1);
+    show(file.UTF8String, 0, 1.0f, 1);
+    artworkDone();
+    CHECK(!shown(kArt));
+    [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+    CHECK(!mkfifo(file.fileSystemRepresentation, 0600));
+    show("", 0, 1.0f, 1);
+    show(file.UTF8String, 0, 1.0f, 1);
+    artworkDone();
+    CHECK(!shown(kArt));
+    [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+
+    // Web addresses: one request each, also for one that fails
+    for (int i = 0; i < 3; i++) { show("https://bk.test/cover.png", i, 1.0f, 1); artworkDone(); }
+    CHECK(requests == 1 && shown(kArt));
+    for (int i = 0; i < 3; i++) { show("https://bk.test/missing.png", i, 1.0f, 1); artworkDone(); }
+    CHECK(requests == 2 && !shown(kArt) && shown(kElapsed));
+    webArtwork();
+    bk_now_playing_clear();
+    CHECK(!g_artwork && !g_artworkPath && !g_publishedInfo);
+    artworkOK = NO;
+}
+
+static void skips(void) {
+    Center *center = Center.defaultCenter;
+    bk_media_commands_enable_skip(11, BK_MEDIA_CMD_PLAY, 30, 15);
+    CHECK(center.skipForwardCommand.enabled && [center.skipForwardCommand.preferredIntervals isEqual:@[@30.0]]);
+    CHECK(center.skipBackwardCommand.enabled && [center.skipBackwardCommand.preferredIntervals isEqual:@[@15.0]]);
+    CHECK(center.playCommand.enabled && !center.nextTrackCommand.enabled);
+    center.interval = 30;
+    CHECK(center.skipForwardCommand.handler(center) == 0 && command == BK_MEDIA_EV_SKIP_FORWARD && value == 30 && target == 11);
+    center.interval = 15;
+    CHECK(center.skipBackwardCommand.handler(center) == 0 && command == BK_MEDIA_EV_SKIP_BACKWARD && value == 15);
+    bk_media_commands_enable_skip(11, BK_MEDIA_CMD_PLAY, 45, 0); // only an interval changes, or one goes
+    CHECK([center.skipForwardCommand.preferredIntervals isEqual:@[@45.0]]);
+    CHECK(!center.skipBackwardCommand.enabled && center.skipBackwardCommand.handler(center) == 200);
+    bk_media_commands_enable_skip(11, 0, NAN, -5); // nothing left to claim
+    CHECK(!g_remote.ownerHandle && !center.playCommand.enabled && !center.skipForwardCommand.enabled);
+    bk_media_commands_enable_skip(11, 0, 10, 0); // skips alone are a claim too
+    CHECK(center.skipForwardCommand.enabled && g_remote.ownerHandle == 11);
+    // The plain call knows no skips, whatever bits it gets
+    bk_media_commands_enable(11, ~0u);
+    CHECK(center.nextTrackCommand.enabled && !center.skipForwardCommand.enabled && !center.skipBackwardCommand.enabled);
+    bk_media_commands_enable(11, 0);
 }
 
 static void commands(void) {
@@ -336,6 +687,7 @@ static void seekBeforeDelivery(void) {
 #if TARGET_OS_IPHONE
 static void notify(NSNotificationName name, NSDictionary *info) {
     [NSNotificationCenter.defaultCenter postNotificationName:name object:Session.sharedInstance userInfo:info];
+    drain();
 }
 static void sessionTests(void) {
     categoryOK = NO;
@@ -380,6 +732,107 @@ static void sessionTests(void) {
     bk_audio_close(pid);
 }
 #endif
+
+// An app with an audio engine of its own, and no player
+static void ownSession(void) {
+#if TARGET_OS_IPHONE
+    CHECK(!g_audioSlots.count);
+    bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE); // as the players left it
+    categories = activations = deactivations = events = 0;
+    window = 44;
+    categoryOK = activeOK = YES;
+    NSDictionary *began = @{AVAudioSessionInterruptionTypeKey:@(AVAudioSessionInterruptionTypeBegan)};
+    NSDictionary *ended = @{AVAudioSessionInterruptionTypeKey:@(AVAudioSessionInterruptionTypeEnded)};
+    NSDictionary *resume = @{AVAudioSessionInterruptionTypeKey:@(AVAudioSessionInterruptionTypeEnded),
+                             AVAudioSessionInterruptionOptionKey:@(AVAudioSessionInterruptionOptionShouldResume)};
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1 && !categories && !deactivations); // nothing to give back
+    notify(AVAudioSessionInterruptionNotification, began);
+    CHECK(!events);
+
+    struct { uint32_t mode; NSString *category, *kind; int longForm; } modes[] = {
+        {BK_AUDIO_SESSION_PLAYBACK, AVAudioSessionCategoryPlayback, AVAudioSessionModeDefault, 1},
+        {BK_AUDIO_SESSION_AMBIENT, AVAudioSessionCategoryAmbient, AVAudioSessionModeDefault, 0},
+        {BK_AUDIO_SESSION_SPOKEN_AUDIO, AVAudioSessionCategoryPlayback, AVAudioSessionModeSpokenAudio, 1},
+    };
+    for (int i = 0; i < 3; i++) {
+        CHECK(bk_audio_session_set(modes[i].mode) == 1 && categories == i + 1 && activations == i + 1);
+        NSString *want = [NSString stringWithFormat:@"%@ %@ %d", modes[i].category, modes[i].kind, modes[i].longForm];
+        CHECK([chosen isEqual:want]);
+    }
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_SPOKEN_AUDIO) == 1 && categories == 3 && activations == 4); // after an interruption
+    CHECK(bk_audio_session_set(9) == 0 && activations == 4);
+
+    notify(AVAudioSessionInterruptionNotification, began);
+    CHECK(events == 1 && command == BK_MEDIA_EV_INTERRUPTION_BEGAN && target == 44);
+    notify(AVAudioSessionInterruptionNotification, ended);
+    CHECK(events == 2 && command == BK_MEDIA_EV_INTERRUPTION_ENDED && value == 0);
+    notify(AVAudioSessionInterruptionNotification, resume);
+    CHECK(events == 3 && command == BK_MEDIA_EV_INTERRUPTION_ENDED && value == 1);
+    notify(AVAudioSessionRouteChangeNotification, @{AVAudioSessionRouteChangeReasonKey:@(AVAudioSessionRouteChangeReasonNewDeviceAvailable)});
+    CHECK(events == 3);
+    notify(AVAudioSessionRouteChangeNotification, @{AVAudioSessionRouteChangeReasonKey:@(AVAudioSessionRouteChangeReasonOldDeviceUnavailable)});
+    CHECK(events == 4 && command == BK_MEDIA_EV_ROUTE_UNPLUGGED);
+
+    // A player beside it keeps the app's mode, and one window hears each thing once
+    uint32_t pid = openPlayer();
+    bk_audio_play(pid);
+    CHECK(categories == 3 && activations == 5);
+    notify(AVAudioSessionInterruptionNotification, began);
+    CHECK(events == 5);
+    notify(AVAudioSessionMediaServicesWereResetNotification, nil);
+    CHECK(events == 6 && command == BK_MEDIA_EV_SESSION_LOST && target == 44 && !g_audioSlots.count);
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_SPOKEN_AUDIO) == 1 && categories == 4 && activations == 6);
+
+    categoryOK = NO;
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_AMBIENT) == 0 && activations == 6);
+    categoryOK = YES;
+    activeOK = NO;
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_AMBIENT) == 0 && categories == 6 && activations == 7);
+    activeOK = YES;
+    onWorker(^{ CHECK(bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK) == 1); });
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1 && deactivations == 1);
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1 && deactivations == 1);
+    CHECK(!live);
+
+    // A refusal leaves things as they were. A refused end is asked for again, and the app still hears the news.
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK) == 1);
+    activeOK = NO;
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_AMBIENT) == 0);
+    CHECK(g_iosSessionMode == BK_AUDIO_SESSION_PLAYBACK && g_iosSessionUsed && g_iosSessionAsked == BK_AUDIO_SESSION_INACTIVE);
+    activeOK = YES;
+    endOK = NO;
+    deactivations = 0;
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 0 && deactivations == 1 && live);
+    CHECK(g_iosSessionMode == BK_AUDIO_SESSION_PLAYBACK && g_iosSessionUsed);
+    events = 0;
+    notify(AVAudioSessionInterruptionNotification, began);
+    CHECK(events == 1);
+    endOK = YES;
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1 && deactivations == 2 && !live);
+    // The first activation of all is refused: there is no session to give back, and no news of one
+    activeOK = NO;
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK) == 0 && g_iosSessionMode == BK_AUDIO_SESSION_INACTIVE);
+    activeOK = YES;
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1 && deactivations == 2);
+
+    events = 0;
+    notify(AVAudioSessionInterruptionNotification, began);
+    CHECK(!events);
+    // Players alone have their own default again
+    int before = categories;
+    chosen = nil;
+    pid = openPlayer();
+    bk_audio_play(pid);
+    CHECK(categories == before + 1 && !chosen);
+    notify(AVAudioSessionInterruptionNotification, ended);
+    CHECK(!events);
+    bk_audio_close(pid);
+#else
+    events = 0;
+    for (uint32_t mode = 0; mode < 4; mode++) CHECK(bk_audio_session_set(mode) == 1);
+    CHECK(!bk_audio_session_set(4) && !events);
+#endif
+}
 
 static void destroyOwner(void) {
     window = 71;
@@ -446,6 +899,8 @@ static void playersAreFree(void) {
     if (!free) exit(1); // every later callback would wait as long
 }
 
+static uint32_t openAny(void) { return bk_audio_open_file((const uint8_t *)"/song", 5); }
+
 // Loading a song or a picture and starting the audio session can take long. Main must not wait for any of them.
 static void duringSlow(_Atomic BOOL *step, dispatch_block_t work, dispatch_block_t onMain) {
     slowStarted = dispatch_semaphore_create(0);
@@ -460,8 +915,154 @@ static void duringSlow(_Atomic BOOL *step, dispatch_block_t work, dispatch_block
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 }
 
+#if TARGET_OS_IPHONE
+// The system's restart ends the session and closes every player, the probe too
+static void servicesRestart(void) {
+    live = NO;
+    notify(AVAudioSessionMediaServicesWereResetNotification, nil);
+    probe = openPlayer();
+}
+// Returns once another thread has asked for INACTIVE and waits for its turn
+static void endsMeanwhile(dispatch_group_t group) {
+    uint32_t before;
+    BK_AUDIO_LOCK { before = g_iosSessionEnds; }
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1);
+    });
+    for (int i = 0; i < 400; i++) {
+        BK_AUDIO_LOCK { if (g_iosSessionEnds != before) return; }
+        usleep(5000);
+    }
+    CHECK(0 && "INACTIVE never asked");
+}
+static void sessionOrder(void) {
+    dispatch_group_t group = dispatch_group_create();
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1);
+    // INACTIVE comes while an activation is held inside the system, by an app's engine, a player, and one after the other
+    uint32_t song = openPlayer();
+    Player *player = latest;
+    _Atomic BOOL *steps[] = {&slowCategory, &slowActivation};
+    for (int i = 0; i < 4; i++) {
+        BOOL byPlayer = i & 1;
+        g_iosSessionCategory = BK_IOS_SESSION_NONE;
+        duringSlow(steps[i / 2], ^{
+            if (byPlayer) bk_audio_play(song);
+            else CHECK(bk_audio_session_set(BK_AUDIO_SESSION_SPOKEN_AUDIO) == 0);
+        }, ^{ endsMeanwhile(group); });
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        drain();
+        CHECK(bk_audio_status(song, NULL, NULL) == BK_AUDIO_STATUS_VALID); // silent as after a Pause, not failed
+        CHECK(!live && !player.isPlaying && !g_iosSessionUsed && g_iosSessionMode == BK_AUDIO_SESSION_INACTIVE);
+    }
+    // One that still waits for its turn behind a held one never starts
+    __block uint32_t late = 1;
+    duringSlow(&slowActivation, ^{ bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK); }, ^{
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            late = bk_audio_session_set(BK_AUDIO_SESSION_AMBIENT);
+        });
+        usleep(50000);
+        endsMeanwhile(group);
+    });
+    bk_audio_close(song);
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    CHECK(!late && !live && !g_iosSessionUsed && g_iosSessionMode == BK_AUDIO_SESSION_INACTIVE);
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_SPOKEN_AUDIO) == 1 && live); // and a new one works
+
+    // INACTIVE comes meanwhile, and iOS refuses to end the late activation at first: the waiting INACTIVE asks again
+    deactivations = 0;
+    endRefusals = 1;
+    duringSlow(&slowActivation, ^{ CHECK(bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK) == 0); }, ^{ endsMeanwhile(group); });
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    CHECK(deactivations == 2 && !live && !g_iosSessionUsed && g_iosSessionMode == BK_AUDIO_SESSION_INACTIVE);
+
+    // The media services restart while the category is set or the session activated, for an engine and for a player, with an
+    // earlier session or without: that was for nothing. Nothing stays live, and INACTIVE is right at once, before any new try.
+    for (int i = 0; i < 8; i++) {
+        BOOL activating = i & 1, byPlayer = i & 2, earlier = i & 4;
+        uint32_t left = earlier ? BK_AUDIO_SESSION_SPOKEN_AUDIO : BK_AUDIO_SESSION_INACTIVE;
+        CHECK(bk_audio_session_set(left) == 1);
+        song = openPlayer();
+        player = latest;
+        g_iosSessionCategory = BK_IOS_SESSION_NONE;
+        asked = deactivations = 0;
+        duringSlow(steps[activating], ^{
+            if (byPlayer) bk_audio_play(song);
+            else CHECK(bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK) == 0);
+        }, ^{
+            servicesRestart();
+        });
+        CHECK(!live && asked == activating && deactivations == activating); // never activated, or ended at once
+        CHECK(!player.isPlaying && !bk_audio_status(song, NULL, NULL));
+        CHECK(!g_iosSessionUsed && g_iosSessionCategory == BK_IOS_SESSION_NONE && g_iosSessionMode == left);
+        CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1 && !live && deactivations == activating);
+        CHECK(g_iosSessionMode == BK_AUDIO_SESSION_INACTIVE);
+        CHECK(bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK) == 1 && live && g_iosSessionUsed); // and a new one works
+        CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1 && !live);
+    }
+    // iOS refuses to end the late activation: it stays known as live, and each INACTIVE asks again until it has ended
+    for (int i = 0; i < 2; i++) {
+        deactivations = 0;
+        endRefusals = 2;
+        duringSlow(&slowActivation, ^{ CHECK(bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK) == 0); }, ^{
+            servicesRestart();
+        });
+        CHECK(live && g_iosSessionUsed && deactivations == 1);
+        if (i) { // or a new activation takes it over
+            endRefusals = 0;
+            CHECK(bk_audio_session_set(BK_AUDIO_SESSION_SPOKEN_AUDIO) == 1 && live && g_iosSessionUsed);
+        } else {
+            CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 0 && live && g_iosSessionUsed && deactivations == 2);
+        }
+        CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1 && !live && !g_iosSessionUsed && deactivations == 3 - i);
+    }
+    // Both at once: a restart, and an INACTIVE that waits for its turn
+    for (int i = 0; i < 2; i++) {
+        g_iosSessionCategory = BK_IOS_SESSION_NONE;
+        duringSlow(steps[i], ^{ CHECK(bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK) == 0); }, ^{
+            servicesRestart();
+            endsMeanwhile(group);
+        });
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        CHECK(!live && !g_iosSessionUsed && g_iosSessionMode == BK_AUDIO_SESSION_INACTIVE);
+    }
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK) == 1);
+
+    // News that the system posts from inside setActive, while main waits for its turn, must not lock up
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) == 1);
+    events = 0;
+    newsWhileActivating = YES;
+    slowStarted = dispatch_semaphore_create(0);
+    slowMayEnd = dispatch_semaphore_create(0);
+    slowActivation = YES;
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        CHECK(bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK) == 1);
+    });
+    dispatch_semaphore_wait(slowStarted, DISPATCH_TIME_FOREVER);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+                   ^{ dispatch_semaphore_signal(slowMayEnd); });
+    CHECK(bk_audio_session_set(BK_AUDIO_SESSION_SPOKEN_AUDIO) == 1); // main, second in line
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    drain();
+    CHECK(events == 1 && command == BK_MEDIA_EV_INTERRUPTION_BEGAN);
+
+    // All at once: whatever the order, the last INACTIVE leaves nothing active
+    for (int round = 0; round < 50; round++) {
+        for (int t = 0; t < 3; t++)
+            dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                uint32_t pid = openAny();
+                bk_audio_session_set(BK_AUDIO_SESSION_PLAYBACK + (uint32_t)t);
+                bk_audio_play(pid);
+                bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE);
+                bk_audio_close(pid);
+            });
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        CHECK(!live && !g_iosSessionUsed && g_iosSessionMode == BK_AUDIO_SESSION_INACTIVE);
+    }
+    drain();
+}
+#endif
+
 static _Atomic uint32_t lost, opened;
-static uint32_t openAny(void) { return bk_audio_open_file((const uint8_t *)"/song", 5); }
 static void useEverything(void) {
     uint32_t pid = openAny();
     double elapsed, duration;
@@ -493,12 +1094,16 @@ static void threads(int rounds) {
     // A song whose picture loads slowly must not replace what main set or cleared after it
     Center *center = Center.defaultCenter;
     duringSlow(&slowArtwork, ^{ nowPlaying("/slow", 1); }, ^{ nowPlaying("", 0); });
+    artworkDone();
     CHECK(center.nowPlayingInfo && center.playbackState == BK_MP_PLAYBACK_PAUSED);
     duringSlow(&slowArtwork, ^{ nowPlaying("/slow", 1); }, ^{ bk_now_playing_clear(); });
+    artworkDone();
     CHECK(!center.nowPlayingInfo && center.playbackState == BK_MP_PLAYBACK_STOPPED);
-    duringSlow(&slowArtwork, ^{ nowPlaying("/slow", 1); }, ^{ bk_now_playing_clear(); }); // nothing to clear yet
+    duringSlow(&slowArtwork, ^{ nowPlaying("/slow", 1); }, ^{ bk_now_playing_clear(); });
+    artworkDone();
     CHECK(!center.nowPlayingInfo && center.playbackState == BK_MP_PLAYBACK_STOPPED);
     duringSlow(&slowArtwork, ^{ nowPlaying("/slow", 1); }, nil);
+    artworkDone();
     CHECK(center.nowPlayingInfo && center.playbackState == BK_MP_PLAYBACK_PLAYING);
 
 #if TARGET_OS_IPHONE
@@ -520,12 +1125,12 @@ static void threads(int rounds) {
     bk_audio_close(sought);
     // Media services restart while the session starts: the player is gone, and the next Play sets the category again
     uint32_t reset = openPlayer();
-    g_iosSessionConfigured = NO;
+    g_iosSessionCategory = BK_IOS_SESSION_NONE;
     duringSlow(&slowCategory, ^{ bk_audio_play(reset); }, ^{
-        notify(AVAudioSessionMediaServicesWereResetNotification, nil);
-        probe = openPlayer();
+        servicesRestart();
     });
-    CHECK(!bk_audio_status(reset, NULL, NULL) && !g_iosSessionConfigured);
+    CHECK(!bk_audio_status(reset, NULL, NULL) && g_iosSessionCategory == BK_IOS_SESSION_NONE);
+    sessionOrder();
 #endif
 
     // Callbacks run app code, so the players must be free then
@@ -561,6 +1166,7 @@ static void threads(int rounds) {
 #endif
     }
     dispatch_group_wait(all, DISPATCH_TIME_FOREVER);
+    artworkDone();
     if (lost) fprintf(stderr, "%u of %d players were lost or stayed after Close\n", lost, rounds * 3);
     CHECK(!lost && g_audioSlots.count == 1);
     CHECK(bk_audio_status(probe, NULL, NULL) & BK_AUDIO_STATUS_VALID);
@@ -604,6 +1210,9 @@ int main(int argc, char **argv) {
             playback();
             seekBeforeDelivery();
             commands();
+            skips();
+            artwork();
+            ownSession();
             destroyOwner();
         }
     }
@@ -642,7 +1251,7 @@ int main(void) {
     @autoreleasepool {
         uint64_t owner = newWindow(), sibling = newWindow();
         // Seed an owner without installing handlers on the machine's command center.
-        g_remote = (BKRemoteState){owner, BK_MEDIA_CMD_NEXT, 41};
+        g_remote = (BKRemoteState){.ownerHandle = owner, .mask = BK_MEDIA_CMD_NEXT, .epoch = 41};
         bk_window_destroy(sibling);
         assert(g_remote.ownerHandle == owner && g_remote.mask == BK_MEDIA_CMD_NEXT && g_remote.epoch == 41);
         bk_window_destroy(owner);
@@ -661,12 +1270,12 @@ for platform in macOS Catalyst; do
     fi
     echo "Testing audio host on $platform"
     xcrun --sdk macosx clang -std=c23 -fobjc-arc -Wall -Wextra -Werror -I"$ROOT/bloodkit/mac" \
-        "${flags[@]}" -framework Foundation -framework AVFAudio "$TMP/test.m" -o "$TMP/test"
+        "${flags[@]}" -framework Foundation -framework AVFAudio -framework ImageIO -framework CoreGraphics -framework QuartzCore "$TMP/test.m" -o "$TMP/test"
     "$TMP/test" disable || status=1
     "$TMP/test" || status=1
     "$TMP/test" threads 3000 || { echo "FAIL: players used from several threads on $platform"; status=1; }
     xcrun --sdk macosx clang -std=c23 -fobjc-arc -g -fsanitize=thread -I"$ROOT/bloodkit/mac" \
-        "${flags[@]}" -framework Foundation -framework AVFAudio "$TMP/test.m" -o "$TMP/test-tsan"
+        "${flags[@]}" -framework Foundation -framework AVFAudio -framework ImageIO -framework CoreGraphics -framework QuartzCore "$TMP/test.m" -o "$TMP/test-tsan"
     "$TMP/test-tsan" threads 150 > "$TMP/tsan.txt" 2>&1 || { echo "FAIL: ThreadSanitizer on $platform"; grep -E 'SUMMARY|FAIL|lost' "$TMP/tsan.txt" | sort | uniq -c | head -8; status=1; }
     xcrun --sdk macosx clang -std=c23 -fobjc-arc -O2 -Wall -Wextra -Werror -Wno-c23-extensions \
         -I"$ROOT/bloodkit" -I"$ROOT/bloodkit/mac" "${flags[@]}" \

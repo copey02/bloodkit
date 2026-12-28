@@ -132,7 +132,7 @@
                 if (pushVCs.count == n.viewControllers.count + 1) {
                     [n pushViewController:topPush animated:anim];
                 } else {
-                    [n setViewControllers:pushVCs animated:anim];
+                    [n setViewControllers:pushVCs animated:NO]; // see the same in syncWithConfig
                 }
                 s.suppressPopEvent = NO;
             });

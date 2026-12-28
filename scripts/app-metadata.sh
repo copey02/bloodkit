@@ -52,6 +52,15 @@ bk_check_entitlements() {
     fi
 }
 
+# bk_check_layered_icon <file.icon>: Icon Composer saves a folder with an icon.json.
+bk_check_layered_icon() {
+    if [[ ! -d "$1" ]]; then echo "error: there is no icon file '$1'" >&2; return 1; fi
+    if [[ ! -f "$1/icon.json" ]] || ! /usr/bin/python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$1/icon.json" 2>/dev/null; then
+        echo "error: the icon '$1' has no readable icon.json. Save it with Icon Composer" >&2
+        return 1
+    fi
+}
+
 # bk_check_archive_input <version> <build> <icon>: what the App Store needs and only the developer knows.
 bk_check_archive_input() {
     if [[ -z "$1" ]]; then echo "error: an archive needs --version (for example, --version 1.2)" >&2; return 1; fi
@@ -59,15 +68,16 @@ bk_check_archive_input() {
     bk_check_version --version "$1" || return 1
     bk_check_version --build "$2" || return 1
     if [[ "$3" == *.svg ]]; then
-        echo "error: an archive needs --icon with your own 1024x1024 PNG. BloodKit's placeholder icon can't go to the App Store" >&2
+        echo "error: an archive needs --icon with your own 1024x1024 PNG or .icon file. BloodKit's placeholder icon can't go to the App Store" >&2
         return 1
     fi
+    if [[ "${3%/}" == *.icon ]]; then bk_check_layered_icon "${3%/}"; return; fi
     if [[ ! -f "$3" ]]; then echo "error: there is no icon file '$3'" >&2; return 1; fi
     local info size
     info="$(sips -g format -g pixelWidth -g pixelHeight -g hasAlpha "$3" 2>/dev/null)" || info=""
     # sips believes the name of a file that it can't read, and then has no size for it
     if [[ "$info" != *"format: png"* || "$info" == *"<nil>"* ]]; then
-        echo "error: the icon '$3' is not a PNG. Give a 1024x1024 PNG" >&2
+        echo "error: the icon '$3' is not a PNG. Give a 1024x1024 PNG or a .icon file" >&2
         return 1
     fi
     size="$(awk '$1 == "pixelWidth:" { w = $2 } $1 == "pixelHeight:" { h = $2 } END { print w "x" h }' <<< "$info")"
@@ -122,5 +132,92 @@ try:
     sys.stdout.buffer.write(plistlib.dumps(app))
 except (KeyError, TypeError, ValueError, plistlib.InvalidFileException):
     sys.exit("error: --privacy-manifest needs a plist with valid API categories and reason lists")
+PY
+}
+
+# bk_check_resources <bundle> <executable> <resource...>: files and folders to copy next to the program. Prints, for each, where it
+# really is and what it is called in the bundle, each with a NUL behind it. Compares names as the file system does: "Cafe" with a
+# composed accent, with a decomposed one and in capitals are one file there, and it would take the place of the program.
+bk_check_resources() {
+    /usr/bin/python3 -I - "$@" <<'PY'
+import fnmatch, os, stat, sys, unicodedata
+
+bundle, executable, *resources = sys.argv[1:]
+def fold(name):
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+def refuse(why):
+    sys.exit("error: " + why)
+def within(path, folder):
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+out = os.path.realpath(os.path.dirname(os.path.abspath(bundle)))
+own = {fold(n) for n in (executable, "Info.plist", "PrivacyInfo.xcprivacy", "Assets.car", "_CodeSignature",
+                         "embedded.mobileprovision", "PkgInfo")}
+seen = set()
+for given in resources:
+    if any(unicodedata.category(c) == "Cc" for c in given):
+        refuse("the path of a resource can't have control characters")
+    name = os.path.basename(given.rstrip("/"))
+    if name in ("", ".", ".."):
+        refuse("'%s' is no name for a resource in the bundle" % given)
+    if not os.path.exists(given):
+        refuse("there is no resource at " + given)
+    key = fold(name)
+    if key in own or fnmatch.fnmatchcase(key, "appicon*.png"):
+        refuse("a resource can't be called '%s': the app's bundle has its own" % name)
+    if key in seen:
+        refuse("there are two resources called '%s'" % name)
+    seen.add(key)
+
+    # What a link points to is copied, not the link, so look where everything really is
+    def look(path, above):
+        real = os.path.realpath(path)
+        if within(real, out) or within(out, real):
+            refuse("the resource '%s' and the build's output are in each other. Keep them apart" % name)
+        try:
+            info = os.stat(real)
+        except OSError:
+            refuse("the resource '%s' has a link to nothing: %s" % (name, path))
+        if stat.S_ISDIR(info.st_mode):
+            if real in above:
+                refuse("the resource '%s' has a link to a folder it is in: %s" % (name, path))
+            for entry in sorted(os.listdir(real)):
+                look(os.path.join(real, entry), above | {real})
+        elif not stat.S_ISREG(info.st_mode):
+            refuse("the resource '%s' has something other than files and folders: %s" % (name, path))
+        return real
+    sys.stdout.write(look(given, frozenset()) + "\0" + name + "\0")
+PY
+}
+
+# bk_check_key_not_in <key file> <resource...>: the App Store Connect key must not go into the app, by any name, link or copy.
+# The message says nothing about the key.
+bk_check_key_not_in() {
+    /usr/bin/python3 -I - "$@" <<'PY'
+import os, stat, sys
+
+key, *resources = sys.argv[1:]
+refused = "error: the App Store Connect key is in a --resource. It would go to everyone who has the app"
+try:
+    secret = open(key, "rb").read()
+    same = os.stat(key)
+    seen = set()
+    todo = list(resources)
+    while todo:
+        path = os.path.realpath(todo.pop())
+        if path in seen or not os.path.exists(path):
+            continue
+        seen.add(path)
+        info = os.stat(path)
+        if stat.S_ISDIR(info.st_mode):
+            todo += [os.path.join(path, e) for e in os.listdir(path)]
+        elif (info.st_dev, info.st_ino) == (same.st_dev, same.st_ino):
+            sys.exit(refused)
+        elif stat.S_ISREG(info.st_mode) and secret and info.st_size == same.st_size:
+            with open(path, "rb") as f:
+                if f.read() == secret:
+                    sys.exit(refused)
+except OSError:
+    sys.exit("error: could not check the resources for the App Store Connect key")
 PY
 }

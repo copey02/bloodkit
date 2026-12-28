@@ -613,6 +613,7 @@ void bk_mac_accessory_sync(uint64_t handle, const BkMacAccessoryConfig *cfg, con
     if (!slot->is_headless) {
         if (!slot->canvas) return;
         [slot->canvas syncMacAccessory:cfg strings:strings stringsLen:strings_len];
+        if (slot->canvas.noticeView) bk_notice_layout(slot->canvas);
     }
     bk_ring_bar_synced(slot);
 }
@@ -629,6 +630,7 @@ void bk_mac_cover_sync(uint64_t handle, const BkMacCoverConfig *cfg, const uint8
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot || !slot->canvas || slot->is_headless) return;
     [slot->canvas syncMacCover:cfg strings:strings stringsLen:strings_len];
+    if (slot->canvas.noticeView) bk_notice_layout(slot->canvas);
 }
 
 uint32_t bk_texture_load_rgba(uint64_t handle, const uint8_t *rgba, size_t rgba_len, uint32_t w, uint32_t h) {

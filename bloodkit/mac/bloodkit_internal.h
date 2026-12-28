@@ -286,6 +286,7 @@ typedef struct BkWindowSlot {
 #endif
 
 // Slot lookup & event posting (implemented in bloodkit_appkit.m)
+void bk_network_changed(void);
 BkWindowSlot *bk_slot_get(uint64_t handle);
 void bk_slot_push_event(BkWindowSlot *slot, BkEvent ev);
 uint32_t bk_slot_push_text(BkWindowSlot *slot, const uint8_t *bytes, uint32_t len, uint32_t *out_len);

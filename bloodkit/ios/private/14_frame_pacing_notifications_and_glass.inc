@@ -85,12 +85,32 @@
     if ([self runBackgroundTick]) return;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot || slot->ev_head == slot->ev_tail) return; // it was read
+    [self runUndrawnTick];
+}
+
+/// One tick of a suspended app. The app sees that it is suspended and draws nothing.
+- (void)runUndrawnTick {
     if (!_suspended || _inTick || _inPreTransitionDraw || !_appOpened || !bk_ios_app_tick) return;
     _inTick = YES;
     g_in_background_tick = YES;
     (void)bk_ios_app_tick(_appHandle, self.bkHandle, CACurrentMediaTime());
     g_in_background_tick = NO;
     _inTick = NO;
+}
+
+/// Lets a suspended app read everything up to event `number` before this returns, in order and without drawing. A tick may
+/// read only 64 events, and the turns of an app that plays sound would leave the rest for later. Asks iOS for no time.
+/// Returns whether the event was read. An app that stops reading ends it.
+- (BOOL)deliverEventsThrough:(uint64_t)number {
+    uint64_t handle = self.bkHandle;
+    BkWindowSlot *slot = bk_slot_get(handle);
+    while (bk_event_is_unread(slot, number)) {
+        uint64_t polled = slot->ev_polled;
+        [self runUndrawnTick];
+        slot = bk_slot_get(handle);
+        if (slot && slot->ev_polled == polled) return NO;
+    }
+    return slot != NULL;
 }
 
 - (void)runBloodTick:(double)now {
@@ -352,6 +372,15 @@
 
     bk_end_background_time();
     bk_metal_allow_gpu(YES);
+    // The app hears that it is back while it still draws nothing. From here on even a layout pass can show a frame.
+    _suspended = YES;
+    BkEvent ev = {0};
+    ev.kind = BK_EV_LIFECYCLE;
+    ev.a = 3;
+    bk_slot_push_event(slot, ev);
+    [self deliverEventsThrough:slot->ev_pushed];
+    slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
     _suspended = NO;
     _reclaimedBackgroundDrawables = NO;
     if (self.window) {
@@ -363,10 +392,6 @@
         [sub updateSubSurfaceDrawableMetrics];
         sub.bkNeedsDraw = YES;
     }
-    BkEvent ev = {0};
-    ev.kind = BK_EV_LIFECYCLE;
-    ev.a = 3;
-    bk_slot_push_event(slot, ev);
     BkEvent aev = {0};
     aev.kind = BK_EV_APPEARANCE_CHANGED;
     aev.b = (self.bkSystemTraits.userInterfaceStyle == UIUserInterfaceStyleDark) ? 1u : 0u;
@@ -536,6 +561,11 @@
             bk_metal_reclaim_memory(slot->metal);
             bk_metal_allow_gpu(NO);
         }
+        // The display link rests now and iOS may suspend the app as soon as this returns, so the app takes the event at once.
+        if (![self deliverEventsThrough:slot->ev_pushed]) return;
+        // Something came while it did, such as a button of the lock screen. An app that plays sound goes on with that.
+        slot = bk_slot_get(self.bkHandle);
+        if (slot && slot->ev_head != slot->ev_tail) [self runBackgroundTick];
     }
 }
 
@@ -572,6 +602,34 @@
     ev.c = UIAccessibilityIsReduceTransparencyEnabled() ? 1u : 0u;
     bk_slot_push_event(slot, ev);
     [self requestDisplayLinkWake:YES];
+}
+
+- (void)textSizeChanged {
+    // The navigation bar may get the new text size after this view.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf fitSearchBarToTextSize]; });
+}
+
+/// When the text size changes, UIKit gives an open search field another height but leaves the navigation bar and the page's
+/// inset as they are: larger text is squeezed into the old bar, and smaller text stands in a bar that is too high.
+- (void)fitSearchBarToTextSize {
+    if (!_isSubSurface && _hostedBars.multiSurface) return; // each page has a canvas that does this
+    UIViewController *page = _isSubSurface ? _bkOwnerVC : [_hostedBars activeContentViewController];
+    UINavigationController *nav = page.navigationController;
+    UISearchController *search = page.navigationItem.searchController;
+    if (!search || search.isActive || nav.topViewController != page || nav.navigationBarHidden || !nav.viewIfLoaded.window) return;
+    UINavigationBar *bar = nav.navigationBar;
+    UIScrollView *list = _primaryEdgeScroll;
+    for (BKIOSHostedScrollEntry *e in _hostedScrolls.allValues) {
+        if (e.scrollView == list && e.openBarHasSearch) e.openBar = [bar sizeThatFits:bar.bounds.size].height;
+    }
+    // A page that is scrolled down stays where it is: UIKit opens its bar to the right height on the way up. A field that is
+    // hidden at the top, as on iPhone until the page is pulled down, stays hidden.
+    if (list && list.contentOffset.y + list.adjustedContentInset.top > 1.0) return;
+    if (search.searchBar.bounds.size.height <= 1.0) return;
+    [bar sizeToFit];
+    [nav.view setNeedsLayout];
+    [nav.view layoutIfNeeded];
 }
 
 /// Whether the cursor is in the search field of one of the pages.

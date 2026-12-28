@@ -229,18 +229,19 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
                 let goal_passes = 0u32
                 let has_press_input = true
                 let cur_inp = inp.clone()
+                let once_keys = ui_once_keys(slot.q)
                 for _ in 0..(UI_EXTRA_INPUT_PASSES + 14u32) {
                     let app_scope = ui_app_for_press(mut slot.q, cur_inp)
                     draw(mut b2.state.data, mut slot.win_state, mut app_scope)
                     ui_finish_accessory(mut app_scope)
                     let curr_resolved = ui_clock_resolve_currencies(slot.rt.clock)
 
-                    let pending_msgs: std.VecDeque<Msg> = std.VecDeque.new()
+                    let takes_input = has_press_input || cur_inp.fresh_loads
+                    let pending_msgs = if takes_input { ui_input_messages(mut slot.q, mut once_keys, mut app_scope) } else {
+                        ui_late_messages(mut slot.q, mut slot.rt, mut once_keys, mut app_scope, settle_passes < 3u32 && retakes == 0u32)
+                    }
                     let did_dispatch = false
-                    if has_press_input || cur_inp.fresh_loads {
-                        for m in slot.q.ready { pending_msgs.push_back(m.clone()) }
-                        slot.q.ready = Vec.new()
-                        for m in move app_scope.emitted { pending_msgs.push_back(move m) }
+                    if takes_input || pending_msgs.len() > 0u64 {
                         // Effects run after each message, so a timer that has fired goes when a message before it cancels
                         // or replaces it
                         loop {
@@ -252,8 +253,6 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
                             ui_exec_effects(mut slot.rt, mut slot.q, mut b2.state.timers, b2.host.windows[u].app.win, move fx)
                         }
                         if did_dispatch && ui_clock_resolve_currencies(slot.rt.clock) { curr_resolved = true }
-                    } else {
-                        ui_keep_late_messages(mut slot.rt, app_scope.emitted.len())
                     }
                     if app_scope.sheet_discard_prompt { discard_surface = slot.rt.sheet_surface }
                     final_plan = move app_scope.plan
@@ -311,6 +310,7 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
                     if retakes == 0u32 && (state_changed || !all_tile_wake) && ui_mac_canvases_ask(mut slot.rt, mut b2.host.windows[u].app.win, final_plan, slot.is_settings) {
                         cur_inp = ui_inputs_again(inp, mut slot.rt)
                         rt_aim_inputs(slot.rt, mut cur_inp, h, b2.host.windows[u].app.win.height_pt)
+                        cur_inp.scroll_metrics = rt_build_scroll_metrics(slot.rt, h, b2.host.windows[u].app.win.height_pt)
                         continue
                     }
                     slot.rt.tile_fill_only = retakes > 0u32 || (all_tile_wake && !state_changed)
@@ -461,17 +461,18 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
     let goal_passes = 0u32
     let has_press_input = true
     let cur_inp = inp.clone()
+    let once_keys = ui_once_keys(slot.q)
     for _ in 0..(UI_EXTRA_INPUT_PASSES + 9u32) {
         let app_scope = ui_app_for_press(mut slot.q, cur_inp)
         draw(mut bx.state.data, mut slot.win_state, mut app_scope)
         ui_finish_accessory(mut app_scope)
         let curr_resolved = ui_clock_resolve_currencies(slot.rt.clock)
         let did_dispatch = false
-        if has_press_input || cur_inp.fresh_loads {
-            let pending_msgs: std.VecDeque<Msg> = std.VecDeque.new()
-            for m in slot.q.ready { pending_msgs.push_back(m.clone()) }
-            slot.q.ready = Vec.new()
-            for m in move app_scope.emitted { pending_msgs.push_back(move m) }
+        let takes_input = has_press_input || cur_inp.fresh_loads
+        let pending_msgs = if takes_input { ui_input_messages(mut slot.q, mut once_keys, mut app_scope) } else {
+            ui_late_messages(mut slot.q, mut slot.rt, mut once_keys, mut app_scope, settle_passes < 2u32 && retakes == 0u32)
+        }
+        if takes_input || pending_msgs.len() > 0u64 {
             loop {
                 let .Some(m) = ui_next_message(mut pending_msgs, mut slot.q) else { break }
                 did_dispatch = true
@@ -480,8 +481,6 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
                 ui_exec_effects(mut slot.rt, mut slot.q, mut bx.state.timers, bx.host.windows[u].app.win, move fx)
             }
             if did_dispatch && ui_clock_resolve_currencies(slot.rt.clock) { curr_resolved = true }
-        } else {
-            ui_keep_late_messages(mut slot.rt, app_scope.emitted.len())
         }
         if app_scope.sheet_discard_prompt { discard_surface = slot.rt.sheet_surface }
         final_plan = move app_scope.plan
@@ -523,6 +522,7 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
         if retakes == 0u32 && (state_changed || !all_tile_wake) && ui_mac_canvases_ask(mut slot.rt, mut bx.host.windows[u].app.win, final_plan, slot.is_settings) {
             cur_inp = ui_inputs_again(inp, mut slot.rt)
             rt_aim_inputs(slot.rt, mut cur_inp, win_handle, bx.host.windows[u].app.win.height_pt)
+            cur_inp.scroll_metrics = rt_build_scroll_metrics(slot.rt, win_handle, bx.host.windows[u].app.win.height_pt)
             continue
         }
         slot.rt.tile_fill_only = retakes > 0u32 || (all_tile_wake && !state_changed)

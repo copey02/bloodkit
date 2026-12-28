@@ -1,0 +1,356 @@
+namespace bloodkit
+
+// ----------------------------------------------------------------------------
+// `adaptive_collection`: a grid of tiles where there is room for them, else a list with small pictures
+// ----------------------------------------------------------------------------
+
+/// The size of the picture in a row of an `adaptive_collection`.
+priv const UI_ADAPTIVE_PICTURE: f32 = 44.0
+
+/// Whether an `adaptive_collection` in `width` points is a list: always as the list column beside a detail pane, and
+/// anywhere else if two tiles don't fit next to each other.
+priv fn ui_adaptive_is_list(width: f32, min_tile_w: f32, beside: bool, is_ios: bool) -> bool {
+    beside || ui_grid_layout(width, min_tile_w, is_ios).cols < 2u64
+}
+
+/// One item of an `adaptive_collection`. What `row` and `tile` have in common is set here, for whichever is shown.
+pub struct AdaptiveItem<Msg> {
+    pub index: u64
+    pub is_row: bool
+    /// For what only a row has, as `i.row.swipe_trailing(...)`. Ignored when `is_row` is false
+    pub row: Row<Msg>
+    /// For what only a tile has. Ignored when `is_row` is true
+    pub tile: GridItem<Msg>
+}
+
+pub fn AdaptiveItem.id<Msg>(mut i: AdaptiveItem<Msg>, id: str) {
+    i.row.id(id)
+    i.tile.id(id)
+}
+
+pub fn AdaptiveItem.title<Msg>(mut i: AdaptiveItem<Msg>, title: str) {
+    if i.is_row { i.row.title(title) } else { i.tile.title(title) }
+}
+
+pub fn AdaptiveItem.subtitle<Msg>(mut i: AdaptiveItem<Msg>, subtitle: str) {
+    if i.is_row { i.row.subtitle(subtitle) } else { i.tile.subtitle(subtitle) }
+}
+
+/// A short text on the tile's picture, or at the end of the row.
+pub fn AdaptiveItem.badge<Msg>(mut i: AdaptiveItem<Msg>, badge: str) {
+    if i.is_row { i.row.value(badge) } else { i.tile.badge(badge) }
+}
+
+/// A picture from a file or an `http(s)://` URL. It fills the tile, or is small at the start of the row.
+pub fn AdaptiveItem.image<Msg>(mut i: AdaptiveItem<Msg>, path_or_url: str, placeholder_symbol: str) {
+    if i.is_row { i.row.image_ex(path_or_url, UI_ADAPTIVE_PICTURE, 6.0, placeholder_symbol) } else { i.tile.image(path_or_url, placeholder_symbol) }
+}
+
+pub fn AdaptiveItem.image_tex<Msg>(mut i: AdaptiveItem<Msg>, tex_id: u32, placeholder_symbol: str) {
+    if i.is_row { i.row.image_tex(tex_id, UI_ADAPTIVE_PICTURE, 6.0, placeholder_symbol) } else { i.tile.image_tex(tex_id, placeholder_symbol) }
+}
+
+pub fn AdaptiveItem.selected<Msg>(mut i: AdaptiveItem<Msg>, is_selected: bool) {
+    if i.is_row { i.row.selected(is_selected) } else { i.tile.selected(is_selected) }
+}
+
+pub fn AdaptiveItem.on_tap<Msg>(mut i: AdaptiveItem<Msg>, move msg: Msg) {
+    if i.is_row { i.row.on_tap(move msg) } else { i.tile.on_tap(move msg) }
+}
+
+pub fn AdaptiveItem.on_double_tap<Msg>(mut i: AdaptiveItem<Msg>, move msg: Msg) {
+    if i.is_row { i.row.on_double_tap(move msg) } else { i.tile.on_double_tap(move msg) }
+}
+
+/// A menu item for a long press on iOS or a right-click on the Mac.
+pub fn AdaptiveItem.context_action<Msg>(mut i: AdaptiveItem<Msg>, title: str, symbol: str, role: UiButtonRole, move msg: Msg) {
+    if i.is_row { i.row.context_action(title, symbol, role, move msg) } else { i.tile.context_action(title, symbol, role, move msg) }
+}
+
+/// An `adaptive_collection` while its items are being declared. Only one of `list` and `grid` has items.
+priv struct UiAdaptiveScope<Msg> {
+    plan: UiAdaptivePlan
+    list: Collection<Msg>
+    section: UiSectionListPlan
+    grid: UiGridScope
+    /// The end of the rows to build
+    end: u64
+    /// The item to declare now, -1 after the last
+    next: i64
+}
+
+priv fn ui_page_begin_adaptive<Msg>(p: Page<Msg>, id: str, count: u64, min_tile_w: f32) -> UiAdaptiveScope<Msg> {
+    let block_id = ui_list_block_id(p.plan, ui_key(p.inputs, UI_KEY_LIST, id))
+    let min_w: f32 = if min_tile_w > 48.0 { min_tile_w } else { 120.0 }
+    // Until it was measured, as good a guess as there is. `ui_adaptives_ask` puts it right before anything is shown.
+    let width: f32 = if p.inputs.viewport_w > 120.0 { p.inputs.viewport_w } else { 700.0 }
+    let beside = p.is_list_column && p.inputs.is_split_showing_both
+    for place in p.inputs.adaptive_places {
+        if place.block_id == block_id { width = place.width; beside = place.beside }
+    }
+    let as_rows = ui_adaptive_is_list(width, min_w, beside, p.inputs.platform != PLATFORM_MACOS)
+    let list = ui_page_begin_collection(p, id, if as_rows { count } else { 0u64 })
+    let range = if as_rows { ui_collection_visible_rows(list, "", count) } else { (0u64, 0u64) }
+    let section = UiSectionListPlan {
+        id: "",
+        header: "",
+        footer: "",
+        total_count: if as_rows { count } else { 0u64 },
+        first_visible: range.0,
+        rows_h: 0.0,
+        rows: Vec.with_capacity(range.1 - range.0),
+    }
+    let grid = ui_page_begin_grid(p, id, if as_rows { 0u64 } else { count }, min_w, false)
+    let next = if as_rows { ui_collection_first_row(mut list, section, range.1) } else if grid.first < grid.end { grid.first.to_i64() } else { -1i64 }
+    UiAdaptiveScope { plan: UiAdaptivePlan { block_id, min_tile_w: min_w, as_rows }, list: move list, section: move section, grid: move grid, end: range.1, next }
+}
+
+priv fn ui_page_begin_adaptive_item<Msg>(p: Page<Msg>, a: UiAdaptiveScope<Msg>) -> AdaptiveItem<Msg> {
+    let row = if a.plan.as_rows { ui_collection_open_row(a.list, a.section, a.end, a.next) } else { ui_collection_begin_row(a.list, "", a.next.to_u64()) }
+    AdaptiveItem { index: a.next.to_u64(), is_row: a.plan.as_rows, row: move row, tile: ui_page_begin_grid_item(p, a.grid, a.next.to_u64()) }
+}
+
+priv fn ui_page_finish_adaptive_item<Msg>(mut p: Page<Msg>, mut a: UiAdaptiveScope<Msg>, move item: AdaptiveItem<Msg>) {
+    if a.plan.as_rows {
+        a.next = ui_collection_next_row(mut a.list, mut a.section, a.end, a.next, move item.row)
+        return
+    }
+    let none = SelectionSet.new()
+    ui_page_finish_grid_item(mut p, mut a.grid, mut none, move item.tile)
+    a.next = if a.next + 1i64 < a.grid.end.to_i64() { a.next + 1i64 } else { -1i64 }
+}
+
+priv fn ui_page_end_adaptive<Msg>(mut p: Page<Msg>, move a: UiAdaptiveScope<Msg>) {
+    p.plan.adaptive.push(a.plan.clone())
+    if a.plan.as_rows {
+        ui_collection_end_section(mut a.list, move a.section)
+        ui_page_end_collection(mut p, move a.list)
+    } else {
+        let none = SelectionSet.new()
+        ui_page_end_grid(mut p, move a.grid, mut none)
+    }
+}
+
+/// `count` items as `p.grid` tiles at least `min_tile_w` wide, or as `p.virtual_list` rows with a small picture: in the list
+/// column beside a detail pane (iPad, open iPhone Duo), and wherever two tiles don't fit side by side. Only the items near the
+/// screen are built. What is at the top of the screen stays there when one becomes the other.
+@inline
+pub fn Page.adaptive_collection<Msg>(
+    mut p: Page<Msg>,
+    id: str,
+    count: u64,
+    min_tile_w: f32,
+    item_body: (mut AdaptiveItem<Msg>) -> () from { item_body }
+) {
+    let a = ui_page_begin_adaptive(p, id, count, min_tile_w)
+    while a.next >= 0i64 {
+        let item = ui_page_begin_adaptive_item(p, a)
+        item_body(mut item)
+        ui_page_finish_adaptive_item(mut p, mut a, move item)
+    }
+    ui_page_end_adaptive(mut p, move a)
+}
+
+/// See `Page.adaptive_collection`.
+@inline
+pub fn Destination.adaptive_collection<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    count: u64,
+    min_tile_w: f32,
+    item_body: (mut AdaptiveItem<Msg>) -> () from { item_body }
+) {
+    let a = ui_page_begin_adaptive(d.root, id, count, min_tile_w)
+    while a.next >= 0i64 {
+        let item = ui_page_begin_adaptive_item(d.root, a)
+        item_body(mut item)
+        ui_page_finish_adaptive_item(mut d.root, mut a, move item)
+    }
+    ui_page_end_adaptive(mut d.root, move a)
+}
+
+/// How many `adaptive_collection`s a window remembers the width of. A detail page has its item's id in its block's, so there
+/// is no end to them.
+priv const UI_ADAPTIVE_PLACES_MAX: u64 = 128u64
+
+/// Remembers the width of a page's `adaptive_collection`s for the next `draw`, once the page is laid out and before it is drawn.
+/// True if one was planned as the other kind, so that `draw` has to run again first.
+priv fn ui_adaptives_ask(mut rt: UiWindowRuntime, page: UiPagePlan, width: f32, beside: bool) -> bool {
+    let changed: Vec<UiAdaptivePlan> = Vec.new()
+    for a in page.adaptive {
+        let known = false
+        for i in 0..rt.adaptive_places.len() {
+            if rt.adaptive_places[i].block_id != a.block_id { continue }
+            known = true
+            rt.adaptive_places[i].width = width
+            rt.adaptive_places[i].beside = beside
+        }
+        if !known {
+            if rt.adaptive_places.len() >= UI_ADAPTIVE_PLACES_MAX {
+                try { let _ = rt.adaptive_places.remove(0u64)? } catch { std.NotFound { .. } => () }
+            }
+            rt.adaptive_places.push(UiAdaptivePlace { block_id: a.block_id.clone(), width, beside })
+        }
+        let as_rows = ui_adaptive_is_list(width, a.min_tile_w, beside, rt.platform != PLATFORM_MACOS)
+        if as_rows == a.as_rows { continue }
+        if rt.canvas_passes >= UI_CANVAS_PASSES { rt.needs_settle = true; continue }
+        let li = rt_ensure_scroll(mut rt, a.block_id)
+        // The page's place is looked for in `ui_adaptives_keep_place` instead
+        rt.scrolls[li].last_viewport_w = width
+        changed.push(UiAdaptivePlan { block_id: a.block_id.clone(), min_tile_w: a.min_tile_w, as_rows })
+    }
+    if changed.len() == 0u64 { return false }
+    if rt.platform == PLATFORM_MACOS {
+        let shown = std.mem.take(mut rt.shown_rows)
+        ui_adaptives_keep_place(mut rt, mut shown, page, changed.view_of(), width)
+        rt.shown_rows = move shown
+    } else {
+        // On iOS the last frame's rows have been put aside by now
+        let shown = std.mem.take(mut rt.shown_before)
+        ui_adaptives_keep_place(mut rt, mut shown, page, changed.view_of(), width)
+        rt.shown_before = move shown
+    }
+    true
+}
+
+/// Height of an `adaptive_collection` as it was noted.
+priv fn ui_adaptive_height(rt: UiWindowRuntime, shown: UiShownRows) -> f64 {
+    let count = shown.counts[0]
+    if count == 0u64 { return 0.0 }
+    let last = ui_shown_span(rt, shown, 0u64, count - 1u64)
+    if shown.cols > 0u64 { return UI_GRID_TOP + last.0 + shown.row_h.to_f64() }
+    last.0 + last.1 + (if rt.platform == PLATFORM_MACOS { UI_MAC_LIST_TOP * 2.0 } else { 0.0 })
+}
+
+/// Whether the app or the user has asked this page to go somewhere.
+priv fn ui_page_has_goal(rt: UiWindowRuntime, page: UiPagePlan, sc: u64) -> bool {
+    let ids = ui_page_list_ids(page)
+    for g in rt.goals {
+        // This one leaves a page alone that the user has scrolled
+        if (g.flags & UI_GOAL_FOLLOW) != 0u32 && rt.scrolls[sc].away { continue }
+        if g.list == page.id && (g.block.len() == 0u64 || g.block == rt.scrolls[sc].id) { return true }
+        for id in ids {
+            if g.list != ui_key_id(id) { continue }
+            let block = ui_list_block_id(page, id)
+            if g.block == block || (g.block.len() == 0u64 && rt_is_front_list(rt, g.list, block)) { return true }
+        }
+    }
+    false
+}
+
+/// For the `adaptive_collection`s of a page that turn from tiles into rows, or back (`changed`). Notes where everything will be,
+/// so that `draw` builds what is there, and keeps what is at the top of the screen: an item of theirs, or whatever is below
+/// them. A page on its way to a row the app or the user asked for still goes there.
+priv fn ui_adaptives_keep_place(mut rt: UiWindowRuntime, mut shown: Vec<UiShownRows>, page: UiPagePlan, changed: [UiAdaptivePlan], width: f32) {
+    let sc = rt_ensure_scroll(mut rt, ui_page_scroll_id(page))
+    let offset = ui_scroll_offset(rt, sc)
+    let tops = rt.scrolls[sc].block_tops.clone()
+    // The block at the top of the screen
+    let at: i64 = -1i64
+    for i in 0..tops.len() { if tops[i].top <= offset + 0.5 { at = i.to_i64() } }
+    let keep: Option<UiScrollGoal> = .None
+    let guess: f64 = 0.0
+    let has_above = false
+
+    for a in changed {
+        let si: u64 = 0u64
+        while si < shown.len() && shown[si].block_id != a.block_id { si = si + 1u64 }
+        if si >= shown.len() || shown[si].counts.len() != 1u64 || shown[si].places.len() == 0u64 || shown[si].counts[0] == 0u64 { continue }
+        let count = shown[si].counts[0]
+        let bi: i64 = -1i64
+        for i in 0..tops.len() { if tops[i].id == a.block_id { bi = i.to_i64() } }
+        // Where it was, without what has moved above it by now
+        let was_top = shown[si].top - guess
+        let last = ui_shown_span(rt, shown[si], 0u64, count - 1u64)
+        let is_last = bi + 1i64 >= tops.len().to_i64()
+        if bi == at && offset > was_top + 0.5 {
+            if is_last || offset < was_top + last.0 + last.1 - 0.5 {
+                // The last item that starts at or above the top of the screen
+                let low: u64 = 0u64
+                let high = count
+                while high - low > 1u64 {
+                    let mid = low + (high - low) / 2u64
+                    if was_top + ui_shown_span(rt, shown[si], 0u64, mid).0 <= offset + 0.5 { low = mid } else { high = mid }
+                }
+                let first = if shown[si].cols > 0u64 { low - low % shown[si].cols } else { low }
+                keep = .Some(UiScrollGoal { list: shown[si].list.clone(), id: "", index: first, by: 0.0, flags: UI_GOAL_TOP | UI_GOAL_KEEP, block: a.block_id.clone() })
+            } else {
+                // Only the space below it is left on screen
+                at = at + 1i64
+            }
+        }
+
+        let old_h = ui_adaptive_height(rt, shown[si])
+        let above = shown[si].list_top
+        if a.as_rows {
+            shown[si].cols = 0u64
+            shown[si].top = above + (if rt.platform == PLATFORM_MACOS { UI_MAC_LIST_TOP } else { 0.0 })
+            shown[si].row_h = if rt.platform == PLATFORM_MACOS { ui_mac_row_height(false) } else { rt.scrolls[rt_ensure_scroll(mut rt, a.block_id)].measured_row_h }
+        } else {
+            let m = ui_grid_layout(width, a.min_tile_w, rt.platform != PLATFORM_MACOS)
+            shown[si].cols = m.cols
+            shown[si].top = above + UI_GRID_TOP
+            shown[si].row_h = m.row_stride
+            shown[si].tile_h = (m.art_h + m.label_h).to_f64()
+        }
+        shown[si].places = Vec.new()
+        shown[si].places.push(UiSectionPlace { rows_before: 0u64, header_y: 0.0, rows_y: 0.0, end_y: 0.0, first: 0u64, ys: Vec.new() })
+        let moved = ui_adaptive_height(rt, shown[si]) - old_h
+        for k in 0..shown.len() {
+            if shown[k].sc != sc || shown[k].list_top <= above || k == si { continue }
+            shown[k].top = shown[k].top + moved
+            shown[k].list_top = shown[k].list_top + moved
+        }
+        if bi >= 0i64 && bi < at {
+            has_above = true
+            guess = guess + moved
+        }
+    }
+
+    if offset <= 0.5 || ui_page_has_goal(rt, page, sc) { return }
+    if rt_is_flying(rt, sc) && !rt.scrolls[sc].away {
+        // The row it was on its way to is somewhere else now. On its way to the top it just goes on
+        let to = rt.scrolls[sc].goal_block.clone()
+        for s in shown {
+            if to.len() == 0u64 || s.block_id != to { continue }
+            let index = rt.scrolls[sc].goal_row.1
+            for i in 0..s.counts.len() { if i < rt.scrolls[sc].goal_row.0 { index = index + s.counts[i] } }
+            let part = rt.scrolls[sc].goal_part
+            rt.goals.push(UiScrollGoal { list: s.list.clone(), id: "", index, by: 0.0, flags: if part == 0.0 { UI_GOAL_TOP } else if part == 0.5 { UI_GOAL_CENTER } else { 0u32 }, block: move to })
+            return
+        }
+        return
+    }
+    if keep.take() is .Some(goal) { rt.goals.push(move goal); return }
+    if !has_above { return }
+    let block = at.to_u64()
+    rt.scrolls[sc].adaptive_shift = .Some(UiAdaptiveShift { block, id: tops[block].id.clone(), was_top: tops[block].top, offset, guess })
+}
+
+/// Notes that block `i` of a page starts `top` points down. True if what is above it has changed its height and the page has to
+/// move by as much to keep it in place, like below a grid (`ui_keep_grid_place`). `ui_scroll_to_kept` goes there.
+priv fn ui_adaptive_note_block(mut rt: UiWindowRuntime, sc: u64, page: UiPagePlan, i: u64, top: f64, shift: Option<UiAdaptiveShift>) -> bool {
+    let b = page.blocks[i]
+    let id = if b.kind == UI_BLOCK_COLLECTION { ui_list_block_id(page, page.collections[b.first].id) } else if b.kind == UI_BLOCK_GRID { ui_list_block_id(page, page.grids[b.first].id) } else { "" }
+    let here = false
+    if shift is .Some(s) {
+        if s.block == i && s.id == id {
+            rt.grid_go = .Some((sc, s.offset + top - s.was_top))
+            here = true
+        }
+    }
+    rt.scrolls[sc].block_tops.push(UiBlockTop { id: move id, top })
+    here
+}
+
+/// On the Mac, a list whose rows differ in height finds the row to keep by where the page is. So the page moves before that.
+priv fn ui_adaptive_move_rows(mut rt: UiWindowRuntime, ctx: RenderContext, sc: u64, page_id: str, list: str) needs { BkHost } {
+    let vi = rt_find_varied(rt, "${page_id}::${list}")
+    if vi < 0i64 { return }
+    let .Some(go) = rt.grid_go else { return }
+    rt.grid_go = .None
+    let by = go.1 - ui_scroll_offset(rt, sc)
+    rt.varied[vi.to_u64()].last_offset = rt.varied[vi.to_u64()].last_offset + by
+    rt_move_page(mut rt, ctx, sc, page_id, go.1, false)
+    rt.scrolls[sc].land = rt.scrolls[sc].land + by
+}

@@ -192,6 +192,43 @@ test "presses in the full player keep their number, their order and what they sa
     }
 }
 
+/// The same player in an app that also hears when it goes to the background and comes back, and says something once a frame.
+priv fn now_scene_draw_all(mut seen: str, mut open: str, mut app: App<str>) {
+    // Declared against the order of the events
+    app.on_foreground("fg")
+    app.emit_once("shown", "once")
+    now_scene_draw(mut seen, mut open, mut app)
+    app.on_background("bg")
+}
+
+test "a press in the full player, a trip to the background and a keyed message come once each in one frame" {
+    provide { BkHost } {
+        let bx = media_bar_scene()
+        defer { window_destroy(bx.host.win) }
+        bx.win_state = "now"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw_all, now_scene_on)
+        assert bx.data == "/once"
+        bx.data = ""
+        bx.rt.cover_surface = 5u32
+        let app = App.for_test<str>()
+        app.inputs.platform = PLATFORM_IOS
+        now_scene_draw(mut bx.data, mut bx.win_state, mut app)
+        let .Some(shown) = app.now_messages.take() else { assert false; return }
+        shown.generation = 1u32
+        shown.surface = 5u32
+        bx.q.now_messages = [move shown]
+        let there_and_back = phase_events([LIFECYCLE_BACKGROUND, LIFECYCLE_FOREGROUND])
+        let batch = [now_event(NOW_PLAY, "", 0u32, 1u32), there_and_back[0].clone(), there_and_back[1].clone(), now_event(NOW_BACK, "", 0u32, 1u32)]
+        let _ = ui_ios_frame(mut bx, batch, now_scene_draw_all, now_scene_on)
+        assert bx.data == "/play/bg/fg/once"
+        // The second press has a frame of its own, and nothing else comes again
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw_all, now_scene_on)
+        assert bx.data == "/play/bg/fg/once/back/once"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw_all, now_scene_on)
+        assert bx.data == "/play/bg/fg/once/back/once/once" && bx.q.now_presses.is_empty()
+    }
+}
+
 test "what an earlier draw said is kept until the host has nothing older" {
     provide { BkHost } {
         let rt = UiWindowRuntime.new("Now", "dev.bloodkit.test.now")

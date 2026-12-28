@@ -14,7 +14,7 @@ Liquid Glass — is rendered by BloodKit in Metal so large lists and custom visu
 The goal is a simple way to ship native Apple apps: one codebase for every screen size, no Xcode project to maintain,
 and one CLI (`bin/bk`) to create, run, test, and build.
 
-> BloodKit is currently at [v0.4.0](CHANGELOG.md#040---2026-12-27). Both Blood and BloodKit are early-stage and APIs
+> BloodKit is currently at [v0.5.0](CHANGELOG.md#050---2026-12-27). Both Blood and BloodKit are early-stage and APIs
 > can still change before 1.0.
 
 ## Screenshots
@@ -128,6 +128,9 @@ cd ../my-app
 ./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # Make build/MyApp.xcarchive with your 1024x1024 icon
 ```
 
+`bk.json` in the new app has its name and bundle ID, and takes its icon, accent color, frameworks and more. See
+[the app's settings](docs/API.md#the-apps-settings-bkjson).
+
 **`bk archive ios` is experimental** until end-to-end App Store Connect processing is verified.
 The command above works offline. Add `--export --team TEAM_ID` to produce `build/MyApp.ipa` or
 `--upload --team TEAM_ID` to upload directly. Both contact Apple through Xcode. Only
@@ -177,9 +180,10 @@ BloodKit scroll benchmarks and macOS input/render/present measurements.
   `./bin/bk check --all` adds live AppKit and UIKit suites covering text input, focus, sheets, undo, scrolling, memory,
   storage, media, downloads, and VoiceOver.
 - **Target platforms:** arm64 builds targeting macOS 15+ and iOS 17.4+. Intel Macs are not supported.
-- **Test coverage:** Automated suites run on macOS and simulators. BloodKit has not been tested on a physical iPhone,
-  iPad, or iPhone Duo yet — real-device feel (120 Hz touch scrolling, haptics, hardware keyboard, memory pressure) and
-  older OS versions still need hands-on testing on physical hardware.
+- **Test coverage:** Automated suites run on macOS and simulators. BloodKit is tested primarily on macOS and iOS simulators,
+  including iPhone Duo and iPad, with early verification of an app build on a real iPhone Duo. It has not had broad testing
+  on physical iPhones and iPads yet: real-device feel (120 Hz touch scrolling, haptics, hardware keyboard, memory pressure)
+  and older OS versions still need hands-on testing.
 
 ## Repository layout
 

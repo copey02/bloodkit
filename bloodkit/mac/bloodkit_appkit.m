@@ -50,3 +50,5 @@
 #include "appkit/sidebar.inc"
 
 #include "appkit/platform.inc"
+
+#include "bloodkit_notice.inc"

@@ -411,6 +411,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 @property (nonatomic, assign) double pendingScrollAnimUntil;
 @property (nonatomic, assign) CGFloat openBar;    // the highest the bar was while the page rested at its top
 @property (nonatomic, assign) CGSize openBarSize; // and the size the page had then
+@property (nonatomic, assign) BOOL openBarHasSearch; // the search field was in sight then
 @property (nonatomic, assign) BOOL goesToTop;     // on its way to the top, also after a tap on the status bar
 @property (nonatomic, strong) BKIOSSwipeRowHost *swipeHost;
 @property (nonatomic, strong) UIView *tileContainer;
@@ -438,6 +439,12 @@ static CGFloat bk_hosted_scroll_bar_height(UIScrollView *sv) {
     return nav && !nav.navigationBarHidden ? nav.navigationBar.bounds.size.height : 0.0;
 }
 
+/// Whether the page's search field is in sight. At its top a page can still hide it until it is pulled down.
+static BOOL bk_hosted_scroll_shows_search(UIScrollView *sv) {
+    UISearchController *search = bk_view_owning_vc(sv).navigationItem.searchController;
+    return search && search.searchBar.bounds.size.height > 1.0;
+}
+
 /// Notes how high the bar stands over a page that rests at its top: with its large title and its search field open.
 static void bk_hosted_scroll_note_open_top(BKIOSHostedScrollEntry *e) {
     UIScrollView *sv = e.scrollView;
@@ -448,6 +455,7 @@ static void bk_hosted_scroll_note_open_top(BKIOSHostedScrollEntry *e) {
     if (CGSizeEqualToSize(e.openBarSize, sv.bounds.size) && bar < e.openBar) return;
     e.openBar = bar;
     e.openBarSize = sv.bounds.size;
+    e.openBarHasSearch = bk_hosted_scroll_shows_search(sv);
 }
 
 /// The offset of the top of a page. Further down the bar is closed and its inset is smaller, but it opens again on the way

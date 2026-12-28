@@ -8,4 +8,4 @@
 #   ./scripts/dev.sh mac --app examples/rows100k --name Rows100k --bundle-id dev.bloodkit.rows100k
 #
 # Everything is in dev_loop.py. This file only starts it, with the Python that comes with Xcode's tools.
-exec /usr/bin/python3 -u "$(cd "$(dirname "$0")" && pwd)/dev_loop.py" "$@"
+exec /usr/bin/python3 -B -u "$(cd "$(dirname "$0")" && pwd)/dev_loop.py" "$@"

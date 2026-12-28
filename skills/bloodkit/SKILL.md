@@ -23,6 +23,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 cd ../my-app && ./bin/bk doctor
 ```
 
+Start UI work with `./bin/bk dev mac` or `./bin/bk dev ios`. Show the user screenshots of the main screens before polishing individual screens.
+
 In the generated package (`my_app/` for `MyApp`), edit `src/state.blood` (`Data`, `Win`, `Msg`, `init_data`, `init_win`, `on`, tests) and
 `src/draw.blood` (`draw`). On macOS, all windows share `Data` and each has its own `Win`. On iOS and iPadOS, apps
 run in a single scene. Change state in `on` or through a control's `mut` binding. The build scripts generate `main()` and the `bk_*` entry points.
@@ -94,15 +96,31 @@ if win.editing {
 }
 ```
 
+## Messages from `draw`
+
+`draw` can run several times for one frame. `app.emit(msg)` is for a message that follows from the state. It is handled on the first
+pass and on each further input or load pass, so it can arrive several times in one frame: keep its condition true until `on` clears it.
+
+```blood
+if data.loading { app.emit(.Load) }        // .Load sets data.loading = false in on
+```
+
+If `draw` clears the condition itself, use `app.emit_once(key, msg)`. It is handled whichever run sends it, at most once a frame for
+each key, in the order sent. What comes too late for its frame is handled first in the next one.
+
 ## Storage and media
 
 Use `fx.load_data(key, filename)` and `fx.save_data(key, filename, text)` in `on`. In `draw`, match `app.data_read(key)` and `app.data_saved(key)` with `.Some(result)`. Each returns the latest result for that key in this pass. Only seed a new file on `.Missing`. Handle `.Empty` and `.Error` separately, parse `.Ok` text and check `ok` before marking edits saved. Legacy `fx.load_json` gives no reply for missing, empty or unreadable files.
 
 Claim remote controls with `fx.media_commands(bloodkit.MEDIA_CMD_ALL)` and release them with `fx.media_commands(0u32)`. Add `Media(bloodkit.MediaCommand)` to `Msg` and call `app.on_media_command { cmd => .Media(cmd.clone()) }` once in `draw`. Each command emits one message in native order, including duplicates. Redraws before presentation do not replay the batch. Use `app.media_commands()` for direct access instead. Publish metadata with `fx.now_playing(title, artist, album, duration_s, elapsed_s, playing)` and clear it with `fx.clear_now_playing()`.
 
+For podcasts and other apps with their own audio engine, the worker calls `bloodkit.audio_session_set(.SpokenAudio)` before each start of the engine, starts it only if that returns `true`, and calls `.Inactive` when done. An app that starts the engine in `on` calls it there too: `fx.audio_session(mode)` runs only after `on`, and reports a refused activation as `.SessionLost` (a refused `.Inactive` not at all). Set `data.playing` and publish `playing: true` only when the worker answers that the engine has started, and ignore answers to an earlier start. After `false` or `.SessionLost`, build the engine again at the next Play. Interruptions, unplugged headphones and a restart of the media services (`.SessionLost`) arrive as `MediaCommand`s. After an interruption, resume only if the app was playing before it. `fx.media_commands_skip(mask, 30.0, 15.0)` adds skip buttons, and `fx.now_playing_info(bloodkit.NowPlayingInfo { title: t.clone(), playing: data.playing, rate: 1.5, artwork: path.clone() })` sets the speed and a picture. Publish it again with `playing: false` on every pause.
+
 On Mac, the last window to claim remote controls owns them. Closing it clears the mask. A surviving window can reclaim them by calling `fx.media_commands(mask)` with a nonzero mask when the user presses Play.
 
 Pass `--background-audio` to `bk build ios`, `bk run ios` or `bk dev ios` for background playback. Background audio ticks run `draw`, `on` and effects without a Metal frame.
+
+Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `accent`, and under `ios` the `frameworks`, `resources`, `entitlements` and `background_audio`. `bk dev`, `run`, `look`, `build` and `archive` all read it. The options `--icon`, `--framework NAME` and `--resource PATH` do the same for one build.
 
 ### Repository examples
 
@@ -118,11 +136,13 @@ Pass `--background-audio` to `bk build ios`, `bk run ios` or `bk dev ios` for ba
 ./bin/bk dev mac       # rebuild and restart on every save, or use dev ios
 ./bin/bk run mac       # build and launch on Mac
 ./bin/bk run ios --udid UDID  # omit --udid UDID for automatic selection
+./bin/bk look ios      # one PNG of the app in light, dark and the largest text
 ./bin/bk build mac     # build only, or use build ios
-./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # .xcarchive with a dSYM, needs a 1024x1024 PNG
+./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # .xcarchive with a dSYM, needs a 1024x1024 PNG or a .icon
 ```
 
 `run ios` boots the selected simulator if needed. `./bin/bk dev ios --udid UDID` needs one already running. Find its ID with `./bin/bk doctor`.
+To try a BloodKit change in an app, add `--bloodkit DIR` with the folder of a clone. An app that takes BloodKit from Git runs the `bk` of a clone. Archives need that clone clean and at the revision in the app's `package.lock`; other commands warn.
 Run one `blood build` at a time in each workspace. In the repository, `./bin/bk dev` needs `--app`.
 Use `./bin/bk --help` for commands and `blood show bloodkit.<symbol> --sig` for an exact signature.
 The scripts in `scripts/` also work on their own.

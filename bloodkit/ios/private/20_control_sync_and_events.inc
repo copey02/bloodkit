@@ -58,6 +58,7 @@ static CGPoint bk_synth_control_point(BKIOSHostedControlEntry *entry) {
 - (void)onHostedControlTouchDown:(UIControl<BKIOSHostedControlProtocol> *)ctrl {
     BKIOSHostedControlEntry *entry = _hostedControls[@(ctrl.bkControlId)];
     if (!entry) return;
+    entry.pendingSliderRepeat = NO;
     entry.isTracking = YES;
     if (entry.synthClick && entry.kind == BK_NCTL_KIND_SLIDER) {
         BkWindowSlot *slot = bk_slot_get(self.bkHandle);
@@ -77,6 +78,10 @@ static CGPoint bk_synth_control_point(BKIOSHostedControlEntry *entry) {
 }
 
 - (void)onHostedControlValueChanged:(UIControl<BKIOSHostedControlProtocol> *)ctrl {
+    [self hostedControl:ctrl ended:NO];
+}
+
+- (void)hostedControl:(UIControl<BKIOSHostedControlProtocol> *)ctrl ended:(BOOL)ended {
     BKIOSHostedControlEntry *entry = _hostedControls[@(ctrl.bkControlId)];
     if (!entry) return;
     uint32_t argb = 0;
@@ -87,6 +92,11 @@ static CGPoint bk_synth_control_point(BKIOSHostedControlEntry *entry) {
         val = (double)argb;
     } else {
         val = bk_read_control_value(ctrl, entry.kind);
+    }
+    // UIKit can repeat the final valueChanged synchronously after touch-up.
+    if (entry.pendingSliderRepeat) {
+        entry.pendingSliderRepeat = NO;
+        if (!ended && val == entry.liveValue) return;
     }
     entry.liveValue = val;
     entry.dirtyChanged = YES;
@@ -99,7 +109,9 @@ static CGPoint bk_synth_control_point(BKIOSHostedControlEntry *entry) {
         ev.b = entry.kind;
         ev.d = _bkSurfaceId;
         bk_set_control_value(&ev, val);
-        if (entry.kind == BK_NCTL_KIND_SWITCH) {
+        if (entry.kind == BK_NCTL_KIND_SLIDER) {
+            ev.c = !entry.isTracking ? 1u : 0u;
+        } else if (entry.kind == BK_NCTL_KIND_SWITCH) {
             ev.c = (val > 0.5) ? 1u : 0u;
         } else if (entry.kind == BK_NCTL_KIND_SEGMENTED || entry.kind == BK_NCTL_KIND_STEPPER) {
             ev.c = (val >= 0.0 && val <= UINT32_MAX) ? (uint32_t)llround(val) : 0u;
@@ -149,6 +161,11 @@ static CGPoint bk_synth_control_point(BKIOSHostedControlEntry *entry) {
     if (!entry) return;
     BOOL wasTracking = entry.isTracking;
     entry.isTracking = NO;
+    if (wasTracking && entry.eventDriven && entry.kind == BK_NCTL_KIND_SLIDER) {
+        [self hostedControl:ctrl ended:YES];
+        entry.pendingSliderRepeat = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{ entry.pendingSliderRepeat = NO; });
+    }
     if (wasTracking && entry.synthClick && entry.kind == BK_NCTL_KIND_SLIDER) {
         BkWindowSlot *slot = bk_slot_get(self.bkHandle);
         if (slot) {

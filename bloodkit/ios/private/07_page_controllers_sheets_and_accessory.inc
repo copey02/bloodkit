@@ -471,7 +471,10 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
                 // Interactive dismiss cancelled: keep source view hidden while zoomed copy remains up!
                 s.bkZoomHandle.sourceView.alpha = 0.0;
             }
-            if (s.bkMasterCanvas) [s.bkMasterCanvas requestDisplayLinkWake:YES];
+            if (s.bkMasterCanvas) {
+                bk_notice_sync(bk_slot_get(s.bkMasterCanvas.bkHandle)); // a cancelled pull keeps the sheet
+                [s.bkMasterCanvas requestDisplayLinkWake:YES];
+            }
         }];
     }
 }
