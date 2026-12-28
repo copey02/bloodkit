@@ -217,6 +217,18 @@ static void run(void) {
     onMain(^{ over = at(@"held") == 1.0 && fabs(at(@"at") - 110.0) < 0.5; let_go(f); });
     check(moves && drawn && over && says(@" Song 110"), @"a picture that comes for the same song leaves the finger on the slider alone");
     command("art red.png");
+    command("song Twin 1");
+    command("forget");
+    moves = until(1.0, ^BOOL{ return at(@"at") == 10.0 && at(@"length") == 200.0; });
+    onMain(^{ moves = moves && drag(f) && fabs(at(@"at") - 110.0) < 0.5; });
+    command("song Twin 2");
+    over = until(0.6, ^BOOL{ return at(@"length") == 300.0 && at(@"at") == 50.0 && at(@"held") == 0.0; });
+    onMain(^{ let_go(f); });
+    rest(0.3);
+    check(moves && over && says(@""), @"nor does it when the next song looks the same and only has another id");
+    onMain(^{ moves = drag(f); let_go(f); });
+    check(moves && says(@" Twin 2 200"), @"whose own slider works");
+    command("song Song");
     command("forget");
 
     // The picture, while iOS allows no work on the GPU
