@@ -130,6 +130,17 @@ priv fn ui_cover(inst: UIInstance, min_alpha: f32) -> f32 {
 
 priv fn no_grad() -> Vec4 { Vec4 { x: 0.0, y: 0.0, z: 0.0, w: -1.0 } }
 
+/// One text measurement remembered for the current frame.
+pub struct TextMeasureMemo {
+    pub hash: u64 = 0u64
+    pub text: str = ""
+    pub size_pt: f32 = 0.0
+    pub weight: u32 = 0u32
+    pub font_style: u32 = 0u32
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
 pub struct RenderContext {
     pub handle: u64
     pub viewport: Size
@@ -236,6 +247,7 @@ pub struct RenderContext {
     pub multi_surface_hits: Vec<HitRegion>
     pub prev_multi_surface_hits: Vec<HitRegion>
     pub surface_stack: Vec<SurfaceFrameSave>
+    pub text_measure_memo: Vec<TextMeasureMemo> = Vec.new()
 }
 
 pub struct SurfaceFrameSave {
@@ -498,6 +510,7 @@ pub fn RenderContext.new(handle: u64) -> RenderContext {
         multi_surface_hits: Vec.new(),
         prev_multi_surface_hits: Vec.new(),
         surface_stack: Vec.new(),
+        text_measure_memo: Vec.with_capacity(64u64),
     }
 }
 
@@ -859,6 +872,7 @@ pub fn ctx_begin_frame(
     ctx.prev_multi_surface_hits = ctx.multi_surface_hits
     ctx.multi_surface_hits = Vec.new()
     ctx.surface_stack.clear()
+    ctx.text_measure_memo.clear()
     ctx.surface_id = 0u32
     ctx.surface_insets = EdgeInsets.zero()
     ctx.surface_flags = 0u32
@@ -1260,18 +1274,46 @@ pub const FONT_PROPORTIONAL: u32 = 0u32
 pub const FONT_MONO: u32         = 1u32
 pub const FONT_TABULAR: u32      = 2u32
 
-pub fn ctx_measure_text_style(mut ctx: RenderContext, text: str, size_pt: f32, weight: u32, font_style: u32) -> Size needs { BkHost } {
+@overflow(wrap)
+priv fn fnv1a_u64(s: view str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv const TEXT_MEASURE_MEMO_MAX: u64 = 512u64
+
+priv fn ctx_measure_text_view(mut ctx: RenderContext, text: view str, size_pt: f32, weight: u32, font_style: u32) -> Size needs { BkHost } {
     if text.len() == 0u64 { return Size.new(0.0, size_pt * 1.3) }
+    let hash = fnv1a_u64(text)
+    for i in 0..ctx.text_measure_memo.len() {
+        let m = ctx.text_measure_memo[i]
+        if m.hash == hash && m.size_pt == size_pt && m.weight == weight && m.font_style == font_style && m.text == text {
+            return Size.new(m.w, m.h)
+        }
+    }
     ctx.str_scratch.clear()
     ctx.str_scratch.push_str(text)
     let ow: [f32; 1] = [0.0]
     let oh: [f32; 1] = [size_pt * 1.3]
     BkHost.text_measure(ctx.handle, ctx.str_scratch.view_of(), size_pt, weight, font_style, mut ow, mut oh)
-    Size.new(ow[0], oh[0])
+    let out = Size.new(ow[0], oh[0])
+    if ctx.text_measure_memo.len() < TEXT_MEASURE_MEMO_MAX {
+        ctx.text_measure_memo.push(TextMeasureMemo {
+            hash, text: text.to_owned(), size_pt, weight, font_style, w: out.w, h: out.h,
+        })
+    }
+    out
+}
+
+pub fn ctx_measure_text_style(mut ctx: RenderContext, text: str, size_pt: f32, weight: u32, font_style: u32) -> Size needs { BkHost } {
+    ctx_measure_text_view(mut ctx, text, size_pt, weight, font_style)
 }
 
 pub fn ctx_measure_text(mut ctx: RenderContext, text: str, size_pt: f32, weight: u32, mono: bool) -> Size needs { BkHost } {
-    ctx_measure_text_style(mut ctx, text, size_pt, weight, if mono { FONT_MONO } else { FONT_PROPORTIONAL })
+    ctx_measure_text_view(mut ctx, text, size_pt, weight, if mono { FONT_MONO } else { FONT_PROPORTIONAL })
 }
 
 /// The ink and blending to use where the canvas is clear, or both unchanged elsewhere. `PLUS_DARKER` subtracts the ink's
