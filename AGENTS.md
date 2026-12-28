@@ -22,8 +22,9 @@ Start UI work with `./bin/bk dev mac` or `./bin/bk dev ios`. Show the user scree
 
 ## 1. Setup & CLI (`./bin/bk`)
 
-Use the Blood compiler version pinned in `workspace.blood`. The repository and every generated app include their own
-`./bin/bk`.
+**Requirements:** an Apple Silicon Mac running macOS 15 or later, full Xcode with the iOS 27.1 and macOS 27 SDKs or later
+(Command Line Tools alone are not enough), and the Blood compiler version pinned in `workspace.blood`. The repository
+and every generated app include their own `./bin/bk`.
 
 ```sh
 export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
@@ -46,6 +47,7 @@ cd ../my-app
 ```
 
 **Notes:**
+- **`bk archive ios` is experimental (#7).** Making an offline `.xcarchive` works; `--export` and `--upload` are experimental until end-to-end App Store Connect processing is verified.
 - **One build at a time per workspace.** Overlapping `blood build` calls can fail with `source was superseded by a newer owner`. `bk dev` builds into a private copy under `build/.dev/`.
 - **Simulator selection:** without `--udid`, `run ios` prefers a booted ordinary iPhone, then any other booted simulator, or boots an available iPhone. Use `./bin/bk doctor` to list simulator UDIDs.
 - **Look at the result:** `bk look ios` writes `build/look/contact-sheet.png` (or `--out FILE.png`) and restores the
@@ -76,38 +78,9 @@ A generated app lives under `<pkg>/src/`:
 1. **`state.blood`** — `Data` (shared across all macOS windows), `Win` (per-window selection, search, `NavPath`, active tab, open sheet draft), `Msg`, `init_data()`, `init_win()`, `on(mut data, mut win, move msg, mut fx)`, and unit tests. On iOS/iPadOS, apps run in a single scene.
 2. **`draw.blood`** — `draw(mut data, mut win, mut app)` describing destinations, lists/tables/grids, forms, detail/inspector pages, Settings, and sheets from state.
 
-```blood
-namespace rows100k
-
-pub struct Data { pub count: u64 }
-pub struct Win { pub selected: bloodkit.SelectionSet }
-pub enum Msg { Pick(str) }
-
-pub fn init_data() -> Data { Data { count: 100000u64 } }
-pub fn init_win() -> Win { Win { selected: bloodkit.SelectionSet.new() } }
-
-pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
-    app.title("100,000 Rows")
-    app.page("rows", "100,000 Rows") { p =>
-        p.virtual_list("rows", data.count) { r =>
-            let n = r.index + 1u64
-            let id = "row_${n}"
-            r.id(id)
-            r.title("Row #${n}")
-            r.subtitle("Native Apple scroll, Metal pixels")
-            r.value("${n}")
-            r.selected(win.selected.contains(id))
-            r.on_tap(.Pick(id))
-        }
-    }
-}
-
-pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
-    match msg {
-        .Pick(id) => win.selected.set_single(id),
-    }
-}
-```
+The minimal app shape is `Data` + `Win` + `Msg` in `state.blood`, `init_data()` + `init_win()` + `on(...)`, and
+`draw(mut data, mut win, mut app)` in `draw.blood`. See
+[examples/rows100k/src/app.blood](examples/rows100k/src/app.blood) for the complete 100,000-row virtual-list app.
 
 ### Runtime behavior
 - **Bindings update immediately:** `mut` bindings (text fields, switches, pickers, sliders, etc.) update state and re-run `draw` before presentation, preserving IME marked text.

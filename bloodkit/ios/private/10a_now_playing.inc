@@ -239,9 +239,13 @@ static NSString *bk_now_clock(double s) {
 - (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event { (void)touch; (void)event; [self letGo:YES]; }
 - (void)cancelTrackingWithEvent:(UIEvent *)event { (void)event; [self letGo:NO]; }
 static NSString *bk_now_spoken(double s) {
-    NSDateComponentsFormatter *f = [[NSDateComponentsFormatter alloc] init];
-    f.unitsStyle = NSDateComponentsFormatterUnitsStyleSpellOut;
-    f.allowedUnits = NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond;
+    static NSDateComponentsFormatter *f;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        f = [[NSDateComponentsFormatter alloc] init];
+        f.unitsStyle = NSDateComponentsFormatterUnitsStyleSpellOut;
+        f.allowedUnits = NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond;
+    });
     return [f stringFromTimeInterval:floor(s)] ?: @"";
 }
 - (NSString *)accessibilityValue { return [NSString stringWithFormat:@"%@ of %@", bk_now_spoken(_at), bk_now_spoken(_length)]; }
@@ -283,6 +287,10 @@ static NSString *bk_now_spoken(double s) {
     return self;
 }
 - (void)setText:(NSString *)text font:(UIFont *)font color:(UIColor *)color {
+    BOOL changed = ![_label.text isEqualToString:text]
+        || !((_label.font == font) || [_label.font isEqual:font])
+        || !((_label.textColor == color) || [_label.textColor isEqual:color]);
+    if (!changed) return;
     _label.font = _next.font = font;
     _label.textColor = _next.textColor = color;
     if (![_label.text isEqualToString:text]) { _label.text = _next.text = text; _madeText = nil; }
@@ -379,6 +387,14 @@ static __weak BKIOSNowPlayingView *g_now_view;
     NSMutableArray<UIView *> *_itemViews;
     CGRect _artPlace;
     NSString *_noteText, *_noteButton;
+    // The note's fitted title and size, remembered on what it was fitted to, so playback ticks do not re-measure it.
+    BOOL _noteFitValid;
+    CGFloat _noteFitWide, _noteFitHigh;
+    NSString *_noteFitText, *_noteFitButton;
+    UIFont *_noteFitPlainFont, *_noteFitBoldFont;
+    UITraitCollection *_noteFitTraits;
+    CGSize _noteFitSize;
+    NSAttributedString *_noteFitTitle;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -470,7 +486,26 @@ static __weak BKIOSNowPlayingView *g_now_view;
     pan.maximumNumberOfTouches = 1;
     [self addGestureRecognizer:pan];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(wake) name:UIApplicationWillEnterForegroundNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(contentSizeCategoryChanged:) name:UIContentSizeCategoryDidChangeNotification object:nil];
     return self;
+}
+
+- (void)contentSizeCategoryChanged:(NSNotification *)note {
+    (void)note;
+    _noteFitValid = NO;
+    [self setNeedsLayout];
+}
+
+static UIFontMetrics *bk_now_metrics(UIFontTextStyle style) {
+    static NSCache<NSString *, UIFontMetrics *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [[NSCache alloc] init]; });
+    UIFontMetrics *m = [cache objectForKey:style];
+    if (!m) {
+        m = [UIFontMetrics metricsForTextStyle:style];
+        [cache setObject:m forKey:style];
+    }
+    return m;
 }
 
 - (UILabel *)timeLabel:(NSTextAlignment)side {
@@ -533,7 +568,11 @@ static __weak BKIOSNowPlayingView *g_now_view;
         [self->_subtitle setTitle:sub forState:UIControlStateNormal];
         [self->_subtitle layoutIfNeeded];
     }];
-    _subtitle.titleLabel.font = [self font:18.0 weight:UIFontWeightRegular style:UIFontTextStyleBody];
+    UIFont *subFont = [self font:18.0 weight:UIFontWeightRegular style:UIFontTextStyleBody];
+    if (!(_subtitle.titleLabel.font == subFont || [_subtitle.titleLabel.font isEqual:subFont])) {
+        _subtitle.titleLabel.font = subFont;
+        [self setNeedsLayout];
+    }
     _subtitle.userInteractionEnabled = (c->flags & BK_NOW_SUBTITLE_TAPS) != 0u;
     _subtitle.accessibilityTraits = _subtitle.userInteractionEnabled ? UIAccessibilityTraitButton : UIAccessibilityTraitStaticText;
     _detail.text = BK_NOW_STR(detail);
@@ -559,23 +598,26 @@ static __weak BKIOSNowPlayingView *g_now_view;
     [self takeArtwork:c->art_tex];
 #undef BK_NOW_STR
     if (was != plays) [self wake];
-    [self setNeedsLayout];
 }
 
 - (UIFont *)font:(CGFloat)size weight:(UIFontWeight)weight style:(UIFontTextStyle)style {
-    return [[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:[UIFont systemFontOfSize:size weight:weight] compatibleWithTraitCollection:self.traitCollection];
+    return [bk_now_metrics(style) scaledFontForFont:[UIFont systemFontOfSize:size weight:weight] compatibleWithTraitCollection:self.traitCollection];
 }
 
 - (void)showTimes {
     double at = _slider.at;
-    _elapsed.text = bk_now_clock(at);
-    _left.text = _length > 0.0 ? [@"\u2212" stringByAppendingString:bk_now_clock(_length - floor(at))] : @"";
-    UIFont *f = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleFootnote] scaledFontForFont:[UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightSemibold]
-                                                                             compatibleWithTraitCollection:self.traitCollection];
-    _elapsed.font = _left.font = f;
-    _detail.font = [self font:12.0 weight:UIFontWeightMedium style:UIFontTextStyleFootnote];
+    NSString *elapsed = bk_now_clock(at);
+    NSString *left = _length > 0.0 ? [@"\u2212" stringByAppendingString:bk_now_clock(_length - floor(at))] : @"";
+    if (![_elapsed.text isEqualToString:elapsed]) _elapsed.text = elapsed;
+    if (![_left.text isEqualToString:left]) _left.text = left;
+    UIFont *f = [bk_now_metrics(UIFontTextStyleFootnote) scaledFontForFont:[UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightSemibold]
+                                                              compatibleWithTraitCollection:self.traitCollection];
+    if (!(_elapsed.font == f || [_elapsed.font isEqual:f])) _elapsed.font = _left.font = f;
+    UIFont *detailFont = [self font:12.0 weight:UIFontWeightMedium style:UIFontTextStyleFootnote];
+    if (!(_detail.font == detailFont || [_detail.font isEqual:detailFont])) _detail.font = detailFont;
     CGFloat a = _slider.held ? 1.0 : 0.62;
-    _elapsed.textColor = _left.textColor = [UIColor colorWithWhite:1.0 alpha:a];
+    UIColor *c = [UIColor colorWithWhite:1.0 alpha:a];
+    if (!(_elapsed.textColor == c || [_elapsed.textColor isEqual:c])) _elapsed.textColor = _left.textColor = c;
 }
 
 static CGSize bk_now_note_size(NSAttributedString *t, CGFloat room) {
@@ -608,12 +650,24 @@ static NSAttributedString *bk_now_note_cut(NSString *text, NSDictionary *look, N
 - (CGSize)fitNote:(CGFloat)wide height:(CGFloat)high {
     wide = fmax(34.0, wide);
     high = fmax(36.0, high);
+    UIFont *plainFont = [self font:14.0 weight:UIFontWeightMedium style:UIFontTextStyleSubheadline];
+    UIFont *boldFont = [self font:14.0 weight:UIFontWeightBold style:UIFontTextStyleSubheadline];
+    UITraitCollection *traits = self.traitCollection;
+    if (_noteFitValid && _noteFitWide == wide && _noteFitHigh == high
+        && [_noteFitText isEqualToString:_noteText ?: @""] && [_noteFitButton isEqualToString:_noteButton ?: @""]
+        && ((_noteFitPlainFont == plainFont) || [_noteFitPlainFont isEqual:plainFont])
+        && ((_noteFitBoldFont == boldFont) || [_noteFitBoldFont isEqual:boldFont])
+        && ((_noteFitTraits == traits) || [_noteFitTraits isEqual:traits])) {
+        UIButtonConfiguration *cfg = _note.configuration;
+        if (![cfg.attributedTitle isEqualToAttributedString:_noteFitTitle]) { cfg.attributedTitle = _noteFitTitle; _note.configuration = cfg; }
+        return _noteFitSize;
+    }
     CGFloat room = fmax(1.0, wide - 32.0), tall = high - 18.0;
     NSMutableParagraphStyle *middle = [[NSMutableParagraphStyle alloc] init];
     middle.alignment = NSTextAlignmentCenter;
     middle.lineBreakMode = NSLineBreakByWordWrapping;
-    NSDictionary *plain = @{ NSFontAttributeName: [self font:14.0 weight:UIFontWeightMedium style:UIFontTextStyleSubheadline], NSForegroundColorAttributeName: UIColor.whiteColor, NSParagraphStyleAttributeName: middle };
-    NSDictionary *bold = @{ NSFontAttributeName: [self font:14.0 weight:UIFontWeightBold style:UIFontTextStyleSubheadline], NSForegroundColorAttributeName: UIColor.whiteColor, NSParagraphStyleAttributeName: middle };
+    NSDictionary *plain = @{ NSFontAttributeName: plainFont, NSForegroundColorAttributeName: UIColor.whiteColor, NSParagraphStyleAttributeName: middle };
+    NSDictionary *bold = @{ NSFontAttributeName: boldFont, NSForegroundColorAttributeName: UIColor.whiteColor, NSParagraphStyleAttributeName: middle };
     NSAttributedString *(^with)(NSString *, NSString *) = ^NSAttributedString *(NSString *text, NSString *gap) {
         NSMutableAttributedString *t = [[NSMutableAttributedString alloc] initWithString:[text stringByAppendingString:gap] attributes:plain];
         [t appendAttributedString:[[NSAttributedString alloc] initWithString:self->_noteButton attributes:bold]];
@@ -634,15 +688,35 @@ static NSAttributedString *bk_now_note_cut(NSString *text, NSDictionary *look, N
     UIButtonConfiguration *cfg = _note.configuration;
     if (![cfg.attributedTitle isEqualToAttributedString:t]) { cfg.attributedTitle = t; _note.configuration = cfg; }
     CGSize s = bk_now_note_size(t, room);
-    return CGSizeMake(fmin(wide, s.width + 34.0), fmin(high, fmax(36.0, s.height + 18.0)));
+    CGSize size = CGSizeMake(fmin(wide, s.width + 34.0), fmin(high, fmax(36.0, s.height + 18.0)));
+    _noteFitValid = YES;
+    _noteFitWide = wide;
+    _noteFitHigh = high;
+    _noteFitText = [_noteText copy] ?: @"";
+    _noteFitButton = [_noteButton copy] ?: @"";
+    _noteFitPlainFont = plainFont;
+    _noteFitBoldFont = boldFont;
+    _noteFitTraits = traits;
+    _noteFitTitle = t;
+    _noteFitSize = size;
+    return size;
 }
 
 - (void)showNote:(NSString *)note button:(NSString *)button {
-    _note.accessibilityLabel = button.length ? [NSString stringWithFormat:@"%@, %@", note, button] : note;
+    note = note ?: @"";
+    button = button ?: @"";
+    NSString *label = button.length ? [NSString stringWithFormat:@"%@, %@", note, button] : note;
+    if (![_note.accessibilityLabel isEqualToString:label]) _note.accessibilityLabel = label;
     BOOL show = note.length > 0;
+    BOOL same = [(_noteText ?: @"") isEqualToString:note] && [(_noteButton ?: @"") isEqualToString:button];
+    BOOL needsLayout = NO;
     if (show) {
-        _noteText = [note copy];
-        _noteButton = [button copy];
+        if (!same) {
+            _noteText = [note copy];
+            _noteButton = [button copy];
+            _noteFitValid = NO;
+            needsLayout = YES;
+        }
         if (!_note.configuration) {
             UIButtonConfiguration *cfg = nil;
 #if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
@@ -655,12 +729,18 @@ static NSAttributedString *bk_now_note_cut(NSString *text, NSDictionary *look, N
             cfg.contentInsets = NSDirectionalEdgeInsetsMake(9, 16, 9, 16);
             cfg.titleLineBreakMode = NSLineBreakByWordWrapping;
             _note.configuration = cfg;
+            needsLayout = YES;
         }
-        _note.userInteractionEnabled = button.length > 0;
-        [self setNeedsLayout];
+        BOOL interact = button.length > 0;
+        if (_note.userInteractionEnabled != interact) _note.userInteractionEnabled = interact;
     }
-    if (show == !_note.hidden) return;
+    BOOL visible = !_note.hidden;
+    if (show == visible) {
+        if (needsLayout) [self setNeedsLayout];
+        return;
+    }
     if (show) { _note.hidden = NO; _note.alpha = 0.0; _note.transform = CGAffineTransformMakeScale(0.7, 0.7); [self setNeedsLayout]; [self layoutIfNeeded]; }
+    else if (needsLayout) [self setNeedsLayout];
     [UIView animateWithDuration:0.4 delay:0.0 usingSpringWithDamping:0.7 initialSpringVelocity:0.0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
         self->_note.alpha = show ? 1.0 : 0.0;
         self->_note.transform = show ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.7, 0.7);
@@ -772,6 +852,7 @@ static NSAttributedString *bk_now_note_cut(NSString *text, NSDictionary *look, N
     if (on == (_volume != nil)) return;
     for (UIView *v in _volumeRow.subviews) [v removeFromSuperview];
     _volume = _quiet = _loud = nil;
+    [self setNeedsLayout];
     if (!on) return;
 #if TARGET_OS_SIMULATOR
     UISlider *s = [[UISlider alloc] init];

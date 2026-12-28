@@ -18,6 +18,15 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+### Changed
+
+- 2026-12-28: Cache the pinned Blood toolchain and compiler build cache in CI, reuse the native iOS host object cache across
+  release builds, skip icon hashing when no icon is configured, and run only the quick archive test on pushes to main.
+- 2026-12-28: Cut steady-state overhead in the now-playing player, scrolling, and row/text measurement by memoizing fonts
+  and note fits, skipping redundant layout and layer reordering, and reusing measurements within a frame.
+- 2026-12-28: Remove unused FFI and text helpers, six orphaned iOS test scripts, and duplicated docs; point `AGENTS.md` at
+  the `rows100k` example and mark iOS archive export/upload experimental.
+
 ### Fixed
 
 - 2026-12-28: Keep an iOS app running while iOS activates or gives up the audio session. `audio_play` from `on` and

@@ -740,8 +740,18 @@ static void bk_tell_ignored_tiles(void) {
         if (a.zIndex > b.zIndex) return NSOrderedDescending;
         return NSOrderedSame;
     }];
-    for (BKIOSHostedScrollEntry *e in ordered) {
-        [_scrollHost bringSubviewToFront:e.clipView];
+    // The clip views already at the top of _scrollHost in this order need no move. Bring-to-front is O(n) in the
+    // hosted views and touches Core Animation's layer order, so only reorder when it would change anything.
+    NSArray<UIView *> *subviews = _scrollHost.subviews;
+    NSUInteger n = ordered.count, total = subviews.count;
+    BOOL inOrder = total >= n;
+    for (NSUInteger i = 0; inOrder && i < n; i++) {
+        if (subviews[total - n + i] != ordered[i].clipView) inOrder = NO;
+    }
+    if (!inOrder) {
+        for (BKIOSHostedScrollEntry *e in ordered) {
+            [_scrollHost bringSubviewToFront:e.clipView];
+        }
     }
 
     // Remove scroll views no longer emitted in this frame (skipped during mid-frame BK_NSV_UPSERT_ONLY tile flushes!)

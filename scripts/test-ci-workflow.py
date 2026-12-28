@@ -138,6 +138,49 @@ for path in sorted(set(re.findall(r'scripts/[\w-]+\.sh', check))):
     if got['mode'] not in ('tools', 'code'):
         errors.append(f'{path}: the check job uses it, but a change to it is {got["mode"]}, without that job')
 
+# The Mac job caches the toolchain and Blood's build cache with pinned actions, and only runs the quick archive on
+# pull requests and pushes to main.
+cache_uses = re.findall(r'uses: actions/cache@([0-9a-f]{40}) # (v[0-9]+\.[0-9]+\.[0-9]+)\n', check)
+if len(cache_uses) != 2:
+    errors.append(f'the check job must use two pinned actions/cache steps: {cache_uses}')
+for step, pattern in [
+    ('Blood toolchain', r'path: ~/\.blood\n\s+key: \$\{\{ runner\.os \}\}-blood-\$\{\{ hashFiles\(\'workspace\.blood\'\) \}\}'),
+    ('Blood build cache', r'path: ~/\.cache/blood\n\s+key: .*runner\.os.*hashFiles\(\'workspace\.blood\'\)'),
+]:
+    if not re.search(pattern, check):
+        errors.append(f'the check job is missing the {step} cache path and key')
+
+install = re.search(r'^          INSTALL_BLOOD: \|\n((?:            .*\n|\s*\n)+)', ci, re.M)
+if not install:
+    errors.append('the check job has no INSTALL_BLOOD script')
+else:
+    install = textwrap.dedent(install[1])
+    pinned = re.search(r'toolchain:\s*"([^"]+)"', (root / 'workspace.blood').read_text())[1]
+    home = Path(tmp.name, 'home')
+    (home / '.blood/bin').mkdir(parents=True)
+    (home / '.blood/bin/blood').write_text(f'#!/bin/bash\necho "blood {pinned} (store vintage #test)"\n')
+    (home / '.blood/bin/blood').chmod(0o755)
+    tools = Path(tmp.name, 'tools')
+    tools.mkdir()
+    (tools / 'curl').write_text('#!/bin/bash\nexit 42\n')
+    (tools / 'curl').chmod(0o755)
+    github_path = Path(tmp.name, 'github-path')
+    github_path.write_text('')
+    done = bash(install, root, HOME=str(home), GITHUB_PATH=str(github_path), RUNNER_TEMP=tmp.name,
+                PATH=f'{tools}:{os.environ["PATH"]}')
+    if done.returncode or done.stdout.strip() != f'blood {pinned} (store vintage #test)' \
+            or github_path.read_text() != f'{home}/.blood/bin\n':
+        errors.append(f'INSTALL_BLOOD did not reuse the cached pinned toolchain: {done.returncode} {done.stdout!r}')
+
+archive = script(ci, '      - name: Check bk archive ios')
+archive_dir = Path(tmp.name, 'archive')
+(archive_dir / 'scripts').mkdir(parents=True)
+(archive_dir / 'scripts/test-ios-archive.sh').write_text('printf "%s\\n" "$*"\n')
+for event, expected in [('pull_request', '--quick'), ('push', '--quick'), ('schedule', ''), ('workflow_dispatch', '')]:
+    done = bash(archive, archive_dir, GITHUB_EVENT_NAME=event)
+    if done.returncode or done.stdout.strip() != expected:
+        errors.append(f'the archive step for {event}: got {done.stdout.strip()!r}, expected {expected!r}')
+
 # ci-ok must pass exactly these. The rest is a mistake in the workflow, a failure, or a job that was cancelled or skipped.
 verdict = script(ci, '  ci-ok:')
 

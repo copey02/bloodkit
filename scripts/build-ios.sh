@@ -29,6 +29,7 @@ BUNDLE_ID="dev.bloodkit.app"
 MODE="sim"
 BACKGROUND_AUDIO=0
 ICON_PATH="$ROOT/assets/icon.svg"
+ICON_SET=0
 APP_VERSION=""
 BUILD_NUMBER=""
 ENTITLEMENTS=""
@@ -56,7 +57,7 @@ while [[ $# -gt 0 ]]; do
         --device) MODE="device"; shift ;;
         --background-audio) BACKGROUND_AUDIO=1; shift ;;
         --accent) ACCENT="$2"; shift 2 ;;
-        --icon) ICON_PATH="$2"; shift 2 ;;
+        --icon) ICON_PATH="$2"; ICON_SET=1; shift 2 ;;
         --out-dir) OUT_ROOT="$2"; shift 2 ;;
         --uses-non-exempt-encryption) NON_EXEMPT=true; shift ;;
         --version|--build|--entitlements|--privacy-manifest|--framework|--resource)
@@ -203,8 +204,14 @@ if [[ "${#RESOURCES[@]}" -gt 0 ]]; then
     rm -f "$CHECKED"
 fi
 # All that is in the bundle next to the binary. The Info.plist is written further down in this file.
+ICON_HASH=""
+if [[ "$ICON_SET" -eq 1 ]]; then
+    case "$ICON_PATH" in
+        *.png|*.icon) ICON_HASH="$( (find "$ICON_PATH" -type f -exec cat {} + 2>/dev/null) | cksum || true)" ;;
+    esac
+fi
 MADE_WITH="$OUT_DIR/.${APP_NAME}.made-with"
-MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO" "$APP_VERSION" "$BUILD_NUMBER" ${RESOURCE_NAMES[@]+"${RESOURCE_NAMES[@]}"})$( (cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" 2>/dev/null; find "$ICON_PATH" -type f -exec cat {} + 2>/dev/null) | cksum || true)"
+MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO" "$APP_VERSION" "$BUILD_NUMBER" ${RESOURCE_NAMES[@]+"${RESOURCE_NAMES[@]}"})$( (cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" 2>/dev/null) | cksum || true)$ICON_HASH"
 KEEP_BUNDLE=0
 if [[ -n "$DEV" && -x "$BIN_PATH" && "$(cat "$MADE_WITH" 2>/dev/null)" == "$MADE_NOW" ]]; then
     KEEP_BUNDLE=1
@@ -229,10 +236,18 @@ if [[ "$ARCHIVE" -eq 1 ]]; then OPT+=(--symbols); DEBUG_INFO=(-g); fi
 
 echo "[3/6] Compiling BloodKit Metal 3.1 + UIKit native host (0 warnings)..."
 HOST_FILES=(mac/bloodkit_metal.m ios/bloodkit_uikit.m mac/bloodkit_audio.m mac/bloodkit_net.m mac/bloodkit_path.m mac/bloodkit_dev.m)
+# Host objects are cached per build mode, SDK and flags, so variants never share an object.
+HOST_CACHE_KEY="$MODE-$SDK"
+if [[ "$SMALL" -eq 1 ]]; then HOST_CACHE_KEY="$HOST_CACHE_KEY-small"; fi
+case "$DEV" in
+    --dev) HOST_CACHE_KEY="$HOST_CACHE_KEY-dev" ;;
+    --dev-release) HOST_CACHE_KEY="$HOST_CACHE_KEY-dev-release" ;;
+esac
+if [[ "$ARCHIVE" -eq 1 ]]; then HOST_CACHE_KEY="$HOST_CACHE_KEY-archive"; fi
+HOST_CACHE_DIR="$OUT_DIR/host-cache/$HOST_CACHE_KEY"
+mkdir -p "$HOST_CACHE_DIR"
 # Check all host depfiles in one process. Bash 3.2's -nt loses subsecond changes.
-CACHED=""
-if [[ -n "$DEV" ]]; then
-    CACHED="$(/usr/bin/python3 - "$OUT_DIR" "$BLOODKIT_DIR" "$METALLIB" "$0" "${HOST_FILES[@]}" <<'PYTHON'
+CACHED="$(/usr/bin/python3 - "$HOST_CACHE_DIR" "$BLOODKIT_DIR" "$METALLIB" "$0" "${HOST_FILES[@]}" <<'PYTHON'
 import os, shlex, sys
 from pathlib import Path
 
@@ -255,11 +270,11 @@ for source in sys.argv[5:]:
         pass  # Missing input or unreadable rule: let clang rebuild.
 PYTHON
 )"
-fi
 
 HOST_OBJS=()
 for f in "${HOST_FILES[@]}"; do
-    obj="$OUT_DIR/$(basename "$f" .m).o"
+    name="$(basename "$f" .m)"
+    obj="$HOST_CACHE_DIR/$name.o"
     HOST_OBJS+=("$obj")
     if [[ " $CACHED" == *" $f "* ]]; then continue; fi
     # A failed compile must not leave a new dependency list beside an old object.
@@ -271,6 +286,16 @@ for f in "${HOST_FILES[@]}"; do
         -MMD -MF "$obj.d" \
         -c "$BLOODKIT_DIR/$f" \
         -o "$obj"
+done
+# Keep the object paths beside the bundle for tools and tests that expect them.
+for f in "${HOST_FILES[@]}"; do
+    name="$(basename "$f" .m)"
+    obj="$HOST_CACHE_DIR/$name.o"
+    old="$OUT_DIR/$name.o"
+    if [[ ! "$old" -ef "$obj" ]]; then
+        rm -f "$old"
+        if [[ -f "$obj" ]]; then ln "$obj" "$old" 2>/dev/null || cp "$obj" "$old"; fi
+    fi
 done
 
 # Full LTO leaves Blood's code generation to the linker. Keep its object file, or the dSYM has no lines of Blood.
@@ -515,11 +540,12 @@ if [[ "$MODE" == "device" ]]; then
 fi
 
 CATALOG_ICON=()
-if [[ "$ARCHIVE" -eq 1 || "$LAYERED_ICON" -eq 1 ]]; then
+if [[ "$ICON_SET" -eq 1 && ( "$ARCHIVE" -eq 1 || "$LAYERED_ICON" -eq 1 ) ]]; then
     plutil -remove CFBundleIcons "$APP_DIR/Info.plist"
     plutil -remove CFBundleIcons~ipad "$APP_DIR/Info.plist"
     CATALOG_ICON=("$ICON_PATH")
 fi
+# Skip actool when there is neither an accent colour nor a configured icon for the catalogue.
 if [[ -n "$ACCENT" || "${#CATALOG_ICON[@]}" -gt 0 ]]; then
     "$ROOT/scripts/accent-color.sh" "$ACCENT" "$SDK" "$MIN_IOS" "$APP_DIR" "$APP_DIR/Info.plist" ${CATALOG_ICON[@]+"${CATALOG_ICON[@]}"}
 fi

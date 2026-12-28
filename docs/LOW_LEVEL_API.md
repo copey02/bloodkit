@@ -3,8 +3,6 @@
 Most BloodKit apps should use the declarative `draw` + `on` layer documented in [API.md](API.md) (see [AGENTS.md](../AGENTS.md) for setup and rules).
 Use this low-level reference only when you need direct control over `RenderContext`, custom multi-surface Metal passes, audio/video playback, or raw `Event` polling.
 
-> **AppKit and UIKit own behavior and structure. BloodKit’s Metal renderer owns content, including list rows and glass, and schedules frames.** Never hand-draw system bars, scroll views, swipe rows, text fields, switches, sliders, pickers, sheets, or alerts.
-
 ---
 
 ## 1. Platform Entrypoints & Frame Loops
