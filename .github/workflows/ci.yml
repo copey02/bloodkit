@@ -55,11 +55,32 @@ jobs:
             # A rename into docs must still count as a deletion from the source tree.
             git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/files"
             mode=docs
+            archive=false
             while IFS= read -r -d '' path; do
+              # From light to heavy: docs, bench, meta, tools, code. The heaviest path decides, and an unknown one is code.
               case "$path" in
                 README.md|CHANGELOG.md|AGENTS.md|CLAUDE.md|CONTRIBUTING.md|SECURITY.md) ;;
                 skills/*|docs/*|.github/ISSUE_TEMPLATE/*) ;;
                 Benchmarks/*) if [[ "$mode" == docs ]]; then mode=bench; fi ;;
+
+                # The check job runs these tests itself.
+                scripts/test-dev-host-dirfd.sh|scripts/test-git-consumer.sh|scripts/test-text-wrapping.sh) mode=code ;;
+                scripts/test-mac-notice.sh|scripts/test-mac-file-drop.sh) mode=code ;;
+
+                # scripts/test-bk-cli.sh checks bk and the build scripts, and makes, tests and builds apps with them.
+                scripts/test-ios-archive.sh|scripts/test-ios-build-cache.sh|scripts/archive-ios.sh|scripts/build-ios.sh|scripts/app-metadata.sh|scripts/accent-color.sh)
+                  archive=true
+                  if [[ "$mode" != code ]]; then mode=tools; fi ;;
+                bin/bk|scripts/bk_app.py|scripts/dev_loop.py|scripts/dev.sh|scripts/doctor.sh|scripts/look-ios.sh|scripts/contact-sheet.m)
+                  if [[ "$mode" != code ]]; then mode=tools; fi ;;
+                scripts/new-app.sh|scripts/starter/*|scripts/gen-entry.sh|scripts/build-*.sh|scripts/bundle-app.sh)
+                  if [[ "$mode" != code ]]; then mode=tools; fi ;;
+                scripts/compile-metallib.sh|scripts/workspace-toolchain.sh|scripts/lib-local-lock.sh|scripts/test-bk-cli.sh)
+                  if [[ "$mode" != code ]]; then mode=tools; fi ;;
+
+                # The changes job checks these on Ubuntu. No CI job runs the other local tests, so a Mac would add nothing.
+                VERSION|.github/workflows/retry-runner-timeout.yml|scripts/test-*.sh|scripts/test-*.py|scripts/lib-catalyst.sh)
+                  if [[ "$mode" == docs || "$mode" == bench ]]; then mode=meta; fi ;;
                 *) mode=code ;;
               esac
 
@@ -81,6 +102,20 @@ jobs:
                   run_examples_build=true ;;
               esac
             done < "$RUNNER_TEMP/files"
+
+            case "$mode" in
+              code) ;;
+              tools)
+                # test-bk-cli.sh builds a new app for the Mac, the simulator and the device.
+                run_ios_packaging=$archive
+                run_starter_builds=false
+                run_examples_build=false ;;
+              *)
+                run_shaders=false
+                run_ios_packaging=false
+                run_starter_builds=false
+                run_examples_build=false ;;
+            esac
           fi
           {
             echo "mode=$mode"
@@ -89,6 +124,20 @@ jobs:
             echo "run_starter_builds=$run_starter_builds"
             echo "run_examples_build=$run_examples_build"
           } >> "$GITHUB_OUTPUT"
+
+      - name: VERSION, changelog and README agree
+        run: python3 scripts/test-release-files.py
+
+      - name: Check the scripts and workflows, and what needs no Mac
+        if: steps.diff.outputs.mode != 'docs'
+        run: |
+          git ls-files -z -- bin/bk '*.sh' | xargs -0 -n1 bash -n
+          git ls-files -z -- '*.py' | xargs -0 python3 -c 'import sys; [compile(open(f, "rb").read(), f, "exec") for f in sys.argv[1:]]'
+          git ls-files -z -- '.github/*.yml' | xargs -0 ruby -ryaml -e 'ARGV.each { |f| YAML.parse_file(f) }'
+          python3 scripts/test-ci-workflow.py
+          python3 scripts/test-event-dispatch.py
+          python3 scripts/test-privacy-apis.py
+          ./scripts/test-local-lock.sh
 
       - name: Test benchmark metrics and reports
         if: steps.diff.outputs.mode != 'docs'
@@ -99,7 +148,7 @@ jobs:
 
   check:
     needs: changes
-    if: needs.changes.outputs.mode == 'code'
+    if: needs.changes.outputs.mode == 'code' || needs.changes.outputs.mode == 'tools'
     runs-on: xcode-27
     timeout-minutes: 35
     steps:
@@ -107,9 +156,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # bk check runs these two only in the repository, and CI runs bk check only in a generated app.
+      # bk check runs these three only in the repository, and CI runs bk check only in a generated app.
       - name: Events and effect IDs match across the hosts and Blood
         run: python3 scripts/test-event-dispatch.py
+
+      - name: The native code uses only APIs that the privacy manifest declares
+        run: python3 scripts/test-privacy-apis.py
 
       - name: The dev host keeps to its original directory
         run: ./scripts/test-dev-host-dirfd.sh
@@ -165,7 +217,7 @@ jobs:
         run: ./scripts/compile-metallib.sh --check
 
       - name: Ensure the Metal compiler is available
-        if: needs.changes.outputs.run_shaders == 'true' || needs.changes.outputs.run_ios_packaging == 'true'
+        if: needs.changes.outputs.mode == 'tools' || needs.changes.outputs.run_shaders == 'true' || needs.changes.outputs.run_ios_packaging == 'true'
         run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
 
       - name: Shaders compile
@@ -211,34 +263,41 @@ jobs:
           "$RUNNER_TEMP/gpu" >> "$GITHUB_OUTPUT"
 
       - name: blood test, examples
+        if: needs.changes.outputs.mode == 'code'
         run: |
           blood test examples/log
           blood test examples/player
 
       - name: blood test, all of it
-        if: steps.gpu.outputs.found != 'no'
+        if: needs.changes.outputs.mode == 'code' && steps.gpu.outputs.found != 'no'
         run: blood test bloodkit
 
       - name: Text wraps as in TextKit
-        if: steps.gpu.outputs.found != 'no'
+        if: needs.changes.outputs.mode == 'code' && steps.gpu.outputs.found != 'no'
         run: ./scripts/test-text-wrapping.sh
 
       - name: Mac notices stay clear of the player bar
-        if: steps.gpu.outputs.found != 'no'
+        if: needs.changes.outputs.mode == 'code' && steps.gpu.outputs.found != 'no'
         timeout-minutes: 5
         run: ./scripts/test-mac-notice.sh
 
       - name: Dropped files reach the receiving Mac window
-        if: steps.gpu.outputs.found != 'no'
+        if: needs.changes.outputs.mode == 'code' && steps.gpu.outputs.found != 'no'
         timeout-minutes: 5
         run: ./scripts/test-mac-file-drop.sh
 
       - name: blood test, without a GPU
-        if: steps.gpu.outputs.found == 'no'
+        if: needs.changes.outputs.mode == 'code' && steps.gpu.outputs.found == 'no'
         run: |
           echo "::notice::No Metal device. Run scripts/test-text-wrapping.sh, scripts/test-mac-notice.sh, scripts/test-mac-file-drop.sh and the following tests on a Mac with Metal before merging."
           blood test bloodkit --tag metal --list
           blood test bloodkit --skip-tag metal
+
+      # Its apps need Metal for their tests. Without a GPU the starter builds below stand in for it.
+      - name: Test bk, the build scripts and new apps
+        if: needs.changes.outputs.mode == 'tools' && steps.gpu.outputs.found != 'no'
+        timeout-minutes: 20
+        run: ./scripts/test-bk-cli.sh
 
       - name: Build examples/rows100k for the Mac
         if: needs.changes.outputs.run_examples_build == 'true'
@@ -278,7 +337,7 @@ jobs:
         run: *check-host
 
       - name: Build the starter for Mac, iOS Simulator and iOS device
-        if: needs.changes.outputs.run_starter_builds == 'true'
+        if: needs.changes.outputs.run_starter_builds == 'true' || (needs.changes.outputs.mode == 'tools' && steps.gpu.outputs.found == 'no')
         working-directory: /tmp/bk_ci_smoke
         run: |
           ./bin/bk build mac
@@ -329,9 +388,12 @@ jobs:
               *) echo "::error::Unexpected $flag '${!flag}' for $GITHUB_EVENT_NAME"; exit 1 ;;
             esac
           done
-          case "$MODE:$CHECK" in
-            docs:skipped) ;;
-            bench:skipped) ;;
-            code:success) ;;
-            *) exit 1 ;;
+          case "$GITHUB_EVENT_NAME:$MODE:$CHECK" in
+            pull_request:docs:skipped|pull_request:bench:skipped|pull_request:meta:skipped)
+              # No Mac ran, so nothing may have asked for one.
+              [[ "$RUN_SHADERS$RUN_IOS_PACKAGING$RUN_STARTER_BUILDS$RUN_EXAMPLES_BUILD" == falsefalsefalsefalse ]] || exit 1 ;;
+            pull_request:tools:success)
+              [[ "$RUN_STARTER_BUILDS$RUN_EXAMPLES_BUILD" == falsefalse ]] || exit 1 ;;
+            *:code:success) ;;
+            *) echo "::error::Unexpected mode '$MODE' with check '$CHECK' for $GITHUB_EVENT_NAME"; exit 1 ;;
           esac

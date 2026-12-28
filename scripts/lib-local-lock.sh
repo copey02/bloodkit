@@ -17,7 +17,11 @@ _bk_lock_dir="${BK_HEAVY_LOCK_DIR:-/tmp/bloodkit-heavy.lock}"
 _bk_lock_read() { cat "$_bk_lock_dir/$1" 2>/dev/null || true; }
 
 # When a process started. With it, another process that got the PID of a dead holder isn't taken for the holder.
-_bk_lock_started() { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null || true; }
+_bk_lock_started() {
+    # On Linux ps works the time out again at each call, and it can be a second off.
+    if [ -r "/proc/$1/stat" ]; then sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d ' ' -f 20
+    else LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null || true; fi
+}
 
 _bk_lock_alive() {  # _bk_lock_alive <pid>: is it the live process that took the lock?
     case "$1" in ''|*[!0-9]*) return 1 ;; esac
