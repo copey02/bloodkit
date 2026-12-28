@@ -1,0 +1,119 @@
+name: Retry runner timeout
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: retry-runner-timeout-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      contains(fromJSON('["failure","cancelled"]'), github.event.workflow_run.conclusion) &&
+      github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Retry only confirmed runner acquisition failures
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          REPO: ${{ github.repository }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+
+          def skip(reason):
+              print(f"Skipping retry: {reason}")
+              raise SystemExit(0)
+
+          repo = os.environ["REPO"]
+          run = os.environ["RUN_ID"]
+          attempt = os.environ["ATTEMPT"]
+          conclusion = os.environ["CONCLUSION"]
+          if not (re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
+                  and repo.split("/")[1] not in (".", "..")
+                  and re.fullmatch(r"[1-9][0-9]*", run)
+                  and attempt in ("1", "2", "3")
+                  and conclusion in ("failure", "cancelled")):
+              skip("ineligible run")
+
+          def api(path, *args):
+              return subprocess.check_output(["gh", "api", f"repos/{repo}/{path}", *args])
+
+          def job_id(job):
+              value = job["id"]
+              if type(value) is not int or value <= 0:
+                  skip("invalid job ID")
+              return value
+
+          def unacquired(job):
+              if any(step["conclusion"] != "skipped" and not (
+                      step["conclusion"] is None and step.get("status") == "queued"
+                      and not step.get("started_at")) for step in job["steps"]):
+                  return False
+              # Public annotations need no checks permission. Keep the write token out of this request.
+              url = f"https://api.github.com/repos/{repo}/check-runs/{job_id(job)}/annotations"
+              annotations = json.loads(subprocess.check_output(["curl", "-fsS", url]))
+              return any("not acquired by Runner" in a["message"] for a in annotations)
+
+          def gate_failure(job):
+              failed = [(s["name"], s["conclusion"]) for s in job["steps"]
+                        if s["conclusion"] not in ("success", "skipped")]
+              if failed != [("Require every expected job to pass", "failure")]:
+                  return False
+              # ci-ok also rejects invalid flags. Confirm it reached the final mode/check guard.
+              url = f"https://api.github.com/repos/{repo}/actions/jobs/{job_id(job)}/logs"
+              log = subprocess.check_output(["curl", "-fsSL", "-H", "Authorization: Bearer " +
+                                             os.environ["GH_TOKEN"], url]).decode()
+              lines = [line.partition("Z ")[2] for line in log.splitlines()]
+              return (any(line in ("changes=success mode=code check=abandoned",
+                                   "changes=success mode=code check=cancelled") for line in lines)
+                      and any(line in ("RUN_EXAMPLES_BUILD=true", "RUN_EXAMPLES_BUILD=false") for line in lines)
+                      and [line for line in lines if line.startswith("##[error]")] ==
+                          ["##[error]Process completed with exit code 1."])
+
+          path = f"actions/runs/{run}"
+          page = json.loads(api(f"{path}/attempts/{attempt}/jobs?per_page=100"))
+          jobs = page["jobs"]
+          if len(jobs) != page["total_count"]:
+              skip("incomplete job list")
+
+          timeouts = set()
+          for job in jobs:
+              result = job["conclusion"]
+              if job["name"] == "ci-ok" and result == "failure":
+                  continue
+              if any(s["conclusion"] == "failure" for s in job["steps"]):
+                  skip("failed step")
+              if result in ("success", "skipped"):
+                  continue
+              if result != "cancelled" or not unacquired(job):
+                  skip("failure or unconfirmed cancellation")
+              timeouts.add(job["name"])
+
+          if not timeouts:
+              skip("no runner timeout")
+          for job in jobs:
+              if job["conclusion"] == "failure" and ("check" not in timeouts or not gate_failure(job)):
+                  skip("unrelated ci-ok failure")
+
+          # A queued completion event can outlive a manual retry.
+          current = json.loads(api(path))
+          if current["run_attempt"] != int(attempt) or current["conclusion"] != conclusion:
+              skip("run changed")
+          api(f"{path}/rerun-failed-jobs", "--method", "POST")
+          print("Requested retry for runner acquisition timeout")
