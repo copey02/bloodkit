@@ -10,7 +10,7 @@ TMP="$(cd "$(mktemp -d /tmp/bk_cli_test.XXXXXX)" && pwd -P)"
 trap 'rm -rf "$TMP"' EXIT
 export BLOOD_CACHE_DIR="$TMP/blood-cache"
 APP="$TMP/my apps/field-notes"  # with a space, as people have them
-COMMANDS="new dev build run archive test check doctor shaders version"
+COMMANDS="new dev build run look archive test check doctor shaders version"
 
 bk() { /bin/bash "$ROOT/bin/bk" "$@"; }
 
@@ -41,7 +41,7 @@ smaller() {  # smaller <name> <binary with --small> <default binary>
 test_usage() {
     local c
     cd "$ROOT"
-    for c in bin/bk scripts/build-ios.sh scripts/archive-ios.sh scripts/test-bk-cli.sh; do /bin/bash -n "$ROOT/$c"; done
+    for c in bin/bk scripts/build-ios.sh scripts/archive-ios.sh scripts/look-ios.sh scripts/test-bk-cli.sh; do /bin/bash -n "$ROOT/$c"; done
     PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$ROOT/scripts/dev_loop.py" "$ROOT/scripts/bk_app.py"
     [[ -x "$ROOT/bin/bk" ]] || { echo "FAIL  bin/bk is not executable"; return 1; }
     expect "bk --help" 0 "Usage: bk <command>" bk --help
@@ -329,7 +329,7 @@ test_arguments() {
         test-dev-host-dirfd.sh "${mac_hosts[@]}" "${ios_hosts[@]}"; do
         print_arguments "$repo/scripts/$f"
     done
-    for f in dev.sh build-mac.sh build-ios.sh archive-ios.sh compile-metallib.sh; do print_arguments "$app/scripts/$f"; done
+    for f in dev.sh build-mac.sh build-ios.sh look-ios.sh archive-ios.sh compile-metallib.sh; do print_arguments "$app/scripts/$f"; done
 
     cd "$app"
     expect "dev is mac by default" 0 "dev.sh [mac] [--once]" bk dev --once
@@ -463,6 +463,12 @@ PY
     expect "app: archive ios" 0 \
         "archive-ios.sh [--bloodkit-dir] [$app/vendor/bloodkit] [--app] [$app/args_app] [--name] [Args App] [--bundle-id] [com.example.args] [--version] [1.2]" \
         bk archive ios --version 1.2
+    expect "app: look ios keeps the app" 0 \
+        "look-ios.sh [--bloodkit-dir] [$app/vendor/bloodkit] [--app] [$app/args_app] [--name] [Args App] [--bundle-id] [com.example.args] [--scene] [--app]" \
+        bk look ios --scene --app
+    expect "app: look ios with values like options keeps the app" 0 \
+        "[--bundle-id] [com.example.args] [--framework] [--app] [--resource] [--entry] [--entitlements] [--app] [--out-dir] [--entry]" \
+        bk look ios --framework --app --resource --entry --entitlements --app --out-dir --entry
     expect "app: versions and entitlements keep the app" 0 "[com.example.args] [--version] [2.0] [--build] [7] [--entitlements] [--app]" \
         bk build ios --version 2.0 --build 7 --entitlements --app
     expect "app: small Mac build" 0 "[com.example.args] [--small]" bk build mac --small
@@ -516,7 +522,7 @@ test_settings() {
     local app="$TMP/set/my app" clone="$TMP/set/clone" f c bad
     mkdir -p "$TMP/set"
     "$ROOT/scripts/new-app.sh" "Set App" com.example.set "$app" > /dev/null
-    for f in build-mac.sh build-ios.sh archive-ios.sh; do print_arguments "$app/scripts/$f"; done
+    for f in build-mac.sh build-ios.sh look-ios.sh archive-ios.sh; do print_arguments "$app/scripts/$f"; done
     cd "$app"
     mkdir -p assets other sub
     touch assets/words.bin assets/icon.png app.entitlements
@@ -529,7 +535,7 @@ test_settings() {
         \"mac\": { \"app\": \"other\", \"name\": \"Set Mac\" } }"
     # A script from before, which must not be looked at
     echo '"$ROOT/scripts/build-ios.sh" --app "$ROOT/old" --name Old --bundle-id com.example.old --accent 000000 --icon old.png' > scripts/run-ios.sh
-    for c in build run archive; do expect "bk.json: $c ios" 0 "$all" ./bin/bk "$c" ios; done
+    for c in build run look archive; do expect "bk.json: $c ios" 0 "$all" ./bin/bk "$c" ios; done
     expect "bk.json: the Mac's own app, without what is for iOS" 0 \
         "build-mac.sh [--app] [$app/other] [--name] [Set Mac] [--bundle-id] [com.example.set] [--accent] [8B3DFF] [--small]" ./bin/bk build mac --small
     expect "bk.json: options come last and win, or add to a list" 0 "$all [--name] [Other] [--framework] [WebKit] [--accent] [112233]" \
@@ -598,7 +604,7 @@ test_settings() {
     mkdir -p "$clone/scripts"
     cp -R vendor/bloodkit "$clone/bloodkit"
     echo '// from the clone' >> "$clone/bloodkit/src/app.blood"
-    for f in build-mac.sh build-ios.sh; do print_arguments "$clone/scripts/$f"; done
+    for f in build-mac.sh build-ios.sh look-ios.sh; do print_arguments "$clone/scripts/$f"; done
     find . -type f -not -path './build/*' -exec cksum {} + | sort > "$TMP/set/before"
     local copy="$app/build/.local/ios"
     for c in "$clone" "$clone/bloodkit"; do
@@ -607,6 +613,8 @@ test_settings() {
     done
     grep -q 'from the clone' "$copy/vendor/bloodkit/src/app.blood" || { echo "FAIL  --bloodkit: the copy has the app's own BloodKit"; return 1; }
     (cd sub; expect "--bloodkit: the app by name" 0 "[$app/assets/words.bin] [--run] [--app] [$copy/set_app]" ../bin/bk run ios --bloodkit "$clone" --app ../set_app)
+    (cd sub; expect "--bloodkit: look ios writes where it was asked" 0 "[--out-dir] [$app/build] [--app] [$copy/set_app] [--name] [Set App] [--bundle-id] [com.example.set] [--icon] [$app/assets/icon.png] [--resource] [$app/assets/words.bin] [--out] [$app/sub/s.png]" \
+        ../bin/bk look ios --bloodkit "$clone" --out s.png)
     expect "--bloodkit: an app from outside" 1 "the app must be in" ./bin/bk build ios --bloodkit "$clone" --app "$clone/bloodkit"
     find . -type f -not -path './build/*' -exec cksum {} + | sort | diff "$TMP/set/before" - || { echo "FAIL  --bloodkit changed the app"; return 1; }
     echo "ok    --bloodkit leaves the app's files alone"
@@ -742,6 +750,305 @@ test_git_app() {
     expect "Git app: old shaders, dev" 1 "compiled shaders of BloodKit $rev don't belong" bk dev mac --once
     find "$kit" -type f -exec cksum {} + | sort | diff "$TMP/git/cache" - || { echo "FAIL  Git app: bk changed blood's cache"; return 1; }
     echo "ok    Git app: blood's cache stays as it is"
+}
+
+# The contact sheet from made-up pictures, and `bk look ios` with a fake compiler and simulator.
+test_look() {
+    mkdir -p "$TMP/look dir"
+    cd "$TMP/look dir"
+    local bad look=(/bin/bash "$ROOT/bin/bk" look ios --entry example.main --name "Look App" --bundle-id com.example.look)
+    expect "look without a platform" 2 "it only looks at ios" bk look
+    expect "look mac" 2 "it only looks at ios" bk look mac
+    expect "look help names the scene variable" 0 "BK_LOOK_SCENE=NAME" bk look --help
+    expect "look help names frameworks and resources" 0 "--framework NAME, --resource PATH" bk look --help
+    cp "$ROOT/workspace.blood" .
+    mkdir -p scripts bloodkit/ios .blood/bin app/src
+    cp "$ROOT/scripts/"{app-metadata.sh,bk_app.py,build-ios.sh,dev_loop.py,look-ios.sh,contact-sheet.m} scripts/
+    echo 'name: "bloodkit"' > bloodkit/package.blood
+    touch bloodkit/ios/shaders_iossim.metallib
+    # bk puts $HOME/.blood/bin first. Keep every run inside the fixture.
+    export HOME="$PWD"
+    print_arguments .blood/bin/blood
+    for bad in --scene --out --out-dir --udid --duo-udid; do
+        expect "look $bad without a value" 2 "$bad requires a value" "${look[@]}" "$bad"
+        expect "look $bad with an option as value" 2 "$bad requires a value" "${look[@]}" "$bad" --release
+        expect "look $bad with LF" 2 "$bad must not contain" "${look[@]}" "$bad" $'a\nb.png'
+        expect "look $bad with CR" 2 "$bad must not contain" "${look[@]}" "$bad" $'a\rb.png'
+    done
+    for bad in --framework --resource --entitlements; do
+        expect "look $bad without a value" 2 "$bad requires a value" "${look[@]}" "$bad"
+        expect "look $bad with an option as value" 2 "$bad requires a value" "${look[@]}" "$bad" --release
+    done
+    expect "look with a wrong UDID" 2 "takes a simulator UDID" "${look[@]}" --udid 'a;b'
+    expect "look --out without .png" 2 "must name a .png file" "${look[@]}" --out sheet.jpg
+    expect "look for a device" 2 "it doesn't know '--device'" "${look[@]}" --device
+    [[ ! -e build ]] || { echo "FAIL  look: a mistake started a build"; return 1; }
+
+    # One color between a white top and bottom, the same with a clock, a blank app, and a display that is off
+    /usr/bin/python3 - <<'PY'
+import struct, zlib
+def png(name, w, h, color):  # without a color: black, in one bit for each pixel
+    if color: rows = b"".join(b"\0" + bytes(c for x in range(w) for c in color(x, y)) for y in range(h))
+    else: rows = bytes((1 + (w + 7) // 8) * h)
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    with open(name, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, *((8, 2) if color else (1, 0)), 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+white, black, red, green, blue = (255, 255, 255), (0, 0, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255)
+png("red.png", 300, 600, lambda x, y: red if 100 <= y < 500 else white)
+png("clock.png", 300, 600, lambda x, y: black if y < 10 and x < 10 else red if 100 <= y < 500 else white)
+png("green.png", 300, 600, lambda x, y: green if 100 <= y < 500 else white)
+png("blue.png", 500, 400, lambda x, y: blue if 100 <= y < 300 else white)
+png("home.png", 300, 600, lambda x, y: black if y % 100 < 50 else white)
+png("blank.png", 300, 600, lambda x, y: black if y < 40 and x > 200 else white)
+png("off.png", 300, 600, lambda x, y: black)
+open("corrupt.png", "w").write("no picture")
+data = open("red.png", "rb").read()
+open("cut.png", "wb").write(data[:len(data) // 2])
+png("big.png", 12000, 12000, None)
+PY
+    /usr/bin/xcrun --sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror scripts/contact-sheet.m -o sheet \
+        -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO
+    expect "sheet: only the status bar is blank" 0 "" ./sheet --blank blank.png
+    expect "sheet: a drawn screen is not blank" 1 "" ./sheet --blank red.png
+    expect "sheet: a display that is off" 0 "" ./sheet --unlit off.png
+    expect "sheet: a status bar means it is on" 1 "" ./sheet --unlit blank.png
+    expect "sheet: a clock is no change" 0 "" ./sheet --same red.png clock.png
+    expect "sheet: another color is a change" 1 "" ./sheet --same red.png green.png
+    expect "sheet: another size is a change" 1 "" ./sheet --same red.png blue.png
+    expect "sheet: usage" 2 "usage: contact-sheet" ./sheet out.png Title 3 Label
+    expect "sheet: missing picture" 2 "cannot read the picture none.png" ./sheet out.png Title 3 Label none.png
+    for bad in corrupt cut; do
+        expect "sheet: --same with a $bad picture" 2 "cannot read the picture $bad.png" ./sheet --same red.png $bad.png
+        expect "sheet: --blank with a $bad picture" 2 "cannot read the picture $bad.png" ./sheet --blank $bad.png
+        expect "sheet: --unlit with a $bad picture" 2 "cannot read the picture $bad.png" ./sheet --unlit $bad.png
+    done
+    for bad in 0 -1 2x "" 101 4294967297 99999999999999999999; do
+        expect "sheet: '$bad' columns" 2 "usage: contact-sheet" ./sheet out.png Title "$bad" Label red.png
+    done
+    expect "sheet: a picture that is too large" 2 "12000 x 12000 is empty or too large" ./sheet out.png Title 1 Label big.png
+    local many=() i
+    for ((i = 0; i < 400; i++)); do many+=(Label red.png); done
+    expect "sheet: a sheet that is too large" 2 "is empty or too large" ./sheet out.png Title 100 "${many[@]}" "${many[@]}"
+    expect "sheet: a label that is not UTF-8" 2 "not UTF-8" ./sheet out.png Title 1 $'\xff' red.png
+    [[ ! -e out.png ]] || { echo "FAIL  sheet: a mistake left a picture"; return 1; }
+    expect "sheet: two rows" 0 "" ./sheet out.png "Title · scène" 2 One red.png Two green.png Three blue.png
+    check_sheet() {  # check_sheet <name> <png> <width> <height> <x,y,color...>: a BMP is easy to read
+        sips -s format bmp "$2" --out sheet.bmp > /dev/null
+        /usr/bin/python3 - "${@:3}" <<'PY' || { echo "FAIL  $1"; return 1; }
+import struct, sys
+data = open("sheet.bmp", "rb").read()
+start, = struct.unpack_from("<I", data, 10)
+w, h = struct.unpack_from("<ii", data, 18)
+bits, = struct.unpack_from("<H", data, 28)
+assert (w, abs(h)) == (int(sys.argv[1]), int(sys.argv[2])), (w, h)
+stride = (w * bits // 8 + 3) // 4 * 4
+def at(x, y):
+    row = y if h < 0 else h - 1 - y
+    b, g, r = data[start + row * stride + x * bits // 8:][:3]
+    return r, g, b
+for spot in sys.argv[3:]:
+    x, y, color = spot.split(",")
+    got, want = at(int(x), int(y)), dict(red=(255, 0, 0), green=(0, 255, 0), blue=(0, 0, 255))[color]
+    assert max(abs(a - b) for a, b in zip(got, want)) < 60, (spot, got)
+dark = sum(sum(at(x, y)) < 200 for y in range(104, 150) for x in range(40, 240))
+assert dark > 50, "no label above the first picture"
+PY
+        echo "ok    $1"
+    }
+    # 40 around and between, 64 for the title and 48 for each row of labels
+    check_sheet "sheet: size, places and labels" out.png 920 1280 190,450,red 690,450,green 290,1040,blue
+
+    # A simulator that keeps its settings in files and shows another picture for each
+    print_arguments scripts/gen-entry.sh
+    print_arguments scripts/compile-metallib.sh
+    print_arguments .blood/bin/codesign
+    cat > .blood/bin/xcrun <<'EOF'
+#!/bin/bash
+case "$*" in "--sdk "*) exec /usr/bin/xcrun "$@" ;; esac
+cd "$FAKE_SIM"
+echo "$*" >> calls
+case "$*" in
+    "-sdk iphonesimulator clang "*) touch "${!#}" && chmod +x "${!#}" ;;
+    "simctl list devices available -j") cat devices.json ;;
+    "simctl ui "*)
+        if [[ $# -eq 4 ]]; then cat "$3.$4"; exit; fi
+        # `fail.<setting>` makes giving it back fail, which is after the app ran: always, or only the first time
+        if [[ -e "fail.$4" && -e scene && ! -e "$3.running" ]]; then
+            if [[ "$(cat "fail.$4")" == once ]]; then rm "fail.$4"; fi
+            exit 1
+        fi
+        echo "$5" > "$3.$4" ;;
+    "simctl launch "*)
+        echo "scene: ${SIMCTL_CHILD_BK_LOOK_SCENE-none}" > scene
+        touch "$3.running"
+        while [[ -e hold ]]; do sleep 0.05; done
+        echo "app: $(cat pid)" ;;
+    "simctl terminate "*) rm "$3.running" 2>/dev/null ;;
+    "simctl io DUO screenshot --display=1 "*) cp off.png "${!#}" ;;
+    "simctl io DUO screenshot /"*)
+        printf 'Cannot choose between 2 displays. Specify one with --display:\n    --display=1  LCD\n    --display=3  LCD-1\n'
+        exit 1 ;;
+    "simctl io "*)
+        if [[ ! -e "$3.running" ]]; then shot=home
+        elif [[ "$(cat "$3.appearance")" == dark ]]; then shot=green
+        elif [[ "$(cat "$3.content_size")" == accessibility-* ]]; then shot=blue
+        else shot=red; fi
+        if [[ -e "bad.$shot" ]]; then shot="$(cat "bad.$shot")"; fi
+        cp "$shot.png" "${!#}" ;;
+esac
+EOF
+    chmod +x .blood/bin/xcrun
+    cat > devices.json <<'EOF'
+{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-28":[
+    {"name":"iPhone Duo","udid":"DUO","isAvailable":true,"state":"Shutdown"},
+    {"name":"iPhone 18","udid":"PHONE","isAvailable":true,"state":"Booted"}]}}
+EOF
+    settings() { echo "$(cat PHONE.appearance) $(cat PHONE.content_size) $(cat DUO.appearance) $(cat DUO.content_size)"; }
+    echo dark > PHONE.appearance; echo small > PHONE.content_size
+    echo light > DUO.appearance; echo extra-large > DUO.content_size
+    mkdir tmp tmp2  # the lock is in $HOME, so it is not the one of a real look on this Mac
+    export FAKE_SIM="$PWD" TMPDIR="$PWD/tmp" PATH="$PWD/.blood/bin:$PATH"
+    print_arguments blood-args
+    export BLOOD="$PWD/blood-args"
+    echo $$ > pid
+    expect "look: iPhone and Duo" 0 "Contact sheet: $PWD/out dir/both.png" "${look[@]}" --scene "two words" --out "out dir/both.png"
+    expect "look: a dev build" 0 "[--opt] [0]" cat build/look/build.log
+    expect "look: scene" 0 "scene: two words" cat scene
+    expect "look: settings restored" 0 "dark small light extra-large" settings
+    [[ ! -e PHONE.running && ! -e DUO.running ]] || { echo "FAIL  look: left the app running"; return 1; }
+    check_sheet "look: three poses of two devices" "out dir/both.png" 1260 1480 190,450,red 530,450,green 970,350,blue 190,1130,red
+    # Xcode 27.2 reports Small and extra-Small with a capital S.
+    echo Small > PHONE.content_size
+    : > calls
+    expect "look: one device, default place, release" 0 "Contact sheet: $PWD/build/look/contact-sheet.png" \
+        env SIMCTL_CHILD_BK_LOOK_SCENE=stale "${look[@]}" --udid phone --release
+    expect "look: Small restored" 0 "dark Small light extra-large" settings
+    expect "look: a release build" 0 "[--opt] [3]" cat build/look/build.log
+    expect "look: no scene" 0 "scene: none" cat scene
+    expect "look: --udid leaves the Duo alone" 1 "" grep DUO calls
+    sed -i '' 's/"iPhone Duo","udid":"DUO","isAvailable":true/"iPhone Duo","udid":"DUO","isAvailable":false/' devices.json
+    echo extra-Small > PHONE.content_size
+    expect "look: no Duo available" 0 "Contact sheet:" "${look[@]}"
+    expect "look: extra-Small restored" 0 "dark extra-Small light extra-large" settings
+    echo small > PHONE.content_size
+    expect "look: unknown UDID" 1 "No available iOS simulator with UDID NOPE" "${look[@]}" --udid NOPE
+
+    # No sheet after a crash, a signal, another look or a failed build, and the settings come back
+    rm build/look/contact-sheet.png
+    ( exit 0 ) & echo $! > pid; wait $!
+    expect "look: a crash" 1 "Look App ended on iPhone 18" "${look[@]}"
+    expect "look: settings restored after a crash" 0 "dark small" settings
+    echo $$ > pid; rm -f scene
+    "${look[@]}" > signal.log 2>&1 & local pid=$! rc=0
+    until [[ -e scene ]] || ! kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+    expect "look: one at a time" 1 "another 'bk look' is running" "${look[@]}"
+    kill -TERM "$pid"; wait "$pid" || rc=$?
+    [[ "$rc" -eq 143 ]] || { echo "FAIL  look: exit code $rc after SIGTERM"; cat signal.log; return 1; }
+    expect "look: settings restored after SIGTERM" 0 "dark small" settings
+
+    # A setting that can't be read is never guessed, and nothing is changed
+    unread() {  # unread <setting> <what the simulator says> <message>
+        local old
+        old="$(cat "PHONE.$1")"
+        echo "$2" > "PHONE.$1"; : > calls
+        expect "look: $1 '$2'" 1 "$3" "${look[@]}"
+        expect "look: $1 '$2' changes nothing" 1 "" grep -E 'simctl (ui [^ ]+ [^ ]+ |install|launch|terminate)' calls
+        echo "$old" > "PHONE.$1"
+    }
+    for bad in unknown unsupported ""; do
+        unread appearance "$bad" "cannot read the appearance of iPhone 18"
+        unread content_size "$bad" "cannot read the text size of iPhone 18"
+    done
+    mv PHONE.content_size kept
+    expect "look: a text size that gives an error" 1 "cannot read the text size of iPhone 18" "${look[@]}"
+    mv kept PHONE.content_size
+
+    # When one setting doesn't come back, the other does, it is tried once more at the end, and the look fails
+    rm -f scene; echo always > fail.appearance; : > calls
+    expect "look: appearance not restored" 1 "could not restore appearance dark on PHONE" "${look[@]}"
+    expect "look: text size restored without the appearance" 0 "light small" settings
+    # The first is the dark pose
+    expect "look: appearance tried again" 0 "3" grep -c "simctl ui PHONE appearance dark" calls
+    rm fail.appearance scene; echo dark > PHONE.appearance; echo always > fail.content_size; : > calls
+    expect "look: text size not restored" 1 "could not restore content size small on PHONE" "${look[@]}"
+    expect "look: appearance restored without the text size" 0 "dark accessibility-extra-extra-extra-large" settings
+    expect "look: text size tried again" 0 "2" grep -c "simctl ui PHONE content_size small" calls
+    rm scene; echo small > PHONE.content_size; echo once > fail.content_size
+    expect "look: restored the second time" 1 "iPhone 18 did not get its settings back" "${look[@]}"
+    expect "look: settings restored the second time" 0 "dark small" settings
+    # After a signal or an error, the first try is the one at the end, and there is a second one too
+    local fail size
+    for fail in always once; do
+        if [[ "$fail" == once ]]; then size=small; else size=large; fi
+        rm scene; echo "$fail" > fail.content_size; touch hold; : > calls; rc=0
+        "${look[@]}" > signal.log 2>&1 & pid=$!
+        until [[ -e scene ]] || ! kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+        kill -TERM "$pid"; rm hold; wait "$pid" || rc=$?
+        [[ "$rc" -eq 143 && "$(cat signal.log)" == *"could not restore content size small"* ]] \
+            || { echo "FAIL  look: exit code $rc after SIGTERM and a restore that fails $fail"; cat signal.log; return 1; }
+        echo "ok    look: a restore that fails $fail keeps the exit code of SIGTERM"
+        expect "look: text size after SIGTERM and a restore that fails $fail" 0 "dark $size" settings
+        expect "look: two tries after SIGTERM, fails $fail" 0 "2" grep -c "simctl ui PHONE content_size small" calls
+        expect "look: only the text size is tried again after SIGTERM, fails $fail" 0 "1" grep -c "simctl ui PHONE appearance dark" calls
+        rm -f fail.content_size; echo small > PHONE.content_size
+    done
+    rm scene; echo once > fail.content_size; echo corrupt > bad.red; : > calls
+    expect "look: a corrupt picture and a restore that fails once" 1 "cannot read a screenshot of iPhone 18" "${look[@]}"
+    expect "look: text size restored after a corrupt picture" 0 "dark small" settings
+    expect "look: two tries after a corrupt picture" 0 "2" grep -c "simctl ui PHONE content_size small" calls
+    rm -f bad.red fail.content_size; echo small > PHONE.content_size
+
+    # A screenshot that can't be read is neither yes nor no, in each place that asks
+    local shot
+    for shot in home red green blue; do
+        echo corrupt > bad.$shot
+        expect "look: a corrupt picture in place of $shot" 1 "cannot read a screenshot of iPhone 18" "${look[@]}"
+        expect "look: settings restored after a corrupt $shot" 0 "dark small" settings
+        rm bad.$shot
+    done
+    sed -i '' 's/"iPhone Duo","udid":"DUO","isAvailable":false/"iPhone Duo","udid":"DUO","isAvailable":true/' devices.json
+    mv off.png kept; cp corrupt.png off.png
+    expect "look: a display that can't be read" 1 "cannot read a screenshot of iPhone Duo (contact-sheet --unlit: exit code 2)" \
+        "${look[@]}" --udid DUO
+    expect "look: Duo's settings restored" 0 "dark small light extra-large" settings
+    mv kept off.png
+
+    # One lock for the user, whatever TMPDIR and XDG_CACHE_HOME are
+    local lock="$HOME/Library/Caches/bloodkit/look.lock"
+    echo kept > "$lock"; rm -f scene; touch hold; rc=0
+    env TMPDIR="$PWD/tmp" "${look[@]}" --udid PHONE --out first.png > first.log 2>&1 & pid=$!
+    until [[ -e scene ]] || ! kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+    : > calls
+    expect "look: one at a time with another TMPDIR" 1 "another 'bk look' is running" \
+        env TMPDIR="$PWD/tmp2" XDG_CACHE_HOME="$PWD/tmp2" "${look[@]}" --udid PHONE --out second.png
+    expect "look: the second one leaves the simulator alone" 1 "" grep -E "simctl (ui|install|launch|terminate|io)" calls
+    rm hold; wait "$pid" || rc=$?
+    [[ "$rc" -eq 0 && -s first.png && ! -e second.png ]] || { echo "FAIL  look: the first of two, exit code $rc"; cat first.log; return 1; }
+    expect "look: another TMPDIR after the first is done" 0 "Contact sheet: $PWD/second.png" \
+        env TMPDIR="$PWD/tmp2" "${look[@]}" --udid PHONE --out second.png
+    expect "look: settings restored after two looks" 0 "dark small" settings
+    expect "look: the lock file is not emptied" 0 "kept" cat "$lock"
+    expect "look: the lock's folder is private" 0 "700" stat -f %Lp "${lock%/*}"
+    rm "$lock"; echo safe > victim; ln -s "$PWD/victim" "$lock"
+    expect "look: a lock that is a link" 1 "must not be a link" "${look[@]}"
+    expect "look: the link's file is untouched" 0 "safe" cat victim
+    rm "$lock"
+
+    # What bk.json gives to a build
+    plutil -create xml1 app.entitlements
+    expect "look: entitlements and another folder" 0 "Contact sheet: $PWD/other dir/look/contact-sheet.png" \
+        "${look[@]}" --udid PHONE --entitlements app.entitlements --out-dir "other dir"
+    expect "look: entitlements reach the signer" 0 "[--entitlements] [$PWD/other dir/look/ios-sim/entitlements.plist]" cat "other dir/look/build.log"
+    mv scripts/build-ios.sh kept; print_arguments scripts/build-ios.sh
+    expect "look: no app from the build" 1 "" "${look[@]}" --framework MediaPlayer --framework StoreKit --resource "a b" --out-dir forwarded
+    expect "look: frameworks and resources reach the build" 0 \
+        "[--framework] [MediaPlayer] [--framework] [StoreKit] [--resource] [a b] [--dev] [--sim] [--out-dir] [$PWD/forwarded/look]" \
+        cat forwarded/look/build.log
+    mv kept scripts/build-ios.sh
+
+    expect "look: a failed build" 1 "the build failed" env BLOOD=/usr/bin/false "${look[@]}"
+    [[ -z "$(ls build/look/*.png tmp/bk_look.* tmp2/* 2>/dev/null)" ]] || { echo "FAIL  look: left files behind"; return 1; }
 }
 
 # Exercise run and dev --once with a fake compiler, signer and simulator inventory.
@@ -932,7 +1239,7 @@ print_arguments() {
 
 # None of them shares a workspace with another, so they run at the same time.
 PIDS=()
-for t in test_usage test_arguments test_settings test_git_app test_simulators test_repo test_app test_app_names test_broken_app; do
+for t in test_usage test_arguments test_settings test_git_app test_simulators test_look test_repo test_app test_app_names test_broken_app; do
     ( "$t" ) > "$TMP/$t.out" 2>&1 &
     PIDS+=($!)
 done

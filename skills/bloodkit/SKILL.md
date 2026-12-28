@@ -106,7 +106,7 @@ On Mac, the last window to claim remote controls owns them. Closing it clears th
 
 Pass `--background-audio` to `bk build ios`, `bk run ios` or `bk dev ios` for background playback. Background audio ticks run `draw`, `on` and effects without a Metal frame.
 
-Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `accent`, and under `ios` the `frameworks`, `resources`, `entitlements` and `background_audio`. `bk dev`, `run`, `build` and `archive` all read it. The options `--icon`, `--framework NAME` and `--resource PATH` do the same for one build.
+Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `accent`, and under `ios` the `frameworks`, `resources`, `entitlements` and `background_audio`. `bk dev`, `run`, `look`, `build` and `archive` all read it. The options `--icon`, `--framework NAME` and `--resource PATH` do the same for one build.
 
 ### Repository examples
 
@@ -122,6 +122,7 @@ Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `ac
 ./bin/bk dev mac       # rebuild and restart on every save, or use dev ios
 ./bin/bk run mac       # build and launch on Mac
 ./bin/bk run ios --udid UDID  # omit --udid UDID for automatic selection
+./bin/bk look ios      # one PNG of the app in light, dark and the largest text
 ./bin/bk build mac     # build only, or use build ios
 ./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # .xcarchive with a dSYM, needs a 1024x1024 PNG or a .icon
 ```

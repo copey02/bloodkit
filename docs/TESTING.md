@@ -22,6 +22,27 @@ The repository defaults to `examples/rows100k` for `./bin/bk build` and `./bin/b
 `--bundle-id` for a different example (`examples/log` or `examples/player`). For `./bin/bk dev` inside the repository,
 always pass `--app` (e.g. `./bin/bk dev mac --app examples/rows100k`).
 
+## Look at an app
+
+```sh
+./bin/bk look ios --app examples/log --name Log --bundle-id dev.bloodkit.log   # build/look/contact-sheet.png
+```
+
+Builds with the dev flags, starts the app in the simulator, and puts light, dark and the largest text side by side in one
+labeled PNG. It takes the iPhone that `bk run ios` takes, and an iPhone Duo too if one is installed, in its current fold.
+`--udid` limits it to one simulator and `--duo-udid` adds a second. The simulators stay on and get their appearance and
+text size back, also after an error or Ctrl+C. `--scene NAME` starts the app with `BK_LOOK_SCENE=NAME`: `AGENTS.md` shows
+how an app reads it. `scripts/test-bk-cli.sh` tests all this without a simulator.
+
+If a simulator doesn't report its appearance or text size, `bk look` stops before it changes anything there. If one can't
+be given back, it tries again as it ends and exits with an error. One look runs at a time for each user, whatever their
+`TMPDIR`: the lock is `~/Library/Caches/bloodkit/look.lock`.
+
+`scripts/gen-entry.sh` provides `std.sys.SystemEnv` while `bk_ios_app_open` runs, in every iOS build, releases too. So
+`init_data()` and `init_win()` can read environment variables with `needs { std.sys.Env }`. `draw` and `on` run in
+`bk_ios_app_tick`, which doesn't provide it, and neither does this reach a worker: `work` gets only what its own `needs`
+names. Keep what they need from the environment in `Data` or `Win`.
+
 ## Focused test scripts
 
 Run these from the repository root. For UIKit tests marked `--mac`, omit the flag to target a booted iOS Simulator.

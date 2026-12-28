@@ -274,7 +274,7 @@ pub fn bk_app_work(worker_box: u64) {
 
 ## The app's settings (`bk.json`)
 
-`bk.json`, next to `workspace.blood`, says what the app is called and what its bundle needs. `bk dev`, `run`, `build` and `archive` read it.
+`bk.json`, next to `workspace.blood`, says what the app is called and what its bundle needs. `bk dev`, `run`, `look`, `build` and `archive` read it.
 
 ```json
 {
@@ -305,7 +305,7 @@ pub fn bk_app_work(worker_box: u64) {
 - Paths are relative to `bk.json`. `app` has to be in the workspace; the others can lead out of it. A missing file, an unknown setting or a wrong type stops the build.
 - An app without `bk.json` takes its settings from `scripts/run-mac.sh` and `scripts/run-ios.sh`. With one, those scripts are not read.
 
-**Trying a BloodKit change:** `./bin/bk dev ios --bloodkit ../bloodkit` builds the app with the BloodKit clone in that folder. `run` and `build` take it too, `archive` refuses it. The build happens in a copy under `build/`, so `package.blood` and `package.lock` stay as they are.
+**Trying a BloodKit change:** `./bin/bk dev ios --bloodkit ../bloodkit` builds the app with the BloodKit clone in that folder. `run`, `look` and `build` take it too, `archive` refuses it. The build happens in a copy under `build/`, so `package.blood` and `package.lock` stay as they are.
 
 **BloodKit from Git:** such an app has no `bin/bk` and no `scripts/`. Run the `bk` of a clone from inside the app: `../bloodkit/bin/bk dev ios`. It builds with the revision in `package.lock`.
 
