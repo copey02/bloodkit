@@ -43,12 +43,6 @@
 @implementation BKMacToolbarEntry
 @end
 
-static NSString *bk_tb_str(const uint8_t *strings, size_t stringsLen, uint32_t off, uint32_t len) {
-    if (len == 0u || !strings || (size_t)off + (size_t)len > stringsLen) return @"";
-    NSString *s = [[NSString alloc] initWithBytes:strings + off length:len encoding:NSUTF8StringEncoding];
-    return s ?: @"";
-}
-
 @implementation BKMacHostedToolbarManager {
     uint64_t _handle;
     __weak BKCanvasView *_canvas;
@@ -613,8 +607,8 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
     NSToolbarDisplayMode targetDisp = (cfg->flags & BK_MTB_SHOW_LABELS) ? NSToolbarDisplayModeIconAndLabel : NSToolbarDisplayModeIconOnly;
     if (tb.displayMode != targetDisp) tb.displayMode = targetDisp;
 
-    NSString *titleStr = bk_tb_str(strings, stringsLen, cfg->title_off, cfg->title_len);
-    NSString *subStr = bk_tb_str(strings, stringsLen, cfg->subtitle_off, cfg->subtitle_len);
+    NSString *titleStr = bk_utf8_slice(strings, stringsLen, cfg->title_off, cfg->title_len);
+    NSString *subStr = bk_utf8_slice(strings, stringsLen, cfg->subtitle_off, cfg->subtitle_len);
     if (cfg->title_len > 0 && ![win.title isEqualToString:titleStr]) {
         win.title = titleStr;
     }
@@ -680,11 +674,11 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
             [desiredCentered addObject:ident];
         }
 
-        NSString *lblStr = bk_tb_str(strings, stringsLen, d->label_off, d->label_len);
-        NSString *ttlStr = bk_tb_str(strings, stringsLen, d->title_off, d->title_len);
-        NSString *symStr = bk_tb_str(strings, stringsLen, d->symbol_off, d->symbol_len);
-        NSString *tipStr = bk_tb_str(strings, stringsLen, d->tooltip_off, d->tooltip_len);
-        NSString *itsStr = bk_tb_str(strings, stringsLen, d->items_off, d->items_len);
+        NSString *lblStr = bk_utf8_slice(strings, stringsLen, d->label_off, d->label_len);
+        NSString *ttlStr = bk_utf8_slice(strings, stringsLen, d->title_off, d->title_len);
+        NSString *symStr = bk_utf8_slice(strings, stringsLen, d->symbol_off, d->symbol_len);
+        NSString *tipStr = bk_utf8_slice(strings, stringsLen, d->tooltip_off, d->tooltip_len);
+        NSString *itsStr = bk_utf8_slice(strings, stringsLen, d->items_off, d->items_len);
         BOOL disabled = (d->flags & BK_MTB_IFLAG_DISABLED) != 0u;
         BOOL prominent = (d->flags & BK_MTB_IFLAG_PROMINENT) != 0u;
         BOOL navItem = (d->flags & BK_MTB_IFLAG_NAVIGATIONAL) != 0u;

@@ -406,8 +406,8 @@
         node.tintColor = node.hasTint
             ? [NSColor colorWithSRGBRed:d->tint_r green:d->tint_g blue:d->tint_b alpha:d->tint_a]
             : nil;
-        node.label = bk_tb_str(strings, stringsLen, d->label_off, d->label_len);
-        node.symbol = bk_tb_str(strings, stringsLen, d->symbol_off, d->symbol_len);
+        node.label = bk_utf8_slice(strings, stringsLen, d->label_off, d->label_len);
+        node.symbol = bk_utf8_slice(strings, stringsLen, d->symbol_off, d->symbol_len);
         node.picture = nil;
         if (d->image_tex != 0u) {
             NSNumber *tex = @(d->image_tex);
@@ -415,7 +415,7 @@
             if (node.picture) pictures[tex] = node.picture;
         }
         node.badge = ((d->flags & BK_MSBL_IFLAG_HAS_BADGE) != 0u)
-            ? bk_tb_str(strings, stringsLen, d->badge_off, d->badge_len)
+            ? bk_utf8_slice(strings, stringsLen, d->badge_off, d->badge_len)
             : @"";
 
         // Preserve user's live expanded/collapsed state for existing sections
@@ -437,7 +437,7 @@
                 BKMacSidebarMenuEntry *me = [[BKMacSidebarMenuEntry alloc] init];
                 me.itemId = cm->item_id;
                 me.flags = cm->flags;
-                me.title = bk_tb_str(strings, stringsLen, cm->title_off, cm->title_len);
+                me.title = bk_utf8_slice(strings, stringsLen, cm->title_off, cm->title_len);
                 [marr addObject:me];
             }
             node.menuItems = marr;

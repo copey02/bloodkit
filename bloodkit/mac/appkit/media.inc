@@ -2,18 +2,6 @@
 // Real AppKit Hosted Liquid Glass Player Bar (#7, #8) & Modal Cover Header (Blocker 3, #12)
 // ----------------------------------------------------------------------------
 
-@interface BKFlippedView : NSView
-@end
-@implementation BKFlippedView
-- (BOOL)isFlipped { return YES; }
-@end
-
-static NSString *bk_slice_utf8(const uint8_t *buf, size_t len, uint32_t off, uint32_t slen) {
-    if (!buf || slen == 0 || (size_t)off + (size_t)slen > len) return @"";
-    NSString *s = [[NSString alloc] initWithBytes:buf + off length:slen encoding:NSUTF8StringEncoding];
-    return s ?: @"";
-}
-
 /// How far the bar's song has played: a thin line. With `onSeek` it can be dragged like a slider, and grows while the
 /// pointer is on it. What the app says is not shown while somebody drags.
 @interface BKMacBarProgressView : NSView
@@ -183,8 +171,6 @@ static NSString *bk_slice_utf8(const uint8_t *buf, size_t len, uint32_t off, uin
     NSString *_lastBtn2Lbl;
     uint32_t _lastArtworkTex;
 }
-
-- (BOOL)isFlipped { return YES; }
 
 - (instancetype)initWithHandle:(uint64_t)handle {
     self = [super initWithFrame:NSMakeRect(0, 0, 320, 54)];
@@ -441,8 +427,8 @@ static NSString *bk_slice_utf8(const uint8_t *buf, size_t len, uint32_t off, uin
         }
     }
 
-    NSString *title = bk_slice_utf8(strings, stringsLen, cfg->title_off, cfg->title_len);
-    NSString *sub = bk_slice_utf8(strings, stringsLen, cfg->subtitle_off, cfg->subtitle_len);
+    NSString *title = bk_utf8_slice(strings, stringsLen, cfg->title_off, cfg->title_len);
+    NSString *sub = bk_utf8_slice(strings, stringsLen, cfg->subtitle_off, cfg->subtitle_len);
     BOOL titleChanged = (!_lastTitle || ![_lastTitle isEqualToString:title]);
     BOOL subChanged = (!_lastSubtitle || ![_lastSubtitle isEqualToString:sub]);
     if (titleChanged) {
@@ -461,8 +447,8 @@ static NSString *bk_slice_utf8(const uint8_t *buf, size_t len, uint32_t off, uin
         _openBtn.accessibilityTitle = ax;
     }
 
-    NSString *art = bk_slice_utf8(strings, stringsLen, cfg->artwork_off, cfg->artwork_len);
-    NSString *ph = bk_slice_utf8(strings, stringsLen, cfg->placeholder_off, cfg->placeholder_len);
+    NSString *art = bk_utf8_slice(strings, stringsLen, cfg->artwork_off, cfg->artwork_len);
+    NSString *ph = bk_utf8_slice(strings, stringsLen, cfg->placeholder_off, cfg->placeholder_len);
     // The path too: a texture's number is used again for another picture.
     if (cfg->artwork_tex != _lastArtworkTex || !_lastArtwork || ![_lastArtwork isEqualToString:art]
         || !_lastPlaceholder || ![_lastPlaceholder isEqualToString:ph]) {
@@ -472,8 +458,8 @@ static NSString *bk_slice_utf8(const uint8_t *buf, size_t len, uint32_t off, uin
         [self showArtworkTexture:cfg->artwork_tex placeholder:ph];
     }
 
-    NSString *b1Sym = bk_slice_utf8(strings, stringsLen, cfg->btn1_sym_off, cfg->btn1_sym_len);
-    NSString *b1Lbl = bk_slice_utf8(strings, stringsLen, cfg->btn1_lbl_off, cfg->btn1_lbl_len);
+    NSString *b1Sym = bk_utf8_slice(strings, stringsLen, cfg->btn1_sym_off, cfg->btn1_sym_len);
+    NSString *b1Lbl = bk_utf8_slice(strings, stringsLen, cfg->btn1_lbl_off, cfg->btn1_lbl_len);
     if (!_lastBtn1Sym || ![_lastBtn1Sym isEqualToString:b1Sym]) {
         _lastBtn1Sym = b1Sym;
         NSImage *img = (b1Sym.length > 0) ? [NSImage imageWithSystemSymbolName:b1Sym accessibilityDescription:b1Lbl] : nil;
@@ -488,8 +474,8 @@ static NSString *bk_slice_utf8(const uint8_t *buf, size_t len, uint32_t off, uin
         _btn1.toolTip = b1Lbl;
     }
 
-    NSString *b2Sym = bk_slice_utf8(strings, stringsLen, cfg->btn2_sym_off, cfg->btn2_sym_len);
-    NSString *b2Lbl = bk_slice_utf8(strings, stringsLen, cfg->btn2_lbl_off, cfg->btn2_lbl_len);
+    NSString *b2Sym = bk_utf8_slice(strings, stringsLen, cfg->btn2_sym_off, cfg->btn2_sym_len);
+    NSString *b2Lbl = bk_utf8_slice(strings, stringsLen, cfg->btn2_lbl_off, cfg->btn2_lbl_len);
     if (!_lastBtn2Sym || ![_lastBtn2Sym isEqualToString:b2Sym]) {
         _lastBtn2Sym = b2Sym;
         NSImage *img = (b2Sym.length > 0) ? [NSImage imageWithSystemSymbolName:b2Sym accessibilityDescription:b2Lbl] : nil;
@@ -523,8 +509,6 @@ static NSString *bk_slice_utf8(const uint8_t *buf, size_t len, uint32_t off, uin
     CALayer *_sepLayer;
     NSString *_lastTitle;
 }
-
-- (BOOL)isFlipped { return YES; }
 
 - (instancetype)initWithHandle:(uint64_t)handle {
     self = [super initWithFrame:NSMakeRect(0, 0, 800, 56)];

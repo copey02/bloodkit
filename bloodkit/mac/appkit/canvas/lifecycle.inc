@@ -224,7 +224,6 @@
     free(_axStrings);
 }
 
-- (BOOL)isFlipped { return YES; }
 // AppKit gives the keyboard to any view that is clicked and takes it. The page takes it only if the click hits a list.
 - (BOOL)acceptsFirstResponder { return !_inSheet && (!_pageAsksForKeys || NSApp.currentEvent.type != NSEventTypeLeftMouseDown); }
 // Tab stops at the page for its list, and for its buttons only if the system's keyboard navigation is on.

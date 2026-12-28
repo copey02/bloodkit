@@ -748,14 +748,11 @@ static UIDatePickerMode bk_date_picker_mode(double v) {
     }
 
     // Recycle controls no longer emitted this frame (e.g. scrolled off-screen)
-    NSArray<NSNumber *> *allKeys = [_hostedControls.allKeys copy];
-    for (NSNumber *k in allKeys) {
-        if ([seen containsObject:k]) continue;
-        BKIOSHostedControlEntry *e = _hostedControls[k];
-        [self recycleHostedControlEntry:e];
-        [_hostedControls removeObjectForKey:k];
-        axChanged = YES;
-    }
+    if (bk_reconcile_dict(_hostedControls, seen, ^BOOL(id key, id value) {
+        (void)key;
+        [self recycleHostedControlEntry:(BKIOSHostedControlEntry *)value];
+        return YES;
+    })) axChanged = YES;
 
     if (axChanged) {
         _axDirty = YES;

@@ -65,31 +65,7 @@ void bk_app_wake_window(uint64_t handle) {
 }
 
 void bk_app_wake(void) {
-    // Thread-safe wakeup for background worker threads -> wakes NSApp nextEventMatchingMask immediately
-    dispatch_async(dispatch_get_main_queue(), ^{
-        for (int i = 0; i < BK_MAX_WINDOWS; i++) {
-            if (g_slots[i].in_use) {
-                BkEvent ev = {0};
-                ev.kind = BK_EV_WAKE;
-                ev.d = (uint32_t)g_slots[i].handle;
-                bk_slot_push_event(&g_slots[i], ev);
-                if (g_slots[i].canvas) [g_slots[i].canvas requestDisplayLinkWake:YES];
-                break;
-            }
-        }
-        if (g_app_initialized && NSApp) {
-            NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                             location:NSZeroPoint
-                                        modifierFlags:0
-                                            timestamp:0
-                                         windowNumber:0
-                                              context:nil
-                                              subtype:0
-                                                data1:0
-                                                data2:0];
-            if (ev) [NSApp postEvent:ev atStart:NO];
-        }
-    });
+    bk_app_wake_window(0);
 }
 
 void bk_dock_set_badge(const uint8_t *label, size_t label_len) {

@@ -283,10 +283,6 @@ uint32_t bk_texture_load_file_sized(uint64_t handle, const uint8_t *path, size_t
 
 static NSMutableDictionary<NSString *, dispatch_source_t> *g_mac_repeat_timers = nil;
 
-static NSString *bk_mac_timer_key(uint64_t handle, uint32_t timer_id) {
-    return [NSString stringWithFormat:@"%llu:%u", (unsigned long long)handle, timer_id];
-}
-
 static void bk_mac_repeat_timers_cancel_window(uint64_t handle) {
     if (!g_mac_repeat_timers || handle == 0) return;
     NSString *prefix = [NSString stringWithFormat:@"%llu:", (unsigned long long)handle];
@@ -308,7 +304,7 @@ void bk_repeat_timer_start(uint64_t handle, uint32_t timer_id, uint32_t interval
     if (handle == 0 || timer_id == 0) return;
     if (interval_ms < 16u) interval_ms = 16u;
     if (!g_mac_repeat_timers) g_mac_repeat_timers = [NSMutableDictionary dictionary];
-    NSString *key = bk_mac_timer_key(handle, timer_id);
+    NSString *key = bk_timer_key(handle, timer_id);
     dispatch_source_t old = g_mac_repeat_timers[key];
     if (old) {
         dispatch_source_cancel(old);
@@ -342,7 +338,7 @@ void bk_repeat_timer_start(uint64_t handle, uint32_t timer_id, uint32_t interval
 
 void bk_repeat_timer_stop(uint64_t handle, uint32_t timer_id) {
     if (!g_mac_repeat_timers) return;
-    NSString *key = bk_mac_timer_key(handle, timer_id);
+    NSString *key = bk_timer_key(handle, timer_id);
     dispatch_source_t t = g_mac_repeat_timers[key];
     if (t) {
         dispatch_source_cancel(t);
