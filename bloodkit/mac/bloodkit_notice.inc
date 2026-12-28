@@ -12,6 +12,26 @@ void bk_network_changed(void) {
 
 static char noticeKey;
 #if TARGET_OS_IPHONE
+// UIButton measures its title as one line. This one is as tall as the lines its title wraps to.
+@interface BKNoticeButton : UIButton
+@property (nonatomic) CGSize measured;
+@end
+
+@implementation BKNoticeButton
+- (CGSize)intrinsicContentSize {
+    CGSize size = [self.titleLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)];
+    CGFloat width = CGRectGetWidth(self.bounds);
+    if (width > 0 && width < size.width) size.height = [self.titleLabel sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)].height;
+    return self.measured = CGSizeMake(ceil(size.width), ceil(size.height));
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    // The width or the text size changed.
+    CGSize old = self.measured;
+    if (!CGSizeEqualToSize(old, self.intrinsicContentSize)) [self invalidateIntrinsicContentSize];
+}
+@end
+
 @interface BKNotice : UIStackView
 @property (nonatomic, strong) NSLayoutConstraint *barLimit;
 @property (nonatomic, strong) NSLayoutConstraint *keyboardLimit;
@@ -27,6 +47,15 @@ static char noticeKey;
 
 @implementation BKNotice
 #if TARGET_OS_IPHONE
+// Side by side, the largest text sizes would break a short message inside its words.
+- (void)textSizeChanged {
+    BOOL stacked = UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory);
+    self.axis = stacked ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+    self.alignment = stacked ? UIStackViewAlignmentFill : UIStackViewAlignmentCenter;
+    self.spacing = stacked ? 4 : 12;
+    self.layoutMargins = UIEdgeInsetsMake(stacked ? 12 : 4, 16, 4, 16);
+    ((UILabel *)self.arrangedSubviews.firstObject).textAlignment = stacked ? NSTextAlignmentCenter : NSTextAlignmentNatural;
+}
 - (void)layoutSubviews {
     [super layoutSubviews];
     self.layer.borderColor = [UIColor.separatorColor resolvedColorWithTraitCollection:self.traitCollection].CGColor;
@@ -102,9 +131,13 @@ static void bk_notice_sync(BkWindowSlot *slot) {
         NSLayoutYAxisAnchor *end = host == slot->window ? safe.bottomAnchor : host.keyboardLayoutGuide.topAnchor;
         NSLayoutConstraint *bottom = [notice.bottomAnchor constraintEqualToAnchor:end constant:-16];
         bottom.priority = UILayoutPriorityDefaultHigh;
+        // A message too long for the screen is cut off at its end.
+        NSLayoutConstraint *top = [notice.topAnchor constraintGreaterThanOrEqualToAnchor:safe.topAnchor constant:8];
+        top.priority = UILayoutPriorityRequired - 1;
         [NSLayoutConstraint activateConstraints:@[
             [notice.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
             bottom,
+            top,
             [notice.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24]
         ]];
     }
@@ -153,7 +186,6 @@ uint32_t bk_notice_show(uint64_t handle, uint32_t request_id, const uint8_t *mes
     BKNotice *notice = [BKNotice new];
     notice.handle = handle;
     notice.requestID = request_id;
-    notice.spacing = 12;
     notice.translatesAutoresizingMaskIntoConstraints = NO;
     NSString *announcement = [NSString stringWithFormat:@"%@. %@", text, title];
 #if TARGET_OS_IPHONE
@@ -164,23 +196,28 @@ uint32_t bk_notice_show(uint64_t handle, uint32_t request_id, const uint8_t *mes
     notice.layer.shadowOffset = CGSizeMake(0, 2);
     notice.backgroundColor = UIColor.secondarySystemBackgroundColor;
     notice.layer.cornerRadius = 14;
-    notice.alignment = UIStackViewAlignmentCenter;
     notice.layoutMarginsRelativeArrangement = YES;
-    notice.layoutMargins = UIEdgeInsetsMake(4, 16, 4, 16);
     UILabel *label = [UILabel new];
     label.text = text;
     label.numberOfLines = 0;
     label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     label.adjustsFontForContentSizeCategory = YES;
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [label setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh - 1 forAxis:UILayoutConstraintAxisVertical];
+    BKNoticeButton *button = [BKNoticeButton buttonWithType:UIButtonTypeSystem];
     [button setTitle:title forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    button.titleLabel.adjustsFontForContentSizeCategory = YES;
+    button.titleLabel.numberOfLines = 0;
+    button.titleLabel.textAlignment = NSTextAlignmentCenter;
     [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
-    [button setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    // Below the width of the screen, so that a long title wraps.
+    [button setContentCompressionResistancePriority:UILayoutPriorityRequired - 1 forAxis:UILayoutConstraintAxisHorizontal];
     [button addTarget:notice action:@selector(activateNotice:) forControlEvents:UIControlEventTouchUpInside];
 #else
     BKCanvasView *parent = slot->canvas;
     BOOL voiceOver = NSWorkspace.sharedWorkspace.isVoiceOverEnabled;
     notice.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    notice.spacing = 12;
     notice.alignment = NSLayoutAttributeCenterY;
     notice.edgeInsets = NSEdgeInsetsMake(10, 16, 10, 16);
     notice.wantsLayer = YES;
@@ -199,6 +236,8 @@ uint32_t bk_notice_show(uint64_t handle, uint32_t request_id, const uint8_t *mes
     [notice addArrangedSubview:button];
 #if TARGET_OS_IPHONE
     [notice.widthAnchor constraintLessThanOrEqualToConstant:520].active = YES;
+    [notice textSizeChanged];
+    [notice registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class] withAction:@selector(textSizeChanged)];
 #else
     [parent addSubview:notice];
     [notice refreshColors];

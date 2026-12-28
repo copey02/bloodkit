@@ -34,6 +34,7 @@
 #  20. the path snapshot, incoming URL, and notice action, replacement and expiry work while idle.
 #  21. a notice is on the topmost sheet or cover, where VoiceOver and a finger reach its action. It moves there when one
 #      opens, back when it closes, above the tab and player bars, and is let go when it is over.
+#      Its action grows with the text size, and is under the message at the accessibility sizes, also when the size changes.
 # It opens a window behind the others for about two and a half minutes.
 #   scripts/test-ios-host-catalyst.sh                 build and run
 #   scripts/test-ios-host-catalyst.sh --build-only D  only leave D/BKHostTest.app (run it with "-log FILE")
@@ -100,10 +101,10 @@ uint32_t bk_ios_app_tick(uint64_t app, uint64_t handle, double now) {
                 if (evs[i].c == 1) sawDone = YES;
                 else sawPreview = YES;
             }
-            if (evs[i].kind == BK_EV_ALERT_RESULT && evs[i].b >= 901 && evs[i].b <= 908) {
+            if (evs[i].kind == BK_EV_ALERT_RESULT && evs[i].b >= 901 && evs[i].b <= 910) {
                 noticeReplies++;
                 noticeActions += evs[i].a;
-                if (evs[i].a != (evs[i].b == 902 || evs[i].b == 904 || evs[i].b == 907)) failures++;
+                if (evs[i].a != (evs[i].b == 902 || evs[i].b == 904 || evs[i].b == 907 || evs[i].b >= 909)) failures++;
             }
             if (evs[i].kind == BK_EV_OPEN_URL) {
                 uint8_t buf[64] = {0};
@@ -1115,6 +1116,53 @@ static BOOL noticeAboveBars(void) {
     return !CGRectIntersectsRect(f, b) && CGRectGetMaxY(f) <= limit - 15.0;
 }
 static BOOL barNoticeExpired(void) { return !lastNotice && noticeOver(8, 3); }
+
+// Text size. An override on the window changes it for a notice that is already there.
+static void textSize(UIContentSizeCategory size) {
+    UIWindow *w = bk_slot_get(win)->window;
+    if (size) w.traitOverrides.preferredContentSizeCategory = size;
+    else [w.traitOverrides removeTrait:UITraitPreferredContentSizeCategory.class];
+}
+static BOOL noticeFits(BOOL stacked, UIContentSizeCategory size) {
+    UIView *notice = noticeView();
+    UIButton *button = find(notice, UIButton.class);
+    UILabel *label = nil;
+    for (UIView *v in notice.subviews) if ([v isKindOfClass:UILabel.class]) label = (UILabel *)v;
+    if (!label || !noticeReachable()) return NO;
+    UITraitCollection *traits = [UITraitCollection traitCollectionWithPreferredContentSizeCategory:size];
+    double body = [UIFont preferredFontForTextStyle:UIFontTextStyleBody compatibleWithTraitCollection:traits].pointSize;
+    CGRect l = label.frame, b = button.frame, t = button.titleLabel.frame;
+    CGSize title = [button.titleLabel sizeThatFits:CGSizeMake(b.size.width, CGFLOAT_MAX)];
+    fprintf(out, "notice %s, message %s, action %s, its title %s at %.1f pt of %.1f\n", NSStringFromCGRect(notice.frame).UTF8String,
+            NSStringFromCGRect(l).UTF8String, NSStringFromCGRect(b).UTF8String, NSStringFromCGRect(t).UTF8String,
+            button.titleLabel.font.pointSize, body);
+    return fabs(button.titleLabel.font.pointSize - body) < 0.1 && fabs(label.font.pointSize - body) < 0.1 &&
+        b.size.height >= 44.0 && CGRectContainsRect(notice.bounds, l) && CGRectContainsRect(notice.bounds, b) &&
+        CGRectContainsRect(CGRectInset(button.bounds, -1.0, -1.0), t) && t.size.height >= title.height - 1.0 &&
+        (stacked ? CGRectGetMinY(b) >= CGRectGetMaxY(l) : CGRectGetMinX(b) >= CGRectGetMaxX(l) && fabs(CGRectGetMidY(l) - CGRectGetMidY(b)) < 1.0);
+}
+static void standardNotice(void) { textSize(UIContentSizeCategoryLarge); showNotice(909); }
+static BOOL noticeInRow(void) { return noticeFits(NO, UIContentSizeCategoryLarge) && noticeView().frame.size.height < 60.0; }
+static void largestText(void) { textSize(UIContentSizeCategoryAccessibilityExtraExtraExtraLarge); }
+static BOOL noticeStacked(void) {
+    // "Removed" stays on one line.
+    UILabel *label = (UILabel *)noticeView().subviews.firstObject;
+    return noticeFits(YES, UIContentSizeCategoryAccessibilityExtraExtraExtraLarge) && label.frame.size.height < 1.5 * label.font.lineHeight;
+}
+static void standardText(void) { textSize(UIContentSizeCategoryLarge); }
+static void largestTextAndTap(void) { largestText(); after(0.4, ^{ tapNotice(); }); }
+static BOOL largeNoticeTapped(void) { return noticeOver(9, 4); }
+static void longNotice(void) {
+    NSString *text = [@"" stringByPaddingToLength:900 withString:@"The recording was removed. " startingAtIndex:0];
+    const char *action = "Put the recording back in the list where it was before, together with its notes and its cover";
+    if (!bk_notice_show(win, 910, (const uint8_t *)text.UTF8String, 900, (const uint8_t *)action, strlen(action))) failures++;
+}
+static BOOL longNoticeFits(void) {
+    UIButton *button = find(noticeView(), UIButton.class);
+    return noticeFits(YES, UIContentSizeCategoryAccessibilityExtraExtraExtraLarge) &&
+        button.titleLabel.frame.size.height > 1.5 * button.titleLabel.font.lineHeight;
+}
+static BOOL longNoticeTapped(void) { textSize(nil); return noticeOver(10, 5); }
 @interface TestURLContext : NSObject
 @property(nonatomic, strong) NSURL *URL;
 @end
@@ -1282,6 +1330,12 @@ static const Step steps[] = {
     { "the player title still opens the player", tapTitle, 0.5, 1, 40, onlyBody },
     { "a notice is above the player bar again after a cover", coverOverBars, 2.6, 1, 200, noticeAboveBars },
     { "that notice ends", rest, 3.5, 1, 60, barNoticeExpired },
+    { "a notice in one row at a standard text size", standardNotice, 0.6, 0, 60, noticeInRow },
+    { "the action goes under the message at the largest size", largestText, 0.6, 0, 60, noticeStacked },
+    { "and beside it again at a standard size", standardText, 0.6, 0, 60, noticeInRow },
+    { "a finger presses the action at the largest size", largestTextAndTap, 1.0, 1, 60, largeNoticeTapped },
+    { "a long message and action at the largest size", longNotice, 0.6, 0, 60, longNoticeFits },
+    { "a finger presses that action", tapNotice, 0.5, 1, 60, longNoticeTapped },
     { "a single canvas at root", singleRoot, 1.5, 1, 100, atSingleRoot },
     { "three pages install together on a single canvas", openThreePhone, 1.5, 1, 100, threePhone },
     { "a single canvas with two pages", useSinglePage, 1.5, 1, 100, stackDetail },
