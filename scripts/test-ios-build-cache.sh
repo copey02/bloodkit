@@ -1,5 +1,5 @@
 #!/bin/bash
-# Exercise the real dev build without installing or launching a simulator app.
+# Exercise the real dev and release builds without installing or launching a simulator app.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,9 +17,10 @@ header="vendor/bloodkit/ios/private/row types.h"
 touch "$header"
 
 build() {
-    local label="$1" expected="$2" count
-    /bin/bash -x scripts/build-ios.sh --app cache_test --name CacheTest --bundle-id dev.bloodkit.cachetest \
-        --sim --dev >"$TMP/log" 2>&1 || { tail -30 "$TMP/log"; exit 1; }
+    local label="$1" expected="$2" cache="$3" count
+    shift 3
+    /bin/bash -x scripts/build-ios.sh --app cache_test --name CacheTest --bundle-id dev.bloodkit.cachetest "$@" \
+        >"$TMP/log" 2>&1 || { tail -30 "$TMP/log"; exit 1; }
     # The final clang link always runs.
     count="$(grep -c '^+ xcrun .* clang .* -c ' "$TMP/log" || true)"
     if [[ "$count" != "$expected" ]] || { [[ "$expected" == 1 ]] && ! grep -q ' -c .*bloodkit_uikit.m' "$TMP/log"; }; then
@@ -27,18 +28,38 @@ build() {
         echo "FAIL: $label expected $expected host compiles, got $count"
         exit 1
     fi
+    [[ -d "build/$cache" ]] || { echo "FAIL: $label did not use its own cache directory build/$cache"; exit 1; }
     echo "PASS: $label (host compiles: $count)"
 }
 
-build "cold" 6
-dep=build/ios-sim/bloodkit_uikit.o.d
+dev_cache=ios-sim/host-cache/sim-iphonesimulator-dev
+build "dev cold" 6 "$dev_cache" --sim --dev
+dep="build/$dev_cache/bloodkit_uikit.o.d"
 grep -Fq 'private/row\ types.h' "$dep"
-build "unchanged" 0
+build "dev unchanged" 0 "$dev_cache" --sim --dev
 touch "$header"
-build "nested header changed, UIKit only" 1
+build "dev nested header changed, UIKit only" 1 "$dev_cache" --sim --dev
 touch vendor/bloodkit/ios/private/rows.inc
-build "included fragment changed, UIKit only" 1
+build "dev included fragment changed, UIKit only" 1 "$dev_cache" --sim --dev
 rm "$dep"
-build "missing depfile, UIKit only" 1
+build "dev missing depfile, UIKit only" 1 "$dev_cache" --sim --dev
 echo 'invalid' > "$dep"
-build "malformed depfile, UIKit only" 1
+build "dev malformed depfile, UIKit only" 1 "$dev_cache" --sim --dev
+
+release_cache=ios-sim/host-cache/sim-iphonesimulator
+build "release cold, separate cache" 6 "$release_cache" --sim
+[[ ! -e "build/ios-sim/CacheTest.app/Assets.car" ]] && ! grep -q 'actool' "$TMP/log" \
+    || { echo "FAIL: release ran actool without an accent or icon"; exit 1; }
+release_dep="build/$release_cache/bloodkit_uikit.o.d"
+grep -Fq 'private/row\ types.h' "$release_dep"
+build "release unchanged" 0 "$release_cache" --sim
+touch "$header"
+build "release nested header changed, UIKit only" 1 "$release_cache" --sim
+
+small_cache=ios-sim/host-cache/sim-iphonesimulator-small
+build "release --small cold, separate cache" 6 "$small_cache" --sim --small
+build "release --small unchanged" 0 "$small_cache" --sim --small
+
+device_cache=ios-device/host-cache/device-iphoneos
+build "device release cold, separate cache" 6 "$device_cache" --device
+build "device release unchanged" 0 "$device_cache" --device
