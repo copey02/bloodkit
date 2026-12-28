@@ -1270,12 +1270,12 @@ for platform in macOS Catalyst; do
     fi
     echo "Testing audio host on $platform"
     xcrun --sdk macosx clang -std=c23 -fobjc-arc -Wall -Wextra -Werror -I"$ROOT/bloodkit/mac" \
-        "${flags[@]}" -framework Foundation -framework AVFAudio -framework ImageIO -framework CoreGraphics "$TMP/test.m" -o "$TMP/test"
+        "${flags[@]}" -framework Foundation -framework AVFAudio -framework ImageIO -framework CoreGraphics -framework QuartzCore "$TMP/test.m" -o "$TMP/test"
     "$TMP/test" disable || status=1
     "$TMP/test" || status=1
     "$TMP/test" threads 3000 || { echo "FAIL: players used from several threads on $platform"; status=1; }
     xcrun --sdk macosx clang -std=c23 -fobjc-arc -g -fsanitize=thread -I"$ROOT/bloodkit/mac" \
-        "${flags[@]}" -framework Foundation -framework AVFAudio -framework ImageIO -framework CoreGraphics "$TMP/test.m" -o "$TMP/test-tsan"
+        "${flags[@]}" -framework Foundation -framework AVFAudio -framework ImageIO -framework CoreGraphics -framework QuartzCore "$TMP/test.m" -o "$TMP/test-tsan"
     "$TMP/test-tsan" threads 150 > "$TMP/tsan.txt" 2>&1 || { echo "FAIL: ThreadSanitizer on $platform"; grep -E 'SUMMARY|FAIL|lost' "$TMP/tsan.txt" | sort | uniq -c | head -8; status=1; }
     xcrun --sdk macosx clang -std=c23 -fobjc-arc -O2 -Wall -Wextra -Werror -Wno-c23-extensions \
         -I"$ROOT/bloodkit" -I"$ROOT/bloodkit/mac" "${flags[@]}" \

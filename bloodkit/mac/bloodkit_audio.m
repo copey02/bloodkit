@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <AVFAudio/AVFAudio.h>
 #import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #else
@@ -589,7 +590,7 @@ static void bk_artwork_loaded(uint64_t generation, BOOL remote, id artwork) {
         NSMutableDictionary<NSString *, id> *info = [g_publishedInfo mutableCopy];
         info[key] = artwork;
         // The center counts on from the moment it is told, so tell it where the song is by now.
-        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        NSTimeInterval now = CACurrentMediaTime();
         if (kElapsed && kRate) {
             double elapsed = [info[kElapsed] doubleValue] + (now - g_publishedAt) * [info[kRate] doubleValue];
             double duration = kDur ? [info[kDur] doubleValue] : 0.0;
@@ -778,7 +779,7 @@ void bk_now_playing_set(const uint8_t *title, size_t title_len,
             if (![artPath isEqualToString:g_artworkPath]) bk_artwork_change(artPath);
             if (g_artwork && kArtwork) info[kArtwork] = g_artwork;
             g_publishedInfo = info;
-            g_publishedAt = NSProcessInfo.processInfo.systemUptime;
+            g_publishedAt = CACurrentMediaTime();
             center.nowPlayingInfo = info;
             g_publishedCenter = center;
             center.playbackState = is_playing ? BK_MP_PLAYBACK_PLAYING : BK_MP_PLAYBACK_PAUSED;
