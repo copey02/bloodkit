@@ -32,7 +32,7 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-git-consumer.sh <version>    # Another installed Blood version
 
 # bk archive ios: input validation, archive replacement, privacy and stubbed export/upload. No Apple account, simulator or windows
-./scripts/test-ios-archive.sh               # Also an app without options, and awkward app names
+./scripts/test-ios-archive.sh               # Also plain builds, awkward names and a --small device link with HMAC and AES-GCM
 ./scripts/test-ios-archive.sh --quick       # One real archive and one with --small, as on pull requests
 
 # Needs a GPU, opens no window. Part of ./bin/bk check and CI
@@ -43,6 +43,7 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-ios-button-row-sim.sh --udid UDID  # Dynamic Type while the app runs
 
 # UIKit on this Mac
+./scripts/test-ios-host-catalyst.sh                 # Includes split collapse and compact multi-page navigation
 ./scripts/test-ios-tiled-jumps.sh --mac             # Long jumps with and without tiles
 ./scripts/test-ios-tiled-jumps.sh --mac --refresh   # Pull to refresh
 ./scripts/test-ios-tiled-jumps.sh --mac --pages     # Deletion, mixed content, tabs, and split view
@@ -69,6 +70,11 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-dev-git.sh              # An app that takes BloodKit from Git
 ```
 
+- The Catalyst host test adds two pages to a wide split detail. It also opens three pages from a compact root,
+  once with separate page surfaces and once with a single canvas. On the first main-queue turn after each change,
+  the full stack must be present with no transition in progress. Back reveals one page at a time after split
+  collapse and on the compact multi-surface stack. The test forces compact traits without simulating the iPhone Duo
+  hinge or the timing of a device resize.
 - Pass `--ref REV` to `test-ios-page-stack.sh`, `test-ios-form-look.sh`, `test-mac-scroll-together.sh`, or
   `test-mac-empty-state.sh` to compare an older revision.
 - `test-ios-page-stack.sh` also accepts `--reference` for UIKit alone.

@@ -18,12 +18,15 @@
 #  12. a list that gets shorter and lower at once, as when the phone is turned, keeps its place;
 #  13. the second column of a split view opens at its top with its large title, after a pop and when another row is picked, also
 #      while the last page still slides away, over a list that is scrolled, and after the window was made narrow.
+#      Folding keeps three detail pages in order and Back removes one at a time.
 #      A pop on an inactive tab waits for that tab, even across a fold or unfold, one event per page.
 #  14. while UIKit animates the size of a page (the phone is turned), the page is drawn at the size it has on screen.
 #  15. a row under the finger is grey as a whole, and round where its card is; a button in it leaves it as it is.
 #  16. disconnecting the scene closes the app once and releases the window slot.
 #  17. a player bar button and the bar around it each send just their own tap.
 #  18. the root controller allows upside-down portrait on iPad and excludes it on iPhone.
+#  19. compact multi-surface and single-canvas stacks install three pages above the root without a transition.
+#      Back on the multi-surface stack reveals each preceding page and then the original root.
 # It opens a window behind the others for about two minutes.
 #   scripts/test-ios-host-catalyst.sh                 build and run
 #   scripts/test-ios-host-catalyst.sh --build-only D  only leave D/BKHostTest.app (run it with "-log FILE")
@@ -57,7 +60,7 @@ static uint32_t ticks, wants, presses, commands;
 static unsigned barTaps, lastBarAction;
 static BOOL detailShown, ordinaryNav, replacing;
 static __weak UIViewController *returnSlot, *originalStack;
-static uint32_t tab, detailDepth;
+static uint32_t tab, detailDepth, phoneDepth;
 static unsigned pops;
 static void tabPage(void);
 static int failures;
@@ -90,6 +93,9 @@ uint32_t bk_ios_app_tick(uint64_t app, uint64_t handle, double now) {
                         if ([child isKindOfClass:ordinaryNav ? UINavigationController.class : UISplitViewController.class]) failures++;
                     if (tab != 0 || evs[i].a || evs[i].c != (ordinaryNav ? BK_ISPLIT_COL_SECONDARY : 0u)) failures++;
                     detailShown = replacing = NO;
+                } else if (ordinaryNav && page == tabPage && phoneDepth) {
+                    phoneDepth--;
+                    if (evs[i].c || evs[i].a != phoneDepth) failures++;
                 } else if (evs[i].c == BK_ISPLIT_COL_SECONDARY) {
                     if (detailDepth) {
                         detailDepth--;
@@ -675,16 +681,19 @@ static BOOL stillScrolled(void) { return detailShown && !split().isCollapsed && 
 
 // A delayed navigation callback belongs to the tab that went away.
 static __weak UINavigationController *firstList;
+static const uint8_t phoneTitles[] = "OneTwoThreeFour";
+static const BkHostedNavLevel phoneLevels[] = {
+    {.title_len = 3}, {.title_off = 3, .title_len = 3}, {.title_off = 6, .title_len = 5}, {.title_off = 11, .title_len = 4}
+};
 static void tabPage(void) {
     BkHostedBarsConfig cfg = {0};
     cfg.tab_flags = BK_HTAB_ENABLED | BK_HTAB_LIGHT_MODE;
     cfg.selected_tab = tab;
     BkHostedTabItem tabs[2] = {{.title_len = 3, .owner_token = 701},
                                {.tab_index = 1, .title_off = 3, .title_len = 3, .owner_token = 702}};
-    BkHostedNavLevel levels[2] = {{.title_len = 3}, {.title_off = 3, .title_len = 3}};
     if (ordinaryNav) cfg.nav_flags = BK_HNAV_ENABLED | BK_HNAV_LIGHT_MODE | BK_HNAV_MULTI_SURFACE;
-    bk_hosted_bars_sync(win, &cfg, levels, ordinaryNav ? (detailShown ? 2u : 1u) : 0u,
-                        NULL, 0, NULL, 0, tabs, 2, (const uint8_t *)"OneTwo", 6);
+    bk_hosted_bars_sync(win, &cfg, phoneLevels, ordinaryNav ? (detailShown ? 2u : phoneDepth + 1u) : 0u,
+                        NULL, 0, NULL, 0, tabs, 2, phoneTitles, sizeof(phoneTitles) - 1);
     if (ordinaryNav) {
         BkIOSSplitConfig none = {0};
         bk_ios_split_sync(win, &none, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
@@ -734,6 +743,64 @@ static BOOL keptDetailNarrow(void) { return firstTab() && split().isCollapsed &&
 static void pushDetails(void) { pops = 0; detailDepth = 2; draw(); }
 static BOOL threeDetails(void) { return keptDetailNarrow() && detail().viewControllers.count == 3; }
 static BOOL threePops(void) { return firstTab() && listShown() && pops == 3 && !detailDepth && !detailShown; }
+
+// Observe the first main-queue turn after the host applies its after-frame replacement (#38).
+// Waiting for the step to settle would hide an animated replacement that briefly reports fewer pages.
+static NSArray<UIViewController *> *installedPages;
+static BOOL replacingPages;
+static void reopenDetail(void) { pops = 0; showDetail(); }
+static void observeReplacement(UINavigationController *nav) {
+    UIViewController *root = nav.viewControllers.firstObject;
+    installedPages = nil;
+    bk_reduce_motion_set_override(0);  // Reduce Motion on this Mac would hide an animated replacement
+    inTick = ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            installedPages = nav.viewControllers;
+            replacingPages = nav.transitionCoordinator != nil;
+            bk_reduce_motion_set_override(-1);
+            if (!root || installedPages.firstObject != root) failures++;
+        });
+    };
+}
+static void openThreeWide(void) {
+    observeReplacement(detail());
+    pushDetails();
+}
+static BOOL threeWide(void) { return !replacingPages && keptDetailWide() && detailDepth == 2 && installedPages.count == 3; }
+static BOOL keptThree(void) { return threeDetails() && detailDepth == 2 && [detail().viewControllers isEqual:installedPages]; }
+static void backInDetail(void) { if (![detail() popViewControllerAnimated:YES]) failures++; }
+static BOOL backToSecond(void) {
+    return installedPages.count == 3 && pops == 1 && detailDepth == 1 && detailShown && detail().viewControllers.count == 2 &&
+           detail().visibleViewController == installedPages[1];
+}
+static BOOL backToFirst(void) {
+    BOOL ok = pops == 2 && !detailDepth && detailShown && detail().viewControllers.count == 1 &&
+              detail().visibleViewController == installedPages.firstObject;
+    installedPages = nil;
+    return ok;
+}
+
+static void openThreePhone(void) {
+    observeReplacement(stack());
+    pops = 0;
+    phoneDepth = 3;
+    draw();
+}
+static BOOL phoneAtDepth(unsigned depth) {
+    UINavigationController *nav = stack();
+    return !split() && nav.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassCompact &&
+           installedPages.count == 4 && phoneDepth == depth && pops == 3 - depth &&
+           nav.viewControllers.count == depth + 1 && nav.visibleViewController == installedPages[depth];
+}
+static BOOL threePhone(void) { return !replacingPages && phoneAtDepth(3); }
+static void backOnPhone(void) { if (![stack() popViewControllerAnimated:YES]) failures++; }
+static BOOL phoneSecond(void) { return phoneAtDepth(2); }
+static BOOL phoneFirst(void) { return phoneAtDepth(1); }
+static BOOL phoneRoot(void) {
+    BOOL ok = phoneAtDepth(0);
+    installedPages = nil;
+    return ok;
+}
 
 // A real tabs-only layout must release its page controllers. A tab that becomes a split must keep them until then.
 static void useStacks(void) { ordinaryNav = YES; showDetail(); }
@@ -790,10 +857,12 @@ static __weak id barManager;
 static void singlePage(void) {
     BkHostedBarsConfig cfg = {.nav_flags = BK_HNAV_ENABLED | BK_HNAV_LIGHT_MODE};
     if (dragging) { cfg.nav_flags |= BK_HNAV_INTERACTIVE_POP; cfg.swipe_back_progress = 0.4f; }
-    BkHostedNavLevel levels[2] = {{.title_len = 3}, {.title_off = 3, .title_len = 3}};
-    bk_hosted_bars_sync(win, &cfg, levels, 2, NULL, 0, NULL, 0, NULL, 0, (const uint8_t *)"OneTwo", 6);
+    bk_hosted_bars_sync(win, &cfg, phoneLevels, phoneDepth + 1u, NULL, 0, NULL, 0, NULL, 0,
+                        phoneTitles, sizeof(phoneTitles) - 1);
 }
-static void useSinglePage(void) { pops = 0; page = singlePage; draw(); }
+static void singleRoot(void) { pops = phoneDepth = 0; page = singlePage; draw(); }
+static BOOL atSingleRoot(void) { return !pops && stack().viewControllers.count == 1; }
+static void useSinglePage(void) { installedPages = nil; phoneDepth = 1; draw(); }
 static void beginPop(void) { barManager = stack().delegate; dragging = YES; draw(); }
 static BOOL draggingBack(void) {
     return [[barManager valueForKey:@"interactivePopActive"] boolValue] && [barManager valueForKey:@"interactivePop"] && !pops;
@@ -912,7 +981,12 @@ static const Step steps[] = {
     { "leave tab 0 alone", switchTabs, 1.5, 1, 100, noPop },
     { "unfolding keeps tab 1 on its detail", unfold, 1.5, 1, 100, otherTabWide },
     { "tab 0 keeps its detail on return while wide", returnToFirstTab, 1.5, 1, 100, keptDetailWide },
-    { "folding keeps tab 0 on its detail", fold, 1.5, 1, 100, keptDetailNarrow },
+    { "two more pages install together without a transition", openThreeWide, 1.5, 1, 100, threeWide },
+    { "folding keeps all three detail pages in order", fold, 1.5, 1, 100, keptThree },
+    { "Back from page three reveals page two", backInDetail, 1.5, 1, 100, backToSecond },
+    { "Back from page two reveals page one", backInDetail, 1.5, 1, 100, backToFirst },
+    { "Back from page one returns to the list", goBack, 1.5, 1, 100, threePops },
+    { "reopen tab 0 on its detail", reopenDetail, 1.5, 1, 100, keptDetailNarrow },
     { "switch tabs again", switchTabs, 1.5, 1, 100, noPop },
     { "back on inactive tab 0 while narrow", popInFirstTab, 0.5, 1, 60, noPop },
     { "tab 0 receives its pop once on return", returnToFirstTab, 1.0, 1, 100, onePop },
@@ -928,6 +1002,10 @@ static const Step steps[] = {
     { "pop in the inactive split", popInFirstTab, 0.5, 1, 60, noPop },
     { "Back survives replacement by one column", returnInOtherLayout, 1.5, 1, 100, deliveredOnce },
     { "the compact list stays at root", draw, 0.5, 1, 40, deliveredOnce },
+    { "three pages install together on the compact phone stack", openThreePhone, 1.5, 1, 100, threePhone },
+    { "phone Back reveals page two", backOnPhone, 1.5, 1, 100, phoneSecond },
+    { "phone Back reveals page one", backOnPhone, 1.5, 1, 100, phoneFirst },
+    { "phone Back returns to the root list", backOnPhone, 1.5, 1, 100, phoneRoot },
     { "push on the ordinary stack", showDetail, 1.5, 1, 100, stackDetail },
     { "switch to another ordinary stack", switchTabs, 1.5, 1, 100, otherStack },
     { "pop in the inactive stack", popInFirstTab, 0.5, 1, 60, otherStack },
@@ -938,6 +1016,8 @@ static const Step steps[] = {
     { "Play does not also open the player", tapPlay, 0.5, 1, 40, onlyPlay },
     { "Next does not also open the player", tapNext, 0.5, 1, 40, onlyNext },
     { "the player title still opens the player", tapTitle, 0.5, 1, 40, onlyBody },
+    { "a single canvas at root", singleRoot, 1.5, 1, 100, atSingleRoot },
+    { "three pages install together on a single canvas", openThreePhone, 1.5, 1, 100, threePhone },
     { "a single canvas with two pages", useSinglePage, 1.5, 1, 100, stackDetail },
     { "an interactive Back in progress", beginPop, 0.5, 1, 60, draggingBack },
     { "turning off navigation cancels it", stopHosting, 1.5, 1, 100, unhosted },
