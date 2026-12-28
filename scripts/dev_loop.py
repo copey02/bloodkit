@@ -11,10 +11,10 @@ failures and restarts doesn't matter.
 - The app and this loop talk through files in build/.dev/<platform>-<package>/state, see bloodkit/dev/bloodkit_dev.m.
 - When this process ends, however it ends, the lock is free (it is a flock) and the app quits by itself.
 """
-import argparse, fcntl, glob, json, os, plistlib, re, signal, subprocess, sys, time
+import argparse, fcntl, glob, json, os, plistlib, re, signal, stat, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bk_app import Stop, Workspace, app_settings, ignore_in_git, kit_folder, private_folder, read, remove
+from bk_app import Stop, Workspace, app_settings, ignore_in_git, kit_folder, private_folder, read
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOOK_EVERY = 0.15   # seconds between two looks at the sources
@@ -27,11 +27,59 @@ def say(text):
         pass  # the terminal is gone; the signal that says so is on its way
 
 
-def write(path, text):
-    """In one step: a reader sees the old text or the new one."""
-    with open(path + ".new", "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(path + ".new", path)
+class Folder:
+    """A folder that the loop writes to, held open. Its files are reached through it and not by their paths, so a link that
+    takes the place of the folder, or of one above it, is never followed: not while a build runs, and not at the end."""
+    def __init__(self, path):
+        self.path, self.fd = path, -1
+
+    def take(self):
+        """Opens the folder that is at the path now, by way of real folders only."""
+        fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in os.path.relpath(self.path, ROOT).split(os.sep):
+                above, fd = fd, os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(above)
+        except OSError:
+            os.close(fd)
+            raise
+        if self.fd >= 0:
+            os.close(self.fd)
+        self.fd = fd
+        for f in os.listdir(fd):  # the app opens its files by their paths
+            if stat.S_ISLNK(os.stat(f, dir_fd=fd, follow_symlinks=False).st_mode):
+                self.remove(f)
+
+    def open(self, name, mode):
+        def opener(name, flags):
+            return os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=self.fd)
+        return open(name, mode, opener=opener)
+
+    def read(self, name):
+        try:
+            with self.open(name, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+
+    def write(self, name, text):
+        """In one step: a reader sees the old text or the new one."""
+        self.remove(name + ".new")
+        with self.open(name + ".new", "xb") as f:
+            f.write(text.encode("utf-8", "replace"))
+        os.replace(name + ".new", name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+
+    def remove(self, name):
+        try:
+            os.unlink(name, dir_fd=self.fd)
+        except FileNotFoundError:
+            pass
+
+    def has(self, name):
+        try:
+            return stat.S_ISREG(os.stat(name, dir_fd=self.fd, follow_symlinks=False).st_mode)
+        except OSError:
+            return False
 
 
 def running(pid):
@@ -94,7 +142,7 @@ class MacApp:
     def __init__(self, opts):
         self.proc = None
 
-    def start(self, bundle, opts, env, log):
+    def start(self, bundle, opts, env, log, log_path):
         with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as f:
             binary = os.path.join(bundle, "Contents", "MacOS", plistlib.load(f)["CFBundleExecutable"])
         # In the background: the app must never come in front of the editor.
@@ -203,11 +251,11 @@ class SimulatorApp:
             raise Stop("simctl %s failed: %s" % (args[0], (out.stderr or out.stdout).strip()))
         return out.stdout
 
-    def start(self, bundle, opts, env, log):
+    def start(self, bundle, opts, env, log, log_path):
         self.bundle_id = opts.bundle_id
         self.simctl("install", self.udid, bundle)
         env = {"SIMCTL_CHILD_" + k: v for k, v in env.items()}
-        out = self.simctl("launch", "--terminate-running-process", "--stdout=" + log.name, "--stderr=" + log.name,
+        out = self.simctl("launch", "--terminate-running-process", "--stdout=" + log_path, "--stderr=" + log_path,
                           self.udid, self.bundle_id, env=dict(os.environ, **env))
         m = re.search(r": (\d+)", out)
         self.pid = int(m.group(1)) if m else 0
@@ -234,9 +282,8 @@ class Loop:
         self.dir = os.path.join(ROOT, "build", ".dev", "%s-%s" % (opts.platform, self.workspace.members[self.app_dir]))
         self.copy = os.path.join(self.dir, "copy")
         self.state = os.path.join(self.dir, "state")
+        self.files, self.state_files = Folder(self.dir), Folder(self.state)
         self.keep_inside()
-        self.log_path = os.path.join(self.dir, "app.log")
-        self.build_pid = os.path.join(self.dir, "build.pid")
         self.build = None       # the running build
         self.app = None         # the running app
         self.copied = {}
@@ -244,19 +291,17 @@ class Loop:
         self.lock()
         ignore_in_git(os.path.dirname(self.dir))
         self.end_old_build()
-        remove(self.file("error.txt"))
+        self.state_files.remove("error.txt")
         if opts.reset_state:
-            remove(self.file("state.json"))
+            self.state_files.remove("state.json")
         self.device = MacApp(opts) if opts.platform == "mac" else SimulatorApp(opts)
 
     def keep_inside(self):
         """What the loop writes stays in its own folders. Looked at around each build: they can become links at any time."""
         for name in ("copy", "state"):
             private_folder(ROOT, "build", ".dev", os.path.basename(self.dir), name)
-        for folder in (self.dir, self.state):
-            for f in os.listdir(folder):
-                if os.path.islink(os.path.join(folder, f)):
-                    os.remove(os.path.join(folder, f))
+        self.files.take()
+        self.state_files.take()
 
     def is_inside(self):
         try:
@@ -266,33 +311,30 @@ class Loop:
             say("error: %s" % e)  # nothing can be written for the app to show
             return False
 
-    def file(self, name):
-        return os.path.join(self.state, name)
-
     def look(self):
         """Every file the build uses, and those outside of the packages that its settings name."""
         o = self.opts
         return self.workspace.look([os.path.join(ROOT, "bk.json"), o.icon] + ([o.entitlements] if o.entitlements else []) + o.resource)
 
     def lock(self):
-        self.lock_file = open(os.path.join(self.dir, "lock"), "a+")
+        self.lock_file = self.files.open("lock", "a+")
         try:
             fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise Stop("dev.sh %s already runs for this app (process %s). Stop it with Ctrl+C in its terminal."
-                       % (self.opts.platform, read(self.lock_file.name).strip() or "unknown"))
+                       % (self.opts.platform, self.files.read("lock").strip() or "unknown"))
         self.lock_file.truncate(0)
         self.lock_file.write("%d\n" % os.getpid())
         self.lock_file.flush()
 
     def end_old_build(self):
         """A build outlives a loop that was killed the hard way, and two builds in one folder disturb each other."""
-        pid = read(self.build_pid).strip()
+        pid = self.files.read("build.pid").strip()
         if pid.isdigit():
             ps = subprocess.run(["ps", "-axo", "pgid=,command="], capture_output=True, text=True).stdout
             if any(l.split(None, 1)[0] == pid and self.copy in l for l in ps.splitlines() if l.strip()):
                 end_group(int(pid))
-        remove(self.build_pid)
+        self.files.remove("build.pid")
 
     def run(self):
         built = None
@@ -353,14 +395,16 @@ class Loop:
         try:
             self.device.stop()
             self.app = None
-            remove(self.file("ready"))
-            remove(self.file("error.txt"))
+            self.state_files.remove("ready")
+            self.state_files.remove("error.txt")
             self.log_read = 0
             env = {"BK_DEV_DIR": self.state, "BK_DEV_PID": str(os.getpid())}
             if os.environ.get("BK_DEV_WARN"):
                 env["BK_DEV_WARN"] = os.environ["BK_DEV_WARN"]
-            with open(self.log_path, "wb") as log:
-                self.device.start(self.bundle(), self.opts, env, log)
+            self.files.remove("app.log")
+            self.keep_inside()  # the simulator and the app take paths
+            with self.files.open("app.log", "xb") as log:
+                self.device.start(self.bundle(), self.opts, env, log, os.path.join(self.dir, "app.log"))
             self.app = self.device
         except (Stop, OSError) as e:
             say("could not start the app: %s" % e)
@@ -386,24 +430,25 @@ class Loop:
                 cmd += ["--resource", path]
             if o.background_audio:
                 cmd.append("--background-audio")
-        out_path = os.path.join(self.dir, "build.log")
-        with open(out_path, "wb") as out:
+        self.files.remove("build.log")
+        with self.files.open("build.log", "x+b") as out:
             self.build = subprocess.Popen(["/bin/bash"] + cmd, cwd=self.copy, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
-        write(self.build_pid, "%d\n" % self.build.pid)
-        while self.build.poll() is None:
-            self.watch_app()
-            time.sleep(0.05)
-        ok = self.build.returncode == 0
-        self.build = None
-        remove(self.build_pid)
-        return ok, read(out_path)
+            self.files.write("build.pid", "%d\n" % self.build.pid)
+            while self.build.poll() is None:
+                self.watch_app()
+                time.sleep(0.05)
+            ok = self.build.returncode == 0
+            self.build = None
+            self.files.remove("build.pid")
+            out.seek(0)
+            return ok, out.read().decode("utf-8", "replace")
 
     def show_error(self, out):
         out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out).replace(self.copy + "/", "")
         lines = [l.rstrip() for l in out.splitlines() if l.strip() and not re.match(r"\[\d/\d\] ", l)]
         place = re.search(r"[\w./-]+\.\w+:\d+:\d+", "\n".join(lines))
         if self.app:
-            write(self.file("error.txt"), "\n".join(([place.group(0)] if place else ["The build failed"]) + lines[:22]) + "\n")
+            self.state_files.write("error.txt", "\n".join(([place.group(0)] if place else ["The build failed"]) + lines[:22]) + "\n")
         say("BUILD FAILED. " + ("The app goes on running and shows the error." if self.app else "Nothing to start yet: fix it and save."))
         for l in lines:
             print("  " + l)
@@ -418,12 +463,12 @@ class Loop:
                 look_at = time.monotonic() + LOOK_EVERY
                 if stamps(self.look()) != stamps(seen):
                     return None
-            if os.path.exists(self.file("ready")):
+            if self.state_files.has("ready"):
                 say("ready in %.1f s (build %.1f s) %s" % (time.monotonic() - started, took, self.device.where))
                 self.watch_app()
                 return True
             if not self.watch_app():
-                if os.path.exists(self.file("state.json")):
+                if self.state_files.has("state.json"):
                     say("If it is the kept state that upsets it: start again with --reset-state.")
                 return False
             time.sleep(0.02)
@@ -436,7 +481,7 @@ class Loop:
             return False
         ended = self.app.ended()
         try:
-            with open(self.log_path, "rb") as f:
+            with self.files.open("app.log", "rb") as f:
                 f.seek(self.log_read)
                 text = f.read()
             self.log_read += len(text)
@@ -453,8 +498,8 @@ class Loop:
         if self.build:
             end_group(self.build.pid)
         self.device.stop()
-        remove(self.build_pid)
-        remove(self.file("error.txt"))
+        self.files.remove("build.pid")
+        self.state_files.remove("error.txt")
 
 
 def stamps(seen):

@@ -330,7 +330,7 @@ test_arguments() {
     expect "run ios background audio" 0 "[--run] [--background-audio]" bk run ios --background-audio
     # Exercise the dev loop twice with the argument-printing builder and no simulator.
     TMP="$TMP" /usr/bin/python3 -B - ios --background-audio <<'PY'
-import os, shutil, sys, tempfile
+import contextlib, io, os, shutil, subprocess, sys, tempfile
 from unittest.mock import patch
 sys.path.insert(0, "scripts")
 import dev_loop
@@ -344,12 +344,23 @@ def rebuild(loop):
         assert "[--background-audio]" in dev_loop.read(loop.dir + "/build.log")
     # A folder of the loop that becomes a link between two saves leads nowhere: nothing outside is read, written or deleted.
     outside = tempfile.mkdtemp(dir=os.environ["TMP"])
-    for path in ("mine", "ready", "error.txt", "state.json", "copy/mine", "copy/args_app/src/mine.blood", "state/ready"):
+    names = ("ready", "error.txt", "state.json", "build.pid", "build.log", "app.log", "lock")
+    for path in ("mine", "copy/mine", "copy/args_app/src/mine.blood") + names + tuple("state/" + n for n in names):
         os.makedirs(os.path.dirname(os.path.join(outside, path)), exist_ok=True)
-        dev_loop.write(os.path.join(outside, path), "mine")
+        with open(os.path.join(outside, path), "w") as f:
+            f.write("mine")
     before = contents(outside)
     build = os.path.join(dev_loop.ROOT, "build")
-    for folder in (loop.copy, loop.state, loop.dir, os.path.dirname(loop.dir), build):
+    folders = (loop.copy, loop.state, loop.dir, os.path.dirname(loop.dir), build)
+    @contextlib.contextmanager
+    def swapped(folder):
+        os.rename(folder, folder + ".aside")
+        os.symlink(outside, folder)
+        yield
+        assert contents(outside) == before, folder
+        os.remove(folder)
+        os.rename(folder + ".aside", folder)
+    for folder in folders:
         os.rename(folder, folder + ".aside")
         os.symlink(outside, folder)
         assert loop.make(loop.look()) is False
@@ -374,20 +385,64 @@ def rebuild(loop):
     assert contents(outside) == before
     os.remove(loop.state)
     os.rename(loop.state + ".aside", loop.state)
+    # When a build ends: its number and its log are those in the loop's own folder
+    real_write = dev_loop.Folder.write
+    for folder in folders:
+        with swapped(folder):  # undone, and done again when the build ends
+            os.remove(folder)
+            os.rename(folder + ".aside", folder)
+            def swap_when_done(self, name, text):
+                real_write(self, name, text)
+                if name == "build.pid":
+                    loop.build.wait()  # done, but the loop hasn't seen it yet
+                    os.rename(folder, folder + ".aside")
+                    os.symlink(outside, folder)
+            with patch.object(dev_loop.Folder, "write", swap_when_done):
+                ok, out = loop.run_build()
+            assert "mine" not in out and "[--background-audio]" in out, out
+            assert os.path.islink(folder)
+        assert not os.path.exists(loop.dir + "/build.pid")
+    # What the app prints, and the end of the loop with a build that still runs
+    for folder in folders + (os.path.join(loop.dir, "app.log"),):
+        loop.app, loop.log_read = loop.device, 0
+        loop.build = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        with loop.files.open("app.log", "wb") as f:
+            f.write(b"from the app")
+        loop.files.write("build.pid", "1")
+        loop.state_files.write("error.txt", "a mistake")
+        link = os.path.join(outside, "app.log") if folder.endswith("app.log") else outside
+        os.rename(folder, folder + ".aside")
+        os.symlink(link, folder)
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            assert loop.watch_app()
+        assert "mine" not in printed.getvalue(), folder
+        assert folder.endswith("app.log") or printed.getvalue() == "from the app", folder
+        loop.close()
+        assert loop.build.poll() is not None or loop.build.wait(5) is not None
+        assert contents(outside) == before, folder
+        os.remove(folder)
+        os.rename(folder + ".aside", folder)
+        assert not os.path.exists(loop.dir + "/build.pid") and not os.path.exists(loop.state + "/error.txt"), folder
+        loop.build = loop.app = None
     # A copy that was thrown away is made again, whatever was copied before
     shutil.rmtree(loop.copy)
     assert loop.make(loop.look())
     assert os.path.isfile(os.path.join(loop.copy, "args_app", "src", "state.blood"))
+    # Left as it is for the end of main()
+    os.rename(loop.dir, loop.dir + ".aside")
+    os.symlink(outside, loop.dir)
+    ended.append(lambda: contents(outside) == before)
     return 0
 
+ended = []
 with patch.object(dev_loop, "SimulatorApp") as device, patch.object(dev_loop.Loop, "wait_for_frame", return_value=True), \
      patch.object(dev_loop.Loop, "run", rebuild):
     device.return_value.where = "in the test fixture"
     device.return_value.ended.return_value = None
-    sys.exit(dev_loop.main())
+    assert dev_loop.main() == 0 and ended[0]()
 PY
     echo "ok    dev loop forwards background audio on first build and rebuild"
-    echo "ok    dev loop leaves what is outside alone when its folders become links between saves"
+    echo "ok    dev loop leaves what is outside alone when its folders become links, between saves, during a build and at its end"
     expect "shaders" 0 "compile-metallib.sh [--bloodkit-dir] [$app/vendor/bloodkit]" bk shaders
     expect "app: run mac" 0 "[--app] [$app/args_app] [--name] [Args App] [--bundle-id] [com.example.args] [--run] [--accent] [8B3DFF]" \
         bk run mac --accent 8B3DFF

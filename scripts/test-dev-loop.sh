@@ -254,7 +254,8 @@ def sleep(seconds):
     if now[0] > 110.0: open(ready, "w").close()
 class Clock: monotonic = staticmethod(lambda: now[0]); sleep = staticmethod(sleep)
 class Loop:
-    file, watch_app, look = (lambda self, name: ready), (lambda self: True), (lambda self: {})
+    watch_app, look = (lambda self: True), (lambda self: {})
+    class state_files: has = staticmethod(lambda name: name == "ready" and os.path.exists(ready))
     class device: where = "in a slow simulator"
 dev_loop.time = Clock
 # Built in 3 s and started 97 s later. The first frame comes 10 s after that.
