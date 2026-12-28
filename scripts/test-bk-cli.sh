@@ -6,8 +6,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
-TMP="$(cd "$(mktemp -d /tmp/bk_cli_test.XXXXXX)" && pwd -P)"
-trap 'rm -rf "$TMP"' EXIT
+. "$ROOT/scripts/lib-local-lock.sh"
+bk_heavy_lock test-bk-cli.sh
+TMP="$(mktemp -d /tmp/bk_cli_test.XXXXXX)"; TMP="$(cd "$TMP" && pwd -P)"
+trap 'rm -rf "$TMP"; bk_heavy_unlock' EXIT
 export BLOOD_CACHE_DIR="$TMP/blood-cache"
 APP="$TMP/my apps/field-notes"  # with a space, as people have them
 COMMANDS="new dev build run look archive test check doctor shaders version"
@@ -108,7 +110,7 @@ test_repo() {
     expect "doctor" 0 "0 failed" bk doctor
     # Hands over to dev.sh, which wants to know the app
     expect "dev in the repository, mac by default" 1 "Name it with --app" bk dev
-    expect "check --headless" 0 "bk check: all 13 passed." bk check --headless
+    expect "check --headless" 0 "bk check: all 14 passed." bk check --headless
     cd bloodkit/src
     expect "test from a folder further down" 0 "failed=0" bk test
 }
@@ -337,6 +339,47 @@ Run './bin/bk shaders'" "$compile" --check
   compiled shaders" bk check
 }
 
+# The repository's shaders come from one Metal compiler, and an app's from any. With an xcrun that compiles nothing.
+test_metal_version() {
+    local repo="$TMP/metal" kit="$TMP/metal/bloodkit" compile=./scripts/compile-metallib.sh
+    mkdir -p "$repo/scripts" "$repo/tools" "$kit/"{shaders,mac,ios}
+    cd "$repo"
+    cp "$ROOT/scripts/compile-metallib.sh" scripts/
+    touch scripts/new-app.sh
+    echo source > bloodkit/shaders/liquid_glass.metal
+    echo 1.2.3 > bloodkit/shaders/metal-version.txt
+    cat > tools/xcrun <<'EOF'
+#!/bin/bash
+case "$*" in
+    "metal --version") echo "Apple metal version 9.8 (metalfe-$FAKE_METAL)" ;;
+    *--show-sdk-path*) [[ -z "${NO_IOS:-}" ]] ;;
+    *) echo "made by $FAKE_METAL" > "${!#}" ;;
+esac
+EOF
+    chmod +x tools/xcrun
+    export PATH="$repo/tools:$PATH" FAKE_METAL=1.2.3
+    expect "repository: shaders with the recorded compiler" 0 "Compiled" "$compile"
+    export FAKE_METAL=9.8.7
+    expect "repository: --check with another compiler" 0 "" "$compile" --check
+    expect "repository: shaders with another compiler" 1 "has Metal compiler 9.8.7, but CI and the committed shaders use 1.2.3" "$compile"
+    expect "repository: how to upgrade" 1 "BK_UPDATE_METAL_VERSION=1 ./bin/bk shaders" "$compile"
+    expect "repository: it wrote nothing" 0 "made by 1.2.3" cat bloodkit/mac/shaders.metallib
+    expect "repository: upgrade without the iOS SDKs" 0 "not updated" env -u CI NO_IOS=1 BK_UPDATE_METAL_VERSION=1 "$compile"
+    expect "repository: that is no upgrade" 0 1.2.3 cat bloodkit/shaders/metal-version.txt
+    expect "repository: upgrade" 0 "Compiled" env BK_UPDATE_METAL_VERSION=1 "$compile"
+    expect "repository: upgrade is recorded" 0 9.8.7 cat bloodkit/shaders/metal-version.txt
+    expect "repository: --check after the upgrade" 0 "" "$compile" --check
+    : > bloodkit/shaders/metal-version.txt
+    expect "repository: --check with an empty version" 1 "must hold the version of the Metal compiler" "$compile" --check
+    rm bloodkit/shaders/metal-version.txt
+    expect "repository: --check without a version" 1 "must hold the version of the Metal compiler" "$compile" --check
+    expect "repository: shaders without a version" 1 "use an unknown one" "$compile"
+    rm scripts/new-app.sh
+    expect "app: --check of an older BloodKit" 0 "" "$compile" --check
+    echo 1.2.3 > bloodkit/shaders/metal-version.txt
+    expect "app: shaders with another compiler" 0 "Warning: BloodKit's shaders were compiled by Metal 1.2.3, and this Mac has 9.8.7" "$compile"
+}
+
 # What each command hands over, with scripts that only print it, so nothing starts.
 test_arguments() {
     local f app="$TMP/args-app" repo="$TMP/args-repo"
@@ -348,7 +391,7 @@ test_arguments() {
     cp "$ROOT/workspace.blood" "$repo/"
     touch "$repo/bloodkit/package.blood"
     for f in new-app.sh compile-metallib.sh build-mac.sh build-ios.sh test-mac-one.sh test-mac-rest-memory.sh \
-        test-event-dispatch.py test-text-wrapping.sh test-worker.sh test-player.sh test-together.sh test-ios-build-cache.sh \
+        test-event-dispatch.py test-privacy-apis.py test-text-wrapping.sh test-worker.sh test-player.sh test-together.sh test-ios-build-cache.sh \
         test-ios-host-catalyst.sh test-ios-tiled-jumps.sh test-ios-form-look.sh test-iphone-row-polish.sh \
         test-dev-host-dirfd.sh "${mac_hosts[@]}" "${ios_hosts[@]}"; do
         print_arguments "$repo/scripts/$f"
@@ -524,6 +567,7 @@ PY
         expect "repository: test $f" 0 "blood [test] [$f]" bk check --headless
     done
     expect "repository: event dispatch" 0 "PASS  test-event-dispatch.py" bk check --headless
+    expect "repository: privacy APIs" 0 "PASS  test-privacy-apis.py" bk check --headless
     expect "repository: text wrapping" 0 "PASS  test-text-wrapping.sh" bk check --headless
     expect "repository: dev host" 0 "PASS  test-dev-host-dirfd.sh" bk check --headless
     expect "repository: check --mac" 0 "bk check: all 17 passed." bk check --mac
@@ -536,7 +580,7 @@ PY
         expect "repository: Mac $f" 0 $'\n'"$f"$'\n' bk check --mac
         expect "repository: Catalyst $f" 0 "$f [--ios]" bk check --ios
     done
-    expect "repository: check --all" 0 "bk check: all 43 passed." bk check --all
+    expect "repository: check --all" 0 "bk check: all 44 passed." bk check --all
     echo 'exit 3' >> scripts/test-mac-one.sh
     expect "repository: a test that fails" 1 "FAIL  test-mac-one.sh" bk check --mac
 }
@@ -1273,7 +1317,7 @@ print_arguments() {
 
 # None of them shares a workspace with another, so they run at the same time.
 PIDS=()
-for t in test_usage test_arguments test_settings test_git_app test_simulators test_look test_repo test_app test_app_names test_package_names test_broken_app; do
+for t in test_usage test_arguments test_settings test_git_app test_simulators test_look test_repo test_app test_app_names test_package_names test_broken_app test_metal_version; do
     ( "$t" ) > "$TMP/$t.out" 2>&1 &
     PIDS+=($!)
 done

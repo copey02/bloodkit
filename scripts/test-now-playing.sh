@@ -4,8 +4,10 @@
 #   ./scripts/test-now-playing.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib-local-lock.sh"
+bk_heavy_lock test-now-playing.sh
 WS="$(mktemp -d /tmp/bk_now.XXXXXX)"; WS="$(cd "$WS" && pwd -P)"
-trap 'rm -rf "$WS" "$WS.cache"' EXIT
+trap 'rm -rf "$WS" "$WS.cache"; bk_heavy_unlock' EXIT
 export BLOOD_CACHE_DIR="$WS.cache" # Blood rejects a cache inside the workspace
 mkdir -p "$WS/nowplaying/src"
 cp -R "$ROOT/bloodkit" "$ROOT/scripts" "$WS/"
