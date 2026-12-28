@@ -18,30 +18,46 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+### Upgrading from 0.4.0
+
+This release has no breaking changes. Blood stays at 0.0.25 and the minimum iOS version stays at 17.4.
+
+To use `bk.json`, `--framework`, `--resource`, layered `.icon` files and the improvements to `bk dev` and `gen-entry.sh`,
+copy the updated `bin/bk` and `scripts/` files into your app. Optionally refresh `AGENTS.md`, `docs/API.md` and
+`skills/bloodkit/SKILL.md`. You can also run `./bin/bk new` from v0.5.0 and copy `bk.json` and the scripts you need
+from the generated app.
+
 ### Added
 
 - 2026-12-27: Accept `--framework NAME`, `--resource PATH` and a layered `--icon App.icon` from Icon Composer in
-  `bk build ios`, `bk run ios` and `bk archive ios`.
+  `bk build ios`, `bk run ios` and `bk archive ios` (#39)
 - 2026-12-27: Add `bk.json`, one file for an app's name, bundle ID, icon, accent color, frameworks, resources, entitlements
   and background audio. `bk dev`, `run`, `build` and `archive` all read it, and `bk new` writes it in place of
   `scripts/run-mac.sh` and `scripts/run-ios.sh`. Apps without one keep using those scripts. When you copy new scripts into
-  an app, `scripts/bk_app.py` belongs with them.
+  an app, `scripts/bk_app.py` belongs with them (#42)
 - 2026-12-27: Add `--bloodkit DIR` to `bk dev`, `bk run` and `bk build`, to try a local BloodKit clone in an app without
-  changing the app's files. `bk dev` also reloads when the clone is saved.
-- 2026-12-27: Let `bk` work in an app that takes BloodKit from Git, and let `bk dev ios` take `--framework` and `--resource`.
-- 2026-12-27: Check in `bk check` and CI that both hosts account for every native event and that event and effect IDs
-  match and stay unique. `bk dev` also warns once per window about an event kind it doesn't know.
+  changing the app's files. `bk dev` also reloads when the clone is saved (#42)
+- 2026-12-27: Support Git dependencies on BloodKit in `bk` and accept `--framework` and `--resource` in `bk dev ios` (#42)
+- 2026-12-27: Check in `bk check` and CI that both hosts account for every native event and that event and `UI_FX_*` IDs
+  match and stay unique. `bk dev` also warns once per window about an event kind it doesn't know (#50)
 
 ### Changed
 
+- 2026-12-27: Run CI on one macOS runner and select expensive pull request checks by changed path (#46)
 - 2026-12-27: Document how to share C and Objective-C sources with `common: Link`, and how iOS sandbox paths, backups and
-  the flat app bundle work. The agent guides now start UI work with `bk dev`. Part of #36
+  the flat app bundle work. The agent guides now start UI work with `bk dev`. Part of #36 (#50)
 
 ### Fixed
 
+- 2026-12-27: Use an absolute output path in `accent-color.sh` so parallel builds write assets to the right
+  bundle (#39)
+- 2026-12-27: Harden `bk dev` reloads in `dev_loop.py` by replacing files atomically and avoiding symlinks in
+  private build folders (#42)
 - 2026-12-27: Say where app sources belong when `<pkg>/src/` is missing or has no `.blood` files, instead of failing in
-  `gen-entry.sh` without a useful path. Part of #36
-- 2026-12-27: Fix a race in `test-text-wrapping.sh` that could fail the test on a busy Mac.
+  `gen-entry.sh` without a useful path. Part of #36 (#50)
+- 2026-12-27: Fix a race in `text_wrapping.m` that could fail the test on a busy Mac (#50)
 
 ## [0.4.0] - 2026-12-27
 
