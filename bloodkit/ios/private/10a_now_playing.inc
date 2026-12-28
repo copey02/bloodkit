@@ -378,6 +378,7 @@ static __weak BKIOSNowPlayingView *g_now_view;
     UIView *_words, *_times, *_transport, *_volumeRow, *_items; // the groups that arrive one after the other
     NSMutableArray<UIView *> *_itemViews;
     CGRect _artPlace;
+    NSString *_noteText, *_noteButton;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -577,25 +578,41 @@ static __weak BKIOSNowPlayingView *g_now_view;
     _elapsed.textColor = _left.textColor = [UIColor colorWithWhite:1.0 alpha:a];
 }
 
+/// The note and its button on one line, or the button on a line of its own under a note that needs the room.
+- (CGSize)fitNote:(CGFloat)wide height:(CGFloat)high {
+    NSDictionary *plain = @{ NSFontAttributeName: [self font:14.0 weight:UIFontWeightMedium style:UIFontTextStyleSubheadline], NSForegroundColorAttributeName: UIColor.whiteColor };
+    NSDictionary *bold = @{ NSFontAttributeName: [self font:14.0 weight:UIFontWeightBold style:UIFontTextStyleSubheadline], NSForegroundColorAttributeName: UIColor.whiteColor };
+    CGFloat room = wide - 32.0;
+    BOOL two = _noteButton.length && [_noteText sizeWithAttributes:plain].width + [[@"   " stringByAppendingString:_noteButton] sizeWithAttributes:bold].width > room;
+    NSMutableAttributedString *t = [[NSMutableAttributedString alloc] initWithString:_noteText attributes:plain];
+    if (_noteButton.length) [t appendAttributedString:[[NSAttributedString alloc] initWithString:[two ? @"\n" : @"   " stringByAppendingString:_noteButton] attributes:bold]];
+    UIButtonConfiguration *cfg = _note.configuration;
+    if (![cfg.attributedTitle isEqualToAttributedString:t]) { cfg.attributedTitle = t; _note.configuration = cfg; }
+    CGSize s = [t boundingRectWithSize:CGSizeMake(room, CGFLOAT_MAX) options:NSStringDrawingUsesLineFragmentOrigin context:nil].size;
+    return CGSizeMake(fmin(wide, ceil(s.width) + 34.0), fmin(high, fmax(36.0, ceil(s.height) + 18.0)));
+}
+
 - (void)showNote:(NSString *)note button:(NSString *)button {
     _note.accessibilityLabel = button.length ? [NSString stringWithFormat:@"%@, %@", note, button] : note;
     BOOL show = note.length > 0;
     if (show) {
-        NSMutableAttributedString *t = [[NSMutableAttributedString alloc] initWithString:note attributes:@{
-            NSFontAttributeName: [self font:14.0 weight:UIFontWeightMedium style:UIFontTextStyleSubheadline], NSForegroundColorAttributeName: UIColor.whiteColor }];
-        if (button.length) [t appendAttributedString:[[NSAttributedString alloc] initWithString:[@"   " stringByAppendingString:button] attributes:@{
-            NSFontAttributeName: [self font:14.0 weight:UIFontWeightBold style:UIFontTextStyleSubheadline], NSForegroundColorAttributeName: UIColor.whiteColor }]];
-        UIButtonConfiguration *cfg = nil;
+        _noteText = [note copy];
+        _noteButton = [button copy];
+        if (!_note.configuration) {
+            UIButtonConfiguration *cfg = nil;
 #if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
-        if (@available(iOS 26.0, *)) cfg = [UIButtonConfiguration glassButtonConfiguration];
+            if (@available(iOS 26.0, *)) cfg = [UIButtonConfiguration glassButtonConfiguration];
 #endif
-        if (!cfg) { cfg = [UIButtonConfiguration filledButtonConfiguration]; cfg.baseBackgroundColor = [UIColor colorWithWhite:0.0 alpha:0.6]; }
-        cfg.attributedTitle = t;
-        cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-        cfg.contentInsets = NSDirectionalEdgeInsetsMake(9, 16, 9, 16);
-        cfg.titleLineBreakMode = NSLineBreakByTruncatingTail;
-        _note.configuration = cfg;
+            if (!cfg) { cfg = [UIButtonConfiguration filledButtonConfiguration]; cfg.baseBackgroundColor = [UIColor colorWithWhite:0.0 alpha:0.6]; }
+            cfg.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+            cfg.background.cornerRadius = 18.0;
+            cfg.titleAlignment = UIButtonConfigurationTitleAlignmentCenter;
+            cfg.contentInsets = NSDirectionalEdgeInsetsMake(9, 16, 9, 16);
+            cfg.titleLineBreakMode = NSLineBreakByWordWrapping;
+            _note.configuration = cfg;
+        }
         _note.userInteractionEnabled = button.length > 0;
+        [self setNeedsLayout];
     }
     if (show == !_note.hidden) return;
     if (show) { _note.hidden = NO; _note.alpha = 0.0; _note.transform = CGAffineTransformMakeScale(0.7, 0.7); [self setNeedsLayout]; [self layoutIfNeeded]; }
@@ -1010,8 +1027,10 @@ enum { BK_NOW_SMALL = 48 };
     _grabber.bounds = CGRectMake(0, 0, 120.0, 32.0);
     _grabber.center = CGPointMake(CGRectGetMidX(b), area.origin.y + 10.0);
     [_grabber viewWithTag:1].center = CGPointMake(60.0, 16.0);
-    CGSize ns = [_note sizeThatFits:CGSizeMake(side - 24.0, 60.0)];
-    _note.bounds = CGRectMake(0, 0, fmin(ns.width, side - 24.0), fmax(36.0, ns.height));
+    if (_noteText.length) {
+        CGSize ns = [self fitNote:side - 24.0 height:side - 28.0];
+        _note.bounds = CGRectMake(0, 0, ns.width, ns.height);
+    }
     _note.center = CGPointMake(CGRectGetMidX(_artPlace), CGRectGetMaxY(_artPlace) - _note.bounds.size.height * 0.5 - 14.0);
 
     CGFloat px = self.window ? self.window.screen.scale : self.traitCollection.displayScale;
