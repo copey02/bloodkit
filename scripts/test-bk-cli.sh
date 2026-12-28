@@ -268,6 +268,30 @@ test_app_names() {
     codesign --verify --strict "build/ios-sim/$renamed.app"
 }
 
+# The names that packages in a workspace can have, which the private copy of an app takes over.
+test_package_names() {
+    local app="$TMP/packages" name
+    export PATH="$HOME/.blood/bin:$PATH"
+    "$ROOT/scripts/new-app.sh" Packages com.example.packages "$app" > /dev/null
+    cd "$app"
+    mkdir -p extra/src
+    sed -i '' 's|members: \["|members: ["extra", "|' workspace.blood
+    copy() { python3 "$ROOT/scripts/bk_app.py" copy "$app" ios "$app/vendor/bloodkit"; }
+    package() {  # package <name>
+        printf 'Package {\n    name: "%s"\n}\n' "$1" > extra/package.blood
+    }
+    for name in shots packages.shots packages.shots.wide_2; do
+        package "$name"
+        printf 'namespace %s\n\npub fn seven() -> u64 { 7u64 }\n' "$name" > extra/src/seven.blood
+        expect "package $name: copy" 0 "build/.local/ios" copy
+        (cd build/.local/ios && expect "package $name: Blood takes the copy" 0 "ok: check" blood check)
+    done
+    for name in .. . .shots shots. packages..shots packages/shots ../shots "two words" 2shots packages.2shots -shots; do
+        package "$name"
+        expect "package '$name'" 1 "extra/package.blood: '$name' is no name for a package" copy
+    done
+}
+
 # The check finds what is wrong with an app's BloodKit.
 test_broken_app() {
     local kit="$TMP/broken/vendor/bloodkit"
@@ -1249,7 +1273,7 @@ print_arguments() {
 
 # None of them shares a workspace with another, so they run at the same time.
 PIDS=()
-for t in test_usage test_arguments test_settings test_git_app test_simulators test_look test_repo test_app test_app_names test_broken_app; do
+for t in test_usage test_arguments test_settings test_git_app test_simulators test_look test_repo test_app test_app_names test_package_names test_broken_app; do
     ( "$t" ) > "$TMP/$t.out" 2>&1 &
     PIDS+=($!)
 done
