@@ -56,6 +56,19 @@ _Static_assert(sizeof(BkUIFrameUniforms) == 80, "BkUIFrameUniforms must be 80 by
 // ----------------------------------------------------------------------------
 
 #if !TARGET_OS_IPHONE
+static NSWindow *bk_layer_window(CALayer *layer) {
+    for (; layer; layer = layer.superlayer) {
+        if ([(id)layer.delegate isKindOfClass:NSView.class]) return ((NSView *)layer.delegate).window;
+    }
+    return nil;
+}
+
+/// The displays that said when a drawable was on screen. A virtual one, as remote desktop apps make, never does.
+static NSMutableSet<NSNumber *> *g_bk_displays_with_times;
+static NSNumber *bk_window_display(NSWindow *window) {
+    return window.screen.deviceDescription[@"NSScreenNumber"] ?: @0;
+}
+
 /// Shows our frame as plain layer contents while AppKit moves views next to it (a sidebar sliding, a window being resized).
 /// A drawable goes through CAMetalLayer's own queue, even with presentsWithTransaction, and can reach the screen a refresh
 /// or two after the views that moved in the same transaction. Layer contents are part of that transaction.
@@ -72,6 +85,7 @@ _Static_assert(sizeof(BkUIFrameUniforms) == 80, "BkUIFrameUniforms must be 80 by
     double peeksSince; // when `letPeek:` put the Metal layer's corner on screen, or 0
     double triedAt; // when the peeking Metal layer was last given an empty drawable, or 0
     BOOL takes; // that one was seen, so the layer takes drawables again
+    uint32_t untimed; // empty drawables in a row without a time, in a visible window on a display that never gave one
 }
 @end
 
@@ -183,6 +197,7 @@ _Static_assert(sizeof(BkUIFrameUniforms) == 80, "BkUIFrameUniforms must be 80 by
     metal.hidden = YES;
     peeksSince = 0.0;
     takes = NO;
+    untimed = 0;
     [self fit:metal to:metal.superlayer.bounds];
 }
 
@@ -192,12 +207,15 @@ _Static_assert(sizeof(BkUIFrameUniforms) == 80, "BkUIFrameUniforms must be 80 by
     peeksSince = CACurrentMediaTime();
     triedAt = 0.0;
     takes = NO;
+    untimed = 0;
     [self fit:metal to:metal.superlayer.bounds];
     metal.hidden = NO;
 }
 
 /// Gives the peeking Metal layer an empty drawable. When the transaction of `letPeek:` reaches the screen nobody says, but a
 /// drawable that was dropped has no time at which it was seen. Until one has, the frames go on in the transactions.
+/// On a virtual display none ever has. There the layer takes over after BK_UNTIMED_TRIES of them, three quarters of a second.
+#define BK_UNTIMED_TRIES 3u
 - (void)try:(id<CAMetalDrawable>)drawable on:(id<MTLCommandQueue>)queue {
     id<MTLCommandBuffer> cmd = drawable ? [queue commandBuffer] : nil;
     if (!cmd) return;
@@ -210,6 +228,7 @@ _Static_assert(sizeof(BkUIFrameUniforms) == 80, "BkUIFrameUniforms must be 80 by
     [[cmd renderCommandEncoderWithDescriptor:rp] endEncoding];
     double peek = peeksSince, probe = triedAt;
     __weak BKStepSurface *weakSelf = self;
+    __weak CAMetalLayer *weakMetal = drawable.layer;
     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
         BOOL seen = shown.presentedTime > 0.0;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -217,7 +236,16 @@ _Static_assert(sizeof(BkUIFrameUniforms) == 80, "BkUIFrameUniforms must be 80 by
             if (!s || s->peeksSince != peek || s->triedAt != probe) return;
             // On an occluded or locked display every drawable can be dropped. Keep the retry interval
             // even when the callback arrives immediately, and keep showing the step surface.
-            s->takes = seen;
+            NSWindow *window = bk_layer_window(weakMetal);
+            NSNumber *display = bk_window_display(window);
+            if (seen) {
+                if (!g_bk_displays_with_times) g_bk_displays_with_times = [NSMutableSet set];
+                [g_bk_displays_with_times addObject:display];
+            }
+            BOOL mayLackTimes = !seen && (window.occlusionState & NSWindowOcclusionStateVisible) &&
+                ![g_bk_displays_with_times containsObject:display];
+            s->untimed = mayLackTimes ? s->untimed + 1 : 0;
+            s->takes = seen || s->untimed >= BK_UNTIMED_TRIES;
         });
     }];
     [cmd presentDrawable:drawable];
@@ -229,6 +257,7 @@ _Static_assert(sizeof(BkUIFrameUniforms) == 80, "BkUIFrameUniforms must be 80 by
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     peeksSince = 0.0;
+    untimed = 0;
     metal.hidden = NO;
     if (metal.superlayer) [self fit:metal to:metal.superlayer.bounds];
     layer.hidden = YES;
@@ -242,6 +271,7 @@ _Static_assert(sizeof(BkUIFrameUniforms) == 80, "BkUIFrameUniforms must be 80 by
 /// Back to the Metal layer, once the frame it was just given is really in it.
 - (void)handBackTo:(CAMetalLayer *)metal after:(id<CAMetalDrawable>)drawable {
     uint64_t was = frame;
+    BOOL noTimes = untimed >= BK_UNTIMED_TRIES;
     __weak CAMetalLayer *weakMetal = metal;
     __block BOOL dropped = NO;
     // Holds self: a popover that closes now still fades out with its last frame.
@@ -250,7 +280,7 @@ _Static_assert(sizeof(BkUIFrameUniforms) == 80, "BkUIFrameUniforms must be 80 by
         [self stopOver:weakMetal];
     };
     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-        BOOL seen = shown.presentedTime > 0.0;
+        BOOL seen = noTimes || shown.presentedTime > 0.0;
         dispatch_async(dispatch_get_main_queue(), ^{
             dropped = !seen; // then the Metal layer has nothing to show, and the frame above it stays until the next one
             finish();

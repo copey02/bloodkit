@@ -23,6 +23,8 @@ List only what is merged on main. Take the entry from the pull request's title.
 - 2026-12-28: Keep an iOS app running while iOS activates or gives up the audio session. `audio_play` from `on` and
   `fx.audio_session` no longer wait for it on the main thread, which iOS logged as "AVAudioSession Hang Risk".
   `audio_session_set` still waits for its answer, so call it on a worker. Closes #59
+- 2026-12-28: Go back to the Metal layer after a scroll on a virtual Mac display, as remote desktop apps make. macOS never says
+  there when a frame was shown, so the window kept a slower way of presenting. Closes #62
 
 ## [0.6.0] - 2026-12-28
 
