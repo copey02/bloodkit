@@ -1,7 +1,7 @@
 // Puts screenshots in one labeled PNG, for look-ios.sh. Uses only what comes with macOS.
 //
 //   contact-sheet OUT.png TITLE COLUMNS LABEL SHOT.png [LABEL SHOT.png ...]
-//   contact-sheet --blank SHOT.png     exit 0 if nothing is drawn below the status bar, 1 if something is
+//   contact-sheet --blank SHOT.png     exit 0 if nothing is drawn inside the app area, 1 if something is
 //   contact-sheet --unlit SHOT.png     exit 0 if the whole picture has one color, as a display that is off
 //   contact-sheet --same A.png B.png   exit 0 if they look the same, apart from a clock or a caret
 // Exit code 2 is for a mistake or a picture that can't be read.
@@ -66,13 +66,18 @@ static BOOL differs(const uint8_t *a, const uint8_t *b) {
     return abs(a[0] - b[0]) > 8 || abs(a[1] - b[1]) > 8 || abs(a[2] - b[2]) > 8;
 }
 
-// One color between the two rows, the first of which is at the top
-static BOOL flat(CGImageRef image, double from, double to) {
+// For blank launches, ignore the status bar, home indicator and the Duo clock on the right.
+static BOOL flat(CGImageRef image, double from, double to, double right) {
     CGContextRef ctx = pixels(image);
     size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
     const uint8_t *px = CGBitmapContextGetData(ctx);
-    const uint8_t *first = px + (size_t)(h * from) * w * 4, *end = px + (size_t)(h * to) * w * 4;
-    for (const uint8_t *p = first; p < end; p += 4) if (differs(p, first)) return NO;
+    size_t top = (size_t)(h * from), bottom = MAX(top + 1, (size_t)(h * to));
+    size_t columns = MAX((size_t)1, (size_t)(w * right));
+    const uint8_t *first = px + top * w * 4;
+    for (size_t y = top; y < bottom; y++) {
+        const uint8_t *row = px + y * w * 4;
+        for (size_t x = 0; x < columns; x++) if (differs(row + x * 4, first)) return NO;
+    }
     return YES;
 }
 
@@ -105,8 +110,8 @@ static int column_count(const char *text) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc == 3 && !strcmp(argv[1], "--blank")) return flat(load(argv[2]), 0.12, 0.95) ? 0 : 1;
-        if (argc == 3 && !strcmp(argv[1], "--unlit")) return flat(load(argv[2]), 0, 1) ? 0 : 1;
+        if (argc == 3 && !strcmp(argv[1], "--blank")) return flat(load(argv[2]), 0.12, 0.95, 0.83) ? 0 : 1;
+        if (argc == 3 && !strcmp(argv[1], "--unlit")) return flat(load(argv[2]), 0.0, 1.0, 1.0) ? 0 : 1;
         if (argc == 4 && !strcmp(argv[1], "--same")) return same(load(argv[2]), load(argv[3])) ? 0 : 1;
         int columns = argc > 3 ? column_count(argv[3]) : 0, count = (argc - 4) / 2;
         if (argc < 6 || argc % 2 || columns < 1) fail(@"usage: contact-sheet OUT.png TITLE COLUMNS LABEL SHOT.png [LABEL SHOT.png ...]");

@@ -801,6 +801,11 @@ png("green.png", 300, 600, lambda x, y: green if 100 <= y < 500 else white)
 png("blue.png", 500, 400, lambda x, y: blue if 100 <= y < 300 else white)
 png("home.png", 300, 600, lambda x, y: black if y % 100 < 50 else white)
 png("blank.png", 300, 600, lambda x, y: black if y < 40 and x > 200 else white)
+png("blank-duo.png", 466, 678, lambda x, y: black if 80 < y < 150 and x > 400 else white)
+png("drawn-duo.png", 466, 678, lambda x, y: black if 80 < y < 150 and x < 380 else white)
+png("lit-edge.png", 466, 678, lambda x, y: white if 80 < y < 150 and x > 400 else black)
+png("narrow.png", 1, 10, lambda x, y: black if y == 5 else white)
+png("short.png", 10, 1, lambda x, y: black if x == 5 else white)
 png("off.png", 300, 600, lambda x, y: black)
 open("corrupt.png", "w").write("no picture")
 data = open("red.png", "rb").read()
@@ -810,6 +815,11 @@ PY
     /usr/bin/xcrun --sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror scripts/contact-sheet.m -o sheet \
         -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO
     expect "sheet: only the status bar is blank" 0 "" ./sheet --blank blank.png
+    expect "sheet: only the Duo clock is blank" 0 "" ./sheet --blank blank-duo.png
+    expect "sheet: content beside the Duo clock is visible" 1 "" ./sheet --blank drawn-duo.png
+    expect "sheet: a lit right edge means the display is on" 1 "" ./sheet --unlit lit-edge.png
+    expect "sheet: check the only column" 1 "" ./sheet --blank narrow.png
+    expect "sheet: check the only row" 1 "" ./sheet --blank short.png
     expect "sheet: a drawn screen is not blank" 1 "" ./sheet --blank red.png
     expect "sheet: a display that is off" 0 "" ./sheet --unlit off.png
     expect "sheet: a status bar means it is on" 1 "" ./sheet --unlit blank.png
