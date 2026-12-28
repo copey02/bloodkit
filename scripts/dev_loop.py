@@ -16,7 +16,8 @@ import argparse, fcntl, glob, json, os, plistlib, re, signal, stat, subprocess, 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bk_app import Stop, Workspace, app_settings, ignore_in_git, kit_folder, private_folder, read
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Resolved last, so that an app whose scripts/ is a link keeps its own root.
+ROOT = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LOOK_EVERY = 0.15   # seconds between two looks at the sources
 
 
@@ -46,8 +47,12 @@ class Folder:
         if self.fd >= 0:
             os.close(self.fd)
         self.fd = fd
-        for f in os.listdir(fd):  # the app opens its files by their paths
-            if stat.S_ISLNK(os.stat(f, dir_fd=fd, follow_symlinks=False).st_mode):
+        for f in os.listdir(fd):
+            try:
+                mode = os.stat(f, dir_fd=fd, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                continue  # The app may have renamed its temporary file to state.json.
+            if stat.S_ISLNK(mode):
                 self.remove(f)
 
     def open(self, name, mode):
@@ -541,7 +546,7 @@ def main():
             p.error("--%s is only for ios" % flag.replace("_", "-"))
     global ROOT
     if opts.workspace:
-        ROOT = os.path.abspath(opts.workspace)
+        ROOT = os.path.realpath(opts.workspace)
     opts.folder = os.getcwd()
 
     def leave(sig, _frame):

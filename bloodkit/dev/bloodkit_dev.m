@@ -13,6 +13,7 @@
 #import <QuartzCore/QuartzCore.h>
 #endif
 #import <errno.h>
+#import <fcntl.h>
 #import <signal.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -21,31 +22,89 @@
 // The build scripts look for this in a finished app and refuse to ship one that has it.
 const char bk_dev_marker[] __attribute__((used)) = "__bk_dev_build__";
 
-static NSString *g_dir = nil;
+// Keep the original directory open for the process lifetime, even if its path is replaced.
+static int g_dir = -1;
 
-static NSString *dev_path(NSString *name) { return [g_dir stringByAppendingPathComponent:name]; }
+static int dev_open_dir(const char *path) {
+    // Darwin's temporary directories can start with the system aliases /tmp and /var.
+    char physical[PATH_MAX];
+    if (strncmp(path, "/tmp/", 5) == 0 || strncmp(path, "/var/", 5) == 0) {
+        if (snprintf(physical, sizeof physical, "/private%s", path) >= (int)sizeof physical) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        path = physical;
+    }
+    // O_NOFOLLOW_ANY covers every component and Darwin rejects combining it with O_NOFOLLOW.
+    return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY);
+}
+
+static int dev_open_file(const char *name, int flags, struct stat *st) {
+    if (g_dir < 0) return -1;
+    int fd = openat(g_dir, name, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    if (fd < 0) return -1;
+    if (fstat(fd, st) == 0 && S_ISREG(st->st_mode)) return fd;
+    close(fd);
+    if (flags & O_EXCL) unlinkat(g_dir, name, 0);
+    return -1;
+}
+
+static NSData *dev_read(int fd, off_t size) {
+    if (size <= 0 || size > (16u << 20)) return nil;
+    NSMutableData *data = [NSMutableData dataWithLength:(size_t)size];
+    uint8_t *bytes = data.mutableBytes;
+    size_t left = data.length;
+    while (left) {
+        ssize_t n = read(fd, bytes, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return nil;
+        bytes += n;
+        left -= n;
+    }
+    return data;
+}
+
+static BOOL dev_replace(const char *name, const uint8_t *bytes, size_t left) {
+    char tmp[32];
+    snprintf(tmp, sizeof tmp, ".bk-%08x%08x", arc4random(), arc4random());
+    struct stat st;
+    int fd = dev_open_file(tmp, O_WRONLY | O_CREAT | O_EXCL, &st);
+    if (fd < 0) return NO;
+    while (left) {
+        ssize_t n = write(fd, bytes, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        bytes += n;
+        left -= n;
+    }
+    if (close(fd) == 0 && !left && renameat(g_dir, tmp, g_dir, name) == 0) return YES;
+    unlinkat(g_dir, tmp, 0);
+    return NO;
+}
 
 // --- What the Blood side asks ---
 
 uint32_t bk_dev_flags(void) {
-    if (!g_dir) return 0u;
+    if (g_dir < 0) return 0u;
     const char *warn = getenv("BK_DEV_WARN");
     return 1u | ((warn && strcmp(warn, "0") == 0) ? 0u : 2u);
 }
 
 uint32_t bk_dev_state_read(uint8_t *out, size_t cap) {
-    NSData *d = [NSData dataWithContentsOfFile:dev_path(@"state.json")];
-    if (d.length == 0 || d.length > (16u << 20)) return 0u;
+    struct stat st;
+    int fd = dev_open_file("state.json", O_RDONLY, &st);
+    if (fd < 0) return 0u;
+    NSData *d = dev_read(fd, st.st_size);
+    close(fd);
+    if (!d.length) return 0u;
     if (out && cap > 0) memcpy(out, d.bytes, MIN(cap, d.length));
     return (uint32_t)d.length;
 }
 
 void bk_dev_state_write(const uint8_t *json, size_t len) {
-    [[NSData dataWithBytes:json length:len] writeToFile:dev_path(@"state.json") atomically:YES];
+    dev_replace("state.json", json, len);
     static BOOL ready = NO;
-    if (ready) return;
-    ready = YES;
-    [[NSData data] writeToFile:dev_path(@"ready") atomically:YES];
+    if (!ready) ready = dev_replace("ready", NULL, 0);
 }
 
 void bk_dev_log(const uint8_t *line, size_t len) {
@@ -297,19 +356,26 @@ static void dev_tick(void) {
 
     static struct timespec seen;
     struct stat st;
-    if (stat(dev_path(@"error.txt").fileSystemRepresentation, &st) != 0) st.st_mtimespec = (struct timespec){0, 0};
+    int fd = dev_open_file("error.txt", O_RDONLY, &st);
+    if (fd < 0) st.st_mtimespec = (struct timespec){0, 0};
     if (st.st_mtimespec.tv_sec != seen.tv_sec || st.st_mtimespec.tv_nsec != seen.tv_nsec) {
         seen = st.st_mtimespec;
-        g_error = [NSString stringWithContentsOfFile:dev_path(@"error.txt") encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        NSData *data = fd >= 0 ? dev_read(fd, st.st_size) : nil;
+        g_error = data ? ([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"") : @"";
         g_dismissed = NO;
     }
+    if (fd >= 0) close(fd);
     dev_show_error();
 }
 
 __attribute__((constructor)) static void dev_start(void) {
     const char *dir = getenv("BK_DEV_DIR");
     if (!dir || !dir[0]) return;
-    g_dir = [[NSString alloc] initWithUTF8String:dir];
+    g_dir = dev_open_dir(dir);
+    if (g_dir < 0) {
+        fprintf(stderr, "BloodKit: cannot open BK_DEV_DIR '%s': %s\n", dir, strerror(errno));
+        return;
+    }
     static dispatch_source_t timer;
     timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 150 * NSEC_PER_MSEC, 30 * NSEC_PER_MSEC);

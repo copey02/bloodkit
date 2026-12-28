@@ -12,7 +12,7 @@ export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
 ## Main check suites
 
 ```sh
-./bin/bk check              # Type checks, unit tests, native hosts (all 3 SDKs), shaders, text wrapping; opens no window
+./bin/bk check              # Type checks, unit tests, native hosts (all 3 SDKs), shaders, text wrapping, dev host (no windows)
 ./bin/bk check --mac        # Background AppKit windows and pixel tests
 ./bin/bk check --ios        # iOS build cache and UIKit host tests on this Mac
 ./bin/bk check --all        # All three groups, without a simulator
@@ -66,6 +66,7 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-together.sh             # Navigation, controls, dragging, Undo, and a worker
 
 # Dev loop (use --skip-ios without a simulator)
+./scripts/test-dev-host-dirfd.sh       # Headless dev host directory swaps, symlinks and concurrent state saves
 ./scripts/test-dev-loop.sh
 ./scripts/test-dev-git.sh              # An app that takes BloodKit from Git
 ```
