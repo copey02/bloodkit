@@ -9,6 +9,9 @@ typedef enum { // in the order they are asked for: what a first frame draws with
     BK_PSO_BACKDROP, BK_PSO_UI, BK_PSO_GLYPH, BK_PSO_CARD, BK_PSO_BLIT, BK_PSO_BLUR_COPY, BK_PSO_BLUR_DOWN,
     BK_PSO_SCROLL_POCKET, BK_PSO_CUTOUT, BK_PSO_GLYPH_LIGHTER, BK_PSO_GLYPH_DARKER,
     BK_PSO_BLUR_COPY_RENDER, BK_PSO_BLUR_DOWN_RENDER, // instead of the two above, where the GPU cannot do those
+#if TARGET_OS_IPHONE
+    BK_PSO_NOW_PLAYING,
+#endif
     BK_PSO_COUNT
 } BkPso;
 
@@ -34,6 +37,9 @@ static const BkPsoSpec kBkPsoSpecs[BK_PSO_COUNT] = {
     [BK_PSO_GLYPH_DARKER]  = { @"BK.GlyphDarker",  @"glyphQuadVertex",   @"glyphQuadFragment",          MTLPixelFormatBGRA8Unorm, 4 },
     [BK_PSO_BLUR_COPY_RENDER] = { @"BK.BlurCopy", @"fullscreenVertex", @"appleBlurCopyFragment",        MTLPixelFormatRGBA16Float, 0 },
     [BK_PSO_BLUR_DOWN_RENDER] = { @"BK.BlurDown", @"fullscreenVertex", @"appleBlurDownsampleFragment", MTLPixelFormatRGBA16Float, 0 },
+#if TARGET_OS_IPHONE
+    [BK_PSO_NOW_PLAYING]   = { @"BK.NowPlaying",   @"fullscreenVertex",  @"nowPlayingFragment",         MTLPixelFormatBGRA8Unorm, 0 },
+#endif
 };
 
 static id g_bk_pso[BK_PSO_COUNT];
@@ -143,6 +149,15 @@ static id<MTLCommandQueue> bk_shared_queue(id<MTLDevice> device) {
     dispatch_once(&once, ^{ queue = [device newCommandQueue]; });
     return queue;
 }
+
+#if TARGET_OS_IPHONE
+id<MTLRenderPipelineState> bk_metal_now_playing_pipeline(id<MTLCommandQueue> *queue) {
+    id<MTLDevice> device = bk_shared_device();
+    if (!device) return nil;
+    *queue = bk_shared_queue(device);
+    return bk_pso(BK_PSO_NOW_PLAYING);
+}
+#endif
 
 static void bk_ensure_offscreen_targets(BkMetalEngine *eng, uint32_t pxW, uint32_t pxH) {
     uint32_t bW = bk_bucket_dim(pxW);

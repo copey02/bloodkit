@@ -1,0 +1,87 @@
+/// The app of scripts/test-now-playing.sh: a page, a player bar, and the full player it turns into.
+namespace nowplaying
+
+pub struct Data { pub dir: str, pub said: str, pub art: str, pub song: str, pub note: str, pub action: str }
+pub struct Win { pub tab: str, pub cover: str, pub sheet: bool, pub locked: bool, pub other: bool, pub icon: str }
+
+pub enum Msg { Start(str), Command(str), Said(str), Closed }
+
+pub fn init_data() -> Data { Data { dir: "", said: "", art: "", song: "Song", note: "", action: "" } }
+pub fn init_win() -> Win { Win { tab: "a", cover: "", sheet: false, locked: false, other: false, icon: "star" } }
+
+pub fn draw(mut d: Data, mut w: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Now Playing")
+    app.on_startup(.Start(app.launch_arg_value("--pics") ?? "/nowhere"))
+    if app.wake_tag(900u32) is .Some(c) { app.emit(.Command(c.1)) }
+    app.active_destination(mut w.tab)
+    for (id, name) in [("a", "One"), ("b", "Two")] {
+        app.destination(id, name, "star") { p =>
+            p.title("said=${d.said}")
+            p.form { f => f.section("Page") { s => s.value("Speed", "1.5") } }
+        }
+    }
+    app.accessory { a =>
+        a.title("Now")
+        a.subtitle("Playing")
+        a.artwork("", "music.note")
+        a.on_tap(.Command("player"))
+    }
+    if w.sheet {
+        app.sheet("sheet", "Sheet") { sh =>
+            sh.cancel(.Command("sheet off"))
+            sh.form { f => f.section("A") { s => s.value("Speed", "1.5") } }
+        }
+    }
+    if w.cover.is_empty() { return }
+    let (locked, other, form, icon) = (w.locked, w.other, w.cover == "form", w.icon.clone())
+    app.cover("now") { c =>
+        c.title("Cover")
+        c.on_dismiss(.Closed)
+        c.pull_to_dismiss(!locked)
+        if form {
+            c.form { f => f.section("Form") { s => s.value("In the form", "1.5") } }
+            return
+        }
+        c.now_playing { n =>
+            n.artwork(d.art, "waveform")
+            // Two recordings that look the same, but for their ids
+            let twin = d.song == "Twin 1" || d.song == "Twin 2"
+            if twin { n.track(d.song) }
+            n.title(if twin { "Twin" } else { d.song })
+            n.subtitle("Album")
+            let first = d.song == "Song" || d.song == "Twin 1"
+            n.position(if first { 10.0 } else { 50.0 }, if first { 200.0 } else { 300.0 }) { to => .Said("${d.song} ${to.to_u64()}") }
+            n.back_button("gobackward.15", "Back", .Said("back"))
+            n.play_button(true, .Said("play"))
+            n.forward_button("goforward.30", "Next", .Said("next"))
+            n.notice(d.note, d.action, .Said("retry"))
+            if other { n.button("x", "quote.bubble", "Either", true, .Said("button")) }
+            else { n.menu("x", "speedometer", "1×", "Either", false) { m => m.option("Slow", icon, false, .Said("slow")) } }
+        }
+    }
+}
+
+pub fn on(mut d: Data, mut w: Win, move m: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match m {
+        .Start(dir) => { d.dir = dir }
+        .Command(c) => {
+            if c == "quit" { fx.quit() }
+            else if c == "sheet" || c == "sheet off" { w.sheet = c == "sheet" }
+            else if c == "locked" || c == "unlocked" { w.locked = c == "locked" }
+            else if c == "menu" || c == "button" { w.other = c == "button" }
+            else if c == "icon star" || c == "icon heart" { w.icon = if c == "icon star" { "star" } else { "heart.fill" } }
+            else if c == "close" { w.cover = "" }
+            else if c == "forget" { d.said = "" }
+            else if c.starts_with("song ") { d.song = "${c[5u64..]}" }
+            else if c.starts_with("note ") { d.note = "${c[5u64..]}" }
+            else if c.starts_with("action ") { d.action = "${c[7u64..]}" }
+            else if c.starts_with("art ") { d.art = "${d.dir}/${c[4u64..]}" }
+            else { w.cover = c.clone() }
+        }
+        .Said(s) => { d.said = "${d.said} $s" }
+        .Closed => {
+            d.said = "${d.said} closed"
+            if !w.locked { w.cover = "" }
+        }
+    }
+}

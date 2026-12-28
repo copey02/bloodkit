@@ -272,6 +272,15 @@ priv fn position_event(id: str) -> bloodkit.UiCtrlInputEv {
     }
 }
 
+/// The slider of the cover has another id for each cue.
+priv fn cover_slider(mut data: Data, mut win: Win, pane: str) -> str needs { bloodkit.BkHost } {
+    let app = bloodkit.App.for_test<Msg>()
+    app.inputs.pane = pane.clone()
+    draw(mut data, mut win, mut app)
+    for s in app.plan.cover.form_sections { for c in s.controls { if c.id.contains("now/at/") { return c.id.clone() } } }
+    ""
+}
+
 test "bar previews seeks until release, cover slider seeks directly and stop clears Now Playing" {
     provide { bloodkit.BkHost } {
         let data = init_data()
@@ -289,9 +298,9 @@ test "bar previews seeks until release, cover slider seeks directly and stop cle
         assert(data.elapsed == 102.0)
         let _ = send(mut data, mut win, .OpenCover)
         let cover = bloodkit.App.for_test<Msg>()
-        cover.inputs.ctrl_evs.push(position_event("position"))
+        cover.inputs.ctrl_evs.push(position_event(cover_slider(mut data, mut win, "")))
         draw(mut data, mut win, mut cover)
-        assert(cover.plan.cover.open && cover.plan.cover.zoom_from_accessory)
+        assert(cover.plan.cover.open)
         assert(cover.plan.accessory.progress_01 == 0.5 && cover.emitted.len() == 1u64)
         let slider = send(mut data, mut win, cover.emitted[0].clone())
         assert_handoff(data, slider)
@@ -374,7 +383,7 @@ priv fn cover_frame(mut data: Data, move app: bloodkit.App<Msg>) -> bloodkit.Eff
     let _ = send(mut data, mut win, .Media(.Play))
     let _ = send(mut data, mut win, .OpenCover)
     app.inputs.pane = "window"
-    app.inputs.ctrl_evs.push(position_event("14c/now_playing\u{1f}position"))
+    app.inputs.ctrl_evs.push(position_event(cover_slider(mut data, mut win, "window")))
     draw(mut data, mut win, mut app)
     assert(app.emitted.len() == 2u64)
     let fx = bloodkit.Effects.new<Msg>()
@@ -386,11 +395,11 @@ test "Stop and Clear Queue wins over a cover slider change in the same frame" {
     provide { bloodkit.BkHost } {
         let data = init_data()
         let app = bloodkit.App.for_test<Msg>()
-        app.inputs.clicked_id = "18c/now_playing\u{1f}stop"
+        app.inputs.clicked_id = "17c/now_playing\u{1f}now/more/0"
         let fx = cover_frame(mut data, move app)
         assert(!data.playing && data.queue.len() == 0u64)
         assert(data.elapsed == 0.0)
-        assert(fx.cmds.len() == 2u64 && fx.cmds[1].kind == bloodkit.UI_FX_CLEAR_NOW_PLAYING)
+        assert(fx.cmds[fx.cmds.len() - 1u64].kind == bloodkit.UI_FX_CLEAR_NOW_PLAYING)
     }
 }
 
@@ -405,9 +414,11 @@ test "cover Next wins over a slider change in the same frame" {
     provide { bloodkit.BkHost } {
         let data = init_data()
         let app = bloodkit.App.for_test<Msg>()
-        app.inputs.clicked_id = "24c/now_playing\u{1f}next"
+        app.inputs.clicked_id = "24c/now_playing\u{1f}now/forward"
         let fx = cover_frame(mut data, move app)
-        assert_handoff(data, fx)
+        // The slider's own message comes first and is told to the system too. The next song has the last word.
+        let last = fx.cmds[fx.cmds.len() - 1u64]
+        assert(last.kind == bloodkit.UI_FX_NOW_PLAYING && last.a == data.library[1].title && last.elapsed_s == 0.0)
         assert(data.current == 1u64 && data.queue.len() == 3u64 && data.elapsed == 0.0 && !data.scrubbing)
     }
 }

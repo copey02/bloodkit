@@ -318,7 +318,7 @@ test_arguments() {
     local f app="$TMP/args-app" repo="$TMP/args-repo"
     local mac_hosts=(test-storage-host.sh test-clipboard.sh test-keychain-and-url.sh test-notify-cancel.sh test-net-download.sh test-picture-watch-budget.sh test-picture-cancel-race.sh test-audio-host.sh test-event-ring-pressure.sh
         test-control-events.sh test-panel-photo-lifecycle.sh test-undo-lifetime.sh)
-    local ios_hosts=(test-ios-bg-audio-tick.sh test-ios-dynamic-tabs-catalyst.sh)
+    local ios_hosts=(test-ios-bg-audio-tick.sh test-ios-dynamic-tabs-catalyst.sh test-now-playing.sh)
     "$ROOT/scripts/new-app.sh" "Args App" com.example.args "$app" > /dev/null
     mkdir -p "$repo/bloodkit" "$repo/scripts"
     cp "$ROOT/workspace.blood" "$repo/"
@@ -512,7 +512,7 @@ PY
         expect "repository: Mac $f" 0 $'\n'"$f"$'\n' bk check --mac
         expect "repository: Catalyst $f" 0 "$f [--ios]" bk check --ios
     done
-    expect "repository: check --all" 0 "bk check: all 42 passed." bk check --all
+    expect "repository: check --all" 0 "bk check: all 43 passed." bk check --all
     echo 'exit 3' >> scripts/test-mac-one.sh
     expect "repository: a test that fails" 1 "FAIL  test-mac-one.sh" bk check --mac
 }

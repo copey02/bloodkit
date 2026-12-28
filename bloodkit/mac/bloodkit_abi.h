@@ -302,6 +302,7 @@ enum {
     BK_EV_AX_SHOW_MENU            = 65, // a: ax_id (VoiceOver's Show Menu, on a node with a context menu)
     BK_EV_COVER_DISMISSED         = 71, // Hosted full-window Now Playing cover closed via Close button or Escape
     BK_EV_SHEET_ACTION            = 72, // Mac form button or Escape (a=sheet_id, b=BK_SURFACE_*, d=surface)
+    BK_EV_NOW_PLAYING             = 73, // The iPhone's full player (a=BK_NOW_*, b=item id, c=option index, x=seconds, d=surface, mods=generation, or track for a seek)
     BK_EV_REPEAT_TICK             = 69, // Native repeating timer fired (a=timer_id, d=window_handle)
     BK_EV_TIMER_FIRED             = 70, // One-shot cancellable timer fired (a=timer_id, d=window_handle)
     BK_EV_USER_MSG                = 66, // Thread-safe background wake message (a=tag_or_key_hash, b=arg, d=window_handle, text=UTF-8 payload)
@@ -598,6 +599,43 @@ typedef struct BkMacCoverConfig {
     uint32_t title_off, title_len;
 } BkMacCoverConfig;
 void     bk_mac_cover_sync(uint64_t handle, const BkMacCoverConfig *cfg, const uint8_t *strings, size_t strings_len);
+
+// The iPhone's full player: native controls over a Metal layer that turns the player bar into it.
+enum { BK_NOW_PLAY = 0, BK_NOW_BACK = 1, BK_NOW_FORWARD = 2, BK_NOW_SUBTITLE = 3, BK_NOW_NOTE = 4, BK_NOW_SEEK = 5, BK_NOW_ITEM = 6, BK_NOW_CLOSE = 7 };
+enum { BK_NOW_IS_PLAYING = 1u, BK_NOW_SUBTITLE_TAPS = 2u, BK_NOW_VOLUME = 4u, BK_NOW_CAN_PULL = 8u, BK_NOW_CAN_SEEK = 16u };
+enum { BK_NOW_KIND_BUTTON = 0, BK_NOW_KIND_MENU = 1, BK_NOW_KIND_ROUTE = 2, BK_NOW_KIND_MORE = 3 };
+typedef struct BkNowPlayingConfig {
+    uint32_t flags;             // BK_NOW_IS_PLAYING...
+    uint32_t art_tex;           // 0 while there is none
+    uint32_t generation;        // goes back with every press, for what the buttons said when it was made
+    uint32_t track;             // goes back with a seek
+    float    at_s, length_s;
+    uint32_t title_off, title_len;
+    uint32_t subtitle_off, subtitle_len;
+    uint32_t detail_off, detail_len;        // between the times, such as a chapter
+    uint32_t placeholder_off, placeholder_len;
+    uint32_t note_off, note_len;            // a notice over the artwork, and its button
+    uint32_t note_button_off, note_button_len;
+    uint32_t back_sym_off, back_sym_len, back_label_off, back_label_len;
+    uint32_t forward_sym_off, forward_sym_len, forward_label_off, forward_label_len;
+} BkNowPlayingConfig;
+typedef struct BkNowPlayingItem {
+    uint32_t kind;              // BK_NOW_KIND_*
+    uint32_t flags;             // bit0=on, bit1=disabled
+    uint32_t id;
+    uint32_t symbol_off, symbol_len, text_off, text_len, label_off, label_len;
+    uint32_t first_option, option_count;
+} BkNowPlayingItem;
+typedef struct BkNowPlayingOption {
+    uint32_t flags;             // bit0=checked, bit1=destructive, bit2=starts a group
+    uint32_t symbol_off, symbol_len, text_off, text_len;
+} BkNowPlayingOption;
+// `marks` are pairs of seconds, each a stretch the slider shows cut out.
+void     bk_now_playing_sync(uint64_t handle, uint32_t surface_id, const BkNowPlayingConfig *cfg,
+                             const BkNowPlayingItem *items, size_t item_count,
+                             const BkNowPlayingOption *options, size_t option_count,
+                             const float *marks, size_t mark_count,
+                             const uint8_t *strings, size_t strings_len);
 void     bk_texture_pool_stats(uint64_t handle, uint32_t *out_count, uint32_t *out_capacity, uint64_t *out_bytes);
 
 // Zero-Copy Hardware Video Pool (AVPlayer + CVPixelBuffer -> YCbCr MTLTexture for mediaMode==2 CardInstance)
@@ -1342,6 +1380,7 @@ enum {
     BK_SHEET_ZOOM_DIM_BLUR    = 1u << 10,
     BK_SHEET_ZOOM_ALIGN       = 1u << 11,
     BK_SHEET_ZOOM_FROM_ACCESSORY = 1u << 12,
+    BK_SHEET_NOW_PLAYING         = 1u << 13, // a full-screen cover that bk_now_playing_sync fills, and that opens and closes itself
 };
 
 typedef struct {

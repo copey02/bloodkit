@@ -1,0 +1,409 @@
+namespace bloodkit
+
+@derive(Eq) enum NowMsg { Close, Toggle, Back, Forward, Album, Seek(f64), Undo, Lyrics, Speed(u32), Share }
+
+priv fn now_draw(mut app: App<NowMsg>) {
+    app.cover("now") { c =>
+        c.title("Now Playing")
+        c.on_dismiss(.Close)
+        c.now_playing { n =>
+            n.artwork("/art.jpg", "waveform")
+            n.title("Song")
+            n.subtitle("Album")
+            n.on_subtitle(.Album)
+            n.detail("Verse")
+            n.position(30.0, 200.0) { at => .Seek(at) }
+            n.mark(40.0, 60.0)
+            n.mark(90.0, 90.0)
+            n.back_button("gobackward.15", "Back 15 seconds", .Back)
+            n.play_button(true, .Toggle)
+            n.forward_button("goforward.30", "Forward 30 seconds", .Forward)
+            n.notice("Skipped", "Undo", .Undo)
+            n.volume()
+            n.menu("speed", "speedometer", "1×", "Speed", false) { m =>
+                m.divider()
+                for v in [100u32, 150, 200] {
+                    m.option("$v%", "", v == 100, .Speed(v))
+                    if v == 100 { m.divider() }
+                }
+            }
+            n.route_button()
+            n.button("lyrics", "quote.bubble", "Lyrics", true, .Lyrics)
+            n.more_menu { m => m.option("Share", "square.and.arrow.up", false, .Share) }
+        }
+    }
+}
+
+priv fn now_phone(seek: Option<UiNowSeek>, consumed: bool) -> App<NowMsg> {
+    let app = App.for_test<NowMsg>()
+    app.inputs.platform = PLATFORM_IOS
+    app.inputs.consumed = consumed
+    app.inputs.now_seek = seek
+    now_draw(mut app)
+    move app
+}
+
+priv fn now_event(what: u32, item: str, option: u32, generation: u32) -> Event {
+    let ev = Event.zero()
+    ev.kind = EV_NOW_PLAYING
+    ev.a = what
+    if !item.is_empty() { ev.b = fnv1a_u32(item) }
+    ev.c = option
+    ev.d = 5u32
+    ev.mods = generation
+    ev
+}
+
+test "every button and option of the full player says its own" {
+    let app = now_phone(.None, false)
+    assert app.emitted.is_empty()
+    let .Some(m) = app.now_messages.take() else { assert false; return }
+    m.generation = 7u32
+    m.surface = 5u32
+    let q = UiMsgQueue.new<NowMsg>()
+    q.now_messages.push(move m)
+    let cases: Vec<(Event, NowMsg)> = [
+        (now_event(NOW_PLAY, "", 0u32, 7u32), .Toggle)
+        (now_event(NOW_BACK, "", 0u32, 7u32), .Back)
+        (now_event(NOW_FORWARD, "", 0u32, 7u32), .Forward)
+        (now_event(NOW_SUBTITLE, "", 0u32, 7u32), .Album)
+        (now_event(NOW_NOTE, "", 0u32, 7u32), .Undo)
+        (now_event(NOW_ITEM, "lyrics", 0u32, 7u32), .Lyrics)
+        (now_event(NOW_ITEM, "speed", 2u32, 7u32), .Speed(200))
+        (now_event(NOW_ITEM, "more", 0u32, 7u32), .Share)
+    ]
+    for (ev, said) in cases {
+        let presses: Vec<UiPress> = []
+        ui_now_press(mut presses, mut q, ev, 5u32)
+        assert presses.len() == 1 && presses[0].now_action && q.now_presses.pop_front() == .Some(said)
+    }
+    // No such option, no such button, and a player nobody remembers
+    for ev in [now_event(NOW_ITEM, "speed", 9u32, 7u32), now_event(NOW_ITEM, "gone", 0u32, 7u32), now_event(NOW_PLAY, "", 0u32, 6u32)] {
+        let presses: Vec<UiPress> = []
+        ui_now_press(mut presses, mut q, ev, 5u32)
+        assert presses.is_empty() && q.now_presses.is_empty()
+    }
+}
+
+test "a place on the slider counts once, and only for what played then" {
+    let .Some(plan) = now_phone(.None, false).plan.cover.now_playing else { assert false; return }
+    let seek = UiNowSeek { seconds: 72.5, track: ui_now_track(plan) }
+    let app = now_phone(.Some(seek), false)
+    assert app.emitted.len() == 1 && app.emitted[0] == .Seek(72.5)
+    // A frame drawn a second time has the same input, and must not say it again.
+    assert now_phone(.Some(seek), true).emitted.is_empty()
+    assert now_phone(.Some(UiNowSeek { seconds: 72.5, track: 1u32 }), false).emitted.is_empty()
+}
+
+test "a track is known by its id, or else by its title and subtitle" {
+    let song = UiNowPlayingPlan { title: "Song", subtitle: "Album" }
+    assert ui_now_track(UiNowPlayingPlan { title: "Song", subtitle: "Album", artwork_path: "/late.jpg" }) == ui_now_track(song)
+    assert ui_now_track(UiNowPlayingPlan { title: "Other", subtitle: "Album" }) != ui_now_track(song)
+    let first = UiNowPlayingPlan { title: "Song", subtitle: "Album", track_id: "1" }
+    assert ui_now_track(UiNowPlayingPlan { title: "Song", subtitle: "Album", track_id: "2" }) != ui_now_track(first)
+    assert ui_now_track(UiNowPlayingPlan { title: "Song, live", subtitle: "Album", track_id: "1" }) == ui_now_track(first)
+}
+
+test "the full player's plan has what was asked for and no form" {
+    let app = now_phone(.None, false)
+    assert app.plan.cover.open && app.plan.cover.can_pull && app.plan.cover.form_sections.is_empty()
+    let .Some(p) = app.plan.cover.now_playing else { assert false; return }
+    assert p.title == "Song" && p.subtitle_taps && p.playing && p.can_seek && p.volume
+    // An empty stretch is left out
+    assert p.marks == [40.0, 60.0]
+    assert p.items.len() == 4 && p.items[2].on && p.items[1].kind is .Route && p.items[3].kind is .More
+    let speeds = p.items[0].options.clone()
+    // A line before the first option would stand alone
+    assert speeds.len() == 3 && !speeds[0].starts_group && speeds[1].starts_group && !speeds[2].starts_group
+    assert speeds[0].checked && !speeds[1].checked
+}
+
+test "the slider and Close count only for the player that is open" {
+    let q = UiMsgQueue.new<NowMsg>()
+    for what in [NOW_SEEK, NOW_CLOSE] {
+        let ev = now_event(what, "", 0u32, 3u32)
+        ev.x = 12.0
+        let presses: Vec<UiPress> = []
+        ui_now_press(mut presses, mut q, ev, 6u32)
+        ev.d = 0u32
+        ui_now_press(mut presses, mut q, ev, 0u32)
+        assert presses.is_empty()
+        ev.d = 5u32
+        ui_now_press(mut presses, mut q, ev, 5u32)
+        assert presses.len() == 1 && presses[0].cover_surface == 5u32 && presses[0].now_close == (what == NOW_CLOSE)
+        if what == NOW_SEEK { assert presses[0].now_seek == .Some(UiNowSeek { seconds: 12.0, track: 3u32 }) }
+    }
+}
+
+priv fn now_scene_draw(mut seen: str, mut open: str, mut app: App<str>) {
+    app.page("root", "Test") { _ => }
+    if open.is_empty() { return }
+    let later = open == "later"
+    app.cover("now") { c =>
+        c.on_dismiss("close")
+        if open == "form" { c.form { _ => }; return }
+        c.now_playing { n =>
+            n.title(open)
+            n.position(0.0, 100.0) { at => "seek $at" }
+            n.back_button("backward", "Back", "back")
+            n.play_button(false, "play")
+            n.forward_button("forward", "Next", if later { "next later" } else { "next" })
+            n.menu("speed", "", "1×", "Speed", false) { m =>
+                // The same places say something else by then
+                if later { m.option("New", "", false, "new") }
+                m.option("Slow", "", false, "slow")
+                m.option("Fast", "", false, "fast")
+            }
+        }
+    }
+}
+
+priv fn now_scene_on(mut seen: str, mut open: str, move msg: str, mut fx: Effects<str>) {
+    seen = "${seen}/${msg}"
+    if msg == "close" { open = "" }
+}
+
+test "presses in the full player keep their number, their order and what they said" {
+    provide { BkHost } {
+        let bx = media_bar_scene()
+        defer { window_destroy(bx.host.win) }
+        bx.win_state = "now"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw, now_scene_on)
+        bx.rt.cover_surface = 5u32
+        let app = App.for_test<str>()
+        app.inputs.platform = PLATFORM_IOS
+        now_scene_draw(mut bx.data, mut bx.win_state, mut app)
+        let .Some(shown) = app.now_messages.take() else { assert false; return }
+        shown.generation = 1u32
+        shown.surface = 5u32
+        bx.q.now_messages = [move shown]
+        let next = now_event(NOW_FORWARD, "", 0u32, 1u32)
+        let batch = [next.clone(), next.clone(), now_event(NOW_BACK, "", 0u32, 1u32), now_event(NOW_ITEM, "speed", 1u32, 1u32), now_event(NOW_PLAY, "", 0u32, 1u32)]
+        let wants = ui_ios_frame(mut bx, batch, now_scene_draw, now_scene_on)
+        assert bx.data == "/next"
+        bx.win_state = "later"
+        for _ in 1..batch.len() {
+            assert (wants & IOS_REQ_WANTS_FRAME) != 0u32
+            wants = ui_ios_frame(mut bx, [], now_scene_draw, now_scene_on)
+        }
+        assert bx.data == "/next/next/back/fast/play"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw, now_scene_on)
+        assert bx.data == "/next/next/back/fast/play" && bx.q.now_presses.is_empty()
+    }
+}
+
+/// The same player in an app that also hears when it goes to the background and comes back, and says something once a frame.
+priv fn now_scene_draw_all(mut seen: str, mut open: str, mut app: App<str>) {
+    // Declared against the order of the events
+    app.on_foreground("fg")
+    app.emit_once("shown", "once")
+    now_scene_draw(mut seen, mut open, mut app)
+    app.on_background("bg")
+}
+
+test "a press in the full player, a trip to the background and a keyed message come once each in one frame" {
+    provide { BkHost } {
+        let bx = media_bar_scene()
+        defer { window_destroy(bx.host.win) }
+        bx.win_state = "now"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw_all, now_scene_on)
+        assert bx.data == "/once"
+        bx.data = ""
+        bx.rt.cover_surface = 5u32
+        let app = App.for_test<str>()
+        app.inputs.platform = PLATFORM_IOS
+        now_scene_draw(mut bx.data, mut bx.win_state, mut app)
+        let .Some(shown) = app.now_messages.take() else { assert false; return }
+        shown.generation = 1u32
+        shown.surface = 5u32
+        bx.q.now_messages = [move shown]
+        let there_and_back = phase_events([LIFECYCLE_BACKGROUND, LIFECYCLE_FOREGROUND])
+        let batch = [now_event(NOW_PLAY, "", 0u32, 1u32), there_and_back[0].clone(), there_and_back[1].clone(), now_event(NOW_BACK, "", 0u32, 1u32)]
+        let _ = ui_ios_frame(mut bx, batch, now_scene_draw_all, now_scene_on)
+        assert bx.data == "/play/bg/fg/once"
+        // The second press has a frame of its own, and nothing else comes again
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw_all, now_scene_on)
+        assert bx.data == "/play/bg/fg/once/back/once"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw_all, now_scene_on)
+        assert bx.data == "/play/bg/fg/once/back/once/once" && bx.q.now_presses.is_empty()
+    }
+}
+
+test "what an earlier draw said is kept until the host has nothing older" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Now", "dev.bloodkit.test.now")
+        let q = UiMsgQueue.new<str>()
+        for i in 1u32..4u32 {
+            rt.now_shown = true
+            rt.now_generation = i
+            rt.cover_surface = 5u32
+            ui_publish_now(mut rt, mut q, .Some(UiNowMessages { actions: [UiNowAction { what: NOW_PLAY, item: 0u32, option: 0u32, msg: "$i" }] }))
+            // A draw whose player did not reach the host says nothing about it
+            ui_publish_now(mut rt, mut q, .Some(UiNowMessages { actions: [] }))
+        }
+        assert q.now_messages.len() == 3
+        let presses: Vec<UiPress> = []
+        ui_now_press(mut presses, mut q, now_event(NOW_PLAY, "", 0u32, 1u32), 0u32)
+        assert q.now_presses.pop_front() == .Some("1")
+        ui_now_caught_up(mut q)
+        assert q.now_messages.len() == 1 && q.now_messages[0].generation == 3u32
+    }
+}
+
+test "a form in the place of a full player is a cover of its own" {
+    provide { BkHost } {
+        let bx = media_bar_scene()
+        defer { window_destroy(bx.host.win) }
+        bx.win_state = "now"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw, now_scene_on)
+        assert bx.rt.cover_is_player && bx.rt.cover_was_open
+        bx.win_state = "form"
+        let _ = ui_ios_frame(mut bx, [], now_scene_draw, now_scene_on)
+        assert !bx.rt.cover_is_player && bx.data.is_empty()
+    }
+}
+
+test "on the Mac a form stands in for the full player" {
+    let app = App.for_test<NowMsg>()
+    now_draw(mut app)
+    let cover = app.plan.cover
+    assert cover.now_playing is .None && app.emitted.is_empty()
+    // What plays comes first, then the slider and the menus in the order they were given
+    assert cover.form_sections.len() == 4
+    let first = cover.form_sections[0]
+    assert first.title == "Song" && first.footer == ""
+    assert first.controls[0].id.contains("now/subtitle") && first.controls[0].label == "Album"
+    let row = first.controls[first.controls.len() - 1].buttons.clone()
+    let ids: Vec<str> = []
+    for b in row { ids.push(b.id.clone()) }
+    assert ids == ["now/back", "now/play", "now/forward", "now/note", "lyrics"]
+}
+
+test "on the Mac the slider says a place when it is let go, however small the step" {
+    let at = now_mac_slider()
+    for (held, value, says) in [(true, 0.5f32, 0u64), (false, 0.151, 1), (false, 0.5, 1)] {
+        let app = App.for_test<NowMsg>()
+        app.inputs.ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(at), kind: NCTL_KIND_SLIDER, int_val: 0i64, f32_val: value, f64_val: value.to_f64(), color_val: Color.clear(), held })
+        now_draw(mut app)
+        assert app.emitted.len() == says
+        if says == 1 { assert app.emitted[0] == .Seek((value * 200.0).to_f64()) }
+    }
+}
+
+priv fn now_mac_slider() -> str {
+    let app = App.for_test<NowMsg>()
+    now_draw(mut app)
+    now_slider_of(app).id
+}
+
+priv fn now_slider_of(app: App<NowMsg>) -> UiControlPlan {
+    for s in app.plan.cover.form_sections { for c in s.controls { if c.id.contains("now/at") { return c.clone() } } }
+    assert false
+    ui_ctrl_base(UI_CTRL_SLIDER, "", "")
+}
+
+priv fn now_let_go(id: str, value: f32, held: bool) -> UiCtrlInputEv {
+    UiCtrlInputEv { id_hash: fnv1a_u32(id), kind: NCTL_KIND_SLIDER, int_val: 0i64, f32_val: value, f64_val: value.to_f64(), color_val: Color.clear(), held }
+}
+
+/// A track of 200 s, or one of 300 s, that say who they are before or after their place.
+priv fn now_recording(shown: str, events: [UiCtrlInputEv], title: str, id: str, late: bool) -> App<NowMsg> {
+    let inp = UiFrameInputs.empty()
+    inp.now_slider = shown.clone()
+    now_recording_in(inp, events, title, id, late)
+}
+
+priv fn now_recording_in(inp: UiFrameInputs, events: [UiCtrlInputEv], title: str, id: str, late: bool) -> App<NowMsg> {
+    let app = App.new<NowMsg>(inp.clone())
+    for ev in events { app.inputs.ctrl_evs.push(ev.clone()) }
+    app.cover("now") { c =>
+        c.now_playing { n =>
+            if !late { n.title(title); n.track(id) }
+            n.position(20.0, if id == "second" || title == "Second" { 300.0 } else { 200.0 }) { at => .Seek(at) }
+            n.menu("speed", "speedometer", "1×", "Speed", false) { m => m.option("1×", "", true, .Speed(100u32)) }
+            if late { n.title(title); n.track(id) }
+        }
+    }
+    move app
+}
+
+test "on the Mac a slider that was let go counts only for its own track" {
+    // Two recordings with the same title, and two titles without an id
+    for (one, two) in [(("Twin", "first"), ("Twin", "second")), (("First", ""), ("Second", ""))] {
+        for late in [false, true] {
+            let slider = now_slider_of(now_recording("", [], one.0, one.1, late)).id
+            assert slider == now_slider_of(now_recording("", [], one.0, one.1, !late)).id
+            let ev = now_let_go(slider, 0.5, false)
+            let same = now_recording(slider, [ev.clone()], one.0, one.1, late)
+            assert same.emitted.len() == 1 && same.emitted[0] == .Seek(100.0)
+            assert now_recording(slider, [now_let_go(slider, 0.5, true)], one.0, one.1, late).emitted.is_empty()
+            // The next track has another slider, at its own place
+            let next = now_recording(slider, [ev.clone()], two.0, two.1, late)
+            let own = now_slider_of(next)
+            assert next.emitted.is_empty() && own.id != slider && own.f32_val == 20.0 / 300.0
+            // Both in one frame: only its own is heard
+            let both = now_recording(own.id, [now_let_go(own.id, 0.25, false), ev], two.0, two.1, late)
+            assert both.emitted.len() == 1 && both.emitted[0] == .Seek(75.0)
+        }
+        // A test that says the track first needs to know nothing about what was on screen
+        let slider = now_slider_of(now_recording("", [], one.0, one.1, false)).id
+        assert now_recording("", [now_let_go(slider, 0.5, false)], one.0, one.1, false).emitted.len() == 1
+    }
+    // The slider stands where it was asked for, before the menus
+    let sections = now_recording("", [], "Twin", "first", true).plan.cover.form_sections
+    assert sections.len() == 3 && sections[1].controls[0].kind == UI_CTRL_SLIDER && sections[2].controls[0].id.contains("speed")
+}
+
+/// How often the player asked for the message of its slider, and how many messages came out.
+priv fn now_calls(shown: str, events: [UiCtrlInputEv], late: bool, consumed: bool) -> (u32, u64) {
+    let app = App.for_test<NowMsg>()
+    app.inputs.now_slider = shown.clone()
+    app.inputs.consumed = consumed
+    for ev in events { app.inputs.ctrl_evs.push(ev.clone()) }
+    let calls = 0u32
+    app.cover("now") { c =>
+        c.now_playing { n =>
+            if !late { n.track("first") }
+            n.position(20.0, 200.0) { at => calls += 1u32; .Seek(at) }
+            if late { n.track("first") }
+        }
+    }
+    (calls, app.emitted.len())
+}
+
+test "the message of the player's slider is asked for once, and never for another slider" {
+    let slider = now_slider_of(now_recording("", [], "", "first", false)).id
+    let own = now_let_go(slider, 0.5, false)
+    let volume = now_let_go("volume", 0.5, false)
+    for late in [false, true] {
+        assert now_calls(slider, [own.clone()], late, true) == (0u32, 0u64)
+        assert now_calls(slider, [volume.clone()], late, false) == (0u32, 0u64)
+        assert now_calls(slider, [own.clone(), volume.clone()], late, false) == (1u32, 1u64)
+        assert now_calls(slider, [volume.clone(), own.clone()], late, false) == (1u32, 1u64)
+        assert now_calls(slider, [now_let_go(slider, 0.5, true)], late, false) == (0u32, 0u64)
+    }
+}
+
+test "the Mac's window knows which slider of the player it showed" {
+    provide { BkHost } {
+        let host = AppController.create(WindowConfig.headless("Now", 800.0, 640.0))
+        defer { window_destroy(host.win) }
+        let rt = UiWindowRuntime.new("Now", "dev.bloodkit.test.nowSlider")
+        let q = UiMsgQueue.new<NowMsg>()
+        let start = ui_ingest_events(mut rt, mut q, mut host, [], false)
+        assert start.now_slider == ""
+        let first = now_recording_in(start, [], "Twin", "first", true)
+        let slider = now_slider_of(first).id
+        rt.last_plan = move first.plan
+        let change = Event.zero()
+        change.kind = EV_NATIVE_CONTROL_CHANGED
+        change.a = fnv1a_u32(slider)
+        change.b = NCTL_KIND_SLIDER
+        change.x = 0.5
+        let inp = ui_ingest_events(mut rt, mut q, mut host, [change], false)
+        assert inp.now_slider == slider && inp.ctrl_evs.len() == 1
+        let heard = now_recording_in(inp, [], "Twin", "first", true)
+        assert heard.emitted.len() == 1 && heard.emitted[0] == .Seek(100.0)
+        assert now_recording_in(inp, [], "Twin", "second", true).emitted.is_empty()
+    }
+}

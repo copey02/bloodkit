@@ -618,6 +618,14 @@ void bk_mac_accessory_sync(uint64_t handle, const BkMacAccessoryConfig *cfg, con
     bk_ring_bar_synced(slot);
 }
 
+/// The Mac has no such view: there `c.now_playing` becomes a form.
+void bk_now_playing_sync(uint64_t handle, uint32_t surface_id, const BkNowPlayingConfig *cfg,
+                         const BkNowPlayingItem *items, size_t item_count, const BkNowPlayingOption *options, size_t option_count,
+                         const float *marks, size_t mark_count, const uint8_t *strings, size_t strings_len) {
+    (void)handle; (void)surface_id; (void)cfg; (void)items; (void)item_count; (void)options; (void)option_count;
+    (void)marks; (void)mark_count; (void)strings; (void)strings_len;
+}
+
 void bk_mac_cover_sync(uint64_t handle, const BkMacCoverConfig *cfg, const uint8_t *strings, size_t strings_len) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot || !slot->canvas || slot->is_headless) return;

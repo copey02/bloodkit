@@ -349,6 +349,7 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 }
 @end
 
+@class BKIOSNowPlayingView;
 @interface BKIOSHostedSheetVC : UIViewController <UISheetPresentationControllerDelegate, UIAdaptivePresentationControllerDelegate>
 @property (nonatomic, assign) uint32_t bkSheetId;
 @property (nonatomic, strong) BKIOSCanvasView *bkSurfaceCanvas;
@@ -371,6 +372,11 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 @property (nonatomic, strong) UIBarButtonItem *bkFormHeaderCloseItem;
 @property (nonatomic, strong) UIBarButtonItem *bkFormHeaderConfirmItem;
 @property (nonatomic, assign) BOOL bkIsFullScreen;
+/// The full player, which covers the canvas. It opens out of the player bar and closes into it by itself.
+@property (nonatomic, strong) BKIOSNowPlayingView *bkNowPlaying;
+@property (nonatomic, assign) BOOL bkIsPlayer;
+/// The full player reaches the status bar
+@property (nonatomic, assign) BOOL bkPlayerIsUp;
 @property (nonatomic, assign) BOOL userDismissed;
 @property (nonatomic, assign) uint32_t currentDetent;
 @property (nonatomic, assign) uint32_t lastAppliedDetent;
@@ -380,6 +386,16 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 @end
 
 @implementation BKIOSHostedSheetVC
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    if (!_bkIsPlayer) return super.preferredStatusBarStyle;
+    if (_bkPlayerIsUp) return UIStatusBarStyleLightContent;
+    // Until then the page behind it is what the status bar stands on
+    UIView *page = _bkMasterCanvas;
+    BkWindowSlot *slot = page ? bk_slot_get(_bkMasterCanvas.bkHandle) : NULL;
+    uint32_t eff = !slot ? 0u : slot->status_bar_style != 0u ? slot->status_bar_style : slot->inferred_status_bar_style;
+    if (eff == 0u) eff = page.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark ? 1u : 2u;
+    return eff == 1u ? UIStatusBarStyleLightContent : UIStatusBarStyleDarkContent;
+}
 - (void)restoreModalHiddenView {
     UIView *v = _bkModalHiddenView;
     _bkModalHiddenView = nil;
@@ -395,6 +411,7 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
     // Do NOT set v.accessibilityViewIsModal = YES on the child VC inside UINavigationController:
     // sheetNav.view / presentedView already has accessibilityViewIsModal = YES, and setting it on
     // this inner child would hide sibling UINavigationBar / _UIFloatingBarContainerView (Close & Done on Duo!).
+    if (_bkIsPlayer) { v.backgroundColor = UIColor.clearColor; v.opaque = NO; }
     self.view = v;
 }
 - (void)viewDidLoad {
@@ -584,6 +601,7 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 }
 @end
 
+static void bk_now_lift(UIPanGestureRecognizer *g);
 @interface BKIOSAccessoryContentView : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) BKIOSCanvasView *bkCanvasView;
 @property (nonatomic, strong) UIImageView *artworkView;
@@ -666,6 +684,10 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
     tap.delegate = self;
     tap.cancelsTouchesInView = NO;
     [self addGestureRecognizer:tap];
+    UIPanGestureRecognizer *lift = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onLift:)];
+    lift.delegate = self;
+    lift.maximumNumberOfTouches = 1;
+    [self addGestureRecognizer:lift];
 
     [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class] withAction:@selector(textSizeChanged)];
 #if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
@@ -702,6 +724,19 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldReceiveTouch:(UITouch *)touch {
     (void)recognizer;
     return ![touch.view isDescendantOfView:_btn1] && ![touch.view isDescendantOfView:_btn2];
+}
+
+/// Only upwards: a finger along the bar is the system's.
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)recognizer {
+    if (![recognizer isKindOfClass:UIPanGestureRecognizer.class]) return YES;
+    CGPoint v = [(UIPanGestureRecognizer *)recognizer velocityInView:self];
+    return v.y < 0.0 && fabs(v.y) > fabs(v.x);
+}
+
+/// Pulled up it opens what a tap opens. The full player stays with the finger from there.
+- (void)onLift:(UIPanGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) [self emitAccessoryTap:0u];
+    bk_now_lift(g);
 }
 
 - (void)onBodyTap { [self emitAccessoryTap:0u]; }

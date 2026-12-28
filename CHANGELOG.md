@@ -32,6 +32,8 @@ List only what is merged on main. Take the entry from the pull request's title.
   iOS. When you copy new scripts into an app, `scripts/look-ios.sh` and `scripts/contact-sheet.m` belong with them
 - 2026-12-27: Test a `--small` device link with HMAC and AES-GCM, and iOS stacks of several pages that open at once, fold
   and go back one page at a time (#43)
+- 2026-12-27: Add `c.now_playing { n => ... }`, a full player for the cover a player bar opens. On iPhone and iPad the bar
+  turns into it in one Metal pass and follows a finger up and down; on the Mac it is a form.
 
 ### Changed
 

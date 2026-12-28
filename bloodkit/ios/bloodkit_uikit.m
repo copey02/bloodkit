@@ -17,6 +17,7 @@
 #include "private/08_canvas_state_and_navigation_items.inc"
 #include "private/09_navigation_and_tab_sync.inc"
 #include "private/10_split_view.inc"
+#include "private/10a_now_playing.inc"
 
 // BKIOSCanvasView begins with the Metal layer and page surfaces
 #include "private/11_metal_canvas_and_surfaces.inc"

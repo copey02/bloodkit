@@ -92,6 +92,8 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-worker.sh               # 100,000 messages per batch, in order and exactly once
 ./scripts/test-together.sh             # Navigation, controls, dragging, Undo, and a worker
 
+./scripts/test-now-playing.sh          # The iPhone's full player, with UIKit on this Mac
+
 # Dev loop (use --skip-ios without a simulator)
 ./scripts/test-dev-host-dirfd.sh       # Headless dev host directory swaps, symlinks and concurrent state saves
 ./scripts/test-dev-loop.sh

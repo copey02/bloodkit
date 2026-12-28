@@ -3404,3 +3404,118 @@ fragment float4 glyphQuadFragment(
         return float4(in.color.rgb, a);
     }
 }
+
+#if !defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) // only the iPhone and iPad draw the full player
+// ============================================================================
+// Now Playing: the player bar turning into the full player
+// ============================================================================
+// One pass draws all of it: a liquid shape that starts as the bar, the colours of the artwork flooding it, and the artwork
+// on its way from the bar to its place. Matches BkNowPlayingUniforms in 10a_now_playing.inc. Lengths are pixels.
+
+struct NowPlayingUniforms {
+    float4 shape;       // left, top, right, bottom
+    float4 art;         // left, top, right, bottom
+    float4 base;        // what the shape is before the colours reach it, not premultiplied
+    float2 size;
+    float  corner;
+    float  artCorner;
+    float  flood;       // how far the colours have come, 0 to 1
+    float  time;
+    float  bulge;       // how far the middle of the top edge runs ahead
+    float  bulgeX;      // where that middle is
+    float  pinch;       // how much the sides draw in while it is stretched
+    float  shadow;
+    float  dim;         // over what is behind the shape
+    float  artMix;      // from the last artwork to this one
+    float  colorMix;    // the same for the colours
+    float  rim;
+    float  hasArt;
+    float  scale;
+    float4 words;       // where the bar's text and buttons are: left, top, right, bottom
+    float4 ink;         // the colour of the text, and how much of it all is seen
+    float4 tint;        // the colour of the buttons
+};
+
+static float nowRoundBox(float2 p, float2 half_, float r) {
+    r = min(r, min(half_.x, half_.y));
+    float2 q = abs(p) - half_ + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+fragment float4 nowPlayingFragment(FullscreenOut in [[stage_in]],
+                                   constant NowPlayingUniforms &u [[buffer(0)]],
+                                   texture2d<float> artNew [[texture(0)]],
+                                   texture2d<float> artOld [[texture(1)]],
+                                   texture2d<float> colNew [[texture(2)]],
+                                   texture2d<float> colOld [[texture(3)]],
+                                   texture2d<float> words [[texture(4)]]) {
+    constexpr sampler sharp(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    constexpr sampler soft(filter::linear, address::mirrored_repeat);
+    float2 p = in.position.xy;
+
+    // The shape. Near the finger its top runs ahead of the rest, and its waist narrows, as a drop does when it is pulled.
+    float2 c = (u.shape.xy + u.shape.zw) * 0.5, h = max((u.shape.zw - u.shape.xy) * 0.5, float2(1.0));
+    float down = saturate((p.y - u.shape.y) / (2.0 * h.y));
+    float across = p.x < u.bulgeX ? (u.bulgeX - p.x) / max(u.bulgeX - u.shape.x, 1.0) : (p.x - u.bulgeX) / max(u.shape.z - u.bulgeX, 1.0);
+    float2 w = p;
+    w.y += u.bulge * max(1.0 - across * across, 0.0) * (1.0 - down) * (1.0 - down);
+    w.x = c.x + (p.x - c.x) * (1.0 + u.pinch * sin(M_PI_F * down));
+    float d = nowRoundBox(w - c, h, u.corner);
+    float cov = saturate(0.5 - d / max(fwidth(d), 0.75));
+
+    // The colours: the artwork, blurred, folded into itself by a slow current.
+    float2 q = p / u.size.x;
+    float t = u.time;
+    q += 0.22 * sin(q.yx * float2(2.3, 1.9) + t * float2(0.23, -0.19));
+    q += 0.13 * sin(q.yx * float2(4.1, 3.7) + t * float2(-0.31, 0.27) + 1.7);
+    q += 0.06 * sin(q.yx * float2(7.9, 8.3) + t * float2(0.41, 0.37) + 4.1);
+    float3 col = mix(colOld.sample(soft, q * 0.62).rgb, colNew.sample(soft, q * 0.62).rgb, u.colorMix);
+    col *= mix(1.06, 0.66, smoothstep(0.30, 1.0, p.y / u.size.y));
+
+    // They come out of the artwork like ink in water.
+    float2 artC = (u.art.xy + u.art.zw) * 0.5, artH = max((u.art.zw - u.art.xy) * 0.5, float2(0.5));
+    float2 away = p - artC;
+    float ang = atan2(away.y, away.x);
+    float far = length(away) / length(u.size);
+    far += far * (0.16 * sin(ang * 3.0 + t * 2.1) + 0.10 * sin(ang * 5.0 - t * 2.9 + 2.0));
+    float reach = u.flood * 1.5;
+    float wet = 1.0 - smoothstep(reach * 0.50 - 0.004, reach, far);
+    wet = u.flood >= 0.999 ? 1.0 : wet;
+    float front = wet * (1.0 - wet) * 4.0 * (1.0 - u.flood);
+    col += col * front * 0.55;
+
+    // Shadow of the artwork on them
+    float ds = nowRoundBox(p - artC - float2(0.0, 14.0 * u.scale * u.shadow), artH * 0.97, u.artCorner);
+    float s = max(ds, 0.0) / (30.0 * u.scale * max(u.shadow, 0.05));
+    col *= 1.0 - 0.42 * u.shadow * exp(-s * s * 1.6);
+
+    float bodyA = cov * mix(u.base.a, 1.0, wet);
+    float3 body = mix(u.base.rgb, col, wet);
+    // Light along the edge while it is a drop
+    float edge = smoothstep(-2.6 * u.scale, 0.0, d) * cov;
+    body += edge * u.rim * mix(0.5, 0.16, down);
+    // Without it the slow gradients show steps
+    float grain = fract(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453) - 0.5;
+    body += grain / 255.0;
+
+    float4 out = float4(body * bodyA, bodyA);
+    // The bar's own words, white where the colours have come to them
+    if (u.ink.a > 0.0 && all(p >= u.words.xy) && all(p < u.words.zw)) {
+        float3 m = words.sample(sharp, (p - u.words.xy) / (u.words.zw - u.words.xy)).rgb * u.ink.a * cov;
+        out = mix(out, float4(mix(u.ink.rgb, float3(1.0), wet), 1.0), m.r + m.g * 0.6);
+        out = mix(out, float4(mix(u.tint.rgb, float3(1.0), wet), 1.0), m.b);
+    }
+    out.a += (1.0 - out.a) * u.dim * (1.0 - cov);
+
+    float da = nowRoundBox(p - artC, artH, u.artCorner);
+    float artA = saturate(0.5 - da / max(fwidth(da), 0.75));
+    if (artA > 0.0) {
+        float2 uv = (p - u.art.xy) / max(u.art.zw - u.art.xy, float2(1.0));
+        float3 a = mix(artOld.sample(sharp, uv).rgb, artNew.sample(sharp, uv).rgb, u.artMix);
+        a = mix(col * 0.72 + 0.10, a, u.hasArt);
+        a += (1.0 - smoothstep(0.0, 1.0 * u.scale, -da)) * 0.07;
+        out = float4(a * artA, artA) + out * (1.0 - artA);
+    }
+    return out;
+}
+#endif

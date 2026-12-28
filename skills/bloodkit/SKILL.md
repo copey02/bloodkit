@@ -126,7 +126,7 @@ Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `ac
 
 - [`examples/rows100k`](../../examples/rows100k/src/app.blood) shows a virtual list with selection.
 - [`examples/log`](../../examples/log/src/state.blood) (Roast Log) handles keyed storage outcomes and retries.
-- [`examples/player`](../../examples/player/src/state.blood) (Blood Tunes) connects media commands to a player accessory and a Now Playing cover. It simulates built-in tracks and uses `AudioPlayer` for local audio files you open.
+- [`examples/player`](../../examples/player/src/state.blood) (Blood Tunes) connects media commands to a player accessory and a Now Playing cover. For anything that plays, use `app.accessory` with `a.on_tap` and `c.now_playing` in the cover it opens: you get the full player, its transition and its gestures without drawing any of it. It simulates built-in tracks and uses `AudioPlayer` for local audio files you open.
 
 ## Every day
 
