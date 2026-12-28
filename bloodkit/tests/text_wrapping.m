@@ -350,7 +350,6 @@ static void check_reclaim_off_main(BkMetalEngine *eng) {
             dispatch_group_leave(clearing);
         }];
     }
-    int cleared = 0;
     for (int i = 0; i < 300; i++) {
         @autoreleasepool {
             // New widths, so that no line comes from the result cache.
@@ -358,16 +357,20 @@ static void check_reclaim_off_main(BkMetalEngine *eng) {
             BKWrapLayout *plain = check(eng, @"A well-known office, cleared while AV To wraps", width, 13, 400, 0);
             BKWrapLayout *mixed = check(eng, @"Cleared שלום while 👩🏽‍💻 wraps", width, 13, 400, 0);
             assert(plain->pieces && !mixed->pieces);
-            if (i % 3 == 0) {
-                drain_main_queue();
-                cleared += g_wrapLayouts.count == 0;
-            }
+            if (i % 3 == 0) drain_main_queue();
         }
+    }
+    // A queue sentinel can run before any helper gets CPU time. Keep the helpers alive
+    // until a clear has actually removed the layouts from the last wrap.
+    CFAbsoluteTime limit = CFAbsoluteTimeGetCurrent() + 10;
+    while (g_wrapLayouts.count) {
+        assert(CFAbsoluteTimeGetCurrent() < limit);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
     }
     g_stopClearing = YES;
     assert(!dispatch_group_wait(clearing, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
     @autoreleasepool { drain_main_queue(); }
-    assert(cleared && g_wrapLayouts.count == 0);
+    assert(g_wrapLayouts.count == 0);
     @autoreleasepool { check(eng, @"Reclaimed elsewhere שלום text", 90, 13, 400, 0); }
     assert(g_wrapLayouts.count == 1);
 }
