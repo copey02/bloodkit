@@ -14,7 +14,7 @@ Liquid Glass — is rendered by BloodKit in Metal so large lists and custom visu
 The goal is a simple way to ship native Apple apps: one codebase for every screen size, no Xcode project to maintain,
 and one CLI (`bin/bk`) to create, run, test, and build.
 
-> BloodKit is currently at [v0.4.0](CHANGELOG.md#040---2026-12-27). Both Blood and BloodKit are early-stage and APIs
+> BloodKit is currently at [v0.5.0](CHANGELOG.md#050---2026-12-27). Both Blood and BloodKit are early-stage and APIs
 > can still change before 1.0.
 
 ## Screenshots
