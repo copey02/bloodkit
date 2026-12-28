@@ -88,11 +88,19 @@ pub struct NowPlaying<Msg> {
     pub form: Form<Msg>
     pub transport: Vec<UiNowButton<Msg>>
     pub actions: Vec<UiNowAction<Msg>>
-    /// The message of the slider, until it is known what plays
-    pub sought: Vec<Msg>
+    /// What the slider would say, until it is known what plays
+    pub sought: Vec<UiNowSought<Msg>>
+    /// The Mac's section for the slider, which waits for that too
+    pub slider_at: Option<u64>
     /// The Mac's button for the subtitle
     pub on_subtitle: Vec<Msg>
 }
+
+/// The message for a slider that was let go. On the phone `from` is the track that it showed, and on the Mac the key of its control.
+pub struct UiNowSought<Msg> { from: u32, msg: Msg }
+
+@derive(Copy)
+pub struct UiNowLetGo { pub from: u32, pub seconds: f64 }
 
 /// A button of the Mac's form, kept until the row it stands in is known.
 pub struct UiNowButton<Msg> { at: u32, id: str, label: str, symbol: str, role: UiButtonRole, msg: Msg }
@@ -123,6 +131,7 @@ pub fn ui_cover_begin_now_playing<Msg>(c: Cover<Msg>) -> NowPlaying<Msg> {
         actions: Vec.new()
         on_subtitle: Vec.new()
         sought: Vec.new()
+        slider_at: .None
     }
 }
 
@@ -132,7 +141,21 @@ pub fn ui_cover_end_now_playing<Msg>(mut c: Cover<Msg>, move n: NowPlaying<Msg>)
         let f = move n.form
         // The form of the Mac: the artwork, what plays, and its buttons in a row
         let p = move n.plan
-        for m in move n.sought { c.emitted.push(move m) }
+        if n.slider_at is .Some(i) {
+            // Another track has a slider of its own, so what the last one still says is not for this
+            let id = "now/at/${ui_now_track(p)}"
+            let s = ui_form_begin_section(f, "", "")
+            let v = p.at_s.to_f32()
+            s.slider(id, "Position", mut v, 0.0, ui_now_slider_end(p))
+            let key = ui_key(s.inputs, UI_CTRL_SLIDER, id)
+            if ui_find_ctrl_ev(s.inputs, key) is .Some(ev) && !ev.held {
+                let said: Vec<Msg> = []
+                for m in move n.sought { if m.from == ev.id_hash { said = [move m.msg] } }
+                for m in move said { c.emitted.push(move m) }
+            }
+            if s.binding_changed { f.binding_changed = true }
+            f.sections[i] = move s.plan
+        }
         c.hero_image_fit(p.artwork_path, 300.0, 14.0, true, p.placeholder, p.title)
         let buttons = move n.transport
         buttons.sort_by({ a, b => a.at.cmp(b.at) })
@@ -159,9 +182,8 @@ pub fn ui_cover_end_now_playing<Msg>(mut c: Cover<Msg>, move n: NowPlaying<Msg>)
         return
     }
     // A place in what played before is no place in this
-    if n.inputs.now_seek is .Some(seek) && seek.track == ui_now_track(n.plan) {
-        for m in move n.sought { c.emitted.push(move m) }
-    }
+    let track = ui_now_track(n.plan)
+    for m in move n.sought { if m.from == track { c.emitted.push(move m.msg) } }
     c.now_messages = .Some(UiNowMessages { actions: move n.actions })
     c.plan.now_playing = .Some(move n.plan)
 }
@@ -205,16 +227,27 @@ pub fn NowPlaying.position<Msg>(mut n: NowPlaying<Msg>, at_s: f64, length_s: f64
     n.plan.at_s = if at_s > 0.0 { at_s } else { 0.0 }
     n.plan.length_s = if length_s > 0.0 { length_s } else { 0.0 }
     n.plan.can_seek = length_s > 0.0
-    let let_go: Option<f64> = .None
-    if n.on_mac {
-        let v = n.plan.at_s.to_f32()
-        let s = ui_form_begin_section(n.form, "", "")
-        s.slider("now/at", "Position", mut v, 0.0, if length_s > 1.0 { length_s.to_f32() } else { 1.0 })
-        if ui_find_ctrl_ev(s.inputs, ui_key(s.inputs, UI_CTRL_SLIDER, "now/at")) is .Some(ev) && !ev.held { let_go = .Some(v.to_f64()) }
-        ui_form_end_section(mut n.form, move s)
-    } else if !n.inputs.consumed && n.inputs.now_seek is .Some(seek) { let_go = .Some(seek.seconds) }
-    if let_go is .Some(at) { n.sought = [build_msg(at)] }
+    n.sought = []
+    for at in ui_now_let_go(mut n) { n.sought.push(UiNowSought { from: at.from, msg: build_msg(at.seconds) }) }
 }
+
+/// The sliders that were let go. Which of them is this track's is known once everything about the track was said.
+pub fn ui_now_let_go<Msg>(mut n: NowPlaying<Msg>) -> Vec<UiNowLetGo> {
+    let found: Vec<UiNowLetGo> = Vec.new()
+    if n.on_mac {
+        if n.slider_at is .None {
+            n.slider_at = .Some(n.form.sections.len())
+            let s = ui_form_begin_section(n.form, "", "")
+            ui_form_end_section(mut n.form, move s)
+        }
+        for ev in n.inputs.ctrl_evs {
+            if (ev.kind == UI_CTRL_SLIDER || ev.kind == NCTL_KIND_SLIDER) && !ev.held { found.push(UiNowLetGo { from: ev.id_hash, seconds: (c_clamp01(ev.f32_val) * ui_now_slider_end(n.plan)).to_f64() }) }
+        }
+    } else if !n.inputs.consumed && n.inputs.now_seek is .Some(seek) { found.push(UiNowLetGo { from: seek.track, seconds: seek.seconds }) }
+    found
+}
+
+priv fn ui_now_slider_end(p: UiNowPlayingPlan) -> f32 { if p.length_s > 1.0 { p.length_s.to_f32() } else { 1.0 } }
 
 /// A stretch of it, in seconds, that the slider shows cut out, such as an ad that will be skipped.
 pub fn NowPlaying.mark<Msg>(mut n: NowPlaying<Msg>, from_s: f64, to_s: f64) {

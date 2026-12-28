@@ -256,6 +256,55 @@ test "on the Mac the slider says a place when it is let go, however small the st
 priv fn now_mac_slider() -> str {
     let app = App.for_test<NowMsg>()
     now_draw(mut app)
-    for s in app.plan.cover.form_sections { for c in s.controls { if c.id.contains("now/at") { return c.id.clone() } } }
-    ""
+    now_slider_of(app).id
 }
+
+priv fn now_slider_of(app: App<NowMsg>) -> UiControlPlan {
+    for s in app.plan.cover.form_sections { for c in s.controls { if c.id.contains("now/at") { return c.clone() } } }
+    assert false
+    ui_ctrl_base(UI_CTRL_SLIDER, "", "")
+}
+
+priv fn now_let_go(id: str, value: f32, held: bool) -> UiCtrlInputEv {
+    UiCtrlInputEv { id_hash: fnv1a_u32(id), kind: NCTL_KIND_SLIDER, int_val: 0i64, f32_val: value, f64_val: value.to_f64(), color_val: Color.clear(), held }
+}
+
+/// A track of 200 s, or one of 300 s, that say who they are before or after their place.
+priv fn now_recording(events: [UiCtrlInputEv], title: str, id: str, late: bool) -> App<NowMsg> {
+    let app = App.for_test<NowMsg>()
+    for ev in events { app.inputs.ctrl_evs.push(ev.clone()) }
+    app.cover("now") { c =>
+        c.now_playing { n =>
+            if !late { n.title(title); n.track(id) }
+            n.position(20.0, if id == "second" || title == "Second" { 300.0 } else { 200.0 }) { at => .Seek(at) }
+            n.menu("speed", "speedometer", "1×", "Speed", false) { m => m.option("1×", "", true, .Speed(100u32)) }
+            if late { n.title(title); n.track(id) }
+        }
+    }
+    move app
+}
+
+test "on the Mac a slider that was let go counts only for its own track" {
+    // Two recordings with the same title, and two titles without an id
+    for (one, two) in [(("Twin", "first"), ("Twin", "second")), (("First", ""), ("Second", ""))] {
+        for late in [false, true] {
+            let slider = now_slider_of(now_recording([], one.0, one.1, late))
+            assert slider.id == now_slider_of(now_recording([], one.0, one.1, !late)).id
+            let ev = now_let_go(slider.id, 0.5, false)
+            let same = now_recording([ev.clone()], one.0, one.1, late)
+            assert same.emitted.len() == 1 && same.emitted[0] == .Seek(100.0)
+            assert now_recording([now_let_go(slider.id, 0.5, true)], one.0, one.1, late).emitted.is_empty()
+            // The next track has another slider, at its own place
+            let next = now_recording([ev.clone()], two.0, two.1, late)
+            let own = now_slider_of(next)
+            assert next.emitted.is_empty() && own.id != slider.id && own.f32_val == 20.0 / 300.0
+            // Both in one frame: only its own is heard
+            let both = now_recording([now_let_go(own.id, 0.25, false), ev], two.0, two.1, late)
+            assert both.emitted.len() == 1 && both.emitted[0] == .Seek(75.0)
+        }
+    }
+    // The slider stands where it was asked for, before the menus
+    let sections = now_recording([], "Twin", "first", true).plan.cover.form_sections
+    assert sections.len() == 3 && sections[1].controls[0].kind == UI_CTRL_SLIDER && sections[2].controls[0].id.contains("speed")
+}
+
