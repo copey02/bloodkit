@@ -24,10 +24,10 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 This release has no breaking changes. Blood stays at 0.0.25 and the minimum iOS version stays at 17.4.
 
-To use `bk.json`, `--framework`, `--resource`, layered `.icon` files and the improvements to `bk dev` and `gen-entry.sh`,
-copy the updated `bin/bk` and `scripts/` files into your app. Optionally refresh `AGENTS.md`, `docs/API.md` and
-`skills/bloodkit/SKILL.md`. You can also run `./bin/bk new` from v0.5.0 and copy `bk.json` and the scripts you need
-from the generated app.
+Run `./bin/bk new` from v0.5.0 to generate a fresh app, and copy its `vendor/bloodkit/`, `bin/bk` and `scripts/`
+into yours. To use `bk.json`, copy that too and fill in your app's settings. Without it, your `scripts/run-mac.sh`
+and `scripts/run-ios.sh` keep working. To refresh the guides, also copy `AGENTS.md`, `docs/API.md` and
+`skills/bloodkit/SKILL.md`.
 
 ### Added
 
@@ -53,8 +53,8 @@ from the generated app.
 
 - 2026-12-27: Use an absolute output path in `accent-color.sh` so parallel builds write assets to the right
   bundle (#39)
-- 2026-12-27: Harden `bk dev` reloads in `dev_loop.py` by replacing files atomically and avoiding symlinks in
-  private build folders (#42)
+- 2026-12-27: Keep `bk dev` from writing through a symlink that takes the place of one of its private build
+  folders (#42)
 - 2026-12-27: Say where app sources belong when `<pkg>/src/` is missing or has no `.blood` files, instead of failing in
   `gen-entry.sh` without a useful path. Part of #36 (#50)
 - 2026-12-27: Fix a race in `text_wrapping.m` that could fail the test on a busy Mac (#50)
