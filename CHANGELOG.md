@@ -18,36 +18,73 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
+### Upgrading from 0.5.0
+
+**Breaking:** `MediaCommand` adds `SkipForward(f32)`, `SkipBackward(f32)` and `SessionLost`. A `match` on it that lists every
+case must handle these three or end in a wildcard arm, `_ => ()`.
+
+Plain `app.emit` messages can now arrive more than once per frame, on additional input or load passes. Keep the condition
+true until `on` clears it. Use `app.emit_once(key, msg)` for at most one delivery per key per frame.
+
+Blood stays at 0.0.25 and the minimum iOS version stays at 17.4.
+
+Run `./bin/bk new` from v0.6.0 to generate a fresh app, and copy its `vendor/bloodkit/`, `bin/bk` and `scripts/`
+into yours. Keep your own `bk.json`, `workspace.blood` and app package folder (including `<pkg>/src/`), plus any legacy run
+scripts (`scripts/run-mac.sh` and `scripts/run-ios.sh`). To refresh the guides, also copy `AGENTS.md` and the `docs/` folder
+(`docs/API.md` and `docs/LOW_LEVEL_API.md`) from the generated app, and `skills/bloodkit/SKILL.md` from the BloodKit
+repository if you use it.
+
 ### Added
 
-- 2026-12-27: Add window lifecycle hooks that deliver background and foreground changes in order (#34)
-- 2026-12-27: Add form edit callbacks, slider release messages and backup exclusion for stored files
-- 2026-12-27: Add standalone iOS audio sessions and Now Playing artwork, playback rates and skips (#35)
-- 2026-12-27: Add adaptive collections, destination pages and keyed `app.emit_once` messages
-- 2026-12-27: Add network reachability and cellular status, incoming URL messages and actionable notices (#34, #44, #45)
-- 2026-12-27: Deliver dropped file and folder paths to a Mac window in pasteboard order through `app.on_file_drop` (#44)
+- 2026-12-27: Add `c.now_playing { n => ... }`, a full-screen player for the cover a player bar opens. On iPhone and iPad the
+  bar grows into it in one Metal pass, with a background in the artwork's colors, and follows a finger up and down. On the
+  Mac it is a form. `n.track(id)` tells apart tracks with the same title, and long `n.notice` texts wrap. `examples/player`
+  uses it (#41)
+- 2026-12-27: Add `app.on_background` and `app.on_foreground`, which deliver each change to every window in order. On iOS the
+  background message arrives before the app can be suspended. Part of #34 (#57)
+- 2026-12-27: Add `app.is_online()`, `app.is_on_cellular()` and `app.on_open_url` for the network state and incoming URLs.
+  Part of #34 (#57)
+- 2026-12-27: Add controls that send a message for each edit: `switch_changed`, `picker_changed`, `picker_value_changed`,
+  `segmented_changed`, `stepper_changed`, `slider_changed` and `search_changed`. `slider_edit` also says when the slider is
+  let go (#57)
+- 2026-12-27: Add `fx.exclude_from_backup(path)` to keep a stored file or folder out of backups (#57)
+- 2026-12-27: Add `AudioSessionMode` with `fx.audio_session` and `audio_session_set` for iOS apps with their own audio
+  engine, `NowPlayingInfo` with `fx.now_playing_info` for artwork and playback rate, and `fx.media_commands_skip` for skip
+  buttons on the lock screen. Closes #35 (#57)
+- 2026-12-27: Add `d.pages(path)`, which declares every level of a `NavPath` at once, and `adaptive_collection`, which shows
+  tiles where two or more fit side by side and list rows elsewhere (#57)
+- 2026-12-27: Add `app.emit_once(key, msg)`, which delivers a message from any pass of `draw`, at most once a frame for each
+  key (#57)
+- 2026-12-27: Add `fx.notice`, a short native message with an action button. It stays clear of tab and player bars. On iOS it
+  also moves into an open sheet and stays above the software keyboard, and its button follows Dynamic Type and goes below
+  the message when a row has no room for both. Closes #45 (#57, #60)
+- 2026-12-27: Add `app.on_file_drop` on the Mac, which delivers the paths of files and folders dropped on a window in
+  pasteboard order. Closes #44 (#57)
 - 2026-12-27: Add `bk look ios`, which puts an app in light, dark and the largest text side by side in one labeled PNG, on an
-  iPhone and an iPhone Duo if there is one. It reads `bk.json`, takes `--bloodkit DIR`, and gives the simulators their own
-  settings back. `--scene NAME` starts the app with `BK_LOOK_SCENE=NAME`, which `init_data()` and `init_win()` can read on
-  iOS. When you copy new scripts into an app, `scripts/look-ios.sh` and `scripts/contact-sheet.m` belong with them
+  iPhone and an iPhone Duo if there is one. It reads `bk.json`, takes `--bloodkit DIR`, waits out the Duo's blank launch
+  frames, and gives the simulators their own settings back. `--scene NAME` starts the app with `BK_LOOK_SCENE=NAME`, which
+  `init_data()` and `init_win()` can read on iOS. When you copy new scripts into an app, `scripts/look-ios.sh` and
+  `scripts/contact-sheet.m` belong with them (#53)
 - 2026-12-27: Test a `--small` device link with HMAC and AES-GCM, and iOS stacks of several pages that open at once, fold
-  and go back one page at a time (#43)
-- 2026-12-27: Add `c.now_playing { n => ... }`, a full player for the cover a player bar opens. On iPhone and iPad the bar
-  turns into it in one Metal pass and follows a finger up and down; on the Mac it is a form.
+  and go back one page at a time. Closes #43 (#53)
 
 ### Changed
 
-- 2026-12-27: **Breaking:** exhaustive `MediaCommand` matches must handle `SkipForward`, `SkipBackward` and `SessionLost` (#35)
-- 2026-12-27: Deliver plain `app.emit` messages on additional input and load passes too
+- 2026-12-27: **Breaking:** `MediaCommand` adds `SkipForward`, `SkipBackward` and `SessionLost`, which exhaustive matches must
+  handle. Part of #35 (#57)
+- 2026-12-27: Deliver plain `app.emit` messages on additional input and load passes too (#57)
+- 2026-12-27: Retry a CI job automatically, up to three times, when GitHub could not provide a hosted runner for it (#52)
 
 ### Fixed
 
 - 2026-12-27: Keep the app that `bk dev` runs from reading or writing its state through a symlink that takes the place of its
-  private folder. `bk dev` also works from a workspace that is reached through a symlink (#49)
-- 2026-12-27: Fit the navigation bar to the search field when the text size changes while an iPad app runs (#48)
-- 2026-12-27: Put a row's badge beside the value below its text at accessibility text sizes on iOS, so the title and subtitle
-  have the whole width (#47)
-- 2026-12-27: Accept packages with a dot in their name, such as `notes.shots`, in `bk dev`, `run`, `build` and `archive`
+  private folder. `bk dev` also works from a workspace that is reached through a symlink. Closes #49 (#53)
+- 2026-12-27: Fit the navigation bar to the search field when the text size changes while an iPad app runs. Closes #48 (#53)
+- 2026-12-27: Put a row's badge beside the value below its text at accessibility text sizes on iOS, in left-to-right and
+  right-to-left text, so the title and subtitle have the whole width. Closes #47 (#53)
+- 2026-12-27: Accept packages with a dot in their name, such as `notes.shots`, in `bk dev`, `run`, `build` and `archive` (#61)
 
 ## [0.5.0] - 2026-12-27
 
