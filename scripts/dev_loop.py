@@ -11,18 +11,13 @@ failures and restarts doesn't matter.
 - The app and this loop talk through files in build/.dev/<platform>-<package>/state, see bloodkit/dev/bloodkit_dev.m.
 - When this process ends, however it ends, the lock is free (it is a flock) and the app quits by itself.
 """
-import argparse, ctypes, fcntl, filecmp, glob, json, os, plistlib, re, shlex, shutil, signal, subprocess, sys, time
+import argparse, fcntl, glob, json, os, plistlib, re, signal, stat, subprocess, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bk_app import Stop, Workspace, app_settings, ignore_in_git, kit_folder, private_folder, read
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOOK_EVERY = 0.15   # seconds between two looks at the sources
-SKIP_DIRS = {"build", "node_modules"}
-SKIP_FILES = re.compile(r"^\.|~$|^#.*#$|\.(swp|swo|tmp|bak|orig|md)$|^bk_entry_gen\.blood$")
-# In the copy, the real dev code takes the place of the empty files.
-DEV_CODE = {"src/dev_hooks.blood": "dev/dev_hooks.blood.in", "mac/bloodkit_dev.m": "dev/bloodkit_dev.m"}
-
-
-class Stop(Exception):
-    """A reason not to start or to go on."""
 
 
 def say(text):
@@ -32,26 +27,59 @@ def say(text):
         pass  # the terminal is gone; the signal that says so is on its way
 
 
-def read(path):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read()
-    except OSError:
-        return ""
+class Folder:
+    """A folder that the loop writes to, held open. Its files are reached through it and not by their paths, so a link that
+    takes the place of the folder, or of one above it, is never followed: not while a build runs, and not at the end."""
+    def __init__(self, path):
+        self.path, self.fd = path, -1
 
+    def take(self):
+        """Opens the folder that is at the path now, by way of real folders only."""
+        fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in os.path.relpath(self.path, ROOT).split(os.sep):
+                above, fd = fd, os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(above)
+        except OSError:
+            os.close(fd)
+            raise
+        if self.fd >= 0:
+            os.close(self.fd)
+        self.fd = fd
+        for f in os.listdir(fd):  # the app opens its files by their paths
+            if stat.S_ISLNK(os.stat(f, dir_fd=fd, follow_symlinks=False).st_mode):
+                self.remove(f)
 
-def write(path, text):
-    """In one step: a reader sees the old text or the new one."""
-    with open(path + ".new", "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(path + ".new", path)
+    def open(self, name, mode):
+        def opener(name, flags):
+            return os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=self.fd)
+        return open(name, mode, opener=opener)
 
+    def read(self, name):
+        try:
+            with self.open(name, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
 
-def remove(path):
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
+    def write(self, name, text):
+        """In one step: a reader sees the old text or the new one."""
+        self.remove(name + ".new")
+        with self.open(name + ".new", "xb") as f:
+            f.write(text.encode("utf-8", "replace"))
+        os.replace(name + ".new", name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+
+    def remove(self, name):
+        try:
+            os.unlink(name, dir_fd=self.fd)
+        except FileNotFoundError:
+            pass
+
+    def has(self, name):
+        try:
+            return stat.S_ISREG(os.stat(name, dir_fd=self.fd, follow_symlinks=False).st_mode)
+        except OSError:
+            return False
 
 
 def running(pid):
@@ -64,143 +92,46 @@ def running(pid):
 
 # --- What to build ---
 
-def package_name(folder):
-    m = re.search(r'^\s*name:\s*"([^"]+)"', read(os.path.join(folder, "package.blood")), re.M)
-    return m.group(1) if m else ""
-
-
-def members():
-    """The packages of the workspace: folder as written in workspace.blood -> name."""
-    text = re.sub(r"//.*", "", read(os.path.join(ROOT, "workspace.blood")))
-    m = re.search(r"members\s*:\s*\[(.*?)\]", text, re.S)
-    if not m:
-        raise Stop("no workspace.blood with members in " + ROOT)
-    found = {}
-    for item in re.findall(r'"([^"]+)"', m.group(1)):
-        for folder in sorted(glob.glob(os.path.join(ROOT, item))):
-            name = package_name(folder)
-            if name:
-                found[os.path.relpath(folder, ROOT)] = name
-    return found
-
-
-def run_script_args(platform):
-    """The app, name, bundle id, accent and so on that scripts/run-mac.sh or run-ios.sh gives to the build."""
-    text = read(os.path.join(ROOT, "scripts", "run-%s.sh" % platform)).replace("\\\n", " ")
-    try:
-        words = shlex.split(text, comments=True)
-    except ValueError:
-        return {}
-    settings = {}
-    args = iter(words)
-    for flag in args:
-        if flag in ("--app", "--name", "--display-name", "--bundle-id", "--accent", "--icon"):
-            value = next(args, None)
-            if value is None:
-                break
-            if flag in ("--app", "--icon"):
-                value = re.sub(r"^\$(?:ROOT|\{ROOT\})/", "", value)
-            settings[flag] = value
-    return settings
-
-
 def choose_app(opts, found):
-    """The folder of the app, relative to ROOT. Fills in the name, bundle id and accent that weren't given."""
+    """The folder of the app, relative to ROOT. Fills in the settings that weren't given."""
     apps = [f for f, n in found.items() if n != "bloodkit"]
-    script = run_script_args(opts.platform)
+    settings = app_settings(ROOT, opts.platform)
+    named = os.path.normpath(settings.get("app", "."))
     if opts.app:
-        for base in (os.getcwd(), ROOT):
+        for base in (opts.folder, ROOT):
             app = os.path.relpath(os.path.join(base, opts.app), ROOT)
             if app in found:
                 break
         else:
             raise Stop("%s is no package of this workspace. There are: %s" % (opts.app, ", ".join(apps)))
-    elif script.get("--app") in found:
-        app = script["--app"]
+    elif named in found:
+        app = named
+    elif os.path.lexists(os.path.join(ROOT, "bk.json")):
+        raise Stop('bk.json: "app" names %s, which is no package of this workspace. There are: %s' % (named, ", ".join(apps)))
     else:
         # An app has init_data. A package that is only shared by apps doesn't.
         app = next((f for f in apps if not f.startswith("examples/") and has_app_code(f)), None)
         if app is None:
             raise Stop("no app found. Name it with --app, one of: " + ", ".join(apps))
-    if script.get("--app") != app:
-        script = {}
+    if named != app:
+        settings = {}
     pkg = found[app]
-    opts.name = opts.name or script.get("--name") or "".join(w.capitalize() for w in pkg.split("_"))
-    opts.bundle_id = opts.bundle_id or script.get("--bundle-id") or "dev.bloodkit." + pkg.replace("_", "-")
-    opts.accent = opts.accent or script.get("--accent") or ""
-    opts.display_name = script.get("--display-name") or opts.name
-    # Not among the packages, so the build takes it from its own place.
-    opts.icon = os.path.join(ROOT, script.get("--icon") or "assets/icon.svg")
+    opts.name = opts.name or settings.get("name") or "".join(w.capitalize() for w in pkg.split("_"))
+    opts.bundle_id = opts.bundle_id or settings.get("bundle_id") or "dev.bloodkit." + pkg.replace("_", "-")
+    opts.accent = opts.accent or settings.get("accent") or ""
+    opts.display_name = settings.get("display_name") or opts.name
+    opts.background_audio = opts.background_audio or settings.get("background_audio", False)
+    opts.framework = settings.get("frameworks", []) + opts.framework
+    # Not among the packages, so the build takes them from their own place.
+    opts.icon = os.path.join(ROOT, settings.get("icon") or "assets/icon.svg")
+    opts.entitlements = os.path.join(ROOT, settings["entitlements"]) if "entitlements" in settings else ""
+    opts.resource = [os.path.join(ROOT, r) for r in settings.get("resources", [])] + [os.path.join(opts.folder, r) for r in opts.resource]
     return app
 
 
 def has_app_code(folder):
     return any(re.search(r"\bfn\s+init_data\s*\(", read(f))
                for f in glob.glob(os.path.join(ROOT, folder, "src", "**", "*.blood"), recursive=True))
-
-
-# --- The copy of the sources ---
-
-def look(found):
-    """Every file the build uses: path in the copy -> (path of the source, what changes when it is saved)."""
-    seen = {}
-
-    def add(rel, src):
-        try:
-            st = os.stat(src)
-        except OSError:
-            return  # deleted just now
-        seen[rel] = (src, (st.st_mtime_ns, st.st_size, st.st_ino))
-
-    for folder in list(found) + [os.path.relpath(os.path.join(ROOT, "scripts"), ROOT)]:
-        top = os.path.join(ROOT, folder)
-        for at, dirs, files in os.walk(top):
-            # A package can lie inside another one's folder, and is listed itself.
-            # `build` next to package.blood is output, but src/build is a folder like any other.
-            dirs[:] = [d for d in dirs if d[0] != "." and not (at == top and d in SKIP_DIRS) and os.path.relpath(os.path.join(at, d), ROOT) not in found]
-            for f in files:
-                if not SKIP_FILES.search(f):
-                    add(os.path.relpath(os.path.join(at, f), ROOT), os.path.join(at, f))
-        if found.get(folder) == "bloodkit":
-            for empty, real in DEV_CODE.items():
-                add(os.path.join(folder, empty), os.path.join(top, real))
-    for f in os.listdir(ROOT):
-        if f == "workspace.blood" or f.endswith(".lock"):
-            add(f, os.path.join(ROOT, f))
-    return seen
-
-
-libc = ctypes.CDLL(None)
-
-
-def update_copy(seen, copy, done):
-    """Makes the copy the same as `seen`. `done` remembers what was copied. What isn't in it, at the start or after an
-    interrupted copy, is compared with the file that is there."""
-    now = time.time_ns()
-    for at, dirs, files in os.walk(copy):
-        dirs[:] = [d for d in dirs if d[0] != "." and not (at == copy and d == "build")]
-        for f in files:
-            rel = os.path.relpath(os.path.join(at, f), copy)
-            if f[0] != "." and rel not in seen:
-                done.pop(rel, None)
-                os.remove(os.path.join(at, f))
-    for rel, (src, stamp) in seen.items():
-        if done.get(rel) == stamp:
-            continue
-        dst = os.path.join(copy, rel)
-        there = os.path.isfile(dst)
-        if not (there and filecmp.cmp(src, dst, shallow=False)):
-            done.pop(rel, None)
-            if os.path.isdir(dst):
-                shutil.rmtree(dst)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            remove(dst)
-            # A clone shares its blocks with the source, so the copy takes no space.
-            if libc.clonefile(os.fsencode(src), os.fsencode(dst), 0) != 0:
-                shutil.copy2(src, dst)
-            if there:
-                os.utime(dst, ns=(now, now))  # newer than what was compiled from it, whatever its date in the source
-        done[rel] = stamp
 
 
 # --- The app on the Mac and in the simulator ---
@@ -211,7 +142,7 @@ class MacApp:
     def __init__(self, opts):
         self.proc = None
 
-    def start(self, bundle, opts, env, log):
+    def start(self, bundle, opts, env, log, log_path):
         with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as f:
             binary = os.path.join(bundle, "Contents", "MacOS", plistlib.load(f)["CFBundleExecutable"])
         # In the background: the app must never come in front of the editor.
@@ -320,11 +251,11 @@ class SimulatorApp:
             raise Stop("simctl %s failed: %s" % (args[0], (out.stderr or out.stdout).strip()))
         return out.stdout
 
-    def start(self, bundle, opts, env, log):
+    def start(self, bundle, opts, env, log, log_path):
         self.bundle_id = opts.bundle_id
         self.simctl("install", self.udid, bundle)
         env = {"SIMCTL_CHILD_" + k: v for k, v in env.items()}
-        out = self.simctl("launch", "--terminate-running-process", "--stdout=" + log.name, "--stderr=" + log.name,
+        out = self.simctl("launch", "--terminate-running-process", "--stdout=" + log_path, "--stderr=" + log_path,
                           self.udid, self.bundle_id, env=dict(os.environ, **env))
         m = re.search(r": (\d+)", out)
         self.pid = int(m.group(1)) if m else 0
@@ -344,56 +275,71 @@ class Loop:
     def __init__(self, opts):
         self.given = opts       # as typed; the rest comes from the run script, which may change
         self.opts = opts = argparse.Namespace(**vars(opts))
-        self.members = members()
-        self.app_dir = choose_app(opts, self.members)
-        kit = next((f for f, n in self.members.items() if n == "bloodkit"), "")
-        if not os.path.exists(os.path.join(ROOT, kit, "dev", "dev_hooks.blood.in")):
+        self.workspace = Workspace(ROOT, kit_folder(opts.bloodkit) if opts.bloodkit else "", dev=True)
+        self.app_dir = choose_app(opts, self.workspace.members)
+        if not os.path.exists(os.path.join(self.workspace.kit_source, "dev", "dev_hooks.blood.in")):
             raise Stop("this workspace's BloodKit has no dev code (bloodkit/dev). Update it.")
-        self.dir = os.path.join(ROOT, "build", ".dev", "%s-%s" % (opts.platform, self.members[self.app_dir]))
+        self.dir = os.path.join(ROOT, "build", ".dev", "%s-%s" % (opts.platform, self.workspace.members[self.app_dir]))
         self.copy = os.path.join(self.dir, "copy")
         self.state = os.path.join(self.dir, "state")
-        self.log_path = os.path.join(self.dir, "app.log")
-        self.build_pid = os.path.join(self.dir, "build.pid")
+        self.files, self.state_files = Folder(self.dir), Folder(self.state)
+        self.keep_inside()
         self.build = None       # the running build
         self.app = None         # the running app
         self.copied = {}
         self.log_read = 0
-        os.makedirs(self.state, exist_ok=True)
         self.lock()
-        write(os.path.join(ROOT, "build", ".dev", ".gitignore"), "*\n")
+        ignore_in_git(os.path.dirname(self.dir))
         self.end_old_build()
-        remove(self.file("error.txt"))
+        self.state_files.remove("error.txt")
         if opts.reset_state:
-            remove(self.file("state.json"))
+            self.state_files.remove("state.json")
         self.device = MacApp(opts) if opts.platform == "mac" else SimulatorApp(opts)
 
-    def file(self, name):
-        return os.path.join(self.state, name)
+    def keep_inside(self):
+        """What the loop writes stays in its own folders. Looked at around each build: they can become links at any time."""
+        for name in ("copy", "state"):
+            private_folder(ROOT, "build", ".dev", os.path.basename(self.dir), name)
+        self.files.take()
+        self.state_files.take()
+
+    def is_inside(self):
+        try:
+            self.keep_inside()
+            return True
+        except (Stop, OSError) as e:
+            say("error: %s" % e)  # nothing can be written for the app to show
+            return False
+
+    def look(self):
+        """Every file the build uses, and those outside of the packages that its settings name."""
+        o = self.opts
+        return self.workspace.look([os.path.join(ROOT, "bk.json"), o.icon] + ([o.entitlements] if o.entitlements else []) + o.resource)
 
     def lock(self):
-        self.lock_file = open(os.path.join(self.dir, "lock"), "a+")
+        self.lock_file = self.files.open("lock", "a+")
         try:
             fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise Stop("dev.sh %s already runs for this app (process %s). Stop it with Ctrl+C in its terminal."
-                       % (self.opts.platform, read(self.lock_file.name).strip() or "unknown"))
+                       % (self.opts.platform, self.files.read("lock").strip() or "unknown"))
         self.lock_file.truncate(0)
         self.lock_file.write("%d\n" % os.getpid())
         self.lock_file.flush()
 
     def end_old_build(self):
         """A build outlives a loop that was killed the hard way, and two builds in one folder disturb each other."""
-        pid = read(self.build_pid).strip()
+        pid = self.files.read("build.pid").strip()
         if pid.isdigit():
             ps = subprocess.run(["ps", "-axo", "pgid=,command="], capture_output=True, text=True).stdout
             if any(l.split(None, 1)[0] == pid and self.copy in l for l in ps.splitlines() if l.strip()):
                 end_group(int(pid))
-        remove(self.build_pid)
+        self.files.remove("build.pid")
 
     def run(self):
         built = None
         while True:
-            seen = look(self.members)
+            seen = self.look()
             if stamps(seen) != built:
                 seen = self.wait_for_quiet(seen)
                 built = stamps(seen)
@@ -409,7 +355,7 @@ class Loop:
         """An editor's save takes several steps, and so does a git checkout. Wait until a look finds nothing new."""
         while True:
             time.sleep(0.08)
-            again = look(self.members)
+            again = self.look()
             if stamps(again) == stamps(seen):
                 return again
             seen = again
@@ -417,24 +363,30 @@ class Loop:
     def make(self, seen):
         """Builds what was seen and starts it. False if that failed, None if the sources changed on the way."""
         started = time.monotonic()
+        if not self.is_inside():
+            return False
         try:
-            packages = members()
-            if self.app_dir not in packages:
+            changed = self.workspace.refresh()
+            if self.app_dir not in self.workspace.members:
                 raise Stop("workspace.blood no longer names a package in %s" % self.app_dir)
-            if packages != self.members:
-                self.members = packages
+            if changed:
+                self.copied = {}  # another BloodKit can be in the same place
                 return None  # look again, at the right folders
             now = argparse.Namespace(**vars(self.given))
-            if choose_app(now, packages) == self.app_dir:
-                self.opts = now
-            update_copy(seen, self.copy, self.copied)
+            if choose_app(now, self.workspace.members) == self.app_dir:
+                watched, self.opts = vars(self.opts), now
+                if any(watched[key] != getattr(now, key) for key in ("icon", "entitlements", "resource")):
+                    return None  # and here at the right files
+            self.workspace.update_copy(seen, self.copy, self.copied)
         except FileNotFoundError:
             return None  # went away while it was copied
         except (Stop, OSError) as e:
             self.show_error("error: %s" % e)
             return False
         ok, out = self.run_build()
-        if stamps(look(self.members)) != stamps(seen):
+        if not self.is_inside():
+            return False
+        if stamps(self.look()) != stamps(seen):
             return None  # saved again during the build: that one counts
         if not ok:
             self.show_error(out)
@@ -443,14 +395,16 @@ class Loop:
         try:
             self.device.stop()
             self.app = None
-            remove(self.file("ready"))
-            remove(self.file("error.txt"))
+            self.state_files.remove("ready")
+            self.state_files.remove("error.txt")
             self.log_read = 0
             env = {"BK_DEV_DIR": self.state, "BK_DEV_PID": str(os.getpid())}
             if os.environ.get("BK_DEV_WARN"):
                 env["BK_DEV_WARN"] = os.environ["BK_DEV_WARN"]
-            with open(self.log_path, "wb") as log:
-                self.device.start(self.bundle(), self.opts, env, log)
+            self.files.remove("app.log")
+            self.keep_inside()  # the simulator and the app take paths
+            with self.files.open("app.log", "xb") as log:
+                self.device.start(self.bundle(), self.opts, env, log, os.path.join(self.dir, "app.log"))
             self.app = self.device
         except (Stop, OSError) as e:
             say("could not start the app: %s" % e)
@@ -468,28 +422,33 @@ class Loop:
         cmd += ["--dev-release" if o.release else "--dev"]
         cmd += ["--accent", o.accent] if o.accent else []
         if o.platform == "ios":
-            kit = next(f for f, n in self.members.items() if n == "bloodkit")
-            cmd += ["--sim", "--display-name", o.display_name, "--icon", o.icon, "--bloodkit-dir", os.path.join(self.copy, kit)]
+            cmd += ["--sim", "--display-name", o.display_name, "--icon", o.icon, "--bloodkit-dir", os.path.join(self.copy, self.workspace.kit)]
+            cmd += ["--entitlements", o.entitlements] if o.entitlements else []
+            for name in o.framework:
+                cmd += ["--framework", name]
+            for path in o.resource:
+                cmd += ["--resource", path]
             if o.background_audio:
                 cmd.append("--background-audio")
-        out_path = os.path.join(self.dir, "build.log")
-        with open(out_path, "wb") as out:
+        self.files.remove("build.log")
+        with self.files.open("build.log", "x+b") as out:
             self.build = subprocess.Popen(["/bin/bash"] + cmd, cwd=self.copy, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
-        write(self.build_pid, "%d\n" % self.build.pid)
-        while self.build.poll() is None:
-            self.watch_app()
-            time.sleep(0.05)
-        ok = self.build.returncode == 0
-        self.build = None
-        remove(self.build_pid)
-        return ok, read(out_path)
+            self.files.write("build.pid", "%d\n" % self.build.pid)
+            while self.build.poll() is None:
+                self.watch_app()
+                time.sleep(0.05)
+            ok = self.build.returncode == 0
+            self.build = None
+            self.files.remove("build.pid")
+            out.seek(0)
+            return ok, out.read().decode("utf-8", "replace")
 
     def show_error(self, out):
         out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out).replace(self.copy + "/", "")
         lines = [l.rstrip() for l in out.splitlines() if l.strip() and not re.match(r"\[\d/\d\] ", l)]
         place = re.search(r"[\w./-]+\.\w+:\d+:\d+", "\n".join(lines))
         if self.app:
-            write(self.file("error.txt"), "\n".join(([place.group(0)] if place else ["The build failed"]) + lines[:22]) + "\n")
+            self.state_files.write("error.txt", "\n".join(([place.group(0)] if place else ["The build failed"]) + lines[:22]) + "\n")
         say("BUILD FAILED. " + ("The app goes on running and shows the error." if self.app else "Nothing to start yet: fix it and save."))
         for l in lines:
             print("  " + l)
@@ -502,14 +461,14 @@ class Loop:
         while time.monotonic() < give_up:
             if time.monotonic() > look_at:
                 look_at = time.monotonic() + LOOK_EVERY
-                if stamps(look(self.members)) != stamps(seen):
+                if stamps(self.look()) != stamps(seen):
                     return None
-            if os.path.exists(self.file("ready")):
+            if self.state_files.has("ready"):
                 say("ready in %.1f s (build %.1f s) %s" % (time.monotonic() - started, took, self.device.where))
                 self.watch_app()
                 return True
             if not self.watch_app():
-                if os.path.exists(self.file("state.json")):
+                if self.state_files.has("state.json"):
                     say("If it is the kept state that upsets it: start again with --reset-state.")
                 return False
             time.sleep(0.02)
@@ -522,7 +481,7 @@ class Loop:
             return False
         ended = self.app.ended()
         try:
-            with open(self.log_path, "rb") as f:
+            with self.files.open("app.log", "rb") as f:
                 f.seek(self.log_read)
                 text = f.read()
             self.log_read += len(text)
@@ -539,8 +498,8 @@ class Loop:
         if self.build:
             end_group(self.build.pid)
         self.device.stop()
-        remove(self.build_pid)
-        remove(self.file("error.txt"))
+        self.files.remove("build.pid")
+        self.state_files.remove("error.txt")
 
 
 def stamps(seen):
@@ -557,7 +516,7 @@ def end_group(pid):
 
 
 def main():
-    p = argparse.ArgumentParser(prog="dev.sh", description="Builds the app, starts it in the background and does it again on every save.")
+    p = argparse.ArgumentParser(prog="dev.sh", allow_abbrev=False, description="Builds the app, starts it in the background and does it again on every save.")
     p.add_argument("platform", choices=["mac", "ios"])
     p.add_argument("--app", default="", help="the folder of the app's package")
     p.add_argument("--name", default="", help="the app's name")
@@ -565,14 +524,25 @@ def main():
     p.add_argument("--accent", default="", help="RRGGBB[,DARK_RRGGBB]")
     p.add_argument("--udid", help="the simulator to use")
     p.add_argument("--background-audio", action="store_true", help="declare the audio background mode on iOS")
+    p.add_argument("--framework", action="append", default=[], help="another Apple framework to link on iOS; can repeat")
+    p.add_argument("--resource", action="append", default=[], help="a file or folder for the iOS bundle; can repeat")
+    p.add_argument("--bloodkit", help="the folder of a BloodKit clone to build with, in place of the app's own")
+    p.add_argument("--workspace", default="", help="the app's workspace, when this script is not in it")
     p.add_argument("--once", action="store_true", help="build and start once, wait for the first frame, then stop: for checks")
     p.add_argument("--release", action="store_true", help="optimise as a release does; slower to build")
     p.add_argument("--reset-state", action="store_true", help="forget the page, selection and so on")
     opts = p.parse_args()
     if opts.udid == "":
         p.error("--udid requires a simulator UDID")
-    if opts.background_audio and opts.platform != "ios":
-        p.error("--background-audio is only for ios")
+    if opts.bloodkit == "":
+        p.error("--bloodkit needs the folder of a BloodKit clone")
+    for flag in ("background_audio", "framework", "resource"):
+        if getattr(opts, flag) and opts.platform != "ios":
+            p.error("--%s is only for ios" % flag.replace("_", "-"))
+    global ROOT
+    if opts.workspace:
+        ROOT = os.path.abspath(opts.workspace)
+    opts.folder = os.getcwd()
 
     def leave(sig, _frame):
         raise SystemExit(128 + sig)

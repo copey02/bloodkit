@@ -262,6 +262,43 @@ pub fn bk_app_work(worker_box: u64) {
 - On Quit (`Cmd+Q`, `fx.quit()`) `w.next()` gives `.None`, and the app waits up to two seconds for `work` to return. When the Dock, a logout or iOS ends the app there is no such moment, so save as you go.
 - On the Mac, the first ordinary window to collect a reply runs `on` for it. Settings can handle a reply itself when it is the only window left. Keep shared results in `Data` and include an identifier in `Msg` for window-specific work. On iPhone and iPad, apps use a single scene.
 
+## The app's settings (`bk.json`)
+
+`bk.json`, next to `workspace.blood`, says what the app is called and what its bundle needs. `bk dev`, `run`, `build` and `archive` read it.
+
+```json
+{
+  "app": "field_notes",
+  "name": "Field Notes",
+  "bundle_id": "com.example.fieldnotes",
+  "accent": "8B3DFF",
+  "icon": "assets/App.icon",
+  "ios": {
+    "background_audio": true,
+    "frameworks": ["MediaPlayer"],
+    "resources": ["assets/words.bin"]
+  }
+}
+```
+
+| Setting | Where | Meaning |
+|---|---|---|
+| `app`, `name`, `bundle_id` | anywhere | The folder of the app's package, its name and its bundle ID. All three are needed |
+| `accent` | anywhere | `RRGGBB`, or `RRGGBB,DARK_RRGGBB` |
+| `icon`, `display_name` | top or `ios` | A PNG or a layered `.icon`, and the name under the icon. Only iOS builds use them |
+| `background_audio` | `ios` | `true` declares the audio background mode |
+| `frameworks`, `resources` | `ios` | More Apple frameworks to link, and files or folders to put next to the program |
+| `entitlements` | `ios` | A property list to sign with |
+
+- `ios` and `mac` win over the settings at the top, so one workspace can have a different app for each.
+- Options win over `bk.json`. `--framework` and `--resource` add to its lists. `--app` with another app, or `--entry`, starts without its settings.
+- Paths are relative to `bk.json`. `app` has to be in the workspace; the others can lead out of it. A missing file, an unknown setting or a wrong type stops the build.
+- An app without `bk.json` takes its settings from `scripts/run-mac.sh` and `scripts/run-ios.sh`. With one, those scripts are not read.
+
+**Trying a BloodKit change:** `./bin/bk dev ios --bloodkit ../bloodkit` builds the app with the BloodKit clone in that folder. `run` and `build` take it too, `archive` refuses it. The build happens in a copy under `build/`, so `package.blood` and `package.lock` stay as they are.
+
+**BloodKit from Git:** such an app has no `bin/bk` and no `scripts/`. Run the `bk` of a clone from inside the app: `../bloodkit/bin/bk dev ios`. It builds with the revision in `package.lock`.
+
 ## Examples
 
 ### One selection across a split view and a compact screen

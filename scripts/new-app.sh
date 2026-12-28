@@ -24,6 +24,7 @@ BLOODKIT_PKG="$BLOODKIT_REPO/bloodkit"
 TOOLCHAIN="$("$SCRIPT_DIR/workspace-toolchain.sh")"
 source "$SCRIPT_DIR/app-metadata.sh"
 bk_check_app_identity "$APP_NAME" "$BUNDLE_ID"
+/usr/bin/python3 -B "$SCRIPT_DIR/bk_app.py" identity "$APP_NAME" "$BUNDLE_ID"  # the app's own bk has to take them too
 
 # Sanitize APP_NAME into a valid lowercase Blood package identifier (e.g. "Field Notes" -> "field_notes")
 PKG_NAME="$(python3 - "$APP_NAME" <<'PY'
@@ -70,6 +71,7 @@ cp "$BLOODKIT_REPO/scripts/gen-entry.sh" \
    "$BLOODKIT_REPO/scripts/compile-metallib.sh" \
    "$BLOODKIT_REPO/scripts/dev.sh" \
    "$BLOODKIT_REPO/scripts/dev_loop.py" \
+   "$BLOODKIT_REPO/scripts/bk_app.py" \
    "$BLOODKIT_REPO/scripts/doctor.sh" \
    "$OUT_ABS/scripts/"
 cp "$BLOODKIT_REPO/bin/bk" "$OUT_ABS/bin/bk"
@@ -1905,32 +1907,19 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
 }
 EOF
 
-cat > "$OUT_ABS/scripts/run-mac.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
-cd "$ROOT"
-"$ROOT/scripts/build-mac.sh" --app "$ROOT/__PKG_NAME__" --name __APP_SHELL__ --bundle-id "__BUNDLE_ID__" --run
+cat > "$OUT_ABS/bk.json" <<'EOF'
+{
+  "app": "__PKG_NAME__",
+  "name": __APP_JSON__,
+  "bundle_id": "__BUNDLE_ID__"
+}
 EOF
-
-cat > "$OUT_ABS/scripts/run-ios.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
-cd "$ROOT"
-"$ROOT/scripts/build-ios.sh" --app "$ROOT/__PKG_NAME__" --name __APP_SHELL__ --display-name __APP_SHELL__ \
-    --bundle-id "__BUNDLE_ID__" --sim --run "$@"
-EOF
-
-chmod +x "$OUT_ABS/scripts/run-mac.sh" "$OUT_ABS/scripts/run-ios.sh"
 
 # Replace each placeholder once, even when the name itself contains another placeholder.
 python3 - "$OUT_ABS" "$APP_NAME" "$PKG_NAME" "$BUNDLE_ID" "$(bk_blood_text "$APP_NAME")" <<'PY'
-import os, re, shlex, sys
+import json, os, re, sys
 root, app_name, pkg_name, bundle_id, app_text = sys.argv[1:]
-values = {"__APP_NAME__": app_name, "__APP_TEXT__": app_text, "__APP_SHELL__": shlex.quote(app_name),
+values = {"__APP_NAME__": app_name, "__APP_TEXT__": app_text, "__APP_JSON__": json.dumps(app_name, ensure_ascii=False),
           "__PKG_NAME__": pkg_name, "__BUNDLE_ID__": bundle_id}
 token = re.compile("|".join(values))
 targets = [
@@ -1938,8 +1927,7 @@ targets = [
     os.path.join(root, pkg_name, "package.blood"),
     os.path.join(root, pkg_name, "src", "state.blood"),
     os.path.join(root, pkg_name, "src", "draw.blood"),
-    os.path.join(root, "scripts", "run-mac.sh"),
-    os.path.join(root, "scripts", "run-ios.sh"),
+    os.path.join(root, "bk.json"),
 ]
 for path in targets:
     with open(path, "r", encoding="utf-8") as f:

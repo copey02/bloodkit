@@ -104,7 +104,7 @@ On Mac, the last window to claim remote controls owns them. Closing it clears th
 
 Pass `--background-audio` to `bk build ios`, `bk run ios` or `bk dev ios` for background playback. Background audio ticks run `draw`, `on` and effects without a Metal frame.
 
-For your own files in an iOS bundle pass `--resource PATH`, for another Apple framework `--framework NAME` (both can repeat), and for a layered icon `--icon App.icon`.
+Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `accent`, and under `ios` the `frameworks`, `resources`, `entitlements` and `background_audio`. `bk dev`, `run`, `build` and `archive` all read it. The options `--icon`, `--framework NAME` and `--resource PATH` do the same for one build.
 
 ### Repository examples
 
@@ -125,6 +125,7 @@ For your own files in an iOS bundle pass `--resource PATH`, for another Apple fr
 ```
 
 `run ios` boots the selected simulator if needed. `./bin/bk dev ios --udid UDID` needs one already running. Find its ID with `./bin/bk doctor`.
+To try a BloodKit change in an app, add `--bloodkit DIR` with the folder of a clone. An app that takes BloodKit from Git runs the `bk` of a clone. Archives need that clone clean and at the revision in the app's `package.lock`; other commands warn.
 Run one `blood build` at a time in each workspace. In the repository, `./bin/bk dev` needs `--app`.
 Use `./bin/bk --help` for commands and `blood show bloodkit.<symbol> --sig` for an exact signature.
 The scripts in `scripts/` also work on their own.

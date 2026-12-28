@@ -190,14 +190,16 @@ refuse "run" "without --run" "${V[@]}" "${B[@]}" "${I[@]}" --run
 
 VALID=("${V[@]}" "${B[@]}" "${I[@]}")
 # Never let a quoted setting supply distribution flags to an archive-only command.
-cp scripts/run-ios.sh "$TMP/run-ios.sh"
+mv bk.json "$TMP/bk.json"
+printf '"$ROOT/scripts/build-ios.sh" --app "$ROOT/field_notes" --name "Field Notes" --bundle-id com.example.fieldnotes' > "$TMP/run-ios.sh"
 for separator in LF CR; do
     if [[ "$separator" == LF ]]; then newline=$'\n'; else newline=$'\r'; fi
     cp "$TMP/run-ios.sh" scripts/run-ios.sh
-    printf '\n--display-name "Field Notes%s--upload%s--team%sTEAM123456"\n' "$newline" "$newline" "$newline" >> scripts/run-ios.sh
+    printf ' --display-name "Field Notes%s--upload%s--team%sTEAM123456"\n' "$newline" "$newline" "$newline" >> scripts/run-ios.sh
     refuse "inherited $separator in display name" "must not contain CR or LF" "${VALID[@]}"
 done
-mv "$TMP/run-ios.sh" scripts/run-ios.sh
+rm scripts/run-ios.sh
+mv "$TMP/bk.json" bk.json
 [[ ! -e "$TMP/called-xcodebuild" ]] || fail "malformed settings reached xcodebuild"
 ok "malformed settings stop before any xcodebuild call"
 

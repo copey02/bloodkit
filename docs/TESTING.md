@@ -66,6 +66,7 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 
 # Dev loop (use --skip-ios without a simulator)
 ./scripts/test-dev-loop.sh
+./scripts/test-dev-git.sh              # An app that takes BloodKit from Git
 ```
 
 - Pass `--ref REV` to `test-ios-page-stack.sh`, `test-ios-form-look.sh`, `test-mac-scroll-together.sh`, or
