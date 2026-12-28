@@ -74,6 +74,7 @@ extern void bk_app_wake_window(uint64_t handle);
 @property (nonatomic) BOOL ownerDetached;
 @property (nonatomic) uint64_t ownerHandle;
 @property (nonatomic) uint32_t halts; // counts Pause and Stop, for a Play that is still starting the audio session
+@property (nonatomic) BOOL starting;  // main asked for a Play that waits for the audio session. The app sees it as playing.
 @end
 
 @implementation BKAudioPlayerSlot
@@ -189,65 +190,73 @@ static BOOL bk_ios_deactivate(void) {
 // `asked` is the app's new mode, or BK_IOS_SESSION_NONE for a player, which takes the mode that is there. `ends` is
 // g_iosSessionEnds from when the caller began: a later INACTIVE wins, however long this has waited or takes. So does a restart of
 // the media services. What iOS still activated then is given back here, before the next change has its turn.
-static BOOL bk_ios_activate_audio_session(uint32_t asked, uint32_t ends) {
-    __block BOOL granted = NO;
-    dispatch_sync(bk_ios_session_queue(), ^{
-        AVAudioSession *session = AVAudioSession.sharedInstance;
-        BOOL chosen = asked != BK_IOS_SESSION_NONE, ready;
-        uint32_t mode, resets;
-        BK_AUDIO_LOCK {
-            if (ends != g_iosSessionEnds) return;
-            mode = chosen ? asked : g_iosSessionMode;
-            if (chosen) g_iosSessionAsked = mode;
-            resets = g_iosSessionResets;
-            ready = g_iosSessionCategory == mode;
+static BOOL bk_ios_activate_in_turn(uint32_t asked, uint32_t ends) {
+    BOOL granted;
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    BOOL chosen = asked != BK_IOS_SESSION_NONE, ready;
+    uint32_t mode, resets;
+    BK_AUDIO_LOCK {
+        if (ends != g_iosSessionEnds) return NO;
+        mode = chosen ? asked : g_iosSessionMode;
+        if (chosen) g_iosSessionAsked = mode;
+        resets = g_iosSessionResets;
+        ready = g_iosSessionCategory == mode;
+    }
+    if (!ready) ready = bk_ios_set_category(session, mode);
+    BK_AUDIO_LOCK {
+        // A reset since then has dropped the category again.
+        if (resets != g_iosSessionResets) ready = NO;
+        if (ready) g_iosSessionCategory = mode;
+        if (ends != g_iosSessionEnds) ready = NO;
+    }
+    BOOL active = ready && [session setActive:YES error:NULL];
+    BK_AUDIO_LOCK {
+        granted = active && resets == g_iosSessionResets && ends == g_iosSessionEnds;
+        if (granted) {
+            g_iosSessionUsed = YES;
+            g_iosSessionMode = mode;
         }
-        if (!ready) ready = bk_ios_set_category(session, mode);
-        BK_AUDIO_LOCK {
-            // A reset since then has dropped the category again.
-            if (resets != g_iosSessionResets) ready = NO;
-            if (ready) g_iosSessionCategory = mode;
-            if (ends != g_iosSessionEnds) ready = NO;
-        }
-        BOOL active = ready && [session setActive:YES error:NULL];
-        BK_AUDIO_LOCK {
-            granted = active && resets == g_iosSessionResets && ends == g_iosSessionEnds;
-            if (granted) {
-                g_iosSessionUsed = YES;
-                g_iosSessionMode = mode;
-            }
-            if (granted || !active) {
-                if (chosen) g_iosSessionAsked = BK_AUDIO_SESSION_INACTIVE;
-                return;
-            }
-        }
-        BOOL unwound = bk_ios_deactivate();
-        BK_AUDIO_LOCK {
+        if (granted || !active) {
             if (chosen) g_iosSessionAsked = BK_AUDIO_SESSION_INACTIVE;
-            g_iosSessionUsed = !unwound; // if it is still live, the next INACTIVE asks again
-            if (!unwound) g_iosSessionMode = mode;
+            return granted;
         }
-    });
+    }
+    BOOL unwound = bk_ios_deactivate();
+    BK_AUDIO_LOCK {
+        if (chosen) g_iosSessionAsked = BK_AUDIO_SESSION_INACTIVE;
+        g_iosSessionUsed = !unwound; // if it is still live, the next INACTIVE asks again
+        if (!unwound) g_iosSessionMode = mode;
+    }
+    return granted;
+}
+
+static BOOL bk_ios_end_in_turn(void) {
+    BOOL ended;
+    uint32_t resets;
+    BK_AUDIO_LOCK {
+        ended = !g_iosSessionUsed; // then other apps have nothing to come back from
+        resets = g_iosSessionResets;
+    }
+    if (!ended) ended = bk_ios_deactivate();
+    BK_AUDIO_LOCK {
+        ended = ended || resets != g_iosSessionResets; // a restart of the media services has ended it too
+        if (!ended) return NO; // still ours, so the next INACTIVE asks again
+        g_iosSessionUsed = NO;
+        g_iosSessionMode = BK_AUDIO_SESSION_INACTIVE;
+    }
+    return ended;
+}
+
+static BOOL bk_ios_activate_audio_session(uint32_t asked, uint32_t ends) {
+    __block BOOL granted;
+    dispatch_sync(bk_ios_session_queue(), ^{ granted = bk_ios_activate_in_turn(asked, ends); });
     return granted;
 }
 
 static BOOL bk_ios_end_audio_session(void) {
     BK_AUDIO_LOCK { g_iosSessionEnds++; }
     __block BOOL ended;
-    dispatch_sync(bk_ios_session_queue(), ^{
-        uint32_t resets;
-        BK_AUDIO_LOCK {
-            ended = !g_iosSessionUsed; // then other apps have nothing to come back from
-            resets = g_iosSessionResets;
-        }
-        if (!ended) ended = bk_ios_deactivate();
-        BK_AUDIO_LOCK {
-            ended = ended || resets != g_iosSessionResets; // a restart of the media services has ended it too
-            if (!ended) return; // still ours, so the next INACTIVE asks again
-            g_iosSessionUsed = NO;
-            g_iosSessionMode = BK_AUDIO_SESSION_INACTIVE;
-        }
-    });
+    dispatch_sync(bk_ios_session_queue(), ^{ ended = bk_ios_end_in_turn(); });
     return ended;
 }
 #endif
@@ -264,6 +273,32 @@ uint32_t bk_audio_session_set(uint32_t mode) {
     }
 #else
     return 1u;
+#endif
+}
+
+// The change takes its turn behind those that were asked for before, and the caller doesn't wait: iOS can take long to answer.
+void bk_audio_session_request(uint64_t handle, uint32_t mode) {
+    if (mode > BK_AUDIO_SESSION_AMBIENT) {
+        bk_host_push_media_event(handle, BK_MEDIA_EV_SESSION_LOST, 0.0f);
+        return;
+    }
+#if TARGET_OS_IPHONE
+    @autoreleasepool {
+        if (mode == BK_AUDIO_SESSION_INACTIVE) {
+            BK_AUDIO_LOCK { g_iosSessionEnds++; }
+            dispatch_async(bk_ios_session_queue(), ^{ @autoreleasepool { (void)bk_ios_end_in_turn(); } });
+            return;
+        }
+        uint32_t ends;
+        BK_AUDIO_LOCK { ends = g_iosSessionEnds; }
+        bk_ios_observe_audio_session();
+        dispatch_async(bk_ios_session_queue(), ^{ @autoreleasepool {
+            if (bk_ios_activate_in_turn(mode, ends)) return;
+            // An app that gave the session up meanwhile has lost nothing.
+            BK_AUDIO_LOCK { if (ends != g_iosSessionEnds) return; }
+            dispatch_async(dispatch_get_main_queue(), ^{ bk_host_push_media_event(handle, BK_MEDIA_EV_SESSION_LOST, 0.0f); });
+        } });
+    }
 #endif
 }
 
@@ -306,6 +341,25 @@ uint32_t bk_audio_open_file(const uint8_t *path, size_t path_len) {
     }
 }
 
+// The end of a Play, once the audio session is `ready` or refused. `halts` and `ends` are from when it began.
+static void bk_audio_start(BKAudioPlayerSlot *slot, uint32_t halts, uint32_t ends, BOOL ready) {
+    AVAudioPlayer *player;
+    BKAudioPlayback *failed = nil;
+    BK_AUDIO_LOCK {
+        // Another thread may have closed, paused or stopped it meanwhile. Then it stays silent.
+        player = slot.player;
+        if (!player || slot.halts != halts) return;
+        slot.starting = NO;
+#if TARGET_OS_IPHONE
+        if (ends != g_iosSessionEnds) return; // `play` would activate a session that was given up meanwhile
+#else
+        (void)ends;
+#endif
+        if (!ready || ![player play]) failed = slot.playback;
+    }
+    [failed audioPlayerDidFinishPlaying:player successfully:NO];
+}
+
 void bk_audio_play(uint32_t player_id) {
     @autoreleasepool {
         BOOL onMain = NSThread.isMainThread;
@@ -325,25 +379,22 @@ void bk_audio_play(uint32_t player_id) {
             [slot resetDelegate];
             halts = slot.halts;
 #if TARGET_OS_IPHONE
+            slot.starting = onMain;
             ends = g_iosSessionEnds;
 #endif
         }
-        BOOL ready = YES;
 #if TARGET_OS_IPHONE
-        ready = bk_ios_activate_audio_session(BK_IOS_SESSION_NONE, ends);
-#endif
-        AVAudioPlayer *player;
-        BKAudioPlayback *failed = nil;
-        BK_AUDIO_LOCK {
-            // Another thread may have closed, paused or stopped it meanwhile. Then it stays silent.
-            player = slot.player;
-            if (!player || slot.halts != halts) return;
-#if TARGET_OS_IPHONE
-            if (ends != g_iosSessionEnds) return; // `play` would activate a session that was given up meanwhile
-#endif
-            if (!ready || ![player play]) failed = slot.playback;
+        if (onMain) {
+            // iOS can take long to activate the session. Main goes on, and the player starts when its turn comes.
+            dispatch_async(bk_ios_session_queue(), ^{ @autoreleasepool {
+                bk_audio_start(slot, halts, ends, bk_ios_activate_in_turn(BK_IOS_SESSION_NONE, ends));
+            } });
+            return;
         }
-        [failed audioPlayerDidFinishPlaying:player successfully:NO];
+        bk_audio_start(slot, halts, ends, bk_ios_activate_audio_session(BK_IOS_SESSION_NONE, ends));
+#else
+        bk_audio_start(slot, halts, 0u, YES);
+#endif
     }
 }
 
@@ -352,6 +403,7 @@ void bk_audio_pause(uint32_t player_id) {
         BKAudioPlayerSlot *slot = g_audioSlots[@(player_id)];
         if (!slot || !slot.player) return;
         slot.halts++;
+        slot.starting = NO;
         [slot.player pause];
     } }
 }
@@ -361,6 +413,7 @@ void bk_audio_stop(uint32_t player_id) {
         BKAudioPlayerSlot *slot = g_audioSlots[@(player_id)];
         if (!slot || !slot.player) return;
         slot.halts++;
+        slot.starting = NO;
         slot.player.delegate = nil;
         if (!slot.playback.failed) slot.playback = nil;
         [slot.player stop];
@@ -431,7 +484,7 @@ uint32_t bk_audio_status(uint32_t player_id, double *out_elapsed, double *out_du
         if (out_elapsed) *out_elapsed = slot.player.currentTime;
         if (out_duration) *out_duration = slot.player.duration;
         uint32_t flags = BK_AUDIO_STATUS_VALID;
-        if (slot.player.isPlaying) flags |= BK_AUDIO_STATUS_PLAYING;
+        if (slot.player.isPlaying || slot.starting) flags |= BK_AUDIO_STATUS_PLAYING;
         if (slot.playback.finished) flags |= BK_AUDIO_STATUS_FINISHED;
         return flags;
     } }

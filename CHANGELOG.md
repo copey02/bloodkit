@@ -18,6 +18,12 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+### Fixed
+
+- 2026-12-28: Keep an iOS app running while iOS activates or gives up the audio session. `audio_play` from `on` and
+  `fx.audio_session` no longer wait for it on the main thread, which iOS logged as "AVAudioSession Hang Risk".
+  `audio_session_set` still waits for its answer, so call it on a worker. Closes #59
+
 ## [0.6.0] - 2026-12-28
 
 ### Upgrading from 0.5.0
