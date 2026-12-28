@@ -270,8 +270,14 @@ priv fn now_let_go(id: str, value: f32, held: bool) -> UiCtrlInputEv {
 }
 
 /// A track of 200 s, or one of 300 s, that say who they are before or after their place.
-priv fn now_recording(events: [UiCtrlInputEv], title: str, id: str, late: bool) -> App<NowMsg> {
-    let app = App.for_test<NowMsg>()
+priv fn now_recording(shown: str, events: [UiCtrlInputEv], title: str, id: str, late: bool) -> App<NowMsg> {
+    let inp = UiFrameInputs.empty()
+    inp.now_slider = shown.clone()
+    now_recording_in(inp, events, title, id, late)
+}
+
+priv fn now_recording_in(inp: UiFrameInputs, events: [UiCtrlInputEv], title: str, id: str, late: bool) -> App<NowMsg> {
+    let app = App.new<NowMsg>(inp.clone())
     for ev in events { app.inputs.ctrl_evs.push(ev.clone()) }
     app.cover("now") { c =>
         c.now_playing { n =>
@@ -288,23 +294,79 @@ test "on the Mac a slider that was let go counts only for its own track" {
     // Two recordings with the same title, and two titles without an id
     for (one, two) in [(("Twin", "first"), ("Twin", "second")), (("First", ""), ("Second", ""))] {
         for late in [false, true] {
-            let slider = now_slider_of(now_recording([], one.0, one.1, late))
-            assert slider.id == now_slider_of(now_recording([], one.0, one.1, !late)).id
-            let ev = now_let_go(slider.id, 0.5, false)
-            let same = now_recording([ev.clone()], one.0, one.1, late)
+            let slider = now_slider_of(now_recording("", [], one.0, one.1, late)).id
+            assert slider == now_slider_of(now_recording("", [], one.0, one.1, !late)).id
+            let ev = now_let_go(slider, 0.5, false)
+            let same = now_recording(slider, [ev.clone()], one.0, one.1, late)
             assert same.emitted.len() == 1 && same.emitted[0] == .Seek(100.0)
-            assert now_recording([now_let_go(slider.id, 0.5, true)], one.0, one.1, late).emitted.is_empty()
+            assert now_recording(slider, [now_let_go(slider, 0.5, true)], one.0, one.1, late).emitted.is_empty()
             // The next track has another slider, at its own place
-            let next = now_recording([ev.clone()], two.0, two.1, late)
+            let next = now_recording(slider, [ev.clone()], two.0, two.1, late)
             let own = now_slider_of(next)
-            assert next.emitted.is_empty() && own.id != slider.id && own.f32_val == 20.0 / 300.0
+            assert next.emitted.is_empty() && own.id != slider && own.f32_val == 20.0 / 300.0
             // Both in one frame: only its own is heard
-            let both = now_recording([now_let_go(own.id, 0.25, false), ev], two.0, two.1, late)
+            let both = now_recording(own.id, [now_let_go(own.id, 0.25, false), ev], two.0, two.1, late)
             assert both.emitted.len() == 1 && both.emitted[0] == .Seek(75.0)
         }
+        // A test that says the track first needs to know nothing about what was on screen
+        let slider = now_slider_of(now_recording("", [], one.0, one.1, false)).id
+        assert now_recording("", [now_let_go(slider, 0.5, false)], one.0, one.1, false).emitted.len() == 1
     }
     // The slider stands where it was asked for, before the menus
-    let sections = now_recording([], "Twin", "first", true).plan.cover.form_sections
+    let sections = now_recording("", [], "Twin", "first", true).plan.cover.form_sections
     assert sections.len() == 3 && sections[1].controls[0].kind == UI_CTRL_SLIDER && sections[2].controls[0].id.contains("speed")
 }
 
+/// How often the player asked for the message of its slider, and how many messages came out.
+priv fn now_calls(shown: str, events: [UiCtrlInputEv], late: bool, consumed: bool) -> (u32, u64) {
+    let app = App.for_test<NowMsg>()
+    app.inputs.now_slider = shown.clone()
+    app.inputs.consumed = consumed
+    for ev in events { app.inputs.ctrl_evs.push(ev.clone()) }
+    let calls = 0u32
+    app.cover("now") { c =>
+        c.now_playing { n =>
+            if !late { n.track("first") }
+            n.position(20.0, 200.0) { at => calls += 1u32; .Seek(at) }
+            if late { n.track("first") }
+        }
+    }
+    (calls, app.emitted.len())
+}
+
+test "the message of the player's slider is asked for once, and never for another slider" {
+    let slider = now_slider_of(now_recording("", [], "", "first", false)).id
+    let own = now_let_go(slider, 0.5, false)
+    let volume = now_let_go("volume", 0.5, false)
+    for late in [false, true] {
+        assert now_calls(slider, [own.clone()], late, true) == (0u32, 0u64)
+        assert now_calls(slider, [volume.clone()], late, false) == (0u32, 0u64)
+        assert now_calls(slider, [own.clone(), volume.clone()], late, false) == (1u32, 1u64)
+        assert now_calls(slider, [volume.clone(), own.clone()], late, false) == (1u32, 1u64)
+        assert now_calls(slider, [now_let_go(slider, 0.5, true)], late, false) == (0u32, 0u64)
+    }
+}
+
+test "the Mac's window knows which slider of the player it showed" {
+    provide { BkHost } {
+        let host = AppController.create(WindowConfig.headless("Now", 800.0, 640.0))
+        defer { window_destroy(host.win) }
+        let rt = UiWindowRuntime.new("Now", "dev.bloodkit.test.nowSlider")
+        let q = UiMsgQueue.new<NowMsg>()
+        let start = ui_ingest_events(mut rt, mut q, mut host, [], false)
+        assert start.now_slider == ""
+        let first = now_recording_in(start, [], "Twin", "first", true)
+        let slider = now_slider_of(first).id
+        rt.last_plan = move first.plan
+        let change = Event.zero()
+        change.kind = EV_NATIVE_CONTROL_CHANGED
+        change.a = fnv1a_u32(slider)
+        change.b = NCTL_KIND_SLIDER
+        change.x = 0.5
+        let inp = ui_ingest_events(mut rt, mut q, mut host, [change], false)
+        assert inp.now_slider == slider && inp.ctrl_evs.len() == 1
+        let heard = now_recording_in(inp, [], "Twin", "first", true)
+        assert heard.emitted.len() == 1 && heard.emitted[0] == .Seek(100.0)
+        assert now_recording_in(inp, [], "Twin", "second", true).emitted.is_empty()
+    }
+}

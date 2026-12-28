@@ -147,12 +147,8 @@ pub fn ui_cover_end_now_playing<Msg>(mut c: Cover<Msg>, move n: NowPlaying<Msg>)
             let s = ui_form_begin_section(f, "", "")
             let v = p.at_s.to_f32()
             s.slider(id, "Position", mut v, 0.0, ui_now_slider_end(p))
-            let key = ui_key(s.inputs, UI_CTRL_SLIDER, id)
-            if ui_find_ctrl_ev(s.inputs, key) is .Some(ev) && !ev.held {
-                let said: Vec<Msg> = []
-                for m in move n.sought { if m.from == ev.id_hash { said = [move m.msg] } }
-                for m in move said { c.emitted.push(move m) }
-            }
+            let key = fnv1a_u32(ui_key(s.inputs, UI_CTRL_SLIDER, id))
+            for m in move n.sought { if m.from == key { c.emitted.push(move m.msg) } }
             if s.binding_changed { f.binding_changed = true }
             f.sections[i] = move s.plan
         }
@@ -208,7 +204,8 @@ pub fn NowPlaying.title<Msg>(mut n: NowPlaying<Msg>, text: str) { n.plan.title =
 pub fn NowPlaying.subtitle<Msg>(mut n: NowPlaying<Msg>, text: str) { n.plan.subtitle = text.clone() }
 
 /// Which track this is, if two can have the same title and subtitle. Another id ends a drag on the slider, so that a place in one
-/// track is never sought in the next. Without it the title and the subtitle tell.
+/// track is never sought in the next. Without it the title and the subtitle tell. It can come before or after `n.position`, but a
+/// test of the Mac's player that lets go of the slider says it before, or sets `inputs.now_slider` to the slider's id.
 pub fn NowPlaying.track<Msg>(mut n: NowPlaying<Msg>, id: str) { n.plan.track_id = id.clone() }
 
 /// Makes the subtitle a button, for example to the album. On the Mac it is a button under the title.
@@ -231,7 +228,8 @@ pub fn NowPlaying.position<Msg>(mut n: NowPlaying<Msg>, at_s: f64, length_s: f64
     for at in ui_now_let_go(mut n) { n.sought.push(UiNowSought { from: at.from, msg: build_msg(at.seconds) }) }
 }
 
-/// The sliders that were let go. Which of them is this track's is known once everything about the track was said.
+/// The player's slider, if it was let go. Whether it was this track's is known once everything about the track was said, so on the Mac
+/// this looks at the one that was on screen and at the one of the track as far as it is known. No other slider is asked about.
 pub fn ui_now_let_go<Msg>(mut n: NowPlaying<Msg>) -> Vec<UiNowLetGo> {
     let found: Vec<UiNowLetGo> = Vec.new()
     if n.on_mac {
@@ -240,11 +238,21 @@ pub fn ui_now_let_go<Msg>(mut n: NowPlaying<Msg>) -> Vec<UiNowLetGo> {
             let s = ui_form_begin_section(n.form, "", "")
             ui_form_end_section(mut n.form, move s)
         }
-        for ev in n.inputs.ctrl_evs {
-            if (ev.kind == UI_CTRL_SLIDER || ev.kind == NCTL_KIND_SLIDER) && !ev.held { found.push(UiNowLetGo { from: ev.id_hash, seconds: (c_clamp01(ev.f32_val) * ui_now_slider_end(n.plan)).to_f64() }) }
+        let own = ui_key(n.inputs, UI_CTRL_SLIDER, "now/at/${ui_now_track(n.plan)}")
+        for key in [own.clone(), n.inputs.now_slider.clone()] {
+            if key.is_empty() || (key == own && !found.is_empty()) { continue }
+            if ui_find_ctrl_ev(n.inputs, key) is .Some(ev) && !ev.held {
+                found.push(UiNowLetGo { from: ev.id_hash, seconds: (c_clamp01(ev.f32_val) * ui_now_slider_end(n.plan)).to_f64() })
+            }
         }
     } else if !n.inputs.consumed && n.inputs.now_seek is .Some(seek) { found.push(UiNowLetGo { from: seek.track, seconds: seek.seconds }) }
     found
+}
+
+/// The id of the full player's slider in the Mac's cover, or nothing.
+priv fn ui_now_slider_shown(p: UiPlan) -> str {
+    if p.cover.open { for s in p.cover.form_sections { for c in s.controls { if c.kind == UI_CTRL_SLIDER && ui_key_id(c.id).starts_with("now/at/") { return c.id.clone() } } } }
+    ""
 }
 
 priv fn ui_now_slider_end(p: UiNowPlayingPlan) -> f32 { if p.length_s > 1.0 { p.length_s.to_f32() } else { 1.0 } }
