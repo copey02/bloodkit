@@ -120,7 +120,7 @@ On Mac, the last window to claim remote controls owns them. Closing it clears th
 
 Pass `--background-audio` to `bk build ios`, `bk run ios` or `bk dev ios` for background playback. Background audio ticks run `draw`, `on` and effects without a Metal frame.
 
-Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `accent`, and under `ios` the `frameworks`, `resources`, `entitlements` and `background_audio`. `bk dev`, `run`, `look`, `build` and `archive` all read it. The options `--icon`, `--framework NAME` and `--resource PATH` do the same for one build.
+Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `accent`, `languages` (such as `["en", "de"]`, for Apple's own texts), and under `ios` the `frameworks`, `resources`, `entitlements` and `background_audio`. `bk dev`, `run`, `look`, `build` and `archive` all read it. The options `--icon`, `--framework NAME` and `--resource PATH` do the same for one build.
 
 ### Repository examples
 

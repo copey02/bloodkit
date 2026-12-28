@@ -266,11 +266,14 @@ refuse "API key as a resource" "key is in a --resource" "${VALID[@]}" --upload -
 
 # --- A whole archive ---
 
+cp bk.json "$TMP/bk.json"
+sed 's/^{$/{ "languages": ["en", "de", "zh-Hans"],/' "$TMP/bk.json" > bk.json
 if ! ./bin/bk archive ios "${V[@]}" "${B[@]}" --icon ../icon.png --entitlements ../good.plist --accent 8B3DFF \
     --background-audio --out-dir ../out > "$TMP/archive.log" 2>&1; then
     cat "$TMP/archive.log"
     fail "archive"
 fi
+mv "$TMP/bk.json" bk.json
 ok "archive"
 ARCHIVE="$TMP/out/Field Notes.xcarchive"
 BUNDLE="$ARCHIVE/Products/Applications/Field Notes.app"
@@ -302,6 +305,9 @@ same "MinimumOSVersion" "$(get "$BUNDLE" MinimumOSVersion)" 17.4
 same "Mach-O minos" "$(xcrun vtool -show-build "$BIN" | awk '$1 == "minos" { print $2 }')" 17.4
 same "Mach-O platform" "$(xcrun vtool -show-build "$BIN" | awk '$1 == "platform" { print $2 }')" IOS
 same "CFBundleSupportedPlatforms" "$(list "$BUNDLE" CFBundleSupportedPlatforms)" '["iPhoneOS"]'
+same "CFBundleDevelopmentRegion" "$(get "$BUNDLE" CFBundleDevelopmentRegion)" en
+same "CFBundleLocalizations" "$(list "$BUNDLE" CFBundleLocalizations)" '["en","de","zh-Hans"]'
+same "no mixed localizations" "$(get "$BUNDLE" CFBundleAllowMixedLocalizations)" missing
 same "UIRequiredDeviceCapabilities" "$(list "$BUNDLE" UIRequiredDeviceCapabilities)" '["arm64"]'
 same "UIBackgroundModes" "$(list "$BUNDLE" UIBackgroundModes)" '["audio"]'
 same "iPad orientations" "$(list "$BUNDLE" UISupportedInterfaceOrientations~ipad | tr -d '[]"' | tr , '\n' | sort | tr '\n' ' ')" \

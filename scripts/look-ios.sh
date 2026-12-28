@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
         --app|--entry|--name|--display-name|--bundle-id|--accent|--icon|--bloodkit-dir)
             [[ $# -ge 2 ]] || misuse "$1 requires a value."
             BUILD+=("$1" "$2") ;;
-        --entitlements|--framework|--resource)  # also from the app's settings; the build script checks them
+        --languages|--entitlements|--framework|--resource)  # also from the app's settings; the build script checks them
             if [[ -z "${2:-}" || "$2" == --* ]]; then misuse "$1 requires a value."; fi
             BUILD+=("$1" "$2") ;;
         *) misuse "it doesn't know '$1'." ;;

@@ -4,7 +4,7 @@
 #
 # Usage:
 #   ./scripts/build-ios.sh --app examples/rows100k --name Rows100k --display-name "100k Rows" \
-#       --bundle-id dev.bloodkit.rows100k [--sim|--device] [--background-audio] [--icon assets/icon.svg] [--accent 8B3DFF[,DARK]] [--run [--udid UDID]]
+#       --bundle-id dev.bloodkit.rows100k [--sim|--device] [--background-audio] [--icon assets/icon.svg] [--accent 8B3DFF[,DARK]] [--languages en,de] [--run [--udid UDID]]
 #   --version X.Y and --build N set the versions in Info.plist (1.0 and 1 without them). --entitlements FILE signs with them.
 #   --framework NAME links another Apple framework, and --resource PATH puts a file or folder in the bundle. Both can repeat.
 #   --icon takes a PNG or a layered .icon from Icon Composer.
@@ -39,6 +39,7 @@ FRAMEWORKS=()
 RESOURCES=()
 LAYERED_ICON=0
 ACCENT=""
+LANGUAGES=""
 OUT_ROOT="$ROOT/build"
 DO_RUN=0
 UDID=""
@@ -59,7 +60,7 @@ while [[ $# -gt 0 ]]; do
         --icon) ICON_PATH="$2"; shift 2 ;;
         --out-dir) OUT_ROOT="$2"; shift 2 ;;
         --uses-non-exempt-encryption) NON_EXEMPT=true; shift ;;
-        --version|--build|--entitlements|--privacy-manifest|--framework|--resource)
+        --version|--build|--entitlements|--privacy-manifest|--languages|--framework|--resource)
             if [[ -z "${2:-}" || "$2" == --* ]]; then
                 echo "error: $1 requires a value" >&2
                 exit 2
@@ -69,6 +70,7 @@ while [[ $# -gt 0 ]]; do
                 --build) BUILD_NUMBER="$2" ;;
                 --entitlements) ENTITLEMENTS="$2" ;;
                 --privacy-manifest) PRIVACY_MANIFEST="$2" ;;
+                --languages) LANGUAGES="$2" ;;
                 --framework) FRAMEWORKS+=("$2") ;;
                 --resource) RESOURCES+=("$2") ;;
             esac
@@ -86,7 +88,7 @@ while [[ $# -gt 0 ]]; do
         # For dev.sh, in its own copy of the code: keeps the bundle and the compiled host files that are still good.
         --dev|--dev-release) DEV="$1"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--display-name Label] [--bundle-id id] [--sim|--device] [--background-audio] [--icon path] [--accent RRGGBB[,DARK_RRGGBB]] [--version X.Y] [--build N] [--entitlements file] [--framework Name]... [--resource path]... [--out-dir dir] [--small] [--run [--udid UDID]]"
+            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--display-name Label] [--bundle-id id] [--sim|--device] [--background-audio] [--icon path] [--accent RRGGBB[,DARK_RRGGBB]] [--languages en,de] [--version X.Y] [--build N] [--entitlements file] [--framework Name]... [--resource path]... [--out-dir dir] [--small] [--run [--udid UDID]]"
             echo "  --background-audio  Declare the audio background mode in Info.plist."
             echo "  --framework Name    Link another Apple framework, such as MediaPlayer. Can repeat."
             echo "  --resource path     Copy a file or folder into the bundle, next to the program. Can repeat."
@@ -109,6 +111,7 @@ fi
 
 source "$ROOT/scripts/app-metadata.sh"
 bk_check_app_identity "$APP_NAME" "$BUNDLE_ID"
+if [[ -n "$LANGUAGES" ]]; then bk_check_languages "$LANGUAGES"; fi
 HOST_PRIVACY="$BLOODKIT_DIR/ios/PrivacyInfo.xcprivacy"
 if [[ "$ARCHIVE" -eq 1 ]]; then
     bk_check_archive_input "$APP_VERSION" "$BUILD_NUMBER" "$ICON_PATH"
@@ -204,7 +207,7 @@ if [[ "${#RESOURCES[@]}" -gt 0 ]]; then
 fi
 # All that is in the bundle next to the binary. The Info.plist is written further down in this file.
 MADE_WITH="$OUT_DIR/.${APP_NAME}.made-with"
-MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO" "$APP_VERSION" "$BUILD_NUMBER" ${RESOURCE_NAMES[@]+"${RESOURCE_NAMES[@]}"})$( (cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" 2>/dev/null; find "$ICON_PATH" -type f -exec cat {} + 2>/dev/null) | cksum || true)"
+MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$LANGUAGES" "$BACKGROUND_AUDIO" "$APP_VERSION" "$BUILD_NUMBER" ${RESOURCE_NAMES[@]+"${RESOURCE_NAMES[@]}"})$( (cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" 2>/dev/null; find "$ICON_PATH" -type f -exec cat {} + 2>/dev/null) | cksum || true)"
 KEEP_BUNDLE=0
 if [[ -n "$DEV" && -x "$BIN_PATH" && "$(cat "$MADE_WITH" 2>/dev/null)" == "$MADE_NOW" ]]; then
     KEEP_BUNDLE=1
@@ -482,6 +485,7 @@ cat > "$APP_DIR/Info.plist" <<EOF
 </plist>
 EOF
 
+if [[ -n "$LANGUAGES" ]]; then bk_add_languages "$APP_DIR/Info.plist" "$LANGUAGES"; fi
 if [[ "$BACKGROUND_AUDIO" -eq 1 ]]; then
     plutil -insert UIBackgroundModes -json '["audio"]' "$APP_DIR/Info.plist"
 fi

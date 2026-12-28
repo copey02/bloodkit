@@ -2,7 +2,7 @@
 # Build & bundle a BloodKit macOS .app (supports declarative `--app <pkg_dir>` with auto-generated entrypoints).
 #
 # Usage:
-#   ./scripts/build-mac.sh --app examples/rows100k --name Rows100k --bundle-id dev.bloodkit.rows100k [--accent 8B3DFF[,DARK]] [--run]
+#   ./scripts/build-mac.sh --app examples/rows100k --name Rows100k --bundle-id dev.bloodkit.rows100k [--accent 8B3DFF[,DARK]] [--languages en,de] [--run]
 #   With --entry PKG.main in place of --app, it builds an entry point you wrote yourself.
 set -euo pipefail
 
@@ -15,6 +15,7 @@ APP_NAME="BloodKitApp"
 BUNDLE_ID="dev.bloodkit.app"
 OUT_ROOT="$ROOT/build"
 ACCENT=""
+LANGUAGES=""
 DO_RUN=0
 SMALL=0
 DEV=""
@@ -27,12 +28,15 @@ while [[ $# -gt 0 ]]; do
         --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
         --out-dir) OUT_ROOT="$2"; shift 2 ;;
         --accent) ACCENT="$2"; shift 2 ;;
+        --languages)
+            if [[ -z "${2:-}" || "$2" == --* ]]; then echo "error: --languages requires a value" >&2; exit 2; fi
+            LANGUAGES="$2"; shift 2 ;;
         --run) DO_RUN=1; shift ;;
         --small) SMALL=1; shift ;;
         # For dev.sh, in its own copy of the code: keeps the bundle and only puts the new binary in it.
         --dev|--dev-release) DEV="$1"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--bundle-id id] [--out-dir dir] [--accent RRGGBB[,DARK_RRGGBB]] [--small] [--run]"
+            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--bundle-id id] [--out-dir dir] [--accent RRGGBB[,DARK_RRGGBB]] [--languages en,de] [--small] [--run]"
             echo "  --small  Optimize Blood code for size instead of speed."
             exit 0
             ;;
@@ -47,6 +51,7 @@ fi
 
 source "$ROOT/scripts/app-metadata.sh"
 bk_check_app_identity "$APP_NAME" "$BUNDLE_ID"
+if [[ -n "$LANGUAGES" ]]; then bk_check_languages "$LANGUAGES"; fi
 
 GEN_FILE=""
 TEMP_BIN=""
@@ -101,7 +106,7 @@ APP_BIN="$OUT_ROOT/${APP_NAME}.app/Contents/MacOS/$EXECUTABLE"
 # All that is in the bundle next to the binary. The Info.plist is written in bundle-app.sh.
 MADE_WITH="$OUT_ROOT/.${APP_NAME}.made-with"
 # On a case-insensitive filesystem two spellings of the name can resolve to this same file.
-MADE_NOW="$(printf '%q ' "$APP_NAME" "$BUNDLE_ID" "$ACCENT")$(cat "$ROOT/scripts/bundle-app.sh" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" | cksum)"
+MADE_NOW="$(printf '%q ' "$APP_NAME" "$BUNDLE_ID" "$ACCENT" "$LANGUAGES")$(cat "$ROOT/scripts/bundle-app.sh" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" | cksum)"
 if [[ -n "$DEV" && -x "$APP_BIN" && "$(cat "$MADE_WITH" 2>/dev/null)" == "$MADE_NOW" ]]; then
     # A new file in place of the old one: the app that still runs keeps its own.
     mv -f "$BIN_OUT" "$APP_BIN"
@@ -111,7 +116,7 @@ fi
 
 echo "[2/2] Bundling ${APP_NAME}.app..."
 rm -f "$MADE_WITH"
-"$ROOT/scripts/bundle-app.sh" "$BIN_OUT" "$APP_NAME" "$BUNDLE_ID" "$OUT_ROOT" "" "$ACCENT"
+"$ROOT/scripts/bundle-app.sh" "$BIN_OUT" "$APP_NAME" "$BUNDLE_ID" "$OUT_ROOT" "" "$ACCENT" "$LANGUAGES"
 
 if [[ -n "$DEV" ]]; then echo "$MADE_NOW" > "$MADE_WITH"; fi
 

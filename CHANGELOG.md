@@ -18,6 +18,12 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-28: Add `languages` to `bk.json`, such as `["en", "de"]`. Mac and iOS apps then show Apple's own texts, such as
+  Undo and Cancel, in the listed language that a person prefers. The first is the app's own language. BloodKit's own labels
+  are still in English, and apps without the setting stay as they are. Part of #56
+
 ## [0.6.0] - 2026-12-28
 
 ### Upgrading from 0.5.0

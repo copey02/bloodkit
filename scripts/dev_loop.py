@@ -124,6 +124,7 @@ def choose_app(opts, found):
     opts.name = opts.name or settings.get("name") or "".join(w.capitalize() for w in pkg.split("_"))
     opts.bundle_id = opts.bundle_id or settings.get("bundle_id") or "dev.bloodkit." + pkg.replace("_", "-")
     opts.accent = opts.accent or settings.get("accent") or ""
+    opts.languages = ",".join(settings.get("languages", []))
     opts.display_name = settings.get("display_name") or opts.name
     opts.background_audio = opts.background_audio or settings.get("background_audio", False)
     opts.framework = settings.get("frameworks", []) + opts.framework
@@ -426,6 +427,7 @@ class Loop:
                "--name", o.name, "--bundle-id", o.bundle_id]
         cmd += ["--dev-release" if o.release else "--dev"]
         cmd += ["--accent", o.accent] if o.accent else []
+        cmd += ["--languages", o.languages] if o.languages else []
         if o.platform == "ios":
             cmd += ["--sim", "--display-name", o.display_name, "--icon", o.icon, "--bloodkit-dir", os.path.join(self.copy, self.workspace.kit)]
             cmd += ["--entitlements", o.entitlements] if o.entitlements else []

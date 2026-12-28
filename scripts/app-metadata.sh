@@ -40,6 +40,35 @@ bk_check_version() {
     fi
 }
 
+# bk_check_languages <en,de,zh-Hans>. The same rule as LANGUAGE in bk_app.py.
+bk_check_languages() {
+    local LC_ALL=C rest="$1," tag seen=,
+    while [[ -n "$rest" ]]; do
+        tag="${rest%%,*}" rest="${rest#*,}"
+        if [[ ! "$tag" =~ ^[a-z]{2,3}(-[A-Z][a-z]{3})?(-([A-Z]{2}|[0-9]{3}))?$ ]]; then
+            echo "error: --languages needs language tags with commas between them (for example, en,zh-Hans,pt-BR), but got '$tag'" >&2
+            return 1
+        fi
+        if [[ "$seen" == *",$tag,"* ]]; then
+            echo "error: --languages has $tag twice" >&2
+            return 1
+        fi
+        seen="$seen$tag,"
+    done
+}
+
+# bk_add_languages <Info.plist> <en,de,zh-Hans>. Apple's own texts, such as Undo, follow this list.
+# Don't add CFBundleAllowMixedLocalizations: it puts them into languages that the app doesn't have.
+bk_add_languages() {
+    local rest="$2," i=0
+    plutil -replace CFBundleDevelopmentRegion -string "${2%%,*}" "$1" || return 1
+    plutil -insert CFBundleLocalizations -array "$1" || return 1
+    while [[ -n "$rest" ]]; do
+        plutil -insert "CFBundleLocalizations.$i" -string "${rest%%,*}" "$1" || return 1
+        rest="${rest#*,}" i=$((i + 1))
+    done
+}
+
 bk_check_entitlements() {
     if [[ ! -f "$1" ]]; then
         echo "error: there is no entitlements file '$1'" >&2

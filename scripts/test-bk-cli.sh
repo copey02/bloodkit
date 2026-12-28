@@ -174,7 +174,15 @@ test_app() {
     fi
     echo "ok    app: macOS minimum matches the executable ($minos)"
     cd "$APP"
+    has_languages "app: Mac" "$contents/Info.plist"
+    local languages='["en", "de", "zh-Hans"]'
+    cp bk.json "$TMP/no-languages.json"
+    sed "s/^{\$/{ \"languages\": $languages,/" bk.json > "$TMP/languages.json"
+    cp "$TMP/languages.json" bk.json
     expect "app: build mac --small" 0 "Bundling Field Notes.app" ./bin/bk build mac --small --out-dir out-small
+    has_languages "app: Mac with languages" "out-small/Field Notes.app/Contents/Info.plist" "$languages"
+    codesign --verify --strict "out-small/Field Notes.app"
+    cp "$TMP/no-languages.json" bk.json
     smaller "app: Mac" "out-small/Field Notes.app/Contents/MacOS/Field Notes" "$contents/MacOS/Field Notes"
     local scenes="UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes"
     # A shader source with a newer date must not make a build write the libraries again
@@ -187,7 +195,11 @@ test_app() {
         plutil -extract UIBackgroundModes json -o - "build/ios-sim/Field Notes.app/Info.plist"
     expect "app: single scene on simulator" 0 false \
         plutil -extract "$scenes" raw -expect bool "build/ios-sim/Field Notes.app/Info.plist"
+    has_languages "app: simulator" "build/ios-sim/Field Notes.app/Info.plist"
+    cp "$TMP/languages.json" bk.json
     expect "app: build ios --small" 0 "Built sim bundle" ./bin/bk build ios --small --out-dir out-small
+    has_languages "app: simulator with languages" "out-small/ios-sim/Field Notes.app/Info.plist" "$languages"
+    cp "$TMP/no-languages.json" bk.json
     smaller "app: iOS simulator" "out-small/ios-sim/Field Notes.app/Field Notes" "build/ios-sim/Field Notes.app/Field Notes"
     expect "app: build ios --device" 0 "Built device bundle" ./bin/bk build ios --device --accent 8B3DFF
     [[ "$(stat -f '%Fm %z' "${libs[@]}")" == "$before" ]] || { echo "FAIL  app: an iOS build wrote the shader libraries"; return 1; }
@@ -604,6 +616,28 @@ test_settings() {
     ln -s "$TMP/set/elsewhere" link
     for c in linked link; do refused "app that leads out, $c" "{ \"app\": \"$c\", \"name\": \"Set App\", \"bundle_id\": \"com.example.set\" }" "but a link leads from $c"; done
     rm -r linked link
+    config "{ $base, \"languages\": [\"en\", \"de\", \"zh-Hans\"], \"mac\": { \"languages\": [\"pt-BR\", \"es-419\"] } }"
+    for c in build run look archive; do expect "languages: $c ios" 0 "[--bundle-id] [com.example.set] [--languages] [en,de,zh-Hans]" ./bin/bk "$c" ios; done
+    expect "languages: the Mac's own" 0 "[--bundle-id] [com.example.set] [--languages] [pt-BR,es-419]" ./bin/bk build mac
+    config "{ $base, \"languages\": [\"en\"], \"ios\": { \"languages\": [] } }"
+    ./bin/bk build ios > languages.log
+    if grep -q -e --languages languages.log; then echo "FAIL  languages: an empty list reached the build"; cat languages.log; return 1; fi
+    echo "ok    languages: an empty list is the same as none"
+    refused "languages in one text" "{ $base, \"languages\": \"en\" }" '"languages" must be a list of texts'
+    refused "languages in an object" "{ $base, \"languages\": { \"en\": true } }" '"languages" must be a list of texts'
+    refused "null for languages" "{ $base, \"languages\": null }" '"languages" must be a list of texts'
+    refused "language that is a number" "{ $base, \"languages\": [\"en\", 1] }" '"languages" must be a list of texts'
+    refused "empty language" "{ $base, \"languages\": [\"en\", \"\"] }" '"languages" must not be empty'
+    refused "blank language" "{ $base, \"languages\": [\" \"] }" '"languages" must not be empty'
+    refused "language with a line break" "{ $base, \"languages\": [\"de\\n\"] }" 'CR, LF, NUL'
+    refused "language like an option" "{ $base, \"languages\": [\"--run\"] }" 'must not start with a dash'
+    refused "language twice" "{ $base, \"languages\": [\"en\", \"de\", \"en\"] }" '"languages" has en twice'
+    refused "language of one platform" "{ $base, \"ios\": { \"languages\": [\"x\"] } }" '"ios.languages" has '
+    for bad in ../de de/.. '<en>' 'en<script>' 'en&amp;' "en'" 'en\"' ' en' 'en ' en,de en_US EN zh-hans pt-br en- e english Base '$(id)'; do
+        refused "language $bad" "{ $base, \"languages\": [\"en\", \"$bad\"] }" 'which is no language tag. Write it as in en, zh-Hans or pt-BR'
+    done
+    config "{ $base, \"languages\": [\"../de\"] }"
+    expect "language refused by the dev loop" 1 "[dev] error: bk.json: \"languages\" has '../de'" ./bin/bk dev mac --once
     config "{ $base, \"app\": \"nope\" }"
     expect "bk.json refused by the dev loop" 1 '[dev] error: bk.json: "app" is there twice' ./bin/bk dev mac --once
 
@@ -1144,6 +1178,22 @@ EOF
     expect "disable background audio" 0 "Built sim bundle" "${build[@]}"
     expect "no cached background modes" 1 "UIBackgroundModes" plutil -extract UIBackgroundModes raw "$plist"
 
+    # Languages must not stay in a kept bundle either
+    cp "$plist" plain.plist
+    has_languages "default iOS build" "$plist"
+    expect "build with languages" 0 "Built sim bundle" "${build[@]}" --languages de,zh-Hans,es-419
+    has_languages "iOS build with languages" "$plist" '["de", "zh-Hans", "es-419"]'
+    expect "build without languages" 0 "Built sim bundle" "${build[@]}"
+    expect "the same Info.plist as before" 0 "" cmp plain.plist "$plist"
+    local script tags
+    for script in build-ios.sh build-mac.sh; do
+        for tags in ../de 'en<script>' en,, ,en EN en_US $'en\nde'; do
+            expect "$script: languages $tags" 1 "error: --languages needs language tags" "$ROOT/scripts/$script" --entry example.main --languages "$tags"
+        done
+        expect "$script: a language twice" 1 "error: --languages has en twice" "$ROOT/scripts/$script" --entry example.main --languages en,de,en
+        expect "$script: languages without a value" 2 "--languages requires a value" "$ROOT/scripts/$script" --languages
+    done
+
     # Files for the bundle, frameworks for the linker and a layered icon
     local bundle="${plist%/*}"
     mkdir -p extra/sounds extra/more
@@ -1198,6 +1248,16 @@ EOF
     expect "dev ios with an empty UDID" 2 "--udid requires" "${dev[@]}" --udid ""
     expect_target "prefer booted ordinary iPhone over Fold" OLD
     expect_target "explicit iPhone" OLD --udid old
+    # The dev loop, before and after bk.json names languages
+    local dev_plist="build/.dev/ios-rows100k/copy/build/ios-sim/Rows.app/Info.plist"
+    local rows='"app": "examples/rows100k", "name": "Rows", "bundle_id": "com.example.rows"'
+    echo "{ $rows }" > bk.json
+    expect "dev: bk.json without languages" 0 "ready in" "${dev[@]}"
+    has_languages "dev: without languages" "$dev_plist"
+    echo "{ $rows, \"languages\": [\"en\", \"de\"] }" > bk.json
+    expect "dev: bk.json with languages" 0 "ready in" "${dev[@]}"
+    has_languages "dev: with languages" "$dev_plist" '["en", "de"]'
+    rm bk.json
     expect_target "explicit iPad" PAD --udid pad
     expect_target "explicit Duo" DUO --udid dUo
     expect "run: explicit shutdown device" 0 "simctl bootstatus NEW -b" "${run[@]}" --udid new
@@ -1264,6 +1324,20 @@ EOF
     echo "ok    doctor recognizes renamed iPhone"
     sed -i '' '/"udid":"GARDEN"/s/Booted/Shutdown/; /"udid":"PAD"/s/Shutdown/Booted/' devices.json
     expect "doctor recognizes renamed iPad" 0 "No iPhone Simulator currently booted" bk doctor
+}
+
+has_languages() {  # has_languages <name> <Info.plist> [JSON list]. Without a list, the app names none.
+    expect "$1: valid Info.plist" 0 "OK" plutil -lint "$2"
+    /usr/bin/python3 -I - "$2" "${3:-}" <<'PY' || { echo "FAIL  $1: languages in $2"; return 1; }
+import json, plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    info = plistlib.load(f)
+want = json.loads(sys.argv[2]) if sys.argv[2] else None
+found = [info.get(key) for key in ("CFBundleDevelopmentRegion", "CFBundleLocalizations", "CFBundleAllowMixedLocalizations")]
+if found != [want[0] if want else "en", want, None]:
+    sys.exit("found %s" % found)
+PY
+    echo "ok    $1: languages ${3:-not named}"
 }
 
 print_arguments() {

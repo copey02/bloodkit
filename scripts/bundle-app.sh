@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Package any BloodKit release binary into a native macOS .app bundle
-# Usage: scripts/bundle-app.sh <binary-path> <AppName> <bundle-id> [output-dir] [icon.icns] [accent RRGGBB[,DARK_RRGGBB]]
+# Usage: scripts/bundle-app.sh <binary-path> <AppName> <bundle-id> [output-dir] [icon.icns] [accent RRGGBB[,DARK_RRGGBB]] [languages en,de]
 set -euo pipefail
 
 if [[ $# -lt 3 ]]; then
-  echo "Usage: $0 <binary-path> <AppName> <bundle-id> [output-dir] [icon.icns] [accent RRGGBB[,DARK_RRGGBB]]" >&2
+  echo "Usage: $0 <binary-path> <AppName> <bundle-id> [output-dir] [icon.icns] [accent RRGGBB[,DARK_RRGGBB]] [languages en,de]" >&2
   exit 1
 fi
 
@@ -14,9 +14,11 @@ BUNDLE_ID="$3"
 OUT_DIR="${4:-build}"
 ICON_PATH="${5:-}"
 ACCENT="${6:-}"
+LANGUAGES="${7:-}"
 MACOS_MIN=15.0
 source "$(dirname "$0")/app-metadata.sh"
 bk_check_app_identity "$APP_NAME" "$BUNDLE_ID"
+if [[ -n "$LANGUAGES" ]]; then bk_check_languages "$LANGUAGES"; fi
 EXECUTABLE="$(bk_executable_name "$APP_NAME")"
 
 if [[ ! -f "$BIN_PATH" ]]; then
@@ -75,6 +77,7 @@ ${ICON_PLIST}
 </plist>
 EOF
 
+if [[ -n "$LANGUAGES" ]]; then bk_add_languages "$CONTENTS/Info.plist" "$LANGUAGES"; fi
 if [[ -n "$ACCENT" ]]; then
   "$(dirname "$0")/accent-color.sh" "$ACCENT" macosx "$MACOS_MIN" "$RES_DIR" "$CONTENTS/Info.plist"
 fi

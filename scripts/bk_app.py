@@ -8,6 +8,7 @@ bk.json, next to workspace.blood, names the app and what its bundle needs:
       "name": "Field Notes",
       "bundle_id": "com.example.fieldnotes",
       "accent": "8B3DFF",
+      "languages": ["en", "de"],                  what the app is translated into, its own language first
       "icon": "assets/App.icon",                  iOS: a PNG, or a layered .icon
       "display_name": "Notes",                    iOS: the name under the icon
       "ios": {
@@ -98,16 +99,18 @@ def package_name(folder):
 # --- The app's settings ---
 
 TEXT, YES, LIST = "a text", "true or false", "a list of texts"
-SHARED = {"app": TEXT, "name": TEXT, "bundle_id": TEXT, "accent": TEXT, "icon": TEXT, "display_name": TEXT}
+SHARED = {"app": TEXT, "name": TEXT, "bundle_id": TEXT, "accent": TEXT, "languages": LIST, "icon": TEXT, "display_name": TEXT}
 IOS = dict(SHARED, background_audio=YES, frameworks=LIST, resources=LIST, entitlements=TEXT)
 # A Mac build has no use for the icon and the display name.
-MAC = {key: SHARED[key] for key in ("app", "name", "bundle_id", "accent")}
+MAC = {key: SHARED[key] for key in ("app", "name", "bundle_id", "accent", "languages")}
 NEEDED = ("app", "name", "bundle_id")
-# In the order of the arguments. The last four are only for iOS.
+# In the order of the arguments.
 FLAGS = (("app", "--app"), ("name", "--name"), ("display_name", "--display-name"), ("bundle_id", "--bundle-id"),
-         ("accent", "--accent"), ("icon", "--icon"), ("entitlements", "--entitlements"), ("frameworks", "--framework"),
-         ("resources", "--resource"))
+         ("accent", "--accent"), ("languages", "--languages"), ("icon", "--icon"), ("entitlements", "--entitlements"),
+         ("frameworks", "--framework"), ("resources", "--resource"))
 PATHS = ("app", "icon", "entitlements", "resources")
+# Language, script and region as Apple spells them. bk_check_languages in app-metadata.sh has the same rule.
+LANGUAGE = re.compile(r"[a-z]{2,3}(-[A-Z][a-z]{3})?(-([A-Z]{2}|[0-9]{3}))?")
 
 
 def check_text(where, text):
@@ -138,6 +141,10 @@ def check_section(section, allowed, prefix=""):
                 raise Stop("bk.json: %s must be relative to bk.json: %s" % (where, text))
             if key == "app" and not inside(text):
                 raise Stop("bk.json: %s must be a folder in the workspace: %s" % (where, text))
+            if key == "languages" and not LANGUAGE.fullmatch(text):
+                raise Stop("bk.json: %s has %r, which is no language tag. Write it as in en, zh-Hans or pt-BR" % (where, text))
+            if key == "languages" and value.count(text) > 1:
+                raise Stop("bk.json: %s has %s twice" % (where, text))
 
 
 def no_double(pairs):
@@ -189,7 +196,7 @@ def run_script_settings(root, platform):
         words = shlex.split(text, comments=True)
     except ValueError:
         return {}
-    keys = {flag: key for key, flag in FLAGS if key in SHARED}
+    keys = {flag: key for key, flag in FLAGS if SHARED.get(key) is TEXT}
     settings = {}
     args = iter(words)
     for flag in args:
@@ -214,6 +221,11 @@ def app_settings(root, platform):
 
 def settings_arguments(root, copy, settings):
     args = []
+    # In one argument, and in none for an empty list
+    settings = dict(settings)
+    languages = ",".join(settings.pop("languages", []))
+    if languages:
+        settings["languages"] = languages
     for key, flag in FLAGS:
         for value in settings.get(key, []) if key in ("frameworks", "resources") else [settings[key]] if key in settings else []:
             args += [flag, os.path.join(copy if key == "app" else root, value) if key in PATHS else value]
