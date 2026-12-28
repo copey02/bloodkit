@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The iPhone's full player, on this Mac (Mac Catalyst): several presses at once, a menu that becomes a button, a picture that
-# changes while the GPU may not be used, Close and Escape while the app closes it, a pull at the bar, and a form in its place.
+# changes while the GPU may not be used, a notice too long for its place, Close and Escape while the app closes it, a pull at the bar, and a form in its place.
 #   ./scripts/test-now-playing.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

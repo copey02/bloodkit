@@ -148,6 +148,58 @@ static BOOL shows(int want) {
     return YES;
 }
 
+/// How much larger than usual iOS makes text of the notice's style. Dynamic Type doesn't change fonts on the Mac, so the player's
+/// own `font:weight:style:` does it here.
+static const double g_large = 22.0 / 14.0; // Accessibility Medium, the most the player allows itself
+static const double g_larger = 41.0 / 14.0; // Accessibility XXXL
+static void textSize(double k) {
+    static UIFont *(*real)(id, SEL, CGFloat, UIFontWeight, UIFontTextStyle);
+    SEL sel = NSSelectorFromString(@"font:weight:style:");
+    Method m = class_getInstanceMethod(NSClassFromString(@"BKIOSNowPlayingView"), sel);
+    if (!real) real = (UIFont *(*)(id, SEL, CGFloat, UIFontWeight, UIFontTextStyle))method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^UIFont *(id me, CGFloat size, UIFontWeight weight, UIFontTextStyle style) {
+        return real(me, sel, size * k, weight, style);
+    }));
+}
+/// Lays the player out at `size` with text `k` times as large, and says whether the picture is about `side` wide and the notice
+/// keeps `action` inside the pill, where a finger can reach it, with the pill's insets around the text. Everything is put back
+/// before the next frame.
+static BOOL noteFits(CGSize size, CGFloat side, double k, NSString *want, NSString *action, NSString **shown) {
+    UIView *p = player();
+    UIButton *n = [p valueForKey:@"_note"];
+    CGRect frame = p.frame;
+    textSize(k);
+    p.frame = (CGRect){ frame.origin, size };
+    [p setNeedsLayout];
+    [p layoutIfNeeded];
+    [n setNeedsLayout];
+    [n layoutIfNeeded];
+    CGRect art = [[p valueForKey:@"_artPlace"] CGRectValue], label = n.titleLabel.frame;
+    NSAttributedString *text = n.titleLabel.attributedText;
+    NSString *is = text.string ?: @"";
+    // The height the text needs at the label's width, not the height the button gave the label
+    CGFloat need = [text boundingRectWithSize:CGSizeMake(label.size.width + 1.0, CGFLOAT_MAX)
+                                      options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading context:nil].size.height;
+    NSParagraphStyle *style = is.length ? [text attribute:NSParagraphStyleAttributeName atIndex:0 effectiveRange:NULL] : nil;
+    BOOL ok = is.length && fabs(art.size.width - side) <= 4.0
+        && n.bounds.size.width <= art.size.width - 24.0 && n.bounds.size.height <= art.size.height - 28.0
+        && CGRectContainsRect(CGRectInset(n.bounds, 15.5, 8.5), label) && need <= label.size.height + 1.0
+        && (!action.length || [is hasSuffix:action]) && [n.accessibilityLabel isEqualToString:want] && style.alignment == NSTextAlignmentCenter;
+    NSString *line = [is stringByReplacingOccurrencesOfString:@"\n" withString:@" / "];
+    if (line.length > 100) line = [NSString stringWithFormat:@"(%lu) ... %@", (unsigned long)line.length, [line substringFromIndex:[line rangeOfComposedCharacterSequenceAtIndex:line.length - 60].location]];
+    fprintf(g_out, "     picture %g, text x%.2f: pill %gx%g, label %gx%g at %g needs %g, \"%s\"\n", art.size.width, k,
+            n.bounds.size.width, n.bounds.size.height, label.size.width, label.size.height, label.origin.y, need, line.UTF8String);
+    if (shown) *shown = is;
+    textSize(1.0);
+    p.frame = frame;
+    [p setNeedsLayout];
+    [p layoutIfNeeded];
+    return ok;
+}
+static BOOL noted(NSString *label) {
+    return until(3.0, ^BOOL{ UIButton *n = [player() valueForKey:@"_note"]; return !n.hidden && [n.accessibilityLabel isEqualToString:label]; });
+}
+
 static BOOL open_(void) { command("player"); return until(5.0, ^{ return isUp(); }); }
 static BOOL gone(void) { return until(4.0, ^BOOL{ return window().rootViewController.presentedViewController == nil; }); }
 
@@ -245,6 +297,61 @@ static void run(void) {
     check(still && let, @"and those before it are let go once they have faded");
     command("art ");
     check(until(3.0, ^BOOL{ return [player() valueForKey:@"_artNew"] == nil && [player() valueForKey:@"_artOld"] == nil; }), @"a song without a picture keeps none");
+
+    // A notice
+    NSString *action = @"Retry File", *text = @"Can't open this audio file. Check that it exists and is in a supported format.";
+    NSString *all = [NSString stringWithFormat:@"%@, %@", text, action], *whole = [NSString stringWithFormat:@"%@\n%@", text, action];
+    CGSize phone = CGSizeMake(394, 852), tight = CGSizeMake(568, 296); // pictures of 334 and 199 points
+    __block BOOL fit = NO;
+    __block NSString *shown = nil;
+    BOOL (^isCut)(NSString *) = ^BOOL(NSString *of) {
+        NSString *end = [@"…\n" stringByAppendingString:action];
+        return [shown hasSuffix:end] && shown.length > end.length && [of hasPrefix:[shown substringToIndex:shown.length - end.length]];
+    };
+    command("action Retry File");
+    command("note Offline");
+    BOOL there = noted(@"Offline, Retry File");
+    onMain(^{ fit = noteFits(phone, 334, 1.0, @"Offline, Retry File", action, &shown); });
+    check(there && fit && [shown isEqualToString:@"Offline   Retry File"], @"a short notice and its button share a line");
+    command([@"note " stringByAppendingString:text].UTF8String);
+    there = noted(all);
+    onMain(^{
+        fit = noteFits(phone, 334, 1.0, all, action, &shown) && [shown isEqualToString:whole];
+        fit = noteFits(tight, 199, 1.0, all, action, &shown) && [shown isEqualToString:whole] && fit;
+        fit = noteFits(phone, 334, g_large, all, action, &shown) && [shown isEqualToString:whole] && fit;
+        fit = noteFits(CGSizeMake(736, 420), 312, g_large, all, action, &shown) && [shown isEqualToString:whole] && fit;
+        fit = noteFits(CGSizeMake(652, 420), 270, g_large, all, action, &shown) && [shown isEqualToString:whole] && fit;
+    });
+    check(there && fit, @"a long one is shown whole where it fits, also with the largest text, with its button below");
+    onMain(^{ fit = noteFits(tight, 199, g_large, all, action, &shown) && isCut(text); });
+    check(there && fit, @"in a small picture only the message is cut short, and its button stays inside the pill");
+    onMain(^{
+        // Larger text than the player allows itself
+        fit = noteFits(tight, 199, g_larger, all, action, &shown);
+        fit = noteFits(phone, 334, g_larger, all, action, &shown) && fit;
+    });
+    check(there && fit, @"with text larger still the button stays inside too");
+    command("forget");
+    onMain(^{ press(all); });
+    check(says(@" retry"), @"a press on it is told");
+    rest(0.3);
+    check(says(@" retry"), @"and only once");
+    NSString *longer = [[@"" stringByPaddingToLength:text.length * 12 withString:[text stringByAppendingString:@" 👩‍👩‍👧 "] startingAtIndex:0] stringByAppendingString:@"."];
+    NSString *longerAll = [NSString stringWithFormat:@"%@, %@", longer, action];
+    command([@"note " stringByAppendingString:longer].UTF8String);
+    there = noted(longerAll);
+    onMain(^{
+        fit = noteFits(phone, 334, 1.0, longerAll, action, &shown) && isCut(longer);
+        fit = noteFits(phone, 334, g_large, longerAll, action, &shown) && isCut(longer) && fit;
+    });
+    check(there && fit, @"a very long one is cut short in a large picture too");
+    command("action ");
+    there = noted(longer);
+    onMain(^{ fit = noteFits(phone, 334, g_large, longer, @"", &shown) && [shown hasSuffix:@"…"]; });
+    check(there && fit, @"and so is one without a button");
+    command("note ");
+    check(until(3.0, ^BOOL{ return [[player() valueForKey:@"_note"] isHidden]; }), @"the notice goes away");
+    command("forget");
 
     // Close and Escape
     onMain(^{ (void)[player() accessibilityPerformEscape]; });

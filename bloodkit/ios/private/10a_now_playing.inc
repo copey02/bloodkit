@@ -578,18 +578,63 @@ static __weak BKIOSNowPlayingView *g_now_view;
     _elapsed.textColor = _left.textColor = [UIColor colorWithWhite:1.0 alpha:a];
 }
 
-/// The note and its button on one line, or the button on a line of its own under a note that needs the room.
+static CGSize bk_now_note_size(NSAttributedString *t, CGFloat room) {
+    CGSize s = [t boundingRectWithSize:CGSizeMake(room, CGFLOAT_MAX) options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading context:nil].size;
+    return CGSizeMake(ceil(s.width), ceil(s.height));
+}
+
+/// The longest start of `text` that fits with `tail` after it, without cutting a character in two. The shortest one if none fits.
+static NSAttributedString *bk_now_note_cut(NSString *text, NSDictionary *look, NSAttributedString *tail, CGFloat room, CGFloat high) {
+    NSAttributedString *(^cut)(NSUInteger) = ^NSAttributedString *(NSUInteger n) {
+        NSUInteger end = NSMaxRange([text rangeOfComposedCharacterSequenceAtIndex:n - 1]);
+        while (end > 0 && [NSCharacterSet.whitespaceAndNewlineCharacterSet characterIsMember:[text characterAtIndex:end - 1]]) end--;
+        NSMutableAttributedString *t = [[NSMutableAttributedString alloc] initWithString:[text substringToIndex:end] attributes:look];
+        [t appendAttributedString:tail];
+        return t;
+    };
+    if (!text.length) return tail;
+    NSAttributedString *best = nil;
+    NSUInteger lo = 1, hi = text.length;
+    while (lo <= hi) {
+        NSUInteger mid = lo + (hi - lo) / 2;
+        NSAttributedString *t = cut(mid);
+        if (bk_now_note_size(t, room).height <= high) { best = t; lo = mid + 1; } else hi = mid - 1;
+    }
+    return best ?: cut(1);
+}
+
+/// The note and its button on one line, or the button on a line of its own under a note that needs the room. A note that is
+/// too tall for the picture ends in "…", so that its button always shows.
 - (CGSize)fitNote:(CGFloat)wide height:(CGFloat)high {
-    NSDictionary *plain = @{ NSFontAttributeName: [self font:14.0 weight:UIFontWeightMedium style:UIFontTextStyleSubheadline], NSForegroundColorAttributeName: UIColor.whiteColor };
-    NSDictionary *bold = @{ NSFontAttributeName: [self font:14.0 weight:UIFontWeightBold style:UIFontTextStyleSubheadline], NSForegroundColorAttributeName: UIColor.whiteColor };
-    CGFloat room = wide - 32.0;
-    BOOL two = _noteButton.length && [_noteText sizeWithAttributes:plain].width + [[@"   " stringByAppendingString:_noteButton] sizeWithAttributes:bold].width > room;
-    NSMutableAttributedString *t = [[NSMutableAttributedString alloc] initWithString:_noteText attributes:plain];
-    if (_noteButton.length) [t appendAttributedString:[[NSAttributedString alloc] initWithString:[two ? @"\n" : @"   " stringByAppendingString:_noteButton] attributes:bold]];
+    wide = fmax(34.0, wide);
+    high = fmax(36.0, high);
+    CGFloat room = fmax(1.0, wide - 32.0), tall = high - 18.0;
+    NSMutableParagraphStyle *middle = [[NSMutableParagraphStyle alloc] init];
+    middle.alignment = NSTextAlignmentCenter;
+    middle.lineBreakMode = NSLineBreakByWordWrapping;
+    NSDictionary *plain = @{ NSFontAttributeName: [self font:14.0 weight:UIFontWeightMedium style:UIFontTextStyleSubheadline], NSForegroundColorAttributeName: UIColor.whiteColor, NSParagraphStyleAttributeName: middle };
+    NSDictionary *bold = @{ NSFontAttributeName: [self font:14.0 weight:UIFontWeightBold style:UIFontTextStyleSubheadline], NSForegroundColorAttributeName: UIColor.whiteColor, NSParagraphStyleAttributeName: middle };
+    NSAttributedString *(^with)(NSString *, NSString *) = ^NSAttributedString *(NSString *text, NSString *gap) {
+        NSMutableAttributedString *t = [[NSMutableAttributedString alloc] initWithString:[text stringByAppendingString:gap] attributes:plain];
+        [t appendAttributedString:[[NSAttributedString alloc] initWithString:self->_noteButton attributes:bold]];
+        return t;
+    };
+    BOOL (^fits)(NSAttributedString *) = ^BOOL(NSAttributedString *t) { return bk_now_note_size(t, room).height <= tall; };
+    NSAttributedString *t;
+    if (_noteButton.length) {
+        t = with(_noteText, @"   ");
+        if (bk_now_note_size(t, CGFLOAT_MAX).width > room) t = with(_noteText, @"\n");
+        if (!fits(t)) t = bk_now_note_cut(_noteText, plain, with(@"…", @"\n"), room, tall);
+        if (!fits(t)) t = [[NSAttributedString alloc] initWithString:_noteButton attributes:bold];
+        if (!fits(t)) t = bk_now_note_cut(_noteButton, bold, [[NSAttributedString alloc] initWithString:@"…" attributes:bold], room, tall);
+    } else {
+        t = [[NSAttributedString alloc] initWithString:_noteText attributes:plain];
+        if (!fits(t)) t = bk_now_note_cut(_noteText, plain, [[NSAttributedString alloc] initWithString:@"…" attributes:plain], room, tall);
+    }
     UIButtonConfiguration *cfg = _note.configuration;
     if (![cfg.attributedTitle isEqualToAttributedString:t]) { cfg.attributedTitle = t; _note.configuration = cfg; }
-    CGSize s = [t boundingRectWithSize:CGSizeMake(room, CGFLOAT_MAX) options:NSStringDrawingUsesLineFragmentOrigin context:nil].size;
-    return CGSizeMake(fmin(wide, ceil(s.width) + 34.0), fmin(high, fmax(36.0, ceil(s.height) + 18.0)));
+    CGSize s = bk_now_note_size(t, room);
+    return CGSizeMake(fmin(wide, s.width + 34.0), fmin(high, fmax(36.0, s.height + 18.0)));
 }
 
 - (void)showNote:(NSString *)note button:(NSString *)button {
