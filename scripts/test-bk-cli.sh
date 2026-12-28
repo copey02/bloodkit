@@ -100,7 +100,7 @@ test_repo() {
     expect "doctor" 0 "0 failed" bk doctor
     # Hands over to dev.sh, which wants to know the app
     expect "dev in the repository, mac by default" 1 "Name it with --app" bk dev
-    expect "check --headless" 0 "bk check: all 11 passed." bk check --headless
+    expect "check --headless" 0 "bk check: all 12 passed." bk check --headless
     cd bloodkit/src
     expect "test from a folder further down" 0 "failed=0" bk test
 }
@@ -316,7 +316,7 @@ test_arguments() {
     cp "$ROOT/workspace.blood" "$repo/"
     touch "$repo/bloodkit/package.blood"
     for f in new-app.sh compile-metallib.sh build-mac.sh build-ios.sh test-mac-one.sh test-mac-rest-memory.sh \
-        test-text-wrapping.sh test-worker.sh test-player.sh test-together.sh test-ios-build-cache.sh \
+        test-event-dispatch.py test-text-wrapping.sh test-worker.sh test-player.sh test-together.sh test-ios-build-cache.sh \
         test-ios-host-catalyst.sh test-ios-tiled-jumps.sh test-ios-form-look.sh test-iphone-row-polish.sh \
         "${mac_hosts[@]}" "${ios_hosts[@]}"; do
         print_arguments "$repo/scripts/$f"
@@ -485,6 +485,7 @@ PY
         expect "repository: check $f" 0 "blood [check] [--all-errors] [$f]" bk check --headless
         expect "repository: test $f" 0 "blood [test] [$f]" bk check --headless
     done
+    expect "repository: event dispatch" 0 "PASS  test-event-dispatch.py" bk check --headless
     expect "repository: text wrapping" 0 "PASS  test-text-wrapping.sh" bk check --headless
     expect "repository: check --mac" 0 "bk check: all 17 passed." bk check --mac
     expect "repository: Mac rest memory" 0 "PASS  test-mac-rest-memory.sh" bk check --mac
@@ -496,7 +497,7 @@ PY
         expect "repository: Mac $f" 0 $'\n'"$f"$'\n' bk check --mac
         expect "repository: Catalyst $f" 0 "$f [--ios]" bk check --ios
     done
-    expect "repository: check --all" 0 "bk check: all 40 passed." bk check --all
+    expect "repository: check --all" 0 "bk check: all 41 passed." bk check --all
     echo 'exit 3' >> scripts/test-mac-one.sh
     expect "repository: a test that fails" 1 "FAIL  test-mac-one.sh" bk check --mac
 }
