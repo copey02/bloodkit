@@ -208,6 +208,16 @@ For both storage APIs, relative paths keep only the filename under `Documents/` 
 
 `DataLoadState` distinguishes `.Ok` (use `text`), `.Missing` (no file), `.Empty` (zero bytes) and `.Error` (inspect `error`). Test these states with `is_ok()`, `is_missing()`, `is_empty()` and `is_error()` on the result. The host rejects non-regular files such as FIFOs without blocking. It rejects regular files larger than `UINT32_MAX` bytes before allocating the snapshot. Malformed UTF-8 is an error. Keep the original file intact when reading or parsing fails.
 
+## Native services and the iOS sandbox
+
+To share C or Objective-C `extern service` sources between macOS and iOS with Blood 0.0.25, put `c_sources` and `c_flags` in `common: Link { ... }` in `package.blood`. List Mac frameworks separately in `macos: Link { frameworks: [...] }`.
+
+Blood cannot embed frameworks in an iOS static archive. `bk` links them when it builds the app. Repeat `--framework NAME` for each Apple framework you need beyond the defaults in `scripts/build-ios.sh`. Repeat `--resource PATH` to copy extra files or folders into the root of the iOS `.app` alongside the executable.
+
+- **Resolve paths at runtime.** Treat the app container path as new on every install or update. Persist only the path relative to Application Support, Documents or Caches. Ask `NSFileManager` for the current directory URL and append the saved path when opening the file. For nested paths, pass the resulting absolute path to BloodKit since its relative-path storage APIs keep only the filename.
+- **Keep large downloads out of iCloud Backup.** Put replaceable media, models and other cached files in `Library/Caches/`. iOS can purge them. For downloads that must stay available offline, create a dedicated directory in Application Support and set `NSURLIsExcludedFromBackupKey` on that directory. Replacing an individual file can clear the flag on that file.
+- **Look up bundled resources with `NSBundle`.** An iOS `.app` is flat. A file at `MyApp.app/Contents/Resources/model.bin` on macOS lives at `MyApp.app/model.bin` on iOS.
+
 ## Media commands and background audio
 
 In `draw`, use `app.media_commands() -> Vec<MediaCommand>` or `app.on_media_command { cmd => .Media(cmd.clone()) }` with a `Media(bloodkit.MediaCommand)` case in `Msg`. The mapper emits one message per command in native order, including duplicates. Both APIs expose the same batch on the first draw only. Redraws before presentation do not replay it.

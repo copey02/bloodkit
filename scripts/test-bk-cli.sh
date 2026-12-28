@@ -90,6 +90,14 @@ test_usage() {
     expect "doctor with an argument" 2 "takes no arguments" bk doctor nope
     (cd "$TMP"; expect "test outside of a workspace" 1 "no workspace.blood" bk test)
     (cd "$TMP"; expect "version outside of a workspace" 0 "Blood, pinned:" bk version)
+    local pkg="$TMP/flat app"
+    mkdir "$pkg"
+    echo 'namespace flat' > "$pkg/app.blood"
+    expect "gen-entry missing src" 1 "gen-entry.sh requires app sources under $pkg/src/ even though blood allows other layouts" \
+        "$ROOT/scripts/gen-entry.sh" "$pkg" flat Flat com.example.flat
+    mkdir "$pkg/src"
+    expect "gen-entry empty src" 1 "Move your .blood files there" \
+        "$ROOT/scripts/gen-entry.sh" "$pkg" flat Flat com.example.flat
     ln -s "$ROOT/bin/bk" "$TMP/bk"
     (cd "$TMP"; expect "bk through a symlink" 0 "$ROOT/bloodkit" "$TMP/bk" version)
 }
