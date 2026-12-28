@@ -180,9 +180,10 @@ BloodKit scroll benchmarks and macOS input/render/present measurements.
   `./bin/bk check --all` adds live AppKit and UIKit suites covering text input, focus, sheets, undo, scrolling, memory,
   storage, media, downloads, and VoiceOver.
 - **Target platforms:** arm64 builds targeting macOS 15+ and iOS 17.4+. Intel Macs are not supported.
-- **Test coverage:** Automated suites run on macOS and simulators. BloodKit has not been tested on a physical iPhone,
-  iPad, or iPhone Duo yet — real-device feel (120 Hz touch scrolling, haptics, hardware keyboard, memory pressure) and
-  older OS versions still need hands-on testing on physical hardware.
+- **Test coverage:** Automated suites run on macOS and simulators. BloodKit is tested primarily on macOS and iOS simulators,
+  including iPhone Duo and iPad, with early verification of an app build on a real iPhone Duo. It has not had broad testing
+  on physical iPhones and iPads yet: real-device feel (120 Hz touch scrolling, haptics, hardware keyboard, memory pressure)
+  and older OS versions still need hands-on testing.
 
 ## Repository layout
 

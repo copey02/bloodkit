@@ -624,6 +624,9 @@ static UIViewController *bk_top_staying_view_controller(BkWindowSlot *slot) {
     return vc;
 }
 
+/// Keeps a visible notice on the topmost sheet or cover, or on the window, and clear of the bars there.
+static void bk_notice_sync(BkWindowSlot *slot);
+
 // ----------------------------------------------------------------------------
 // Lazy Actionable iOS VoiceOver Accessibility Element
 // ----------------------------------------------------------------------------

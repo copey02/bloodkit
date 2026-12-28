@@ -6,6 +6,8 @@
 #   4. `bk_native_text_set_focus` reaches a field in a sheet, takes the keyboard from it, and a field out of sight refuses it;
 #   5. the page and the canvas can be the first responder without a keyboard, which UIKit would show with every menu;
 #   6. an app takes the sound from other apps when it plays, not when it opens a file or turns the media buttons on;
+#      An app with its own audio engine sets up the session itself, hears of interruptions and unplugged headphones, and shows
+#      a picture and skip buttons on the lock screen;
 #   7. what an app draws above a control or a text field follows a change of it;
 #   8. a finger moves a slider that lies in a scroll view and nothing else, scrolls when it starts on its track and goes up, and
 #      hits a bar that the app draws over it;
@@ -14,7 +16,9 @@
 #      list changes under it. A clipped row belongs to the list showing it;
 #  11. an app that plays sound runs in the background, once for each thing that happens, draws nothing there and gives the time
 #      it asked iOS for back; an app that plays none does not run,
-#      but takes the news of its workers, and draws nothing then either;
+#      but takes the news of its workers, and draws nothing then either. Both are told that they go to the background before
+#      iOS can suspend them, and that they are back before a frame shows, once each and in order, also when 65 older events
+#      wait and a tick reads only 64;
 #  12. a list that gets shorter and lower at once, as when the phone is turned, keeps its place;
 #  13. the second column of a split view opens at its top with its large title, after a pop and when another row is picked, also
 #      while the last page still slides away, over a list that is scrolled, and after the window was made narrow.
@@ -27,7 +31,10 @@
 #  18. the root controller allows upside-down portrait on iPad and excludes it on iPhone.
 #  19. compact multi-surface and single-canvas stacks install three pages above the root without a transition.
 #      Back on the multi-surface stack reveals each preceding page and then the original root.
-# It opens a window behind the others for about two minutes.
+#  20. the path snapshot, incoming URL, and notice action, replacement and expiry work while idle.
+#  21. a notice is on the topmost sheet or cover, where VoiceOver and a finger reach its action. It moves there when one
+#      opens, back when it closes, above the tab and player bars, and is let go when it is over.
+# It opens a window behind the others for about two and a half minutes.
 #   scripts/test-ios-host-catalyst.sh                 build and run
 #   scripts/test-ios-host-catalyst.sh --build-only D  only leave D/BKHostTest.app (run it with "-log FILE")
 set -euo pipefail
@@ -55,9 +62,15 @@ cat > "$DIR/harness.m" <<'EOF'
 static FILE *out;
 static NSString *errors;       // the file with what the app says on stderr
 static uint64_t win;
-void bk_host_push_media_event(uint64_t handle, uint32_t cmd, float value);  // bloodkit_audio.m calls it
+static BOOL observeSlider, sawPreview, sawDone;
+static double sliderValue;
 static uint32_t ticks, wants, presses, commands;
-static unsigned barTaps, lastBarAction;
+static unsigned barTaps, lastBarAction, backgrounds, foregrounds;
+static uint32_t drawn;        // drawables taken
+static BOOL onePoll;          // a tick reads once, as an app in Blood does
+static uint32_t queuedRead, queuedBad, readBeforeChange, drawnBeforeChange; // of the numbered events in the queue
+static BkEvent heard;          // the last media command
+static unsigned noticeReplies, noticeActions, openedURLs;
 static BOOL detailShown, ordinaryNav, replacing;
 static __weak UIViewController *returnSlot, *originalStack;
 static uint32_t tab, detailDepth, phoneDepth;
@@ -77,10 +90,31 @@ uint32_t bk_ios_app_tick(uint64_t app, uint64_t handle, double now) {
     if (app != appHandle || handle != win || !(now > 0.0)) failures++;
     ticks++;
     BkEvent evs[64];
-    for (size_t n; (n = bk_poll_events(handle, evs, 64, 0u)) > 0;)
+    for (size_t n; (n = bk_poll_events(handle, evs, 64, 0u)) > 0;) {
         for (size_t i = 0; i < n; i++) {
+            if (evs[i].kind == BK_EV_NET_DONE) queuedBad += evs[i].a != queuedRead++;
+            if (evs[i].kind == BK_EV_LIFECYCLE && evs[i].a >= 2u) { readBeforeChange = queuedRead; drawnBeforeChange = drawn; }
+            if (observeSlider && evs[i].kind == BK_EV_NATIVE_CONTROL_CHANGED && evs[i].a == 600u) {
+                if (sawDone) failures++; // No repeat or preview may follow the commit.
+                sliderValue = evs[i].x;
+                if (evs[i].c == 1) sawDone = YES;
+                else sawPreview = YES;
+            }
+            if (evs[i].kind == BK_EV_ALERT_RESULT && evs[i].b >= 901 && evs[i].b <= 908) {
+                noticeReplies++;
+                noticeActions += evs[i].a;
+                if (evs[i].a != (evs[i].b == 902 || evs[i].b == 904 || evs[i].b == 907)) failures++;
+            }
+            if (evs[i].kind == BK_EV_OPEN_URL) {
+                uint8_t buf[64] = {0};
+                bk_event_text_copy(handle, evs[i].text_off, evs[i].text_len, buf, sizeof buf);
+                if (strcmp((char *)buf, "bk://test/open")) failures++;
+                openedURLs++;
+            }
             presses += evs[i].kind == BK_EV_MOUSE_DOWN;
-            commands += evs[i].kind == BK_EV_MEDIA_COMMAND;
+            backgrounds += evs[i].kind == BK_EV_LIFECYCLE && evs[i].a == 2u;
+            foregrounds += evs[i].kind == BK_EV_LIFECYCLE && evs[i].a == 3u;
+            if (evs[i].kind == BK_EV_MEDIA_COMMAND) { commands++; heard = evs[i]; }
             if (evs[i].kind == BK_EV_HOSTED_ACCESSORY_TAP) { barTaps++; lastBarAction = evs[i].a; }
             if (evs[i].kind == BK_EV_HOSTED_NAV_ACTION && evs[i].b == 2u) {
                 pops++;
@@ -104,6 +138,8 @@ uint32_t bk_ios_app_tick(uint64_t app, uint64_t handle, double now) {
                 }
             }
         }
+        if (onePoll) break;
+    }
     CGSize size = bk_slot_get(handle)->canvas.bounds.size;
     BkFrameHeader f = {0};
     f.width_pt = (float)size.width; f.height_pt = (float)size.height; f.backing_scale = 2.0f;
@@ -358,9 +394,69 @@ static void playSong(void) { bk_audio_play(song); }
 static BOOL soundTaken(void) { return taken > 0; }
 static void stopSong(void) { bk_audio_stop(song); bk_media_commands_enable(win, 0u); }
 
+// The same app with an audio engine of its own, against the system's real audio session and MediaPlayer.
+static void ownSession(void) {
+    bk_audio_close(song);
+    taken = 0;
+    if (bk_audio_session_set(BK_AUDIO_SESSION_SPOKEN_AUDIO) != 1u) failures++;
+}
+static BOOL sessionIsSpoken(void) {
+    AVAudioSession *s = AVAudioSession.sharedInstance;
+    return taken == 1 && [s.category isEqual:AVAudioSessionCategoryPlayback] && [s.mode isEqual:AVAudioSessionModeSpokenAudio] &&
+        s.routeSharingPolicy == AVAudioSessionRouteSharingPolicyLongFormAudio;
+}
+static void sessionNews(NSNotificationName name, NSDictionary *info) {
+    [NSNotificationCenter.defaultCenter postNotificationName:name object:AVAudioSession.sharedInstance userInfo:info];
+}
+static void interrupt(void) {
+    sessionNews(AVAudioSessionInterruptionNotification, @{ AVAudioSessionInterruptionTypeKey: @(AVAudioSessionInterruptionTypeBegan) });
+}
+static BOOL interrupted(void) { return heard.a == BK_MEDIA_EV_INTERRUPTION_BEGAN; }
+static void endInterruption(void) {
+    sessionNews(AVAudioSessionInterruptionNotification, @{ AVAudioSessionInterruptionTypeKey: @(AVAudioSessionInterruptionTypeEnded) });
+}
+static BOOL endedWithoutResume(void) { return heard.a == BK_MEDIA_EV_INTERRUPTION_ENDED && heard.x == 0.0f; }
+static void unplug(void) {
+    sessionNews(AVAudioSessionRouteChangeNotification,
+                @{ AVAudioSessionRouteChangeReasonKey: @(AVAudioSessionRouteChangeReasonOldDeviceUnavailable) });
+}
+static BOOL unplugged(void) { return heard.a == BK_MEDIA_EV_ROUTE_UNPLUGGED; }
+static id mediaObject(NSString *cls, NSString *shared) { return [NSClassFromString(cls) valueForKey:shared]; }
+static NSString *cover;
+static void nowPlayingWithCover(void) {
+    cover = [NSTemporaryDirectory() stringByAppendingPathComponent:@"bk-host-cover.png"];
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(1500.0, 750.0)];
+    [[r PNGDataWithActions:^(UIGraphicsImageRendererContext *c) { [UIColor.redColor setFill]; [c fillRect:c.format.bounds]; }]
+        writeToFile:cover atomically:YES];
+    bk_media_commands_enable_skip(win, BK_MEDIA_CMD_PLAY, 30.0, 15.0);
+    bk_now_playing_set((const uint8_t *)"Episode", 7u, NULL, 0u, NULL, 0u, (const uint8_t *)cover.UTF8String, strlen(cover.UTF8String),
+                       600.0, 10.0, 1.5f, 1u);
+}
+static BOOL coverShown(void) {
+    [NSFileManager.defaultManager removeItemAtPath:cover error:nil];
+    NSDictionary *info = [mediaObject(@"MPNowPlayingInfoCenter", @"defaultCenter") valueForKey:@"nowPlayingInfo"];
+    id art = info[@"artwork"], buttons = mediaObject(@"MPRemoteCommandCenter", @"sharedCommandCenter");
+    UIImage *(*imageAt)(id, SEL, CGSize) = (void *)[art methodForSelector:@selector(imageWithSize:)];
+    CGSize size = art ? imageAt(art, @selector(imageWithSize:), CGSizeMake(1024.0, 512.0)).size : CGSizeZero;
+    return [info[@"title"] isEqual:@"Episode"] && size.width > 0.0 && size.width <= 1024.0 &&
+        [info[@"MPNowPlayingInfoPropertyPlaybackRate"] isEqual:@1.5] &&
+        [[buttons valueForKeyPath:@"skipForwardCommand.enabled"] boolValue] &&
+        [[buttons valueForKeyPath:@"skipForwardCommand.preferredIntervals"] isEqual:@[@30.0]] &&
+        [[buttons valueForKeyPath:@"skipBackwardCommand.preferredIntervals"] isEqual:@[@15.0]];
+}
+static void endSession(void) {
+    bk_media_commands_enable(win, 0u);
+    bk_now_playing_clear();
+    if (bk_audio_session_set(BK_AUDIO_SESSION_INACTIVE) != 1u) failures++;
+    interrupt();  // nobody is told any more
+}
+static BOOL sessionEnded(void) {
+    return unplugged() && ![mediaObject(@"MPNowPlayingInfoCenter", @"defaultCenter") valueForKey:@"nowPlayingInfo"];
+}
+
 // A page with a line of text above a slider and a text field, and that line shows what they hold. As in any low-level app, it is
 // drawn before the app asks them.
-static double sliderValue, sliderInLine;
+static double sliderInLine;
 static char typed[64], typedInLine[64];
 static uint32_t returns, returnsInLine;
 static void formPage(void) {
@@ -370,6 +466,7 @@ static void formPage(void) {
     if (bk_native_control_poll(win, 600u, &v) & BK_NCTL_POLL_CHANGED) sliderValue = v;
     BkNativeControl c = {0};
     c.control_id = 600u; c.kind = BK_NCTL_KIND_SLIDER; c.flags = BK_NCTL_LIGHT_MODE | BK_NCTL_CONTINUOUS;
+    if (observeSlider) c.flags |= BK_NCTL_EVENT_DRIVEN;
     c.x = c.clip_x = 40.0f; c.y = c.clip_y = 200.0f; c.w = c.clip_w = 240.0f; c.h = c.clip_h = 32.0f; c.z_index = 45;
     c.value = sliderValue; c.max_val = 1.0;
     bk_native_controls_sync(win, &c, 1u, NULL, 0, (const uint8_t *)"", 0u);
@@ -425,6 +522,7 @@ static void scrollPage(void) { scrollRegion(3000.0); formPage(); }
 static UIScrollView *scroller(void) { return find(bk_slot_get(win)->canvas, NSClassFromString(@"BKIOSHostedScrollView")); }
 static void scrollPageOn(void) {
     bk_tiled_scroll_set_enabled(1u);
+    observeSlider = YES;
     page = scrollPage;
     draw();
     after(1.2, ^{ bk_tiled_scroll_set_enabled(0u); });
@@ -440,8 +538,8 @@ static CGPoint thumb(void) {
     return [bk_slot_get(win)->canvas convertPoint:CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)) fromView:s];
 }
 static void dragSlider(void) { presses = 0u; drag(thumb(), CGPointMake(thumb().x - 100.0, thumb().y), 0.0); }
-static BOOL sliderDragged(void) { return sliderInLine > 0.2 && sliderInLine < 0.6 && presses == 0u && scroller().contentOffset.y == 0.0; }
-static void dragTrack(void) { presses = 0u; CGPoint p = thumb(); p.x += 60.0; drag(p, CGPointMake(p.x + 60.0, p.y), 0.0); }
+static BOOL sliderDragged(void) { return sawPreview && sawDone && sliderInLine > 0.2 && sliderInLine < 0.6 && presses == 0u && scroller().contentOffset.y == 0.0; }
+static void dragTrack(void) { observeSlider = NO; presses = 0u; CGPoint p = thumb(); p.x += 60.0; drag(p, CGPointMake(p.x + 60.0, p.y), 0.0); }
 // On the track: what starts on the knob is the slider's own in any scroll view of UIKit.
 static void flickFromSlider(void) { CGPoint p = thumb(); p.x += 100.0; drag(p, CGPointMake(p.x, p.y - 100.0), 0.0); }
 static BOOL trackIgnored(void) { return presses == 0u && fabs(slider().value - sliderInLine) < 0.001; }
@@ -518,8 +616,8 @@ static void turn(void) { lying = !lying; draw(); }
 static BOOL keptPlace(void) { return scroller().contentOffset.y == 200.0 && scroller().contentSize.height == (lying ? 800.0 : 1010.0); }
 
 // The app in the background, as with the phone locked.
-static BOOL plays = YES;
-static uint32_t drawn, asked, given;
+static BOOL plays = YES, toldInTime;
+static uint32_t asked, given;
 static id (*bundleValue)(id, SEL, NSString *);
 static id valueOfBundle(id b, SEL s, NSString *k) {
     return [k isEqualToString:@"UIBackgroundModes"] ? (plays ? @[ @"audio" ] : nil) : bundleValue(b, s, k);
@@ -544,10 +642,12 @@ static void leave(void) {
         askTime = (void *)instead(UIApplication.class, @selector(beginBackgroundTaskWithName:expirationHandler:), (IMP)countAsk);
         giveTime = (void *)instead(UIApplication.class, @selector(endBackgroundTask:), (IMP)countGive);
     }
+    ticks = drawn = asked = given = backgrounds = foregrounds = 0u;
     note(UIApplicationWillResignActiveNotification);
     note(UIApplicationDidEnterBackgroundNotification);
-    ticks = drawn = asked = given = 0u;
+    toldInTime = backgrounds == 1u && ticks == 1u; // iOS may suspend the app from here on
 }
+static BOOL toldOnce(void) { return toldInTime && backgrounds == 1u && foregrounds == 0u && drawn == 0u && asked == 0u; }
 /// A white picture that the app loads. Its smaller sizes are made on the GPU.
 static id<MTLTexture> picture;
 static uint8_t smallestSize(void) {
@@ -569,7 +669,7 @@ static void loadPicture(void) {
     });
 }
 static void songEnds(void) { inTick = ^{ loadPicture(); }; bk_app_wake(); }
-static void lockScreenButton(void) { bk_host_push_media_event(win, BK_MEDIA_EV_NEXT, 0.0f); }
+static void lockScreenButton(void) { commands = 0u; bk_host_push_media_event(win, BK_MEDIA_EV_NEXT, 0.0f); }
 static BOOL ranUnseen(void) { return drawn == 0u && asked == 1u && given == 0u && picture && smallestSize() == 0u; }
 static BOOL commandCame(void) { return commands == 1u && ranUnseen(); }
 static BOOL timeGivenBack(void) { return asked == 1u && given == 1u && drawn == 0u; }
@@ -586,7 +686,31 @@ static void newsInSilentApp(void) {
 }
 static BOOL newsRead(void) { BkEvent e; return drawn == 0u && inTick == nil && bk_poll_events(win, &e, 1u, 0u) == 0u; }
 static void comeBack(void) { note(UIApplicationWillEnterForegroundNotification); note(UIApplicationDidBecomeActiveNotification); }
-static BOOL drawnAgain(void) { return drawn > 0u && smallestSize() == 255u; }
+static BOOL drawnAgain(void) { return drawn > 0u && smallestSize() == 255u && backgrounds == 1u && foregrounds == 1u; }
+
+// More events than one tick reads wait in front of the change.
+static void queue65(void) {
+    onePoll = YES;
+    queuedRead = queuedBad = 0u;
+    readBeforeChange = drawnBeforeChange = UINT32_MAX;
+    for (uint32_t i = 0; i < 65u; i++) bk_slot_push_event(bk_slot_get(win), (BkEvent){.kind = BK_EV_NET_DONE, .a = i});
+}
+static BOOL inOrder(void) { return queuedRead == 65u && queuedBad == 0u && readBeforeChange == 65u && drawnBeforeChange == 0u; }
+static void leaveBehind65(void) {
+    queue65();
+    leave();
+    toldInTime = backgrounds == 1u && ticks == 2u && inOrder() && drawn == 0u && asked == 0u;
+}
+static void leaveBehind65WithSound(void) { plays = YES; leaveBehind65(); }
+static void leaveBehind65InSilence(void) { plays = NO; leaveBehind65(); }
+static void comeBackBehind65(void) {
+    queue65();
+    foregrounds = 0u;
+    note(UIApplicationWillEnterForegroundNotification);
+    toldInTime = foregrounds == 1u && inOrder() && drawn > 0u; // read before the first frame, which is there now
+    note(UIApplicationDidBecomeActiveNotification);
+}
+static BOOL backInOrder(void) { onePoll = NO; return toldInTime && backgrounds == 1u && foregrounds == 1u && asked == 0u; }
 
 // A split view: a list of rows and the page of the row that was picked.
 static uint32_t detailRow = 7u;
@@ -892,7 +1016,127 @@ static BOOL orientations(void) {
     return phoneMask == UIInterfaceOrientationMaskAllButUpsideDown && padMask == UIInterfaceOrientationMaskAll;
 }
 
+static UIView *noticeView(void) {
+    // A page sheet has a window of its own here.
+    UIWindow *w = bk_slot_get(win)->window;
+    for (UIViewController *vc = w.rootViewController.presentedViewController; vc; vc = vc.presentedViewController) {
+        UIView *v = find(vc.viewIfLoaded, NSClassFromString(@"BKNotice"));
+        if (v) return v;
+    }
+    return find(w, NSClassFromString(@"BKNotice"));
+}
+static void showNotice(uint32_t rid) {
+    if (!bk_notice_show(win, rid, (const uint8_t *)"Removed", 7, (const uint8_t *)"Undo", 4)) failures++;
+}
+static void testNotice(void) {
+    showNotice(901);
+    showNotice(902);
+    UIButton *button = find(noticeView(), UIButton.class);
+    if (![button.currentTitle isEqual:@"Undo"]) failures++;
+    [button sendActionsForControlEvents:UIControlEventTouchUpInside];
+    [button sendActionsForControlEvents:UIControlEventTouchUpInside];
+}
+static BOOL noticeTapped(void) { return !noticeView() && noticeReplies == 2 && noticeActions == 1; }
+static void expireNotice(void) { showNotice(903); }
+static BOOL noticeExpired(void) { return !noticeView() && noticeReplies == 3 && noticeActions == 1; }
+
+// Notices and sheets. VoiceOver skips the siblings of a modal view, and hidden parts.
+static __weak UIView *lastNotice;
+static BOOL noticeReachable(void) {
+    UIView *notice = noticeView();
+    UIButton *button = find(notice, UIButton.class);
+    lastNotice = notice;
+    if (!button.window || CGRectIsEmpty(button.bounds)) return NO;
+    for (UIView *v = button; v; v = v.superview) {
+        if (v.hidden || v.accessibilityElementsHidden) return NO;
+        for (UIView *other in v.superview.subviews) if (other != v && other.accessibilityViewIsModal) return NO;
+    }
+    CGPoint mid = [button convertPoint:CGPointMake(CGRectGetMidX(button.bounds), CGRectGetMidY(button.bounds)) toView:nil];
+    CGRect safe = UIEdgeInsetsInsetRect(notice.superview.bounds, notice.superview.safeAreaInsets);
+    return [[button.window hitTest:mid withEvent:nil] isDescendantOfView:button] &&
+        CGRectContainsRect(safe, notice.frame) && CGRectGetMaxY(notice.frame) <= CGRectGetMaxY(safe) - 15.0 &&
+        notice.layer.borderWidth == 1.0 && notice.layer.shadowOpacity > 0.0f;
+}
+static BOOL noticeOnTopPage(void) {
+    UIViewController *top = bk_slot_get(win)->window.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    return top.presentingViewController && top.view.accessibilityViewIsModal && [noticeView() isDescendantOfView:top.view] && noticeReachable();
+}
+static BOOL noticeOnWindow(void) {
+    UIWindow *w = bk_slot_get(win)->window;
+    return !w.rootViewController.presentedViewController && noticeView().superview == w && noticeReachable();
+}
+static BOOL noticeOver(unsigned replies, unsigned actions) {
+    return !noticeView() && noticeReplies == replies && noticeActions == actions;
+}
+static void noticeSheet(uint32_t sheet, uint32_t open, uint32_t flags) {
+    BkHostedSheetConfig cfg = { .flags = flags, .dimming_alpha = -1.0f };
+    BkSurfaceInfo info;
+    bk_surface_sheet_sync(win, sheet, open, &cfg, &info);
+}
+static void openNoticeSheet(void) { noticeSheet(30u, 1u, BK_SHEET_DETENT_LARGE); }
+static void openNoticeCover(void) { noticeSheet(31u, 1u, BK_SHEET_FULL_SCREEN); }
+static void closeNoticeSheet(void) { noticeSheet(30u, 0u, 0u); }
+static void closeNoticeCover(void) { noticeSheet(31u, 0u, 0u); }
+static void noticeOverSheet(void) { openNoticeSheet(); after(1.0, ^{ showNotice(904); }); }
+static void tapNotice(void) {
+    UIView *button = find(noticeView(), UIButton.class);
+    UIWindow *w = button.window;
+    if (!w) return;
+    CGPoint p = [button convertPoint:CGPointMake(CGRectGetMidX(button.bounds), CGRectGetMidY(button.bounds)) toView:nil];
+    finger(w, UITouchPhaseBegan, p);
+    after(0.06, ^{ finger(w, UITouchPhaseEnded, p); });
+}
+static BOOL sheetNoticeTapped(void) { return noticeOver(4, 2); }
+static void closeUnderNotice(void) { showNotice(905); after(0.2, ^{ closeNoticeSheet(); }); }
+static void coverOverNotice(void) { showNotice(906); openNoticeCover(); }
+static BOOL coverNoticeExpired(void) { return !lastNotice && noticeOver(6, 2); }
+// UIKit closes a pulled sheet itself, and the app hears of it afterwards.
+static void pullUnderNotice(void) {
+    openNoticeSheet();
+    after(1.0, ^{
+        showNotice(907);
+        after(0.2, ^{ [bk_slot_get(win)->window.rootViewController dismissViewControllerAnimated:YES completion:nil]; });
+        after(1.2, ^{ closeNoticeSheet(); });
+    });
+}
+static BOOL pulledNoticeTapped(void) { return noticeOver(7, 3); }
+static void coverOverBars(void) { showNotice(908); openNoticeCover(); after(1.2, ^{ closeNoticeCover(); }); }
+static BOOL noticeAboveBars(void) {
+    UIWindow *w = bk_slot_get(win)->window;
+    UIView *bar = find(w, NSClassFromString(@"BKIOSAccessoryContentView"));
+    UITabBarController *tabs = nil;
+    for (UIViewController *c in w.rootViewController.childViewControllers)
+        if ([c isKindOfClass:UITabBarController.class]) tabs = (UITabBarController *)c;
+    if (!bar.window || !tabs || !noticeOnWindow()) return NO;
+    CGRect f = noticeView().frame, b = [bar convertRect:bar.bounds toView:w];
+    double limit = CGRectGetMaxY([tabs.view convertRect:tabs.contentLayoutGuide.layoutFrame toView:w]);
+    fprintf(out, "notice %s, player bar %s, content ends at %.1f\n", NSStringFromCGRect(f).UTF8String, NSStringFromCGRect(b).UTF8String, limit);
+    return !CGRectIntersectsRect(f, b) && CGRectGetMaxY(f) <= limit - 15.0;
+}
+static BOOL barNoticeExpired(void) { return !lastNotice && noticeOver(8, 3); }
+@interface TestURLContext : NSObject
+@property(nonatomic, strong) NSURL *URL;
+@end
+@implementation TestURLContext
+@end
+static void testOpenURL(void) {
+    UIWindowScene *scene = bk_slot_get(win)->window.windowScene;
+    TestURLContext *context = [TestURLContext new];
+    context.URL = [NSURL URLWithString:@"bk://test/open"];
+    [scene.delegate scene:scene openURLContexts:(id)[NSSet setWithObject:context]];
+}
+static BOOL urlReceived(void) { return openedURLs == 1; }
+static void testPath(void) {
+    uint32_t flags = bk_network_flags(win);
+    if (bk_network_flags(0) != 1 || (flags & ~7u) || (flags && !(flags & 1))) failures++;
+}
+
 static const Step steps[] = {
+    { "path snapshot", testPath, 0.6, 0, 4, NULL },
+    { "scene URL", testOpenURL, 0.4, 1, 3, urlReceived },
+    { "notice replacement and single action", testNotice, 0.4, 1, 4, noticeTapped },
+    { "notice timeout", expireNotice, 5.6, 1, 4, noticeExpired },
     { "iPhone and iPad orientation masks", rest, 0.1, 0, 0, orientations },
     { "rest", rest, 0.5, 0, 0, NULL },
     { "one change", oneChange, 0.4, 1, 1, NULL },
@@ -917,9 +1161,23 @@ static const Step steps[] = {
     { "a sheet withdrawn during its opening draw stays closed", withdrawSheet, 1.2, 2, 200, sheetStayedClosed },
     { "a sheet replaces a pending zoom with the same ID", replaceSheet, 1.2, 2, 200, replacementShown },
     { "closing the replacement restores the page", closeSheet, 1.0, 0, 200, sheetStayedClosed },
+    { "a notice over a sheet is on its page", noticeOverSheet, 2.0, 0, 200, noticeOnTopPage },
+    { "a finger presses its action there", tapNotice, 0.5, 1, 60, sheetNoticeTapped },
+    { "a notice whose sheet closes moves to the window", closeUnderNotice, 1.6, 0, 200, noticeOnWindow },
+    { "a cover takes over a notice", coverOverNotice, 1.6, 1, 200, noticeOnTopPage },
+    { "the notice ends there", rest, 5.0, 1, 200, coverNoticeExpired },
+    { "the cover closes", closeNoticeCover, 1.0, 0, 200, sheetStayedClosed },
+    { "a notice whose sheet is pulled down moves to the window", pullUnderNotice, 3.4, 0, 200, noticeOnWindow },
+    { "a finger presses its action on the window", tapNotice, 0.5, 1, 60, pulledNoticeTapped },
     { "a song that is open but not played", openSong, 0.5, 0, 5, soundNotTaken },
     { "the song plays", playSong, 0.4, 0, 5, soundTaken },
     { "the song stops", stopSong, 0.4, 0, 5, NULL },
+    { "an audio session without a player", ownSession, 0.4, 0, 5, sessionIsSpoken },
+    { "an interruption of that session", interrupt, 0.4, 1, 5, interrupted },
+    { "its end, without leave to resume", endInterruption, 0.4, 1, 5, endedWithoutResume },
+    { "headphones unplugged", unplug, 0.4, 1, 5, unplugged },
+    { "Now Playing with a picture and skips by seconds", nowPlayingWithCover, 1.0, 0, 5, coverShown },
+    { "the session ends", endSession, 0.4, 0, 5, sessionEnded },
     { "a slider and a text field", formOn, 0.4, 1, 3, NULL },
     { "the line above a slider that moved", slide, 0.4, 2, 2, sliderShown },
     { "the line above a text that was typed", type, 0.4, 2, 2, typedShown },
@@ -942,13 +1200,19 @@ static const Step steps[] = {
     { "the list after the phone was turned", turn, 0.4, 1, 10, keptPlace },
     { "and turned back", turn, 0.4, 1, 10, keptPlace },
     { "that list, gone", pageOff, 0.3, 0, 1, NULL },
-    { "the app in the background", leave, 0.5, 0, 0, NULL },
+    { "the app in the background", leave, 0.5, 1, 1, toldOnce },
     { "a song that ends there", songEnds, 0.5, 1, 1, ranUnseen },
     { "a button of the lock screen", lockScreenButton, 0.5, 1, 1, commandCame },
     { "ten seconds later", rest, 10.5, 0, 0, timeGivenBack },
     { "a song that ends in an app without background sound", songEndsInSilentApp, 0.5, 0, 0, silentStays },
     { "news for that app", newsInSilentApp, 0.5, 1, 1, newsRead },
     { "the app in front again", comeBack, 0.8, 1, 4, drawnAgain },
+    { "an app without background sound, left", leave, 0.5, 1, 1, toldOnce },
+    { "that app in front again", comeBack, 0.8, 1, 4, drawnAgain },
+    { "an app with sound, left behind 65 events", leaveBehind65WithSound, 0.5, 2, 2, toldOnce },
+    { "that app back behind 65 events", comeBackBehind65, 0.8, 3, 6, backInOrder },
+    { "a silent app, left behind 65 events", leaveBehind65InSilence, 0.5, 2, 2, toldOnce },
+    { "that silent app back behind 65 events", comeBackBehind65, 0.8, 3, 6, backInOrder },
     { "a narrow window", makeNarrow, 1.5, 0, 60, NULL },
     { "a split view in a narrow window", splitOn, 1.0, 1, 40, listShown },
     { "a detail page", showDetail, 1.5, 1, 100, atTop },
@@ -1016,6 +1280,8 @@ static const Step steps[] = {
     { "Play does not also open the player", tapPlay, 0.5, 1, 40, onlyPlay },
     { "Next does not also open the player", tapNext, 0.5, 1, 40, onlyNext },
     { "the player title still opens the player", tapTitle, 0.5, 1, 40, onlyBody },
+    { "a notice is above the player bar again after a cover", coverOverBars, 2.6, 1, 200, noticeAboveBars },
+    { "that notice ends", rest, 3.5, 1, 60, barNoticeExpired },
     { "a single canvas at root", singleRoot, 1.5, 1, 100, atSingleRoot },
     { "three pages install together on a single canvas", openThreePhone, 1.5, 1, 100, threePhone },
     { "a single canvas with two pages", useSinglePage, 1.5, 1, 100, stackDetail },
@@ -1095,17 +1361,17 @@ EOF
 
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 FRAMEWORKS=()
-for f in UIKit Foundation Metal QuartzCore CoreText CoreGraphics CoreImage IOSurface AVFoundation AVKit AudioToolbox \
+for f in UIKit Network Foundation Metal QuartzCore CoreText CoreGraphics CoreImage IOSurface AVFoundation AVKit AudioToolbox \
          UniformTypeIdentifiers UserNotifications ImageIO CoreMedia MediaPlayer Security LocalAuthentication CoreHaptics \
          SafariServices PhotosUI Photos StoreKit; do FRAMEWORKS+=(-framework "$f"); done
 xcrun --sdk macosx clang -target arm64-apple-ios26.0-macabi -std=gnu23 -fobjc-arc -Wno-deprecated-declarations \
     -isystem "$SDK/System/iOSSupport/usr/include" -iframework "$SDK/System/iOSSupport/System/Library/Frameworks" \
     -L"$SDK/System/iOSSupport/usr/lib" -I"$KIT/mac" -I"$ROOT/scripts/tiled-jumps" \
-    "$DIR/harness.m" "$KIT/ios/bloodkit_uikit.m" "$KIT/mac/bloodkit_metal.m" "$KIT/mac/bloodkit_audio.m" \
+    "$DIR/harness.m" "$KIT/ios/bloodkit_uikit.m" "$KIT/mac/bloodkit_metal.m" "$KIT/mac/bloodkit_audio.m" "$KIT/mac/bloodkit_path.m" \
     "${FRAMEWORKS[@]}" -o "$APP/Contents/MacOS/BKHostTest"
 codesign -s - -f "$APP" 2>/dev/null
 
 if [[ "${1:-}" == "--build-only" ]]; then echo "$APP"; exit 0; fi
 source "$ROOT/scripts/lib-catalyst.sh"
-run_catalyst_log "$APP" "$DIR/log" 240 'ALL_IOS_HOST_TESTS_PASSED$' IOS_HOST_FAIL: \
+run_catalyst_log "$APP" "$DIR/log" 300 'ALL_IOS_HOST_TESTS_PASSED$' IOS_HOST_FAIL: \
     -log "$DIR/log" -ApplePersistenceIgnoreState YES

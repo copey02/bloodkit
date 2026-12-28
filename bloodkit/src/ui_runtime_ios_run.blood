@@ -278,6 +278,8 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
     let inp = UiFrameInputs.empty()
     inp.pane = "window"
     inp.platform = rt.platform
+    inp.in_background = rt.in_background
+    ui_read_path(mut inp, host.win.handle)
     inp.is_light_mode = host.win.prefs.is_dark == 0u32
     inp.dynamic_type_scale = if host.ctx.dynamic_type_scale > 0.5 { host.ctx.dynamic_type_scale } else { 1.0 }
     inp.viewport_w = host.win.width_pt
@@ -294,6 +296,7 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
         300.0
     }
     inp.canvas_widths = rt.canvas_widths.clone()
+    inp.adaptive_places = rt.adaptive_places.clone()
     inp.keyboard_h = host.kb_height
     inp.margin_leading = host.margin_leading
     inp.margin_trailing = host.margin_trailing
@@ -338,7 +341,12 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
     for i in 0..evs.len() {
         let ev = evs[i]
         ui_dev_event(mut rt, ev.kind, ev.a)
+        if ev.kind == EV_OPEN_URL {
+            ui_read_open_url(mut inp, ev)
+            continue
+        }
         let _ = ui_ingest_media_event(mut rt.media, mut inp.media, ev)
+        ui_ingest_lifecycle(mut rt, mut inp, ev)
         if ev.kind == EV_NET_DONE {
             let rid = ev.a
             for ni in 0..rt.pending_net.len() {
@@ -546,12 +554,13 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
 // sheet. Resolve both declarations without input or presentation, even
 // when the app declares the sheet before the cover.
 priv fn ui_ios_recheck_owners<Data: std.Storable, Win: std.Storable, Msg: std.Storable + std.Clone + std.Portable>(
-    mut bx: UiIosSceneBox<Data, Win, Msg>, inp: UiFrameInputs,
+    mut bx: UiIosSceneBox<Data, Win, Msg>, inp: UiFrameInputs, mut once_keys: Set<str>,
     draw: (mut Data, mut Win, mut App<Msg>) -> ()
 ) needs { BkHost } {
     if bx.rt.sheet_surface == 0u32 && bx.rt.cover_surface == 0u32 { return }
     let after = App.new<Msg>(ui_frame_environment(inp))
     draw(mut bx.data, mut bx.win_state, mut after)
+    ui_queue_once(mut bx.q, mut once_keys, mut after)
     let _ = ui_ios_sync_modals(mut bx.rt, mut bx.host, after.plan, false)
 }
 
@@ -593,7 +602,7 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
         && bx.rt.next_ctrl_evs.len() == 0u64 && bx.rt.next_text_evs.len() == 0u64
         && !bx.rt.next_search_changed && !ui_has_loads(bx.rt)
         && bx.rt.startup_sent && !bx.rt.next_sheet_dismissed && bx.rt.next_refreshed.len() == 0u64
-        && bx.q.ready.len() == 0u64 && bx.rt.waiting_presses.len() == 0u64
+        && bx.q.ready.len() == 0u64 && bx.q.ready_once.len() == 0u64 && bx.rt.waiting_presses.len() == 0u64
     let d_sid: u32 = 0u32
     let d_y0: f32 = 0.0
     let d_y1: f32 = 0.0
@@ -624,8 +633,9 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
     ui_canvas_begin_frame(mut bx.rt)
     bx.timers.take_ticks(evs, mut bx.q)
     let (inp, presses) = ui_ios_collect_inputs(mut bx.rt, mut bx.q, bx.host, evs)
+    let once_keys = ui_once_keys(bx.q)
     if environment_changed && (presses.len() > 0u64 || bx.rt.waiting_presses.len() > 0u64) {
-        ui_ios_recheck_owners(mut bx, inp, draw)
+        ui_ios_recheck_owners(mut bx, inp, mut once_keys, draw)
     }
     ui_take_presses(mut bx.rt, mut inp, presses.view_of())
     ui_drain_async_queue(mut bx.rt, mut bx.q, mut inp, win_handle)
@@ -657,6 +667,7 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
             enter.tab_selected_id = owner.clone()
             let selection = App.new<Msg>(move enter)
             draw(mut bx.data, mut bx.win_state, mut selection)
+            ui_queue_once(mut bx.q, mut once_keys, mut selection)
             if selection.inputs.swap_nav_tab {
                 // No active_destination binding. The normal draw owns the single path.
                 if owner == final_tab {
@@ -670,16 +681,16 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
             binding.nav_popped = true
             let scope = App.new<Msg>(move binding)
             draw(mut bx.data, mut bx.win_state, mut scope)
-            if scope.binding_changed {
-                bx.rt.state_gen = bx.rt.state_gen + 1u64
-                for m in move scope.emitted { bx.q.ready.push(move m) }
-            }
+            // A pop that no binding took sends nothing, except what comes only once
+            if scope.binding_changed { bx.rt.state_gen = bx.rt.state_gen + 1u64 } else { scope.emitted = Vec.new() }
+            ui_queue_messages(mut bx.q, mut once_keys, mut scope)
             if previous != owner {
                 let leave = ui_frame_environment(inp)
                 leave.swap_nav_tab = true
                 leave.tab_selected_id = move previous
                 let restore = App.new<Msg>(move leave)
                 draw(mut bx.data, mut bx.win_state, mut restore)
+                ui_queue_once(mut bx.q, mut once_keys, mut restore)
             }
         }
         inp.nav_popped = inp.nav_pop_tabs.len() > 0u64
@@ -703,12 +714,12 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
         ui_finish_accessory(mut app_scope)
         let curr_resolved = ui_clock_resolve_currencies(bx.rt.clock)
 
-        let pending_msgs: std.VecDeque<Msg> = std.VecDeque.new()
+        let takes_input = settle == 0u32 || cur_inp.fresh_loads
+        let pending_msgs = if takes_input { ui_input_messages(mut bx.q, mut once_keys, mut app_scope) } else {
+            ui_late_messages(mut bx.q, mut bx.rt, mut once_keys, mut app_scope, settle < 3u32 && retakes == 0u32)
+        }
         let did_dispatch = false
-        if settle == 0u32 || cur_inp.fresh_loads {
-            for m in bx.q.ready { pending_msgs.push_back(m.clone()) }
-            bx.q.ready = Vec.new()
-            for m in move app_scope.emitted { pending_msgs.push_back(move m) }
+        if takes_input || pending_msgs.len() > 0u64 {
             loop {
                 let .Some(m) = ui_next_message(mut pending_msgs, mut bx.q) else { break }
                 did_dispatch = true
@@ -717,8 +728,6 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
                 ui_exec_effects(mut bx.rt, mut bx.q, mut bx.timers, bx.host.win, move fx)
             }
             if did_dispatch && ui_clock_resolve_currencies(bx.rt.clock) { curr_resolved = true }
-        } else {
-            ui_keep_late_messages(mut bx.rt, app_scope.emitted.len())
         }
         if pass == 0u32 && app_scope.sheet_discard_prompt { discard_surface = bx.rt.sheet_surface }
         final_plan = move app_scope.plan
@@ -735,7 +744,7 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
             if extra_inputs < UI_EXTRA_INPUT_PASSES && (next.text_evs is .Some(_) || next.ctrl_evs is .Some(_) ||
                 (!had_press && (next.page_tab == "" || next.page_tab == inp.shown_dest_id))) {
                 if ui_pop_waiting_press(mut bx.rt) is .Some(p) {
-                    if changed { ui_ios_recheck_owners(mut bx, inp, draw) }
+                    if changed { ui_ios_recheck_owners(mut bx, inp, mut once_keys, draw) }
                     if p.text_evs is .None && p.ctrl_evs is .None { had_press = true }
                     extra_inputs = extra_inputs + 1u32
                     cur_inp = ui_next_press_inputs(inp, mut bx.rt, p)

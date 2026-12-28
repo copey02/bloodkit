@@ -225,7 +225,7 @@ test "only unread native taps keep earlier bar bindings even when the button loo
 }
 
 priv fn media_test_commands(commands: Vec<MediaCommand>) {
-    assert(commands.len() == 10u64)
+    assert(commands.len() == 13u64)
     assert(commands[0] is .Play && commands[1] is .Pause && commands[2] is .TogglePlayPause)
     assert(commands[3] is .Next && commands[4] is .Previous)
     assert(commands[5] is .Seek(seconds) && seconds == 123.75)
@@ -233,6 +233,9 @@ priv fn media_test_commands(commands: Vec<MediaCommand>) {
     assert(commands[7] is .InterruptionEnded(resume) && resume)
     assert(commands[8] is .InterruptionEnded(stay) && !stay)
     assert(commands[9] is .RouteUnplugged)
+    assert(commands[10] is .SkipForward(ahead) && ahead == 30.0)
+    assert(commands[11] is .SkipBackward(back) && back == 15.0)
+    assert(commands[12] is .SessionLost)
 }
 
 test "media event codes preserve order and payloads independently of command masks" {
@@ -246,7 +249,8 @@ test "media event codes preserve order and payloads independently of command mas
         (MEDIA_EV_NEXT, 0.0f32), (MEDIA_CMD_SEEK, 0.0f32), (MEDIA_EV_PREV, 0.0f32),
         (MEDIA_EV_SEEK, 123.75f32), (MEDIA_EV_INTERRUPTION_BEGAN, 0.0f32),
         (MEDIA_EV_INTERRUPTION_ENDED, 1.0f32), (MEDIA_EV_INTERRUPTION_ENDED, 0.5f32),
-        (MEDIA_EV_ROUTE_UNPLUGGED, 0.0f32), (99u32, 0.0f32),
+        (MEDIA_EV_ROUTE_UNPLUGGED, 0.0f32), (MEDIA_EV_SKIP_FORWARD, 30.0f32), (MEDIA_EV_SKIP_BACKWARD, 15.0f32),
+        (MEDIA_EV_SESSION_LOST, 0.0f32), (99u32, 0.0f32),
     ] {
         ev.a = event.0
         ev.x = event.1
@@ -332,10 +336,228 @@ test "media effects enable, publish, clear and disable in order" {
         let info = fx.cmds[1].clone()
         assert(info.kind == UI_FX_NOW_PLAYING && info.a == "Track" && info.b == "Artist" && info.c == "Album")
         assert(info.f == 300.25 && info.elapsed_s == 17.75 && info.u == 1u32)
+        assert(info.rate == 1.0 && info.d == "")
+        assert(fx.cmds[0].f == 0.0 && fx.cmds[0].elapsed_s == 0.0)
         assert(fx.cmds[2].kind == UI_FX_CLEAR_NOW_PLAYING)
         assert(fx.cmds[3].kind == UI_FX_MEDIA_COMMANDS && fx.cmds[3].u == 0u32)
         for cmd in fx.cmds { assert(ui_exec_media_effect(mut rt, mut q, win, cmd)) }
         window_destroy(win)
+    }
+}
+
+test "audio session, skip and extended Now Playing effects carry their values and run" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Media", 320.0, 200.0))
+        let rt = UiWindowRuntime.new("Media", "dev.bloodkit.media")
+        let q = UiMsgQueue.new<MediaCommand>()
+        let fx = Effects.new<MediaCommand>()
+        fx.audio_session(.SpokenAudio)
+        fx.audio_session(.Playback)
+        fx.audio_session(.Ambient)
+        fx.media_commands_skip(MEDIA_CMD_PLAY | MEDIA_CMD_PAUSE, 30.0, 15.0)
+        fx.now_playing_info(NowPlayingInfo {
+            title: "Episode", playing: true, artist: "Host", album: "Show", duration_s: 3600.0, elapsed_s: 61.5, rate: 1.5,
+            artwork: "/no/cover.png",
+        })
+        fx.now_playing_info(NowPlayingInfo { title: "Episode", playing: false })
+        fx.clear_now_playing()
+        fx.media_commands(0u32)
+        fx.audio_session(.Inactive)
+        assert(fx.cmds.len() == 9u64)
+        for i in [0u64, 1u64, 2u64, 8u64] { assert(fx.cmds[i].kind == UI_FX_AUDIO_SESSION) }
+        assert(fx.cmds[0].u == 2u32 && fx.cmds[1].u == 1u32 && fx.cmds[2].u == 3u32 && fx.cmds[8].u == 0u32)
+        let skip = fx.cmds[3].clone()
+        assert(skip.kind == UI_FX_MEDIA_COMMANDS && skip.u == (MEDIA_CMD_PLAY | MEDIA_CMD_PAUSE))
+        assert(skip.f == 30.0 && skip.elapsed_s == 15.0)
+        let info = fx.cmds[4].clone()
+        assert(info.kind == UI_FX_NOW_PLAYING && info.a == "Episode" && info.b == "Host" && info.c == "Show")
+        assert(info.d == "/no/cover.png" && info.rate == 1.5 && info.f == 3600.0 && info.elapsed_s == 61.5 && info.u == 1u32)
+        assert(fx.cmds[5].d == "" && fx.cmds[5].rate == 1.0 && fx.cmds[5].f == 0.0 && fx.cmds[5].u == 0u32)
+        for cmd in fx.cmds { assert(ui_exec_media_effect(mut rt, mut q, win, cmd)) }
+        assert(audio_session_set(.SpokenAudio) && audio_session_set(.Inactive))
+        window_destroy(win)
+    }
+}
+
+test "a refused audio session reaches the window that asked as SessionLost" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Media", 320.0, 200.0))
+        let rt = UiWindowRuntime.new("Media", "dev.bloodkit.media")
+        let q = UiMsgQueue.new<MediaCommand>()
+        let fx = Effects.new<MediaCommand>()
+        fx.audio_session(.Playback)
+        fx.cmds[0].u = 99u32 // the host refuses a mode it doesn't know, on the Mac too
+        assert(ui_exec_media_effect(mut rt, mut q, win, fx.cmds[0]))
+        let media = UiMediaRuntime.new()
+        let inp = UiMediaInputs.new()
+        for ev in window_poll(mut win, 0u32) { let _ = ui_ingest_media_event(mut media, mut inp, ev) }
+        assert(inp.commands.len() == 1u64 && inp.commands[0] is .SessionLost)
+        window_destroy(win)
+    }
+}
+
+// The spoken-audio app of docs/API.md, with its worker's answers in place of the worker
+enum SpokenMsg { Media(MediaCommand), StartEngine(u64), PauseEngine, LoseEngine, EngineStarted(u64), EngineRefused(u64) }
+struct SpokenApp {
+    playing: bool = false, starting: bool = false, start_id: u64 = 0u64, resume_after_interruption: bool = false,
+    // The worker's
+    engine_runs: bool = false, lost: bool = false, rebuilds: u32 = 0u32,
+}
+
+priv fn spoken_show(s: SpokenApp, mut fx: Effects<SpokenMsg>) {
+    fx.now_playing_info(NowPlayingInfo { title: "Episode", playing: s.playing, rate: 1.5 })
+}
+
+priv fn spoken_play(mut s: SpokenApp, mut fx: Effects<SpokenMsg>) {
+    s.start_id += 1u64
+    s.starting = true
+    s.resume_after_interruption = false
+    fx.msgs.push(.StartEngine(s.start_id))
+}
+
+priv fn spoken_pause(mut s: SpokenApp, mut fx: Effects<SpokenMsg>) {
+    s.start_id += 1u64
+    s.starting = false
+    s.playing = false
+    s.resume_after_interruption = false
+    fx.msgs.push(.PauseEngine)
+    spoken_show(s, mut fx)
+}
+
+priv fn spoken_on(mut s: SpokenApp, msg: SpokenMsg, mut fx: Effects<SpokenMsg>) {
+    match msg {
+        .Media(cmd) => match cmd {
+            .Play => spoken_play(mut s, mut fx),
+            .Pause | .RouteUnplugged => spoken_pause(mut s, mut fx),
+            .SessionLost => {
+                spoken_pause(mut s, mut fx)
+                fx.msgs.push(.LoseEngine)
+            }
+            .InterruptionBegan => {
+                let was_playing = s.playing || s.starting
+                spoken_pause(mut s, mut fx)
+                s.resume_after_interruption = was_playing
+            }
+            .InterruptionEnded(should_resume) => {
+                if should_resume && s.resume_after_interruption { spoken_play(mut s, mut fx) }
+                s.resume_after_interruption = false
+            }
+            _ => (),
+        }
+        .EngineStarted(id) => if id == s.start_id {
+            s.starting = false
+            s.playing = true
+            spoken_show(s, mut fx)
+        },
+        .EngineRefused(id) => if id == s.start_id { spoken_pause(mut s, mut fx) },
+        _ => (),
+    }
+}
+
+/// What the worker does with one message, and the answer it sends
+priv fn spoken_work(mut s: SpokenApp, msg: SpokenMsg, mode: u32) -> Option<SpokenMsg> needs { BkHost } {
+    match msg {
+        .StartEngine(id) => {
+            if BkHost.audio_session_set(mode) == 0u32 {
+                s.lost = true
+                return .Some(.EngineRefused(id))
+            }
+            if s.lost {
+                s.rebuilds += 1u32
+                s.lost = false
+            }
+            s.engine_runs = true
+            return .Some(.EngineStarted(id))
+        }
+        .PauseEngine => { s.engine_runs = false }
+        .LoseEngine => {
+            s.engine_runs = false
+            s.lost = true
+        }
+        _ => (),
+    }
+    .None
+}
+
+/// One native event through the real decoder, `on` and the worker. `mode` is what the worker asks the host for.
+/// Returns whether the lock screen's clock runs, or `.None` if nothing was published.
+priv fn spoken_step(mut s: SpokenApp, code: u32, value: f32, mode: u32) -> Option<bool> needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    let media = UiMediaRuntime.new()
+    let ev = Event.zero()
+    ev.kind = EV_MEDIA_COMMAND
+    ev.a = code
+    ev.x = value
+    assert(ui_ingest_media_event(mut media, mut inp.media, ev))
+    let app = App.new<SpokenMsg>(move inp)
+    app.on_media_command { cmd => .Media(cmd.clone()) }
+    let fx = Effects.new<SpokenMsg>()
+    for msg in app.emitted { spoken_on(mut s, msg, mut fx) }
+    let i = 0u64
+    while i < fx.msgs.len() {
+        let msg = fx.msgs[i].clone()
+        // Until the worker answers, nothing says that it plays
+        if msg is .StartEngine(_) { assert(s.starting && !s.playing && fx.cmds.len() == 0u64) }
+        if spoken_work(mut s, msg, mode) is .Some(answer) { spoken_on(mut s, answer, mut fx) }
+        i += 1u64
+    }
+    if fx.cmds.len() == 0u64 { return .None }
+    let last = fx.cmds[fx.cmds.len() - 1u64].clone()
+    assert(last.kind == UI_FX_NOW_PLAYING)
+    .Some(last.u != 0u32)
+}
+
+test "a refused session leaves the engine stopped and the lock screen paused until the next Play" {
+    provide { BkHost } {
+        let s = SpokenApp {}
+        assert(spoken_step(mut s, MEDIA_EV_PLAY, 0.0, 99u32) is .Some(shown) && !shown)
+        assert(!s.playing && !s.engine_runs && !s.resume_after_interruption)
+        assert(spoken_step(mut s, MEDIA_EV_PLAY, 0.0, 2u32) is .Some(again) && again && s.engine_runs)
+        // Refused when it tries to resume
+        let _ = spoken_step(mut s, MEDIA_EV_INTERRUPTION_BEGAN, 0.0, 2u32)
+        assert(spoken_step(mut s, MEDIA_EV_INTERRUPTION_ENDED, 1.0, 99u32) is .Some(late) && !late)
+        assert(!s.playing && !s.engine_runs)
+        // The media services restarted
+        let _ = spoken_step(mut s, MEDIA_EV_PLAY, 0.0, 2u32)
+        let rebuilds = s.rebuilds
+        assert(spoken_step(mut s, MEDIA_EV_SESSION_LOST, 0.0, 2u32) is .Some(lost) && !lost && !s.engine_runs)
+        assert(s.lost && s.rebuilds == rebuilds)
+        assert(spoken_step(mut s, MEDIA_EV_PLAY, 0.0, 2u32) is .Some(back) && back && s.rebuilds == rebuilds + 1u32 && !s.lost)
+    }
+}
+
+test "the answer to a start that was overtaken changes nothing" {
+    let s = SpokenApp {}
+    let fx = Effects.new<SpokenMsg>()
+    spoken_on(mut s, .Media(.Play), mut fx)
+    let first = s.start_id
+    spoken_on(mut s, .Media(.InterruptionBegan), mut fx) // while the engine is still starting
+    let shown = fx.cmds.len()
+    spoken_on(mut s, .EngineStarted(first), mut fx)
+    spoken_on(mut s, .EngineRefused(first), mut fx)
+    assert(!s.playing && s.resume_after_interruption && fx.cmds.len() == shown)
+    spoken_on(mut s, .Media(.InterruptionEnded(true)), mut fx)
+    spoken_on(mut s, .EngineRefused(first), mut fx)
+    assert(s.starting && !s.playing && fx.cmds.len() == shown)
+    spoken_on(mut s, .EngineStarted(s.start_id), mut fx)
+    assert(s.playing && !s.starting && fx.cmds.len() == shown + 1u64 && fx.cmds[shown].u == 1u32)
+}
+
+test "an interruption resumes only what was playing, with leave of the system, and not after an unplug" {
+    provide { BkHost } {
+        for (played, unplug, leave, resumes) in [
+            (true, false, 1.0f32, true), (true, false, 0.0f32, false), (true, true, 1.0f32, false),
+            (false, false, 1.0f32, false), (false, true, 1.0f32, false),
+        ] {
+            let s = SpokenApp {}
+            let _ = spoken_step(mut s, MEDIA_EV_PLAY, 0.0, 2u32)
+            if !played { let _ = spoken_step(mut s, MEDIA_EV_PAUSE, 0.0, 2u32) }
+            assert(spoken_step(mut s, MEDIA_EV_INTERRUPTION_BEGAN, 0.0, 2u32) is .Some(shown) && !shown && !s.engine_runs)
+            assert(s.resume_after_interruption == played)
+            if unplug { let _ = spoken_step(mut s, MEDIA_EV_ROUTE_UNPLUGGED, 0.0, 2u32) }
+            let _ = spoken_step(mut s, MEDIA_EV_INTERRUPTION_ENDED, leave, 2u32)
+            assert(s.playing == resumes && s.engine_runs == resumes && !s.resume_after_interruption)
+        }
     }
 }
 

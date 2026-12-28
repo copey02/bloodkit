@@ -65,6 +65,9 @@
     NSPoint localPt = [self convertPoint:winPt fromView:nil];
     if (!NSPointInRect(localPt, self.bounds)) return nil;
 
+    if (self.noticeView && NSPointInRect(localPt, self.noticeView.frame)) {
+        return [self.noticeView accessibilityHitTest:point];
+    }
     NSView *over = [self viewOverPage];
     if (over && NSPointInRect(localPt, over.frame)) {
         id hit = [over accessibilityHitTest:point];
@@ -206,6 +209,7 @@
         // A cover's header comes before the page, the player bar after it
         [all insertObjects:els atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(over == _coverHeaderView ? 0 : all.count, els.count)]];
     }
+    if (self.noticeView) [all addObjectsFromArray:NSAccessibilityUnignoredChildrenForOnlyChild(self.noticeView)];
     return all;
 }
 
@@ -217,7 +221,10 @@
 
 /// Puts a view in front of the page. Clicks go to the last subview, but pixels to the highest layer, whichever came first.
 - (void)bringForward:(NSView *)view zPosition:(CGFloat)z {
-    if (view.superview != self) [self addSubview:view positioned:NSWindowAbove relativeTo:nil];
+    if (view.superview != self) {
+        NSView *notice = self.noticeView;
+        [self addSubview:view positioned:notice ? NSWindowBelow : NSWindowAbove relativeTo:notice];
+    }
     view.layer.zPosition = z;
 }
 

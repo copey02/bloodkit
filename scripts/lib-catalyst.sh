@@ -12,13 +12,13 @@ build_catalyst() {
     "$WS/scripts/gen-entry.sh" "$WS/$PKG" "$PKG" "$NAME" "$ID"
     cp "$BK/mac/shaders.metallib" "$BK/ios/shaders_ios.metallib"
     (cd "$WS" && "$BLOOD" build "$PKG.main" --release --target "$TARGET" --emit staticlib -o "$WS/libapp.a")
-    for f in "$BK/mac/bloodkit_metal.m" "$BK/ios/bloodkit_uikit.m" "$BK/mac/bloodkit_audio.m" "$BK/mac/bloodkit_net.m" "$HARNESS"; do
+    for f in "$BK/mac/bloodkit_metal.m" "$BK/ios/bloodkit_uikit.m" "$BK/mac/bloodkit_audio.m" "$BK/mac/bloodkit_net.m" "$BK/mac/bloodkit_path.m" "$HARNESS"; do
         xcrun --sdk macosx clang -target "$TARGET" -std=c23 -fobjc-arc -O2 -Wno-deprecated-declarations -Wno-unused-command-line-argument \
             "${FLAGS[@]}" -I"$BK/mac" -c "$f" -o "$OBJ/$(basename "$f" .m).o" &
         pids+=($!)
     done
     for p in "${pids[@]}"; do wait "$p"; done
-    for f in UIKit Foundation Metal QuartzCore CoreText CoreGraphics ImageIO UniformTypeIdentifiers Security UserNotifications \
+    for f in UIKit Network Foundation Metal QuartzCore CoreText CoreGraphics ImageIO UniformTypeIdentifiers Security UserNotifications \
              LocalAuthentication AVFoundation AVFAudio CoreVideo CoreMedia IOSurface; do FW+=(-framework "$f"); done
     xcrun --sdk macosx clang -target "$TARGET" -fobjc-arc -Wno-unused-command-line-argument "${FLAGS[@]}" "$OBJ"/*.o "$WS/libapp.a" "${FW[@]}" -o "$APP/Contents/MacOS/$NAME"
     cat > "$APP/Contents/Info.plist" <<PLIST

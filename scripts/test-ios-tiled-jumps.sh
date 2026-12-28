@@ -118,14 +118,14 @@ mkdir -p "$(dirname "$BIN")"
 echo "Building the test app from ${REF:-this copy} for $TARGET ..."
 (cd "$WS" && "$BLOOD" build tilejumps.main --release --target "$TARGET" --emit staticlib -o "$TMP_DIR/libapp.a")
 pids=()
-for f in "$BK/mac/bloodkit_metal.m" "$BK/ios/bloodkit_uikit.m" "$BK/mac/bloodkit_audio.m" "$BK/mac/bloodkit_net.m" "$ROOT/scripts/$TEST/harness.m"; do
+for f in "$BK/mac/bloodkit_metal.m" "$BK/ios/bloodkit_uikit.m" "$BK/mac/bloodkit_audio.m" "$BK/mac/bloodkit_net.m" "$BK/mac/bloodkit_path.m" "$ROOT/scripts/$TEST/harness.m"; do
     xcrun --sdk "$SDK" clang -target "$TARGET" -std=c23 -fobjc-arc -O2 -Wno-deprecated-declarations -Wno-unused-command-line-argument \
         "${FLAGS[@]}" -I"$BK/mac" -c "$f" -o "$TMP_DIR/$(basename "$f" .m).o" &
     pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p"; done
 FW=()
-for f in UIKit Foundation Metal QuartzCore CoreText CoreGraphics ImageIO UniformTypeIdentifiers Security UserNotifications \
+for f in UIKit Network Foundation Metal QuartzCore CoreText CoreGraphics ImageIO UniformTypeIdentifiers Security UserNotifications \
          LocalAuthentication AVFoundation AVFAudio CoreVideo CoreMedia IOSurface; do FW+=(-framework "$f"); done
 # An older BloodKit, for --ref, was linked to these; a newer one loads them when it first needs them.
 for f in SafariServices PhotosUI MediaPlayer; do

@@ -214,6 +214,7 @@
         if (zoom) [zoom.sourceCanvas releaseOutgoingZoom:zoom];
         BKIOSCanvasView *master = weakSelf;
         if (!master || master->_closingSheets.firstObject != sheet) return;
+        bk_notice_sync(bk_slot_get(master.bkHandle));
         [master->_closingSheets removeObjectAtIndex:0];
         if (master->_closingSheets.count) [master dismissNextHostedSheet];
         else [master requestDisplayLinkWake:YES];
@@ -221,6 +222,7 @@
     // Asked of itself, it would only take away an alert that lies over it.
     if (nav.presentingViewController) {
         [nav.presentingViewController dismissViewControllerAnimated:!bk_reduce_motion_enabled() completion:done];
+        bk_notice_sync(bk_slot_get(self.bkHandle)); // off the outgoing page before it slides away
     } else {
         done();
     }
@@ -425,6 +427,7 @@
                     }
                     [weakSelf requestDisplayLinkWake:YES];
                 }];
+                bk_notice_sync(bk_slot_get(master.bkHandle));
             }
         });
     } else {

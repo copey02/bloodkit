@@ -150,6 +150,14 @@ static void bk_broadcast_appearance_changed(void) {
     }
 }
 
+/// Hidden is the Mac's background: nothing of the app shows. One that is only inactive still shows its windows.
+static void bk_push_lifecycle(uint32_t phase) {
+    for (int i = 0; i < BK_MAX_WINDOWS; i++) {
+        if (!g_slots[i].in_use || !g_slots[i].canvas) continue;
+        bk_slot_push_event(&g_slots[i], (BkEvent){.kind = BK_EV_LIFECYCLE, .a = phase, .d = (uint32_t)g_slots[i].handle});
+    }
+}
+
 @implementation BKAppDelegate
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
@@ -194,6 +202,8 @@ static void bk_broadcast_appearance_changed(void) {
     }
     bk_app_wake();
 }
+- (void)applicationDidHide:(NSNotification *)note { (void)note; bk_push_lifecycle(2u); }
+- (void)applicationDidUnhide:(NSNotification *)note { (void)note; bk_push_lifecycle(3u); }
 @end
 
 // ----------------------------------------------------------------------------

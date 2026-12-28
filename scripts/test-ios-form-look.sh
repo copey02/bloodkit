@@ -56,7 +56,7 @@ echo "Building the test app from ${REF:-this copy} ..."
 (cd "$WS" && "$BLOOD" build formlook.main --release --target "$TARGET" --emit staticlib -o "$TMP_DIR/libapp.a")
 pids=()
 # What the host tells VoiceOver goes through the harness, which writes it down.
-for f in "$BK/mac/bloodkit_metal.m" "$BK/ios/bloodkit_uikit.m" "$BK/mac/bloodkit_audio.m" "$BK/mac/bloodkit_net.m" "$ROOT/scripts/form-look/harness.m"; do
+for f in "$BK/mac/bloodkit_metal.m" "$BK/ios/bloodkit_uikit.m" "$BK/mac/bloodkit_audio.m" "$BK/mac/bloodkit_net.m" "$BK/mac/bloodkit_path.m" "$ROOT/scripts/form-look/harness.m"; do
     xcrun --sdk macosx clang -target "$TARGET" -std=c23 -fobjc-arc -O2 -Wno-deprecated-declarations -Wno-unused-command-line-argument \
         $([[ "$f" == */harness.m ]] || echo -DUIAccessibilityPostNotification=form_look_tell) \
         "${FLAGS[@]}" -I"$BK/mac" -c "$f" -o "$TMP_DIR/$(basename "$f" .m).o" &
@@ -64,7 +64,7 @@ for f in "$BK/mac/bloodkit_metal.m" "$BK/ios/bloodkit_uikit.m" "$BK/mac/bloodkit
 done
 for p in "${pids[@]}"; do wait "$p"; done
 FW=()
-for f in UIKit Foundation Metal QuartzCore CoreText CoreGraphics ImageIO UniformTypeIdentifiers Security UserNotifications \
+for f in UIKit Network Foundation Metal QuartzCore CoreText CoreGraphics ImageIO UniformTypeIdentifiers Security UserNotifications \
          LocalAuthentication AVFoundation AVFAudio CoreVideo CoreMedia IOSurface; do FW+=(-framework "$f"); done
 xcrun --sdk macosx clang -target "$TARGET" -fobjc-arc -Wno-unused-command-line-argument "${FLAGS[@]}" "$TMP_DIR"/*.o "$TMP_DIR/libapp.a" "${FW[@]}" -Wl,-U,_bk_native_scroll_peek -o "$BIN"
 cat > "$TMP_DIR/FormLook.app/Contents/Info.plist" <<EOF

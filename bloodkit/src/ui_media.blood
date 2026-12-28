@@ -1,7 +1,11 @@
 namespace bloodkit
 
 /// Transport controls and audio session changes, in native delivery order.
-/// Seek is in seconds. InterruptionEnded carries the system's should-resume hint.
+/// Seek and the skips are in seconds. InterruptionEnded carries the system's should-resume hint.
+/// SessionLost is for an app with its own engine: iOS refused to activate a mode for `fx.audio_session`, or restarted its media
+/// services while the app had a session, however it asked for it. Stop the engine, and build it again at the next Play.
+/// `audio_session_set` reports a refusal only by returning `false` at once. No SessionLost follows that, and none follows a
+/// refused `fx.audio_session(.Inactive)` either: the session is then still the app's, until it asks again.
 pub enum MediaCommand {
     Play,
     Pause,
@@ -12,6 +16,9 @@ pub enum MediaCommand {
     InterruptionBegan,
     InterruptionEnded(bool),
     RouteUnplugged,
+    SkipForward(f32),
+    SkipBackward(f32),
+    SessionLost,
 }
 
 pub struct UiMediaRuntime {}
@@ -27,11 +34,15 @@ priv fn ui_exec_media_effect<Msg>(
     cmd: UiEffectCmd
 ) -> bool needs { BkHost } {
     if cmd.kind == UI_FX_MEDIA_COMMANDS {
-        BkHost.media_commands_enable(win.handle, cmd.u)
+        media_commands_enable_skip(win.handle, cmd.u, cmd.f, cmd.elapsed_s)
     } else if cmd.kind == UI_FX_NOW_PLAYING {
-        now_playing_set(cmd.a, cmd.b, cmd.c, "", cmd.f, cmd.elapsed_s, 1.0, cmd.u != 0u32)
+        now_playing_set(cmd.a, cmd.b, cmd.c, cmd.d, cmd.f, cmd.elapsed_s, cmd.rate.to_f32(), cmd.u != 0u32)
     } else if cmd.kind == UI_FX_CLEAR_NOW_PLAYING {
         now_playing_clear()
+    } else if cmd.kind == UI_FX_AUDIO_SESSION {
+        // A refused `.Inactive` is silent: nothing was lost, the app still has its session.
+        let ok = BkHost.audio_session_set(cmd.u) != 0u32
+        if !ok && cmd.u != 0u32 { BkHost.push_media_event(win.handle, MEDIA_EV_SESSION_LOST, 0.0) }
     } else {
         return false
     }
@@ -48,6 +59,9 @@ priv fn ui_media_command(code: u32, value: f32) -> Option<MediaCommand> {
     if code == MEDIA_EV_INTERRUPTION_BEGAN { return .Some(.InterruptionBegan) }
     if code == MEDIA_EV_INTERRUPTION_ENDED { return .Some(.InterruptionEnded(value > 0.5)) }
     if code == MEDIA_EV_ROUTE_UNPLUGGED { return .Some(.RouteUnplugged) }
+    if code == MEDIA_EV_SKIP_FORWARD { return .Some(.SkipForward(value)) }
+    if code == MEDIA_EV_SKIP_BACKWARD { return .Some(.SkipBackward(value)) }
+    if code == MEDIA_EV_SESSION_LOST { return .Some(.SessionLost) }
     .None
 }
 

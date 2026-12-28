@@ -398,3 +398,174 @@ test "control_delivery_retires_body_hits_during_a_background_resize" {
         }
     }
 }
+
+priv fn test_control_input(id: str, kind: u32, index: i64, value: f64) -> UiCtrlInputEv {
+    UiCtrlInputEv { id_hash: fnv1a_u32(id), kind: kind, int_val: index,
+        f32_val: value.to_f32(), f64_val: value, color_val: Color.clear() }
+}
+
+test "form callbacks map only fresh edits to messages" {
+    let labels: Vec<str> = Vec.new()
+    labels.push("Slow"); labels.push("Fast")
+    let speeds: Vec<u64> = Vec.new()
+    speeds.push(50u64); speeds.push(150u64)
+    for pass in 0..3u64 {
+        let inp = UiFrameInputs.empty()
+        inp.search_changed = true
+        inp.search_text = "new"
+        inp.consumed = pass == 1u64
+        inp.ctrl_evs.push(test_control_input("a", NCTL_KIND_SWITCH, 1i64, 1.0))
+        inp.ctrl_evs.push(test_control_input("b", NCTL_KIND_MENU_BUTTON, 1i64, 0.0))
+        inp.ctrl_evs.push(test_control_input("c", NCTL_KIND_SEGMENTED, 1i64, 0.0))
+        inp.ctrl_evs.push(test_control_input("d", NCTL_KIND_STEPPER, 0i64, 12.0))
+        inp.ctrl_evs.push(test_control_input("e", NCTL_KIND_SLIDER, 0i64, 0.125))
+        inp.ctrl_evs.push(test_control_input("f", NCTL_KIND_MENU_BUTTON, 1i64, 0.0))
+        inp.ctrl_evs.push(test_control_input("g", NCTL_KIND_SLIDER, 1i64, 0.5))
+        inp.ctrl_evs.push(test_control_input("bad", NCTL_KIND_MENU_BUTTON, 9i64, 0.0))
+        let app = App.new<str>(move inp)
+        app.page("page", "Page") { p =>
+            p.search_changed("old", "Search") { v => v.clone() }
+            p.form { f =>
+                f.section("Controls") { s =>
+                    s.switch_changed("a", "A", pass == 2u64) { v => "a${v}" }
+                    s.picker_changed("b", "B", 0u64, labels.view_of()) { v => "b${v}" }
+                    s.segmented_changed("c", "C", 0u64, labels.view_of()) { v => "c${v}" }
+                    s.stepper_changed("d", "D", 0.0, 0.0, 10.0, 1.0) { v => if v == 10.0 { "d" } else { "wrong" } }
+                    s.slider_changed("e", "E", 1.0, 1.0, 3.0) { v => if v == 1.25 { "e" } else { "wrong" } }
+                    s.picker_value_changed("f", "F", 50u64, labels.view_of(), speeds.view_of()) { v => "f${v}" }
+                    s.slider_edit("g", "G", 5.0, 0.0, 10.0) { v, done => if v == 5.0 && done { "g" } else { "wrong" } }
+                    s.picker_value_changed("bad", "Bad", 99u64, labels.view_of(), speeds.view_of()) { v => "bad${v}" }
+                }
+            }
+        }
+        let result = ""
+        for msg in move app.emitted { result = "${result}${msg}" }
+        if pass == 0u64 { assert(result == "newatrueb1c1def150g") }
+        if pass == 1u64 { assert(result == "") }
+        if pass == 2u64 { assert(result == "newb1c1def150g") }
+    }
+}
+
+test "NaN control values send no messages without input" {
+    let app = App.new<str>(UiFrameInputs.empty())
+    let zero: f64 = 0.0
+    let nan = zero / zero
+    assert(nan != nan)
+    app.page("page", "Page") { p =>
+        p.form { f => f.section("") { s =>
+            s.slider_changed("a", "A", nan.to_f32(), 0.0, 1.0) { v => "slider" }
+            s.slider_edit("b", "B", nan.to_f32(), 0.0, 1.0) { v, done => "edit" }
+            s.stepper_changed("c", "C", nan, 0.0, 1.0, 0.1) { v => "stepper" }
+        } }
+    }
+    assert(app.emitted.len() == 0u64)
+}
+
+test "sliders with bounds near the f32 limits land in the middle" {
+    let hi: f32 = 300000000000000000000000000000000000000.0
+    let inp = UiFrameInputs.empty()
+    inp.ctrl_evs.push(test_control_input("a", NCTL_KIND_SLIDER, 1i64, 0.5))
+    inp.ctrl_evs.push(test_control_input("b", NCTL_KIND_SLIDER, 1i64, 0.5))
+    let app = App.new<str>(move inp)
+    app.page("page", "Page") { p =>
+        p.form { f => f.section("") { s =>
+            s.slider_edit("a", "A", hi, -hi, hi) { v, done => if v == 0.0 && done { "edit" } else { "wrong" } }
+            s.slider_changed("b", "B", hi, -hi, hi) { v => if v == 0.0 { "changed" } else { "wrong" } }
+            s.slider_changed("c", "C", 0.0, -hi, hi) { v => "idle" }
+            assert(s.plan.controls[0].f32_val == 0.5 && s.plan.controls[1].f32_val == 0.5)
+            assert(s.plan.controls[2].f32_val == 0.5)
+        } }
+    }
+    assert(app.emitted.len() == 2u64 && app.emitted[0] == "edit" && app.emitted[1] == "changed")
+}
+
+test "non-finite slider and stepper events send no messages" {
+    let zero: f64 = 0.0
+    let one: f64 = 1.0
+    for bad in [zero / zero, one / zero, -one / zero] {
+        let inp = UiFrameInputs.empty()
+        inp.ctrl_evs.push(test_control_input("a", NCTL_KIND_SLIDER, 1i64, bad))
+        inp.ctrl_evs.push(test_control_input("b", NCTL_KIND_SLIDER, 1i64, bad))
+        inp.ctrl_evs.push(test_control_input("c", NCTL_KIND_STEPPER, 1i64, bad))
+        let app = App.new<str>(move inp)
+        app.page("page", "Page") { p =>
+            p.form { f => f.section("") { s =>
+                s.slider_edit("a", "A", 0.25, 0.0, 1.0) { v, done => "edit" }
+                s.slider_changed("b", "B", 0.25, 0.0, 1.0) { v => "slider" }
+                s.stepper_changed("c", "C", 2.0, 0.0, 10.0, 1.0) { v => "stepper" }
+                s.slider_changed("d", "D", bad.to_f32(), 0.0, 1.0) { v => "model" }
+                assert(!s.binding_changed)
+                assert(s.plan.controls[0].f32_val == 0.25 && s.plan.controls[1].f32_val == 0.25)
+                assert(s.plan.controls[2].f64_val == 2.0)
+                assert(s.plan.controls[3].f32_val == (if bad > 0.0 { 1.0 } else { 0.0 }))
+            } }
+        }
+        assert(app.emitted.len() == 0u64)
+
+        // Nor may one replace a good edit from the same refresh.
+        for kind in [NCTL_KIND_SLIDER, NCTL_KIND_STEPPER] {
+            let presses: Vec<UiPress> = Vec.new()
+            ui_queue_control(mut presses, test_control_input("e", kind, 0i64, 0.5))
+            ui_queue_control(mut presses, test_control_input("e", kind, 1i64, bad))
+            assert(presses.len() == 1u64)
+            if presses[0].ctrl_evs.take() is .Some(edits) {
+                assert(edits.len() == 1u64 && edits[0].f64_val == 0.5)
+            } else { assert(false) }
+        }
+    }
+}
+
+test "backup exclusion queues the absolute path without touching the filesystem" {
+    let fx = Effects.new<str>()
+    fx.exclude_from_backup("/missing/episode.mp3")
+    assert(fx.cmds.len() == 1u64 && fx.cmds[0].kind == UI_FX_EXCLUDE_FROM_BACKUP)
+    assert(fx.cmds[0].a == "/missing/episode.mp3")
+    fx.exclude_from_backup("episode.json")
+    assert(fx.cmds[1].kind == UI_FX_EXCLUDE_FROM_BACKUP && fx.cmds[1].a == "episode.json")
+}
+
+test "slider release survives the next drag in the same frame" {
+    let presses: Vec<UiPress> = Vec.new()
+    ui_queue_control(mut presses, test_control_input("seek", NCTL_KIND_SLIDER, 0i64, 0.25))
+    ui_queue_control(mut presses, test_control_input("seek", NCTL_KIND_SLIDER, 1i64, 0.375))
+    ui_queue_control(mut presses, test_control_input("seek", NCTL_KIND_SLIDER, 0i64, 0.75))
+    assert(presses.len() == 2u64)
+    for i in 0..presses.len() {
+        let inp = UiFrameInputs.empty()
+        if presses[i].ctrl_evs.take() is .Some(edits) { inp.ctrl_evs = move edits }
+        let app = App.new<str>(move inp)
+        app.page("page", "Page") { p =>
+            p.form { f => f.section("") { s =>
+                s.slider_edit("seek", "Time", 0.0, 0.0, 8.0) { v, done => "${v.to_u64()} ${done}" }
+            } }
+        }
+        assert(app.emitted.len() == 1u64)
+        assert(app.emitted[0] == (if i == 0u64 { "3 true" } else { "6 false" }))
+    }
+}
+
+test "destination search emits once for a new query" {
+    let inp = UiFrameInputs.empty()
+    inp.search_changed = true
+    inp.search_text = "term"
+    let app = App.new<str>(move inp)
+    app.destination("library", "Library", "books.vertical") { d =>
+        d.search_changed("", "Find") { v => v.clone() }
+    }
+    assert(app.emitted.len() == 1u64 && app.emitted[0] == "term")
+}
+
+test "slider release reaches the exact upper endpoint of an asymmetric range" {
+    let inp = UiFrameInputs.empty()
+    inp.ctrl_evs.push(test_control_input("seek", NCTL_KIND_SLIDER, 1i64, 1.0))
+    let app = App.new<f32>(move inp)
+    app.page("page", "Page") { p =>
+        p.form { f => f.section("") { s =>
+            s.slider_edit("seek", "Time", 0.0, -3.0e38, 1.0) { v, done =>
+                assert(done)
+                v
+            }
+        } }
+    }
+    assert(app.emitted.len() == 1u64 && app.emitted[0] == 1.0)
+}

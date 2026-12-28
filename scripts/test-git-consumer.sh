@@ -43,4 +43,4 @@ blood pkg lock
 blood check --all-errors
 blood build probe.main -o ./consumer
 ./consumer
-echo "PASS  Git consumer on Blood $version, plain and selectable page and destination grids"
+echo "PASS  Git consumer on Blood $version, plain and selectable page and destination grids, adaptive pages and collections, emit_once"

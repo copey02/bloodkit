@@ -30,6 +30,20 @@ static NSURL *bk_app_data_url_for_name(const uint8_t *name, size_t name_len) {
     return [base URLByAppendingPathComponent:clean isDirectory:NO];
 }
 
+uint32_t bk_exclude_from_backup(const uint8_t *path, size_t path_len) {
+    @autoreleasepool {
+        if (!path || !path_len || memchr(path, 0, path_len)) return 0;
+        NSURL *url = bk_app_data_url_for_name(path, path_len);
+        if (!url) return 0;
+        // Setting the resource value follows a symbolic link, which can lead outside the app's storage.
+        struct stat st;
+        int result;
+        do { result = lstat(url.fileSystemRepresentation, &st); } while (result < 0 && errno == EINTR);
+        if (result < 0 || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return 0;
+        return [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil] ? 1u : 0u;
+    }
+}
+
 uint32_t bk_app_data_write(const uint8_t *name, size_t name_len, const uint8_t *data, size_t data_len) {
     // The legacy API treats a null buffer as an empty file.
     return bk_app_data_write_ex(name, name_len, data, data ? data_len : 0, NULL, 0, NULL) == BK_DATA_OK;

@@ -72,6 +72,18 @@ priv fn ui_take_loads(mut rt: UiWindowRuntime, mut inp: UiFrameInputs) {
     ui_storage_take_loads(mut rt.storage, mut inp.storage)
 }
 
+priv fn ui_read_open_url(mut inp: UiFrameInputs, ev: Event) needs { BkHost } {
+    // The Mac launch queue (handle zero) owns URLs received before the first window.
+    let url = host_event_text(ev.d.to_u64(), ev.text_off, ev.text_len)
+    if url.len() > 0u64 { inp.opened_urls.push(move url) }
+}
+
+priv fn ui_read_path(mut inp: UiFrameInputs, handle: u64) needs { BkHost } {
+    let flags = BkHost.network_flags(handle)
+    inp.is_online = (flags & 1u32) != 0u32
+    inp.is_on_cellular = (flags & 2u32) != 0u32
+}
+
 /// Copy the window and its layout without replaying input, replies or loaded state.
 priv fn ui_frame_environment(inp: UiFrameInputs) -> UiFrameInputs {
     let next = UiFrameInputs.empty()
@@ -80,11 +92,15 @@ priv fn ui_frame_environment(inp: UiFrameInputs) -> UiFrameInputs {
     next.is_compact = inp.is_compact
     next.is_split_showing_both = inp.is_split_showing_both
     next.is_light_mode = inp.is_light_mode
+    next.in_background = inp.in_background
+    next.is_online = inp.is_online
+    next.is_on_cellular = inp.is_on_cellular
     next.dynamic_type_scale = inp.dynamic_type_scale
     next.viewport_w = inp.viewport_w
     next.viewport_h = inp.viewport_h
     next.canvas_width = inp.canvas_width
     next.canvas_widths = inp.canvas_widths.clone()
+    next.adaptive_places = inp.adaptive_places.clone()
     next.keyboard_h = inp.keyboard_h
     next.margin_leading = inp.margin_leading
     next.margin_trailing = inp.margin_trailing
@@ -153,13 +169,24 @@ priv fn ui_bound_control(kind: u32) -> bool {
 
 priv fn ui_queue_control(mut presses: Vec<UiPress>, move ev: UiCtrlInputEv) {
     // A push button also sends a click. It has no binding to update first.
-    if !ui_bound_control(ev.kind) { return }
+    // An unusable number must not replace an earlier edit either.
+    if !ui_bound_control(ev.kind) || !ui_ctrl_ev_is_usable(ev) { return }
     let i = ui_edit_batch(mut presses)
     let edits: Vec<UiCtrlInputEv> = if presses[i].ctrl_evs.take() is .Some(batch) { move batch } else { Vec.new() }
     // A slider can post many values in one refresh. Only its last value
     // before the next action can be observed by draw.
     for j in 0..edits.len() {
         if edits[j].id_hash == ev.id_hash && edits[j].kind == ev.kind && edits[j].surface_id == ev.surface_id {
+            // A new drag must not erase the previous drag's final message.
+            if ev.kind == NCTL_KIND_SLIDER && edits[j].int_val == 1i64 {
+                presses[i].ctrl_evs = .Some(move edits)
+                let next = UiPress.none()
+                let batch: Vec<UiCtrlInputEv> = Vec.new()
+                batch.push(move ev)
+                next.ctrl_evs = .Some(move batch)
+                presses.push(move next)
+                return
+            }
             edits[j] = move ev
             presses[i].ctrl_evs = .Some(move edits)
             return
@@ -243,6 +270,7 @@ priv fn ui_inputs_again(inp: UiFrameInputs, mut rt: UiWindowRuntime) -> UiFrameI
     next.consumed = true
     if rt.last_canvas_w > 40.0 { next.canvas_width = rt.last_canvas_w }
     next.canvas_widths = rt.canvas_widths.clone()
+    next.adaptive_places = rt.adaptive_places.clone()
     ui_take_loads(mut rt, mut next)
     ui_dev_feed(mut rt, mut next)
     next
@@ -252,6 +280,25 @@ priv fn ui_inputs_again(inp: UiFrameInputs, mut rt: UiWindowRuntime) -> UiFrameI
 pub fn ui_note_seek(mut inp: UiFrameInputs, at: f32, done: bool) {
     let n = inp.accessory_seeks.len()
     if n > 0u64 && !inp.accessory_seeks[n - 1u64].1 { inp.accessory_seeks[n - 1u64] = (at, done) } else { inp.accessory_seeks.push((at, done)) }
+}
+
+// `a` of `EV_LIFECYCLE`. 0 and 1 are active and inactive, as when a call or a system alert comes on iOS.
+priv const LIFECYCLE_BACKGROUND: u32 = 2u32
+priv const LIFECYCLE_FOREGROUND: u32 = 3u32
+
+/// Only a change counts, so a repeated event, or a foreground without a background before it, sends nothing.
+priv fn ui_ingest_lifecycle(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, ev: Event) {
+    if ev.kind != EV_LIFECYCLE { return }
+    if ev.a == LIFECYCLE_BACKGROUND && !rt.in_background {
+        rt.in_background = true
+        inp.entered_background = true
+        inp.lifecycle_changes = inp.lifecycle_changes + 1u32
+    } else if ev.a == LIFECYCLE_FOREGROUND && rt.in_background {
+        rt.in_background = false
+        inp.entered_foreground = true
+        inp.lifecycle_changes = inp.lifecycle_changes + 1u32
+    }
+    inp.in_background = rt.in_background
 }
 
 priv fn ui_control_change(ev: Event) -> UiCtrlInputEv {
@@ -282,6 +329,8 @@ pub fn ui_ingest_events<Msg: std.Clone>(
     let inp = UiFrameInputs.empty()
     inp.pane = "window"
     inp.platform = rt.platform
+    inp.in_background = rt.in_background
+    ui_read_path(mut inp, app.win.handle)
     inp.is_light_mode = app.win.prefs.is_dark == 0u32
     inp.dynamic_type_scale = if app.ctx.dynamic_type_scale > 0.5 { app.ctx.dynamic_type_scale } else { 1.0 }
     inp.viewport_w = app.win.width_pt
@@ -298,6 +347,7 @@ pub fn ui_ingest_events<Msg: std.Clone>(
         260.0
     }
     inp.canvas_widths = rt.canvas_widths.clone()
+    inp.adaptive_places = rt.adaptive_places.clone()
     if !rt.win_state_sent {
         rt.win_state_sent = true
         inp.win_state_loaded = host_defaults_get(rt.win_state_key)
@@ -368,7 +418,12 @@ pub fn ui_ingest_events<Msg: std.Clone>(
     for i in 0..evs.len() {
         let ev = evs[i]
         ui_dev_event(mut rt, ev.kind, ev.a)
+        if ev.kind == EV_OPEN_URL {
+            ui_read_open_url(mut inp, ev)
+            continue
+        }
         let _ = ui_ingest_media_event(mut rt.media, mut inp.media, ev)
+        ui_ingest_lifecycle(mut rt, mut inp, ev)
 
         // Async network completion
         if ev.kind == EV_NET_DONE {
@@ -441,8 +496,15 @@ pub fn ui_ingest_events<Msg: std.Clone>(
             continue
         }
 
-        // File and photo panels answer through the queue. Raw drops belong to low-level apps.
-        if ev.kind == EV_PANEL_RESULT || ev.kind == EV_FILE_DROP { continue }
+        // Panels answer through the queue. UIKit uses raw drops for legacy picker replies.
+        if ev.kind == EV_PANEL_RESULT { continue }
+        if ev.kind == EV_FILE_DROP {
+            if !is_ios {
+                let path = host_event_text(ev.d.to_u64(), ev.text_off, ev.text_len)
+                if path.len() > 0u64 { inp.dropped_files.push(move path) }
+            }
+            continue
+        }
 
         // One-shot cancellable timer fired (`fx.after`)
         if ev.kind == EV_TIMER_FIRED {
@@ -787,16 +849,89 @@ pub fn ui_ingest_events<Msg: std.Clone>(
 /// How many ticks in a row may follow only because `draw` sent a message from the state it had just been given.
 const LATE_MESSAGE_TICKS: u32 = 60u32
 
-/// The second pass shows what the first one changed, and nothing handles a message that `draw` sends there. The next tick
-/// sends it again from its first pass, so it has to come even when nothing else asks for it. An app that sends the same
-/// message for ever would never rest, so the ticks that follow each other this way are counted.
-fn ui_keep_late_messages(mut rt: UiWindowRuntime, late: u64) {
+/// Only the messages of passes that take input are handled, and those of `App.emit_once`. One that `draw` sends with
+/// `App.emit` in a later pass follows from the state, so the next tick sends it again from its first pass, and has to come
+/// even when nothing else asks for it. An app that sends the same message for ever would never rest, so the ticks that follow
+/// each other this way are counted. `late` is how many messages wait for the next tick, and `handled` how many this pass has.
+fn ui_keep_late_messages(mut rt: UiWindowRuntime, late: u64, handled: u64) {
     if late == 0u64 {
-        rt.late_message_ticks = 0u32
+        if handled == 0u64 { rt.late_message_ticks = 0u32 }
     } else if rt.late_message_ticks < LATE_MESSAGE_TICKS {
         rt.late_message_ticks = rt.late_message_ticks + 1u32
         rt.needs_settle = true
     }
+}
+
+/// The keys of `App.emit_once` that a new frame begins with: those of the messages left over from the last one.
+fn ui_once_keys<Msg: std.Storable>(q: UiMsgQueue<Msg>) -> Set<str> {
+    let keys: Set<str> = Set.new()
+    for i in 0..q.ready_once.len() { let _ = keys.insert(q.ready_once[i].key.clone()) }
+    keys
+}
+
+/// `msgs` with each message of `once` in its place among them.
+fn ui_merge_messages<Msg: std.Storable>(mut out: std.VecDeque<Msg>, move msgs: Vec<Msg>, move once: Vec<UiOnceMsg<Msg>>) {
+    let rest: std.VecDeque<Msg> = std.VecDeque.new()
+    for m in move msgs { rest.push_back(move m) }
+    let n: u64 = 0u64
+    for o in move once {
+        while n < o.at {
+            let .Some(m) = rest.pop_front() else { break }
+            out.push_back(move m)
+            n = n + 1u64
+        }
+        out.push_back(move o.msg)
+    }
+    while rest.pop_front() is .Some(m) { out.push_back(move m) }
+}
+
+/// Takes the messages of `App.emit_once` whose key is new in this frame.
+fn ui_take_once<Msg: std.Storable>(mut keys: Set<str>, mut app: App<Msg>) -> Vec<UiOnceMsg<Msg>> {
+    let out: Vec<UiOnceMsg<Msg>> = Vec.new()
+    for o in move std.mem.take(mut app.emitted_once) {
+        if keys.insert(o.key.clone()) { out.push(move o) }
+    }
+    out
+}
+
+/// What a pass that takes input has for `on`: what waited in the queue, and then what `draw` sent.
+fn ui_input_messages<Msg: std.Storable>(mut q: UiMsgQueue<Msg>, mut keys: Set<str>, mut app: App<Msg>) -> std.VecDeque<Msg> {
+    let out: std.VecDeque<Msg> = std.VecDeque.new()
+    ui_merge_messages(mut out, move std.mem.take(mut q.ready), move std.mem.take(mut q.ready_once))
+    let once = ui_take_once(mut keys, mut app)
+    ui_merge_messages(mut out, move std.mem.take(mut app.emitted), move once)
+    out
+}
+
+/// Leaves what `draw` sent for the next pass that takes input, in this frame or the next.
+fn ui_queue_messages<Msg: std.Storable>(mut q: UiMsgQueue<Msg>, mut keys: Set<str>, mut app: App<Msg>) {
+    let before = q.ready.len()
+    for o in move ui_take_once(mut keys, mut app) {
+        o.at = o.at + before
+        q.ready_once.push(move o)
+    }
+    for m in move std.mem.take(mut app.emitted) { q.ready.push(move m) }
+}
+
+/// The same for only the messages of `App.emit_once`.
+fn ui_queue_once<Msg: std.Storable>(mut q: UiMsgQueue<Msg>, mut keys: Set<str>, mut app: App<Msg>) {
+    app.emitted = Vec.new()
+    for i in 0..app.emitted_once.len() { app.emitted_once[i].at = 0u64 }
+    ui_queue_messages(mut q, mut keys, mut app)
+}
+
+/// What any other pass has for `on`: only messages of `App.emit_once`. Without `has_room` for a pass that shows what they
+/// change, they wait for the next tick.
+fn ui_late_messages<Msg: std.Storable>(mut q: UiMsgQueue<Msg>, mut rt: UiWindowRuntime, mut keys: Set<str>, mut app: App<Msg>, has_room: bool) -> std.VecDeque<Msg> {
+    let out: std.VecDeque<Msg> = std.VecDeque.new()
+    let sent = app.emitted.len() + app.emitted_once.len()
+    if has_room {
+        for o in move ui_take_once(mut keys, mut app) { out.push_back(move o.msg) }
+    } else {
+        ui_queue_once(mut q, mut keys, mut app)
+    }
+    ui_keep_late_messages(mut rt, sent - out.len(), out.len())
+    out
 }
 
 /// The grid the arrow keys are for, as it is on screen.
@@ -956,11 +1091,17 @@ pub fn ui_exec_effects<Msg: std.Clone + std.Storable + std.Portable>(
         } else if cmd.kind == UI_FX_ALERT {
             let rid = rt_alloc_req_id(mut rt)
             let _ = host_alert_show_async(win.handle, rid, cmd.a, cmd.b, "OK", "", 0u32)
-        } else if cmd.kind == UI_FX_CONFIRM || cmd.kind == UI_FX_CONFIRM_DESTRUCT {
+        } else if cmd.kind == UI_FX_NOTICE || cmd.kind == UI_FX_CONFIRM || cmd.kind == UI_FX_CONFIRM_DESTRUCT {
             let rid = rt_alloc_req_id(mut rt)
-            let style = if cmd.kind == UI_FX_CONFIRM_DESTRUCT { 2u32 } else { 0u32 }
-            let ok_lbl = if cmd.c.len() > 0u64 { cmd.c } else { "OK" }
-            let _ = host_alert_show_async(win.handle, rid, cmd.a, cmd.b, ok_lbl, "Cancel", style)
+            if cmd.kind == UI_FX_NOTICE {
+                let text = std.bytes.of_str(cmd.a)
+                let action = std.bytes.of_str(cmd.b)
+                if BkHost.notice_show(win.handle, rid, text.view_of(), action.view_of()) == 0u32 { continue }
+            } else {
+                let style = if cmd.kind == UI_FX_CONFIRM_DESTRUCT { 2u32 } else { 0u32 }
+                let ok_lbl = if cmd.c.len() > 0u64 { cmd.c } else { "OK" }
+                let _ = host_alert_show_async(win.handle, rid, cmd.a, cmd.b, ok_lbl, "Cancel", style)
+            }
             if cmd.msg_idx_a >= 0i64 && cmd.msg_idx_a.to_u64() < msg_slots.len() {
                 let u = cmd.msg_idx_a.to_u64()
                 if msg_slots[u] is .Some(m) {
@@ -1058,6 +1199,9 @@ pub fn ui_exec_effects<Msg: std.Clone + std.Storable + std.Portable>(
             }
         } else if cmd.kind == UI_FX_SHARE_TEXT {
             host_share_show(win.handle, Point.new(win.width_pt * 0.5, win.height_pt * 0.5), cmd.a, false)
+        } else if cmd.kind == UI_FX_EXCLUDE_FROM_BACKUP {
+            let path = std.bytes.of_str(cmd.a)
+            let _ = BkHost.exclude_from_backup(path.view_of())
         } else if cmd.kind == UI_FX_SHARE_FILE {
             host_share_show(win.handle, Point.new(win.width_pt * 0.5, win.height_pt * 0.5), cmd.a, true)
         } else if cmd.kind == UI_FX_OPEN_URL {

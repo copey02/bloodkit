@@ -1,0 +1,54 @@
+namespace bloodkit
+
+test "path snapshots persist across presses while URL batches only fire on first draw" {
+    let inp = UiFrameInputs.empty()
+    assert(inp.is_online && !inp.is_on_cellular)
+    inp.is_online = false
+    let app = App.new<str>(move inp)
+    assert(!app.is_online() && !app.is_on_cellular())
+    app.on_open_url { url => url.clone() }
+    assert(app.emitted.len() == 0u64)
+    app.inputs.is_online = true
+    app.inputs.is_on_cellular = true
+    assert(app.is_online() && app.is_on_cellular())
+    app.inputs.opened_urls.push("demo://a?x=%2F")
+    app.inputs.opened_urls.push("demo://b")
+    app.inputs.opened_urls.push("demo://b")
+    app.on_open_url { url => url.clone() }
+    assert(app.emitted.len() == 3u64 && app.emitted[0] == "demo://a?x=%2F")
+    assert(app.emitted[1] == "demo://b" && app.emitted[2] == "demo://b")
+    app.inputs.consumed = true
+    app.on_open_url { url => url.clone() }
+    assert(app.emitted.len() == 3u64)
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Links", "dev.bloodkit.test.links")
+        let next = ui_next_press_inputs(app.inputs, mut rt, UiPress.none())
+        assert(next.is_online && next.is_on_cellular && next.opened_urls.len() == 0u64)
+    }
+}
+
+test "notice actions keep their message index and resolve at most once" {
+    let fx = Effects.new<str>()
+    fx.notice("First", "Retry", "retry")
+    fx.notice("Removed", "Undo", "undo")
+    assert(fx.cmds.len() == 2u64 && fx.cmds[1].kind == UI_FX_NOTICE)
+    assert(fx.cmds[1].a == "Removed" && fx.cmds[1].b == "Undo")
+    assert(fx.cmds[1].msg_idx_a == 1i64 && fx.cmds[1].msg_idx_b == -1i64)
+    let q = UiMsgQueue.new<str>()
+    for i in 0..fx.cmds.len() {
+        q.alerts.push(UiPendingAlertMsg { req_id: i.to_u32() + 1u32, msg: fx.msgs[fx.cmds[i].msg_idx_a.to_u64()].clone() })
+    }
+    ui_msg_queue_handle_alert(mut q, 1u32, false)
+    ui_msg_queue_handle_alert(mut q, 1u32, true)
+    ui_msg_queue_handle_alert(mut q, 2u32, true)
+    ui_msg_queue_handle_alert(mut q, 2u32, true)
+    assert(q.ready.len() == 1u64 && q.ready[0] == "undo" && q.alerts.len() == 0u64)
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Notice", 420.0, 680.0))
+        defer { window_destroy(win) }
+        let rt = UiWindowRuntime.new("Notice", "dev.bloodkit.test.notice")
+        let timers = UiAppTimers.new<str>()
+        ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+        assert(q.alerts.len() == 0u64 && q.ready.len() == 1u64)
+    }
+}

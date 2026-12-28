@@ -1,0 +1,259 @@
+namespace bloodkit
+
+priv const PHASE_ACTIVE: u32 = 0u32
+priv const PHASE_INACTIVE: u32 = 1u32
+
+priv fn phase_draw(mut log: str, mut draws: u32, mut app: App<str>) {
+    draws = draws + 1u32
+    // Declared against the usual order of the events
+    app.on_foreground("fg")
+    app.on_background("bg")
+    app.page("home", "Home") { p => p.toolbar_button("save", "Save", "tray", .Plain, "save") }
+}
+
+priv fn phase_deaf_draw(mut log: str, mut draws: u32, mut app: App<str>) { app.page("home", "Home") { _ => } }
+
+priv fn phase_on(mut log: str, mut draws: u32, move msg: str, mut fx: Effects<str>) { log = "${log}/${msg}" }
+
+priv fn phase_events(phases: [u32]) -> Vec<Event> {
+    let evs: Vec<Event> = Vec.new()
+    for phase in phases {
+        let ev = Event.zero()
+        ev.kind = EV_LIFECYCLE
+        ev.a = phase
+        evs.push(ev)
+    }
+    evs
+}
+
+priv fn phase_scene() -> UiIosSceneBox<str, u32, str> needs { BkHost } {
+    let bx: UiIosSceneBox<str, u32, str> = UiIosSceneBox {
+        data: "", win_state: 0u32,
+        host: IOSHostState.from_window(window_create(WindowConfig.headless("Phase", 402.0, 874.0))),
+        rt: UiWindowRuntime.new("Phase", "dev.bloodkit.test.phase"),
+        q: UiMsgQueue.new<str>(), timers: UiAppTimers.new<str>(),
+    }
+    bx.rt.platform = PLATFORM_IOS
+    bx
+}
+
+test "lifecycle hooks answer only their own input, on the first draw" {
+    for came in [(false, false), (true, false), (false, true)] {
+        let inp = UiFrameInputs.empty()
+        inp.entered_background = came.0
+        inp.entered_foreground = came.1
+        let app = App.new<str>(inp.clone())
+        app.on_background("bg")
+        app.on_foreground("fg")
+        if came.0 || came.1 {
+            assert(app.emitted.len() == 1u64 && app.emitted[0] == if came.0 { "bg" } else { "fg" })
+        } else {
+            assert(app.emitted.len() == 0u64)
+        }
+        inp.consumed = true
+        for later in [move inp, ui_frame_environment(app.inputs)] {
+            let again = App.new<str>(later.clone())
+            again.on_background("bg")
+            again.on_foreground("fg")
+            assert(again.emitted.len() == 0u64)
+        }
+    }
+}
+
+test "both lifecycle changes in one frame go in the order of the events" {
+    for in_background in [false, true] {
+        for background_first in [false, true] {
+            let inp = UiFrameInputs.empty()
+            inp.entered_background = true
+            inp.entered_foreground = true
+            inp.in_background = in_background
+            let app = App.new<str>(move inp)
+            app.emit("before")
+            if background_first { app.on_background("bg"); app.on_background("bg2") }
+            app.on_foreground("fg")
+            if !background_first { app.on_background("bg"); app.on_background("bg2") }
+            app.emit("after")
+            let all = ""
+            for m in app.emitted { all = "${all}/${m}" }
+            assert(all == if in_background { "/before/fg/bg/bg2/after" } else { "/before/bg/bg2/fg/after" })
+        }
+    }
+}
+
+test "iOS lifecycle events reach on once and unrelated, repeated or unpaired ones do not" {
+    provide { BkHost } {
+        let bx = phase_scene()
+        defer { window_destroy(bx.host.win) }
+        for step in [
+            // Launch, then a call that comes and goes
+            (phase_events([PHASE_ACTIVE, LIFECYCLE_FOREGROUND, PHASE_INACTIVE, PHASE_ACTIVE]), ""),
+            (phase_events([PHASE_INACTIVE, LIFECYCLE_BACKGROUND]), "/bg"),
+            (phase_events([]), "/bg"),
+            (phase_events([LIFECYCLE_BACKGROUND]), "/bg"),
+            (phase_events([LIFECYCLE_FOREGROUND, PHASE_ACTIVE]), "/bg/fg"),
+            (phase_events([LIFECYCLE_FOREGROUND]), "/bg/fg"),
+            (phase_events([]), "/bg/fg"),
+        ] {
+            let _ = ui_ios_frame(mut bx, step.0.view_of(), phase_draw, phase_on)
+            assert(bx.data == step.1)
+        }
+        // Several changes in one frame: one message for each, in order.
+        bx.data = ""
+        let there_and_back = phase_events([LIFECYCLE_BACKGROUND, LIFECYCLE_FOREGROUND])
+        let _ = ui_ios_frame(mut bx, there_and_back.view_of(), phase_draw, phase_on)
+        assert(bx.data == "/bg/fg")
+        bx.data = ""
+        let away_again = phase_events([LIFECYCLE_BACKGROUND, LIFECYCLE_FOREGROUND, LIFECYCLE_BACKGROUND])
+        let _ = ui_ios_frame(mut bx, away_again.view_of(), phase_draw, phase_on)
+        assert(bx.data == "/bg/fg/bg" && bx.rt.in_background)
+        bx.data = ""
+        // The hooks are declared in the other order, and a repeated event is no change
+        let back_at_last = phase_events([LIFECYCLE_FOREGROUND, LIFECYCLE_BACKGROUND, LIFECYCLE_BACKGROUND, PHASE_ACTIVE, LIFECYCLE_FOREGROUND])
+        let _ = ui_ios_frame(mut bx, back_at_last.view_of(), phase_draw, phase_on)
+        assert(bx.data == "/fg/bg/fg" && !bx.rt.in_background)
+    }
+}
+
+test "every change of a frame gets all messages of its hook, between what else the draw sends" {
+    let inp = UiFrameInputs.empty()
+    inp.entered_background = true
+    inp.entered_foreground = true
+    inp.in_background = true
+    inp.lifecycle_changes = 3u32
+    let app = App.new<str>(move inp)
+    app.emit("before")
+    app.on_background("bg")
+    app.on_foreground("fg")
+    app.on_background("bg2")
+    app.emit("after")
+    let all = ""
+    for m in app.emitted { all = "${all}/${m}" }
+    assert(all == "/before/bg/bg2/fg/bg/bg2/after")
+}
+
+priv fn where_draw(mut log: str, mut draws: u32, mut app: App<str>) {
+    log = "${log}${if app.inputs.in_background { "b" } else { "f" }}"
+    app.page("home", "Home") { _ => }
+}
+
+test "in_background holds in frames without events and in later passes, and the changes do not" {
+    provide { BkHost } {
+        let bx = phase_scene()
+        defer { window_destroy(bx.host.win) }
+        for step in [(phase_events([]), false), (phase_events([LIFECYCLE_BACKGROUND]), true), (phase_events([]), true),
+            (phase_events([PHASE_INACTIVE]), true), (phase_events([LIFECYCLE_FOREGROUND]), false), (phase_events([]), false)] {
+            bx.data = ""
+            let _ = ui_ios_frame(mut bx, step.0.view_of(), where_draw, phase_on)
+            assert(bx.data.len() > 0u64 && bx.data.contains("b") == step.1 && bx.data.contains("f") != step.1)
+        }
+        let mac = AppController.create(WindowConfig.headless("Phase", 700.0, 600.0))
+        defer { window_destroy(mac.win) }
+        let rt = UiWindowRuntime.new("Phase", "dev.bloodkit.test.phase")
+        let q: UiMsgQueue<str> = UiMsgQueue.new<str>()
+        let away = phase_events([LIFECYCLE_BACKGROUND])
+        let first = ui_ingest_events(mut rt, mut q, mut mac, away.view_of(), false)
+        assert(first.in_background && first.entered_background)
+        for later in [ui_ingest_events(mut rt, mut q, mut mac, [], false), ui_next_press_inputs(first, mut rt, UiPress.none())] {
+            assert(later.in_background && !later.entered_background && !later.entered_foreground && later.lifecycle_changes == 0u32)
+        }
+    }
+}
+
+test "an app without lifecycle hooks hears nothing, and a hook that comes later gets nothing old" {
+    provide { BkHost } {
+        let bx = phase_scene()
+        defer { window_destroy(bx.host.win) }
+        for phase in [LIFECYCLE_BACKGROUND, LIFECYCLE_FOREGROUND] {
+            let evs = phase_events([phase])
+            let _ = ui_ios_frame(mut bx, evs.view_of(), phase_deaf_draw, phase_on)
+            let _ = ui_ios_frame(mut bx, [], phase_draw, phase_on)
+            assert(bx.data == "" && !bx.rt.in_background == (phase == LIFECYCLE_FOREGROUND))
+        }
+    }
+}
+
+test "the background message is handled in a tick that draws nothing" {
+    provide { BkHost, MediaTestHost } {
+        let bx = phase_scene()
+        defer { window_destroy(bx.host.win) }
+        let h = bx.host.win.handle
+        let _ = ui_ios_frame(mut bx, [], phase_draw, phase_on)
+        let shown = bx.rt.present_count
+        MediaTestHost.push_bar(h, EV_LIFECYCLE, LIFECYCLE_BACKGROUND)
+        MediaTestHost.background_tick(h, 1u32)
+        let away = window_poll(mut bx.host.win, 0u32)
+        let req = ui_ios_frame(mut bx, away.view_of(), phase_draw, phase_on)
+        assert(req == 0u32 && bx.data == "/bg" && bx.rt.present_count == shown)
+        // More to do while away, such as the next song
+        let _ = ui_ios_frame(mut bx, [], phase_draw, phase_on)
+        MediaTestHost.background_tick(h, 0u32)
+        assert(bx.data == "/bg" && bx.rt.present_count == shown)
+        MediaTestHost.push_bar(h, EV_LIFECYCLE, LIFECYCLE_FOREGROUND)
+        let back = window_poll(mut bx.host.win, 0u32)
+        let _ = ui_ios_frame(mut bx, back.view_of(), phase_draw, phase_on)
+        assert(bx.data == "/bg/fg" && bx.rt.present_count > shown)
+    }
+}
+
+test "each Mac window gets each lifecycle change once" {
+    provide { BkHost, MediaTestHost } {
+        let host = AppHost.new()
+        let state: UiMacMultiState<str, u32, str> = UiMacMultiState {
+            app_name: "Phase", bundle_id: "dev.bloodkit.test.phase", data: "", slots: Vec.new(), timers: UiAppTimers.new<str>(),
+        }
+        let handles: Vec<u64> = Vec.new()
+        for _ in 0..2 {
+            let h = app_host_new_window(mut host, WindowConfig.headless("Phase", 700.0, 600.0), "")
+            ui_mac_add_slot(mut state, h, false, 0u32)
+            handles.push(h)
+        }
+        let bh = std.hot.box_new<LiveMultiAppBox<UiMacMultiState<str, u32, str>>>(LiveMultiAppBox { state: move state, host: move host })
+        for phase in [PHASE_ACTIVE, LIFECYCLE_BACKGROUND, LIFECYCLE_FOREGROUND] {
+            for h in handles { MediaTestHost.push_bar(h, EV_LIFECYCLE, phase) }
+            // Then a frame that another window's change asked for
+            for _ in 0..2 { for h in handles { ui_mac_live_tick<str, u32, str>(bh, h, phase_draw, phase_on) } }
+        }
+        let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<str, u32, str>>>(bh) else { assert(false); return }
+        assert(bx.state.data == "/bg/bg/fg/fg")
+        app_host_destroy_all(mut bx.host)
+    }
+}
+
+priv fn phase_returning_app() -> App<str> {
+    let inp = UiFrameInputs.empty()
+    inp.entered_background = true
+    inp.entered_foreground = true
+    inp.in_background = false
+    App.new<str>(move inp)
+}
+
+priv fn phase_messages(mut app: App<str>) -> str {
+    let q = UiMsgQueue.new<str>()
+    let keys = ui_once_keys(q)
+    let msgs = ui_input_messages(mut q, mut keys, mut app)
+    let got = ""
+    while msgs.pop_front() is .Some(m) { got = "${got}${m}" }
+    got
+}
+
+test "earlier lifecycle events preserve keyed message positions" {
+    for boundary in [false, true] {
+        let app = phase_returning_app()
+        if boundary { app.emit_once("start", "S") }
+        app.on_foreground("F")
+        if boundary { app.emit_once("before", "X") }
+        app.emit("A")
+        app.emit_once("b", "B")
+        app.on_background("G")
+        assert(phase_messages(mut app) == if boundary { "SGFXAB" } else { "GFAB" })
+    }
+}
+
+test "moves stay first when an earlier lifecycle event is inserted" {
+    let app = phase_returning_app()
+    app.on_foreground("F")
+    let moves: Vec<str> = ["M"]
+    ui_app_moves_first(mut app, move moves)
+    app.on_background("G")
+    assert(phase_messages(mut app) == "MGF")
+}

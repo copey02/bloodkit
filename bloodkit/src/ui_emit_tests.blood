@@ -1,0 +1,173 @@
+/// `app.emit` and `app.emit_once` in every pass of a frame, in the loop that iOS and the Mac's `bk dev` run.
+namespace bloodkit
+
+/// What each run of `draw` sends, one text for each run, and what `on` got. In a text, a capital is sent with `app.emit` and
+/// any other letter with `app.emit_once`, under the letter as its key. The last text goes on for as long as `goes_on`.
+priv struct EmitWin {
+    script: Vec<str>
+    goes_on: bool
+    // Another key in every run
+    counts: bool
+    draws: u64
+    got: str
+}
+
+priv fn emit_win(script: [str], goes_on: bool = false) -> EmitWin {
+    let win = EmitWin { script: Vec.new(), goes_on, counts: false, draws: 0u64, got: "" }
+    for s in script { win.script.push(s.clone()) }
+    win
+}
+
+priv fn emit_draw(mut data: u32, mut win: EmitWin, mut app: App<str>) {
+    app.destination("home", "Home", "house") { d => d.form { f => f.section("") { s => s.text("Text") } } }
+    let n = win.script.len()
+    let send = if win.draws < n { win.script[win.draws].clone() } else if win.goes_on { win.script[n - 1u64].clone() } else { "" }
+    win.draws = win.draws + 1u64
+    for i in 0..send.len() {
+        let c = send[i..i + 1u64].clone()
+        if c >= "A" && c <= "Z" { app.emit(move c) } else { app.emit_once(c, c.clone()) }
+    }
+    if win.counts { app.emit_once("${win.draws}", "x") }
+}
+
+priv fn emit_on(mut data: u32, mut win: EmitWin, move msg: str, mut fx: Effects<str>) { win.got = "${win.got}${msg}" }
+
+priv fn emit_ios_box(move win: EmitWin) -> UiIosSceneBox<u32, EmitWin, str> needs { BkHost } {
+    UiIosSceneBox {
+        data: 0u32, win_state: move win,
+        host: IOSHostState.from_window(window_create(WindowConfig.headless("Emit", 402.0, 874.0))),
+        rt: UiWindowRuntime.new("Emit", "dev.bloodkit.test.emit"),
+        q: UiMsgQueue.new<str>(), timers: UiAppTimers.new<str>(),
+    }
+}
+
+/// What `on` got in each of three frames.
+priv fn emit_ios(move win: EmitWin) -> [str; 3] needs { BkHost } {
+    let bx = emit_ios_box(move win)
+    let seen: [str; 3] = ["", "", ""]
+    for i in 0..3u64 {
+        let _ = ui_ios_frame(mut bx, [], emit_draw, emit_on)
+        seen[i] = std.mem.take(mut bx.win_state.got)
+    }
+    window_destroy(bx.host.win)
+    seen
+}
+
+priv fn emit_mac(move win: EmitWin) -> [str; 3] needs { BkHost } {
+    let host = AppHost.new()
+    let h = app_host_new_window(mut host, WindowConfig.headless("Emit", 900.0, 700.0), "")
+    let state: UiMacMultiState<u32, EmitWin, str> = UiMacMultiState {
+        app_name: "Emit", bundle_id: "dev.bloodkit.test.emit", data: 0u32, slots: Vec.new(), timers: UiAppTimers.new<str>(),
+    }
+    ui_mac_add_slot(mut state, h, false, move win)
+    let bh = std.hot.box_new<LiveMultiAppBox<UiMacMultiState<u32, EmitWin, str>>>(LiveMultiAppBox { state: move state, host: move host })
+    let seen: [str; 3] = ["", "", ""]
+    for i in 0..3u64 {
+        ui_mac_live_tick<u32, EmitWin, str>(bh, h, emit_draw, emit_on)
+        let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, EmitWin, str>>>(bh) else { assert(false); return seen }
+        seen[i] = std.mem.take(mut bx.state.slots[0].win_state.got)
+        std.hot.box_put<LiveMultiAppBox<UiMacMultiState<u32, EmitWin, str>>>(bh, move bx)
+    }
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, EmitWin, str>>>(bh) else { assert(false); return seen }
+    app_host_destroy_all(mut bx.host)
+    seen
+}
+
+/// Both platforms hand `on` exactly these messages in the first three frames, in this order.
+priv fn emit_gives(script: [str], want: [str; 3], goes_on: bool = false) needs { BkHost } {
+    let ios = emit_ios(emit_win(script, goes_on))
+    let mac = emit_mac(emit_win(script, goes_on))
+    for i in 0..3u64 {
+        assert(ios[i] == want[i])
+        assert(mac[i] == want[i])
+    }
+}
+
+test "emit sends what the first run of draw sends, once in each frame" {
+    provide { BkHost } {
+        emit_gives(["P"], ["P", "", ""])
+        emit_gives(["PQ", "PQ"], ["PQ", "", ""])
+        // For as long as the state holds
+        emit_gives(["P"], ["P", "P", "P"], true)
+    }
+}
+
+test "emit_once comes once in a frame, whichever run sends it" {
+    provide { BkHost } {
+        // The first run, a later one, and one that sends other messages again
+        emit_gives(["a", "a"], ["a", "", ""])
+        emit_gives(["P", "Po", "P"], ["Po", "", ""])
+        emit_gives(["P", "Pab", "Pab"], ["Pab", "", ""])
+        // One in place of another: as many messages, and none is lost
+        emit_gives(["a", "b"], ["ab", "", ""])
+        emit_gives(["A", "b"], ["Ab", "", ""])
+        // Every run sends it
+        emit_gives(["a"], ["a", "a", "a"], true)
+        emit_gives(["P", "Po"], ["Po", "Po", "Po"], true)
+    }
+}
+
+test "messages come in the order they were sent" {
+    provide { BkHost } {
+        emit_gives(["XaYbZ", "cbda"], ["XaYbZcd", "", ""])
+        // A key counts once in a run too
+        emit_gives(["aba"], ["ab", "", ""])
+    }
+}
+
+test "messages of too many runs wait for the next frame, and none is lost or comes twice" {
+    provide { BkHost } {
+        let script: [str; 6] = ["a", "b", "c", "d", "e", "f"]
+        // iOS and the Mac's live loop draw again three times and twice
+        let ios = emit_ios(emit_win(script))
+        assert(ios[0] == "abc" && ios[1] == "def" && ios[2] == "")
+        let mac = emit_mac(emit_win(script))
+        assert(mac[0] == "ab" && mac[1] == "cde" && mac[2] == "f")
+        // The next frame's `draw` still sends the one that waits
+        ios = emit_ios(emit_win(["a", "b", "c", "z", "z", "y"]))
+        assert(ios[0] == "abc" && ios[1] == "zy" && ios[2] == "")
+        mac = emit_mac(emit_win(["a", "b", "z", "Pz", "y"]))
+        assert(mac[0] == "ab" && mac[1] == "zPy" && mac[2] == "")
+    }
+}
+
+test "messages that wait keep their place among the others in the queue" {
+    let q = UiMsgQueue.new<str>()
+    let keys = ui_once_keys(q)
+    q.ready.push("1")
+    let first = App.for_test<str>()
+    first.emit("2")
+    first.emit_once("a", "3")
+    first.emit("4")
+    ui_queue_messages(mut q, mut keys, mut first)
+    let second = App.for_test<str>()
+    second.emit("not this")
+    second.emit_once("a", "nor this")
+    second.emit_once("b", "5")
+    ui_queue_once(mut q, mut keys, mut second)
+    q.ready.push("6")
+    let last = App.for_test<str>()
+    last.emit_once("c", "7")
+    last.emit("8")
+    last.emit_once("b", "nor this")
+    let got = ""
+    let msgs = ui_input_messages(mut q, mut keys, mut last)
+    while msgs.pop_front() is .Some(m) { got = "${got}${m}" }
+    assert(got == "12345678")
+    assert(q.ready.len() == 0u64 && q.ready_once.len() == 0u64 && last.emitted_once.len() == 0u64)
+}
+
+test "an app that never stops sending comes to rest" {
+    provide { BkHost } {
+        for counts in [false, true] {
+            let win = emit_win([if counts { "" } else { "Pa" }], true)
+            win.counts = counts
+            let bx = emit_ios_box(move win)
+            let n = 0u64
+            while ui_ios_frame(mut bx, [], emit_draw, emit_on) != 0u32 { n = n + 1u64; assert(n < 80u64) }
+            // Every message still came, or waits for whatever frame is next
+            if counts { assert(bx.win_state.got.len() + bx.q.ready_once.len() == bx.win_state.draws) }
+            window_destroy(bx.host.win)
+        }
+    }
+}

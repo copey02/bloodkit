@@ -47,6 +47,7 @@ def delegated(body, file, name):
 
 def dispatch(body):
     return (handled(body) | delegated(body, 'ui_media', 'ui_ingest_media_event')
+            | delegated(body, 'ui_runtime_events', 'ui_ingest_lifecycle')
             | delegated(body, 'ui_runtime_photos', 'ui_take_photo_retry'))
 
 
@@ -62,22 +63,17 @@ ignored = set("""
 mac_ignored = ignored | {'EV_LAYOUT_REGIONS_CHANGED'}
 ios_ignored = ignored | set("""
     EV_AX_DECREMENT EV_AX_INCREMENT EV_AX_SHOW_MENU EV_CLOSE_REQUESTED EV_FOCUS_CHANGED
-    EV_IME_COMMAND EV_IME_INSERT EV_KEYS_MOVED EV_LIFECYCLE EV_NATIVE_TEXT_FOCUSED
+    EV_IME_COMMAND EV_IME_INSERT EV_KEYS_MOVED EV_NATIVE_TEXT_FOCUSED
     EV_MOUSE_DOWN EV_MOUSE_DRAGGED EV_MOUSE_EXITED EV_MOUSE_MOVE EV_RIGHT_MOUSE_DOWN
     EV_REOPEN EV_SHEET_ACTION EV_TOUCH_CANCELLED
 """.split())
-# Sent by the hosts but dropped by the declarative layer. iOS skips open URLs.
-# Mac compares both kinds (file drops can exit early), but ACTION_OPEN_URL and
-# ACTION_FILE_DROP have no declarative reader. Keep requiring those comparisons.
-ios_dropped = {'EV_OPEN_URL'}
-mac_dropped = {'EV_OPEN_URL', 'EV_FILE_DROP'}
 errors = []
-for name in sorted(mac_dropped - events):
-    errors.append(f'Mac: stale dropped event {name}')
+for name in sorted({'EV_FILE_DROP', 'EV_OPEN_URL'} - handled(mac)):
+    errors.append(f'Mac: missing declarative route for {name}')
 
 for platform, routed, skipped in [
     ('Mac', mac_events, mac_ignored),
-    ('iOS', ios_events, ios_ignored | ios_dropped),
+    ('iOS', ios_events, ios_ignored),
 ]:
     for name in sorted(events - routed - skipped):
         errors.append(f'{platform}: unhandled {name}')

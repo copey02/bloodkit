@@ -112,6 +112,7 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
 ### Runtime behavior
 - **Bindings update immediately:** `mut` bindings (text fields, switches, pickers, sliders, etc.) update state and re-run `draw` before presentation, preserving IME marked text.
 - **Adaptive layout:** one `draw` adapts across Mac (split view, sidebar, toolbar, menus, optional inspector), iPhone (tabs, navigation stack, search, swipe actions, sheets), and iPad / open iPhone Duo (side-by-side split detail).
+- **Lists beside a detail:** `d.pages(win.path) { p, move id => ... }` puts the first level beside the list where there is room and pushes the others. Beside a detail pane, use list rows or `d.adaptive_collection` (tiles when wide, rows with a small picture when narrow), never a `grid`.
 - **Virtual lists:** rows are measured lazily near the viewport. On iOS, titles, subtitles, and stacked long values wrap by default; on Mac, text stays single-line unless wrapping is enabled, and long values truncate while keeping up to half the width for title and subtitle.
 - **Worker threads:** optionally define `pub fn work(w: bloodkit.Worker<Msg>)` beside `draw` and `on` (see [docs/API.md](docs/API.md#a-worker-thread)).
 
@@ -126,7 +127,7 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
 - **Dates & numbers:** use `app.format_date`, `app.relative_day`, `app.format_number`, `app.format_currency`, and `app.format_currency_code` (also on `fx` and `app.clock()`) instead of hand-formatting calendars or currency.
 - **Control IDs are scoped to their container:** keep IDs unique within each page, pushed level, inspector, sheet, cover, Settings window, or toolbar (`./bin/bk dev` warns in the terminal about duplicate or changing IDs). In unit tests using `UiFrameInputs.empty()`, pass bare IDs (`inp.clicked_id = "water"`).
 - **Dark-mode tint:** a dark `app.tint` makes buttons unreadable in dark mode — pick a lighter shade when `!app.is_light_mode()`.
-- **Keep `draw` idempotent:** `draw` can run more than once in a frame (e.g. when a `mut` binding changes or a responsive canvas measures its width).
+- **Keep `draw` idempotent:** `draw` can run more than once in a frame (e.g. when a `mut` binding changes or a responsive canvas measures its width). Use `app.emit(msg)` for what follows from the state, and keep its condition true until `on` clears it. If `draw` clears the condition itself, use `app.emit_once(key, msg)`, which counts from any pass, once a frame (see [docs/API.md](docs/API.md#messages-scrolling-and-effects)).
 
 ---
 

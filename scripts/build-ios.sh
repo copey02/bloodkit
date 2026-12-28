@@ -228,7 +228,7 @@ if [[ "$ARCHIVE" -eq 1 ]]; then OPT+=(--symbols); DEBUG_INFO=(-g); fi
 "$BLOOD" build "$ENTRY" --release "${OPT[@]}" --target "$TARGET" --emit staticlib -o "$OUT_DIR/libapp.a"
 
 echo "[3/6] Compiling BloodKit Metal 3.1 + UIKit native host (0 warnings)..."
-HOST_FILES=(mac/bloodkit_metal.m ios/bloodkit_uikit.m mac/bloodkit_audio.m mac/bloodkit_net.m mac/bloodkit_dev.m)
+HOST_FILES=(mac/bloodkit_metal.m ios/bloodkit_uikit.m mac/bloodkit_audio.m mac/bloodkit_net.m mac/bloodkit_path.m mac/bloodkit_dev.m)
 # Check all host depfiles in one process. Bash 3.2's -nt loses subsecond changes.
 CACHED=""
 if [[ -n "$DEV" ]]; then
@@ -286,7 +286,7 @@ xcrun -sdk "$SDK" clang \
     -fobjc-arc -O2 -Wl,-dead_strip ${LTO_OBJ[@]+"${LTO_OBJ[@]}"} \
     "${HOST_OBJS[@]}" \
     "$OUT_DIR/libapp.a" \
-    -framework UIKit \
+    -framework Network -framework UIKit \
     -framework Foundation \
     -framework Metal \
     -framework QuartzCore \

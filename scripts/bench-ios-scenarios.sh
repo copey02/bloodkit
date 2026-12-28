@@ -66,7 +66,7 @@ BK="$WS/bloodkit"
 OBJ_BK="$TMP_DIR/obj_bk"
 mkdir -p "$OBJ_BK"
 pids=()
-for f in "$BK/mac/bloodkit_metal.m" "$BK/ios/bloodkit_uikit.m" "$BK/mac/bloodkit_audio.m" "$BK/mac/bloodkit_net.m" "$BK/mac/bloodkit_dev.m" "$BENCH_DIR/driver.m"; do
+for f in "$BK/mac/bloodkit_metal.m" "$BK/ios/bloodkit_uikit.m" "$BK/mac/bloodkit_audio.m" "$BK/mac/bloodkit_net.m" "$BK/mac/bloodkit_path.m" "$BK/mac/bloodkit_dev.m" "$BENCH_DIR/driver.m"; do
     xcrun --sdk "$SDK" clang -target "$TARGET" -std=c23 -fobjc-arc -O2 -Wall -Wextra -Werror \
         -I"$BK/mac" -c "$f" -o "$OBJ_BK/$(basename "$f" .m).o" &
     pids+=($!)
@@ -76,7 +76,7 @@ for p in "${pids[@]}"; do wait "$p"; done
 BK_APP="$TMP_DIR/IOSBenchBK.app"
 mkdir -p "$BK_APP"
 FW=()
-for f in UIKit Foundation Metal QuartzCore CoreText CoreGraphics ImageIO UniformTypeIdentifiers Security UserNotifications \
+for f in UIKit Network Foundation Metal QuartzCore CoreText CoreGraphics ImageIO UniformTypeIdentifiers Security UserNotifications \
          LocalAuthentication AVFoundation AVFAudio CoreVideo CoreMedia IOSurface; do
     FW+=(-framework "$f")
 done
