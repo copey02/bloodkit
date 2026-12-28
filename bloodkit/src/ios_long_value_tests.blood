@@ -366,14 +366,18 @@ test "ios long value: a badge stays beside the text at every text size" {
             let badge = long_value_box(badges)
             let end = w - (if kind >= 8u32 { 42.7 } else { 20.0 })
             let ok = badges.len() == 4u64 && badge.2 <= end + 1.0
-            // Below the first line's value it stands at the end, in the middle of the row
-            if text_scale >= 1.5 && (badge.2 < end - 8.0 || ((badge.1 + badge.3) * 0.5 - h * 0.5).abs() > 1.5) { ok = false }
+            // With the value below the text it stands at the start of that value's first line, under the title and the subtitle
+            if text_scale >= 1.5 {
+                let m = ios_compute_row_layout(mut ctx, t, w, h, false)
+                let above = m.title_lines.to_f32() * m.title_lh + m.sub_lines.to_f32() * m.sub_lh
+                if badge.0 < 18.0 || badge.2 > 20.0 + IOS_ROW_BADGE_W - 4.0 || badge.1 < above || badge.3 > h - 8.0 { ok = false }
+            }
             let letters = 0u64
             for i in 0..(text.len() / 4u64) {
                 let k = i * 4u64
                 letters = letters + 1u64
                 // No letter in the badge, past the end or out of the row
-                if text[k] < badge.2 && text[k + 2u64] > badge.0 { ok = false }
+                if text[k] < badge.2 && text[k + 2u64] > badge.0 && (text_scale < 1.5 || (text[k + 1u64] < badge.3 && text[k + 3u64] > badge.1)) { ok = false }
                 if text[k + 2u64] > end + 2.0 || text[k + 1u64] < 0.0 || text[k + 3u64] > h { ok = false }
             }
             if letters < 6u64 { ok = false }
@@ -385,6 +389,159 @@ test "ios long value: a badge stays beside the text at every text size" {
         assert(bad == 0u64)
         window_destroy(win)
     }
+}
+
+/// Draws a row with a red badge as high as it asks to be, and gives the glyphs of its badge, its title and its value (a row
+/// without a subtitle), and its height.
+priv fn badge_row(mut ctx: RenderContext, win: Window, t: IOSRowText, w: f32) -> (Vec<f32>, Vec<f32>, Vec<f32>, f32) needs { BkHost } {
+    ctx_begin_frame(mut ctx, win.handle, 1000.0, 2000.0, 2.0, true, 0.0, win.prefs)
+    let h = ios_list_row_height_for(mut ctx, t, w)
+    ios_list_row_of(mut ctx, "row", Rect.new(0.0, 0.0, w, h), t, "", Color.clear(), "star.fill", Color.rgb(1.0, 0.0, 0.0), false)
+    let badges: Vec<f32> = Vec.new()
+    let titles: Vec<f32> = Vec.new()
+    let values: Vec<f32> = Vec.new()
+    for g in ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].view_of() {
+        for v in [g.rect.x * 0.5, g.rect.y * 0.5, (g.rect.x + g.rect.z) * 0.5, (g.rect.y + g.rect.w) * 0.5] {
+            if g.color.x > 0.9 && g.color.y < 0.1 { badges.push(v) }
+            else if (g.color.w - ctx.palette.text_primary.a).abs() < 0.01 { titles.push(v) }
+            else if (g.color.w - ctx.palette.text_secondary.a).abs() < 0.01 { values.push(v) }
+        }
+    }
+    (move badges, move titles, move values, h)
+}
+
+@tag("metal")
+test "ios long value: a badge gets its own line when less than 40 points would remain" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Narrow badge", 1000.0, 2000.0))
+        let ctx = RenderContext.new(win.handle)
+        ctx.dynamic_type_override = 1.5
+        let t = IOSRowText.new("A", "", "12", false, false)
+        t.has_badge = true
+        for col in [40.0f32, 61.0, 62.0] {
+            let got = badge_row(mut ctx, win, t, col + 40.0)
+            assert(got.0.len() == 4u64 && got.1.len() > 0u64 && got.2.len() > 0u64)
+            let badge = long_value_box(got.0)
+            let value = long_value_box(got.2)
+            assert(long_value_box(got.1).3 <= badge.1)
+            assert(badge.2 <= 20.0 + col && value.2 <= 20.0 + col)
+            if col < 62.0 { assert(badge.3 <= value.1) } else { assert(badge.2 <= value.0) }
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "ios long value: a picture that the caller draws in the middle keeps its place" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Caller's picture", 1000.0, 2000.0))
+        let ctx = RenderContext.new(win.handle)
+        ctx.dynamic_type_override = 3.1
+        let t = IOSRowText.new("A", "", "3", false, false)
+        t.picture = 72.0
+        t.has_badge = true
+        let got = badge_row(mut ctx, win, t, 200.0)
+        assert(got.0.len() == 4u64 && got.1.len() == 4u64 && got.2.len() == 4u64)
+        // The picture is beside all of the text, in a row high enough for both
+        let picture = Rect.new(IOS_ROW_PICTURE_X, (got.3 - 72.0) * 0.5, 72.0, 72.0)
+        assert(picture.y >= 0.0)
+        for glyphs in [got.0.clone(), got.1.clone(), got.2.clone()] {
+            let b = long_value_box(glyphs)
+            assert(b.0 >= picture.x + picture.w && b.2 <= 182.0 && b.1 >= 0.0 && b.3 <= got.3)
+        }
+        // Nor do the title, the badge and the value touch each other
+        assert(long_value_box(got.1).3 <= long_value_box(got.0).1 && long_value_box(got.0).3 <= long_value_box(got.2).1)
+        // One that BloodKit draws goes above the text
+        assert(ios_compute_row_layout(mut ctx, t, 200.0, 1.0e6, true).art_above_h == 84.0)
+        assert(ios_compute_row_layout(mut ctx, t, 200.0, 1.0e6, false).art_above_h == 0.0)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "ios long value: at accessibility sizes a badge goes before the value below the text" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Badge before value", 1000.0, 2000.0))
+        let ctx = RenderContext.new(win.handle)
+        let bad = 0u64
+        // Short values and ones on more lines, from left to right and from right to left
+        for (title, value, from_right) in [
+            ("Title", "שלום\t", true), ("Persistence", "3 days", false), ("Persistence", IOS_LONG_VALUE, false),
+            ("האוניברסיטה", "שלום עולם", true), ("האוניברסיטה", "שלום עולם, זה טקסט ארוך שלום עולם, זה טקסט ארוך", true),
+            ("الاستقلالية", "3 مرحبا بالعالم", true), ("Persistence", "שלום עולם", true),
+        ] { for text_scale in [1.5f32, 1.65, 2.35, 3.1] { for w in [288.0f32, 361.0, 440.0] { for chevron in [false, true] {
+            ctx.dynamic_type_override = text_scale
+            let t = IOSRowText.new(title, "", value, false, chevron)
+            // The frame takes over the text size
+            ctx_begin_frame(mut ctx, win.handle, 1000.0, 2000.0, 2.0, true, 0.0, win.prefs)
+            let plain = ios_compute_row_layout(mut ctx, t, w, 1.0e6, false)
+            t.has_badge = true
+            let m = ios_compute_row_layout(mut ctx, t, w, 1.0e6, false)
+            let got = badge_row(mut ctx, win, t, w)
+            let end = w - (if chevron { 42.7 } else { 20.0 })
+            // The title has all the room it has without a badge, and as many lines
+            let ok = m.badge_by_value && !plain.badge_by_value && (m.title_col_w - (end - 20.0)).abs() < 0.1 && m.title_col_w == plain.title_col_w && m.title_lines == plain.title_lines
+            if (m.val_w - (m.title_col_w - IOS_ROW_BADGE_W)).abs() > 0.1 || got.0.len() != 4u64 || got.2.len() == 0u64 { ok = false }
+            let badge = long_value_box(got.0)
+            let first: Vec<f32> = Vec.new()
+            let line_top = got.3 - (got.3 - m.content_h) * 0.5 - m.val_lines.to_f32() * m.val_lh
+            for i in 0..(got.2.len() / 4u64) {
+                let k = i * 4u64
+                if (got.2[k + 1u64] + got.2[k + 3u64]) * 0.5 < line_top + m.val_lh { for j in 0..4u64 { first.push(got.2[k + j]) } }
+                if got.2[k] < 18.0 || got.2[k + 2u64] > end + 2.0 || got.2[k + 3u64] > got.3 { ok = false }
+            }
+            // Right before the first line, level with it and below the title
+            let line = long_value_box(first)
+            let gap = if from_right { badge.0 - line.2 } else { line.0 - badge.2 }
+            if first.len() == 0u64 || gap < 4.0 || gap > 18.0 { ok = false }
+            if badge.0 < 18.0 || badge.2 > end + 2.0 || badge.3 > got.3 { ok = false }
+            if badge.1 < line_top || badge.3 > line_top + m.val_lh || ((badge.1 + badge.3) * 0.5 - line_top - m.val_h * 0.5).abs() > 1.5 { ok = false }
+            if !ok {
+                std.sys.Stdio.eprintln("'${value}' text ${text_scale}, ${w} wide, chevron ${chevron}: badge ${badge.0}, ${badge.1} to ${badge.2}, ${badge.3}, first line ${line.0}, ${line.1} to ${line.2}, ${line.3} from ${line_top}, row ${got.3}, title ${m.title_col_w} for ${plain.title_col_w}")
+                bad = bad + 1u64
+            }
+        } } } }
+        assert(bad == 0u64)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "ios long value: a badge stays at the end without a value and at standard sizes" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Badge at the end", 1000.0, 2000.0))
+        let ctx = RenderContext.new(win.handle)
+        let bad = 0u64
+        for title in ["Persistence", "האוניברסיטה"] { for value in ["", "3 days"] { for text_scale in [1.0f32, 1.35, 1.49, 1.5, 2.35, 3.1] { for chevron in [false, true] {
+            if value.len() > 0u64 && text_scale >= 1.5 { continue }
+            ctx.dynamic_type_override = text_scale
+            let t = IOSRowText.new(title, "", value, false, chevron)
+            t.has_badge = true
+            // The frame takes over the text size
+            ctx_begin_frame(mut ctx, win.handle, 1000.0, 2000.0, 2.0, true, 0.0, win.prefs)
+            let m = ios_compute_row_layout(mut ctx, t, 361.0, 1.0e6, false)
+            let got = badge_row(mut ctx, win, t, 361.0)
+            let end = 361.0 - (if chevron { 42.7 } else { 20.0 })
+            // The text ends before the badge, and the badge before the value or the end of the row
+            let val_room = if value.len() > 0u64 { m.val_w + 16.0 } else { 0.0 }
+            let mid = end - (if value.len() > 0u64 { m.val_w } else { 0.0 }) - 12.0
+            let badge = long_value_box(got.0)
+            let ok = !m.stacked && !m.badge_by_value && got.0.len() == 4u64 && (m.title_col_w - (end - 20.0 - IOS_ROW_BADGE_W - val_room)).abs() < 0.1
+            if ((badge.0 + badge.2) * 0.5 - mid).abs() > 1.0 || ((badge.1 + badge.3) * 0.5 - got.3 * 0.5).abs() > 1.5 { ok = false }
+            if long_value_box(got.1).2 > badge.0 || (value.len() > 0u64 && long_value_box(got.2).0 < badge.2) { ok = false }
+            if !ok {
+                std.sys.Stdio.eprintln("'${title}' with '${value}' text ${text_scale}, chevron ${chevron}: badge ${badge.0}, ${badge.1} to ${badge.2}, ${badge.3} for ${mid}, row ${got.3}, title ${m.title_col_w}")
+                bad = bad + 1u64
+            }
+        } } } }
+        assert(bad == 0u64)
+        window_destroy(win)
+    }
+}
+
+test "ios long value: the first letter says which way a line runs" {
+    for s in ["\u{061C}-١٢٣", "שלום World", "3 مرحبا", "“שלום”", "🎉 שלום", "\u{0661} مرحبا"] { assert(text_runs_from_right(s)) }
+    for s in ["", "128", "3 days", "World שלום", "日本語 שלום", "Été", "— €5"] { assert(!text_runs_from_right(s)) }
 }
 
 /// Draws 8 rows with a badge and a value, one for each way to have a long value (1), a button (2) and a chevron (4), and says
@@ -447,15 +604,18 @@ priv fn badge_rows_wrong(mut host: IOSHostState, w: f32, text_scale: f32, art: L
             }
         }
         let badge = long_value_box(badges)
-        // One badge, in the middle of the row. At the accessibility sizes it is right before the button, the chevron or the row's end
+        // One badge, in the middle of the row. At the accessibility sizes it is at the start of the value below the text
         let end = if button_x > 0.0 { button_x - 10.0 } else { r.x + r.w - (if chevron { 42.7 } else { 20.0 }) }
-        if badges.len() != 4u64 || badge.2 > end + 1.0 || ((badge.1 + badge.3) * 0.5 - r.y - r.h * 0.5).abs() > 1.5 { ok = false }
-        if text_scale >= 1.5 && badge.2 < end - 8.0 { ok = false }
+        let big = text_scale >= 1.5
+        let badge_mid = (badge.1 + badge.3) * 0.5 - r.y
+        if badges.len() != 4u64 || badge.2 > end + 1.0 || (!big && (badge_mid - r.h * 0.5).abs() > 1.5) { ok = false }
+        let text_left = long_value_box(text).0
+        if big && ((badge.0 - text_left).abs() > 6.0 || badge.1 < r.y || badge.3 > r.y + r.h) { ok = false }
         // No letter in the badge, the button or the chevron, and none out of the row
         let letters = text.len() / 4u64
         for j in 0..letters {
             let k = j * 4u64
-            if text[k] < badge.2 && text[k + 2u64] > badge.0 { ok = false }
+            if text[k] < badge.2 && text[k + 2u64] > badge.0 && (!big || (text[k + 1u64] < badge.3 && text[k + 3u64] > badge.1)) { ok = false }
             if text[k + 2u64] > end + 2.0 || text[k + 1u64] < r.y || text[k + 3u64] > r.y + r.h { ok = false }
         }
         // 33 letters, 7 and 5 or 57; some fonts join a few of them, and below 1.5 a long value is cut off
@@ -480,6 +640,9 @@ test "ios long value: a badge has its place before a button, a chevron and a gra
                 let art: LongValueArt = if kind == 0u32 { .Nothing } else if kind == 1u32 { .Icon } else { .Picture(44.0) }
                 bad = bad + badge_rows_wrong(mut host, w, text_scale, art, split, editing)
             }
+        } } } }
+        for w in [320.0f32, 350.0, 375.0] { for text_scale in [1.5f32, 3.1] { for split in [false, true] { for editing in [false, true] {
+            bad = bad + badge_rows_wrong(mut host, w, text_scale, .Picture(72.0), split, editing)
         } } } }
         assert(bad == 0u64)
         window_destroy(host.win)
