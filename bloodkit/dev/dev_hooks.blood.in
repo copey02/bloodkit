@@ -32,6 +32,7 @@ pub struct UiDev {
     pub list_changes: u32
     /// The tree that the host has, see `dev_publish`
     pub tree: str
+    pub routes: str = ""
     /// Always empty here: the app's defaults stay as its real build left them
     pub store: str = ""
     pub offer: str = ""
@@ -93,27 +94,44 @@ pub fn ui_dev_open(mut rt: UiWindowRuntime, first: bool) needs { BkHost } {
 }
 
 pub fn ui_dev_follow(mut rt: UiWindowRuntime, mut gone: UiWindowRuntime) { ui_kept_follow(mut rt, mut gone) }
-pub fn ui_dev_restore(mut rt: UiWindowRuntime, plan: UiPlan, inp: UiFrameInputs) -> bool needs { BkHost } { ui_kept_restore(mut rt, plan, inp) }
+
+/// Drafts that haven't found their field yet: it is in a sheet that is closed again, or on a page that still loads.
+priv fn dev_waiting_texts(waiting: Vec<DevKept>) -> Vec<DevKept> {
+    let out: Vec<DevKept> = Vec.new()
+    for e in waiting { if e.key.starts_with("draft ") && e.text.len() > 0u64 { out.push(e.clone()) } }
+    out
+}
+
+/// After Quit, what has not gone back when the person first does something never does. After a save it is another matter: they
+/// go on with what they had begun, and open the sheet again to do so. So what was typed waits until its field comes.
+pub fn ui_dev_restore(mut rt: UiWindowRuntime, plan: UiPlan, inp: UiFrameInputs) -> bool needs { BkHost } {
+    if !rt.dev.on || rt.dev.waiting.len() == 0u64 || !kept_touched(inp) { return ui_kept_restore(mut rt, plan, inp) }
+    let texts = dev_waiting_texts(rt.dev.waiting)
+    let gives = ui_kept_restore(mut rt, plan, inp)
+    for e in texts { if kept_find(rt.dev.waiting, e.key) < 0i64 { rt.dev.waiting.push(e.clone()) } }
+    gives
+}
 pub fn ui_dev_feed(mut rt: UiWindowRuntime, mut next: UiFrameInputs) { ui_kept_feed(mut rt, mut next) }
 pub fn ui_dev_giving(rt: UiWindowRuntime) -> bool { ui_kept_giving(rt) }
 pub fn ui_dev_chrome(mut rt: UiWindowRuntime) { ui_kept_chrome(mut rt) }
 
+/// Writes down what the window shows. Not while something moves, for the last frame of that comes here too. But what was typed
+/// is written at once: the next save ends the app, and there are pages where something always moves.
+priv fn dev_write(mut rt: UiWindowRuntime, plan: UiPlan, moving: bool) needs { BkHost } {
+    if !rt.dev.keeps || (moving && rt.dev.written.len() > 0u64 && rt.dev.edited.len() == 0u64) { return }
+    dev_keep(mut rt, plan)
+    let json = std.json.encode(DevKeptState { kept: rt.dev.kept.clone() })
+    if json == rt.dev.written { return }
+    let b = std.bytes.of_str(json)
+    BkHost.dev_state_write(b.view_of())
+    rt.dev.written = json
+}
+
 pub fn ui_dev_rendered(mut rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, moving: bool, detail: bool, pushed: bool) needs { BkHost } {
     ui_kept_rendered(mut rt, plan, moving) // only in tests: nothing else here names a `store`
     if !rt.dev.on { return }
-    if rt.dev.keeps {
-        if rt.dev.waiting.len() > 0u64 { dev_scroll_on(mut rt) }
-        // While something moves nothing is kept: the last frame of it comes here too.
-        if !moving || rt.dev.written.len() == 0u64 {
-            dev_keep(mut rt, plan)
-            let json = std.json.encode(DevKeptState { kept: rt.dev.kept.clone() })
-            if json != rt.dev.written {
-                let b = std.bytes.of_str(json)
-                BkHost.dev_state_write(b.view_of())
-                rt.dev.written = json
-            }
-        }
-    }
+    if rt.dev.keeps && rt.dev.waiting.len() > 0u64 { dev_scroll_on(mut rt) }
+    dev_write(mut rt, plan, moving)
     dev_publish(mut rt, ctx, plan, moving)
     rt.dev.published = true
     if rt.dev.warns && !moving { dev_check_plan(mut rt.dev, plan, rt.platform, rt.state_gen, detail, pushed) }
@@ -130,7 +148,8 @@ pub fn ui_dev_note_selection(mut note: UiDevNote, sel: SelectionSet) { ui_kept_n
 
 // --- The control plane: what `bk inspect`, `bk a11y` and `bk act` see ---
 
-/// One control or text on screen. `ref` names it to `bk act`. Empty for what takes no input.
+/// One control or text on screen. `ref` names it to `bk act`. Empty for what takes no input. The host gives callers a short
+/// one in its place (`@e1`), and adds the window's own controls (see `dev/bk_dev_chrome.inc`).
 @derive(std.Json)
 pub struct DevNode {
     pub ref: str
@@ -204,7 +223,7 @@ pub struct DevSnapshot {
 
 priv fn dev_role(role: u32) -> str {
     let names = ["group", "button", "checkbox", "switch", "radio", "slider", "textbox", "textbox", "tab", "combobox", "spinbutton",
-                 "progressbar", "list", "text", "toolbar", "row", "heading"]
+                 "progressbar", "list", "text", "toolbar", "row", "heading", "link"]
     if role.to_u64() < names.len() { names[role.to_u64()].clone() } else { "group" }
 }
 
@@ -317,7 +336,12 @@ priv fn dev_text_rev(rt: UiWindowRuntime, id: str) -> u32 {
     0u32
 }
 
-/// How a hit region takes input: "" if `bk act` can't give it any.
+/// Whether a person can use it, so that `bk act click` can too.
+priv fn dev_is_control(role: u32) -> bool {
+    role == AX_ROLE_ROW || role == AX_ROLE_LINK || (role >= AX_ROLE_BUTTON && role <= AX_ROLE_STEPPER)
+}
+
+/// How a hit region takes input: "" if only a click reaches it.
 priv fn dev_hit_route(rt: UiWindowRuntime, hr: HitRegion, choices: Vec<DevChoice>) -> DevRoute {
     let id = dev_short_id(hr.id)
     let hash = fnv1a_u32(hr.id)
@@ -355,7 +379,7 @@ priv fn dev_add_hits(
         if vis.w <= 0.5 || vis.h <= 0.5 { continue }
         let text = ax_role_is_text(hr.role)
         let route = dev_hit_route(rt, hr, choices)
-        if !text && route.verb.len() > 0u64 {
+        if !text && (route.verb.len() > 0u64 || dev_is_control(hr.role)) {
             route.ref = dev_ref(snap, fnv1a_u32(hr.id))
             route.enabled = !hr.disabled
         }
@@ -501,6 +525,37 @@ pub fn dev_outline(tree: DevTree) -> str {
     out
 }
 
+/// The app's own id of what AppKit shows in the sidebar and the toolbar, where the host knows only its hash. It goes with the
+/// routes, as a `verb` that nothing takes.
+priv fn dev_name(mut routes: Vec<DevRoute>, id: str, native: str) {
+    routes.push(DevRoute { ref: "", id: id.clone(), verb: "name", enabled: true, kind: 0u32, a: fnv1a_u32(native), b: 0u32, c: 0u32, d: 0u32 })
+}
+
+priv fn dev_name_bar(mut routes: Vec<DevRoute>, page: UiPagePlan, prefix: str) {
+    for t in page.toolbar { dev_name(mut routes, "${prefix}${ui_key_id(t.id)}", "${prefix}${ui_key_id(t.id)}") }
+    if page.tabs is .Some(t) { dev_name(mut routes, ui_key_id(t.id), "${prefix}${ui_key_id(t.id)}") }
+}
+
+pub fn dev_names(plan: UiPlan) -> Vec<DevRoute> {
+    let out: Vec<DevRoute> = Vec.new()
+    let sections: Vec<str> = Vec.new()
+    for d in plan.destinations {
+        dev_name(mut out, d.id, d.id)
+        if d.sidebar_section.len() > 0u64 && !sections.contains(d.sidebar_section) { sections.push(d.sidebar_section.clone()) }
+    }
+    for s in sections { dev_name(mut out, "nav/${s}", "nav/${s}") }
+    dev_name(mut out, "nav/pinned", "nav/\u{1f}pinned")
+    if plan.sidebar.footer is .Some(f) { dev_name(mut out, ui_key_id(f.full_id), f.full_id) }
+    let di = ui_find_active_dest(plan, true)
+    if di < 0i64 { return out }
+    let dest = plan.destinations[di.to_u64()]
+    dev_name(mut out, "back", "__bk_ui_back")
+    dev_name(mut out, "search", "__bk_ui_search")
+    dev_name_bar(mut out, ui_mac_top_page(dest), "")
+    if dest.has_detail { dev_name_bar(mut out, dest.detail_page, "detail/") }
+    out
+}
+
 /// Gives the host what is on screen now. It answers `bk inspect` and `bk a11y` from that without a frame, and `bk act` once
 /// a frame that heard the input came by here.
 priv fn dev_publish(mut rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, moving: bool) needs { BkHost } {
@@ -508,19 +563,22 @@ priv fn dev_publish(mut rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, m
     if rt.platform == PLATFORM_MACOS {
         // All windows of the Mac read the same events. Without a surface they would be the first window's.
         for i in 0..snap.routes.len() { if snap.routes[i].d == 0u32 { snap.routes[i].d = ctx.handle.to_u32() } }
+        for n in dev_names(plan) { snap.routes.push(n.clone()) }
     }
     let json = std.json.encode(snap.tree)
+    let routes_json = std.json.encode(snap.routes)
     let busy = if rt.needs_settle { 1u32 } else { 0u32 }
-    if json == rt.dev.tree {
+    if json == rt.dev.tree && routes_json == rt.dev.routes {
         let none: [u8; 0] = []
         BkHost.dev_publish(ctx.handle, busy, none, none, none)
         return
     }
     let tree = std.bytes.of_str(json)
     let outline = std.bytes.of_str(dev_outline(snap.tree))
-    let routes = std.bytes.of_str(std.json.encode(snap.routes))
+    let routes = std.bytes.of_str(routes_json)
     BkHost.dev_publish(ctx.handle, busy, tree.view_of(), outline.view_of(), routes.view_of())
     rt.dev.tree = json
+    rt.dev.routes = routes_json
 }
 
 priv fn dev_take_scroll(mut rt: UiWindowRuntime) needs { BkHost } {
@@ -726,7 +784,10 @@ priv fn dev_step_record(rt: UiWindowRuntime, moving: bool, before: u64, sent: bo
 /// No message payload, control value or plan hash crosses this boundary.
 pub fn ui_dev_step(mut rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, moving: bool, before: u64, sent: bool, exhausted: bool) needs { BkHost } {
     if !rt.dev.on { return }
-    if !rt.dev.published { dev_publish(mut rt, ctx, plan, moving) }
+    if !rt.dev.published {
+        dev_write(mut rt, plan, moving)
+        dev_publish(mut rt, ctx, plan, moving)
+    }
     let step = dev_step_record(rt, moving, before, sent, exhausted)
     let b = std.bytes.of_str("BK_STEP ${std.json.encode(step)}")
     BkHost.dev_log(b.view_of())

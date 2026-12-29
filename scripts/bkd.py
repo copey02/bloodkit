@@ -46,9 +46,10 @@ def exit_code(value) -> int:
 def run_control(argv: list[str], cwd: str, env: dict[str, str]) -> tuple[int, str, str] | None:
     """(code, stdout, stderr), or None when bin/bk has to answer."""
     root = workspace_root(cwd)
-    if root is None or (argv[0] == "act" and argv[1:2] not in (["tap"], ["type"], ["scroll"])):
-        return None
     import bk_dev_ctl
+    # A recording writes files and has notes for stderr
+    if root is None or (argv[0] == "act" and (argv[1] if argv[1:] else "") not in bk_dev_ctl.VERBS) or any(a.startswith("--record") for a in argv):
+        return None
     words = argv[:2] if argv[0] == "act" else argv[:1]
     try:
         return 0, bk_dev_ctl.run(words + ["--root", root] + argv[len(words):], root, env), ""

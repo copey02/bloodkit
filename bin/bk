@@ -32,20 +32,30 @@ In the BloodKit repository, name the app: bk dev mac --app examples/rows100k
 The app's name, bundle id and so on come from its bk.json. Options win over it.
 Options: --app DIR, --name NAME, --bundle-id ID, --accent RRGGBB[,DARK_RRGGBB],
          --bloodkit DIR (build with the BloodKit clone in DIR, and look for saves there too),
-         --once, --release, --reset-state
+         --once, --release,
+         --reset-state (forget the page, the scroll positions and what was typed; otherwise a save keeps them,
+                        except what is in password fields)
          --background (mac default: launch without stealing focus, BK_BACKGROUND=1),
          --foreground (mac: let the app come to the front)
 Only ios: --udid SIMULATOR, --background-audio (declare the audio background mode),
           --framework NAME, --resource PATH (both can repeat)
 EOF
         inspect|a11y|act) cat <<'EOF' ;;
-Usage: bk a11y                         What is on screen, as an outline with a ref for each control
+Usage: bk a11y [--json]                What is on screen, as an outline with a ref for each control
        bk inspect [ID|REF]             The same as JSON, with places, sizes and scroll positions
-       bk act tap ID|REF               Press a button, row, switch or tab
-       bk act type ID|REF TEXT [--submit]   Put TEXT in a field, in place of what it has
+       bk act tap TARGET               Press a button, row, switch or tab
+       bk act type TARGET TEXT [--submit]   Put TEXT in a field, in place of what it has
        bk act scroll LIST ROW          Put a row at the top, counted from 0. Or --by POINTS
+       bk act click TARGET [--right|--double]   Mac: a real press of the mouse in the middle of it
+       bk act drag TARGET TO [--before|--after] Mac: drag a row or card to another one, or to nav/pinned
+       bk act --record OUT.png [--mp4 [OUT.mp4]] click TARGET   Mac: any of these, and the frames that it changed
 They work on the app that 'bk dev' runs, which stays in the background. 'bk act' returns once the app has drawn the
-result, and with --show it prints the new outline too.
+result, and with --show it prints the new outline too. TARGET is a ref (@e4), an id, or a label that only one control has.
+On the Mac the sidebar and the toolbar are there too. A click fails when something else is in the way, as for a hand.
+--record writes one PNG with the time under each frame, and prints JSON: frames_captured, frames_changed, frames_shown,
+duration_ms, last_change_ms, sheet_path, mp4_path and capture_mode: "sck" (ScreenCaptureKit), or with a note that says why
+"broker" (blood-visual, if this Mac has it) or "window-backing". BK_RECORD_CAPTURE=sck|broker|window allows one alone, and
+BK_VISUAL_BROKER=0 leaves the broker out.
 Options: --platform mac|ios, --app PACKAGE (if several apps run)
 EOF
         build|run) cat <<'EOF' ;;
@@ -85,6 +95,13 @@ windows, takes no focus and gets an empty home folder.
   --duo-udid UDID   only ios: this one as well
   --baseline DIR    only mac: compare with the pictures in DIR, and show in build/look/mac/diff which pixels changed.
                     The exit code is 1 if any did. If DIR has none, this run's become the baseline.
+  --record [SECS]   only mac: how the app moves, and not how it looks. Records the window while the app starts, up to 60 times
+                    a second, until nothing moves (or for SECS seconds), and puts every frame that changed in one PNG with its
+                    time: build/look/motion-mac.png. Prints JSON: sheet_path, capture_mode, frames_captured, frames_changed,
+                    frames_shown, duration_ms, last_change_ms, and a note if anything was not as it should be
+  --act ACTION      with --record: do this and record that instead of the start. ACTION is what comes after 'bk act', as in
+                    --act 'click "Toggle Inspector"'. Can repeat; each waits until the one before has come to rest
+  --mp4 [FILE.mp4]  with --record: write a movie too, beside the picture or in FILE.mp4
   --release         optimize as a release does; slower to build
 For iOS, BK_SIMCTL_TIMEOUT sets the timeout in seconds (45 by default, 90 for bootstatus).
 BK_LOOK_LOCK_WAIT sets how long to wait for a busy simulator (10 seconds by default, 0 to fail immediately).
@@ -106,6 +123,7 @@ It looks at the app as it first starts, and after one press of each bar button a
 app's messages are handled, but no effect is carried out: nothing is saved, loaded or sent.
   --json    the whole report as JSON
   --notes   also contrast that Apple's own colours have
+  --bloodkit DIR   audit the app with the BloodKit clone in DIR
 The exit code is 0 without faults, 1 with some, and 2 if the audit could not run. In the BloodKit repository the app is
 examples/rows100k unless you name another one: bk audit --app examples/log
 
@@ -123,7 +141,6 @@ By default it works offline and replaces any older archive with the same name.
   --build N              the build number, higher than in your last upload
   --icon FILE            your app icon: a PNG of 1024x1024 pixels without transparency, or a .icon from Icon Composer
   --entitlements FILE    a property list to sign the app with
-  --bloodkit DIR   audit the app with the BloodKit clone in DIR
   --out-dir DIR          build/ in the workspace without it
   --privacy-manifest FILE  merge your privacy plist with BloodKit's required API reasons
   --uses-non-exempt-encryption  set ITSAppUsesNonExemptEncryption to true
@@ -307,6 +324,10 @@ ask_bk_app() {
 
 need_workspace() {  # need_workspace [KIT]: with one, as from --bloodkit, the workspace needs no BloodKit of its own
     find_workspace || die "no workspace.blood in this folder or above it. Go to your app or the BloodKit repository first, or make an app with 'bk new'."
+    if [[ -z "$KIT$LOCKED" && -n "${1:-}" && -f "$BK_HOME/scripts/bk_app.py" ]]; then
+        KIT="$1" SCRIPTS="$BK_HOME/scripts"
+        return
+    fi
     if [[ -z "$KIT" ]]; then
         # An app that takes BloodKit from Git has neither its folder nor its scripts. This bk brings the scripts.
         [[ -n "$LOCKED" ]] \
@@ -324,10 +345,6 @@ need_workspace() {  # need_workspace [KIT]: with one, as from --bloodkit, the wo
 # revision, and the app's package.lock may name another one.
 check_clone() {  # check_clone <command>
     local head="" problem
-    if [[ -z "$KIT$LOCKED" && -n "${1:-}" && -f "$BK_HOME/scripts/bk_app.py" ]]; then
-        KIT="$1" SCRIPTS="$BK_HOME/scripts"
-        return
-    fi
     if [[ "$(git -C "$BK_HOME" rev-parse --show-toplevel 2>/dev/null)" == "$BK_HOME" ]]; then
         head="$(git -C "$BK_HOME" rev-parse HEAD 2>/dev/null || true)"
     fi
@@ -382,13 +399,14 @@ cmd_dev() {
 }
 
 cmd_ctl() {  # cmd_ctl inspect|a11y|act <arguments>
-    need_workspace; need_script bk_dev_ctl.py
-    local verb=()
+    need_workspace none; need_script bk_dev_ctl.py  # nothing is built
     if [[ "$1" == act ]]; then
-        case "${2:-}" in tap|type|scroll) ;; *) misuse "say tap, type or scroll after act." act ;; esac
-        verb=("$2"); set -- "$1" "${@:3}"
+        case "${2:-}" in
+            tap|type|scroll|click|drag|--record|--record=*|--mp4|--mp4=*) ;;
+            *) misuse "say tap, type, scroll, click or drag after act." act ;;
+        esac
     fi
-    exec /usr/bin/python3 -B "$SCRIPTS/bk_dev_ctl.py" "$1" ${verb[@]+"${verb[@]}"} --root "$ROOT" "${@:2}"
+    exec /usr/bin/python3 -B "$SCRIPTS/bk_dev_ctl.py" --root "$ROOT" "$@"
 }
 
 cmd_build() {
@@ -401,6 +419,7 @@ cmd_build() {
         *) misuse "'$platform' is no platform. Use mac or ios." "$verb" ;;
     esac
     for arg in "$@"; do
+        if [[ "$flag" == --mp4 && "$arg" != *.mp4 ]]; then flag=""; fi  # its file can be left out
         if [[ -n "$flag" ]]; then
             case "$flag" in
                 --bloodkit) [[ -n "$arg" ]] || break; local_kit="$arg"; flag=""; continue ;;
@@ -408,7 +427,7 @@ cmd_build() {
             esac
             args+=("$arg")
             case "$flag" in
-                --app|--icon|--out|--out-dir|--baseline|--entitlements|--resource|--privacy-manifest) case "$arg" in /*|"") ;; *) arg="$PWD/$arg" ;; esac ;;
+                --app|--icon|--out|--out-dir|--mp4|--baseline|--entitlements|--resource|--privacy-manifest) case "$arg" in /*|"") ;; *) arg="$PWD/$arg" ;; esac ;;
             esac
             full+=("$arg"); flag=""
             continue
@@ -429,6 +448,9 @@ cmd_build() {
             --baseline)
                 [[ "$verb$platform" == lookmac ]] || misuse "--baseline is only for 'bk look mac'." "$verb"
                 flag="$arg" ;;
+            --record|--record=*|--mp4|--mp4=*|--act)
+                [[ "$verb$platform" == lookmac ]] || misuse "${arg%%=*} is only for 'bk look mac'." "$verb"
+                case "$arg" in --act|--mp4) flag="$arg" ;; esac ;;
             --device) device=1 ;;
             --sim) device=0 ;;
             --background)
@@ -532,6 +554,7 @@ cmd_audit() {
     case " $* " in *" --store "*) cmd_audit_store "$@" ;; esac
     for arg in "$@"; do
         if [[ "$flag" == --engine ]]; then args+=("$arg"); flag=""; continue; fi
+        if [[ "$flag" == --bloodkit ]]; then local_kit="$arg"; flag=""; continue; fi
         if [[ -n "$flag" ]]; then own_app="$arg"; flag=""; continue; fi
         case "$arg" in
             --app|--bloodkit) flag="$arg" ;;
@@ -540,6 +563,7 @@ cmd_audit() {
             *) misuse "'bk audit' doesn't know '$arg'." audit ;;
         esac
     done
+    [[ "$flag" != --bloodkit ]] || misuse "--bloodkit needs the folder of a BloodKit clone." audit
     [[ -z "$flag" ]] || misuse "--app needs the app's folder." audit
     if [[ -f "$own_app/bk.json" && -x "$own_app/bin/bk" ]]; then
         cd "$own_app"
@@ -562,7 +586,6 @@ cmd_audit() {
             ask_bk_app settings "$ROOT" mac "$ROOT" || exit 1
             [[ "${ANSWER[0]:-}" == --app ]] || die "say which app to audit with --app."
             own_app="${ANSWER[1]}"
-        if [[ "$flag" == --bloodkit ]]; then local_kit="$arg"; flag=""; continue; fi
         fi
     fi
     exec "$SCRIPTS/audit.sh" --app "$own_app" ${args[@]+"${args[@]}"}
@@ -571,7 +594,6 @@ cmd_audit() {
 blood_check() { (cd "$ROOT" && blood check --all-errors ${BK_CAPTURE:+--json} "$@"); }
 
 blood_test() { (cd "$ROOT" && blood test ${BK_CAPTURE:+--json} "$@"); }
-    [[ "$flag" != --bloodkit ]] || misuse "--bloodkit needs the folder of a BloodKit clone." audit
 
 app_package() {
     local pkg="" p

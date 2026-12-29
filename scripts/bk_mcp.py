@@ -42,9 +42,10 @@ STRING, BOOL, INT = typed("string"), typed("boolean"), typed("integer")
 TOOLS = [
     {"name": "bk_observe", "description": "Outline of the running dev app (role, id, ref, label, value) and any build error.",
      "inputSchema": schema({"target": STRING, "delta": BOOL})},
-    {"name": "bk_act", "description": "Tap, type or scroll the running dev app; waits for the resulting frame.",
-     "inputSchema": schema({"verb": typed("string", "tap", "type", "scroll"), "target": STRING, "text": STRING,
-                            "submit": BOOL, "row": INT, "by": typed("number"), "show": BOOL, "delta": BOOL},
+    {"name": "bk_act", "description": "Tap, type, scroll, click or drag in the running dev app by ref, id or label; waits for the resulting frame.",
+     "inputSchema": schema({"verb": typed("string", *bk_dev_ctl.VERBS), "target": STRING, "text": STRING,
+                            "submit": BOOL, "row": INT, "by": typed("number"), "to": STRING, "right": BOOL, "double": BOOL,
+                            "show": BOOL, "delta": BOOL},
                            "verb", "target")},
     {"name": "bk_verify", "description": "Run bk verify for changed paths; returns the compact JSON verdict.",
      "inputSchema": schema({"mode": typed("string", "fast", "full"), "budget_ms": INT, "strict": BOOL})},
@@ -119,9 +120,9 @@ class Server:
             raise Problem(str(failure))
         return text + ("\nBUILD ERROR\n" + error if error else "")
 
-    def act(self, verb, target, text="", submit=False, row=None, by=None, show=False, delta=False):
-        if verb not in ("tap", "type", "scroll"):
-            raise Problem("verb is tap, type or scroll")
+    def act(self, verb, target, text="", submit=False, row=None, by=None, to="", right=False, double=False, show=False, delta=False):
+        if verb not in bk_dev_ctl.VERBS:
+            raise Problem("verb is " + ", ".join(bk_dev_ctl.VERBS[:-1]) + " or " + bk_dev_ctl.VERBS[-1])
         more = {"verb": verb, "target": target, "show": bool(show or delta)}
         if verb == "type":
             more.update(text=text, submit=bool(submit))
@@ -129,6 +130,12 @@ class Server:
             if (row is None) == (by is None) or row is not None and row < 0:
                 raise Problem("scroll takes a row from 0, or by (points), one of the two")
             more.update(row=-1 if row is None else row, by=by or 0.0)
+        if verb == "click":
+            more.update(right=bool(right), double=bool(double))
+        if verb == "drag":
+            if not to:
+                raise Problem("drag takes a target and where it goes, to")
+            more.update(to=to, timeout=bk_dev_ctl.DRAG_TIMEOUT)
         try:
             head, body = self.ask("act", **more)
         except (bk_dev_ctl.Failed, bk_dev_ctl.Usage) as failure:

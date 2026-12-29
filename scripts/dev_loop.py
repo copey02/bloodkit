@@ -14,6 +14,7 @@ failures and restarts doesn't matter.
 import argparse, fcntl, glob, json, os, plistlib, re, signal, stat, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bk_dev_ctl
 from bk_app import Stop, Workspace, app_settings, ignore_in_git, kit_folder, private_folder, read
 
 # Resolved last, so that an app whose scripts/ is a link keeps its own root.
@@ -278,6 +279,10 @@ class SimulatorApp:
 # --- The loop ---
 
 class Loop:
+    FOLDER = "%s-%s"        # in build/.dev, for the platform and the package
+    NAME = "dev.sh %s"
+    app_env = {}            # what else the app finds in its environment
+
     def __init__(self, opts):
         self.given = opts       # as typed; the rest comes from the run script, which may change
         self.opts = opts = argparse.Namespace(**vars(opts))
@@ -285,7 +290,7 @@ class Loop:
         self.app_dir = choose_app(opts, self.workspace.members)
         if not os.path.exists(os.path.join(self.workspace.kit_source, "dev", "dev_hooks.blood.in")):
             raise Stop("this workspace's BloodKit has no dev code (bloodkit/dev). Update it.")
-        self.dir = os.path.join(ROOT, "build", ".dev", "%s-%s" % (opts.platform, self.workspace.members[self.app_dir]))
+        self.dir = os.path.join(ROOT, "build", ".dev", self.FOLDER % (opts.platform, self.workspace.members[self.app_dir]))
         self.copy = os.path.join(self.dir, "copy")
         self.state = os.path.join(self.dir, "state")
         self.files, self.state_files = Folder(self.dir), Folder(self.state)
@@ -300,6 +305,7 @@ class Loop:
         self.state_files.remove("error.txt")
         if opts.reset_state:
             self.state_files.remove("state.json")
+            self.state_files.remove("refs.json")
         self.device = MacApp(opts) if opts.platform == "mac" else SimulatorApp(opts)
 
     def keep_inside(self):
@@ -327,8 +333,8 @@ class Loop:
         try:
             fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise Stop("dev.sh %s already runs for this app (process %s). Stop it with Ctrl+C in its terminal."
-                       % (self.opts.platform, self.files.read("lock").strip() or "unknown"))
+            raise Stop("%s already runs for this app (process %s). Stop it with Ctrl+C in its terminal."
+                       % (self.NAME % self.opts.platform, self.files.read("lock").strip() or "unknown"))
         self.lock_file.truncate(0)
         self.lock_file.write("%d\n" % os.getpid())
         self.lock_file.flush()
@@ -399,12 +405,11 @@ class Loop:
             return False
         took = time.monotonic() - started
         try:
-            self.device.stop()
-            self.app = None
+            self.stop_app()
             self.state_files.remove("ready")
             self.state_files.remove("error.txt")
             self.log_read = 0
-            env = {"BK_DEV_DIR": self.state, "BK_DEV_PID": str(os.getpid())}
+            env = {"BK_DEV_DIR": self.state, "BK_DEV_PID": str(os.getpid()), **self.app_env}
             if os.environ.get("BK_DEV_WARN"):
                 env["BK_DEV_WARN"] = os.environ["BK_DEV_WARN"]
             self.files.remove("app.log")
@@ -416,6 +421,20 @@ class Loop:
             say("could not start the app: %s" % e)
             return False
         return self.wait_for_frame(started, took, seen)
+
+    def stop_app(self):
+        """Ends the app. Before that it writes down what was typed last, unless it hangs."""
+        if self.app and self.state_files.has("ready"):
+            try:
+                control = bk_dev_ctl.Control(self.state_files.fd)
+                try:
+                    control.ask("flush", timeout=0.5, queue=False)
+                finally:
+                    control.close()
+            except (bk_dev_ctl.Failed, OSError, ValueError, KeyError):
+                pass
+        self.device.stop()
+        self.app = None
 
     def bundle(self):
         out = os.path.join(self.copy, "build")
@@ -503,7 +522,7 @@ class Loop:
     def close(self):
         if self.build:
             end_group(self.build.pid)
-        self.device.stop()
+        self.stop_app()
         self.files.remove("build.pid")
         self.state_files.remove("error.txt")
 

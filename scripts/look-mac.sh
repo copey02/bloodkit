@@ -4,11 +4,17 @@
 # writes none of your data. Needs no Screen Recording permission.
 #
 #   ./scripts/look-mac.sh --app examples/log --name Log --bundle-id dev.bloodkit.log [--scene NAME] [--out FILE.png] [--baseline DIR]
+#
+# With --record it shows how the app moves instead: see look_record.py.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 die() { echo "bk look: $1" >&2; exit 1; }
 misuse() { echo "bk look: $1" >&2; echo "Run 'bk look --help' to see how to use it." >&2; exit 2; }
+
+for arg in "$@"; do
+    case "$arg" in --record|--record=*) exec /usr/bin/python3 -B "$ROOT/scripts/look_record.py" "$@" ;; esac
+done
 
 NAME=BloodKitApp SCENE="" OUT="" OUT_ROOT="$ROOT/build" BASE="" RELEASE=0 BUILD=()
 while [[ $# -gt 0 ]]; do
@@ -17,6 +23,7 @@ while [[ $# -gt 0 ]]; do
         --scene|--out|--out-dir|--baseline|--app|--entry|--name|--bundle-id|--accent)
             if [[ -z "${2:-}" || "$2" == --* ]]; then misuse "$1 requires a value."; fi
             if [[ "$2" == *[[:cntrl:]]* ]]; then misuse "$1 must not contain line breaks or other control characters."; fi ;;
+        --act|--mp4|--mp4=*) misuse "$1 goes with --record." ;;
         *) misuse "it doesn't know '$1'." ;;
     esac
     case "$1" in
