@@ -1,0 +1,335 @@
+namespace bloodkit
+
+/// All time is relative to epoch_s. Keychain calls bypass Effects, so inject
+/// env.keychain explicitly in tests of code that normally calls BkHost.
+pub struct UiMockEnv {
+    pub epoch_s: f64 = 0.0
+    clock: UiClock = UiClock.fixed(0.0, 0i64)
+    pub now_ms: u64 = 0u64
+    pub online: bool = true
+    pub save_error: str = ""
+    pub files: Map<str, str> = Map.new()
+    pub defaults: Map<str, str> = Map.new()
+    pub keychain: Map<str, str> = Map.new()
+    pub http: Map<str, NetResult> = Map.new()
+}
+
+pub fn UiMockEnv.respond(mut env: UiMockEnv, url: str, status: u32, body: str) {
+    env.http.insert(url.clone(), NetResult { key: "", ok: status >= 200u32 && status < 300u32,
+        status, body: body.clone(), error: "", from_cache: false })
+}
+
+pub struct UiSimTimer<M> {
+    key: str
+    due: u64
+    interval: u64
+    msg: M
+}
+
+/// Immediate replies are delivered on the next draw. Other host commands
+/// remain inspectable in cmds. Message slots are callbacks, never eager sends.
+pub struct UiSim<M> {
+    pub env: UiMockEnv
+    pub cmds: Vec<UiEffectCmd> = Vec.new()
+    pub timers: Vec<UiSimTimer<M>> = Vec.new()
+    pub history: Vec<UiUndoMsgEntry<M>> = Vec.new()
+    pub cursor: u64 = 0u64
+    pub notice: str = ""
+    pub answer: Option<M> = .None
+}
+
+pub fn UiSim.exec<M: std.Clone + std.Storable>(mut sim: UiSim<M>, move fx: Effects<M>, mut next: UiFrameInputs) {
+    for c in move fx.cmds {
+        let k = c.kind
+        if k == UI_FX_SAVE_DATA {
+            let ok = sim.env.save_error == ""
+            if ok { sim.env.files.insert(c.b.clone(), c.c.clone()) }
+            next.storage.saves.push(DataSaveResult { key: c.a.clone(), ok, error: sim.env.save_error.clone() })
+        } else if k == UI_FX_LOAD_DATA {
+            let res = DataLoadResult { key: c.a.clone(), state: .Missing, text: "", error: "" }
+            if sim.env.files.get_cloned(c.b) is .Some(text) {
+                res.state = if text == "" { .Empty } else { .Ok }
+                res.text = move text
+            }
+            next.storage.reads.push(move res)
+        } else if k == UI_FX_SAVE_JSON {
+            sim.env.files.insert(c.a.clone(), c.b.clone())
+        } else if k == UI_FX_DEFAULTS_SET {
+            sim.env.defaults.insert(c.a.clone(), c.b.clone())
+        } else if k == UI_FX_LOAD_JSON {
+            if sim.env.files.get_cloned(c.b) is .Some(value) {
+                next.loaded_data.push(UiKeyedStr { key: c.a.clone(), value })
+            }
+        } else if k == UI_FX_DEFAULTS_GET {
+            if sim.env.defaults.get_cloned(c.b) is .Some(value) {
+                next.loaded_defaults.push(UiKeyedStr { key: c.a.clone(), value })
+            }
+        } else if k == UI_FX_NET_GET || k == UI_FX_NET_POST_JSON || k == UI_FX_NET_CANCEL {
+            for i in 0..next.net_results.len() {
+                if next.net_results[i].key == c.a {
+                    let _ = next.net_results.remove(i) ?? return
+                    break
+                }
+            }
+            if k != UI_FX_NET_CANCEL {
+                let res = NetResult { key: "", ok: false, status: 0u32, body: "", error: "unscripted URL", from_cache: false }
+                if !sim.env.online { res.error = "offline" }
+                else if sim.env.http.get_cloned(c.b) is .Some(reply) { res = move reply }
+                res.key = c.a.clone()
+                next.net_results.push(move res)
+            }
+        } else if k == UI_FX_UNDO {
+            sim.history.truncate(sim.cursor)
+            sim.history.push(UiUndoMsgEntry { action_id: 0u32, undo_msg: fx.msgs[c.msg_idx_a.to_u64()].clone(),
+                redo_msg: fx.msgs[c.msg_idx_b.to_u64()].clone() })
+            sim.cursor = sim.cursor + 1u64
+        } else if k == UI_FX_NOTICE || k == UI_FX_CONFIRM || k == UI_FX_CONFIRM_DESTRUCT {
+            if k == UI_FX_NOTICE { sim.notice = c.a.clone() }
+            sim.answer = .None
+            if c.msg_idx_a >= 0i64 { sim.answer = .Some(fx.msgs[c.msg_idx_a.to_u64()].clone()) }
+        } else if k == UI_FX_TIMER_AFTER || k == UI_FX_TIMER_CANCEL || k == UI_FX_REPEAT_EVERY || k == UI_FX_REPEAT_STOP {
+            let repeat = k == UI_FX_REPEAT_EVERY || k == UI_FX_REPEAT_STOP
+            for i in 0..sim.timers.len() {
+                if sim.timers[i].key == c.a && (sim.timers[i].interval > 0u64) == repeat {
+                    let _ = sim.timers.remove(i) ?? return
+                    break
+                }
+            }
+            if k == UI_FX_TIMER_AFTER || k == UI_FX_REPEAT_EVERY {
+                sim.timers.push(UiSimTimer { key: c.a.clone(), due: sim.env.now_ms + c.u.to_u64(),
+                    interval: if repeat { c.u.to_u64() } else { 0u64 }, msg: fx.msgs[c.msg_idx_a.to_u64()].clone() })
+            }
+        }
+        sim.cmds.push(move c)
+    }
+}
+
+pub struct UiTestHarness<D, W, M> {
+    pub data: D
+    pub win: W
+    pub plan: UiPlan
+    pub sim: UiSim<M>
+    pub platform: u32 = PLATFORM_MACOS
+    pub compact: bool = false
+    pub in_background: bool = false
+    rev: u32 = 0u32
+    draw: fn(mut D, mut W, mut App<M>) -> ()
+    on: fn(mut D, mut W, move M, mut Effects<M>) -> ()
+}
+
+pub fn UiTestHarness.new<D, W, M: std.Clone + std.Storable>(
+    draw: fn(mut D, mut W, mut App<M>) -> (), on: fn(mut D, mut W, move M, mut Effects<M>) -> (),
+    move data: D, move win: W
+) -> UiTestHarness<D, W, M> {
+    UiTestHarness { data, win, plan: UiPlan.new(), sim: UiSim { env: UiMockEnv {} }, draw, on }
+}
+
+pub fn UiTestHarness.start<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
+    let inp = UiFrameInputs.empty()
+    inp.is_startup = true
+    h.frame(move inp)
+}
+
+pub fn UiTestHarness.frame<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, move inp: UiFrameInputs) {
+    h.pump(move inp, .None)
+}
+
+fn UiTestHarness.pump<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, move inp: UiFrameInputs, move msg: Option<M>) {
+    let q = UiMsgQueue.new<M>()
+    if msg is .Some(m) { q.ready.push(move m) }
+    let keys: Set<str> = Set.new()
+    let clock = h.sim.env.clock.clone()
+    clock.now_s = h.sim.env.epoch_s + h.sim.env.now_ms.to_f64() / 1000.0
+    for pass in 0..8 {
+        inp.clock = clock.clone()
+        inp.is_online = h.sim.env.online
+        inp.platform = h.platform
+        inp.is_compact = h.compact
+        inp.in_background = h.in_background
+        inp.shown_dest_id = h.plan.active_dest_id.clone()
+        let app = App.new<M>(move inp)
+        let draw_fn = h.draw; draw_fn(mut h.data, mut h.win, mut app)
+        let pending = ui_input_messages(mut q, mut keys, mut app)
+        h.plan = move app.plan
+        if !app.binding_changed && pending.len() == 0u64 { return }
+        inp = UiFrameInputs.empty()
+        while pending.pop_front() is .Some(m) {
+            let fx = Effects.with_clock<M>(clock.clone())
+            let on_fn = h.on; on_fn(mut h.data, mut h.win, move m, mut fx)
+            h.sim.exec(move fx, mut inp)
+        }
+    }
+    assert(false)
+}
+
+/// Fire in deadline order, breaking ties by insertion order. A callback
+/// can cancel or replace the next tick before the clock advances again.
+pub fn UiTestHarness.advance<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, ms: u64) {
+    let end = h.sim.env.now_ms + ms
+    let fired = 0u64
+    loop {
+        let idx = h.sim.timers.len()
+        let due = end
+        for i in 0..h.sim.timers.len() {
+            let at = h.sim.timers[i].due
+            if at < due || (at == due && idx == h.sim.timers.len()) { due = at; idx = i }
+        }
+        if idx == h.sim.timers.len() { break }
+        fired = fired + 1u64
+        assert(fired <= 10000u64)
+        h.sim.env.now_ms = due
+        let timer = h.sim.timers[idx].clone()
+        if timer.interval == 0u64 {
+            let _ = h.sim.timers.remove(idx) ?? return
+        } else { h.sim.timers[idx].due = due + timer.interval }
+        h.pump(UiFrameInputs.empty(), .Some(move timer.msg))
+    }
+    h.sim.env.now_ms = end
+    h.frame(UiFrameInputs.empty())
+}
+
+pub fn UiTestHarness.undo<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
+    assert(h.sim.cursor > 0u64)
+    h.sim.cursor = h.sim.cursor - 1u64
+    let m = h.sim.history[h.sim.cursor].undo_msg.clone()
+    h.pump(UiFrameInputs.empty(), .Some(move m))
+}
+
+pub fn UiTestHarness.redo<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
+    assert(h.sim.cursor < h.sim.history.len())
+    let m = h.sim.history[h.sim.cursor].redo_msg.clone()
+    h.sim.cursor = h.sim.cursor + 1u64
+    h.pump(UiFrameInputs.empty(), .Some(move m))
+}
+
+pub fn UiTestHarness.accept<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
+    let answer = std.mem.take(mut h.sim.answer)
+    assert(answer is .Some(_))
+    h.pump(UiFrameInputs.empty(), move answer)
+}
+
+pub fn UiTestHarness.tap<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, id: str) {
+    let inp = UiFrameInputs.empty()
+    inp.clicked_id = id.clone()
+    h.frame(move inp)
+}
+
+pub fn UiTestHarness.open_sheet<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, button: str) {
+    h.tap(button)
+    assert(h.plan.sheet.open)
+}
+
+pub fn UiTestHarness.confirm_sheet<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
+    assert(h.plan.sheet.open && h.plan.sheet.has_confirm && h.plan.sheet.confirm_enabled)
+    let id = h.plan.sheet.confirm_id.clone()
+    h.tap(id)
+}
+
+pub fn UiTestHarness.cancel_sheet<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
+    assert(h.plan.sheet.open && h.plan.sheet.cancel_id != "")
+    let id = h.plan.sheet.cancel_id.clone()
+    h.tap(id)
+}
+
+pub fn UiTestHarness.select_row<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, list: str, id: str) {
+    h.tap("${list}::${id}")
+}
+
+pub fn UiTestHarness.type_text<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, id: str, text: str) {
+    let inp = UiFrameInputs.empty()
+    h.rev = h.rev + 1u32
+    inp.text_evs.push(UiTextInputEv { id_hash: fnv1a_u32(id), text: text.clone(), submitted: false, edit_rev: h.rev })
+    h.frame(move inp)
+}
+
+pub fn UiTestHarness.toggle<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, id: str, value: bool) {
+    let inp = UiFrameInputs.empty()
+    inp.ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(id), kind: NCTL_KIND_SWITCH,
+        int_val: if value { 1i64 } else { 0i64 }, f32_val: 0.0, f64_val: 0.0, color_val: Color.clear() })
+    h.frame(move inp)
+}
+
+pub fn UiTestHarness.press_key<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, key: str, mods: u32) {
+    let inp = UiFrameInputs.empty()
+    inp.shortcut_key = key.clone()
+    inp.shortcut_mods = mods
+    h.frame(move inp)
+}
+
+pub fn UiTestHarness.background<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
+    if h.in_background { return }
+    h.in_background = true
+    let inp = UiFrameInputs.empty()
+    inp.entered_background = true
+    inp.lifecycle_changes = 1u32
+    h.frame(move inp)
+}
+
+pub fn UiTestHarness.foreground<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
+    if !h.in_background { return }
+    h.in_background = false
+    let inp = UiFrameInputs.empty()
+    inp.entered_foreground = true
+    inp.lifecycle_changes = 1u32
+    h.frame(move inp)
+}
+
+priv fn test_page_row(page: UiPagePlan, list: str, id: str) -> Option<str> {
+    for c in page.collections {
+        if c.id != list { continue }
+        for section in c.sections {
+            for r in section.rows { if r.id == id { return .Some(r.title.clone()) } }
+        }
+    }
+    .None
+}
+
+pub fn UiTestHarness.row_title<D, W, M>(h: UiTestHarness<D, W, M>, list: str, id: str) -> Option<str> {
+    for d in h.plan.destinations {
+        if test_page_row(d.root_page, list, id) is .Some(title) { return .Some(title) }
+        if test_page_row(d.detail_page, list, id) is .Some(title) { return .Some(title) }
+        for page in d.pushed_pages {
+            if test_page_row(page, list, id) is .Some(title) { return .Some(title) }
+        }
+    }
+    .None
+}
+
+priv fn test_form_has(sections: Vec<UiFormSectionPlan>, id: str) -> bool {
+    for section in sections { for c in section.controls { if c.id == id { return true } } }
+    false
+}
+
+priv fn test_page_has(page: UiPagePlan, id: str) -> bool {
+    for button in page.toolbar { if button.id == id { return true } }
+    test_form_has(page.form_sections, id)
+}
+
+pub fn UiTestHarness.assert_has_control<D, W, M>(h: UiTestHarness<D, W, M>, id: str) needs { std.test.Asserts } {
+    if test_form_has(h.plan.sheet.form_sections, id) { return }
+    for d in h.plan.destinations {
+        if test_page_has(d.root_page, id) || test_page_has(d.detail_page, id) { return }
+        for page in d.pushed_pages { if test_page_has(page, id) { return } }
+    }
+    std.test.fail_msg("Missing control '${id}'")
+}
+
+pub fn UiTestHarness.assert_row<D, W, M>(h: UiTestHarness<D, W, M>, list: str, id: str) needs { std.test.Asserts } {
+    std.test.assert_msg(h.row_title(list, id) is .Some(_), "Missing row '${list}::${id}'")
+}
+
+pub fn UiTestHarness.assert_absent<D, W, M>(h: UiTestHarness<D, W, M>, list: str, id: str) needs { std.test.Asserts } {
+    std.test.assert_msg(h.row_title(list, id) is .None, "Unexpected row '${list}::${id}'")
+}
+
+pub fn UiTestHarness.assert_title<D, W, M>(h: UiTestHarness<D, W, M>, title: str) needs { std.test.Asserts } {
+    std.test.assert_msg(h.plan.app_title == title, "Expected '${title}', got '${h.plan.app_title}'")
+}
+
+pub fn UiTestHarness.assert_sheet_open<D, W, M>(h: UiTestHarness<D, W, M>, id: str) needs { std.test.Asserts } {
+    std.test.assert_msg(h.plan.sheet.open && h.plan.sheet.id == id, "Expected open sheet '${id}'")
+}
+
+pub fn UiTestHarness.assert_notice<D, W, M>(h: UiTestHarness<D, W, M>, text: str) needs { std.test.Asserts } {
+    std.test.assert_msg(h.sim.notice == text, "Expected notice '${text}', got '${h.sim.notice}'")
+}
