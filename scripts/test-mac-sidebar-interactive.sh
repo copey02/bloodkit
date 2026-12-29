@@ -15,6 +15,7 @@
 #   ./scripts/test-mac-sidebar-interactive.sh [host|app] [--shots DIR]
 set -euo pipefail
 . "$(dirname "$0")/lib-test-harness.sh"
+. "$(dirname "$0")/lib-pinlab.sh"
 PART=all SHOTS=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -51,6 +52,10 @@ static Place *place(NSString *name, NSString *symbol, uint32_t rgb, NSString *ba
     p.name = name; p.symbol = symbol; p.rgb = rgb; p.badge = badge; p.section = @"My Lists";
     return p;
 }
+
+/// The test never has the keyboard, so it says itself that its window is in front.
+static BOOL g_key = NO;
+static BOOL isKey(id self, SEL cmd) { (void)self; (void)cmd; return g_key; }
 
 static uint64_t g_win;
 static BKMacHostedSidebarManager *g_side;
@@ -325,6 +330,12 @@ static void shot(NSString *name) {
 
 // ---------------------------------------------------------------- the tests
 
+static NSColor *bk_sidebar_accent(NSView *v) {
+    __block NSColor *c;
+    [v.effectiveAppearance performAsCurrentDrawingAppearance:^{ c = [NSColor colorWithCGColor:NSColor.controlAccentColor.CGColor]; }];
+    return c;
+}
+
 static void setPlaces(BOOL cards) {
     g_cards = cards; g_moves = YES; g_footer = YES; g_selected = @"Today";
     g_places = [@[place(@"Today", @"calendar", 0x2F7CF6, @"4"), place(@"Scheduled", @"calendar.badge.clock", 0xF0544F, @"12"),
@@ -355,6 +366,17 @@ static void testCards(void) {
     CHECK(NSMidX(today.icon.frame) < NSMidX(today.bounds) && NSMidX(today.count.frame) > NSMidX(today.bounds) && NSMinY(today.title.frame) > NSMaxY(today.icon.frame), "the parts are not in their corners");
     CHECK(today.layer.cornerRadius >= 10 && today.layer.cornerRadius <= 12, "radius %.1f", today.layer.cornerRadius);
     CHECK(today.selected && !card(@"All").selected && g_list.selectedRow < 0, "the selected card, and row %ld", (long)g_list.selectedRow);
+    // In front the selected card is filled with the accent and white on it, and in the back it is grey
+    g_key = YES;
+    [today refresh];
+    [today updateLayer];
+    CHECK(CGColorEqualToColor(today.layer.backgroundColor, bk_sidebar_accent(today).CGColor) && [today.title.textColor isEqual:NSColor.whiteColor] && [today.count.textColor isEqual:NSColor.whiteColor],
+          "the selected card in front is %@", [NSColor colorWithCGColor:today.layer.backgroundColor]);
+    shot(@"0-in-front");
+    g_key = NO;
+    [today refresh];
+    [today updateLayer];
+    CHECK(!CGColorEqualToColor(today.layer.backgroundColor, bk_sidebar_accent(today).CGColor), "the selected card in the back is still blue");
     // A click, as AppKit sends it
     NSPoint at = onPlace(2);
     CHECK([g_list.window.contentView.superview hitTest:[g_list.window.contentView.superview convertPoint:at fromView:nil]] == card(@"All"), "a click on a card goes elsewhere");
@@ -716,6 +738,7 @@ int main(void) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         Method m = class_getInstanceMethod(NSView.class, @selector(beginDraggingSessionWithItems:event:source:));
         class_addMethod(BKMacSidebarCardView.class, @selector(beginDraggingSessionWithItems:event:source:), (IMP)noSession, method_getTypeEncoding(m));
+        class_addMethod(BKWindow.class, @selector(isKeyWindow), (IMP)isKey, "B@:");
         g_dark = getenv("BK_DARK") != NULL;
         const char *title = "Sidebar";
         g_win = bk_window_create((const uint8_t *)title, strlen(title), 760, 640, 640, 420, BK_WIN_STANDARD, BK_WINF_NO_ACTIVATE);
@@ -762,159 +785,6 @@ mac_host_compile_inline_appkit() {
         -framework CoreVideo -framework IOSurface -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers \
         -framework UserNotifications -framework ImageIO -framework CoreMedia -framework MediaPlayer -framework Security \
         -framework LocalAuthentication -o "$1"
-}
-
-# PinLab: ten places whose order, pins and folders are the app's state. `$1` is where the app goes.
-write_pinlab() {
-    "$ROOT/scripts/new-app.sh" PinLab "$2" "$1" >/dev/null
-    rm -f "$1/pin_lab/src/tests.blood"
-cat > "$1/pin_lab/src/state.blood" <<'BLOOD'
-namespace pin_lab
-
-pub struct Place {
-    pub id: str
-    pub name: str
-    pub symbol: str
-    pub tint: bloodkit.UiTint
-    pub count: u32
-    pub pinned: bool
-    pub folder: str
-    pub holds: bool
-    pub open: bool
-}
-pub struct Data { pub places: Vec<Place>, pub moves: u64 }
-pub struct Win { pub tab: str }
-pub enum Msg { Move(str, bloodkit.SidebarDropTarget), NewList }
-
-priv fn place(id: str, name: str, symbol: str, tint: bloodkit.UiTint, count: u32, pinned: bool, folder: str) -> Place {
-    Place { id: id.clone(), name: name.clone(), symbol: symbol.clone(), tint: tint, count: count, pinned: pinned, folder: folder.clone(), holds: id == "work", open: id == "work" }
-}
-
-pub fn init_data() -> Data {
-    let places: Vec<Place> = Vec.new()
-    places.push(place("today", "Today", "calendar", .Blue, 4u32, true, ""))
-    places.push(place("scheduled", "Scheduled", "calendar.badge.clock", .Red, 12u32, true, ""))
-    places.push(place("all", "All", "tray.fill", .Gray, 38u32, true, ""))
-    places.push(place("flagged", "Flagged", "flag.fill", .Orange, 2u32, true, ""))
-    places.push(place("groceries", "Groceries", "cart.fill", .Green, 7u32, false, ""))
-    places.push(place("work", "Work", "folder.fill", .Purple, 0u32, false, ""))
-    places.push(place("standup", "Standup", "person.2.fill", .Purple, 3u32, false, "work"))
-    places.push(place("reviews", "Reviews", "text.magnifyingglass", .Purple, 0u32, false, "work"))
-    places.push(place("travel", "Travel", "airplane", .Teal, 5u32, false, ""))
-    places.push(place("reading", "Reading", "book.fill", .Orange, 0u32, false, ""))
-    Data { places: move places, moves: 0u64 }
-}
-pub fn init_win() -> Win { Win { tab: "today" } }
-
-priv fn at(places: Vec<Place>, id: str) -> u64 {
-    for i in 0..places.len() { if places[i].id == id { return i } }
-    places.len()
-}
-
-/// The index of the nth place that is pinned, or that is not
-priv fn nth(places: Vec<Place>, pinned: bool, n: u32) -> u64 {
-    let seen = 0u32
-    for i in 0..places.len() {
-        if places[i].pinned != pinned { continue }
-        if seen == n { return i }
-        seen = seen + 1u32
-    }
-    places.len()
-}
-
-priv fn move_place(mut places: Vec<Place>, id: str, target: bloodkit.SidebarDropTarget) {
-    let from = at(places, id)
-    if from >= places.len() { return }
-    let p = try { places.remove(from)? } catch { std.NotFound { .. } => return }
-    let to = places.len()
-    match target {
-        .Before(other) => {
-            to = at(places, other)
-            p.pinned = false
-            p.folder = places[to].folder.clone()
-        }
-        .After(other) => {
-            let i = at(places, other)
-            p.pinned = false
-            p.folder = places[i].folder.clone()
-            to = i + 1u64
-        }
-        .Into(other) => {
-            let i = at(places, other)
-            places[i].holds = true
-            places[i].open = true
-            p.pinned = false
-            p.folder = other.clone()
-        }
-        .Pin(n) => {
-            p.pinned = true
-            p.folder = ""
-            to = nth(places, true, n)
-        }
-        .Unpin(n) => {
-            to = nth(places, false, n)
-            p.pinned = false
-            p.folder = ""
-        }
-    }
-    try { places.insert(to, move p)? } catch { std.NotFound { .. } => () }
-}
-
-pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
-    match msg {
-        .Move(id, target) => {
-            data.moves = data.moves + 1u64
-            move_place(mut data.places, id, target)
-        }
-        .NewList => {
-            let id = "list_${data.places.len()}"
-            data.places.push(place(id, "New List", "list.bullet", .Default, 0u32, false, ""))
-            win.tab = id
-        }
-    }
-}
-BLOOD
-cat > "$1/pin_lab/src/draw.blood" <<'BLOOD'
-namespace pin_lab
-
-/// "today* groceries work(standup reviews)": the state, for the test to read
-priv fn order(data: Data) -> str {
-    let out = ""
-    for p in data.places {
-        if out.len() > 0u64 { out.push(" ") }
-        out.push(p.id)
-        if p.pinned { out.push("*") }
-        if p.folder.len() > 0u64 { out.push("<${p.folder}") }
-    }
-    out
-}
-
-pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
-    app.title("Pin Lab")
-    app.subtitle("${win.tab} moves=${data.moves} ${order(data)}")
-    app.active_destination(mut win.tab)
-    app.sidebar_pinned(.Cards)
-    app.sidebar_nesting(true)
-    app.on_sidebar_move { id, target => .Move(id.clone(), target.clone()) }
-    app.sidebar_footer("new", "New List", "plus.circle", .NewList)
-    for i in 0..data.places.len() {
-        let id = data.places[i].id.clone()
-        let name = data.places[i].name.clone()
-        app.destination(id, name, data.places[i].symbol) { d =>
-            d.sidebar_section("My Lists")
-            d.pinned(data.places[i].pinned)
-            d.icon_tint(data.places[i].tint)
-            d.count(data.places[i].count)
-            d.parent(data.places[i].folder)
-            if data.places[i].holds { d.folder(mut data.places[i].open) }
-            d.collection("rows", 8u64) { c => c.rows { r =>
-                r.id("${id}_${r.index}")
-                r.title("${name} ${r.index + 1u64}")
-            } }
-        }
-    }
-}
-BLOOD
 }
 
 app_test() {

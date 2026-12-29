@@ -232,6 +232,7 @@ python3 scripts/test-gauntlet-p0-cli.py
 ./scripts/test-mac-media-and-controls.sh # Media loading/cache/JPEG/Display P3/retries, player bar and cover, timers, wakes, drag/drop
 ./scripts/test-mac-focus.sh              # Text fields, caret, and Tab
 ./scripts/test-mac-empty-state.sh        # Long empty-state text, list headers, and VoiceOver headings
+./scripts/test-mac-sidebar-interactive.sh # Pinned cards, folders and drags in the sidebar, and an app that uses them
 ./scripts/test-mac-toolbar.sh            # Toolbar buttons with and without a symbol
 ./scripts/test-mac-file-drop.sh          # File drops reach the receiving Mac window in pasteboard order. Also in CI
 ./scripts/test-mac-notice.sh             # Notices above the player bar, their action and outline. Also in CI
@@ -242,6 +243,7 @@ python3 scripts/test-gauntlet-p0-cli.py
 ./scripts/test-together.sh             # Navigation, controls, dragging, Undo, and a worker
 
 ./scripts/test-now-playing.sh          # The iPhone's full player, with UIKit on this Mac
+./scripts/test-ios-sidebar-interactive.sh # The iPad's sidebar with pinned cards, folders and drags. --udid runs it on a simulator
 
 # Dev loop (use --skip-ios without a simulator)
 ./scripts/test-dev-host-dirfd.sh       # Headless dev host directory swaps, symlinks, state saves and control-plane requests

@@ -225,6 +225,8 @@ static uint64_t bk_hash_bytes_acc(uint64_t h, const void *data, size_t len) {
     return h;
 }
 
+static const NSUInteger BKMostTabs = 5u; // UIKit shows as many without its More list in every width
+
 @implementation BKIOSHostedBarsManager
 
 - (instancetype)initWithCanvas:(BKIOSCanvasView *)canvas rootVC:(UIViewController *)rootVC {
@@ -355,10 +357,18 @@ static void bk_apply_nav_user_interface_style(UINavigationController *nav, UIUse
     }
 }
 
+/// The whole parent, less the sidebar for the tab controller beside it.
+- (CGRect)roomOf:(UIViewController *)child in:(UIViewController *)parent {
+    CGRect r = parent.view.bounds;
+    if (child != _tabController || _sidebarWidth <= 0.0) return r;
+    BOOL rtl = parent.view.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    return CGRectMake(rtl ? 0.0 : _sidebarWidth, 0.0, fmax(0.0, r.size.width - _sidebarWidth), r.size.height);
+}
+
 - (void)attachChildVC:(UIViewController *)child toParent:(UIViewController *)parent {
     if (!child || !parent) return;
     if (child.parentViewController == parent) {
-        child.view.frame = parent.view.bounds;
+        child.view.frame = [self roomOf:child in:parent];
         return;
     }
     if (child.parentViewController) {
@@ -367,7 +377,7 @@ static void bk_apply_nav_user_interface_style(UINavigationController *nav, UIUse
         [child removeFromParentViewController];
     }
     [parent addChildViewController:child];
-    child.view.frame = parent.view.bounds;
+    child.view.frame = [self roomOf:child in:parent];
     child.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [parent.view addSubview:child.view];
     [child didMoveToParentViewController:parent];

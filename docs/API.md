@@ -73,8 +73,58 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `p.empty_state(sym, title, sub, btn_lbl, msg)` / `p.empty_state_plain(...)` (also on `d`) | Centered empty state with optional action pill |
 | `p.no_results(sym, title, sub)` | A search or filter that found nothing |
 | `d.sidebar_section(title)` / `d.detail_min_width(points)` / `d.working(on)` | Mac sidebar group heading, inspector minimum width, busy indicator |
+| `app.sidebar_pinned(.Cards \| .Section, title: "Pinned")` / `d.pinned(on)` | Pinned destinations, as cards in two columns or under a heading of their own. See [Pins, folders and dragging in the sidebar](#pins-folders-and-dragging-in-the-sidebar) |
+| `d.folder(mut expanded)` / `d.parent(folder_id)` / `d.icon_tint(tint)` | A folder in the sidebar, a destination inside one, and the color of a sidebar symbol |
+| `app.on_sidebar_move { id, target => .Msg(..) }` / `app.sidebar_nesting(on)` / `d.draggable(on)` / `d.accepts_nest(on)` | Drag sidebar items to reorder, pin, unpin and nest them |
+| `app.sidebar_unpin_label(label)` / `app.sidebar_footer(id, label, symbol, .Msg)` | The words on the place that unpins a card, and a button at the bottom of the sidebar |
 | `m.submenu_option(submenu, label, checked, msg)` | Adjacent options with one `submenu` title form a child menu |
 | `app.settings_window(title, w, h) { p => ... }` | Singleton native macOS `Cmd+,` Settings window; `w` x `h` is the page, below the title bar |
+
+### Pins, folders and dragging in the sidebar
+
+All of this is off until an app asks for it, and a sidebar without it looks and works as before.
+
+```blood
+app.sidebar_pinned(.Cards)                 // or .Section, a heading with rows
+app.sidebar_nesting(true)                  // items can be dropped on each other
+app.on_sidebar_move { id, target => .MoveList(id.clone(), target.clone()) }
+app.sidebar_footer("new", "New List", "plus.circle", .NewList)
+
+app.destination("today", "Today", "calendar") { d =>
+    d.pinned(true)
+    d.count(data.today)                    // the large number on a card, also when it is 0
+    d.icon_tint(.Blue)
+    d.draggable(false)                     // stays where it is
+}
+for i in 0..data.lists.len() {
+    let id = data.lists[i].id.clone()
+    app.destination(id, data.lists[i].name, "list.bullet") { d =>
+        d.sidebar_section("My Lists")
+        d.pinned(data.lists[i].pinned)
+        d.parent(data.lists[i].folder)     // "" for none
+        if data.lists[i].is_folder { d.folder(mut data.lists[i].open) }
+    }
+}
+```
+
+The order of the `app.destination` calls is the order in the sidebar, so a move is a change of your own list. `on_sidebar_move`
+gives the id of the item that was dropped and one `SidebarDropTarget`:
+
+| Target | Put the item |
+|---|---|
+| `.Before(id)` / `.After(id)` | Beside `id`, in the same folder as `id` and not pinned. `.After` comes only at the end of a group |
+| `.Into(id)` | Into `id`. If that isn't a folder yet, make it one |
+| `.Pin(n)` | Among the pinned items, with `n` of them before it |
+| `.Unpin(n)` | Among the items that aren't pinned, with `n` of them before it, counting those in folders |
+
+Take the item out of the list first and then look for its new place, as the indexes don't count it. The sidebar shows the
+item where it was dropped at once; if the next frame has it elsewhere, it goes there. A drop where the item came from sends nothing.
+
+- `d.folder(mut expanded)` follows the folder's triangle, and opens when an item is held over the closed folder.
+- `d.accepts_nest(on)` decides for one destination what `app.sidebar_nesting` says for all.
+- On an iPad, and an open iPhone Duo wide enough, the sidebar takes the place of the tab bar while the app uses pins, folders, dragging
+  or the footer: from 700 points, or 1000 when a page has a detail beside it. In narrower windows and on an iPhone the
+  destinations stay tabs.
 
 ## Collections & Rows (`Collection<Msg>`, `Row<Msg>`, `SelectionSet`)
 | Call | Purpose |

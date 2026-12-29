@@ -1119,6 +1119,9 @@ static void bk_after_frame(dispatch_block_t b) {
 @property (nonatomic, assign) uint32_t lastTabEventIdx;
 @property (nonatomic, assign) uint32_t lastTabEventToken;
 @property (nonatomic, assign) BOOL wantTabBarHidden;
+@property (nonatomic, copy) NSArray *hostedTabs; // a UITab for each of tabSlotVCs, from iOS 18. The tab controller may have fewer
+@property (nonatomic, strong) UIViewController *sidebar; // BKIOSSidebarVC, beside the tab controller
+@property (nonatomic, assign) CGFloat sidebarWidth;      // 0 while it is hidden
 @property (nonatomic, assign) uint64_t lastTabsHash;
 @property (nonatomic, assign) uint64_t lastAccessoryHash;
 @property (nonatomic, copy) NSString *lastSearchText;
@@ -1133,6 +1136,7 @@ static void bk_after_frame(dispatch_block_t b) {
 - (UIViewController *)activeContentViewController;
 - (UIView *)accessoryZoomSourceView;
 - (void)reattachCanvasToActiveContainer;
+- (void)attachChildVC:(UIViewController *)child toParent:(UIViewController *)parent;
 - (void)applyTabBarHidden:(BOOL)hidden animated:(BOOL)animated;
 - (void)reattachActiveSearchController;
 - (uint32_t)fillPageInfoForLevel:(uint32_t)level outInfo:(BkSurfaceInfo *)outInfo;

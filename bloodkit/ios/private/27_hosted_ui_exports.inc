@@ -1064,13 +1064,40 @@ void bk_mac_sidebar_sync(uint64_t handle,
                          const BkMacSidebarItem *items, size_t item_count,
                          const BkContextMenuItem *menu_items, size_t menu_item_count,
                          const uint8_t *strings, size_t strings_len) {
-    (void)handle; (void)cfg; (void)items; (void)item_count;
-    (void)menu_items; (void)menu_item_count; (void)strings; (void)strings_len;
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!cfg || !slot || !slot->canvas || slot->is_headless) return;
+    BKIOSHostedBarsManager *bars = slot->canvas.hostedBars;
+    UIViewController *root = bars.rootVC;
+    BOOL on = (cfg->flags & BK_MSBL_ENABLED) != 0u && bars.tabController;
+    BKIOSSidebarVC *side = (BKIOSSidebarVC *)bars.sidebar;
+    if (!root || (!on && !side)) return;
+    if (!side) {
+        side = [BKIOSSidebarVC new];
+        side.canvas = slot->canvas;
+        bars.sidebar = side;
+        [root addChildViewController:side];
+        [root.view addSubview:side.view];
+        [side didMoveToParentViewController:root];
+        side.view.hidden = YES;
+    }
+    BkMacSidebarConfig off = {0};
+    [side syncConfig:on ? cfg : &off items:items count:on ? item_count : 0u menu:menu_items menuCount:on ? menu_item_count : 0u strings:strings length:on ? strings_len : 0u];
+    BOOL rtl = root.view.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    CGFloat width = on ? BKSidebarWidth + (rtl ? root.view.safeAreaInsets.right : root.view.safeAreaInsets.left) : 0.0;
+    CGRect r = CGRectMake(rtl ? root.view.bounds.size.width - width : 0.0, 0.0, width, root.view.bounds.size.height);
+    if (on && !CGRectEqualToRect(side.view.frame, r)) side.view.frame = r;
+    side.view.autoresizingMask = UIViewAutoresizingFlexibleHeight | (rtl ? UIViewAutoresizingFlexibleLeftMargin : UIViewAutoresizingFlexibleRightMargin);
+    if (bars.sidebarWidth != width) {
+        bars.sidebarWidth = width;
+        if (bars.tabController.parentViewController == root) [bars attachChildVC:bars.tabController toParent:root];
+    }
 }
 
 void bk_mac_sidebar_poll(uint64_t handle, BkMacSidebarPoll *out_poll) {
-    (void)handle;
-    if (out_poll) memset(out_poll, 0, sizeof(BkMacSidebarPoll));
+    if (!out_poll) return;
+    memset(out_poll, 0, sizeof(BkMacSidebarPoll));
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (slot && slot->canvas && !slot->is_headless) [(BKIOSSidebarVC *)slot->canvas.hostedBars.sidebar poll:out_poll];
 }
 
 void bk_mac_page_keys(uint64_t handle, uint32_t scroll_id) { (void)handle; (void)scroll_id; }

@@ -93,6 +93,7 @@
             _navController = nil;
             _accessoryView = nil;
             [_tabSlotVCs removeAllObjects];
+            _hostedTabs = nil;
             _navEnabled = NO;
             _tabEnabled = NO;
             _multiSurface = (_rootSplitHolder != nil);
@@ -175,6 +176,16 @@
             if (tabs[i].badge_len > 0 && (size_t)tabs[i].badge_off + tabs[i].badge_len <= stringsLen)
                 th = bk_hash_bytes_acc(th, strings + tabs[i].badge_off, tabs[i].badge_len);
         }
+        // Nobody picks from a hidden bar, so UIKit only needs the tabs around the selected one. With more it would put the
+        // page into its More list, with a Back button to that.
+        NSUInteger front = tabCount; // tabs it always has
+        BOOL oneMore = NO;           // and the selected one
+        if ((cfg->tab_flags & BK_HTAB_HIDDEN) != 0u && tabCount > BKMostTabs) {
+            oneMore = cfg->selected_tab >= BKMostTabs && cfg->selected_tab < tabCount;
+            front = oneMore ? BKMostTabs - 1u : BKMostTabs;
+            uint32_t shown = oneMore ? cfg->selected_tab : 0u;
+            th = bk_hash_bytes_acc(th, &shown, sizeof(shown));
+        }
         if (rebuilding || th != _lastTabsHash) {
             _suppressTabEvent = YES;
             NSArray<BKIOSHostedTabSlotVC *> *oldSlots = [_tabSlotVCs copy];
@@ -226,7 +237,7 @@
                         UIImage *img = (tSym.length > 0) ? [UIImage systemImageNamed:tSym] : nil;
                         // Reuse existing UITab instances in place so viewController ownership never throws!
                         NSUInteger oldIndex = [oldSlots indexOfObjectIdenticalTo:slotVC];
-                        UITab *ut = oldIndex < self.tabController.tabs.count ? self.tabController.tabs[oldIndex] : nil;
+                        UITab *ut = oldIndex < self.hostedTabs.count ? self.hostedTabs[oldIndex] : nil;
                         if (ut && [ut isKindOfClass:UISearchTab.class] == isSearch) {
                             if (!isSearch) {
                                 ut.title = tTitle;
@@ -259,8 +270,13 @@
                         ut.badgeValue = (tBadge.length > 0) ? tBadge : nil;
                         [uiTabs addObject:ut];
                     }
-                    if (![self.tabController.tabs isEqualToArray:uiTabs]) {
-                        self.tabController.tabs = uiTabs;
+                    self.hostedTabs = uiTabs;
+                    NSArray<UITab *> *given = [uiTabs subarrayWithRange:NSMakeRange(0u, front)];
+                    if (oneMore) given = [given arrayByAddingObject:uiTabs[cfg->selected_tab]];
+                    if (![self.tabController.tabs isEqualToArray:given]) {
+                        self.tabController.tabs = given;
+                        // Or UIKit would show another page until the selection below
+                        if (front < tabCount && cfg->selected_tab < tabCount) self.tabController.selectedTab = uiTabs[cfg->selected_tab];
                     }
                 };
                 if (@available(iOS 27.0, *)) [_tabController performBatchUpdates:updateTabs];
@@ -275,7 +291,10 @@
                     slotVC.tabBarItem = [[UITabBarItem alloc] initWithTitle:tTitle image:img tag:(NSInteger)tabs[i].tab_index];
                     slotVC.tabBarItem.badgeValue = (tBadge.length > 0) ? tBadge : nil;
                 }
-                _tabController.viewControllers = [_tabSlotVCs copy];
+                NSArray<BKIOSHostedTabSlotVC *> *given = [_tabSlotVCs subarrayWithRange:NSMakeRange(0u, front)];
+                if (oneMore) given = [given arrayByAddingObject:_tabSlotVCs[cfg->selected_tab]];
+                _tabController.viewControllers = given;
+                if (front < tabCount && cfg->selected_tab < tabCount) _tabController.selectedViewController = _tabSlotVCs[cfg->selected_tab];
             }
             _suppressTabEvent = NO;
             for (BKIOSHostedTabSlotVC *slotVC in _tabSlotVCs) slotVC.tabBarItem.springLoaded = YES;
@@ -293,11 +312,10 @@
                 if (!s || !tbc) return;
                 s.suppressTabEvent = YES;
                 if (@available(iOS 18.0, *)) {
-                    if (targetTab < tbc.tabs.count) {
-                        tbc.selectedTab = tbc.tabs[targetTab];
-                    }
-                } else {
-                    tbc.selectedIndex = targetTab;
+                    UITab *tab = targetTab < s.hostedTabs.count ? s.hostedTabs[targetTab] : nil;
+                    if (tab && [tbc.tabs containsObject:tab]) tbc.selectedTab = tab;
+                } else if (targetTab < s.tabSlotVCs.count && [tbc.viewControllers containsObject:s.tabSlotVCs[targetTab]]) {
+                    tbc.selectedViewController = s.tabSlotVCs[targetTab];
                 }
                 s.suppressTabEvent = NO;
                 [s reattachActiveSearchController];
@@ -380,6 +398,7 @@
         _tabController = nil;
         _accessoryView = nil;
         [_tabSlotVCs removeAllObjects];
+        _hostedTabs = nil;
         _lastTabsHash = 0;
         _lastAccessoryHash = 0;
     }
