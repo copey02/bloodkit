@@ -54,22 +54,38 @@ Only ios: --sim (the default), --device, --display-name NAME, --icon FILE (a PNG
 With --device, 'bk run' only builds: Xcode's devicectl installs the app on a device.
 EOF
         look) cat <<'EOF' ;;
-Usage: bk look ios [options]
-Builds the app, starts it in the simulator, and puts light, dark and the largest text side by side in one labeled PNG:
+Usage: bk look <mac|ios> [options]
+ios: builds the app, starts it in the simulator, and puts light, dark and the largest text side by side in one labeled PNG:
 build/look/contact-sheet.png. Uses the iPhone that 'bk run ios' takes, and an iPhone Duo too if there is one, as it is
 folded now. Starts them if needed, leaves them on, and gives each its own appearance and text size back.
+mac: the same for a narrow and a wide window, light and dark, in build/look/contact-sheet-mac.png. The app runs behind your
+windows, takes no focus and gets an empty home folder.
   --scene NAME      start the app with BK_LOOK_SCENE=NAME, for an app that opens that screen by itself (see AGENTS.md)
   --out FILE.png    where to write the picture
   --out-dir DIR     build in DIR/look instead of build/look, and write the picture there without --out
-  --udid UDID       only this simulator, see 'bk doctor'
-  --duo-udid UDID   this one as well
+  --udid UDID       only ios: only this simulator, see 'bk doctor'
+  --duo-udid UDID   only ios: this one as well
+  --baseline DIR    only mac: compare with the pictures in DIR, and show in build/look/mac/diff which pixels changed.
+                    The exit code is 1 if any did. If DIR has none, this run's become the baseline.
   --release         optimize as a release does; slower to build
 The app and its settings come from bk.json, as in 'bk build'. In the BloodKit repository, for another app than
 examples/rows100k:
   bk look ios --app examples/log --name Log --bundle-id dev.bloodkit.log
-Also: --entry PKG.main, --display-name NAME, --accent RRGGBB[,DARK_RRGGBB], --icon FILE, --background-audio,
+Also: --entry PKG.main, --accent RRGGBB[,DARK_RRGGBB], and for ios --display-name NAME, --icon FILE, --background-audio,
       --entitlements FILE, --framework NAME, --resource PATH (both can repeat),
       --bloodkit DIR (build with the BloodKit clone in DIR)
+EOF
+        audit) cat <<'EOF' ;;
+Usage: bk audit [--app DIR] [--json] [--notes]
+Draws the app's pages without a window or a simulator, in the sizes of iPhone, iPhone Duo, iPad and Mac, light and dark,
+at the default and the largest text size. Finds text and controls that are cut off or lie over each other, touch targets
+below 44 x 44 points, contrast below WCAG AA, controls that VoiceOver has no name for, and text that outgrows its row.
+It looks at the app as it first starts, and after one press of each bar button and of the first row of each list. The
+app's messages are handled, but no effect is carried out: nothing is saved, loaded or sent.
+  --json    the whole report as JSON
+  --notes   also contrast that Apple's own colours have
+The exit code is 0 without faults, 1 with some, and 2 if the audit could not run. In the BloodKit repository the app is
+examples/rows100k unless you name another one: bk audit --app examples/log
 EOF
         archive) cat <<'EOF' ;;
 Usage: bk archive ios --version X.Y --build N --icon FILE [options]
@@ -130,7 +146,8 @@ Usage: bk <command> [arguments]
   bk new <Name> <bundle-id> <dir>   Make a new app for Mac, iPhone and iPad
   bk dev [mac|ios]                  Build, start, and do it again on every save
   bk run <mac|ios>                  Release build, then start the app
-  bk look ios                       One picture of the app in light, dark and the largest text
+  bk look <mac|ios>                 One picture of the app in light and dark, and more sizes
+  bk audit                          Find layout and accessibility faults, without a window or simulator
   bk build <mac|ios>                Release build
   bk archive ios                    Make an .xcarchive, optionally export or upload (experimental)
   bk test                           Type check and unit tests
@@ -261,7 +278,6 @@ cmd_build() {
     local verb="$1" platform="${2:-}" own_app="" own_entry=0 device=0 flag="" local_kit="" copy="" app_at="" arg cmd
     local args=() full=()  # What was typed without --bloodkit, and the same with full paths
     if [[ "$verb" == archive && "$platform" != ios ]]; then misuse "it only makes archives for ios: bk archive ios." archive; fi
-    if [[ "$verb" == look && "$platform" != ios ]]; then misuse "it only looks at ios: bk look ios." look; fi
     case "$platform" in
         mac|ios) shift 2 ;;
         "") misuse "say which platform to $verb for: mac or ios." "$verb" ;;
@@ -275,7 +291,7 @@ cmd_build() {
             esac
             args+=("$arg")
             case "$flag" in
-                --app|--icon|--out|--out-dir|--entitlements|--resource|--privacy-manifest) case "$arg" in /*|"") ;; *) arg="$PWD/$arg" ;; esac ;;
+                --app|--icon|--out|--out-dir|--baseline|--entitlements|--resource|--privacy-manifest) case "$arg" in /*|"") ;; *) arg="$PWD/$arg" ;; esac ;;
             esac
             full+=("$arg"); flag=""
             continue
@@ -293,6 +309,9 @@ cmd_build() {
                 flag="$arg" ;;
             --team|--auth-key-path|--auth-key-id|--auth-issuer-id|--privacy-manifest) flag="$arg" ;;
             --scene|--out|--duo-udid) flag="$arg" ;;
+            --baseline)
+                [[ "$verb$platform" == lookmac ]] || misuse "--baseline is only for 'bk look mac'." "$verb"
+                flag="$arg" ;;
             --device) device=1 ;;
             --sim) device=0 ;;
             --background-audio) [[ "$platform" == ios ]] || misuse "--background-audio is only for ios." "$verb" ;;
@@ -302,7 +321,7 @@ cmd_build() {
     if [[ "$flag" == --bloodkit ]]; then misuse "--bloodkit needs the folder of a BloodKit clone." "$verb"; fi
     local script="build-$platform.sh"
     if [[ "$verb" == archive ]]; then script=archive-ios.sh; fi
-    if [[ "$verb" == look ]]; then script=look-ios.sh; fi
+    if [[ "$verb" == look ]]; then script="look-$platform.sh"; fi
     need_workspace; need_script "$script"; use_blood
 
     if [[ -n "$local_kit" ]]; then
@@ -342,6 +361,31 @@ cmd_build() {
     fi
     if [[ "$verb" == "run" ]]; then cmd+=(--run); fi
     exec "${cmd[@]}" ${args[@]+"${args[@]}"}  # last, so they win over the ones above
+}
+
+cmd_audit() {
+    local arg flag="" own_app="" args=()
+    for arg in "$@"; do
+        if [[ -n "$flag" ]]; then own_app="$arg"; flag=""; continue; fi
+        case "$arg" in
+            --app) flag="$arg" ;;
+            --json|--notes) args+=("$arg") ;;
+            *) misuse "'bk audit' doesn't know '$arg'." audit ;;
+        esac
+    done
+    [[ -z "$flag" ]] || misuse "--app needs the app's folder." audit
+    need_workspace; need_script audit.sh; use_blood
+    # Its scripts and its build folder are the workspace's
+    [[ -z "$LOCKED" ]] || die "'bk audit' can't audit an app that takes BloodKit from Git yet."
+    if [[ -z "$own_app" ]]; then
+        if [[ "$IS_REPO" -eq 1 ]]; then own_app="$ROOT/examples/rows100k"
+        else
+            ask_bk_app settings "$ROOT" mac "$ROOT" || exit 1
+            [[ "${ANSWER[0]:-}" == --app ]] || die "say which app to audit with --app."
+            own_app="${ANSWER[1]}"
+        fi
+    fi
+    exec "$SCRIPTS/audit.sh" --app "$own_app" ${args[@]+"${args[@]}"}
 }
 
 blood_check() { (cd "$ROOT" && blood check --all-errors "$@"); }
@@ -507,7 +551,7 @@ CMD="$1"; shift
 case "$CMD" in
     -h|--help|help) help_for "${1:-}"; exit ;;
     --version) CMD=version ;;
-    new|dev|build|run|look|archive|test|check|doctor|shaders|version) ;;
+    new|dev|build|run|look|audit|archive|test|check|doctor|shaders|version) ;;
     *) misuse "there is no command '$CMD'." ;;
 esac
 for ARG in "$@"; do

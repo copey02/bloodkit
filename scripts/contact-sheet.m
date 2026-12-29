@@ -1,9 +1,13 @@
-// Puts screenshots in one labeled PNG, for look-ios.sh. Uses only what comes with macOS.
+// Puts screenshots in one labeled PNG, for look-ios.sh and look-mac.sh. Uses only what comes with macOS.
 //
 //   contact-sheet OUT.png TITLE COLUMNS LABEL SHOT.png [LABEL SHOT.png ...]
 //   contact-sheet --blank SHOT.png     exit 0 if nothing is drawn inside the app area, 1 if something is
 //   contact-sheet --unlit SHOT.png     exit 0 if the whole picture has one color, as a display that is off
 //   contact-sheet --same A.png B.png   exit 0 if they look the same, apart from a clock or a caret
+//   contact-sheet --diff BEFORE.png AFTER.png OUT.png [--tolerance N]
+//       Counts every pixel that changed by more than N of 255 (0 without it), and prints how many, the box around them and
+//       the largest change. OUT.png is BEFORE.png, faded, with those pixels in magenta. Exit 0 if none changed, 1 if any did.
+//       Finds the small faults that --same leaves out on purpose.
 // Exit code 2 is for a mistake or a picture that can't be read.
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
@@ -89,6 +93,70 @@ static BOOL same(CGImageRef a, CGImageRef b) {
     return changed <= w * h / 1000;
 }
 
+static void save(CGContextRef ctx, const char *path) {
+    CGImageRef image = need(CGBitmapContextCreateImage(ctx), @"the finished picture");
+    NSURL *out = [NSURL fileURLWithPath:utf8(path)];
+    CGImageDestinationRef file = CGImageDestinationCreateWithURL((__bridge CFURLRef)out, CFSTR("public.png"), 1, NULL);
+    if (file) CGImageDestinationAddImage(file, image, NULL);
+    if (!file || !CGImageDestinationFinalize(file)) fail([NSString stringWithFormat:@"cannot write %s", path]);
+}
+
+typedef struct {
+    size_t changed, x0, y0, x1, y1;  // x1 and y1 are the last column and row
+    int most;
+} Diff;
+
+// Only reads. Most rows of two screenshots are the same, and memcmp passes over those.
+static Diff compare(const uint8_t *a, const uint8_t *b, size_t w, size_t h, int tolerance) {
+    Diff d = {0, w, h, 0, 0, 0};
+    for (size_t y = 0; y < h; y++) {
+        const uint8_t *ra = a + y * w * 4, *rb = b + y * w * 4;
+        if (!memcmp(ra, rb, w * 4)) continue;
+        for (size_t x = 0; x < w; x++) {
+            uint32_t pa, pb;
+            memcpy(&pa, ra + x * 4, 4);
+            memcpy(&pb, rb + x * 4, 4);
+            if (pa == pb) continue;
+            int most = 0;
+            for (int c = 0; c < 4; c++) most = MAX(most, abs(ra[x * 4 + c] - rb[x * 4 + c]));
+            d.most = MAX(d.most, most);
+            if (most <= tolerance) continue;
+            d.changed++;
+            d.x0 = MIN(d.x0, x); d.x1 = MAX(d.x1, x);
+            d.y0 = MIN(d.y0, y); d.y1 = y;
+        }
+    }
+    return d;
+}
+
+static int diff(const char *before, const char *after, const char *out, int tolerance) {
+    CGImageRef a = load(before), b = load(after);
+    size_t w = CGImageGetWidth(a), h = CGImageGetHeight(a);
+    if (w != CGImageGetWidth(b) || h != CGImageGetHeight(b)) {
+        printf("size changed from %zux%zu to %zux%zu\n", w, h, CGImageGetWidth(b), CGImageGetHeight(b));
+        return 1;
+    }
+    CGContextRef ca = pixels(a), cb = pixels(b);
+    uint8_t *pa = CGBitmapContextGetData(ca);
+    const uint8_t *pb = CGBitmapContextGetData(cb);
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    Diff d = compare(pa, pb, w, h, tolerance);
+    double ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e6;
+    if (d.changed) {
+        printf("changed=%zu of %zu (%.4f%%) box=%zux%zu at %zu,%zu", d.changed, w * h, 100.0 * (double)d.changed / (double)(w * h),
+               d.x1 - d.x0 + 1, d.y1 - d.y0 + 1, d.x0, d.y0);
+    } else printf("changed=0 of %zu", w * h);
+    printf(" max-delta=%d compared-in=%.2fms\n", d.most, ms);
+    for (size_t i = 0; i < w * h * 4; i += 4) {
+        BOOL hit = NO;
+        for (size_t c = 0; c < 4; c++) if (abs(pa[i + c] - pb[i + c]) > tolerance) hit = YES;
+        for (size_t c = 0; c < 3; c++) pa[i + c] = hit ? (c == 1 ? 0 : 255) : (uint8_t)(170 + pa[i + c] / 3);
+        pa[i + 3] = 255;
+    }
+    save(ca, out);
+    return d.changed ? 1 : 0;
+}
+
 static void text(CGContextRef ctx, NSString *string, CGFloat size, BOOL bold, CGFloat x, CGFloat baseline, CGFloat width) {
     CTFontRef font = need(CTFontCreateUIFontForLanguage(bold ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem, size, NULL), @"a font");
     CGColorRef color = need(CGColorCreateSRGB(0.1, 0.1, 0.12, 1), @"a color");
@@ -113,6 +181,16 @@ int main(int argc, const char *argv[]) {
         if (argc == 3 && !strcmp(argv[1], "--blank")) return flat(load(argv[2]), 0.12, 0.95, 0.83) ? 0 : 1;
         if (argc == 3 && !strcmp(argv[1], "--unlit")) return flat(load(argv[2]), 0.0, 1.0, 1.0) ? 0 : 1;
         if (argc == 4 && !strcmp(argv[1], "--same")) return same(load(argv[2]), load(argv[3])) ? 0 : 1;
+        if (argc > 1 && !strcmp(argv[1], "--diff")) {
+            int tolerance = 0;
+            if (argc == 7 && !strcmp(argv[5], "--tolerance")) {
+                char *end;
+                long n = strtol(argv[6], &end, 10);
+                if (end == argv[6] || *end || n < 0 || n > 254) fail(@"--tolerance takes a number from 0 to 254");
+                tolerance = (int)n;
+            } else if (argc != 5) fail(@"usage: contact-sheet --diff BEFORE.png AFTER.png OUT.png [--tolerance N]");
+            return diff(argv[2], argv[3], argv[4], tolerance);
+        }
         int columns = argc > 3 ? column_count(argv[3]) : 0, count = (argc - 4) / 2;
         if (argc < 6 || argc % 2 || columns < 1) fail(@"usage: contact-sheet OUT.png TITLE COLUMNS LABEL SHOT.png [LABEL SHOT.png ...]");
 
@@ -156,11 +234,7 @@ int main(int argc, const char *argv[]) {
             top -= labelH + rowH[r] + gap;
         }
 
-        CGImageRef sheet = need(CGBitmapContextCreateImage(ctx), @"the finished picture");
-        NSURL *out = [NSURL fileURLWithPath:utf8(argv[1])];
-        CGImageDestinationRef file = CGImageDestinationCreateWithURL((__bridge CFURLRef)out, CFSTR("public.png"), 1, NULL);
-        if (file) CGImageDestinationAddImage(file, sheet, NULL);
-        if (!file || !CGImageDestinationFinalize(file)) fail([NSString stringWithFormat:@"cannot write %s", argv[1]]);
+        save(ctx, argv[1]);
     }
     return 0;
 }

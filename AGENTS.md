@@ -41,6 +41,8 @@ cd ../my-app
 ./bin/bk dev mac              # Rebuild and relaunch macOS app on every save
 ./bin/bk dev ios              # Rebuild and relaunch on a booted iOS simulator on every save
 ./bin/bk look ios             # One PNG of the app in light, dark and the largest text (iPhone, and Duo if installed)
+./bin/bk look mac             # The same for a narrow and a wide Mac window, without taking focus
+./bin/bk audit                # Find cut-off, overlapping, unnamed, too small or too pale controls and text, without a window
 ./bin/bk build mac            # Release macOS bundle (use `build ios` / `build ios --device` for iOS)
 ./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # Device release as .xcarchive, offline, with a dSYM
 ./bin/bk run mac              # Build and launch macOS app (use `run ios [--udid UDID]` for iOS)
