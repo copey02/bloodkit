@@ -20,6 +20,11 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-29: Say which platforms an app is for with `"platforms"` in `bk.json`: `["macos"]`, `["ios"]` or both. `bk check`,
+  `bk verify` and `bk upgrade` skip the native code of the other one, so a Mac-only app needs no iOS SDK.
+- 2026-12-29: Resolve the conflicts of `bk upgrade` in place. It stops with conflict markers in the files: edit them and run
+  `--continue`, or go back with `--abort`. Resolved files are not pinned, so later upgrades still merge them.
+  `--take-upstream` takes BloodKit's version where the two conflict.
 - 2026-12-29: Give a page tabs with `p.tabs` and `p.tabs_changed`. Over the Mac's inspector they and the page's toolbar buttons
   follow the pane's edge while it opens, closes or turns round halfway; on iPhone and iPad they are a segmented control in the
   navigation bar. Open and close the detail from a button or shortcut with `d.toggle_detail`, or only open it with
@@ -116,6 +121,8 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Changed
 
+- 2026-12-29: Show the names of pinned sidebar cards on up to two lines, and animate the `bk.working` grid on cards and rows on
+  the Mac and the iPad.
 - 2026-12-29: Sign development Mac builds with an installed Developer ID or Apple Development certificate, so macOS keeps the
   permissions a person gave. Set `BK_SIGN_ADHOC=1` for an ad hoc signature (#80).
 - 2026-12-29: Draw the Mac's player bar as a taller capsule over the page and the inspector, with the title and subtitle on one
@@ -172,6 +179,10 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Fixed
 
+- 2026-12-29: Keep a small picture in the middle of the Mac's picture viewer at any zoom, and give the viewer a round Close
+  button that shows in light and dark windows.
+- 2026-12-29: Click or drag a Mac sidebar card anywhere, also on its symbol, name or count, and take a click on a row's symbol
+  when it also brings the window to the front.
 - 2026-12-29: Keep the width of a Mac inspector that is closed again before it has finished opening (#80).
 - 2026-12-29: Open context menus and show hover on Mac text that has a menu. Left clicks still go to the row under it.
 - 2026-12-29: Send `Cmd+F`, `Cmd+G` and `Shift+Cmd+G` to an app that claims them, instead of losing them to a greyed Find item.
