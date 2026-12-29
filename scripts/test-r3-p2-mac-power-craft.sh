@@ -21,7 +21,7 @@ PART="${1:-all}"
 case "$PART" in all|host|app) ;; *) echo "unknown part: $PART" >&2; exit 2 ;; esac
 test_harness_init bk_r3p2_mac
 BUNDLE="" # of the app that this test builds: what macOS keeps for it goes too
-trap '[[ -z "$BUNDLE" ]] || { defaults delete "$BUNDLE" >/dev/null 2>&1 || true; rm -rf "$HOME/Library/Saved Application State/$BUNDLE.savedState"; }; rm -rf "$TMP_DIR"' EXIT
+trap '[[ -z "$BUNDLE" ]] || { defaults delete "$BUNDLE" >/dev/null 2>&1 || true; rm -rf "$HOME/Library/Saved Application State/$BUNDLE.savedState" "$HOME/Library/Preferences/$BUNDLE.plist"; }; rm -rf "$TMP_DIR"' EXIT
 export BK_BACKGROUND=1
 
 host_test() {
