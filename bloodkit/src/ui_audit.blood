@@ -648,3 +648,273 @@ pub fn ui_audit_app<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(
     out.millis = (host_time_seconds() - started) * 1000.0
     out
 }
+
+// --- Pure-VM plan audit (`--engine vm`) -------------------------------------
+
+priv fn audit_role(kind: u32) -> u32 {
+    match kind {
+        UI_CTRL_SWITCH => AX_ROLE_SWITCH,
+        UI_CTRL_SLIDER => AX_ROLE_SLIDER,
+        UI_CTRL_TEXT_FIELD => AX_ROLE_TEXT_FIELD,
+        UI_CTRL_TEXT_AREA => AX_ROLE_TEXT_AREA,
+        UI_CTRL_STEPPER => AX_ROLE_STEPPER,
+        UI_CTRL_PICKER => AX_ROLE_POPUP,
+        UI_CTRL_SEGMENTED => AX_ROLE_RADIO,
+        _ => AX_ROLE_BUTTON,
+    }
+}
+
+priv fn audit_pure_bg(mut ctx: RenderContext, p: UiAuditProfile) {
+    let w = ctx.viewport.w
+    let h = ctx.viewport.h
+    let bg = if p.light { Color.rgb(1.0, 1.0, 1.0) } else { Color.rgb(0.0, 0.0, 0.0) }
+    ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, w, h), bg, 0.0, 0.0, Color.clear())
+}
+
+priv fn audit_pure_ink(p: UiAuditProfile) -> Color {
+    if p.light { Color.rgb(0.0, 0.0, 0.0) } else { Color.rgb(1.0, 1.0, 1.0) }
+}
+
+priv fn audit_pure_begin(p: UiAuditProfile, w: f32, h: f32) -> RenderContext {
+    let ctx = RenderContext.new(0u64)
+    ctx.viewport = Size.new(w, h)
+    ctx.scale = 1.0
+    ctx.is_light_mode = p.light
+    ctx.dynamic_type_scale = p.text_scale
+    ctx.dynamic_type_override = p.text_scale
+    let accent = SystemColors.fallback(p.light).blue
+    ctx.palette = Palette.for_mode(p.light, false, true, accent)
+    ctx.system_colors = SystemColors.fallback(p.light)
+    ctx.system_colors_key = if p.light { 1u32 } else { 0u32 }
+    ctx.is_ios_platform = p.platform != PLATFORM_MACOS
+    audit_pure_bg(mut ctx, p)
+    ctx
+}
+
+priv fn audit_pure_fit(text: str, max_w: f32, size: f32, weight: u32, mono: bool) -> str needs { UiHost } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 || max_w <= 8.0 { return "" }
+    let w = UiHost.measure_text(trimmed, size, weight, mono).w
+    if w <= max_w { return trimmed.clone() }
+    let cut = UiHost.truncate_text(trimmed, max_w, size, weight, mono)
+    if cut == 0u64 { return "" }
+    trimmed[0u64..cut].clone()
+}
+
+priv fn audit_pure_control(mut ctx: RenderContext, p: UiAuditProfile, c: UiControlPlan, x: f32, y: f32, w: f32, mut out: UiAuditReport) -> f32 needs { UiHost } {
+    let touch = p.platform != PLATFORM_MACOS
+    let size: f32 = if touch { 17.0 * p.text_scale } else { 13.0 }
+    let base_h: f32 = if touch { fmax_f32(44.0, 44.0 * p.text_scale) } else { 28.0 }
+    let extra: f32 = if c.kind == UI_CTRL_CANVAS { c.height + 20.0 }
+        else if c.kind == UI_CTRL_IMAGE || c.kind == UI_CTRL_BAR_CHART || c.kind == UI_CTRL_PHOTO { fmax_f32(80.0, c.height + 24.0) }
+        else if c.kind == UI_CTRL_PARAGRAPH || c.kind == UI_CTRL_TEXT_AREA { fmax_f32(56.0, c.height + 20.0) } else { base_h }
+    let h = if touch { fmax_f32(base_h, extra) } else { fmax_f32(28.0, extra) }
+    if y + h > ctx.viewport.h - 4.0 { return h }
+    if c.id.len() == 0u64 { return h }
+    let raw_label = if c.label.len() > 0u64 { c.label.clone() }
+        else if c.text.len() > 0u64 { c.text.clone() }
+        else if c.placeholder.len() > 0u64 { c.placeholder.clone() }
+        else { c.id.clone() }
+    let label = if raw_label.trim().len() == 0u64 { c.id.clone() } else { raw_label }
+    let role = audit_role(c.kind)
+    let hr = HitRegion.new(c.id, Rect.new(x, y, w, h), 10, role, label)
+    hr.disabled = c.disabled
+    ctx_add_hit(mut ctx, hr)
+    let shown = audit_pure_fit(label, w - 24.0, size, 400u32, false)
+    if shown.len() > 0u64 {
+        let lh = size * 1.1777
+        let ty = y + fmax_f32(4.0, (h - lh) * 0.5)
+        let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, x + 12.0, ty, size, 400u32, false, audit_pure_ink(p))
+    }
+    out.texts = out.texts + 1u64
+    h + 8.0
+}
+
+priv fn audit_pure_forms(mut ctx: RenderContext, p: UiAuditProfile, sections: Vec<UiFormSectionPlan>, x: f32, mut y: f32, w: f32, mut out: UiAuditReport) -> f32 needs { UiHost } {
+    let touch = p.platform != PLATFORM_MACOS
+    let ink = audit_pure_ink(p)
+    let head_size: f32 = if touch { 13.0 * p.text_scale } else { 11.0 }
+    let body_size: f32 = if touch { 17.0 * p.text_scale } else { 13.0 }
+    for sec in sections {
+        let head = sec.title.trim()
+        if head.len() > 0u64 {
+            if y + head_size * 1.5 <= ctx.viewport.h {
+                let shown = audit_pure_fit(head, w, head_size, 600u32, false)
+                let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, x, y, head_size, 600u32, false, ink)
+                out.texts = out.texts + 1u64
+                y = y + head_size * 1.8 + 6.0
+            }
+        }
+        for c in sec.controls {
+            if y >= ctx.viewport.h - 8.0 { break }
+            y = y + audit_pure_control(mut ctx, p, c.clone(), x, y, w, mut out)
+        }
+        let foot = sec.footer.trim()
+        if foot.len() > 0u64 && y + body_size * 1.4 <= ctx.viewport.h {
+            let shown = audit_pure_fit(foot, w, body_size * 0.8, 400u32, false)
+            let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, x, y, body_size * 0.8, 400u32, false, ink)
+            out.texts = out.texts + 1u64
+            y = y + body_size * 1.6
+        }
+        y = y + 12.0
+    }
+    y
+}
+
+priv fn audit_pure_page(p: UiAuditProfile, plan: UiPlan, page: UiPagePlan, w: f32, touch: bool, mut out: UiAuditReport) needs { UiHost } {
+    out.page = page.id.clone()
+    let h = if p.platform == PLATFORM_MACOS { p.height } else { AUDIT_PAGE_H }
+    let ctx = audit_pure_begin(p, w, h)
+    let ink = audit_pure_ink(p)
+    audit_toolbar(page, mut out)
+    let x: f32 = if touch { 16.0 } else { 16.0 }
+    let content_w = fmax_f32(60.0, w - 32.0)
+    let row_h: f32 = if touch { fmax_f32(74.0, 44.0 * p.text_scale) } else { 52.0 }
+    let title_size: f32 = if touch { 17.0 * p.text_scale } else { 13.0 }
+    let sub_size: f32 = if touch { 15.0 * p.text_scale } else { 11.0 }
+    let y: f32 = if touch { 12.0 } else { 40.0 }
+    // Form sections first if the page has no collection, then collections; both use a linear stack.
+    if page.collections.len() == 0u64 {
+        y = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut out)
+    }
+    for col in page.collections {
+        for sec in col.sections {
+            let head = sec.header.trim()
+            if head.len() > 0u64 && y + title_size * 1.5 <= h {
+                let shown = audit_pure_fit(head, content_w, title_size * 0.85, 600u32, false)
+                let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, x, y, title_size * 0.85, 600u32, false, ink)
+                out.texts = out.texts + 1u64
+                y = y + title_size * 1.5 + 4.0
+            }
+            for row in sec.rows {
+                if y + row_h > h - 4.0 { break }
+                let id = if row.full_id.len() > 0u64 { row.full_id.clone() } else { "row_${row.index}" }
+                let title = row.title.trim()
+                let subtitle = row.subtitle.trim()
+                let label = if title.len() > 0u64 { title.clone() } else if subtitle.len() > 0u64 { subtitle.clone() } else { id.clone() }
+                let role = if col.columns.len() > 0u64 { AX_ROLE_ROW } else { AX_ROLE_ROW }
+                let hr = HitRegion.new(id, Rect.new(x, y, content_w, row_h), 5, role, label)
+                hr.press_row = true
+                ctx_add_hit(mut ctx, hr)
+                let rh = row_h
+                let ty = y + 8.0
+                if title.len() > 0u64 {
+                    let avail = fmax_f32(40.0, content_w - 32.0)
+                    let shown = audit_pure_fit(title, avail, title_size, 400u32, false)
+                    let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, x + 16.0, ty, title_size, 400u32, false, ink)
+                    out.texts = out.texts + 1u64
+                    ty = ty + title_size * 1.25
+                }
+                if subtitle.len() > 0u64 && ty + sub_size * 1.2 <= y + rh - 4.0 {
+                    let avail = fmax_f32(40.0, content_w - 32.0)
+                    let shown = audit_pure_fit(subtitle, avail, sub_size, 400u32, false)
+                    let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, x + 16.0, ty, sub_size, 400u32, false, ink)
+                    out.texts = out.texts + 1u64
+                }
+                y = y + rh
+            }
+            let foot = sec.footer.trim()
+            if foot.len() > 0u64 && y + sub_size * 1.4 <= h {
+                let shown = audit_pure_fit(foot, content_w, sub_size * 0.85, 400u32, false)
+                let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, x, y, sub_size * 0.85, 400u32, false, ink)
+                out.texts = out.texts + 1u64
+                y = y + sub_size * 1.5
+            }
+            y = y + 8.0
+        }
+    }
+    if page.collections.len() > 0u64 {
+        let _ = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut out)
+    }
+    ui_audit_frame(ctx, touch, Rect.new(0.0, 0.0, w, h), mut out)
+}
+
+priv fn audit_pure_plan(p: UiAuditProfile, plan: UiPlan, mut out: UiAuditReport) needs { UiHost } {
+    out.profile = p.name.clone()
+    let touch = p.platform != PLATFORM_MACOS
+    if p.platform == PLATFORM_MACOS {
+        for d in plan.destinations {
+            if d.ios_only { continue }
+            audit_pure_page(p, plan, d.root_page.clone(), p.width, false, mut out)
+        }
+        if plan.settings.enabled {
+            out.page = "settings".clone()
+            audit_pure_page(p, plan, plan.settings.page.clone(), p.width, false, mut out)
+        }
+    } else {
+        for d in plan.destinations {
+            if d.sidebar_only { continue }
+            let split = !p.compact && d.has_detail
+            let list_w: f32 = if split { fmin_f32(320.0, p.width * 0.48) } else { p.width }
+            audit_pure_page(p, plan, d.root_page.clone(), list_w, true, mut out)
+            if split { audit_pure_page(p, plan, d.detail_page.clone(), p.width - list_w, true, mut out) }
+            for pushed in d.pushed_pages {
+                if split && pushed.id == d.detail_page.id { continue }
+                let pw: f32 = if split { p.width - list_w } else { p.width }
+                audit_pure_page(p, plan, pushed, pw, true, mut out)
+            }
+        }
+        if plan.sheet.open {
+            out.page = "sheet ${plan.sheet.id}"
+            let h = AUDIT_PAGE_H
+            let w = fmin_f32(p.width, 540.0)
+            let ctx = audit_pure_begin(p, w, h)
+            let ystart: f32 = 56.0
+            let _ = audit_pure_forms(mut ctx, p, plan.sheet.form_sections.clone(), 16.0, mut ystart, w - 32.0, mut out)
+            ui_audit_frame(ctx, true, Rect.new(0.0, 0.0, w, h), mut out)
+        }
+    }
+}
+
+/// Pure-VM page audit: builds a deterministic RenderContext from a `UiPlan` using
+/// the committed SF metrics, without BkHost or CoreText.
+pub fn ui_audit_plan_pure(p: UiAuditProfile, plan: UiPlan, mut out: UiAuditReport) {
+    provide { UiHost.Sf } {
+        audit_pure_plan(p, plan, mut out)
+    }
+}
+
+/// Pure-VM equivalent of `ui_audit_app`: draws/updates through the app's `draw`/`on`
+/// and audits every profile without BkHost.  Used by `bk audit --engine vm`.
+@inline
+pub fn ui_audit_app_vm<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(
+    data: () -> Data,
+    win: () -> Win,
+    draw: (mut Data, mut Win, mut App<Msg>) -> (),
+    on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> ()
+) -> UiAuditReport {
+    let out = UiAuditReport.new()
+    for p in ui_audit_profiles() {
+        let presses: Vec<(str, str)> = Vec.new()
+        presses.push(("", ""))
+        let at = 0u64
+        while at < presses.len() {
+            let (dest, id) = presses[at].clone()
+            let d = data()
+            let w = win()
+            let reads: Vec<DataLoadResult> = Vec.new()
+            let plan = UiPlan.new()
+            let widths: Vec<UiCanvasWidth> = Vec.new()
+            for step in 0..5u64 {
+                if step == 2u64 && id == "" { continue }
+                if step == 4u64 {
+                    if !audit_has_canvas(plan) { continue }
+                    let unmeasured = UiAuditReport.new()
+                    ui_audit_plan_pure(p, plan.clone(), mut unmeasured)
+                }
+                let inp = ui_audit_inputs(p)
+                inp.canvas_widths = widths.clone()
+                inp.is_startup = step == 0u64
+                if step == 2u64 {
+                    inp.shown_dest_id = dest.clone()
+                    inp.clicked_id = id.clone()
+                }
+                plan = audit_turn<Data, Win, Msg>(mut d, mut w, move inp, mut reads, { d, w, a => draw(mut d, mut w, mut a) }, { d, w, move m, fx => on(mut d, mut w, move m, mut fx) })
+            }
+            if at == 0u64 { for more in audit_presses(plan.clone()) { presses.push(more.clone()) } }
+            ui_audit_plan_pure(p, plan.clone(), mut out)
+            at = at + 1u64
+        }
+    }
+    out
+}

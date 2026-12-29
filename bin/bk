@@ -32,6 +32,8 @@ The app's name, bundle id and so on come from its bk.json. Options win over it.
 Options: --app DIR, --name NAME, --bundle-id ID, --accent RRGGBB[,DARK_RRGGBB],
          --bloodkit DIR (build with the BloodKit clone in DIR, and look for saves there too),
          --once, --release, --reset-state
+         --background (mac default: launch without stealing focus, BK_BACKGROUND=1),
+         --foreground (mac: let the app come to the front)
 Only ios: --udid SIMULATOR, --background-audio (declare the audio background mode),
           --framework NAME, --resource PATH (both can repeat)
 EOF
@@ -61,6 +63,7 @@ Only ios: --sim (the default), --device, --display-name NAME, --icon FILE (a PNG
           --framework NAME (link another Apple framework), --resource PATH (a file or folder for the bundle);
           both can repeat
   bk run ios [--udid UDID]   Use a specific iOS simulator. See 'bk doctor' for booted simulator IDs.
+  bk run mac --background    Build and launch without stealing focus (BK_BACKGROUND=1, open -g -n --args --bk-background)
 With --device, 'bk run' only builds: Xcode's devicectl installs the app on a device.
 EOF
         look) cat <<'EOF' ;;
@@ -127,13 +130,15 @@ EOF
         api) echo "Usage: bk api [index | show Type.member ...] (try p.virtual_list)" ;;
         lint) echo "Usage: bk lint [--json] [--strict] [--app DIR | DIR]" ;;
         test) cat <<'EOF' ;;
-Usage: bk test [--json] [package] [options of 'blood test']
+Usage: bk test [--json] [--vm] [--all|--vendor] [package] [options of 'blood test']
 Runs 'blood check --all-errors' and 'blood test'. In the BloodKit repository it tests the package bloodkit unless
-you name another one, and in an app the whole workspace.
+you name another one. In an app it tests only the app's own package; --all (or --vendor) includes the vendored
+BloodKit suite. --vm runs blood test --engine vm.
   bk test -k scroll
+  bk test --vm
 EOF
         check) cat <<'EOF' ;;
-Usage: bk check [--json] [--headless] [--mac] [--ios] [--all]
+Usage: bk check [--json] [--sweep] [--headless] [--mac] [--ios] [--all]
   --headless   the default, opens no window: blood check, blood test, the native code with clang for all three
                SDKs with warnings as errors, and whether the compiled shaders belong to their source. In the
                BloodKit repository also whether text wraps as in TextKit, and whether the native code uses an
@@ -142,7 +147,22 @@ Usage: bk check [--json] [--headless] [--mac] [--ios] [--all]
                cua-driver is installed
   --ios        the iOS build cache and iPhone tests that run on this Mac without a simulator
   --all        all three
+  --sweep      with --json: run up to 5 shadow passes, stubbing the first failing statement each pass, to reveal
+               errors hidden by Blood's one-error-per-definition cap
 --mac and --ios are only in the BloodKit repository. Tests that need a simulator run separately.
+EOF
+        recipe) cat <<'EOF' ;;
+Usage: bk recipe list [QUERY...] [--json]
+       bk recipe show ID [--path] [--namespace PKG] [--json]
+Lists 17 executable, compiler-verified BloodKit idioms, or prints one recipe's state.blood + draw.blood.
+  bk recipe list dirty sheet
+  bk recipe show sheet-form
+EOF
+        verify) cat <<'EOF' ;;
+Usage: bk verify [--json] [--fast|--full] [--plan] [--budget-ms N] [--no-cache] [--strict]
+Plans tiers from changed paths (T0 lint, T1 type/clang, T2 vm, T3 audit, T4 visual, T5 live, T6 heavy),
+runs them with lock protection and an ok-only cache, and prints a compact verdict (<=500 tokens with --json).
+Exit codes: 0 pass, 1 findings, 2 usage, 3 compile/infra, 75 busy, 124 budget exceeded.
 EOF
         doctor) echo "Usage: bk doctor [--json]"
                 echo "Looks for Blood, Xcode, the SDKs, simulators and signing, and prints a fix for each problem." ;;
@@ -164,15 +184,18 @@ Usage: bk <command> [arguments]
   bk build <mac|ios>                Release build
   bk archive ios                    Make an .xcarchive, optionally export or upload (experimental)
   bk api [show p.virtual_list]      List declarative members or show signatures
+  bk recipe list|show               List or print the 17 verified recipe packages
   bk lint [DIR]                     Blood and BloodKit diagnostics
-  --json                            Available on lint, check, test and doctor
-  bk test                           Type check and unit tests
-  bk check                          Every check that opens no window: types, tests, native code, shaders
+  --json                            Available on lint, check, test, doctor and verify
+  bk test [--vm] [--all]            Type check and app unit tests (app-scoped in generated apps)
+  bk check [--sweep]                Every check that opens no window: types, tests, native code, shaders
+  bk verify [--json]                Cheap changed-path tiers, cached, one compact verdict
   bk doctor                         Check Blood, Xcode, SDKs and simulators, with a fix for each problem
   bk shaders                        Compile the Metal shaders again
   bk version                        Versions of BloodKit and Blood
 
 For iOS audio apps, pass --background-audio to build, run or dev to declare background playback.
+For focusless Mac runs use 'bk run mac --background' (or 'bk dev mac --background|--foreground').
 
 'bk <command> --help' says more. bk works on the workspace you are in: your app, or the BloodKit repository.
 EOF
@@ -301,7 +324,7 @@ cmd_ctl() {  # cmd_ctl inspect|a11y|act <arguments>
 }
 
 cmd_build() {
-    local verb="$1" platform="${2:-}" own_app="" own_entry=0 device=0 flag="" local_kit="" copy="" app_at="" arg cmd
+    local verb="$1" platform="${2:-}" own_app="" own_entry=0 device=0 bg=0 flag="" local_kit="" copy="" app_at="" arg cmd
     local args=() full=()  # What was typed without --bloodkit, and the same with full paths
     if [[ "$verb" == archive && "$platform" != ios ]]; then misuse "it only makes archives for ios: bk archive ios." archive; fi
     case "$platform" in
@@ -340,6 +363,11 @@ cmd_build() {
                 flag="$arg" ;;
             --device) device=1 ;;
             --sim) device=0 ;;
+            --background)
+                [[ "$verb$platform" == runmac ]] || misuse "--background is only for 'bk run mac'." "$verb"
+                bg=1; continue ;;
+            --foreground)
+                misuse "--foreground is for 'bk dev mac'; run mac launches in the background with --background." "$verb" ;;
             --background-audio) [[ "$platform" == ios ]] || misuse "--background-audio is only for ios." "$verb" ;;
         esac
         args+=("$arg"); full+=("$arg")
@@ -385,7 +413,25 @@ cmd_build() {
         echo "bk: built, but not started. To install it: xcrun devicectl device install app --device <DEVICE> <the .app above>" >&2
         return
     fi
-    if [[ "$verb" == "run" ]]; then cmd+=(--run); fi
+    if [[ "$verb" == "run" && "$bg" -eq 0 ]]; then cmd+=(--run); fi
+    if [[ "$bg" -eq 1 ]]; then
+        local log rc=0 line bundle="" out_root="" name=""
+        log="$(mktemp "${TMPDIR:-/tmp}/bk_run.XXXXXX")"
+        set +e
+        "${cmd[@]}" ${args[@]+"${args[@]}"} 2>&1 | tee "$log"
+        rc=${PIPESTATUS[0]}
+        set -e
+        if [[ "$rc" -ne 0 ]]; then rm -f "$log"; return "$rc"; fi
+        line="$(grep -m1 'Bundling .*\.app' "$log" || true)"
+        name="${line#*Bundling }"; name="${name%.app...}"
+        out_root="$(grep -m1 '^\[1/2\] Building .* -> ' "$log" | sed 's/^\[1\/2\] Building .* -> //' || true)"
+        if [[ -n "$out_root" ]]; then out_root="$(dirname "$out_root")"; else out_root="$ROOT/build"; fi
+        bundle="$out_root/$name.app"
+        rm -f "$log"
+        [[ -d "$bundle" ]] || die "built app not found at $bundle"
+        BK_BACKGROUND=1 open -g -n "$bundle" --args --bk-background
+        return 0
+    fi
     exec "${cmd[@]}" ${args[@]+"${args[@]}"}  # last, so they win over the ones above
 }
 
@@ -416,21 +462,54 @@ cmd_audit() {
 
 blood_check() { (cd "$ROOT" && blood check --all-errors ${BK_CAPTURE:+--json} "$@"); }
 
-blood_test() {
-    if [[ "$IS_REPO" -eq 1 ]]; then case "${1:-}" in ""|-*) set -- bloodkit "$@" ;; esac; fi
-    (cd "$ROOT" && blood test ${BK_CAPTURE:+--json} "$@")
+blood_test() { (cd "$ROOT" && blood test ${BK_CAPTURE:+--json} "$@"); }
+
+app_package() {
+    local pkg="" p
+    if [[ -f "$ROOT/bk.json" ]]; then
+        pkg="$(/usr/bin/python3 -B -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("app",""))
+except Exception: pass' "$ROOT/bk.json" 2>/dev/null || true)"
+    fi
+    if [[ -n "$pkg" && -f "$ROOT/$pkg/package.blood" ]]; then printf '%s\n' "$pkg"; return; fi
+    for p in "$ROOT"/*/package.blood; do
+        [[ -f "$p" ]] || continue
+        pkg="${p%/package.blood}"; pkg="${pkg##*/}"
+        case "$pkg" in bloodkit|vendor|build|examples|recipes|docs|scripts|bin) continue ;; esac
+        if [[ -f "$ROOT/$pkg/src/state.blood" ]]; then printf '%s\n' "$pkg"; return; fi
+    done
 }
 
 cmd_test() {
     need_workspace; use_blood
+    local all=0 vm=0 arg pkg="" app_mode=0
+    local requested=() test_args=()
+    for arg in "$@"; do
+        case "$arg" in
+            --all|--vendor) all=1 ;;
+            --vm) vm=1 ;;
+            *) requested+=("$arg") ;;
+        esac
+    done
+    if [[ "$IS_REPO" -eq 0 ]]; then app_mode=1; pkg="$(app_package)"; fi
+    if [[ "$vm" -eq 1 ]]; then test_args+=(--engine vm); fi
+    if [[ "$app_mode" -eq 1 && "$all" -eq 0 && -n "$pkg" ]]; then
+        case "${requested[0]:-}" in
+            ""|-*) requested=("$pkg" ${requested[@]+"${requested[@]}"}) ;;
+        esac
+    elif [[ "$IS_REPO" -eq 1 ]]; then
+        case "${requested[0]:-}" in
+            ""|-*) requested=(bloodkit ${requested[@]+"${requested[@]}"}) ;;
+        esac
+    fi
     if [[ -n "${BK_CAPTURE:-}" ]]; then
         step "blood check" blood_check
         [[ -z "$FAILED" ]] || return 1
-        step "blood test" blood_test "$@"
+        step "blood test" blood_test ${requested[@]+"${requested[@]}"} ${test_args[@]+"${test_args[@]}"}
         [[ -z "$FAILED" ]]
     else
         blood_check
-        blood_test "$@"
+        blood_test ${requested[@]+"${requested[@]}"} ${test_args[@]+"${test_args[@]}"}
     fi
 }
 
@@ -507,7 +586,13 @@ check_headless() {
     clang_check iphonesimulator -mios-simulator-version-min=17.4 ios/bloodkit_uikit.m > "$TMP/sim.log" 2>&1 & sim=$!
     clang_check iphoneos -miphoneos-version-min=17.4 ios/bloodkit_uikit.m > "$TMP/ios.log" 2>&1 & ios=$!
     step "blood check --all-errors" blood_check
-    step "blood test" blood_test
+    if [[ "$IS_REPO" -eq 1 ]]; then
+        step "blood test" blood_test bloodkit
+    else
+        local app_pkg=""
+        app_pkg="$(app_package)"
+        step "blood test" blood_test ${app_pkg:+"$app_pkg"}
+    fi
     if [[ "$IS_REPO" -eq 1 ]]; then
         run_script test-event-dispatch.py
         run_script test-privacy-apis.py
@@ -593,9 +678,20 @@ CMD="$1"; shift
 case "$CMD" in
     -h|--help|help) help_for "${1:-}"; exit ;;
     --version) CMD=version ;;
-    api|lint|new|dev|inspect|a11y|act|build|run|look|audit|archive|test|check|doctor|shaders|version) ;;
+    api|lint|new|dev|inspect|a11y|act|build|run|look|audit|archive|test|check|doctor|shaders|version|recipe|verify) ;;
     *) misuse "there is no command '$CMD'." ;;
 esac
+if [[ "$CMD" == "check" ]]; then
+    for ARG in "$@"; do
+        case "$ARG" in -h|--help) help_for check; exit ;; esac
+    done
+    for ARG in "$@"; do
+        if [[ "$ARG" == "--sweep" ]]; then
+            export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
+            exec /usr/bin/python3 -B "$BK_HOME/scripts/bk_diag.py" sweep "$@"
+        fi
+    done
+fi
 for ARG in "$@"; do
     case "$CMD:$ARG" in
         test:--json|check:--json|doctor:--json)
@@ -609,6 +705,12 @@ case "$CMD" in
         cd "$ROOT"
         export BK_KIT="$KIT"
         exec /usr/bin/python3 -B "$BK_HOME/scripts/bk_$CMD.py" "$@" ;;
+    recipe)
+        find_workspace || true
+        exec /usr/bin/python3 -B "$BK_HOME/scripts/bk_recipe.py" "$@" ;;
+    verify)
+        export BK_VERIFY_WORKSPACE="$PWD"
+        exec /usr/bin/python3 -S -B "$BK_HOME/scripts/bk_verify.py" "$@" ;;
     inspect|a11y|act) cmd_ctl "$CMD" "$@" ;;
     build|run|look|archive) cmd_build "$CMD" "$@" ;;
     doctor|shaders|version) [[ $# -eq 0 ]] || misuse "it takes no arguments, but got '$1'." "$CMD"; "cmd_$CMD" ;;

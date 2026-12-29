@@ -1,0 +1,364 @@
+/// Pure declarative UI description for Notes (macOS, iPhone, iPhone Duo & iPadOS).
+namespace notes
+
+priv fn draw_item_detail(mut data: Data, item_idx: u64, mut p: bloodkit.Page<Msg>) -> bool {
+    let revision = data.store_revision
+    let it = data.items[item_idx].clone()
+    let prev_fav = it.favorite
+    let prev_cat = it.category
+    let prev_pri = it.priority
+    let cats = category_names()
+    p.toolbar_button("det_edit_${revision}_${it.id}", "Edit", "pencil", .Plain, .OpenEdit(revision, it.id))
+    p.form { f =>
+        draw_store_notice(data, mut f, "detail_")
+        f.section("Details") { s =>
+            s.value("Title", it.title)
+            if it.subtitle.len() > 0u64 {
+                s.value("Subtitle", it.subtitle)
+            }
+            s.switch("det_fav_${revision}_${it.id}", "Favorite", mut data.items[item_idx].favorite)
+            s.picker("det_cat_${revision}_${it.id}", "Category", mut data.items[item_idx].category, cats.view_of())
+            s.slider("det_pri_${revision}_${it.id}", "Priority", mut data.items[item_idx].priority, 0.0, 1.0)
+        }
+        f.section("Notes") { s =>
+            s.paragraph(if it.notes.len() > 0u64 { it.notes } else { "No notes yet." })
+        }
+        f.section("") { s =>
+            let rids: Vec<str> = Vec.with_capacity(1u64)
+            rids.push(item_row_id(it.id))
+            s.destructive_button("det_del_${revision}_${it.id}", "Delete Item", .DeleteIds(revision, rids))
+        }
+    }
+    data.items[item_idx].favorite != prev_fav
+        || data.items[item_idx].category != prev_cat
+        || data.items[item_idx].priority != prev_pri
+}
+
+priv fn draw_store_notice(data: Data, mut f: bloodkit.Form<Msg>, prefix: str) {
+    if data.store_protected {
+        f.section("Autosave Paused") { s =>
+            s.paragraph(data.load_error)
+            s.paragraph("Changes are only in memory. Loading a repaired file discards those changes. Replace the file to keep them.")
+            s.button("${prefix}retry_load", "Retry Load", .RetryLoad)
+            s.destructive_button("${prefix}replace_store", "Replace File…", .AskReplaceStore)
+        }
+    } else if data.save_error != "" {
+        f.section("Save Failed") { s =>
+            s.paragraph(data.save_error)
+            s.paragraph("Your latest changes are only in memory. Retry before quitting.")
+            s.button("${prefix}retry_save", "Retry Save", .RetrySave)
+        }
+    }
+}
+
+priv fn draw_settings_form(mut data: Data, mut p: bloodkit.Page<Msg>) -> bool {
+    let cats = category_names()
+    let revision = data.store_revision
+    let items_rev = data.items_revision
+    let sort_opts: Vec<str> = Vec.with_capacity(3u64)
+    sort_opts.push("Title"); sort_opts.push("Category"); sort_opts.push("Priority")
+    let sort_idx: u64 = if data.sort_col == "Category" { 1u64 } else if data.sort_col == "Priority" { 2u64 } else { 0u64 }
+    let prev_fav = data.favorites_only
+    let prev_cat = data.default_category
+    let prev_sort = sort_idx
+
+    p.form { f =>
+        f.section("Display") { s =>
+            s.switch("set_fav_only", "Favorites Only", mut data.favorites_only)
+            s.picker("set_def_cat", "Default Category", mut data.default_category, cats.view_of())
+            s.segmented("set_sort", "Sort By", mut sort_idx, sort_opts.view_of())
+        }
+        draw_store_notice(data, mut f, "set_")
+        if !data.store_protected {
+            f.section("Data") { s =>
+                s.value("Items", "${data.items.len()}")
+                s.destructive_button("set_reset_${revision}_${items_rev}", "Reset Sample Data", .AskReset(revision, items_rev))
+            }
+        }
+    }
+    if sort_idx != prev_sort {
+        data.sort_col = if sort_idx == 1u64 { "Category" } else if sort_idx == 2u64 { "Priority" } else { "Title" }
+    }
+    data.favorites_only != prev_fav || data.default_category != prev_cat
+}
+
+priv fn draw_items_collection(
+    mut data: Data,
+    mut win: Win,
+    is_ios: bool,
+    fav_tab: bool,
+    mut d: bloodkit.Destination<Msg>
+) {
+    let revision = data.store_revision
+    d.search(mut win.search, "Search")
+    let pinned = visible_indices(data, win.search, fav_tab, 1u32)
+    let others = visible_indices(data, win.search, fav_tab, 0u32)
+    let total = pinned.len() + others.len()
+
+    d.toolbar_button("add_${revision}", "New Item", "plus", .Plain, .OpenAdd(revision))
+    d.toolbar_menu("sort", "Sort", "arrow.up.arrow.down") { m =>
+        m.option("Title", data.sort_col == "Title", .SetSort("Title"))
+        m.option("Category", data.sort_col == "Category", .SetSort("Category"))
+        m.option("Priority", data.sort_col == "Priority", .SetSort("Priority"))
+    }
+
+    if data.store_protected || data.save_error != "" {
+        d.form { f => draw_store_notice(data, mut f, if fav_tab { "fav_" } else { "" }) }
+    }
+    if total == 0u64 {
+        if win.search.len() > 0u64 {
+            d.empty_state_plain("magnifyingglass", "No Matches", "Try a different search term.")
+        } else {
+            d.empty_state("tray", "No Items Yet", "Add an item to get started.", "New Item", .OpenAdd(revision))
+        }
+        return
+    }
+
+    // Queued row menus and swipes identify the list, section and row. Keep
+    // selection IDs stable but retire the old list's actions on a reload.
+    d.collection("items_${revision}", total) { c =>
+        c.column("Title", 240.0, 140.0)
+        c.column("Category", 110.0, 90.0)
+        c.column("Priority", 90.0, 80.0)
+        c.sort(mut data.sort_col, mut data.sort_asc)
+        // The binding handles Mac clicks, including Command and Shift. Keep the iOS path current across folds.
+        c.with_selection(mut win.selected) { c =>
+            if pinned.len() > 0u64 {
+                c.section_id_at(pinned.len()) { i => item_row_id(data.items[pinned[i]].id) }
+                c.section("pinned", "Pinned", "", pinned.len()) { r =>
+                    let it = data.items[pinned[r.index]].clone()
+                    let rid = item_row_id(it.id)
+                    let del_one: Vec<str> = Vec.with_capacity(1u64)
+                    del_one.push(rid.clone())
+                    r.id(rid.clone())
+                    r.icon(category_symbol(it.category), category_tint(it.category))
+                    r.title(it.title.clone())
+                    r.subtitle(it.subtitle.clone())
+                    r.value(category_name(it.category))
+                    r.badge("star.fill", .Orange)
+                    r.chevron(true)
+                    r.cell("Title", it.title)
+                    r.cell("Category", category_name(it.category))
+                    r.cell("Priority", "${(it.priority * 100.0).to_i32()}%")
+                    r.swipe_trailing("Delete", "trash.fill", .Destructive, .Red, .DeleteIds(revision, del_one.clone()))
+                    r.swipe_leading("Unpin", "star.slash", .Orange, .ToggleFavorite(revision, it.id))
+                    r.context_action("Edit", "pencil", .Plain, .OpenEdit(revision, it.id))
+                    r.context_action("Unpin", "star.slash", .Plain, .ToggleFavorite(revision, it.id))
+                    r.context_action("Delete", "trash", .Destructive, .DeleteIds(revision, del_one))
+                    if is_ios { r.on_tap(.OpenDetail(revision, rid)) }
+                }
+            }
+            if others.len() > 0u64 {
+                let hdr = if pinned.len() > 0u64 { "All Items" } else { "" }
+                c.section_id_at(others.len()) { i => item_row_id(data.items[others[i]].id) }
+                c.section("all", hdr, "${total} items", others.len()) { r =>
+                    let it = data.items[others[r.index]].clone()
+                    let rid = item_row_id(it.id)
+                    let del_one: Vec<str> = Vec.with_capacity(1u64)
+                    del_one.push(rid.clone())
+                    r.id(rid.clone())
+                    r.icon(category_symbol(it.category), category_tint(it.category))
+                    r.title(it.title.clone())
+                    r.subtitle(it.subtitle.clone())
+                    r.value(category_name(it.category))
+                    r.chevron(true)
+                    r.cell("Title", it.title)
+                    r.cell("Category", category_name(it.category))
+                    r.cell("Priority", "${(it.priority * 100.0).to_i32()}%")
+                    r.swipe_trailing("Delete", "trash.fill", .Destructive, .Red, .DeleteIds(revision, del_one.clone()))
+                    r.swipe_leading("Pin", "star.fill", .Orange, .ToggleFavorite(revision, it.id))
+                    r.context_action("Edit", "pencil", .Plain, .OpenEdit(revision, it.id))
+                    r.context_action("Pin", "star", .Plain, .ToggleFavorite(revision, it.id))
+                    r.context_action("Delete", "trash", .Destructive, .DeleteIds(revision, del_one))
+                    if is_ios { r.on_tap(.OpenDetail(revision, rid)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn detail_index(data: Data, win: Win, fav_tab: bool) -> i64 {
+    let q = ascii_lower(win.search)
+    for i in 0..win.selected.items.len() {
+        let idx = find_item_idx_by_row_id(data, win.selected.items[i])
+        if idx >= 0i64 && matches_item(data.items[idx.to_u64()], q, data.favorites_only || fav_tab) { return idx }
+    }
+    -1i64
+}
+
+// A native edit can take its own pass before the next queued command even
+// when the control reports its current value and no binding changes.
+priv fn has_user_input(inp: bloodkit.UiFrameInputs) -> bool {
+    inp.ctrl_evs.len() > 0u64 || inp.text_evs.len() > 0u64
+        || inp.clicked_id != "" || inp.double_clicked_id != ""
+        || inp.menu_action_id != 0u32 || inp.toolbar_action_id != 0u32 || inp.shortcut_key != ""
+        || inp.select_all_pressed || inp.key_move != 0i64 || inp.key_find != "" || inp.sort_clicked_col != ""
+        || inp.swipe_row_hash != 0u32 || inp.swipe_action_hash != 0u32 || inp.refreshed_id != ""
+        || inp.sidebar_selected_id != "" || inp.tab_selected_id != "" || inp.nav_popped || inp.search_changed
+        || inp.sheet_dismiss_attempt || inp.sheet_dismissed || inp.cover_dismissed
+        || inp.accessory_action >= 0i32 || inp.accessory_seeks.len() > 0u64
+        || inp.grid_open >= 0i64 || inp.grid_target >= 0i64
+        || inp.reorder_lift_row != "" || inp.reorder_collection_id != "" || inp.reorder_col_hash != 0u32
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title(APP_TITLE)
+    app.on_startup(.LoadSaved)
+    if app.data_read("store") is .Some(res) { app.emit(.StoreLoaded(res)) }
+    if app.data_saved("store") is .Some(res) { app.emit(.StoreSaved(res)) }
+    if app.defaults_loaded("fav_only") is .Some(v) { app.emit(.FavPrefLoaded(v)) }
+    if app.defaults_loaded("def_cat") is .Some(v) { app.emit(.CatPrefLoaded(v)) }
+
+    reconcile_selection(data, mut win)
+    let command = !app.inputs.consumed && (app.inputs.menu_action_id != 0u32 || app.inputs.shortcut_key != "")
+    let before = if command { visible_selected_ids(data, win) } else { std.Set.new<str>() }
+    app.active_destination(mut win.tab)
+    app.nav_path(mut win.path)
+
+    let revision = data.store_revision
+    let is_compact = app.is_compact()
+    let is_ios = app.is_ios()
+    let detail_changed = false
+    let prefs_changed = false
+    let fav_count: u32 = 0u32
+    for i in 0..data.items.len() {
+        if data.items[i].favorite { fav_count = fav_count + 1u32 }
+    }
+
+    app.destination("items", "Items", "tray.fill") { d =>
+        d.title(APP_TITLE)
+        d.count(data.items.len().to_u32())
+        draw_items_collection(mut data, mut win, is_ios, false, mut d)
+        // An open page survives filtering and folds until Back or deletion.
+        let sel_idx = if win.path.is_empty() { detail_index(data, win, false) }
+            else { find_item_idx_by_row_id(data, win.path.top_id()) }
+        if sel_idx >= 0i64 {
+            let su = sel_idx.to_u64()
+            let sel_id = item_row_id(data.items[su].id)
+            let stitle = data.items[su].title.clone()
+            // One page per item, so a fold carries its scroll position and a new selection starts at the top.
+            d.detail(sel_id.clone(), stitle.clone()) { p =>
+                if draw_item_detail(mut data, su, mut p) { detail_changed = true }
+            }
+            if is_compact && !win.path.is_empty() {
+                d.pushed_page(sel_id.clone(), stitle) { p =>
+                    if draw_item_detail(mut data, su, mut p) { detail_changed = true }
+                }
+            }
+        }
+    }
+
+    app.destination("favorites", "Favorites", "star.fill") { d =>
+        d.sidebar_only()
+        d.title("Favorites")
+        d.count(fav_count)
+        draw_items_collection(mut data, mut win, is_ios, true, mut d)
+        let sel_idx = detail_index(data, win, true)
+        if sel_idx >= 0i64 {
+            let su = sel_idx.to_u64()
+            let sel_id = item_row_id(data.items[su].id)
+            d.detail(sel_id.clone(), data.items[su].title.clone()) { p =>
+                if draw_item_detail(mut data, su, mut p) { detail_changed = true }
+            }
+        }
+    }
+
+    if detail_changed {
+        data.items_revision = data.items_revision + 1u64
+        app.emit(.PersistNow(revision))
+    }
+
+    app.destination("settings", "Settings", "gearshape.fill") { d =>
+        d.ios_only()
+        if draw_settings_form(mut data, mut d.root) { prefs_changed = true }
+    }
+
+    app.settings_window("Settings", 500.0, 340.0) { p =>
+        if draw_settings_form(mut data, mut p) { prefs_changed = true }
+    }
+
+    if prefs_changed { app.emit(.SavePrefs) }
+
+    // Drop hidden rows before a later poll or peer edit can make them
+    // eligible for a command the user already queued.
+    let current = visible_selected_ids(data, win)
+    if current.len() < win.selected.len() {
+        let ids = std.mem.take(mut win.selected.items)
+        for id in move ids {
+            if current.contains(id) { win.selected.items.push(id) }
+        }
+        repair_anchor(mut win.selected)
+    }
+
+    // Preserve selection order, limiting queued commands to what was visible.
+    let visible_sel: Vec<str> = Vec.new()
+    for i in 0..win.selected.items.len() {
+        let id = win.selected.items[i]
+        if command {
+            if !before.contains(id) { continue }
+            if win.shown_selected_ids is .Some(shown) {
+                if !shown.contains(id) { continue }
+            }
+        }
+        visible_sel.push(id.clone())
+    }
+    let has_sel = visible_sel.len() > 0u64
+    let idx = if has_sel { find_item_idx_by_row_id(data, visible_sel[0]).to_u64() } else { 0u64 }
+    let sel_item_id = if has_sel { data.items[idx].id } else { 0u64 }
+    let sel_fav = has_sel && data.items[idx].favorite
+
+    // Native macOS menu bar: Cmd+N creates a New Item (New Window automatically moves to Opt+Cmd+N)
+    app.menu("File") { m =>
+        m.item("New Item…", "n", bloodkit.MOD_CMD, true, .OpenAdd(revision))
+    }
+    app.menu("Item") { m =>
+        m.item("Edit Item…", "e", bloodkit.MOD_CMD, has_sel, .OpenEdit(revision, sel_item_id))
+        m.checked_item("Favorite", "f", bloodkit.MOD_CMD | bloodkit.MOD_SHIFT, has_sel, sel_fav, .ToggleFavorite(revision, sel_item_id))
+        m.separator()
+        m.item("Delete Selected", "backspace", bloodkit.MOD_CMD, has_sel, .DeleteIds(revision, visible_sel.clone()))
+    }
+
+    if win.draft is .Some(dr0) {
+        let dr = dr0.clone()
+        let cats = category_names()
+        let missing = !dr.is_new && (dr.store_revision != data.store_revision || find_item_idx(data, dr.edit_id) < 0i64)
+        let title_str = if missing { "Item Deleted" } else if dr.is_new { "New Item" } else { "Edit Item" }
+        app.sheet("edit_${revision}", title_str) { sh =>
+            sh.dirty(draft_is_dirty(dr), .AskDiscard)
+            sh.confirm("checkmark", dr.title.len() > 0u64, .SaveDraft(revision))
+            sh.confirm_title(if missing { "Save as New" } else if dr.is_new { "Add" } else { "Save" })
+            sh.cancel(.CancelDraft(revision))
+            sh.form { f =>
+                if !missing {
+                    if dr.conflict is .Some(c) {
+                        f.section("Changed in Another Window") { s =>
+                            s.paragraph("Conflicting fields: ${c.fields}.")
+                            if c.attempt > 1u64 { s.paragraph("Review the latest changes before saving again.") }
+                            if std.text.contains(c.fields, "Title") { s.value("Current title", c.live.title) }
+                            s.paragraph("Keep your edits or replace the entire draft with the current item.")
+                            s.button("keep_${revision}_${dr.edit_id}_${c.attempt}", "Keep My Edits", .KeepEdits(revision, c.attempt))
+                            s.button("current_${revision}_${dr.edit_id}", "Use Current Values", .OpenEdit(revision, dr.edit_id))
+                        }
+                    }
+                }
+                f.section("Item") { s =>
+                    s.text_field("sh_title", "Title", mut dr.title, "Title")
+                    s.text_field("sh_sub", "Subtitle", mut dr.subtitle, "Subtitle")
+                    s.picker("sh_cat", "Category", mut dr.category, cats.view_of())
+                    s.switch("sh_fav", "Favorite", mut dr.favorite)
+                    s.slider("sh_pri", "Priority", mut dr.priority, 0.0, 1.0)
+                }
+                f.section("Notes") { s =>
+                    s.text_area("sh_notes", "Notes", mut dr.notes, 110.0)
+                }
+            }
+        }
+        win.draft = .Some(dr)
+    }
+
+    // Several presses can run before the next presentation. Only a settled
+    // draw or an idle frame replaces the targets the user saw.
+    if app.inputs.consumed || (app.emitted.len() == 0u64 && !app.binding_changed && !has_user_input(app.inputs)) {
+        win.shown_selected_ids = .Some(current)
+    }
+}

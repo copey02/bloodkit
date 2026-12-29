@@ -1,0 +1,55 @@
+namespace recipe_multi_window
+
+pub struct Item { pub id: u64, pub title: str }
+pub struct Data { pub next_id: u64, pub items: Vec<Item> }
+pub struct Win { pub selected: bloodkit.SelectionSet, pub tab: str }
+
+@derive(std.Json)
+pub struct WinState { pub tab: str, pub selected: str }
+
+pub enum Msg { NewWindow, Delete(str), Restore(str) }
+
+pub fn init_data() -> Data {
+    let items: Vec<Item> = Vec.new()
+    items.push(Item { id: 1u64, title: "First" })
+    items.push(Item { id: 2u64, title: "Second" })
+    Data { next_id: 3u64, items: items }
+}
+pub fn init_win() -> Win { Win { selected: bloodkit.SelectionSet.new(), tab: "items" } }
+
+pub fn has(data: Data, rid: str) -> bool {
+    for i in 0..data.items.len() { if "item_${data.items[i].id}" == rid { return true } }
+    false
+}
+
+pub fn prune(mut win: Win, data: Data) {
+    let ids = win.selected.ids()
+    for i in 0..ids.len() {
+        if !has(data, ids[i]) { win.selected.remove(ids[i]) }
+    }
+}
+
+priv fn decode_state(text: str) -> Option<WinState> {
+    try { .Some(std.json.decode<WinState>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .NewWindow => fx.new_window(),
+        .Delete(rid) => {
+            let kept: Vec<Item> = Vec.new()
+            for i in 0..data.items.len() {
+                if "item_${data.items[i].id}" != rid { kept.push(data.items[i].clone()) }
+            }
+            data.items = kept
+            prune(mut win, data)
+            let sel = if win.selected.first() is .Some(s) { s } else { "" }
+            fx.save_win_state(std.json.encode(WinState { tab: win.tab.clone(), selected: sel }))
+        }
+        .Restore(s) => if decode_state(s) is .Some(st) {
+            win.tab = st.tab
+            if has(data, st.selected) { win.selected.set_single(st.selected) }
+            else { win.selected.clear() }
+        },
+    }
+}

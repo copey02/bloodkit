@@ -150,8 +150,9 @@ class MacApp:
     def start(self, bundle, opts, env, log, log_path):
         with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as f:
             binary = os.path.join(bundle, "Contents", "MacOS", plistlib.load(f)["CFBundleExecutable"])
-        # In the background: the app must never come in front of the editor.
-        self.proc = subprocess.Popen([binary], env=dict(os.environ, BK_BACKGROUND="1", **env), start_new_session=True,
+        # In the background: the app must never come in front of the editor. --foreground opts out.
+        background = "1" if not getattr(opts, "foreground", False) else "0"
+        self.proc = subprocess.Popen([binary], env=dict(os.environ, BK_BACKGROUND=background, **env), start_new_session=True,
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 
     def ended(self):
@@ -536,6 +537,8 @@ def main():
     p.add_argument("--once", action="store_true", help="build and start once, wait for the first frame, then stop: for checks")
     p.add_argument("--release", action="store_true", help="optimise as a release does; slower to build")
     p.add_argument("--reset-state", action="store_true", help="forget the page, selection and so on")
+    p.add_argument("--background", action="store_true", help="mac: launch without stealing focus (BK_BACKGROUND=1; the default)")
+    p.add_argument("--foreground", action="store_true", help="mac: let the app come to the front (BK_BACKGROUND=0)")
     opts = p.parse_args()
     if opts.udid == "":
         p.error("--udid requires a simulator UDID")
@@ -544,6 +547,10 @@ def main():
     for flag in ("background_audio", "framework", "resource"):
         if getattr(opts, flag) and opts.platform != "ios":
             p.error("--%s is only for ios" % flag.replace("_", "-"))
+    if (opts.background or opts.foreground) and opts.platform != "mac":
+        p.error("--background and --foreground are only for mac")
+    if opts.background and opts.foreground:
+        p.error("--background and --foreground cannot be combined")
     global ROOT
     if opts.workspace:
         ROOT = os.path.realpath(opts.workspace)

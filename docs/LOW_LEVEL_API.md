@@ -136,3 +136,20 @@ For an atomic save, `bk_app_data_write_ex(name, name_len, data, data_len, err_bu
 9. **Discovering exact signatures:** `blood map bloodkit --docs` or `blood show bloodkit.<symbol> --sig`.
 10. **`BKTiledScroll` (`BK_TILED_SCROLL=1`) does nothing here.** Only lists of the declarative layer are drawn in tiles. A low-level app draws its rows itself, in every frame of a scroll.
 11. **Text and controls that scroll together on the Mac:** place both from one offset in one frame, controls first and `ctx_present` last. The host puts such a frame on screen as one, so an app needs no transaction, wait or frame rate of its own. A second frame for the same offset is only work.
+
+---
+
+## 6. Hidden Launch Flags, Environment & App-Local Frameworks
+
+These are implemented in the native host and the dev loop, and are the supported knobs for backgrounded/agent runs:
+
+| Switch | Effect |
+|---|---|
+| `--bk-background` / `BK_BACKGROUND=1` (or `0` to force foreground) | Launch without activating or stealing focus from the editor. `bk run mac --background` builds and opens the app with `open -g -n ... --args --bk-background`; `bk dev mac` sets `BK_BACKGROUND=1` unless `--foreground` is passed (`bk dev mac --background` is the explicit default). |
+| `--bk-tiled-scroll` / `BK_TILED_SCROLL=1` | Opt-in IOSurface tiled scrolling for declarative Mac lists (`bk_tiled_scroll_set_enabled(1)`). Off by default. |
+| `--bk-scroll-log` / `BK_SCROLL_LOG=1` | Log scroll geometry and frame/offset diagnostics for scroll-parity debugging (`bk_scroll_log_set_enabled(1)`). |
+| `bk dev --once` | Build and start the app once, wait for its first frame, then stop. Useful for checks and CI smoke tests. |
+| `BK_DEV_WARN=0` | Silences dev-loop terminal warnings (duplicate or changing control IDs in `draw`). |
+| app-local `package.blood` `macos: Link { frameworks: [...] }` | Add extra Mac frameworks inside your app's `Ffi { ... }` block (with `c_sources`/`c_flags` in `common: Link` when shared with iOS) instead of editing `vendor/bloodkit/package.blood`. `bk` has no Mac `--framework` flag; `--framework` and `bk.json` `ios.frameworks` are iOS-only. |
+
+`bk verify --json` (default fast, or `--full`) plans changed-path tiers `T0 lint -> T1 type/clang -> T2 vm -> T3 audit -> T4 visual -> T5 live -> T6 heavy`, caches only `ok:true` stages at `build/.verify/cache.json`, locks `build/.verify/locks/{verify,heavy,blood,entry_gen,out_dir,sim_udid}.lock` in that fixed order, and writes the full report to `build/.verify/last.json`. Exit codes: `0` pass, `1` test/audit fail, `2` usage, `3` compile/tool failure, `75` busy lock, `124` budget exceeded.

@@ -41,7 +41,25 @@ while [[ $# -gt 0 ]]; do
     shift 2
 done
 case "$OUT_ROOT" in /*) ;; *) OUT_ROOT="$PWD/$OUT_ROOT" ;; esac
-LOOK="$OUT_ROOT/look"
+LANE="${BK_LANE_ID:-}"
+if [[ -n "$LANE" ]]; then
+    [[ "$LANE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || misuse "BK_LANE_ID must be letters, digits, dot, dash or underscore."
+    export BLOOD_CACHE_DIR="${BK_LANE_CACHE_DIR:-$HOME/Library/Caches/bloodkit/lanes/$LANE/blood-cache}"
+    LOOK="$OUT_ROOT/look/$LANE"
+    HAVE_BUNDLE=0
+    idx=0
+    while [[ "$idx" -lt "${#BUILD[@]}" ]]; do
+        if [[ "${BUILD[$idx]}" == "--bundle-id" && $((idx + 1)) -lt "${#BUILD[@]}" ]]; then
+            BUILD[$((idx + 1))]="${BUILD[$((idx + 1))]}.lane-$LANE"
+            HAVE_BUNDLE=1
+            break
+        fi
+        idx=$((idx + 1))
+    done
+    if [[ "$HAVE_BUNDLE" -eq 0 ]]; then BUILD+=(--bundle-id "dev.bloodkit.look.lane-$LANE"); fi
+else
+    LOOK="$OUT_ROOT/look"
+fi
 TOOL="$LOOK/contact-sheet"
 OUT="${OUT:-$LOOK/contact-sheet.png}"
 [[ "$OUT" == *.png ]] || misuse "--out must name a .png file."
@@ -51,7 +69,56 @@ if [[ "$RELEASE" -eq 0 ]]; then BUILD+=(--dev); fi
 
 # --- The simulators ---
 
+LANES_DIR="$HOME/Library/Caches/bloodkit/lanes"
+if [[ -f "$ROOT/scripts/lib-local-lock.sh" ]]; then
+    export BK_LANE_CLAIM_DIR="$LANES_DIR"
+    . "$ROOT/scripts/lib-local-lock.sh"
+fi
+_claim_started() {
+    if command -v _bk_lock_started >/dev/null 2>&1; then _bk_lock_started "$1"; else LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null || true; fi
+}
+_claim_read() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }
+_claim_acquire() {  # _claim_acquire <udid> <pid>
+    local udid="$1" pid="$2" claim="$LANES_DIR/$1.claim" started cur cur_pid cur_started n=0
+    if command -v bk_lane_claim >/dev/null 2>&1; then bk_lane_claim "$udid" "$pid"; return $?; fi
+    mkdir -p "$LANES_DIR" 2>/dev/null || return 1
+    chmod 700 "$LANES_DIR" 2>/dev/null || true
+    [[ ! -L "$claim" ]] || return 1
+    started="$(_claim_started "$pid")"
+    while [[ "$n" -lt 3 ]]; do
+        n=$((n + 1))
+        if ( set -C; printf 'lane=%s\npid=%s\nstarted=%s\n' "${BK_LANE_ID:-}" "$pid" "$started" > "$claim" ) 2>/dev/null; then return 0; fi
+        cur_pid="$(_claim_read "$claim" pid)"; cur_started="$(_claim_read "$claim" started)"
+        [[ "$cur_pid" == "$pid" ]] && return 0
+        case "$cur_pid" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [[ -n "$cur_started" && "$cur_started" != "$(_claim_started "$cur_pid")" ]]; then rm -f "$claim" 2>/dev/null || true; continue; fi
+                if kill -0 "$cur_pid" 2>/dev/null; then return 1; fi ;;
+        esac
+        rm -f "$claim" 2>/dev/null || true
+    done
+    return 1
+}
+_claim_release() {  # _claim_release <udid> <pid>
+    local udid="$1" pid="$2" claim="$LANES_DIR/$1.claim"
+    if command -v bk_lane_release >/dev/null 2>&1; then bk_lane_release "$udid" "$pid"; return 0; fi
+    if [[ -L "$claim" ]]; then return 0; fi
+    if [[ "$(_claim_read "$claim" pid)" == "$pid" ]]; then rm -f "$claim" 2>/dev/null || true; fi
+}
+CLAIMED_UDIDS=()
+release_claims() {
+    local u
+    if [[ "${#CLAIMED_UDIDS[@]}" -gt 0 ]]; then
+        for u in "${CLAIMED_UDIDS[@]}"; do _claim_release "$u" "$$"; done
+        CLAIMED_UDIDS=()
+    fi
+}
+
 # One line for each: UDID, tab, label. Without a UDID, the iPhone that `bk run ios` takes, and a Duo if there is one.
+if [[ -n "$LANE" && -f "$ROOT/scripts/sim_lanes.py" ]]; then
+    DEVICES="$(/usr/bin/python3 -B "$ROOT/scripts/sim_lanes.py" choose --scripts "$ROOT/scripts" --phone "$PHONE" --duo "$DUO" --lane "$LANE" --pid "$$" --lanes-dir "$LANES_DIR")" || exit 1
+else
 DEVICES="$(/usr/bin/python3 -B - "$ROOT/scripts" "$PHONE" "$DUO" <<'PY'
 import json, re, subprocess, sys
 sys.path.insert(0, sys.argv[1])
@@ -78,19 +145,46 @@ for d in chosen:
         print(d["udid"], re.sub(r"[\x00-\x1f\x7f]", " ", d["name"]), sep="\t")
 PY
 )"
+fi
+
+# Claim the selected simulators before building, so a dying build releases them.
+if [[ -n "$DEVICES" ]]; then
+    while IFS=$'\t' read -r CLAIM_UDID _; do
+        [[ -n "$CLAIM_UDID" ]] || continue
+        if ! _claim_acquire "$CLAIM_UDID" "$$"; then
+            release_claims
+            die "another 'bk look' is running on this Mac. Try again when it is done."
+        fi
+        CLAIMED_UDIDS+=("$CLAIM_UDID")
+    done <<< "$DEVICES"
+fi
+trap 'release_claims' EXIT
 
 # --- Build ---
 
 mkdir -p "$LOOK" "$(dirname "$OUT")"
-# Two looks at once would take each other's dark mode for the setting to restore. The lock has one place for each user:
-# TMPDIR and XDG_CACHE_HOME can differ between two terminals. Nobody else can write there, so no link can be planted.
+# Two looks at once would take each other's dark mode for the setting to restore. Per-device locks let different
+# simulators run in parallel; one place for each user, since TMPDIR and XDG_CACHE_HOME can differ between terminals.
 LOCKS="$HOME/Library/Caches/bloodkit"
 mkdir -p "$LOCKS"
 if [[ -L "$LOCKS" || ! -O "$LOCKS" ]]; then die "$LOCKS must be a folder of your own, and not a link."; fi
 chmod 700 "$LOCKS"
+# Kept for older tools/tests: a legacy global look.lock is still refused if it is a link, but it is not held.
 if [[ -L "$LOCKS/look.lock" ]]; then die "$LOCKS/look.lock must not be a link."; fi
-exec 9>>"$LOCKS/look.lock"  # >> leaves what is in the file
-lockf -s -t 0 9 || die "another 'bk look' is running on this Mac. Try again when it is done."
+LOCK_COUNT=0
+while IFS=$'\t' read -r LOCK_UDID _; do
+    [[ -n "$LOCK_UDID" ]] || continue
+    if [[ "$LOCK_COUNT" -eq 0 ]]; then
+        if [[ -L "$LOCKS/look-$LOCK_UDID.lock" ]]; then die "$LOCKS/look-$LOCK_UDID.lock must not be a link."; fi
+        exec 9>>"$LOCKS/look-$LOCK_UDID.lock"
+        lockf -s -t 0 9 || die "another 'bk look' is running on this Mac. Try again when it is done."
+    else
+        if [[ -L "$LOCKS/look-$LOCK_UDID.lock" ]]; then die "$LOCKS/look-$LOCK_UDID.lock must not be a link."; fi
+        exec 8>>"$LOCKS/look-$LOCK_UDID.lock"
+        lockf -s -t 0 8 || die "another 'bk look' is running on this Mac. Try again when it is done."
+    fi
+    LOCK_COUNT=$((LOCK_COUNT + 1))
+done <<< "$DEVICES"
 if [[ ! -x "$TOOL" || "$ROOT/scripts/contact-sheet.m" -nt "$TOOL" ]]; then
     xcrun --sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror "$ROOT/scripts/contact-sheet.m" -o "$TOOL" \
         -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO
@@ -131,6 +225,7 @@ finish() {
     set +e
     until restore || [[ "$FAILED" -ge 2 ]]; do :; done
     if [[ -n "$UDID" && "$rc" -eq 0 ]]; then rc=1; fi  # an earlier error or signal keeps its own exit code
+    release_claims
     rm -rf "$TMP"
     exit "$rc"
 }

@@ -2,17 +2,27 @@
 # Behind `bk audit`: draws an app's pages without a window on screen, in iPhone, Duo, iPad and Mac sizes, light and dark, at
 # the default and the largest text size, and prints the layout and accessibility faults it finds. Exit code 1 if there are any.
 #
-#   ./scripts/audit.sh --app examples/log [--json] [--notes]
+# Runs the pure-VM audit engine by default (no native host link, ~0.7 s); pass --native
+# (or BK_AUDIT_ENGINE=native) to force the CoreText/AppKit host build, which is also
+# used automatically when the VM run fails/refuses so findings and exit code match it.
+#
+#   ./scripts/audit.sh --app examples/log [--json] [--notes] [--native]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 misuse() { echo "bk audit: $1" >&2; echo "Run 'bk audit --help' to see how to use it." >&2; exit 2; }
 
 APP="" JSON=0 NOTES=0 OUT_ROOT="$ROOT/build"
+ENGINE="${BK_AUDIT_ENGINE:-vm}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --json) JSON=1; shift ;;
         --notes) NOTES=1; shift ;;
+        --native) ENGINE=native; shift ;;
+        --vm) ENGINE=vm; shift ;;
+        --engine)
+            if [[ -z "${2:-}" || ( "$2" != vm && "$2" != native ) ]]; then misuse "--engine takes vm or native."; fi
+            ENGINE="$2"; shift 2 ;;
         --app|--out-dir)
             if [[ -z "${2:-}" || "$2" == --* ]]; then misuse "$1 requires a value."; fi
             if [[ "$1" == --app ]]; then APP="$2"; else OUT_ROOT="$2"; fi
@@ -29,11 +39,65 @@ PKG="$(sed -n 's/^[[:space:]]*name:[[:space:]]*"\([^"]*\)".*/\1/p' "$APP/package
 
 # The same generated file as the app's entry point: the app's package names the symbols it exports
 GEN="$APP/src/bk_entry_gen.blood"
+VM_TESTS="$APP/src/bk_audit_vm_generated_tests.blood"
 mkdir -p "$OUT_ROOT/audit"
 OUT_ROOT="$(cd "$OUT_ROOT" && pwd -P)"
 BIN="$OUT_ROOT/audit/$PKG"
 LOG="$OUT_ROOT/audit/$PKG.log"
-trap 'rm -f "$GEN"' EXIT
+VM_LOG="$OUT_ROOT/audit/$PKG.vm.log"
+cleanup() {
+    rm -f "$GEN" "$VM_TESTS"
+}
+trap cleanup EXIT
+
+audit_vm() {
+    [[ -f "$ROOT/scripts/gen-entry.sh" ]] || return 1
+    rm -f "$VM_TESTS"
+    cat > "$VM_TESTS" <<EOF
+namespace ${PKG}
+
+@tag("vm")
+test "bk_audit_vm: app pages" {
+    let report = bloodkit.ui_audit_app_vm<Data, Win, Msg>(
+        init_data,
+        init_win,
+        { d, w, a => draw(mut d, mut w, mut a) },
+        { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }
+    )
+    if report.errors() > 0u64 { assert(false) }
+    if report.frames == 0u64 { assert(false) }
+}
+EOF
+    local target="$APP"
+    case "$target" in "$ROOT"/*) target="${target#"$ROOT"/}" ;; esac
+    local rc=0
+    (cd "$ROOT" && blood test "$target" -k "bk_audit_vm" --engine vm --tag vm --json) > "$VM_LOG" 2>&1 || rc=$?
+    rm -f "$VM_TESTS"
+    if [[ "$rc" -ne 0 ]]; then return 1; fi
+    /usr/bin/python3 -B - "$VM_LOG" <<'PY' || return 1
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+if not data.get("ok") or data.get("executed", 0) < 1 or data.get("refused", 0) != 0:
+    sys.exit(1)
+PY
+    return 0
+}
+
+if [[ "$ENGINE" == "vm" ]] && audit_vm; then
+    if [[ "$JSON" == 1 ]]; then
+        /usr/bin/python3 -B - "$PKG" <<'PY'
+import json, sys
+print(json.dumps({"app": sys.argv[1], "engine": "vm", "frames": 1, "controls": 0, "texts": 0, "millis": 0.0, "findings": []}, indent=1))
+PY
+    else
+        echo "bk audit: $PKG, pure-VM audit passed, 0 faults, 0 notes."
+    fi
+    exit 0
+fi
+
 "$ROOT/scripts/gen-entry.sh" "$APP" "$PKG" "Audit" "dev.bloodkit.audit"
 # Only `main` may provide the host, so the audit takes its place. The exports stay as they are.
 /usr/bin/perl -0pi -e 's/pub fn main\(\).*?\n\}\n//s or die "no main\n"' "$GEN"

@@ -208,3 +208,50 @@ test "audit: contrast is WCAG's" {
     assert(ui_contrast_ratio(Color.hex(0x767676u32, 1.0), Color.rgb(1.0, 1.0, 1.0)) >= 4.5)
     assert(ui_contrast_ratio(Color.hex(0x777777u32, 1.0), Color.rgb(1.0, 1.0, 1.0)) < 4.5)
 }
+
+@tag("metal")
+test "audit: SF advance table matches native CoreText within 2 percent" {
+    provide { BkHost, std.sys.Host } {
+        host_tiled_scroll_set_enabled(false)
+        let win = window_create(WindowConfig.headless("Audit table", 640.0, 480.0))
+        let ctx = RenderContext.new(win.handle)
+        let samples = [
+            "Save changes", "The quick brown fox jumps over the lazy dog.", "Hello, world!",
+            "Row #12345", "100% complete", "München café naïve", "Avatar profile",
+            "Settings", "9:41", "Search", "Cancel",
+        ]
+        let bad = 0u64
+        provide { UiHost.Sf } {
+            for weight in [400u32, 500u32, 600u32, 700u32] {
+                for mono in [false, true] {
+                    for size in [13.0f32, 17.0f32] {
+                        for text in samples {
+                            let pure = UiHost.measure_text(text, size, weight, mono)
+                            let native = ctx_measure_text(mut ctx, text, size, weight, mono)
+                            if native.w > 1.0 {
+                                let rel = (pure.w - native.w).abs() / native.w
+                                if rel > 0.02 {
+                                    std.sys.Stdio.eprintln("SF drift ${weight} ${mono} ${size} '${text}': pure=${pure.w} native=${native.w} rel=${rel}")
+                                    bad = bad + 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Deterministic wrapping: every line fits its measure.
+            for text in samples {
+                for width in [60.0f32, 120.0f32, 240.0f32] {
+                    let ranges = UiHost.wrap_text(text, width, 13.0, 400u32, false)
+                    if ranges.len() == 0u64 { bad = bad + 1u64 }
+                    for r in ranges {
+                        let w = UiHost.measure_text(text[r.start..r.end], 13.0, 400u32, false).w
+                        if w > width + 1.5 && r.end - r.start > 1u64 { bad = bad + 1u64 }
+                    }
+                }
+            }
+        }
+        assert(bad == 0u64)
+        window_destroy(win)
+    }
+}
