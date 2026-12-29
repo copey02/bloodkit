@@ -53,7 +53,34 @@ pub struct SplitChromeState {
     pub pending_sidebar_cmd: i32
     pub pending_inspector_cmd: i32
     pub pending_animated: bool
+    /// How the user arranged the columns of this window's tables. The renderer has no `AppController`, which has a copy
+    pub tables: UiTableRuntime
+    /// The rubber band being drawn over a list, empty when there is none
+    pub lasso: UiLasso
+    /// What the menu bar's checks and greyed items, and the actions VoiceOver finds on rows, were last sent as
+    pub menu_state_sig: u32
+    pub row_actions_sig: u32
+    /// What this frame says about parts of the page beside their accessibility nodes
+    pub ax_notes: Vec<UiAxNote>
 }
+
+/// Something VoiceOver or Quick Look is to know about the hit region `id`. It is no part of its accessibility node, whose
+/// size the C ABI fixes.
+pub struct UiAxNote {
+    pub id: u32
+    /// `UI_AX_NOTE_*`
+    pub kind: u32
+    pub text: str
+}
+
+/// The actions that follow are this row's
+pub const UI_AX_NOTE_ROW: u32   = 65536u32
+/// It leads to another page, so the Links rotor stops at it
+pub const UI_AX_NOTE_LINK: u32  = 131072u32
+/// Says what is wrong with a field, so the Errors rotor stops at it
+pub const UI_AX_NOTE_ERROR: u32 = 262144u32
+/// The file a selected row stands for, which Space shows in Quick Look
+pub const UI_AX_NOTE_FILE: u32  = 524288u32
 
 priv fn chrome_is_floating_os(major: u32) -> bool {
     major == 26u32
@@ -109,6 +136,11 @@ pub fn SplitChromeState.for_os_version(major: u32, sidebar_w: f32, inspector_w: 
         pending_sidebar_cmd: -1i32,
         pending_inspector_cmd: -1i32,
         pending_animated: true,
+        tables: UiTableRuntime.new(),
+        lasso: UiLasso.none(),
+        menu_state_sig: 0u32,
+        row_actions_sig: 0u32,
+        ax_notes: Vec.new(),
     }
 }
 
@@ -488,8 +520,9 @@ pub fn mac_toolbar_header_ex(
     title: str,
     subtitle: str
 ) -> f32 needs { BkHost } {
-    ctx_add_titlebar_drag_region(mut ctx, Rect.new(0.0, top_inset, win.width_pt, 56.0))
     let lights = window_stoplights(win)
+    // A window in full screen has no traffic lights and can't be dragged
+    if lights.w > 0.0 { ctx_add_titlebar_drag_region(mut ctx, Rect.new(0.0, top_inset, win.width_pt, 56.0)) }
     let left_pad: f32 = if lay.floating_panes { 10.0 } else { 18.0 }
     let left_x: f32 = if !lay.sidebar_visible { lights.x + lights.w + 18.0 } else { lay.content.x + left_pad }
 
@@ -1473,6 +1506,13 @@ pub fn mac_toolbar_end(mut ctx: RenderContext, tb: MacToolbarBuilder) -> MacTool
 // Native AppKit Sidebar Builders (Full-Height on macOS 27 / Floating on macOS 26)
 // ----------------------------------------------------------------------------
 
+/// Whether the window shows its traffic lights. In full screen it doesn't.
+priv fn chrome_has_lights(st: SplitChromeState) -> bool needs { BkHost } {
+    let r: [CRect; 1] = [CRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }]
+    BkHost.window_stoplight_bounds(st.win_handle, mut r)
+    r[0].w > 0.0
+}
+
 /// Begins rendering the system-native AppKit Sidebar. Returns the inner rect below the stoplight header.
 pub fn mac_sidebar_begin(st: SplitChromeState, mut ctx: RenderContext, lay: ChromeLayout) -> Rect needs { BkHost } {
     if !lay.sidebar_visible { return Rect.zero() }
@@ -1509,7 +1549,7 @@ pub fn mac_sidebar_begin(st: SplitChromeState, mut ctx: RenderContext, lay: Chro
     }
 
     let top_off: f32 = if lay.hosted_split {
-        if lay.sidebar_safe_top > 1.0 { lay.sidebar_safe_top } else { 52.0 }
+        if lay.sidebar_safe_top > 1.0 { lay.sidebar_safe_top } else if chrome_has_lights(st) { 52.0 } else { 10.0 }
     } else if lay.floating_panes {
         46.0
     } else {

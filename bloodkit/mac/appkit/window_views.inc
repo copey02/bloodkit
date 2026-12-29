@@ -15,6 +15,8 @@ static double g_session_t0 = 0.0;
 // What the canvas keeps for a window that nobody sees, and for its rest. See canvas/pacing.inc and windows.inc.
 #include "../metal/bk_gpu_probe.h"
 
+@class BKAxElement;
+
 @interface BKCanvasView () {
     @public
     BOOL _hiddenWindow;       // covered, in the Dock, hidden with the app, or the display sleeps
@@ -22,12 +24,30 @@ static double g_session_t0 = 0.0;
     BOOL _owesMemoryWarning;  // the app hears of it when the window shows again
     dispatch_source_t _restTimer;
     float _linkMaxFps;        // the cap this canvas gave its display link
+
+    // VoiceOver. A rotor holds its results weakly, so an element lives on in the next snapshot that has its node.
+    NSMutableDictionary<NSNumber *, BKAxElement *> *_axById;
+    NSArray<NSAccessibilityCustomRotor *> *_axRotors; // headings, links, errors
+    NSData *_axNotes;       // BkAxNote
+    NSData *_axNoteItems;   // BkContextMenuItem
+    NSData *_axNoteStrings;
+
+    NSArray<NSURL *> *_quickLookFiles; // what the open Quick Look panel shows
+    NSArray<NSNumber *> *_quickLookIds;
 }
+- (NSArray<NSAccessibilityCustomRotor *> *)axRotors;
+- (void)noteAx:(const BkContextMenuItem *)items count:(size_t)count strings:(const uint8_t *)strings len:(size_t)len;
+- (BOOL)quickLookTakesSpace:(NSEvent *)event;
+- (void)quickLookSelectionChanged;
+- (void)quickLookLetGo;
 - (BOOL)nobodySees;
 - (void)capDisplayLinkRate;
+- (void)fitDrawableToSlot:(BkWindowSlot *)slot;
+- (void)shrinkDrawable;
 - (void)clearHostedTypingUndo;
 - (void)beginSheet;
 - (BOOL)drawnTextFocused;
+- (void)pushImeCmd:(uint32_t)cmd;
 @end
 
 @interface BKCanvasView (Services) <NSServicesMenuRequestor> // services_and_menus.inc
@@ -48,6 +68,63 @@ static void bk_forget_typing(NSText *editor) {
 
 static BOOL g_displays_asleep = NO;
 
+static BOOL bk_window_is_fullscreen(NSWindow *win) { return (win.styleMask & NSWindowStyleMaskFullScreen) != 0; }
+
+/// Tells the app of a new backing scale, once, whichever of AppKit's callbacks brings it.
+static void bk_report_scale(BkWindowSlot *slot) {
+    float scale = slot->backing_scale;
+    BOOL first = slot->dpi_reported < 0.5f;
+    if (!first && fabsf(slot->dpi_reported - scale) < 0.001f) return;
+    slot->dpi_reported = scale;
+    if (first) return; // the window is still being made
+    bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_DPI_CHANGED, .x = slot->width_pt, .y = slot->height_pt,
+                                       .dx = scale, .d = (uint32_t)slot->handle});
+}
+
+// Menu items the runtime adds to the app's own, see `UI_MENU_DEST_BASE` and `UI_MENU_PALETTE` in ui_palette.blood
+#define BK_MENU_DESTINATIONS 0x42000000u
+#define BK_MENU_PALETTE 0x43000001u
+
+@interface BKCanvasView (Commands)
+/// The full-window page over all others is open.
+- (BOOL)coverIsOpen;
+/// Whether there is a search field in the toolbar to go to, and with `act` goes there.
+- (BOOL)focusToolbarSearch:(BOOL)act;
+/// The user picked another sidebar row, and the app has not heard of it yet.
+- (BOOL)sidebarHasNewSelection;
+@end
+
+static BOOL bk_menu_is_close(NSMenuItem *item) {
+    return [item.keyEquivalent isEqualToString:@"w"] && item.keyEquivalentModifierMask == NSEventModifierFlagCommand;
+}
+static BOOL bk_menu_is_typing(BkWindowSlot *slot);
+static BOOL bk_menu_find(BkWindowSlot *slot, NSMenuItem *item, BOOL act);
+static void bk_menu_flags_apply(BkWindowSlot *slot);
+static void bk_palette_toggle(BkWindowSlot *slot);
+static BOOL bk_palette_close(void);
+static void bk_palette_close_with(uint64_t handle);
+static uint64_t bk_palette_owner(NSWindow *window);
+
+static void bk_queue_dropped_paths(BkWindowSlot *slot, NSArray<NSString *> *paths, uint32_t destination);
+
+// QuickLookUI is not linked, so these stand for the parts of QLPreviewPanel that are used
+@protocol BKQuickLookPanel <NSObject>
+@property (assign) id dataSource;
+@property (assign) id delegate;
+@property (readonly) id currentController;
+@property (readonly, getter=isVisible) BOOL visible;
+- (void)updateController;
+- (void)reloadData;
+- (void)makeKeyAndOrderFront:(id)sender;
+- (void)orderOut:(id)sender;
+@end
+@protocol BKQuickLookPanels <NSObject>
++ (id<BKQuickLookPanel>)sharedPreviewPanel;
++ (BOOL)sharedPreviewPanelExists;
+@end
+static Class bk_quick_look_class(BOOL load);
+static id<BKQuickLookPanel> bk_quick_look_open_panel(void);
+
 @interface BKMenuTarget : NSObject
 @property (nonatomic, assign) uint64_t bkHandle;
 @property (nonatomic, assign) BOOL preferKeyWindow;
@@ -63,6 +140,8 @@ static BOOL g_displays_asleep = NO;
         while (kw.sheetParent) kw = kw.sheetParent;
         if ([kw isKindOfClass:[BKWindow class]]) {
             slot = bk_slot_get(((BKWindow *)kw).bkHandle);
+        } else if (kw) {
+            slot = bk_slot_get(bk_palette_owner(kw));
         }
     }
     if (!slot) slot = bk_slot_get(self.bkHandle);
@@ -70,18 +149,35 @@ static BOOL g_displays_asleep = NO;
 }
 - (void)onMenuItem:(NSMenuItem *)sender {
     BkWindowSlot *slot = [self slot];
+    if ((uint32_t)sender.tag == BK_MENU_PALETTE) { bk_palette_toggle(slot); return; }
+    // Cmd+W closes the window in front, and the palette is one
+    if (bk_palette_close() && bk_menu_is_close(sender)) return;
     BkEvent ev = {0};
     ev.kind = BK_EV_MENU_ACTION;
     ev.a = (uint32_t)sender.tag;
     bk_slot_push_event(slot, ev);
     [slot->canvas requestDisplayLinkWake:YES];
 }
-/// An item the app turned off stays off, and Close (Cmd+W) is off while its window has a sheet, as in AppKit.
+/// Edit > Find > Find…: the find bar of the text being edited, or else the toolbar's search field.
+- (void)performTextFinderAction:(NSMenuItem *)sender { (void)bk_menu_find([self slot], sender, YES); }
+
+/// An item the app turned off stays off, and Close (Cmd+W) is off while its window has a sheet, as in AppKit. An item whose
+/// key has no Cmd is off while the user types: AppKit asks the menus first, and "j" or ^A would never get to the text.
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    BkWindowSlot *slot = [self slot];
+    if (item.action == @selector(performTextFinderAction:)) return bk_menu_find(slot, item, NO);
     if ([item.representedObject isEqual:@NO]) return NO;
-    BOOL isClose = [item.keyEquivalent isEqualToString:@"w"] && item.keyEquivalentModifierMask == NSEventModifierFlagCommand;
-    BkWindowSlot *slot = isClose ? [self slot] : NULL;
-    return !(slot && slot->window.attachedSheet);
+    BOOL sheet = slot && slot->window.attachedSheet != nil;
+    if (bk_menu_is_close(item)) return !sheet;
+    uint32_t kind = (uint32_t)item.tag & 0xFF000000u;
+    if (kind == BK_MENU_DESTINATIONS || kind == (BK_MENU_PALETTE & 0xFF000000u)) return slot && !sheet && ![slot->canvas coverIsOpen];
+    if (item.keyEquivalent.length == 0 || (item.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0) return YES;
+    unichar key = [item.keyEquivalent characterAtIndex:0];
+    if (key >= NSF1FunctionKey && key <= NSF35FunctionKey) return YES;
+    // Chosen with the mouse, it takes nothing from the text
+    NSEventType now = NSApp.currentEvent.type;
+    if (now == NSEventTypeLeftMouseDown || now == NSEventTypeLeftMouseUp || now == NSEventTypeLeftMouseDragged) return YES;
+    return !bk_menu_is_typing(slot);
 }
 @end
 
@@ -208,6 +304,7 @@ static NSAccessibilityRole bk_ax_role(uint32_t r) {
         case 13: return NSAccessibilityStaticTextRole;
         case 14: return NSAccessibilityToolbarRole;
         case 15: return NSAccessibilityRowRole;
+        case 17: return NSAccessibilityLinkRole;
         case 16: return @"AXHeading"; // as SwiftUI's section headers. NSAccessibilityHeadingRole needs macOS 26
         default: return NSAccessibilityGroupRole;
     }
@@ -222,11 +319,13 @@ static NSAccessibilityRole bk_ax_role(uint32_t r) {
 @property (nonatomic, assign) uint32_t bkRole;
 @property (nonatomic, assign) uint32_t bkFlags;
 @property (nonatomic, assign) int32_t bkZ;
+@property (nonatomic, assign) uint32_t bkKinds; // BK_AX_NOTE_*
 @property (nonatomic, copy) NSArray<NSAccessibilityCustomAction *> *bkCustomActions;
 @end
 
 @implementation BKAxElement
-- (NSAccessibilityRole)accessibilityRole { return bk_ax_role(self.bkRole); }
+- (NSAccessibilityRole)accessibilityRole { return bk_ax_role((self.bkKinds & BK_AX_NOTE_LINK) != 0u ? 17u : self.bkRole); }
+- (NSArray<NSAccessibilityCustomRotor *> *)accessibilityCustomRotors { return [self.canvas axRotors] ?: @[]; }
 - (NSString *)accessibilityLabel { return self.bkLabel; }
 - (id)accessibilityValue { return self.bkValue.length > 0 ? self.bkValue : nil; }
 - (BOOL)isAccessibilityEnabled { return (self.bkFlags & 1u) == 0; }
@@ -348,6 +447,12 @@ static BOOL bk_is_tab(NSEvent *event) { return event.type == NSEventTypeKeyDown 
     [self makeFirstResponder:before];
     self.bkGoesBack = NO;
 }
+/// Escape that nothing in the window took, such as with the keyboard in the sidebar: the page is asked what it closes.
+- (void)cancelOperation:(id)sender {
+    (void)sender;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (slot && !self.attachedSheet) [slot->canvas pushImeCmd:BK_IME_CMD_ESCAPE];
+}
 - (NSSelectionDirection)keyViewSelectionDirection { return self.bkGoesBack ? NSSelectingPrevious : super.keyViewSelectionDirection; }
 
 // The focus is on the canvas, which lies on top of the split view, or in the toolbar's search field: neither is inside
@@ -364,24 +469,6 @@ static BOOL bk_is_tab(NSEvent *event) { return event.type == NSEventTypeKeyDown 
 - (void)sendEvent:(NSEvent *)event {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (slot && bk_is_tab(event)) [slot->canvas linkKeyViews];
-    if (event.type == NSEventTypeLeftMouseDown) {
-        NSView *cv = self.contentView;
-        if (cv) {
-            NSPoint pt = [cv convertPoint:event.locationInWindow fromView:nil];
-            // Let native traffic lights handle their own clicks; forward rest of top strip to canvas
-            NSButton *closeBtn = [self standardWindowButton:NSWindowCloseButton];
-            NSButton *zoomBtn = [self standardWindowButton:NSWindowZoomButton];
-            if (pt.y < 44.0 && closeBtn && zoomBtn) {
-                NSRect cr = [cv convertRect:closeBtn.bounds fromView:closeBtn];
-                NSRect zr = [cv convertRect:zoomBtn.bounds fromView:zoomBtn];
-                NSRect stoplights = NSUnionRect(cr, zr);
-                stoplights = NSInsetRect(stoplights, -4.0, -4.0);
-                if (!NSPointInRect(pt, stoplights) && event.clickCount == 1) {
-                    // Still allow double-click on empty titlebar or direct canvas handling
-                }
-            }
-        }
-    }
     [super sendEvent:event];
     slot = bk_slot_get(self.bkHandle);
     if (slot && bk_is_tab(event)) [slot->canvas revealControlWithKeys];

@@ -43,6 +43,7 @@ static void bk_notify_install_delegate(void);
         ev.kind = BK_EV_FOCUS_CHANGED;
         ev.a = 1;
         bk_slot_push_event(slot, ev);
+        bk_menu_flags_apply(slot); // the menu bar is one for all windows, and what is checked and greyed in it is this one's
         [slot->canvas tintChanged];
         [slot->canvas requestDisplayLinkWake:YES];
     }
@@ -83,15 +84,12 @@ static void bk_notify_install_delegate(void);
         [slot->canvas reclaimTiledScrollMemory:YES];
         bk_metal_set_volatile(slot->metal, YES);
         // Reclaim full-resolution Retina swapchain IOSurfaces while miniaturized/occluded
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        slot->canvas.metalLayer.drawableSize = CGSizeMake(1.0, 1.0);
-        slot->canvas.metalLayer.maximumDrawableCount = 2;
-        [CATransaction commit];
+        [canvas shrinkDrawable];
         if (wasUnseen && !canvas->_unseen) [canvas requestDisplayLinkWake:YES]; // a sheet over all of the window came back
     } else {
         bk_restore_finish(win, YES);
-        bk_metal_update_drawable_size(slot->metal, slot->width_pt, slot->height_pt, slot->backing_scale, slot->canvas.bkInLiveResize);
+        [canvas fitDrawableToSlot:slot];
+        bk_report_scale(slot);
         // Push RESIZE so static/idle apps immediately re-render after drawable reclamation
         BkEvent ev = {0};
         ev.kind = BK_EV_RESIZE;
@@ -130,32 +128,34 @@ static void bk_notify_install_delegate(void);
 - (void)windowDidChangeScreen:(NSNotification *)note {
     (void)note;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
-    if (slot && slot->canvas) [slot->canvas noteScreenChanged];
+    if (!slot || !slot->canvas) return;
+    [slot->canvas noteScreenChanged];
+    if (!slot->canvas->_hiddenWindow) [slot->canvas requestDisplayLinkWake:YES];
 }
+/// The bar and the traffic lights leave the page in full screen and come back after it, without a change of size at times.
+- (void)bkFullScreenChanged {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || !slot->canvas || !slot->window) return;
+    [slot->canvas noteScreenChanged]; // its Space may be on another display
+    [slot->canvas bkSyncGeometryWithWindow];
+    [slot->window invalidateCursorRectsForView:slot->canvas];
+    [slot->canvas drawInThisTransaction];
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)note { (void)note; [self bkFullScreenChanged]; }
+- (void)windowDidExitFullScreen:(NSNotification *)note { (void)note; [self bkFullScreenChanged]; }
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)window { (void)window; [self bkFullScreenChanged]; }
 - (void)windowDidChangeBackingProperties:(NSNotification *)note {
     NSWindow *win = (NSWindow *)note.object;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot || !win) return;
-    float newScale = (float)(win.backingScaleFactor > 0.5 ? win.backingScaleFactor : 1.0);
-    // Never reallocate the swapchain while miniaturized (it would undo the 1x1 reclaim). Color-space-only
-    // changes carry the same scale and are already handled by the canvas view's own callback.
-    if (win.isMiniaturized) {
-        slot->backing_scale = newScale;
-        return;
-    }
-    if (fabsf(slot->backing_scale - newScale) < 0.001f) return;
-    slot->backing_scale = newScale;
-    if (slot->metal) {
-        bk_metal_update_drawable_size(slot->metal, slot->width_pt, slot->height_pt, newScale, slot->canvas ? slot->canvas.bkInLiveResize : NO);
-    }
-    BkEvent ev = {0};
-    ev.kind = BK_EV_DPI_CHANGED;
-    ev.x = slot->width_pt;
-    ev.y = slot->height_pt;
-    ev.dx = newScale;
-    ev.d = (uint32_t)slot->handle;
-    bk_slot_push_event(slot, ev);
-    if (slot->canvas) [slot->canvas requestDisplayLinkWake:YES];
+    slot->backing_scale = (float)(win.backingScaleFactor > 0.5 ? win.backingScaleFactor : 1.0);
+    // In the Dock there is nothing to draw. It hears of the scale when it comes back, see bkUpdateVisibilityForWindow:.
+    if (win.isMiniaturized) return;
+    // The view's own callback may have come first and taken the new scale already, so ask what the app knows.
+    if (fabsf(slot->dpi_reported - slot->backing_scale) < 0.001f) return;
+    [slot->canvas fitDrawableToSlot:slot];
+    bk_report_scale(slot);
+    [slot->canvas requestDisplayLinkWake:YES];
 }
 @end
 
@@ -497,6 +497,7 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
     slot->width_pt = w_pt;
     slot->height_pt = h_pt;
     slot->backing_scale = 2.0f;
+    slot->dpi_reported = 0.0f;
     slot->is_headless = (style_mode == BK_WIN_HEADLESS);
     slot->test_background_tick = NO;
     slot->test_surfaces = NULL;
@@ -564,8 +565,16 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
             win.toolbarStyle = NSWindowToolbarStylePreference;
             win.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace;
         }
+        if (style_mode == BK_WIN_STANDARD && min_w_pt == 640.0f && min_h_pt == 420.0f) {
+            // The default of WindowConfig. It would keep a window from half or a quarter of a small display.
+            min_w_pt = 480.0f;
+            min_h_pt = 360.0f;
+        }
         if (min_w_pt > 0 && min_h_pt > 0) {
             win.minSize = NSMakeSize(min_w_pt, min_h_pt);
+            // AppKit adds the toolbar's height, though the content goes under it.
+            CGFloat added = win.minSize.height - min_h_pt;
+            if (added > 0) win.minSize = NSMakeSize(min_w_pt, min_h_pt - added);
         }
         if (style_mode == BK_WIN_FLOATING_PANEL) {
             win.level = NSFloatingWindowLevel;
@@ -608,7 +617,9 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
             NSWindow *kw = [NSApp keyWindow];
             if (kw && kw != win && kw.isVisible && [kw isKindOfClass:[BKWindow class]] &&
                 (kw.styleMask & NSWindowStyleMaskTitled) != 0) {
-                NSPoint start = NSMakePoint(NSMinX(kw.frame), NSMaxY(kw.frame));
+                NSRect from = kw.frame;
+                if (@available(macOS 15.0, *)) from = kw.cascadingReferenceFrame; // where it was before macOS tiled it
+                NSPoint start = NSMakePoint(NSMinX(from), NSMaxY(from));
                 NSPoint afterStart = [win cascadeTopLeftFromPoint:start];
                 // Position the new window one cascade step from kw's top-left and retain the next point.
                 g_next_cascade_point = [win cascadeTopLeftFromPoint:afterStart];
@@ -676,6 +687,7 @@ void bk_window_destroy(uint64_t handle) {
     slot->canvas = nil;
     slot->window = nil;
     slot->undo_mgr = nil;
+    slot->pending_drops = nil;
     bk_audio_window_destroyed(handle);
     bk_ring_release(slot);
     free(slot->test_surfaces);
@@ -760,7 +772,7 @@ void bk_window_set_appearance(uint64_t handle, uint32_t mode) {
 
 void bk_window_start_drag(uint64_t handle) {
     BkWindowSlot *slot = bk_slot_get(handle);
-    if (!slot || !slot->window || !slot->canvas) return;
+    if (!slot || !slot->window || !slot->canvas || bk_window_is_fullscreen(slot->window)) return;
     NSEvent *ev = slot->canvas.lastMouseDownEvent;
     if (!ev) ev = [NSApp currentEvent];
     if (ev) {
@@ -832,6 +844,10 @@ void bk_window_stoplight_bounds(uint64_t handle, BkRect *out_rect) {
     *out_rect = (BkRect){ 12.0f, 12.0f, 54.0f, 14.0f };
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot || !slot->window || !slot->canvas) return;
+    if (bk_window_is_fullscreen(slot->window)) {
+        *out_rect = (BkRect){0};
+        return;
+    }
     NSButton *b0 = [slot->window standardWindowButton:NSWindowCloseButton];
     NSButton *b2 = [slot->window standardWindowButton:NSWindowZoomButton];
     if (b0 && b2) {

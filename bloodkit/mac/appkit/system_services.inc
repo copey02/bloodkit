@@ -566,6 +566,55 @@ void bk_window_merge_all_tabs(uint64_t handle) {
 
 static BKDragOutSource *g_drag_source = nil;
 
+/// A file dragged out of the app: a promise that is kept when it is dropped, off the main thread, so that a large file on
+/// a slow disk holds up neither the app nor Finder. An app that only wants to know where the file is still gets its URL.
+@interface BKFilePromise : NSFilePromiseProvider <NSFilePromiseProviderDelegate>
+@property (nonatomic, copy) NSURL *file;
+@end
+@implementation BKFilePromise
++ (NSOperationQueue *)copies {
+    static NSOperationQueue *queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = [[NSOperationQueue alloc] init];
+        queue.name = @"bloodkit.file-promises";
+        queue.qualityOfService = NSQualityOfServiceUserInitiated;
+        queue.maxConcurrentOperationCount = 2;
+    });
+    return queue;
+}
++ (instancetype)promiseOf:(NSURL *)file {
+    UTType *type = nil;
+    [file getResourceValue:&type forKey:NSURLContentTypeKey error:NULL];
+    if (![type conformsToType:UTTypeData] && ![type conformsToType:UTTypeDirectory]) return nil; // it isn't there
+    BKFilePromise *p = [[self alloc] init];
+    p.fileType = type.identifier;
+    p.delegate = p; // held weakly. The pasteboard keeps the promise until it is kept
+    p.file = file;
+    return p;
+}
+- (NSArray<NSPasteboardType> *)writableTypesForPasteboard:(NSPasteboard *)pasteboard {
+    return [[super writableTypesForPasteboard:pasteboard] arrayByAddingObject:NSPasteboardTypeFileURL];
+}
+- (NSPasteboardWritingOptions)writingOptionsForType:(NSPasteboardType)type pasteboard:(NSPasteboard *)pasteboard {
+    return [type isEqualToString:NSPasteboardTypeFileURL] ? 0 : [super writingOptionsForType:type pasteboard:pasteboard];
+}
+- (id)pasteboardPropertyListForType:(NSPasteboardType)type {
+    return [type isEqualToString:NSPasteboardTypeFileURL] ? [self.file pasteboardPropertyListForType:type] : [super pasteboardPropertyListForType:type];
+}
+- (NSString *)filePromiseProvider:(NSFilePromiseProvider *)provider fileNameForType:(NSString *)type {
+    (void)provider; (void)type;
+    return self.file.lastPathComponent;
+}
+- (NSOperationQueue *)operationQueueForFilePromiseProvider:(NSFilePromiseProvider *)provider { (void)provider; return BKFilePromise.copies; }
+- (void)filePromiseProvider:(NSFilePromiseProvider *)provider writePromiseToURL:(NSURL *)url completionHandler:(void (^)(NSError *))done {
+    (void)provider;
+    NSError *error = nil;
+    [NSFileManager.defaultManager copyItemAtURL:self.file toURL:url error:&error]; // a clone where the disk can
+    done(error);
+}
+@end
+
 uint32_t bk_drag_out_file(uint64_t handle, const uint8_t *path, size_t path_len) {
     if (!path || path_len == 0) return 0;
     BkWindowSlot *slot = bk_slot_get(handle);
@@ -576,7 +625,7 @@ uint32_t bk_drag_out_file(uint64_t handle, const uint8_t *path, size_t path_len)
         if (!url) return 0;
         if (!g_drag_source) g_drag_source = [[BKDragOutSource alloc] init];
         g_drag_source.bkHandle = handle;
-        NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:url];
+        NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:[BKFilePromise promiseOf:url] ?: url];
         NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:p];
         NSPoint loc = [slot->canvas convertPoint:slot->canvas.lastMouseDownEvent.locationInWindow fromView:nil];
         [item setDraggingFrame:NSMakeRect(loc.x - 24, loc.y - 24, 48, 48) contents:icon];
@@ -1049,12 +1098,64 @@ void bk_lightbox_show(uint64_t handle, const uint8_t *paths_buf, size_t paths_le
     }
 }
 
-uint32_t bk_dropped_paths_count(uint64_t handle) {
-    (void)handle;
-    return 0u;
+#include <dlfcn.h>
+
+/// Keeps the paths of dropped files for the app, all of each: the text of events has room for 4096 bytes. `destination`
+/// is the sidebar row they were dropped on, 0 for the window.
+static void bk_queue_dropped_paths(BkWindowSlot *slot, NSArray<NSString *> *paths, uint32_t destination) {
+    if (!slot || paths.count == 0u) return;
+    if (!slot->pending_drops) slot->pending_drops = [NSMutableArray array];
+    uint32_t n = 0;
+    for (NSString *p in paths) {
+        if (p.length == 0) continue;
+        [slot->pending_drops addObject:p];
+        n++;
+    }
+    if (n == 0u) return;
+    bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_FILE_DROP, .a = destination, .b = n, .d = (uint32_t)slot->handle});
+    [slot->canvas requestDisplayLinkWake:YES];
 }
 
+/// None as long as the app has yet to hear which page they were dropped on: it goes there first.
+uint32_t bk_dropped_paths_count(uint64_t handle) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || slot->pending_drops.count == 0u || [slot->canvas sidebarHasNewSelection]) return 0u;
+    return (uint32_t)slot->pending_drops.count;
+}
+
+/// Whole paths, each with a NUL after it. Those that don't fit come with the next call, for which this wakes the app.
 uint32_t bk_take_dropped_paths(uint64_t handle, uint8_t *out_buf, size_t cap) {
-    (void)handle; (void)out_buf; (void)cap;
-    return 0u;
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !out_buf || bk_dropped_paths_count(handle) == 0u) return 0u;
+    size_t used = 0;
+    NSUInteger taken = 0;
+    for (NSString *p in slot->pending_drops) {
+        const char *path = p.UTF8String;
+        size_t n = path ? strlen(path) + 1u : 0u;
+        if (n > cap) n = 0u; // no path is that long
+        if (used + n > cap) break;
+        if (n > 0u) memcpy(out_buf + used, path, n);
+        used += n;
+        taken++;
+    }
+    [slot->pending_drops removeObjectsInRange:NSMakeRange(0, taken)];
+    if (slot->pending_drops.count > 0u) {
+        bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_WAKE});
+        [slot->canvas requestDisplayLinkWake:YES];
+    }
+    return (uint32_t)used;
+}
+
+/// Loading it takes longer than drawing a frame, so an app that never shows a file never does.
+static Class bk_quick_look_class(BOOL load) {
+    static Class panels = Nil;
+    if (!panels && load) {
+        if (dlopen("/System/Library/Frameworks/QuickLookUI.framework/QuickLookUI", RTLD_LAZY)) panels = NSClassFromString(@"QLPreviewPanel");
+    }
+    return panels;
+}
+
+static id<BKQuickLookPanel> bk_quick_look_open_panel(void) {
+    Class<BKQuickLookPanels> panels = (Class<BKQuickLookPanels>)bk_quick_look_class(NO);
+    return panels && [panels sharedPreviewPanelExists] ? [panels sharedPreviewPanel] : nil;
 }

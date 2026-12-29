@@ -216,6 +216,8 @@
     _tileHitAxStale = NO;
     _tileSettleGen++;
     [self cancelTileIdleTrim];
+    [self quickLookLetGo];
+    if (!_isSubSurface) bk_palette_close_with(self.bkHandle);
 }
 
 - (void)dealloc {

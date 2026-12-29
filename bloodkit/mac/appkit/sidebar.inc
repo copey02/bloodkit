@@ -21,6 +21,7 @@
 @property (nonatomic, assign) BOOL expanded;
 @property (nonatomic, assign) BOOL collapsible;
 @property (nonatomic, assign) BOOL disabled;
+@property (nonatomic, assign) BOOL takesFiles; // BkMacSidebarItem.pad
 @property (nonatomic, assign) BOOL hasTint;
 @property (nonatomic, strong) NSColor *tintColor;
 @property (nonatomic, copy) NSString *label;
@@ -64,12 +65,16 @@
 }
 @end
 
-@interface BKMacSourceListOutlineView : NSOutlineView
+@interface BKMacSourceListOutlineView : NSOutlineView <NSSpringLoadingDestination>
 @property (nonatomic, weak) BKMacHostedSidebarManager *bkManager;
+@property (nonatomic, assign) uint32_t bkSpringId; // the row that is about to open under the drag
 @end
 
 @interface BKMacHostedSidebarManager ()
 - (NSMenu *)menuForOutlineEvent:(NSEvent *)event;
+- (BKMacSidebarNode *)nodeForDrag:(id<NSDraggingInfo>)info;
+- (BOOL)showsNode:(BKMacSidebarNode *)node;
+- (void)userPicksNode:(BKMacSidebarNode *)node;
 @end
 
 @implementation BKMacSourceListOutlineView
@@ -85,6 +90,29 @@
     }
     return [super menuForEvent:event];
 }
+
+// Files held over a row for a while open its page, to be dropped there, as folders do in Finder
+- (NSSpringLoadingOptions)springLoadingUpdated:(id<NSDraggingInfo>)info {
+    BKMacSidebarNode *node = [self.bkManager nodeForDrag:info];
+    if (node && [self.bkManager showsNode:node]) node = nil;
+    if (node.itemId != self.bkSpringId) {
+        self.bkSpringId = node.itemId;
+        [info resetSpringLoading]; // the wait begins anew with each row
+    }
+    return node ? NSSpringLoadingEnabled : NSSpringLoadingDisabled;
+}
+- (NSSpringLoadingOptions)springLoadingEntered:(id<NSDraggingInfo>)info {
+    BKMacSidebarNode *node = [self.bkManager nodeForDrag:info];
+    if (node && [self.bkManager showsNode:node]) node = nil;
+    self.bkSpringId = node.itemId;
+    return node ? NSSpringLoadingEnabled : NSSpringLoadingDisabled;
+}
+- (void)springLoadingExited:(id<NSDraggingInfo>)info { (void)info; self.bkSpringId = 0u; }
+- (void)springLoadingActivated:(BOOL)activated draggingInfo:(id<NSDraggingInfo>)info {
+    BKMacSidebarNode *node = activated ? [self.bkManager nodeForDrag:info] : nil;
+    if (node) [self.bkManager userPicksNode:node];
+}
+- (void)springLoadingHighlightChanged:(id<NSDraggingInfo>)info { (void)info; } // the outline view already marks the row
 @end
 
 @implementation BKMacHostedSidebarManager {
@@ -229,6 +257,7 @@
         ov.indentationPerLevel = 13.0;
         ov.dataSource = self;
         ov.delegate = self;
+        [ov registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
 
         NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"BKSourceListCol"];
         col.editable = NO;
@@ -448,6 +477,7 @@
         node.kind = d->kind;
         node.collapsible = (d->flags & BK_MSBL_IFLAG_COLLAPSIBLE) != 0u;
         node.disabled = (d->flags & BK_MSBL_IFLAG_DISABLED) != 0u;
+        node.takesFiles = d->pad != 0u;
         node.hasTint = (d->flags & BK_MSBL_IFLAG_HAS_TINT) != 0u && d->tint_a > 0.01f;
         node.tintColor = node.hasTint
             ? [NSColor colorWithSRGBRed:d->tint_r green:d->tint_g blue:d->tint_b alpha:d->tint_a]
@@ -574,6 +604,9 @@
         fl |= BK_MSBL_POLL_SELECTED;
         outPoll->selected_id = _liveSelectedId;
         _dirtySelected = NO;
+        BkWindowSlot *slot = bk_slot_get(_handle);
+        // Files dropped on that row were waiting for the app to go there
+        if (slot && slot->pending_drops.count > 0u) [self pushEvent:BK_EV_WAKE a:0u b:0u c:0u];
     }
     if (_dirtyToggled) {
         fl |= BK_MSBL_POLL_TOGGLED;
@@ -688,6 +721,52 @@
         return (n.kind == BK_MSBL_ITEM_SECTION) && n.children.count > 0;
     }
     return NO;
+}
+
+// --- Files dropped on a row ---
+
+- (BOOL)hasNewSelection { return _active && _dirtySelected; }
+
+/// The row under a drag that takes what is dragged.
+- (BKMacSidebarNode *)nodeForDrag:(id<NSDraggingInfo>)info {
+    if (!_active || !_outlineView) return nil;
+    NSInteger row = [_outlineView rowAtPoint:[_outlineView convertPoint:info.draggingLocation fromView:nil]];
+    BKMacSidebarNode *node = row >= 0 ? [_outlineView itemAtRow:row] : nil;
+    if (![node isKindOfClass:[BKMacSidebarNode class]] || node.kind == BK_MSBL_ITEM_SECTION || node.disabled || !node.takesFiles) return nil;
+    return [info.draggingPasteboard canReadObjectForClasses:@[[NSURL class]] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }] ? node : nil;
+}
+
+- (BOOL)showsNode:(BKMacSidebarNode *)node { return node.itemId == _liveSelectedId; }
+
+/// As a click on it does.
+- (void)userPicksNode:(BKMacSidebarNode *)node {
+    if (!_byId[@(node.itemId)] || [self showsNode:node]) return;
+    [self applySelectionId:node.itemId];
+    _dirtySelected = YES;
+    [self invalidateSyncCache];
+    [self pushEvent:BK_EV_WAKE a:0u b:0u c:0u];
+}
+
+- (NSDragOperation)outlineView:(NSOutlineView *)outlineView validateDrop:(id<NSDraggingInfo>)info
+                  proposedItem:(id)item proposedChildIndex:(NSInteger)index {
+    (void)item; (void)index;
+    BKMacSidebarNode *node = [self nodeForDrag:info];
+    if (!node) return NSDragOperationNone;
+    [outlineView setDropItem:node dropChildIndex:NSOutlineViewDropOnItemIndex]; // on the row, never between two
+    return NSDragOperationCopy;
+}
+
+- (BOOL)outlineView:(NSOutlineView *)outlineView acceptDrop:(id<NSDraggingInfo>)info item:(id)item childIndex:(NSInteger)index {
+    (void)outlineView; (void)index;
+    BKMacSidebarNode *node = [item isKindOfClass:[BKMacSidebarNode class]] ? item : [self nodeForDrag:info];
+    if (!node || !node.takesFiles) return NO;
+    NSArray<NSURL *> *urls = [info.draggingPasteboard readObjectsForClasses:@[[NSURL class]] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
+    for (NSURL *url in urls) if (url.path.length > 0u) [paths addObject:url.path];
+    if (paths.count == 0u) return NO;
+    [self userPicksNode:node]; // the page the files are for
+    bk_queue_dropped_paths(bk_slot_get(_handle), paths, node.itemId);
+    return YES;
 }
 
 // --- NSOutlineViewDelegate ---
@@ -846,7 +925,7 @@
     _liveSelectedId = node.itemId;
     _dirtySelected = YES;
     [self invalidateSyncCache];
-    [self pushEvent:BK_EV_HOSTED_NAV_ACTION a:node.itemId b:3u c:0u];
+    [self pushEvent:BK_EV_WAKE a:0u b:0u c:0u]; // the app polls it
 }
 
 - (void)outlineViewItemDidExpand:(NSNotification *)notification {
@@ -860,7 +939,7 @@
     _lastToggledExpanded = YES;
     _dirtyToggled = YES;
     [self invalidateSyncCache];
-    [self pushEvent:BK_EV_HOSTED_NAV_ACTION a:node.itemId b:4u c:1u];
+    [self pushEvent:BK_EV_WAKE a:0u b:0u c:0u]; // the app polls it
 }
 
 - (void)outlineViewItemDidCollapse:(NSNotification *)notification {
@@ -874,7 +953,7 @@
     _lastToggledExpanded = NO;
     _dirtyToggled = YES;
     [self invalidateSyncCache];
-    [self pushEvent:BK_EV_HOSTED_NAV_ACTION a:node.itemId b:4u c:0u];
+    [self pushEvent:BK_EV_WAKE a:0u b:0u c:0u]; // the app polls it
 }
 
 @end

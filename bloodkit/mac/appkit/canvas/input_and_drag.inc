@@ -164,6 +164,7 @@
     // The sheet's window knows Return and Escape. Keys that a control of the page passes on are for its window too:
     // Tab there goes on from the control.
     if (_inSheet || self.window.firstResponder != self) { [super keyDown:event]; return; }
+    if ([self quickLookTakesSpace:event]) return;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot) return;
     BkEvent ev = {0};
@@ -590,21 +591,100 @@
     return YES;
 }
 
-/// Hands dropped or pasted files to the app as `BK_EV_FILE_DROP` events (one per path).
-- (void)bkTakeFilePaths:(NSArray<NSString *> *)paths {
-    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
-    if (!slot || !paths || paths.count == 0u) return;
-    BOOL any = NO;
-    for (NSString *p in paths) {
-        const char *path = p.UTF8String;
-        if (!path || !*path) continue;
-        BkEvent ev = {0};
-        ev.kind = BK_EV_FILE_DROP;
-        ev.d = (uint32_t)slot->handle;
-        ev.text_off = bk_slot_push_text(slot, (const uint8_t *)path, (uint32_t)strlen(path), &ev.text_len);
-        if (!ev.text_len) continue;
-        bk_slot_push_event(slot, ev);
-        any = YES;
+- (void)bkTakeFilePaths:(NSArray<NSString *> *)paths { bk_queue_dropped_paths(bk_slot_get(self.bkHandle), paths, 0u); }
+
+// ----------------------------------------------------------------------------
+// Quick Look: Space shows the files of the selected rows. QuickLookUI is loaded then, and never by an app that doesn't use it.
+// ----------------------------------------------------------------------------
+
+/// The files of the selected rows that are there, in the order of the page. Their nodes' ids go into `ids`.
+- (NSArray<NSURL *> *)filesOfSelection:(NSMutableArray<NSNumber *> *)ids {
+    NSMutableArray<NSURL *> *files = [NSMutableArray array];
+    const BkAxNote *notes = _axNotes.bytes;
+    const BkContextMenuItem *items = _axNoteItems.bytes;
+    for (size_t i = 0; i < _axNotes.length / sizeof(BkAxNote); i++) {
+        if ((notes[i].kinds & BK_AX_NOTE_FILE) == 0u) continue;
+        const BkContextMenuItem *it = &items[notes[i].first];
+        NSString *path = bk_utf8_slice(_axNoteStrings.bytes, _axNoteStrings.length, it->title_off, it->title_len);
+        if (!path.isAbsolutePath || ![NSFileManager.defaultManager fileExistsAtPath:path]) continue;
+        [files addObject:[NSURL fileURLWithPath:path]];
+        [ids addObject:@(notes[i].id)];
     }
-    if (any) [self requestDisplayLinkWake:YES];
+    return files;
+}
+
+- (BOOL)quickLookTakesSpace:(NSEvent *)event {
+    NSEventModifierFlags held = event.modifierFlags & (NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand);
+    if (event.keyCode != 49 || held != 0 || event.isARepeat || _isSubSurface || _coverOpen || self.window.attachedSheet) return NO;
+    if ([self drawnTextFocused] || self.hasMarkedText) return NO;
+    NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
+    NSArray<NSURL *> *files = [self filesOfSelection:ids];
+    if (files.count == 0) return NO;
+    Class panels = bk_quick_look_class(YES);
+    if (!panels) return NO;
+    id<BKQuickLookPanel> panel = [(Class<BKQuickLookPanels>)panels sharedPreviewPanel];
+    if (panel.isVisible) {
+        [panel orderOut:nil];
+        return YES;
+    }
+    _quickLookFiles = files;
+    _quickLookIds = ids;
+    [panel updateController];
+    [panel makeKeyAndOrderFront:nil];
+    return YES;
+}
+
+- (void)quickLookSelectionChanged {
+    if (!_quickLookFiles) return;
+    id<BKQuickLookPanel> panel = bk_quick_look_open_panel();
+    if (panel.currentController != (id)self) return;
+    NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
+    NSArray<NSURL *> *files = [self filesOfSelection:ids];
+    if ([files isEqualToArray:_quickLookFiles]) { _quickLookIds = ids; return; }
+    if (files.count == 0) { [panel orderOut:nil]; return; }
+    _quickLookFiles = files;
+    _quickLookIds = ids;
+    [panel reloadData];
+}
+
+/// The panel doesn't hold on to its data source, and there is one panel for the whole app.
+- (void)quickLookLetGo {
+    if (!_quickLookFiles) return;
+    _quickLookFiles = nil;
+    _quickLookIds = nil;
+    id<BKQuickLookPanel> panel = bk_quick_look_open_panel();
+    if (panel.currentController != (id)self) return;
+    panel.dataSource = nil;
+    panel.delegate = nil;
+    [panel orderOut:nil];
+}
+
+- (BOOL)acceptsPreviewPanelControl:(id)panel { (void)panel; return !_isSubSurface && _quickLookFiles.count > 0; }
+- (void)beginPreviewPanelControl:(id<BKQuickLookPanel>)panel { panel.dataSource = self; panel.delegate = self; }
+- (void)endPreviewPanelControl:(id<BKQuickLookPanel>)panel {
+    panel.dataSource = nil;
+    panel.delegate = nil;
+    _quickLookFiles = nil;
+    _quickLookIds = nil;
+}
+- (NSInteger)numberOfPreviewItemsInPreviewPanel:(id)panel { (void)panel; return (NSInteger)_quickLookFiles.count; }
+- (id)previewPanel:(id)panel previewItemAtIndex:(NSInteger)index {
+    (void)panel;
+    return index >= 0 && index < (NSInteger)_quickLookFiles.count ? _quickLookFiles[(NSUInteger)index] : nil;
+}
+/// The panel grows out of the file's row, and goes back into it.
+- (NSRect)previewPanel:(id)panel sourceFrameOnScreenForPreviewItem:(id)item {
+    (void)panel;
+    NSUInteger at = item ? [_quickLookFiles indexOfObject:item] : NSNotFound;
+    if (at == NSNotFound) return NSZeroRect;
+    (void)[self accessibilityChildren];
+    BKAxElement *row = _axById[_quickLookIds[at]];
+    return row && CGRectIntersectsRect(row.rectPt, self.bounds) ? row.accessibilityFrame : NSZeroRect;
+}
+/// Up and down go through the list behind the panel, as in Finder.
+- (BOOL)previewPanel:(id)panel handleEvent:(NSEvent *)event {
+    (void)panel;
+    if (event.type != NSEventTypeKeyDown || (event.keyCode != 125 && event.keyCode != 126)) return NO;
+    [self keyDown:event];
+    return YES;
 }

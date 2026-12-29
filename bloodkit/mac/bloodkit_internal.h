@@ -180,6 +180,8 @@ static inline NSString *bk_timer_key(uint64_t handle, uint32_t timer_id) {
 @property (nonatomic, strong) BKMacTextHostView *textHost;
 @property (nonatomic, assign) BOOL bkInLiveResize;
 @property (nonatomic, assign) uint32_t currentCursor;
+/// What this window's app greyed (1) and checked (2) in the menu bar, by item. All windows share one menu bar.
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *menuFlags;
 @property (nonatomic, assign) CGRect imeRectPt;
 @property (nonatomic, strong) NSEvent *lastMouseDownEvent;
 - (void)syncGlassRegions:(const BkGlassRegion *)regions count:(size_t)count;
@@ -271,6 +273,7 @@ typedef struct BkWindowSlot {
     __strong BKCanvasView *canvas;
     __strong NSColor *tint;  // app.tint; nil = the accent colour, which AppKit applies by itself
     __strong NSUndoManager *undo_mgr;
+    __strong NSMutableArray<NSString *> *pending_drops; // files dropped on the window or a sidebar row, that the app has not read
     BkMetalEngine *metal;
 
     // Event ring + owned text (accessed on main thread)
@@ -288,6 +291,7 @@ typedef struct BkWindowSlot {
     float width_pt;
     float height_pt;
     float backing_scale;
+    float dpi_reported; // the scale the app last heard of: AppKit's view and window callbacks come in either order
     uint64_t live_app_handle;
     BOOL is_headless;
     BOOL test_background_tick;
@@ -300,6 +304,21 @@ typedef struct BkWindowSlot {
     uint32_t static_glass_frames;
     uint64_t last_glass_hash;
 } BkWindowSlot;
+
+/// What the renderer says about a part of the page that its accessibility node (`BkAxNode`, 48 bytes) has no room for.
+/// It comes through `bk_context_menu_show_from` with a negative width, as items with these flags.
+typedef struct {
+    uint32_t id;           // of the node
+    uint32_t first, count; // its actions among the note's items
+    uint32_t kinds;        // BK_AX_NOTE_*
+} BkAxNote;
+enum {
+    BK_AX_NOTE_ROW   = 1u << 16, // the actions that follow are this row's
+    BK_AX_NOTE_LINK  = 1u << 17, // it leads to another page
+    BK_AX_NOTE_ERROR = 1u << 18, // the text that says what is wrong with a field
+    BK_AX_NOTE_FILE  = 1u << 19, // a selected row's file, for Quick Look
+};
+_Static_assert(sizeof(BkAxNote) == 16 && sizeof(BkAxNode) == 48, "sizes the accessibility snapshot is built on");
 
 #endif
 

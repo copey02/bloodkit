@@ -1089,8 +1089,8 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
     memset(outLayout, 0, sizeof(BkMacToolbarLayout));
     outLayout->active = _active ? 1u : 0u;
     BkWindowSlot *slot = bk_slot_get(_handle);
-    CGFloat fallbackH = _compact ? 38.0 : 52.0;
-    CGFloat barH = fallbackH;
+    // In full screen AppKit moves the bar to the menu bar's strip, and then nothing lies over the page.
+    CGFloat barH = slot && bk_window_is_fullscreen(slot->window) ? 0.0 : (_compact ? 38.0 : 52.0);
     if (slot && slot->window && slot->window.contentView) {
         CGFloat ch = slot->window.contentView.bounds.size.height;
         CGFloat lh = slot->window.contentLayoutRect.size.height;
@@ -1160,6 +1160,20 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
 - (NSSearchField *)searchField {
     for (BKMacToolbarEntry *e in _entriesById.allValues) if (e.searchItem) return e.searchItem.searchField;
     return nil;
+}
+
+- (BOOL)focusSearch:(BOOL)act {
+    for (BKMacToolbarEntry *e in _entriesById.allValues) {
+        if (!e.searchItem || !e.searchItem.isEnabled) continue;
+        if (act) {
+            [e.searchItem beginSearchInteraction];
+            // It does nothing if the user went from the field to the page: for AppKit the search goes on.
+            NSSearchField *field = e.searchItem.searchField;
+            if (!field.currentEditor) [field.window makeFirstResponder:field];
+        }
+        return YES;
+    }
+    return NO;
 }
 
 - (void)setSearchFocus:(uint32_t)itemId focused:(BOOL)focused {

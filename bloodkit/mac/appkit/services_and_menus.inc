@@ -110,12 +110,460 @@ static void bk_register_services(void) {
 @end
 
 // Native AppKit Menu Bar & Context Menus
+
+static NSMutableDictionary<NSNumber *, NSNumber *> *g_pending_flags = nil; // item id -> 1 greyed, 2 checked
+static NSMutableString *g_pending_symbols = nil;
+static NSMenu *g_pending_services_menu = nil;
+static NSString *g_bar_structure = nil; // of the installed menu bar as it was made; AppKit adds items of its own to it
+
+/// What a menu consists of, without what changes while the app runs: checks and greyed items.
+static void bk_menu_structure(NSMenu *menu, NSMutableString *out) {
+    for (NSMenuItem *it in menu.itemArray) {
+        [out appendFormat:@"%@\x1f%@\x1f%ld\x1f%@\x1f%lx\x1e", it.isSeparatorItem ? @"-" : it.title, it.action ? NSStringFromSelector(it.action) : @"",
+            (long)it.tag, it.keyEquivalent, (unsigned long)it.keyEquivalentModifierMask];
+        if (!it.submenu) continue;
+        [out appendString:@"{"];
+        bk_menu_structure(it.submenu, out);
+        [out appendString:@"}"];
+    }
+}
+
+static void bk_menu_each_item(NSMenu *menu, void (NS_NOESCAPE ^visit)(NSMenuItem *item, NSMenu *menu)) {
+    for (NSMenuItem *it in menu.itemArray) {
+        visit(it, menu);
+        if (it.submenu) bk_menu_each_item(it.submenu, visit);
+    }
+}
+
+static void bk_menu_flags_apply(BkWindowSlot *slot) {
+    NSDictionary<NSNumber *, NSNumber *> *flags = slot ? slot->canvas.menuFlags : nil;
+    if (flags.count == 0) return;
+    bk_menu_each_item(NSApp.mainMenu, ^(NSMenuItem *it, NSMenu *menu) {
+        (void)menu;
+        if (it.action != @selector(onMenuItem:)) return;
+        NSNumber *f = flags[@((uint32_t)it.tag)];
+        if (!f) return;
+        BOOL on = (f.unsignedIntValue & 1u) == 0u;
+        NSControlStateValue state = (f.unsignedIntValue & 2u) != 0u ? NSControlStateValueOn : NSControlStateValueOff;
+        if (it.enabled != on) it.enabled = on;
+        if (it.state != state) it.state = state;
+        it.representedObject = @(on); // for validateMenuItem:
+    });
+}
+
+@interface BKMacHostedToolbarManager (Find) // toolbar.inc
+- (BOOL)focusSearch:(BOOL)act;
+@end
+
+@interface BKMacHostedSidebarManager (Drops) // sidebar.inc
+- (BOOL)hasNewSelection;
+@end
+
+@implementation BKCanvasView (Commands)
+- (BOOL)sidebarHasNewSelection { return [_sidebarMgr hasNewSelection]; }
+- (BOOL)coverIsOpen { return _coverOpen; }
+- (BOOL)focusToolbarSearch:(BOOL)act { return [_toolbarMgr focusSearch:act]; }
+@end
+
+/// Typing in a field of AppKit's, in one that the app draws, or into an input method.
+static BOOL bk_menu_is_typing(BkWindowSlot *slot) {
+    NSResponder *r = (NSApp.keyWindow ?: (slot ? slot->window : nil)).firstResponder;
+    if ([r isKindOfClass:NSTextView.class]) return ((NSTextView *)r).isEditable || ((NSTextView *)r).hasMarkedText;
+    if ([r isKindOfClass:BKCanvasView.class]) return [(BKCanvasView *)r drawnTextFocused] || [(BKCanvasView *)r hasMarkedText];
+    return NO;
+}
+
+static BOOL bk_menu_find(BkWindowSlot *slot, NSMenuItem *item, BOOL act) {
+    NSResponder *r = (NSApp.keyWindow ?: (slot ? slot->window : nil)).firstResponder;
+    if ([r isKindOfClass:NSTextView.class] && ((NSTextView *)r).usesFindBar) {
+        if (!act) return [(NSTextView *)r validateUserInterfaceItem:item];
+        [(NSTextView *)r performTextFinderAction:item];
+        return YES;
+    }
+    if (!slot || slot->window.attachedSheet || [slot->canvas coverIsOpen]) return NO;
+    // An app with a Cmd+F of its own keeps it
+    __block BOOL claimed = NO;
+    bk_menu_each_item(NSApp.mainMenu, ^(NSMenuItem *it, NSMenu *menu) {
+        (void)menu;
+        if (it.action == @selector(onMenuItem:) && [it.keyEquivalent caseInsensitiveCompare:@"f"] == NSOrderedSame &&
+            it.keyEquivalentModifierMask == NSEventModifierFlagCommand) claimed = YES;
+    });
+    return !claimed && [slot->canvas focusToolbarSearch:act];
+}
+
+// ----------------------------------------------------------------------------
+// The command palette (Cmd+K): everything the menu bar of the app can do, found by a few letters of its name
+// ----------------------------------------------------------------------------
+
+/// `ui_fuzzy_match` of ui_palette.blood in C, held to the same scores by the tests of both.
+/// Returns INT32_MIN for no match. `at` takes the matched bytes of the title, one for each letter of the query, up to 256.
+int32_t bk_palette_score(const char *query, size_t queryLen, const char *title, size_t m, uint32_t *at, size_t *atCount) {
+    enum { NONE = -1000000000, FLOOR = -500000000 };
+    uint8_t q[256];
+    size_t n = 0;
+    if (atCount) *atCount = 0;
+#define BK_FOLD(c) ((uint8_t)((c) >= 'A' && (c) <= 'Z' ? (c) + 32 : (c)))
+    for (size_t i = 0; i < queryLen; i++) {
+        if (query[i] == ' ' || query[i] == '\t') continue;
+        if (n == 256) return INT32_MIN;
+        q[n++] = BK_FOLD((uint8_t)query[i]);
+    }
+    if (n == 0 || n > m || m > 256) return INT32_MIN;
+    const uint8_t *t = (const uint8_t *)title;
+    size_t k = 0;
+    for (size_t j = 0; j < m && k < n; j++) if (BK_FOLD(t[j]) == q[k]) k++;
+    if (k < n) return INT32_MIN;
+    int32_t bonus[256];
+    for (size_t j = 0; j < m; j++) {
+        uint8_t p = j ? t[j - 1] : 0;
+        bonus[j] = j == 0 ? 1200 : p == '/' ? 900 : p == ' ' || p == '\t' || p == '-' || p == '_' ? 800 : p == '.' ? 600
+                 : t[j] >= 'A' && t[j] <= 'Z' && p >= 'a' && p <= 'z' ? 700 : 0;
+    }
+    int32_t *ends = malloc(2 * n * m * sizeof(int32_t)), *best = ends ? ends + n * m : NULL;
+    if (!ends) return INT32_MIN;
+    for (size_t i = 0; i < n; i++) {
+        int32_t gap = i + 1 == n ? 5 : 10, run = NONE;
+        for (size_t j = 0; j < m; j++) {
+            int32_t here = NONE;
+            if (q[i] == BK_FOLD(t[j])) {
+                if (i == 0) here = bonus[j] - (int32_t)j * 5;
+                else if (j > 0) {
+                    size_t before = (i - 1) * m + j - 1;
+                    if (best[before] > FLOOR) here = best[before] + bonus[j];
+                    if (ends[before] > FLOOR && ends[before] + 1000 > here) here = ends[before] + 1000;
+                }
+            }
+            if (run > FLOOR) run -= gap;
+            if (here > run) run = here;
+            ends[i * m + j] = here;
+            best[i * m + j] = run;
+        }
+    }
+#undef BK_FOLD
+    int32_t score = best[n * m - 1];
+    if (score > FLOOR && at && atCount) {
+        size_t j = m;
+        BOOL joined = NO;
+        for (size_t i = n; i > 0; i--) {
+            while (j > 0) {
+                j--;
+                size_t cell = (i - 1) * m + j;
+                if (ends[cell] <= FLOOR || !(joined || ends[cell] == best[cell])) continue;
+                joined = i > 1 && j > 0 && ends[cell - m - 1] > FLOOR && best[cell] == ends[cell - m - 1] + 1000;
+                at[i - 1] = (uint32_t)j;
+                break;
+            }
+        }
+        *atCount = n;
+    }
+    free(ends);
+    return score > FLOOR ? score : INT32_MIN;
+}
+
+static const CGFloat BK_PALETTE_W = 560.0, BK_PALETTE_FIELD_H = 52.0, BK_PALETTE_ROW_H = 30.0;
+static const NSInteger BK_PALETTE_ROWS = 10;
+
+@interface BKPaletteCommand : NSObject
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *place; // the menu it is in
+@property (nonatomic, copy) NSString *keys;  // such as ⇧⌘N
+@property (nonatomic, assign) uint32_t tag;
+@property (nonatomic, assign) int32_t score;
+@property (nonatomic, copy) NSIndexSet *hits; // the letters of the title that matched
+@end
+@implementation BKPaletteCommand
+@end
+
+/// The table never has the keyboard, the field above it does. Its chosen row is still the one Return runs.
+@interface BKPaletteRowView : NSTableRowView
+@end
+@implementation BKPaletteRowView
+- (BOOL)isEmphasized { return YES; }
+@end
+
+@interface BKMacPalettePanel : NSPanel <NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate>
+@property (nonatomic, assign) uint64_t bkHandle;
+@property (nonatomic, strong) NSSearchField *field;
+@property (nonatomic, strong) NSTableView *table;
+@property (nonatomic, copy) NSArray<BKPaletteCommand *> *commands; // all of them, in the menu bar's order
+@property (nonatomic, copy) NSArray<BKPaletteCommand *> *shown;
+- (void)refilter;
+- (void)runSelected;
+@end
+
+static BKMacPalettePanel *g_palette = nil;
+
+static NSString *bk_menu_keys_text(NSMenuItem *it) {
+    if (it.keyEquivalent.length == 0) return @"";
+    NSMutableString *s = [NSMutableString string];
+    NSEventModifierFlags m = it.keyEquivalentModifierMask;
+    if (m & NSEventModifierFlagControl) [s appendString:@"⌃"];
+    if (m & NSEventModifierFlagOption) [s appendString:@"⌥"];
+    if (m & NSEventModifierFlagShift) [s appendString:@"⇧"];
+    if (m & NSEventModifierFlagCommand) [s appendString:@"⌘"];
+    unichar c = [it.keyEquivalent characterAtIndex:0];
+    NSString *named = c == NSUpArrowFunctionKey ? @"↑" : c == NSDownArrowFunctionKey ? @"↓" : c == NSLeftArrowFunctionKey ? @"←"
+                    : c == NSRightArrowFunctionKey ? @"→" : c == '\r' ? @"↩" : c == '\t' ? @"⇥" : c == 0x1b ? @"⎋" : c == ' ' ? @"Space"
+                    : c == NSBackspaceCharacter ? @"⌫" : c == NSDeleteFunctionKey ? @"⌦"
+                    : c >= NSF1FunctionKey && c <= NSF35FunctionKey ? [NSString stringWithFormat:@"F%d", c - NSF1FunctionKey + 1] : nil;
+    [s appendString:named ?: it.keyEquivalent.uppercaseString];
+    return s;
+}
+
+@implementation BKMacPalettePanel
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return NO; }
+
+- (instancetype)initForSlot:(BkWindowSlot *)slot {
+    self = [super initWithContentRect:NSMakeRect(0, 0, BK_PALETTE_W, BK_PALETTE_FIELD_H) styleMask:NSWindowStyleMaskBorderless
+                              backing:NSBackingStoreBuffered defer:YES];
+    if (!self) return nil;
+    _bkHandle = slot->handle;
+    self.releasedWhenClosed = NO;
+    self.hidesOnDeactivate = NO; // it closes when it is no longer the key window
+    self.opaque = NO;
+    self.backgroundColor = NSColor.clearColor;
+    self.hasShadow = YES;
+    self.animationBehavior = NSWindowAnimationBehaviorNone;
+    self.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorMoveToActiveSpace;
+    self.appearance = slot->window.appearance;
+    self.title = @"Command Palette";
+    self.accessibilitySubrole = NSAccessibilityDialogSubrole;
+    self.delegate = self;
+
+    NSView *content = self.contentView;
+    NSView *glass = bk_make_glass_subview(0u);
+    glass.frame = content.bounds;
+    glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    glass.hidden = NO;
+    glass.alphaValue = 1.0;
+    bk_apply_glass_radius(glass, 16.0f);
+    [content addSubview:glass];
+
+    _field = [[NSSearchField alloc] initWithFrame:NSMakeRect(12.0, 10.0, BK_PALETTE_W - 24.0, 32.0)];
+    _field.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    _field.font = [NSFont systemFontOfSize:16.0];
+    _field.controlSize = NSControlSizeLarge;
+    _field.focusRingType = NSFocusRingTypeNone; // the only field, and it always has the keyboard
+    _field.placeholderString = @"Search commands";
+    _field.accessibilityLabel = @"Command Palette";
+    _field.delegate = self;
+    [content addSubview:_field];
+
+    _table = [[NSTableView alloc] initWithFrame:NSZeroRect];
+    NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"command"];
+    col.resizingMask = NSTableColumnAutoresizingMask;
+    [_table addTableColumn:col];
+    _table.headerView = nil;
+    _table.rowHeight = BK_PALETTE_ROW_H;
+    _table.intercellSpacing = NSZeroSize;
+    _table.style = NSTableViewStyleInset;
+    _table.backgroundColor = NSColor.clearColor;
+    _table.refusesFirstResponder = YES;
+    _table.dataSource = self;
+    _table.delegate = self;
+    _table.target = self;
+    _table.action = @selector(runSelected);
+    _table.accessibilityLabel = @"Commands";
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    scroll.drawsBackground = NO;
+    scroll.hasVerticalScroller = YES;
+    scroll.autohidesScrollers = YES;
+    scroll.documentView = _table;
+    [content addSubview:scroll];
+
+    NSMutableArray<BKPaletteCommand *> *all = [NSMutableArray array];
+    bk_menu_each_item(NSApp.mainMenu, ^(NSMenuItem *it, NSMenu *menu) {
+        // By what the app turned off only: whether the user is typing has nothing to do with it here
+        if (it.action != @selector(onMenuItem:) || it.target != g_menu_target || (uint32_t)it.tag == BK_MENU_PALETTE ||
+            [it.representedObject isEqual:@NO] || it.title.length == 0) return;
+        BKPaletteCommand *c = [[BKPaletteCommand alloc] init];
+        c.title = it.title;
+        c.place = menu.title;
+        c.keys = bk_menu_keys_text(it);
+        c.tag = (uint32_t)it.tag;
+        [all addObject:c];
+    });
+    self.commands = all;
+    [self refilter];
+    return self;
+}
+
+- (void)refilter {
+    NSData *q = [_field.stringValue dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    BOOL all = [_field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length == 0;
+    NSMutableArray<BKPaletteCommand *> *found = [NSMutableArray array];
+    for (BKPaletteCommand *c in self.commands) {
+        c.hits = nil;
+        c.score = 0;
+        if (!all) {
+            const char *t = c.title.UTF8String ?: "";
+            uint32_t at[256];
+            size_t n = 0;
+            c.score = bk_palette_score(q.bytes, q.length, t, strlen(t), at, &n);
+            if (c.score == INT32_MIN) continue;
+            NSMutableIndexSet *hits = [NSMutableIndexSet indexSet];
+            for (size_t i = 0; i < n; i++) {
+                NSString *before = [[NSString alloc] initWithBytes:t length:at[i] encoding:NSUTF8StringEncoding];
+                if (before && before.length < c.title.length) [hits addIndex:before.length];
+            }
+            c.hits = hits;
+        }
+        [found addObject:c];
+    }
+    if (!all) {
+        // The sort is stable, so equals stay in the menu bar's order
+        [found sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(BKPaletteCommand *a, BKPaletteCommand *b) {
+            if (a.score != b.score) return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
+            NSUInteger al = [a.title lengthOfBytesUsingEncoding:NSUTF8StringEncoding], bl = [b.title lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+            return al == bl ? NSOrderedSame : al < bl ? NSOrderedAscending : NSOrderedDescending;
+        }];
+    }
+    self.shown = found;
+    [_table reloadData];
+    if (found.count > 0) {
+        [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+        [_table scrollRowToVisible:0];
+    }
+    [self layoutPanel];
+}
+
+/// Under the title bar of its window, as high as the commands it shows. The top stays where it is while they change.
+- (void)layoutPanel {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    NSRect win = slot->window.frame;
+    CGFloat w = fmin(BK_PALETTE_W, fmax(320.0, win.size.width - 40.0));
+    NSInteger rows = MIN((NSInteger)self.shown.count, BK_PALETTE_ROWS);
+    CGFloat list = rows > 0 ? (CGFloat)rows * BK_PALETTE_ROW_H + 20.0 : 0.0, h = BK_PALETTE_FIELD_H + list;
+    CGFloat top = NSMaxY(win) - fmax(64.0, win.size.height * 0.16);
+    [self setFrame:NSMakeRect(floor(NSMidX(win) - w * 0.5), floor(top - h), w, h) display:YES];
+    _field.frame = NSMakeRect(12.0, h - 42.0, w - 24.0, 32.0);
+    NSScrollView *scroll = _table.enclosingScrollView;
+    scroll.hidden = rows == 0;
+    scroll.frame = NSMakeRect(0.0, 0.0, w, list);
+    [_table sizeLastColumnToFit];
+}
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView { (void)tableView; return (NSInteger)self.shown.count; }
+- (NSTableRowView *)tableView:(NSTableView *)tableView rowViewForRow:(NSInteger)row {
+    (void)tableView; (void)row;
+    return [[BKPaletteRowView alloc] init];
+}
+- (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    (void)tableView; (void)column;
+    BKPaletteCommand *c = self.shown[(NSUInteger)row];
+    NSMutableAttributedString *text = [[NSMutableAttributedString alloc] initWithString:c.title
+        attributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:13.0], NSForegroundColorAttributeName: NSColor.labelColor }];
+    [c.hits enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) {
+        (void)stop;
+        [text addAttribute:NSFontAttributeName value:[NSFont systemFontOfSize:13.0 weight:NSFontWeightBold]
+                     range:[c.title rangeOfComposedCharacterSequenceAtIndex:i]];
+    }];
+    NSTableCellView *cell = [[NSTableCellView alloc] init];
+    NSTextField *title = [NSTextField labelWithAttributedString:text];
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSTextField *place = [NSTextField labelWithString:c.keys.length > 0 ? [NSString stringWithFormat:@"%@   %@", c.place, c.keys] : c.place];
+    place.font = [NSFont systemFontOfSize:12.0];
+    place.textColor = NSColor.secondaryLabelColor;
+    [title setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    for (NSTextField *f in @[title, place]) {
+        f.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell addSubview:f];
+        [f.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor].active = YES;
+    }
+    cell.textField = title;
+    [NSLayoutConstraint activateConstraints:@[
+        [title.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:6.0],
+        [place.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-6.0],
+        [place.leadingAnchor constraintGreaterThanOrEqualToAnchor:title.trailingAnchor constant:12.0],
+    ]];
+    return cell;
+}
+
+- (void)controlTextDidChange:(NSNotification *)note {
+    (void)note;
+    NSTextView *editor = (NSTextView *)_field.currentEditor;
+    if (editor.hasMarkedText) return; // not yet what the user means
+    [self refilter];
+}
+
+- (void)moveBy:(NSInteger)step {
+    NSInteger n = (NSInteger)self.shown.count;
+    if (n == 0) return;
+    NSInteger row = MAX(0, MIN(n - 1, _table.selectedRow + step));
+    [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row] byExtendingSelection:NO];
+    [_table scrollRowToVisible:row];
+    // VoiceOver stays in the field, so it is told
+    NSAccessibilityPostNotificationWithUserInfo(self, NSAccessibilityAnnouncementRequestedNotification,
+        @{ NSAccessibilityAnnouncementKey: self.shown[(NSUInteger)row].title, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityHigh) });
+}
+
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)command {
+    (void)control;
+    if (textView.hasMarkedText) return NO; // the input method's own candidates, Return and Escape
+    if (command == @selector(moveDown:)) { [self moveBy:1]; return YES; }
+    if (command == @selector(moveUp:)) { [self moveBy:-1]; return YES; }
+    if (command == @selector(scrollPageDown:) || command == @selector(pageDown:)) { [self moveBy:BK_PALETTE_ROWS]; return YES; }
+    if (command == @selector(scrollPageUp:) || command == @selector(pageUp:)) { [self moveBy:-BK_PALETTE_ROWS]; return YES; }
+    if (command == @selector(insertNewline:)) { [self runSelected]; return YES; }
+    if (command == @selector(cancelOperation:)) {
+        if (_field.stringValue.length == 0) { bk_palette_close(); return YES; }
+        _field.stringValue = @"";
+        [self refilter];
+        return YES;
+    }
+    return NO;
+}
+
+- (void)runSelected {
+    NSInteger row = _table.selectedRow;
+    if (row < 0 || row >= (NSInteger)self.shown.count) return;
+    uint32_t tag = self.shown[(NSUInteger)row].tag;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    bk_palette_close();
+    if (!slot) return;
+    bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_MENU_ACTION, .a = tag});
+    [slot->canvas requestDisplayLinkWake:YES];
+}
+
+- (void)windowDidResignKey:(NSNotification *)note { (void)note; if (g_palette == self) bk_palette_close(); }
+@end
+
+static uint64_t bk_palette_owner(NSWindow *window) { return g_palette && window == g_palette ? g_palette.bkHandle : 0; }
+
+/// Whether there was one to close.
+static BOOL bk_palette_close(void) {
+    BKMacPalettePanel *p = g_palette;
+    if (!p) return NO;
+    g_palette = nil; // before the window gives up the keyboard, which closes it too
+    BOOL wasKey = p.isKeyWindow;
+    NSWindow *parent = p.parentWindow;
+    [parent removeChildWindow:p];
+    [p orderOut:nil];
+    if (wasKey) [parent makeKeyWindow];
+    return YES;
+}
+
+static void bk_palette_close_with(uint64_t handle) { if (g_palette.bkHandle == handle) bk_palette_close(); }
+
+static void bk_palette_toggle(BkWindowSlot *slot) {
+    if (bk_palette_close()) return;
+    if (!slot || !slot->window || slot->is_headless || slot->window.attachedSheet || [slot->canvas coverIsOpen]) return;
+    BKMacPalettePanel *p = g_palette = [[BKMacPalettePanel alloc] initForSlot:slot];
+    [slot->window addChildWindow:p ordered:NSWindowAbove];
+    [p makeKeyAndOrderFront:nil];
+    [p makeFirstResponder:p.field];
+}
+
 void bk_menu_bar_begin(void) {
     if (!g_menu_target) g_menu_target = [[BKMenuTarget alloc] init];
     g_pending_bar = [[NSMenu alloc] initWithTitle:@"MainMenu"];
     g_pending_menu_count = 0;
     g_pending_windows_menu = nil;
     g_pending_help_menu = nil;
+    g_pending_flags = [NSMutableDictionary dictionary];
+    g_pending_symbols = [NSMutableString string];
 }
 
 static NSString *bk_bundle_app_name(void) {
@@ -163,7 +611,7 @@ uint32_t bk_menu_bar_add_standard_app_menu(const uint8_t *app_name, size_t app_n
     NSMenu *servicesMenu = [[NSMenu alloc] initWithTitle:@"Services"];
     servicesItem.submenu = servicesMenu;
     [sub addItem:servicesItem];
-    [NSApp setServicesMenu:servicesMenu];
+    g_pending_services_menu = servicesMenu;
     [sub addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Hide %@", name]
@@ -311,6 +759,7 @@ uint32_t bk_menu_bar_add_standard_edit_menu(void) {
                                              keyEquivalent:findItems[fi].key];
         it.tag = findItems[fi].tag;
         it.keyEquivalentModifierMask = findItems[fi].mods;
+        if (it.tag == NSTextFinderActionShowFindInterface) it.target = g_menu_target; // a page without a find bar has a search field
         [findMenu addItem:it];
     }
 
@@ -405,6 +854,9 @@ void bk_menu_bar_add_item_ex(uint32_t menu_idx, uint32_t item_id,
                              uint32_t mods,
                              const uint8_t *symbol, size_t sym_len,
                              uint32_t flags) {
+    if (!g_pending_flags) g_pending_flags = [NSMutableDictionary dictionary];
+    g_pending_flags[@(item_id)] = @(flags & 3u);
+    // UINT32_MAX for the menu: the item is in the bar already, and only its flags are new
     if (menu_idx >= g_pending_menu_count || !g_pending_submenus[menu_idx]) return;
     NSString *t = title ? [[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding] : @"";
     NSString *k = bk_normalize_menu_key_equiv(key_equiv, key_len);
@@ -417,6 +869,7 @@ void bk_menu_bar_add_item_ex(uint32_t menu_idx, uint32_t item_id,
     if (symbol && sym_len > 0) {
         NSString *sn = [[NSString alloc] initWithBytes:symbol length:sym_len encoding:NSUTF8StringEncoding];
         if (sn) item.image = [NSImage imageWithSystemSymbolName:sn accessibilityDescription:nil];
+        [g_pending_symbols appendFormat:@"%u %@\n", item_id, sn ?: @""];
     }
     NSEventModifierFlags mask = 0;
     if (mods & BK_MOD_SHIFT) mask |= NSEventModifierFlagShift;
@@ -427,15 +880,36 @@ void bk_menu_bar_add_item_ex(uint32_t menu_idx, uint32_t item_id,
     [g_pending_submenus[menu_idx] addItem:item];
 }
 
+/// Puts the new menu bar up, unless it is the one that is up already: a new one closes the menu that the user has open.
+/// Checks and greyed items are changed in the bar that is there.
 void bk_menu_bar_finish(uint64_t handle) {
-    if (!g_pending_bar) return;
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (slot && g_pending_flags) {
+        NSMutableDictionary<NSNumber *, NSNumber *> *flags = g_pending_bar ? [NSMutableDictionary dictionary] : [slot->canvas.menuFlags mutableCopy];
+        if (!flags) flags = [NSMutableDictionary dictionary];
+        [flags addEntriesFromDictionary:g_pending_flags];
+        slot->canvas.menuFlags = flags;
+    }
+    g_pending_flags = nil;
+    if (!g_pending_bar) {
+        if (slot && [g_menu_target slot] == slot) bk_menu_flags_apply(slot);
+        return;
+    }
     if (!g_menu_target) g_menu_target = [[BKMenuTarget alloc] init];
     g_menu_target.bkHandle = handle;
     g_menu_target.preferKeyWindow = YES;
-    [NSApp setMainMenu:g_pending_bar];
-    if (g_pending_windows_menu) [NSApp setWindowsMenu:g_pending_windows_menu];
-    if (g_pending_help_menu) [NSApp setHelpMenu:g_pending_help_menu];
+    NSMutableString *structure = [NSMutableString stringWithString:g_pending_symbols ?: @""];
+    bk_menu_structure(g_pending_bar, structure);
+    if (!NSApp.mainMenu || ![structure isEqualToString:g_bar_structure ?: @""]) {
+        g_bar_structure = structure;
+        [NSApp setMainMenu:g_pending_bar];
+        if (g_pending_services_menu) [NSApp setServicesMenu:g_pending_services_menu];
+        if (g_pending_windows_menu) [NSApp setWindowsMenu:g_pending_windows_menu];
+        if (g_pending_help_menu) [NSApp setHelpMenu:g_pending_help_menu];
+    }
+    if (slot && [g_menu_target slot] == slot) bk_menu_flags_apply(slot);
     g_pending_bar = nil;
+    g_pending_services_menu = nil;
     g_pending_windows_menu = nil;
     g_pending_help_menu = nil;
     g_pending_menu_count = 0;
@@ -452,6 +926,10 @@ void bk_context_menu_show_from(uint64_t handle, float x_pt, float y_pt, float w_
                                const uint8_t *strings, size_t strings_len) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot || !slot->canvas || !items || item_count == 0) return;
+    if (w_pt < 0.0f) { // no menu, see `BkAxNote`
+        [slot->canvas noteAx:items count:item_count strings:strings len:strings_len];
+        return;
+    }
     @autoreleasepool {
         if (!g_ctxmenu_target) g_ctxmenu_target = [[BKMenuTarget alloc] init];
         g_ctxmenu_target.bkHandle = handle;

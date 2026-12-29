@@ -4,14 +4,30 @@ namespace bloodkit
 // 5. Native macOS Renderer (AppKit + Metal)
 // ----------------------------------------------------------------------------
 
+priv fn ui_mac_menu_flags(it: UiMenuBarItemPlan) -> u32 {
+    (if !it.enabled { 1u32 } else { 0u32 }) | (if it.checked { 2u32 } else { 0u32 })
+}
+
+/// The View menu lists the destinations when there is more than one, `Cmd+1` to `Cmd+9` for the first nine of them that the
+/// app has no such key for.
+priv fn ui_mac_append_destinations(menu_idx: u32, plan: UiPlan) needs { BkHost } {
+    let n = 0u32
+    for i in 0..plan.destinations.len() {
+        if plan.destinations[i].ios_only || i.to_u32() >= UI_MENU_DEST_MAX { continue }
+        n = n + 1u32
+        let key = if n <= 9u32 { "${n}" } else { "" }
+        let free = key.len() > 0u64 && !ui_mac_key_claimed(plan, key, key, MOD_CMD)
+        menu_bar_add_item(menu_idx, UI_MENU_DEST_BASE + i.to_u32(), plan.destinations[i].label, if free { key } else { "" }, if free { MOD_CMD } else { 0u32 })
+    }
+}
+
 priv fn ui_mac_append_menu_items(menu_idx: u32, items: [UiMenuBarItemPlan]) needs { BkHost } {
     for i in 0..items.len() {
         let it = items[i].clone()
         if it.is_separator {
             menu_bar_add_separator(menu_idx)
         } else {
-            let flags: u32 = (if !it.enabled { 1u32 } else { 0u32 }) | (if it.checked { 2u32 } else { 0u32 })
-            menu_bar_add_item_ex(menu_idx, it.menu_id, it.title, it.key, it.mods, it.symbol, flags)
+            menu_bar_add_item_ex(menu_idx, it.menu_id, it.title, it.key, it.mods, it.symbol, ui_mac_menu_flags(it))
         }
     }
 }
@@ -53,17 +69,38 @@ priv fn ui_mac_install_menus(mut rt: UiWindowRuntime, win_handle: u64, plan: UiP
     for i in 0..plan.shortcuts.len() {
         sig = (sig ^ fnv1a_u32(plan.shortcuts[i].id)) * 16777619u32
     }
+    let state: u32 = 2166136261u32
     for mi in 0..plan.menus.len() {
         sig = (sig ^ fnv1a_u32(plan.menus[mi].title)) * 16777619u32
         for ii in 0..plan.menus[mi].items.len() {
             let it = plan.menus[mi].items[ii].clone()
-            let f: u32 = (if it.enabled { 1u32 } else { 0u32 }) |
-                         (if it.checked { 2u32 } else { 0u32 }) |
-                         (if it.is_separator { 4u32 } else { 0u32 })
+            let f: u32 = if it.is_separator { 4u32 } else { 0u32 }
             sig = (sig ^ fnv1a_u32(it.title) ^ fnv1a_u32(it.key) ^ it.mods ^ (f << 24u32)) * 16777619u32
+            sig = (sig ^ fnv1a_u32(it.symbol) ^ it.menu_id) * 16777619u32
+            state = (state ^ ui_mac_menu_flags(it) ^ it.menu_id) * 16777619u32
         }
     }
-    if rt.menu_installed && rt.menu_sig == sig { return }
+    let shown_dests = 0u32
+    for i in 0..plan.destinations.len() {
+        if plan.destinations[i].ios_only { continue }
+        shown_dests = shown_dests + 1u32
+        sig = (sig ^ fnv1a_u32(plan.destinations[i].label) ^ i.to_u32()) * 16777619u32
+    }
+    let same_items = rt.menu_installed && rt.menu_sig == sig
+    let same_state = rt.chrome.menu_state_sig == state
+    if same_items && same_state { return }
+    rt.chrome.menu_state_sig = state
+    if same_items {
+        // Checks and greyed items change in the menu bar that is up. A new one would close the menu the user has open.
+        for mi in 0..plan.menus.len() {
+            for ii in 0..plan.menus[mi].items.len() {
+                let it = plan.menus[mi].items[ii].clone()
+                if !it.is_separator { menu_bar_add_item_ex(UI_MENU_FLAGS_ONLY, it.menu_id, "", "", 0u32, "", ui_mac_menu_flags(it)) }
+            }
+        }
+        menu_bar_install(win_handle)
+        return
+    }
     rt.menu_installed = true
     rt.menu_sig = sig
     rt.plain_keys = ui_keys_plain(plan)
@@ -99,12 +136,19 @@ priv fn ui_mac_install_menus(mut rt: UiWindowRuntime, win_handle: u64, plan: UiP
         ui_mac_append_menu_items(edit_m, plan.menus[edit_i.to_u64()].items.view_of())
     }
 
-    // 4. View menu (if declared by the app)
+    // 4. View menu (the app's View items first, then its destinations, then the command palette)
+    let view_m = menu_bar_add_menu("View")
     let view_i = ui_mac_find_menu_idx(plan.menus.view_of(), "View")
     if view_i >= 0i64 && plan.menus[view_i.to_u64()].items.len() > 0u64 {
-        let view_m = menu_bar_add_menu("View")
         ui_mac_append_menu_items(view_m, plan.menus[view_i.to_u64()].items.view_of())
+        menu_bar_add_separator(view_m)
     }
+    if shown_dests > 1u32 {
+        ui_mac_append_destinations(view_m, plan)
+        menu_bar_add_separator(view_m)
+    }
+    let palette_free = !ui_mac_key_claimed(plan, "k", "K", MOD_CMD)
+    menu_bar_add_item(view_m, UI_MENU_PALETTE, "Command Palette…", if palette_free { "k" } else { "" }, if palette_free { MOD_CMD } else { 0u32 })
 
     // 5. Custom top-level menus (e.g. "Plant", "Library", etc.) in declaration order
     for mi in 0..plan.menus.len() {
@@ -642,6 +686,7 @@ priv fn ui_mac_draw_form_sections(
                     let hr = HitRegion.new(c.id, row_r, 24, AX_ROLE_BUTTON, c.label)
                     hr.cursor = CURSOR_POINTER
                     ctx_add_hit(mut ctx, hr)
+                    rt.chrome.ax_notes.push(UiAxNote { id: fnv1a_u32(c.id), kind: UI_AX_NOTE_LINK, text: "" })
                 }
             } else if c.kind == UI_CTRL_SWITCH {
                 ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
@@ -790,7 +835,11 @@ priv fn ui_mac_draw_form_sections(
             }
 
             if error_h > 0.0 {
+                let hits = ctx.hit_regions.len()
                 let _ = ctx_add_wrapped_text(mut ctx, layer, c.error, Rect.new(inner_x, ui_mac_on_pixel(ctx, row_y + row_h - 7.0), box_r.w - 20.0, 0.0), 11.0, 400u32, false, sys.red, VIBRANCY_NONE, 14.0)
+                for i in hits..ctx.hit_regions.len() {
+                    rt.chrome.ax_notes.push(UiAxNote { id: fnv1a_u32(ctx.hit_regions[i].id), kind: UI_AX_NOTE_ERROR, text: "" })
+                }
             }
             row_y = row_y + row_h + error_h
             if !is_last {
@@ -826,9 +875,58 @@ priv fn ui_row_ax_label(title: str, subtitle: str, value: str) -> str {
     out
 }
 
+/// The file of a selected row: the row's own id if that is a path, or else its picture. The host looks whether it is there.
+priv fn ui_mac_note_file(mut rt: UiWindowRuntime, full_id: str, id: str, image_path: str) {
+    let path = if id.starts_with("/") { id } else { image_path }
+    if !path.starts_with("/") { return }
+    rt.chrome.ax_notes.push(UiAxNote { id: fnv1a_u32(full_id), kind: UI_AX_NOTE_FILE, text: path.clone() })
+}
+
+/// After a frame was drawn: gives VoiceOver the actions of the rows on screen, which are those of their right-click menus,
+/// and says which parts of the page are links and errors, and which files are selected. They go to the host as a menu that
+/// it doesn't show, with a negative width.
+@overflow(wrap)
+priv fn ui_sync_mac_ax_notes(mut rt: UiWindowRuntime, win_handle: u64) needs { BkHost } {
+    // An app that uses Space for something of its own keeps it
+    let space = false
+    for i in 0..rt.plain_keys.len() { if rt.plain_keys[i] == "space" || rt.plain_keys[i] == " " { space = true } }
+    let m = ContextMenuBuilder.new()
+    let sig: u32 = 2166136261u32
+    for i in 0..rt.chrome.ax_notes.len() {
+        let n = rt.chrome.ax_notes[i].clone()
+        if n.kind == UI_AX_NOTE_FILE && space { continue }
+        ctx_menu_item(mut m, n.id, n.text)
+        m.items[m.items.len() - 1u64].flags = n.kind
+        sig = (sig ^ n.id ^ n.kind ^ fnv1a_u32(n.text)) * 16777619u32
+    }
+    for i in 0..rt.row_contexts.len() {
+        // A row can be drawn into two tiles
+        let again = false
+        for j in 0..i { if rt.row_contexts[j].full_id == rt.row_contexts[i].full_id { again = true } }
+        if again { continue }
+        let row = fnv1a_u32(rt.row_contexts[i].full_id)
+        ctx_menu_item(mut m, row, "")
+        m.items[m.items.len() - 1u64].flags = UI_AX_NOTE_ROW
+        sig = (sig ^ row) * 16777619u32
+        for k in 0..rt.row_contexts[i].actions.len() {
+            let a = rt.row_contexts[i].actions[k].clone()
+            ctx_menu_item(mut m, a.menu_id, a.title)
+            sig = (sig ^ a.menu_id ^ fnv1a_u32(a.title)) * 16777619u32
+        }
+    }
+    if sig == rt.chrome.row_actions_sig || (rt.chrome.row_actions_sig == 0u32 && m.items.len() == 0u64) { return }
+    rt.chrome.row_actions_sig = sig
+    if m.items.len() == 0u64 {
+        ctx_menu_item(mut m, 0u32, "") // the host takes no empty menu
+        m.items[0u64].flags = UI_AX_NOTE_ROW
+    }
+    ctx_menu_show_from(m, win_handle, Rect.new(0.0, 0.0, -1.0, 0.0))
+}
+
 /// Caches Mac right-click context actions for one row (explicit `context_actions` or fallback `swipes`).
 /// Single source of truth shared by both tiled and non-tiled Mac tables and lists. Call it right after the row's hit region.
 priv fn ui_mac_cache_row_context(mut rt: UiWindowRuntime, mut ctx: RenderContext, row: UiRowPlan) {
+    if row.selected { ui_mac_note_file(mut rt, row.full_id, row.id, row.image_path) }
     if row.context_actions.len() + row.swipes.len() == 0u64 { return }
     let n = ctx.hit_regions.len()
     if n > 0u64 && ctx.hit_regions[n - 1u64].id == row.full_id { ctx.hit_regions[n - 1u64].has_menu = true }
@@ -858,6 +956,7 @@ priv fn ui_mac_draw_list_row_visuals(
     let is_sel = row.selected
     if is_sel {
         ctx_add_rect(mut ctx, layer, row_r, ctx.palette.selection_row_bg, 8.0, 0.0, Color.clear())
+        mac_row_selection_bar(mut ctx, layer, row_r)
     } else if is_alt {
         ctx_add_rect(mut ctx, layer, row_r, ctx.palette.alternating_row_bg, 6.0, 0.0, Color.clear())
     }
@@ -1017,6 +1116,7 @@ priv fn ui_mac_draw_picked_rows(
     view: Rect,
     content_y: f64,
     col_names: [str],
+    shown: [u64],
     col_widths: [f32],
     scroll_x: f32
 ) needs { BkHost } {
@@ -1060,7 +1160,7 @@ priv fn ui_mac_draw_picked_rows(
             }
             if is_table {
                 let cells: Vec<str> = Vec.with_capacity(col_names.len())
-                for ci in 0..col_names.len() { cells.push(ui_row_cell_value(row, col_names[ci], ci)) }
+                for ci in 0..col_names.len() { cells.push(ui_row_cell_value(row, col_names[ci], shown[ci])) }
                 let has_pic = row.image_path.len() > 0u64 || row.image_tex_id != 0u32
                 let from_x = at.x - view.x + (if scroll_x > 0.0 { scroll_x } else { 0.0 })
                 mac_table_row_inset_tile_pad(mut rt.tile_ctx, r, cells.view_of(), col_widths, n, row.selected, from_x, view.w, if has_pic { ui_mac_table_picture_pad(row) } else { 0.0 })
@@ -1159,12 +1259,56 @@ priv fn ui_mac_resolve_col_widths(columns: [UiColumnPlan], avail_w: f32, in_page
     (mins, avail_w)
 }
 
+/// The same for the columns that show, in a table the user may have arranged. From when they first sized a column, every
+/// one keeps the width it has, and the table is as wide as that makes it. A page has no way to scroll sideways: there
+/// the columns always fit.
+priv fn ui_mac_table_widths(mut st: TableState, columns: [UiColumnPlan], shown: [u64], avail_w: f32, in_page: bool) -> (Vec<f32>, f32) {
+    let cols: Vec<UiColumnPlan> = Vec.with_capacity(shown.len())
+    let sized = false
+    let sum: f32 = 0.0
+    for ci in shown {
+        let c = columns[ci].clone()
+        if st.columns[ci].user_resized { sized = true; c.width = st.columns[ci].width }
+        sum = sum + c.width
+        cols.push(c)
+    }
+    if sized && (!in_page || sum < avail_w) {
+        let raw: Vec<f32> = Vec.with_capacity(cols.len())
+        for c in cols { raw.push(c.width) }
+        return (raw, if sum > avail_w { sum } else { avail_w })
+    }
+    let (widths, total_w) = ui_mac_resolve_col_widths(cols.view_of(), avail_w, in_page)
+    if !sized { for i in 0..shown.len() { st.columns[shown[i]].width = widths[i] } }
+    (widths, total_w)
+}
+
+/// Draws a table's header, and notes where it is for the next event over it.
+priv fn ui_mac_draw_table_header(mut rt: UiWindowRuntime, mut ctx: RenderContext, tv: u64, r: Rect, names: [str], widths: [f32], sort_idx: i64, sort_asc: bool, scroll_x: f32, shown: [u64]) needs { BkHost } {
+    let prefix = "__bk_ui_tbl_${rt.chrome.tables.views[tv].id}"
+    rt.chrome.tables.views[tv].state.last_header_rect = r
+    rt.chrome.tables.views[tv].state.scroll_x = if scroll_x > 0.0 { scroll_x } else { 0.0 }
+    let dragged: i64 = -1i64
+    if rt.chrome.tables.views[tv].state.reorder_dragging {
+        let ci = rt.chrome.tables.views[tv].state.col_order[rt.chrome.tables.views[tv].state.reordering_pos.to_u64()]
+        for i in 0..shown.len() { if shown[i] == ci { dragged = i.to_i64() } }
+    }
+    mac_table_header_arranged(mut ctx, prefix, r, names, widths, sort_idx, sort_asc, scroll_x, shown, dragged)
+}
+
+/// Which columns a table's tiles show, and in what order. 0 as they are declared.
+@overflow(wrap)
+priv fn ui_mac_table_order_hash(shown: [u64]) -> u64 {
+    let h: u64 = 0u64
+    for i in 0..shown.len() { h = h * 1099511628211u64 + (shown[i] ^ i) }
+    h ^ (shown.len() << 56u64)
+}
+
 /// What a table's tiles were drawn from. Another width of any column draws them again, also in a pane as wide as before.
 @overflow(wrap)
 priv fn ui_mac_table_tile_gen(state_gen: u64, ctx: RenderContext, col: UiCollectionPlan, col_widths: [f32], pane_w: f32, total_rows: u64) -> u64 {
     let h = fnv1a_u32(col.sort_col) ^ (if col.sort_asc { 1u32 } else { 0u32 }) ^ (col_widths.len().to_u32() << 4u32)
     for w in col_widths { h = (h ^ (w * 10.0).round().to_u32()) * 16777619u32 }
-    ui_tile_content_gen(state_gen, ctx.is_light_mode, ctx.prefs.is_active, ctx.prefs.increase_contrast, 1.0, pane_w, total_rows, ctx.palette.accent, ctx.palette.selection_row_bg, h)
+    ui_tile_content_gen(state_gen, ctx.is_light_mode, ctx.prefs.is_active, ctx.prefs.increase_contrast | (ctx.prefs.diff_without_color << 1u32), 1.0, pane_w, total_rows, ctx.palette.accent, ctx.palette.selection_row_bg, h)
 }
 
 /// Draws the table rows inside `body_r`; the first one of all is at `content_y`.
@@ -1176,6 +1320,7 @@ priv fn ui_mac_draw_table_rows(
     col: UiCollectionPlan,
     places: [UiSectionPlace],
     col_names: [str],
+    shown: [u64],
     col_widths: [f32],
     content_y: f64,
     scroll_x: f32
@@ -1195,7 +1340,7 @@ priv fn ui_mac_draw_table_rows(
             let row = col.sections[si].rows[ri]
             let cells: Vec<str> = Vec.with_capacity(col_names.len())
             for ci in 0..col_names.len() {
-                cells.push(ui_row_cell_value(row, col_names[ci], ci))
+                cells.push(ui_row_cell_value(row, col_names[ci], shown[ci]))
             }
             // The picture stands before the first column's text, which VoiceOver still reads
             let has_pic = row.image_path.len() > 0u64 || row.image_tex_id != 0u32
@@ -1209,7 +1354,7 @@ priv fn ui_mac_draw_table_rows(
             ui_mac_note_reorder_row(mut rt, drag_area, col.sections[si], ri, ui_mac_table_row_rect(body_r, ry, rh, wide))
         }
     }
-    ui_mac_draw_picked_rows(mut rt, mut ctx, col, places, body_r, content_y, col_names, col_widths, scroll_x)
+    ui_mac_draw_picked_rows(mut rt, mut ctx, col, places, body_r, content_y, col_names, shown, col_widths, scroll_x)
     ctx_pop_clip(mut ctx)
 }
 
@@ -1273,15 +1418,18 @@ priv fn ui_mac_draw_rows(
         let row_h = ui_mac_row_height(true)
         rt.scrolls[sc_idx].measured_row_h = row_h
 
-        let col_names: Vec<str> = Vec.with_capacity(col.columns.len())
-        let (col_widths, total_w) = ui_mac_resolve_col_widths(col.columns.view_of(), if area.w > 20.0 { area.w - 20.0 } else { area.w }, at is .Some(_))
+        // The columns that show, from left to right. Hit regions and cells still go by where the app declares each
+        let tv = ui_table_sync(mut rt.chrome.tables, col.id, "__bk_tbl_${col.id}", col.columns.view_of())
+        let shown = table_shown_columns(rt.chrome.tables.views[tv].state)
+        let col_names: Vec<str> = Vec.with_capacity(shown.len())
+        let (col_widths, total_w) = ui_mac_table_widths(mut rt.chrome.tables.views[tv].state, col.columns.view_of(), shown.view_of(), if area.w > 20.0 { area.w - 20.0 } else { area.w }, at is .Some(_))
         let sort_idx: i64 = -1i64
         let hdr_prefix = "__bk_ui_tbl_${col.id}"
-        for i in 0..col.columns.len() {
-            let c = col.columns[i].clone()
+        for i in 0..shown.len() {
+            let c = col.columns[shown[i]].clone()
             col_names.push(c.name.clone())
             if col.has_sort && c.name == col.sort_col { sort_idx = i.to_i64() }
-            rt.col_clicks.push(UiColClickMap { hit_id: "${hdr_prefix}_col_${i}", col_id: col.id.clone(), col_name: c.name })
+            rt.col_clicks.push(UiColClickMap { hit_id: "${hdr_prefix}_col_${shown[i]}", col_id: col.id.clone(), col_name: c.name })
         }
 
         if at is .Some(top) {
@@ -1292,9 +1440,9 @@ priv fn ui_mac_draw_rows(
             let below = hdr_r.y + header_h
             ui_keys_note_list(mut rt, col.id, ui_part_on_screen(area, top, rows_end + 36.0))
             rt_settle_missing_rows(mut rt, col, places.view_of(), top + header_h.to_f64(), row_h, below.to_f64(), (area.y + area.h).to_f64())
-            ui_mac_draw_table_rows(mut rt, mut ctx, scroll_id, Rect.new(area.x, below, area.w, area.y + area.h - below), col, places.view_of(), col_names.view_of(), col_widths.view_of(), top + header_h.to_f64(), 0.0)
+            ui_mac_draw_table_rows(mut rt, mut ctx, scroll_id, Rect.new(area.x, below, area.w, area.y + area.h - below), col, places.view_of(), col_names.view_of(), shown.view_of(), col_widths.view_of(), top + header_h.to_f64(), 0.0)
             ctx_push_clip(mut ctx, Rect.new(hdr_r.x + 10.0, hdr_r.y, hdr_r.w - 20.0, header_h))
-            mac_table_header_inset_scrolled(mut ctx, hdr_prefix, hdr_r, col_names.view_of(), col_widths.view_of(), sort_idx, col.sort_asc, 0.0)
+            ui_mac_draw_table_header(mut rt, mut ctx, tv, hdr_r, col_names.view_of(), col_widths.view_of(), sort_idx, col.sort_asc, 0.0, shown.view_of())
             ctx_pop_clip(mut ctx)
             return false
         }
@@ -1329,7 +1477,7 @@ priv fn ui_mac_draw_rows(
         if tiled && host_tiled_scroll_is_enabled() {
             let sid = fnv1a_u32(scroll_id)
             ctx_flush_native_scroll_for_tiles(mut ctx)
-            let cgen = ui_mac_table_tile_gen(rt.state_gen, ctx, col, col_widths.view_of(), body_r.w, total_rows)
+            let cgen = ui_mac_table_tile_gen(rt.state_gen, ctx, col, col_widths.view_of(), body_r.w, total_rows) ^ ui_mac_table_order_hash(shown.view_of())
             if varies { cgen = rt_varied_gen(rt, block_id, cgen) }
             let tile_w = if wide { 512.0 } else { body_r.w }
             let tflags: u32 = if ctx.is_light_mode { TILE_BEGIN_LIGHT_MODE } else { 0u32 }
@@ -1359,7 +1507,7 @@ priv fn ui_mac_draw_rows(
                         let img_pad: f32 = if has_img { ui_mac_table_picture_pad(row_ref) } else { 0.0 }
                         let cells: Vec<str> = Vec.with_capacity(col_names.len())
                         for ci in 0..col_names.len() {
-                            cells.push(ui_row_cell_value(row_ref, col_names[ci], ci))
+                            cells.push(ui_row_cell_value(row_ref, col_names[ci], shown[ci]))
                         }
                         mac_table_row_inset_tile_pad(mut rt.tile_ctx, row_r, cells.view_of(), col_widths.view_of(), abs_i, row_ref.selected, req.origin_x_pt, body_r.w, img_pad)
                         if has_img {
@@ -1382,7 +1530,7 @@ priv fn ui_mac_draw_rows(
                         let ay = stripes_y + fill_i.to_f64() * row_h.to_f64()
                         if ay >= tile_y1 { break }
                         if ay + row_h.to_f64() > tile_y0 && (fill_i % 2u64) == 1u64 {
-                            let bar = if wide { Rect.new(0.0, (ay - tile_y0).to_f32(), req.width_pt, row_h) } else { Rect.new(10.0, (ay - tile_y0).to_f32(), total_w, row_h) }
+                            let bar = if wide { Rect.new(0.0, (ay - tile_y0).to_f32(), req.width_pt, row_h) } else { Rect.new(10.0, (ay - tile_y0).to_f32(), body_r.w - 20.0, row_h) }
                             ctx_add_rect(mut rt.tile_ctx, sl, bar, rt.tile_ctx.palette.alternating_row_bg, if wide { 0.0 } else { 6.0 }, 0.0, Color.clear())
                         }
                         fill_i = fill_i + 1u64
@@ -1408,7 +1556,7 @@ priv fn ui_mac_draw_rows(
                         let bg_r = ui_mac_table_row_rect(body_r, ry, rh, wide)
                         let joined = ""
                         for ci in 0..col_names.len() {
-                            let cv = ui_row_cell_value(col.sections[si].rows[ri], col_names[ci], ci)
+                            let cv = ui_row_cell_value(col.sections[si].rows[ri], col_names[ci], shown[ci])
                             if cv.len() > 0u64 {
                                 joined = if joined.len() == 0u64 { cv } else { "${joined}, ${cv}" }
                             }
@@ -1423,16 +1571,16 @@ priv fn ui_mac_draw_rows(
                     }
                 }
                 ui_mac_reorder_to_bottom(mut rt, col)
-                ui_mac_draw_picked_rows(mut rt, mut ctx, col, places.view_of(), body_r, content_y, col_names.view_of(), col_widths.view_of(), scroll_x)
+                ui_mac_draw_picked_rows(mut rt, mut ctx, col, places.view_of(), body_r, content_y, col_names.view_of(), shown.view_of(), col_widths.view_of(), scroll_x)
                 ctx_pop_clip(mut ctx)
                 let hdr_r = Rect.new(area.x, area.y, area.w, header_h)
-                mac_table_header_inset_scrolled(mut ctx, hdr_prefix, hdr_r, col_names.view_of(), col_widths.view_of(), sort_idx, col.sort_asc, scroll_x)
+                ui_mac_draw_table_header(mut rt, mut ctx, tv, hdr_r, col_names.view_of(), col_widths.view_of(), sort_idx, col.sort_asc, scroll_x, shown.view_of())
             }
             return false
         }
 
         if varies { rt_settle_missing_rows(mut rt, col, places.view_of(), content_y, row_h, body_r.y.to_f64(), (body_r.y + body_r.h).to_f64()) }
-        ui_mac_draw_table_rows(mut rt, mut ctx, scroll_id, body_r, col, places.view_of(), col_names.view_of(), col_widths.view_of(), content_y, scroll_x)
+        ui_mac_draw_table_rows(mut rt, mut ctx, scroll_id, body_r, col, places.view_of(), col_names.view_of(), shown.view_of(), col_widths.view_of(), content_y, scroll_x)
         ui_mac_reorder_to_bottom(mut rt, col)
         ctx_push_clip(mut ctx, body_r)
         ui_mac_empty_rows(mut ctx, body_r, content_y + stripes_y, row_h, total_rows, wide)
@@ -1440,7 +1588,7 @@ priv fn ui_mac_draw_rows(
 
         // Draw table header on top of body so rows never bleed above it
         let hdr_r = Rect.new(area.x, area.y, area.w, header_h)
-        mac_table_header_inset_scrolled(mut ctx, hdr_prefix, hdr_r, col_names.view_of(), col_widths.view_of(), sort_idx, col.sort_asc, scroll_x)
+        ui_mac_draw_table_header(mut rt, mut ctx, tv, hdr_r, col_names.view_of(), col_widths.view_of(), sort_idx, col.sort_asc, scroll_x, shown.view_of())
         return ui_mac_is_moving(rt.scrolls[sc_idx].mac_y)
     }
 
@@ -1463,7 +1611,7 @@ priv fn ui_mac_draw_rows(
     if tiled && host_tiled_scroll_is_enabled() {
         let sid = fnv1a_u32(scroll_id)
         ctx_flush_native_scroll_for_tiles(mut ctx)
-        let cgen = ui_tile_content_gen(rt.state_gen, ctx.is_light_mode, ctx.prefs.is_active, ctx.prefs.increase_contrast, 1.0, area.w, total_rows, ctx.palette.accent, ctx.palette.selection_row_bg, (col.sections_sig >> 32u64).to_u32())
+        let cgen = ui_tile_content_gen(rt.state_gen, ctx.is_light_mode, ctx.prefs.is_active, ctx.prefs.increase_contrast | (ctx.prefs.diff_without_color << 1u32), 1.0, area.w, total_rows, ctx.palette.accent, ctx.palette.selection_row_bg, (col.sections_sig >> 32u64).to_u32())
         if varies { cgen = rt_varied_gen(rt, block_id, cgen) }
         let tflags: u32 = if ctx.is_light_mode { TILE_BEGIN_LIGHT_MODE } else { 0u32 }
         let reqs: [ScrollTileRequestC; 16] = [
@@ -1525,7 +1673,7 @@ priv fn ui_mac_draw_rows(
                 }
             }
             ui_mac_reorder_to_bottom(mut rt, col)
-            ui_mac_draw_picked_rows(mut rt, mut ctx, col, places.view_of(), area, content_y, no_names.view_of(), no_widths.view_of(), 0.0)
+            ui_mac_draw_picked_rows(mut rt, mut ctx, col, places.view_of(), area, content_y, no_names.view_of(), [], no_widths.view_of(), 0.0)
             ctx_pop_clip(mut ctx)
         }
         return false
@@ -1557,7 +1705,7 @@ priv fn ui_mac_draw_rows(
         }
     }
     if at is .None { ui_mac_reorder_to_bottom(mut rt, col) }
-    ui_mac_draw_picked_rows(mut rt, mut ctx, col, places.view_of(), area, content_y, no_names.view_of(), no_widths.view_of(), 0.0)
+    ui_mac_draw_picked_rows(mut rt, mut ctx, col, places.view_of(), area, content_y, no_names.view_of(), [], no_widths.view_of(), 0.0)
     ctx_pop_clip(mut ctx)
     at is .None && ui_mac_is_moving(rt.scrolls[sc_idx].mac_y)
 }
@@ -1968,6 +2116,7 @@ priv fn ui_mac_draw_grid(
         hr.selected = item.selected
         hr.cursor = CURSOR_ARROW
         ctx_add_hit(mut ctx, hr)
+        if item.selected { ui_mac_note_file(mut rt, item.full_id, item.id, item.image_path) }
         if item.context_actions.len() > 0u64 {
             let acts: Vec<UiSwipePlan> = Vec.new()
             for ai in 0..item.context_actions.len() { acts.push(item.context_actions[ai].clone()) }
@@ -2193,6 +2342,7 @@ pub fn ui_render_mac(
 ) -> bool needs { BkHost } {
     rt.col_clicks = Vec.new()
     rt.row_contexts = Vec.new()
+    rt.chrome.ax_notes.clear()
     rt.tiled_render_ok = false
     rt.tiles_short = false
 
@@ -2208,6 +2358,7 @@ pub fn ui_render_mac(
         }
     }
     rt.menu_anchors = Vec.new()
+    for i in 0..rt.chrome.tables.views.len() { rt.chrome.tables.views[i].state.last_header_rect = Rect.zero() }
     rt.reorder_areas.clear()
     rt.reorder_handles.clear()
     rt.reorder_picked.clear()
@@ -2235,6 +2386,7 @@ pub fn ui_render_mac(
         let moving = ui_mac_draw_page(mut rt, mut ctx, win.handle, area, plan.settings.page, false, false, 0.0)
         ui_finish_pictures(mut rt, win.handle)
         ui_sync_mac_reorder(mut rt, ctx.handle)
+        ui_sync_mac_ax_notes(mut rt, ctx.handle)
         let _ = ctx_present(mut ctx, .None)
         rt.present_count = rt.present_count + 1u64
         rt.last_width = win.width_pt
@@ -2262,6 +2414,7 @@ pub fn ui_render_mac(
         if ui_mac_draw_sheet(mut rt, mut ctx, win, plan) { moving = true }
         ui_finish_pictures(mut rt, win.handle)
         ui_sync_mac_reorder(mut rt, ctx.handle)
+        ui_sync_mac_ax_notes(mut rt, ctx.handle)
         let _ = ctx_present(mut ctx, .None)
         rt.present_count = rt.present_count + 1u64
         rt.last_width = win.width_pt
@@ -2384,6 +2537,8 @@ pub fn ui_render_mac(
                 mac_sidebar_list_item(mut sb, sec_id, d.id, sym, Color.clear(), d.label, sb_badge)
             }
         }
+        // Its pages take files, see `App.on_file_drop`
+        for i in 0..sb.items.len() { if sb.items[i].kind != MSBL_ITEM_SECTION { sb.items[i].pad = 1u32 } }
         let sres = mac_sidebar_list_end(rt.chrome, mut ctx, lay, sb)
         if sres.selection_changed && sres.selected_id.len() > 0u64 && sres.selected_id != plan.active_dest_id {
             rt.next_sidebar_selected = sres.selected_id
@@ -2413,6 +2568,10 @@ pub fn ui_render_mac(
             mac_inspector_end(mut ctx, lay)
         }
     }
+    let band = ui_lasso_rect(rt)
+    if band.w > 0.0 && band.h > 0.0 {
+        ctx_add_rect(mut ctx, LAYER_OVERLAY, band, color_with_alpha(ctx.palette.accent, 0.14), 0.0, 1.0, color_with_alpha(ctx.palette.accent, 0.55))
+    }
     // Real AppKit floating Liquid Glass player bar over bottom of content pane (#7, #8)
     ui_mac_sync_hosted_accessory(mut rt, win, plan)
 
@@ -2421,6 +2580,7 @@ pub fn ui_render_mac(
     if !(rt.tile_fill_only && rt.tiled_render_ok && !plan.sheet.open) {
         ui_finish_pictures(mut rt, win.handle)
         ui_sync_mac_reorder(mut rt, ctx.handle)
+        ui_sync_mac_ax_notes(mut rt, ctx.handle)
         let _ = ctx_present(mut ctx, .None)
         rt.present_count = rt.present_count + 1u64
         ui_apply_focus(mut rt, win.handle, plan, false, lay.inspector_visible)

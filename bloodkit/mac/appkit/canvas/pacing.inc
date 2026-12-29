@@ -1,7 +1,7 @@
 /// How often a window may draw at most. A Mac that is too hot still gets each frame that is asked for by itself, as when
 /// something was typed, but what moves by itself does so at 15 frames a second.
 static float bk_link_max_fps(NSInteger screenFps, BOOL lowPower, NSProcessInfoThermalState heat) {
-    float fps = screenFps >= 24 ? fminf((float)screenFps, 120.0f) : 60.0f;
+    float fps = screenFps >= 24 ? fminf((float)screenFps, 240.0f) : 60.0f;
     if (lowPower) fps = fminf(fps, 60.0f);
     if (heat == NSProcessInfoThermalStateSerious) fps = fminf(fps, 30.0f);
     if (heat == NSProcessInfoThermalStateCritical) fps = fminf(fps, 15.0f);
@@ -586,8 +586,23 @@ static float bk_link_max_fps(NSInteger screenFps, BOOL lowPower, NSProcessInfoTh
     _frameBeginTime = CACurrentMediaTime();
 }
 
+/// Hands back the full-size buffers of a window that is hidden.
+- (void)shrinkDrawable {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.metalLayer.drawableSize = CGSizeMake(1.0, 1.0);
+    self.metalLayer.maximumDrawableCount = 2;
+    [CATransaction commit];
+}
+
 /// The system had no drawable to give. The frame is still owed, so it is asked for again, a few times at most.
 - (void)notePresent:(BOOL)ok {
+    if (_hiddenWindow && !_isSubSurface) {
+        // An app that goes on drawing gets a full buffer for each frame. Hand it back, or the window keeps what it gave up.
+        [self shrinkDrawable];
+        if (ok) _failedPresents = 0;
+        return; // nor is a frame that failed owed to anybody
+    }
     if (ok) {
         _failedPresents = 0;
         return;
