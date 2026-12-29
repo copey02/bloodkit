@@ -10,6 +10,7 @@
 #     (7) rows that can't be dragged, a drag that is given up, and a sidebar without any of this
 #     (8) the button at the bottom
 #     (9) a card's name in two lines, and the grid that moves on cards and rows only while their places work and are seen
+#     (10) a click on any part of a card or row, sent through the window, selects it
 #   PinLab, a real app
 #     a move reaches the app as a message, the app's answer is what the sidebar shows, and 5 seconds at rest draw nothing
 # It never comes to the front, and it doesn't take the pointer: drags are driven through the calls AppKit makes.
@@ -787,6 +788,70 @@ static void testWorking(void) {
     PASS("bk.working: a grid that moves on the card and on the row, still under a drag and in a hidden sidebar, 0 Hz once nothing works");
 }
 
+/// The middle of a part, where a hand would click it.
+static NSPoint middle(NSView *part) {
+    CHECK(part && !part.hidden && part.bounds.size.width >= 1, "no such part: %@", part);
+    return [part convertPoint:NSMakePoint(NSMidX(part.bounds), NSMidY(part.bounds)) toView:nil];
+}
+static NSView *hit(NSPoint p) {
+    NSView *all = g_list.window.contentView.superview;
+    return [all hitTest:[all convertPoint:p fromView:nil]];
+}
+/// A click by way of the window, which finds the view itself. A control that tracks the mouse takes the button's release from the queue.
+static void click(NSPoint p) {
+    [NSApp postEvent:mouse(NSEventTypeLeftMouseUp, p) atStart:NO];
+    [g_list.window sendEvent:mouse(NSEventTypeLeftMouseDown, p)];
+    NSEvent *up;
+    while ((up = [NSApp nextEventMatchingMask:NSEventMaskLeftMouseUp untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES])) [g_list.window sendEvent:up];
+}
+/// `part` of the row or card `name`: "" for the empty middle of a card.
+static void clickPart(NSString *name, NSString *part, BOOL ofCard) {
+    g_selected = [name isEqualToString:@"Today"] ? @"Flagged" : @"Today"; showPlaces();
+    pumpRunLoop(0.03);
+    (void)poll();
+    CHECK(ofCard || rowOf(name) >= 0, "no row %@", name);
+    NSView *v = ofCard ? card(name) : [g_list viewAtColumn:0 row:rowOf(name) makeIfNecessary:YES];
+    [v layoutSubtreeIfNeeded];
+    NSPoint p = middle(part.length ? [v valueForKey:part] : v);
+    NSView *takes = ofCard ? v : g_list;
+    CHECK(hit(p) == takes && [takes acceptsFirstMouse:mouse(NSEventTypeLeftMouseDown, p)], "a click on the %@ of %@ goes to %@", part.length ? part : @"middle", name, hit(p));
+    click(p);
+    NSString *heard = poll(), *want = [@"select " stringByAppendingString:name];
+    CHECK([heard isEqualToString:want], "after a click on the %@ of %@ the app hears '%@'", part, name, heard);
+    CHECK(ofCard ? card(name).selected : g_list.selectedRow == rowOf(name), "a click on the %@ doesn't select %@", part, name);
+}
+static void testClicks(void) {
+    setPlaces(YES);
+    named(@"All").symbol = named(@"Travel").symbol = @"bk.working"; showPlaces();
+    pumpRunLoop(0.1);
+    // In the back as well: the click that brings the window to the front counts
+    for (int front = 0; front < 2; front++) {
+        g_key = front;
+        for (NSString *part in @[@"", @"title", @"icon", @"count"]) clickPart(@"Scheduled", part, YES);
+        for (NSString *part in @[@"title", @"pulse", @"count"]) clickPart(@"All", part, YES);
+    }
+    // AppKit selects a row only in the window in front, so g_key stays on for the rows
+    // A drag may begin on the name as well
+    CHECK(hit(middle(card(@"Today").title)) == card(@"Today"), "a drag by the name goes elsewhere");
+    for (NSString *part in @[@"textField", @"imageView", @"badgeField"]) clickPart(@"Groceries", part, NO);
+    for (NSString *part in @[@"textField", @"pulse", @"badgeField"]) clickPart(@"Travel", part, NO);
+    // Pinned rows under a heading, which testSection closed
+    setPlaces(NO);
+    [g_list expandItem:[g_list itemAtRow:0]];
+    named(@"All").symbol = @"bk.working"; showPlaces();
+    pumpRunLoop(0.1);
+    for (NSString *part in @[@"textField", @"imageView", @"badgeField"]) clickPart(@"Scheduled", part, NO);
+    for (NSString *part in @[@"textField", @"pulse", @"badgeField"]) clickPart(@"All", part, NO);
+    g_key = NO;
+    // A card that is hidden takes no click
+    setPlaces(YES);
+    NSPoint at = middle(card(@"All").title);
+    card(@"All").hidden = YES;
+    CHECK(hit(at) != card(@"All"), "a hidden card takes a click");
+    card(@"All").hidden = NO;
+    PASS("a click on the name, symbol, count or working grid selects a card, a pinned row and a row of the list");
+}
+
 /// After a drop nothing moves on: no animation is left, and the app is woken only for what it has to hear.
 static void testRest(void) {
     setPlaces(YES);
@@ -849,6 +914,7 @@ int main(void) {
         testFooter();
         testNames();
         testWorking();
+        testClicks();
         testRest();
         bk_window_destroy(g_win);
         printf("MAC_SIDEBAR_HOST_OK\n");

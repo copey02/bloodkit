@@ -48,6 +48,8 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
 - (void)bkSetSelected:(BOOL)selected;
 @end
 @implementation BKMacSourceListCellView
+/// The list then takes a click on any part itself. A symbol would refuse the click that brings the window to the front.
+- (NSView *)hitTest:(NSPoint)point { return !self.hidden && [super hitTest:point] ? self : nil; }
 - (void)setBackgroundStyle:(NSBackgroundStyle)backgroundStyle {
     [super setBackgroundStyle:backgroundStyle];
     self.pulse.backgroundStyle = backgroundStyle;

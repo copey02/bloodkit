@@ -230,6 +230,8 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     return self;
 }
 - (BOOL)isFlipped { return YES; }
+/// The name, symbol and count are controls, and would keep a click or the start of a drag for themselves.
+- (NSView *)hitTest:(NSPoint)point { return !self.hidden && [super hitTest:point] ? self : nil; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 - (BOOL)allowsVibrancy { return NO; }
