@@ -107,6 +107,19 @@ If a simulator doesn't report its appearance or text size, `bk look` stops befor
 be given back, it tries again as it ends and exits with an error. One look runs at a time for each user, whatever their
 `TMPDIR`: the lock is `~/Library/Caches/bloodkit/look.lock`.
 
+`bk look mac` needs no simulator: it puts a narrow and a wide window, light and dark, in `build/look/contact-sheet-mac.png`.
+The app runs behind the other windows with an empty home folder, and the command fails if it ever becomes the active app.
+With `--baseline DIR` the first run stores its pictures there, and the next ones print how many pixels changed and where.
+
+```sh
+./bin/bk audit --app examples/log          # layout and accessibility faults, no window and no simulator
+```
+
+`bk audit` draws each page in 28 combinations of size, appearance and text size, and checks what was drawn. It handles the
+app's messages but carries out no effect. It doesn't see text that ends in `...`, bars and sheets that the system draws, covers,
+right-to-left layouts, text that lies wholly outside its box, or contrast on glass and pictures.
+`bloodkit/src/ui_audit_tests.blood` plants faults and expects each to be found.
+
 `scripts/gen-entry.sh` provides `std.sys.SystemEnv` while `bk_ios_app_open` runs, in every iOS build, releases too. So
 `init_data()` and `init_win()` can read environment variables with `needs { std.sys.Env }`. `draw` and `on` run in
 `bk_ios_app_tick`, which doesn't provide it, and neither does this reach a worker: `work` gets only what its own `needs`

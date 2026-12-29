@@ -375,11 +375,8 @@ test "search and compact navigation keep the selected roast across width changes
 }
 
 // Native text events identify the control by the FNV-1a hash of its ID.
-@overflow(wrap)
 priv fn text_event(id: str, text: str) -> bloodkit.UiTextInputEv {
-    let h = 2166136261u32
-    for i in 0..id.len() { h = (h ^ id.byte(i).to_u32()) * 16777619u32 }
-    bloodkit.UiTextInputEv { id_hash: h, text: text.clone(), submitted: false, edit_rev: 1u32 }
+    bloodkit.UiTextInputEv { id_hash: bloodkit.fnv1a_u32(id), text: text.clone(), submitted: false, edit_rev: 1u32 }
 }
 
 test "a bound notes edit registers once and stale actions from another window do nothing" {
@@ -475,4 +472,76 @@ test "Delete in the same frame as a final edit restores the updated notes on und
     assert_save(undo, data)
     on(mut data, mut win, fx.msgs[0].clone(), mut undo)
     assert(find(data, "roast_1") is .Some(i) && data.journal.roasts[i] == old)
+}
+
+test "P2 Roast Log flow" {
+    let h = bloodkit.UiTestHarness.new(draw, on, init_data(), init_win())
+    h.start()
+    h.assert_title("Roast Log")
+    h.assert_has_control("new_roast")
+    h.open_sheet("new_roast")
+    h.assert_sheet_open("add")
+    h.assert_has_control("origin_0")
+    assert(!h.plan.sheet.confirm_enabled)
+    h.type_text("origin_0", "Sumatra")
+    h.confirm_sheet()
+    h.assert_row("roasts", "roast_5")
+    assert(h.row_title("roasts", "roast_5") == .Some("Sumatra"))
+    h.select_row("roasts", "roast_5")
+    assert(h.win.selected.contains("roast_5"))
+    h.undo()
+    h.assert_absent("roasts", "roast_5")
+    h.redo()
+    h.assert_row("roasts", "roast_5")
+    assert(h.sim.env.files.get_cloned("roast_log.json") == .Some(std.json.encode(h.data.journal)))
+}
+
+test "P2 edit and swipe delete" {
+    let h = bloodkit.UiTestHarness.new(draw, on, init_data(), init_win())
+    h.start()
+    h.select_row("roasts", "roast_1")
+    h.type_text("notes_1", "Toffee")
+    assert(h.data.journal.roasts[0].notes == "Toffee")
+    let swipe = bloodkit.UiFrameInputs.empty()
+    swipe.swipe_row_hash = bloodkit.fnv1a_u32("roasts::roast_1")
+    swipe.swipe_action_hash = bloodkit.fnv1a_u32("t_0_Delete")
+    h.frame(move swipe)
+    h.assert_absent("roasts", "roast_1")
+    assert(h.sim.env.files.get_cloned("roast_log.json") == .Some(std.json.encode(h.data.journal)))
+}
+
+// One draw from the tape per action. Zero is an idle frame, so shrinking
+// the action stream cannot invent an add. Bound list growth for long runs.
+test "P2 seeded journal" (seed: u64, mut t: std.Tape) {
+    let h = bloodkit.UiTestHarness.new(draw, on, init_data(), init_win())
+    h.sim.env.files.insert("roast_log.json", std.json.encode(h.data.journal))
+    h.start()
+    for step in 0..1000 {
+        // Treat a shortened witness as a prefix, without padding it with idle actions.
+        if !(t.mode is .Explore) && t.at >= t.draws.len() { break }
+        let before = h.sim.cmds.len()
+        let action = t.uint_span(0u64, 7u64)
+        if h.plan.sheet.open {
+            if action == 1u64 { h.cancel_sheet() }
+            else if h.plan.sheet.confirm_enabled { h.confirm_sheet() }
+            else { h.type_text("origin_0", "Lot ${seed}") }
+        } else if action == 1u64 && h.data.journal.roasts.len() == 0u64 {
+            h.open_sheet("new_roast")
+        } else if action == 2u64 && h.sim.cursor > 0u64 {
+            h.undo()
+        } else if action == 3u64 && h.sim.cursor < h.sim.history.len() {
+            h.redo()
+        } else if action == 4u64 && h.data.journal.roasts.len() > 0u64 {
+            let id = row_id(h.data.journal.roasts[0].id)
+            h.select_row("roasts", id)
+            assert(h.win.selected.contains(id))
+        } else if action == 5u64 && !h.in_background { h.background() }
+        else if h.in_background { h.foreground() }
+        else { h.advance(10u64) }
+        if t.tracing { t.show("step", step) }
+        assert(validation_error(h.data.journal) == "")
+        if before != h.sim.cmds.len() || step == 999 {
+            assert(h.sim.env.files.get_cloned("roast_log.json") == .Some(std.json.encode(h.data.journal)))
+        }
+    }
 }

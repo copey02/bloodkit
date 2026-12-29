@@ -422,7 +422,17 @@
                 _interactivePop = [[UIPercentDrivenInteractiveTransition alloc] init];
                 _interactivePopActive = YES;
                 _suppressPopEvent = YES;
+                BKIOSDrivenPop *pop = [BKIOSDrivenPop new];
+                pop.driver = _interactivePop;
+                _navTransitioning = YES;
+                __weak typeof(self) weakSelf = self;
+                pop.onComplete = ^{
+                    weakSelf.navTransitioning = NO;
+                    [weakSelf.canvasView requestDisplayLinkWake:YES];
+                };
+                activeNav.delegate = pop;
                 [activeNav popViewControllerAnimated:YES];
+                activeNav.delegate = self;
                 _suppressPopEvent = NO;
             }
             if (_interactivePopActive && _interactivePop) {
@@ -485,6 +495,12 @@
                 }
             }
 
+            // A single Metal canvas can only draw the new page. Preserve the last committed
+            // contents of the old page for UIKit's slide and for a subsequent partial swipe.
+            if (!blocked && !wantMulti && levelCount != curN && curN > 0) {
+                BKIOSNavPageViewController *old = (BKIOSNavPageViewController *)curVCs.lastObject;
+                if ([old isKindOfClass:BKIOSNavPageViewController.class]) [old preserveCanvas:self.canvasView];
+            }
             if (!blocked) {
                 if (levelCount > curN && !self.pendingPages) {
                     NSMutableArray<UIViewController *> *nextVCs = [curVCs mutableCopy];
@@ -588,6 +604,7 @@
                             } else {
                                 [nav setViewControllers:pushVCs animated:NO];
                             }
+                            [s reattachCanvasToActiveContainer];
                             s.suppressPopEvent = NO;
                         });
                     }
@@ -604,6 +621,7 @@
                         if (anim && !wantMulti) s.navTransitioning = YES;
                         if ([nav.viewControllers containsObject:toVC]) {
                             [nav popToViewController:toVC animated:anim];
+                            if (!wantMulti) [s reattachCanvasToActiveContainer];
                         }
                         s.suppressPopEvent = NO;
                     });
@@ -684,43 +702,6 @@ static BOOL bk_nav_may_go_back(UINavigationController *nav) {
         return bk_nav_may_go_back(nav);
     }
     return YES;
-}
-
-// UINavigationControllerDelegate
-- (id<UIViewControllerAnimatedTransitioning>)navigationController:(UINavigationController *)navigationController
-                                  animationControllerForOperation:(UINavigationControllerOperation)operation
-                                               fromViewController:(UIViewController *)fromVC
-                                                 toViewController:(UIViewController *)toVC {
-    // In multi-surface mode, let UIKit drive its 100% authentic iOS 27 push, pop, full-screen swipe-back,
-    // page dimming, rounded corners, and title cross-fade directly on each page's own CAMetalLayer!
-    if (_multiSurface) {
-        return nil;
-    }
-    (void)fromVC;
-    _navTransitioning = YES;
-    if (operation == UINavigationControllerOperationPop && !_suppressPopEvent && !_interactivePopActive) {
-        NSUInteger depth = [navigationController.viewControllers indexOfObject:toVC];
-        if (depth != NSNotFound) [self tellPopsOf:navigationController to:(uint32_t)depth column:0u surfaceId:0u];
-    }
-    BKIOSNavBarCrossFadeAnimator *a = [[BKIOSNavBarCrossFadeAnimator alloc] init];
-    a.canvasView = self.canvasView;
-    a.operation = operation;
-    __weak typeof(self) weakSelf = self;
-    a.onComplete = ^(BOOL cancelled) {
-        (void)cancelled;
-        BKIOSHostedBarsManager *s = weakSelf;
-        if (!s) return;
-        s.navTransitioning = NO;
-        [s.canvasView requestDisplayLinkWake:YES];
-    };
-    return a;
-}
-
-- (id<UIViewControllerInteractiveTransitioning>)navigationController:(UINavigationController *)navigationController
-                         interactionControllerForAnimationController:(id<UIViewControllerAnimatedTransitioning>)animationController {
-    (void)navigationController; (void)animationController;
-    if (_multiSurface) return nil;
-    return _interactivePopActive ? _interactivePop : nil;
 }
 
 - (NSArray<BKIOSNavPageViewController *> *)ownPagesInNav:(UINavigationController *)nav {
@@ -853,7 +834,7 @@ static BOOL bk_nav_may_go_back(UINavigationController *nav) {
 /// page still opens it may put off, and has fewer pages than the app until then, as if somebody had gone back.
 - (BOOL)mustWait:(UINavigationController *)nav toShow:(size_t)want of:(size_t)have {
     if (bk_event_is_unread(bk_slot_get(self.canvasView.bkHandle), bk_own(nav).bkPopEvent)) return YES;
-    if (!_multiSurface || !nav.transitionCoordinator) return NO;
+    if (!nav.transitionCoordinator) return NO;
     if (@available(iOS 26.0, *)) return want <= have || bk_nav_is_undecided(nav) || bk_nav_opens_page(nav);
     return YES;
 }
@@ -862,7 +843,7 @@ static BOOL bk_nav_may_go_back(UINavigationController *nav) {
       willShowViewController:(UIViewController *)viewController
                     animated:(BOOL)animated {
     (void)animated;
-    if (!_multiSurface) return;
+    if (!_multiSurface) _navTransitioning = animated;
     [self pagesMovedIn:navigationController];
     [self redrawDroppedTilesOfPage:viewController];
     id<UIViewControllerTransitionCoordinator> tc = navigationController.transitionCoordinator;

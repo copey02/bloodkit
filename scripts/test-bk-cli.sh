@@ -12,7 +12,7 @@ TMP="$(mktemp -d /tmp/bk_cli_test.XXXXXX)"; TMP="$(cd "$TMP" && pwd -P)"
 trap 'rm -rf "$TMP"; bk_heavy_unlock' EXIT
 export BLOOD_CACHE_DIR="$TMP/blood-cache"
 APP="$TMP/my apps/field-notes"  # with a space, as people have them
-COMMANDS="new dev build run look archive test check doctor shaders version"
+COMMANDS="new dev build run look audit archive test check doctor shaders version"
 
 bk() { /bin/bash "$ROOT/bin/bk" "$@"; }
 
@@ -43,7 +43,7 @@ smaller() {  # smaller <name> <binary with --small> <default binary>
 test_usage() {
     local c
     cd "$ROOT"
-    for c in bin/bk scripts/build-ios.sh scripts/archive-ios.sh scripts/look-ios.sh scripts/test-bk-cli.sh; do /bin/bash -n "$ROOT/$c"; done
+    for c in bin/bk scripts/build-ios.sh scripts/archive-ios.sh scripts/look-ios.sh scripts/look-mac.sh scripts/audit.sh scripts/test-bk-cli.sh; do /bin/bash -n "$ROOT/$c"; done
     PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$ROOT/scripts/dev_loop.py" "$ROOT/scripts/bk_app.py"
     [[ -x "$ROOT/bin/bk" ]] || { echo "FAIL  bin/bk is not executable"; return 1; }
     expect "bk --help" 0 "Usage: bk <command>" bk --help
@@ -827,8 +827,15 @@ test_look() {
     mkdir -p "$TMP/look dir"
     cd "$TMP/look dir"
     local bad look=(/bin/bash "$ROOT/bin/bk" look ios --entry example.main --name "Look App" --bundle-id com.example.look)
-    expect "look without a platform" 2 "it only looks at ios" bk look
-    expect "look mac" 2 "it only looks at ios" bk look mac
+    expect "look without a platform" 2 "say which platform to look for" bk look
+    expect "look for a wrong platform" 2 "'windows' is no platform" bk look windows
+    expect "look ios --baseline" 2 "only for 'bk look mac'" bk look ios --baseline old
+    expect "audit with a wrong option" 2 "doesn't know '--fast'" bk audit --fast
+    expect "audit --app without a value" 2 "--app needs the app's folder" bk audit --app
+    (cd "$ROOT"
+     expect "look mac for a simulator" 2 "it doesn't know '--udid'" bk look mac --udid A
+     expect "look mac --out without .png" 2 "must name a .png file" bk look mac --out sheet.jpg
+     expect "audit of a missing folder" 2 "there is no folder" bk audit --app nowhere)
     expect "look help names the scene variable" 0 "BK_LOOK_SCENE=NAME" bk look --help
     expect "look help names frameworks and resources" 0 "--framework NAME, --resource PATH" bk look --help
     cp "$ROOT/workspace.blood" .
@@ -867,6 +874,7 @@ def png(name, w, h, color):  # without a color: black, in one bit for each pixel
 white, black, red, green, blue = (255, 255, 255), (0, 0, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255)
 png("red.png", 300, 600, lambda x, y: red if 100 <= y < 500 else white)
 png("clock.png", 300, 600, lambda x, y: black if y < 10 and x < 10 else red if 100 <= y < 500 else white)
+png("speck.png", 300, 600, lambda x, y: (255, 200, 0) if 40 <= x < 60 and 300 <= y < 305 else red if 100 <= y < 500 else white)
 png("green.png", 300, 600, lambda x, y: green if 100 <= y < 500 else white)
 png("blue.png", 500, 400, lambda x, y: blue if 100 <= y < 300 else white)
 png("home.png", 300, 600, lambda x, y: black if y % 100 < 50 else white)
@@ -896,6 +904,16 @@ PY
     expect "sheet: a clock is no change" 0 "" ./sheet --same red.png clock.png
     expect "sheet: another color is a change" 1 "" ./sheet --same red.png green.png
     expect "sheet: another size is a change" 1 "" ./sheet --same red.png blue.png
+    # 20 x 5 red pixels turn yellow: too few for --same
+    expect "sheet: --diff of the same picture" 0 "changed=0 of 180000" ./sheet --diff red.png red.png diff.png
+    expect "sheet: --same misses a small change" 0 "" ./sheet --same red.png speck.png
+    expect "sheet: --diff counts and places a small change" 1 "changed=100 of 180000 (0.0556%) box=20x5 at 40,300 max-delta=200" ./sheet --diff red.png speck.png diff.png
+    [[ -s diff.png ]] || { echo "FAIL  sheet: --diff wrote no picture"; return 1; }
+    rm diff.png
+    expect "sheet: --diff with a tolerance" 0 "changed=0 of 180000" ./sheet --diff red.png speck.png diff.png --tolerance 200
+    expect "sheet: --diff with a wrong tolerance" 2 "takes a number from 0 to 254" ./sheet --diff red.png speck.png diff.png --tolerance 255
+    expect "sheet: --diff of two sizes" 1 "size changed from 300x600 to 500x400" ./sheet --diff red.png blue.png diff.png
+    expect "sheet: --diff with a corrupt picture" 2 "cannot read the picture corrupt.png" ./sheet --diff red.png corrupt.png diff.png
     expect "sheet: usage" 2 "usage: contact-sheet" ./sheet out.png Title 3 Label
     expect "sheet: missing picture" 2 "cannot read the picture none.png" ./sheet out.png Title 3 Label none.png
     for bad in corrupt cut; do

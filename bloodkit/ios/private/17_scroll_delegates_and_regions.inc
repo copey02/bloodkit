@@ -3,44 +3,13 @@
 // Hosted Native UIScrollView Management & UIScrollViewDelegate
 // ----------------------------------------------------------------------------
 
-- (BOOL)hasActiveTouches {
-    if (_touchCount > 0) return YES;
-    if (!_isSubSurface && _subSurfaces.count > 0) {
-        for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
-            if (sub->_touchCount > 0) return YES;
-        }
-    }
-    return NO;
-}
-
-- (BOOL)hasActiveHostedScrollMotion {
-    // Only single-surface legacy navigation (BKIOSNavBarCrossFadeAnimator) needs CADisplayLink
-    // ticks during a transition. Multi-surface pages and hosted sheets render into their own
-    // CAMetalLayers via runPreTransitionDrawPass and are composited by CoreAnimation with zero
-    // app frames; layout, safe-area, touch, and completion callbacks wake the display link on demand.
-    if (!_isSubSurface && _hostedBars && !_hostedBars.multiSurface) {
-        UINavigationController *nav = [_hostedBars activeNavController];
-        if (nav && nav.transitionCoordinator != nil) return YES;
-    }
-    double now = CACurrentMediaTime();
-    // A refresh spinner turns by itself, and UIKit says so when it makes room for it or takes the room away.
+// Touch changes and scrollViewDidScroll: wake us directly. Only a held swipe row needs polling.
+- (BOOL)hasMovingSwipeRow {
     for (BKIOSHostedScrollEntry *e in _hostedScrolls.allValues) {
-        BKIOSHostedScrollView *sv = e.scrollView;
-        if (!sv || sv.hidden) continue;
-        if (e.tilePool) {
-            // Tiled scroll views fill missing/prefetch tiles synchronously inside scrollViewDidScroll:
-            // via runTileFillPassForScrollId: so _displayLink stays paused during scrolls (0 wasted ticks!).
-            if ([e.swipeHost heldRowMoves]) return YES;
-            continue;
-        }
-        if (sv.isDragging || sv.isDecelerating || sv.isTracking) return YES;
-        if (e.pendingScrollAnimUntil > now) return YES;
-        if ([e.swipeHost heldRowMoves]) return YES;
+        if (e.scrollView && !e.scrollView.hidden && [e.swipeHost heldRowMoves]) return YES;
     }
-    if (!_isSubSurface && _subSurfaces.count > 0) {
-        for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
-            if (sub.window && [sub hasActiveHostedScrollMotion]) return YES;
-        }
+    for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+        if (sub.window && [sub hasMovingSwipeRow]) return YES;
     }
     return NO;
 }

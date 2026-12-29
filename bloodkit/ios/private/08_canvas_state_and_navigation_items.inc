@@ -20,6 +20,7 @@
 
     BkTrackedTouch _touches[BK_MAX_TOUCHES];
     int _touchCount;
+    double _lastTickTime;
     uint32_t _nextTouchId;
     uint32_t _primaryTouchId;
     BOOL _horizPanActive;
@@ -258,8 +259,8 @@ static uint64_t bk_hash_bytes_acc(uint64_t h, const void *data, size_t len) {
     nav.delegate = self;
     nav.toolbarHidden = YES;
     nav.view.backgroundColor = multiSurface ? [UIColor systemBackgroundColor] : [UIColor clearColor];
+    nav.interactivePopGestureRecognizer.enabled = YES;
     if (multiSurface) {
-        nav.interactivePopGestureRecognizer.enabled = YES;
         nav.interactivePopGestureRecognizer.delegate = self;
 #if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
         if (@available(iOS 26.0, *)) {
@@ -269,8 +270,6 @@ static uint64_t bk_hash_bytes_acc(uint64_t h, const void *data, size_t len) {
             }
         }
 #endif
-    } else {
-        nav.interactivePopGestureRecognizer.enabled = NO;
     }
     return nav;
 }
@@ -394,7 +393,17 @@ static void bk_apply_nav_user_interface_style(UINavigationController *nav, UIUse
         }
     }
 
+    // During an undecided swipe the live canvas belongs to the page under the finger.
+    if (bk_nav_is_undecided(_navController)) return;
     if (canvas.superview != targetVC.view) {
+        // On a UIKit-initiated Back the outgoing page can still be sliding offscreen.
+        UIViewController *from = [_navController.transitionCoordinator viewControllerForKey:UITransitionContextFromViewControllerKey];
+        if ([from isKindOfClass:BKIOSNavPageViewController.class]) [(BKIOSNavPageViewController *)from preserveCanvas:canvas];
+        if ([targetVC isKindOfClass:BKIOSNavPageViewController.class]) {
+            BKIOSNavPageViewController *page = (BKIOSNavPageViewController *)targetVC;
+            [page.bkSnapshot removeFromSuperview];
+            page.bkSnapshot = nil;
+        }
         canvas.bkIsReparenting = YES;
         canvas.frame = targetVC.view.bounds;
         canvas.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;

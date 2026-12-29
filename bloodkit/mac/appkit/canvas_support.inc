@@ -26,6 +26,9 @@ static const CGFloat BK_Z_NOTICE = 50.0;
 static void bk_notice_layout(BKCanvasView *canvas);
 
 @interface BKCanvasView () <NSTextFieldDelegate, NSSearchFieldDelegate, NSTextViewDelegate, NSPopoverDelegate> {
+    NSEvent *_contextEvent;
+    NSMenu *_contextResponse;
+    BOOL _askingForContextMenu;
     CADisplayLink *_displayLink;
     BKStepLayer *_stepLayer;
     BOOL _stepWanted;  // the step draws even if no pane has moved since the app last read them

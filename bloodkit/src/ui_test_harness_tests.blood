@@ -1,0 +1,98 @@
+namespace bloodkit
+
+priv struct SimState {
+    enabled: bool = false
+    events: str = ""
+    last: f64 = 0.0
+}
+
+priv fn sim_draw(mut data: SimState, mut win: bool, mut app: App<str>) {
+    app.on_startup("start")
+    app.on_background("b")
+    app.on_foreground("f")
+    app.shortcut("n", MOD_CMD, "Network", "fetch")
+    if app.net_done("get") is .Some(r) { app.emit(if r.ok { r.body.clone() } else { r.error.clone() }) }
+    if app.data_saved("file") is .Some(r) { app.emit(if r.ok { "saved" } else { r.error.clone() }) }
+    if app.data_read("file") is .Some(r) { app.emit(r.text.clone()) }
+    app.page("home", "Home") { p =>
+        p.form { f => f.section("") { s => s.switch("sync", "Sync", mut data.enabled) } }
+    }
+    if data.enabled { app.title("Enabled") }
+    win = app.inputs.in_background
+}
+
+priv fn sim_on(mut data: SimState, mut win: bool, move msg: str, mut fx: Effects<str>) {
+    data.last = fx.now()
+    data.events.push(msg)
+    if msg == "start" {
+        fx.save_data("file", "sample", "read")
+        fx.after("once", 5u32, "stale")
+        fx.after("once", 25u32, "a")
+        fx.every("ticker", 20u32, "t")
+        fx.after("cancel", 10u32, "stale")
+        fx.cancel_timer("cancel")
+    } else if msg == "saved" { fx.load_data("file", "sample") }
+    else if msg == "a" { fx.stop("ticker"); fx.notice("Ready", "OK", "ok") }
+    else if msg == "fetch" { fx.net_get("get", "https://example.test/") }
+}
+
+test "P2 virtual deadlines replace cancel and stop without sleeps" {
+    let h = UiTestHarness.new(sim_draw, sim_on, SimState {}, false)
+    h.sim.env.epoch_s = 100.0
+    h.start()
+    assert(h.data.events == "startsavedread")
+    h.advance(19u64)
+    assert(h.data.events == "startsavedread")
+    h.advance(81u64)
+    assert(h.data.events == "startsavedreadta" && h.data.last == 100.025)
+    h.assert_notice("Ready")
+    h.accept()
+    assert(h.data.events == "startsavedreadtaok")
+}
+
+test "P2 lifecycle switch network and failed save" {
+    let h = UiTestHarness.new(sim_draw, sim_on, SimState {}, false)
+    h.sim.env.save_error = "full"
+    h.sim.env.keychain.insert("account", "sample")
+    h.sim.env.respond("https://example.test/", 200u32, "reply")
+    h.start()
+    assert(h.sim.env.files.get_cloned("sample") is .None)
+    h.toggle("sync", true)
+    h.assert_title("Enabled")
+    h.background()
+    h.background()
+    assert(h.win)
+    h.foreground()
+    h.press_key("n", MOD_CMD)
+    h.sim.env.online = false
+    h.press_key("n", MOD_CMD)
+    assert(!h.win && h.data.events == "startfullbffetchreplyfetchoffline")
+    assert(h.sim.env.keychain.get_cloned("account") == .Some("sample"))
+}
+
+priv fn sim_once_draw(mut data: SimState, mut win: bool, mut app: App<str>) {
+    app.on_startup("first")
+    app.emit_once("probe", "once")
+    app.on_startup("last")
+}
+
+test "P2 emit_once preserves order across binding and message redraws" {
+    let h = UiTestHarness.new(sim_once_draw, sim_on, SimState {}, false)
+    h.start()
+    assert(h.data.events == "firstoncelast")
+    h.frame(UiFrameInputs.empty())
+    assert(h.data.events == "firstoncelastonce")
+}
+
+test "P2 cancellation and keyed defaults share a reply frame" {
+    let sim = UiSim<str> { env: UiMockEnv {} }
+    let fx = Effects.new<str>()
+    fx.net_get("refresh", "https://example.test/")
+    fx.net_cancel("refresh")
+    fx.defaults_set("pref", "dark")
+    fx.defaults_get("theme", "pref")
+    let next = UiFrameInputs.empty()
+    sim.exec(move fx, mut next)
+    assert(next.net_results.len() == 0u64)
+    assert(next.loaded_defaults[0].key == "theme" && next.loaded_defaults[0].value == "dark")
+}

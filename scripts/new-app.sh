@@ -67,6 +67,8 @@ cp "$BLOODKIT_REPO/scripts/gen-entry.sh" \
    "$BLOODKIT_REPO/scripts/build-ios.sh" \
    "$BLOODKIT_REPO/scripts/archive-ios.sh" \
    "$BLOODKIT_REPO/scripts/look-ios.sh" \
+   "$BLOODKIT_REPO/scripts/look-mac.sh" \
+   "$BLOODKIT_REPO/scripts/audit.sh" \
    "$BLOODKIT_REPO/scripts/contact-sheet.m" \
    "$BLOODKIT_REPO/scripts/bundle-app.sh" \
    "$BLOODKIT_REPO/scripts/accent-color.sh" \
@@ -76,6 +78,8 @@ cp "$BLOODKIT_REPO/scripts/gen-entry.sh" \
    "$BLOODKIT_REPO/scripts/bk_app.py" \
    "$BLOODKIT_REPO/scripts/doctor.sh" \
    "$OUT_ABS/scripts/"
+mkdir -p "$OUT_ABS/scripts/look"
+cp "$BLOODKIT_REPO/scripts/look/mac_harness.m" "$OUT_ABS/scripts/look/"
 cp "$BLOODKIT_REPO/bin/bk" "$OUT_ABS/bin/bk"
 chmod +x "$OUT_ABS/bin/bk" "$OUT_ABS/scripts/"*.sh
 

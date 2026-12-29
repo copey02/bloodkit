@@ -79,6 +79,19 @@ static void sidebar(void) {
     bk_mac_sidebar_sync(h, &c, items, 2, NULL, 0, (const uint8_t *)s, strlen(s));
 }
 
+static unsigned requests;
+void bk_macos_live_tick(uint64_t app, uint64_t handle) {
+    (void)app;
+    BkEvent events[64];
+    size_t count = bk_poll_events(handle, events, 64, 0);
+    for (size_t i = 0; i < count; i++) {
+        if (events[i].kind != BK_EV_RIGHT_MOUSE_DOWN) continue;
+        requests++;
+        BkContextMenuItem item = {.item_id = 42, .title_len = 4};
+        bk_context_menu_show(handle, events[i].x, events[i].y, &item, 1, (const uint8_t *)"Open", 4);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         setenv("BK_BACKGROUND", "1", 1);
@@ -94,6 +107,17 @@ int main(void) {
         NSView *page = find(win.contentView, @"BKCanvasView"), *side = find(win.contentView, @"BKMacSourceListOutlineView");
         CHECK(page && side, "page %@ sidebar %@", page, side);
         NSPoint inPage = NSMakePoint(500, 250);
+
+        bk_window_set_live_tick_handle(h, 1);
+        for (unsigned i = 0; i < 2; i++) {
+            NSEvent *event = [NSEvent mouseEventWithType:i ? NSEventTypeLeftMouseDown : NSEventTypeRightMouseDown
+                location:[page convertPoint:inPage toView:nil] modifierFlags:i ? NSEventModifierFlagControl : 0
+                timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+            NSMenu *menu = [page menuForEvent:event];
+            CHECK([menu itemWithTag:42] && [[menu itemWithTag:42].title isEqual:@"Open"], "missing context menu %u", i);
+            CHECK([page menuForEvent:event] == menu && requests == i + 1, "duplicate context request");
+        }
+        bk_window_set_live_tick_handle(h, 0);
 
         // (5) Before the page asks for keys
         [win makeFirstResponder:side];

@@ -1,0 +1,210 @@
+/// `bk audit`: faults put into ordinary pages must all be found, by the rule that is for them, and the same pages without
+/// faults must pass.
+namespace bloodkit
+
+priv const FAULTS: [str; 11] = ["", "pinned text", "small button", "cut label", "no height", "pale caption", "buttons overlap", "no name", "texts overlap", "row pinned at 52", "no name in the bar"]
+
+/// Whether the rule for this fault found it, at the control that has it.
+priv fn fault_found(r: UiAuditReport, fault: str) -> bool {
+    let (rule, id) = match fault {
+        "row pinned at 52" => (AUDIT_OVERFLOW, "row"),
+        "small button" => (AUDIT_TARGET, "tiny"),
+        "no height" => (AUDIT_CLIPPED, "flat"),
+        "buttons overlap" => (AUDIT_OVERLAP, "right"),
+        "no name" => (AUDIT_LABEL, "nameless"),
+        "no name in the bar" => (AUDIT_LABEL, "add"),
+        "pale caption" => (AUDIT_CONTRAST, ""),
+        "texts overlap" => (AUDIT_OVERLAP, ""),
+        "pinned text" => (AUDIT_OVERFLOW, ""),
+        // At the largest text sizes a cut text counts as one that has outgrown its box
+        _ => (if r.has(AUDIT_OVERFLOW) { AUDIT_OVERFLOW } else { AUDIT_CLIPPED }, ""),
+    }
+    for f in r.findings { if f.rule == rule && f.id == id && f.severity == "error" { return true } }
+    false
+}
+
+/// A list, and a form with a canvas. Four of the faults are ones an app's own `draw` can have.
+priv fn fault_draw(p: UiAuditProfile, fault: str, widths: Vec<UiCanvasWidth>) -> UiPlan {
+    let inp = ui_audit_inputs(p)
+    inp.canvas_widths = widths.clone()
+    let app = App.new<TestDeclMsg>(move inp)
+    let scale = p.text_scale
+    app.page("plants", "Plants") { page =>
+        page.toolbar_button("add", if fault == "no name in the bar" { "" } else { "Add Plant" }, "plus", .Plain, .Saved)
+        page.form { f => f.section("Growth") { s =>
+            s.button("water", "Water Now", .Saved)
+            let size = 15.0 * scale
+            // A canvas that grows with its text, unless that is the fault
+            s.canvas("chart", if fault == "pinned text" { 24.0 } else { size * 3.0 }, "Growth") { cv =>
+                let pale = UiTint.Custom(if p.light { Color.rgb(0.75, 0.75, 0.78) } else { Color.rgb(0.32, 0.32, 0.35) })
+                cv.text("Tall", 0.0, 0.0, size, 400u32, if fault == "pale caption" { pale } else { .Default })
+                if fault == "texts overlap" { cv.text("High", 4.0, size * 0.3, size, 400u32, .Default) }
+                if fault == "cut label" { cv.text("Water every other day, and more often in July", cv.width - 60.0, size * 1.4, size, 400u32, .Default) }
+            }
+        } }
+        page.collection("list", 2u64) { c => c.rows { r =>
+            r.id("p${r.index}")
+            r.title("Fern by the window in the kitchen")
+            r.subtitle("Water every other day")
+            r.value("9:41")
+            r.chevron(true)
+            r.on_tap(.NewItem)
+        } }
+    }
+    move app.plan
+}
+
+/// Drawn again when the canvas has been measured, as in an app.
+priv fn fault_plan(mut host: IOSHostState, p: UiAuditProfile, fault: str) -> UiPlan needs { BkHost } {
+    let widths: Vec<UiCanvasWidth> = Vec.new()
+    let unmeasured = UiAuditReport.new()
+    ui_audit_plan(mut host, p, fault_draw(p, fault, widths), mut widths, mut unmeasured)
+    fault_draw(p, fault, widths)
+}
+
+/// Faults in passes that an app draws itself, in the frame of a page that is right.
+priv fn fault_plant(mut ctx: RenderContext, fault: str) needs { BkHost } {
+    if fault == "" { return }
+    // Only the planted control: a row of the page may lie where it goes
+    ctx.hit_regions.clear()
+    let ink = ctx.palette.text_primary
+    let at = Rect.new(24.0, 1500.0, 80.0, 48.0)
+    match fault {
+        "small button" => ctx_add_hit(mut ctx, HitRegion.new("tiny", Rect.new(at.x, at.y, 20.0, 20.0), 30, AX_ROLE_BUTTON, "Tiny")),
+        "no height" => ctx_add_hit(mut ctx, HitRegion.new("flat", Rect.new(at.x, at.y, 80.0, 0.0), 30, AX_ROLE_BUTTON, "Flat")),
+        "no name" => ctx_add_hit(mut ctx, HitRegion.new("nameless", at, 30, AX_ROLE_BUTTON, " ")),
+        "buttons overlap" => {
+            ctx_add_hit(mut ctx, HitRegion.new("left", at, 30, AX_ROLE_BUTTON, "Left"))
+            ctx_add_hit(mut ctx, HitRegion.new("right", Rect.new(at.x + 70.0, at.y, 80.0, 48.0), 30, AX_ROLE_BUTTON, "Right"))
+        }
+        "row pinned at 52" => {
+            let r = Rect.new(16.0, at.y, 160.0, 52.0)
+            let hr = HitRegion.new("row", r, 20, AX_ROLE_ROW, "Fern by the window")
+            hr.press_row = true
+            ctx_add_hit(mut ctx, hr)
+            let _ = ctx_add_wrapped_text(mut ctx, LAYER_BASE_CHROME, "Fern by the window", Rect.new(20.0, at.y + 8.0, 140.0, 0.0), 17.0 * ctx.dynamic_type_scale, 400u32, false, ink, VIBRANCY_NONE, 0.0)
+        }
+        _ => (),
+    }
+}
+
+priv fn fault_audit(mut host: IOSHostState, p: UiAuditProfile, fault: str) -> UiAuditReport needs { BkHost } {
+    let out = UiAuditReport.new()
+    let plan = fault_plan(mut host, p, fault)
+    let widths: Vec<UiCanvasWidth> = Vec.new()
+    ui_audit_plan(mut host, p, plan, mut widths, mut out)
+    fault_plant(mut host.ctx, fault)
+    // The planted ones are in the frame of the page that was drawn last. A second look counts each fault of a profile once
+    ui_audit_frame(host.ctx, true, Rect.new(0.0, 0.0, host.ctx.viewport.w, host.ctx.viewport.h), mut out)
+    out
+}
+
+@tag("metal")
+test "audit: finds every planted fault on every iPhone, Duo and iPad, and nothing in the same page without one" {
+    provide { BkHost, std.sys.Host } {
+        host_tiled_scroll_set_enabled(false)
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Audit", 402.0, 874.0)))
+        let bad = 0u64
+        for p in ui_audit_profiles() {
+            if p.platform == PLATFORM_MACOS { continue }
+            for fault in FAULTS {
+                // Text that doesn't grow is only a fault where it has to
+                if (fault == "pinned text" || fault == "row pinned at 52") && p.text_scale < 2.0 { continue }
+                let r = fault_audit(mut host, p, fault)
+                let ok = if fault == "" { r.errors() == 0u64 && r.controls >= 3u64 && r.texts >= 6u64 } else { fault_found(r, fault) }
+                if ok { continue }
+                bad = bad + 1u64
+                std.sys.Stdio.eprintln("${p.name}, ${fault}: ${std.json.encode(r)}")
+            }
+        }
+        assert(bad == 0u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "audit: a Mac page passes, and its cut label and pale caption don't" {
+    provide { BkHost, std.sys.Host } {
+        host_tiled_scroll_set_enabled(false)
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Audit", 402.0, 874.0)))
+        for p in ui_audit_profiles() {
+            if p.platform != PLATFORM_MACOS { continue }
+            for fault in ["", "pale caption", "cut label", "texts overlap", "no name in the bar"] {
+                let r = UiAuditReport.new()
+                let plan = fault_plan(mut host, p, fault)
+                let widths: Vec<UiCanvasWidth> = Vec.new()
+                ui_audit_plan(mut host, p, plan, mut widths, mut r)
+                let ok = if fault == "" { r.errors() == 0u64 && r.controls >= 3u64 } else { fault_found(r, fault) }
+                if !ok { std.sys.Stdio.eprintln("${p.name}, ${fault}: ${std.json.encode(r)}") }
+                assert(ok)
+            }
+        }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "audit: a Mac table that is wider than its place scrolls, and is not cut off" {
+    provide { BkHost, std.sys.Host } {
+        host_tiled_scroll_set_enabled(false)
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Audit", 402.0, 874.0)))
+        for p in ui_audit_profiles() {
+            if p.name != "mac-narrow/light" { continue }
+            let app = App.new<TestDeclMsg>(ui_audit_inputs(p))
+            let sorted = "Water"
+            let up = true
+            app.page("plants", "Plants") { page => page.collection("table", 3u64) { c =>
+                c.sort(mut sorted, mut up)
+                for name in ["Name", "Place", "Water", "Light", "Bought"] { c.column(name, 160.0, 150.0) }
+                c.rows { r =>
+                    r.id("p${r.index}")
+                    for name in ["Name", "Place", "Water", "Light", "Bought"] { r.cell(name, "Fern by the window") }
+                    r.on_tap(.NewItem)
+                }
+            } }
+            let out = UiAuditReport.new()
+            let widths: Vec<UiCanvasWidth> = Vec.new()
+            ui_audit_plan(mut host, p, app.plan, mut widths, mut out)
+            if out.errors() > 0u64 { std.sys.Stdio.eprintln(std.json.encode(out)) }
+            assert(out.controls >= 3u64 && out.errors() == 0u64)
+        }
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "audit: a Mac form segmented control is named by its label" {
+    provide { BkHost } {
+        host_tiled_scroll_set_enabled(false)
+        for p in ui_audit_profiles() {
+            if p.platform != PLATFORM_MACOS { continue }
+            let win = window_create(WindowConfig.headless("Audit", p.width, p.height))
+            let ctx = RenderContext.new(win.handle)
+            win.prefs.is_dark = if p.light { 0u32 } else { 1u32 }
+            let app = App.new<TestDeclMsg>(ui_audit_inputs(p))
+            let sort = 0u64
+            app.page("settings", "Settings") { page => page.form { f => f.section("Display") { s =>
+                s.segmented("set_sort", "Sort By", mut sort, ["Title", "Category", "Priority"])
+            } } }
+            let plan = app.plan.clone()
+            let rt = UiWindowRuntime.new("Audit", "dev.bloodkit.audit")
+            for _ in 0..2u64 {
+                let _ = ui_render_mac(mut rt, mut win, mut ctx, plan.clone(), false)
+                ctx.use_native_mac_controls = true
+            }
+            let named = false
+            for h in ctx.hit_regions {
+                if h.id == "set_sort" && h.native_hosted && h.label == "Sort By" { named = true }
+            }
+            assert(named)
+            window_destroy(win)
+        }
+    }
+}
+
+test "audit: contrast is WCAG's" {
+    assert((ui_contrast_ratio(Color.rgb(0.0, 0.0, 0.0), Color.rgb(1.0, 1.0, 1.0)) - 21.0).abs() < 0.01)
+    // #767676 on white is the lightest grey that passes 4.5
+    assert(ui_contrast_ratio(Color.hex(0x767676u32, 1.0), Color.rgb(1.0, 1.0, 1.0)) >= 4.5)
+    assert(ui_contrast_ratio(Color.hex(0x777777u32, 1.0), Color.rgb(1.0, 1.0, 1.0)) < 4.5)
+}

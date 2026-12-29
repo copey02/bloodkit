@@ -65,6 +65,7 @@ cat > "$DIR/harness.m" <<'EOF'
 #include "finger.h"
 
 static FILE *out;
+static void singlePage(void);
 static NSString *errors;       // the file with what the app says on stderr
 static uint64_t win;
 static BOOL observeSlider, sawPreview, sawDone;
@@ -133,7 +134,7 @@ uint32_t bk_ios_app_tick(uint64_t app, uint64_t handle, double now) {
                         if ([child isKindOfClass:ordinaryNav ? UINavigationController.class : UISplitViewController.class]) failures++;
                     if (tab != 0 || evs[i].a || evs[i].c != (ordinaryNav ? BK_ISPLIT_COL_SECONDARY : 0u)) failures++;
                     detailShown = replacing = NO;
-                } else if (ordinaryNav && page == tabPage && phoneDepth) {
+                } else if ((page == singlePage || (ordinaryNav && page == tabPage)) && phoneDepth) {
                     phoneDepth--;
                     if (evs[i].c || evs[i].a != phoneDepth) failures++;
                 } else if (evs[i].c == BK_ISPLIT_COL_SECONDARY) {
@@ -992,7 +993,40 @@ static void singlePage(void) {
 }
 static void singleRoot(void) { pops = phoneDepth = 0; page = singlePage; draw(); }
 static BOOL atSingleRoot(void) { return !pops && stack().viewControllers.count == 1; }
-static void useSinglePage(void) { installedPages = nil; phoneDepth = 1; draw(); }
+static void useSinglePage(void) { pops = 0; installedPages = nil; phoneDepth = 1; draw(); }
+static BOOL nativeStack(void) {
+    return stackDetail() && stack().interactivePopGestureRecognizer.enabled &&
+        ![stack().delegate respondsToSelector:@selector(navigationController:animationControllerForOperation:fromViewController:toViewController:)];
+}
+static void holdFinger(void) { touch(UITouchPhaseBegan, CGPointMake(150, 250)); }
+static BOOL fingerDown(void) { return [[bk_slot_get(win)->canvas valueForKey:@"touchCount"] intValue] == 1; }
+static void resetDrawables(void) { drawn = 0; }
+static BOOL fingerStayedIdle(void) {
+    BOOL idle = !drawn && fingerDown();
+    touch(UITouchPhaseEnded, CGPointMake(150, 250));
+    return idle;
+}
+static BOOL interactive;
+static void swipeBack(BOOL cancel) {
+    // The canvas moves with the finger, so measure the path in fixed window coordinates.
+    UIView *canvas = bk_slot_get(win)->canvas;
+    UIWindow *window = canvas.window;
+    CGPoint start = [canvas convertPoint:CGPointMake(1, 300) toView:nil];
+    interactive = NO;
+    finger(window, UITouchPhaseBegan, start);
+    for (int i = 1; i <= 30; i++) after(0.01 * i, ^{
+        CGFloat dx = cancel ? 8 * (i <= 15 ? i : 30 - i) : (window.bounds.size.width - 10) * i / 30;
+        finger(window, UITouchPhaseMoved, CGPointMake(start.x + dx, start.y));
+        interactive |= stack().transitionCoordinator.isInteractive;
+    });
+    after(0.32, ^{
+        finger(window, UITouchPhaseEnded, CGPointMake(cancel ? start.x : window.bounds.size.width - 9, start.y));
+    });
+}
+static void reverseSwipe(void) { swipeBack(YES); }
+static void finishSwipe(void) { swipeBack(NO); }
+static BOOL swipeCancelled(void) { return interactive && !pops && nativeStack(); }
+static BOOL swipeFinished(void) { return interactive && pops == 1 && !phoneDepth && stack().viewControllers.count == 1; }
 static void beginPop(void) { barManager = stack().delegate; dragging = YES; draw(); }
 static BOOL draggingBack(void) {
     return [[barManager valueForKey:@"interactivePopActive"] boolValue] && [barManager valueForKey:@"interactivePop"] && !pops;
@@ -1391,7 +1425,12 @@ static const Step steps[] = {
     { "the cover as wide as a phone closes", closeNoticeCover, 1.0, 0, 200, sheetStayedClosed },
     { "a single canvas at root", singleRoot, 1.5, 1, 100, atSingleRoot },
     { "three pages install together on a single canvas", openThreePhone, 1.5, 1, 100, threePhone },
-    { "a single canvas with two pages", useSinglePage, 1.5, 1, 100, stackDetail },
+    { "a single canvas with native Back", useSinglePage, 1.5, 1, 100, nativeStack },
+    { "a finger comes to rest", holdFinger, 0.5, 1, 10, fingerDown },
+    { "no drawable for a stationary finger", resetDrawables, 5.0, 0, 0, fingerStayedIdle },
+    { "a reversed edge swipe keeps the page", reverseSwipe, 1.4, 1, 100, swipeCancelled },
+    { "a completed edge swipe reports one Back", finishSwipe, 1.4, 1, 100, swipeFinished },
+    { "a native single-canvas push", useSinglePage, 1.5, 1, 100, nativeStack },
     { "an interactive Back in progress", beginPop, 0.5, 1, 60, draggingBack },
     { "turning off navigation cancels it", stopHosting, 1.5, 1, 100, unhosted },
 };

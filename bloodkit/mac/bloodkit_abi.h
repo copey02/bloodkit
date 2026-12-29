@@ -1660,9 +1660,11 @@ typedef struct {
     uint32_t selected_content_bg;
     uint32_t unemphasized_selected_bg;
     uint32_t alternating_row_bg;
+    uint32_t selected_control_text;
+    uint32_t alternate_selected_control_text;
     uint32_t quinary_label;
 } BkSystemColors;
-_Static_assert(sizeof(BkSystemColors) == 120, "BkSystemColors must be 120 bytes");
+_Static_assert(sizeof(BkSystemColors) == 128, "BkSystemColors must be 128 bytes");
 
 void     bk_get_system_colors(uint64_t handle, uint32_t is_light, uint32_t high_contrast, BkSystemColors *out_colors);
 

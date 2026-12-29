@@ -3059,6 +3059,7 @@ priv fn ios_compute_row_layout(
     // cell and SwiftUI's LabeledContent. Beside a subtitle only a value that needs more than half of the row does: a time or
     // a count stays at the end, and the text wraps.
     let big = dt >= 1.50
+    let min_text_w = 40.0
     let both_w = avail_w - 16.0 - (if t.has_badge { IOS_ROW_BADGE_W } else { 0.0 })
     let is_long = val_sz_1.w > both_w * 0.5
     let text_w = if value_text.len() > 0u64 && (is_long || subtitle.len() == 0u64) {
@@ -3066,25 +3067,30 @@ priv fn ios_compute_row_layout(
         let sub_w = if subtitle.len() > 0u64 { ctx_measure_text(mut ctx, subtitle, sub_sz, 400u32, false).w } else { 0.0 }
         if title_w > sub_w { title_w } else { sub_w }
     } else { 0.0 }
-    let stacked = value_text.len() > 0u64 && (big || (title.len() > 0u64 && !t.has_badge && t.trailing <= 0.0
-        && room >= title_lh + val_lh + 30.0
-        && text_w + 16.0 + val_sz_1.w > avail_w))
     // Where a long value stays at the end, it leaves the text what it needs, up to half of the row, and is cut off
-    let val_max_w = if !stacked && is_long && val_sz_1.w + text_w > both_w {
+    let side_val_w = if is_long && val_sz_1.w + text_w > both_w {
         if text_w + 1.0 < both_w * 0.5 { both_w - text_w - 1.0 } else { both_w * 0.5 }
     } else {
         val_sz_1.w
     }
-    // At accessibility sizes the badge goes below with the value, and leaves the title and the subtitle the whole width.
+    // A badge and a value that leave too little of the row for a text column beside them go below it, as at accessibility sizes.
+    let side_title_w = both_w - side_val_w
+    let badge_stacks = t.has_badge && value_text.len() > 0u64 && room >= title_lh + val_lh + 30.0 && side_title_w < fmin_f32(text_w, 24.0)
+    let stacked = value_text.len() > 0u64 && (big || badge_stacks || (title.len() > 0u64 && !t.has_badge && t.trailing <= 0.0
+        && room >= title_lh + val_lh + 30.0
+        && text_w + 16.0 + val_sz_1.w > avail_w))
+    let val_max_w = if stacked { val_sz_1.w } else { side_val_w }
+    // With the value below, the badge goes with it, and leaves the title and the subtitle the whole width.
     // Otherwise long text never runs into the value beside it or the badge.
-    let stacked_badge = stacked && big && t.has_badge
+    let stacked_badge = stacked && t.has_badge
     let badge_by_value = stacked_badge && avail_w >= IOS_ROW_BADGE_W + min_value_w
     let badge_above = stacked_badge && !badge_by_value
     let beside = (if value_text.len() > 0u64 && !stacked { val_max_w + 16.0 } else { 0.0 }) + (if t.has_badge && !stacked_badge { IOS_ROW_BADGE_W } else { 0.0 })
-    let title_col_w = if avail_w - beside > 40.0 {
-        avail_w - beside
+    let raw_title_w = avail_w - beside
+    let title_col_w = if raw_title_w > min_text_w || (t.has_badge && !stacked && raw_title_w > 0.0) {
+        raw_title_w
     } else {
-        40.0
+        min_text_w
     }
     let val_w = if !stacked {
         val_max_w
@@ -3337,7 +3343,7 @@ priv fn ios_list_row_of_state(
                     val_left = text_x + IOS_ROW_BADGE_W
                 }
                 badge_y = cur_y + m.val_h * 0.5
-            } else if m.big && t.has_badge {
+            } else if t.has_badge {
                 badge_x = text_x + IOS_ROW_BADGE_MID
                 badge_y = cur_y + IOS_ROW_BADGE_W * 0.5
                 cur_y = cur_y + IOS_ROW_BADGE_W
