@@ -18,6 +18,19 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
+### Upgrading from 0.6.0
+
+- **Canvas text tint `.Default`:** draws in the system label color (was blue); pass `.Blue` or `.Accent` to keep a blue tint.
+- **Dirty sheets with `.AskDiscard`:** pressing Cancel or the close button now asks before discarding, matching swipe and Escape.
+- **`bk lint` and `bk verify`:** fail on warnings by default (pass `--allow-warnings` to allow them); advice lines still pass.
+- **Mac accent color:** System Settings accent color now takes precedence over an app's `app.tint` on macOS.
+- **Mac player bar:** `a.forward_button` replaces `a.secondary_button` on macOS.
+- **Mac development signing:** `bk build mac` signs with an installed Developer ID or Apple Development certificate when available so macOS keeps granted permissions across rebuilds (set `BK_SIGN_ADHOC=1` for ad-hoc signing).
+- **Blood & SDKs:** Blood stays at `0.0.25`; minimum targets stay macOS `14.0+` and iOS/iPadOS `17.4+` (building iOS code requires the iOS `27.1` SDK or newer; Mac-only apps can set `"platforms": ["macos"]` in `bk.json`).
+- **Upgrading an existing app:** run `./bin/bk upgrade --from /path/to/bloodkit` from `v0.7.0` (three-way merges vendored files, pauses with conflict markers for `--continue`/`--abort`, and rolls back on check failure), or copy `vendor/bloodkit/`, `bin/bk`, `scripts/`, `AGENTS.md`, and `docs/` from a fresh `./bin/bk new` app.
+
 ### Added
 
 - 2026-12-29: Say which platforms an app is for with `"platforms"` in `bk.json`: `["macos"]`, `["ios"]` or both. `bk check`,
