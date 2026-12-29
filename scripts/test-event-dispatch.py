@@ -52,7 +52,7 @@ def dispatch(body):
 
 
 mac_events = dispatch(mac) | delegated(mac, 'app', 'app_route_event') | delegated(mac, 'ui_keys', 'ui_keys_event')
-ios_events = dispatch(ios) | handled(frame) | delegated(frame, 'ios', 'ios_host_route_system_event')
+ios_events = dispatch(ios) | handled(frame) | delegated(frame, 'ios', 'ios_host_route_system_event') | delegated(ios, 'ui_rich_text', 'ui_rich_event_ios')
 
 # Native-only notifications, low-level input and events unavailable on the other host.
 ignored = set("""
@@ -60,10 +60,10 @@ ignored = set("""
     EV_KEY_UP EV_IME_MARKED EV_RIGHT_MOUSE_UP EV_SCROLL EV_TRACKPAD_SWIPE
     EV_MAGNIFY EV_SMART_MAGNIFY EV_ROTATE EV_PINCH EV_STATUS_BAR_TAP EV_TOUCH_BEGAN EV_TOUCH_MOVED
 """.split())
-mac_ignored = ignored | {'EV_LAYOUT_REGIONS_CHANGED', 'EV_NOW_PLAYING'}
+mac_ignored = ignored | {'EV_LAYOUT_REGIONS_CHANGED', 'EV_NOW_PLAYING', 'EV_TEXT_SELECT'}
 ios_ignored = ignored | set("""
     EV_AX_DECREMENT EV_AX_INCREMENT EV_AX_SHOW_MENU EV_CLOSE_REQUESTED EV_FOCUS_CHANGED
-    EV_IME_COMMAND EV_IME_INSERT EV_KEYS_MOVED EV_NATIVE_TEXT_FOCUSED
+    EV_IME_INSERT EV_KEYS_MOVED EV_NATIVE_TEXT_FOCUSED
     EV_MOUSE_DOWN EV_MOUSE_DRAGGED EV_MOUSE_EXITED EV_MOUSE_MOVE EV_RIGHT_MOUSE_DOWN
     EV_REOPEN EV_SHEET_ACTION EV_TOUCH_CANCELLED
 """.split())

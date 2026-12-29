@@ -32,6 +32,8 @@ static double g_session_t0 = 0.0;
     NSData *_axNoteItems;   // BkContextMenuItem
     NSData *_axNoteStrings;
 
+    NSString *_drawnSelection; // what the user selected in drawn text, see `bk_canvas_selection`
+
     NSArray<NSURL *> *_quickLookFiles; // what the open Quick Look panel shows
     NSArray<NSNumber *> *_quickLookIds;
 }

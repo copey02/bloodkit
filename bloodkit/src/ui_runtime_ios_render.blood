@@ -737,11 +737,15 @@ priv fn ui_ios_draw_form_sections(
             } else if c.kind == UI_CTRL_CANVAS {
                 let cr = Rect.new(lx, ry + 15.0, card_w - 40.0, c.height)
                 ui_note_canvas_width(mut rt, c, cr.w)
-                if c.label.len() > 0u64 { ctx_push_decorative(mut ctx) } // the label stands for the drawing
-                ui_draw_canvas_cmds(mut ctx, layer, cr, c.canvas_cmds.view_of(), sys)
-                if c.label.len() > 0u64 {
-                    ctx_pop_decorative(mut ctx)
-                    ctx_add_hit(mut ctx, HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_GROUP, c.label))
+                if c.rich.rev != 0u64 {
+                    ui_draw_rich(mut rt, mut ctx, layer, cr, c, sys, scroll_id, top_y, lay.win_h - lay.insets.bottom)
+                } else {
+                    if c.label.len() > 0u64 { ctx_push_decorative(mut ctx) } // the label stands for the drawing
+                    ui_draw_canvas_cmds(mut ctx, layer, cr, c.canvas_cmds.view_of(), sys)
+                    if c.label.len() > 0u64 {
+                        ctx_pop_decorative(mut ctx)
+                        ctx_add_hit(mut ctx, HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_GROUP, c.label))
+                    }
                 }
                 for ai in 0..c.menus.len() {
                     let ma = c.menus[ai].clone()
@@ -1684,6 +1688,7 @@ priv fn ui_ios_live_owner(rt: UiWindowRuntime, token: u32) -> Option<str> {
 /// Shows the open page, sheet or cover. If this frame has shown it already and only drew again for the canvases of what is over it,
 /// its controls follow and its picture stays: a second one could wait a second for a free drawable.
 priv fn ui_ios_show_surface(mut rt: UiWindowRuntime, mut ctx: RenderContext) needs { BkHost } {
+    ui_rich_travel(mut rt, ctx)
     if rt.shown_surfaces.contains(ctx.surface_id) { ctx.skip_metal_present = true } else { rt.shown_surfaces.push(ctx.surface_id) }
     BkHost.ios_drag_sync(ctx.handle, ctx.drag_regions.view_of(), ctx.drag_strings.view_of())
     ctx_pop_surface_and_present(mut ctx)
@@ -1719,6 +1724,7 @@ priv fn ui_ios_canvases_ask(mut rt: UiWindowRuntime, mut host: IOSHostState, des
 /// Leaves a frame that has to be planned again, with what the next pass compares itself to as it was.
 priv fn ui_ios_stop_for_canvases(mut rt: UiWindowRuntime, mut ctx: RenderContext) -> bool {
     std.mem.swap(mut rt.shown_rows, mut rt.shown_before)
+    ui_rich_abandon(mut rt)
     rt.photo_frame = rt.prev_photo_frame
     ctx.multi_surface_hits = ctx.prev_multi_surface_hits.clone()
     rt.canvas_again = true
@@ -1844,6 +1850,7 @@ pub fn ui_render_ios(
         rt.needs_settle = true
     }
     rt.menu_anchors = Vec.new()
+    ui_rich_begin(mut rt)
     std.mem.swap(mut rt.shown_rows, mut rt.shown_before)
     rt.shown_rows.clear()
 
@@ -2048,6 +2055,7 @@ pub fn ui_render_ios(
     }
 
     ui_finish_pictures(mut rt, host.win.handle)
+    ui_rich_finish(mut rt, mut host.ctx)
     let _ = ctx_present(mut host.ctx, .None)
     if !rt.needs_settle { // or the frame may be older than the request
         for edit in rt.text_edits.view_of() { ui_replace_text(host.win.handle, ui_ios_field_key(plan, active_di, use_split, edit.field), edit) }

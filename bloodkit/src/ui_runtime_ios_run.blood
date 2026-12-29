@@ -510,6 +510,7 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
             inp.search_rev = rt.search_rev
             continue
         }
+        if ui_rich_event_ios(mut rt, host.ctx, host.win.handle, ev) { continue }
         if ev.kind == EV_MENU_ACTION {
             // Row menus carry a region or surface. Window popups carry only an action id.
             let p = if ev.b != 0u32 || ev.d != 0u32 { ui_ios_page_press(inp, cur_depth) } else { ui_press_at_depth(cur_depth) }
@@ -539,6 +540,7 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
         if ev.kind == EV_NOW_PLAYING { ui_now_press(mut presses, mut q, ev, rt.cover_surface); continue }
         if ev.kind == EV_COVER_DISMISSED { inp.cover_dismissed = true; continue }
         if ui_take_photo_retry(mut rt, host.win.handle, ev) { continue }
+        if ui_rich_tick(mut rt, host.win.handle, ev) { continue }
         if ev.kind == EV_AX_PRESS {
             if ui_ios_ax_hit(host.ctx, ev) is .Some(hr) {
                 if hr.id == "__bk_ios_cover_close" {
@@ -546,6 +548,7 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
                     continue
                 }
                 if ui_ios_event_tab(inp) != inp.shown_dest_id { continue }
+                if ui_rich_click(mut rt, host.win.handle, hr.id) { continue }
                 let p = ui_ios_hit_press(rt, inp, cur_depth, hr)
                 if (p.sheet_surface != 0u32 || p.cover_surface != 0u32) && ev.d != hr.surface_id { continue }
                 presses.push(move p)
@@ -567,6 +570,7 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
                 }
                 // The hit map belongs to the last frame. It cannot identify a row on the new tab.
                 if ui_ios_event_tab(inp) != inp.shown_dest_id { continue }
+                if ui_rich_click(mut rt, host.win.handle, hr.id) { continue }
                 let p = ui_ios_hit_press(rt, inp, cur_depth, hr)
                 p.mods = ev.mods
                 p.double = ev.kind == EV_MOUSE_UP && ev.a >= 2u32
@@ -617,7 +621,9 @@ priv fn ui_ios_recheck_owners<Data: std.Storable, Win: std.Storable, Msg: std.St
 ) needs { BkHost } {
     if bx.rt.sheet_surface == 0u32 && bx.rt.cover_surface == 0u32 { return }
     let after = App.new<Msg>(ui_frame_environment(inp))
+    std.mem.swap(mut after.rich, mut bx.rt.rich_cache)
     draw(mut bx.data, mut bx.win_state, mut after)
+    ui_rich_keep(mut bx.rt, mut after.rich)
     ui_queue_once(mut bx.q, mut once_keys, mut after)
     let _ = ui_ios_sync_modals(mut bx.rt, mut bx.host, after.plan, false)
 }
@@ -727,7 +733,9 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
             enter.swap_nav_tab = true
             enter.tab_selected_id = owner.clone()
             let selection = App.new<Msg>(move enter)
+            std.mem.swap(mut selection.rich, mut bx.rt.rich_cache)
             draw(mut bx.data, mut bx.win_state, mut selection)
+            ui_rich_keep(mut bx.rt, mut selection.rich)
             ui_queue_once(mut bx.q, mut once_keys, mut selection)
             if selection.inputs.swap_nav_tab {
                 // No active_destination binding. The normal draw owns the single path.
@@ -741,7 +749,9 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
             binding.nav_path_tab = owner.clone()
             binding.nav_popped = true
             let scope = App.new<Msg>(move binding)
+            std.mem.swap(mut scope.rich, mut bx.rt.rich_cache)
             draw(mut bx.data, mut bx.win_state, mut scope)
+            ui_rich_keep(mut bx.rt, mut scope.rich)
             // A pop that no binding took sends nothing, except what comes only once
             if scope.binding_changed { bx.rt.state_gen = bx.rt.state_gen + 1u64 } else { scope.emitted = Vec.new() }
             ui_queue_messages(mut bx.q, mut once_keys, mut scope)
@@ -750,7 +760,9 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
                 leave.swap_nav_tab = true
                 leave.tab_selected_id = move previous
                 let restore = App.new<Msg>(move leave)
+                std.mem.swap(mut restore.rich, mut bx.rt.rich_cache)
                 draw(mut bx.data, mut bx.win_state, mut restore)
+                ui_rich_keep(mut bx.rt, mut restore.rich)
                 ui_queue_once(mut bx.q, mut once_keys, mut restore)
             }
         }
@@ -776,7 +788,9 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
     for pass in 0u32..(UI_EXTRA_INPUT_PASSES + 12u32) {
         let settle = pass - extra_inputs
         let app_scope = ui_app_for_press(mut bx.q, cur_inp)
+        std.mem.swap(mut app_scope.rich, mut bx.rt.rich_cache)
         draw(mut bx.data, mut bx.win_state, mut app_scope)
+        ui_rich_keep(mut bx.rt, mut app_scope.rich)
         ui_finish_accessory(mut app_scope)
         let curr_resolved = ui_clock_resolve_currencies(bx.rt.clock)
 

@@ -23,6 +23,8 @@ pub struct App<Msg> {
     pub now_messages: Option<UiNowMessages<Msg>> = .None
     /// For each lifecycle change of the frame, in order, where in `emitted` its messages end.
     pub lifecycle_ends: Vec<u64> = Vec.new()
+    /// The window's layouts of rich text. Only the scope that is being declared has them
+    pub rich: UiRichCache = UiRichCache {}
 }
 
 pub fn App.new<Msg>(move inputs: UiFrameInputs) -> App<Msg> {
@@ -1725,6 +1727,8 @@ pub struct Section<Msg> {
     pub inputs: UiFrameInputs
     pub emitted: Vec<Msg>
     pub binding_changed: bool
+    /// The window's layouts of rich text. Only the scope that is being declared has them
+    pub rich: UiRichCache = UiRichCache {}
 }
 
 priv fn ui_ctrl_base(kind: u32, id: str, label: str) -> UiControlPlan {
@@ -2606,331 +2610,6 @@ pub fn Section.canvas<Msg>(
     s.plan.controls.push(move c)
 }
 
-// --- Rich text blocks (`s.markdown`, `s.code`, `s.diff`) ---
-// Laid out while `draw` runs, at the width the canvas really has, and drawn as canvas commands. `draw` can't ask the host how
-// wide a text is, so lines break by an estimate and the renderer sets the runs of a line one after the other by their real width.
-
-priv const UI_RICH_PAD: f32 = 12.0
-priv const UI_RICH_CELL_PAD: f32 = 10.0
-
-priv struct UiRichStyle {
-    width: f32
-    light: bool
-    sizing: UiTextSizing
-}
-
-priv fn ui_rich_style(at: UiStackStyle) -> UiRichStyle {
-    let body = (if at.touch { 17.0 } else { 13.0 }) * at.scale
-    let code = (if at.touch { 14.0 } else { 12.0 }) * at.scale
-    let sizing = UiTextSizing.body()
-    sizing.body_size = body
-    sizing.code_size = code
-    sizing.line_h = body * 1.4
-    sizing.code_line_h = code * 1.45
-    sizing.block_gap = body * 0.7
-    UiRichStyle { width: at.width, light: at.light, sizing: move sizing }
-}
-
-/// How wide an ASCII character of SF Pro is, for a size of 1.
-priv fn ui_rich_em(b: u8) -> f32 {
-    if b == 32u8 { return 0.28 }
-    if b == 9u8 { return 1.12 }
-    // i j l I ' ! . , : ; |
-    if b == 105u8 || b == 106u8 || b == 108u8 || b == 73u8 || b == 39u8 || b == 33u8 || b == 46u8 || b == 44u8 || b == 58u8 || b == 59u8 || b == 124u8 { return 0.3 }
-    // f r t ( ) [ ] { } / \ " `
-    if b == 102u8 || b == 114u8 || b == 116u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 47u8 || b == 92u8 || b == 34u8 || b == 96u8 { return 0.4 }
-    if b == 109u8 || b == 77u8 { return 0.9 } // m M
-    if b == 87u8 || b == 64u8 { return 1.0 } // W @
-    if b == 119u8 || b == 37u8 { return 0.84 } // w %
-    if b == 67u8 || b == 68u8 || b == 71u8 || b == 72u8 || b == 78u8 || b == 79u8 || b == 81u8 || b == 85u8 { return 0.78 } // C D G H N O Q U
-    if b >= 65u8 && b <= 90u8 { return 0.69 }
-    if b >= 48u8 && b <= 57u8 { return 0.65 }
-    if b >= 97u8 && b <= 122u8 { return 0.6 }
-    0.66
-}
-
-/// `ui_text_measure_approx` with the widths of the letters, so that a line seldom ends early and never past the edge.
-priv fn ui_rich_measure(s: str, size: f32, weight: u16, font: u8) -> f32 {
-    let em: f32 = 0.0
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 128u8 && b < 192u8 { continue } // inside a character
-        em = em + if b >= 240u8 { 1.4 } else if b >= 226u8 { 1.02 } else if font == UI_FONT_MONO { if b == 9u8 { 2.48 } else { 0.62 } } else if b >= 128u8 { 0.7 } else { ui_rich_em(b) }
-    }
-    em * size * (if font != UI_FONT_MONO && weight >= 600u16 { 1.06 } else { 1.0 })
-}
-
-priv fn ui_rich_tint(sp: UiTextSpan, light: bool) -> UiTint {
-    let named: UiTint = match sp.token {
-        UI_TOK_KEYWORD => .Pink,
-        UI_TOK_TYPE => .Teal,
-        UI_TOK_STRING => .Red,
-        UI_TOK_NUMBER => .Indigo,
-        UI_TOK_FUNC => .Purple,
-        UI_TOK_META => .Orange,
-        UI_TOK_VAR => .Teal,
-        UI_TOK_ADD => .Green,
-        UI_TOK_DEL => .Red,
-        UI_TOK_HEADING => .Indigo,
-        UI_TOK_COMMENT => return .Gray,
-        UI_TOK_LINK => return .Accent,
-        _ => match sp.ink {
-            UI_INK_LINK => return .Accent,
-            UI_INK_MUTED => return .Gray,
-            UI_INK_FAINT => return .Gray,
-            // The changed lines of a diff stand on a band of their own colour, which takes contrast from the usual accent
-            UI_INK_GREEN => return .Custom(ui_accent(.Green, light, true)),
-            UI_INK_RED => return .Custom(ui_accent(.Red, light, true)),
-            _ => return .Default,
-        },
-    }
-    .Custom(ui_accent(named, light, false)) // the system colours are too light for small text
-}
-
-/// Whether two runs of a line can be drawn as one. A layout has a run for every word.
-priv fn ui_rich_same(a: UiTextSpan, b: UiTextSpan) -> bool {
-    a.size == b.size && a.weight == b.weight && a.font == b.font && a.ink == b.ink && a.token == b.token && a.style == b.style
-}
-
-priv fn ui_rich_cmd(mut out: Vec<UiCanvasDraw>, kind: u32, x: f32, y: f32, w: f32, h: f32, radius: f32, tint: UiTint) {
-    out.push(UiCanvasDraw { kind, x, y, w, h, radius, stroke: 0.0, font_size: 0.0, weight: 400u32, tint, text: "" })
-}
-
-/// Draws laid-out lines with their top left at `(x, y)`; `chips` puts inline code on a chip. A cell of a table has a width
-/// to align its lines in (`align`: 0 leading, 1 centre, 2 trailing).
-priv fn ui_rich_lines(mut out: Vec<UiCanvasDraw>, spans: [UiTextSpan], lines: [UiTextLine], x: f32, y: f32, align: u8, w: f32, chips: bool, light: bool) {
-    for li in 0..lines.len() {
-        let first = lines[li].span_first.to_u64()
-        let end = first + lines[li].span_count.to_u64()
-        let tallest: f32 = 0.0
-        let line_w: f32 = 0.0
-        for i in first..end {
-            tallest = fmax_f32(tallest, spans[i].size)
-            line_w = line_w + spans[i].w
-        }
-        let top = y + lines[li].y + (lines[li].h - tallest * 1.3) * 0.5
-        let at = x + (if align == 1u8 { (w - line_w) * 0.5 } else if align == 2u8 { w - line_w } else { 0.0 })
-        let i = first
-        while i < end {
-            let sp = spans[i].clone()
-            let text = sp.text.clone()
-            let run_w = sp.w
-            let j = i + 1u64
-            while j < end && ui_rich_same(sp, spans[j]) {
-                text.push(spans[j].text)
-                run_w = run_w + spans[j].w
-                j = j + 1u64
-            }
-            out.push(UiCanvasDraw {
-                kind: if i == first { UI_CV_TEXT } else { UI_CV_TEXT_FLOW },
-                x: at, y: top + tallest - sp.size, w: run_w, h: 0.0, // on one baseline
-                radius: if chips && (sp.style & MD_CODE) != 0u32 { 4.0 } else { 0.0 },
-                stroke: if (sp.style & MD_STRIKE) != 0u32 { fmax_f32(1.0, sp.size * 0.06) } else { 0.0 },
-                font_size: sp.size, weight: sp.weight.to_u32(), tint: ui_rich_tint(sp, light), text: text.replace("\t", "    "),
-                mono: sp.font == UI_FONT_MONO, italic: sp.font == UI_FONT_ITALIC,
-            })
-            at = at + run_w
-            i = j
-        }
-    }
-}
-
-/// Inline Markdown wrapped to `width`. A line break in the source is a space, and one after two spaces starts a line.
-priv fn ui_rich_inline(doc: MdDoc, spans: [MdSpan], width: f32, size: f32, weight: u16, st: UiRichStyle) -> UiTextLayout {
-    let sizing = st.sizing.clone()
-    sizing.line_h = size * 1.4
-    let b = ui_builder_new(width, sizing)
-    let kind = MdBlock { kind: MD_BLOCK_PARAGRAPH }
-    for i in 0..spans.len() {
-        let sp = spans[i].clone()
-        let text = doc.text[sp.off..(sp.off + sp.len)].clone()
-        let before = if i > 0u64 { spans[i - 1u64].off + spans[i - 1u64].len } else { 0u64 }
-        let breaks = i > 0u64 && before < doc.text.len() && doc.text.byte(before) == 10u8 && sp.off > before
-        if breaks && doc.text[0u64..before].ends_with("  ") {
-            ui_builder_newline(mut b)
-        } else if breaks && !doc.text[0u64..before].ends_with(" ") {
-            ui_builder_add_run(mut b, UiStyleRun.new(" ", UI_NO_SRC, 0u32, size), ui_rich_measure)
-        }
-        if i == 0u64 || breaks {
-            let lead = 0u64
-            while lead < text.len() && (text.byte(lead) == 32u8 || text.byte(lead) == 9u8) { lead = lead + 1u64 }
-            text = text[lead..text.len()].clone()
-        }
-        let run = UiStyleRun.new(text, UI_NO_SRC, 0u32, if (sp.style & MD_CODE) != 0u32 { size * 0.9 } else { size })
-        run.style = sp.style
-        run.ink = md_span_ink(kind, sp.style)
-        run.font = md_span_font(kind, sp.style)
-        run.weight = if (sp.style & MD_BOLD) != 0u32 { 700u16 } else { weight }
-        ui_builder_add_run(mut b, run, ui_rich_measure)
-    }
-    ui_builder_finish(move b, 0u64)
-}
-
-/// Draws a table and returns its height. Columns share the width; those too wide for it wrap.
-priv fn ui_rich_table(mut out: Vec<UiCanvasDraw>, doc: MdDoc, rows: [MdRow], y: f32, st: UiRichStyle) -> f32 {
-    let size = st.sizing.body_size * 0.94
-    let ideal: Vec<f32> = Vec.new()
-    let least: Vec<f32> = Vec.new()
-    for r in 0..rows.len() {
-        for c in 0..rows[r].cells.len() {
-            if c == ideal.len() { ideal.push(0.0); least.push(0.0) }
-            let cell = ui_rich_inline(doc, rows[r].cells[c].spans.view_of(), 100000.0, size, if r == 0u64 { 600u16 } else { 400u16 }, st)
-            let w = 2.0 * UI_RICH_CELL_PAD
-            for sp in cell.spans { w = w + sp.w }
-            ideal[c] = fmax_f32(ideal[c], w)
-            least[c] = fmin_f32(ideal[c], size * 3.0 + 2.0 * UI_RICH_CELL_PAD)
-        }
-    }
-    let cols = ideal.len()
-    if cols == 0u64 { return 0.0 }
-    let widths = ui_button_row_widths(ideal.view_of(), least.view_of(), 0.0, st.width)
-    let sum: f32 = 0.0
-    for w in widths { sum = sum + w }
-    let spare = fmax_f32(0.0, st.width - sum) / cols.to_f32()
-    let card = out.len()
-    ui_rich_cmd(mut out, UI_CV_CARD, 0.0, y, st.width, 0.0, 8.0, .Default)
-    let at = y
-    for r in 0..rows.len() {
-        if r > 0u64 { ui_rich_cmd(mut out, UI_CV_DIVIDER, 0.0, at, st.width, 1.0, 0.0, .Gray) }
-        let row_h = size * 1.4
-        let x: f32 = 0.0
-        for c in 0..rows[r].cells.len() {
-            let w = widths[c] + spare
-            let cell = ui_rich_inline(doc, rows[r].cells[c].spans.view_of(), w - 2.0 * UI_RICH_CELL_PAD, size, if r == 0u64 { 600u16 } else { 400u16 }, st)
-            ui_rich_lines(mut out, cell.spans.view_of(), cell.lines.view_of(), x + UI_RICH_CELL_PAD, at + 7.0, rows[r].cells[c].align, w - 2.0 * UI_RICH_CELL_PAD, true, st.light)
-            row_h = fmax_f32(row_h, cell.h)
-            x = x + w
-        }
-        at = at + row_h + 14.0
-    }
-    out[card].h = at - y
-    at - y
-}
-
-/// Lays Markdown out from the top left. Returns its height; `out` gets the canvas commands.
-priv fn ui_rich_markdown(doc: MdDoc, st: UiRichStyle, mut out: Vec<UiCanvasDraw>) -> f32 {
-    let body = st.sizing.body_size
-    let code = st.sizing.clone()
-    code.line_h = st.sizing.code_line_h
-    let lexer: Option<HlLexer> = .None
-    let y: f32 = 0.0
-    let above = 0u32
-    for bi in 0..doc.blocks.len() {
-        let b = doc.blocks[bi].clone()
-        if bi > 0u64 {
-            y = y + body * (if above == MD_BLOCK_HEADING || (above == MD_BLOCK_ITEM && b.kind == MD_BLOCK_ITEM) { 0.35 } else if b.kind == MD_BLOCK_HEADING { 1.2 } else { 0.75 })
-        }
-        above = b.kind
-        if b.kind == MD_BLOCK_CODE {
-            let card = out.len()
-            ui_rich_cmd(mut out, UI_CV_CARD, 0.0, y, st.width, 0.0, 8.0, .Default)
-            let parts: Vec<MdBlockLayout> = Vec.new()
-            md_push_block(mut lexer, doc, b, st.width - 2.0 * UI_RICH_PAD, code, ui_rich_measure, [], mut parts)
-            let h = UI_RICH_PAD
-            for p in parts {
-                ui_rich_lines(mut out, p.spans.view_of(), p.lines.view_of(), UI_RICH_PAD, y + h, 0u8, 0.0, false, st.light)
-                h = h + p.h
-            }
-            out[card].h = fmax_f32(h, UI_RICH_PAD + code.line_h) + UI_RICH_PAD
-            y = y + out[card].h
-        } else if b.kind == MD_BLOCK_TABLE {
-            y = y + ui_rich_table(mut out, doc, b.rows.view_of(), y, st)
-        } else if b.kind == MD_BLOCK_RULE {
-            ui_rich_cmd(mut out, UI_CV_DIVIDER, 0.0, y, st.width, 1.0, 0.0, .Gray)
-            y = y + 1.0
-        } else {
-            let x: f32 = 0.0
-            if b.kind == MD_BLOCK_QUOTE { x = body }
-            if b.kind == MD_BLOCK_ITEM {
-                // The text hangs beside its bullet or number
-                let marker = if b.marker == "-" || b.marker == "*" || b.marker == "+" { "•" } else { b.marker.clone() }
-                let left = fmin_f32(b.depth.to_f32(), 6.0) * body
-                x = left + fmax_f32(body * 1.2, ui_rich_measure(marker, body, 400u16, UI_FONT_PROPORTIONAL) + body * 0.35)
-                ui_rich_cmd(mut out, UI_CV_TEXT, left, y + body * 0.05, 0.0, 0.0, 0.0, .Gray)
-                let n = out.len() - 1u64
-                out[n].font_size = body
-                out[n].text = move marker
-            }
-            let size = if b.kind == MD_BLOCK_HEADING { md_span_size(b, 0u32, st.sizing) } else { body }
-            let text = ui_rich_inline(doc, b.spans.view_of(), fmax_f32(st.width - x, size), size, if b.kind == MD_BLOCK_HEADING { 700u16 } else { 400u16 }, st)
-            if b.kind == MD_BLOCK_QUOTE { ui_rich_cmd(mut out, UI_CV_RECT, 0.0, y, 3.0, text.h, 1.5, .Accent) }
-            ui_rich_lines(mut out, text.spans.view_of(), text.lines.view_of(), x, y, 0u8, 0.0, true, st.light)
-            y = y + fmax_f32(text.h, size * 1.4)
-        }
-    }
-    y
-}
-
-/// Code in a card, with the colours of its language. Returns its height.
-priv fn ui_rich_code(lang: str, source: str, st: UiRichStyle, mut out: Vec<UiCanvasDraw>) -> f32 {
-    let lexer = HlLexer.new()
-    let text = if source.ends_with("\n") { source[0u64..(source.len() - 1u64)].clone() } else { source.clone() }
-    let doc = HlDoc.open(lexer, text, lexer.lang_for(lang))
-    let l = doc.layout(0u64, doc.line_count(), st.width - 2.0 * UI_RICH_PAD, true, st.sizing, ui_rich_measure)
-    let h = fmax_f32(l.h, st.sizing.code_line_h) + 2.0 * UI_RICH_PAD
-    ui_rich_cmd(mut out, UI_CV_CARD, 0.0, 0.0, st.width, h, 8.0, .Default)
-    ui_rich_lines(mut out, l.spans.view_of(), l.lines.view_of(), UI_RICH_PAD, UI_RICH_PAD, 0u8, 0.0, false, st.light)
-    h
-}
-
-/// A unified diff in a card, each changed line on a band of its colour. Returns its height.
-priv fn ui_rich_diff(doc: DiffDoc, st: UiRichStyle, mut out: Vec<UiCanvasDraw>) -> f32 {
-    let code = st.sizing.clone()
-    code.line_h = st.sizing.code_line_h
-    let l = diff_layout(doc, st.width - 2.0 * UI_RICH_PAD, code, ui_rich_measure)
-    let h = fmax_f32(l.h, code.line_h) + 2.0 * UI_RICH_PAD
-    ui_rich_cmd(mut out, UI_CV_CARD, 0.0, 0.0, st.width, h, 8.0, .Default)
-    for b in l.boxes {
-        let col = ui_accent(if b.fill == UI_FILL_ADDED { .Green } else if b.fill == UI_FILL_GONE { .Red } else { .Gray }, st.light, false)
-        ui_rich_cmd(mut out, UI_CV_RECT, 0.0, UI_RICH_PAD + b.r.y, st.width, b.r.h, 0.0, .Custom(color_with_alpha(col, if st.light { 0.1 } else { 0.18 })))
-    }
-    ui_rich_lines(mut out, l.spans.view_of(), l.lines.view_of(), UI_RICH_PAD, UI_RICH_PAD, 0u8, 0.0, false, st.light)
-    h
-}
-
-/// Adds the canvas of a rich block. VoiceOver reads `label` in place of the drawing.
-priv fn ui_rich_push<Msg>(mut s: Section<Msg>, id: str, label: str, place: str, width: f32, height: f32, move cmds: Vec<UiCanvasDraw>) {
-    let c = ui_ctrl_base(UI_CTRL_CANVAS, ui_key(s.inputs, UI_CTRL_CANVAS, id), label)
-    c.height = fmax_f32(height, 1.0)
-    c.f32_val = width
-    c.text = place.clone()
-    c.symbol = "stack" // laid out for the text it has, see `Section.stack`
-    c.canvas_cmds = move cmds
-    s.plan.controls.push(move c)
-}
-
-/// Markdown as native-looking text: headings, lists, quotes, tables, inline code and highlighted code blocks. It wraps to the
-/// row, follows Dynamic Type and light and dark, and VoiceOver reads all of it. Links are coloured but can't be tapped, and
-/// a picture shows its description.
-///
-/// It is parsed each time `draw` runs, which is fine for notes and messages. For a long document see `md_parse`.
-pub fn Section.markdown<Msg>(mut s: Section<Msg>, id: str, body: str) {
-    let (place, at) = ui_stack_place(s)
-    let doc = md_parse(body, false)
-    let cmds: Vec<UiCanvasDraw> = Vec.new()
-    let height = ui_rich_markdown(doc, ui_rich_style(at), mut cmds)
-    ui_rich_push(mut s, id, md_plain_text(doc), place, at.width, height, move cmds)
-}
-
-/// Source code in SF Mono on a card, coloured for `lang`: a name or a file extension, such as `"swift"` or `"py"`. One it
-/// doesn't know stays plain. Long lines wrap.
-pub fn Section.code<Msg>(mut s: Section<Msg>, id: str, lang: str, source: str) {
-    let (place, at) = ui_stack_place(s)
-    let cmds: Vec<UiCanvasDraw> = Vec.new()
-    let height = ui_rich_code(lang, source, ui_rich_style(at), mut cmds)
-    ui_rich_push(mut s, id, if lang.len() > 0u64 { "${lang}\n${source}" } else { source.clone() }, place, at.width, height, move cmds)
-}
-
-/// A unified diff (`git diff`) in SF Mono on a card, with added lines on green and removed ones on red. It shows the first
-/// `DIFF_DEFAULT_MAX_LINES` lines.
-pub fn Section.diff<Msg>(mut s: Section<Msg>, id: str, patch: str) {
-    let (place, at) = ui_stack_place(s)
-    let doc = diff_parse(patch, DIFF_DEFAULT_MAX_LINES)
-    let cmds: Vec<UiCanvasDraw> = Vec.new()
-    let height = ui_rich_diff(doc, ui_rich_style(at), mut cmds)
-    ui_rich_push(mut s, id, "+${doc.adds} -${doc.dels}\n${patch}", place, at.width, height, move cmds)
-}
-
 // --- Form Scope ---
 
 pub struct Form<Msg> {
@@ -2938,12 +2617,14 @@ pub struct Form<Msg> {
     pub inputs: UiFrameInputs
     pub emitted: Vec<Msg>
     pub binding_changed: bool
+    /// The window's layouts of rich text. Only the scope that is being declared has them
+    pub rich: UiRichCache = UiRichCache {}
 }
 
-pub fn ui_form_begin_section<Msg>(f: Form<Msg>, title: str, footer: str) -> Section<Msg> {
+pub fn ui_form_begin_section<Msg>(mut f: Form<Msg>, title: str, footer: str) -> Section<Msg> {
     let inputs = f.inputs.clone()
     inputs.place = "${inputs.place}/${f.sections.len()}"
-    Section {
+    let child = Section {
         plan: UiFormSectionPlan {
             title: title.clone(),
             footer: footer.clone(),
@@ -2953,9 +2634,12 @@ pub fn ui_form_begin_section<Msg>(f: Form<Msg>, title: str, footer: str) -> Sect
         emitted: Vec.new(),
         binding_changed: false,
     }
+    std.mem.swap(mut child.rich, mut f.rich)
+    child
 }
 
 pub fn ui_form_end_section<Msg>(mut f: Form<Msg>, move s: Section<Msg>) {
+    std.mem.swap(mut f.rich, mut s.rich)
     if s.binding_changed { f.binding_changed = true }
     for m in move s.emitted { f.emitted.push(move m) }
     f.sections.push(move s.plan)
@@ -2967,7 +2651,7 @@ pub fn Form.section<Msg>(
     title: str,
     body: (mut Section<Msg>) -> () from { body }
 ) {
-    let s = ui_form_begin_section(f, title, "")
+    let s = ui_form_begin_section(mut f, title, "")
     body(mut s)
     ui_form_end_section(mut f, move s)
 }
@@ -2979,7 +2663,7 @@ pub fn Form.section_ex<Msg>(
     footer: str,
     body: (mut Section<Msg>) -> () from { body }
 ) {
-    let s = ui_form_begin_section(f, title, footer)
+    let s = ui_form_begin_section(mut f, title, footer)
     body(mut s)
     ui_form_end_section(mut f, move s)
 }
@@ -2997,6 +2681,8 @@ pub struct Page<Msg> {
     pub next_y: f64
     /// An iOS destination's own page, which a detail pane can narrow to a list column
     pub is_list_column: bool = false
+    /// The window's layouts of rich text. Only the scope that is being declared has them
+    pub rich: UiRichCache = UiRichCache {}
 }
 
 /// Whether a block is a list without rows or a grid without tiles.
@@ -3374,15 +3060,17 @@ pub fn Page.virtual_list<Msg>(
     ui_page_end_collection(mut p, move c)
 }
 
-pub fn ui_page_begin_form<Msg>(p: Page<Msg>) -> Form<Msg> {
+pub fn ui_page_begin_form<Msg>(mut p: Page<Msg>) -> Form<Msg> {
     let inputs = p.inputs.clone()
     inputs.place = "${inputs.place}/${p.plan.id}/${p.plan.form_sections.len()}"
-    Form {
+    let child = Form {
         sections: Vec.new(),
         inputs: move inputs,
         emitted: Vec.new(),
         binding_changed: false,
     }
+    std.mem.swap(mut child.rich, mut p.rich)
+    child
 }
 
 /// Height of a form in a page. The Mac's is known but for its wrapped text; that, and all of it on iOS, is what the
@@ -3393,6 +3081,7 @@ priv fn ui_page_form_height<Msg>(p: Page<Msg>, first: u64, end: u64) -> f64 {
 }
 
 pub fn ui_page_end_form<Msg>(mut p: Page<Msg>, move f: Form<Msg>) {
+    std.mem.swap(mut p.rich, mut f.rich)
     if f.binding_changed { p.binding_changed = true }
     for m in move f.emitted { p.emitted.push(move m) }
     let first = p.plan.form_sections.len()
@@ -3414,35 +3103,8 @@ pub fn Page.form<Msg>(
     mut p: Page<Msg>,
     body: (mut Form<Msg>) -> () from { body }
 ) {
-    let f = ui_page_begin_form(p)
+    let f = ui_page_begin_form(mut p)
     body(mut f)
-    ui_page_end_form(mut p, move f)
-}
-
-/// `s.markdown` as its own form section of a page.
-pub fn Page.markdown<Msg>(mut p: Page<Msg>, id: str, body: str) {
-    let f = ui_page_begin_form(p)
-    let s = ui_form_begin_section(f, "", "")
-    s.markdown(id, body)
-    ui_form_end_section(mut f, move s)
-    ui_page_end_form(mut p, move f)
-}
-
-/// `s.code` as its own form section of a page.
-pub fn Page.code<Msg>(mut p: Page<Msg>, id: str, lang: str, source: str) {
-    let f = ui_page_begin_form(p)
-    let s = ui_form_begin_section(f, "", "")
-    s.code(id, lang, source)
-    ui_form_end_section(mut f, move s)
-    ui_page_end_form(mut p, move f)
-}
-
-/// `s.diff` as its own form section of a page.
-pub fn Page.diff<Msg>(mut p: Page<Msg>, id: str, patch: str) {
-    let f = ui_page_begin_form(p)
-    let s = ui_form_begin_section(f, "", "")
-    s.diff(id, patch)
-    ui_form_end_section(mut f, move s)
     ui_page_end_form(mut p, move f)
 }
 
@@ -3780,7 +3442,7 @@ pub fn Destination.form<Msg>(
     mut d: Destination<Msg>,
     body: (mut Form<Msg>) -> () from { body }
 ) {
-    let f = ui_page_begin_form(d.root)
+    let f = ui_page_begin_form(mut d.root)
     body(mut f)
     ui_page_end_form(mut d.root, move f)
 }
@@ -3797,7 +3459,7 @@ pub fn Destination.empty_state_plain<Msg>(mut d: Destination<Msg>, symbol: str, 
     d.root.empty_state_plain(symbol, title, subtitle)
 }
 
-pub fn ui_dest_begin_subpage<Msg>(d: Destination<Msg>, pane: str, id: str, title: str) -> Page<Msg> {
+pub fn ui_dest_begin_subpage<Msg>(mut d: Destination<Msg>, pane: str, id: str, title: str) -> Page<Msg> {
     // A push covers the secondary column on iOS. The Mac inspector stays beside every level.
     let ios = d.app_inputs.platform != PLATFORM_MACOS
     let visible = !ios || (d.app_inputs.is_split_showing_both && d.app_inputs.shown_depth == 0u64)
@@ -3805,18 +3467,21 @@ pub fn ui_dest_begin_subpage<Msg>(d: Destination<Msg>, pane: str, id: str, title
     let key = if ios { "${pane}/${d.root.plan.id}\u{1f}${id}" } else { "${pane}/${d.root.plan.id}" }
     let p = ui_page_in_pane(ui_page_inputs(d.app_inputs, d.plan.id, visible), key, id, title)
     p.inputs.place = d.root.plan.id.clone()
+    std.mem.swap(mut p.rich, mut d.root.rich)
     p
 }
 
-pub fn ui_dest_begin_pushed<Msg>(d: Destination<Msg>, id: str, title: str) -> Page<Msg> {
+pub fn ui_dest_begin_pushed<Msg>(mut d: Destination<Msg>, id: str, title: str) -> Page<Msg> {
     let depth = d.plan.pushed_pages.len() + 1u64
     let p = ui_page_in_pane(ui_page_inputs(d.app_inputs, d.plan.id, depth >= d.app_inputs.shown_depth), "n${depth - 1u64}/${d.root.plan.id}", id, title)
     p.plan.depth = depth
     p.inputs.place = "${d.root.plan.id}/${p.plan.depth}"
+    std.mem.swap(mut p.rich, mut d.root.rich)
     p
 }
 
 pub fn ui_dest_end_detail<Msg>(mut d: Destination<Msg>, move p: Page<Msg>) {
+    std.mem.swap(mut d.root.rich, mut p.rich)
     if p.binding_changed { d.binding_changed = true }
     for m in move p.emitted { d.emitted.push(move m) }
     for m in move p.move_msgs { d.root.move_msgs.push(move m) }
@@ -3825,6 +3490,7 @@ pub fn ui_dest_end_detail<Msg>(mut d: Destination<Msg>, move p: Page<Msg>) {
 }
 
 pub fn ui_dest_end_pushed<Msg>(mut d: Destination<Msg>, move p: Page<Msg>) {
+    std.mem.swap(mut d.root.rich, mut p.rich)
     if p.binding_changed { d.binding_changed = true }
     for m in move p.emitted { d.emitted.push(move m) }
     for m in move p.move_msgs { d.root.move_msgs.push(move m) }
@@ -3841,7 +3507,7 @@ pub fn Destination.detail<Msg>(
     title: str,
     body: (mut Page<Msg>) -> () from { body }
 ) {
-    let p = ui_dest_begin_subpage(d, "i", id, title)
+    let p = ui_dest_begin_subpage(mut d, "i", id, title)
     body(mut p)
     ui_dest_end_detail(mut d, move p)
 }
@@ -3854,13 +3520,13 @@ pub fn Destination.pushed_page<Msg>(
     title: str,
     body: (mut Page<Msg>) -> () from { body }
 ) {
-    let p = ui_dest_begin_pushed(d, id, title)
+    let p = ui_dest_begin_pushed(mut d, id, title)
     body(mut p)
     ui_dest_end_pushed(mut d, move p)
 }
 
-priv fn ui_dest_begin_level<Msg>(d: Destination<Msg>, id: str, title: str, beside: bool) -> Page<Msg> {
-    if beside { ui_dest_begin_subpage(d, "i", id, title) } else { ui_dest_begin_pushed(d, id, title) }
+priv fn ui_dest_begin_level<Msg>(mut d: Destination<Msg>, id: str, title: str, beside: bool) -> Page<Msg> {
+    if beside { ui_dest_begin_subpage(mut d, "i", id, title) } else { ui_dest_begin_pushed(mut d, id, title) }
 }
 
 priv fn ui_dest_end_level<Msg>(mut d: Destination<Msg>, move p: Page<Msg>, beside: bool) {
@@ -3879,7 +3545,7 @@ pub fn Destination.pages<Msg>(
     let levels = path.entries.clone()
     for level in 0..levels.len() {
         let beside = level == 0u64 && !d.app_inputs.is_compact
-        let p = ui_dest_begin_level(d, levels[level].id, levels[level].title, beside)
+        let p = ui_dest_begin_level(mut d, levels[level].id, levels[level].title, beside)
         body(mut p, levels[level].id.clone())
         ui_dest_end_level(mut d, move p, beside)
     }
@@ -3893,6 +3559,8 @@ pub struct Sheet<Msg> {
     pub emitted: Vec<Msg>
     pub binding_changed: bool
     pub discard_prompt_needed: bool
+    /// The window's layouts of rich text. Only the scope that is being declared has them
+    pub rich: UiRichCache = UiRichCache {}
 }
 
 pub fn Sheet.confirm<Msg>(mut sh: Sheet<Msg>, symbol: str, enabled: bool, move msg: Msg) {
@@ -3999,18 +3667,21 @@ pub fn Sheet.on_detent<Msg>(mut sh: Sheet<Msg>, map: (u32) -> Msg) {
     if changed > 0u32 { sh.emitted.push(map(changed)) }
 }
 
-pub fn ui_sheet_begin_form<Msg>(sh: Sheet<Msg>) -> Form<Msg> {
+pub fn ui_sheet_begin_form<Msg>(mut sh: Sheet<Msg>) -> Form<Msg> {
     let inputs = sh.inputs.clone()
     inputs.place = "sheet/${sh.plan.form_sections.len()}"
-    Form {
+    let child = Form {
         sections: Vec.new(),
         inputs: move inputs,
         emitted: Vec.new(),
         binding_changed: false,
     }
+    std.mem.swap(mut child.rich, mut sh.rich)
+    child
 }
 
 pub fn ui_sheet_end_form<Msg>(mut sh: Sheet<Msg>, move f: Form<Msg>) {
+    std.mem.swap(mut sh.rich, mut f.rich)
     if f.binding_changed { sh.binding_changed = true }
     for m in move f.emitted { sh.emitted.push(move m) }
     for s in move f.sections { sh.plan.form_sections.push(move s) }
@@ -4021,16 +3692,17 @@ pub fn Sheet.form<Msg>(
     mut sh: Sheet<Msg>,
     body: (mut Form<Msg>) -> () from { body }
 ) {
-    let f = ui_sheet_begin_form(sh)
+    let f = ui_sheet_begin_form(mut sh)
     body(mut f)
     ui_sheet_end_form(mut sh, move f)
 }
 
 // --- Top-Level App Container Methods ---
 
-pub fn ui_app_begin_dest<Msg>(app: App<Msg>, id: str, label: str, symbol: str) -> Destination<Msg> {
+pub fn ui_app_begin_dest<Msg>(mut app: App<Msg>, id: str, label: str, symbol: str) -> Destination<Msg> {
     let root: Page<Msg> = ui_page_in_pane(ui_page_inputs(app.inputs, id, app.inputs.shown_depth == 0u64 || app.inputs.is_split_showing_both), "p/${id}", id, label)
     root.is_list_column = app.inputs.platform != PLATFORM_MACOS
+    std.mem.swap(mut root.rich, mut app.rich)
     Destination {
         plan: UiDestinationPlan {
             id: id.clone(),
@@ -4071,6 +3743,7 @@ priv fn ui_app_moves_first<Msg>(mut app: App<Msg>, move moves: Vec<Msg>) {
 }
 
 pub fn ui_app_end_dest<Msg>(mut app: App<Msg>, move d: Destination<Msg>) {
+    std.mem.swap(mut app.rich, mut d.root.rich)
     if d.binding_changed || d.root.binding_changed { app.binding_changed = true }
     for m in move d.root.emitted { app.emitted.push(move m) }
     for m in move d.emitted { app.emitted.push(move m) }
@@ -4091,7 +3764,7 @@ pub fn App.destination<Msg>(
     symbol: str,
     body: (mut Destination<Msg>) -> () from { body }
 ) {
-    let d = ui_app_begin_dest(app, id, label, symbol)
+    let d = ui_app_begin_dest(mut app, id, label, symbol)
     body(mut d)
     ui_app_end_dest(mut app, move d)
 }
@@ -4104,16 +3777,19 @@ pub fn App.page<Msg>(
     title: str,
     body: (mut Page<Msg>) -> () from { body }
 ) {
-    let d = ui_app_begin_dest(app, id, title, "list.bullet")
+    let d = ui_app_begin_dest(mut app, id, title, "list.bullet")
     body(mut d.root)
     ui_app_end_dest(mut app, move d)
 }
 
-pub fn ui_app_begin_settings<Msg>(app: App<Msg>, title: str) -> Page<Msg> {
-    ui_page_in_pane(app.inputs.clone(), "s", "__bk_settings", title)
+pub fn ui_app_begin_settings<Msg>(mut app: App<Msg>, title: str) -> Page<Msg> {
+    let p: Page<Msg> = ui_page_in_pane(app.inputs.clone(), "s", "__bk_settings", title)
+    std.mem.swap(mut p.rich, mut app.rich)
+    p
 }
 
 pub fn ui_app_end_settings<Msg>(mut app: App<Msg>, title: str, width: f32, height: f32, move p: Page<Msg>) {
+    std.mem.swap(mut app.rich, mut p.rich)
     if p.binding_changed { app.binding_changed = true }
     for m in move p.emitted { app.emitted.push(move m) }
     ui_app_moves_first(mut app, move p.move_msgs)
@@ -4134,12 +3810,12 @@ pub fn App.settings_window<Msg>(
     height: f32,
     body: (mut Page<Msg>) -> () from { body }
 ) {
-    let p = ui_app_begin_settings(app, title)
+    let p = ui_app_begin_settings(mut app, title)
     body(mut p)
     ui_app_end_settings(mut app, title, width, height, move p)
 }
 
-pub fn ui_app_begin_sheet<Msg>(app: App<Msg>, id: str, title: str) -> Sheet<Msg> {
+pub fn ui_app_begin_sheet<Msg>(mut app: App<Msg>, id: str, title: str) -> Sheet<Msg> {
     let sh_plan = UiSheetPlan.closed()
     sh_plan.open = true
     sh_plan.id = id.clone()
@@ -4149,16 +3825,19 @@ pub fn ui_app_begin_sheet<Msg>(app: App<Msg>, id: str, title: str) -> Sheet<Msg>
         inputs.sheet_dismissed = false
         inputs.sheet_dismiss_attempt = false
     }
-    Sheet {
+    let child = Sheet {
         plan: move sh_plan,
         inputs: move inputs,
         emitted: Vec.new(),
         binding_changed: false,
         discard_prompt_needed: false,
     }
+    std.mem.swap(mut child.rich, mut app.rich)
+    child
 }
 
 pub fn ui_app_end_sheet<Msg>(mut app: App<Msg>, move sh: Sheet<Msg>) {
+    std.mem.swap(mut app.rich, mut sh.rich)
     if sh.binding_changed { app.binding_changed = true }
     if sh.discard_prompt_needed { app.sheet_discard_prompt = true }
     for m in move sh.emitted { app.emitted.push(move m) }
@@ -4172,7 +3851,7 @@ pub fn App.sheet<Msg>(
     title: str,
     body: (mut Sheet<Msg>) -> () from { body }
 ) {
-    let sh = ui_app_begin_sheet(app, id, title)
+    let sh = ui_app_begin_sheet(mut app, id, title)
     body(mut sh)
     ui_app_end_sheet(mut app, move sh)
 }
@@ -4769,6 +4448,8 @@ pub struct Cover<Msg> {
     pub emitted: Vec<Msg>
     pub binding_changed: bool
     pub now_messages: Option<UiNowMessages<Msg>> = .None
+    /// The window's layouts of rich text. Only the scope that is being declared has them
+    pub rich: UiRichCache = UiRichCache {}
 }
 
 pub fn Cover.title<Msg>(mut c: Cover<Msg>, title: str) {
@@ -4812,18 +4493,21 @@ pub fn Cover.hero_image_fit<Msg>(mut c: Cover<Msg>, path: str, size: f32, radius
     c.plan.hero = .Some(move h)
 }
 
-pub fn ui_cover_begin_form<Msg>(c: Cover<Msg>) -> Form<Msg> {
+pub fn ui_cover_begin_form<Msg>(mut c: Cover<Msg>) -> Form<Msg> {
     let inputs = c.inputs.clone()
     inputs.place = "cover/${c.plan.form_sections.len()}"
-    Form {
+    let child = Form {
         sections: Vec.new(),
         inputs: move inputs,
         emitted: Vec.new(),
         binding_changed: false,
     }
+    std.mem.swap(mut child.rich, mut c.rich)
+    child
 }
 
 pub fn ui_cover_end_form<Msg>(mut c: Cover<Msg>, move f: Form<Msg>) {
+    std.mem.swap(mut c.rich, mut f.rich)
     if f.binding_changed { c.binding_changed = true }
     for m in move f.emitted { c.emitted.push(move m) }
     for s in move f.sections { c.plan.form_sections.push(move s) }
@@ -4834,12 +4518,12 @@ pub fn Cover.form<Msg>(
     mut c: Cover<Msg>,
     body: (mut Form<Msg>) -> () from { body }
 ) {
-    let f = ui_cover_begin_form(c)
+    let f = ui_cover_begin_form(mut c)
     body(mut f)
     ui_cover_end_form(mut c, move f)
 }
 
-pub fn ui_app_begin_cover<Msg>(app: App<Msg>, id: str) -> Cover<Msg> {
+pub fn ui_app_begin_cover<Msg>(mut app: App<Msg>, id: str) -> Cover<Msg> {
     let cp = UiCoverPlan.closed()
     cp.open = true
     cp.id = id.clone()
@@ -4847,7 +4531,7 @@ pub fn ui_app_begin_cover<Msg>(app: App<Msg>, id: str) -> Cover<Msg> {
     if inputs.cover_dismiss_owner.len() > 0u64 && inputs.cover_dismiss_owner != ui_ios_cover_key(id) {
         inputs.cover_dismissed = false
     }
-    Cover {
+    let child = Cover {
         plan: move cp,
         answers: false,
         no_pull: false,
@@ -4855,9 +4539,12 @@ pub fn ui_app_begin_cover<Msg>(app: App<Msg>, id: str) -> Cover<Msg> {
         emitted: Vec.new(),
         binding_changed: false,
     }
+    std.mem.swap(mut child.rich, mut app.rich)
+    child
 }
 
 pub fn ui_app_end_cover<Msg>(mut app: App<Msg>, move c: Cover<Msg>) {
+    std.mem.swap(mut app.rich, mut c.rich)
     if c.binding_changed { app.binding_changed = true }
     for m in move c.emitted { app.emitted.push(move m) }
     app.now_messages = move c.now_messages
@@ -4873,7 +4560,7 @@ pub fn App.cover<Msg>(
     id: str,
     body: (mut Cover<Msg>) -> () from { body }
 ) {
-    let c = ui_app_begin_cover(app, id)
+    let c = ui_app_begin_cover(mut app, id)
     body(mut c)
     ui_app_end_cover(mut app, move c)
 }

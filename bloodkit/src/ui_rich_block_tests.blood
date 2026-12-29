@@ -1,0 +1,426 @@
+/// Rich text blocks: links, selection across blocks, find, text that streams in, the layout cache, Copy buttons and the header
+/// of a diff. The tests without `vm` drive a real headless window.
+namespace bloodkit
+
+priv const RT_ANSWER: str = "# Plan\n\nRead the [docs](https://example.com/docs) and **then** build it, which takes a while on an old machine.\n\n- first item\n- second item\n\n> a quote with [another link](app://settings)\n\n```swift\nlet total = 1\nprint(total)\n```\n"
+priv const RT_PATCH: str = "diff --git a/src/f.txt b/src/f.txt\n--- a/src/f.txt\n+++ b/src/f.txt\n@@ -1,3 +1,4 @@\n keep\n-old line\n+new line\n+one more\n end\n"
+
+priv fn rt_block(id: str, text: str) -> UiRichBlock {
+    UiRichBlock { id: id.clone(), pane: "page", plan: UiRichPlan { rev: 1u64, text: text.clone() } }
+}
+
+priv fn rt_blocks() -> Vec<UiRichBlock> { [rt_block("a", "Hello brave world"), rt_block("b", "first line\nsecond line"), rt_block("c", "last words")] }
+
+priv fn rt_control(p: App<str>, at: u64) -> UiControlPlan { p.plan.destinations[0].root_page.form_sections[at].controls[0].clone() }
+
+priv fn rt_text_inputs(platform: u32) -> UiFrameInputs {
+    let inp = UiFrameInputs.empty()
+    inp.platform = platform
+    inp.canvas_width = 500.0
+    inp
+}
+
+// --- Selection ---
+
+@tag("vm")
+test "rich selection: a drag goes through blocks in either direction" {
+    let blocks = rt_blocks()
+    let s = UiRichSelection {}
+    s.press(blocks.view_of(), 0u64, 6u32, 1u64, false)
+    assert(s.is_empty() && s.active && s.copy_text(blocks.view_of()) == "")
+    s.drag(blocks.view_of(), 2u64, 4u32)
+    assert(s.copy_text(blocks.view_of()) == "brave world\n\nfirst line\nsecond line\n\nlast")
+    let whole = s.range(blocks.view_of(), 1u64)
+    assert(whole.0 == 0u32 && whole.1 == 22u32)
+    s.drag(blocks.view_of(), 0u64, 0u32)
+    assert(s.copy_text(blocks.view_of()) == "Hello ")
+    s.release()
+    s.drag(blocks.view_of(), 2u64, 4u32)
+    assert(s.copy_text(blocks.view_of()) == "Hello ") // the button is up
+    s.press(blocks.view_of(), 1u64, 5u32, 1u64, true)
+    assert(s.copy_text(blocks.view_of()) == "brave world\n\nfirst") // Shift extends from the anchor
+    s.clear()
+    assert(!s.active && s.copy_text(blocks.view_of()) == "")
+}
+
+@tag("vm")
+test "rich selection: two clicks take a word, three a line, and a drag goes on by them" {
+    let blocks = rt_blocks()
+    let s = UiRichSelection {}
+    s.press(blocks.view_of(), 0u64, 8u32, 2u64, false)
+    assert(s.copy_text(blocks.view_of()) == "brave")
+    s.drag(blocks.view_of(), 0u64, 14u32)
+    assert(s.copy_text(blocks.view_of()) == "brave world")
+    s.drag(blocks.view_of(), 0u64, 2u32)
+    assert(s.copy_text(blocks.view_of()) == "Hello brave") // the first word stays
+    s.press(blocks.view_of(), 1u64, 13u32, 3u64, false)
+    assert(s.copy_text(blocks.view_of()).trim() == "second line")
+}
+
+@tag("vm")
+test "rich selection: all of a pane, whole characters, and nothing of another pane" {
+    let blocks = rt_blocks()
+    blocks[2].pane = "inspector"
+    let s = UiRichSelection {}
+    s.select_all(blocks.view_of(), "page")
+    assert(s.copy_text(blocks.view_of()) == "Hello brave world\n\nfirst line\nsecond line")
+    let other = s.range(blocks.view_of(), 2u64)
+    assert(other.0 == other.1)
+    s.drag(blocks.view_of(), 2u64, 3u32)
+    assert(s.copy_text(blocks.view_of()) == "Hello brave world\n\nfirst line\nsecond line")
+    // The text got shorter while it was selected, and an offset now is inside of a letter
+    let flag: Vec<UiRichBlock> = [rt_block("a", "é🇨🇭!")]
+    s.press(flag.view_of(), 0u64, 4u32, 1u64, false)
+    s.drag(flag.view_of(), 0u64, 100u32)
+    assert(s.copy_text(flag.view_of()) == "🇨🇭!")
+    flag[0].plan.text = "é"
+    let _ = s.copy_text(flag.view_of())
+}
+
+// --- Find ---
+
+@tag("vm")
+test "rich find: matches ignore case and accents stay whole" {
+    let hits = ui_rich_matches("Total total TOTAL subtotal", ui_text_query_fold("total"))
+    assert(hits.len() == 4u64 && hits[3].off == 21u32 && hits[3].len == 5u32)
+    assert(ui_rich_matches("aaaa", ui_text_query_fold("aa")).len() == 2u64) // they don't overlap
+    assert(ui_rich_matches("abc", "").len() == 0u64 && ui_rich_matches("", "a").len() == 0u64)
+    let accent = ui_rich_matches("cafe\u{301} bar", ui_text_query_fold("e"))
+    for h in accent { assert(h.len == 3u32) }
+}
+
+priv fn rt_find_page(mut find: RichFind) -> (App<str>, bool) {
+    let none = UiRichCache {}
+    rt_find_cached(mut find, mut none)
+}
+
+priv fn rt_find_cached(mut find: RichFind, mut cache: UiRichCache) -> (App<str>, bool) {
+    let app = App.new<str>(rt_text_inputs(PLATFORM_MACOS))
+    std.mem.swap(mut app.rich, mut cache)
+    app.page("home", "Home") { p =>
+        p.markdown("a", "total one\n\nand total two")
+        p.code("b", "swift", "let total = 3")
+        p.diff("c", RT_PATCH)
+        p.rich_find(mut find)
+    }
+    std.mem.swap(mut app.rich, mut cache)
+    let changed = app.binding_changed
+    (move app, changed)
+}
+
+@tag("vm")
+test "rich find: counts across blocks, wraps both ways and sends the page to the active match" {
+    let find = RichFind.new()
+    let (plain, unchanged) = rt_find_page(mut find)
+    assert(!unchanged && find.status() == "" && rt_control(plain, 0u64).rich.hits.len() == 0u64)
+    find.query = "TOTAL"
+    let (app, again) = rt_find_page(mut find)
+    assert(again && find.count == 3u64 && find.active == 0u64 && find.status() == "1 of 3")
+    let first = rt_control(app, 0u64).rich
+    assert(first.hits.len() == 2u64 && first.hits[0].active && !first.hits[1].active && first.find_go != 0u32)
+    assert(rt_control(app, 1u64).rich.hits.len() == 1u64 && rt_control(app, 1u64).rich.find_go == 0u32)
+    let go = first.find_go
+    find.prev() // from the first to the last
+    let (last, _) = rt_find_page(mut find)
+    assert(find.status() == "3 of 3" && rt_control(last, 1u64).rich.hits[0].active && rt_control(last, 1u64).rich.find_go != go)
+    assert(rt_control(last, 0u64).rich.find_go == 0u32)
+    find.next()
+    assert(find.active == 0u64)
+    find.next()
+    let (_, settled) = rt_find_page(mut find)
+    assert(!settled && find.status() == "2 of 3")
+    find.query = "nowhere"
+    let _ = rt_find_page(mut find)
+    assert(find.status() == "No matches" && find.active == 0u64)
+    find.next()
+    find.prev()
+    find.clear()
+    assert(find.status() == "" && find.count == 0u64)
+}
+
+@tag("vm")
+test "rich find: a page moves only for a match out of sight" {
+    assert(ui_rich_trip_by(200.0, 20.0, 50.0, 600.0) == 0.0)
+    assert(ui_rich_trip_by(900.0, 20.0, 50.0, 600.0) > 0.0 && ui_rich_trip_by(-80.0, 20.0, 50.0, 600.0) < 0.0)
+    assert(ui_rich_trip_by(590.0, 20.0, 50.0, 600.0) > 0.0) // half of it is under the bar
+}
+
+@tag("vm")
+test "rich find: highlights keep the text readable in light and dark" {
+    for light in [true, false] {
+        let page = if light { Color.white(1.0) } else { Color.rgba(0.12, 0.12, 0.12, 1.0) }
+        let ink = if light { Color.rgba(0.0, 0.0, 0.0, 1.0) } else { Color.white(1.0) }
+        for active in [true, false] {
+            let f = ui_rich_hit_fill(active, light)
+            let on = Color.rgba(f.r * f.a + page.r * (1.0 - f.a), f.g * f.a + page.g * (1.0 - f.a), f.b * f.a + page.b * (1.0 - f.a), 1.0)
+            assert(color_contrast_ratio(ink, on) >= 4.5)
+            assert(on != page)
+        }
+        for accent in [Color.rgba(1.0, 0.8, 0.0, 1.0), Color.rgba(0.0, 0.48, 1.0, 1.0), Color.rgba(0.1, 0.1, 0.3, 1.0)] {
+            assert(color_contrast_ratio(ui_rich_link_ink(accent, light, false), page) >= 4.5)
+            assert(color_contrast_ratio(ui_rich_link_ink(accent, light, true), page) >= 7.0)
+        }
+    }
+}
+
+// --- Links ---
+
+@tag("vm")
+test "rich links: only web, mail and phone links open by themselves" {
+    for url in ["https://a.b", "HTTP://a.b", "mailto:a@b.c", "tel:123"] { assert(ui_rich_opens(url)) }
+    for url in ["file:///etc/passwd", "javascript:alert(1)", "app://settings", "", "a/b.md", "x-https://a"] { assert(!ui_rich_opens(url)) }
+}
+
+@tag("vm")
+test "rich links: underlined runs that the app can take" {
+    for clicked in [false, true] {
+        let inp = rt_text_inputs(PLATFORM_MACOS)
+        if clicked { inp.clicked_id = rich_link_id("a", 1u64) }
+        let app = App.new<str>(move inp)
+        app.page("home", "Home") { p => p.markdown_links("a", RT_ANSWER, MarkdownOptions.new()) { url => "open ${url}" } }
+        let c = rt_control(app, 0u64)
+        assert(c.rich.app_links && c.rich.links.len() == 2u64 && c.rich.links[0] == "https://example.com/docs")
+        let marked = ""
+        for r in c.rich.runs {
+            let cmd = c.canvas_cmds[r.cmd.to_u64()].clone()
+            assert(cmd.underline == (r.link != 0u32))
+            if r.link == 1u32 { marked.push(c.rich.text[r.off.to_u64()..(r.off + r.len).to_u64()]) }
+        }
+        assert(marked == "docs")
+        assert(app.emitted.len() == (if clicked { 1u64 } else { 0u64 }))
+        if clicked { assert(app.emitted[0] == "open app://settings") }
+    }
+}
+
+@tag("vm")
+test "rich blocks: the text of each run is what the canvas draws" {
+    let app = App.new<str>(rt_text_inputs(PLATFORM_IOS))
+    app.page("home", "Home") { p => p.markdown("a", RT_ANSWER); p.code("b", "py", "def f():\n\treturn 1\n"); p.diff("c", RT_PATCH) }
+    for i in 0u64..3u64 {
+        let c = rt_control(app, i)
+        let end = 0u32
+        for r in c.rich.runs {
+            let drawn = c.canvas_cmds[r.cmd.to_u64()].text.clone()
+            assert(ui_rich_as_drawn(c.rich.text, r.off.to_u64(), (r.off + r.len).to_u64()) == drawn)
+            assert(r.off >= end)
+            end = r.off + r.len
+        }
+        assert(end > 0u32 && c.rich.rev != 0u64)
+    }
+    let text = rt_control(app, 0u64).rich.text
+    assert(text.contains("• first item\n• second item") && text.contains("let total = 1\nprint(total)"))
+}
+
+// --- Streaming ---
+
+@tag("vm")
+test "rich streaming: unfinished marks are closed and lone ones are hidden" {
+    for (src, shown) in [("a **bold", "a bold"), ("an *em", "an em"), ("a `co", "a co"), ("so ~~gone", "so gone"), ("a **", "a"), ("a `", "a"), ("see [docs](https://ex", "see docs"), ("***both", "both")] {
+        let doc = md_parse(md_close_unfinished(src), true)
+        assert(md_plain_text(doc).trim() == shown)
+    }
+    let bold = md_parse(md_close_unfinished("a **bold"), true)
+    let found = false
+    for sp in bold.blocks[0].spans { if (sp.style & MD_BOLD) != 0u32 { found = true } }
+    assert(found)
+    let fence = md_parse(md_close_unfinished("text\n\n```swift\nlet x"), true)
+    assert(fence.blocks.len() == 2u64 && fence.blocks[1].kind == MD_BLOCK_CODE)
+    // Marks in code are code
+    assert(md_plain_text(md_parse(md_close_unfinished("`a ** b` c"), true)).trim() == "a ** b c")
+    // And a finished text is left alone
+    assert(md_close_unfinished(RT_ANSWER) == RT_ANSWER)
+}
+
+@tag("vm")
+test "rich streaming: no prefix of an answer shows a mark of its own, and it ends as the plain block" {
+    let src = "Say **bold words** and *soft* or `code` with ~~cut~~ and [docs](https://a.b/c) now.\n\n- item **one**\n- item two\n\n```swift\nlet a = 1\n```\n"
+    for end in 0u64..=src.len() {
+        let shown = md_plain_text(md_parse(md_close_unfinished(src[0u64..end].clone()), true))
+        for mark in ["**", "~~", "`", "](", "https"] {
+            assert(!shown.contains(mark))
+        }
+    }
+    let live = App.new<str>(rt_text_inputs(PLATFORM_MACOS))
+    live.page("home", "Home") { p => p.markdown_ex("a", src, MarkdownOptions.new().with_streaming(true)); p.markdown_ex("b", src, MarkdownOptions.new()) }
+    assert(rt_control(live, 0u64).rich.text == rt_control(live, 1u64).rich.text && rt_control(live, 0u64).height == rt_control(live, 1u64).height)
+}
+
+// --- The cache ---
+
+priv fn rt_messages(mut cache: UiRichCache, count: u64, turn: u64) -> u64 {
+    let app = App.new<str>(rt_text_inputs(PLATFORM_MACOS))
+    std.mem.swap(mut app.rich, mut cache)
+    app.page("home", "Home") { p =>
+        for i in 0..count {
+            // The last message is still being written
+            let body = if i + 1u64 == count { "${RT_ANSWER}\n\n${turn}" } else { "${RT_ANSWER}\n\nMessage ${i}" }
+            p.markdown("m${i}", body)
+        }
+    }
+    std.mem.swap(mut app.rich, mut cache)
+    app.plan.destinations[0].root_page.form_sections.len()
+}
+
+@tag("vm")
+test "rich cache: 200 blocks are laid out once, and only the changed one again" {
+    let cache = ui_rich_cache_new()
+    assert(rt_messages(mut cache, 200u64, 0u64) == 200u64)
+    let first = ui_rich_cache_stats(cache)
+    assert(first.misses == 200u64 && first.hits == 0u64 && first.entries == 200u64 && first.evictions == 0u64)
+    for turn in 1u64..=3u64 { let _ = rt_messages(mut cache, 200u64, turn) }
+    let s = ui_rich_cache_stats(cache)
+    assert(s.hits == 597u64 && s.misses == 203u64)
+}
+
+@tag("vm")
+test "rich cache: what was used longest ago goes first, by count and by bytes" {
+    let cache = ui_rich_cache_new(3u64)
+    for i in 0u64..3u64 { let _ = rt_one(mut cache, "text ${i}") }
+    let _ = rt_one(mut cache, "text 0") // used again
+    let _ = rt_one(mut cache, "text 3")
+    let s = ui_rich_cache_stats(cache)
+    assert(s.entries == 3u64 && s.evictions == 1u64 && s.hits == 1u64)
+    let _ = rt_one(mut cache, "text 0")
+    assert(ui_rich_cache_stats(cache).hits == 2u64)
+    let _ = rt_one(mut cache, "text 1")
+    assert(ui_rich_cache_stats(cache).misses == 5u64)
+    let small = ui_rich_cache_new(100u64, 4000u64)
+    for i in 0u64..50u64 { let _ = rt_one(mut small, "text ${i}") }
+    let t = ui_rich_cache_stats(small)
+    assert(t.bytes <= 4000u64 && t.entries >= 1u64 && t.entries < 50u64 && t.evictions == 50u64 - t.entries)
+}
+
+priv fn rt_one(mut cache: UiRichCache, text: str, width: f32 = 500.0, light: bool = true, scale: f32 = 1.0, streaming: bool = false) -> UiControlPlan {
+    let inp = rt_text_inputs(PLATFORM_MACOS)
+    inp.canvas_width = width
+    inp.is_light_mode = light
+    inp.dynamic_type_scale = scale
+    let app = App.new<str>(move inp)
+    std.mem.swap(mut app.rich, mut cache)
+    app.page("home", "Home") { p => p.markdown_ex("a", text, MarkdownOptions.new().with_streaming(streaming)) }
+    std.mem.swap(mut app.rich, mut cache)
+    rt_control(app, 0u64)
+}
+
+@tag("vm")
+test "rich cache: width, look, text size and options each have their own layout, equal to one without a cache" {
+    let cache = ui_rich_cache_new()
+    let plain = rt_one(mut cache, RT_ANSWER)
+    assert(rt_one(mut cache, RT_ANSWER, 300.0).height > plain.height)
+    assert(rt_one(mut cache, RT_ANSWER, 500.0, false).canvas_cmds != plain.canvas_cmds)
+    let _ = rt_one(mut cache, RT_ANSWER, 500.0, true, 1.5)
+    let _ = rt_one(mut cache, RT_ANSWER, 500.0, true, 1.0, true)
+    let hits = ui_rich_cache_stats(cache).hits
+    let again = rt_one(mut cache, RT_ANSWER)
+    let none = UiRichCache {}
+    let fresh = rt_one(mut none, RT_ANSWER)
+    assert(ui_rich_cache_stats(cache).hits == hits + 1u64)
+    assert(again.canvas_cmds == fresh.canvas_cmds && again.rich == fresh.rich && again.height == fresh.height && again.label == fresh.label)
+    // A search is remembered with its block, and another one takes its place
+    let find = RichFind.new()
+    for query in ["total", "total", "keep", ""] {
+        find.query = query.clone()
+        let _ = rt_find_cached(mut find, mut cache)
+        let alone = RichFind.new()
+        alone.query = query.clone()
+        let _ = rt_find_page(mut alone)
+        assert(find.count == alone.count)
+    }
+}
+
+// --- Copy buttons and diff headers ---
+
+@tag("vm")
+test "rich copy buttons: on code by default with options, never by themselves on the plain blocks" {
+    for platform in [PLATFORM_MACOS, PLATFORM_IOS] {
+        let app = App.new<str>(rt_text_inputs(platform))
+        app.page("home", "Home") { p =>
+            p.markdown("a", RT_ANSWER)
+            p.markdown_ex("b", RT_ANSWER, MarkdownOptions.new().with_copy_button(true))
+            p.code_ex("c", "swift", "let a = 1\n", CodeOptions.new())
+            p.code("d", "swift", "let a = 1\n")
+        }
+        assert(rt_control(app, 0u64).rich.buttons.len() == 0u64 && rt_control(app, 3u64).rich.buttons.len() == 0u64)
+        let both = rt_control(app, 1u64)
+        assert(both.rich.buttons.len() == 2u64)
+        assert(both.rich.buttons[0].label == "Copy code" && both.rich.buttons[0].value == "let total = 1\nprint(total)")
+        assert(both.rich.buttons[1].label == "Copy text" && both.rich.buttons[1].value == RT_ANSWER)
+        assert(rt_control(app, 2u64).rich.buttons[0].value == "let a = 1\n")
+        for b in both.rich.buttons {
+            assert(b.x >= 0.0 && b.x + b.w <= 500.0 && b.y + b.h <= both.height + 0.5)
+            if platform == PLATFORM_IOS { assert(b.w >= 44.0 && b.h >= 44.0) }
+            for r in both.rich.runs { assert(r.y + r.h <= b.y + 0.5 || r.y >= b.y + b.h - 0.5) } // no text under a button
+        }
+    }
+}
+
+@tag("vm")
+test "rich diffs: the header has the file and its counts, and opens and closes the diff" {
+    let open = false
+    let heights: Vec<f32> = Vec.new()
+    for turn in 0u64..4u64 {
+        let inp = rt_text_inputs(PLATFORM_MACOS)
+        if turn == 1u64 || turn == 3u64 { inp.clicked_id = rich_header_id("d") }
+        let app = App.new<str>(move inp)
+        app.page("home", "Home") { p => p.diff_ex("d", RT_PATCH, DiffOptions.new(), mut open) }
+        assert(app.binding_changed == (turn == 1u64 || turn == 3u64))
+        let c = rt_control(app, 0u64)
+        heights.push(c.height)
+        let head = c.rich.buttons[0].clone()
+        assert(head.kind == UI_RICH_TOGGLE && head.label == "src/f.txt, 2 added, 1 removed" && head.value == (if open { "Expanded" } else { "Collapsed" }))
+        assert(rich_run(c, "+2").kind == UI_CV_TEXT_RIGHT && rich_run(c, "-1").kind == UI_CV_TEXT_RIGHT && rich_run(c, "src/f.txt").weight == 600u32)
+        assert(rich_run(c, if open { "chevron.down" } else { "chevron.right" }).kind == UI_CV_SYMBOL)
+        assert(c.rich.text.contains("new line") == open)
+    }
+    assert(!open && heights[0] == heights[3] && heights[1] == heights[2] && heights[1] > heights[0] * 2.0)
+}
+
+@tag("vm")
+test "rich diffs: options for the header, and counts that a limit on the lines leaves alone" {
+    let open = false
+    let long = "--- a/x\n+++ b/x\n@@ -0,0 +1,50 @@\n"
+    for i in 0u64..50u64 { long.push("+line ${i}\n") }
+    let app = App.new<str>(rt_text_inputs(PLATFORM_MACOS))
+    app.page("home", "Home") { p =>
+        p.diff_ex("a", long, DiffOptions.new().with_max_lines(5u64).with_path("My file").with_copy_button(true), mut open)
+        p.diff_ex("b", long, DiffOptions.new().with_header(false), mut open)
+        p.diff_ex("c", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n", DiffOptions.new().with_collapsible(false), mut open)
+    }
+    let a = rt_control(app, 0u64)
+    assert(a.rich.buttons.len() == 2u64 && a.rich.buttons[0].label == "My file, 50 added, 0 removed")
+    assert(a.rich.buttons[1].label == "Copy diff" && a.rich.buttons[1].value == long)
+    assert(a.rich.buttons[0].x + a.rich.buttons[0].w <= a.rich.buttons[1].x)
+    // Nothing could open these again
+    assert(rt_control(app, 1u64).rich.text.contains("line 49") && rt_control(app, 1u64).rich.buttons.len() == 0u64)
+    let c = rt_control(app, 2u64)
+    assert(c.rich.buttons.len() == 0u64 && rich_run(c, "2 files").weight == 600u32)
+}
+
+@tag("vm")
+test "rich diffs: the counts read well on their card in light and dark" {
+    for light in [true, false] {
+        // The card is a faint tint of the page
+        let page = if light { Color.rgba(0.94, 0.94, 0.95, 1.0) } else { Color.rgba(0.17, 0.17, 0.18, 1.0) }
+        for tint in [UiTint.Green, UiTint.Red] { assert(color_contrast_ratio(ui_accent(tint, light, true), page) >= 4.5) }
+    }
+}
+
+@tag("vm")
+test "rich cache: every scope hands the layouts on and gives them back" {
+    let cache = ui_rich_cache_new()
+    for round in 0u64..2u64 {
+        let app = App.new<str>(rt_text_inputs(PLATFORM_MACOS))
+        std.mem.swap(mut app.rich, mut cache)
+        app.destination("home", "Home", "house") { d =>
+            d.root.form { f => f.section("One") { s => s.markdown("a", "root"); s.code("b", "", "root") } }
+            d.detail("side", "Side") { p => p.markdown("c", "detail") }
+            d.pushed_page("deep", "Deep") { p => p.markdown("d", "pushed") }
+        }
+        app.settings_window("Settings", 400.0, 300.0) { p => p.markdown("e", "settings") }
+        app.sheet("sheet", "Sheet") { sh => sh.form { f => f.section("") { s => s.markdown("f", "sheet") } } }
+        app.cover("cover") { c => c.form { f => f.section("") { s => s.markdown("g", "cover") } } }
+        std.mem.swap(mut app.rich, mut cache)
+        let s = ui_rich_cache_stats(cache)
+        assert(s.misses == 7u64 && s.entries == 7u64 && s.hits == round * 7u64)
+    }
+}
