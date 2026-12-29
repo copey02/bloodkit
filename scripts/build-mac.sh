@@ -214,7 +214,7 @@ if [[ -n "$APP_PKG_DIR" ]]; then
         if cmp -s "$GEN_PREV" "$GEN_FILE"; then touch -r "$GEN_PREV" "$GEN_FILE"; fi
         rm -f "$GEN_PREV"; GEN_PREV=""
     fi
-    ENTRY="${PKG_NAME}.main"
+    ENTRY="${PKG_NAME//-/_}.main"
 fi
 
 if [[ -z "$ENTRY" ]]; then

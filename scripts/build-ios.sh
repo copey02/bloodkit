@@ -292,7 +292,7 @@ if [[ -n "$APP_PKG_DIR" ]]; then
     while ! lockf -s -t 0 7; do sleep 0.02; done
     "$ROOT/scripts/gen-entry.sh" "$PKG_ABS" "$PKG_NAME" "$APP_NAME" "$BUNDLE_ID"
     GEN_FILE="$PKG_ABS/src/bk_entry_gen.blood"
-    ENTRY="${PKG_NAME}.main"
+    ENTRY="${PKG_NAME//-/_}.main"
 fi
 
 if [[ -z "$ENTRY" ]]; then

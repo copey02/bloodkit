@@ -521,7 +521,8 @@ class Workspace:
                 dirs[:] = [d for d in dirs if d[0] != "." and not (at == top and d in SKIP_DIRS)
                            and os.path.relpath(os.path.join(at, d), self.root) not in folders]
                 for f in files:
-                    if not SKIP_FILES.search(f):
+                    # The apps that BloodKit's own tests keep beside the scripts would be part of a package at the root
+                    if not SKIP_FILES.search(f) and not (folder == "scripts" and f.endswith(".blood")):
                         src = os.path.join(at, f)
                         add(os.path.normpath(os.path.join(folder, os.path.relpath(src, top))), src)
             if folder == self.kit and self.dev:

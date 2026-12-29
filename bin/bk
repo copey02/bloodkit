@@ -96,7 +96,7 @@ Also: --entry PKG.main, --accent RRGGBB[,DARK_RRGGBB], and for ios --display-nam
       --bloodkit DIR (build with the BloodKit clone in DIR)
 EOF
         audit) cat <<'EOF' ;;
-Usage: bk audit [--app DIR] [--json] [--notes] [--engine auto|vm|native]
+Usage: bk audit [--app DIR] [--json] [--notes] [--engine auto|vm|native] [--bloodkit DIR]
   --engine auto (default) uses native for database apps and retries failed VM audits natively.
   --stress enables --pseudo-double --rtl --hc --dwc --ax5 together.
 Draws the app's pages without a window or a simulator, in the sizes of iPhone, iPhone Duo, iPad and Mac, light and dark,
@@ -123,6 +123,7 @@ By default it works offline and replaces any older archive with the same name.
   --build N              the build number, higher than in your last upload
   --icon FILE            your app icon: a PNG of 1024x1024 pixels without transparency, or a .icon from Icon Composer
   --entitlements FILE    a property list to sign the app with
+  --bloodkit DIR   audit the app with the BloodKit clone in DIR
   --out-dir DIR          build/ in the workspace without it
   --privacy-manifest FILE  merge your privacy plist with BloodKit's required API reasons
   --uses-non-exempt-encryption  set ITSAppUsesNonExemptEncryption to true
@@ -304,7 +305,7 @@ ask_bk_app() {
     return "$rc"
 }
 
-need_workspace() {
+need_workspace() {  # need_workspace [KIT]: with one, as from --bloodkit, the workspace needs no BloodKit of its own
     find_workspace || die "no workspace.blood in this folder or above it. Go to your app or the BloodKit repository first, or make an app with 'bk new'."
     if [[ -z "$KIT" ]]; then
         # An app that takes BloodKit from Git has neither its folder nor its scripts. This bk brings the scripts.
@@ -323,6 +324,10 @@ need_workspace() {
 # revision, and the app's package.lock may name another one.
 check_clone() {  # check_clone <command>
     local head="" problem
+    if [[ -z "$KIT$LOCKED" && -n "${1:-}" && -f "$BK_HOME/scripts/bk_app.py" ]]; then
+        KIT="$1" SCRIPTS="$BK_HOME/scripts"
+        return
+    fi
     if [[ "$(git -C "$BK_HOME" rev-parse --show-toplevel 2>/dev/null)" == "$BK_HOME" ]]; then
         head="$(git -C "$BK_HOME" rev-parse HEAD 2>/dev/null || true)"
     fi
@@ -366,9 +371,11 @@ cmd_dev() {
         ""|-*) set -- mac "$@" ;;
         *) misuse "'$1' is no platform. Use mac or ios." dev ;;
     esac
-    need_workspace; need_script dev.sh; use_blood
+    local given=""
+    case " $* " in *" --bloodkit"[\ =]*) given=1 ;; esac
+    need_workspace "$given"; need_script dev.sh; use_blood
     if [[ "$SCRIPTS" != "$ROOT/scripts" ]]; then
-        case " $* " in *" --bloodkit"[\ =]*) ;; *) check_clone dev; check_git_shaders ;; esac
+        if [[ -z "$given" ]]; then check_clone dev; check_git_shaders; fi
         set -- "$@" --workspace "$ROOT"
     fi
     exec "$SCRIPTS/dev.sh" "$@"
@@ -437,7 +444,7 @@ cmd_build() {
     local script="build-$platform.sh"
     if [[ "$verb" == archive ]]; then script=archive-ios.sh; fi
     if [[ "$verb" == look ]]; then script="look-$platform.sh"; fi
-    need_workspace; need_script "$script"; use_blood
+    need_workspace "$local_kit"; need_script "$script"; use_blood
 
     if [[ -n "$local_kit" ]]; then
         [[ "$IS_REPO" -eq 0 ]] || die "--bloodkit is for apps. This is BloodKit itself."
@@ -521,13 +528,13 @@ cmd_audit_store() {  # reads files only: no compiler and no Xcode
 }
 
 cmd_audit() {
-    local arg flag="" own_app="" args=()
+    local arg flag="" own_app="" local_kit="" args=()
     case " $* " in *" --store "*) cmd_audit_store "$@" ;; esac
     for arg in "$@"; do
         if [[ "$flag" == --engine ]]; then args+=("$arg"); flag=""; continue; fi
         if [[ -n "$flag" ]]; then own_app="$arg"; flag=""; continue; fi
         case "$arg" in
-            --app) flag="$arg" ;;
+            --app|--bloodkit) flag="$arg" ;;
             --engine) flag="$arg"; args+=("$arg") ;;
             --vm|--native|--pseudo-double|--rtl|--hc|--dwc|--ax5|--stress|--json|--notes) args+=("$arg") ;;
             *) misuse "'bk audit' doesn't know '$arg'." audit ;;
@@ -538,7 +545,15 @@ cmd_audit() {
         cd "$own_app"
         exec ./bin/bk audit ${args[@]+"${args[@]}"}
     fi
-    need_workspace; need_script audit.sh; use_blood
+    need_workspace "$local_kit"; need_script audit.sh; use_blood
+    if [[ -n "$local_kit" ]]; then  # in a copy that has it, as 'bk build' does
+        [[ "$IS_REPO" -eq 0 ]] || die "--bloodkit is for apps. This is BloodKit itself."
+        [[ -z "$own_app" ]] || die "with --bloodkit, 'bk audit' takes the app from bk.json."
+        ask_bk_app copy "$ROOT" mac "$local_kit" || exit 1
+        local copy="${ANSWER[0]}"
+        ask_bk_app settings "$ROOT" mac "$copy" || exit 1
+        exec "$copy/scripts/audit.sh" "${ANSWER[0]}" "${ANSWER[1]}" --out-dir "$ROOT/build" ${args[@]+"${args[@]}"}
+    fi
     # Its scripts and its build folder are the workspace's
     [[ -z "$LOCKED" ]] || die "'bk audit' can't audit an app that takes BloodKit from Git yet."
     if [[ -z "$own_app" ]]; then
@@ -547,6 +562,7 @@ cmd_audit() {
             ask_bk_app settings "$ROOT" mac "$ROOT" || exit 1
             [[ "${ANSWER[0]:-}" == --app ]] || die "say which app to audit with --app."
             own_app="${ANSWER[1]}"
+        if [[ "$flag" == --bloodkit ]]; then local_kit="$arg"; flag=""; continue; fi
         fi
     fi
     exec "$SCRIPTS/audit.sh" --app "$own_app" ${args[@]+"${args[@]}"}
@@ -555,6 +571,7 @@ cmd_audit() {
 blood_check() { (cd "$ROOT" && blood check --all-errors ${BK_CAPTURE:+--json} "$@"); }
 
 blood_test() { (cd "$ROOT" && blood test ${BK_CAPTURE:+--json} "$@"); }
+    [[ "$flag" != --bloodkit ]] || misuse "--bloodkit needs the folder of a BloodKit clone." audit
 
 app_package() {
     local pkg="" p
