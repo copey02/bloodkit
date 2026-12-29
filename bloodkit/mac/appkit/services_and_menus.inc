@@ -121,9 +121,15 @@ void bk_canvas_selection(uint64_t handle, const uint8_t *text, size_t text_len) 
         if (!slot || !slot->canvas) return;
         // A sheet and the window behind it each have a canvas, and only one of them the selection
         NSString *selection = text && text_len ? [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding] : nil;
+        BKCanvasView *active = [slot->canvas activeSurfaceCanvas], *page = active ?: slot->canvas;
+        BOOL more = page->_drawnSelection.length > 0u;
         slot->canvas->_drawnSelection = selection;
-        BKCanvasView *active = [slot->canvas activeSurfaceCanvas];
         if (active) active->_drawnSelection = selection;
+        if (selection.length == 0u) return;
+        // Text that streams in can change what is selected while the person types elsewhere. That leaves the keyboard alone.
+        BOOL hasKeys = page.window.firstResponder == page;
+        if (more && !hasKeys) return;
+        [page takeKeysForSelection];
     }
 }
 

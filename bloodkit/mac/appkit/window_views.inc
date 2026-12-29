@@ -50,6 +50,7 @@ static double g_session_t0 = 0.0;
 - (void)beginSheet;
 - (BOOL)drawnTextFocused;
 - (void)pushImeCmd:(uint32_t)cmd;
+- (void)takeKeysForSelection;
 @end
 
 @interface BKCanvasView (Services) <NSServicesMenuRequestor> // services_and_menus.inc

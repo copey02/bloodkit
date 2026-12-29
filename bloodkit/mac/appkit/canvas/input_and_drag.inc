@@ -214,7 +214,12 @@
 }
 
 
-- (void)copy:(id)sender      { (void)sender; [self pushImeCmd:BK_IME_CMD_COPY]; }
+- (void)copy:(id)sender {
+    (void)sender;
+    // Only a field that the app draws needs the app for this
+    if (_drawnSelection.length > 0u && ![self drawnTextFocused]) bk_clipboard_put(_drawnSelection);
+    else [self pushImeCmd:BK_IME_CMD_COPY];
+}
 - (void)cut:(id)sender       { (void)sender; [self pushImeCmd:BK_IME_CMD_CUT]; }
 - (void)paste:(id)sender     { (void)sender; [self pushImeCmd:BK_IME_CMD_PASTE]; }
 - (void)selectAll:(id)sender { (void)sender; [self pushImeCmd:BK_IME_CMD_SELECT_ALL]; }
