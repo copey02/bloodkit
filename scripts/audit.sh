@@ -71,7 +71,7 @@ fi
 audit_vm() {
     rm -f "$VM_TESTS"
     cat > "$VM_TESTS" <<EOF
-namespace ${PKG}
+namespace ${PKG//-/_}
 
 @tag("vm")
 test "bk_audit_vm_report" {
@@ -127,7 +127,7 @@ pub fn main() needs { std.sys.Stdio } {
     }
 }
 BLOOD
-if ! (cd "$ROOT" && blood build "$PKG.main" --release --opt 0 -o "$BIN") > "$LOG" 2>&1; then
+if ! (cd "$ROOT" && blood build "${PKG//-/_}.main" --release --opt 0 -o "$BIN") > "$LOG" 2>&1; then
     cat "$LOG" >&2
     echo "bk audit: the build failed." >&2
     exit 2

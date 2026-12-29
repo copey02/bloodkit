@@ -46,7 +46,7 @@ test_usage() {
     cd "$ROOT"
     for c in bin/bk scripts/build-ios.sh scripts/archive-ios.sh scripts/look-ios.sh scripts/look-mac.sh scripts/audit.sh scripts/test-bk-cli.sh; do /bin/bash -n "$ROOT/$c"; done
     PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$ROOT/scripts/dev_loop.py" "$ROOT/scripts/bk_app.py" \
-        "$ROOT/scripts/bk_dev_ctl.py" "$ROOT/scripts/bk_api.py" "$ROOT/scripts/bk_lint.py" "$ROOT/scripts/diagnostics.py"
+        "$ROOT/scripts/bk_dev_ctl.py" "$ROOT/scripts/look_record.py" "$ROOT/scripts/bk_api.py" "$ROOT/scripts/bk_lint.py" "$ROOT/scripts/diagnostics.py"
     [[ -x "$ROOT/bin/bk" ]] || { echo "FAIL  bin/bk is not executable"; return 1; }
     expect "bk --help" 0 "Usage: bk <command>" bk --help
     expect "bk --help lists api and lint" 0 "bk api [show p.virtual_list]" bk --help
@@ -54,7 +54,7 @@ test_usage() {
     expect "bk --help lists lint" 0 "bk lint [DIR]" bk --help
     expect "bk --help lists --json" 0 "--json" bk --help
     expect "bk without a command" 2 "Usage: bk <command>" bk
-    expect "act without a verb" 2 "say tap, type or scroll after act" bk act
+    expect "act without a verb" 2 "say tap, type, scroll, click or drag after act" bk act
     for c in $COMMANDS; do
         expect "bk $c --help" 0 "bk $c" bk "$c" --help
         expect "bk help $c" 0 "bk $c" bk help "$c"
@@ -146,7 +146,7 @@ test_app() {
     for file in LICENSE THIRD-PARTY-NOTICES.md VERSION; do
         [[ -s "vendor/bloodkit/$file" ]] || { echo "FAIL  app: missing or empty vendor/bloodkit/$file"; return 1; }
     done
-    for file in scripts/bk_dev_ctl.py scripts/bk_api.py scripts/bk_lint.py scripts/diagnostics.py docs/llms.txt \
+    for file in scripts/bk_dev_ctl.py scripts/look_record.py scripts/bk_api.py scripts/bk_lint.py scripts/diagnostics.py docs/llms.txt \
         scripts/{bk_host_cache,bkd,sim_lanes,bk_vendor,bk_upgrade,bk_doctor,bk_warmup,bk_ship,grade_app}.py \
         scripts/bkclient.c scripts/lib-local-lock.sh .bk-vendor.sha256; do
         [[ -s "$file" ]] || { echo "FAIL  app: missing or empty $file"; return 1; }
@@ -880,7 +880,7 @@ test_look() {
     expect "look help names frameworks and resources" 0 "--framework NAME, --resource PATH" bk look --help
     cp "$ROOT/workspace.blood" .
     mkdir -p scripts bloodkit/ios .blood/bin app/src
-    cp "$ROOT/scripts/"{app-metadata.sh,bk_app.py,build-ios.sh,dev_loop.py,look-ios.sh,contact-sheet.m} scripts/
+    cp "$ROOT/scripts/"{app-metadata.sh,bk_app.py,build-ios.sh,dev_loop.py,bk_dev_ctl.py,look-ios.sh,contact-sheet.m} scripts/
     # These simulator fixtures have no host sources. The fake compiler only touches outputs.
     cat > scripts/bk_host_cache.py <<'PY'
 from pathlib import Path
@@ -1210,7 +1210,7 @@ test_simulators() {
     mkdir -p "$TMP/sims"
     cd "$TMP/sims"
     mkdir -p scripts bloodkit/{dev,ios} .blood/bin examples/rows100k
-    cp "$ROOT/scripts/"{app-metadata.sh,build-ios.sh,dev.sh,dev_loop.py,bk_app.py,doctor.sh,bk_doctor.py,bk_warmup.py,diagnostics.py} scripts/
+    cp "$ROOT/scripts/"{app-metadata.sh,build-ios.sh,dev.sh,dev_loop.py,bk_dev_ctl.py,bk_app.py,doctor.sh,bk_doctor.py,bk_warmup.py,diagnostics.py} scripts/
     cp "$ROOT/workspace.blood" .
     # These simulator fixtures have no host sources. The fake compiler only touches outputs.
     cat > scripts/bk_host_cache.py <<'PY'

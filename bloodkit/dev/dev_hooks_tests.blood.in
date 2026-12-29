@@ -404,6 +404,60 @@ test "dev loop: pages, panes and levels with the same ids each get their own sta
     }
 }
 
+fn dev_test_form(open: bool, mut reply: str, mut late: str, has_late: bool, mut pin: str, inp: UiFrameInputs) -> UiPlan {
+    let app = App.new<DevTestMsg>(inp.clone())
+    app.destination("a", "A", "star") { d =>
+        d.form { f => if has_late { f.section("") { s => s.text_field("late", "Late", mut late, "") } } }
+    }
+    if open {
+        app.sheet("compose", "New") { sh =>
+            sh.form { f => f.section("") { s =>
+                s.text_area("reply", "Reply", mut reply, 80.0)
+                s.text_field_secure("pin", "Pin", mut pin, "")
+            } }
+        }
+    }
+    move app.plan
+}
+
+test "dev loop: what was typed waits for its field, whatever the person does before that, and a password is not kept" {
+    provide { BkHost } {
+        // Someone types in a sheet and in a form.
+        let was = UiWindowRuntime.new("T", "dev.bloodkit.t")
+        was.dev.on = true
+        was.dev.keeps = true
+        let (reply, late, pin) = ("dear Ann", "from the net", "4711")
+        let plan = dev_test_form(true, mut reply, mut late, true, mut pin, dev_test_inputs(false))
+        for c in plan.sheet.form_sections[0].controls { was.dev.edited.push(fnv1a_u32(c.id)) }
+        was.dev.edited.push(fnv1a_u32(plan.destinations[0].root_page.form_sections[0].controls[0].id))
+        dev_keep(mut was, plan)
+        assert(!std.json.encode(DevKeptState { kept: was.dev.kept.clone() }).contains("4711"))
+
+        // After the save the sheet is closed and the form is empty yet. A click comes first.
+        let rt = dev_test_reloaded(was.dev.kept)
+        rt.dev.on = true
+        rt.dev.keeps = true
+        let (reply, late, pin) = ("", "", "")
+        let click = dev_test_inputs(false)
+        click.clicked_id = "elsewhere"
+        let closed = dev_test_form(false, mut reply, mut late, false, mut pin, click)
+        assert(!ui_dev_restore(mut rt, closed, click))
+        assert(rt.dev.waiting.len() == 2u64)
+        // One more save now loses nothing either.
+        dev_keep(mut rt, closed)
+        let texts = 0u64
+        for e in rt.dev.kept { if e.text == "dear Ann" || e.text == "from the net" { texts = texts + 1u64 } }
+        assert(texts == 2u64)
+
+        // The form has loaded, and the sheet opens again.
+        let still = dev_test_inputs(false)
+        assert(ui_dev_restore(mut rt, dev_test_form(true, mut reply, mut late, true, mut pin, still), still))
+        let next = ui_inputs_again(still, mut rt)
+        let _ = dev_test_form(true, mut reply, mut late, true, mut pin, next)
+        assert(reply == "dear Ann" && late == "from the net" && pin == "" && rt.dev.waiting.len() == 0u64)
+    }
+}
+
 test "dev loop: only the first window keeps anything, and only when dev.sh started the app" {
     provide { BkHost } {
         let rt = UiWindowRuntime.new("T", "dev.bloodkit.t")
@@ -523,15 +577,44 @@ test "dev control: the outline names each control once, and a password stays in 
         assert(out.contains(": \"Ann \\\"A\\\"\""))
         assert(out.contains("- list \"list\"") && out.contains("      - row \"Row 1\" [ref="))
         assert(out.contains("- button \"Save\" [disabled] [ref="))
-        assert(out.contains("- spinbutton \"Batch\": \"250\"") && !out.contains("- text \"250\""))
+        assert(out.contains("- spinbutton \"Batch\" [ref=") && out.contains("]: \"250\"") && !out.contains("- text \"250\""))
         let found = 0u64
         for r in snap.routes {
             if r.id == "name" { assert(r.verb == "type" && r.kind == EV_NATIVE_TEXT_CHANGED && r.a == fnv1a_u32("p/a\u{1f}name")); found = found + 1u64 }
             if r.id == "r1" { assert(r.verb == "tap" && r.kind == EV_AX_PRESS && r.enabled); found = found + 1u64 }
             if r.id == "save" { assert(!r.enabled); found = found + 1u64 }
+            // Nothing but a click reaches it, for which it has a ref.
+            if r.id == "batch" { assert(r.verb == "" && r.ref.len() > 0u64 && r.enabled); found = found + 1u64 }
         }
-        assert(found == 3u64)
+        assert(found == 4u64)
     }
+}
+
+/// The host knows only the hash of what the sidebar and the toolbar show. This is where it gets the app's own ids.
+test "dev control: the sidebar and the toolbar get the app's own ids" {
+    let app = App.new<DevTestMsg>(dev_test_inputs(false))
+    let tab = "home"
+    let pane = 0u64
+    app.active_destination(mut tab)
+    app.sidebar_footer("new", "New", "plus", .Edit)
+    app.destination("home", "Home", "house") { d =>
+        d.sidebar_section("Work")
+        d.toolbar_button("add", "Add", "plus", .Plain, .Edit)
+        d.detail("info", "Info") { p => p.tabs("panes", ["info", "folder"], ["Facts", "Files"], mut pane) }
+    }
+    let names = dev_names(app.plan)
+    for want in [
+        ("home", "home"), ("nav/Work", "nav/Work"), ("nav/pinned", "nav/\u{1f}pinned"), ("back", "__bk_ui_back"),
+        ("search", "__bk_ui_search"), ("add", "add"), ("panes", "detail/panes"),
+    ] {
+        let (id, native) = want
+        let found = 0u64
+        for n in names { if n.id == id && n.a == fnv1a_u32(native) { assert(n.verb == "name" && n.ref == ""); found = found + 1u64 } }
+        assert(found == 1u64)
+    }
+    let foot = false
+    for n in names { if n.id == "new" { foot = true } }
+    assert(foot)
 }
 
 test "dev control: a scroll goes to a row or by a distance, and stops at the end" {

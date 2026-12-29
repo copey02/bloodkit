@@ -36,7 +36,8 @@ import ctypes, filecmp, glob, json, os, plistlib, re, shlex, shutil, subprocess,
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 SKIP_DIRS = {"build", "node_modules"}
 SKIP_FILES = re.compile(r"^\.|~$|^#.*#$|\.(swp|swo|tmp|bak|orig|md)$|^bk_entry_gen\.blood$")
-# In the dev loop's copy, the real dev code takes the place of the empty files.
+# In the dev loop's copy, the real dev code takes the place of the empty files. What bloodkit_dev.m includes (dev/*.inc) goes
+# beside it: blood looks for changes in mac/ and not in dev/.
 DEV_CODE = {"src/dev_hooks.blood": "dev/dev_hooks.blood.in", "mac/bloodkit_dev.m": "dev/bloodkit_dev.m"}
 # Where the copy has a BloodKit that is no package of the workspace itself.
 COPIED_KIT = "vendor/bloodkit"
@@ -521,12 +522,15 @@ class Workspace:
                 dirs[:] = [d for d in dirs if d[0] != "." and not (at == top and d in SKIP_DIRS)
                            and os.path.relpath(os.path.join(at, d), self.root) not in folders]
                 for f in files:
-                    if not SKIP_FILES.search(f):
+                    # The apps that BloodKit's own tests keep beside the scripts would be part of a package at the root
+                    if not SKIP_FILES.search(f) and not (folder == "scripts" and f.endswith(".blood")):
                         src = os.path.join(at, f)
                         add(os.path.normpath(os.path.join(folder, os.path.relpath(src, top))), src)
             if folder == self.kit and self.dev:
                 for empty, real in DEV_CODE.items():
                     add(os.path.join(folder, empty), os.path.join(top, real))
+                for real in glob.glob(os.path.join(glob.escape(top), "dev", "*.inc")):
+                    add(os.path.join(folder, "mac", os.path.basename(real)), real)
         for f in os.listdir(self.root):
             if f == "workspace.blood" or f.endswith(".lock"):
                 add(f, os.path.join(self.root, f))

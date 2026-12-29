@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 KIT = "vendor/bloodkit/"
 MANIFEST = ".bk-vendor.sha256"
 SCRIPTS = """
-gen-entry.sh app-metadata.sh build-mac.sh build-ios.sh archive-ios.sh look-ios.sh look-mac.sh
+gen-entry.sh app-metadata.sh build-mac.sh build-ios.sh archive-ios.sh look-ios.sh look-mac.sh look_record.py
 audit.sh contact-sheet.m bundle-app.sh accent-color.sh compile-metallib.sh dev.sh dev_loop.py
 bk_dev_ctl.py bk_api.py bk_lint.py diagnostics.py bk_diag.py bk_recipe.py bk_verify.py verify_plan.py
 bk_app.py bk_mcp.py store_audit.py bk_plan.py trace_dx.py doctor.sh look/mac_harness.m

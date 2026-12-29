@@ -782,7 +782,7 @@ grep "^pub fn ui_dev_" "$KIT/bloodkit/dev/dev_hooks.blood.in" | sed 's/(.*//' | 
 diff "$TMP/empty_hooks" "$TMP/real_hooks" >&2 || fail "the empty and the real hooks are not the same"
 cp "$KIT/bloodkit/dev/dev_hooks.blood.in" "$KIT/bloodkit/src/dev_hooks.blood"
 cp "$KIT/bloodkit/dev/dev_hooks_tests.blood.in" "$KIT/bloodkit/src/dev_hooks_tests.blood"
-cp "$KIT/bloodkit/dev/bloodkit_dev.m" "$KIT/bloodkit/mac/bloodkit_dev.m"
+cp "$KIT"/bloodkit/dev/{bloodkit_dev.m,*.inc} "$KIT/bloodkit/mac/"
 (cd "$KIT" && "$BLOOD" test bloodkit >"$TMP/hooks.log" 2>&1) || { tail -40 "$TMP/hooks.log" >&2; fail "blood test with the real hooks"; }
 grep -E "executed=" "$TMP/hooks.log" | tail -n 1
 pass "blood test bloodkit with the real hooks"
@@ -802,7 +802,7 @@ grep -q "✗.*Xcode" "$TMP/doctor.log" || fail "doctor.sh doesn't report a broke
     || { cat "$TMP/doctor.log" >&2; fail "doctor.sh advises something else than DEVELOPER_DIR when only that is broken"; }
 DOC="$TMP/ws"
 mkdir -p "$DOC/scripts"
-cp "$ROOT/scripts/doctor.sh" "$ROOT/scripts/"{dev_loop,bk_app}.py "$DOC/scripts/"
+cp "$ROOT/scripts/doctor.sh" "$ROOT/scripts/"{dev_loop,bk_dev_ctl,bk_app}.py "$DOC/scripts/"
 doctor_pin() {
     doctor env > "$TMP/doctor.log"
     if grep -Eq "Traceback|Cannot read iOS Simulator devices" "$TMP/doctor.log"; then

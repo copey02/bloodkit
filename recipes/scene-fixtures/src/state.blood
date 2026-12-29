@@ -1,0 +1,38 @@
+namespace recipe_scene_fixtures
+
+@derive(std.Json)
+pub struct Story { pub id: str, pub title: str, pub by: str }
+@derive(std.Json)
+pub struct Feed { pub stories: Vec<Story> }
+pub struct Data { pub url: str, pub stories: Vec<Story>, pub loading: bool, pub error: str }
+pub struct Win { pub selected: bloodkit.SelectionSet }
+pub enum Msg { Load, Loaded(bloodkit.NetResult) }
+
+/// `bk look mac --scene many` starts the app with BK_LOOK_SCENE=many. Then fixtures/many/stories.json takes the server's
+/// place, so a picture or a recording is the same every time, needs no network and shows nothing of yours. SCENE_FIXTURES has
+/// the full path of `fixtures`. Only this function knows about scenes: the request, the decoding and the page for an error
+/// are what people get.
+pub fn feed_url(scene: str, fixtures: str) -> str {
+    if scene == "" { "https://example.com/stories.json" } else { "file://${fixtures}/${scene}/stories.json" }
+}
+
+/// A file has no HTTP status, so what comes from one isn't `ok`. If it can't be read, there is an error.
+priv fn has_come(res: bloodkit.NetResult) -> bool { res.ok || (res.status == 0u32 && res.error == "") }
+
+pub fn start(url: str) -> Data { Data { url: url.clone(), stories: Vec.new(), loading: false, error: "" } }
+pub fn init_data() -> Data needs { std.sys.Env } {
+    start(feed_url(std.sys.Env.var("BK_LOOK_SCENE") ?? "", std.sys.Env.var("SCENE_FIXTURES") ?? ""))
+}
+pub fn init_win() -> Win { Win { selected: bloodkit.SelectionSet.new() } }
+
+pub fn on(mut data: Data, mut _win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Load => if !data.loading { data.loading = true; data.error = ""; fx.net_get("stories", data.url) },
+        .Loaded(res) => {
+            data.loading = false
+            if !has_come(res) { data.error = if res.error != "" { res.error.clone() } else { "HTTP ${res.status}" }; return }
+            try { data.stories = std.json.decode<Feed>(res.body)?.stories }
+            catch { std.json.Bad { .. } => { data.error = "The server's answer can't be read." } }
+        }
+    }
+}

@@ -18,6 +18,26 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-29: Record how the Mac app moves with `bk act --record OUT.png` and `bk look mac --record`: one picture with every
+  frame that changed and its time, JSON about it, and a movie with `--mp4`. It needs no Screen Recording permission from
+  macOS 14.4 on (#84).
+- 2026-12-29: Click and drag in the running Mac app with `bk act click` and `bk act drag`. They send real mouse events through
+  the window's hit test, so they fail and say why when something lies over the control (#84).
+- 2026-12-29: Name a control in `bk act` by a label that only one control has, and see the Mac's sidebar and toolbar in
+  `bk a11y`, with frames and state (#84).
+- 2026-12-29: Keep what was typed when `bk dev` starts the app again after a save, also in sheets and fields that come later.
+  Password and secret fields are never written, and `--reset-state` starts without any of it (#84).
+- 2026-12-29: Add the `scene-fixtures` recipe, which answers an app's requests from files in `bk look --scene` (#84).
+- 2026-12-29: Audit an app with another BloodKit with `bk audit --bloodkit DIR`, as `bk build` does (#84).
+
+### Fixed
+
+- 2026-12-29: Build Mac apps that take BloodKit from Git again, with Blood 0.0.25 and 0.0.26. Secret text areas linked Carbon
+  with inline assembly, which Blood turns off for packages from Git. They now look it up when they first need it (#84).
+- 2026-12-29: Build and audit apps with a dash in their package name (#84).
+
 ## [0.7.0] - 2026-12-29
 
 ### Upgrading from 0.6.0

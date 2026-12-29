@@ -6,12 +6,17 @@
 //   ready        written once the first whole frame is on screen
 //   error.txt    a failed build; while it is there every window shows it
 //   req, res     a question of bk_dev_ctl.py and its answer (`bk inspect`, `bk a11y`, `bk act`)
+//   refs.json    the short names (@e1) that those answers gave to what is on screen, for the app after a reload too
+//   record.*     the last recording, until bk_dev_ctl.py takes it
+//
+// bk_dev_chrome.inc has the window's own controls and the mouse, bk_dev_record.inc the recordings. Both are the Mac's.
 #import <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #else
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 #endif
 #import <errno.h>
 #import <fcntl.h>
@@ -114,7 +119,8 @@ typedef struct {
     uint64_t handle, sequence;
     NSData *tree, *outline, *routes, *scroll;
     NSString *act;
-    BOOL act_shows, busy;
+    NSDictionary *act_info; // what the answer says of a click
+    BOOL act_shows, act_holds, busy; // `act_holds` until the mouse is done
     int act_frames;
     double act_began;
 } BKDevWindow;
@@ -165,6 +171,7 @@ static void dev_reply(BKDevWindow *w, NSString *rid, NSString *error, NSData *bo
     NSMutableDictionary *head = [@{ @"id" : rid, @"ok" : @(!error), @"active" : @(active), @"frames" : @(w ? w->act_frames : 0) } mutableCopy];
     if (w) head[@"window"] = dev_id(w);
     if (error) head[@"error"] = error;
+    else if (w && w->act_info) [head addEntriesFromDictionary:w->act_info];
     NSMutableData *out = [[NSJSONSerialization dataWithJSONObject:head options:0 error:NULL] mutableCopy];
     [out appendBytes:"\n" length:1];
     if (body) [out appendData:body];
@@ -198,6 +205,8 @@ static BKDevWindow *dev_window(uint64_t handle, BOOL create) {
     return empty;
 }
 
+static NSData *dev_outline(BKDevWindow *w);
+
 void bk_dev_publish(uint64_t handle, uint32_t busy, const uint8_t *tree, size_t tree_len, const uint8_t *outline, size_t outline_len,
                     const uint8_t *routes, size_t routes_len) {
     BKDevWindow *w = dev_window(handle, NO);
@@ -213,9 +222,10 @@ void bk_dev_publish(uint64_t handle, uint32_t busy, const uint8_t *tree, size_t 
         w->routes = [NSData dataWithBytes:routes length:routes_len];
     }
     // An app that never rests must not keep the answer for ever.
-    if (!w->act || (++w->act_frames < 10 && busy)) return;
-    dev_reply(w, w->act, nil, w->act_shows ? w->outline : nil);
+    if (!w->act || w->act_holds || (++w->act_frames < 10 && busy)) return;
+    dev_reply(w, w->act, nil, w->act_shows ? dev_outline(w) : nil);
     w->act = nil;
+    w->act_info = nil;
 }
 
 uint32_t bk_dev_scroll_take(uint8_t *out, size_t cap) {
@@ -236,37 +246,281 @@ static NSString *dev_text(NSDictionary *from, NSString *key) {
     return [s isKindOfClass:NSString.class] ? s : @"";
 }
 
-/// Finds what `target` names, by its ref or by the app's id. Returns what is wrong, or nil.
-static NSString *dev_find(BKDevWindow *w, NSString *target, NSString *verb, NSDictionary **found) {
+// --- What is on screen ---
+
+/// One control or text: a node of the tree, and how input gets to it.
+@interface BKDevNode : NSObject
+@property (nonatomic, strong) NSMutableDictionary *json; // as `bk inspect` shows it
+@property (nonatomic, copy) NSString *group, *key;       // `key` stays the same as long as the control does
+@property (nonatomic, strong) NSDictionary *route;       // the event that stands for a tap or for typing, if any
+#if !TARGET_OS_IPHONE
+@property (nonatomic, strong) NSView *view;              // where a press has to land
+@property (nonatomic, strong) id item;                   // in the sidebar's list
+@property (nonatomic, assign) BOOL drawn;                // by a frame, and not a view of its own
+@property (nonatomic, copy) NSRect (^where)(void);       // what shows of it now, in the window's coordinates
+#endif
+@end
+@implementation BKDevNode
+@end
+
+// Short names, given when someone first asks. They are kept in the folder: after a reload @e4 must not be another control.
+static NSMutableDictionary<NSString *, NSNumber *> *g_refs;
+static BOOL g_refs_new;
+
+static void dev_load_refs(void) {
+    struct stat st;
+    int fd = dev_open_file("refs.json", O_RDONLY, &st);
+    NSData *d = fd >= 0 ? dev_read(fd, st.st_size) : nil;
+    if (fd >= 0) close(fd);
+    id old = d ? [NSJSONSerialization JSONObjectWithData:d options:NSJSONReadingMutableContainers error:NULL] : nil;
+    g_refs = [old isKindOfClass:NSMutableDictionary.class] ? old : [NSMutableDictionary dictionary];
+}
+
+static NSString *dev_ref(BKDevWindow *w, NSString *key) {
+    if (!g_refs) dev_load_refs();
+    key = [NSString stringWithFormat:@"%@/%@", dev_id(w), key];
+    NSNumber *n = g_refs[key];
+    if (![n isKindOfClass:NSNumber.class]) {
+        g_refs[key] = n = @(g_refs.count + 1);
+        g_refs_new = YES;
+    }
+    return [NSString stringWithFormat:@"@e%@", n];
+}
+
+static void dev_save_refs(void) {
+    if (!g_refs_new) return;
+    g_refs_new = NO;
+    NSData *d = [NSJSONSerialization dataWithJSONObject:g_refs options:0 error:NULL];
+    dev_replace("refs.json", d.bytes, d.length);
+}
+
+#if !TARGET_OS_IPHONE
+/// "button "Save" (@e4)"
+static NSString *dev_say(BKDevNode *n) {
+    NSString *label = dev_text(n.json, @"label"), *nid = dev_text(n.json, @"id");
+    return [NSString stringWithFormat:@"%@ \"%@\" (%@)", dev_text(n.json, @"role"), label.length ? label : nid, dev_text(n.json, @"ref")];
+}
+
+#include "bk_dev_chrome.inc"
+#endif
+
+/// All that is on screen, in order. `tree` becomes what `bk inspect` shows, or stays nil when nothing was added to `w->tree`.
+static NSArray<BKDevNode *> *dev_nodes(BKDevWindow *w, NSMutableDictionary **tree) {
+    NSMutableDictionary *all = w->tree ? [NSJSONSerialization JSONObjectWithData:w->tree options:NSJSONReadingMutableContainers error:NULL] : nil;
     NSArray<NSDictionary *> *routes = w->routes ? [NSJSONSerialization JSONObjectWithData:w->routes options:0 error:NULL] : nil;
-    NSMutableArray<NSDictionary *> *hits = [NSMutableArray array];
-    NSDictionary *other = nil;
+    NSMutableDictionary<NSString *, NSDictionary *> *route = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSString *> *names = [NSMutableDictionary dictionary];
     for (NSDictionary *r in routes) {
-        if ([r[@"ref"] isEqual:target]) { // no two have the same
-            hits = [@[ r ] mutableCopy];
-            break;
+        if ([r[@"verb"] isEqual:@"name"]) names[r[@"a"]] = r[@"id"]; else route[dev_text(r, @"ref")] = r;
+    }
+    NSMutableArray<BKDevNode *> *nodes = [NSMutableArray array];
+    BOOL grouped = [all[@"groups"] isKindOfClass:NSArray.class];
+    for (NSDictionary *g in grouped ? all[@"groups"] : nil) {
+        for (NSMutableDictionary *json in g[@"nodes"]) {
+            BKDevNode *n = [BKDevNode new];
+            n.json = json;
+            n.group = dev_text(g, @"name");
+            n.key = dev_text(json, @"ref");
+            n.route = route[n.key];
+            [nodes addObject:n];
+            [route removeObjectForKey:n.key];
         }
-        if (![r[@"id"] isEqual:target]) continue;
-        if ([r[@"verb"] isEqual:verb]) [hits addObject:r]; else other = r;
     }
+    // Every route has its node. A tree without groups is a test's
+    for (NSDictionary *r in grouped ? nil : routes) {
+        NSString *key = dev_text(r, @"ref").length ? r[@"ref"] : dev_text(r, @"id");
+        BKDevNode *n = [BKDevNode new];
+        n.json = [@{ @"ref" : key, @"id" : dev_text(r, @"id"), @"role" : @"control", @"label" : @"", @"enabled" : r[@"enabled"] } mutableCopy];
+        n.key = key;
+        n.route = r;
+        [nodes addObject:n];
+    }
+#if !TARGET_OS_IPHONE
+    BkWindowSlot *slot = bk_slot_get(w->handle);
+    if (grouped && slot) dev_add_native(slot, all, names, nodes);
+#endif
+    for (BKDevNode *n in nodes) if (n.key.length) n.json[@"ref"] = dev_ref(w, n.key);
+    dev_save_refs();
+    if (!grouped || !tree) return nodes;
+    NSMutableArray *groups = [NSMutableArray array];
+    for (BKDevNode *n in nodes) {
+        NSMutableDictionary *g = nil;
+        for (NSMutableDictionary *o in groups) if ([o[@"name"] isEqual:n.group]) g = o;
+        if (!g) [groups addObject:g = [@{ @"name" : n.group, @"nodes" : [NSMutableArray array] } mutableCopy]];
+        [g[@"nodes"] addObject:n.json];
+    }
+    all[@"groups"] = groups;
+    *tree = all;
+    return nodes;
+}
+
+static NSData *dev_tree(BKDevWindow *w) {
+    NSMutableDictionary *tree = nil;
+    dev_nodes(w, &tree);
+    return tree ? [NSJSONSerialization dataWithJSONObject:tree options:0 error:NULL] : w->tree;
+}
+
+/// One line of the outline, as dev_outline in dev_hooks.blood.in writes it.
+static NSString *dev_line(BKDevNode *n) {
+    NSMutableString *out = [NSMutableString stringWithFormat:@"    - %@", dev_text(n.json, @"role")];
+    NSString *(^quoted)(NSString *) = ^(NSString *s) {
+        NSData *d = [NSJSONSerialization dataWithJSONObject:s options:NSJSONWritingFragmentsAllowed | NSJSONWritingWithoutEscapingSlashes error:NULL];
+        return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    };
+    if (dev_text(n.json, @"label").length) [out appendFormat:@" %@", quoted(n.json[@"label"])];
+    if ([n.json[@"pinned"] boolValue]) [out appendString:@" [pinned]"];
+    if (n.json[@"expanded"]) [out appendString:[n.json[@"expanded"] boolValue] ? @" [expanded]" : @" [collapsed]"];
+    if ([n.json[@"selected"] boolValue]) [out appendString:@" [selected]"];
+    if (![n.json[@"enabled"] boolValue]) [out appendString:@" [disabled]"];
+    [out appendFormat:@" [ref=%@]", dev_text(n.json, @"ref")];
+    if (dev_text(n.json, @"value").length) [out appendFormat:@": %@", quoted(n.json[@"value"])];
+    return out;
+}
+
+/// The frame's own outline with the short refs, and the window's own controls before the page.
+static NSData *dev_outline(BKDevWindow *w) {
+    NSString *drawn = w->outline ? [[NSString alloc] initWithData:w->outline encoding:NSUTF8StringEncoding] : nil;
+    NSArray<BKDevNode *> *nodes = dev_nodes(w, NULL);
+    if (!drawn.length || !nodes.count) return w->outline;
+    NSMutableDictionary<NSString *, NSString *> *ref = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array], *bar = [NSMutableArray array], *side = [NSMutableArray array];
+    for (BKDevNode *n in nodes) {
+        if (n.route) ref[[NSString stringWithFormat:@"[ref=%@]", n.key]] = [NSString stringWithFormat:@"[ref=%@]", dev_text(n.json, @"ref")];
+        if ([n.group isEqual:@"sidebar"]) [side addObject:dev_line(n)];
+        else if ([n.group isEqual:@"toolbar"]) [bar addObject:dev_line(n)];
+    }
+#if TARGET_OS_IPHONE
+    [bar removeAllObjects];
+#endif
+    BOOL skips = NO;
+    for (NSString *line in [drawn componentsSeparatedByString:@"\n"]) {
+        BOOL heading = [line hasPrefix:@"  - "];
+        if (heading) skips = bar.count && [line isEqual:@"  - toolbar:"]; // it comes with what the window added
+        if (skips) continue;
+        // The state is after the label, and a label may say anything: only the last one on the line is the ref
+        NSRange at = [line rangeOfString:@" [ref=n" options:NSBackwardsSearch];
+        NSRange end = at.location == NSNotFound ? at : [line rangeOfString:@"]" options:0 range:NSMakeRange(at.location, line.length - at.location)];
+        NSString *new = end.location == NSNotFound ? nil : ref[[line substringWithRange:NSMakeRange(at.location + 1, end.location - at.location)]];
+        [lines addObject:new ? [line stringByReplacingCharactersInRange:NSMakeRange(at.location + 1, end.location - at.location) withString:new] : line];
+        if (lines.count != 1) continue; // the window's own line
+        if (side.count) [lines addObjectsFromArray:[@[ @"  - sidebar:" ] arrayByAddingObjectsFromArray:side]];
+        if (bar.count) [lines addObjectsFromArray:[@[ @"  - toolbar:" ] arrayByAddingObjectsFromArray:bar]];
+    }
+    return [[lines componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+/// Whether `bk act` can do `verb` to it.
+static BOOL dev_takes(BKDevNode *n, NSString *verb) {
+#if !TARGET_OS_IPHONE
+    if ([verb isEqual:@"click"] || [verb isEqual:@"drag"]) return n.where != nil;
+    if ([verb isEqual:@"tap"] && !n.route) return n.where != nil; // the window's own: a tap on it is a click
+#endif
+    return [n.route[@"verb"] isEqual:verb];
+}
+
+/// Finds what `target` names: a ref, or else an id, or else a label that only one control has. Returns what is wrong, or nil.
+static NSString *dev_find(NSArray<BKDevNode *> *nodes, NSString *target, NSString *verb, BKDevNode **found) {
+    NSMutableArray<BKDevNode *> *hits = [NSMutableArray array];
+    BKDevNode *other = nil;
+    NSString *by = @"id";
+    for (BKDevNode *n in nodes) {
+        if (!n.key.length || !([n.json[@"ref"] isEqual:target] || (n.route && [n.key isEqual:target]))) continue;
+        [hits addObject:n]; // no two have the same
+        break;
+    }
+    for (BKDevNode *n in hits.count ? nil : nodes) {
+        if (!n.key.length || !target.length || ![n.json[@"id"] isEqual:target]) continue;
+        if (dev_takes(n, verb)) [hits addObject:n]; else other = other ?: n;
+    }
+    if (!hits.count && other) [hits addObject:other];
+    // Every control that can be used and is called so counts, also one that takes other input: a guess would be worse than a question
+    for (int loose = 0; loose < 2 && !hits.count && target.length; loose++) {
+        by = @"label";
+        for (BKDevNode *n in nodes) {
+            NSString *label = dev_text(n.json, @"label");
+            if (!n.key.length || !label.length) continue;
+            if (loose ? [label caseInsensitiveCompare:target] != NSOrderedSame : ![label isEqual:target]) continue;
+            if ([n.json[@"enabled"] boolValue]) [hits addObject:n]; else other = other ?: n;
+        }
+    }
+    if (!hits.count && other) [hits addObject:other];
     if (hits.count > 1) {
-        return [NSString stringWithFormat:@"\"%@\" is the id of several controls. Use a ref: %@", target,
-                                          [[hits valueForKey:@"ref"] componentsJoinedByString:@", "]];
+        NSMutableArray *names = [NSMutableArray array];
+        for (BKDevNode *n in hits) {
+            [names addObject:[NSString stringWithFormat:@"%@ %@ id=\"%@\" in %@", dev_text(n.json, @"ref"), dev_text(n.json, @"role"), dev_text(n.json, @"id"), n.group ?: @"the window"]];
+        }
+        return [NSString stringWithFormat:@"\"%@\" is the %@ of several controls. Use a ref: %@", target, by, [names componentsJoinedByString:@"; "]];
     }
-    NSDictionary *hit = hits.firstObject ?: other;
-    if (!hit) return [NSString stringWithFormat:@"nothing on screen that takes input has the id or ref \"%@\". See bk a11y", target];
-    if (![hit[@"verb"] isEqual:verb]) return [NSString stringWithFormat:@"\"%@\" doesn't take %@", target, verb];
-    if (![hit[@"enabled"] boolValue]) return [NSString stringWithFormat:@"\"%@\" is disabled", target];
+    BKDevNode *hit = hits.firstObject;
+    if (!hit) return [NSString stringWithFormat:@"nothing on screen that takes input has the ref, id or label \"%@\". See bk a11y", target];
+    if (!dev_takes(hit, verb)) return [NSString stringWithFormat:@"\"%@\" doesn't take %@", target, verb];
+    if (![hit.json[@"enabled"] boolValue]) return [NSString stringWithFormat:@"\"%@\" is disabled", target];
     *found = hit;
     return nil;
 }
 
+#if !TARGET_OS_IPHONE
+static NSDictionary *dev_brief(BKDevNode *n) {
+    return @{ @"ref" : dev_text(n.json, @"ref"), @"id" : dev_text(n.json, @"id"), @"role" : dev_text(n.json, @"role"), @"label" : dev_text(n.json, @"label") };
+}
+
+/// The answer of a click or a drag comes with the next frame, or now if it failed.
+static void dev_act_done(uint64_t handle, NSString *rid, NSString *error, NSDictionary *info) {
+    BKDevWindow *w = dev_window(handle, NO);
+    if (!w || ![w->act isEqual:rid]) return;
+    w->act_holds = NO;
+    w->act_frames = 0;
+    w->act_info = info;
+    if (error) {
+        dev_reply(w, rid, error, nil);
+        w->act = nil;
+        w->act_info = nil;
+        return;
+    }
+    bk_app_wake_window(handle);
+}
+
+/// Moves and presses the mouse. It runs out of the main queue's own turn, for AppKit may follow the mouse in a loop in here.
+static void dev_act_mouse(uint64_t handle, NSString *rid, BKDevNode *n, BKDevNode *to, NSDictionary *req) {
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ @autoreleasepool {
+        if (to) {
+            NSString *error = dev_drag(n, to, dev_text(req, @"at"), ^(NSString *failed, NSString *over) {
+                dev_act_done(handle, rid, failed, @{ @"target" : dev_brief(n), @"to" : dev_brief(to), @"hit" : over ?: @"" });
+            });
+            if (error) dev_act_done(handle, rid, error, nil);
+            return;
+        }
+        NSPoint p = NSZeroPoint;
+        NSString *error = dev_aim(n, 0.5, &p);
+        NSWindow *win = n.view.window;
+        NSView *hit = error ? nil : dev_hit(win, p);
+        if (!error) error = dev_missed(n, p, hit);
+        if (error) return dev_act_done(handle, rid, error, nil);
+        NSArray *at = dev_frame((NSView *)bk_slot_get(handle)->canvas, NSMakeRect(p.x, p.y, 0.5, 0.5));
+        dev_click(win, p, [req[@"right"] isEqual:@YES], [req[@"double"] isEqual:@YES]);
+        NSMutableDictionary *info = [@{ @"target" : dev_brief(n), @"hit" : NSStringFromClass(hit.class), @"at" : at.count ? @[ at[0], at[1] ] : @[] } mutableCopy];
+        if (g_menu.count) info[@"menu"] = [g_menu copy];
+        g_menu = nil;
+        dev_act_done(handle, rid, nil, info);
+    } });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
+#include "bk_dev_record.inc"
+#endif
+
 /// Puts the input among the events of the window, where VoiceOver's and the keyboard's go too. Nothing becomes active or key.
 static NSString *dev_act(BKDevWindow *w, NSString *rid, NSDictionary *req) {
-    if (w->act && CACurrentMediaTime() - w->act_began < 2.0) return @"the app still works on another bk act";
+    if (w->act && CACurrentMediaTime() - w->act_began < (w->act_holds ? 10.0 : 2.0)) return @"the app still works on another bk act";
     BkWindowSlot *slot = bk_slot_get(w->handle);
     if (!slot) return @"the app has no window";
     NSString *verb = dev_text(req, @"verb"), *target = dev_text(req, @"target");
+    BOOL drags = [verb isEqual:@"drag"], mouse = drags || [verb isEqual:@"click"];
+#if TARGET_OS_IPHONE
+    if (mouse) return @"click and drag are the Mac's mouse. Use tap";
+#endif
+    BKDevNode *n = nil, *to = nil;
+    BkEvent ev = {0};
     if ([verb isEqual:@"scroll"]) {
         NSArray *lists = [[NSJSONSerialization JSONObjectWithData:w->tree options:0 error:NULL] valueForKeyPath:@"lists.id"];
         if (![lists containsObject:target]) return [NSString stringWithFormat:@"no list on screen has the id \"%@\"", target];
@@ -274,10 +528,12 @@ static NSString *dev_act(BKDevWindow *w, NSString *rid, NSDictionary *req) {
         if (![row isKindOfClass:NSNumber.class] || ![by isKindOfClass:NSNumber.class]) return @"scroll needs a row or a distance";
         w->scroll = [NSJSONSerialization dataWithJSONObject:@{ @"id" : target, @"row" : @(row.longLongValue), @"by" : by } options:0 error:NULL];
     } else {
-        NSDictionary *r = nil;
-        NSString *error = dev_find(w, target, verb, &r);
+        NSArray<BKDevNode *> *nodes = dev_nodes(w, NULL);
+        NSString *error = dev_find(nodes, target, verb, &n);
+        if (!error && drags) error = dev_find(nodes, dev_text(req, @"to"), verb, &to);
         if (error) return error;
-        BkEvent ev = {0};
+        mouse = mouse || !n.route;
+        NSDictionary *r = n.route;
         ev.kind = [r[@"kind"] unsignedIntValue];
         ev.a = [r[@"a"] unsignedIntValue];
         ev.b = [r[@"b"] unsignedIntValue];
@@ -295,13 +551,42 @@ static NSString *dev_act(BKDevWindow *w, NSString *rid, NSDictionary *req) {
                 ev.kind = ev.kind == BK_EV_NATIVE_TEXT_CHANGED ? BK_EV_NATIVE_TEXT_SUBMITTED : BK_EV_HOSTED_SEARCH_SUBMITTED;
             }
         }
-        bk_slot_push_event(slot, ev);
     }
     w->act = rid;
+    w->act_info = nil;
     w->act_shows = [req[@"show"] isEqual:@YES];
+    w->act_holds = mouse;
     w->act_frames = 0;
     w->act_began = CACurrentMediaTime();
+#if !TARGET_OS_IPHONE
+    dev_record_mark(n ? [NSString stringWithFormat:@"%@ %@", verb, dev_text(n.json, @"label").length ? dev_text(n.json, @"label") : target] : verb);
+    if (mouse) {
+        dev_act_mouse(w->handle, rid, n, to, req);
+        return nil;
+    }
+#endif
+    if (n) bk_slot_push_event(slot, ev);
     bk_app_wake_window(w->handle);
+    return nil;
+}
+
+/// The loop is about to end the app. The answer comes after the next frame, which writes down what was typed last.
+static NSString *dev_flush(NSString *rid) {
+    BKDevWindow *first = NULL; // the one whose state is kept
+    for (unsigned i = 0; i < 32; i++) {
+        BKDevWindow *w = &g_windows[i];
+        BkWindowSlot *slot = w->tree ? bk_slot_get(w->handle) : NULL;
+        if (!slot || slot->style_mode == BK_WIN_HEADLESS || slot->style_mode == BK_WIN_SETTINGS) continue;
+        if (!first || w->sequence < first->sequence) first = w;
+    }
+    if (!first) return @"the app has drawn nothing yet";
+    if (first->act) return @"the app still works on a bk act";
+    first->act = rid;
+    first->act_info = nil;
+    first->act_shows = first->act_holds = NO;
+    first->act_frames = 0;
+    first->act_began = CACurrentMediaTime();
+    bk_app_wake_window(first->handle);
     return nil;
 }
 
@@ -350,8 +635,8 @@ static void dev_request(void) {
             NSMutableDictionary *info = [@{@"id":dev_id(w), @"key":@(key), @"main":@(main), @"busy":@(w->busy),
                 @"kind":settings ? @"settings" : panel ? @"panel" : @"document",
                 @"page":dev_text(tree, @"page"), @"sheet":dev_text(tree, @"sheet")} mutableCopy];
-            if (inspect && tree) info[@"tree"] = tree;
-            if (outline) info[@"outline"] = [[NSString alloc] initWithData:w->outline encoding:NSUTF8StringEncoding] ?: @"";
+            if (inspect && tree) info[@"tree"] = [NSJSONSerialization JSONObjectWithData:dev_tree(w) options:0 error:NULL];
+            if (outline) info[@"outline"] = [[NSString alloc] initWithData:dev_outline(w) encoding:NSUTF8StringEncoding] ?: @"";
             [entries addObject:info];
             continue;
         }
@@ -365,9 +650,21 @@ static void dev_request(void) {
         return dev_answer(rid, nil, [NSJSONSerialization dataWithJSONObject:@{@"windows":entries} options:0 error:NULL]);
     if (timeline && (chosen || all || !selector.length))
         return dev_answer(rid, nil, dev_timeline(chosen ? dev_id(chosen) : nil, [args[@"wasted"] boolValue]));
+    if ([op isEqual:@"flush"]) {
+        error = dev_flush(rid);
+        if (error) dev_answer(rid, error, nil);
+        return;
+    }
+    if ([op isEqual:@"record"]) {
+#if TARGET_OS_IPHONE
+        return dev_answer(rid, @"record is for the Mac's windows. For a simulator use xcrun simctl io booted recordVideo", nil);
+#else
+        return dev_record_request(rid, req, chosen ? bk_slot_get(chosen->handle)->window : nil);
+#endif
+    }
     if (!chosen) error = selector.length ? @"no such window" : @"the app has drawn nothing yet";
-    else if (inspect) return dev_reply(chosen, rid, nil, chosen->tree);
-    else if (outline) return dev_reply(chosen, rid, nil, chosen->outline);
+    else if (inspect) return dev_reply(chosen, rid, nil, dev_tree(chosen));
+    else if (outline) return dev_reply(chosen, rid, nil, dev_outline(chosen));
     else if ([op isEqual:@"act"]) error = dev_act(chosen, rid, req);
     else error = @"this app doesn't know that request. Restart bk dev";
     if (error) dev_reply(chosen, rid, error, nil);
@@ -644,6 +941,9 @@ __attribute__((constructor)) static void dev_start(void) {
     watch = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)g_dir, DISPATCH_VNODE_WRITE, dispatch_get_main_queue());
     dispatch_source_set_event_handler(watch, ^{ @autoreleasepool { dev_request(); } });
     dispatch_resume(watch);
+#if !TARGET_OS_IPHONE
+    dispatch_async(dispatch_get_main_queue(), ^{ dev_record_launch(); });
+#endif
     timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 150 * NSEC_PER_MSEC, 30 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timer, ^{ @autoreleasepool { dev_tick(); } });

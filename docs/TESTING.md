@@ -20,7 +20,7 @@ export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
 ```
 
 `bk check`, `bk test`, `bk lint` and `bk doctor` take `--json` for one machine-readable report. While `./bin/bk dev`
-runs, `./bin/bk a11y`, `./bin/bk inspect` and `./bin/bk act` read and drive the app through the dev control plane.
+runs, `./bin/bk a11y`, `./bin/bk inspect` and `./bin/bk act` read and drive the app: see [Drive a running app](#drive-a-running-app).
 
 The repository defaults to `examples/rows100k` for `./bin/bk build` and `./bin/bk run`. Pass `--app`, `--name`, and
 `--bundle-id` for a different example (`examples/log` or `examples/player`). For `./bin/bk dev` inside the repository,
@@ -135,6 +135,70 @@ Differentiate Without Color and the largest text. Its rules add `pseudo-truncate
 positions as the renderer does, so `rtl-unmirrored` and `rtl-bidi` mean that a canvas mirrored itself as well. Bars and
 text shaping are UIKit's and AppKit's, so look at those on a simulator too. `bk audit --stress` turns on all five axes.
 
+## Drive a running app
+
+`./bin/bk dev mac` keeps the app running behind your windows. From another shell in the same folder:
+
+```sh
+./bin/bk a11y                                      # an outline of the screen, with a ref for each control
+./bin/bk act click "Today"                         # a real press of the mouse in the middle of it (Mac)
+./bin/bk act click Groceries --right               # opens the context menu, prints it and closes it again. Or --double
+./bin/bk act drag Travel Scheduled --before        # pin, unpin, reorder, put in a folder (Mac)
+./bin/bk act type "Search library" rust            # tap, type and scroll also work on iOS
+./bin/bk act --record out.png click "Toggle Inspector"   # and a picture of each frame that it changed (Mac)
+```
+
+**What it sees.** The controls that BloodKit draws, the native fields over them, and on the Mac AppKit's own sidebar and toolbar:
+rows, pinned cards, folders and their triangles, sections, the button at the bottom, toolbar buttons, the inspector's tabs, and the
+buttons that show and hide the sidebar and the inspector. `bk a11y --json` gives `app`, `page`, `path`, `sheet`, `width`, `height`
+and `nodes`. Each node has `ref`, `id`, `role`, `label`, `value` if it has one, `frame` (`[x, y, width, height]` in points from the
+top left of the window), `enabled`, `selected`, `focused` and `group` (such as `sidebar`, `toolbar`, `content`, `inspector`).
+`expanded` and `pinned` are there where they mean something. A ref stays with its control for as long as `bk dev` runs.
+
+**Naming a control.** A ref (`@e4`) comes first, then an ID, then a label. A label counts if exactly one control on screen that takes
+input has it, in the same case or else in any. If more have it, the command fails and lists them:
+
+```text
+bk: "Save" is the label of several controls. Use a ref: @e29 button id="save" in content; @e30 button id="save_copy" in content
+```
+
+**Clicks and drags** are mouse events of AppKit that go through the window's own hit test. So a click fails if something lies over the
+control or a sheet is open, and says what is in the way. The pointer doesn't move and the app stays behind. `tap` sends the
+control's action without the hit test. `drag` ends on the target; `--before` and `--after` end at its edge. `nav/pinned` or `Pinned` is
+the place for pinned cards, and a folder takes a row in. It works on the sidebar and on lists that can be reordered.
+
+**Recordings.** `--record OUT.png` puts every frame that differs from the one before in one picture, in order, each with its time
+since the action (`+0 ms`, `+16 ms`, ...). It ends when nothing has moved for a moment. `--mp4 [FILE.mp4]` writes a movie too. The
+command prints JSON:
+
+| Key | Meaning |
+|---|---|
+| `sheet_path`, `mp4_path` | The files. `mp4_path` only with `--mp4` |
+| `capture_mode` | `sck`, `broker` or `window-backing`, see below |
+| `note` | Always there with the last two, with the reason, and on stderr too: macOS 14.0 to 14.3, a locked screen, or a stream that macOS refuses, stops or leaves blank |
+| `frames_captured`, `frames_changed`, `frames_shown` | All frames, those that differ from the one before, and those in the picture: the one before the action and the changed ones, evenly thinned out if they are too many |
+| `duration_ms`, `last_change_ms` | How long it recorded, and when the last change was |
+| `action` | `verb`, `target`, where the click went (`at`) and which view got it (`hit`) |
+
+The first of these that works makes the recording:
+
+1. `sck`: the app records its own window with ScreenCaptureKit, up to 60 times a second and also behind other windows. From macOS
+   14.4 on that needs no Screen Recording permission.
+2. `broker`: a capture broker of this Mac that has the permission, if its socket `/tmp/blood-visual.sock` is yours alone and
+   `~/.local/bin/blood-visual` is there. About 30 frames a second in a compressed movie, and it takes 5 to 10 seconds. It can't
+   record how an app starts.
+3. `window-backing`: the app takes pictures of its window's own memory. Frames can be missing.
+
+A frame of nothing but black, or of the one grey that macOS 27 gives without the permission, is only taken if the window really
+looks like that. If every way gives only such frames, the command fails and writes no picture. `BK_RECORD_CAPTURE=sck`, `broker` or
+`window` before `bk act` or `bk look` allows that way alone, and `BK_VISUAL_BROKER=0` leaves the broker out. The picture that floats
+under the pointer in a drag belongs to macOS and isn't in a recording. While a window is recorded, macOS may show a sign in the
+place of its three buttons.
+
+**After a save**, the new app shows the same page with the same scroll positions, and what was typed and not yet sent is back in its
+fields: pages, inspectors and sheets, also when a field comes later or its sheet is opened later. Password and secret fields are
+never written to disk. An app that empties or changes a field keeps its say. `bk dev --reset-state` starts without any of it.
+
 ## Look at an app
 
 ```sh
@@ -154,6 +218,14 @@ be given back, it tries again as it ends and exits with an error. One look runs 
 `bk look mac` needs no simulator: it puts a narrow and a wide window, light and dark, in `build/look/contact-sheet-mac.png`.
 The app runs behind the other windows with an empty home folder, and the command fails if it ever becomes the active app.
 With `--baseline DIR` the first run stores its pictures there, and the next ones print how many pixels changed and where.
+
+`bk look mac --record [SECS]` shows how the app moves instead: every frame that changes while it starts, in
+`build/look/motion-mac.png`, with the JSON of [Recordings](#drive-a-running-app) and `scene`. It stops when nothing moves, so name a
+number of seconds if something comes later, such as an answer from a server. `--act 'click "Toggle Inspector"'` records that instead
+of the start. It can repeat, and the JSON then has `actions`.
+
+A scene looks the same every time if its data does. `./bin/bk recipe show scene-fixtures` is an app that reads the answers to its
+requests from files while `BK_LOOK_SCENE` is set, and asks its server otherwise. Nothing is patched for it.
 
 ```sh
 ./bin/bk audit --app examples/log          # layout and accessibility faults, no window and no simulator
@@ -186,6 +258,9 @@ python3 scripts/test-r4-p1-toolchain.py
 
 # "platforms" in bk.json, and an upgrade that stops at its conflicts: --continue, --abort and --take-upstream. No window. Also in CI
 python3 scripts/test-v070-polish.py         # `platforms` or `upgrade` runs one half
+
+# bk act: labels, recordings, equal and blank frames, the JSON and its notes, and the scene recipe. Opens small windows behind the others. Also in CI
+python3 scripts/test-v080-agent-dx.py       # --only labels,record,capture,frames,cli,recipe runs some of it
 
 # A new app with an accent, background audio and the SQLite recipe: audit, scorecard and lint. Builds for Mac and iOS
 python3 scripts/test-gauntlet-p0-cli.py
@@ -256,6 +331,7 @@ python3 scripts/test-gauntlet-p0-cli.py
 ./scripts/test-dev-host-dirfd.sh       # Headless dev host directory swaps, symlinks, state saves and control-plane requests
 ./scripts/test-dev-loop.sh
 ./scripts/test-dev-git.sh              # An app that takes BloodKit from Git
+./scripts/test-v080-record-and-act.sh  # Clicks, drags, recordings and typed drafts in a real Mac app. Or one part: act, drafts or look. Also in CI
 ```
 
 - The Catalyst host test adds two pages to a wide split detail. It also opens three pages from a compact root,
