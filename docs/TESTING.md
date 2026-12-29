@@ -12,11 +12,15 @@ export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
 ## Main check suites
 
 ```sh
+./bin/bk lint               # Blood and BloodKit diagnostics, including SF Symbol names
 ./bin/bk check              # Type checks, unit tests, native hosts (all 3 SDKs), shaders, text wrapping, dev host (no windows)
 ./bin/bk check --mac        # Background AppKit windows and pixel tests
 ./bin/bk check --ios        # iOS build cache and UIKit host tests on this Mac
 ./bin/bk check --all        # All three groups, without a simulator
 ```
+
+`bk check`, `bk test`, `bk lint` and `bk doctor` take `--json` for one machine-readable report. While `./bin/bk dev`
+runs, `./bin/bk a11y`, `./bin/bk inspect` and `./bin/bk act` read and drive the app through the dev control plane.
 
 The repository defaults to `examples/rows100k` for `./bin/bk build` and `./bin/bk run`. Pass `--app`, `--name`, and
 `--bundle-id` for a different example (`examples/log` or `examples/player`). For `./bin/bk dev` inside the repository,
@@ -130,6 +134,9 @@ names. Keep what they need from the environment in `Data` or `Win`.
 Run these from the repository root. For UIKit tests marked `--mac`, omit the flag to target a booted iOS Simulator.
 
 ```sh
+# bk api and bk lint in a throwaway workspace, no windows
+./scripts/test-api-lint.py                  # Member index parity, lint fixtures and JSON diagnostics
+
 # Local Git dependency, no windows or remote repository
 ./scripts/test-git-consumer.sh              # Pinned workspace Blood toolchain
 ./scripts/test-git-consumer.sh <version>    # Another installed Blood version
@@ -181,7 +188,7 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-now-playing.sh          # The iPhone's full player, with UIKit on this Mac
 
 # Dev loop (use --skip-ios without a simulator)
-./scripts/test-dev-host-dirfd.sh       # Headless dev host directory swaps, symlinks and concurrent state saves
+./scripts/test-dev-host-dirfd.sh       # Headless dev host directory swaps, symlinks, state saves and control-plane requests
 ./scripts/test-dev-loop.sh
 ./scripts/test-dev-git.sh              # An app that takes BloodKit from Git
 ```

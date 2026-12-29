@@ -5,6 +5,7 @@
 //   state.json   what the app keeps over a reload (see dev_hooks.blood.in)
 //   ready        written once the first whole frame is on screen
 //   error.txt    a failed build; while it is there every window shows it
+//   req, res     a question of bk_dev_ctl.py and its answer (`bk inspect`, `bk a11y`, `bk act`)
 #import <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
@@ -17,7 +18,7 @@
 #import <signal.h>
 #import <sys/stat.h>
 #import <unistd.h>
-#import "bloodkit_abi.h"
+#import "bloodkit_internal.h"
 
 // The build scripts look for this in a finished app and refuse to ship one that has it.
 const char bk_dev_marker[] __attribute__((used)) = "__bk_dev_build__";
@@ -109,6 +110,147 @@ void bk_dev_state_write(const uint8_t *json, size_t len) {
 
 void bk_dev_log(const uint8_t *line, size_t len) {
     fprintf(stderr, "%.*s\n", (int)len, (const char *)line);
+}
+
+// --- bk inspect, bk a11y, bk act ---
+
+// What the last frame showed, as the Blood side wrote it (`dev_publish`).
+static NSData *g_tree, *g_outline, *g_routes, *g_scroll;
+static uint64_t g_handle;
+// The `bk act` that waits for the frame that heard it.
+static NSString *g_act;
+static BOOL g_act_shows;
+static int g_act_frames; // drawn for it, also those on the way to rest
+static double g_act_began;
+
+/// `res` is one line of JSON and then what was asked for, as it is.
+static void dev_answer(NSString *rid, NSString *error, NSData *body) {
+#if TARGET_OS_IPHONE
+    BOOL active = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+#else
+    BOOL active = NSApp.isActive || NSApp.keyWindow != nil; // must never come from `bk act`
+#endif
+    NSMutableDictionary *head = [@{ @"id" : rid, @"ok" : @(!error), @"active" : @(active), @"frames" : @(g_act_frames) } mutableCopy];
+    if (error) head[@"error"] = error;
+    NSMutableData *out = [[NSJSONSerialization dataWithJSONObject:head options:0 error:NULL] mutableCopy];
+    [out appendBytes:"\n" length:1];
+    if (body) [out appendData:body];
+    dev_replace("res", out.bytes, out.length);
+}
+
+void bk_dev_publish(uint64_t handle, uint32_t busy, const uint8_t *tree, size_t tree_len, const uint8_t *outline, size_t outline_len,
+                    const uint8_t *routes, size_t routes_len) {
+    g_handle = handle;
+    if (tree_len) { // else it is as before
+        g_tree = [NSData dataWithBytes:tree length:tree_len];
+        g_outline = [NSData dataWithBytes:outline length:outline_len];
+        g_routes = [NSData dataWithBytes:routes length:routes_len];
+    }
+    // An app that never rests must not keep the answer for ever.
+    if (!g_act || (++g_act_frames < 10 && busy)) return;
+    dev_answer(g_act, nil, g_act_shows ? g_outline : nil);
+    g_act = nil;
+}
+
+uint32_t bk_dev_scroll_take(uint8_t *out, size_t cap) {
+    NSData *d = g_scroll;
+    g_scroll = nil;
+    if (!d || d.length > cap) return 0u;
+    memcpy(out, d.bytes, d.length);
+    return (uint32_t)d.length;
+}
+
+static NSString *dev_text(NSDictionary *from, NSString *key) {
+    NSString *s = from[key];
+    return [s isKindOfClass:NSString.class] ? s : @"";
+}
+
+/// Finds what `target` names, by its ref or by the app's id. Returns what is wrong, or nil.
+static NSString *dev_find(NSString *target, NSString *verb, NSDictionary **found) {
+    NSArray<NSDictionary *> *routes = g_routes ? [NSJSONSerialization JSONObjectWithData:g_routes options:0 error:NULL] : nil;
+    NSMutableArray<NSDictionary *> *hits = [NSMutableArray array];
+    NSDictionary *other = nil;
+    for (NSDictionary *r in routes) {
+        if ([r[@"ref"] isEqual:target]) { // no two have the same
+            hits = [@[ r ] mutableCopy];
+            break;
+        }
+        if (![r[@"id"] isEqual:target]) continue;
+        if ([r[@"verb"] isEqual:verb]) [hits addObject:r]; else other = r;
+    }
+    if (hits.count > 1) {
+        return [NSString stringWithFormat:@"\"%@\" is the id of several controls. Use a ref: %@", target,
+                                          [[hits valueForKey:@"ref"] componentsJoinedByString:@", "]];
+    }
+    NSDictionary *hit = hits.firstObject ?: other;
+    if (!hit) return [NSString stringWithFormat:@"nothing on screen that takes input has the id or ref \"%@\". See bk a11y", target];
+    if (![hit[@"verb"] isEqual:verb]) return [NSString stringWithFormat:@"\"%@\" doesn't take %@", target, verb];
+    if (![hit[@"enabled"] boolValue]) return [NSString stringWithFormat:@"\"%@\" is disabled", target];
+    *found = hit;
+    return nil;
+}
+
+/// Puts the input among the events of the window, where VoiceOver's and the keyboard's go too. Nothing becomes active or key.
+static NSString *dev_act(NSString *rid, NSDictionary *req) {
+    if (g_act && CACurrentMediaTime() - g_act_began < 2.0) return @"the app still works on another bk act";
+    BkWindowSlot *slot = bk_slot_get(g_handle);
+    if (!slot) return @"the app has no window";
+    NSString *verb = dev_text(req, @"verb"), *target = dev_text(req, @"target");
+    if ([verb isEqual:@"scroll"]) {
+        NSArray *lists = [[NSJSONSerialization JSONObjectWithData:g_tree options:0 error:NULL] valueForKeyPath:@"lists.id"];
+        if (![lists containsObject:target]) return [NSString stringWithFormat:@"no list on screen has the id \"%@\"", target];
+        NSNumber *row = req[@"row"], *by = req[@"by"];
+        if (![row isKindOfClass:NSNumber.class] || ![by isKindOfClass:NSNumber.class]) return @"scroll needs a row or a distance";
+        g_scroll = [NSJSONSerialization dataWithJSONObject:@{ @"id" : target, @"row" : @(row.longLongValue), @"by" : by } options:0 error:NULL];
+    } else {
+        NSDictionary *r = nil;
+        NSString *error = dev_find(target, verb, &r);
+        if (error) return error;
+        BkEvent ev = {0};
+        ev.kind = [r[@"kind"] unsignedIntValue];
+        ev.a = [r[@"a"] unsignedIntValue];
+        ev.b = [r[@"b"] unsignedIntValue];
+        ev.c = [r[@"c"] unsignedIntValue];
+        ev.d = [r[@"d"] unsignedIntValue];
+        ev.x = (float)ev.c;
+        ev.timestamp_s = CACurrentMediaTime();
+        if ([verb isEqual:@"type"]) {
+            NSData *text = [dev_text(req, @"text") dataUsingEncoding:NSUTF8StringEncoding];
+            if (text.length) {
+                ev.text_off = bk_slot_push_native_text(slot, text.bytes, text.length, &ev.text_len);
+                if (!ev.text_off) return @"the text is too long";
+            }
+            if ([req[@"submit"] isEqual:@YES]) {
+                ev.kind = ev.kind == BK_EV_NATIVE_TEXT_CHANGED ? BK_EV_NATIVE_TEXT_SUBMITTED : BK_EV_HOSTED_SEARCH_SUBMITTED;
+            }
+        }
+        bk_slot_push_event(slot, ev);
+    }
+    g_act = rid;
+    g_act_shows = [req[@"show"] isEqual:@YES];
+    g_act_frames = 0;
+    g_act_began = CACurrentMediaTime();
+    bk_app_wake_window(g_handle);
+    return nil;
+}
+
+/// Runs when anything in the folder changed, also for the files written here.
+static void dev_request(void) {
+    struct stat st;
+    int fd = dev_open_file("req", O_RDONLY, &st);
+    if (fd < 0) return;
+    NSData *data = dev_read(fd, st.st_size);
+    close(fd);
+    unlinkat(g_dir, "req", 0);
+    NSDictionary *req = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (![req isKindOfClass:NSDictionary.class]) return;
+    NSString *rid = dev_text(req, @"id"), *op = dev_text(req, @"op"), *error = nil;
+    if (!g_tree) error = @"the app has drawn nothing yet";
+    else if ([op isEqual:@"inspect"]) return dev_answer(rid, nil, g_tree);
+    else if ([op isEqual:@"a11y"]) return dev_answer(rid, nil, g_outline);
+    else if ([op isEqual:@"act"]) error = dev_act(rid, req); // the frame answers
+    else error = @"this app doesn't know that request. Restart bk dev";
+    if (error) dev_answer(rid, error, nil);
 }
 
 // --- The build error on top of the windows ---
@@ -376,7 +518,11 @@ __attribute__((constructor)) static void dev_start(void) {
         fprintf(stderr, "BloodKit: cannot open BK_DEV_DIR '%s': %s\n", dir, strerror(errno));
         return;
     }
-    static dispatch_source_t timer;
+    unlinkat(g_dir, "req", 0); // it was for the app before this one
+    static dispatch_source_t watch, timer;
+    watch = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)g_dir, DISPATCH_VNODE_WRITE, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(watch, ^{ @autoreleasepool { dev_request(); } });
+    dispatch_resume(watch);
     timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 150 * NSEC_PER_MSEC, 30 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timer, ^{ @autoreleasepool { dev_tick(); } });

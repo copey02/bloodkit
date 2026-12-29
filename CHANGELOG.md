@@ -24,6 +24,11 @@ List only what is merged on main. Take the entry from the pull request's title.
   so app `draw` and `on` flows run and shrink on the VM without a native host.
 - 2026-12-28: Add `bk audit` for headless layout and accessibility reports, `bk look mac` for light/dark narrow/wide Mac contact
   sheets, and exact pixel diffs through `scripts/contact-sheet.m --diff`.
+- 2026-12-28: Add `bk a11y`, `bk inspect` and `bk act` to see and drive the running `bk dev` app by control id or ref
+  through the shared `BK_DEV_DIR` control plane, without taking focus.
+- 2026-12-28: Add `bk api` for the declarative member index and signatures, `bk lint` with Blood and BloodKit diagnostics
+  including CoreGlyphs SF Symbol checks, and unified `--json` reports on `bk check`, `bk test`, `bk lint` and `bk doctor`.
+  Trim `AGENTS.md` and add `docs/llms.txt`.
 
 ### Changed
 

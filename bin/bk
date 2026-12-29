@@ -35,6 +35,16 @@ Options: --app DIR, --name NAME, --bundle-id ID, --accent RRGGBB[,DARK_RRGGBB],
 Only ios: --udid SIMULATOR, --background-audio (declare the audio background mode),
           --framework NAME, --resource PATH (both can repeat)
 EOF
+        inspect|a11y|act) cat <<'EOF' ;;
+Usage: bk a11y                         What is on screen, as an outline with a ref for each control
+       bk inspect [ID|REF]             The same as JSON, with places, sizes and scroll positions
+       bk act tap ID|REF               Press a button, row, switch or tab
+       bk act type ID|REF TEXT [--submit]   Put TEXT in a field, in place of what it has
+       bk act scroll LIST ROW          Put a row at the top, counted from 0. Or --by POINTS
+They work on the app that 'bk dev' runs, which stays in the background. 'bk act' returns once the app has drawn the
+result, and with --show it prints the new outline too.
+Options: --platform mac|ios, --app PACKAGE (if several apps run)
+EOF
         build|run) cat <<'EOF' ;;
 Usage: bk build <mac|ios> [options]   Release build in the workspace's build/ folder
        bk run <mac|ios> [options]     The same, and starts it on this Mac or in the iOS simulator
@@ -114,14 +124,16 @@ These options require --export or --upload and are never implied:
   --auth-key-path FILE --auth-key-id ID --auth-issuer-id UUID
       Give all three together for an App Store Connect API key. With a key, only redacted Xcode errors are shown.
 EOF
+        api) echo "Usage: bk api [index | show Type.member ...] (try p.virtual_list)" ;;
+        lint) echo "Usage: bk lint [--json] [--strict] [--app DIR | DIR]" ;;
         test) cat <<'EOF' ;;
-Usage: bk test [package] [options of 'blood test']
+Usage: bk test [--json] [package] [options of 'blood test']
 Runs 'blood check --all-errors' and 'blood test'. In the BloodKit repository it tests the package bloodkit unless
 you name another one, and in an app the whole workspace.
   bk test -k scroll
 EOF
         check) cat <<'EOF' ;;
-Usage: bk check [--headless] [--mac] [--ios] [--all]
+Usage: bk check [--json] [--headless] [--mac] [--ios] [--all]
   --headless   the default, opens no window: blood check, blood test, the native code with clang for all three
                SDKs with warnings as errors, and whether the compiled shaders belong to their source. In the
                BloodKit repository also whether text wraps as in TextKit, and whether the native code uses an
@@ -132,7 +144,7 @@ Usage: bk check [--headless] [--mac] [--ios] [--all]
   --all        all three
 --mac and --ios are only in the BloodKit repository. Tests that need a simulator run separately.
 EOF
-        doctor) echo "Usage: bk doctor"
+        doctor) echo "Usage: bk doctor [--json]"
                 echo "Looks for Blood, Xcode, the SDKs, simulators and signing, and prints a fix for each problem." ;;
         shaders) echo "Usage: bk shaders"
                  echo "Compiles the Metal shaders for Mac, iPhone and simulator. Only needed after a change to their source."
@@ -145,11 +157,15 @@ Usage: bk <command> [arguments]
 
   bk new <Name> <bundle-id> <dir>   Make a new app for Mac, iPhone and iPad
   bk dev [mac|ios]                  Build, start, and do it again on every save
+  bk a11y | inspect | act           See and drive the app that 'bk dev' runs, without taking the focus
   bk run <mac|ios>                  Release build, then start the app
   bk look <mac|ios>                 One picture of the app in light and dark, and more sizes
   bk audit                          Find layout and accessibility faults, without a window or simulator
   bk build <mac|ios>                Release build
   bk archive ios                    Make an .xcarchive, optionally export or upload (experimental)
+  bk api [show p.virtual_list]      List declarative members or show signatures
+  bk lint [DIR]                     Blood and BloodKit diagnostics
+  --json                            Available on lint, check, test and doctor
   bk test                           Type check and unit tests
   bk check                          Every check that opens no window: types, tests, native code, shaders
   bk doctor                         Check Blood, Xcode, SDKs and simulators, with a fix for each problem
@@ -274,6 +290,16 @@ cmd_dev() {
     exec "$SCRIPTS/dev.sh" "$@"
 }
 
+cmd_ctl() {  # cmd_ctl inspect|a11y|act <arguments>
+    need_workspace; need_script bk_dev_ctl.py
+    local verb=()
+    if [[ "$1" == act ]]; then
+        case "${2:-}" in tap|type|scroll) ;; *) misuse "say tap, type or scroll after act." act ;; esac
+        verb=("$2"); set -- "$1" "${@:3}"
+    fi
+    exec /usr/bin/python3 -B "$SCRIPTS/bk_dev_ctl.py" "$1" ${verb[@]+"${verb[@]}"} --root "$ROOT" "${@:2}"
+}
+
 cmd_build() {
     local verb="$1" platform="${2:-}" own_app="" own_entry=0 device=0 flag="" local_kit="" copy="" app_at="" arg cmd
     local args=() full=()  # What was typed without --bloodkit, and the same with full paths
@@ -388,17 +414,24 @@ cmd_audit() {
     exec "$SCRIPTS/audit.sh" --app "$own_app" ${args[@]+"${args[@]}"}
 }
 
-blood_check() { (cd "$ROOT" && blood check --all-errors "$@"); }
+blood_check() { (cd "$ROOT" && blood check --all-errors ${BK_CAPTURE:+--json} "$@"); }
 
 blood_test() {
     if [[ "$IS_REPO" -eq 1 ]]; then case "${1:-}" in ""|-*) set -- bloodkit "$@" ;; esac; fi
-    (cd "$ROOT" && blood test "$@")
+    (cd "$ROOT" && blood test ${BK_CAPTURE:+--json} "$@")
 }
 
 cmd_test() {
     need_workspace; use_blood
-    blood_check
-    blood_test "$@"
+    if [[ -n "${BK_CAPTURE:-}" ]]; then
+        step "blood check" blood_check
+        [[ -z "$FAILED" ]] || return 1
+        step "blood test" blood_test "$@"
+        [[ -z "$FAILED" ]]
+    else
+        blood_check
+        blood_test "$@"
+    fi
 }
 
 cmd_doctor() {
@@ -444,19 +477,28 @@ cmd_version() {
 TMP="" ; PASSED=0 ; FAILED=""
 
 step() {  # step <name> <command...>
+    if [[ -n "${BK_CAPTURE:-}" ]]; then echo "BK_STAGE $1"; fi
     if "${@:2}"; then PASSED=$((PASSED + 1)); echo "PASS  $1"; else FAILED="$FAILED  $1"$'\n'; echo "FAIL  $1"; fi
 }
 
 clang_check() {  # clang_check <sdk> <oldest system> <host file>
     local f bad=0
-    for f in "$3" mac/bloodkit_{metal,audio,net,path,dev}.m; do
+    for f in "$3" mac/bloodkit_{metal,audio,net,path,dev}.m dev/bloodkit_dev.m; do
         xcrun --sdk "$1" clang -arch arm64 "$2" -std=c23 -fobjc-arc -O2 -Wall -Wextra -Werror -Wno-c23-extensions \
-            -I"$KIT/mac" -fsyntax-only "$KIT/$f" || bad=1
+            ${BK_CAPTURE:+-fdiagnostics-format=sarif -Wno-sarif-format-unstable} -I"$KIT/mac" -fsyntax-only "$KIT/$f" || bad=1
     done
     return "$bad"
 }
 
 clang_result() { local rc=0; wait "$1" || rc=1; cat "$TMP/$2.log"; return "$rc"; }
+
+check_shaders() {
+    "$SCRIPTS/compile-metallib.sh" --check --bloodkit-dir "$KIT" && return 0
+    if [[ -n "${BK_CAPTURE:-}" ]]; then
+        xcrun -sdk macosx metal -std=metal3.1 -c "$KIT/shaders/liquid_glass.metal" -o "$TMP/check.air" || :
+    fi
+    return 1
+}
 
 check_headless() {
     local mac sim ios example
@@ -478,7 +520,7 @@ check_headless() {
     step "native code, macosx" clang_result "$mac" mac
     step "native code, iphonesimulator" clang_result "$sim" sim
     step "native code, iphoneos" clang_result "$ios" ios
-    step "compiled shaders" "$SCRIPTS/compile-metallib.sh" --check --bloodkit-dir "$KIT"
+    step "compiled shaders" check_shaders
     if [[ "$IS_REPO" -eq 1 ]]; then
         run_script test-text-wrapping.sh
         run_script test-dev-host-dirfd.sh
@@ -551,13 +593,23 @@ CMD="$1"; shift
 case "$CMD" in
     -h|--help|help) help_for "${1:-}"; exit ;;
     --version) CMD=version ;;
-    new|dev|build|run|look|audit|archive|test|check|doctor|shaders|version) ;;
+    api|lint|new|dev|inspect|a11y|act|build|run|look|audit|archive|test|check|doctor|shaders|version) ;;
     *) misuse "there is no command '$CMD'." ;;
 esac
 for ARG in "$@"; do
+    case "$CMD:$ARG" in
+        test:--json|check:--json|doctor:--json)
+            exec /usr/bin/python3 -B "$BK_HOME/scripts/diagnostics.py" "$BK_HOME/bin/bk" "$CMD" "$@" ;;
+    esac
     case "$ARG" in -h|--help) help_for "$CMD"; exit ;; esac
 done
 case "$CMD" in
+    api|lint)
+        need_workspace; use_blood
+        cd "$ROOT"
+        export BK_KIT="$KIT"
+        exec /usr/bin/python3 -B "$BK_HOME/scripts/bk_$CMD.py" "$@" ;;
+    inspect|a11y|act) cmd_ctl "$CMD" "$@" ;;
     build|run|look|archive) cmd_build "$CMD" "$@" ;;
     doctor|shaders|version) [[ $# -eq 0 ]] || misuse "it takes no arguments, but got '$1'." "$CMD"; "cmd_$CMD" ;;
     *) "cmd_$CMD" "$@" ;;

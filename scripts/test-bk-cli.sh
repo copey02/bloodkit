@@ -12,7 +12,7 @@ TMP="$(mktemp -d /tmp/bk_cli_test.XXXXXX)"; TMP="$(cd "$TMP" && pwd -P)"
 trap 'rm -rf "$TMP"; bk_heavy_unlock' EXIT
 export BLOOD_CACHE_DIR="$TMP/blood-cache"
 APP="$TMP/my apps/field-notes"  # with a space, as people have them
-COMMANDS="new dev build run look audit archive test check doctor shaders version"
+COMMANDS="new dev inspect a11y act build run look audit archive api lint test check doctor shaders version"
 
 bk() { /bin/bash "$ROOT/bin/bk" "$@"; }
 
@@ -44,10 +44,16 @@ test_usage() {
     local c
     cd "$ROOT"
     for c in bin/bk scripts/build-ios.sh scripts/archive-ios.sh scripts/look-ios.sh scripts/look-mac.sh scripts/audit.sh scripts/test-bk-cli.sh; do /bin/bash -n "$ROOT/$c"; done
-    PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$ROOT/scripts/dev_loop.py" "$ROOT/scripts/bk_app.py"
+    PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "$ROOT/scripts/dev_loop.py" "$ROOT/scripts/bk_app.py" \
+        "$ROOT/scripts/bk_dev_ctl.py" "$ROOT/scripts/bk_api.py" "$ROOT/scripts/bk_lint.py" "$ROOT/scripts/diagnostics.py"
     [[ -x "$ROOT/bin/bk" ]] || { echo "FAIL  bin/bk is not executable"; return 1; }
     expect "bk --help" 0 "Usage: bk <command>" bk --help
+    expect "bk --help lists api and lint" 0 "bk api [show p.virtual_list]" bk --help
+    expect "bk --help lists control commands" 0 "bk a11y | inspect | act" bk --help
+    expect "bk --help lists lint" 0 "bk lint [DIR]" bk --help
+    expect "bk --help lists --json" 0 "--json" bk --help
     expect "bk without a command" 2 "Usage: bk <command>" bk
+    expect "act without a verb" 2 "say tap, type or scroll after act" bk act
     for c in $COMMANDS; do
         expect "bk $c --help" 0 "bk $c" bk "$c" --help
         expect "bk help $c" 0 "bk $c" bk help "$c"
@@ -108,6 +114,9 @@ test_repo() {
     cd "$ROOT"
     expect "version" 0 "BloodKit:         $(git describe --always --dirty)" bk version
     expect "doctor" 0 "0 failed" bk doctor
+    expect "api index" 0 "App=app" bk api
+    expect "api show" 0 "pub fn " bk api show p.virtual_list r.on_tap fx.undo
+    expect "lint --json examples" 0 '"schema_version": 1' bk lint --json
     # Hands over to dev.sh, which wants to know the app
     expect "dev in the repository, mac by default" 1 "Name it with --app" bk dev
     expect "check --headless" 0 "bk check: all 14 passed." bk check --headless
@@ -123,6 +132,9 @@ test_app() {
     local file rev version
     for file in LICENSE THIRD-PARTY-NOTICES.md VERSION; do
         [[ -s "vendor/bloodkit/$file" ]] || { echo "FAIL  app: missing or empty vendor/bloodkit/$file"; return 1; }
+    done
+    for file in scripts/bk_dev_ctl.py scripts/bk_api.py scripts/bk_lint.py scripts/diagnostics.py docs/llms.txt; do
+        [[ -s "$file" ]] || { echo "FAIL  app: missing or empty $file"; return 1; }
     done
     rev="$(git -C "$ROOT" describe --always --dirty)"
     [[ "$(cat vendor/bloodkit/VERSION)" == "$rev" ]] || { echo "FAIL  app: expected BloodKit revision $rev"; return 1; }
@@ -154,6 +166,8 @@ test_app() {
     [[ ! -e "$TMP/other" ]] || { echo "FAIL  app: new made a folder"; return 1; }
     expect "app: check --mac" 1 "only in the BloodKit repository" ./bin/bk check --mac
     expect "app: check --ios" 1 "only in the BloodKit repository" ./bin/bk check --ios
+    expect "app: api" 0 "App=app" ./bin/bk api
+    expect "app: lint --json" 0 '"schema_version": 1' ./bin/bk lint --json
     expect "app: test" 0 "failed=0" ./bin/bk test
     # Exercise multiple windows and a Duo fold without shipping the larger fixtures in every new app.
     cp "$ROOT/scripts/starter/field_notes_tests.blood" field_notes/src/

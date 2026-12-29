@@ -75,6 +75,8 @@ cp "$BLOODKIT_REPO/scripts/gen-entry.sh" \
    "$BLOODKIT_REPO/scripts/compile-metallib.sh" \
    "$BLOODKIT_REPO/scripts/dev.sh" \
    "$BLOODKIT_REPO/scripts/dev_loop.py" \
+   "$BLOODKIT_REPO/scripts/bk_dev_ctl.py" \
+   "$BLOODKIT_REPO/scripts/"{bk_api,bk_lint,diagnostics}.py \
    "$BLOODKIT_REPO/scripts/bk_app.py" \
    "$BLOODKIT_REPO/scripts/doctor.sh" \
    "$OUT_ABS/scripts/"
@@ -88,6 +90,7 @@ if [[ -f "$BLOODKIT_REPO/AGENTS.md" ]]; then
     ln -sf AGENTS.md "$OUT_ABS/CLAUDE.md"
 fi
 if [[ -f "$BLOODKIT_REPO/docs/API.md" ]]; then
+    cp "$BLOODKIT_REPO/docs/llms.txt" "$OUT_ABS/docs/"
     cp "$BLOODKIT_REPO/docs/API.md" "$OUT_ABS/docs/API.md"
 fi
 if [[ -f "$BLOODKIT_REPO/docs/LOW_LEVEL_API.md" ]]; then
