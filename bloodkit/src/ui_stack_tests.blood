@@ -101,3 +101,48 @@ test "badge and button colors read in every appearance" {
         }
     }
 }
+
+@tag("vm")
+test "stack buttons in a real pane keep their full hit ids and their labels" {
+    // The app gives every page a pane, whose keys hold a U+001F of their own.
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IOS
+    inp.canvas_width = 360.0
+    inp.pane = "p/timer"
+    let app = App.new<str>(move inp)
+    app.destination("timer", "Timer", "timer") { d =>
+        d.stack("controls", "Timer controls") { st =>
+            st.button("start", "Start", .Accent, "start")
+            st.button("reset", "Reset", .Gray, "reset")
+            st.button("skip", "Skip", .Gray, "skip")
+        }
+    }
+    let pane = app.plan.destinations[0].root_page.pane.clone()
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls[0].clone()
+    assert(pane.len() > 0u64 && c.id.starts_with("${UI_CTRL_CANVAS}${pane}\u{1f}") && ui_key_id(c.id) == "controls")
+    let labels = ""
+    let hits: Vec<str> = Vec.new()
+    for cmd in c.canvas_cmds {
+        if cmd.kind != UI_CV_BUTTON { continue }
+        let (hit, label) = ui_stack_pill_parts(cmd)
+        labels = "${labels}${label};"
+        hits.push(hit)
+    }
+    assert(labels == "Start;Reset;Skip;")
+    assert(hits.len() == 3u64 && hits[0] == "${c.id}/start" && hits[1] == "${c.id}/reset" && hits[2] == "${c.id}/skip")
+    // Each hit id comes back as the press of its own button.
+    for i in 0..hits.len() {
+        let press = UiFrameInputs.empty()
+        press.pane = "p/timer"
+        press.clicked_id = hits[i].clone()
+        let next = App.new<str>(move press)
+        next.destination("timer", "Timer", "timer") { d =>
+            d.stack("controls", "Timer controls") { st =>
+                st.button("start", "Start", .Accent, "start")
+                st.button("reset", "Reset", .Gray, "reset")
+                st.button("skip", "Skip", .Gray, "skip")
+            }
+        }
+        assert(next.emitted.len() == 1u64 && hits[i].ends_with("/${next.emitted[0]}"))
+    }
+}

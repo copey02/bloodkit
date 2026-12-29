@@ -811,7 +811,11 @@ priv fn ui_mac_draw_form_sections(
             } else if c.kind == UI_CTRL_CANVAS {
                 let cr = Rect.new(inner_x, ry + 10.0, box_r.w - 20.0, c.height)
                 ui_note_canvas_width(mut rt, c, cr.w)
+                // The label of `s.markdown` and the like is the whole text, which VoiceOver should read once
+                let read_whole = c.symbol == "stack" && c.label.len() > 0u64
+                if read_whole { ctx_push_decorative(mut ctx) }
                 ui_draw_canvas_cmds(mut ctx, layer, cr, c.canvas_cmds.view_of(), sys)
+                if read_whole { ctx_pop_decorative(mut ctx) }
                 if c.label.len() > 0u64 {
                     let hr = HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_GROUP, c.label)
                     ctx_add_hit(mut ctx, hr)
@@ -2188,12 +2192,13 @@ priv fn ui_mac_page_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb:
 priv fn ui_is_primary_item(item: UiToolbarItemPlan) -> bool { !item.is_menu && item.role is .Primary }
 
 /// The buttons before a page's search field, or those after it: Apple puts the one filled button last.
-priv fn ui_mac_toolbar_items(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, after_search: bool, has_tint: bool, tint: Color) needs { BkHost } {
+priv fn ui_mac_toolbar_items(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, after_search: bool, has_tint: bool, tint: Color, prefix: str = "") needs { BkHost } {
     for ti in 0..page.toolbar.len() {
         let item = page.toolbar[ti].clone()
         if (page.has_search && ui_is_primary_item(item)) != after_search { continue }
         // The window has one toolbar: AppKit keeps the button that the next page has too. A drawn one answers to its key.
-        let tb_id = if ctx_use_mac_native_controls(ctx) { ui_key_id(item.id) } else { item.id.clone() }
+        // Those of the inspector stand beside the page's, so AppKit needs another name for them (`prefix`).
+        let tb_id = if ctx_use_mac_native_controls(ctx) { "${prefix}${ui_key_id(item.id)}" } else { item.id.clone() }
         // Without a symbol the button shows its label, as on iOS
         let words = if item.symbol.len() == 0u64 { item.label.clone() } else { "" }
         if item.is_menu {
@@ -2487,6 +2492,10 @@ pub fn ui_render_mac(
     }
     if want_inspector {
         mac_toolbar_inspector_separator(mut tb)
+        // The detail page's own buttons stand over its pane, before the button that hides it, and go when it is hidden.
+        if lay.inspector_visible {
+            ui_mac_toolbar_items(mut rt, ctx, mut tb, plan.destinations[active_di.to_u64()].detail_page, false, plan.has_tint, plan.tint, "detail/")
+        }
         mac_toolbar_toggle_inspector(mut tb)
     }
     let tb_lay = mac_toolbar_end(mut ctx, tb)

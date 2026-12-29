@@ -226,7 +226,8 @@ priv fn ui_st_place(
     if n.kind == UI_ST_BUTTON {
         let bw = if ax { w } else { fmin_f32(w, ui_st_natural(nodes, at, style)) }
         let h = if style.touch { fmax_f32(44.0, body * 1.3 + 18.0) } else { fmax_f32(28.0, body * 1.3 + 8.0) }
-        ui_st_cmd(mut out, UI_CV_BUTTON, x, y, bw, h, 10.0, body, 600u32, n.tint, "${n.detail}\u{1f}${n.text}")
+        ui_st_cmd(mut out, UI_CV_BUTTON, x, y, bw, h, 10.0, body, 600u32, n.tint, n.text)
+        out[out.len() - 1u64].hit_id = n.detail.clone()
         return h
     }
     if n.kind == UI_ST_SPACER { return UI_ST_GAP }
@@ -323,6 +324,17 @@ pub fn ui_stack_layout<Msg>(st: UiStackScope<Msg>, style: UiStackStyle, label: s
     h
 }
 
+/// Where the next canvas of a section is, and what its layout needs to know: the width it was last drawn at, the text
+/// size and the appearance.
+priv fn ui_stack_place<Msg>(s: Section<Msg>) -> (str, UiStackStyle) {
+    let width = s.inputs.canvas_width
+    let place = "${s.inputs.place}/${s.plan.controls.len()}"
+    for cw in s.inputs.canvas_widths { if cw.place == place { width = cw.w } }
+    if width < 1.0 { width = 320.0 }
+    let scale = if s.inputs.dynamic_type_scale > 0.0 { fmin_f32(fmax_f32(s.inputs.dynamic_type_scale, 0.8), 3.2) } else { 1.0 }
+    (place, UiStackStyle { width, scale, touch: s.inputs.platform != PLATFORM_MACOS, light: s.inputs.is_light_mode })
+}
+
 /// Cards, metrics, badges and buttons in stacks. `ax_label` is read before the contents.
 /// The block can use `hstack`, `vstack`, `grid`, `card`, `split_row`, `metric`, `badge`, `text`, `spacer`, `divider`
 /// and `button`.
@@ -336,21 +348,14 @@ pub fn Section.stack<Msg>(
     let key = ui_key(s.inputs, UI_CTRL_CANVAS, id)
     let st: UiStackScope<Msg> = ui_stack_scope(key, clicked)
     body(mut st)
-    let width = s.inputs.canvas_width
-    let place = "${s.inputs.place}/${s.plan.controls.len()}"
-    for cw in s.inputs.canvas_widths { if cw.place == place { width = cw.w } }
-    if width < 1.0 { width = 320.0 }
-    let scale = if s.inputs.dynamic_type_scale > 0.0 { fmin_f32(fmax_f32(s.inputs.dynamic_type_scale, 0.8), 3.2) } else { 1.0 }
-    let style = UiStackStyle {
-        width, scale, touch: s.inputs.platform != PLATFORM_MACOS, light: s.inputs.is_light_mode,
-    }
+    let (place, style) = ui_stack_place(s)
     let cmds: Vec<UiCanvasDraw> = Vec.new()
     let height = ui_stack_layout(st, style, ax_label, mut cmds)
     for m in move st.emitted { s.emitted.push(move m) }
     // As `s.canvas`, with no canvas label: a labelled canvas hides its text and buttons from VoiceOver.
     let c = ui_ctrl_base(UI_CTRL_CANVAS, key, "")
     c.height = fmax_f32(height, 1.0)
-    c.f32_val = width
+    c.f32_val = style.width
     c.text = move place
     // `bk audit` leaves a stack's text as it was laid out.
     c.symbol = "stack"
@@ -370,4 +375,14 @@ pub fn Page.stack<Msg>(
     s.stack(id, ax_label, body)
     ui_form_end_section(mut f, move s)
     ui_page_end_form(mut p, move f)
+}
+
+/// `s.stack` as its own form section of a destination's page.
+pub fn Destination.stack<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    ax_label: str,
+    body: (mut UiStackScope<Msg>) -> () from { body }
+) {
+    d.root.stack(id, ax_label, body)
 }
