@@ -444,6 +444,12 @@ static UIImage *bk_ios_decode_picture(NSString *path) {
     dbl.delegate = self;
     [self.bkScroll addGestureRecognizer:dbl];
     [single requireGestureRecognizerToFail:dbl];
+    for (NSNumber *way in @[@(UISwipeGestureRecognizerDirectionLeft), @(UISwipeGestureRecognizerDirectionRight)]) {
+        UISwipeGestureRecognizer *swipe = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(onSwipe:)];
+        swipe.direction = way.unsignedIntegerValue;
+        swipe.delegate = self;
+        [self.view addGestureRecognizer:swipe];
+    }
 
     [self bkShowIndex:self.bkIndex];
 }
@@ -567,6 +573,19 @@ static UIImage *bk_ios_decode_picture(NSString *path) {
 }
 - (void)onSingleTap:(UITapGestureRecognizer *)gr {
     [self bkTapAtPoint:[gr locationInView:self.view]];
+}
+/// To the next picture or the one before it. In a zoomed picture the finger moves the picture.
+- (void)onSwipe:(UISwipeGestureRecognizer *)gr {
+    if (self.bkScroll.zoomScale > 1.05) return;
+    if (gr.direction == UISwipeGestureRecognizerDirectionLeft) [self bkKeyNext];
+    else [self bkKeyPrev];
+}
+/// VoiceOver's swipe with three fingers.
+- (BOOL)accessibilityScroll:(UIAccessibilityScrollDirection)way {
+    NSInteger was = self.bkIndex;
+    if (way == UIAccessibilityScrollDirectionLeft || way == UIAccessibilityScrollDirectionNext) [self bkKeyNext];
+    else if (way == UIAccessibilityScrollDirectionRight || way == UIAccessibilityScrollDirectionPrevious) [self bkKeyPrev];
+    return self.bkIndex != was;
 }
 - (void)onDoubleTap:(UITapGestureRecognizer *)gr {
     [self bkDoubleTapAtPoint:[gr locationInView:self.view]];
