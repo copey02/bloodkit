@@ -1,0 +1,43 @@
+namespace recipe_keyed_store
+
+@derive(std.Json, Eq)
+pub struct Entry { pub id: u64, pub text: str, pub done: bool }
+@derive(std.Json)
+pub struct Store { pub next_id: u64, pub items: Vec<Entry> }
+pub struct Data { pub next_id: u64, pub items: Vec<Entry>, pub status: str, pub error: str, pub started: bool }
+pub struct Win { pub selected: bloodkit.SelectionSet }
+pub enum Msg { Start, Loaded(bloodkit.DataLoadResult), Saved(bloodkit.DataSaveResult), Add, Toggle(u64), Retry }
+
+pub fn init_data() -> Data { Data { next_id: 1u64, items: Vec.new(), status: "idle", error: "", started: false } }
+pub fn init_win() -> Win { Win { selected: bloodkit.SelectionSet.new() } }
+
+priv fn decode(text: str) -> Option<Store> {
+    try {
+        let parsed = std.json.decode<Store>(text)?
+        if parsed.next_id == 0u64 { return .None }
+        .Some(parsed)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn seed() -> Vec<Entry> { let v: Vec<Entry> = Vec.new(); v.push(Entry { id: 1u64, text: "Welcome", done: false }); v }
+priv fn save(data: Data, mut fx: bloodkit.Effects<Msg>) { fx.save_data("store", "store.json", std.json.encode(Store { next_id: data.next_id, items: data.items.clone() })) }
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Start => if !data.started { data.started = true; data.status = "loading"; fx.load_data("store", "store.json") },
+        .Loaded(res) => match res.state {
+            .Ok => if decode(res.text) is .Some(s) { data.next_id = s.next_id; data.items = s.items; data.status = "ready"; data.error = "" }
+                else { data.status = "corrupt"; data.error = "Invalid JSON; the file was left untouched." },
+            .Missing => { data.items = seed(); data.next_id = 2u64; data.status = "ready" },
+            .Empty => { data.status = "empty"; data.error = "store.json is empty." },
+            .Error => { data.status = "error"; data.error = res.error.clone() },
+        },
+        .Saved(res) => if res.ok { data.status = "ready" } else { data.status = "save_error"; data.error = res.error.clone() },
+        .Add => { let id = data.next_id; data.next_id = id + 1u64; data.items.push(Entry { id: id, text: "Item ${id}", done: false }); save(data, mut fx) },
+        .Toggle(id) => {
+            for i in 0..data.items.len() { if data.items[i].id == id { data.items[i].done = !data.items[i].done } }
+            save(data, mut fx)
+        },
+        .Retry => { data.status = "loading"; data.error = ""; fx.load_data("store", "store.json") },
+    }
+}

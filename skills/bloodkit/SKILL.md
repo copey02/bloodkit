@@ -25,6 +25,13 @@ cd ../my-app && ./bin/bk doctor
 
 Start UI work with `./bin/bk dev mac` or `./bin/bk dev ios`. Show the user screenshots of the main screens before polishing individual screens.
 
+`./bin/bk recipe list` lists 17 compiler-verified idioms; `./bin/bk recipe show <id>` prints one recipe's `state.blood` +
+`draw.blood` with no prose or tests. `./bin/bk verify --json` runs the cheapest changed-path tiers first and returns one
+compact verdict (≤500 tokens; exits 0/1/2/3/75/124). `./bin/bk check --sweep --json` reveals hidden errors in a function.
+Focusless runs and diagnostics: `bk run mac --background`, `bk dev mac --background|--foreground`, `bk dev --once`,
+`BK_BACKGROUND=1`/`--bk-background`, `--bk-tiled-scroll`, `--bk-scroll-log`, `BK_DEV_WARN=0`. Add Mac frameworks in the
+app's own `package.blood` (`macos: Link { frameworks: [...] }` in `Ffi`), not in `vendor/bloodkit`.
+
 In the generated package (`my_app/` for `MyApp`), edit `src/state.blood` (`Data`, `Win`, `Msg`, `init_data`, `init_win`, `on`, tests) and
 `src/draw.blood` (`draw`). On macOS, all windows share `Data` and each has its own `Win`. On iOS and iPadOS, apps
 run in a single scene. Change state in `on` or through a control's `mut` binding. The build scripts generate `main()` and the `bk_*` entry points.

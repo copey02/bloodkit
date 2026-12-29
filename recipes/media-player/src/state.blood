@@ -1,0 +1,50 @@
+namespace recipe_media_player
+
+pub struct Data { pub index: u64, pub playing: bool, pub position: f64, pub duration: f64, pub cover_open: bool }
+pub struct Win { pub selected: bloodkit.SelectionSet }
+pub enum Msg { Start, Toggle, Next, Prev, Seek(f64), Tick, OpenCover, CloseCover, Media(bloodkit.MediaCommand) }
+
+pub fn init_data() -> Data { Data { index: 0u64, playing: false, position: 0.0, duration: 180.0, cover_open: false } }
+pub fn init_win() -> Win { Win { selected: bloodkit.SelectionSet.new() } }
+pub fn title(data: Data) -> str { if data.index == 0u64 { "Morning Light" } else if data.index == 1u64 { "Harbor" } else { "Night Drive" } }
+pub fn artist(data: Data) -> str { if data.index == 1u64 { "The Tides" } else { "Aurora" } }
+pub fn clamp(pos: f64, duration: f64) -> f64 { if pos < 0.0 { 0.0 } else if pos > duration { duration } else { pos } }
+
+priv fn publish(data: Data, mut fx: bloodkit.Effects<Msg>) {
+    fx.now_playing_info(bloodkit.NowPlayingInfo { title: title(data), artist: artist(data), album: "Demo", playing: data.playing, duration_s: data.duration, elapsed_s: data.position, rate: 1.0, artwork: "" })
+}
+priv fn toggle(mut data: Data, mut fx: bloodkit.Effects<Msg>) { data.playing = !data.playing; publish(data, mut fx) }
+
+priv fn step(mut data: Data, forward: bool, mut fx: bloodkit.Effects<Msg>) {
+    if forward { data.index = if data.index >= 2u64 { 0u64 } else { data.index + 1u64 } }
+    else { data.index = if data.index == 0u64 { 2u64 } else { data.index - 1u64 } }
+    data.position = 0.0; publish(data, mut fx)
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Start => { fx.media_commands_skip(bloodkit.MEDIA_CMD_PLAY | bloodkit.MEDIA_CMD_PAUSE | bloodkit.MEDIA_CMD_NEXT | bloodkit.MEDIA_CMD_PREV, 15.0, 15.0); fx.every("tick", 1000u32, .Tick); publish(data, mut fx) },
+        .Toggle => toggle(mut data, mut fx),
+        .Next => step(mut data, true, mut fx),
+        .Prev => step(mut data, false, mut fx),
+        .Seek(at) => data.position = clamp(at, data.duration),
+        .Tick => if data.playing {
+            data.position = data.position + 1.0
+            if data.position >= data.duration { data.position = data.duration; data.playing = false }
+            publish(data, mut fx)
+        },
+        .OpenCover => data.cover_open = true,
+        .CloseCover => data.cover_open = false,
+        .Media(cmd) => match cmd {
+            .Play => if !data.playing { toggle(mut data, mut fx) },
+            .Pause => if data.playing { toggle(mut data, mut fx) },
+            .TogglePlayPause => toggle(mut data, mut fx),
+            .Next => step(mut data, true, mut fx),
+            .Previous => step(mut data, false, mut fx),
+            .Seek(x) => data.position = clamp(x.to_f64(), data.duration),
+            .SkipForward(s) => data.position = clamp(data.position + s.to_f64(), data.duration),
+            .SkipBackward(s) => data.position = clamp(data.position - s.to_f64(), data.duration),
+            _ => (),
+        },
+    }
+}

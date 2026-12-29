@@ -27,16 +27,18 @@ def blood(obj, stage):
         yield diagnostic(stage, obj["error"], obj.get("message", obj["error"]))
     errors = list(obj.get("diagnostics", []))
     for test in obj.get("choices", []):
-        detail = test.get("observation", {}).get("detail") or test.get("refusal")
+        observation = test.get("observation") or {}
+        detail = observation.get("detail") or test.get("refusal")
         if detail and not obj.get("ok"):
             errors.append(test["name"] + ": " + detail)
     for raw in errors:
-        match = re.match(r"\[\w+\] rejected (\w+): (.*)", raw)
+        match = re.match(r"\[\w+\] rejected (\w+): (.*)", raw, re.S)
         code, message = match.groups() if match else ("failed", raw.splitlines()[0])
-        loc = re.search(r"([^\n]+?\.blood):(\d+):(\d+)", raw.split(" --> ")[-1].split(" at ")[-1])
+        loc = re.search(r"([^\s:()]+\.blood):(\d+):(\d+)", raw)
         if loc:
             path, line, col = loc.groups()
-            yield diagnostic(stage, code, message.split(" at " + path)[0], path.strip(), int(line), int(col))
+            message = message.split(" at " + path)[0]
+            yield diagnostic(stage, code, message, path.strip(), int(line), int(col))
         else:
             yield diagnostic(stage, code, message)
 
@@ -80,6 +82,9 @@ def parse(log, stage):
 
 def main():
     cli, command, *args = sys.argv[1:]
+    if command == "check" and "--sweep" in args:
+        import bk_diag
+        sys.exit(bk_diag.sweep(cli, args))
     proc = subprocess.run([cli, command] + [a for a in args if a != "--json"],
                           env=dict(os.environ, BK_CAPTURE="1"), stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -101,6 +106,11 @@ def main():
         findings.extend(items)
     if proc.returncode and not findings:
         findings.append(diagnostic(command, "failed", log[-1000:]))
+    try:
+        import bk_diag
+        bk_diag.enrich_all(findings)
+    except Exception:
+        pass
     report(command, stages, findings, proc.returncode)
 
 
