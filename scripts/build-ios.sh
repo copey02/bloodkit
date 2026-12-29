@@ -358,7 +358,7 @@ if [[ -n "$GEN_LOCK" ]]; then
 fi
 
 echo "[3/6] Compiling BloodKit Metal 3.1 + UIKit native host (0 warnings)..."
-HOST_FILES=(mac/bloodkit_metal.m ios/bloodkit_uikit.m mac/bloodkit_audio.m mac/bloodkit_net.m mac/bloodkit_path.m mac/bloodkit_dev.m)
+HOST_FILES=(mac/bloodkit_metal.m ios/bloodkit_uikit.m mac/bloodkit_audio.m mac/bloodkit_net.m mac/bloodkit_path.m mac/bloodkit_dev.m mac/bloodkit_db.m)
 # Host objects are cached per build mode, SDK and flags, so variants never share an object.
 HOST_CACHE_KEY="$MODE-$SDK"
 if [[ "$SMALL" -eq 1 ]]; then HOST_CACHE_KEY="$HOST_CACHE_KEY-small"; fi
@@ -468,6 +468,7 @@ xcrun -sdk "$SDK" clang \
     -framework AVFAudio \
     -framework CoreVideo \
     -framework CoreMedia \
+    -lsqlite3 \
     ${EXTRA_FRAMEWORKS[@]+"${EXTRA_FRAMEWORKS[@]}"} \
     -o "$BIN_PATH"
 
