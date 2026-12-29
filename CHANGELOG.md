@@ -18,7 +18,17 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-28: Add `UiTestHarness`, `UiSim` and `UiMockEnv` with deterministic effect simulation and `std.Tape` fuzz/shrink helpers,
+  so app `draw` and `on` flows run and shrink on the VM without a native host.
+- 2026-12-28: Add `bk audit` for headless layout and accessibility reports, `bk look mac` for light/dark narrow/wide Mac contact
+  sheets, and exact pixel diffs through `scripts/contact-sheet.m --diff`.
+
 ### Changed
+
+- 2026-12-28: Restore native single-surface iOS push/pop and swipe-back, fix 0 Hz resting-finger wakeups and the `measure.py`
+  Mach timebase conversion, resolve Mac context menus synchronously, and check selection and `r.icon` contrast against their fills.
 
 - 2026-12-28: Cache the pinned Blood toolchain and compiler build cache in CI, reuse the native iOS host object cache across
   release builds, skip icon hashing when no icon is configured, and run only the quick archive test on pushes to main.
@@ -35,6 +45,8 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Fixed
 
+- 2026-12-28: Pass a Mac form segmented control's label instead of its control ID to VoiceOver, and stack a row's badge and
+  value below long text when a narrow split-pane row has no room beside it.
 - 2026-12-28: Keep an iOS app running while iOS activates or gives up the audio session. `audio_play` from `on` and
   `fx.audio_session` no longer wait for it on the main thread, which iOS logged as "AVAudioSession Hang Risk".
   `audio_session_set` still waits for its answer, so call it on a worker. Closes #59
