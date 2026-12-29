@@ -110,6 +110,8 @@ for paths, mode, flags in [
     (['scripts/test-r4-p1-toolchain.py'], 'code', 'ib'),
     (['scripts/test-mac-sidebar-interactive.sh', 'scripts/test-ios-sidebar-interactive.sh'], 'code', 'ib'),
     (['scripts/lib-pinlab.sh'], 'code', 'ib'),
+    (['scripts/test-pidesk-s2.sh', 'scripts/test-mac-signing.sh'], 'code', 'ib'),
+    (['scripts/pidesk-s2/mac_harness.m'], 'code', 'ib'),
     (['scripts/test-r4-p2-docs-ergonomics-audit.sh', 'scripts/test-r4-p3-db-undo-kept.sh'], 'code', 'ib'),
     (['scripts/test-bk-diag.py', 'scripts/test-bk-verify.py', 'scripts/test-recipes.py'], 'tools', ''),
     (['recipes/starter/src/draw.blood', 'recipes/manifest.json'], 'tools', ''),
