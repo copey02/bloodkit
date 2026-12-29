@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <libgen.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -97,6 +98,15 @@ static int write_all(int fd, const void *buf, size_t n) {
 static int read_all(int fd, void *buf, size_t n) {
     char *p = buf;
     while (n) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        const char *setting = getenv("BK_CLIENT_TIMEOUT_MS");
+        long ms = setting ? strtol(setting, NULL, 10) : 0;
+        int ready = poll(&pfd, 1, ms > 0 && ms <= INT_MAX ? (int)ms : 120000);
+        if (ready == 0) {
+            fprintf(stderr, "bkclient: timed out waiting for bkd\n");
+            exit(124);
+        }
+        if (ready < 0) { if (errno == EINTR) continue; return -1; }
         ssize_t r = read(fd, p, n);
         if (r == 0) return -1;
         if (r < 0) { if (errno == EINTR) continue; return -1; }
@@ -148,7 +158,10 @@ static void spawn_daemon(const char *sock, const char *cwd, const char *argv0) {
             if (file_exists(cand)) script = cand;
         }
     }
-    if (!script || !*script || !realpath(script, resolved)) return;
+    if (!script || !*script || !realpath(script, resolved) || access(resolved, R_OK)) {
+        fprintf(stderr, "bkclient: missing scripts/bkd.py\n");
+        exit(125);
+    }
     const char *python = "/usr/bin/python3";
     if (!file_exists(python)) python = "/usr/bin/env";
     pid_t pid = fork();
@@ -324,7 +337,7 @@ int main(int argc, char **argv) {
     }
     free(req.p);
 
-    int rc = 0;
+    int rc = 125;
     for (;;) {
         unsigned char fh[4];
         if (read_all(fd, fh, 4) != 0) break;

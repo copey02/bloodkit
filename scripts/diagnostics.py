@@ -90,10 +90,6 @@ def parse(log, stage):
             r"(?m)^(.+?):(\d+):(\d+): (error|warning|note): (.+)$", log):
         yield diagnostic("metal" if path.endswith(".metal") else stage, "compiler",
                          message, path, int(line), int(col), severity=level)
-    if stage == "doctor":
-        for mark, message, fix in re.findall(r"(?m)^ +([!✗]) (.+)\n +Fix: (.+)", log):
-            yield diagnostic(stage, "environment", message, fix=fix,
-                             severity="warning" if mark == "!" else "error")
 
 
 def main():

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit, verify and exercise BloodKit's 17 executable recipes."""
+"""Audit, verify and exercise BloodKit's executable recipes."""
 import argparse
 import json
 import os
@@ -47,7 +47,14 @@ QUERIES = [
     ("inspector side edit pane", "inspector"),
     ("search filter empty state", "search-filter"),
     ("delete undo", "undo-redo"),
+    ("sqlite database", "sqlite-store"),
+    ("form validation error", "form-validation"),
+    ("markdown render", "rich-text"),
+    ("highlight code", "rich-text"),
 ]
+# Recipes newer than recipes/uncovered.txt: members only they use may still be listed there until the release
+# regenerates it.
+NEWER = ()
 
 
 def code_lines(folder, files=("src/state.blood", "src/draw.blood")):
@@ -78,8 +85,8 @@ def audit_manifest():
     entries = manifest.get("recipes", [])
     assert manifest.get("schema") == 1, "manifest schema must be 1"
     ids = [r["id"] for r in entries]
-    assert len(entries) == 17, f"expected 17 recipes, got {len(entries)}"
-    assert len(set(ids)) == 17, "duplicate recipe ids"
+    assert len(entries) >= 20, f"expected at least 20 recipes, got {len(entries)}"
+    assert len(set(ids)) == len(ids), "duplicate recipe ids"
     assert ids[0] == "starter", "starter must be first"
     dirs = sorted(p.name for p in RECIPES.iterdir() if p.is_dir())
     assert sorted(ids) == dirs, f"manifest/dir mismatch: {sorted(ids)} vs {dirs}"
@@ -107,16 +114,17 @@ def audit_manifest():
 
 
 def audit_cli(entries):
+    count = len(entries)
     first = run([sys.executable, str(BK_RECIPE), "list"], check=True)
     second = run([sys.executable, str(BK_RECIPE), "list"], check=True)
     assert first.stdout == second.stdout, "recipe list is not deterministic"
     data = first.stdout.encode()
-    assert len(data) <= 1200, f"bk recipe list is {len(data)} bytes > 1200"
-    assert len(first.stdout.split()) <= 150, f"recipe list too many words: {len(first.stdout.split())}"
+    assert len(data) <= 1500, f"bk recipe list is {len(data)} bytes > 1500"
+    assert len(first.stdout.split()) <= 180, f"recipe list too many words: {len(first.stdout.split())}"
     lines = first.stdout.splitlines()
-    assert len(lines) == 17 and all(" — " in line for line in lines), "expected 17 compact lines"
+    assert len(lines) == count and all(" — " in line for line in lines), f"expected {count} compact lines"
     listing = json.loads(run([sys.executable, str(BK_RECIPE), "list", "--json"], check=True).stdout)
-    assert len(listing) == 17
+    assert len(listing) == count
     for r in entries:
         shown = run([sys.executable, str(BK_RECIPE), "show", r["id"]], check=True)
         assert f"// recipes/{r['id']}/src/state.blood\n" in shown.stdout
@@ -129,7 +137,6 @@ def audit_cli(entries):
     assert missing.returncode == 1 and "did you mean" in missing.stderr
     bad = run([sys.executable, str(BK_RECIPE), "list", "zzzzzz"])
     assert bad.returncode == 1 and "no recipe" in bad.stderr
-    assert len(data) <= 1200
     return len(data)
 
 
@@ -157,10 +164,10 @@ def audit_namespace_rewrite():
         assert "namespace my_app\n" in proc.stdout and "namespace recipe_starter" not in proc.stdout
 
 
-def used_members(recipes_root, index):
+def used_members(recipes_root, index, skip=()):
     owners = {k: set(v) for k, v in index.items()}
     used = set()
-    for folder in sorted(p for p in recipes_root.iterdir() if p.is_dir()):
+    for folder in sorted(p for p in recipes_root.iterdir() if p.is_dir() and p.name not in skip):
         for rel in ("src/state.blood", "src/draw.blood"):
             try:
                 text = (folder / rel).read_text()
@@ -222,7 +229,7 @@ def audit_coverage(entries):
             elif owner in ("Effects", "NowPlaying", "Accessory", "Cover"):
                 reason = "selective media/effect surface; covered by examples/player"
             else:
-                reason = "specialised member outside the 17 recipe idioms"
+                reason = "specialised member outside the recipe idioms"
             lines.append(f"{name} — {reason}\n")
         uncovered_path.write_text("".join(lines))
     entries_txt = uncovered_path.read_text().splitlines()
@@ -236,7 +243,7 @@ def audit_coverage(entries):
         assert reason.strip(), f"missing reason for {name}"
         listed[name] = reason
     missing = universe - used
-    stale = set(listed) - missing
+    stale = set(listed) - missing - (used - used_members(RECIPES, index, skip=NEWER))
     assert not stale, "uncovered.txt mentions covered or unknown members: " + ", ".join(sorted(stale)[:8])
     absent = missing - set(listed)
     assert not absent, "uncovered BloodKit members not triaged: " + ", ".join(sorted(absent)[:8])
@@ -308,7 +315,8 @@ def main():
     wins, total = audit_retrieval()
     audit_namespace_rewrite()
     used, universe, uncovered = audit_coverage(entries)
-    print(f"recipes: 17/17 manifest ok; list {size} bytes; retrieval {wins}/{total} top-1; "
+    count = len(entries)
+    print(f"recipes: {count}/{count} manifest ok; list {size} bytes; retrieval {wins}/{total} top-1; "
           f"api {used} used / {universe} total / {uncovered} uncovered")
     if not args.no_check:
         shadow = make_shadow(include_notes=args.notes)
@@ -316,7 +324,7 @@ def main():
             p, t, l, elapsed, notes = verify_packages(entries, shadow, check_notes=args.notes)
         finally:
             shutil.rmtree(shadow, ignore_errors=True)
-        print(f"recipes: {p}/17 check, {t}/17 test, {l}/17 lint --strict passed in {elapsed:.1f}s" +
+        print(f"recipes: {p}/{count} check, {t}/{count} test, {l}/{count} lint --strict passed in {elapsed:.1f}s" +
               (f"; {notes}" if notes else ""))
     print("recipes: all passed")
     return 0

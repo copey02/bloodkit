@@ -64,6 +64,7 @@ cat > good.plist <<'EOF'
 </plist>
 EOF
 cd app
+rm -r build  # where bk new keeps the baseline for bk upgrade: from here on, a build folder comes from bk archive
 
 # Keep the real version probe for device metadata. No distribution request can reach Apple.
 mkdir "$TMP/tools"
@@ -388,6 +389,7 @@ older_is_whole "a build that fails keeps the older archive"
 STUB="$TMP/stub"
 mkdir -p "$STUB/scripts" "$STUB/bin"
 cp scripts/archive-ios.sh "$STUB/scripts/"
+echo 'raise SystemExit(0)' > "$STUB/scripts/store_audit.py"  # the script refuses to archive without one
 cat > "$STUB/scripts/build-ios.sh" <<'EOF'
 #!/bin/bash
 mkdir -p "${!#}/ios-device"  # --out-dir comes last

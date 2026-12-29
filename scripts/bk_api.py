@@ -4,12 +4,13 @@ import difflib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
 ALIASES = dict(app="App", p="Page", d="Destination", c="Collection", r="Row",
-               f="Form", s="Section", sh="Sheet", fx="Effects", m="Menu")
+               f="Form", s="Section", sh="Sheet", fx="Effects", m="Menu", st="UiStackScope")
 OWNERS = list(ALIASES.values()) + """
 ButtonRow Accessory Cover GridItem CanvasScope NowPlaying NowMenu MenuBarScope
 NavPath SelectionSet Worker
@@ -27,6 +28,8 @@ UiUndoOutcome UiUndoStore
 Derived FieldError HlDoc HlFind HlLang HlLexer HlLine HlTok ThumbHashImage
 UiEmptyKind UiSel UiTextQuad UiTextViewport
 DirFrame UiAxNote UiFuzzyHit UiLasso UiTableRuntime UiTableView
+UiStackNode UiStackStyle Identifiable Id Selection Draft UiAuditOptions
+DbUndoResult DbUndoStatus UiUndoHistoryItem
 """.split()
 FUNCTIONS = set("""
 fnv1a_u32 ui_audit_app ui_audit_frame ui_audit_inputs ui_audit_plan
@@ -57,13 +60,78 @@ ctx_push_force_ltr ios_edit_menu symbol_mirrors_rtl
 mac_row_selection_bar mac_table_header_arranged table_apply_layout table_edge_at
 table_layout_text table_shown_columns ui_command_match ui_command_rank ui_fuzzy_match
 ui_lasso_rect ui_menu_destination ui_table_event ui_table_menu_action ui_table_sync
+ui_accent ui_accent_backdrop ui_accent_ink ui_audit_app_vm_ex ui_audit_profiles_with ui_ax_reflow
+ui_icon_for_dir ui_lead_x ui_legible ui_mirror_x ui_pseudo_double ui_pseudo_rtl_text
+ui_stack_fill ui_stack_ink ui_stack_layout ui_stack_pill_parts ui_text_x ui_trail_x
 """.split())
-
+# Public names docs/llms.txt does not list yet: {owner: {member, ...}}, or None for a whole type. `show` prints them and
+# the index leaves them out until llms.txt is regenerated.
+PENDING = {}
+# Things apps ask for that no declarative control draws.
+UNSUPPORTED = {
+    "webview": "No built-in web view. fx.open_url opens a page in the browser.",
+    "pdf": "No built-in PDF view.",
+    "map": "No built-in map view. fx.open_url can open one in Maps.",
+    "camera": "No built-in camera view. fx.pick_photo picks an existing photo.",
+    "video": "No declarative video control. Low-level playback is in docs/LOW_LEVEL_API.md.",
+}
+DECL = re.compile(r"(?:@\w+(?:\([^)]*\))?\s+)*pub\s+(fn|struct|enum|trait)\s+([A-Za-z_]\w*(?:\.\w+)?)")
+DOC_LINES = 12
 
 MEMORY = {}  # (root, kit) -> (stamp, signatures), for bkd
+DETAILS = {}  # (root, kit) -> (signatures, details), for bkd: every_signature returns the same ones until a source changes
 
 
 def signatures(kit, root=".", env=None):
+    """{owner: {member: signature}, "Functions": {name: signature}}, as the index lists them."""
+    return {owner: {name: sig for name, sig in members.items() if name not in (PENDING.get(owner) or ())}
+            for owner, members in every_signature(kit, root, env).items()
+            if PENDING.get(owner, ()) is not None}
+
+
+def source_docs(folder):
+    """name -> {"doc": [lines], "type": declaration} for the kit's public items; `type` only for types."""
+    found = {}
+    for path in sorted(Path(folder, "src").rglob("*.blood")):
+        lines = path.read_text().splitlines()
+        doc = []
+        for at, line in enumerate(lines):
+            if line.startswith("///"):
+                doc.append(line[3:].removeprefix(" "))
+                continue
+            match = DECL.match(line)
+            if match:
+                kind, name = match.groups()
+                item = found[name] = {"doc": doc}
+                if kind != "fn":
+                    end = at
+                    if "{" in line and "}" not in line:
+                        end = next((i for i in range(at + 1, len(lines)) if lines[i] == "}"), at)
+                    item["type"] = "\n".join(lines[at:end + 1])
+            if not line.startswith("@"):
+                doc = []
+    return found
+
+
+def signature_details(kit, root=".", env=None):
+    """name -> {"sig", "doc"} for every member, function and public type, with its `///` block (12 lines at most).
+    A type's "sig" is its declaration, fields included."""
+    every = every_signature(kit, root, env)
+    held = DETAILS.get((str(root), kit))
+    if kit and held and held[0] is every:
+        return held[1]
+    source = source_docs(Path(root, kit or "bloodkit"))
+    details = {name: {"sig": item["type"], "doc": item["doc"][:DOC_LINES]}
+               for name, item in source.items() if "type" in item}
+    for owner, members in every.items():
+        for member, sig in members.items():
+            name = member if owner == "Functions" else owner + "." + member
+            details[name] = {"sig": sig, "doc": source.get(name, {}).get("doc", [])[:DOC_LINES]}
+    DETAILS[str(root), kit] = every, details
+    return details
+
+
+def every_signature(kit, root, env):
     cache = Path(root, "build/bk-api.json")
     sources = [Path(__file__), Path(root, "workspace.blood"), Path(root, "package.lock")]
     if kit:
@@ -78,13 +146,14 @@ def signatures(kit, root=".", env=None):
             MEMORY[str(root), kit] = stamp, data
             return data
     result = subprocess.check_output(["blood", "map", "bloodkit", "--docs", "--json"], cwd=root, env=env)
-    data = {name: {} for name in OWNERS}
+    data = {name: {} for name in OWNERS + [n for n in PENDING if n not in OWNERS and n != "Functions"]}
     data["Functions"] = {}
+    functions = FUNCTIONS | PENDING.get("Functions", set())
     for item in json.loads(result)["sigs"]:
         parts = item["name"].split(".")
         if len(parts) == 3 and parts[1] in data and item["visibility"] == "pub":
             data[parts[1]][parts[2]] = item["sig"]
-        elif len(parts) == 2 and parts[0] == "bloodkit" and parts[1] in FUNCTIONS and item["visibility"] == "pub":
+        elif len(parts) == 2 and parts[0] == "bloodkit" and parts[1] in functions and item["visibility"] == "pub":
             data["Functions"][parts[1]] = item["sig"]
     if not any(data.values()):
         sys.exit("No BloodKit members found in blood map")
@@ -111,32 +180,42 @@ def main(argv=None, root=".", kit=None, env=None):
     args = parser.parse_args(argv)
     if bool(args.names) != (args.action == "show"):
         parser.error("use bk api index or bk api show p.virtual_list [Type.member ...]")
-    data = signatures(kit or os.environ.get("BK_KIT"), root, env)
+    kit = kit or os.environ.get("BK_KIT")
     if args.action == "index":
         print("bk api show p.virtual_list | docs/API.md")
         aliases = {v: k for k, v in ALIASES.items()}
-        for owner, methods in data.items():
+        for owner, methods in signatures(kit, root, env).items():
             label = owner + ("=" + aliases[owner] if owner in aliases else "")
             print(label, *sorted(methods))
         return 0
+    data = every_signature(kit, root, env)
+    details = signature_details(kit, root, env)
     status = 0
     for name in args.names:
         receiver, _, member = name.partition(".")
-        if "." not in name and name in data["Functions"]:
-            print(data["Functions"][name])
-            record(name, True, root)
-            continue
         owner = ALIASES.get(receiver, receiver)
         methods = data.get(owner, {})
-        record(name, member in methods, root)
-        if member in methods:
-            print(methods[member])
-        else:
-            options = sorted(methods or [k for k in data if k])
-            near = difflib.get_close_matches(member if methods else receiver, options, n=1)
-            hint = " Did you mean " + near[0] + "?" if near else ""
-            print(f"Unknown {name}.{hint} Available:", *options, file=sys.stderr)
-            status = 1
+        key = f"{owner}.{member}" if member else name if name in data["Functions"] else owner
+        item = details.get(key)
+        record(name, item is not None, root)
+        if item:
+            for line in item["doc"]:
+                print(("/// " + line).rstrip())
+            if not member and methods and key not in data["Functions"]:
+                print(item["sig"].splitlines()[0].rstrip(" {"))
+                print("Members:", *sorted(methods))
+            else:
+                print(item["sig"])
+            continue
+        status = 1
+        hint = UNSUPPORTED.get((member or receiver).lower().replace("_", ""))
+        if hint:
+            print(f"{name}: {hint} See docs/API.md#capability-matrix.", file=sys.stderr)
+            continue
+        options = sorted(methods or [k for k in data if k])
+        near = difflib.get_close_matches(member if methods else receiver, options, n=1)
+        hint = " Did you mean " + near[0] + "?" if near else ""
+        print(f"Unknown {name}.{hint} Available:", *options, file=sys.stderr)
     return status
 
 

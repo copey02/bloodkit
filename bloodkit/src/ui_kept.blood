@@ -1,0 +1,724 @@
+namespace bloodkit
+
+// What a window goes on with: after Quit and the next launch, and in `bk dev` after a reload. Both builds run this code. They
+// differ in where the state is stored: here in the app's defaults, in `dev/dev_hooks.blood.in` in a file of the dev loop.
+//
+// Kept for the first window or, once that is closed, for the next one: the page, the pushed levels, and for each page by its
+// own id the search text, the sort order, the selection and how far it is scrolled; whether the sidebar and the inspector are
+// open; and what was typed or set in a form. Everything goes through the app's own bindings (`app.active_destination`,
+// `p.search`, `c.sort`, `s.text_field`, ...), so what an app does not bind is not kept.
+//
+// A password never is. `kept_drafts` passes over every secure field, and over a field that was secure at any time.
+
+/// One thing to keep. `key` says what and where: "tab", "path", "sidebar", "inspector", "search <pane>/<page>",
+/// "sort <pane>/<page>/<list>", "pick <pane>/<page>/<list>", "draft <pane>/<page>/<kind>/<control>" or
+/// "scroll <scroll view>". The pane is `UiFrameInputs.pane` (p/ a page, i/ its inspector, n0/ a page pushed on it), so an id
+/// that several pages and panes use says one thing in each. A list goes by the id the app gave; a scroll view by its key, as in
+/// `rt.scrolls`. "waiting" names the keys that have not gone back yet. Without it the state looks the same whether they did or
+/// not.
+@derive(std.Json)
+pub struct DevKept {
+    pub key: str
+    pub text: str
+    pub ids: Vec<str>
+    pub yes: bool
+    pub x: f64
+    pub y: f64
+}
+
+@derive(std.Json)
+pub struct DevKeptState {
+    pub kept: Vec<DevKept>
+}
+
+pub fn DevKept.new(key: str) -> DevKept {
+    DevKept { key: key.clone(), text: "", ids: Vec.new(), yes: false, x: 0.0, y: 0.0 }
+}
+
+pub struct UiDevInputs {
+    pub place: str
+    pub give: Vec<DevKept>
+}
+
+/// The ids that a binding holds, which its plan doesn't show: the pushed pages, or the selected rows
+@derive(Eq)
+pub struct UiDevNote {
+    pub noted: bool
+    pub ids: Vec<str>
+}
+
+pub fn UiDevInputs.new() -> UiDevInputs { UiDevInputs { place: "", give: Vec.new() } }
+pub fn UiDevNote.new() -> UiDevNote { UiDevNote { noted: false, ids: Vec.new() } }
+
+// --- Keeping ---
+
+/// Selections longer than this are not kept.
+priv const KEPT_IDS_MAX: u64 = 5000u64
+/// Pages that are gone would pile up in a long day. The ones kept first go first.
+priv const KEPT_MAX: u64 = 400u64
+
+pub fn kept_find(list: Vec<DevKept>, key: str) -> i64 {
+    for i in 0..list.len() {
+        if list[i].key == key { return i.to_i64() }
+    }
+    -1i64
+}
+
+pub fn kept_put(mut list: Vec<DevKept>, move e: DevKept) {
+    let i = kept_find(list, e.key)
+    if i >= 0i64 {
+        list[i.to_u64()] = move e
+        return
+    }
+    if list.len() >= KEPT_MAX {
+        try { let _ = list.remove(0u64)? } catch { std.NotFound { .. } => () }
+    }
+    list.push(move e)
+}
+
+pub fn kept_remove(mut list: Vec<DevKept>, key: str) {
+    let i = kept_find(list, key)
+    if i < 0i64 { return }
+    try { let _ = list.remove(i.to_u64())? } catch { std.NotFound { .. } => () }
+}
+
+priv fn kept_page(mut out: Vec<DevKept>, page: UiPagePlan) {
+    let at = "${page.pane}/${page.id}"
+    if page.has_search {
+        let e = DevKept.new("search ${at}")
+        e.text = page.search_query.clone()
+        kept_put(mut out, move e)
+    }
+    for i in 0..page.collections.len() {
+        let list = "${at}/${ui_key_id(page.collections[i].id)}"
+        if page.collections[i].has_sort {
+            let e = DevKept.new("sort ${list}")
+            e.text = page.collections[i].sort_col.clone()
+            e.yes = page.collections[i].sort_asc
+            kept_put(mut out, move e)
+        }
+        if page.collections[i].dev.noted {
+            let e = DevKept.new("pick ${list}")
+            e.ids = page.collections[i].dev.ids.clone()
+            kept_put(mut out, move e)
+        } else if page.collections[i].has_selection {
+            kept_remove(mut out, "pick ${list}") // too long to keep
+        }
+    }
+}
+
+/// Puts what `plan` shows into `out`. What it doesn't show, a page that isn't declared now, stays as it was.
+pub fn kept_plan(mut out: Vec<DevKept>, plan: UiPlan) {
+    if plan.active_dest_id.len() > 0u64 {
+        let e = DevKept.new("tab")
+        e.text = plan.active_dest_id.clone()
+        kept_put(mut out, move e)
+    }
+    if plan.dev.noted {
+        let e = DevKept.new("path")
+        e.ids = plan.dev.ids.clone()
+        kept_put(mut out, move e)
+    }
+    for i in 0..plan.destinations.len() {
+        kept_page(mut out, plan.destinations[i].root_page)
+        if plan.destinations[i].has_detail {
+            kept_page(mut out, plan.destinations[i].detail_page)
+        }
+        for k in 0..plan.destinations[i].pushed_pages.len() {
+            kept_page(mut out, plan.destinations[i].pushed_pages[k])
+        }
+    }
+}
+
+// --- Forms ---
+
+/// A longer text is not kept.
+priv const KEPT_TEXT_MAX: u64 = 16384u64
+
+/// Whether a person sets the value of `c`, and a restart may set it again. A slider is left out: it often follows what plays.
+priv fn kept_is_draft(c: UiControlPlan) -> bool {
+    c.kind == UI_CTRL_TEXT_FIELD || c.kind == UI_CTRL_TEXT_AREA || c.kind == UI_CTRL_SWITCH || c.kind == UI_CTRL_PICKER
+        || c.kind == UI_CTRL_SEGMENTED || c.kind == UI_CTRL_DATE || c.kind == UI_CTRL_TIME || c.kind == UI_CTRL_STEPPER
+}
+
+priv fn kept_draft_key(at: str, c: UiControlPlan) -> str { "draft ${at}/${c.kind}/${ui_key_id(c.id)}" }
+
+priv fn kept_draft(key: str, c: UiControlPlan) -> DevKept {
+    let e = DevKept.new(key)
+    if c.kind == UI_CTRL_TEXT_FIELD || c.kind == UI_CTRL_TEXT_AREA {
+        e.text = c.text.clone()
+    } else if c.kind == UI_CTRL_SWITCH {
+        e.yes = c.bool_val
+    } else if c.kind == UI_CTRL_PICKER || c.kind == UI_CTRL_SEGMENTED {
+        e.x = c.u64_val.to_f64()
+    } else {
+        e.x = c.f64_val
+    }
+    e
+}
+
+priv fn kept_same_draft(a: DevKept, b: DevKept) -> bool { a.text == b.text && a.yes == b.yes && (a.x - b.x).abs() < 0.000001 }
+
+/// Keeps what was typed or set since the last time (`edited`, the hashes of the controls). A value that changed without that
+/// came from the app: it saved the form, or shows another record in it, and the draft is over.
+priv fn kept_drafts(mut dev: UiDev, some: bool, at: str, sections: Vec<UiFormSectionPlan>) {
+    for s in sections {
+        for c in s.controls {
+            if c.secure {
+                let key = kept_draft_key(at, c)
+                kept_remove(mut dev.kept, key)
+                if !dev.secret.contains(key) { dev.secret.push(move key) }
+                continue
+            }
+            if !some || !kept_is_draft(c) { continue }
+            let key = kept_draft_key(at, c)
+            // "Show password" makes a plain field of a secure one, with the password in it
+            if c.text.len() > KEPT_TEXT_MAX || dev.secret.contains(key) { kept_remove(mut dev.kept, key); continue }
+            let now = kept_draft(key, c)
+            if dev.edited.contains(fnv1a_u32(c.id)) { kept_put(mut dev.kept, move now); continue }
+            let i = kept_find(dev.kept, key)
+            if i >= 0i64 && !kept_same_draft(dev.kept[i.to_u64()], now) { kept_remove(mut dev.kept, key) }
+        }
+    }
+}
+
+priv fn kept_forget_drafts(mut out: Vec<DevKept>, start: str) {
+    let i = out.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if out[i].key.starts_with(start) { try { let _ = out.remove(i)? } catch { std.NotFound { .. } => () } }
+    }
+}
+
+priv fn kept_page_drafts(mut dev: UiDev, some: bool, page: UiPagePlan) {
+    if page.form_sections.len() > 0u64 { kept_drafts(mut dev, some, "${page.pane}/${page.id}", page.form_sections) }
+}
+
+priv fn kept_all_drafts(mut dev: UiDev, plan: UiPlan) {
+    let some = dev.edited.len() > 0u64
+    for e in dev.kept { if e.key.starts_with("draft ") { some = true; break } }
+    for d in plan.destinations {
+        kept_page_drafts(mut dev, some, d.root_page)
+        if d.has_detail { kept_page_drafts(mut dev, some, d.detail_page) }
+        for p in d.pushed_pages { kept_page_drafts(mut dev, some, p) }
+    }
+    // A sheet that closed was saved or cancelled
+    if plan.sheet.open { kept_drafts(mut dev, some, "h/${plan.sheet.id}", plan.sheet.form_sections) }
+    else if some { kept_forget_drafts(mut dev.kept, "draft h/") }
+    if plan.cover.open { kept_drafts(mut dev, some, "c/${plan.cover.id}", plan.cover.form_sections) }
+    else if some { kept_forget_drafts(mut dev.kept, "draft c/") }
+    if dev.edited.len() > 0u64 { dev.edited = Vec.new() }
+}
+
+/// A person typed in or set these controls. The next `kept_all_drafts` looks up what they hold now.
+pub fn ui_kept_edited(mut rt: UiWindowRuntime, texts: [UiTextInputEv], controls: [UiCtrlInputEv]) {
+    if !rt.dev.keeps { return }
+    for ev in texts { if !rt.dev.edited.contains(ev.id_hash) { rt.dev.edited.push(ev.id_hash) } }
+    for ev in controls { if !rt.dev.edited.contains(ev.id_hash) { rt.dev.edited.push(ev.id_hash) } }
+}
+
+/// Can the draft `e` go back into one of these controls? If so it learns the control's key and kind, for `kept_give_draft`.
+priv fn kept_judge_draft(mut e: DevKept, at: str, sections: Vec<UiFormSectionPlan>) -> u32 {
+    for s in sections {
+        for c in s.controls {
+            if !kept_is_draft(c) || kept_draft_key(at, c) != e.key { continue }
+            if c.secure || kept_same_draft(e, kept_draft(e.key, c)) { return KEPT_DROP }
+            let choice = c.kind == UI_CTRL_PICKER || c.kind == UI_CTRL_SEGMENTED
+            if choice && (e.x < 0.0 || e.x >= c.options.len().to_f64()) { return KEPT_DROP }
+            e.ids = [c.id.clone()]
+            e.y = c.kind.to_f64()
+            return KEPT_GIVE
+        }
+    }
+    KEPT_WAIT
+}
+
+/// The same event as when the person sets the control, so the app's binding takes it, and `s.switch_changed` and its like
+/// send their message.
+priv fn kept_give_draft(mut next: UiFrameInputs, e: DevKept) {
+    let hash = fnv1a_u32(e.ids[0])
+    let kind = e.y.to_u32()
+    if kind == UI_CTRL_TEXT_FIELD || kind == UI_CTRL_TEXT_AREA {
+        next.text_evs.push(UiTextInputEv { id_hash: hash, text: e.text.clone(), submitted: false, edit_rev: 0u32 })
+        return
+    }
+    next.ctrl_evs.push(UiCtrlInputEv {
+        id_hash: hash, kind: 0u32, int_val: if e.yes { 1i64 } else { e.x.to_i64() }, f32_val: 0.0, f64_val: e.x, color_val: Color.clear(),
+    })
+}
+
+// --- Putting back ---
+
+pub const KEPT_WAIT: u32 = 0u32
+pub const KEPT_GIVE: u32 = 1u32
+pub const KEPT_DROP: u32 = 2u32
+
+/// Can `e`, kept for `page` or a list on it, go back? `KEPT_WAIT` if it isn't for this page.
+priv fn kept_judge_on_page(e: DevKept, page: UiPagePlan) -> u32 {
+    let at = "${page.pane}/${page.id}"
+    if e.key == "search ${at}" {
+        return if !page.has_search { KEPT_WAIT } else if page.search_query == e.text { KEPT_DROP } else { KEPT_GIVE }
+    }
+    for i in 0..page.collections.len() {
+        let list = "${at}/${ui_key_id(page.collections[i].id)}"
+        if e.key == "sort ${list}" && page.collections[i].has_sort {
+            if page.collections[i].columns.len() == 0u64 { return KEPT_GIVE }
+            for k in 0..page.collections[i].columns.len() {
+                if page.collections[i].columns[k].name == e.text { return KEPT_GIVE }
+            }
+            return KEPT_DROP // the column is gone from the code
+        }
+        if e.key == "pick ${list}" && page.collections[i].dev.noted {
+            return KEPT_GIVE
+        }
+    }
+    KEPT_WAIT
+}
+
+priv fn kept_judge_any_draft(mut e: DevKept, plan: UiPlan) -> u32 {
+    if plan.sheet.open && e.key.starts_with("draft h/") { return kept_judge_draft(mut e, "h/${plan.sheet.id}", plan.sheet.form_sections) }
+    if plan.cover.open && e.key.starts_with("draft c/") { return kept_judge_draft(mut e, "c/${plan.cover.id}", plan.cover.form_sections) }
+    for d in plan.destinations {
+        let v = kept_judge_draft(mut e, "${d.root_page.pane}/${d.root_page.id}", d.root_page.form_sections)
+        if v == KEPT_WAIT && d.has_detail { v = kept_judge_draft(mut e, "${d.detail_page.pane}/${d.detail_page.id}", d.detail_page.form_sections) }
+        for p in d.pushed_pages { if v == KEPT_WAIT { v = kept_judge_draft(mut e, "${p.pane}/${p.id}", p.form_sections) } }
+        if v != KEPT_WAIT { return v }
+    }
+    KEPT_WAIT
+}
+
+/// What to do with `e` now that the app describes `plan`. Drops the rows of a selection that no longer exist.
+pub fn kept_judge(mut e: DevKept, plan: UiPlan, for_mac: bool) -> u32 {
+    if e.key == "tab" {
+        for i in 0..plan.destinations.len() {
+            if plan.destinations[i].id != e.text { continue }
+            let hidden = if for_mac { plan.destinations[i].ios_only } else { plan.destinations[i].sidebar_only }
+            return if hidden || plan.active_dest_id == e.text { KEPT_DROP } else { KEPT_GIVE }
+        }
+        return if plan.destinations.len() > 0u64 { KEPT_DROP } else { KEPT_WAIT }
+    }
+    if e.key.starts_with("draft ") { return kept_judge_any_draft(mut e, plan) }
+    if e.key == "path" { return if plan.dev.noted { KEPT_GIVE } else { KEPT_WAIT } }
+    for i in 0..plan.destinations.len() {
+        let v = kept_judge_on_page(e, plan.destinations[i].root_page)
+        if v == KEPT_WAIT && plan.destinations[i].has_detail {
+            v = kept_judge_on_page(e, plan.destinations[i].detail_page)
+        }
+        for k in 0..plan.destinations[i].pushed_pages.len() {
+            if v == KEPT_WAIT { v = kept_judge_on_page(e, plan.destinations[i].pushed_pages[k]) }
+        }
+        if v == KEPT_GIVE && e.ids.len() > 0u64 { return kept_judge_rows(mut e, plan) }
+        if v != KEPT_WAIT { return v }
+    }
+    KEPT_WAIT
+}
+
+pub struct KeptRows {
+    pub there: Vec<str>
+    pub total: u64
+    pub described: u64
+}
+
+priv fn kept_find_rows(mut found: KeptRows, ids: Vec<str>, page: UiPagePlan) {
+    for c in 0..page.collections.len() {
+        if !page.collections[c].dev.noted { continue }
+        for s in 0..page.collections[c].sections.len() {
+            found.total = found.total + page.collections[c].sections[s].total_count
+            found.described = found.described + page.collections[c].sections[s].rows.len()
+            for r in 0..page.collections[c].sections[s].rows.len() {
+                for k in 0..ids.len() {
+                    if page.collections[c].sections[s].rows[r].id == ids[k] { found.there.push(ids[k].clone()) }
+                }
+            }
+        }
+    }
+}
+
+/// Takes the rows that no longer exist out of a selection. Two pages often share one selection, with a filter on
+/// one of them, so a row is only gone if no list has it, and only if every list told all of its rows.
+priv fn kept_judge_rows(mut e: DevKept, plan: UiPlan) -> u32 {
+    let found = KeptRows { there: Vec.new(), total: 0u64, described: 0u64 }
+    for i in 0..plan.destinations.len() {
+        kept_find_rows(mut found, e.ids, plan.destinations[i].root_page)
+        if plan.destinations[i].has_detail { kept_find_rows(mut found, e.ids, plan.destinations[i].detail_page) }
+        for k in 0..plan.destinations[i].pushed_pages.len() { kept_find_rows(mut found, e.ids, plan.destinations[i].pushed_pages[k]) }
+    }
+    if found.total == 0u64 { return KEPT_WAIT }
+    if found.described < found.total { return KEPT_GIVE }
+    let left: Vec<str> = Vec.new()
+    for k in 0..e.ids.len() {
+        for t in 0..found.there.len() {
+            if found.there[t] == e.ids[k] { left.push(e.ids[k].clone()); break }
+        }
+    }
+    if left.len() == 0u64 { return KEPT_DROP }
+    e.ids = left
+    KEPT_GIVE
+}
+
+/// Moves what can go back now from `waiting` to the answer.
+pub fn kept_take_ready(mut waiting: Vec<DevKept>, plan: UiPlan, for_mac: bool) -> Vec<DevKept> {
+    let ready: Vec<DevKept> = Vec.new()
+    let rest: Vec<DevKept> = Vec.new()
+    for i in 0..waiting.len() {
+        let e = waiting[i].clone()
+        let v = kept_judge(mut e, plan, for_mac)
+        if v == KEPT_GIVE { ready.push(move e) } else if v == KEPT_WAIT { rest.push(move e) }
+    }
+    waiting = move rest
+    ready
+}
+
+/// Did the person do something in the window? Then nothing may move under their hands any more.
+pub fn kept_touched(inp: UiFrameInputs) -> bool {
+    inp.clicked_id.len() > 0u64 || inp.menu_action_id != 0u32 || inp.toolbar_action_id != 0u32
+        || inp.swipe_row_hash != 0u32 || inp.shortcut_key.len() > 0u64 || inp.select_all_pressed
+        || inp.sort_clicked_col.len() > 0u64 || inp.tab_selected_id.len() > 0u64 || inp.sidebar_selected_id.len() > 0u64
+        || inp.nav_popped || inp.search_changed || inp.text_evs.len() > 0u64 || inp.ctrl_evs.len() > 0u64
+}
+
+pub fn ui_kept_restore(mut rt: UiWindowRuntime, plan: UiPlan, inp: UiFrameInputs) -> bool needs { BkHost } {
+    if rt.dev.offer.len() > 0u64 { kept_offer(mut rt, inp) }
+    rt.dev.giving = false
+    if rt.dev.gave_path {
+        rt.dev.gave_path = false
+        // The pushed page is gone from the code, or the row it showed: back to the page itself.
+        let di = ui_find_active_dest(plan, rt.platform == PLATFORM_MACOS)
+        if inp.is_compact && plan.dev.ids.len() > 0u64 && di >= 0i64 && plan.destinations[di.to_u64()].pushed_pages.len() == 0u64 {
+            rt.dev.give = [DevKept.new("path")]
+            return true
+        }
+    }
+    if rt.dev.waiting.len() == 0u64 { return false }
+    if kept_touched(inp) {
+        // Now the person decides. Only a scroll view that wasn't on screen yet still gets its place when it comes.
+        let rest: Vec<DevKept> = Vec.new()
+        for i in 0..rt.dev.waiting.len() {
+            let e = rt.dev.waiting[i].clone()
+            if !e.key.starts_with("scroll ") { continue }
+            let k = rt_ensure_scroll(mut rt, e.key[7u64..e.key.len()].clone())
+            if !rt.scrolls[k].mac_y.hosted && !rt.scrolls[k].ios_y.hosted { rest.push(move e) }
+        }
+        rt.dev.waiting = move rest
+        return false
+    }
+    rt.dev.give = kept_take_ready(mut rt.dev.waiting, plan, rt.platform == PLATFORM_MACOS)
+    rt.dev.gave_path = kept_find(rt.dev.give, "path") >= 0i64
+    rt.dev.give.len() > 0u64
+}
+
+/// What `ui_kept_restore` found goes to the next `draw`. Drafts go as input, so all that is really input is left out of it.
+pub fn ui_kept_feed(mut rt: UiWindowRuntime, mut next: UiFrameInputs) {
+    rt.dev.giving = rt.dev.give.len() > 0u64
+    if !rt.dev.giving { return }
+    let drafts: Vec<DevKept> = Vec.new()
+    for e in rt.dev.give { if e.key.starts_with("draft ") { drafts.push(e.clone()) } }
+    if drafts.len() > 0u64 && next.fresh_loads {
+        // That pass hands over what the app has loaded, which may be what the form shows
+        for e in drafts { rt.dev.waiting.push(e.clone()) }
+    } else if drafts.len() > 0u64 {
+        next = ui_frame_environment(next)
+        next.fresh_loads = true // the messages of this pass go to `on`
+        for e in drafts { kept_give_draft(mut next, e) }
+    }
+    next.dev.give = rt.dev.give.clone()
+    rt.dev.give = Vec.new()
+}
+
+pub fn ui_kept_giving(rt: UiWindowRuntime) -> bool { rt.dev.giving }
+
+pub fn ui_kept_tab(inp: UiFrameInputs, mut dest_id: str) -> bool {
+    let i = kept_find(inp.dev.give, "tab")
+    if i < 0i64 { return false }
+    dest_id = inp.dev.give[i.to_u64()].text.clone()
+    true
+}
+
+pub fn ui_kept_path(inp: UiFrameInputs, mut path: NavPath) -> bool {
+    let i = kept_find(inp.dev.give, "path")
+    if i < 0i64 { return false }
+    let kept = inp.dev.give[i.to_u64()].ids.clone()
+    path = NavPath.new()
+    let k = 0u64
+    while k + 1u64 < kept.len() {
+        path.push(kept[k], kept[k + 1u64])
+        k = k + 2u64
+    }
+    true
+}
+
+pub fn ui_kept_note_path(mut note: UiDevNote, path: NavPath) {
+    note.noted = true
+    note.ids = Vec.new()
+    for i in 0..path.entries.len() {
+        note.ids.push(path.entries[i].id.clone())
+        note.ids.push(path.entries[i].title.clone())
+    }
+}
+
+priv fn kept_page_key(inp: UiFrameInputs, page_id: str) -> str { "${inp.pane}/${page_id}" }
+
+pub fn ui_kept_search(inp: UiFrameInputs, page_id: str, mut query: str) -> bool {
+    if inp.dev.give.len() == 0u64 { return false }
+    let i = kept_find(inp.dev.give, "search ${kept_page_key(inp, page_id)}")
+    if i < 0i64 { return false }
+    query = inp.dev.give[i.to_u64()].text.clone()
+    true
+}
+
+pub fn ui_kept_enter_page(mut inp: UiFrameInputs, page_id: str) {
+    if inp.dev.give.len() > 0u64 { inp.dev.place = kept_page_key(inp, page_id) }
+}
+
+pub fn ui_kept_sort(inp: UiFrameInputs, col_id: str, mut col_name: str, mut asc: bool) -> bool {
+    if inp.dev.give.len() == 0u64 { return false }
+    let i = kept_find(inp.dev.give, "sort ${inp.dev.place}/${ui_key_id(col_id)}")
+    if i < 0i64 { return false }
+    col_name = inp.dev.give[i.to_u64()].text.clone()
+    asc = inp.dev.give[i.to_u64()].yes
+    true
+}
+
+pub fn ui_kept_selection(inp: UiFrameInputs, col_id: str, mut sel: SelectionSet) -> bool {
+    if inp.dev.give.len() == 0u64 { return false }
+    let i = kept_find(inp.dev.give, "pick ${inp.dev.place}/${ui_key_id(col_id)}")
+    if i < 0i64 { return false }
+    sel.clear()
+    sel.select_all(inp.dev.give[i.to_u64()].ids.view_of())
+    true
+}
+
+pub fn ui_kept_note_selection(mut note: UiDevNote, sel: SelectionSet) {
+    note.noted = sel.count() <= KEPT_IDS_MAX
+    note.ids = if note.noted { sel.ids() } else { Vec.new() }
+}
+
+// --- The window ---
+
+/// The host's word on what this process may do, in the app's defaults for as long as it runs: KEPT_SAVES or KEPT_RESTORES. On
+/// the Mac it restores only what AppKit brings back (`BKKeptRestorer` in mac/appkit/window_state.inc): not after Force Quit,
+/// and not if the person closes windows when quitting. AppKit says so when the window is there already, so what was stored is
+/// an offer until then. A window without a screen, as in tests, keeps nothing.
+pub const KEPT_MODE: str = "bk.kept.mode"
+pub const KEPT_SAVES: str = "1"
+pub const KEPT_RESTORES: str = "2"
+/// Of a state that is longer, the selections and drafts are left out.
+priv const KEPT_BYTES_MAX: u64 = 262144u64
+/// So many draws the offer stands. AppKit's word comes before the first, or right after it.
+priv const KEPT_OFFER_DRAWS: u32 = 120u32
+
+/// A window was made. `first`: the one that goes on where the app left off.
+pub fn ui_kept_open(mut rt: UiWindowRuntime, first: bool) needs { BkHost } {
+    if !first { return }
+    if host_defaults_get(KEPT_MODE) is .Some(mode) { kept_open_as(mut rt, mode) }
+}
+
+priv fn kept_open_as(mut rt: UiWindowRuntime, mode: str) needs { BkHost } {
+    if rt.win_state_key.len() == 0u64 { return }
+    rt.dev.keeps = true
+    rt.dev.store = "${rt.win_state_key}_kept"
+    rt.dev.offer = host_defaults_get(rt.dev.store) ?? ""
+    kept_take_offer(mut rt, mode)
+}
+
+/// Goes on with what was stored, if the host says so.
+priv fn kept_take_offer(mut rt: UiWindowRuntime, mode: str) {
+    if rt.dev.offer.len() == 0u64 || mode != KEPT_RESTORES { return }
+    let json = rt.dev.offer.clone()
+    rt.dev.offer = ""
+    try { rt.dev.kept = std.json.decode<DevKeptState>(json)?.kept } catch { _ => return }
+    kept_start(mut rt)
+    if rt.chrome_inited { ui_kept_chrome(mut rt) }
+}
+
+/// No word yet: asks again with each draw, until the person does something.
+priv fn kept_offer(mut rt: UiWindowRuntime, inp: UiFrameInputs) needs { BkHost } {
+    rt.dev.offered = rt.dev.offered + 1u32
+    if kept_touched(inp) || rt.dev.offered > KEPT_OFFER_DRAWS { rt.dev.offer = ""; return }
+    kept_take_offer(mut rt, host_defaults_get(KEPT_MODE) ?? "")
+}
+
+/// A whole frame is on screen.
+pub fn ui_kept_rendered(mut rt: UiWindowRuntime, plan: UiPlan, moving: bool) needs { BkHost } {
+    if rt.dev.store.len() == 0u64 { return }
+    if rt.dev.waiting.len() > 0u64 { kept_scroll_on(mut rt) }
+    ui_kept_commit(mut rt, plan, !moving)
+}
+
+/// Stores what the window shows now, if that changed. Not while something moves (`settled`): the last frame of it comes here
+/// too. In the background there is no such frame, and iOS may end the app right after the tick.
+pub fn ui_kept_commit(mut rt: UiWindowRuntime, plan: UiPlan, settled: bool) needs { BkHost } {
+    if rt.dev.store.len() == 0u64 || (!settled && rt.dev.written.len() > 0u64) { return }
+    kept_window(mut rt, plan)
+    let json = std.json.encode(DevKeptState { kept: rt.dev.kept.clone() })
+    if json.len() > KEPT_BYTES_MAX {
+        let less: Vec<DevKept> = Vec.new()
+        for e in rt.dev.kept { if !e.key.starts_with("pick ") && !e.key.starts_with("draft ") { less.push(e.clone()) } }
+        json = std.json.encode(DevKeptState { kept: move less })
+    }
+    if json == rt.dev.written { return }
+    host_defaults_set(rt.dev.store, json)
+    rt.dev.written = json
+}
+
+/// The window that keeps its state closes. The next one goes on with that: it is what the person sees at the next save.
+pub fn ui_kept_follow(mut rt: UiWindowRuntime, mut gone: UiWindowRuntime) {
+    if !gone.dev.keeps { return }
+    gone.dev.keeps = false
+    rt.dev.keeps = true
+    rt.dev.store = gone.dev.store.clone()
+    rt.dev.kept = gone.dev.kept.clone()
+    rt.dev.written = ""
+    rt.needs_settle = true // a whole frame, which writes it down
+}
+
+/// A scroll view on the Mac takes its place from `rt.scrolls` when it is made, so that goes back at once. On the
+/// iPhone it goes back one frame later (`kept_scroll_on`): a list there takes the height of its rows from the first
+/// one it draws, and that must be the same one as at every other start. The rest waits until the app has read its
+/// data and says what is there.
+pub fn kept_start(mut rt: UiWindowRuntime) {
+    rt.dev.waiting = Vec.new()
+    for i in 0..rt.dev.kept.len() {
+        let e = rt.dev.kept[i].clone()
+        if e.key.starts_with("scroll ") {
+            if e.x.abs() < 0.5 && e.y.abs() < 0.5 { continue }
+            let k = rt_ensure_scroll(mut rt, e.key[7u64..e.key.len()].clone())
+            if rt.platform == PLATFORM_MACOS && !rt.scrolls[k].mac_y.hosted {
+                rt.scrolls[k].mac_x.offset_f64 = e.x
+                rt.scrolls[k].mac_y.offset_f64 = e.y
+            }
+        }
+        if e.key != "inspector" && e.key != "sidebar" && e.key != "waiting" { rt.dev.waiting.push(move e) }
+    }
+}
+
+pub fn ui_kept_chrome(mut rt: UiWindowRuntime) {
+    let s = kept_find(rt.dev.kept, "sidebar")
+    if s >= 0i64 && !rt.dev.kept[s.to_u64()].yes && rt.chrome.has_sidebar { chrome_set_sidebar_open(mut rt.chrome, false, false) }
+    let i = kept_find(rt.dev.kept, "inspector")
+    if i < 0i64 || rt.dev.kept[i.to_u64()].yes { return }
+    if rt.chrome.has_inspector {
+        chrome_set_inspector_open(mut rt.chrome, false, false)
+    } else {
+        rt.chrome.user_inspector_open = false
+    }
+}
+
+/// The row at the top of the screen, for a page with lists whose rows differ in height: a new start knows nothing of those
+/// heights, and the same offset would show other rows. The list's scroll key, the row's number, and how far the page is
+/// scrolled past the row's top.
+priv fn kept_top_row(rt: UiWindowRuntime, sc: u64, y: f64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let from: f64 = 0.0
+    for shown in rt.shown_rows {
+        let vi = rt_find_varied(rt, shown.block_id)
+        if shown.sc != sc || vi < 0i64 || shown.top > y || (out.len() > 0u64 && shown.top < from) { continue }
+        let v = rt.varied[vi.to_u64()]
+        let below = y - shown.top - v.origin
+        let before: u64 = 0u64
+        for si in 0..v.sections.len() {
+            let n = v.sections[si].rows.count
+            if n > 0u64 && (v.sections[si].rows_y <= below || before == 0u64) {
+                let row = varlist_index_at_y(v.sections[si].rows, below - v.sections[si].rows_y)
+                if row >= n { row = n - 1u64 }
+                let past = (below - varied_y(v, si, row)).round()
+                out = [shown.block_id.clone(), "${before + row}", "${if past > 0.0 { past.to_u64() } else { 0u64 }}"]
+                from = shown.top
+            }
+            before = before + n
+        }
+    }
+    out
+}
+
+priv fn kept_number(s: str) -> u64 { try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 } }
+
+/// Sends a page to the row that was at the top of its screen (`kept_top_row`), once that list is drawn and has the row.
+priv fn kept_go_to_row(mut rt: UiWindowRuntime, e: DevKept) -> bool {
+    if e.ids.len() != 3u64 { return false }
+    for i in 0..rt.shown_rows.len() {
+        if rt.shown_rows[i].block_id != e.ids[0] || !rt.shown_rows[i].varies { continue }
+        let left = kept_number(e.ids[1])
+        for n in rt.shown_rows[i].counts {
+            if left < n {
+                let list = rt.shown_rows[i].list.clone()
+                rt.goals.push(UiScrollGoal { list, id: "", index: kept_number(e.ids[1]), by: kept_number(e.ids[2]).to_f64(), flags: UI_GOAL_TOP, block: e.ids[0].clone() })
+                return true
+            }
+            left = left - n
+        }
+    }
+    false
+}
+
+/// Moves a list that stands at the top although it was further down: on the iPhone after its first frame, and on
+/// both when it was still empty then, as soon as it is long enough.
+priv fn kept_scroll_on(mut rt: UiWindowRuntime) {
+    let mac = rt.platform == PLATFORM_MACOS
+    let rest: Vec<DevKept> = Vec.new()
+    for i in 0..rt.dev.waiting.len() {
+        let e = rt.dev.waiting[i].clone()
+        if !e.key.starts_with("scroll ") { rest.push(move e); continue }
+        let k = rt_ensure_scroll(mut rt, e.key[7u64..e.key.len()].clone())
+        if mac {
+            if !rt.scrolls[k].mac_y.hosted { rest.push(move e); continue }
+            if kept_go_to_row(mut rt, e) { rt.needs_settle = true; continue }
+            if (rt.scrolls[k].mac_y.offset_f64 - e.y).abs() < 1.0 { continue }
+            if rt.scrolls[k].mac_y.max_offset_f64 < e.y - 1.0 { rest.push(move e); continue }
+            rt.scrolls[k].mac_y.pending_offset = e.y
+            rt.scrolls[k].mac_y.pending_set = true
+        } else {
+            if !rt.scrolls[k].ios_y.hosted { rest.push(move e); continue }
+            if kept_go_to_row(mut rt, e) { rt.needs_settle = true; continue }
+            if (rt.scrolls[k].ios_y.offset_y_f64 - e.y).abs() < 1.0 { continue }
+            if rt.scrolls[k].ios_y.max_scroll.to_f64() < e.y - 1.0 { rest.push(move e); continue }
+            rt.scrolls[k].ios_y.pending_offset_x = e.x
+            rt.scrolls[k].ios_y.pending_offset_y = e.y
+            rt.scrolls[k].ios_y.pending_set_offset = true
+        }
+        rt.needs_settle = true
+    }
+    rt.dev.waiting = move rest
+}
+
+/// Brings `rt.dev.kept` up to date with what the window shows.
+pub fn kept_window(mut rt: UiWindowRuntime, plan: UiPlan) {
+    kept_plan(mut rt.dev.kept, plan)
+    kept_all_drafts(mut rt.dev, plan)
+    for i in 0..rt.scrolls.len() {
+        // All sheets have this one scroll view. The sheet closes, and the next one may be another.
+        if rt.scrolls[i].id.starts_with("__bk_") { continue }
+        let e = DevKept.new("scroll ${rt.scrolls[i].id}")
+        if rt.platform == PLATFORM_MACOS {
+            e.x = rt.scrolls[i].mac_x.offset_f64
+            e.y = rt.scrolls[i].mac_y.offset_f64
+        } else {
+            e.x = rt.scrolls[i].ios_y.offset_x_f64
+            e.y = rt.scrolls[i].ios_y.offset_y_f64
+        }
+        // A page's lists and forms have an entry of their own for their rows' heights, which never scrolls
+        let was = kept_find(rt.dev.kept, e.key)
+        if e.x == 0.0 && e.y == 0.0 && was < 0i64 { continue }
+        e.ids = kept_top_row(rt, i, e.y)
+        // A page that isn't drawn now stays where it is
+        if e.ids.len() == 0u64 && was >= 0i64 && rt.dev.kept[was.to_u64()].y == e.y && rt.dev.kept[was.to_u64()].ids.len() > 0u64 { e.ids = rt.dev.kept[was.to_u64()].ids.clone() }
+        kept_put(mut rt.dev.kept, move e)
+    }
+    if rt.platform == PLATFORM_MACOS && rt.chrome_inited {
+        let e = DevKept.new("inspector")
+        e.yes = rt.chrome.user_inspector_open
+        kept_put(mut rt.dev.kept, move e)
+        if rt.chrome.has_sidebar {
+            let s = DevKept.new("sidebar")
+            s.yes = rt.chrome.sidebar_open
+            kept_put(mut rt.dev.kept, move s)
+        }
+    }
+    // What still waits for its page is worth more than the page's first state.
+    let waiting = DevKept.new("waiting")
+    for i in 0..rt.dev.waiting.len() {
+        waiting.ids.push(rt.dev.waiting[i].key.clone())
+        kept_put(mut rt.dev.kept, rt.dev.waiting[i].clone())
+    }
+    kept_put(mut rt.dev.kept, move waiting)
+}

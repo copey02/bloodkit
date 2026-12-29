@@ -24,10 +24,13 @@ pub struct UiAppTimer<Msg> {
     pub home: u64
 }
 
-/// The app's repeating timers, one for each key, whichever window started them.
+/// What the app and not one window waits for: its repeating timers, one for each key, whichever window started them, and
+/// changes that Undo made in a database.
 pub struct UiAppTimers<Msg> {
     pub list: Vec<UiAppTimer<Msg>>
     pub next_id: u32
+    /// The message of `fx.db_watch`
+    pub db_watch: Option<Msg> = .None
 }
 
 pub fn UiAppTimers.new<Msg>() -> UiAppTimers<Msg> { UiAppTimers { list: Vec.new(), next_id: 1u32 } }
@@ -85,6 +88,28 @@ pub fn UiAppTimers.take_ticks<Msg: std.Clone>(t: UiAppTimers<Msg>, evs: [Event],
             if t.list[i].timer_id == evs[ei].a { q.ready.push(t.list[i].msg.clone()) }
         }
     }
+}
+
+/// Whether Undo or Redo reached a database in `evs`. The rows are changed by then, or were found changed by someone else: either
+/// way what the app has read is out of date, so the message of `fx.db_watch` goes in the queue, once for all of `evs`.
+pub fn UiAppTimers.take_db_undos<Msg: std.Clone>(t: UiAppTimers<Msg>, evs: [Event], handle: u64, mut rt: UiWindowRuntime, mut q: UiMsgQueue<Msg>) -> bool needs { BkHost } {
+    let any = false
+    let failed: Option<bool> = .None
+    for ei in 0..evs.len() {
+        if evs[ei].kind != EV_UNDO || evs[ei].c == UI_UNDO_MESSAGE { continue }
+        any = true
+        failed = if evs[ei].c == UI_UNDO_DB_FAILED { .Some(evs[ei].b != 0u32) } else { .None }
+    }
+    if !any { return false }
+    rt.state_gen = rt.state_gen + 1u64
+    if t.db_watch is .Some(m) { q.ready.push(m.clone()) }
+    // Nothing was undone and the step is still there. Without a word the command would seem broken.
+    if failed is .Some(redo) {
+        let text = std.bytes.of_str(if redo { "Can’t redo. The data has changed since." } else { "Can’t undo. The data has changed since." })
+        let none: [u8; 0] = []
+        let _ = BkHost.notice_show(handle, rt_alloc_req_id(mut rt), text.view_of(), none)
+    }
+    true
 }
 
 pub struct UiPendingTimerMsg<Msg> {
@@ -321,6 +346,11 @@ priv fn ui_drain_retired_undos<Msg>(mut q: UiMsgQueue<Msg>, handle: u64) needs {
         ui_msg_queue_retire_undo(mut q, aid)
     }
 }
+
+/// `c` of an EV_UNDO, as in mac/bloodkit_undo_bridge.h: a step of `fx.undo`, or one of `Db.tx` that was applied or refused.
+pub const UI_UNDO_MESSAGE: u32 = 0u32
+pub const UI_UNDO_DB_DONE: u32 = 1u32
+pub const UI_UNDO_DB_FAILED: u32 = 2u32
 
 pub fn ui_msg_queue_handle_undo<Msg: std.Clone>(mut q: UiMsgQueue<Msg>, action_id: u32, is_redo: bool) {
     if ui_undo_index(q, action_id) is .Some(i) {

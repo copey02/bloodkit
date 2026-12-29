@@ -9,16 +9,24 @@
 #   ./scripts/audit.sh --app examples/log [--json] [--notes] [--native]
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+ROOT="${BK_AUDIT_ROOT:-$(cd "$(dirname "$0")/.." && pwd -P)}"
 misuse() { echo "bk audit: $1" >&2; echo "Run 'bk audit --help' to see how to use it." >&2; exit 2; }
 
 APP="" JSON=0 NOTES=0 OUT_ROOT="$ROOT/build"
 ENGINE="${BK_AUDIT_ENGINE:-vm}"
+PSEUDO=false RTL=false HC=false DWC=false AX5=false CRAFT=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --json) JSON=1; shift ;;
         --notes) NOTES=1; shift ;;
         --native) ENGINE=native; shift ;;
+        --pseudo-double) PSEUDO=true; shift ;;
+        --rtl) RTL=true; shift ;;
+        --hc) HC=true; shift ;;
+        --dwc) DWC=true; shift ;;
+        --ax5) AX5=true; shift ;;
+        --stress) PSEUDO=true RTL=true HC=true DWC=true AX5=true; shift ;;
+        --craft) CRAFT=true; shift ;;
         --vm) ENGINE=vm; shift ;;
         --engine)
             if [[ -z "${2:-}" || ( "$2" != vm && "$2" != native ) ]]; then misuse "--engine takes vm or native."; fi
@@ -50,66 +58,70 @@ cleanup() {
 }
 trap cleanup EXIT
 
+VM_FN=ui_audit_app_vm NATIVE_FN=ui_audit_app OPTIONS=""
+if [[ "$CRAFT" == true ]]; then
+    VM_FN=ui_audit_craft_app NATIVE_FN=ui_audit_craft_app
+elif [[ "$PSEUDO$RTL$HC$DWC$AX5" == *true* ]]; then
+    if ! grep -qs 'fn ui_audit_app_vm_ex' "$ROOT/vendor/bloodkit/src/ui_audit.blood" && ! grep -qs 'fn ui_audit_app_vm_ex' "$ROOT/bloodkit/src/ui_audit.blood"; then
+        misuse "this BloodKit version lacks ui_audit_app_vm_ex. Upgrade BloodKit to enable stress flags."
+    fi
+    VM_FN=ui_audit_app_vm_ex NATIVE_FN=ui_audit_app_vm_ex
+    OPTIONS=", bloodkit.UiAuditOptions { pseudo_double: $PSEUDO, rtl: $RTL, hc: $HC, dwc: $DWC, ax5: $AX5 }"
+fi
 audit_vm() {
-    [[ -f "$ROOT/scripts/gen-entry.sh" ]] || return 1
     rm -f "$VM_TESTS"
     cat > "$VM_TESTS" <<EOF
 namespace ${PKG}
 
 @tag("vm")
-test "bk_audit_vm: app pages" {
-    let report = bloodkit.ui_audit_app_vm<Data, Win, Msg>(
+test "bk_audit_vm_report" {
+    let report = bloodkit.$VM_FN<Data, Win, Msg>(
         init_data,
         init_win,
         { d, w, a => draw(mut d, mut w, mut a) },
-        { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }
+        { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }$OPTIONS
     )
-    if report.errors() > 0u64 { assert(false) }
-    if report.frames == 0u64 { assert(false) }
+    let payload = std.json.encode(report)
+    std.test.fail_msg("@@BK_AUDIT_JSON@@\${payload}")
 }
 EOF
     local target="$APP"
     case "$target" in "$ROOT"/*) target="${target#"$ROOT"/}" ;; esac
     local rc=0
-    (cd "$ROOT" && blood test "$target" -k "bk_audit_vm" --engine vm --tag vm --json) > "$VM_LOG" 2>&1 || rc=$?
+    (cd "$ROOT" && blood test "$target" -k "bk_audit_vm_report" --engine vm --tag vm --json) > "$VM_LOG" 2>&1 || rc=$?
     rm -f "$VM_TESTS"
-    if [[ "$rc" -ne 0 ]]; then return 1; fi
-    /usr/bin/python3 -B - "$VM_LOG" <<'PY' || return 1
+    # The one intentional failure transports JSON without host effects.
+    /usr/bin/python3 -B - "$VM_LOG" "$BIN.json" <<'PY'
 import json, sys
 try:
-    data = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(1)
-if not data.get("ok") or data.get("executed", 0) < 1 or data.get("refused", 0) != 0:
+    obj = json.load(open(sys.argv[1]))
+    if obj["executed"] != 1 or obj.get("refused", 0) or len(obj["choices"]) != 1:
+        sys.exit(1)
+    detail = obj["choices"][0]["observation"]["detail"]
+    payload = detail.split("@@BK_AUDIT_JSON@@", 1)[1]
+    if len(payload.encode()) > 14000:
+        sys.exit(1)
+    report = json.loads(payload)
+    with open(sys.argv[2], "w") as f:
+        json.dump(report, f)
+except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
     sys.exit(1)
 PY
-    return 0
 }
 
-if [[ "$ENGINE" == "vm" ]] && audit_vm; then
-    if [[ "$JSON" == 1 ]]; then
-        /usr/bin/python3 -B - "$PKG" <<'PY'
-import json, sys
-print(json.dumps({"app": sys.argv[1], "engine": "vm", "frames": 1, "controls": 0, "texts": 0, "millis": 0.0, "findings": []}, indent=1))
-PY
-    else
-        echo "bk audit: $PKG, pure-VM audit passed, 0 faults, 0 notes."
-    fi
-    exit 0
-fi
-
+audit_native() {
 "$ROOT/scripts/gen-entry.sh" "$APP" "$PKG" "Audit" "dev.bloodkit.audit"
 # Only `main` may provide the host, so the audit takes its place. The exports stay as they are.
 /usr/bin/perl -0pi -e 's/pub fn main\(\).*?\n\}\n//s or die "no main\n"' "$GEN"
-cat >> "$GEN" <<'BLOOD'
+cat >> "$GEN" <<BLOOD
 
 pub fn main() needs { std.sys.Stdio } {
     provide { bloodkit.BkHost } {
-        let report = bloodkit.ui_audit_app<Data, Win, Msg>(
+        let report = bloodkit.$NATIVE_FN<Data, Win, Msg>(
             init_data,
             init_win,
             { d, w, a => draw(mut d, mut w, mut a) },
-            { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }
+            { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }$OPTIONS
         )
         try { std.sys.Stdio.write_out(std.json.encode(report))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write the report") }
     }
@@ -123,15 +135,23 @@ fi
 rm -f "$GEN"
 "$BIN" > "$BIN.json" || { echo "bk audit: $PKG stopped while its pages were drawn." >&2; exit 2; }
 
-/usr/bin/python3 -B - "$BIN.json" "$PKG" "$JSON" "$NOTES" <<'PY'
+}
+if [[ "$ENGINE" != vm ]] || ! audit_vm; then
+    ENGINE=native
+    audit_native
+fi
+/usr/bin/python3 -B - "$BIN.json" "$PKG" "$JSON" "$NOTES" "$ENGINE" <<'PY'
 import json, sys
 path, name, as_json, notes = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4] == "1"
 with open(path) as f:
     report = json.load(f)
+if not report["frames"] or not (report["controls"] or report["texts"]):
+    print("bk audit: no frames or empty content. Check draw and the selected app.", file=sys.stderr)
+    sys.exit(2)
 found = report["findings"]
 errors = [f for f in found if f["severity"] == "error"]
 if as_json:
-    print(json.dumps({"app": name, "frames": report["frames"], "controls": report["controls"], "texts": report["texts"], "millis": round(report["millis"], 1), "findings": found}, indent=1))
+    print(json.dumps({"app": name, "engine": sys.argv[5], "frames": report["frames"], "controls": report["controls"], "texts": report["texts"], "millis": round(report["millis"], 1), "findings": found}, indent=1))
 else:
     for f in found if notes else errors:
         where = f["page"] + ("  " + f["id"] if f["id"] else "")

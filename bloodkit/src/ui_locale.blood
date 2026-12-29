@@ -1,0 +1,142 @@
+namespace bloodkit
+
+/// Marks text `ui_pseudo_double` already made, so it is never doubled twice.
+pub const UI_PSEUDO_OPEN: str = "\u{e000}"
+pub const UI_PSEUDO_CLOSE: str = "\u{e001}"
+
+priv fn ui_ascii_letter(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+priv fn ui_has_letter(s: str) -> bool {
+    for i in 0..s.len() { if ui_ascii_letter(s.byte(i)) { return true } }
+    false
+}
+
+/// An accented Latin-1 look-alike, or "" when the letter has none.
+priv fn ui_accented(b: u8) -> str {
+    match b {
+        65u8 => "Å", 67u8 => "Ç", 68u8 => "Ð", 69u8 => "É", 73u8 => "Î", 78u8 => "Ñ", 79u8 => "Ö", 85u8 => "Ü", 89u8 => "Ý",
+        97u8 => "å", 99u8 => "ç", 100u8 => "ð", 101u8 => "é", 105u8 => "î", 110u8 => "ñ", 111u8 => "ö", 117u8 => "ü", 121u8 => "ý",
+        _ => "",
+    }
+}
+
+/// Pseudo-localization for layout stress tests: accents the letters and says it twice, so it is about as long as a
+/// wordy translation. Text without letters and text already transformed come back unchanged.
+pub fn ui_pseudo_double(src: str) -> str {
+    if !ui_has_letter(src) || src.starts_with(UI_PSEUDO_OPEN) { return src.clone() }
+    let body = ""
+    let i = 0u64
+    while i < src.len() {
+        let j = next_boundary(src, i)
+        let mapped = if j == i + 1u64 { ui_accented(src.byte(i)) } else { "" }
+        if mapped.len() > 0u64 { body.push(mapped) } else { body.push(src[i..j]) }
+        i = j
+    }
+    "${UI_PSEUDO_OPEN}${body} ${body}${UI_PSEUDO_CLOSE}"
+}
+
+/// Pseudo right-to-left text for layout stress tests: each ASCII letter becomes a Hebrew letter; digits, punctuation
+/// and spaces stay. Paths and URLs come back unchanged.
+pub fn ui_pseudo_rtl_text(src: str) -> str {
+    if src.starts_with("/") || src.starts_with("http://") || src.starts_with("https://") { return src.clone() }
+    // 27 letters of two bytes each.
+    let hebrew = "אבגדהוזחטיךכלםמןנסעףפץצקרשת"
+    let out = ""
+    let i = 0u64
+    while i < src.len() {
+        let j = next_boundary(src, i)
+        let b = src.byte(i)
+        if j == i + 1u64 && ui_ascii_letter(b) {
+            let lower = if b < 97u8 { b + 32u8 } else { b }
+            let at = (lower - 97u8).to_u64() * 2u64
+            out.push(hebrew[at..(at + 2u64)])
+        } else {
+            out.push(src[i..j])
+        }
+        i = j
+    }
+    out
+}
+
+/// The symbol to show in a right-to-left layout: chevrons, arrows and sidebar glyphs that point sideways swap sides.
+/// Everything else, such as `checkmark`, `play.fill` or `arrow.up`, stays as it is. Only for a symbol that you hand to the
+/// system yourself: rows, forms and canvases mirror theirs, and a second time would undo that.
+pub fn ui_icon_for_dir(symbol: str, rtl: bool) -> str {
+    if !rtl || symbol.contains(".and.") { return symbol.clone() }
+    let parts = symbol.split(".")
+    if parts.len() < 2u64 { return symbol.clone() }
+    let family = parts[0].clone()
+    if family != "chevron" && family != "arrow" && family != "sidebar" { return symbol.clone() }
+    let out = family.clone()
+    for i in 1..parts.len() {
+        let p = parts[i].clone()
+        let flipped = if i != 1u64 {
+            p
+        } else if p == "left" {
+            "right"
+        } else if p == "right" {
+            "left"
+        } else if p == "forward" {
+            "backward"
+        } else if p == "backward" {
+            "forward"
+        } else {
+            p
+        }
+        out.push(".")
+        out.push(flipped)
+    }
+    out
+}
+
+/// Mirrors a box laid out left to right inside `width` when the layout is right to left. For a position that doesn't go
+/// through a `RenderContext` or a canvas: those mirror what they draw.
+pub fn ui_mirror_x(x: f32, w: f32, width: f32, rtl: bool) -> f32 { if rtl { width - x - w } else { x } }
+
+/// x of a box `inset` from the leading edge.
+pub fn ui_lead_x(inset: f32, w: f32, width: f32, rtl: bool) -> f32 { ui_mirror_x(inset, w, width, rtl) }
+
+/// x of a box `inset` from the trailing edge.
+pub fn ui_trail_x(inset: f32, w: f32, width: f32, rtl: bool) -> f32 { ui_mirror_x(width - inset - w, w, width, rtl) }
+
+/// x where text `text_w` wide starts so it keeps to the leading edge of the box at `box_x`.
+pub fn ui_text_x(box_x: f32, text_w: f32, width: f32, rtl: bool) -> f32 { ui_mirror_x(box_x, text_w, width, rtl) }
+
+/// An accent that is readable as text on a card or grouped background: at least 5:1, or 7.5:1 with Increase Contrast,
+/// on `#F2F2F7` in light mode and `#262628` in dark mode. `.Default` and `.Accent` give Blue; a custom color is kept.
+pub fn ui_accent(tint: UiTint, light: bool, high_contrast: bool) -> Color {
+    let (l, d, lh, dh) = match tint {
+        .Red => (0xC82529u32, 0xF7665Eu32, 0x981A1Du32, 0xF99F96u32),
+        .Orange => (0x9D551Au32, 0xDE7B29u32, 0x773F11u32, 0xF9A366u32),
+        .Yellow => (0x7B661Au32, 0xB09229u32, 0x5D4C11u32, 0xD8B434u32),
+        .Green => (0x1C7731u32, 0x2DAA49u32, 0x135923u32, 0x3CD15Du32),
+        .Teal => (0x1D7180u32, 0x2DA2B6u32, 0x135561u32, 0x3AC8E0u32),
+        .Indigo => (0x5855DCu32, 0x828BF5u32, 0x4236BCu32, 0xA9B3F8u32),
+        .Purple => (0x953FC1u32, 0xC470F3u32, 0x781DA2u32, 0xD8A2F8u32),
+        .Pink => (0xC02475u32, 0xF65CA3u32, 0x921958u32, 0xF99BC0u32),
+        .Gray => (0x67676Bu32, 0x949499u32, 0x4D4D51u32, 0xB7B7BBu32),
+        .Custom(c) => return c,
+        _ => (0x1B68BBu32, 0x4597F5u32, 0x124E8Eu32, 0x88BBF8u32),
+    }
+    let hex = if light { if high_contrast { lh } else { l } } else { if high_contrast { dh } else { d } }
+    Color.hex(hex, 1.0)
+}
+
+/// The label color on top of a `ui_accent` fill: white in light mode, black in dark mode.
+pub fn ui_accent_ink(light: bool) -> Color { if light { Color.white(1.0) } else { Color.black(1.0) } }
+
+/// The card color those accents are measured against.
+pub fn ui_accent_backdrop(light: bool) -> Color { Color.hex(if light { 0xF2F2F7u32 } else { 0x262628u32 }, 1.0) }
+
+/// `color` moved toward black (light mode) or white (dark mode) until it reads at `ratio` against the card color.
+pub fn ui_legible(color: Color, light: bool, ratio: f32) -> Color {
+    let bg = ui_accent_backdrop(light)
+    let end: f32 = if light { 0.0 } else { 1.0 }
+    let out = color
+    for step in 0..=10u32 {
+        let t = step.to_f32() * 0.1
+        out = Color.rgb(color.r + (end - color.r) * t, color.g + (end - color.g) * t, color.b + (end - color.b) * t)
+        if ui_contrast_ratio(out, bg) >= ratio { break }
+    }
+    out
+}

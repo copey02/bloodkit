@@ -12,7 +12,7 @@ TMP="$(mktemp -d /tmp/bk_cli_test.XXXXXX)"; TMP="$(cd "$TMP" && pwd -P)"
 trap 'rm -rf "$TMP"; bk_heavy_unlock' EXIT
 export BLOOD_CACHE_DIR="$TMP/blood-cache"
 APP="$TMP/my apps/field-notes"  # with a space, as people have them
-COMMANDS="new dev inspect a11y act build run look audit archive api lint test check doctor shaders version"
+COMMANDS="new dev inspect a11y act build run look audit archive api lint test check doctor shaders version verify warmup upgrade ship scorecard"
 
 bk() { /bin/bash "$ROOT/bin/bk" "$@"; }
 
@@ -116,7 +116,7 @@ test_repo() {
     expect "doctor" 0 "0 failed" bk doctor
     expect "api index" 0 "App=app" bk api
     expect "api show" 0 "pub fn " bk api show p.virtual_list r.on_tap fx.undo
-    expect "lint --json examples" 0 '"schema_version": 1' bk lint --json
+    expect "lint --json examples" 0 '"schema_version": 1' bk lint --json --allow-warnings
     # Hands over to dev.sh, which wants to know the app
     expect "dev in the repository, mac by default" 1 "Name it with --app" bk dev
     expect "check --headless" 0 "bk check: all 14 passed." bk check --headless
@@ -133,7 +133,9 @@ test_app() {
     for file in LICENSE THIRD-PARTY-NOTICES.md VERSION; do
         [[ -s "vendor/bloodkit/$file" ]] || { echo "FAIL  app: missing or empty vendor/bloodkit/$file"; return 1; }
     done
-    for file in scripts/bk_dev_ctl.py scripts/bk_api.py scripts/bk_lint.py scripts/diagnostics.py docs/llms.txt; do
+    for file in scripts/bk_dev_ctl.py scripts/bk_api.py scripts/bk_lint.py scripts/diagnostics.py docs/llms.txt \
+        scripts/{bk_host_cache,bkd,sim_lanes,bk_vendor,bk_upgrade,bk_doctor,bk_warmup,bk_ship,grade_app}.py \
+        scripts/bkclient.c scripts/lib-local-lock.sh .bk-vendor.sha256; do
         [[ -s "$file" ]] || { echo "FAIL  app: missing or empty $file"; return 1; }
     done
     rev="$(git -C "$ROOT" describe --always --dirty)"
@@ -635,7 +637,7 @@ test_settings() {
     refused "unknown iOS setting" "{ $base, \"ios\": { \"framework\": [] } }" 'there is no setting "ios.framework"'
     refused "unknown Mac setting" "{ $base, \"mac\": { \"x\": 1 } }" 'there is no setting "mac.x"'
     refused "iOS setting at the top" "{ $base, \"frameworks\": [] }" '"frameworks" belongs in "ios"'
-    refused "iOS setting for the Mac" "{ $base, \"mac\": { \"icon\": \"x.png\" } }" '"mac.icon" has no use'
+    refused "iOS setting for the Mac" "{ $base, \"mac\": { \"background_audio\": true } }" '"mac.background_audio" has no use'
     refused "a setting twice" "{ $base, \"name\": \"Other\" }" '"name" is there twice'
     refused "nothing named" '{}' '"app" is missing'
     refused "no bundle id" '{ "app": "set_app", "name": "Set App" }' '"bundle_id" is missing'
@@ -855,6 +857,14 @@ test_look() {
     cp "$ROOT/workspace.blood" .
     mkdir -p scripts bloodkit/ios .blood/bin app/src
     cp "$ROOT/scripts/"{app-metadata.sh,bk_app.py,build-ios.sh,dev_loop.py,look-ios.sh,contact-sheet.m} scripts/
+    # These simulator fixtures have no host sources. The fake compiler only touches outputs.
+    cat > scripts/bk_host_cache.py <<'PY'
+from pathlib import Path
+CACHE_ROOT = Path.home()
+TARGETS = {}
+def host_flags(*args): return []
+def main(): return 0
+PY
     echo 'name: "bloodkit"' > bloodkit/package.blood
     touch bloodkit/ios/shaders_iossim.metallib
     # bk puts $HOME/.blood/bin first. Keep every run inside the fixture.
@@ -1168,8 +1178,16 @@ test_simulators() {
     mkdir -p "$TMP/sims"
     cd "$TMP/sims"
     mkdir -p scripts bloodkit/{dev,ios} .blood/bin examples/rows100k
-    cp "$ROOT/scripts/"{app-metadata.sh,build-ios.sh,dev.sh,dev_loop.py,bk_app.py,doctor.sh} scripts/
+    cp "$ROOT/scripts/"{app-metadata.sh,build-ios.sh,dev.sh,dev_loop.py,bk_app.py,doctor.sh,bk_doctor.py,bk_warmup.py,diagnostics.py} scripts/
     cp "$ROOT/workspace.blood" .
+    # These simulator fixtures have no host sources. The fake compiler only touches outputs.
+    cat > scripts/bk_host_cache.py <<'PY'
+from pathlib import Path
+CACHE_ROOT = Path.home()
+TARGETS = {}
+def host_flags(*args): return []
+def main(): return 0
+PY
     echo 'name: "bloodkit"' > bloodkit/package.blood
     echo 'name: "rows100k"' > examples/rows100k/package.blood
     touch bloodkit/dev/{dev_hooks.blood.in,bloodkit_dev.m} bloodkit/ios/shaders_iossim.metallib

@@ -1,0 +1,103 @@
+namespace bloodkit
+
+priv fn stack_demo(mut app: App<str>) {
+    app.page("home", "Home") { p =>
+        p.stack("stats", "Overview") { st =>
+            st.hstack { row =>
+                row.card { c => c.metric("Plants", "12", "3 need water") }
+                row.card { c =>
+                    c.split_row("Last watered", "Today")
+                    c.badge("Healthy", .Green)
+                }
+            }
+            st.divider()
+            st.button("water", "Water all", .Accent, "watered")
+        }
+    }
+}
+
+priv fn stack_cmds(width: f32, scale: f32, clicked: str) -> (Vec<UiCanvasDraw>, Vec<str>) {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IOS
+    inp.canvas_width = width
+    inp.dynamic_type_scale = scale
+    inp.clicked_id = clicked.clone()
+    let app = App.new<str>(move inp)
+    stack_demo(mut app)
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls[0].clone()
+    let sent: Vec<str> = Vec.new()
+    for i in 0..app.emitted.len() { sent.push(app.emitted[i].clone()) }
+    (c.canvas_cmds, sent)
+}
+
+priv fn stack_cards(cmds: [UiCanvasDraw]) -> Vec<UiCanvasDraw> {
+    let out: Vec<UiCanvasDraw> = Vec.new()
+    for i in 0..cmds.len() { if cmds[i].kind == UI_CV_CARD && cmds[i].stroke >= 0.0 { out.push(cmds[i].clone()) } }
+    out
+}
+
+@tag("vm")
+test "a stack sits side by side, then stacks at accessibility text sizes" {
+    let (wide, _) = stack_cmds(360.0, 1.0, "")
+    let side = stack_cards(wide.view_of())
+    assert(side.len() == 2u64 && side[0].y == side[1].y && side[0].x + side[0].w <= side[1].x)
+    let (large, _) = stack_cmds(360.0, 1.6, "")
+    let down = stack_cards(large.view_of())
+    assert(down[0].x == down[1].x && down[1].y >= down[0].y + down[0].h)
+    let (narrow, _) = stack_cmds(150.0, 1.0, "")
+    let squeezed = stack_cards(narrow.view_of())
+    assert(squeezed[1].y >= squeezed[0].y + squeezed[0].h)
+}
+
+@tag("vm")
+test "stack buttons are at least 44 points tall and send their message" {
+    let (cmds, quiet) = stack_cmds(360.0, 1.0, "")
+    assert(quiet.len() == 0u64)
+    let found = false
+    for i in 0..cmds.len() {
+        if cmds[i].kind == UI_CV_BUTTON {
+            let (hit, label) = ui_stack_pill_parts(cmds[i])
+            assert(hit == "stats/water" && label == "Water all" && cmds[i].h >= 44.0 && cmds[i].w >= 44.0)
+            found = true
+        }
+    }
+    assert(found)
+    let (_, sent) = stack_cmds(360.0, 1.0, "stats/water")
+    assert(sent.len() == 1u64 && sent[0] == "watered")
+}
+
+@tag("vm")
+test "stack text stays inside the canvas, and a stack leaves mirroring to the context" {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IOS
+    inp.canvas_width = 360.0
+    inp.is_rtl = true
+    let app = App.new<str>(move inp)
+    stack_demo(mut app)
+    let cmds = app.plan.destinations[0].root_page.form_sections[0].controls[0].canvas_cmds.clone()
+    let (ltr, _) = stack_cmds(360.0, 1.0, "")
+    assert(cmds == ltr)
+    let leading = 0u64
+    for i in 0..ltr.len() {
+        let c = ltr[i].clone()
+        if c.kind == UI_CV_TEXT_FIT {
+            assert(c.x >= 0.0 && c.x + c.w <= 360.5)
+            leading = leading + 1u64
+        }
+    }
+    assert(leading > 0u64)
+}
+
+@tag("vm")
+test "badge and button colors read in every appearance" {
+    let tints: Vec<UiTint> = [.Default, .Accent, .Red, .Yellow, .Green, .Gray]
+    let pale = Color.hex(0xFFE680u32, 1.0)
+    for light in [true, false] {
+        for high in [false, true] {
+            for i in 0..tints.len() {
+                let fill = ui_stack_fill(tints[i], light, high, pale)
+                assert(ui_contrast_ratio(fill, ui_stack_ink(fill)) >= 4.5)
+            }
+        }
+    }
+}

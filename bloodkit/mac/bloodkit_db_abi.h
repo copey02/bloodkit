@@ -69,7 +69,9 @@ int sqlite3changeset_finalize(sqlite3_changeset_iter *pIter);
 enum {
     BK_DB_OK = 0,
     BK_DB_ERR = 1,
-    BK_DB_CONFLICT = 2,
+    BK_DB_CONFLICT = 2, // the rows differ from what the changeset expects; nothing changed
+    BK_DB_STALE = 3,    // the database is closed, or the step is no longer the next one
+    BK_DB_EMPTY = 4,    // nothing to undo or redo
 };
 
 enum {
@@ -90,7 +92,11 @@ enum {
 //   args:   [u32 argc][tag, payload]*
 //   stmts:  [u32 n][u32 sql_len + sql][u32 args_len + args]*
 //   result: [u32 ncols][u32 name_len + name]*[u32 nrows][tag, payload]*
+//   undo history: [u32 n][u32 id][u32 flags][u64 stamp bits][u32 edits][u32 len + label][u32 len + tables]*
 // All integers are little-endian.
+//
+// A handle or token names a slot and the generation it was given out for, never an address. One that was closed or freed
+// is refused by every call, even after its slot has been taken again.
 
 uint32_t bk_db_open(
     const uint8_t *path, size_t path_len,
@@ -113,12 +119,52 @@ uint32_t bk_db_exec(
     const uint8_t *sql, size_t sql_len,
     const uint8_t *args, size_t args_len
 );
+// Runs all statements or none. With `undo` the changeset goes to the caller, who frees it, and not to the undo journal.
 uint32_t bk_db_tx(
     uint64_t handle,
     const uint8_t *stmts, size_t stmts_len,
     uint32_t undo,
     uint64_t *out_changeset
 );
+
+// ----------------------------------------------------------------------------
+// The undo journal of a connection
+// ----------------------------------------------------------------------------
+//
+// `bk_db_tx_ex` runs a transaction and adds it to the journal, and with a window to the app's NSUndoManager. An edit with
+// the same `key` as the last one, at most BK_DB_COALESCE_S after it, joins that step, which takes the new label.
+// Every other write (bk_db_exec, bk_db_tx, a query that writes) ends the redo steps and such a run of edits.
+
+#define BK_DB_COALESCE_S 0.5
+#define BK_DB_UNDO_LEVELS 100
+
+enum { BK_DB_HISTORY_REDO = 1, BK_DB_HISTORY_CONFLICTED = 2 };
+
+// `now_s` < 0 takes the wall clock. `out_changeset` stays the journal's: it is valid as long as its step, unless
+// bk_db_undo_take gives it to the caller. `out_entry` is 0 when no row of an attached table changed.
+uint32_t bk_db_tx_ex(
+    uint64_t handle,
+    const uint8_t *stmts, size_t stmts_len,
+    const uint8_t *label, size_t label_len,
+    const uint8_t *key, size_t key_len,
+    double now_s,
+    uint64_t *out_changeset,
+    uint32_t *out_entry, uint32_t *out_coalesced
+);
+// Undoes or redoes the next step, which has to be `entry` unless that is 0. A step that conflicts stays, marked as such.
+uint32_t bk_db_undo_apply(uint64_t handle, uint32_t entry, uint32_t is_redo, uint32_t *out_conflict);
+uint32_t bk_db_undo_count(uint64_t handle, uint32_t is_redo);
+uint32_t bk_db_undo_label(uint64_t handle, uint32_t is_redo, uint8_t *out_buf, size_t cap);
+// Oldest step first. Returns a token for bk_db_result_len/copy/free.
+uint64_t bk_db_undo_history(uint64_t handle);
+void bk_db_undo_clear(uint64_t handle);
+// Moves a changeset out of the journal to the caller. Returns 0 for one that is gone.
+uint32_t bk_db_undo_take(uint64_t handle, uint64_t changeset);
+
+// A number that changes with every commit, undo and redo of this connection, and when bk_db_poll sees another one's.
+uint64_t bk_db_rev(uint64_t handle);
+// How many results and changesets are held, for tests of leaks.
+uint64_t bk_db_live_blobs(void);
 
 uint64_t bk_db_query(
     uint64_t handle,

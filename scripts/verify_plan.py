@@ -15,6 +15,7 @@ TIERS = [
     ("T1", "type", "blood check --all-errors + static checks + clang x3 on native edits"),
     ("T2", "vm", "blood test --engine vm on selected packages"),
     ("T3", "audit", "bk audit --json layout/accessibility faults"),
+    ("T3b", "ios-sim", "Build the iOS simulator app"),
     ("T4", "visual", "bk look mac baseline pixel comparison"),
     ("T5", "live", "bk inspect/a11y/act against a running bk dev app"),
     ("T6", "heavy", "repository heavy suites under the heavy gate lock"),
@@ -73,7 +74,7 @@ def classify(paths):
     return classes
 
 
-def plan(paths, root=".", mode="fast", stage=None, app=None):
+def plan(paths, root=".", mode="fast", stage=None, app=None, ios_sim=False):
     root = Path(root)
     paths = [str(p).replace(os.sep, "/") for p in paths]
     classes = classify(paths)
@@ -105,6 +106,8 @@ def plan(paths, root=".", mode="fast", stage=None, app=None):
         if classes["native"] or (scripts and not paths):
             add("heavy")
 
+    if ios_sim:
+        add("ios-sim")
     if not packages:
         packages = [app_dir] if app_dir and app_dir != "." else []
     selected = {
@@ -128,13 +131,26 @@ def changed_paths(root, since=None):
         proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
         return proc.stdout.splitlines() if proc.returncode == 0 else []
     paths = set()
+    if not (root / ".git").exists():
+        return app_sources(root)
     if since:
         paths.update(git("diff", "--name-only", "--no-renames", since, "HEAD"))
     else:
         paths.update(git("diff", "--name-only", "--no-renames", "HEAD"))
         paths.update(git("diff", "--name-only", "--no-renames", "--cached"))
     paths.update(git("ls-files", "--others", "--exclude-standard"))
+    if not paths and (root / "bk.json").is_file():
+        return app_sources(root)
     return sorted(p for p in paths if p)
+
+
+def app_sources(root):
+    files = [root / "workspace.blood", root / "bk.json"]
+    for pkg in root.glob("*/package.blood"):
+        if pkg.parent.name not in ("bloodkit", "vendor", "build", ".build"):
+            files.append(pkg)
+            files.extend((pkg.parent / "src").rglob("*.blood"))
+    return sorted(str(p.relative_to(root)) for p in files if p.is_file())
 
 
 def main():

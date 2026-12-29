@@ -105,7 +105,7 @@ cat > "$OUT_FILE" <<EOF
 namespace ${PKG_NAME}
 
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { bloodkit.BkHost } {${WORK_START}
+    provide { bloodkit.BkHost, bloodkit.BkDbHost } {${WORK_START}
         bloodkit.ui_mac_run<Data, Win, Msg>(
             "${APP_TITLE}",
             "${BUNDLE_ID}",
@@ -119,7 +119,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 
 @export("bk_macos_live_tick")
 pub fn bk_macos_live_tick(app_handle: u64, win_handle: u64) {
-    provide { bloodkit.BkHost } {
+    provide { bloodkit.BkHost, bloodkit.BkDbHost } {
         bloodkit.ui_mac_live_tick<Data, Win, Msg>(
             app_handle,
             win_handle,
@@ -131,7 +131,7 @@ pub fn bk_macos_live_tick(app_handle: u64, win_handle: u64) {
 
 @export("bk_ios_app_open")
 pub fn bk_ios_app_open(win_handle: u64) -> u64 {
-    provide { bloodkit.BkHost, std.sys.SystemEnv } {${WORK_START}
+    provide { bloodkit.BkHost, bloodkit.BkDbHost, std.sys.SystemEnv } {${WORK_START}
         bloodkit.ui_ios_open<Data, Win, Msg>(
             win_handle,
             "${APP_TITLE}",
@@ -144,7 +144,7 @@ pub fn bk_ios_app_open(win_handle: u64) -> u64 {
 
 @export("bk_ios_app_tick")
 pub fn bk_ios_app_tick(app_handle: u64, win_handle: u64, now_s: f64) -> u32 {
-    provide { bloodkit.BkHost } {
+    provide { bloodkit.BkHost, bloodkit.BkDbHost } {
         bloodkit.ui_ios_tick<Data, Win, Msg>(
             app_handle,
             win_handle,
@@ -157,7 +157,7 @@ pub fn bk_ios_app_tick(app_handle: u64, win_handle: u64, now_s: f64) -> u32 {
 
 @export("bk_ios_app_close")
 pub fn bk_ios_app_close(app_handle: u64) {
-    provide { bloodkit.BkHost } {
+    provide { bloodkit.BkHost, bloodkit.BkDbHost } {
         let _ = bloodkit.ui_ios_close<Data, Win, Msg>(app_handle)
     }
 }

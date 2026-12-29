@@ -88,7 +88,7 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
     move default_win: Win,
     draw: (mut Data, mut Win, mut App<Msg>) -> (),
     on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> ()
-) needs { BkHost } {
+) needs { BkHost, BkDbHost } {
     let host = AppHost.new()
     let cfg = WindowConfig.standard(app_name, 1100.0, 700.0)
     let main_h = app_host_new_window(mut host, cfg, "${bundle_id}_Win")
@@ -212,6 +212,10 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
                 }
                 ui_canvas_begin_frame(mut slot.rt)
                 b2.state.timers.take_ticks(win_evs.view_of(), mut slot.q)
+                if b2.state.timers.take_db_undos(win_evs.view_of(), h, mut slot.rt, mut slot.q) {
+                    ui_mac_tell_windows(mut b2.state)
+                    notify_peers = true
+                }
                 let inp = ui_ingest_events(mut slot.rt, mut slot.q, mut b2.host.windows[u].app, win_evs.view_of(), false)
                 ui_take_work_news(mut slot.rt, mut slot.q, if slot.is_settings { ui_mac_main_slot(b2.state) } else { 0u64 })
                 // Queued presses and text from this refresh will be drained in order inside the pass loop below.
@@ -467,6 +471,8 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
     }
     ui_canvas_begin_frame(mut slot.rt)
     bx.state.timers.take_ticks(evs.view_of(), mut slot.q)
+    let db_undone = bx.state.timers.take_db_undos(evs.view_of(), win_handle, mut slot.rt, mut slot.q)
+    if db_undone { ui_mac_tell_windows(mut bx.state) }
     let inp = ui_ingest_events(mut slot.rt, mut slot.q, mut bx.host.windows[u].app, evs.view_of(), false)
     ui_take_work_news(mut slot.rt, mut slot.q, if slot.is_settings { ui_mac_main_slot(bx.state) } else { 0u64 })
     if slot.rt.waiting_presses.len() > 0u64 { slot.rt.needs_settle = false }
@@ -593,7 +599,7 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
         bx.host.windows[u].app.needs_redraw = animating
         app_step_idle(mut bx.host.windows[u].app, 0.0, animating)
     }
-    if state_changed && bx.host.windows.len() > 1u64 {
+    if (state_changed || db_undone) && bx.host.windows.len() > 1u64 {
         ui_mac_wake_peers(bx.state)
     }
     bx.state.slots.push(move slot)

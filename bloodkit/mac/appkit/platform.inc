@@ -148,6 +148,15 @@ void bk_test_push_bar_event(uint64_t handle, uint32_t kind, uint32_t button) {
     if (slot && slot->is_headless) bk_slot_push_event(slot, (BkEvent){.kind = kind, .a = button, .d = (uint32_t)handle});
 }
 
+/// A file dropped on the window: `path`, as UIKit's drop interaction sends it.
+void bk_test_push_file_drop(uint64_t handle, const uint8_t *path, size_t path_len) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->is_headless) return;
+    BkEvent ev = {.kind = BK_EV_FILE_DROP, .d = (uint32_t)handle};
+    ev.text_off = bk_slot_push_text(slot, path, (uint32_t)path_len, &ev.text_len);
+    bk_slot_push_event(slot, ev);
+}
+
 // Every test binary shares one defaults domain, so tests need keys no other process or test uses.
 uint64_t bk_test_unique_id(void) {
     static _Atomic uint32_t sequence;
@@ -191,45 +200,47 @@ static NSUndoManager *bk_new_app_undo_manager(void) {
     return um;
 }
 
-static NSUndoManager *bk_ensure_undo_manager(BkWindowSlot *slot) {
-    if (!slot) return nil;
-    if (!slot->undo_mgr) slot->undo_mgr = bk_new_app_undo_manager();
-    return slot->undo_mgr;
+/// One stack for the app: its windows show the same `Data` and database, so Cmd+Z in any of them takes back the last edit.
+/// The windows keep it. Closing one leaves it to the others, and it goes with the last.
+static __weak NSUndoManager *g_bk_shared_undo_mgr = nil;
+
+/// The window the person works in. A sheet's own window counts for the one it is on.
+static BkWindowSlot *bk_undo_front_slot(void) {
+    NSWindow *front = NSApp.keyWindow ?: NSApp.mainWindow;
+    front = front.sheetParent ?: front;
+    BkWindowSlot *any = NULL;
+    for (int i = 0; i < BK_MAX_WINDOWS; i++) {
+        if (!g_slots[i].in_use || g_slots[i].is_headless) continue;
+        if (front && g_slots[i].window == front) return &g_slots[i];
+        if (!any) any = &g_slots[i];
+    }
+    return any;
 }
 
-// One step of the app, and the target its undo manager knows it by, so that `removeAllActionsWithTarget:` finds this step
-// and no other. The manager doesn't keep its targets: the block does, and so does the inverse one, which is there before
-// the current block goes away. Keep only the manager's retirement set, never the manager or a window slot.
-static char bk_undo_retired_key;
-@interface BKUndoActionToken : NSObject
-@property(nonatomic) uint32_t actionID;
-@property(nonatomic, strong) NSMutableIndexSet *retired;
-@end
+static void bk_undo_recorded(BkWindowSlot *slot) { (void)slot; }
 
-@implementation BKUndoActionToken
-- (void)dealloc { [_retired addIndex:_actionID]; }
-@end
+#define BK_UNDO_BRIDGE_HOST
+#include "../bloodkit_undo_bridge.h"
 
-static void bk_undo_register_step(uint64_t handle, NSUndoManager *um, BKUndoActionToken *token, NSString *name, BOOL is_redo_step) {
-    if (!um) return;
-    __weak NSUndoManager *weakManager = um; // which keeps this block
-    [um registerUndoWithTarget:token handler:^(id target) {
-        (void)target;
-        NSUndoManager *mgr = weakManager;
-        bk_undo_register_step(handle, mgr, token, name, !is_redo_step);
-        if (name.length > 0) [mgr setActionName:name];
-        BkWindowSlot *sl = bk_slot_get(handle);
-        if (sl) {
-            BkEvent ev = {0};
-            ev.kind = BK_EV_UNDO;
-            ev.a = token.actionID;
-            ev.b = is_redo_step ? 1u : 0u;
-            ev.d = (uint32_t)sl->handle;
-            bk_slot_push_event(sl, ev);
-            if (sl->canvas) [sl->canvas requestDisplayLinkWake:YES];
-        }
-    }];
-    if (name.length > 0) [um setActionName:name];
+/// Nobody hears the `fx.undo` steps of a window that is gone, however it closed.
+static void bk_undo_watch_closing(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+            for (int i = 0; i < BK_MAX_WINDOWS; i++) {
+                if (g_slots[i].in_use && g_slots[i].window && g_slots[i].window == note.object) bk_undo_clear_window(&g_slots[i]);
+            }
+        }];
+    });
+}
+
+/// A window that is on screen takes part in the app's stack. One without a page, as in tests, has a stack of its own.
+static NSUndoManager *bk_ensure_undo_manager(BkWindowSlot *slot) {
+    if (!slot) return nil;
+    if (slot->undo_mgr) return slot->undo_mgr;
+    if (!slot->is_headless) bk_undo_watch_closing();
+    slot->undo_mgr = slot->is_headless ? bk_new_app_undo_manager() : bk_undo_shared(bk_new_app_undo_manager);
+    return slot->undo_mgr;
 }
 
 static uint32_t bk_undo_add(uint64_t handle, uint32_t action_id, const uint8_t *name, size_t name_len, BOOL tracked) {
@@ -240,19 +251,13 @@ static uint32_t bk_undo_add(uint64_t handle, uint32_t action_id, const uint8_t *
         if (!um.isUndoRegistrationEnabled) return 0;
         BKUndoActionToken *token = [BKUndoActionToken new];
         token.actionID = action_id;
-        if (tracked) {
-            token.retired = objc_getAssociatedObject(um, &bk_undo_retired_key);
-            if (!token.retired) {
-                token.retired = [NSMutableIndexSet new];
-                objc_setAssociatedObject(um, &bk_undo_retired_key, token.retired, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-        }
-        NSString *nm = (name && name_len > 0)
+        token.handle = handle;
+        if (tracked) token.retired = bk_undo_retired(um, handle, YES);
+        token.name = (name && name_len > 0)
             ? [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding]
-            : @"";
-        [um beginUndoGrouping];
-        bk_undo_register_step(handle, um, token, nm ?: @"", NO);
-        [um endUndoGrouping];
+            : nil;
+        if (um == g_bk_shared_undo_mgr) bk_undo_notices_stale();
+        bk_undo_push_step(um, token);
     }
     return 1;
 }
@@ -268,13 +273,13 @@ uint32_t bk_undo_register_tracked(uint64_t handle, uint32_t action_id, const uin
 uint32_t bk_undo_take_retired(uint64_t handle) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot) return 0;
-    NSMutableIndexSet *retired = objc_getAssociatedObject(slot->undo_mgr, &bk_undo_retired_key);
+    NSMutableIndexSet *retired = bk_undo_retired(slot->undo_mgr, handle, NO);
     if (!retired.count) return 0;
     // A poll may have delivered only part of the ring. Keep every unread callback resolvable.
     for (NSUInteger aid = retired.lastIndex; aid != NSNotFound; aid = [retired indexLessThanIndex:aid]) {
         BOOL pending = NO;
         for (uint32_t i = slot->ev_tail; i != slot->ev_head; i = (i + 1) % slot->ev_cap) {
-            if (slot->ev_ring[i].kind == BK_EV_UNDO && slot->ev_ring[i].a == aid) {
+            if (slot->ev_ring[i].kind == BK_EV_UNDO && slot->ev_ring[i].c == BK_UNDO_MESSAGE && slot->ev_ring[i].a == aid) {
                 pending = YES;
                 break;
             }
@@ -287,24 +292,24 @@ uint32_t bk_undo_take_retired(uint64_t handle) {
     return 0;
 }
 
-void bk_undo_perform(uint64_t handle) {
+/// Undo or Redo as if it was used in this window.
+static void bk_undo_step_from(uint64_t handle, BOOL redo) {
     BkWindowSlot *slot = bk_slot_get(handle);
-    if (slot && slot->undo_mgr && slot->undo_mgr.canUndo) {
-        @autoreleasepool { [slot->undo_mgr undo]; }
-    }
+    NSUndoManager *um = slot ? slot->undo_mgr : nil;
+    if (!(redo ? um.canRedo : um.canUndo)) return;
+    g_undo_from = handle;
+    @autoreleasepool { redo ? [um redo] : [um undo]; }
+    g_undo_from = 0;
+    bk_undo_settle();
 }
 
-void bk_redo_perform(uint64_t handle) {
-    BkWindowSlot *slot = bk_slot_get(handle);
-    if (slot && slot->undo_mgr && slot->undo_mgr.canRedo) {
-        @autoreleasepool { [slot->undo_mgr redo]; }
-    }
-}
+void bk_undo_perform(uint64_t handle) { bk_undo_step_from(handle, NO); }
+void bk_redo_perform(uint64_t handle) { bk_undo_step_from(handle, YES); }
 
 void bk_undo_clear(uint64_t handle) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot) return;
-    [slot->undo_mgr removeAllActions];
+    bk_undo_clear_window(slot);
     [slot->canvas clearHostedTypingUndo];
 }
 

@@ -5,6 +5,11 @@ For setup, CLI commands, and Blood language rules, see [AGENTS.md](../AGENTS.md)
 For `RenderContext`, custom Metal passes, audio/video, and raw events, see [LOW_LEVEL_API.md](LOW_LEVEL_API.md).
 
 
+> **Bindings and `draw` purity.** A control given `mut x` writes `x` itself and `draw` runs again, so `draw` can run several
+> times a frame. It may bind state and call `Derived.ensure`. It must not count, append, toggle, save, call the network or
+> allocate ids. Do those in `on`; ask for them with `app.emit`, `app.emit_once` or `app.on_startup`.
+> `bk lint` reports `draw-state-write` and `non-idempotent-emit`.
+
 ## App & Navigation (`App<Msg>`, `Destination<Msg>`, `Page<Msg>`)
 
 On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut for New Item, so New Window uses `Option+Cmd+N`. If the app claims both, use the menu.
@@ -16,8 +21,10 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `app.nav_path(mut win.path)` | Bind multi-level `NavPath` (synced with UIKit swipe-back) |
 | `win.path.depth()` / `win.path.top_id()` / `win.path.top_title()` | Number of pushed pages (`u64`) and the last page's ID and title (`str`). At the root, depth is zero and both strings are empty |
 | `win.path.at_id(level)` / `win.path.at_title(level)` | Read the ID or title (`str`) at a zero-based `u64` level. Level 0 is the first pushed page. Out-of-range reads return `""` |
-| `win.path.pop_to_depth(depth)` | Keep the first `depth` pushed pages (`u64`). Pass `0u64` to return to the root. A depth at or above the current depth changes nothing |
+| `win.path.pop()` / `win.path.pop_to_depth(depth)` | Keep the first `depth` pushed pages (`u64`). Pass `0u64` to return to the root. A depth at or above the current depth changes nothing |
 | `app.shortcut(key, mods, menu_title, msg)` | Keyboard shortcut + automatic macOS menu command |
+| `app.shortcut_when_not_typing(key, mods, menu_title, msg)` | The same, but a text field with the keyboard gets the key instead. For keys without Cmd, such as Space or a letter |
+| `app.menu(title) { m => ... }` | Mac menu bar: `m.item`, `m.checked_item`, `m.item_ex`, `m.separator` |
 | `app.on_startup(msg)` / `app.time_changed()` | Once in each window, when it opens / calendar-day & timezone change |
 | `app.on_background(msg)` / `app.on_foreground(msg)` | Once in each window, when the app goes to the background / comes back. See [Background and foreground](#background-and-foreground) |
 | `app.on_file_drop { path => .Import(path.clone()) }` | macOS only. Map each file dropped on this window to a message in pasteboard order, including duplicates. Sheets and popovers count as part of the window. Folders arrive as paths. Only the first draw sees the paths. Tests can push paths into `UiFrameInputs.dropped_files`. On iOS this does nothing. |
@@ -37,12 +44,13 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `app.is_online() -> bool` / `app.is_on_cellular() -> bool` | The current network path is satisfied / uses cellular. An expensive Wi-Fi hotspot alone does not count as cellular. A path cannot guarantee a server will respond. Both the initial and headless defaults are online and non-cellular. Tests can set `UiFrameInputs.is_online` and `.is_on_cellular`. |
 | `app.on_open_url { url => .Open(url.clone()) }` | Map each URL the OS delivered at launch or while running to a message, in delivery order, including duplicates. Register the scheme in the app bundle and validate incoming URLs. Only the first draw sees them. Tests can push strings into `UiFrameInputs.opened_urls`. |
 | `app.is_mac()` / `app.is_ios()` / `app.is_compact()` / `app.is_split()` / `app.is_light_mode()` | Query the platform, size class and appearance. In regular width, `is_split()` reflects the previous iOS layout with a detail column. It is false on Mac |
+| `app.diff_without_color()` | Differentiate Without Color is on: tell a status by a symbol or a word too, not by color alone |
 | `app.page(id, title) { p => ... }` | Single-page app shorthand (no tabs/sidebar) |
 | `app.destination(id, label, symbol) { d => ... }` | Tab on iOS, sidebar row on macOS |
 | `d.sidebar_only()` / `d.ios_only()` / `d.count(n)` / `d.badge(n)` | Platform visibility, sidebar-only item count (`count`), and red attention badge (`badge`) |
 | `d.image(path_or_url)` / `d.image_tex(tex_id)` | Async thumbnail artwork (local file or HTTP(S) URL, 512 MB disk cache) for macOS sidebar rows |
 | `d.form { f => ... }`, `d.collection(...)`, `d.virtual_list(...)`, `d.grid(...)`, `d.empty_state(...)` (also on `p`) | Any number per page, drawn in the order declared and scrolled as one; long lists and grids stay lazy anywhere on the page. Beside other blocks an empty list or grid takes no room, a Mac table fits the page's width (as the last block its stripes run to the bottom), and the page is drawn without tiles. Blocks may come and go while the page keeps its place; when none of its lists is left (another list id), it opens at its top. One empty state per page |
-| `p.grid(id, count, min_tile_w) { g => ... }` / `d.grid(...)` / `_with_selection(..., mut sel)` | Pictures with titles below, a block like the others: a hero picture, a form as heading, a grid and a list can share one page (`g.id`, `g.title`, `g.subtitle`, `g.badge`, `g.image`, `g.image_fit`, `g.selected`, `g.on_tap`, `g.on_double_tap`, `g.context_action`). With a selection, on the Mac: click, `Cmd`- and `Shift`-click, arrows (with `Shift` they extend) which scroll to the tile, Select All, and Return for `on_double_tap`. `g.context_action` is a right click on the Mac and a long press on the iPhone. When the width changes, the tiles at the top of the screen stay there |
+| `p.grid(id, count, min_tile_w) { g => ... }` / `d.grid(...)` / `_with_selection(..., mut sel)` | Pictures with titles below, a block like the others: a hero picture, a form as heading, a grid and a list can share one page (`g.id`, `g.title`, `g.subtitle`, `g.badge`, `g.image`, `g.image_fit`, `g.selected`, `g.on_tap`, `g.on_double_tap`, `g.context_action`). `d.grid_with_selection` binds one. With a selection, on the Mac: click, `Cmd`- and `Shift`-click, arrows (with `Shift` they extend) which scroll to the tile, Select All, and Return for `on_double_tap`. `g.context_action` is a right click on the Mac and a long press on the iPhone. When the width changes, the tiles at the top of the screen stay there |
 | `p.adaptive_collection(id, count, min_tile_w) { i => ... }` / `d.adaptive_collection(...)` | Tiles like a `grid` where two or more fit side by side, and otherwise a list whose rows have a small picture. On the iPhone and iPad it is always a list in the column beside a detail pane, so an open iPhone Duo shows tiles until a detail opens. It is chosen by the width the collection really has, before anything is shown. When it changes, the first item on screen stays, or the rows below it if it is scrolled out of sight, unless the app is scrolling somewhere else. Declare each item once: `i.index`, `i.id`, `i.title`, `i.subtitle`, `i.badge` (the value of a row), `i.image`, `i.image_tex`, `i.selected`, `i.on_tap`, `i.on_double_tap` and `i.context_action` do the same in both. `i.is_row` tells which it is, for what only `i.row` (a `Row`) or `i.tile` (a `GridItem`) can do |
 | `d.detail(id, title) { p => ... }` | Mac inspector or the secondary column of an iOS split view. Bind the path and declare a pushed page in compact width. Give both the same stable item ID to keep the scroll position through a fold |
 | `d.pushed_page(id, title) { p => ... }` | Multi-level pushed navigation page (`NavPath`). On the Mac it replaces the destination's page, title and toolbar, with a back button in the toolbar. A popped page forgets how far it was scrolled. Levels may share page, list and control ids |
@@ -58,10 +66,13 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `p.search(mut query, placeholder)` | Use `d.search` or the root page on iOS. The native search controller scrolls away by default. On Mac the toolbar search field follows the root or pushed page |
 | `p.search_stays()` / `d.search_stays()` | Keep the iOS root search field in sight while scrolling |
 | `app.tab_bar_shrinks()` | On iOS 26 and later with at least two iOS-visible destinations, ask UIKit to minimize the tab bar on scroll down |
-| `p.toolbar_button(id, label, sym, role, msg)` / `_disabled(...)` | Native toolbar or navigation bar button (`.Plain`, `.Primary`, `.Destructive`). Use `.Plain` for Add. Reserve `.Primary` for a confirmation such as Done, at most once per page. On macOS 26 and later it gets a prominent background in `app.tint` or the system accent. |
-| `p.toolbar_menu(id, label, sym) { m => m.option(lbl, checked, msg) }` | Native pull-down `UIMenu` / `NSMenu` (`m.option_ex`, `m.separator`) |
+| `p.toolbar_button(id, label, sym, role, msg)` / `p.toolbar_button_disabled(...)` (also on `d`) | Native toolbar or navigation bar button (`.Plain`, `.Primary`, `.Destructive`). Use `.Plain` for Add. Reserve `.Primary` for a confirmation such as Done, at most once per page. On macOS 26 and later it gets a prominent background in `app.tint` or the system accent. |
+| `p.toolbar_menu(id, label, sym) { m => m.option(lbl, checked, msg) }` | Native pull-down `UIMenu` / `NSMenu` (`m.option_ex`, `m.submenu_option_ex`, `m.separator`) |
 | `p.back_title(title)` | Optional back-button label (empty = iOS 27 chevron-only default). The Mac button is always a chevron; there it is the button's name and tooltip |
-| `p.empty_state(sym, title, sub, btn_lbl, msg)` / `_plain(...)` | Centered empty state with optional action pill |
+| `p.empty_state(sym, title, sub, btn_lbl, msg)` / `p.empty_state_plain(...)` (also on `d`) | Centered empty state with optional action pill |
+| `p.no_results(sym, title, sub)` | A search or filter that found nothing |
+| `d.sidebar_section(title)` / `d.detail_min_width(points)` / `d.working(on)` | Mac sidebar group heading, inspector minimum width, busy indicator |
+| `m.submenu_option(submenu, label, checked, msg)` | Adjacent options with one `submenu` title form a child menu |
 | `app.settings_window(title, w, h) { p => ... }` | Singleton native macOS `Cmd+,` Settings window; `w` x `h` is the page, below the title bar |
 
 ## Collections & Rows (`Collection<Msg>`, `Row<Msg>`, `SelectionSet`)
@@ -88,6 +99,8 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `r.swipe_trailing(title, sym, role, tint, msg)` / `r.swipe_leading(title, sym, tint, msg)` | **UIKit exact order** (first listed sits at edge & answers full swipe) + Mac right-click menu |
 | `r.context_action(title, sym, role, msg)` | Additional context menu item for a long press on iOS or a right-click on Mac |
 | `r.on_tap(msg)` / `r.on_double_tap(msg)` | Row tap / double-click action |
+| `r.remote_image(url, w, h, thumbhash)` | Web picture with a ThumbHash preview until it loads (`thumbhash_decode`, `thumbhash_aspect`, `thumbhash_average`) |
+| `r.zoom_source(id, radius)` + `p.zoom_from(id)` | iPhone zoom from a row into its pushed page |
 
 ### Jumping to a row by ID
 
@@ -142,13 +155,19 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `s.color_picker(id, label, mut color)` | Hosted `UIColorWell` / `NSColorWell` |
 | `s.stepper(id, label, mut val, min, max, step)` | Hosted `UIStepper` / `NSStepper` |
 | `s.slider(id, label, mut val, min, max)` | Hosted `UISlider` / `NSSlider` |
-| `s.text_field(id, label, mut text, placeholder)` / `_secure(...)` | Hosted `UITextField` / `NSTextField` (IME safe) |
+| `s.text_field(id, label, mut text, placeholder)` / `s.text_field_secure(...)` | Hosted `UITextField` / `NSTextField` (IME safe) |
 | `s.text_field_submit(id, label, mut text, placeholder, move on_submit)` | Bind a single-line field (all four text arguments are `str`). Return updates the binding before sending `on_submit` (`Msg`). Read the submitted text from state in `on` |
 | `s.text_area(id, label, mut text, height)` | Hosted `UITextView` / `NSTextView` |
 | `s.button(id, label, msg)` / `s.destructive_button(id, label, msg)` | Standard / destructive action row: red on iOS; on the Mac a plain push button, as SwiftUI's |
 | `s.prominent_button(id, label, sym, msg)` / `s.prominent_button_tinted(id, label, sym, tint, msg)` | Filled button as wide as the form (`UIButton` / `NSButton`). Alone in its section on iOS it takes the place of the card |
 | `s.button_row { b => ... }` | Two to five buttons side by side, as an `HStack` of buttons in SwiftUI: `b.button(id, label, sym, role, msg)`, `b.icon(id, label, sym, role, msg)` for a symbol alone (`label` is its tooltip and VoiceOver name), `b.button_ex(id, label, sym, icon_only, role, tooltip, disabled, msg)`. `.Primary` is the filled one. On iPhone, buttons that don't fit side by side come closer first and then go on to a second line, whole; on Mac their texts are cut. Works in a page, an inspector, a sheet, a cover and Settings |
-| `s.canvas(id, h, ax_label) { cv => cv.rect/line/circle/text/text_right/text_center/text_fit(...) }` | Custom Metal canvas slot inside a form, `cv.width` by `cv.height` points. `cv.width` is the real width from the first frame on. To choose the height by it, keep it in `Win`: `draw` runs again before the frame is shown. `cv.text(text, x, y, size, weight, tint)` starts at `x`, `cv.text_right(text, right_x, y, ...)` ends at `right_x` and `cv.text_center(text, center_x, y, ...)` has its middle at `center_x`, both by the text's real width. `cv.text_fit(text, x, y, max_w, size, weight, tint)` cuts text wider than `max_w` with `...`, and draws nothing if even that has no room. For all four, `y` is the top of a line box `size * 1.3` high, not the baseline or the middle |
+| `s.canvas(id, h, ax_label) { cv => cv.rect/cv.line/cv.circle/cv.text/text_right/text_center/text_fit(...) }` | Custom Metal canvas slot inside a form, `cv.width` by `cv.height` points. `cv.width` is the real width from the first frame on. To choose the height by it, keep it in `Win`: `draw` runs again before the frame is shown. `cv.text(text, x, y, size, weight, tint)` starts at `x`, `cv.text_right(text, right_x, y, ...)` ends at `right_x` and `cv.text_center(text, center_x, y, ...)` has its middle at `center_x`, both by the text's real width. `cv.text_fit(text, x, y, max_w, size, weight, tint)` cuts text wider than `max_w` with `...`, and draws nothing if even that has no room. For all four, `y` is the top of a line box `size * 1.3` high, not the baseline or the middle. Right to left, BloodKit mirrors the whole canvas and its texts, so always draw it left to right |
+
+| `s.field_error(id, message)` | Message under a field; `""` hides it. Build with `required`, `min_length`, `email` -> `FieldError`; read with `error_for(errors, id)`, `first_error`, `all_valid`. In `on`, `submit_or_show(mut fx, errors)` focuses and announces the first bad field (recipe `form-validation`) |
+| `s.error(id, text)` | An error in red that belongs to no single field, such as a failed save. VoiceOver finds it with the Errors rotor |
+| `s.date_picker_calendar(id, label, mut epoch_s)` | A whole month, inline |
+| `s.text_area_ex(id, label, mut text, h, options)` / `s.text_area_submit(...)` | `TextAreaOptions.new()` then `.with_return_sends`, `.with_return_key`, `.with_alternate_return`, `.with_font_size`, `.with_plain`, `.with_accepts_files` |
+| `p.stack(id, ax_label) { st => ... }` / `s.stack(...)` | Drawn cards: `st.hstack`, `st.vstack`, `st.grid(cols)`, `st.card`; `st.metric(label, value, caption)`, `st.split_row(label, value)`, `st.badge(text, tint)`, `st.text`, `st.spacer`, `st.divider`, `st.button(id, label, tint, msg)`. No height to keep; rows stack vertically from text scale 1.5 and mirror by themselves right to left. Tests tap `"stack_id/button_id"` |
 
 ### Controls backed by worker state
 
@@ -191,11 +210,19 @@ s.button_row { b =>
 | `sh.confirm(symbol, enabled, msg)` / `sh.cancel(msg)` | iOS: centered title, 44 pt glass close left, confirm tick right (grey when disabled). Mac: Cancel and confirm in the bottom right corner, Return confirms. Always give `sh.cancel`: without it the Mac shows no Cancel, and the close button on iOS does nothing |
 | `sh.confirm_title(title)` | Mac confirm button title and iOS VoiceOver label for the tick (default `"Done"`). On Mac, long titles end in an ellipsis when space runs out. |
 | `sh.dirty(has_changes, .AskDiscard)` | Native `"Discard Changes?"` guard on swipe-down (iOS) or Escape (Mac) (`.AllowDismiss`, `.AskDiscard`, `.PreventDismiss`) |
-| `sh.detent_medium()` / `sh.detent_large()` / `sh.form { f => ... }` | Detent sizing (iOS only) and scrollable form body |
+| `sh.form { f => ... }` | Scrollable form body |
+| `sh.detent_medium()` / `sh.detent_large()` / `sh.detent_fraction(0.3)` / `sh.detent_height(280.0)` / `sh.detent_fit()` | Heights an iOS sheet stops at: half, full, a fraction of the full height, points, or as high as its form. Up to four, lowest first. Numbered from 1 in the order declared. Ignored on Mac |
+| `sh.detent_selected(mut id)` / `sh.on_detent { id => .Resized(id) }` | Bind the number (`u32`) of the height the sheet is at / a message when the user drags it to another |
+| `sh.undimmed_through(id)` | Up to this height the page behind stays bright and can be used |
+| `sh.discard(msg)` / `sh.on_dismiss_prevented(msg)` | Swipe or Escape closed it (no close button) / was refused by `.PreventDismiss` |
 
 ## Effects (`Effects<Msg>` in `on`)
 | Call | Purpose |
 |---|---|
+| `fx.undo(undo_msg, redo_msg)` / `fx.undo_action(label, undo_msg, redo_msg)` / `fx.undo_last()` | Native undo step / the same with an Undo notice / run it from a button |
+| `fx.undo_notice(title, action_label)` | A notice whose button undoes the latest step, for an edit that is on the Undo stack already, such as a `Db.tx`: `fx.undo_notice("Note deleted", "Undo")` |
+| `fx.db_watch(reload_msg)` | Sends `reload_msg` when Undo or Redo changed rows of a database, so that `on` reads them again. Ask once, after `Db.open`. The app's own writes don't send it |
+| `fx.announce(text)` / `fx.set_badge(count)` | VoiceOver announcement / app icon badge |
 | `fx.exclude_from_backup(path)` | Best effort on macOS and iOS. A relative name such as `"episode.json"` is a plain file or directory name inside the app's data directory, where `fx.save_data` writes. Only its final component is used, so don't pass a subpath. An absolute path is used as given, and the caller chooses what it points to. Rewriting a file with `fx.save_data` clears its exclusion. Reapply it after saving or exclude the parent directory. Missing paths, symbolic links and special files are ignored. No result message is sent |
 | `fx.save_data(key, filename, text)` / `fx.load_data(key, filename)` | Save UTF-8 text atomically or read one snapshot. All arguments are `str`. Check `app.data_saved(key)` or `app.data_read(key)` in `draw` |
 | `fx.save_json(filename, json)` / `fx.load_json(key, filename)` | Legacy atomic saves give no acknowledgement. Startup loads arrive before the first frame. `app.data_loaded(key)` uses lossy UTF-8 decoding and gives no reply for missing, empty or unreadable files |
@@ -388,6 +415,45 @@ Blood Tunes (`examples/player`) simulates playback of its built-in library witho
 On Mac, the last window to call `fx.media_commands(mask)` with a nonzero mask owns the remote controls. Closing it clears the mask. Playback ownership can transfer to another window, but that window must call `fx.media_commands(mask)` again to reclaim remote input, for example when the user presses Play. With no replacement window, the player detaches.
 
 For background playback, add `--background-audio` to `./bin/bk build ios`, `./bin/bk run ios` or `./bin/bk dev ios`. Background audio ticks run `draw`, `on` and effects without rendering a Metal frame. The first foreground frame shows the updated state.
+
+## Typed lists and ids
+
+`impl bloodkit.Identifiable for Item { fn id(x: Item) -> str { "item_${x.id}" } }` lets `p.list` set each row's id and bind
+selection:
+
+```blood
+p.list("items", data.items.clone(), mut win.picked) { r => r.title(data.items[r.index].name) }
+```
+
+`Id<Item> { raw: 7u64 }.key()` keeps ids of different types apart. `Selection<Item>` (`new`, `contains`, `set_single`,
+`toggle`, `clear`, `len`, `is_empty`, `raw`) wraps `SelectionSet` (`ids`, `single()`, `first()`, `select_all`, `select_range`, `contains`). `Draft<T>` holds `clean`
+and `edit` copies: `dirty()`, `commit()`, `revert()`.
+
+## Local data, rich text, and motion
+
+| Type | Use |
+|---|---|
+| `Db` | SQLite: `Db.open(path, migrations, tables, .Normal)`, `db.query`, `db.tx(label, stmts, "")`, `db.tx_no_undo`, `db.exec`, `db.table_rev`, `db.poll`, `db.pragma_text`, `db.is_ready`, `db.close`. Statements: `DbStmt.new(sql).arg(..)`. Bind with `DbArg.int/.real/.text/.blob/.null`; read `DbValue.as_i64/.as_str`. `db.rev()` counts every change of the database, `db.table_rev(table)` those of one table. Calls need `BkDbHost`; `Db.for_test()` is closed (recipe `sqlite-store`) |
+| `Db` undo | `db.tx` puts its step on the app's own Undo, so `Cmd+Z`, the Edit menu, shake and `fx.undo_last()` take it back: see `fx.db_watch` and `fx.undo_notice`. For a history of your own: `db.can_undo()`, `db.can_redo()`, `db.undo_label()`, `db.redo_label()`, `db.undo()`, `db.redo()`, `db.undo_history()`, `db.clear_undo()`. Edits with the same third argument within half a second join into one step; `db.tx_at` takes the time, for tests of that |
+| `UiUndoStore` | Undo for databases: `push`, `push_db`, `undo`, `redo`, `can_undo`, `can_redo`, `undo_label`, `redo_label`, `undo_len`, `redo_len`, `barrier`, `touch`, `clear`, `reset`, `changeset_len`, `changeset_tables` |
+| `Derived<K, V>` | Cached value: `ensure(key) { k => ... }`, then read `val`; `invalidate` |
+| `MdDoc`, `DiffDoc` | `md_parse(src, streaming)`, `md_layout(doc, width, UiTextSizing.body(), measure)`; `diff_parse`, `diff_layout`. No control draws a layout: walk `lines`/`spans` in `s.canvas` (recipe `rich-text`) |
+| `HlLexer`, `HlDoc`, `HlFind` | Highlighting: `HlDoc.open(lx, text, lang)`, `line_count`, `line_range`; `HlFind` searches it |
+| `UiTextLayout`, `UiSel`, `UiTextViewport` | Laid-out text and selection: `press`, `drag`, `release`, `select_all`, `copy_text`, `rects`, `lo`, `hi`; `from_local`, `to_local` |
+| `Spring1D` | `Spring1D.apple(x, response, damping)` or a measured `ios_*` preset; respect `motion_resolve(reduce_motion, kind)` |
+
+## Testing and low-level helpers
+
+`UiTestHarness` drives `draw`/`on` in the VM and `UiChaosSession.inject` with `UiScene.fold` injects faults: see
+[TESTING.md](TESTING.md). Also public: `Effects.with_clock`, `plan_snapshot`, `plan_snapshot_json`, `plan_diff`,
+`plan_diff_json`, `ui_chaos_inject`, `ui_chaos_no_regression`, `UiSim.deliver`, `fnv1a_u32`, `ui_host_measure_style`,
+`ctx_add_text_centered_style`, `ctx_add_wrapped_text_style_clamped`, `ios_project_velocity_normal`.
+
+## Capability Matrix
+
+| Declarative | Escape hatch | Not built in |
+|---|---|---|
+| Lists, Mac tables, grids, forms, sheets, menus, search, tabs, sidebar, inspector, pickers, photo picking, file panels, notifications, networking, audio playback controls | `s.canvas` and `bar_chart` (drawing, other charts); [Low-level API](LOW_LEVEL_API.md) (Metal passes, video, raw events); your own `extern service`; a Swift `.appex` (widgets, App Intents, Live Activities) | Web view, PDF view, map view, live camera view, video control, rich-text editor. Use `fx.open_url` or say it is missing |
 
 ## Background and foreground
 

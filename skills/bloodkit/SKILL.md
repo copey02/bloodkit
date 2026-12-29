@@ -13,7 +13,8 @@ Don't guess names from SwiftUI.
 Never draw your own bar, scroll view, switch, text field, sheet or alert.
 
 Use it for apps with lists, tables, forms, a sidebar or tabs. For your own Metal passes, audio, video or raw events, read
-`docs/LOW_LEVEL_API.md` too. Widgets, App Intents and Live Activities need a Swift extension.
+`docs/LOW_LEVEL_API.md` too. Widgets, App Intents and Live Activities need a Swift extension. There is no built-in web,
+PDF, map, camera or video view: check the Capability Matrix in `docs/API.md` before promising one.
 
 ## Start
 
@@ -25,8 +26,9 @@ cd ../my-app && ./bin/bk doctor
 
 Start UI work with `./bin/bk dev mac` or `./bin/bk dev ios`. Show the user screenshots of the main screens before polishing individual screens.
 
-`./bin/bk recipe list` lists 17 compiler-verified idioms; `./bin/bk recipe show <id>` prints one recipe's `state.blood` +
-`draw.blood` with no prose or tests. `./bin/bk verify --json` runs the cheapest changed-path tiers first and returns one
+`./bin/bk recipe list [words]` searches compiler-verified idioms (lists, forms and validation, SQLite, Markdown, media,
+windows); `./bin/bk recipe show <id>` prints one recipe's `state.blood` + `draw.blood` with no prose or tests.
+`./bin/bk api show <Name>` prints a signature with its doc comment, or a type's fields. Look there before writing a helper. `./bin/bk verify --json` runs the cheapest changed-path tiers first and returns one
 compact verdict (≤500 tokens; exits 0/1/2/3/75/124). `./bin/bk check --sweep --json` reveals hidden errors in a function.
 Focusless runs and diagnostics: `bk run mac --background`, `bk dev mac --background|--foreground`, `bk dev --once`,
 `BK_BACKGROUND=1`/`--bk-background`, `--bk-tiled-scroll`, `--bk-scroll-log`, `BK_DEV_WARN=0`. Add Mac frameworks in the
@@ -144,8 +146,14 @@ Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `ac
 ./bin/bk run mac       # build and launch on Mac
 ./bin/bk run ios --udid UDID  # omit --udid UDID for automatic selection
 ./bin/bk look ios      # one PNG of the app in light, dark and the largest text
+./bin/bk audit --stress  # layout and accessibility faults, also with long, right-to-left, high-contrast and largest text
+./bin/bk doctor --fix  # repair the toolchain where possible, then warm up
+./bin/bk warmup        # build the host caches, start the daemon and boot a simulator, so the next build is quick
+./bin/bk upgrade --dry-run  # what a newer BloodKit would change in this app; without --dry-run, merge it
+./bin/bk scorecard --brief  # grade the app in an isolated copy
 ./bin/bk build mac     # build only, or use build ios
 ./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # .xcarchive with a dSYM, needs a 1024x1024 PNG or a .icon
+./bin/bk ship mac --dry-run  # check a release; without --dry-run, audit, sign and package it (mac or ios)
 ```
 
 `bk archive ios` is experimental (#7): offline `.xcarchive` creation works, while `--export` and `--upload` remain

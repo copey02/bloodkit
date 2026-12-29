@@ -221,3 +221,92 @@ test "r3 runner: actual post-dispatch timer frames skip generation but render re
         window_destroy(bx.host.win)
     }
 }
+
+priv struct NativeState {
+    tab: str = "a"
+    query: str = ""
+    sheet: bool = false
+    cover: bool = false
+    rtl: bool = false
+    big: bool = false
+    tall: str = ""
+}
+
+priv fn native_draw(mut data: NativeState, mut win: bool, mut app: App<str>) {
+    app.title("Native")
+    app.active_destination(mut data.tab)
+    data.rtl = app.inputs.is_rtl
+    data.big = app.inputs.dynamic_type_scale > 2.0
+    app.destination("a", "Alpha", "house") { d =>
+        d.root.search(mut data.query, "Search")
+        d.root.toolbar_button("add", "Add", "plus", .Plain, "add")
+        d.root.toolbar_button_disabled("off", "Off", "xmark", .Plain, true, "off")
+        d.root.form { f => f.section("Things") { s => s.button("open_cover", "Open cover", "cover") } }
+    }
+    app.destination("b", "Beta", "star") { d =>
+        d.root.form { f => f.section("Other") { s => s.text("Nothing here yet") } }
+    }
+    if data.sheet { app.sheet("new", "New item") { sh => sh.cancel("close_sheet") } }
+    if data.cover {
+        app.cover("art") { c =>
+            c.title("Art")
+            c.on_dismiss("close_cover")
+        }
+    }
+}
+
+priv fn native_on(mut data: NativeState, mut win: bool, move msg: str, mut fx: Effects<str>) {
+    if msg == "add" { data.sheet = true }
+    if msg == "close_sheet" { data.sheet = false }
+    if msg == "cover" { data.cover = true }
+    if msg == "close_cover" { data.cover = false }
+}
+
+@tag("vm")
+test "harness helpers reach the toolbar, tabs, sidebar, search, sheet and cover" {
+    let h = UiTestHarness.new(native_draw, native_on, NativeState {}, false)
+    h.start()
+    h.search("milk")
+    assert(h.data.query == "milk")
+    h.tap_toolbar("add")
+    assert(h.data.sheet && h.plan.sheet.open)
+    h.sheet_escape()
+    assert(!h.data.sheet && !h.plan.sheet.open)
+    h.tap("open_cover")
+    assert(h.data.cover && h.plan.cover.open)
+    h.cover_dismiss()
+    assert(!h.data.cover && !h.plan.cover.open)
+    h.select_tab("b")
+    assert(h.data.tab == "b" && h.plan.active_dest_id == "b")
+    h.select_sidebar("a")
+    assert(h.data.tab == "a" && h.plan.active_dest_id == "a")
+}
+
+@tag("vm")
+test "harness axes reach draw and stay until changed" {
+    let h = UiTestHarness.new(native_draw, native_on, NativeState {}, false)
+    h.start()
+    assert(!h.data.rtl && !h.data.big)
+    h.with_axes(UiAuditOptions { rtl: true, ax5: true })
+    assert(h.data.rtl && h.data.big)
+    h.tap("open_cover")
+    assert(h.data.rtl && h.data.big)
+    h.with_axes(UiAuditOptions {})
+    assert(!h.data.rtl && !h.data.big)
+}
+
+priv fn unnamed_draw(mut data: NativeState, mut win: bool, mut app: App<str>) {
+    app.title("Unnamed")
+    app.page("p", "Page") { p => p.form { f => f.section("") { s => s.button("go", "", "go") } } }
+}
+
+@tag("vm")
+test "harness audit: a clean screen passes and an unnamed button is found" {
+    let h = UiTestHarness.new(native_draw, native_on, NativeState {}, false)
+    h.start()
+    h.assert_audit_clean(UiAuditOptions {})
+    let bad = UiTestHarness.new(unnamed_draw, native_on, NativeState {}, false)
+    bad.start()
+    let report = ui_harness_audit(mut bad, UiAuditOptions {})
+    assert(report.errors() > 0u64)
+}

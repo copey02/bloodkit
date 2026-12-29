@@ -71,7 +71,7 @@ def arguments(tokens, pairs, start):
 
 
 # Heuristics about cost: reported as warnings, but they fail neither `--strict` nor `bk verify`.
-ADVISORY = {"bk/draw-loop", "bk/draw-sort", "bk/draw-scan"}
+ADVISORY = {"bk/raw-directional-symbol", "bk/draw-loop", "bk/draw-sort", "bk/draw-scan"}
 SHORTHAND = re.compile(r"(?<![$\\])\$([A-Za-z_]\w*)(?=\.[A-Za-z_]|\[|\()")
 BRACED = re.compile(r"\$\{(?:[^{}]|\{[^{}]*\})*\}")
 
@@ -161,10 +161,21 @@ def scan(path, source, parsed, uses, symbols, funcs=None):
             scopes.pop()
         if method == "fn":
             seen.clear()
-        if t[i:i+2] == ["fn", "draw"]:
+        if method == "fn" and i + 1 < len(t) and (t[i+1] == "draw" or t[i+1].endswith("_draw")):
             body = pairs.get(i + 2, i) + 1
             draw = pairs.get(body, -1)
             start_draw = body
+        if start_draw < i < draw:
+            if t[i:i+5] == [".", "emitted", ".", "push", "("] and not allowed("draw-emitted-push"):
+                yield warn("draw-emitted-push", "Repeated draw can enqueue duplicate messages", "Use app.emit_once or handle the event in on")
+            if (t[i:i+4] == ["app", ".", "inputs", "."] and i+4 < len(t)
+                    and t[i+4] not in {"in_background", "entered_background", "entered_foreground"}
+                    and not allowed("internal-inputs-in-draw")):
+                yield warn("internal-inputs-in-draw", "Undocumented frame input " + t[i+4], "Use a public binding or event handler")
+        if (method in ('"chevron.left"', '"chevron.right"') and not allowed("raw-directional-symbol")
+                and not any(t[j] == "ui_icon_for_dir" and pairs.get(j+1, -1) > i for j in range(i-1, -1, -1))):
+            yield warn("raw-directional-symbol", "Directional symbol may point the wrong way in RTL",
+                       "Use chevron.backward or chevron.forward, which the system mirrors too")
         if method.startswith('"') and not (i and t[i-1] == "r" and offsets[i-1] + 1 == offsets[i]):
             hit = SHORTHAND.search(BRACED.sub(lambda m: " " * len(m[0]), method))
             if hit:
@@ -259,6 +270,7 @@ def main():
     parser.add_argument("directory", nargs="?")
     parser.add_argument("--app")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--allow-warnings", action="store_true")
     parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
     target = args.app or args.directory
@@ -292,7 +304,7 @@ def main():
         funcs = functions(parsed)
         for path, source in files.items():
             findings.extend(scan(path, source, parsed[path], uses, symbols, funcs))
-        blocking = {"error", "warning"} if args.strict else {"error"}
+        blocking = {"error", "warning"} if args.strict or not args.allow_warnings else {"error"}
         stages.append(dict(name="lint " + str(root),
                            ok=not any(d["severity"] in blocking and d["code"] not in ADVISORY
                                       for d in findings[start:])))

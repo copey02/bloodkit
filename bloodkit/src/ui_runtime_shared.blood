@@ -176,6 +176,58 @@ priv fn ui_draw_canvas_text_fit(mut ctx: RenderContext, layer: u32, c: UiCanvasD
     if ctx.a11y_decorative_depth == 0u32 { ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(x, y, size.w, size.h), c.text) }
 }
 
+/// Canvas commands `s.stack` draws with, after `UI_CV_RECT`..`UI_CV_TEXT_FIT`.
+pub const UI_CV_CARD: u32 = 8u32
+pub const UI_CV_BADGE: u32 = 9u32
+/// `text` is the hit id, U+001F, then the label.
+pub const UI_CV_BUTTON: u32 = 10u32
+pub const UI_CV_SYMBOL: u32 = 11u32
+pub const UI_CV_DIVIDER: u32 = 12u32
+
+/// The fill of a badge or button: readable with Increase Contrast too. `.Default` and `.Accent` follow the app's tint.
+pub fn ui_stack_fill(tint: UiTint, light: bool, high_contrast: bool, accent: Color) -> Color {
+    let own = match tint { .Default => true, .Accent => true, _ => false }
+    if own { return ui_legible(accent, light, if high_contrast { 7.5 } else { 5.0 }) }
+    ui_accent(tint, light, high_contrast)
+}
+
+/// White or black, whichever reads better on `fill`.
+pub fn ui_stack_ink(fill: Color) -> Color {
+    if ui_contrast_ratio(fill, Color.white(1.0)) >= ui_contrast_ratio(fill, Color.black(1.0)) { Color.white(1.0) } else { Color.black(1.0) }
+}
+
+/// The id a button command clicks as, and the label it shows. A badge has no id.
+pub fn ui_stack_pill_parts(c: UiCanvasDraw) -> (str, str) {
+    if c.kind != UI_CV_BUTTON { return ("", c.text.clone()) }
+    let cut = try { c.text.find("\u{1f}")? } catch { std.NotFound { .. } => return ("", c.text.clone()) }
+    (c.text[0..cut].clone(), c.text[(cut + 1u64)..c.text.len()].clone())
+}
+
+priv fn ui_draw_canvas_pill(mut ctx: RenderContext, layer: u32, r: Rect, c: UiCanvasDraw) needs { BkHost } {
+    let rr = Rect.new(r.x + c.x, r.y + c.y, c.w, c.h)
+    let fill = ui_stack_fill(c.tint, ctx.is_light_mode, ctx.prefs.increase_contrast != 0u32, ui_shape_accent(ctx))
+    let ink = ui_stack_ink(fill)
+    let (hit, label) = ui_stack_pill_parts(c)
+    ctx_add_rect(mut ctx, layer, rr, fill, c.radius, 0.0, Color.clear())
+    let tw = ctx_measure_text(mut ctx, label, c.font_size, c.weight, false).w
+    let room = c.w - 12.0
+    let tx = rr.x + fmax_f32(6.0, (c.w - tw) * 0.5)
+    let ty = rr.y + (c.h - c.font_size * 1.3) * 0.5
+    // A button's hit region already reads its label.
+    if hit.len() > 0u64 { ctx_push_decorative(mut ctx) }
+    if tw <= room {
+        let _ = ctx_add_text(mut ctx, layer, label, tx, ty, c.font_size, c.weight, false, ink, VIBRANCY_NONE)
+    } else {
+        let _ = ctx_add_text_truncated(mut ctx, layer, label, tx, ty, room, c.font_size, c.weight, false, ink, VIBRANCY_NONE)
+    }
+    if hit.len() > 0u64 {
+        ctx_pop_decorative(mut ctx)
+        let hr = HitRegion.new(hit, rr, 20, AX_ROLE_BUTTON, label)
+        hr.cursor = CURSOR_POINTER
+        ctx_add_hit(mut ctx, hr)
+    }
+}
+
 priv fn ui_draw_canvas_cmds(mut ctx: RenderContext, layer: u32, r: Rect, cmds: [UiCanvasDraw], sys: SystemColors) needs { BkHost } {
     ctx_push_clip(mut ctx, r)
     for i in 0..cmds.len() {
@@ -221,6 +273,23 @@ priv fn ui_draw_canvas_cmds(mut ctx: RenderContext, layer: u32, r: Rect, cmds: [
             let _ = ctx_add_text(mut ctx, layer, c.text, r.x + x, r.y + c.y, c.font_size, c.weight, false, col, VIBRANCY_NONE)
         } else if c.kind == UI_CV_TEXT_FIT {
             ui_draw_canvas_text_fit(mut ctx, layer, c, r.x + c.x, r.y + c.y, col)
+        } else if c.kind == UI_CV_CARD {
+            let rr = Rect.new(r.x + c.x, r.y + c.y, c.w, c.h)
+            // A stroke below zero draws nothing and only names the stack.
+            if c.stroke >= 0.0 {
+                let hc = ctx.prefs.increase_contrast != 0u32
+                let edge = if hc { ui_accent(.Gray, ctx.is_light_mode, false) } else { Color.clear() }
+                ctx_add_rect(mut ctx, layer, rr, ui_accent_backdrop(ctx.is_light_mode), c.radius, if hc { 1.0 } else { 0.0 }, edge)
+            }
+            if c.text.len() > 0u64 && ctx.a11y_decorative_depth == 0u32 {
+                ctx_add_a11y_text(mut ctx, "__bk_stack_${ctx.hit_regions.len()}", rr, c.text)
+            }
+        } else if c.kind == UI_CV_BADGE || c.kind == UI_CV_BUTTON {
+            ui_draw_canvas_pill(mut ctx, layer, r, c)
+        } else if c.kind == UI_CV_SYMBOL {
+            let _ = ctx_add_symbol(mut ctx, layer, c.text, r.x + c.x, r.y + c.y, c.font_size, c.weight, col, VIBRANCY_NONE)
+        } else if c.kind == UI_CV_DIVIDER {
+            ctx_add_rect(mut ctx, layer, Rect.new(r.x + c.x, r.y + c.y, c.w, c.h), Color.rgba(col.r, col.g, col.b, if ctx.prefs.increase_contrast != 0u32 { 1.0 } else { 0.35 }), 0.0, 0.0, Color.clear())
         }
     }
     ctx_pop_clip(mut ctx)

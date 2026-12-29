@@ -1,46 +1,76 @@
 namespace bloodkit
 
-// The places where the dev loop (`scripts/dev.sh`) looks into a running app. In every other build they are
-// empty, as here. `dev.sh` builds from its own copy of the code, and in that copy `bloodkit/dev/dev_hooks.blood.in`
-// takes the place of this file and `bloodkit/dev/bloodkit_dev.m` that of `mac/bloodkit_dev.m`.
-// Both files have the same functions: change them together.
+// The places where the dev loop (`scripts/dev.sh`) looks into a running app, and where a window's state is kept for the next
+// launch (`ui_kept.blood`). In every other build the dev loop's own are empty, as here. `dev.sh` builds from its own copy of the
+// code, and in that copy `bloodkit/dev/dev_hooks.blood.in` takes the place of this file and `bloodkit/dev/bloodkit_dev.m` that
+// of `mac/bloodkit_dev.m`. Both files have the same functions: change them together.
 
-pub struct UiDev {}
-pub struct UiDevInputs {}
-@derive(Eq)
-pub struct UiDevNote {}
+pub struct UiDev {
+    pub keeps: bool = false // the window whose state is kept
+    /// The key in the app's defaults. Empty: nothing is stored
+    pub store: str = ""
+    /// What was stored, as long as the host hasn't said whether this launch goes on with it
+    pub offer: str = ""
+    pub offered: u32 = 0u32
+    pub kept: Vec<DevKept> = Vec.new()
+    /// Not put back yet: the page or the row isn't there so far
+    pub waiting: Vec<DevKept> = Vec.new()
+    pub give: Vec<DevKept> = Vec.new()
+    pub giving: bool = false
+    pub gave_path: bool = false
+    pub written: str = ""
+    /// Hashes of the controls that were set since the state was kept last
+    pub edited: Vec<u32> = Vec.new()
+    /// Fields that were secure at some time
+    pub secret: Vec<str> = Vec.new()
+}
 
 pub fn UiDev.new() -> UiDev { UiDev {} }
-pub fn UiDevInputs.new() -> UiDevInputs { UiDevInputs {} }
-pub fn UiDevNote.new() -> UiDevNote { UiDevNote {} }
 
 /// A window was made. `first`: the one that goes on where the app left off.
-pub fn ui_dev_open(mut _rt: UiWindowRuntime, _first: bool) needs { BkHost } {}
+@inline
+pub fn ui_dev_open(mut rt: UiWindowRuntime, first: bool) needs { BkHost } { ui_kept_open(mut rt, first) }
 /// The window `gone` closes while `rt`'s stays.
-pub fn ui_dev_follow(mut _rt: UiWindowRuntime, mut _gone: UiWindowRuntime) {}
+@inline
+pub fn ui_dev_follow(mut rt: UiWindowRuntime, mut gone: UiWindowRuntime) { ui_kept_follow(mut rt, mut gone) }
 /// The state has settled in this tick. True: draw again, there is something to put back.
-pub fn ui_dev_restore(mut _rt: UiWindowRuntime, _plan: UiPlan, _inp: UiFrameInputs) -> bool { false }
+@inline
+pub fn ui_dev_restore(mut rt: UiWindowRuntime, plan: UiPlan, inp: UiFrameInputs) -> bool needs { BkHost } { ui_kept_restore(mut rt, plan, inp) }
 /// What `ui_dev_restore` found goes to the next `draw`.
-pub fn ui_dev_feed(mut _rt: UiWindowRuntime, mut _next: UiFrameInputs) {}
+@inline
+pub fn ui_dev_feed(mut rt: UiWindowRuntime, mut next: UiFrameInputs) { ui_kept_feed(mut rt, mut next) }
 /// The last `draw` got something put back, so what it drew first may be out of date.
-pub fn ui_dev_giving(_rt: UiWindowRuntime) -> bool { false }
+@inline
+pub fn ui_dev_giving(rt: UiWindowRuntime) -> bool { ui_kept_giving(rt) }
 /// The split view was just made.
-pub fn ui_dev_chrome(mut _rt: UiWindowRuntime) {}
+@inline
+pub fn ui_dev_chrome(mut rt: UiWindowRuntime) { ui_kept_chrome(mut rt) }
 /// A whole frame is on screen. `detail` and `pushed` say whether those pages are shown.
-pub fn ui_dev_rendered(mut _rt: UiWindowRuntime, _ctx: RenderContext, _plan: UiPlan, _moving: bool, _detail: bool, _pushed: bool) needs { BkHost } {}
+@inline
+pub fn ui_dev_rendered(mut rt: UiWindowRuntime, _ctx: RenderContext, plan: UiPlan, moving: bool, _detail: bool, _pushed: bool) needs { BkHost } {
+    ui_kept_rendered(mut rt, plan, moving)
+}
 @inline
 pub fn ui_dev_event(mut _rt: UiWindowRuntime, _kind: u32, _id: u32) needs { BkHost } {}
 pub fn ui_dev_effect(mut _rt: UiWindowRuntime, _kind: u32) needs { BkHost } {}
 
 // The bindings. Those that give a value back say whether they changed it.
-pub fn ui_dev_tab(_inp: UiFrameInputs, mut _dest_id: str) -> bool { false }
-pub fn ui_dev_path(_inp: UiFrameInputs, mut _path: NavPath) -> bool { false }
-pub fn ui_dev_note_path(mut _note: UiDevNote, _path: NavPath) {}
-pub fn ui_dev_search(_inp: UiFrameInputs, _page_id: str, mut _query: str) -> bool { false }
-pub fn ui_dev_enter_page(mut _inp: UiFrameInputs, _page_id: str) {}
-pub fn ui_dev_sort(_inp: UiFrameInputs, _col_id: str, mut _col_name: str, mut _asc: bool) -> bool { false }
-pub fn ui_dev_selection(_inp: UiFrameInputs, _col_id: str, mut _sel: SelectionSet) -> bool { false }
-pub fn ui_dev_note_selection(mut _note: UiDevNote, _sel: SelectionSet) {}
+@inline
+pub fn ui_dev_tab(inp: UiFrameInputs, mut dest_id: str) -> bool { ui_kept_tab(inp, mut dest_id) }
+@inline
+pub fn ui_dev_path(inp: UiFrameInputs, mut path: NavPath) -> bool { ui_kept_path(inp, mut path) }
+@inline
+pub fn ui_dev_note_path(mut note: UiDevNote, path: NavPath) { ui_kept_note_path(mut note, path) }
+@inline
+pub fn ui_dev_search(inp: UiFrameInputs, page_id: str, mut query: str) -> bool { ui_kept_search(inp, page_id, mut query) }
+@inline
+pub fn ui_dev_enter_page(mut inp: UiFrameInputs, page_id: str) { ui_kept_enter_page(mut inp, page_id) }
+@inline
+pub fn ui_dev_sort(inp: UiFrameInputs, col_id: str, mut col_name: str, mut asc: bool) -> bool { ui_kept_sort(inp, col_id, mut col_name, mut asc) }
+@inline
+pub fn ui_dev_selection(inp: UiFrameInputs, col_id: str, mut sel: SelectionSet) -> bool { ui_kept_selection(inp, col_id, mut sel) }
+@inline
+pub fn ui_dev_note_selection(mut note: UiDevNote, sel: SelectionSet) { ui_kept_note_selection(mut note, sel) }
 
 pub fn ui_dev_window(mut _rt: UiWindowRuntime, _handle: u64, _settings: bool) {}
 pub fn ui_dev_step(mut _rt: UiWindowRuntime, _ctx: RenderContext, _plan: UiPlan, _moving: bool, _before: u64, _sent: bool, _exhausted: bool) needs { BkHost } {}

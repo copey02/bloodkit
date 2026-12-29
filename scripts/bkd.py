@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -361,6 +362,14 @@ def main() -> int:
     if len(sock_path.encode()) >= 104:
         print("bkd: socket path too long", file=sys.stderr)
         return 2
+    # Hold the lock until the socket is removed. A racing client retries connect.
+    lock = os.open(sock_path + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock)
+        return 0
+    pid = Path(sock_path + ".pid")
     # If another daemon already answers, leave it alone.
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
@@ -380,6 +389,9 @@ def main() -> int:
         os.chmod(sock_path, 0o600)
     finally:
         os.umask(old_umask)
+    pid.unlink(missing_ok=True)
+    with pid.open("x") as f:
+        print(os.getpid(), file=f)
     srv.listen(64)
     ws = Workspace(args.cwd)
 
@@ -408,6 +420,7 @@ def main() -> int:
                     conn.close()
                 except OSError:
                     pass
+                pid.unlink(missing_ok=True)
                 os._exit(0)
             if cmd == "version":
                 text = ws.version_lines()
@@ -468,6 +481,7 @@ def main() -> int:
             # Answer the hot version/settings path inline (no thread start per call);
             # spawn a worker only for commands that stream a child process.
             try:
+                conn.settimeout(10)
                 hdr = recv_exact(conn, 4)
                 if not hdr:
                     conn.close()
@@ -494,6 +508,7 @@ def main() -> int:
                 threading.Thread(target=handle_request, args=(conn, req), daemon=True).start()
     finally:
         srv.close()
+        pid.unlink(missing_ok=True)
         try:
             os.unlink(sock_path)
         except OSError:

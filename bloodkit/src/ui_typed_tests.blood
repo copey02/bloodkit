@@ -1,0 +1,75 @@
+namespace bloodkit
+
+priv struct TypedNote {
+    id: Id<TypedNote>
+    title: str
+}
+
+impl Identifiable for TypedNote {
+    fn id(n: TypedNote) -> str { "note_${n.id.key()}" }
+}
+
+priv fn typed_notes(count: u64) -> Vec<TypedNote> {
+    let out: Vec<TypedNote> = Vec.new()
+    for i in 0..count { out.push(TypedNote { id: Id { raw: i + 1u64 }, title: "Note ${i + 1u64}" }) }
+    out
+}
+
+priv fn typed_draw(mut notes: Vec<TypedNote>, mut sel: Selection<TypedNote>, mut app: App<str>) {
+    app.page("notes", "Notes") { p =>
+        p.list("list", notes, mut sel) { r =>
+            let note = notes[r.index]
+            r.title(note.title.clone())
+            r.on_tap(Identifiable.id(note))
+        }
+    }
+}
+
+@tag("vm")
+test "p.list keys rows by item id and a click selects it" {
+    let notes = typed_notes(3u64)
+    let sel: Selection<TypedNote> = Selection.new()
+    let inp = UiFrameInputs.empty()
+    inp.clicked_id = "list::note_2"
+    let app = App.new<str>(move inp)
+    typed_draw(mut notes, mut sel, mut app)
+    let rows = app.plan.destinations[0].root_page.collections[0].sections[0].rows
+    assert(rows.len() == 3u64 && rows[1].id == "note_2")
+    assert(sel.len() == 1u64 && sel.contains("note_2"))
+    assert(app.emitted.len() == 1u64 && app.emitted[0] == "note_2")
+}
+
+@tag("vm")
+test "p.list highlights the bound selection and stays virtual" {
+    let notes = typed_notes(5000u64)
+    let sel: Selection<TypedNote> = Selection.new()
+    sel.set_single("note_2")
+    let app = App.new<str>(UiFrameInputs.empty())
+    typed_draw(mut notes, mut sel, mut app)
+    let c = app.plan.destinations[0].root_page.collections[0]
+    assert(c.has_selection && c.total_count == 5000u64)
+    assert(c.sections[0].rows.len() < 200u64 && c.sections[0].rows[1].selected)
+}
+
+@tag("vm")
+test "Selection and Draft keep typed edits" {
+    let sel: Selection<TypedNote> = Selection.new()
+    assert(sel.is_empty())
+    sel.toggle("note_1")
+    sel.toggle("note_2")
+    assert(sel.len() == 2u64 && sel.raw().contains("note_1"))
+    sel.clear()
+    assert(sel.is_empty())
+
+    let d = Draft.new("Milk")
+    assert(!d.dirty())
+    d.edit = "Oat milk"
+    assert(d.dirty())
+    d.revert()
+    assert(!d.dirty() && d.edit == "Milk")
+    d.edit = "Bread"
+    let saved = d.commit()
+    assert(saved == "Bread" && !d.dirty())
+    let a: Id<TypedNote> = Id { raw: 7u64 }
+    assert(a == Id { raw: 7u64 } && a.key() == "7")
+}

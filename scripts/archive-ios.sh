@@ -85,12 +85,17 @@ for ((i = 0; i < ${#BUILD_ARGS[@]}; i++)); do
     esac
 done
 store_audit() {
-    if [[ ! -f "$ROOT/scripts/store_audit.py" ]]; then return 0; fi
+    if [[ ! -f "$ROOT/scripts/store_audit.py" ]]; then
+        echo "error: missing scripts/store_audit.py. Restore it before archiving." >&2
+        exit 2
+    fi
     local status=0
     # UTF-8 mode: an ASCII locale must not turn a crash while printing into "found errors".
     /usr/bin/python3 -X utf8 -B "$ROOT/scripts/store_audit.py" "${AUDIT_ARGS[@]}" "$@" || status=$?
-    # 2: there is no app to look at, which build-ios.sh reports better.
-    if [[ "$status" -eq 1 ]]; then echo "error: 'bk audit --store' found errors that would be refused" >&2; exit 1; fi
+    if [[ "$status" -ne 0 ]]; then
+        echo "error: 'bk audit --store' failed (exit $status). Archive stopped." >&2
+        exit "$status"
+    fi
 }
 store_audit --sources-only
 

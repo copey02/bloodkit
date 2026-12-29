@@ -34,9 +34,30 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$EXECUTABLE"
 chmod +x "$MACOS_DIR/$EXECUTABLE"
 
+MAC_VERSION=1.0.0 MAC_BUILD=1 MAC_CATEGORY="" MAC_ICON="" MAC_ENTITLEMENTS=""
+if [[ -n "${BK_PLIST_APP:-}" && -f "${BK_PLIST_ROOT:-}/bk.json" ]]; then
+  metadata="$(/usr/bin/python3 -I -B "$(dirname "$0")/bk_ship.py" _mac "$BK_PLIST_ROOT" "$BK_PLIST_APP")"
+  eval "$metadata"
+  bk_check_version --version "$MAC_VERSION"
+  bk_check_version --build "$MAC_BUILD"
+  if [[ -n "$MAC_ENTITLEMENTS" ]]; then bk_check_entitlements "$MAC_ENTITLEMENTS"; fi
+  if [[ -z "$ICON_PATH" ]]; then ICON_PATH="$MAC_ICON"; fi
+fi
 ICON_PLIST=""
 if [[ -n "$ICON_PATH" && -f "$ICON_PATH" ]]; then
-  cp "$ICON_PATH" "$RES_DIR/AppIcon.icns"
+  case "$ICON_PATH" in
+    *.icns) cp "$ICON_PATH" "$RES_DIR/AppIcon.icns" ;;
+    *.png)
+      iconset="$(mktemp -d "$OUT_DIR/.icons.XXXXXX")/AppIcon.iconset"
+      mkdir "$iconset"
+      for size in 16 32 128 256 512; do
+        sips -z "$size" "$size" "$ICON_PATH" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+        sips -z "$((size*2))" "$((size*2))" "$ICON_PATH" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+      done
+      iconutil -c icns "$iconset" -o "$RES_DIR/AppIcon.icns"
+      rm -rf "$(dirname "$iconset")" ;;
+    *) echo "Mac icon must be .png or .icns" >&2; exit 1 ;;
+  esac
   ICON_PLIST="  <key>CFBundleIconFile</key>
   <string>AppIcon</string>"
 fi
@@ -61,9 +82,9 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>$MAC_VERSION</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>$MAC_BUILD</string>
   <key>LSMinimumSystemVersion</key>
   <string>${MACOS_MIN}</string>
   <key>NSHighResolutionCapable</key>
@@ -77,16 +98,23 @@ EOF
 
 # documents from bk.json, when build-mac.sh says whose app this is
 if [[ -n "${BK_PLIST_APP:-}" && -f "${BK_PLIST_ROOT:-}/bk.json" ]]; then
-  /usr/bin/python3 -I -B "$(dirname "$0")/bk_app.py" plist "$BK_PLIST_ROOT" mac "$BK_PLIST_APP" "$CONTENTS/Info.plist"
+  /usr/bin/python3 -I -B "$(dirname "$0")/bk_ship.py" _app plist "$BK_PLIST_ROOT" mac "$BK_PLIST_APP" "$CONTENTS/Info.plist"
 fi
 
+if [[ -n "$MAC_CATEGORY" ]]; then
+  plutil -insert LSApplicationCategoryType -string "$MAC_CATEGORY" "$CONTENTS/Info.plist"
+fi
 if [[ -n "$ACCENT" ]]; then
   "$(dirname "$0")/accent-color.sh" "$ACCENT" macosx "$MACOS_MIN" "$RES_DIR" "$CONTENTS/Info.plist"
 fi
 
 # Ad-hoc sign so macOS Gatekeeper / local launch & Accessibility permissions work cleanly
 plutil -lint -s "$CONTENTS/Info.plist"
-codesign --force --sign - "$APP_BUNDLE"
+if [[ -n "$MAC_ENTITLEMENTS" ]]; then
+  codesign --force --sign - --entitlements "$MAC_ENTITLEMENTS" "$APP_BUNDLE"
+else
+  codesign --force --sign - "$APP_BUNDLE"
+fi
 
 SIZE_KB=$(du -sk "$APP_BUNDLE" | awk '{print $1}')
 echo "ok: bundled $APP_BUNDLE (${SIZE_KB} KB)"

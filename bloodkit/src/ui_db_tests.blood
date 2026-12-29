@@ -215,7 +215,8 @@ test "R2P5 db: column-level conflict aborts atomically while another column undo
         assert(!u2.ok && u2.had_entry && u2.conflict == 1u32)
         assert(db_test_text(mut a, "SELECT title FROM notes WHERE id=1") == "by B")
         assert(db_test_text(mut a, "SELECT body FROM notes WHERE id=1") == "B body")
-        assert(!store2.can_undo() && !store2.can_redo())
+        assert(store2.undo_label() == "Edit title again" && store2.undo[0].conflicted && !store2.can_redo())
+        store2.clear()
 
         // NOTFOUND: undo an insert whose row another connection deleted.
         let tok3 = db_test_insert(mut a, 2i64, "ephemeral", "gone")
@@ -225,7 +226,8 @@ test "R2P5 db: column-level conflict aborts atomically while another column undo
         let u3 = store3.undo()
         assert(!u3.ok && u3.had_entry && u3.conflict == 2u32)
         assert(db_test_scalar(mut a, "SELECT count(*) FROM notes WHERE id=2") == 0i64)
-        assert(!store3.can_undo() && !store3.can_redo())
+        assert(store3.undo_len() == 1u64 && store3.undo[0].conflicted && !store3.can_redo())
+        store3.clear()
 
         store.clear()
         a.close()
@@ -431,5 +433,196 @@ test "R3P5 native timing: Derived recomputes once for 100 passes over 100k items
         assert(rows.ensure(DerivedTestQuery { rev: 2u64, search: search.clone() }) { q => [q.rev.to_u32()] } && rows.val[0] == 2u32)
         rows.invalidate()
         assert(rows.ensure(DerivedTestQuery { rev: 2u64, search: search.clone() }) { q => [] } && rows.val.len() == 0u64)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Round 4 P3: the journal of `Db.tx` on the app's own Undo
+// ----------------------------------------------------------------------------
+
+priv fn db_undo_test_db() -> Db needs { BkDbHost } {
+    let db = Db.open("", db_test_notes_migrations(), db_test_tables(), .Normal)
+    assert(db.is_ready() && db.exec("INSERT INTO notes(id,title,body) VALUES(1,'v0','')", []).ok)
+    db
+}
+
+priv fn db_undo_test_title(mut db: Db, title: str, label: str, key: str, now_s: f64) -> DbTxResult needs { BkDbHost } {
+    db.tx_at(label, [DbStmt.new("UPDATE notes SET title = ? WHERE id = 1").arg(DbArg.text(title))], key, now_s)
+}
+
+priv fn db_undo_test_now(mut db: Db) -> str needs { BkDbHost } { db_test_text(mut db, "SELECT title FROM notes WHERE id = 1") }
+
+test "R4P3 db: the journal joins quick edits, skips empty ones and ends redo with any other write" {
+    provide { BkDbHost } {
+        let db = db_undo_test_db()
+        assert(!db.can_undo() && !db.can_redo() && db.undo_label() == "" && db.undo_history().len() == 0u64)
+        assert(db.undo().status == .Empty && !db.redo().ok)
+        // Nothing changed: no step, and the run of edits around it goes on
+        let first = db_undo_test_title(mut db, "v1", "Type v1", "title", 10.0)
+        assert(first.ok && first.entry != 0u64 && !first.coalesced)
+        let none = db.tx_at("Nothing", [DbStmt.new("UPDATE notes SET title = 'x' WHERE id = 99")], "", 10.1)
+        assert(none.ok && none.entry == 0u64 && none.changeset == 0u64)
+        let second = db_undo_test_title(mut db, "v2", "Type v2", "title", 10.5)
+        assert(second.coalesced && second.entry == first.entry && db.undo_label() == "Type v2")
+        // Later than half a second, another key and no key are steps of their own
+        assert(!db_undo_test_title(mut db, "v3", "Late", "title", 11.01).coalesced)
+        assert(!db_undo_test_title(mut db, "v4", "Other", "other", 11.02).coalesced)
+        assert(!db_undo_test_title(mut db, "v5", "None", "", 11.03).coalesced && !db_undo_test_title(mut db, "v6", "None", "", 11.04).coalesced)
+        let all = db.undo_history()
+        assert(all.len() == 5u64 && all[0].label == "Type v2" && all[0].coalesced == 2u64 && all[0].stamp_s == 10.5 && all[0].tables == "notes")
+        let rev = db.rev()
+        for want in ["v5", "v4", "v3", "v2", "v0"] { assert(db.undo().ok && db_undo_test_now(mut db) == want) }
+        assert(db.rev() != rev && !db.can_undo() && db.can_redo() && db.redo_label() == "Type v2")
+        assert(db.undo_history()[0].is_redo)
+        assert(db.redo().ok && db_undo_test_now(mut db) == "v2")
+        // A write that can't be undone would lie under what redo brings back
+        assert(db.can_redo() && db.tx_no_undo([DbStmt.new("UPDATE notes SET body = 'b' WHERE id = 1")]).ok && !db.can_redo())
+        assert(!db_undo_test_title(mut db, "v7", "After it", "title", 10.6).coalesced)
+        db.clear_undo()
+        assert(!db.can_undo() && db_undo_test_now(mut db) == "v7")
+        db.close()
+        assert(db.undo().status == .StaleDb && !db.can_undo() && !db_undo_test_title(mut db, "v8", "", "", 0.0).ok)
+    }
+}
+
+test "R4P3 db: a conflict changes nothing, keeps the step and its message, and a closed database is stale" {
+    provide { BkDbHost } {
+        let before = BkDbHost.db_live_blobs()
+        let db = db_undo_test_db()
+        assert(db_undo_test_title(mut db, "v1", "First", "", 1.0).ok && db_undo_test_title(mut db, "v2", "Second", "", 2.0).ok)
+        assert(db.tx_no_undo([DbStmt.new("UPDATE notes SET title = 'theirs' WHERE id = 1")]).ok)
+        for _ in 0..2 {
+            let u = db.undo()
+            assert(!u.ok && u.status == .Conflict && u.label == "Second" && u.error.len() > 0u64)
+        }
+        let all = db.undo_history()
+        assert(all.len() == 2u64 && all[1].conflicted && !all[0].conflicted && db_undo_test_now(mut db) == "theirs")
+        // It works again once the row is as it was
+        assert(db.tx_no_undo([DbStmt.new("UPDATE notes SET title = 'v2' WHERE id = 1")]).ok)
+        assert(db.undo().ok && db_undo_test_now(mut db) == "v1" && db.redo().ok)
+
+        // A store of the app's own takes the step over, and frees it with everything that was undone
+        let store: UiUndoStore<str> = UiUndoStore.new()
+        store.push_db("Mine", "", 3.0, db.handle, db_undo_test_title(mut db, "v3", "Mine", "", 3.0).changeset, .Some("undo"), .Some("redo"))
+        store.push_db("Empty", "", 3.0, db.handle, 0u64, .Some("undo"), .None)
+        assert(store.undo_len() == 1u64 && db.undo_label() == "Second")
+        assert(store.undo().msg == .Some("undo") && store.can_redo())
+        store.push("Message", "", 4.0, .Some("a"), .Some("b"))
+        assert(!store.can_redo())
+        store.push_db("Late", "", 5.0, db.handle, db_undo_test_title(mut db, "v4", "Late", "", 5.0).changeset, .None, .None)
+        db.close()
+        let stale = store.undo()
+        assert(!stale.ok && stale.status == .StaleDb)
+        // Another database in the same slot is not the old one
+        let next = db_undo_test_db()
+        let old = Db.for_test()
+        old.handle = db.handle
+        assert(old.undo().status == .StaleDb && !db_undo_test_title(mut old, "x", "", "", 0.0).ok)
+        next.close()
+        store.clear()
+        assert(BkDbHost.db_live_blobs() == before)
+    }
+}
+
+priv struct DbUndoTestData { db: Db, titles: Vec<str>, log: Vec<str>, files: Vec<str> }
+priv enum DbUndoTestMsg { Start, Rename(str), Reload, Own(str), Last, File(str) }
+
+priv fn db_undo_test_draw(mut _d: DbUndoTestData, mut _w: u32, mut app: App<DbUndoTestMsg>) {
+    app.on_startup(.Start)
+    let files = app.inputs.dropped_files.clone()
+    if !app.inputs.consumed { for path in files { app.emit(.File(path.clone())) } }
+    app.page("notes", "Notes") { _p => }
+}
+
+priv fn db_undo_test_on(mut d: DbUndoTestData, mut _w: u32, move msg: DbUndoTestMsg, mut fx: Effects<DbUndoTestMsg>) needs { BkDbHost } {
+    match msg {
+        .Start => fx.db_watch(.Reload),
+        .Rename(title) => {
+            assert(d.db.tx("Rename to ${title}", [DbStmt.new("UPDATE notes SET title = ? WHERE id = 1").arg(DbArg.text(title))], "").ok)
+            fx.undo_notice("Renamed", "Undo")
+        },
+        .Reload => d.log.push(db_undo_test_now(mut d.db)),
+        .Own(what) => { if what == "do" { fx.undo("Own", .Own("undo"), .Own("redo")) }; d.log.push(what) },
+        .Last => fx.undo_last(),
+        .File(path) => d.files.push(path),
+    }
+}
+
+priv extern service DbUndoTestHost {
+    fn file_drop(handle: u64, path: [u8]) = "bk_test_push_file_drop"
+}
+
+test "R4P3 db: undo_last changes the rows before the app hears of it, in order with fx.undo" {
+    provide { BkHost, BkDbHost, DbUndoTestHost } {
+        let win = window_create(WindowConfig.headless("Undo", 402.0, 874.0))
+        let h = win.handle
+        defer { window_destroy(win) }
+        let bx: UiIosSceneBox<DbUndoTestData, u32, DbUndoTestMsg> = UiIosSceneBox {
+            data: DbUndoTestData { db: db_undo_test_db(), titles: [], log: [], files: [] }, win_state: 0u32,
+            host: IOSHostState.from_window(win), rt: UiWindowRuntime.new("Undo", "dev.bloodkit.test.r4p3"),
+            q: UiMsgQueue.new<DbUndoTestMsg>(), timers: UiAppTimers.new<DbUndoTestMsg>(),
+        }
+        bx.rt.platform = PLATFORM_IOS
+        bx.data.db.clear_undo()
+        let send: Vec<DbUndoTestMsg> = [.Rename("one"), .Own("do"), .Rename("two"), .Last, .Last, .Last]
+        for m in send {
+            bx.q.ready.push(m.clone())
+            for _ in 0..2 {
+                let evs = window_poll(mut bx.host.win, 0u32)
+                let _ = ui_ios_frame(mut bx, evs.view_of(), db_undo_test_draw, db_undo_test_on)
+            }
+        }
+        let want = ["do", "one", "undo", "v0"]
+        assert(bx.data.log.len() == want.len())
+        for i in 0..want.len() { assert(bx.data.log[i] == want[i]) }
+        assert(BkHost.undo_can_undo(h) == 0u32 && BkHost.undo_can_redo(h) == 1u32)
+
+        // Somebody else changed the row: the step stays, and the app reads again
+        BkHost.redo_perform(h)
+        assert(bx.data.db.tx_no_undo([DbStmt.new("UPDATE notes SET title = 'theirs' WHERE id = 1")]).ok)
+        BkHost.undo_perform(h)
+        let evs = window_poll(mut bx.host.win, 0u32)
+        let _ = ui_ios_frame(mut bx, evs.view_of(), db_undo_test_draw, db_undo_test_on)
+        assert(bx.data.log[bx.data.log.len() - 1u64] == "theirs" && BkHost.undo_can_undo(h) == 1u32)
+        assert(bx.data.db.undo_history()[0].conflicted)
+
+        // Files that UIKit sends in an event, and an event that only says they are staged
+        for path in ["/tmp/a b.txt", "", "/tmp/ü.png"] { DbUndoTestHost.file_drop(h, std.bytes.of_str(path).view_of()) }
+        let drops = window_poll(mut bx.host.win, 0u32)
+        let _ = ui_ios_frame(mut bx, drops.view_of(), db_undo_test_draw, db_undo_test_on)
+        assert(bx.data.files.len() == 2u64 && bx.data.files[0] == "/tmp/a b.txt" && bx.data.files[1] == "/tmp/ü.png")
+        bx.data.db.close()
+        BkHost.undo_perform(h)
+        assert(BkHost.undo_can_undo(h) == 0u32)
+    }
+}
+
+test "R4P3 db: undo in one Mac window takes back what the other wrote and has it drawn again" {
+    provide { BkHost, BkDbHost } {
+        let host = AppHost.new()
+        let cfg = WindowConfig.headless("Undo", 640.0, 480.0)
+        let a = app_host_new_window(mut host, cfg, "bk_r4p3")
+        let b = app_host_new_window(mut host, cfg, "bk_r4p3")
+        let state: UiMacMultiState<DbUndoTestData, u32, DbUndoTestMsg> = UiMacMultiState {
+            app_name: "Undo", bundle_id: "dev.bloodkit.test.r4p3", data: DbUndoTestData { db: db_undo_test_db(), titles: [], log: [], files: [] },
+            slots: Vec.new(), timers: UiAppTimers.new<DbUndoTestMsg>(),
+        }
+        for h in [a, b] { ui_mac_add_slot(mut state, h, false, 0u32) }
+        let bh = std.hot.box_new<LiveMultiAppBox<UiMacMultiState<DbUndoTestData, u32, DbUndoTestMsg>>>(LiveMultiAppBox { state: move state, host: move host })
+        for h in [a, b, a, b] { ui_mac_live_tick<DbUndoTestData, u32, DbUndoTestMsg>(bh, h, db_undo_test_draw, db_undo_test_on) }
+        let .Some(b1) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<DbUndoTestData, u32, DbUndoTestMsg>>>(bh) else { assert(false); return }
+        b1.state.slots[ui_mac_find_slot(b1.state, a).to_u64()].q.ready.push(.Rename("from A"))
+        std.hot.box_put<LiveMultiAppBox<UiMacMultiState<DbUndoTestData, u32, DbUndoTestMsg>>>(bh, move b1)
+        ui_mac_live_tick<DbUndoTestData, u32, DbUndoTestMsg>(bh, a, db_undo_test_draw, db_undo_test_on)
+        ui_mac_live_tick<DbUndoTestData, u32, DbUndoTestMsg>(bh, b, db_undo_test_draw, db_undo_test_on)
+        assert(BkHost.undo_can_undo(a) == 1u32 && BkHost.undo_can_undo(b) == 1u32)
+        BkHost.undo_perform(b)
+        ui_mac_live_tick<DbUndoTestData, u32, DbUndoTestMsg>(bh, b, db_undo_test_draw, db_undo_test_on)
+        let .Some(b2) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<DbUndoTestData, u32, DbUndoTestMsg>>>(bh) else { assert(false); return }
+        assert(b2.state.data.log.len() == 1u64 && b2.state.data.log[0] == "v0" && db_undo_test_now(mut b2.state.data.db) == "v0")
+        assert(b2.state.slots[ui_mac_find_slot(b2.state, a).to_u64()].rt.peer_changed && !b2.state.slots[ui_mac_find_slot(b2.state, b).to_u64()].rt.peer_changed)
+        assert(BkHost.undo_can_undo(a) == 0u32 && BkHost.undo_can_redo(a) == 1u32)
+        b2.state.data.db.close()
+        app_host_destroy_all(mut b2.host)
     }
 }

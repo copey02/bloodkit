@@ -6,11 +6,14 @@ AppKit and UIKit own behavior and structure. Use native shells and controls thro
 
 Use the compiler pinned in workspace.blood. Add ~/.blood/bin and /opt/homebrew/bin to PATH. One build at a time per workspace.
 
-- `./bin/bk doctor` checks the toolchain and simulators.
-- `./bin/bk api` is the member index (`docs/llms.txt`); `./bin/bk api show p.virtual_list r.on_tap fx.undo` prints signatures.
-- `./bin/bk recipe list` lists 17 verified idioms; `./bin/bk recipe show <id>` prints one (code only, no tests). In this repo pass `--app examples/rows100k` to dev/look.
+- `./bin/bk doctor` checks the toolchain and simulators (`--fix` repairs what it can); `./bin/bk warmup` builds the host caches and boots a simulator so the first build is quick.
+- `./bin/bk api` is the member index (`docs/llms.txt`); `./bin/bk api show p.virtual_list Db.tx UiTextLayout` prints signatures, their `///` docs and type fields.
+- `./bin/bk recipe list [words]` lists or searches verified idioms; `./bin/bk recipe show <id>` prints one (code only, no tests). In this repo pass `--app examples/rows100k` to dev/look; `examples/notes` is a whole app.
 - `./bin/bk dev mac|ios` reloads on saves. While it runs, `./bin/bk a11y` outlines the screen, `./bin/bk inspect [ID|REF]` gives JSON with bounds, `./bin/bk act tap|type|scroll` drives it without focus.
-- `./bin/bk look mac|ios` makes contact sheets; `./bin/bk audit` finds clipped, overlapping, unnamed, tiny or pale controls without a window.
+- `./bin/bk look mac|ios` makes contact sheets; `./bin/bk audit` finds clipped, overlapping, unnamed, tiny or pale controls without a window (`--stress` adds long, right-to-left, high-contrast and largest text; `--store` checks what App Review would refuse).
+- `bk look --scene NAME` opens a screen directly: declare `init_win() -> Win needs { std.sys.Env }` and read `std.sys.Env.var("BK_LOOK_SCENE")` there.
+- `./bin/bk plan check` checks a `ui_spec.json` before you write code; `./bin/bk verify --plan` shows what verify would run; `./bin/bk mcp` serves these tools without a shell.
+- `./bin/bk scorecard` grades an app in an isolated copy; `./bin/bk upgrade [--dry-run]` merges a newer BloodKit into an app and rolls back if `bk check` fails; `./bin/bk ship mac|ios [--dry-run]` audits, signs and packages a release.
 
 Hidden flags: `bk run mac --background` (also `BK_BACKGROUND=1` / app arg `--bk-background`) launches focusless; `bk dev mac --background|--foreground` selects it in dev; `bk dev --once` builds, waits for the first frame and stops; `BK_DEV_WARN=0` mutes dev ID warnings; `--bk-tiled-scroll` (`BK_TILED_SCROLL=1`) opts into tiled Mac scrolling; `--bk-scroll-log` (`BK_SCROLL_LOG=1`) logs scroll geometry; add Mac frameworks app-locally with `macos: Link { frameworks: [...] }` in package.blood's Ffi, never in vendor/bloodkit.
 
@@ -26,4 +29,4 @@ Keep shared Data, per-window Win, Msg, init_data, init_win and on in state.blood
 
 ## Before finishing
 
-Run `./bin/bk lint`, `./bin/bk test` and `./bin/bk check`; `./bin/bk verify --json` gives one compact verdict (exits 0, 1, 2, 3, 75, 124). All support `--json`. For UI changes verify Mac and iPhone, including Duo folded and open, both orientations where supported, dark mode and large text.
+Run `./bin/bk lint`, `./bin/bk test` and `./bin/bk check`; `./bin/bk verify --json` gives one compact verdict (exits 0, 1, 2, 3, 75, 124). `bk check --sweep --json` shows errors hidden behind the first. All support `--json`. For UI changes verify Mac and iPhone, including Duo folded and open, both orientations where supported, dark mode and large text.
