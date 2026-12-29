@@ -313,8 +313,9 @@ priv fn audit_runs(ctx: RenderContext) -> Vec<AuditRun> {
     runs
 }
 
-priv fn audit_is_control(role: u32) -> bool {
-    (role >= AX_ROLE_BUTTON && role <= AX_ROLE_STEPPER) || role == AX_ROLE_ROW
+priv fn audit_is_control(h: HitRegion) -> bool {
+    // A part of a canvas that is dragged on without telling where it stands is a group to VoiceOver
+    (h.role >= AX_ROLE_BUTTON && h.role <= AX_ROLE_STEPPER) || h.role == AX_ROLE_ROW || h.no_scroll_cancel
 }
 
 priv fn audit_shown(h: HitRegion) -> Rect { if h.has_clip { rect_isect(h.rect, h.clip_rect) } else { h.rect } }
@@ -537,7 +538,7 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
     let shown: Vec<Rect> = Vec.new()
     for i in 0..hits.len() {
         let h = hits[i]
-        if !audit_is_control(h.role) || !rect_contains(area, audit_mid(ctx, h.rect, h.has_clip, h.clip_rect)) { continue }
+        if !audit_is_control(h) || !rect_contains(area, audit_mid(ctx, h.rect, h.has_clip, h.clip_rect)) { continue }
         if h.rect.w <= 0.5 || h.rect.h <= 0.5 {
             audit_add(mut out, AUDIT_CLIPPED, "error", h.id, "the control is ${audit_n(h.rect.w)} x ${audit_n(h.rect.h)} points", h.rect)
             continue
@@ -572,6 +573,8 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
             // A row holds its button, and a text field its clear button. Else one of the two can't be hit in part
             if (audit_inside(qr, pr) && (p.role == AX_ROLE_ROW || p.press_row || p.role == AX_ROLE_TEXT_FIELD))
                 || (audit_inside(pr, qr) && (q.role == AX_ROLE_ROW || q.press_row || q.role == AX_ROLE_TEXT_FIELD)) { continue }
+            // A board that is dragged holds what can be pressed on it, if that comes after it
+            if p.no_scroll_cancel && audit_inside(qr, pr) { continue }
             audit_add(mut out, AUDIT_OVERLAP, "error", q.id, "covers ${audit_n(both.w)} x ${audit_n(both.h)} points of ${ui_key_id(p.id)}", both)
         }
     }
@@ -597,10 +600,10 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
             if cy < at.y || cy > at.y + at.h || !rect_contains(at, Point.new(cx, cy)) { continue }
             let h = hits[controls[k]]
             if h.disabled { dim = true }
-            // Its own letters: nothing may stick out of a row or a button
+            // Its own letters: nothing may stick out of a row or a button. What is dragged shows no box that they could leave
             let over = fmax_f32(h.rect.y - t.r.y, rect_bottom(t.r) - rect_bottom(h.rect))
             if !audit_scrolls_sideways(ctx, mid) { over = fmax_f32(over, fmax_f32(h.rect.x - t.r.x, rect_right(t.r) - rect_right(h.rect))) }
-            if over > 1.0 && !h.native_hosted {
+            if over > 1.0 && !h.native_hosted && !h.no_scroll_cancel {
                 audit_add(mut out, AUDIT_OVERFLOW, "error", h.id, "${audit_what(t.glyphs)} sticks ${audit_n(over)} points out of it", t.r)
             }
         }
@@ -636,7 +639,7 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
 
 // --- Drawing a plan ---
 
-priv fn audit_begin_ios(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan, w: f32, insets: EdgeInsets) needs { BkHost } {
+priv fn audit_begin_ios(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan, w: f32, insets: EdgeInsets, h: f32 = AUDIT_PAGE_H) needs { BkHost } {
     host.platform = p.platform
     host.horizontal_size_class = if p.compact { SIZE_CLASS_COMPACT } else { SIZE_CLASS_REGULAR }
     host.vertical_size_class = if p.height < 500.0 { SIZE_CLASS_COMPACT } else { SIZE_CLASS_REGULAR }
@@ -650,7 +653,7 @@ priv fn audit_begin_ios(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan,
     if p.contrast { prefs.increase_contrast = 1u32 }
     prefs.layout_rtl = if p.rtl { 1u32 } else { 0u32 }
     prefs.diff_without_color = if p.dwc { 1u32 } else { 0u32 }
-    ctx_begin_frame(mut host.ctx, host.win.handle, w, AUDIT_PAGE_H, 2.0, p.light, 0.0, prefs)
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, h, 2.0, p.light, 0.0, prefs)
     // On a Mac the host answers with AppKit's colours
     host.ctx.is_ios_platform = true
     host.ctx.surface_insets = insets
@@ -664,9 +667,12 @@ priv fn audit_ios_page(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan, 
     out.page = page.id.clone()
     let rt = UiWindowRuntime.new("Audit", "dev.bloodkit.audit")
     rt.platform = p.platform
+    // A canvas that fills its page has the screen's height, everything else as much as it needs
+    let h = AUDIT_PAGE_H
+    if ui_page_canvas(page) is .Some(i) && page.form_sections[i].controls[0].fills { h = p.height }
     // A list takes its row height from the first rows it draws, so the second frame is the one a person sees
     for _ in 0..2u64 {
-        audit_begin_ios(mut host, p, plan, w, insets)
+        audit_begin_ios(mut host, p, plan, w, insets, h)
         let _ = ui_ios_draw_page_surface(mut rt, mut host, page, list_beside)
     }
     ui_audit_frame(host.ctx, true, Rect.new(0.0, 0.0, host.ctx.viewport.w, host.ctx.viewport.h), mut out)
@@ -684,7 +690,19 @@ priv fn audit_has_canvas(plan: UiPlan) -> bool {
         if ui_has_canvas(d.root_page.form_sections.view_of()) || ui_has_canvas(d.detail_page.form_sections.view_of()) { return true }
         for g in d.pushed_pages { if ui_has_canvas(g.form_sections.view_of()) { return true } }
     }
+    if plan.cover.open && plan.cover.has_canvas { return true }
     (plan.sheet.open && ui_has_canvas(plan.sheet.form_sections.view_of())) || (plan.settings.enabled && ui_has_canvas(plan.settings.page.form_sections.view_of()))
+}
+
+/// The canvas of an open cover, as a page that has nothing else.
+priv fn audit_cover_page(plan: UiPlan) -> Option<UiPagePlan> {
+    if !plan.cover.open { return .None }
+    let .Some(i) = ui_cover_canvas(plan.cover) else { return .None }
+    let page = ui_cover_canvas_page(plan.cover)
+    page.id = "cover ${plan.cover.id}"
+    page.form_sections.push(plan.cover.form_sections[i].clone())
+    page.blocks.push(UiBlockPlan { kind: UI_BLOCK_CANVAS, first: 0u64, end: 1u64 })
+    .Some(move page)
 }
 
 /// The system draws bar buttons, and only their names can be wrong.
@@ -710,6 +728,7 @@ priv fn audit_ios(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan, mut w
             audit_ios_page(mut host, p, plan, pushed, p.width - (if split { list_w } else { 0.0 }), beside, false, mut widths, mut out)
         }
     }
+    if audit_cover_page(plan) is .Some(page) { audit_ios_page(mut host, p, plan, page, p.width, p.insets, false, mut widths, mut out) }
     if plan.sheet.open {
         out.page = "sheet ${plan.sheet.id}"
         let rt = UiWindowRuntime.new("Audit", "dev.bloodkit.audit")
@@ -1066,7 +1085,10 @@ priv fn audit_pure_canvas_cmds(
         let col = ui_resolve_tint(m.tint, sys, accent)
         let x = cr.x + m.x
         let y = cr.y + m.y
-        if m.kind == UI_CV_RECT || m.kind == UI_CV_DIVIDER {
+        if ui_canvas_is_picture(m) {
+            // Its box, as it looks until the picture is there
+            ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(x, y, m.w, m.h), ctx.palette.surface_subtle, m.radius, 0.0, Color.clear())
+        } else if m.kind == UI_CV_RECT || m.kind == UI_CV_DIVIDER {
             let ink = if m.kind == UI_CV_DIVIDER && !p.contrast { Color.rgba(col.r, col.g, col.b, 0.35) } else { col }
             let r = Rect.new(x, y, m.w, m.h)
             ctx_add_rect(mut ctx, LAYER_BASE_CHROME, r, ink, m.radius, 0.0, Color.clear())
@@ -1144,6 +1166,7 @@ priv fn audit_pure_canvas_cmds(
             }
         }
     }
+    for area in c.regions { ctx_add_hit(mut ctx, ui_canvas_region_hit(area, Rect.new(cr.x + area.x, cr.y + area.y, area.w, area.h))) }
     ctx_pop_clip(mut ctx)
     if p.dwc && texts == 0u64 {
         for i in 1..dots.len() {
@@ -1322,6 +1345,7 @@ priv fn audit_pure_dwc_rows(p: UiAuditProfile, rows: Vec<UiRowPlan>, mut out: Ui
 priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool, mut pure: AuditPure, mut out: UiAuditReport) -> RenderContext needs { UiHost } {
     pure.runs.clear()
     out.page = page.id.clone()
+    if ui_page_canvas(page) is .Some(i) { return audit_pure_canvas_page(p, page, page.form_sections[i].controls[0], w, mut pure, mut out) }
     let talk = ui_page_chat(page)
     let h = if p.platform == PLATFORM_MACOS && talk is .None { p.height } else { AUDIT_PAGE_H }
     let ctx = audit_pure_begin(p, w, h)
@@ -1386,6 +1410,26 @@ priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool
         y = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut pure, mut out)
     }
     for g in page.grids { if g.card_h > 0.0 { y = audit_pure_cards(mut ctx, p, g, x, y, content_w, mut pure, mut out) } }
+    ctx
+}
+
+/// The title bar of a Mac window, or the title of a cover there.
+priv const AUDIT_MAC_BAR_H: f32 = 56.0
+
+/// Where the canvas of a page `w` points wide begins, and how large it is if it fills that page.
+priv fn audit_canvas_area(p: UiAuditProfile, w: f32) -> Rect {
+    let top = if p.platform == PLATFORM_MACOS { AUDIT_MAC_BAR_H } else { p.insets.top }
+    Rect.new(p.insets.left, top, fmax_f32(w - p.insets.left - p.insets.right, 60.0), fmax_f32(p.height - top - p.insets.bottom, 1.0))
+}
+
+/// A page that is one canvas, at the size it was described for.
+priv fn audit_pure_canvas_page(p: UiAuditProfile, page: UiPagePlan, c: UiControlPlan, w: f32, mut pure: AuditPure, mut out: UiAuditReport) -> RenderContext needs { UiHost } {
+    let area = audit_canvas_area(p, w)
+    let cr = Rect.new(area.x, area.y, c.f32_val, c.height)
+    let ctx = audit_pure_begin(p, w, fmax_f32(p.height, rect_bottom(cr) + p.insets.bottom))
+    audit_toolbar(page, mut out)
+    audit_pure_hit(mut ctx, p, c.id, cr.x, cr.y, cr.w, cr.h, AX_ROLE_GROUP, c.label, false)
+    audit_pure_canvas_cmds(mut ctx, p, c, cr, mut pure, mut out)
     ctx
 }
 
@@ -1539,6 +1583,7 @@ priv fn audit_pure_pages(p: UiAuditProfile, plan: UiPlan) -> Vec<(UiPagePlan, f3
             page.id = "settings"
             out.push((page, p.width))
         }
+        if audit_cover_page(plan) is .Some(page) { out.push((move page, p.width)) }
         return out
     }
     for d in plan.destinations {
@@ -1552,6 +1597,7 @@ priv fn audit_pure_pages(p: UiAuditProfile, plan: UiPlan) -> Vec<(UiPagePlan, f3
             out.push((pushed.clone(), if split { p.width - list_w } else { p.width }))
         }
     }
+    if audit_cover_page(plan) is .Some(page) { out.push((move page, p.width)) }
     out
 }
 
@@ -1608,7 +1654,7 @@ priv fn audit_canvases(p: UiAuditProfile, plan: UiPlan) -> Vec<(str, UiControlPl
     out
 }
 
-/// What the pure audit gives each canvas: the width of its page less the margins.
+/// What the pure audit gives each canvas: the width of its page less the margins. One that is a page has all of it.
 priv fn audit_pure_widths(p: UiAuditProfile, plan: UiPlan) -> Vec<UiCanvasWidth> {
     let out: Vec<UiCanvasWidth> = Vec.new()
     let pages = audit_pure_pages(p, plan.clone())
@@ -1616,6 +1662,11 @@ priv fn audit_pure_widths(p: UiAuditProfile, plan: UiPlan) -> Vec<UiCanvasWidth>
         let (page, w) = pages[i].clone()
         // A chat has all of its page
         if ui_page_chat(page) is .Some(k) { out.push(UiCanvasWidth { place: page.chats[k].place.clone(), w }); continue }
+        if ui_page_canvas(page) is .Some(k) {
+            let area = audit_canvas_area(p, w)
+            out.push(UiCanvasWidth { place: page.form_sections[k].controls[0].text.clone(), w: area.w, h: area.h })
+            continue
+        }
         for sec in page.form_sections {
             for c in sec.controls { if c.kind == UI_CTRL_CANVAS { out.push(UiCanvasWidth { place: c.text.clone(), w: fmax_f32(60.0, w - 32.0) }) } }
         }

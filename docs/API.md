@@ -54,6 +54,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `p.grid(id, count, min_tile_w) { g => ... }` / `d.grid(...)` / `_with_selection(..., mut sel)` | Pictures with titles below, a block like the others: a hero picture, a form as heading, a grid and a list can share one page (`g.id`, `g.title`, `g.subtitle`, `g.badge`, `g.image`, `g.image_fit`, `g.selected`, `g.on_tap`, `g.on_double_tap`, `g.context_action`). `d.grid_with_selection` binds one. With a selection, on the Mac: click, `Cmd`- and `Shift`-click, arrows (with `Shift` they extend) which scroll to the tile, Select All, and Return for `on_double_tap`. `g.context_action` is a right click on the Mac and a long press on the iPhone. When the width changes, the tiles at the top of the screen stay there |
 | `p.cards(id, count, min_card_w, height) { g => ... }` / `d.cards(...)` / `cards_with_selection(..., mut sel)` | The same grid with cards of text instead of pictures, `height` points high: `g.symbol(name, tint)` at the top (`"bk.working"` is the moving grid of work under way), `g.note(text, tint)` in the corner across from it, `g.title` on up to two lines, `g.text` in the room that is left, and `g.foot` in one quiet line at the bottom. Every part may be left out. `g.id`, `g.selected`, `g.on_tap`, `g.on_double_tap` and `g.context_action` are those of `p.grid`, and so are the clicks and keys. On iOS a card grows with the text size, and with very large text fewer stand side by side |
 | `p.adaptive_collection(id, count, min_tile_w) { i => ... }` / `d.adaptive_collection(...)` | Tiles like a `grid` where two or more fit side by side, and otherwise a list whose rows have a small picture. On the iPhone and iPad it is always a list in the column beside a detail pane, so an open iPhone Duo shows tiles until a detail opens. It is chosen by the width the collection really has, before anything is shown. When it changes, the first item on screen stays, or the rows below it if it is scrolled out of sight, unless the app is scrolling somewhere else. Declare each item once: `i.index`, `i.id`, `i.title`, `i.subtitle`, `i.badge` (the value of a row), `i.image`, `i.image_tex`, `i.selected`, `i.on_tap`, `i.on_double_tap` and `i.context_action` do the same in both. `i.is_row` tells which it is, for what only `i.row` (a `Row`) or `i.tile` (a `GridItem`) can do |
+| `p.canvas(id, height, ax_label) { cv => ... }` / `d.canvas(...)` / `c.canvas(...)` | A page or cover that is all your own drawing, with pictures, buttons and things to drag. See [Pages you draw yourself](#pages-you-draw-yourself) |
 | `d.detail(id, title) { p => ... }` | Mac inspector or the secondary column of an iOS split view. Bind the path and declare a pushed page in compact width. Give both the same stable item ID to keep the scroll position through a fold |
 | `d.pushed_page(id, title) { p => ... }` | Multi-level pushed navigation page (`NavPath`). On the Mac it replaces the destination's page, title and toolbar, with a back button in the toolbar. A popped page forgets how far it was scrolled. Levels may share page, list and control ids |
 | `d.pages(path) { p, move id => ... }` | One page for each level of a `NavPath`, with the title the path has for it. The first level is `d.detail` in regular width (the Mac's inspector) and `d.pushed_page` in compact width; every further level is a `pushed_page`. Bind the same path with `app.nav_path`. It replaces the loop over the levels: don't also declare a detail or pushed pages for that path. Use `d.detail` and `d.pushed_page` where a wide window without a selection has a detail to show too |
@@ -218,7 +219,7 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `s.button(id, label, msg)` / `s.destructive_button(id, label, msg)` | Standard / destructive action row: red on iOS; on the Mac a plain push button, as SwiftUI's |
 | `s.prominent_button(id, label, sym, msg)` / `s.prominent_button_tinted(id, label, sym, tint, msg)` | Filled button as wide as the form (`UIButton` / `NSButton`). Alone in its section on iOS it takes the place of the card |
 | `s.button_row { b => ... }` | Two to five buttons side by side, as an `HStack` of buttons in SwiftUI: `b.button(id, label, sym, role, msg)`, `b.icon(id, label, sym, role, msg)` for a symbol alone (`label` is its tooltip and VoiceOver name), `b.button_ex(id, label, sym, icon_only, role, tooltip, disabled, msg)`. `.Primary` is the filled one. On iPhone, buttons that don't fit side by side come closer first and then go on to a second line, whole; on Mac their texts are cut. Works in a page, an inspector, a sheet, a cover and Settings |
-| `s.canvas(id, h, ax_label) { cv => cv.rect/cv.line/cv.circle/cv.text/mono_text/text_right/text_center/text_fit(...) }` | Custom Metal canvas slot inside a form, `cv.width` by `cv.height` points. `cv.width` is the real width from the first frame on. To choose the height by it, keep it in `Win`: `draw` runs again before the frame is shown. `cv.text(text, x, y, size, weight, tint)` starts at `x`, `cv.text_right(text, right_x, y, ...)` ends at `right_x` and `cv.text_center(text, center_x, y, ...)` has its middle at `center_x`, both by the text's real width. `cv.text_fit(text, x, y, max_w, size, weight, tint)` cuts text wider than `max_w` with `...`, and draws nothing if even that has no room. `cv.mono_text` takes what `cv.text` takes and draws in SF Mono. In all of them `.Default` is the label color, `.Gray` the secondary label's and `.Accent` the app's tint. For all five, `y` is the top of a line box `size * 1.3` high, not the baseline or the middle. Right to left, BloodKit mirrors the whole canvas and its texts, so always draw it left to right |
+| `s.canvas(id, h, ax_label) { cv => cv.rect/cv.line/cv.circle/cv.text/mono_text/text_right/text_center/text_fit(...) }` | Custom Metal canvas slot inside a form, `cv.width` by `cv.height` points. Pictures, symbols, buttons and drags are in [Pages you draw yourself](#pages-you-draw-yourself). `cv.width` is the real width from the first frame on. To choose the height by it, keep it in `Win`: `draw` runs again before the frame is shown. `cv.text(text, x, y, size, weight, tint)` starts at `x`, `cv.text_right(text, right_x, y, ...)` ends at `right_x` and `cv.text_center(text, center_x, y, ...)` has its middle at `center_x`, both by the text's real width. `cv.text_fit(text, x, y, max_w, size, weight, tint)` cuts text wider than `max_w` with `...`, and draws nothing if even that has no room. `cv.mono_text` takes what `cv.text` takes and draws in SF Mono. In all of them `.Default` is the label color, `.Gray` the secondary label's and `.Accent` the app's tint. For all five, `y` is the top of a line box `size * 1.3` high, not the baseline or the middle. Right to left, BloodKit mirrors the whole canvas and its texts, so always draw it left to right |
 
 | `s.field_error(id, message)` | Message under a field; `""` hides it. Build with `required`, `min_length`, `email` -> `FieldError`; read with `error_for(errors, id)`, `first_error`, `all_valid`. In `on`, `submit_or_show(mut fx, errors)` focuses and announces the first bad field (recipe `form-validation`) |
 | `s.error(id, text)` | An error in red that belongs to no single field, such as a failed save. VoiceOver finds it with the Errors rotor |
@@ -379,6 +380,48 @@ c.completion("names") { l =>
 **Tests.** `chat_part_id(id, part)` names what is clicked, for `inp.clicked_id`: `"send"`, `"stop"` and `"alternate"` of a composer,
 `"remove"` of an attachment, `"edit"`, `"remove"` and `"send"` of a queued message, `"answer"` and `"dismiss"` of a prompt, `"status"`,
 `"find"`, `"next"`, `"prev"`, `"close"` and `"jump"` of a chat. Steps, pictures, actions and answers to choose have their own ids.
+
+### Pages you draw yourself
+
+The built-in views are optional. `p.canvas`, `d.canvas` and `c.canvas` give a page or a cover to your own Metal drawing: a player, a
+timeline, a board, an editor. The sidebar, toolbar, tabs, sheets and Back around it stay AppKit's and UIKit's.
+
+```blood
+app.destination("player", "Player", "play.circle") { d =>
+    d.canvas("player", 0.0, "Now playing: ${song.title}") { cv =>
+        let w = cv.width - 48.0
+        cv.image(song.cover, 24.0, 24.0, 240.0, 240.0, 14.0)
+        cv.text_fit(song.title, 24.0, 280.0, w, 22.0, 700u32, .Default)
+
+        cv.rect(24.0, 340.0, w, 4.0, 2.0, .Gray)
+        cv.circle(24.0 + w * win.at, 342.0, 7.0, .Accent)
+        cv.drag_region("position", 24.0, 320.0, w, 44.0, "Position") { drag => .Scrub(drag) }
+
+        cv.symbol("play.fill", 46.0, 400.0, 24.0, 600u32, .Default)
+        cv.tap_region("play", 24.0, 378.0, 44.0, 44.0, "Play", .TogglePlay)
+    }
+}
+```
+
+With `height` 0 the canvas is as large as the page between its bars; on iPhone it ends above the home indicator. With a height above
+0 it is as wide as the page and scrolls in a native scroll view. Lay out by `cv.width` and `cv.height`, which are right from the
+first frame on, and give VoiceOver the gist in `ax_label`. The canvas is the only block of its page. `s.canvas` puts the same
+drawing among the controls of a form.
+
+| On any canvas | What it does |
+|---|---|
+| `cv.image(path, x, y, w, h, radius)` / `cv.image_fit(...)` | A picture from a file or an `http(s)://` address that fills its box, or is shown whole in it. It is decoded once, off the main thread, at the size it is shown. Until it is there, or if it is missing, a quiet box with a photo symbol stands in |
+| `cv.symbol(name, cx, cy, size, weight, tint)` | An SF Symbol with its middle at `cx`, `cy`. `.Default` is the label color |
+| `cv.tap_region(id, x, y, w, h, ax_label, msg)` | Makes that part a button: a click, a tap, VoiceOver, and Tab and Space on the Mac send `msg`, and the pointer is a hand over it. It draws nothing itself. Give a finger 44 by 44 points |
+| `cv.drag_region(id, x, y, w, h, ax_label) { drag => .Scrub(drag) }` | Makes that part something to drag. It sends a message for the press, each move and the end: `drag.x` and `drag.y` go from 0 to 1 in the region and `drag.phase` is `.Began`, `.Changed` or `.Ended`. The drag goes on outside the region, and the page doesn't scroll under it |
+| `cv.drag_region_ex(..., ax_label, options) { drag => ... }` | The same with `CanvasDragOptions.new().with_value(at, "1:24 of 3:50")`: VoiceOver reads the value, and VoiceOver and the Mac's arrow keys move on from `at` by a tenth |
+
+- Shapes drawn after a picture lie over it, and text and symbols lie over both.
+- A region that comes later lies over the ones before it, so buttons can stand on a board that is dragged.
+- `.Ended` comes once after every `.Began`, also when the system takes the touch away. Save or seek there if each step costs much.
+- Draw content this way, not controls that AppKit and UIKit have: buttons of the page belong in its toolbar, and text is typed in
+  native fields.
+- `./bin/bk recipe show custom-canvas-view` is a whole player, for wide and narrow pages.
 
 ### Controls backed by worker state
 
@@ -671,6 +714,8 @@ and `edit` copies: `dirty()`, `commit()`, `revert()`.
 `"plants::plant_1"`, and return the id that was hit, or `""` on a miss. `h.right_click` asks the app for the menu of what it
 hit and `h.click` presses it, so a covered control gives a different id; `h.tap(id)` skips the hit test. `h.hovered_id` holds
 the last hover. To test an exact rendered frame, pass its `ctx.hit_regions` as the second argument.
+`h.drag("position", Point.new(0.1, 0.5), Point.new(0.8, 0.5))` drags on a `cv.drag_region`, between places in it from 0 to 1. It sends
+the press, a step halfway, one at the end and the release, each in a frame of its own.
 
 | Name | Use |
 |---|---|
@@ -700,7 +745,7 @@ makes your URL return a `file:` URL in a scene: `./bin/bk recipe show scene-fixt
 
 | Declarative | Escape hatch | Not built in |
 |---|---|---|
-| Lists, Mac tables, grids, forms, sheets, menus, search, tabs, sidebar, inspector, pickers, photo picking, file panels, notifications, networking, audio playback controls | `s.canvas` and `bar_chart` (drawing, other charts); [Low-level API](LOW_LEVEL_API.md) (Metal passes, video, raw events); your own `extern service`; a Swift `.appex` (widgets, App Intents, Live Activities) | Web view, PDF view, map view, live camera view, video control, rich-text editor. Use `fx.open_url` or say it is missing |
+| Lists, Mac tables, grids, forms, sheets, menus, search, tabs, sidebar, inspector, pickers, photo picking, file panels, notifications, networking, audio playback controls | `p.canvas`, `s.canvas` and `bar_chart` (your own pages, drawing, other charts); [Low-level API](LOW_LEVEL_API.md) (Metal passes, video, raw events); your own `extern service`; a Swift `.appex` (widgets, App Intents, Live Activities) | Web view, PDF view, map view, live camera view, video control, rich-text editor. Use `fx.open_url` or say it is missing |
 
 ## Background and foreground
 

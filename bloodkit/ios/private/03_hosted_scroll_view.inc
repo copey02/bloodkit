@@ -28,6 +28,7 @@ static UIButtonConfiguration *bk_row_button_configuration(NSString *title, NSStr
 - (void)hostedScrollHorizontalPanMovedTo:(CGPoint)curPt time:(double)ts;
 - (void)hostedScrollHorizontalPanEndedAt:(CGPoint)curPt cancelled:(BOOL)cancelled time:(double)ts;
 - (void)settleTileHitAxIfNeeded;
+- (BOOL)dragsAtPoint:(CGPoint)pt;
 @end
 
 /// Pan recognizer subclass that records the exact UITouch start/last location & monotonic UITouch.timestamp

@@ -740,26 +740,7 @@ priv fn ui_ios_draw_form_sections(
                 if c.rich.rev != 0u64 {
                     ui_draw_rich(mut rt, mut ctx, layer, cr, c, sys, scroll_id, top_y, lay.win_h - lay.insets.bottom)
                 } else {
-                    if c.label.len() > 0u64 { ctx_push_decorative(mut ctx) } // the label stands for the drawing
-                    ui_draw_canvas_cmds(mut ctx, layer, cr, c.canvas_cmds.view_of(), sys)
-                    if c.label.len() > 0u64 {
-                        ctx_pop_decorative(mut ctx)
-                        ctx_add_hit(mut ctx, HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_GROUP, c.label))
-                    }
-                }
-                for ai in 0..c.menus.len() {
-                    let ma = c.menus[ai].clone()
-                    let ar = Rect.new(cr.x + ma.x, cr.y + ma.y, ma.w, ma.h)
-                    if ar.w <= 0.5 || ar.h <= 0.5 || !rects_overlap_strict(ar, cr) { continue }
-                    ctx_add_hit(mut ctx, HitRegion.new(ma.id.clone(), ar, 25, AX_ROLE_BUTTON, if ma.label.len() > 0u64 { ma.label } else { "Menu" }))
-                    rt.menu_anchors.push(UiMenuAnchor {
-                        id: ma.id.clone(), x: ar.x, y: ar.y, w: ar.w, h: ar.h,
-                        label: ma.label.clone(), options: ma.options.clone(), open_now: false,
-                    })
-                    if ma.open_now && ma.options.len() > 0u64 {
-                        let mb = ui_build_menu_builder(ma.options.view_of())
-                        ctx_menu_show_from(mb, win_handle, ar)
-                    }
+                    ui_draw_canvas_control(mut rt, mut ctx, win_handle, layer, cr, c, sys)
                 }
             }
 
@@ -1455,6 +1436,7 @@ priv fn ui_ios_draw_blocks(
         return false
     }
     if ui_page_chat(page) is .Some(i) { return ui_ios_draw_chat(mut rt, mut host, page, page.chats[i]) }
+    if ui_page_canvas(page) is .Some(i) { return ui_ios_draw_canvas(mut rt, mut host, page, page.form_sections[i].controls[0]) }
     let bg = ios_grouped_bg_in(mut host.ctx)
     let top_y = lay.insets.top
     let n = page.blocks.len()
@@ -1705,7 +1687,9 @@ priv fn ui_ios_page_asks(mut rt: UiWindowRuntime, mut host: IOSHostState, page: 
     if !ui_has_canvas(form) && page.adaptive.len() == 0u64 { return false }
     let on_screen = if split { ios_split_page_begin(mut host.ctx, column, level) } else { ios_page_begin(mut host.ctx, level) }
     if !on_screen { return false }
-    let again = if ui_page_chat(page) is .Some(_) { ui_chat_asks(mut rt, page, ui_ios_chat_w(ios_surface_layout(host.ctx, host)), rt.canvas_passes) }
+    let lay = ios_surface_layout(host.ctx, host)
+    let again = if ui_page_chat(page) is .Some(_) { ui_chat_asks(mut rt, page, ui_ios_chat_w(lay), rt.canvas_passes) }
+        else if ui_page_canvas(page) is .Some(i) { ui_canvas_asks(mut rt, form[i].controls[0], ui_ios_canvas_size(lay, lay.insets.top), rt.canvas_passes) }
         else { ui_canvases_ask(mut rt, form, ui_ios_canvas_w(host.ctx, host), rt.canvas_passes) }
     if ui_adaptives_ask(mut rt, page, ios_card_w(ios_surface_layout(host.ctx, host)), split && column == 0u32) { again = true }
     ctx_pop_surface_skip_present(mut host.ctx)
@@ -1854,6 +1838,8 @@ pub fn ui_render_ios(
         rt.needs_settle = true
     }
     rt.menu_anchors = Vec.new()
+    rt.canvas_spots.clear()
+    rt.canvas_taps.clear()
     ui_rich_begin(mut rt)
     std.mem.swap(mut rt.shown_rows, mut rt.shown_before)
     rt.shown_rows.clear()
@@ -2137,7 +2123,10 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
     let cover_ready = !cov_open
     rt.cover_surface = 0u32
     if cov_open {
-        if cover_changed { ui_forget_scroll(mut rt, UI_IOS_COVER_FORM) }
+        if cover_changed {
+            ui_forget_scroll(mut rt, UI_IOS_COVER_FORM)
+            ui_forget_scroll(mut rt, ui_page_scroll_id(ui_cover_canvas_page(plan.cover)))
+        }
         let ccfg = HostedSheetConfig.large()
         ccfg.full_screen = true
         if plan.cover.zoom_from_accessory { hosted_sheet_set_zoom_from_accessory(mut ccfg) }
@@ -2146,7 +2135,10 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
         cover_ready = ios_sheet_begin(mut host.ctx, cid, ccfg, mut cov_open)
         if cover_ready {
             rt.cover_surface = host.ctx.surface_id
-            if ui_canvases_ask(mut rt, plan.cover.form_sections.view_of(), ui_ios_canvas_w(host.ctx, host), passes) { rt.canvas_again = true }
+            if ui_cover_canvas(plan.cover) is .Some(i) {
+                let clay = ios_surface_layout(host.ctx, host)
+                if ui_canvas_asks(mut rt, plan.cover.form_sections[i].controls[0], ui_ios_canvas_size(clay, clay.insets.top + rt.cover_header_h), passes) { rt.canvas_again = true }
+            } else if ui_canvases_ask(mut rt, plan.cover.form_sections.view_of(), ui_ios_canvas_w(host.ctx, host), passes) { rt.canvas_again = true }
         }
         if cover_ready && plan.cover.now_playing is .Some(np) {
             // UIKit and a Metal layer of its own show it. The canvas under them is not seen.
@@ -2165,10 +2157,13 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
             let chdr_r = Rect.new(0.0, clay.insets.top, clay.win_w, 56.0)
             let close_id = "__bk_ios_cover_close"
             let chdr_h = ios_sheet_header_form(mut host.ctx, chdr_r, plan.cover.title, close_id, "", "", "", false)
-            let secs = ui_cover_sections(plan.cover, ios_card_w(clay))
-            let cover_h: f64 = 0.0
-            if ui_ios_draw_form(mut rt, mut host.ctx, host.win.handle, clay, clay.insets.top + chdr_h, UI_IOS_COVER_FORM, secs.view_of(), .None, mut cover_h) {
-                moving = true
+            rt.cover_header_h = chdr_h
+            if ui_cover_canvas(plan.cover) is .Some(i) {
+                if ui_ios_draw_canvas(mut rt, mut host, ui_cover_canvas_page(plan.cover), plan.cover.form_sections[i].controls[0], chdr_h) { moving = true }
+            } else {
+                let secs = ui_cover_sections(plan.cover, ios_card_w(clay))
+                let cover_h: f64 = 0.0
+                if ui_ios_draw_form(mut rt, mut host.ctx, host.win.handle, clay, clay.insets.top + chdr_h, UI_IOS_COVER_FORM, secs.view_of(), .None, mut cover_h) { moving = true }
             }
             ui_ios_show_surface(mut rt, mut host.ctx)
         }

@@ -64,6 +64,18 @@ static void bk_ios_release_scopes(uint64_t handle);
     return text;
 }
 
+/// Whether a finger at `pt` drags something in the drawing (`cv.drag_region`), and not a button on top of that.
+- (BOOL)dragsAtPoint:(CGPoint)pt {
+    BOOL drags = NO;
+    for (size_t i = 0; i < _axNodeCount; i++) {
+        const BkAxNode *n = &_axNodes[i];
+        if (!CGRectContainsPoint(CGRectMake(n->x, n->y, n->w, n->h), pt)) continue;
+        if (n->flags & BK_AX_FLAG_DRAGS) drags = YES;
+        else if (n->role == 1u) drags = NO;
+    }
+    return drags;
+}
+
 - (void)onTextSelectPress:(UILongPressGestureRecognizer *)gr {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot) return;

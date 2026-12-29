@@ -1,0 +1,454 @@
+/// `Page.canvas`, `Destination.canvas` and `Cover.canvas`: their size in the first frame, and the pictures, buttons and drags on
+/// any canvas, on the VM and in headless windows of both platforms. scripts/test-v080-canvas-and-fixes.sh has real windows.
+namespace bloodkit
+
+priv struct StudioWin {
+    /// What is a canvas, in one letter each: p(age), t(all page), c(over), i(nspector), f(orm)
+    parts: str = "p"
+    at: f32 = 0.25
+    /// Whether the scrubber tells VoiceOver where it is
+    tells: bool = true
+    w: f32 = 0.0
+    h: f32 = 0.0
+    draws: u64 = 0u64
+    said: Vec<str> = Vec.new()
+}
+
+priv fn studio(parts: str) -> StudioWin { StudioWin { parts: parts.clone() } }
+
+priv fn studio_step(id: str, d: CanvasDrag) -> str {
+    let phase = match d.phase { .Began => "began", .Changed => "changed", .Ended => "ended" }
+    "${id} ${(d.x * 100.0).round().to_u64()} ${(d.y * 100.0).round().to_u64()} ${phase}"
+}
+
+priv fn studio_paint(mut win: StudioWin, mut cv: CanvasScope<str>) {
+    win.w = cv.width
+    win.h = cv.height
+    cv.image("/nowhere/cover.png", 20.0, 20.0, 100.0, 100.0, 12.0)
+    cv.rect(20.0, 90.0, 100.0, 30.0, 0.0, .Gray)
+    cv.text("Song", 20.0, 124.0, 17.0, 600u32, .Default)
+    cv.symbol("play.fill", 42.0, 172.0, 20.0, 600u32, .Blue)
+    cv.tap_region("play", 20.0, 150.0, 44.0, 44.0, "Play", "play")
+    let track = cv.width - 40.0
+    cv.rect(20.0, 220.0, track, 4.0, 2.0, .Gray)
+    cv.circle(20.0 + track * win.at, 222.0, 7.0, .Blue)
+    let options = CanvasDragOptions.new()
+    if win.tells { options = options.with_value(win.at, "${(win.at * 100.0).round().to_u64()} percent") }
+    cv.drag_region_ex("scrub", 20.0, 200.0, track, 44.0, "Position", move options) { d => studio_step("scrub", d) }
+    // Half in the region, which shows no box that it could stick out of
+    cv.text("0:46", 20.0, 236.0, 12.0, 400u32, .Gray)
+    // At the bottom, so its place says how high the canvas is
+    cv.drag_region("pad", 20.0, cv.height - 70.0, 100.0, 50.0, "Pad") { d => studio_step("pad", d) }
+}
+
+priv fn studio_draw(mut data: u32, mut win: StudioWin, mut app: App<str>) {
+    win.draws = win.draws + 1u64
+    app.destination("home", "Home", "house") { d =>
+        if win.parts.contains("p") { d.canvas("studio", 0.0, "Now playing: Song") { cv => studio_paint(mut win, mut cv) } }
+        if win.parts.contains("t") { d.canvas("studio", 1200.0, "Now playing: Song") { cv => studio_paint(mut win, mut cv) } }
+        if win.parts.contains("f") { d.form { f => f.section("Player") { s => s.canvas("studio", 330.0, "Now playing: Song") { cv => studio_paint(mut win, mut cv) } } } }
+        if win.parts.contains("i") {
+            d.form { f => f.section("Song") { s => s.text("Beside it") } }
+            d.detail("info", "Info") { p => p.canvas("studio", 0.0, "Now playing: Song") { cv => studio_paint(mut win, mut cv) } }
+        }
+    }
+    if win.parts.contains("c") { app.cover("play") { c =>
+        c.title("Playing")
+        c.canvas("studio", 0.0, "Now playing: Song") { cv => studio_paint(mut win, mut cv) }
+    } }
+}
+
+priv fn studio_on(mut data: u32, mut win: StudioWin, move msg: str, mut fx: Effects<str>) {
+    if msg.starts_with("scrub ") {
+        let words: Vec<str> = Vec.new()
+        for part in msg.split(" ") { words.push(part.clone()) }
+        win.at = (std.num.parse_u64(words[1]) ?? 0u64).to_f32() / 100.0
+    }
+    win.said.push(move msg)
+}
+
+priv fn studio_said(mut win: StudioWin) -> str { chat_joined(std.mem.take(mut win.said).view_of(), "|") }
+
+priv fn studio_harness(parts: str) -> UiTestHarness<u32, StudioWin, str> {
+    let h = UiTestHarness.new(studio_draw, studio_on, 0u32, studio(parts))
+    h.start()
+    h
+}
+
+// --- What is planned ---
+
+@tag("vm")
+test "canvas page: it is one block that has the page, with the size it was drawn at" {
+    let h = studio_harness("p")
+    let page = h.plan.destinations[0].root_page.clone()
+    assert(page.blocks.len() == 1u64 && page.blocks[0].kind == UI_BLOCK_CANVAS && ui_page_canvas(page) == .Some(0u64))
+    let c = page.form_sections[0].controls[0].clone()
+    assert(c.fills && c.kind == UI_CTRL_CANVAS && c.label == "Now playing: Song" && c.regions.len() == 3u64)
+    // Until it was drawn it is told the window
+    assert(h.win.w == h.scene.viewport_w && h.win.h == h.scene.viewport_h)
+    let inp = UiFrameInputs.empty()
+    inp.canvas_widths.push(UiCanvasWidth { place: c.text.clone(), w: 640.0, h: 480.0 })
+    h.frame(move inp)
+    assert(h.win.w == 640.0 && h.win.h == 480.0)
+    // One with a height keeps it, whatever the page has
+    let tall = studio_harness("t")
+    let t = tall.plan.destinations[0].root_page.form_sections[0].controls[0].clone()
+    assert(!t.fills && t.height == 1200.0 && tall.win.h == 1200.0)
+}
+
+@tag("vm")
+test "canvas page: a list without rows makes room for it, and other blocks beside it are told to the developer" {
+    let app = App.for_test<str>()
+    app.page("home", "Home") { p =>
+        p.collection("none", 0u64) { c => c.rows { r => r.title("None") } }
+        p.canvas("board", 0.0, "Board") { cv => cv.rect(0.0, 0.0, 10.0, 10.0, 0.0, .Blue) }
+    }
+    assert(app.plan.destinations[0].root_page.blocks.len() == 1u64 && ui_id_clashes(app.plan).len() == 0u64)
+    let both = App.for_test<str>()
+    both.page("home", "Home") { p =>
+        p.form { f => f.section("") { s => s.text("Above") } }
+        p.canvas("board", 0.0, "Board") { cv =>
+            cv.tap_region("a", 0.0, 0.0, 44.0, 44.0, "A", "a")
+            cv.tap_region("a", 50.0, 0.0, 44.0, 44.0, "A too", "a")
+        }
+    }
+    let notes = ui_id_clashes(both.plan)
+    assert(notes.len() == 2u64)
+    assert(chat_joined(notes.view_of(), " ").contains("has a p.canvas, which takes all of its page"))
+    assert(chat_joined(notes.view_of(), " ").contains("canvas region"))
+}
+
+@tag("vm")
+test "canvas page: a snapshot has its regions, so one that moved is drawn again" {
+    let h = studio_harness("p")
+    let before = plan_snapshot(h.plan.clone())
+    let json = plan_snapshot_json(before)
+    assert(json.contains("tap_region") && json.contains("drag_region") && json.contains("25 percent"))
+    h.plan.destinations[0].root_page.form_sections[0].controls[0].regions[0].x = 21.0
+    assert(!plan_diff(before, plan_snapshot(h.plan.clone())).is_empty())
+}
+
+// --- With the harness ---
+
+@tag("vm")
+test "canvas regions: the harness clicks, hovers over and drags them on a page, in a form, in the inspector and in a cover" {
+    for parts in ["p", "t", "f", "i", "c"] {
+        let h = studio_harness(parts)
+        for id in ["play", "scrub", "pad"] { h.assert_has_control(id) }
+        assert(h.hover("play") == "play" && h.click("play") == "play")
+        assert(studio_said(mut h.win) == "play")
+        assert(h.drag("scrub", Point.new(0.25, 0.5), Point.new(0.75, 1.0)) == "scrub")
+        assert(studio_said(mut h.win) == "scrub 25 50 began|scrub 50 75 changed|scrub 75 100 changed|scrub 75 100 ended")
+        assert(h.win.at == 0.75)
+        // A place outside of the region is its edge
+        assert(h.drag("pad", Point.new(0.5, 0.5), Point.new(3.0, -1.0)) == "pad")
+        assert(studio_said(mut h.win) == "pad 50 50 began|pad 100 0 changed|pad 100 0 changed|pad 100 0 ended")
+        // A button is not dragged, and what isn't there is not hit
+        assert(h.drag("play", Point.new(0.5, 0.5), Point.new(1.0, 0.5)) == "" && h.click("gone") == "" && studio_said(mut h.win) == "")
+    }
+}
+
+priv fn covered_draw(mut data: u32, mut win: StudioWin, mut app: App<str>) {
+    app.page("board", "Board") { p => p.canvas("board", 0.0, "Board") { cv =>
+        cv.drag_region("board-pan", 0.0, 0.0, cv.width, cv.height, "Board") { d => studio_step("pan", d) }
+        cv.tap_region("card", 100.0, 100.0, 80.0, 60.0, "Card", "card")
+    } }
+}
+
+@tag("vm")
+test "canvas regions: a card on a board that is dragged takes the presses on itself" {
+    let h = UiTestHarness.new(covered_draw, studio_on, 0u32, studio("p"))
+    h.start()
+    let at = Point.new(140.0 / h.scene.viewport_w, 130.0 / h.scene.viewport_h)
+    assert(h.drag("board-pan", at, Point.new(0.9, 0.9)) == "card" && studio_said(mut h.win) == "")
+    assert(h.click("card") == "card" && studio_said(mut h.win) == "card")
+    assert(h.drag("board-pan", Point.new(0.9, 0.9), Point.new(0.8, 0.9)) == "board-pan")
+    // The audit knows that a board holds cards
+    h.assert_audit_clean(UiAuditOptions {})
+}
+
+@tag("vm")
+test "canvas regions: a pass that only repeats draw sends nothing again" {
+    let inp = UiFrameInputs.empty()
+    inp.clicked_id = "play"
+    inp.canvas_drags.push(UiCanvasDragEv { id: "scrub", x: 0.5, y: 0.5, phase: .Began })
+    for consumed in [false, true] {
+        inp.consumed = consumed
+        let app = App.new<str>(inp.clone())
+        let data = 0u32
+        let win = studio("p")
+        studio_draw(mut data, mut win, mut app)
+        assert(app.emitted.len() == if consumed { 0u64 } else { 2u64 })
+    }
+}
+
+// --- The audit ---
+
+@tag("vm")
+test "canvas page: the audit finds nothing wrong with it, with and without stress" {
+    for parts in ["p", "c"] {
+        let h = studio_harness(parts)
+        h.assert_audit_clean(UiAuditOptions {})
+        h.assert_audit_clean(UiAuditOptions { rtl: true, hc: true, dwc: true, ax5: true, pseudo_double: true })
+    }
+}
+
+priv fn faulty_draw(mut data: u32, mut win: StudioWin, mut app: App<str>) {
+    app.page("faulty", "Faulty") { p => p.canvas("board", 0.0, "Board") { cv =>
+        cv.tap_region("small", 20.0, 20.0, 30.0, 30.0, "Small", "a")
+        cv.tap_region("nameless", 20.0, 80.0, 44.0, 44.0, " ", "b")
+        cv.drag_region("flat", 100.0, 20.0, 60.0, 12.0, "Flat") { d => "c" }
+        cv.drag_region("silent", 20.0, 140.0, 60.0, 44.0, "") { d => "d" }
+        cv.tap_region("under", 20.0, 200.0, 60.0, 44.0, "Under", "e")
+        cv.drag_region("over", 10.0, 190.0, 80.0, 64.0, "Over") { d => "f" }
+        cv.tap_region("cut", cv.width - 30.0, 140.0, 60.0, 44.0, "Cut", "g")
+    } }
+}
+
+@tag("vm")
+test "canvas regions: the audit finds one that is too small, has no name, lies over another or is cut off" {
+    let faults = chat_faults(ui_audit_app_vm({ => 0u32 }, { => studio("p") }, faulty_draw, studio_on))
+    for want in ["touch-target iphone/light small:", "touch-target iphone/light flat:", "${AUDIT_LABEL} iphone/light nameless:", "${AUDIT_LABEL} iphone/light silent:",
+        "${AUDIT_OVERLAP} iphone/light over: covers 60", "${AUDIT_CLIPPED} iphone/light cut:"] {
+        if !faults.contains(want) { std.test.fail_msg("No '${want}' in\n${faults}") }
+    }
+}
+
+test "canvas page: the drawn audit finds nothing wrong with it" {
+    provide { BkHost } {
+        let faults = ""
+        for parts in ["p", "t", "c", "i"] { faults.push(chat_faults(ui_audit_app({ => 0u32 }, { => studio(parts) }, studio_draw, studio_on))) }
+        if faults.len() > 0u64 { std.test.fail_msg(faults) }
+    }
+}
+
+// --- Steps of a drag ---
+
+@tag("vm")
+test "canvas drags: a place in the region is 0 to 1, from the right where the canvas is mirrored" {
+    let spot = UiCanvasSpot { id: "s", rect: Rect.new(100.0, 50.0, 200.0, 40.0), mirrored: false, at: 0.95, surface: 0u32 }
+    let (x, y) = ui_canvas_drag_part(spot, 150.0, 60.0)
+    assert(x == 0.25 && y == 0.25)
+    let (far, up) = ui_canvas_drag_part(spot, 900.0, -10.0)
+    assert(far == 1.0 && up == 0.0)
+    spot.mirrored = true
+    let (rx, _) = ui_canvas_drag_part(spot, 150.0, 60.0)
+    assert(rx == 0.75)
+    // VoiceOver goes on by a tenth, and not past the end
+    let presses: Vec<UiPress> = Vec.new()
+    ui_canvas_step(mut presses, UiPress.none(), spot, true)
+    assert(presses.len() == 1u64 && presses[0].drags.len() == 2u64)
+    assert(presses[0].drags[0].x == 1.0 && presses[0].drags[0].phase is .Began && presses[0].drags[1].phase is .Ended)
+}
+
+@tag("vm")
+test "canvas drags: steps that come together are heard in one draw, but not across a tap" {
+    let presses: Vec<UiPress> = Vec.new()
+    for i in 0u32..5u32 { ui_queue_drag(mut presses, UiPress.none(), "s", i.to_f32() * 0.1, 0.0, .Changed) }
+    assert(presses.len() == 1u64 && presses[0].drags.len() == 5u64)
+    let tap = UiPress.none()
+    tap.clicked_id = "play"
+    presses.push(move tap)
+    ui_queue_drag(mut presses, UiPress.none(), "s", 0.9, 0.0, .Ended)
+    assert(presses.len() == 3u64 && presses[2].drags.len() == 1u64)
+}
+
+// --- In a Mac window ---
+
+priv fn studio_mac(parts: str, w: f32 = 900.0) -> (u64, u64) needs { BkHost, CanvasTestHost } {
+    let host = AppHost.new()
+    let h = app_host_new_window(mut host, WindowConfig.headless("Studio", w, 700.0), "")
+    CanvasTestHost.surface(h, WINDOW, w, 700.0)
+    let state: UiMacMultiState<u32, StudioWin, str> = UiMacMultiState {
+        app_name: "Studio", bundle_id: "dev.bloodkit.test.studio", data: 0u32, slots: Vec.new(), timers: UiAppTimers.new<str>(),
+    }
+    ui_mac_add_slot(mut state, h, false, studio(parts))
+    (std.hot.box_new<LiveMultiAppBox<UiMacMultiState<u32, StudioWin, str>>>(LiveMultiAppBox { state: move state, host: move host }), h)
+}
+
+priv fn studio_look(bh: u64, look: (mut UiMacWindowSlot<StudioWin, str>) -> ()) {
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, StudioWin, str>>>(bh) else { assert(false); return }
+    look(mut bx.state.slots[0])
+    std.hot.box_put<LiveMultiAppBox<UiMacMultiState<u32, StudioWin, str>>>(bh, move bx)
+}
+
+priv fn studio_close(bh: u64) needs { BkHost } {
+    let .Some(bx) = std.hot.try_box_take<LiveMultiAppBox<UiMacMultiState<u32, StudioWin, str>>>(bh) else { assert(false); return }
+    app_host_destroy_all(mut bx.host)
+}
+
+/// A tick of the app with these events. Returns what the app was told.
+priv fn studio_tick(bh: u64, h: u64, evs: [Event]) -> str needs { BkHost, TextTestHost } {
+    for ev in evs {
+        let e = ev
+        e.d = h.to_u32()
+        TextTestHost.push(TextTestHost.slot(h), e)
+    }
+    ui_mac_live_tick<u32, StudioWin, str>(bh, h, studio_draw, studio_on)
+    let said = ""
+    studio_look(bh) { slot => said = studio_said(mut slot.win_state) }
+    said
+}
+
+priv fn studio_spot(bh: u64, id: str) -> Rect {
+    let r = Rect.zero()
+    studio_look(bh) { slot => for s in slot.rt.canvas_spots.view_of() { if ui_key_id(s.id) == id { r = s.rect } } }
+    assert(r.w > 0.0)
+    r
+}
+
+test "canvas page on the Mac has its real size in the first frame, wherever it is" {
+    provide { BkHost, CanvasTestHost, TextTestHost } {
+        for parts in ["p", "c", "i"] {
+            let (bh, h) = studio_mac(parts)
+            defer { studio_close(bh) }
+            let _ = studio_tick(bh, h, [])
+            let track = studio_spot(bh, "scrub")
+            let pad = studio_spot(bh, "pad")
+            studio_look(bh) { slot =>
+                assert(slot.rt.present_count == 1u64 && !slot.rt.needs_settle && !slot.rt.canvas_late)
+                assert(track.w == slot.win_state.w - 40.0)
+                // It reaches the bottom of the window, 20 points below the pad
+                assert((rect_bottom(pad) - 680.0).abs() < 0.6)
+                if parts != "i" { assert(slot.win_state.w == 900.0) } else { assert(slot.win_state.w < 400.0) }
+                slot.win_state.draws = 0u64
+            }
+            // Nothing has changed, so nothing is planned twice
+            let _ = studio_tick(bh, h, [])
+            studio_look(bh) { slot => assert(slot.win_state.draws == 1u64 && !slot.rt.needs_settle) }
+            CanvasTestHost.surface(h, WINDOW, 1000.0, 600.0)
+            let _ = studio_tick(bh, h, [])
+            assert((rect_bottom(studio_spot(bh, "pad")) - 580.0).abs() < 0.6)
+        }
+    }
+}
+
+test "canvas page on the Mac: a drag is followed outside of its region, also when several steps come at once" {
+    provide { BkHost, CanvasTestHost, TextTestHost } {
+        let (bh, h) = studio_mac("p", 440.0)
+        defer { studio_close(bh) }
+        let _ = studio_tick(bh, h, [])
+        let r = studio_spot(bh, "scrub")
+        assert(r.w == 400.0)
+        assert(studio_tick(bh, h, [rt_event(EV_MOUSE_DOWN, Point.new(r.x + 100.0, r.y + 22.0), 1u32)]) == "scrub 25 50 began")
+        assert(studio_tick(bh, h, [rt_event(EV_MOUSE_DRAGGED, Point.new(r.x + 200.0, r.y + 22.0)), rt_event(EV_MOUSE_DRAGGED, Point.new(r.x + 240.0, r.y + 400.0))]) == "scrub 50 50 changed|scrub 60 100 changed")
+        studio_look(bh) { slot => assert(slot.win_state.at == 0.6) }
+        assert(studio_tick(bh, h, [rt_event(EV_MOUSE_DRAGGED, Point.new(-50.0, r.y))]) == "scrub 0 0 changed")
+        assert(studio_tick(bh, h, [rt_event(EV_MOUSE_UP, Point.new(r.x + 300.0, r.y + 11.0), 1u32)]) == "scrub 75 25 ended")
+        // The mouse is up: what comes now is no drag
+        assert(studio_tick(bh, h, [rt_event(EV_MOUSE_DRAGGED, Point.new(r.x + 10.0, r.y + 11.0))]) == "")
+        studio_look(bh) { slot => assert(slot.rt.canvas_hold is .None) }
+        // A press that began on the button and one that ended on it
+        let play = Point.new(r.x + 22.0, r.y - 28.0)
+        assert(studio_tick(bh, h, [rt_event(EV_MOUSE_DOWN, play, 1u32), rt_event(EV_MOUSE_UP, play, 1u32)]) == "play")
+        let dragged = studio_tick(bh, h, [rt_event(EV_MOUSE_DOWN, Point.new(r.x + 40.0, r.y + 22.0), 1u32), rt_event(EV_MOUSE_DRAGGED, play), rt_event(EV_MOUSE_UP, play, 1u32)])
+        assert(dragged == "scrub 10 50 began|scrub 6 0 changed|scrub 6 0 ended")
+    }
+}
+
+test "canvas page on the Mac: VoiceOver and the arrow keys move a region that tells its value by a tenth" {
+    provide { BkHost, CanvasTestHost, TextTestHost } {
+        let (bh, h) = studio_mac("p")
+        defer { studio_close(bh) }
+        let _ = studio_tick(bh, h, [])
+        let key = ""
+        studio_look(bh) { slot => for s in slot.rt.canvas_spots.view_of() { if ui_key_id(s.id) == "scrub" { key = s.id.clone() } } }
+        let more = Event.zero()
+        more.kind = EV_AX_INCREMENT
+        more.a = fnv1a_u32(key)
+        assert(studio_tick(bh, h, [more]) == "scrub 35 65 began|scrub 35 65 ended")
+        more.kind = EV_AX_DECREMENT
+        assert(studio_tick(bh, h, [more]) == "scrub 25 75 began|scrub 25 75 ended")
+        studio_look(bh) { slot => slot.win_state.tells = false }
+        let _ = studio_tick(bh, h, [])
+        assert(studio_tick(bh, h, [more]) == "")
+    }
+}
+
+// --- On an iPhone ---
+
+priv fn studio_ios(parts: str, w: f32 = 402.0, h: f32 = 800.0) -> UiIosSceneBox<u32, StudioWin, str> needs { BkHost, CanvasTestHost } {
+    let bx: UiIosSceneBox<u32, StudioWin, str> = UiIosSceneBox {
+        data: 0u32, win_state: studio(parts),
+        host: IOSHostState.from_window(window_create(WindowConfig.headless("Studio", w, h))),
+        rt: UiWindowRuntime.new("Studio", "dev.bloodkit.test.studio"), q: UiMsgQueue.new<str>(), timers: UiAppTimers.new<str>(),
+    }
+    bx.rt.platform = PLATFORM_IOS
+    let handle = bx.host.win.handle
+    CanvasTestHost.surface(handle, WINDOW, w, h)
+    CanvasTestHost.surface(handle, PAGE, w, h)
+    CanvasTestHost.surface(handle, LIST_COLUMN, 320.0, h)
+    CanvasTestHost.surface(handle, DETAIL_COLUMN, w - 320.0, h)
+    CanvasTestHost.surface(handle, COVER, w, h)
+    bx
+}
+
+priv fn studio_ios_tick(mut bx: UiIosSceneBox<u32, StudioWin, str>, evs: [Event]) -> str needs { BkHost, CanvasTestHost } {
+    let _ = ui_ios_frame(mut bx, evs, studio_draw, studio_on)
+    studio_said(mut bx.win_state)
+}
+
+/// One finger: UIKit's canvas sends a touch and a mouse event for it.
+priv fn studio_finger(phase: u32, x: f32, y: f32, surface: u32) -> [Event; 2] {
+    let touch = rt_event(phase, Point.new(x, y), 1u32)
+    touch.c = 1u32
+    touch.d = surface
+    let kind = if phase == EV_TOUCH_BEGAN { EV_MOUSE_DOWN } else if phase == EV_TOUCH_MOVED { EV_MOUSE_DRAGGED } else if phase == EV_TOUCH_ENDED { EV_MOUSE_UP } else { EV_MOUSE_EXITED }
+    let mouse = rt_event(kind, Point.new(x, y), 1u32)
+    mouse.d = surface
+    [touch, mouse]
+}
+
+test "canvas page on iPhone and iPad has its real size in the first frame, and a finger drags on it" {
+    provide { BkHost, CanvasTestHost } {
+        for (w, parts, surface) in [(402.0f32, "p", PAGE), (402.0f32, "t", PAGE), (402.0f32, "c", COVER), (1000.0f32, "i", DETAIL_COLUMN), (402.0f32, "f", PAGE)] {
+            let bx = studio_ios(parts, w)
+            defer { window_destroy(bx.host.win) }
+            let _ = studio_ios_tick(mut bx, [])
+            // UIKit's bar at the top of a cover is a part of its safe area. A headless one is drawn below that, which takes a second frame
+            if parts == "c" { let _ = studio_ios_tick(mut bx, []) }
+            assert(bx.rt.present_count == (if parts == "c" { 2u64 } else { 1u64 }))
+            assert(!bx.rt.needs_settle && bx.rt.canvas_spots.len() == 2u64)
+            let r = bx.rt.canvas_spots[0].rect
+            assert(bx.rt.canvas_spots[0].surface == surface && r.w == bx.win_state.w - 40.0)
+            // It ends above the home indicator
+            if parts == "p" { assert(bx.win_state.w == 402.0 && (rect_bottom(bx.rt.canvas_spots[1].rect) - 746.0).abs() < 0.6) }
+            if parts == "i" { assert(bx.win_state.w == 680.0) }
+            assert(studio_ios_tick(mut bx, studio_finger(EV_TOUCH_BEGAN, r.x + r.w * 0.25, r.y + 22.0, surface)) == "scrub 25 50 began")
+            assert(studio_ios_tick(mut bx, studio_finger(EV_TOUCH_MOVED, r.x + r.w * 0.5, r.y - 90.0, surface)) == "scrub 50 0 changed")
+            assert(studio_ios_tick(mut bx, studio_finger(EV_TOUCH_ENDED, r.x + r.w * 2.0, r.y + 22.0, surface)) == "scrub 100 50 ended")
+            // A touch that the system takes away ends where it was
+            let _ = studio_ios_tick(mut bx, studio_finger(EV_TOUCH_BEGAN, r.x + r.w * 0.25, r.y + 22.0, surface))
+            let _ = studio_ios_tick(mut bx, studio_finger(EV_TOUCH_MOVED, r.x + r.w * 0.3, r.y + 22.0, surface))
+            assert(studio_ios_tick(mut bx, studio_finger(EV_TOUCH_CANCELLED, 0.0, 0.0, surface)) == "scrub 30 50 ended")
+            assert(bx.rt.canvas_hold is .None)
+            // The button hears a tap, and not a finger that came to it from the scrubber
+            let px = r.x + 22.0
+            let py = r.y - 28.0
+            let _ = studio_ios_tick(mut bx, studio_finger(EV_TOUCH_BEGAN, px, py, surface))
+            assert(studio_ios_tick(mut bx, studio_finger(EV_TOUCH_ENDED, px, py, surface)) == "play")
+            let _ = studio_ios_tick(mut bx, studio_finger(EV_TOUCH_BEGAN, r.x + 22.0, r.y + 10.0, surface))
+            let _ = studio_ios_tick(mut bx, studio_finger(EV_TOUCH_MOVED, px, py, surface))
+            assert(!studio_ios_tick(mut bx, studio_finger(EV_TOUCH_ENDED, px, py, surface)).contains("play"))
+            // At rest
+            let presents = bx.rt.present_count
+            assert(ui_ios_frame(mut bx, [], studio_draw, studio_on) == 0u32 && bx.rt.present_count <= presents + 1u64)
+        }
+    }
+}
+
+test "canvas regions on iOS keep the page's own scrolling off a drag, and not off a button" {
+    provide { BkHost, CanvasTestHost } {
+        let bx = studio_ios("t")
+        defer { window_destroy(bx.host.win) }
+        let _ = studio_ios_tick(mut bx, [])
+        let drags = 0u64
+        for hr in bx.host.ctx.multi_surface_hits.view_of() {
+            if ui_key_id(hr.id) == "play" { assert(!hr.no_scroll_cancel && hr.role == AX_ROLE_BUTTON) }
+            if ui_key_id(hr.id) == "scrub" { assert(hr.role == AX_ROLE_SLIDER && hr.value_str == "25 percent") }
+            if ui_key_id(hr.id) == "pad" { assert(hr.role == AX_ROLE_GROUP) }
+            if hr.no_scroll_cancel { drags = drags + 1u64 }
+        }
+        assert(drags == 2u64)
+    }
+}

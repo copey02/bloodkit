@@ -115,6 +115,7 @@ Use `h.hover(id)`, `h.right_click(id)` and `h.click(id)` to hit-test the center 
 active page. Pass the rendered hit regions as a second argument to check custom drawing or overlapping controls.
 `h.hovered_id` holds the last hover result. The audit reports `unreachable-menu` if a right click at a menu region's
 center misses its owner.
+`h.drag(id, from, to)` drags on a `cv.drag_region`, between places in it from 0 to 1.
 
 It also has `tap_toolbar`, `select_tab`, `select_sidebar`, `search`, `sheet_escape`, `cover_dismiss`, `select_row`,
 `toggle`, `press_key`, `advance(ms)`, `undo`, `redo` and `accept`. `h.sim.env` scripts replies (`respond(url, status,
