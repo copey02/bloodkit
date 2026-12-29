@@ -1,0 +1,193 @@
+namespace bloodkit
+
+priv struct ChaosProbe {
+    reply: str = ""
+    status: u32 = 0u32
+    retry: i64 = -1i64
+    ticks: u64 = 0u64
+    reverse: bool = false
+    count: u64 = 3u64
+    loop_draw: bool = false
+    restored: u64 = 0u64
+}
+
+priv fn chaos_draw(mut d: ChaosProbe, mut draft: str, mut app: App<str>) {
+    if app.win_state_loaded() is .Some(_) { d.restored = d.restored + 1u64 }
+    if app.net_done("k") is .Some(r) {
+        d.reply = if r.error != "" { r.error.clone() } else { r.body.clone() }
+        d.status = r.status
+        d.retry = r.retry_after_ms
+    }
+    if draft != "" {
+        app.sheet("edit", "Edit") { sh => sh.dirty(true, .AskDiscard); sh.cancel("cancel") }
+    }
+    if d.loop_draw { app.binding_changed = true }
+    app.page("home", "Home") { p =>
+        p.toolbar_button("get", "Fetch", "cloud", .Plain, "get")
+        p.toolbar_button("cancel", "Cancel", "xmark", .Plain, "cancel")
+        p.form { f => f.section("") { s => s.text_field("draft", "Draft", mut draft, "") } }
+        p.virtual_list("rows", d.count) { r =>
+            let i = if d.reverse { d.count - r.index } else { r.index + 1u64 }
+            r.id("r${i}")
+            r.title("Row ${i}")
+        }
+    }
+}
+
+priv fn chaos_on(mut d: ChaosProbe, mut draft: str, move m: str, mut fx: Effects<str>) {
+    if m == "get" { fx.net_get("k", "url") }
+    if m == "cancel" { fx.net_cancel("k") }
+    if m == "tick" { d.ticks = d.ticks + 1u64 }
+}
+
+priv fn chaos_win() -> str { "" }
+
+@tag("vm")
+test "ui_chaos offline, http-500, http-429, slow-net: deadlines and recovery" {
+    let h = UiTestHarness.new(chaos_draw, chaos_on, ChaosProbe {}, "")
+    ui_chaos_inject(mut h.scene, mut h.sim.env, "offline", "url")
+    h.start()
+    h.tap("get")
+    assert(h.data.reply == "offline" && ui_chaos_content(h.plan, ""))
+    h.scene.online = true
+    ui_chaos_inject(mut h.scene, mut h.sim.env, "http-500", "url")
+    ui_chaos_inject(mut h.scene, mut h.sim.env, "http-429", "url")
+    ui_chaos_inject(mut h.scene, mut h.sim.env, "slow-net", "url")
+    h.tap("get")
+    assert(h.data.status == 500u32 && h.data.reply == "<html>oops")
+    h.tap("get")
+    assert(h.data.status == 429u32 && h.data.retry == 1000i64)
+    let retry_at = h.sim.env.now_ms + h.data.retry.to_u64()
+    h.advance(1000u64)
+    h.tap("get")
+    let request = h.sim.requests[3].1
+    h.advance(1999u64)
+    assert(h.data.status == 429u32 && h.sim.pending.len() == 1u64)
+    h.advance(1u64)
+    assert(h.data.status == 200u32 && h.data.reply == "late")
+    assert(ui_chaos_recovered([0u64, request], retry_at, h.sim.pending.len()))
+    ui_chaos_inject(mut h.scene, mut h.sim.env, "slow-net", "url")
+    h.tap("get")
+    h.tap("cancel")
+    assert(h.sim.pending.len() == 0u64)
+    ui_chaos_inject(mut h.scene, mut h.sim.env, "slow-net", "url")
+    h.tap("get")
+    h.scene.online = false
+    h.advance(2000u64)
+    assert(h.data.reply == "offline")
+}
+
+@tag("vm")
+test "ui_chaos data-extremes, rtl, ax5-dark, reduce-motion, resize-fold" {
+    let h = UiTestHarness.new(chaos_draw, chaos_on, ChaosProbe {}, "")
+    h.start()
+    let baseline = plan_snapshot(h.plan)
+    ui_chaos_inject(mut h.scene, mut h.sim.env, "reduce-motion", "")
+    h.frame(UiFrameInputs.empty())
+    assert(ui_chaos_stable(baseline, plan_snapshot(h.plan), false))
+    let sheet = BottomSheetState.new()
+    sheet.height_anim.target = 300.0
+    assert(!sheet_step_reduced(mut sheet, 0.016, h.scene.reduce_motion) && sheet.height_anim.value == 300.0)
+    ui_chaos_inject(mut h.scene, mut h.sim.env, "resize-fold", "")
+    for closed in [true, false, true] {
+        h.scene.fold(closed)
+        h.frame(UiFrameInputs.empty())
+        assert(ui_chaos_stable(baseline, plan_snapshot(h.plan), true))
+    }
+    ui_chaos_inject(mut h.scene, mut h.sim.env, "ax5-dark", "")
+    h.frame(UiFrameInputs.empty())
+    let audit = ui_chaos_audit(h.scene, h.plan)
+    assert(ui_chaos_no_regression(audit, ui_chaos_audit(h.scene, h.plan)))
+    ui_chaos_inject(mut h.scene, mut h.sim.env, "rtl", "")
+    ui_chaos_inject(mut h.scene, mut h.sim.env, "data-extremes", "store")
+    for count in [0u64, 1u64, 100000u64] {
+        h.data.count = count
+        h.frame(UiFrameInputs.empty())
+        assert(ui_chaos_virtual(plan_snapshot(h.plan), 60u64))
+    }
+    let text = "👩🏽‍💻 שלום مرحبا"
+    while text.len() < 51200u64 { let part = text.clone(); text.push(part) }
+    h.type_text("draft", text)
+    assert(ui_chaos_text(text, h.win) && h.outcome.converged)
+}
+
+@tag("vm")
+test "ui_chaos close-mid-edit isolates drafts and preserves shared timers" {
+    let h = UiTestHarness.new(chaos_draw, chaos_on, ChaosProbe {}, "")
+    h.sim.env.win_state = .Some("first")
+    h.sim.env.files.insert("store", "[]")
+    h.start()
+    let s = UiChaosSession.new(move h, chaos_win)
+    s.active.type_text("draft", "first")
+    s.reopen()
+    assert(s.active.win == "")
+    s.active.type_text("draft", "unsaved")
+    assert(s.active.plan.sheet.open && s.active.plan.sheet.dirty)
+    s.active.sim.answer = .Some("stale")
+    let fx = Effects.new<str>()
+    fx.every("timer", 20u32, "tick")
+    let inp = UiFrameInputs.empty()
+    s.active.sim.exec(move fx, mut inp)
+    s.inject("close-mid-edit", "")
+    assert(s.active.win == "first")
+    s.reopen()
+    let time = s.active.advance(40u64)
+    assert(s.active.win == "" && s.active.data.ticks == 2u64 && s.active.data.restored == 1u64)
+    assert(s.active.sim.env.files.get_cloned("store") == .Some("[]"))
+    assert(ui_chaos_clean(s.active.plan, s.active.sim, 0u64) && ui_chaos_bounded(s.active.outcome, time))
+    s.active.advance_limit = 1u64
+    let limit = s.active.advance(40u64)
+    assert(limit.hit_limit && limit.fired == 1u64)
+}
+
+@tag("vm")
+test "ui_chaos O1-O10 reject ten planted faults" {
+    let h = UiTestHarness.new(chaos_draw, chaos_on, ChaosProbe {}, "")
+    h.start()
+    let base = plan_snapshot(h.plan)
+    h.data.reverse = true
+    h.frame(UiFrameInputs.empty())
+    let reordered = plan_snapshot(h.plan)
+    assert(plan_diff(base, reordered).moved.len() > 0u64)
+    let audit = ui_chaos_audit(h.scene, h.plan)
+    let bad = audit.clone()
+    bad.findings.push(UiAuditFinding { rule: AUDIT_CLIPPED, severity: "error", page: "home", id: "draft",
+        profile: "chaos", profiles: 1u64, detail: "clipped after fold", x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    h.data.loop_draw = true
+    h.frame(UiFrameInputs.empty())
+    h.sim.answer = .Some("stale")
+    let faults = [
+        ui_chaos_bounded(h.outcome, UiAdvanceOutcome {}),
+        ui_chaos_content(UiPlan.new(), ""),
+        ui_chaos_storage("[]", "{", false, true),
+        ui_chaos_stable(base, reordered, true),
+        ui_chaos_no_regression(audit, bad),
+        ui_chaos_recovered([0u64, 999u64], 1000u64, 0u64),
+        ui_chaos_virtual(base, 2u64),
+        ui_chaos_text("سلام", "س"),
+        ui_chaos_scene(UiScene { online: false }, UiFrameInputs.empty()),
+        ui_chaos_clean(h.plan, h.sim, 0u64),
+    ]
+    assert(faults.len() == 10u64)
+    for accepted in faults { assert(!accepted) }
+}
+
+@tag("vm")
+test "ui_chaos Tape deletes a whole idle action and replays the same failure" {
+    let h = UiTestHarness.new(chaos_draw, chaos_on, ChaosProbe {}, "")
+    let t = std.Tape.replaying_strict([2u64, 0u64, 0u64, 0u64, 0u64, 1u64, 1u64, 2u64, 0u64])
+    assert(ui_chaos_fuzz(mut h, mut t, 8u64) && h.data.reply == "unscripted URL")
+    assert(t.spans.len() == 2u64 && std.tape.check_exact(t) is .None)
+    let cursor = std.tape.ShrinkCursor.new(move t, 100u64)
+    while cursor.next_candidate() is .Some(candidate) {
+        let trial = UiTestHarness.new(chaos_draw, chaos_on, ChaosProbe {}, "")
+        if ui_chaos_fuzz(mut trial, mut candidate, 8u64) && trial.data.reply == "unscripted URL" {
+            let _ = cursor.record_tape(move candidate)
+        } else { cursor.record_reject() }
+    }
+    let shrunk = cursor.best().draws.clone()
+    let replay = std.Tape.replaying_strict(shrunk)
+    let other = UiTestHarness.new(chaos_draw, chaos_on, ChaosProbe {}, "")
+    assert(ui_chaos_fuzz(mut other, mut replay, 8u64) && other.data.reply == h.data.reply)
+    assert(replay.at == 5u64 && std.tape.check_exact(replay) is .None)
+}

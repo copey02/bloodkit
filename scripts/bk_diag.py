@@ -128,6 +128,34 @@ def tokenize(source):
     return tokens, offsets, pairs, revpairs
 
 
+def closure_params(tokens, open_idx):
+    """([names], [first token of each parameter]) for `{ move a, b: T => ...`."""
+    names, starts, expect = [], [], True
+    for i in range(open_idx + 1, min(open_idx + 40, len(tokens))):
+        t = tokens[i]
+        if t == "=>":
+            return names, starts
+        if t == ",":
+            expect = True
+        elif expect:
+            if t in ("move", "mut", "view"):
+                starts.append(i)
+                expect = "named"
+            elif re.fullmatch(r"[A-Za-z_]\w*", t):
+                if expect is True:
+                    starts.append(i)
+                names.append(t)
+                expect = False
+            else:
+                break
+            if expect == "named":
+                if i + 1 >= len(tokens) or not re.fullmatch(r"[A-Za-z_]\w*", tokens[i + 1]):
+                    break
+        elif t not in (":", ".", "<", ">") and not re.fullmatch(r"[A-Za-z_]\w*", t):
+            break
+    return [], []
+
+
 class Source:
     def __init__(self, path, text):
         self.path = path
@@ -137,16 +165,19 @@ class Source:
         self.line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
         self.bindings = []
         for i, tok in enumerate(self.tokens):
-            if tok == "{" and self.tokens[i + 1:i + 3] and self.tokens[i + 1][:1].isalpha() \
-                    and self.tokens[i + 2] == "=>":
-                self.bindings.append((i, self.pairs.get(i, len(self.tokens)), self.tokens[i + 1]))
+            if tok != "{":
+                continue
+            for name in closure_params(self.tokens, i)[0]:
+                self.bindings.append((i, self.pairs.get(i, len(self.tokens)), name))
 
     def offset_at(self, line, column):
         if line is None:
             return 0
         line = max(1, int(line))
         base = self.line_starts[min(line - 1, len(self.line_starts) - 1)]
-        return base + max(0, int(column or 1) - 1)
+        # The compiler counts columns in UTF-8 bytes.
+        rest = self.text[base:base + max(0, int(column or 1) - 1)].encode("utf-8")
+        return base + len(rest[:max(0, int(column or 1) - 1)].decode("utf-8", "ignore"))
 
     def token_index_at(self, offset):
         lo, hi = 0, len(self.offsets)
@@ -524,79 +555,6 @@ def _enrich_unknown_field(d, src, rel, index, anchor):
     return d
 
 
-def _enrich_convention(d, src, rel, index, anchor):
-    message = d.get("message", "")
-    m = re.search(r"takes argument (\d+) by `mut`", message) or re.search(r"argument (\d+).*`mut`", message)
-    if not m:
-        return None
-    ordinal = int(m.group(1))
-    callee = re.search(r"`([\w.]+)` takes", message)
-    name = callee.group(1).split(".")[-1] if callee else None
-    line_start, line_end, line = src.line_text(anchor)
-    if not name:
-        call = re.search(r"([A-Za-z_]\w*)\s*\(", line[:max(0, anchor - line_start)])
-        name = call.group(1) if call else None
-    if not name:
-        return None
-    calls = list(re.finditer(r"\b" + re.escape(name) + r"\s*\(", src.text))
-    if not calls:
-        return None
-    call = min(calls, key=lambda m: abs(m.start() - anchor))
-    open_paren = src.text.find("(", call.start())
-    depth, args, start, i = 0, [], None, open_paren
-    in_str = False
-    while i < len(src.text):
-        ch = src.text[i]
-        if in_str:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-        elif ch in "([{":
-            if depth == 0 and ch == "(" and start is None:
-                start = i + 1
-            elif depth > 0 and ch == "(" or ch in "[{" and depth >= 0:
-                pass
-            depth += 1
-        elif ch in ")]}":
-            depth -= 1
-            if depth == 0:
-                if start is not None and start < i:
-                    args.append((start, i))
-                break
-        elif ch == "," and depth == 1:
-            if start is not None:
-                args.append((start, i))
-            start = i + 1
-        i += 1
-    if ordinal < 1 or ordinal > len(args):
-        return None
-    start, end = args[ordinal - 1]
-    while start < end and src.text[start] in " \t\n":
-        start += 1
-    if src.text[start:start + 4] == "mut ":
-        return None
-    edit = {"file": rel, "start_byte": len(src.text[:start].encode("utf-8")),
-            "end_byte": len(src.text[:start].encode("utf-8")), "replacement": "mut "}
-    d["edits"] = [edit]
-    sig = None
-    try:
-        defs = subprocess.run(["grep", "-n", "-m1", "fn " + name, src.path], capture_output=True, text=True).stdout
-        if defs:
-            dm = re.search(r"fn\s+" + re.escape(name) + r"\(([^)]*)\)", defs)
-            if dm:
-                sig = "fn " + name + "(" + dm.group(1) + ")"
-    except OSError:
-        pass
-    if sig:
-        d["callee_signature"] = sig
-    d["fix"] = f"write `mut` at argument {ordinal} of {name}(...): " + (sig or "<arg>")
-    return d
-
-
 def _enrich_cannot_mutate(d, src, rel, index, anchor):
     message = d.get("message", "")
     if "read borrow" not in message and "cannot be passed `mut`" not in message:
@@ -710,6 +668,776 @@ def _enrich_dialect(d, src, rel, anchor):
     return None
 
 
+# --- Deterministic fixers for the remaining common codes -------------------
+
+IDENT = re.compile(r"[A-Za-z_]\w*")
+
+
+class Fix:
+    """One diagnostic with its source; `edit` records a machine-applicable change."""
+
+    def __init__(self, d, src, rel, index, anchor, root, cache):
+        self.d, self.src, self.rel, self.index = d, src, rel, index
+        self.anchor, self.root, self.cache = anchor, root, cache
+        self.message = d.get("message", "")
+
+    @property
+    def token(self):
+        i = self.src.token_index_at(self.anchor)
+        return i
+
+    def change(self, start, end, replacement, src=None, rel=None):
+        return _ident_edit(rel or self.rel, src or self.src, start, end, replacement)
+
+    def edit(self, text, *changes):
+        self.d["fix"] = text
+        self.d["edits"] = list(changes)
+        return True
+
+    def suggest(self, text, *changes):
+        """Advice that changes behaviour: shown, never applied by --sweep."""
+        self.d["fix"] = text
+        self.d["suggestions"] = [{"member": text, "applicability": "maybe", "edits": list(changes)}]
+        return True
+
+    def related(self, word):
+        for item in self.d.get("related", []):
+            if word in item.get("message", ""):
+                src = _file_source(self.root, item["file"], self.cache)
+                if src is not None:
+                    return src, item["file"], src.offset_at(item["line"], item["column"])
+        return None
+
+
+def end_of(src, i):
+    return src.offsets[i] + len(src.tokens[i])
+
+
+def expression(src, offset):
+    """(start, end) of the path, call or literal beginning at `offset`."""
+    i = src.token_index_at(offset)
+    t = src.tokens
+    if i >= len(t):
+        return None
+    if t[i] == "for":  # loop diagnostics point at `for`; the value follows `in`
+        while i < len(t) - 1 and t[i] != "in":
+            i += 1
+        i += 2 if t[i + 1] in ("mut", "move") else 1
+    elif t[i] == "." and i + 1 < len(t):
+        i += 1
+    if t[i] in ("(", "["):
+        last = src.pairs.get(i, i)
+    elif IDENT.match(t[i]) or t[i].startswith('"'):
+        last = i
+    else:
+        return None
+    while last + 1 < len(t):
+        nxt = last + 1
+        adjacent = src.offsets[nxt] == end_of(src, last)
+        if t[nxt] == "." and nxt + 1 < len(t) and IDENT.match(t[nxt + 1]):
+            last = nxt + 1
+        elif t[nxt] in ("(", "[", "<") and adjacent and t[nxt] in ("(", "["):
+            last = src.pairs.get(nxt, nxt)
+        elif t[nxt] == "?" and adjacent:
+            last = nxt
+        else:
+            break
+    return src.offsets[i], end_of(src, last)
+
+
+def enclosing_call(src, token_idx):
+    """Innermost call parentheses around a token, then outward ones."""
+    for i in range(token_idx - 1, -1, -1):
+        if src.tokens[i] == "(" and src.pairs.get(i, -1) >= token_idx and i and IDENT.match(src.tokens[i - 1]):
+            yield i
+
+
+def call_arguments(src, open_idx):
+    """[(first_token, last_token)] of each explicit argument."""
+    close, out, i = src.pairs[open_idx], [], open_idx + 1
+    first = i
+    while i < close:
+        if src.tokens[i] == ",":
+            out.append((first, i - 1))
+            first = i + 1
+        i = src.pairs.get(i, i) + 1
+    if first < close:
+        out.append((first, close - 1))
+    return out
+
+
+def enclosing_fn(src, offset):
+    at = src.token_index_at(offset)
+    t = src.tokens
+    for i in range(at, -1, -1):
+        if t[i] != "fn" or i + 2 >= len(t):
+            continue
+        j = i + 1
+        while j < len(t) and t[j] != "(":
+            j += 1
+        if j not in src.pairs:
+            return None
+        info = {"name": "".join(t[i + 1:j]).split("<")[0], "open": j, "close": src.pairs[j],
+                "returns": False, "needs": None, "fails": None, "body": None}
+        k = info["close"] + 1
+        while k < len(t):
+            if t[k] in ("needs", "fails") and t[k + 1:k + 2] == ["{"] and k + 1 in src.pairs:
+                info[t[k]] = (k, src.pairs[k + 1])
+                k = src.pairs[k + 1] + 1
+                continue
+            if t[k] == "{":
+                info["body"] = k
+                break
+            if t[k] == "-" and t[k + 1:k + 2] == [">"]:
+                info["returns"] = True
+            k += 1
+        if info["body"] is None:
+            return None
+        return info
+    return None
+
+
+def _sources(ctx):
+    """The failing file first, then its siblings in the same package."""
+    yield ctx.src, ctx.rel
+    here = Path(ctx.rel).parent
+    for path in sorted((Path(ctx.root) / here).glob("*.blood")):
+        rel = str(here / path.name)
+        if rel != ctx.rel:
+            src = _file_source(ctx.root, rel, ctx.cache)
+            if src is not None:
+                yield src, rel
+
+
+def find_struct(ctx, name):
+    for src, rel in _sources(ctx):
+        t = src.tokens
+        for i in range(len(t) - 2):
+            if t[i] == "struct" and t[i + 1] == name and t[i + 2] == "{" and i + 2 in src.pairs:
+                fields = {}
+                for first, last in call_arguments(src, i + 2):
+                    for k in range(first, last):
+                        if t[k + 1] == ":" and IDENT.fullmatch(t[k]):
+                            kind = src.text[src.offsets[k + 2]:end_of(src, last)].split("\n")[0]
+                            fields[t[k]] = kind.strip().rstrip(",")
+                # Newline-separated fields have no commas.
+                body = src.text[end_of(src, i + 2):src.offsets[src.pairs[i + 2]]]
+                for field, kind in re.findall(r"(?m)^\s*(?:pub\s+)?(\w+)\s*:\s*([^,\n]+)", body):
+                    fields.setdefault(field, kind.strip())
+                return src, rel, i, fields
+    return None
+
+
+def default_value(kind):
+    kind = kind.strip()
+    if re.fullmatch(r"[ui](8|16|32|64)", kind):
+        return "0" + kind
+    if kind in ("f32", "f64"):
+        return "0.0" if kind == "f64" else "0.0f32"
+    if kind == "bool":
+        return "false"
+    if kind in ("str", "std.str"):
+        return '""'
+    if kind.startswith(("Vec<", "std.Vec<")):
+        return "[]"
+    if kind.startswith(("Option<", "std.Option<")):
+        return ".None"
+    return None
+
+
+def _derive(ctx, type_name, traits, drop=()):
+    """Add or remove names in `@derive(...)` above `struct`/`enum` type_name."""
+    for src, rel in _sources(ctx):
+        t = src.tokens
+        for i in range(len(t) - 1):
+            if t[i] not in ("struct", "enum") or t[i + 1] != type_name:
+                continue
+            start = i - 1 if i and t[i - 1] == "pub" else i
+            at = None
+            if start and t[start - 1] == ")":
+                opened = src.revpairs.get(start - 1)
+                if opened and t[opened - 1] == "derive" and t[opened - 2] == "@":
+                    at = opened
+            if at is None:
+                if not traits:
+                    return None
+                pos = src.offsets[start]
+                return ctx.change(pos, pos, "@derive(" + ", ".join(traits) + ")\n", src, rel)
+            closed = src.pairs[at]
+            have = [p.strip() for p in src.text[end_of(src, at):src.offsets[closed]].split(",") if p.strip()]
+            want = [p for p in have if p not in drop] + [p for p in traits if p not in have]
+            if not want:
+                return ctx.change(src.offsets[at - 2], src.offsets[start], "", src, rel)
+            return ctx.change(end_of(src, at), src.offsets[closed], ", ".join(want), src, rel)
+    return None
+
+
+def _fix_trait_impl(ctx):
+    match = re.search(r"no impl of `std\.(\w+)` for `([^`]+)`", ctx.message)
+    if not match:
+        return
+    trait, full = match.groups()
+    src = ctx.src
+    token = src.tokens[ctx.token] if src.tokens else ""
+    # `"$data.count"` reads as "show `data`"; the fix is braces, never a derive.
+    if trait == "Show" and token.startswith('"'):
+        start = src.offsets[ctx.token]
+        hits = list(re.finditer(r"(?<!\$)\$([A-Za-z_]\w*(?:\.[A-Za-z_]\w*(?:\(\))?)+)", token))
+        if hits:
+            hit = min(hits, key=lambda m: abs(start + m.start() - ctx.anchor))
+            return ctx.edit(f"field access in a string needs braces: `${{{hit[1]}}}`",
+                            ctx.change(start + hit.start(), start + hit.end(), "${" + hit[1] + "}"))
+    if trait == "Iter":
+        span = expression(src, ctx.anchor)
+        if not span:
+            return
+        expr = src.text[span[0]:span[1]]
+        if "Set<" in full:
+            return ctx.edit(f"iterate `{expr}.items_view()`", ctx.change(span[1], span[1], ".items_view()"))
+        if "Map<" in full:
+            binder = re.search(r"for\s+([A-Za-z_]\w*)\s+in\s+$", src.text[:span[0]])
+            changes = [ctx.change(span[1], span[1], ".entries()")]
+            if binder:
+                changes.append(ctx.change(binder.start(1), binder.end(1), f"({binder[1]}, _value)"))
+            return ctx.edit(f"walk a map with `for (k, v) in {expr}.entries()`", *changes)
+        return
+    name = full.split("<")[0].split(".")[-1]
+    if trait not in ("Show", "Eq", "Hash", "Ord", "Json"):
+        return
+    add = ["std." + trait]
+    if trait in ("Eq", "Hash"):
+        line = src.text[max(0, ctx.anchor - 400):ctx.anchor + 80]
+        if re.search(r"\b(Map|Set)\b", line):
+            add = ["std.Eq", "std.Hash"]
+    change = _derive(ctx, name, add)
+    if change:
+        ctx.edit(f"add `@derive({', '.join(add)})` to `{name}`", change)
+
+
+def _fix_derive_attr(ctx):
+    inner = re.search(r"`(\w+)` has no `(\w+)` impl", ctx.message)
+    if inner:
+        change = _derive(ctx, inner[1], ["std." + inner[2]])
+        if change:
+            ctx.edit(f"add `@derive(std.{inner[2]})` to `{inner[1]}`", change)
+        return
+    name = re.search(r"remove (\w+)", ctx.message)
+    if name:
+        src = ctx.src
+        for m in re.finditer(r"@derive\(([^)]*)\)", src.text):
+            if m.start() <= ctx.anchor <= m.end():
+                keep = [p.strip() for p in m[1].split(",") if p.strip() not in ("", name[1])]
+                if keep:
+                    change = ctx.change(m.start(1), m.end(1), ", ".join(keep))
+                else:
+                    change = ctx.change(m.start(), m.end(), "")
+                return ctx.edit(f"remove `{name[1]}` from `@derive`", change)
+
+
+def _fix_invalid_copy(ctx):
+    name = re.search(r"\((\w+)\)", ctx.message)
+    if name:
+        change = _derive(ctx, name[1], [], drop=("Copy", "std.Copy"))
+        if change:
+            ctx.edit(f"drop `Copy` from `{name[1]}`'s `@derive`", change)
+
+
+def _append_clone(ctx, src, rel, offset, why, method="clone"):
+    span = expression(src, offset)
+    if not span:
+        return False
+    expr = src.text[span[0]:span[1]]
+    if expr.endswith(".clone()"):
+        return False
+    return ctx.edit(f"write `{expr}.{method}()` {why}",
+                    ctx.change(span[1], span[1], f".{method}()", src, rel))
+
+
+def _fix_moved_read_param(ctx):
+    _append_clone(ctx, ctx.src, ctx.rel, ctx.anchor, "to keep the parameter readable")
+
+
+def _fix_borrow(ctx):
+    found = ctx.related("borrows")
+    src, rel, offset = found if found else (ctx.src, ctx.rel, ctx.anchor)
+    line = src.line_text(offset)[2]
+    method = "to_owned" if "view str" in line.split("->")[0] and ctx.d.get("code") == "view_escapes" else "clone"
+    _append_clone(ctx, src, rel, offset, "where the view is kept", method)
+
+
+def _fix_use_after_move(ctx):
+    found = ctx.related("moved here")
+    if found:
+        _append_clone(ctx, *found, "so the original stays usable")
+
+
+def _fix_convention(ctx):
+    src, message = ctx.src, ctx.message
+    closure = re.search(r"closure parameter (\d+) expects `(\w+)`, but is `(\w+)`", message)
+    if closure:
+        ordinal, want = int(closure[1]), closure[2]
+        i = ctx.token
+        while i < len(src.tokens) and src.tokens[i] != "{":
+            i += 1
+        if i >= len(src.tokens):
+            return
+        starts = closure_params(src.tokens, i)[1]
+        if ordinal > len(starts):
+            return
+        k = starts[ordinal - 1]
+        pos = src.offsets[k]
+        has = src.tokens[k] in ("move", "mut", "view")
+        end = src.offsets[k + 1] if has else pos
+        prefix = "" if want == "view" else want + " "
+        return ctx.edit(f"closure parameter {ordinal} is `{want}`: "
+                        + (f"write `{prefix}name`" if prefix else "drop its `move`/`mut`"),
+                        ctx.change(pos, end, prefix))
+    match = re.search(r"takes argument (\d+) by `(mut|move|view)`, but this argument is `(mut|move|view)`", message)
+    if not match:
+        return
+    ordinal, want, have = int(match[1]), match[2], match[3]
+    for open_idx in enclosing_call(src, ctx.token + 1):
+        method = open_idx >= 2 and src.tokens[open_idx - 2] == "."
+        named = re.search(r"`([\w.]+)` takes", message)
+        name = src.tokens[open_idx - 1]
+        if named and named[1].split(".")[-1] != name:
+            continue
+        # A method's receiver is the compiler's argument 1.
+        explicit = ordinal - 1 if method else ordinal
+        args = call_arguments(src, open_idx)
+        if not 1 <= explicit <= len(args):
+            continue
+        first, last = args[explicit - 1]
+        if not first <= ctx.token <= last and not named:
+            continue
+        pos, end = src.offsets[first], end_of(src, last)
+        written = src.tokens[first] if src.tokens[first] in ("mut", "move") else None
+        text = src.text[pos:end]
+        if want == "view" and written:
+            change = ctx.change(pos, src.offsets[first + 1], "")
+            fix = f"drop `{written}`: `{name}` only reads argument {explicit}"
+        elif want == "mut" and not written:
+            change = ctx.change(pos, pos, "mut ")
+            fix = f"write `mut` at argument {explicit} of {name}(...): `mut {text}`"
+        elif want == "move" and not written:
+            change = ctx.change(end, end, ".clone()")
+            fix = f"write `{text}.clone()`: `{name}` keeps argument {explicit}"
+        else:
+            return
+        ctx.edit(fix, change)
+        if method:
+            owner = None
+            if IDENT.fullmatch(src.tokens[open_idx - 3]):
+                owner = infer_var_owner(src, src.tokens[open_idx - 3], open_idx - 3, ctx.index)[0]
+            meta = ctx.index.get("owners", {}).get(owner, {}).get(name)
+            if meta:
+                ctx.d["receiver"] = {"owner": owner, "variable": src.tokens[open_idx - 3]}
+                ctx.d["callee_signature"] = meta["sig"]
+        else:
+            found = re.search(r"\bfn\s+" + re.escape(name) + r"\s*\(([^)]*)\)", src.text)
+            if found:
+                ctx.d["callee_signature"] = f"fn {name}({found[1]})"
+        return
+
+
+TYPE_ALIASES = {"usize": "u64", "isize": "i64", "Int": "i64", "UInt": "u64", "Bool": "bool",
+                "Double": "f64", "Float": "f32", "String": "str"}
+TRAIT_ALIASES = {"PartialEq": "std.Eq", "Eq": "std.Eq", "Debug": "std.Show", "Display": "std.Show",
+                 "Hashable": "std.Hash", "Codable": "std.Json", "Serialize": "std.Json", "Deserialize": "std.Json"}
+
+
+def _fix_unbound_name(ctx):
+    match = re.match(r"([\w.]+)", ctx.message)
+    if not match:
+        return
+    name = match[1]
+    span = expression(ctx.src, ctx.anchor)
+    start = ctx.src.text.find(name, ctx.anchor)
+    if start < 0 or (span and start >= span[1]):
+        start = ctx.src.line_text(ctx.anchor)[0] + ctx.src.line_text(ctx.anchor)[2].find(name)
+    end = start + len(name)
+    if ctx.src.text[start:end] != name:
+        return
+    did = re.search(r"did you mean ([\w.]+?)\?", ctx.message)
+    line = ctx.src.line_text(start)[2]
+    if name in ("Some", "None", "Ok", "Err"):
+        return ctx.edit(f"write `.{name}`", ctx.change(start, start, "."))
+    if name in ("nil", "null"):
+        return ctx.edit("a missing value is `.None`", ctx.change(start, end, ".None"))
+    if "@derive" in line and name in TRAIT_ALIASES:
+        return ctx.edit(f"`{name}` is `{TRAIT_ALIASES[name]}`", ctx.change(start, end, TRAIT_ALIASES[name]))
+    if name in TYPE_ALIASES:
+        return ctx.edit(f"`{name}` is `{TYPE_ALIASES[name]}`", ctx.change(start, end, TYPE_ALIASES[name]))
+    if did:
+        return ctx.edit(f"did you mean `{did[1]}`?", ctx.change(start, end, did[1]))
+
+
+def _fix_std_call(ctx):
+    on = re.search(r"no method `\.?(\w+)` on `([^`]+)`", ctx.message)
+    if not on:
+        return False
+    member, kind = on.groups()
+    if not re.match(r"(std\.|str\b|view\b|[uif]\d+\b|bool\b|char\b|\[)", kind):
+        return False
+    src = ctx.src
+    hits = list(re.finditer(r"\.\s*(" + re.escape(member) + r")\b", src.line_text(ctx.anchor)[2]))
+    if not hits:
+        return False
+    base = src.line_text(ctx.anchor)[0]
+    hit = min(hits, key=lambda m: abs(base + m.start() - ctx.anchor))
+    dot, ident, end = base + hit.start(), base + hit.start(1), base + hit.end(1)
+    receiver = re.search(r"([A-Za-z_][\w.]*)$", src.text[:dot])
+    if not receiver:
+        return False
+    recv, rstart = receiver[1], receiver.start(1)
+    opened = src.token_index_at(end)
+    closed = None
+    while opened < len(src.tokens) and src.offsets[opened] < end:
+        opened += 1
+    if opened < len(src.tokens) and src.tokens[opened] == "(":
+        closed = src.pairs.get(opened)
+    call_end = end_of(src, closed) if closed is not None else end
+    empty = closed == opened + 1
+
+    def rename(new, why=None):
+        ctx.d["receiver"] = {"owner": kind, "variable": recv}
+        return ctx.edit(why or f"`{kind}` calls it `.{new}()`", ctx.change(ident, end, new))
+
+    if kind == "std.Json" and member in ("encode", "decode"):
+        start = dot - len(recv)
+        return ctx.edit(f"the functions live in lowercase `std.json.{member}`",
+                        ctx.change(start, dot, "std.json"))
+    if kind.startswith("std.Map") and member in ("contains_key", "has", "has_key"):
+        return rename("contains_str" if kind.startswith("std.Map<str,") else "contains")
+    if member in ("to_uppercase", "uppercased", "toUpperCase"):
+        return rename("upper")
+    if member in ("to_lowercase", "lowercased", "toLowerCase"):
+        return rename("lower")
+    if member in ("to_owned", "to_string") and kind == "str":
+        return rename("clone", "`str` is already owned: `.clone()` duplicates it")
+    if member == "to_string" and empty:
+        return ctx.edit(f"write `std.text.show({recv})`",
+                        ctx.change(rstart, call_end, f"std.text.show({recv})"))
+    if member == "push_str":
+        return rename("push")
+    if member in ("len", "count", "length", "size"):
+        return rename("len")
+    if member in ("iter", "into_iter") and empty:
+        if kind.startswith("std.Map"):
+            return rename("entries", "walk a map with `for (k, v) in m.entries()`")
+        if kind.startswith("std.Set"):
+            return rename("items_view")
+        if re.search(r"\bfor\s+[\w(), ]+\s+in\s+(mut\s+|move\s+)?$", src.text[:rstart]):
+            return ctx.edit(f"`for x in {recv}` walks it directly", ctx.change(dot, call_end, ""))
+        return ctx.suggest("loop with `for x in v`; there is no `.iter()`")
+    if member in ("unwrap", "expect") and kind.startswith("std.Option<"):
+        inner = kind[len("std.Option<"):-1]
+        fallback = default_value(inner) or "fallback"
+        changes = [ctx.change(rstart, call_end, f"({recv} ?? {fallback})")]
+        return ctx.suggest(f"no `.unwrap()`: write `{recv} ?? {fallback}` (or `{recv}.get()?` in a `fails` function)",
+                           *changes)
+    return False
+
+
+def _add_fails(ctx, error):
+    fn = enclosing_fn(ctx.src, ctx.anchor)
+    if not fn or fn["name"] in ("draw", "on"):
+        return ctx.suggest(f"handle `{error}` here: `expr ?? fallback` or `try {{ .. }} catch {{ .. }}`")
+    src = ctx.src
+    if fn["fails"]:
+        close = src.offsets[fn["fails"][1]]
+        head = src.text[:close].rstrip()
+        return ctx.edit(f"add `{error}` to `fails`", ctx.change(len(head), len(head), ", " + error))
+    body = src.offsets[fn["body"]]
+    return ctx.edit(f"add `fails {{ {error} }}` to `{fn['name']}`",
+                    ctx.change(body, body, f"fails {{ {error} }} "))
+
+
+def _fix_unhandled_failure(ctx):
+    error = re.search(r"`([\w.]+)` is not handled", ctx.message)
+    if error:
+        _add_fails(ctx, error[1])
+
+
+def _fix_service(ctx):
+    need = re.search(r"needs `([\w.]+)`", ctx.message)
+    fn = enclosing_fn(ctx.src, ctx.anchor)
+    if not need or not fn or fn["name"] in ("draw", "on", "main"):
+        return
+    src = ctx.src
+    if fn["needs"]:
+        close = src.offsets[fn["needs"][1]]
+        head = src.text[:close].rstrip()
+        return ctx.edit(f"add `{need[1]}` to `needs`", ctx.change(len(head), len(head), ", " + need[1]))
+    pos = src.offsets[fn["fails"][0]] if fn["fails"] else src.offsets[fn["body"]]
+    ctx.edit(f"add `needs {{ {need[1]} }}` to `{fn['name']}`", ctx.change(pos, pos, f"needs {{ {need[1]} }} "))
+
+
+def _fix_type_mismatch(ctx):
+    src, message = ctx.src, ctx.message
+    convert = re.search(r"convert it with `\.(\w+)\(\)`", message)
+    if convert:
+        return _append_clone(ctx, src, ctx.rel, ctx.anchor, "to convert", convert[1])
+    pair = re.search(r"expected `(.+?)`, found `(.+?)`", message)
+    if not pair:
+        return
+    want, got = pair.groups()
+    base, end, line = src.line_text(ctx.anchor)
+    if "Option<view " in got and "Option<view " not in want:
+        hit = re.search(r"\.(get_view|get)\b", line)
+        if hit:
+            return ctx.edit("copy the value out with `get_cloned`",
+                            ctx.change(base + hit.start(1), base + hit.end(1), "get_cloned"))
+    if got in ("view " + want,):
+        return _append_clone(ctx, src, ctx.rel, ctx.anchor, "to own the text", "to_owned")
+    if got == "bool":
+        less = re.search(r"\{\s*(\w+)\s*,\s*(\w+)\s*=>\s*(\1\s*<\s*\2)\s*\}", line)
+        if less and ".sort_by" in line:
+            return ctx.edit(f"`sort_by` wants an ordering: `{less[1]}.cmp({less[2]})`",
+                            ctx.change(base + less.start(3), base + less.end(3), f"{less[1]}.cmp({less[2]})"))
+    i = ctx.token
+    if got == "()" and src.tokens[i] == "if":
+        k = i + 1
+        while k < len(src.tokens) and src.tokens[k] != "{":
+            k = src.pairs.get(k, k) + 1
+        fallback = default_value(want)
+        if k in src.pairs and fallback and src.tokens[src.pairs[k] + 1:src.pairs[k] + 2] != ["else"]:
+            pos = end_of(src, src.pairs[k])
+            return ctx.suggest(f"an `if` used as a value needs `else {{ {fallback} }}`",
+                               ctx.change(pos, pos, f" else {{ {fallback} }}"))
+
+
+def _fix_loop_break(ctx):
+    base, end, line = ctx.src.line_text(ctx.anchor)
+    hit = re.search(r"\bwhile\s+true\b", line)
+    if hit:
+        ctx.edit("`while true` yields `()`: a `loop` yields its `break` value",
+                 ctx.change(base + hit.start(), base + hit.end(), "loop"))
+
+
+def _fix_index(ctx):
+    _append_clone(ctx, ctx.src, ctx.rel, ctx.anchor, "to index", "to_u64")
+
+
+def _fix_operator(ctx):
+    if "has no `+`" not in ctx.message:
+        return
+    base, end, line = ctx.src.line_text(ctx.anchor)
+    atom = r'(?:"(?:\\.|[^"\\])*"|[A-Za-z_][\w.]*(?:\([^()"]*\))?)'
+    for hit in re.finditer(atom + r"(?:\s*\+\s*" + atom + r")+", line):
+        if base + hit.start() <= ctx.anchor <= base + hit.end():
+            parts = re.findall(atom, hit[0])
+            joined = "".join(p[1:-1] if p.startswith('"') else "${" + p + "}" for p in parts)
+            return ctx.edit(f'interpolate instead: `"{joined}"`',
+                            ctx.change(base + hit.start(), base + hit.end(), f'"{joined}"'))
+
+
+def _struct_literal(ctx):
+    """Name and brace token of the struct literal around the anchor."""
+    src = ctx.src
+    i = ctx.token
+    for k in range(i + 1, -1, -1):
+        if k < len(src.tokens) and src.tokens[k] == "{" and src.pairs.get(k, -1) >= i and k \
+                and src.tokens[k - 1][:1].isupper():
+            return src.tokens[k - 1], k
+    return None
+
+
+def _fix_missing_field(ctx):
+    missing = re.match(r"(\w+)", ctx.message)
+    literal = _struct_literal(ctx)
+    if not missing or not literal:
+        return
+    found = find_struct(ctx, literal[0])
+    kind = found[3].get(missing[1], "") if found else ""
+    value = default_value(kind) or "value"
+    close = ctx.src.offsets[ctx.src.pairs[literal[1]]]
+    head = ctx.src.text[:close].rstrip()
+    lead = " " if head.endswith(("{", ",")) else ", "
+    ctx.suggest(f"`{literal[0]}` also needs `{missing[1]}: {value}`" + (f" ({kind})" if kind else ""),
+                ctx.change(len(head), len(head), f"{lead}{missing[1]}: {value}"))
+
+
+def _fix_extra_field(ctx):
+    extra = re.match(r"(\w+)", ctx.message)
+    literal = _struct_literal(ctx)
+    if not extra or not literal:
+        return
+    found = find_struct(ctx, literal[0])
+    if not found:
+        return
+    src = ctx.src
+    written = {src.tokens[first] for first, _ in call_arguments(src, literal[1])}
+    free = [name for name in found[3] if name not in written]
+    start = src.text.find(extra[1], src.offsets[literal[1]])
+    if free:
+        best = min(free, key=lambda n: damerau_levenshtein(extra[1], n))
+        if damerau_levenshtein(extra[1], best) <= max(2, len(extra[1]) // 2):
+            return ctx.edit(f"`{literal[0]}` calls it `{best}`",
+                            ctx.change(start, start + len(extra[1]), best))
+    for first, last in call_arguments(src, literal[1]):
+        if src.tokens[first] == extra[1]:
+            pos, stop = src.offsets[first], end_of(src, last)
+            tail = re.match(r"\s*,\s*", src.text[stop:])
+            stop += tail.end() if tail else 0
+            return ctx.edit(f"`{literal[0]}` has no field `{extra[1]}` (fields: {', '.join(found[3])})",
+                            ctx.change(pos, stop, ""))
+
+
+def _fix_match(ctx):
+    arm = re.search(r"no arm matches `([\w.]+)`", ctx.message)
+    src = ctx.src
+    i = ctx.token
+    while i >= 0 and src.tokens[i] != "match":
+        i -= 1
+    if i < 0 or not arm:
+        return
+    k = i + 1
+    while k < len(src.tokens) and src.tokens[k] != "{":
+        k = src.pairs.get(k, k) + 1
+    fn = enclosing_fn(src, ctx.anchor)
+    if k not in src.pairs or (fn and fn["returns"]) or src.tokens[i - 1] in ("=", "("):
+        return ctx.suggest(f"add a `.{arm[1]} => ...` arm")
+    close = src.offsets[src.pairs[k]]
+    head = src.text[:close].rstrip()
+    lead = " " if head.endswith((",", "{")) else ", "
+    ctx.edit(f"add a `.{arm[1]} => ()` arm", ctx.change(len(head), len(head), f"{lead}.{arm[1]} => (),"))
+
+
+def _fix_refutable_let(ctx):
+    fn = enclosing_fn(ctx.src, ctx.anchor)
+    base, end, line = ctx.src.line_text(ctx.anchor)
+    hit = re.search(r"\blet\s+\.\w+\([^)]*\)\s*=\s*[^;{}]+?(?=\s*(?:;|$))", line)
+    if fn and not fn["returns"] and hit:
+        pos = base + hit.end()
+        ctx.edit("a pattern that can miss needs `else { return }`", ctx.change(pos, pos, " else { return }"))
+
+
+def _fix_move_from_index(ctx):
+    src = ctx.src
+    base, end, line = src.line_text(ctx.anchor)
+    hits = list(re.finditer(r"\bmove\s+(?=[A-Za-z_][\w.]*\[)", line))
+    if not hits:
+        return _append_clone(ctx, src, ctx.rel, ctx.anchor, "to copy the element")
+    hit = min(hits, key=lambda m: abs(base + m.start() - ctx.anchor))
+    start = base + hit.end()
+    span = expression(src, start)
+    if span:
+        ctx.edit(f"copy the element: `{src.text[span[0]:span[1]]}.clone()`",
+                 ctx.change(base + hit.start(), start, ""), ctx.change(span[1], span[1], ".clone()"))
+
+
+def _fix_aliased_loop(ctx):
+    found = ctx.related("borrows")
+    if found:
+        _append_clone(ctx, *found, "so the loop walks a copy")
+
+
+def _fix_loop_binder(ctx):
+    name = re.search(r"cannot mutate local `(\w+)`", ctx.message)
+    if not name:
+        return False
+    src = ctx.src
+    fn = enclosing_fn(src, ctx.anchor)
+    loops = [m for m in re.finditer(r"\bfor\s+" + re.escape(name[1]) + r"\s+in\s+(?!mut\b)([A-Za-z_]\w*)", src.text)
+             if m.start() < ctx.anchor]
+    if not fn or not loops:
+        return False
+    loop = loops[-1]
+    params = src.text[end_of(src, fn["open"]):src.offsets[fn["close"]]]
+    changes = [ctx.change(loop.start(1), loop.start(1), "mut ")]
+    param = re.search(r"(?<![\w.])" + re.escape(loop[1]) + r"\s*:", params)
+    if param and not params[:param.start()].rstrip().endswith("mut"):
+        pos = end_of(src, fn["open"]) + param.start()
+        changes.append(ctx.change(pos, pos, "mut "))
+    return ctx.edit(f"write through the element with `for {name[1]} in mut {loop[1]}`", *changes)
+
+
+def _fix_dialect(ctx):
+    src, message = ctx.src, ctx.message
+    base, end, line = src.line_text(ctx.anchor)
+
+    def swap(hit, text, why):
+        return ctx.edit(why, ctx.change(base + hit.start(), base + hit.end(), text))
+
+    if "`while let`" in message:
+        hit = re.search(r"while\s+let\s+(.+?)\s*=\s*(.+?)(?=\s*\{)", line)
+        if hit:
+            pat = hit[1] if hit[1].startswith(".") else "." + hit[1]
+            return swap(hit, f"while {hit[2]} is {pat}", f"write `while {hit[2]} is {pat}`")
+    if "`#[...]`" in message:
+        hit = re.search(r"#\[\s*derive\s*\(([^)]*)\)\s*\]", line)
+        if hit:
+            names = []
+            for part in hit[1].split(","):
+                part = part.strip()
+                if part and part not in ("Clone", "Copy"):
+                    names.append(TRAIT_ALIASES.get(part, part))
+            text = "@derive(" + ", ".join(dict.fromkeys(names)) + ")" if names else ""
+            return swap(hit, text, f"write `{text}`; Clone is automatic")
+    if "must follow `needs" in message:
+        hit = re.search(r"(fails\s*\{[^}]*\})\s*(needs\s*\{[^}]*\})", line)
+        if hit:
+            return swap(hit, f"{hit[2]} {hit[1]}", "`needs` comes before `fails`")
+    if "block comments" in message:
+        hit = re.compile(r"/\*(.*?)\*/", re.S).search(src.text, base)
+        if hit and not src.text[hit.end():src.text.find("\n", hit.end())].strip():
+            text = "\n".join("// " + part.strip(" *") for part in hit[1].strip().split("\n"))
+            return ctx.edit("use `//` line comments", ctx.change(hit.start(), hit.end(), text))
+    for wrong, right in (("func", "fn"), ("var", "let")):
+        if f"`{wrong}` is `{right}`" in message:
+            hit = re.search(r"\b" + wrong + r"\b", line)
+            if hit:
+                return swap(hit, right, f"write `{right}`")
+    if "`String` is `str`" in message:
+        hit = re.search(r"\bString\b", line)
+        if hit:
+            return swap(hit, "str", "the string type is `str`")
+    if "`String.new`" in message:
+        hit = re.search(r"\bString::new\(\)", line)
+        if hit:
+            return swap(hit, '""', 'an empty string is `""`')
+    if "no macros" in message:
+        hit = re.search(r"\bvec!(?=\[)", line)
+        if hit:
+            return swap(hit, "", "a list is written `[1, 2, 3]`")
+    hit = re.search(r"\{\s*(?:move\s+|mut\s+)?\w+(?:\s*,\s*\w+)*\s*(->)", line)
+    if hit:
+        return ctx.edit("closures use `=>`", ctx.change(base + hit.start(1), base + hit.end(1), "=>"))
+    return False
+
+
+def _fix_unsupported_closure(ctx):
+    ctx.suggest("call the closure where it is written (a parameter typed `f: T -> R`), "
+                "or make it capture nothing and type it `fn(T) -> R`")
+
+
+FIXERS = {
+    "convention_mismatch": _fix_convention,
+    "moved_read_param": _fix_moved_read_param,
+    "view_escapes": _fix_borrow,
+    "live_view": _fix_borrow,
+    "use_after_move": _fix_use_after_move,
+    "trait_impl": _fix_trait_impl,
+    "derive_attr": _fix_derive_attr,
+    "invalid_copy": _fix_invalid_copy,
+    "unbound_name": _fix_unbound_name,
+    "unhandled_failure": _fix_unhandled_failure,
+    "service_wiring": _fix_service,
+    "type_mismatch": _fix_type_mismatch,
+    "loop_break_type_mismatch": _fix_loop_break,
+    "invalid_index_type": _fix_index,
+    "invalid_operator": _fix_operator,
+    "missing_struct_field": _fix_missing_field,
+    "extra_struct_field": _fix_extra_field,
+    "non_exhaustive_match": _fix_match,
+    "refutable_let": _fix_refutable_let,
+    "move_from_index": _fix_move_from_index,
+    "aliased_loop_source": _fix_aliased_loop,
+    "unsupported:closure": _fix_unsupported_closure,
+}
+
+
 def enrich_finding(d, root, index, source_cache, index_root=None):
     if d.get("stage") not in ("blood.check", "blood.test", "blood.lint"):
         return d
@@ -718,20 +1446,23 @@ def enrich_finding(d, root, index, source_cache, index_root=None):
     if src is None:
         return d
     anchor = src.offset_at(d.get("line"), d.get("column"))
+    ctx = Fix(d, src, rel, index, anchor, root, source_cache)
     code = d.get("code", "")
     if code == "dot_call":
-        _enrich_dot_call(d, src, rel, index, anchor)
+        if not _fix_std_call(ctx):
+            _enrich_dot_call(d, src, rel, index, anchor)
     elif code == "argument_arity_mismatch":
         _enrich_arity(d, src, rel, index, anchor)
     elif code == "unknown_field":
         _enrich_unknown_field(d, src, rel, index, anchor)
-    elif code == "convention_mismatch":
-        _enrich_convention(d, src, rel, index, anchor)
     elif code == "cannot_mutate_immutable_borrow":
-        _enrich_cannot_mutate(d, src, rel, index, anchor)
-    elif code in ("syntax_error", "old_syntax") or d.get("stage") == "blood.check":
-        if code in ("syntax_error", "old_syntax"):
+        if not _fix_loop_binder(ctx):
+            _enrich_cannot_mutate(d, src, rel, index, anchor)
+    elif code in ("syntax_error", "old_syntax"):
+        if not _fix_dialect(ctx):
             _enrich_dialect(d, src, rel, anchor)
+    elif code in FIXERS:
+        FIXERS[code](ctx)
     return d
 
 

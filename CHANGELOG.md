@@ -20,6 +20,10 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-29: Expose five tools through `bk mcp`, validate UI plans with `bk plan check`, and check App Store
+  requirements with `bk audit --store`. Add opt-in local tracing with `bk trace-dx`.
+- 2026-12-29: Inspect and drive individual dev windows, review the last 32 frame events, and test window lifecycles,
+  network faults and accessibility settings with `UiScene`, `UiChaosSession` and replayable VM tests.
 - 2026-12-28: Add `bk recipe list|show` with 17 compiler-verified recipe packages and the compact starter, `bk verify --json`
   with tiered changed-path planning, locks and an ok-only cache, app-scoped `bk test` (`--all`/`--vendor` and `--vm`), and
   `bk check --sweep --json` to reveal compiler errors hidden by Blood's one-error-per-definition cap.
@@ -44,6 +48,10 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Changed
 
+- 2026-12-29: Return precise edits in `bk_diag` v2, flag costly work in `draw`, include vendored sources in
+  verification cache keys, and reject App Store icons with an alpha channel before compilation.
+- 2026-12-29: Use international text metrics in the pure UI host v2 to keep grapheme clusters intact and respect
+  Japanese line-breaking rules.
 - 2026-12-28: Generate new apps from `recipes/starter` and ship the verified recipes in generated apps; add focusless Mac
   launch flags (`bk run mac --background`, `bk dev mac --background|--foreground`, `bk dev --once`), document hidden
   launch flags and app-local Mac frameworks in `docs/LOW_LEVEL_API.md`, and run `audit.sh` through the VM path with a
@@ -66,6 +74,8 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Performance
 
+- 2026-12-29: Run common commands inside `bkd`, reuse compiled asset catalogs, and preserve rendered tiles when
+  a dispatch leaves the visible plan unchanged.
 - 2026-12-28: Cache compiled BloodKit host objects in a shared content-addressed cache so warm Mac edits and fresh
   generated-app iOS builds invoke no host clang, use per-UDID look locks and parallel simulator lanes, and add
   `scripts/test-r2-p1-speed.sh` to gate the speed targets.

@@ -553,3 +553,45 @@ test "dev control: a scroll goes to a row or by a distance, and stops at the end
         assert(rt.goals.len() == 1u64)
     }
 }
+
+test "dev control: Settings masks secure text and includes popovers without a sheet" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Settings", "test")
+        ui_dev_window(mut rt, 2u64, true)
+        let app = App.new<str>(UiFrameInputs.empty())
+        let secret = "private-sentinel"
+        app.settings_window("Settings", 400.0, 300.0) { p =>
+            p.form { f => f.section("") { s => s.text_field_secure("key", "Key", mut secret, "") } }
+        }
+        let ctx = RenderContext.new(2u64)
+        let id = app.plan.settings.page.form_sections[0].controls[0].id.clone()
+        ctx.hit_regions.push(dev_test_hit(id, AX_ROLE_TEXT_FIELD, "Key", secret, 10.0))
+        let pop = dev_test_hit("help", AX_ROLE_BUTTON, "Help", "", 50.0)
+        pop.surface_id = 77u32
+        ctx.multi_surface_hits.push(move pop)
+        let snap = dev_snapshot(rt, ctx, app.plan, false)
+        let json = std.json.encode(snap.tree)
+        assert(snap.tree.page == "settings" && json.contains("***") && json.contains("popover"))
+        assert(!json.contains(secret) && !dev_outline(snap.tree).contains(secret) && !std.json.encode(snap.routes).contains(secret))
+    }
+}
+
+test "dev control: classify actual plan changes, heartbeat waste and exhausted passes" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Timeline", "test")
+        ui_dev_window(mut rt, 3u64, false)
+        rt.dev.timer = true
+        let plan = UiPlan.new()
+        rt.last_plan_hash = plan_snapshot(plan).hash
+        let before = rt.last_plan_hash
+        let idle = dev_step_record(rt, false, before, true, false)
+        assert(idle.window == "w3" && idle.wasted && idle.empty_diff && idle.msg_noop && idle.timer_noise)
+        plan.app_title = "Updated"
+        rt.last_plan_hash = plan_snapshot(plan).hash
+        let changed = dev_step_record(rt, false, before, true, true)
+        assert(!changed.wasted && !changed.empty_diff && !changed.msg_noop && !changed.timer_noise && changed.settle_exhausted)
+        rt.dev.effect = true
+        let effect = dev_step_record(rt, false, rt.last_plan_hash, true, false)
+        assert(!effect.wasted && effect.empty_diff && !effect.msg_noop)
+    }
+}

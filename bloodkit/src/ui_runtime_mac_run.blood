@@ -48,6 +48,7 @@ pub fn ui_mac_add_slot<Data, Win, Msg>(mut st: UiMacMultiState<Data, Win, Msg>, 
     // The first window goes on where the app left off; every window but Settings keeps its state for the next launch
     rt.win_state_sent = is_settings || st.slots.len() > 0u64
     if is_settings { rt.win_state_key = "" }
+    ui_dev_window(mut rt, handle, is_settings)
     ui_dev_open(mut rt, !rt.win_state_sent)
     st.slots.push(UiMacWindowSlot {
         handle,
@@ -180,6 +181,7 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
                 for wi in 0..win_evs.len() { if !ui_may_be_bar_only(win_evs[wi]) { quiet = false } }
                 // A window that still owes a frame gets a whole one: filling tiles alone would forget the debt.
                 let all_tile_wake = win_evs.len() > 0u64 && slot.rt.present_count > 0u64 && !slot.is_settings && !b2.host.windows[u].app.needs_redraw && !slot.rt.needs_settle && !slot.rt.peer_changed
+                let peer_invalidated = slot.rt.peer_changed
                 slot.rt.peer_changed = false
                 slot.rt.last_now_s = now_t
                 slot.rt.needs_settle = false
@@ -219,6 +221,11 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
                 slot.rt.tile_dirty_y1 = 0.0
 
                 let final_plan = UiPlan.new()
+                let had_binding = false
+                let before_hash = slot.rt.last_plan_hash
+                let sent = false
+                let probe_passes = 0u32
+                let exhausted = false
                 let state_changed = false
                 let animating = false
                 let bar_only = false
@@ -238,7 +245,7 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
 
                     let takes_input = has_press_input || cur_inp.fresh_loads
                     let pending_msgs = if takes_input { ui_input_messages(mut slot.q, mut once_keys, mut app_scope) } else {
-                        ui_late_messages(mut slot.q, mut slot.rt, mut once_keys, mut app_scope, settle_passes < 3u32 && retakes == 0u32)
+                        ui_late_messages(mut slot.q, mut slot.rt, mut once_keys, mut app_scope, settle_passes + probe_passes < 3u32 && retakes == 0u32)
                     }
                     let did_dispatch = false
                     if takes_input || pending_msgs.len() > 0u64 {
@@ -258,13 +265,12 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
                     final_plan = move app_scope.plan
                     let loaded = ui_has_loads(slot.rt)
                     let scrolled = has_press_input && ui_keys_settle(mut slot.rt, mut b2.host.windows[u].app.ctx, final_plan, cur_inp)
-                    let any_change = loaded || curr_resolved || app_scope.binding_changed || did_dispatch || scrolled
-                    if any_change {
-                        state_changed = true
-                        slot.rt.state_gen = slot.rt.state_gen + 1u64
-                        ui_mac_tell_windows(mut b2.state)
-                        notify_peers = true
-                    }
+                    // The first message batch needs one post-on declaration, even for a no-op.
+                    let probe = did_dispatch && probe_passes == 0u32 && settle_passes == 0u32
+                    sent = sent || did_dispatch
+                    let binding = app_scope.binding_changed
+                    had_binding = had_binding || binding
+                    let any_change = binding || (did_dispatch && !probe) || curr_resolved || loaded || scrolled
                     if press_passes < UI_EXTRA_INPUT_PASSES {
                         if ui_pop_waiting_press(mut slot.rt) is .Some(next_p) {
                             press_passes = press_passes + 1u32
@@ -275,6 +281,12 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
                         }
                     }
                     has_press_input = false
+                    if probe && !any_change {
+                        probe_passes = 1u32
+                        cur_inp = ui_inputs_again(inp, mut slot.rt)
+                        rt_aim_inputs(slot.rt, mut cur_inp, h, b2.host.windows[u].app.win.height_pt)
+                        continue
+                    }
                     if any_change {
                         if settle_passes < 3u32 || (settle_passes < 5u32 && ui_dev_giving(slot.rt)) {
                             settle_passes = settle_passes + 1u32
@@ -282,7 +294,7 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
                             rt_aim_inputs(slot.rt, mut cur_inp, h, b2.host.windows[u].app.win.height_pt)
                             continue
                         }
-                        slot.rt.needs_settle = true
+                        exhausted = true; slot.rt.needs_settle = true
                     }
                     if retakes == 0u32 && settle_passes < 5u32 && ui_dev_restore(mut slot.rt, final_plan, inp) {
                         settle_passes = settle_passes + 1u32
@@ -297,6 +309,17 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
                     }
                     if ui_mac_discard_ready(slot.rt, final_plan.sheet, discard_surface) {
                         ui_prompt_sheet_discard(mut slot.rt, b2.host.windows[u].app.win)
+                    }
+                    // Hash only a plan we can present. A binding and its redraw
+                    // invalidate once, as does an update already announced by a peer.
+                    if retakes == 0u32 && (!all_tile_wake || sent || had_binding) {
+                        if ui_plan_commit(mut slot.rt.last_plan_hash, mut slot.rt.state_gen, final_plan, had_binding, state_changed || peer_invalidated) {
+                            if !state_changed && (sent || had_binding) {
+                                ui_mac_tell_windows(mut b2.state)
+                                notify_peers = true
+                            }
+                            state_changed = true
+                        }
                     }
                     ui_tune_async_batch(mut slot.rt)
                     if quiet && retakes == 0u32 && !slot.rt.needs_settle && ui_only_bar_may_draw(slot.rt, b2.host.windows[u].app.win)
@@ -328,6 +351,7 @@ pub fn ui_mac_run<Data: std.Storable, Win: std.Storable + std.Clone, Msg: std.St
                 }
                 if slot.rt.waiting_presses.len() > 0u64 { slot.rt.needs_settle = true }
 
+                ui_dev_step(mut slot.rt, b2.host.windows[u].app.ctx, final_plan, animating, before_hash, sent, exhausted)
                 let settings_title = final_plan.settings.title.clone()
                 let settings_w = final_plan.settings.width
                 let settings_h = final_plan.settings.height
@@ -413,6 +437,7 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
     window_sync_size(mut bx.host.windows[u].app.win)
     // A window that still owes a frame gets a whole one: filling tiles alone would forget the debt.
     let all_tile_wake = evs.len() > 0u64 && slot.rt.present_count > 0u64 && !slot.is_settings && !bx.host.windows[u].app.needs_redraw && !slot.rt.needs_settle && !slot.rt.peer_changed
+    let peer_invalidated = slot.rt.peer_changed
     slot.rt.peer_changed = false
     slot.rt.needs_settle = false
     let d_sid: u32 = 0u32
@@ -451,6 +476,11 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
 
     // The same passes as in `ui_mac_run`: a message changes the state first, and the frame shows the new state.
     let final_plan = UiPlan.new()
+    let had_binding = false
+    let before_hash = slot.rt.last_plan_hash
+    let sent = false
+    let probe_passes = 0u32
+    let exhausted = false
     let state_changed = false
     let animating = false
     let tiles_only = false
@@ -470,7 +500,7 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
         let did_dispatch = false
         let takes_input = has_press_input || cur_inp.fresh_loads
         let pending_msgs = if takes_input { ui_input_messages(mut slot.q, mut once_keys, mut app_scope) } else {
-            ui_late_messages(mut slot.q, mut slot.rt, mut once_keys, mut app_scope, settle_passes < 2u32 && retakes == 0u32)
+            ui_late_messages(mut slot.q, mut slot.rt, mut once_keys, mut app_scope, settle_passes + probe_passes < 2u32 && retakes == 0u32)
         }
         if takes_input || pending_msgs.len() > 0u64 {
             loop {
@@ -485,12 +515,12 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
         if app_scope.sheet_discard_prompt { discard_surface = slot.rt.sheet_surface }
         final_plan = move app_scope.plan
         let scrolled = has_press_input && ui_keys_settle(mut slot.rt, mut bx.host.windows[u].app.ctx, final_plan, cur_inp)
-        let any_change = did_dispatch || (has_press_input && (app_scope.binding_changed || scrolled)) || (settle_passes < 2u32 && curr_resolved)
-        if any_change {
-            state_changed = true
-            slot.rt.state_gen = slot.rt.state_gen + 1u64
-            ui_mac_tell_windows(mut bx.state)
-        }
+        // The first message batch needs one post-on declaration, even for a no-op.
+        let probe = did_dispatch && probe_passes == 0u32 && settle_passes == 0u32
+        sent = sent || did_dispatch
+        let binding = app_scope.binding_changed
+        had_binding = had_binding || binding
+        let any_change = binding || (did_dispatch && !probe) || curr_resolved || ui_has_loads(slot.rt) || scrolled
         if press_passes < UI_EXTRA_INPUT_PASSES {
             if ui_pop_waiting_press(mut slot.rt) is .Some(next_p) {
                 press_passes = press_passes + 1u32
@@ -501,7 +531,13 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
             }
         }
         has_press_input = false
-        if any_change && settle_passes >= 2u32 { slot.rt.needs_settle = true }
+        if probe && !any_change {
+            probe_passes = 1u32
+            cur_inp = ui_inputs_again(inp, mut slot.rt)
+            rt_aim_inputs(slot.rt, mut cur_inp, win_handle, bx.host.windows[u].app.win.height_pt)
+            continue
+        }
+        if any_change && settle_passes >= 2u32 { exhausted = true; slot.rt.needs_settle = true }
         if any_change && settle_passes < 2u32 {
             settle_passes = settle_passes + 1u32
             cur_inp = ui_inputs_again(inp, mut slot.rt)
@@ -516,6 +552,16 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
         }
         if ui_mac_discard_ready(slot.rt, final_plan.sheet, discard_surface) {
             ui_prompt_sheet_discard(mut slot.rt, bx.host.windows[u].app.win)
+        }
+        // Hash only a plan we can present. A binding and its redraw
+        // invalidate once, as does an update already announced by a peer.
+        if retakes == 0u32 && (!all_tile_wake || sent || had_binding) {
+            if ui_plan_commit(mut slot.rt.last_plan_hash, mut slot.rt.state_gen, final_plan, had_binding, state_changed || peer_invalidated) {
+                if !state_changed && (sent || had_binding) {
+                    ui_mac_tell_windows(mut bx.state)
+                }
+                state_changed = true
+            }
         }
         ui_tune_async_batch(mut slot.rt)
         // Every canvas is told its real width before anything is drawn or shown. What only fills tiles draws no canvas.
@@ -539,6 +585,7 @@ pub fn ui_mac_live_tick<Data: std.Storable, Win: std.Storable, Msg: std.Storable
         cur_inp = ui_inputs_again(inp, mut slot.rt)
         cur_inp.scroll_metrics = rt_build_scroll_metrics(slot.rt, win_handle, bx.host.windows[u].app.win.height_pt)
     }
+    ui_dev_step(mut slot.rt, bx.host.windows[u].app.ctx, final_plan, animating, before_hash, sent, exhausted)
     slot.rt.last_plan = move final_plan
     if slot.rt.waiting_presses.len() > 0u64 { slot.rt.needs_settle = true }
     if !tiles_only {

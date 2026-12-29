@@ -79,6 +79,7 @@ cp "$BLOODKIT_REPO/scripts/gen-entry.sh" \
    "$BLOODKIT_REPO/scripts/bk_dev_ctl.py" \
    "$BLOODKIT_REPO/scripts/"{bk_api,bk_lint,diagnostics,bk_diag,bk_recipe,bk_verify,verify_plan}.py \
    "$BLOODKIT_REPO/scripts/bk_app.py" \
+   "$BLOODKIT_REPO/scripts/"{bk_mcp,store_audit,bk_plan,trace_dx}.py \
    "$BLOODKIT_REPO/scripts/doctor.sh" \
    "$OUT_ABS/scripts/"
 mkdir -p "$OUT_ABS/scripts/look"

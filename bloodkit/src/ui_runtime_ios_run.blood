@@ -28,6 +28,7 @@ pub fn ui_ios_open<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(
         q: UiMsgQueue.new<Msg>(),
         timers: UiAppTimers.new<Msg>(),
     }
+    ui_dev_window(mut bx.rt, win_handle, false)
     ui_dev_open(mut bx.rt, true)
     std.hot.box_new<UiIosSceneBox<Data, Win, Msg>>(move bx)
 }
@@ -709,6 +710,11 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
     }
 
     let final_plan = UiPlan.new()
+    let had_binding = false
+    let before_hash = bx.rt.last_plan_hash
+    let sent = false
+    let verified = false
+    let exhausted = false
     let state_changed = false
     let animating = false
     let retakes = 0u32
@@ -744,11 +750,12 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
         if pass == 0u32 && app_scope.sheet_discard_prompt { discard_surface = bx.rt.sheet_surface }
         final_plan = move app_scope.plan
         let loaded = ui_has_loads(bx.rt)
-        let changed = loaded || curr_resolved || app_scope.binding_changed || did_dispatch
-        if changed {
-            state_changed = true
-            bx.rt.state_gen = bx.rt.state_gen + 1u64
-        }
+        // The first message batch needs one post-on declaration, even for a no-op.
+        let probe = did_dispatch && !verified
+        sent = sent || did_dispatch
+        let binding = app_scope.binding_changed
+        had_binding = had_binding || binding
+        let changed = binding || (did_dispatch && !probe) || curr_resolved || loaded
         // Keep UIKit's one tap per frame and tab ownership rules. Edits on
         // either side of that tap can run now, even for an unchanged binding.
         if settle == 0u32 && bx.rt.waiting_presses.len() > 0u64 {
@@ -756,7 +763,7 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
             if extra_inputs < UI_EXTRA_INPUT_PASSES && (next.text_evs is .Some(_) || next.ctrl_evs is .Some(_) ||
                 (!had_press && (next.page_tab == "" || next.page_tab == inp.shown_dest_id))) {
                 if ui_pop_waiting_press(mut bx.rt) is .Some(p) {
-                    if changed { ui_ios_recheck_owners(mut bx, inp, mut once_keys, draw) }
+                    if changed || did_dispatch { ui_ios_recheck_owners(mut bx, inp, mut once_keys, draw) }
                     if p.text_evs is .None && p.ctrl_evs is .None { had_press = true }
                     extra_inputs = extra_inputs + 1u32
                     cur_inp = ui_next_press_inputs(inp, mut bx.rt, p)
@@ -766,13 +773,20 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
             }
             bx.rt.needs_settle = true
         }
+        if probe && !changed {
+            verified = true
+            cur_inp = ui_inputs_again(inp, mut bx.rt)
+            rt_aim_inputs(bx.rt, mut cur_inp, win_handle, bx.host.win.height_pt)
+            continue
+        }
+        if probe { verified = true }
         if changed {
             if settle < 3u32 || (settle < 5u32 && ui_dev_giving(bx.rt)) {
                 cur_inp = ui_inputs_again(inp, mut bx.rt)
                 rt_aim_inputs(bx.rt, mut cur_inp, bx.host.win.handle, bx.host.win.height_pt)
                 continue
             }
-            bx.rt.needs_settle = true
+            exhausted = true; bx.rt.needs_settle = true
         }
         if retakes == 0u32 && settle < 5u32 && ui_dev_restore(mut bx.rt, final_plan, inp) {
             cur_inp = ui_inputs_again(inp, mut bx.rt)
@@ -782,6 +796,13 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
             cur_inp = ui_inputs_again(inp, mut bx.rt)
             rt_aim_inputs(bx.rt, mut cur_inp, bx.host.win.handle, bx.host.win.height_pt)
             continue
+        }
+        // Hash only a plan we can present. A binding and its redraw
+        // invalidate once, as does an update already announced by a peer.
+        if retakes == 0u32 && (!all_tile_wake || sent || had_binding) {
+            if ui_plan_commit(mut bx.rt.last_plan_hash, mut bx.rt.state_gen, final_plan, had_binding, state_changed) {
+                state_changed = true
+            }
         }
         ui_tune_async_batch(mut bx.rt)
         // In the background the app only takes its messages. The first frame back draws what they changed.
@@ -826,6 +847,7 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
         cur_inp = ui_inputs_again(inp, mut bx.rt)
         cur_inp.scroll_metrics = rt_build_scroll_metrics(bx.rt, bx.host.win.handle, bx.host.win.height_pt)
     }
+    ui_dev_step(mut bx.rt, bx.host.ctx, final_plan, animating, before_hash, sent, exhausted)
     // A message in the same poll can replace the sheet or save its changes.
     if discard_surface != 0u32 && discard_surface == bx.rt.sheet_surface &&
         final_plan.sheet.dirty && final_plan.sheet.dirty_policy is .AskDiscard {

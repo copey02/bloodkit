@@ -1,5 +1,71 @@
 namespace bloodkit
 
+/// Environment shared by every draw, including passes that consume no user input.
+@derive(Copy, Eq)
+pub struct UiScene {
+    pub platform: u32 = PLATFORM_MACOS
+    pub compact: bool = false
+    pub split_both: bool = false
+    pub viewport_w: f32 = 1100.0
+    pub viewport_h: f32 = 700.0
+    pub is_light_mode: bool = true
+    pub dynamic_type_scale: f32 = 1.0
+    pub is_rtl: bool = false
+    pub reduce_motion: bool = false
+    pub online: bool = true
+    pub cellular: bool = false
+    pub keyboard_h: f32 = 0.0
+}
+
+pub fn UiScene.read(inp: UiFrameInputs) -> UiScene {
+    UiScene { platform: inp.platform, compact: inp.is_compact, split_both: inp.is_split_showing_both,
+        viewport_w: inp.viewport_w, viewport_h: inp.viewport_h, is_light_mode: inp.is_light_mode,
+        dynamic_type_scale: inp.dynamic_type_scale, is_rtl: inp.is_rtl, reduce_motion: inp.reduce_motion,
+        online: inp.is_online, cellular: inp.is_on_cellular, keyboard_h: inp.keyboard_h }
+}
+
+pub fn UiScene.apply(scene: UiScene, mut inp: UiFrameInputs) {
+    inp.platform = scene.platform
+    inp.is_compact = scene.compact
+    inp.is_split_showing_both = scene.split_both
+    inp.viewport_w = scene.viewport_w
+    inp.viewport_h = scene.viewport_h
+    inp.is_light_mode = scene.is_light_mode
+    inp.dynamic_type_scale = scene.dynamic_type_scale
+    inp.is_rtl = scene.is_rtl
+    inp.reduce_motion = scene.reduce_motion
+    inp.is_online = scene.online
+    inp.is_on_cellular = scene.cellular
+    inp.keyboard_h = scene.keyboard_h
+}
+
+pub struct NetRule {
+    pub url: str
+    pub key: str = ""
+    pub status: u32
+    pub body: str = ""
+    pub latency_ms: u64 = 0u64
+    pub retry_after_ms: i64 = -1i64
+    pub error: str = ""
+}
+
+pub struct UiNetDeadline {
+    pub due: u64
+    pub order: u64
+    pub result: NetResult
+}
+
+pub struct UiFrameOutcome {
+    pub converged: bool = false
+    pub passes: u64 = 0u64
+    pub draws: u64 = 0u64
+}
+
+pub struct UiAdvanceOutcome {
+    pub fired: u64 = 0u64
+    pub hit_limit: bool = false
+}
+
 /// All time is relative to epoch_s. Keychain calls bypass Effects, so inject
 /// env.keychain explicitly in tests of code that normally calls BkHost.
 pub struct UiMockEnv {
@@ -11,17 +77,26 @@ pub struct UiMockEnv {
     pub files: Map<str, str> = Map.new()
     pub defaults: Map<str, str> = Map.new()
     pub keychain: Map<str, str> = Map.new()
+    pub net_rules: Vec<NetRule> = Vec.new()
+    pub win_state: Option<str> = .None
+    pub load_rules: Map<str, str> = Map.new()
     pub http: Map<str, NetResult> = Map.new()
 }
 
 pub fn UiMockEnv.respond(mut env: UiMockEnv, url: str, status: u32, body: str) {
-    env.http.insert(url.clone(), NetResult { key: "", ok: status >= 200u32 && status < 300u32,
+    env.http.insert(url.clone(), NetResult { key: "", ok: status >= 200u32 && status < 400u32,
         status, body: body.clone(), error: "", from_cache: false })
+}
+
+priv fn sim_due(now: u64, delay: u64) -> u64 {
+    let max = 0xFFFFFFFFFFFFFFFFu64
+    if delay > max - now { max } else { now + delay }
 }
 
 pub struct UiSimTimer<M> {
     key: str
     due: u64
+    order: u64
     interval: u64
     msg: M
 }
@@ -31,6 +106,9 @@ pub struct UiSimTimer<M> {
 pub struct UiSim<M> {
     pub env: UiMockEnv
     pub cmds: Vec<UiEffectCmd> = Vec.new()
+    pub requests: Vec<(str, u64)> = Vec.new()
+    pub pending: Vec<UiNetDeadline> = Vec.new()
+    pub order: u64 = 0u64
     pub timers: Vec<UiSimTimer<M>> = Vec.new()
     pub history: Vec<UiUndoMsgEntry<M>> = Vec.new()
     pub cursor: u64 = 0u64
@@ -47,13 +125,18 @@ pub fn UiSim.exec<M: std.Clone + std.Storable>(mut sim: UiSim<M>, move fx: Effec
             next.storage.saves.push(DataSaveResult { key: c.a.clone(), ok, error: sim.env.save_error.clone() })
         } else if k == UI_FX_LOAD_DATA {
             let res = DataLoadResult { key: c.a.clone(), state: .Missing, text: "", error: "" }
-            if sim.env.files.get_cloned(c.b) is .Some(text) {
+            if sim.env.load_rules.get_cloned(c.b) is .Some(error) {
+                res.state = .Error
+                res.error = move error
+            } else if sim.env.files.get_cloned(c.b) is .Some(text) {
                 res.state = if text == "" { .Empty } else { .Ok }
                 res.text = move text
             }
             next.storage.reads.push(move res)
         } else if k == UI_FX_SAVE_JSON {
-            sim.env.files.insert(c.a.clone(), c.b.clone())
+            if sim.env.save_error == "" { sim.env.files.insert(c.a.clone(), c.b.clone()) }
+        } else if k == UI_FX_SAVE_WIN_STATE {
+            sim.env.win_state = .Some(c.a.clone())
         } else if k == UI_FX_DEFAULTS_SET {
             sim.env.defaults.insert(c.a.clone(), c.b.clone())
         } else if k == UI_FX_LOAD_JSON {
@@ -71,12 +154,35 @@ pub fn UiSim.exec<M: std.Clone + std.Storable>(mut sim: UiSim<M>, move fx: Effec
                     break
                 }
             }
+            for i in 0..sim.pending.len() {
+                if sim.pending[i].result.key == c.a {
+                    let _ = sim.pending.remove(i) ?? return
+                    break
+                }
+            }
             if k != UI_FX_NET_CANCEL {
+                sim.requests.push((c.a.clone(), sim.env.now_ms))
                 let res = NetResult { key: "", ok: false, status: 0u32, body: "", error: "unscripted URL", from_cache: false }
-                if !sim.env.online { res.error = "offline" }
-                else if sim.env.http.get_cloned(c.b) is .Some(reply) { res = move reply }
+                let delay = 0u64
+                if sim.env.http.get_cloned(c.b) is .Some(reply) { res = move reply }
+                for i in 0..sim.env.net_rules.len() {
+                    if sim.env.net_rules[i].url != c.b { continue }
+                    if sim.env.net_rules[i].key != "" && sim.env.net_rules[i].key != c.a { continue }
+                    let rule = sim.env.net_rules.remove(i) ?? return
+                    delay = rule.latency_ms
+                    res.status = rule.status
+                    res.error = move rule.error
+                    res.ok = rule.status >= 200u32 && rule.status < 400u32 && res.error == ""
+                    res.body = move rule.body
+                    res.retry_after_ms = rule.retry_after_ms
+                    break
+                }
                 res.key = c.a.clone()
-                next.net_results.push(move res)
+                if delay == 0u64 { sim.deliver(move res, mut next) }
+                else {
+                    sim.order = sim.order + 1u64
+                    sim.pending.push(UiNetDeadline { due: sim_due(sim.env.now_ms, delay), order: sim.order, result: move res })
+                }
             }
         } else if k == UI_FX_UNDO {
             sim.history.truncate(sim.cursor)
@@ -96,7 +202,8 @@ pub fn UiSim.exec<M: std.Clone + std.Storable>(mut sim: UiSim<M>, move fx: Effec
                 }
             }
             if k == UI_FX_TIMER_AFTER || k == UI_FX_REPEAT_EVERY {
-                sim.timers.push(UiSimTimer { key: c.a.clone(), due: sim.env.now_ms + c.u.to_u64(),
+                sim.order = sim.order + 1u64
+                sim.timers.push(UiSimTimer { order: sim.order, key: c.a.clone(), due: sim_due(sim.env.now_ms, c.u.to_u64()),
                     interval: if repeat { c.u.to_u64() } else { 0u64 }, msg: fx.msgs[c.msg_idx_a.to_u64()].clone() })
             }
         }
@@ -104,7 +211,18 @@ pub fn UiSim.exec<M: std.Clone + std.Storable>(mut sim: UiSim<M>, move fx: Effec
     }
 }
 
+fn UiSim.deliver<M>(sim: UiSim<M>, move res: NetResult, mut inp: UiFrameInputs) {
+    if !sim.env.online {
+        res = NetResult { key: res.key.clone(), ok: false, status: 0u32, body: "", error: "offline", from_cache: false }
+    }
+    inp.net_results.push(move res)
+}
+
 pub struct UiTestHarness<D, W, M> {
+    pub scene: UiScene = UiScene {}
+    previous: UiScene = UiScene {}
+    pub outcome: UiFrameOutcome = UiFrameOutcome {}
+    pub advance_limit: u64 = 10000u64
     pub data: D
     pub win: W
     pub plan: UiPlan
@@ -112,6 +230,7 @@ pub struct UiTestHarness<D, W, M> {
     pub platform: u32 = PLATFORM_MACOS
     pub compact: bool = false
     pub in_background: bool = false
+    started: bool = false
     rev: u32 = 0u32
     draw: fn(mut D, mut W, mut App<M>) -> ()
     on: fn(mut D, mut W, move M, mut Effects<M>) -> ()
@@ -127,31 +246,43 @@ pub fn UiTestHarness.new<D, W, M: std.Clone + std.Storable>(
 pub fn UiTestHarness.start<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
     let inp = UiFrameInputs.empty()
     inp.is_startup = true
+    if !h.started { inp.win_state_loaded = h.sim.env.win_state.clone(); h.started = true }
     h.frame(move inp)
 }
 
 pub fn UiTestHarness.frame<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, move inp: UiFrameInputs) {
-    h.pump(move inp, .None)
+    let supplied = UiScene.read(inp)
+    if supplied != (UiScene {}) { h.scene = supplied }
+    let _ = h.pump(move inp, .None)
 }
 
-fn UiTestHarness.pump<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, move inp: UiFrameInputs, move msg: Option<M>) {
+pub fn UiTestHarness.pump<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, move inp: UiFrameInputs, move msg: Option<M>) -> UiFrameOutcome {
+    // Preserve the original platform, compact and env.online setters for existing tests.
+    if h.platform != h.previous.platform { h.scene.platform = h.platform }
+    if h.compact != h.previous.compact { h.scene.compact = h.compact }
+    if h.sim.env.online != h.previous.online { h.scene.online = h.sim.env.online }
+    h.platform = h.scene.platform
+    h.compact = h.scene.compact
+    h.sim.env.online = h.scene.online
+    h.previous = h.scene
+    h.outcome = UiFrameOutcome {}
     let q = UiMsgQueue.new<M>()
     if msg is .Some(m) { q.ready.push(move m) }
     let keys: Set<str> = Set.new()
     let clock = h.sim.env.clock.clone()
     clock.now_s = h.sim.env.epoch_s + h.sim.env.now_ms.to_f64() / 1000.0
-    for pass in 0..8 {
+    for pass in 0..8u64 {
+        h.outcome.passes = pass + 1u64
+        h.outcome.draws = pass + 1u64
         inp.clock = clock.clone()
-        inp.is_online = h.sim.env.online
-        inp.platform = h.platform
-        inp.is_compact = h.compact
+        h.scene.apply(mut inp)
         inp.in_background = h.in_background
         inp.shown_dest_id = h.plan.active_dest_id.clone()
         let app = App.new<M>(move inp)
         let draw_fn = h.draw; draw_fn(mut h.data, mut h.win, mut app)
         let pending = ui_input_messages(mut q, mut keys, mut app)
         h.plan = move app.plan
-        if !app.binding_changed && pending.len() == 0u64 { return }
+        if !app.binding_changed && pending.len() == 0u64 { h.outcome.converged = true; return h.outcome.clone() }
         inp = UiFrameInputs.empty()
         while pending.pop_front() is .Some(m) {
             let fx = Effects.with_clock<M>(clock.clone())
@@ -159,53 +290,74 @@ fn UiTestHarness.pump<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D,
             h.sim.exec(move fx, mut inp)
         }
     }
-    assert(false)
+    h.outcome.clone()
 }
 
 /// Fire in deadline order, breaking ties by insertion order. A callback
 /// can cancel or replace the next tick before the clock advances again.
-pub fn UiTestHarness.advance<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, ms: u64) {
-    let end = h.sim.env.now_ms + ms
-    let fired = 0u64
+pub fn UiTestHarness.advance<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, ms: u64) -> UiAdvanceOutcome {
+    let end = sim_due(h.sim.env.now_ms, ms)
+    let result = UiAdvanceOutcome {}
     loop {
-        let idx = h.sim.timers.len()
+        let idx = 0u64
+        let order = 0u64
         let due = end
+        let network = false
         for i in 0..h.sim.timers.len() {
-            let at = h.sim.timers[i].due
-            if at < due || (at == due && idx == h.sim.timers.len()) { due = at; idx = i }
+            let t = h.sim.timers[i]
+            if t.due < due || (t.due == due && (order == 0u64 || t.order < order)) {
+                due = t.due; idx = i; order = t.order
+            }
         }
-        if idx == h.sim.timers.len() { break }
-        fired = fired + 1u64
-        assert(fired <= 10000u64)
+        for i in 0..h.sim.pending.len() {
+            let t = h.sim.pending[i]
+            if t.due < due || (t.due == due && (order == 0u64 || t.order < order)) {
+                due = t.due; idx = i; order = t.order; network = true
+            }
+        }
+        if order == 0u64 { break }
+        if result.fired >= h.advance_limit { result.hit_limit = true; return result }
+        result.fired = result.fired + 1u64
         h.sim.env.now_ms = due
-        let timer = h.sim.timers[idx].clone()
-        if timer.interval == 0u64 {
-            let _ = h.sim.timers.remove(idx) ?? return
-        } else { h.sim.timers[idx].due = due + timer.interval }
-        h.pump(UiFrameInputs.empty(), .Some(move timer.msg))
+        if network {
+            let deadline = h.sim.pending.remove(idx) ?? return result
+            let inp = UiFrameInputs.empty()
+            if h.scene.online != h.previous.online { h.sim.env.online = h.scene.online }
+            h.sim.deliver(move deadline.result, mut inp)
+            h.frame(move inp)
+        } else {
+            let timer = h.sim.timers[idx].clone()
+            if timer.interval == 0u64 || due == 0xFFFFFFFFFFFFFFFFu64 {
+                let _ = h.sim.timers.remove(idx) ?? return result
+            } else { h.sim.timers[idx].due = sim_due(due, timer.interval) }
+            let _ = h.pump(UiFrameInputs.empty(), .Some(move timer.msg))
+        }
+        if !h.outcome.converged { result.hit_limit = true; return result }
     }
     h.sim.env.now_ms = end
     h.frame(UiFrameInputs.empty())
+    result.hit_limit = !h.outcome.converged
+    result
 }
 
 pub fn UiTestHarness.undo<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
     assert(h.sim.cursor > 0u64)
     h.sim.cursor = h.sim.cursor - 1u64
     let m = h.sim.history[h.sim.cursor].undo_msg.clone()
-    h.pump(UiFrameInputs.empty(), .Some(move m))
+    let _ = h.pump(UiFrameInputs.empty(), .Some(move m))
 }
 
 pub fn UiTestHarness.redo<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
     assert(h.sim.cursor < h.sim.history.len())
     let m = h.sim.history[h.sim.cursor].redo_msg.clone()
     h.sim.cursor = h.sim.cursor + 1u64
-    h.pump(UiFrameInputs.empty(), .Some(move m))
+    let _ = h.pump(UiFrameInputs.empty(), .Some(move m))
 }
 
 pub fn UiTestHarness.accept<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>) {
     let answer = std.mem.take(mut h.sim.answer)
     assert(answer is .Some(_))
-    h.pump(UiFrameInputs.empty(), move answer)
+    let _ = h.pump(UiFrameInputs.empty(), move answer)
 }
 
 pub fn UiTestHarness.tap<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, id: str) {
@@ -332,4 +484,76 @@ pub fn UiTestHarness.assert_sheet_open<D, W, M>(h: UiTestHarness<D, W, M>, id: s
 
 pub fn UiTestHarness.assert_notice<D, W, M>(h: UiTestHarness<D, W, M>, text: str) needs { std.test.Asserts } {
     std.test.assert_msg(h.sim.notice == text, "Expected notice '${text}', got '${h.sim.notice}'")
+}
+
+/// A session owns one shared Data, clock, file store and timers. Replies,
+/// prompts, undo and drafts stay with their window when focus changes.
+pub struct UiChaosWindow<W, M> {
+    win: W
+    rev: u32 = 0u32
+    plan: UiPlan = UiPlan.new()
+    scene: UiScene = UiScene {}
+    pending: Vec<UiNetDeadline> = Vec.new()
+    history: Vec<UiUndoMsgEntry<M>> = Vec.new()
+    cursor: u64 = 0u64
+    notice: str = ""
+    answer: Option<M> = .None
+}
+
+pub struct UiChaosSession<D, W, M> {
+    pub active: UiTestHarness<D, W, M>
+    pub others: Vec<UiChaosWindow<W, M>> = Vec.new()
+    pub closed: bool = false
+    init_win: fn() -> W
+}
+
+pub fn UiChaosSession.new<D, W, M: std.Clone + std.Storable>(
+    move active: UiTestHarness<D, W, M>, init_win: fn() -> W
+) -> UiChaosSession<D, W, M> {
+    UiChaosSession { active, init_win }
+}
+
+pub fn UiChaosSession.focus<D, W: std.Storable, M: std.Clone + std.Storable>(mut s: UiChaosSession<D, W, M>, i: u64) {
+    std.mem.swap(mut s.active.rev, mut s.others[i].rev)
+    std.mem.swap(mut s.active.win, mut s.others[i].win)
+    std.mem.swap(mut s.active.scene, mut s.others[i].scene)
+    std.mem.swap(mut s.active.plan, mut s.others[i].plan)
+    std.mem.swap(mut s.active.sim.pending, mut s.others[i].pending)
+    std.mem.swap(mut s.active.sim.history, mut s.others[i].history)
+    std.mem.swap(mut s.active.sim.cursor, mut s.others[i].cursor)
+    std.mem.swap(mut s.active.sim.notice, mut s.others[i].notice)
+    std.mem.swap(mut s.active.sim.answer, mut s.others[i].answer)
+    for k in 0..s.active.sim.pending.len() {
+        if s.active.sim.pending[k].due < s.active.sim.env.now_ms { s.active.sim.pending[k].due = s.active.sim.env.now_ms }
+    }
+    s.active.frame(UiFrameInputs.empty())
+}
+
+pub fn UiChaosSession.reopen<D, W: std.Storable, M: std.Clone + std.Storable>(mut s: UiChaosSession<D, W, M>) {
+    let init = s.init_win
+    if s.closed {
+        s.closed = false
+        s.active.start()
+    } else {
+        s.others.push(UiChaosWindow { win: init(), scene: s.active.scene })
+        s.focus(s.others.len() - 1u64)
+    }
+}
+
+pub fn UiChaosSession.close<D, W: std.Storable, M: std.Clone + std.Storable>(mut s: UiChaosSession<D, W, M>) {
+    if s.others.len() > 0u64 {
+        s.focus(s.others.len() - 1u64)
+        s.others.truncate(s.others.len() - 1u64)
+        return
+    }
+    let init = s.init_win
+    s.active.win = init()
+    s.active.rev = 0u32
+    s.active.plan = UiPlan.new()
+    s.active.sim.answer = .None
+    s.active.sim.notice = ""
+    s.active.sim.pending.clear()
+    s.active.sim.history.clear()
+    s.active.sim.cursor = 0u64
+    s.closed = true
 }

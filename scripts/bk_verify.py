@@ -43,6 +43,7 @@ def env_for_tools():
     extra = os.path.expanduser("~/.blood/bin") + ":/opt/homebrew/bin"
     env["PATH"] = extra + (":" + path if path else "")
     env.setdefault("BLOOD_NO_VERDICT_CACHE", env.get("BLOOD_NO_VERDICT_CACHE", ""))
+    env["BK_TRACE_DX_CHILD"] = "1"  # this process records the run once, with everything its children found
     return env
 
 
@@ -71,7 +72,15 @@ def collect_stage_inputs(root, app_dir, stage, mode):
                 parts.append(str(p.relative_to(root)) + ":" + sha256(p.read_bytes()))
             except OSError:
                 pass
-    for extra in ("vendor/bloodkit/VERSION", "vendor/bloodkit/package.blood", "bloodkit/VERSION", "bloodkit/package.blood"):
+    # BloodKit itself: an app may edit its vendored copy, and a stale pass would hide what that broke.
+    for folder in ("vendor/bloodkit", "bloodkit"):
+        for base, dirs, names in os.walk(root / folder):
+            dirs[:] = sorted(d for d in dirs if d not in ("build", ".build", ".blood"))
+            for name in sorted(names):
+                if name == "VERSION" or name.endswith((".blood", ".m", ".h", ".inc", ".metal", ".in")):
+                    p = Path(base, name)
+                    parts.append(str(p.relative_to(root)) + ":" + file_digest(p))
+    for extra in ("bk.json", "ui_spec.json", f"{app_dir or '.'}/ui_spec.json"):
         p = root / extra
         if p.is_file():
             parts.append(extra + ":" + file_digest(p))
@@ -87,7 +96,7 @@ def collect_stage_inputs(root, app_dir, stage, mode):
             parts.append(f"blood:{blood}:{st.st_size}:{st.st_mtime_ns}")
         except OSError:
             pass
-    for tool in ("bk_lint.py", "diagnostics.py", "audit.sh", "look-mac.sh", "bk_dev_ctl.py"):
+    for tool in ("bk_lint.py", "diagnostics.py", "bk_diag.py", "store_audit.py", "bk_plan.py", "audit.sh", "look-mac.sh", "bk_dev_ctl.py"):
         p = root / "scripts" / tool
         if not p.is_file():
             p = SCRIPTS / tool
@@ -172,10 +181,21 @@ def run_command(cmd, cwd, timeout, env, log_path):
         return (None if timed_out else proc.returncode), out, (time.monotonic() - started) * 1000.0, timed_out
 
 
+WORKSPACE = None  # set by main
+
+
+def relative(text):
+    """`text` without the workspace's own path, which is nobody's business and wastes the verdict's bytes."""
+    root = WORKSPACE or find_root()
+    for prefix in sorted({str(root), os.path.realpath(root), os.path.abspath(root)}, key=len, reverse=True):
+        text = text.replace(prefix + os.sep, "").replace(prefix, ".")
+    home = os.path.expanduser("~")
+    return text.replace(home + os.sep, "~" + os.sep) if len(home) > 1 else text
+
+
 def make_finding(stage, rule, message, file=None, line=None, column=None, fix="", severity="error", extra=None):
-    file_text = str(file) if file else ""
-    if file_text.startswith(str(Path.cwd())):
-        file_text = file_text
+    file_text = relative(str(file)) if file else ""
+    message, fix = relative(message or ""), relative(fix or "")
     at = f"{file_text}:{line}:{column}" if file_text and line else (file_text or stage)
     msg = (message or "").strip().replace("\n", " ")
     finding = {
@@ -225,10 +245,17 @@ def parse_type(out, root):
         items = list(diag.blood(obj, "blood.check"))
     except Exception:
         items = []
+    try:
+        import bk_diag
+        bk_diag.enrich_all(items, root=root)
+    except Exception:
+        pass
     for d in items:
+        # Edits and suggestions go to the full report only; the verdict drops "data".
+        extra = {k: d[k] for k in ("edits", "suggestions", "receiver", "related", "hint") if d.get(k)}
         findings.append(make_finding("type", d.get("code", "type"), d.get("message", ""),
                                      d.get("file"), d.get("line"), d.get("column"),
-                                     d.get("fix") or "", d.get("severity", "error")))
+                                     d.get("fix") or "", d.get("severity", "error"), extra or None))
     if not obj.get("ok", False) and not findings:
         for raw in obj.get("diagnostics", []):
             text = str(raw)
@@ -280,8 +307,9 @@ def _lexical_lint_findings(root, target):
                 if t[after:after + 1] != ["=>"]:
                     uses.add(v)
     out = []
+    funcs = bl.functions(parsed)
     for path, source in files.items():
-        for d in bl.scan(path, source, parsed[path], uses, symbols):
+        for d in bl.scan(path, source, parsed[path], uses, symbols, funcs):
             sev = d.get("severity", "error")
             if sev not in ("error", "warning"):
                 continue
@@ -289,6 +317,28 @@ def _lexical_lint_findings(root, target):
                                     d.get("file"), d.get("line"), d.get("column"),
                                     d.get("fix") or "", sev))
     return out
+
+
+def _store_findings(root, app_dir, strict):
+    """`bk audit --store` on the sources: offline, and a few milliseconds."""
+    import store_audit
+    if not (root / app_dir / "src").is_dir():
+        return []
+    result = store_audit.run(argparse.Namespace(
+        root=str(root), app=app_dir, bundle=None, platform="ios", icon=None, privacy_manifest=None))
+    return [make_finding("lint", f["rule"], f["detail"], f["path"], f["line"], 1 if f["line"] else None, f["fix"],
+                         f["severity"])
+            for f in result["findings"] if f["severity"] == "error" or strict and f["severity"] == "warning"]
+
+
+def _plan_findings(root, app_dir, strict):
+    for path in (root / app_dir / "ui_spec.json", root / "ui_spec.json"):
+        if path.is_file():
+            import bk_plan
+            _, items = bk_plan.analyse(str(path), strict=strict)
+            return [make_finding("lint", d["code"], d["message"], path, d["line"], d["column"], d["fix"])
+                    for d in items if d["severity"] == "error"]
+    return []
 
 
 def stage_lint(root, plan, args, env, deadline, logs):
@@ -300,7 +350,16 @@ def stage_lint(root, plan, args, env, deadline, logs):
         lexical = _lexical_lint_findings(root, target)
     except Exception:
         lexical = []
-    blocking_lex = [f for f in lexical if args.strict or f["sev"] == "error"]
+    for gate in (_store_findings, _plan_findings):
+        try:
+            lexical += gate(root, target, args.strict)
+        except Exception:
+            pass
+    def blocks(finding):
+        return finding["sev"] == "error" or args.strict and not finding["rule"].startswith(
+            ("bk/draw-loop", "bk/draw-sort", "bk/draw-scan"))
+
+    blocking_lex = [f for f in lexical if blocks(f)]
     if blocking_lex:
         return "fail", (time.monotonic() - started) * 1000.0, blocking_lex, None
     cmd = ["blood", "lint", "--json", target]
@@ -327,7 +386,7 @@ def stage_lint(root, plan, args, env, deadline, logs):
                                      d.get("file"), d.get("line"), d.get("column"),
                                      d.get("fix") or "", sev))
     findings.extend(lexical)
-    blocking = [f for f in findings if args.strict or f["sev"] == "error"]
+    blocking = [f for f in findings if blocks(f)]
     if blocking:
         return "fail", (time.monotonic() - started) * 1000.0, blocking, None
     if rc not in (0, 1) and not findings:
@@ -594,6 +653,7 @@ def main(argv=None):
         return 2 if exc.code else 0
     mode = "full" if args.full else "fast"
     root = find_root()
+    globals()["WORKSPACE"] = root
     try:
         plan = verify_plan.plan([] if args.stage else verify_plan.changed_paths(root, args.since),
                                 root, mode, args.stage, args.app)
@@ -747,6 +807,14 @@ def main(argv=None):
         "stage_keys": stage_keys, "budget_ms": budget_ms,
     }
     write_full_report(root, full_report)
+    try:
+        import trace_dx
+        trace_dx.command("verify", [dict(f.get("data") or {}, code=f["rule"], message=f["msg"], stage=f["stage"],
+                                         severity=f["sev"], fix=f["fix"]) for f in all_findings],
+                         ok, str(root), elapsed, mode)
+        trace_dx.vendor(plan.get("changed", []), str(root))
+    except ImportError:
+        pass
     encoded = encode_verdict(verdict)
     if args.json:
         sys.stdout.buffer.write(encoded + b"\n")

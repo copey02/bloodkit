@@ -75,6 +75,11 @@ ${ICON_PLIST}
 </plist>
 EOF
 
+# documents from bk.json, when build-mac.sh says whose app this is
+if [[ -n "${BK_PLIST_APP:-}" && -f "${BK_PLIST_ROOT:-}/bk.json" ]]; then
+  /usr/bin/python3 -I -B "$(dirname "$0")/bk_app.py" plist "$BK_PLIST_ROOT" mac "$BK_PLIST_APP" "$CONTENTS/Info.plist"
+fi
+
 if [[ -n "$ACCENT" ]]; then
   "$(dirname "$0")/accent-color.sh" "$ACCENT" macosx "$MACOS_MIN" "$RES_DIR" "$CONTENTS/Info.plist"
 fi

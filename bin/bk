@@ -57,11 +57,13 @@ examples/rows100k. For another app, give --app or --entry, and with it --name an
 Options: --app DIR, --entry PKG.main, --name NAME, --bundle-id ID, --accent RRGGBB[,DARK_RRGGBB], --out-dir DIR,
          --small (smaller Blood code, but hot numeric loops can be much slower)
          --bloodkit DIR (build with the BloodKit clone in DIR. The app's own files stay as they are)
+         --profile (print how long each stage of the build took)
 Only ios: --sim (the default), --device, --display-name NAME, --icon FILE (a PNG, or a .icon from Icon Composer)
           --background-audio (declare the audio background mode)
           --version X.Y, --build N (1.0 and 1 without them), --entitlements FILE
           --framework NAME (link another Apple framework), --resource PATH (a file or folder for the bundle);
           both can repeat
+          --privacy-manifest FILE (merge your privacy plist with BloodKit's required API reasons)
   bk run ios [--udid UDID]   Use a specific iOS simulator. See 'bk doctor' for booted simulator IDs.
   bk run mac --background    Build and launch without stealing focus (BK_BACKGROUND=1, open -g -n --args --bk-background)
 With --device, 'bk run' only builds: Xcode's devicectl installs the app on a device.
@@ -99,6 +101,10 @@ app's messages are handled, but no effect is carried out: nothing is saved, load
   --notes   also contrast that Apple's own colours have
 The exit code is 0 without faults, 1 with some, and 2 if the audit could not run. In the BloodKit repository the app is
 examples/rows100k unless you name another one: bk audit --app examples/log
+
+bk audit --store [--strict] [--bundle APP] [--platform ios|mac] [--app DIR] [--json]
+checks instead what App Store Connect would refuse: missing usage descriptions, the privacy manifest, the icon,
+private API, cleartext URLs and hardcoded secrets. It only reads files, so it needs no compiler or Xcode.
 EOF
         archive) cat <<'EOF' ;;
 Usage: bk archive ios --version X.Y --build N --icon FILE [options]
@@ -126,6 +132,26 @@ These options require --export or --upload and are never implied:
   --allow-provisioning-updates  can create or update certificates and profiles in your developer account
   --auth-key-path FILE --auth-key-id ID --auth-issuer-id UUID
       Give all three together for an App Store Connect API key. With a key, only redacted Xcode errors are shown.
+EOF
+        mcp) cat <<'EOF' ;;
+Usage: bk mcp [--platform mac|ios] [--app PACKAGE]
+A Model Context Protocol server on stdin and stdout with five tools: bk_observe, bk_act, bk_verify, bk_screenshot and
+bk_lookup. For hosts without a shell; with one, the bk commands cost fewer tokens. Example host entry:
+  {"command": "./bin/bk", "args": ["mcp"]}
+EOF
+        plan) cat <<'EOF' ;;
+Usage: bk plan check [ui_spec.json] [--json] [--strict] [--code] [--app DIR]
+Checks the plan of an app before it is written: destinations, sheets, entities, state and effects, without geometry.
+No ui_spec.json means nothing to check (exit 0). --code also compares it with src/. Exit codes: 0, 1 findings, 2 usage.
+EOF
+        trace-dx) cat <<'EOF' ;;
+Usage: bk trace-dx on [--capture-queries] | off | status | path | clear | export --anonymized FILE
+An opt-in, local-only record of what failed and what was searched for. Off until you turn it on; nothing leaves this
+Mac. DO_NOT_TRACK=1 and BK_TRACE_DX=0 keep it off.
+EOF
+        dx-report) cat <<'EOF' ;;
+Usage: bk dx-report [--since 14d|all] [--top N] [--json] [--anonymized] [--write-regressions DIR [--apply]]
+Ranks where the work recorded by 'bk trace-dx' got stuck, and can turn it into test cases.
 EOF
         api) echo "Usage: bk api [index | show Type.member ...] (try p.virtual_list)" ;;
         lint) echo "Usage: bk lint [--json] [--strict] [--app DIR | DIR]" ;;
@@ -180,7 +206,7 @@ Usage: bk <command> [arguments]
   bk a11y | inspect | act           See and drive the app that 'bk dev' runs, without taking the focus
   bk run <mac|ios>                  Release build, then start the app
   bk look <mac|ios>                 One picture of the app in light and dark, and more sizes
-  bk audit                          Find layout and accessibility faults, without a window or simulator
+  bk audit [--store]                Find layout and accessibility faults, or what the App Store would refuse
   bk build <mac|ios>                Release build
   bk archive ios                    Make an .xcarchive, optionally export or upload (experimental)
   bk api [show p.virtual_list]      List declarative members or show signatures
@@ -190,6 +216,9 @@ Usage: bk <command> [arguments]
   bk test [--vm] [--all]            Type check and app unit tests (app-scoped in generated apps)
   bk check [--sweep]                Every check that opens no window: types, tests, native code, shaders
   bk verify [--json]                Cheap changed-path tiers, cached, one compact verdict
+  bk plan check                     Validate ui_spec.json before writing the app
+  bk mcp                            Five tools over stdio for hosts without a shell
+  bk trace-dx | dx-report           Opt-in local record of friction, and its ranking
   bk doctor                         Check Blood, Xcode, SDKs and simulators, with a fix for each problem
   bk shaders                        Compile the Metal shaders again
   bk version                        Versions of BloodKit and Blood
@@ -393,6 +422,7 @@ cmd_build() {
         check_clone "$verb"; check_git_shaders
     fi
 
+    export BK_WORKSPACE_ROOT="${copy:-$ROOT}"  # where bk.json is
     cmd=("$SCRIPTS/$script")
     if [[ "$platform" == "ios" ]]; then cmd+=(--bloodkit-dir "$KIT"); fi
     # Without this it would go beside the scripts
@@ -405,7 +435,15 @@ cmd_build() {
             || die "$ROOT has no bk.json. It names the app: see 'bk $verb --help', or give --app, --name and --bundle-id."
         ask_bk_app settings "$ROOT" "$platform" "${copy:-$ROOT}" ${own_app:+"$own_app"} || exit 1
         [[ -n "$own_app" || "${ANSWER[0]:-}" == --app ]] || die "$ROOT/scripts/run-$platform.sh names no --app. Give one to 'bk $verb $platform'."
-        cmd+=(${ANSWER[@]+"${ANSWER[@]}"})
+        if [[ "$verb" == look ]]; then  # the pictures don't depend on it, and look-ios.sh takes no such option
+            local i kept=()
+            for ((i = 0; i < ${#ANSWER[@]}; i++)); do
+                if [[ "${ANSWER[i]}" == --privacy-manifest ]]; then i=$((i + 1)); else kept+=("${ANSWER[i]}"); fi
+            done
+            cmd+=(${kept[@]+"${kept[@]}"})
+        else
+            cmd+=(${ANSWER[@]+"${ANSWER[@]}"})
+        fi
     fi
     if [[ -n "$copy" ]]; then cd "$copy"; fi  # blood takes the workspace that it is in
     if [[ "$verb" == "run" && "$platform$device" == "ios1" ]]; then
@@ -435,8 +473,24 @@ cmd_build() {
     exec "${cmd[@]}" ${args[@]+"${args[@]}"}  # last, so they win over the ones above
 }
 
+cmd_audit_store() {  # reads files only: no compiler and no Xcode
+    local arg previous="" args=()
+    find_workspace || die "no workspace.blood in this folder or above it."
+    for arg in "$@"; do
+        if [[ "$arg" != --store ]]; then
+            if [[ "$previous" == --app && -d "$arg" ]]; then arg="$(cd "$arg" && pwd -P)"; fi
+            args+=("$arg")
+        fi
+        previous="$arg"
+    done
+    local tool="$ROOT/scripts/store_audit.py"
+    if [[ ! -f "$tool" ]]; then tool="$BK_HOME/scripts/store_audit.py"; fi
+    exec /usr/bin/python3 -X utf8 -B "$tool" --root "$ROOT" ${args[@]+"${args[@]}"}
+}
+
 cmd_audit() {
     local arg flag="" own_app="" args=()
+    case " $* " in *" --store "*) cmd_audit_store "$@" ;; esac
     for arg in "$@"; do
         if [[ -n "$flag" ]]; then own_app="$arg"; flag=""; continue; fi
         case "$arg" in
@@ -679,6 +733,7 @@ case "$CMD" in
     -h|--help|help) help_for "${1:-}"; exit ;;
     --version) CMD=version ;;
     api|lint|new|dev|inspect|a11y|act|build|run|look|audit|archive|test|check|doctor|shaders|version|recipe|verify) ;;
+    mcp|plan|trace-dx|dx-report) ;;
     *) misuse "there is no command '$CMD'." ;;
 esac
 if [[ "$CMD" == "check" ]]; then
@@ -708,6 +763,12 @@ case "$CMD" in
     recipe)
         find_workspace || true
         exec /usr/bin/python3 -B "$BK_HOME/scripts/bk_recipe.py" "$@" ;;
+    mcp)
+        find_workspace || die "no workspace.blood in this folder or above it."
+        exec /usr/bin/python3 -X utf8 -B "$BK_HOME/scripts/bk_mcp.py" --root "$ROOT" "$@" ;;
+    plan) exec /usr/bin/python3 -X utf8 -B "$BK_HOME/scripts/bk_plan.py" "$@" ;;
+    trace-dx) exec /usr/bin/python3 -X utf8 -B "$BK_HOME/scripts/trace_dx.py" "$@" ;;
+    dx-report) exec /usr/bin/python3 -X utf8 -B "$BK_HOME/scripts/trace_dx.py" report "$@" ;;
     verify)
         export BK_VERIFY_WORKSPACE="$PWD"
         exec /usr/bin/python3 -S -B "$BK_HOME/scripts/bk_verify.py" "$@" ;;

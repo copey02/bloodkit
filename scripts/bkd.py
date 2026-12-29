@@ -2,14 +2,16 @@
 """Resident background daemon for bkclient.
 
 Keeps workspace / git metadata and compiler version resident, invalidating
-git metadata whenever .git/HEAD or .git/index changes.  Fast commands
-(`version`, `settings`) are answered in-process; other commands stream
-stdout/stderr and the exit code from the workspace's legacy bin/bk.
+git metadata whenever .git/HEAD or .git/index changes.  `version`, `settings`,
+`inspect`, `a11y`, `act`, `api`, `recipe` and `plan` are answered in-process;
+other commands stream stdout/stderr and the exit code from the workspace's
+bin/bk.  An in-process command sees the client's folder and environment.
 """
 from __future__ import annotations
 
 import argparse
-import errno
+import contextlib
+import io
 import json
 import os
 import re
@@ -21,6 +23,91 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+CONTROL = ("inspect", "a11y", "act")
+# These print, so they take turns to own sys.stdout.
+PRINTING = ("api", "recipe", "plan")
+PRINT_LOCK = threading.Lock()
+
+
+def workspace_root(cwd: str) -> str | None:
+    p = Path(cwd)
+    return next((str(d) for d in (p, *p.parents) if (d / "workspace.blood").exists()), None)
+
+
+def exit_code(value) -> int:
+    return value if isinstance(value, int) else 0 if value is None else 1
+
+
+def run_control(argv: list[str], cwd: str, env: dict[str, str]) -> tuple[int, str, str] | None:
+    """(code, stdout, stderr), or None when bin/bk has to answer."""
+    root = workspace_root(cwd)
+    if root is None or (argv[0] == "act" and argv[1:2] not in (["tap"], ["type"], ["scroll"])):
+        return None
+    import bk_dev_ctl
+    words = argv[:2] if argv[0] == "act" else argv[:1]
+    try:
+        return 0, bk_dev_ctl.run(words + ["--root", root] + argv[len(words):], root, env), ""
+    except bk_dev_ctl.Failed as e:
+        return 1, "", f"bk: {e}\n"
+    except bk_dev_ctl.Usage as e:
+        return 2, "", str(e)
+
+
+def run_printing(argv: list[str], cwd: str, env: dict[str, str]) -> tuple[int, str, str] | None:
+    command, args = argv[0], argv[1:]
+    if command == "api":
+        root = workspace_root(cwd)
+        # An app that takes BloodKit from Git keeps it where only bin/bk looks.
+        kit = root and next((k for k in ("bloodkit", "vendor/bloodkit/bloodkit", "vendor/bloodkit")
+                             if os.path.isfile(os.path.join(root, k, "package.blood"))), None)
+        if not kit:
+            return None
+    out, err = io.StringIO(), io.StringIO()
+    with PRINT_LOCK, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        import trace_dx
+        trace_dx.ENVIRON = env
+        try:
+            if command == "api":
+                import bk_api
+                path = os.path.expanduser("~/.blood/bin") + ":/opt/homebrew/bin:" + env.get("PATH", "")
+                code = bk_api.main(args, root, os.path.join(root, kit), dict(env, PATH=path))
+            elif command == "recipe":
+                import bk_recipe
+                code = bk_recipe.main(args, cwd, env)
+            else:
+                import bk_plan
+                here = os.getcwd()
+                os.chdir(cwd)
+                try:
+                    code = bk_plan.main(args)
+                finally:
+                    os.chdir(here)
+        except SystemExit as e:
+            if isinstance(e.code, str):
+                err.write(e.code + "\n")
+            code = exit_code(e.code)
+        finally:
+            trace_dx.ENVIRON = None
+    return exit_code(code), out.getvalue(), err.getvalue()
+
+
+def answer_inprocess(conn: socket.socket, argv: list[str], cwd: str, env: dict[str, str]) -> bool:
+    if argv[0] not in CONTROL + PRINTING or any(a in ("-h", "--help") for a in argv):
+        return False
+    result = (run_control if argv[0] in CONTROL else run_printing)(argv, cwd, env)
+    if result is None:
+        return False
+    code, out, err = result
+    if out:
+        send_frame(conn, {"t": "o", "d": out})
+    if err:
+        send_frame(conn, {"t": "e", "d": err})
+    send_frame(conn, {"t": "x", "c": code})
+    return True
 
 
 def send_frame(conn: socket.socket, obj: dict) -> None:
@@ -307,6 +394,9 @@ def main() -> int:
                 send_frame(conn, {"t": "x", "c": 2})
                 return
             cmd = argv[0]
+            # The client's environment alone, so BK_DEV_DIR and friends mean what they meant there.
+            if answer_inprocess(conn, argv, cwd, req.get("env") or env):
+                return
             ws.perhaps_refresh()
             if cmd == "__quit__":
                 try:
@@ -330,8 +420,6 @@ def main() -> int:
                     send_frame(conn, {"t": "o", "d": " ".join(a) + "\n"})
                     send_frame(conn, {"t": "x", "c": 0})
                     return
-            # fast dev-control dispatch: dev-state / inspect / act / a11y can be
-            # layered onto the resident state; fall back to bin/bk for now.
             fallback = ws.legacy_bk()
             stream_command(conn, cwd, argv, env, fallback)
         except Exception as e:  # noqa: BLE001

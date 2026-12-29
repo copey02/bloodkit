@@ -70,9 +70,85 @@ def arguments(tokens, pairs, start):
         yield "".join(tokens[first:stop])
 
 
-def scan(path, source, parsed, uses, symbols):
+# Heuristics about cost: reported as warnings, but they fail neither `--strict` nor `bk verify`.
+ADVISORY = {"bk/draw-loop", "bk/draw-sort", "bk/draw-scan"}
+SHORTHAND = re.compile(r"(?<![$\\])\$([A-Za-z_]\w*)(?=\.[A-Za-z_]|\[|\()")
+BRACED = re.compile(r"\$\{(?:[^{}]|\{[^{}]*\})*\}")
+
+
+def _header_end(tokens, pairs, i):
+    """The `{` that opens a loop body."""
+    while i < len(tokens) and tokens[i] != "{":
+        i = pairs.get(i, i) + 1
+    return i
+
+
+def _data_loop(tokens, pairs, i):
+    head = tokens[i + 1:_header_end(tokens, pairs, i + 1)]
+    return any(t == "." and head[k + 1:k + 2] in (["len"], ["items"]) for k, t in enumerate(head))
+
+
+def functions(parsed):
+    """Cross-file table: what each app function loops over, sorts and calls."""
+    table = {}
+    for tokens, _, pairs in parsed.values():
+        for i, t in enumerate(tokens):
+            if t != "fn" or i + 2 >= len(tokens):
+                continue
+            method = tokens[i + 2] == "."
+            at = i + 3 if method else i + 1
+            if at >= len(tokens):
+                continue
+            name, k = tokens[at], at + 1
+            while k < len(tokens) and tokens[k] != "(":
+                k += 1
+            if k not in pairs:
+                continue
+            body = pairs[k] + 1
+            while body < len(tokens) and tokens[body] != "{":
+                body = pairs.get(body, body) + 1
+            if body not in pairs or name == "draw":
+                continue
+            info = {"method": method, "loop": False, "sort": False, "calls": set()}
+            for j in range(body + 1, pairs[body]):
+                if tokens[j] in ("for", "while") and _data_loop(tokens, pairs, j):
+                    info["loop"] = True
+                elif tokens[j + 1:j + 2] == ["("]:
+                    if tokens[j] in ("sort", "sort_by") and tokens[j - 1] == ".":
+                        info["sort"] = True
+                    else:
+                        info["calls"].add((tokens[j], tokens[j - 1] == "."))
+            table[name] = info
+    return table
+
+
+def reaches(table, name, method, depth=3, seen=()):
+    """"sort", "scan" or None for work reachable through local calls."""
+    info = table.get(name)
+    if not info or info["method"] != method or name in seen:
+        return None
+    if info["sort"]:
+        return "sort"
+    found = "scan" if info["loop"] else None
+    if depth > 1:
+        for callee, dotted in info["calls"]:
+            below = reaches(table, callee, dotted, depth - 1, (*seen, name))
+            if below == "sort":
+                return "sort"
+            found = found or below
+    return found
+
+
+def scan(path, source, parsed, uses, symbols, funcs=None):
     t, offsets, pairs = parsed
     scopes, seen, draw = [], set(), -1
+    funcs = functions({path: parsed}) if funcs is None else funcs
+    start_draw, memoized, reported = -1, -1, set()
+    lines = source.split("\n")
+
+    def allowed(rule):
+        line = source.count("\n", 0, offsets[i])
+        return any(f"bk-lint: allow {rule}" in text for text in lines[max(0, line - 1):line + 1])
 
     def warn(rule, message, fix):
         offset = offsets[i]
@@ -88,6 +164,32 @@ def scan(path, source, parsed, uses, symbols):
         if t[i:i+2] == ["fn", "draw"]:
             body = pairs.get(i + 2, i) + 1
             draw = pairs.get(body, -1)
+            start_draw = body
+        if method.startswith('"') and not (i and t[i-1] == "r" and offsets[i-1] + 1 == offsets[i]):
+            hit = SHORTHAND.search(BRACED.sub(lambda m: " " * len(m[0]), method))
+            if hit:
+                full = re.match(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", method[hit.start(1):])[0]
+                yield warn("interp-shorthand", f'"${hit[1]}" interpolates `{hit[1]}` only; the rest is literal text',
+                           f"Write ${{{full}}}")
+        # `Derived.ensure(key, { => ... })` only computes on a miss.
+        if method == "ensure" and t[i-1:i] == ["."] and i + 1 in pairs:
+            memoized = max(memoized, pairs[i+1])
+        if start_draw < i < draw and i > memoized:
+            finding = None
+            if method in ("for", "while") and _data_loop(t, pairs, i):
+                finding = ("draw-loop", "Data-sized loop runs on every draw",
+                           "Compute it in `on`, or memoize with Derived.ensure")
+            elif t[i+1:i+2] == ["("] and method in ("sort", "sort_by") and t[i-1] == ".":
+                finding = ("draw-sort", "Sort runs on every draw", "Sort in `on`, or memoize with Derived.ensure")
+            elif t[i+1:i+2] == ["("]:
+                work = reaches(funcs, method, t[i-1] == ".")
+                if work and method not in reported:
+                    reported.add(method)
+                    what = "sorts" if work == "sort" else "loops over your data"
+                    finding = ("draw-sort" if work == "sort" else "draw-scan", f"`{method}` {what} on every draw",
+                               f"Memoize `{method}` with Derived.ensure, or compute it in `on`")
+            if finding and not allowed(finding[0]):
+                yield warn(*finding)
         if t[i:i+2] == ["enum", "Msg"] and i+2 in pairs:
             for variant in arguments(t, pairs, i+2):
                 name = variant.partition("(")[0]
@@ -104,7 +206,7 @@ def scan(path, source, parsed, uses, symbols):
         first = args[0] if args else ""
         if method in IDS and first.startswith('"'):
             key = (scopes[-1][0] if scopes else None, first)
-            if "${" in first:
+            if re.search(r"(?<!\$)\$[\w{]", first):
                 if method not in ("detail", "pushed_page") and (method in CONTAINERS or method.endswith(("list", "collection"))):
                     yield warn("unstable-id", f"Interpolated {method} ID {first}", "Use a stable container ID")
             elif key in seen:
@@ -187,14 +289,21 @@ def main():
                     after = pairs.get(j+1, j) + 1 if t[j+1:j+2] == ["("] else j+1
                     if t[after:after+1] != ["=>"]:
                         uses.add(v)
+        funcs = functions(parsed)
         for path, source in files.items():
-            findings.extend(scan(path, source, parsed[path], uses, symbols))
+            findings.extend(scan(path, source, parsed[path], uses, symbols, funcs))
         blocking = {"error", "warning"} if args.strict else {"error"}
         stages.append(dict(name="lint " + str(root),
-                           ok=not any(d["severity"] in blocking for d in findings[start:])))
+                           ok=not any(d["severity"] in blocking and d["code"] not in ADVISORY
+                                      for d in findings[start:])))
     if not roots:
         findings.append(diagnostic("lint", "no-package", "Specify an app directory with --app"))
     status = int(not roots or any(not stage["ok"] for stage in stages))
+    try:
+        import trace_dx
+        trace_dx.command("lint", findings, status == 0)
+    except ImportError:
+        pass
     if args.json:
         report("lint", stages, findings, status)
     for d in findings:

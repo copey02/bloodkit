@@ -108,29 +108,62 @@ void bk_dev_state_write(const uint8_t *json, size_t len) {
     if (!ready) ready = dev_replace("ready", NULL, 0);
 }
 
+// All calls run on the UI thread. The host owns the bytes until the next
+// publish for the same handle, including while a different window is busy.
+typedef struct {
+    uint64_t handle, sequence;
+    NSData *tree, *outline, *routes, *scroll;
+    NSString *act;
+    BOOL act_shows, busy;
+    int act_frames;
+    double act_began;
+} BKDevWindow;
+static BKDevWindow g_windows[32];
+static uint64_t g_sequence;
+static NSData *g_steps[32];
+static uint64_t g_next_step;
+
+static NSString *dev_id(BKDevWindow *w) {
+    return [NSString stringWithFormat:@"w%llu", (unsigned long long)w->handle];
+}
+
 void bk_dev_log(const uint8_t *line, size_t len) {
+    if (len > 8 && !memcmp(line, "BK_STEP ", 8)) {
+        g_steps[g_next_step++ % 32] = [NSData dataWithBytes:line + 8 length:len - 8];
+        return;
+    }
     fprintf(stderr, "%.*s\n", (int)len, (const char *)line);
 }
 
-// --- bk inspect, bk a11y, bk act ---
-
-// What the last frame showed, as the Blood side wrote it (`dev_publish`).
-static NSData *g_tree, *g_outline, *g_routes, *g_scroll;
-static uint64_t g_handle;
-// The `bk act` that waits for the frame that heard it.
-static NSString *g_act;
-static BOOL g_act_shows;
-static int g_act_frames; // drawn for it, also those on the way to rest
-static double g_act_began;
+static NSData *dev_timeline(NSString *window, BOOL wasted) {
+    uint64_t first = g_next_step > 32 ? g_next_step - 32 : 0;
+    NSString *start = [NSString stringWithFormat:@"{\"capacity\":32,\"dropped\":%llu,\"steps\":[", (unsigned long long)first];
+    NSMutableData *out = [[start dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    BOOL comma = NO;
+    for (uint64_t i = first; i < g_next_step; i++) {
+        NSData *bytes = g_steps[i % 32];
+        if (window || wasted) {
+            NSDictionary *step = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
+            if (window && ![step[@"window"] isEqual:window]) continue;
+            if (wasted && ![step[@"wasted"] boolValue]) continue;
+        }
+        if (comma) [out appendBytes:"," length:1];
+        [out appendData:bytes];
+        comma = YES;
+    }
+    [out appendBytes:"]}" length:2];
+    return out;
+}
 
 /// `res` is one line of JSON and then what was asked for, as it is.
-static void dev_answer(NSString *rid, NSString *error, NSData *body) {
+static void dev_reply(BKDevWindow *w, NSString *rid, NSString *error, NSData *body) {
 #if TARGET_OS_IPHONE
     BOOL active = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
 #else
     BOOL active = NSApp.isActive || NSApp.keyWindow != nil; // must never come from `bk act`
 #endif
-    NSMutableDictionary *head = [@{ @"id" : rid, @"ok" : @(!error), @"active" : @(active), @"frames" : @(g_act_frames) } mutableCopy];
+    NSMutableDictionary *head = [@{ @"id" : rid, @"ok" : @(!error), @"active" : @(active), @"frames" : @(w ? w->act_frames : 0) } mutableCopy];
+    if (w) head[@"window"] = dev_id(w);
     if (error) head[@"error"] = error;
     NSMutableData *out = [[NSJSONSerialization dataWithJSONObject:head options:0 error:NULL] mutableCopy];
     [out appendBytes:"\n" length:1];
@@ -138,23 +171,61 @@ static void dev_answer(NSString *rid, NSString *error, NSData *body) {
     dev_replace("res", out.bytes, out.length);
 }
 
+static void dev_answer(NSString *rid, NSString *error, NSData *body) {
+    dev_reply(NULL, rid, error, body);
+}
+
+static void dev_prune(void) {
+    for (unsigned i = 0; i < 32; i++) {
+        BKDevWindow *w = &g_windows[i];
+        if (!w->handle || bk_slot_get(w->handle)) continue;
+        if (w->act) dev_reply(w, w->act, @"window closed before the next frame", nil);
+        *w = (BKDevWindow){0};
+    }
+}
+
+static BKDevWindow *dev_window(uint64_t handle, BOOL create) {
+    BKDevWindow *empty = NULL;
+    if (!handle) return NULL;
+    for (unsigned i = 0; i < 32; i++) {
+        BKDevWindow *w = &g_windows[i];
+        if (w->handle == handle) return w;
+        if (!w->handle && !empty) empty = w;
+    }
+    if (!create || !empty) return NULL;
+    empty->handle = handle;
+    empty->sequence = ++g_sequence;
+    return empty;
+}
+
 void bk_dev_publish(uint64_t handle, uint32_t busy, const uint8_t *tree, size_t tree_len, const uint8_t *outline, size_t outline_len,
                     const uint8_t *routes, size_t routes_len) {
-    g_handle = handle;
+    BKDevWindow *w = dev_window(handle, NO);
+    if (!w) {
+        dev_prune();
+        w = dev_window(handle, YES);
+        if (!w) return;
+    }
+    w->busy = busy != 0;
     if (tree_len) { // else it is as before
-        g_tree = [NSData dataWithBytes:tree length:tree_len];
-        g_outline = [NSData dataWithBytes:outline length:outline_len];
-        g_routes = [NSData dataWithBytes:routes length:routes_len];
+        w->tree = [NSData dataWithBytes:tree length:tree_len];
+        w->outline = [NSData dataWithBytes:outline length:outline_len];
+        w->routes = [NSData dataWithBytes:routes length:routes_len];
     }
     // An app that never rests must not keep the answer for ever.
-    if (!g_act || (++g_act_frames < 10 && busy)) return;
-    dev_answer(g_act, nil, g_act_shows ? g_outline : nil);
-    g_act = nil;
+    if (!w->act || (++w->act_frames < 10 && busy)) return;
+    dev_reply(w, w->act, nil, w->act_shows ? w->outline : nil);
+    w->act = nil;
 }
 
 uint32_t bk_dev_scroll_take(uint8_t *out, size_t cap) {
-    NSData *d = g_scroll;
-    g_scroll = nil;
+    uint64_t handle;
+    if (cap < sizeof handle) return 0;
+    memcpy(&handle, out, sizeof handle);
+    BKDevWindow *w = dev_window(handle, NO);
+    if (!w) return 0;
+    NSData *d = w->scroll;
+    w->scroll = nil;
     if (!d || d.length > cap) return 0u;
     memcpy(out, d.bytes, d.length);
     return (uint32_t)d.length;
@@ -166,8 +237,8 @@ static NSString *dev_text(NSDictionary *from, NSString *key) {
 }
 
 /// Finds what `target` names, by its ref or by the app's id. Returns what is wrong, or nil.
-static NSString *dev_find(NSString *target, NSString *verb, NSDictionary **found) {
-    NSArray<NSDictionary *> *routes = g_routes ? [NSJSONSerialization JSONObjectWithData:g_routes options:0 error:NULL] : nil;
+static NSString *dev_find(BKDevWindow *w, NSString *target, NSString *verb, NSDictionary **found) {
+    NSArray<NSDictionary *> *routes = w->routes ? [NSJSONSerialization JSONObjectWithData:w->routes options:0 error:NULL] : nil;
     NSMutableArray<NSDictionary *> *hits = [NSMutableArray array];
     NSDictionary *other = nil;
     for (NSDictionary *r in routes) {
@@ -191,20 +262,20 @@ static NSString *dev_find(NSString *target, NSString *verb, NSDictionary **found
 }
 
 /// Puts the input among the events of the window, where VoiceOver's and the keyboard's go too. Nothing becomes active or key.
-static NSString *dev_act(NSString *rid, NSDictionary *req) {
-    if (g_act && CACurrentMediaTime() - g_act_began < 2.0) return @"the app still works on another bk act";
-    BkWindowSlot *slot = bk_slot_get(g_handle);
+static NSString *dev_act(BKDevWindow *w, NSString *rid, NSDictionary *req) {
+    if (w->act && CACurrentMediaTime() - w->act_began < 2.0) return @"the app still works on another bk act";
+    BkWindowSlot *slot = bk_slot_get(w->handle);
     if (!slot) return @"the app has no window";
     NSString *verb = dev_text(req, @"verb"), *target = dev_text(req, @"target");
     if ([verb isEqual:@"scroll"]) {
-        NSArray *lists = [[NSJSONSerialization JSONObjectWithData:g_tree options:0 error:NULL] valueForKeyPath:@"lists.id"];
+        NSArray *lists = [[NSJSONSerialization JSONObjectWithData:w->tree options:0 error:NULL] valueForKeyPath:@"lists.id"];
         if (![lists containsObject:target]) return [NSString stringWithFormat:@"no list on screen has the id \"%@\"", target];
         NSNumber *row = req[@"row"], *by = req[@"by"];
         if (![row isKindOfClass:NSNumber.class] || ![by isKindOfClass:NSNumber.class]) return @"scroll needs a row or a distance";
-        g_scroll = [NSJSONSerialization dataWithJSONObject:@{ @"id" : target, @"row" : @(row.longLongValue), @"by" : by } options:0 error:NULL];
+        w->scroll = [NSJSONSerialization dataWithJSONObject:@{ @"id" : target, @"row" : @(row.longLongValue), @"by" : by } options:0 error:NULL];
     } else {
         NSDictionary *r = nil;
-        NSString *error = dev_find(target, verb, &r);
+        NSString *error = dev_find(w, target, verb, &r);
         if (error) return error;
         BkEvent ev = {0};
         ev.kind = [r[@"kind"] unsignedIntValue];
@@ -226,11 +297,11 @@ static NSString *dev_act(NSString *rid, NSDictionary *req) {
         }
         bk_slot_push_event(slot, ev);
     }
-    g_act = rid;
-    g_act_shows = [req[@"show"] isEqual:@YES];
-    g_act_frames = 0;
-    g_act_began = CACurrentMediaTime();
-    bk_app_wake_window(g_handle);
+    w->act = rid;
+    w->act_shows = [req[@"show"] isEqual:@YES];
+    w->act_frames = 0;
+    w->act_began = CACurrentMediaTime();
+    bk_app_wake_window(w->handle);
     return nil;
 }
 
@@ -245,24 +316,73 @@ static void dev_request(void) {
     NSDictionary *req = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
     if (![req isKindOfClass:NSDictionary.class]) return;
     NSString *rid = dev_text(req, @"id"), *op = dev_text(req, @"op"), *error = nil;
-    if (!g_tree) error = @"the app has drawn nothing yet";
-    else if ([op isEqual:@"inspect"]) return dev_answer(rid, nil, g_tree);
-    else if ([op isEqual:@"a11y"]) return dev_answer(rid, nil, g_outline);
-    else if ([op isEqual:@"act"]) error = dev_act(rid, req); // the frame answers
+    dev_prune();
+    // The file protocol accepts both JSON fields and /op?window=... paths.
+    NSURLComponents *url = [NSURLComponents componentsWithString:op];
+    NSMutableDictionary *args = [req mutableCopy];
+    for (NSURLQueryItem *item in url.queryItems) if (item.value) args[item.name] = item.value;
+    op = [url.path hasPrefix:@"/"] ? [url.path substringFromIndex:1] : url.path;
+    NSString *selector = dev_text(args, @"window");
+    BOOL all = [selector isEqual:@"all"];
+    BOOL listing = [op isEqual:@"windows"];
+    BOOL timeline = [op isEqual:@"timeline"];
+    BOOL inspect = [op isEqual:@"inspect"], outline = [op isEqual:@"a11y"];
+    if (all && [op isEqual:@"act"]) return dev_answer(rid, @"act requires one window", nil);
+    NSMutableArray *entries = [NSMutableArray array];
+    BKDevWindow *chosen = NULL;
+    int best = -1;
+    for (unsigned i = 0; i < 32; i++) {
+        BKDevWindow *w = &g_windows[i];
+        if (!w->tree) continue;
+        BkWindowSlot *slot = bk_slot_get(w->handle);
+        if (!slot || slot->style_mode == BK_WIN_HEADLESS) continue;
+        BOOL settings = slot->style_mode == BK_WIN_SETTINGS;
+        BOOL panel = slot->style_mode == BK_WIN_FLOATING_PANEL || slot->style_mode == BK_WIN_OVERLAY_HUD;
+        BOOL key = slot->window.isKeyWindow;
+#if TARGET_OS_IPHONE
+        BOOL main = key;
+#else
+        BOOL main = slot->window.isMainWindow;
+#endif
+        NSDictionary *tree = [NSJSONSerialization JSONObjectWithData:w->tree options:0 error:NULL];
+        BOOL sheet = dev_text(tree, @"sheet").length > 0;
+        if (listing || all) {
+            NSMutableDictionary *info = [@{@"id":dev_id(w), @"key":@(key), @"main":@(main), @"busy":@(w->busy),
+                @"kind":settings ? @"settings" : panel ? @"panel" : @"document",
+                @"page":dev_text(tree, @"page"), @"sheet":dev_text(tree, @"sheet")} mutableCopy];
+            if (inspect && tree) info[@"tree"] = tree;
+            if (outline) info[@"outline"] = [[NSString alloc] initWithData:w->outline encoding:NSUTF8StringEncoding] ?: @"";
+            [entries addObject:info];
+            continue;
+        }
+        if (selector.length && ![selector isEqual:dev_id(w)] &&
+            !([selector isEqual:@"main"] && !settings && !panel) &&
+            !([selector isEqual:@"settings"] && settings) && !([selector isEqual:@"sheet"] && sheet)) continue;
+        int score = key ? 4 : main ? 3 : (!settings && !panel) ? 2 : 1;
+        if (score > best || (score == best && w->sequence < chosen->sequence)) { chosen = w; best = score; }
+    }
+    if (listing || (all && (inspect || outline)))
+        return dev_answer(rid, nil, [NSJSONSerialization dataWithJSONObject:@{@"windows":entries} options:0 error:NULL]);
+    if (timeline && (chosen || all || !selector.length))
+        return dev_answer(rid, nil, dev_timeline(chosen ? dev_id(chosen) : nil, [args[@"wasted"] boolValue]));
+    if (!chosen) error = selector.length ? @"no such window" : @"the app has drawn nothing yet";
+    else if (inspect) return dev_reply(chosen, rid, nil, chosen->tree);
+    else if (outline) return dev_reply(chosen, rid, nil, chosen->outline);
+    else if ([op isEqual:@"act"]) error = dev_act(chosen, rid, req);
     else error = @"this app doesn't know that request. Restart bk dev";
-    if (error) dev_answer(rid, error, nil);
+    if (error) dev_reply(chosen, rid, error, nil);
 }
 
 // --- The build error on top of the windows ---
 
 #if TARGET_OS_IPHONE
 typedef UIView BKDevView;
-typedef UIWindow BKDevWindow;
+typedef UIWindow BKDevNativeWindow;
 #define DEV_COLOR(r, g, b, a) [UIColor colorWithRed:(r) green:(g) blue:(b) alpha:(a)]
 #define DEV_FONT UIFont
 #else
 typedef NSView BKDevView;
-typedef NSWindow BKDevWindow;
+typedef NSWindow BKDevNativeWindow;
 #define DEV_COLOR(r, g, b, a) [NSColor colorWithSRGBRed:(r) green:(g) blue:(b) alpha:(a)]
 #define DEV_FONT NSFont
 #endif
@@ -443,8 +563,8 @@ static void dev_style_box(CALayer *layer, CGColorRef fill, CGColorRef line, CGFl
 }
 @end
 
-static NSArray<BKDevWindow *> *dev_windows(void) {
-    NSMutableArray<BKDevWindow *> *out = [NSMutableArray array];
+static NSArray<BKDevNativeWindow *> *dev_windows(void) {
+    NSMutableArray<BKDevNativeWindow *> *out = [NSMutableArray array];
 #if TARGET_OS_IPHONE
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
@@ -461,7 +581,7 @@ static NSArray<BKDevWindow *> *dev_windows(void) {
     return out;
 }
 
-static BKDevView *dev_root(BKDevWindow *win) {
+static BKDevView *dev_root(BKDevNativeWindow *win) {
 #if TARGET_OS_IPHONE
     return win;
 #else
@@ -472,7 +592,7 @@ static BKDevView *dev_root(BKDevWindow *win) {
 /// Puts the error on every window or takes it off. Called on each tick, so new windows and views put in front get it too.
 static void dev_show_error(void) {
     BOOL want = g_error.length > 0 && !g_dismissed;
-    for (BKDevWindow *win in dev_windows()) {
+    for (BKDevNativeWindow *win in dev_windows()) {
         BKDevView *root = dev_root(win);
         BKDevErrorView *view = nil;
         for (BKDevView *v in root.subviews) if ([v isKindOfClass:BKDevErrorView.class]) view = (BKDevErrorView *)v;
@@ -492,6 +612,7 @@ static void dev_show_error(void) {
 // --- The clock ---
 
 static void dev_tick(void) {
+    dev_prune();
     // dev.sh is gone, even if it could not say goodbye: a dev build has nothing to do without it.
     const char *loop = getenv("BK_DEV_PID");
     if (loop && atoi(loop) > 1 && kill((pid_t)atoi(loop), 0) != 0 && errno == ESRCH) _exit(0);
