@@ -1732,6 +1732,16 @@ pub struct MacSidebarListBuilder {
     pub menu_items: Vec<ContextMenuItem>
     pub strings: str
     pub fb_items: Vec<MacSidebarListFallbackItem>
+    /// Rows with `MSBL_IFLAG_PINNED` are cards above the list
+    pub cards: bool = false
+    /// Rows with `MSBL_IFLAG_DRAGGABLE` can be dragged
+    pub moves: bool = false
+    pub pinned_title: str = ""
+    pub unpin_label: str = ""
+    /// The button at the bottom, "" for none
+    pub footer_id: str = ""
+    pub footer_label: str = ""
+    pub footer_symbol: str = ""
 }
 
 pub struct MacSidebarListResult {
@@ -1743,6 +1753,8 @@ pub struct MacSidebarListResult {
     pub toggled_expanded: bool
     pub menu_item_id: u32
     pub menu_row_id: str
+    pub moved: Option<UiSidebarMove> = .None
+    pub footer_clicked: bool = false
 }
 
 priv fn msbl_push_str(mut sb: MacSidebarListBuilder, s: str) -> (u32, u32) {
@@ -1998,6 +2010,84 @@ pub fn mac_sidebar_list_tag(
     mac_sidebar_list_tag_ex(mut sb, section_id, id, dot_color, label, count, .None)
 }
 
+priv fn msbl_move(items: [MacSidebarListFallbackItem], p: MacSidebarPollC) -> Option<UiSidebarMove> {
+    let id = msbl_lookup_id(items, p.moved_id)
+    if (p.flags & MSBL_POLL_MOVED) == 0u32 || id.len() == 0u64 { return .None }
+    if p.move_kind == MSBL_MOVE_PIN { return .Some(UiSidebarMove { id: move id, target: .Pin(p.move_index) }) }
+    if p.move_kind == MSBL_MOVE_UNPIN { return .Some(UiSidebarMove { id: move id, target: .Unpin(p.move_index) }) }
+    let to = msbl_lookup_id(items, p.move_target_id)
+    if to.len() == 0u64 { return .None }
+    let target: SidebarDropTarget = if p.move_kind == MSBL_MOVE_BEFORE { .Before(to) }
+        else if p.move_kind == MSBL_MOVE_AFTER { .After(to) }
+        else if p.move_kind == MSBL_MOVE_INTO { .Into(to) }
+        else { return .None }
+    .Some(UiSidebarMove { id: move id, target: move target })
+}
+
+/// Gives the rows to the native sidebar of the Mac or the iPad, and asks it what was done there since.
+priv fn sidebar_list_sync(handle: u64, move sb: MacSidebarListBuilder) -> MacSidebarListResult needs { BkHost } {
+    let cfg = MacSidebarConfigC.zero()
+    cfg.flags = MSBL_ENABLED
+        | (if sb.light_mode { MSBL_LIGHT_MODE } else { 0u32 })
+        | (if sb.selected_hash != 0u32 { MSBL_HAS_SELECTION } else { 0u32 })
+        | (if sb.force_selection { MSBL_FORCE_SELECTION } else { 0u32 })
+        | (if sb.keep_focus { MSBL_KEEP_FOCUS } else { 0u32 })
+        | (if sb.cards { MSBL_CARDS } else { 0u32 })
+        | (if sb.moves { MSBL_MOVES } else { 0u32 })
+    cfg.selected_id = sb.selected_hash
+    cfg.bottom_inset = sb.bottom_inset
+    let title = sb.pinned_title.clone()
+    let (to, tl) = msbl_push_str(mut sb, title)
+    cfg.pin_title_off = to
+    cfg.pin_title_len = tl
+    let hint = sb.unpin_label.clone()
+    let (uo, ul) = msbl_push_str(mut sb, hint)
+    cfg.unpin_off = uo
+    cfg.unpin_len = ul
+    if sb.footer_id.len() > 0u64 {
+        cfg.footer_id = fnv1a_u32(sb.footer_id)
+        let label = sb.footer_label.clone()
+        let (lo, ll) = msbl_push_str(mut sb, label)
+        cfg.footer_label_off = lo
+        cfg.footer_label_len = ll
+        let symbol = sb.footer_symbol.clone()
+        let (so, sl) = msbl_push_str(mut sb, symbol)
+        cfg.footer_symbol_off = so
+        cfg.footer_symbol_len = sl
+    }
+    let cfgs: [MacSidebarConfigC; 1] = [cfg]
+    let str_b = std.bytes.of_str(sb.strings)
+    BkHost.mac_sidebar_sync(handle, cfgs, sb.items.view_of(), sb.menu_items.view_of(), str_b.view_of())
+
+    let pol: [MacSidebarPollC; 1] = [MacSidebarPollC.zero()]
+    BkHost.mac_sidebar_poll(handle, mut pol)
+    let pf = pol[0].flags
+    let sel_chg = (pf & MSBL_POLL_SELECTED) != 0u32
+    let tog_chg = (pf & MSBL_POLL_TOGGLED) != 0u32
+    let mnu_chg = (pf & MSBL_POLL_MENU) != 0u32
+    MacSidebarListResult {
+        hosted: (pf & MSBL_POLL_ACTIVE) != 0u32,
+        selection_changed: sel_chg,
+        selected_id: if sel_chg { msbl_lookup_id(sb.fb_items.view_of(), pol[0].selected_id) } else { "" },
+        section_toggled: tog_chg,
+        toggled_section_id: if tog_chg { msbl_lookup_id(sb.fb_items.view_of(), pol[0].toggled_id) } else { "" },
+        toggled_expanded: pol[0].toggled_expanded != 0u32,
+        menu_item_id: if mnu_chg { pol[0].menu_item_id } else { 0u32 },
+        menu_row_id: if mnu_chg { msbl_lookup_id(sb.fb_items.view_of(), pol[0].menu_row_id) } else { "" },
+        moved: msbl_move(sb.fb_items.view_of(), pol[0]),
+        footer_clicked: (pf & MSBL_POLL_FOOTER) != 0u32,
+    }
+}
+
+/// Takes the native sidebar away, on the iPad when the window gets too narrow for it.
+priv fn sidebar_list_hide(handle: u64) needs { BkHost } {
+    let cfg: [MacSidebarConfigC; 1] = [MacSidebarConfigC.zero()]
+    let empty_it: Vec<MacSidebarItemC> = Vec.new()
+    let empty_mn: Vec<ContextMenuItem> = Vec.new()
+    let empty_st: Vec<u8> = Vec.new()
+    BkHost.mac_sidebar_sync(handle, cfg, empty_it.view_of(), empty_mn.view_of(), empty_st.view_of())
+}
+
 /// Finishes and syncs the hosted macOS `NSOutlineView` (`.sourceList`).
 /// On live hosted split windows, punches the Metal cutout over `lay.sidebar`, syncs the
 /// outline view in 0.003 ms when unchanged, and returns any selection / collapse / context-menu event.
@@ -2013,36 +2103,7 @@ pub fn mac_sidebar_list_end(
             let sr = lay.sidebar
             ctx_add_cutout(mut ctx, Rect.new(sr.x, sr.y, sr.w + 1.0, sr.h), 0.0, 1.0)
         }
-        let fl: u32 = MSBL_ENABLED
-            | (if sb.light_mode { MSBL_LIGHT_MODE } else { 0u32 })
-            | (if sb.selected_hash != 0u32 { MSBL_HAS_SELECTION } else { 0u32 })
-            | (if sb.force_selection { MSBL_FORCE_SELECTION } else { 0u32 })
-            | (if sb.keep_focus { MSBL_KEEP_FOCUS } else { 0u32 })
-        let cfg: [MacSidebarConfigC; 1] = [MacSidebarConfigC {
-            flags: fl,
-            selected_id: sb.selected_hash,
-            bottom_inset: sb.bottom_inset,
-            pad: 0u32,
-        }]
-        let str_b = std.bytes.of_str(sb.strings)
-        BkHost.mac_sidebar_sync(ctx.handle, cfg, sb.items.view_of(), sb.menu_items.view_of(), str_b.view_of())
-
-        let pol: [MacSidebarPollC; 1] = [MacSidebarPollC.zero()]
-        BkHost.mac_sidebar_poll(ctx.handle, mut pol)
-        let pf = pol[0].flags
-        let sel_chg = (pf & MSBL_POLL_SELECTED) != 0u32
-        let tog_chg = (pf & MSBL_POLL_TOGGLED) != 0u32
-        let mnu_chg = (pf & MSBL_POLL_MENU) != 0u32
-        return MacSidebarListResult {
-            hosted: (pf & MSBL_POLL_ACTIVE) != 0u32,
-            selection_changed: sel_chg,
-            selected_id: if sel_chg { msbl_lookup_id(sb.fb_items.view_of(), pol[0].selected_id) } else { "" },
-            section_toggled: tog_chg,
-            toggled_section_id: if tog_chg { msbl_lookup_id(sb.fb_items.view_of(), pol[0].toggled_id) } else { "" },
-            toggled_expanded: pol[0].toggled_expanded != 0u32,
-            menu_item_id: if mnu_chg { pol[0].menu_item_id } else { 0u32 },
-            menu_row_id: if mnu_chg { msbl_lookup_id(sb.fb_items.view_of(), pol[0].menu_row_id) } else { "" },
-        }
+        return sidebar_list_sync(ctx.handle, sb.clone())
     }
 
     // Headless / drawn fallback: draw using BloodKit's sidebar primitives
@@ -2094,15 +2155,7 @@ pub fn mac_sidebar_list_end(
 }
 
 /// Hides the hosted macOS `NSOutlineView` sidebar (e.g. if an app switches to a custom drawn sidebar).
-pub fn mac_sidebar_list_disable(ctx: RenderContext) needs { BkHost } {
-    let cfg: [MacSidebarConfigC; 1] = [MacSidebarConfigC {
-        flags: 0u32, selected_id: 0u32, bottom_inset: 0.0, pad: 0u32,
-    }]
-    let empty_it: Vec<MacSidebarItemC> = Vec.new()
-    let empty_mn: Vec<ContextMenuItem> = Vec.new()
-    let empty_st: Vec<u8> = Vec.new()
-    BkHost.mac_sidebar_sync(ctx.handle, cfg, empty_it.view_of(), empty_mn.view_of(), empty_st.view_of())
-}
+pub fn mac_sidebar_list_disable(ctx: RenderContext) needs { BkHost } { sidebar_list_hide(ctx.handle) }
 
 // ----------------------------------------------------------------------------
 // Native AppKit Inspector Builders (Full-Height on macOS 27 / Floating on macOS 26)

@@ -14,11 +14,9 @@
 @implementation BKMacSidebarMenuEntry
 @end
 
-@interface BKMacSidebarNode : NSObject
-@property (nonatomic, assign) uint32_t itemId;
-@property (nonatomic, assign) uint32_t parentId;
-@property (nonatomic, assign) uint32_t kind; // BK_MSBL_ITEM_*
+@interface BKMacSidebarNode : BKSidebarItem
 @property (nonatomic, assign) BOOL expanded;
+@property (nonatomic, assign) BOOL appExpanded; // what the app last said of a folder
 @property (nonatomic, assign) BOOL collapsible;
 @property (nonatomic, assign) BOOL disabled;
 @property (nonatomic, assign) BOOL takesFiles; // BkMacSidebarItem.pad
@@ -28,16 +26,16 @@
 @property (nonatomic, copy) NSString *symbol;
 @property (nonatomic, strong) NSImage *picture;
 @property (nonatomic, copy) NSString *badge;
-@property (nonatomic, strong) NSMutableArray<BKMacSidebarNode *> *children;
 @property (nonatomic, strong) NSArray<BKMacSidebarMenuEntry *> *menuItems;
 @end
 @implementation BKMacSidebarNode
-- (instancetype)init {
-    self = [super init];
-    if (self) _children = [NSMutableArray array];
-    return self;
-}
 @end
+
+// Rows that are not the app's
+enum { BK_MSBL_ITEM_CARDS = 100, BK_MSBL_ITEM_SLOT = 101 };
+static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
+
+#include "sidebar_views.inc"
 
 @interface BKMacSourceListCellView : NSTableCellView
 @property (nonatomic, strong) NSTextField *badgeField;
@@ -68,6 +66,7 @@
 @interface BKMacSourceListOutlineView : NSOutlineView <NSSpringLoadingDestination>
 @property (nonatomic, weak) BKMacHostedSidebarManager *bkManager;
 @property (nonatomic, assign) uint32_t bkSpringId; // the row that is about to open under the drag
+@property (nonatomic, assign) BOOL bkTakesDrag;    // the manager has the drag, not the outline view
 @end
 
 @interface BKMacHostedSidebarManager ()
@@ -75,9 +74,49 @@
 - (BKMacSidebarNode *)nodeForDrag:(id<NSDraggingInfo>)info;
 - (BOOL)showsNode:(BKMacSidebarNode *)node;
 - (void)userPicksNode:(BKMacSidebarNode *)node;
+- (BKMacSidebarNode *)springNode:(id<NSDraggingInfo>)info;
+- (void)springOpen:(BKMacSidebarNode *)node;
+- (BOOL)keyDownInCards:(NSEvent *)event;
+- (BOOL)takesDrag:(id<NSDraggingInfo>)info;
+- (NSDragOperation)dragUpdated:(id<NSDraggingInfo>)info;
+- (void)dragLeft;
+- (BOOL)dragDropped:(id<NSDraggingInfo>)info;
+- (BOOL)takeFiles:(id<NSDraggingInfo>)info for:(BKMacSidebarNode *)node;
 @end
 
 @implementation BKMacSourceListOutlineView
+- (void)keyDown:(NSEvent *)event {
+    if (![self.bkManager keyDownInCards:event]) [super keyDown:event];
+}
+
+// A dragged row, and files over a card, are the manager's. All else is as AppKit has it
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
+    self.bkTakesDrag = [self.bkManager takesDrag:info];
+    return self.bkTakesDrag ? [self.bkManager dragUpdated:info] : [super draggingEntered:info];
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info {
+    BOOL takes = [self.bkManager takesDrag:info];
+    if (takes != self.bkTakesDrag) {
+        if (takes) [super draggingExited:info];
+        else [self.bkManager dragLeft];
+        self.bkTakesDrag = takes;
+        if (!takes) return [super draggingEntered:info];
+    }
+    return takes ? [self.bkManager dragUpdated:info] : [super draggingUpdated:info];
+}
+- (void)draggingExited:(id<NSDraggingInfo>)info {
+    if (self.bkTakesDrag) [self.bkManager dragLeft];
+    else [super draggingExited:info];
+    self.bkTakesDrag = NO;
+}
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)info { return self.bkTakesDrag || [super prepareForDragOperation:info]; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+    return self.bkTakesDrag ? [self.bkManager dragDropped:info] : [super performDragOperation:info];
+}
+- (void)concludeDragOperation:(id<NSDraggingInfo>)info {
+    if (!self.bkTakesDrag) [super concludeDragOperation:info];
+    self.bkTakesDrag = NO;
+}
 - (void)setFrameSize:(NSSize)size {
     [super setFrameSize:size];
     [self sizeLastColumnToFit];
@@ -91,10 +130,10 @@
     return [super menuForEvent:event];
 }
 
-// Files held over a row for a while open its page, to be dropped there, as folders do in Finder
+// Files held over a row for a while open its page, to be dropped there, and a row held over a closed folder opens that, as
+// in Finder
 - (NSSpringLoadingOptions)springLoadingUpdated:(id<NSDraggingInfo>)info {
-    BKMacSidebarNode *node = [self.bkManager nodeForDrag:info];
-    if (node && [self.bkManager showsNode:node]) node = nil;
+    BKMacSidebarNode *node = [self.bkManager springNode:info];
     if (node.itemId != self.bkSpringId) {
         self.bkSpringId = node.itemId;
         [info resetSpringLoading]; // the wait begins anew with each row
@@ -102,17 +141,19 @@
     return node ? NSSpringLoadingEnabled : NSSpringLoadingDisabled;
 }
 - (NSSpringLoadingOptions)springLoadingEntered:(id<NSDraggingInfo>)info {
-    BKMacSidebarNode *node = [self.bkManager nodeForDrag:info];
-    if (node && [self.bkManager showsNode:node]) node = nil;
+    BKMacSidebarNode *node = [self.bkManager springNode:info];
     self.bkSpringId = node.itemId;
     return node ? NSSpringLoadingEnabled : NSSpringLoadingDisabled;
 }
 - (void)springLoadingExited:(id<NSDraggingInfo>)info { (void)info; self.bkSpringId = 0u; }
 - (void)springLoadingActivated:(BOOL)activated draggingInfo:(id<NSDraggingInfo>)info {
-    BKMacSidebarNode *node = activated ? [self.bkManager nodeForDrag:info] : nil;
-    if (node) [self.bkManager userPicksNode:node];
+    BKMacSidebarNode *node = activated ? [self.bkManager springNode:info] : nil;
+    if (node) [self.bkManager springOpen:node];
 }
 - (void)springLoadingHighlightChanged:(id<NSDraggingInfo>)info { (void)info; } // the outline view already marks the row
+@end
+
+@interface BKMacHostedSidebarManager () <NSDraggingSource>
 @end
 
 @implementation BKMacHostedSidebarManager {
@@ -148,6 +189,34 @@
     NSData *_lastItemBytes;
     NSData *_lastMenuBytes;
     NSData *_lastStrBytes;
+
+    // Cards of the pinned rows, in the first row of the outline view
+    BOOL _cardsOn;
+    NSMutableArray<BKMacSidebarNode *> *_cards;
+    BKMacSidebarPinnedGridView *_grid;
+    BKMacSidebarNode *_pinsNode; // nil while there is no card
+
+    BKMacSidebarFooterView *_footer;
+    NSLayoutConstraint *_footerBottom;
+    uint32_t _footerId;
+    BOOL _dirtyFooter;
+
+    // A row that is dragged, see sidebar_drag.inc
+    BOOL _movesOn;
+    NSString *_unpinLabel;
+    BKMacSidebarNode *_dragged;
+    BKMacSidebarNode *_homeParent;
+    NSUInteger _homeIndex;
+    NSInteger _homeCard;           // its place among the cards, -1 when it is a row
+    BOOL _inGrid;                  // the pointer is on the cards
+    BKMacSidebarNode *_slotNode;
+    BOOL _slotShown;
+    BKMacSidebarNode *_into;       // the row it would be dropped on
+    BKMacSidebarSlotView *_ring;
+    BOOL _asCard;                  // the picture under the pointer is a card
+    NSPoint _grab;
+    __weak NSDraggingSession *_session;
+    NSMutableArray<NSArray<NSNumber *> *> *_moves; // item, kind, target and index of each, for the app to read
 }
 
 - (instancetype)initWithHandle:(uint64_t)handle canvas:(BKCanvasView *)canvas {
@@ -159,7 +228,20 @@
     _byId = [NSMutableDictionary dictionary];
     _expandedState = [NSMutableDictionary dictionary];
     _pictures = [NSMutableDictionary dictionary];
+    _cards = [NSMutableArray array];
+    _moves = [NSMutableArray array];
+    _homeCard = -1;
+    _slotNode = [[BKMacSidebarNode alloc] init];
+    _slotNode.kind = BK_MSBL_ITEM_SLOT;
     return self;
+}
+
+/// An outline view that can drag rows treats clicks differently, and one with rows of different heights measures them all.
+/// So AppKit hears only of what the app uses.
+- (BOOL)respondsToSelector:(SEL)sel {
+    if (sel == @selector(outlineView:pasteboardWriterForItem:)) return _movesOn;
+    if (sel == @selector(outlineView:heightOfRowByItem:)) return _cardsOn;
+    return [super respondsToSelector:sel];
 }
 
 - (BOOL)active { return _active; }
@@ -174,6 +256,14 @@
 
 - (void)shutdown {
     _active = NO;
+    _dragged = nil;
+    [_footer removeFromSuperview];
+    _footer = nil;
+    _footerBottom = nil;
+    _pinsNode = nil;
+    _grid = nil;
+    [_cards removeAllObjects];
+    [_moves removeAllObjects];
     if (_outlineView) {
         _outlineView.dataSource = nil;
         _outlineView.delegate = nil;
@@ -281,8 +371,126 @@
             _bottomConstraint,
         ]];
         _attachedHost = host;
+        [_footer removeFromSuperview];
+    }
+    [self placeFooter];
+}
+
+- (void)placeFooter {
+    NSView *host = _attachedHost;
+    if (_footerId == 0u || !host) {
+        [_footer removeFromSuperview];
+        _footer = nil;
+    } else {
+        if (!_footer) {
+            _footer = [[BKMacSidebarFooterView alloc] initWithFrame:NSZeroRect];
+            _footer.translatesAutoresizingMaskIntoConstraints = NO;
+            _footer.button.target = self;
+            _footer.button.action = @selector(onFooter:);
+        }
+        if (_footer.superview != host) {
+            [host addSubview:_footer];
+            _footerBottom = [_footer.bottomAnchor constraintEqualToAnchor:host.bottomAnchor];
+            [NSLayoutConstraint activateConstraints:@[
+                [_footer.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
+                [_footer.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
+                _footerBottom,
+            ]];
+        }
+        _footerBottom.constant = -(CGFloat)_bottomInset;
+    }
+    CGFloat below = (CGFloat)_bottomInset + (_footer ? 42.0 : 0.0);
+    if (_bottomConstraint && fabs(_bottomConstraint.constant + below) > 0.5) _bottomConstraint.constant = -below;
+}
+
+- (void)onFooter:(id)sender {
+    (void)sender;
+    _dirtyFooter = YES;
+    [self invalidateSyncCache];
+    [self pushEvent:BK_EV_WAKE a:0u b:0u c:0u]; // the app polls it
+}
+
+- (BKMacSidebarNode *)makePinsNode {
+    BKMacSidebarNode *n = [[BKMacSidebarNode alloc] init];
+    n.kind = BK_MSBL_ITEM_CARDS;
+    return n;
+}
+
+/// The row of the cards comes first, and only with a card in it.
+- (void)placePinsNode {
+    if (_pinsNode) [_roots removeObjectIdenticalTo:_pinsNode];
+    if (_cards.count == 0u) _pinsNode = nil;
+    else if (!_pinsNode) _pinsNode = [self makePinsNode];
+    if (_pinsNode) [_roots insertObject:_pinsNode atIndex:0u];
+}
+
+/// AppKit asks once, when it gets its data source and its delegate, what they can do.
+- (void)allowMoves:(BOOL)moves cards:(BOOL)cards {
+    if (_movesOn == moves && _cardsOn == cards) return;
+    _movesOn = moves;
+    _cardsOn = cards;
+    if (cards && !_grid) {
+        _grid = [[BKMacSidebarPinnedGridView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 200.0, 100.0)];
+        _grid.bkManager = self;
+    }
+    _suppressSelection = _suppressExpand = YES;
+    _outlineView.dataSource = nil;
+    _outlineView.delegate = nil;
+    _outlineView.dataSource = self;
+    _outlineView.delegate = self;
+    _suppressSelection = _suppressExpand = NO;
+    _outlineView.floatsGroupRows = !moves; // a heading that floats would lie over the places to drop on
+    [_outlineView unregisterDraggedTypes]; // new types would only be added
+    [_outlineView registerForDraggedTypes:moves ? @[NSPasteboardTypeFileURL, BKSidebarItemType] : @[NSPasteboardTypeFileURL]];
+    [_outlineView setDraggingSourceOperationMask:moves ? NSDragOperationMove : NSDragOperationNone forLocal:YES];
+    [_outlineView setDraggingSourceOperationMask:NSDragOperationNone forLocal:NO];
+}
+
+/// Shows `_roots` from scratch.
+- (void)showAllRows {
+    _suppressSelection = YES;
+    _suppressExpand = YES;
+    [_outlineView reloadData];
+    [self openRows:_roots];
+    _suppressExpand = NO;
+    _suppressSelection = NO;
+}
+
+- (void)openRows:(NSArray<BKMacSidebarNode *> *)list {
+    for (BKMacSidebarNode *n in list) {
+        BOOL section = n.kind == BK_MSBL_ITEM_SECTION;
+        if (!section && !bk_sidebar_is_folder(n)) continue;
+        if (n.expanded || (section && !n.collapsible)) {
+            [_outlineView expandItem:n];
+        } else {
+            [_outlineView collapseItem:n];
+        }
+        [self openRows:n.children];
     }
 }
+
+/// Opens and closes folders as the app has them, sliding.
+- (void)slideFolders:(NSArray<BKMacSidebarNode *> *)list {
+    for (BKMacSidebarNode *n in list) {
+        if (bk_sidebar_is_folder(n) && n.children.count > 0u && [_outlineView isItemExpanded:n] != n.expanded) {
+            _suppressExpand = _suppressSelection = YES;
+            NSOutlineView *ov = bk_reduce_motion_enabled() ? _outlineView : _outlineView.animator;
+            if (n.expanded) [ov expandItem:n]; else [ov collapseItem:n];
+            _suppressExpand = _suppressSelection = NO;
+            [self applySelectionId:_liveSelectedId];
+        }
+        [self slideFolders:n.children];
+    }
+}
+
+static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSNumber *> *out) {
+    for (BKMacSidebarNode *n in list) {
+        [out addObject:@(n.itemId)];
+        bk_sidebar_ids(n.children, out);
+    }
+}
+
+#include "sidebar_drag.inc"
 
 - (void)takeKeys {
     if (_outlineView.window && _outlineView.acceptsFirstResponder) [_outlineView.window makeFirstResponder:_outlineView];
@@ -381,22 +589,26 @@
 
 - (void)applySelectionId:(uint32_t)selId {
     if (!_outlineView) return;
-    if (selId == 0u) {
+    BKMacSidebarNode *target = selId != 0u ? _byId[@(selId)] : nil;
+    if (selId != 0u && !bk_sidebar_is_row(target)) return;
+    _grid.selectedId = selId;
+    // A card, or a row in a closed folder, leaves no row selected
+    NSInteger row = target ? [_outlineView rowForItem:target] : -1;
+    if (row < 0) {
         if (_outlineView.selectedRow >= 0) {
+            BOOL was = _suppressSelection;
             _suppressSelection = YES;
             [_outlineView deselectAll:nil];
-            _suppressSelection = NO;
+            _suppressSelection = was;
         }
-        _liveSelectedId = 0u;
+        _liveSelectedId = selId;
         return;
     }
-    BKMacSidebarNode *target = _byId[@(selId)];
-    if (!target || target.kind == BK_MSBL_ITEM_SECTION) return;
-    NSInteger row = [_outlineView rowForItem:target];
-    if (row >= 0 && _outlineView.selectedRow != row) {
+    if (_outlineView.selectedRow != row) {
+        BOOL was = _suppressSelection;
         _suppressSelection = YES;
         [_outlineView selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row] byExtendingSelection:NO];
-        _suppressSelection = NO;
+        _suppressSelection = was;
     }
     _liveSelectedId = selId;
 }
@@ -407,6 +619,10 @@
             strings:(const uint8_t *)strings stringsLen:(size_t)stringsLen {
     BkWindowSlot *slot = bk_slot_get(_handle);
     if (!slot || !slot->window || !slot->canvas || slot->is_headless || !cfg) return;
+
+    // While a row is dragged, and until the app has heard where it went, its rows are older than what is seen here
+    BOOL enabled = (cfg->flags & BK_MSBL_ENABLED) != 0u;
+    if (enabled && _active && (_dragged || _moves.count > 0u)) return;
 
     size_t cfgBytes = sizeof(BkMacSidebarConfig);
     size_t itBytes = itemCount * sizeof(BkMacSidebarItem);
@@ -422,9 +638,10 @@
     _lastMenuBytes = bk_copy_bytes_data(menuItems, mnBytes);
     _lastStrBytes = bk_copy_bytes_data(strings, stringsLen);
 
-    BOOL enabled = (cfg->flags & BK_MSBL_ENABLED) != 0u;
     if (!enabled) {
+        [self endMove];
         _active = NO;
+        _footer.hidden = YES;
         if (_scrollView) _scrollView.hidden = YES;
         return;
     }
@@ -437,28 +654,34 @@
 
     _active = YES;
     _bottomInset = (cfg->bottom_inset > 0.0f) ? cfg->bottom_inset : 0.0f;
+    _footerId = cfg->footer_id;
     [self ensureViewsAttached];
     if (!_scrollView || !_outlineView) {
         _active = NO;
         return;
     }
     if (_scrollView.hidden) _scrollView.hidden = NO;
+    if (_footer) {
+        _footer.hidden = NO;
+        NSString *label = bk_utf8_slice(strings, stringsLen, cfg->footer_label_off, cfg->footer_label_len);
+        NSString *symbol = bk_utf8_slice(strings, stringsLen, cfg->footer_symbol_off, cfg->footer_symbol_len);
+        if (![_footer.button.title isEqualToString:label]) _footer.button.title = label;
+        _footer.button.accessibilityLabel = label;
+        _footer.button.image = symbol.length > 0u ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] : nil;
+    }
+    _unpinLabel = bk_utf8_slice(strings, stringsLen, cfg->unpin_off, cfg->unpin_len);
+    [self allowMoves:(cfg->flags & BK_MSBL_MOVES) != 0u cards:(cfg->flags & BK_MSBL_CARDS) != 0u];
+    if (_cardsOn) _grid.title = bk_utf8_slice(strings, stringsLen, cfg->pin_title_off, cfg->pin_title_len);
     BOOL keepFocus = (cfg->flags & BK_MSBL_KEEP_FOCUS) != 0u;
     if (_outlineView.refusesFirstResponder != keepFocus) _outlineView.refusesFirstResponder = keepFocus;
-    if (_bottomConstraint && fabs(_bottomConstraint.constant - (-(CGFloat)_bottomInset)) > 0.5) {
-        _bottomConstraint.constant = -(CGFloat)_bottomInset;
-    }
 
     // Build incoming structural order to detect structure-unchanged fast path
     NSMutableArray<NSNumber *> *oldOrder = [NSMutableArray arrayWithCapacity:_byId.count];
-    for (BKMacSidebarNode *r in _roots) {
-        [oldOrder addObject:@(r.itemId)];
-        for (BKMacSidebarNode *c in r.children) {
-            [oldOrder addObject:@(c.itemId)];
-        }
-    }
+    if (_pinsNode) [_roots removeObjectIdenticalTo:_pinsNode];
+    bk_sidebar_ids(_cards, oldOrder);
+    bk_sidebar_ids(_roots, oldOrder);
 
-    NSMutableArray<BKMacSidebarNode *> *newRoots = [NSMutableArray array];
+    NSMutableArray<BKMacSidebarNode *> *nodes = [NSMutableArray arrayWithCapacity:itemCount];
     NSMutableDictionary<NSNumber *, BKMacSidebarNode *> *newById = [NSMutableDictionary dictionaryWithCapacity:itemCount];
     NSMutableArray<NSNumber *> *newOrder = [NSMutableArray arrayWithCapacity:itemCount];
     BOOL structureMatches = (oldOrder.count == itemCount);
@@ -469,9 +692,11 @@
         NSNumber *key = @(d->item_id);
         BKMacSidebarNode *existing = _byId[key];
         BKMacSidebarNode *node = existing ?: [[BKMacSidebarNode alloc] init];
-        if (!existing || node.parentId != d->parent_id || node.kind != d->kind) {
+        const uint32_t shape = BK_MSBL_IFLAG_PINNED | BK_MSBL_IFLAG_FOLDER;
+        if (!existing || node.parentId != d->parent_id || node.kind != d->kind || (node.flags & shape) != (d->flags & shape)) {
             structureMatches = NO;
         }
+        node.flags = d->flags;
         node.itemId = d->item_id;
         node.parentId = d->parent_id;
         node.kind = d->kind;
@@ -503,6 +728,12 @@
                 node.expanded = (d->flags & BK_MSBL_IFLAG_EXPANDED) != 0u;
                 _expandedState[key] = @(node.expanded);
             }
+        } else if (bk_sidebar_is_folder(node)) {
+            // The app has the last word on a folder, but not with an answer from before the person's click
+            BOOL open = (d->flags & BK_MSBL_IFLAG_EXPANDED) != 0u;
+            BOOL clicked = _dirtyToggled && _lastToggledId == node.itemId;
+            if (!clicked && (!existing || node.appExpanded != open)) node.expanded = open;
+            node.appExpanded = open;
         }
 
         // Snapshot per-item context menu slice
@@ -521,35 +752,22 @@
             node.menuItems = nil;
         }
 
-        [node.children removeAllObjects];
+        [nodes addObject:node];
         newById[key] = node;
     }
 
-    for (size_t i = 0; i < itemCount; i++) {
-        const BkMacSidebarItem *d = &items[i];
-        BKMacSidebarNode *node = newById[@(d->item_id)];
-        if (!node) continue;
-        if (d->parent_id != 0u) {
-            BKMacSidebarNode *par = newById[@(d->parent_id)];
-            if (par && par.kind == BK_MSBL_ITEM_SECTION) {
-                [par.children addObject:node];
-                continue;
-            }
-        }
-        [newRoots addObject:node];
-    }
-
-    for (BKMacSidebarNode *r in newRoots) {
-        [newOrder addObject:@(r.itemId)];
-        for (BKMacSidebarNode *c in r.children) {
-            [newOrder addObject:@(c.itemId)];
-        }
-    }
+    NSMutableArray<BKMacSidebarNode *> *newCards = [NSMutableArray array];
+    NSMutableArray<BKMacSidebarNode *> *newRoots = bk_sidebar_link(nodes, _cardsOn ? newCards : nil);
+    bk_sidebar_ids(newCards, newOrder);
+    bk_sidebar_ids(newRoots, newOrder);
     if (structureMatches && ![oldOrder isEqualToArray:newOrder]) {
         structureMatches = NO;
     }
 
     _roots = newRoots;
+    _cards = newCards;
+    [_grid setNodes:_cards];
+    [self placePinsNode];
     _byId = newById;
     _pictures = pictures;
 
@@ -564,21 +782,9 @@
                 [self configureCellView:(BKMacSourceListCellView *)v forNode:(BKMacSidebarNode *)item];
             }
         }
+        [self slideFolders:_roots];
     } else {
-        _suppressSelection = YES;
-        _suppressExpand = YES;
-        [_outlineView reloadData];
-        for (BKMacSidebarNode *r in _roots) {
-            if (r.kind == BK_MSBL_ITEM_SECTION) {
-                if (r.expanded || !r.collapsible) {
-                    [_outlineView expandItem:r];
-                } else {
-                    [_outlineView collapseItem:r];
-                }
-            }
-        }
-        _suppressExpand = NO;
-        _suppressSelection = NO;
+        [self showAllRows];
     }
 
     BOOL hasSel = (cfg->flags & BK_MSBL_HAS_SELECTION) != 0u;
@@ -620,6 +826,20 @@
         outPoll->menu_row_id = _lastMenuRowId;
         _dirtyMenu = NO;
     }
+    if (_dirtyFooter) {
+        fl |= BK_MSBL_POLL_FOOTER;
+        _dirtyFooter = NO;
+    }
+    NSArray<NSNumber *> *move = _moves.firstObject;
+    if (move) {
+        fl |= BK_MSBL_POLL_MOVED;
+        outPoll->moved_id = move[0].unsignedIntValue;
+        outPoll->move_kind = move[1].unsignedIntValue;
+        outPoll->move_target_id = move[2].unsignedIntValue;
+        outPoll->move_index = move[3].unsignedIntValue;
+        [_moves removeObjectAtIndex:0u];
+        if (_moves.count > 0u) [self pushEvent:BK_EV_WAKE a:0u b:0u c:0u];
+    }
     outPoll->flags = fl;
 }
 
@@ -628,7 +848,7 @@
     BKMacHostedSplitManager *sm = (BKMacHostedSplitManager *)[_canvas performSelector:@selector(splitManager)];
     if (!sm || !sm.active || sm.sidebarCollapsed || sm.covered) return NO;
     NSRect svInCanvas = [_canvas convertRect:_scrollView.bounds fromView:_scrollView];
-    return NSPointInRect(localPt, svInCanvas);
+    return NSPointInRect(localPt, svInCanvas) || (_footer && NSPointInRect(localPt, [_canvas convertRect:_footer.bounds fromView:_footer]));
 }
 
 // --- Context Menu ---
@@ -650,8 +870,10 @@
     NSInteger row = [_outlineView rowAtPoint:pt];
     if (row < 0) return nil;
     id item = [_outlineView itemAtRow:row];
-    if (![item isKindOfClass:[BKMacSidebarNode class]]) return nil;
-    BKMacSidebarNode *node = (BKMacSidebarNode *)item;
+    return [item isKindOfClass:[BKMacSidebarNode class]] ? [self menuForNode:(BKMacSidebarNode *)item] : nil;
+}
+
+- (NSMenu *)menuForNode:(BKMacSidebarNode *)node {
     if (node.menuItems.count == 0) return nil;
 
     NSMenu *root = [[NSMenu alloc] initWithTitle:node.label ?: @""];
@@ -718,7 +940,7 @@
     (void)outlineView;
     if ([item isKindOfClass:[BKMacSidebarNode class]]) {
         BKMacSidebarNode *n = (BKMacSidebarNode *)item;
-        return (n.kind == BK_MSBL_ITEM_SECTION) && n.children.count > 0;
+        return n.kind == BK_MSBL_ITEM_SECTION ? n.children.count > 0 || _movesOn : bk_sidebar_is_folder(n) && n.children.count > 0;
     }
     return NO;
 }
@@ -732,11 +954,73 @@
     if (!_active || !_outlineView) return nil;
     NSInteger row = [_outlineView rowAtPoint:[_outlineView convertPoint:info.draggingLocation fromView:nil]];
     BKMacSidebarNode *node = row >= 0 ? [_outlineView itemAtRow:row] : nil;
-    if (![node isKindOfClass:[BKMacSidebarNode class]] || node.kind == BK_MSBL_ITEM_SECTION || node.disabled || !node.takesFiles) return nil;
+    if (node && node == _pinsNode) node = [_grid cardAtPoint:[_grid convertPoint:info.draggingLocation fromView:nil]].node;
+    if (![node isKindOfClass:[BKMacSidebarNode class]] || !bk_sidebar_is_row(node) || node.disabled || !node.takesFiles) return nil;
     return [info.draggingPasteboard canReadObjectForClasses:@[[NSURL class]] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }] ? node : nil;
 }
 
 - (BOOL)showsNode:(BKMacSidebarNode *)node { return node.itemId == _liveSelectedId; }
+
+/// What a drag held still where it is would open.
+- (BKMacSidebarNode *)springNode:(id<NSDraggingInfo>)info {
+    if (_dragged) {
+        NSInteger row = [_outlineView rowAtPoint:[_outlineView convertPoint:info.draggingLocation fromView:nil]];
+        BKMacSidebarNode *node = row >= 0 ? [_outlineView itemAtRow:row] : nil;
+        return bk_sidebar_is_folder(node) && node.children.count > 0u && ![_outlineView isItemExpanded:node] ? node : nil;
+    }
+    BKMacSidebarNode *node = [self nodeForDrag:info];
+    return node && ![self showsNode:node] ? node : nil;
+}
+- (void)springOpen:(BKMacSidebarNode *)node {
+    if (!_dragged) [self userPicksNode:node];
+    else if (bk_reduce_motion_enabled()) [_outlineView expandItem:node];
+    else [_outlineView.animator expandItem:node];
+}
+
+- (void)cardClicked:(BKMacSidebarNode *)node {
+    if (node.disabled) return;
+    if (!_outlineView.refusesFirstResponder) [self takeKeys]; // the arrow keys go on from here
+    [self userPicksNode:node];
+}
+
+/// The arrow keys go through the cards, two in a row, and on into the list.
+- (BOOL)keyDownInCards:(NSEvent *)event {
+    if (_cards.count == 0u || (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagShift)) != 0u) return NO;
+    NSString *keys = event.charactersIgnoringModifiers;
+    if (keys.length == 0u) return NO;
+    unichar key = [keys characterAtIndex:0u];
+    if (_outlineView.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) {
+        if (key == NSLeftArrowFunctionKey) key = NSRightArrowFunctionKey;
+        else if (key == NSRightArrowFunctionKey) key = NSLeftArrowFunctionKey;
+    }
+    NSInteger first = 0, n = (NSInteger)_cards.count, at = NSNotFound;
+    while (first < _outlineView.numberOfRows && ![self outlineView:_outlineView shouldSelectItem:[_outlineView itemAtRow:first]]) first++;
+    for (NSInteger i = 0; i < n; i++) if (_cards[(NSUInteger)i].itemId == _liveSelectedId) at = i;
+    if (at == NSNotFound) {
+        if (key != NSUpArrowFunctionKey || _outlineView.selectedRow != first) return NO;
+        at = (n - 1) / 2 * 2; // the first of the last two
+    } else if (key == NSLeftArrowFunctionKey) {
+        at = MAX(0, at - 1);
+    } else if (key == NSRightArrowFunctionKey) {
+        at = MIN(n - 1, at + 1);
+    } else if (key == NSUpArrowFunctionKey) {
+        at = at >= 2 ? at - 2 : at;
+    } else if (key == NSDownArrowFunctionKey) {
+        if (at / 2 < (n - 1) / 2) {
+            at = MIN(n - 1, at + 2);
+        } else if (first < _outlineView.numberOfRows) {
+            [_outlineView selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)first] byExtendingSelection:NO];
+            [_outlineView scrollRowToVisible:first];
+            return YES;
+        }
+    } else {
+        return NO;
+    }
+    BKMacSidebarNode *card = _cards[(NSUInteger)at];
+    if (!card.disabled) [self userPicksNode:card];
+    [_outlineView scrollRowToVisible:0];
+    return YES;
+}
 
 /// As a click on it does.
 - (void)userPicksNode:(BKMacSidebarNode *)node {
@@ -759,7 +1043,10 @@
 - (BOOL)outlineView:(NSOutlineView *)outlineView acceptDrop:(id<NSDraggingInfo>)info item:(id)item childIndex:(NSInteger)index {
     (void)outlineView; (void)index;
     BKMacSidebarNode *node = [item isKindOfClass:[BKMacSidebarNode class]] ? item : [self nodeForDrag:info];
-    if (!node || !node.takesFiles) return NO;
+    return node && node.takesFiles && [self takeFiles:info for:node];
+}
+
+- (BOOL)takeFiles:(id<NSDraggingInfo>)info for:(BKMacSidebarNode *)node {
     NSArray<NSURL *> *urls = [info.draggingPasteboard readObjectsForClasses:@[[NSURL class]] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
     NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
     for (NSURL *url in urls) if (url.path.length > 0u) [paths addObject:url.path];
@@ -783,7 +1070,7 @@
     (void)outlineView;
     if ([item isKindOfClass:[BKMacSidebarNode class]]) {
         BKMacSidebarNode *n = (BKMacSidebarNode *)item;
-        return (n.kind == BK_MSBL_ITEM_SECTION) && n.collapsible;
+        return n.collapsible && (n.kind == BK_MSBL_ITEM_SECTION || bk_sidebar_is_folder(n));
     }
     return NO;
 }
@@ -798,7 +1085,7 @@
     (void)outlineView;
     if ([item isKindOfClass:[BKMacSidebarNode class]]) {
         BKMacSidebarNode *n = (BKMacSidebarNode *)item;
-        return (n.kind != BK_MSBL_ITEM_SECTION) && !n.disabled;
+        return bk_sidebar_is_row(n) && !n.disabled;
     }
     return NO;
 }
@@ -813,7 +1100,7 @@
     (void)outlineView; (void)tableColumn;
     if ([item isKindOfClass:[BKMacSidebarNode class]]) {
         BKMacSidebarNode *n = (BKMacSidebarNode *)item;
-        if (n.kind != BK_MSBL_ITEM_SECTION && !n.disabled) return n.label;
+        if (bk_sidebar_is_row(n) && !n.disabled) return n.label;
     }
     return nil;
 }
@@ -822,6 +1109,7 @@
     (void)tableColumn;
     if (![item isKindOfClass:[BKMacSidebarNode class]]) return nil;
     BKMacSidebarNode *node = (BKMacSidebarNode *)item;
+    if (node.kind == BK_MSBL_ITEM_CARDS || node.kind == BK_MSBL_ITEM_SLOT) return nil; // their row views draw them
 
     if (node.kind == BK_MSBL_ITEM_SECTION) {
         NSUserInterfaceItemIdentifier hid = @"BKSourceListHeaderCell";
@@ -907,13 +1195,29 @@
     return cell;
 }
 
+- (NSTableRowView *)outlineView:(NSOutlineView *)outlineView rowViewForItem:(id)item {
+    (void)outlineView;
+    if (item == _slotNode) return [[BKMacSidebarSlotRowView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 200.0, 32.0)];
+    if (item != _pinsNode || !item) return nil;
+    BKMacSidebarPinsRowView *rv = [[BKMacSidebarPinsRowView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 200.0, 100.0)];
+    rv.grid = _grid;
+    [rv addSubview:_grid];
+    return rv;
+}
+
+- (CGFloat)outlineView:(NSOutlineView *)outlineView heightOfRowByItem:(id)item {
+    if (item && item == _pinsNode) return [_grid heightNow];
+    if ([item isKindOfClass:BKMacSidebarNode.class] && ((BKMacSidebarNode *)item).kind == BK_MSBL_ITEM_SECTION) return 19.0; // as AppKit has it
+    return outlineView.rowHeight;
+}
+
 - (void)outlineViewSelectionDidChange:(NSNotification *)notification {
     (void)notification;
     [_outlineView enumerateAvailableRowViewsUsingBlock:^(NSTableRowView *rowView, NSInteger row) {
         BKMacSourceListCellView *cell = [rowView viewAtColumn:0];
         id item = [self->_outlineView itemAtRow:row];
         if (![cell isKindOfClass:[BKMacSourceListCellView class]] || ![item isKindOfClass:[BKMacSidebarNode class]]) return;
-        if (((BKMacSidebarNode *)item).kind != BK_MSBL_ITEM_SECTION) [cell bkSetSelected:[self->_outlineView isRowSelected:row]];
+        if (bk_sidebar_is_row(item)) [cell bkSetSelected:[self->_outlineView isRowSelected:row]];
     }];
     if (_suppressSelection || !_outlineView) return;
     NSInteger row = _outlineView.selectedRow;
@@ -921,8 +1225,9 @@
     id item = [_outlineView itemAtRow:row];
     if (![item isKindOfClass:[BKMacSidebarNode class]]) return;
     BKMacSidebarNode *node = (BKMacSidebarNode *)item;
-    if (node.kind == BK_MSBL_ITEM_SECTION) return;
+    if (!bk_sidebar_is_row(node)) return;
     _liveSelectedId = node.itemId;
+    _grid.selectedId = node.itemId;
     _dirtySelected = YES;
     [self invalidateSyncCache];
     [self pushEvent:BK_EV_WAKE a:0u b:0u c:0u]; // the app polls it
@@ -934,10 +1239,11 @@
     if (![item isKindOfClass:[BKMacSidebarNode class]]) return;
     BKMacSidebarNode *node = (BKMacSidebarNode *)item;
     node.expanded = YES;
-    _expandedState[@(node.itemId)] = @YES;
+    if (node.kind == BK_MSBL_ITEM_SECTION) _expandedState[@(node.itemId)] = @YES;
     _lastToggledId = node.itemId;
     _lastToggledExpanded = YES;
     _dirtyToggled = YES;
+    if (!_dragged) [self applySelectionId:_liveSelectedId]; // the row of the page may be in it
     [self invalidateSyncCache];
     [self pushEvent:BK_EV_WAKE a:0u b:0u c:0u]; // the app polls it
 }
@@ -948,7 +1254,7 @@
     if (![item isKindOfClass:[BKMacSidebarNode class]]) return;
     BKMacSidebarNode *node = (BKMacSidebarNode *)item;
     node.expanded = NO;
-    _expandedState[@(node.itemId)] = @NO;
+    if (node.kind == BK_MSBL_ITEM_SECTION) _expandedState[@(node.itemId)] = @NO;
     _lastToggledId = node.itemId;
     _lastToggledExpanded = NO;
     _dirtyToggled = YES;

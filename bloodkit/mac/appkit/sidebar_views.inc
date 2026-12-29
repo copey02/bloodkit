@@ -1,0 +1,460 @@
+// ----------------------------------------------------------------------------
+// The parts of the sidebar that no source list has: cards of pinned rows, the dashed places a dragged row can go to,
+// and the button at the bottom.
+// ----------------------------------------------------------------------------
+
+static const CGFloat BKSidebarInset = 10.0;     // from the pane to the pill of a selected row
+static const CGFloat BKSidebarCardGap = 8.0;
+static const CGFloat BKSidebarCardHeight = 66.0;
+static const CGFloat BKSidebarCardRadius = 11.0;
+static const CGFloat BKSidebarRowRadius = 8.0;
+
+typedef NS_ENUM(NSInteger, BKSidebarSlotLook) {
+    BKSidebarSlotGap,  // the dragged row lands here
+    BKSidebarSlotHint, // it could be dropped here
+    BKSidebarSlotRing, // around the row it is dropped on
+};
+
+/// A dashed rounded outline. Core Animation draws it, so it costs nothing while it stands there.
+@interface BKMacSidebarSlotView : NSView
+@property (nonatomic, assign) BKSidebarSlotLook look;
+@property (nonatomic, assign) CGFloat radius;
+@property (nonatomic, copy) NSString *caption;
+@property (nonatomic, readonly) CAShapeLayer *dashes;
+@end
+@implementation BKMacSidebarSlotView {
+    NSTextField *_label;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.wantsLayer = YES;
+    self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+    _radius = BKSidebarRowRadius;
+    _dashes = [CAShapeLayer layer];
+    _dashes.lineWidth = 1.25;
+    _dashes.lineDashPattern = @[@4, @3];
+    [self.layer addSublayer:_dashes];
+    _label = [NSTextField labelWithString:@""];
+    _label.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+    _label.textColor = NSColor.secondaryLabelColor;
+    _label.alignment = NSTextAlignmentCenter;
+    _label.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self addSubview:_label];
+    self.accessibilityElement = NO;
+    return self;
+}
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)setLook:(BKSidebarSlotLook)look { if (_look != look) { _look = look; self.needsDisplay = YES; } }
+- (void)setCaption:(NSString *)caption {
+    _caption = [caption copy];
+    _label.stringValue = caption ?: @"";
+    _label.hidden = caption.length == 0u;
+    self.needsLayout = YES;
+}
+- (void)updateLayer {
+    BOOL hint = self.look == BKSidebarSlotHint;
+    NSColor *ink = hint ? NSColor.labelColor : NSColor.controlAccentColor;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _dashes.fillColor = [ink colorWithAlphaComponent:hint ? 0.05 : self.look == BKSidebarSlotRing ? 0.10 : 0.16].CGColor;
+    _dashes.strokeColor = [ink colorWithAlphaComponent:hint ? 0.28 : self.look == BKSidebarSlotRing ? 0.95 : 0.65].CGColor;
+    [CATransaction commit];
+}
+- (void)layout {
+    [super layout];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _dashes.frame = self.bounds;
+    NSRect r = NSInsetRect(self.bounds, 1.0, 1.0);
+    CGFloat rad = fmax(0.0, fmin(self.radius, fmin(r.size.width, r.size.height) * 0.5));
+    CGPathRef path = r.size.width > 0.0 && r.size.height > 0.0 ? CGPathCreateWithRoundedRect(r, rad, rad, NULL) : NULL;
+    _dashes.path = path;
+    CGPathRelease(path);
+    [CATransaction commit];
+    CGFloat h = _label.intrinsicContentSize.height;
+    _label.frame = NSMakeRect(8.0, floor((self.bounds.size.height - h) * 0.5), fmax(0.0, self.bounds.size.width - 16.0), h);
+}
+@end
+
+/// One pinned destination: its symbol and count above, its name below.
+@interface BKMacSidebarCardView : NSView
+@property (nonatomic, weak) BKMacHostedSidebarManager *bkManager;
+@property (nonatomic, strong) BKMacSidebarNode *node;
+@property (nonatomic, assign) BOOL selected;
+@property (nonatomic, assign) BOOL hovered;
+@property (nonatomic, assign) BOOL pressed;
+@property (nonatomic, assign) BOOL dropTarget; // files are held over it
+@property (nonatomic, readonly) NSImageView *icon;
+@property (nonatomic, readonly) NSTextField *title;
+@property (nonatomic, readonly) NSTextField *count;
+- (void)refresh;
+@end
+
+/// Title and cards. It is the first row of the outline view, so it scrolls, slides and resizes with the list below it.
+@interface BKMacSidebarPinnedGridView : NSView
+@property (nonatomic, weak) BKMacHostedSidebarManager *bkManager;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, assign) uint32_t selectedId;
+@property (nonatomic, assign) NSInteger slotIndex;    // where the dragged card would go, -1 for nowhere
+@property (nonatomic, assign) uint32_t draggedId;     // this card is under the pointer, not in the grid
+@property (nonatomic, assign) BOOL dragging;          // keeps room for a card
+@property (nonatomic, readonly) NSArray<BKMacSidebarCardView *> *cards;
+@property (nonatomic, readonly) BKMacSidebarSlotView *slot;
+- (void)setNodes:(NSArray<BKMacSidebarNode *> *)nodes;
+- (CGFloat)heightNow;
+- (NSRect)frameOfPlace:(NSUInteger)index;
+- (NSInteger)placeAtPoint:(NSPoint)p;
+- (BKMacSidebarCardView *)cardAtPoint:(NSPoint)p;
+- (BKMacSidebarCardView *)cardOf:(uint32_t)itemId;
+- (void)arrange:(BOOL)animated;
+@end
+
+@interface BKMacSidebarPinsRowView : NSTableRowView
+@property (nonatomic, weak) BKMacSidebarPinnedGridView *grid;
+@end
+@implementation BKMacSidebarPinsRowView
+- (void)layout {
+    [super layout];
+    if (self.grid.superview == self) self.grid.frame = NSInsetRect(self.bounds, BKSidebarInset, 0.0);
+}
+- (void)drawSelectionInRect:(NSRect)r { (void)r; }
+@end
+
+/// The gap in the list that a dragged row leaves or falls into.
+@interface BKMacSidebarSlotRowView : NSTableRowView
+@property (nonatomic, readonly) BKMacSidebarSlotView *slot;
+@end
+@implementation BKMacSidebarSlotRowView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    _slot = [[BKMacSidebarSlotView alloc] initWithFrame:NSZeroRect];
+    [self addSubview:_slot];
+    self.accessibilityElement = NO;
+    return self;
+}
+- (void)layout {
+    [super layout];
+    _slot.frame = NSInsetRect(self.bounds, BKSidebarInset, 1.0);
+}
+- (void)drawSelectionInRect:(NSRect)r { (void)r; }
+@end
+
+@interface BKMacHostedSidebarManager (Cards)
+- (void)cardClicked:(BKMacSidebarNode *)node;
+- (void)cardDragged:(BKMacSidebarCardView *)card from:(NSEvent *)down event:(NSEvent *)event;
+- (NSMenu *)menuForNode:(BKMacSidebarNode *)node;
+- (BOOL)canDrag:(BKMacSidebarNode *)node;
+@end
+
+static NSColor *bk_sidebar_card_fill(BOOL dark, BOOL lit) {
+    if (dark) return lit ? [NSColor colorWithWhite:1.0 alpha:0.09] : [NSColor colorWithWhite:0.0 alpha:0.26];
+    return lit ? [NSColor colorWithWhite:1.0 alpha:0.95] : [NSColor colorWithWhite:1.0 alpha:0.66];
+}
+
+static BOOL bk_is_dark(NSAppearance *a) {
+    return [[a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
+    if (node.picture) return node.picture;
+    // The working grid of a row moves. On a card stands a still sign
+    NSString *name = [node.symbol isEqualToString:@"bk.working"] ? @"arrow.triangle.2.circlepath" : node.symbol;
+    NSImage *img = name.length > 0u ? [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil] : nil;
+    return [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:points weight:NSFontWeightSemibold]] ?: img;
+}
+
+@implementation BKMacSidebarCardView {
+    NSTrackingArea *_tracking;
+    NSEvent *_down;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.wantsLayer = YES;
+    self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+    self.layer.cornerRadius = BKSidebarCardRadius;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    _icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    _icon.imageScaling = NSImageScaleNone;
+    _title = [NSTextField labelWithString:@""];
+    _title.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
+    _title.lineBreakMode = NSLineBreakByTruncatingTail;
+    _title.maximumNumberOfLines = 1;
+    _count = [NSTextField labelWithString:@""];
+    // Digits of one width, so a count that changes doesn't jump
+    NSFont *bold = [NSFont systemFontOfSize:17.0 weight:NSFontWeightBold];
+    NSFontDescriptor *tabular = [bold.fontDescriptor fontDescriptorByAddingAttributes:@{ NSFontFeatureSettingsAttribute: @[@{
+        NSFontFeatureTypeIdentifierKey: @(kNumberSpacingType), NSFontFeatureSelectorIdentifierKey: @(kMonospacedNumbersSelector) }] }];
+    _count.font = [NSFont fontWithDescriptor:tabular size:17.0] ?: bold;
+    for (NSView *v in @[_icon, _title, _count]) {
+        v.translatesAutoresizingMaskIntoConstraints = NO;
+        v.accessibilityElement = NO;
+        if ([v isKindOfClass:NSControl.class]) ((NSControl *)v).cell.accessibilityElement = NO;
+        [self addSubview:v];
+    }
+    [_title setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [NSLayoutConstraint activateConstraints:@[
+        [_icon.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11.0],
+        [_icon.centerYAnchor constraintEqualToAnchor:self.topAnchor constant:20.0],
+        [_count.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-11.0],
+        [_count.centerYAnchor constraintEqualToAnchor:_icon.centerYAnchor],
+        [_count.leadingAnchor constraintGreaterThanOrEqualToAnchor:_icon.trailingAnchor constant:4.0],
+        [_title.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11.0],
+        [_title.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-9.0],
+        [_title.centerYAnchor constraintEqualToAnchor:self.bottomAnchor constant:-17.0],
+    ]];
+    self.accessibilityElement = YES;
+    self.accessibilityRole = NSAccessibilityButtonRole;
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (BOOL)allowsVibrancy { return NO; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc removeObserver:self];
+    if (!self.window) return;
+    for (NSNotificationName n in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification]) {
+        [nc addObserver:self selector:@selector(refresh) name:n object:self.window];
+    }
+    [self refresh];
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_tracking) return;
+    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                             options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInActiveApp | NSTrackingInVisibleRect
+                                               owner:self userInfo:nil];
+    [self addTrackingArea:_tracking];
+}
+- (void)mouseEntered:(NSEvent *)event { (void)event; self.hovered = YES; }
+- (void)mouseExited:(NSEvent *)event { (void)event; self.hovered = NO; }
+- (void)setHovered:(BOOL)v { if (_hovered != v) { _hovered = v; self.needsDisplay = YES; } }
+- (void)setPressed:(BOOL)v { if (_pressed != v) { _pressed = v; self.needsDisplay = YES; } }
+- (void)setDropTarget:(BOOL)v { if (_dropTarget != v) { _dropTarget = v; self.needsDisplay = YES; } }
+- (void)setSelected:(BOOL)v { if (_selected != v) { _selected = v; [self refresh]; } }
+/// A window in the back shows its selection in grey, as a source list does.
+- (BOOL)filled { return self.selected && self.window.isKeyWindow; }
+- (void)refresh {
+    BKMacSidebarNode *n = self.node;
+    BOOL filled = [self filled];
+    NSString *name = n.label ?: @"", *badge = n.badge.length > 0u ? n.badge : (n.flags & BK_MSBL_IFLAG_COUNTS) != 0u ? @"0" : @"";
+    if (![_title.stringValue isEqualToString:name]) _title.stringValue = name;
+    if (![_count.stringValue isEqualToString:badge]) _count.stringValue = badge;
+    _icon.image = bk_sidebar_symbol(n, 15.0);
+    _icon.contentTintColor = filled ? NSColor.whiteColor : n.hasTint ? n.tintColor : NSColor.controlAccentColor;
+    _title.textColor = filled ? NSColor.whiteColor : n.disabled ? NSColor.tertiaryLabelColor : NSColor.labelColor;
+    _count.textColor = _title.textColor;
+    self.toolTip = _title.intrinsicContentSize.width > self.bounds.size.width - 19.0 && self.bounds.size.width > 0.0 ? name : nil;
+    self.accessibilityLabel = name;
+    self.accessibilityValue = badge.length > 0u ? badge : nil;
+    self.accessibilitySelected = self.selected;
+    self.accessibilityEnabled = !n.disabled;
+    self.needsDisplay = YES;
+}
+- (void)updateLayer {
+    BOOL dark = bk_is_dark(self.effectiveAppearance);
+    NSColor *fill = [self filled] ? NSColor.controlAccentColor
+        : self.selected ? NSColor.unemphasizedSelectedContentBackgroundColor
+        : bk_sidebar_card_fill(dark, self.hovered || self.dropTarget);
+    if ([self filled] && (self.pressed || self.hovered)) fill = [fill blendedColorWithFraction:0.10 ofColor:NSColor.whiteColor] ?: fill;
+    self.layer.backgroundColor = fill.CGColor;
+    self.layer.borderWidth = self.dropTarget ? 2.0 : dark ? 0.0 : 0.5;
+    self.layer.borderColor = (self.dropTarget ? NSColor.controlAccentColor : [NSColor colorWithWhite:0.0 alpha:0.07]).CGColor;
+    self.alphaValue = self.pressed && ![self filled] ? 0.82 : 1.0;
+}
+- (void)mouseDown:(NSEvent *)event {
+    if (self.node.disabled) return;
+    _down = event;
+    self.pressed = YES;
+}
+- (void)mouseDragged:(NSEvent *)event {
+    if (!_down) return;
+    NSPoint a = _down.locationInWindow, b = event.locationInWindow;
+    if (hypot(a.x - b.x, a.y - b.y) < 4.0 || ![self.bkManager canDrag:self.node]) return;
+    NSEvent *down = _down;
+    _down = nil;
+    self.pressed = self.hovered = NO;
+    [self.bkManager cardDragged:self from:down event:event];
+}
+- (void)mouseUp:(NSEvent *)event {
+    BOOL click = _down && NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds);
+    _down = nil;
+    self.pressed = NO;
+    if (click) [self.bkManager cardClicked:self.node];
+}
+- (NSMenu *)menuForEvent:(NSEvent *)event { (void)event; return [self.bkManager menuForNode:self.node]; }
+- (BOOL)accessibilityPerformPress {
+    if (self.node.disabled) return NO;
+    [self.bkManager cardClicked:self.node];
+    return YES;
+}
+- (BOOL)accessibilityPerformShowMenu {
+    NSMenu *menu = [self.bkManager menuForNode:self.node];
+    return menu ? [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0.0, NSMaxY(self.bounds)) inView:self] : NO;
+}
+@end
+
+@implementation BKMacSidebarPinnedGridView {
+    NSTextField *_heading;
+    NSMutableArray<BKMacSidebarCardView *> *_cards;
+    double _arrangedWidth;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    _cards = [NSMutableArray array];
+    _slotIndex = -1;
+    _heading = [NSTextField labelWithString:@""];
+    _heading.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold];
+    _heading.textColor = NSColor.secondaryLabelColor;
+    _heading.lineBreakMode = NSLineBreakByTruncatingTail;
+    if (@available(macOS 26.0, *)) _heading.cell.accessibilityRole = NSAccessibilityHeadingRole;
+    [self addSubview:_heading];
+    _slot = [[BKMacSidebarSlotView alloc] initWithFrame:NSZeroRect];
+    _slot.radius = BKSidebarCardRadius;
+    _slot.hidden = YES;
+    [self addSubview:_slot];
+    self.accessibilityElement = YES;
+    self.accessibilityRole = NSAccessibilityGroupRole;
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (NSArray<BKMacSidebarCardView *> *)cards { return _cards; }
+- (void)setTitle:(NSString *)title {
+    _title = [title copy];
+    _heading.stringValue = title ?: @"";
+    self.accessibilityLabel = title;
+}
+- (void)setSelectedId:(uint32_t)itemId {
+    _selectedId = itemId;
+    for (BKMacSidebarCardView *c in _cards) c.selected = itemId != 0u && c.node.itemId == itemId;
+}
+- (void)setNodes:(NSArray<BKMacSidebarNode *> *)nodes {
+    NSMutableArray<BKMacSidebarCardView *> *next = [NSMutableArray arrayWithCapacity:nodes.count];
+    for (BKMacSidebarNode *n in nodes) {
+        BKMacSidebarCardView *card = [self cardOf:n.itemId];
+        if (!card) {
+            card = [[BKMacSidebarCardView alloc] initWithFrame:[self frameOfPlace:next.count]];
+            card.bkManager = self.bkManager;
+            [self addSubview:card];
+        }
+        card.node = n;
+        card.selected = self.selectedId != 0u && n.itemId == self.selectedId;
+        [card refresh];
+        [next addObject:card];
+    }
+    for (BKMacSidebarCardView *old in _cards) if (![next containsObject:old]) [old removeFromSuperview];
+    _cards = next;
+    [self arrange:NO];
+}
+- (BKMacSidebarCardView *)cardOf:(uint32_t)itemId {
+    for (BKMacSidebarCardView *c in _cards) if (c.node.itemId == itemId) return c;
+    return nil;
+}
+- (CGFloat)top { return self.title.length > 0u ? 24.0 : 4.0; }
+- (NSUInteger)places {
+    NSUInteger n = _cards.count;
+    if (self.draggedId != 0u && [self cardOf:self.draggedId]) n--;
+    if (self.slotIndex >= 0) n++;
+    return self.dragging ? MAX(n, 1u) : n;
+}
+- (CGFloat)heightNow {
+    NSUInteger rows = ([self places] + 1u) / 2u;
+    return rows == 0u ? 1.0 : [self top] + (CGFloat)rows * (BKSidebarCardHeight + BKSidebarCardGap) + 2.0;
+}
+- (NSRect)frameOfPlace:(NSUInteger)index {
+    CGFloat w = fmax(20.0, floor((self.bounds.size.width - BKSidebarCardGap) * 0.5));
+    BOOL right = (index % 2u == 1u) != (self.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft);
+    return NSMakeRect(right ? self.bounds.size.width - w : 0.0, [self top] + (CGFloat)(index / 2u) * (BKSidebarCardHeight + BKSidebarCardGap), w, BKSidebarCardHeight);
+}
+/// The place a card dropped at `p` gets. The places stand still while the cards move, so a card that makes way can't come
+/// under the pointer and go back.
+- (NSInteger)placeAtPoint:(NSPoint)p {
+    NSInteger most = (NSInteger)_cards.count - (self.draggedId != 0u && [self cardOf:self.draggedId] ? 1 : 0);
+    NSInteger row = (NSInteger)floor((p.y - [self top] + BKSidebarCardGap * 0.5) / (BKSidebarCardHeight + BKSidebarCardGap));
+    BOOL second = (p.x > NSMidX(self.bounds)) != (self.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft);
+    return MIN(most, MAX(0, row) * 2 + (second ? 1 : 0));
+}
+- (BKMacSidebarCardView *)cardAtPoint:(NSPoint)p {
+    for (BKMacSidebarCardView *c in _cards) if (!c.hidden && NSPointInRect(p, c.frame)) return c;
+    return nil;
+}
+- (void)arrange:(BOOL)animated {
+    BOOL slides = animated && !bk_reduce_motion_enabled() && self.window != nil;
+    NSUInteger at = 0u;
+    BOOL empty = self.slotIndex < 0 && [self places] > 0u && self.dragging && (_cards.count == 0u || (_cards.count == 1u && _cards[0].node.itemId == self.draggedId));
+    NSInteger slotAt = empty ? 0 : self.slotIndex;
+    for (BKMacSidebarCardView *c in _cards) {
+        BOOL gone = self.draggedId != 0u && c.node.itemId == self.draggedId;
+        c.hidden = gone;
+        if (gone) continue;
+        if ((NSInteger)at == slotAt) at++;
+        NSRect f = [self frameOfPlace:at++];
+        if (NSEqualRects(c.frame, f)) continue;
+        if (slides) c.animator.frame = f; else c.frame = f;
+    }
+    BOOL shown = slotAt >= 0;
+    _slot.look = empty ? BKSidebarSlotHint : BKSidebarSlotGap;
+    if (shown) {
+        NSRect f = [self frameOfPlace:(NSUInteger)slotAt];
+        // It appears in its place and only then follows the pointer
+        if (slides && !_slot.hidden) _slot.animator.frame = f; else _slot.frame = f;
+    }
+    _slot.hidden = !shown;
+}
+- (void)layout {
+    [super layout];
+    BOOL rtl = self.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft;
+    _heading.alignment = rtl ? NSTextAlignmentRight : NSTextAlignmentLeft;
+    _heading.frame = NSMakeRect(2.0, 4.0, fmax(0.0, self.bounds.size.width - 4.0), 15.0);
+    if (fabs(_arrangedWidth - self.bounds.size.width) > 0.1) {
+        _arrangedWidth = self.bounds.size.width;
+        [self arrange:NO];
+        for (BKMacSidebarCardView *c in _cards) [c refresh];
+    }
+}
+@end
+
+/// The app's button under the list, such as New List.
+@interface BKMacSidebarFooterView : NSView
+@property (nonatomic, readonly) NSButton *button;
+@end
+@implementation BKMacSidebarFooterView {
+    NSBox *_line;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    _line = [[NSBox alloc] initWithFrame:NSZeroRect];
+    _line.boxType = NSBoxSeparator;
+    _button = [NSButton buttonWithTitle:@"" target:nil action:nil];
+    _button.bezelStyle = NSBezelStyleAccessoryBarAction;
+    _button.showsBorderOnlyWhileMouseInside = YES;
+    _button.imagePosition = NSImageLeading;
+    _button.imageHugsTitle = YES;
+    _button.font = [NSFont systemFontOfSize:13.0];
+    _button.lineBreakMode = NSLineBreakByTruncatingTail;
+    for (NSView *v in @[_line, _button]) {
+        v.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:v];
+    }
+    [_button setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [NSLayoutConstraint activateConstraints:@[
+        [_line.topAnchor constraintEqualToAnchor:self.topAnchor],
+        [_line.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:BKSidebarInset],
+        [_line.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-BKSidebarInset],
+        [_button.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:BKSidebarInset],
+        [_button.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-BKSidebarInset],
+        [_button.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [self.heightAnchor constraintEqualToConstant:42.0],
+    ]];
+    return self;
+}
+@end
