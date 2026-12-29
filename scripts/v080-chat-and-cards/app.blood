@@ -1,0 +1,143 @@
+/// The app of scripts/test-v080-chat-and-cards.sh: a page of cards, and a chat. The harness sends it commands and reads the
+/// page's title, which says how it stands.
+namespace talk
+
+priv const ANSWER: str = "Here is **what** I found.\n\n- One line\n- Another with a needle in it\n\n```swift\nlet total = lines.count\nprint(total)\n```\n\nThat is all of it."
+
+pub struct Data { pub asked: str }
+pub struct Win {
+    pub n: u64       // how many things happened
+    pub last: str    // the last of them
+    pub chat: bool   // which page shows
+    pub picked: bloodkit.SelectionSet
+    pub draft: str
+    pub find: bloodkit.RichFind
+    pub finding: bool
+    pub names: bool
+    pub choice: bloodkit.ChatCompletion
+    pub parts: u64   // of the answer that streams in
+    pub busy: bool
+    pub step: bool
+    pub web: bool
+    pub files: u64
+    pub queued: u64
+    pub asks: str
+    pub answer: str
+}
+
+pub enum Msg { Command(str), Card(str), CardMenu(str), Typed(i64), Pick(str), Link(str), Told(str) }
+
+pub fn init_data() -> Data { Data { asked: "" } }
+pub fn init_win() -> Win {
+    Win {
+        n: 0u64, last: "start", chat: false, picked: bloodkit.SelectionSet.new(), draft: "", find: bloodkit.RichFind.new(), finding: false, names: false,
+        choice: bloodkit.ChatCompletion.new(), parts: 0u64, busy: false, step: false, web: false, files: 0u64, queued: 0u64, asks: "", answer: "",
+    }
+}
+
+pub fn draw(mut d: Data, mut w: Win, mut app: bloodkit.App<Msg>) {
+    if app.wake_tag(900u32) is .Some(c) { app.emit(.Command(c.1)) }
+    // The secret is only counted
+    let words = if w.asks == "secret" { "${w.answer.len()} letters" } else { w.answer.clone() }
+    let state = "n=${w.n} last=${w.last} draft=[${w.draft.replace("\n", "|")}] find=${w.find.status()} step=${w.step} web=${w.web} choice=${w.choice.active} answer=[${words}] picked=${w.picked.count()} "
+    app.title(state)
+    app.page("a", state) { p => if w.chat { chat(mut w, mut p) } else { cards(mut w, mut p) } }
+}
+
+fn cards(mut w: Win, mut p: bloodkit.Page<Msg>) {
+    let busy = w.busy
+    p.cards_with_selection("cards", 1000u64, 220.0, 150.0, mut w.picked) { g =>
+        let id = "card${g.index}"
+        g.id(id)
+        g.symbol(if busy && g.index == 0u64 { "bk.working" } else { "doc.text" })
+        g.title("Session ${g.index} with a title that goes on and on until it needs a second line")
+        g.text("The first words of what was said in it, which fill the room that is left between the title and the last line of the card.")
+        g.note("${g.index} min")
+        g.foot("project-${g.index}")
+        g.on_tap(.Card(id.clone()))
+        g.context_action("Archive", "archivebox", .Plain, .CardMenu(id))
+    }
+}
+
+fn chat(mut w: Win, mut p: bloodkit.Page<Msg>) {
+    p.chat("talk") { c =>
+        c.divider("day", "Today")
+        for i in 0u64..12u64 {
+            c.user("ask${i}", "Question ${i}")
+            c.assistant("reply${i}", ANSWER)
+            c.context_action("Branch", "arrow.triangle.branch", .Plain, .Told("branch ${i}"))
+        }
+        c.aside("aside", "Thinking about it.")
+        c.step("run", "Ran the tests", bloodkit.ChatStepOptions.new().with_symbol("terminal").with_status("Done", .Green)) { s =>
+            if s.expanded(mut w.step) { s.code("out", "sh", "swift test\nAll tests passed\nIn 3 seconds") }
+        }
+        c.error("err", "The connection was lost.")
+        c.note("note", "The model was changed.")
+        if w.parts > 0u64 {
+            let text = ""
+            for i in 0..w.parts { text.push("Part ${i} of an answer that is **still** being written.\n\n") }
+            c.message("live", .Assistant, text, bloodkit.ChatMessageOptions.new().with_streaming(w.busy))
+        }
+        if w.busy { c.working("busy", "Working") }
+        c.on_link { url => .Link(url.clone()) }
+        c.find(mut w.find, mut w.finding)
+        for i in 0..w.queued { c.queued("q${i}", "Waiting message ${i}") { q => q.edit(.Told("edit ${i}")); q.remove(.Told("drop ${i}")); q.send_now(.Told("now ${i}")) } }
+        if w.asks == "choice" {
+            c.prompt("ask", "Run the tests?") { q =>
+                q.choice_ex("yes", "Run them", "", .Primary, .Told("yes"))
+                q.choice("no", "Not now", .Told("no"))
+            }
+        } else if w.asks == "words" {
+            c.prompt("ask", "What should it be called?") { q => q.answer("own", mut w.answer, "A name", .Told("answered")) }
+        } else if w.asks == "secret" {
+            c.prompt("ask", "What is the password?") { q => q.secret("key", mut w.answer, "Password", .Told("unlocked")) }
+        }
+        c.composer("draft", .Told("send")) { b =>
+            b.text(mut w.draft, "Message")
+            for i in 0..w.files { b.attachment("f${i}", "notes-${i}.txt", "doc", .Told("detach ${i}")) }
+            b.button("add", "plus", "Add files", .Told("add"))
+            b.menu("model", "", "Fast") { m => m.option("Fast", true, .Told("fast")); m.option("Careful", false, .Told("careful")) }
+            b.switch("web", "Web", mut w.web)
+            b.stop(w.busy, .Told("stop"))
+            b.alternate("Queue", .Told("queue"))
+        }
+        c.on_typed { caret => .Typed(caret) }
+        c.completion("names") { l =>
+            if w.names { for i in 0u64..30u64 { l.item("name${i}", "Name ${i}", "person", "person", .Pick("Name${i}")) } }
+            l.keys(mut w.choice)
+            l.on_close(.Pick(""))
+        }
+    }
+}
+
+pub fn on(mut d: Data, mut w: Win, move m: Msg, mut fx: bloodkit.Effects<Msg>) {
+    w.n = w.n + 1u64
+    match m {
+        .Command(c) => {
+            w.last = c.clone()
+            if c == "chat" { w.chat = true }
+            else if c == "stream" { w.parts = w.parts + 1u64 }
+            else if c == "busy" { w.busy = !w.busy }
+            else if c == "find" { w.finding = true }
+            else if c == "files" { w.files = 2u64; w.queued = 2u64 }
+            else if c == "bare" { w.files = 0u64; w.queued = 0u64 }
+            else if c.starts_with("asks:") { w.asks = c[5u64..c.len()].clone(); w.answer = "" }
+        }
+        .Card(id) => w.last = "card:${id}",
+        .CardMenu(id) => w.last = "menu:${id}",
+        .Typed(caret) => {
+            w.last = "typed"
+            w.names = caret > 0i64 && caret.to_u64() <= w.draft.len() && w.draft[0u64..caret.to_u64()].ends_with("@")
+        }
+        .Pick(name) => {
+            w.last = "pick:${name}"
+            w.names = false
+            if name.len() > 0u64 { w.draft.push("${name} ") }
+        }
+        .Link(url) => w.last = "link:${url}",
+        .Told(what) => {
+            w.last = what.clone()
+            if what == "send" || what == "queue" { w.draft = "" }
+        }
+    }
+}
