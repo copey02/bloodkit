@@ -913,25 +913,25 @@ priv fn audit_pure_begin(p: UiAuditProfile, w: f32, h: f32) -> RenderContext {
 priv struct AuditPure {
     /// The text of the page that is drawn now
     runs: Vec<AuditRun>
-    /// By size, weight and text
+    /// By size, weight, font and text
     widths: Map<str, f32>
 }
 
 priv fn audit_pure_new() -> AuditPure { AuditPure { runs: Vec.new(), widths: Map.new() } }
 
-priv fn audit_pure_width(mut pure: AuditPure, text: str, size: f32, weight: u32) -> f32 needs { UiHost } {
-    let key = "${(size * 100.0).to_u64()} ${weight} ${text}"
+priv fn audit_pure_width(mut pure: AuditPure, text: str, size: f32, weight: u32, mono: bool = false) -> f32 needs { UiHost } {
+    let key = "${(size * 100.0).to_u64()} ${weight}${if mono { "m" } else { "" }} ${text}"
     if pure.widths.get_cloned(key) is .Some(w) { return w }
-    let w = UiHost.measure_text(text, size, weight, false).w
+    let w = UiHost.measure_text(text, size, weight, mono).w
     pure.widths.insert(key.clone(), w)
     w
 }
 
-priv fn audit_pure_fit(mut pure: AuditPure, text: str, max_w: f32, size: f32, weight: u32) -> str needs { UiHost } {
+priv fn audit_pure_fit(mut pure: AuditPure, text: str, max_w: f32, size: f32, weight: u32, mono: bool = false) -> str needs { UiHost } {
     let trimmed = text.trim()
     if trimmed.len() == 0u64 || max_w <= 8.0 { return "" }
-    if audit_pure_width(mut pure, trimmed, size, weight) <= max_w { return trimmed.clone() }
-    let cut = UiHost.truncate_text(trimmed, max_w, size, weight, false)
+    if audit_pure_width(mut pure, trimmed, size, weight, mono) <= max_w { return trimmed.clone() }
+    let cut = UiHost.truncate_text(trimmed, max_w, size, weight, mono)
     if cut == 0u64 { return "" }
     trimmed[0u64..cut].clone()
 }
@@ -939,7 +939,8 @@ priv fn audit_pure_fit(mut pure: AuditPure, text: str, max_w: f32, size: f32, we
 /// Puts a line of `text` at `x`, `y` into the runs, mirrored right to left as `ui_host_emit_line` draws it. With `join`,
 /// it may go on the line before it, if that is the `join`th or a later one: the pieces of one canvas do.
 priv fn audit_pure_put(
-    mut ctx: RenderContext, mut pure: AuditPure, text: str, x: f32, y: f32, size: f32, weight: u32, color: Color, join: Option<u64>
+    mut ctx: RenderContext, mut pure: AuditPure, text: str, x: f32, y: f32, size: f32, weight: u32, color: Color, join: Option<u64>,
+    mono: bool = false
 ) needs { UiHost } {
     if color.a <= 0.01 { return }
     let letters = 0u64
@@ -948,7 +949,7 @@ priv fn audit_pure_put(
         if b != 32u8 && b != 9u8 && (b & 0xC0u8) != 0x80u8 { letters = letters + 1u64 }
     }
     if letters == 0u64 { return }
-    let w = audit_pure_width(mut pure, text, size, weight)
+    let w = audit_pure_width(mut pure, text, size, weight, mono)
     let r = Rect.new(ctx_dir_x(ctx, x, w), y, w, size * 1.1777)
     if r.w <= 0.0 || r.h <= 0.0 { return }
     if join is .Some(first) && pure.runs.len() > first {
@@ -1016,6 +1017,8 @@ priv fn audit_pure_canvas_cmds(
     let accent = sys.blue
     let texts = 0u64
     let dots: Vec<UiCanvasDraw> = Vec.new()
+    // Where the last `UI_CV_TEXT` or `UI_CV_TEXT_FLOW` ended, as in `ui_draw_canvas_cmds`
+    let pen: f32 = 0.0
     ctx_push_clip(mut ctx, cr)
     for i in 0..c.canvas_cmds.len() {
         let m = c.canvas_cmds[i].clone()
@@ -1044,17 +1047,39 @@ priv fn audit_pure_canvas_cmds(
         } else if m.kind == UI_CV_CIRCLE {
             ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(x - m.radius, y - m.radius, m.radius * 2.0, m.radius * 2.0), col, m.radius, 0.0, Color.clear())
             if audit_status_tint(m.tint) { dots.push(m.clone()) }
-        } else if m.kind == UI_CV_TEXT || m.kind == UI_CV_TEXT_FIT || m.kind == UI_CV_TEXT_RIGHT || m.kind == UI_CV_TEXT_CENTER {
+        } else if m.kind == UI_CV_TEXT || m.kind == UI_CV_TEXT_FLOW || m.kind == UI_CV_TEXT_FIT || m.kind == UI_CV_TEXT_RIGHT || m.kind == UI_CV_TEXT_CENTER {
             texts = texts + 1u64
             // A stack was laid out for the text it was given, so only the app's own drawings are stressed
             let text = if stack { m.text.clone() } else { audit_text(p, m.text) }
             let fit = m.kind == UI_CV_TEXT_FIT
             if fit && !stack { audit_pure_pseudo(p, "note", m.text, c.id, Rect.new(x, y, m.w, m.font_size * 1.3), m.font_size, m.weight, mut pure, mut out) }
-            let shown = if fit { audit_pure_fit(mut pure, text, m.w, m.font_size, m.weight) } else { text.trim().clone() }
+            // Text is ink, not a shape: see `ui_canvas_ink`
+            let ink = match m.tint {
+                .Default => ctx.palette.text_primary,
+                .Gray => ctx.palette.text_secondary,
+                _ => col,
+            }
+            let shown = if fit { audit_pure_fit(mut pure, text, m.w, m.font_size, m.weight, m.mono) } else { text.trim().clone() }
+            let at = x
+            if m.kind == UI_CV_TEXT || m.kind == UI_CV_TEXT_FLOW {
+                if m.kind == UI_CV_TEXT { pen = m.x }
+                at = cr.x + pen
+                let run_w = audit_pure_width(mut pure, text, m.font_size, m.weight, m.mono)
+                // Inline code has a chip behind it
+                if m.radius > 0.0 {
+                    ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(at - 2.0, y - 1.0, run_w + 4.0, m.font_size * 1.3 + 2.0), if p.light { Color.black(0.06) } else { Color.white(0.12) }, m.radius, 0.0, Color.clear())
+                }
+                pen = pen + run_w
+                // The spaces before the first letter, as in indented code, keep their room
+                let lead = 0u64
+                while lead < text.len() && text.byte(lead) == 32u8 { lead = lead + 1u64 }
+                if lead > 0u64 { at = at + audit_pure_width(mut pure, text[0u64..lead], m.font_size, m.weight, m.mono) }
+            } else if shown.len() > 0u64 && !fit {
+                let sw = audit_pure_width(mut pure, shown, m.font_size, m.weight, m.mono)
+                at = if m.kind == UI_CV_TEXT_RIGHT { x - sw } else { x - sw * 0.5 }
+            }
             if shown.len() > 0u64 {
-                let sw = audit_pure_width(mut pure, shown, m.font_size, m.weight)
-                let at = if m.kind == UI_CV_TEXT_RIGHT { x - sw } else if m.kind == UI_CV_TEXT_CENTER { x - sw * 0.5 } else { x }
-                audit_pure_put(mut ctx, mut pure, shown, at, y, m.font_size, m.weight, col, .Some(first))
+                audit_pure_put(mut ctx, mut pure, shown, at, y, m.font_size, m.weight, ink, .Some(first), m.mono)
                 out.texts = out.texts + 1u64
             }
         } else if m.kind == UI_CV_CARD {

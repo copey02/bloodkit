@@ -260,3 +260,115 @@ test "gauntlet: the harness finds adaptive rows and tiles, and a button row's bu
     assert(h.plan.destinations[0].root_page.grids.len() == 0u64)
     h.assert_row("albums", "album_2")
 }
+
+@tag("metal")
+test "gauntlet: a row's inline button is as large to tap while its list scrolls in tiles" {
+    provide { BkHost } {
+        let had_tiles = host_tiled_scroll_is_enabled()
+        let host = ga_host()
+        host.platform = PLATFORM_IOS
+        let h = ga_harness(ga_inline)
+        let page = h.plan.destinations[0].root_page.clone()
+        for tiled in [false, true] {
+            host_tiled_scroll_set_enabled(tiled)
+            let rt = UiWindowRuntime.new("Inline", "dev.bloodkit.test.inline")
+            rt.platform = PLATFORM_IOS
+            ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 2.0, true, 0.0, host.win.prefs)
+            let _ = ui_ios_draw_page_surface(mut rt, mut host, page, false)
+            assert(rt.tiled_render_ok == tiled)
+            for i in 0..3u64 {
+                let id = "plants::plant_${i}::btn"
+                // One region for the finger, and one for the capsule, which VoiceOver finds
+                let regions = 0u64
+                let found = 0u64
+                for hit in host.ctx.hit_regions.view_of() {
+                    if hit.id != id { continue }
+                    regions = regions + 1u64
+                    if hit_ax_rect(hit).h <= 0.5 { assert(hit.rect.w >= 44.0 && hit.rect.h >= 44.0); continue }
+                    found = found + 1u64
+                    for y in [hit.rect.y - 6.0, rect_center_y(hit.rect), rect_bottom(hit.rect) + 6.0] {
+                        assert(ctx_hit_test(host.ctx, Point.new(rect_center_x(hit.rect), y)) is .Some(got) && got.id == id)
+                    }
+                }
+                assert(regions == 2u64 && found == 1u64)
+            }
+        }
+        host_tiled_scroll_set_enabled(had_tiles)
+        window_destroy(host.win)
+    }
+}
+
+priv fn ga_canvas(mut data: GaData, mut win: bool, mut app: App<u64>) {
+    app.title("Canvas")
+    app.page("home", "Home") { p =>
+        p.form { f =>
+            f.section("") { s =>
+                s.canvas("ink", 90.0, "Fern, every week") { cv =>
+                    cv.text("Fern", 0.0, 0.0, 13.0, 400u32, .Default)
+                    cv.text("Every week", 0.0, 30.0, 13.0, 400u32, .Gray)
+                    cv.mono_text("water", 0.0, 60.0, 13.0, 400u32, .Default)
+                }
+            }
+        }
+    }
+}
+
+priv fn ga_rich(mut data: GaData, mut win: bool, mut app: App<u64>) {
+    app.title("Notes")
+    app.page("home", "Home") { p =>
+        p.markdown("note", "# Ferns\n\nWater **every week** with `rain_water`, and *never* in the midday sun by the window.\n\n- one\n- two\n\n| Plant | Days |\n|---|---:|\n| Fern | 7 |\n")
+        p.code("sample", "swift", "func go() {\n    let x = 1 // note\n}\n")
+        p.diff("patch", "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n keep\n-old line\n+new line\n")
+    }
+}
+
+/// The text the pure audit sees in the first canvas of `h`'s page
+priv fn ga_runs(h: UiTestHarness<GaData, bool, u64>, light: bool) -> (Vec<AuditRun>, Palette) {
+    let p = ui_audit_profiles()[0].clone()
+    p.light = light
+    let c = h.plan.destinations[0].root_page.form_sections[0].controls[0].clone()
+    let ctx = audit_pure_begin(p, 402.0, 874.0)
+    let pure = audit_pure_new()
+    let out = UiAuditReport.new()
+    provide { UiHost.Sf } { audit_pure_canvas_cmds(mut ctx, p, c, Rect.new(0.0, 0.0, 370.0, c.height), mut pure, mut out) }
+    (pure.runs.clone(), ctx.palette.clone())
+}
+
+@tag("vm")
+test "gauntlet: the pure audit sees canvas text in the inks that are drawn" {
+    let h = ga_harness(ga_canvas)
+    for light in [true, false] {
+        let (runs, palette) = ga_runs(h, light)
+        assert(runs.len() == 3u64)
+        assert(runs[0].color == palette.text_primary && runs[1].color == palette.text_secondary && runs[2].color == palette.text_primary)
+        // Five letters of SF Mono, not of SF Pro
+        provide { UiHost.Sf } { assert((runs[2].r.w - UiHost.measure_text("water", 13.0, 400u32, true).w).abs() < 0.1) }
+    }
+    h.assert_audit_clean(ga_every_axis())
+}
+
+@tag("vm")
+test "gauntlet: the pure audit follows the runs of a line in rich text" {
+    let h = ga_harness(ga_rich)
+    let letters = 0u64
+    let flows = 0u64
+    for cmd in h.plan.destinations[0].root_page.form_sections[0].controls[0].canvas_cmds {
+        if cmd.kind == UI_CV_TEXT_FLOW { flows = flows + 1u64 }
+        for i in 0..cmd.text.len() {
+            let b = cmd.text.byte(i)
+            if b != 32u8 && (b & 0xC0u8) != 0x80u8 { letters = letters + 1u64 }
+        }
+    }
+    let (runs, _) = ga_runs(h, true)
+    let seen = 0u64
+    for i in 0..runs.len() {
+        seen = seen + runs[i].glyphs
+        for k in (i + 1u64)..runs.len() {
+            let both = rect_isect(runs[i].r, runs[k].r)
+            assert(both.w <= 0.5 || both.h <= 0.5)
+        }
+    }
+    assert(flows > 2u64 && seen == letters)
+    h.assert_audit_clean(UiAuditOptions {})
+    h.assert_audit_clean(ga_every_axis())
+}
