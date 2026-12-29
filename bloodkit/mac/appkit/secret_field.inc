@@ -2,6 +2,11 @@
 // Text area for a secret (TextAreaOptions.secret): dots, an eye button that shows it, and no way out while it is hidden
 // ----------------------------------------------------------------------------
 
+// From Carbon's HIToolbox. Its headers would bring names such as `cancel` with them. This links it wherever the host goes.
+__asm__(".linker_option \"-framework\", \"Carbon\"");
+extern OSStatus EnableSecureEventInput(void);
+extern OSStatus DisableSecureEventInput(void);
+
 @interface BKMacSecretTextView : BKMacHostedTextView <NSLayoutManagerDelegate>
 @property (nonatomic, assign) BOOL bkRevealed;
 @property (nonatomic, copy) void (^bkOnRevealed)(void);

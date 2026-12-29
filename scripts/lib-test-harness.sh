@@ -21,7 +21,7 @@ mac_host_compile() {
         "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
         "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
         "$BLOODKIT_DIR/mac/bloodkit_net.m" \
-        -framework Cocoa -framework Carbon -framework Metal -framework QuartzCore -framework CoreText \
+        -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText \
         -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework IOSurface \
         -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers \
         -framework UserNotifications -framework ImageIO \
@@ -39,7 +39,7 @@ mac_host_compile_inline() {
         "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
         "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
         "$BLOODKIT_DIR/mac/bloodkit_net.m" \
-        -framework Cocoa -framework Carbon -framework Metal -framework QuartzCore -framework CoreText \
+        -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText \
         -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework IOSurface \
         -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers \
         -framework UserNotifications -framework ImageIO \

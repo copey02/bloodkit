@@ -684,7 +684,7 @@ clang -fobjc-arc -fmodules -Wno-c23-extensions -isysroot "$MAC_SDK" -I "$ROOT/bl
     "$ROOT/bloodkit/mac/bloodkit_metal.m" \
     "$ROOT/bloodkit/mac/bloodkit_appkit.m" \
     "$ROOT/bloodkit/mac/bloodkit_net.m" \
-    -framework Cocoa -framework Carbon -framework Metal -framework QuartzCore -framework IOSurface \
+    -framework Cocoa -framework Metal -framework QuartzCore -framework IOSurface \
     -framework CoreText -framework ImageIO -framework AVFoundation -framework CoreMedia \
     -framework CoreVideo -framework UniformTypeIdentifiers -framework UserNotifications \
     -o "$TMP/test_pr94_native"

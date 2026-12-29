@@ -9,7 +9,6 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <CoreImage/CoreImage.h>
-#import <Carbon/Carbon.h>  // secure event input
 #import "bloodkit_secret.h"
 #import <string.h>
 #import <stdlib.h>

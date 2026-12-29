@@ -565,7 +565,7 @@ int main(void) {
 OBJC
     xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Wno-c23-extensions -I"$BLOODKIT_DIR/mac" -I"$ROOT/scripts" \
         "$TMP_DIR/host.m" "$BLOODKIT_DIR/mac/bloodkit_metal.m" "$BLOODKIT_DIR/mac/bloodkit_audio.m" "$BLOODKIT_DIR/mac/bloodkit_net.m" \
-        -framework Cocoa -framework Carbon -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics -framework CoreImage \
+        -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics -framework CoreImage \
         -framework CoreVideo -framework IOSurface -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers \
         -framework UserNotifications -framework ImageIO -framework CoreMedia -framework MediaPlayer -framework Security \
         -framework LocalAuthentication -o "$TMP_DIR/host" || return 1
