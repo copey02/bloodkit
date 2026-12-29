@@ -125,6 +125,9 @@ static CGFloat bk_pulse_contrast(NSColor *a, NSColor *b) {
     [super setHidden:hidden];
     [self bkRefreshAnimationState];
 }
+// Also for a view around it, as in a sidebar that is closed
+- (void)viewDidHide { [super viewDidHide]; [self bkRefreshAnimationState]; }
+- (void)viewDidUnhide { [super viewDidUnhide]; [self bkRefreshAnimationState]; }
 - (NSColor *)bkDotColor {
     __block NSColor *out = nil;
     void (^pick)(void) = ^{
@@ -217,7 +220,7 @@ static CGFloat bk_pulse_contrast(NSColor *a, NSColor *b) {
 }
 - (BOOL)bkRunning { return _timer != nil && _timer.isValid; }
 - (BOOL)bkShouldRun {
-    if (self.hidden || self.bkOccluded || bk_pulse_reduce_motion()) return NO;
+    if (self.hiddenOrHasHiddenAncestor || self.bkOccluded || bk_pulse_reduce_motion()) return NO;
     NSWindow *w = self.window;
     if (!w || !w.isVisible || w.isMiniaturized) return NO;
     if (_windowOccluded && !bk_pulse_force_window_visible()) return NO;

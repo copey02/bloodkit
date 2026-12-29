@@ -6,6 +6,7 @@
 #   (4) rows among rows: Before and After, back in its place, and out of the sidebar
 #   (5) folders: open and close, a ring around the row that takes another, spring loading, .Into
 #   (6) a pinned section instead of cards, rows that can't be dragged, a sidebar that goes away under a drag, the button
+#   (7) a card's name in two lines, and the grid that moves on cards and rows only while their places work and are seen
 #   PinLab, a real app: the pages stand beside the sidebar, a move reaches the app, whose answer is what the sidebar shows,
 #   and 3 seconds at rest tick nothing
 # Drags are driven through the calls UIKit makes. It runs on this Mac (Mac Catalyst). With --udid the host part runs on a
@@ -530,9 +531,63 @@ static void testSectionAndLimits(void) {
     PASS("a pinned section: .Pin(2), .Unpin(1), headings that close; locked rows; a sidebar that goes away under a drag; the button; one column at the largest text");
 }
 
+static NSUInteger movingGrids(UIView *v) {
+    NSUInteger n = [v isKindOfClass:BKIOSPulseGridView.class] && ((BKIOSPulseGridView *)v).bkRunning;
+    for (UIView *c in v.subviews) n += movingGrids(c);
+    return n;
+}
+
+static void testNamesAndWorking(void) {
+    NSString *two = @"Quarterly planning notes";
+    Place *b = place(two, @"doc.text", 0x34A853, @"12");
+    b.pinned = YES;
+    g_places[1] = b;
+    showPlaces();
+    pump(0.4);
+    BKIOSSidebarPlate *one = ((BKIOSSidebarCardCell *)cellOf(@"Today")).plate, *long2 = ((BKIOSSidebarCardCell *)cellOf(two)).plate;
+    [one layoutIfNeeded]; [long2 layoutIfNeeded];
+    CGFloat line = one.name.frame.size.height;
+    CHECK(long2.name.frame.size.height > line * 1.7 && long2.name.frame.size.height < line * 2.3, "'%s' is %.1f high, a line %.1f", S(two), long2.name.frame.size.height, line);
+    CHECK(CGRectGetMinY(long2.name.frame) >= CGRectGetMaxY(long2.count.frame) - 2 && CGRectGetMaxY(long2.name.frame) <= long2.bounds.size.height - 8, "the name lies at %s in %s", S(NSStringFromCGRect(long2.name.frame)), S(NSStringFromCGRect(long2.bounds)));
+    CHECK(CGSizeEqualToSize(one.bounds.size, long2.bounds.size), "a card has a size of its own");
+    CHECK(movingGrids(g_list) == 0 && !one.pulse, "a grid without work");
+    named(@"All").symbol = named(@"Travel").symbol = @"bk.working"; showPlaces();
+    pump(0.4);
+    BKIOSSidebarCardCell *all = (BKIOSSidebarCardCell *)cellOf(@"All");
+    BKIOSSidebarRowCell *travel = (BKIOSSidebarRowCell *)cellOf(@"Travel");
+    [all.plate layoutIfNeeded]; [travel layoutIfNeeded];
+    BKIOSPulseGridView *grid = all.plate.pulse;
+    CHECK(grid.bkRunning && !grid.hidden && all.plate.icon.hidden && travel.pulse.bkRunning && movingGrids(g_list) == 2, "%lu grids move", (unsigned long)movingGrids(g_list));
+    CHECK(grid.frame.size.width >= 14 && CGRectGetMidX(grid.frame) < CGRectGetMidX(all.plate.bounds) && fabs(CGRectGetMidY(grid.frame) - CGRectGetMidY(all.plate.count.frame)) < 2, "the grid is at %s", S(NSStringFromCGRect(grid.frame)));
+    UIImageView *beside = nil;
+    CGRect g = [travel.pulse convertRect:travel.pulse.bounds toView:g_list];
+    for (UIView *v in cellOf(@"Reading").contentView.subviews) if ([v isKindOfClass:UIImageView.class]) beside = (UIImageView *)v;
+    CGRect i = [beside convertRect:beside.bounds toView:g_list];
+    CHECK(beside && fabs(CGRectGetMidX(g) - CGRectGetMidX(i)) < 3, "the row's grid is at %s, the symbol of another at %s", S(NSStringFromCGRect(g)), S(NSStringFromCGRect(i)));
+    NSUInteger was = grid.bkTickCount;
+    pump(0.4);
+    CHECK(grid.bkTickCount >= was + 3, "the grid moved %lu times in 0.4 s", (unsigned long)(grid.bkTickCount - was));
+    CHECK([all.accessibilityValue isEqualToString:@"38, Working"] && !grid.isAccessibilityElement, "VoiceOver reads %s", S(all.accessibilityValue));
+    shot(@"10-working");
+    g_selected = @"All"; showPlaces();
+    pump(0.2);
+    CHECK([((BKIOSSidebarCardCell *)cellOf(@"All")).plate.pulse.bkColor isEqual:UIColor.whiteColor], "the grid is blue on blue");
+    hideSidebar();
+    CHECK(movingGrids(g_side.view) == 0, "a grid moves in a sidebar that is away");
+    showPlaces();
+    pump(0.4);
+    CHECK(movingGrids(g_list) == 2, "%lu grids move after the sidebar came back", (unsigned long)movingGrids(g_list));
+    named(@"All").symbol = @"tray.fill"; named(@"Travel").symbol = @"airplane"; showPlaces();
+    pump(0.4);
+    all = (BKIOSSidebarCardCell *)cellOf(@"All");
+    CHECK(movingGrids(g_side.view) == 0 && !((BKIOSSidebarRowCell *)cellOf(@"Travel")).pulse && !all.plate.icon.hidden && all.plate.icon.image, "a card that is done still works");
+    PASS("a card's name in two lines; bk.working: a grid that moves on the card and on the row, not in a sidebar that is away, 0 Hz once nothing works");
+}
+
 static void runAll(void) {
+    setenv("BK_TEST_REDUCE_MOTION", "0", 1);
     class_replaceMethod(UICollectionView.class, @selector(hasActiveDrag), (IMP)isDragging, "B@:");
-    void (*tests[])(void) = {testCards, testPin, testUnpin, testReorder, testFolders, testSectionAndLimits};
+    void (*tests[])(void) = {testCards, testPin, testUnpin, testReorder, testFolders, testNamesAndWorking, testSectionAndLimits};
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         setPlaces(YES);
         tests[i]();

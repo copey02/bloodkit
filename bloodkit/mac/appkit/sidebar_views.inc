@@ -7,6 +7,9 @@ static const CGFloat BKSidebarInset = 10.0;     // from the pane to the pill of 
 static const CGFloat BKSidebarCardGap = 8.0;
 static const CGFloat BKSidebarCardHeight = 66.0;
 static const CGFloat BKSidebarCardRadius = 11.0;
+static const CGFloat BKSidebarCardIconMid = 18.0;  // from the top of a card
+static const CGFloat BKSidebarCardNameEnd = 7.0;   // from the bottom
+static const CGFloat BKSidebarCardFont = 12.0;
 static const CGFloat BKSidebarRowRadius = 8.0;
 
 typedef NS_ENUM(NSInteger, BKSidebarSlotLook) {
@@ -78,7 +81,9 @@ typedef NS_ENUM(NSInteger, BKSidebarSlotLook) {
 }
 @end
 
-/// One pinned destination: its symbol and count above, its name below.
+@class BKPulseGridView;
+
+/// One pinned destination: its symbol and count above, its name in up to two lines below.
 @interface BKMacSidebarCardView : NSView
 @property (nonatomic, weak) BKMacHostedSidebarManager *bkManager;
 @property (nonatomic, strong) BKMacSidebarNode *node;
@@ -89,6 +94,7 @@ typedef NS_ENUM(NSInteger, BKSidebarSlotLook) {
 @property (nonatomic, readonly) NSImageView *icon;
 @property (nonatomic, readonly) NSTextField *title;
 @property (nonatomic, readonly) NSTextField *count;
+@property (nonatomic, readonly) BKPulseGridView *pulse; // in place of the icon while the destination works
 - (void)refresh;
 @end
 
@@ -158,9 +164,19 @@ static BOOL bk_is_dark(NSAppearance *a) {
     return [[a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua];
 }
 
+static BOOL bk_sidebar_works(BKMacSidebarNode *node) { return !node.picture && [node.symbol isEqualToString:@"bk.working"]; }
+
+/// The size of a card's name, in two lines at most.
+static NSSize bk_sidebar_card_name_size(NSString *name, NSFont *font, CGFloat width, BOOL *cut) {
+    NSRect all = [name boundingRectWithSize:NSMakeSize(fmax(1.0, width), 1000.0) options:NSStringDrawingUsesLineFragmentOrigin attributes:@{ NSFontAttributeName: font }];
+    CGFloat two = ceil(2.0 * [name sizeWithAttributes:@{ NSFontAttributeName: font }].height);
+    if (cut) *cut = all.size.height > two + 1.0;
+    return NSMakeSize(ceil(fmin(all.size.width, width)), ceil(fmin(all.size.height, two)));
+}
+
 static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     if (node.picture) return node.picture;
-    // The working grid of a row moves. On a card stands a still sign
+    // The grid that moves is a view of its own. A picture under the pointer has a still sign
     NSString *name = [node.symbol isEqualToString:@"bk.working"] ? @"arrow.triangle.2.circlepath" : node.symbol;
     NSImage *img = name.length > 0u ? [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil] : nil;
     return [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:points weight:NSFontWeightSemibold]] ?: img;
@@ -180,9 +196,12 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     _icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
     _icon.imageScaling = NSImageScaleNone;
     _title = [NSTextField labelWithString:@""];
-    _title.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
-    _title.lineBreakMode = NSLineBreakByTruncatingTail;
-    _title.maximumNumberOfLines = 1;
+    // Two lines: a card is narrow for a name that a person wrote
+    _title.font = [NSFont systemFontOfSize:BKSidebarCardFont weight:NSFontWeightSemibold];
+    _title.lineBreakMode = NSLineBreakByWordWrapping;
+    _title.cell.wraps = YES;
+    _title.cell.truncatesLastVisibleLine = YES;
+    _title.maximumNumberOfLines = 2;
     _count = [NSTextField labelWithString:@""];
     // Digits of one width, so a count that changes doesn't jump
     NSFont *bold = [NSFont systemFontOfSize:17.0 weight:NSFontWeightBold];
@@ -198,13 +217,13 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     [_title setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
     [NSLayoutConstraint activateConstraints:@[
         [_icon.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11.0],
-        [_icon.centerYAnchor constraintEqualToAnchor:self.topAnchor constant:20.0],
+        [_icon.centerYAnchor constraintEqualToAnchor:self.topAnchor constant:BKSidebarCardIconMid],
         [_count.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-11.0],
         [_count.centerYAnchor constraintEqualToAnchor:_icon.centerYAnchor],
         [_count.leadingAnchor constraintGreaterThanOrEqualToAnchor:_icon.trailingAnchor constant:4.0],
         [_title.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11.0],
         [_title.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-9.0],
-        [_title.centerYAnchor constraintEqualToAnchor:self.bottomAnchor constant:-17.0],
+        [_title.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-BKSidebarCardNameEnd],
     ]];
     self.accessibilityElement = YES;
     self.accessibilityRole = NSAccessibilityButtonRole;
@@ -214,6 +233,7 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 - (BOOL)allowsVibrancy { return NO; }
+- (NSArray *)accessibilityChildren { return nil; } // the card says all of it
 - (BOOL)wantsUpdateLayer { return YES; }
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
@@ -241,6 +261,23 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
 - (void)setSelected:(BOOL)v { if (_selected != v) { _selected = v; [self refresh]; } }
 /// A window in the back shows its selection in grey, as a source list does.
 - (BOOL)filled { return self.selected && self.window.isKeyWindow; }
+/// The grid of a row, in the place of the icon. It is made for the first destination that works, and rests with the others.
+- (void)showWorking:(BOOL)works filled:(BOOL)filled {
+    if (works && !_pulse) {
+        _pulse = [[BKPulseGridView alloc] initWithFrame:NSZeroRect];
+        _pulse.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:_pulse];
+        [NSLayoutConstraint activateConstraints:@[
+            [_pulse.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11.0],
+            [_pulse.centerYAnchor constraintEqualToAnchor:_icon.centerYAnchor],
+            [_pulse.widthAnchor constraintEqualToConstant:16.0],
+            [_pulse.heightAnchor constraintEqualToConstant:16.0],
+        ]];
+    }
+    _icon.hidden = works;
+    _pulse.backgroundStyle = filled ? NSBackgroundStyleEmphasized : NSBackgroundStyleNormal;
+    if (_pulse && _pulse.hidden == works) _pulse.hidden = !works;
+}
 - (void)refresh {
     BKMacSidebarNode *n = self.node;
     BOOL filled = [self filled];
@@ -251,9 +288,14 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     _icon.contentTintColor = filled ? NSColor.whiteColor : n.hasTint ? n.tintColor : NSColor.controlAccentColor;
     _title.textColor = filled ? NSColor.whiteColor : n.disabled ? NSColor.tertiaryLabelColor : NSColor.labelColor;
     _count.textColor = _title.textColor;
-    self.toolTip = _title.intrinsicContentSize.width > self.bounds.size.width - 19.0 && self.bounds.size.width > 0.0 ? name : nil;
+    CGFloat room = self.bounds.size.width - 20.0;
+    BOOL cut = NO, works = bk_sidebar_works(n);
+    if (room > 0.0) (void)bk_sidebar_card_name_size(name, _title.font, room, &cut);
+    _title.preferredMaxLayoutWidth = fmax(0.0, room);
+    self.toolTip = cut ? name : nil;
+    [self showWorking:works filled:filled];
     self.accessibilityLabel = name;
-    self.accessibilityValue = badge.length > 0u ? badge : nil;
+    self.accessibilityValue = !works ? (badge.length > 0u ? badge : nil) : badge.length > 0u ? [badge stringByAppendingString:@", Working"] : @"Working";
     self.accessibilitySelected = self.selected;
     self.accessibilityEnabled = !n.disabled;
     self.needsDisplay = YES;
