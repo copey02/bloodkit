@@ -176,6 +176,7 @@ for bad in abc 1.2.3.4 7b 1,2 '<7>'; do
     refuse "build number '$bad'" "error: --build needs" "${V[@]}" --build "$bad" "${I[@]}"
 done
 refuse "missing icon" "there is no icon file" "${V[@]}" "${B[@]}" --icon "$TMP/nope.png"
+refuse "icon with an alpha channel" "ITMS-90717" "${V[@]}" "${B[@]}" --icon "$TMP/alpha.png"
 refuse "small icon" "is 512x512" "${V[@]}" "${B[@]}" --icon "$TMP/small.png"
 refuse "wide icon" "is 1024x512" "${V[@]}" "${B[@]}" --icon "$TMP/wide.png"
 refuse "JPEG named .png" "is not a PNG" "${V[@]}" "${B[@]}" --icon "$TMP/jpeg.png"
@@ -600,12 +601,10 @@ if [[ "$QUICK" -eq 1 ]]; then echo "BK_IOS_ARCHIVE_PASS (quick, $PASSED checks)"
 # --- Other apps and plain builds ---
 
 # Without the options it can do without
-if ! ./bin/bk archive ios --version 2.0 --build 43 --icon ../alpha.png --out-dir ../out > "$TMP/archive.log" 2>&1; then
+if ! ./bin/bk archive ios --version 2.0 --build 43 "${I[@]}" --out-dir ../out > "$TMP/archive.log" 2>&1; then
     cat "$TMP/archive.log"
     fail "second archive"
 fi
-[[ "$(cat "$TMP/archive.log")" == *"has an alpha channel"* ]] || fail "no warning about the alpha channel"
-ok "warning about an icon with an alpha channel"
 same "version of the second archive" "$(get "$ARCHIVE" ApplicationProperties.CFBundleShortVersionString)" 2.0
 same "icon without an accent colour" "$(get "$BUNDLE" CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName)" AppIcon
 same "no entitlements by default" "$(codesign -d --entitlements - --xml "$BUNDLE" 2>/dev/null)" ""
