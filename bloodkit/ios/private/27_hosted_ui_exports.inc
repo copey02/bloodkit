@@ -33,6 +33,18 @@ void bk_native_text_set_focus(uint64_t handle, uint32_t field_id, uint32_t focus
     }
 }
 
+uint32_t bk_native_text_caret(uint64_t handle, uint32_t field_id) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    return slot && slot->canvas ? [slot->canvas nativeTextCaret:field_id] : 0u;
+}
+
+uint32_t bk_native_text_replace(uint64_t handle, uint32_t field_id, uint64_t from, uint64_t to, const uint8_t *text, size_t len) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->canvas) return 0u;
+    NSString *put = len ? [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] : @"";
+    return put && [slot->canvas replaceNativeText:field_id from:from to:to with:put] ? 1u : 0u;
+}
+
 uint32_t bk_native_text_is_focused(uint64_t handle, uint32_t field_id) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (slot && slot->canvas) {

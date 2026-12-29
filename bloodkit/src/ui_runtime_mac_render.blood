@@ -478,7 +478,8 @@ priv fn ui_mac_apply_text_poll(
     let pf = [0u32]
     let _ = BkHost.native_text_poll(handle, fid, mut pf, mut buf)
     text = bytes_to_str_lossy(buf.view_of(), len.to_u64())
-    rt.next_text_evs.push(UiTextInputEv { id_hash: fid, surface_id: owner, text: text.clone(), submitted: false, edit_rev: rev })
+    let caret = BkHost.native_text_caret(handle, fid).to_i64() - 1i64
+    rt.next_text_evs.push(UiTextInputEv { id_hash: fid, surface_id: owner, text: text.clone(), submitted: false, edit_rev: rev, caret })
     sync_rev = 0u32
     rt.needs_settle = true
 }
@@ -533,6 +534,7 @@ priv fn ui_mac_form_text(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer:
         ctx.palette.text_primary, ctx.palette.text_tertiary, ctx.palette.accent,
         text, c.placeholder, c.label, focused, true, sync_rev
     )
+    ui_note_text_marks(mut ctx, c)
     ctx_pop_layer(mut ctx)
 }
 
@@ -1725,13 +1727,27 @@ pub fn ui_mac_field_key(plan: UiPlan, is_settings_window: bool, inspector_visibl
     key
 }
 
-/// Does `fx.focus_field` and `fx.unfocus` once the frame is out: a field that came with the same update is there now, and
+/// Does one `fx.text_replace` in the field `key`, if there is one.
+pub fn ui_replace_text(handle: u64, key: str, edit: UiTextEdit) needs { BkHost } {
+    if key.len() == 0u64 { return }
+    let bytes = std.bytes.of_str(edit.text)
+    let _ = BkHost.native_text_replace(handle, fnv1a_u32(key), edit.from, edit.to, bytes.view_of())
+}
+
+/// Does `fx.focus_field`, `fx.unfocus` and `fx.text_replace` once the frame is out: a field that came with the same update is there now, and
 /// one that went with it is not.
 priv fn ui_apply_focus(mut rt: UiWindowRuntime, handle: u64, plan: UiPlan, is_settings_window: bool, inspector_visible: bool) needs { BkHost } {
     if rt.needs_settle { return } // the frame may be older than the request
     if rt.unfocus_req { ios_text_unfocus_all(handle) }
     rt.unfocus_req = false
-    if rt.focus_field_req.len() == 0u64 { return }
+    if rt.focus_field_req.len() > 0u64 { ui_mac_apply_focus_field(mut rt, handle, plan, is_settings_window, inspector_visible) }
+    for edit in rt.text_edits.view_of() {
+        ui_replace_text(handle, ui_mac_field_key(plan, is_settings_window, inspector_visible, edit.field), edit)
+    }
+    rt.text_edits.clear()
+}
+
+priv fn ui_mac_apply_focus_field(mut rt: UiWindowRuntime, handle: u64, plan: UiPlan, is_settings_window: bool, inspector_visible: bool) needs { BkHost } {
     // The Settings window about to open may have the field, and is in front then
     if !rt.want_open_settings || ui_mac_field_key(plan, true, false, rt.focus_field_req).len() == 0u64 {
         ios_text_focus(handle, ui_mac_field_key(plan, is_settings_window, inspector_visible, rt.focus_field_req))

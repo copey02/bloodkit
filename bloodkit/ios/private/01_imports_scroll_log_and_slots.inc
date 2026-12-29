@@ -10,6 +10,7 @@
 
 #import "../mac/bloodkit_event_ring.h"
 #import "../mac/bloodkit_secret.h"
+#import "../mac/bloodkit_typing.h"
 #import <UIKit/UIGestureRecognizerSubclass.h>
 #import <Security/Security.h>
 #import <UserNotifications/UserNotifications.h>

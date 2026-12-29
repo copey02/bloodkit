@@ -138,3 +138,96 @@ test "Escape from a field runs the app's own command, also one for when nobody t
     other.menu("Edit") { m => m.item("Stop", "Esc", 0u32, true, "stop") }
     assert(ui_escape_key(other.plan) == "Esc")
 }
+
+enum ListMsg { Typed(i64), Key(str), Sent }
+
+fn list_draw(mut app: App<ListMsg>, mut note: str, options: TextAreaOptions) {
+    app.destination("a", "A", "a") { d =>
+        d.form { f => f.section("") { s =>
+            s.text_area_ex("note", "Note", mut note, 80.0, options)
+            s.on_typed("note") { caret => .Typed(caret) }
+            s.on_list_key("note") { key => .Key(key.clone()) }
+            s.on_typed("other") { caret => .Typed(caret + 1000i64) }
+            s.on_list_key("other") { key => .Key("other ${key}") }
+        } }
+    }
+}
+
+test "a text area hands its keys and marks to the host" {
+    let app = App<ListMsg>.new(UiFrameInputs.empty())
+    let note = ""
+    let opts = TextAreaOptions.new().with_lists(true).with_marks(["@ann", "", "two\nlines", "/clear"])
+    list_draw(mut app, mut note, opts)
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls[0].clone()
+    assert((ui_text_option_flags(c) & NTF_LISTS) != 0u32)
+    assert(ui_text_marks(c) == "@ann\n/clear")
+    c.secure = true
+    assert(ui_text_marks(c) == "")
+    c.secure = false
+    c.kind = UI_CTRL_TEXT_FIELD
+    assert(ui_text_marks(c) == "" && (ui_text_option_flags(c) & NTF_LISTS) == 0u32)
+}
+
+test "a page hears where the caret is after an edit, once the binding has it" {
+    let inp = UiFrameInputs.empty()
+    inp.text_evs.push(UiTextInputEv { id_hash: fnv1a_u32("note"), text: "hi @an", submitted: false, edit_rev: 1u32, caret: 6i64 })
+    let app = App<ListMsg>.new(inp)
+    let note = "hi @a"
+    list_draw(mut app, mut note, TextAreaOptions.new())
+    assert(note == "hi @an")
+    assert(app.emitted.len() == 1u64)
+    assert(app.emitted[0] is .Typed(6))
+
+    // Nor for a second pass over the same events, or a Return that submits
+    let again = UiFrameInputs.empty()
+    again.consumed = true
+    again.text_evs.push(UiTextInputEv { id_hash: fnv1a_u32("note"), text: "x", submitted: false, edit_rev: 2u32, caret: 1i64 })
+    assert(ui_typed_caret(again, "note") is .None)
+    again.consumed = false
+    assert(ui_typed_caret(again, "note") is .Some(1))
+    again.text_evs[0].submitted = true
+    assert(ui_typed_caret(again, "note") is .None)
+    assert(UiTextInputEv { id_hash: 1u32, text: "", submitted: false, edit_rev: 1u32 }.caret == -1i64)
+}
+
+test "a list's keys go to the page of the area they were pressed in" {
+    let inp = UiFrameInputs.empty()
+    inp.list_key = .Some(UiListKey { id_hash: fnv1a_u32("note"), key: "down" })
+    let app = App<ListMsg>.new(inp.clone())
+    let note = "@a"
+    list_draw(mut app, mut note, TextAreaOptions.new().with_lists(true))
+    assert(note == "@a" && app.emitted.len() == 1u64)
+    let .Key(k) = app.emitted[0] else { assert(false); return }
+    assert(k == "down")
+    inp.consumed = true
+    assert(ui_list_key(inp, "note") == "")
+}
+
+test "every key of a list has its name, and no other command is one" {
+    let presses: Vec<UiPress> = Vec.new()
+    let ev = Event.zero()
+    ev.kind = EV_IME_COMMAND
+    ev.c = 7u32
+    ev.a = IME_CMD_UP
+    assert(!ui_queue_list_key(mut presses, ev))
+    ev.b = 1u32
+    ev.a = IME_CMD_ESCAPE
+    assert(!ui_queue_list_key(mut presses, ev) && presses.len() == 0u64)
+    ev.b = 2u32
+    let names = ["up", "down", "return", "tab", "escape"]
+    let cmds = [IME_CMD_UP, IME_CMD_DOWN, IME_CMD_NEWLINE, IME_CMD_TAB, IME_CMD_ESCAPE]
+    for i in 0..cmds.len() {
+        ev.a = cmds[i]
+        assert(ui_queue_list_key(mut presses, ev))
+        let .Some(k) = presses[i].list_key else { assert(false); return }
+        assert(k.key == names[i] && k.id_hash == 7u32)
+    }
+}
+
+test "text_replace carries its field, range and text" {
+    let fx = Effects.new<ListMsg>()
+    fx.text_replace("note", 3u64, 6u64, "@ann ")
+    assert(fx.cmds.len() == 1u64)
+    assert(fx.cmds[0].kind == UI_FX_TEXT_REPLACE && fx.cmds[0].a == "note" && fx.cmds[0].b == "@ann ")
+    assert(fx.cmds[0].msg_idx_a == 3i64 && fx.cmds[0].msg_idx_b == 6i64)
+}

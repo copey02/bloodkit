@@ -993,6 +993,7 @@ enum {
     BK_NTF_ACCEPTS_FILES = 1u << 13, // paste/drop files and images as file-drop events
     BK_NTF_ESCAPES = 1u << 20, // Escape goes on to the page: BK_EV_IME_COMMAND with BK_IME_CMD_ESCAPE and b = 1
     BK_NTF_REVEALED = 1u << 22, // with MULTILINE | SECURE: the app wants the text shown. The eye button has its own say after that
+    BK_NTF_LISTS = 1u << 24, // Up, Down, Return, Tab and Escape go to the page: BK_EV_IME_COMMAND with b = 2 and the field in c
     BK_NTF_DOCKED = 1u << 23, // macOS: hosted outside the scroll view, even when overlaid
 };
 
@@ -1044,8 +1045,10 @@ typedef struct {
     uint32_t occ_off;
     uint32_t occ_count;
     uint32_t edit_rev;        // latest native edit revision observed by app (0 = none/legacy)
+    uint32_t marks_off;       // words to show in the tint colour, one on a line
+    uint32_t marks_len;
 } BkNativeTextField;
-_Static_assert(sizeof(BkNativeTextField) == 164, "BkNativeTextField must be 164 bytes");
+_Static_assert(sizeof(BkNativeTextField) == 172, "BkNativeTextField must be 172 bytes");
 
 // Poll flag bit packing: bits 0..7 are status flags; bits 8..31 carry the 24-bit monotonic native edit_rev.
 enum {
@@ -1073,6 +1076,10 @@ uint32_t bk_native_text_poll(uint64_t handle, uint32_t field_id,
                              uint32_t *out_flags, uint8_t *out_buf, size_t cap);
 void     bk_native_text_set_focus(uint64_t handle, uint32_t field_id, uint32_t focused);
 uint32_t bk_native_text_is_focused(uint64_t handle, uint32_t field_id);
+// Bytes before the caret, plus 1. 0 if the field isn't there. Text events carry the same number in `mods`.
+uint32_t bk_native_text_caret(uint64_t handle, uint32_t field_id);
+// Puts `text` in place of the bytes from `from` up to `to`, as if typed: Undo takes it back and the app gets the event. 1 if it did.
+uint32_t bk_native_text_replace(uint64_t handle, uint32_t field_id, uint64_t from, uint64_t to, const uint8_t *text, size_t len);
 
 // Hosted Native iOS UIScrollView Regions (real UIKit momentum, rubber-band, bounce, indicators,
 // UIRefreshControl, keyboard dismiss, paging, status-bar scroll-to-top & iOS 26/27 UIScrollEdgeEffect)

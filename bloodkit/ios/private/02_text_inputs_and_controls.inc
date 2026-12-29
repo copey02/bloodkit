@@ -107,6 +107,8 @@ static NSTextAlignment bk_text_align(uint32_t a) {
 @protocol BKIOSHostedEscapeDelegate <NSObject>
 /// Escape on a hardware keyboard, in a field with BK_NTF_ESCAPES.
 - (void)bkHostedFieldEscaped;
+/// A key for the list over a text area with BK_NTF_LISTS: one of BK_IME_CMD_.
+- (void)bkListKey:(uint32_t)key field:(uint32_t)fieldId;
 @end
 static BOOL bk_presses_escape(NSSet<UIPress *> *presses) {
     for (UIPress *press in presses) if (press.key.keyCode == UIKeyboardHIDUsageKeyboardEscape) return YES;
@@ -161,6 +163,19 @@ static UIView *bk_no_keyboard(void) {
     return none;
 }
 
+/// The key that a list over the text area takes instead, or 0. With Shift or Option Return stays with the text.
+static uint32_t bk_list_key(UIKey *key) {
+    if (!key || (key.modifierFlags & (UIKeyModifierShift | UIKeyModifierAlternate | UIKeyModifierCommand | UIKeyModifierControl)) != 0) return 0u;
+    switch (key.keyCode) {
+        case UIKeyboardHIDUsageKeyboardUpArrow: return BK_IME_CMD_UP;
+        case UIKeyboardHIDUsageKeyboardDownArrow: return BK_IME_CMD_DOWN;
+        case UIKeyboardHIDUsageKeyboardTab: return BK_IME_CMD_TAB;
+        case UIKeyboardHIDUsageKeyboardEscape: return BK_IME_CMD_ESCAPE;
+        case UIKeyboardHIDUsageKeyboardReturnOrEnter: return BK_IME_CMD_NEWLINE;
+        default: return 0u;
+    }
+}
+
 @class BKIOSHostedTextView;
 @protocol BKIOSHostedTextSubmitDelegate <NSObject>
 - (void)bkSubmitHostedTextView:(BKIOSHostedTextView *)tv alternate:(BOOL)alternate;
@@ -181,6 +196,8 @@ extern void bk_ios_track_paste_temp_dir(NSString *dir);
 @property (nonatomic, assign) BOOL bkOccluded;
 @property (nonatomic, strong) UILabel *bkPlaceholderLabel;
 @property (nonatomic, assign) BOOL bkEscapes;
+@property (nonatomic, assign) BOOL bkLists;
+@property (nonatomic, assign) BOOL bkTypesReturn; // the Return on its way is meant for the text
 @property (nonatomic, assign) BOOL bkReturnSends;
 @property (nonatomic, assign) BOOL bkAlternateReturn;
 @property (nonatomic, assign) BOOL bkAcceptsFiles;
@@ -246,17 +263,31 @@ extern void bk_ios_track_paste_temp_dir(NSString *dir);
 }
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     id<UITextViewDelegate> d = self.delegate;
+    if (_bkLists && !self.markedTextRange && [d respondsToSelector:@selector(bkListKey:field:)]) {
+        for (UIPress *press in presses) {
+            uint32_t key = bk_list_key(press.key);
+            if (key) { [(id<BKIOSHostedEscapeDelegate>)d bkListKey:key field:_bkFieldId]; return; }
+        }
+    }
     if (_bkEscapes && !self.markedTextRange && bk_presses_escape(presses) && [d respondsToSelector:@selector(bkHostedFieldEscaped)]) {
         [(id<BKIOSHostedEscapeDelegate>)d bkHostedFieldEscaped];
         return;
     }
-    if (self.bkReturnSends) {
+    if (self.bkReturnSends || _bkLists) {
         for (UIPress *press in presses) {
             UIKey *key = press.key;
             if (!key || key.keyCode != UIKeyboardHIDUsageKeyboardReturnOrEnter) continue;
             if (self.markedTextRange != nil) { [super pressesBegan:presses withEvent:event]; return; }
             BOOL shift = (key.modifierFlags & UIKeyModifierShift) != 0;
-            if (shift && !self.bkAlternateReturn) { [super pressesBegan:presses withEvent:event]; return; }
+            BOOL typed = self.bkReturnSends ? shift && !self.bkAlternateReturn : (key.modifierFlags & (UIKeyModifierShift | UIKeyModifierAlternate)) != 0;
+            if (typed) {
+                // UIKit asks about this line break as about any other: see `shouldChangeTextInRange`
+                _bkTypesReturn = YES;
+                [self insertText:@"\n"];
+                _bkTypesReturn = NO;
+                return;
+            }
+            if (!self.bkReturnSends) break;
             [self bkHandleReturnKeyWithShift:shift];
             return;
         }
@@ -598,7 +629,9 @@ static void bk_set_uitextinput_preserving_caret(id<UITextInput> input, NSString 
 @property (nonatomic, assign) BOOL alternateReturn;
 @property (nonatomic, assign) BOOL acceptsFiles;
 @property (nonatomic, assign) BOOL codeMode;
+@property (nonatomic, strong) BKTextMarks *marks;
 @property (nonatomic, strong) BKIOSHostedTextPasteDelegate *pasteDelegate;
+- (uint32_t)caretMark;
 - (UIView *)controlView;
 - (BOOL)controlIsFirstResponder;
 - (NSString *)currentText;
@@ -610,6 +643,13 @@ static void bk_set_uitextinput_preserving_caret(id<UITextInput> input, NSString 
 }
 - (BOOL)controlIsFirstResponder {
     return _isMultiline ? _textView.isFirstResponder : _textField.isFirstResponder;
+}
+/// See bk_native_text_caret.
+- (uint32_t)caretMark {
+    if (_isMultiline) return bk_caret_mark(self.currentText, _textView.selectedRange.location);
+    UITextRange *sel = _textField.selectedTextRange;
+    if (!sel) return 0u;
+    return bk_caret_mark(self.currentText, (NSUInteger)[_textField offsetFromPosition:_textField.beginningOfDocument toPosition:sel.start]);
 }
 - (NSString *)currentText {
     if (_isMultiline) return _textView.text ?: @"";

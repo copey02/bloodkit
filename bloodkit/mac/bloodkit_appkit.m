@@ -10,6 +10,7 @@
 #import <objc/message.h>
 #import <CoreImage/CoreImage.h>
 #import "bloodkit_secret.h"
+#import "bloodkit_typing.h"
 #import <string.h>
 #import <stdlib.h>
 

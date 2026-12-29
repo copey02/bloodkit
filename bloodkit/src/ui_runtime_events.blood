@@ -310,7 +310,19 @@ priv fn ui_native_text(mut presses: Vec<UiPress>, handle: u64, ev: Event) needs 
         id_hash: ev.a, surface_id: ev.d, text: host_event_text(handle, ev.text_off, ev.text_len),
         submitted: ev.kind == EV_NATIVE_TEXT_SUBMITTED, edit_rev: rev,
         flags: ui_native_text_event_flags(ev),
+        caret: ev.mods.to_i64() - 1i64, // the host counts from 1
     })
+}
+
+/// A key that a text area handed to its list (`NTF_LISTS`).
+priv fn ui_queue_list_key(mut presses: Vec<UiPress>, ev: Event) -> bool {
+    if ev.kind != EV_IME_COMMAND || ev.b != 2u32 { return false }
+    let key = if ev.a == IME_CMD_UP { "up" } else if ev.a == IME_CMD_DOWN { "down" } else if ev.a == IME_CMD_NEWLINE { "return" }
+        else if ev.a == IME_CMD_TAB { "tab" } else { "escape" }
+    let p = UiPress.none()
+    p.list_key = .Some(UiListKey { id_hash: ev.c, surface_id: ev.d, key })
+    presses.push(move p)
+    true
 }
 
 /// The inputs for drawing again within the same frame, so nothing appears a frame late: every event counts as seen,
@@ -640,6 +652,11 @@ pub fn ui_ingest_events<Msg: std.Clone>(
         // Native text changed / submitted (both macOS & iOS)
         if ev.kind == EV_NATIVE_TEXT_CHANGED || ev.kind == EV_NATIVE_TEXT_SUBMITTED {
             ui_native_text(mut presses, app.win.handle, ev)
+            continue
+        }
+        if ui_queue_list_key(mut presses, ev) {
+            app.needs_redraw = true
+            app.idle_seconds = 0.0
             continue
         }
 
@@ -1310,6 +1327,8 @@ pub fn ui_exec_effects<Msg: std.Clone + std.Storable + std.Portable>(
             rt_set_goal(mut rt, cmd.a, "", "", UI_GOAL_LIST | UI_GOAL_ANIMATED)
         } else if cmd.kind == UI_FX_SCROLL_ROW {
             rt_set_goal(mut rt, cmd.a, cmd.b, cmd.c, cmd.u)
+        } else if cmd.kind == UI_FX_TEXT_REPLACE {
+            rt.text_edits.push(UiTextEdit { field: cmd.a.clone(), from: cmd.msg_idx_a.to_u64(), to: cmd.msg_idx_b.to_u64(), text: cmd.b.clone() })
         } else if cmd.kind == UI_FX_FOCUS_FIELD {
             rt.focus_field_req = cmd.a.clone()
             rt.unfocus_req = cmd.a.len() == 0u64
