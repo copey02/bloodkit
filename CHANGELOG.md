@@ -24,6 +24,23 @@ List only what is merged on main. Take the entry from the pull request's title.
   requirements with `bk audit --store`. Add opt-in local tracing with `bk trace-dx`.
 - 2026-12-29: Inspect and drive individual dev windows, review the last 32 frame events, and test window lifecycles,
   network faults and accessibility settings with `UiScene`, `UiChaosSession` and replayable VM tests.
+- 2026-12-29: Add `Derived<K, V>`, which keeps a computed value until its key changes, and `Db.table_rev`, a key for it that
+  runs no SQL. `Db.poll` notices commits by another connection. `examples/notes` and `examples/log` no longer sort or filter
+  on every draw.
+- 2026-12-29: Add a highlighter for 13 languages that lexes again only what an edit changed (`HlLexer`, `HlDoc`), find with
+  folded matches (`HlFind`), and text selection by letter, word or line (`UiSel`).
+- 2026-12-29: Add `s.field_error` with `required`, `min_length`, `email` and `submit_or_show` for form errors under their
+  field, `s.date_picker_calendar`, `sh.discard` and `sh.on_dismiss_prevented`.
+- 2026-12-29: Add `fx.undo_action`, an undo step with a notice that has an Undo button, `fx.undo_last`, `fx.announce` for
+  VoiceOver and `fx.set_badge`.
+- 2026-12-29: Add `r.remote_image` with a ThumbHash preview (`thumbhash_decode`), and pages that grow out of a row or tile
+  on iPhone with `r.zoom_source`, `g.zoom_source` and `p.zoom_from`.
+- 2026-12-29: Add `p.no_results`, `d.no_results`, `d.sidebar_section`, and `ui_audit_craft_app` with 11 craft rules for
+  toolbars, sidebars, inspectors, forms and empty pages.
+- 2026-12-29: Bring Mac windows back at the next launch, take part in Services, and show notifications while the app is in
+  front.
+- 2026-12-29: Show iOS bar buttons and the now-playing controls in the Large Content Viewer, open tabs under a dragged item,
+  and put search in the toolbar on iOS 26.
 - 2026-12-28: Add `bk recipe list|show` with 17 compiler-verified recipe packages and the compact starter, `bk verify --json`
   with tiered changed-path planning, locks and an ok-only cache, app-scoped `bk test` (`--all`/`--vendor` and `--vm`), and
   `bk check --sweep --json` to reveal compiler errors hidden by Blood's one-error-per-definition cap.
@@ -52,6 +69,9 @@ List only what is merged on main. Take the entry from the pull request's title.
   verification cache keys, and reject App Store icons with an alpha channel before compilation.
 - 2026-12-29: Use international text metrics in the pure UI host v2 to keep grapheme clusters intact and respect
   Japanese line-breaking rules.
+- 2026-12-29: Let the accent color picked in System Settings win over an app's tint on the Mac, and size Mac sidebars from
+  225 to 350 pt instead of 185 to 320.
+- 2026-12-29: Keep an iOS row drag inside the app that started it, and give nothing about the row to other apps.
 - 2026-12-28: Generate new apps from `recipes/starter` and ship the verified recipes in generated apps; add focusless Mac
   launch flags (`bk run mac --background`, `bk dev mac --background|--foreground`, `bk dev --once`), document hidden
   launch flags and app-local Mac frameworks in `docs/LOW_LEVEL_API.md`, and run `audit.sh` through the VM path with a
@@ -76,12 +96,23 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 - 2026-12-29: Run common commands inside `bkd`, reuse compiled asset catalogs, and preserve rendered tiles when
   a dispatch leaves the visible plan unchanged.
+- 2026-12-29: Let a Mac app at rest sleep until something happens, instead of waking twice a second (47 times in low-level
+  apps). Windows that nobody sees submit no GPU work and stay purgeable, and a large picture is never decoded whole for a
+  small one.
+- 2026-12-29: Free iOS picture memory in the background and under memory pressure, bring the pictures on screen back on
+  resume, and lower the frame rate and image work when the device is hot or in Low Power Mode.
 - 2026-12-28: Cache compiled BloodKit host objects in a shared content-addressed cache so warm Mac edits and fresh
   generated-app iOS builds invoke no host clang, use per-UDID look locks and parallel simulator lanes, and add
   `scripts/test-r2-p1-speed.sh` to gate the speed targets.
 
 ### Fixed
 
+- 2026-12-29: Fix Undo on the Mac after an app overwrites a field, in fields inside scroll views, and from the first key in
+  a new window. The color panel no longer changes the target it had before.
+- 2026-12-29: Fix recipes with an Undo button that did nothing, a Delete that took the first row instead of the selected
+  one, changes written over a store that could not be read, and a setting lost at relaunch.
+- 2026-12-29: Deliver iOS notification taps, Home Screen quick actions, Handoff and Spotlight links through
+  `app.on_open_url`, and move a named iOS store left in Documents to Application Support when it is next used.
 - 2026-12-28: Pass a Mac form segmented control's label instead of its control ID to VoiceOver, and stack a row's badge and
   value below long text when a narrow split-pane row has no room beside it.
 - 2026-12-28: Keep an iOS app running while iOS activates or gives up the audio session. `audio_play` from `on` and
