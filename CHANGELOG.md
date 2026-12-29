@@ -31,12 +31,30 @@ List only what is merged on main. Take the entry from the pull request's title.
   Password and secret fields are never written, and `--reset-state` starts without any of it (#84).
 - 2026-12-29: Add the `scene-fixtures` recipe, which answers an app's requests from files in `bk look --scene` (#84).
 - 2026-12-29: Audit an app with another BloodKit with `bk audit --bloodkit DIR`, as `bk build` does (#84).
+- 2026-12-29: Show a conversation, a log or an agent's work with `p.chat` and `d.chat`. It follows its end while text streams in
+  until someone scrolls up, and holds messages in Markdown, steps that open, pictures, notes and lines with words such as a
+  date (`c.divider`). Over it stand a composer that grows and completes names, questions, waiting messages and find (#85).
+- 2026-12-29: Lay out cards of text with `p.cards` and `d.cards`: a symbol, a note, a title, as much text as fits and a line at
+  the bottom (`g.symbol`, `g.note`, `g.text`, `g.foot`), with the selection, keys and menus of `p.grid` (#85).
+- 2026-12-29: Draw a whole page or cover yourself with `p.canvas`, `d.canvas` and `c.canvas`, while the bars, sidebar and
+  sheets around it stay native. Any canvas can now show pictures (`cv.image`, `cv.image_fit`) and SF Symbols (`cv.symbol`)
+  and have buttons (`cv.tap_region`) and parts to drag (`cv.drag_region`), which VoiceOver and the keyboard reach too.
+  `h.drag` drags in tests (#85).
+- 2026-12-29: Add the `custom-canvas-view` recipe, a player that draws its own page, and say in the guides that the built-in
+  views are optional (#85).
+- 2026-12-29: Leave the Mac's inspector open or closed as the person left it, on every destination, with `d.keep_detail` (#85).
 
 ### Fixed
 
 - 2026-12-29: Build Mac apps that take BloodKit from Git again, with Blood 0.0.25 and 0.0.26. Secret text areas linked Carbon
   with inline assembly, which Blood turns off for packages from Git. They now look it up when they first need it (#84).
 - 2026-12-29: Build and audit apps with a dash in their package name (#84).
+- 2026-12-29: Finish on the last press when the Mac's inspector is opened and closed quickly. AppKit's end of the slide before
+  could undo it, or leave the inspector at another width than its own (#85).
+- 2026-12-29: Copy selected drawn text with Cmd+C and Edit > Copy also while a text area, a field or the sidebar has the
+  keyboard. A selection in the text area itself still comes first (#85).
+- 2026-12-29: Keep what tests copy off the system's clipboard. A process without a window, such as `blood test` and `bk audit`,
+  has a clipboard of its own, and `BK_TEST_CLIPBOARD=1` gives one to an app with windows (#85).
 
 ## [0.7.0] - 2026-12-29
 

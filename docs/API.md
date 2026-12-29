@@ -318,7 +318,7 @@ What is said, from top to bottom. Give each an id that stays the same while its 
 |---|---|
 | `c.user(id, body)` | A message of the user's in a bubble at the trailing edge. Markdown whose single line breaks stay |
 | `c.assistant(id, body)` | An answer in Markdown as wide as the column, with a Copy button under it and on its code |
-| `c.message(id, role, body, options)` | Either of them (`.User`, `.Assistant`) with `ChatMessageOptions.new()` then `.with_streaming(on)`, `.with_copy_button(on)`, `.with_code_copy(on)`, `.with_title(text)` for who it is from, `.with_badge(text, tint)` beside that, `.with_detail(text)` for a quiet line under it |
+| `c.message(id, role, body, options)` | Either of them (a `ChatRole`: `.User` or `.Assistant`) with `ChatMessageOptions.new()` then `.with_streaming(on)`, `.with_copy_button(on)`, `.with_code_copy(on)`, `.with_title(text)` for who it is from, `.with_badge(text, tint)` beside that, `.with_detail(text)` for a quiet line under it |
 | `c.aside(id, body)` | A side remark or a train of thought in smaller, quieter letters |
 | `c.error(id, text)` / `c.note(id, text)` | What went wrong, in red on a card, and what is worth knowing, on a grey one |
 | `c.divider(id, text)` | A line across the conversation with words in its middle: a date, or `"Conversation summarized"` |
@@ -413,7 +413,7 @@ drawing among the controls of a form.
 | `cv.image(path, x, y, w, h, radius)` / `cv.image_fit(...)` | A picture from a file or an `http(s)://` address that fills its box, or is shown whole in it. It is decoded once, off the main thread, at the size it is shown. Until it is there, or if it is missing, a quiet box with a photo symbol stands in |
 | `cv.symbol(name, cx, cy, size, weight, tint)` | An SF Symbol with its middle at `cx`, `cy`. `.Default` is the label color |
 | `cv.tap_region(id, x, y, w, h, ax_label, msg)` | Makes that part a button: a click, a tap, VoiceOver, and Tab and Space on the Mac send `msg`, and the pointer is a hand over it. It draws nothing itself. Give a finger 44 by 44 points |
-| `cv.drag_region(id, x, y, w, h, ax_label) { drag => .Scrub(drag) }` | Makes that part something to drag. It sends a message for the press, each move and the end: `drag.x` and `drag.y` go from 0 to 1 in the region and `drag.phase` is `.Began`, `.Changed` or `.Ended`. The drag goes on outside the region, and the page doesn't scroll under it |
+| `cv.drag_region(id, x, y, w, h, ax_label) { drag => .Scrub(drag) }` | Makes that part something to drag. It sends a message with a `CanvasDrag` for the press, each move and the end: `drag.x` and `drag.y` go from 0 to 1 in the region, and `drag.phase` (`CanvasDragPhase`) is `.Began`, `.Changed` or `.Ended`. The drag goes on outside the region, and the page doesn't scroll under it |
 | `cv.drag_region_ex(..., ax_label, options) { drag => ... }` | The same with `CanvasDragOptions.new().with_value(at, "1:24 of 3:50")`: VoiceOver reads the value, and VoiceOver and the Mac's arrow keys move on from `at` by a tenth |
 
 - Shapes drawn after a picture lie over it, and text and symbols lie over both.
