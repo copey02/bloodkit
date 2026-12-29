@@ -231,7 +231,7 @@ static NSString *bk_now_clock(double s) {
     CGFloat dx = [touch locationInView:self].x - _touchX;
     double was = _at;
     _at = fmin(_length, fmax(0.0, _from + dx / fmax(1.0, self.bounds.size.width) * _length));
-    if ((_at == 0.0 || _at == _length) && was != _at) [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    if ((_at == 0.0 || _at == _length) && was != _at) bk_ios_tick(0.35f, 0.65f);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [self setNeedsLayout];
@@ -561,7 +561,7 @@ static UIFontMetrics *bk_now_metrics(UIFontTextStyle style) {
     bk_slot_push_event(slot, ev);
     [master requestDisplayLinkWake:YES];
 }
-- (void)knock:(UIImpactFeedbackStyle)style { [[[UIImpactFeedbackGenerator alloc] initWithStyle:style] impactOccurred]; }
+- (void)knock:(UIImpactFeedbackStyle)style { bk_ios_tick(style == UIImpactFeedbackStyleMedium ? 0.65f : 0.35f, 0.5f); }
 - (void)tapPlay { [self knock:UIImpactFeedbackStyleMedium]; [self tell:BK_NOW_PLAY item:0u option:0u seconds:0.0]; }
 - (void)tapBack { [self knock:UIImpactFeedbackStyleLight]; [self tell:BK_NOW_BACK item:0u option:0u seconds:0.0]; }
 - (void)tapForward { [self knock:UIImpactFeedbackStyleLight]; [self tell:BK_NOW_FORWARD item:0u option:0u seconds:0.0]; }

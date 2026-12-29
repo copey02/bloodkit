@@ -20,6 +20,12 @@
     }
     _axDirty = YES;
     _axCache = nil;
+    if (_focusById.count || _axById.count) {
+        NSMutableSet *ids = [NSMutableSet set];
+        for (size_t i = 0; i < _axNodeCount; ++i) [ids addObject:@(_axNodes[i].id)];
+        bk_reconcile_dict(_focusById, ids, nil);
+        bk_reconcile_dict(_axById, ids, nil);
+    }
     if (_axFollowId != 0u) {
         // The page has moved to what VoiceOver is on. The element is a new one now, or the control itself
         uint32_t follow = _axFollowId;
@@ -178,7 +184,12 @@
             }
             continue;
         }
-        BKIOSA11yElement *el = [[BKIOSA11yElement alloc] initWithAccessibilityContainer:self];
+        if (!_axById) _axById = [NSMutableDictionary dictionary];
+        BKIOSA11yElement *el = _axById[@(n->id)];
+        if (!el) _axById[@(n->id)] = el = [[BKIOSA11yElement alloc] initWithAccessibilityContainer:self];
+        el.accessibilityLabel = nil;
+        el.accessibilityValue = nil;
+        el.accessibilityCustomActions = nil;
         el.bkNodeId = n->id;
         el.bkFlags = n->flags;
         el.bkZ = n->z_index;
@@ -212,6 +223,7 @@
             case 13:
                 traits = UIAccessibilityTraitStaticText;
                 break;
+            case BK_AX_ROLE_LINK: traits = UIAccessibilityTraitLink; break;
             case 16: // AX_ROLE_HEADING
                 traits = UIAccessibilityTraitStaticText | UIAccessibilityTraitHeader;
                 break;
@@ -271,6 +283,31 @@
                 }
             }
             el.accessibilityCustomActions = axActs;
+        }
+        if ((n->flags & BK_AX_FLAG_HAS_MENU) && !(n->flags & BK_AX_FLAG_DISABLED)) {
+            NSMutableArray *actions = [el.accessibilityCustomActions mutableCopy] ?: [NSMutableArray array];
+            __weak typeof(self) weakCanvas = self;
+            for (size_t j = 0; j < _ctxMenuRegionCount; j++) {
+                BkContextMenuRegion region = _ctxMenuRegions[j];
+                // Declarative context menu IDs append "::ctx" to the row ID.
+                uint32_t contextID = n->id;
+                for (const char *p = "::ctx"; *p; ++p) contextID = (contextID ^ (uint8_t)*p) * 16777619u;
+                if ((region.region_id != n->id && region.region_id != contextID) || (region.flags & BK_CTXMENU_OCCLUDED)) continue;
+                for (size_t k = region.item_off; k < _ctxMenuItemCount && k - region.item_off < region.item_count; k++) {
+                    BkContextMenuItem item = _ctxMenuItems[k];
+                    if (!item.item_id || (item.flags & (1|2|32|64))) continue;
+                    NSString *label = [bk_slice_nsstring(_ctxMenuStrings, _ctxMenuStringsLen, item.title_off, item.title_len) componentsSeparatedByString:@"\t"].firstObject;
+                    if (!label.length || [[actions valueForKey:@"name"] containsObject:label]) continue;
+                    [actions addObject:[[UIAccessibilityCustomAction alloc] initWithName:label actionHandler:^BOOL(UIAccessibilityCustomAction *action) {
+                        (void)action;
+                        BKIOSCanvasView *canvas = weakCanvas;
+                        if (!canvas) return NO;
+                        [canvas performContextMenuPrimaryAction:item.item_id regionId:region.region_id animator:nil];
+                        return YES;
+                    }]];
+                }
+            }
+            el.accessibilityCustomActions = actions;
         }
         [arr addObject:el];
     }
@@ -686,6 +723,7 @@
                 e.swipeHost = [[BKIOSSwipeRowHost alloc] initWithCanvas:self scrollView:e.scrollView];
             }
             [e.swipeHost syncRows:merged isLight:_lastSwipeIsLight requestedContentH:e.latestRequestedContentH];
+            if (bk_drag(self).regions.length) e.swipeHost.collectionView.dragInteractionEnabled = YES;
         } else if (e.swipeHost) {
             [e.swipeHost syncRows:@[] isLight:_lastSwipeIsLight requestedContentH:e.latestRequestedContentH];
         }
@@ -709,6 +747,29 @@
     [self requestDisplayLinkWake:YES];
 }
 
+- (NSArray<UIAccessibilityCustomRotor *> *)accessibilityCustomRotors {
+    if (_bkRotors) return _bkRotors;
+    NSMutableArray *rotors = [NSMutableArray array];
+    __weak typeof(self) weakCanvas = self;
+    for (NSString *name in @[@"Headings", @"Links", @"Errors"]) {
+        [rotors addObject:[[UIAccessibilityCustomRotor alloc] initWithName:name itemSearchBlock:^UIAccessibilityCustomRotorItemResult *(UIAccessibilityCustomRotorSearchPredicate *query) {
+            NSArray *nodes = weakCanvas.accessibilityElements;
+            NSInteger step = query.searchDirection == UIAccessibilityCustomRotorDirectionNext ? 1 : -1;
+            NSInteger i = [nodes indexOfObjectIdenticalTo:query.currentItem.targetElement];
+            if (i == NSNotFound) i = step > 0 ? -1 : (NSInteger)nodes.count;
+            for (i += step; i >= 0 && i < (NSInteger)nodes.count; i += step) {
+                BKIOSA11yElement *el = nodes[i];
+                if (![el isKindOfClass:BKIOSA11yElement.class] || el.bkStandsIn) continue;
+                BOOL hit = [name isEqual:@"Errors"] ? (el.bkFlags & BK_AX_FLAG_ERROR) != 0 :
+                    (el.accessibilityTraits & ([name isEqual:@"Links"] ? UIAccessibilityTraitLink : UIAccessibilityTraitHeader)) != 0;
+                if (hit) return [[UIAccessibilityCustomRotorItemResult alloc] initWithTargetElement:el targetRange:nil];
+            }
+            return nil;
+        }]];
+    }
+    return _bkRotors = [rotors copy];
+}
+
 - (NSArray<id<UIFocusItem>> *)focusItemsInRect:(CGRect)rect {
     // Must merge UIKit's own focus items (hosted controls/text fields/buttons) with Metal rows.
     NSMutableArray<id<UIFocusItem>> *items = [NSMutableArray array];
@@ -725,12 +786,14 @@
         const BkAxNode *n = &_axNodes[i];
         if ((n->flags & 1u) != 0u) continue; // disabled
         if ((n->flags & 8u) != 0u) continue; // native hosted handled by super
-        if (!bk_pointer_role_is_interactive(n->role)) continue;
+        if (n->role != BK_AX_ROLE_LINK && !bk_pointer_role_is_interactive(n->role)) continue;
         if (n->w <= 0.5f || n->h <= 0.5f) continue;
         CGRect nr = CGRectMake(n->x, n->y, n->w, n->h);
         if (!CGRectIntersectsRect(nr, rect)) continue;
-        if (!CGRectIntersectsRect(nr, self.bounds)) continue; // only visible rows reach UIFocusSystem
-        BKIOSFocusItem *it = [[BKIOSFocusItem alloc] init];
+        if (!CGRectIntersectsRect(nr, CGRectInset(self.bounds, 0, -self.bounds.size.height))) continue;
+        if (!_focusById) _focusById = [NSMutableDictionary dictionary];
+        BKIOSFocusItem *it = _focusById[@(n->id)];
+        if (!it) _focusById[@(n->id)] = it = [BKIOSFocusItem new];
         it.nodeId = n->id;
         it.surfaceId = _bkSurfaceId;
         it.itemFrame = nr;

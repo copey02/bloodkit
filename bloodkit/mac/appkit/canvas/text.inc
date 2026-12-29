@@ -100,7 +100,10 @@
         return YES;
     }
     if (commandSelector == @selector(cancelOperation:)) {
-        if (_inSheet || !e.isSearch) return NO; // goes on to the sheet's window, and leaves the keyboard in the field
+        // Goes on to the sheet's window or the popover, and leaves the keyboard in the field
+        if (_inSheet || _isSubSurface) return NO;
+        // A field keeps its text and the keyboard, as everywhere on the Mac. It must not take the page away under the user either
+        if (!e.isSearch) return YES;
         // SwiftUI macOS search field clears query on Escape AND drops focus!
         if ((e.field.stringValue && e.field.stringValue.length > 0) || (e.liveText && e.liveText.length > 0)) {
             e.suppressing = YES;
@@ -275,7 +278,7 @@
             if (isPlain) {
                 tf.bezeled = NO;
                 tf.drawsBackground = NO;
-                tf.focusRingType = NSFocusRingTypeNone;
+                tf.focusRingType = NSFocusRingTypeExterior; // it has no frame of its own that would say where the keyboard is
                 tf.usesSingleLineMode = YES;
                 tf.cell.scrollable = YES;
             }

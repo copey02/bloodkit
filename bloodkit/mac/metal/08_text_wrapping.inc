@@ -116,17 +116,20 @@ uint32_t bk_metal_text_truncate_bytes(BkMetalEngine *eng,
 
     @autoreleasepool {
         CFDictionaryRef attrs = NULL;
+        __attribute__((objc_precise_lifetime)) NSDictionary *paragraph;
         CFStringRef cfStr = NULL;
         CTLineRef line = NULL;
         if (ctl) {
-            attrs = eng->atlas.fonts[ctl->font_slot].ct_attrs;
+            paragraph = bk_paragraph_attrs(eng->atlas.fonts[ctl->font_slot].ct_attrs, mono);
+            attrs = (__bridge CFDictionaryRef)paragraph;
             cfStr = (CFStringRef)CFRetain(ctl->cf_str);
             line = (CTLineRef)CFRetain(ctl->line);
         } else {
             // Longer than BK_LINE_MAX_BYTES, so not in the line cache
-            BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono);
+            BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono & 7u);
             if (!fe || !fe->ct_attrs) return 0;
-            attrs = fe->ct_attrs;
+            paragraph = bk_paragraph_attrs(fe->ct_attrs, mono);
+            attrs = (__bridge CFDictionaryRef)paragraph;
             cfStr = CFStringCreateWithBytes(kCFAllocatorDefault, text, (CFIndex)text_len, kCFStringEncodingUTF8, false);
             if (!cfStr) return 0;
             CFAttributedStringRef cfAttr = CFAttributedStringCreate(kCFAllocatorDefault, cfStr, attrs);
@@ -187,6 +190,7 @@ typedef struct { uint32_t start, end; float x0, x1; BOOL word, spaced, hard; } B
     NSData *offsets;
     NSData *pieces; // nil if only TextKit may break this text
     NSTextStorage *storage;
+    BOOL rtl;
     NSLayoutManager *manager;
     NSTextContainer *container;
 }
@@ -362,6 +366,7 @@ static void bk_wrap_textkit(BKWrapLayout *layout, CGSize size) {
     }
     // Break lines as Apple's own labels do (no lone last word): NSTextField and UILabel use the standard strategy.
     NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.baseWritingDirection = layout->rtl ? NSWritingDirectionRightToLeft : NSWritingDirectionNatural;
     ps.lineBreakMode = NSLineBreakByWordWrapping;
     ps.lineBreakStrategy = NSLineBreakStrategyStandard;
     NSDictionary *attrs = @{
@@ -453,7 +458,12 @@ static void bk_wrap_clear_layouts(void) {
 }
 
 static BKWrapLayout *bk_wrap_layout(BkMetalEngine *eng, NSData *key, const uint8_t *text, size_t text_len, id font) {
-    if (![NSThread isMainThread] || text_len > BK_LINE_MAX_BYTES) return bk_wrap_prepare(text, text_len, font);
+    BOOL rtl = (((const BkWrapKey *)key.bytes)->mono & BK_TEXT_RTL) != 0;
+    if (![NSThread isMainThread] || text_len > BK_LINE_MAX_BYTES) {
+        BKWrapLayout *layout = bk_wrap_prepare(text, text_len, font);
+        if (layout) layout->rtl = rtl;
+        return layout;
+    }
 
     // Omit only the leading width from the result key. Keep the exact font arguments and all the text bytes.
     NSData *identity = [key subdataWithRange:NSMakeRange(sizeof(float), key.length - sizeof(float))];
@@ -462,8 +472,9 @@ static BKWrapLayout *bk_wrap_layout(BkMetalEngine *eng, NSData *key, const uint8
     if (layout && layout->font == font) return layout;
 
     BKWrapLayout *fresh = bk_wrap_prepare(text, text_len, font);
+    if (fresh) fresh->rtl = rtl;
     if (!fresh) return nil;
-    if (bk_wrap_is_plain_text(fresh->string)) {
+    if (!fresh->rtl && bk_wrap_is_plain_text(fresh->string)) {
         const BkWrapKey *k = key.bytes;
         const BkCTLineEntry *whole = bk_atlas_get_ctline(&eng->atlas, text, text_len, k->size, k->weight, k->mono, NULL);
         if (whole) fresh->pieces = bk_wrap_pieces(fresh->string, whole->line, fresh->offsets.bytes);
@@ -494,7 +505,7 @@ uint32_t bk_metal_text_wrap_lines(BkMetalEngine *eng,
         NSData *known = [bk_wrap_cache() objectForKey:key];
         if (known) return bk_wrap_copy_lines(known, out_starts, out_ends, max_lines);
 
-        BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono);
+        BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono & 7u);
         BKWrapLayout *layout = bk_wrap_layout(eng, key, text, text_len, (__bridge id)fe->font);
         if (!layout) return 0;
         NSMutableData *lines = layout->pieces ? bk_wrap_plain_lines(layout->pieces, max_w_pt, font_size_pt) : nil;

@@ -698,6 +698,10 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
     ev.kind = BK_EV_APPEARANCE_CHANGED;
     ev.b = (self.bkSystemTraits.userInterfaceStyle == UIUserInterfaceStyleDark) ? 1u : 0u;
     ev.c = UIAccessibilityIsReduceTransparencyEnabled() ? 1u : 0u;
+    // Rows and their selection cues may be resident in a scroll tile.
+    // A preference wake must schedule a full frame even while idle.
+    _bkNeedsDraw = YES;
+    for (BKIOSCanvasView *page in _subSurfaces.allValues) page.bkNeedsDraw = YES;
     bk_slot_push_event(slot, ev);
     [self requestDisplayLinkWake:YES];
 }

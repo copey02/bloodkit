@@ -1,0 +1,130 @@
+/// How the Mac's command palette (`Cmd+K`) finds a command, and the numbers of the menu items the runtime adds by itself.
+///
+/// The scorer is fzy's (affine gaps, so that letters next to each other and at the start of a word count most), in
+/// thousandths. The palette itself is an AppKit panel over the menu bar's own items: `bk_palette_score` in
+/// `services_and_menus.inc` is this function in C, and both are held to the same scores by their tests.
+namespace bloodkit
+
+/// The View menu's item for the destination `i` of the plan is `UI_MENU_DEST_BASE + i`.
+pub const UI_MENU_DEST_BASE: u32 = 0x42000000u32
+pub const UI_MENU_DEST_MAX: u32  = 256u32
+/// "Command Palette…", which the host answers itself
+pub const UI_MENU_PALETTE: u32   = 0x43000001u32
+/// In place of a menu's number: this item is there already, and only its flags are new
+pub const UI_MENU_FLAGS_ONLY: u32 = 0xFFFFFFFFu32
+
+pub struct UiFuzzyHit {
+    pub score: i32
+    /// The bytes of the title that matched, from left to right
+    pub at: Vec<u64>
+}
+
+const UI_FUZZY_NONE: i32 = -1000000000i32
+/// Anything below it is no match, whatever was taken off since
+const UI_FUZZY_FLOOR: i32 = -500000000i32
+
+priv fn ui_fuzzy_fold(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+/// What a match at a byte is worth for where it stands: after `prev`, or at the very start.
+priv fn ui_fuzzy_bonus(prev: u8, c: u8, first: bool) -> i32 {
+    if first { return 1200i32 }
+    if prev == 47u8 { return 900i32 }
+    if prev == 32u8 || prev == 9u8 || prev == 45u8 || prev == 95u8 { return 800i32 }
+    if prev == 46u8 { return 600i32 }
+    if c >= 65u8 && c <= 90u8 && prev >= 97u8 && prev <= 122u8 { return 700i32 }
+    0i32
+}
+
+/// How well `query` fits `title`: every letter of it, in this order, in upper or lower case. Spaces in it don't count.
+pub fn ui_fuzzy_match(query: str, title: str) -> Option<UiFuzzyHit> {
+    let qb = std.bytes.of_str(query)
+    let tb = std.bytes.of_str(title)
+    let q: Vec<u8> = Vec.new()
+    for c in qb { if c != 32u8 && c != 9u8 { q.push(ui_fuzzy_fold(c)) } }
+    let n = q.len()
+    let m = tb.len()
+    if n == 0u64 || n > m || m > 256u64 { return .None }
+
+    let low: Vec<u8> = Vec.with_capacity(m)
+    let bonus: Vec<i32> = Vec.with_capacity(m)
+    let k = 0u64
+    for j in 0..m {
+        low.push(ui_fuzzy_fold(tb[j]))
+        if k < n && low[j] == q[k] { k = k + 1u64 }
+        bonus.push(ui_fuzzy_bonus(if j == 0u64 { 0u8 } else { tb[j - 1u64] }, tb[j], j == 0u64))
+    }
+    if k < n { return .None }
+
+    // `ends`: the best score with the query's letter i on byte j. `best`: with it on byte j or before.
+    let ends: Vec<i32> = Vec.with_capacity(n * m)
+    let best: Vec<i32> = Vec.with_capacity(n * m)
+    for i in 0..n {
+        let gap = if i + 1u64 == n { 5i32 } else { 10i32 }
+        let run = UI_FUZZY_NONE
+        for j in 0..m {
+            let here = UI_FUZZY_NONE
+            if q[i] == low[j] {
+                if i == 0u64 {
+                    here = bonus[j] - j.to_i32() * 5i32
+                } else if j > 0u64 {
+                    let before = (i - 1u64) * m + j - 1u64
+                    if best[before] > UI_FUZZY_FLOOR { here = best[before] + bonus[j] }
+                    if ends[before] > UI_FUZZY_FLOOR && ends[before] + 1000i32 > here { here = ends[before] + 1000i32 }
+                }
+            }
+            if run > UI_FUZZY_FLOOR { run = run - gap }
+            if here > run { run = here }
+            ends.push(here)
+            best.push(run)
+        }
+    }
+    let score = best[n * m - 1u64]
+    if score <= UI_FUZZY_FLOOR { return .None }
+
+    // Back from the end: the last place each letter can stand in for that score
+    let at: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { at.push(0u64) }
+    let i = n
+    let j = m
+    let joined = false
+    while i > 0u64 {
+        while j > 0u64 {
+            j = j - 1u64
+            let cell = (i - 1u64) * m + j
+            if ends[cell] <= UI_FUZZY_FLOOR || !(joined || ends[cell] == best[cell]) { continue }
+            joined = i > 1u64 && j > 0u64 && ends[cell - m - 1u64] > UI_FUZZY_FLOOR && best[cell] == ends[cell - m - 1u64] + 1000i32
+            at[i - 1u64] = j
+            break
+        }
+        i = i - 1u64
+    }
+    .Some(UiFuzzyHit { score, at })
+}
+
+/// The same for a command: other words for it count less than its title, and show no letters in it.
+pub fn ui_command_match(query: str, title: str, keywords: str) -> Option<UiFuzzyHit> {
+    if ui_fuzzy_match(query, title) is .Some(h) { return .Some(h) }
+    let .Some(k) = ui_fuzzy_match(query, keywords) else { return .None }
+    .Some(UiFuzzyHit { score: k.score - 350i32, at: Vec.new() })
+}
+
+/// The titles that fit, best first: then the shorter one, and then the one that was declared first.
+pub fn ui_command_rank(query: str, titles: [str]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let scores: Vec<i32> = Vec.new()
+    for i in 0..titles.len() {
+        let .Some(h) = ui_fuzzy_match(query, titles[i]) else { continue }
+        let p = out.len()
+        while p > 0u64 && (h.score > scores[p - 1u64] || (h.score == scores[p - 1u64] && titles[i].len() < titles[out[p - 1u64]].len())) { p = p - 1u64 }
+        try { out.insert(p, i)?; scores.insert(p, h.score)? } catch { std.NotFound { .. } => () }
+    }
+    out
+}
+
+/// The destination a menu item switches to, or -1.
+pub fn ui_menu_destination(plan: UiPlan, menu_id: u32) -> i64 {
+    if menu_id < UI_MENU_DEST_BASE || menu_id >= UI_MENU_DEST_BASE + UI_MENU_DEST_MAX { return -1i64 }
+    let i = (menu_id - UI_MENU_DEST_BASE).to_u64()
+    if i >= plan.destinations.len() || plan.destinations[i].ios_only { return -1i64 }
+    i.to_i64()
+}

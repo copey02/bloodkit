@@ -689,7 +689,9 @@ static void bk_tell_ignored_tiles(void) {
 
         // Programmatic scroll request from Blood (scroll to top, scroll to row, speed test, or initial offset)
         if ((r->flags & BK_NSV_SET_OFFSET) != 0u) {
-            BOOL anim = (r->flags & BK_NSV_SET_ANIMATED) != 0u;
+            // A replacement surface must land at the carried offset before
+            // its first visible frame, even during a fold transition.
+            BOOL anim = !isNew && !tookOver && (r->flags & BK_NSV_SET_ANIMATED) != 0u;
             CGFloat baseL = useAutoInset ? sv.adjustedContentInset.left : targetInset.left;
             CGFloat baseT = useAutoInset ? bk_hosted_scroll_top(entry) : targetInset.top;
             CGFloat baseB = useAutoInset ? sv.adjustedContentInset.bottom : (targetInset.bottom + extraBot);

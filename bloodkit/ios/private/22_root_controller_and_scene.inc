@@ -169,11 +169,27 @@ static void bk_lazy_photos_ui_load(void) {
     [super buildMenuWithBuilder:builder];
     bk_ios_r2_install_menu(builder);
 }
-- (void)bkPerformMenuFind:(UICommand *)sender {
-    (void)sender;
-    [self becomeFirstResponder];
+- (BKIOSCanvasView *)bkCommandCanvas {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    return slot ? slot->canvas.activeSurfaceCanvas : nil;
 }
-- (void)bkPerformFind:(id)sender { (void)sender; }
+- (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
+    return bk_edit_selector(action) ? [self.bkCommandCanvas canPerformAction:action withSender:sender] :
+        [super canPerformAction:action withSender:sender];
+}
+- (void)validateCommand:(UICommand *)command {
+    if (bk_edit_selector(command.action)) [self.bkCommandCanvas validateCommand:command];
+    else [super validateCommand:command];
+}
+- (void)cut:(id)sender { [self.bkCommandCanvas cut:sender]; }
+- (void)copy:(id)sender { [self.bkCommandCanvas copy:sender]; }
+- (void)paste:(id)sender { [self.bkCommandCanvas paste:sender]; }
+- (void)selectAll:(id)sender { [self.bkCommandCanvas selectAll:sender]; }
+- (void)delete:(id)sender { [self.bkCommandCanvas delete:sender]; }
+- (void)bkUndoAction:(id)sender { [self.bkCommandCanvas bkUndoAction:sender]; }
+- (void)bkRedoAction:(id)sender { [self.bkCommandCanvas bkRedoAction:sender]; }
+- (void)bkPerformMenuFind:(id)sender { [self.bkCommandCanvas bkPerformMenuFind:sender]; }
+- (void)bkInvokeCommand:(id)sender { [self.bkCommandCanvas bkInvokeCommand:sender]; }
 
 - (NSUndoManager *)undoManager {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);

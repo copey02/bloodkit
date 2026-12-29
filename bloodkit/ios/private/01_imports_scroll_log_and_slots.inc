@@ -19,6 +19,8 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#import <CoreHaptics/CoreHaptics.h>
+static void bk_ios_tick(float intensity, float sharpness);
 #import <math.h>
 #import <string.h>
 #import <stdlib.h>

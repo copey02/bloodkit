@@ -20,6 +20,12 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-29: Find commands and pages with Cmd+K on Mac, preview files with Space and drop files on sidebar items.
+  Resize, reorder or hide table columns across launches and drag to select rows.
+- 2026-12-29: Set up to four iOS sheet heights, including a fraction of the screen or a fit to content. Bind the selected
+  height with `sh.detent_selected` and respond to changes with `sh.on_detent`.
+- 2026-12-29: Drag text or files out of rows with `r.drag_out` and `r.drag_out_file`, skip shortcuts while editing with
+  `app.shortcut_when_not_typing` and mark errors for VoiceOver with `s.error`.
 - 2026-12-29: Expose five tools through `bk mcp`, validate UI plans with `bk plan check`, and check App Store
   requirements with `bk audit --store`. Add opt-in local tracing with `bk trace-dx`.
 - 2026-12-29: Inspect and drive individual dev windows, review the last 32 frame events, and test window lifecycles,
@@ -107,6 +113,9 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Fixed
 
+- 2026-12-29: Remove the gap above full-screen Mac pages and update the display scale once when moving between screens.
+- 2026-12-29: Preserve navigation and text focus when folding or unfolding iPhone Duo. Keep text, taps and VoiceOver
+  aligned in right-to-left layouts.
 - 2026-12-29: Fix Undo on the Mac after an app overwrites a field, in fields inside scroll views, and from the first key in
   a new window. The color panel no longer changes the target it had before.
 - 2026-12-29: Fix recipes with an Undo button that did nothing, a Delete that took the first row instead of the selected

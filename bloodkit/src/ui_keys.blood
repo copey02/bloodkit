@@ -16,7 +16,16 @@ pub struct UiKeyPlace {
     pub lead: i64
     pub lead_id: str
     pub anchor_id: str
+    /// A rubber band has rows for this list (`UI_PICK_ROWS`, or `UI_PICK_NONE` once it spans none), from `pick_from` to
+    /// `pick_to`, by their full ids. With `UI_PICK_MORE` they join the rows that were selected.
+    pub picks: u32 = 0u32
+    pub pick_from: str = ""
+    pub pick_to: str = ""
 }
+
+pub const UI_PICK_ROWS: u32 = 1u32
+pub const UI_PICK_NONE: u32 = 2u32
+pub const UI_PICK_MORE: u32 = 4u32
 
 pub fn UiKeyPlace.none(list: str) -> UiKeyPlace {
     UiKeyPlace { list: list.clone(), lead: -1i64, lead_id: "", anchor_id: "" }
@@ -443,8 +452,31 @@ pub fn ui_collection_next_row<Msg>(mut c: Collection<Msg>, mut sec: UiSectionLis
     ui_key_next(mut c, sec)
 }
 
-/// The part of `c.selection(mut sel)` for the arrow keys and typing. Returns whether there was a key.
+/// Whether a rubber band picks rows of this list in this frame.
+priv fn ui_key_has_picks<Msg>(c: Collection<Msg>) -> bool {
+    c.inputs.key_place.picks != 0u32 && !c.inputs.consumed && c.inputs.platform == PLATFORM_MACOS && c.inputs.key_place.list == c.plan.id
+}
+
+/// The id the app gave a row on screen, from the one it has in the window.
+priv fn ui_key_row_id<Msg>(c: Collection<Msg>, full: str) -> str {
+    for si in 0..c.plan.sections.len() {
+        for ri in 0..c.plan.sections[si].rows.len() { if c.plan.sections[si].rows[ri].full_id == full { return c.plan.sections[si].rows[ri].id.clone() } }
+    }
+    ""
+}
+
+/// The part of `c.selection(mut sel)` for the arrow keys, typing and a rubber band. Returns whether there was a key.
 pub fn ui_key_select<Msg>(mut c: Collection<Msg>, mut sel: SelectionSet, ordered: [str]) -> bool {
+    if ui_key_has_picks(c) {
+        let picks = c.inputs.key_place.picks
+        if (picks & UI_PICK_ROWS) == 0u32 { sel.clear(); return true }
+        let was: Vec<str> = Vec.new()
+        if (picks & UI_PICK_MORE) != 0u32 { was = sel.ids() }
+        sel.set_single(ui_key_row_id(c, c.inputs.key_place.pick_from))
+        sel.select_range(ordered, ui_key_row_id(c, c.inputs.key_place.pick_to))
+        for id in was { sel.add(id) }
+        return true
+    }
     ui_key_round(mut c)
     if c.key.to < 0i64 { return false }
     if !c.inputs.key_extend || !c.bound_sel_active || sel.items.len() == 0u64 {
@@ -470,6 +502,10 @@ pub fn ui_key_finish<Msg>(mut c: Collection<Msg>) -> bool {
     ui_key_round(mut c)
     let bound = c.plan.has_selection
     let anchor_id = c.bound_anchor.clone()
+    if ui_key_has_picks(c) {
+        c.plan.key_place = UiKeyPlace { list: c.plan.id.clone(), lead: -1i64, lead_id: ui_key_row_id(c, c.inputs.key_place.pick_to), anchor_id }
+        return false
+    }
     if c.key.to >= 0i64 {
         if !bound && !c.key.can_select { return false }
         c.plan.key_place = UiKeyPlace { list: c.plan.id.clone(), lead: c.key.to, lead_id: c.key.to_id.clone(), anchor_id }
@@ -588,7 +624,39 @@ pub fn ui_keys_event(mut rt: UiWindowRuntime, mut app: AppController, mut inp: U
         }
         return true
     }
+    // The user's own arrangement of a table's columns: the page sees nothing of such a gesture
+    let gen = rt.chrome.tables.gen
+    let took = if ev.kind == EV_MENU_ACTION { ui_table_menu_action(mut rt.chrome.tables, ev.a) } else { ui_table_event(mut rt.chrome.tables, app.win, app.ctx, ev) }
+    if rt.chrome.tables.gen != gen || app.table_state.gen != rt.chrome.tables.gen {
+        app.table_state = rt.chrome.tables.clone()
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+    }
+    if took {
+        // What the press on a title began is no click any more
+        if ev.kind == EV_MOUSE_UP { app.ctx.pressed_id = "" }
+        return true
+    }
+    if ev.kind == EV_MENU_ACTION {
+        let di = ui_menu_destination(rt.last_plan, ev.a)
+        if di < 0i64 { return false }
+        inp.sidebar_selected_id = rt.last_plan.destinations[di.to_u64()].id.clone()
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return true
+    }
     if !rt.keys_asked { return false }
+    if ui_lasso_event(mut rt, app.ctx, ev) {
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return true
+    }
+    if ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_ESCAPE {
+        if !ui_keys_escape(rt, app.ctx, mut inp) { return false }
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return true
+    }
     if ev.kind == EV_IME_INSERT && rt.key_lists.len() > 0u64 && !ui_keys_in_grid(rt) {
         ui_keys_typed(mut rt, mut inp, host_event_text(app.win.handle, ev.text_off, ev.text_len), host_time_seconds())
         app.needs_redraw = true
@@ -627,6 +695,127 @@ pub fn ui_keys_event(mut rt: UiWindowRuntime, mut app: AppController, mut inp: U
         return true
     }
     false
+}
+
+/// A rubber band that began in the empty space of a list. `list` is empty when there is none. It is held to the list's
+/// rows, so its corners are kept in the coordinates of what the list scrolls.
+pub struct UiLasso {
+    pub list: str
+    pub scroll: str
+    pub body: Rect
+    pub from: Point
+    pub to: Point
+    /// Whether it went far enough to be one, and what it picks: see `UiKeyPlace.picks`
+    pub on: bool
+    pub picks: u32
+    pub more: bool
+    pub first: str
+    pub last: str
+}
+
+pub fn UiLasso.none() -> UiLasso {
+    UiLasso { list: "", scroll: "", body: Rect.zero(), from: Point.zero(), to: Point.zero(), on: false, picks: 0u32, more: false, first: "", last: "" }
+}
+
+priv fn ui_lasso_scroll(rt: UiWindowRuntime, id: str) -> Point {
+    for sc in rt.scrolls { if sc.id == id { return Point.new(sc.mac_x.offset_f64.to_f32(), sc.mac_y.offset_f64.to_f32()) } }
+    Point.zero()
+}
+
+/// Where the rubber band is on screen, within its list.
+pub fn ui_lasso_rect(rt: UiWindowRuntime) -> Rect {
+    let l = rt.chrome.lasso
+    if !l.on { return Rect.zero() }
+    let off = ui_lasso_scroll(rt, l.scroll)
+    let x0 = fmin_f32(l.from.x, l.to.x) - off.x
+    let y0 = fmin_f32(l.from.y, l.to.y) - off.y
+    rect_intersect(Rect.new(x0, y0, (l.from.x - l.to.x).abs(), (l.from.y - l.to.y).abs()), l.body)
+}
+
+/// Whether a list of the page on screen has a selection the app keeps, which a rubber band can change.
+priv fn ui_list_is_selectable(plan: UiPlan, id: str) -> bool {
+    let di = ui_find_active_dest(plan, true)
+    if di < 0i64 { return false }
+    let dest = plan.destinations[di.to_u64()]
+    let n = dest.pushed_pages.len()
+    let cols = if n > 0u64 { dest.pushed_pages[n - 1u64].collections.view_of() } else { dest.root_page.collections.view_of() }
+    for c in cols { if c.id == id { return c.has_selection } }
+    for c in dest.detail_page.collections { if c.id == id { return c.has_selection } }
+    false
+}
+
+/// Mouse events of a rubber band. Returns whether the page must not see the event.
+priv fn ui_lasso_event(mut rt: UiWindowRuntime, ctx: RenderContext, ev: Event) -> bool {
+    let pt = Point.new(ev.x, ev.y)
+    if ev.kind == EV_MOUSE_DOWN {
+        rt.chrome.lasso = UiLasso.none()
+        if ev.a > 1u32 || rt.cover_was_open || rt.last_plan.sheet.open || ctx_hit_test(ctx, pt) is .Some(_) { return false }
+        for kl in rt.key_lists {
+            if kl.is_grid || !rect_contains(kl.body, pt) || !ui_list_is_selectable(rt.last_plan, kl.id) { continue }
+            let off = ui_lasso_scroll(rt, kl.scroll)
+            let at = Point.new(pt.x + off.x, pt.y + off.y)
+            rt.chrome.lasso = UiLasso {
+                list: kl.id.clone(), scroll: kl.scroll.clone(), body: kl.body, from: at, to: at,
+                on: false, picks: 0u32, more: (ev.mods & (MOD_CMD | MOD_SHIFT)) != 0u32, first: "", last: "",
+            }
+            break
+        }
+        return false
+    }
+    if rt.chrome.lasso.list.len() == 0u64 { return false }
+    if ev.kind == EV_MOUSE_UP {
+        let was_on = rt.chrome.lasso.on
+        let picks = rt.chrome.lasso.picks
+        // What it picked with the last move may still have to be told
+        if picks == 0u32 { rt.chrome.lasso = UiLasso.none() } else { rt.chrome.lasso.on = false }
+        return was_on
+    }
+    if ev.kind != EV_MOUSE_DRAGGED { return false }
+    let off = ui_lasso_scroll(rt, rt.chrome.lasso.scroll)
+    rt.chrome.lasso.to = Point.new(pt.x + off.x, pt.y + off.y)
+    let dx = rt.chrome.lasso.to.x - rt.chrome.lasso.from.x
+    let dy = rt.chrome.lasso.to.y - rt.chrome.lasso.from.y
+    if !rt.chrome.lasso.on && dx * dx + dy * dy < 16.0 { return true }
+    rt.chrome.lasso.on = true
+    let r = ui_lasso_rect(rt)
+    let first = ""
+    let last = ""
+    let first_y: f32 = 0.0
+    let last_y: f32 = 0.0
+    for hr in ctx.hit_regions {
+        if hr.role != AX_ROLE_ROW || !hr.id.starts_with("${rt.chrome.lasso.list}::") { continue }
+        if hr.rect.y >= r.y + r.h || hr.rect.y + hr.rect.h <= r.y || hr.rect.x >= r.x + r.w || hr.rect.x + hr.rect.w <= r.x { continue }
+        if first.len() == 0u64 || hr.rect.y < first_y { first = hr.id.clone(); first_y = hr.rect.y }
+        if last.len() == 0u64 || hr.rect.y > last_y { last = hr.id.clone(); last_y = hr.rect.y }
+    }
+    if first == rt.chrome.lasso.first && last == rt.chrome.lasso.last { return true }
+    let more = if rt.chrome.lasso.more { UI_PICK_MORE } else { 0u32 }
+    rt.chrome.lasso.picks = if first.len() > 0u64 { UI_PICK_ROWS | more } else if more == 0u32 { UI_PICK_NONE } else { 0u32 }
+    rt.chrome.lasso.first = first
+    rt.chrome.lasso.last = last
+    true
+}
+
+/// Escape on the page, once an input method, the palette, popovers, sheets, covers and fields had no use for it: it clears
+/// the page's search, and without one goes back a page. An app with a command of its own on Escape gets that instead.
+priv fn ui_keys_escape(rt: UiWindowRuntime, ctx: RenderContext, mut inp: UiFrameInputs) -> bool {
+    if rt.cover_was_open || rt.last_plan.sheet.open || ctx_is_text_focused(ctx) { return false }
+    for i in 0..rt.plain_keys.len() { if rt.plain_keys[i] == "escape" || rt.plain_keys[i] == "esc" { return false } }
+    let di = ui_find_active_dest(rt.last_plan, true)
+    if di < 0i64 { return false }
+    let dest = rt.last_plan.destinations[di.to_u64()]
+    let n = dest.pushed_pages.len()
+    if if n > 0u64 { dest.pushed_pages[n - 1u64].has_search && dest.pushed_pages[n - 1u64].search_query.len() > 0u64 } else { dest.root_page.has_search && dest.root_page.search_query.len() > 0u64 } {
+        inp.search_changed = true
+        inp.search_text = ""
+        inp.search_rev = rt.search_rev
+        return true
+    }
+    if n == 0u64 { return false }
+    inp.nav_popped = true
+    inp.nav_new_depth = n - 1u64
+    inp.nav_shown_depth = n
+    true
 }
 
 /// How long the letters typed into a list belong together, in seconds, measured in an `NSTableView`.
@@ -689,6 +878,15 @@ pub fn ui_keys_pressed(mut rt: UiWindowRuntime, mut app: AppController, ev: Even
 /// The last step of reading a frame's events: which list the keys are for, and where they go on from.
 pub fn ui_keys_inputs(rt: UiWindowRuntime, mut inp: UiFrameInputs) {
     if rt.key_lists.len() == 0u64 { return }
+    if rt.chrome.lasso.picks != 0u32 {
+        let l = rt.chrome.lasso
+        inp.key_list = l.list.clone()
+        inp.key_place = UiKeyPlace.none(l.list)
+        inp.key_place.picks = l.picks
+        inp.key_place.pick_from = l.first.clone()
+        inp.key_place.pick_to = l.last.clone()
+        return
+    }
     if !rt.page_has_keys { inp.select_all_pressed = false }
     inp.key_list = rt.key_list.clone()
     if inp.key_move == 0i64 && inp.key_find.len() == 0u64 && inp.clicked_id.len() == 0u64 && !inp.select_all_pressed { return }
@@ -700,7 +898,11 @@ pub fn ui_keys_inputs(rt: UiWindowRuntime, mut inp: UiFrameInputs) {
 /// Once the page is declared: remembers where the keys are now, and asks for just as much scrolling as shows that row.
 /// Returns whether the page has to scroll, so that the rows that come into sight must be declared.
 pub fn ui_keys_settle(mut rt: UiWindowRuntime, mut ctx: RenderContext, plan: UiPlan, inp: UiFrameInputs) -> bool needs { BkHost } {
-    if inp.key_move == 0i64 && inp.key_find.len() == 0u64 && inp.clicked_id.len() == 0u64 && !inp.select_all_pressed { return false }
+    if rt.chrome.lasso.picks != 0u32 {
+        rt.chrome.lasso.picks = 0u32
+        if !rt.chrome.lasso.on { rt.chrome.lasso = UiLasso.none() }
+    }
+    if inp.key_place.picks == 0u32 && inp.key_move == 0i64 && inp.key_find.len() == 0u64 && inp.clicked_id.len() == 0u64 && !inp.select_all_pressed { return false }
     let di = ui_find_active_dest(plan, true)
     if di < 0i64 { return false }
     let dest = plan.destinations[di.to_u64()]

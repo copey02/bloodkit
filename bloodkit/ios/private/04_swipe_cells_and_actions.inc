@@ -30,6 +30,152 @@
 - (void)performContextMenuPrimaryAction:(uint32_t)actionId regionId:(uint32_t)regionId animator:(id<UIContextMenuInteractionCommitAnimating>)animator;
 @end
 
+@interface BKIOSDragDropCoordinator : NSObject <UIDragInteractionDelegate, UIDropInteractionDelegate>
+@property (nonatomic, weak) BKIOSCanvasView *canvas;
+@property (nonatomic, copy) NSData *regions;
+@property (nonatomic, copy) NSData *strings;
+@property (nonatomic, weak) id<UIDropSession> lastDrop;
+- (UIDragItem *)itemAt:(CGPoint)point row:(uint32_t)row;
+- (BOOL)accepts:(id<UIDropSession>)session;
+- (void)receive:(id<UIDropSession>)session;
+@end
+
+static char bk_drag_key;
+static BKIOSDragDropCoordinator *bk_drag(BKIOSCanvasView *canvas) {
+    return objc_getAssociatedObject(canvas, &bk_drag_key);
+}
+static NSString *bk_file_type(NSItemProvider *p) {
+    for (NSString *identifier in p.registeredTypeIdentifiers) {
+        UTType *type = [UTType typeWithIdentifier:identifier];
+        if ([type conformsToType:UTTypeText] || [type conformsToType:UTTypeURL]) continue;
+        if ([type conformsToType:UTTypeData]) return identifier;
+    }
+    return nil;
+}
+
+@implementation BKIOSDragDropCoordinator
+- (UIDragItem *)itemAt:(CGPoint)point row:(uint32_t)row {
+    const BkIOSDragRegion *regions = self.regions.bytes;
+    for (NSUInteger i = 0; i < self.regions.length / sizeof(*regions); i++) {
+        BkIOSDragRegion r = regions[i];
+        CGRect rect = CGRectMake(r.x, r.y, r.w, r.h);
+        if ((row && row != r.row_id) || !CGRectContainsPoint(rect, point)) continue;
+        if ((size_t)r.payload_off + r.payload_len > self.strings.length) continue;
+        NSString *value = [[NSString alloc] initWithBytes:(const uint8_t *)self.strings.bytes + r.payload_off
+                                                 length:r.payload_len encoding:NSUTF8StringEncoding];
+        if (!value.length) continue;
+        NSItemProvider *provider = r.file ? [[NSItemProvider alloc] initWithContentsOfURL:[NSURL fileURLWithPath:value]]
+                                         : [[NSItemProvider alloc] initWithObject:value];
+        if (!provider) continue;
+        UIDragItem *item = [[UIDragItem alloc] initWithItemProvider:provider];
+        item.localObject = [NSValue valueWithCGRect:rect];
+        __weak BKIOSCanvasView *canvas = self.canvas;
+        item.previewProvider = ^UIDragPreview *{
+            BKIOSCanvasView *cv = canvas;
+            if (!cv) return nil;
+            UIImage *image = [cv snapshotRowForegroundImageForRect:rect keepBottomSeparator:NO] ?: [cv snapshotPreviewImageForRect:rect];
+            UIGraphicsImageRendererFormat *format = UIGraphicsImageRendererFormat.defaultFormat;
+            format.opaque = YES;
+            CGRect bounds = (CGRect){CGPointZero, rect.size};
+            UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:rect.size format:format];
+            UIImage *plate = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+                [ctx fillRect:bounds];
+                [[UIColor.secondarySystemGroupedBackgroundColor resolvedColorWithTraitCollection:cv.traitCollection] setFill];
+                UIRectFill(bounds);
+                [image drawInRect:bounds];
+            }];
+            UIDragPreviewParameters *params = [UIDragPreviewParameters new];
+            params.visiblePath = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:12];
+            return [[UIDragPreview alloc] initWithView:[[UIImageView alloc] initWithImage:plate] parameters:params];
+        };
+        return item;
+    }
+    return nil;
+}
+- (NSArray<UIDragItem *> *)dragInteraction:(UIDragInteraction *)interaction itemsForBeginningSession:(id<UIDragSession>)session {
+    (void)interaction;
+    CGPoint pt = [session locationInView:self.canvas];
+    for (UIView *v = [self.canvas hitTest:pt withEvent:nil]; v && v != self.canvas; v = v.superview)
+        if ([v isKindOfClass:UICollectionView.class] || [v conformsToProtocol:@protocol(UITextInput)]) return @[];
+    UIDragItem *item = [self itemAt:pt row:0];
+    return item ? @[item] : @[];
+}
+- (UITargetedDragPreview *)dragInteraction:(UIDragInteraction *)interaction previewForLiftingItem:(UIDragItem *)item
+                                  session:(id<UIDragSession>)session {
+    (void)interaction; (void)session;
+    UIDragPreview *preview = item.previewProvider ? item.previewProvider() : nil;
+    if (!preview) return nil;
+    CGRect r = [item.localObject CGRectValue];
+    UIDragPreviewTarget *target = [[UIDragPreviewTarget alloc] initWithContainer:self.canvas center:CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r))];
+    return [[UITargetedDragPreview alloc] initWithView:preview.view parameters:preview.parameters target:target];
+}
+- (BOOL)accepts:(id<UIDropSession>)session {
+    if (session.localDragSession) return NO;
+    for (UIDragItem *item in session.items) if (bk_file_type(item.itemProvider)) return YES;
+    return NO;
+}
+- (BOOL)dropInteraction:(UIDropInteraction *)interaction canHandleSession:(id<UIDropSession>)session {
+    (void)interaction;
+    return [self accepts:session];
+}
+- (UIDropProposal *)dropInteraction:(UIDropInteraction *)interaction sessionDidUpdate:(id<UIDropSession>)session {
+    (void)interaction; (void)session;
+    return [[UIDropProposal alloc] initWithDropOperation:UIDropOperationCopy];
+}
+- (void)dropInteraction:(UIDropInteraction *)interaction performDrop:(id<UIDropSession>)session {
+    (void)interaction;
+    [self receive:session];
+}
+- (void)receive:(id<UIDropSession>)session {
+    if (self.lastDrop == session || ![self accepts:session]) return;
+    self.lastDrop = session;
+    uint64_t handle = self.canvas.bkHandle;
+    dispatch_group_t group = dispatch_group_create();
+    NSMutableDictionary *paths = [NSMutableDictionary dictionary];
+    NSArray<UIDragItem *> *items = session.items;
+    [items enumerateObjectsUsingBlock:^(UIDragItem *item, NSUInteger idx, BOOL *stop) {
+        (void)stop;
+        NSString *type = bk_file_type(item.itemProvider);
+        if (!type) return;
+        dispatch_group_enter(group);
+        [item.itemProvider loadFileRepresentationForTypeIdentifier:type completionHandler:^(NSURL *url, NSError *error) {
+            // The provider is allowed to unlink url as soon as this callback returns.
+            if (url.isFileURL && !error) {
+                NSFileManager *fm = NSFileManager.defaultManager;
+                NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"bk-drop-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+                NSString *path = [dir stringByAppendingPathComponent:url.lastPathComponent];
+                if ([fm createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:nil]) {
+                    if ([fm copyItemAtPath:url.path toPath:path error:nil]) {
+                        @synchronized (paths) { paths[@(idx)] = path; }
+                    } else [fm removeItemAtPath:dir error:nil];
+                }
+            }
+            dispatch_group_leave(group);
+        }];
+    }];
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        NSMutableArray *ordered = [NSMutableArray array];
+        for (NSUInteger i = 0; i < items.count; ++i) {
+            NSString *path = paths[@(i)];
+            if (!path) continue;
+            bk_ios_track_paste_temp_dir(path.stringByDeletingLastPathComponent);
+            [ordered addObject:path];
+        }
+        if (ordered.count && bk_slot_get(handle)) bk_ios_queue_dropped_paths(handle, ordered);
+    });
+}
+@end
+
+static void bk_install_drag(BKIOSCanvasView *cv) {
+    BKIOSDragDropCoordinator *coordinator = [BKIOSDragDropCoordinator new];
+    coordinator.canvas = cv;
+    objc_setAssociatedObject(cv, &bk_drag_key, coordinator, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIDragInteraction *drag = [[UIDragInteraction alloc] initWithDelegate:coordinator];
+    drag.enabled = YES;
+    [cv addInteraction:drag];
+    [cv addInteraction:[[UIDropInteraction alloc] initWithDelegate:coordinator]];
+}
+
 @interface BKIOSSwipeActionModel : NSObject
 @property (nonatomic, assign) uint32_t actionId;
 @property (nonatomic, copy) NSString *actionIdStr;

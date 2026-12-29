@@ -664,5 +664,10 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
 - (BOOL)isNativeTextFocused:(uint32_t)fieldId {
     if (fieldId == 0) return [self hasFocusedHostedTextInput];
     BKIOSHostedTextEntry *entry = _hostedTextFields[@(fieldId)];
-    return entry ? entry.controlIsFirstResponder : NO;
+    if (entry.controlIsFirstResponder) return YES;
+    if (!_isSubSurface) {
+        for (BKIOSCanvasView *page in _subSurfaces.allValues)
+            if ([page isNativeTextFocused:fieldId]) return YES;
+    }
+    return NO;
 }

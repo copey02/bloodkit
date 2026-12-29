@@ -33,6 +33,76 @@ static UIFeedbackGenerator *bk_ios_feedback_generator(uint32_t pattern) {
     }
 }
 
+// UIKit remains the fallback on devices without a haptic engine. Do not
+// load the framework or change the audio session when opening the app.
+static BOOL bk_haptics_probed, bk_haptics_started;
+static CHHapticEngine *bk_engine;
+static id<CHHapticPatternPlayer> bk_players[8][8];
+static Class bk_parameter, bk_event, bk_pattern;
+static NSString *bk_intensity, *bk_sharpness, *bk_transient;
+static double bk_haptic_retry;
+static NSString *bk_haptic_constant(void *lib, const char *name) {
+    NSString *__unsafe_unretained const *v = (NSString *__unsafe_unretained const *)dlsym(lib, name);
+    return v ? *v : nil;
+}
+static void bk_haptic_reset(void) {
+    bk_haptics_started = NO;
+    for (int i = 0; i < 8; ++i) for (int j = 0; j < 8; ++j) bk_players[i][j] = nil;
+}
+static BOOL bk_play_tick(float intensity, float sharpness) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        bk_haptics_probed = YES;
+        void *lib = dlopen("/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) return;
+        Class engine = NSClassFromString(@"CHHapticEngine");
+        if (![[engine capabilitiesForHardware] supportsHaptics]) return;
+        bk_parameter = NSClassFromString(@"CHHapticEventParameter");
+        bk_event = NSClassFromString(@"CHHapticEvent");
+        bk_pattern = NSClassFromString(@"CHHapticPattern");
+        bk_intensity = bk_haptic_constant(lib, "CHHapticEventParameterIDHapticIntensity");
+        bk_sharpness = bk_haptic_constant(lib, "CHHapticEventParameterIDHapticSharpness");
+        bk_transient = bk_haptic_constant(lib, "CHHapticEventTypeHapticTransient");
+        if (!bk_intensity || !bk_sharpness || !bk_transient || !bk_parameter || !bk_event || !bk_pattern) return;
+        bk_engine = [(CHHapticEngine *)[engine alloc] initAndReturnError:nil];
+        bk_engine.playsHapticsOnly = YES;
+        bk_engine.autoShutdownEnabled = YES;
+        bk_engine.resetHandler = ^{ dispatch_async(dispatch_get_main_queue(), ^{ bk_haptic_reset(); }); };
+        bk_engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+            (void)reason;
+            dispatch_async(dispatch_get_main_queue(), ^{ bk_haptics_started = NO; });
+        };
+    });
+    if (!bk_engine || CACurrentMediaTime() < bk_haptic_retry) return NO;
+    if (!bk_haptics_started) {
+        bk_haptics_started = [bk_engine startAndReturnError:nil];
+        if (!bk_haptics_started) { bk_haptic_retry = CACurrentMediaTime() + 2; return NO; }
+    }
+    int i = (int)lroundf(fminf(1, fmaxf(0, intensity)) * 7);
+    int j = (int)lroundf(fminf(1, fmaxf(0, sharpness)) * 7);
+    if (!bk_players[i][j]) {
+        NSArray *params = @[
+            [(CHHapticEventParameter *)[bk_parameter alloc] initWithParameterID:bk_intensity value:i / 7.f],
+            [(CHHapticEventParameter *)[bk_parameter alloc] initWithParameterID:bk_sharpness value:j / 7.f]
+        ];
+        CHHapticEvent *event = [(CHHapticEvent *)[bk_event alloc] initWithEventType:bk_transient parameters:params relativeTime:0];
+        if (!event) return NO;
+        CHHapticPattern *pattern = [(CHHapticPattern *)[bk_pattern alloc] initWithEvents:@[event] parameters:@[] error:nil];
+        if (pattern) bk_players[i][j] = [bk_engine createPlayerWithPattern:pattern error:nil];
+    }
+    if ([bk_players[i][j] startAtTime:0 error:nil]) return YES;
+    bk_players[i][j] = nil;
+    bk_haptic_retry = CACurrentMediaTime() + 2;
+    return NO;
+}
+static void bk_ios_tick(float intensity, float sharpness) {
+    if (bk_play_tick(intensity, sharpness)) return;
+    UIImpactFeedbackGenerator *gen = (UIImpactFeedbackGenerator *)bk_ios_feedback_generator(
+        intensity > 0.5f ? BK_HAPTIC_GENERIC : BK_HAPTIC_ALIGNMENT);
+    [gen impactOccurred];
+    [gen prepare];
+}
+
 void bk_haptic_prepare(uint64_t handle, uint32_t pattern) {
     (void)handle;
     @autoreleasepool {

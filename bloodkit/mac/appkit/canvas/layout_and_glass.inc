@@ -38,9 +38,7 @@
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (slot) {
         bk_warn_if_no_live_tick(slot, "live window resize");
-        if (slot->metal) {
-            bk_metal_update_drawable_size(slot->metal, slot->width_pt, slot->height_pt, slot->backing_scale, YES);
-        }
+        [self fitDrawableToSlot:slot];
     }
 }
 
@@ -48,15 +46,20 @@
     [super viewDidEndLiveResize];
     self.bkInLiveResize = NO;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
-    if (slot && slot->metal) {
-        bk_metal_update_drawable_size(slot->metal, slot->width_pt, slot->height_pt, slot->backing_scale, NO);
-    }
+    [self fitDrawableToSlot:slot];
     [self scheduleTileIdleTrim];
 }
 
 - (void)fitMetalLayer {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     bk_metal_fit_layer(slot ? slot->metal : NULL, self.metalLayer, self.bounds);
+}
+
+/// Gives the window's Metal layer the size of the window. Not while the window is hidden: its buffers were handed back, and
+/// `bkUpdateVisibilityForWindow:` asks for new ones once it shows.
+- (void)fitDrawableToSlot:(BkWindowSlot *)slot {
+    if (!slot || !slot->metal || (_hiddenWindow && !_isSubSurface)) return;
+    bk_metal_update_drawable_size(slot->metal, slot->width_pt, slot->height_pt, slot->backing_scale, self.bkInLiveResize);
 }
 
 - (void)bkSyncGeometryWithWindow {
@@ -89,9 +92,8 @@
         slot->width_pt = (float)curSize.width;
         slot->height_pt = (float)curSize.height;
         slot->backing_scale = (float)scale;
-        if (slot->metal) {
-            bk_metal_update_drawable_size(slot->metal, slot->width_pt, slot->height_pt, slot->backing_scale, self.bkInLiveResize);
-        }
+        [self fitDrawableToSlot:slot];
+        bk_report_scale(slot);
         BkEvent ev = {0};
         ev.kind = BK_EV_RESIZE;
         ev.x = (float)curSize.width;

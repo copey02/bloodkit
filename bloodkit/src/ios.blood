@@ -3014,6 +3014,9 @@ pub fn ios_list_row_selection_colored(mut ctx: RenderContext, card_rect: Rect, r
     let rad = if card_rect.h * 0.5 < IOS_CARD_RADIUS { card_rect.h * 0.5 } else { IOS_CARD_RADIUS }
     ctx_push_clip(mut ctx, row_rect)
     ctx_add_rect(mut ctx, layer, card_rect, fill, rad, 0.0, Color.clear())
+    if ctx.prefs.diff_without_color != 0u32 && row_rect.h > 16.0 {
+        ctx_add_rect(mut ctx, layer, Rect.new(row_rect.x + 7.0, row_rect.y + 8.0, 3.0, row_rect.h - 16.0), ctx.palette.text_primary, 1.5, 0.0, Color.clear())
+    }
     ctx_pop_clip(mut ctx)
 }
 
@@ -3550,11 +3553,11 @@ priv fn ios_register_hosted_swipe_row(
         row_id_str: row_id.clone(),
         row_id: fnv1a_u32(row_id),
         flags: fl,
-        rect: r,
+        rect: ctx_dir_rect(ctx, r),
         z_index: ctx.hit_layer_base + 24,
         layer_base: ctx.hit_layer_base,
         has_clip,
-        clip_rect,
+        clip_rect: ctx_dir_rect(ctx, clip_rect),
         actions: acts,
     })
 }
@@ -5124,8 +5127,12 @@ pub fn ios_host_reduce_motion(host: IOSHostState) -> bool {
     host.win.prefs.reduce_motion != 0u32
 }
 
+priv fn ios_logical_insets(sa: EdgeInsets, rtl: bool) -> EdgeInsets {
+    if rtl { EdgeInsets.new(sa.top, sa.right, sa.bottom, sa.left) } else { sa }
+}
+
 pub fn ios_host_layout(host: IOSHostState) -> SafeAreaLayout {
-    let lay = ios_safe_layout_for_size_classes(host.win.width_pt, host.win.height_pt, host.safe_insets, host.kb_height, host.platform, host.horizontal_size_class, host.vertical_size_class)
+    let lay = ios_safe_layout_for_size_classes(host.win.width_pt, host.win.height_pt, ios_logical_insets(host.safe_insets, host.win.prefs.layout_rtl != 0u32), host.kb_height, host.platform, host.horizontal_size_class, host.vertical_size_class)
     lay.margin_leading = if host.margin_leading >= 0.0 { host.margin_leading } else { 16.0 }
     lay.margin_trailing = if host.margin_trailing >= 0.0 { host.margin_trailing } else { 16.0 }
     lay
@@ -5876,7 +5883,8 @@ pub fn ios_sheet_begin(
     mut ctx: RenderContext,
     id: str,
     cfg: HostedSheetConfig,
-    mut open: bool
+    mut open: bool,
+    options: Option<SheetOptionsC> = .None
 ) -> bool needs { BkHost } {
     let fl: u32 = 0u32
     if cfg.medium_detent { fl = fl | SHEET_CFG_DETENT_MEDIUM }
@@ -5910,13 +5918,16 @@ pub fn ios_sheet_begin(
         dimming_alpha: cfg.zoom_dimming_alpha,
     }]
     let info: [SurfaceInfo; 1] = [SurfaceInfo.zero()]
-    let vis = BkHost.surface_sheet_sync(
+    let vis = if options is .Some(opts) && opts.count > 0u32 && host_platform_kind() != PLATFORM_MACOS {
+        let packed: [SheetOptionsC; 1] = [opts]
+        BkHost.surface_sheet_sync_detents(ctx.handle, fnv1a_u32(id), if open { 1u32 } else { 0u32 }, c_cfg, packed, mut info)
+    } else { BkHost.surface_sheet_sync(
         ctx.handle,
         fnv1a_u32(id),
         if open { 1u32 } else { 0u32 },
         c_cfg,
         mut info
-    )
+    ) }
     if (info[0].flags & SURFACE_DISMISSED) != 0u32 {
         open = false
         return false
@@ -6038,7 +6049,7 @@ pub fn ios_surface_layout(ctx: RenderContext, host: IOSHostState) -> SafeAreaLay
     let lay = ios_safe_layout_for_size_classes(
         ctx.viewport.w,
         ctx.viewport.h,
-        ctx.surface_insets,
+        ios_logical_insets(ctx.surface_insets, ctx_is_rtl(ctx)),
         ctx.surface_keyboard_h,
         host.platform,
         host.horizontal_size_class,
@@ -6829,4 +6840,16 @@ pub fn ios_color_well(
         fl, color_pack_argb32(color).to_f64(), 0.0, 0.0, 0.0, Color.clear(), label, "", "", false
     )
     changed
+}
+
+/// Present a selection menu on the bound surface. An empty id dismisses it.
+pub fn ios_edit_menu(ctx: RenderContext, id: str, selection: Rect, editable: bool, menu: ContextMenuBuilder) needs { BkHost } {
+    let rect = ctx_dir_rect(ctx, selection)
+    let regions: Vec<EditMenuRegionC> = Vec.new()
+    if id.len() > 0u64 {
+        regions.push(EditMenuRegionC { region_id: fnv1a_u32(id), flags: 52u32 | (if editable { 8u32 } else { 0u32 }),
+            x: rect.x, y: rect.y, w: rect.w, h: rect.h, source_x: rect_center_x(rect), source_y: rect_center_y(rect),
+            item_count: menu.items.len().to_u32() })
+    }
+    BkHost.edit_menu_regions_sync(ctx.handle, regions.view_of(), menu.items.view_of(), std.bytes.of_str(menu.strings))
 }

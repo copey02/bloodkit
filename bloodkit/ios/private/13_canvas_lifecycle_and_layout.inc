@@ -420,6 +420,11 @@ static void bk_update_window_insets(BkWindowSlot *slot, UIEdgeInsets sa) {
     return BK_VERTICAL_BAR_UNSPECIFIED;
 }
 
+static CGRect bk_surface_reserved_rect(UIView *windowLayout, UIView *target, CGRect rect) {
+    if (!target.window || target == windowLayout) return rect;
+    return [windowLayout convertRect:rect toView:target];
+}
+
 - (uint32_t)copyReservedRegionsOfKind:(uint32_t)kind outRects:(BkRect *)outRects maxRects:(size_t)maxRects {
     if (@available(iOS 27.1, *)) {
         UIViewReservedRegionKind *rk = (kind == BK_RESERVED_REGION_DIVISION)
@@ -431,7 +436,7 @@ static void bk_update_window_insets(BkWindowSlot *slot, UIEdgeInsets sa) {
             // An inactive division can still guide column parity. Occlusions
             // only take layout space while they actually cover content.
             if (!reg.active && kind != BK_RESERVED_REGION_DIVISION) continue;
-            CGRect f = reg.frame;
+            CGRect f = bk_surface_reserved_rect(self.windowLayoutView, [self activeSurfaceCanvas], reg.frame);
             if (f.size.width <= 0.0 || f.size.height <= 0.0) continue;
             if (outRects && (size_t)written < maxRects) {
                 outRects[written] = (BkRect){ (float)f.origin.x, (float)f.origin.y, (float)f.size.width, (float)f.size.height };

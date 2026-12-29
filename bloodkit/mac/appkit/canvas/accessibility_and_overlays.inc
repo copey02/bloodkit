@@ -37,6 +37,86 @@
 
 - (uint32_t)axBuildCount { return _axBuildCount; }
 
+/// Notes for the whole window, its sheet and popovers too: their elements look here.
+- (void)noteAx:(const BkContextMenuItem *)items count:(size_t)count strings:(const uint8_t *)strings len:(size_t)len {
+    NSMutableData *notes = [NSMutableData data];
+    BkAxNote row = {0};
+    for (size_t i = 0; i <= count; i++) {
+        uint32_t kind = i < count ? items[i].flags & 0xFFFF0000u : BK_AX_NOTE_ROW;
+        if (kind == 0u) { row.count++; continue; }
+        if (row.count > 0u) [notes appendBytes:&row length:sizeof(row)];
+        row = (BkAxNote){0};
+        if (i == count) break;
+        if (kind == BK_AX_NOTE_ROW) { row = (BkAxNote){.id = items[i].item_id, .first = (uint32_t)i + 1u}; continue; }
+        // A file's name is the item's own title
+        BkAxNote note = {.id = items[i].item_id, .first = (uint32_t)i, .count = 0u, .kinds = kind};
+        [notes appendBytes:&note length:sizeof(note)];
+    }
+    _axNotes = notes;
+    _axNoteItems = [NSData dataWithBytes:items length:count * sizeof(BkContextMenuItem)];
+    _axNoteStrings = strings && len ? [NSData dataWithBytes:strings length:len] : [NSData data];
+    NSMutableArray<BKCanvasView *> *canvases = [NSMutableArray arrayWithObject:self];
+    if (_sheet.subCanvas) [canvases addObject:_sheet.subCanvas];
+    for (BKMacPopoverEntry *p in _popovers.allValues) if (p.subCanvas) [canvases addObject:p.subCanvas];
+    for (BKCanvasView *c in canvases) {
+        c->_axDirty = YES;
+        c->_axCache = nil;
+    }
+    [self quickLookSelectionChanged];
+}
+
+- (const BkAxNote *)axNoteFor:(uint32_t)nodeId {
+    const BkAxNote *notes = _axNotes.bytes, *found = NULL;
+    for (size_t i = 0; i < _axNotes.length / sizeof(BkAxNote); i++) {
+        if (notes[i].id != nodeId || (notes[i].kinds & BK_AX_NOTE_FILE) != 0u) continue;
+        if (!found || notes[i].kinds != 0u) found = &notes[i];
+    }
+    return found;
+}
+
+/// The rotors that find something on the page now. VoiceOver would say "No items" for the others.
+- (NSArray<NSAccessibilityCustomRotor *> *)axRotors {
+    if (!_axRotors) {
+        _axRotors = @[
+            [[NSAccessibilityCustomRotor alloc] initWithRotorType:NSAccessibilityCustomRotorTypeHeading itemSearchDelegate:(id)self],
+            [[NSAccessibilityCustomRotor alloc] initWithRotorType:NSAccessibilityCustomRotorTypeLink itemSearchDelegate:(id)self],
+            [[NSAccessibilityCustomRotor alloc] initWithLabel:@"Errors" itemSearchDelegate:(id)self],
+        ];
+    }
+    NSArray *children = [self accessibilityChildren];
+    NSMutableArray<NSAccessibilityCustomRotor *> *found = [NSMutableArray arrayWithCapacity:_axRotors.count];
+    for (NSAccessibilityCustomRotor *r in _axRotors) {
+        for (id child in children) if ([self rotor:r finds:child]) { [found addObject:r]; break; }
+    }
+    return found;
+}
+
+- (NSArray<NSAccessibilityCustomRotor *> *)accessibilityCustomRotors { return [self axRotors]; }
+
+- (BOOL)rotor:(NSAccessibilityCustomRotor *)rotor finds:(id)child {
+    if (![child isKindOfClass:[BKAxElement class]]) return NO;
+    BKAxElement *el = child;
+    if (rotor.type == NSAccessibilityCustomRotorTypeHeading) return el.bkRole == 16u;
+    if (rotor.type == NSAccessibilityCustomRotorTypeLink) return el.bkRole == 17u || (el.bkKinds & BK_AX_NOTE_LINK) != 0u;
+    return (el.bkKinds & BK_AX_NOTE_ERROR) != 0u;
+}
+
+- (NSAccessibilityCustomRotorItemResult *)rotor:(NSAccessibilityCustomRotor *)rotor
+                      resultForSearchParameters:(NSAccessibilityCustomRotorSearchParameters *)params {
+    NSArray *children = [self accessibilityChildren];
+    BOOL back = params.searchDirection == NSAccessibilityCustomRotorSearchDirectionPrevious;
+    id from = params.currentItem.targetElement;
+    NSUInteger at = from ? [children indexOfObjectIdenticalTo:from] : NSNotFound;
+    NSInteger n = (NSInteger)children.count, step = back ? -1 : 1;
+    for (NSInteger i = at != NSNotFound ? (NSInteger)at + step : back ? n - 1 : 0; i >= 0 && i < n; i += step) {
+        BKAxElement *el = children[(NSUInteger)i];
+        if (![self rotor:rotor finds:el]) continue;
+        if (params.filterString.length > 0 && ![el.bkLabel localizedCaseInsensitiveContainsString:params.filterString]) continue;
+        return [[NSAccessibilityCustomRotorItemResult alloc] initWithTargetElement:(id)el];
+    }
+    return nil;
+}
+
 - (id)accessibilityFocusedUIElement {
     if (self.window) {
         NSResponder *fr = self.window.firstResponder;
@@ -112,9 +192,14 @@
         _axDirty = NO;
         _axBuildCount++;
         NSMutableArray<BKAxElement *> *arr = [NSMutableArray arrayWithCapacity:_axCount];
+        NSMutableDictionary<NSNumber *, BKAxElement *> *byId = [NSMutableDictionary dictionaryWithCapacity:_axCount];
+        BKCanvasView *noted = _masterCanvas ?: self;
         for (size_t i = 0; i < _axCount; i++) {
             const BkAxNode *n = &_axNodes[i];
-            BKAxElement *el = [[BKAxElement alloc] init];
+            uint64_t key = n->id;
+            while (byId[@(key)]) key += 1ull << 32; // texts may share an id
+            BKAxElement *el = _axById[@(key)] ?: [[BKAxElement alloc] init];
+            byId[@(key)] = el;
             el.canvas = self;
             el.accessibilityParent = self;
             el.rectPt = CGRectMake(n->x, n->y, n->w, n->h);
@@ -132,6 +217,25 @@
             } else {
                 el.bkValue = @"";
             }
+            NSMutableArray<NSAccessibilityCustomAction *> *acts = [NSMutableArray array];
+            const BkAxNote *note = [noted axNoteFor:n->id];
+            el.bkKinds = note ? note->kinds : 0u;
+            const BkContextMenuItem *items = noted->_axNoteItems.bytes;
+            for (uint32_t k = 0; note && k < note->count; k++) {
+                const BkContextMenuItem *it = &items[note->first + k];
+                NSString *title = bk_utf8_slice(noted->_axNoteStrings.bytes, noted->_axNoteStrings.length, it->title_off, it->title_len);
+                if (title.length == 0 || (it->flags & 2u) != 0u) continue;
+                uint32_t action = it->item_id;
+                __weak typeof(self) weakSelf = self;
+                [acts addObject:[[NSAccessibilityCustomAction alloc] initWithName:title handler:^BOOL{
+                    BKCanvasView *cv = weakSelf;
+                    BkWindowSlot *sl = cv ? bk_slot_get(cv.bkHandle) : NULL;
+                    if (!sl) return NO;
+                    bk_slot_push_event(sl, (BkEvent){.kind = BK_EV_MENU_ACTION, .a = action, .d = (uint32_t)sl->handle});
+                    [cv requestDisplayLinkWake:YES];
+                    return YES;
+                }]];
+            }
             NSArray<NSNumber *> *rmeta = _reorderAxMeta[@(n->id)];
             if (rmeta.count >= 3) {
                 uint32_t rCol = rmeta[0].unsignedIntValue;
@@ -139,7 +243,6 @@
                 uint32_t rTot = rmeta[2].unsignedIntValue;
                 uint32_t rSec = rmeta.count >= 4 ? rmeta[3].unsignedIntValue : 0u;
                 uint32_t rRow = n->id;
-                NSMutableArray<NSAccessibilityCustomAction *> *acts = [NSMutableArray array];
                 __weak typeof(self) weakSelf = self;
                 if (rIdx > 0u) {
                     [acts addObject:[[NSAccessibilityCustomAction alloc] initWithName:@"Move Up" handler:^BOOL{
@@ -173,11 +276,12 @@
                         return YES;
                     }]];
                 }
-                el.bkCustomActions = acts;
             }
+            el.bkCustomActions = acts;
             [arr addObject:el];
         }
         _axCache = arr;
+        _axById = byId;
     }
     NSView *over = [self viewOverPage];
     // Where BloodKit drew a stand-in for a hosted control or field, VoiceOver gets the real one, so it reads in page order.

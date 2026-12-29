@@ -36,7 +36,7 @@ static NSUInteger bk_foreground_canvases;
 
 
 - (BOOL)canBecomeFirstResponder {
-    return !_isSubSurface;
+    return !_isSubSurface || _bkEditRegion.region_id != 0;
 }
 - (UIView *)inputView { return bk_no_keyboard(); }
 
@@ -261,6 +261,7 @@ static NSUInteger bk_foreground_canvases;
     _contextMenuHost.clipsToBounds = YES;
     _contextMenuHost.accessibilityElementsHidden = YES;
     [self addSubview:_contextMenuHost];
+    bk_install_drag(self);
 
     // Vertical scroll pass-through pan recognizer so flicking vertically across a hosted UITextField scrolls its parent list
     _textScrollPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onHostedTextScrollPan:)];
@@ -335,6 +336,8 @@ static NSUInteger bk_foreground_canvases;
     [nc addObserver:self selector:@selector(onKeyboardWillChangeFrame:) name:UIKeyboardDidChangeFrameNotification object:nil];
     [nc addObserver:self selector:@selector(onKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
     [nc addObserver:self selector:@selector(onA11yChanged:) name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(onA11yChanged:) name:UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(onA11yChanged:) name:UIAccessibilityDarkerSystemColorsStatusDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onA11yChanged:) name:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onA11yChanged:) name:UIContentSizeCategoryDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onSignificantTimeChanged:) name:UIApplicationSignificantTimeChangeNotification object:nil];
@@ -419,6 +422,7 @@ static NSUInteger bk_foreground_canvases;
     _contextMenuHost.clipsToBounds = YES;
     _contextMenuHost.accessibilityElementsHidden = YES;
     [self addSubview:_contextMenuHost];
+    bk_install_drag(self);
 
     _textScrollPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onHostedTextScrollPan:)];
     _textScrollPan.cancelsTouchesInView = YES;
@@ -537,6 +541,11 @@ static NSUInteger bk_foreground_canvases;
            tc.verticalSizeClass != UIUserInterfaceSizeClassCompact;
 }
 
+static UIEdgeInsets bk_first_page_insets(UIEdgeInsets window, BOOL landscape, BOOL hidden, BOOL large) {
+    if (!hidden) window.top += landscape ? 32 : (large ? 96 : 54);
+    return window;
+}
+
 - (void)fillSurfaceInfo:(BkSurfaceInfo *)outInfo visible:(BOOL)visible dismissed:(BOOL)dismissed detent:(uint32_t)detent {
     if (!outInfo) return;
     memset(outInfo, 0, sizeof(BkSurfaceInfo));
@@ -575,7 +584,7 @@ static NSUInteger bk_foreground_canvases;
             if (nav && nav.view.window) {
                 UIViewController *curTop = nav.topViewController;
                 sa = (curTop && curTop.view.window) ? curTop.view.safeAreaInsets : nav.view.safeAreaInsets;
-                CGFloat statusTop = nav.view.safeAreaInsets.top;
+                CGFloat statusTop = nav.view.window.safeAreaInsets.top;
                 if (nav.isNavigationBarHidden) {
                     sa.top = statusTop;
                 } else if ([curTop isKindOfClass:[BKIOSNavPageViewController class]] &&
@@ -599,7 +608,10 @@ static NSUInteger bk_foreground_canvases;
                     sa.top = statusTop + fmax(curBarH, 96.0);
                 }
             } else if (_masterCanvas && _masterCanvas.window) {
-                sa = _masterCanvas.safeAreaInsets;
+                UIWindow *win = _masterCanvas.window;
+                sa = bk_first_page_insets(win.safeAreaInsets,
+                    win.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact,
+                    nav.navigationBarHidden, pvc.bkLargeTitleMode != BK_HNAV_LARGE_NEVER);
             }
         } else if ([_bkOwnerVC isKindOfClass:[BKIOSHostedSheetVC class]]) {
             BKIOSHostedSheetVC *svc = (BKIOSHostedSheetVC *)_bkOwnerVC;
@@ -702,7 +714,32 @@ static NSUInteger bk_foreground_canvases;
         if (outInfo) memset(outInfo, 0, sizeof(BkSurfaceInfo));
         return 0u;
     }
-    return [_hostedBars fillIOSSplitPageInfoForColumn:column level:navLevel outInfo:outInfo];
+    uint32_t result = [_hostedBars fillIOSSplitPageInfoForColumn:column level:navLevel outInfo:outInfo];
+    BKIOSSplitHolder *holder = [_hostedBars activeSplitHolder];
+    BKIOSCanvasView *page = outInfo ? _subSurfaces[@(outInfo->surface_id)] : nil;
+    // The split may already be attached while both new pages still have
+    // the placeholder bounds copied from the master canvas.
+    if (holder && page && (!page.window || holder.primaryPending || holder.secondaryPending ||
+        (!holder.splitVC.isCollapsed && !holder.primaryNav.view.layer.presentationLayer &&
+         fabs(outInfo->width_pt - self.window.bounds.size.width) < 0.5))) {
+        UISplitViewController *split = holder.splitVC;
+        CGFloat w = self.window.bounds.size.width;
+        if (w > 1) {
+            // A detached controller still reports the old columns during a transition.
+            // Resolve the same width constraints without forcing layout mid-containment.
+            CGFloat primary = w * (split.preferredPrimaryColumnWidthFraction > 0 ? split.preferredPrimaryColumnWidthFraction : 0.33);
+            primary = MAX(primary, split.minimumPrimaryColumnWidth);
+            if (split.maximumPrimaryColumnWidth > 0) primary = MIN(primary, split.maximumPrimaryColumnWidth);
+            primary = MIN(primary, w - 320);
+            if (primary > 0) {
+                outInfo->width_pt = column == BK_ISPLIT_COL_PRIMARY ? primary : w - primary;
+                BOOL left = (column == BK_ISPLIT_COL_PRIMARY) != (self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft);
+                if (left) outInfo->safe_right = 0;
+                else outInfo->safe_left = 0;
+            }
+        }
+    }
+    return result;
 }
 
 static BKIOSCanvasView *bk_find_canvas_in_vc(UIViewController *vc, BKIOSCanvasView *fallback) {

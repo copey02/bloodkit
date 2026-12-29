@@ -200,9 +200,10 @@ void bk_get_system_prefs(uint64_t handle, BkSystemPrefs *out_prefs) {
     BkWindowSlot *slot = bk_slot_get(handle);
     UITraitCollection *tc = slot && slot->canvas ? slot->canvas.bkSystemTraits : [UITraitCollection currentTraitCollection];
     if (slot && slot->canvas && !slot->canvas.window && slot->window) tc = slot->window.traitCollection; // under a full-screen cover
+    out_prefs->layout_rtl = tc.layoutDirection == UITraitEnvironmentLayoutDirectionRightToLeft;
     out_prefs->is_dark = (tc.userInterfaceStyle == UIUserInterfaceStyleDark) ? 1u : 0u;
     out_prefs->reduce_transparency = UIAccessibilityIsReduceTransparencyEnabled() ? 1u : 0u;
-    out_prefs->increase_contrast = (tc.accessibilityContrast == UIAccessibilityContrastHigh) ? 1u : 0u;
+    out_prefs->increase_contrast = (tc.accessibilityContrast == UIAccessibilityContrastHigh || UIAccessibilityDarkerSystemColorsEnabled()) ? 1u : 0u;
     out_prefs->reduce_motion = UIAccessibilityIsReduceMotionEnabled() ? 1u : 0u;
     bk_reduce_motion_set_system(out_prefs->reduce_motion);
     out_prefs->diff_without_color = UIAccessibilityShouldDifferentiateWithoutColor() ? 1u : 0u;

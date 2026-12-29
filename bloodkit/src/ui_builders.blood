@@ -9,6 +9,9 @@ namespace bloodkit
 pub struct App<Msg> {
     pub plan: UiPlan
     pub inputs: UiFrameInputs
+    // A platform preview may reuse a frame on a different host. Paths
+    // already queued by the old host belong to its own filesystem.
+    pub drop_source: Option<u32> = .None
     pub emitted: Vec<Msg>
     /// From `emit_once`, in order
     pub emitted_once: Vec<UiOnceMsg<Msg>> = Vec.new()
@@ -23,7 +26,18 @@ pub struct App<Msg> {
 }
 
 pub fn App.new<Msg>(move inputs: UiFrameInputs) -> App<Msg> {
+    for place in inputs.adaptive_places.view_of() {
+        if place.block_id.len() == 0u64 {
+            inputs.layout_right_to_left = place.layout_right_to_left
+            inputs.diff_without_color = place.diff_without_color
+            inputs.text_focused = place.text_focused
+            break
+        }
+    }
+    if inputs.is_rtl { inputs.layout_right_to_left = true }
+    let source: Option<u32> = if inputs.dropped_files.len() > 0u64 { .Some(inputs.platform) } else { .None }
     App {
+        drop_source: move source,
         plan: UiPlan.new(),
         inputs: move inputs,
         emitted: Vec.new(),
@@ -157,6 +171,7 @@ pub fn App.is_ios<Msg>(app: App<Msg>) -> bool { app.inputs.platform != PLATFORM_
 pub fn App.is_compact<Msg>(app: App<Msg>) -> bool { app.inputs.is_compact }
 /// Whether the previous iOS render used a split view and the current width is regular. Always false on Mac.
 pub fn App.is_split<Msg>(app: App<Msg>) -> bool { app.inputs.is_split_showing_both }
+pub fn App.diff_without_color<Msg>(app: App<Msg>) -> bool { app.inputs.diff_without_color }
 pub fn App.is_light_mode<Msg>(app: App<Msg>) -> bool { app.inputs.is_light_mode }
 
 pub fn App.is_online<Msg>(app: App<Msg>) -> bool { app.inputs.is_online }
@@ -208,9 +223,12 @@ priv fn App.emit_lifecycle<Msg: std.Clone>(mut app: App<Msg>, msg: Msg, to_backg
     }
 }
 
-/// Map each file dropped on this Mac window once, in pasteboard order.
+/// Map each file dropped on this window once, in pasteboard order.
 pub fn App.on_file_drop<Msg>(mut app: App<Msg>, map: (str) -> Msg) {
-    if app.inputs.consumed || !app.is_mac() { return }
+    if app.inputs.consumed { return }
+    if app.drop_source is .Some(platform) {
+        if platform != app.inputs.platform { return }
+    }
     for path in app.inputs.dropped_files { app.emitted.push(map(path)) }
 }
 
@@ -454,16 +472,24 @@ pub fn App.nav_path<Msg>(mut app: App<Msg>, mut path: NavPath) {
 
 /// Declares a keyboard shortcut that also automatically generates a native macOS menu command.
 pub fn App.shortcut<Msg>(mut app: App<Msg>, key: str, mods: u32, menu_title: str, move msg: Msg) {
+    app.add_shortcut(key, mods, menu_title, true, move msg)
+}
+
+pub fn App.shortcut_when_not_typing<Msg>(mut app: App<Msg>, key: str, mods: u32, menu_title: str, move msg: Msg) {
+    app.add_shortcut(key, mods, menu_title, false, move msg)
+}
+
+priv fn App.add_shortcut<Msg>(mut app: App<Msg>, key: str, mods: u32, menu_title: str, typing: bool, move msg: Msg) {
     let sc_id = "sc_${key}_${mods}_${menu_title}"
     let mid = 0x51000000u32 | (fnv1a_u32(sc_id) & 0x00FFFFFFu32)
     app.plan.shortcuts.push(UiShortcutPlan {
-        id: sc_id,
+        typing, id: sc_id,
         key: key.clone(),
         mods,
         menu_title: menu_title.clone(),
         menu_id: mid,
     })
-    if !app.inputs.consumed {
+    if !app.inputs.consumed && (typing || !app.inputs.text_focused) {
         let hit_menu = app.inputs.menu_action_id == mid
         let hit_key = app.inputs.shortcut_key == key && (app.inputs.shortcut_mods & (MOD_CMD | MOD_SHIFT | MOD_ALT | MOD_CTRL)) == (mods & (MOD_CMD | MOD_SHIFT | MOD_ALT | MOD_CTRL))
         if hit_menu || hit_key {
@@ -829,6 +855,17 @@ pub fn Row.image_tex<Msg>(mut r: Row<Msg>, tex_id: u32, size_pt: f32, radius_pt:
     r.plan.icon_tint = .Gray
     r.plan.image_plain = false
     r.plan.has_image = true
+}
+
+/// Only explicitly declared data leaves the app. Reorder IDs stay local.
+pub fn Row.drag_out<Msg>(mut r: Row<Msg>, text: str) {
+    r.plan.drag_payload = text.clone()
+    r.plan.drag_file = false
+}
+
+pub fn Row.drag_out_file<Msg>(mut r: Row<Msg>, path: str) {
+    r.plan.drag_payload = path.clone()
+    r.plan.drag_file = true
 }
 
 pub fn Row.title<Msg>(mut r: Row<Msg>, title: str) {
@@ -1679,6 +1716,14 @@ pub fn Section.text<Msg>(mut s: Section<Msg>, text: str) {
 pub fn Section.value<Msg>(mut s: Section<Msg>, label: str, value: str) {
     let c = ui_ctrl_base(UI_CTRL_VALUE, "", label)
     c.text = value.clone()
+    s.plan.controls.push(move c)
+}
+
+/// Error text that VoiceOver can find with the Errors rotor.
+pub fn Section.error<Msg>(mut s: Section<Msg>, id: str, text: str) {
+    let c = ui_ctrl_base(UI_CTRL_PARAGRAPH, ui_key(s.inputs, UI_CTRL_PARAGRAPH, id), "")
+    c.text = text.clone()
+    c.is_error = true
     s.plan.controls.push(move c)
 }
 
@@ -2758,7 +2803,28 @@ pub fn ui_page_begin_collection<Msg>(p: Page<Msg>, id: str, count: u64) -> Colle
     }
 }
 
+priv fn ui_fill_compact_row(mut row: UiRowPlan, columns: [UiColumnPlan]) {
+    for i in 0..columns.len() {
+        if i >= 3u64 { break }
+        for cell in row.cells.view_of() {
+            if cell.col_name != columns[i].name { continue }
+            if i == 0u64 && row.title.len() == 0u64 { row.title = cell.text.clone() }
+            if i == 1u64 && row.subtitle.len() == 0u64 { row.subtitle = cell.text.clone() }
+            if i == 2u64 && row.value.len() == 0u64 { row.value = cell.text.clone() }
+            break
+        }
+    }
+}
+
 pub fn ui_page_end_collection<Msg>(mut p: Page<Msg>, move c: Collection<Msg>) {
+    if c.inputs.platform != PLATFORM_MACOS && c.plan.columns.len() > 0u64 {
+        let columns = c.plan.columns.clone()
+        for si in 0..c.plan.sections.len() {
+            for ri in 0..c.plan.sections[si].rows.len() {
+                ui_fill_compact_row(mut c.plan.sections[si].rows[ri], columns.view_of())
+            }
+        }
+    }
     if ui_collection_seeks_row(c) { c.plan.goal_row = ui_collection_find_row(c, c.inputs.goal_id) }
     if c.binding_changed { p.binding_changed = true }
     let tapped = ui_key_finish(mut c)
@@ -3277,12 +3343,49 @@ pub fn Sheet.dirty<Msg>(mut sh: Sheet<Msg>, is_dirty: bool, policy: UiDirtyPolic
     sh.plan.dirty_policy = policy
 }
 
-pub fn Sheet.detent_medium<Msg>(mut sh: Sheet<Msg>) {
-    sh.plan.medium_detent = true
+/// Declare up to four stops in increasing height order. IDs are one-based.
+priv fn Sheet.add_detent<Msg>(mut sh: Sheet<Msg>, kind: u32, value: f32) {
+    if sh.plan.detents.len() >= 4u64 { return }
+    for d in sh.plan.detents.view_of() { if d.kind == kind && d.value == value { return } }
+    sh.plan.detents.push(SheetDetentC { kind, value })
 }
 
-pub fn Sheet.detent_large<Msg>(mut sh: Sheet<Msg>) {
-    sh.plan.medium_detent = false
+pub fn Sheet.detent_medium<Msg>(mut sh: Sheet<Msg>) {
+    sh.plan.medium_detent = true
+    sh.add_detent(0u32, 0.0)
+}
+
+pub fn Sheet.detent_large<Msg>(mut sh: Sheet<Msg>) { sh.add_detent(1u32, 0.0) }
+pub fn Sheet.detent_fraction<Msg>(mut sh: Sheet<Msg>, fraction: f32) {
+    if fraction > 0.0 && fraction <= 1.0 { sh.add_detent(2u32, fraction) }
+}
+pub fn Sheet.detent_height<Msg>(mut sh: Sheet<Msg>, points: f32) {
+    if points > 0.0 && ui_is_finite(points.to_f64()) { sh.add_detent(3u32, points) }
+}
+pub fn Sheet.detent_fit<Msg>(mut sh: Sheet<Msg>) { sh.add_detent(4u32, 0.0) }
+pub fn Sheet.undimmed_through<Msg>(mut sh: Sheet<Msg>, id: u32) { sh.plan.undimmed = id }
+
+// A detent is a discrete selection. Reuse the surface-scoped selection
+// event so a dismissed controller cannot update its replacement.
+priv fn Sheet.detent_change<Msg>(sh: Sheet<Msg>) -> u32 {
+    if sh.inputs.consumed || sh.inputs.sheet_surface == 0u32 { return 0u32 }
+    let key = fnv1a_u32(ui_ios_sheet_key(sh.plan.id))
+    for ev in sh.inputs.ctrl_evs.view_of() {
+        if ev.kind == NCTL_KIND_SEGMENTED && ev.surface_id == sh.inputs.sheet_surface && ev.id_hash == key
+            && ev.int_val > 0i64 && ev.int_val <= 4i64 { return ev.int_val.to_u32() }
+    }
+    0u32
+}
+
+pub fn Sheet.detent_selected<Msg>(mut sh: Sheet<Msg>, mut id: u32) {
+    let changed = sh.detent_change()
+    if changed > 0u32 && changed != id { id = changed; sh.binding_changed = true }
+    sh.plan.selected_detent = id
+}
+
+pub fn Sheet.on_detent<Msg>(mut sh: Sheet<Msg>, map: (u32) -> Msg) {
+    let changed = sh.detent_change()
+    if changed > 0u32 { sh.emitted.push(map(changed)) }
 }
 
 pub fn ui_sheet_begin_form<Msg>(sh: Sheet<Msg>) -> Form<Msg> {

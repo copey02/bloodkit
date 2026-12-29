@@ -2222,7 +2222,7 @@ pub fn mac_table_header(
     sort_col: i64,
     sort_asc: bool
 ) needs { BkHost } {
-    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, false, 0.0)
+    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, false, 0.0, [], -1i64)
 }
 
 /// Inset-style companion to `mac_table_row_inset`: draws a full-width header background & bottom divider
@@ -2236,7 +2236,7 @@ pub fn mac_table_header_inset(
     sort_col: i64,
     sort_asc: bool
 ) needs { BkHost } {
-    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, true, 0.0)
+    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, true, 0.0, [], -1i64)
 }
 
 /// Horizontally-scrolled companion to `mac_table_header_inset` (header and rows move together by `scroll_x`).
@@ -2250,7 +2250,7 @@ pub fn mac_table_header_inset_scrolled(
     sort_asc: bool,
     scroll_x: f32
 ) needs { BkHost } {
-    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, true, scroll_x)
+    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, true, scroll_x, [], -1i64)
 }
 
 pub fn mac_table_header_scrolled(
@@ -2263,7 +2263,24 @@ pub fn mac_table_header_scrolled(
     sort_asc: bool,
     scroll_x: f32
 ) needs { BkHost } {
-    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, false, scroll_x)
+    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, false, scroll_x, [], -1i64)
+}
+
+/// The header of an inset table whose columns the user can arrange. `ids` are the numbers of the shown columns as the app
+/// declares them, which their hit regions keep wherever they stand. `dragged` is the place of one that is being moved, or -1.
+pub fn mac_table_header_arranged(
+    mut ctx: RenderContext,
+    id_prefix: str,
+    r: Rect,
+    columns: [str],
+    widths: [f32],
+    sort_col: i64,
+    sort_asc: bool,
+    scroll_x: f32,
+    ids: [u64],
+    dragged: i64
+) needs { BkHost } {
+    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, true, scroll_x, ids, dragged)
 }
 
 /// AppKit draws an inset table's rows rounded and 10 pt inside the pane while the columns fit. Once they are wider than
@@ -2283,7 +2300,9 @@ priv fn mac_table_header_styled(
     sort_col: i64,
     sort_asc: bool,
     inset_style: bool,
-    scroll_x: f32
+    scroll_x: f32,
+    ids: [u64],
+    dragged: i64
 ) needs { BkHost } {
     let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
     // Match AppKit NSTableHeaderView / SwiftUI Table: same background as the table with a hairline bottom divider
@@ -2300,9 +2319,9 @@ priv fn mac_table_header_styled(
     for i in 0..columns.len() {
         let cw = if i < widths.len() { widths[i] } else { 120.0 }
         let cr = Rect.new(cx, r.y, cw, r.h)
-        let cid = "${id_prefix}_col_${i}"
+        let cid = "${id_prefix}_col_${if i < ids.len() { ids[i] } else { i }}"
         let hov = ctx.hovered_id == cid
-        if hov {
+        if hov || dragged == i.to_i64() {
             ctx_add_rect(mut ctx, layer, cr, ctx.palette.surface_elevated, 0.0, 0.0, Color.clear())
         }
         let is_sort = sort_col == i.to_i64()
@@ -2321,7 +2340,7 @@ priv fn mac_table_header_styled(
             ctx_add_symbol(mut ctx, layer, sym, cx + cw - 12.0, r.y + r.h * 0.5, 8.5, 700u32, ctx.palette.text_secondary, VIBRANCY_NONE)
         }
         ctx_pop_clip(mut ctx)
-        if i + 1u64 < columns.len() {
+        if i + 1u64 < columns.len() || cx + cw < clip_r.x + clip_r.w - 1.0 {
             ctx_add_rect(mut ctx, layer, Rect.new(cx + cw - 0.5, r.y + 5.0, 1.0, r.h - 10.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
         }
         let vis_cr = rect_intersect(cr, clip_r)
@@ -2329,6 +2348,7 @@ priv fn mac_table_header_styled(
             let hr = HitRegion.new(cid, vis_cr, 24, AX_ROLE_BUTTON, columns[i])
             if is_sort { hr.value_str = if sort_asc { "ascending" } else { "descending" } }
             hr.cursor = CURSOR_POINTER
+            hr.has_menu = ids.len() > 1u64 // one column can't be hidden or moved
             ctx_add_hit(mut ctx, hr)
         }
         cx = cx + cw
@@ -2432,6 +2452,7 @@ pub fn mac_table_row_inset_tile_pad(
     let rad: f32 = if wide { 0.0 } else { 6.0 }
     if selected {
         ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.selection_row_bg, rad, 0.0, Color.clear())
+        mac_row_selection_bar(mut ctx, layer, if wide { Rect.new(-tile_x0, r.y, pane_w, r.h) } else { bg_r })
     } else if row_index % 2u64 == 1u64 {
         ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.alternating_row_bg, rad, 0.0, Color.clear())
     }
@@ -2489,6 +2510,7 @@ priv fn mac_table_row_styled_pad(
     let rad: f32 = if inset_bar { 6.0 } else { 0.0 }
     if selected {
         ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.selection_row_bg, rad, 0.0, Color.clear())
+        mac_row_selection_bar(mut ctx, layer, bg_r)
     } else if row_index % 2u64 == 1u64 {
         ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.alternating_row_bg, rad, 0.0, Color.clear())
     }

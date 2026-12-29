@@ -127,6 +127,10 @@
     BKIOSSwipeRowModel *rm = [self rowModelAtIndexPath:indexPath];
     BKIOSCanvasView *cv = _canvas;
     BKIOSHostedScrollView *sv = _scrollView;
+    if (rm && cv && !_dragActive && !_closingDelete && !_heldRowIds.count && !_ctxMenuIP) {
+        UIDragItem *export = [bk_drag(cv) itemAt:[session locationInView:cv] row:rm.rowId];
+        if (export) { _dragSourceIP = nil; return @[export]; }
+    }
     if (!rm || !rm.reorderable || rm.totalRows <= 1u || !cv || !sv || _closingDelete || _heldRowIds.count > 0) {
         return @[];
     }
@@ -185,8 +189,8 @@
 }
 
 - (BOOL)collectionView:(UICollectionView *)collectionView dragSessionIsRestrictedToDraggingApplication:(id<UIDragSession>)session {
-    (void)collectionView; (void)session;
-    return YES;
+    (void)collectionView;
+    return [session.items.firstObject.localObject isKindOfClass:BKIOSSwipeRowModel.class];
 }
 
 - (void)collectionView:(UICollectionView *)collectionView dragSessionWillBegin:(id<UIDragSession>)session {
@@ -455,13 +459,14 @@
 
 - (BOOL)collectionView:(UICollectionView *)collectionView canHandleDropSession:(id<UIDropSession>)session {
     (void)collectionView;
-    return _dragActive && session.localDragSession != nil;
+    return (_dragActive && session.localDragSession != nil) || [bk_drag(_canvas) accepts:session];
 }
 
 - (UICollectionViewDropProposal *)collectionView:(UICollectionView *)collectionView
                             dropSessionDidUpdate:(id<UIDropSession>)session
                         withDestinationIndexPath:(NSIndexPath *)destinationIndexPath {
     (void)collectionView;
+    if ([bk_drag(_canvas) accepts:session]) return [[UICollectionViewDropProposal alloc] initWithDropOperation:UIDropOperationCopy];
     if (!_dragActive || !session.localDragSession) {
         return [[UICollectionViewDropProposal alloc] initWithDropOperation:UIDropOperationCancel];
     }
@@ -477,6 +482,7 @@
 }
 
 - (void)collectionView:(UICollectionView *)collectionView performDropWithCoordinator:(id<UICollectionViewDropCoordinator>)coordinator {
+    if (!coordinator.session.localDragSession) { [bk_drag(_canvas) receive:coordinator.session]; return; }
     id<UICollectionViewDropItem> dropItem = coordinator.items.firstObject;
     BKIOSSwipeSectionModel *sm = [self draggedSection];
     BKIOSSwipeRowModel *dropped = (dropItem && [dropItem.dragItem.localObject isKindOfClass:[BKIOSSwipeRowModel class]])

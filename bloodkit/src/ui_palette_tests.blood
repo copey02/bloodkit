@@ -1,0 +1,287 @@
+namespace bloodkit
+
+priv fn palette_score(q: str, title: str) -> i32 {
+    if ui_fuzzy_match(q, title) is .Some(h) { return h.score }
+    0i32
+}
+
+priv fn palette_at(q: str, title: str, want: [u64]) -> bool {
+    let .Some(h) = ui_fuzzy_match(q, title) else { return false }
+    if h.at.len() != want.len() { return false }
+    for i in 0..want.len() { if h.at[i] != want[i] { return false } }
+    true
+}
+
+test "R4P4 palette: scores are fzy's in thousandths, with a bonus at the start" {
+    // The same table is in scripts/test-r4-p4-mac-power-craft.sh for the C scorer
+    assert(palette_score("nt", "New Tab") == 1960i32)
+    assert(palette_score("nt", "Next") == 1180i32)
+    assert(palette_score("nt", "New Note") == 1145i32)
+    assert(palette_score("ts", "Text Settings") == 1925i32)
+    assert(palette_score("ts", "Toggle Sidebar") == 1910i32)
+    assert(palette_score("del", "Delete Note") == 3160i32)
+    assert(palette_score("del", "Delete Selected") == 3140i32)
+    assert(palette_score("new", "New Note") == 3175i32)
+    assert(palette_score("new", "New Window") == 3165i32)
+    assert(palette_score("new", "Open New Tab") == 2755i32)
+    assert(palette_score("side", "Show Sidebar") == 3760i32)
+    assert(palette_score("side", "Toggle Sidebar") == 3750i32)
+    assert(palette_score("scc", "Some Cool Command") == 2690i32)
+    assert(palette_score("scc", "SoccerCartoonController") == 2445i32)
+    assert(palette_score("scc", "Search Command") == 1920i32)
+}
+
+test "R4P4 palette: the matched letters are where the score comes from" {
+    assert(palette_at("nt", "New Tab", [0u64, 4u64]))
+    assert(palette_at("scc", "Some Cool Command", [0u64, 5u64, 10u64]))
+    assert(palette_at("scc", "SoccerCartoonController", [0u64, 6u64, 13u64]))
+    assert(palette_at("scc", "Search Command", [0u64, 4u64, 7u64]))
+    assert(palette_at("new note", "New Note", [0u64, 1u64, 2u64, 4u64, 5u64, 6u64, 7u64]))
+}
+
+test "R4P4 palette: a prefix beats the start of a word, and that beats letters here and there" {
+    let titles = ["Renew It", "Show New Items", "New Window"]
+    let r = ui_command_rank("new", titles)
+    assert(r.len() == 3u64 && r[0] == 2u64 && r[1] == 1u64 && r[2] == 0u64)
+    let all = ["Undo Rename", "Move Down", "Download", "Hide Columns Now"]
+    let d = ui_command_rank("dow", all)
+    assert(d.len() == 3u64 && d[0] == 2u64 && d[1] == 1u64 && d[2] == 3u64)
+    // Equal scores: the shorter title first, and then the order they were declared in
+    let same = ui_command_rank("go", ["Go", "Go", "Good"])
+    assert(same.len() == 3u64)
+}
+
+test "R4P4 palette: what cannot match" {
+    assert(ui_fuzzy_match("", "Anything") is .None)
+    assert(ui_fuzzy_match("   ", "Anything") is .None)
+    assert(ui_fuzzy_match("longer than it", "Short") is .None)
+    assert(ui_fuzzy_match("del", "Reload") is .None)
+    assert(ui_fuzzy_match("ba", "ab") is .None)
+    let long = ""
+    for _ in 0..257u64 { long = "${long}a" }
+    assert(ui_fuzzy_match("a", long) is .None)
+    // Bytes that are not letters are compared as they are
+    assert(ui_fuzzy_match("é", "Café") is .Some(_))
+}
+
+test "R4P4 palette: other words for a command count less, and show no letters" {
+    let .Some(h) = ui_command_match("trash", "Delete Note", "trash remove") else { assert(false); return }
+    assert(h.at.len() == 0u64 && h.score == palette_score("trash", "trash remove") - 350i32)
+    let .Some(t) = ui_command_match("del", "Delete Note", "delete") else { assert(false); return }
+    assert(t.at.len() == 3u64)
+    assert(ui_command_match("zzz", "Delete Note", "trash") is .None)
+}
+
+test "R4P4 palette: menu numbers of destinations" {
+    let app = App.new<str>(UiFrameInputs.empty())
+    app.destination("a", "Alpha", "circle") { d => d.form { f => f.section("") { s => s.text("A") } } }
+    app.destination("b", "Beta", "circle") { d => d.ios_only(); d.form { f => f.section("") { s => s.text("B") } } }
+    assert(ui_menu_destination(app.plan, UI_MENU_DEST_BASE) == 0i64)
+    assert(ui_menu_destination(app.plan, UI_MENU_DEST_BASE + 1u32) == -1i64)
+    assert(ui_menu_destination(app.plan, UI_MENU_DEST_BASE + 2u32) == -1i64)
+    assert(ui_menu_destination(app.plan, UI_MENU_PALETTE) == -1i64)
+}
+
+// --- Tables whose columns the user arranged ---
+
+priv const ARRANGED: [str; 3] = ["Name", "Size", "Kind"]
+
+priv fn arranged_columns() -> Vec<UiColumnPlan> {
+    let out: Vec<UiColumnPlan> = Vec.new()
+    for i in 0..3u64 { out.push(UiColumnPlan { name: ARRANGED[i].clone(), width: 100.0 + i.to_f32() * 20.0, min_width: 40.0 }) }
+    out
+}
+
+priv struct ArrangedTable { st: AppController, rt: UiWindowRuntime, sel: SelectionSet, taps: u64 }
+
+priv fn ArrangedTable.new(key: str) -> ArrangedTable needs { BkHost } {
+    host_defaults_set("__bk_tbl_${key}", "")
+    let rt = UiWindowRuntime.new("Arranged", "dev.bloodkit.test.arranged")
+    rt.platform = PLATFORM_MACOS
+    ArrangedTable { st: AppController.create(WindowConfig.headless("Arranged", 720.0, 520.0)), rt, sel: SelectionSet.new(), taps: 0u64 }
+}
+
+priv fn ArrangedTable.draw(mut t: ArrangedTable, key: str, move inp: UiFrameInputs) needs { BkHost } {
+    inp.platform = PLATFORM_MACOS
+    inp.viewport_w = t.st.win.width_pt
+    inp.viewport_h = t.st.win.height_pt
+    let app = App.new<str>(move inp)
+    app.destination("p", "Files", "folder") { d =>
+        d.collection(key, 6u64) { c =>
+            for i in 0..3u64 { c.column(ARRANGED[i], 100.0 + i.to_f32() * 20.0, 40.0) }
+            c.with_selection(mut t.sel) { c =>
+                c.rows { r =>
+                    r.id("r${r.index}")
+                    r.cell("Name", "File ${r.index}")
+                    r.cell("Size", "${r.index} MB")
+                    r.cell("Kind", "Text")
+                    r.on_tap("tap")
+                }
+            }
+        }
+    }
+    t.taps = t.taps + app.emitted.len()
+    let _ = ui_render_mac(mut t.rt, mut t.st.win, mut t.st.ctx, app.plan, false)
+    t.rt.last_plan = app.plan.clone()
+}
+
+/// Sends a mouse event as the runtime does. Returns what the frame's inputs are then.
+priv fn ArrangedTable.mouse(mut t: ArrangedTable, kind: u32, x: f32, y: f32) -> UiFrameInputs needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    let ev = Event.zero()
+    ev.kind = kind
+    ev.x = x
+    ev.y = y
+    if !ui_keys_event(mut t.rt, mut t.st, mut inp, ev) { let _ = app_route_event(mut t.st, ev) }
+    ui_keys_inputs(t.rt, mut inp)
+    t.rt.chrome.lasso.picks = 0u32
+    inp
+}
+
+priv fn ArrangedTable.header(t: ArrangedTable, key: str, ci: u64) -> Rect {
+    for hr in t.st.ctx.hit_regions { if hr.id == "__bk_ui_tbl_${key}_col_${ci}" { return hr.rect } }
+    Rect.zero()
+}
+
+test "R4P4 tables: the header sizes, moves and hides columns, and the app's defaults keep them" {
+    provide { BkHost } {
+        let key = "arranged_a"
+        let t = ArrangedTable.new(key)
+        t.draw(key, UiFrameInputs.empty())
+        let h0 = t.header(key, 0u64)
+        let h1 = t.header(key, 1u64)
+        assert(h0.w > 100.0 && h1.w == 120.0)
+
+        // The edge between the second and the third: 40 pt narrower
+        let y = h1.y + h1.h * 0.5
+        let edge = h1.x + h1.w
+        let _ = t.mouse(EV_MOUSE_DOWN, edge, y)
+        let _ = t.mouse(EV_MOUSE_DRAGGED, edge - 20.0, y)
+        let _ = t.mouse(EV_MOUSE_DRAGGED, edge - 40.0, y)
+        let _ = t.mouse(EV_MOUSE_UP, edge - 40.0, y)
+        t.draw(key, UiFrameInputs.empty())
+        assert(t.header(key, 1u64).w == 80.0 && t.header(key, 0u64).w == h0.w)
+        assert(t.st.table_state.views[0].state.columns[1].width == 80.0)
+        let .Some(saved) = host_defaults_get("__bk_tbl_${key}") else { assert(false); return }
+        assert(saved.contains("Size\t80\t1\t1"))
+
+        // The last one before the first
+        let h2 = t.header(key, 2u64)
+        let _ = t.mouse(EV_MOUSE_DOWN, h2.x + 30.0, y)
+        let _ = t.mouse(EV_MOUSE_DRAGGED, h0.x + 60.0, y)
+        let _ = t.mouse(EV_MOUSE_UP, h0.x + 60.0, y)
+        t.draw(key, UiFrameInputs.empty())
+        assert(t.header(key, 2u64).x < t.header(key, 0u64).x && t.header(key, 0u64).x < t.header(key, 1u64).x)
+
+        // Another window of the app has them as they were left
+        let u = ArrangedTable { st: AppController.create(WindowConfig.headless("Again", 720.0, 520.0)), rt: UiWindowRuntime.new("Again", "dev.bloodkit.test.arranged"), sel: SelectionSet.new(), taps: 0u64 }
+        u.rt.platform = PLATFORM_MACOS
+        u.draw(key, UiFrameInputs.empty())
+        assert(u.header(key, 1u64).w == 80.0 && u.header(key, 2u64).x < u.header(key, 0u64).x)
+        window_destroy(u.st.win)
+
+        // Hidden and shown again, and then as the app declares them
+        let inp = UiFrameInputs.empty()
+        let ev = Event.zero()
+        ev.kind = EV_MENU_ACTION
+        ev.a = UI_MENU_TABLE_COLUMN + 1u32
+        assert(ui_keys_event(mut t.rt, mut t.st, mut inp, ev))
+        t.draw(key, UiFrameInputs.empty())
+        assert(t.header(key, 1u64).w == 0.0 && t.header(key, 0u64).w > 0.0)
+        assert(ui_keys_event(mut t.rt, mut t.st, mut inp, ev))
+        t.draw(key, UiFrameInputs.empty())
+        assert(t.header(key, 1u64).w == 80.0)
+        ev.a = UI_MENU_TABLE_RESET
+        assert(ui_keys_event(mut t.rt, mut t.st, mut inp, ev))
+        t.draw(key, UiFrameInputs.empty())
+        assert(t.header(key, 0u64).x < t.header(key, 1u64).x && t.header(key, 1u64).w == 120.0 && t.header(key, 0u64).w == h0.w)
+        window_destroy(t.st.win)
+    }
+}
+
+test "R4P4 tables: a press on a title that never moves still sorts" {
+    provide { BkHost } {
+        let key = "arranged_b"
+        let t = ArrangedTable.new(key)
+        t.draw(key, UiFrameInputs.empty())
+        let h = t.header(key, 1u64)
+        let inp = UiFrameInputs.empty()
+        let ev = Event.zero()
+        ev.kind = EV_MOUSE_DOWN
+        ev.x = h.x + 40.0
+        ev.y = h.y + 10.0
+        assert(!ui_keys_event(mut t.rt, mut t.st, mut inp, ev))
+        let _ = app_route_event(mut t.st, ev)
+        ev.kind = EV_MOUSE_UP
+        assert(!ui_keys_event(mut t.rt, mut t.st, mut inp, ev))
+        let act = app_route_event(mut t.st, ev)
+        assert(act.kind == ACTION_CLICK && act.id == "__bk_ui_tbl_${key}_col_1")
+        window_destroy(t.st.win)
+    }
+}
+
+test "R4P4 lists: a rubber band from the empty space selects the rows it spans and taps none" {
+    provide { BkHost } {
+        let key = "arranged_c"
+        let t = ArrangedTable.new(key)
+        t.draw(key, UiFrameInputs.empty())
+        let rows: Vec<Rect> = Vec.new()
+        for i in 0..6u64 { for hr in t.st.ctx.hit_regions { if hr.id == "${key}::r${i}" { rows.push(hr.rect) } } }
+        assert(rows.len() == 6u64)
+        let below = rows[5].y + rows[5].h + 40.0
+        let _ = t.mouse(EV_MOUSE_DOWN, 300.0, below)
+        let inp = t.mouse(EV_MOUSE_DRAGGED, 200.0, rows[3].y + 8.0)
+        t.draw(key, move inp)
+        assert(t.sel.count() == 3u64 && t.sel.contains("r3") && t.sel.contains("r4") && t.sel.contains("r5"))
+        let more = t.mouse(EV_MOUSE_DRAGGED, 200.0, rows[1].y + 8.0)
+        t.draw(key, move more)
+        assert(t.sel.count() == 5u64 && !t.sel.contains("r0"))
+        let less = t.mouse(EV_MOUSE_DRAGGED, 200.0, rows[5].y + 8.0)
+        t.draw(key, move less)
+        assert(t.sel.count() == 1u64 && t.sel.contains("r5"))
+        let last = t.mouse(EV_MOUSE_UP, 200.0, rows[5].y + 8.0)
+        t.draw(key, move last)
+        assert(t.sel.count() == 1u64 && t.taps == 0u64 && t.rt.chrome.lasso.list.len() == 0u64)
+        window_destroy(t.st.win)
+    }
+}
+
+test "R4P4 rows: a bar marks the selected ones where colour is not to be relied on" {
+    provide { BkHost } {
+        let t = ArrangedTable.new("arranged_d")
+        t.sel.set_single("r2")
+        t.draw("arranged_d", UiFrameInputs.empty())
+        let before = t.st.ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].len()
+        t.st.win.prefs.diff_without_color = 1u32
+        t.draw("arranged_d", UiFrameInputs.empty())
+        assert(t.st.ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].len() == before + 1u64)
+        window_destroy(t.st.win)
+    }
+}
+
+test "R4P4 escape: clears the search first, and then goes back a page" {
+    provide { BkHost } {
+        let t = ArrangedTable.new("arranged_e")
+        t.draw("arranged_e", UiFrameInputs.empty())
+        let page = t.rt.last_plan.destinations[0].root_page.clone()
+        page.has_search = true
+        page.search_query = "abc"
+        t.rt.last_plan.destinations[0].pushed_pages.push(page)
+        let ev = Event.zero()
+        ev.kind = EV_IME_COMMAND
+        ev.a = IME_CMD_ESCAPE
+        let inp = UiFrameInputs.empty()
+        assert(ui_keys_event(mut t.rt, mut t.st, mut inp, ev))
+        assert(inp.search_changed && inp.search_text == "" && !inp.nav_popped)
+        t.rt.last_plan.destinations[0].pushed_pages[0].search_query = ""
+        let again = UiFrameInputs.empty()
+        assert(ui_keys_event(mut t.rt, mut t.st, mut again, ev))
+        assert(again.nav_popped && again.nav_new_depth == 0u64 && again.nav_shown_depth == 1u64)
+        // The app's own Escape comes first
+        t.rt.plain_keys = Vec.new()
+        t.rt.plain_keys.push("escape")
+        let own = UiFrameInputs.empty()
+        assert(!ui_keys_event(mut t.rt, mut t.st, mut own, ev) && !own.nav_popped)
+        window_destroy(t.st.win)
+    }
+}

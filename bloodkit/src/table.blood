@@ -1151,6 +1151,18 @@ pub fn table_header_mouse_down(mut st: TableState, id_prefix: str, pt: Point, hi
     false
 }
 
+/// Whether a visible column after `pos`, which ends at `end`, would be the place to drop at as well.
+priv fn table_reaches_past(st: TableState, pos: u64, end: f32, own_w: f32, x: f32) -> bool {
+    let cx = end
+    for p in (pos + 1u64)..st.col_order.len() {
+        let c = st.columns[st.col_order[p]]
+        if !c.visible { continue }
+        if x >= cx + c.width - own_w && x >= cx { return true }
+        cx = cx + c.width
+    }
+    false
+}
+
 /// Call on `EV_MOUSE_DRAGGED`. Updates column resize or drag-reorder live and returns `true` if active.
 pub fn table_header_mouse_drag(mut st: TableState, pt: Point) -> bool {
     if st.resizing_col >= 0i64 {
@@ -1163,17 +1175,20 @@ pub fn table_header_mouse_drag(mut st: TableState, pt: Point) -> bool {
         if (pt.x - st.reorder_start_x).abs() > 6.0 {
             st.reorder_dragging = true
         }
-        if st.reorder_dragging {
+        if st.reorder_dragging && st.reordering_pos.to_u64() < st.col_order.len() {
+            // A column changes places with its neighbour once the pointer is where it would still be under it afterwards.
+            // Going by the neighbour's edge alone would swap a narrow column with a wide one back and forth.
+            let from = st.reordering_pos.to_u64()
+            let own_w = st.columns[st.col_order[from]].width
             let cx = st.last_header_rect.x + (if st.inset_style { TABLE_INSET_MARGIN_X } else { 0.0 }) - st.scroll_x
             for pos in 0..st.col_order.len() {
                 let ci = st.col_order[pos]
                 if ci >= st.columns.len() || !st.columns[ci].visible { continue }
                 let cw = st.columns[ci].width
-                if pt.x >= cx && pt.x < cx + cw {
-                    if pos.to_i64() != st.reordering_pos {
-                        table_reorder_column(mut st, st.reordering_pos.to_u64(), pos)
-                        st.reordering_pos = pos.to_i64()
-                    }
+                let takes = if pos < from { pt.x < cx + own_w } else if pos > from { pt.x >= cx + cw - own_w && pt.x >= cx } else { false }
+                if pos < from && takes || pos > from && takes && !table_reaches_past(st, pos, cx + cw, own_w, pt.x) {
+                    table_reorder_column(mut st, from, pos)
+                    st.reordering_pos = pos.to_i64()
                     break
                 }
                 cx = cx + cw
@@ -1605,4 +1620,225 @@ pub fn table_sort_strings_locale(items: [str], ascending: bool) -> Vec<u64> need
     let out = locale_sort_cache_sort(cache, ascending)
     locale_sort_cache_destroy(mut cache)
     out
+}
+
+// ----------------------------------------------------------------------------
+// Tables of the declarative API on the Mac: how the user arranged each one's columns, and the header gesture under way
+// ----------------------------------------------------------------------------
+
+/// Context menu ids of a header: one per column, and "Reset Columns".
+pub const UI_MENU_TABLE_COLUMN: u32 = 0x60000000u32
+pub const UI_MENU_TABLE_RESET: u32  = 0x68000000u32
+priv const UI_TABLE_COLUMNS_MAX: u32 = 256u32
+/// How near a column's edge a press resizes it
+priv const UI_TABLE_EDGE: f32 = 4.0
+
+/// One `Collection` with columns. Its `TableState` counts the columns as the app declares them.
+pub struct UiTableView {
+    pub id: str
+    pub key: str
+    /// The declared names. Others mean another table, which gets its columns from what was saved
+    pub names: str
+    pub state: TableState
+}
+
+/// The tables a window has shown. `gen` counts what the user changed.
+pub struct UiTableRuntime {
+    pub views: Vec<UiTableView>
+    pub active: i64
+    pub gen: u64
+    /// Whether the gesture under way changed anything that must be saved
+    pub dirty: bool
+}
+
+pub fn UiTableRuntime.new() -> UiTableRuntime {
+    UiTableRuntime { views: Vec.new(), active: -1i64, gen: 0u64, dirty: false }
+}
+
+pub fn UiTableRuntime.find(t: UiTableRuntime, id: str) -> i64 {
+    for i in 0..t.views.len() { if t.views[i].id == id { return i.to_i64() } }
+    -1i64
+}
+
+/// The columns from left to right, a line for each: name, width, whether it shows, and whether the user sized it.
+pub fn table_layout_text(st: TableState) -> str {
+    let out = "v1"
+    for pos in 0..st.col_order.len() {
+        let c = st.columns[st.col_order[pos]]
+        out = "${out}\n${c.id}\t${c.width.round().to_i32()}\t${if c.visible { 1u32 } else { 0u32 }}\t${if c.user_resized { 1u32 } else { 0u32 }}"
+    }
+    out
+}
+
+/// Arranges the columns as `text` says. One the app no longer has is passed over, and a new one goes where it is declared.
+pub fn table_apply_layout(mut st: TableState, text: str) {
+    let lines = text.split("\n")
+    if lines.len() < 2u64 || lines[0] != "v1" { return }
+    let order: Vec<u64> = Vec.new()
+    let shows = false
+    for li in 1..lines.len() {
+        let f = lines[li].split("\t")
+        if f.len() != 4u64 { continue }
+        for ci in 0..st.columns.len() {
+            if st.columns[ci].id != f[0] || order.contains(ci) { continue }
+            order.push(ci)
+            let w = try { std.num.parse_u64(f[1])?.to_f32() } catch { std.Malformed { .. } => 0.0, std.Overflow { .. } => 0.0 }
+            st.columns[ci].visible = f[2] != "0"
+            if st.columns[ci].visible { shows = true }
+            if f[3] == "1" && w > 0.0 { table_resize_column(mut st, ci, w) }
+            break
+        }
+    }
+    for ci in 0..st.columns.len() {
+        if order.contains(ci) { continue }
+        shows = true
+        try { order.insert(if ci < order.len() { ci } else { order.len() }, ci)? } catch { std.NotFound { .. } => () }
+    }
+    if !shows { for ci in 0..st.columns.len() { st.columns[ci].visible = true } }
+    st.col_order = order
+}
+
+/// The state of a table as it is declared now. What the user did to it comes from the app's defaults the first time.
+pub fn ui_table_sync(mut t: UiTableRuntime, id: str, key: str, columns: [UiColumnPlan]) -> u64 needs { BkHost } {
+    let names = ""
+    for c in columns { names = "${names}${c.name}\t" }
+    let at = t.find(id)
+    if at >= 0i64 && t.views[at.to_u64()].names == names { return at.to_u64() }
+    let cols: Vec<TableColumn> = Vec.with_capacity(columns.len())
+    for c in columns {
+        let tc = TableColumn.new(c.name, c.name, c.width)
+        tc.min_width = if c.min_width > 24.0 { c.min_width } else { 24.0 }
+        cols.push(tc)
+    }
+    let st = TableState.inset(cols)
+    if host_defaults_get(key) is .Some(saved) { table_apply_layout(mut st, saved) }
+    let view = UiTableView { id: id.clone(), key: key.clone(), names, state: move st }
+    t.gen = t.gen + 1u64
+    if at >= 0i64 {
+        if t.active == at { t.active = -1i64 }
+        t.views[at.to_u64()] = move view
+        return at.to_u64()
+    }
+    t.views.push(move view)
+    t.views.len() - 1u64
+}
+
+/// The visible columns from left to right, by where the app declares them.
+pub fn table_shown_columns(st: TableState) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(st.col_order.len())
+    for pos in 0..st.col_order.len() { if st.columns[st.col_order[pos]].visible { out.push(st.col_order[pos]) } }
+    out
+}
+
+/// The column whose right edge is at `pt`, or -1. Its hit region belongs to the title, so VoiceOver finds no splitters.
+pub fn table_edge_at(st: TableState, pt: Point) -> i64 {
+    let r = st.last_header_rect
+    if pt.y < r.y || pt.y >= r.y + r.h || pt.x < r.x || pt.x >= r.x + r.w { return -1i64 }
+    let cx = r.x + (if st.inset_style { TABLE_INSET_MARGIN_X } else { 0.0 }) - st.scroll_x
+    for ci in table_shown_columns(st) {
+        cx = cx + st.columns[ci].width
+        if (pt.x - cx).abs() <= UI_TABLE_EDGE { return ci.to_i64() }
+    }
+    -1i64
+}
+
+/// The view whose header is at `pt`, or -1.
+priv fn ui_table_header_at(t: UiTableRuntime, pt: Point) -> i64 {
+    for i in 0..t.views.len() { if rect_contains(t.views[i].state.last_header_rect, pt) { return i.to_i64() } }
+    -1i64
+}
+
+priv fn ui_table_save(t: UiTableRuntime, vi: u64) needs { BkHost } {
+    host_defaults_set(t.views[vi].key, table_layout_text(t.views[vi].state))
+}
+
+/// Shows the header's menu: a check for each column that shows, and "Reset Columns".
+priv fn ui_table_show_menu(t: UiTableRuntime, vi: u64, handle: u64, pt: Point) needs { BkHost } {
+    let cm = table_column_menu(t.views[vi].state, UI_MENU_TABLE_COLUMN + vi.to_u32() * UI_TABLE_COLUMNS_MAX)
+    ctx_menu_separator(mut cm)
+    ctx_menu_item(mut cm, UI_MENU_TABLE_RESET + vi.to_u32(), "Reset Columns")
+    ctx_menu_show(cm, handle, pt)
+}
+
+/// A choice from that menu. Returns whether it was one.
+pub fn ui_table_menu_action(mut t: UiTableRuntime, menu_id: u32) -> bool needs { BkHost } {
+    if menu_id >= UI_MENU_TABLE_RESET && menu_id < UI_MENU_TABLE_RESET + t.views.len().to_u32() {
+        let vi = (menu_id - UI_MENU_TABLE_RESET).to_u64()
+        for ci in 0..t.views[vi].state.columns.len() {
+            t.views[vi].state.columns[ci].visible = true
+            t.views[vi].state.col_order[ci] = ci
+        }
+        table_reset_user_resizes(mut t.views[vi].state)
+        t.gen = t.gen + 1u64
+        host_defaults_set(t.views[vi].key, "")
+        return true
+    }
+    if menu_id < UI_MENU_TABLE_COLUMN || menu_id >= UI_MENU_TABLE_COLUMN + t.views.len().to_u32() * UI_TABLE_COLUMNS_MAX { return false }
+    let vi = ((menu_id - UI_MENU_TABLE_COLUMN) / UI_TABLE_COLUMNS_MAX).to_u64()
+    if table_handle_column_menu_action(mut t.views[vi].state, menu_id, UI_MENU_TABLE_COLUMN + vi.to_u32() * UI_TABLE_COLUMNS_MAX) {
+        t.gen = t.gen + 1u64
+        ui_table_save(t, vi)
+    }
+    true
+}
+
+/// A mouse event over a header, or one that goes on with a gesture that began there. Returns whether the page must not see
+/// it. A press on a title that never moves is still the page's: the click sorts.
+pub fn ui_table_event(mut t: UiTableRuntime, win: Window, ctx: RenderContext, ev: Event) -> bool needs { BkHost } {
+    let pt = Point.new(ev.x, ev.y)
+    if t.active >= 0i64 {
+        let vi = t.active.to_u64()
+        if ev.kind == EV_MOUSE_DRAGGED {
+            let was = table_layout_text(t.views[vi].state)
+            let resizing = t.views[vi].state.resizing_col >= 0i64
+            if resizing && !t.dirty {
+                // From here on every column keeps the width it has: none may give way to the one being sized
+                for ci in 0..t.views[vi].state.columns.len() { t.views[vi].state.columns[ci].user_resized = true }
+            }
+            let _ = table_header_mouse_drag(mut t.views[vi].state, pt)
+            if table_layout_text(t.views[vi].state) != was { t.dirty = true }
+            if resizing || t.views[vi].state.reorder_dragging { t.gen = t.gen + 1u64 }
+            return true
+        }
+        if ev.kind == EV_MOUSE_UP {
+            let moved = t.views[vi].state.resizing_col >= 0i64 || t.views[vi].state.reorder_dragging
+            let _ = table_header_mouse_up(mut t.views[vi].state)
+            t.active = -1i64
+            if t.dirty { ui_table_save(t, vi) }
+            t.dirty = false
+            if moved { t.gen = t.gen + 1u64 }
+            return moved
+        }
+        if ev.kind == EV_MOUSE_DOWN || ev.kind == EV_TOUCH_CANCELLED { t.active = -1i64 }
+    }
+    if ev.kind != EV_MOUSE_DOWN && ev.kind != EV_MOUSE_MOVE && ev.kind != EV_RIGHT_MOUSE_DOWN && ev.kind != EV_AX_SHOW_MENU { return false }
+    if ev.kind == EV_AX_SHOW_MENU {
+        let .Some(hr) = ctx_find_hit_by_ax_id(ctx, ev.a) else { return false }
+        for i in 0..t.views.len() {
+            if !hr.id.starts_with("__bk_ui_tbl_${t.views[i].id}_col_") { continue }
+            ui_table_show_menu(t, i, win.handle, Point.new(hr.rect.x, hr.rect.y + hr.rect.h))
+            return true
+        }
+        return false
+    }
+    let at = ui_table_header_at(t, pt)
+    if at < 0i64 { return false }
+    let vi = at.to_u64()
+    let prefix = "__bk_ui_tbl_${t.views[vi].id}"
+    // What lies over the header, as a page's bar does, gets its own clicks
+    let hit = if ctx_hit_test(ctx, pt) is .Some(hr) { hr.id } else { "" }
+    if hit.len() > 0u64 && !hit.starts_with(prefix) { return false }
+    let edge = table_edge_at(t.views[vi].state, pt)
+    if ev.kind == EV_MOUSE_MOVE {
+        if edge < 0i64 { return false }
+        window_set_cursor(win, CURSOR_RESIZE_EW)
+        return true
+    }
+    if ev.kind == EV_RIGHT_MOUSE_DOWN {
+        ui_table_show_menu(t, vi, win.handle, pt)
+        return true
+    }
+    let id = if edge >= 0i64 { "${prefix}_rsz_${edge}" } else { hit }
+    if table_header_mouse_down(mut t.views[vi].state, prefix, pt, id) { t.active = at }
+    edge >= 0i64
 }

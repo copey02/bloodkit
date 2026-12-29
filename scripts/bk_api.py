@@ -26,6 +26,7 @@ UiTextLayout UiTextLine UiTextLink UiTextPos UiTextSizing UiTextSpan UiUndoEntry
 UiUndoOutcome UiUndoStore
 Derived FieldError HlDoc HlFind HlLang HlLexer HlLine HlTok ThumbHashImage
 UiEmptyKind UiSel UiTextQuad UiTextViewport
+DirFrame UiAxNote UiFuzzyHit UiLasso UiTableRuntime UiTableView
 """.split()
 FUNCTIONS = set("""
 fnv1a_u32 ui_audit_app ui_audit_frame ui_audit_inputs ui_audit_plan
@@ -51,6 +52,11 @@ min_length required submit_or_show thumbhash_aspect thumbhash_average thumbhash_
 ui_audit_contrast_profiles ui_audit_craft_app ui_audit_craft_form ui_audit_craft_plan
 ui_audit_craft_rules ui_audit_craft_split ui_fold_match ui_grapheme_ceil ui_grapheme_floor
 ui_line_for_plain ui_sel_line_range ui_sel_word_range ui_text_sel_rects
+ctx_dir_rect ctx_dir_x ctx_is_rtl ctx_pop_dir_pane ctx_pop_force_ltr ctx_push_dir_pane
+ctx_push_force_ltr ios_edit_menu symbol_mirrors_rtl
+mac_row_selection_bar mac_table_header_arranged table_apply_layout table_edge_at
+table_layout_text table_shown_columns ui_command_match ui_command_rank ui_fuzzy_match
+ui_lasso_rect ui_menu_destination ui_table_event ui_table_menu_action ui_table_sync
 """.split())
 
 
