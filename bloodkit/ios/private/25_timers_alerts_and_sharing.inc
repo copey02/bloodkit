@@ -339,18 +339,23 @@ void bk_defaults_set(const uint8_t *key, size_t key_len, const uint8_t *val, siz
     }
 }
 
-uint32_t bk_defaults_get(const uint8_t *key, size_t key_len, uint8_t *out_buf, size_t cap) {
-    if (!key || key_len == 0 || !out_buf || cap == 0) return 0;
+uint64_t bk_defaults_read(const uint8_t *key, size_t key_len, uint8_t *out_buf, size_t cap) {
+    if (!key || key_len == 0 || !out_buf || cap == 0) return UINT64_MAX;
     @autoreleasepool {
         NSString *k = [[NSString alloc] initWithBytes:key length:key_len encoding:NSUTF8StringEncoding];
         NSString *v = k ? [[NSUserDefaults standardUserDefaults] stringForKey:k] : nil;
-        if (!v) return 0;
+        if (!v) return UINT64_MAX;
         NSData *d = [v dataUsingEncoding:NSUTF8StringEncoding];
-        size_t maxCap = cap < (size_t)UINT32_MAX ? cap : (size_t)UINT32_MAX;
-        size_t n = d.length < maxCap ? d.length : maxCap;
+        size_t n = MIN(d.length, cap);
         if (n > 0) memcpy(out_buf, d.bytes, n);
-        return (uint32_t)n;
+        return d.length;
     }
+}
+
+uint32_t bk_defaults_get(const uint8_t *key, size_t key_len, uint8_t *out_buf, size_t cap) {
+    size_t limit = MIN(cap, (size_t)UINT32_MAX);
+    uint64_t n = bk_defaults_read(key, key_len, out_buf, limit);
+    return n == UINT64_MAX ? 0 : (uint32_t)MIN(n, limit);
 }
 
 /// `narrow`: with the spaces of SwiftUI's bordered button anywhere but in a form, for a row that has little room.

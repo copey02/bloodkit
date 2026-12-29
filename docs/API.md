@@ -35,6 +35,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `app.clock()` | The same calls for use inside `app.destination { d => ... }` and in rows, where `app` can't be named |
 | `app.keyboard_height()` / `app.margin_leading()` / `app.margin_trailing()` | Points the keyboard covers (0 on Mac) and the system's side margins (20 on Mac), for pages laid out by hand; forms and lists do this themselves |
 | `app.data_loaded(key)` / `app.defaults_loaded(key)` | Read results from `fx.load_json` / `fx.defaults_get` |
+| `app.defaults_missing(key)` | True on the draw when `fx.defaults_get(key, def_key)` reports an absent preference. A stored empty string gives `.Some("")` from `defaults_loaded`. While pending, `defaults_missing` returns `false` and `defaults_loaded` returns `.None`. |
 | `app.prompt_done(key)` | The text given to `fx.prompt` (nothing arrives after Cancel) |
 | `app.notify_permission_changed()` / `app.notify_permission_denied()` | The answer to a permission request / whether notifications are refused |
 | `app.net_done(key)` / `app.photo_picked(key)` / `app.file_exported(key)` | Read a `NetResult` or a file path. `file_exported` reports the path only after the write succeeds. A cancellation or failed write sends no path. |

@@ -866,6 +866,8 @@ uint32_t bk_open_url(const uint8_t *url, size_t url_len);
 uint32_t bk_exclude_from_backup(const uint8_t *path, size_t path_len);
 uint32_t bk_reveal_in_finder(const uint8_t *path, size_t path_len);
 void     bk_defaults_set(const uint8_t *key, size_t key_len, const uint8_t *val, size_t val_len);
+// Copies up to cap bytes and reports the full UTF-8 length, or UINT64_MAX for a missing key.
+uint64_t bk_defaults_read(const uint8_t *key, size_t key_len, uint8_t *out_buf, size_t cap);
 uint32_t bk_defaults_get(const uint8_t *key, size_t key_len, uint8_t *out_buf, size_t cap);
 
 // Thread-safe Wakeup, Dock Badge, Color Panel, Share Sheet, Notifications, Keychain & Custom Fonts
