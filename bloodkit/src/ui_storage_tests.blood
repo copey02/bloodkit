@@ -213,7 +213,7 @@ test "storage defaults effects return complete strings" {
         let key = defaults_test_key("effects")
         defer { defaults_test_remove(key) }
         let rt = UiWindowRuntime.new("Defaults", "dev.bloodkit.test.defaults")
-        for value in [defaults_json(), defaults_text(65537u64)] {
+        for value in ["", defaults_json(), defaults_text(65537u64)] {
             let fx = Effects.new<TestDeclMsg>()
             fx.defaults_set(key, value)
             fx.defaults_get("result", key)
@@ -242,6 +242,13 @@ test "storage defaults restore window state on the first Mac and iOS draw only" 
             let rt = UiWindowRuntime.new("Defaults", bundle)
             rt.platform = platform
             let q = UiMsgQueue.new<TestDeclMsg>()
+            let fx = Effects.new<TestDeclMsg>()
+            fx.defaults_get("missing", defaults_test_key("unset"))
+            storage_run(mut rt, move fx)
+            assert(rt.needs_settle && ui_has_loads(rt))
+            let read = Effects.new<TestDeclMsg>()
+            read.defaults_get("found", writer.win_state_key)
+            storage_run(mut rt, move read)
             for first in [true, false] {
                 let inp = if platform == PLATFORM_IOS {
                     ui_ingest_events_ios(mut rt, mut q, ios, [])
@@ -249,9 +256,13 @@ test "storage defaults restore window state on the first Mac and iOS draw only" 
                     ui_ingest_events(mut rt, mut q, mut mac, [], false)
                 }
                 let app = App.new<TestDeclMsg>(move inp)
+                assert(app.defaults_missing("missing") == first && app.defaults_loaded("missing") is .None)
+                assert(!app.defaults_missing("found") && !ui_has_loads(rt))
                 if first {
+                    assert(app.defaults_loaded("found") is .Some(saved) && saved == json)
                     assert(app.win_state_loaded() is .Some(got) && got == json)
                     let again = App.new<TestDeclMsg>(ui_inputs_again(app.inputs, mut rt))
+                    assert(!again.defaults_missing("missing") && again.defaults_loaded("found") is .None)
                     assert(again.win_state_loaded() is .None)
                 } else {
                     assert(app.win_state_loaded() is .None)

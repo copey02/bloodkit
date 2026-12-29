@@ -20,6 +20,11 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-29: Point at controls in tests with `h.hover`, `h.right_click`, `h.click` and `h.hovered_id`, which return what the
+  mouse really hits. `bk audit` reports `unreachable-menu` when a right click can't reach a context menu.
+- 2026-12-29: Let static text take hover and right clicks with `HitRegion.wants_hover`, keep a composer over a list in place with
+  `TextAreaOptions.with_docked` (`NTF_DOCKED` for low-level fields), and tell a preference that was never set from one that
+  is still loading with `app.defaults_missing`.
 - 2026-12-29: Fill the Mac's player bar like the one in Music: `a.back_button` and `a.forward_button` around the primary button,
   `a.times` beside the progress, `a.mark` for skipped stretches and chapter gaps, and `a.button` and `a.menu` at its end.
 - 2026-12-29: Show Markdown, highlighted source code and unified diffs with `s.markdown`, `s.code` and `s.diff`, also on `p`.
@@ -146,6 +151,14 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Fixed
 
+- 2026-12-29: Open context menus and show hover on Mac text that has a menu. Left clicks still go to the row under it.
+- 2026-12-29: Send `Cmd+F`, `Cmd+G` and `Shift+Cmd+G` to an app that claims them, instead of losing them to a greyed Find item.
+- 2026-12-29: Keep a Mac list still when a field below or over it takes focus, and stop at the last row when scrolling to one.
+- 2026-12-29: Answer `fx.defaults_get` on the next draw when the preference is missing, and deliver a stored empty string.
+- 2026-12-29: Draw a fresh frame for every `bk look mac` picture, also when other windows cover the app, and fail instead of
+  saving an old one.
+- 2026-12-29: Name the definition in `bk lint` findings that have no line number, instead of failing on them, and have
+  `bk check` say when it needs the iOS 27.1 SDK or newer instead of listing compiler errors.
 - 2026-12-29: Fix `bk build mac`, `bk run mac` and `bk look mac` failing with "malformed clang depfile" in apps that take
   BloodKit from Git.
 - 2026-12-29: Show the label of a stack's button instead of its internal key, and deliver its presses.

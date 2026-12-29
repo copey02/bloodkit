@@ -58,7 +58,7 @@ BIN="$APP/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$APP/Contents
 if [[ -n "$SCENE" ]]; then export BK_LOOK_SCENE="$SCENE"; else unset BK_LOOK_SCENE; fi
 front() { lsappinfo info -only bundleid "$(lsappinfo front)" 2>/dev/null | sed -n 's/^ *"*[bB]undleI[Dd]"*="\(.*\)".*/\1/p' | head -n 1; }
 BEFORE="$(front)"
-CFFIXED_USER_HOME="$TMP/home" BK_BACKGROUND=1 BK_LOOK_DIR="$TMP/shots" DYLD_INSERT_LIBRARIES="$DYLIB" \
+CFFIXED_USER_HOME="$TMP/home" BK_BACKGROUND=1 BK_LOOK_FORCE_DRAW=1 BK_LOOK_DIR="$TMP/shots" DYLD_INSERT_LIBRARIES="$DYLIB" \
     BK_LOOK_POSES="light-narrow:light:700x800 dark-narrow:dark:700x800 light-wide:light:1280x900 dark-wide:dark:1280x900" \
     "$BIN" > "$TMP/app.log" 2>&1 & PID=$!
 STOLEN=0

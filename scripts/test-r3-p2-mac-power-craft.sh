@@ -173,6 +173,15 @@ static void testMemory(void) {
     CHECK(present(h, 0.7f, YES) && !engineLook(slot->metal).isVolatile, "the window came back without a frame");
     PASS("memory: 20 warnings, 20 frames asked for: %d calls to bk_metal_set_volatile(NO), %llu wakes, %llu GPU submissions, 0 of %d textures permanent",
          covered, after.wakes - before.wakes, after.gpu_submissions - before.gpu_submissions, all);
+    setenv("BK_LOOK_FORCE_DRAW", "1", 1);
+    setShows(h, NO);
+    CHECK(![slot->canvas nobodySees] && !slot->canvas->_hiddenWindow && present(h, 0.8f, YES),
+          "bk look lost its frame under another window");
+    unsetenv("BK_LOOK_FORCE_DRAW");
+    setShows(h, NO);
+    CHECK([slot->canvas nobodySees] && !present(h, 0.9f, YES), "occlusion suppression did not return");
+    setShows(h, YES);
+    PASS("only bk look draws a covered window");
     bk_window_destroy(h);
 }
 

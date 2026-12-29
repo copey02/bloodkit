@@ -28,10 +28,13 @@ static void testDefaults(void) {
     memset(json + 2, 'x', 4093);
     const char suffix[] = "€世界\"]";
     memcpy(json + 4095, suffix, sizeof(suffix) - 1);
+    CHECK(bk_defaults_read(NAME(k), out, sizeof(out)) == UINT64_MAX);
     bk_defaults_set(NAME(k), json, sizeof(json));
+    CHECK(bk_defaults_read(NAME(k), prefix, sizeof(prefix)) == sizeof(json));
     uint32_t partial = bk_defaults_get(NAME(k), prefix, sizeof(prefix));
     uint32_t full = bk_defaults_get(NAME(k), out, sizeof(out));
     bk_defaults_set(NAME(k), NULL, 0);
+    CHECK(bk_defaults_read(NAME(k), out, sizeof(out)) == 0);
     uint32_t empty = bk_defaults_get(NAME(k), out, sizeof(out));
     [defaults removeObjectForKey:key];
     CHECK(empty == 0);
@@ -409,7 +412,7 @@ for platform in macOS Catalyst; do
                -iframework "$IOS/System/Library/Frameworks" -L"$IOS/usr/lib" -framework UIKit)
     fi
     # Compile the host's actual defaults functions without its window and dialog code.
-    sed -n '/^void bk_defaults_set(/,/^}/p; /^uint32_t bk_defaults_get(/,/^}/p' "$source_file" > "$TMP/defaults.inc"
+    sed -n '/^void bk_defaults_set(/,/^}/p; /^uint64_t bk_defaults_read(/,/^}/p; /^uint32_t bk_defaults_get(/,/^}/p' "$source_file" > "$TMP/defaults.inc"
     xcrun --sdk macosx clang -std=c23 -fobjc-arc -Wall -Wextra -Werror -I"$ROOT/bloodkit/mac" \
         "${flags[@]}" -framework Foundation "$TMP/test.m" -o "$TMP/test"
     mkdir "$TMP/$platform"

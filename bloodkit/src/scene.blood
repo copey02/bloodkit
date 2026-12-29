@@ -18,6 +18,8 @@ pub struct HitRegion {
     pub native_hosted: bool
     /// A right click shows a menu here, so VoiceOver offers Show Menu
     pub has_menu: bool
+    /// Let static text receive hover and right clicks without blocking left clicks. A menu implies this.
+    pub wants_hover: bool = false
     pub no_scroll_cancel: bool
     /// iOS: a whole row of a list or form that is pressed as one, so it turns grey under the finger
     pub press_row: bool
@@ -1391,6 +1393,8 @@ pub const NTF_CODE: u32             = 1u32 << 10u32
 pub const NTF_RETURN_SENDS: u32     = 1u32 << 11u32
 pub const NTF_ALTERNATE_RETURN: u32 = 1u32 << 12u32
 pub const NTF_ACCEPTS_FILES: u32    = 1u32 << 13u32
+/// macOS: keep a field outside the scroll view it overlays, including when it takes focus.
+pub const NTF_DOCKED: u32           = 1u32 << 23u32
 
 pub const FONT_PROPORTIONAL: u32 = 0u32
 pub const FONT_MONO: u32         = 1u32
@@ -2887,13 +2891,13 @@ priv fn hit_ax_rect(r: HitRegion) -> Rect {
     if r.ax_rect.w > 0.5 { r.ax_rect } else if r.has_clip { rect_isect(r.rect, r.clip_rect) } else { r.rect }
 }
 
-priv fn hit_test_vec(hits: Vec<HitRegion>, surface_filter: u32, pt: Point) -> Option<HitRegion> {
+priv fn hit_test_vec(hits: Vec<HitRegion>, surface_filter: u32, pt: Point, kind: u32 = EV_MOUSE_DOWN) -> Option<HitRegion> {
+    let inspect_text = kind == EV_MOUSE_MOVE || kind == EV_RIGHT_MOUSE_DOWN
     let best_idx: i64 = -1i64
     let best_z: i32 = -2147483647i32
     for i in 0..hits.len() {
-        let r = hits[i].clone()
-        // Static text a11y nodes are non-interactive; do not block pointer hits
-        if ax_role_is_text(r.role) { continue }
+        let r = hits[i]
+        if ax_role_is_text(r.role) && !(inspect_text && r.role == AX_ROLE_STATIC_TEXT && (r.has_menu || r.wants_hover)) { continue }
         if surface_filter != 0u32 && r.surface_id != surface_filter { continue }
         let ok_clip = if r.has_clip {
             r.clip_rect.w > 0.0 && r.clip_rect.h > 0.0 && rect_contains(r.clip_rect, pt)
@@ -2918,25 +2922,23 @@ priv fn hit_test_vec(hits: Vec<HitRegion>, surface_filter: u32, pt: Point) -> Op
 
 /// Hit-tests `pt` against a specific multi-surface `surface_id` (`0` searches root hits, or falls back to multi-surface hits).
 pub fn ctx_hit_test_surface(ctx: RenderContext, surface_id: u32, pt: Point) -> Option<HitRegion> {
-    if surface_id != 0u32 {
-        return hit_test_vec(ctx.multi_surface_hits, surface_id, pt)
-    }
-    if ctx.hit_regions.len() > 0u64 {
-        return hit_test_vec(ctx.hit_regions, 0u32, pt)
-    }
-    hit_test_vec(ctx.multi_surface_hits, 0u32, pt)
+    ctx_pointer_hit(ctx, surface_id, pt, EV_MOUSE_DOWN)
 }
 
-/// Hit-tests a pointer/touch `Event` against the exact page or sheet surface (`ev.d`) that received it.
+priv fn ctx_pointer_hit(ctx: RenderContext, surface_id: u32, pt: Point, kind: u32) -> Option<HitRegion> {
+    if surface_id == 0u32 && ctx.hit_regions.len() > 0u64 {
+        return hit_test_vec(ctx.hit_regions, 0u32, pt, kind)
+    }
+    hit_test_vec(ctx.multi_surface_hits, surface_id, pt, kind)
+}
+
+/// Hit-tests an event on its surface (`ev.d`). Hover and right clicks include opted-in static text.
 pub fn ctx_hit_test_event(ctx: RenderContext, ev: Event) -> Option<HitRegion> {
-    ctx_hit_test_surface(ctx, ev.d, Point.new(ev.x, ev.y))
+    ctx_pointer_hit(ctx, ev.d, Point.new(ev.x, ev.y), ev.kind)
 }
 
 pub fn ctx_hit_test(ctx: RenderContext, pt: Point) -> Option<HitRegion> {
-    if ctx.hit_regions.len() > 0u64 {
-        return hit_test_vec(ctx.hit_regions, 0u32, pt)
-    }
-    hit_test_vec(ctx.multi_surface_hits, 0u32, pt)
+    ctx_hit_test_surface(ctx, 0u32, pt)
 }
 
 pub fn is_focusable_role(role: u32) -> bool {

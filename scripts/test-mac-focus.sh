@@ -12,6 +12,7 @@
 #   (9) Return selects the text of a field and Escape leaves it alone: both keep the keyboard there
 #   (10) with the system's keyboard navigation on, Tab goes to switches and buttons too, and scrolls to them
 #   (11) Control+Down is for a list that has the keyboard, and a page down without one
+#   (12) a docked field leaves the list alone and the last field in the list scrolls no further than the end
 # The test never comes to the front and never touches the clipboard.
 set -euo pipefail
 . "$(dirname "$0")/lib-test-harness.sh"
@@ -153,6 +154,38 @@ static void chrome(void) {
     BkMacToolbarConfig tc = {0};
     tc.flags = BK_MTB_ENABLED;
     bk_mac_toolbar_sync(h, &tc, &search, 1, NULL, 0, (const uint8_t *)"Search", 6);
+}
+
+static void testFocusScrollOwner(void) {
+    BkNativeScrollRegion r = region(FORM, 200, 400, 900);
+    r.y = r.clip_y = 60;
+    r.h = r.clip_h = 300;
+    r.flags |= BK_NSV_SET_OFFSET;
+    bk_native_scroll_sync(h, &r, 1, NULL, 0);
+    BkNativeTextField f[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        f[i].field_id = 101 + i;
+        f[i].x = f[i].clip_x = 250;
+        f[i].w = f[i].clip_w = 200;
+        f[i].h = f[i].clip_h = 20;
+        f[i].font_size_pt = 13;
+    }
+    f[0].y = f[0].clip_y = 400; // below the viewport, in the same column
+    f[1].y = f[1].clip_y = 340; // over the last visible row
+    f[1].flags = BK_NTF_DOCKED;
+    f[2].y = 940; // last 20 points of the 900-point document
+    f[2].flags = BK_NTF_OCCLUDED;
+    f[2].clip_w = f[2].clip_h = 0;
+    bk_native_text_sync(h, f, 3, NULL, 0, NULL, 0);
+    BkFrameHeader hdr = {.width_pt = 900, .height_pt = 500, .backing_scale = 2};
+    bk_present_frame(h, &hdr, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    for (uint32_t field = 101; field <= 103; field++) {
+        bk_native_text_set_focus(h, field, 1);
+        CHECK(bk_native_text_is_focused(h, field), "(12) field %u never took focus", field);
+        double expected = field == 103 ? 600.0 : 0.0;
+        CHECK(fabs(offset() - expected) < 0.5, "(12) field %u left the list at %.1f, expected %.1f", field, offset(), expected);
+    }
+    PASS("focus leaves the list still below and over it, and stops at its last row");
 }
 
 int main(void) {
@@ -351,6 +384,7 @@ int main(void) {
         press(125, NSDownArrowFunctionKey, NSEventModifierFlagControl | NSEventModifierFlagFunction | NSEventModifierFlagNumericPad); spin(0.5);
         CHECK(offset() > top, "(11) Control+Down did not scroll a page");
         PASS("Control+Down");
+        testFocusScrollOwner();
 
         CHECK(!NSApp.active, "the test came to the front");
         bk_window_destroy(h);

@@ -197,6 +197,34 @@ static void installMenus(uint64_t h, uint32_t waterFlags) {
     bk_menu_bar_finish(h);
 }
 
+static void testFindKeys(void) {
+    uint64_t h = openWindow("Find keys");
+    NSWindow *win = bk_slot_get(h)->window;
+    [win makeFirstResponder:bk_slot_get(h)->canvas];
+    bk_menu_bar_begin();
+    (void)bk_menu_bar_add_standard_app_menu(S("Test"), 0, 1, 2);
+    (void)bk_menu_bar_add_standard_edit_menu();
+    uint32_t actions = bk_menu_bar_add_menu(S("Actions"));
+    bk_menu_bar_add_item(actions, 201, S("Search"), S("f"), BK_MOD_CMD);
+    bk_menu_bar_add_item_ex(actions, 202, S("Next"), S("g"), BK_MOD_CMD, NULL, 0, 0);
+    bk_menu_bar_add_item_ex(actions, 203, S("Previous"), S("g"), BK_MOD_CMD | BK_MOD_SHIFT, NULL, 0, 0);
+    bk_menu_bar_finish(h);
+    (void)countEvents(h, 0);
+    for (uint32_t i = 0; i < 3; i++) {
+        NSEventModifierFlags mods = NSEventModifierFlagCommand | (i == 2 ? NSEventModifierFlagShift : 0);
+        NSEvent *ev = keyEvent(win, i ? 5 : 3, i == 0 ? @"f" : i == 1 ? @"g" : @"G", mods);
+        CHECK([NSApp.mainMenu performKeyEquivalent:ev] && countEvents(h, BK_EV_MENU_ACTION) == 1 &&
+              g_last.a == 201 + i, "Find key %u did not reach its app command", i);
+    }
+    CHECK([findItem(NSApp.mainMenu, @"Find and Replace…").keyEquivalent isEqual:@"f"], "Option-Cmd-F lost its key");
+    installMenus(h, 0);
+    CHECK([findItem(NSApp.mainMenu, @"Find…").keyEquivalent isEqual:@"f"] &&
+          [findItem(NSApp.mainMenu, @"Find Next").keyEquivalent isEqual:@"g"] &&
+          [findItem(NSApp.mainMenu, @"Find Previous").keyEquivalent isEqual:@"g"], "Find keys not restored");
+    PASS("Cmd+F, Cmd+G and Shift+Cmd+G reach the app and return to Edit when released");
+    bk_window_destroy(h);
+}
+
 static void testMenus(void) {
     uint64_t h = openWindow("Menus");
     BkWindowSlot *slot = bk_slot_get(h);
@@ -523,6 +551,7 @@ int main(void) {
         class_addMethod([BKWindow class], @selector(backingScaleFactor), (IMP)scaleOf, "d@:");
         testFullScreen();
         testScorer();
+        testFindKeys();
         testMenus();
         testDrops();
         testFields();

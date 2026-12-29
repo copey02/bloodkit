@@ -110,6 +110,12 @@ h.assert_row("plants", "plant_1")
 h.assert_audit_clean(bloodkit.UiAuditOptions { rtl: true, ax5: true })
 ```
 
+Use `h.hover(id)`, `h.right_click(id)` and `h.click(id)` to hit-test the center of a control or row (for example
+`"plants::plant_1"`). Each returns the id the pointer reached, or `""` on a miss. The VM uses the audit layout of the
+active page. Pass the rendered hit regions as a second argument to check custom drawing or overlapping controls.
+`h.hovered_id` holds the last hover result. The audit reports `unreachable-menu` if a right click at a menu region's
+center misses its owner.
+
 It also has `tap_toolbar`, `select_tab`, `select_sidebar`, `search`, `sheet_escape`, `cover_dismiss`, `select_row`,
 `toggle`, `press_key`, `advance(ms)`, `undo`, `redo` and `accept`. `h.sim.env` scripts replies (`respond(url, status,
 body)`, `net_rules`, `online`, `save_error`, `files`).
@@ -171,6 +177,9 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ```sh
 # bk api and bk lint in a throwaway workspace, no windows
 ./scripts/test-api-lint.py                  # Member index parity, lint fixtures and JSON diagnostics
+
+# The place bk lint names when Blood gives no line, and the oldest iOS SDK of bk check. No build
+python3 scripts/test-pidesk-s1-bugs.py
 
 # New apps from `bk new`: verify, audit, ship, warm up, upgrade and scorecard. Boots a simulator, opens no window
 python3 scripts/test-r4-p1-toolchain.py

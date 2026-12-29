@@ -65,7 +65,7 @@ static void bk_notify_install_delegate(void);
     if (!slot || !slot->canvas || !slot->metal || !win) return;
     if (slot->awaiting_first_present) return;
     [slot->canvas beginSheet];
-    BOOL hidden = g_displays_asleep || NSApp.hidden || win.isMiniaturized || ((win.occlusionState & NSWindowOcclusionStateVisible) == 0);
+    BOOL hidden = g_displays_asleep || NSApp.hidden || win.isMiniaturized || bk_window_occluded(win);
     BKCanvasView *canvas = slot->canvas;
     BOOL wasUnseen = canvas->_unseen;
     canvas->_hiddenWindow = hidden;

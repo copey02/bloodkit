@@ -159,7 +159,7 @@ static void bk_notice_layout(BKCanvasView *canvas);
 - (NSUndoManager *)focusedUndoManagerForUndo:(BOOL)undo;
 - (void)fitSubSurface:(BKCanvasView *)sub size:(CGSize)size outInfo:(BkSurfaceInfo *)outInfo;
 - (void)revealEntry:(BKMacHostedEntry *)entry;
-- (BKMacHostedScrollEntry *)scrollEntryAround:(CGRect)r;
+- (BKMacHostedScrollEntry *)scrollEntryContainingCanvasRect:(CGRect)r;
 - (void)syncReorderAxRows:(const BkNativeReorderRow *)rows count:(size_t)count;
 - (void)clearReorderIndicator;
 - (void)cancelReorderDragIfActive;
@@ -174,7 +174,7 @@ static void bk_notice_layout(BKCanvasView *canvas);
 /// The wheel over a hosted field or control scrolls the page around it. The scroll view is not its superview, so tell it.
 - (void)scrollWheel:(NSEvent *)event {
     NSView *canvas = self.superview.superview;
-    BKMacHostedScrollEntry *s = [canvas isKindOfClass:[BKCanvasView class]] ? [(BKCanvasView *)canvas scrollEntryAround:self.frame] : nil;
+    BKMacHostedScrollEntry *s = [canvas isKindOfClass:[BKCanvasView class]] ? [(BKCanvasView *)canvas scrollEntryContainingCanvasRect:self.frame] : nil;
     if (s) [s.scrollView scrollWheel:event];
     else [super scrollWheel:event];
 }

@@ -22,7 +22,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `win.path.depth()` / `win.path.top_id()` / `win.path.top_title()` | Number of pushed pages (`u64`) and the last page's ID and title (`str`). At the root, depth is zero and both strings are empty |
 | `win.path.at_id(level)` / `win.path.at_title(level)` | Read the ID or title (`str`) at a zero-based `u64` level. Level 0 is the first pushed page. Out-of-range reads return `""` |
 | `win.path.pop()` / `win.path.pop_to_depth(depth)` | Keep the first `depth` pushed pages (`u64`). Pass `0u64` to return to the root. A depth at or above the current depth changes nothing |
-| `app.shortcut(key, mods, menu_title, msg)` | Keyboard shortcut + automatic macOS menu command |
+| `app.shortcut(key, mods, menu_title, msg)` | Keyboard shortcut + automatic macOS menu command. A command on `Cmd+F`, `Cmd+G` or `Shift+Cmd+G` takes the key from the Edit menu's Find item, which gets it back when the app drops the command |
 | `app.shortcut_when_not_typing(key, mods, menu_title, msg)` | The same, but a text field with the keyboard gets the key instead. For keys without Cmd, such as Space or a letter |
 | `app.menu(title) { m => ... }` | Mac menu bar: `m.item`, `m.checked_item`, `m.item_ex`, `m.separator` |
 | `app.on_startup(msg)` / `app.time_changed()` | Once in each window, when it opens / calendar-day & timezone change |
@@ -35,6 +35,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `app.clock()` | The same calls for use inside `app.destination { d => ... }` and in rows, where `app` can't be named |
 | `app.keyboard_height()` / `app.margin_leading()` / `app.margin_trailing()` | Points the keyboard covers (0 on Mac) and the system's side margins (20 on Mac), for pages laid out by hand; forms and lists do this themselves |
 | `app.data_loaded(key)` / `app.defaults_loaded(key)` | Read results from `fx.load_json` / `fx.defaults_get` |
+| `app.defaults_missing(key)` | True on the draw when `fx.defaults_get(key, def_key)` reports an absent preference. A stored empty string gives `.Some("")` from `defaults_loaded`. While pending, `defaults_missing` returns `false` and `defaults_loaded` returns `.None`. |
 | `app.prompt_done(key)` | The text given to `fx.prompt` (nothing arrives after Cancel) |
 | `app.notify_permission_changed()` / `app.notify_permission_denied()` | The answer to a permission request / whether notifications are refused |
 | `app.net_done(key)` / `app.photo_picked(key)` / `app.file_exported(key)` | Read a `NetResult` or a file path. `file_exported` reports the path only after the write succeeds. A cancellation or failed write sends no path. |
@@ -166,7 +167,7 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `s.field_error(id, message)` | Message under a field; `""` hides it. Build with `required`, `min_length`, `email` -> `FieldError`; read with `error_for(errors, id)`, `first_error`, `all_valid`. In `on`, `submit_or_show(mut fx, errors)` focuses and announces the first bad field (recipe `form-validation`) |
 | `s.error(id, text)` | An error in red that belongs to no single field, such as a failed save. VoiceOver finds it with the Errors rotor |
 | `s.date_picker_calendar(id, label, mut epoch_s)` | A whole month, inline |
-| `s.text_area_ex(id, label, mut text, h, options)` / `s.text_area_submit(...)` | `TextAreaOptions.new()` then `.with_return_sends`, `.with_return_key`, `.with_alternate_return`, `.with_font_size`, `.with_plain`, `.with_accepts_files`. They chain: `TextAreaOptions.new().with_plain(true).with_font_size(15.0)` |
+| `s.text_area_ex(id, label, mut text, h, options)` / `s.text_area_submit(...)` | `TextAreaOptions.new()` then `.with_return_sends`, `.with_return_key`, `.with_alternate_return`, `.with_font_size`, `.with_plain`, `.with_accepts_files`, `.with_docked` (Mac only, for an area over a list that should stay still on focus). They chain: `TextAreaOptions.new().with_plain(true).with_font_size(15.0)` |
 | `s.text_field_changed(id, label, value, placeholder) { t => .Renamed(t) }` / `s.text_area_changed(id, label, value, h) { t => ... }` / `s.text_area_ex_changed(id, label, value, h, options) { t => ... }` | The same fields without a binding: each edit sends the new text (`str`) to `on`, for text kept elsewhere, as in a `Db` |
 | `s.markdown(id, body)` / `p.markdown(...)` | Markdown with headings, lists, quotes, tables, inline code and highlighted code blocks. Links are colored but can't be tapped, and a picture shows its description. Parsed at each `draw`: fine for notes and messages |
 | `s.code(id, lang, source)` / `p.code(...)` | Source code in SF Mono on a card, highlighted for a name or file extension such as `"swift"` or `"py"`. Long lines wrap |
@@ -453,6 +454,18 @@ and `edit` copies: `dirty()`, `commit()`, `revert()`.
 [TESTING.md](TESTING.md). Also public: `Effects.with_clock`, `plan_snapshot`, `plan_snapshot_json`, `plan_diff`,
 `plan_diff_json`, `ui_chaos_inject`, `ui_chaos_no_regression`, `UiSim.deliver`, `fnv1a_u32`, `ui_host_measure_style`,
 `ctx_add_text_centered_style`, `ctx_add_wrapped_text_style_clamped`, `ios_project_velocity_normal`.
+
+**Mouse in tests.** `h.hover(id)`, `h.right_click(id)` and `h.click(id)` point at the center of a control or row, such as
+`"plants::plant_1"`, and return the id that was hit, or `""` on a miss. `h.right_click` asks the app for the menu of what it
+hit and `h.click` presses it, so a covered control gives a different id; `h.tap(id)` skips the hit test. `h.hovered_id` holds
+the last hover. To test an exact rendered frame, pass its `ctx.hit_regions` as the second argument.
+
+| Name | Use |
+|---|---|
+| `HitRegion.wants_hover` | Set it on a static text region that should get hover and right clicks. Left clicks still go to the row under it. `has_menu` implies it |
+| `AUDIT_UNREACHABLE_MENU` | The audit rule `"unreachable-menu"`: a right click at the center of a region with a context menu lands somewhere else, for example on a control over it. Check for it with `report.has(...)` |
+| `TextAreaOptions.docked` / `.with_docked(on)` | Mac: a text area over a list, such as a composer, stays outside the list's scroll view, and focusing it leaves the list where it is |
+| `NTF_DOCKED` | The same for a `NativeTextField` you sync yourself: add it to `flags` |
 
 ## Capability Matrix
 

@@ -314,6 +314,8 @@ pub extern service BkHost {
     fn exclude_from_backup(path: [u8]) -> u32 = "bk_exclude_from_backup"
     fn reveal_in_finder(path: [u8]) -> u32 = "bk_reveal_in_finder"
     fn defaults_set(key: [u8], val: [u8]) = "bk_defaults_set"
+    /// Full UTF-8 length, including zero for a stored empty string. A missing preference returns UINT64_MAX.
+    fn defaults_read(key: [u8], mut out_buf: [u8]) -> u64 = "bk_defaults_read"
     fn defaults_get(key: [u8], mut out_buf: [u8]) -> u32 = "bk_defaults_get"
     fn app_data_export_unique(name: [u8], data: [u8], mut out_path: [u8], @ptr mut out_path_len: [u32]) -> u32 = "bk_app_data_export_unique"
     fn app_data_write(name: [u8], data: [u8]) -> u32 = "bk_app_data_write"
@@ -1109,16 +1111,19 @@ priv const MAX_DEFAULTS_CAP: u64 = 16u64 * 1024u64 * 1024u64
 
 /// Returns None for missing or empty strings and for values of 16 MiB or more.
 pub fn host_defaults_get(key: str) -> Option<str> needs { BkHost } {
+    if host_defaults_read(key, MAX_DEFAULTS_CAP) is .Some(value) && value.len() > 0u64 { return .Some(move value) }
+    .None
+}
+
+priv fn host_defaults_read(key: str, limit: u64 = 0xFFFFFFFFFFFFFFFFu64) -> Option<str> needs { BkHost } {
     let kb = std.bytes.of_str(key)
     let cap = 4096u64
     loop {
         let buf = Vec.zeroed_u8(cap)
-        let n = BkHost.defaults_get(kb.view_of(), mut buf)
-        if n == 0u32 || n.to_u64() > buf.len() { return .None }
-        // The host reports bytes copied. Even an exact fit needs a larger read to prove it.
-        if n.to_u64() < cap { return .Some(bytes_to_str_lossy(buf.view_of(), n.to_u64())) }
-        if cap >= MAX_DEFAULTS_CAP { return .None }
-        cap = cap * 2u64
+        let n = BkHost.defaults_read(kb.view_of(), mut buf)
+        if n >= limit { return .None }
+        if n <= cap { return .Some(bytes_to_str_lossy(buf.view_of(), n)) }
+        cap = n
     }
 }
 

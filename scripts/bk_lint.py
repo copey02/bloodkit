@@ -347,7 +347,7 @@ def main():
     if args.json:
         report("lint", stages, findings, status)
     for d in findings:
-        loc = "{file}:{line}:{column}".format(**d) if d["file"] else d["stage"]
+        loc = "{file}:{line}:{column}".format(**d) if d["file"] and d["line"] else d.get("def", d["stage"])
         print(f"{loc}: {d['severity']} [{d['code']}] {d['message']}", d["fix"] or "")
     sys.exit(status)
 

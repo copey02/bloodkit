@@ -181,14 +181,8 @@ static BOOL bk_menu_find(BkWindowSlot *slot, NSMenuItem *item, BOOL act) {
         return YES;
     }
     if (!slot || slot->window.attachedSheet || [slot->canvas coverIsOpen]) return NO;
-    // An app with a Cmd+F of its own keeps it
-    __block BOOL claimed = NO;
-    bk_menu_each_item(NSApp.mainMenu, ^(NSMenuItem *it, NSMenu *menu) {
-        (void)menu;
-        if (it.action == @selector(onMenuItem:) && [it.keyEquivalent caseInsensitiveCompare:@"f"] == NSOrderedSame &&
-            it.keyEquivalentModifierMask == NSEventModifierFlagCommand) claimed = YES;
-    });
-    return !claimed && [slot->canvas focusToolbarSearch:act];
+    // A Find item that yielded its shortcut to the app must not focus the toolbar.
+    return item.keyEquivalent.length && [slot->canvas focusToolbarSearch:act];
 }
 
 // ----------------------------------------------------------------------------
@@ -657,11 +651,12 @@ uint32_t bk_menu_bar_add_menu(const uint8_t *title, size_t title_len) {
     return idx;
 }
 
-static NSString *bk_normalize_menu_key_equiv(const uint8_t *key_equiv, size_t key_len) {
+static NSString *bk_normalize_menu_key_equiv(const uint8_t *key_equiv, size_t key_len, uint32_t mods) {
     if (!key_equiv || key_len == 0) return @"";
     NSString *k = [[NSString alloc] initWithBytes:key_equiv length:key_len encoding:NSUTF8StringEncoding];
     if (!k || k.length == 0) return @"";
-    if (k.length == 1) return k;
+    // AppKit matches Shift-Cmd-G against "G", even with Shift in the modifier mask.
+    if (k.length == 1) return (mods & BK_MOD_SHIFT) ? k.uppercaseString : k;
     NSString *lo = [k lowercaseString];
     if ([lo isEqualToString:@"backspace"]) { unichar c = NSBackspaceCharacter; return [NSString stringWithCharacters:&c length:1]; }
     if ([lo isEqualToString:@"delete"] || [lo isEqualToString:@"del"]) { unichar c = NSDeleteFunctionKey; return [NSString stringWithCharacters:&c length:1]; }
@@ -682,7 +677,7 @@ void bk_menu_bar_add_item(uint32_t menu_idx, uint32_t item_id,
                           uint32_t mods) {
     if (menu_idx >= g_pending_menu_count || !g_pending_submenus[menu_idx]) return;
     NSString *t = title ? [[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding] : @"";
-    NSString *k = bk_normalize_menu_key_equiv(key_equiv, key_len);
+    NSString *k = bk_normalize_menu_key_equiv(key_equiv, key_len, mods);
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:t action:@selector(onMenuItem:) keyEquivalent:k];
     item.tag = (NSInteger)item_id;
     item.target = g_menu_target;
@@ -859,7 +854,7 @@ void bk_menu_bar_add_item_ex(uint32_t menu_idx, uint32_t item_id,
     // UINT32_MAX for the menu: the item is in the bar already, and only its flags are new
     if (menu_idx >= g_pending_menu_count || !g_pending_submenus[menu_idx]) return;
     NSString *t = title ? [[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding] : @"";
-    NSString *k = bk_normalize_menu_key_equiv(key_equiv, key_len);
+    NSString *k = bk_normalize_menu_key_equiv(key_equiv, key_len, mods);
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:t action:@selector(onMenuItem:) keyEquivalent:k];
     item.tag = (NSInteger)item_id;
     item.target = g_menu_target;
@@ -880,6 +875,23 @@ void bk_menu_bar_add_item_ex(uint32_t menu_idx, uint32_t item_id,
     [g_pending_submenus[menu_idx] addItem:item];
 }
 
+// AppKit stops at the first matching key, even when the Find item is greyed out.
+// Work on the fresh bar only, so removing a shortcut restores the built-in key.
+static void bk_menu_yield_find_keys(NSMenu *bar) {
+    bk_menu_each_item(bar, ^(NSMenuItem *find, NSMenu *menu) {
+        (void)menu;
+        if (find.action != @selector(performTextFinderAction:) ||
+            (find.tag != NSTextFinderActionShowFindInterface && find.tag != NSTextFinderActionNextMatch &&
+             find.tag != NSTextFinderActionPreviousMatch)) return;
+        bk_menu_each_item(bar, ^(NSMenuItem *item, NSMenu *parent) {
+            (void)parent;
+            if (item.action == @selector(onMenuItem:) && item.keyEquivalent.length &&
+                item.keyEquivalentModifierMask == find.keyEquivalentModifierMask &&
+                [item.keyEquivalent caseInsensitiveCompare:find.keyEquivalent] == NSOrderedSame) find.keyEquivalent = @"";
+        });
+    });
+}
+
 /// Puts the new menu bar up, unless it is the one that is up already: a new one closes the menu that the user has open.
 /// Checks and greyed items are changed in the bar that is there.
 void bk_menu_bar_finish(uint64_t handle) {
@@ -898,6 +910,7 @@ void bk_menu_bar_finish(uint64_t handle) {
     if (!g_menu_target) g_menu_target = [[BKMenuTarget alloc] init];
     g_menu_target.bkHandle = handle;
     g_menu_target.preferKeyWindow = YES;
+    bk_menu_yield_find_keys(g_pending_bar);
     NSMutableString *structure = [NSMutableString stringWithString:g_pending_symbols ?: @""];
     bk_menu_structure(g_pending_bar, structure);
     if (!NSApp.mainMenu || ![structure isEqualToString:g_bar_structure ?: @""]) {
