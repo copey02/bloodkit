@@ -55,7 +55,7 @@ QUERIES = [
 ]
 # Recipes newer than recipes/uncovered.txt: members only they use may still be listed there until the release
 # regenerates it.
-NEWER = ("scene-fixtures",)
+NEWER = ()
 
 
 def code_lines(folder, files=("src/state.blood", "src/draw.blood")):

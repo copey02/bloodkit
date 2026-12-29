@@ -587,8 +587,16 @@ the last hover. To test an exact rendered frame, pass its `ctx.hit_regions` as t
 **Driving the real app.** While `bk dev` runs, `./bin/bk a11y` lists what is on screen and `./bin/bk act` works it by ref, by ID, or
 by a label that only one control has. On the Mac that includes the native sidebar (`today`, `work`, `nav/pinned`) and toolbar
 (your button IDs, `toggle_sidebar`, `toggle_inspector`, and `<tabs id>/<tab>` for `p.tabs`), `click` and `drag` are real mouse events, and
-`--record OUT.png` shows each frame that the action changed. What people have typed comes back after each save, except in
-password and secret fields. See [TESTING.md](TESTING.md#drive-a-running-app).
+`--record OUT.png` shows each frame that the action changed. `./bin/bk look mac --record` does the same for the start of the app,
+without `bk dev`. What people have typed comes back after each save, except in password and secret fields. See
+[TESTING.md](TESTING.md#drive-a-running-app).
+
+```sh
+./bin/bk act click "Today"                               # a ref, an ID, or a label that only one control has
+./bin/bk act drag Travel Scheduled --before
+./bin/bk act --record out.png click "Toggle Inspector"
+./bin/bk look mac --record --act 'click "Toggle Inspector"'
+```
 
 **Scenes.** `bk look --scene NAME` sets `BK_LOOK_SCENE`. To show the same data each time without a server, let the one function that
 makes your URL return a `file:` URL in a scene: `./bin/bk recipe show scene-fixtures`. `fx.net_get` reads it like any other answer.
