@@ -772,6 +772,32 @@ static void choose(NSString *name) {
     usleep(500000);
 }
 
+/// A window of `width`, narrow as on a folded phone or beside another app, or not.
+static void fold(CGFloat width, BOOL narrow) {
+    onMain(^{
+        UIWindow *w = window();
+        if (@available(iOS 17.0, *)) w.traitOverrides.horizontalSizeClass = narrow ? UIUserInterfaceSizeClassCompact : UIUserInterfaceSizeClassRegular;
+#if TARGET_OS_MACCATALYST
+        w.windowScene.sizeRestrictions.minimumSize = CGSizeMake(320, 480);
+        [w.windowScene requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesMac alloc] initWithSystemFrame:CGRectMake(60, 60, width, 820)]
+            errorHandler:^(NSError *e) { fprintf(g_out, "note: the window keeps its size: %s\n", e.localizedDescription.UTF8String); }];
+#else
+        (void)width;
+#endif
+    });
+    usleep(1800000);
+}
+static NSString *layout(void) {
+    __block NSString *s;
+    onMain(^{
+        UIViewController *side = g_side;
+        BOOL there = !side.view.hidden && side.view.frame.size.width > 0;
+        BOOL bar = !(g_tabs.tabBar.hidden || [[g_tabs valueForKey:@"tabBarHidden"] boolValue]);
+        s = [NSString stringWithFormat:@"%@, %@, pages at %.0f", there ? @"sidebar" : @"no sidebar", bar ? @"tab bar" : @"no tab bar", g_tabs.view.frame.origin.x];
+    });
+    return s;
+}
+
 static unsigned g_ticks;
 static void (*tick)(id, SEL, double);
 static void countTick(id canvas, SEL cmd, double now) { g_ticks++; tick(canvas, cmd, now); }
@@ -817,6 +843,31 @@ static void run(void) {
     choose(@"Today");
     shot(@"app-4");
     PASS("PinLab: the sidebar turns the pages, and the button adds a list");
+    NSString *before = shown();
+    for (NSString *name in @[@"Reviews", @"Scheduled"]) {
+        choose(name);
+        fold(420, YES);
+        __block NSString *title;
+        __block NSUInteger count;
+        onMain(^{ title = g_tabs.selectedViewController.tabBarItem.title; count = g_tabs.viewControllers.count;
+            if (@available(iOS 18.0, *)) count = g_tabs.tabs.count; });
+        CHECK([layout() isEqualToString:@"no sidebar, tab bar, pages at 0"], "narrow: %s", layout().UTF8String);
+        CHECK([title isEqualToString:name] && count == 11, "narrow: the page is %s of %lu", title.UTF8String, (unsigned long)count);
+        shot([@"app-narrow-" stringByAppendingString:name]);
+        fold(1180, NO);
+        CHECK([layout() isEqualToString:@"sidebar, no tab bar, pages at 304"], "wide again: %s", layout().UTF8String);
+        CHECK([page() isEqualToString:name], "wide again: the page is %s", page().UTF8String);
+        SHOWS(before);
+    }
+#if TARGET_OS_MACCATALYST
+    fold(500, NO); // 650 pt to an iPad app: not narrow, but too small for a sidebar beside a page
+    CHECK([layout() isEqualToString:@"no sidebar, tab bar, pages at 0"], "650 pt: %s", layout().UTF8String);
+    fold(1180, NO);
+    SHOWS(before);
+#endif
+    choose(@"Today");
+    shot(@"app-5");
+    PASS("PinLab: a narrow window has the ordinary tabs and no sidebar; wide again, the page and the sidebar are as they were");
     usleep(2000000);
     onMain(^{ g_ticks = 0; });
     usleep(3000000);
@@ -841,6 +892,7 @@ __attribute__((constructor)) static void start(void) {
 }
 OBJC
     build_catalyst "$ws" pin_lab PinLabTest "$ID" "$TMP_DIR/driver.m"
+    defaults delete "$ID" >/dev/null 2>&1 || true # the size of the window of a run that failed
     run_catalyst_log "$ws/PinLabTest.app" "$TMP_DIR/app.log" 60 'IOS_SIDEBAR_ALL_PASS$' IOS_SIDEBAR_FAIL -log "$TMP_DIR/app.log" ${SHOTS:+-shots "$SHOTS"} -ApplePersistenceIgnoreState YES
 }
 
