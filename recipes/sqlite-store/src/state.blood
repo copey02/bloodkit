@@ -1,0 +1,68 @@
+namespace recipe_sqlite_store
+
+pub struct Note { pub id: i64, pub title: str }
+pub struct Data {
+    pub db: bloodkit.Db
+    pub notes: bloodkit.Derived<u64, Vec<Note>>
+    pub draft: str
+    pub error: str
+}
+pub struct Win {}
+pub enum Msg { Open, Add, Delete(i64) }
+
+pub fn init_data() -> Data {
+    // Closed until `.Open`; tests keep it closed.
+    Data { db: bloodkit.Db.for_test(), notes: bloodkit.Derived.new(Vec.new<Note>()), draft: "", error: "" }
+}
+pub fn init_win() -> Win { Win {} }
+
+fn open(mut data: Data) needs { bloodkit.BkDbHost } {
+    // Add a statement per schema change and never edit an old one.
+    let migrations: Vec<str> = Vec.new()
+    migrations.push("CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL);")
+    let tables: Vec<str> = Vec.new()
+    tables.push("notes")
+    // A relative path is in the app's Application Support folder.
+    data.db = bloodkit.Db.open("notes.sqlite", migrations, tables, .Normal)
+    data.error = data.db.error.clone()
+}
+
+/// Always bind values with `?`; never build SQL from what someone typed.
+pub fn statement(sql: str, arg: bloodkit.DbArg) -> Vec<bloodkit.DbStmt> {
+    let stmts: Vec<bloodkit.DbStmt> = Vec.new()
+    stmts.push(bloodkit.DbStmt.new(sql).arg(arg))
+    stmts
+}
+
+pub fn notes_of(q: bloodkit.DbQueryResult) -> Vec<Note> {
+    let notes: Vec<Note> = Vec.new()
+    for i in 0..q.rows.len() {
+        notes.push(Note { id: q.rows[i][0].as_i64() ?? 0i64, title: q.rows[i][1].as_str() ?? "" })
+    }
+    notes
+}
+
+fn write(mut data: Data, sql: str, arg: bloodkit.DbArg) -> bool needs { bloodkit.BkDbHost } {
+    let result = data.db.tx("Edit Note", statement(sql, arg), "")
+    data.error = result.error.clone()
+    result.ok
+}
+
+/// Queries only when the table changed, so `draw` may call it.
+pub fn reload(mut data: Data) needs { bloodkit.BkDbHost } {
+    let rev = data.db.table_rev("notes")
+    if data.notes.key is .Some(seen) && seen == rev { return }
+    data.notes.val = notes_of(data.db.query("SELECT id, title FROM notes ORDER BY id DESC", Vec.new()))
+    data.notes.key = .Some(rev)
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) needs { bloodkit.BkDbHost } {
+    match msg {
+        .Open => open(mut data),
+        .Add => if data.draft.len() > 0u64 {
+            let title = data.draft.clone()
+            if write(mut data, "INSERT INTO notes(title) VALUES(?)", .Text(title)) { data.draft = "" }
+        },
+        .Delete(id) => { let _ = write(mut data, "DELETE FROM notes WHERE id = ?", .Int(id)) },
+    }
+}

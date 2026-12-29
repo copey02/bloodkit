@@ -2,7 +2,9 @@
 """Exercise the CLI in a throwaway workspace. Never edit the shipped examples."""
 from collections import Counter
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -10,10 +12,31 @@ import time
 import sys
 
 sys.dont_write_bytecode = True
+import bk_api
 from diagnostics import parse
 
 ROOT = Path(__file__).resolve().parents[1]
 BK = ROOT / "bin/bk"
+
+
+def check_docs():
+    """Every public member has a `///` block in its source or is named in docs/API.md."""
+    env = dict(os.environ, PATH=f"{Path.home()}/.blood/bin:{os.environ['PATH']}")
+    text = (ROOT / "docs/API.md").read_text()
+    details = bk_api.signature_details("bloodkit", ROOT, env)
+    families = re.findall(r"`(\w+_)\*`", text)
+    bare = []
+    for owner, members in bk_api.every_signature("bloodkit", ROOT, env).items():
+        for member in members:
+            name = member if owner == "Functions" else f"{owner}.{member}"
+            # A member counts as named when written as code: `.tx(` or `tx`, not the word in a sentence.
+            written = rf"\b{member}\b" if owner == "Functions" else rf"[.`]{member}\b"
+            # A family of presets is named once, as `ios_*`.
+            family = any(member.startswith(prefix) for prefix in families)
+            if not details[name]["doc"] and not family and not re.search(written, text):
+                bare.append(name)
+    assert not bare, f"{len(bare)} public names have no /// comment and are not in docs/API.md: {' '.join(bare)}"
+    print("public API documented ok")
 
 
 def lint(cwd, name):
@@ -27,10 +50,19 @@ def lint(cwd, name):
     return report
 
 
+check_docs()
+if "--check-docs" in sys.argv[1:]:
+    sys.exit()
 assert subprocess.check_output([BK, "api"], cwd=ROOT) == (ROOT / "docs/llms.txt").read_bytes()
 for alias in ("app.page", "p.virtual_list", "r.icon", "c.rows", "f.section", "s.canvas", "fx.undo",
               "UiScene.fold", "UiChaosSession.inject", "ui_chaos_fuzz"):
     assert b"pub fn " in subprocess.check_output([BK, "api", "show", alias], cwd=ROOT)
+
+shown = subprocess.check_output([BK, "api", "show", "UiTextLayout", "md_layout"], cwd=ROOT, text=True)
+assert "/// " in shown and "pub struct UiTextLayout" in shown and "lines: Vec<UiTextLine>" in shown, shown
+for name in ("webview", "s.video"):
+    result = subprocess.run([BK, "api", "show", name], cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 1 and "docs/API.md#capability-matrix" in result.stderr, result
 
 for name in ("rows100k", "log", "player"):
     result = lint(ROOT, name)

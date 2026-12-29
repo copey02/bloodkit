@@ -1,0 +1,136 @@
+namespace bloodkit
+
+/// A value `p.list` can key its rows by.
+pub trait Identifiable {
+    /// A stable ID, unique within the list. It is the row's ID and what `Selection<T>` holds.
+    fn id(x: Self) -> str
+}
+
+/// A record number that can't be mixed up with another type's: an `Id<Note>` is not an `Id<Task>`.
+@derive(Copy, Eq, std.Json)
+pub struct Id<T> {
+    pub raw: u64
+}
+
+/// The number as text, for `Identifiable.id`.
+pub fn Id.key<T>(id: Id<T>) -> str {
+    "${id.raw}"
+}
+
+/// The selected rows of a `p.list` of `T`, kept in `Win`.
+pub struct Selection<T> {
+    pub set: SelectionSet
+}
+
+/// Nothing selected.
+pub fn Selection.new<T>() -> Selection<T> {
+    Selection { set: SelectionSet.new() }
+}
+
+/// Whether the row with this ID is selected.
+pub fn Selection.contains<T>(s: Selection<T>, id: str) -> bool {
+    s.set.contains(id)
+}
+
+/// Selects one row and nothing else.
+pub fn Selection.set_single<T>(mut s: Selection<T>, id: str) {
+    s.set.set_single(id)
+}
+
+/// Selects the row, or deselects it when it was selected.
+pub fn Selection.toggle<T>(mut s: Selection<T>, id: str) {
+    s.set.toggle(id)
+}
+
+/// Deselects every row.
+pub fn Selection.clear<T>(mut s: Selection<T>) {
+    s.set.clear()
+}
+
+/// How many rows are selected.
+pub fn Selection.len<T>(s: Selection<T>) -> u64 {
+    s.set.len()
+}
+
+/// Whether no row is selected.
+pub fn Selection.is_empty<T>(s: Selection<T>) -> bool {
+    s.set.len() == 0u64
+}
+
+/// A copy of the selected IDs as the `SelectionSet` the untyped calls take.
+pub fn Selection.raw<T>(s: Selection<T>) -> SelectionSet {
+    let out = SelectionSet.new()
+    for i in 0..s.set.items.len() { out.items.push(s.set.items[i].clone()) }
+    out.anchor = s.set.anchor.clone()
+    out
+}
+
+/// An edit in progress: `clean` is what was saved, `edit` is what the fields hold. Bind fields to `draft.edit`.
+pub struct Draft<T> {
+    pub clean: T
+    pub edit: T
+}
+
+/// Starts editing `value`.
+pub fn Draft.new<T: std.Clone>(value: T) -> Draft<T> {
+    Draft { clean: value.clone(), edit: value.clone() }
+}
+
+/// Whether the fields differ from what was saved.
+pub fn Draft.dirty<T: std.Eq>(d: Draft<T>) -> bool {
+    d.edit != d.clean
+}
+
+/// Makes the edit the saved value and returns a copy of it to store.
+pub fn Draft.commit<T: std.Clone>(mut d: Draft<T>) -> T {
+    d.clean = d.edit.clone()
+    d.clean.clone()
+}
+
+/// Puts the fields back to the saved value.
+pub fn Draft.revert<T: std.Clone>(mut d: Draft<T>) {
+    d.edit = d.clean.clone()
+}
+
+/// A virtual list over typed items: each row's ID is `Identifiable.id(item)`, and clicks, arrows, Shift and Cmd
+/// keep `selected` up to date. In the row, read the item as `items[r.index]`; don't call `r.id`.
+/// Every ID is worked out each frame, so use `p.virtual_list` for very large data.
+pub fn Page.list<Msg, T: Identifiable>(
+    mut p: Page<Msg>,
+    id: str,
+    items: Vec<T>,
+    mut selected: Selection<T>,
+    row_body: (mut Row<Msg>) -> () from { row_body }
+) {
+    let count = items.len()
+    let ids: Vec<str> = Vec.with_capacity(count)
+    for i in 0..count { ids.push(Identifiable.id<T>(items[i])) }
+
+    let c = ui_page_begin_collection(p, id, count)
+    c.plan.has_selection = true
+    c.bound_sel_active = true
+    c.bound_sel_ids = selected.set.ids()
+    c.bound_anchor = selected.set.anchor.clone()
+    c.all_ids(ids.view_of())
+
+    let range = ui_collection_visible_rows(c, "", count)
+    let sec = UiSectionListPlan {
+        id: "",
+        header: "",
+        footer: "",
+        total_count: count,
+        first_visible: range.0,
+        rows_h: 0.0,
+        rows: Vec.with_capacity(range.1 - range.0),
+    }
+    let at = ui_collection_first_row(mut c, sec, range.1)
+    while at >= 0i64 {
+        let r = ui_collection_open_row(c, sec, range.1, at)
+        r.id(ids[r.index])
+        row_body(mut r)
+        at = ui_collection_next_row(mut c, mut sec, range.1, at, move r)
+    }
+    ui_collection_end_section(mut c, move sec)
+    c.selection(mut selected.set)
+    ui_page_end_collection(mut p, move c)
+}

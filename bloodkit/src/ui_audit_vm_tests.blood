@@ -135,3 +135,181 @@ test "ui_audit: four pure audit frames find planted faults and pass clean" {
     ui_audit_frame(mctx, false, Rect.new(0.0, 0.0, 640.0, 480.0), mut mout)
     assert(mout.controls == 1u64 && mout.texts >= 1u64 && mout.errors() == 0u64)
 }
+
+// --- Stress axes ---
+
+priv struct StressData { fault: u32 }
+priv struct StressWin { on: bool, mode: u64 }
+
+priv const STRESS_CLEAN: u32 = 0u32
+priv const STRESS_SEGMENT: u32 = 1u32
+priv const STRESS_HAIRLINE: u32 = 2u32
+priv const STRESS_DOTS: u32 = 3u32
+priv const STRESS_UNMIRRORED: u32 = 4u32
+priv const STRESS_BIDI: u32 = 5u32
+priv const STRESS_DUPLICATE: u32 = 6u32
+priv const STRESS_UNNAMED: u32 = 7u32
+priv const STRESS_HALF_MIRRORED: u32 = 8u32
+
+priv fn stress_draw(mut data: StressData, mut win: StressWin, mut app: App<str>) {
+    let fault = data.fault
+    let rtl = app.inputs.is_rtl
+    app.page("home", "Home") { p =>
+        p.stack("stats", "Overview") { st =>
+            st.hstack { row =>
+                row.card { c => c.metric("Plants", "12", "3 need water") }
+                row.card { c =>
+                    c.split_row("Last", "Today")
+                    c.badge("Healthy", .Green)
+                }
+            }
+            st.divider()
+            st.button("water", "Water", .Accent, "water")
+        }
+        p.form { f =>
+            f.section("Options") { s =>
+                s.switch("remind", if fault == STRESS_UNNAMED { "" } else { "Remind me" }, mut win.on)
+                if fault == STRESS_SEGMENT {
+                    s.segmented("show", "Show", mut win.mode, ["Completed", "Everything", "Archived"])
+                } else {
+                    s.segmented("show", "Show", mut win.mode, ["On", "Off"])
+                }
+                if fault == STRESS_DUPLICATE {
+                    s.button("edit_a", "Edit", "a")
+                    s.button("edit_b", "Edit", "b")
+                }
+                if fault == STRESS_HAIRLINE {
+                    s.canvas("rule", 20.0, "Divider") { cv => cv.line(0.0, 10.0, 90.0, 10.0, 1.0, .Custom(Color.black(0.1))) }
+                }
+                if fault == STRESS_DOTS {
+                    s.canvas("dots", 20.0, "Status") { cv =>
+                        cv.circle(10.0, 10.0, 5.0, .Red)
+                        cv.circle(30.0, 10.0, 5.0, .Green)
+                    }
+                }
+                if fault == STRESS_UNMIRRORED {
+                    s.canvas("bar", 20.0, "Progress") { cv => cv.rect(0.0, 6.0, 60.0, 8.0, 4.0, .Blue) }
+                }
+                if fault == STRESS_HALF_MIRRORED {
+                    s.canvas("bars", 40.0, "Progress") { cv =>
+                        cv.rect(if rtl { cv.width - 60.0 } else { 0.0 }, 6.0, 60.0, 8.0, 4.0, .Blue)
+                        cv.rect(0.0, 26.0, 40.0, 8.0, 4.0, .Blue)
+                    }
+                }
+                if fault == STRESS_BIDI {
+                    s.canvas("hello", 30.0, "Greeting") { cv => cv.text("שלום", 4.0, 4.0, 15.0, 400u32, .Custom(Color.hex(0x808080u32, 1.0))) }
+                }
+            }
+        }
+    }
+}
+
+priv fn stress_on(mut data: StressData, mut win: StressWin, move msg: str, mut fx: Effects<str>) {}
+
+/// The fixture in the light iPhone, narrow Duo pane and narrow Mac window, so a planted fault is quick to look for.
+priv fn stress_audit(fault: u32, options: UiAuditOptions) -> UiAuditReport {
+    let all = ui_audit_profiles_with(options)
+    let some: Vec<UiAuditProfile> = Vec.new()
+    for i in 0..all.len() {
+        let name = all[i].name.clone()
+        let size = name.starts_with("iphone/light") || name.starts_with("duo-pane/light") || name.starts_with("mac-narrow/light")
+        if size { some.push(all[i].clone()) }
+    }
+    let out = UiAuditReport.new()
+    audit_vm_profiles<StressData, StressWin, str>(
+        some,
+        { => StressData { fault } },
+        { => StressWin { on: false, mode: 0u64 } },
+        { d, w, a => stress_draw(mut d, mut w, mut a) },
+        { d, w, move m, fx => stress_on(mut d, mut w, move m, mut fx) },
+        mut out,
+    )
+    out
+}
+
+priv fn stress_all() -> UiAuditOptions { UiAuditOptions { pseudo_double: true, rtl: true, hc: true, dwc: true, ax5: true } }
+
+priv fn stress_found(r: UiAuditReport, rule: str) -> bool {
+    for f in r.findings { if f.rule == rule && f.severity == "error" { return true } }
+    false
+}
+
+@tag("vm")
+test "stress profiles add one bounded set" {
+    assert(ui_audit_profiles_with(UiAuditOptions {}).len() == 28u64)
+    assert(ui_audit_profiles_with(UiAuditOptions { ax5: true }).len() == 28u64)
+    let all = ui_audit_profiles_with(stress_all())
+    assert(all.len() == 44u64)
+    let last = all[all.len() - 1u64].clone()
+    assert(last.rtl && last.pseudo_double && last.contrast && last.dwc && last.name.contains("+pseudo2+rtl+hc+dwc"))
+}
+
+@tag("vm")
+test "stress audit of a clean app finds nothing on any axis" {
+    let r = ui_audit_app_vm_ex<StressData, StressWin, str>(
+        { => StressData { fault: STRESS_CLEAN } },
+        { => StressWin { on: false, mode: 0u64 } },
+        { d, w, a => stress_draw(mut d, mut w, mut a) },
+        { d, w, move m, fx => stress_on(mut d, mut w, move m, mut fx) },
+        stress_all(),
+    )
+    if r.errors() > 0u64 { std.test.fail_msg(std.json.encode(r.findings)) }
+    assert(r.controls > 0u64 && r.texts > 0u64)
+}
+
+@tag("vm")
+test "stress audit reports pseudo truncation and hairlines and duplicate names" {
+    let long = stress_audit(STRESS_SEGMENT, UiAuditOptions { pseudo_double: true })
+    assert(stress_found(long, AUDIT_PSEUDO_TRUNCATED))
+    for f in long.findings { if f.rule == AUDIT_PSEUDO_TRUNCATED { assert(f.axis == "pseudo2" && f.measured_w > f.box_w && f.source.len() > 0u64) } }
+    assert(!stress_found(stress_audit(STRESS_SEGMENT, UiAuditOptions {}), AUDIT_PSEUDO_TRUNCATED))
+    assert(stress_found(stress_audit(STRESS_HAIRLINE, UiAuditOptions { hc: true }), AUDIT_HC_BORDER))
+    assert(!stress_found(stress_audit(STRESS_HAIRLINE, UiAuditOptions {}), AUDIT_HC_BORDER))
+    assert(stress_found(stress_audit(STRESS_DUPLICATE, UiAuditOptions {}), AUDIT_LABEL_DUPLICATE))
+}
+
+@tag("vm")
+test "stress audit reports colour-only status and right-to-left faults" {
+    assert(stress_found(stress_audit(STRESS_DOTS, UiAuditOptions { dwc: true }), AUDIT_DWC))
+    let still = stress_audit(STRESS_UNMIRRORED, UiAuditOptions { rtl: true })
+    let unwired = false
+    for f in still.findings { if f.rule == AUDIT_RTL_UNMIRRORED && f.detail.contains("RTL_NOT_WIRED") { unwired = true } }
+    assert(unwired)
+    let half = stress_audit(STRESS_HALF_MIRRORED, UiAuditOptions { rtl: true })
+    let partial = false
+    for f in half.findings { if f.rule == AUDIT_RTL_UNMIRRORED && f.detail.contains("1 of 2") { partial = true } }
+    assert(partial)
+    assert(stress_found(stress_audit(STRESS_BIDI, UiAuditOptions { rtl: true }), AUDIT_RTL_BIDI))
+}
+
+@tag("vm")
+test "pure audit no longer hides unnamed controls or small picture buttons" {
+    assert(stress_found(stress_audit(STRESS_UNNAMED, UiAuditOptions {}), AUDIT_LABEL))
+    let c = ui_ctrl_base(UI_CTRL_IMAGE_BTN, "cover", "Cover")
+    c.height = 30.0
+    let out = UiAuditReport.new()
+    let plan = UiPlan.new()
+    let app = App.new<str>(ui_audit_inputs(ui_audit_profiles()[0]))
+    app.page("home", "Home") { p => p.form { f => f.section("") { s => s.plan.controls.push(c.clone()) } } }
+    ui_audit_plan_pure(ui_audit_profiles()[0], app.plan.clone(), mut out)
+    assert(stress_found(out, AUDIT_TARGET))
+}
+
+@tag("vm")
+test "something pressable that VoiceOver calls a group is an ax-trait fault" {
+    let ctx = vm_frame()
+    vm_background(mut ctx)
+    let hr = HitRegion.new("tile", Rect.new(20.0, 100.0, 120.0, 60.0), 10, AX_ROLE_GROUP, "Water")
+    hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+    let out = UiAuditReport.new()
+    ui_audit_frame(ctx, true, Rect.new(0.0, 0.0, 402.0, 874.0), mut out)
+    assert(stress_found(out, AUDIT_AX_TRAIT) && out.errors() == 1u64)
+}
+
+@tag("vm")
+test "stress audit findings are the same every run" {
+    let first = stress_audit(STRESS_SEGMENT, stress_all())
+    let second = stress_audit(STRESS_SEGMENT, stress_all())
+    assert(first.findings.len() > 0u64 && std.json.encode(first.findings) == std.json.encode(second.findings))
+}

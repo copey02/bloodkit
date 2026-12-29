@@ -95,6 +95,39 @@ A code commit that comes after the full gate runs its area's tests again, howeve
 - [ ] VoiceOver: `accessibilityLabel` has the whole text, also where the screen shortens it
 - [ ] `./scripts/test-ios-archive.sh --quick` after any change to native code
 
+## Test an app in the VM
+
+`UiTestHarness.new(draw, on, data, win)` runs the app's own `draw` and `on` with scripted effects: no window, network or
+disk.
+
+```blood
+let h = bloodkit.UiTestHarness.new(draw, on, init_data(), init_win())
+h.start()
+h.tap("add")
+h.type_text("name", "Fern")
+h.confirm_sheet()
+h.assert_row("plants", "plant_1")
+h.assert_audit_clean(bloodkit.UiAuditOptions { rtl: true, ax5: true })
+```
+
+It also has `tap_toolbar`, `select_tab`, `select_sidebar`, `search`, `sheet_escape`, `cover_dismiss`, `select_row`,
+`toggle`, `press_key`, `advance(ms)`, `undo`, `redo` and `accept`. `h.sim.env` scripts replies (`respond(url, status,
+body)`, `net_rules`, `online`, `save_error`, `files`).
+
+`UiScene` is the screen it draws for (`platform`, `compact`, `dynamic_type_scale`, `is_rtl`, `fold(closed)`);
+`h.with_axes(options)` switches right-to-left and the largest text. `UiChaosSession.new(h, init_win)` adds windows
+(`focus`, `reopen`, `close`) and `inject(axis, target)`, which applies one of `UI_CHAOS_AXES`; `ui_chaos_fuzz(mut h, mut tape, steps)`
+presses at random from a replayable `std.Tape`.
+
+## Stress audit
+
+`assert_audit_clean` audits the screen the harness is on. To audit an app from its start, call
+`ui_audit_app_vm_ex(init_data, init_win, draw, on, bloodkit.UiAuditOptions { pseudo_double: true, rtl: true, hc: true,
+dwc: true, ax5: true })` in a `@tag("vm")` test. The axes are doubled pseudo text, right to left, Increase Contrast,
+Differentiate Without Color and the largest text. Its rules add `pseudo-truncated`, `hc-border`, `dwc-color-only`,
+`rtl-unmirrored`, `rtl-bidi`, `ax-trait` and `label-duplicate`. It runs no native layout: right-to-left mirroring and
+text shaping are UIKit's and AppKit's, so look at those on a simulator too.
+
 ## Look at an app
 
 ```sh
@@ -105,7 +138,7 @@ Builds with the dev flags, starts the app in the simulator, and puts light, dark
 labeled PNG. It takes the iPhone that `bk run ios` takes, and an iPhone Duo too if one is installed, in its current fold.
 `--udid` limits it to one simulator and `--duo-udid` adds a second. The simulators stay on and get their appearance and
 text size back, also after an error or Ctrl+C. `--scene NAME` starts the app with `BK_LOOK_SCENE=NAME`: `AGENTS.md` shows
-how an app reads it. `scripts/test-bk-cli.sh` tests all this without a simulator.
+how `init_win` reads it. `scripts/test-bk-cli.sh` tests all this without a simulator.
 
 If a simulator doesn't report its appearance or text size, `bk look` stops before it changes anything there. If one can't
 be given back, it tries again as it ends and exits with an error. One look runs at a time for each user, whatever their

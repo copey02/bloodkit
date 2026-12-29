@@ -1,0 +1,379 @@
+namespace bloodkit
+
+// `s.stack` and `p.stack`: a small stack layout for dashboards and cards, solved while `draw` runs and drawn as one
+// canvas, so it needs no state in `Win` and lays out right on the first frame.
+
+priv const UI_ST_VSTACK: u32 = 1u32
+priv const UI_ST_HSTACK: u32 = 2u32
+priv const UI_ST_GRID: u32 = 3u32
+priv const UI_ST_CARD: u32 = 4u32
+priv const UI_ST_SPLIT: u32 = 5u32
+priv const UI_ST_METRIC: u32 = 6u32
+priv const UI_ST_BADGE: u32 = 7u32
+priv const UI_ST_TEXT: u32 = 8u32
+priv const UI_ST_SPACER: u32 = 9u32
+priv const UI_ST_DIVIDER: u32 = 10u32
+priv const UI_ST_BUTTON: u32 = 11u32
+
+priv const UI_ST_GAP: f32 = 8.0
+priv const UI_ST_PAD: f32 = 12.0
+priv const UI_ST_MIN_COL: f32 = 88.0
+
+/// One declared element; `parent` indexes the scope's nodes.
+pub struct UiStackNode {
+    pub kind: u32
+    pub parent: u64 = 0u64
+    pub text: str = ""
+    pub detail: str = ""
+    pub caption: str = ""
+    pub tint: UiTint = UiTint.Default
+    pub cols: u32 = 1u32
+}
+
+/// What `s.stack { st => ... }` and `p.stack` hand to their block.
+pub struct UiStackScope<Msg = str> {
+    pub nodes: Vec<UiStackNode>
+    pub open: u64
+    pub id: str
+    pub clicked_id: str
+    pub emitted: Vec<Msg> = Vec.new()
+}
+
+priv fn ui_stack_add<Msg>(mut st: UiStackScope<Msg>, move node: UiStackNode) -> u64 {
+    node.parent = st.open
+    st.nodes.push(move node)
+    st.nodes.len() - 1u64
+}
+
+/// Children side by side; they stack vertically when they don't fit or at accessibility text sizes.
+pub fn UiStackScope.hstack<Msg>(mut st: UiStackScope<Msg>, body: (mut UiStackScope<Msg>) -> () from { body }) {
+    let outer = st.open
+    st.open = ui_stack_add(mut st, UiStackNode { kind: UI_ST_HSTACK })
+    body(mut st)
+    st.open = outer
+}
+
+/// Children top to bottom.
+pub fn UiStackScope.vstack<Msg>(mut st: UiStackScope<Msg>, body: (mut UiStackScope<Msg>) -> () from { body }) {
+    let outer = st.open
+    st.open = ui_stack_add(mut st, UiStackNode { kind: UI_ST_VSTACK })
+    body(mut st)
+    st.open = outer
+}
+
+/// Children in `cols` equal columns: fewer when a column would be too narrow, one at accessibility text sizes.
+pub fn UiStackScope.grid<Msg>(mut st: UiStackScope<Msg>, cols: u32, body: (mut UiStackScope<Msg>) -> () from { body }) {
+    let outer = st.open
+    st.open = ui_stack_add(mut st, UiStackNode { kind: UI_ST_GRID, cols })
+    body(mut st)
+    st.open = outer
+}
+
+/// A rounded card around its children.
+pub fn UiStackScope.card<Msg>(mut st: UiStackScope<Msg>, body: (mut UiStackScope<Msg>) -> () from { body }) {
+    let outer = st.open
+    st.open = ui_stack_add(mut st, UiStackNode { kind: UI_ST_CARD })
+    body(mut st)
+    st.open = outer
+}
+
+/// A label on the leading side and its value on the trailing side; stacked when they don't fit.
+pub fn UiStackScope.split_row<Msg>(mut st: UiStackScope<Msg>, label: str, value: str) {
+    let _ = ui_stack_add(mut st, UiStackNode { kind: UI_ST_SPLIT, text: label.clone(), detail: value.clone() })
+}
+
+/// A large number with a label above and a caption below.
+pub fn UiStackScope.metric<Msg>(mut st: UiStackScope<Msg>, label: str, value: str, caption: str) {
+    let _ = ui_stack_add(mut st, UiStackNode { kind: UI_ST_METRIC, text: label.clone(), detail: value.clone(), caption: caption.clone() })
+}
+
+/// A small filled capsule. Named tints meet WCAG contrast; say the status in the text, not by color alone.
+pub fn UiStackScope.badge<Msg>(mut st: UiStackScope<Msg>, text: str, tint: UiTint) {
+    let _ = ui_stack_add(mut st, UiStackNode { kind: UI_ST_BADGE, text: text.clone(), tint })
+}
+
+/// Text that wraps to the width it gets.
+pub fn UiStackScope.text<Msg>(mut st: UiStackScope<Msg>, text: str) {
+    let _ = ui_stack_add(mut st, UiStackNode { kind: UI_ST_TEXT, text: text.clone() })
+}
+
+/// Takes the free width of an `hstack`; 8 points of height elsewhere.
+pub fn UiStackScope.spacer<Msg>(mut st: UiStackScope<Msg>) {
+    let _ = ui_stack_add(mut st, UiStackNode { kind: UI_ST_SPACER })
+}
+
+/// A hairline between elements.
+pub fn UiStackScope.divider<Msg>(mut st: UiStackScope<Msg>) {
+    let _ = ui_stack_add(mut st, UiStackNode { kind: UI_ST_DIVIDER })
+}
+
+/// A filled button that sends `msg`. In tests, click it as `"stack_id/button_id"`.
+pub fn UiStackScope.button<Msg>(mut st: UiStackScope<Msg>, id: str, label: str, tint: UiTint, move msg: Msg) {
+    let hit = "${st.id}/${id}"
+    if st.clicked_id == hit { st.emitted.push(move msg) }
+    let _ = ui_stack_add(mut st, UiStackNode { kind: UI_ST_BUTTON, text: label.clone(), detail: hit, tint })
+}
+
+/// What the layout needs to know about the screen.
+pub struct UiStackStyle {
+    pub width: f32
+    pub scale: f32 = 1.0
+    pub touch: bool = true
+    pub light: bool = true
+    pub rtl: bool = false
+}
+
+priv fn ui_st_body(style: UiStackStyle) -> f32 { (if style.touch { 15.0 } else { 13.0 }) * style.scale }
+priv fn ui_st_small(style: UiStackStyle) -> f32 { (if style.touch { 12.0 } else { 11.0 }) * style.scale }
+priv fn ui_st_value(style: UiStackStyle) -> f32 { (if style.touch { 24.0 } else { 20.0 }) * style.scale }
+priv fn ui_st_width(text: str, size: f32, weight: u32) -> f32 { ui_text_measure_approx(text, size, weight.to_u16(), UI_FONT_PROPORTIONAL) }
+priv fn ui_st_ink(style: UiStackStyle) -> UiTint { UiTint.Custom(Color.hex(if style.light { 0x1C1C1Eu32 } else { 0xF2F2F7u32 }, 1.0)) }
+priv fn ui_st_muted(style: UiStackStyle) -> UiTint { UiTint.Custom(ui_accent(.Gray, style.light, false)) }
+
+priv fn ui_st_children(nodes: [UiStackNode], of: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in (of + 1u64)..nodes.len() { if nodes[i].parent == of { out.push(i) } }
+    out
+}
+
+/// The width an element would take with nothing wrapped.
+priv fn ui_st_natural(nodes: [UiStackNode], at: u64, style: UiStackStyle) -> f32 {
+    let n = nodes[at].clone()
+    let body = ui_st_body(style)
+    let small = ui_st_small(style)
+    if n.kind == UI_ST_TEXT { return ui_st_width(n.text, body, 400u32) }
+    if n.kind == UI_ST_BADGE { return ui_st_width(n.text, small, 600u32) + 16.0 }
+    if n.kind == UI_ST_BUTTON { return fmax_f32(44.0, ui_st_width(n.text, body, 600u32) + 28.0) }
+    if n.kind == UI_ST_METRIC {
+        return fmax_f32(ui_st_width(n.detail, ui_st_value(style), 700u32), fmax_f32(ui_st_width(n.text, small, 400u32), ui_st_width(n.caption, small, 400u32)))
+    }
+    if n.kind == UI_ST_SPLIT { return ui_st_width(n.text, body, 400u32) + ui_st_width(n.detail, body, 600u32) + 16.0 }
+    if n.kind == UI_ST_SPACER { return 0.0 }
+    if n.kind == UI_ST_DIVIDER { return 1.0 }
+    let kids = ui_st_children(nodes, at)
+    let widest: f32 = 0.0
+    let sum: f32 = 0.0
+    for k in 0..kids.len() {
+        let w = ui_st_natural(nodes, kids[k], style)
+        widest = fmax_f32(widest, w)
+        sum = sum + w + if k > 0u64 { UI_ST_GAP } else { 0.0 }
+    }
+    if n.kind == UI_ST_HSTACK { return sum }
+    if n.kind == UI_ST_GRID { return widest * n.cols.to_f32() + UI_ST_GAP * (n.cols.to_f32() - 1.0) }
+    if n.kind == UI_ST_CARD { return widest + 2.0 * UI_ST_PAD }
+    widest
+}
+
+priv fn ui_st_cmd(mut out: Vec<UiCanvasDraw>, kind: u32, x: f32, y: f32, w: f32, h: f32, radius: f32, size: f32, weight: u32, tint: UiTint, text: str) {
+    out.push(UiCanvasDraw { kind, x, y, w, h, radius, stroke: 0.0, font_size: size, weight, tint, text: text.clone() })
+}
+
+/// Wrapped lines of `text` from the leading edge of the box, or one line at its trailing edge. Returns the height.
+priv fn ui_st_lines(
+    mut out: Vec<UiCanvasDraw>, style: UiStackStyle, text: str, x: f32, y: f32, w: f32, size: f32, weight: u32,
+    tint: UiTint, trailing: bool
+) -> f32 {
+    if text.len() == 0u64 { return 0.0 }
+    let line_h = size * 1.3
+    let sizing = UiTextSizing.body()
+    sizing.body_size = size
+    sizing.weight = weight.to_u16()
+    let layout = ui_text_layout_plain(text, fmax_f32(w, size), sizing, ui_text_measure_approx)
+    let at = y
+    for i in 0..layout.lines.len() {
+        let a = layout.lines[i].plain_off.to_u64()
+        let z = a + layout.lines[i].plain_len.to_u64()
+        let line = layout.plain[a..z].trim().clone()
+        // Leading text starts at the box's leading edge and trailing text ends at its trailing edge; right to left,
+        // those are the other way round.
+        let edge = if trailing { x + w } else { x }
+        if trailing != style.rtl {
+            ui_st_cmd(mut out, UI_CV_TEXT_RIGHT, ui_mirror_x(edge, 0.0, style.width, style.rtl), at, 0.0, 0.0, 0.0, size, weight, tint, line)
+        } else if trailing {
+            ui_st_cmd(mut out, UI_CV_TEXT, ui_mirror_x(edge, 0.0, style.width, style.rtl), at, 0.0, 0.0, 0.0, size, weight, tint, line)
+        } else {
+            ui_st_cmd(mut out, UI_CV_TEXT_FIT, edge, at, w, 0.0, 0.0, size, weight, tint, line)
+        }
+        at = at + line_h
+    }
+    at - y
+}
+
+/// Places element `at` in the box from `x` of width `w`, appends its drawing and returns its height.
+priv fn ui_st_place(
+    nodes: [UiStackNode], at: u64, x: f32, y: f32, w: f32, style: UiStackStyle, mut out: Vec<UiCanvasDraw>
+) -> f32 {
+    let n = nodes[at].clone()
+    let body = ui_st_body(style)
+    let small = ui_st_small(style)
+    let ax = ui_ax_reflow(style.scale)
+    if n.kind == UI_ST_TEXT { return ui_st_lines(mut out, style, n.text, x, y, w, body, 400u32, ui_st_ink(style), false) }
+    if n.kind == UI_ST_METRIC {
+        let h = ui_st_lines(mut out, style, n.text, x, y, w, small, 400u32, ui_st_muted(style), false)
+        h = h + ui_st_lines(mut out, style, n.detail, x, y + h, w, ui_st_value(style), 700u32, ui_st_ink(style), false)
+        return h + ui_st_lines(mut out, style, n.caption, x, y + h, w, small, 400u32, ui_st_muted(style), false)
+    }
+    if n.kind == UI_ST_SPLIT {
+        if ax || ui_st_natural(nodes, at, style) > w {
+            let h = ui_st_lines(mut out, style, n.text, x, y, w, body, 400u32, ui_st_muted(style), false)
+            return h + ui_st_lines(mut out, style, n.detail, x, y + h, w, body, 600u32, ui_st_ink(style), false)
+        }
+        let vw = ui_st_width(n.detail, body, 600u32)
+        let h = ui_st_lines(mut out, style, n.text, x, y, w - vw - 16.0, body, 400u32, ui_st_muted(style), false)
+        return fmax_f32(h, ui_st_lines(mut out, style, n.detail, x + w - vw - 1.0, y, vw + 1.0, body, 600u32, ui_st_ink(style), true))
+    }
+    if n.kind == UI_ST_BADGE {
+        let bw = fmin_f32(w, ui_st_natural(nodes, at, style))
+        let h = small * 1.3 + 6.0
+        ui_st_cmd(mut out, UI_CV_BADGE, ui_mirror_x(x, bw, style.width, style.rtl), y, bw, h, h * 0.5, small, 600u32, n.tint, n.text)
+        return h
+    }
+    if n.kind == UI_ST_BUTTON {
+        let bw = if ax { w } else { fmin_f32(w, ui_st_natural(nodes, at, style)) }
+        let h = if style.touch { fmax_f32(44.0, body * 1.3 + 18.0) } else { fmax_f32(28.0, body * 1.3 + 8.0) }
+        ui_st_cmd(mut out, UI_CV_BUTTON, ui_mirror_x(x, bw, style.width, style.rtl), y, bw, h, 10.0, body, 600u32, n.tint, "${n.detail}\u{1f}${n.text}")
+        return h
+    }
+    if n.kind == UI_ST_SPACER { return UI_ST_GAP }
+    if n.kind == UI_ST_DIVIDER {
+        ui_st_cmd(mut out, UI_CV_DIVIDER, x, y, w, 1.0, 0.0, 0.0, 400u32, UiTint.Gray, "")
+        return 1.0
+    }
+    if n.kind == UI_ST_CARD {
+        let slot = out.len()
+        ui_st_cmd(mut out, UI_CV_CARD, x, y, w, 0.0, 12.0, 0.0, 400u32, UiTint.Default, "")
+        let h = ui_st_column(nodes, at, x + UI_ST_PAD, y + UI_ST_PAD, w - 2.0 * UI_ST_PAD, style, mut out) + 2.0 * UI_ST_PAD
+        out[slot].x = ui_mirror_x(x, w, style.width, style.rtl)
+        out[slot].h = h
+        return h
+    }
+    let kids = ui_st_children(nodes, at)
+    if n.kind == UI_ST_GRID {
+        let cols = if ax || n.cols < 1u32 { 1u64 } else { n.cols.to_u64() }
+        while cols > 1u64 && (w - UI_ST_GAP * (cols - 1u64).to_f32()) / cols.to_f32() < UI_ST_MIN_COL { cols = cols - 1u64 }
+        let cell = (w - UI_ST_GAP * (cols - 1u64).to_f32()) / cols.to_f32()
+        let top = y
+        let row_h: f32 = 0.0
+        for k in 0..kids.len() {
+            let col = k % cols
+            if col == 0u64 && k > 0u64 {
+                top = top + row_h + UI_ST_GAP
+                row_h = 0.0
+            }
+            row_h = fmax_f32(row_h, ui_st_place(nodes, kids[k], x + col.to_f32() * (cell + UI_ST_GAP), top, cell, style, mut out))
+        }
+        return top + row_h - y
+    }
+    if n.kind == UI_ST_HSTACK && !ax && kids.len() > 0u64 {
+        let widths: Vec<f32> = Vec.new()
+        let need = UI_ST_GAP * (kids.len() - 1u64).to_f32()
+        let spacers: u64 = 0u64
+        for k in 0..kids.len() {
+            widths.push(ui_st_natural(nodes, kids[k], style))
+            need = need + widths[k]
+            if nodes[kids[k]].kind == UI_ST_SPACER { spacers = spacers + 1u64 }
+        }
+        if need <= w {
+            let free = w - need
+            let cx = x
+            let row_h: f32 = 0.0
+            let rules: Vec<f32> = Vec.new()
+            for k in 0..kids.len() {
+                let kind = nodes[kids[k]].kind
+                if kind == UI_ST_SPACER {
+                    cx = cx + free / spacers.to_f32() + UI_ST_GAP
+                    continue
+                }
+                let kw = widths[k] + if spacers == 0u64 && kind != UI_ST_DIVIDER { free / kids.len().to_f32() } else { 0.0 }
+                if kind == UI_ST_DIVIDER { rules.push(cx) } else {
+                    row_h = fmax_f32(row_h, ui_st_place(nodes, kids[k], cx, y, kw, style, mut out))
+                }
+                cx = cx + kw + UI_ST_GAP
+            }
+            for i in 0..rules.len() {
+                ui_st_cmd(mut out, UI_CV_DIVIDER, ui_mirror_x(rules[i], 1.0, style.width, style.rtl), y, 1.0, row_h, 0.0, 0.0, 400u32, UiTint.Gray, "")
+            }
+            return row_h
+        }
+    }
+    ui_st_column(nodes, at, x, y, w, style, mut out)
+}
+
+priv fn ui_st_column(
+    nodes: [UiStackNode], of: u64, x: f32, y: f32, w: f32, style: UiStackStyle, mut out: Vec<UiCanvasDraw>
+) -> f32 {
+    let kids = ui_st_children(nodes, of)
+    let cy = y
+    for k in 0..kids.len() {
+        if k > 0u64 { cy = cy + UI_ST_GAP }
+        cy = cy + ui_st_place(nodes, kids[k], x, cy, w, style, mut out)
+    }
+    cy - y
+}
+
+/// An empty scope whose element 0 is the stack itself.
+priv fn ui_stack_scope<Msg>(id: str, clicked_id: str) -> UiStackScope<Msg> {
+    let nodes: Vec<UiStackNode> = Vec.new()
+    nodes.push(UiStackNode { kind: UI_ST_VSTACK })
+    UiStackScope { nodes: move nodes, open: 0u64, id: id.clone(), clicked_id: clicked_id.clone() }
+}
+
+/// Solves a declared stack. Returns its height; `out` gets the canvas commands, with `label` announced first.
+pub fn ui_stack_layout<Msg>(st: UiStackScope<Msg>, style: UiStackStyle, label: str, mut out: Vec<UiCanvasDraw>) -> f32 {
+    if label.len() > 0u64 {
+        ui_st_cmd(mut out, UI_CV_CARD, 0.0, 0.0, style.width, 0.0, 0.0, 0.0, 400u32, UiTint.Default, label)
+        out[0].stroke = -1.0
+    }
+    let h = ui_st_column(st.nodes.view_of(), 0u64, 0.0, 0.0, style.width, style, mut out)
+    if label.len() > 0u64 { out[0].h = h }
+    h
+}
+
+/// Cards, metrics, badges and buttons in stacks. `ax_label` is read before the contents.
+/// The block can use `hstack`, `vstack`, `grid`, `card`, `split_row`, `metric`, `badge`, `text`, `spacer`, `divider`
+/// and `button`.
+pub fn Section.stack<Msg>(
+    mut s: Section<Msg>,
+    id: str,
+    ax_label: str,
+    body: (mut UiStackScope<Msg>) -> () from { body }
+) {
+    let clicked = if s.inputs.consumed { "" } else { s.inputs.clicked_id }
+    let key = ui_key(s.inputs, UI_CTRL_CANVAS, id)
+    let st: UiStackScope<Msg> = ui_stack_scope(key, clicked)
+    body(mut st)
+    let width = s.inputs.canvas_width
+    let place = "${s.inputs.place}/${s.plan.controls.len()}"
+    for cw in s.inputs.canvas_widths { if cw.place == place { width = cw.w } }
+    if width < 1.0 { width = 320.0 }
+    let scale = if s.inputs.dynamic_type_scale > 0.0 { fmin_f32(fmax_f32(s.inputs.dynamic_type_scale, 0.8), 3.2) } else { 1.0 }
+    let style = UiStackStyle {
+        width, scale, touch: s.inputs.platform != PLATFORM_MACOS, light: s.inputs.is_light_mode, rtl: s.inputs.is_rtl,
+    }
+    let cmds: Vec<UiCanvasDraw> = Vec.new()
+    let height = ui_stack_layout(st, style, ax_label, mut cmds)
+    for m in move st.emitted { s.emitted.push(move m) }
+    // As `s.canvas`, with no canvas label: a labelled canvas hides its text and buttons from VoiceOver.
+    let c = ui_ctrl_base(UI_CTRL_CANVAS, key, "")
+    c.height = fmax_f32(height, 1.0)
+    c.f32_val = width
+    c.text = move place
+    // `bk audit` leaves a stack's text as it was laid out.
+    c.symbol = "stack"
+    c.canvas_cmds = move cmds
+    s.plan.controls.push(move c)
+}
+
+/// `s.stack` as its own form section of a page.
+pub fn Page.stack<Msg>(
+    mut p: Page<Msg>,
+    id: str,
+    ax_label: str,
+    body: (mut UiStackScope<Msg>) -> () from { body }
+) {
+    let f = ui_page_begin_form(p)
+    let s = ui_form_begin_section(f, "", "")
+    s.stack(id, ax_label, body)
+    ui_form_end_section(mut f, move s)
+    ui_page_end_form(mut p, move f)
+}
