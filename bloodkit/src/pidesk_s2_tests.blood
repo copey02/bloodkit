@@ -10,3 +10,49 @@ test "show pictures carries every path whole and needs no window" {
     assert(cmd.kind == UI_FX_SHOW_PICTURES && cmd.u == 1u32)
     assert(cmd.paths == ["/tmp/one.png", "/tmp/a\nnew line.png"])
 }
+
+fn s2_dest(id: str, count: u64, reveal: bool) -> UiDestinationPlan {
+    let d = UiDestinationPlan.empty()
+    d.id = id.clone()
+    d.has_detail = true
+    d.reveal_detail = reveal
+    d.detail_shows = .Some(count)
+    d
+}
+
+test "show_detail opens the detail once for each change of its count" {
+    let r = UiDetailRequests {}
+    // The first count opens nothing, whatever it is
+    r.note([s2_dest("a", 7u64, true), s2_dest("b", 0u64, false)], 0i64)
+    assert(r.now == "")
+    r.note([s2_dest("a", 8u64, true), s2_dest("b", 0u64, false)], 0i64)
+    assert(r.now == "a")
+    r.now = ""
+    r.note([s2_dest("a", 8u64, true), s2_dest("b", 1u64, false)], 0i64)
+    assert(r.now == "") // the same count again, and one of a destination nobody sees yet
+    assert(!r.wants_inspector(s2_dest("b", 1u64, false)))
+    r.note([s2_dest("a", 8u64, true), s2_dest("b", 1u64, false)], 1i64)
+    assert(r.now == "b" && r.wants_inspector(s2_dest("b", 1u64, false)))
+    r.now = ""
+    r.note([s2_dest("a", 8u64, true), s2_dest("b", 1u64, false)], 1i64)
+    assert(r.now == "" && r.wants_inspector(s2_dest("b", 1u64, false))) // it stays there to be closed and opened by hand
+    // Revealing it and taking that back is the app's own word on it
+    r.note([s2_dest("b", 1u64, true)], 0i64)
+    r.note([s2_dest("b", 1u64, false)], 0i64)
+    assert(!r.wants_inspector(s2_dest("b", 1u64, false)))
+    // A lower count is a change too
+    r.note([s2_dest("b", 0u64, false)], 0i64)
+    assert(r.now == "b")
+}
+
+test "show_detail reaches the plan" {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    let app = App<str>.new(inp)
+    app.destination("a", "A", "a") { d =>
+        d.show_detail(3u64)
+        d.detail("info", "Info") { p => p.form { f => f.section("") { s => s.text("Detail") } } }
+    }
+    app.destination("b", "B", "b") { d => d.form { f => f.section("") { s => s.text("B") } } }
+    assert(app.plan.destinations[0].detail_shows == .Some(3u64) && app.plan.destinations[1].detail_shows == .None)
+}

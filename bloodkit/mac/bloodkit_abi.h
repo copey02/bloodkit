@@ -1987,6 +1987,7 @@ enum {
     BK_ISPLIT_PRIMARY_SEARCH       = 1u << 7,
     BK_ISPLIT_SEARCH_HIDES_SCROLL  = 1u << 8,
     BK_ISPLIT_SEARCH_FORCE_TEXT    = 1u << 9,
+    BK_ISPLIT_REVEAL_SECONDARY     = 1u << 10,  // once: hide a primary column over it, go back to it when collapsed
 };
 
 enum {

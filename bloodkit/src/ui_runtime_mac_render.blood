@@ -2313,6 +2313,7 @@ priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPl
             }
         } else if di >= 0i64 {
             let dest = plan.destinations[di.to_u64()]
+            rt.detail_requests.note(plan.destinations.view_of(), di)
             let n = dest.pushed_pages.len()
             let form = if n > 0u64 { dest.pushed_pages[n - 1u64].form_sections.view_of() } else { dest.root_page.form_sections.view_of() }
             let adapts = (if n > 0u64 { dest.pushed_pages[n - 1u64].adaptive.len() } else { dest.root_page.adaptive.len() }) > 0u64
@@ -2321,7 +2322,7 @@ priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPl
                 ui_mac_sync_hosted_cover(mut rt, win, plan)
                 let shown: u64 = 0u64
                 for d in plan.destinations { if !d.ios_only { shown = shown + 1u64 } }
-                let want_ins = dest.has_detail && dest.reveal_detail
+                let want_ins = rt.detail_requests.wants_inspector(dest)
                 let lim = ui_mac_limits_for(rt, win, shown >= 2u64, dest)
                 let lay = ui_mac_panes(mut rt, win, shown >= 2u64, want_ins, lim)
                 if ui_canvases_ask(mut rt, form, ui_mac_form_box_w(lay.content.w, false) - 20.0, passes) { again = true }
@@ -2441,15 +2442,19 @@ pub fn ui_render_mac(
     if active_di >= 0i64 { rt.shown_pane = plan.destinations[active_di.to_u64()].root_page.pane.clone() }
     let want_sidebar = mac_dests.len() >= 2u64
     let active_dest = if active_di >= 0i64 { plan.destinations[active_di.to_u64()].clone() } else { UiDestinationPlan.empty() }
-    let want_inspector = active_di >= 0i64 && active_dest.has_detail && active_dest.reveal_detail
+    rt.detail_requests.note(plan.destinations.view_of(), active_di)
+    let want_inspector = active_di >= 0i64 && rt.detail_requests.wants_inspector(active_dest)
     let limits = ui_mac_limits_for(rt, win, want_sidebar, active_dest)
 
     let lay = ui_mac_panes(mut rt, win, want_sidebar, want_inspector, limits)
 
     // `Destination.reveal_detail`: open on frame 1, on destination switches, and when reveal turns back on.
+    // `Destination.show_detail`: open whenever the app asks again.
     if active_di >= 0i64 && active_dest.has_detail {
         let should_open = ui_detail_reveal_should_open(rt.detail_shown_in, rt.detail_revealed, active_dest.id, active_dest.reveal_detail, active_dest.has_detail, lay.inspector_visible)
-        if should_open {
+        let asked = rt.detail_requests.now == active_dest.id && !(lay.inspector_visible && rt.chrome.inspector_open)
+        rt.detail_requests.now = ""
+        if should_open || asked {
             if limits.min_w > 1.0 && limits.available_w < limits.min_w {
                 let need = limits.sidebar_w + limits.content_min_w + limits.min_w
                 if need > win.width_pt + 0.5 { BkHost.window_set_size(win.handle, need, win.height_pt); window_sync_size(mut win) }
