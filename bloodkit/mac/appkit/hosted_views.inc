@@ -24,6 +24,236 @@
 - (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
 @end
 
+// ----------------------------------------------------------------------------
+// Shimmering Working Grid (BKPulseGridView)
+// ----------------------------------------------------------------------------
+
+static BOOL bk_pulse_reduce_motion(void) {
+    const char *env = getenv("BK_TEST_REDUCE_MOTION");
+    if (env) return env[0] != '\0' && env[0] != '0';
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? YES : NO;
+}
+
+static BOOL bk_pulse_force_window_visible(void) {
+    const char *env = getenv("BK_TEST_FORCE_WINDOW_VISIBLE");
+    return env && env[0] != '\0' && env[0] != '0';
+}
+
+static CGFloat bk_pulse_linear_component(CGFloat v) {
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
+static CGFloat bk_pulse_luminance(NSColor *c) {
+    NSColor *s = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!s) return 0.0;
+    return 0.2126 * bk_pulse_linear_component(s.redComponent) +
+           0.7152 * bk_pulse_linear_component(s.greenComponent) +
+           0.0722 * bk_pulse_linear_component(s.blueComponent);
+}
+
+static CGFloat bk_pulse_contrast(NSColor *a, NSColor *b) {
+    CGFloat la = bk_pulse_luminance(a), lb = bk_pulse_luminance(b);
+    if (la < lb) { CGFloat t = la; la = lb; lb = t; }
+    return (la + 0.05) / (lb + 0.05);
+}
+
+@interface BKPulseGridView : NSView
+@property (nonatomic, assign) NSBackgroundStyle backgroundStyle;
+@property (nonatomic, assign) BOOL bkOccluded;
+@property (nonatomic, assign) NSUInteger bkTickCount;
+@property (nonatomic, readonly) BOOL bkRunning;
+@property (nonatomic, readonly) NSColor *bkDotColor;
+- (void)bkRefreshAnimationState;
+@end
+
+@implementation BKPulseGridView {
+    NSArray<CALayer *> *_dots;
+    NSTimer *_timer;
+    double _phase;
+    BOOL _windowOccluded;
+    NSString *_bkA11yLabel;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.wantsLayer = YES;
+    self.layer.backgroundColor = [NSColor clearColor].CGColor;
+    NSMutableArray<CALayer *> *dots = [NSMutableArray arrayWithCapacity:12];
+    for (int i = 0; i < 12; i++) {
+        CALayer *d = [CALayer layer];
+        d.cornerRadius = 1.25;
+        d.opacity = 0.35f;
+        d.actions = @{ @"backgroundColor": [NSNull null], @"opacity": [NSNull null], @"bounds": [NSNull null], @"position": [NSNull null] };
+        [self.layer addSublayer:d];
+        [dots addObject:d];
+    }
+    _dots = [dots copy];
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(bkEnvironmentChanged:) name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(bkEnvironmentChanged:) name:NSWindowDidChangeOcclusionStateNotification object:nil];
+    [nc addObserver:self selector:@selector(bkEnvironmentChanged:) name:NSWindowDidMiniaturizeNotification object:nil];
+    [nc addObserver:self selector:@selector(bkEnvironmentChanged:) name:NSWindowDidDeminiaturizeNotification object:nil];
+    [nc addObserver:self selector:@selector(bkEnvironmentChanged:) name:NSApplicationDidHideNotification object:nil];
+    [nc addObserver:self selector:@selector(bkEnvironmentChanged:) name:NSApplicationDidUnhideNotification object:nil];
+    [self bkApplyStaticDots];
+    return self;
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_timer invalidate];
+    _timer = nil;
+}
+- (BOOL)isFlipped { return YES; }
+- (BOOL)isOpaque { return NO; }
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)isAccessibilityElement { return YES; }
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityBusyIndicatorRole; }
+- (NSString *)accessibilityLabel { return _bkA11yLabel.length > 0u ? _bkA11yLabel : @"Working"; }
+- (void)setAccessibilityLabel:(NSString *)label { _bkA11yLabel = [label copy]; }
+- (NSString *)accessibilityValue { return @"Busy"; }
+- (void)setBackgroundStyle:(NSBackgroundStyle)style {
+    if (_backgroundStyle == style) return;
+    _backgroundStyle = style;
+    [self bkUpdateDotColors];
+}
+- (void)setBkOccluded:(BOOL)occluded {
+    if (_bkOccluded == occluded) return;
+    _bkOccluded = occluded;
+    [self bkRefreshAnimationState];
+}
+- (void)setHidden:(BOOL)hidden {
+    [super setHidden:hidden];
+    [self bkRefreshAnimationState];
+}
+- (NSColor *)bkDotColor {
+    __block NSColor *out = nil;
+    void (^pick)(void) = ^{
+        if (self.backgroundStyle == NSBackgroundStyleEmphasized) {
+            NSColor *bg = NSColor.selectedContentBackgroundColor;
+            // Pick whichever of white/black gives the stronger WCAG contrast (always >= 4.58:1).
+            out = bk_pulse_contrast(NSColor.whiteColor, bg) >= bk_pulse_contrast(NSColor.blackColor, bg)
+                ? NSColor.whiteColor : NSColor.blackColor;
+        } else {
+            out = NSColor.controlAccentColor;
+        }
+    };
+    if (@available(macOS 11.0, *)) {
+        [self.effectiveAppearance performAsCurrentDrawingAppearance:pick];
+    } else {
+        pick();
+    }
+    return out ?: NSColor.controlAccentColor;
+}
+- (void)bkUpdateDotColors {
+    CGColorRef col = self.bkDotColor.CGColor;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer *d in _dots) d.backgroundColor = col;
+    [CATransaction commit];
+    [self setNeedsDisplay:YES];
+}
+- (void)layout {
+    [super layout];
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    CGFloat side = fmin(w, h);
+    if (side < 6.0) side = 6.0;
+    CGFloat pad = side * 0.14;
+    CGFloat step = (side - pad * 2.0) / 3.0;
+    CGFloat d = fmax(2.0, side * 0.18);
+    int idx = 0;
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            if ((r == 0 || r == 3) && (c == 0 || c == 3)) continue;
+            CALayer *dot = _dots[(NSUInteger)idx++];
+            CGFloat cx = (w - side) * 0.5 + pad + c * step;
+            CGFloat cy = (h - side) * 0.5 + pad + r * step;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            dot.bounds = CGRectMake(0, 0, d, d);
+            dot.cornerRadius = d * 0.5;
+            dot.position = CGPointMake(cx, cy);
+            [CATransaction commit];
+        }
+    }
+    [self bkUpdateDotColors];
+}
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    NSWindow *w = self.window;
+    // The initial state only overrides while the app is active; notifications keep it live.
+    _windowOccluded = (w && NSApp.isActive) ? ((w.occlusionState & NSWindowOcclusionStateVisible) == 0) : NO;
+    [self bkRefreshAnimationState];
+}
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    [super viewWillMoveToWindow:newWindow];
+    if (!newWindow) {
+        [_timer invalidate];
+        _timer = nil;
+    }
+}
+- (void)bkEnvironmentChanged:(NSNotification *)note {
+    if ([note.name isEqualToString:NSWindowDidChangeOcclusionStateNotification] && note.object == self.window) {
+        NSWindow *w = self.window;
+        _windowOccluded = w ? ((w.occlusionState & NSWindowOcclusionStateVisible) == 0) : NO;
+    }
+    [self bkRefreshAnimationState];
+}
+- (void)bkApplyStaticDots {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSUInteger i = 0; i < _dots.count; i++) {
+        _dots[i].opacity = (i % 3u == 0u) ? 0.35f : ((i % 3u == 1u) ? 0.55f : 0.75f);
+    }
+    [CATransaction commit];
+}
+- (void)bkApplyAnimatedDots {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSUInteger i = 0; i < _dots.count; i++) {
+        double wave = 0.5 + 0.5 * sin(_phase + (double)i * 0.72);
+        _dots[i].opacity = (float)(0.25 + 0.75 * wave);
+    }
+    [CATransaction commit];
+}
+- (BOOL)bkRunning { return _timer != nil && _timer.isValid; }
+- (BOOL)bkShouldRun {
+    if (self.hidden || self.bkOccluded || bk_pulse_reduce_motion()) return NO;
+    NSWindow *w = self.window;
+    if (!w || !w.isVisible || w.isMiniaturized) return NO;
+    if (_windowOccluded && !bk_pulse_force_window_visible()) return NO;
+    if (NSApp.isHidden) return NO;
+    return YES;
+}
+- (void)bkRefreshAnimationState {
+    BOOL want = [self bkShouldRun];
+    if (want) {
+        if (!_timer) {
+            __weak typeof(self) weakSelf = self;
+            _timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+                (void)timer;
+                BKPulseGridView *s = weakSelf;
+                if (s) [s bkTimerFired];
+            }];
+            [[NSRunLoop mainRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
+        }
+        [self bkUpdateDotColors];
+    } else {
+        if (_timer) { [_timer invalidate]; _timer = nil; }
+        [self bkUpdateDotColors];
+        [self bkApplyStaticDots];
+    }
+}
+- (void)bkTimerFired {
+    if (![self bkShouldRun]) {
+        [self bkRefreshAnimationState];
+        return;
+    }
+    self.bkTickCount = self.bkTickCount + 1u;
+    _phase += 0.16;
+    [self bkApplyAnimatedDots];
+}
+@end
+
 @implementation BKMacHostedClipContainer
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -168,9 +398,38 @@
 }
 @end
 
+@protocol BKFileDropReceiver <NSObject>
+- (void)bkTakeFilePaths:(NSArray<NSString *> *)paths;
+@end
+
 @interface BKMacHostedTextView : NSTextView
 @property (nonatomic, copy) void (^bkOnFocus)(void);
+@property (nonatomic, assign) BOOL bkReturnSends;
+@property (nonatomic, assign) BOOL bkAlternateReturn;
+@property (nonatomic, assign) BOOL bkAcceptsFiles;
+@property (nonatomic, strong) NSPasteboard *bkPasteboard; // nil = generalPasteboard
+@property (nonatomic, strong) NSMutableArray<NSString *> *bkTempDirs;
 @end
+
+static NSMutableSet<NSString *> *g_bkPasteTempDirs = nil;
+
+static void bk_paste_cleanup_dirs(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *dir in g_bkPasteTempDirs) [fm removeItemAtPath:dir error:nil];
+    [g_bkPasteTempDirs removeAllObjects];
+}
+
+static void bk_paste_track_dir(NSString *dir) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_bkPasteTempDirs = [NSMutableSet set];
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            bk_paste_cleanup_dirs();
+        }];
+    });
+    if (dir.length > 0u) [g_bkPasteTempDirs addObject:dir];
+}
 
 @implementation BKMacHostedTextView
 - (BOOL)becomeFirstResponder {
@@ -185,6 +444,79 @@
         [self unmarkText];
     }
     return [super resignFirstResponder];
+}
+- (NSArray<NSPasteboardType> *)readablePasteboardTypes {
+    NSArray<NSPasteboardType> *base = [super readablePasteboardTypes] ?: @[];
+    if (!self.bkAcceptsFiles) return base;
+    NSMutableArray<NSPasteboardType> *out = [NSMutableArray arrayWithArray:base];
+    for (NSPasteboardType t in @[NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF]) {
+        if (![out containsObject:t]) [out addObject:t];
+    }
+    return out;
+}
+- (NSArray<NSPasteboardType> *)acceptableDragTypes {
+    if (self.bkAcceptsFiles) return @[NSPasteboardTypeString];
+    return [super acceptableDragTypes] ?: @[];
+}
+- (void)bkDeliverPaths:(NSArray<NSString *> *)paths {
+    if (paths.count == 0u) return;
+    id<BKFileDropReceiver> recv = (id<BKFileDropReceiver>)self.delegate;
+    if ([recv respondsToSelector:@selector(bkTakeFilePaths:)]) [recv bkTakeFilePaths:paths];
+    else { /* no receiver: drop silently */ }
+}
+- (NSString *)bkWritePastedImageData:(NSData *)data {
+    if (!data || data.length == 0u) return nil;
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"bk-paste-%@", NSUUID.UUID.UUIDString]];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return nil;
+    NSString *path = [dir stringByAppendingPathComponent:@"Pasted image.png"];
+    if (![data writeToFile:path atomically:YES]) {
+        [fm removeItemAtPath:dir error:nil];
+        return nil;
+    }
+    bk_paste_track_dir(dir);
+    if (!self.bkTempDirs) self.bkTempDirs = [NSMutableArray array];
+    [self.bkTempDirs addObject:dir];
+    return path;
+}
+- (void)paste:(id)sender {
+    (void)sender;
+    if (!self.bkAcceptsFiles) {
+        [super paste:sender];
+        return;
+    }
+    NSPasteboard *pb = self.bkPasteboard ?: NSPasteboard.generalPasteboard;
+    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[NSURL.class] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSURL *u in urls) if (u.path.length > 0u) [paths addObject:u.path];
+    if (paths.count > 0u) {
+        [self bkDeliverPaths:paths];
+        return;
+    }
+    NSData *png = [pb dataForType:NSPasteboardTypePNG];
+    if (!png) {
+        NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+        if (tiff) {
+            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+            if (rep) png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        }
+    }
+    if (png.length > 0u) {
+        NSString *path = [self bkWritePastedImageData:png];
+        if (path) {
+            [self bkDeliverPaths:@[path]];
+            return;
+        }
+    }
+    [super paste:sender];
+}
+- (void)dealloc {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *dir in self.bkTempDirs) {
+        [fm removeItemAtPath:dir error:nil];
+        [g_bkPasteTempDirs removeObject:dir];
+    }
 }
 @end
 
@@ -375,7 +707,7 @@ void bk_row_button_size(const uint8_t *label, size_t label_len, const uint8_t *s
 
 @implementation BKMacHostedControlEntry
 - (uint32_t)hostedId { return self.controlId; }
-- (NSView *)view { return (_kind == BK_NCTL_KIND_SPINNER) ? _containerView : _control; }
+- (NSView *)view { return (_kind == BK_NCTL_KIND_SPINNER || _kind == BK_NCTL_KIND_PULSE_GRID) ? _containerView : _control; }
 @end
 
 static CGFloat bk_srgb_to_linear(CGFloat v) {

@@ -143,12 +143,30 @@ static UIView *bk_no_keyboard(void) {
     return none;
 }
 
+@class BKIOSHostedTextView;
+@protocol BKIOSHostedTextSubmitDelegate <NSObject>
+- (void)bkSubmitHostedTextView:(BKIOSHostedTextView *)tv alternate:(BOOL)alternate;
+@end
+@protocol BKIOSHostedPasteHandler <NSObject>
+- (BOOL)bkAcceptsFilesForField:(uint32_t)fieldId;
+- (void)bkHandlePastedPaths:(NSArray<NSString *> *)paths field:(uint32_t)fieldId;
+- (void)bkHandlePastedImageData:(NSData *)data suggestedName:(NSString *)name field:(uint32_t)fieldId;
+@end
+
+extern void bk_ios_queue_dropped_paths(uint64_t handle, NSArray<NSString *> *paths);
+extern void bk_ios_track_paste_temp_dir(NSString *dir);
+
 @interface BKIOSHostedTextView : UITextView
 @property (nonatomic, assign) uint32_t bkFieldId;
 @property (nonatomic, assign) int32_t bkZ;
 @property (nonatomic, assign) CGRect bkVisibleRectInCanvas;
 @property (nonatomic, assign) BOOL bkOccluded;
 @property (nonatomic, strong) UILabel *bkPlaceholderLabel;
+@property (nonatomic, assign) BOOL bkReturnSends;
+@property (nonatomic, assign) BOOL bkAlternateReturn;
+@property (nonatomic, assign) BOOL bkAcceptsFiles;
+@property (nonatomic, weak) id<BKIOSHostedTextSubmitDelegate> bkSubmitDelegate;
+- (void)bkHandleReturnKeyWithShift:(BOOL)shift;
 - (void)bkUpdatePlaceholderVisibility;
 - (void)bkUpdateScrollEnabled;
 @end
@@ -199,6 +217,85 @@ static UIView *bk_no_keyboard(void) {
     CGSize fit = [_bkPlaceholderLabel sizeThatFits:CGSizeMake(w, h)];
     _bkPlaceholderLabel.frame = CGRectMake(ins.left, ins.top, w, fmin(h, fit.height));
     [self bkUpdateScrollEnabled];
+}
+- (void)bkHandleReturnKeyWithShift:(BOOL)shift {
+    if (self.markedTextRange != nil) return;
+    id<BKIOSHostedTextSubmitDelegate> d = self.bkSubmitDelegate;
+    if (d && [d respondsToSelector:@selector(bkSubmitHostedTextView:alternate:)]) {
+        [d bkSubmitHostedTextView:self alternate:(shift && self.bkAlternateReturn)];
+    }
+}
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (self.bkReturnSends) {
+        for (UIPress *press in presses) {
+            UIKey *key = press.key;
+            if (!key || key.keyCode != UIKeyboardHIDUsageKeyboardReturnOrEnter) continue;
+            if (self.markedTextRange != nil) { [super pressesBegan:presses withEvent:event]; return; }
+            BOOL shift = (key.modifierFlags & UIKeyModifierShift) != 0;
+            if (shift && !self.bkAlternateReturn) { [super pressesBegan:presses withEvent:event]; return; }
+            [self bkHandleReturnKeyWithShift:shift];
+            return;
+        }
+    }
+    [super pressesBegan:presses withEvent:event];
+}
+@end
+
+@interface BKIOSHostedTextPasteDelegate : NSObject <UITextPasteDelegate>
+@property (nonatomic, weak) id<BKIOSHostedPasteHandler> handler;
+@property (nonatomic, assign) uint32_t fieldId;
+@end
+@implementation BKIOSHostedTextPasteDelegate
+- (void)textPasteConfigurationSupporting:(id<UITextPasteConfigurationSupporting>)textPasteConfigurationSupporting
+                    transformPasteItem:(id<UITextPasteItem>)item {
+    (void)textPasteConfigurationSupporting;
+    id<BKIOSHostedPasteHandler> h = self.handler;
+    uint32_t fid = self.fieldId;
+    if (!h || ![h bkAcceptsFilesForField:fid]) { [item setDefaultResult]; return; }
+    NSItemProvider *provider = item.itemProvider;
+    NSString *fileType = UTTypeFileURL.identifier;
+    if ([provider hasItemConformingToTypeIdentifier:fileType]) {
+        [provider loadInPlaceFileRepresentationForTypeIdentifier:fileType completionHandler:^(NSURL *url, BOOL isInPlace, NSError *error) {
+            (void)isInPlace; (void)error;
+            NSString *path = url.path;
+            if (path.length > 0u) {
+                // Copy out to a stable temp location owned by this paste.
+                NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"bk-ios-paste-%@", NSUUID.UUID.UUIDString]];
+                NSFileManager *fm = [NSFileManager defaultManager];
+                if ([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+                    NSString *name = path.lastPathComponent.length > 0u ? path.lastPathComponent : @"Pasted file";
+                    NSString *dst = [dir stringByAppendingPathComponent:name];
+                    if ([fm copyItemAtPath:path toPath:dst error:nil]) {
+                        bk_ios_track_paste_temp_dir(dir);
+                        path = dst;
+                    }
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (path.length > 0u) [h bkHandlePastedPaths:@[path] field:fid];
+                [item setNoResult];
+            });
+        }];
+        return;
+    }
+    NSString *imgType = nil;
+    for (NSString *t in provider.registeredTypeIdentifiers) {
+        UTType *ut = [UTType typeWithIdentifier:t];
+        if (ut && [ut conformsToType:UTTypeImage]) { imgType = t; break; }
+    }
+    if (!imgType && [provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) imgType = UTTypeImage.identifier;
+    if (imgType.length > 0u) {
+        [provider loadDataRepresentationForTypeIdentifier:imgType completionHandler:^(NSData *data, NSError *error) {
+            (void)error;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (data.length > 0u) [h bkHandlePastedImageData:data suggestedName:nil field:fid];
+                [item setNoResult];
+            });
+        }];
+        return;
+    }
+    [item setDefaultResult];
 }
 @end
 
@@ -463,6 +560,11 @@ static void bk_set_uitextinput_preserving_caret(id<UITextInput> input, NSString 
 @property (nonatomic, assign) uint32_t lastReturnKeyType;
 @property (nonatomic, assign) float lastFontSizePt;
 @property (nonatomic, assign) uint64_t lastStyleHash;
+@property (nonatomic, assign) BOOL returnSends;
+@property (nonatomic, assign) BOOL alternateReturn;
+@property (nonatomic, assign) BOOL acceptsFiles;
+@property (nonatomic, assign) BOOL codeMode;
+@property (nonatomic, strong) BKIOSHostedTextPasteDelegate *pasteDelegate;
 - (UIView *)controlView;
 - (BOOL)controlIsFirstResponder;
 - (NSString *)currentText;
@@ -612,6 +714,177 @@ BK_FOUND_AT_ITS_ROW(self.bounds)
     _bkOccluded = occluded;
     if (occluded && _indicator.isAnimating) [_indicator stopAnimating];
     else if (!occluded && !_indicator.isAnimating) [_indicator startAnimating];
+}
+@end
+
+static BOOL bk_ios_pulse_reduce_motion(void) {
+    const char *env = getenv("BK_TEST_REDUCE_MOTION");
+    if (env) return env[0] != '\0' && env[0] != '0';
+    return UIAccessibilityIsReduceMotionEnabled() ? YES : NO;
+}
+
+@interface BKIOSPulseGridView : UIView
+@property (nonatomic, assign) BOOL bkOccluded;
+@property (nonatomic, assign) NSUInteger bkTickCount;
+@property (nonatomic, readonly) BOOL bkRunning;
+@property (nonatomic, strong) UIColor *bkColor;
+- (void)bkRefreshAnimationState;
+@end
+
+@implementation BKIOSPulseGridView {
+    NSArray<CALayer *> *_dots;
+    NSTimer *_timer;
+    double _phase;
+    BOOL _running;
+    BOOL _inBackground;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.backgroundColor = [UIColor clearColor];
+    self.userInteractionEnabled = NO;
+    self.isAccessibilityElement = YES;
+    self.accessibilityTraits = UIAccessibilityTraitUpdatesFrequently;
+    self.accessibilityLabel = @"Working";
+    self.layer.contentsScale = UIScreen.mainScreen.scale;
+    NSMutableArray<CALayer *> *dots = [NSMutableArray arrayWithCapacity:12];
+    for (int i = 0; i < 12; i++) {
+        CALayer *d = [CALayer layer];
+        d.cornerRadius = 1.25;
+        d.opacity = 0.35f;
+        [self.layer addSublayer:d];
+        [dots addObject:d];
+    }
+    _dots = [dots copy];
+    _bkColor = [UIColor systemBlueColor];
+    _bkTickCount = 0u;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(bkEnvChanged:) name:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(bkEnvChanged:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [nc addObserver:self selector:@selector(bkEnvChanged:) name:UIApplicationWillEnterForegroundNotification object:nil];
+    [nc addObserver:self selector:@selector(bkEnvChanged:) name:UIWindowDidBecomeHiddenNotification object:nil];
+    [nc addObserver:self selector:@selector(bkEnvChanged:) name:UIWindowDidBecomeVisibleNotification object:nil];
+    [self bkApplyStatic];
+    [self bkUpdateDotColor];
+    return self;
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_timer invalidate];
+    _timer = nil;
+}
+- (void)setBkOccluded:(BOOL)occluded {
+    if (_bkOccluded == occluded) return;
+    _bkOccluded = occluded;
+    [self bkRefreshAnimationState];
+}
+- (void)setBkColor:(UIColor *)color {
+    _bkColor = color ?: [UIColor systemBlueColor];
+    [self bkUpdateDotColor];
+}
+- (void)setHidden:(BOOL)hidden {
+    [super setHidden:hidden];
+    [self bkRefreshAnimationState];
+}
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    self.layer.contentsScale = UIScreen.mainScreen.scale;
+    [self bkRefreshAnimationState];
+}
+- (void)willMoveToSuperview:(UIView *)newSuperview {
+    [super willMoveToSuperview:newSuperview];
+    if (!newSuperview) {
+        [_timer invalidate];
+        _timer = nil;
+        _running = NO;
+    }
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    CGFloat side = fmin(w, h);
+    if (side < 6.0) side = 6.0;
+    CGFloat pad = side * 0.14;
+    CGFloat step = (side - pad * 2.0) / 3.0;
+    CGFloat d = fmax(2.0, side * 0.18);
+    int idx = 0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            if ((r == 0 || r == 3) && (c == 0 || c == 3)) continue;
+            CALayer *dot = _dots[(NSUInteger)idx++];
+            CGFloat cx = (w - side) * 0.5 + pad + c * step;
+            CGFloat cy = (h - side) * 0.5 + pad + r * step;
+            dot.bounds = CGRectMake(0, 0, d, d);
+            dot.cornerRadius = d * 0.5;
+            dot.position = CGPointMake(cx, cy);
+        }
+    }
+    [CATransaction commit];
+    [self bkUpdateDotColor];
+}
+- (void)bkUpdateDotColor {
+    CGColorRef col = self.bkColor.CGColor;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer *d in _dots) d.backgroundColor = col;
+    [CATransaction commit];
+}
+- (void)bkApplyStatic {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSUInteger i = 0; i < _dots.count; i++) {
+        _dots[i].opacity = (i % 3u == 0u) ? 0.35f : ((i % 3u == 1u) ? 0.55f : 0.75f);
+    }
+    [CATransaction commit];
+}
+- (void)bkApplyAnimated {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSUInteger i = 0; i < _dots.count; i++) {
+        double wave = 0.5 + 0.5 * sin(_phase + (double)i * 0.72);
+        _dots[i].opacity = (float)(0.25 + 0.75 * wave);
+    }
+    [CATransaction commit];
+}
+- (BOOL)bkRunning { return _running && _timer != nil && _timer.isValid; }
+- (BOOL)bkShouldRun {
+    if (self.hidden || self.bkOccluded || self.alpha < 0.01 || _inBackground || bk_ios_pulse_reduce_motion()) return NO;
+    UIWindow *w = self.window;
+    if (!w || w.hidden) return NO;
+    return YES;
+}
+- (void)bkRefreshAnimationState {
+    BOOL want = [self bkShouldRun];
+    if (want) {
+        _running = YES;
+        if (!_timer) {
+            __weak typeof(self) weakSelf = self;
+            _timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+                (void)timer;
+                BKIOSPulseGridView *s = weakSelf;
+                if (s) [s bkTimerFired];
+            }];
+            [[NSRunLoop mainRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
+        }
+        [self bkUpdateDotColor];
+    } else {
+        _running = NO;
+        if (_timer) { [_timer invalidate]; _timer = nil; }
+        [self bkApplyStatic];
+    }
+}
+- (void)bkTimerFired {
+    if (![self bkShouldRun]) { [self bkRefreshAnimationState]; return; }
+    self.bkTickCount = self.bkTickCount + 1u;
+    _phase += 0.16;
+    [self bkApplyAnimated];
+}
+- (void)bkEnvChanged:(NSNotification *)note {
+    if ([note.name isEqualToString:UIApplicationDidEnterBackgroundNotification]) _inBackground = YES;
+    else if ([note.name isEqualToString:UIApplicationWillEnterForegroundNotification]) _inBackground = NO;
+    [self bkRefreshAnimationState];
 }
 @end
 

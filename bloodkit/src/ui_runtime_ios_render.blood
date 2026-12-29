@@ -411,6 +411,13 @@ priv fn ui_ios_form_text(mut rt: UiWindowRuntime, mut ctx: RenderContext, c: UiC
     let cfg = if c.kind == UI_CTRL_TEXT_AREA { IOSTextFieldConfig.multiline(c.placeholder) } else { IOSTextFieldConfig.new(c.placeholder) }
     cfg.a11y_label = c.label.clone()
     cfg.secure = c.secure
+    let opts = c.text_options
+    if c.kind == UI_CTRL_TEXT_AREA {
+        if opts.font_size > 4.0 { cfg.font_size = opts.font_size }
+        cfg.return_key = opts.return_key
+        cfg.autocorrect = if opts.plain { AUTOCORRECT_NO } else { AUTOCORRECT_DEFAULT }
+        if opts.plain { cfg.autocap = AUTOCAP_NONE }
+    }
     let fid = fnv1a_u32(c.id)
     let delivery: IOSTextDelivery = if ui_text_waiting(rt, fid, ctx.surface_id) { .Waiting } else { .Queue }
     if ios_text_field_core(mut ctx, c.id, r, mut rt.text_fields[ti].ios_st, cfg, false, delivery) {
@@ -422,6 +429,21 @@ priv fn ui_ios_form_text(mut rt: UiWindowRuntime, mut ctx: RenderContext, c: UiC
         })
         rt.text_fields[ti].ios_st.edit_rev = rt.text_fields[ti].edit_rev
         rt.needs_settle = true
+    }
+    if c.kind == UI_CTRL_TEXT_AREA {
+        let extra: u32 = (if opts.plain { NTF_PLAIN | NTF_CODE } else { 0u32 })
+            | NTF_FIND_BAR
+            | (if !opts.plain && !c.secure { NTF_SPELL } else { 0u32 })
+            | (if opts.return_sends { NTF_RETURN_SENDS } else { 0u32 })
+            | (if opts.alternate_return { NTF_ALTERNATE_RETURN } else { 0u32 })
+            | (if opts.accepts_files { NTF_ACCEPTS_FILES } else { 0u32 })
+        if extra != 0u32 {
+            for pi in 0..ctx.native_text_pending.len() {
+                if ctx.native_text_pending[pi].id == c.id {
+                    ctx.native_text_pending[pi].flags = ctx.native_text_pending[pi].flags | extra
+                }
+            }
+        }
     }
     rt.text_fields[ti].ios_st.focused
 }
@@ -682,6 +704,20 @@ priv fn ui_ios_draw_form_sections(
                 if c.label.len() > 0u64 {
                     ctx_pop_decorative(mut ctx)
                     ctx_add_hit(mut ctx, HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_GROUP, c.label))
+                }
+                for ai in 0..c.menus.len() {
+                    let ma = c.menus[ai].clone()
+                    let ar = Rect.new(cr.x + ma.x, cr.y + ma.y, ma.w, ma.h)
+                    if ar.w <= 0.5 || ar.h <= 0.5 || !rects_overlap_strict(ar, cr) { continue }
+                    ctx_add_hit(mut ctx, HitRegion.new(ma.id.clone(), ar, 25, AX_ROLE_BUTTON, if ma.label.len() > 0u64 { ma.label } else { "Menu" }))
+                    rt.menu_anchors.push(UiMenuAnchor {
+                        id: ma.id.clone(), x: ar.x, y: ar.y, w: ar.w, h: ar.h,
+                        label: ma.label.clone(), options: ma.options.clone(), open_now: false,
+                    })
+                    if ma.open_now && ma.options.len() > 0u64 {
+                        let mb = ui_build_menu_builder(ma.options.view_of())
+                        ctx_menu_show_from(mb, win_handle, ar)
+                    }
                 }
             }
 
@@ -1650,6 +1686,7 @@ pub fn ui_render_ios(
         // The rows may have turned out to differ in height just now
         return rt.needs_settle
     }
+    rt.menu_anchors = Vec.new()
     std.mem.swap(mut rt.shown_rows, mut rt.shown_before)
     rt.shown_rows.clear()
 
@@ -1699,7 +1736,8 @@ pub fn ui_render_ios(
         let d = plan.destinations[ios_dests[ti]]
         let bstr = if d.badge > 0u32 { "${d.badge}" } else { "" }
         let token = ui_ios_tab_token(mut rt, d.id)
-        hosted_bars_add_owned_tab(mut hb, ti.to_u32(), token, d.label, d.symbol, bstr)
+        let tab_sym = ui_platform_symbol(if d.working { SIDEBAR_WORKING_SYMBOL } else { d.symbol }, true)
+        hosted_bars_add_owned_tab(mut hb, ti.to_u32(), token, d.label, tab_sym, bstr)
     }
     if plan.accessory.visible {
         let acc = plan.accessory

@@ -45,7 +45,8 @@ void bk_haptic(uint64_t handle, uint32_t pattern) {
     (void)handle;
     @autoreleasepool {
         UIFeedbackGenerator *gen = bk_ios_feedback_generator(pattern);
-        [gen prepare];
+        // Fire first, then re-arm the Taptic Engine for the next impact (prepare before
+        // impactOccurred does not shorten that impact's latency).
         switch (pattern) {
             case BK_HAPTIC_LEVEL:
                 [(UISelectionFeedbackGenerator *)gen selectionChanged];
@@ -63,6 +64,7 @@ void bk_haptic(uint64_t handle, uint32_t pattern) {
                 [(UIImpactFeedbackGenerator *)gen impactOccurred];
                 break;
         }
+        [gen prepare];
     }
 }
 
@@ -170,21 +172,57 @@ static void bk_split_menu_title_symbol(const BkContextMenuItem *it, const uint8_
     *outTitle = raw;
 }
 
+@interface BKIOSMenuLevel : NSObject
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, strong) UIImage *image;
+@property (nonatomic, strong) NSMutableArray<UIMenuElement *> *current;
+@property (nonatomic, strong) NSMutableArray<UIMenu *> *sections;
+@property (nonatomic, assign) BOOL hasSeparator;
+@end
+@implementation BKIOSMenuLevel
+@end
+
+static UIMenu *bk_ios_uimenu_finish(BKIOSMenuLevel *level) {
+    NSMutableArray<UIMenuElement *> *children = level.current;
+    if (level.hasSeparator) {
+        if (level.current.count > 0u) {
+            [level.sections addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                                    options:UIMenuOptionsDisplayInline
+                                                   children:[level.current copy]]];
+            [level.current removeAllObjects];
+        }
+        children = [level.sections mutableCopy];
+    }
+    return [UIMenu menuWithTitle:(level.title ?: @"") image:level.image identifier:nil options:0 children:children];
+}
+
 static UIMenu *bk_build_ios_uimenu(uint64_t handle, const BkContextMenuItem *items, size_t item_count,
                                    const uint8_t *strings, size_t strings_len) {
-    NSMutableArray<UIMenuElement *> *sections = [NSMutableArray array];
-    NSMutableArray<UIMenuElement *> *currentGroup = [NSMutableArray array];
-    BOOL hasSeparator = NO;
+    BKIOSMenuLevel *root = [[BKIOSMenuLevel alloc] init];
+    root.title = @"";
+    root.current = [NSMutableArray array];
+    root.sections = [NSMutableArray array];
+    NSMutableArray<BKIOSMenuLevel *> *stack = [NSMutableArray arrayWithObject:root];
 
     for (size_t i = 0; i < item_count; i++) {
         const BkContextMenuItem *it = &items[i];
-        if (it->flags & 1u) {
-            hasSeparator = YES;
-            if (currentGroup.count > 0) {
-                [sections addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil
-                                                  options:UIMenuOptionsDisplayInline
-                                                 children:[currentGroup copy]]];
-                [currentGroup removeAllObjects];
+        BKIOSMenuLevel *level = stack.lastObject;
+        if (it->flags & 64u) { // SUBMENU_END
+            if (stack.count > 1u) {
+                BKIOSMenuLevel *child = stack.lastObject;
+                [stack removeLastObject];
+                BKIOSMenuLevel *parent = stack.lastObject;
+                [parent.current addObject:bk_ios_uimenu_finish(child)];
+            }
+            continue;
+        }
+        if (it->flags & 1u) { // separator stays inside the current (sub)menu level
+            level.hasSeparator = YES;
+            if (level.current.count > 0u) {
+                [level.sections addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                                        options:UIMenuOptionsDisplayInline
+                                                       children:[level.current copy]]];
+                [level.current removeAllObjects];
             }
             continue;
         }
@@ -192,6 +230,15 @@ static UIMenu *bk_build_ios_uimenu(uint64_t handle, const BkContextMenuItem *ite
         NSString *symName = nil;
         bk_split_menu_title_symbol(it, strings, strings_len, &title, &symName);
         UIImage *img = (symName.length > 0) ? [UIImage systemImageNamed:symName] : nil;
+        if (it->flags & 32u) { // SUBMENU_BEGIN creates a real nested child UIMenu
+            BKIOSMenuLevel *child = [[BKIOSMenuLevel alloc] init];
+            child.title = title ?: @"";
+            child.image = img;
+            child.current = [NSMutableArray array];
+            child.sections = [NSMutableArray array];
+            [stack addObject:child];
+            continue;
+        }
         uint32_t itemId = it->item_id;
         UIAction *act = [UIAction actionWithTitle:(title ?: @"")
                                             image:img
@@ -211,50 +258,62 @@ static UIMenu *bk_build_ios_uimenu(uint64_t handle, const BkContextMenuItem *ite
         if (it->flags & 8u) attrs |= UIMenuElementAttributesDestructive;
         act.attributes = attrs;
         if (it->flags & 4u) act.state = UIMenuElementStateOn;
-        [currentGroup addObject:act];
+        [level.current addObject:act];
     }
-
-    if (hasSeparator) {
-        if (currentGroup.count > 0) {
-            [sections addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil
-                                              options:UIMenuOptionsDisplayInline
-                                             children:[currentGroup copy]]];
-        }
-        return [UIMenu menuWithTitle:@"" children:sections];
+    // Close any unclosed submenus defensively.
+    while (stack.count > 1u) {
+        BKIOSMenuLevel *child = stack.lastObject;
+        [stack removeLastObject];
+        BKIOSMenuLevel *parent = stack.lastObject;
+        [parent.current addObject:bk_ios_uimenu_finish(child)];
     }
-    return [UIMenu menuWithTitle:@"" children:currentGroup];
+    return bk_ios_uimenu_finish(root);
 }
 
-void bk_context_menu_show_from(uint64_t handle, float x_pt, float y_pt, float w_pt, float h_pt,
-                               const BkContextMenuItem *items, size_t item_count,
-                               const uint8_t *strings, size_t strings_len) {
-    bk_context_menu_show(handle, x_pt + w_pt * 0.5f, y_pt + h_pt * 0.5f, items, item_count, strings, strings_len);
+/// Test seam: builds the nested UIKit UIMenu tree without presenting it.
+UIMenu *bk_ios_build_uimenu(uint64_t handle, const BkContextMenuItem *items, size_t item_count,
+                            const uint8_t *strings, size_t strings_len) {
+    return bk_build_ios_uimenu(handle, items, item_count, strings, strings_len);
 }
 
-void bk_context_menu_show(uint64_t handle, float x_pt, float y_pt,
-                          const BkContextMenuItem *items, size_t item_count,
-                          const uint8_t *strings, size_t strings_len) {
+static void bk_ios_present_context_menu(uint64_t handle, float x_pt, float y_pt,
+                                        const BkContextMenuItem *items, size_t item_count,
+                                        const uint8_t *strings, size_t strings_len) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot || !slot->canvas || !items || item_count == 0) return;
     @autoreleasepool {
+        BKIOSCanvasView *surface = [slot->canvas activeSurfaceCanvas] ?: slot->canvas;
         if (g_activeMenuAnchor) {
             [g_activeMenuAnchor removeFromSuperview];
             g_activeMenuAnchor = nil;
         }
         UIMenu *menu = bk_build_ios_uimenu(handle, items, item_count, strings, strings_len);
-        if (!menu || menu.children.count == 0) return;
+        if (!menu || menu.children.count == 0u) return;
         BKIOSMenuAnchorButton *anchor = [BKIOSMenuAnchorButton buttonWithType:UIButtonTypeSystem];
-        CGFloat cx = fmax(1.0, fmin((CGFloat)x_pt, CGRectGetWidth(slot->canvas.bounds) - 1.0));
-        CGFloat cy = fmax(1.0, fmin((CGFloat)y_pt, CGRectGetHeight(slot->canvas.bounds) - 1.0));
+        CGFloat cx = fmax(1.0, fmin((CGFloat)x_pt, CGRectGetWidth(surface.bounds) - 1.0));
+        CGFloat cy = fmax(1.0, fmin((CGFloat)y_pt, CGRectGetHeight(surface.bounds) - 1.0));
         anchor.frame = CGRectMake(cx, cy, 1.0, 1.0);
         anchor.alpha = 0.02;
         anchor.isAccessibilityElement = NO;
         anchor.showsMenuAsPrimaryAction = YES;
         anchor.menu = menu;
-        [slot->canvas addSubview:anchor];
+        [surface addSubview:anchor];
         g_activeMenuAnchor = anchor;
-        [anchor performPrimaryAction];
+        // Tests can verify the active-surface anchoring without opening a real modal menu UI.
+        if (!getenv("BK_TEST_SKIP_MENU_PRESENT")) [anchor performPrimaryAction];
     }
+}
+
+void bk_context_menu_show_from(uint64_t handle, float x_pt, float y_pt, float w_pt, float h_pt,
+                               const BkContextMenuItem *items, size_t item_count,
+                               const uint8_t *strings, size_t strings_len) {
+    bk_ios_present_context_menu(handle, x_pt + w_pt * 0.5f, y_pt + h_pt * 0.5f, items, item_count, strings, strings_len);
+}
+
+void bk_context_menu_show(uint64_t handle, float x_pt, float y_pt,
+                          const BkContextMenuItem *items, size_t item_count,
+                          const uint8_t *strings, size_t strings_len) {
+    bk_ios_present_context_menu(handle, x_pt, y_pt, items, item_count, strings, strings_len);
 }
 
 uint32_t bk_open_panel(uint64_t handle, const uint8_t *title, size_t title_len, uint32_t allow_dirs, uint8_t *out_path, size_t cap) {

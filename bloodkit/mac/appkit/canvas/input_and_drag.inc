@@ -583,18 +583,28 @@
         return YES;
     }
     NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
-    BOOL accepted = NO;
-    for (NSURL *url in urls) {
-        const char *path = url.path.UTF8String;
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
+    for (NSURL *url in urls) if (url.path.length > 0u) [paths addObject:url.path];
+    if (paths.count == 0u) return NO;
+    [self bkTakeFilePaths:paths];
+    return YES;
+}
+
+/// Hands dropped or pasted files to the app as `BK_EV_FILE_DROP` events (one per path).
+- (void)bkTakeFilePaths:(NSArray<NSString *> *)paths {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || !paths || paths.count == 0u) return;
+    BOOL any = NO;
+    for (NSString *p in paths) {
+        const char *path = p.UTF8String;
         if (!path || !*path) continue;
         BkEvent ev = {0};
         ev.kind = BK_EV_FILE_DROP;
+        ev.d = (uint32_t)slot->handle;
         ev.text_off = bk_slot_push_text(slot, (const uint8_t *)path, (uint32_t)strlen(path), &ev.text_len);
         if (!ev.text_len) continue;
         bk_slot_push_event(slot, ev);
-        accepted = YES;
+        any = YES;
     }
-    if (!accepted) return NO;
-    [self requestDisplayLinkWake:YES];
-    return YES;
+    if (any) [self requestDisplayLinkWake:YES];
 }

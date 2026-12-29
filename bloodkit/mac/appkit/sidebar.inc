@@ -44,8 +44,13 @@
 @property (nonatomic, strong) NSLayoutConstraint *textLeadingNoIcon;
 @property (nonatomic, strong) NSLayoutConstraint *textTrailingToBadge;
 @property (nonatomic, strong) NSLayoutConstraint *textTrailingToEdge;
+@property (nonatomic, strong) BKPulseGridView *pulse;
 @end
 @implementation BKMacSourceListCellView
+- (void)setBackgroundStyle:(NSBackgroundStyle)backgroundStyle {
+    [super setBackgroundStyle:backgroundStyle];
+    self.pulse.backgroundStyle = backgroundStyle;
+}
 @end
 
 @interface BKMacSourceListOutlineView : NSOutlineView
@@ -263,7 +268,34 @@
     cell.textField.textColor = node.disabled ? [NSColor tertiaryLabelColor] : [NSColor labelColor];
 
     BOOL hasIcon = NO;
-    if (node.kind == BK_MSBL_ITEM_TAG) {
+    BOOL works = (node.kind != BK_MSBL_ITEM_SECTION) && [node.symbol isEqualToString:@"bk.working"] && !node.picture;
+    if (works) {
+        if (!cell.pulse) {
+            BKPulseGridView *pg = [[BKPulseGridView alloc] initWithFrame:NSMakeRect(0, 0, 16.0, 16.0)];
+            pg.translatesAutoresizingMaskIntoConstraints = NO;
+            [cell addSubview:pg];
+            [NSLayoutConstraint activateConstraints:@[
+                [pg.centerXAnchor constraintEqualToAnchor:cell.imageView.centerXAnchor],
+                [pg.centerYAnchor constraintEqualToAnchor:cell.imageView.centerYAnchor],
+                [pg.widthAnchor constraintEqualToConstant:16.0],
+                [pg.heightAnchor constraintEqualToConstant:16.0],
+            ]];
+            cell.pulse = pg;
+        }
+        cell.pulse.hidden = NO;
+        cell.pulse.accessibilityLabel = node.label.length > 0u ? node.label : @"Working";
+        cell.pulse.backgroundStyle = cell.backgroundStyle;
+        cell.pulse.bkOccluded = NO;
+        [cell.pulse bkRefreshAnimationState];
+        cell.imageView.image = nil;
+        cell.imageView.contentTintColor = nil;
+        hasIcon = YES;
+    } else {
+        if (cell.pulse) {
+            cell.pulse.hidden = YES;
+            cell.pulse.bkOccluded = YES;
+        }
+        if (node.kind == BK_MSBL_ITEM_TAG) {
         NSImage *dot = [NSImage imageWithSystemSymbolName:@"circle.fill" accessibilityDescription:nil];
         if (dot) {
             NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:9.0 weight:NSFontWeightRegular];
@@ -284,6 +316,7 @@
             cell.imageView.contentTintColor = node.hasTint ? node.tintColor : nil;
             hasIcon = YES;
         }
+    }
     }
     if (!hasIcon) {
         cell.imageView.image = nil;
