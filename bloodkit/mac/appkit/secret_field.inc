@@ -2,10 +2,23 @@
 // Text area for a secret (TextAreaOptions.secret): dots, an eye button that shows it, and no way out while it is hidden
 // ----------------------------------------------------------------------------
 
-// From Carbon's HIToolbox. Its headers would bring names such as `cancel` with them. This links it wherever the host goes.
-__asm__(".linker_option \"-framework\", \"Carbon\"");
-extern OSStatus EnableSecureEventInput(void);
-extern OSStatus DisableSecureEventInput(void);
+#include <dlfcn.h>
+
+/// Secure input is Carbon's. Looked up on first use: Blood's Git dependency builds disable inline assembly, which is how this
+/// file could link Carbon by itself, and Carbon's headers would bring names such as `cancel` with them.
+static void bk_secure_input(BOOL on) {
+    static OSStatus (*enable)(void), (*disable)(void);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *carbon = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY);
+        if (!carbon) return;
+        enable = (OSStatus (*)(void))dlsym(carbon, "EnableSecureEventInput");
+        disable = (OSStatus (*)(void))dlsym(carbon, "DisableSecureEventInput");
+    });
+    if (!enable || !disable) return; // never on without a way to turn it off
+    if (on) enable();
+    else disable();
+}
 
 @interface BKMacSecretTextView : BKMacHostedTextView <NSLayoutManagerDelegate>
 @property (nonatomic, assign) BOOL bkRevealed;
@@ -46,7 +59,7 @@ extern OSStatus DisableSecureEventInput(void);
 }
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
-    if (_secureInput) DisableSecureEventInput();
+    if (_secureInput) bk_secure_input(NO);
 }
 
 // --- Dots ---
@@ -106,8 +119,7 @@ extern OSStatus DisableSecureEventInput(void);
     BOOL want = !_bkRevealed && NSApp.isActive && self.window.isKeyWindow && self.window.firstResponder == self;
     if (want == _secureInput) return;
     _secureInput = want;
-    if (want) EnableSecureEventInput();
-    else DisableSecureEventInput();
+    bk_secure_input(want);
 }
 - (void)bkSyncSecureInputSoon {
     __weak typeof(self) weakSelf = self; // the window changes its first responder after this
