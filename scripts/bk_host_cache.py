@@ -395,6 +395,12 @@ def cache_paths(key: str, sdk: str, arch: str) -> tuple[Path, Path]:
 
 
 def ensure_shim() -> Path:
+    with (CACHE_ROOT / "shim.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _ensure_shim()
+
+
+def _ensure_shim() -> Path:
     bin_dir = CACHE_ROOT / "_shims" / "bin"
     version_file = CACHE_ROOT / "_shims" / "source.sha256"
     src_hash = hashlib.sha256(SHIM_C.encode()).hexdigest()
@@ -542,6 +548,15 @@ def quick_stamp(kit: Path, platform: str, sdk: str, arch: str, target: str, flag
     return hashlib.sha256("\0".join(parts).encode()).hexdigest(), sources
 
 
+TARGETS = {"macosx": "arm64-apple-macosx15.0", "iphonesimulator": "arm64-apple-ios17.4-simulator"}
+
+
+def host_flags(platform, kit, target, debug=False):
+    return ("-arch", "arm64", "-target", target, "-std=c23", "-fobjc-arc", "-O2",
+            *(("-g",) if debug else ()), "-Wall", "-Wextra",
+            *(("-Werror",) if platform == "ios" else ()), "-I" + str(Path(kit) / "mac"))
+
+
 def cmd_prepare(args: argparse.Namespace) -> int:
     kit = Path(os.path.abspath(args.kit))
     arch = args.arch
@@ -549,13 +564,18 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     target = args.target
     flags = shlex.split(args.flags)
     platform = args.platform
+    if CACHE_ROOT.exists() and not os.access(CACHE_ROOT, os.W_OK | os.X_OK):
+        raise PermissionError(f"host cache {CACHE_ROOT} is not writable. Set BK_HOST_CACHE_ROOT to a writable folder")
     qstamp, qsources = quick_stamp(kit, platform, sdk, arch, target, flags)
     if qstamp:
         state_key = hashlib.sha256(f"{kit}\0{platform}\0{sdk}\0{arch}\0{target}\0{' '.join(flags)}".encode()).hexdigest()[:24]
         state_file = CACHE_ROOT / "_prep" / f"{state_key}.json"
         try:
             cached = json.loads(state_file.read_text())
-            if cached.get("stamp") == qstamp and os.path.isdir(cached.get("entry", "")):
+            if cached.get("stamp") == qstamp and (Path(cached["entry"]) / "libbloodkit_host.a").is_file() \
+                    and (CACHE_ROOT / "_shims/bin/clang").is_file() and all(
+                        (Path(cached["entry"]) / "objs" / (Path(src).stem + ".o")).is_file() for src in qsources):
+                print("BK_HOST_RESULT=hit")
                 sys.stdout.write(cached["out"])
                 return 0
         except Exception:
@@ -565,11 +585,13 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     bin_dir = ensure_shim()
     archive = dest / "libbloodkit_host.a"
+    built = False
     objs_ok = dest.is_dir() and all((dest / "objs" / (Path(s).stem + ".o")).is_file() for s in sources)
     deps_ok = dest.is_dir() and all((dest / "deps" / (Path(s).stem + ".deps")).is_file() for s in sources)
     with lock_path.open("a+") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         if not (archive.is_file() and objs_ok and deps_ok):
+            built = True
             real_xcrun = os.environ.get("BK_REAL_XCRUN") or shutil.which("xcrun") or "/usr/bin/xcrun"
             tmp = Path(tempfile.mkdtemp(prefix=".build.", dir=str(dest.parent)))
             (tmp / "objs").mkdir(parents=True)
@@ -613,7 +635,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     real_xcrun = os.environ.get("BK_REAL_XCRUN") or shutil.which("xcrun") or "/usr/bin/xcrun"
     def q(v: str) -> str:
         return shlex.quote(v)
-    print(f"BK_HOST_CACHE_AVAILABLE=1")
+    print("BK_HOST_RESULT=" + ("built" if built else "hit"))
+    print("BK_HOST_CACHE_AVAILABLE=1")
     print(f"BK_HOST_KEY={q(key)}")
     print(f"BK_HOST_ENTRY={q(str(dest))}")
     print(f"BK_HOST_ARCHIVE={q(str(archive))}")
@@ -677,10 +700,17 @@ def main() -> int:
         p.add_argument("--sdk", required=True)
         p.add_argument("--arch", default="arm64")
         p.add_argument("--target", required=True)
-        p.add_argument("--flags", default="")
+        p.add_argument("--flags")
+        p.add_argument("--debug", action="store_true")
         p.set_defaults(func={"prepare": cmd_prepare, "key": cmd_key, "archive": cmd_archive}[name])
     args = ap.parse_args()
-    return args.func(args)
+    if args.flags is None:
+        args.flags = shlex.join(host_flags(args.platform, args.kit, args.target, args.debug))
+    try:
+        return args.func(args)
+    except OSError as exc:
+        print(f"bk: host cache {CACHE_ROOT}: {exc}. Check BK_HOST_CACHE_ROOT.", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

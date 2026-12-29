@@ -307,7 +307,7 @@ class Audit:
             return self.add("error", "entitlement-invalid", "the entitlements are not a property list",
                             "Write an XML plist dictionary", "ITMS-90046", path)
         for key, value in keys.items():
-            if key == "get-task-allow" and value or key.startswith("com.apple.private."):
+            if key in ("get-task-allow", "com.apple.security.get-task-allow") and value or key.startswith("com.apple.private."):
                 self.add("error", "itms-90046", f"{key} is not allowed in a distributed app",
                          "Remove it from the entitlements", "ITMS-90046", path)
 
@@ -353,7 +353,12 @@ def run(args):
     if not args.root:
         root = next((p for p in [root, *root.parents] if (p / "workspace.blood").exists()), root)
     settings = {}
+    distribution = getattr(args, "distribution", None) or ("developer-id" if args.platform == "mac" else "app-store")
+    if args.platform == "ios" and distribution != "app-store":
+        raise ValueError("iOS requires app-store distribution")
     if (root / "bk.json").is_file():
+        from bk_ship import register_metadata
+        register_metadata()
         settings = bk_app.read_bk_json(str(root), args.platform, paths=False)
     app = locate(root, args.app or settings.get("app"))
     bundle = Path(args.bundle).resolve() if args.bundle else None
@@ -411,14 +416,30 @@ def run(args):
             audit.icons(icon)
             audit.entitlements(entitlements)
     else:
-        audit.add("error", "mac-app-store-unsupported",
-                  "BloodKit builds an ad-hoc signed Mac app without App Sandbox, which the Mac App Store refuses",
-                  "Ship the Mac app with Developer ID and notarization")
+        entitlements = setting_path("entitlements")
+        audit.entitlements(entitlements)
+        if entitlements and not entitlements.is_file():
+            audit.add("error", "entitlement-missing", "Missing entitlements file", "Check mac.entitlements")
+        if icon and icon.suffix.lower() == ".icns":
+            if not icon.is_file() or icon.read_bytes()[:4] != b"icns":
+                audit.add("error", "icon-invalid", "Invalid Mac icon", "Supply a valid .icns")
+        else:
+            audit.icons(icon)
+        if distribution == "app-store":
+            try:
+                keys = plistlib.loads(entitlements.read_bytes()) if entitlements else {}
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                keys = {}
+            if not isinstance(keys, dict) or keys.get("com.apple.security.app-sandbox") is not True:
+                audit.add("error", "mac-sandbox", "Mac App Store builds require App Sandbox",
+                          "Enable com.apple.security.app-sandbox in mac.entitlements")
+            if not (info.get("LSApplicationCategoryType") or settings.get("category")):
+                audit.add("error", "mac-category", "Missing app category", "Set mac.category in bk.json")
     order = {"error": 0, "warning": 1, "note": 2}
     findings = sorted(audit.findings, key=lambda f: order[f["severity"]])
     count = {level: sum(f["severity"] == level for f in findings) for level in order}
     return {
-        "app": os.path.relpath(app, root) if app else None, "platform": args.platform, "engine": "store",
+        "app": os.path.relpath(app, root) if app else None, "platform": args.platform, "engine": "store", "distribution": distribution,
         "millis": round((time.monotonic() - started) * 1000, 1),
         "bundle": os.path.relpath(bundle, root) if bundle else None, "findings": findings,
         "summary": {"errors": count["error"], "warnings": count["warning"], "notes": count["note"],
@@ -432,6 +453,7 @@ def main(argv=None):
     parser.add_argument("--root")
     parser.add_argument("--bundle")
     parser.add_argument("--platform", choices=["ios", "mac"], default="ios")
+    parser.add_argument("--distribution", choices=["developer-id", "app-store"])
     parser.add_argument("--icon")
     parser.add_argument("--privacy-manifest")
     parser.add_argument("--json", action="store_true")

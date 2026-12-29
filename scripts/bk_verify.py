@@ -18,6 +18,13 @@ import verify_plan
 
 LOCKS_ORDER = ("verify", "heavy", "blood", "entry_gen", "out_dir", "sim_udid")
 AUDIT_FIX = {
+    "pseudo-truncated": "Allow expanded localized text to wrap.",
+    "hc-border": "Increase border contrast in high contrast mode.",
+    "dwc-color-only": "Add a symbol or text alongside color.",
+    "rtl-unmirrored": "Mirror directional symbols with ui_icon_for_dir.",
+    "rtl-bidi": "Isolate mixed-direction text.",
+    "ax-trait": "Set the accessibility trait for the control.",
+    "label-duplicate": "Give each control a distinct accessibility label.",
     "label": "Give the control or view a non-empty accessibility label (VoiceOver name).",
     "touch-target": "Make the hit area at least 44 x 44 pt.",
     "clipped": "Let text wrap or grow its row so it fits the narrowest profile.",
@@ -163,7 +170,7 @@ def run_command(cmd, cwd, timeout, env, log_path):
             log.write((str(exc) + "\n").encode())
             return 127, "", (time.monotonic() - started) * 1000.0, False
         try:
-            proc.wait(timeout=max(0.05, timeout))
+            proc.wait(timeout=max(0.001, timeout / 1000))
             timed_out = False
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -345,19 +352,17 @@ def stage_lint(root, plan, args, env, deadline, logs):
     started = time.monotonic()
     app_dir = plan["selected"].get("app") or "."
     target = app_dir
-    lexical = []
+    import bk_lint
     try:
         lexical = _lexical_lint_findings(root, target)
-    except Exception:
-        lexical = []
-    for gate in (_store_findings, _plan_findings):
-        try:
+        for gate in (_store_findings, _plan_findings):
             lexical += gate(root, target, args.strict)
-        except Exception:
-            pass
+    except Exception as exc:
+        return "error", 0, [make_finding("lint", "lint/internal", str(exc))], None
+
     def blocks(finding):
-        return finding["sev"] == "error" or args.strict and not finding["rule"].startswith(
-            ("bk/draw-loop", "bk/draw-sort", "bk/draw-scan"))
+        return finding["sev"] == "error" or ((args.strict or not args.allow_warnings)
+                and finding["sev"] == "warning" and finding["rule"] not in bk_lint.ADVISORY)
 
     blocking_lex = [f for f in lexical if blocks(f)]
     if blocking_lex:
@@ -366,18 +371,15 @@ def stage_lint(root, plan, args, env, deadline, logs):
     rc, out, elapsed, timed_out = run_command(cmd, root, remaining(deadline), env, logs / "lint.log")
     if timed_out:
         return "timeout", elapsed, [], "run --stage lint --budget-ms 2000"
-    try:
-        import diagnostics as diag
-    except Exception:
-        diag = None
+    import diagnostics as diag
     findings = []
     try:
         obj = json.loads(out)
-        items = list(diag.blood(obj, "blood.lint")) if diag else []
+        items = list(diag.blood(obj, "blood.lint"))
         if rc != 0 and not items:
-            items = [diag.diagnostic("blood.lint", "failed", out.strip()[-500:] or "blood lint failed")] if diag else []
-    except Exception:
-        items = []
+            items = [diag.diagnostic("blood.lint", "failed", out.strip()[-500:] or "blood lint failed")]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return "error", elapsed, [make_finding("lint", "lint/invalid-output", out[-300:])], None
     for d in items:
         sev = d.get("severity", "error")
         if sev not in ("error", "warning"):
@@ -440,41 +442,64 @@ def stage_type(root, plan, args, env, deadline, logs):
         return "timeout", elapsed, [], "run --stage type --budget-ms 30000"
     obj, findings = parse_type(out, root)
     if obj is None:
-        if rc == 0:
-            return "pass", elapsed, [], None
-        return "error", elapsed, [make_finding("type", "type/missing-tool", (out.strip().splitlines() or ["blood check failed"])[-1], fix="Run ./bin/bk doctor")], None
-    if obj.get("ok") and not findings:
+        return "error", elapsed, [make_finding("type", "type/invalid-output", out[-300:], fix="Run ./bin/bk doctor")], None
+    if rc == 0 and obj.get("ok") is True and not findings:
         return "pass", elapsed, [], None
     if not findings:
         findings.append(make_finding("type", "type/failed", "blood check refused the workspace"))
+    if remaining(deadline) > 100 and obj.get("diagnostics"):
+        # One extra compiler invocation. Keep the original error even if the stub fails.
+        import bk_diag, shutil, tempfile
+        first = next(iter(bk_diag._parse_check_json(json.dumps(obj))), {})
+        rel = first.get("file")
+        if rel and first.get("line") and (root / rel).is_file():
+            try:
+                rel = (root / rel).resolve().relative_to(root)
+                with tempfile.TemporaryDirectory(prefix="bk_verify_") as tmp:
+                    shutil.copytree(root, tmp, dirs_exist_ok=True, symlinks=True,
+                                    ignore=shutil.ignore_patterns(".git", "build", ".build", ".blood", "node_modules"))
+                    if (Path(tmp) / rel).is_file() and bk_diag._stub_statement(tmp, rel, first["line"]):
+                        _, raw, ms, _ = run_command(cmd, Path(tmp), min(5000, remaining(deadline)), env, logs / "sweep.log")
+                        elapsed += ms
+                        _, extra = parse_type(raw, Path(tmp))
+                        findings.extend(f for f in extra if f["id"] != findings[0]["id"])
+            except (OSError, ValueError):
+                pass  # shadow diagnostics are supplemental
+    for f in findings:
+        data = f.get("data", {})
+        if not f["fix"]:
+            f["fix"] = data.get("hint") or str(next(iter(data.get("suggestions", [])), ""))[:120]
+    findings.sort(key=lambda f: not f["fix"])
     return "fail", elapsed, findings, None
 
 
 def stage_vm(root, plan, args, env, deadline, logs):
-    packages = plan["selected"].get("packages") or []
-    target = packages[0] if packages else (plan["selected"].get("app") or "")
-    cmd = ["blood", "test"]
-    if target and target != ".":
-        cmd.append(target)
-    cmd += ["--engine", "vm", "--json"]
-    rc, out, elapsed, timed_out = run_command(cmd, root, remaining(deadline), env, logs / "vm.log")
-    if timed_out:
-        return "timeout", elapsed, [], "run --stage vm --budget-ms 60000"
-    obj = decode_json_log(out)
-    findings = []
-    if obj and isinstance(obj, dict):
-        for choice in obj.get("choices", []):
-            detail = (choice.get("observation") or {}).get("detail") or choice.get("refusal")
-            if detail:
-                findings.append(make_finding("vm", "vm/test", f"{choice.get('name', 'test')}: {detail}"))
-    ok = rc == 0 and (obj is None or obj.get("ok", True)) and "failed=0" in out if obj is None else (rc == 0 and obj.get("ok", False))
-    if rc == 0:
-        return "pass", elapsed, [], None
-    if not findings:
-        lines = [line.strip() for line in out.splitlines() if line.strip()]
-        tail = " | ".join(lines[-3:])[:300]
-        findings.append(make_finding("vm", "vm/failed", tail or "blood test failed", fix="Run ./bin/bk test --vm"))
-    return "fail", elapsed, findings, None
+    packages = plan["selected"].get("packages") or [plan["selected"].get("app") or "."]
+    findings, elapsed = [], 0
+    for index, target in enumerate(packages):
+        cmd = ["blood", "test"] + ([target] if target != "." else []) + ["--engine", "vm", "--json"]
+        rc, out, ms, timed_out = run_command(cmd, root, remaining(deadline), env, logs / f"vm-{index}.log")
+        elapsed += ms
+        if timed_out:
+            return "timeout", elapsed, [], "run --stage vm --budget-ms 60000"
+        obj = decode_json_log(out) or {}
+        if rc == 0 and obj.get("ok") is True and obj.get("refused", 0) == 0:
+            continue
+        detail = next((c.get("refusal") or (c.get("observation") or {}).get("detail")
+                       for c in obj.get("choices", []) if c.get("refusal") or (c.get("observation") or {}).get("detail")), None)
+        findings.append(make_finding("vm", "vm/failed", f"{target}: {detail or out[-300:] or 'no test result'}",
+                                     fix=f"Run blood test {target} --engine vm --json"))
+    return "fail" if findings else "pass", elapsed, findings, None
+
+
+def stage_ios(root, plan, args, env, deadline, logs):
+    cmd = [str(root / "bin/bk"), "build", "ios", "--app", plan["selected"]["app"]]
+    rc, out, ms, timeout = run_command(cmd, root, remaining(deadline), env, logs / "ios-sim.log")
+    if timeout:
+        return "timeout", ms, [], None
+    if rc:
+        return "fail", ms, [make_finding("ios-sim", "build/ios", out.strip()[-300:])], None
+    return "pass", ms, [], None
 
 
 def stage_audit(root, plan, args, env, deadline, logs):
@@ -483,15 +508,14 @@ def stage_audit(root, plan, args, env, deadline, logs):
     if not script.is_file():
         script = SCRIPTS / "audit.sh"
     if not script.is_file():
-        return "pass", 0.0, [], None
+        return "skipped", 0.0, [], None
+    env = dict(env, BK_AUDIT_ROOT=str(root))
     cmd = ["/bin/bash", str(script), "--app", app_dir, "--json"]
     rc, out, elapsed, timed_out = run_command(cmd, root, remaining(deadline), env, logs / "audit.log")
     if timed_out:
         return "timeout", elapsed, [], "run --stage audit --budget-ms 60000"
     obj = decode_json_log(out, "findings")
-    if obj is None:
-        if rc == 0:
-            return "pass", elapsed, [], None
+    if not obj or not obj.get("frames") or not (obj.get("controls") or obj.get("texts")) or not isinstance(obj.get("findings"), list):
         return "error", elapsed, [make_finding("audit", "audit/could-not-run", (out.strip().splitlines() or ["audit failed"])[-1], fix="Run ./bin/bk doctor")], None
     findings = []
     seen = set()
@@ -500,7 +524,7 @@ def stage_audit(root, plan, args, env, deadline, logs):
         sev = f.get("severity", "error")
         if sev != "error" and not (args.strict and sev == "warning"):
             continue
-        ident = (rule, f.get("page"), f.get("id"))
+        ident = (rule, f.get("page"), f.get("id"), f.get("axis"), f.get("source"))
         if ident in seen:
             continue
         seen.add(ident)
@@ -521,10 +545,10 @@ def stage_audit(root, plan, args, env, deadline, logs):
 def stage_visual(root, plan, args, env, deadline, logs):
     script = root / "scripts" / "look-mac.sh"
     if not script.is_file():
-        return "pass", 0.0, [], None
+        return "skipped", 0.0, [], None
     app_dir = plan["selected"].get("app") or "."
     baseline = root / "build" / ".verify" / "visual-baseline"
-    cmd = ["/bin/bash", str(script), "--app", app_dir, "--baseline", str(baseline)]
+    cmd = [str(root / "bin/bk"), "look", "mac", "--app", app_dir, "--baseline", str(baseline)]
     rc, out, elapsed, timed_out = run_command(cmd, root, remaining(deadline), env, logs / "visual.log")
     if timed_out:
         return "timeout", elapsed, [], "run --stage visual --budget-ms 120000"
@@ -554,7 +578,7 @@ def stage_live(root, plan, args, env, deadline, logs):
 
 def stage_heavy(root, plan, args, env, deadline, logs):
     suites = (plan["selected"].get("heavy_suites") or [])
-    if not all((root / s).is_file() for s in suites):
+    if not suites or not all((root / s).is_file() for s in suites):
         return "skipped", 0.0, [], None
     for suite in suites:
         rc, out, elapsed, timed_out = run_command(["/bin/bash", str(root / suite)], root, remaining(deadline), env, logs / "heavy.log")
@@ -565,7 +589,7 @@ def stage_heavy(root, plan, args, env, deadline, logs):
     return "pass", elapsed, [], None
 
 
-STAGES = {"lint": stage_lint, "type": stage_type, "vm": stage_vm, "audit": stage_audit,
+STAGES = {"ios-sim": stage_ios, "lint": stage_lint, "type": stage_type, "vm": stage_vm, "audit": stage_audit,
           "visual": stage_visual, "live": stage_live, "heavy": stage_heavy}
 
 
@@ -594,7 +618,7 @@ def encode_verdict(verdict):
             elif "suppressed" in v and v["suppressed"] == 0:
                 v.pop("suppressed", None)
             data = json.dumps(v, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            if len(data) <= 1800:
+            if len(data) < 1800:
                 return data
     return json.dumps({"schema": 1, "cmd": "verify", "ok": False, "exit": 1, "status": "failed"}, separators=(",", ":")).encode()
 
@@ -644,6 +668,8 @@ def main(argv=None):
     parser.add_argument("--app")
     parser.add_argument("--budget-ms", type=int)
     parser.add_argument("--no-cache", action="store_true")
+    parser.add_argument("--ios-sim", action="store_true")
+    parser.add_argument("--allow-warnings", action="store_true")
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--wait", action="store_true")
     parser.add_argument("--lock-timeout", type=float, default=None)
@@ -656,7 +682,7 @@ def main(argv=None):
     globals()["WORKSPACE"] = root
     try:
         plan = verify_plan.plan([] if args.stage else verify_plan.changed_paths(root, args.since),
-                                root, mode, args.stage, args.app)
+                                root, mode, args.stage, args.app, args.ios_sim)
     except ValueError as exc:
         return usage_error(str(exc))
     if root == Path("/") or not (root / "workspace.blood").exists():
@@ -680,9 +706,9 @@ def main(argv=None):
     needed = ["verify"]
     if "heavy" in tiers:
         needed.append("heavy")
-    if any(t in tiers for t in ("lint", "type", "vm", "audit", "visual", "heavy")):
+    if any(t in tiers for t in ("lint", "type", "vm", "audit", "visual", "heavy", "ios-sim")):
         needed.append("blood")
-    if any(t in tiers for t in ("audit", "visual")):
+    if any(t in tiers for t in ("audit", "visual", "ios-sim")):
         needed.extend(["entry_gen", "out_dir"])
     if "visual" in tiers:
         needed.append("sim_udid")
@@ -726,10 +752,16 @@ def main(argv=None):
                 timed_out.append(tier)
                 stages_out.append({"name": tier, "ok": None, "skipped": "budget"})
                 continue
-            key = None if args.no_cache else collect_stage_inputs(root, plan["selected"].get("app", "."), tier, mode)
+            key = None if args.no_cache or tier in ("live", "heavy", "visual", "ios-sim") else collect_stage_inputs(root, plan["selected"].get("app", "."), tier, mode)
             if key is not None:
+                packages = plan["selected"]["packages"]
+                inputs = [key, packages, args.strict, args.allow_warnings, file_digest(__file__)]
+                for pkg in packages:
+                    if pkg != plan["selected"]["app"]:
+                        inputs.append(collect_stage_inputs(root, pkg, tier, mode))
+                key = sha256(json.dumps(inputs).encode())
                 stage_keys[tier] = key
-            if not args.no_cache and key in cache and cache[key].get("ok") is True:
+            if key is not None and key in cache and cache[key].get("ok") is True:
                 stages_out.append({"name": tier, "ok": True, "ms": 0, "cache": "hit"})
                 continue
             result, elapsed, findings, hint = STAGES[tier](root, plan, args, env, deadline, logs)
@@ -741,11 +773,11 @@ def main(argv=None):
                 stages_out.append({"name": tier, "ok": None, "ms": round(elapsed), "cache": "miss", "skipped": "budget"})
                 break
             if result == "skipped":
-                stages_out.append({"name": tier, "ok": True, "ms": 0, "skipped": "not-applicable"})
+                stages_out.append({"name": tier, "ok": None, "ms": 0, "skipped": "not-applicable"})
                 continue
             if result == "pass":
                 stages_out.append({"name": tier, "ok": True, "ms": round(elapsed), "cache": "miss"})
-                if not args.no_cache:
+                if key is not None:
                     cache[key] = {"ok": True, "ms": round(elapsed)}
                 continue
             # fail or error
@@ -791,7 +823,7 @@ def main(argv=None):
         verdict["next"] = {"do": "done", "hint": "Verified; no action needed"}
     elif status == "incomplete":
         verdict["next"] = {"do": "rerun", "hint": f"Budget {budget_ms} ms exceeded; raise --budget-ms or run --stage {failing_tier or 'lint'}",
-                           "rerun": "bk verify --json --wait"}
+                           "rerun": "bk verify --json --budget-ms 120000"}
     elif status == "error":
         verdict["next"] = {"do": "fix-env", "hint": (all_findings[0]["fix"] if all_findings and all_findings[0].get("fix") else "Fix the toolchain with ./bin/bk doctor"),
                            "rerun": "bk verify --json"}

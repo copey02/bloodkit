@@ -28,6 +28,8 @@ pub struct Data { pub count: u64 }
 pub struct Win { pub selected: bloodkit.SelectionSet }
 pub enum Msg { Add }
 
+test "initial count" { assert(init_data().count == 0u64) }
+
 pub fn init_data() -> Data { Data { count: 0u64 } }
 pub fn init_win() -> Win { Win { selected: bloodkit.SelectionSet.new() } }
 
@@ -35,7 +37,7 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     app.title("Probe")
     app.page("rows", "Rows") { p =>
         p.toolbar_button("add", "Add", "plus", .Plain, .Add)
-        p.form { f => f.section("") { s => s.value("Count", "${data.count}") } }
+        p.form { f => f.section("") { s => s.value("Count", "${data.count}"); s.button("more", "Add", .Add) } }
     }
 }
 
@@ -129,9 +131,10 @@ def main():
         plan_proc = subprocess.run([str(BK), "verify", "--json", "--plan"], cwd=tmp,
                                    capture_output=True, text=True, check=True)
         plan = json.loads(plan_proc.stdout)
-        assert "lint" in plan["tiers"] and "type" in plan["tiers"] and plan["selected"]["app"] == "probe"
+        assert plan["tiers"] == ["lint", "type", "vm", "audit"] and plan["selected"]["app"] == "probe"
         proc, report, elapsed, data = run_verify(tmp)
         assert proc.returncode == 0 and report["ok"] is True and len(data) <= 1800
+        assert all(s["ok"] and "skipped" not in s for s in report["stages"]), report
         print(f"ok   fast pass: {len(data)} bytes, stages {[s['name'] for s in report['stages']]}")
 
         # 4. Held verify lock returns exit 75 with busy status and no hang.
@@ -159,6 +162,7 @@ def main():
         assert "type" in report.get("timed_out", []) and len(data) <= 1800
         if not ci:
             assert elapsed < 2.0, f"timeout took {elapsed:.2f}s"
+        assert "--budget-ms 120000" in report["next"]["rerun"]
         print(f"ok   timeout: exit 124 in {elapsed * 1000:.0f} ms")
 
         # 6. A failed stage is not cached; fixing the file passes.

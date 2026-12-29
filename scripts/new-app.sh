@@ -20,7 +20,6 @@ OUT_DIR="$3"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BLOODKIT_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
-BLOODKIT_PKG="$BLOODKIT_REPO/bloodkit"
 STARTER="$BLOODKIT_REPO/recipes/starter"
 TOOLCHAIN="$("$SCRIPT_DIR/workspace-toolchain.sh")"
 source "$SCRIPT_DIR/app-metadata.sh"
@@ -52,57 +51,7 @@ fi
 
 mkdir -p "$OUT_DIR/$PKG_NAME/src" "$OUT_DIR/bin" "$OUT_DIR/scripts" "$OUT_DIR/vendor" "$OUT_DIR/docs"
 OUT_ABS="$(cd "$OUT_DIR" && pwd)"
-VENDOR="$OUT_ABS/vendor/bloodkit"
-rsync -a --exclude='.blood/' --exclude='.DS_Store' "$BLOODKIT_PKG/" "$VENDOR/"
-cp "$BLOODKIT_REPO/LICENSE" "$BLOODKIT_REPO/THIRD-PARTY-NOTICES.md" "$VENDOR/"
-# An unpacked release may itself be inside another Git checkout.
-if [[ -e "$BLOODKIT_REPO/.git" ]]; then
-    git -C "$BLOODKIT_REPO" describe --always --dirty > "$VENDOR/VERSION"
-elif [[ -s "$BLOODKIT_REPO/VERSION" ]]; then
-    cp "$BLOODKIT_REPO/VERSION" "$VENDOR/"
-fi
-
-cp "$BLOODKIT_REPO/scripts/gen-entry.sh" \
-   "$BLOODKIT_REPO/scripts/app-metadata.sh" \
-   "$BLOODKIT_REPO/scripts/build-mac.sh" \
-   "$BLOODKIT_REPO/scripts/build-ios.sh" \
-   "$BLOODKIT_REPO/scripts/archive-ios.sh" \
-   "$BLOODKIT_REPO/scripts/look-ios.sh" \
-   "$BLOODKIT_REPO/scripts/look-mac.sh" \
-   "$BLOODKIT_REPO/scripts/audit.sh" \
-   "$BLOODKIT_REPO/scripts/contact-sheet.m" \
-   "$BLOODKIT_REPO/scripts/bundle-app.sh" \
-   "$BLOODKIT_REPO/scripts/accent-color.sh" \
-   "$BLOODKIT_REPO/scripts/compile-metallib.sh" \
-   "$BLOODKIT_REPO/scripts/dev.sh" \
-   "$BLOODKIT_REPO/scripts/dev_loop.py" \
-   "$BLOODKIT_REPO/scripts/bk_dev_ctl.py" \
-   "$BLOODKIT_REPO/scripts/"{bk_api,bk_lint,diagnostics,bk_diag,bk_recipe,bk_verify,verify_plan}.py \
-   "$BLOODKIT_REPO/scripts/bk_app.py" \
-   "$BLOODKIT_REPO/scripts/"{bk_mcp,store_audit,bk_plan,trace_dx}.py \
-   "$BLOODKIT_REPO/scripts/doctor.sh" \
-   "$OUT_ABS/scripts/"
-mkdir -p "$OUT_ABS/scripts/look"
-cp "$BLOODKIT_REPO/scripts/look/mac_harness.m" "$OUT_ABS/scripts/look/"
-cp "$BLOODKIT_REPO/bin/bk" "$OUT_ABS/bin/bk"
-chmod +x "$OUT_ABS/bin/bk" "$OUT_ABS/scripts/"*.sh
-
-# 17 executable, compiler-verified recipes, copied read-only for `bk recipe`.
-if [[ -d "$BLOODKIT_REPO/recipes" ]]; then
-    rsync -a "$BLOODKIT_REPO/recipes/" "$OUT_ABS/recipes/"
-fi
-
-if [[ -f "$BLOODKIT_REPO/AGENTS.md" ]]; then
-    cp "$BLOODKIT_REPO/AGENTS.md" "$OUT_ABS/AGENTS.md"
-    ln -sf AGENTS.md "$OUT_ABS/CLAUDE.md"
-fi
-if [[ -f "$BLOODKIT_REPO/docs/API.md" ]]; then
-    cp "$BLOODKIT_REPO/docs/llms.txt" "$OUT_ABS/docs/"
-    cp "$BLOODKIT_REPO/docs/API.md" "$OUT_ABS/docs/API.md"
-fi
-if [[ -f "$BLOODKIT_REPO/docs/LOW_LEVEL_API.md" ]]; then
-    cp "$BLOODKIT_REPO/docs/LOW_LEVEL_API.md" "$OUT_ABS/docs/LOW_LEVEL_API.md"
-fi
+/usr/bin/python3 -B "$SCRIPT_DIR/bk_vendor.py" "$OUT_ABS"
 
 # Only the build folder at the top: one named build among the sources belongs to the app.
 cat > "$OUT_ABS/.gitignore" <<'EOF'
@@ -124,7 +73,7 @@ cat > "$OUT_ABS/$PKG_NAME/package.blood" <<'EOF'
 /// __APP_NAME__ — Declarative BloodKit app for macOS, iPhone, iPhone Duo & iPadOS.
 Package {
     name: "__PKG_NAME__"
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]
     deps: [
         Dep { name: "bloodkit", allow_ffi: true },
     ]
@@ -183,7 +132,7 @@ echo "Next steps:"
 printf '  cd %q\n' "$OUT_DIR"
 echo "  ./bin/bk doctor      # Verify Blood, Xcode, SDKs & Simulator setup"
 echo "  ./bin/bk test        # Type check & run unit tests"
-echo "  ./bin/bk recipe list # 17 verified idioms (bk recipe show <id>)"
+echo "  ./bin/bk recipe list # Verified idioms (bk recipe show <id>)"
 echo "  ./bin/bk dev mac     # Watch, rebuild on save & relaunch macOS app (keeps state)"
 echo "  ./bin/bk dev ios     # Watch, rebuild on save & relaunch iOS Simulator app"
 echo "  ./bin/bk run mac     # Release build & launch native macOS .app"

@@ -2,7 +2,7 @@
 # One front door to BloodKit. Each command calls the scripts in scripts/, which go on working by themselves.
 # It works on the workspace you are in: the BloodKit repository, or an app made with `bk new`.
 # Runs on the bash 3.2 that comes with macOS.
-if [[ "${1:-}" == archive ]]; then set +x; fi  # Archive arguments can contain API key details.
+if [[ "${1:-}" == archive || "$1" == ship ]]; then set +x; fi  # Archive arguments can contain API key details.
 set -euo pipefail
 
 SELF="${BASH_SOURCE[0]}"
@@ -91,7 +91,8 @@ Also: --entry PKG.main, --accent RRGGBB[,DARK_RRGGBB], and for ios --display-nam
       --bloodkit DIR (build with the BloodKit clone in DIR)
 EOF
         audit) cat <<'EOF' ;;
-Usage: bk audit [--app DIR] [--json] [--notes]
+Usage: bk audit [--app DIR] [--json] [--notes] [--engine vm|native]
+  --stress enables --pseudo-double --rtl --hc --dwc --ax5 together.
 Draws the app's pages without a window or a simulator, in the sizes of iPhone, iPhone Duo, iPad and Mac, light and dark,
 at the default and the largest text size. Finds text and controls that are cut off or lie over each other, touch targets
 below 44 x 44 points, contrast below WCAG AA, controls that VoiceOver has no name for, and text that outgrows its row.
@@ -154,7 +155,7 @@ Usage: bk dx-report [--since 14d|all] [--top N] [--json] [--anonymized] [--write
 Ranks where the work recorded by 'bk trace-dx' got stuck, and can turn it into test cases.
 EOF
         api) echo "Usage: bk api [index | show Type.member ...] (try p.virtual_list)" ;;
-        lint) echo "Usage: bk lint [--json] [--strict] [--app DIR | DIR]" ;;
+        lint) echo "Usage: bk lint [--json] [--strict|--allow-warnings] [--app DIR | DIR]" ;;
         test) cat <<'EOF' ;;
 Usage: bk test [--json] [--vm] [--all|--vendor] [package] [options of 'blood test']
 Runs 'blood check --all-errors' and 'blood test'. In the BloodKit repository it tests the package bloodkit unless
@@ -185,12 +186,16 @@ Lists 17 executable, compiler-verified BloodKit idioms, or prints one recipe's s
   bk recipe show sheet-form
 EOF
         verify) cat <<'EOF' ;;
-Usage: bk verify [--json] [--fast|--full] [--plan] [--budget-ms N] [--no-cache] [--strict]
+Usage: bk verify [--json] [--fast|--full] [--plan] [--budget-ms N] [--no-cache] [--strict|--allow-warnings] [--ios-sim]
 Plans tiers from changed paths (T0 lint, T1 type/clang, T2 vm, T3 audit, T4 visual, T5 live, T6 heavy),
 runs them with lock protection and an ok-only cache, and prints a compact verdict (<=500 tokens with --json).
 Exit codes: 0 pass, 1 findings, 2 usage, 3 compile/infra, 75 busy, 124 budget exceeded.
 EOF
-        doctor) echo "Usage: bk doctor [--json]"
+        warmup) echo "Usage: bk warmup [--json]" ;;
+        upgrade) echo "Usage: bk upgrade [--from SDK] [--app DIR] [--dry-run] [--keep-local [PATH]] [--json]" ;;
+        ship) echo "Usage: bk ship mac|ios [--distribution developer-id|app-store] [--dry-run] [--json]" ;;
+        scorecard) echo "Usage: bk scorecard [--app DIR] [--contract DIR] [--brief] [--json]" ;;
+        doctor) echo "Usage: bk doctor [--fix] [--offline] [--json]"
                 echo "Looks for Blood, Xcode, the SDKs, simulators and signing, and prints a fix for each problem." ;;
         shaders) echo "Usage: bk shaders"
                  echo "Compiles the Metal shaders for Mac, iPhone and simulator. Only needed after a change to their source."
@@ -219,6 +224,10 @@ Usage: bk <command> [arguments]
   bk plan check                     Validate ui_spec.json before writing the app
   bk mcp                            Five tools over stdio for hosts without a shell
   bk trace-dx | dx-report           Opt-in local record of friction, and its ranking
+  bk warmup                         Prepare host caches, daemon and simulator
+  bk upgrade                        Merge a newer BloodKit into a vendored app
+  bk ship mac|ios                    Audit and package a release
+  bk scorecard                      Grade an app in an isolated copy
   bk doctor                         Check Blood, Xcode, SDKs and simulators, with a fix for each problem
   bk shaders                        Compile the Metal shaders again
   bk version                        Versions of BloodKit and Blood
@@ -265,7 +274,9 @@ ask_bk_app() {
     local file text rc=0
     ANSWER=()
     file="$(mktemp "${TMPDIR:-/tmp}/bk.XXXXXX")"
-    /usr/bin/python3 -B "$BK_HOME/scripts/bk_app.py" "$@" > "$file" || rc=$?
+    local adapter=("$BK_HOME/scripts/bk_app.py")
+    if [[ "$1" == settings && -f "$BK_HOME/scripts/bk_ship.py" ]]; then adapter=("$BK_HOME/scripts/bk_ship.py" _app); fi
+    /usr/bin/python3 -B "${adapter[@]}" "$@" > "$file" || rc=$?
     while IFS= read -r -d '' text; do ANSWER+=("$text"); done < "$file"
     rm -f "$file"
     return "$rc"
@@ -492,14 +503,20 @@ cmd_audit() {
     local arg flag="" own_app="" args=()
     case " $* " in *" --store "*) cmd_audit_store "$@" ;; esac
     for arg in "$@"; do
+        if [[ "$flag" == --engine ]]; then args+=("$arg"); flag=""; continue; fi
         if [[ -n "$flag" ]]; then own_app="$arg"; flag=""; continue; fi
         case "$arg" in
             --app) flag="$arg" ;;
-            --json|--notes) args+=("$arg") ;;
+            --engine) flag="$arg"; args+=("$arg") ;;
+            --vm|--native|--pseudo-double|--rtl|--hc|--dwc|--ax5|--stress|--json|--notes) args+=("$arg") ;;
             *) misuse "'bk audit' doesn't know '$arg'." audit ;;
         esac
     done
     [[ -z "$flag" ]] || misuse "--app needs the app's folder." audit
+    if [[ -f "$own_app/bk.json" && -x "$own_app/bin/bk" ]]; then
+        cd "$own_app"
+        exec ./bin/bk audit ${args[@]+"${args[@]}"}
+    fi
     need_workspace; need_script audit.sh; use_blood
     # Its scripts and its build folder are the workspace's
     [[ -z "$LOCKED" ]] || die "'bk audit' can't audit an app that takes BloodKit from Git yet."
@@ -733,7 +750,7 @@ case "$CMD" in
     -h|--help|help) help_for "${1:-}"; exit ;;
     --version) CMD=version ;;
     api|lint|new|dev|inspect|a11y|act|build|run|look|audit|archive|test|check|doctor|shaders|version|recipe|verify) ;;
-    mcp|plan|trace-dx|dx-report) ;;
+    mcp|plan|trace-dx|dx-report|ship|upgrade|scorecard|warmup) ;;
     *) misuse "there is no command '$CMD'." ;;
 esac
 if [[ "$CMD" == "check" ]]; then
@@ -749,7 +766,7 @@ if [[ "$CMD" == "check" ]]; then
 fi
 for ARG in "$@"; do
     case "$CMD:$ARG" in
-        test:--json|check:--json|doctor:--json)
+        test:--json|check:--json)
             exec /usr/bin/python3 -B "$BK_HOME/scripts/diagnostics.py" "$BK_HOME/bin/bk" "$CMD" "$@" ;;
     esac
     case "$ARG" in -h|--help) help_for "$CMD"; exit ;; esac
@@ -774,6 +791,18 @@ case "$CMD" in
         exec /usr/bin/python3 -S -B "$BK_HOME/scripts/bk_verify.py" "$@" ;;
     inspect|a11y|act) cmd_ctl "$CMD" "$@" ;;
     build|run|look|archive) cmd_build "$CMD" "$@" ;;
-    doctor|shaders|version) [[ $# -eq 0 ]] || misuse "it takes no arguments, but got '$1'." "$CMD"; "cmd_$CMD" ;;
+    doctor)
+        for arg in "$@"; do
+            case "$arg" in --fix|--offline|--json) ;; *) misuse "it takes no arguments except --fix, --offline and --json." doctor ;; esac
+        done
+        cmd_doctor "$@" ;;
+    upgrade|ship|warmup|scorecard)
+        export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
+        tool="bk_$CMD"
+        if [[ "$CMD" == scorecard ]]; then tool=grade_app; fi
+        if find_workspace; then export BK_COMMAND_ROOT="$ROOT"; fi
+        if [[ "$CMD" == warmup || "$CMD" == ship ]]; then cd "${ROOT:-$BK_HOME}"; fi
+        exec /usr/bin/python3 -B "$BK_HOME/scripts/$tool.py" "$@" ;;
+    shaders|version) [[ $# -eq 0 ]] || misuse "it takes no arguments, but got '$1'." "$CMD"; "cmd_$CMD" ;;
     *) "cmd_$CMD" "$@" ;;
 esac
