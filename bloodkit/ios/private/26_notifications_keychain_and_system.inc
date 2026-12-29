@@ -1,4 +1,6 @@
 
+#include "../../mac/bloodkit_notify.h"
+
 @interface BKIOSNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
 @end
 
@@ -21,7 +23,7 @@ static void bk_ios_flush_notifications(BkWindowSlot *slot, UNNotificationRespons
         [bk_recent_responses addObject:key];
         if (bk_recent_responses.count > 32) [bk_recent_responses removeObjectAtIndex:0];
         if ([tap.actionIdentifier isEqualToString:UNNotificationDismissActionIdentifier]) continue;
-        NSURL *url = bk_inbound_url(request.content.userInfo[@"url"]) ?: bk_inbound_url(request.identifier);
+        NSURL *url = bk_notify_response_url(tap);
         if (!url) {
             NSURLComponents *parts = [NSURLComponents componentsWithString:@"bloodkit://notification"];
             parts.queryItems = @[[NSURLQueryItem queryItemWithName:@"id" value:request.identifier],
@@ -36,14 +38,17 @@ static void bk_ios_flush_notifications(BkWindowSlot *slot, UNNotificationRespons
 @implementation BKIOSNotificationDelegate
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification
          withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completion {
-    completion(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList |
-               UNNotificationPresentationOptionSound | UNNotificationPresentationOptionBadge);
+    (void)center;
+    completion(bk_notify_presentation(notification));
 }
 
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response
          withCompletionHandler:(void (^)(void))completion {
     dispatch_async(dispatch_get_main_queue(), ^{
-        bk_ios_flush_notifications(bk_slot_get(g_primary_handle), response);
+        BkWindowSlot *slot = bk_slot_get(g_primary_handle);
+        bk_ios_flush_notifications(slot, response);
+        // A button or a reply leaves the app in the background, and iOS may suspend it again after `completion`
+        [slot->canvas runBackgroundTickForNews];
         completion();
     });
 }
@@ -54,6 +59,14 @@ static void bk_ios_install_notifications(void) {
     if (!NSBundle.mainBundle.bundleIdentifier) return;
     delegate = [BKIOSNotificationDelegate new];
     UNUserNotificationCenter.currentNotificationCenter.delegate = delegate;
+}
+
+uint32_t bk_open_notification_settings(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    [app openURL:[NSURL URLWithString:UIApplicationOpenNotificationSettingsURLString] options:@{} completionHandler:^(BOOL ok) {
+        if (!ok) [app openURL:[NSURL URLWithString:UIApplicationOpenSettingsURLString] options:@{} completionHandler:nil];
+    }];
+    return 1u;
 }
 
 uint32_t bk_notify(const uint8_t *title, size_t title_len, const uint8_t *body, size_t body_len) {
@@ -82,7 +95,7 @@ uint32_t bk_notify(const uint8_t *title, size_t title_len, const uint8_t *body, 
     }
 }
 
-static void bk_ios_push_notify_auth_event(uint64_t handle, uint32_t request_id, uint32_t granted) {
+static void bk_push_notify_auth_event(uint64_t handle, uint32_t request_id, uint32_t granted) {
     dispatch_async(dispatch_get_main_queue(), ^{
         BkWindowSlot *sl = bk_slot_get(handle);
         if (!sl) {
@@ -103,7 +116,7 @@ static void bk_ios_push_notify_auth_event(uint64_t handle, uint32_t request_id, 
 uint32_t bk_notify_request_auth(uint64_t handle, uint32_t request_id) {
     @autoreleasepool {
         if (![NSBundle mainBundle].bundleIdentifier) {
-            bk_ios_push_notify_auth_event(handle, request_id, 0u);
+            bk_push_notify_auth_event(handle, request_id, 0u);
             return 0u;
         }
         @try {
@@ -111,18 +124,16 @@ uint32_t bk_notify_request_auth(uint64_t handle, uint32_t request_id) {
             [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge)
                                   completionHandler:^(BOOL granted, NSError *err) {
                 (void)err;
-                bk_ios_push_notify_auth_event(handle, request_id, granted ? 1u : 0u);
+                bk_push_notify_auth_event(handle, request_id, granted ? 1u : 0u);
             }];
             return 1u;
         } @catch (NSException *ex) {
             (void)ex;
-            bk_ios_push_notify_auth_event(handle, request_id, 0u);
+            bk_push_notify_auth_event(handle, request_id, 0u);
             return 0u;
         }
     }
 }
-
-#include "../../mac/bloodkit_notify.h"
 
 uint32_t bk_notify_schedule(uint64_t handle, uint32_t request_id,
                             const uint8_t *key, size_t key_len,
@@ -132,14 +143,14 @@ uint32_t bk_notify_schedule(uint64_t handle, uint32_t request_id,
                             int32_t hour, int32_t minute) {
     @autoreleasepool {
         if (![NSBundle mainBundle].bundleIdentifier) {
-            bk_ios_push_notify_auth_event(handle, request_id, 0u);
+            bk_push_notify_auth_event(handle, request_id, 0u);
             return 0u;
         }
         NSString *kStr = (key && key_len > 0)
             ? [[NSString alloc] initWithBytes:key length:key_len encoding:NSUTF8StringEncoding]
             : [NSUUID UUID].UUIDString;
         if (!kStr) {
-            bk_ios_push_notify_auth_event(handle, request_id, 0u);
+            bk_push_notify_auth_event(handle, request_id, 0u);
             return 0u;
         }
         NSString *tStr = (title && title_len > 0)
@@ -172,28 +183,12 @@ uint32_t bk_notify_schedule(uint64_t handle, uint32_t request_id,
                 UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:kStr content:c trigger:trig];
                 bk_notify_ticket_finish(center, kStr, ticket, req);
             };
-            [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
-                if (settings.authorizationStatus == UNAuthorizationStatusDenied) {
-                    bk_notify_ticket_finish(center, kStr, ticket, nil);
-                    bk_ios_push_notify_auth_event(handle, request_id, 0u);
-                } else if (settings.authorizationStatus == UNAuthorizationStatusAuthorized ||
-                           settings.authorizationStatus == UNAuthorizationStatusProvisional) {
-                    enqueue();
-                } else {
-                    [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge)
-                                          completionHandler:^(BOOL granted, NSError *err) {
-                        (void)err;
-                        bk_ios_push_notify_auth_event(handle, request_id, granted ? 1u : 0u);
-                        if (granted) enqueue();
-                        else bk_notify_ticket_finish(center, kStr, ticket, nil);
-                    }];
-                }
-            }];
+            bk_notify_when_allowed(center, kStr, ticket, handle, request_id, enqueue);
             return 1u;
         } @catch (NSException *ex) {
             (void)ex;
             bk_notify_ticket_finish(center, kStr, ticket, nil);
-            bk_ios_push_notify_auth_event(handle, request_id, 0u);
+            bk_push_notify_auth_event(handle, request_id, 0u);
             return 0u;
         }
     }
@@ -206,12 +201,10 @@ void bk_notify_cancel(const uint8_t *key, size_t key_len) {
             UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
             if (!key || key_len == 0) {
                 bk_notify_ticket_cancel(center, nil);
-                [center removeAllDeliveredNotifications];
             } else {
                 NSString *kStr = [[NSString alloc] initWithBytes:key length:key_len encoding:NSUTF8StringEncoding];
                 if (kStr.length > 0) {
                     bk_notify_ticket_cancel(center, kStr);
-                    [center removeDeliveredNotificationsWithIdentifiers:@[kStr]];
                 }
             }
         } @catch (NSException *ex) {

@@ -110,16 +110,35 @@ void bk_share_show(uint64_t handle, float x_pt, float y_pt,
     }
 }
 
-/// Shows a notification also while the app is in front, where macOS by itself only keeps it to itself.
+#include "../bloodkit_notify.h"
+
+/// Brings the app forward, with the window it was used in last or a new one.
+static void bk_come_forward(void) {
+    [NSApp unhide:nil];
+    BkWindowSlot *slot = bk_front_slot();
+    if (slot->window) bk_window_focus(slot->handle);
+    else [g_app_delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:NO];
+}
+
+/// Shows a notification also while the app is in front, where macOS by itself only keeps it to itself, and opens what was clicked.
 @interface BKNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
 @end
 
 @implementation BKNotificationDelegate
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification
          withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
-    (void)center; (void)notification;
-    completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList |
-                      UNNotificationPresentationOptionSound | UNNotificationPresentationOptionBadge);
+    (void)center;
+    completionHandler(bk_notify_presentation(notification));
+}
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response
+         withCompletionHandler:(void (^)(void))completionHandler {
+    (void)center;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // A button with BK_NOTIFY_ACTION_OPENS_APP has macOS itself bring the app forward
+        if ([response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) bk_come_forward();
+        bk_slot_push_open_url(bk_front_slot(), bk_notify_response_url(response).absoluteString);
+        completionHandler();
+    });
 }
 @end
 
@@ -169,6 +188,12 @@ uint32_t bk_notify(const uint8_t *title, size_t title_len, const uint8_t *body, 
     }
 }
 
+uint32_t bk_open_notification_settings(void) {
+    NSString *page = @"x-apple.systempreferences:com.apple.Notifications-Settings.extension", *app = NSBundle.mainBundle.bundleIdentifier;
+    if (app) page = [page stringByAppendingFormat:@"?id=%@", app];
+    return [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:page]] ? 1u : 0u;
+}
+
 static void bk_push_notify_auth_event(uint64_t handle, uint32_t request_id, uint32_t granted) {
     dispatch_async(dispatch_get_main_queue(), ^{
         BkWindowSlot *sl = bk_slot_get(handle);
@@ -209,8 +234,6 @@ uint32_t bk_notify_request_auth(uint64_t handle, uint32_t request_id) {
         }
     }
 }
-
-#include "../bloodkit_notify.h"
 
 uint32_t bk_notify_schedule(uint64_t handle, uint32_t request_id,
                             const uint8_t *key, size_t key_len,
@@ -260,23 +283,7 @@ uint32_t bk_notify_schedule(uint64_t handle, uint32_t request_id,
                 UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:kStr content:c trigger:trig];
                 bk_notify_ticket_finish(center, kStr, ticket, req);
             };
-            [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
-                if (settings.authorizationStatus == UNAuthorizationStatusDenied) {
-                    bk_notify_ticket_finish(center, kStr, ticket, nil);
-                    bk_push_notify_auth_event(handle, request_id, 0u);
-                } else if (settings.authorizationStatus == UNAuthorizationStatusAuthorized ||
-                           settings.authorizationStatus == UNAuthorizationStatusProvisional) {
-                    enqueue();
-                } else {
-                    [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge)
-                                          completionHandler:^(BOOL granted, NSError *err) {
-                        (void)err;
-                        bk_push_notify_auth_event(handle, request_id, granted ? 1u : 0u);
-                        if (granted) enqueue();
-                        else bk_notify_ticket_finish(center, kStr, ticket, nil);
-                    }];
-                }
-            }];
+            bk_notify_when_allowed(center, kStr, ticket, handle, request_id, enqueue);
             return 1u;
         } @catch (NSException *ex) {
             (void)ex;

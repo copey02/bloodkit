@@ -348,12 +348,6 @@ static void bk_ios_track_scoped_url(uint64_t handle, NSURL *url);
 static void bk_ios_install_notifications(void);
 static void bk_ios_flush_notifications(BkWindowSlot *slot, UNNotificationResponse *response);
 
-static NSURL *bk_inbound_url(id value) {
-    if (![value isKindOfClass:NSString.class]) return nil;
-    NSURL *url = [NSURL URLWithString:value];
-    return url.scheme.length && !url.isFileURL ? url : nil;
-}
-
 static BOOL bk_deliver_url(BkWindowSlot *slot, NSURL *url) {
     if (!slot || !url.absoluteString.length) return NO;
     if (url.isFileURL) bk_ios_track_scoped_url(slot->handle, url);

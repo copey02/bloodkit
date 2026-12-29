@@ -896,6 +896,21 @@ uint32_t bk_notify_schedule(uint64_t handle, uint32_t request_id,
                             double fire_epoch_s, uint32_t daily_mode,
                             int32_t hour, int32_t minute);
 void     bk_notify_cancel(const uint8_t *key, size_t key_len);
+// A notification that opens `url` in the app (BK_EV_OPEN_URL), `after_s` seconds from now or at once with 0, with buttons that
+// open URLs of their own. What is typed into a reply is the last query item of its URL, `reply`. The same `key` replaces the
+// one before. Asks for permission as bk_notify_schedule does.
+enum { BK_NOTIFY_IS_QUIET = 1 }; // not shown while the app is in front
+enum { BK_NOTIFY_ACTION_REPLY = 1, BK_NOTIFY_ACTION_DESTRUCTIVE = 2, BK_NOTIFY_ACTION_OPENS_APP = 4 };
+typedef struct {
+    uint32_t flags;
+    uint32_t title_off, title_len, url_off, url_len;
+    uint32_t hint_off, hint_len; // the placeholder of a reply
+} BkNotifyAction;
+uint32_t bk_notify_open(uint64_t handle, uint32_t request_id, const uint8_t *key, size_t key_len,
+                        const uint8_t *title, size_t title_len, const uint8_t *body, size_t body_len,
+                        const uint8_t *url, size_t url_len, double after_s, uint32_t flags,
+                        const BkNotifyAction *actions, size_t action_count, const uint8_t *strings, size_t strings_len);
+uint32_t bk_open_notification_settings(void); // the app's own page in System Settings
 double   bk_wall_clock_seconds(void);
 // The user's region as data, so Blood can format dates and numbers in pure code. The order of the fields is in ui.blood (UiClock).
 uint32_t bk_clock_text(uint8_t *out_buf, size_t cap);
