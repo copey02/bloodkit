@@ -141,6 +141,7 @@
     NSMutableDictionary<NSNumber *, BKIOSHostedTextEntry *> *_hostedTextFields;
     uint32_t _pendingFocusFieldId;
     UIPanGestureRecognizer *_textScrollPan;
+    UILongPressGestureRecognizer *_textSelectPress; // selects in drawn text
     BOOL _textPanActive;
     uint32_t _textPanTouchId;
     CGPoint _textPanLastPt;

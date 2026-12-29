@@ -270,6 +270,7 @@ static NSUInteger bk_foreground_canvases;
     _textScrollPan.delaysTouchesEnded = NO;
     _textScrollPan.delegate = self;
     [self addGestureRecognizer:_textScrollPan];
+    [self addTextSelectPress];
 
     // Simultaneous Pinch recognizer (never cancels direct touches)
     UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(onPinch:)];
@@ -430,6 +431,7 @@ static NSUInteger bk_foreground_canvases;
     _textScrollPan.delaysTouchesEnded = NO;
     _textScrollPan.delegate = self;
     [self addGestureRecognizer:_textScrollPan];
+    [self addTextSelectPress];
 
     UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(onPinch:)];
     pinch.cancelsTouchesInView = NO;

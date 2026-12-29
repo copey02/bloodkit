@@ -1,0 +1,849 @@
+// Rich text blocks: `s.markdown`, `s.code` and `s.diff`, their options, and the cache of their layouts.
+// Laid out while `draw` runs, at the width the canvas really has, and drawn as canvas commands. `draw` can't ask the host how
+// wide a text is, so lines break by an estimate and the renderer sets the runs of a line one after the other by their real width.
+// Selecting, searching and drawing them is in ui_rich_text.blood.
+namespace bloodkit
+
+priv const UI_RICH_PAD: f32 = 12.0
+priv const UI_RICH_CELL_PAD: f32 = 10.0
+
+priv struct UiRichStyle {
+    width: f32
+    light: bool
+    touch: bool
+    sizing: UiTextSizing
+}
+
+priv fn ui_rich_style(at: UiStackStyle) -> UiRichStyle {
+    let body = (if at.touch { 17.0 } else { 13.0 }) * at.scale
+    let code = (if at.touch { 14.0 } else { 12.0 }) * at.scale
+    let sizing = UiTextSizing.body()
+    sizing.body_size = body
+    sizing.code_size = code
+    sizing.line_h = body * 1.4
+    sizing.code_line_h = code * 1.45
+    sizing.block_gap = body * 0.7
+    UiRichStyle { width: at.width, light: at.light, touch: at.touch, sizing: move sizing }
+}
+
+/// A block as it is laid out: what its canvas draws, and what can be selected in it.
+priv struct UiRichLayout {
+    cmds: Vec<UiCanvasDraw> = Vec.new()
+    text: str = ""
+    runs: Vec<UiRichRun> = Vec.new()
+    links: Vec<str> = Vec.new()
+    buttons: Vec<UiRichButton> = Vec.new()
+    label: str = ""
+    height: f32 = 0.0
+}
+
+/// How wide an ASCII character of SF Pro is, for a size of 1.
+priv fn ui_rich_em(b: u8) -> f32 {
+    if b == 32u8 { return 0.28 }
+    if b == 9u8 { return 1.12 }
+    // i j l I ' ! . , : ; |
+    if b == 105u8 || b == 106u8 || b == 108u8 || b == 73u8 || b == 39u8 || b == 33u8 || b == 46u8 || b == 44u8 || b == 58u8 || b == 59u8 || b == 124u8 { return 0.3 }
+    // f r t ( ) [ ] { } / \ " `
+    if b == 102u8 || b == 114u8 || b == 116u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 47u8 || b == 92u8 || b == 34u8 || b == 96u8 { return 0.4 }
+    if b == 109u8 || b == 77u8 { return 0.9 } // m M
+    if b == 87u8 || b == 64u8 { return 1.0 } // W @
+    if b == 119u8 || b == 37u8 { return 0.84 } // w %
+    if b == 67u8 || b == 68u8 || b == 71u8 || b == 72u8 || b == 78u8 || b == 79u8 || b == 81u8 || b == 85u8 { return 0.78 } // C D G H N O Q U
+    if b >= 65u8 && b <= 90u8 { return 0.69 }
+    if b >= 48u8 && b <= 57u8 { return 0.65 }
+    if b >= 97u8 && b <= 122u8 { return 0.6 }
+    0.66
+}
+
+/// `ui_text_measure_approx` with the widths of the letters, so that a line seldom ends early and never past the edge.
+priv fn ui_rich_measure(s: str, size: f32, weight: u16, font: u8) -> f32 {
+    let em: f32 = 0.0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 128u8 && b < 192u8 { continue } // inside a character
+        em = em + if b >= 240u8 { 1.4 } else if b >= 226u8 { 1.02 } else if font == UI_FONT_MONO { if b == 9u8 { 2.48 } else { 0.62 } } else if b >= 128u8 { 0.7 } else { ui_rich_em(b) }
+    }
+    em * size * (if font != UI_FONT_MONO && weight >= 600u16 { 1.06 } else { 1.0 })
+}
+
+priv fn ui_rich_tint(sp: UiTextSpan, light: bool) -> UiTint {
+    let named: UiTint = match sp.token {
+        UI_TOK_KEYWORD => .Pink,
+        UI_TOK_TYPE => .Teal,
+        UI_TOK_STRING => .Red,
+        UI_TOK_NUMBER => .Indigo,
+        UI_TOK_FUNC => .Purple,
+        UI_TOK_META => .Orange,
+        UI_TOK_VAR => .Teal,
+        UI_TOK_ADD => .Green,
+        UI_TOK_DEL => .Red,
+        UI_TOK_HEADING => .Indigo,
+        UI_TOK_COMMENT => return .Gray,
+        UI_TOK_LINK => return .Accent,
+        _ => match sp.ink {
+            UI_INK_LINK => return .Accent,
+            UI_INK_MUTED => return .Gray,
+            UI_INK_FAINT => return .Gray,
+            // The changed lines of a diff stand on a band of their own colour, which takes contrast from the usual accent
+            UI_INK_GREEN => return .Custom(ui_accent(.Green, light, true)),
+            UI_INK_RED => return .Custom(ui_accent(.Red, light, true)),
+            _ => return .Default,
+        },
+    }
+    .Custom(ui_accent(named, light, false)) // the system colours are too light for small text
+}
+
+/// Whether two runs of a line can be drawn as one. A layout has a run for every word.
+priv fn ui_rich_same(a: UiTextSpan, b: UiTextSpan) -> bool {
+    a.size == b.size && a.weight == b.weight && a.font == b.font && a.ink == b.ink && a.token == b.token && a.style == b.style && a.link == b.link && a.flags == b.flags
+}
+
+priv fn ui_rich_cmd(mut out: Vec<UiCanvasDraw>, kind: u32, x: f32, y: f32, w: f32, h: f32, radius: f32, tint: UiTint) {
+    out.push(UiCanvasDraw { kind, x, y, w, h, radius, stroke: 0.0, font_size: 0.0, weight: 400u32, tint, text: "" })
+}
+
+/// Draws laid-out lines with their top left at `(x, y)`; `chips` puts inline code on a chip. A cell of a table has a width
+/// to align its lines in (`align`: 0 leading, 1 centre, 2 trailing). `base` is where their text begins in the block's.
+priv fn ui_rich_lines(mut out: UiRichLayout, base: u64, spans: [UiTextSpan], lines: [UiTextLine], x: f32, y: f32, align: u8, w: f32, chips: bool, light: bool) {
+    for li in 0..lines.len() {
+        let first = lines[li].span_first.to_u64()
+        let end = first + lines[li].span_count.to_u64()
+        let tallest: f32 = 0.0
+        let line_w: f32 = 0.0
+        for i in first..end {
+            tallest = fmax_f32(tallest, spans[i].size)
+            line_w = line_w + spans[i].w
+        }
+        let top = y + lines[li].y + (lines[li].h - tallest * 1.3) * 0.5
+        let at = x + (if align == 1u8 { (w - line_w) * 0.5 } else if align == 2u8 { w - line_w } else { 0.0 })
+        let i = first
+        while i < end {
+            let sp = spans[i].clone()
+            let text = sp.text.clone()
+            let run_w = sp.w
+            let len = sp.plain_len
+            let j = i + 1u64
+            while j < end && ui_rich_same(sp, spans[j]) && spans[j].plain_off == sp.plain_off + len {
+                len = len + spans[j].plain_len
+                text.push(spans[j].text)
+                run_w = run_w + spans[j].w
+                j = j + 1u64
+            }
+            if len > 0u32 {
+                out.runs.push(UiRichRun {
+                    cmd: out.cmds.len().to_u32(), off: base.to_u32() + sp.plain_off, len, link: sp.link, y: y + lines[li].y, h: lines[li].h,
+                })
+            }
+            out.cmds.push(UiCanvasDraw {
+                kind: if i == first { UI_CV_TEXT } else { UI_CV_TEXT_FLOW },
+                x: at, y: top + tallest - sp.size, w: run_w, h: 0.0, // on one baseline
+                radius: if chips && (sp.style & MD_CODE) != 0u32 { 4.0 } else { 0.0 },
+                stroke: if (sp.style & MD_STRIKE) != 0u32 { fmax_f32(1.0, sp.size * 0.06) } else { 0.0 },
+                font_size: sp.size, weight: sp.weight.to_u32(), tint: ui_rich_tint(sp, light), text: text.replace("\t", "    "),
+                mono: sp.font == UI_FONT_MONO, italic: sp.font == UI_FONT_ITALIC, underline: (sp.style & MD_LINK) != 0u32,
+            })
+            at = at + run_w
+            i = j
+        }
+    }
+}
+
+/// Inline Markdown wrapped to `width`. A line break in the source is a space, and one after two spaces starts a line.
+priv fn ui_rich_inline(doc: MdDoc, spans: [MdSpan], width: f32, size: f32, weight: u16, st: UiRichStyle) -> UiTextLayout {
+    let sizing = st.sizing.clone()
+    sizing.line_h = size * 1.4
+    let b = ui_builder_new(width, sizing)
+    let kind = MdBlock { kind: MD_BLOCK_PARAGRAPH }
+    for i in 0..spans.len() {
+        let sp = spans[i].clone()
+        let text = doc.text[sp.off..(sp.off + sp.len)].clone()
+        let before = if i > 0u64 { spans[i - 1u64].off + spans[i - 1u64].len } else { 0u64 }
+        let breaks = i > 0u64 && before < doc.text.len() && doc.text.byte(before) == 10u8 && sp.off > before
+        if breaks && doc.text[0u64..before].ends_with("  ") {
+            ui_builder_newline(mut b)
+        } else if breaks && !doc.text[0u64..before].ends_with(" ") {
+            ui_builder_add_run(mut b, UiStyleRun.new(" ", UI_NO_SRC, 0u32, size), ui_rich_measure)
+        }
+        if i == 0u64 || breaks {
+            let lead = 0u64
+            while lead < text.len() && (text.byte(lead) == 32u8 || text.byte(lead) == 9u8) { lead = lead + 1u64 }
+            text = text[lead..text.len()].clone()
+        }
+        let run = UiStyleRun.new(text, UI_NO_SRC, 0u32, if (sp.style & MD_CODE) != 0u32 { size * 0.9 } else { size })
+        run.style = sp.style
+        run.link = sp.link
+        run.ink = md_span_ink(kind, sp.style)
+        run.font = md_span_font(kind, sp.style)
+        run.weight = if (sp.style & MD_BOLD) != 0u32 { 700u16 } else { weight }
+        ui_builder_add_run(mut b, run, ui_rich_measure)
+    }
+    ui_builder_finish(move b, 0u64)
+}
+
+/// Draws a table and returns its height. Columns share the width; those too wide for it wrap.
+priv fn ui_rich_table(mut out: UiRichLayout, doc: MdDoc, rows: [MdRow], y: f32, st: UiRichStyle) -> f32 {
+    let size = st.sizing.body_size * 0.94
+    let ideal: Vec<f32> = Vec.new()
+    let least: Vec<f32> = Vec.new()
+    for r in 0..rows.len() {
+        for c in 0..rows[r].cells.len() {
+            if c == ideal.len() { ideal.push(0.0); least.push(0.0) }
+            let cell = ui_rich_inline(doc, rows[r].cells[c].spans.view_of(), 100000.0, size, if r == 0u64 { 600u16 } else { 400u16 }, st)
+            let w = 2.0 * UI_RICH_CELL_PAD
+            for sp in cell.spans { w = w + sp.w }
+            ideal[c] = fmax_f32(ideal[c], w)
+            least[c] = fmin_f32(ideal[c], size * 3.0 + 2.0 * UI_RICH_CELL_PAD)
+        }
+    }
+    let cols = ideal.len()
+    if cols == 0u64 { return 0.0 }
+    let widths = ui_button_row_widths(ideal.view_of(), least.view_of(), 0.0, st.width)
+    let sum: f32 = 0.0
+    for w in widths { sum = sum + w }
+    let spare = fmax_f32(0.0, st.width - sum) / cols.to_f32()
+    let card = out.cmds.len()
+    ui_rich_cmd(mut out.cmds, UI_CV_CARD, 0.0, y, st.width, 0.0, 8.0, .Default)
+    let at = y
+    for r in 0..rows.len() {
+        if r > 0u64 { out.text.push("\n"); ui_rich_cmd(mut out.cmds, UI_CV_DIVIDER, 0.0, at, st.width, 1.0, 0.0, .Gray) }
+        let row_h = size * 1.4
+        let x: f32 = 0.0
+        for c in 0..rows[r].cells.len() {
+            let w = widths[c] + spare
+            if c > 0u64 { out.text.push("\t") }
+            let cell = ui_rich_inline(doc, rows[r].cells[c].spans.view_of(), w - 2.0 * UI_RICH_CELL_PAD, size, if r == 0u64 { 600u16 } else { 400u16 }, st)
+            let base = out.text.len()
+            out.text.push(cell.plain)
+            ui_rich_lines(mut out, base, cell.spans.view_of(), cell.lines.view_of(), x + UI_RICH_CELL_PAD, at + 7.0, rows[r].cells[c].align, w - 2.0 * UI_RICH_CELL_PAD, true, st.light)
+            row_h = fmax_f32(row_h, cell.h)
+            x = x + w
+        }
+        at = at + row_h + 14.0
+    }
+    out.cmds[card].h = at - y
+    at - y
+}
+
+/// How high the row with the Copy button is. Under a finger it has the 44 points of Apple's guidelines.
+priv fn ui_rich_bar_h(st: UiRichStyle) -> f32 { if st.touch { 44.0 } else { fmax_f32(28.0, st.sizing.code_size * 1.3 + 12.0) } }
+
+/// Reserves the room of a Copy button that ends at `right`. Its symbol is drawn later, as it turns into a checkmark.
+priv fn ui_rich_copy(mut out: UiRichLayout, right: f32, y: f32, h: f32, label: str, value: str) {
+    let w = fmax_f32(h, 28.0)
+    out.buttons.push(UiRichButton { kind: UI_RICH_COPY, x: right - w, y, w, h, label: label.clone(), value: value.clone() })
+}
+
+/// The row at the top of a code block with its language and the Copy button. Returns its height.
+priv fn ui_rich_code_bar(mut out: UiRichLayout, lang: str, source: str, y: f32, st: UiRichStyle) -> f32 {
+    let h = ui_rich_bar_h(st)
+    if lang.len() > 0u64 {
+        let size = st.sizing.code_size * 0.92
+        ui_rich_cmd(mut out.cmds, UI_CV_TEXT_FIT, UI_RICH_PAD, y + (h - size * 1.3) * 0.5, fmax_f32(st.width - 2.0 * UI_RICH_PAD - fmax_f32(h, 28.0), 1.0), 0.0, 0.0, .Gray)
+        let n = out.cmds.len() - 1u64
+        out.cmds[n].font_size = size
+        out.cmds[n].text = lang.clone()
+    }
+    ui_rich_copy(mut out, st.width - 2.0, y, h, "Copy code", source)
+    h
+}
+
+/// Lays Markdown out from the top left. Returns its height.
+priv fn ui_rich_markdown(doc: MdDoc, st: UiRichStyle, code_copy: bool, mut out: UiRichLayout) -> f32 {
+    let body = st.sizing.body_size
+    let code = st.sizing.clone()
+    code.line_h = st.sizing.code_line_h
+    let lexer: Option<HlLexer> = .None
+    let y: f32 = 0.0
+    let above = 0u32
+    for bi in 0..doc.blocks.len() {
+        let b = doc.blocks[bi].clone()
+        if bi > 0u64 {
+            // What is copied has the items of a list on lines of their own, and a blank line between other blocks
+            out.text.push(if above == MD_BLOCK_ITEM && b.kind == MD_BLOCK_ITEM { "\n" } else { "\n\n" })
+            y = y + body * (if above == MD_BLOCK_HEADING || (above == MD_BLOCK_ITEM && b.kind == MD_BLOCK_ITEM) { 0.35 } else if b.kind == MD_BLOCK_HEADING { 1.2 } else { 0.75 })
+        }
+        above = b.kind
+        if b.kind == MD_BLOCK_CODE {
+            let card = out.cmds.len()
+            ui_rich_cmd(mut out.cmds, UI_CV_CARD, 0.0, y, st.width, 0.0, 8.0, .Default)
+            let parts: Vec<MdBlockLayout> = Vec.new()
+            md_push_block(mut lexer, doc, b, st.width - 2.0 * UI_RICH_PAD, code, ui_rich_measure, [], mut parts)
+            let start = out.text.len()
+            for p in parts { out.text.push(p.plain) }
+            let bar: f32 = 0.0
+            if code_copy {
+                let source = out.text[start..out.text.len()].clone()
+                bar = ui_rich_code_bar(mut out, md_code_lang(doc, b), source, y, st)
+            }
+            let h = if bar > 0.0 { bar } else { UI_RICH_PAD }
+            for p in parts {
+                let base = start
+                start = start + p.plain.len()
+                ui_rich_lines(mut out, base, p.spans.view_of(), p.lines.view_of(), UI_RICH_PAD, y + h, 0u8, 0.0, false, st.light)
+                h = h + p.h
+            }
+            out.cmds[card].h = fmax_f32(h, fmax_f32(bar, UI_RICH_PAD) + code.line_h) + UI_RICH_PAD
+            y = y + out.cmds[card].h
+        } else if b.kind == MD_BLOCK_TABLE {
+            y = y + ui_rich_table(mut out, doc, b.rows.view_of(), y, st)
+        } else if b.kind == MD_BLOCK_RULE {
+            ui_rich_cmd(mut out.cmds, UI_CV_DIVIDER, 0.0, y, st.width, 1.0, 0.0, .Gray)
+            y = y + 1.0
+        } else {
+            let x: f32 = 0.0
+            if b.kind == MD_BLOCK_QUOTE { x = body }
+            if b.kind == MD_BLOCK_ITEM {
+                // The text hangs beside its bullet or number
+                let marker = if b.marker == "-" || b.marker == "*" || b.marker == "+" { "•" } else { b.marker.clone() }
+                let left = fmin_f32(b.depth.to_f32(), 6.0) * body
+                x = left + fmax_f32(body * 1.2, ui_rich_measure(marker, body, 400u16, UI_FONT_PROPORTIONAL) + body * 0.35)
+                ui_rich_cmd(mut out.cmds, UI_CV_TEXT, left, y + body * 0.05, 0.0, 0.0, 0.0, .Gray)
+                let n = out.cmds.len() - 1u64
+                out.cmds[n].font_size = body
+                // The marker can't be selected, but it is copied along with its item
+                for _ in 0u16..b.depth { out.text.push("  ") }
+                out.text.push(marker)
+                out.text.push(" ")
+                out.cmds[n].text = move marker
+            }
+            let size = if b.kind == MD_BLOCK_HEADING { md_span_size(b, 0u32, st.sizing) } else { body }
+            let text = ui_rich_inline(doc, b.spans.view_of(), fmax_f32(st.width - x, size), size, if b.kind == MD_BLOCK_HEADING { 700u16 } else { 400u16 }, st)
+            if b.kind == MD_BLOCK_QUOTE { ui_rich_cmd(mut out.cmds, UI_CV_RECT, 0.0, y, 3.0, text.h, 1.5, .Accent) }
+            let base = out.text.len()
+            out.text.push(text.plain)
+            ui_rich_lines(mut out, base, text.spans.view_of(), text.lines.view_of(), x, y, 0u8, 0.0, true, st.light)
+            y = y + fmax_f32(text.h, size * 1.4)
+        }
+    }
+    y
+}
+
+/// The language a fence names, "" for none.
+priv fn md_code_lang(doc: MdDoc, b: MdBlock) -> str {
+    let end = b.lang_off
+    let stop = std.num.min(b.lang_off + b.lang_len, doc.src.len())
+    while end < stop && doc.src.byte(end) != 32u8 && doc.src.byte(end) != 123u8 { end = end + 1u64 } // "swift {1,3}"
+    if end > b.lang_off { doc.src[b.lang_off..end].clone() } else { "" }
+}
+
+/// Code in a card, with the colours of its language. Returns its height.
+priv fn ui_rich_code(lang: str, source: str, copy: bool, st: UiRichStyle, mut out: UiRichLayout) -> f32 {
+    let lexer = HlLexer.new()
+    let text = if source.ends_with("\n") { source[0u64..(source.len() - 1u64)].clone() } else { source.clone() }
+    let doc = HlDoc.open(lexer, text, lexer.lang_for(lang))
+    let l = doc.layout(0u64, doc.line_count(), st.width - 2.0 * UI_RICH_PAD, true, st.sizing, ui_rich_measure)
+    ui_rich_cmd(mut out.cmds, UI_CV_CARD, 0.0, 0.0, st.width, 0.0, 8.0, .Default)
+    let top = if copy { ui_rich_code_bar(mut out, lang, source, 0.0, st) } else { UI_RICH_PAD }
+    out.text.push(l.plain)
+    ui_rich_lines(mut out, 0u64, l.spans.view_of(), l.lines.view_of(), UI_RICH_PAD, top, 0u8, 0.0, false, st.light)
+    out.cmds[0].h = top + fmax_f32(l.h, st.sizing.code_line_h) + UI_RICH_PAD
+    out.cmds[0].h
+}
+
+/// The file a patch changes, or how many there are.
+priv fn ui_rich_diff_name(patch: str) -> str {
+    let name = ""
+    let old = ""
+    let files = 0u64
+    let i = 0u64
+    let body = 0u64 // lines of a hunk still to come: one of them may begin with "+++ " as well
+    while i < patch.len() {
+        let end = i
+        while end < patch.len() && patch.byte(end) != 10u8 { end = end + 1u64 }
+        let line = patch[i..end].trim_end().clone()
+        i = end + 1u64
+        if line.starts_with("@@ ") { body = 1u64; continue }
+        if line.starts_with("diff --git ") { body = 0u64; continue }
+        let is_old = line.starts_with("--- ")
+        if is_old && (body == 0u64 || patch[i..patch.len()].starts_with("+++ ")) { old = line[4u64..line.len()].clone(); body = 0u64; continue }
+        if body != 0u64 || !line.starts_with("+++ ") { continue }
+        files = files + 1u64
+        name = line[4u64..line.len()].clone()
+        if name == "/dev/null" { name = old.clone() }
+        if ui_index_of(name, 9u8) is .Some(tab) { name = name[0u64..tab].clone() } // a time stamp follows
+        if name.starts_with("a/") || name.starts_with("b/") { name = name[2u64..name.len()].clone() }
+    }
+    if files > 1u64 { "${files} files" } else if name.len() > 0u64 { name } else { "Changes" }
+}
+
+priv fn ui_index_of(s: str, b: u8) -> Option<u64> {
+    for i in 0..s.len() { if s.byte(i) == b { return .Some(i) } }
+    .None
+}
+
+/// The header of a diff: whether it is open, its file, and how many lines were added and removed. Returns its height.
+priv fn ui_rich_diff_head(mut out: UiRichLayout, doc: DiffDoc, o: DiffOptions, open: bool, st: UiRichStyle) -> f32 {
+    let size = st.sizing.body_size
+    let h = fmax_f32(if st.touch { 44.0 } else { 32.0 }, size * 1.4 + 12.0)
+    let y = (h - size * 1.3) * 0.5
+    let left = UI_RICH_PAD
+    if o.collapsible {
+        ui_rich_cmd(mut out.cmds, UI_CV_SYMBOL, left + size * 0.4, h * 0.5, 0.0, 0.0, 0.0, .Gray)
+        let n = out.cmds.len() - 1u64
+        out.cmds[n].text = if open { "chevron.down" } else { "chevron.right" }
+        out.cmds[n].font_size = size * 0.75
+        out.cmds[n].weight = 600u32
+        left = left + size * 1.3
+    }
+    let right = st.width - UI_RICH_PAD
+    if o.copy_button { right = st.width - 2.0 - h - 4.0 }
+    let toggle_w = if o.copy_button { right } else { st.width }
+    // Both counts always show, in the darker or lighter green and red that read well as small text
+    for gone in [true, false] {
+        let count = if gone { "-${doc.dels}" } else { "+${doc.adds}" }
+        ui_rich_cmd(mut out.cmds, UI_CV_TEXT_RIGHT, right, y, 0.0, 0.0, 0.0, .Custom(ui_accent(if gone { .Red } else { .Green }, st.light, true)))
+        let n = out.cmds.len() - 1u64
+        out.cmds[n].font_size = size
+        out.cmds[n].weight = 600u32
+        right = right - ui_rich_measure(count, size, 600u16, UI_FONT_PROPORTIONAL) - size * 0.5
+        out.cmds[n].text = move count
+    }
+    let name = if o.path.len() > 0u64 { o.path.clone() } else { ui_rich_diff_name(doc.patch) }
+    ui_rich_cmd(mut out.cmds, UI_CV_TEXT_FIT, left, y, fmax_f32(right - left, 1.0), 0.0, 0.0, .Default)
+    let n = out.cmds.len() - 1u64
+    out.cmds[n].font_size = size
+    out.cmds[n].weight = 600u32
+    out.cmds[n].text = name.clone()
+    if o.collapsible {
+        out.buttons.push(UiRichButton {
+            kind: UI_RICH_TOGGLE, x: 0.0, y: 0.0, w: toggle_w, h,
+            label: "${name}, ${doc.adds} added, ${doc.dels} removed", value: if open { "Expanded" } else { "Collapsed" },
+        })
+    }
+    if o.copy_button { ui_rich_copy(mut out, st.width - 2.0, 0.0, h, "Copy diff", doc.patch) }
+    h
+}
+
+/// A unified diff in a card, each changed line on a band of its colour. Returns its height.
+priv fn ui_rich_diff(doc: DiffDoc, o: DiffOptions, open: bool, st: UiRichStyle, mut out: UiRichLayout) -> f32 {
+    ui_rich_cmd(mut out.cmds, UI_CV_CARD, 0.0, 0.0, st.width, 0.0, 8.0, .Default)
+    let head: f32 = if o.header { ui_rich_diff_head(mut out, doc, o, open, st) } else { 0.0 }
+    if !open {
+        out.cmds[0].h = head
+        return head
+    }
+    if head > 0.0 { ui_rich_cmd(mut out.cmds, UI_CV_DIVIDER, 0.0, head, st.width, 1.0, 0.0, .Gray) }
+    let code = st.sizing.clone()
+    code.line_h = st.sizing.code_line_h
+    let l = diff_layout(doc, st.width - 2.0 * UI_RICH_PAD, code, ui_rich_measure)
+    let top = head + UI_RICH_PAD
+    out.cmds[0].h = top + fmax_f32(l.h, code.line_h) + UI_RICH_PAD
+    for b in l.boxes {
+        let col = ui_accent(if b.fill == UI_FILL_ADDED { .Green } else if b.fill == UI_FILL_GONE { .Red } else { .Gray }, st.light, false)
+        ui_rich_cmd(mut out.cmds, UI_CV_RECT, 0.0, top + b.r.y, st.width, b.r.h, 0.0, .Custom(color_with_alpha(col, if st.light { 0.1 } else { 0.18 })))
+    }
+    out.text.push(l.plain)
+    ui_rich_lines(mut out, 0u64, l.spans.view_of(), l.lines.view_of(), UI_RICH_PAD, top, 0u8, 0.0, false, st.light)
+    out.cmds[0].h
+}
+
+// --- Options ---
+
+/// Options of `s.markdown_ex` and `s.markdown_links`. Each `with_` takes the options and gives them back:
+/// `MarkdownOptions.new().with_streaming(true).with_copy_button(true)`.
+@derive(Eq)
+pub struct MarkdownOptions {
+    /// The text is still being written: marks that aren't closed yet are drawn as if they were
+    pub streaming: bool = false
+    /// A Copy button under the text, for all of its Markdown
+    pub copy_button: bool = false
+    /// A row on each code block with its language and a Copy button
+    pub code_copy: bool = true
+}
+
+pub fn MarkdownOptions.new() -> MarkdownOptions { MarkdownOptions {} }
+/// While an answer streams in. Turn it off with the last piece, so that a lone `*` shows again.
+pub fn MarkdownOptions.with_streaming(move o: MarkdownOptions, on: bool) -> MarkdownOptions { o.streaming = on; o }
+/// A Copy button under the text, for all of its Markdown.
+pub fn MarkdownOptions.with_copy_button(move o: MarkdownOptions, on: bool) -> MarkdownOptions { o.copy_button = on; o }
+/// The Copy button of each code block. On by default.
+pub fn MarkdownOptions.with_code_copy(move o: MarkdownOptions, on: bool) -> MarkdownOptions { o.code_copy = on; o }
+
+/// Options of `s.code_ex`.
+@derive(Eq)
+pub struct CodeOptions {
+    /// A row above the code with its language and a Copy button
+    pub copy_button: bool = true
+}
+
+pub fn CodeOptions.new() -> CodeOptions { CodeOptions {} }
+pub fn CodeOptions.with_copy_button(move o: CodeOptions, on: bool) -> CodeOptions { o.copy_button = on; o }
+
+/// Options of `s.diff_ex`.
+@derive(Eq)
+pub struct DiffOptions {
+    /// A row above the changes with the file and how many lines were added and removed
+    pub header: bool = true
+    /// A click on the header opens and closes the diff
+    pub collapsible: bool = true
+    /// The name in the header, "" for the one in the patch
+    pub path: str = ""
+    /// A Copy button in the header, for the whole patch
+    pub copy_button: bool = false
+    /// The most lines it shows
+    pub max_lines: u64 = DIFF_DEFAULT_MAX_LINES
+}
+
+pub fn DiffOptions.new() -> DiffOptions { DiffOptions {} }
+pub fn DiffOptions.with_header(move o: DiffOptions, on: bool) -> DiffOptions { o.header = on; o }
+pub fn DiffOptions.with_collapsible(move o: DiffOptions, on: bool) -> DiffOptions { o.collapsible = on; o }
+pub fn DiffOptions.with_path(move o: DiffOptions, path: str) -> DiffOptions { o.path = path.clone(); o }
+pub fn DiffOptions.with_copy_button(move o: DiffOptions, on: bool) -> DiffOptions { o.copy_button = on; o }
+pub fn DiffOptions.with_max_lines(move o: DiffOptions, lines: u64) -> DiffOptions { o.max_lines = lines; o }
+
+// --- The cache ---
+// `draw` runs for every frame that something changes in, and an app with 200 messages declares all of them each time. A block
+// whose text, width and look are what they were is not parsed or laid out again. Each window has a cache of its own. It is
+// a plain value, which the window gives its `App` for a `draw` and each scope hands on to the one inside of it.
+
+priv const UI_RICH_CACHE_ENTRIES: u64 = 1500u64
+priv const UI_RICH_CACHE_BYTES: u64 = 24u64 * 1024u64 * 1024u64
+priv const UI_RICH_SLOTS: u64 = 4096u64
+
+priv const UI_RICH_KIND_MARKDOWN: u32 = 1u32
+priv const UI_RICH_KIND_CODE: u32 = 2u32
+priv const UI_RICH_KIND_DIFF: u32 = 3u32
+
+priv struct UiRichEntry {
+    key: UiLayoutKey
+    rev: u64
+    /// Compared as well: two texts can have the same hash
+    source: str
+    extra: str
+    layout: UiRichLayout
+    bytes: u64
+    tick: u64
+    /// The matches of the last search, which most frames ask for again
+    query: str = ""
+    hits: Vec<UiRichHit> = Vec.new()
+}
+
+pub struct UiRichCache {
+    /// Off in an `App` made by hand, as in a test: then every block is laid out anew
+    on: bool = false
+    entries: Vec<UiRichEntry> = Vec.new()
+    slots: Vec<u32> = Vec.new() // the entry's index and 1, or 0
+    bytes: u64 = 0u64
+    tick: u64 = 0u64
+    max_entries: u64 = UI_RICH_CACHE_ENTRIES
+    max_bytes: u64 = UI_RICH_CACHE_BYTES
+    hits: u64 = 0u64
+    misses: u64 = 0u64
+    evictions: u64 = 0u64
+}
+
+/// How a window's cache of rich text layouts is doing.
+@derive(Eq, Copy)
+pub struct UiRichCacheStats {
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub evictions: u64 = 0u64
+    pub entries: u64 = 0u64
+    pub bytes: u64 = 0u64
+}
+
+priv fn ui_rich_reslot(mut c: UiRichCache) {
+    c.slots.clear()
+    for _ in 0..UI_RICH_SLOTS { c.slots.push(0u32) }
+    for i in 0..c.entries.len() { ui_rich_slot(mut c, i) }
+}
+
+priv fn ui_rich_slot(mut c: UiRichCache, i: u64) {
+    let s = c.entries[i].key.content_rev & (UI_RICH_SLOTS - 1u64)
+    while c.slots[s] != 0u32 { s = (s + 1u64) & (UI_RICH_SLOTS - 1u64) }
+    c.slots[s] = i.to_u32() + 1u32
+}
+
+/// A cache for the layouts of rich blocks, for `App.rich`. It holds at most `max_entries` layouts and
+/// `max_bytes` of text and drawing, and lets go of what was used longest ago.
+pub fn ui_rich_cache_new(max_entries: u64 = UI_RICH_CACHE_ENTRIES, max_bytes: u64 = UI_RICH_CACHE_BYTES) -> UiRichCache {
+    let c = UiRichCache { on: true }
+    // Half of the slots stay empty, so that a search for an entry ends soon
+    c.max_entries = std.num.max(std.num.min(max_entries, UI_RICH_SLOTS / 2u64), 1u64)
+    c.max_bytes = max_bytes
+    ui_rich_reslot(mut c)
+    c
+}
+
+pub fn ui_rich_cache_stats(c: UiRichCache) -> UiRichCacheStats {
+    UiRichCacheStats { hits: c.hits, misses: c.misses, evictions: c.evictions, entries: c.entries.len(), bytes: c.bytes }
+}
+
+priv fn ui_rich_key(kind: u32, source: str, extra: str, flags: u32, st: UiRichStyle) -> UiLayoutKey {
+    let look = flags | (if st.light { 0x10000u32 } else { 0u32 }) | (if st.touch { 0x20000u32 } else { 0u32 })
+    // The text size is in the size of the letters
+    UiLayoutKey.new(kind.to_u64(), ui_fnv1a64_add(ui_fnv1a64(source), extra), st.width, st.sizing.body_size, look, 0u32)
+}
+
+/// Names a layout in the frames that show it. 0 is no layout.
+priv fn ui_rich_rev(k: UiLayoutKey) -> u64 {
+    let h = ui_key_hash(k)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn ui_rich_locate(c: UiRichCache, key: UiLayoutKey, source: str, extra: str) -> Option<u64> {
+    let s = key.content_rev & (UI_RICH_SLOTS - 1u64)
+    while c.slots[s] != 0u32 {
+        let i = c.slots[s].to_u64() - 1u64
+        if c.entries[i].key == key && c.entries[i].source == source && c.entries[i].extra == extra { return .Some(i) }
+        s = (s + 1u64) & (UI_RICH_SLOTS - 1u64)
+    }
+    .None
+}
+
+priv fn ui_rich_cached(mut c: UiRichCache, key: UiLayoutKey, source: str, extra: str) -> Option<UiRichLayout> {
+    if !c.on { return .None }
+    let .Some(i) = ui_rich_locate(c, key, source, extra) else { c.misses = c.misses + 1u64; return .None }
+    c.tick = c.tick + 1u64
+    c.hits = c.hits + 1u64
+    c.entries[i].tick = c.tick
+    .Some(c.entries[i].layout.clone())
+}
+
+priv fn ui_rich_bytes(l: UiRichLayout) -> u64 {
+    let n = l.text.len() + l.label.len() + 256u64 + l.runs.len() * 24u64
+    for cmd in l.cmds.view_of() { n = n + 112u64 + cmd.text.len() }
+    for b in l.buttons.view_of() { n = n + 96u64 + b.value.len() }
+    n
+}
+
+priv fn ui_rich_store(mut c: UiRichCache, key: UiLayoutKey, source: str, extra: str, layout: UiRichLayout) {
+    if !c.on { return }
+    let bytes = ui_rich_bytes(layout) + source.len()
+    c.tick = c.tick + 1u64
+    c.entries.push(UiRichEntry { rev: ui_rich_rev(key), key, source: source.clone(), extra: extra.clone(), layout: layout.clone(), bytes, tick: c.tick })
+    c.bytes = c.bytes + bytes
+    let dropped = false
+    while c.entries.len() > 1u64 && (c.entries.len() > c.max_entries || c.bytes > c.max_bytes) {
+        let oldest = 0u64
+        for i in 1u64..c.entries.len() { if c.entries[i].tick < c.entries[oldest].tick { oldest = i } }
+        c.bytes = c.bytes - c.entries[oldest].bytes
+        try { let _ = c.entries.swap_remove(oldest)? } catch { std.NotFound { .. } => () }
+        c.evictions = c.evictions + 1u64
+        dropped = true
+    }
+    if dropped { ui_rich_reslot(mut c) } else {
+        let last = c.entries.len() - 1u64
+        ui_rich_slot(mut c, last)
+    }
+}
+
+// --- The blocks ---
+
+/// What the link number `index` (from 0) of the block `id` is clicked as, for `inp.clicked_id` in an app's tests.
+pub fn rich_link_id(id: str, index: u64) -> str { "${id}\u{1e}l${index + 1u64}" }
+
+/// What the header of the diff `id` is clicked as, for `inp.clicked_id` in an app's tests.
+pub fn rich_header_id(id: str) -> str { "${id}\u{1e}h" }
+
+priv fn ui_rich_copy_id(id: str, index: u64) -> str { "${id}\u{1e}c${index}" }
+
+/// Adds the canvas of a rich block. VoiceOver reads its label in place of the drawing. Returns the block's key.
+priv fn ui_rich_push<Msg>(mut s: Section<Msg>, id: str, place: str, width: f32, rev: u64, move l: UiRichLayout, app_links: bool = false) {
+    let key = ui_key(s.inputs, UI_CTRL_CANVAS, id)
+    for i in 0..l.buttons.len() {
+        l.buttons[i].id = if l.buttons[i].kind == UI_RICH_TOGGLE { rich_header_id(key) } else { ui_rich_copy_id(key, i) }
+    }
+    let c = ui_ctrl_base(UI_CTRL_CANVAS, key, l.label)
+    c.height = fmax_f32(l.height, 1.0)
+    c.f32_val = width
+    c.text = place.clone()
+    c.symbol = "stack" // laid out for the text it has, see `Section.stack`
+    c.canvas_cmds = move l.cmds
+    c.rich = UiRichPlan { rev, text: move l.text, runs: move l.runs, links: move l.links, buttons: move l.buttons, app_links }
+    s.plan.controls.push(move c)
+}
+
+priv fn ui_rich_add_markdown<Msg>(mut s: Section<Msg>, id: str, body: str, o: MarkdownOptions, app_links: bool) {
+    let (place, at) = ui_stack_place(s)
+    let st = ui_rich_style(at)
+    let flags = (if o.streaming { 1u32 } else { 0u32 }) | (if o.copy_button { 2u32 } else { 0u32 }) | (if o.code_copy { 4u32 } else { 0u32 })
+    let key = ui_rich_key(UI_RICH_KIND_MARKDOWN, body, "", flags, st)
+    let l = if ui_rich_cached(mut s.rich, key, body, "") is .Some(hit) { move hit } else {
+        let doc = if o.streaming { md_parse(md_close_unfinished(body), true) } else { md_parse(body, false) }
+        let out = UiRichLayout {}
+        out.height = ui_rich_markdown(doc, st, o.code_copy, mut out)
+        for link in doc.links.view_of() { out.links.push(link.url.clone()) }
+        if o.copy_button && body.len() > 0u64 {
+            let h = ui_rich_bar_h(st)
+            let y = out.height + st.sizing.body_size * 0.3
+            ui_rich_copy(mut out, fmax_f32(h, 28.0), y, h, "Copy text", body)
+            out.height = y + h
+        }
+        out.label = out.text.clone() // a line for each paragraph, or VoiceOver would read them as one
+        ui_rich_store(mut s.rich, key, body, "", out)
+        move out
+    }
+    ui_rich_push(mut s, id, place, at.width, ui_rich_rev(key), move l, app_links)
+}
+
+/// Markdown as native-looking text: headings, lists, quotes, tables, inline code and highlighted code blocks. It wraps to the
+/// row, follows Dynamic Type and light and dark, and VoiceOver reads all of it. A picture shows its description.
+///
+/// A click on a link opens it, if it is a web, mail or phone link; `s.markdown_links` hands links to the app. The text can be
+/// selected and copied, also across several rich blocks of a page. See `s.markdown_ex` for text that streams in and for
+/// Copy buttons, and `p.rich_find` to search it.
+///
+/// It is parsed and laid out again only when its text, its width or its look changes.
+pub fn Section.markdown<Msg>(mut s: Section<Msg>, id: str, body: str) {
+    ui_rich_add_markdown(mut s, id, body, MarkdownOptions.new().with_code_copy(false), false)
+}
+
+/// `s.markdown` with options.
+///
+/// ```blood
+/// s.markdown_ex("answer", answer.text, MarkdownOptions.new().with_streaming(!answer.done).with_copy_button(answer.done))
+/// ```
+pub fn Section.markdown_ex<Msg>(mut s: Section<Msg>, id: str, body: str, options: MarkdownOptions) {
+    ui_rich_add_markdown(mut s, id, body, options, false)
+}
+
+/// `s.markdown_ex` whose links go to the app instead of the browser, whatever they begin with.
+///
+/// ```blood
+/// s.markdown_links("answer", text, MarkdownOptions.new()) { url => .OpenLink(url.clone()) }
+/// ```
+@inline
+pub fn Section.markdown_links<Msg>(
+    mut s: Section<Msg>, id: str, body: str, options: MarkdownOptions, build_msg: (str) -> Msg from { build_msg }
+) {
+    ui_rich_add_markdown(mut s, id, body, options, true)
+    if ui_rich_clicked_link(s) is .Some(url) { s.emitted.push(build_msg(url)) }
+}
+
+/// The link of the last block that was clicked in this frame.
+priv fn ui_rich_clicked_link<Msg>(s: Section<Msg>) -> Option<str> {
+    if s.inputs.consumed || s.inputs.clicked_id.len() == 0u64 { return .None }
+    let c = s.plan.controls[s.plan.controls.len() - 1u64]
+    for i in 0..c.rich.links.len() {
+        if s.inputs.clicked_id == rich_link_id(c.id, i) { return .Some(c.rich.links[i].clone()) }
+    }
+    .None
+}
+
+/// Source code in SF Mono on a card, coloured for `lang`: a name or a file extension, such as `"swift"` or `"py"`. One it
+/// doesn't know stays plain. Long lines wrap. It can be selected and copied like `s.markdown`.
+pub fn Section.code<Msg>(mut s: Section<Msg>, id: str, lang: str, source: str) {
+    s.code_ex(id, lang, source, CodeOptions.new().with_copy_button(false))
+}
+
+/// `s.code` with options: by default a row above the code with its language and a Copy button.
+pub fn Section.code_ex<Msg>(mut s: Section<Msg>, id: str, lang: str, source: str, options: CodeOptions) {
+    let (place, at) = ui_stack_place(s)
+    let st = ui_rich_style(at)
+    let key = ui_rich_key(UI_RICH_KIND_CODE, source, lang, if options.copy_button { 1u32 } else { 0u32 }, st)
+    let l = if ui_rich_cached(mut s.rich, key, source, lang) is .Some(hit) { move hit } else {
+        let out = UiRichLayout {}
+        out.height = ui_rich_code(lang, source, options.copy_button, st, mut out)
+        out.label = if lang.len() > 0u64 { "${lang}\n${source}" } else { source.clone() }
+        ui_rich_store(mut s.rich, key, source, lang, out)
+        move out
+    }
+    ui_rich_push(mut s, id, place, at.width, ui_rich_rev(key), move l)
+}
+
+/// A unified diff (`git diff`) in SF Mono on a card, with added lines on green and removed ones on red. It shows the first
+/// `DIFF_DEFAULT_MAX_LINES` lines. Its text can be selected and copied, without the marks at the start of the lines.
+pub fn Section.diff<Msg>(mut s: Section<Msg>, id: str, patch: str) {
+    ui_rich_add_diff(mut s, id, patch, DiffOptions.new().with_header(false), true)
+}
+
+/// `s.diff` under a header with the file and its `+` and `-` counts. A click on the header sets `expanded`, unless the
+/// options turn that off; while it is false only the header shows.
+///
+/// ```blood
+/// s.diff_ex("change", patch, DiffOptions.new().with_copy_button(true), mut win.change_open)
+/// ```
+pub fn Section.diff_ex<Msg>(mut s: Section<Msg>, id: str, patch: str, options: DiffOptions, mut expanded: bool) {
+    if options.header && options.collapsible && !s.inputs.consumed && s.inputs.clicked_id == rich_header_id(ui_key(s.inputs, UI_CTRL_CANVAS, id)) {
+        expanded = !expanded
+        s.binding_changed = true
+    }
+    // Without a header nothing could open it again
+    ui_rich_add_diff(mut s, id, patch, options, expanded || !options.header)
+}
+
+priv fn ui_rich_add_diff<Msg>(mut s: Section<Msg>, id: str, patch: str, o: DiffOptions, open: bool) {
+    let (place, at) = ui_stack_place(s)
+    let st = ui_rich_style(at)
+    let flags = (if o.header { 1u32 } else { 0u32 }) | (if o.collapsible { 2u32 } else { 0u32 }) | (if o.copy_button { 4u32 } else { 0u32 }) | (if open { 8u32 } else { 0u32 })
+    let extra = "${o.max_lines} ${o.path}"
+    let key = ui_rich_key(UI_RICH_KIND_DIFF, patch, extra, flags, st)
+    let l = if ui_rich_cached(mut s.rich, key, patch, extra) is .Some(hit) { move hit } else {
+        let doc = diff_parse(patch, o.max_lines)
+        let out = UiRichLayout {}
+        out.height = ui_rich_diff(doc, o, open, st, mut out)
+        // Closed, the header says it all
+        out.label = if open { "+${doc.adds} -${doc.dels}\n${patch}" } else { "" }
+        ui_rich_store(mut s.rich, key, patch, extra, out)
+        move out
+    }
+    ui_rich_push(mut s, id, place, at.width, ui_rich_rev(key), move l)
+}
+
+/// `s.markdown` as its own form section of a page.
+pub fn Page.markdown<Msg>(mut p: Page<Msg>, id: str, body: str) {
+    let f = ui_page_begin_form(mut p)
+    let s = ui_form_begin_section(mut f, "", "")
+    s.markdown(id, body)
+    ui_form_end_section(mut f, move s)
+    ui_page_end_form(mut p, move f)
+}
+
+/// `s.code` as its own form section of a page.
+pub fn Page.code<Msg>(mut p: Page<Msg>, id: str, lang: str, source: str) {
+    let f = ui_page_begin_form(mut p)
+    let s = ui_form_begin_section(mut f, "", "")
+    s.code(id, lang, source)
+    ui_form_end_section(mut f, move s)
+    ui_page_end_form(mut p, move f)
+}
+
+/// `s.diff` as its own form section of a page.
+pub fn Page.diff<Msg>(mut p: Page<Msg>, id: str, patch: str) {
+    let f = ui_page_begin_form(mut p)
+    let s = ui_form_begin_section(mut f, "", "")
+    s.diff(id, patch)
+    ui_form_end_section(mut f, move s)
+    ui_page_end_form(mut p, move f)
+}
+
+/// `s.markdown_ex` as its own form section of a page.
+pub fn Page.markdown_ex<Msg>(mut p: Page<Msg>, id: str, body: str, options: MarkdownOptions) {
+    let f = ui_page_begin_form(mut p)
+    let s = ui_form_begin_section(mut f, "", "")
+    s.markdown_ex(id, body, options)
+    ui_form_end_section(mut f, move s)
+    ui_page_end_form(mut p, move f)
+}
+
+/// `s.markdown_links` as its own form section of a page.
+@inline
+pub fn Page.markdown_links<Msg>(
+    mut p: Page<Msg>, id: str, body: str, options: MarkdownOptions, build_msg: (str) -> Msg from { build_msg }
+) {
+    let f = ui_page_begin_form(mut p)
+    let s = ui_form_begin_section(mut f, "", "")
+    ui_rich_add_markdown(mut s, id, body, options, true)
+    if ui_rich_clicked_link(s) is .Some(url) { s.emitted.push(build_msg(url)) }
+    ui_form_end_section(mut f, move s)
+    ui_page_end_form(mut p, move f)
+}
+
+/// `s.code_ex` as its own form section of a page.
+pub fn Page.code_ex<Msg>(mut p: Page<Msg>, id: str, lang: str, source: str, options: CodeOptions) {
+    let f = ui_page_begin_form(mut p)
+    let s = ui_form_begin_section(mut f, "", "")
+    s.code_ex(id, lang, source, options)
+    ui_form_end_section(mut f, move s)
+    ui_page_end_form(mut p, move f)
+}
+
+/// `s.diff_ex` as its own form section of a page.
+pub fn Page.diff_ex<Msg>(mut p: Page<Msg>, id: str, patch: str, options: DiffOptions, mut expanded: bool) {
+    let f = ui_page_begin_form(mut p)
+    let s = ui_form_begin_section(mut f, "", "")
+    s.diff_ex(id, patch, options, mut expanded)
+    ui_form_end_section(mut f, move s)
+    ui_page_end_form(mut p, move f)
+}

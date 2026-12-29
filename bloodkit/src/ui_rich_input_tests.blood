@@ -1,0 +1,358 @@
+/// Rich text blocks under a pointer, a keyboard and a finger, in real headless windows of both platforms. Nothing here copies
+/// or opens a link: scripts/test-pidesk-s3-richtext.sh does that, with a pasteboard and a workspace of its own.
+namespace bloodkit
+
+priv struct RtWin {
+    find: RichFind = RichFind {}
+    open: bool = true
+    clicked: str = ""
+}
+
+priv fn rt_page(mut win: RtWin, mut p: Page<str>) {
+    p.markdown_links("a", "Hello brave [world link](app://one) again\n\nSecond paragraph here", MarkdownOptions.new()) { url => url.clone() }
+    p.code_ex("b", "swift", "let total = 1\nprint(total)", CodeOptions.new())
+    p.diff_ex("c", RT_PATCH, DiffOptions.new(), mut win.open)
+    for i in 0u64..12u64 { p.markdown("long${i}", RT_ANSWER) }
+    p.markdown("end", "The needle is here")
+    p.rich_find(mut win.find)
+}
+
+priv fn rt_draw(mut rt: UiWindowRuntime, mut win: RtWin, move inp: UiFrameInputs) -> UiPlan {
+    let app = App.new<str>(move inp)
+    std.mem.swap(mut app.rich, mut rt.rich_cache)
+    app.page("home", "Home") { p => rt_page(mut win, mut p) }
+    ui_rich_keep(mut rt, mut app.rich)
+    for m in app.emitted { win.clicked = m.clone() }
+    app.plan
+}
+
+priv fn rt_event(kind: u32, at: Point, a: u32 = 0u32, mods: u32 = 0u32) -> Event {
+    let ev = Event.zero()
+    ev.kind = kind
+    ev.a = a
+    ev.x = at.x
+    ev.y = at.y
+    ev.mods = mods
+    ev
+}
+
+/// Where the first letter of `word` is drawn on screen, in the middle of its line.
+priv fn rt_at(mut rt: UiWindowRuntime, mut ctx: RenderContext, block: str, word: str) -> Point needs { BkHost } {
+    for i in 0..rt.rich.blocks.len() {
+        if !rt.rich.blocks[i].id.ends_with("\u{1f}${block}") && rt.rich.blocks[i].id != block { continue }
+        let hits = ui_rich_matches(rt.rich.blocks[i].plan.text, ui_text_query_fold(word))
+        assert(hits.len() > 0u64)
+        let rects = ui_rich_rects(mut ctx, rt.rich.blocks[i].plan, rt.rich.blocks[i].cmds.view_of(), hits[0].off, hits[0].off + hits[0].len, false)
+        assert(rects.len() > 0u64)
+        return Point.new(rt.rich.blocks[i].rect.x + rects[0].x + 1.0, rt.rich.blocks[i].rect.y + rects[0].y + rects[0].h * 0.5)
+    }
+    assert(false)
+    Point.new(0.0, 0.0)
+}
+
+priv struct RtMac {
+    rt: UiWindowRuntime
+    app: AppController
+    q: UiMsgQueue<str>
+    win: RtWin
+}
+
+priv fn rt_mac() -> RtMac needs { BkHost } {
+    let m = RtMac {
+        rt: UiWindowRuntime.new("Rich", "dev.bloodkit.rich"), app: AppController.create(WindowConfig.headless("Rich", 800.0, 600.0)),
+        q: UiMsgQueue.new<str>(), win: RtWin {},
+    }
+    for _ in 0..3 { let _ = rt_mac_frame(mut m, []) } // the canvases hear their real width
+    m
+}
+
+/// One tick of the window: its events, `draw`, and the frame.
+priv fn rt_mac_frame(mut m: RtMac, evs: [Event]) -> UiFrameInputs needs { BkHost } {
+    let sent: Vec<Event> = Vec.new()
+    for ev in evs {
+        let e = ev
+        e.d = m.app.win.handle.to_u32() // as AppKit's canvas sends it for the window itself
+        sent.push(e)
+    }
+    let inp = ui_ingest_events(mut m.rt, mut m.q, mut m.app, sent.view_of(), false)
+    let plan = rt_draw(mut m.rt, mut m.win, inp.clone())
+    if m.win.find.count > 0u64 || inp.clicked_id.len() > 0u64 { plan = rt_draw(mut m.rt, mut m.win, ui_inputs_again(inp, mut m.rt)) }
+    let _ = ui_render_mac(mut m.rt, mut m.app.win, mut m.app.ctx, plan, false)
+    inp
+}
+
+priv fn rt_selected(rt: UiWindowRuntime) -> str { rt.rich.sel.copy_text(rt.rich.blocks.view_of()) }
+
+/// The items of the open menu, one after the other
+priv fn rt_titles(rt: UiWindowRuntime) -> str { ui_rich_menu(rt, true).strings.clone() }
+
+priv fn rt_press(phase: u32, at: Point, surface: u32) -> Event {
+    let ev = rt_event(EV_TEXT_SELECT, at, phase)
+    ev.d = surface
+    ev
+}
+
+priv fn rt_region(ctx: RenderContext, end: str) -> HitRegion {
+    for hr in ctx.hit_regions { if hr.id.ends_with(end) { return hr.clone() } }
+    assert(false)
+    ctx.hit_regions[0].clone()
+}
+
+test "rich input: a drag on the Mac selects across blocks, and AppKit is told" {
+    provide { BkHost } {
+        let m = rt_mac()
+        let from = rt_at(mut m.rt, mut m.app.ctx, "a", "brave")
+        let to = rt_at(mut m.rt, mut m.app.ctx, "b", "print")
+        let _ = rt_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, from, 1u32)])
+        assert(m.rt.rich.sel.dragging && rt_selected(m.rt) == "" && m.rt.rich.pane != "")
+        let _ = rt_mac_frame(mut m, [rt_event(EV_MOUSE_DRAGGED, to)])
+        assert(rt_selected(m.rt) == "brave world link again\n\nSecond paragraph here\n\nlet total = 1\n")
+        assert(m.rt.rich.told == rt_selected(m.rt))
+        // Both blocks are marked, though the first is drawn before the second one is known
+        assert(m.rt.rich.picked.len() == 2u64 && m.rt.rich.picked[0].through && !m.rt.rich.picked[1].through)
+        let inp = rt_mac_frame(mut m, [rt_event(EV_MOUSE_UP, to, 1u32)])
+        assert(!m.rt.rich.sel.dragging && inp.clicked_id.len() == 0u64)
+        // The pointer moves on without the button
+        let _ = rt_mac_frame(mut m, [rt_event(EV_MOUSE_MOVE, from)])
+        assert(rt_selected(m.rt).ends_with("let total = 1\n"))
+        // Escape ends it, and is not for the app
+        let esc = rt_mac_frame(mut m, [rt_event(EV_KEY_DOWN, from, 53u32)])
+        assert(!m.rt.rich.sel.active && m.rt.rich.told == "" && esc.shortcut_key == "")
+        window_destroy(m.app.win)
+    }
+}
+
+test "rich input: two and three clicks, Shift, Cmd+A and a click elsewhere" {
+    provide { BkHost } {
+        let m = rt_mac()
+        let brave = rt_at(mut m.rt, mut m.app.ctx, "a", "brave")
+        let _ = rt_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, brave, 2u32), rt_event(EV_MOUSE_UP, brave, 2u32)])
+        assert(rt_selected(m.rt) == "brave")
+        let _ = rt_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, brave, 3u32), rt_event(EV_MOUSE_UP, brave, 3u32)])
+        assert(rt_selected(m.rt).trim() == "Hello brave world link again")
+        let para = rt_at(mut m.rt, mut m.app.ctx, "a", "paragraph")
+        let _ = rt_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, brave, 1u32), rt_event(EV_MOUSE_UP, brave, 1u32), rt_event(EV_MOUSE_DOWN, para, 1u32, MOD_SHIFT), rt_event(EV_MOUSE_UP, para, 1u32, MOD_SHIFT)])
+        assert(rt_selected(m.rt) == "brave world link again\n\nSecond ")
+        // Cmd+A takes all of the page's text, also what is out of sight, and not the list
+        let all = rt_mac_frame(mut m, [rt_event(EV_KEY_DOWN, brave, 0u32, MOD_CMD)])
+        assert(!all.select_all_pressed && rt_selected(m.rt).starts_with("Hello brave") && rt_selected(m.rt).ends_with("The needle is here"))
+        let nothing = Point.new(799.0, 2.0)
+        let _ = rt_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, nothing, 1u32), rt_event(EV_MOUSE_UP, nothing, 1u32)])
+        assert(rt_selected(m.rt) == "" && m.rt.rich.pane == "")
+        // Now it is for the page again
+        assert(rt_mac_frame(mut m, [rt_event(EV_KEY_DOWN, brave, 0u32, MOD_CMD)]).select_all_pressed)
+        window_destroy(m.app.win)
+    }
+}
+
+test "rich input: a link has a hand, its role and its words, and a click goes to the app" {
+    provide { BkHost } {
+        let m = rt_mac()
+        let link = rt_region(m.app.ctx, rich_link_id("a", 0u64))
+        assert(link.role == AX_ROLE_LINK && link.cursor == CURSOR_POINTER && link.label == "world link" && link.has_menu && !link.ax_hidden)
+        let block = rt_region(m.app.ctx, "\u{1f}a")
+        assert(block.cursor == CURSOR_IBEAM && block.selectable && block.label.contains("world link") && block.has_menu)
+        let at = rt_at(mut m.rt, mut m.app.ctx, "a", "world")
+        assert((ctx_hit_test(m.app.ctx, at) ?? block).id == link.id)
+        let _ = rt_mac_frame(mut m, [rt_event(EV_MOUSE_MOVE, at)])
+        assert(m.app.ctx.hovered_id == link.id)
+        let _ = rt_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, at, 1u32), rt_event(EV_MOUSE_UP, at, 1u32)])
+        assert(m.win.clicked == "app://one" && !m.rt.rich.sel.active)
+        // A drag that begins in the text and ends on a link is no click
+        m.win.clicked = ""
+        let hello = rt_at(mut m.rt, mut m.app.ctx, "a", "hello")
+        let _ = rt_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, hello, 1u32), rt_event(EV_MOUSE_DRAGGED, at), rt_event(EV_MOUSE_UP, at, 1u32)])
+        assert(m.win.clicked == "" && rt_selected(m.rt) == "Hello brave ")
+        window_destroy(m.app.win)
+    }
+}
+
+test "rich input: a right click keeps the selection it is in, or takes the word, and offers the link" {
+    provide { BkHost } {
+        let m = rt_mac()
+        let brave = rt_at(mut m.rt, mut m.app.ctx, "a", "brave")
+        let link = rt_at(mut m.rt, mut m.app.ctx, "a", "world")
+        let id = rt_region(m.app.ctx, "\u{1f}a").id
+        // The menus themselves are AppKit's and would wait for an answer
+        let _ = ui_rich_aim_menu(mut m.rt, m.app.win.handle, id, brave, false)
+        assert(rt_selected(m.rt) == "brave" && !rt_titles(m.rt).contains("Link") && rt_titles(m.rt).contains("Copy") && rt_titles(m.rt).contains("Select All"))
+        m.rt.rich.sel.press(m.rt.rich.blocks.view_of(), 0u64, 0u32, 3u64, false)
+        let _ = ui_rich_aim_menu(mut m.rt, m.app.win.handle, rich_link_id(id, 0u64), link, false)
+        assert(rt_selected(m.rt).trim() == "Hello brave world link again" && m.rt.rich.link == "app://one")
+        assert(rt_titles(m.rt).contains("Copy Link") && rt_titles(m.rt).contains("Open Link"))
+        // VoiceOver's Show Menu has no place in the text
+        m.rt.rich.sel.clear()
+        let _ = ui_rich_aim_menu(mut m.rt, m.app.win.handle, id, brave, true)
+        assert(rt_selected(m.rt).ends_with("Second paragraph here"))
+        // Open Link of a link that the app takes
+        let _ = ui_rich_aim_menu(mut m.rt, m.app.win.handle, rich_link_id(id, 0u64), link, false)
+        let open = ui_rich_menu_action(mut m.rt, m.app.win.handle, UI_MENU_RICH_OPEN_LINK)
+        assert(open.0 && open.1 == rich_link_id(id, 0u64))
+        assert(!ui_rich_menu_action(mut m.rt, m.app.win.handle, 7u32).0)
+        window_destroy(m.app.win)
+    }
+}
+
+test "rich input: Copy and the header of a diff are buttons with names for VoiceOver" {
+    provide { BkHost } {
+        let m = rt_mac()
+        let copy = rt_region(m.app.ctx, "b\u{1e}c0")
+        assert(copy.role == AX_ROLE_BUTTON && copy.label == "Copy code" && copy.value_str == "" && copy.rect.w >= 28.0)
+        m.rt.rich.copied = copy.id.clone()
+        let _ = rt_mac_frame(mut m, [])
+        assert(rt_region(m.app.ctx, "b\u{1e}c0").value_str == "Copied")
+        // The tick that ends the checkmark is not for the app's timers
+        let tick = Event.zero()
+        tick.kind = EV_REPEAT_TICK
+        tick.a = UI_TIMER_RICH_COPIED
+        let _ = rt_mac_frame(mut m, [tick])
+        assert(m.rt.rich.copied == "")
+        let head = rt_region(m.app.ctx, rich_header_id("c"))
+        assert(head.role == AX_ROLE_BUTTON && head.label == "src/f.txt, 2 added, 1 removed" && head.value_str == "Expanded")
+        // A click on it, by VoiceOver
+        let _ = rt_mac_frame(mut m, [rt_event(EV_AX_PRESS, Point.new(0.0, 0.0), fnv1a_u32(head.id))])
+        assert(!m.win.open)
+        assert(rt_region(m.app.ctx, rich_header_id("c")).value_str == "Collapsed")
+        window_destroy(m.app.win)
+    }
+}
+
+test "rich input: the page scrolls to the active match and draws only what is in sight" {
+    provide { BkHost } {
+        for ios in [false, true] {
+            let m = rt_mac()
+            let host = IOSHostState.from_window(window_create(WindowConfig.headless("Rich", 402.0, 874.0)))
+            if ios { host.platform = PLATFORM_IOS; m.rt.platform = PLATFORM_IOS }
+            for turn in 0u64..4u64 {
+                if turn == 2u64 { m.win.find.query = "needle" }
+                if ios { rt_ios_frame(mut m, mut host, []) } else { let _ = rt_mac_frame(mut m, []) }
+                let sc = 0u64
+                for i in 0..m.rt.scrolls.len() { if m.rt.scrolls[i].id.contains("home") { sc = i } }
+                if turn == 1u64 { assert(ui_scroll_offset(m.rt, sc) == 0.0) }
+                if turn == 2u64 {
+                    assert(m.win.find.count == 1u64 && m.rt.scrolls[sc].land > 600.0 && m.rt.rich.went.len() == 1u64)
+                    m.rt.scrolls[sc].land = 0.0
+                }
+                // Not again for the same match
+                if turn == 3u64 { assert(m.rt.rich.trip is .None && m.rt.scrolls[sc].land == 0.0) }
+            }
+            // All of the blocks are known, though most are out of sight
+            assert(m.rt.rich.blocks.len() == 16u64)
+            window_destroy(m.app.win)
+            window_destroy(host.win)
+        }
+    }
+}
+
+priv fn rt_ios_frame(mut m: RtMac, mut host: IOSHostState, evs: [Event]) needs { BkHost } {
+    let inp = ui_ingest_events_ios(mut m.rt, mut m.q, host, evs)
+    let plan = rt_draw(mut m.rt, mut m.win, inp.clone())
+    plan = rt_draw(mut m.rt, mut m.win, ui_inputs_again(inp, mut m.rt))
+    // UIKit gives a headless window no page to draw on, so the page is drawn here as `ui_render_ios` draws it
+    m.rt.needs_settle = false
+    ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 3.0, true, 0.0, host.win.prefs)
+    host.ctx.is_ios_platform = true
+    ui_rich_begin(mut m.rt)
+    let _ = ui_ios_draw_page_surface(mut m.rt, mut host, plan.destinations[0].root_page, false)
+    ui_rich_finish(mut m.rt, mut host.ctx)
+}
+
+test "rich input: a long press on iOS selects a word, goes on into other blocks and opens the edit menu" {
+    provide { BkHost } {
+        let m = rt_mac()
+        m.rt.platform = PLATFORM_IOS
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Rich", 402.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        for _ in 0..3 { rt_ios_frame(mut m, mut host, []) }
+        let brave = rt_at(mut m.rt, mut host.ctx, "a", "brave")
+        let total = rt_at(mut m.rt, mut host.ctx, "b", "total")
+        let surface = m.rt.rich.blocks[0].surface
+        rt_ios_frame(mut m, mut host, [rt_press(1u32, brave, surface)])
+        assert(rt_selected(m.rt) == "brave" && !m.rt.rich.menu)
+        rt_ios_frame(mut m, mut host, [rt_press(2u32, total, surface)])
+        assert(rt_selected(m.rt) == "brave world link again\n\nSecond paragraph here\n\nlet total")
+        rt_ios_frame(mut m, mut host, [rt_press(3u32, total, surface)])
+        assert(m.rt.rich.menu && m.rt.rich.menu_surface is .Some(_))
+        let number = m.rt.rich.menu_no
+        // Select All of the edit menu opens it again
+        rt_ios_frame(mut m, mut host, [rt_event(EV_IME_COMMAND, brave, IME_CMD_SELECT_ALL)])
+        assert(rt_selected(m.rt).ends_with("The needle is here") && m.rt.rich.menu_no != number)
+        let up = rt_event(EV_MOUSE_UP, brave, 1u32)
+        up.d = surface
+        rt_ios_frame(mut m, mut host, [up])
+        assert(!m.rt.rich.sel.active && !m.rt.rich.menu && m.rt.rich.menu_surface is .None)
+        // A tap on a link is a tap, also right after
+        let link = rt_event(EV_MOUSE_UP, rt_at(mut m.rt, mut host.ctx, "a", "world"), 1u32)
+        link.d = surface
+        rt_ios_frame(mut m, mut host, [link])
+        assert(m.win.clicked == "app://one")
+        for hr in host.ctx.hit_regions { if hr.id.contains("\u{1e}") && hr.role == AX_ROLE_BUTTON { assert(hr.rect.h >= 44.0 && hr.rect.w >= 44.0) } }
+        window_destroy(m.app.win)
+        window_destroy(host.win)
+    }
+}
+
+test "rich input: a selection goes when its block does" {
+    provide { BkHost } {
+        let m = rt_mac()
+        let at = rt_at(mut m.rt, mut m.app.ctx, "a", "brave")
+        let _ = rt_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, at, 2u32), rt_event(EV_MOUSE_UP, at, 2u32)])
+        assert(rt_selected(m.rt) == "brave")
+        let app = App.new<str>(ui_ingest_events(mut m.rt, mut m.q, mut m.app, [], false))
+        app.page("other", "Other") { p => p.markdown("z", "brave") }
+        let _ = ui_render_mac(mut m.rt, mut m.app.win, mut m.app.ctx, app.plan, false)
+        assert(!m.rt.rich.sel.active && m.rt.rich.told == "")
+        window_destroy(m.app.win)
+    }
+}
+
+/// Text on screen and where the pointer finds it agree, for every letter of every kind of block.
+test "rich input: the byte under the pointer is the one drawn there" {
+    provide { BkHost } {
+        let m = rt_mac()
+        for i in 0u64..4u64 {
+            let plan = m.rt.rich.blocks[i].plan.clone()
+            let cmds = m.rt.rich.blocks[i].cmds.clone()
+            for mirrored in [false, true] {
+                for r in plan.runs {
+                    let at = r.off.to_u64()
+                    while at < (r.off + r.len).to_u64() {
+                        let next = ui_grapheme_ceil(plan.text, at + 1u64)
+                        let boxes = ui_rich_rects(mut m.app.ctx, plan, cmds.view_of(), at.to_u32(), next.to_u32(), mirrored)
+                        if boxes.len() == 1u64 && boxes[0].w > 1.5 {
+                            // Just inside of its leading edge
+                            let x = boxes[0].x + (if ui_rich_run_flips(cmds[r.cmd.to_u64()], mirrored) { boxes[0].w - 0.4 } else { 0.4 })
+                            assert(ui_rich_offset_at(mut m.app.ctx, plan, cmds.view_of(), x, boxes[0].y + boxes[0].h * 0.5, mirrored) == at.to_u32())
+                        }
+                        at = next
+                    }
+                }
+            }
+        }
+        window_destroy(m.app.win)
+    }
+}
+
+// `blood test bloodkit --release --show-output -k "rich cache: 200 messages"` for the times of a shipped app
+test "rich cache: 200 messages are declared several times as fast with it" {
+    provide { std.sys.Host, BkHost } {
+        let cold: f64 = 1.0e9
+        let warm: f64 = 1.0e9
+        let cache = ui_rich_cache_new()
+        let _ = rt_messages(mut cache, 200u64, 0u64)
+        for _ in 0..12 {
+            let none = UiRichCache {}
+            let t0 = host_time_seconds()
+            assert(rt_messages(mut none, 200u64, 0u64) == 200u64)
+            let t1 = host_time_seconds()
+            assert(rt_messages(mut cache, 200u64, 0u64) == 200u64)
+            let t2 = host_time_seconds()
+            if t1 - t0 < cold { cold = t1 - t0 }
+            if t2 - t1 < warm { warm = t2 - t1 }
+        }
+        let s = ui_rich_cache_stats(cache)
+        assert(s.misses == 200u64 && s.hits == 2400u64)
+        std.sys.Stdio.eprintln("200 messages: ${cold * 1000.0} ms without the cache, ${warm * 1000.0} ms with it, ${cold / warm} times as fast; ${s.bytes} bytes kept")
+        assert(cold > warm * 2.0)
+    }
+}

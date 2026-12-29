@@ -634,6 +634,9 @@ priv fn ui_mac_draw_form_sections(
             let kind = sec.controls[ci].kind
             let hosted = (kind >= UI_CTRL_SWITCH && kind <= UI_CTRL_DESTRUCT_BTN) || kind == UI_CTRL_PROMINENT_BTN || kind == UI_CTRL_BUTTON_ROW || kind == UI_CTRL_LOADING
             if !hosted && (row_y + row_h + error_h + 1.0 < area.y || row_y > area.y + area.h) {
+                if sec.controls[ci].rich.rev != 0u64 {
+                    ui_rich_note(mut rt, ctx, sec.controls[ci], Rect.new(box_r.x + 10.0, ui_mac_on_pixel(ctx, row_y) + 10.0, box_r.w - 20.0, sec.controls[ci].height), scroll_id, area.y, area.y + area.h - bottom)
+                }
                 row_y = row_y + row_h + error_h + 1.0
                 continue
             }
@@ -809,14 +812,18 @@ priv fn ui_mac_draw_form_sections(
             } else if c.kind == UI_CTRL_CANVAS {
                 let cr = Rect.new(inner_x, ry + 10.0, box_r.w - 20.0, c.height)
                 ui_note_canvas_width(mut rt, c, cr.w)
-                // The label of `s.markdown` and the like is the whole text, which VoiceOver should read once
-                let read_whole = c.symbol == "stack" && c.label.len() > 0u64
-                if read_whole { ctx_push_decorative(mut ctx) }
-                ui_draw_canvas_cmds(mut ctx, layer, cr, c.canvas_cmds.view_of(), sys)
-                if read_whole { ctx_pop_decorative(mut ctx) }
-                if c.label.len() > 0u64 {
-                    let hr = HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_GROUP, c.label)
-                    ctx_add_hit(mut ctx, hr)
+                if c.rich.rev != 0u64 {
+                    ui_draw_rich(mut rt, mut ctx, layer, cr, c, sys, scroll_id, area.y, area.y + area.h - bottom)
+                } else {
+                    // The label of a stack is the whole text, which VoiceOver should read once
+                    let read_whole = c.symbol == "stack" && c.label.len() > 0u64
+                    if read_whole { ctx_push_decorative(mut ctx) }
+                    ui_draw_canvas_cmds(mut ctx, layer, cr, c.canvas_cmds.view_of(), sys)
+                    if read_whole { ctx_pop_decorative(mut ctx) }
+                    if c.label.len() > 0u64 {
+                        let hr = HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_GROUP, c.label)
+                        ctx_add_hit(mut ctx, hr)
+                    }
                 }
                 for ai in 0..c.menus.len() {
                     let ma = c.menus[ai].clone()
@@ -2167,6 +2174,7 @@ priv fn ui_mac_draw_sheet(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: 
             rt.sheet_surface = ctx.surface_id
             let area = Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h)
             if ui_mac_draw_form_sections(mut rt, mut ctx, win.handle, area, "__bk_mac_sheet_form", sheet.form_sections.view_of(), size, false, 0.0, .None) { moving = true }
+            ui_rich_travel(mut rt, ctx)
             mac_sheet_end(mut ctx)
         }
         if previous != rt.sheet_surface { rt.pending_discard_req = 0u32 }
@@ -2399,6 +2407,7 @@ pub fn ui_render_mac(
         }
     }
     rt.menu_anchors = Vec.new()
+    ui_rich_begin(mut rt)
     for i in 0..rt.chrome.tables.views.len() { rt.chrome.tables.views[i].state.last_header_rect = Rect.zero() }
     rt.reorder_areas.clear()
     rt.reorder_handles.clear()
@@ -2426,6 +2435,7 @@ pub fn ui_render_mac(
         let area = Rect.new(0.0, top, win.width_pt, win.height_pt - top)
         let moving = ui_mac_draw_page(mut rt, mut ctx, win.handle, area, plan.settings.page, false, false, 0.0)
         ui_finish_pictures(mut rt, win.handle)
+        ui_rich_finish(mut rt, mut ctx)
         ui_sync_mac_reorder(mut rt, ctx.handle)
         ui_sync_mac_ax_notes(mut rt, ctx.handle)
         let _ = ctx_present(mut ctx, .None)
@@ -2454,6 +2464,7 @@ pub fn ui_render_mac(
         let moving = ui_mac_draw_form_sections(mut rt, mut ctx, win.handle, cover_r, "__bk_mac_cover_form", secs.view_of(), size, false, 0.0, .None)
         if ui_mac_draw_sheet(mut rt, mut ctx, win, plan) { moving = true }
         ui_finish_pictures(mut rt, win.handle)
+        ui_rich_finish(mut rt, mut ctx)
         ui_sync_mac_reorder(mut rt, ctx.handle)
         ui_sync_mac_ax_notes(mut rt, ctx.handle)
         let _ = ctx_present(mut ctx, .None)
@@ -2604,6 +2615,7 @@ pub fn ui_render_mac(
 
     if !(rt.tile_fill_only && rt.tiled_render_ok && !plan.sheet.open) {
         ui_finish_pictures(mut rt, win.handle)
+        ui_rich_finish(mut rt, mut ctx)
         ui_sync_mac_reorder(mut rt, ctx.handle)
         ui_sync_mac_ax_notes(mut rt, ctx.handle)
         let _ = ctx_present(mut ctx, .None)

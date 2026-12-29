@@ -1,0 +1,52 @@
+/// The app of scripts/test-pidesk-s3-richtext.sh. The harness sends it commands and reads the page's title, which says how it
+/// stands.
+namespace richtext
+
+priv const PATCH: str = "diff --git a/src/f.txt b/src/f.txt\n--- a/src/f.txt\n+++ b/src/f.txt\n@@ -1,3 +1,4 @@\n keep\n-old line\n+new line\n+one more\n end\n"
+priv const FILLER: str = "## Step\n\nA paragraph that takes some room on the page, so that the last block is out of sight.\n\n- one\n- two\n"
+
+pub struct Data { pub asked: str }
+pub struct Win {
+    pub n: u64       // how many things happened
+    pub last: str    // the last of them
+    pub open: bool   // the diff
+    pub find: bloodkit.RichFind
+    pub parts: u64   // of the answer that streams in
+}
+
+pub enum Msg { Command(str), Link(str) }
+
+pub fn init_data() -> Data { Data { asked: "" } }
+pub fn init_win() -> Win { Win { n: 0u64, last: "start", open: true, find: bloodkit.RichFind.new(), parts: 0u64 } }
+
+pub fn draw(mut d: Data, mut w: Win, mut app: bloodkit.App<Msg>) {
+    if app.wake_tag(900u32) is .Some(c) { app.emit(.Command(c.1)) }
+    let state = "n=${w.n} last=${w.last} open=${w.open} find=${w.find.status()} "
+    app.title(state)
+    app.page("a", state) { p =>
+        p.markdown_links("own", "Hello brave [own link](app://one) again\n\nSecond paragraph here", bloodkit.MarkdownOptions.new()) { url => .Link(url.clone()) }
+        p.markdown("web", "See [the web](https://example.com/x) page")
+        p.code_ex("code", "swift", "let total = 1\nprint(total)", bloodkit.CodeOptions.new())
+        p.diff_ex("diff", PATCH, bloodkit.DiffOptions.new(), mut w.open)
+        let said = ["Now **bo", "Now **bold** and `co", "Now **bold** and `code` is done."]
+        if w.parts > 0u64 { p.markdown_ex("live", said[w.parts - 1u64], bloodkit.MarkdownOptions.new().with_streaming(w.parts < 3u64)) }
+        for i in 0u64..20u64 { p.markdown("filler${i}", FILLER) }
+        p.markdown("end", "The needle is here, a second needle too")
+        p.rich_find(mut w.find)
+    }
+}
+
+pub fn on(mut d: Data, mut w: Win, move m: Msg, mut fx: bloodkit.Effects<Msg>) {
+    w.n = w.n + 1u64
+    match m {
+        .Command(c) => {
+            w.last = c.clone()
+            if c == "next" { w.find.next() }
+            else if c == "prev" { w.find.prev() }
+            else if c == "clear" { w.find.clear() }
+            else if c == "stream" { w.parts = w.parts + 1u64 }
+            else if c.starts_with("find:") { w.find.query = c[5u64..c.len()].clone() }
+        }
+        .Link(url) => w.last = "link:${url}"
+    }
+}

@@ -228,10 +228,62 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `s.on_typed(id) { caret => .Typed(caret) }` | After each edit of the field or area `id`, declared before it in the section: where the caret is (`i64`), in bytes of the text, so `text[0..caret]` stands before it. `-1` if it isn't known |
 | `TextAreaOptions` `.with_marks(words)` | Shows these words (`Vec<str>`) in the accent colour where they stand by themselves: `"@ann"` is not in `"@anna"`. The text stays plain |
 | `s.text_field_changed(id, label, value, placeholder) { t => .Renamed(t) }` / `s.text_area_changed(id, label, value, h) { t => ... }` / `s.text_area_ex_changed(id, label, value, h, options) { t => ... }` | The same fields without a binding: each edit sends the new text (`str`) to `on`, for text kept elsewhere, as in a `Db` |
-| `s.markdown(id, body)` / `p.markdown(...)` | Markdown with headings, lists, quotes, tables, inline code and highlighted code blocks. Links are colored but can't be tapped, and a picture shows its description. Parsed at each `draw`: fine for notes and messages |
-| `s.code(id, lang, source)` / `p.code(...)` | Source code in SF Mono on a card, highlighted for a name or file extension such as `"swift"` or `"py"`. Long lines wrap |
-| `s.diff(id, patch)` / `p.diff(...)` | A unified diff (`git diff`) on a card, with added lines on green and removed ones on red, up to `DIFF_DEFAULT_MAX_LINES` lines |
+| `s.markdown(id, body)` / `p.markdown(...)` | Markdown with headings, lists, quotes, tables, inline code and highlighted code blocks. Web, mail and phone links open when clicked, the text can be selected and copied, and a picture shows its description. Parsed again only when its text, width or look changes. See [Rich text](#rich-text) |
+| `s.code(id, lang, source)` / `p.code(...)` | Source code in SF Mono on a card, highlighted for a name or file extension such as `"swift"` or `"py"`. Long lines wrap. `s.code_ex` adds its language and a Copy button |
+| `s.diff(id, patch)` / `p.diff(...)` | A unified diff (`git diff`) on a card, with added lines on green and removed ones on red, up to `DIFF_DEFAULT_MAX_LINES` lines. `s.diff_ex` adds a header with the file and its counts |
 | `p.stack(id, ax_label) { st => ... }` / `d.stack(...)` / `s.stack(...)` | Drawn cards: `st.hstack`, `st.vstack`, `st.grid(cols)`, `st.card`; `st.metric(label, value, caption)`, `st.split_row(label, value)`, `st.badge(text, tint)`, `st.text`, `st.spacer`, `st.divider`, `st.button(id, label, tint, msg)`. No height to keep; rows stack vertically from text scale 1.5 and mirror by themselves right to left. Tests tap `"stack_id/button_id"` |
+
+### Rich text
+
+`s.markdown`, `s.code` and `s.diff` draw text that behaves like the text of a native view. The same methods are on `Page` (`p.`),
+where each block is a section of its own.
+
+| Method | Use |
+|---|---|
+| `s.markdown_ex(id, body, options)` | `MarkdownOptions.new()` then `.with_streaming(on)`, `.with_copy_button(on)` for all of its Markdown, `.with_code_copy(on)` for the Copy button of each code block (on by default) |
+| `s.markdown_links(id, body, options) { url => .OpenLink(url.clone()) }` | Every link goes to the app instead of the browser, whatever it begins with. Without it only `http`, `https`, `mailto` and `tel` links open; a click on any other does nothing |
+| `s.code_ex(id, lang, source, options)` | `CodeOptions.new()` has a row with the language and a Copy button; `.with_copy_button(false)` leaves both out |
+| `s.diff_ex(id, patch, options, mut expanded)` | A header with the file and `+3 -1`. A click on it sets `expanded`; while that is false only the header shows. `DiffOptions.new()` then `.with_path(path)`, `.with_copy_button(on)`, `.with_max_lines(n)`, `.with_collapsible(false)`, `.with_header(false)`. The counts are those of the whole patch, also past the last line shown |
+| `p.rich_find(mut find)` / `sh.rich_find(...)` / `c.rich_find(...)` | Searches all rich text of the page, sheet or cover. Call it after the last block |
+
+**Answers that stream in.** Pass `with_streaming(true)` until the last piece is there. A mark that isn't closed yet is drawn as if
+it were, so `**bol` is bold from its first letter, and a lone `**` or the start of a link stays hidden until the rest arrives.
+
+```blood
+s.markdown_ex("answer", win.answer, MarkdownOptions.new().with_streaming(win.running).with_copy_button(!win.running))
+```
+
+**Selecting and copying.** A drag selects across all rich blocks of the page, sheet or cover, two clicks take a word and three a
+paragraph or line, and Shift with a click extends the selection. Cmd+A, Cmd+C, Edit > Copy, the Services menu and the context
+menu (Copy, Select All, and for a link Open Link and Copy Link) work without any code. On iOS a long press selects a word, goes
+on as the finger moves, and opens the system's edit menu. The limits:
+
+- iOS shows no handles for changing a selection afterwards: a new long press starts another one, and a tap ends it.
+- The page doesn't scroll while a selection is dragged past its edge. Shift with a click after scrolling extends it on the Mac.
+- On the Mac a drag that begins on a link doesn't select, as the link takes the click. On iOS a long press on a link selects.
+- In a line that mixes right-to-left and left-to-right words, the highlight follows whole runs of one direction.
+
+**Find.** Keep a `RichFind` in `Win` and bind its `query` to a field. Matches ignore case. All of them are marked, the active one
+stronger, and the page scrolls to it when it is out of sight.
+
+```blood
+app.shortcut("g", bloodkit.MOD_CMD, "Find Next", .FindNext)
+app.shortcut("g", bloodkit.MOD_CMD | bloodkit.MOD_SHIFT, "Find Previous", .FindPrevious)
+app.page("chat", "Chat") { p =>
+    p.search(mut win.find.query, "Find")
+    for m in win.messages.view_of() { p.markdown(m.id, m.text) }
+    p.rich_find(mut win.find)
+    p.subtitle(win.find.status()) // "2 of 7"
+}
+// in `on`
+.FindNext => win.find.next(),
+.FindPrevious => win.find.prev(),
+```
+
+**Speed.** Each window keeps up to 1,500 layouts or 24 MB of them and lets go of the one used longest ago. A `draw` with 200
+messages, none of them changed, takes 0.6 ms instead of 4 ms on an M1 Pro.
+
+**Tests.** `rich_link_id(id, index)` and `rich_header_id(id)` name a link and a diff's header for `inp.clicked_id`.
 
 ### Controls backed by worker state
 
@@ -509,6 +561,7 @@ and `edit` copies: `dirty()`, `commit()`, `revert()`.
 | `Derived<K, V>` | Cached value: `ensure(key) { k => ... }`, then read `val`; `invalidate` |
 | `MdDoc`, `DiffDoc` | `md_parse(src, streaming)`, `md_layout(doc, width, UiTextSizing.body(), measure)`; `diff_parse`, `diff_layout`. To show Markdown, code or a diff use `s.markdown`, `s.code` and `s.diff`. For a layout of your own, walk `lines`/`spans` in `s.canvas` (recipe `rich-text`) |
 | `HlLexer`, `HlDoc`, `HlFind` | Highlighting: `HlDoc.open(lx, text, lang)`, `line_count`, `line_range`; `HlFind` searches it |
+| `UiRichBlock`, `UiRichSelection` | A selection through several blocks of text, for a view that draws its own: `press`, `drag`, `release`, `select_all`, `clear`, `range`, `copy_text`. `BkHost.canvas_selection(handle, bytes)` tells AppKit what is selected, for Edit > Copy and the Services menu |
 | `UiTextLayout`, `UiSel`, `UiTextViewport` | Laid-out text and selection: `press`, `drag`, `release`, `select_all`, `copy_text`, `rects`, `lo`, `hi`; `from_local`, `to_local` |
 | `Spring1D` | `Spring1D.apple(x, response, damping)` or a measured `ios_*` preset; respect `motion_resolve(reduce_motion, kind)` |
 

@@ -45,7 +45,41 @@ static void bk_ios_release_scopes(uint64_t handle);
     free(_lastCutouts);
 }
 
+- (void)addTextSelectPress {
+    _textSelectPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onTextSelectPress:)];
+    _textSelectPress.minimumPressDuration = 0.4;
+    _textSelectPress.delegate = self;
+    [self addGestureRecognizer:_textSelectPress];
+}
+
+/// Drawn text is at `pt`, and no button over it. A link in the text is a part of it.
+- (BOOL)selectableTextAtPoint:(CGPoint)pt {
+    BOOL text = NO;
+    for (size_t i = 0; i < _axNodeCount; i++) {
+        const BkAxNode *n = &_axNodes[i];
+        if (!CGRectContainsPoint(CGRectMake(n->x, n->y, n->w, n->h), pt)) continue;
+        if (n->flags & BK_AX_FLAG_SELECTABLE) text = YES;
+        else if ((n->flags & BK_AX_FLAG_NATIVE_HOSTED) != 0u || (n->role >= 1u && n->role <= 10u)) return NO;
+    }
+    return text;
+}
+
+- (void)onTextSelectPress:(UILongPressGestureRecognizer *)gr {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    CGPoint pt = [gr locationInView:self];
+    BkEvent ev = { .kind = BK_EV_TEXT_SELECT, .x = (float)pt.x, .y = (float)pt.y, .d = _bkSurfaceId, .timestamp_s = CACurrentMediaTime() };
+    if (gr.state == UIGestureRecognizerStateBegan) ev.a = 1u;
+    else if (gr.state == UIGestureRecognizerStateChanged) ev.a = 2u;
+    else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) ev.a = 3u;
+    else return;
+    if (ev.a == 1u) [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+    bk_slot_push_event(slot, ev);
+    [self requestDisplayLinkWake:YES];
+}
+
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gr {
+    if (gr == _textSelectPress) return [self selectableTextAtPoint:[gr locationInView:self]];
     if (gr == _textScrollPan) {
         CGPoint loc = [_textScrollPan locationInView:self];
         UIView *hit = [_textFieldHost hitTest:[self convertPoint:loc toView:_textFieldHost] withEvent:nil];
@@ -94,7 +128,7 @@ static void bk_ios_release_scopes(uint64_t handle);
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b {
-    if (a == _textScrollPan || b == _textScrollPan) {
+    if (a == _textScrollPan || b == _textScrollPan || a == _textSelectPress || b == _textSelectPress) {
         return NO;
     }
     return YES;

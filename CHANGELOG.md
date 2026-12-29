@@ -39,6 +39,13 @@ List only what is merged on main. Take the entry from the pull request's title.
   and open the system's page for them with `fx.open_notification_settings` (#80).
 - 2026-12-29: Show pictures from `on` with `fx.show_pictures`, and turn them with a swipe on iPhone and iPad (#80).
 - 2026-12-29: Give a worker lanes of its own with `fx.work_on` and `w.lane`, so a long request holds up nothing else (#80).
+- 2026-12-29: Select text across Markdown, code and diffs with the mouse or a long press, and copy it with Cmd+C, the Edit and
+  context menus or the Mac's Services menu. A click on a web, mail or phone link opens it. No code is needed (#82).
+- 2026-12-29: Send the links of Markdown to `on` with `markdown_links`, draw an answer while it streams in with
+  `markdown_ex` and `with_streaming`, add Copy buttons and a language label with `code_ex`, and fold a diff under a header
+  with its file and counts with `diff_ex`. All are on `s` and `p` (#82).
+- 2026-12-29: Search the rich text of a page, sheet or cover with `RichFind` and `rich_find`, which mark every match, scroll to
+  the active one and step with `next` and `prev` (#82).
 - 2026-12-29: Pin sidebar destinations as cards or in a section of their own with `app.sidebar_pinned(.Cards | .Section)` and
   `d.pinned`, and let people drag them with `app.on_sidebar_move`: to reorder, to pin and unpin with dashed drop zones and a
   row that turns into a card and back, or into another item with `app.sidebar_nesting`. Add folders that open and close with
@@ -166,6 +173,7 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Performance
 
+- 2026-12-29: Parse and lay out Markdown, code and diffs again only when their text, width or look changes (#82).
 - 2026-12-29: Run common commands inside `bkd`, reuse compiled asset catalogs, and preserve rendered tiles when
   a dispatch leaves the visible plan unchanged.
 - 2026-12-29: Let a Mac app at rest sleep until something happens, instead of waking twice a second (47 times in low-level

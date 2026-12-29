@@ -1,0 +1,951 @@
+// What a user does with the text of rich blocks: selecting it across blocks, copying it, searching it, and clicking its links
+// and buttons. The selection and the search are pure; where a letter is on screen is asked of the host when it matters.
+namespace bloodkit
+
+// --- Find ---
+
+/// A search in the rich blocks of a page, kept in the app's state. Bind its `query` to a search field, declare it after the
+/// blocks with `p.rich_find(mut win.find)`, and call `next` and `prev` for Cmd+G and Shift+Cmd+G:
+///
+/// ```blood
+/// p.search(mut win.find.query, "Find")
+/// p.markdown("answer", data.answer)
+/// p.rich_find(mut win.find)
+/// ```
+///
+/// A new query goes to its first match, and the page scrolls to the active match whenever that changes.
+pub struct RichFind {
+    pub query: str = ""
+    /// The active match, from 0, and how many there are, as of the last `draw`
+    pub active: u64 = 0u64
+    pub count: u64 = 0u64
+    /// The query that `active` belongs to
+    shown: str = ""
+    /// Counts the times the page was sent to the active match
+    go: u32 = 0u32
+}
+
+pub fn RichFind.new() -> RichFind { RichFind {} }
+
+/// The next match; after the last one the first.
+pub fn RichFind.next(mut f: RichFind) {
+    if f.count == 0u64 { return }
+    f.active = if f.active + 1u64 < f.count { f.active + 1u64 } else { 0u64 }
+    f.go = ui_rich_bump(f.go)
+}
+
+/// The match before; before the first one the last.
+pub fn RichFind.prev(mut f: RichFind) {
+    if f.count == 0u64 { return }
+    f.active = if f.active == 0u64 { f.count - 1u64 } else { std.num.min(f.active, f.count) - 1u64 }
+    f.go = ui_rich_bump(f.go)
+}
+
+/// Ends the search.
+pub fn RichFind.clear(mut f: RichFind) {
+    f.query = ""
+    f.shown = ""
+    f.active = 0u64
+    f.count = 0u64
+}
+
+/// "3 of 12", "No matches", or "" without a query.
+pub fn RichFind.status(f: RichFind) -> str {
+    if f.query.len() == 0u64 { "" } else if f.count == 0u64 { "No matches" } else { "${f.active + 1u64} of ${f.count}" }
+}
+
+priv fn ui_rich_bump(n: u32) -> u32 { if n == 0xFFFFFFFFu32 { 1u32 } else { n + 1u32 } }
+
+/// The most matches one block shows.
+priv const UI_RICH_HITS_MAX: u64 = 20000u64
+
+/// Case-insensitive matches of a folded query (`ui_text_query_fold`) in `text`.
+pub fn ui_rich_matches(text: str, folded: str) -> Vec<UiRichHit> {
+    let out: Vec<UiRichHit> = Vec.new()
+    if folded.len() == 0u64 { return out }
+    let first = folded.byte(0u64)
+    let i = 0u64
+    while i < text.len() && out.len() < UI_RICH_HITS_MAX {
+        let b = text.byte(i)
+        if (b < 0x80u8 && ascii_lo(b) != first) || utf8_is_cont(b) { i = i + 1u64; continue }
+        let e = ui_fold_match(text, i, folded)
+        if e == 0u64 { i = i + 1u64; continue }
+        // A match covers whole characters: "e" in a decomposed accented letter takes the accent along
+        e = ui_grapheme_ceil(text, e)
+        out.push(UiRichHit { off: i.to_u32(), len: (e - i).to_u32() })
+        i = e
+    }
+    out
+}
+
+/// The matches of a block, from the cache if this block was searched for the same thing before.
+priv fn ui_rich_find_block(mut c: UiRichCache, plan: UiRichPlan, folded: str) -> Vec<UiRichHit> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].rev != plan.rev || c.entries[i].layout.text != plan.text { continue }
+        if c.entries[i].query != folded {
+            c.entries[i].hits = ui_rich_matches(plan.text, folded)
+            c.entries[i].query = folded.clone()
+        }
+        return c.entries[i].hits.clone()
+    }
+    ui_rich_matches(plan.text, folded)
+}
+
+/// Searches the rich blocks of `sections`. Returns whether `draw` has to run again for a number it may have shown already.
+priv fn ui_rich_find(mut sections: Vec<UiFormSectionPlan>, mut cache: UiRichCache, mut f: RichFind) -> bool {
+    let was = (f.active, f.count)
+    if f.query != f.shown {
+        f.shown = f.query.clone()
+        f.active = 0u64
+        f.go = ui_rich_bump(f.go)
+    }
+    let folded = ui_text_query_fold(f.query)
+    let total = 0u64
+    let active: Option<(u64, u64, u64)> = .None // the last match that isn't past the active one
+    for si in 0..sections.len() {
+        for ci in 0..sections[si].controls.len() {
+            if sections[si].controls[ci].rich.rev == 0u64 { continue }
+            let hits = if folded.len() == 0u64 { Vec.new() } else { ui_rich_find_block(mut cache, sections[si].controls[ci].rich, folded) }
+            if hits.len() > 0u64 && total <= f.active { active = .Some((si, ci, std.num.min(f.active - total, hits.len() - 1u64))) }
+            total = total + hits.len()
+            sections[si].controls[ci].rich.hits = move hits
+        }
+    }
+    f.count = total
+    if f.active >= total { f.active = if total == 0u64 { 0u64 } else { total - 1u64 } }
+    if active is .Some(at) {
+        sections[at.0].controls[at.1].rich.hits[at.2].active = true
+        sections[at.0].controls[at.1].rich.find_go = f.go
+    }
+    was.0 != f.active || was.1 != f.count
+}
+
+/// Highlights the matches of `find` in the page's `markdown`, `code` and `diff` blocks declared so far, counts them, and
+/// scrolls to the active one when it changes. Declare it after the blocks.
+pub fn Page.rich_find<Msg>(mut p: Page<Msg>, mut find: RichFind) {
+    if ui_rich_find(mut p.plan.form_sections, mut p.rich, mut find) { p.binding_changed = true }
+}
+
+/// `p.rich_find` for the blocks of a sheet.
+pub fn Sheet.rich_find<Msg>(mut sh: Sheet<Msg>, mut find: RichFind) {
+    if ui_rich_find(mut sh.plan.form_sections, mut sh.rich, mut find) { sh.binding_changed = true }
+}
+
+/// `p.rich_find` for the blocks of a cover.
+pub fn Cover.rich_find<Msg>(mut c: Cover<Msg>, mut find: RichFind) {
+    if ui_rich_find(mut c.plan.form_sections, mut c.rich, mut find) { c.binding_changed = true }
+}
+
+// --- Selection ---
+
+/// A block of text as it was drawn last. `pane` names the part of the window it is in (a page, its inspector, a sheet): a
+/// selection stays in one pane and goes through its blocks in order.
+pub struct UiRichBlock {
+    pub id: str = ""
+    pub pane: str = ""
+    pub surface: u32 = 0u32
+    /// Where it is on its surface
+    pub rect: Rect = Rect.zero()
+    /// Its layout is mirrored, for a language written from right to left
+    pub mirrored: bool = false
+    pub plan: UiRichPlan = UiRichPlan {}
+    pub cmds: Vec<UiCanvasDraw> = Vec.new()
+}
+
+/// A place in a block's text, in bytes.
+@derive(Eq)
+pub struct UiRichSpot {
+    pub block: str = ""
+    pub off: u32 = 0u32
+}
+
+/// A selection across blocks. `anchor` stays where it is while `focus` follows the pointer, so either can come first. It is
+/// pure: any view that keeps a list of `UiRichBlock` can use it.
+pub struct UiRichSelection {
+    pub pane: str = ""
+    pub anchor: UiRichSpot = UiRichSpot {}
+    pub focus: UiRichSpot = UiRichSpot {}
+    /// What a drag extends by: `UI_SEL_CHAR`, `UI_SEL_WORD` or `UI_SEL_LINE`
+    pub kind: u8 = UI_SEL_CHAR
+    pub active: bool = false
+    pub dragging: bool = false
+    /// The word or line first pressed, which stays selected during a drag
+    base: UiRichSpot = UiRichSpot {}
+    base_hi: u32 = 0u32
+}
+
+pub fn UiRichSelection.is_empty(s: UiRichSelection) -> bool { !s.active || s.anchor == s.focus }
+pub fn UiRichSelection.clear(mut s: UiRichSelection) { s = UiRichSelection {} }
+pub fn UiRichSelection.release(mut s: UiRichSelection) { s.dragging = false }
+
+priv fn ui_rich_index(blocks: [UiRichBlock], pane: str, id: str) -> Option<u64> {
+    for i in 0..blocks.len() { if blocks[i].id == id && blocks[i].pane == pane { return .Some(i) } }
+    .None
+}
+
+/// The pointer went down at byte `off` of `blocks[i]`. One click places the caret, two select a word, three a line or
+/// paragraph; Shift extends what is selected.
+pub fn UiRichSelection.press(mut s: UiRichSelection, blocks: [UiRichBlock], i: u64, off: u32, clicks: u64, shift: bool) {
+    if i >= blocks.len() { return }
+    let text = blocks[i].plan.text
+    let at = ui_grapheme_floor(text, off.to_u64()).to_u32()
+    if shift && s.active && s.pane == blocks[i].pane && ui_rich_index(blocks, s.pane, s.anchor.block) is .Some(_) {
+        s.kind = UI_SEL_CHAR
+        s.base = s.anchor.clone()
+        s.base_hi = s.anchor.off
+        s.focus = UiRichSpot { block: blocks[i].id.clone(), off: at }
+        s.dragging = true
+        return
+    }
+    s.kind = if clicks >= 3u64 { UI_SEL_LINE } else if clicks == 2u64 { UI_SEL_WORD } else { UI_SEL_CHAR }
+    let (lo, hi) = ui_sel_unit(text, s.kind, at)
+    s.pane = blocks[i].pane.clone()
+    s.anchor = UiRichSpot { block: blocks[i].id.clone(), off: lo }
+    s.focus = UiRichSpot { block: blocks[i].id.clone(), off: hi }
+    s.base = s.anchor.clone()
+    s.base_hi = hi
+    s.active = true
+    s.dragging = true
+}
+
+/// The pointer moved to byte `off` of `blocks[i]` with the button down.
+pub fn UiRichSelection.drag(mut s: UiRichSelection, blocks: [UiRichBlock], i: u64, off: u32) {
+    if !s.dragging || i >= blocks.len() || blocks[i].pane != s.pane { return }
+    let .Some(b) = ui_rich_index(blocks, s.pane, s.base.block) else { return }
+    let text = blocks[i].plan.text
+    let (lo, hi) = ui_sel_unit(text, s.kind, ui_grapheme_floor(text, off.to_u64()).to_u32())
+    let before = i < b || (i == b && lo < s.base.off)
+    s.anchor = UiRichSpot { block: s.base.block.clone(), off: if before { s.base_hi } else { s.base.off } }
+    s.focus = UiRichSpot { block: blocks[i].id.clone(), off: if before { lo } else if i == b { std.num.max(hi, s.base_hi) } else { hi } }
+}
+
+/// Selects all blocks of a pane.
+pub fn UiRichSelection.select_all(mut s: UiRichSelection, blocks: [UiRichBlock], pane: str) {
+    let first: Option<u64> = .None
+    let last = 0u64
+    for i in 0..blocks.len() {
+        if blocks[i].pane != pane { continue }
+        if first is .None { first = .Some(i) }
+        last = i
+    }
+    let .Some(from) = first else { return }
+    s = UiRichSelection { pane: pane.clone(), active: true }
+    s.anchor = UiRichSpot { block: blocks[from].id.clone(), off: 0u32 }
+    s.focus = UiRichSpot { block: blocks[last].id.clone(), off: blocks[last].plan.text.len().to_u32() }
+    s.base = s.anchor.clone()
+}
+
+/// The bytes of `blocks[i]` that are selected; both are the same where none are.
+pub fn UiRichSelection.range(s: UiRichSelection, blocks: [UiRichBlock], i: u64) -> (u32, u32) {
+    if s.is_empty() || i >= blocks.len() || blocks[i].pane != s.pane { return (0u32, 0u32) }
+    let .Some(a) = ui_rich_index(blocks, s.pane, s.anchor.block) else { return (0u32, 0u32) }
+    let .Some(f) = ui_rich_index(blocks, s.pane, s.focus.block) else { return (0u32, 0u32) }
+    let forward = a < f || (a == f && s.anchor.off <= s.focus.off)
+    let (from, to) = if forward { (a, f) } else { (f, a) }
+    if i < from || i > to { return (0u32, 0u32) }
+    let text = blocks[i].plan.text
+    let n = text.len()
+    let lo = if i == from { if forward { s.anchor.off } else { s.focus.off } } else { 0u32 }
+    let hi = if i == to { if forward { s.focus.off } else { s.anchor.off } } else { n.to_u32() }
+    // The text may have changed since, as an answer does that is being written
+    (ui_grapheme_floor(text, std.num.min(lo.to_u64(), n)).to_u32(), ui_grapheme_ceil(text, std.num.min(hi.to_u64(), n)).to_u32())
+}
+
+/// What Copy puts on the clipboard: lines break where the text does and not where it wraps, and a blank line is between blocks.
+pub fn UiRichSelection.copy_text(s: UiRichSelection, blocks: [UiRichBlock]) -> str {
+    let out = ""
+    if s.is_empty() { return out }
+    for i in 0..blocks.len() {
+        let (lo, hi) = s.range(blocks, i)
+        if hi <= lo { continue }
+        if out.len() > 0u64 { out.push("\n\n") }
+        out.push(blocks[i].plan.text[lo.to_u64()..hi.to_u64()])
+    }
+    out
+}
+
+// --- Where the text is ---
+
+/// The first command of the line that `cmd` is on: the runs after it start where the one before ended.
+priv fn ui_rich_line_first(cmds: [UiCanvasDraw], cmd: u64) -> u64 {
+    let i = cmd
+    while i > 0u64 && cmds[i].kind == UI_CV_TEXT_FLOW { i = i - 1u64 }
+    i
+}
+
+priv fn ui_rich_run_width(mut ctx: RenderContext, c: UiCanvasDraw, text: str) -> f32 needs { BkHost } {
+    if text.len() == 0u64 { return 0.0 }
+    ctx_measure_text_style(mut ctx, text, c.font_size, c.weight, if c.mono { FONT_MONO } else if c.italic { FONT_ITALIC } else { FONT_PROPORTIONAL }).w
+}
+
+/// Part of a block's text the way it is drawn, where a tab is four spaces.
+priv fn ui_rich_as_drawn(text: str, from: u64, to: u64) -> str {
+    let part = text[from..to].clone()
+    part.replace("\t", "    ").clone()
+}
+
+/// Where a run really starts, and its width.
+priv fn ui_rich_run_span(mut ctx: RenderContext, cmds: [UiCanvasDraw], cmd: u64) -> (f32, f32) needs { BkHost } {
+    let first = ui_rich_line_first(cmds, cmd)
+    let x = cmds[first].x
+    for i in first..cmd { x = x + ui_rich_run_width(mut ctx, cmds[i], cmds[i].text) }
+    (x, ui_rich_run_width(mut ctx, cmds[cmd], cmds[cmd].text))
+}
+
+/// Whether the letters of a run go the other way than the block's layout, so that its first letter is at its far end.
+priv fn ui_rich_run_flips(c: UiCanvasDraw, mirrored: bool) -> bool { mirrored != text_runs_from_right(c.text) }
+
+/// How far into its run the byte `off` of the block's text is drawn.
+priv fn ui_rich_run_x(mut ctx: RenderContext, plan: UiRichPlan, cmds: [UiCanvasDraw], r: UiRichRun, off: u32, w: f32, mirrored: bool) -> f32 needs { BkHost } {
+    let c = cmds[r.cmd.to_u64()]
+    let d = if off <= r.off { 0.0 } else if off >= r.off + r.len { w } else {
+        ui_rich_run_width(mut ctx, c, ui_rich_as_drawn(plan.text, r.off.to_u64(), off.to_u64()))
+    }
+    if ui_rich_run_flips(c, mirrored) { w - d } else { d }
+}
+
+/// The rectangles of a stretch of text, in the block: one for each line it is on, or more in a table.
+pub fn ui_rich_rects(mut ctx: RenderContext, plan: UiRichPlan, cmds: [UiCanvasDraw], lo: u32, hi: u32, mirrored: bool) -> Vec<Rect> needs { BkHost } {
+    let out: Vec<Rect> = Vec.new()
+    for r in plan.runs.view_of() {
+        if r.off + r.len <= lo || r.off >= hi { continue }
+        let (x, w) = ui_rich_run_span(mut ctx, cmds, r.cmd.to_u64())
+        let a = ui_rich_run_x(mut ctx, plan, cmds, r, std.num.max(lo, r.off), w, mirrored)
+        let b = ui_rich_run_x(mut ctx, plan, cmds, r, std.num.min(hi, r.off + r.len), w, mirrored)
+        let piece = Rect.new(x + fmin_f32(a, b), r.y, (b - a).abs(), r.h)
+        let n = out.len()
+        if n > 0u64 && out[n - 1u64].y == piece.y && (out[n - 1u64].x + out[n - 1u64].w - piece.x).abs() < 0.75 {
+            out[n - 1u64].w = piece.x + piece.w - out[n - 1u64].x
+        } else if piece.w > 0.0 { out.push(piece) }
+    }
+    out
+}
+
+/// The byte of a block's text that is nearest to a point in the block. Between two letters it is the nearer edge.
+pub fn ui_rich_offset_at(mut ctx: RenderContext, plan: UiRichPlan, cmds: [UiCanvasDraw], x: f32, y: f32, mirrored: bool) -> u32 needs { BkHost } {
+    let near: f32 = 1.0e12
+    for r in plan.runs.view_of() { near = fmin_f32(near, ui_rich_gap(y, r.y, r.h)) }
+    let best: f32 = 1.0e12
+    let hit = UiRichRun {}
+    let hit_x: f32 = 0.0
+    let hit_w: f32 = 0.0
+    for r in plan.runs.view_of() {
+        if ui_rich_gap(y, r.y, r.h) > near + 0.01 { continue }
+        let (rx, rw) = ui_rich_run_span(mut ctx, cmds, r.cmd.to_u64())
+        let d = ui_rich_gap(x, rx, rw)
+        if d < best { best = d; hit = r; hit_x = rx; hit_w = rw }
+    }
+    if hit.len == 0u32 { return 0u32 }
+    let c = cmds[hit.cmd.to_u64()]
+    let from = hit.off.to_u64()
+    let end = from + hit.len.to_u64()
+    let want = if ui_rich_run_flips(c, mirrored) { hit_x + hit_w - x } else { x - hit_x }
+    if want <= 0.0 { return hit.off }
+    if want >= hit_w { return hit.off + hit.len }
+    let cuts: Vec<u64> = Vec.new()
+    let at = from
+    while at < end { cuts.push(at); at = ui_grapheme_ceil(plan.text, at + 1u64) }
+    cuts.push(end)
+    let lo = 0u64
+    let hi = cuts.len() - 1u64
+    let lo_x: f32 = 0.0
+    let hi_x = hit_w
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        let mx = ui_rich_run_width(mut ctx, c, ui_rich_as_drawn(plan.text, from, cuts[mid]))
+        if mx <= want { lo = mid; lo_x = mx } else { hi = mid; hi_x = mx }
+    }
+    cuts[if want - lo_x <= hi_x - want { lo } else { hi }].to_u32()
+}
+
+/// How far `v` is outside of `at .. at + len`.
+priv fn ui_rich_gap(v: f32, at: f32, len: f32) -> f32 { if v < at { at - v } else if v > at + len { v - at - len } else { 0.0 } }
+
+// --- What a window keeps ---
+
+/// The timer that turns the checkmark of a Copy button back.
+pub const UI_TIMER_RICH_COPIED: u32 = 0xFFFF0003u32
+priv const UI_RICH_COPIED_MS: u32 = 1500u32
+
+pub const UI_MENU_RICH_COPY: u32 = 0x41000010u32
+pub const UI_MENU_RICH_COPY_LINK: u32 = 0x41000011u32
+pub const UI_MENU_RICH_SELECT_ALL: u32 = 0x41000012u32
+pub const UI_MENU_RICH_OPEN_LINK: u32 = 0x41000013u32
+
+priv struct UiRichRt {
+    /// The blocks of the last frame in order, and those of the one before while a frame is drawn
+    blocks: Vec<UiRichBlock> = Vec.new()
+    before: Vec<UiRichBlock> = Vec.new()
+    next: u64 = 0u64
+    sel: UiRichSelection = UiRichSelection {}
+    /// What is selected in the frame being drawn
+    picked: Vec<UiRichPicked> = Vec.new()
+    /// The pane that was clicked last, "" when something else was: Cmd+A is for it
+    pane: str = ""
+    /// The Copy button that shows a checkmark
+    copied: str = ""
+    /// The link the open menu is for: its block's region id and its address
+    link_id: str = ""
+    link: str = ""
+    /// The selected text as AppKit knows it
+    told: str = ""
+    /// The iOS edit menu: whether it should be up, the number of the last one, on which surface it is, and what it is for
+    menu: bool = false
+    menu_no: u32 = 0u32
+    menu_surface: Option<u32> = .None
+    /// The last trip to a match in each pane
+    went: Vec<(str, u32)> = Vec.new()
+    trip: Option<UiRichTrip> = .None
+}
+
+/// The selected part of a block. `through`: the selection goes on in the next one, and what was added to the text is in it.
+priv struct UiRichPicked {
+    id: str
+    lo: u32
+    hi: u32
+    through: bool
+}
+
+/// A match that a page has to scroll to once it is drawn.
+priv struct UiRichTrip {
+    pane: str
+    go: u32
+    scroll_id: str
+    /// The line of the match, and the part of the surface that can be seen
+    y: f32
+    h: f32
+    top: f32
+    bottom: f32
+}
+
+/// The part of the window a control is in: what `ui_pane_key` puts before the app's id.
+priv fn ui_rich_pane(id: str) -> str {
+    for i in 0..id.len() { if id.byte(i) == 0x1Fu8 { return id[0u64..i].clone() } }
+    ""
+}
+
+/// After a `draw`: takes the layouts back from its `App`. A `draw` that left a scope early lost them, and starts again.
+priv fn ui_rich_keep(mut rt: UiWindowRuntime, mut layouts: UiRichCache) {
+    std.mem.swap(mut rt.rich_cache, mut layouts)
+    if !rt.rich_cache.on { rt.rich_cache = ui_rich_cache_new() }
+}
+
+/// The selection is between two blocks, and the second one isn't known yet while those before it are drawn. So what is
+/// selected in each block is worked out before, from the blocks that the user saw.
+priv fn ui_rich_begin(mut rt: UiWindowRuntime) {
+    rt.rich.picked.clear()
+    if !rt.rich.sel.is_empty() {
+        for i in 0..rt.rich.blocks.len() {
+            let (lo, hi) = rt.rich.sel.range(rt.rich.blocks.view_of(), i)
+            if hi <= lo { continue }
+            rt.rich.picked.push(UiRichPicked { id: rt.rich.blocks[i].id.clone(), lo, hi, through: true })
+        }
+        let n = rt.rich.picked.len()
+        if n > 0u64 { rt.rich.picked[n - 1u64].through = false }
+    }
+    std.mem.swap(mut rt.rich.blocks, mut rt.rich.before)
+    rt.rich.blocks.clear()
+    rt.rich.next = 0u64
+    rt.rich.trip = .None
+}
+
+/// A frame that is given up before anything of it was drawn: the blocks on screen are still those of the last one.
+priv fn ui_rich_abandon(mut rt: UiWindowRuntime) {
+    if rt.rich.blocks.len() == 0u64 { std.mem.swap(mut rt.rich.blocks, mut rt.rich.before) }
+}
+
+priv fn ui_rich_picked(rt: UiWindowRuntime, id: str, text: str) -> (u32, u32) {
+    for p in rt.rich.picked.view_of() {
+        if p.id != id { continue }
+        let n = text.len()
+        let hi = if p.through { n } else { ui_grapheme_ceil(text, std.num.min(p.hi.to_u64(), n)) }
+        return (ui_grapheme_floor(text, std.num.min(p.lo.to_u64(), n)).to_u32(), hi.to_u32())
+    }
+    (0u32, 0u32)
+}
+
+/// Remembers a block that is in this frame, also one out of sight, which can still be part of a selection.
+priv fn ui_rich_note(mut rt: UiWindowRuntime, ctx: RenderContext, c: UiControlPlan, cr: Rect, scroll_id: str, top: f32, bottom: f32) {
+    let b = UiRichBlock {}
+    let n = rt.rich.before.len()
+    for k in 0..n {
+        // The blocks mostly come in the order they had
+        let i = (rt.rich.next + k) % n
+        if rt.rich.before[i].id != c.id { continue }
+        std.mem.swap(mut b, mut rt.rich.before[i])
+        rt.rich.next = i + 1u64
+        break
+    }
+    if b.id != c.id || b.plan.rev != c.rich.rev || b.plan.app_links != c.rich.app_links {
+        b = UiRichBlock { id: c.id.clone(), pane: ui_rich_pane(c.id), plan: c.rich.clone(), cmds: c.canvas_cmds.clone() }
+    }
+    b.surface = ctx.surface_id
+    b.rect = ctx_dir_rect(ctx, cr)
+    b.mirrored = ctx_is_rtl(ctx)
+    if c.rich.find_go != 0u32 { ui_rich_note_trip(mut rt, b, c.rich, cr, scroll_id, top, bottom) }
+    rt.rich.blocks.push(move b)
+}
+
+priv fn ui_rich_note_trip(mut rt: UiWindowRuntime, b: UiRichBlock, plan: UiRichPlan, cr: Rect, scroll_id: str, top: f32, bottom: f32) {
+    for w in rt.rich.went.view_of() { if w.0 == b.pane && w.1 == plan.find_go { return } }
+    for hit in plan.hits.view_of() {
+        if !hit.active { continue }
+        for r in plan.runs.view_of() {
+            if r.off + r.len <= hit.off { continue }
+            rt.rich.trip = .Some(UiRichTrip { pane: b.pane.clone(), go: plan.find_go, scroll_id: scroll_id.clone(), y: cr.y + r.y, h: r.h, top, bottom })
+            return
+        }
+    }
+}
+
+/// How far a page moves to show a line: not at all if it can be seen already, else until it is a third down the page.
+pub fn ui_rich_trip_by(y: f32, h: f32, top: f32, bottom: f32) -> f32 {
+    if y >= top + 4.0 && y + h <= bottom - 4.0 { 0.0 } else { y - (top + (bottom - top) * 0.33) }
+}
+
+/// The scroll of a form: its own, or that of the page the form is a block of.
+priv fn ui_rich_scroll(rt: UiWindowRuntime, id: str) -> Option<u64> {
+    for i in 0..rt.scrolls.len() { if rt.scrolls[i].id == id { return .Some(i) } }
+    for i in 0..rt.scrolls.len() { if rt.scrolls[i].id.len() > 0u64 && id.starts_with("${rt.scrolls[i].id}::form") { return .Some(i) } }
+    .None
+}
+
+/// After all blocks of a frame are drawn: forgets a selection whose text is gone, tells AppKit what is selected, and goes to
+/// the active match.
+priv fn ui_rich_finish(mut rt: UiWindowRuntime, mut ctx: RenderContext) needs { BkHost } {
+    // A block that came or went may be within the selection
+    if rt.rich.sel.active && rt.rich.before.len() != rt.rich.blocks.len() { rt.needs_settle = true }
+    rt.rich.before.clear()
+    if rt.rich.sel.active {
+        let blocks = rt.rich.blocks.view_of()
+        if ui_rich_index(blocks, rt.rich.sel.pane, rt.rich.sel.anchor.block) is .None || ui_rich_index(blocks, rt.rich.sel.pane, rt.rich.sel.focus.block) is .None {
+            rt.rich.sel.clear()
+            rt.rich.menu = false
+        }
+    }
+    ui_rich_tell(mut rt, ctx.handle)
+    ui_rich_travel(mut rt, ctx)
+}
+
+/// Goes to the active match of what was just drawn. While its surface is still the one being drawn: the system looks for the
+/// scroll view there, and a sheet and each iOS page have their own.
+priv fn ui_rich_travel(mut rt: UiWindowRuntime, ctx: RenderContext) needs { BkHost } {
+    if rt.rich.trip.take() is .Some(trip) {
+        // Only now: a frame can be given up before it is shown
+        let known = false
+        for i in 0..rt.rich.went.len() { if rt.rich.went[i].0 == trip.pane { rt.rich.went[i].1 = trip.go; known = true } }
+        if !known { rt.rich.went.push((trip.pane.clone(), trip.go)) }
+        let .Some(sc) = ui_rich_scroll(rt, trip.scroll_id) else { return }
+        let by = ui_rich_trip_by(trip.y, trip.h, trip.top, trip.bottom)
+        if by == 0.0 { return }
+        let max = rt_max_offset(rt, sc)
+        let from = ui_scroll_offset(rt, sc)
+        let to = (from + by.to_f64()).round()
+        if to > max { to = max }
+        if to < 0.0 { to = 0.0 }
+        if (to - from).abs() < 1.0 { return }
+        rt.scrolls[sc].land = to
+        rt.scrolls[sc].away = true // a list of the page that follows its end waits
+        rt_move_page(mut rt, ctx, sc, rt.scrolls[sc].id.clone(), to, ctx.prefs.reduce_motion == 0u32)
+        rt.needs_settle = true
+    }
+}
+
+/// Edit > Copy, Cmd+C and the Services menu ask AppKit's first responder, so it has the selected text before they do.
+priv fn ui_rich_tell(mut rt: UiWindowRuntime, handle: u64) needs { BkHost } {
+    if rt.platform != PLATFORM_MACOS || handle == 0u64 { return }
+    let text = rt.rich.sel.copy_text(rt.rich.blocks.view_of())
+    if text == rt.rich.told { return }
+    BkHost.canvas_selection(handle, std.bytes.of_str(text))
+    rt.rich.told = move text
+}
+
+// --- Drawing ---
+
+/// The colour of a link: the app's tint, darker or lighter where it would be hard to read.
+pub fn ui_rich_link_ink(accent: Color, light: bool, high_contrast: bool) -> Color {
+    ui_legible(accent, light, if high_contrast { 7.5 } else { 5.0 })
+}
+
+/// Behind selected text. In a window that isn't in front it is AppKit's grey, which can still be told from the cards.
+priv fn ui_rich_selection_fill(ctx: RenderContext) -> Color {
+    if ctx.is_ios_platform || ctx.prefs.is_active != 0u32 { return ctx.palette.selection_bg }
+    if ctx.is_light_mode { Color.hex(0xDCDCDC, 1.0) } else { Color.hex(0x464646, 1.0) }
+}
+
+/// Behind a match, and behind the active one. The ink on top keeps its contrast in light and dark.
+pub fn ui_rich_hit_fill(active: bool, light: bool) -> Color {
+    if active { if light { Color.rgba(1.0, 0.62, 0.04, 0.75) } else { Color.rgba(1.0, 0.58, 0.0, 0.55) } }
+    else if light { Color.rgba(1.0, 0.84, 0.04, 0.42) } else { Color.rgba(1.0, 0.84, 0.04, 0.26) }
+}
+
+/// Draws a rich block at `cr` and says where it can be clicked. `scroll_id` is the form's, and `top` and `bottom` the part of
+/// the surface between its bars.
+priv fn ui_draw_rich(
+    mut rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, cr: Rect, c: UiControlPlan, sys: SystemColors,
+    scroll_id: str, top: f32, bottom: f32
+) needs { BkHost } {
+    ui_rich_note(mut rt, ctx, c, cr, scroll_id, top, bottom)
+    if cr.y > ctx.viewport.h + 100.0 || cr.y + cr.h < -100.0 { ui_rich_ax(mut rt, mut ctx, c, cr); return }
+    let mirrored = ctx_is_rtl(ctx)
+    let cmds = c.canvas_cmds.view_of()
+    // The block's own region reads all of it, once
+    ctx_push_decorative(mut ctx)
+    ui_draw_canvas_cmds(mut ctx, layer, cr, cmds, sys, UI_CV_PASS_SHAPES)
+    ctx_push_clip(mut ctx, cr)
+    for hit in c.rich.hits.view_of() {
+        let edge = if hit.active && ctx.prefs.diff_without_color != 0u32 { 1.5 } else { 0.0 }
+        for r in ui_rich_seen(mut ctx, c, cr, hit.off, hit.off + hit.len, mirrored) {
+            ctx_add_rect(mut ctx, layer, Rect.new(cr.x + r.x - 1.0, cr.y + r.y, r.w + 2.0, r.h), ui_rich_hit_fill(hit.active, ctx.is_light_mode), 3.0, edge, ctx.palette.text_primary)
+        }
+    }
+    let (lo, hi) = ui_rich_picked(rt, c.id, c.rich.text)
+    if hi > lo {
+        let fill = ui_rich_selection_fill(ctx)
+        for r in ui_rich_seen(mut ctx, c, cr, lo, hi, mirrored) {
+            ctx_add_rect(mut ctx, layer, Rect.new(cr.x + r.x, cr.y + r.y, r.w, r.h), fill, 0.0, 0.0, Color.clear())
+        }
+    }
+    ctx_pop_clip(mut ctx)
+    ui_draw_canvas_cmds(mut ctx, layer, cr, cmds, sys, UI_CV_PASS_TEXT)
+    for b in c.rich.buttons.view_of() {
+        if b.kind != UI_RICH_COPY { continue }
+        let br = Rect.new(cr.x + b.x, cr.y + b.y, b.w, b.h)
+        let done = rt.rich.copied == b.id
+        let hot = ctx.hovered_id == b.id
+        let size: f32 = if ctx.is_ios_platform { 15.0 } else { 12.0 }
+        if hot {
+            let side = fmin_f32(fmin_f32(b.w, b.h) - 4.0, 24.0)
+            ctx_add_rect(mut ctx, layer, Rect.new(rect_center_x(br) - side * 0.5, rect_center_y(br) - side * 0.5, side, side), if ctx.is_light_mode { Color.black(0.07) } else { Color.white(0.12) }, 5.0, 0.0, Color.clear())
+        }
+        ctx_add_symbol(mut ctx, layer, if done { "checkmark" } else { "doc.on.doc" }, rect_center_x(br), rect_center_y(br), size, 500u32, if done { ui_accent(.Green, ctx.is_light_mode, true) } else if hot { ctx.palette.text_primary } else { ctx.palette.text_secondary }, VIBRANCY_NONE)
+    }
+    ctx_pop_decorative(mut ctx)
+    ui_rich_ax(mut rt, mut ctx, c, cr)
+    ui_rich_links(mut ctx, c, cr, mirrored)
+    if ctx.is_ios_platform { ui_rich_sync_menu(mut rt, mut ctx, c, cr, lo, hi, mirrored) }
+}
+
+/// `ui_rich_rects` for what can be seen. A selection can be thousands of lines long.
+priv fn ui_rich_seen(mut ctx: RenderContext, c: UiControlPlan, cr: Rect, lo: u32, hi: u32, mirrored: bool) -> Vec<Rect> needs { BkHost } {
+    let part = UiRichPlan {}
+    let first = true
+    for r in c.rich.runs.view_of() {
+        if r.off + r.len <= lo || r.off >= hi || cr.y + r.y > ctx.viewport.h || cr.y + r.y + r.h < 0.0 { continue }
+        part.runs.push(r.clone())
+        first = false
+    }
+    if first { return Vec.new() }
+    part.text = c.rich.text.clone()
+    ui_rich_rects(mut ctx, part, c.canvas_cmds.view_of(), lo, hi, mirrored)
+}
+
+/// The regions of the text and the buttons, which VoiceOver finds as well.
+priv fn ui_rich_ax(mut rt: UiWindowRuntime, mut ctx: RenderContext, c: UiControlPlan, cr: Rect) {
+    if c.rich.text.len() > 0u64 {
+        let hr = HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_STATIC_TEXT, c.label)
+        hr.cursor = CURSOR_IBEAM
+        hr.selectable = true
+        hr.has_menu = !ctx.is_ios_platform // iOS has its edit menu
+        ctx_add_hit(mut ctx, hr)
+    }
+    for b in c.rich.buttons.view_of() {
+        let hr = HitRegion.new(b.id, Rect.new(cr.x + b.x, cr.y + b.y, b.w, b.h), 21, AX_ROLE_BUTTON, b.label)
+        hr.cursor = CURSOR_POINTER
+        hr.value_str = if b.kind == UI_RICH_TOGGLE { b.value.clone() } else if rt.rich.copied == b.id { "Copied" } else { "" }
+        ctx_add_hit(mut ctx, hr)
+    }
+}
+
+/// A region for each piece of a link. VoiceOver finds only the first piece, with the text of the whole link.
+priv fn ui_rich_links(mut ctx: RenderContext, c: UiControlPlan, cr: Rect, mirrored: bool) needs { BkHost } {
+    let runs = c.rich.runs.view_of()
+    let last = 0u32
+    for i in 0..runs.len() {
+        let link = runs[i].link
+        if link == 0u32 || link.to_u64() > c.rich.links.len() || c.rich.links[link.to_u64() - 1u64].len() == 0u64 { continue }
+        let first = link != last
+        last = link
+        let y = cr.y + runs[i].y
+        if y > ctx.viewport.h || y + runs[i].h < 0.0 { continue }
+        let (x, w) = ui_rich_run_span(mut ctx, c.canvas_cmds.view_of(), runs[i].cmd.to_u64())
+        let label = ""
+        for r in runs { if r.link == link { label.push(c.rich.text[r.off.to_u64()..(r.off + r.len).to_u64()]) } }
+        let hr = HitRegion.new(rich_link_id(c.id, link.to_u64() - 1u64), Rect.new(cr.x + x, y, w, runs[i].h), 20, AX_ROLE_LINK, label.trim())
+        hr.cursor = CURSOR_POINTER
+        hr.has_menu = !ctx.is_ios_platform
+        hr.ax_hidden = !first
+        ctx_add_hit(mut ctx, hr)
+    }
+}
+
+// --- Events ---
+
+/// The block that a hit region belongs to.
+priv fn ui_rich_block_of(rt: UiWindowRuntime, id: str) -> Option<u64> {
+    let end = id.len()
+    for i in 0..id.len() { if id.byte(i) == 0x1Eu8 { end = i; break } }
+    let key = id[0u64..end].clone()
+    for i in 0..rt.rich.blocks.len() { if rt.rich.blocks[i].id == key { return .Some(i) } }
+    .None
+}
+
+/// The block of a pane that is nearest to a point on its surface, and the byte of its text there.
+priv fn ui_rich_spot(mut rt: UiWindowRuntime, handle: u64, pane: str, x: f32, y: f32) -> Option<(u64, u32)> needs { BkHost } {
+    let best: Option<u64> = .None
+    let near: f32 = 1.0e12
+    for i in 0..rt.rich.blocks.len() {
+        let r = rt.rich.blocks[i].rect
+        if rt.rich.blocks[i].pane != pane || rt.rich.blocks[i].plan.runs.len() == 0u64 { continue }
+        let d = ui_rich_gap(y, r.y, r.h) * 1000.0 + ui_rich_gap(x, r.x, r.w)
+        if d < near { near = d; best = .Some(i) }
+    }
+    let i = best ?? return .None
+    let r = rt.rich.blocks[i].rect
+    let mirrored = rt.rich.blocks[i].mirrored
+    rt.tile_ctx.handle = handle
+    let off = ui_rich_offset_at(mut rt.tile_ctx, rt.rich.blocks[i].plan, rt.rich.blocks[i].cmds.view_of(), if mirrored { r.x + r.w - x } else { x - r.x }, y - r.y, mirrored)
+    .Some((i, off))
+}
+
+/// A left click went down on `hit`, or on nothing. Text begins a selection, and anything else ends the one there is.
+priv fn ui_rich_press(mut rt: UiWindowRuntime, handle: u64, hit: Option<HitRegion>, ev: Event) needs { BkHost } {
+    if hit is .Some(hr) {
+        if ui_rich_block_of(rt, hr.id) is .Some(i) {
+            rt.rich.pane = rt.rich.blocks[i].pane.clone()
+            if !hr.selectable { return }
+            if ui_rich_spot(mut rt, handle, rt.rich.pane.clone(), ev.x, ev.y) is .Some(at) {
+                rt.rich.sel.press(rt.rich.blocks.view_of(), at.0, at.1, std.num.max(ev.a, 1u32).to_u64(), (ev.mods & MOD_SHIFT) != 0u32)
+                ui_rich_tell(mut rt, handle)
+            }
+            return
+        }
+    }
+    rt.rich.pane = ""
+    if rt.rich.sel.active {
+        rt.rich.sel.clear()
+        ui_rich_tell(mut rt, handle)
+    }
+}
+
+priv fn ui_rich_drag(mut rt: UiWindowRuntime, handle: u64, x: f32, y: f32) -> bool needs { BkHost } {
+    if !rt.rich.sel.dragging { return false }
+    if ui_rich_spot(mut rt, handle, rt.rich.sel.pane.clone(), x, y) is .Some(at) {
+        rt.rich.sel.drag(rt.rich.blocks.view_of(), at.0, at.1)
+        ui_rich_tell(mut rt, handle)
+    }
+    true
+}
+
+/// Copies the selection. False when nothing is selected.
+priv fn ui_rich_copy_selection(rt: UiWindowRuntime) -> bool needs { BkHost } {
+    let text = rt.rich.sel.copy_text(rt.rich.blocks.view_of())
+    if text.len() == 0u64 { return false }
+    host_clipboard_set(text)
+    true
+}
+
+/// Selects all of the text that was clicked last. False when that wasn't text.
+priv fn ui_rich_select_all(mut rt: UiWindowRuntime, handle: u64) -> bool needs { BkHost } {
+    if rt.rich.pane.len() == 0u64 && !rt.rich.sel.active { return false }
+    let pane = if rt.rich.sel.active { rt.rich.sel.pane.clone() } else { rt.rich.pane.clone() }
+    rt.rich.sel.select_all(rt.rich.blocks.view_of(), pane)
+    ui_rich_tell(mut rt, handle)
+    rt.rich.sel.active
+}
+
+/// The Mac's pointer and keys, before the rest of the window sees them. Returns whether that is all there is to an event.
+priv fn ui_rich_event_mac(mut rt: UiWindowRuntime, app: AppController, ev: Event) -> bool needs { BkHost } {
+    let handle = app.win.handle
+    if ev.kind == EV_MOUSE_DOWN { ui_rich_press(mut rt, handle, app_hit_test(app, ev), ev); return false }
+    if ev.kind == EV_MOUSE_DRAGGED { return ui_rich_drag(mut rt, handle, ev.x, ev.y) }
+    if ev.kind == EV_MOUSE_UP { rt.rich.sel.release(); return false }
+    if ctx_is_text_focused(app.ctx) { return false }
+    let cmd = ev.kind == EV_KEY_DOWN && (ev.mods & MOD_CMD) != 0u32 && (ev.mods & (MOD_SHIFT | MOD_ALT | MOD_CTRL)) == 0u32
+    let key = if cmd || ev.kind == EV_KEY_DOWN { keycode_to_str(ev.a) } else { "" }
+    if (ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_COPY) || (cmd && key == "c") { return ui_rich_copy_selection(rt) }
+    if (ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_SELECT_ALL) || (cmd && key == "a") { return ui_rich_select_all(mut rt, handle) }
+    if rt.rich.sel.active && !rt.rich.sel.is_empty() && ((ev.kind == EV_KEY_DOWN && ev.a == 53u32) || (ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_ESCAPE && ev.b == 0u32)) {
+        rt.rich.sel.clear()
+        ui_rich_tell(mut rt, handle)
+        return true
+    }
+    false
+}
+
+/// Whether a link may be opened without asking the app. Any other address can be anything, and the text may be a stranger's.
+pub fn ui_rich_opens(url: str) -> bool {
+    let u = ui_text_query_fold(url)
+    for scheme in ["https://", "http://", "mailto:", "tel:"] { if u.starts_with(scheme) { return true } }
+    false
+}
+
+/// The address of a link's region, and whether the app takes it.
+priv fn ui_rich_link_of(rt: UiWindowRuntime, id: str) -> Option<(str, bool)> {
+    let i = ui_rich_block_of(rt, id) ?? return .None
+    for k in 0..rt.rich.blocks[i].plan.links.len() {
+        if rich_link_id(rt.rich.blocks[i].id, k) == id { return .Some((rt.rich.blocks[i].plan.links[k].clone(), rt.rich.blocks[i].plan.app_links)) }
+    }
+    .None
+}
+
+/// A click on `id`: opens its link or copies what its button is for. False when the app has to hear of the click.
+priv fn ui_rich_click(mut rt: UiWindowRuntime, handle: u64, id: str) -> bool needs { BkHost } {
+    if ui_rich_link_of(rt, id) is .Some(link) {
+        if link.1 { return false }
+        if ui_rich_opens(link.0) { let _ = host_open_url(link.0) }
+        return true
+    }
+    let i = ui_rich_block_of(rt, id) ?? return false
+    for b in rt.rich.blocks[i].plan.buttons.view_of() {
+        if b.id != id || b.kind != UI_RICH_COPY { continue }
+        host_clipboard_set(b.value)
+        rt.rich.copied = id.clone()
+        repeat_timer_stop(handle, UI_TIMER_RICH_COPIED)
+        repeat_timer_start(handle, UI_TIMER_RICH_COPIED, UI_RICH_COPIED_MS)
+        rt.needs_settle = true
+        return true
+    }
+    false
+}
+
+/// Whether a timer's tick was for the checkmark.
+priv fn ui_rich_tick(mut rt: UiWindowRuntime, handle: u64, ev: Event) -> bool needs { BkHost } {
+    if ev.kind != EV_REPEAT_TICK || ev.a != UI_TIMER_RICH_COPIED { return false }
+    repeat_timer_stop(handle, UI_TIMER_RICH_COPIED)
+    rt.rich.copied = ""
+    true
+}
+
+/// The items of the menu for what is selected and the link that was clicked.
+priv fn ui_rich_menu(rt: UiWindowRuntime, links_first: bool) -> ContextMenuBuilder {
+    let mb = ContextMenuBuilder.new()
+    if links_first && rt.rich.link.len() > 0u64 {
+        ctx_menu_item(mut mb, UI_MENU_RICH_OPEN_LINK, "Open Link")
+        ctx_menu_item(mut mb, UI_MENU_RICH_COPY_LINK, "Copy Link")
+        ctx_menu_separator(mut mb)
+    }
+    if !links_first {
+        if rt.rich.link.len() > 0u64 { ctx_menu_item(mut mb, UI_MENU_RICH_COPY_LINK, "Copy Link") }
+        return mb // UIKit adds Copy and Select All itself
+    }
+    ctx_menu_item_ex(mut mb, UI_MENU_RICH_COPY, "Copy", "", false, false, rt.rich.sel.is_empty())
+    ctx_menu_item(mut mb, UI_MENU_RICH_SELECT_ALL, "Select All")
+    mb
+}
+
+/// Gets the Mac's menu ready for a right click on text or a link. A click outside of the selection selects the word there first,
+/// as text views do, and VoiceOver's Show Menu, which has no place in the text, the whole block.
+priv fn ui_rich_aim_menu(mut rt: UiWindowRuntime, handle: u64, id: str, pt: Point, spoken: bool) -> bool needs { BkHost } {
+    let i = ui_rich_block_of(rt, id) ?? return false
+    let blocks = rt.rich.blocks.view_of()
+    let is_button = false
+    for b in rt.rich.blocks[i].plan.buttons.view_of() { if b.id == id { is_button = true } }
+    if is_button { return false }
+    rt.rich.link = ""
+    rt.rich.link_id = id.clone()
+    if ui_rich_link_of(rt, id) is .Some(link) { rt.rich.link = link.0 }
+    rt.rich.pane = rt.rich.blocks[i].pane.clone()
+    if spoken {
+        if rt.rich.sel.is_empty() {
+            rt.rich.sel.press(blocks, i, 0u32, 1u64, false)
+            rt.rich.sel.focus.off = rt.rich.blocks[i].plan.text.len().to_u32()
+        }
+    } else if ui_rich_spot(mut rt, handle, rt.rich.pane.clone(), pt.x, pt.y) is .Some(at) {
+        let (lo, hi) = rt.rich.sel.range(rt.rich.blocks.view_of(), at.0)
+        if at.1 < lo || at.1 > hi || hi == lo { rt.rich.sel.press(rt.rich.blocks.view_of(), at.0, at.1, 2u64, false) }
+    }
+    rt.rich.sel.release()
+    ui_rich_tell(mut rt, handle)
+    true
+}
+
+/// Opens that menu. False where there is no text.
+priv fn ui_rich_context_menu(mut rt: UiWindowRuntime, handle: u64, id: str, pt: Point, spoken: bool) -> bool needs { BkHost } {
+    if !ui_rich_aim_menu(mut rt, handle, id, pt, spoken) { return false }
+    ctx_menu_show(ui_rich_menu(rt, true), handle, pt)
+    true
+}
+
+/// An item of that menu. `.Some` with an id: the app takes this link, so it hears of a click on it.
+priv fn ui_rich_menu_action(mut rt: UiWindowRuntime, handle: u64, item: u32) -> (bool, str) needs { BkHost } {
+    if item == UI_MENU_RICH_COPY { let _ = ui_rich_copy_selection(rt); return (true, "") }
+    if item == UI_MENU_RICH_COPY_LINK { host_clipboard_set(rt.rich.link); return (true, "") }
+    if item == UI_MENU_RICH_SELECT_ALL { let _ = ui_rich_select_all(mut rt, handle); return (true, "") }
+    if item == UI_MENU_RICH_OPEN_LINK {
+        let id = rt.rich.link_id.clone()
+        return (true, if ui_rich_click(mut rt, handle, id) { "" } else { id })
+    }
+    (false, "")
+}
+
+// --- iOS ---
+// A long press selects a word and a drag from there extends the selection by words, also into other blocks. Lifting the finger
+// opens UIKit's edit menu. There are no handles to change a selection later.
+
+/// The finger of a long press on text: `ev.a` is 1 when it begins, 2 when it moves and 3 when it lifts. Other events of
+/// UIKit's edit menu and the keyboard come as commands. Returns whether the event was for the selection.
+priv fn ui_rich_event_ios(mut rt: UiWindowRuntime, ctx: RenderContext, handle: u64, ev: Event) -> bool needs { BkHost } {
+    if ev.kind == EV_TEXT_SELECT {
+        if ev.a == 1u32 {
+            // The text itself: a link in it is over it and is told apart below
+            let hr = ctx_hit_test_event(ctx, ev) ?? return true
+            let i = ui_rich_block_of(rt, hr.id) ?? return true
+            rt.rich.pane = rt.rich.blocks[i].pane.clone()
+            rt.rich.link = if ui_rich_link_of(rt, hr.id) is .Some(link) { link.0 } else { "" }
+            rt.rich.link_id = hr.id.clone()
+            rt.rich.menu = false
+            if ui_rich_spot(mut rt, handle, rt.rich.pane.clone(), ev.x, ev.y) is .Some(at) { rt.rich.sel.press(rt.rich.blocks.view_of(), at.0, at.1, 2u64, false) }
+        } else if ev.a == 2u32 {
+            let _ = ui_rich_drag(mut rt, handle, ev.x, ev.y)
+        } else {
+            rt.rich.sel.release()
+            ui_rich_open_menu(mut rt)
+        }
+        return true
+    }
+    if ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_COPY { return ui_rich_copy_selection(rt) }
+    if ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_SELECT_ALL {
+        if !ui_rich_select_all(mut rt, handle) { return false }
+        rt.rich.link = ""
+        ui_rich_open_menu(mut rt)
+        return true
+    }
+    if ev.kind == EV_MENU_ACTION { return ui_rich_menu_action(mut rt, handle, ev.a).0 }
+    if ev.kind == EV_MOUSE_UP && rt.rich.sel.active {
+        rt.rich.sel.clear()
+        rt.rich.menu = false
+        rt.rich.pane = ""
+    }
+    false
+}
+
+/// UIKit opens a menu once for each number.
+priv fn ui_rich_open_menu(mut rt: UiWindowRuntime) {
+    rt.rich.menu = !rt.rich.sel.is_empty()
+    rt.rich.menu_no = ui_rich_bump(rt.rich.menu_no)
+}
+
+/// Shows the edit menu over the selection while the surface that has it is drawn, and takes it away after that.
+priv fn ui_rich_sync_menu(mut rt: UiWindowRuntime, mut ctx: RenderContext, c: UiControlPlan, cr: Rect, lo: u32, hi: u32, mirrored: bool) needs { BkHost } {
+    if !rt.rich.menu {
+        if rt.rich.menu_surface is .Some(s) {
+            if s != ctx.surface_id { return }
+            ios_edit_menu(ctx, "", Rect.zero(), false, ContextMenuBuilder.new())
+            rt.rich.menu_surface = .None
+        }
+        return
+    }
+    // The block the finger was in last
+    if hi <= lo || rt.rich.sel.focus.block != c.id { return }
+    let box = Rect.zero()
+    for r in ui_rich_seen(mut ctx, c, cr, lo, hi, mirrored) {
+        if box.w <= 0.0 { box = r; continue }
+        let right = fmax_f32(box.x + box.w, r.x + r.w)
+        let low = fmax_f32(box.y + box.h, r.y + r.h)
+        box = Rect.new(fmin_f32(box.x, r.x), fmin_f32(box.y, r.y), right - fmin_f32(box.x, r.x), low - fmin_f32(box.y, r.y))
+    }
+    if box.w <= 0.0 { box = Rect.new(0.0, 0.0, cr.w, cr.h) }
+    ios_edit_menu(ctx, "rich-selection-${rt.rich.menu_no}", Rect.new(cr.x + box.x, cr.y + box.y, box.w, box.h), false, ui_rich_menu(rt, false))
+    rt.rich.menu_surface = .Some(ctx.surface_id)
+}

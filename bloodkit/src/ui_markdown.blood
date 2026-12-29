@@ -791,6 +791,174 @@ pub fn md_parse(src: str, streaming: bool) -> MdDoc {
     md_parse_slice(src, streaming)
 }
 
+/// Closes what the last line of a text that is still being written leaves open, so that it looks at every moment as it will
+/// when its marks have arrived: `**bol` becomes `**bol**`, a link shows its text while the address is on its way, and a mark
+/// without anything behind it (`**`, `- `, the first row of a table) waits for the rest. A code block needs no closing fence.
+/// For `md_parse`; `MarkdownOptions.with_streaming` does it by itself.
+pub fn md_close_unfinished(src: str) -> str {
+    let n = src.len()
+    let fence: u8 = 0u8
+    let fence_len = 0u64
+    let last = 0u64
+    let rows = 0u64      // lines of a table at the end, and where they begin
+    let rows_at = 0u64
+    let row_two = (0u64, 0u64)
+    let pos = 0u64
+    while pos < n {
+        let le = md_line_end(src, pos)
+        let (a, b) = md_trim(src, pos, le)
+        last = pos
+        if fence == 0u8 {
+            let (fc, flen, _, _) = md_fence_info(src, pos, le)
+            fence = fc
+            fence_len = flen
+        } else if b > a && md_all(src, a, b, fence) && b - a >= fence_len { fence = 0u8 }
+        if fence == 0u8 && b > a && src.byte(a) == 124u8 {
+            if rows == 0u64 { rows_at = pos }
+            rows = rows + 1u64
+            if rows == 2u64 { row_two = (pos, le) }
+        } else { rows = 0u64 }
+        pos = if le < n { le + 1u64 } else { n }
+    }
+    if n == 0u64 { return "" }
+    let whole = src.byte(n - 1u64) == 10u8 // the last line has its end
+    let (a, b) = md_trim(src, last, md_line_end(src, last))
+    if fence != 0u8 {
+        // The first characters of the closing fence
+        if !whole && b > a && b - a < fence_len && md_all(src, a, b, fence) { return src[0u64..last].clone() }
+        return src.clone()
+    }
+    // One row is no table yet, and neither are two before the dashes of the second are there
+    if rows == 1u64 { return src[0u64..rows_at].clone() }
+    if rows == 2u64 && !md_is_table_delim(src, row_two.0, row_two.1) && md_only_dashes(src, row_two.0, row_two.1) { return src[0u64..rows_at].clone() }
+    if whole || b <= a { return src.clone() }
+    if md_is_lone_mark(src, a, b) { return src[0u64..last].clone() }
+    let from = md_past_block_marks(src, last, n)
+    if rows > 0u64 {
+        // The cells before the last one are finished
+        for i in from..n { if src.byte(i) == 124u8 && !(i > from && src.byte(i - 1u64) == 92u8) { from = i + 1u64 } }
+    }
+    let out = src[0u64..from].clone()
+    md_close_inline(src, from, n, mut out)
+    out
+}
+
+priv fn md_all(src: str, lo: u64, hi: u64, ch: u8) -> bool {
+    for i in lo..hi { if src.byte(i) != ch { return false } }
+    true
+}
+
+priv fn md_only_dashes(src: str, lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        let c = src.byte(i)
+        if c != 124u8 && c != 45u8 && c != 58u8 && !md_is_space_b(c) { return false }
+    }
+    true
+}
+
+/// A line that is so far nothing but the mark of what it will be: `#`, `-`, `>`, `1.`, `**` or the start of a fence.
+priv fn md_is_lone_mark(src: str, lo: u64, hi: u64) -> bool {
+    let c = src.byte(lo)
+    if c == 35u8 { return hi - lo <= 6u64 && md_all(src, lo, hi, c) }
+    if c == 45u8 || c == 42u8 || c == 95u8 || c == 126u8 || c == 96u8 { return hi - lo <= 2u64 && md_all(src, lo, hi, c) }
+    if hi - lo == 1u64 && (c == 43u8 || c == 62u8) { return true }
+    let i = lo
+    while i < hi && src.byte(i) >= 48u8 && src.byte(i) <= 57u8 { i = i + 1u64 }
+    i > lo && i + 1u64 == hi && (src.byte(i) == 46u8 || src.byte(i) == 41u8)
+}
+
+/// Where the text of a line begins, after `>`, `- `, `1. ` or `## `.
+priv fn md_past_block_marks(src: str, lo: u64, hi: u64) -> u64 {
+    let i = lo
+    while i < hi {
+        let c = src.byte(i)
+        if md_is_space_b(c) || c == 62u8 { i = i + 1u64; continue }
+        let j = i
+        if c == 35u8 { while j < hi && src.byte(j) == 35u8 { j = j + 1u64 } }
+        else if c == 45u8 || c == 42u8 || c == 43u8 { j = i + 1u64 }
+        else if c >= 48u8 && c <= 57u8 {
+            while j < hi && src.byte(j) >= 48u8 && src.byte(j) <= 57u8 { j = j + 1u64 }
+            if j < hi && (src.byte(j) == 46u8 || src.byte(j) == 41u8) { j = j + 1u64 } else { j = i }
+        }
+        if j == i || j >= hi || !md_is_space_b(src.byte(j)) { break }
+        i = j
+        if c == 35u8 { break }
+    }
+    i
+}
+
+/// Copies inline Markdown as `md_inline_parse` reads it, and closes what it would find open.
+priv fn md_close_inline(src: str, lo: u64, hi: u64, mut out: str) {
+    let i = lo
+    while i < hi {
+        let c = src.byte(i)
+        if c == 92u8 {
+            if i + 1u64 >= hi { return } // what it escapes is on its way
+            let two = if md_escape_char(src.byte(i + 1u64)) { 2u64 } else { 1u64 }
+            out.push(src[i..i + two])
+            i = i + two
+        } else if c == 96u8 || c == 42u8 || c == 95u8 || c == 126u8 {
+            let run = 1u64
+            while i + run < hi && src.byte(i + run) == c { run = run + 1u64 }
+            if c == 126u8 && run < 2u64 {
+                if i + 1u64 < hi { out.push("~") }
+                i = i + 1u64
+                continue
+            }
+            let want = if c == 96u8 || run < 2u64 { run } else { 2u64 }
+            let from = i + want
+            if md_find_run_close(src, from, hi, c, want) is .Some(close) {
+                out.push(src[i..close + want])
+                i = close + want
+                continue
+            }
+            let inside = ""
+            if c == 96u8 {
+                // The first of several closing backticks
+                let end = hi
+                while end > from && src.byte(end - 1u64) == 96u8 { end = end - 1u64 }
+                inside.push(src[from..end])
+            } else { md_close_inline(src, from, hi, mut inside) }
+            if inside.len() > 0u64 {
+                out.push(src[i..from])
+                out.push(inside)
+                out.push(src[i..from])
+            }
+            return
+        } else if c == 91u8 || (c == 33u8 && i + 1u64 < hi && src.byte(i + 1u64) == 91u8) {
+            let label = if c == 33u8 { i + 2u64 } else { i + 1u64 }
+            let .Some(rb) = md_find_byte(src, label, hi, 93u8) else { i = label; continue } // its text shows as it comes
+            if rb + 1u64 == hi {
+                md_close_inline(src, label, rb, mut out)
+                return
+            }
+            if src.byte(rb + 1u64) != 40u8 {
+                out.push(src[i..label])
+                i = label
+                continue
+            }
+            if md_find_byte(src, rb + 2u64, hi, 41u8) is .Some(rp) {
+                out.push(src[i..rp + 1u64])
+                i = rp + 1u64
+                continue
+            }
+            // Looks like a link already, but has no address to open yet
+            out.push(src[i..rb + 1u64])
+            out.push("()")
+            return
+        } else {
+            let start = i
+            i = i + 1u64
+            while i < hi {
+                let d = src.byte(i)
+                if d == 92u8 || d == 96u8 || d == 42u8 || d == 95u8 || d == 126u8 || d == 91u8 || d == 33u8 { break }
+                i = i + 1u64
+            }
+            out.push(src[start..i])
+        }
+    }
+}
+
 /// The document as plain text, for copying and accessibility.
 pub fn md_plain_text(doc: MdDoc) -> str {
     doc.text.clone()

@@ -136,6 +136,7 @@ enum {
     BK_AX_FLAG_ROW_ABOVE     = 1u << 7, // its card goes on above it, also when no node says so
     BK_AX_FLAG_ROW_BELOW     = 1u << 8,
     BK_AX_FLAG_ERROR         = 1u << 9,
+    BK_AX_FLAG_SELECTABLE    = 1u << 10, // iOS: text that a long press selects
     BK_AX_ROLE_LINK          = 17,
 };
 
@@ -305,6 +306,7 @@ enum {
     BK_EV_COVER_DISMISSED         = 71, // Hosted full-window Now Playing cover closed via Close button or Escape
     BK_EV_SHEET_ACTION            = 72, // Mac form button or Escape (a=sheet_id, b=BK_SURFACE_*, d=surface)
     BK_EV_NOW_PLAYING             = 73, // The iPhone's full player (a=BK_NOW_*, b=item id, c=option index, x=seconds, d=surface, mods=generation, or track for a seek)
+    BK_EV_TEXT_SELECT             = 74, // iOS: a long press on selectable text (a=1 began, 2 moved, 3 lifted, x, y, d=surface)
     BK_EV_REPEAT_TICK             = 69, // Native repeating timer fired (a=timer_id, d=window_handle)
     BK_EV_TIMER_FIRED             = 70, // One-shot cancellable timer fired (a=timer_id, d=window_handle)
     BK_EV_USER_MSG                = 66, // Thread-safe background wake message (a=tag_or_key_hash, b=arg, d=window_handle, text=UTF-8 payload)
@@ -691,6 +693,9 @@ void     bk_set_cursor(uint64_t handle, uint32_t cursor_kind);
 void     bk_haptic(uint64_t handle, uint32_t pattern); // 0=alignment, 1=level, 2=generic, 3..8=iOS impact/notification
 void     bk_haptic_prepare(uint64_t handle, uint32_t pattern); // Pre-warms iOS Taptic Engine (no-op on macOS)
 void     bk_clipboard_set_text(const uint8_t *text, size_t text_len);
+// Mac: the text selected in what the surface draws, for Edit > Copy and the Services menu. It counts before the selected rows
+// of a list. No text: nothing is selected. UIKit asks for the text only when it is copied, so iOS does nothing here.
+void     bk_canvas_selection(uint64_t handle, const uint8_t *text, size_t text_len);
 uint32_t bk_clipboard_get_text(uint8_t *out_buf, size_t cap);
 // One pasteboard read. Returns 0 and length 0 for missing, empty, unencodable or oversized text.
 // Finish every nonzero token once, even to discard it. Finish consumes the token and copies up to

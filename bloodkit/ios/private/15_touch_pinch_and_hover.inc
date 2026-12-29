@@ -534,7 +534,8 @@ static BOOL bk_pointer_role_is_interactive(uint32_t role) {
         const BkAxNode *n = &_axNodes[i];
         if ((n->flags & 1u) != 0u) continue; // disabled
         if ((n->flags & 8u) != 0u) continue; // native hosted controls keep their own pointer effects
-        if (!bk_pointer_role_is_interactive(n->role)) continue;
+        BOOL inText = n->role == BK_AX_ROLE_LINK && (n->flags & BK_AX_FLAG_PRESS_ROW) == 0u; // a link in a text
+        if (!inText && !bk_pointer_role_is_interactive(n->role)) continue;
         if (n->w <= 0.5f || n->h <= 0.5f) continue;
         CGRect r = CGRectMake(n->x, n->y, n->w, n->h);
         if (n->role != 15u) r = CGRectInset(r, -12.0, -12.0);

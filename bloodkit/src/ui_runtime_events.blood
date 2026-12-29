@@ -735,6 +735,7 @@ pub fn ui_ingest_events<Msg: std.Clone>(
             continue
         }
         if ui_take_photo_retry(mut rt, app.win.handle, ev) { continue }
+        if ui_rich_tick(mut rt, app.win.handle, ev) { app.needs_redraw = true; continue }
 
         // Platform-specific pointer / keyboard / menu routing
         if is_ios {
@@ -762,6 +763,13 @@ pub fn ui_ingest_events<Msg: std.Clone>(
                 }
             }
         } else {
+            let had_selection = rt.rich.sel.active
+            let taken = ui_rich_event_mac(mut rt, app, ev)
+            if taken || had_selection != rt.rich.sel.active || (ev.kind == EV_MOUSE_DOWN && had_selection) {
+                app.needs_redraw = true
+                app.idle_seconds = 0.0
+            }
+            if taken { continue }
             // macOS: split divider handling + AppController routing
             if ev.d == 0u32 || ev.d != rt.sheet_surface {
                 let _ = chrome_handle_event(mut rt.chrome, app.ctx, app.win.width_pt, ev)
@@ -803,7 +811,15 @@ pub fn ui_ingest_events<Msg: std.Clone>(
                 } else if act.menu_id == UI_MENU_QUIT {
                     rt.want_quit = true
                 } else if act.menu_id == UI_MENU_SELECT_ALL {
-                    inp.select_all_pressed = true
+                    if ui_rich_select_all(mut rt, app.win.handle) { app.needs_redraw = true } else { inp.select_all_pressed = true }
+                } else if act.menu_id >= UI_MENU_RICH_COPY && act.menu_id <= UI_MENU_RICH_OPEN_LINK {
+                    let (_, link) = ui_rich_menu_action(mut rt, app.win.handle, act.menu_id)
+                    if link.len() > 0u64 {
+                        let p = UiPress.none()
+                        p.clicked_id = link
+                        presses.push(move p)
+                    }
+                    app.needs_redraw = true
                 } else if act.menu_id == UI_MENU_REORDER_UP && rt.reorder_ctx_col_hash != 0u32 && rt.reorder_ctx_row_idx > 0u64 {
                     inp.reorder_col_hash = rt.reorder_ctx_col_hash
                     inp.reorder_section_id = rt.reorder_ctx_section_id.clone()
@@ -825,6 +841,8 @@ pub fn ui_ingest_events<Msg: std.Clone>(
                     p.menu_action_id = act.menu_id
                     presses.push(move p)
                 }
+            } else if act.kind == ACTION_CLICK && ui_rich_click(mut rt, app.win.handle, act.id) {
+                app.needs_redraw = true
             } else if act.kind == ACTION_CLICK {
                 // A drawn menu button opens its native menu and stops after the first match.
                 let hit_menu = ui_open_menu_anchor(rt, app.win.handle, act.id)
@@ -847,6 +865,8 @@ pub fn ui_ingest_events<Msg: std.Clone>(
                     p.double = ev.kind == EV_MOUSE_UP && ev.a >= 2u32
                     presses.push(move p)
                 }
+            } else if act.kind == ACTION_RIGHT_CLICK && ui_rich_context_menu(mut rt, app.win.handle, act.id, act.pt, ev.kind != EV_RIGHT_MOUSE_DOWN) {
+                app.needs_redraw = true
             } else if act.kind == ACTION_RIGHT_CLICK {
                 // Show native NSMenu context menu for row swipe / context actions + automatic Move Up / Move Down on reorderable rows
                 let mb = ContextMenuBuilder.new()
@@ -1120,7 +1140,7 @@ priv fn ui_grid_clicked(mut rt: UiWindowRuntime, mut inp: UiFrameInputs) {
 
 /// Whether an event may well change nothing but the player bar: a timer's, and its own progress being dragged.
 priv fn ui_may_be_bar_only(ev: Event) -> bool {
-    (ev.kind == EV_REPEAT_TICK && ev.a != UI_TIMER_PICTURES) || (ev.kind == EV_HOSTED_ACCESSORY_TAP && ev.a == 3u32)
+    (ev.kind == EV_REPEAT_TICK && ev.a != UI_TIMER_PICTURES && ev.a != UI_TIMER_RICH_COPIED) || (ev.kind == EV_HOSTED_ACCESSORY_TAP && ev.a == 3u32)
 }
 
 /// Whether the window is as it was when its last frame was drawn, so a plan that differs only in the player bar needs no draw.

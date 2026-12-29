@@ -69,8 +69,10 @@ static void bk_register_services(void) {
 }
 
 @implementation BKCanvasView (Services)
-/// The selected rows of the page, a line for each, as VoiceOver reads them.
+/// What Copy and the services get: the text selected in the page, or else its selected rows, a line for each, as VoiceOver
+/// reads them.
 - (NSString *)selectedRowsText {
+    if (_drawnSelection.length > 0) return _drawnSelection;
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     for (size_t i = 0; i < _axCount; i++) {
         const BkAxNode *n = &_axNodes[i];
@@ -108,6 +110,18 @@ static void bk_register_services(void) {
     return YES;
 }
 @end
+
+void bk_canvas_selection(uint64_t handle, const uint8_t *text, size_t text_len) {
+    @autoreleasepool {
+        BkWindowSlot *slot = bk_slot_get(handle);
+        if (!slot || !slot->canvas) return;
+        // A sheet and the window behind it each have a canvas, and only one of them the selection
+        NSString *selection = text && text_len ? [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding] : nil;
+        slot->canvas->_drawnSelection = selection;
+        BKCanvasView *active = [slot->canvas activeSurfaceCanvas];
+        if (active) active->_drawnSelection = selection;
+    }
+}
 
 // Native AppKit Menu Bar & Context Menus
 

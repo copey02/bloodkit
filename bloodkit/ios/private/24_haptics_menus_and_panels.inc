@@ -146,6 +146,9 @@ void bk_clipboard_set_text(const uint8_t *text, size_t text_len) {
     }
 }
 
+// UIKit's edit menu asks for the text when it is copied
+void bk_canvas_selection(uint64_t handle, const uint8_t *text, size_t text_len) { (void)handle; (void)text; (void)text_len; }
+
 static NSString *bk_clipboard_string(void) {
     return [UIPasteboard generalPasteboard].string;
 }

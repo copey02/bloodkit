@@ -155,6 +155,7 @@ priv fn ui_draw_canvas_run(mut ctx: RenderContext, layer: u32, c: UiCanvasDraw, 
     }
     let w = ctx_add_text_style(mut ctx, layer, c.text, x, y, c.font_size, c.weight, font, col, VIBRANCY_NONE).w
     if c.stroke > 0.0 { ctx_add_rect(mut ctx, layer, Rect.new(x, y + c.font_size * 0.72, w, c.stroke), col, 0.0, 0.0, Color.clear()) }
+    if c.underline { ctx_add_rect(mut ctx, layer, Rect.new(x, y + c.font_size * 1.08, w, 1.0), col, 0.0, 0.0, Color.clear()) }
     w
 }
 
@@ -250,15 +251,21 @@ priv fn ui_draw_canvas_pill(mut ctx: RenderContext, layer: u32, r: Rect, c: UiCa
     }
 }
 
-priv fn ui_draw_canvas_cmds(mut ctx: RenderContext, layer: u32, r: Rect, cmds: [UiCanvasDraw], sys: SystemColors) needs { BkHost } {
+/// What `ui_draw_canvas_cmds` draws: everything, or only what is under the text, or only the text and the symbols.
+priv const UI_CV_PASS_ALL: u32 = 0u32
+priv const UI_CV_PASS_SHAPES: u32 = 1u32
+priv const UI_CV_PASS_TEXT: u32 = 2u32
+
+priv fn ui_draw_canvas_cmds(mut ctx: RenderContext, layer: u32, r: Rect, cmds: [UiCanvasDraw], sys: SystemColors, only: u32 = UI_CV_PASS_ALL) needs { BkHost } {
     ctx_push_clip(mut ctx, r)
     let pen: f32 = 0.0
     for i in 0..cmds.len() {
         let c = cmds[i].clone()
         let is_text = (c.kind >= UI_CV_TEXT && c.kind <= UI_CV_TEXT_FIT) || c.kind == UI_CV_TEXT_FLOW
+        if only != UI_CV_PASS_ALL && (only == UI_CV_PASS_TEXT) != (is_text || c.kind == UI_CV_SYMBOL) { continue }
         // A long document has thousands of lines. VoiceOver reads them from the canvas's label, so those out of sight can go.
         if is_text && ctx.a11y_decorative_depth > 0u32 && (r.y + c.y > ctx.viewport.h + 100.0 || r.y + c.y + c.font_size * 1.3 < -100.0) { continue }
-        let col = if is_text { ui_canvas_ink(ctx, c.tint, sys) } else { ui_shape_tint(ctx, c.tint, sys) }
+        let col = if c.underline { ui_rich_link_ink(ui_shape_accent(ctx), ctx.is_light_mode, ctx.prefs.increase_contrast != 0u32) } else if is_text { ui_canvas_ink(ctx, c.tint, sys) } else { ui_shape_tint(ctx, c.tint, sys) }
         if c.kind == UI_CV_RECT {
             ctx_add_rect(mut ctx, layer, Rect.new(r.x + c.x, r.y + c.y, c.w, c.h), col, c.radius, 0.0, Color.clear())
         } else if c.kind == UI_CV_LINE {
