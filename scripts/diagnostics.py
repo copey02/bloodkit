@@ -20,9 +20,18 @@ def report(command, stages, findings, status):
 
 def blood(obj, stage):
     for item in obj.get("findings", []):
-        span = item["span"]
-        yield diagnostic(stage, item["rule"], item["message"], span.get("file"),
-                         span.get("line"), span.get("col"), item.get("suggestion"), item["severity"])
+        span = item.get("span") or {}
+        site = item.get("site")
+        if not span and isinstance(site, dict):
+            span = site
+        finding = diagnostic(stage, item["rule"], item["message"], span.get("file"),
+                             span.get("line"), span.get("col"), item.get("suggestion"), item["severity"])
+        if not finding["line"]:
+            if item.get("def_name"):
+                finding["def"] = item["def_name"]
+            if site:
+                finding["site"] = site
+        yield finding
     if obj.get("error"):
         yield diagnostic(stage, obj["error"], obj.get("message", obj["error"]))
     errors = list(obj.get("diagnostics", []))
