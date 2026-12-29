@@ -1,119 +1,29 @@
-# BloodKit Guide
+# BloodKit
 
-> **AppKit and UIKit own behavior and structure. BloodKit's Metal renderer owns content (list rows, forms, glass) and
-> schedules frames.** Always use native controls and shells through the declarative API — never hand-draw bars, scroll
-> views, switches, text fields, sheets, or alerts.
+AppKit and UIKit own behavior and structure. Use native shells and controls through the declarative API. Never draw bars, scrolling, switches, text fields, sheets or alerts yourself. Metal renders content and BloodKit schedules frames.
 
-Write state, `draw`, and `on` in Blood. Add `work` if the app needs a background worker thread. BloodKit generates the
-platform entry points and pauses the display link at rest.
+## Start
 
-Start UI work with `./bin/bk dev mac` or `./bin/bk dev ios`. Show the user screenshots of the main screens before polishing individual screens.
+Use the compiler pinned in workspace.blood. Add ~/.blood/bin and /opt/homebrew/bin to PATH. Run one build at a time per workspace.
 
-## Documentation map
+- Run ./bin/bk doctor for toolchain and simulator checks.
+- Run ./bin/bk api for the member index, also in docs/llms.txt.
+- Run ./bin/bk api show p.virtual_list r.on_tap fx.undo for exact signatures.
+- Search docs/API.md for examples and behavior. Use docs/LOW_LEVEL_API.md for RenderContext, media and native events. In the repository, see docs/TESTING.md for harnesses.
+- Run ./bin/bk dev mac or ./bin/bk dev ios for live reload. In this repo add --app examples/rows100k. See ./bin/bk help for other commands.
+- While ./bin/bk dev runs, ./bin/bk a11y prints what is on screen with a ref for each control, ./bin/bk inspect [ID|REF] gives it as JSON with bounds, and ./bin/bk act tap|type|scroll gives input by id or ref without taking focus.
+- Run ./bin/bk look ios or ./bin/bk look mac for light, dark and large text contact sheets, and ./bin/bk audit to find clipped, overlapping, unnamed, too small or too pale controls and text without a window.
 
-- **[docs/API.md](docs/API.md)** — Full declarative API reference (`App`, `Destination`, `Page`, `Collection`, `Row`,
-  `Form`, `Section`, `Sheet`, `Effects`, keyed storage, media commands, worker threads, and examples).
-- **[docs/LOW_LEVEL_API.md](docs/LOW_LEVEL_API.md)** — `RenderContext`, custom Metal passes, audio/video playback, and
-  raw native events.
-- **`docs/TESTING.md`** — Repository-level AppKit and UIKit test harnesses (only in the BloodKit repository).
-- Look up exact Blood signatures anytime with `blood map bloodkit --docs` or `blood show bloodkit.<symbol> --sig`.
+## Write the app
 
----
+Keep shared Data, per-window Win, Msg, init_data, init_win and on in state.blood. Describe the UI in draw.blood. BloodKit generates entry points. Add work only for a background worker.
 
-## 1. Setup & CLI (`./bin/bk`)
+- Keep draw idempotent. A binding change can redraw before presentation. Handle effects in on.
+- Give controls stable IDs unique in their container. Key virtual rows by item identity.
+- Use app or fx formatters for dates, currency and numbers. Give canvases and icon buttons meaningful accessibility labels. Check custom tints in both appearances.
+- Use numeric conversion methods such as .to_u64() instead of as casts. Pass mut explicitly at call sites except on method receivers. Clone borrowed strings when storing them.
+- Pass closures directly as arguments. Never store them or forward them into another inline function.
 
-**Requirements:** an Apple Silicon Mac running macOS 15 or later, full Xcode with the iOS 27.1 and macOS 27 SDKs or later
-(Command Line Tools alone are not enough), and the Blood compiler version pinned in `workspace.blood`. The repository
-and every generated app include their own `./bin/bk`.
+## Before finishing
 
-```sh
-export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
-
-# Create a new standalone app from the BloodKit repo
-./bin/bk new MyApp com.example.myapp ../my-app
-cd ../my-app
-
-# Run from the app root
-./bin/bk doctor               # Check Blood, Xcode, SDKs, simulators, and signing
-./bin/bk version              # Show compiler and vendored BloodKit revision
-./bin/bk test                 # Type-check and run unit tests
-./bin/bk check                # Also check native code for all 3 SDKs and verify shaders
-./bin/bk dev mac              # Rebuild and relaunch macOS app on every save
-./bin/bk dev ios              # Rebuild and relaunch on a booted iOS simulator on every save
-./bin/bk look ios             # One PNG of the app in light, dark and the largest text (iPhone, and Duo if installed)
-./bin/bk look mac             # The same for a narrow and a wide Mac window, without taking focus
-./bin/bk audit                # Find cut-off, overlapping, unnamed, too small or too pale controls and text, without a window
-./bin/bk build mac            # Release macOS bundle (use `build ios` / `build ios --device` for iOS)
-./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # Device release as .xcarchive, offline, with a dSYM
-./bin/bk run mac              # Build and launch macOS app (use `run ios [--udid UDID]` for iOS)
-```
-
-**Notes:**
-- **`bk archive ios` is experimental (#7).** Making an offline `.xcarchive` works; `--export` and `--upload` are experimental until end-to-end App Store Connect processing is verified.
-- **One build at a time per workspace.** Overlapping `blood build` calls can fail with `source was superseded by a newer owner`. `bk dev` builds into a private copy under `build/.dev/`.
-- **Simulator selection:** without `--udid`, `run ios` prefers a booted ordinary iPhone, then any other booted simulator, or boots an available iPhone. Use `./bin/bk doctor` to list simulator UDIDs.
-- **Look at the result:** `bk look ios` writes `build/look/contact-sheet.png` (or `--out FILE.png`) and restores the
-  simulator's appearance and text size. `--scene NAME` starts the app with `BK_LOOK_SCENE=NAME`, so it can open that
-  screen without a tap. Other options: `--udid`, `--duo-udid`, `--release`. Read the scene in `init_win()`, or in
-  `init_data()` for sample data, and let unit tests call a plain `new_win()`:
-  ```blood
-  pub fn init_win() -> Win needs { std.sys.Env } {
-      let win = new_win()
-      if std.sys.Env.var("BK_LOOK_SCENE") is .Some(scene) && scene == "settings" { win.tab = "settings" }
-      win
-  }
-  ```
-  iOS entry points provide the environment only to `init_data()` and `init_win()`, in release builds too; `draw` and `on`
-  don't have it, and a worker gets only what its own `needs` names.
-- **App naming & options:** quote names with spaces (`./bin/bk new "Field Notes" com.example.notes ../notes`). The app's settings are in `bk.json`, which every `bk` command reads (`docs/API.md` lists them). Options win over it. Pass `--accent RRGGBB[,DARK_RRGGBB]` for an asset-catalog accent, and `--background-audio` for iOS background audio playback. iOS builds also take `--framework NAME` (another Apple framework to link), `--resource PATH` (a file or folder for the bundle) and `--icon FILE`, a PNG or a layered `.icon` from Icon Composer. The first two can repeat.
-- **Trying a BloodKit change in an app:** run `bk dev`, `run`, `look` or `build` with `--bloodkit DIR`, the folder of a BloodKit clone. It builds a private copy and never changes the app's `package.blood` or `package.lock`. `bk dev` then reloads on saves in the clone too. An app that takes BloodKit from Git has no `bin/bk`: run the one of a clone from inside the app. Archives need that clone clean and at the revision in the app's `package.lock`; other commands warn.
-- **Smaller releases:** `--small` on `build`, `run` or `archive ios` uses `--opt z --lto full` for Blood code (not with `--dev`). It disables loop unrolling, so hot numeric loops that index small stack arrays (e.g. 4-element SIMD accumulators) can regress heavily. Write them as scalar variables and measure.
-- **Dev reload state:** `bk dev` preserves window frame, sidebar/inspector state, scroll positions, and bound `active_destination`, `nav_path`, `p.search`, `c.sort`, and `c.with_selection`. Use `fx.save_win_state` for extra `Win` state, `--reset-state` to clear it, or `BK_DEV_WARN=0` to silence dev ID warnings.
-- **Native services:** In `package.blood`, use `common: Link` for shared C or Objective-C `extern service` sources and `macos: Link` for Mac frameworks. On iOS, use `--framework NAME` and `--resource PATH` for extra frameworks and bundle resources. See [iOS paths, backups and bundle resources](docs/API.md#native-services-and-the-ios-sandbox).
-- **Offline vendoring:** generated apps use `vendor/bloodkit` with real `.Path` directories inside the workspace (no symlinks or `../`).
-
----
-
-## 2. App shape (`draw` + `on`)
-
-A generated app lives under `<pkg>/src/`:
-1. **`state.blood`** — `Data` (shared across all macOS windows), `Win` (per-window selection, search, `NavPath`, active tab, open sheet draft), `Msg`, `init_data()`, `init_win()`, `on(mut data, mut win, move msg, mut fx)`, and unit tests. On iOS/iPadOS, apps run in a single scene.
-2. **`draw.blood`** — `draw(mut data, mut win, mut app)` describing destinations, lists/tables/grids, forms, detail/inspector pages, Settings, and sheets from state.
-
-The minimal app shape is `Data` + `Win` + `Msg` in `state.blood`, `init_data()` + `init_win()` + `on(...)`, and
-`draw(mut data, mut win, mut app)` in `draw.blood`. See
-[examples/rows100k/src/app.blood](examples/rows100k/src/app.blood) for the complete 100,000-row virtual-list app.
-
-### Runtime behavior
-- **Bindings update immediately:** `mut` bindings (text fields, switches, pickers, sliders, etc.) update state and re-run `draw` before presentation, preserving IME marked text.
-- **Adaptive layout:** one `draw` adapts across Mac (split view, sidebar, toolbar, menus, optional inspector), iPhone (tabs, navigation stack, search, swipe actions, sheets), and iPad / open iPhone Duo (side-by-side split detail).
-- **Lists beside a detail:** `d.pages(win.path) { p, move id => ... }` puts the first level beside the list where there is room and pushes the others. Beside a detail pane, use list rows or `d.adaptive_collection` (tiles when wide, rows with a small picture when narrow), never a `grid`.
-- **Virtual lists:** rows are measured lazily near the viewport. On iOS, titles, subtitles, and stacked long values wrap by default; on Mac, text stays single-line unless wrapping is enabled, and long values truncate while keeping up to half the width for title and subtitle.
-- **Worker threads:** optionally define `pub fn work(w: bloodkit.Worker<Msg>)` beside `draw` and `on` (see [docs/API.md](docs/API.md#a-worker-thread)).
-
----
-
-## 3. Blood language & BloodKit rules
-
-- **No `as` casts:** use `.to_f32()`, `.to_f64()`, `.to_i32()`, `.to_i64()`, `.to_u32()`, `.to_u64()`.
-- **Explicit `mut` at call sites:** `foo(mut x)` is required for `mut` parameters (method receivers are automatic: `sel.clear()`). Locals are mutable by default.
-- **Second-class closures:** pass `{ x => ... }` directly as a call argument; do not store closures in `let` bindings or forward closure parameters into another `@inline` function.
-- **Owned strings:** call `.clone()` when storing a borrowed `str` in a struct or `Vec`.
-- **Dates & numbers:** use `app.format_date`, `app.relative_day`, `app.format_number`, `app.format_currency`, and `app.format_currency_code` (also on `fx` and `app.clock()`) instead of hand-formatting calendars or currency.
-- **Control IDs are scoped to their container:** keep IDs unique within each page, pushed level, inspector, sheet, cover, Settings window, or toolbar (`./bin/bk dev` warns in the terminal about duplicate or changing IDs). In unit tests using `UiFrameInputs.empty()`, pass bare IDs (`inp.clicked_id = "water"`).
-- **Dark-mode tint:** a dark `app.tint` makes buttons unreadable in dark mode — pick a lighter shade when `!app.is_light_mode()`.
-- **Keep `draw` idempotent:** `draw` can run more than once in a frame (e.g. when a `mut` binding changes or a responsive canvas measures its width). Use `app.emit(msg)` for what follows from the state, and keep its condition true until `on` clears it. If `draw` clears the condition itself, use `app.emit_once(key, msg)`, which counts from any pass, once a frame (see [docs/API.md](docs/API.md#messages-scrolling-and-effects)).
-
----
-
-## 4. Platform capabilities
-
-| Capability | Status |
-|---|---|
-| Navigation, Tabs, Split View, Toolbar, Search, Sheets, Popovers, Alerts | **Native** (UIKit / AppKit) |
-| Scroll Views, 100k+ Virtual Lists, Swipe Rows & Animated Delete | Native scroll/swipe with Metal-rendered rows |
-| TextField, TextEditor, Switch, Slider, Segmented, Picker, Stepper, DatePicker, ColorPicker | **Native** (UIKit / AppKit, IME & VoiceOver) |
-| Undo / Redo, Multi-window Mac, Settings (`Cmd+,`), Networking, Notifications | **Native** (`NSUndoManager`, `NSURLSession`, `UNUserNotificationCenter`) |
-| Drag-to-reorder, Timers (`fx.after`/`fx.every`), Open/Save panels, Background wakes | **Native** (AppKit/UIKit drag, GCD timers, native panels) |
-| Charts & Custom Drawing | `s.bar_chart` and `s.canvas(id, h, ax_label)` |
-| Widgets, App Intents, Live Activities | Requires a thin Swift `.appex` sharing App Group data |
+Run ./bin/bk lint, ./bin/bk test and ./bin/bk check. All three and doctor support --json. For UI changes, verify Mac and iPhone, including Duo folded and open, both orientations where supported, dark mode and large text.

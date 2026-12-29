@@ -494,3 +494,62 @@ test "dev loop: real mistakes are told, each once" {
         assert(dev.warned.len() == 7u64)
     }
 }
+
+fn dev_test_hit(id: str, role: u32, label: str, value: str, y: f32) -> HitRegion {
+    let hr = HitRegion.new(id, Rect.new(10.0, y, 200.0, 30.0), 0, role, label)
+    hr.value_str = value.clone()
+    hr
+}
+
+test "dev control: the outline names each control once, and a password stays in the app" {
+    provide { BkHost } {
+        let rt = dev_test_reloaded(Vec.new())
+        let w = dev_test_win()
+        let plan = dev_test_tick(mut rt, mut w, dev_test_inputs(false))
+        let ctx = RenderContext.new(0u64)
+        ctx.hit_regions.push(dev_test_hit("__bk_txt_1", AX_ROLE_STATIC_TEXT, "Name", "", 0.0))
+        ctx.hit_regions.push(dev_test_hit("p/a\u{1f}name", AX_ROLE_TEXT_FIELD, "Name", "Ann \"A\"", 0.0))
+        ctx.hit_regions.push(dev_test_hit("p/a\u{1f}pass", AX_ROLE_TEXT_FIELD, "Password", "hunter2", 40.0))
+        ctx.hit_regions.push(dev_test_hit("p/a\u{1f}list::r1", AX_ROLE_ROW, "Row 1", "", 80.0))
+        let off = dev_test_hit("p/a\u{1f}save", AX_ROLE_BUTTON, "Save", "", 120.0)
+        off.disabled = true
+        ctx.hit_regions.push(off)
+        ctx.hit_regions.push(dev_test_hit("__bk_txt_2", AX_ROLE_STATIC_TEXT, "250", "", 160.0))
+        ctx.hit_regions.push(dev_test_hit("p/a\u{1f}batch", AX_ROLE_STEPPER, "Batch", "", 160.0))
+        let snap = dev_snapshot_with(rt, ctx, plan, false, ["p/a\u{1f}pass"])
+        let out = dev_outline(snap.tree)
+        assert(!out.contains("hunter2") && !std.json.encode(snap.tree).contains("hunter2"))
+        assert(!out.contains("text \"Name\"") && out.contains("- textbox \"Name\" [ref="))
+        assert(out.contains(": \"Ann \\\"A\\\"\""))
+        assert(out.contains("- list \"list\"") && out.contains("      - row \"Row 1\" [ref="))
+        assert(out.contains("- button \"Save\" [disabled] [ref="))
+        assert(out.contains("- spinbutton \"Batch\": \"250\"") && !out.contains("- text \"250\""))
+        let found = 0u64
+        for r in snap.routes {
+            if r.id == "name" { assert(r.verb == "type" && r.kind == EV_NATIVE_TEXT_CHANGED && r.a == fnv1a_u32("p/a\u{1f}name")); found = found + 1u64 }
+            if r.id == "r1" { assert(r.verb == "tap" && r.kind == EV_AX_PRESS && r.enabled); found = found + 1u64 }
+            if r.id == "save" { assert(!r.enabled); found = found + 1u64 }
+        }
+        assert(found == 3u64)
+    }
+}
+
+test "dev control: a scroll goes to a row or by a distance, and stops at the end" {
+    provide { BkHost } {
+        let rt = dev_test_reloaded(Vec.new())
+        let w = dev_test_win()
+        let _ = dev_test_tick(mut rt, mut w, dev_test_inputs(false))
+        let k = dev_test_scroll(mut rt, "a")
+        rt.scrolls[k].mac_y.max_offset_f64 = 100.0
+        rt.shown_rows = [UiShownRows {
+            list: "list", block_id: "p/a\u{1f}list", sc: k, top: 0.0, list_top: 0.0, view_h: 100.0, pad: 0.0, row_h: 40.0, places: Vec.new(),
+            counts: [3u64], varies: false, cols: 0u64, tile_h: 0.0, is_wide: false,
+        }]
+        dev_scroll_to(mut rt, DevScrollTo { id: "list", row: -1i64, by: 500.0 })
+        assert(rt.scrolls[k].mac_y.pending_set && rt.scrolls[k].mac_y.pending_offset == 100.0 && rt.needs_settle)
+        dev_scroll_to(mut rt, DevScrollTo { id: "list", row: 2i64, by: 0.0 })
+        assert(rt.goals.len() == 1u64 && rt.goals[0].index == 2u64)
+        dev_scroll_to(mut rt, DevScrollTo { id: "other", row: 1i64, by: 0.0 })
+        assert(rt.goals.len() == 1u64)
+    }
+}

@@ -51,6 +51,8 @@ pub struct UiDev {
     pub last_list: str
     pub page_changes: u32
     pub list_changes: u32
+    /// The tree that the host has, see `dev_publish`
+    pub tree: str
 }
 
 pub struct UiDevInputs {
@@ -81,6 +83,7 @@ pub fn UiDev.new() -> UiDev {
         last_list: "",
         page_changes: 0u32,
         list_changes: 0u32,
+        tree: "",
     }
 }
 pub fn UiDevInputs.new() -> UiDevInputs { UiDevInputs { place: "", give: Vec.new() } }
@@ -527,7 +530,7 @@ priv fn dev_scroll_on(mut rt: UiWindowRuntime) {
     rt.dev.waiting = move rest
 }
 
-pub fn ui_dev_rendered(mut rt: UiWindowRuntime, plan: UiPlan, moving: bool, detail: bool, pushed: bool) needs { BkHost } {
+pub fn ui_dev_rendered(mut rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, moving: bool, detail: bool, pushed: bool) needs { BkHost } {
     if !rt.dev.on { return }
     if rt.dev.keeps {
         if rt.dev.waiting.len() > 0u64 { dev_scroll_on(mut rt) }
@@ -541,6 +544,7 @@ pub fn ui_dev_rendered(mut rt: UiWindowRuntime, plan: UiPlan, moving: bool, deta
                 rt.dev.written = json
             }
         }
+        dev_publish(mut rt, ctx, plan, moving)
     }
     if rt.dev.warns && !moving { dev_check_plan(mut rt.dev, plan, rt.platform, rt.state_gen, detail, pushed) }
 }
@@ -585,6 +589,389 @@ pub fn dev_keep(mut rt: UiWindowRuntime, plan: UiPlan) {
     dev_put(mut rt.dev.kept, move waiting)
 }
 
+// --- The control plane: what `bk inspect`, `bk a11y` and `bk act` see ---
+
+/// One control or text on screen. `ref` names it to `bk act`. Empty for what takes no input.
+@derive(std.Json)
+pub struct DevNode {
+    pub ref: str
+    pub id: str
+    pub role: str
+    pub label: str
+    pub value: str
+    /// x, y, width and height of the visible part, in points
+    pub bounds: Vec<f64>
+    pub enabled: bool
+    pub selected: bool
+    pub focused: bool
+    pub list: str
+}
+
+@derive(std.Json)
+pub struct DevGroup {
+    pub name: str
+    pub nodes: Vec<DevNode>
+}
+
+@derive(std.Json)
+pub struct DevScroller {
+    pub id: str
+    pub rows: u64
+    pub offset: f64
+    pub max: f64
+}
+
+@derive(std.Json)
+pub struct DevTree {
+    pub app: str
+    pub page: str
+    pub path: Vec<str>
+    pub sheet: str
+    pub width: f64
+    pub height: f64
+    pub state: u64
+    pub moving: bool
+    pub groups: Vec<DevGroup>
+    pub lists: Vec<DevScroller>
+}
+
+/// The native event that stands for input to a node. The host sends it for `bk act`, so an agent's tap takes the way of
+/// VoiceOver's press, and its text the way of typing.
+@derive(std.Json)
+pub struct DevRoute {
+    pub ref: str
+    pub id: str
+    pub verb: str
+    pub enabled: bool
+    pub kind: u32
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+}
+
+/// What `bk act scroll` asks for: a row of a list, or with a `row` below 0 a distance.
+@derive(std.Json)
+pub struct DevScrollTo {
+    pub id: str
+    pub row: i64
+    pub by: f64
+}
+
+pub struct DevSnapshot {
+    pub tree: DevTree
+    pub routes: Vec<DevRoute>
+}
+
+priv fn dev_role(role: u32) -> str {
+    let names = ["group", "button", "checkbox", "switch", "radio", "slider", "textbox", "textbox", "tab", "combobox", "spinbutton",
+                 "progressbar", "list", "text", "toolbar", "row", "heading"]
+    if role.to_u64() < names.len() { names[role.to_u64()].clone() } else { "group" }
+}
+
+/// The app's own id out of a hit region's: the part after the pane, and of a row the part after its list.
+priv fn dev_short_id(id: str) -> str {
+    let own = ui_key_id(id)
+    try { std.text.split_once(own, "::")?.after } catch { std.NotFound { .. } => own.clone() }
+}
+
+priv fn dev_list_of(id: str) -> str {
+    try { std.text.split_once(ui_key_id(id), "::")?.before } catch { std.NotFound { .. } => "" }
+}
+
+priv fn dev_note_secure(mut out: Vec<str>, sections: Vec<UiFormSectionPlan>) {
+    for s in sections { for c in s.controls { if c.secure { out.push(c.id.clone()) } } }
+}
+
+/// The controls whose text is a secret. It never leaves the app.
+priv fn dev_secure_ids(plan: UiPlan, dest: i64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    dev_note_secure(mut out, plan.sheet.form_sections)
+    dev_note_secure(mut out, plan.cover.form_sections)
+    if dest >= 0i64 {
+        let d = plan.destinations[dest.to_u64()].clone()
+        dev_note_secure(mut out, d.root_page.form_sections)
+        dev_note_secure(mut out, d.detail_page.form_sections)
+        for p in d.pushed_pages { dev_note_secure(mut out, p.form_sections) }
+    }
+    out
+}
+
+priv fn dev_half(v: f32) -> f64 { (v.to_f64() * 2.0).round() / 2.0 }
+
+/// Stays the same from frame to frame, as it comes from the id. Of two that would be the same the later one is longer.
+priv fn dev_ref(snap: DevSnapshot, hash: u32) -> str {
+    let short = "n${hash & 0xFFFFu32}"
+    for r in snap.routes { if r.ref == short { return "n${hash}" } }
+    short
+}
+
+priv fn dev_add(mut snap: DevSnapshot, group: str, move node: DevNode) {
+    for i in 0..snap.tree.groups.len() {
+        if snap.tree.groups[i].name == group { snap.tree.groups[i].nodes.push(move node); return }
+    }
+    snap.tree.groups.push(DevGroup { name: group.clone(), nodes: [move node] })
+}
+
+/// The number that a stepper changes is drawn as a text of its own, just before it.
+priv fn dev_take_number(mut snap: DevSnapshot, group: str, label: str) -> str {
+    for i in 0..snap.tree.groups.len() {
+        let n = snap.tree.groups[i].nodes.len()
+        if snap.tree.groups[i].name != group || n == 0u64 { continue }
+        let last = snap.tree.groups[i].nodes[n - 1u64].clone()
+        if last.role != "text" || last.label == label { return "" }
+        snap.tree.groups[i].nodes.truncate(n - 1u64)
+        return last.label
+    }
+    ""
+}
+
+/// A control of the window's own bars, which has no hit region.
+priv fn dev_add_bar(mut snap: DevSnapshot, group: str, role: str, label: str, value: str, enabled: bool, move route: DevRoute) {
+    route.ref = dev_ref(snap, fnv1a_u32("${group}/${route.id}"))
+    route.enabled = enabled
+    let node = DevNode { ref: route.ref.clone(), id: route.id.clone(), role: role.clone(), label: label.clone(), value: value.clone(),
+                         bounds: Vec.new(), enabled, selected: false, focused: false, list: "" }
+    snap.routes.push(move route)
+    dev_add(mut snap, group, move node)
+}
+
+priv fn dev_route(id: str, verb: str, kind: u32, a: u32, b: u32, c: u32, d: u32) -> DevRoute {
+    DevRoute { ref: "", id: id.clone(), verb: verb.clone(), enabled: true, kind, a, b, c, d }
+}
+
+priv fn dev_text_rev(rt: UiWindowRuntime, id: str) -> u32 {
+    for f in rt.text_fields { if f.id == id { return f.edit_rev } }
+    0u32
+}
+
+/// How a hit region takes input: "" if `bk act` can't give it any.
+priv fn dev_hit_route(rt: UiWindowRuntime, hr: HitRegion) -> DevRoute {
+    let id = dev_short_id(hr.id)
+    let hash = fnv1a_u32(hr.id)
+    if hr.role == AX_ROLE_TEXT_FIELD || hr.role == AX_ROLE_TEXT_AREA {
+        // The revision that the field had last: the host then takes the app's new text as the answer to it
+        return dev_route(id, "type", EV_NATIVE_TEXT_CHANGED, hash, 0u32, dev_text_rev(rt, hr.id), hr.surface_id)
+    }
+    if hr.role == AX_ROLE_SWITCH {
+        let on = hr.value_str == "1" || hr.value_str == "On"
+        return dev_route(id, "tap", EV_NATIVE_CONTROL_CHANGED, hash, NCTL_KIND_SWITCH, if on { 0u32 } else { 1u32 }, hr.surface_id)
+    }
+    let taps = hr.role == AX_ROLE_BUTTON || hr.role == AX_ROLE_ROW || hr.role == AX_ROLE_CHECKBOX || hr.role == AX_ROLE_RADIO || hr.role == AX_ROLE_TAB
+    dev_route(id, if taps { "tap" } else { "" }, EV_AX_PRESS, hash, 0u32, 0u32, hr.surface_id)
+}
+
+priv fn dev_group_of(rt: UiWindowRuntime, hr: HitRegion) -> str {
+    if hr.surface_id != 0u32 && hr.surface_id == rt.sheet_surface { return "sheet" }
+    if hr.surface_id != 0u32 && hr.surface_id == rt.cover_surface { return "cover" }
+    let split = rt.chrome.hosted_layout
+    if rt.platform == PLATFORM_MACOS && split.inspector_visible != 0u32 && hr.rect.x >= split.inspector_x { "inspector" } else { "content" }
+}
+
+priv fn dev_add_hits(mut snap: DevSnapshot, rt: UiWindowRuntime, hits: Vec<HitRegion>, only: u32, layer: i32, secure: Vec<str>) {
+    for hr in hits {
+        if (only != 0u32 && hr.surface_id != only) || hr.layer_base < layer || hr.id == "__bk_titlebar_drag" { continue }
+        let vis = hit_ax_rect(hr)
+        if vis.w <= 0.5 || vis.h <= 0.5 { continue }
+        let text = ax_role_is_text(hr.role)
+        let route = dev_hit_route(rt, hr)
+        if !text && route.verb.len() > 0u64 {
+            route.ref = dev_ref(snap, fnv1a_u32(hr.id))
+            route.enabled = !hr.disabled
+        }
+        let node = DevNode {
+            ref: route.ref.clone(), id: if text { "" } else { route.id.clone() }, role: dev_role(hr.role), label: hr.label.clone(),
+            value: if secure.contains(hr.id) && hr.value_str.len() > 0u64 { "(secret)" } else { hr.value_str.clone() },
+            bounds: [dev_half(vis.x), dev_half(vis.y), dev_half(vis.w), dev_half(vis.h)],
+            enabled: !hr.disabled, selected: hr.selected, focused: hr.focused, list: if hr.role == AX_ROLE_ROW { dev_list_of(hr.id) } else { "" },
+        }
+        if route.ref.len() > 0u64 { snap.routes.push(move route) }
+        let group = dev_group_of(rt, hr)
+        if hr.role == AX_ROLE_STEPPER && node.value.len() == 0u64 { node.value = dev_take_number(mut snap, group, hr.label) }
+        dev_add(mut snap, group, move node)
+    }
+}
+
+/// The window's bars, which are the system's own views.
+priv fn dev_add_bars(mut snap: DevSnapshot, rt: UiWindowRuntime, plan: UiPlan, dest: UiDestinationPlan, page: UiPagePlan) {
+    let mac = rt.platform == PLATFORM_MACOS
+    let depth = dest.pushed_pages.len()
+    if depth > 0u64 && !mac {
+        dev_add_bar(mut snap, "toolbar", "button", "Back", "", true, dev_route("back", "tap", EV_HOSTED_NAV_ACTION, (depth - 1u64).to_u32(), HNAV_ACTION_BACK_POP, 0u32, 0u32))
+    }
+    for t in page.toolbar {
+        // A menu's choices open in a view of the system, which `bk act` doesn't reach
+        let verb = if t.is_menu { "" } else { "tap" }
+        dev_add_bar(mut snap, "toolbar", if t.is_menu { "combobox" } else { "button" }, t.label, "", !t.disabled,
+                    dev_route(ui_key_id(t.id), verb, EV_HOSTED_NAV_ACTION, t.action_id, 0u32, 0u32, 0u32))
+    }
+    if page.has_search {
+        dev_add_bar(mut snap, "toolbar", "searchbox", page.search_placeholder, page.search_query, true,
+                    dev_route("search", "type", EV_HOSTED_SEARCH_CHANGED, 0u32, 0u32, rt.search_rev, 0u32))
+    }
+    if !mac && rt.dest_tab_ids.len() > 1u64 {
+        for i in 0..rt.dest_tab_ids.len() {
+            for d in plan.destinations {
+                if d.id != rt.dest_tab_ids[i] { continue }
+                dev_add_bar(mut snap, "tabs", "tab", d.label, if d.id == dest.id { "current" } else { "" }, true,
+                            dev_route(d.id, "tap", EV_HOSTED_TAB_SELECTED, i.to_u32(), 0u32, 0u32, 0u32))
+            }
+        }
+    }
+}
+
+pub fn dev_snapshot(rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, moving: bool) -> DevSnapshot {
+    dev_snapshot_with(rt, ctx, plan, moving, dev_secure_ids(plan, ui_find_active_dest(plan, rt.platform == PLATFORM_MACOS)))
+}
+
+pub fn dev_snapshot_with(rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, moving: bool, secure: Vec<str>) -> DevSnapshot {
+    let mac = rt.platform == PLATFORM_MACOS
+    let di = ui_find_active_dest(plan, mac)
+    let snap = DevSnapshot {
+        tree: DevTree { app: plan.app_title.clone(), page: "", path: Vec.new(), sheet: if plan.sheet.open { plan.sheet.id.clone() } else { "" },
+                        width: ctx.viewport.w.to_f64(), height: ctx.viewport.h.to_f64(), state: rt.state_gen, moving, groups: Vec.new(), lists: Vec.new() },
+        routes: Vec.new(),
+    }
+    let only = if plan.sheet.open { rt.sheet_surface } else if plan.cover.open { rt.cover_surface } else { 0u32 }
+    if di >= 0i64 {
+        let dest = plan.destinations[di.to_u64()].clone()
+        snap.tree.page = dest.id.clone()
+        for p in dest.pushed_pages { snap.tree.path.push(p.id.clone()) }
+        // As for VoiceOver, there is nothing behind a sheet or a cover
+        if !plan.sheet.open && !plan.cover.open {
+            let page = ui_mac_top_page(dest)
+            dev_add_bars(mut snap, rt, plan, dest, page)
+        }
+    }
+    if mac && plan.sheet.open && rt.sheet_surface != 0u32 {
+        let s = plan.sheet.clone()
+        if s.cancel_id.len() > 0u64 {
+            dev_add_bar(mut snap, "sheet", "button", "Cancel", "", true, dev_route("cancel", "tap", EV_SHEET_ACTION, fnv1a_u32(s.id), SURFACE_CANCELLED, 0u32, rt.sheet_surface))
+        }
+        if s.has_confirm {
+            dev_add_bar(mut snap, "sheet", "button", s.confirm_title, "", s.confirm_enabled, dev_route("confirm", "tap", EV_SHEET_ACTION, fnv1a_u32(s.id), SURFACE_CONFIRMED, 0u32, rt.sheet_surface))
+        }
+    }
+    if only == 0u32 { dev_add_hits(mut snap, rt, ctx.hit_regions, 0u32, ctx_top_modal_layer(ctx), secure) }
+    // The Mac's window is a surface of its own; on the iPhone each page is
+    if only != 0u32 || !mac { dev_add_hits(mut snap, rt, ctx.multi_surface_hits, only, 0, secure) }
+    for s in rt.shown_rows {
+        let rows = 0u64
+        for n in s.counts { rows = rows + n }
+        let sc = rt.scrolls[s.sc]
+        snap.tree.lists.push(DevScroller {
+            id: s.list.clone(), rows,
+            offset: dev_half(if mac { sc.mac_y.offset_f64.to_f32() } else { sc.ios_y.offset_y_f64.to_f32() }),
+            max: dev_half(if mac { sc.mac_y.max_offset_f64.to_f32() } else { sc.ios_y.max_scroll }),
+        })
+    }
+    snap
+}
+
+/// JSON's way to write a text is YAML's too. A long one is cut: `bk inspect` has all of it.
+priv fn dev_quoted(text: str) -> str {
+    let out = std.text.replace(text, "\n", " ")
+    if out.len() > 120u64 {
+        let end = 117u64
+        while end > 0u64 && (out.byte(end) & 0xC0u8) == 0x80u8 { end = end - 1u64 }
+        out = "${out[0u64..end]}…"
+    }
+    std.json.encode(out)
+}
+
+/// The outline that `bk a11y` prints, like Playwright's: `- role "label" [state] [ref=n1]: value`. A text that only names
+/// the control after it is left out.
+pub fn dev_outline(tree: DevTree) -> str {
+    let out = "- window ${dev_quoted(tree.app)} [page=${if tree.path.len() > 0u64 { tree.path[tree.path.len() - 1u64] } else { tree.page }}]:\n"
+    for g in tree.groups {
+        out = "${out}  - ${g.name}:\n"
+        let list = ""
+        for i in 0..g.nodes.len() {
+            let n = g.nodes[i].clone()
+            if n.role == "text" && n.label.len() > 0u64 {
+                let named = false
+                for k in 1u64..3u64 { if i + k < g.nodes.len() && g.nodes[i + k].role != "text" && g.nodes[i + k].label == n.label { named = true } }
+                if named { continue }
+            }
+            if n.list != list {
+                list = n.list.clone()
+                if list.len() > 0u64 {
+                    let rows = 0u64
+                    for l in tree.lists { if l.id == list { rows = l.rows } }
+                    out = "${out}    - list ${dev_quoted(list)} [rows=${rows}]:\n"
+                }
+            }
+            let line = "${if list.len() > 0u64 { "      " } else { "    " }}- ${n.role}"
+            if n.label.len() > 0u64 { line = "${line} ${dev_quoted(n.label)}" }
+            if n.selected { line = "${line} [selected]" }
+            if n.focused { line = "${line} [focused]" }
+            if !n.enabled { line = "${line} [disabled]" }
+            if n.ref.len() > 0u64 { line = "${line} [ref=${n.ref}]" }
+            if n.value.len() > 0u64 { line = "${line}: ${dev_quoted(n.value)}" }
+            out = "${out}${line}\n"
+        }
+    }
+    out
+}
+
+/// Gives the host what is on screen now. It answers `bk inspect` and `bk a11y` from that without a frame, and `bk act` once
+/// a frame that heard the input came by here.
+priv fn dev_publish(mut rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, moving: bool) needs { BkHost } {
+    let snap = dev_snapshot(rt, ctx, plan, moving)
+    if rt.platform == PLATFORM_MACOS {
+        // All windows of the Mac read the same events. Without a surface they would be the first window's.
+        for i in 0..snap.routes.len() { if snap.routes[i].d == 0u32 { snap.routes[i].d = ctx.handle.to_u32() } }
+    }
+    let json = std.json.encode(snap.tree)
+    let busy = if rt.needs_settle { 1u32 } else { 0u32 }
+    if json == rt.dev.tree {
+        let none: [u8; 0] = []
+        BkHost.dev_publish(ctx.handle, busy, none, none, none)
+        return
+    }
+    let tree = std.bytes.of_str(json)
+    let outline = std.bytes.of_str(dev_outline(snap.tree))
+    let routes = std.bytes.of_str(std.json.encode(snap.routes))
+    BkHost.dev_publish(ctx.handle, busy, tree.view_of(), outline.view_of(), routes.view_of())
+    rt.dev.tree = json
+}
+
+priv fn dev_take_scroll(mut rt: UiWindowRuntime) needs { BkHost } {
+    let buf: Vec<u8> = Vec.with_capacity(1024u64)
+    for _ in 0..1024 { buf.push(0u8) }
+    let n = BkHost.dev_scroll_take(mut buf).to_u64()
+    if n == 0u64 { return }
+    try {
+        dev_scroll_to(mut rt, std.json.decode<DevScrollTo>(bytes_to_str_lossy(buf.view_of(), n))?)
+    } catch { _ => () }
+}
+
+pub fn dev_scroll_to(mut rt: UiWindowRuntime, to: DevScrollTo) {
+    for i in 0..rt.shown_rows.len() {
+        if rt.shown_rows[i].list != to.id { continue }
+        rt.needs_settle = true
+        if to.row >= 0i64 {
+            rt.goals.push(UiScrollGoal { list: to.id.clone(), id: "", index: to.row.to_u64(), by: 0.0, flags: UI_GOAL_TOP, block: rt.shown_rows[i].block_id.clone() })
+            return
+        }
+        let k = rt.shown_rows[i].sc
+        let mac = rt.platform == PLATFORM_MACOS
+        let y = to.by + if mac { rt.scrolls[k].mac_y.offset_f64 } else { rt.scrolls[k].ios_y.offset_y_f64 }
+        let max = if mac { rt.scrolls[k].mac_y.max_offset_f64 } else { rt.scrolls[k].ios_y.max_scroll.to_f64() }
+        if y > max { y = max }
+        if y < 0.0 { y = 0.0 }
+        if mac {
+            rt.scrolls[k].mac_y.pending_offset = y
+            rt.scrolls[k].mac_y.pending_set = true
+        } else {
+            rt.scrolls[k].ios_y.pending_offset_x = rt.scrolls[k].ios_y.offset_x_f64
+            rt.scrolls[k].ios_y.pending_offset_y = y
+            rt.scrolls[k].ios_y.pending_set_offset = true
+        }
+        return
+    }
+}
+
 // --- Warnings ---
 
 pub fn dev_warn(mut dev: UiDev, key: str, message: str) needs { BkHost } {
@@ -600,6 +987,7 @@ pub fn dev_warn(mut dev: UiDev, key: str, message: str) needs { BkHost } {
 // Event.a is the native ID for ID-bearing events. Warn once per unknown kind per window.
 // test-event-dispatch.py verifies the contiguous range and both hosts' handling of known kinds.
 pub fn ui_dev_event(mut rt: UiWindowRuntime, kind: u32, id: u32) needs { BkHost } {
+    if rt.dev.keeps && kind == EV_WAKE { dev_take_scroll(mut rt) }
     if rt.dev.warns && kind > EV_NOW_PLAYING {
         dev_warn(mut rt.dev, "unknown_event ${kind}", "Dropped unknown event kind=${kind} id=${id}")
     }

@@ -101,6 +101,7 @@ for paths, mode, flags in [
     (['.github/workflows/retry-runner-timeout.yml'], 'meta', ''),
     (['scripts/test-privacy-apis.py', 'scripts/test-mac-sheet.sh', 'docs/TESTING.md'], 'meta', ''),
     (['scripts/bk_app.py'], 'tools', ''),
+    (['scripts/bk_dev_ctl.py', 'scripts/bk_api.py', 'scripts/bk_lint.py', 'scripts/diagnostics.py'], 'tools', ''),
     (['bin/bk', 'VERSION', 'docs/TESTING.md'], 'tools', ''),
     (['scripts/build-mac.sh'], 'tools', ''),
     (['scripts/starter/field_notes_tests.blood'], 'tools', ''),
