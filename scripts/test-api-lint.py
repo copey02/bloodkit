@@ -28,7 +28,8 @@ def lint(cwd, name):
 
 
 assert subprocess.check_output([BK, "api"], cwd=ROOT) == (ROOT / "docs/llms.txt").read_bytes()
-for alias in ("app.page", "p.virtual_list", "r.icon", "c.rows", "f.section", "s.canvas", "fx.undo"):
+for alias in ("app.page", "p.virtual_list", "r.icon", "c.rows", "f.section", "s.canvas", "fx.undo",
+              "UiScene.fold", "UiChaosSession.inject", "ui_chaos_fuzz"):
     assert b"pub fn " in subprocess.check_output([BK, "api", "show", alias], cwd=ROOT)
 
 for name in ("rows100k", "log", "player"):

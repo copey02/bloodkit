@@ -14,6 +14,7 @@ OWNERS = list(ALIASES.values()) + """
 ButtonRow Accessory Cover GridItem CanvasScope NowPlaying NowMenu MenuBarScope
 NavPath SelectionSet Worker
 UiTestHarness UiSim UiMockEnv UiAuditReport UiAuditFinding UiAuditProfile UiSimTimer
+UiScene NetRule UiNetDeadline UiFrameOutcome UiAdvanceOutcome UiChaosWindow UiChaosSession
 Db DbArg DbDurability DbExecResult DbQueryResult DbState DbStmt DbTxResult DbValue
 DiffDoc DiffHunk DiffLine
 MdBlock MdBlockLayout MdCell MdDoc MdLink MdRow MdSpan
@@ -26,7 +27,10 @@ UiUndoOutcome UiUndoStore
 """.split()
 FUNCTIONS = set("""
 fnv1a_u32 ui_audit_app ui_audit_frame ui_audit_inputs ui_audit_plan
-ui_audit_profiles ui_contrast_ratio
+ui_audit_profiles ui_contrast_ratio ui_host_measure_style ui_host_symbol_size
+ui_chaos_audit ui_chaos_bounded ui_chaos_clean ui_chaos_content ui_chaos_fuzz ui_chaos_inject
+ui_chaos_no_regression ui_chaos_recovered ui_chaos_scene ui_chaos_stable ui_chaos_storage
+ui_chaos_text ui_chaos_virtual
 ctx_add_native_pulse_grid ctx_add_text_centered_style ctx_add_text_truncated_style
 ctx_add_wrapped_text_style ctx_add_wrapped_text_style_clamped ctx_wrap_lines_style
 diff_layout diff_parse diff_plain_text host_show_pictures

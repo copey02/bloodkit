@@ -216,7 +216,8 @@ def audit_coverage(entries):
             owner = name.split(".")[0]
             if owner == "Functions":
                 reason = "helper function outside recipe scope"
-            elif owner in ("UiTestHarness", "UiSim", "UiMockEnv", "UiAuditReport", "UiAuditFinding", "UiAuditProfile", "UiSimTimer"):
+            elif owner in ("UiTestHarness", "UiSim", "UiMockEnv", "UiAuditReport", "UiAuditFinding",
+                           "UiAuditProfile", "UiSimTimer", "UiScene", "UiChaosSession"):
                 reason = "test/audit harness API verified by BloodKit's own test suites"
             elif owner in ("Effects", "NowPlaying", "Accessory", "Cover"):
                 reason = "selective media/effect surface; covered by examples/player"
