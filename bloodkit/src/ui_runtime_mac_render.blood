@@ -146,9 +146,11 @@ priv struct UiMacEmptyFit {
 
 /// The symbol and the space below it.
 priv const UI_MAC_EMPTY_SYMBOL_H: f32 = 50.0
+/// Longer lines read badly when they are centred.
+priv const MAC_EMPTY_COPY_W: f32 = 360.0
 
 priv fn ui_mac_empty_fit(mut ctx: RenderContext, area_w: f32, es: UiEmptyStatePlan) -> UiMacEmptyFit needs { BkHost } {
-    let text_w = fmax_f32(area_w - 40.0, 40.0)
+    let text_w = fclamp_f32(area_w - 40.0, 40.0, MAC_EMPTY_COPY_W)
     let sub_h = ctx_wrap_lines(mut ctx, es.subtitle, text_w, 13.0, 400u32, false).to_f32() * 16.0
     let title_h = ctx_wrap_lines(mut ctx, es.title, text_w, 16.0, 600u32, false).to_f32() * 20.0
     if title_h > 0.0 && sub_h > 0.0 { title_h = title_h + 4.0 }
@@ -218,7 +220,12 @@ priv fn ui_mac_empty_rows(mut ctx: RenderContext, r: Rect, content_y: f64, row_h
 priv const MAC_FORM_LABEL_Y: f32 = 10.0
 priv const MAC_FORM_LABEL_MID: f32 = 18.0
 
+// AppKit draws its calendar at this size only.
+priv const MAC_CALENDAR_W: f32 = 139.0
+priv const MAC_CALENDAR_H: f32 = 148.0
+
 priv fn ui_mac_control_row_height(mut ctx: RenderContext, c: UiControlPlan, box_w: f32) -> f32 needs { BkHost } {
+    if c.kind == UI_CTRL_DATE && c.bool_val { return MAC_CALENDAR_H + 20.0 }
     if c.fit_side > 0.0 { return ui_mac_form_row_height(c, 1u64) + ui_fit_side(c, box_w - 20.0) - c.height }
     if c.kind == UI_CTRL_TEXT { return ui_mac_form_row_height(c, 1u64) + ui_mac_more_lines_h(mut ctx, c.text, box_w - 20.0, 13.0, 400u32) }
     ui_mac_form_row_height(c, if c.kind == UI_CTRL_PARAGRAPH { ctx_wrap_lines(mut ctx, c.text, box_w - 20.0, 13.0, 400u32, false) } else { 1u64 })
@@ -300,7 +307,7 @@ priv fn ui_mac_row_fit(mut ctx: RenderContext, c: UiControlPlan, box_w: f32) -> 
     let max_w = fmax_f32(box_w - 20.0 - (if c.kind == UI_CTRL_LINK { UI_MAC_LINK_TRAIL } else { 0.0 }), 40.0)
     let fit = UiMacRowFit { label_w: max_w, value_lines: 0u64, value_w: max_w, below: false }
     if c.text.len() == 0u64 { return fit }
-    let w = ui_mac_longest_line_w(mut ctx, c.text)
+    let w = if ui_has_line_break(c.text) { ui_mac_longest_line_w(mut ctx, c.text) } else { ctx_measure_text_style(mut ctx, c.text, 13.0, 400u32, ctx_value_font(c.text)).w }
     fit.value_lines = if w <= max_w && !ui_has_line_break(c.text) { 1u64 } else { ctx_wrap_lines(mut ctx, c.text, max_w, 13.0, 400u32, false) }
     if c.label.len() == 0u64 { return fit }
     let beside = max_w - UI_MAC_VALUE_GAP - w
@@ -313,8 +320,9 @@ priv fn ui_mac_row_fit(mut ctx: RenderContext, c: UiControlPlan, box_w: f32) -> 
 priv fn ui_mac_form_value(mut ctx: RenderContext, layer: u32, text: str, fit: UiMacRowFit, right: f32, y: f32) needs { BkHost } {
     let col = ctx.palette.text_secondary
     if fit.value_lines == 1u64 {
-        let w = ctx_measure_text(mut ctx, text, 13.0, 400u32, false).w
-        let _ = ctx_add_text(mut ctx, layer, text, right - w, y, 13.0, 400u32, false, col, VIBRANCY_NONE)
+        let digits = ctx_value_font(text)
+        let w = ctx_measure_text_style(mut ctx, text, 13.0, 400u32, digits).w
+        let _ = ctx_add_text_style(mut ctx, layer, text, right - w, y, 13.0, 400u32, digits, col, VIBRANCY_NONE)
     }
     if fit.value_lines <= 1u64 { return }
     let lines = ctx_wrap_lines(mut ctx, text, fit.value_w, 13.0, 400u32, false)
@@ -356,21 +364,34 @@ priv fn ui_mac_form_box_w(area_w: f32, in_inspector: bool) -> f32 {
     if area_w > pad_x * 2.0 + 40.0 { area_w - pad_x * 2.0 } else { area_w }
 }
 
+/// SwiftUI's grouped form stops growing at 744 pt and stands in the middle of a wider pane.
+pub const MAC_FORM_MAX_W: f32 = 744.0
+
+/// The width to measure a page's form with: its boxes and the 20 pt on both sides of them. An inspector's form fills its pane.
+/// Charts gain from every point, and tiles fill the pane, so a page with either isn't held to the width of a line of text.
+priv fn ui_mac_form_area_w(page: UiPagePlan, area_w: f32, in_inspector: bool) -> f32 {
+    if in_inspector || page.grids.len() > 0u64 || page.adaptive.len() > 0u64 || ui_has_canvas(page.form_sections.view_of()) { return area_w }
+    fmin_f32(area_w, MAC_FORM_MAX_W + 40.0)
+}
+
 /// Heights of a Mac form in a pane: each row's and how much of it is for more lines, each heading's, each group's, each footer's,
 /// and all of it, with the layout of each row's text. Measured once a frame, as every paragraph is wrapped to find out.
 priv struct UiMacFormSize {
     row_hs: Vec<f32>
     more_hs: Vec<f32>
+    error_hs: Vec<f32>
     fits: Vec<UiMacRowFit>
     head_hs: Vec<f32>
     group_hs: Vec<f32>
     foot_hs: Vec<f32>
+    /// How wide its boxes are
+    box_w: f32
     h: f32
 }
 
 priv fn ui_mac_form_size(mut ctx: RenderContext, sections: [UiFormSectionPlan], area_w: f32, in_inspector: bool) -> UiMacFormSize needs { BkHost } {
     let box_w = ui_mac_form_box_w(area_w, in_inspector)
-    let sz = UiMacFormSize { row_hs: Vec.new(), more_hs: Vec.new(), fits: Vec.new(), head_hs: Vec.new(), group_hs: Vec.new(), foot_hs: Vec.new(), h: 20.0 }
+    let sz = UiMacFormSize { row_hs: Vec.new(), more_hs: Vec.new(), error_hs: Vec.new(), fits: Vec.new(), head_hs: Vec.new(), group_hs: Vec.new(), foot_hs: Vec.new(), box_w, h: 20.0 }
     for si in 0..sections.len() {
         sz.h = sz.h + ui_mac_form_gap(sections, si, in_inspector)
         let head_h: f32 = if sections[si].title.len() == 0u64 { 0.0 }
@@ -382,7 +403,10 @@ priv fn ui_mac_form_size(mut ctx: RenderContext, sections: [UiFormSectionPlan], 
             let base_h = ui_mac_control_row_height(mut ctx, sections[si].controls[ci], box_w)
             let fit = ui_mac_row_fit(mut ctx, sections[si].controls[ci], box_w)
             let more = ui_mac_control_more_h(mut ctx, sections[si].controls[ci], fit, base_h)
-            let h = base_h + more
+            let error = sections[si].controls[ci].error
+            let error_h = if error.len() == 0u64 { 0.0 } else { ctx_wrap_lines(mut ctx, error, box_w - 20.0, 11.0, 400u32, false).to_f32() * 14.0 + 2.0 }
+            let h = base_h + more + error_h
+            sz.error_hs.push(error_h)
             sz.row_hs.push(h)
             sz.more_hs.push(more)
             sz.fits.push(fit)
@@ -503,7 +527,8 @@ priv fn ui_mac_draw_form_sections(
     let sys = ios_system_colors(mut ctx)
     let pad_x: f32 = if in_inspector { 10.0 } else { 20.0 }
     let first_control = ctx.native_controls_pending.len()
-    let box_w = ui_mac_form_box_w(area.w, in_inspector)
+    let box_w = size.box_w
+    let box_x = area.x + (if box_w < ui_mac_form_box_w(area.w, in_inspector) { ui_mac_on_pixel(ctx, (area.w - box_w) * 0.5) } else { pad_x })
     let moving = false
     // Far off the screen the height has no room left for fractions of a point
     let content_y = if at is .Some(y) { if y > 100000.0 { 100000.0 } else if y < -100000.0 { -100000.0 } else { y } } else {
@@ -511,7 +536,10 @@ priv fn ui_mac_draw_form_sections(
         rt.scrolls[sc_idx].last_viewport_h = area.h
         let sc_cfg = ui_mac_scroll_config(37.0, bottom)
         // At the very top of a window (Settings) the page scrolls under the title bar and rests below it. A sheet has no title bar
-        if area.y <= 0.0 && ctx.surface_id == 0u32 { sc_cfg.inset_top = host_safe_area_insets(win_handle).top }
+        if area.y <= 0.0 && ctx.surface_id == 0u32 {
+            sc_cfg.inset_top = host_safe_area_insets(win_handle).top
+            sc_cfg.top_edge_style = SCROLL_EDGE_AUTO
+        }
         let cy = mac_scroll_region(mut ctx, scroll_id, area, size.h.to_f64(), sc_cfg, mut rt.scrolls[sc_idx].mac_y)
         moving = ui_mac_is_moving(rt.scrolls[sc_idx].mac_y)
         cy
@@ -523,7 +551,7 @@ priv fn ui_mac_draw_form_sections(
     let drawn_spinner = false
     let row_i: u64 = 0u64
     let hc = ctx.prefs.increase_contrast != 0u32
-    let text_x = area.x + pad_x + if in_inspector { 4.0 } else { 10.0 }
+    let text_x = box_x + if in_inspector { 4.0 } else { 10.0 }
 
     for si in 0..sections.len() {
         let sec = sections[si].clone()
@@ -540,7 +568,7 @@ priv fn ui_mac_draw_form_sections(
         }
         let group_h = size.group_hs[si]
         let box_y = ui_mac_on_pixel(ctx, y)
-        let box_r = Rect.new(area.x + pad_x, box_y, box_w, ui_mac_on_pixel(ctx, y + group_h) - box_y)
+        let box_r = Rect.new(box_x, box_y, box_w, ui_mac_on_pixel(ctx, y + group_h) - box_y)
         if ui_is_fitted_hero(sec) {
             // on the page itself
         } else if in_inspector {
@@ -554,7 +582,8 @@ priv fn ui_mac_draw_form_sections(
 
         let row_y = y
         for ci in 0..sec.controls.len() {
-            let row_h = size.row_hs[row_i]
+            let error_h = size.error_hs[row_i]
+            let row_h = size.row_hs[row_i] - error_h // the control's own part
             let rh = row_h - size.more_hs[row_i] // controls stay beside the first line
             let fit = size.fits[row_i]
             let label_w = fit.label_w
@@ -562,8 +591,8 @@ priv fn ui_mac_draw_form_sections(
             // A drawn row out of sight is skipped. AppKit's own controls go on: they must stay where the page puts them
             let kind = sec.controls[ci].kind
             let hosted = (kind >= UI_CTRL_SWITCH && kind <= UI_CTRL_DESTRUCT_BTN) || kind == UI_CTRL_PROMINENT_BTN || kind == UI_CTRL_BUTTON_ROW || kind == UI_CTRL_LOADING
-            if !hosted && (row_y + row_h + 1.0 < area.y || row_y > area.y + area.h) {
-                row_y = row_y + row_h + 1.0
+            if !hosted && (row_y + row_h + error_h + 1.0 < area.y || row_y > area.y + area.h) {
+                row_y = row_y + row_h + error_h + 1.0
                 continue
             }
             let c = sec.controls[ci].clone()
@@ -641,10 +670,10 @@ priv fn ui_mac_draw_form_sections(
                 }
             } else if c.kind == UI_CTRL_DATE || c.kind == UI_CTRL_TIME {
                 ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
-                let dr = Rect.new(inner_r - 132.0, ry + MAC_FORM_LABEL_MID - 12.0, 132.0, 24.0)
+                let dr = if c.bool_val { Rect.new(inner_r - MAC_CALENDAR_W, ry + 10.0, MAC_CALENDAR_W, MAC_CALENDAR_H) } else { Rect.new(inner_r - 132.0, ry + MAC_FORM_LABEL_MID - 12.0, 132.0, 24.0) }
                 let ep = c.f64_val
                 let mode = if c.kind == UI_CTRL_TIME { DATE_PICKER_TIME } else { DATE_PICKER_DATE }
-                if mac_date_picker(mut ctx, c.id, c.label, dr, mut ep, mode, 0.0, 0.0, false, c.disabled) {
+                if mac_date_picker(mut ctx, c.id, c.label, dr, mut ep, mode, 0.0, 0.0, c.bool_val, c.disabled) {
                     rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_DATE_PICKER, int_val: 0i64, f32_val: 0.0, f64_val: ep, color_val: Color.clear() })
                     rt.needs_settle = true
                 }
@@ -760,7 +789,10 @@ priv fn ui_mac_draw_form_sections(
                 }
             }
 
-            row_y = row_y + row_h
+            if error_h > 0.0 {
+                let _ = ctx_add_wrapped_text(mut ctx, layer, c.error, Rect.new(inner_x, ui_mac_on_pixel(ctx, row_y + row_h - 7.0), box_r.w - 20.0, 0.0), 11.0, 400u32, false, sys.red, VIBRANCY_NONE, 14.0)
+            }
+            row_y = row_y + row_h + error_h
             if !is_last {
                 if in_inspector || hc {
                     mac_inspector_group_divider(mut ctx, box_r.x, ui_mac_on_pixel(ctx, row_y), box_r.w)
@@ -849,8 +881,9 @@ priv fn ui_mac_draw_list_row_visuals(
         rx = rx - bw - 10.0
     }
     if row.value.len() > 0u64 {
-        let vh = ctx_measure_text(mut ctx, text_first_line(row.value) ?? row.value.clone(), 12.0, 500u32, false).h
-        let _ = ctx_add_text_truncated(mut ctx, layer, row.value, rx - value_w, row_r.y + (row_r.h - vh) * 0.5, value_w, 12.0, 500u32, false, sub_col, VIBRANCY_NONE)
+        let digits = ctx_value_font(row.value)
+        let vh = ctx_measure_text_style(mut ctx, text_first_line(row.value) ?? row.value.clone(), 12.0, 500u32, digits).h
+        let _ = ctx_add_text_truncated_style(mut ctx, layer, row.value, rx - value_w, row_r.y + (row_r.h - vh) * 0.5, value_w, 12.0, 500u32, digits, sub_col, VIBRANCY_NONE)
         rx = rx - value_w - 10.0
     }
     if row.badge_symbol.len() > 0u64 {
@@ -1570,7 +1603,7 @@ priv fn ui_mac_draw_page(
 ) -> bool needs { BkHost } {
     let hero_h = ui_page_hero_height(PLATFORM_MACOS, page)
     if hero_h > 0.0 {
-        let with_hero = ui_page_with_hero_in(mut rt, page, ui_mac_form_box_w(area.w, in_inspector) - 20.0)
+        let with_hero = ui_page_with_hero_in(mut rt, page, ui_mac_form_box_w(ui_mac_form_area_w(page, area.w, in_inspector), in_inspector) - 20.0)
         return ui_mac_draw_blocks(mut rt, mut ctx, win_handle, area, with_hero, ui_page_hero_height(PLATFORM_MACOS, with_hero), in_inspector, tiled, bottom)
     }
     ui_mac_draw_blocks(mut rt, mut ctx, win_handle, area, page, 0.0, in_inspector, tiled, bottom)
@@ -1604,7 +1637,7 @@ priv fn ui_mac_draw_blocks(
         let b = page.blocks[0].clone()
         if b.kind == UI_BLOCK_COLLECTION { return ui_mac_draw_collection(mut rt, mut ctx, area, page_id, page.collections[b.first], tiled, bottom, .None) }
         if b.kind == UI_BLOCK_GRID { return ui_mac_draw_grid(mut rt, mut ctx, area, page, page.grids[b.first], in_inspector, bottom, .None) }
-        let size = ui_mac_form_size(mut ctx, page.form_sections.view_of(), area.w, in_inspector)
+        let size = ui_mac_form_size(mut ctx, page.form_sections.view_of(), ui_mac_form_area_w(page, area.w, in_inspector), in_inspector)
         return ui_mac_draw_form_sections(mut rt, mut ctx, win_handle, area, page_id, page.form_sections.view_of(), size, in_inspector, bottom, .None)
     }
 
@@ -1614,7 +1647,10 @@ priv fn ui_mac_draw_blocks(
     // Beside a form, rows line up with its boxes
     let list_r = area
     for i in 0..n {
-        if page.blocks[i].kind == UI_BLOCK_FORM && !in_inspector { list_r = Rect.new(area.x + 10.0, area.y, area.w - 20.0, area.h) }
+        if page.blocks[i].kind == UI_BLOCK_FORM && !in_inspector {
+            let w = ui_mac_form_area_w(page, area.w, false) - 20.0
+            list_r = Rect.new(area.x + ui_mac_on_pixel(ctx, (area.w - w) * 0.5), area.y, w, area.h)
+        }
     }
     // Where the page was before the rows below an `adaptive_collection` moved with them
     let before: Option<f64> = .None
@@ -1627,7 +1663,7 @@ priv fn ui_mac_draw_blocks(
         let h = if b.kind == UI_BLOCK_COLLECTION {
             ui_mac_note_block_rows(mut rt, mut ctx, page.collections[b.first], sc_idx, page_id, list_r.w, total_h, (area.h - bottom).to_f64())
         } else if b.kind == UI_BLOCK_FORM {
-            let size = ui_mac_form_size(mut ctx, page.form_sections[b.first..b.end], area.w, in_inspector)
+            let size = ui_mac_form_size(mut ctx, page.form_sections[b.first..b.end], ui_mac_form_area_w(page, area.w, in_inspector), in_inspector)
             let form_h = size.h.to_f64()
             form_sizes.push(move size)
             ui_note_form_height(mut rt, page, b, hero_h, form_h)
@@ -1979,10 +2015,34 @@ priv fn ui_warn_id_clashes(plan: UiPlan) needs { BkHost } {
 
 priv fn ui_page_titles(page: UiPagePlan) -> (str, str) { (page.title.clone(), page.subtitle.clone()) }
 
+/// Whether a page scrolls under the window's glass toolbar, as in AppKit. Lists have headings that rest below it, and tiles.
+priv fn ui_mac_goes_under_bar(page: UiPagePlan) -> bool { page.blocks.len() == 1u64 && page.blocks[0].kind == UI_BLOCK_FORM }
+
 /// The page's own buttons and search field in the window's toolbar.
 priv fn ui_mac_page_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, has_tint: bool, tint: Color) needs { BkHost } {
+    ui_mac_toolbar_items(mut rt, ctx, mut tb, page, false, has_tint, tint)
+    if page.has_search {
+        let q = page.search_query.clone()
+        let srev = if page.search_rev != 0u32 { page.search_rev } else { rt.search_rev }
+        if mac_toolbar_search_rev(mut tb, ctx, "__bk_ui_search", page.search_placeholder, mut q, 210.0, false, mut srev) {
+            rt.search_rev = srev
+            rt.next_search_changed = true
+            rt.next_search_text = q
+            rt.needs_settle = true
+        } else if srev != 0u32 {
+            rt.search_rev = srev
+        }
+    }
+    ui_mac_toolbar_items(mut rt, ctx, mut tb, page, true, has_tint, tint)
+}
+
+priv fn ui_is_primary_item(item: UiToolbarItemPlan) -> bool { !item.is_menu && item.role is .Primary }
+
+/// The buttons before a page's search field, or those after it: Apple puts the one filled button last.
+priv fn ui_mac_toolbar_items(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, after_search: bool, has_tint: bool, tint: Color) needs { BkHost } {
     for ti in 0..page.toolbar.len() {
         let item = page.toolbar[ti].clone()
+        if (page.has_search && ui_is_primary_item(item)) != after_search { continue }
         // The window has one toolbar: AppKit keeps the button that the next page has too. A drawn one answers to its key.
         let tb_id = if ctx_use_mac_native_controls(ctx) { ui_key_id(item.id) } else { item.id.clone() }
         // Without a symbol the button shows its label, as on iOS
@@ -2001,18 +2061,6 @@ priv fn ui_mac_page_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb:
                 rt.next_toolbar_action = item.action_id
                 rt.needs_settle = true
             }
-        }
-    }
-    if page.has_search {
-        let q = page.search_query.clone()
-        let srev = if page.search_rev != 0u32 { page.search_rev } else { rt.search_rev }
-        if mac_toolbar_search_rev(mut tb, ctx, "__bk_ui_search", page.search_placeholder, mut q, 210.0, false, mut srev) {
-            rt.search_rev = srev
-            rt.next_search_changed = true
-            rt.next_search_text = q
-            rt.needs_settle = true
-        } else if srev != 0u32 {
-            rt.search_rev = srev
         }
     }
 }
@@ -2182,8 +2230,7 @@ pub fn ui_render_mac(
         ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, win.width_pt, win.height_pt), bg, 0.0, 0.0, Color.clear())
         // A form scrolls under the title bar and rests below it; anything else starts below it
         let blocks = plan.settings.page.blocks.view_of()
-        let form_only = blocks.len() == 1u64 && blocks[0].kind == UI_BLOCK_FORM
-        let top = if form_only { 0.0 } else { host_safe_area_insets(win.handle).top }
+        let top = if blocks.len() == 1u64 && blocks[0].kind == UI_BLOCK_FORM { 0.0 } else { host_safe_area_insets(win.handle).top }
         let area = Rect.new(0.0, top, win.width_pt, win.height_pt - top)
         let moving = ui_mac_draw_page(mut rt, mut ctx, win.handle, area, plan.settings.page, false, false, 0.0)
         ui_finish_pictures(mut rt, win.handle)
@@ -2304,10 +2351,16 @@ pub fn ui_render_mac(
     // Native macOS Sidebar (`NSOutlineView`) when >= 2 destinations
     if want_sidebar && lay.sidebar_visible {
         let sb = mac_sidebar_list_begin(rt.chrome, ctx, plan.active_dest_id)
-        let sec_id = mac_sidebar_list_section_ex(mut sb, "nav", plan.app_title, true, false)
+        // A heading only where the app gave one (`d.sidebar_section`). The app's own name above its rows says nothing
+        let sec_id: u32 = 0u32
+        let section = ""
         let sb_px = ui_photo_cover_px(24.0, 24.0, ctx.scale)
         for mi in 0..mac_dests.len() {
             let d = plan.destinations[mac_dests[mi]]
+            if d.sidebar_section != section {
+                section = d.sidebar_section.clone()
+                sec_id = if section.len() == 0u64 { 0u32 } else { mac_sidebar_list_section_ex(mut sb, "nav/${section}", section, true, false) }
+            }
             let sb_badge = if d.badge > 0u32 { d.badge.to_u64() } else { d.count.to_u64() }
             let sym = if d.working || d.symbol == SIDEBAR_WORKING_SYMBOL { SIDEBAR_WORKING_SYMBOL } else { d.symbol.clone() }
             let has_menu = d.context_actions.len() > 0u64
@@ -2344,10 +2397,13 @@ pub fn ui_render_mac(
     let content_r = Rect.new(lay.content.x, lay.content.y + top_inset, lay.content.w, if lay.content.h > top_inset { lay.content.h - top_inset } else { 1.0 })
     rt.last_content_r = content_r
     if active_di >= 0i64 {
+        let hosted_bar = tb_lay.active != 0u32 && lay.content.y <= 0.0
         moving = if pushed > 0u64 {
-            ui_mac_draw_page(mut rt, mut ctx, win.handle, content_r, plan.destinations[active_di.to_u64()].pushed_pages[pushed - 1u64], false, true, ui_mac_bar_inset(plan))
+            let page = plan.destinations[active_di.to_u64()].pushed_pages[pushed - 1u64]
+            ui_mac_draw_page(mut rt, mut ctx, win.handle, if hosted_bar && ui_mac_goes_under_bar(page) { lay.content } else { content_r }, page, false, true, ui_mac_bar_inset(plan))
         } else {
-            ui_mac_draw_page(mut rt, mut ctx, win.handle, content_r, plan.destinations[active_di.to_u64()].root_page, false, true, ui_mac_bar_inset(plan))
+            let page = plan.destinations[active_di.to_u64()].root_page
+            ui_mac_draw_page(mut rt, mut ctx, win.handle, if hosted_bar && ui_mac_goes_under_bar(page) { lay.content } else { content_r }, page, false, true, ui_mac_bar_inset(plan))
         }
 
         // Right Native Inspector Pane (on LAYER_GLASS_CHROME!; title lives inside form so it never collides with NSToolbar)

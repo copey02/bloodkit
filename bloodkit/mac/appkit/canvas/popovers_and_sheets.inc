@@ -3,6 +3,8 @@
 // ----------------------------------------------------------------------------
 
 - (void)popoverDidClose:(NSNotification *)notification {
+    // Torn off, it goes on as a window of its own with the same content, and closes once more when that does
+    if ([notification.userInfo[NSPopoverCloseReasonKey] isEqual:NSPopoverCloseReasonDetachToWindow]) return;
     NSPopover *pop = (NSPopover *)notification.object;
     for (BKMacPopoverEntry *pe in _popovers.allValues) {
         if (pe.popover == pop) {
@@ -99,7 +101,7 @@
     } else {
         if (fabs(pe.lastSize.width - cw) > 0.5 || fabs(pe.lastSize.height - ch) > 0.5) {
             pe.popover.contentSize = NSMakeSize(cw, ch);
-            pe.subCanvas.frame = NSMakeRect(0, 0, cw, ch);
+            [pe.subCanvas setFrameSize:NSMakeSize(cw, ch)]; // where it lies is up to the popover, which has an arrow
             pe.lastSize = CGSizeMake(cw, ch);
         }
         BOOL isLight = (flags & 1u) != 0u;
@@ -112,7 +114,8 @@
 }
 
 - (void)fitSubSurface:(BKCanvasView *)sub size:(CGSize)size outInfo:(BkSurfaceInfo *)outInfo {
-    CGFloat scale = (self.window && self.window.backingScaleFactor > 0.5) ? self.window.backingScaleFactor : 2.0;
+    NSWindow *on = sub.window ?: self.window; // a popover can lie on another display than its window
+    CGFloat scale = (on && on.backingScaleFactor > 0.5) ? on.backingScaleFactor : 2.0;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (slot && slot->metal && sub.metalLayer) {
         [sub fitMetalLayer];
@@ -217,7 +220,7 @@ static void bk_cancel_sheets_on(NSWindow *window) {
     s.queueActions = (flags & BK_SHEET_QUEUE_ACTIONS) != 0u;
     s.confirm.enabled = (flags & BK_SHEET_CONFIRM_ENABLED) != 0u;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
-    NSColor *tint = slot ? slot->tint : nil;
+    NSColor *tint = bk_effective_tint(slot);
     if (made || (s.confirm.bezelColor != tint && ![s.confirm.bezelColor isEqual:tint])) {
         s.confirm.bezelColor = s.cancel.bezelColor = tint;
         if (@available(macOS 26.0, *)) s.cancel.tintProminence = tint ? NSTintProminenceSecondary : NSTintProminenceAutomatic;
@@ -247,6 +250,8 @@ static void bk_cancel_sheets_on(NSWindow *window) {
     [self fitSubSurface:s.subCanvas size:s.subCanvas.frame.size outInfo:outInfo];
     if (outInfo) outInfo->flags |= s.pressed | (resized ? BK_SURFACE_SYNC_TX : 0u);
     s.pressed = 0u;
+    // Nothing is drawn in a window that is covered, and its sheet doesn't wait for that. The form comes as soon as it shows.
+    if (!s.begun && [self nobodySees]) [self presentedSurface:s.subCanvas];
     return 1u;
 }
 

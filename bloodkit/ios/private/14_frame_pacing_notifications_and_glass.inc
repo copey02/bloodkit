@@ -218,7 +218,7 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
     // A push that changes the safe area, or a field that takes the keyboard, can ask for the next frame while this one is
     // drawn. Pausing now would leave that change waiting for the next touch. (An app that reads no events gets no more ticks.)
     BOOL queued = slot->ev_head != slot->ev_tail && slot->ev_polled != polled;
-    if (wantsFrame || _wakeAsked || queued || kbSettling || [self hasMovingSwipeRow] ||
+    if ((wantsFrame && !_onDemand) || _wakeAsked || queued || kbSettling || [self hasMovingSwipeRow] ||
         _turning || (_hostedBars && [_hostedBars hasActiveSplitAnimation])) {
         _reclaimedIdle = NO;
         _idlePurgeGen++;
@@ -432,7 +432,8 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
     if (!_suspended && !_reclaimedBackgroundDrawables) return;
 
     bk_end_background_time();
-    bk_metal_allow_gpu(YES);
+    [self setSceneGPUActive:YES];
+    [self updatePowerPolicy];
     // The app hears that it is back while it still draws nothing. From here on even a layout pass can show a frame.
     _suspended = YES;
     BkEvent ev = {0};
@@ -444,6 +445,7 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
     if (!slot) return;
     _suspended = NO;
     _reclaimedBackgroundDrawables = NO;
+    bk_image_restore_textures(self.bkHandle, slot->metal);
     if (self.window) {
         slot->window = self.window;
         [self.window layoutIfNeeded];
@@ -532,8 +534,16 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
 // Lifecycle, Keyboard & Accessibility Notifications
 // ----------------------------------------------------------------------------
 
+- (BOOL)sceneStillBackgrounded {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    UIWindowScene *scene = slot ? slot->window.windowScene : nil;
+    return scene && scene.activationState == UISceneActivationStateBackground;
+}
+
 - (void)onAppDidBecomeActive:(NSNotification *)note {
     (void)note;
+    if ([self sceneStillBackgrounded]) return;
+    if (_reclaimedBackgroundDrawables) [self renderSynchronousResumeFrame];
     _suspended = NO;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (slot) {
@@ -596,6 +606,7 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
 
 - (void)onAppDidEnterBackground:(NSNotification *)note {
     (void)note;
+    if (_reclaimedBackgroundDrawables) return;
     [self cancelActiveReorderAndContextMenus];
     _suspended = YES;
     _displayLink.paused = YES;
@@ -608,9 +619,16 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
         ev.kind = BK_EV_LIFECYCLE;
         ev.a = 2;
         bk_slot_push_event(slot, ev);
+        // The display link is paused. Let Blood evict pictures and cancel requests
+        // synchronously, before draining the command buffers that own their textures.
+        bk_slot_push_event(slot, (BkEvent){ .kind = BK_EV_MEMORY_WARNING });
+        [self deliverEventsThrough:slot->ev_pushed];
+        slot = bk_slot_get(self.bkHandle);
+        if (!slot) return;
+        _reclaimedBackgroundDrawables = YES;
+        [self discardGlass];
         if (slot->metal) {
             // Reclaim iOS GPU surfaces immediately so Jetsam keeps our background footprint tiny
-            _reclaimedBackgroundDrawables = YES;
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             self.metalLayer.drawableSize = CGSizeMake(1.0, 1.0);
@@ -621,10 +639,10 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
             [CATransaction commit];
             [self reclaimTiledScrollMemory];
             bk_metal_reclaim_memory(slot->metal);
-            bk_metal_allow_gpu(NO);
+            bk_image_park_textures(slot->metal);
         }
-        // The display link rests now and iOS may suspend the app as soon as this returns, so the app takes the event at once.
-        if (![self deliverEventsThrough:slot->ev_pushed]) return;
+        bk_image_http_clear_caches_and_waiting(self.bkHandle);
+        [self setSceneGPUActive:NO];
         // Something came while it did, such as a button of the lock screen. An app that plays sound goes on with that.
         slot = bk_slot_get(self.bkHandle);
         if (slot && slot->ev_head != slot->ev_tail) [self runBackgroundTick];
@@ -633,12 +651,30 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
 
 - (void)onAppWillEnterForeground:(NSNotification *)note {
     (void)note;
-    [self renderSynchronousResumeFrame];
+    if (![self sceneStillBackgrounded]) [self renderSynchronousResumeFrame];
 }
 
 - (void)onPowerStateChanged:(NSNotification *)note {
     (void)note;
-    [self configureDisplayLinkRate];
+    if (NSThread.isMainThread) [self updatePowerPolicy];
+    else dispatch_async(dispatch_get_main_queue(), ^{ [self updatePowerPolicy]; });
+}
+
+- (void)handleMemoryPressure {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || CACurrentMediaTime() < _pressureUntil) return;
+    _pressureUntil = CACurrentMediaTime() + 0.5;
+    [self discardGlass];
+    [self reclaimTiledScrollMemory];
+    if (slot->metal) bk_metal_reclaim_memory(slot->metal);
+    bk_image_http_clear_caches_and_waiting(self.bkHandle);
+    bk_slot_push_event(slot, (BkEvent){ .kind = BK_EV_MEMORY_WARNING });
+    if (_suspended) [self deliverEventsThrough:slot->ev_pushed];
+    else [self requestDisplayLinkWake:YES];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+        [weakSelf requestDisplayLinkWake:YES];
+    });
 }
 
 - (void)onSignificantTimeChanged:(NSNotification *)note {
@@ -730,49 +766,68 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
     _hasCachedPageBg = NO;
 }
 
-- (void)syncGlassRegions:(const BkGlassRegion *)regions count:(size_t)count {
-    if (!_materialHost) return;
-    NSMutableSet<NSNumber *> *seen = [NSMutableSet setWithCapacity:count];
-    Class glassCls = NSClassFromString(@"UIGlassEffect");
+- (void)discardGlass {
+    for (UIVisualEffectView *view in _glassViews.allValues) [view removeFromSuperview];
+    [_glassViews removeAllObjects];
+    [_glassContainer removeFromSuperview];
+    _glassContainer = nil;
+    for (BKIOSCanvasView *sub in _subSurfaces.allValues) [sub discardGlass];
+}
 
+- (BOOL)allowsBlur {
+    BKIOSCanvasView *master = _isSubSurface ? _masterCanvas : self;
+    return master && !master->_onDemand && !master->_suspended && CACurrentMediaTime() >= master->_pressureUntil;
+}
+
+- (void)syncGlassRegions:(const BkGlassRegion *)regions count:(size_t)count {
+    if (!_materialHost || ![self allowsBlur]) return;
+    NSMutableSet<NSNumber *> *seen = [NSMutableSet setWithCapacity:count];
     for (size_t i = 0; i < count; i++) {
         const BkGlassRegion *r = &regions[i];
-        uint64_t compositeKey = (uint64_t)r->id | ((uint64_t)r->style << 32);
-        NSNumber *key = @(compositeKey);
+        if (r->alpha <= 0.001f || r->w <= 0 || r->h <= 0) continue;
+        NSNumber *key = @((uint64_t)r->id | ((uint64_t)r->style << 32));
         [seen addObject:key];
         UIVisualEffectView *vev = _glassViews[key];
         if (!vev) {
+            UIView *host = _materialHost;
             UIVisualEffect *fx = nil;
-            if (glassCls && (r->style == 0 || r->style == 1)) {
-                NSInteger stVal = (r->style == 1) ? 1 : 0; // 0=Regular, 1=Clear
-                SEL effStyleSel = NSSelectorFromString(@"effectWithStyle:");
-                SEL initStyleSel = NSSelectorFromString(@"initWithStyle:");
-                if ([glassCls respondsToSelector:effStyleSel]) {
-                    fx = ((id (*)(id, SEL, NSInteger))objc_msgSend)(glassCls, effStyleSel, stVal);
-                } else if ([glassCls instancesRespondToSelector:initStyleSel]) {
-                    id allocObj = [glassCls alloc];
-                    fx = ((id (*)(id, SEL, NSInteger))objc_msgSend)(allocObj, initStyleSel, stVal);
+            if (@available(iOS 26.0, *)) {
+                if (r->style <= 1) {
+                    if (!_glassContainer) {
+                        UIGlassContainerEffect *container = [UIGlassContainerEffect new];
+                        container.spacing = 12;
+                        _glassContainer = [[UIVisualEffectView alloc] initWithEffect:container];
+                        _glassContainer.frame = host.bounds;
+                        _glassContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                        [host addSubview:_glassContainer];
+                    }
+                    host = _glassContainer.contentView;
+                    fx = [UIGlassEffect effectWithStyle:r->style ? UIGlassEffectStyleClear : UIGlassEffectStyleRegular];
                 }
-                if (!fx) fx = [[glassCls alloc] init];
-            } else {
-                UIBlurEffectStyle bs = (r->style == 2) ? UIBlurEffectStyleSystemMaterial : UIBlurEffectStyleSystemUltraThinMaterial;
-                fx = [UIBlurEffect effectWithStyle:bs];
             }
-            vev = [[UIVisualEffectView alloc] initWithEffect:fx];
-            vev.clipsToBounds = YES;
+            if (!fx) fx = [UIBlurEffect effectWithStyle:r->style == 2 ? UIBlurEffectStyleSystemMaterial : UIBlurEffectStyleSystemUltraThinMaterial];
+            vev = [[UIVisualEffectView alloc] initWithEffect:nil];
             vev.userInteractionEnabled = NO;
-            [_materialHost addSubview:vev];
+            [host addSubview:vev];
             _glassViews[key] = vev;
+            [UIView animateWithDuration:bk_reduce_motion_enabled() ? 0 : 0.2 animations:^{ vev.effect = fx; }];
         }
         vev.frame = CGRectMake(r->x, r->y, r->w, r->h);
-        vev.layer.cornerRadius = r->radius_pt;
-        vev.layer.cornerCurve = kCACornerCurveContinuous;
-        vev.alpha = r->alpha;
+        if (@available(iOS 26.0, *)) {
+            vev.cornerConfiguration = r->radius_pt >= fmin(r->w, r->h) * 0.5
+                ? UICornerConfiguration.capsuleConfiguration
+                : [UICornerConfiguration configurationWithUniformRadius:[UICornerRadius fixedRadius:fmax(0, r->radius_pt)]];
+        } else {
+            vev.clipsToBounds = YES;
+            vev.layer.cornerRadius = r->radius_pt;
+            vev.layer.cornerCurve = kCACornerCurveContinuous;
+        }
     }
-
     (void)bk_reconcile_dict(_glassViews, seen, ^BOOL(id key, id value) {
         (void)key;
-        [(UIVisualEffectView *)value removeFromSuperview];
+        UIVisualEffectView *view = value;
+        [UIView animateWithDuration:bk_reduce_motion_enabled() ? 0 : 0.2 animations:^{ view.effect = nil; }
+                         completion:^(BOOL finished) { (void)finished; [view removeFromSuperview]; }];
         return YES;
     });
 }

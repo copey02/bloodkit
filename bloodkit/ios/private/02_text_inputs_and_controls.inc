@@ -529,7 +529,15 @@ static void bk_set_uitextinput_preserving_caret(id<UITextInput> input, NSString 
     if (input && sel) {
         curOff = [input offsetFromPosition:input.beginningOfDocument toPosition:sel.end];
     }
-    applyText(newText ?: @"");
+    NSUndoManager *undo = [(UIResponder *)input undoManager];
+    BOOL enabled = undo.isUndoRegistrationEnabled;
+    if (enabled) [undo disableUndoRegistration];
+    @try {
+        applyText(newText ?: @"");
+    } @finally {
+        // UITextField can reset its own undo manager during setText:.
+        if (enabled && !undo.isUndoRegistrationEnabled) [undo enableUndoRegistration];
+    }
     if (input && curOff >= 0) {
         NSInteger target = curOff + (newLen - oldLen);
         if (target < 0) target = 0;

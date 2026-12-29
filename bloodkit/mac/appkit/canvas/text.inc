@@ -106,6 +106,7 @@
             e.suppressing = YES;
             e.field.stringValue = @"";
             if (textView) textView.string = @"";
+            bk_forget_typing(textView);
             e.suppressing = NO;
             e.liveText = @"";
             e.lastNativeText = @"";
@@ -415,6 +416,7 @@
             entry.suppressing = NO;
             // The steps belong to the old text: Undo would put them into another record's.
             [entry.typing removeAllActions];
+            if (entry.isFocused) bk_forget_typing(fe);
         } else {
             entry.lastEmittedText = txtStr;
             if (entry.nativeRev != 0u && appRev != entry.nativeRev && entry.dirtyChanged) {
@@ -438,6 +440,8 @@
 - (void)dropControlEntry:(BKMacHostedControlEntry *)e {
     // As for a field
     if (e.keyView && e.keyView == [self viewWithKeys]) [self.window makeFirstResponder:_inSheet ? nil : self];
+    // An active color well listens to the color panel until it is told not to, also outside of any window
+    if ([e.control isKindOfClass:[NSColorWell class]]) [(NSColorWell *)e.control deactivate];
     [e.clipView removeFromSuperview];
     [_hostedControls removeObjectForKey:@(e.controlId)];
 }
@@ -452,7 +456,30 @@
 }
 
 /// The window's own undo manager holds the app's steps, and does not take typing.
-- (NSUndoManager *)undoManagerForTextView:(NSTextView *)view { return [self findTextEntryForObject:view].typing; }
+/// It never gets that one, not even for a view that is on its way out: a text view that registers its first step with a
+/// manager that groups nothing by event throws.
+- (NSUndoManager *)undoManagerForTextView:(NSTextView *)view {
+    BKMacHostedTextEntry *e = [self findTextEntryForObject:view];
+    if (e.typing) return e.typing;
+    NSUndoManager *typing = objc_getAssociatedObject(view, _cmd);
+    if (!typing) {
+        typing = [[NSUndoManager alloc] init];
+        objc_setAssociatedObject(view, _cmd, typing, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (e) e.typing = typing;
+    return typing;
+}
+
+/// Undo has nothing left to take back in any field of the window, its toolbar and its sheet.
+- (void)clearHostedTypingUndo {
+    for (BKMacHostedTextEntry *e in _hostedTexts.allValues) {
+        [e.typing removeAllActions];
+        if (e.isFocused) bk_forget_typing(bk_editor_of(e.keyView));
+    }
+    if (_toolbarMgr.searchField.currentEditor) bk_forget_typing(_toolbarMgr.searchField.currentEditor);
+    for (BKMacPopoverEntry *p in _popovers.allValues) [p.subCanvas clearHostedTypingUndo];
+    [_sheet.subCanvas clearHostedTypingUndo];
+}
 
 /// AppKit tells nobody that Undo or Redo changed a text, so the app would keep the old one and write it back.
 - (void)noteUndoneTyping {
@@ -468,8 +495,11 @@
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     BOOL textFocused = (_imeRectPt.size.width > 0.5 && _imeRectPt.size.height > 0.5);
     NSUndoManager *steps = slot && !textFocused && !_inSheet ? slot->undo_mgr : nil;
+    // A field in a scroll region lies in that region's view, not in `textHost`, so ask the fields
     NSResponder *r = self.window.firstResponder;
-    if (![r isKindOfClass:[NSTextView class]] || ![(NSView *)r isDescendantOf:self.textHost]) return steps;
+    BOOL ours = NO;
+    for (BKMacHostedTextEntry *e in _hostedTexts.allValues) ours = ours || (r && bk_editor_of(e.keyView) == r);
+    if (!ours) return steps;
     NSUndoManager *typing = r.undoManager;
     return !steps || (undo ? typing.canUndo : typing.canRedo) ? typing : steps;
 }

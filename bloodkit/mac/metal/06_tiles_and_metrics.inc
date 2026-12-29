@@ -681,6 +681,7 @@ static uint32_t bk_encode_tile_to_texture(
                           glyphs:(const BkGlyphInstance *)glyphs glyphCount:(size_t)glyphCount
                          cutouts:(const BkCutoutUniforms *)cutouts cutoutCount:(size_t)cutoutCount {
     if (!eng || !hdr || !_containerLayer || _tileWPx == 0u || _tileHPx == 0u) return 0u;
+    if (bk_engine_is_hidden(eng)) return 0u; // asked for again when the window shows
     if (eng->isVolatile) bk_metal_set_volatile(eng, NO);
 
     @autoreleasepool {
@@ -871,6 +872,7 @@ static uint32_t bk_encode_tile_to_texture(
     if (needSyncWait) {
         // Visible tile(s) needed right now (launch, resize, state change, instant jump):
         // wait synchronously so GPU finishes before CA commits -> guaranteed 0 blank strips!
+        g_probeTotals.gpu_submissions++;
         [cb commit];
         [cb waitUntilCompleted];
         applyLayers((CACurrentMediaTime() - t0) * 1000.0);
@@ -888,6 +890,7 @@ static uint32_t bk_encode_tile_to_texture(
                 applyLayers(doneMs);
             });
         }];
+        g_probeTotals.gpu_submissions++;
         [cb commit];
     }
 }
@@ -1125,6 +1128,17 @@ uint32_t bk_metal_present(BkMetalEngine *eng,
                                   ui, ui_count, cards, card_count, glyphs, glyph_count, cutouts, cutout_count);
 }
 
+/// Only a headless engine reports what an offscreen frame took. On a window the numbers are those of its last real frame.
+static void bk_note_headless_frame(BkMetalEngine *eng, id<MTLCommandBuffer> cmdBuf, uint32_t draws, double cpu_ms) {
+    if (eng->metalLayer) return;
+    eng->lastCpuMs = cpu_ms;
+    eng->lastDrawCalls = draws;
+    if (cmdBuf.GPUEndTime > cmdBuf.GPUStartTime) {
+        eng->lastGpuMs = (cmdBuf.GPUEndTime - cmdBuf.GPUStartTime) * 1000.0;
+        eng->lastGpuValid = YES;
+    }
+}
+
 uint32_t bk_metal_render_png(BkMetalEngine *eng,
                              const BkFrameHeader *hdr,
                              const BkUIInstance *ui, size_t ui_count,
@@ -1152,23 +1166,25 @@ uint32_t bk_metal_render_png(BkMetalEngine *eng,
             return 0;
         }
 
+        BkLiveScene live;
+        bk_offscreen_begin(eng, &live);
         double t0 = CACurrentMediaTime();
         id<MTLCommandBuffer> cmdBuf = [eng->queue commandBuffer];
         uint32_t draws = bk_encode_frame_to_texture(
-            eng, cmdBuf, offTex, 0ULL, hdr,
+            eng, cmdBuf, offTex, BK_OFFSCREEN_SURFACE, hdr,
             ui, ui_count, cards, card_count, glyphs, glyph_count, cutouts, cutout_count
         );
+        g_probeTotals.gpu_submissions++;
         [cmdBuf commit];
         [cmdBuf waitUntilCompleted];
-        if (cmdBuf.status == MTLCommandBufferStatusError) eng->sceneCacheValid = NO;
-        eng->atlas.backing_scale = prevScale;
-        double t1 = CACurrentMediaTime();
-        eng->lastCpuMs = (t1 - t0) * 1000.0;
-        eng->lastDrawCalls = draws;
-        if (cmdBuf.GPUEndTime > cmdBuf.GPUStartTime) {
-            eng->lastGpuMs = (cmdBuf.GPUEndTime - cmdBuf.GPUStartTime) * 1000.0;
-            eng->lastGpuValid = YES;
+        bk_offscreen_end(eng, &live);
+        if (cmdBuf.status == MTLCommandBufferStatusError) {
+            // The GPU may have taken the window's targets with it
+            eng->sceneCacheValid = NO;
+            bk_probe_scene_lost(eng, BK_SCENE_PNG_ERROR);
         }
+        eng->atlas.backing_scale = prevScale;
+        bk_note_headless_frame(eng, cmdBuf, draws, (CACurrentMediaTime() - t0) * 1000.0);
 
         size_t bpr = (size_t)pxW * 4;
         uint8_t *pixels = (uint8_t *)malloc(bpr * (size_t)pxH);
@@ -1324,16 +1340,20 @@ CGImageRef bk_metal_snapshot_rect_cgimage(BkMetalEngine *eng,
             return NULL;
         }
 
+        BkLiveScene live;
+        bk_offscreen_begin(eng, &live);
         id<MTLCommandBuffer> cmdBuf = [eng->queue commandBuffer];
         (void)bk_encode_frame_to_texture(
-            eng, cmdBuf, offTex, 0x55A9507ULL, &snapHdr,
+            eng, cmdBuf, offTex, BK_SNAPSHOT_SURFACE, &snapHdr,
             shUI, shUI ? ui_count : 0,
             shCards, shCards ? card_count : 0,
             shGlyphs, shGlyphs ? glyph_count : 0,
             shCut, shCut ? cutout_count : 0
         );
+        g_probeTotals.gpu_submissions++;
         [cmdBuf commit];
         [cmdBuf waitUntilCompleted];
+        bk_offscreen_end(eng, &live);
         free(shUI); free(shCards); free(shGlyphs); free(shCut);
         eng->atlas.backing_scale = prevScale;
 
@@ -1445,8 +1465,9 @@ CGImageRef bk_metal_snapshot_row_cgimage(BkMetalEngine *eng,
             return NULL;
         }
 
+        BkLiveScene live;
+        bk_offscreen_begin(eng, &live);
         uint32_t slot = eng->ringIdx % BK_RING_SLOTS;
-        bk_retire_ring_slot(eng, slot);
         eng->ringIdx++;
 
         id<MTLBuffer> uiBuf = nil;
@@ -1496,14 +1517,10 @@ CGImageRef bk_metal_snapshot_row_cgimage(BkMetalEngine *eng,
         }
         [enc endEncoding];
 
-        if (eng->ringEvent) {
-            uint64_t fenceVal = ++eng->nextFenceVal;
-            [cmdBuf encodeSignalEvent:eng->ringEvent value:fenceVal];
-            eng->slotFenceVal[slot] = fenceVal;
-        }
-        eng->slotCmdBuf[slot] = cmdBuf;
+        g_probeTotals.gpu_submissions++;
         [cmdBuf commit];
-        [cmdBuf waitUntilCompleted];
+        [cmdBuf waitUntilCompleted]; // so the ring needn't know this one, nor take its time for that of a frame
+        bk_offscreen_end(eng, &live);
         eng->atlas.backing_scale = prevScale;
         free(filteredUI);
 
@@ -1555,24 +1572,27 @@ uint32_t bk_metal_render_bench(BkMetalEngine *eng,
             return 0;
         }
 
+        // A headless engine draws nothing else: its benchmark measures the scene cache too, and reads the times below.
+        BOOL onWindow = eng->metalLayer != nil;
+        BkLiveScene live;
+        if (onWindow) bk_offscreen_begin(eng, &live);
         double t0 = CACurrentMediaTime();
         id<MTLCommandBuffer> cmdBuf = [eng->queue commandBuffer];
         uint32_t draws = bk_encode_frame_to_texture(
-            eng, cmdBuf, eng->benchDstTex, 0ULL, hdr,
+            eng, cmdBuf, eng->benchDstTex, BK_OFFSCREEN_SURFACE, hdr,
             ui, ui_count, cards, card_count, glyphs, glyph_count, cutouts, cutout_count
         );
+        g_probeTotals.gpu_submissions++;
         [cmdBuf commit];
         double tSubmit = CACurrentMediaTime();
         [cmdBuf waitUntilCompleted];
-        if (cmdBuf.status == MTLCommandBufferStatusError) eng->sceneCacheValid = NO;
-        eng->atlas.backing_scale = prevScale;
-
-        eng->lastCpuMs = (tSubmit - t0) * 1000.0;
-        eng->lastDrawCalls = draws;
-        if (cmdBuf.GPUEndTime > cmdBuf.GPUStartTime) {
-            eng->lastGpuMs = (cmdBuf.GPUEndTime - cmdBuf.GPUStartTime) * 1000.0;
-            eng->lastGpuValid = YES;
+        if (onWindow) bk_offscreen_end(eng, &live);
+        if (cmdBuf.status == MTLCommandBufferStatusError) {
+            eng->sceneCacheValid = NO;
+            bk_probe_scene_lost(eng, BK_SCENE_BENCH_ERROR);
         }
+        eng->atlas.backing_scale = prevScale;
+        bk_note_headless_frame(eng, cmdBuf, draws, (tSubmit - t0) * 1000.0);
         return 1;
     }
 }

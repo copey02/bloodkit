@@ -1,0 +1,399 @@
+// Table-driven line tokenizer for 13 languages (pure). `hl_scan_line` maps (line, state in) to (tokens, state out),
+// so an editor re-lexes from the edited line only until a line ends in the state it ended in before (`HlDoc`).
+//
+// Known limits: JS/TS regex literals are punctuation, template `${}` stays string-coloured, shell heredocs and
+// `#define` continuations carry no state, and comments nest at most 15 deep.
+namespace bloodkit
+
+pub const UI_TOK_CODE: u16 = 1u16      // plain mono code, as Markdown and diff layouts already tag it
+pub const UI_TOK_KEYWORD: u16 = 2u16
+pub const UI_TOK_TYPE: u16 = 3u16
+pub const UI_TOK_STRING: u16 = 4u16
+pub const UI_TOK_NUMBER: u16 = 5u16
+pub const UI_TOK_COMMENT: u16 = 6u16
+pub const UI_TOK_FUNC: u16 = 7u16      // a name followed by '('
+pub const UI_TOK_PUNCT: u16 = 8u16
+pub const UI_TOK_META: u16 = 9u16      // preprocessor, attributes, diff headers, Markdown markers
+pub const UI_TOK_VAR: u16 = 10u16      // $VAR, ${VAR}, Rust lifetimes
+pub const UI_TOK_ADD: u16 = 11u16
+pub const UI_TOK_DEL: u16 = 12u16
+pub const UI_TOK_HEADING: u16 = 13u16
+pub const UI_TOK_LINK: u16 = 14u16
+
+pub const HL_NONE: u8 = 0u8
+pub const HL_BLOOD: u8 = 1u8
+pub const HL_SWIFT: u8 = 2u8
+pub const HL_OBJC: u8 = 3u8
+pub const HL_C: u8 = 4u8
+pub const HL_RUST: u8 = 5u8
+pub const HL_PYTHON: u8 = 6u8
+pub const HL_JS: u8 = 7u8
+pub const HL_TS: u8 = 8u8
+pub const HL_JSON: u8 = 9u8
+pub const HL_SHELL: u8 = 10u8
+pub const HL_SQL: u8 = 11u8
+pub const HL_DIFF: u8 = 12u8
+pub const HL_MARKDOWN: u8 = 13u8
+pub const HL_LANG_COUNT: u8 = 14u8
+
+// Line state. Bits 0-4: what is still open (below). Markdown adds, inside a fence: bits 5-7 the fence's length past
+// three, bits 8-11 the fenced language, bit 12 a `~~~` fence, bit 13 in a fence.
+pub const HL_ST_ROOT: u16 = 0u16
+pub const HL_ST_STR_A: u16 = 1u16      // """ or JS ` or shell '
+pub const HL_ST_STR_B: u16 = 2u16      // ''' or shell "
+pub const HL_ST_RAW: u16 = 3u16        // r"  (3 + number of #s, up to 9)
+pub const HL_ST_COMMENT: u16 = 16u16   // 16 + nesting depth
+pub const HL_ST_FENCE: u16 = 8192u16
+
+const HL_F_SLASH: u32 = 1u32       // "//"
+const HL_F_HASH: u32 = 2u32        // "#"
+const HL_F_DASH: u32 = 4u32        // "--"
+const HL_F_BLOCK: u32 = 8u32       // block comments
+const HL_F_NEST: u32 = 16u32       // that nest
+const HL_F_SQ: u32 = 32u32         // '...'
+const HL_F_BACKTICK: u32 = 64u32   // `...` across lines
+const HL_F_TRIPLE: u32 = 128u32    // """...""" across lines, and '''...''' with HL_F_SQ
+const HL_F_CI: u32 = 256u32        // case-insensitive words
+const HL_F_PREPROC: u32 = 512u32   // #word opening a line
+const HL_F_ATTR: u32 = 1024u32     // @word
+const HL_F_SHELL: u32 = 2048u32    // $VAR, quotes across lines, "#" only at a word's start
+const HL_F_LIFETIME: u32 = 4096u32 // 'a
+const HL_F_RAW: u32 = 8192u32      // r#"..."#
+const HL_F_NOESC: u32 = 16384u32   // no backslash escapes
+
+const HL_C_KW: str = "auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while true false NULL nullptr constexpr typeof"
+const HL_C_TY: str = "bool char double float int long short signed unsigned void size_t ssize_t ptrdiff_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t uintptr_t FILE"
+const HL_JS_KW: str = "async await break case catch class const continue debugger default delete do else export extends false finally for from function get if import in instanceof let new null of return set static super switch this throw true try typeof undefined var void while with yield"
+const HL_JS_TY: str = "Array Boolean Date Error Map Number Object Promise RegExp Set String Symbol"
+
+pub struct HlLang { pub name: str, pub aliases: str, pub flags: u32, pub kw: str, pub types: str }
+
+priv fn hl_lang(name: str, aliases: str, flags: u32, kw: str, types: str) -> HlLang {
+    HlLang { name: name.clone(), aliases: aliases.clone(), flags, kw: kw.clone(), types: types.clone() }
+}
+
+/// The language table, indexed by `HL_*` id.
+pub fn hl_lang_table() -> Vec<HlLang> {
+    let t: Vec<HlLang> = Vec.with_capacity(HL_LANG_COUNT.to_u64())
+    t.push(hl_lang("", "", 0u32, "", ""))
+    t.push(hl_lang("Blood", "blood", HL_F_SLASH | HL_F_ATTR | HL_F_RAW,
+        "break catch const continue defer else ensures enum errdefer extern fail fails false fn for from if impl in is let linear loop match move mut namespace needs priv provide pub requires return self service struct test trait true try type view while",
+        "bool f32 f64 i8 i16 i32 i64 u8 u16 u32 u64 str Box Eq Map Option Ord Result Set Show Vec"))
+    t.push(hl_lang("Swift", "swift", HL_F_SLASH | HL_F_BLOCK | HL_F_NEST | HL_F_TRIPLE | HL_F_ATTR | HL_F_PREPROC,
+        "actor any as associatedtype async await break case catch class continue default defer deinit do else enum extension fallthrough false fileprivate final for func guard if import in init inout internal is lazy let mutating nil nonisolated open operator override private protocol public repeat required rethrows return self Self some static struct subscript super switch throw throws true try typealias unowned var weak where while",
+        "Any AnyObject Array Bool Character Data Date Dictionary Double Error Float Int Int32 Int64 Never Optional Result Set String UInt UInt32 UInt64 UInt8 URL Void"))
+    let objc_kw = HL_C_KW.clone()
+    objc_kw.push(" self super nil Nil YES NO in id instancetype SEL IMP Class BOOL __weak __strong __block __bridge __kindof nullable nonnull")
+    let objc_ty = HL_C_TY.clone()
+    objc_ty.push(" CGFloat CGPoint CGRect CGSize NSArray NSData NSDate NSDictionary NSError NSInteger NSNumber NSObject NSSet NSString NSUInteger NSURL NSView UIView")
+    t.push(hl_lang("Objective-C", "objc objective-c obj-c m mm", HL_F_SLASH | HL_F_BLOCK | HL_F_SQ | HL_F_PREPROC | HL_F_ATTR, objc_kw, objc_ty))
+    t.push(hl_lang("C", "c h cc cpp hpp c++ metal", HL_F_SLASH | HL_F_BLOCK | HL_F_SQ | HL_F_PREPROC, HL_C_KW, HL_C_TY))
+    t.push(hl_lang("Rust", "rust rs", HL_F_SLASH | HL_F_BLOCK | HL_F_NEST | HL_F_SQ | HL_F_LIFETIME | HL_F_RAW,
+        "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while",
+        "bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize Arc Box HashMap HashSet None Ok Err Option Rc Result Some String Vec"))
+    t.push(hl_lang("Python", "python py python3", HL_F_HASH | HL_F_SQ | HL_F_TRIPLE | HL_F_ATTR,
+        "and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield True False None self",
+        "bool bytes dict float frozenset int list object set str tuple type Exception"))
+    t.push(hl_lang("JavaScript", "javascript js jsx mjs cjs", HL_F_SLASH | HL_F_BLOCK | HL_F_SQ | HL_F_BACKTICK, HL_JS_KW, HL_JS_TY))
+    let ts_kw = HL_JS_KW.clone()
+    ts_kw.push(" abstract as asserts declare enum implements infer interface is keyof namespace override private protected public readonly satisfies type")
+    let ts_ty = HL_JS_TY.clone()
+    ts_ty.push(" any bigint boolean never number object string symbol unknown Partial Readonly Record")
+    t.push(hl_lang("TypeScript", "typescript ts tsx mts", HL_F_SLASH | HL_F_BLOCK | HL_F_SQ | HL_F_BACKTICK | HL_F_ATTR, ts_kw, ts_ty))
+    t.push(hl_lang("JSON", "json", 0u32, "true false null", ""))
+    t.push(hl_lang("Shell", "shell sh bash zsh console", HL_F_HASH | HL_F_SQ | HL_F_SHELL,
+        "break case continue do done elif else esac exit export fi for function if in local readonly return select set shift source then trap unset until while",
+        "cat cd cp curl echo eval exec find grep git kill ls mkdir mv printf pwd read rm sed sleep test touch xargs"))
+    t.push(hl_lang("SQL", "sql sqlite", HL_F_DASH | HL_F_BLOCK | HL_F_SQ | HL_F_CI | HL_F_NOESC,
+        "add all alter and as asc before begin between by cascade case check column commit constraint create cross default delete desc distinct drop else end except exists explain foreign from full group having if in index inner insert intersect into is join key left like limit not null offset on or order outer pragma primary references replace right rollback select set table then transaction trigger union unique update using values view virtual when where with without",
+        "bigint blob boolean char date decimal double float int integer numeric real smallint text timestamp varchar"))
+    t.push(hl_lang("Diff", "diff patch", 0u32, "", ""))
+    t.push(hl_lang("Markdown", "markdown md", 0u32, "", ""))
+    t
+}
+
+@derive(Copy, Eq)
+pub struct HlTok { pub off: u32, pub len: u32, pub kind: u16 }   // off counts from the line's start
+
+/// The language table plus one hash table of every language's words. Build it once and share it.
+pub struct HlLexer { pub langs: Vec<HlLang>, flags: Vec<u32>, slots: Vec<u64>, kinds: Vec<u16> }
+
+@overflow(wrap) @inline
+priv fn hl_mix(h: u64, b: u8) -> u64 { (h ^ b.to_u64()) * 1099511628211u64 }
+
+priv fn hl_slot(slots: Vec<u64>, h: u64) -> u64 {
+    let s = (h >> 32u64) & 4095u64
+    while slots[s] != 0u64 && slots[s] != h { s = (s + 1u64) & 4095u64 }
+    s
+}
+
+pub fn HlLexer.new() -> HlLexer {
+    let lx = HlLexer { langs: hl_lang_table(), flags: Vec.new(), slots: Vec.new(), kinds: Vec.new() }
+    for _ in 0..4096u64 { lx.slots.push(0u64); lx.kinds.push(0u16) }
+    for id in 0..lx.langs.len() {
+        lx.flags.push(lx.langs[id].flags)
+        for pass in 0..2u64 {
+            let words = if pass == 0u64 { lx.langs[id].kw.split(" ") } else { lx.langs[id].types.split(" ") }
+            for w in words {
+                if w.len() == 0u64 { continue }
+                let h = hl_mix(14695981039346656037u64, id.to_u8())
+                for i in 0..w.len() { h = hl_mix(h, w.byte(i)) }
+                let s = hl_slot(lx.slots, h)
+                if lx.slots[s] == 0u64 { lx.slots[s] = h; lx.kinds[s] = if pass == 0u64 { UI_TOK_KEYWORD } else { UI_TOK_TYPE } }
+            }
+        }
+    }
+    lx
+}
+
+/// Language id for a fence info string or file extension, or `HL_NONE`.
+pub fn HlLexer.lang_for(lx: HlLexer, name: str) -> u8 {
+    let want = name.lower()
+    if want.len() == 0u64 { return HL_NONE }
+    for id in 1..lx.langs.len() {
+        for a in lx.langs[id].aliases.split(" ") { if a == want { return id.to_u8() } }
+    }
+    HL_NONE
+}
+
+@inline
+priv fn hl_emit(mut out: Vec<HlTok>, a: u64, b: u64, kind: u16) {
+    if b <= a { return }
+    let n = out.len()
+    if n > 0u64 && out[n - 1u64].kind == kind && (out[n - 1u64].off + out[n - 1u64].len).to_u64() == a {
+        out[n - 1u64].len = out[n - 1u64].len + (b - a).to_u32()
+        return
+    }
+    out.push(HlTok { off: a.to_u32(), len: (b - a).to_u32(), kind })
+}
+
+@inline
+priv fn hl_word(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8 || b >= 128u8 || (b >= 48u8 && b <= 57u8)
+}
+
+@inline
+priv fn hl_is(s: [u8], i: u64, b: u8) -> bool { i < s.len() && s[i] == b }
+
+/// End of a run of `b` starting at `i`.
+priv fn hl_run(s: [u8], i: u64, b: u8) -> u64 {
+    let j = i
+    while j < s.len() && s[j] == b { j = j + 1u64 }
+    j
+}
+
+/// Just past `need` closing `q`s (then `hashes` #s) from `i`, or the line's length + 1 when they never come.
+priv fn hl_close(s: [u8], i: u64, q: u8, need: u64, hashes: u64, escapes: bool) -> u64 {
+    let j = i
+    while j < s.len() {
+        if s[j] == 92u8 && escapes { j = j + 2u64; continue }
+        if s[j] == q && (need == 1u64 || hl_run(s, j, q) - j >= need)
+            && (hashes == 0u64 || hl_run(s, j + 1u64, 35u8) - j - 1u64 >= hashes) { return j + need + hashes }
+        j = j + 1u64
+    }
+    s.len() + 1u64
+}
+
+/// Scans a block comment from `i` at `depth`; returns where it ended and the depth left open.
+priv fn hl_comment(s: [u8], i: u64, depth: u16, nest: bool) -> (u64, u16) {
+    let j = i
+    let d = depth
+    let n = s.len()
+    while j < n {
+        let b = s[j]
+        if b == 42u8 && hl_is(s, j + 1u64, 47u8) {
+            j = j + 2u64
+            d = d - 1u16
+            if d == 0u16 { return (j, 0u16) }
+        } else if nest && b == 47u8 && hl_is(s, j + 1u64, 42u8) {
+            j = j + 2u64
+            if d < 15u16 { d = d + 1u16 }
+        } else { j = j + 1u64 }
+    }
+    (n, d)
+}
+
+priv fn hl_number(s: [u8], i: u64) -> u64 {
+    let hex = s[i] == 48u8 && i + 1u64 < s.len() && (s[i + 1u64] | 32u8) == 120u8
+    let j = i + 1u64
+    while j < s.len() {
+        let b = s[j]
+        let dot = b == 46u8 && j + 1u64 < s.len() && s[j + 1u64] >= 48u8 && s[j + 1u64] <= 57u8   // not `0..n`
+        let sign = (b == 43u8 || b == 45u8) && !hex && (s[j - 1u64] | 32u8) == 101u8
+        if !hl_word(b) && !dot && !sign { break }
+        j = j + 1u64
+    }
+    j
+}
+
+/// Appends the tokens of `line` (no newline) to `out` and returns the state the next line starts in.
+/// Plain names and spaces get no token; adjacent tokens of one kind are merged.
+pub fn hl_scan_line(lx: HlLexer, lang: u8, line: str, state: u16, mut out: Vec<HlTok>) -> u16 {
+    let s: [u8] = line
+    let n = if s.len() > 0u64 && s[s.len() - 1u64] == 13u8 { s.len() - 1u64 } else { s.len() }
+    if lang == HL_MARKDOWN { return hl_scan_markdown(lx, line, s[0..n], state, mut out) }
+    if lang == HL_DIFF { hl_scan_diff(s[0..n], mut out); return HL_ST_ROOT }
+    if lang == HL_NONE || lang >= HL_LANG_COUNT { return HL_ST_ROOT }
+    hl_scan_code(lx, lang, s[0..n], state, mut out)
+}
+
+priv fn hl_scan_code(lx: HlLexer, lang: u8, s: [u8], state: u16, mut out: Vec<HlTok>) -> u16 {
+    let f = lx.flags[lang.to_u64()]
+    let n = s.len()
+    let i = 0u64
+    let shell = (f & HL_F_SHELL) != 0u32
+    if state > HL_ST_COMMENT {
+        let (e, depth) = hl_comment(s, 0u64, state - HL_ST_COMMENT, (f & HL_F_NEST) != 0u32)
+        hl_emit(mut out, 0u64, e, UI_TOK_COMMENT)
+        if depth > 0u16 { return HL_ST_COMMENT + depth }
+        i = e
+    } else if state != HL_ST_ROOT {
+        let e = if state >= HL_ST_RAW { hl_close(s, 0u64, 34u8, 1u64, (state - HL_ST_RAW).to_u64(), false) }
+            else if (f & HL_F_BACKTICK) != 0u32 { hl_close(s, 0u64, 96u8, 1u64, 0u64, true) }
+            else if shell { hl_close(s, 0u64, if state == HL_ST_STR_A { 39u8 } else { 34u8 }, 1u64, 0u64, state == HL_ST_STR_B) }
+            else { hl_close(s, 0u64, if state == HL_ST_STR_A { 34u8 } else { 39u8 }, 3u64, 0u64, true) }
+        hl_emit(mut out, 0u64, std.num.min(e, n), UI_TOK_STRING)
+        if e > n { return state }
+        i = e
+    }
+    let opening = i == 0u64
+    while i < n {
+        let b = s[i]
+        if b == 32u8 || b == 9u8 { i = i + 1u64; continue }
+        let at_start = opening
+        opening = false
+        if b >= 48u8 && b <= 57u8 {
+            let e = hl_number(s, i)
+            hl_emit(mut out, i, e, UI_TOK_NUMBER); i = e; continue
+        }
+        if hl_word(b) {
+            let h = hl_mix(14695981039346656037u64, lang)
+            let e = i
+            while e < n && hl_word(s[e]) {
+                h = hl_mix(h, if (f & HL_F_CI) != 0u32 { ascii_lo(s[e]) } else { s[e] })
+                e = e + 1u64
+            }
+            if (f & HL_F_RAW) != 0u32 && e < n && s[e - 1u64] == 114u8 && e - i <= 2u64 && (s[e] == 34u8 || s[e] == 35u8) {
+                let q = hl_run(s, e, 35u8)
+                if hl_is(s, q, 34u8) && q - e <= 9u64 {
+                    let c = hl_close(s, q + 1u64, 34u8, 1u64, q - e, false)
+                    hl_emit(mut out, i, std.num.min(c, n), UI_TOK_STRING)
+                    if c > n { return HL_ST_RAW + (q - e).to_u16() }
+                    i = c; continue
+                }
+            }
+            let k = lx.kinds[hl_slot(lx.slots, h)]
+            hl_emit(mut out, i, if k != 0u16 || hl_is(s, e, 40u8) { e } else { i }, if k != 0u16 { k } else { UI_TOK_FUNC })
+            i = e; continue
+        }
+        let next = if i + 1u64 < n { s[i + 1u64] } else { 0u8 }
+        if (b == 47u8 && next == 47u8 && (f & HL_F_SLASH) != 0u32) || (b == 45u8 && next == 45u8 && (f & HL_F_DASH) != 0u32)
+            || (b == 35u8 && (f & HL_F_HASH) != 0u32 && (!shell || i == 0u64 || s[i - 1u64] <= 32u8 || s[i - 1u64] == 59u8 || s[i - 1u64] == 38u8 || s[i - 1u64] == 124u8 || s[i - 1u64] == 40u8)) {
+            hl_emit(mut out, i, n, UI_TOK_COMMENT); return HL_ST_ROOT
+        }
+        if b == 47u8 && next == 42u8 && (f & HL_F_BLOCK) != 0u32 {
+            let (e, depth) = hl_comment(s, i + 2u64, 1u16, (f & HL_F_NEST) != 0u32)
+            hl_emit(mut out, i, e, UI_TOK_COMMENT)
+            if depth > 0u16 { return HL_ST_COMMENT + depth }
+            i = e; continue
+        }
+        if (b == 35u8 && at_start && (f & HL_F_PREPROC) != 0u32) || (b == 64u8 && (f & HL_F_ATTR) != 0u32 && hl_word(next)) {
+            let e = i + 1u64
+            while e < n && (hl_word(s[e]) || (e == i + 1u64 && s[e] == 32u8)) { e = e + 1u64 }
+            hl_emit(mut out, i, e, UI_TOK_META); i = e; continue
+        }
+        if shell && b == 36u8 && next != 0u8 && next != 40u8 && next != 34u8 && next != 39u8 && next != 32u8 {
+            let e = i + 2u64
+            if next == 123u8 { e = std.num.min(hl_close(s, e, 125u8, 1u64, 0u64, true), n) }
+            else if hl_word(next) { while e < n && hl_word(s[e]) { e = e + 1u64 } }
+            hl_emit(mut out, i, e, UI_TOK_VAR); i = e; continue
+        }
+        if b == 34u8 || (b == 39u8 && (f & HL_F_SQ) != 0u32) || (b == 96u8 && (f & HL_F_BACKTICK) != 0u32) {
+            if b == 39u8 && (f & HL_F_LIFETIME) != 0u32 && hl_word(next) {
+                let e = i + 2u64
+                while e < n && hl_word(s[e]) { e = e + 1u64 }
+                if !hl_is(s, e, 39u8) { hl_emit(mut out, i, e, UI_TOK_VAR); i = e; continue }
+            }
+            let triple = (f & HL_F_TRIPLE) != 0u32 && hl_run(s, i, b) - i >= 3u64
+            let need: u64 = if triple { 3u64 } else { 1u64 }
+            let e = hl_close(s, i + need, b, need, 0u64, (f & HL_F_NOESC) == 0u32 && !(shell && b == 39u8))
+            hl_emit(mut out, i, std.num.min(e, n), UI_TOK_STRING)
+            if e > n {
+                let first = if shell { b == 39u8 } else { b != 39u8 }
+                return if !triple && !shell && b != 96u8 { HL_ST_ROOT } else if first { HL_ST_STR_A } else { HL_ST_STR_B }
+            }
+            i = e; continue
+        }
+        let e = if shell && b == 92u8 { std.num.min(i + 2u64, n) } else { i + 1u64 }
+        hl_emit(mut out, i, e, UI_TOK_PUNCT); i = e
+    }
+    HL_ST_ROOT
+}
+
+priv fn hl_scan_diff(s: [u8], mut out: Vec<HlTok>) {
+    let n = s.len()
+    if n == 0u64 { return }
+    let b = s[0]
+    let header = b == 64u8 || (n >= 3u64 && hl_run(s, 0u64, b) >= 3u64 && (b == 43u8 || b == 45u8)) || hl_word(b)
+    let kind = if header || b == 33u8 || b == 92u8 { UI_TOK_META } else if b == 43u8 { UI_TOK_ADD } else if b == 45u8 { UI_TOK_DEL } else { 0u16 }
+    if kind != 0u16 { hl_emit(mut out, 0u64, n, kind) }
+}
+
+priv fn hl_scan_markdown(lx: HlLexer, line: str, s: [u8], state: u16, mut out: Vec<HlTok>) -> u16 {
+    let n = s.len()
+    let i = hl_run(s, 0u64, 32u8)
+    let mark = if i < n { s[i] } else { 0u8 }
+    let run = hl_run(s, i, mark) - i
+    if state >= HL_ST_FENCE {
+        let need = ((state >> 5u16) & 7u16).to_u64() + 3u64
+        let ch: u8 = if (state & 4096u16) != 0u16 { 126u8 } else { 96u8 }
+        if mark == ch && run >= need && hl_run(s, i + run, 32u8) == n { hl_emit(mut out, i, n, UI_TOK_META); return HL_ST_ROOT }
+        let lang = ((state >> 8u16) & 15u16).to_u8()
+        if lang == HL_NONE { return state }
+        return (state & 65504u16) | hl_scan_line(lx, lang, line, state & 31u16, mut out)
+    }
+    if (mark == 96u8 || mark == 126u8) && run >= 3u64 && (mark == 126u8 || hl_run_of(s, i + run, 96u8) == n) {
+        hl_emit(mut out, i, n, UI_TOK_META)
+        let a = hl_run(s, i + run, 32u8)
+        let e = hl_run_of(s, a, 32u8)
+        let lang = lx.lang_for(line[a..e])
+        if lang == HL_MARKDOWN { lang = HL_NONE }   // its state word has no room for a fence inside a fence
+        return HL_ST_FENCE | (lang.to_u16() << 8u16) | (std.num.min(run - 3u64, 7u64).to_u16() << 5u16) | (if mark == 126u8 { 4096u16 } else { 0u16 })
+    }
+    if mark == 35u8 && run <= 6u64 && (i + run == n || s[i + run] == 32u8) { hl_emit(mut out, i, n, UI_TOK_HEADING); return HL_ST_ROOT }
+    if mark == 62u8 || ((mark == 45u8 || mark == 42u8 || mark == 43u8) && hl_is(s, i + 1u64, 32u8)) { hl_emit(mut out, i, i + 1u64, UI_TOK_META); i = i + 1u64 }
+    else if mark >= 48u8 && mark <= 57u8 {
+        let e = i
+        while e < n && s[e] >= 48u8 && s[e] <= 57u8 { e = e + 1u64 }
+        if (hl_is(s, e, 46u8) || hl_is(s, e, 41u8)) && hl_is(s, e + 1u64, 32u8) { hl_emit(mut out, i, e + 1u64, UI_TOK_META); i = e + 1u64 }
+    }
+    while i < n {
+        let b = s[i]
+        let e = i + 1u64
+        if b == 92u8 { i = i + 2u64; continue }
+        if b == 96u8 {
+            let r = hl_run(s, i, 96u8) - i
+            let c = hl_close(s, i + r, 96u8, r, 0u64, false)
+            if c <= n { hl_emit(mut out, i, c, UI_TOK_STRING); e = c } else { e = i + r }
+        } else if b == 42u8 && hl_is(s, e, 42u8) {
+            let c = hl_close(s, i + 2u64, 42u8, 2u64, 0u64, true)
+            if c <= n { hl_emit(mut out, i, c, UI_TOK_KEYWORD); e = c } else { e = i + 2u64 }
+        } else if b == 91u8 {
+            let t = hl_close(s, e, 93u8, 1u64, 0u64, true)
+            let c = if hl_is(s, t, 40u8) { hl_close(s, t, 41u8, 1u64, 0u64, true) } else { n + 1u64 }
+            if c <= n { hl_emit(mut out, i, c, UI_TOK_LINK); e = c }
+        } else if b == 60u8 && hl_is(s, e, 104u8) && hl_is(s, e + 1u64, 116u8) {
+            let c = hl_close(s, e, 62u8, 1u64, 0u64, false)
+            if c <= n { hl_emit(mut out, i, c, UI_TOK_LINK); e = c }
+        }
+        i = e
+    }
+    HL_ST_ROOT
+}
+
+/// First `b` at or after `i`, or the line's length.
+priv fn hl_run_of(s: [u8], i: u64, b: u8) -> u64 {
+    let j = i
+    while j < s.len() && s[j] != b { j = j + 1u64 }
+    j
+}

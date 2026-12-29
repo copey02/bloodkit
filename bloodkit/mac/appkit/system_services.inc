@@ -85,12 +85,14 @@ void bk_dock_set_badge(const uint8_t *label, size_t label_len) {
 void bk_color_panel_show(uint64_t handle, float r, float g, float b, float a) {
     @autoreleasepool {
         if (!g_color_target) g_color_target = [[BKColorPanelTarget alloc] init];
-        g_color_target.bkHandle = handle;
         NSColorPanel *panel = [NSColorPanel sharedColorPanel];
-        panel.showsAlpha = YES;
-        panel.color = [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
+        // The panel tells its target of a color that is set, too. So it gets ours first, which stands for no window yet.
+        g_color_target.bkHandle = 0;
         [panel setTarget:g_color_target];
         [panel setAction:@selector(onColorChanged:)];
+        panel.showsAlpha = YES;
+        panel.color = [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
+        g_color_target.bkHandle = handle;
         [panel orderFront:nil];
     }
 }
@@ -108,6 +110,33 @@ void bk_share_show(uint64_t handle, float x_pt, float y_pt,
     }
 }
 
+/// Shows a notification also while the app is in front, where macOS by itself only keeps it to itself.
+@interface BKNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
+@end
+
+@implementation BKNotificationDelegate
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    (void)center; (void)notification;
+    completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList |
+                      UNNotificationPresentationOptionSound | UNNotificationPresentationOptionBadge);
+}
+@end
+
+/// Before the app has launched, so that a reminder from its last run finds it too. An app that set its own keeps it.
+static void bk_notify_install_delegate(void) {
+    static BKNotificationDelegate *delegate;
+    if (delegate || !NSBundle.mainBundle.bundleIdentifier) return;
+    @try {
+        id center = [UNUserNotificationCenter currentNotificationCenter];
+        if (![center respondsToSelector:@selector(delegate)] || [center delegate]) return;
+        delegate = [[BKNotificationDelegate alloc] init];
+        [center setDelegate:delegate];
+    } @catch (NSException *ex) {
+        (void)ex; // not run from an app bundle
+    }
+}
+
 uint32_t bk_notify(const uint8_t *title, size_t title_len, const uint8_t *body, size_t body_len) {
     @autoreleasepool {
         // UNUserNotificationCenter requires an .app bundle identifier; guard cleanly for bare CLI runs
@@ -120,7 +149,7 @@ uint32_t bk_notify(const uint8_t *title, size_t title_len, const uint8_t *body, 
             NSString *b = (body && body_len > 0)
                 ? [[NSString alloc] initWithBytes:body length:body_len encoding:NSUTF8StringEncoding]
                 : @"";
-            [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+            [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge)
                                   completionHandler:^(BOOL granted, NSError *err) {
                 (void)err;
                 if (!granted) return;

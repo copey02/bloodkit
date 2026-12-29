@@ -2,6 +2,17 @@
 // Window Delegate (Close, Key Focus, Appearance)
 // ----------------------------------------------------------------------------
 
+/// Between `terminate:` and the end of the process. AppKit closes the windows, and what it saved of them has to stay.
+static BOOL g_terminating = NO;
+/// The app quits by itself: its loop is over, and `terminate:` comes when `main` returns. See `bk_quit_app`.
+static BOOL g_quitting = NO;
+
+static NSUndoManager *bk_ensure_undo_manager(BkWindowSlot *slot);
+static NSUndoManager *bk_new_app_undo_manager(void);
+static void bk_restore_finish(NSWindow *win, BOOL shown);
+static void bk_register_services(void);
+static void bk_notify_install_delegate(void);
+
 @interface BKWindowDelegate : NSObject <NSWindowDelegate>
 @property (nonatomic, assign) uint64_t bkHandle;
 @end
@@ -9,11 +20,13 @@
 @implementation BKWindowDelegate
 - (NSUndoManager *)windowWillReturnUndoManager:(NSWindow *)window {
     (void)window;
+    // Never nil, not even while the window goes: NSWindow would make a manager of its own and keep it for good.
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
-    return slot ? slot->undo_mgr : nil;
+    return slot ? bk_ensure_undo_manager(slot) : bk_new_app_undo_manager();
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
+    if (g_terminating || g_quitting) return YES;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (slot) {
         BkEvent ev = {0};
@@ -51,8 +64,21 @@
     if (!slot || !slot->canvas || !slot->metal || !win) return;
     if (slot->awaiting_first_present) return;
     [slot->canvas beginSheet];
-    BOOL hidden = win.isMiniaturized || ((win.occlusionState & NSWindowOcclusionStateVisible) == 0);
+    BOOL hidden = g_displays_asleep || NSApp.hidden || win.isMiniaturized || ((win.occlusionState & NSWindowOcclusionStateVisible) == 0);
+    BKCanvasView *canvas = slot->canvas;
+    BOOL wasUnseen = canvas->_unseen;
+    canvas->_hiddenWindow = hidden;
+    canvas->_unseen = [canvas nobodySees];
+    bk_metal_suspend_videos(slot->metal, canvas->_unseen);
+    if (wasUnseen && !canvas->_unseen && canvas->_owesMemoryWarning) {
+        canvas->_owesMemoryWarning = NO;
+        bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_MEMORY_WARNING, .d = (uint32_t)slot->handle});
+    }
     if (hidden) {
+        if (canvas->_unseen && canvas.isPacingHeld) { // no refresh would end it
+            [canvas releasePacingHold];
+            bk_poll_end_wait();
+        }
         [slot->canvas setDisplayLinkPaused:YES];
         [slot->canvas reclaimTiledScrollMemory:YES];
         bk_metal_set_volatile(slot->metal, YES);
@@ -62,7 +88,9 @@
         slot->canvas.metalLayer.drawableSize = CGSizeMake(1.0, 1.0);
         slot->canvas.metalLayer.maximumDrawableCount = 2;
         [CATransaction commit];
+        if (wasUnseen && !canvas->_unseen) [canvas requestDisplayLinkWake:YES]; // a sheet over all of the window came back
     } else {
+        bk_restore_finish(win, YES);
         bk_metal_update_drawable_size(slot->metal, slot->width_pt, slot->height_pt, slot->backing_scale, slot->canvas.bkInLiveResize);
         // Push RESIZE so static/idle apps immediately re-render after drawable reclamation
         BkEvent ev = {0};
@@ -157,6 +185,39 @@ static void bk_broadcast_appearance_changed(void) {
     }
 }
 
+static void bk_update_visibility(BkWindowSlot *slot) {
+    BKWindowDelegate *del = (BKWindowDelegate *)slot->window.delegate;
+    if ([del isKindOfClass:[BKWindowDelegate class]]) [del bkUpdateVisibilityForWindow:slot->window];
+}
+
+static void bk_update_visibility_of_all(void) {
+    for (int i = 0; i < BK_MAX_WINDOWS; i++) {
+        if (g_slots[i].in_use && !g_slots[i].is_headless && g_slots[i].window) bk_update_visibility(&g_slots[i]);
+    }
+}
+
+static BOOL bk_window_is_hidden(uint64_t handle) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    return slot && slot->canvas && [slot->canvas nobodySees];
+}
+
+/// macOS runs out of memory. A window that somebody sees tells its app, which lets go of pictures and draws. One that nobody
+/// sees gives back what the engine holds, asks for no frame, and tells its app once it shows.
+static void bk_memory_pressure(void) {
+    for (int i = 0; i < BK_MAX_WINDOWS; i++) {
+        BkWindowSlot *slot = &g_slots[i];
+        if (!slot->in_use || slot->is_headless) continue;
+        if ([slot->canvas nobodySees]) {
+            slot->canvas->_owesMemoryWarning = YES;
+            [slot->canvas reclaimTiledScrollMemory:YES];
+            bk_metal_reclaim_memory(slot->metal);
+            continue;
+        }
+        bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_MEMORY_WARNING, .d = (uint32_t)slot->handle});
+        [slot->canvas requestDisplayLinkWake:YES];
+    }
+}
+
 /// Hidden is the Mac's background: nothing of the app shows. One that is only inactive still shows its windows.
 static void bk_push_lifecycle(uint32_t phase) {
     for (int i = 0; i < BK_MAX_WINDOWS; i++) {
@@ -209,9 +270,114 @@ static void bk_push_lifecycle(uint32_t phase) {
     }
     bk_app_wake();
 }
-- (void)applicationDidHide:(NSNotification *)note { (void)note; bk_push_lifecycle(2u); }
-- (void)applicationDidUnhide:(NSNotification *)note { (void)note; bk_push_lifecycle(3u); }
+- (void)applicationDidHide:(NSNotification *)note { (void)note; bk_push_lifecycle(2u); bk_update_visibility_of_all(); }
+- (void)applicationDidUnhide:(NSNotification *)note { (void)note; bk_push_lifecycle(3u); bk_update_visibility_of_all(); }
+- (void)onDisplaysSleep:(NSNotification *)note { (void)note; g_displays_asleep = YES; bk_update_visibility_of_all(); }
+- (void)onDisplaysWake:(NSNotification *)note { (void)note; g_displays_asleep = NO; bk_update_visibility_of_all(); }
+/// The Mac got hot or cool, went into Low Power Mode or left it, or its displays changed. Comes on any thread.
+- (void)onDisplayRateChanged:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (int i = 0; i < BK_MAX_WINDOWS; i++) {
+            if (g_slots[i].in_use) [g_slots[i].canvas noteScreenChanged];
+        }
+    });
+}
+/// Of a sheet or a popover: its window asks nobody for a frame when it comes out from under another app's.
+- (void)onAnyOcclusionChange:(NSNotification *)note {
+    NSWindow *win = note.object;
+    if ([win isKindOfClass:[BKWindow class]] || [win isKindOfClass:[BKPanel class]]) return; // its delegate knows
+    while (win && ![win isKindOfClass:[BKWindow class]]) win = win.sheetParent ?: win.parentWindow;
+    BkWindowSlot *slot = win ? bk_slot_get(((BKWindow *)win).bkHandle) : NULL;
+    if (slot && slot->canvas && slot->canvas->_hiddenWindow) bk_update_visibility(slot);
+}
+
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { (void)app; return YES; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    (void)sender;
+    g_terminating = YES;
+    return NSTerminateNow;
+}
 @end
+
+// ----------------------------------------------------------------------------
+// Resume: the windows that were open when the app quit (NSWindowRestoration)
+// ----------------------------------------------------------------------------
+
+/// AppKit asks for each window while the app launches, before the app has made any, so its answers wait here under the
+/// window's autosave name.
+typedef void (^BKRestoreAnswer)(NSWindow *, NSError *);
+static NSMutableDictionary<NSString *, BKRestoreAnswer> *g_restores;
+
+static NSWindow *bk_window_named(NSString *name) {
+    for (int i = 0; i < BK_MAX_WINDOWS; i++) {
+        if (g_slots[i].in_use && [g_slots[i].window.identifier isEqualToString:name]) return g_slots[i].window;
+    }
+    return nil;
+}
+
+/// Hands the window to AppKit, which puts it back as it was: its place, its Space, full screen, the Dock. Only when it
+/// `shown` its first frame, as AppKit orders it front. A window that goes before that is answered for with nil.
+static void bk_restore_finish(NSWindow *win, BOOL shown) {
+    NSString *name = win.identifier;
+    BKRestoreAnswer answer = name ? g_restores[name] : nil;
+    if (!answer) return;
+    [g_restores removeObjectForKey:name];
+    answer(shown ? win : nil, nil);
+}
+
+/// The app opens one window by itself. For each of the others it is asked for a new one, as with Cmd+N; that takes the
+/// lowest name that is free, so it is the one that was open.
+static void bk_restore_ask_for_windows(void) {
+    for (NSString *name in g_restores) {
+        if (bk_window_named(name) || [name rangeOfString:@"_Win_[0-9]+$" options:NSRegularExpressionSearch].location == NSNotFound) continue;
+        BkWindowSlot *slot = bk_app_slot();
+        bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_MENU_ACTION, .a = 0x41000002u, .d = (uint32_t)slot->handle}); // UI_MENU_NEW_WINDOW
+        [slot->canvas requestDisplayLinkWake:YES];
+    }
+}
+
+@interface BKWindowRestorer : NSObject <NSWindowRestoration>
+@end
+
+@implementation BKWindowRestorer
++ (void)restoreWindowWithIdentifier:(NSUserInterfaceItemIdentifier)identifier state:(NSCoder *)state
+                  completionHandler:(void (^)(NSWindow *, NSError *))completionHandler {
+    (void)state;
+    if (identifier.length == 0 || g_restores[identifier]) {
+        completionHandler(nil, nil);
+        return;
+    }
+    if (!g_restores) g_restores = [NSMutableDictionary dictionary];
+    g_restores[identifier] = completionHandler;
+    static BOOL asked = NO;
+    if (asked) return;
+    asked = YES;
+    // The first turn of the app's loop, so its own window is there
+    dispatch_async(dispatch_get_main_queue(), ^{ bk_restore_ask_for_windows(); });
+    // AppKit holds back what else it restores until it has every answer.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        for (NSString *name in g_restores.allKeys) {
+            NSWindow *win = bk_window_named(name);
+            BKRestoreAnswer answer = g_restores[name];
+            [g_restores removeObjectForKey:name];
+            answer(win, nil);
+        }
+    });
+}
+@end
+
+static void bk_terminate_at_exit(void) {
+    if (NSThread.isMainThread && !g_terminating) @autoreleasepool { [NSApp terminate:nil]; }
+}
+
+/// The app's loop is over. Only `terminate:` saves the windows for the next launch, and it never returns, so it waits until
+/// the app's `main` does: the worker may still have something to write. Until then the windows stay.
+static void bk_quit_app(void) {
+    if (!g_app_initialized || g_quitting || g_terminating) return;
+    g_quitting = YES;
+    atexit(bk_terminate_at_exit);
+}
 
 // ----------------------------------------------------------------------------
 // Public C Host API (`bk_*`)
@@ -268,22 +434,29 @@ void bk_app_init(void) {
                    name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
         bk_reduce_motion_set_system([NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceMotion ? 1u : 0u);
 
+        // macOS says that the Mac got hot only to those who have asked once how hot it is
+        (void)NSProcessInfo.processInfo.thermalState;
+        for (NSNotificationName name in @[NSProcessInfoThermalStateDidChangeNotification, NSProcessInfoPowerStateDidChangeNotification,
+                                          NSApplicationDidChangeScreenParametersNotification]) {
+            [nc addObserver:g_app_delegate selector:@selector(onDisplayRateChanged:) name:name object:nil];
+        }
+        [nc addObserver:g_app_delegate selector:@selector(onAnyOcclusionChange:) name:NSWindowDidChangeOcclusionStateNotification object:nil];
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:g_app_delegate selector:@selector(onDisplaysSleep:)
+                                                               name:NSWorkspaceScreensDidSleepNotification object:nil];
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:g_app_delegate selector:@selector(onDisplaysWake:)
+                                                               name:NSWorkspaceScreensDidWakeNotification object:nil];
+
         // Deliver pressure on the main queue so each window can release only artwork it owns.
         static dispatch_source_t pressure;
         pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
             DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_main_queue());
         if (pressure) {
-            dispatch_source_set_event_handler(pressure, ^{
-                for (int i = 0; i < BK_MAX_WINDOWS; i++) {
-                    BkWindowSlot *slot = &g_slots[i];
-                    if (!slot->in_use || slot->is_headless) continue;
-                    bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_MEMORY_WARNING, .d = (uint32_t)slot->handle});
-                    [slot->canvas requestDisplayLinkWake:YES];
-                }
-            });
+            dispatch_source_set_event_handler(pressure, ^{ bk_memory_pressure(); });
             dispatch_activate(pressure);
         }
 
+        bk_register_services();
+        bk_notify_install_delegate();
         bk_watch_main_loop();
         [NSApp finishLaunching];
     }
@@ -327,6 +500,7 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
     slot->is_headless = (style_mode == BK_WIN_HEADLESS);
     slot->test_background_tick = NO;
     slot->test_surfaces = NULL;
+    (void)bk_ensure_undo_manager(slot); // before NSWindow asks for it
 
     if (slot->is_headless) {
         slot->metal = bk_metal_create(nil, YES);
@@ -374,6 +548,7 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
         // Custom 44pt unified titlebars draw under the full-size content view; AppKit tabbing
         // would overlay a 44pt tab strip that we do not lay out.
         win.tabbingMode = NSWindowTabbingModeDisallowed;
+        win.restorable = NO; // until it has a name, see bk_window_set_autosave_name
         if (style_mode == BK_WIN_STANDARD) {
             // Attach a lightweight per-window unified toolbar so macOS centers traffic lights at y=26
             // (matching Finder/Music) without cross-window toolbar identifier interference.
@@ -420,6 +595,7 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
         slot->backing_scale = (float)(win.backingScaleFactor > 0.5 ? win.backingScaleFactor : 1.0);
         slot->metal = bk_metal_create(cv.metalLayer, NO);
         if (slot->metal) {
+            bk_metal_watch_visibility(slot->metal, bk_window_is_hidden, slot->handle);
             bk_metal_update_drawable_size(slot->metal, w_pt, h_pt, slot->backing_scale, NO);
         }
 
@@ -466,19 +642,30 @@ uint64_t bk_audio_sibling_window(uint64_t handle) {
     return 0;
 }
 
+/// `UINT64_MAX` is no window but the whole app: `app_host_destroy_all` says so before it closes the windows.
 void bk_window_destroy(uint64_t handle) {
+    if (handle == UINT64_MAX) {
+        bk_quit_app();
+        return;
+    }
     bk_metal_texture_cancel_window(handle);
     bk_mac_repeat_timers_cancel_window(handle);
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot) return;
     bk_timers_cancel_for_window(handle);
+    if (g_quitting && slot->window) { // it stays for AppKit to save
+        slot->live_app_handle = 0;
+        [slot->canvas setDisplayLinkPaused:YES];
+        return;
+    }
     // AppKit leaves a menu open when its window closes, and the app waits in it for a click or Escape.
     if (g_ctxmenu_window == handle) [g_ctxmenu cancelTrackingWithoutAnimation];
     if (slot->canvas) [slot->canvas shutdown];
     if (slot->window) {
         // A window that closes under its sheet stays with it for good.
         for (NSWindow *sheet in [slot->window.sheets copy]) [slot->window endSheet:sheet];
-        [slot->window setFrameAutosaveName:@""]; // the next window may take the name before this one is gone
+        bk_restore_finish(slot->window, NO);
+        if (!g_terminating) [slot->window setFrameAutosaveName:@""]; // the next window may take the name before this one is gone
         [slot->window close];
     }
     if (slot->metal) {
@@ -538,12 +725,14 @@ void bk_window_focus(uint64_t handle) {
     if (slot->window.isMiniaturized) {
         [slot->window deminiaturize:nil];
     }
-    [slot->window makeKeyAndOrderFront:nil];
+    BOOL background = bk_background_launch_enabled();
+    if (background) [slot->window orderFront:nil];
+    else [slot->window makeKeyAndOrderFront:nil];
     if (slot->canvas) {
         [slot->canvas keepKeysOnFocus];
         [slot->canvas requestDisplayLinkWake:YES];
     }
-    [NSApp activateIgnoringOtherApps:YES];
+    if (!background) [NSApp activateIgnoringOtherApps:YES];
 }
 
 uint32_t bk_ios_request_new_scene(const uint8_t *act_type, size_t act_len, const uint8_t *info, size_t info_len) {
@@ -602,6 +791,11 @@ void bk_window_set_autosave_name(uint64_t handle, const uint8_t *name, size_t na
     if (!s || s.length == 0) return;
     BOOL restored = [slot->window setFrameUsingName:s];
     [slot->window setFrameAutosaveName:s];
+    if (slot->style_mode == BK_WIN_STANDARD) {
+        slot->window.identifier = s;
+        slot->window.restorationClass = [BKWindowRestorer class];
+        slot->window.restorable = YES;
+    }
     if (restored) {
         NSSize csz = slot->window.contentView ? slot->window.contentView.bounds.size : slot->window.frame.size;
         if (csz.width >= 1.0 && csz.height >= 1.0) {

@@ -23,7 +23,17 @@ static NSDictionary<NSString *, id<CAAction>> *bk_ios_no_layer_actions(void) {
     return d;
 }
 
+extern void bk_image_park_textures(BkMetalEngine *eng);
+extern void bk_image_restore_textures(uint64_t handle, BkMetalEngine *eng);
+extern void bk_image_http_set_throttled(BOOL throttled);
+extern void bk_image_http_clear_caches_and_waiting(uint64_t handle);
+static NSUInteger bk_foreground_canvases;
+
 @implementation BKIOSCanvasView
+- (UIEditingInteractionConfiguration)editingInteractionConfiguration {
+    return UIEditingInteractionConfigurationDefault;
+}
+
 
 - (BOOL)canBecomeFirstResponder {
     return !_isSubSurface;
@@ -329,7 +339,16 @@ static NSDictionary<NSString *, id<CAAction>> *bk_ios_no_layer_actions(void) {
     [nc addObserver:self selector:@selector(onA11yChanged:) name:UIContentSizeCategoryDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onSignificantTimeChanged:) name:UIApplicationSignificantTimeChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onSignificantTimeChanged:) name:NSCurrentLocaleDidChangeNotification object:nil];
+    // Reading the initial state opts this process into thermal notifications.
+    [self updatePowerPolicy];
+    [nc addObserver:self selector:@selector(onPowerStateChanged:) name:NSProcessInfoThermalStateDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onPowerStateChanged:) name:NSProcessInfoPowerStateDidChangeNotification object:nil];
+    _pressureSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_main_queue());
+    if (_pressureSource) {
+        dispatch_source_set_event_handler(_pressureSource, ^{ [weakSelf handleMemoryPressure]; });
+        dispatch_activate(_pressureSource);
+    }
     bk_reduce_motion_set_system(UIAccessibilityIsReduceMotionEnabled() ? 1u : 0u);
 
     return self;
@@ -593,7 +612,12 @@ static NSDictionary<NSString *, id<CAAction>> *bk_ios_no_layer_actions(void) {
                     sa = UIEdgeInsetsMake(0.0, 0.0, winSA.bottom, 0.0);
                 }
             }
-            if (svc.bkHasFormHeaderBar) {
+            BOOL verticalBar = NO;
+            if (@available(iOS 27.1, *)) {
+                verticalBar = win.traitCollection.verticalBarEdge != UIVerticalBarEdgeUnspecified ||
+                              svc.bkSheetNav.traitCollection.verticalBarEdge != UIVerticalBarEdgeUnspecified;
+            }
+            if (svc.bkHasFormHeaderBar && !verticalBar) {
                 CGFloat estBarH = 56.0;
                 if (@available(iOS 26.0, *)) { estBarH = 70.0; }
                 if (svc.bkIsFullScreen) {

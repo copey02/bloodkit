@@ -16,6 +16,39 @@ pub const AUDIT_LABEL: str = "label"
 /// Text sticks out of the row it belongs to, or out of a box that did not grow with the text size.
 pub const AUDIT_OVERFLOW: str = "overflow"
 
+// The craft rules (`ui_audit_craft_app`) look at the plan and not at pixels. They are taste with numbers: what Apple's own
+// apps keep to. They are apart from the faults above, which break an app for someone.
+
+/// C1: a page has more than five buttons in its bar.
+pub const AUDIT_CRAFT_TOOLBAR_BUDGET: str = "craft-toolbar-budget"
+/// C2: two `.Primary` buttons on a page, or one that adds or deletes.
+pub const AUDIT_CRAFT_TOOLBAR_PRIMARY: str = "craft-toolbar-primary"
+/// C3: a bar button without a symbol or with a filled one, or a page title that is long or only repeats the app's name.
+pub const AUDIT_CRAFT_TOOLBAR_SYMBOLS_TITLE: str = "craft-toolbar-symbols-title"
+/// C4: the sidebar's or the inspector's widths.
+pub const AUDIT_CRAFT_SIDEBAR_WIDTH: str = "craft-sidebar-width"
+/// C5: more places in the sidebar than can be taken in at a glance.
+pub const AUDIT_CRAFT_SIDEBAR_DENSITY: str = "craft-sidebar-density"
+/// C6: a sidebar heading that only repeats the app's name.
+pub const AUDIT_CRAFT_SIDEBAR_CHROME: str = "craft-sidebar-chrome"
+/// C9: a detail page with a second prominent button, a heading twice, or nothing in it.
+pub const AUDIT_CRAFT_INSPECTOR_SCOPE: str = "craft-inspector-scope"
+/// C10: an empty page that doesn't offer the way out of it, or offers one where there is none.
+pub const AUDIT_CRAFT_EMPTY_CTA: str = "craft-empty-cta"
+/// C11: the words of an empty page.
+pub const AUDIT_CRAFT_EMPTY_COPY: str = "craft-empty-copy"
+/// C18: a Mac form wider than its rows can be read across.
+pub const AUDIT_CRAFT_MEASURE_GRID: str = "craft-measure-grid"
+/// A page with nothing on it at all.
+pub const AUDIT_CRAFT_BLANK: str = "craft-blank"
+
+/// Every craft rule, for a test or a tool that goes through them.
+pub fn ui_audit_craft_rules() -> [str; 11] {
+    [AUDIT_CRAFT_TOOLBAR_BUDGET, AUDIT_CRAFT_TOOLBAR_PRIMARY, AUDIT_CRAFT_TOOLBAR_SYMBOLS_TITLE, AUDIT_CRAFT_SIDEBAR_WIDTH,
+        AUDIT_CRAFT_SIDEBAR_DENSITY, AUDIT_CRAFT_SIDEBAR_CHROME, AUDIT_CRAFT_INSPECTOR_SCOPE, AUDIT_CRAFT_EMPTY_CTA,
+        AUDIT_CRAFT_EMPTY_COPY, AUDIT_CRAFT_MEASURE_GRID, AUDIT_CRAFT_BLANK]
+}
+
 @derive(std.Json, Eq)
 pub struct UiAuditFinding {
     pub rule: str
@@ -78,6 +111,8 @@ pub struct UiAuditProfile {
     pub light: bool
     /// 1.0 is the default size of text, 3.12 the largest one of an iPhone (AX5)
     pub text_scale: f32
+    /// Increase Contrast is on
+    pub contrast: bool = false
 }
 
 pub const AUDIT_AX5: f32 = 3.12
@@ -105,6 +140,21 @@ pub fn ui_audit_profiles() -> Vec<UiAuditProfile> {
                 let text = if text_scale > 1.0 { "/ax5" } else { "" }
                 out.push(UiAuditProfile { name: "${name}/${look}${text}", platform, width, height, insets, compact, light, text_scale })
             }
+        }
+    }
+    out
+}
+
+/// An iPhone and a Mac window with Increase Contrast on, light and dark. Apart from `ui_audit_profiles`, so that an audit
+/// that doesn't ask for them takes no longer.
+pub fn ui_audit_contrast_profiles() -> Vec<UiAuditProfile> {
+    let out: Vec<UiAuditProfile> = Vec.new()
+    for p in ui_audit_profiles() {
+        if (p.name.starts_with("iphone/") || p.name.starts_with("mac-wide/")) && p.text_scale == 1.0 {
+            let more = p.clone()
+            more.name = "${p.name}/contrast"
+            more.contrast = true
+            out.push(move more)
         }
     }
     out
@@ -442,6 +492,7 @@ priv fn audit_begin_ios(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan,
     prefs.accent_r = accent.r
     prefs.accent_g = accent.g
     prefs.accent_b = accent.b
+    if p.contrast { prefs.increase_contrast = 1u32 }
     ctx_begin_frame(mut host.ctx, host.win.handle, w, AUDIT_PAGE_H, 2.0, p.light, 0.0, prefs)
     // On a Mac the host answers with AppKit's colours
     host.ctx.is_ios_platform = true
@@ -524,6 +575,7 @@ priv fn audit_mac(p: UiAuditProfile, plan: UiPlan, mut widths: Vec<UiCanvasWidth
     win.prefs.accent_r = accent.r
     win.prefs.accent_g = accent.g
     win.prefs.accent_b = accent.b
+    if p.contrast { win.prefs.increase_contrast = 1u32 }
     let one = plan.clone()
     for i in 0..plan.destinations.len() {
         if plan.destinations[i].ios_only { continue }
@@ -683,7 +735,7 @@ priv fn audit_pure_begin(p: UiAuditProfile, w: f32, h: f32) -> RenderContext {
     ctx.dynamic_type_scale = p.text_scale
     ctx.dynamic_type_override = p.text_scale
     let accent = SystemColors.fallback(p.light).blue
-    ctx.palette = Palette.for_mode(p.light, false, true, accent)
+    ctx.palette = Palette.for_mode(p.light, p.contrast, true, accent)
     ctx.system_colors = SystemColors.fallback(p.light)
     ctx.system_colors_key = if p.light { 1u32 } else { 0u32 }
     ctx.is_ios_platform = p.platform != PLATFORM_MACOS
@@ -913,6 +965,288 @@ pub fn ui_audit_app_vm<Data: std.Storable, Win: std.Storable, Msg: std.Storable>
             }
             if at == 0u64 { for more in audit_presses(plan.clone()) { presses.push(more.clone()) } }
             ui_audit_plan_pure(p, plan.clone(), mut out)
+            at = at + 1u64
+        }
+    }
+    out
+}
+
+// --- Craft rules, on the plan alone ---
+
+pub const CRAFT_TOOLBAR_MAX: u64 = 5
+pub const CRAFT_TITLE_MAX: u64 = 15
+pub const CRAFT_PANE_MIN_W: f32 = 225.0
+pub const CRAFT_SIDEBAR_MAX_W: f32 = 350.0
+pub const CRAFT_INSPECTOR_MAX_W: f32 = 400.0
+pub const CRAFT_SIDEBAR_ROWS: u64 = 8
+pub const CRAFT_SIDEBAR_SECTIONS: u64 = 3
+pub const CRAFT_SIDEBAR_SECTION_CHARS: u64 = 20
+
+priv fn craft_words(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for w in text.trim().split(" ") { if w.trim().len() > 0u64 { out.push(w.trim().clone()) } }
+    out
+}
+
+/// How many letters, so a title in Greek isn't twice as long as one in English.
+priv fn craft_chars(text: str) -> u64 {
+    let n = 0u64
+    for i in 0..text.len() { if (text.byte(i) & 0xC0u8) != 0x80u8 { n = n + 1u64 } }
+    n
+}
+
+priv fn craft_is_one_of(text: str, list: str) -> bool {
+    for one in list.split("|") { if one == text { return true } }
+    false
+}
+
+priv fn craft_low(text: str) -> str { std.text.ascii_lower_str(text.trim()) }
+
+priv fn craft_starts_with(text: str, list: str) -> bool {
+    let words = craft_words(craft_low(text))
+    words.len() > 0u64 && craft_is_one_of(words[0], list)
+}
+
+priv fn craft_add(mut out: UiAuditReport, rule: str, severity: str, id: str, detail: str) {
+    audit_add(mut out, rule, severity, id, detail, Rect.zero())
+}
+
+/// The widths a split view opens with and can be dragged to (C4).
+pub fn ui_audit_craft_split(st: SplitChromeState, mut out: UiAuditReport) {
+    out.page = "window"
+    for (id, low, wide, high, cap) in [
+        ("sidebar", st.sidebar_min_w, st.sidebar_target_w, st.sidebar_max_w, CRAFT_SIDEBAR_MAX_W),
+        ("inspector", st.inspector_min_w, st.inspector_target_w, st.inspector_max_w, CRAFT_INSPECTOR_MAX_W),
+    ] {
+        if low > high || wide < low || wide > high {
+            craft_add(mut out, AUDIT_CRAFT_SIDEBAR_WIDTH, "error", id, "opens ${audit_n(wide)} pt wide, outside of ${audit_n(low)} to ${audit_n(high)}")
+        } else if low < CRAFT_PANE_MIN_W || high > cap {
+            craft_add(mut out, AUDIT_CRAFT_SIDEBAR_WIDTH, "note", id, "goes from ${audit_n(low)} to ${audit_n(high)} pt, not ${audit_n(CRAFT_PANE_MIN_W)} to ${audit_n(cap)}")
+        }
+    }
+}
+
+/// How wide the boxes of a form are that isn't in an inspector (C18).
+pub fn ui_audit_craft_form(box_w: f32, mut out: UiAuditReport) {
+    if box_w > MAC_FORM_MAX_W + 0.5 { craft_add(mut out, AUDIT_CRAFT_MEASURE_GRID, "error", "form", "boxes are ${audit_n(box_w)} pt wide, more than ${audit_n(MAC_FORM_MAX_W)}") }
+}
+
+priv fn craft_sidebar(plan: UiPlan, mut out: UiAuditReport) {
+    out.page = "sidebar"
+    let rows = 0u64
+    let searched = false
+    let sections: Vec<str> = Vec.new()
+    for d in plan.destinations {
+        if d.ios_only { continue }
+        rows = rows + 1u64
+        if d.root_page.has_search { searched = true }
+        let title = d.sidebar_section.trim()
+        if title.len() == 0u64 { continue }
+        let known = false
+        for s in sections { if s == title { known = true } }
+        if known { continue }
+        sections.push(title.clone())
+        if title == plan.app_title.trim() { craft_add(mut out, AUDIT_CRAFT_SIDEBAR_CHROME, "error", title, "the heading only repeats the app's name") }
+        if craft_chars(title) > CRAFT_SIDEBAR_SECTION_CHARS { craft_add(mut out, AUDIT_CRAFT_SIDEBAR_DENSITY, "error", title, "the heading has ${craft_chars(title)} letters, more than ${CRAFT_SIDEBAR_SECTION_CHARS}") }
+    }
+    if rows > CRAFT_SIDEBAR_ROWS && !searched { craft_add(mut out, AUDIT_CRAFT_SIDEBAR_DENSITY, "error", "rows", "${rows} places and no search, more than ${CRAFT_SIDEBAR_ROWS}") }
+    if sections.len() > CRAFT_SIDEBAR_SECTIONS { craft_add(mut out, AUDIT_CRAFT_SIDEBAR_DENSITY, "error", "sections", "${sections.len()} headings, more than ${CRAFT_SIDEBAR_SECTIONS}") }
+}
+
+priv fn craft_toolbar(page: UiPagePlan, root: bool, mut out: UiAuditReport) {
+    let n = page.toolbar.len()
+    let menus = 0u64
+    let primary = 0u64
+    for ti in 0..n {
+        let t = page.toolbar[ti]
+        if t.is_menu { menus = menus + 1u64 }
+        let symbol = t.symbol.trim()
+        if symbol.len() == 0u64 {
+            if !craft_is_one_of(t.label.trim(), "Edit|Done|Cancel|Save|Select") { craft_add(mut out, AUDIT_CRAFT_TOOLBAR_SYMBOLS_TITLE, "note", t.id, "“${t.label}” has no symbol") }
+        } else if symbol.ends_with(".fill") || symbol.contains(".fill.") {
+            craft_add(mut out, AUDIT_CRAFT_TOOLBAR_SYMBOLS_TITLE, "note", t.id, "“${symbol}” is filled; bars take the outline")
+        }
+        if t.role != .Primary { continue }
+        primary = primary + 1u64
+        if !page.has_search && page.toolbar[n - 1u64].role != .Primary {
+            craft_add(mut out, AUDIT_CRAFT_TOOLBAR_PRIMARY, "note", "order", "“${t.label}” is the prominent button: declare it last")
+        }
+        let does = if t.label.trim().len() > 0u64 { t.label.clone() } else { t.id.clone() }
+        if craft_starts_with(does, "delete|remove|erase|discard|clear|reset") {
+            craft_add(mut out, AUDIT_CRAFT_TOOLBAR_PRIMARY, "error", t.id, "“${does}” takes something away, so it can't be the prominent button")
+        } else if root && (craft_starts_with(does, "add|new|create|compose") || symbol == "plus") {
+            craft_add(mut out, AUDIT_CRAFT_TOOLBAR_PRIMARY, "error", t.id, "“${does}” adds something: use .Plain, and .Primary for a confirmation such as Done")
+        }
+    }
+    if primary > 1u64 { craft_add(mut out, AUDIT_CRAFT_TOOLBAR_PRIMARY, "error", "primary", "${primary} prominent buttons on one page") }
+    if n > CRAFT_TOOLBAR_MAX {
+        craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "error", "toolbar", "${n} buttons, more than ${CRAFT_TOOLBAR_MAX}")
+    } else if n >= 4u64 && menus == 0u64 {
+        craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "note", "toolbar", "${n} buttons and no menu for the ones used less")
+    }
+}
+
+priv fn craft_empty(page: UiPagePlan, mut out: UiAuditReport) {
+    let e = page.empty_state
+    if !e.enabled { return }
+    let title = e.title.trim()
+    let body = e.subtitle.trim()
+    let cta = e.button_label.trim()
+    // C10: what there is to press
+    match e.kind {
+        .NoData => if cta.len() == 0u64 || e.button_id.len() == 0u64 { craft_add(mut out, AUDIT_CRAFT_EMPTY_CTA, "error", "cta", "“${title}” has no button to add the first one") },
+        .NoResults => if cta.len() > 0u64 { craft_add(mut out, AUDIT_CRAFT_EMPTY_CTA, "note", "cta", "a search that found nothing has the button “${cta}”") },
+        .Plain => if cta.len() == 0u64 && craft_starts_with(body, "add|create|open|import|try|tap|click|press|pull|record|load") {
+            craft_add(mut out, AUDIT_CRAFT_EMPTY_CTA, "error", "cta", "“${body}” says what to do and has no button for it")
+        },
+    }
+    if cta.len() > 0u64 {
+        let words = craft_words(cta)
+        if craft_is_one_of(craft_low(cta), "get started|continue|ok|submit|done|click here") {
+            craft_add(mut out, AUDIT_CRAFT_EMPTY_CTA, "error", "label", "“${cta}” doesn't say what it does")
+        } else if words.len() > 3u64 {
+            craft_add(mut out, AUDIT_CRAFT_EMPTY_CTA, "error", "label", "“${cta}” has ${words.len()} words, more than 3")
+        }
+        for w in words {
+            let c = w.byte(0u64)
+            if c >= 0x61u8 && c <= 0x7Au8 && !craft_is_one_of(w, "a|an|the|to|of|in|on|and|or|for|with|from") {
+                craft_add(mut out, AUDIT_CRAFT_EMPTY_CTA, "note", "case", "“${cta}” isn't in title case")
+                break
+            }
+        }
+    }
+    // C11: what it says
+    let words = craft_words(title).len()
+    if craft_is_one_of(craft_low(title), "no items|no entries|no data|no results|empty|nothing here|nothing") {
+        craft_add(mut out, AUDIT_CRAFT_EMPTY_COPY, "error", "title", "“${title}” could be on any page: name what is missing")
+    } else if words < 2u64 || words > 5u64 {
+        craft_add(mut out, AUDIT_CRAFT_EMPTY_COPY, "error", "title", "“${title}” has ${words} words, not 2 to 5")
+    } else if title.ends_with(".") || title.ends_with("!") {
+        craft_add(mut out, AUDIT_CRAFT_EMPTY_COPY, "error", "title", "“${title}” is a heading, without a full stop")
+    }
+    if body.len() == 0u64 { return }
+    let low = craft_low(body)
+    let count = craft_words(body).len()
+    let filler = false
+    for word in ["oops", "uh-oh", "whoops", "let's", "let’s", "get started", "!"] { if low.contains(word) { filler = true } }
+    // A letter of four bytes is an emoji here
+    for i in 0..body.len() { if body.byte(i) >= 0xF0u8 { filler = true } }
+    if filler {
+        craft_add(mut out, AUDIT_CRAFT_EMPTY_COPY, "error", "body", "“${body}” cheers instead of telling")
+    } else if body.contains(". ") || body.contains("? ") || !body.ends_with(".") {
+        craft_add(mut out, AUDIT_CRAFT_EMPTY_COPY, "error", "body", "“${body}” isn't one sentence with a full stop")
+    } else if count < 4u64 || count > 14u64 {
+        craft_add(mut out, AUDIT_CRAFT_EMPTY_COPY, "error", "body", "“${body}” has ${count} words, not 4 to 14")
+    }
+}
+
+priv fn craft_inspector(page: UiPagePlan, root_primary: bool, beside: bool, mut out: UiAuditReport) {
+    // Beside the page it belongs to there is one prominent button for both
+    if beside && root_primary {
+        for t in page.toolbar { if t.role == .Primary { craft_add(mut out, AUDIT_CRAFT_INSPECTOR_SCOPE, "error", t.id, "“${t.label}” is a second prominent button beside the page's own") } }
+    }
+    if page.empty_state.enabled { craft_add(mut out, AUDIT_CRAFT_INSPECTOR_SCOPE, "note", "empty", "an empty state in the details: hide them while nothing is selected") }
+    for i in 0..page.form_sections.len() {
+        let title = page.form_sections[i].title.trim()
+        if title.len() == 0u64 { continue }
+        for k in 0..i { if page.form_sections[k].title.trim() == title { craft_add(mut out, AUDIT_CRAFT_INSPECTOR_SCOPE, "error", title, "two sections are called “${title}”"); break } }
+    }
+}
+
+/// Nothing to see or press. A page that shows a picture or draws itself isn't blank.
+priv fn craft_blank(page: UiPagePlan) -> bool {
+    if page.empty_state.enabled || page.hero_image_path.len() > 0u64 || page.hero_image_placeholder.len() > 0u64 || page.toolbar.len() > 0u64 { return false }
+    for c in page.collections { if c.total_count > 0u64 { return false } }
+    for g in page.grids { if g.total_count > 0u64 { return false } }
+    for s in page.form_sections { if s.controls.len() > 0u64 { return false } }
+    page.adaptive.len() == 0u64
+}
+
+priv fn craft_page(p: UiAuditProfile, page: UiPagePlan, root: bool, w: f32, in_inspector: bool, mut out: UiAuditReport) {
+    out.page = page.id.clone()
+    out.frames = out.frames + 1u64
+    craft_toolbar(page, root, mut out)
+    craft_empty(page, mut out)
+    if craft_blank(page) { craft_add(mut out, AUDIT_CRAFT_BLANK, "error", "page", "there is nothing on this page") }
+    if p.platform == PLATFORM_MACOS && !in_inspector && page.form_sections.len() > 0u64 && !ui_has_canvas(page.form_sections.view_of()) && page.grids.len() == 0u64 && page.adaptive.len() == 0u64 {
+        ui_audit_craft_form(ui_mac_form_box_w(ui_mac_form_area_w(page, w, false), false), mut out)
+    }
+}
+
+/// The craft rules for every page of a plan in this profile. Nothing is drawn or measured, so it runs in the VM.
+pub fn ui_audit_craft_plan(p: UiAuditProfile, plan: UiPlan, mut out: UiAuditReport) {
+    out.profile = p.name.clone()
+    let mac = p.platform == PLATFORM_MACOS
+    let places = 0u64
+    for d in plan.destinations { if (mac && !d.ios_only) || (!mac && !d.sidebar_only) { places = places + 1u64 } }
+    if mac {
+        ui_audit_craft_split(SplitChromeState.for_os_version(26u32, 0.0, 0.0), mut out)
+        craft_sidebar(plan, mut out)
+    }
+    for d in plan.destinations {
+        if (mac && d.ios_only) || (!mac && d.sidebar_only) { continue }
+        let page = d.root_page
+        craft_page(p, page, true, p.width, false, mut out)
+        // What is pushed is named after the user's own things, which may be long
+        let title = page.title.trim()
+        if craft_chars(title) > CRAFT_TITLE_MAX {
+            craft_add(mut out, AUDIT_CRAFT_TOOLBAR_SYMBOLS_TITLE, "error", "title", "“${title}” has ${craft_chars(title)} letters, more than ${CRAFT_TITLE_MAX}")
+        } else if places > 1u64 && title.len() > 0u64 && title == plan.app_title.trim() {
+            craft_add(mut out, AUDIT_CRAFT_TOOLBAR_SYMBOLS_TITLE, "error", "title", "“${title}” is the app's name, not the page's")
+        }
+        let root_primary = false
+        for t in page.toolbar { if t.role == .Primary { root_primary = true } }
+        if d.has_detail {
+            craft_page(p, d.detail_page, false, p.width, mac, mut out)
+            craft_inspector(d.detail_page, root_primary, mac || !p.compact, mut out)
+        }
+        for pushed in d.pushed_pages {
+            if d.has_detail && pushed.id == d.detail_page.id { continue }
+            craft_page(p, pushed, false, p.width, false, mut out)
+        }
+    }
+    if mac && plan.settings.enabled { craft_page(p, plan.settings.page, false, fmin_f32(p.width, plan.settings.width), false, mut out) }
+}
+
+/// Draws the app as `ui_audit_app_vm` does and looks at it with the craft rules, on an iPhone, an iPad and a Mac, and with
+/// `ui_audit_plan_pure` where Increase Contrast is on. Runs in the VM.
+///
+///     let report = bloodkit.ui_audit_craft_app<Data, Win, Msg>(init_data, init_win,
+///         { d, w, a => draw(mut d, mut w, mut a) }, { d, w, move m, fx => on(mut d, mut w, move m, mut fx) })
+///     assert(report.errors() == 0)
+@inline
+pub fn ui_audit_craft_app<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(
+    data: () -> Data,
+    win: () -> Win,
+    draw: (mut Data, mut Win, mut App<Msg>) -> (),
+    on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> ()
+) -> UiAuditReport {
+    let out = UiAuditReport.new()
+    let profiles = ui_audit_contrast_profiles()
+    for p in ui_audit_profiles() { if p.name == "iphone/light" || p.name == "ipad/light" || p.name == "mac-wide/light" { profiles.push(p.clone()) } }
+    for p in profiles {
+        let presses: Vec<(str, str)> = Vec.new()
+        presses.push(("", ""))
+        let at = 0u64
+        while at < presses.len() {
+            let (dest, id) = presses[at].clone()
+            let d = data()
+            let w = win()
+            let reads: Vec<DataLoadResult> = Vec.new()
+            let plan = UiPlan.new()
+            for step in 0..4u64 {
+                if step == 2u64 && id == "" { continue }
+                let inp = ui_audit_inputs(p)
+                inp.is_startup = step == 0u64
+                if step == 2u64 {
+                    inp.shown_dest_id = dest.clone()
+                    inp.clicked_id = id.clone()
+                }
+                plan = audit_turn<Data, Win, Msg>(mut d, mut w, move inp, mut reads, { d, w, a => draw(mut d, mut w, mut a) }, { d, w, move m, fx => on(mut d, mut w, move m, mut fx) })
+            }
+            if at == 0u64 { for more in audit_presses(plan.clone()) { presses.push(more.clone()) } }
+            if p.contrast { ui_audit_plan_pure(p, plan.clone(), mut out) }
+            ui_audit_craft_plan(p, plan, mut out)
             at = at + 1u64
         }
     }

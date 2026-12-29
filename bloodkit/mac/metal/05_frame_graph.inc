@@ -3,6 +3,72 @@
 // Core 8-Pass Frame Graph Encoder (Shared by Live Present & Offscreen PNG)
 // ----------------------------------------------------------------------------
 
+/// Pictures and benchmark frames, drawn into a texture that never reaches the screen.
+static const uint64_t BK_OFFSCREEN_SURFACE = 0ULL;
+static const uint64_t BK_SNAPSHOT_SURFACE = 0x55A9507ULL;
+
+static BOOL bk_surface_is_offscreen(uint64_t surfaceKey) {
+    return surfaceKey == BK_OFFSCREEN_SURFACE || surfaceKey == BK_SNAPSHOT_SURFACE;
+}
+
+/// What the window's next frame builds on, put aside while a picture is drawn with the same encoder.
+typedef struct {
+    id<MTLTexture> sceneTex;
+    id<MTLTexture> glassMipTex;
+    id<MTLTexture> glassMipViews[6];
+    uint32_t bucketW, bucketH;
+    uint32_t targetAllocCount;
+    BOOL sceneCacheValid;
+    uint64_t cachedSceneHash;
+    uint32_t cachedSceneW, cachedSceneH, cachedBlurMips;
+    double lastGpuMs;
+    BOOL lastGpuValid;
+    BOOL wasVolatile;
+} BkLiveScene;
+
+/// The picture gets targets of its own, and only if it has glass. The window's scene, blur and GPU time stay as they are.
+static void bk_offscreen_begin(BkMetalEngine *eng, BkLiveScene *live) {
+    live->lastGpuMs = eng->lastGpuMs;
+    live->lastGpuValid = eng->lastGpuValid;
+    // The picture takes this place in the ring. A frame that failed in it still costs the window its scene.
+    bk_retire_ring_slot(eng, eng->ringIdx % BK_RING_SLOTS);
+    // A picture of a window that nobody sees needs its glyphs too
+    live->wasVolatile = eng->isVolatile;
+    bk_apply_volatile(eng, NO);
+    live->sceneTex = eng->sceneTex;
+    live->glassMipTex = eng->glassMipTex;
+    for (int i = 0; i < 6; i++) live->glassMipViews[i] = eng->glassMipViews[i];
+    live->bucketW = eng->bucketW;
+    live->bucketH = eng->bucketH;
+    live->targetAllocCount = eng->targetAllocCount;
+    live->sceneCacheValid = eng->sceneCacheValid;
+    live->cachedSceneHash = eng->cachedSceneHash;
+    live->cachedSceneW = eng->cachedSceneW;
+    live->cachedSceneH = eng->cachedSceneH;
+    live->cachedBlurMips = eng->cachedBlurMips;
+    bk_drop_offscreen_targets(eng);
+    eng->bucketW = 0;
+    eng->bucketH = 0;
+    eng->sceneCacheValid = NO;
+}
+
+static void bk_offscreen_end(BkMetalEngine *eng, BkLiveScene *live) {
+    eng->sceneTex = live->sceneTex;
+    eng->glassMipTex = live->glassMipTex;
+    for (int i = 0; i < 6; i++) eng->glassMipViews[i] = live->glassMipViews[i];
+    eng->bucketW = live->bucketW;
+    eng->bucketH = live->bucketH;
+    eng->targetAllocCount = live->targetAllocCount;
+    eng->sceneCacheValid = live->sceneCacheValid;
+    eng->cachedSceneHash = live->cachedSceneHash;
+    eng->cachedSceneW = live->cachedSceneW;
+    eng->cachedSceneH = live->cachedSceneH;
+    eng->cachedBlurMips = live->cachedBlurMips;
+    if (live->wasVolatile) bk_apply_volatile(eng, YES);
+    eng->lastGpuMs = live->lastGpuMs;
+    eng->lastGpuValid = live->lastGpuValid;
+}
+
 static uint32_t bk_encode_frame_to_texture(
     BkMetalEngine *eng,
     id<MTLCommandBuffer> cmdBuf,
@@ -50,8 +116,14 @@ static uint32_t bk_encode_frame_to_texture(
     if (blurMips == 0 || blurMips > 6) blurMips = 6;
 
     uint32_t drawCalls = 0;
+    BOOL offscreen = bk_surface_is_offscreen(surfaceKey);
+    BkEngineProbe *probe = offscreen ? NULL : bk_probe(eng);
 
     if (!needsBlur) {
+        if (probe) {
+            probe->path = BK_PROBE_SINGLE_PASS;
+            probe->causes = BK_SCENE_REUSED;
+        }
         // Fast single-pass path (zero offscreen targets allocated)
         BkUIFrameUniforms frameU;
         memset(&frameU, 0, sizeof(frameU));
@@ -104,7 +176,9 @@ static uint32_t bk_encode_frame_to_texture(
     }
 
     // Multi-pass O(1) Optical Liquid Glass pipeline (with Pass 0+1 static-scene caching & 1-encoder Compute Blur!)
+    uint32_t targetsBefore = eng->targetAllocCount;
     bk_ensure_offscreen_targets(eng, pxW, pxH);
+    if (probe && eng->targetAllocCount != targetsBefore) bk_probe_scene_lost(eng, BK_SCENE_TARGETS);
     BkVec2 uvScale = (BkVec2){ (float)pxW / (float)eng->bucketW, (float)pxH / (float)eng->bucketH };
 
     BkUIFrameUniforms frameU;
@@ -119,6 +193,8 @@ static uint32_t bk_encode_frame_to_texture(
     // Hash background scene (backdrop sans unused time + layers 0..2 + textureVersion + uniforms).
     // Bypass cache whenever layers 0..2 include a live hardware video card (mediaMode == 2).
     BOOL hasBgVideo = NO;
+    BkSceneKey key = {.surface = surfaceKey, .texture_version = eng->textureVersion, .px_w = pxW, .px_h = pxH,
+                      .atlas_resets = eng->atlas.reset_count, .blur_mips = blurMips};
     uint64_t sceneHash = 14695981039346656037ULL ^ surfaceKey;
     sceneHash *= 1099511628211ULL;
     {
@@ -131,24 +207,30 @@ static uint32_t bk_encode_frame_to_texture(
             (uint32_t)lroundf(hdr->backing_scale * 100.0f),
             (uint32_t)lroundf(hdr->era_timeline * 100.0f)
         };
+        key.appearance = (uint32_t)bk_fnv1a64(meta + 5, 3 * sizeof(meta[0]));
         sceneHash ^= bk_fnv1a64(meta, sizeof(meta));
         sceneHash *= 1099511628211ULL;
         sceneHash ^= bk_fnv1a64(&eng->textureVersion, sizeof(eng->textureVersion));
         sceneHash *= 1099511628211ULL;
-        sceneHash ^= bk_fnv1a64(&hdr->stage_3d, sizeof(hdr->stage_3d));
+        key.stage_3d = bk_fnv1a64(&hdr->stage_3d, sizeof(hdr->stage_3d));
+        sceneHash ^= key.stage_3d;
         sceneHash *= 1099511628211ULL;
-        sceneHash ^= bk_fnv1a64(&hdr->liquid_field, sizeof(hdr->liquid_field));
+        key.liquid_field = bk_fnv1a64(&hdr->liquid_field, sizeof(hdr->liquid_field));
+        sceneHash ^= key.liquid_field;
         sceneHash *= 1099511628211ULL;
         if (drawBackdrop) {
             BkBackdropUniforms buHash = hdr->backdrop;
             buHash.time = 0.0f; // Backdrop shader does not depend on time
-            sceneHash ^= bk_fnv1a64(&buHash, sizeof(buHash));
+            key.backdrop = bk_fnv1a64(&buHash, sizeof(buHash));
+            sceneHash ^= key.backdrop;
             sceneHash *= 1099511628211ULL;
         }
         const BkUIInstance *uiPtr = uiBuf ? (const BkUIInstance *)uiBuf.contents : NULL;
         const BkCardInstance *cardPtr = cardBuf ? (const BkCardInstance *)cardBuf.contents : NULL;
         const BkGlyphInstance *glPtr = glyphBuf ? (const BkGlyphInstance *)glyphBuf.contents : NULL;
         for (int l = 0; l <= 2; l++) {
+            uint64_t before = sceneHash;
+            sceneHash = 14695981039346656037ULL;
             uint32_t uc = hdr->ui_layer_count[l];
             uint32_t cc = hdr->card_layer_count[l];
             uint32_t gc = hdr->glyph_layer_count[l];
@@ -174,6 +256,8 @@ static uint32_t bk_encode_frame_to_texture(
                 sceneHash ^= bk_fnv1a64(glPtr + hdr->glyph_layer_offset[l], (size_t)gc * sizeof(BkGlyphInstance));
                 sceneHash *= 1099511628211ULL;
             }
+            key.layer[l] = sceneHash;
+            sceneHash = (before ^ key.layer[l]) * 1099511628211ULL;
         }
     }
 
@@ -185,6 +269,8 @@ static uint32_t bk_encode_frame_to_texture(
                           blurMips <= eng->cachedBlurMips &&
                           eng->sceneTex != nil &&
                           eng->glassMipTex != nil);
+    key.has_background_video = hasBgVideo;
+    if (probe) bk_probe_note_scene(eng, &key, canReuseScene);
 
     if (!canReuseScene) {
         // Pass 0: Scene Capture (Backdrop + Layers 0..2 -> sceneTex)
@@ -436,6 +522,7 @@ void bk_metal_rest_layer(BkMetalEngine *eng, CAMetalLayer *layer, CGColorRef col
                 rp.colorAttachments[0].clearColor = MTLClearColorMake(c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]);
                 [[cmd renderCommandEncoderWithDescriptor:rp] endEncoding];
                 layer.presentsWithTransaction = YES;
+                g_probeTotals.gpu_submissions++;
                 [cmd commit];
                 [cmd waitUntilScheduled];
                 [drawable present];
@@ -457,6 +544,10 @@ uint32_t bk_metal_present_layer(BkMetalEngine *eng,
                                 const BkGlyphInstance *glyphs, size_t glyph_count,
                                 const BkCutoutUniforms *cutouts, size_t cutout_count) {
     if (!eng || !hdr || !layer) return 0;
+    if (bk_engine_is_hidden(eng)) {
+        g_probeTotals.presents_refused++;
+        return 0; // the host asks for a frame when the window shows again
+    }
 
     if (eng->isVolatile) {
         bk_metal_set_volatile(eng, NO);
@@ -505,6 +596,7 @@ uint32_t bk_metal_present_layer(BkMetalEngine *eng,
             if (cs) CGColorSpaceRelease(cs);
             eng->lastCpuMs = (CACurrentMediaTime() - t0) * 1000.0;
             eng->lastDrawCalls = 0u;
+            bk_probe_note_frame(eng, -1, 0u, eng->lastCpuMs);
             return 1;
         }
     }
@@ -593,6 +685,7 @@ uint32_t bk_metal_present_layer(BkMetalEngine *eng,
             eng->slotFenceVal[slot] = fenceVal;
         }
         eng->slotCmdBuf[slot] = cmdBuf;
+        g_probeTotals.gpu_submissions++;
 
 #if !TARGET_OS_IPHONE
         eng->presentPath = surface ? BK_PRESENT_STEP : BK_PRESENT_DRAWABLE;
@@ -679,6 +772,7 @@ uint32_t bk_metal_present_layer(BkMetalEngine *eng,
         double t1 = CACurrentMediaTime();
         eng->lastCpuMs = (t1 - t0) * 1000.0;
         eng->lastDrawCalls = draws;
+        bk_probe_note_frame(eng, (int)slot, draws, eng->lastCpuMs);
         double dt = t1 - eng->lastFrameTime;
         eng->lastFrameTime = t1;
         if (dt > 0.0005 && dt < 0.5) {

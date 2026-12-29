@@ -42,7 +42,9 @@ void bk_timer_schedule(uint64_t handle, uint32_t timer_id, uint32_t delay_ms) {
         if (!src) return;
         g_bk_mac_timers[key] = src;
         uint64_t ns = (uint64_t)delay_ms * NSEC_PER_MSEC;
-        dispatch_source_set_timer(src, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns), DISPATCH_TIME_FOREVER, 1u * NSEC_PER_MSEC);
+        // A tenth late at most, and never more than anyone notices, so that macOS can wake the Mac once for several timers
+        uint64_t leeway = MIN(ns / 10u, 50u * NSEC_PER_MSEC);
+        dispatch_source_set_timer(src, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns), DISPATCH_TIME_FOREVER, leeway);
         dispatch_source_set_event_handler(src, ^{
             if (g_bk_mac_timers[key] != src) return;
             [g_bk_mac_timers removeObjectForKey:key];

@@ -1,4 +1,7 @@
 
+#define BK_GPU_PROBE_IMPLEMENTATION
+#include "bk_gpu_probe.h"
+
 // ----------------------------------------------------------------------------
 // Lifecycle
 // ----------------------------------------------------------------------------
@@ -54,6 +57,7 @@ BkMetalEngine *bk_metal_create(CAMetalLayer *layer, BOOL headless) {
     }
 
     bk_atlas_init(eng);
+    bk_probe_open(eng);
     return eng;
 }
 
@@ -96,10 +100,12 @@ static void bk_retire_ring_slot(BkMetalEngine *eng, uint32_t slot) {
         id<MTLCommandBuffer> prev = eng->slotCmdBuf[slot];
         if (prev.status == MTLCommandBufferStatusError) {
             eng->sceneCacheValid = NO;
+            bk_probe_scene_lost(eng, BK_SCENE_GPU_ERROR);
         }
         if (prev.GPUEndTime > prev.GPUStartTime) {
             eng->lastGpuMs = (prev.GPUEndTime - prev.GPUStartTime) * 1000.0;
             eng->lastGpuValid = YES;
+            bk_probe_note_gpu(eng, slot, eng->lastGpuMs);
         }
         eng->slotCmdBuf[slot] = nil;
     }
@@ -123,6 +129,7 @@ void bk_metal_destroy(BkMetalEngine *eng) {
         eng->cardRing[i] = nil;
         eng->glyphRing[i] = nil;
     }
+    bk_probe_close(eng);
     bk_atlas_destroy(&eng->atlas);
     eng->sceneTex = nil;
     eng->glassMipTex = nil;
@@ -159,8 +166,41 @@ void bk_metal_destroy(BkMetalEngine *eng) {
     free(eng);
 }
 
+static void bk_drop_offscreen_targets(BkMetalEngine *eng) {
+    eng->sceneTex = nil;
+    eng->glassMipTex = nil;
+    for (int i = 0; i < 6; i++) eng->glassMipViews[i] = nil;
+}
+
+/// Nobody sees the window, so its memory stays up for grabs. The app may still lay out a frame, or take a picture of the
+/// window: glyphs that macOS took meanwhile have to leave the atlas before new lines point at them.
+static void bk_forget_purged_glyphs(BkMetalEngine *eng) {
+    BkAtlas *a = &eng->atlas;
+    if (a->monoTex && [a->monoTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty) {
+        bk_atlas_clear_mono(eng->device, a);
+        [a->monoTex setPurgeableState:MTLPurgeableStateVolatile];
+    }
+    if (a->colorTex && [a->colorTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty) {
+        bk_atlas_clear_color(eng->device, a);
+        [a->colorTex setPurgeableState:MTLPurgeableStateVolatile];
+    }
+}
+
+static void bk_apply_volatile(BkMetalEngine *eng, BOOL make_volatile);
+
 void bk_metal_set_volatile(BkMetalEngine *eng, BOOL make_volatile) {
     if (!eng || eng->isVolatile == make_volatile) return;
+    if (!make_volatile && bk_engine_is_hidden(eng)) {
+        g_probeTotals.wakes_refused++;
+        bk_forget_purged_glyphs(eng);
+        return;
+    }
+    bk_apply_volatile(eng, make_volatile);
+}
+
+static void bk_apply_volatile(BkMetalEngine *eng, BOOL make_volatile) {
+    if (eng->isVolatile == make_volatile) return;
+    if (!make_volatile) g_probeTotals.wakes++;
     if (make_volatile) {
         // Ensure GPU is done sampling textures before marking them volatile, and let go of the frames that hold them
         for (uint32_t i = 0; i < BK_RING_SLOTS; i++) {
@@ -168,7 +208,10 @@ void bk_metal_set_volatile(BkMetalEngine *eng, BOOL make_volatile) {
         }
     }
     eng->isVolatile = make_volatile;
-    if (make_volatile) eng->sceneCacheValid = NO;
+    if (make_volatile) {
+        eng->sceneCacheValid = NO;
+        bk_probe_scene_lost(eng, BK_SCENE_VOLATILE);
+    }
 #if !TARGET_OS_IPHONE
     for (CAMetalLayer *layer in eng->layerBuffers) {
         BKLayerBuffers *b = [eng->layerBuffers objectForKey:layer];
@@ -180,21 +223,21 @@ void bk_metal_set_volatile(BkMetalEngine *eng, BOOL make_volatile) {
 #endif
     MTLPurgeableState st = make_volatile ? MTLPurgeableStateVolatile : MTLPurgeableStateNonVolatile;
     if (eng->sceneTex) {
-        if ([eng->sceneTex setPurgeableState:st] == MTLPurgeableStateEmpty && !make_volatile) {
-            eng->sceneTex = nil;
-            eng->glassMipTex = nil;
-        }
+        if ([eng->sceneTex setPurgeableState:st] == MTLPurgeableStateEmpty && !make_volatile) bk_drop_offscreen_targets(eng);
     }
     if (eng->glassMipTex) {
-        if ([eng->glassMipTex setPurgeableState:st] == MTLPurgeableStateEmpty && !make_volatile) {
-            eng->sceneTex = nil;
-            eng->glassMipTex = nil;
-        }
+        if ([eng->glassMipTex setPurgeableState:st] == MTLPurgeableStateEmpty && !make_volatile) bk_drop_offscreen_targets(eng);
     }
     for (int p = 0; p < 2; p++) {
 #if TARGET_OS_IPHONE
         // The next swipe may still take a picture of a row of the last frame.
-        for (id<MTLTexture> tex in eng->atlas.fullTex[p]) [tex setPurgeableState:st];
+        NSMutableArray<id<MTLTexture>> *full = eng->atlas.fullTex[p];
+        NSUInteger lost = 0;
+        for (NSUInteger i = 0; i < full.count; i++) {
+            if ([full[i] setPurgeableState:st] == MTLPurgeableStateEmpty && !make_volatile) lost = i + 1;
+        }
+        // Lines count these from the newest back, so those before an empty one go with it.
+        if (lost > 0) [full removeObjectsInRange:NSMakeRange(0, lost)];
 #else
         [eng->atlas.fullTex[p] removeAllObjects];
 #endif
@@ -232,22 +275,23 @@ void bk_metal_reclaim_memory(BkMetalEngine *eng) {
     if (!eng) return;
     bk_wrap_clear_layouts();
     // Wait for any in-flight command buffers before dropping scratch render targets
-    for (int i = 0; i < BK_RING_SLOTS; i++) {
+    for (uint32_t i = 0; i < BK_RING_SLOTS; i++) {
         id<MTLCommandBuffer> cb = eng->slotCmdBuf[i];
         if (cb && cb.status < MTLCommandBufferStatusCompleted) {
             [cb waitUntilCompleted];
         }
-        eng->slotCmdBuf[i] = nil;
+        // With them go the pictures and video frames that were let go while a frame still showed them
+        bk_retire_ring_slot(eng, i);
     }
-    eng->sceneTex = nil;
-    eng->glassMipTex = nil;
-    for (int i = 0; i < 6; i++) eng->glassMipViews[i] = nil;
+    if (eng->videoTexCache) CVMetalTextureCacheFlush(eng->videoTexCache, 0);
+    bk_drop_offscreen_targets(eng);
     eng->benchDstTex = nil;
     eng->bucketW = 0;
     eng->bucketH = 0;
     eng->benchDstW = 0;
     eng->benchDstH = 0;
     eng->sceneCacheValid = NO;
+    bk_probe_scene_lost(eng, BK_SCENE_RECLAIMED);
     bk_metal_set_volatile(eng, YES);
 }
 

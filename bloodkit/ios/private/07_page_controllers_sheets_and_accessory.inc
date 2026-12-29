@@ -95,6 +95,10 @@
 #endif
 @end
 
+@interface BKIOSCanvasView (ScrollEdges)
+- (UIScrollView *)bkEdgeScroll;
+@end
+
 @interface BKIOSNavPageViewController : UIViewController
 @property (nonatomic, strong) UIView *bkSnapshot;
 @property (nonatomic, assign) uint32_t bkLevelIndex;
@@ -109,6 +113,9 @@
 @end
 
 @implementation BKIOSNavPageViewController
+- (UIScrollView *)contentScrollViewForEdge:(NSDirectionalRectEdge)edge {
+    return [(_bkSurfaceCanvas ?: _bkCanvasView) bkEdgeScroll] ?: [super contentScrollViewForEdge:edge];
+}
 - (void)preserveCanvas:(UIView *)canvas {
     if (canvas.superview != self.view || _bkSnapshot) return;
     _bkSnapshot = [canvas snapshotViewAfterScreenUpdates:NO];
@@ -306,6 +313,9 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 @end
 
 @implementation BKIOSHostedTabSlotVC
+- (UIScrollView *)contentScrollViewForEdge:(NSDirectionalRectEdge)edge {
+    return [_bkTabNavController.topViewController contentScrollViewForEdge:edge] ?: [super contentScrollViewForEdge:edge];
+}
 - (void)loadView {
     CGRect f = (_bkCanvasView && _bkCanvasView.bounds.size.width > 1.0) ? _bkCanvasView.bounds : CGRectMake(0, 0, 393, 852);
     UIView *v = [[UIView alloc] initWithFrame:f];
@@ -658,6 +668,13 @@ static void bk_now_lift(UIPanGestureRecognizer *g);
          buttonTint:(UIColor *)btnTint;
 @end
 
+static void bk_large_content(UIView *view, NSString *title, UIImage *image) {
+    view.showsLargeContentViewer = YES;
+    view.largeContentTitle = title.length ? title : @"Action";
+    view.largeContentImage = image;
+    view.scalesLargeContentImage = YES;
+}
+
 @implementation BKIOSAccessoryContentView
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -713,6 +730,10 @@ static void bk_now_lift(UIPanGestureRecognizer *g);
     _btn2 = [UIButton buttonWithType:UIButtonTypeSystem];
     [_btn2 addTarget:self action:@selector(onBtn2Tap) forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:_btn2];
+    [self addInteraction:[UILargeContentViewerInteraction new]];
+    bk_large_content(self, @"Now Playing", nil);
+    bk_large_content(_btn1, @"Play", nil);
+    bk_large_content(_btn2, @"Next", nil);
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onBodyTap)];
     tap.delegate = self;
@@ -726,6 +747,7 @@ static void bk_now_lift(UIPanGestureRecognizer *g);
     [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class] withAction:@selector(textSizeChanged)];
 #if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
     if (@available(iOS 26.0, *)) {
+        _isInlineEnv = self.traitCollection.tabAccessoryEnvironment == UITabAccessoryEnvironmentInline;
         __weak typeof(self) weakSelf = self;
         [self registerForTraitChanges:@[UITraitTabAccessoryEnvironment.class]
                           withHandler:^(__kindof id<UITraitEnvironment> te, UITraitCollection *prev) {
@@ -854,6 +876,9 @@ static void bk_now_lift(UIPanGestureRecognizer *g);
         _btn2.accessibilityLabel = nil;
         _btn2.hidden = YES;
     }
+    bk_large_content(self, _titleLabel.text.length ? _titleLabel.text : @"Now Playing", _artworkView.image ?: _placeholderView.image);
+    bk_large_content(_btn1, l1 ?: _btn1.currentImage.accessibilityLabel ?: s1, _btn1.currentImage);
+    bk_large_content(_btn2, l2 ?: _btn2.currentImage.accessibilityLabel ?: s2, _btn2.currentImage);
     [self textSizeChanged];
 }
 

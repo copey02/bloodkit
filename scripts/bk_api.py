@@ -24,6 +24,8 @@ TextAreaOptions UiFindHit UiInspectorLimits UiLayoutCache UiLayoutCacheEntry UiL
 UiMdStreamState UiMenuAnchor UiStyleRun UiTextBlock UiTextBox UiTextBuilder UiTextCopy
 UiTextLayout UiTextLine UiTextLink UiTextPos UiTextSizing UiTextSpan UiUndoEntry
 UiUndoOutcome UiUndoStore
+Derived FieldError HlDoc HlFind HlLang HlLexer HlLine HlTok ThumbHashImage
+UiEmptyKind UiSel UiTextQuad UiTextViewport
 """.split()
 FUNCTIONS = set("""
 fnv1a_u32 ui_audit_app ui_audit_frame ui_audit_inputs ui_audit_plan
@@ -44,6 +46,11 @@ ui_mac_inspector_limits ui_menu_action_id ui_native_text_event_flags ui_open_men
 ui_parse_dropped_paths ui_picture_paths_pack ui_platform_symbol ui_text_find
 ui_text_layout_plain ui_text_line_at ui_text_line_range ui_text_measure_approx
 ui_text_plain_range ui_text_pos_at ui_text_quads ui_text_query_fold ui_text_visible_span_count
+all_valid ctx_value_font email error_for first_error hl_lang_table hl_layout_line hl_scan_line
+min_length required submit_or_show thumbhash_aspect thumbhash_average thumbhash_decode
+ui_audit_contrast_profiles ui_audit_craft_app ui_audit_craft_form ui_audit_craft_plan
+ui_audit_craft_rules ui_audit_craft_split ui_fold_match ui_grapheme_ceil ui_grapheme_floor
+ui_line_for_plain ui_sel_line_range ui_sel_word_range ui_text_sel_rects
 """.split())
 
 

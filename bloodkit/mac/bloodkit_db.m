@@ -12,18 +12,27 @@
 #include <string.h>
 #include <limits.h>
 #include <strings.h>
+#include <stdatomic.h>
 #include "bloodkit_db_abi.h"
 
 #define BK_DB_MAGIC 0x424B4442u
 #define BK_DB_APPLICATION_ID 0x424B4442u
 #define BK_DB_BLOB_MAGIC 0x424B424Cu
 #define BK_STMT_CACHE 16
+#define BK_REV_TABLES 64
 
 typedef struct {
     sqlite3_stmt *stmt;
     char *sql;
     size_t len;
+    uint64_t writes;   // revs[] slots this statement can write, triggers and cascades included
+    bool wide;         // DDL, ROLLBACK, or more tables than there are slots: every table may differ
 } BkDbStmt;
+
+typedef struct {
+    char *name;
+    uint32_t rev;
+} BkTableRev;
 
 typedef struct {
     uint32_t magic;
@@ -35,6 +44,15 @@ typedef struct {
     size_t stmt_count;
     size_t stmt_next;
     bool in_memory;
+    BkTableRev revs[BK_REV_TABLES];
+    size_t rev_count;
+    uint32_t epoch;           // replaced when any table may have changed; unique in this process
+    uint64_t dirty;           // slots written since the last flush
+    bool dirty_wide;
+    BkDbStmt *recording;      // statement being prepared, for the authorizer
+    const char *hook_table;   // last table the update hook saw
+    sqlite3_stmt *version_stmt;
+    int64_t data_version;
 } BkDb;
 
 typedef struct {
@@ -163,6 +181,79 @@ static void bb_patch_u32(BkBuf *b, size_t at, uint32_t v) {
     b->p[at + 3u] = (uint8_t)((v >> 24) & 255u);
 }
 
+// ----------------------------------------------------------------------------
+// Table revisions: which tables changed, known without running SQL
+// ----------------------------------------------------------------------------
+
+static uint32_t next_epoch(void) {
+    static _Atomic uint32_t epoch = 0u;
+    return atomic_fetch_add_explicit(&epoch, 1u, memory_order_relaxed) + 1u;
+}
+
+/// Slot for a table name, added when new; -1 when all are taken.
+static int rev_slot(BkDb *d, const char *name) {
+    for (size_t i = 0; i < d->rev_count; i++) {
+        if (strcasecmp(d->revs[i].name, name) == 0) return (int)i;
+    }
+    if (d->rev_count == BK_REV_TABLES) return -1;
+    char *copy = dup_cstr(name);
+    if (!copy) return -1;
+    d->revs[d->rev_count] = (BkTableRev){ copy, 0u };
+    return (int)d->rev_count++;
+}
+
+static void note_write(BkDb *d, const char *table) {
+    if (!table || strncasecmp(table, "sqlite_", 7u) == 0) return;
+    int slot = rev_slot(d, table);
+    uint64_t bit = slot < 0 ? 0u : (uint64_t)1u << slot;
+    if (d->recording) {
+        d->recording->writes |= bit;
+        if (slot < 0) d->recording->wide = true;
+    } else {
+        d->dirty |= bit;
+        if (slot < 0) d->dirty_wide = true;
+    }
+}
+
+/// SQLite calls this while compiling a statement, once per table it can write. Unlike the update hook that covers
+/// `DELETE FROM t` without a WHERE, WITHOUT ROWID tables and rows REPLACE removes. It never refuses anything.
+static int db_authorize(void *ctx, int action, const char *a, const char *b, const char *schema, const char *trigger) {
+    (void)b; (void)schema; (void)trigger;
+    BkDb *d = (BkDb *)ctx;
+    if (action == SQLITE_INSERT || action == SQLITE_UPDATE || action == SQLITE_DELETE) {
+        note_write(d, a);
+    } else if (d->recording
+               && ((action >= SQLITE_CREATE_INDEX && action <= SQLITE_CREATE_VIEW)
+                   || (action >= SQLITE_DROP_INDEX && action <= SQLITE_DROP_VIEW)
+                   || action == SQLITE_ALTER_TABLE || action == SQLITE_ATTACH || action == SQLITE_DETACH
+                   || action == SQLITE_CREATE_VTABLE || action == SQLITE_DROP_VTABLE
+                   || ((action == SQLITE_TRANSACTION || action == SQLITE_SAVEPOINT) && a && strcmp(a, "ROLLBACK") == 0))) {
+        d->recording->wide = true;
+    }
+    return SQLITE_OK;
+}
+
+/// Rows written by SQL this file didn't prepare itself, such as an undo changeset.
+static void db_update_hook(void *ctx, int op, const char *schema, const char *table, sqlite3_int64 rowid) {
+    (void)op; (void)schema; (void)rowid;
+    BkDb *d = (BkDb *)ctx;
+    if (table == d->hook_table) return;
+    d->hook_table = table;
+    note_write(d, table);
+}
+
+/// Marks what `st` wrote, if it changed any rows since `before`.
+static void note_step(BkDb *d, const BkDbStmt *st, int64_t before) {
+    if (st->wide) d->dirty_wide = true;
+    else if (sqlite3_total_changes64(d->db) != before) d->dirty |= st->writes;
+}
+
+static void rev_discard(BkDb *d) {
+    d->dirty = 0u;
+    d->dirty_wide = false;
+    d->hook_table = NULL;
+}
+
 static bool exec_sql(BkDb *d, const char *sql) {
     char *msg = NULL;
     int rc = sqlite3_exec(d->db, sql, NULL, NULL, &msg);
@@ -203,27 +294,52 @@ static void db_stmt_cache_clear(BkDb *d) {
         d->stmts[i].stmt = NULL;
         d->stmts[i].sql = NULL;
         d->stmts[i].len = 0u;
+        d->stmts[i].writes = 0u;
+        d->stmts[i].wide = false;
     }
     d->stmt_count = 0u;
     d->stmt_next = 0u;
 }
 
+/// Publishes the marks as new revisions. Call it once the writes are committed.
+static void rev_flush(BkDb *d) {
+    if (d->dirty_wide) {
+        d->epoch = next_epoch();
+        // The schema may have changed, and with it which tables a cached statement's triggers write.
+        db_stmt_cache_clear(d);
+    } else {
+        for (size_t i = 0; i < d->rev_count; i++) {
+            if ((d->dirty >> i) & 1u) d->revs[i].rev++;
+        }
+    }
+    rev_discard(d);
+}
+
+/// Reads PRAGMA data_version, which moves when another connection commits. -1 on error.
+static int64_t read_data_version(BkDb *d) {
+    if (!d->version_stmt && sqlite3_prepare_v2(d->db, "PRAGMA data_version;", -1, &d->version_stmt, NULL) != SQLITE_OK) return -1;
+    int64_t v = sqlite3_step(d->version_stmt) == SQLITE_ROW ? sqlite3_column_int64(d->version_stmt, 0) : -1;
+    sqlite3_reset(d->version_stmt);
+    return v;
+}
+
 static void db_destroy(BkDb *d) {
     if (!d) return;
     db_stmt_cache_clear(d);
+    if (d->version_stmt) sqlite3_finalize(d->version_stmt);
     if (d->db) sqlite3_close_v2(d->db);
+    for (size_t i = 0; i < d->rev_count; i++) free(d->revs[i].name);
     for (size_t i = 0; i < d->table_count; i++) free(d->tables[i]);
     free(d->tables);
     d->magic = 0u;
     free(d);
 }
 
-static sqlite3_stmt *db_stmt_get(BkDb *d, const uint8_t *sql, size_t len) {
+static BkDbStmt *db_stmt_get(BkDb *d, const uint8_t *sql, size_t len) {
     for (size_t i = 0; i < d->stmt_count; i++) {
         if (d->stmts[i].len == len && (len == 0u || memcmp(d->stmts[i].sql, sql, len) == 0)) {
-            sqlite3_stmt *st = d->stmts[i].stmt;
-            sqlite3_reset(st);
-            return st;
+            sqlite3_reset(d->stmts[i].stmt);
+            return &d->stmts[i];
         }
     }
     if (len > (size_t)INT_MAX) {
@@ -239,7 +355,10 @@ static sqlite3_stmt *db_stmt_get(BkDb *d, const uint8_t *sql, size_t len) {
     copy[len] = 0;
     sqlite3_stmt *st = NULL;
     const char *tail = NULL;
+    BkDbStmt rec = { .sql = copy, .len = len };
+    d->recording = &rec;
     int rc = sqlite3_prepare_v2(d->db, copy, (int)len, &st, &tail);
+    d->recording = NULL;
     if (rc != SQLITE_OK) {
         db_set_err(d, "prepare: %s", sqlite3_errmsg(d->db));
         free(copy);
@@ -268,10 +387,9 @@ static sqlite3_stmt *db_stmt_get(BkDb *d, const uint8_t *sql, size_t len) {
         sqlite3_finalize(d->stmts[slot].stmt);
         free(d->stmts[slot].sql);
     }
-    d->stmts[slot].stmt = st;
-    d->stmts[slot].sql = copy;
-    d->stmts[slot].len = len;
-    return st;
+    rec.stmt = st;
+    d->stmts[slot] = rec;
+    return &d->stmts[slot];
 }
 
 static bool bind_args(BkDb *d, sqlite3_stmt *st, const uint8_t *args, size_t args_len) {
@@ -438,6 +556,8 @@ uint32_t bk_db_open(
     }
     sqlite3_extended_result_codes(d->db, 1);
     sqlite3_busy_timeout(d->db, 5000);
+    sqlite3_set_authorizer(d->db, db_authorize, d);
+    sqlite3_update_hook(d->db, db_update_hook, d);
 
 #if TARGET_OS_IPHONE
     if (!memory) {
@@ -565,6 +685,10 @@ uint32_t bk_db_open(
         }
     }
 
+    rev_discard(d);   // migrations are part of what a new connection starts from
+    d->epoch = next_epoch();
+    d->data_version = read_data_version(d);
+
     free(cpath);
     free(dir);
     *out_handle = (uint64_t)(uintptr_t)d;
@@ -586,6 +710,31 @@ void bk_db_close(uint64_t handle) {
     BkDb *d = db_from_handle(handle);
     if (!d) return;
     db_destroy(d);
+}
+
+uint64_t bk_db_table_rev(uint64_t handle, const uint8_t *table, size_t table_len) {
+    BkDb *d = db_from_handle(handle);
+    if (!d) return 0u;
+    uint32_t rev = 0u;
+    for (size_t i = 0; i < d->rev_count; i++) {
+        const char *name = d->revs[i].name;
+        if (strlen(name) == table_len && strncasecmp(name, (const char *)table, table_len) == 0) {
+            rev = d->revs[i].rev;
+            break;
+        }
+    }
+    return ((uint64_t)d->epoch << 32) | rev;
+}
+
+uint32_t bk_db_poll(uint64_t handle) {
+    BkDb *d = db_from_handle(handle);
+    if (!d) return 0u;
+    int64_t v = read_data_version(d);
+    if (v < 0 || v == d->data_version) return 0u;
+    d->data_version = v;
+    d->dirty_wide = true;
+    rev_flush(d);
+    return 1u;
 }
 
 uint32_t bk_db_last_error(uint64_t handle, uint8_t *out_buf, size_t cap) {
@@ -611,13 +760,26 @@ uint32_t bk_db_exec(
     BkDb *d = db_from_handle(handle);
     if (!d) return BK_DB_ERR;
     d->last_err[0] = 0;
-    sqlite3_stmt *st = db_stmt_get(d, sql, sql_len);
-    if (!st) return BK_DB_ERR;
+    BkDbStmt *ds = db_stmt_get(d, sql, sql_len);
+    if (!ds) return BK_DB_ERR;
+    sqlite3_stmt *st = ds->stmt;
     if (!bind_args(d, st, args, args_len)) {
         sqlite3_reset(st);
         return BK_DB_ERR;
     }
-    if (!step_stmt(d, st, "exec")) return BK_DB_ERR;
+    int64_t before = sqlite3_total_changes64(d->db);
+    bool ok = step_stmt(d, st, "exec");
+    // Ends the statement: a RETURNING row left pending would hold the write open.
+    if (ok && sqlite3_reset(st) != SQLITE_OK) {
+        db_set_sqlite_err(d, "exec");
+        ok = false;
+    }
+    if (!ok) {
+        rev_discard(d);
+        return BK_DB_ERR;
+    }
+    note_step(d, ds, before);
+    rev_flush(d);
     return BK_DB_OK;
 }
 
@@ -669,13 +831,15 @@ uint32_t bk_db_tx(
             db_set_err(d, "malformed transaction statement %u", (unsigned)i);
             goto fail;
         }
-        sqlite3_stmt *st = db_stmt_get(d, sql, sql_len);
-        if (!st) goto fail;
-        if (!bind_args(d, st, args, args_len)) {
-            sqlite3_reset(st);
+        BkDbStmt *ds = db_stmt_get(d, sql, sql_len);
+        if (!ds) goto fail;
+        if (!bind_args(d, ds->stmt, args, args_len)) {
+            sqlite3_reset(ds->stmt);
             goto fail;
         }
-        if (!step_stmt(d, st, "tx")) goto fail;
+        int64_t before = sqlite3_total_changes64(d->db);
+        if (!step_stmt(d, ds->stmt, "tx")) goto fail;
+        note_step(d, ds, before);
     }
     if (r.off != r.len) {
         db_set_err(d, "trailing bytes in transaction blob");
@@ -683,6 +847,7 @@ uint32_t bk_db_tx(
     }
     if (!exec_sql(d, "COMMIT;")) goto fail;
     in_tx = false;
+    rev_flush(d);
     if (sess) {
         int n = 0;
         void *blob = NULL;
@@ -723,6 +888,7 @@ uint32_t bk_db_tx(
 fail:
     if (in_tx) (void)exec_sql(d, "ROLLBACK;");
     if (sess) sqlite3session_delete(sess);
+    rev_discard(d);
     return BK_DB_ERR;
 }
 
@@ -741,12 +907,14 @@ uint64_t bk_db_query(
     BkDb *d = db_from_handle(handle);
     if (!d) return 0u;
     d->last_err[0] = 0;
-    sqlite3_stmt *st = db_stmt_get(d, sql, sql_len);
-    if (!st) return 0u;
+    BkDbStmt *ds = db_stmt_get(d, sql, sql_len);
+    if (!ds) return 0u;
+    sqlite3_stmt *st = ds->stmt;
     if (!bind_args(d, st, args, args_len)) {
         sqlite3_reset(st);
         return 0u;
     }
+    int64_t before = sqlite3_total_changes64(d->db);
     int ncols = sqlite3_column_count(st);
     BkBuf buf = { NULL, 0u, 0u };
     bool ok = bb_u32(&buf, (uint32_t)ncols);
@@ -796,6 +964,9 @@ uint64_t bk_db_query(
         }
     }
     sqlite3_reset(st);
+    // INSERT ... RETURNING and friends write too.
+    note_step(d, ds, before);
+    rev_flush(d);
     if (!ok) {
         free(buf.p);
         return 0u;
@@ -948,11 +1119,14 @@ uint32_t bk_db_apply(
     if (ok) {
         if (!exec_sql(d, "COMMIT;")) {
             (void)exec_sql(d, "ROLLBACK;");
+            rev_discard(d);
             return BK_DB_ERR;
         }
+        rev_flush(d);   // marked by the authorizer and the update hook as the changesets went in
         return BK_DB_OK;
     }
     (void)exec_sql(d, "ROLLBACK;");
+    rev_discard(d);
     return status;
 }
 

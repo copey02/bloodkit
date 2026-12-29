@@ -497,6 +497,16 @@ static __weak BKIOSNowPlayingView *g_now_view;
     _note.hidden = YES;
     [_note addTarget:self action:@selector(tapNote) forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:_note];
+    [self addInteraction:[UILargeContentViewerInteraction new]];
+    bk_large_content(self, @"Now Playing", nil);
+    bk_large_content(_grabber, @"Close", [UIImage systemImageNamed:@"chevron.down"]);
+    bk_large_content(_subtitle, @"Artist", nil);
+    bk_large_content(_more, @"More", [UIImage systemImageNamed:@"ellipsis"]);
+    bk_large_content(_back, @"Previous", nil);
+    bk_large_content(_play, @"Play", nil);
+    bk_large_content(_forward, @"Next", nil);
+    bk_large_content(_note, @"Note", nil);
+    bk_large_content(_slider, @"Position", nil);
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pull:)];
     pan.delegate = self;
@@ -606,6 +616,11 @@ static UIFontMetrics *bk_now_metrics(UIFontTextStyle style) {
     _back.hidden = _back.symbolName.length == 0;
     [_forward setSymbol:BK_NOW_STR(forward_sym) animated:YES];
     _forward.accessibilityLabel = BK_NOW_STR(forward_label);
+    bk_large_content(self, _title.label.text.length ? _title.label.text : @"Now Playing", nil);
+    bk_large_content(_subtitle, sub.length ? sub : @"Artist", nil);
+    bk_large_content(_play, _play.accessibilityLabel, _play.glyph.image);
+    bk_large_content(_back, _back.accessibilityLabel.length ? _back.accessibilityLabel : @"Previous", _back.glyph.image);
+    bk_large_content(_forward, _forward.accessibilityLabel.length ? _forward.accessibilityLabel : @"Next", _forward.glyph.image);
     _forward.hidden = _forward.symbolName.length == 0;
     NSString *ph = BK_NOW_STR(placeholder);
     _placeholder.image = ph.length ? [UIImage systemImageNamed:ph withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:80.0 weight:UIImageSymbolWeightLight]] : nil;
@@ -723,6 +738,7 @@ static NSAttributedString *bk_now_note_cut(NSString *text, NSDictionary *look, N
     note = note ?: @"";
     button = button ?: @"";
     NSString *label = button.length ? [NSString stringWithFormat:@"%@, %@", note, button] : note;
+    bk_large_content(_note, label.length ? label : @"Note", _note.currentImage);
     if (![_note.accessibilityLabel isEqualToString:label]) _note.accessibilityLabel = label;
     BOOL show = note.length > 0;
     BOOL same = [(_noteText ?: @"") isEqualToString:note] && [(_noteButton ?: @"") isEqualToString:button];
@@ -815,6 +831,7 @@ static NSAttributedString *bk_now_note_cut(NSString *text, NSDictionary *look, N
         if (it->kind == BK_NOW_KIND_MORE) {
             [_more setSymbol:sym.length ? sym : @"ellipsis" animated:NO];
             _more.accessibilityLabel = label;
+            bk_large_content(_more, label.length ? label : @"More", _more.glyph.image);
             _more.menu = [self menuFor:it options:options count:optionCount strings:strings length:length];
             more = YES;
             continue;
@@ -844,6 +861,7 @@ static NSAttributedString *bk_now_note_cut(NSString *text, NSDictionary *look, N
             b.showsMenuAsPrimaryAction = menu;
             v = b;
         }
+        bk_large_content(v, label.length ? label : (text.length ? text : sym), sym.length ? [UIImage systemImageNamed:sym] : nil);
         v.tag = (NSInteger)it->id;
         [views addObject:v];
     }
@@ -895,6 +913,7 @@ static NSAttributedString *bk_now_note_cut(NSString *text, NSDictionary *look, N
     _loud = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"speaker.wave.3.fill" withConfiguration:sc]];
     for (UIView *v in @[_quiet, _loud]) { v.tintColor = [UIColor colorWithWhite:1.0 alpha:0.62]; v.contentMode = UIViewContentModeCenter; [_volumeRow addSubview:v]; }
     [_volumeRow addSubview:_volume];
+    bk_large_content(_volume, @"Volume", [UIImage systemImageNamed:@"speaker.wave.2"]);
 }
 
 // --- Artwork and its colours ---

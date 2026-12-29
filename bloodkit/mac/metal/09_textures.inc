@@ -32,6 +32,7 @@ static uint32_t bk_metal_alloc_texture_slot(BkMetalEngine *eng, id<MTLTexture> t
             eng->textureAllocCursor = (idx + 1u) % BK_MAX_TEXTURES;
             eng->textureVersion++;
             eng->sceneCacheValid = NO;
+            bk_probe_scene_lost(eng, BK_SCENE_TEXTURE_ADDED);
             return idx + 1u;
         }
     }
@@ -224,11 +225,10 @@ static id<MTLTexture> bk_metal_decode_cgimagesource_to_texture(id<MTLDevice> dev
         (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
         (__bridge id)kCGImageSourceCreateThumbnailWithTransform: @YES,
         (__bridge id)kCGImageSourceThumbnailMaxPixelSize: @(effMax),
-        (__bridge id)kCGImageSourceShouldCacheImmediately: @NO,
+        (__bridge id)kCGImageSourceShouldCacheImmediately: @YES, // here, on the decode queue
     };
     CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
-    if (!img) img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
-    if (!img) return nil;
+    if (!img) return nil; // never the whole picture instead: one photo takes 50 to 200 MB
 
     uint32_t w = (uint32_t)CGImageGetWidth(img);
     uint32_t h = (uint32_t)CGImageGetHeight(img);
@@ -320,17 +320,33 @@ static BkJpegState bk_jpeg_state(const uint8_t *bytes, size_t len) {
     return BK_JPEG_BAD;
 }
 
-/// Whether the last block of a JPEG is the plain grey that ImageIO puts where data is missing.
+/// The bytes stay ours: ImageIO keeps no decoded copy of a picture that becomes a texture anyway.
+static CGImageSourceRef bk_image_source(NSData *data) {
+    NSDictionary *opts = @{(__bridge id)kCGImageSourceShouldCache: @NO};
+    return CGImageSourceCreateWithData((__bridge CFDataRef)data, (__bridge CFDictionaryRef)opts);
+}
+
+/// Whether a JPEG ends in the plain grey that ImageIO puts where data is missing. An eighth of the size gives each 8 x 8
+/// block one pixel, which the decoder reads straight from the file: a photo of 12 MP takes under 1 MB, not 48.
 static BOOL bk_jpeg_lacks_its_end(NSData *data) {
-    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-    CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, NULL) : NULL;
-    if (src) CFRelease(src);
+    CGImageSourceRef src = bk_image_source(data);
+    if (!src) return YES;
+    NSDictionary *p = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+    double side = fmax([p[(__bridge id)kCGImagePropertyPixelWidth] doubleValue], [p[(__bridge id)kCGImagePropertyPixelHeight] doubleValue]);
+    NSDictionary *opts = @{
+        (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge id)kCGImageSourceThumbnailMaxPixelSize: @(fmax(8.0, ceil(side / 8.0))),
+        (__bridge id)kCGImageSourceShouldCacheImmediately: @YES,
+    };
+    CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
     if (!img) return YES;
+    // The last 2 x 2 blocks: what one unit of a photo with halved colour holds. A single grey one can be the picture itself.
     size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
-    size_t bw = (w - 1) % 8 + 1, bh = (h - 1) % 8 + 1;
-    uint8_t px[8 * 8 * 4] = {0};
+    size_t bw = w < 2 ? w : 2, bh = h < 2 ? h : 2;
+    uint8_t px[2 * 2 * 4] = {0};
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef cg = CGBitmapContextCreate(px, bw, bh, 8, 8 * 4, cs, kCGBitmapByteOrder32Big | (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+    CGContextRef cg = CGBitmapContextCreate(px, bw, bh, 8, 2 * 4, cs, kCGBitmapByteOrder32Big | (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
     CGColorSpaceRelease(cs);
     BOOL grey = cg != NULL;
     if (cg) {
@@ -340,7 +356,7 @@ static BOOL bk_jpeg_lacks_its_end(NSData *data) {
     CGImageRelease(img);
     for (size_t y = 0; y < bh; y++) {
         for (size_t i = 0; i < bw * 4; i++) {
-            if (i % 4 != 3 && abs((int)px[y * 32 + i] - 128) > 2) grey = NO;
+            if (i % 4 != 3 && abs((int)px[y * 8 + i] - 128) > 2) grey = NO;
         }
     }
     return grey;
@@ -373,7 +389,7 @@ static id<MTLTexture> bk_metal_decode_file_to_texture(id<MTLDevice> dev, NSStrin
         if (!mapped || mapped.length < 4) return nil;
         mapped = bk_complete_image_data(mapped);
         if (!mapped) return nil;
-        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)mapped, NULL);
+        CGImageSourceRef src = bk_image_source(mapped);
         if (!src) return nil;
         id<MTLTexture> tex = bk_metal_decode_cgimagesource_to_texture(dev, src, max_px, out_w, out_h, out_avg_rgb);
         CFRelease(src);
@@ -389,7 +405,7 @@ static id<MTLTexture> bk_metal_decode_data_to_texture(id<MTLDevice> dev, NSData 
     @autoreleasepool {
         data = bk_complete_image_data(data);
         if (!data) return nil;
-        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        CGImageSourceRef src = bk_image_source(data);
         if (!src) return nil;
         id<MTLTexture> tex = bk_metal_decode_cgimagesource_to_texture(dev, src, max_px, out_w, out_h, out_avg_rgb);
         CFRelease(src);

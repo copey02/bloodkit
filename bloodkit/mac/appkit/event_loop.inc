@@ -26,17 +26,29 @@ static uint32_t bk_slot_take_events(BkWindowSlot *slot, BkEvent *out, size_t max
 
 static double bk_poll_wait(BkWindowSlot *only, BOOL queued, uint32_t wait_ms) {
     if (queued) return 0.0;
-    if (wait_ms > 0) return (double)wait_ms / 1000.0;
+    BOOL windows = NO, seen = NO, held = NO, waits = NO, blood = YES;
     for (int i = 0; i < BK_MAX_WINDOWS; i++) {
         BkWindowSlot *s = &g_slots[i];
-        if (s->in_use && !s->is_headless && (!only || s == only) && [s->canvas waitsForRefresh]) return 0.025; // in case the link stops
+        if (!s->in_use || s->is_headless || (only && s != only)) continue;
+        windows = YES;
+        if (!s->live_app_handle) blood = NO;
+        if (!s->live_app_handle || ![s->canvas nobodySees]) seen = YES;
+        if (s->canvas.isPacingHeld) held = YES;
+        if ([s->canvas waitsForRefresh]) waits = YES;
     }
-    return 0.0;
+    // Something moves, but in no window that shows. No refresh holds the app back there, and it would draw as fast as it can.
+    if (wait_ms <= 16 && windows && !seen) return 0.25;
+    if (wait_ms == UINT32_MAX) return held || waits ? 2.0 : INFINITY;
+    // The declarative loop asks for two seconds when nothing is due, and does nothing when they are over: whatever happens
+    // wakes it with an event. Half a turn a second of that, and what AppKit does after each, is all that an app at rest costs.
+    if (wait_ms == 2000 && !only && blood && windows && !held && !waits) return 60.0;
+    if (wait_ms > 0) return (double)wait_ms / 1000.0;
+    return waits ? 0.025 : 0.0; // in case the link stops
 }
 
 static void bk_poll_appkit(BkWindowSlot *only, BOOL queued, uint32_t wait_ms) {
     double wait = bk_poll_wait(only, queued, wait_ms);
-    NSDate *until = wait > 0.0 ? [NSDate dateWithTimeIntervalSinceNow:wait] : [NSDate distantPast];
+    NSDate *until = isinf(wait) ? NSDate.distantFuture : wait > 0.0 ? [NSDate dateWithTimeIntervalSinceNow:wait] : NSDate.distantPast;
     BkWindowSlot *previous = g_poll_window;
     BOOL wasWaiting = g_poll_waiting;
     g_poll_window = only;
@@ -53,6 +65,13 @@ static void bk_session_anchor_if_needed(void) {
     if (g_session_t0 <= 0.0) g_session_t0 = CACurrentMediaTime();
 }
 
+/// Without AppKit's loop: at most a frame for an app that would wait until something happens, as nothing may.
+static void bk_poll_run_loop(BOOL queued, uint32_t wait_ms) {
+    if (wait_ms == UINT32_MAX) wait_ms = 16;
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, queued ? 0.0 : (double)wait_ms / 1000.0, true);
+}
+
+/// `wait_ms` is how long to wait for the first event: 0 not at all, `UINT32_MAX` for as long as it takes.
 uint32_t bk_poll_events(uint64_t handle, BkEvent *out_events, size_t max_events, uint32_t wait_ms) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot || !out_events || max_events == 0) return 0;
@@ -64,9 +83,7 @@ uint32_t bk_poll_events(uint64_t handle, BkEvent *out_events, size_t max_events,
             bk_poll_appkit(slot, bk_slot_has_ready_events(slot), wait_ms);
         }
     } else if (slot->is_headless) {
-        BOOL empty = (slot->ev_head == slot->ev_tail);
-        double sec = (empty && wait_ms > 0) ? ((double)wait_ms / 1000.0) : 0.0;
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, sec, true);
+        bk_poll_run_loop(slot->ev_head != slot->ev_tail, wait_ms);
     }
 
     if (g_live_tick_slot != slot && [slot->canvas isPacingHeld]) return 0;
@@ -84,8 +101,7 @@ uint32_t bk_app_poll_events(BkEvent *out_events, size_t max_events, uint32_t wai
             bk_poll_appkit(NULL, anyQueued, wait_ms);
         }
     } else if (!g_app_initialized) {
-        double sec = (!anyQueued && wait_ms > 0) ? ((double)wait_ms / 1000.0) : 0.0;
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, sec, true);
+        bk_poll_run_loop(anyQueued, wait_ms);
     }
 
     return bk_app_drain_events(out_events, max_events);
@@ -127,6 +143,22 @@ double bk_time_seconds(void) {
     return bk_session_now();
 }
 
+/// The accent color picked in System Settings, or nil while that is Multicolor, which leaves it to the app. macOS keeps no
+/// number for Multicolor. Graphite is the only one without a hue, unless the app brings such a color itself.
+static NSColor *bk_user_accent(void) {
+    NSColor *accent = [NSColor.controlAccentColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!accent) return nil;
+    id picked = [NSUserDefaults.standardUserDefaults objectForKey:@"AppleAccentColor"];
+    BOOL own = [picked respondsToSelector:@selector(integerValue)] && [picked integerValue] >= -1 && [picked integerValue] <= 6;
+    BOOL graphite = accent.saturationComponent < 0.15 && ![NSBundle.mainBundle objectForInfoDictionaryKey:@"NSAccentColorName"];
+    return own || graphite ? accent : nil;
+}
+
+/// The app's tint where the user leaves the color to the app.
+static NSColor *bk_effective_tint(BkWindowSlot *slot) {
+    return slot && slot->tint && !bk_user_accent() ? slot->tint : nil;
+}
+
 void bk_get_system_prefs(uint64_t handle, BkSystemPrefs *out_prefs) {
     if (!out_prefs) return;
     memset(out_prefs, 0, sizeof(*out_prefs));
@@ -159,7 +191,7 @@ void bk_get_system_prefs(uint64_t handle, BkSystemPrefs *out_prefs) {
         out_prefs->is_active           = (slot->window && slot->window.isKeyWindow) ? 1u : 0u;
         out_prefs->backing_scale       = slot->backing_scale;
 
-        NSColor *acc = slot->tint ? nil : [[NSColor controlAccentColor] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+        NSColor *acc = bk_effective_tint(slot) ? nil : [NSColor.controlAccentColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
         if (acc) {
             out_prefs->accent_r = (float)acc.redComponent;
             out_prefs->accent_g = (float)acc.greenComponent;

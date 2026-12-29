@@ -91,8 +91,10 @@ priv fn draw_items_collection(
 ) {
     let revision = data.store_revision
     d.search(mut win.search, "Search")
-    let pinned = visible_indices(data, win.search, fav_tab, 1u32)
-    let others = visible_indices(data, win.search, fav_tab, 0u32)
+    ensure_rows(data, mut win, fav_tab)
+    let rows = if fav_tab { win.fav_rows.val.clone() } else { win.rows.val.clone() }
+    let pinned = rows.pinned
+    let others = rows.others
     let total = pinned.len() + others.len()
 
     d.toolbar_button("add_${revision}", "New Item", "plus", .Plain, .OpenAdd(revision))
@@ -107,9 +109,9 @@ priv fn draw_items_collection(
     }
     if total == 0u64 {
         if win.search.len() > 0u64 {
-            d.empty_state_plain("magnifyingglass", "No Matches", "Try a different search term.")
+            d.no_results("magnifyingglass", "No Matches", "Try a different search term.")
         } else {
-            d.empty_state("tray", "No Items Yet", "Add an item to get started.", "New Item", .OpenAdd(revision))
+            d.empty_state("tray", "No Items Yet", "Items you add appear here.", "New Item", .OpenAdd(revision))
         }
         return
     }
@@ -177,11 +179,14 @@ priv fn draw_items_collection(
     }
 }
 
-priv fn detail_index(data: Data, win: Win, fav_tab: bool) -> i64 {
-    let q = ascii_lower(win.search)
-    for i in 0..win.selected.items.len() {
-        let idx = find_item_idx_by_row_id(data, win.selected.items[i])
-        if idx >= 0i64 && matches_item(data.items[idx.to_u64()], q, data.favorites_only || fav_tab) { return idx }
+// The first selected item the list shows.
+priv fn detail_index(data: Data, mut win: Win, fav_tab: bool) -> i64 {
+    ensure_rows(data, mut win, fav_tab)
+    for rid in win.selected.items {
+        if item_id_of(rid) is .Some(id) {
+            let at = if fav_tab { win.fav_rows.val.index_of.lookup(id) } else { win.rows.val.index_of.lookup(id) }
+            if at is .Some(i) { return i.to_i64() }
+        }
     }
     -1i64
 }
@@ -211,7 +216,7 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
 
     reconcile_selection(data, mut win)
     let command = !app.inputs.consumed && (app.inputs.menu_action_id != 0u32 || app.inputs.shortcut_key != "")
-    let before = if command { visible_selected_ids(data, win) } else { std.Set.new<str>() }
+    let before = if command { visible_selected_ids(data, mut win) } else { std.Set.new<str>() }
     app.active_destination(mut win.tab)
     app.nav_path(mut win.path)
 
@@ -220,17 +225,12 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     let is_ios = app.is_ios()
     let detail_changed = false
     let prefs_changed = false
-    let fav_count: u32 = 0u32
-    for i in 0..data.items.len() {
-        if data.items[i].favorite { fav_count = fav_count + 1u32 }
-    }
 
     app.destination("items", "Items", "tray.fill") { d =>
-        d.title(APP_TITLE)
         d.count(data.items.len().to_u32())
         draw_items_collection(mut data, mut win, is_ios, false, mut d)
         // An open page survives filtering and folds until Back or deletion.
-        let sel_idx = if win.path.is_empty() { detail_index(data, win, false) }
+        let sel_idx = if win.path.is_empty() { detail_index(data, mut win, false) }
             else { find_item_idx_by_row_id(data, win.path.top_id()) }
         if sel_idx >= 0i64 {
             let su = sel_idx.to_u64()
@@ -251,9 +251,9 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     app.destination("favorites", "Favorites", "star.fill") { d =>
         d.sidebar_only()
         d.title("Favorites")
-        d.count(fav_count)
         draw_items_collection(mut data, mut win, is_ios, true, mut d)
-        let sel_idx = detail_index(data, win, true)
+        d.count(win.fav_rows.val.favorites)
+        let sel_idx = detail_index(data, mut win, true)
         if sel_idx >= 0i64 {
             let su = sel_idx.to_u64()
             let sel_id = item_row_id(data.items[su].id)
@@ -281,7 +281,7 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
 
     // Drop hidden rows before a later poll or peer edit can make them
     // eligible for a command the user already queued.
-    let current = visible_selected_ids(data, win)
+    let current = visible_selected_ids(data, mut win)
     if current.len() < win.selected.len() {
         let ids = std.mem.take(mut win.selected.items)
         for id in move ids {

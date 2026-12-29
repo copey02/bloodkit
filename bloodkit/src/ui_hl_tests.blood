@@ -1,0 +1,302 @@
+namespace bloodkit
+
+const HL_KIND_NAMES: str = "? code kw ty str num com fn p meta var add del head link"
+
+/// Lexes `src` and lists its tokens as `kind‹text›`, one source line per output line, leaving punctuation out.
+priv fn hl_dump(lx: HlLexer, lang: u8, src: str) -> str {
+    let names = HL_KIND_NAMES.split(" ")
+    let out = ""
+    let state = HL_ST_ROOT
+    let first = true
+    for line in src.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        let toks: Vec<HlTok> = []
+        state = hl_scan_line(lx, lang, line, state, mut toks)
+        let sep = false
+        let at = 0u64
+        for t in toks {
+            // Tokens are ordered, never overlap, never leave the line, and never split a character.
+            assert(t.off.to_u64() >= at && t.len > 0u32)
+            at = t.off.to_u64() + t.len.to_u64()
+            assert(at <= line.len() && line.is_char_boundary(t.off.to_u64()) && line.is_char_boundary(at))
+            if t.kind == UI_TOK_PUNCT { continue }
+            if sep { out.push(" ") }
+            sep = true
+            out.push(names[t.kind.to_u64()])
+            out.push("<")
+            out.push(line[t.off.to_u64()..at])
+            out.push(">")
+        }
+    }
+    out
+}
+
+priv fn hl_golden(lx: HlLexer, lang: u8, src: str, want: str) -> bool needs { std.sys.Stdio } {
+    let got = hl_dump(lx, lang, src)
+    if got == want { return true }
+    std.sys.Stdio.eprintln("golden mismatch for ${lx.langs[lang.to_u64()].name}\n--- got\n${got}\n--- want\n${want}")
+    false
+}
+
+test "R3P5 hl: golden tokens for all 13 languages" {
+    provide { std.sys.Host } {
+    let lx = HlLexer.new()
+    let ok = 0u64
+    if hl_golden(lx, HL_BLOOD, "pub fn add(a: u32) -> str { // hi\n    let s = r#\"a \"b\"#; 0x1F + 1.5e-3 + 0..9\n    @derive(Copy)",
+        "kw<pub> kw<fn> fn<add> ty<u32> ty<str> com<// hi>\nkw<let> str<r#\"a \"b\"#> num<0x1F> num<1.5e-3> num<0> num<9>\nmeta<@derive>") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_SWIFT, "@MainActor func f() async { /* a /* b */ c\n still */ let s = \"\"\"\n  raw \"q\" text\n  \"\"\" }\n#if DEBUG",
+        "meta<@MainActor> kw<func> fn<f> kw<async> com</* a /* b */ c>\ncom< still */> kw<let> str<\"\"\">\nstr<  raw \"q\" text>\nstr<  \"\"\">\nmeta<#if>") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_OBJC, "#import <Foundation/Foundation.h>\n@interface A : NSObject // x\n- (void)go { id s = @\"hi\"; [self log:s]; }",
+        "meta<#import>\nmeta<@interface> ty<NSObject> com<// x>\nty<void> kw<id> str<\"hi\"> kw<self>") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_C, "# define N 10\nstatic int f(char c) { return c == '\\'' ? 0 : sizeof(c); } /* a\n b */ \"s\\\"t\"",
+        "meta<# define> num<10>\nkw<static> ty<int> fn<f> ty<char> kw<return> str<'\\''> num<0> kw<sizeof> com</* a>\ncom< b */> str<\"s\\\"t\">") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_RUST, "fn f<'a>(x: &'a str) -> Option<u8> { let c = 'x'; r\"\\\" }\nlet y = r##\"a\n\"# b\"## + 1_000u64;",
+        "kw<fn> var<'a> var<'a> ty<str> ty<Option> ty<u8> kw<let> str<'x'> str<r\"\\\">\nkw<let> str<r##\"a>\nstr<\"# b\"##> num<1_000u64>") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_PYTHON, "@cache\ndef f(self): # c\n    '''doc\n    \"\"\" still ''' + 'x' + None",
+        "meta<@cache>\nkw<def> fn<f> kw<self> com<# c>\nstr<'''doc>\nstr<    \"\"\" still '''> str<'x'> kw<None>") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_JS, "const f = async (x) => `a $${x}\n b` + 'c' // d\nnew Map([[1, null]])",
+        "kw<const> kw<async> str<`a $${x}>\nstr< b`> str<'c'> com<// d>\nkw<new> ty<Map> num<1> kw<null>") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_TS, "@Injectable() export interface A<T> { readonly x?: number; y: Record<string, T> }",
+        "meta<@Injectable> kw<export> kw<interface> kw<readonly> ty<number> ty<Record> ty<string>") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_JSON, "{\"a\\\"b\": [1, -2.5e+10, true, null]}", "str<\"a\\\"b\"> num<1> num<2.5e+10> kw<true> kw<null>") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_SHELL, "for f in \"$$HOME\"/*.txt; do echo $${f%.*} $$# a#b # c\ngrep -v 'x\ny' $$1; done",
+        "kw<for> kw<in> str<\"$$HOME\"> kw<do> ty<echo> var<$${f%.*}> var<$$#> com<# c>\nty<grep> str<'x>\nstr<y'> var<$$1> kw<done>") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_SQL, "SELECT a, Count(*) FROM t WHERE x = 'it''s \\' AND y > 1 -- z\n/* a */ create table b(c TEXT)",
+        "kw<SELECT> fn<Count> kw<FROM> kw<WHERE> str<'it''s \\'> kw<AND> num<1> com<-- z>\ncom</* a */> kw<create> kw<table> fn<b> ty<TEXT>") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_DIFF, "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n same",
+        "meta<diff --git a/x b/x>\nmeta<--- a/x>\nmeta<+++ b/x>\nmeta<@@ -1 +1 @@>\ndel<-old>\nadd<+new>\n") { ok = ok + 1u64 }
+    if hl_golden(lx, HL_MARKDOWN, "# Title\n- **b** `c` [t](u) <https://x.y>\n```swift\nlet x = 1 /* a\n```\n~~~~sh\n~~~\n$$A\n~~~~\n3. x",
+        "head<# Title>\nmeta<-> kw<**b**> str<`c`> link<[t](u)> link<<https://x.y>>\nmeta<```swift>\nkw<let> num<1> com</* a>\nmeta<```>\nmeta<~~~~sh>\n\nvar<$$A>\nmeta<~~~~>\nmeta<3.>") { ok = ok + 1u64 }
+    std.sys.Stdio.eprintln("R3P5_METRIC hl_golden_langs=${ok}")
+    assert(ok == 13u64)
+    assert(lx.lang_for("TSX") == HL_TS && lx.lang_for("py") == HL_PYTHON && lx.lang_for("") == HL_NONE && lx.lang_for("cobol") == HL_NONE)
+    }
+}
+
+@overflow(wrap)
+priv fn hl_rand(mut seed: u64) -> u64 {
+    seed = seed ^ (seed << 13u64)
+    seed = seed ^ (seed >> 7u64)
+    seed = seed ^ (seed << 17u64)
+    seed
+}
+
+/// True when an edited document's line table and tokens equal those of the same text highlighted from scratch.
+priv fn hl_doc_same(lx: HlLexer, d: HlDoc) -> bool {
+    let f = HlDoc.open(lx, d.text, d.lang)
+    if d.lines.len() != f.lines.len() || d.starts.len() != f.starts.len() || d.live != f.live { return false }
+    for i in 0..f.lines.len() {
+        let a = d.lines[i]
+        let b = f.lines[i]
+        if d.starts[i] != f.starts[i] || a.state_in != b.state_in || a.state_out != b.state_out || a.tok_count != b.tok_count { return false }
+        for k in 0..a.tok_count.to_u64() {
+            if d.toks[a.tok_first.to_u64() + k] != f.toks[b.tok_first.to_u64() + k] { return false }
+        }
+    }
+    true
+}
+
+test "R3P5 hl: any sequence of edits matches a fresh highlight in every language" {
+    let lx = HlLexer.new()
+    let bits: Vec<str> = ["\n", "/*", "*/", "\"", "'", "`", "\"\"\"", "'''", "r#\"", "\"#", "```swift\n", "\n```\n", "# ", "// x", "--", "$$A", "$${", "é👩‍👩‍👧", " let ", "0x1", "\r\n", "\\", "@@", "~~~~\n", "a(b)", "<ht"]
+    let seed = 88172645463325252u64
+    for lang in 1..HL_LANG_COUNT.to_u64() {
+        let d = HlDoc.open(lx, "let a = 1\n/* b */\n\"c\"\n", lang.to_u8())
+        for step in 0..120u64 {
+            let n = d.text.len()
+            let off = hl_rand(mut seed) % (n + 1u64)
+            let del = if n > 400u64 { hl_rand(mut seed) % 60u64 } else { hl_rand(mut seed) % 6u64 }
+            let ins = ""
+            for _ in 0..(hl_rand(mut seed) % 4u64) { ins.push(bits[hl_rand(mut seed) % bits.len()]) }
+            let _ = d.edit(lx, off, del, ins)
+            if step % 5u64 == 4u64 { assert(hl_doc_same(lx, d)) }
+        }
+        assert(hl_doc_same(lx, d))
+    }
+    // An edit above, inside and below the part already highlighted, then finishing the rest.
+    let src = ""
+    for i in 0..60u64 { src.push("let v${i} = \"s\" /* c */\n") }
+    let d = HlDoc.new(src, HL_SWIFT)
+    assert(!d.advance(lx, 30u64))
+    let _ = d.edit(lx, d.starts[10].to_u64(), 0u64, "/*\n\n")
+    let _ = d.edit(lx, d.starts[31].to_u64(), (d.starts[35] - d.starts[31]).to_u64(), "x")
+    let _ = d.edit(lx, d.starts[45].to_u64(), 3u64, "\n\n\n")
+    let _ = d.edit(lx, d.starts[10].to_u64(), 4u64, "")
+    while !d.advance(lx, 7u64) {}
+    assert(hl_doc_same(lx, d))
+}
+
+priv fn hl_big_swift(lines: u64) -> str {
+    let s = ""
+    for i in 0..lines {
+        let k = i % 8u64
+        if k == 0u64 { s.push("func compute${i}(_ value: Int, label: String) -> Double {\n") }
+        else if k == 1u64 { s.push("    let total = Double(value) * 1.5 + ${i}.0 // running total\n") }
+        else if k == 2u64 { s.push("    guard total > 0, !label.isEmpty else { return 0 }\n") }
+        else if k == 3u64 { s.push("    var parts: [String] = [\"alpha\", \"beta\", label]\n") }
+        else if k == 4u64 { s.push("    parts.append(String(format: \"%0.2f\", total))\n") }
+        else if k == 5u64 { s.push("    return parts.reduce(0) { $$0 + Double($$1.count) }\n") }
+        else if k == 6u64 { s.push("}\n") }
+        else { s.push("\n") }
+    }
+    s
+}
+
+test "R3P5 native timing: 10k-line highlighter edits, selection and find" {
+    provide { std.sys.Host } {
+        let lx = HlLexer.new()
+        let src = hl_big_swift(10000u64)
+        let c0 = std.perf.now_ns()
+        let d = HlDoc.open(lx, src, HL_SWIFT)
+        let cold = (std.perf.now_ns() - c0).to_f64() / 1000000.0
+        assert(d.line_count() == 10001u64)
+
+        // Typing one character in the middle re-lexes one line. Median and worst of 200.
+        let times: Vec<u64> = []
+        for i in 0..200u64 {
+            let at = d.starts[5001u64 + (i % 20u64) * 8u64].to_u64() + 8u64
+            let t0 = std.perf.now_ns()
+            let n = d.edit(lx, at, 0u64, "x")
+            times.push(std.perf.now_ns() - t0)
+            assert(n == 1u64)
+        }
+        times.sort()
+        let one = times[100].to_f64() / 1000000.0
+        let one_max = times[199].to_f64() / 1000000.0
+
+        // Opening a comment 500 lines above a closing one re-lexes those lines, and so does removing it.
+        let _ = d.edit(lx, d.starts[4500].to_u64(), 0u64, "*/\n")
+        let open_t: Vec<u64> = []
+        let shut_t: Vec<u64> = []
+        let relexed = 0u64
+        for _ in 0..40u64 {
+            let at = d.starts[4000].to_u64()
+            let t0 = std.perf.now_ns()
+            relexed = d.edit(lx, at, 0u64, "/*")
+            let t1 = std.perf.now_ns()
+            let back = d.edit(lx, at, 2u64, "")
+            let t2 = std.perf.now_ns()
+            open_t.push(t1 - t0)
+            shut_t.push(t2 - t1)
+            assert(relexed >= 500u64 && relexed <= 502u64 && back == relexed)
+        }
+        open_t.sort()
+        shut_t.sort()
+        let block_open = open_t[20].to_f64() / 1000000.0
+        let block_shut = shut_t[20].to_f64() / 1000000.0
+        assert(hl_doc_same(lx, d))
+
+        // A drag over the whole 10,000-line layout: hit-test plus rectangles for the lines on screen.
+        let sizing = UiTextSizing.body()
+        let lay = d.layout(0u64, d.line_count(), 900.0, false, sizing, ui_text_measure_approx)
+        assert(lay.lines.len() == d.line_count())
+        let drag: Vec<u64> = []
+        for i in 0..200u64 {
+            let y0 = lay.lines[5000u64 + i].y + 2.0
+            let a = ui_text_pos_at(lay, 120.0, y0, ui_text_measure_approx)
+            let t0 = std.perf.now_ns()
+            let q = ui_text_sel_rects(lay, a.plain_off, a.plain_off + 180u32, ui_text_measure_approx)
+            drag.push(std.perf.now_ns() - t0)
+            assert(q.len() >= 2u64)
+        }
+        drag.sort()
+        let sel = drag[100].to_f64() / 1000000.0
+
+        // Past the end of every line the hit lands on that line's end, never on column 0.
+        let jumps = 0u64
+        for i in 0..lay.lines.len() {
+            let ln = lay.lines[i]
+            let p = ui_text_pos_at(lay, 5000.0, ln.y + 1.0, ui_text_measure_approx)
+            if p.plain_off != ln.plain_off + ln.plain_len { jumps = jumps + 1u64 }
+        }
+
+        // The window an editor draws each frame, and a search over the whole file.
+        let w0 = std.perf.now_ns()
+        let win = d.layout(5000u64, 60u64, 900.0, false, sizing, ui_text_measure_approx)
+        let window = (std.perf.now_ns() - w0).to_f64() / 1000000.0
+        assert(win.lines.len() == 60u64 && win.plain.starts_with(d.text[d.line_range(5000u64).0..d.line_range(5000u64).1]))
+        let f = HlFind {}
+        let f0 = std.perf.now_ns()
+        assert(f.run(d.text, d.rev, "DOUBLE"))
+        let find = (std.perf.now_ns() - f0).to_f64() / 1000000.0
+        assert(f.hits.len() == 3750u64 && !f.more && !f.run(d.text, d.rev, "double"))
+        std.sys.Stdio.eprintln("R3P5_METRIC hl_cold10k_ms=${cold} hl_edit1_ms=${one} hl_edit1_worst_ms=${one_max} hl_block_lines=${relexed} hl_block_open_ms=${block_open} hl_block_close_ms=${block_shut} sel_drag_ms=${sel} eol_jumps=${jumps} hl_window60_ms=${window} hl_find_ms=${find} hl_find_hits=${f.hits.len()}")
+        assert(jumps == 0u64)
+    }
+}
+
+test "R3P5 find: caps, wraps and measures folded hits" {
+    let f = HlFind {}
+    assert(f.run("one ONE oNe", 1u64, "One") && f.hits.len() == 3u64)
+    assert(f.next(0u32) == .Some(4u32) && f.next(8u32) == .Some(0u32))
+    assert(f.prev(0u32) == .Some(8u32) && f.cur == 2i64)
+    assert(f.run("one", 2u64, "") && f.hits.len() == 0u64 && f.next(0u32) == .None)
+    let many = ""
+    for _ in 0..20010u64 { many.push("a ") }
+    assert(f.run(many, 3u64, "a") && f.hits.len() == HL_FIND_MAX && f.more)
+    // U+212A KELVIN SIGN folds to a one-byte "k": the hit is measured in the text's own bytes.
+    assert(f.run("5 \u{212A}!", 4u64, "k") && f.hits.len() == 1u64 && f.hit_end("5 \u{212A}!", 0u64) == 5u32)
+}
+
+test "R3P5 sel: clicks, drags, shift and copy" {
+    let text = "let total = 12;\n\nsecond line here"
+    let s = UiSel {}
+    assert(s.is_empty() && s.copy_text(text) == "")
+    s.press(text, 6u32, 1u64, false)
+    assert(s.is_empty() && s.active)
+    s.drag(text, 9u32)
+    assert(s.copy_text(text) == "tal")
+    s.drag(text, 2u32)
+    assert(s.copy_text(text) == "t to" && s.anchor == 6u32)
+    s.release()
+    s.drag(text, 0u32)
+    assert(s.focus == 2u32)
+    // Double-click, then drag back and forth by words: the first word always stays selected.
+    s.press(text, 6u32, 2u64, false)
+    assert(s.copy_text(text) == "total")
+    s.drag(text, 12u32)
+    assert(s.copy_text(text) == "total = 12")
+    s.drag(text, 1u32)
+    assert(s.copy_text(text) == "let total")
+    // A double-click past the end of a line takes its last run; a blank line has nothing to select.
+    s.press(text, 15u32, 2u64, false)
+    assert(s.copy_text(text) == ";")
+    s.press(text, 16u32, 2u64, false)
+    assert(s.is_empty())
+    // Triple-click takes the line without its line break, and dragging adds whole lines.
+    s.press(text, 4u32, 3u64, false)
+    assert(s.copy_text(text) == "let total = 12;")
+    s.drag(text, 20u32)
+    assert(s.copy_text(text) == text)
+    s.press(text, 4u32, 1u64, false)
+    s.release()
+    s.press(text, 9u32, 1u64, true)
+    assert(s.copy_text(text) == "total")
+    s.press(text, 0u32, 1u64, true)
+    assert(s.copy_text(text) == "let ")
+    s.select_all(text)
+    assert(s.copy_text(text) == text)
+    // A family emoji is never cut in half.
+    let fam = "a👩‍👩‍👧b"
+    s.press(fam, 1u32, 1u64, false)
+    s.drag(fam, 8u32)
+    assert(s.is_empty())
+    s.anchor = 5u32
+    s.focus = 9u32
+    assert(s.copy_text(fam) == "👩‍👩‍👧")
+}
+
+test "R3P5 sel: rectangles follow wraps and soft wraps copy without a newline" {
+    let text = "alpha beta gamma delta epsilon zeta"
+    let lay = ui_text_layout_plain(text, 90.0, UiTextSizing.body(), ui_text_measure_approx)
+    assert(lay.lines.len() > 2u64)
+    let s = UiSel {}
+    s.press(lay.plain, 7u32, 3u64, false)
+    assert(s.copy_text(lay.plain) == text)
+    let q = s.rects(lay, ui_text_measure_approx)
+    assert(q.len() == lay.lines.len() && q[0].first && q[q.len() - 1u64].last && q[0].full_line)
+    let v = UiTextViewport { x: 20.0, y: 40.0, scroll_x: 0.0, scroll_y: 100.0 }
+    let (lx, ly) = v.to_local(25.0, 45.0)
+    assert(lx == 5.0 && ly == 105.0 && v.from_local(Rect.new(5.0, 105.0, 1.0, 1.0)).y == 45.0)
+}

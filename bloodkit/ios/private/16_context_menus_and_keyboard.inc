@@ -837,6 +837,18 @@ willDisplayMenuForConfiguration:(UIContextMenuConfiguration *)configuration
     [self requestDisplayLinkWake:YES];
 }
 
+// Search may live in a navigation bar outside the canvas hierarchy.
+static BOOL bk_has_editing_responder(UIView *view) {
+    if (view.isFirstResponder && [view conformsToProtocol:@protocol(UITextInput)]) return YES;
+    for (UIView *child in view.subviews) if (bk_has_editing_responder(child)) return YES;
+    return NO;
+}
+
+- (BOOL)hasEditingResponder {
+    return _hiddenInput.isFirstResponder || [self hasFocusedHostedTextInput] ||
+           bk_has_editing_responder(self.window ?: self.bkRootViewController.viewIfLoaded.window);
+}
+
 - (BOOL)hasFocusedHostedTextInput {
     for (BKIOSHostedTextEntry *e in _hostedTextFields.allValues) {
         if (e.controlIsFirstResponder) return YES;

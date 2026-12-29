@@ -103,6 +103,11 @@ uint32_t bk_db_open(
 void bk_db_close(uint64_t handle);
 uint32_t bk_db_last_error(uint64_t handle, uint8_t *out_buf, size_t cap);
 
+// A number that changes whenever rows of `table` may have changed. Reads memory only: it never runs SQL.
+uint64_t bk_db_table_rev(uint64_t handle, const uint8_t *table, size_t table_len);
+// Runs PRAGMA data_version. Returns 1, and changes every table's revision, when another connection has committed.
+uint32_t bk_db_poll(uint64_t handle);
+
 uint32_t bk_db_exec(
     uint64_t handle,
     const uint8_t *sql, size_t sql_len,

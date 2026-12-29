@@ -35,6 +35,7 @@ pub struct Data {
     pub storage: Storage
     pub load_attempt: u64
     pub store_revision: u64
+    pub roasts_revision: u64   // bumped by every change to the journal's roasts
     pub undo_id: u64
     pub retired_undos: std.Set<u64>
     pub removed_by: std.Map<u64, u64>
@@ -46,6 +47,16 @@ pub struct Win {
     pub path: bloodkit.NavPath
     pub draft: Option<Roast>
     pub draft_started: f64
+    pub rows: bloodkit.Derived<LogQuery, LogRows>
+}
+
+/// Everything the list's rows depend on.
+@derive(Eq)
+pub struct LogQuery { pub roasts_revision: u64, pub count: u64, pub search: str }
+
+pub struct LogRows {
+    pub order: Vec<u64>                // matching roasts as indices into the journal, newest first
+    pub index_of: std.Map<u64, u64>    // every roast's ID to its index
 }
 
 pub enum Change {
@@ -77,6 +88,7 @@ pub fn init_data() -> Data {
         storage: .Startup,
         load_attempt: 0u64,
         store_revision: 0u64,
+        roasts_revision: 0u64,
         undo_id: 0u64,
         retired_undos: std.Set.new(),
         removed_by: std.Map.new(),
@@ -84,7 +96,8 @@ pub fn init_data() -> Data {
 }
 
 pub fn init_win() -> Win {
-    Win { search: "", selected: bloodkit.SelectionSet.new(), path: bloodkit.NavPath.new(), draft: .None, draft_started: 0.0 }
+    Win { search: "", selected: bloodkit.SelectionSet.new(), path: bloodkit.NavPath.new(), draft: .None, draft_started: 0.0,
+        rows: bloodkit.Derived.new(LogRows { order: Vec.new(), index_of: std.Map.new() }) }
 }
 
 priv fn blank_roast(now: f64) -> Roast {
@@ -124,6 +137,7 @@ priv fn validation_error(j: Journal) -> str {
 
 priv fn replace_journal(mut data: Data, move journal: Journal) {
     data.journal = move journal
+    data.roasts_revision = data.roasts_revision + 1u64
     data.storage = .Ready
     data.store_revision = data.store_revision + 1u64
     data.retired_undos = std.Set.new()
@@ -169,10 +183,16 @@ priv fn load(mut data: Data, mut fx: bloodkit.Effects<Msg>) {
 priv fn row_id(id: u64) -> str { "roast_${id}" }
 
 priv fn find(data: Data, rid: str) -> Option<u64> {
-    for i in 0..data.journal.roasts.len() {
-        if row_id(data.journal.roasts[i].id) == rid { return .Some(i) }
+    if id_of(rid) is .Some(id) {
+        for i in 0..data.journal.roasts.len() { if data.journal.roasts[i].id == id { return .Some(i) } }
     }
     .None
+}
+
+/// The inverse of `row_id`.
+priv fn id_of(rid: str) -> Option<u64> {
+    if !rid.starts_with("roast_") { return .None }
+    try { .Some(std.num.parse_u64(rid[6u64..rid.len()])?) } catch { _ => .None }
 }
 
 priv fn select_roast(mut win: Win, roast: Roast) {
@@ -227,6 +247,7 @@ priv fn apply(mut data: Data, mut win: Win, move change: Change, replay: Option<
             } else { return false }
         }
     }
+    data.roasts_revision = data.roasts_revision + 1u64
     save(data, mut fx)
     true
 }
