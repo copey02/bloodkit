@@ -184,7 +184,7 @@ python3 scripts/test-pidesk-s1-bugs.py
 # New apps from `bk new`: verify, audit, ship, warm up, upgrade and scorecard. Boots a simulator, opens no window
 python3 scripts/test-r4-p1-toolchain.py
 
-# "platforms" in bk.json, and an upgrade that stops at its conflicts: --continue, --abort and --take-upstream. No window
+# "platforms" in bk.json, and an upgrade that stops at its conflicts: --continue, --abort and --take-upstream. No window. Also in CI
 python3 scripts/test-v070-polish.py         # `platforms` or `upgrade` runs one half
 
 # A new app with an accent, background audio and the SQLite recipe: audit, scorecard and lint. Builds for Mac and iOS
@@ -235,7 +235,7 @@ python3 scripts/test-gauntlet-p0-cli.py
 ./scripts/test-mac-media-and-controls.sh # Media loading/cache/JPEG/Display P3/retries, player bar and cover, timers, wakes, drag/drop
 ./scripts/test-mac-focus.sh              # Text fields, caret, and Tab
 ./scripts/test-mac-empty-state.sh        # Long empty-state text, list headers, and VoiceOver headings
-./scripts/test-mac-picture-viewer.sh     # A small picture in the middle, the Close button, zoom, light and dark, and 0 Hz at rest
+./scripts/test-mac-picture-viewer.sh     # A small picture in the middle, the Close button, zoom, light and dark, and 0 Hz at rest. Also in CI
 ./scripts/test-mac-sidebar-interactive.sh # Pinned cards, clicks, folders and drags in the sidebar, and an app that uses them. Also in CI
 ./scripts/test-mac-toolbar.sh            # Toolbar buttons with and without a symbol
 ./scripts/test-mac-signing.sh            # Which certificate a Mac build is signed with, and the way back to none. Also in CI
