@@ -1,7 +1,10 @@
-/// The app's own worker thread: `pub fn work(w: bloodkit.Worker<Msg>)` beside `draw` and `on`.
+/// The app's own worker threads: `pub fn work(w: bloodkit.Worker<Msg>)` beside `draw` and `on`.
 /// The build script sees `work` and starts it on a thread of its own when the app opens. `w.send(msg)` hands `on` a
 /// message, `fx.work(msg)` hands the worker one, and `w.next()` sleeps until one comes. Both ways are queues that keep
 /// the order, lose nothing and send nothing twice, and nobody looks at them while they are empty.
+///
+/// `fx.work_on("uploads", msg)` uses a lane: one more run of `work`, on a thread and with a queue of its own, from the
+/// first message on. A slow job holds up only the jobs behind it in its lane.
 namespace bloodkit
 
 /// What sending from the worker needs: write `needs { bloodkit.Wake }` on `work` and on every function that sends.
@@ -13,13 +16,23 @@ pub shareable extern service Wake {
 pub struct Worker<Msg> {
     news: std.sync.Shared<std.sync.Channel<Msg>>
     jobs: std.sync.Channel<Msg>
+    lane: str
 }
 
-/// The main thread's end.
+/// The main thread's end: `lanes[0]` is the lane without a name.
 pub struct WorkMain<Msg> {
     news: std.sync.Shared<std.sync.Channel<Msg>>
+    lanes: Vec<WorkLane<Msg>>
+}
+
+priv struct WorkLane<Msg> {
+    name: str
     jobs: std.sync.Sink<Msg>
 }
+
+/// The lane this worker takes its jobs from: "" for `fx.work(msg)`, the name given to `fx.work_on(lane, msg)` for others.
+/// `work` runs once for each lane, so do what only one of them should do, such as watching a folder, when it is "".
+pub fn Worker.lane<Msg>(w: Worker<Msg>) -> str { w.lane.clone() }
 
 /// Hands `msg` to the app: `on` gets it on the main thread as soon as it can, also while a menu is open, a window is
 /// dragged or the app is hidden. Messages keep their order.
@@ -29,7 +42,7 @@ pub fn Worker.send<Msg: std.Portable + std.Storable>(w: Worker<Msg>, move msg: M
     Wake.wake()
 }
 
-/// Sleeps until the app sends something with `fx.work(msg)`. `.None` says the app is quitting: tidy up and return.
+/// Sleeps until the app sends something to this lane, with `fx.work(msg)` or `fx.work_on(lane, msg)`. `.None` says the app is quitting: tidy up and return.
 pub fn Worker.next<Msg: std.Portable>(w: Worker<Msg>) -> Option<Msg> {
     try { .Some(w.jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
 }
@@ -44,14 +57,17 @@ priv fn work_release_news<Msg: std.Portable>(move news: std.sync.Shared<std.sync
 }
 
 priv fn work_release_worker<Msg: std.Portable>(move w: Worker<Msg>) {
-    let Worker { news, jobs } = move w
+    let Worker { news, jobs, .. } = move w
     std.sync.Channel.release(move jobs)
     work_release_news(move news)
 }
 
 priv fn work_release_main<Msg: std.Portable>(move m: WorkMain<Msg>) {
-    let WorkMain { news, jobs } = move m
-    std.sync.Sink.release(move jobs)
+    let WorkMain { news, lanes } = move m
+    for l in move lanes {
+        let WorkLane { jobs, .. } = move l
+        std.sync.Sink.release(move jobs)
+    }
     work_release_news(move news)
 }
 
@@ -61,14 +77,16 @@ pub fn work_open<Msg: std.Portable + std.Storable>() -> (u64, u64) {
     let jobs = std.sync.Channel.unbounded<Msg>()
     let their_news = news.share()
     let our_jobs = jobs.sink()
-    let main_box = match std.hot.try_box_new(WorkMain { news: move news, jobs: move our_jobs }) {
+    let lanes: Vec<WorkLane<Msg>> = []
+    lanes.push(WorkLane { name: "", jobs: move our_jobs })
+    let main_box = match std.hot.try_box_new(WorkMain { news: move news, lanes: move lanes }) {
         .Ok(h) => h
         .Err(m) => {
             work_release_main(move m)
             0u64
         }
     }
-    let worker_box = match std.hot.try_box_new_shared(Worker { news: move their_news, jobs: move jobs }) {
+    let worker_box = match std.hot.try_box_new_shared(Worker { news: move their_news, jobs: move jobs, lane: "" }) {
         .Ok(h) => h
         .Err(w) => {
             work_release_worker(move w)
@@ -89,11 +107,32 @@ pub fn work_take<Msg: std.Portable + std.Storable>(main_box: u64) -> Option<Msg>
 /// Hands the worker a message. Without a worker, or once it has returned, it goes nowhere.
 pub fn work_give<Msg: std.Portable + std.Storable>(main_box: u64, move msg: Msg) {
     let .Some(m) = std.hot.try_box_take<WorkMain<Msg>>(main_box) else { return }
-    let _ = m.jobs.send(move msg)
+    let _ = m.lanes[0].jobs.send(move msg)
     std.hot.box_put(main_box, move m)
 }
 
-/// Tells the worker that nothing more will come. It still gets what was sent before.
+/// Hands `msg` to the worker of `lane`. The first message of a lane makes its worker's box, for a thread to be started
+/// with. 0 if the lane has one already.
+pub fn work_give_on<Msg: std.Portable + std.Storable>(main_box: u64, lane: str, move msg: Msg) -> u64 {
+    let .Some(m) = std.hot.try_box_take<WorkMain<Msg>>(main_box) else { return 0u64 }
+    let at = 0u64
+    while at < m.lanes.len() && m.lanes[at].name != lane { at = at + 1u64 }
+    let worker_box = 0u64
+    if at == m.lanes.len() {
+        let jobs = std.sync.Channel.unbounded<Msg>()
+        let our_jobs = jobs.sink()
+        match std.hot.try_box_new_shared(Worker { news: m.news.share(), jobs: move jobs, lane: lane.clone() }) {
+            .Ok(h) => worker_box = h
+            .Err(w) => work_release_worker(move w)
+        }
+        m.lanes.push(WorkLane { name: lane.clone(), jobs: move our_jobs })
+    }
+    let _ = m.lanes[at].jobs.send(move msg)
+    std.hot.box_put(main_box, move m)
+    worker_box
+}
+
+/// Tells the workers of all lanes that nothing more will come. They still get what was sent before.
 pub fn work_close<Msg: std.Portable + std.Storable>(main_box: u64) {
     if std.hot.try_box_into_inner<WorkMain<Msg>>(main_box) is .Some(m) { work_release_main(move m) }
 }
@@ -113,7 +152,7 @@ pub fn work_start<Msg: std.Portable + std.Storable>() needs { BkHost } {
     BkHost.work_start(main_box, worker_box)
 }
 
-/// The app is quitting: the worker's `next` gives `.None`, and it gets up to two seconds to finish what it is doing.
+/// The app is quitting: each worker's `next` gives `.None`, and together they get up to two seconds to finish.
 pub fn work_stop<Msg: std.Portable + std.Storable>() needs { BkHost } {
     let main_box = BkHost.work_stop()
     if main_box == 0u64 { return }

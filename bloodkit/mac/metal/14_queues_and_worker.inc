@@ -286,21 +286,22 @@ __attribute__((weak)) void bk_app_work(uint64_t worker_box) {
 
 static _Atomic uint32_t g_bk_work_news = 0u;
 static uint64_t g_bk_work_box = 0; // main thread only
-static dispatch_semaphore_t g_bk_work_done = nil;
+static dispatch_group_t g_bk_work_running = nil;
 
 static void *bk_work_thread(void *arg) {
     pthread_setname_np("app.work");
     bk_app_work((uint64_t)(uintptr_t)arg);
-    dispatch_semaphore_signal(g_bk_work_done);
+    dispatch_group_leave(g_bk_work_running);
     return NULL;
 }
 
-uint32_t bk_work_started(void) { return g_bk_work_done != nil ? 1u : 0u; }
+uint32_t bk_work_started(void) { return g_bk_work_running != nil ? 1u : 0u; }
 
-void bk_work_start(uint64_t main_box, uint64_t worker_box) {
-    if (g_bk_work_done || main_box == 0 || worker_box == 0) return;
-    g_bk_work_done = dispatch_semaphore_create(0);
-    g_bk_work_box = main_box;
+void bk_work_lane(uint64_t worker_box) {
+    if (!g_bk_work_running || worker_box == 0) return;
+    static uint32_t lanes = 0u; // main thread only
+    if (++lanes == 32u) fprintf(stderr, "[BloodKit] Warning: the app has 32 worker lanes. Each keeps a thread until the app quits, so use a few fixed names.\n");
+    dispatch_group_enter(g_bk_work_running);
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
@@ -309,9 +310,16 @@ void bk_work_start(uint64_t main_box, uint64_t worker_box) {
     pthread_t t;
     if (pthread_create(&t, &attr, bk_work_thread, (void *)(uintptr_t)worker_box) != 0) {
         fprintf(stderr, "[BloodKit] The worker thread could not start.\n");
-        dispatch_semaphore_signal(g_bk_work_done);
+        dispatch_group_leave(g_bk_work_running);
     }
     pthread_attr_destroy(&attr);
+}
+
+void bk_work_start(uint64_t main_box, uint64_t worker_box) {
+    if (g_bk_work_running || main_box == 0 || worker_box == 0) return;
+    g_bk_work_running = dispatch_group_create();
+    g_bk_work_box = main_box;
+    bk_work_lane(worker_box);
 }
 
 uint64_t bk_work_box(void) { return g_bk_work_box; }
@@ -338,7 +346,7 @@ uint64_t bk_work_stop(void) {
 }
 
 void bk_work_wait(uint32_t ms) {
-    if (g_bk_work_done) dispatch_semaphore_wait(g_bk_work_done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC));
+    if (g_bk_work_running) dispatch_group_wait(g_bk_work_running, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC));
 }
 
 void bk_async_test_enqueue_panel(uint64_t handle, uint32_t request_id, uint32_t confirmed,

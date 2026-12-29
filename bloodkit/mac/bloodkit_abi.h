@@ -791,17 +791,18 @@ uint32_t bk_async_current_bytes(uint32_t index, uint8_t *out_buf, size_t cap);
 void     bk_async_cancel_timer(uint64_t handle, uint32_t timer_id);
 void     bk_async_test_enqueue_panel(uint64_t handle, uint32_t request_id, uint32_t confirmed,
                                      const uint8_t *nul_sep_paths, size_t total_len);
-// The app's own worker thread (`pub fn work(w)`, exported as bk_app_work). The boxes are Blood's: the main thread's end
+// The app's own worker threads (`pub fn work(w)`, exported as bk_app_work), one for each lane. The boxes are Blood's: the main thread's end
 // of the two queues and the worker's. Only bk_work_wake may be called from another thread.
 void     bk_app_work(uint64_t worker_box);
 uint32_t bk_work_started(void);
 void     bk_work_start(uint64_t main_box, uint64_t worker_box);
+void     bk_work_lane(uint64_t worker_box);  // one more run of bk_app_work, on its own thread
 uint64_t bk_work_box(void);            // the main thread's end, or 0
 void     bk_work_wake(void);           // the worker sent something: a window takes it soon
 uint64_t bk_work_news(uint64_t other); // the main thread's end if something came in since the last call; with a window in
                                        // `other`, that one is woken to take it instead
 uint64_t bk_work_stop(void);           // gives the main thread's end back: nothing is taken any more
-void     bk_work_wait(uint32_t ms);    // waits for the worker to return, for that long at most
+void     bk_work_wait(uint32_t ms);    // waits for all workers to return, for that long at most
 // Opt-in live redraw callback handle for macOS live resizing & open NSMenu tracking (calls @export("bk_macos_live_tick"))
 void     bk_window_set_live_tick_handle(uint64_t handle, uint64_t app_handle);
 

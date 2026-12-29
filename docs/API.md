@@ -566,6 +566,7 @@ pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Fs } {
 // In on:   .Refresh(p) => fx.work(.Refresh(p))     and `.Loaded(text)` arrives in `on` like any other message
 ```
 
+- `fx.work(msg)` has one worker, which does one job after another. `fx.work_on("stream", msg)` hands the job to a **lane**: another run of `work`, with a thread and a queue of its own. A request that stays open in `"stream"` holds up only the jobs behind it in that lane, never `"uploads"` or `fx.work`. In `work`, `w.lane()` is the lane's name, `""` for `fx.work`. A lane starts with its first job and stays until the app quits, so use a few fixed names.
 - `w.send(msg)` works from any task. Each sender’s messages keep their order. On Mac, messages arrive during menu tracking, window drags and while hidden. When iOS allows the app to run in the background, it can handle messages without drawing to the screen. `w.poll()` takes a waiting job without sleeping.
 - Every function that sends says `needs { bloodkit.Wake }`. `Msg` is one enum for both ways, and holds only plain values (`str`, numbers, `Vec`, structs).
 - `package.blood` needs `"bk_app_work"` in `symbols` (new apps have it), and for tasks and the clock also `caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]`. The generator checks the worker symbol and the compiler checks the capabilities.
@@ -580,7 +581,7 @@ pub fn bk_app_work(worker_box: u64) {
 }
 ```
 
-- On Quit (`Cmd+Q`, `fx.quit()`) `w.next()` gives `.None`, and the app waits up to two seconds for `work` to return. When the Dock, a logout or iOS ends the app there is no such moment, so save as you go.
+- On Quit (`Cmd+Q`, `fx.quit()`) `w.next()` gives `.None`, and the app waits up to two seconds for `work` to return in every lane. When the Dock, a logout or iOS ends the app there is no such moment, so save as you go.
 - On the Mac, the first ordinary window to collect a reply runs `on` for it. Settings can handle a reply itself when it is the only window left. Keep shared results in `Data` and include an identifier in `Msg` for window-specific work. On iPhone and iPad, apps use a single scene.
 
 ## The app's settings (`bk.json`)
