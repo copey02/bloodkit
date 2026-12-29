@@ -248,3 +248,79 @@ static uint32_t bk_mods_from_flags(NSEventModifierFlags f) {
     if (f & NSEventModifierFlagCommand) m |= BK_MOD_CMD;
     return m;
 }
+
+// ----------------------------------------------------------------------------
+// What a window goes on with after Quit (`ui_kept.blood`)
+// ----------------------------------------------------------------------------
+
+// Blood stores the state in the app's defaults. Whether a launch may use it is AppKit's word: only a window that AppKit brings
+// back goes on where it was, so not if the person closes windows when quitting. Its saved state names the run it is from, and
+// only Quit writes that name down. Force Quit and a crash don't, so after them the app starts fresh.
+#define BK_KEPT_MODE @"bk.kept.mode" // KEPT_MODE in ui_kept.blood; only for this process, in the registration domain
+#define BK_KEPT_RUN @"bk.kept.run"   // in the window's coder
+#define BK_KEPT_QUIT @"bk.kept.quit" // the run that ended with Quit
+
+static NSString *bk_kept_run(void) {
+    static NSString *run;
+    if (!run) run = NSUUID.UUID.UUIDString;
+    return run;
+}
+
+/// The run that ended with Quit, if that was the last one. Read once: this run hasn't ended.
+static NSString *bk_kept_last_quit(void) {
+    static NSString *last;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        last = [NSUserDefaults.standardUserDefaults stringForKey:BK_KEPT_QUIT] ?: @"";
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:BK_KEPT_QUIT];
+    });
+    return last;
+}
+
+static void bk_kept_set_mode(NSString *mode) {
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{BK_KEPT_MODE: mode}];
+}
+
+/// Takes the place of `BKWindowRestorer`, which answers AppKit. AppKit asks in the first poll of the app's loop as a rule: the
+/// window is there and has not drawn. Blood offers its state until then (`kept_take_offer`).
+@interface BKKeptRestorer : NSObject <NSWindowRestoration>
+@end
+
+@implementation BKKeptRestorer
++ (void)restoreWindowWithIdentifier:(NSUserInterfaceItemIdentifier)identifier state:(NSCoder *)state
+                  completionHandler:(void (^)(NSWindow *, NSError *))completionHandler {
+    NSString *run = [state decodeObjectOfClass:NSString.class forKey:BK_KEPT_RUN];
+    if (run && [run isEqualToString:bk_kept_last_quit()]) {
+        bk_kept_set_mode(@"2");
+        for (int i = 0; i < BK_MAX_WINDOWS; i++) if (g_slots[i].in_use) [g_slots[i].canvas requestDisplayLinkWake:YES];
+    }
+    Class<NSWindowRestoration> restorer = NSClassFromString(@"BKWindowRestorer");
+    [restorer restoreWindowWithIdentifier:identifier state:state completionHandler:completionHandler];
+}
+@end
+
+@implementation BKWindow (Kept)
+/// A window with a name, which AppKit saves.
+- (void)setRestorationClass:(Class<NSWindowRestoration>)restorationClass {
+    [super setRestorationClass:restorationClass ? BKKeptRestorer.class : Nil];
+    if (!restorationClass) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        if (![defaults stringForKey:BK_KEPT_MODE]) bk_kept_set_mode(@"1");
+        (void)bk_kept_last_quit();
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification object:nil queue:nil
+                                                    usingBlock:^(NSNotification *note) {
+            (void)note;
+            [NSUserDefaults.standardUserDefaults setObject:bk_kept_run() forKey:BK_KEPT_QUIT];
+            [NSUserDefaults.standardUserDefaults synchronize];
+        }];
+    });
+    [self invalidateRestorableState];
+}
+
+- (void)encodeRestorableStateWithCoder:(NSCoder *)coder {
+    [super encodeRestorableStateWithCoder:coder];
+    [coder encodeObject:bk_kept_run() forKey:BK_KEPT_RUN];
+}
+@end

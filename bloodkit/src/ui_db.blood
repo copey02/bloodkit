@@ -17,6 +17,24 @@ pub extern service BkDbHost {
     fn db_poll(handle: u64) -> u32 = "bk_db_poll"
     fn db_exec(handle: u64, sql: [u8], args: [u8]) -> u32 = "bk_db_exec"
     fn db_tx(handle: u64, stmts: [u8], undo: u32, @ptr mut out_changeset: [u64]) -> u32 = "bk_db_tx"
+    fn db_tx_ex(
+        handle: u64,
+        stmts: [u8],
+        label: [u8],
+        key: [u8],
+        now_s: f64,
+        @ptr mut out_changeset: [u64],
+        @ptr mut out_entry: [u32],
+        @ptr mut out_coalesced: [u32]
+    ) -> u32 = "bk_db_tx_ex"
+    fn db_undo_apply(handle: u64, entry: u32, is_redo: u32, @ptr mut out_conflict: [u32]) -> u32 = "bk_db_undo_apply"
+    fn db_undo_count(handle: u64, is_redo: u32) -> u32 = "bk_db_undo_count"
+    fn db_undo_label(handle: u64, is_redo: u32, mut out_buf: [u8]) -> u32 = "bk_db_undo_label"
+    fn db_undo_history(handle: u64) -> u64 = "bk_db_undo_history"
+    fn db_undo_clear(handle: u64) = "bk_db_undo_clear"
+    fn db_undo_take(handle: u64, changeset: u64) -> u32 = "bk_db_undo_take"
+    fn db_rev(handle: u64) -> u64 = "bk_db_rev"
+    fn db_live_blobs() -> u64 = "bk_db_live_blobs"
     fn db_query(handle: u64, sql: [u8], args: [u8]) -> u64 = "bk_db_query"
     fn db_result_len(token: u64) -> u64 = "bk_db_result_len"
     fn db_result_copy(token: u64, mut out_buf: [u8]) -> u32 = "bk_db_result_copy"
@@ -31,6 +49,8 @@ pub extern service BkDbHost {
     fn db_f64_from_bits(bits: u64) -> f64 = "bk_db_f64_from_bits"
 }
 
+/// `.Normal` survives a crash of the app, and may lose the last commits in a power failure. `.Full` keeps those too, at
+/// the price of a disk sync for each commit.
 @derive(Copy, Eq)
 pub enum DbDurability { Normal, Full }
 
@@ -38,8 +58,10 @@ priv fn durability_code(d: DbDurability) -> u32 {
     if d == .Full { 1u32 } else { 0u32 }
 }
 
+/// `.Paused` holds why the database could not be opened. Its file is left as it was.
 pub enum DbState { Ready, Paused(str), Closed }
 
+/// A value for one `?` of a statement.
 pub enum DbArg {
     Null,
     Int(i64),
@@ -54,6 +76,7 @@ pub fn DbArg.text(v: str) -> DbArg { .Text(v.clone()) }
 pub fn DbArg.blob(v: Vec<u8>) -> DbArg { .Blob(v.clone()) }
 pub fn DbArg.null() -> DbArg { .Null }
 
+/// A value of one column of a row.
 pub enum DbValue {
     Null,
     Int(i64),
@@ -62,6 +85,7 @@ pub enum DbValue {
     Blob(Vec<u8>),
 }
 
+/// The number of an integer column, else `.None`.
 pub fn DbValue.as_i64(v: DbValue) -> Option<i64> {
     match v {
         .Int(n) => .Some(n),
@@ -69,6 +93,7 @@ pub fn DbValue.as_i64(v: DbValue) -> Option<i64> {
     }
 }
 
+/// The text of a text column, else `.None`.
 pub fn DbValue.as_str(v: DbValue) -> Option<str> {
     match v {
         .Text(s) => .Some(s.clone()),
@@ -76,15 +101,18 @@ pub fn DbValue.as_str(v: DbValue) -> Option<str> {
     }
 }
 
+/// One SQL statement with a value for each `?` in it.
 pub struct DbStmt {
     pub sql: str,
     pub args: Vec<DbArg>,
 }
 
+/// A statement without values yet: `DbStmt.new("UPDATE item SET done = ? WHERE id = ?").arg(DbArg.int(1)).arg(DbArg.int(id))`.
 pub fn DbStmt.new(sql: str) -> DbStmt {
     DbStmt { sql: sql.clone(), args: Vec.new() }
 }
 
+/// The statement with the value for its next `?`.
 pub fn DbStmt.arg(st: DbStmt, arg: DbArg) -> DbStmt {
     let out = st.clone()
     out.args.push(arg.clone())
@@ -96,12 +124,19 @@ pub struct DbExecResult {
     pub error: str,
 }
 
+/// What a transaction did. When `ok` is false, nothing was written.
 pub struct DbTxResult {
     pub ok: bool,
     pub error: str,
+    /// The change, 0 when no undoable row changed. It belongs to the undo step `entry`, and is valid as long as that is.
     pub changeset: u64,
+    /// The undo step the change is part of, 0 for none.
+    pub entry: u64 = 0u64,
+    /// The change joined the step before it instead of starting its own.
+    pub coalesced: bool = false,
 }
 
+/// The rows of a query. When `ok` is false there are none, and `error` says why.
 pub struct DbQueryResult {
     pub ok: bool,
     pub error: str,
@@ -109,11 +144,56 @@ pub struct DbQueryResult {
     pub rows: Vec<Vec<DbValue>>,
 }
 
+/// The value at `row` and `col`, or `.None` outside of the result.
 pub fn DbQueryResult.cell(q: DbQueryResult, row: u64, col: u64) -> Option<DbValue> {
     if row >= q.rows.len() || col >= q.rows[row].len() { return .None }
     .Some(q.rows[row][col].clone())
 }
 
+/// How an undo or redo of the database went.
+@derive(Copy, Eq)
+pub enum DbUndoStatus {
+    /// The rows are back.
+    Done,
+    /// There was no step to take.
+    Empty,
+    /// The rows have changed since. Nothing was written, and the step stays, marked as `conflicted`.
+    Conflict,
+    /// The database is closed, or was opened again since.
+    StaleDb,
+    /// SQLite could not write, for example because the disk is full. The step stays.
+    Failed,
+}
+
+/// What `Db.undo` or `Db.redo` did.
+pub struct DbUndoResult {
+    pub ok: bool,
+    pub status: DbUndoStatus,
+    /// The label of the step
+    pub label: str,
+    pub error: str,
+}
+
+/// One step of `Db.undo_history`.
+pub struct UiUndoHistoryItem {
+    pub id: u64,
+    pub label: str,
+    /// The tables it changes, separated by commas
+    pub tables: str,
+    /// How many transactions it holds: more than 1 after edits with the same key joined it
+    pub coalesced: u64,
+    /// When it was last added to, in seconds since 1970
+    pub stamp_s: f64,
+    /// It was undone and can be redone
+    pub is_redo: bool,
+    /// The last attempt to take it found other values in its rows
+    pub conflicted: bool,
+}
+
+/// A connection to a SQLite database of the app, with full-text search (FTS5) and an undo journal of its own.
+///
+/// Keep one in `Data`. Every function that uses it needs `needs { bloodkit.BkDbHost }`, also `init_data`, `on` and `draw`;
+/// the app's entry provides it. An edit made with `tx` is a step in the app's Undo, in every window, without more code.
 pub struct Db {
     pub handle: u64,
     pub state: DbState,
@@ -121,6 +201,7 @@ pub struct Db {
     pub path: str,
 }
 
+/// A closed database, for a `Data` in a test that doesn't touch it.
 pub fn Db.for_test() -> Db {
     Db { handle: 0u64, state: .Closed, error: "", path: "" }
 }
@@ -212,6 +293,21 @@ priv fn db_last_error(handle: u64) -> str needs { BkDbHost } {
     bytes_to_str_lossy(buf.view_of(), n.to_u64())
 }
 
+// As in bloodkit_db_abi.h
+const BK_DB_CONFLICT: u32 = 2u32
+const BK_DB_STALE: u32 = 3u32
+const BK_DB_EMPTY: u32 = 4u32
+
+priv fn db_undo_status(rc: u32) -> DbUndoStatus {
+    if rc == 0u32 { .Done } else if rc == BK_DB_CONFLICT { .Conflict } else if rc == BK_DB_STALE { .StaleDb } else if rc == BK_DB_EMPTY { .Empty } else { .Failed }
+}
+
+/// Why a call on `handle` failed. A closed database has no last error to ask for.
+priv fn db_error(handle: u64, rc: u32) -> str needs { BkDbHost } {
+    let msg = db_last_error(handle)
+    if msg.len() > 0u64 { msg } else if rc == BK_DB_STALE || BkDbHost.db_rev(handle) == 0u64 { "database is closed" } else { "database error" }
+}
+
 struct ByteReader {
     data: Vec<u8>,
     off: u64,
@@ -293,6 +389,11 @@ priv fn decode_result(move bytes: Vec<u8>) -> DbQueryResult needs { BkDbHost } {
     DbQueryResult { ok: true, error: "", columns: move columns, rows: move rows }
 }
 
+/// Opens the database `path`, a file name in the app's own folder, a full path, or "" for one in memory.
+///
+/// `migrations` are the SQL scripts that build the schema, oldest first. Each runs once, so only ever add to the end.
+/// `tables` are the tables whose rows `tx` can undo. Name the app's own tables with a PRIMARY KEY, and leave out those of
+/// FTS5: the triggers that fill them run for an undo as well. Look at `is_ready` before using it.
 pub fn Db.open(
     path: str, migrations: Vec<str>, tables: Vec<str>, durability: DbDurability
 ) -> Db needs { BkDbHost } {
@@ -315,6 +416,7 @@ pub fn Db.open(
     Db { handle: 0u64, state: .Paused(err.clone()), error: err, path: path.clone() }
 }
 
+/// Whether the database opened. If not, `error` says why.
 pub fn Db.is_ready(db: Db) -> bool {
     match db.state {
         .Ready => true,
@@ -322,6 +424,7 @@ pub fn Db.is_ready(db: Db) -> bool {
     }
 }
 
+/// Closes the database and forgets its undo steps. Other copies of this `Db` find it closed too.
 pub fn Db.close(mut db: Db) needs { BkDbHost } {
     if db.handle != 0u64 { BkDbHost.db_close(db.handle) }
     db.handle = 0u64
@@ -343,6 +446,7 @@ pub fn Db.poll(mut db: Db) -> bool needs { BkDbHost } {
     db.handle != 0u64 && BkDbHost.db_poll(db.handle) != 0u32
 }
 
+/// Runs one statement that can't be undone, such as a sync or a setting. A change ends what could be redone.
 pub fn Db.exec(mut db: Db, sql: str, args: Vec<DbArg>) -> DbExecResult needs { BkDbHost } {
     if db.handle == 0u64 { return DbExecResult { ok: false, error: "database is closed" } }
     let sb = std.bytes.of_str(sql)
@@ -351,24 +455,34 @@ pub fn Db.exec(mut db: Db, sql: str, args: Vec<DbArg>) -> DbExecResult needs { B
     if rc == 0u32 {
         DbExecResult { ok: true, error: "" }
     } else {
-        DbExecResult { ok: false, error: db_last_error(db.handle) }
+        DbExecResult { ok: false, error: db_error(db.handle, 1u32) }
     }
 }
 
+/// Runs all `stmts` or none, as the undo step `label`: the Edit menu then says "Undo Rename Item" for "Rename Item".
+///
+/// An edit with the same `coalesce_key` as the one before, at most half a second later, joins its step, so typing or
+/// dragging undoes as one: `db.tx("Rename Item", stmts, "title:${id}")`. With "" each edit is a step of its own.
+/// A transaction that changes no row of the tables given to `open` makes no step.
 pub fn Db.tx(mut db: Db, label: str, stmts: Vec<DbStmt>, coalesce_key: str) -> DbTxResult needs { BkDbHost } {
-    let _ = label
-    let _ = coalesce_key
+    db.tx_at(label, stmts, coalesce_key, -1.0)
+}
+
+/// `tx` with the time of the edit in seconds, for tests of what joins into one step.
+pub fn Db.tx_at(mut db: Db, label: str, stmts: Vec<DbStmt>, coalesce_key: str, now_s: f64) -> DbTxResult needs { BkDbHost } {
     if db.handle == 0u64 { return DbTxResult { ok: false, error: "database is closed", changeset: 0u64 } }
     let packed = pack_stmts(stmts)
+    let lb = std.bytes.of_str(label)
+    let kb = std.bytes.of_str(coalesce_key)
     let token = [0u64]
-    let rc = BkDbHost.db_tx(db.handle, packed.view_of(), 1u32, mut token)
-    if rc == 0u32 {
-        DbTxResult { ok: true, error: "", changeset: token[0] }
-    } else {
-        DbTxResult { ok: false, error: db_last_error(db.handle), changeset: 0u64 }
-    }
+    let entry = [0u32]
+    let joined = [0u32]
+    let rc = BkDbHost.db_tx_ex(db.handle, packed.view_of(), lb.view_of(), kb.view_of(), now_s, mut token, mut entry, mut joined)
+    if rc != 0u32 { return DbTxResult { ok: false, error: db_error(db.handle, rc), changeset: 0u64 } }
+    DbTxResult { ok: true, error: "", changeset: token[0], entry: entry[0].to_u64(), coalesced: joined[0] != 0u32 }
 }
 
+/// Runs all `stmts` or none, without an undo step. A change ends what could be redone.
 pub fn Db.tx_no_undo(mut db: Db, stmts: Vec<DbStmt>) -> DbTxResult needs { BkDbHost } {
     if db.handle == 0u64 { return DbTxResult { ok: false, error: "database is closed", changeset: 0u64 } }
     let packed = pack_stmts(stmts)
@@ -377,10 +491,85 @@ pub fn Db.tx_no_undo(mut db: Db, stmts: Vec<DbStmt>) -> DbTxResult needs { BkDbH
     if rc == 0u32 {
         DbTxResult { ok: true, error: "", changeset: 0u64 }
     } else {
-        DbTxResult { ok: false, error: db_last_error(db.handle), changeset: 0u64 }
+        DbTxResult { ok: false, error: db_error(db.handle, rc), changeset: 0u64 }
     }
 }
 
+/// A number that changes with every commit, undo and redo, and when `poll` sees a commit of another connection. Like
+/// `table_rev`, which counts for one table, it is cheap enough for `draw`.
+pub fn Db.rev(db: Db) -> u64 needs { BkDbHost } {
+    if db.handle == 0u64 { return 0u64 }
+    BkDbHost.db_rev(db.handle)
+}
+
+/// Whether an edit of this database can be undone. The app's Undo may offer a step of `fx.undo` first.
+pub fn Db.can_undo(db: Db) -> bool needs { BkDbHost } { db.handle != 0u64 && BkDbHost.db_undo_count(db.handle, 0u32) > 0u32 }
+
+/// Whether an undone edit of this database can be redone.
+pub fn Db.can_redo(db: Db) -> bool needs { BkDbHost } { db.handle != 0u64 && BkDbHost.db_undo_count(db.handle, 1u32) > 0u32 }
+
+priv fn db_undo_label(db: Db, is_redo: u32) -> str needs { BkDbHost } {
+    if db.handle == 0u64 { return "" }
+    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let len = BkDbHost.db_undo_label(db.handle, is_redo, mut buf).to_u64()
+    if len > buf.len() {
+        buf = Vec.filled(len, 0u8)
+        let _ = BkDbHost.db_undo_label(db.handle, is_redo, mut buf)
+    }
+    if len == 0u64 { "" } else { bytes_to_str_lossy(buf.view_of(), len) }
+}
+
+/// The label of the edit that `undo` takes back, or "".
+pub fn Db.undo_label(db: Db) -> str needs { BkDbHost } { db_undo_label(db, 0u32) }
+
+/// The label of the edit that `redo` brings back, or "".
+pub fn Db.redo_label(db: Db) -> str needs { BkDbHost } { db_undo_label(db, 1u32) }
+
+priv fn db_undo_step(db: Db, is_redo: u32) -> DbUndoResult needs { BkDbHost } {
+    let label = db_undo_label(db, is_redo)
+    let conflict = [0u32]
+    let rc = if db.handle == 0u64 { BK_DB_STALE } else { BkDbHost.db_undo_apply(db.handle, 0u32, is_redo, mut conflict) }
+    let status: DbUndoStatus = db_undo_status(rc)
+    DbUndoResult { ok: rc == 0u32, status, label, error: if rc == 0u32 || rc == BK_DB_EMPTY { "" } else { db_error(db.handle, rc) } }
+}
+
+/// Takes back the last edit of this database, for a button of the app's own. `fx.undo_last` does what Cmd+Z does, which
+/// also covers `fx.undo`.
+pub fn Db.undo(mut db: Db) -> DbUndoResult needs { BkDbHost } { db_undo_step(db, 0u32) }
+
+/// Brings back the edit that was undone last.
+pub fn Db.redo(mut db: Db) -> DbUndoResult needs { BkDbHost } { db_undo_step(db, 1u32) }
+
+/// Forgets every undo and redo step, for example after the app replaced its content. The rows stay as they are.
+pub fn Db.clear_undo(mut db: Db) needs { BkDbHost } {
+    if db.handle != 0u64 { BkDbHost.db_undo_clear(db.handle) }
+}
+
+/// Every step in the order it was made, for a list of the history: those that can be undone, then those that can be redone.
+pub fn Db.undo_history(db: Db) -> Vec<UiUndoHistoryItem> needs { BkDbHost } {
+    let out: Vec<UiUndoHistoryItem> = Vec.new()
+    if db.handle == 0u64 { return out }
+    let .Some(bytes) = db_take_result(BkDbHost.db_undo_history(db.handle)) else { return out }
+    let r = ByteReader { data: move bytes, off: 0u64 }
+    for _ in 0..r.u32() {
+        let id = r.u32().to_u64()
+        let flags = r.u32()
+        let stamp_s = BkDbHost.db_f64_from_bits(r.u64())
+        let coalesced = r.u32().to_u64()
+        let label_len = r.u32().to_u64()
+        let label = r.str(label_len)
+        let tables_len = r.u32().to_u64()
+        let tables = r.str(tables_len)
+        out.push(UiUndoHistoryItem {
+            id, label, tables, coalesced, stamp_s,
+            is_redo: (flags & 1u32) != 0u32,
+            conflicted: (flags & 2u32) != 0u32,
+        })
+    }
+    out
+}
+
+/// Runs a SELECT, or an INSERT, UPDATE or DELETE with RETURNING, and reads all its rows. A change can't be undone.
 pub fn Db.query(mut db: Db, sql: str, args: Vec<DbArg>) -> DbQueryResult needs { BkDbHost } {
     if db.handle == 0u64 {
         return DbQueryResult { ok: false, error: "database is closed", columns: Vec.new(), rows: Vec.new() }
@@ -389,19 +578,25 @@ pub fn Db.query(mut db: Db, sql: str, args: Vec<DbArg>) -> DbQueryResult needs {
     let ab = pack_args(args)
     let token = BkDbHost.db_query(db.handle, sb.view_of(), ab.view_of())
     if token == 0u64 {
-        return DbQueryResult { ok: false, error: db_last_error(db.handle), columns: Vec.new(), rows: Vec.new() }
+        return DbQueryResult { ok: false, error: db_error(db.handle, 1u32), columns: Vec.new(), rows: Vec.new() }
     }
-    let len = BkDbHost.db_result_len(token)
-    let buf: Vec<u8> = Vec.with_capacity(len)
-    for _ in 0..len { buf.push(0u8) }
-    let got = BkDbHost.db_result_copy(token, mut buf)
-    BkDbHost.db_result_free(token)
-    if got.to_u64() != len {
+    let .Some(bytes) = db_take_result(token) else {
         return DbQueryResult { ok: false, error: "query result copy failed", columns: Vec.new(), rows: Vec.new() }
     }
-    decode_result(move buf)
+    decode_result(move bytes)
 }
 
+/// The bytes behind `token`, which this frees.
+priv fn db_take_result(token: u64) -> Option<Vec<u8>> needs { BkDbHost } {
+    if token == 0u64 { return .None }
+    let len = BkDbHost.db_result_len(token)
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let got = BkDbHost.db_result_copy(token, mut buf).to_u64()
+    BkDbHost.db_result_free(token)
+    if got == len { .Some(move buf) } else { .None }
+}
+
+/// The first value of a pragma, such as `db.pragma_text("PRAGMA journal_mode")`, or "".
 pub fn Db.pragma_text(mut db: Db, pragma: str) -> str needs { BkDbHost } {
     if db.handle == 0u64 { return "" }
     let pb = std.bytes.of_str(pragma)
@@ -413,9 +608,10 @@ pub fn Db.pragma_text(mut db: Db, pragma: str) -> str needs { BkDbHost } {
 }
 
 // ----------------------------------------------------------------------------
-// Shared app-level Undo Store (changeset tokens, 500 ms coalescing, strict abort)
+// An undo stack the app keeps itself (changesets with messages, 500 ms coalescing, strict abort)
 // ----------------------------------------------------------------------------
 
+/// One step of a `UiUndoStore`.
 pub struct UiUndoEntry<Msg> {
     pub id: u64,
     pub generation: u64,
@@ -426,8 +622,14 @@ pub struct UiUndoEntry<Msg> {
     pub changesets: Vec<u64>,
     pub undo_msg: Option<Msg>,
     pub redo_msg: Option<Msg>,
+    /// The last attempt to take it found other values in its rows
+    pub conflicted: bool = false,
 }
 
+/// An undo stack outside of the app's Undo, for steps that carry messages of their own, such as one for each document.
+///
+/// Most apps don't need one: `Db.tx` already puts its edits in the Edit menu. A change given to `push_db` moves here from
+/// there. The store owns its changesets, so end it with `clear`.
 pub struct UiUndoStore<Msg> {
     pub undo: Vec<UiUndoEntry<Msg>>,
     pub redo: Vec<UiUndoEntry<Msg>>,
@@ -437,6 +639,7 @@ pub struct UiUndoStore<Msg> {
     pub coalesce_window_s: f64,
 }
 
+/// An empty store that keeps 100 steps and joins edits at most half a second apart.
 pub fn UiUndoStore.new<Msg>() -> UiUndoStore<Msg> {
     UiUndoStore {
         undo: Vec.new(),
@@ -448,16 +651,22 @@ pub fn UiUndoStore.new<Msg>() -> UiUndoStore<Msg> {
     }
 }
 
+/// Whether there is a step to undo.
 pub fn UiUndoStore.can_undo<Msg>(s: UiUndoStore<Msg>) -> bool { s.undo.len() > 0u64 }
+/// Whether there is a step to redo.
 pub fn UiUndoStore.can_redo<Msg>(s: UiUndoStore<Msg>) -> bool { s.redo.len() > 0u64 }
+/// How many steps can be undone.
 pub fn UiUndoStore.undo_len<Msg>(s: UiUndoStore<Msg>) -> u64 { s.undo.len() }
+/// How many steps can be redone.
 pub fn UiUndoStore.redo_len<Msg>(s: UiUndoStore<Msg>) -> u64 { s.redo.len() }
 
+/// The label of the step that `undo` takes, or "".
 pub fn UiUndoStore.undo_label<Msg>(s: UiUndoStore<Msg>) -> str {
     if s.undo.len() == 0u64 { return "" }
     s.undo[s.undo.len() - 1u64].label.clone()
 }
 
+/// The label of the step that `redo` takes, or "".
 pub fn UiUndoStore.redo_label<Msg>(s: UiUndoStore<Msg>) -> str {
     if s.redo.len() == 0u64 { return "" }
     s.redo[s.redo.len() - 1u64].label.clone()
@@ -469,25 +678,18 @@ priv fn free_tokens(tokens: Vec<u64>) needs { BkDbHost } {
     }
 }
 
-priv fn retire_entry<Msg>(move e: UiUndoEntry<Msg>) needs { BkDbHost } {
-    free_tokens(e.changesets)
-}
-
 priv fn clear_stack<Msg>(mut stack: Vec<UiUndoEntry<Msg>>) needs { BkDbHost } {
-    for i in 0..stack.len() {
-        for j in 0..stack[i].changesets.len() {
-            let tok = stack[i].changesets[j]
-            if tok != 0u64 { BkDbHost.db_changeset_free(tok) }
-        }
-    }
+    for i in 0..stack.len() { free_tokens(stack[i].changesets) }
     stack.clear()
 }
 
+/// Forgets every step.
 pub fn UiUndoStore.clear<Msg>(mut s: UiUndoStore<Msg>) needs { BkDbHost } {
     clear_stack(mut s.undo)
     clear_stack(mut s.redo)
 }
 
+/// Forgets every step and starts a new generation, for a store whose document was replaced.
 pub fn UiUndoStore.reset<Msg>(mut s: UiUndoStore<Msg>) needs { BkDbHost } {
     s.generation = s.generation + 1u64
     s.clear()
@@ -507,23 +709,48 @@ pub fn UiUndoStore.touch<Msg>(mut s: UiUndoStore<Msg>) needs { BkDbHost } {
     s.barrier()
 }
 
+/// Adds the change of a `Db.tx`: `push_db(label, key, now, db.handle, result.changeset, undo_msg, redo_msg)`. It leaves the
+/// app's own Undo and belongs to this store. An edit with the same key within half a second joins the last step, which
+/// takes the new label. A transaction that changed nothing has no changeset, and makes no step.
 pub fn UiUndoStore.push_db<Msg: std.Clone>(
     mut s: UiUndoStore<Msg>,
     label: str, coalesce_key: str, now_s: f64,
     db_handle: u64, changeset: u64,
     undo_msg: Option<Msg>, redo_msg: Option<Msg>
 ) needs { BkDbHost } {
+    if changeset == 0u64 || BkDbHost.db_undo_take(db_handle, changeset) == 0u32 { return }
+    undo_store_push(mut s, label, coalesce_key, now_s, db_handle, changeset, undo_msg, redo_msg)
+}
+
+/// Adds a step without a database change, only messages. Edits with the same key join as in `push_db`.
+pub fn UiUndoStore.push<Msg: std.Clone>(
+    mut s: UiUndoStore<Msg>,
+    label: str, coalesce_key: str, now_s: f64,
+    undo_msg: Option<Msg>, redo_msg: Option<Msg>
+) needs { BkDbHost } {
+    undo_store_push(mut s, label, coalesce_key, now_s, 0u64, 0u64, undo_msg, redo_msg)
+}
+
+priv fn undo_store_push<Msg: std.Clone>(
+    mut s: UiUndoStore<Msg>,
+    label: str, coalesce_key: str, now_s: f64,
+    db_handle: u64, changeset: u64,
+    undo_msg: Option<Msg>, redo_msg: Option<Msg>
+) needs { BkDbHost } {
     clear_stack(mut s.redo)
-    if changeset != 0u64 && s.undo.len() > 0u64 {
+    if s.undo.len() > 0u64 {
         let top = s.undo.len() - 1u64
-        let can = coalesce_key.len() > 0u64
+        let joins = coalesce_key.len() > 0u64
             && s.undo[top].coalesce_key == coalesce_key
             && s.undo[top].db_handle == db_handle
             && s.undo[top].generation == s.generation
+            && !s.undo[top].conflicted
             && now_s >= s.undo[top].stamp_s
             && now_s - s.undo[top].stamp_s <= s.coalesce_window_s
-        if can {
-            s.undo[top].changesets.push(changeset)
+        if joins {
+            // Undo goes back to before the first edit, so its message stays
+            if changeset != 0u64 { s.undo[top].changesets.push(changeset) }
+            s.undo[top].label = label.clone()
             s.undo[top].stamp_s = now_s
             s.undo[top].redo_msg = redo_msg.clone()
             return
@@ -531,7 +758,7 @@ pub fn UiUndoStore.push_db<Msg: std.Clone>(
     }
     let tokens: Vec<u64> = Vec.new()
     if changeset != 0u64 { tokens.push(changeset) }
-    let entry = UiUndoEntry {
+    s.undo.push(UiUndoEntry {
         id: s.next_id,
         generation: s.generation,
         label: label.clone(),
@@ -541,110 +768,64 @@ pub fn UiUndoStore.push_db<Msg: std.Clone>(
         changesets: move tokens,
         undo_msg: undo_msg.clone(),
         redo_msg: redo_msg.clone(),
-    }
+    })
     s.next_id = s.next_id + 1u64
-    s.undo.push(move entry)
     while s.undo.len() > s.max_entries && s.undo.len() > 1u64 {
-        let old: Option<UiUndoEntry<Msg>> = .None
-        try { old = .Some(s.undo.remove(0u64)?) } catch { std.NotFound { .. } => break }
-        if old is .Some(e) { retire_entry(move e) }
-    }
-    while s.redo.len() > s.max_entries && s.redo.len() > 1u64 {
-        let old: Option<UiUndoEntry<Msg>> = .None
-        try { old = .Some(s.redo.remove(0u64)?) } catch { std.NotFound { .. } => break }
-        if old is .Some(e) { retire_entry(move e) }
-    }
-}
-
-pub fn UiUndoStore.push<Msg: std.Clone>(
-    mut s: UiUndoStore<Msg>,
-    label: str, coalesce_key: str, now_s: f64,
-    undo_msg: Option<Msg>, redo_msg: Option<Msg>
-) {
-    let _ = coalesce_key
-    let _ = now_s
-    s.redo.clear()
-    let entry = UiUndoEntry {
-        id: s.next_id,
-        generation: s.generation,
-        label: label.clone(),
-        coalesce_key: "",
-        stamp_s: now_s,
-        db_handle: 0u64,
-        changesets: Vec.new(),
-        undo_msg: undo_msg.clone(),
-        redo_msg: redo_msg.clone(),
-    }
-    s.next_id = s.next_id + 1u64
-    s.undo.push(move entry)
-    while s.undo.len() > s.max_entries && s.undo.len() > 1u64 {
+        free_tokens(s.undo[0].changesets)
         try { let _ = s.undo.remove(0u64)? } catch { std.NotFound { .. } => break }
     }
 }
 
+/// What `UiUndoStore.undo` or `redo` did.
 pub struct UiUndoOutcome<Msg> {
     pub ok: bool,
     pub had_entry: bool,
+    /// The kind of conflict SQLite found, plus 64 after another error. 0 when there was none
     pub conflict: u32,
+    /// The label of the step
     pub label: str,
+    /// The message of the step, only when `ok`
     pub msg: Option<Msg>,
+    pub status: DbUndoStatus = .Done,
 }
 
-fn undo_outcome<Msg: std.Clone>(ok: bool, had_entry: bool, conflict: u32, label: str, msg: Option<Msg>) -> UiUndoOutcome<Msg> {
-    UiUndoOutcome { ok, had_entry, conflict, label: label.clone(), msg: msg.clone() }
-}
-
-priv fn apply_tokens(handle: u64, tokens: Vec<u64>, invert: bool) -> (u32, u32) needs { BkDbHost } {
-    if tokens.len() == 0u64 || handle == 0u64 { return (0u32, 0u32) }
+/// Takes the last step of one stack and moves it to the other. One that conflicts stays, since its rows may come to fit
+/// again; one whose database is closed can't ever, and goes.
+priv fn undo_store_step<Msg: std.Clone>(mut s: UiUndoStore<Msg>, is_redo: bool) -> UiUndoOutcome<Msg> needs { BkDbHost } {
+    let n = if is_redo { s.redo.len() } else { s.undo.len() }
+    if n == 0u64 { return UiUndoOutcome { ok: false, had_entry: false, conflict: 0u32, label: "", msg: .None, status: .Empty } }
+    let entry: UiUndoEntry<Msg> = if is_redo { s.redo[n - 1u64].clone() } else { s.undo[n - 1u64].clone() }
     let conflict = [0u32]
-    let rc = BkDbHost.db_apply(handle, tokens.view_of(), if invert { 1u32 } else { 0u32 }, mut conflict)
-    (rc, conflict[0])
-}
-
-pub fn UiUndoStore.undo<Msg: std.Clone>(mut s: UiUndoStore<Msg>) -> UiUndoOutcome<Msg> needs { BkDbHost } {
-    if s.undo.len() == 0u64 {
-        return undo_outcome<Msg>(false, false, 0u32, "", .None)
+    let rc = if entry.changesets.len() == 0u64 { 0u32 } else {
+        BkDbHost.db_apply(entry.db_handle, entry.changesets.view_of(), if is_redo { 0u32 } else { 1u32 }, mut conflict)
     }
-    let last = s.undo.len() - 1u64
-    let entry: UiUndoEntry<Msg> = s.undo[last].clone()
-    let (rc, conflict) = apply_tokens(entry.db_handle, entry.changesets, true)
-    try { let _ = s.undo.remove(last)? } catch { std.NotFound { .. } => () }
-    if rc != 0u32 {
-        retire_entry(move entry)
+    let label = entry.label.clone()
+    let status: DbUndoStatus = db_undo_status(rc)
+    if rc != 0u32 && status != .StaleDb {
+        if is_redo { s.redo[n - 1u64].conflicted = true } else { s.undo[n - 1u64].conflicted = true }
         s.barrier()
-        return undo_outcome<Msg>(false, true, if rc == 2u32 { conflict } else { conflict + 64u32 }, "", .None)
+        return UiUndoOutcome { ok: false, had_entry: true, conflict: if rc == BK_DB_CONFLICT { conflict[0] } else { 64u32 }, label, msg: .None, status }
     }
-    let label = entry.label.clone()
-    let msg = entry.undo_msg.clone()
-    let moved = entry
-    if moved.db_handle != 0u64 && moved.changesets.len() > 0u64 {
-        // keep tokens for redo
+    try { let _ = if is_redo { s.redo.remove(n - 1u64)? } else { s.undo.remove(n - 1u64)? } } catch { std.NotFound { .. } => () }
+    if status == .StaleDb {
+        free_tokens(entry.changesets)
+        return UiUndoOutcome { ok: false, had_entry: true, conflict: 64u32, label, msg: .None, status }
     }
-    s.redo.push(move moved)
+    let msg = if is_redo { entry.redo_msg.clone() } else { entry.undo_msg.clone() }
+    entry.coalesce_key = ""
+    entry.conflicted = false
+    if is_redo { s.undo.push(move entry) } else { s.redo.push(move entry) }
     s.barrier()
-    undo_outcome<Msg>(true, true, 0u32, label, msg)
+    UiUndoOutcome { ok: true, had_entry: true, conflict: 0u32, label, msg }
 }
 
-pub fn UiUndoStore.redo<Msg: std.Clone>(mut s: UiUndoStore<Msg>) -> UiUndoOutcome<Msg> needs { BkDbHost } {
-    if s.redo.len() == 0u64 {
-        return undo_outcome<Msg>(false, false, 0u32, "", .None)
-    }
-    let last = s.redo.len() - 1u64
-    let entry: UiUndoEntry<Msg> = s.redo[last].clone()
-    let (rc, conflict) = apply_tokens(entry.db_handle, entry.changesets, false)
-    try { let _ = s.redo.remove(last)? } catch { std.NotFound { .. } => () }
-    if rc != 0u32 {
-        retire_entry(move entry)
-        return undo_outcome<Msg>(false, true, if rc == 2u32 { conflict } else { conflict + 64u32 }, "", .None)
-    }
-    let label = entry.label.clone()
-    let msg = entry.redo_msg.clone()
-    let moved = entry
-    moved.coalesce_key = ""
-    s.undo.push(move moved)
-    undo_outcome<Msg>(true, true, 0u32, label, msg)
-}
+/// Takes back the last step and returns its message. After a conflict nothing is written and the step stays.
+pub fn UiUndoStore.undo<Msg: std.Clone>(mut s: UiUndoStore<Msg>) -> UiUndoOutcome<Msg> needs { BkDbHost } { undo_store_step(mut s, false) }
 
+/// Brings back the step that was undone last and returns its message.
+pub fn UiUndoStore.redo<Msg: std.Clone>(mut s: UiUndoStore<Msg>) -> UiUndoOutcome<Msg> needs { BkDbHost } { undo_store_step(mut s, true) }
+
+/// The tables a changeset touches, separated by commas.
 pub fn UiUndoStore.changeset_tables(token: u64) -> str needs { BkDbHost } {
     if token == 0u64 { return "" }
     let buf: Vec<u8> = Vec.with_capacity(1024u64)
@@ -654,6 +835,7 @@ pub fn UiUndoStore.changeset_tables(token: u64) -> str needs { BkDbHost } {
     bytes_to_str_lossy(buf.view_of(), n.to_u64())
 }
 
+/// The size of a changeset in bytes, 0 for one that is gone.
 pub fn UiUndoStore.changeset_len(token: u64) -> u64 needs { BkDbHost } {
     if token == 0u64 { return 0u64 }
     BkDbHost.db_changeset_len(token)

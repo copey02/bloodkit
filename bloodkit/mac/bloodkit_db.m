@@ -13,11 +13,12 @@
 #include <limits.h>
 #include <strings.h>
 #include <stdatomic.h>
+#include <pthread.h>
+#include <time.h>
 #include "bloodkit_db_abi.h"
+#include "bloodkit_undo_bridge.h"
 
-#define BK_DB_MAGIC 0x424B4442u
 #define BK_DB_APPLICATION_ID 0x424B4442u
-#define BK_DB_BLOB_MAGIC 0x424B424Cu
 #define BK_STMT_CACHE 16
 #define BK_REV_TABLES 64
 
@@ -34,8 +35,37 @@ typedef struct {
     uint32_t rev;
 } BkTableRev;
 
+/// One step of the undo journal: a transaction, and those that joined it.
 typedef struct {
-    uint32_t magic;
+    uint32_t id;
+    bool conflicted;
+    double stamp;
+    char *label;
+    char *key;        // "" once no edit may join
+    uint64_t *sets;   // changeset tokens, oldest first
+    size_t count;
+    size_t cap;
+} BkUndoEntry;
+
+typedef struct {
+    BkUndoEntry *v;   // the next step to take is the last
+    size_t n;
+    size_t cap;
+} BkUndoStack;
+
+typedef struct {
+    BkUndoStack undo;
+    BkUndoStack redo;
+} BkDbUndo;
+
+typedef struct {
+    uint64_t handle;
+    pthread_mutex_t lock;     // held during each call; recursive, since the native undo stack calls back
+    int refs;                 // calls under way, and one for the handle; guarded by g_live_lock
+    bool closed;
+    BkDbUndo journal;
+    uint32_t opened;          // the first epoch, so that two connections never share a bk_db_rev
+    uint32_t commits;
     sqlite3 *db;
     char **tables;
     size_t table_count;
@@ -55,10 +85,11 @@ typedef struct {
     int64_t data_version;
 } BkDb;
 
+/// A query's result or a changeset. It lives as long as its token.
 typedef struct {
-    uint32_t magic;
     int len;
     uint8_t *data;
+    uint64_t journal; // the connection whose journal holds this changeset, or 0
 } BkDbBlob;
 
 typedef struct {
@@ -73,18 +104,142 @@ typedef struct {
     size_t cap;
 } BkBuf;
 
-static BkDb *db_from_handle(uint64_t handle) {
-    if (handle == 0u) return NULL;
-    BkDb *d = (BkDb *)(uintptr_t)handle;
-    if (d->magic != BK_DB_MAGIC) return NULL;
-    return d;
+// ----------------------------------------------------------------------------
+// Live handles: what a number from outside may still name
+// ----------------------------------------------------------------------------
+
+typedef struct {
+    void *ptr;
+    uint32_t gen;       // never 0, so no handle is
+    uint32_t next_free; // index + 1
+} BkLiveSlot;
+
+typedef struct {
+    BkLiveSlot *v;
+    uint32_t n;
+    uint32_t cap;
+    uint32_t free_head;
+    uint32_t live;
+} BkLiveTable;
+
+static pthread_mutex_t g_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static BkLiveTable g_live_dbs;
+static BkLiveTable g_live_blobs;
+
+/// 0 when out of memory.
+static uint64_t live_add(BkLiveTable *t, void *ptr) {
+    pthread_mutex_lock(&g_live_lock);
+    uint32_t i = 0u;
+    if (t->free_head) {
+        i = t->free_head - 1u;
+        t->free_head = t->v[i].next_free;
+    } else {
+        if (t->n == t->cap) {
+            uint32_t cap = t->cap ? t->cap * 2u : 16u;
+            BkLiveSlot *v = (BkLiveSlot *)realloc(t->v, (size_t)cap * sizeof(BkLiveSlot));
+            if (!v) {
+                pthread_mutex_unlock(&g_live_lock);
+                return 0u;
+            }
+            t->v = v;
+            t->cap = cap;
+        }
+        i = t->n++;
+        t->v[i].gen = 1u;
+    }
+    t->v[i].ptr = ptr;
+    t->live++;
+    uint64_t handle = ((uint64_t)t->v[i].gen << 32) | (i + 1u);
+    pthread_mutex_unlock(&g_live_lock);
+    return handle;
 }
 
-static BkDbBlob *blob_from_token(uint64_t token) {
-    if (token == 0u) return NULL;
-    BkDbBlob *b = (BkDbBlob *)(uintptr_t)token;
-    if (b->magic != BK_DB_BLOB_MAGIC) return NULL;
-    return b;
+/// Call it with g_live_lock held.
+static BkLiveSlot *live_slot(BkLiveTable *t, uint64_t handle) {
+    uint32_t i = (uint32_t)handle;
+    if (i == 0u || i > t->n) return NULL;
+    BkLiveSlot *s = &t->v[i - 1u];
+    return s->ptr && s->gen == (uint32_t)(handle >> 32) ? s : NULL;
+}
+
+static void *live_get(BkLiveTable *t, uint64_t handle) {
+    pthread_mutex_lock(&g_live_lock);
+    BkLiveSlot *s = live_slot(t, handle);
+    void *ptr = s ? s->ptr : NULL;
+    pthread_mutex_unlock(&g_live_lock);
+    return ptr;
+}
+
+static void *live_remove(BkLiveTable *t, uint64_t handle) {
+    pthread_mutex_lock(&g_live_lock);
+    BkLiveSlot *s = live_slot(t, handle);
+    void *ptr = NULL;
+    if (s) {
+        ptr = s->ptr;
+        s->ptr = NULL;
+        if (++s->gen == 0u) s->gen = 1u;
+        s->next_free = t->free_head;
+        t->free_head = (uint32_t)handle;
+        t->live--;
+    }
+    pthread_mutex_unlock(&g_live_lock);
+    return ptr;
+}
+
+static void db_destroy(BkDb *d);
+static void journal_clear(BkDb *d);
+
+static void db_unref(BkDb *d) {
+    pthread_mutex_lock(&g_live_lock);
+    bool last = --d->refs == 0;
+    pthread_mutex_unlock(&g_live_lock);
+    if (last) db_destroy(d);
+}
+
+static void db_leave(BkDb **held) {
+    if (!*held) return;
+    pthread_mutex_unlock(&(*held)->lock);
+    db_unref(*held);
+}
+
+/// The open connection, locked and kept until `db_leave`. NULL for a handle that is closed or was never given out.
+static BkDb *db_enter(uint64_t handle) {
+    pthread_mutex_lock(&g_live_lock);
+    BkLiveSlot *s = live_slot(&g_live_dbs, handle);
+    BkDb *d = s ? (BkDb *)s->ptr : NULL;
+    if (d) d->refs++;
+    pthread_mutex_unlock(&g_live_lock);
+    if (!d) return NULL;
+    pthread_mutex_lock(&d->lock);
+    if (!d->closed) return d;
+    db_leave(&d); // closed while this call waited
+    return NULL;
+}
+
+/// The connection for the rest of the function.
+#define BK_DB_ENTER(d, handle) __attribute__((cleanup(db_leave))) BkDb *d = db_enter(handle)
+
+static BkDbBlob *blob_from_token(uint64_t token) { return (BkDbBlob *)live_get(&g_live_blobs, token); }
+
+/// Gives `data`, from malloc, a token. Frees it and returns 0 when out of memory.
+static uint64_t blob_add(uint8_t *data, size_t len) {
+    BkDbBlob *b = len <= (size_t)INT_MAX ? (BkDbBlob *)calloc(1u, sizeof(BkDbBlob)) : NULL;
+    if (b) {
+        b->len = (int)len;
+        b->data = data;
+        uint64_t token = live_add(&g_live_blobs, b);
+        if (token) return token;
+    }
+    free(b);
+    free(data);
+    return 0u;
+}
+
+static void blob_free(uint64_t token) {
+    BkDbBlob *b = (BkDbBlob *)live_remove(&g_live_blobs, token);
+    if (!b) return;
+    free(b->data);
+    free(b);
 }
 
 static void db_set_err(BkDb *d, const char *fmt, ...) {
@@ -266,6 +421,11 @@ static bool exec_sql(BkDb *d, const char *sql) {
     return true;
 }
 
+/// Ends a failed transaction. The error is the one that led here, also when SQLite has rolled back by itself already.
+static void roll_back(BkDb *d) {
+    sqlite3_exec(d->db, "ROLLBACK;", NULL, NULL, NULL);
+}
+
 static int pragma_int(sqlite3 *db, const char *sql) {
     sqlite3_stmt *st = NULL;
     int value = -1;
@@ -331,7 +491,7 @@ static void db_destroy(BkDb *d) {
     for (size_t i = 0; i < d->rev_count; i++) free(d->revs[i].name);
     for (size_t i = 0; i < d->table_count; i++) free(d->tables[i]);
     free(d->tables);
-    d->magic = 0u;
+    pthread_mutex_destroy(&d->lock);
     free(d);
 }
 
@@ -520,6 +680,178 @@ static char *resolve_db_path(const uint8_t *path, size_t path_len, bool *out_mem
     return full;
 }
 
+// ----------------------------------------------------------------------------
+// The undo journal
+// ----------------------------------------------------------------------------
+
+static uint32_t next_entry_id(void) {
+    static _Atomic uint32_t last = 0u; // one count for all connections: they share the app's native stack
+    uint32_t id = atomic_fetch_add_explicit(&last, 1u, memory_order_relaxed) + 1u;
+    return id ? id : next_entry_id();
+}
+
+static double wall_clock(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static char *dup_bytes(const uint8_t *p, size_t n) {
+    char *out = (char *)malloc(n + 1u);
+    if (!out) return NULL;
+    if (n > 0u) memcpy(out, p, n);
+    out[n] = 0;
+    return out;
+}
+
+static void entry_free(BkUndoEntry *e) {
+    for (size_t i = 0; i < e->count; i++) blob_free(e->sets[i]);
+    free(e->sets);
+    free(e->label);
+    free(e->key);
+    *e = (BkUndoEntry){0};
+}
+
+static bool stack_reserve(BkUndoStack *s) {
+    if (s->n < s->cap) return true;
+    size_t cap = s->cap ? s->cap * 2u : 8u;
+    BkUndoEntry *v = (BkUndoEntry *)realloc(s->v, cap * sizeof(BkUndoEntry));
+    if (!v) return false;
+    s->v = v;
+    s->cap = cap;
+    return true;
+}
+
+static BkUndoEntry stack_take(BkUndoStack *s, size_t i) {
+    BkUndoEntry e = s->v[i];
+    memmove(&s->v[i], &s->v[i + 1u], (s->n - i - 1u) * sizeof(BkUndoEntry));
+    s->n--;
+    return e;
+}
+
+static bool journal_find(BkDb *d, uint32_t id, BkUndoStack **out_stack, size_t *out_i) {
+    BkUndoStack *stacks[2] = { &d->journal.undo, &d->journal.redo };
+    for (int k = 0; k < 2; k++) {
+        for (size_t i = stacks[k]->n; i-- > 0u;) {
+            if (stacks[k]->v[i].id != id) continue;
+            *out_stack = stacks[k];
+            *out_i = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Removes a step here and from the native stack. It is out of the journal by the time that one says it let go.
+static void journal_drop(BkDb *d, BkUndoStack *s, size_t i) {
+    BkUndoEntry e = stack_take(s, i);
+    if (g_bk_undo_bridge.drop) g_bk_undo_bridge.drop(d->handle, e.id);
+    entry_free(&e);
+}
+
+/// The next edit starts a step of its own.
+static void journal_barrier(BkDb *d) {
+    if (d->journal.undo.n > 0u) d->journal.undo.v[d->journal.undo.n - 1u].key[0] = 0;
+}
+
+/// A change that can't be undone: what could be redone may no longer fit the rows.
+static void journal_touch(BkDb *d) {
+    while (d->journal.redo.n > 0u) journal_drop(d, &d->journal.redo, d->journal.redo.n - 1u);
+    journal_barrier(d);
+}
+
+static void journal_clear(BkDb *d) {
+    if (g_bk_undo_bridge.drop && d->journal.undo.n + d->journal.redo.n > 0u) g_bk_undo_bridge.drop(d->handle, 0u);
+    BkUndoStack *stacks[2] = { &d->journal.undo, &d->journal.redo };
+    for (int k = 0; k < 2; k++) {
+        for (size_t i = 0; i < stacks[k]->n; i++) entry_free(&stacks[k]->v[i]);
+        free(stacks[k]->v);
+        *stacks[k] = (BkUndoStack){0};
+    }
+}
+
+/// Publishes what was committed. `journaled` when the journal gets these rows as a step.
+static void committed(BkDb *d, bool journaled) {
+    bool wrote = d->dirty != 0u || d->dirty_wide;
+    rev_flush(d);
+    if (!wrote) return;
+    d->commits++;
+    if (!journaled) journal_touch(d);
+}
+
+static uint32_t apply_sets(BkDb *d, const uint64_t *tokens, size_t count, bool invert, uint32_t *out_conflict);
+
+static uint32_t journal_apply(BkDb *d, uint32_t id, bool redo, uint32_t *out_conflict) {
+    BkUndoStack *from = redo ? &d->journal.redo : &d->journal.undo;
+    BkUndoStack *to = redo ? &d->journal.undo : &d->journal.redo;
+    if (from->n == 0u) return id ? BK_DB_STALE : BK_DB_EMPTY;
+    BkUndoEntry *e = &from->v[from->n - 1u];
+    if (id && e->id != id) return BK_DB_STALE;
+    if (!stack_reserve(to)) {
+        db_set_err(d, "out of memory");
+        return BK_DB_ERR;
+    }
+    uint32_t rc = apply_sets(d, e->sets, e->count, !redo, out_conflict);
+    if (rc != BK_DB_OK) {
+        if (rc == BK_DB_CONFLICT) e->conflicted = true;
+        return rc;
+    }
+    e->conflicted = false;
+    e->key[0] = 0;
+    to->v[to->n++] = stack_take(from, from->n - 1u);
+    journal_barrier(d);
+    return BK_DB_OK;
+}
+
+// What the native stack asks of the journal
+
+static uint32_t bridge_apply(uint64_t handle, uint32_t entry, uint32_t is_redo) {
+    BK_DB_ENTER(d, handle);
+    if (!d) return BK_DB_STALE;
+    d->last_err[0] = 0;
+    uint32_t conflict = 0u;
+    return journal_apply(d, entry, is_redo != 0u, &conflict);
+}
+
+static uint32_t bridge_state(uint64_t handle, uint32_t entry) {
+    BK_DB_ENTER(d, handle);
+    BkUndoStack *s = NULL;
+    size_t i = 0u;
+    if (!d || !journal_find(d, entry, &s, &i)) return 0u;
+    return s == &d->journal.redo ? 2u : 1u;
+}
+
+static void bridge_forget(uint64_t handle, uint32_t entry) {
+    BK_DB_ENTER(d, handle);
+    BkUndoStack *s = NULL;
+    size_t i = 0u;
+    if (!d || !journal_find(d, entry, &s, &i)) return;
+    BkUndoEntry e = stack_take(s, i);
+    entry_free(&e);
+}
+
+static void bridge_each(void (*fn)(uint64_t db, uint32_t entry, uint32_t is_redo, const char *label)) {
+    for (uint32_t k = 0u;; k++) {
+        pthread_mutex_lock(&g_live_lock);
+        bool more = k < g_live_dbs.n;
+        BkLiveSlot s = more ? g_live_dbs.v[k] : (BkLiveSlot){0};
+        pthread_mutex_unlock(&g_live_lock);
+        if (!more) return;
+        if (!s.ptr) continue;
+        BK_DB_ENTER(d, ((uint64_t)s.gen << 32) | (k + 1u));
+        if (!d) continue;
+        for (size_t i = 0; i < d->journal.undo.n; i++) fn(d->handle, d->journal.undo.v[i].id, 0u, d->journal.undo.v[i].label);
+        for (size_t i = d->journal.redo.n; i-- > 0u;) fn(d->handle, d->journal.redo.v[i].id, 1u, d->journal.redo.v[i].label);
+    }
+}
+
+__attribute__((constructor)) static void bridge_connect(void) {
+    g_bk_undo_bridge.apply = bridge_apply;
+    g_bk_undo_bridge.state = bridge_state;
+    g_bk_undo_bridge.forget = bridge_forget;
+    g_bk_undo_bridge.each = bridge_each;
+}
+
 uint32_t bk_db_open(
     const uint8_t *path, size_t path_len,
     const uint8_t *migrations, size_t migrations_len,
@@ -537,7 +869,12 @@ uint32_t bk_db_open(
         fill_err(err_buf, err_cap, out_err_len, "out of memory");
         return BK_DB_ERR;
     }
-    d->magic = BK_DB_MAGIC;
+    d->refs = 1;
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&d->lock, &attr);
+    pthread_mutexattr_destroy(&attr);
     bool memory = false;
     char *dir = NULL;
     char *cpath = resolve_db_path(path, path_len, &memory, &dir);
@@ -686,12 +1023,17 @@ uint32_t bk_db_open(
     }
 
     rev_discard(d);   // migrations are part of what a new connection starts from
-    d->epoch = next_epoch();
+    d->epoch = d->opened = next_epoch();
     d->data_version = read_data_version(d);
 
+    d->handle = live_add(&g_live_dbs, d);
+    if (!d->handle) {
+        db_set_err(d, "out of memory");
+        goto fail;
+    }
     free(cpath);
     free(dir);
-    *out_handle = (uint64_t)(uintptr_t)d;
+    *out_handle = d->handle;
     return BK_DB_OK;
 
 fail:
@@ -707,13 +1049,16 @@ fail:
 }
 
 void bk_db_close(uint64_t handle) {
-    BkDb *d = db_from_handle(handle);
+    BK_DB_ENTER(d, handle);
     if (!d) return;
-    db_destroy(d);
+    (void)live_remove(&g_live_dbs, handle);
+    d->closed = true;
+    journal_clear(d);
+    db_unref(d); // the handle's; the memory goes when this call and any other lets go
 }
 
 uint64_t bk_db_table_rev(uint64_t handle, const uint8_t *table, size_t table_len) {
-    BkDb *d = db_from_handle(handle);
+    BK_DB_ENTER(d, handle);
     if (!d) return 0u;
     uint32_t rev = 0u;
     for (size_t i = 0; i < d->rev_count; i++) {
@@ -727,18 +1072,19 @@ uint64_t bk_db_table_rev(uint64_t handle, const uint8_t *table, size_t table_len
 }
 
 uint32_t bk_db_poll(uint64_t handle) {
-    BkDb *d = db_from_handle(handle);
+    BK_DB_ENTER(d, handle);
     if (!d) return 0u;
     int64_t v = read_data_version(d);
     if (v < 0 || v == d->data_version) return 0u;
     d->data_version = v;
     d->dirty_wide = true;
     rev_flush(d);
+    d->commits++;
     return 1u;
 }
 
 uint32_t bk_db_last_error(uint64_t handle, uint8_t *out_buf, size_t cap) {
-    BkDb *d = db_from_handle(handle);
+    BK_DB_ENTER(d, handle);
     if (!d) {
         if (out_buf && cap > 0u) out_buf[0] = 0u;
         return 0u;
@@ -757,7 +1103,7 @@ uint32_t bk_db_exec(
     const uint8_t *sql, size_t sql_len,
     const uint8_t *args, size_t args_len
 ) {
-    BkDb *d = db_from_handle(handle);
+    BK_DB_ENTER(d, handle);
     if (!d) return BK_DB_ERR;
     d->last_err[0] = 0;
     BkDbStmt *ds = db_stmt_get(d, sql, sql_len);
@@ -779,19 +1125,34 @@ uint32_t bk_db_exec(
         return BK_DB_ERR;
     }
     note_step(d, ds, before);
-    rev_flush(d);
+    committed(d, false);
     return BK_DB_OK;
 }
 
-uint32_t bk_db_tx(
-    uint64_t handle,
-    const uint8_t *stmts, size_t stmts_len,
-    uint32_t undo,
-    uint64_t *out_changeset
-) {
-    if (out_changeset) *out_changeset = 0u;
-    BkDb *d = db_from_handle(handle);
-    if (!d) return BK_DB_ERR;
+/// The changeset of what `sess` saw, as a token, or 0 when no row changed. False when it could not be made.
+static bool take_changeset(BkDb *d, sqlite3_session *sess, uint64_t *out_token) {
+    *out_token = 0u;
+    int n = 0;
+    void *blob = NULL;
+    if (sqlite3session_changeset(sess, &n, &blob) != SQLITE_OK) {
+        db_set_sqlite_err(d, "session changeset");
+        return false;
+    }
+    if (n > 0 && blob) {
+        uint8_t *copy = (uint8_t *)malloc((size_t)n);
+        if (copy) {
+            memcpy(copy, blob, (size_t)n);
+            *out_token = blob_add(copy, (size_t)n);
+        }
+        if (!*out_token) db_set_err(d, "out of memory");
+    }
+    sqlite3_free(blob);
+    return n <= 0 || *out_token != 0u;
+}
+
+/// Runs the statements in one transaction. With `step`, a change becomes an undo step with its label, key and stamp.
+/// Whatever can fail happens before COMMIT, so an error always means that nothing was written.
+static uint32_t run_tx(BkDb *d, const uint8_t *stmts, size_t stmts_len, bool undo, BkUndoEntry *step, bool *joined, uint64_t *out_changeset) {
     d->last_err[0] = 0;
     BkRd r = { stmts, stmts_len, 0u };
     uint32_t nstmts = 0u;
@@ -800,6 +1161,7 @@ uint32_t bk_db_tx(
         return BK_DB_ERR;
     }
     sqlite3_session *sess = NULL;
+    uint64_t token = 0u;
     bool in_tx = false;
     if (undo) {
         int rc = sqlite3session_create(d->db, "main", &sess);
@@ -845,58 +1207,173 @@ uint32_t bk_db_tx(
         db_set_err(d, "trailing bytes in transaction blob");
         goto fail;
     }
-    if (!exec_sql(d, "COMMIT;")) goto fail;
-    in_tx = false;
-    rev_flush(d);
-    if (sess) {
-        int n = 0;
-        void *blob = NULL;
-        int rc = sqlite3session_changeset(sess, &n, &blob);
-        sqlite3session_delete(sess);
-        sess = NULL;
-        if (rc != SQLITE_OK) {
-            db_set_sqlite_err(d, "session changeset");
-            return BK_DB_ERR;
-        }
-        if (n > 0 && blob) {
-            uint64_t token = 0u;
-            BkDbBlob *b = (BkDbBlob *)malloc(sizeof(BkDbBlob));
-            if (!b) {
-                sqlite3_free(blob);
-                db_set_err(d, "out of memory");
-                return BK_DB_ERR;
+    if (sess && !take_changeset(d, sess, &token)) goto fail;
+    BkUndoEntry *top = NULL;
+    if (step && token) {
+        BkUndoStack *undos = &d->journal.undo;
+        top = undos->n > 0u ? &undos->v[undos->n - 1u] : NULL;
+        bool joins = top && step->key[0] && strcmp(top->key, step->key) == 0 && !top->conflicted
+            && step->stamp >= top->stamp && step->stamp - top->stamp <= BK_DB_COALESCE_S
+            && (!g_bk_undo_bridge.is_top || g_bk_undo_bridge.is_top(top->id));
+        if (!joins) top = NULL;
+        BkUndoEntry *into = top ? top : step;
+        if (into->count == into->cap) {
+            size_t cap = into->cap ? into->cap * 2u : 1u;
+            uint64_t *sets = (uint64_t *)realloc(into->sets, cap * sizeof(uint64_t));
+            if (sets) {
+                into->sets = sets;
+                into->cap = cap;
             }
-            b->magic = BK_DB_BLOB_MAGIC;
-            b->len = n;
-            b->data = (uint8_t *)malloc((size_t)n);
-            if (!b->data) {
-                free(b);
-                sqlite3_free(blob);
-                db_set_err(d, "out of memory");
-                return BK_DB_ERR;
-            }
-            memcpy(b->data, blob, (size_t)n);
-            sqlite3_free(blob);
-            token = (uint64_t)(uintptr_t)b;
-            if (out_changeset) *out_changeset = token;
-        } else if (blob) {
-            sqlite3_free(blob);
         }
+        BkDbBlob *b = blob_from_token(token);
+        if (into->count == into->cap || !b || !stack_reserve(undos)) {
+            db_set_err(d, "out of memory");
+            goto fail;
+        }
+        b->journal = d->handle;
+        if (top) top = &undos->v[undos->n - 1u]; // which the reserve may have moved
     }
+    if (!exec_sql(d, "COMMIT;")) goto fail;
+    if (sess) sqlite3session_delete(sess);
+    // An undoable edit that changed no undoable row leaves the journal as it is: nothing in it can conflict with this.
+    committed(d, step != NULL);
+    if (out_changeset) *out_changeset = token;
+    if (!step || !token) return BK_DB_OK;
+
+    while (d->journal.redo.n > 0u) journal_drop(d, &d->journal.redo, d->journal.redo.n - 1u);
+    if (top) {
+        top->sets[top->count++] = token;
+        top->stamp = step->stamp;
+        char *old = top->label;
+        top->label = step->label;
+        step->label = old;
+        step->id = top->id;
+        *joined = true;
+        if (g_bk_undo_bridge.rename) g_bk_undo_bridge.rename(d->handle, top->id, top->label);
+        return BK_DB_OK;
+    }
+    step->sets[step->count++] = token;
+    step->id = next_entry_id();
+    BkUndoEntry added = *step;
+    step->sets = NULL; // the journal's now, as are the texts
+    step->count = step->cap = 0u;
+    step->label = step->key = NULL;
+    d->journal.undo.v[d->journal.undo.n++] = added;
+    if (g_bk_undo_bridge.record) g_bk_undo_bridge.record(d->handle, added.id, added.label);
+    while (d->journal.undo.n > BK_DB_UNDO_LEVELS) journal_drop(d, &d->journal.undo, 0u);
     return BK_DB_OK;
 
 fail:
-    if (in_tx) (void)exec_sql(d, "ROLLBACK;");
+    if (in_tx) roll_back(d);
     if (sess) sqlite3session_delete(sess);
+    blob_free(token);
     rev_discard(d);
     return BK_DB_ERR;
 }
 
-static void result_blob_free(BkDbBlob *b) {
-    if (!b) return;
-    free(b->data);
-    b->magic = 0u;
-    free(b);
+uint32_t bk_db_tx(
+    uint64_t handle,
+    const uint8_t *stmts, size_t stmts_len,
+    uint32_t undo,
+    uint64_t *out_changeset
+) {
+    if (out_changeset) *out_changeset = 0u;
+    BK_DB_ENTER(d, handle);
+    if (!d) return BK_DB_ERR;
+    return run_tx(d, stmts, stmts_len, undo != 0u && out_changeset, NULL, NULL, out_changeset);
+}
+
+uint32_t bk_db_tx_ex(
+    uint64_t handle,
+    const uint8_t *stmts, size_t stmts_len,
+    const uint8_t *label, size_t label_len,
+    const uint8_t *key, size_t key_len,
+    double now_s,
+    uint64_t *out_changeset,
+    uint32_t *out_entry, uint32_t *out_coalesced
+) {
+    if (out_changeset) *out_changeset = 0u;
+    if (out_entry) *out_entry = 0u;
+    if (out_coalesced) *out_coalesced = 0u;
+    BK_DB_ENTER(d, handle);
+    if (!d) return BK_DB_ERR;
+    BkUndoEntry step = {
+        .stamp = now_s < 0.0 ? wall_clock() : now_s,
+        .label = dup_bytes(label, label_len),
+        .key = dup_bytes(key, key_len),
+    };
+    uint32_t rc = BK_DB_ERR;
+    bool joined = false;
+    if (step.label && step.key) rc = run_tx(d, stmts, stmts_len, true, &step, &joined, out_changeset);
+    else db_set_err(d, "out of memory");
+    if (out_entry) *out_entry = step.id;
+    if (out_coalesced) *out_coalesced = joined ? 1u : 0u;
+    entry_free(&step);
+    return rc;
+}
+
+uint32_t bk_db_undo_apply(uint64_t handle, uint32_t entry, uint32_t is_redo, uint32_t *out_conflict) {
+    if (out_conflict) *out_conflict = 0u;
+    BK_DB_ENTER(d, handle);
+    if (!d) return BK_DB_STALE;
+    d->last_err[0] = 0;
+    uint32_t rc = journal_apply(d, entry, is_redo != 0u, out_conflict);
+    if (rc == BK_DB_OK && g_bk_undo_bridge.rebuild) g_bk_undo_bridge.rebuild();
+    return rc;
+}
+
+uint32_t bk_db_undo_count(uint64_t handle, uint32_t is_redo) {
+    BK_DB_ENTER(d, handle);
+    return d ? (uint32_t)(is_redo ? d->journal.redo.n : d->journal.undo.n) : 0u;
+}
+
+uint32_t bk_db_undo_label(uint64_t handle, uint32_t is_redo, uint8_t *out_buf, size_t cap) {
+    BK_DB_ENTER(d, handle);
+    if (!d) return 0u;
+    const BkUndoStack *s = is_redo ? &d->journal.redo : &d->journal.undo;
+    if (s->n == 0u) return 0u;
+    const char *label = s->v[s->n - 1u].label;
+    size_t n = strlen(label);
+    if (out_buf) memcpy(out_buf, label, n < cap ? n : cap);
+    return (uint32_t)n;
+}
+
+void bk_db_undo_clear(uint64_t handle) {
+    BK_DB_ENTER(d, handle);
+    if (d) journal_clear(d);
+}
+
+uint32_t bk_db_undo_take(uint64_t handle, uint64_t changeset) {
+    BK_DB_ENTER(d, handle);
+    BkDbBlob *b = blob_from_token(changeset);
+    if (!d || !b) return 0u;
+    if (b->journal != handle) return b->journal == 0u;
+    BkUndoStack *stacks[2] = { &d->journal.undo, &d->journal.redo };
+    for (int k = 0; k < 2; k++) {
+        for (size_t i = stacks[k]->n; i-- > 0u;) {
+            BkUndoEntry *e = &stacks[k]->v[i];
+            for (size_t j = 0; j < e->count; j++) {
+                if (e->sets[j] != changeset) continue;
+                memmove(&e->sets[j], &e->sets[j + 1u], (e->count - j - 1u) * sizeof(uint64_t));
+                b->journal = 0u;
+                if (--e->count == 0u) journal_drop(d, stacks[k], i);
+                return 1u;
+            }
+        }
+    }
+    return 0u;
+}
+
+uint64_t bk_db_rev(uint64_t handle) {
+    BK_DB_ENTER(d, handle);
+    return d ? ((uint64_t)d->opened << 32) | d->commits : 0u;
+}
+
+uint64_t bk_db_live_blobs(void) {
+    pthread_mutex_lock(&g_live_lock);
+    uint64_t n = g_live_blobs.live;
+    pthread_mutex_unlock(&g_live_lock);
+    return n;
 }
 
 uint64_t bk_db_query(
@@ -904,7 +1381,7 @@ uint64_t bk_db_query(
     const uint8_t *sql, size_t sql_len,
     const uint8_t *args, size_t args_len
 ) {
-    BkDb *d = db_from_handle(handle);
+    BK_DB_ENTER(d, handle);
     if (!d) return 0u;
     d->last_err[0] = 0;
     BkDbStmt *ds = db_stmt_get(d, sql, sql_len);
@@ -966,22 +1443,15 @@ uint64_t bk_db_query(
     sqlite3_reset(st);
     // INSERT ... RETURNING and friends write too.
     note_step(d, ds, before);
-    rev_flush(d);
+    committed(d, false);
     if (!ok) {
         free(buf.p);
         return 0u;
     }
     bb_patch_u32(&buf, rows_at, nrows);
-    BkDbBlob *b = (BkDbBlob *)malloc(sizeof(BkDbBlob));
-    if (!b) {
-        free(buf.p);
-        db_set_err(d, "out of memory");
-        return 0u;
-    }
-    b->magic = BK_DB_BLOB_MAGIC;
-    b->len = (int)buf.len;
-    b->data = buf.p;
-    return (uint64_t)(uintptr_t)b;
+    uint64_t token = blob_add(buf.p, buf.len);
+    if (!token) db_set_err(d, "query result is too large");
+    return token;
 }
 
 uint64_t bk_db_result_len(uint64_t token) {
@@ -998,7 +1468,7 @@ uint32_t bk_db_result_copy(uint64_t token, uint8_t *out_buf, size_t cap) {
 }
 
 void bk_db_result_free(uint64_t token) {
-    result_blob_free(blob_from_token(token));
+    blob_free(token);
 }
 
 uint64_t bk_db_changeset_len(uint64_t token) {
@@ -1014,41 +1484,43 @@ uint32_t bk_db_changeset_copy(uint64_t token, uint8_t *out_buf, size_t cap) {
     return (uint32_t)n;
 }
 
-uint32_t bk_db_changeset_tables(uint64_t token, uint8_t *out_buf, size_t cap) {
-    BkDbBlob *b = blob_from_token(token);
-    if (!b) return 0u;
+/// Adds the tables a changeset touches to the comma-separated list `out`, each once. Returns its new length.
+static size_t add_tables(const BkDbBlob *b, char *out, size_t len, size_t cap) {
     sqlite3_changeset_iter *it = NULL;
-    if (sqlite3changeset_start(&it, b->len, b->data) != SQLITE_OK || !it) return 0u;
-    char out[1024];
-    size_t len = 0u;
+    if (!b || sqlite3changeset_start(&it, b->len, b->data) != SQLITE_OK || !it) return len;
     while (sqlite3changeset_next(it) == SQLITE_ROW) {
         const char *tab = NULL;
         int ncol = 0, op = 0, indirect = 0;
         if (sqlite3changeset_op(it, &tab, &ncol, &op, &indirect) != SQLITE_OK || !tab) continue;
-        bool seen = false;
         size_t tl = strlen(tab);
-        size_t pos = 0u;
-        while (pos < len) {
+        bool seen = false;
+        for (size_t pos = 0u; pos < len && !seen;) {
             const char *comma = (const char *)memchr(out + pos, ',', len - pos);
             size_t seg = comma ? (size_t)(comma - (out + pos)) : len - pos;
-            if (seg == tl && memcmp(out + pos, tab, tl) == 0) { seen = true; break; }
-            if (!comma) break;
+            seen = seg == tl && memcmp(out + pos, tab, tl) == 0;
             pos += seg + 1u;
         }
-        if (!seen && len + tl + (len > 0u ? 1u : 0u) < sizeof(out)) {
+        if (!seen && len + tl + (len > 0u ? 1u : 0u) < cap) {
             if (len > 0u) out[len++] = ',';
             memcpy(out + len, tab, tl);
             len += tl;
         }
     }
     sqlite3changeset_finalize(it);
-    size_t copy = len < cap ? len : cap;
-    if (copy > 0u && out_buf) memcpy(out_buf, out, copy);
+    return len;
+}
+
+uint32_t bk_db_changeset_tables(uint64_t token, uint8_t *out_buf, size_t cap) {
+    char out[1024];
+    size_t len = add_tables(blob_from_token(token), out, 0u, sizeof(out));
+    if (len > 0u && out_buf) memcpy(out_buf, out, len < cap ? len : cap);
     return (uint32_t)len;
 }
 
 void bk_db_changeset_free(uint64_t token) {
-    result_blob_free(blob_from_token(token));
+    BkDbBlob *b = blob_from_token(token);
+    if (!b || (b->journal && !bk_db_undo_take(b->journal, token))) return;
+    blob_free(token);
 }
 
 typedef struct {
@@ -1064,16 +1536,8 @@ static int db_conflict_cb(void *ctx, int eConflict, sqlite3_changeset_iter *it) 
     return SQLITE_CHANGESET_ABORT;
 }
 
-uint32_t bk_db_apply(
-    uint64_t handle,
-    const uint64_t *tokens, size_t count,
-    uint32_t invert,
-    uint32_t *out_conflict
-) {
-    if (out_conflict) *out_conflict = 0u;
-    BkDb *d = db_from_handle(handle);
-    if (!d) return BK_DB_ERR;
-    d->last_err[0] = 0;
+/// Applies all changesets or none. Commits, but leaves the journal alone.
+static uint32_t apply_sets(BkDb *d, const uint64_t *tokens, size_t count, bool invert, uint32_t *out_conflict) {
     if (!exec_sql(d, "BEGIN IMMEDIATE;")) return BK_DB_ERR;
     bool ok = true;
     uint32_t status = BK_DB_OK;
@@ -1118,16 +1582,57 @@ uint32_t bk_db_apply(
     }
     if (ok) {
         if (!exec_sql(d, "COMMIT;")) {
-            (void)exec_sql(d, "ROLLBACK;");
+            roll_back(d);
             rev_discard(d);
             return BK_DB_ERR;
         }
-        rev_flush(d);   // marked by the authorizer and the update hook as the changesets went in
+        committed(d, true); // marked by the authorizer and the update hook as the changesets went in
         return BK_DB_OK;
     }
-    (void)exec_sql(d, "ROLLBACK;");
+    roll_back(d);
     rev_discard(d);
     return status;
+}
+
+uint32_t bk_db_apply(
+    uint64_t handle,
+    const uint64_t *tokens, size_t count,
+    uint32_t invert,
+    uint32_t *out_conflict
+) {
+    if (out_conflict) *out_conflict = 0u;
+    BK_DB_ENTER(d, handle);
+    if (!d) return BK_DB_STALE;
+    d->last_err[0] = 0;
+    uint32_t rc = apply_sets(d, tokens, count, invert != 0u, out_conflict);
+    if (rc == BK_DB_OK) journal_touch(d);
+    return rc;
+}
+
+/// The steps in the order they were made: those to undo, then those to redo.
+uint64_t bk_db_undo_history(uint64_t handle) {
+    BK_DB_ENTER(d, handle);
+    if (!d) return 0u;
+    BkBuf buf = { NULL, 0u, 0u };
+    size_t undos = d->journal.undo.n, redos = d->journal.redo.n;
+    bool ok = bb_u32(&buf, (uint32_t)(undos + redos));
+    for (size_t i = 0; ok && i < undos + redos; i++) {
+        bool redo = i >= undos;
+        const BkUndoEntry *e = redo ? &d->journal.redo.v[redos - 1u - (i - undos)] : &d->journal.undo.v[i];
+        char tables[1024];
+        size_t len = 0u;
+        for (size_t k = 0; k < e->count; k++) len = add_tables(blob_from_token(e->sets[k]), tables, len, sizeof(tables));
+        uint32_t flags = (redo ? BK_DB_HISTORY_REDO : 0u) | (e->conflicted ? BK_DB_HISTORY_CONFLICTED : 0u);
+        size_t label = strlen(e->label);
+        ok = bb_u32(&buf, e->id) && bb_u32(&buf, flags) && bb_u64(&buf, bk_db_f64_bits(e->stamp)) && bb_u32(&buf, (uint32_t)e->count)
+            && bb_u32(&buf, (uint32_t)label) && bb_bytes(&buf, e->label, label)
+            && bb_u32(&buf, (uint32_t)len) && bb_bytes(&buf, tables, len);
+    }
+    if (!ok) {
+        free(buf.p);
+        return 0u;
+    }
+    return blob_add(buf.p, buf.len);
 }
 
 uint32_t bk_db_pragma_text(
@@ -1135,7 +1640,7 @@ uint32_t bk_db_pragma_text(
     const uint8_t *pragma, size_t pragma_len,
     uint8_t *out_buf, size_t cap
 ) {
-    BkDb *d = db_from_handle(handle);
+    BK_DB_ENTER(d, handle);
     if (!d) return 0u;
     char *sql = (char *)malloc(pragma_len + 1u);
     if (!sql) return 0u;

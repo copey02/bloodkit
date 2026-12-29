@@ -3,45 +3,38 @@
 // Native Apple NSUndoManager Bridge (iOS Shake-to-Undo, 3-Finger Swipe & iPadOS Cmd+Z)
 // ----------------------------------------------------------------------------
 
-static NSUndoManager *bk_ensure_undo_manager(BkWindowSlot *slot) {
-    if (!slot) return nil;
-    if (!slot->undo_mgr) {
-        NSUndoManager *um = [[NSUndoManager alloc] init];
-        um.groupsByEvent = NO;
-        slot->undo_mgr = um;
-    }
-    return slot->undo_mgr;
+/// One stack for the app, as on the Mac: every scene and its text canvas offer the same steps to shake, the three-finger
+/// swipe and Cmd+Z. The windows keep it, so it goes with the last one.
+static __weak NSUndoManager *g_bk_shared_undo_mgr = nil;
+
+static NSUndoManager *bk_new_app_undo_manager(void) {
+    NSUndoManager *um = [[NSUndoManager alloc] init];
+    um.groupsByEvent = NO;
+    return um;
 }
 
-// The inverse block captures the same token before the current block goes away.
-// Keep only the manager's retirement set, never the manager or a window slot.
-static char bk_undo_retired_key;
-@interface BKUndoActionToken : NSObject
-@property(nonatomic) uint32_t actionID;
-@property(nonatomic, strong) NSMutableIndexSet *retired;
-@end
+/// Lets a window go on where it was left (`KEPT_MODE` in ui_kept.blood). UIKit shows the app as it was when the person comes
+/// back, whether iOS ended it in the meantime or not.
+__attribute__((constructor)) static void bk_kept_allow(void) {
+    @autoreleasepool { [NSUserDefaults.standardUserDefaults registerDefaults:@{@"bk.kept.mode": @"2"}]; }
+}
 
-@implementation BKUndoActionToken
-- (void)dealloc { [_retired addIndex:_actionID]; }
-@end
+static BkWindowSlot *bk_undo_front_slot(void) { return bk_slot_get(g_primary_handle); }
 
-static void bk_undo_register_step(uint64_t handle, NSUndoManager *um, BKUndoActionToken *token, NSString *name, BOOL is_redo_step) {
-    if (!um) return;
-    [um registerUndoWithTarget:um handler:^(NSUndoManager *mgr) {
-        bk_undo_register_step(handle, mgr, token, name, !is_redo_step);
-        if (name.length > 0) [mgr setActionName:name];
-        BkWindowSlot *sl = bk_slot_get(handle);
-        if (sl) {
-            BkEvent ev = {0};
-            ev.kind = BK_EV_UNDO;
-            ev.a = token.actionID;
-            ev.b = is_redo_step ? 1u : 0u;
-            ev.d = (uint32_t)sl->handle;
-            bk_slot_push_event(sl, ev);
-            if (sl->canvas) [sl->canvas requestDisplayLinkWake:YES];
-        }
-    }];
-    if (name.length > 0) [um setActionName:name];
+/// Shake and the three-finger swipe ask the first responder for its undo manager. Outside of a text field that is the canvas.
+static void bk_undo_recorded(BkWindowSlot *slot) {
+    if (slot && slot->canvas && !slot->canvas.isFirstResponder && ![slot->canvas hasEditingResponder]) {
+        [slot->canvas becomeFirstResponder];
+    }
+}
+
+#define BK_UNDO_BRIDGE_HOST
+#include "../../mac/bloodkit_undo_bridge.h"
+
+static NSUndoManager *bk_ensure_undo_manager(BkWindowSlot *slot) {
+    if (!slot) return nil;
+    if (!slot->undo_mgr) slot->undo_mgr = slot->is_headless ? bk_new_app_undo_manager() : bk_undo_shared(bk_new_app_undo_manager);
+    return slot->undo_mgr;
 }
 
 static uint32_t bk_undo_add(uint64_t handle, uint32_t action_id, const uint8_t *name, size_t name_len, BOOL tracked) {
@@ -52,24 +45,14 @@ static uint32_t bk_undo_add(uint64_t handle, uint32_t action_id, const uint8_t *
         if (!um.isUndoRegistrationEnabled) return 0;
         BKUndoActionToken *token = [BKUndoActionToken new];
         token.actionID = action_id;
-        if (tracked) {
-            token.retired = objc_getAssociatedObject(um, &bk_undo_retired_key);
-            if (!token.retired) {
-                token.retired = [NSMutableIndexSet new];
-                objc_setAssociatedObject(um, &bk_undo_retired_key, token.retired, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-        }
-        NSString *nm = (name && name_len > 0)
+        token.handle = handle;
+        if (tracked) token.retired = bk_undo_retired(um, handle, YES);
+        token.name = (name && name_len > 0)
             ? [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding]
-            : @"";
-        [um beginUndoGrouping];
-        bk_undo_register_step(handle, um, token, nm ?: @"", NO);
-        [um endUndoGrouping];
-        // Ensure responder chain owns this NSUndoManager for shake-to-undo & 3-finger swipe
-        // whenever no native UITextField / UITextView is actively editing.
-        if (slot->canvas && !slot->canvas.isFirstResponder && ![slot->canvas hasEditingResponder]) {
-            [slot->canvas becomeFirstResponder];
-        }
+            : nil;
+        if (um == g_bk_shared_undo_mgr) bk_undo_notices_stale();
+        bk_undo_push_step(um, token);
+        bk_undo_recorded(slot);
     }
     return 1;
 }
@@ -85,13 +68,13 @@ uint32_t bk_undo_register_tracked(uint64_t handle, uint32_t action_id, const uin
 uint32_t bk_undo_take_retired(uint64_t handle) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot) return 0;
-    NSMutableIndexSet *retired = objc_getAssociatedObject(slot->undo_mgr, &bk_undo_retired_key);
+    NSMutableIndexSet *retired = bk_undo_retired(slot->undo_mgr, handle, NO);
     if (!retired.count) return 0;
     // A poll may have delivered only part of the ring. Keep every unread callback resolvable.
     for (NSUInteger aid = retired.lastIndex; aid != NSNotFound; aid = [retired indexLessThanIndex:aid]) {
         BOOL pending = NO;
         for (uint32_t i = slot->ev_tail; i != slot->ev_head; i = (i + 1) % slot->ev_cap) {
-            if (slot->ev_ring[i].kind == BK_EV_UNDO && slot->ev_ring[i].a == aid) {
+            if (slot->ev_ring[i].kind == BK_EV_UNDO && slot->ev_ring[i].c == BK_UNDO_MESSAGE && slot->ev_ring[i].a == aid) {
                 pending = YES;
                 break;
             }
@@ -104,25 +87,23 @@ uint32_t bk_undo_take_retired(uint64_t handle) {
     return 0;
 }
 
-void bk_undo_perform(uint64_t handle) {
+/// Undo or Redo as if it was used in this window.
+static void bk_undo_step_from(uint64_t handle, BOOL redo) {
     BkWindowSlot *slot = bk_slot_get(handle);
-    if (slot && slot->undo_mgr && slot->undo_mgr.canUndo) {
-        @autoreleasepool { [slot->undo_mgr undo]; }
-    }
+    NSUndoManager *um = slot ? slot->undo_mgr : nil;
+    if (!(redo ? um.canRedo : um.canUndo)) return;
+    g_undo_from = handle;
+    @autoreleasepool { redo ? [um redo] : [um undo]; }
+    g_undo_from = 0;
+    bk_undo_settle();
 }
 
-void bk_redo_perform(uint64_t handle) {
-    BkWindowSlot *slot = bk_slot_get(handle);
-    if (slot && slot->undo_mgr && slot->undo_mgr.canRedo) {
-        @autoreleasepool { [slot->undo_mgr redo]; }
-    }
-}
+void bk_undo_perform(uint64_t handle) { bk_undo_step_from(handle, NO); }
+void bk_redo_perform(uint64_t handle) { bk_undo_step_from(handle, YES); }
 
 void bk_undo_clear(uint64_t handle) {
     BkWindowSlot *slot = bk_slot_get(handle);
-    if (slot && slot->undo_mgr) {
-        [slot->undo_mgr removeAllActions];
-    }
+    if (slot) bk_undo_clear_window(slot);
 }
 
 uint32_t bk_undo_can_undo(uint64_t handle) {

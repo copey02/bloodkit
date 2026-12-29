@@ -165,8 +165,12 @@ priv fn ui_give_press(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, p: UiPres
         inp.sheet_surface = rt.sheet_surface
         inp.cover_surface = rt.cover_surface
     }
-    if p.ctrl_evs is .Some(controls) { inp.ctrl_evs = controls.clone() }
+    if p.ctrl_evs is .Some(controls) {
+        inp.ctrl_evs = controls.clone()
+        ui_kept_edited(mut rt, [], controls.view_of())
+    }
     if p.text_evs is .Some(edits) {
+        ui_kept_edited(mut rt, edits.view_of(), [])
         inp.text_evs = edits.clone()
         // Acknowledge only this draw's edits. A settle draw has no events
         // but must keep the revision if the handler cleared the binding.
@@ -412,14 +416,23 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
             }
             continue
         }
-        if ev.kind == EV_UNDO { ui_msg_queue_handle_undo(mut q, ev.a, ev.b != 0u32); continue }
+        if ev.kind == EV_UNDO {
+            if ev.c == UI_UNDO_MESSAGE { ui_msg_queue_handle_undo(mut q, ev.a, ev.b != 0u32) }
+            continue
+        }
         if ev.kind == EV_TIMER_FIRED { ui_msg_queue_handle_timer(mut q, ev.a); continue }
         if ev.kind == EV_USER_MSG {
             let payload = host_event_text(host.win.handle, ev.text_off, ev.text_len)
             inp.wake_msgs.push(UiWakeMsg { tag: ev.a, arg: ev.b, payload })
             continue
         }
-        if ev.kind == EV_PANEL_RESULT || ev.kind == EV_FILE_DROP { continue }
+        if ev.kind == EV_PANEL_RESULT { continue }
+        if ev.kind == EV_FILE_DROP {
+            // Without a text it only says that a picker staged files, which `ui_read_path` has taken.
+            let paths = std.bytes.of_str(host_event_text(host.win.handle, ev.text_off, ev.text_len))
+            for p in ui_parse_dropped_paths(paths.view_of(), paths.len().to_u32()) { inp.dropped_files.push(p.clone()) }
+            continue
+        }
         if ev.kind == EV_TEXTURE_LOADED {
             ui_picture_loaded(mut rt, host.win.handle, ev)
             continue
@@ -644,6 +657,7 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
     bx.rt.needs_settle = false
     ui_canvas_begin_frame(mut bx.rt)
     bx.timers.take_ticks(evs, mut bx.q)
+    let _ = bx.timers.take_db_undos(evs, win_handle, mut bx.rt, mut bx.q)
     let (inp, presses) = ui_ios_collect_inputs(mut bx.rt, mut bx.q, bx.host, evs)
     if evs.len() < WINDOW_POLL_EVENTS { ui_now_caught_up(mut bx.q) }
     let once_keys = ui_once_keys(bx.q)
@@ -808,6 +822,8 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
         // In the background the app only takes its messages. The first frame back draws what they changed.
         if BkHost.window_is_suspended(win_handle) != 0u32 || BkHost.window_in_background_tick(win_handle) != 0u32 {
             let _ = ui_ios_sync_modals(mut bx.rt, mut bx.host, final_plan, false)
+            // No frame comes that would keep what changed, and iOS may end the app before the next one.
+            ui_kept_commit(mut bx.rt, final_plan, true)
             return 0u32
         }
         let sheet = final_plan.sheet.open || bx.rt.sheet_open_flag || bx.rt.sheet_was_open || final_plan.cover.open || bx.rt.cover_was_open

@@ -1,0 +1,315 @@
+// What a window goes on with after a relaunch (`ui_kept.blood`), with real frames of a window without a screen.
+namespace bloodkit
+
+priv struct KeptTestData { log: Vec<str> }
+
+priv struct KeptTestWin {
+    tab: str
+    path: NavPath
+    find: str
+    col: str
+    up: bool
+    picked: SelectionSet
+    title: str
+    password: str
+    plain: bool   // "Show password"
+    loud: bool
+    size: u64
+    sizes: u64
+    count: f64
+    sheet: bool
+    memo: str
+}
+
+priv enum KeptTestMsg { Save, OtherRecord, Loud(bool), Wake }
+
+priv fn kept_test_win() -> KeptTestWin {
+    KeptTestWin {
+        tab: "list", path: NavPath.new(), find: "", col: "Name", up: true, picked: SelectionSet.new(), title: "", password: "",
+        plain: false, loud: false, size: 0u64, sizes: 3u64, count: 1.0, sheet: false, memo: "",
+    }
+}
+
+priv fn kept_test_draw(mut _d: KeptTestData, mut w: KeptTestWin, mut app: App<KeptTestMsg>) {
+    app.active_destination(mut w.tab)
+    app.nav_path(mut w.path)
+    app.destination("list", "List", "star") { d =>
+        d.root.search(mut w.find, "Search")
+        d.root.collection("rows", 3u64) { c =>
+            c.column("Name", 200.0, 100.0)
+            c.column("Date", 100.0, 60.0)
+            c.sort(mut w.col, mut w.up)
+            c.with_selection(mut w.picked) { c => c.rows { r => r.id("r${r.index}"); r.title("Row") } }
+        }
+        if w.path.depth() > 0u64 {
+            d.pushed_page("item", "Item") { p => p.form { f => f.section("") { s => kept_test_form(mut w, mut s) } } }
+        }
+    }
+    app.destination("other", "Other", "star") { d => d.root.form { f => f.section("") { s => kept_test_form(mut w, mut s) } } }
+    if w.sheet { app.sheet("new", "New") { sh => sh.form { f => f.section("") { s => s.text_area("memo", "Memo", mut w.memo, 100.0) } } } }
+}
+
+priv fn kept_test_form(mut w: KeptTestWin, mut s: Section<KeptTestMsg>) {
+    s.text_field("title", "Title", mut w.title, "")
+    if w.plain { s.text_field("password", "Password", mut w.password, "") } else { s.text_field_secure("password", "Password", mut w.password, "") }
+    s.switch_changed("loud", "Loud", w.loud) { on => KeptTestMsg.Loud(on) }
+    let sizes: Vec<str> = Vec.new()
+    for i in 0..w.sizes { sizes.push("${i}") }
+    s.picker("size", "Size", mut w.size, sizes.view_of())
+    s.stepper("count", "Count", mut w.count, 0.0, 10.0, 1.0)
+}
+
+priv fn kept_test_on(mut d: KeptTestData, mut w: KeptTestWin, move msg: KeptTestMsg, mut _fx: Effects<KeptTestMsg>) {
+    match msg {
+        .Save => { w.title = "" },
+        .OtherRecord => { w.title = "Another record" },
+        .Loud(on) => { w.loud = on; d.log.push("loud ${on}") },
+        .Wake => { w.find = "while away"; w.tab = "other" },
+    }
+}
+
+/// The app as it runs on an iPhone, with the state of an earlier run if `mode` lets it.
+priv fn kept_test_open(bundle: str, mode: str) -> UiIosSceneBox<KeptTestData, KeptTestWin, KeptTestMsg> needs { BkHost } {
+    let bx: UiIosSceneBox<KeptTestData, KeptTestWin, KeptTestMsg> = UiIosSceneBox {
+        data: KeptTestData { log: Vec.new() }, win_state: kept_test_win(),
+        host: IOSHostState.from_window(window_create(WindowConfig.headless("Kept", 402.0, 874.0))),
+        rt: UiWindowRuntime.new("Kept", bundle),
+        q: UiMsgQueue.new<KeptTestMsg>(), timers: UiAppTimers.new<KeptTestMsg>(),
+    }
+    bx.rt.platform = PLATFORM_IOS
+    if mode.len() > 0u64 { kept_open_as(mut bx.rt, mode) }
+    bx
+}
+
+priv fn kept_test_frame(mut bx: UiIosSceneBox<KeptTestData, KeptTestWin, KeptTestMsg>) -> u32 needs { BkHost } {
+    ui_ios_frame(mut bx, [], kept_test_draw, kept_test_on)
+}
+
+priv fn kept_test_find(sections: Vec<UiFormSectionPlan>, id: str) -> str {
+    for s in sections { for c in s.controls { if ui_key_id(c.id) == id { return c.id.clone() } } }
+    ""
+}
+
+/// The hash by which the native control `id`, on the page that shows, reports its events
+priv fn kept_test_hash(mut bx: UiIosSceneBox<KeptTestData, KeptTestWin, KeptTestMsg>, id: str) -> u32 {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IOS
+    inp.pane = "window" // as in a running app: the ids in its plans are keys
+    let app = App.new<KeptTestMsg>(move inp)
+    kept_test_draw(mut bx.data, mut bx.win_state, mut app)
+    let plan = move app.plan
+    let key = kept_test_find(plan.sheet.form_sections, id)
+    for d in plan.destinations {
+        if d.id != plan.active_dest_id { continue }
+        if key.len() == 0u64 { key = kept_test_find(d.root_page.form_sections, id) }
+        for p in d.pushed_pages { if key.len() == 0u64 { key = kept_test_find(p.form_sections, id) } }
+    }
+    assert(key.len() > 0u64)
+    fnv1a_u32(key)
+}
+
+/// What the native field sends when the person types
+priv fn kept_test_type(mut bx: UiIosSceneBox<KeptTestData, KeptTestWin, KeptTestMsg>, id: str, text: str) needs { BkHost } {
+    let hash = kept_test_hash(mut bx, id)
+    bx.rt.next_text_evs.push(UiTextInputEv { id_hash: hash, text: text.clone(), submitted: false, edit_rev: 1u32 })
+    let _ = kept_test_frame(mut bx)
+}
+
+priv fn kept_test_set(mut bx: UiIosSceneBox<KeptTestData, KeptTestWin, KeptTestMsg>, id: str, value: i64) needs { BkHost } {
+    let hash = kept_test_hash(mut bx, id)
+    bx.rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: hash, kind: NCTL_KIND_STEPPER, int_val: value, f32_val: 0.0, f64_val: value.to_f64(), color_val: Color.clear() })
+    let _ = kept_test_frame(mut bx)
+}
+
+/// What is stored for the next launch, "" if nothing
+priv fn kept_test_stored(bundle: str) -> str needs { BkHost } {
+    if host_defaults_get("${bundle}_win_state_kept") is .Some(json) { json } else { "" }
+}
+
+/// A run of the app in which a person filled in the form of a pushed page
+priv fn kept_test_used(bundle: str) needs { BkHost } {
+    let bx = kept_test_open(bundle, KEPT_RESTORES)
+    defer { window_destroy(bx.host.win) }
+    let _ = kept_test_frame(mut bx)
+    bx.win_state.find = "row"
+    bx.win_state.col = "Date"
+    bx.win_state.up = false
+    bx.win_state.picked = SelectionSet.single("r1")
+    bx.win_state.path.push("r1", "One")
+    let _ = kept_test_frame(mut bx)
+    kept_test_type(mut bx, "title", "Half a title — ünfinished")
+    kept_test_type(mut bx, "password", "hunter2-secret")
+    kept_test_set(mut bx, "loud", 1i64)
+    kept_test_set(mut bx, "size", 2i64)
+    kept_test_set(mut bx, "count", 7i64)
+    assert(bx.win_state.title == "Half a title — ünfinished" && bx.win_state.password == "hunter2-secret")
+    assert(bx.win_state.loud)
+    assert(bx.win_state.size == 2u64)
+    assert(bx.win_state.count == 7.0)
+}
+
+test "R4P3 kept: a relaunch puts the page, the path, search, sort, selection and the form back in its first frame" {
+    provide { BkHost, DefaultsTestHost } {
+        let bundle = defaults_test_key("kept_all")
+        defer { defaults_test_remove("${bundle}_win_state_kept") }
+        kept_test_used(bundle)
+
+        let bx = kept_test_open(bundle, KEPT_RESTORES)
+        defer { window_destroy(bx.host.win) }
+        let _ = kept_test_frame(mut bx)
+        assert(bx.rt.present_count == 1u64)
+        let w = bx.win_state
+        assert(w.tab == "list" && w.path.depth() == 1u64 && w.path.entries[0].id == "r1" && w.path.entries[0].title == "One")
+        assert(w.find == "row" && w.col == "Date" && !w.up && w.picked.count() == 1u64 && w.picked.contains("r1"))
+        assert(w.title == "Half a title — ünfinished" && w.loud && w.size == 2u64 && w.count == 7.0)
+        // A switch that sends a message sent it, once
+        assert(bx.data.log.len() == 1u64 && bx.data.log[0] == "loud true")
+        assert(w.password == "")
+        assert(bx.rt.dev.waiting.len() == 0u64)
+        // And the run after that still has it, though nobody touched anything
+        let _ = kept_test_frame(mut bx)
+        assert(kept_test_stored(bundle).contains("Half a title") && kept_find(bx.rt.dev.kept, "path") >= 0i64)
+    }
+}
+
+test "R4P3 kept: a secure field is never stored, not even while its password shows" {
+    provide { BkHost, DefaultsTestHost } {
+        let bundle = defaults_test_key("kept_secret")
+        defer { defaults_test_remove("${bundle}_win_state_kept") }
+        let bx = kept_test_open(bundle, KEPT_RESTORES)
+        defer { window_destroy(bx.host.win) }
+        bx.win_state.tab = "other"
+        let _ = kept_test_frame(mut bx)
+        kept_test_type(mut bx, "password", "hunter2-secret")
+        assert(bx.win_state.password == "hunter2-secret")
+        kept_test_type(mut bx, "title", "plain")
+        assert(kept_test_stored(bundle).contains("plain") && !kept_test_stored(bundle).contains("hunter2"))
+        bx.win_state.plain = true
+        let _ = kept_test_frame(mut bx)
+        kept_test_type(mut bx, "password", "hunter2-secret-two")
+        assert(bx.win_state.password == "hunter2-secret-two" && !kept_test_stored(bundle).contains("hunter2"))
+        // Nor is one put back that some other build stored
+        let e = DevKept.new("draft p/other/other/${UI_CTRL_TEXT_FIELD}/password")
+        e.text = "from elsewhere"
+        host_defaults_set("${bundle}_win_state_kept", std.json.encode(DevKeptState { kept: [move e] }))
+        let next = kept_test_open(bundle, KEPT_RESTORES)
+        defer { window_destroy(next.host.win) }
+        next.win_state.tab = "other"
+        assert(next.rt.dev.waiting.len() == 1u64)
+        let _ = kept_test_frame(mut next)
+        assert(next.win_state.password == "" && !kept_test_stored(bundle).contains("elsewhere"))
+    }
+}
+
+test "R4P3 kept: a tick in the background stores what it changed before it returns" {
+    provide { BkHost, DefaultsTestHost, MediaTestHost } {
+        let bundle = defaults_test_key("kept_away")
+        defer { defaults_test_remove("${bundle}_win_state_kept") }
+        let bx = kept_test_open(bundle, KEPT_RESTORES)
+        defer { window_destroy(bx.host.win) }
+        let _ = kept_test_frame(mut bx)
+        let before = kept_test_stored(bundle)
+        let shown = bx.rt.present_count
+        assert(before.len() > 0u64 && !before.contains("while away"))
+        MediaTestHost.background_tick(bx.host.win.handle, 1u32)
+        bx.q.ready.push(.Wake)
+        assert(kept_test_frame(mut bx) == 0u32)
+        assert(bx.rt.present_count == shown && bx.win_state.tab == "other")
+        assert(kept_test_stored(bundle).contains("while away"))
+
+        // iOS ends the app here
+        let next = kept_test_open(bundle, KEPT_RESTORES)
+        defer { window_destroy(next.host.win) }
+        let _ = kept_test_frame(mut next)
+        assert(next.win_state.tab == "other" && next.win_state.find == "while away")
+    }
+}
+
+test "R4P3 kept: the host decides whether a launch goes on, and without its word nothing is stored" {
+    provide { BkHost, DefaultsTestHost } {
+        let bundle = defaults_test_key("kept_mode")
+        defer { defaults_test_remove("${bundle}_win_state_kept") }
+        // As in every other test: a window without a screen
+        let none = UiWindowRuntime.new("Kept", bundle)
+        ui_kept_open(mut none, true)
+        assert(!none.dev.keeps && none.dev.store == "")
+        kept_test_used(bundle)
+        // After Force Quit: fresh, and from now on this run's own state
+        let fresh = kept_test_open(bundle, KEPT_SAVES)
+        defer { window_destroy(fresh.host.win) }
+        assert(kept_test_stored(bundle).contains("Half a title"))
+        let _ = kept_test_frame(mut fresh)
+        let w = fresh.win_state
+        assert(w.path.depth() == 0u64 && w.find == "" && w.title == "" && w.picked.is_empty())
+        assert(!kept_test_stored(bundle).contains("Half a title") && kept_test_stored(bundle).contains("\"tab\""))
+        // AppKit's word may come after the first frame. It counts once, and not once the person did something
+        assert(fresh.rt.dev.offer.contains("Half a title"))
+        kept_take_offer(mut fresh.rt, KEPT_RESTORES)
+        fresh.rt.needs_settle = true
+        let _ = kept_test_frame(mut fresh)
+        assert(fresh.win_state.title.starts_with("Half a title") && fresh.win_state.path.depth() > 0u64 && fresh.rt.dev.offer == "")
+        let faster = kept_test_open(bundle, KEPT_SAVES)
+        defer { window_destroy(faster.host.win) }
+        let typed = UiFrameInputs.empty()
+        typed.text_evs.push(UiTextInputEv { id_hash: 1u32, text: "x", submitted: false, edit_rev: 1u32 })
+        kept_offer(mut faster.rt, typed)
+        assert(faster.rt.dev.offer == "")
+        // Settings and a second window keep nothing
+        let second = UiWindowRuntime.new("Kept", bundle)
+        ui_kept_open(mut second, false)
+        assert(!second.dev.keeps)
+        // What can't be read is as good as nothing
+        host_defaults_set("${bundle}_win_state_kept", "{\"kept\":[{")
+        let broken = kept_test_open(bundle, KEPT_RESTORES)
+        defer { window_destroy(broken.host.win) }
+        let _ = kept_test_frame(mut broken)
+        assert(broken.win_state.tab == "list" && broken.rt.dev.keeps)
+    }
+}
+
+test "R4P3 kept: a draft ends when the app sets the value, the choice is gone, the sheet closes or the person is faster" {
+    provide { BkHost, DefaultsTestHost } {
+        let bundle = defaults_test_key("kept_end")
+        defer { defaults_test_remove("${bundle}_win_state_kept") }
+        let bx = kept_test_open(bundle, KEPT_RESTORES)
+        defer { window_destroy(bx.host.win) }
+        bx.win_state.tab = "other"
+        let _ = kept_test_frame(mut bx)
+        kept_test_type(mut bx, "title", "draft one")
+        assert(kept_test_stored(bundle).contains("draft one"))
+        bx.q.ready.push(.OtherRecord)
+        let _ = kept_test_frame(mut bx)
+        assert(!kept_test_stored(bundle).contains("draft one") && !kept_test_stored(bundle).contains("Another record"))
+        kept_test_type(mut bx, "title", "draft two")
+        bx.q.ready.push(.Save)
+        let _ = kept_test_frame(mut bx)
+        assert(!kept_test_stored(bundle).contains("draft p/"))
+
+        bx.win_state.sheet = true
+        let _ = kept_test_frame(mut bx)
+        kept_test_type(mut bx, "memo", "in the sheet")
+        assert(bx.win_state.memo == "in the sheet" && kept_test_stored(bundle).contains("in the sheet"))
+        bx.win_state.sheet = false
+        let _ = kept_test_frame(mut bx)
+        assert(!kept_test_stored(bundle).contains("in the sheet"))
+
+        // The list of choices got shorter in the next version
+        kept_test_set(mut bx, "size", 2i64)
+        let less = kept_test_open(bundle, KEPT_RESTORES)
+        defer { window_destroy(less.host.win) }
+        less.win_state.sizes = 2u64
+        let _ = kept_test_frame(mut less)
+        assert(less.win_state.tab == "other" && less.win_state.size == 0u64)
+
+        // A tap in the first frame counts for more than what was kept
+        kept_test_type(mut bx, "title", "too late")
+        let quick = kept_test_open(bundle, KEPT_RESTORES)
+        defer { window_destroy(quick.host.win) }
+        let plan = App.new<KeptTestMsg>(UiFrameInputs.empty()).plan
+        let press = UiFrameInputs.empty()
+        press.clicked_id = "row"
+        assert(!ui_kept_restore(mut quick.rt, plan, press))
+        let _ = kept_test_frame(mut quick)
+        assert(quick.win_state.title == "" && quick.win_state.tab == "list")
+    }
+}
