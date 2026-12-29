@@ -328,8 +328,8 @@ python3 scripts/test-gauntlet-p0-cli.py
 ./scripts/test-together.sh             # Navigation, controls, dragging, Undo, and a worker
 ./scripts/test-pidesk-s2.sh            # Detail on request, tabs over the inspector as it slides, bare and secret areas, lists while typing, pictures, notifications. Also in CI
 ./scripts/test-pidesk-s3-richtext.sh   # Markdown, code and diffs: selecting, Copy, Services, links, find, streaming. --ios runs it with UIKit. Also in CI
-./scripts/test-v080-chat-and-cards.sh  # Cards, and a chat: following the end, composer, completions, questions, find, copying, 0 Hz at rest. --ios runs it with UIKit
-./scripts/test-v080-canvas-and-fixes.sh # Canvases on a page, a cover and in the inspector: pictures, buttons, drags, 0 Hz at rest. Mac: keep_detail, an inspector turned round as it slides, Cmd+C for drawn text. --ios runs it with UIKit
+./scripts/test-v080-chat-and-cards.sh  # Cards, and a chat: following the end, composer, completions, questions, find, copying, 0 Hz at rest. --ios runs it with UIKit. Also in CI
+./scripts/test-v080-canvas-and-fixes.sh # Canvases on a page, a cover and in the inspector: pictures, buttons, drags, 0 Hz at rest. Mac: keep_detail, an inspector turned round as it slides, Cmd+C for drawn text. --ios runs it with UIKit. Also in CI
 
 ./scripts/test-now-playing.sh          # The iPhone's full player, with UIKit on this Mac
 ./scripts/test-ios-sidebar-interactive.sh # The iPad's sidebar with pinned cards, folders and drags. --udid runs it on a simulator. Also in CI
