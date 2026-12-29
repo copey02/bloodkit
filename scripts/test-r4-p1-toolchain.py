@@ -163,9 +163,9 @@ def test_warmup(tmp, app):
     locked.chmod(0o700)
     cache = tmp / "hosts"
     ENV.update(BK_HOST_CACHE_ROOT=str(cache), BKD_SOCK=str(tmp / "test.sock"))
-    # The first one may boot a simulator, which takes minutes on a shared runner.
+    # Shared CI runners can take >4 minutes booting a cold simulator while compiling hosts.
     if CI:
-        ENV.setdefault("BK_SIM_BOOT_TIMEOUT", "240")
+        ENV["BK_WARMUP_NO_SIM"] = "1"
     for i, limit in enumerate((300, 10) if CI else (8, 1.5)):
         start = time.monotonic()
         report = bk(app, "warmup")

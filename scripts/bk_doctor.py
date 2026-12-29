@@ -153,8 +153,9 @@ def main():
     if args.fix and all(c["status"] != "fail" for c in checks):
         warm = bk_warmup.warm(root)
         add("warmup", warm["ok"], "Prepare hosts, daemon and simulator", "Run bk warmup --json for details")
+        sim_warmed = any(s.get("id") == "sim.ready" and s.get("ok") for s in warm.get("steps", []))
         for c in checks:
-            if c["id"] == "sim.ready" and warm["ok"]:
+            if c["id"] == "sim.ready" and sim_warmed:
                 c.update(status="fixed" if c["status"] == "warn" else "pass", message="iPhone ready", fix=None)
     for sdk, target in host.TARGETS.items():
         key = output(sys.executable, "-B", "scripts/bk_host_cache.py", "archive", "--platform",

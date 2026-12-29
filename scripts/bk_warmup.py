@@ -34,7 +34,7 @@ def command(*cmd, timeout=60, **kw):
 def prepare(kit, sdk):
     platform = "mac" if sdk == "macosx" else "ios"
     out = command(sys.executable, "-B", SCRIPTS / "bk_host_cache.py", "prepare", "--kit", kit,
-                  "--platform", platform, "--sdk", sdk, "--target", host.TARGETS[sdk], timeout=120)
+                  "--platform", platform, "--sdk", sdk, "--target", host.TARGETS[sdk], timeout=300)
     fields = {}
     for line in out.splitlines():
         if line.startswith("BK_HOST_"):
@@ -82,9 +82,10 @@ def simulator():
         simctl("boot", udid)
     while time.monotonic() < deadline:
         try:
-            simctl("spawn", udid, "launchctl", "print", "system")
+            command("xcrun", "simctl", "spawn", udid, "launchctl", "print", "system",
+                    timeout=min(15.0, max(0.01, deadline - time.monotonic())))
             return dict(udid=udid, name=phone["name"], ready=True)
-        except ValueError:
+        except (ValueError, subprocess.TimeoutExpired):
             time.sleep(0.25)
     raise ValueError("simulator readiness exceeded BK_SIM_BOOT_TIMEOUT")
 
@@ -98,7 +99,9 @@ def timed(name, fn, *args):
     return dict(id=name, ms=round(1000 * (time.monotonic() - start)), **step)
 
 
-def warm(root):
+def warm(root, no_sim=None):
+    if no_sim is None:
+        no_sim = os.getenv("BK_WARMUP_NO_SIM", "").lower() in ("1", "true", "yes")
     start = time.monotonic()
     report = dict(schema_version=1, command="warmup", steps=[])
     try:
@@ -110,7 +113,8 @@ def warm(root):
             print(os.getpid(), file=lock, flush=True)
             with ThreadPoolExecutor(max_workers=4) as pool:
                 jobs = [pool.submit(timed, "host." + sdk, prepare, kit_dir(root), sdk) for sdk in host.TARGETS]
-                jobs.append(pool.submit(timed, "sim.ready", simulator))
+                if not no_sim:
+                    jobs.append(pool.submit(timed, "sim.ready", simulator))
                 steps = [timed("bkclient", client)]
                 if steps[0]["ok"]:
                     steps.append(timed("daemon.bkd", probe, root))
@@ -128,8 +132,9 @@ def warm(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog="bk warmup")
+    parser.add_argument("--no-sim", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    result = warm(Path.cwd())
+    result = warm(Path.cwd(), no_sim=args.no_sim or None)
     print(json.dumps(result, indent=None if args.json else 2))
     sys.exit(result["exit_code"])
