@@ -143,7 +143,10 @@
         }
         return [self drawnTextFocused];
     }
-    return YES;
+    // The app draws the text these work on. Rows can only be copied.
+    if (act == @selector(cut:) || act == @selector(paste:)) return [self drawnTextFocused];
+    if (act == @selector(copy:)) return [self drawnTextFocused] || [self selectedRowsText].length > 0;
+    return act && [self respondsToSelector:act];
 }
 
 - (void)setGlassRegionTint:(uint32_t)regionId r:(float)r g:(float)g b:(float)b a:(float)a interactive:(BOOL)interactive {

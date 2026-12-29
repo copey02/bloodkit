@@ -2,8 +2,12 @@
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (_trackingArea) [self removeTrackingArea:_trackingArea];
+    // The pointer that crosses a window in the background wakes nothing. A popover or a panel need not have the keyboard.
+    BOOL panel = _isSubSurface || [self.window isKindOfClass:[NSPanel class]];
+    NSTrackingAreaOptions active = panel ? NSTrackingActiveInActiveApp : NSTrackingActiveInKeyWindow;
+    if (self.window.styleMask & NSWindowStyleMaskNonactivatingPanel) active = NSTrackingActiveAlways; // its app is never in front
     _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
-                                                 options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                                 options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | active | NSTrackingInVisibleRect)
                                                    owner:self
                                                 userInfo:nil];
     [self addTrackingArea:_trackingArea];
@@ -163,10 +167,12 @@
             _fullBehindGlassView.frame = self.bounds;
             [self.materialHost addSubview:_fullBehindGlassView];
         }
+        _fullBehindGlassView.hidden = NO;
         _fullBehindGlassView.alphaValue = 1.0;
     } else if (_fullBehindGlassView) {
-        // Park at alpha=0 (NEVER hidden=YES!)
+        // Hidden too: glass at alpha 0 still samples what lies behind it
         _fullBehindGlassView.alphaValue = 0.0;
+        _fullBehindGlassView.hidden = YES;
     }
 }
 
@@ -217,6 +223,7 @@
         if (fabsf(found.lastAlpha - r->alpha) > 0.002f) {
             found.view.alphaValue = r->alpha;
             found.lastAlpha = r->alpha;
+            found.view.hidden = r->alpha <= 0.001f;
         }
         NSColor *pendingTint = _glassTints[@(r->id)];
         if (pendingTint) {
@@ -231,6 +238,7 @@
     for (BKGlassPoolEntry *e in _glassPool) {
         if (!e.usedThisFrame && e.lastAlpha > 0.001f) {
             e.view.alphaValue = 0.0;
+            e.view.hidden = YES;
             e.lastAlpha = 0.0f;
         }
     }

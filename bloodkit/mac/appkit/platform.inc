@@ -184,18 +184,22 @@ void bk_host_push_media_event(uint64_t handle, uint32_t cmd, float value) {
 // Native Apple NSUndoManager Bridge (macOS Edit Menu + Cmd+Z / Cmd+Shift+Z)
 // ----------------------------------------------------------------------------
 
+/// For the app's own steps, each a group of its own. Typing goes to `BKMacHostedTextEntry.typing` or the field editor's.
+static NSUndoManager *bk_new_app_undo_manager(void) {
+    NSUndoManager *um = [[NSUndoManager alloc] init];
+    um.groupsByEvent = NO;
+    return um;
+}
+
 static NSUndoManager *bk_ensure_undo_manager(BkWindowSlot *slot) {
     if (!slot) return nil;
-    if (!slot->undo_mgr) {
-        NSUndoManager *um = [[NSUndoManager alloc] init];
-        um.groupsByEvent = NO;
-        slot->undo_mgr = um;
-    }
+    if (!slot->undo_mgr) slot->undo_mgr = bk_new_app_undo_manager();
     return slot->undo_mgr;
 }
 
-// The inverse block captures the same token before the current block goes away.
-// Keep only the manager's retirement set, never the manager or a window slot.
+// One step of the app, and the target its undo manager knows it by, so that `removeAllActionsWithTarget:` finds this step
+// and no other. The manager doesn't keep its targets: the block does, and so does the inverse one, which is there before
+// the current block goes away. Keep only the manager's retirement set, never the manager or a window slot.
 static char bk_undo_retired_key;
 @interface BKUndoActionToken : NSObject
 @property(nonatomic) uint32_t actionID;
@@ -208,7 +212,10 @@ static char bk_undo_retired_key;
 
 static void bk_undo_register_step(uint64_t handle, NSUndoManager *um, BKUndoActionToken *token, NSString *name, BOOL is_redo_step) {
     if (!um) return;
-    [um registerUndoWithTarget:um handler:^(NSUndoManager *mgr) {
+    __weak NSUndoManager *weakManager = um; // which keeps this block
+    [um registerUndoWithTarget:token handler:^(id target) {
+        (void)target;
+        NSUndoManager *mgr = weakManager;
         bk_undo_register_step(handle, mgr, token, name, !is_redo_step);
         if (name.length > 0) [mgr setActionName:name];
         BkWindowSlot *sl = bk_slot_get(handle);
@@ -296,9 +303,9 @@ void bk_redo_perform(uint64_t handle) {
 
 void bk_undo_clear(uint64_t handle) {
     BkWindowSlot *slot = bk_slot_get(handle);
-    if (slot && slot->undo_mgr) {
-        [slot->undo_mgr removeAllActions];
-    }
+    if (!slot) return;
+    [slot->undo_mgr removeAllActions];
+    [slot->canvas clearHostedTypingUndo];
 }
 
 uint32_t bk_undo_can_undo(uint64_t handle) {

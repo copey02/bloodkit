@@ -45,11 +45,22 @@
 @property (nonatomic, strong) NSLayoutConstraint *textTrailingToBadge;
 @property (nonatomic, strong) NSLayoutConstraint *textTrailingToEdge;
 @property (nonatomic, strong) BKPulseGridView *pulse;
+@property (nonatomic, assign) BOOL bkSemibold;
+- (void)bkSetSelected:(BOOL)selected;
 @end
 @implementation BKMacSourceListCellView
 - (void)setBackgroundStyle:(NSBackgroundStyle)backgroundStyle {
     [super setBackgroundStyle:backgroundStyle];
     self.pulse.backgroundStyle = backgroundStyle;
+}
+/// macOS 27 sets the selected row semibold, but only in cells it made itself.
+- (void)bkSetSelected:(BOOL)selected {
+    if (@available(macOS 27.0, *)) {
+        if (self.bkSemibold == selected) return;
+        self.bkSemibold = selected;
+        self.textField.font = [NSFont systemFontOfSize:self.textField.font.pointSize
+                                                weight:selected ? NSFontWeightSemibold : NSFontWeightRegular];
+    }
 }
 @end
 
@@ -206,7 +217,7 @@
         ov.bkManager = self;
         ov.style = NSTableViewStyleSourceList;
         ov.rowSizeStyle = NSTableViewRowSizeStyleDefault;
-        ov.floatsGroupRows = NO;
+        ov.floatsGroupRows = YES;
         ov.headerView = nil;
         // Empty while the app shows a page no row stands for. A click beside the rows can't empty it.
         ov.allowsEmptySelection = YES;
@@ -266,6 +277,8 @@
         cell.textField.stringValue = node.label ?: @"";
     }
     cell.textField.textColor = node.disabled ? [NSColor tertiaryLabelColor] : [NSColor labelColor];
+    NSInteger row = [_outlineView rowForItem:node];
+    [cell bkSetSelected:row >= 0 && [_outlineView isRowSelected:row]];
 
     BOOL hasIcon = NO;
     BOOL works = (node.kind != BK_MSBL_ITEM_SECTION) && [node.symbol isEqualToString:@"bk.working"] && !node.picture;
@@ -817,6 +830,12 @@
 
 - (void)outlineViewSelectionDidChange:(NSNotification *)notification {
     (void)notification;
+    [_outlineView enumerateAvailableRowViewsUsingBlock:^(NSTableRowView *rowView, NSInteger row) {
+        BKMacSourceListCellView *cell = [rowView viewAtColumn:0];
+        id item = [self->_outlineView itemAtRow:row];
+        if (![cell isKindOfClass:[BKMacSourceListCellView class]] || ![item isKindOfClass:[BKMacSidebarNode class]]) return;
+        if (((BKMacSidebarNode *)item).kind != BK_MSBL_ITEM_SECTION) [cell bkSetSelected:[self->_outlineView isRowSelected:row]];
+    }];
     if (_suppressSelection || !_outlineView) return;
     NSInteger row = _outlineView.selectedRow;
     if (row < 0) return;

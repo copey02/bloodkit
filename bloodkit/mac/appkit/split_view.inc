@@ -22,6 +22,15 @@
 }
 @end
 
+/// What the page is drawn on. A plain color: a visual effect view here would lie between the glass of the panes and the page.
+@interface BKPageBackgroundView : NSView
+@end
+
+@implementation BKPageBackgroundView
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer { self.layer.backgroundColor = NSColor.controlBackgroundColor.CGColor; }
+@end
+
 /// Tells the manager about every slide, also one that AppKit's own toolbar buttons and menu items start.
 @interface BKMacSplitVC : NSSplitViewController
 @property (nonatomic, weak) BKMacHostedSplitManager *splitMgr;
@@ -270,13 +279,12 @@
 
         BKMacSplitPaneVC *ctVC = [[BKMacSplitPaneVC alloc] init];
         ctVC.splitMgr = self;
-        NSVisualEffectView *ctBg = [[NSVisualEffectView alloc] initWithFrame:ctVC.view.bounds];
-        ctBg.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        ctBg.material = NSVisualEffectMaterialContentBackground;
-        ctBg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-        ctBg.state = NSVisualEffectStateFollowsWindowActiveState;
-        [ctVC.view addSubview:ctBg];
+        BKPageBackgroundView *page = [[BKPageBackgroundView alloc] initWithFrame:ctVC.view.bounds];
+        page.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [ctVC.view addSubview:page];
         ctItem = [NSSplitViewItem splitViewItemWithViewController:ctVC];
+        // The page's color goes on under the floating sidebar and inspector, for their glass to pick up
+        if (@available(macOS 26.0, *)) ctItem.automaticallyAdjustsSafeAreaInsets = YES;
         ctItem.minimumThickness = ctMin;
         [svc addSplitViewItem:ctItem];
 
@@ -423,6 +431,14 @@
 
     BOOL sbVis = !NSIsEmptyRect(sbR) && (sbR.origin.x + sbR.size.width) > 0.5;
     BOOL inVis = !NSIsEmptyRect(inR) && inR.origin.x < (_canvas.bounds.size.width - 0.5);
+    // From macOS 26 on the content's view goes on under both panes. The page doesn't.
+    CGFloat left = NSMinX(ctR), right = NSMaxX(ctR), divider = _splitVC.splitView.dividerThickness;
+    if (sbVis && NSMaxX(sbR) > left) left = NSMaxX(sbR) + divider;
+    if (inVis && NSMinX(inR) < right) right = NSMinX(inR) - divider;
+    if (right > left) {
+        ctR.origin.x = left;
+        ctR.size.width = right - left;
+    }
 
     outLayout->active = 1u;
     outLayout->sidebar_visible = sbVis ? 1u : 0u;

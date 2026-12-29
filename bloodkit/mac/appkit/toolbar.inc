@@ -461,6 +461,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
             e.suppressing = YES;
             e.searchItem.searchField.stringValue = @"";
             if (textView) textView.string = @"";
+            bk_forget_typing(textView);
             e.suppressing = NO;
             e.liveText = @"";
             e.lastNativeText = @"";
@@ -940,6 +941,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
                 if (shouldWrite) {
                     entry.suppressing = YES;
                     bk_set_mac_field_preserving_caret(sf, editor, txtStr);
+                    bk_forget_typing(editor);
                     entry.suppressing = NO;
                     entry.liveText = txtStr;
                     entry.lastNativeText = txtStr;
@@ -1097,7 +1099,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         }
     }
     outLayout->height_pt = (float)barH;
-    outLayout->content_top_y = (float)barH;
+    outLayout->content_top_y = _active ? (float)barH : 0.0f; // the page knows its own safe area
 }
 
 - (uint32_t)pollItem:(uint32_t)itemId outValue:(double *)outValue {

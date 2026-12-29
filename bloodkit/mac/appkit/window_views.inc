@@ -12,6 +12,42 @@ static double g_session_t0 = 0.0;
 - (BOOL)isFlipped { return YES; }
 @end
 
+// What the canvas keeps for a window that nobody sees, and for its rest. See canvas/pacing.inc and windows.inc.
+#include "../metal/bk_gpu_probe.h"
+
+@interface BKCanvasView () {
+    @public
+    BOOL _hiddenWindow;       // covered, in the Dock, hidden with the app, or the display sleeps
+    BOOL _unseen;             // and nothing of its sheets and popovers shows either, when that was last looked at
+    BOOL _owesMemoryWarning;  // the app hears of it when the window shows again
+    dispatch_source_t _restTimer;
+    float _linkMaxFps;        // the cap this canvas gave its display link
+}
+- (BOOL)nobodySees;
+- (void)capDisplayLinkRate;
+- (void)clearHostedTypingUndo;
+- (void)beginSheet;
+- (BOOL)drawnTextFocused;
+@end
+
+@interface BKCanvasView (Services) <NSServicesMenuRequestor> // services_and_menus.inc
+- (NSString *)selectedRowsText;
+@end
+
+static NSColor *bk_effective_tint(BkWindowSlot *slot);
+
+/// After the app wrote another text into a field: the steps of what was typed there point into the old one, and Undo would
+/// throw. They are the field editor's own, never the app's.
+static void bk_forget_typing(NSText *editor) {
+    if (![editor isKindOfClass:[NSTextView class]]) return;
+    NSTextView *view = (NSTextView *)editor;
+    [view breakUndoCoalescing];
+    NSUndoManager *typing = view.undoManager;
+    if (typing != view.window.undoManager) [typing removeAllActions];
+}
+
+static BOOL g_displays_asleep = NO;
+
 @interface BKMenuTarget : NSObject
 @property (nonatomic, assign) uint64_t bkHandle;
 @property (nonatomic, assign) BOOL preferKeyWindow;
@@ -57,7 +93,7 @@ static BKMenuTarget *g_status_target = nil;
 
 // ----------------------------------------------------------------------------
 // Per-Region Behind-Window NSGlassEffectView / NSVisualEffectView Host
-// (Rune-inspired: flipped, hitTest->nil, parked at alphaValue=0 NEVER hidden=YES!)
+// (Rune-inspired: flipped, hitTest->nil, parked with hidden=YES: at alphaValue=0 alone it would go on sampling the desktop)
 // ----------------------------------------------------------------------------
 
 @interface BKGlassPoolEntry : NSObject
@@ -96,6 +132,7 @@ static NSView *bk_make_glass_subview_with_rt(uint32_t style, BOOL reduceTranspar
         solid.layer.borderColor = [NSColor separatorColor].CGColor;
         solid.layer.borderWidth = 0.5;
         solid.alphaValue = 0.0;
+        solid.hidden = YES;
         return solid;
     }
     NSView *v = nil;
@@ -119,8 +156,9 @@ static NSView *bk_make_glass_subview_with_rt(uint32_t style, BOOL reduceTranspar
         ve.material = bk_r2_mac_glass_fallback_material(style);
         v = ve;
     }
-    // Rune invariant: park visible at alphaValue=0 so AppKit builds backdrop layers immediately!
+    // Parked until a frame gives it a place and an alpha
     v.alphaValue = 0.0;
+    v.hidden = YES;
     return v;
 }
 
@@ -294,6 +332,13 @@ static BOOL bk_is_tab(NSEvent *event) { return event.type == NSEventTypeKeyDown 
 @implementation BKWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return YES; }
+
+// AppKit tells nobody of a window that comes back under others, and its sheet may wait for it.
+- (void)orderFront:(id)sender {
+    [super orderFront:sender];
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (slot) [slot->canvas beginSheet];
+}
 
 - (void)selectKeyViewPrecedingView:(NSView *)view {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);

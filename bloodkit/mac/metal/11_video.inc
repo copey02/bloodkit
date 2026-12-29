@@ -3,6 +3,24 @@
 // Zero-Copy Hardware Video Pool (AVPlayer + CVMetalTextureCache -> YCbCr)
 // ----------------------------------------------------------------------------
 
+/// Whether the video in that slot may run now. A clip that repeats without end is only something to look at, so it stops
+/// with the window. One that plays through once can have sound that somebody listens to.
+static BOOL bk_video_runs(BkMetalEngine *eng, uint32_t idx) {
+    BkEngineProbe *p = bk_probe(eng); // never looks into `eng`, which can be gone
+    return p && p->videoWanted[idx] && !(p->videosSuspended && p->videoLoops[idx]);
+}
+
+void bk_metal_suspend_videos(BkMetalEngine *eng, BOOL suspended) {
+    BkEngineProbe *p = bk_probe(eng);
+    if (!p || p->videosSuspended == suspended) return;
+    p->videosSuspended = suspended;
+    for (uint32_t i = 0; i < BK_MAX_VIDEOS; i++) {
+        if (!eng->videos[i].in_use || !p->videoWanted[i] || !p->videoLoops[i]) continue;
+        if (suspended) [eng->videos[i].player pause];
+        else [eng->videos[i].player play];
+    }
+}
+
 uint32_t bk_metal_video_open(BkMetalEngine *eng, const uint8_t *path_or_url, size_t len, uint32_t loop, uint32_t muted) {
     if (!eng || !path_or_url || len == 0) return 0;
     int slotIdx = -1;
@@ -45,7 +63,7 @@ uint32_t bk_metal_video_open(BkMetalEngine *eng, const uint8_t *path_or_url, siz
                         usingBlock:^(NSNotification *note) {
                             (void)note;
                             [weakPlayer seekToTime:kCMTimeZero];
-                            [weakPlayer play];
+                            if (bk_video_runs(eng, (uint32_t)slotIdx)) [weakPlayer play];
                         }];
         }
 
@@ -56,7 +74,12 @@ uint32_t bk_metal_video_open(BkMetalEngine *eng, const uint8_t *path_or_url, siz
         vs->loopObserver = obs;
         vs->texY = nil;
         vs->texCbCr = nil;
-        [player play];
+        BkEngineProbe *probe = bk_probe(eng);
+        if (probe) {
+            probe->videoWanted[slotIdx] = YES;
+            probe->videoLoops[slotIdx] = loop != 0u;
+        }
+        if (!probe || bk_video_runs(eng, (uint32_t)slotIdx)) [player play];
         return (uint32_t)(slotIdx + 1);
     }
 }
@@ -65,8 +88,10 @@ void bk_metal_video_set_playing(BkMetalEngine *eng, uint32_t video_id, uint32_t 
     if (!eng || video_id < 1u || video_id > BK_MAX_VIDEOS) return;
     BkVideoSlot *vs = &eng->videos[video_id - 1u];
     if (!vs->in_use || !vs->player) return;
-    if (playing) [vs->player play];
-    else [vs->player pause];
+    BkEngineProbe *probe = bk_probe(eng);
+    if (probe) probe->videoWanted[video_id - 1u] = playing != 0u;
+    if (!playing) [vs->player pause];
+    else if (!probe || bk_video_runs(eng, video_id - 1u)) [vs->player play];
 }
 
 void bk_metal_video_close(BkMetalEngine *eng, uint32_t video_id) {
@@ -77,6 +102,8 @@ void bk_metal_video_close(BkMetalEngine *eng, uint32_t video_id) {
         [[NSNotificationCenter defaultCenter] removeObserver:vs->loopObserver];
         vs->loopObserver = nil;
     }
+    BkEngineProbe *probe = bk_probe(eng);
+    if (probe) probe->videoWanted[video_id - 1u] = NO;
     if (vs->player) [vs->player pause];
     vs->player = nil;
     vs->output = nil;

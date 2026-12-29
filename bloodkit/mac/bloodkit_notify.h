@@ -32,16 +32,20 @@ static void bk_notify_ticket_finish(UNUserNotificationCenter *center, NSString *
     }
 }
 
-/// Cancels the reminder with this key, or all of them if it is nil.
+/// Cancels the reminder with this key, or all of them if it is nil. One that has come already leaves Notification Center.
 static void bk_notify_ticket_cancel(UNUserNotificationCenter *center, NSString *key) {
     os_unfair_lock_lock(&bk_notify_lock);
     @try {
         if (key) {
             [bk_notify_tickets removeObjectForKey:key];
             [center removePendingNotificationRequestsWithIdentifiers:@[key]];
+            if ([center respondsToSelector:@selector(removeDeliveredNotificationsWithIdentifiers:)]) {
+                [(id)center removeDeliveredNotificationsWithIdentifiers:@[key]];
+            }
         } else {
             [bk_notify_tickets removeAllObjects];
             [center removeAllPendingNotificationRequests];
+            if ([center respondsToSelector:@selector(removeAllDeliveredNotifications)]) [(id)center removeAllDeliveredNotifications];
         }
     } @finally {
         os_unfair_lock_unlock(&bk_notify_lock);

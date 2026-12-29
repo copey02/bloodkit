@@ -1,19 +1,74 @@
+/// How often a window may draw at most. A Mac that is too hot still gets each frame that is asked for by itself, as when
+/// something was typed, but what moves by itself does so at 15 frames a second.
+static float bk_link_max_fps(NSInteger screenFps, BOOL lowPower, NSProcessInfoThermalState heat) {
+    float fps = screenFps >= 24 ? fminf((float)screenFps, 120.0f) : 60.0f;
+    if (lowPower) fps = fminf(fps, 60.0f);
+    if (heat == NSProcessInfoThermalStateSerious) fps = fminf(fps, 30.0f);
+    if (heat == NSProcessInfoThermalStateCritical) fps = fminf(fps, 15.0f);
+    return fps;
+}
+
+- (void)capDisplayLinkRate {
+    if (@available(macOS 14.0, *)) {
+        if (!_displayLink) return;
+        // Someone else gave the link its rate
+        if (_linkMaxFps > 0.0f && _displayLink.preferredFrameRateRange.maximum != _linkMaxFps) return;
+        NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+        NSProcessInfo *info = NSProcessInfo.processInfo;
+        float fps = bk_link_max_fps(screen.maximumFramesPerSecond, info.lowPowerModeEnabled, info.thermalState);
+        if (fps == _linkMaxFps) return;
+        _linkMaxFps = fps;
+        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(fminf(60.0f, fps), fps, fps);
+    }
+}
+
 - (void)setupDisplayLink {
     if (@available(macOS 14.0, *)) {
         BOOL wasPaused = _displayLink ? _displayLink.paused : YES;
-        CAFrameRateRange prevRange = _displayLink
-            ? _displayLink.preferredFrameRateRange
-            : CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
+        BOOL had = _displayLink != nil;
+        CAFrameRateRange prevRange = _displayLink.preferredFrameRateRange;
         if (_displayLink) {
             [_displayLink invalidate];
             _displayLink = nil;
         }
         _displayLink = [self displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
-        _displayLink.preferredFrameRateRange = prevRange;
+        if (had) _displayLink.preferredFrameRateRange = prevRange;
+        else _linkMaxFps = 0.0f;
+        [self capDisplayLinkRate];
         _displayLink.paused = wasPaused;
         _dlPaused = wasPaused;
         [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
+}
+
+/// Whether nothing of this window shows. Its sheets and popovers draw with the same engine and can lie next to it, or cover
+/// all of it, so they count too. Before its first frame a window isn't hidden, only not there yet.
+- (BOOL)nobodySees {
+    if (_isSubSurface) return _masterCanvas ? [_masterCanvas nobodySees] : NO;
+    NSWindow *win = self.window;
+    if (!_hiddenWindow || !win) return NO;
+    if (g_displays_asleep) return YES;
+    BOOL (^shows)(NSWindow *) = ^BOOL(NSWindow *w) {
+        return w.visible && !w.miniaturized && (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    };
+    if (shows(win)) return NO;
+    for (NSWindow *w in win.sheets) if (shows(w)) return NO;
+    for (NSWindow *w in win.childWindows) if (shows(w)) return NO;
+    for (BKMacPopoverEntry *p in _popovers.allValues) if (p.subCanvas.window && shows(p.subCanvas.window)) return NO;
+    return YES;
+}
+
+/// Before a frame. Not for a window that nobody sees: that would take back all the memory macOS was offered.
+- (void)wakeEngine {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (slot && slot->metal && ![self nobodySees]) bk_metal_set_volatile(slot->metal, NO);
+}
+
+- (void)runDisplayLink {
+    if (!_dlPaused || [self nobodySees]) return;
+    _dlPaused = NO;
+    _lastTickTime = CACurrentMediaTime();
+    _displayLink.paused = NO;
 }
 
 - (double)refreshPeriod {
@@ -41,6 +96,7 @@
         return;
     }
     _displayLinkDuration = 0.0;
+    [self capDisplayLinkRate];
 }
 
 - (void)disarmPacingDeadline {
@@ -56,6 +112,11 @@
         _pacingDeadlineTimer = nil;
     }
     _pacingDeadlineArmed = NO;
+    if (_restTimer) {
+        dispatch_source_cancel(_restTimer);
+        _restTimer = nil;
+    }
+    _restTimerRuns = NO;
 }
 
 - (void)armPacingDeadlineAfter:(double)delaySec {
@@ -182,7 +243,7 @@
     if (_isSubSurface && _masterCanvas) return [_masterCanvas shouldPaceWakeAt:now];
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot || slot->is_headless || slot->awaiting_first_present) return NO;
-    if (!_displayLink) return NO;
+    if (!_displayLink || [self nobodySees]) return NO; // no refresh would end the hold
     // While AppKit draws one window, a wake it sends to another still follows that window's display link.
     if (self.bkInLiveResize || self.isStepping || (g_live_tick_slot ? g_live_tick_slot == slot : bk_in_nested_loop())) return NO;
     // Once a new refresh has started (_presentedInRefresh == NO), let a fresh event draw immediately
@@ -222,20 +283,15 @@
     _pacingHold = YES;
     _lastPacedTime = now;
     _idleVolatileGen++;
-    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
-    if (slot && slot->metal) {
-        bk_metal_set_volatile(slot->metal, NO);
-    }
+    [self wakeEngine];
     [self keepDisplayLinkAwakeAt:now];
 }
 
 - (void)keepDisplayLinkAwakeAt:(double)now {
     _quietDisplayLinkTicks = 0;
     if (!_dlPaused) return;
-    _dlPaused = NO;
     _dlUnpausedTime = now;
-    _lastTickTime = now;
-    if (_displayLink) _displayLink.paused = NO;
+    [self runDisplayLink];
 }
 
 /// An app that animates polls without a wait and draws each time. The queue of the Metal layer holds it to one frame a refresh;
@@ -369,10 +425,8 @@
 - (void)drawQueuedInNestedLoop {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot || !_dlPaused || ![self hasQueuedWork:slot]) return;
-    _dlPaused = NO;
     _quietDisplayLinkTicks = 0;
-    _lastTickTime = CACurrentMediaTime();
-    _displayLink.paused = NO;
+    [self runDisplayLink];
 }
 
 /// The sheet or popover draws first. Count it immediately in case the app draws only that surface. When its
@@ -490,9 +544,7 @@
     }
     _idleVolatileGen++;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
-    if (slot && slot->metal) {
-        bk_metal_set_volatile(slot->metal, NO);
-    }
+    [self wakeEngine];
     // Further wakes inside a refresh that already presented wait for this window's own display link.
     if (immediate) {
         double now = CACurrentMediaTime();
@@ -506,13 +558,7 @@
     // Discrete event / single-frame wake (`immediate == YES`): push ONE BK_EV_FRAME_TICK so
     // bk_poll_events wakes immediately for 1 frame WITHOUT unpausing CADisplayLink to 120 Hz!
     // Continuous scroll / animation wakes (`immediate == NO` or `_wantsContinuousFrames`) run the link.
-    if (!immediate || _wantsContinuousFrames || _scrollDirty || self.bkInLiveResize) {
-        if (_dlPaused) {
-            _dlPaused = NO;
-            _lastTickTime = CACurrentMediaTime();
-            if (_displayLink) _displayLink.paused = NO;
-        }
-    }
+    if (!immediate || _wantsContinuousFrames || _scrollDirty || self.bkInLiveResize) [self runDisplayLink];
     if (immediate && self.isStepping) {
         [self wakeAfterStep];
     } else if (immediate && slot) {
@@ -529,9 +575,8 @@
 - (void)wakeAfterStep {
     _wakeAfterStep = YES;
     if (!_dlPaused) return;
-    _dlPaused = NO;
     _quietDisplayLinkTicks = 0;
-    _displayLink.paused = NO;
+    [self runDisplayLink];
 }
 
 /// The app took its events and draws now, so nothing asked for before is still owed.
@@ -559,13 +604,8 @@
         _quietDisplayLinkTicks = 0;
         _idleVolatileGen++;
         if (_dlPaused) {
-            _dlPaused = NO;
-            _lastTickTime = CACurrentMediaTime();
-            if (_displayLink) _displayLink.paused = NO;
-            BkWindowSlot *slot = bk_slot_get(self.bkHandle);
-            if (slot && slot->metal) {
-                bk_metal_set_volatile(slot->metal, NO);
-            }
+            [self runDisplayLink];
+            [self wakeEngine];
         }
         return;
     }
@@ -590,34 +630,42 @@
     _idleVolatileGen++;
     _restSince = CACurrentMediaTime();
     _restTries = 0;
-    if (!_restTimerRuns) [self reclaimIn:0.6];
+    if (!_restTimerRuns) [self restIn:0.6];
 }
 
-- (void)reclaimIn:(double)seconds {
+/// One timer for the window. It may fire a tenth late, so that macOS can wake the Mac once for several of them.
+- (void)restIn:(double)seconds {
+    if (!_restTimer) {
+        _restTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        if (!_restTimer) return;
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_set_event_handler(_restTimer, ^{ [weakSelf rest]; });
+        dispatch_activate(_restTimer);
+    }
     _restTimerRuns = YES;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        BKCanvasView *s = weakSelf;
-        if (!s) return;
-        s->_restTimerRuns = NO;
-        if (!s->_dlPaused) return;
-        double left = 0.6 - (CACurrentMediaTime() - s->_restSince);
-        if (left > 0.005) { // there was another frame meanwhile
-            [s reclaimIn:left];
-            return;
-        }
-        BkWindowSlot *sl = bk_slot_get(s.bkHandle);
-        if (sl && sl->metal) {
-            // Not only after a step: the first frame of a window and frames with moving glass use the step surfaces too.
-            if (!s.isStepping && !s.bkInLiveResize) {
-                s->_lastStepDraw = 0.0;
-                bk_metal_trim_step(sl->metal);
-            }
-            bk_metal_set_volatile(sl->metal, YES);
-            // The window server can still hold a buffer of the last frames on a busy Mac.
-            if (!bk_metal_rest_buffers(sl->metal) && ++s->_restTries < 10) [s reclaimIn:0.6];
-        }
-    });
+    dispatch_source_set_timer(_restTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
+                              DISPATCH_TIME_FOREVER, (uint64_t)(seconds * 0.1 * NSEC_PER_SEC));
+}
+
+- (void)rest {
+    _restTimerRuns = NO;
+    if (!_dlPaused) return;
+    double left = 0.6 - (CACurrentMediaTime() - _restSince);
+    if (left > 0.005) { // there was another frame meanwhile
+        [self restIn:left];
+        return;
+    }
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || !slot->metal) return;
+    // Not only after a step: the first frame of a window and frames with moving glass use the step surfaces too.
+    if (!self.isStepping && !self.bkInLiveResize) {
+        _lastStepDraw = 0.0;
+        bk_metal_trim_step(slot->metal);
+    }
+    bk_metal_set_volatile(slot->metal, YES);
+    // The window server can still hold a buffer of the last frames on a busy Mac. Look once more, much later, and no
+    // further: a window at rest wakes nobody.
+    if (!bk_metal_rest_buffers(slot->metal) && _restTries++ == 0) [self restIn:3.0];
 }
 
 /// A frame was shown, or asked for, while the display link rests. An app with a loop of its own may never say that it rests

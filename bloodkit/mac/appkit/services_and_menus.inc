@@ -55,6 +55,60 @@ void bk_set_a11y_nodes(uint64_t handle,
     }
 }
 
+// ----------------------------------------------------------------------------
+// Services, Shortcuts and Writing Tools: the text of the selected rows goes out, and what comes back goes where the user types.
+// Hosted fields are AppKit's own and do this by themselves.
+// ----------------------------------------------------------------------------
+
+static BOOL bk_is_plain_text_type(NSPasteboardType type) {
+    return [type isEqualToString:NSPasteboardTypeString] || [type isEqualToString:@"NSStringPboardType"];
+}
+
+static void bk_register_services(void) {
+    [NSApp registerServicesMenuSendTypes:@[NSPasteboardTypeString] returnTypes:@[NSPasteboardTypeString]];
+}
+
+@implementation BKCanvasView (Services)
+/// The selected rows of the page, a line for each, as VoiceOver reads them.
+- (NSString *)selectedRowsText {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (size_t i = 0; i < _axCount; i++) {
+        const BkAxNode *n = &_axNodes[i];
+        BOOL row = n->role == 15u || (n->flags & BK_AX_FLAG_ROW) != 0u;
+        if (!row || !(n->flags & BK_AX_FLAG_SELECTED) || !n->label_len || (size_t)n->label_off + n->label_len > _axStringsLen) continue;
+        NSString *label = [[NSString alloc] initWithBytes:_axStrings + n->label_off length:n->label_len encoding:NSUTF8StringEncoding];
+        if (label.length > 0) [lines addObject:label];
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+/// AppKit asks this for each service while a menu opens.
+- (id)validRequestorForSendType:(NSPasteboardType)sendType returnType:(NSPasteboardType)returnType {
+    BOOL gives = !sendType || (bk_is_plain_text_type(sendType) && [self selectedRowsText].length > 0);
+    BOOL takes = !returnType || (bk_is_plain_text_type(returnType) && [self drawnTextFocused]);
+    if ((sendType || returnType) && gives && takes) return self;
+    return [super validRequestorForSendType:sendType returnType:returnType];
+}
+
+- (BOOL)writeSelectionToPasteboard:(NSPasteboard *)pboard types:(NSArray<NSPasteboardType> *)types {
+    NSString *text = [self selectedRowsText];
+    if (text.length == 0) return NO;
+    for (NSPasteboardType type in types) {
+        if (!bk_is_plain_text_type(type)) continue;
+        [pboard clearContents];
+        return [pboard setString:text forType:NSPasteboardTypeString];
+    }
+    return NO;
+}
+
+- (BOOL)readSelectionFromPasteboard:(NSPasteboard *)pboard {
+    NSString *text = [pboard stringForType:NSPasteboardTypeString];
+    if (text.length == 0 || ![self drawnTextFocused]) return NO;
+    [self insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+    return YES;
+}
+@end
+
 // Native AppKit Menu Bar & Context Menus
 void bk_menu_bar_begin(void) {
     if (!g_menu_target) g_menu_target = [[BKMenuTarget alloc] init];
@@ -404,6 +458,7 @@ void bk_context_menu_show_from(uint64_t handle, float x_pt, float y_pt, float w_
         g_ctxmenu_target.preferKeyWindow = NO;
         NSMenu *rootMenu = [[NSMenu alloc] initWithTitle:@"Context"];
         rootMenu.autoenablesItems = NO;
+        rootMenu.allowsContextMenuPlugIns = YES; // Services, for what is selected
         NSMutableArray<NSMenu *> *stack = [NSMutableArray arrayWithObject:rootMenu];
         for (size_t i = 0; i < item_count; i++) {
             const BkContextMenuItem *it = &items[i];
