@@ -69,6 +69,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `app.tab_bar_shrinks()` | On iOS 26 and later with at least two iOS-visible destinations, ask UIKit to minimize the tab bar on scroll down |
 | `p.toolbar_button(id, label, sym, role, msg)` / `p.toolbar_button_disabled(...)` (also on `d`) | Native toolbar or navigation bar button (`.Plain`, `.Primary`, `.Destructive`). Use `.Plain` for Add. Reserve `.Primary` for a confirmation such as Done, at most once per page. On macOS 26 and later it gets a prominent background in `app.tint` or the system accent. |
 | `p.toolbar_menu(id, label, sym) { m => m.option(lbl, checked, msg) }` | Native pull-down `UIMenu` / `NSMenu` (`m.option_ex`, `m.submenu_option_ex`, `m.separator`) |
+| `p.tabs(id, symbols, labels, mut selected)` / `p.tabs_changed(id, symbols, labels, selected) { to => .Tab(to) }` (also on `d`) | Tabs for a page that shows one of several things, such as an inspector: an SF Symbol for each, its name in `labels` for VoiceOver and the pointer, and the chosen index (`u64`), bound or sent as a message. On the Mac a detail page's tabs stand in the toolbar over the inspector and, like its toolbar buttons, are cut off and fade with the pane's edge while it slides. On iPhone and iPad they are a segmented control in place of the navigation bar's title |
 | `p.back_title(title)` | Optional back-button label (empty = iOS 27 chevron-only default). The Mac button is always a chevron; there it is the button's name and tooltip |
 | `p.empty_state(sym, title, sub, btn_lbl, msg)` / `p.empty_state_plain(...)` (also on `d`) | Centered empty state with optional action pill |
 | `p.no_results(sym, title, sub)` | A search or filter that found nothing |
@@ -78,6 +79,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `app.on_sidebar_move { id, target => .Msg(..) }` / `app.sidebar_nesting(on)` / `d.draggable(on)` / `d.accepts_nest(on)` | Drag sidebar items to reorder, pin, unpin and nest them |
 | `app.sidebar_unpin_label(label)` / `app.sidebar_footer(id, label, symbol, .Msg)` | The words on the place that unpins a card, and a button at the bottom of the sidebar |
 | `d.show_detail(count)` | Opens the detail when `count` (`u64`) differs from the last frame's, for a button or shortcut that shows something there: count up in `on`. The Mac's inspector opens even after the user closed it, and on iPad a list that covers the detail slides away. While `count` stays the same the user opens and closes it as they like |
+| `d.toggle_detail(count)` | The same for a button or shortcut that opens and closes: a new `count` opens a closed detail and closes an open one, also halfway through a slide. The first count does nothing, nor does one that changes while another destination is shown, and a new `show_detail` in the same frame wins. On iPad and an open iPhone Duo the detail is always there: a hidden list comes over it, one that lies over it goes away, and beside each other both stay. On iPhone the detail is a page of its own, so nothing happens |
 | `m.submenu_option(submenu, label, checked, msg)` | Adjacent options with one `submenu` title form a child menu |
 | `app.settings_window(title, w, h) { p => ... }` | Singleton native macOS `Cmd+,` Settings window; `w` x `h` is the page, below the title bar |
 
@@ -789,6 +791,16 @@ fx.notify_with_actions("Run finished", "3 tests failed", "demo://run/7", true, [
 ])
 // In on, for .Url(url): a reply comes with its text
 if bloodkit.notify_reply(url) is .Some(text) { send(text) }
+```
+
+```blood
+// An inspector with tabs, and a button that opens and closes it. In draw:
+d.toolbar_button("info", "Info", "sidebar.right", .Plain, .ToggleInfo)
+d.toggle_detail(win.info_toggles)                                      // on: .ToggleInfo => win.info_toggles = win.info_toggles + 1u64
+d.detail("details", "Details") { p =>
+    p.tabs("tab", ["info.circle", "folder"], ["Info", "Files"], mut win.tab)
+    p.form { f => f.section("") { s => if win.tab == 0u64 { s.text(win.about) } else { s.text(win.files) } } }
+}
 ```
 
 ```blood

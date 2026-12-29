@@ -20,6 +20,20 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-29: Give a page tabs with `p.tabs` and `p.tabs_changed`. Over the Mac's inspector they and the page's toolbar buttons
+  follow the pane's edge while it opens, closes or turns round halfway; on iPhone and iPad they are a segmented control in the
+  navigation bar. Open and close the detail from a button or shortcut with `d.toggle_detail`, or only open it with
+  `d.show_detail` (#80).
+- 2026-12-29: Complete names and commands while typing: `with_lists` and `s.on_list_key` send the arrows, Return, Tab and Escape
+  to an open list, `s.on_typed` tells where the caret is, `fx.text_replace` puts text in with Undo, and `with_marks` colors
+  words (#80).
+- 2026-12-29: Add text areas without a background (`with_bare`) or with a hidden secret and an eye button (`with_secret`,
+  `with_revealed`), and pass Escape on to the page with `with_escapes` and `s.text_field_escapes` (#80).
+- 2026-12-29: Open the app at a URL from a notification with `fx.notify_open`, `fx.notify_schedule_open`,
+  `fx.notify_with_actions` and `fx.notify_schedule_with_actions`, with buttons and replies (`NotifyAction`, `notify_reply`),
+  and open the system's page for them with `fx.open_notification_settings` (#80).
+- 2026-12-29: Show pictures from `on` with `fx.show_pictures`, and turn them with a swipe on iPhone and iPad (#80).
+- 2026-12-29: Give a worker lanes of its own with `fx.work_on` and `w.lane`, so a long request holds up nothing else (#80).
 - 2026-12-29: Pin sidebar destinations as cards or in a section of their own with `app.sidebar_pinned(.Cards | .Section)` and
   `d.pinned`, and let people drag them with `app.on_sidebar_move`: to reorder, to pin and unpin with dashed drop zones and a
   row that turns into a card and back, or into another item with `app.sidebar_nesting`. Add folders that open and close with
@@ -102,6 +116,8 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Changed
 
+- 2026-12-29: Sign development Mac builds with an installed Developer ID or Apple Development certificate, so macOS keeps the
+  permissions a person gave. Set `BK_SIGN_ADHOC=1` for an ad hoc signature (#80).
 - 2026-12-29: Draw the Mac's player bar as a taller capsule over the page and the inspector, with the title and subtitle on one
   line, the progress under them and the main buttons on the left. The end of the inspector scrolls clear of it.
 - 2026-12-29: Draw canvas text with the tint `.Default` in the label color and `.Gray` in the secondary label color. `.Default`
@@ -156,6 +172,7 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Fixed
 
+- 2026-12-29: Keep the width of a Mac inspector that is closed again before it has finished opening (#80).
 - 2026-12-29: Open context menus and show hover on Mac text that has a menu. Left clicks still go to the row under it.
 - 2026-12-29: Send `Cmd+F`, `Cmd+G` and `Shift+Cmd+G` to an app that claims them, instead of losing them to a greyed Find item.
 - 2026-12-29: Keep a Mac list still when a field below or over it takes focus, and stop at the last row when scrolling to one.
