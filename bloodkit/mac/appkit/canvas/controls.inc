@@ -409,7 +409,11 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
 
         BOOL occluded = (c->flags & BK_NCTL_OCCLUDED) != 0u;
         // Tab goes to a control that is only scrolled out of sight too, see the text fields
-        BOOL scrolledAway = occluded && NSApp.fullKeyboardAccessEnabled && [self isScrolledAway:CGRectMake(c->x, c->y, c->w, c->h)];
+        CGRect controlRect = CGRectMake(c->x, c->y, c->w, c->h);
+        CGRect controlClip = CGRectMake(c->clip_x, c->clip_y, c->clip_w, c->clip_h);
+        entry.scrollOwner = [self scrollOwnerForRect:controlRect clip:controlClip occluded:occluded];
+        BOOL scrolledAway = occluded && NSApp.fullKeyboardAccessEnabled && entry.scrollOwner &&
+                            !CGRectIntersectsRect(entry.scrollOwner.scrollView.frame, controlRect);
         if (clip.hidden != (occluded && !scrolledAway)) clip.hidden = occluded && !scrolledAway;
 
         // Occluders

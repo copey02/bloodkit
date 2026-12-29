@@ -656,6 +656,7 @@ void bk_row_button_size(const uint8_t *label, size_t label_len, const uint8_t *s
 
 /// An AppKit view placed over the page: a control or a text field.
 @interface BKMacHostedEntry : NSObject
+@property (nonatomic, weak) BKMacHostedScrollEntry *scrollOwner;
 @property (nonatomic, strong) BKMacHostedClipContainer *clipView;
 @property (nonatomic, assign) CGRect lastRect;
 - (uint32_t)hostedId;

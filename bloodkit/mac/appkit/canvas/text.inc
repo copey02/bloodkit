@@ -337,7 +337,10 @@
 
         BOOL occluded = (f->flags & BK_NTF_OCCLUDED) != 0u;
         // Only scrolled out of sight, not covered: clip it away instead, because Tab skips hidden views.
-        BOOL scrolledAway = occluded && [self isScrolledAway:CGRectMake(f->x, f->y, f->w, f->h)];
+        CGRect fieldRect = CGRectMake(f->x, f->y, f->w, f->h);
+        CGRect fieldClip = CGRectMake(f->clip_x, f->clip_y, f->clip_w, f->clip_h);
+        entry.scrollOwner = (f->flags & BK_NTF_DOCKED) ? nil : [self scrollOwnerForRect:fieldRect clip:fieldClip occluded:occluded];
+        BOOL scrolledAway = occluded && entry.scrollOwner && !CGRectIntersectsRect(entry.scrollOwner.scrollView.frame, fieldRect);
         if (entry.clipView.hidden != (occluded && !scrolledAway)) entry.clipView.hidden = occluded && !scrolledAway;
 
         if (!occluded && f->occ_count > 0 && occluders && (size_t)f->occ_off + (size_t)f->occ_count <= occCount) {
@@ -513,7 +516,7 @@
     for (NSDictionary *d in @[_hostedTexts, _hostedControls]) {
         for (BKMacHostedEntry *e in d.allValues) {
             if (!e.view) continue;
-            CGFloat column = [self scrollEntryAround:e.lastRect].scrollView.frame.origin.x;
+            CGFloat column = e.scrollOwner.scrollView.frame.origin.x;
             [found addObject:@[@(column * 1e9 + e.lastRect.origin.y * 1e4 + e.lastRect.origin.x), e]];
         }
     }
@@ -558,20 +561,6 @@
     return nil;
 }
 
-/// The scroll region a hosted field or control lies in. It may be scrolled out of sight, so only its x counts.
-- (BKMacHostedScrollEntry *)scrollEntryAround:(CGRect)r {
-    for (BKMacHostedScrollEntry *s in _hostedScrolls.allValues) {
-        CGRect f = s.scrollView.frame;
-        if (r.origin.x >= f.origin.x && CGRectGetMaxX(r) <= CGRectGetMaxX(f)) return s;
-    }
-    return nil;
-}
-
-- (BOOL)isScrolledAway:(CGRect)r {
-    NSView *around = [self scrollEntryAround:r].scrollView;
-    return around && !CGRectIntersectsRect(around.frame, r);
-}
-
 /// After Tab: the control that has the keyboard now, if it is one. Fields say so themselves.
 - (void)revealControlWithKeys {
     NSView *has = [self viewWithKeys];
@@ -582,11 +571,17 @@
 /// Scrolls the form so that a field or control that got the focus can be seen.
 - (void)revealEntry:(BKMacHostedEntry *)entry {
     CGRect r = entry.lastRect;
-    BKMacHostedScrollEntry *s = [self scrollEntryAround:r];
+    BKMacHostedScrollEntry *s = entry.scrollOwner;
+    if (!s || s.scrollView.hidden) return;
     CGRect f = s.scrollView.frame;
     CGFloat below = CGRectGetMaxY(r) + 14.0 - CGRectGetMaxY(f), above = r.origin.y - 14.0 - f.origin.y;
     CGFloat by = above < 0.0 ? above : (below > 0.0 ? fmin(below, above) : 0.0);
-    if (s && by != 0.0) [self setNativeScrollOffset:s.scrollId offsetX:s.offsetX offsetY:fmax(0.0, s.offsetY + by) animated:NO];
+    if (by == 0.0) return;
+    NSEdgeInsets ins = s.scrollView.contentInsets;
+    double visible = fmax(0.0, s.scrollView.contentView.bounds.size.height - ins.top - ins.bottom);
+    double end = fmax(0.0, s.lastDocH - visible);
+    double target = fmin(end, fmax(0.0, s.offsetY + by));
+    if (target != s.offsetY) [self setNativeScrollOffset:s.scrollId offsetX:s.offsetX offsetY:target animated:NO];
 }
 
 - (uint32_t)pollNativeTextField:(uint32_t)fieldId outFlags:(uint32_t *)outFlags outBuf:(uint8_t *)outBuf cap:(size_t)cap {

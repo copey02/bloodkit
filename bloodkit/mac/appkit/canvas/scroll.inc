@@ -13,6 +13,24 @@
     return best;
 }
 
+// Visible fields belong to the same scroll view that mounts their clip. Tab must also
+// reach fields scrolled out of sight, but only within the bounds of the document.
+- (BKMacHostedScrollEntry *)scrollOwnerForRect:(CGRect)rect clip:(CGRect)clip occluded:(BOOL)occluded {
+    BKMacHostedScrollEntry *owner = [self scrollEntryContainingCanvasRect:CGRectIsEmpty(clip) ? rect : clip];
+    if (owner || !occluded) return owner;
+    for (BKMacHostedScrollEntry *s in _hostedScrolls.allValues) {
+        if (s.scrollView.hidden || !s.docView) continue;
+        // Blood offsets start above the automatic toolbar inset, at the top of the scroll region.
+        CGRect doc = s.scrollView.frame;
+        doc.origin.y -= s.offsetY;
+        NSEdgeInsets ins = s.scrollView.contentInsets;
+        doc.size.height = s.lastDocH + ins.top + ins.bottom;
+        if (!CGRectContainsPoint(doc, CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect)))) continue;
+        if (!owner || s.scrollView.bkZIndex >= owner.scrollView.bkZIndex) owner = s;
+    }
+    return owner;
+}
+
 - (void)mountHostedViewsInDocViews {
     if (_hostedScrolls.count == 0 && _hostedControls.count == 0 && _hostedTexts.count == 0) return;
     // Controls
@@ -21,8 +39,8 @@
         BKMacHostedClipContainer *clip = e.clipView;
         if (!clip) continue;
         CGRect canvasClip = CGRectIsEmpty(e.lastClip) ? e.lastRect : e.lastClip;
-        BKMacHostedScrollEntry *entry = [self scrollEntryContainingCanvasRect:canvasClip];
-        if (entry && entry.docView) {
+        BKMacHostedScrollEntry *entry = e.scrollOwner;
+        if (entry.docView && CGRectIntersectsRect(entry.scrollView.frame, canvasClip)) {
             if (!entry.docView.wantsLayer) entry.docView.wantsLayer = YES;
             if (clip.superview != entry.docView) {
                 clip.frame = [entry.docView convertRect:canvasClip fromView:self];
@@ -57,8 +75,8 @@
         BKMacHostedClipContainer *clip = e.clipView;
         if (!clip) continue;
         CGRect canvasClip = CGRectIsEmpty(e.lastClip) ? e.lastRect : e.lastClip;
-        BKMacHostedScrollEntry *entry = [self scrollEntryContainingCanvasRect:canvasClip];
-        if (entry && entry.docView) {
+        BKMacHostedScrollEntry *entry = e.scrollOwner;
+        if (entry.docView && CGRectIntersectsRect(entry.scrollView.frame, canvasClip)) {
             if (!entry.docView.wantsLayer) entry.docView.wantsLayer = YES;
             if (clip.superview != entry.docView) {
                 clip.frame = [entry.docView convertRect:canvasClip fromView:self];

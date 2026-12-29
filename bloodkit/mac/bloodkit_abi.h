@@ -974,6 +974,7 @@ enum {
     BK_NTF_RETURN_SENDS = 1u << 11, // Return submits instead of inserting a newline
     BK_NTF_ALTERNATE_RETURN = 1u << 12, // Option+Return (Mac) / Shift+Return (iOS) alternate submit
     BK_NTF_ACCEPTS_FILES = 1u << 13, // paste/drop files and images as file-drop events
+    BK_NTF_DOCKED = 1u << 23, // macOS: hosted outside the scroll view, even when overlaid
 };
 
 // Dedicated high bit on BkEvent.b for BK_EV_NATIVE_TEXT_SUBMITTED: alternate submit.
