@@ -1,0 +1,262 @@
+/// Screens that a blind gauntlet found the audit or the runtime wrong about
+namespace bloodkit
+
+priv struct GaData {
+    view_mode: u64 = 0u64
+    sort: u64 = 0u64
+    watered: u64 = 0u64
+}
+
+priv fn ga_on(mut data: GaData, mut win: bool, move msg: u64, mut fx: Effects<u64>) { data.watered = msg }
+
+priv fn ga_segmented(mut data: GaData, mut win: bool, mut app: App<u64>) {
+    app.title("Segmented")
+    app.page("home", "Home") { p =>
+        p.form { f =>
+            f.section("") { s =>
+                s.segmented("view_mode", "View", mut data.view_mode, ["On", "Off"])
+                s.segmented_changed("sort_by", "Sort", data.sort, ["Name", "Date"]) { v => v }
+            }
+        }
+    }
+}
+
+priv fn ga_long_rows(mut data: GaData, mut win: bool, mut app: App<u64>) {
+    app.title("Rows")
+    app.page("home", "Home") { p =>
+        p.virtual_list("plants", 60u64) { r =>
+            r.id("row_${r.index}")
+            r.title("Plant number ${r.index} by the window that looks out on the garden")
+            r.title_lines(0u32)
+            r.subtitle("Water on Sunday")
+            r.subtitle_lines(0u32)
+        }
+    }
+}
+
+priv fn ga_one_line_rows(mut data: GaData, mut win: bool, mut app: App<u64>) {
+    app.title("Rows")
+    app.page("home", "Home") { p =>
+        p.virtual_list("plants", 2u64) { r =>
+            r.id("row_${r.index}")
+            r.title("Plant number ${r.index} by the window that looks out on the garden")
+        }
+    }
+}
+
+priv fn ga_buttons(mut data: GaData, mut win: bool, mut app: App<u64>) {
+    app.title("Buttons")
+    app.page("home", "Home") { p =>
+        p.form { f =>
+            f.section("") { s =>
+                s.button_row { b =>
+                    b.button("water", "Water now", "drop.fill", .Primary, 1u64)
+                    b.button("skip", "Skip today", "forward.fill", .Plain, 2u64)
+                    b.button("later", "Remind me", "bell.fill", .Plain, 3u64)
+                }
+            }
+        }
+    }
+}
+
+priv fn ga_inline(mut data: GaData, mut win: bool, mut app: App<u64>) {
+    app.title("Plants")
+    app.page("home", "Home") { p =>
+        p.collection("plants", 3u64) { c =>
+            c.rows { r =>
+                r.id("plant_${r.index}")
+                r.title("Fern")
+                r.subtitle("Every week")
+                r.inline_button("Water", "drop", .Blue, 1u64)
+            }
+        }
+    }
+}
+
+/// Rows with everything that takes room, in a reorderable list in edit mode
+priv fn ga_reorder(mut data: GaData, mut win: bool, mut app: App<u64>) {
+    app.title("Drag Reorder")
+    app.page("items", "Items") { p =>
+        p.collection("items", 5u64) { c =>
+            c.id_at { i => "item_${i}" }
+            c.on_reorder { from, to => from }
+            c.reorder_edit_mode(true)
+            c.rows { r =>
+                r.id("item_${r.index}")
+                r.title(if r.index == 1u64 { "Water the monstera in the living room" } else { "Item" })
+                if r.index == 0u64 { r.value("1") }
+                if r.index == 1u64 { r.value("30 min"); r.icon("star.fill", .Yellow) }
+                if r.index == 2u64 { r.value("30 min"); r.icon("star.fill", .Yellow); r.chevron(true) }
+                if r.index == 3u64 { r.icon("leaf.fill", .Green); r.badge("star.fill", .Red); r.chevron(true) }
+                if r.index == 4u64 { r.subtitle("Every day"); r.icon("leaf.fill", .Green); r.badge("star.fill", .Red); r.value("30 min") }
+            }
+        }
+    }
+}
+
+priv fn ga_reorder_button(mut data: GaData, mut win: bool, mut app: App<u64>) {
+    app.title("Drag Reorder")
+    app.page("items", "Items") { p =>
+        p.collection("items", 2u64) { c =>
+            c.id_at { i => "item_${i}" }
+            c.on_reorder { from, to => from }
+            c.reorder_edit_mode(true)
+            c.rows { r =>
+                r.id("item_${r.index}")
+                r.title("Water the monstera in the living room")
+                r.value("2d")
+                r.inline_button("Water", "drop", .Blue, 1u64)
+            }
+        }
+    }
+}
+
+priv fn ga_harness(draw: fn(mut GaData, mut bool, mut App<u64>)) -> UiTestHarness<GaData, bool, u64> {
+    let h = UiTestHarness.new(draw, ga_on, GaData {}, false)
+    h.start()
+    h
+}
+
+priv fn ga_every_axis() -> UiAuditOptions {
+    UiAuditOptions { pseudo_double: true, rtl: true, hc: true, dwc: true, ax5: true }
+}
+
+/// The errors of one rule in the pure audit, as a text to fail with
+priv fn ga_errors(report: UiAuditReport, rule: str) -> str {
+    let all = ""
+    for f in report.findings {
+        if f.severity != "error" || (rule.len() > 0u64 && f.rule != rule) { continue }
+        all.push("\n${f.rule} ${f.profile} ${f.id}: ${f.detail}")
+    }
+    all
+}
+
+/// The same from the audit that draws with the app's own renderer, at the profiles whose name begins with `only`
+priv fn ga_native(mut host: IOSHostState, mut h: UiTestHarness<GaData, bool, u64>, only: str, big: bool) -> UiAuditReport needs { BkHost } {
+    let out = UiAuditReport.new()
+    for p in ui_audit_profiles() {
+        if !p.name.starts_with(only) || (!big && p.text_scale > 1.0) { continue }
+        let widths: Vec<UiCanvasWidth> = Vec.new()
+        ui_audit_plan(mut host, p, ui_harness_audit_plan(mut h, p, Vec.new()), mut widths, mut out)
+    }
+    out
+}
+
+priv fn ga_host() -> IOSHostState needs { BkHost } {
+    host_tiled_scroll_set_enabled(false)
+    IOSHostState.from_window(window_create(WindowConfig.headless("Audit", 402.0, 874.0)))
+}
+
+@tag("vm")
+test "gauntlet: segmented controls pass the pure audit at every profile and axis" {
+    let h = ga_harness(ga_segmented)
+    h.assert_audit_clean(UiAuditOptions {})
+    h.assert_audit_clean(ga_every_axis())
+}
+
+@tag("metal")
+test "gauntlet: segmented controls pass the native iOS and Mac audit" {
+    provide { BkHost } {
+        let host = ga_host()
+        let h = ga_harness(ga_segmented)
+        let all = ga_errors(ga_native(mut host, mut h, "", true), "")
+        window_destroy(host.win)
+        std.test.assert_msg(all == "", all)
+    }
+}
+
+@tag("vm")
+test "gauntlet: the harness audits long lists without running out of VM steps" {
+    let h = ga_harness(ga_long_rows)
+    h.assert_audit_clean(UiAuditOptions {})
+    h.assert_audit_clean(ga_every_axis())
+}
+
+@tag("vm")
+test "gauntlet: title_lines(0) wraps on a Mac, a row without it is still cut" {
+    let o = UiAuditOptions { pseudo_double: true }
+    let wrapped = ga_harness(ga_long_rows)
+    let all = ga_errors(ui_harness_audit(mut wrapped, o), AUDIT_PSEUDO_TRUNCATED)
+    std.test.assert_msg(all == "", all)
+    let cut = ga_harness(ga_one_line_rows)
+    assert(ga_errors(ui_harness_audit(mut cut, o), AUDIT_PSEUDO_TRUNCATED).contains("mac-narrow"))
+}
+
+@tag("vm")
+test "gauntlet: a button row wraps in the pure audit at the largest text size, as on an iPhone" {
+    let h = ga_harness(ga_buttons)
+    h.assert_audit_clean(UiAuditOptions { ax5: true })
+}
+
+@tag("metal")
+test "gauntlet: a row's inline button is large enough to tap" {
+    provide { BkHost } {
+        let host = ga_host()
+        let h = ga_harness(ga_inline)
+        let all = ga_errors(ga_native(mut host, mut h, "", true), AUDIT_TARGET)
+        std.test.assert_msg(all == "", all)
+        // A touch just above the capsule is the button's, and VoiceOver finds each button once
+        let _ = ga_native(mut host, mut h, "iphone/light", false)
+        let found = 0u64
+        for hit in host.ctx.hit_regions.view_of() {
+            if !hit.id.ends_with("::btn") || hit_ax_rect(hit).h <= 0.5 { continue }
+            found = found + 1u64
+            let over = Point.new(rect_center_x(hit.rect), hit.rect.y - 6.0)
+            assert(ctx_hit_test(host.ctx, over) is .Some(got) && got.id == hit.id)
+        }
+        assert(found == 3u64)
+        window_destroy(host.win)
+    }
+}
+
+@tag("metal")
+test "gauntlet: rows keep clear of the reorder handle in a 199 point Duo pane" {
+    provide { BkHost } {
+        let host = ga_host()
+        let h = ga_harness(ga_reorder)
+        let report = ga_native(mut host, mut h, "duo-pane", true)
+        // With a button too, up to the text sizes at which UIKit's own rows still fit one
+        let button = ga_harness(ga_reorder_button)
+        let small = ga_native(mut host, mut button, "duo-pane", false)
+        window_destroy(host.win)
+        let all = "${ga_errors(report, AUDIT_OVERLAP)}${ga_errors(report, AUDIT_OVERFLOW)}${ga_errors(small, AUDIT_OVERLAP)}${ga_errors(small, AUDIT_OVERFLOW)}${ga_errors(small, AUDIT_TARGET)}"
+        std.test.assert_msg(all == "", all)
+    }
+}
+
+priv fn ga_albums(mut data: GaData, mut win: bool, mut app: App<u64>) {
+    app.title("Albums")
+    app.destination("albums", "Albums", "square.stack") { d =>
+        d.adaptive_collection("albums", 4u64, 150.0) { i =>
+            i.id("album_${i.index}")
+            i.title("Album ${i.index}")
+        }
+    }
+    app.page("home", "Home") { p =>
+        p.form { f =>
+            f.section("") { s =>
+                s.button_row { b =>
+                    b.button("water", "Water", "drop.fill", .Primary, 1u64)
+                    b.button("skip", "Skip", "forward.fill", .Plain, 2u64)
+                }
+            }
+        }
+    }
+}
+
+@tag("vm")
+test "gauntlet: the harness finds adaptive rows and tiles, and a button row's buttons" {
+    let h = ga_harness(ga_albums)
+    assert(h.plan.destinations[0].root_page.grids.len() == 1u64)
+    h.assert_row("albums", "album_2")
+    h.assert_absent("albums", "album_9")
+    assert(h.row_title("albums", "album_1") == .Some("Album 1"))
+    h.assert_has_control("water")
+    h.assert_has_control("skip")
+    h.scene.platform = PLATFORM_IOS
+    h.scene.compact = true
+    h.scene.viewport_w = 280.0
+    h.frame(UiFrameInputs.empty())
+    assert(h.plan.destinations[0].root_page.grids.len() == 0u64)
+    h.assert_row("albums", "album_2")
+}
