@@ -149,10 +149,11 @@ while [[ $# -gt 0 ]]; do
         --run) DO_RUN=1; shift ;;
         --background) DO_RUN=1; RUN_BACKGROUND=1; shift ;;
         --small) SMALL=1; shift ;;
+        --profile) export BK_PROFILE=1; shift ;;
         # For dev.sh, in its own copy of the code: keeps the bundle and only puts the new binary in it.
         --dev|--dev-release) DEV="$1"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--bundle-id id] [--out-dir dir] [--accent RRGGBB[,DARK_RRGGBB]] [--small] [--run] [--background]"
+            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--bundle-id id] [--out-dir dir] [--accent RRGGBB[,DARK_RRGGBB]] [--small] [--profile] [--run] [--background]"
             echo "  --small       Optimize Blood code for size instead of speed."
             echo "  --background  Run without taking focus (implies --run; open -g with --bk-background)."
             exit 0
@@ -167,6 +168,7 @@ if [[ "$SMALL" -eq 1 && "$DEV" == "--dev" ]]; then
 fi
 
 source "$ROOT/scripts/app-metadata.sh"
+bk_profile "setup and gen-entry"
 bk_check_app_identity "$APP_NAME" "$BUNDLE_ID"
 
 GEN_FILE=""
@@ -220,6 +222,10 @@ case "$(printf '%s' "$APP_NAME" | tr '[:upper:]' '[:lower:]')" in
         TEMP_BIN="$(mktemp "$OUT_ROOT/.bk-link.XXXXXXXX")"
         BIN_OUT="$TEMP_BIN" ;;
 esac
+OPT_LABEL="3, thin lto"
+if [[ "$SMALL" -eq 1 ]]; then OPT_LABEL="z, full lto"; fi
+if [[ "$DEV" == "--dev" ]]; then OPT_LABEL="0"; fi
+bk_profile "host cache"
 echo "[1/2] Building macOS binary '$ENTRY' -> $BIN_OUT..."
 OPT=(--opt 3 --lto thin)
 if [[ "$SMALL" -eq 1 ]]; then OPT=(--opt z --lto full); fi
@@ -249,6 +255,7 @@ if [[ -z "${BK_HOST_ENTRY:-}" || ! -x "${BK_HOST_SHIM:-}/clang" ]]; then
         if [[ -n "$HOST_STAMP" ]]; then { printf '# %s\n' "$HOST_STAMP"; printf '%s\n' "$HOST_PREP"; } > "$PREP_CACHE.tmp.$$" && mv -f "$PREP_CACHE.tmp.$$" "$PREP_CACHE" 2>/dev/null || true; fi
     fi
 fi
+bk_profile "blood build and link (opt $OPT_LABEL)"
 # Keep the executable in sync with bundle-app.sh even when the shell exports a newer target.
 MACOSX_DEPLOYMENT_TARGET=15.0 "$BLOOD" build "$ENTRY" --release "${OPT[@]}" -o "$BIN_OUT"
 PATH="$OLD_PATH"
@@ -268,20 +275,26 @@ EXECUTABLE="$(bk_executable_name "$APP_NAME")"
 APP_BIN="$OUT_ROOT/${APP_NAME}.app/Contents/MacOS/$EXECUTABLE"
 # All that is in the bundle next to the binary. The Info.plist is written in bundle-app.sh.
 MADE_WITH="$OUT_ROOT/.${APP_NAME}.made-with"
+# bk.json is beside the workspace that is built, which is not where these scripts are for every app.
+BK_WORKSPACE="${BK_WORKSPACE_ROOT:-$ROOT}"
+bk_profile "bundle, assets, sign"
 # On a case-insensitive filesystem two spellings of the name can resolve to this same file.
-MADE_NOW="$(printf '%q ' "$APP_NAME" "$BUNDLE_ID" "$ACCENT")$(cat "$ROOT/scripts/bundle-app.sh" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" | cksum)"
+MADE_NOW="$(printf '%q ' "$APP_NAME" "$BUNDLE_ID" "$ACCENT")$(cat "$ROOT/scripts/bundle-app.sh" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" "$ROOT/scripts/bk_app.py" "$BK_WORKSPACE/bk.json" 2>/dev/null | cksum || true)"
 if [[ -n "$DEV" && -x "$APP_BIN" && "$(cat "$MADE_WITH" 2>/dev/null)" == "$MADE_NOW" ]]; then
     # A new file in place of the old one: the app that still runs keeps its own.
     mv -f "$BIN_OUT" "$APP_BIN"
     codesign --force --sign - "$OUT_ROOT/${APP_NAME}.app" 2>/dev/null
+    bk_profile_report
     exit 0
 fi
 
 echo "[2/2] Bundling ${APP_NAME}.app..."
 rm -f "$MADE_WITH"
-"$ROOT/scripts/bundle-app.sh" "$BIN_OUT" "$APP_NAME" "$BUNDLE_ID" "$OUT_ROOT" "" "$ACCENT"
+BK_PLIST_ROOT="$BK_WORKSPACE" BK_PLIST_APP="${PKG_ABS:-}" \
+    "$ROOT/scripts/bundle-app.sh" "$BIN_OUT" "$APP_NAME" "$BUNDLE_ID" "$OUT_ROOT" "" "$ACCENT"
 
 if [[ -n "$DEV" ]]; then echo "$MADE_NOW" > "$MADE_WITH"; fi
+bk_profile_report
 
 if [[ "$DO_RUN" -eq 1 ]]; then
     if [[ "$RUN_BACKGROUND" -eq 1 ]]; then

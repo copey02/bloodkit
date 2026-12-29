@@ -72,6 +72,28 @@ if [[ -z "$DESTINATION" && ( -n "$TEAM$KEY_PATH" || "$ALLOW_UPDATES" -eq 1 ) ]];
     usage_error "team, authentication and provisioning options require --export or --upload"
 fi
 
+# What App Store Connect would refuse in the sources, before the long build. The bundle is checked again, with its
+# icon, manifest and entitlements, before it is published.
+AUDIT_ARGS=(--root "${BK_WORKSPACE_ROOT:-$ROOT}" --platform ios)
+for ((i = 0; i < ${#BUILD_ARGS[@]}; i++)); do
+    case "${BUILD_ARGS[i]}" in
+        --app|--icon|--privacy-manifest)
+            value="${BUILD_ARGS[i+1]}"
+            # build-ios.sh takes these from here; the audit resolves them from the workspace.
+            if [[ -e "$value" && "$value" != /* ]]; then value="$PWD/$value"; fi
+            AUDIT_ARGS+=("${BUILD_ARGS[i]}" "$value") ;;
+    esac
+done
+store_audit() {
+    if [[ ! -f "$ROOT/scripts/store_audit.py" ]]; then return 0; fi
+    local status=0
+    # UTF-8 mode: an ASCII locale must not turn a crash while printing into "found errors".
+    /usr/bin/python3 -X utf8 -B "$ROOT/scripts/store_audit.py" "${AUDIT_ARGS[@]}" "$@" || status=$?
+    # 2: there is no app to look at, which build-ios.sh reports better.
+    if [[ "$status" -eq 1 ]]; then echo "error: 'bk audit --store' found errors that would be refused" >&2; exit 1; fi
+}
+store_audit --sources-only
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bk_archive.XXXXXX")"
 STAGE="" DEST="" BACKUP="" PUBLISHED=0
 there() { [[ -e "$1" || -L "$1" ]]; }
@@ -150,6 +172,7 @@ with open(archive + "/Info.plist", "wb") as f:
     }, f)
 PY
 
+store_audit --bundle "$NEW/Products/Applications/$APP_FILE"
 if there "$DEST"; then mv "$DEST" "$BACKUP"; fi
 mv "$NEW" "$DEST"
 PUBLISHED=1

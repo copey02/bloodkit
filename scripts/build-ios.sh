@@ -190,6 +190,7 @@ while [[ $# -gt 0 ]]; do
         --bloodkit-dir) BLOODKIT_DIR="$2"; shift 2 ;;
         --run) DO_RUN=1; shift ;;
         --small) SMALL=1; shift ;;
+        --profile) export BK_PROFILE=1; shift ;;
         --udid)
             if [[ -z "${2:-}" || "$2" == --* ]]; then
                 echo "error: --udid requires a simulator UDID" >&2
@@ -199,7 +200,7 @@ while [[ $# -gt 0 ]]; do
         # For dev.sh, in its own copy of the code: keeps the bundle and the compiled host files that are still good.
         --dev|--dev-release) DEV="$1"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--display-name Label] [--bundle-id id] [--sim|--device] [--background-audio] [--icon path] [--accent RRGGBB[,DARK_RRGGBB]] [--version X.Y] [--build N] [--entitlements file] [--framework Name]... [--resource path]... [--out-dir dir] [--small] [--run [--udid UDID]]"
+            echo "Usage: $0 [--app PKG_DIR | --entry PKG.main] [--name AppName] [--display-name Label] [--bundle-id id] [--sim|--device] [--background-audio] [--icon path] [--accent RRGGBB[,DARK_RRGGBB]] [--version X.Y] [--build N] [--entitlements file] [--framework Name]... [--resource path]... [--out-dir dir] [--small] [--profile] [--privacy-manifest file] [--run [--udid UDID]]"
             echo "  --background-audio  Declare the audio background mode in Info.plist."
             echo "  --framework Name    Link another Apple framework, such as MediaPlayer. Can repeat."
             echo "  --resource path     Copy a file or folder into the bundle, next to the program. Can repeat."
@@ -221,16 +222,17 @@ if [[ "$SMALL" -eq 1 && "$DEV" == "--dev" ]]; then
 fi
 
 source "$ROOT/scripts/app-metadata.sh"
+bk_profile "setup"
 bk_check_app_identity "$APP_NAME" "$BUNDLE_ID"
 HOST_PRIVACY="$BLOODKIT_DIR/ios/PrivacyInfo.xcprivacy"
 if [[ "$ARCHIVE" -eq 1 ]]; then
     bk_check_archive_input "$APP_VERSION" "$BUILD_NUMBER" "$ICON_PATH"
-    if [[ -n "$PRIVACY_MANIFEST" ]]; then
-        MERGED_PRIVACY="$(bk_merge_privacy "$HOST_PRIVACY" "$PRIVACY_MANIFEST")"
-    fi
-elif [[ -n "$PRIVACY_MANIFEST" || "$NON_EXEMPT" == true ]]; then
-    echo "error: --privacy-manifest and --uses-non-exempt-encryption are for 'bk archive ios'" >&2
+elif [[ "$NON_EXEMPT" == true ]]; then
+    echo "error: --uses-non-exempt-encryption is for 'bk archive ios'" >&2
     exit 2
+fi
+if [[ -n "$PRIVACY_MANIFEST" ]]; then
+    MERGED_PRIVACY="$(bk_merge_privacy "$HOST_PRIVACY" "$PRIVACY_MANIFEST")"
 fi
 APP_VERSION="${APP_VERSION:-1.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
@@ -267,6 +269,7 @@ cleanup_gen() {
 trap cleanup_gen EXIT
 
 GEN_LOCK=""
+bk_profile "gen-entry"
 if [[ -n "$APP_PKG_DIR" ]]; then
     PKG_ABS="$(cd "$APP_PKG_DIR" && pwd)"
     PKG_NAME="$(sed -n 's/^[[:space:]]*name:[[:space:]]*"\([^"]*\)".*/\1/p' "$PKG_ABS/package.blood" | head -n 1)"
@@ -321,6 +324,8 @@ if [[ "${#RESOURCES[@]}" -gt 0 ]]; then
     done < "$CHECKED"
     rm -f "$CHECKED"
 fi
+# bk.json is beside the workspace that is built, which is not where these scripts are for every app.
+BK_WORKSPACE="${BK_WORKSPACE_ROOT:-$ROOT}"
 # All that is in the bundle next to the binary. The Info.plist is written further down in this file.
 ICON_HASH=""
 if [[ "$ICON_SET" -eq 1 ]]; then
@@ -329,7 +334,8 @@ if [[ "$ICON_SET" -eq 1 ]]; then
     esac
 fi
 MADE_WITH="$OUT_DIR/.${APP_NAME}.made-with"
-MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO" "$APP_VERSION" "$BUILD_NUMBER" ${RESOURCE_NAMES[@]+"${RESOURCE_NAMES[@]}"})$( (cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" 2>/dev/null) | cksum || true)$ICON_HASH"
+MADE_NOW="$(printf '%q ' "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$ACCENT" "$BACKGROUND_AUDIO" "$APP_VERSION" "$BUILD_NUMBER" ${RESOURCE_NAMES[@]+"${RESOURCE_NAMES[@]}"})$( (cat "$0" "$ROOT/scripts/app-metadata.sh" "$ROOT/scripts/accent-color.sh" "$ROOT/scripts/bk_app.py" "$BK_WORKSPACE/bk.json" \
+    ${PRIVACY_MANIFEST:+"$PRIVACY_MANIFEST"} 2>/dev/null) | cksum || true)$ICON_HASH"
 KEEP_BUNDLE=0
 if [[ -n "$DEV" && -x "$BIN_PATH" && "$(cat "$MADE_WITH" 2>/dev/null)" == "$MADE_NOW" ]]; then
     KEEP_BUNDLE=1
@@ -338,11 +344,16 @@ else
 fi
 mkdir -p "$APP_DIR"
 
+bk_profile "shader check"
 echo "[1/6] Ensuring precompiled Metal 3.1 shaders ($SDK)..."
 if ! "$ROOT/scripts/compile-metallib.sh" --check --bloodkit-dir "$BLOODKIT_DIR" > /dev/null; then
     "$ROOT/scripts/compile-metallib.sh" --bloodkit-dir "$BLOODKIT_DIR"
 fi
 
+OPT_LABEL="3"
+if [[ "$SMALL" -eq 1 ]]; then OPT_LABEL="z, full lto"; fi
+if [[ "$DEV" == "--dev" ]]; then OPT_LABEL="0"; fi
+bk_profile "blood staticlib (opt $OPT_LABEL)"
 echo "[2/6] Cross-compiling Blood entry '$ENTRY' -> staticlib ($TARGET)..."
 OPT=(--opt 3 --lto off)
 if [[ "$SMALL" -eq 1 ]]; then OPT=(--opt z --lto full); fi
@@ -357,6 +368,7 @@ if [[ -n "$GEN_LOCK" ]]; then
     exec 7>&-
 fi
 
+bk_profile "host objects"
 echo "[3/6] Compiling BloodKit Metal 3.1 + UIKit native host (0 warnings)..."
 HOST_FILES=(mac/bloodkit_metal.m ios/bloodkit_uikit.m mac/bloodkit_audio.m mac/bloodkit_net.m mac/bloodkit_path.m mac/bloodkit_dev.m mac/bloodkit_db.m)
 # Host objects are cached per build mode, SDK and flags, so variants never share an object.
@@ -375,21 +387,29 @@ for f in ${DEBUG_INFO[@]+"${DEBUG_INFO[@]}"}; do HOST_READ_FLAGS="$HOST_READ_FLA
 HOST_READ_FLAGS="$HOST_READ_FLAGS -Wall -Wextra -Werror -I'$BLOODKIT_DIR/mac'"
 REAL_XCRUN="$(command -v xcrun 2>/dev/null || echo /usr/bin/xcrun)"
 case "$REAL_XCRUN" in */_shims/bin/*) REAL_XCRUN="/usr/bin/xcrun" ;; esac
-HOST_PREP="$(BK_REAL_XCRUN="$REAL_XCRUN" "$BK_HOST_CACHE_PY" prepare --platform ios --kit "$BLOODKIT_DIR" --sdk "$SDK" --target "$TARGET" --flags "$HOST_READ_FLAGS" 2>/dev/null || true)"
-if [[ -n "$HOST_PREP" ]]; then
-    eval "$HOST_PREP"
-    if [[ "${BK_HOST_CACHE_AVAILABLE:-0}" == "1" && -n "${BK_HOST_SOURCES:-}" ]]; then
-        read -r -a HOST_FILES <<< "$BK_HOST_SOURCES"
-        HOST_ARCHIVE="$BK_HOST_ARCHIVE"
-    fi
-fi
-# Check all host depfiles in one process. Bash 3.2's -nt loses subsecond changes.
-CACHED="$(/usr/bin/python3 - "$HOST_CACHE_DIR" "$BLOODKIT_DIR" "$METALLIB" "$0" "${HOST_FILES[@]}" <<'PYTHON'
-import os, shlex, sys
+# One process prepares the shared cache and then checks all host depfiles. Bash 3.2's -nt loses subsecond changes.
+HOST_PREP="$(BK_REAL_XCRUN="$REAL_XCRUN" /usr/bin/python3 - "$BK_HOST_CACHE_PY" "$HOST_CACHE_DIR" "$BLOODKIT_DIR" "$METALLIB" "$0" \
+    "$SDK" "$TARGET" "$HOST_READ_FLAGS" "${HOST_FILES[@]}" <<'PYTHON'
+import contextlib, io, os, re, runpy, shlex, sys
 from pathlib import Path
 
-out, kit, shaders, script = sys.argv[1:5]
-for source in sys.argv[5:]:
+helper, out, kit, shaders, script, sdk, target, flags = sys.argv[1:9]
+sources = sys.argv[9:]
+prepared = io.StringIO()
+try:
+    main = runpy.run_path(helper, run_name="bk_host_cache")["main"]
+    sys.argv = [helper, "prepare", "--platform", "ios", "--kit", kit, "--sdk", sdk, "--target", target, "--flags", flags]
+    with contextlib.redirect_stdout(prepared):
+        status = main()
+except (Exception, SystemExit) as error:
+    status = error
+if not status:
+    print(prepared.getvalue(), end="")
+    named = re.search(r"(?m)^BK_HOST_SOURCES=(.*)$", prepared.getvalue())
+    if named:
+        sources = shlex.split(named[1])[0].split()
+cached = []
+for source in sources:
     obj = os.path.join(out, Path(source).stem + ".o")
     try:
         stamp = os.stat(obj).st_mtime_ns
@@ -398,17 +418,26 @@ for source in sys.argv[5:]:
         words = shlex.shlex(rule, posix=True)
         words.whitespace_split = True
         words.quotes = words.commenters = ""
-        target, *deps = words
-        if target != obj + ":" or os.path.join(kit, source) not in deps:
+        target_name, *deps = words
+        if target_name != obj + ":" or os.path.join(kit, source) not in deps:
             continue
         if all(os.stat(path).st_mtime_ns < stamp for path in [*deps, shaders, script]):
-            print(source, end=" ")
+            cached.append(source)
     except (OSError, ValueError):
         pass  # Missing input or unreadable rule: let clang rebuild.
+print("CACHED=" + shlex.quote("".join(name + " " for name in cached)))
 PYTHON
 )"
+CACHED=""
+BK_HOST_CACHE_AVAILABLE=0
+eval "$HOST_PREP"
+if [[ "$BK_HOST_CACHE_AVAILABLE" == "1" && -n "${BK_HOST_SOURCES:-}" ]]; then
+    read -r -a HOST_FILES <<< "$BK_HOST_SOURCES"
+    HOST_ARCHIVE="$BK_HOST_ARCHIVE"
+fi
 
 HOST_OBJS=()
+HOST_PIDS=()
 for f in "${HOST_FILES[@]}"; do
     name="$(basename "$f" .m)"
     obj="$HOST_CACHE_DIR/$name.o"
@@ -422,8 +451,13 @@ for f in "${HOST_FILES[@]}"; do
         -I"$BLOODKIT_DIR/mac" \
         -MMD -MF "$obj.d" \
         -c "$BLOODKIT_DIR/$f" \
-        -o "$obj"
+        -o "$obj" &
+    HOST_PIDS+=($!)
 done
+# Cache copies and real compiles alike run side by side.
+HOST_FAILED=0
+for pid in ${HOST_PIDS[@]+"${HOST_PIDS[@]}"}; do wait "$pid" || HOST_FAILED=1; done
+if [[ "$HOST_FAILED" -ne 0 ]]; then exit 1; fi
 # Keep the object paths beside the bundle for tools and tests that expect them.
 for f in "${HOST_FILES[@]}"; do
     name="$(basename "$f" .m)"
@@ -442,6 +476,7 @@ LTO_OBJ=()
 if [[ "$SMALL" -eq 1 ]]; then LTO_OBJ=(-Xlinker -mllvm -Xlinker -mattr=+crypto); fi
 if [[ "$ARCHIVE" -eq 1 && "$SMALL" -eq 1 ]]; then LTO_OBJ+=(-Xlinker -object_path_lto -Xlinker "$OUT_DIR/lto.o"); fi
 
+bk_profile "link"
 echo "[4/6] Linking ${APP_NAME}.app ($TARGET)..."
 HOST_LINK=("${HOST_OBJS[@]}")
 if [[ -n "$HOST_ARCHIVE" && -f "$HOST_ARCHIVE" ]]; then
@@ -492,6 +527,7 @@ if [[ "$ARCHIVE" -eq 1 ]]; then
     fi
 fi
 
+bk_profile "icon, Info.plist, assets"
 if [[ "$KEEP_BUNDLE" -eq 0 ]]; then
 echo "[5/6] Generating App Icon & Info.plist..."
 ICON_PNG="$APP_DIR/AppIcon60x60@3x.png"
@@ -502,8 +538,13 @@ elif [[ -f "$ICON_PATH" && "$ICON_PATH" == *.png ]]; then
     sips -z 120 120 "$ICON_PATH" --out "$APP_DIR/AppIcon60x60@2x.png" >/dev/null 2>&1 || true
     sips -z 152 152 "$ICON_PATH" --out "$APP_DIR/AppIcon76x76@2x~ipad.png" >/dev/null 2>&1 || true
 else
+    # Every app gets the same placeholder, and drawing it in Python takes 170 ms: draw it once.
+    ICON_CACHE="${BK_ICON_CACHE:-$HOME/Library/Caches/bloodkit/placeholder-icons}/$(cksum < "$0" | tr ' ' '-')"
+    if [[ ! -d "$ICON_CACHE" ]]; then
+    mkdir -p "$(dirname "$ICON_CACHE")"
+    ICON_STAGE="$(mktemp -d "$(dirname "$ICON_CACHE")/.new.XXXXXX")"
     # Render a crisp crimson Liquid Glass BloodKit icon via CoreGraphics (zero external tools required!)
-    python3 - "$APP_DIR" <<'PY'
+    python3 - "$ICON_STAGE" <<'PY'
 import sys, os, math, struct, zlib
 
 out_dir = sys.argv[1]
@@ -569,6 +610,11 @@ def render_icon(sz):
 for name, sz in [("AppIcon60x60@2x.png", 120), ("AppIcon60x60@3x.png", 180), ("AppIcon76x76@2x~ipad.png", 152)]:
     write_png(os.path.join(out_dir, name), sz, sz, render_icon(sz))
 PY
+    # A rename publishes all three at once, so a reader never sees a part of the set.
+    mv "$ICON_STAGE" "$ICON_CACHE" 2>/dev/null || true
+    rm -rf "$ICON_STAGE"
+    fi
+    cp "$ICON_CACHE"/*.png "$APP_DIR/"
 fi
 
 PLIST_NAME="$(bk_plist_text "$APP_NAME")"
@@ -674,12 +720,12 @@ if [[ "$MODE" == "device" ]]; then
     add_built_with DTPlatformBuild "$(plutil -extract ProductBuildVersion raw "$PLATFORM_DIR/version.plist")"
     add_built_with DTCompiler "$(plutil -extract DefaultProperties.DEFAULT_COMPILER raw "$PLATFORM_DIR/Info.plist")"
     add_built_with BuildMachineOSBuild "$(sw_vers -buildVersion)"
-    # Why BloodKit calls the APIs that Apple wants a reason for
-    if [[ -n "$PRIVACY_MANIFEST" ]]; then
-        printf '%s\n' "$MERGED_PRIVACY" > "$APP_DIR/PrivacyInfo.xcprivacy"
-    else
-        cp "$HOST_PRIVACY" "$APP_DIR/"
-    fi
+fi
+# Why BloodKit calls the APIs that Apple wants a reason for
+if [[ -n "$PRIVACY_MANIFEST" ]]; then
+    printf '%s\n' "$MERGED_PRIVACY" > "$APP_DIR/PrivacyInfo.xcprivacy"
+elif [[ "$MODE" == "device" ]]; then
+    cp "$HOST_PRIVACY" "$APP_DIR/"
 fi
 
 CATALOG_ICON=()
@@ -693,6 +739,10 @@ if [[ -n "$ACCENT" || "${#CATALOG_ICON[@]}" -gt 0 ]]; then
     "$ROOT/scripts/accent-color.sh" "$ACCENT" "$SDK" "$MIN_IOS" "$APP_DIR" "$APP_DIR/Info.plist" ${CATALOG_ICON[@]+"${CATALOG_ICON[@]}"}
 fi
 
+# documents, ios.files_app and ios.info_plist from bk.json
+if [[ -n "$APP_PKG_DIR" && -f "$BK_WORKSPACE/bk.json" ]]; then
+    /usr/bin/python3 -I -B "$ROOT/scripts/bk_app.py" plist "$BK_WORKSPACE" ios "$PKG_ABS" "$APP_DIR/Info.plist"
+fi
 plutil -lint -s "$APP_DIR/Info.plist"
 if [[ -n "$DEV" ]]; then echo "$MADE_NOW" > "$MADE_WITH"; fi
 fi
@@ -709,6 +759,7 @@ for ((i = 0; i < ${#RESOURCE_NAMES[@]}; i++)); do
     cp -RL "${RESOURCE_FROM[i]}" "$to"
 done
 
+bk_profile "sign"
 echo "[6/6] Signing $APP_DIR..."
 SIGN=(--force --sign "${CODESIGN_IDENTITY:--}")
 # An archive is made offline. The App Store signs again and needs no timestamp.
@@ -727,6 +778,7 @@ fi
 
 echo "Built $MODE bundle: $APP_DIR ($(du -sh "$BIN_PATH" | awk '{print $1}') binary)"
 file "$BIN_PATH"
+bk_profile_report
 
 if [[ "$DO_RUN" -eq 1 && "$MODE" == "sim" ]]; then
     UDID="$(/usr/bin/python3 -B - "$ROOT/scripts" "$UDID" <<'PYTHON'

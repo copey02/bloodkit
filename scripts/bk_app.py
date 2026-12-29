@@ -29,7 +29,7 @@ Without a bk.json the settings come from scripts/run-mac.sh and scripts/run-ios.
 
 A NUL ends each argument and folder: a folder's name can have a line break in it, and an argument can be empty.
 """
-import ctypes, filecmp, glob, json, os, re, shlex, shutil, subprocess, sys, time
+import ctypes, filecmp, glob, json, os, plistlib, re, shlex, shutil, subprocess, sys, time
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 SKIP_DIRS = {"build", "node_modules"}
@@ -98,16 +98,22 @@ def package_name(folder):
 # --- The app's settings ---
 
 TEXT, YES, LIST = "a text", "true or false", "a list of texts"
-SHARED = {"app": TEXT, "name": TEXT, "bundle_id": TEXT, "accent": TEXT, "icon": TEXT, "display_name": TEXT}
-IOS = dict(SHARED, background_audio=YES, frameworks=LIST, resources=LIST, entitlements=TEXT)
+PLIST, DOCS = "an object of Info.plist keys", "a list of document types"
+SHARED = {"app": TEXT, "name": TEXT, "bundle_id": TEXT, "accent": TEXT, "icon": TEXT, "display_name": TEXT, "documents": DOCS}
+IOS = dict(SHARED, background_audio=YES, frameworks=LIST, resources=LIST, entitlements=TEXT,
+           privacy_manifest=TEXT, info_plist=PLIST, files_app=YES)
 # A Mac build has no use for the icon and the display name.
-MAC = {key: SHARED[key] for key in ("app", "name", "bundle_id", "accent")}
+MAC = {key: SHARED[key] for key in ("app", "name", "bundle_id", "accent", "documents")}
 NEEDED = ("app", "name", "bundle_id")
 # In the order of the arguments. The last four are only for iOS.
 FLAGS = (("app", "--app"), ("name", "--name"), ("display_name", "--display-name"), ("bundle_id", "--bundle-id"),
          ("accent", "--accent"), ("icon", "--icon"), ("entitlements", "--entitlements"), ("frameworks", "--framework"),
-         ("resources", "--resource"))
-PATHS = ("app", "icon", "entitlements", "resources")
+         ("resources", "--resource"), ("privacy_manifest", "--privacy-manifest"))
+PATHS = ("app", "icon", "entitlements", "resources", "privacy_manifest")
+# The build writes these, or `documents` does.
+OWNED_KEYS = ("CFBundleIdentifier", "CFBundleExecutable", "CFBundlePackageType", "CFBundleSupportedPlatforms",
+              "MinimumOSVersion", "CFBundleDocumentTypes", "UTExportedTypeDeclarations", "UTImportedTypeDeclarations")
+SYSTEM_TYPES = ("public.", "com.apple.", "dyn.")
 
 
 def check_text(where, text):
@@ -116,6 +122,138 @@ def check_text(where, text):
         raise Stop("bk.json: %s must not be empty or have CR, LF, NUL or another control character" % where)
     if text.startswith("-"):
         raise Stop("bk.json: %s must not start with a dash" % where)
+
+
+def check_plist(where, value, depth=0):
+    if depth > 8:
+        raise Stop("bk.json: %s is nested too deeply" % where)
+    if isinstance(value, str):
+        if re.search(r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]", value):
+            raise Stop("bk.json: %s must not have control characters" % where)
+    elif isinstance(value, dict):
+        for key, inner in value.items():
+            check_text(where, key)
+            check_plist('%s."%s"' % (where, key), inner, depth + 1)
+    elif isinstance(value, list):
+        for inner in value:
+            check_plist(where, inner, depth + 1)
+    elif not isinstance(value, (bool, int, float)):
+        raise Stop("bk.json: %s must not be null" % where)
+
+
+DOCUMENT_KEYS = {"name": str, "uti": str, "extensions": list, "description": str, "conforms_to": list,
+                 "mime_types": list, "package": bool, "declare": str, "role": str, "rank": str, "export_to": list}
+
+
+def check_documents(where, documents):
+    """Validate `documents` and fill in the defaults that the plist needs."""
+    if not isinstance(documents, list):
+        raise Stop("bk.json: %s must be %s" % (where, DOCS))
+    utis, extensions = set(), set()
+    for n, doc in enumerate(documents):
+        at = "documents[%d]" % n
+
+        def stop(key, why):
+            raise Stop("bk.json: %s.%s %s" % (at, key, why))
+
+        if not isinstance(doc, dict):
+            raise Stop("bk.json: %s must be an object, { ... }" % at)
+        for key, value in doc.items():
+            kind = DOCUMENT_KEYS.get(key)
+            if kind is None:
+                stop(key, "is not a document setting")
+            if not isinstance(value, kind) or kind is list and not all(isinstance(v, str) for v in value):
+                stop(key, "has the wrong type")
+            for text in value if kind is list else [value] if kind is str else []:
+                check_text('"%s.%s"' % (at, key), text)
+        for key in ("name", "uti", "extensions"):
+            if not doc.get(key):
+                stop(key, "is required")
+        declare, package = doc.get("declare", "exported"), doc.get("package", False)
+        if declare not in ("exported", "imported", "none"):
+            stop("declare", 'must be "exported", "imported" or "none"')
+        if doc.get("role", "Editor") not in ("Editor", "Viewer", "Shell", "None"):
+            stop("role", "must be Editor, Viewer, Shell or None")
+        if doc.get("rank", "Owner") not in ("Owner", "Default", "Alternate", "None"):
+            stop("rank", "must be Owner, Default, Alternate or None")
+        for uti in [doc["uti"], *doc.get("conforms_to", []), *doc.get("export_to", [])]:
+            if not re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", uti):
+                stop("uti", "is not a type identifier: %s" % uti)
+        if declare == "exported" and doc["uti"].startswith(SYSTEM_TYPES):
+            stop("uti", "belongs to the system, so the app cannot export it (use \"imported\" or \"none\")")
+        if doc["uti"] in utis:
+            stop("uti", "is there twice")
+        utis.add(doc["uti"])
+        for extension in doc["extensions"]:
+            if not re.fullmatch(r"[a-z0-9][a-z0-9+_-]*(\.[a-z0-9+_-]+)*", extension):
+                stop("extensions", "takes lowercase extensions without a leading dot: %s" % extension)
+            if extension in extensions:
+                stop("extensions", "names %s twice" % extension)
+            extensions.add(extension)
+        conforms = doc.get("conforms_to") or (["com.apple.package"] if package else ["public.data"])
+        if package:
+            if "com.apple.package" not in conforms:
+                stop("conforms_to", "of a package must include com.apple.package")
+            if "public.directory" in conforms:
+                stop("conforms_to", "must not list public.directory for a package")
+            if doc.get("mime_types"):
+                stop("mime_types", "cannot be used for a package")
+        if len(doc.get("export_to", [])) != len(set(doc.get("export_to", []))):
+            stop("export_to", "has a type twice")
+
+
+def document_plist(documents, platform):
+    """CFBundleDocumentTypes and the type declarations that go with them."""
+    out, declared = {}, {"exported": [], "imported": []}
+    types = []
+    for doc in documents:
+        declare, package = doc.get("declare", "exported"), doc.get("package", False)
+        entry = {"CFBundleTypeName": doc["name"], "CFBundleTypeRole": doc.get("role", "Editor"),
+                 "LSHandlerRank": doc.get("rank", "Owner" if declare == "exported" else "Alternate"),
+                 "LSItemContentTypes": [doc["uti"]]}
+        if package:
+            entry["LSTypeIsPackage"] = True
+        if platform == "mac" and doc.get("export_to"):
+            entry["NSExportableTypes"] = doc["export_to"]
+        types.append(entry)
+        if declare == "none":
+            continue
+        conforms = list(doc.get("conforms_to") or (["com.apple.package"] if package else ["public.data"]))
+        if "public.content" not in conforms:
+            conforms.append("public.content")
+        tags = {"public.filename-extension": doc["extensions"]}
+        if doc.get("mime_types"):
+            tags["public.mime-type"] = doc["mime_types"]
+        declared[declare].append({"UTTypeIdentifier": doc["uti"],
+                                  "UTTypeDescription": doc.get("description", doc["name"]),
+                                  "UTTypeConformsTo": conforms, "UTTypeTagSpecification": tags})
+    if types:
+        out["CFBundleDocumentTypes"] = types
+    for kind, key in (("exported", "UTExportedTypeDeclarations"), ("imported", "UTImportedTypeDeclarations")):
+        if declared[kind]:
+            out[key] = declared[kind]
+    return out
+
+
+def merge_plist(root, platform, app, path):
+    """Add what bk.json declares to an Info.plist that a build wrote."""
+    if not os.path.lexists(os.path.join(root, "bk.json")):
+        return
+    settings = read_bk_json(root, platform, paths=False)
+    if app and os.path.realpath(app) != os.path.realpath(os.path.join(root, settings["app"])):
+        return
+    added = document_plist(settings.get("documents", []), platform)
+    if platform == "ios":
+        if settings.get("files_app"):
+            added.update(UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True)
+        added.update(settings.get("info_plist", {}))
+    if not added:
+        return
+    with open(path, "rb") as f:
+        info = plistlib.load(f)
+    info.update(added)
+    with open(path, "wb") as f:
+        plistlib.dump(info, f, sort_keys=False)
 
 
 def check_section(section, allowed, prefix=""):
@@ -129,7 +267,15 @@ def check_section(section, allowed, prefix=""):
                 raise Stop('bk.json: %s belongs in "ios"' % where)
             raise Stop("bk.json: there is no setting %s" % where)
         right = {TEXT: isinstance(value, str), YES: isinstance(value, bool),
-                 LIST: isinstance(value, list) and all(isinstance(v, str) for v in value)}[kind]
+                 LIST: isinstance(value, list) and all(isinstance(v, str) for v in value),
+                 PLIST: isinstance(value, dict), DOCS: isinstance(value, list)}[kind]
+        if kind is DOCS:
+            check_documents(where, value)
+        elif right and kind is PLIST:
+            for owned in OWNED_KEYS:
+                if owned in value:
+                    raise Stop("bk.json: %s must not set %s: the build or \"documents\" writes it" % (where, owned))
+            check_plist(where, value)
         if not right:
             raise Stop("bk.json: %s must be %s" % (where, kind))
         for text in value if kind is LIST else [value] if kind is TEXT else []:
@@ -149,7 +295,7 @@ def no_double(pairs):
     return found
 
 
-def read_bk_json(root, platform):
+def read_bk_json(root, platform, paths=True):
     try:
         with open(os.path.join(root, "bk.json"), encoding="utf-8") as f:
             whole = json.load(f, object_pairs_hook=no_double)
@@ -170,12 +316,12 @@ def read_bk_json(root, platform):
             raise Stop('bk.json: "%s" is missing, for all platforms or in "%s"' % (key, platform))
     if platform == "mac":
         settings = {key: value for key, value in settings.items() if key in MAC}
-    for key in PATHS:
+    for key in PATHS if paths else ():
         for path in settings[key] if key == "resources" and key in settings else [settings[key]] if key in settings else []:
             there = os.path.join(root, path, "package.blood" if key == "app" else "")
             if not os.path.exists(there.rstrip("/")):
                 raise Stop('bk.json: "%s" names %s, but there is no %s' % (key, path, "package.blood in it" if key == "app" else "such file"))
-    for folder in (settings["app"], os.path.join(settings["app"], "src")):  # a build writes its entry point in there
+    for folder in (settings["app"], os.path.join(settings["app"], "src")) if paths else ():  # a build writes its entry point in there
         if leads_out(root, folder):
             raise Stop('bk.json: "app" must be a folder in the workspace, but a link leads from %s to %s'
                        % (folder, os.path.realpath(os.path.join(root, folder))))
@@ -432,6 +578,8 @@ def main():
         if len(args) == 4 and os.path.realpath(args[3]) != os.path.realpath(os.path.join(root, settings.get("app", ""))):
             settings = {}
         answer(settings_arguments(root, copy, settings))
+    elif command == "plist" and len(args) == 4:
+        merge_plist(*args)
     elif command == "kit" and len(args) == 1:
         workspace = Workspace(args[0])
         answer([workspace.kit_source])

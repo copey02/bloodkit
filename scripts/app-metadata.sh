@@ -61,6 +61,24 @@ bk_check_layered_icon() {
     fi
 }
 
+# `bk build --profile`: wall time of each stage, on stderr once the build is done. bk_profile <stage that starts now>.
+bk_profile() {
+    if [[ "${BK_PROFILE:-0}" != 1 ]]; then return 0; fi
+    local now
+    now="$(/usr/bin/perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')"
+    if [[ -n "${BK_PROFILE_STAGE:-}" ]]; then
+        BK_PROFILE_ROWS="${BK_PROFILE_ROWS:-}$(printf '  %-32s %7d' "$BK_PROFILE_STAGE" $((now - BK_PROFILE_AT)))"$'\n'
+    else
+        BK_PROFILE_START="$now"
+    fi
+    BK_PROFILE_STAGE="$1" BK_PROFILE_AT="$now"
+}
+bk_profile_report() {
+    if [[ "${BK_PROFILE:-0}" != 1 ]]; then return 0; fi
+    bk_profile done
+    printf 'bk profile (ms)\n%s  %-32s %7d\n' "$BK_PROFILE_ROWS" total $((BK_PROFILE_AT - BK_PROFILE_START)) >&2
+}
+
 # bk_check_archive_input <version> <build> <icon>: what the App Store needs and only the developer knows.
 bk_check_archive_input() {
     if [[ -z "$1" ]]; then echo "error: an archive needs --version (for example, --version 1.2)" >&2; return 1; fi
@@ -86,7 +104,8 @@ bk_check_archive_input() {
         return 1
     fi
     if [[ "$info" == *"hasAlpha: yes"* ]]; then
-        echo "warning: the icon '$3' has an alpha channel, and the App Store may refuse it. Export it without transparency" >&2
+        echo "error: the icon '$3' has an alpha channel, and the App Store refuses it (ITMS-90717). Export it without transparency" >&2
+        return 1
     fi
 }
 
@@ -109,10 +128,43 @@ def load(path):
 types = "NSPrivacyAccessedAPITypes"
 category = "NSPrivacyAccessedAPIType"
 reasons = "NSPrivacyAccessedAPITypeReasons"
+# Apple's required-reason APIs and the only reasons that it takes for each (TN3181).
+APPLE = {"NSPrivacyAccessedAPICategory" + name: set(codes.split()) for name, codes in (
+    ("FileTimestamp", "DDA9.1 C617.1 3B52.1 0A2A.1"), ("SystemBootTime", "35F9.1 8FFB.1 3D61.1"),
+    ("DiskSpace", "85F4.1 E174.1 7D9E.1 B728.1"), ("ActiveKeyboards", "3EC4.1 54BD.1"),
+    ("UserDefaults", "CA92.1 1C8F.1 C56D.1 AC6B.1"))}
+
+def refuse(why):
+    sys.exit("error: --privacy-manifest " + why)
+
+def check_tracking(manifest):
+    domains = manifest.get("NSPrivacyTrackingDomains")
+    if domains is not None:
+        if not isinstance(domains, list) or not domains:
+            refuse("must not have an empty NSPrivacyTrackingDomains")
+        for domain in domains:
+            if not isinstance(domain, str) or not domain or any(c in domain for c in "/?#: "):
+                refuse("needs plain host names in NSPrivacyTrackingDomains, without scheme, path or query")
+    if manifest.get("NSPrivacyTracking") is True and not domains:
+        refuse("needs NSPrivacyTrackingDomains when NSPrivacyTracking is true")
+    if manifest.get("NSPrivacyTracking") is False and domains:
+        refuse("must not list NSPrivacyTrackingDomains when NSPrivacyTracking is false")
+    collected = manifest.get("NSPrivacyCollectedDataTypes", [])
+    if not isinstance(collected, list):
+        refuse("needs a list for NSPrivacyCollectedDataTypes")
+    prefix = "NSPrivacyCollectedDataType"
+    for entry in collected:
+        if not (isinstance(entry, dict) and isinstance(entry.get(prefix), str)
+                and isinstance(entry.get(prefix + "Linked"), bool)
+                and isinstance(entry.get(prefix + "Tracking"), bool)
+                and isinstance(entry.get(prefix + "Purposes"), list) and entry[prefix + "Purposes"]):
+            refuse("needs the type, Linked, Tracking and Purposes for each collected data type")
+
 try:
     host, app = map(load, sys.argv[1:])
     if "NSPrivacyTracking" in app and not isinstance(app["NSPrivacyTracking"], bool):
         sys.exit("error: --privacy-manifest needs a boolean for NSPrivacyTracking")
+    check_tracking(app)
     merged = {}
     for manifest in (host, app):
         entries = manifest.get(types, [])
@@ -122,6 +174,11 @@ try:
             name, codes = entry[category], entry[reasons]
             if not isinstance(name, str) or not name or not isinstance(codes, list) or not codes:
                 raise ValueError
+            if name not in APPLE:
+                refuse("has an API category that Apple doesn't define: %s" % name)
+            for code in codes:
+                if isinstance(code, str) and code and code not in APPLE[name]:
+                    refuse("has reason %s, which Apple doesn't accept for %s" % (code, name))
             target = merged.setdefault(name, {category: name, reasons: []})
             for code in codes:
                 if not isinstance(code, str) or not code:
