@@ -8,6 +8,8 @@
 
 @interface NSView (BKCanvasView)
 - (BOOL)isDisplayLinkPaused;
+- (double)bkLastPresentTime;
+- (void)requestDisplayLinkWake:(BOOL)immediate;
 @end
 
 typedef CGImageRef (*TakePicture)(CGRect, uint32_t, uint32_t, uint32_t);
@@ -63,12 +65,18 @@ static void look(void) {
         NSArray<NSString *> *part = [pose componentsSeparatedByString:@":"];
         NSArray<NSString *> *size = part.count == 3 ? [part[2] componentsSeparatedByString:@"x"] : nil;
         if (size.count != 2) stop(3, [@"a pose is NAME:light|dark:WxH, not " stringByAppendingString:pose]);
+        __block double before = 0;
         onMain(^{
+            NSView *canvas = canvasIn(win.contentView);
+            if (![canvas respondsToSelector:@selector(bkLastPresentTime)])
+                stop(3, @"update the app's BloodKit to verify that each picture has a fresh frame.");
+            before = canvas.bkLastPresentTime;
             NSAppearance *look = [NSAppearance appearanceNamed:[part[1] isEqual:@"dark"] ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
             NSApp.appearance = look;
             win.appearance = look;
             [win setContentSize:NSMakeSize(size[0].doubleValue, size[1].doubleValue)];
             [win orderBack:nil];
+            [canvas requestDisplayLinkWake:YES];
         });
         rest(0.15);
         // At rest, and the same picture three times in a row
@@ -77,6 +85,7 @@ static void look(void) {
         for (int i = 0; i < 100 && still < 2; i++) {
             onMain(^{
                 NSView *canvas = canvasIn(win.contentView);
+                if (canvas.bkLastPresentTime <= before) return;
                 BOOL paused = ![canvas respondsToSelector:@selector(isDisplayLinkPaused)] || canvas.isDisplayLinkPaused;
                 NSBitmapImageRep *now = picture(win, take);
                 still = paused && same(last, now) ? still + 1 : 0;
@@ -85,7 +94,7 @@ static void look(void) {
             });
             rest(0.05);
         }
-        if (!last) stop(3, @"the window can't be pictured.");
+        if (!last) stop(3, [NSString stringWithFormat:@"%@: no fresh frame could be captured.", part[0]]);
         if (still < 2) fprintf(stderr, "bk look: %s: the picture is still moving, so this is one moment of it.\n", part[0].UTF8String);
         NSString *path = [NSString stringWithFormat:@"%s/%@.png", dir, part[0]];
         if (![[last representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES]) stop(3, [@"cannot write " stringByAppendingString:path]);

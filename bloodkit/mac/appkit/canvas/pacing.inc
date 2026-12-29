@@ -41,6 +41,13 @@ static float bk_link_max_fps(NSInteger screenFps, BOOL lowPower, NSProcessInfoTh
     }
 }
 
+// A covered window is still the source of the next picture during bk look mac.
+static BOOL bk_window_occluded(NSWindow *window) {
+    if (window.occlusionState & NSWindowOcclusionStateVisible) return NO;
+    const char *force = getenv("BK_LOOK_FORCE_DRAW");
+    return !force || strcmp(force, "1") != 0;
+}
+
 /// Whether nothing of this window shows. Its sheets and popovers draw with the same engine and can lie next to it, or cover
 /// all of it, so they count too. Before its first frame a window isn't hidden, only not there yet.
 - (BOOL)nobodySees {
@@ -49,7 +56,7 @@ static float bk_link_max_fps(NSInteger screenFps, BOOL lowPower, NSProcessInfoTh
     if (!_hiddenWindow || !win) return NO;
     if (g_displays_asleep) return YES;
     BOOL (^shows)(NSWindow *) = ^BOOL(NSWindow *w) {
-        return w.visible && !w.miniaturized && (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
+        return w.visible && !w.miniaturized && !bk_window_occluded(w);
     };
     if (shows(win)) return NO;
     for (NSWindow *w in win.sheets) if (shows(w)) return NO;
@@ -609,7 +616,7 @@ static float bk_link_max_fps(NSInteger screenFps, BOOL lowPower, NSProcessInfoTh
     }
     // A new sheet is shown only after its first successful frame.
     BOOL waitingForReveal = _isSubSurface && !self.window.visible && _masterCanvas.window.visible;
-    if (!waitingForReveal && !(self.window.occlusionState & NSWindowOcclusionStateVisible)) return;
+    if (!waitingForReveal && bk_window_occluded(self.window)) return;
     if (++_failedPresents <= 3) [self requestDisplayLinkWake:YES];
 }
 
@@ -690,3 +697,6 @@ static float bk_link_max_fps(NSInteger screenFps, BOOL lowPower, NSProcessInfoTh
 }
 
 - (BOOL)isDisplayLinkPaused { return _dlPaused; }
+
+// bk look waits for a successful presentation after each change of size and appearance.
+- (double)bkLastPresentTime { return _lastPresentTime; }
