@@ -14,10 +14,32 @@ OWNERS = list(ALIASES.values()) + """
 ButtonRow Accessory Cover GridItem CanvasScope NowPlaying NowMenu MenuBarScope
 NavPath SelectionSet Worker
 UiTestHarness UiSim UiMockEnv UiAuditReport UiAuditFinding UiAuditProfile UiSimTimer
+Db DbArg DbDurability DbExecResult DbQueryResult DbState DbStmt DbTxResult DbValue
+DiffDoc DiffHunk DiffLine
+MdBlock MdBlockLayout MdCell MdDoc MdLink MdRow MdSpan
+MotionResolve PlanChange PlanDiff PlanMove PlanNode PlanPropChange PlanSnapshot
+ScrollAxisState Spring1D
+TextAreaOptions UiFindHit UiInspectorLimits UiLayoutCache UiLayoutCacheEntry UiLayoutKey
+UiMdStreamState UiMenuAnchor UiStyleRun UiTextBlock UiTextBox UiTextBuilder UiTextCopy
+UiTextLayout UiTextLine UiTextLink UiTextPos UiTextSizing UiTextSpan UiUndoEntry
+UiUndoOutcome UiUndoStore
 """.split()
 FUNCTIONS = set("""
 fnv1a_u32 ui_audit_app ui_audit_frame ui_audit_inputs ui_audit_plan
 ui_audit_profiles ui_contrast_ratio
+ctx_add_native_pulse_grid ctx_add_text_centered_style ctx_add_text_truncated_style
+ctx_add_wrapped_text_style ctx_add_wrapped_text_style_clamped ctx_wrap_lines_style
+diff_layout diff_parse diff_plain_text host_show_pictures
+ios_project_velocity ios_project_velocity_normal ios_region_fit ios_rubber_band_inverse
+ios_safe_center_x md_block_key md_layout md_layout_with_prev md_links md_parse md_plain_text
+md_stream_update motion_resolve plan_diff plan_diff_json plan_snapshot plan_snapshot_json
+spring_at ui_build_menu_builder ui_builder_add_box ui_builder_add_link ui_builder_add_run
+ui_builder_begin_block ui_builder_end_block ui_builder_finish ui_builder_finish_line
+ui_builder_new ui_builder_newline ui_detail_reveal_should_open ui_fnv1a64 ui_fnv1a64_add
+ui_mac_inspector_limits ui_menu_action_id ui_native_text_event_flags ui_open_menu_anchor
+ui_parse_dropped_paths ui_picture_paths_pack ui_platform_symbol ui_text_find
+ui_text_layout_plain ui_text_line_at ui_text_line_range ui_text_measure_approx
+ui_text_plain_range ui_text_pos_at ui_text_quads ui_text_query_fold ui_text_visible_span_count
 """.split())
 
 

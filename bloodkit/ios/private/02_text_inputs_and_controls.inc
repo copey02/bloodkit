@@ -723,6 +723,12 @@ static BOOL bk_ios_pulse_reduce_motion(void) {
     return UIAccessibilityIsReduceMotionEnabled() ? YES : NO;
 }
 
+static CGFloat bk_pulse_screen_scale(UIView *view) {
+    if (view.window && view.window.screen.scale >= 1.0) return view.window.screen.scale;
+    CGFloat scale = view.traitCollection.displayScale;
+    return scale >= 1.0 ? scale : 2.0;
+}
+
 @interface BKIOSPulseGridView : UIView
 @property (nonatomic, assign) BOOL bkOccluded;
 @property (nonatomic, assign) NSUInteger bkTickCount;
@@ -746,7 +752,7 @@ static BOOL bk_ios_pulse_reduce_motion(void) {
     self.isAccessibilityElement = YES;
     self.accessibilityTraits = UIAccessibilityTraitUpdatesFrequently;
     self.accessibilityLabel = @"Working";
-    self.layer.contentsScale = UIScreen.mainScreen.scale;
+    self.layer.contentsScale = bk_pulse_screen_scale(self);
     NSMutableArray<CALayer *> *dots = [NSMutableArray arrayWithCapacity:12];
     for (int i = 0; i < 12; i++) {
         CALayer *d = [CALayer layer];
@@ -788,7 +794,7 @@ static BOOL bk_ios_pulse_reduce_motion(void) {
 }
 - (void)didMoveToWindow {
     [super didMoveToWindow];
-    self.layer.contentsScale = UIScreen.mainScreen.scale;
+    self.layer.contentsScale = bk_pulse_screen_scale(self);
     [self bkRefreshAnimationState];
 }
 - (void)willMoveToSuperview:(UIView *)newSuperview {
