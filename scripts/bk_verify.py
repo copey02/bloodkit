@@ -14,6 +14,7 @@ import time
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
+import bk_app
 import verify_plan
 
 LOCKS_ORDER = ("verify", "heavy", "blood", "entry_gen", "out_dir", "sim_udid")
@@ -333,7 +334,8 @@ def _store_findings(root, app_dir, strict):
     if not (root / app_dir / "src").is_dir():
         return []
     result = store_audit.run(argparse.Namespace(
-        root=str(root), app=app_dir, bundle=None, platform="ios", icon=None, privacy_manifest=None))
+        root=str(root), app=app_dir, bundle=None, platform="ios" if "ios" in bk_app.platforms(root) else "mac",
+        icon=None, privacy_manifest=None))
     return [make_finding("lint", f["rule"], f["detail"], f["path"], f["line"], 1 if f["line"] else None, f["fix"],
                          f["severity"])
             for f in result["findings"] if f["severity"] == "error" or strict and f["severity"] == "warning"]
@@ -398,7 +400,7 @@ def stage_lint(root, plan, args, env, deadline, logs):
 
 
 def stage_type(root, plan, args, env, deadline, logs):
-    findings = []
+    findings, note = [], None
     changed = set(plan.get("changed", []))
     for rel in sorted(changed):
         p = root / rel
@@ -417,9 +419,13 @@ def stage_type(root, plan, args, env, deadline, logs):
                          for rel in changed)
     kit = root / "bloodkit" if (root / "bloodkit" / "package.blood").is_file() else root / "vendor" / "bloodkit"
     if native_changed and kit.is_dir() and (kit / "mac" / "bloodkit_appkit.m").is_file():
+        only = bk_app.platforms(root)
         for sdk, minver, argv in (("macosx", "-mmacosx-version-min=14.0", ["mac/bloodkit_appkit.m"]),
                                   ("iphonesimulator", "-mios-simulator-version-min=17.4", ["ios/bloodkit_uikit.m"]),
                                   ("iphoneos", "-miphoneos-version-min=17.4", ["ios/bloodkit_uikit.m"])):
+            if ("macos" if sdk == "macosx" else "ios") not in only:
+                note = (note + ", " if note else "native code skipped by platforms in bk.json: ") + sdk
+                continue
             cmd = ["xcrun", "--sdk", sdk, "clang", "-arch", "arm64", minver, "-std=c23", "-fobjc-arc", "-O2",
                    "-Wall", "-Wextra", "-Werror", "-Wno-c23-extensions", f"-I{kit / 'mac'}", "-fsyntax-only"]
             for f in [*argv, "mac/bloodkit_metal.m", "mac/bloodkit_audio.m", "mac/bloodkit_net.m",
@@ -445,7 +451,7 @@ def stage_type(root, plan, args, env, deadline, logs):
     if obj is None:
         return "error", elapsed, [make_finding("type", "type/invalid-output", out[-300:], fix="Run ./bin/bk doctor")], None
     if rc == 0 and obj.get("ok") is True and not findings:
-        return "pass", elapsed, [], None
+        return "pass", elapsed, [], note
     if not findings:
         findings.append(make_finding("type", "type/failed", "blood check refused the workspace"))
     if remaining(deadline) > 100 and obj.get("diagnostics"):
@@ -494,6 +500,8 @@ def stage_vm(root, plan, args, env, deadline, logs):
 
 
 def stage_ios(root, plan, args, env, deadline, logs):
+    if "ios" not in bk_app.platforms(root):
+        return "skipped", 0.0, [], "platforms in bk.json"
     cmd = [str(root / "bin/bk"), "build", "ios", "--app", plan["selected"]["app"]]
     rc, out, ms, timeout = run_command(cmd, root, remaining(deadline), env, logs / "ios-sim.log")
     if timeout:
@@ -688,6 +696,10 @@ def main(argv=None):
         return usage_error(str(exc))
     if root == Path("/") or not (root / "workspace.blood").exists():
         return usage_error("no workspace.blood in this folder or above it")
+    try:
+        bk_app.platforms(root)
+    except bk_app.Stop as exc:
+        return usage_error(str(exc))
     if args.plan:
         data = json.dumps(plan, separators=(",", ":"), ensure_ascii=False).encode()
         sys.stdout.write(data.decode() + "\n")
@@ -763,7 +775,8 @@ def main(argv=None):
                 key = sha256(json.dumps(inputs).encode())
                 stage_keys[tier] = key
             if key is not None and key in cache and cache[key].get("ok") is True:
-                stages_out.append({"name": tier, "ok": True, "ms": 0, "cache": "hit"})
+                note = cache[key].get("note")
+                stages_out.append(dict({"name": tier, "ok": True, "ms": 0, "cache": "hit"}, **({"note": note} if note else {})))
                 continue
             result, elapsed, findings, hint = STAGES[tier](root, plan, args, env, deadline, logs)
             if result == "timeout":
@@ -774,12 +787,12 @@ def main(argv=None):
                 stages_out.append({"name": tier, "ok": None, "ms": round(elapsed), "cache": "miss", "skipped": "budget"})
                 break
             if result == "skipped":
-                stages_out.append({"name": tier, "ok": None, "ms": 0, "skipped": "not-applicable"})
+                stages_out.append({"name": tier, "ok": None, "ms": 0, "skipped": hint or "not-applicable"})
                 continue
             if result == "pass":
-                stages_out.append({"name": tier, "ok": True, "ms": round(elapsed), "cache": "miss"})
+                stages_out.append(dict({"name": tier, "ok": True, "ms": round(elapsed), "cache": "miss"}, **({"note": hint} if hint else {})))
                 if key is not None:
-                    cache[key] = {"ok": True, "ms": round(elapsed)}
+                    cache[key] = dict({"ok": True, "ms": round(elapsed)}, **({"note": hint} if hint else {}))
                 continue
             # fail or error
             stages_out.append({"name": tier, "ok": False, "ms": round(elapsed), "cache": "miss", "errors": len(findings)})
@@ -856,7 +869,7 @@ def main(argv=None):
         for st in stages_out:
             mark = "ok" if st.get("ok") is True else ("skip" if st.get("ok") is None else "FAIL")
             extra = f" {st.get('cache')}" if st.get("cache") == "hit" else (f" ({st.get('skipped')})" if st.get("skipped") else "")
-            print(f"  {mark:4} {st['name']}{extra}")
+            print(f"  {mark:4} {st['name']}{extra}" + (f" ({st['note']})" if st.get("note") else ""))
         for f in all_findings[:3]:
             print(f"  {f['id']} {f['rule']} {f['at']}: {f['msg']}")
     return exit_code

@@ -426,7 +426,7 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
         [NSGraphicsContext restoreGraphicsState];
     });
     NSMutableArray *parts = [NSMutableArray arrayWithObject:bk_sidebar_part(@"bk.back", back, NSMakeRect(-room, -room, size.width + 2.0 * room, size.height + 2.0 * room))];
-    CGFloat pad = asCard ? 11.0 : 9.0, upper = size.height - 20.0;
+    CGFloat pad = asCard ? 11.0 : 9.0, upper = size.height - BKSidebarCardIconMid;
     NSRect (^at)(CGFloat, CGFloat, NSSize) = ^(CGFloat x, CGFloat midY, NSSize s) {
         return NSMakeRect(rtl ? size.width - x - s.width : x, midY - s.height * 0.5, s.width, s.height);
     };
@@ -446,26 +446,28 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
         [parts addObject:bk_sidebar_part(NSDraggingImageComponentIconKey, img, at(x, asCard ? upper : size.height * 0.5, s))];
         iconEnd = asCard ? pad : pad + 25.0;
     }
-    NSImage *(^text)(NSString *, NSFont *, NSColor *, CGFloat) = ^NSImage *(NSString *str, NSFont *font, NSColor *color, CGFloat most) {
+    NSImage *(^text)(NSString *, NSFont *, NSColor *, CGFloat, BOOL) = ^NSImage *(NSString *str, NSFont *font, NSColor *color, CGFloat most, BOOL wraps) {
         NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
-        para.lineBreakMode = NSLineBreakByTruncatingTail;
+        para.lineBreakMode = wraps ? NSLineBreakByWordWrapping : NSLineBreakByTruncatingTail;
         NSDictionary *attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: color, NSParagraphStyleAttributeName: para };
         NSSize s = [str sizeWithAttributes:attrs];
-        s = NSMakeSize(ceil(fmin(s.width, most)), ceil(s.height));
-        return s.width < 1.0 ? nil : bk_sidebar_drawn(s, scale, look, ^(NSRect r) { [str drawInRect:r withAttributes:attrs]; });
+        s = wraps ? bk_sidebar_card_name_size(str, font, most, NULL) : NSMakeSize(ceil(fmin(s.width, most)), ceil(s.height));
+        return s.width < 1.0 ? nil : bk_sidebar_drawn(s, scale, look, ^(NSRect r) {
+            [str drawWithRect:r options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine attributes:attrs context:nil];
+        });
     };
     BOOL zero = asCard && (n.flags & BK_MSBL_IFLAG_COUNTS) != 0u;
     NSString *badge = n.badge.length > 0u ? n.badge : zero ? @"0" : @"";
     CGFloat countW = 0.0;
     if (badge.length > 0u) {
         NSImage *img = text(badge, asCard ? [NSFont monospacedDigitSystemFontOfSize:17.0 weight:NSFontWeightBold] : [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium],
-                            asCard || filled ? ink : NSColor.secondaryLabelColor, size.width * 0.5);
+                            asCard || filled ? ink : NSColor.secondaryLabelColor, size.width * 0.5, NO);
         countW = img.size.width + 6.0;
         if (img) [parts addObject:bk_sidebar_part(@"bk.count", img, at(size.width - pad - img.size.width, asCard ? upper : size.height * 0.5, img.size))];
     }
-    NSImage *name = text(n.label ?: @"", [NSFont systemFontOfSize:13.0 weight:asCard ? NSFontWeightSemibold : NSFontWeightRegular], ink,
-                         size.width - iconEnd - pad - (asCard ? 0.0 : countW));
-    if (name) [parts addObject:bk_sidebar_part(NSDraggingImageComponentLabelKey, name, at(iconEnd, asCard ? 17.0 : size.height * 0.5, name.size))];
+    NSImage *name = text(n.label ?: @"", asCard ? [NSFont systemFontOfSize:BKSidebarCardFont weight:NSFontWeightSemibold] : [NSFont systemFontOfSize:13.0], ink,
+                         asCard ? size.width - 20.0 : size.width - iconEnd - pad - countW, asCard);
+    if (name) [parts addObject:bk_sidebar_part(NSDraggingImageComponentLabelKey, name, at(iconEnd, asCard ? BKSidebarCardNameEnd + name.size.height * 0.5 : size.height * 0.5, name.size))];
     return parts;
 }
 

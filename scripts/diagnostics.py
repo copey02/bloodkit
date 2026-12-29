@@ -115,9 +115,12 @@ def main():
     if len(chunks) == 1:
         chunks = ["", command, log]
     for name, output in zip(chunks[1::2], chunks[2::2]):
-        status = re.search(r"(?m)^(PASS|FAIL)  " + re.escape(name) + "$", output)
-        ok = status[1] == "PASS" if status else proc.returncode == 0
+        status = re.search(r"(?m)^(PASS|FAIL|SKIP)  " + re.escape(name) + r"(?: \((.*)\))?$", output)
+        ok = status[1] != "FAIL" if status else proc.returncode == 0
         stages.append(dict(name=name, ok=ok))
+        if status and status[1] == "SKIP":
+            # `ok` as well: a bk upgrade from before this takes nothing else for a check that passed
+            stages[-1]["skipped"] = status[2]
         stage = {"blood check": "blood.check", "blood test": "blood.test",
                  "native code,": "clang", "compiled shaders": "metal"}.get(
                      " ".join(name.split()[:2]), name)

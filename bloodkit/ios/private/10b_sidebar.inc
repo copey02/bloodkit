@@ -107,11 +107,22 @@ typedef NS_ENUM(NSInteger, BKIOSSlotLook) {
 }
 @end
 
+static BOOL bk_sidebar_works(BKIOSSidebarNode *n) { return n.imageTex == 0u && [n.symbol isEqualToString:@"bk.working"]; }
+static UIFont *bk_sidebar_name_font(BOOL card, UITraitCollection *t) {
+    UIFont *f = [UIFont preferredFontForTextStyle:card ? UIFontTextStyleSubheadline : UIFontTextStyleBody compatibleWithTraitCollection:t];
+    return card ? [UIFont systemFontOfSize:f.pointSize weight:UIFontWeightSemibold] : f;
+}
+static UIFont *bk_sidebar_count_font(BOOL card, UITraitCollection *t) {
+    return [UIFont preferredFontForTextStyle:card ? UIFontTextStyleTitle3 : UIFontTextStyleBody compatibleWithTraitCollection:t];
+}
+
 /// Symbol, count and name, as a card or as a row. The cards are made of it, and the picture under the finger.
+/// A card has two lines for the name, and the grid that moves in place of the symbol while its destination works.
 @interface BKIOSSidebarPlate : UIView
 @property (nonatomic, readonly) UIImageView *icon;
 @property (nonatomic, readonly) UILabel *name;
 @property (nonatomic, readonly) UILabel *count;
+@property (nonatomic, readonly) BKIOSPulseGridView *pulse;
 @property (nonatomic, assign) BOOL asCard;
 - (void)showNode:(BKIOSSidebarNode *)n image:(UIImage *)image filled:(BOOL)filled;
 @end
@@ -132,9 +143,9 @@ typedef NS_ENUM(NSInteger, BKIOSSlotLook) {
 }
 - (void)showNode:(BKIOSSidebarNode *)n image:(UIImage *)image filled:(BOOL)filled {
     UITraitCollection *t = self.traitCollection;
-    UIFont *name = [UIFont preferredFontForTextStyle:_asCard ? UIFontTextStyleSubheadline : UIFontTextStyleBody compatibleWithTraitCollection:t];
-    UIFont *count = [UIFont preferredFontForTextStyle:_asCard ? UIFontTextStyleTitle3 : UIFontTextStyleBody compatibleWithTraitCollection:t];
-    _name.font = _asCard ? [UIFont systemFontOfSize:name.pointSize weight:UIFontWeightSemibold] : name;
+    UIFont *count = bk_sidebar_count_font(_asCard, t);
+    _name.font = bk_sidebar_name_font(_asCard, t);
+    _name.numberOfLines = _asCard ? 2 : 1;
     _count.font = [UIFont monospacedDigitSystemFontOfSize:count.pointSize weight:_asCard ? UIFontWeightBold : UIFontWeightRegular];
     _name.text = n.label;
     _count.text = n.badge.length > 0u ? n.badge : _asCard && (n.flags & BK_MSBL_IFLAG_COUNTS) != 0u ? @"0" : @"";
@@ -142,7 +153,16 @@ typedef NS_ENUM(NSInteger, BKIOSSlotLook) {
     _name.textColor = ink;
     _count.textColor = _asCard || filled ? ink : UIColor.secondaryLabelColor;
     _icon.tintColor = filled ? UIColor.whiteColor : n.tint; // nil is the app's
-    _icon.image = image ?: [UIImage systemImageNamed:n.symbol withConfiguration:[UIImageSymbolConfiguration configurationWithFont:count scale:UIImageSymbolScaleMedium]];
+    BOOL works = !image && bk_sidebar_works(n);
+    if (works && !_pulse) {
+        _pulse = [[BKIOSPulseGridView alloc] initWithFrame:CGRectZero];
+        _pulse.isAccessibilityElement = NO; // the card says it
+        [self addSubview:_pulse];
+    }
+    _pulse.bkColor = filled ? UIColor.whiteColor : n.tint ?: self.tintColor;
+    if (_pulse && _pulse.hidden == works) _pulse.hidden = !works;
+    _icon.hidden = works;
+    _icon.image = works ? nil : image ?: [UIImage systemImageNamed:n.symbol withConfiguration:[UIImageSymbolConfiguration configurationWithFont:count scale:UIImageSymbolScaleMedium]];
     self.layer.cornerRadius = _asCard ? BKSidebarCardRadius : BKSidebarRowRadius;
     [self setNeedsLayout];
 }
@@ -151,16 +171,19 @@ typedef NS_ENUM(NSInteger, BKIOSSlotLook) {
     CGSize s = self.bounds.size;
     BOOL rtl = self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
     CGFloat pad = 13.0;
-    CGSize icon = [_icon sizeThatFits:s], count = [_count sizeThatFits:s], name = [_name sizeThatFits:s];
+    CGFloat dots = ceil(_count.font.pointSize);
+    CGSize icon = _icon.hidden ? CGSizeMake(dots, dots) : [_icon sizeThatFits:s], count = [_count sizeThatFits:s];
     CGFloat iconW = fmax(icon.width, _asCard ? 0.0 : 28.0), topH = fmax(icon.height, count.height);
-    CGFloat midTop = _asCard ? pad + topH * 0.5 : s.height * 0.5, midName = _asCard ? s.height - pad - name.height * 0.5 + 1.0 : s.height * 0.5;
     CGFloat nameX = _asCard ? pad : pad + iconW + 10.0;
     count.width = fmin(count.width, fmax(0.0, s.width - 2.0 * pad - iconW - 6.0));
     CGFloat nameW = fmax(0.0, s.width - nameX - pad - (_asCard ? 0.0 : count.width + 6.0));
+    CGSize name = [_name sizeThatFits:CGSizeMake(nameW, CGFLOAT_MAX)];
+    CGFloat midTop = _asCard ? pad + topH * 0.5 : s.height * 0.5, midName = _asCard ? s.height - pad - name.height * 0.5 + 1.0 : s.height * 0.5;
     CGRect i = CGRectMake(pad, midTop - icon.height * 0.5, iconW, icon.height), n = CGRectMake(nameX, midName - name.height * 0.5, nameW, name.height),
            c = CGRectMake(s.width - pad - count.width, midTop - count.height * 0.5, count.width, count.height);
     CGRect (^side)(CGRect) = ^(CGRect r) { return rtl ? CGRectMake(s.width - CGRectGetMaxX(r), r.origin.y, r.size.width, r.size.height) : r; };
     _icon.frame = side(i);
+    _pulse.frame = CGRectMake(rtl ? s.width - pad - icon.width : pad, i.origin.y, icon.width, icon.height);
     _name.frame = side(n);
     _count.frame = side(c);
     _name.textAlignment = rtl ? NSTextAlignmentRight : NSTextAlignmentLeft;
@@ -197,13 +220,55 @@ typedef NS_ENUM(NSInteger, BKIOSSlotLook) {
     _plate.backgroundColor = filled ? self.tintColor : plain;
     _plate.alpha = state.isHighlighted && !filled ? 0.7 : 1.0;
     self.accessibilityLabel = _node.label;
-    self.accessibilityValue = _plate.count.text.length > 0u ? _plate.count.text : nil;
+    NSString *count = _plate.count.text.length > 0u ? _plate.count.text : nil;
+    self.accessibilityValue = !bk_sidebar_works(_node) ? count : count ? [count stringByAppendingString:@", Working"] : @"Working";
     UIAccessibilityTraits traits = UIAccessibilityTraitButton;
     if (state.isSelected) traits |= UIAccessibilityTraitSelected;
     if ((_node.flags & BK_MSBL_IFLAG_DISABLED) != 0u) traits |= UIAccessibilityTraitNotEnabled;
     self.accessibilityTraits = traits;
 }
 - (void)tintColorDidChange { [super tintColorDidChange]; [self setNeedsUpdateConfiguration]; }
+@end
+
+/// A row of the list. While its destination works, the grid that moves lies where the symbol would.
+@interface BKIOSSidebarRowCell : UICollectionViewListCell
+@property (nonatomic, readonly) BKIOSPulseGridView *pulse;
+- (void)showWorking:(BOOL)works;
+@end
+@implementation BKIOSSidebarRowCell
++ (UIImage *)room {
+    static UIImage *img;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        img = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(20.0, 20.0)] imageWithActions:^(UIGraphicsImageRendererContext *c) { (void)c; }];
+    });
+    return img;
+}
+/// After the row has its contentConfiguration, with `room` as the image if it works.
+- (void)showWorking:(BOOL)works {
+    UIListContentView *content = [self.contentView isKindOfClass:UIListContentView.class] ? (UIListContentView *)self.contentView : nil;
+    UILayoutGuide *at = works ? content.imageLayoutGuide : nil;
+    if (_pulse && (!at || _pulse.superview != content)) {
+        [_pulse removeFromSuperview];
+        _pulse = nil;
+    }
+    if (at && !_pulse) {
+        _pulse = [[BKIOSPulseGridView alloc] initWithFrame:CGRectZero];
+        _pulse.translatesAutoresizingMaskIntoConstraints = NO;
+        [content addSubview:_pulse];
+        [NSLayoutConstraint activateConstraints:@[
+            [_pulse.centerXAnchor constraintEqualToAnchor:at.centerXAnchor], [_pulse.centerYAnchor constraintEqualToAnchor:at.centerYAnchor],
+            [_pulse.widthAnchor constraintEqualToConstant:20.0], [_pulse.heightAnchor constraintEqualToConstant:20.0],
+        ]];
+    }
+    [self setNeedsUpdateConfiguration];
+}
+- (void)updateConfigurationUsingState:(UICellConfigurationState *)state {
+    [super updateConfigurationUsingState:state];
+    if (!_pulse) return;
+    UIListContentConfiguration *c = [(UIListContentConfiguration *)self.contentConfiguration updatedConfigurationForState:state];
+    _pulse.bkColor = [c.imageProperties resolvedTintColorForTintColor:self.tintColor];
+}
 @end
 
 @interface BKIOSSidebarHeading : UICollectionReusableView
@@ -366,7 +431,9 @@ typedef NS_ENUM(NSInteger, BKIOSSlotLook) {
 // --- Layout and cells ---
 
 - (CGFloat)cardHeight {
-    return ceil([UIFontMetrics.defaultMetrics scaledValueForValue:82.0 compatibleWithTraitCollection:self.traitCollection]);
+    UITraitCollection *t = self.traitCollection;
+    CGFloat two = 2.0 * 13.0 + bk_sidebar_count_font(YES, t).lineHeight + 2.0 * bk_sidebar_name_font(YES, t).lineHeight + 2.0;
+    return ceil(fmax(two, [UIFontMetrics.defaultMetrics scaledValueForValue:82.0 compatibleWithTraitCollection:t]));
 }
 /// Two in a row. At the largest text sizes a name needs the whole width.
 - (NSInteger)columns { return UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory) ? 1 : 2; }
@@ -416,7 +483,7 @@ typedef NS_ENUM(NSInteger, BKIOSSlotLook) {
             ((BKIOSSidebarCardCell *)cell).picture = [weakSelf pictureOf:n];
             ((BKIOSSidebarCardCell *)cell).node = n;
         }];
-    UICollectionViewCellRegistration *row = [UICollectionViewCellRegistration registrationWithCellClass:UICollectionViewListCell.class
+    UICollectionViewCellRegistration *row = [UICollectionViewCellRegistration registrationWithCellClass:BKIOSSidebarRowCell.class
         configurationHandler:^(__kindof UICollectionViewCell *cell, NSIndexPath *path, NSNumber *item) {
             (void)path;
             [weakSelf fillRow:cell with:[weakSelf nodeOf:item]];
@@ -475,18 +542,21 @@ typedef NS_ENUM(NSInteger, BKIOSSlotLook) {
     return level;
 }
 
-- (void)fillRow:(UICollectionViewListCell *)cell with:(BKIOSSidebarNode *)n {
-    BOOL section = n.kind == BK_MSBL_ITEM_SECTION, disabled = (n.flags & BK_MSBL_IFLAG_DISABLED) != 0u;
+- (void)fillRow:(BKIOSSidebarRowCell *)cell with:(BKIOSSidebarNode *)n {
+    BOOL section = n.kind == BK_MSBL_ITEM_SECTION, works = !section && bk_sidebar_works(n), disabled = (n.flags & BK_MSBL_IFLAG_DISABLED) != 0u;
     UIListContentConfiguration *c = section ? UIListContentConfiguration.sidebarHeaderConfiguration : UIListContentConfiguration.sidebarCellConfiguration;
     c.text = n.label;
     if (!section) {
         UIImage *picture = [self pictureOf:n];
-        c.image = picture ?: [UIImage systemImageNamed:n.symbol];
+        c.image = works ? BKIOSSidebarRowCell.room : picture ?: [UIImage systemImageNamed:n.symbol];
         if (n.tint && !picture) c.imageProperties.tintColor = n.tint;
+        // In the column that symbols have
+        if (works) c.imageProperties.reservedLayoutSize = CGSizeMake(UIListContentImageStandardDimension, UIListContentImageStandardDimension);
         c.textProperties.numberOfLines = 2;
         if (disabled) c.textProperties.color = UIColor.tertiaryLabelColor;
     }
     cell.contentConfiguration = c;
+    [cell showWorking:works];
     cell.indentationLevel = [self levelOf:n];
     NSMutableArray<UICellAccessory *> *extra = [NSMutableArray array];
     if (n.badge.length > 0u) {
@@ -559,17 +629,37 @@ typedef NS_ENUM(NSInteger, BKIOSSlotLook) {
 
 - (BOOL)shown { return self.isViewLoaded && !self.view.hidden; }
 
+/// A grid moves only where it is seen: not in a cell that waits to be used again, nor in a sidebar that is away.
+static void bk_sidebar_rest(UICollectionViewCell *cell, BOOL rests) {
+    BKIOSPulseGridView *p = [cell isKindOfClass:BKIOSSidebarCardCell.class] ? ((BKIOSSidebarCardCell *)cell).plate.pulse
+        : [cell isKindOfClass:BKIOSSidebarRowCell.class] ? ((BKIOSSidebarRowCell *)cell).pulse : nil;
+    p.bkOccluded = rests;
+}
+- (void)collectionView:(UICollectionView *)cv willDisplayCell:(UICollectionViewCell *)cell forItemAtIndexPath:(NSIndexPath *)path {
+    (void)cv; (void)path;
+    bk_sidebar_rest(cell, self.view.hidden);
+}
+- (void)collectionView:(UICollectionView *)cv didEndDisplayingCell:(UICollectionViewCell *)cell forItemAtIndexPath:(NSIndexPath *)path {
+    (void)cv; (void)path;
+    bk_sidebar_rest(cell, YES);
+}
+- (void)showSidebar:(BOOL)shows {
+    if (self.view.hidden == !shows) return;
+    self.view.hidden = !shows;
+    for (UICollectionViewCell *c in _list.visibleCells) bk_sidebar_rest(c, !shows);
+}
+
 - (void)syncConfig:(const BkMacSidebarConfig *)cfg items:(const BkMacSidebarItem *)items count:(size_t)count
               menu:(const BkContextMenuItem *)menu menuCount:(size_t)menuCount strings:(const uint8_t *)strings length:(size_t)length {
     if ((cfg->flags & BK_MSBL_ENABLED) == 0u) {
         [self endMove];
         _last = nil;
-        self.view.hidden = YES;
+        [self showSidebar:NO];
         return;
     }
     [self loadViewIfNeeded];
     BOOL first = self.view.hidden || !_last;
-    self.view.hidden = NO;
+    [self showSidebar:YES];
     // While a row is dragged, and until the app has heard where it went, its rows are older than what is seen here
     if (_dragged || _moves.count > 0u) return;
     NSMutableData *all = [NSMutableData dataWithBytes:cfg length:sizeof(*cfg)];

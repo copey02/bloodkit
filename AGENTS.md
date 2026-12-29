@@ -14,7 +14,7 @@ Use the compiler pinned in workspace.blood. Add ~/.blood/bin and /opt/homebrew/b
 - `./bin/bk look mac|ios` makes contact sheets; `./bin/bk audit` finds clipped, overlapping, unnamed, tiny or pale controls without a window (`--stress` adds long, right-to-left, high-contrast and largest text; `--store` checks what App Review would refuse).
 - `bk look --scene NAME` opens a screen directly: declare `init_win() -> Win needs { std.sys.Env }` and read `std.sys.Env.var("BK_LOOK_SCENE")` there.
 - `./bin/bk plan check` checks a `ui_spec.json` before you write code; `./bin/bk verify --plan` shows what verify would run; `./bin/bk mcp` serves these tools without a shell.
-- `./bin/bk scorecard` grades an app in an isolated copy; `./bin/bk upgrade [--dry-run]` merges a newer BloodKit into an app and rolls back if `bk check` fails; `./bin/bk ship mac|ios [--dry-run]` audits, signs and packages a release.
+- `./bin/bk scorecard` grades an app in an isolated copy; `./bin/bk upgrade [--dry-run]` merges a newer BloodKit into an app and rolls back if `bk check` fails; conflicts stay as markers for `--continue` or `--abort`; `./bin/bk ship mac|ios [--dry-run]` audits, signs and packages a release.
 
 Hidden flags: `bk run mac --background` (also `BK_BACKGROUND=1` / app arg `--bk-background`) launches focusless; `bk dev mac --background|--foreground` selects it in dev; `bk dev --once` builds, waits for the first frame and stops; `BK_DEV_WARN=0` mutes dev ID warnings; `--bk-tiled-scroll` (`BK_TILED_SCROLL=1`) opts into tiled Mac scrolling; `--bk-scroll-log` (`BK_SCROLL_LOG=1`) logs scroll geometry; add Mac frameworks app-locally with `macos: Link { frameworks: [...] }` in package.blood's Ffi, never in vendor/bloodkit.
 

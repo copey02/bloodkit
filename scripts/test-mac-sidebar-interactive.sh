@@ -9,6 +9,8 @@
 #     (6) folders: disclosure, a ring around the row that takes another, spring loading, .Into, and rows that don't
 #     (7) rows that can't be dragged, a drag that is given up, and a sidebar without any of this
 #     (8) the button at the bottom
+#     (9) a card's name in two lines, and the grid that moves on cards and rows only while their places work and are seen
+#     (10) a click on any part of a card or row, sent through the window, selects it
 #   PinLab, a real app
 #     a move reaches the app as a message, the app's answer is what the sidebar shows, and 5 seconds at rest draw nothing
 # It never comes to the front, and it doesn't take the pointer: drags are driven through the calls AppKit makes.
@@ -704,6 +706,152 @@ static void testFooter(void) {
     PASS("the button at the bottom: under the list, one click is one message");
 }
 
+/// Every grid in the list, and how many of them move.
+static NSUInteger grids(NSView *v, NSUInteger *moving) {
+    if ([v isKindOfClass:BKPulseGridView.class]) { *moving += ((BKPulseGridView *)v).bkRunning; return 1; }
+    NSUInteger n = 0;
+    for (NSView *c in v.subviews) n += grids(c, moving);
+    return n;
+}
+static NSUInteger movingGrids(void) { NSUInteger m = 0; (void)grids(g_list, &m); return m; }
+
+static void testNames(void) {
+    setPlaces(YES);
+    NSString *two = @"Quarterly planning", *many = @"Everything that has to be ready before the launch in September";
+    Place *b = place(two, @"doc.text", 0x34A853, @"12"), *c = place(many, @"flag.fill", 0xF59E0B, @"2");
+    b.pinned = c.pinned = YES;
+    g_places[1] = b; g_places[2] = c;
+    showPlaces();
+    pumpRunLoop(0.1);
+    CGFloat line = 0;
+    for (NSString *name in @[@"Today", two, many]) {
+        BKMacSidebarCardView *v = card(name);
+        [v layoutSubtreeIfNeeded];
+        NSRect t = v.title.frame;
+        if (line == 0) line = t.size.height;
+        CHECK([name isEqualToString:@"Today"] || (t.size.height > line * 1.7 && t.size.height < line * 2.3), "'%@' is %.1f high, a line %.1f", name, t.size.height, line);
+        CHECK(NSMinY(t) >= NSMaxY(v.icon.frame) - 1 && NSMaxY(t) <= NSMaxY(v.bounds) - 4 && NSMinX(t) >= 8 && NSMaxX(t) <= NSMaxX(v.bounds) - 7, "'%@' lies at %@ in %@", name, NSStringFromRect(t), NSStringFromRect(v.bounds));
+        CHECK(NSEqualSizes(v.frame.size, card(@"Today").frame.size), "'%@' has a size of its own", name);
+    }
+    CHECK(!card(@"Today").toolTip && !card(two).toolTip && [card(many).toolTip isEqualToString:many], "a tooltip is for a name that is cut: '%@' '%@'", card(two).toolTip, card(many).toolTip);
+    CHECK(dragCard(two), "a card can't be dragged");
+    over(onPlace(1));
+    for (NSDraggingImageComponent *p in g_session.item.imageComponentsProvider())
+        if ([p.key isEqualToString:NSDraggingImageComponentLabelKey]) CHECK(p.frame.size.height > line * 1.7 && NSMinY(p.frame) >= 4, "the name under the pointer is at %@", NSStringFromRect(p.frame));
+    CHECK(drop(YES), "the drop was refused");
+    shot(@"10-two-lines");
+    PASS("a card's name: one line of %.0f pt, or two, then cut with a tooltip; all cards stay %.0f pt high, and the picture under the pointer has two lines too", line, card(two).frame.size.height);
+}
+
+static void testWorking(void) {
+    setPlaces(YES);
+    CHECK(movingGrids() == 0 && !card(@"All").pulse, "a grid without work");
+    named(@"All").symbol = named(@"Travel").symbol = @"bk.working"; showPlaces();
+    pumpRunLoop(0.1);
+    BKMacSidebarCardView *all = card(@"All");
+    [all layoutSubtreeIfNeeded];
+    CHECK(all.pulse.bkRunning && !all.pulse.hidden && all.icon.hidden && !card(@"Today").pulse && !card(@"Today").icon.hidden, "the card that works shows no grid that moves");
+    CHECK(movingGrids() == 2, "%lu grids move, not the card's and the row's", (unsigned long)movingGrids());
+    CHECK(all.pulse.frame.size.width == 16 && NSMidX(all.pulse.frame) < NSMidX(all.bounds) && fabs(NSMidY(all.pulse.frame) - NSMidY(card(@"Today").icon.frame)) < 1.5 && NSMinY(all.title.frame) >= NSMaxY(all.pulse.frame), "the grid is at %@", NSStringFromRect(all.pulse.frame));
+    NSUInteger was = all.pulse.bkTickCount;
+    pumpRunLoop(0.4);
+    CHECK(all.pulse.bkTickCount >= was + 3, "the grid moved %lu times in 0.4 s", (unsigned long)(all.pulse.bkTickCount - was));
+    CHECK([all.accessibilityValue isEqual:@"38, Working"] && all.accessibilityChildren.count == 0, "VoiceOver reads %@ and %@", all.accessibilityValue, all.accessibilityChildren);
+    shot(@"11-working");
+    // Selected in front: ink that shows on the accent
+    g_selected = @"All"; showPlaces(); g_key = YES; [all refresh];
+    CHECK(all.pulse.backgroundStyle == NSBackgroundStyleEmphasized, "the grid is blue on blue");
+    shot(@"12-working-in-front");
+    g_key = NO; [all refresh];
+    // Another state of the same card keeps the grid going
+    BKPulseGridView *same = all.pulse;
+    named(@"All").badge = @"39"; showPlaces();
+    CHECK(card(@"All").pulse == same && same.bkRunning, "a new count starts the grid again");
+    // Dragged: a still sign under the pointer, and the card's own grid rests
+    CHECK(dragCard(@"All"), "a card that works can't be dragged");
+    CHECK([pictureParts() containsObject:NSDraggingImageComponentIconKey] && !same.bkRunning, "the picture has %@", [pictureParts() componentsJoinedByString:@" "]);
+    over(onPlace(2));
+    CHECK(drop(YES), "the drop was refused");
+    pumpRunLoop(0.1);
+    CHECK(card(@"All").pulse.bkRunning, "after the drag the grid rests: hidden %d, card %d, window %@", card(@"All").pulse.hidden, card(@"All").hidden, card(@"All").pulse.window);
+    // A sidebar that is away
+    NSView *side = g_list.enclosingScrollView;
+    side.hidden = YES;
+    CHECK(movingGrids() == 0, "%lu grids move in a sidebar that is hidden", (unsigned long)movingGrids());
+    side.hidden = NO;
+    CHECK(movingGrids() == 2, "the grids stay still");
+    // Done
+    named(@"All").symbol = @"tray.fill"; named(@"Travel").symbol = @"airplane"; showPlaces();
+    was = same.bkTickCount;
+    pumpRunLoop(0.4);
+    CHECK(movingGrids() == 0 && same.bkTickCount == was && same.hidden && !card(@"All").icon.hidden && card(@"All").icon.image && [card(@"All").accessibilityValue isEqual:@"39"], "a card that is done still works");
+    PASS("bk.working: a grid that moves on the card and on the row, still under a drag and in a hidden sidebar, 0 Hz once nothing works");
+}
+
+/// The middle of a part, where a hand would click it.
+static NSPoint middle(NSView *part) {
+    CHECK(part && !part.hidden && part.bounds.size.width >= 1, "no such part: %@", part);
+    return [part convertPoint:NSMakePoint(NSMidX(part.bounds), NSMidY(part.bounds)) toView:nil];
+}
+static NSView *hit(NSPoint p) {
+    NSView *all = g_list.window.contentView.superview;
+    return [all hitTest:[all convertPoint:p fromView:nil]];
+}
+/// A click by way of the window, which finds the view itself. A control that tracks the mouse takes the button's release from the queue.
+static void click(NSPoint p) {
+    [NSApp postEvent:mouse(NSEventTypeLeftMouseUp, p) atStart:NO];
+    [g_list.window sendEvent:mouse(NSEventTypeLeftMouseDown, p)];
+    NSEvent *up;
+    while ((up = [NSApp nextEventMatchingMask:NSEventMaskLeftMouseUp untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES])) [g_list.window sendEvent:up];
+}
+/// `part` of the row or card `name`: "" for the empty middle of a card.
+static void clickPart(NSString *name, NSString *part, BOOL ofCard) {
+    g_selected = [name isEqualToString:@"Today"] ? @"Flagged" : @"Today"; showPlaces();
+    pumpRunLoop(0.03);
+    (void)poll();
+    CHECK(ofCard || rowOf(name) >= 0, "no row %@", name);
+    NSView *v = ofCard ? card(name) : [g_list viewAtColumn:0 row:rowOf(name) makeIfNecessary:YES];
+    [v layoutSubtreeIfNeeded];
+    NSPoint p = middle(part.length ? [v valueForKey:part] : v);
+    NSView *takes = ofCard ? v : g_list;
+    CHECK(hit(p) == takes && [takes acceptsFirstMouse:mouse(NSEventTypeLeftMouseDown, p)], "a click on the %@ of %@ goes to %@", part.length ? part : @"middle", name, hit(p));
+    click(p);
+    NSString *heard = poll(), *want = [@"select " stringByAppendingString:name];
+    CHECK([heard isEqualToString:want], "after a click on the %@ of %@ the app hears '%@'", part, name, heard);
+    CHECK(ofCard ? card(name).selected : g_list.selectedRow == rowOf(name), "a click on the %@ doesn't select %@", part, name);
+}
+static void testClicks(void) {
+    setPlaces(YES);
+    named(@"All").symbol = named(@"Travel").symbol = @"bk.working"; showPlaces();
+    pumpRunLoop(0.1);
+    // In the back as well: the click that brings the window to the front counts
+    for (int front = 0; front < 2; front++) {
+        g_key = front;
+        for (NSString *part in @[@"", @"title", @"icon", @"count"]) clickPart(@"Scheduled", part, YES);
+        for (NSString *part in @[@"title", @"pulse", @"count"]) clickPart(@"All", part, YES);
+    }
+    // AppKit selects a row only in the window in front, so g_key stays on for the rows
+    // A drag may begin on the name as well
+    CHECK(hit(middle(card(@"Today").title)) == card(@"Today"), "a drag by the name goes elsewhere");
+    for (NSString *part in @[@"textField", @"imageView", @"badgeField"]) clickPart(@"Groceries", part, NO);
+    for (NSString *part in @[@"textField", @"pulse", @"badgeField"]) clickPart(@"Travel", part, NO);
+    // Pinned rows under a heading, which testSection closed
+    setPlaces(NO);
+    [g_list expandItem:[g_list itemAtRow:0]];
+    named(@"All").symbol = @"bk.working"; showPlaces();
+    pumpRunLoop(0.1);
+    for (NSString *part in @[@"textField", @"imageView", @"badgeField"]) clickPart(@"Scheduled", part, NO);
+    for (NSString *part in @[@"textField", @"pulse", @"badgeField"]) clickPart(@"All", part, NO);
+    g_key = NO;
+    // A card that is hidden takes no click
+    setPlaces(YES);
+    NSPoint at = middle(card(@"All").title);
+    card(@"All").hidden = YES;
+    CHECK(hit(at) != card(@"All"), "a hidden card takes a click");
+    card(@"All").hidden = NO;
+    PASS("a click on the name, symbol, count or working grid selects a card, a pinned row and a row of the list");
+}
+
 /// After a drop nothing moves on: no animation is left, and the app is woken only for what it has to hear.
 static void testRest(void) {
     setPlaces(YES);
@@ -734,6 +882,8 @@ static void testRest(void) {
 
 int main(void) {
     @autoreleasepool {
+        setenv("BK_TEST_REDUCE_MOTION", "0", 1);
+        setenv("BK_TEST_FORCE_WINDOW_VISIBLE", "1", 1);
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         Method m = class_getInstanceMethod(NSView.class, @selector(beginDraggingSessionWithItems:event:source:));
@@ -762,6 +912,9 @@ int main(void) {
         testSection();
         testLimits();
         testFooter();
+        testNames();
+        testWorking();
+        testClicks();
         testRest();
         bk_window_destroy(g_win);
         printf("MAC_SIDEBAR_HOST_OK\n");

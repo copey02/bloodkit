@@ -68,6 +68,7 @@ cat > "$OUT_ABS/.gitignore" <<'EOF'
 .build/
 bk_entry_gen.blood
 .DS_Store
+/.bk-upgrade-state.json
 EOF
 
 cat > "$OUT_ABS/workspace.blood" <<EOF
