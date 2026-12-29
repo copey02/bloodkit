@@ -52,6 +52,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `d.image(path_or_url)` / `d.image_tex(tex_id)` | Async thumbnail artwork (local file or HTTP(S) URL, 512 MB disk cache) for macOS sidebar rows |
 | `d.form { f => ... }`, `d.collection(...)`, `d.virtual_list(...)`, `d.grid(...)`, `d.empty_state(...)` (also on `p`) | Any number per page, drawn in the order declared and scrolled as one; long lists and grids stay lazy anywhere on the page. Beside other blocks an empty list or grid takes no room, a Mac table fits the page's width (as the last block its stripes run to the bottom), and the page is drawn without tiles. Blocks may come and go while the page keeps its place; when none of its lists is left (another list id), it opens at its top. One empty state per page |
 | `p.grid(id, count, min_tile_w) { g => ... }` / `d.grid(...)` / `_with_selection(..., mut sel)` | Pictures with titles below, a block like the others: a hero picture, a form as heading, a grid and a list can share one page (`g.id`, `g.title`, `g.subtitle`, `g.badge`, `g.image`, `g.image_fit`, `g.selected`, `g.on_tap`, `g.on_double_tap`, `g.context_action`). `d.grid_with_selection` binds one. With a selection, on the Mac: click, `Cmd`- and `Shift`-click, arrows (with `Shift` they extend) which scroll to the tile, Select All, and Return for `on_double_tap`. `g.context_action` is a right click on the Mac and a long press on the iPhone. When the width changes, the tiles at the top of the screen stay there |
+| `p.cards(id, count, min_card_w, height) { g => ... }` / `d.cards(...)` / `cards_with_selection(..., mut sel)` | The same grid with cards of text instead of pictures, `height` points high: `g.symbol(name, tint)` at the top (`"bk.working"` is the moving grid of work under way), `g.note(text, tint)` in the corner across from it, `g.title` on up to two lines, `g.text` in the room that is left, and `g.foot` in one quiet line at the bottom. Every part may be left out. `g.id`, `g.selected`, `g.on_tap`, `g.on_double_tap` and `g.context_action` are those of `p.grid`, and so are the clicks and keys. On iOS a card grows with the text size, and with very large text fewer stand side by side |
 | `p.adaptive_collection(id, count, min_tile_w) { i => ... }` / `d.adaptive_collection(...)` | Tiles like a `grid` where two or more fit side by side, and otherwise a list whose rows have a small picture. On the iPhone and iPad it is always a list in the column beside a detail pane, so an open iPhone Duo shows tiles until a detail opens. It is chosen by the width the collection really has, before anything is shown. When it changes, the first item on screen stays, or the rows below it if it is scrolled out of sight, unless the app is scrolling somewhere else. Declare each item once: `i.index`, `i.id`, `i.title`, `i.subtitle`, `i.badge` (the value of a row), `i.image`, `i.image_tex`, `i.selected`, `i.on_tap`, `i.on_double_tap` and `i.context_action` do the same in both. `i.is_row` tells which it is, for what only `i.row` (a `Row`) or `i.tile` (a `GridItem`) can do |
 | `d.detail(id, title) { p => ... }` | Mac inspector or the secondary column of an iOS split view. Bind the path and declare a pushed page in compact width. Give both the same stable item ID to keep the scroll position through a fold |
 | `d.pushed_page(id, title) { p => ... }` | Multi-level pushed navigation page (`NavPath`). On the Mac it replaces the destination's page, title and toolbar, with a back button in the toolbar. A popped page forgets how far it was scrolled. Levels may share page, list and control ids |
@@ -284,6 +285,99 @@ app.page("chat", "Chat") { p =>
 messages, none of them changed, takes 0.6 ms instead of 4 ms on an M1 Pro.
 
 **Tests.** `rich_link_id(id, index)` and `rich_header_id(id)` name a link and a diff's header for `inp.clicked_id`.
+
+### Conversations
+
+`p.chat(id) { c => ... }` and `d.chat(...)` show a conversation, a log or an agent's work: a stream of things of any height that
+stays at its end while text arrives, over a composer. Scrolling up ends that, and a button leads back to the end. Only what is
+near the screen is drawn, and nothing at all while nothing changes.
+
+```blood
+app.page("talk", "Talk") { p =>
+    p.chat("talk") { c =>
+        for m in data.messages.view_of() {
+            if m.mine { c.user(m.id, m.text) }
+            else { c.message(m.id, .Assistant, m.text, ChatMessageOptions.new().with_streaming(!m.done).with_copy_button(m.done)) }
+            c.context_action("Branch", "arrow.triangle.branch", .Plain, .Branch(m.id.clone()))
+        }
+        if data.busy { c.working("busy", "Thinking") }
+        c.find(mut win.find, mut win.finding)
+        c.composer("draft", .Send) { b =>
+            b.text(mut win.draft, "Message")
+            b.stop(data.busy, .Stop)
+        }
+    }
+}
+```
+
+What is said, from top to bottom. Give each an id that stays the same while its text changes:
+
+| Method | Use |
+|---|---|
+| `c.user(id, body)` | A message of the user's in a bubble at the trailing edge. Markdown whose single line breaks stay |
+| `c.assistant(id, body)` | An answer in Markdown as wide as the column, with a Copy button under it and on its code |
+| `c.message(id, role, body, options)` | Either of them (`.User`, `.Assistant`) with `ChatMessageOptions.new()` then `.with_streaming(on)`, `.with_copy_button(on)`, `.with_code_copy(on)`, `.with_title(text)` for who it is from, `.with_badge(text, tint)` beside that, `.with_detail(text)` for a quiet line under it |
+| `c.aside(id, body)` | A side remark or a train of thought in smaller, quieter letters |
+| `c.error(id, text)` / `c.note(id, text)` | What went wrong, in red on a card, and what is worth knowing, on a grey one |
+| `c.divider(id, text)` | A line across the conversation with words in its middle: a date, or `"Conversation summarized"` |
+| `c.working(id, label)` | The moving grid of work under way |
+| `c.step(id, title, options) { s => ... }` | A command, a changed file or another step: a row with `ChatStepOptions.new()` then `.with_symbol(name)`, `.with_detail(text)`, `.with_status(text, tint)`, `.with_running(on)`. `if s.expanded(mut open) { ... }` lets a click open it; inside are `s.markdown`, `s.code` and `s.diff` (also `_ex`) |
+| `c.thumbnails(id, role) { t => t.picture(id, path, label, msg) }` / `c.picture(id, path, label, height, msg)` | Square pictures side by side, or one shown whole. The message can open them with `fx.show_pictures` |
+| `c.action(id, title, symbol, msg)` | A small button under the last item, such as "Try Again" |
+| `c.context_action(title, symbol, role, msg)` | A command in the menu of the last item: a right click on the Mac, a long press on iOS. On text it follows Copy |
+| `c.on_link { url => msg }` | Hands the links of all messages before this call to the app |
+| `c.empty_state(symbol, title, message)` | What stands in the middle while there are no messages |
+
+Over the composer, each only while you call it:
+
+| Method | Use |
+|---|---|
+| `c.find(mut find, mut shown)` | A bar that finds text in the items before this call, while `shown` is on: "3 of 12" or "No matches", Return and Down go on, Up goes back, Escape closes it. Set `shown` from a command on Cmd+F |
+| `c.status(symbol, text)` / `c.status_action(symbol, text, title, msg)` | One line, such as "Reconnecting", or "Editing your message" with a Cancel button |
+| `c.queued(id, text) { q => ... }` | A message that waits to be sent, with `q.edit(msg)`, `q.remove(msg)` and `q.send_now(msg)` |
+| `c.prompt(id, question) { q => ... }` | A question to the user: `q.choice(id, title, msg)` or `q.choice_ex(id, title, detail, role, msg)` for each answer, `q.answer(id, mut text, placeholder, msg)` for one in words, `q.secret(...)` for one in dots, `q.detail(text)`, `q.dismiss(title, msg)` |
+
+**The composer.** `c.composer(id, on_send) { b => ... }` grows with its text up to `b.max_lines(n)` (10), then scrolls by itself, and
+stays above the keyboard. Return sends on the Mac and Shift+Return starts a line; on iOS Return starts a line. `b.return_sends(on)`
+changes that. Clear the text in `on` once it is sent.
+
+| Method | Use |
+|---|---|
+| `b.text(mut text, placeholder)` | What is being written |
+| `b.attachment(id, name, symbol, on_remove)` / `b.attachment_picture(id, name, path, on_remove)` | A chip over the text. On the Mac `b.accepts_files(true)` sends dropped files to `app.on_file_drop` |
+| `b.button(id, symbol, label, msg)`, `b.switch(id, label, mut on)`, `b.menu(id, symbol, label) { m => ... }` | The bottom row, in the order declared. The switch and the menu are native |
+| `b.stop(busy, msg)` | A stop button beside Send while `busy` |
+| `b.alternate(title, msg)` | A second way to send, such as "Queue": Option+Return on the Mac, Shift+Return on an iPad's keyboard, and the menu of the send button |
+| `b.can_send(on)` | Whether there is something to send. Without it: a text that isn't blank, or an attachment |
+| `b.marks([words])` | Words shown in the accent colour |
+
+**Completions.** `c.on_typed { caret => msg }` tells the app where the caret is, in bytes, after each edit. Look at what stands before
+it, and describe the rows that fit. While there are any, Up and Down move among them, Return and Tab pick, and Escape sends
+`on_close`. Keep a `ChatCompletion` in `Win`, and call both after the composer:
+
+```blood
+c.on_typed { caret => .Typed(caret) }
+c.completion("names") { l =>
+    l.heading("People")
+    for n in win.names.view_of() { l.item(n.id, n.name, n.role, "person", .Pick(n.id.clone())) }
+    l.keys(mut win.choice) // after the rows
+    l.on_close(.CloseNames)
+}
+```
+
+**Good to know.**
+
+- A chat fills its page and is the only block on it. `bk dev` says so when there is another.
+- Selecting, copying and links are those of [rich text](#rich-text), also from one message into the next.
+- A closed step is found by its row only. What it shows is found while it is open.
+- `draw` describes all messages each time, and only those that changed are laid out again, as long as their layouts fit in the 1,500 a
+  window keeps. Show the last ones of a longer conversation and a way to more, such as a `c.action` under a note at the top. What is
+  read stays in its place when older ones come.
+- With very large text in a narrow column the letters stop growing where a long word would no longer fit on a line.
+
+**Tests.** `chat_part_id(id, part)` names what is clicked, for `inp.clicked_id`: `"send"`, `"stop"` and `"alternate"` of a composer,
+`"remove"` of an attachment, `"edit"`, `"remove"` and `"send"` of a queued message, `"answer"` and `"dismiss"` of a prompt, `"status"`,
+`"find"`, `"next"`, `"prev"`, `"close"` and `"jump"` of a chat. Steps, pictures, actions and answers to choose have their own ids.
 
 ### Controls backed by worker state
 
