@@ -595,3 +595,47 @@ test "dev control: classify actual plan changes, heartbeat waste and exhausted p
         assert(!effect.wasted && effect.empty_diff && !effect.msg_noop)
     }
 }
+
+fn dev_test_pickers(mut app: App<str>, mut fruit: u64, mut size: u64) {
+    app.page("p", "Pickers") { p =>
+        p.form { f =>
+            f.section("") { s =>
+                s.picker("fruit", "Fruit", mut fruit, ["Apple", "Pear", "Plum"])
+                s.segmented("size", "Size", mut size, ["S", "L"])
+            }
+        }
+    }
+}
+
+test "dev control: a picker and a segmented control take a tap, which chooses the next one" {
+    provide { BkHost } {
+        let rt = dev_test_reloaded(Vec.new())
+        let fruit = 2u64
+        let size = 0u64
+        let app = App.new<str>(dev_test_inputs(false))
+        dev_test_pickers(mut app, mut fruit, mut size)
+        let ids = Vec.new()
+        let ctx = RenderContext.new(0u64)
+        for c in app.plan.destinations[0].root_page.form_sections[0].controls {
+            let role = if c.kind == UI_CTRL_PICKER { AX_ROLE_POPUP } else { AX_ROLE_TAB }
+            ctx.hit_regions.push(dev_test_hit(c.id, role, c.label, c.options[c.u64_val], 40.0 * ids.len().to_f32()))
+            ids.push(c.id.clone())
+        }
+        let snap = dev_snapshot(rt, ctx, app.plan, false)
+        let out = dev_outline(snap.tree)
+        assert(out.contains("- combobox \"Fruit\" [ref=n") && out.contains("- tab \"Size\" [ref=n"))
+        // What the host sends for `bk act tap`, fed to the next draw
+        let next = dev_test_inputs(false)
+        let found = 0u64
+        for r in snap.routes {
+            if r.id != "fruit" && r.id != "size" { continue }
+            assert(r.verb == "tap" && r.ref.len() > 0u64 && r.enabled && r.kind == EV_NATIVE_CONTROL_CHANGED)
+            next.ctrl_evs.push(UiCtrlInputEv { id_hash: r.a, surface_id: r.d, kind: r.b, int_val: r.c.to_i64(), f32_val: 0.0, f64_val: 0.0, color_val: Color.clear() })
+            found = found + 1u64
+        }
+        assert(found == 2u64)
+        let again = App.new<str>(move next)
+        dev_test_pickers(mut again, mut fruit, mut size)
+        assert(fruit == 0u64 && size == 1u64) // the last choice goes on to the first
+    }
+}
