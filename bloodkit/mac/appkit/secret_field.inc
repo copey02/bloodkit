@@ -155,6 +155,9 @@ BK_SECRET_ONLY_REVEALED(showGuessPanel)
 - (BOOL)writeSelectionToPasteboard:(NSPasteboard *)pb types:(NSArray<NSPasteboardType> *)types {
     return _bkRevealed && [super writeSelectionToPasteboard:pb types:types];
 }
+- (BOOL)writeSelectionToPasteboard:(NSPasteboard *)pb type:(NSPasteboardType)type {
+    return _bkRevealed && [super writeSelectionToPasteboard:pb type:type];
+}
 - (id)validRequestorForSendType:(NSPasteboardType)send returnType:(NSPasteboardType)back {
     return send.length > 0u && !_bkRevealed ? nil : [super validRequestorForSendType:send returnType:back];
 }
