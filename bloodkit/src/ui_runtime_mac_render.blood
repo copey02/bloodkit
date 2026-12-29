@@ -63,6 +63,7 @@ priv fn ui_mac_key_claimed(plan: UiPlan, key_lo: str, key_hi: str, mods: u32) ->
 
 @overflow(wrap)
 priv fn ui_mac_install_menus(mut rt: UiWindowRuntime, win_handle: u64, plan: UiPlan) needs { BkHost } {
+    rt.escape_key = ui_escape_key(plan)
     // About/Hide/Quit/Help always use the app's own name from the build script / bundle, never the window title (`app.title(...)`).
     let app_name = rt.app_name.clone()
     let sig: u32 = fnv1a_u32(app_name) ^ (if plan.settings.enabled { 1u32 } else { 0u32 })
@@ -477,7 +478,8 @@ priv fn ui_mac_apply_text_poll(
     let pf = [0u32]
     let _ = BkHost.native_text_poll(handle, fid, mut pf, mut buf)
     text = bytes_to_str_lossy(buf.view_of(), len.to_u64())
-    rt.next_text_evs.push(UiTextInputEv { id_hash: fid, surface_id: owner, text: text.clone(), submitted: false, edit_rev: rev })
+    let caret = BkHost.native_text_caret(handle, fid).to_i64() - 1i64
+    rt.next_text_evs.push(UiTextInputEv { id_hash: fid, surface_id: owner, text: text.clone(), submitted: false, edit_rev: rev, caret })
     sync_rev = 0u32
     rt.needs_settle = true
 }
@@ -516,17 +518,11 @@ priv fn ui_mac_form_text(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer:
     }
     let area = c.kind == UI_CTRL_TEXT_AREA
     let opts = c.text_options
-    let fl: u32 = (if area { NTF_MULTILINE } else { NTF_PLAIN })
+    let fl: u32 = (if area { NTF_MULTILINE } else { NTF_PLAIN }) | ui_text_option_flags(c)
         | (if c.secure { NTF_SECURE } else { 0u32 })
         | (if ctx.is_light_mode { NTF_LIGHT_MODE } else { 0u32 })
         | (if c.disabled { NTF_DISABLED } else { 0u32 })
         | (if opts.docked { NTF_DOCKED } else { 0u32 })
-        | (if area && opts.plain { NTF_PLAIN | NTF_CODE } else { 0u32 })
-        | (if area { NTF_FIND_BAR } else { 0u32 })
-        | (if area && !opts.plain && !c.secure { NTF_SPELL } else { 0u32 })
-        | (if area && opts.return_sends { NTF_RETURN_SENDS } else { 0u32 })
-        | (if area && opts.alternate_return { NTF_ALTERNATE_RETURN } else { 0u32 })
-        | (if area && opts.accepts_files { NTF_ACCEPTS_FILES } else { 0u32 })
     let font_pt: f32 = if area && opts.font_size > 4.0 { opts.font_size } else { 13.0 }
     let ret_key: u32 = if area { opts.return_key } else { RET_DEFAULT }
     // NSTextField puts its text at the top and keeps 2 points free on both sides of it
@@ -534,10 +530,11 @@ priv fn ui_mac_form_text(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer:
     ctx_push_layer(mut ctx, layer)
     ctx_add_native_text_field_rev(
         mut ctx, c.id, fr, 24, fl, font_pt, 400u32, if area { TEXT_ALIGN_LEADING } else { TEXT_ALIGN_TRAILING },
-        KB_DEFAULT, ret_key, CONTENT_NONE, if area && opts.plain { AUTOCORRECT_NO } else { AUTOCORRECT_DEFAULT }, AUTOCAP_NONE, CLEAR_NEVER,
+        KB_DEFAULT, ret_key, CONTENT_NONE, if area && (opts.plain || c.secure) { AUTOCORRECT_NO } else { AUTOCORRECT_DEFAULT }, AUTOCAP_NONE, CLEAR_NEVER,
         ctx.palette.text_primary, ctx.palette.text_tertiary, ctx.palette.accent,
         text, c.placeholder, c.label, focused, true, sync_rev
     )
+    ui_note_text_marks(mut ctx, c)
     ctx_pop_layer(mut ctx)
 }
 
@@ -1730,13 +1727,27 @@ pub fn ui_mac_field_key(plan: UiPlan, is_settings_window: bool, inspector_visibl
     key
 }
 
-/// Does `fx.focus_field` and `fx.unfocus` once the frame is out: a field that came with the same update is there now, and
+/// Does one `fx.text_replace` in the field `key`, if there is one.
+pub fn ui_replace_text(handle: u64, key: str, edit: UiTextEdit) needs { BkHost } {
+    if key.len() == 0u64 { return }
+    let bytes = std.bytes.of_str(edit.text)
+    let _ = BkHost.native_text_replace(handle, fnv1a_u32(key), edit.from, edit.to, bytes.view_of())
+}
+
+/// Does `fx.focus_field`, `fx.unfocus` and `fx.text_replace` once the frame is out: a field that came with the same update is there now, and
 /// one that went with it is not.
 priv fn ui_apply_focus(mut rt: UiWindowRuntime, handle: u64, plan: UiPlan, is_settings_window: bool, inspector_visible: bool) needs { BkHost } {
     if rt.needs_settle { return } // the frame may be older than the request
     if rt.unfocus_req { ios_text_unfocus_all(handle) }
     rt.unfocus_req = false
-    if rt.focus_field_req.len() == 0u64 { return }
+    if rt.focus_field_req.len() > 0u64 { ui_mac_apply_focus_field(mut rt, handle, plan, is_settings_window, inspector_visible) }
+    for edit in rt.text_edits.view_of() {
+        ui_replace_text(handle, ui_mac_field_key(plan, is_settings_window, inspector_visible, edit.field), edit)
+    }
+    rt.text_edits.clear()
+}
+
+priv fn ui_mac_apply_focus_field(mut rt: UiWindowRuntime, handle: u64, plan: UiPlan, is_settings_window: bool, inspector_visible: bool) needs { BkHost } {
     // The Settings window about to open may have the field, and is in front then
     if !rt.want_open_settings || ui_mac_field_key(plan, true, false, rt.focus_field_req).len() == 0u64 {
         ios_text_focus(handle, ui_mac_field_key(plan, is_settings_window, inspector_visible, rt.focus_field_req))
@@ -2175,6 +2186,7 @@ priv fn ui_mac_goes_under_bar(page: UiPagePlan) -> bool { page.blocks.len() == 1
 
 /// The page's own buttons and search field in the window's toolbar.
 priv fn ui_mac_page_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, has_tint: bool, tint: Color) needs { BkHost } {
+    if ui_mac_toolbar_tabs(mut rt, ctx, mut tb, page, false) && page.toolbar.len() > 0u64 { mac_toolbar_space(mut tb) }
     ui_mac_toolbar_items(mut rt, ctx, mut tb, page, false, has_tint, tint)
     if page.has_search {
         let q = page.search_query.clone()
@@ -2193,8 +2205,29 @@ priv fn ui_mac_page_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb:
 
 priv fn ui_is_primary_item(item: UiToolbarItemPlan) -> bool { !item.is_menu && item.role is .Primary }
 
-/// The buttons before a page's search field, or those after it: Apple puts the one filled button last.
+/// The page's tabs, if it has any. `over` puts them over the inspector.
+priv fn ui_mac_toolbar_tabs(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, over: bool) -> bool needs { BkHost } {
+    let .Some(tabs) = page.tabs else { return false }
+    let native = ctx_use_mac_native_controls(ctx)
+    let faces: Vec<str> = Vec.with_capacity(tabs.options.len())
+    let chosen = 0u64
+    for i in 0..tabs.options.len() {
+        let o = tabs.options[i]
+        if o.checked { chosen = i }
+        faces.push(if native && o.symbol.len() > 0u64 { "sf:${o.symbol}|${o.label}" } else { o.label.clone() })
+    }
+    let tb_id = if !native { tabs.id.clone() } else if over { "detail/${ui_key_id(tabs.id)}" } else { ui_key_id(tabs.id) }
+    if mac_toolbar_segmented_item(mut tb, ctx, tb_id, if page.title.len() > 0u64 { page.title } else { "Tabs" }, faces.view_of(), mut chosen, false, false, over) {
+        rt.next_menu_action = tabs.options[chosen].item_id
+        rt.needs_settle = true
+    }
+    true
+}
+
+/// The buttons before a page's search field, or those after it: Apple puts the one filled button last. Those of the inspector
+/// have a `prefix`.
 priv fn ui_mac_toolbar_items(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, after_search: bool, has_tint: bool, tint: Color, prefix: str = "") needs { BkHost } {
+    let over = prefix.len() > 0u64
     for ti in 0..page.toolbar.len() {
         let item = page.toolbar[ti].clone()
         if (page.has_search && ui_is_primary_item(item)) != after_search { continue }
@@ -2205,7 +2238,7 @@ priv fn ui_mac_toolbar_items(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb
         let words = if item.symbol.len() == 0u64 { item.label.clone() } else { "" }
         if item.is_menu {
             let mb = ui_build_menu_builder(item.menu_options.view_of())
-            if mac_toolbar_menu(mut tb, ctx, tb_id, item.label, words, item.symbol, mb, true, item.disabled) is .Some(mid) {
+            if mac_toolbar_menu(mut tb, ctx, tb_id, item.label, words, item.symbol, mb, true, item.disabled, over) is .Some(mid) {
                 rt.next_menu_action = mid
                 rt.needs_settle = true
             }
@@ -2213,7 +2246,7 @@ priv fn ui_mac_toolbar_items(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb
             let primary = item.role is .Primary
             let tinted = primary && has_tint
             if mac_toolbar_item_ex(mut tb, ctx, tb_id, item.label, words, item.symbol, item.label,
-                false, primary, false, tinted, if tinted { tint } else { Color.clear() }, item.disabled) {
+                false, primary, false, tinted, if tinted { tint } else { Color.clear() }, item.disabled, over) {
                 rt.next_toolbar_action = item.action_id
                 rt.needs_settle = true
             }
@@ -2313,6 +2346,7 @@ priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPl
             }
         } else if di >= 0i64 {
             let dest = plan.destinations[di.to_u64()]
+            rt.detail_requests.note(plan.destinations.view_of(), di)
             let n = dest.pushed_pages.len()
             let form = if n > 0u64 { dest.pushed_pages[n - 1u64].form_sections.view_of() } else { dest.root_page.form_sections.view_of() }
             let adapts = (if n > 0u64 { dest.pushed_pages[n - 1u64].adaptive.len() } else { dest.root_page.adaptive.len() }) > 0u64
@@ -2321,7 +2355,7 @@ priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPl
                 ui_mac_sync_hosted_cover(mut rt, win, plan)
                 let shown: u64 = 0u64
                 for d in plan.destinations { if !d.ios_only { shown = shown + 1u64 } }
-                let want_ins = dest.has_detail && dest.reveal_detail
+                let want_ins = rt.detail_requests.wants_inspector(dest)
                 let lim = ui_mac_limits_for(rt, win, shown >= 2u64, dest)
                 let lay = ui_mac_panes(mut rt, win, shown >= 2u64, want_ins, lim)
                 if ui_canvases_ask(mut rt, form, ui_mac_form_box_w(lay.content.w, false) - 20.0, passes) { again = true }
@@ -2441,15 +2475,27 @@ pub fn ui_render_mac(
     if active_di >= 0i64 { rt.shown_pane = plan.destinations[active_di.to_u64()].root_page.pane.clone() }
     let want_sidebar = mac_dests.len() >= 2u64
     let active_dest = if active_di >= 0i64 { plan.destinations[active_di.to_u64()].clone() } else { UiDestinationPlan.empty() }
-    let want_inspector = active_di >= 0i64 && active_dest.has_detail && active_dest.reveal_detail
+    rt.detail_requests.note(plan.destinations.view_of(), active_di)
+    let want_inspector = active_di >= 0i64 && rt.detail_requests.wants_inspector(active_dest)
     let limits = ui_mac_limits_for(rt, win, want_sidebar, active_dest)
 
     let lay = ui_mac_panes(mut rt, win, want_sidebar, want_inspector, limits)
 
     // `Destination.reveal_detail`: open on frame 1, on destination switches, and when reveal turns back on.
+    // `Destination.show_detail`: open whenever the app asks again. `toggle_detail`: open or close.
     if active_di >= 0i64 && active_dest.has_detail {
         let should_open = ui_detail_reveal_should_open(rt.detail_shown_in, rt.detail_revealed, active_dest.id, active_dest.reveal_detail, active_dest.has_detail, lay.inspector_visible)
-        if should_open {
+        let is_open = lay.inspector_visible && rt.chrome.inspector_open
+        let shows = rt.detail_requests.now == active_dest.id
+        let turned = rt.detail_requests.toggle == active_dest.id && !shows
+        rt.detail_requests.done()
+        let asked = !is_open && (turned || shows)
+        if turned && is_open {
+            chrome_set_inspector_open(mut rt.chrome, false, true)
+            rt.needs_settle = true
+            lay = chrome_layout_hosted(mut rt.chrome, win)
+        }
+        if should_open || asked {
             if limits.min_w > 1.0 && limits.available_w < limits.min_w {
                 let need = limits.sidebar_w + limits.content_min_w + limits.min_w
                 if need > win.width_pt + 0.5 { BkHost.window_set_size(win.handle, need, win.height_pt); window_sync_size(mut win) }
@@ -2494,9 +2540,15 @@ pub fn ui_render_mac(
     }
     if want_inspector {
         mac_toolbar_inspector_separator(mut tb)
-        // The detail page's own buttons stand over its pane, before the button that hides it, and go when it is hidden.
-        if lay.inspector_visible {
-            ui_mac_toolbar_items(mut rt, ctx, mut tb, plan.destinations[active_di.to_u64()].detail_page, false, plan.has_tint, plan.tint, "detail/")
+        // The detail page's own tabs and buttons stand over its pane, before the button that hides it. AppKit's side gets them
+        // all the time and lets them come and go with the pane's edge (`followInspector`); drawn ones go when it is hidden.
+        if lay.inspector_visible || ctx_use_mac_native_controls(ctx) {
+            let detail = plan.destinations[active_di.to_u64()].detail_page
+            let tabs = ui_mac_toolbar_tabs(mut rt, ctx, mut tb, detail, true)
+            if tabs && detail.toolbar.len() > 0u64 { mac_toolbar_space(mut tb) }
+            ui_mac_toolbar_items(mut rt, ctx, mut tb, detail, false, plan.has_tint, plan.tint, "detail/")
+            // They stand at the pane's edge, and the button that hides it at the window's
+            if tabs || detail.toolbar.len() > 0u64 { mac_toolbar_flexible_space(mut tb) }
         }
         mac_toolbar_toggle_inspector(mut tb)
     }

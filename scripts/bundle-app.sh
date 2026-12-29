@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Package any BloodKit release binary into a native macOS .app bundle
-# Usage: scripts/bundle-app.sh <binary-path> <AppName> <bundle-id> [output-dir] [icon.icns] [accent RRGGBB[,DARK_RRGGBB]]
+# Usage: scripts/bundle-app.sh [--sign IDENTITY] <binary-path> <AppName> <bundle-id> [output-dir] [icon.icns] [accent RRGGBB[,DARK_RRGGBB]]
+# Without --sign or CODESIGN_IDENTITY it is signed with the first valid Developer ID Application or Apple Development
+# certificate, and ad hoc if there is none, if it can't sign, or with BK_SIGN_ADHOC=1.
 set -euo pipefail
 
+SIGN_WITH=""
+if [[ "${1:-}" == --sign && -n "${2:-}" ]]; then SIGN_WITH="$2"; shift 2; fi
 if [[ $# -lt 3 ]]; then
-  echo "Usage: $0 <binary-path> <AppName> <bundle-id> [output-dir] [icon.icns] [accent RRGGBB[,DARK_RRGGBB]]" >&2
+  echo "Usage: $0 [--sign IDENTITY] <binary-path> <AppName> <bundle-id> [output-dir] [icon.icns] [accent RRGGBB[,DARK_RRGGBB]]" >&2
   exit 1
 fi
 
@@ -108,13 +112,8 @@ if [[ -n "$ACCENT" ]]; then
   "$(dirname "$0")/accent-color.sh" "$ACCENT" macosx "$MACOS_MIN" "$RES_DIR" "$CONTENTS/Info.plist"
 fi
 
-# Ad-hoc sign so macOS Gatekeeper / local launch & Accessibility permissions work cleanly
 plutil -lint -s "$CONTENTS/Info.plist"
-if [[ -n "$MAC_ENTITLEMENTS" ]]; then
-  codesign --force --sign - --entitlements "$MAC_ENTITLEMENTS" "$APP_BUNDLE"
-else
-  codesign --force --sign - "$APP_BUNDLE"
-fi
+bk_sign_mac_app "$APP_BUNDLE" "$MAC_ENTITLEMENTS" "$SIGN_WITH"
 
 SIZE_KB=$(du -sk "$APP_BUNDLE" | awk '{print $1}')
 echo "ok: bundled $APP_BUNDLE (${SIZE_KB} KB)"

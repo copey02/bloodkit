@@ -4,6 +4,7 @@
 # resizes, adds and removes rows, and lets the app scroll to a row in every way. No line may move under the reader.
 #   ./scripts/test-mac-varied-rows.sh [--shots DIR]     --shots keeps a picture of the window at each stage
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 test_harness_init bk_varied_rows
 if [[ "${1:-}" == "--shots" ]]; then mkdir -p "$2"; export BK_VARIED_SHOTS="$(cd "$2" && pwd)"; fi

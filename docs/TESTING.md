@@ -234,6 +234,7 @@ python3 scripts/test-gauntlet-p0-cli.py
 ./scripts/test-mac-empty-state.sh        # Long empty-state text, list headers, and VoiceOver headings
 ./scripts/test-mac-sidebar-interactive.sh # Pinned cards, folders and drags in the sidebar, and an app that uses them. Also in CI
 ./scripts/test-mac-toolbar.sh            # Toolbar buttons with and without a symbol
+./scripts/test-mac-signing.sh            # Which certificate a Mac build is signed with, and the way back to none. Also in CI
 ./scripts/test-mac-file-drop.sh          # File drops reach the receiving Mac window in pasteboard order. Also in CI
 ./scripts/test-mac-notice.sh             # Notices above the player bar, their action and outline. Also in CI
 
@@ -241,6 +242,7 @@ python3 scripts/test-gauntlet-p0-cli.py
 ./scripts/test-player.sh               # Artwork, buttons, and scrubbing (Mac needs cua-driver)
 ./scripts/test-worker.sh               # 100,000 messages per batch, in order and exactly once
 ./scripts/test-together.sh             # Navigation, controls, dragging, Undo, and a worker
+./scripts/test-pidesk-s2.sh            # Detail on request, tabs over the inspector as it slides, bare and secret areas, lists while typing, pictures, notifications. Also in CI
 
 ./scripts/test-now-playing.sh          # The iPhone's full player, with UIKit on this Mac
 ./scripts/test-ios-sidebar-interactive.sh # The iPad's sidebar with pinned cards, folders and drags. --udid runs it on a simulator. Also in CI

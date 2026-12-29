@@ -5,6 +5,7 @@
 #   ./scripts/test-worker.sh          the Mac app, in the background
 #   ./scripts/test-worker.sh --ios    the iPhone host on this Mac (Mac Catalyst), also while the app is in the background
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_DIR="$(mktemp -d /tmp/bk_worker.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -78,5 +79,7 @@ xcrun --sdk macosx clang -target arm64-apple-macos14.0 -fobjc-arc -O2 -Wall -Wex
     -framework Cocoa -framework QuartzCore -o "$WS/harness.dylib"
 BK_TEST_BYE="$WS/bye.txt" DYLD_INSERT_LIBRARIES="$WS/harness.dylib" "$WS/out/WorkTest.app/Contents/MacOS/WorkTest" --bk-background 2>&1 | tee "$WS/log.txt"
 grep -q '^WORKER_PASS' "$WS/log.txt" || exit 1
-[[ "$(cat "$WS/bye.txt" 2>/dev/null)" == bye ]] || { echo "BAD  the app did not wait for its worker when it quit"; exit 1; }
-echo "ok   the app quit after its worker had finished"
+for lane in "" stream lookups; do
+    [[ "$(cat "$WS/bye.txt$lane" 2>/dev/null)" == bye ]] || { echo "BAD  the app did not wait for the worker of lane '$lane' when it quit"; exit 1; }
+done
+echo "ok   the app quit after the workers of all lanes had finished"

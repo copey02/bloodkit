@@ -6,6 +6,7 @@
 #   (4) the same in a real draw/on app: Undo in a field, then fx.undo once the field has lost the focus
 #   (5) Escape answers an alert, an action sheet and a prompt with the cancel button, whatever its name
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 test_harness_init bk_undo_mac
 

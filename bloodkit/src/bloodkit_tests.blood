@@ -8108,10 +8108,36 @@ test "a_workers_messages_keep_their_order_and_end_with_the_app" {
             assert(w.next() is .None)
             w.send("nobody is left to read this")
         })
+        // A lane is made by its first message, and the worker of each gets only its own jobs, in order
+        let (main3, worker3) = work_open<str>()
+        assert(work_give_on<str>(main3, "", "plain") == 0u64)
+        let stream = work_give_on<str>(main3, "stream", "one")
+        let lookups = work_give_on<str>(main3, "lookups", "two")
+        assert(stream != 0u64 && lookups != 0u64 && stream != lookups)
+        assert(work_give_on<str>(main3, "stream", "three") == 0u64)
+        work_close<str>(main3)
+        // The lane that was made last answers first: it waits for no other
+        work_body<str>(lookups, { w => w.send("${w.lane()}: ${w.next() ?? "none"}, ${w.next() ?? "none"}") })
+        work_body<str>(stream, { w =>
+            assert(w.lane() == "stream" && (w.next() ?? "") == "one" && (w.next() ?? "") == "three" && w.next() is .None)
+        })
+        work_body<str>(worker3, { w => assert(w.lane() == "" && (w.next() ?? "") == "plain" && w.next() is .None) })
+        assert(work_give_on<str>(0u64, "stream", "an app without a worker") == 0u64)
+        // The app's end stays open here, to read what a lane sent
+        let (main4, worker4) = work_open<str>()
+        let side = work_give_on<str>(main4, "side", "job")
+        work_body<str>(side, { w => w.send("${w.lane()} did ${w.next() ?? "none"}") })
+        assert((work_take<str>(main4) ?? "") == "side did job")
+        assert(work_give_on<str>(main4, "side", "its worker has returned") == 0u64)
+        work_close<str>(main4)
+        work_body<str>(worker4, { w => assert(w.next() is .None) })
+
         // `fx.work` is one more effect with a message of its own
         let fx = Effects.new<str>()
         fx.work("job")
         assert(fx.cmds.len() == 1u64 && fx.cmds[0].kind == UI_FX_WORK && fx.msgs[fx.cmds[0].msg_idx_a.to_u64()] == "job")
+        fx.work_on("uploads", "file")
+        assert(fx.cmds[0].a == "" && fx.cmds[1].kind == UI_FX_WORK && fx.cmds[1].a == "uploads" && fx.msgs[fx.cmds[1].msg_idx_a.to_u64()] == "file")
     }
 }
 

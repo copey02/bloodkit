@@ -304,10 +304,11 @@
 
     // Handle programmatic Primary <-> Secondary transitions in compact (collapsed) mode
     BOOL wantSec = (cfg->flags & BK_ISPLIT_SHOW_SECONDARY) != 0u;
+    BOOL reveal = wantSec && (cfg->flags & BK_ISPLIT_REVEAL_SECONDARY) != 0u;
     if (svc.isCollapsed) {
         // What was popped comes back as a new page, once there is one.
         BOOL waits = [self mustWait:holder.primaryNav toShow:wantSec ? 2u : 1u of:wantSec ? 1u : 2u] || (wantSec && holder.secondaryPopped);
-        if (!holder.hasLastShowSecondary || (wantSec != holder.lastShowSecondary && !waits)) {
+        if (!holder.hasLastShowSecondary || ((wantSec != holder.lastShowSecondary || reveal) && !waits)) {
             if (!wantSec && holder.hasLastShowSecondary) holder.secondaryPopped = YES;
             holder.hasLastShowSecondary = YES;
             holder.lastShowSecondary = wantSec;
@@ -333,6 +334,15 @@
     } else {
         holder.hasLastShowSecondary = YES;
         holder.lastShowSecondary = wantSec;
+        BOOL toggles = !reveal && (cfg->flags & BK_ISPLIT_TOGGLE_PRIMARY) != 0u;
+        if (reveal || toggles) {
+            __weak UISplitViewController *weakSvc = svc;
+            bk_after_frame(^{
+                UISplitViewControllerDisplayMode m = weakSvc.displayMode;
+                if (m == UISplitViewControllerDisplayModeOneOverSecondary) [weakSvc hideColumn:UISplitViewControllerColumnPrimary];
+                else if (toggles && m == UISplitViewControllerDisplayModeSecondaryOnly) [weakSvc showColumn:UISplitViewControllerColumnPrimary];
+            });
+        }
     }
 
     [self reattachCanvasToActiveContainer];

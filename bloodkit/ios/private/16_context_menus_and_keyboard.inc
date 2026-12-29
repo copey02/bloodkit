@@ -934,7 +934,7 @@ void bk_ios_commands_sync(uint64_t handle, const BkIOSCommand *commands, size_t 
         NSString *title = bk_hosted_str(strings, len, c.title_off, c.title_len);
         NSString *key = bk_hosted_str(strings, len, c.key_off, c.key_len);
         NSString *group = bk_hosted_str(strings, len, c.group_off, c.group_len);
-        if ([key isEqual:@"Escape"]) key = UIKeyInputEscape;
+        if ([@[@"escape", @"esc"] containsObject:key.lowercaseString]) key = UIKeyInputEscape;
         UIKeyModifierFlags mods = bk_key_mods(c.mods);
         NSArray *claim = @[key.lowercaseString, @(mods)];
         if (!title.length || (key.length && [claims containsObject:claim])) continue;

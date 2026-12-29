@@ -10,6 +10,7 @@
 #       --covered     tests this test: a window of its own covers the list all the time, which must end with SKIPPED
 #       --in-the-way  the same window stays where the list's opened: the list's moves aside, and all is checked
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 REF=""
 while [[ $# -gt 0 ]]; do

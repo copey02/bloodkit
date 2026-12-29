@@ -41,6 +41,7 @@
     [self.splitMgr slide:^{ [super toggleSidebar:sender]; }];
 }
 - (IBAction)toggleInspector:(id)sender {
+    [self.splitMgr holdInspectorWidth];
     [self.splitMgr slide:^{ [super toggleInspector:sender]; }];
 }
 @end
@@ -65,6 +66,7 @@
     BOOL _paneChangeWaits;   // a pane is to come or go once the slide has ended
     BOOL _inspectorWanted;   // open or hidden, for an inspector that is not there yet
     float _sidebarW, _inspectorW;          // as the person left them, 0 when not known
+    CGFloat _inspectorLeast;               // the inspector's own least width, while it is held at `_inspectorW`
     float _sidebarInitW, _inspectorInitW;  // the app's widths at that time
     NSData *_lastCfgBytes;
     NSData *_lastStrBytes;
@@ -97,6 +99,7 @@
     _splitVC = nil;
     _rootVC = nil;
     _slides = 0;
+    _inspectorLeast = 0.0;
     _paneChangeWaits = NO;
 }
 
@@ -115,8 +118,31 @@
         BKMacHostedSplitManager *me = weakSelf;
         if (!me || me->_slides == 0) return;
         me->_slides--;
+        if (me->_slides == 0) [me letGoOfInspectorWidth];
         if (me->_slides == 0 && me->_paneChangeWaits) [me->_canvas requestDisplayLinkWake:YES];
     }];
+}
+
+/// AppKit forgets how wide an inspector was when it is turned round on its way in, and opens it as narrow as may be the next
+/// time. So it opens with the width the person left as its least one.
+- (void)holdInspectorWidth {
+    if (!_inspectorItem.isCollapsed || _inspectorLeast > 0.0) return;
+    CGFloat side = _sidebarItem && !_sidebarItem.isCollapsed ? _sidebarItem.viewController.view.bounds.size.width : 0.0;
+    CGFloat room = _splitVC.view.bounds.size.width - side - _contentItem.minimumThickness;
+    if (_inspectorW <= _inspectorItem.minimumThickness || _inspectorW > room) return;
+    _inspectorLeast = _inspectorItem.minimumThickness;
+    _inspectorItem.minimumThickness = _inspectorW;
+}
+
+- (void)letGoOfInspectorWidth {
+    if (_inspectorLeast <= 0.0) return;
+    CGFloat held = _inspectorItem.minimumThickness;
+    _inspectorItem.minimumThickness = _inspectorLeast;
+    _inspectorLeast = 0.0;
+    if (_inspectorItem.isCollapsed) return;
+    // Without this it would go back to what AppKit remembers
+    NSSplitView *sv = _splitVC.splitView;
+    [sv setPosition:sv.bounds.size.width - held ofDividerAtIndex:(NSInteger)[_splitVC.splitViewItems indexOfObject:_inspectorItem] - 1];
 }
 
 - (BOOL)isSliding { return _slides > 0 && CACurrentMediaTime() < _slideDeadline; }
@@ -126,6 +152,7 @@
     _lastMotionTime = CACurrentMediaTime();
     // The step itself draws; waking the app's loop as well would draw the same frame twice and run out of drawables.
     [_canvas requestDisplayLinkWake:NO];
+    [_canvas toolbarFollowsInspector];
     [_canvas drawMovedPanesInThisTransaction];
 }
 
@@ -376,7 +403,8 @@
             _contentItem.minimumThickness = ctMin;
         }
         if (_inspectorItem) {
-            if (fabs(_inspectorItem.minimumThickness - inMin) > 0.5) _inspectorItem.minimumThickness = inMin;
+            if (_inspectorLeast > 0.0) _inspectorLeast = inMin;
+            else if (fabs(_inspectorItem.minimumThickness - inMin) > 0.5) _inspectorItem.minimumThickness = inMin;
             if (fabs(_inspectorItem.maximumThickness - inMax) > 0.5) _inspectorItem.maximumThickness = inMax;
             if (@available(macOS 11.0, *)) {
                 if (_inspectorItem.allowsFullHeightLayout != wantInspFullH) {
@@ -402,6 +430,18 @@
         }
     }
     return [_canvas convertRect:v.bounds fromView:v];
+}
+
+/// How much of the inspector is in the window right now, also in the middle of a slide.
+- (CGFloat)inspectorShown {
+    NSView *v = _active ? _inspectorItem.viewController.view : nil;
+    if (!v.window || v.isHiddenOrHasHiddenAncestor) return 0.0;
+    return fmax(0.0, v.window.contentView.bounds.size.width - NSMinX([v convertRect:v.bounds toView:nil]));
+}
+
+/// How wide the inspector is when it is open. AppKit moves it out of the window whole, or before macOS 26 makes it narrower.
+- (CGFloat)inspectorWidth {
+    return _active ? fmax(_inspectorItem.viewController.view.bounds.size.width, _inspectorItem.minimumThickness) : 0.0;
 }
 
 - (void)readLayout:(BkMacSplitLayout *)outLayout {

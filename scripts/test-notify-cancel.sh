@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check that a cancelled or replaced reminder never arrives, also while the system has yet to answer about
-# permission. The notification center is an in-memory fake, so Apple's is never touched.
+# permission, and that a click, a button and a reply open the right URL. The notification center is an in-memory fake, so Apple's is never touched.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dir="$(mktemp -d /tmp/bk_notify_cancel.XXXXXX)"
@@ -21,6 +21,8 @@ cat > bloodkit/mac/fake_notify.h <<'OBJC'
 @property(strong) NSMutableArray<void (^)(BOOL, NSError *)> *prompts;
 @property(strong) NSMutableDictionary<NSString *, UNNotificationRequest *> *pending;
 @property(copy) dispatch_block_t onLookup, onAdd;
+@property(strong) NSSet<UNNotificationCategory *> *categories;
+@property(strong) id delegate;
 @end
 @implementation FakeCenter
 + (instancetype)currentNotificationCenter {
@@ -64,6 +66,10 @@ cat > bloodkit/mac/fake_notify.h <<'OBJC'
     [_pending removeObjectsForKeys:keys];
 }
 - (void)removeAllPendingNotificationRequests { [_pending removeAllObjects]; }
+- (void)removeDeliveredNotificationsWithIdentifiers:(NSArray<NSString *> *)keys { (void)keys; }
+- (void)removeAllDeliveredNotifications {}
+- (void)getNotificationCategoriesWithCompletionHandler:(void (^)(NSSet<UNNotificationCategory *> *))handler { handler(_categories ?: [NSSet set]); }
+- (void)setNotificationCategories:(NSSet<UNNotificationCategory *> *)categories { _categories = categories; }
 - (void)setBadgeCount:(NSInteger)count withCompletionHandler:(void (^)(NSError *))handler { (void)count; (void)handler; }
 @end
 #define UNUserNotificationCenter FakeCenter
@@ -302,6 +308,122 @@ static void invalidText(void) {
     expect("title that is not UTF-8", @"", @"");
 }
 
+// What the system hands over when the user answers a notification.
+@interface FakeNotification : NSObject
+@property UNNotificationRequest *request;
+@property NSDate *date;
+@end
+@implementation FakeNotification
+@end
+@interface FakeResponse : NSObject
+@property FakeNotification *notification;
+@property NSString *actionIdentifier;
+@end
+@implementation FakeResponse
+@end
+@interface FakeReply : FakeResponse
+@property NSString *userText;
+@end
+@implementation FakeReply
+@end
+
+static uint32_t openWith(const char *key, const char *url, double after, uint32_t flags, const BkNotifyAction *actions, size_t count, const char *strings) {
+    return bk_notify_open(window, 1, (const uint8_t *)key, strlen(key), (const uint8_t *)"Done", 4, (const uint8_t *)"body", 4,
+                          (const uint8_t *)url, strlen(url), after, flags, actions, count, (const uint8_t *)strings, strlen(strings));
+}
+/// The user picks `action`, or types `text`. Returns the URLs the app gets.
+static NSString *answer(UNNotificationRequest *request, NSString *action, NSString *text) {
+    static double date;
+    FakeResponse *r = text ? [FakeReply new] : [FakeResponse new];
+    if (text) ((FakeReply *)r).userText = text;
+    r.actionIdentifier = action;
+    r.notification = [FakeNotification new];
+    r.notification.request = request;
+    r.notification.date = [NSDate dateWithTimeIntervalSince1970:++date];
+#if TARGET_OS_MACCATALYST
+    g_primary_handle = window;
+    id delegate = [BKIOSNotificationDelegate new];
+#else
+    id delegate = [BKNotificationDelegate new];
+#endif
+    __block BOOL done = NO;
+    [delegate userNotificationCenter:(id)center didReceiveNotificationResponse:(id)r withCompletionHandler:^{ done = YES; }];
+    while (!done) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, true);
+    NSMutableArray *urls = [NSMutableArray new];
+    for (BkEvent e; bk_app_drain_events(&e, 1);) {
+        if (e.kind != BK_EV_OPEN_URL) continue;
+        uint8_t text8[1024];
+        uint32_t n = bk_event_text_copy(window, e.text_off, e.text_len, text8, sizeof(text8));
+        [urls addObject:[[NSString alloc] initWithBytes:text8 length:n encoding:NSUTF8StringEncoding] ?: @"nil"];
+    }
+    return [urls componentsJoinedByString:@" "];
+}
+static void opens(const char *name, UNNotificationRequest *request, NSString *action, NSString *text, NSString *want) {
+    NSString *got = answer(request, action, text);
+    check(name, [got isEqual:want], got);
+}
+static UNNotificationPresentationOptions shown(UNNotificationRequest *request) {
+    FakeNotification *n = [FakeNotification new];
+    n.request = request;
+    return bk_notify_presentation((UNNotification *)(id)n);
+}
+
+static void opened(void) {
+    openWith("demo://run/7", "demo://run/7", 0.0, 0, NULL, 0, "");
+    openWith("demo://run/7", "demo://run/7", 0.0, BK_NOTIFY_IS_QUIET, NULL, 0, "");
+    settings(0, ALLOWED);
+    settings(0, ALLOWED);
+    check("one URL, one notification", center.pending.count == 1, @(center.pending.count).stringValue);
+    UNNotificationRequest *run = center.pending[@"demo://run/7"];
+    check("at once, and without buttons", !run.trigger && !run.content.categoryIdentifier.length, run.trigger.description ?: @"no trigger");
+    check("a quiet one doesn't show in front", shown(run) == UNNotificationPresentationOptionNone, @(shown(run)).stringValue);
+    opens("a click", run, UNNotificationDefaultActionIdentifier, nil, @"demo://run/7");
+    opens("closing it", run, UNNotificationDismissActionIdentifier, nil, @"");
+    expect("open", @"Done", @"");
+
+    openWith("tea", "demo://tea", 180.0, 0, NULL, 0, "");
+    settings(0, UNASKED);
+    prompt(0, YES);
+    UNNotificationRequest *tea = center.pending[@"tea"];
+    double due = ((UNTimeIntervalNotificationTrigger *)tea.trigger).timeInterval;
+    check("a scheduled one", due > 170.0 && due <= 180.0 && (shown(tea) & UNNotificationPresentationOptionBanner), @(due).stringValue);
+    opens("a click on it", tea, UNNotificationDefaultActionIdentifier, nil, @"demo://tea");
+    expect("schedule open", @"Done", @""); // the answer about permission went with the URL
+
+    // Stop | demo://stop, Reply | demo://say?id=7 | Message, Later
+    const char *strings = "Stopdemo://stopReplydemo://say?id=7MessageLater";
+    BkNotifyAction three[] = {
+        {.flags = BK_NOTIFY_ACTION_DESTRUCTIVE | BK_NOTIFY_ACTION_OPENS_APP, .title_len = 4, .url_off = 4, .url_len = 11},
+        {.flags = BK_NOTIFY_ACTION_REPLY, .title_off = 15, .title_len = 5, .url_off = 20, .url_len = 15, .hint_off = 35, .hint_len = 7},
+        {.title_off = 42, .title_len = 5},
+    };
+    center.categories = [NSSet setWithObject:[UNNotificationCategory categoryWithIdentifier:@"app's own" actions:@[] intentIdentifiers:@[] options:0]];
+    openWith("ask", "demo://ask", 0.0, 0, three, 3, strings);
+    openWith("ask 2", "demo://ask/2", 0.0, 0, three, 3, strings);
+    openWith("ask 3", "demo://ask/3", 0.0, 0, three + 2, 1, strings);
+    for (int i = 0; i < 3; i++) settings(0, ALLOWED);
+    UNNotificationRequest *ask = center.pending[@"ask"];
+    check("the same buttons share a category, and others stay", center.categories.count == 3 &&
+          [ask.content.categoryIdentifier isEqual:center.pending[@"ask 2"].content.categoryIdentifier], @(center.categories.count).stringValue);
+    UNNotificationCategory *category = nil;
+    for (UNNotificationCategory *c in center.categories) if ([c.identifier isEqual:ask.content.categoryIdentifier]) category = c;
+    UNTextInputNotificationAction *reply = (id)category.actions[1];
+    check("the buttons", category.actions.count == 3 && [category.actions[0].title isEqual:@"Stop"] &&
+          category.actions[0].options == (UNNotificationActionOptionDestructive | UNNotificationActionOptionForeground) &&
+          [reply isKindOfClass:UNTextInputNotificationAction.class] && [reply.textInputPlaceholder isEqual:@"Message"] &&
+          ![category.actions[2] isKindOfClass:UNTextInputNotificationAction.class], category.actions.description);
+    opens("a button", ask, category.actions[0].identifier, nil, @"demo://stop");
+    opens("a reply", ask, reply.identifier, @"a&b = c+d #1\nü", @"demo://say?id=7&reply=a%26b%20%3D%20c%2Bd%20%231%0A%C3%BC");
+    opens("a button without a URL", ask, category.actions[2].identifier, nil, @"demo://ask");
+    expect("buttons", @"Done Done Done", @"");
+
+    openWith("file", "file:///etc/passwd", 0.0, 0, NULL, 0, "");
+    settings(0, ALLOWED);
+    NSString *got = answer(center.pending[@"file"], UNNotificationDefaultActionIdentifier, nil);
+    check("no file is opened", ![got containsString:@"file:"], got);
+    expect("file", @"Done", @"");
+}
+
 int main(void) {
     @autoreleasepool {
         center = [FakeCenter currentNotificationCenter];
@@ -313,6 +435,7 @@ int main(void) {
         refused();
         thrown();
         invalidText();
+        opened();
         printf("%s\n", failures ? "NOTIFY_CANCEL_FAIL " HOST : "NOTIFY_CANCEL_PASS " HOST);
         return failures != 0;
     }

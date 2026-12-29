@@ -99,6 +99,20 @@ static void run(void) {
     __block int b = 0;
     step(0.0, ^{ b = [[title() componentsSeparatedByString:@"mine="].lastObject intValue]; });
     check(b == a + 1, [NSString stringWithFormat:@"the window with its own state got the message (%d, then %d)", a, b]);
+
+    // A lane that waits for a slow request holds up its own next job and no other lane
+    double t0 = CACurrentMediaTime();
+    command("hold");
+    for (int i = 0; i < 400 && ![t containsString:@"stream=stream_holds"]; i++) step(0.005, ^{ t = title(); });
+    command("queue");
+    step(0.2, ^{});  // commands of one frame would be taken as one
+    arrives("lookup", "another lane while the first holds");
+    arrives("default", "the lane without a name while the first holds");
+    step(0.0, ^{ t = title(); });
+    check([t containsString:@"stream=stream_holds"] && CACurrentMediaTime() - t0 < 3.5, [@"and the first still holds: " stringByAppendingString:t]);
+    for (int i = 0; i < 200 && ![t containsString:@"said=queue "]; i++) step(0.05, ^{ t = title(); });
+    check([t containsString:@"said=queue "] && [t containsString:@"stream=stream_done"] && CACurrentMediaTime() - t0 > 3.9,
+          [@"its next job came after it: " stringByAppendingString:t]);
     printf("%s\n", g_bad == 0 ? "WORKER_PASS" : "WORKER_FAIL");
     fflush(stdout);
     command("quit");

@@ -16,6 +16,7 @@
 #     resume  Quit with two windows, and both are back at the next launch
 #   ./scripts/test-r3-p2-mac-power-craft.sh [host|app]
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 PART="${1:-all}"
 case "$PART" in all|host|app) ;; *) echo "unknown part: $PART" >&2; exit 2 ;; esac

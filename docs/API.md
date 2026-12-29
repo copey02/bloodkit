@@ -43,7 +43,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `app.wake_message(key)` / `app.wake_messages(key)` / `app.wake_tag(tag)` | Read FIFO payloads posted by `fx.post_wake` or background threads (`bk_post_user_message` / `post_wake`), in the order they were posted. A flood of them is handled over several frames, so the window stays quick; `wake_message` and `wake_tag` return the last one of the frame |
 | `app.scrolled_away(list_id)` | The user has scrolled this list since the app last did, so `fx.follow_row` leaves it alone: time for a "Back to Now" button |
 | `app.is_online() -> bool` / `app.is_on_cellular() -> bool` | The current network path is satisfied / uses cellular. An expensive Wi-Fi hotspot alone does not count as cellular. A path cannot guarantee a server will respond. Both the initial and headless defaults are online and non-cellular. Tests can set `UiFrameInputs.is_online` and `.is_on_cellular`. |
-| `app.on_open_url { url => .Open(url.clone()) }` | Map each URL the OS delivered at launch or while running to a message, in delivery order, including duplicates. Register the scheme in the app bundle and validate incoming URLs. Only the first draw sees them. Tests can push strings into `UiFrameInputs.opened_urls`. |
+| `app.on_open_url { url => .Open(url.clone()) }` | Map each URL the OS delivered at launch or while running to a message, in delivery order, including duplicates. Register the scheme in the app bundle and validate incoming URLs. Only the first draw sees them. Tests can push strings into `UiFrameInputs.opened_urls`. A press on a notification of `fx.notify_open` arrives here too. |
 | `app.is_mac()` / `app.is_ios()` / `app.is_compact()` / `app.is_split()` / `app.is_light_mode()` | Query the platform, size class and appearance. In regular width, `is_split()` reflects the previous iOS layout with a detail column. It is false on Mac |
 | `app.diff_without_color()` | Differentiate Without Color is on: tell a status by a symbol or a word too, not by color alone |
 | `app.page(id, title) { p => ... }` | Single-page app shorthand (no tabs/sidebar) |
@@ -69,6 +69,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `app.tab_bar_shrinks()` | On iOS 26 and later with at least two iOS-visible destinations, ask UIKit to minimize the tab bar on scroll down |
 | `p.toolbar_button(id, label, sym, role, msg)` / `p.toolbar_button_disabled(...)` (also on `d`) | Native toolbar or navigation bar button (`.Plain`, `.Primary`, `.Destructive`). Use `.Plain` for Add. Reserve `.Primary` for a confirmation such as Done, at most once per page. On macOS 26 and later it gets a prominent background in `app.tint` or the system accent. |
 | `p.toolbar_menu(id, label, sym) { m => m.option(lbl, checked, msg) }` | Native pull-down `UIMenu` / `NSMenu` (`m.option_ex`, `m.submenu_option_ex`, `m.separator`) |
+| `p.tabs(id, symbols, labels, mut selected)` / `p.tabs_changed(id, symbols, labels, selected) { to => .Tab(to) }` (also on `d`) | Tabs for a page that shows one of several things, such as an inspector: an SF Symbol for each, its name in `labels` for VoiceOver and the pointer, and the chosen index (`u64`), bound or sent as a message. On the Mac a detail page's tabs stand in the toolbar over the inspector and, like its toolbar buttons, are cut off and fade with the pane's edge while it slides. On iPhone and iPad they are a segmented control in place of the navigation bar's title |
 | `p.back_title(title)` | Optional back-button label (empty = iOS 27 chevron-only default). The Mac button is always a chevron; there it is the button's name and tooltip |
 | `p.empty_state(sym, title, sub, btn_lbl, msg)` / `p.empty_state_plain(...)` (also on `d`) | Centered empty state with optional action pill |
 | `p.no_results(sym, title, sub)` | A search or filter that found nothing |
@@ -77,6 +78,8 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `d.folder(mut expanded)` / `d.parent(folder_id)` / `d.icon_tint(tint)` | A folder in the sidebar, a destination inside one, and the color of a sidebar symbol |
 | `app.on_sidebar_move { id, target => .Msg(..) }` / `app.sidebar_nesting(on)` / `d.draggable(on)` / `d.accepts_nest(on)` | Drag sidebar items to reorder, pin, unpin and nest them |
 | `app.sidebar_unpin_label(label)` / `app.sidebar_footer(id, label, symbol, .Msg)` | The words on the place that unpins a card, and a button at the bottom of the sidebar |
+| `d.show_detail(count)` | Opens the detail when `count` (`u64`) differs from the last frame's, for a button or shortcut that shows something there: count up in `on`. The Mac's inspector opens even after the user closed it, and on iPad a list that covers the detail slides away. While `count` stays the same the user opens and closes it as they like |
+| `d.toggle_detail(count)` | The same for a button or shortcut that opens and closes: a new `count` opens a closed detail and closes an open one, also halfway through a slide. The first count does nothing, nor does one that changes while another destination is shown, and a new `show_detail` in the same frame wins. On iPad and an open iPhone Duo the detail is always there: a hidden list comes over it, one that lies over it goes away, and beside each other both stay. On iPhone the detail is a page of its own, so nothing happens |
 | `m.submenu_option(submenu, label, checked, msg)` | Adjacent options with one `submenu` title form a child menu |
 | `app.settings_window(title, w, h) { p => ... }` | Singleton native macOS `Cmd+,` Settings window; `w` x `h` is the page, below the title bar |
 
@@ -207,6 +210,7 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `s.stepper(id, label, mut val, min, max, step)` | Hosted `UIStepper` / `NSStepper` |
 | `s.slider(id, label, mut val, min, max)` | Hosted `UISlider` / `NSSlider` |
 | `s.text_field(id, label, mut text, placeholder)` / `s.text_field_secure(...)` | Hosted `UITextField` / `NSTextField` (IME safe) |
+| `s.text_field_escapes(id, label, mut text, placeholder)` | A field that passes Escape on to the page, such as the one of a find bar. It runs the app's command on Escape (`app.shortcut("escape", 0u32, ...)`, also `shortcut_when_not_typing`), or else goes back a page |
 | `s.text_field_submit(id, label, mut text, placeholder, move on_submit)` | Bind a single-line field (all four text arguments are `str`). Return updates the binding before sending `on_submit` (`Msg`). Read the submitted text from state in `on` |
 | `s.text_area(id, label, mut text, height)` | Hosted `UITextView` / `NSTextView` |
 | `s.button(id, label, msg)` / `s.destructive_button(id, label, msg)` | Standard / destructive action row: red on iOS; on the Mac a plain push button, as SwiftUI's |
@@ -218,6 +222,11 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `s.error(id, text)` | An error in red that belongs to no single field, such as a failed save. VoiceOver finds it with the Errors rotor |
 | `s.date_picker_calendar(id, label, mut epoch_s)` | A whole month, inline |
 | `s.text_area_ex(id, label, mut text, h, options)` / `s.text_area_submit(...)` | `TextAreaOptions.new()` then `.with_return_sends`, `.with_return_key`, `.with_alternate_return`, `.with_font_size`, `.with_plain`, `.with_accepts_files`, `.with_docked` (Mac only, for an area over a list that should stay still on focus). They chain: `TextAreaOptions.new().with_plain(true).with_font_size(15.0)` |
+| `TextAreaOptions` `.with_bare(on)` / `.with_escapes(on)` | No background and no find bar, for an area the page draws around; spell check, autocorrect and smart quotes stay, unlike with `.with_plain` / Escape as in `text_field_escapes` |
+| `TextAreaOptions` `.with_secret(on)` / `.with_revealed(on)` | For a key or token of several lines: dots, the typed character for a second, and an eye button that shows the text in a monospaced font. While it is hidden it can't be copied, VoiceOver reads dots and other Mac apps don't get the keys. It is never kept as a draft. `with_revealed` shows or hides it from the app |
+| `TextAreaOptions` `.with_lists(on)` + `s.on_list_key(id) { key => .Key(key.clone()) }` | While a list of names or commands is open over the area, `"up"`, `"down"`, `"return"`, `"tab"` and `"escape"` go to the page and the keyboard stays in the text. Shift+Return and Option+Return do what they always do |
+| `s.on_typed(id) { caret => .Typed(caret) }` | After each edit of the field or area `id`, declared before it in the section: where the caret is (`i64`), in bytes of the text, so `text[0..caret]` stands before it. `-1` if it isn't known |
+| `TextAreaOptions` `.with_marks(words)` | Shows these words (`Vec<str>`) in the accent colour where they stand by themselves: `"@ann"` is not in `"@anna"`. The text stays plain |
 | `s.text_field_changed(id, label, value, placeholder) { t => .Renamed(t) }` / `s.text_area_changed(id, label, value, h) { t => ... }` / `s.text_area_ex_changed(id, label, value, h, options) { t => ... }` | The same fields without a binding: each edit sends the new text (`str`) to `on`, for text kept elsewhere, as in a `Db` |
 | `s.markdown(id, body)` / `p.markdown(...)` | Markdown with headings, lists, quotes, tables, inline code and highlighted code blocks. Links are colored but can't be tapped, and a picture shows its description. Parsed at each `draw`: fine for notes and messages |
 | `s.code(id, lang, source)` / `p.code(...)` | Source code in SF Mono on a card, highlighted for a name or file extension such as `"swift"` or `"py"`. Long lines wrap |
@@ -275,6 +284,7 @@ s.button_row { b =>
 | Call | Purpose |
 |---|---|
 | `fx.undo(undo_msg, redo_msg)` / `fx.undo_action(label, undo_msg, redo_msg)` / `fx.undo_last()` | Native undo step / the same with an Undo notice / run it from a button |
+| `fx.text_replace(field, from, to, text)` | Put `text` in place of the bytes from `from` up to `to` (`u64`) of a text field or area, as if typed: Undo takes it back, the caret stands after it and the binding and `s.on_typed` hear of it. For taking a name from a list |
 | `fx.undo_notice(title, action_label)` | A notice whose button undoes the latest step, for an edit that is on the Undo stack already, such as a `Db.tx`: `fx.undo_notice("Note deleted", "Undo")` |
 | `fx.db_watch(reload_msg)` | Sends `reload_msg` when Undo or Redo changed rows of a database, so that `on` reads them again. Ask once, after `Db.open`. The app's own writes don't send it |
 | `fx.announce(text)` / `fx.set_badge(count)` | VoiceOver announcement / app icon badge |
@@ -294,14 +304,18 @@ s.button_row { b =>
 | `fx.prompt(key, title, msg, placeholder, initial, ok_label)` | Alert with a text field; the answer arrives in `app.prompt_done(key)` |
 | `fx.net_get(key, url)` / `fx.net_get_cached(...)` / `fx.net_post_json(...)` / `fx.net_cancel(key)` | Keyed `NSURLSession` + persistent `NSURLCache` (cancels stale requests for same key) |
 | `fx.haptic(kind)` / `fx.notify(title, body)` / `fx.set_tint_color(col)` | Taptic Engine, local notification, window tint. `app.tint` takes precedence. On Mac a native `.Primary` toolbar item uses `app.tint` or the system accent, independently of the window tint. |
-| `fx.notify_request_permission()` | Ask to send notifications (scheduling one asks by itself) |
+| `fx.notify_request_permission()` / `fx.open_notification_settings()` | Ask to send notifications (scheduling one asks by itself) / open the app's page in System Settings or Settings. macOS takes a banner that nobody answered as a no and never asks again, so offer the second when `app.notify_permission_denied()` |
 | `fx.notify_schedule_at(key, title, body, t)` / `fx.notify_schedule_daily(key, title, body, hour, minute)` / `fx.notify_cancel(key)` / `fx.notify_cancel_all()` | Local notifications that arrive when the app is closed too. The same `key` replaces the one before |
+| `fx.notify_open(title, body, url, quiet)` / `fx.notify_schedule_open(id, title, body, url, after_secs, quiet)` | A notification that brings the app forward and sends `url` to `app.on_open_url` when pressed, now or in `after_secs` seconds. A newer one with the same `url` (or `id`) takes the place of the earlier one. `quiet` shows nothing while the app is active |
+| `fx.notify_with_actions(title, body, url, quiet, actions)` / `fx.notify_schedule_with_actions(id, title, body, url, after_secs, quiet, actions)` | The same with buttons (`Vec<NotifyAction>`): `NotifyAction.button(title, url)` and `NotifyAction.reply(title, url, placeholder)`, with `.with_destructive(on)` and `.with_opens_app(on)`. Each sends its own URL to `app.on_open_url`, and `bloodkit.notify_reply(url)` gives the text of a reply |
 | `fx.save_win_state(json)` | Save one snapshot per app for the first window on the next launch. The last ordinary window to save wins. Settings does not save or restore it |
 | `fx.pick_photo(key)` / `fx.export_file(key, name, utf8)` | Pick a single image or write UTF-8 to a chosen location. On Mac, export uses a Save panel. On iOS, the user chooses the folder and the app supplies the filename |
+| `fx.show_pictures(paths, index)` | Show image files (`Vec<str>`) one at a time over the window, or on the full screen of an iPhone or iPad, from `paths[index]` on. Arrow keys, and swipes on iOS, turn to the next |
 | `fx.open_file(k, t)` / `fx.open_file_types(k, t, csv)` / `fx.open_files(k, t)` / `fx.open_folder(k, t)` / `fx.save_file(k, t, name)` | Use `app.file_opened`, `files_opened` or `file_saved` to get the chosen paths. `save_file` only supplies a path. The app writes the contents |
 | `fx.after(key, delay_ms, msg)` / `fx.cancel_timer(key)` | Native 0 Hz idle cancellable GCD timers (window-scoped; setting the same key replaces/cancels prior timer) |
 | `fx.post_wake(key, payload)` / `fx.post_wake_tag(tag, arg, payload)` | Post a wake to the window that handles the message, without `BkHost`. A thread calls `bk_post_user_message(window_handle, ...)` or `post_wake_window`; with handle 0 (`post_wake`) the key window gets it, or else the first |
 | `fx.work(msg)` | Hand `msg` to the app's worker thread, whose `w.next()` gives it (see "A worker thread") |
+| `fx.work_on(lane, msg)` | The same on a lane with a thread and a queue of its own: a request that stays open in `"stream"` never holds up `"uploads"` or `fx.work` |
 | `fx.share_text(t)` / `fx.share_file(p)` / `fx.open_url(url)` | Native Share sheet, Safari / browser |
 | `fx.open_settings()` / `fx.new_window()` / `fx.scroll_to_top(id)` / `fx.quit()` | Opening Settings, creating a window and quitting are Mac-only. On both platforms `scroll_to_top` takes the id of a list or grid, and among other blocks scrolls the page to it. On iOS it also takes a page's id, for the top of the page, and a second tap on the current tab goes there by itself |
 | `fx.focus_field(id)` / `fx.unfocus()` | Put the keyboard in a text field, or take it out of the one that has it |
@@ -566,6 +580,7 @@ pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Fs } {
 // In on:   .Refresh(p) => fx.work(.Refresh(p))     and `.Loaded(text)` arrives in `on` like any other message
 ```
 
+- `fx.work(msg)` has one worker, which does one job after another. `fx.work_on("stream", msg)` hands the job to a **lane**: another run of `work`, with a thread and a queue of its own. A request that stays open in `"stream"` holds up only the jobs behind it in that lane, never `"uploads"` or `fx.work`. In `work`, `w.lane()` is the lane's name, `""` for `fx.work`. A lane starts with its first job and stays until the app quits, so use a few fixed names.
 - `w.send(msg)` works from any task. Each sender’s messages keep their order. On Mac, messages arrive during menu tracking, window drags and while hidden. When iOS allows the app to run in the background, it can handle messages without drawing to the screen. `w.poll()` takes a waiting job without sleeping.
 - Every function that sends says `needs { bloodkit.Wake }`. `Msg` is one enum for both ways, and holds only plain values (`str`, numbers, `Vec`, structs).
 - `package.blood` needs `"bk_app_work"` in `symbols` (new apps have it), and for tasks and the clock also `caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]`. The generator checks the worker symbol and the compiler checks the capabilities.
@@ -580,7 +595,7 @@ pub fn bk_app_work(worker_box: u64) {
 }
 ```
 
-- On Quit (`Cmd+Q`, `fx.quit()`) `w.next()` gives `.None`, and the app waits up to two seconds for `work` to return. When the Dock, a logout or iOS ends the app there is no such moment, so save as you go.
+- On Quit (`Cmd+Q`, `fx.quit()`) `w.next()` gives `.None`, and the app waits up to two seconds for `work` to return in every lane. When the Dock, a logout or iOS ends the app there is no such moment, so save as you go.
 - On the Mac, the first ordinary window to collect a reply runs `on` for it. Settings can handle a reply itself when it is the only window left. Keep shared results in `Data` and include an identifier in `Msg` for window-specific work. On iPhone and iPad, apps use a single scene.
 
 ## The app's settings (`bk.json`)
@@ -766,6 +781,36 @@ fx.save_win_state(std.json.encode(Kept { tab: win.tab.clone() }))
 fx.prompt("rename", "Rename Plant", "", "Name", old_name, "Rename")
 fx.notify_schedule_at("fern", "Water the fern", "It's due today", fx.now() + 3600.0)
 fx.notify_schedule_daily("morning", "Good Morning", "Look at the plants", 8i32, 30i32)
+```
+
+```blood
+// Buttons on a notification. In draw: app.on_open_url { url => .Url(url.clone()) }
+fx.notify_with_actions("Run finished", "3 tests failed", "demo://run/7", true, [
+    bloodkit.NotifyAction.button("Run Again", "demo://run/7/again"),
+    bloodkit.NotifyAction.reply("Reply", "demo://run/7/reply", "Message"),
+])
+// In on, for .Url(url): a reply comes with its text
+if bloodkit.notify_reply(url) is .Some(text) { send(text) }
+```
+
+```blood
+// An inspector with tabs, and a button that opens and closes it. In draw:
+d.toolbar_button("info", "Info", "sidebar.right", .Plain, .ToggleInfo)
+d.toggle_detail(win.info_toggles)                                      // on: .ToggleInfo => win.info_toggles = win.info_toggles + 1u64
+d.detail("details", "Details") { p =>
+    p.tabs("tab", ["info.circle", "folder"], ["Info", "Files"], mut win.tab)
+    p.form { f => f.section("") { s => if win.tab == 0u64 { s.text(win.about) } else { s.text(win.files) } } }
+}
+```
+
+```blood
+// Completing "@an" while the keyboard stays in the text. In draw:
+let options = bloodkit.TextAreaOptions.new().with_lists(win.names.len() > 0u64).with_marks(["@ann", "@ben"])
+s.text_area_ex("note", "Note", mut win.note, 90.0, options)
+s.on_typed("note") { caret => .Typed(caret) }                          // on: win.names = the names that fit win.note[0..caret]
+s.on_list_key("note") { key => .Key(key.clone()) }
+// In on, for .Key("return"): `at` is where the "@" stands
+fx.text_replace("note", at, win.caret, "@ann ")
 ```
 
 ```blood

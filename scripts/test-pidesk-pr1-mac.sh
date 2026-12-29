@@ -203,7 +203,7 @@ static void test_text_view_ime_and_paste(uint64_t h, NSWindow *win) {
     int got_drop = 0;
     for (int i = 0; i < n; i++) {
         if (evs[i].kind == BK_EV_FILE_DROP) {
-            uint32_t cp = bk_event_text_copy(h, evs[i].text_off, evs[i].text_len, (uint8_t *)pathbuf, sizeof(pathbuf) - 1);
+            uint32_t cp = bk_take_dropped_paths(h, (uint8_t *)pathbuf, sizeof(pathbuf) - 1);
             pathbuf[cp] = '\0';
             got_drop = 1;
         }
@@ -376,8 +376,12 @@ static void test_lightbox(uint64_t h, NSWindow *win, uint64_t h2, NSWindow *win2
     pump(0.15);
     if (bkFindViewNamed(win2.contentView.superview ?: win2.contentView, @"BKPictureViewer")) M_FAIL("Space did not close lightbox");
     // Reopen on index 1 and close with Escape.
-    bk_lightbox_show(h2, (const uint8_t *)buf.bytes, buf.length, 1u);
+    // Handle 0 is the window the person works in, here behind all others, so the front one of the app.
+    [win2 orderWindow:NSWindowAbove relativeTo:win.windowNumber];
+    pump(0.05);
+    bk_lightbox_show(0u, (const uint8_t *)buf.bytes, buf.length, 1u);
     pump(0.12);
+    if (bkFindViewNamed(win.contentView.superview ?: win.contentView, @"BKPictureViewer")) M_FAIL("handle 0 took the window behind");
     viewer = (id)bkFindViewNamed(win2.contentView.superview ?: win2.contentView, @"BKPictureViewer");
     if (!viewer) M_FAIL("second lightbox missing");
     if (![[viewer accessibilityValue] isEqualToString:@"Image 2 of 2"]) M_FAIL("initial index 1 wrong");

@@ -74,6 +74,13 @@ pub struct UiToolbarItemPlan {
     pub menu_options: Vec<UiMenuOptionPlan>
 }
 
+/// The tabs of a page, in the window's toolbar or the navigation bar (`Page.tabs`). The chosen one is `checked`.
+@derive(Eq)
+pub struct UiToolbarTabsPlan {
+    pub id: str
+    pub options: Vec<UiMenuOptionPlan>
+}
+
 @derive(Eq)
 pub struct UiColumnPlan {
     pub name: str
@@ -305,6 +312,19 @@ pub struct TextAreaOptions {
     pub accepts_files: bool = false
     /// `0.0` keeps the platform default (13 pt on the Mac, 17 pt on iOS).
     pub font_size: f32 = 0.0
+    /// No background and no find bar of its own. Unlike `plain` it keeps the spell check, autocorrect and smart quotes.
+    pub bare: bool = false
+    /// Shows dots, on as many lines as the text has, with an eye button that shows the text in a monospaced font.
+    /// While it is hidden it can't be copied, and a dev reload doesn't keep it.
+    pub secret: bool = false
+    /// With `secret`: shows the text. The user's eye button counts until this changes.
+    pub revealed: bool = false
+    /// Escape goes on to the page: to the app's command on Escape, or else the page's search and Back.
+    pub escapes: bool = false
+    /// A list is open for what is being typed, so Up, Down, Return, Tab and Escape go to `s.on_list_key`.
+    pub lists: bool = false
+    /// Words shown in the accent colour where they stand by themselves, such as "@ann". The text stays as it is.
+    pub marks: Vec<str> = []
 }
 
 pub fn TextAreaOptions.new() -> TextAreaOptions {
@@ -315,6 +335,46 @@ pub fn TextAreaOptions.new() -> TextAreaOptions {
         alternate_return: false,
         accepts_files: false,
         font_size: 0.0,
+    }
+}
+
+/// The options of a text field or area as flags for the host, the same on every platform.
+pub fn ui_text_option_flags(c: UiControlPlan) -> u32 {
+    let o = c.text_options
+    let escapes: u32 = if o.escapes { NTF_ESCAPES } else { 0u32 }
+    if c.kind != UI_CTRL_TEXT_AREA { return escapes }
+    escapes
+        | (if o.plain || o.bare { NTF_PLAIN } else { 0u32 })
+        | (if o.plain || c.secure { NTF_CODE } else { NTF_SPELL })
+        | (if o.bare || c.secure { 0u32 } else { NTF_FIND_BAR })
+        | (if c.secure && o.revealed { NTF_REVEALED } else { 0u32 })
+        | (if o.return_sends { NTF_RETURN_SENDS } else { 0u32 })
+        | (if o.alternate_return { NTF_ALTERNATE_RETURN } else { 0u32 })
+        | (if o.accepts_files { NTF_ACCEPTS_FILES } else { 0u32 })
+        | (if o.lists { NTF_LISTS } else { 0u32 })
+}
+
+/// The marked words of a text area for the host, one on a line. Words with a line break can't be marked, and a secret has none.
+pub fn ui_text_marks(c: UiControlPlan) -> str {
+    let out = ""
+    if c.kind != UI_CTRL_TEXT_AREA || c.secure { return out }
+    for word in c.text_options.marks.view_of() {
+        if word.len() == 0u64 || ui_has_line_break(word) { continue }
+        if out.len() > 0u64 { out.push("\n") }
+        out.push(word)
+    }
+    out
+}
+
+/// Gives the text area `c`, already on its way to the host in this frame, its marked words, in an accent that stays when the
+/// window goes to the back, unlike the caret's.
+pub fn ui_note_text_marks(mut ctx: RenderContext, c: UiControlPlan) {
+    let marks = ui_text_marks(c)
+    if marks.len() == 0u64 { return }
+    for i in 0..ctx.native_text_pending.len() {
+        if ctx.native_text_pending[i].id != c.id { continue }
+        ctx.native_text_pending[i].marks = marks.clone()
+        ctx.native_text_pending[i].tint_color = ui_shape_accent(ctx)
     }
 }
 
@@ -558,6 +618,8 @@ pub struct UiPagePlan {
     /// On iPhone: the search field stays while the page scrolls (UIKit hides it by default)
     pub search_stays: bool
     pub toolbar: Vec<UiToolbarItemPlan>
+    /// Tabs beside the toolbar's buttons
+    pub tabs: Option<UiToolbarTabsPlan> = .None
     pub collections: Vec<UiCollectionPlan>
     pub grids: Vec<UiGridPlan>
     pub form_sections: Vec<UiFormSectionPlan>
@@ -940,6 +1002,10 @@ pub struct UiDestinationPlan {
     pub context_actions: Vec<UiMenuOptionPlan> = Vec.new()
     /// Whether the inspector should be revealed when this destination is active.
     pub reveal_detail: bool = true
+    /// The count given to `Destination.show_detail`.
+    pub detail_shows: Option<u64> = .None
+    /// The count given to `Destination.toggle_detail`.
+    pub detail_toggles: Option<u64> = .None
     /// Minimum width requested for the inspector pane, 0 for the default.
     pub detail_min_w: f32 = 0.0
     /// Shimmering working indicator (sidebar on the Mac, tab fallback on iOS).
@@ -1083,6 +1149,68 @@ pub fn ui_detail_reveal_should_open(prev_in: str, prev_reveal: bool, id: str, re
     if !has_detail || !reveal || visible { return false }
     if prev_in != id { return true }
     !prev_reveal
+}
+
+/// What `Destination.show_detail` and `toggle_detail` asked for so far.
+pub struct UiDetailRequests {
+    /// The last count seen of each destination
+    pub seen: Vec<(str, u64)> = Vec.new()
+    /// The same of `toggle_detail`
+    pub toggled: Vec<(str, u64)> = Vec.new()
+    /// Destinations that `reveal_detail(false)` hides the detail of, but that were asked to show it since
+    pub shown: Vec<str> = Vec.new()
+    /// The destination whose detail is to open in this frame, or ""
+    pub now: str = ""
+    /// The destination whose detail is to open or close in this frame, whichever it isn't, or "". `now` comes first.
+    pub toggle: str = ""
+    /// The active destination of the last frame
+    pub active: str = ""
+}
+
+/// Notes a count and gives whether it differs from the last one. The first one doesn't.
+priv fn ui_count_changed(mut seen: Vec<(str, u64)>, id: str, count: u64) -> bool {
+    for i in 0..seen.len() {
+        if seen[i].0 != id { continue }
+        if seen[i].1 == count { return false }
+        seen[i] = (id.clone(), count)
+        return true
+    }
+    seen.push((id.clone(), count))
+    false
+}
+
+/// Compares the counts with the last ones. The first count of a destination opens nothing. A new one of `show_detail` waits
+/// until its destination is the active one, and a new one of `toggle_detail` counts only where the person can see it happen.
+pub fn UiDetailRequests.note(mut r: UiDetailRequests, dests: [UiDestinationPlan], active: i64) {
+    for i in 0..dests.len() {
+        let d = dests[i]
+        let is_active = active >= 0i64 && active.to_u64() == i
+        if is_active && d.reveal_detail { r.shown.retain({ id => id != d.id }) }
+        let asked = false
+        if d.detail_shows is .Some(count) {
+            let known = false
+            for s in r.seen { if s.0 == d.id { known = true } }
+            if !known || (is_active && d.has_detail) { asked = ui_count_changed(mut r.seen, d.id, count) }
+        }
+        let turned = false
+        if d.detail_toggles is .Some(count) {
+            turned = ui_count_changed(mut r.toggled, d.id, count) && is_active && d.has_detail && r.active == d.id
+        }
+        if asked { r.now = d.id.clone() }
+        if turned { r.toggle = d.id.clone() }
+        if (asked || turned) && !d.reveal_detail && !r.shown.contains(d.id) { r.shown.push(d.id.clone()) }
+    }
+    r.active = if active >= 0i64 { dests[active.to_u64()].id.clone() } else { "" }
+}
+
+pub fn UiDetailRequests.done(mut r: UiDetailRequests) {
+    r.now = ""
+    r.toggle = ""
+}
+
+/// Whether the Mac window has an inspector for this destination, open or closed.
+pub fn UiDetailRequests.wants_inspector(r: UiDetailRequests, d: UiDestinationPlan) -> bool {
+    d.has_detail && (d.reveal_detail || r.shown.contains(d.id))
 }
 
 @derive(Eq)

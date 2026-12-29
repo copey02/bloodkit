@@ -92,6 +92,7 @@ static BkWindowSlot *bk_slot_alloc(void) {
 static BkWindowSlot g_no_window; // events for the app while no window is open; handle 0, never `in_use`
 
 /// The slot that gets what is meant for the app and not for one window.
+static BkWindowSlot *bk_front_slot(void); // the window the app was used in last, or bk_app_slot()
 static BkWindowSlot *bk_app_slot(void) {
     for (int i = 0; i < BK_MAX_WINDOWS; i++) {
         if (g_slots[i].in_use && !g_slots[i].is_headless) return &g_slots[i];

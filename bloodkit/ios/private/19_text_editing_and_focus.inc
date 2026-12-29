@@ -13,6 +13,7 @@
         ev.b = entry.isMultiline ? 1u : 0u;
         ev.c = entry.nativeRev;
         ev.d = self.bkSurfaceId;
+        ev.mods = entry.caretMark;
         if (bk_ring_set_field_text(slot, &ev, txt)) bk_slot_push_event(slot, ev);
     }
     [self requestDisplayLinkWake:YES];
@@ -58,6 +59,23 @@
     [self requestDisplayLinkWake:YES];
 }
 
+/// The page takes it as if nobody was typing: see BK_NTF_ESCAPES.
+- (void)bkHostedFieldEscaped {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    BkEvent ev = { .kind = BK_EV_IME_COMMAND, .a = BK_IME_CMD_ESCAPE, .b = 1u, .d = self.bkSurfaceId };
+    bk_slot_push_event(slot, ev);
+    [self requestDisplayLinkWake:YES];
+}
+
+- (void)bkListKey:(uint32_t)key field:(uint32_t)fieldId {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    BkEvent ev = { .kind = BK_EV_IME_COMMAND, .a = key, .b = 2u, .c = fieldId, .d = self.bkSurfaceId };
+    bk_slot_push_event(slot, ev);
+    [self requestDisplayLinkWake:YES];
+}
+
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     if ([textField isKindOfClass:[BKIOSHostedTextField class]]) {
         if (textField.markedTextRange) return YES;
@@ -71,6 +89,7 @@
             if (slot) {
                 BkEvent ev = {0};
                 ev.kind = BK_EV_NATIVE_TEXT_SUBMITTED;
+                ev.mods = entry.caretMark;
                 ev.a = entry.fieldId;
                 ev.b = 1u; // normal Return submit; alternate uses BK_EVTEXT_FLAG_ALTERNATE
                 ev.c = entry.nativeRev;
@@ -96,13 +115,15 @@
     return NO;
 }
 
-// Multiline Return: when `return_sends` is on, Return submits instead of inserting a newline.
+// Multiline Return, which is also the only one of these keys on the screen's keyboard: a list over the area takes it first,
+// and with `return_sends` it submits instead of inserting a newline.
 - (BOOL)textView:(UITextView *)textView shouldChangeTextInRange:(NSRange)range replacementText:(NSString *)text {
     if (![textView isKindOfClass:[BKIOSHostedTextView class]]) return YES;
     BKIOSHostedTextView *tv = (BKIOSHostedTextView *)textView;
-    if (!tv.bkReturnSends) return YES;
+    if ((!tv.bkReturnSends && !tv.bkLists) || tv.bkTypesReturn) return YES;
     if (tv.markedTextRange != nil) return YES;
     if (![text isEqualToString:@"\n"] && ![text isEqualToString:@"\r"]) return YES;
+    if (tv.bkLists) { [self bkListKey:BK_IME_CMD_NEWLINE field:tv.bkFieldId]; return NO; }
     BKIOSHostedTextEntry *entry = _hostedTextFields[@(tv.bkFieldId)];
     if (!entry || !entry.returnSends) return YES;
     [self bkSubmitHostedTextView:tv alternate:NO];
@@ -121,6 +142,7 @@
     if (slot) {
         BkEvent ev = {0};
         ev.kind = BK_EV_NATIVE_TEXT_SUBMITTED;
+        ev.mods = entry.caretMark;
         ev.a = entry.fieldId;
         ev.b = alternate ? BK_EVTEXT_FLAG_ALTERNATE : 1u;
         ev.c = entry.nativeRev;
@@ -261,7 +283,8 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
         NSString *lblText = bk_slice_nsstring(strings, stringsLen, f->label_off, f->label_len);
 
         BKIOSHostedTextEntry *entry = _hostedTextFields[key];
-        if (entry && entry.isMultiline != wantMulti) {
+        BOOL wantSecret = wantMulti && wantSecure, wantRevealed = (f->flags & BK_NTF_REVEALED) != 0;
+        if (entry && (entry.isMultiline != wantMulti || entry.isSecret != wantSecret)) {
             [entry.wrapper removeFromSuperview];
             [_hostedTextFields removeObjectForKey:key];
             entry = nil;
@@ -273,9 +296,11 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
             entry = [[BKIOSHostedTextEntry alloc] init];
             entry.fieldId = f->field_id;
             entry.isMultiline = wantMulti;
+            entry.isSecret = wantSecret;
             entry.wrapper = [[BKIOSHostedTextWrapper alloc] initWithFrame:CGRectZero];
             if (wantMulti) {
-                BKIOSHostedTextView *tv = [[BKIOSHostedTextView alloc] initWithFrame:CGRectZero];
+                BKIOSHostedTextView *tv = wantSecret ? [BKIOSSecretTextView bkSecretView] : [[BKIOSHostedTextView alloc] initWithFrame:CGRectZero];
+                if (wantSecret) entry.appReveals = ((BKIOSSecretTextView *)tv).bkRevealed = wantRevealed;
                 tv.bkFieldId = f->field_id;
                 tv.delegate = self;
                 entry.pasteDelegate = [[BKIOSHostedTextPasteDelegate alloc] init];
@@ -404,6 +429,10 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
 
             if (wantMulti) {
                 BKIOSHostedTextView *tv = entry.textView;
+                if (wantSecret) {
+                    font = [UIFont monospacedSystemFontOfSize:fsz weight:bk_uifont_weight(f->font_weight)];
+                    wantSecure = !((BKIOSSecretTextView *)tv).bkRevealed; // else what it shows couldn't be copied
+                }
                 BOOL traitsChanged = (tv.keyboardType != kbType || tv.returnKeyType != retType ||
                                       tv.keyboardAppearance != kbApp || tv.autocorrectionType != ac ||
                                       tv.autocapitalizationType != cap || tv.secureTextEntry != wantSecure);
@@ -470,8 +499,13 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
         entry.alternateReturn = alternateReturn;
         entry.acceptsFiles = acceptsFiles;
         entry.codeMode = codeMode;
+        entry.textField.bkEscapes = entry.textView.bkEscapes = (f->flags & BK_NTF_ESCAPES) != 0u;
+        if (wantSecret && wantRevealed != entry.appReveals) {
+            entry.appReveals = ((BKIOSSecretTextView *)entry.textView).bkRevealed = wantRevealed;
+        }
         if (wantMulti) {
             BKIOSHostedTextView *tv = entry.textView;
+            tv.bkLists = (f->flags & BK_NTF_LISTS) != 0u;
             tv.bkReturnSends = returnSends;
             tv.bkAlternateReturn = alternateReturn;
             tv.bkAcceptsFiles = acceptsFiles;
@@ -522,6 +556,14 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
             if (entry.nativeRev != 0u && appRev != entry.nativeRev && entry.dirtyChanged) {
                 [self requestDisplayLinkWake:YES];
             }
+        }
+
+        if (wantMulti) {
+            if (!entry.marks) entry.marks = [[BKTextMarks alloc] init];
+            // A text view for dots has no `textLayoutManager`, and nothing to mark
+            UIColor *ink = [UIColor colorWithRed:f->tint_r green:f->tint_g blue:f->tint_b alpha:f->tint_a];
+            if ([entry.marks showWords:bk_mark_words(strings, stringsLen, f->marks_off, f->marks_len) color:ink
+                                    in:entry.isSecret ? nil : entry.textView.textLayoutManager]) [entry.textView setNeedsDisplay];
         }
 
         // Apply deferred programmatic focus requested before this field mounted (or before its sheet entered a window!)
@@ -659,6 +701,44 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
         }
     }
     [self requestDisplayLinkWake:YES];
+}
+
+/// The field's entry on this page, or from the window on any of its pages, its sheet and its cover.
+- (BKIOSHostedTextEntry *)hostedText:(uint32_t)fieldId on:(BKIOSCanvasView **)owner {
+    BKIOSHostedTextEntry *entry = _hostedTextFields[@(fieldId)];
+    if (entry) { *owner = self; return entry; }
+    if (_isSubSurface) return nil;
+    for (BKIOSCanvasView *page in _subSurfaces.allValues)
+        if ((entry = [page hostedText:fieldId on:owner])) return entry;
+    return nil;
+}
+
+- (uint32_t)nativeTextCaret:(uint32_t)fieldId {
+    BKIOSCanvasView *owner = nil;
+    return [self hostedText:fieldId on:&owner].caretMark;
+}
+
+/// See bk_native_text_replace.
+- (BOOL)replaceNativeText:(uint32_t)fieldId from:(uint64_t)from to:(uint64_t)to with:(NSString *)text {
+    BKIOSCanvasView *owner = nil;
+    BKIOSHostedTextEntry *entry = [self hostedText:fieldId on:&owner];
+    UIView<UITextInput> *input = (UIView<UITextInput> *)entry.controlView;
+    NSRange r;
+    if (!input || (entry.isMultiline ? !entry.textView.editable : !entry.textField.enabled) || input.markedTextRange ||
+        !bk_typed_range(entry.currentText, from, to, &r)) return NO;
+    UITextPosition *start = [input positionFromPosition:input.beginningOfDocument offset:(NSInteger)r.location];
+    UITextPosition *end = start ? [input positionFromPosition:start offset:(NSInteger)r.length] : nil;
+    UITextRange *at = end ? [input textRangeFromPosition:start toPosition:end] : nil;
+    if (!at) return NO;
+    // One event, once the caret is in its place. UIKit doesn't tell of every edit that comes from the app.
+    entry.suppressingEvents = YES;
+    [input replaceRange:at withText:text];
+    UITextPosition *caret = [input positionFromPosition:input.beginningOfDocument offset:(NSInteger)(r.location + text.length)];
+    if (caret) input.selectedTextRange = [input textRangeFromPosition:caret toPosition:caret];
+    entry.suppressingEvents = NO;
+    if (entry.isMultiline) [owner textViewDidChange:entry.textView];
+    else [owner bkEmitHostedTextChanged:entry];
+    return YES;
 }
 
 - (BOOL)isNativeTextFocused:(uint32_t)fieldId {

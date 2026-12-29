@@ -734,6 +734,7 @@ void     bk_context_menu_show_from(uint64_t handle, float x_pt, float y_pt, floa
                                    const BkContextMenuItem *items, size_t item_count,
                                    const uint8_t *strings, size_t strings_len);
 // Picture viewer / lightbox: length-prefixed binary path list `[u32 count][u32 len][utf8]...` little-endian.
+// Handle 0 is the key window of the app, else its main or front one.
 void     bk_lightbox_show(uint64_t handle, const uint8_t *paths_buf, size_t paths_len, uint32_t index);
 // Dropped paths queued by native paste (iOS): NUL-separated UTF-8 buffer.
 uint32_t bk_dropped_paths_count(uint64_t handle);
@@ -791,17 +792,18 @@ uint32_t bk_async_current_bytes(uint32_t index, uint8_t *out_buf, size_t cap);
 void     bk_async_cancel_timer(uint64_t handle, uint32_t timer_id);
 void     bk_async_test_enqueue_panel(uint64_t handle, uint32_t request_id, uint32_t confirmed,
                                      const uint8_t *nul_sep_paths, size_t total_len);
-// The app's own worker thread (`pub fn work(w)`, exported as bk_app_work). The boxes are Blood's: the main thread's end
+// The app's own worker threads (`pub fn work(w)`, exported as bk_app_work), one for each lane. The boxes are Blood's: the main thread's end
 // of the two queues and the worker's. Only bk_work_wake may be called from another thread.
 void     bk_app_work(uint64_t worker_box);
 uint32_t bk_work_started(void);
 void     bk_work_start(uint64_t main_box, uint64_t worker_box);
+void     bk_work_lane(uint64_t worker_box);  // one more run of bk_app_work, on its own thread
 uint64_t bk_work_box(void);            // the main thread's end, or 0
 void     bk_work_wake(void);           // the worker sent something: a window takes it soon
 uint64_t bk_work_news(uint64_t other); // the main thread's end if something came in since the last call; with a window in
                                        // `other`, that one is woken to take it instead
 uint64_t bk_work_stop(void);           // gives the main thread's end back: nothing is taken any more
-void     bk_work_wait(uint32_t ms);    // waits for the worker to return, for that long at most
+void     bk_work_wait(uint32_t ms);    // waits for all workers to return, for that long at most
 // Opt-in live redraw callback handle for macOS live resizing & open NSMenu tracking (calls @export("bk_macos_live_tick"))
 void     bk_window_set_live_tick_handle(uint64_t handle, uint64_t app_handle);
 
@@ -894,6 +896,21 @@ uint32_t bk_notify_schedule(uint64_t handle, uint32_t request_id,
                             double fire_epoch_s, uint32_t daily_mode,
                             int32_t hour, int32_t minute);
 void     bk_notify_cancel(const uint8_t *key, size_t key_len);
+// A notification that opens `url` in the app (BK_EV_OPEN_URL), `after_s` seconds from now or at once with 0, with buttons that
+// open URLs of their own. What is typed into a reply is the last query item of its URL, `reply`. The same `key` replaces the
+// one before. Asks for permission as bk_notify_schedule does.
+enum { BK_NOTIFY_IS_QUIET = 1 }; // not shown while the app is in front
+enum { BK_NOTIFY_ACTION_REPLY = 1, BK_NOTIFY_ACTION_DESTRUCTIVE = 2, BK_NOTIFY_ACTION_OPENS_APP = 4 };
+typedef struct {
+    uint32_t flags;
+    uint32_t title_off, title_len, url_off, url_len;
+    uint32_t hint_off, hint_len; // the placeholder of a reply
+} BkNotifyAction;
+uint32_t bk_notify_open(uint64_t handle, uint32_t request_id, const uint8_t *key, size_t key_len,
+                        const uint8_t *title, size_t title_len, const uint8_t *body, size_t body_len,
+                        const uint8_t *url, size_t url_len, double after_s, uint32_t flags,
+                        const BkNotifyAction *actions, size_t action_count, const uint8_t *strings, size_t strings_len);
+uint32_t bk_open_notification_settings(void); // the app's own page in System Settings
 double   bk_wall_clock_seconds(void);
 // The user's region as data, so Blood can format dates and numbers in pure code. The order of the fields is in ui.blood (UiClock).
 uint32_t bk_clock_text(uint8_t *out_buf, size_t cap);
@@ -961,7 +978,7 @@ uint32_t bk_reserved_regions(uint64_t handle, uint32_t kind, BkRect *out_rects, 
 // Hosted Native iOS Text Input (UITextField / UITextView)
 enum {
     BK_NTF_MULTILINE  = 1u << 0, // 0=UITextField, 1=UITextView
-    BK_NTF_SECURE     = 1u << 1, // secureTextEntry
+    BK_NTF_SECURE     = 1u << 1, // secureTextEntry. With MULTILINE: dots and an eye button
     BK_NTF_DISABLED   = 1u << 2, // non-editable / disabled
     BK_NTF_LIGHT_MODE = 1u << 3, // 1=light appearance, 0=dark appearance
     BK_NTF_FORCE_TEXT = 1u << 4, // Blood-side programmatic text change / recycled row reset
@@ -974,6 +991,9 @@ enum {
     BK_NTF_RETURN_SENDS = 1u << 11, // Return submits instead of inserting a newline
     BK_NTF_ALTERNATE_RETURN = 1u << 12, // Option+Return (Mac) / Shift+Return (iOS) alternate submit
     BK_NTF_ACCEPTS_FILES = 1u << 13, // paste/drop files and images as file-drop events
+    BK_NTF_ESCAPES = 1u << 20, // Escape goes on to the page: BK_EV_IME_COMMAND with BK_IME_CMD_ESCAPE and b = 1
+    BK_NTF_REVEALED = 1u << 22, // with MULTILINE | SECURE: the app wants the text shown. The eye button has its own say after that
+    BK_NTF_LISTS = 1u << 24, // Up, Down, Return, Tab and Escape go to the page: BK_EV_IME_COMMAND with b = 2 and the field in c
     BK_NTF_DOCKED = 1u << 23, // macOS: hosted outside the scroll view, even when overlaid
 };
 
@@ -1025,8 +1045,10 @@ typedef struct {
     uint32_t occ_off;
     uint32_t occ_count;
     uint32_t edit_rev;        // latest native edit revision observed by app (0 = none/legacy)
+    uint32_t marks_off;       // words to show in the tint colour, one on a line
+    uint32_t marks_len;
 } BkNativeTextField;
-_Static_assert(sizeof(BkNativeTextField) == 164, "BkNativeTextField must be 164 bytes");
+_Static_assert(sizeof(BkNativeTextField) == 172, "BkNativeTextField must be 172 bytes");
 
 // Poll flag bit packing: bits 0..7 are status flags; bits 8..31 carry the 24-bit monotonic native edit_rev.
 enum {
@@ -1054,6 +1076,10 @@ uint32_t bk_native_text_poll(uint64_t handle, uint32_t field_id,
                              uint32_t *out_flags, uint8_t *out_buf, size_t cap);
 void     bk_native_text_set_focus(uint64_t handle, uint32_t field_id, uint32_t focused);
 uint32_t bk_native_text_is_focused(uint64_t handle, uint32_t field_id);
+// Bytes before the caret, plus 1. 0 if the field isn't there. Text events carry the same number in `mods`.
+uint32_t bk_native_text_caret(uint64_t handle, uint32_t field_id);
+// Puts `text` in place of the bytes from `from` up to `to`, as if typed: Undo takes it back and the app gets the event. 1 if it did.
+uint32_t bk_native_text_replace(uint64_t handle, uint32_t field_id, uint64_t from, uint64_t to, const uint8_t *text, size_t len);
 
 // Hosted Native iOS UIScrollView Regions (real UIKit momentum, rubber-band, bounce, indicators,
 // UIRefreshControl, keyboard dismiss, paging, status-bar scroll-to-top & iOS 26/27 UIScrollEdgeEffect)
@@ -1196,6 +1222,7 @@ enum {
     BK_HNAV_BTN_DISABLED  = 1u << 2,
     BK_HNAV_BTN_HAS_TINT  = 1u << 3,
     BK_HNAV_BTN_HAS_MENU  = 1u << 4,
+    BK_HNAV_BTN_TABS      = 1u << 5, // the menu's items are the segments of a control in the title's place
 };
 
 enum {
@@ -1607,6 +1634,7 @@ enum {
     BK_MTB_IFLAG_HIGH_PRIORITY = 1u << 6, // NSToolbarItemVisibilityPriorityHigh
     BK_MTB_IFLAG_NO_INDICATOR  = 1u << 7, // NSMenuToolbarItem.showsIndicator = NO
     BK_MTB_IFLAG_UNBORDERED    = 1u << 8, // item.bordered = NO (default: YES -> NSToolbarPlatterView)
+    BK_MTB_IFLAG_OVER_INSPECTOR = 1u << 9, // stands over the inspector and comes and goes with its edge
 };
 
 enum {
@@ -1985,6 +2013,8 @@ enum {
     BK_ISPLIT_PRIMARY_SEARCH       = 1u << 7,
     BK_ISPLIT_SEARCH_HIDES_SCROLL  = 1u << 8,
     BK_ISPLIT_SEARCH_FORCE_TEXT    = 1u << 9,
+    BK_ISPLIT_REVEAL_SECONDARY     = 1u << 10,  // once: hide a primary column over it, go back to it when collapsed
+    BK_ISPLIT_TOGGLE_PRIMARY       = 1u << 11,  // once: bring a primary column that is away over the secondary, or take it away
 };
 
 enum {

@@ -782,6 +782,52 @@ static UIMenu *bk_build_uimenu_range(const BkContextMenuItem *items, size_t coun
     });
 }
 
+/// The tabs of a page, in place of its title in the bar (`Page.tabs`). nil when the level has none.
+- (UISegmentedControl *)tabsForNavItem:(UINavigationItem *)ni button:(const BkHostedBarButton *)b
+                              menuItems:(const BkContextMenuItem *)items menuItemCount:(size_t)itemCount
+                                strings:(const uint8_t *)strings stringsLen:(size_t)stringsLen
+                              surfaceId:(uint32_t)surfaceId {
+    if (!b || b->menu_count == 0u || (size_t)b->menu_off + (size_t)b->menu_count > itemCount) return nil;
+    items += b->menu_off;
+    uint64_t key = bk_hash_bytes_acc(14695981039346656037ULL, &surfaceId, sizeof(surfaceId));
+    NSInteger chosen = UISegmentedControlNoSegment;
+    for (uint32_t i = 0; i < b->menu_count; i++) {
+        if ((items[i].flags & 4u) != 0u) chosen = (NSInteger)i;
+        uint32_t shape[2] = { items[i].item_id, items[i].title_len };
+        key = bk_hash_bytes_acc(key, shape, sizeof(shape));
+        if ((size_t)items[i].title_off + items[i].title_len <= stringsLen) key = bk_hash_bytes_acc(key, strings + items[i].title_off, items[i].title_len);
+    }
+    BKIOSNavTabs *tabs = [ni.titleView isKindOfClass:BKIOSNavTabs.class] ? (BKIOSNavTabs *)ni.titleView : nil;
+    if (!tabs || tabs.bkKey != key) {
+        tabs = [[BKIOSNavTabs alloc] init];
+        NSMutableArray<NSNumber *> *ids = [NSMutableArray arrayWithCapacity:b->menu_count];
+        for (uint32_t i = 0; i < b->menu_count; i++) {
+            // "Files\tfolder", as in a menu
+            NSArray<NSString *> *face = [bk_hosted_str(strings, stringsLen, items[i].title_off, items[i].title_len) componentsSeparatedByString:@"\t"];
+            NSString *name = face.firstObject ?: @"";
+            UIImage *img = (items[i].flags & 16u) != 0u && face.count > 1u ? [[UIImage systemImageNamed:face[1]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate] : nil;
+            img.accessibilityLabel = name;
+            if (img) [tabs insertSegmentWithImage:img atIndex:i animated:NO];
+            else [tabs insertSegmentWithTitle:name atIndex:i animated:NO];
+            [ids addObject:@(items[i].item_id)];
+        }
+        __weak typeof(self) weakSelf = self;
+        [tabs addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+            BKIOSNavTabs *from = [a.sender isKindOfClass:BKIOSNavTabs.class] ? a.sender : nil;
+            BKIOSHostedBarsManager *me = weakSelf;
+            BkWindowSlot *slot = me ? bk_slot_get(me.canvasView.bkHandle) : NULL;
+            NSInteger at = from.selectedSegmentIndex;
+            if (!slot || at < 0 || (NSUInteger)at >= ids.count) return;
+            [me emitNavAction:ids[(NSUInteger)at].unsignedIntValue kind:1u surfaceId:surfaceId];
+            from.bkPickEvent = slot->ev_pushed;
+        }] forControlEvents:UIControlEventValueChanged];
+        tabs.bkKey = key;
+    }
+    // The app hasn't heard of the last pick yet, so what it says is older
+    if (tabs.selectedSegmentIndex != chosen && !bk_event_is_unread(bk_slot_get(self.canvasView.bkHandle), tabs.bkPickEvent)) tabs.selectedSegmentIndex = chosen;
+    return tabs;
+}
+
 - (void)configureNavItem:(UINavigationItem *)ni
                hashInOut:(uint64_t *)hashInOut
                    level:(const BkHostedNavLevel *)lv
@@ -792,6 +838,7 @@ static UIMenu *bk_build_uimenu_range(const BkContextMenuItem *items, size_t coun
     // Hash content and lengths ONLY (never string-arena offsets!) so changing any title length
     // never invalidates unrelated levels or needlessly rebuilds UIBarButtonItems.
     uint64_t h = 14695981039346656037ULL;
+    const BkHostedBarButton *tabsButton = NULL;
     uint32_t lvShape[5] = { lv->title_len, lv->subtitle_len, lv->back_title_len, lv->large_title_mode, lv->btn_count };
     h = bk_hash_bytes_acc(h, lvShape, sizeof(lvShape));
     if (lv->title_len > 0 && (size_t)lv->title_off + lv->title_len <= stringsLen)
@@ -804,6 +851,10 @@ static UIMenu *bk_build_uimenu_range(const BkContextMenuItem *items, size_t coun
         size_t bi = (size_t)lv->btn_off + (size_t)i;
         if (bi >= btnCount) break;
         const BkHostedBarButton *b = &buttons[bi];
+        if ((b->flags & BK_HNAV_BTN_TABS) != 0u) {
+            tabsButton = b; // they are kept in step on their own, so a pick doesn't make the whole bar anew
+            continue;
+        }
         uint32_t bShape[5] = { b->action_id, b->flags, b->title_len, b->symbol_len, b->menu_count };
         h = bk_hash_bytes_acc(h, bShape, sizeof(bShape));
         float bTint[4] = { b->tint_r, b->tint_g, b->tint_b, b->tint_a };
@@ -821,6 +872,9 @@ static UIMenu *bk_build_uimenu_range(const BkContextMenuItem *items, size_t coun
                 h = bk_hash_bytes_acc(h, strings + menuItems[mi].title_off, menuItems[mi].title_len);
         }
     }
+    UISegmentedControl *tabs = [self tabsForNavItem:ni button:tabsButton menuItems:menuItems menuItemCount:menuItemCount
+                                            strings:strings stringsLen:stringsLen surfaceId:surfaceId];
+    if (ni.titleView != tabs) ni.titleView = tabs;
     if (hashInOut && *hashInOut == h) return;
     if (hashInOut) *hashInOut = h;
 
@@ -856,6 +910,7 @@ static UIMenu *bk_build_uimenu_range(const BkContextMenuItem *items, size_t coun
         size_t bi = (size_t)lv->btn_off + (size_t)i;
         if (bi >= btnCount) break;
         const BkHostedBarButton *b = &buttons[bi];
+        if (b == tabsButton) continue;
         NSString *bTitle = bk_hosted_str(strings, stringsLen, b->title_off, b->title_len);
         NSString *bSym = bk_hosted_str(strings, stringsLen, b->symbol_off, b->symbol_len);
         UIImage *img = (bSym.length > 0) ? [UIImage systemImageNamed:bSym] : nil;

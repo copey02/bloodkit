@@ -4,6 +4,7 @@
 #
 # Usage: ./scripts/test-dev-loop.sh [--udid <SIM_UDID>] [--skip-ios]
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 
 export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
 BLOOD="$(command -v blood)"

@@ -17,6 +17,15 @@ pub struct UiTextInputEv {
     pub submitted: bool
     pub edit_rev: u32
     pub flags: u32 = 0u32
+    /// Where the caret is after the edit, in bytes of `text`, or -1 if it isn't known
+    pub caret: i64 = -1i64
+}
+
+/// A key that a text area handed to its list (`TextAreaOptions.lists`).
+pub struct UiListKey {
+    pub id_hash: u32
+    pub surface_id: u32 = 0u32
+    pub key: str
 }
 
 pub struct UiCtrlInputEv {
@@ -148,6 +157,7 @@ pub struct UiFrameInputs {
     pub swipe_row_hash: u32
     pub swipe_action_hash: u32
     pub shortcut_key: str
+    pub list_key: Option<UiListKey> = .None
     pub shortcut_mods: u32
     pub select_all_pressed: bool
     /// The list that gets `Cmd+A` and the arrow keys: the one used last on this page
@@ -473,6 +483,27 @@ priv fn ui_find_text_ev(inp: UiFrameInputs, id: str) -> Option<UiTextInputEv> {
         if inp.text_evs[i].submitted { break }
     }
     if latest < inp.text_evs.len() { .Some(inp.text_evs[latest].clone()) } else { .None }
+}
+
+/// The caret of the field `id` if it was edited since the last draw. A Return that submits is no edit.
+pub fn ui_typed_caret(inp: UiFrameInputs, id: str) -> Option<i64> {
+    if inp.consumed { return .None }
+    let field = fnv1a_u32(ui_key(inp, UI_CTRL_TEXT_FIELD, id))
+    let area = fnv1a_u32(ui_key(inp, UI_CTRL_TEXT_AREA, id))
+    let caret: Option<i64> = .None
+    for ev in inp.text_evs.view_of() {
+        if ev.submitted || (ev.id_hash != field && ev.id_hash != area) || !ui_owns_edit(inp, ui_edit_pane(inp.pane), ev.surface_id) { continue }
+        caret = .Some(ev.caret)
+    }
+    caret
+}
+
+/// The key that the text area `id` handed to its list since the last draw, or "".
+pub fn ui_list_key(inp: UiFrameInputs, id: str) -> str {
+    if inp.consumed { return "" }
+    let .Some(k) = inp.list_key else { return "" }
+    let ours = k.id_hash == fnv1a_u32(ui_key(inp, UI_CTRL_TEXT_AREA, id)) && ui_owns_edit(inp, ui_edit_pane(inp.pane), k.surface_id)
+    if ours { k.key.clone() } else { "" }
 }
 
 priv fn ui_is_finite(v: f64) -> bool { v - v == 0.0 }

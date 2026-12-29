@@ -165,6 +165,7 @@
                     ((id<BKIOSRowControl>)view).bkAxRow = row ? [self convertRect:CGRectMake(n->x, n->y, n->w, n->h) toView:view] : CGRectZero;
                 }
                 [arr addObject:view];
+                if (entry.isSecret) [arr addObject:((BKIOSSecretTextView *)view).bkEye];
             } else if (row) {
                 // Scrolled out of sight: this says what the control would, until VoiceOver comes to it and it scrolls in
                 BKIOSA11yElement *el = [[BKIOSA11yElement alloc] initWithAccessibilityContainer:self];

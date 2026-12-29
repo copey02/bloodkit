@@ -33,6 +33,18 @@ void bk_native_text_set_focus(uint64_t handle, uint32_t field_id, uint32_t focus
     }
 }
 
+uint32_t bk_native_text_caret(uint64_t handle, uint32_t field_id) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    return slot && slot->canvas ? [slot->canvas nativeTextCaret:field_id] : 0u;
+}
+
+uint32_t bk_native_text_replace(uint64_t handle, uint32_t field_id, uint64_t from, uint64_t to, const uint8_t *text, size_t len) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->canvas) return 0u;
+    NSString *put = len ? [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] : @"";
+    return put && [slot->canvas replaceNativeText:field_id from:from to:to with:put] ? 1u : 0u;
+}
+
 uint32_t bk_native_text_is_focused(uint64_t handle, uint32_t field_id) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (slot && slot->canvas) {
@@ -432,6 +444,12 @@ static UIImage *bk_ios_decode_picture(NSString *path) {
     dbl.delegate = self;
     [self.bkScroll addGestureRecognizer:dbl];
     [single requireGestureRecognizerToFail:dbl];
+    for (NSNumber *way in @[@(UISwipeGestureRecognizerDirectionLeft), @(UISwipeGestureRecognizerDirectionRight)]) {
+        UISwipeGestureRecognizer *swipe = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(onSwipe:)];
+        swipe.direction = way.unsignedIntegerValue;
+        swipe.delegate = self;
+        [self.view addGestureRecognizer:swipe];
+    }
 
     [self bkShowIndex:self.bkIndex];
 }
@@ -556,6 +574,19 @@ static UIImage *bk_ios_decode_picture(NSString *path) {
 - (void)onSingleTap:(UITapGestureRecognizer *)gr {
     [self bkTapAtPoint:[gr locationInView:self.view]];
 }
+/// To the next picture or the one before it. In a zoomed picture the finger moves the picture.
+- (void)onSwipe:(UISwipeGestureRecognizer *)gr {
+    if (self.bkScroll.zoomScale > 1.05) return;
+    if (gr.direction == UISwipeGestureRecognizerDirectionLeft) [self bkKeyNext];
+    else [self bkKeyPrev];
+}
+/// VoiceOver's swipe with three fingers.
+- (BOOL)accessibilityScroll:(UIAccessibilityScrollDirection)way {
+    NSInteger was = self.bkIndex;
+    if (way == UIAccessibilityScrollDirectionLeft || way == UIAccessibilityScrollDirectionNext) [self bkKeyNext];
+    else if (way == UIAccessibilityScrollDirectionRight || way == UIAccessibilityScrollDirectionPrevious) [self bkKeyPrev];
+    return self.bkIndex != was;
+}
 - (void)onDoubleTap:(UITapGestureRecognizer *)gr {
     [self bkDoubleTapAtPoint:[gr locationInView:self.view]];
 }
@@ -586,7 +617,7 @@ static UIImage *bk_ios_decode_picture(NSString *path) {
 @end
 
 void bk_lightbox_show(uint64_t handle, const uint8_t *paths_buf, size_t paths_len, uint32_t index) {
-    BkWindowSlot *slot = bk_slot_get(handle);
+    BkWindowSlot *slot = bk_slot_get(handle ? handle : g_primary_handle);
     if (!slot || !slot->canvas) return;
     @autoreleasepool {
         NSArray<NSString *> *paths = bk_ios_lightbox_parse_paths(paths_buf, paths_len);

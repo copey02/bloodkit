@@ -5,6 +5,7 @@
 // Shared state and native views
 #include "private/01_imports_scroll_log_and_slots.inc"
 #include "private/02_text_inputs_and_controls.inc"
+#include "private/02a_secret_text_view.inc"
 #include "private/03_hosted_scroll_view.inc"
 
 // BKIOSSwipeRowHost and its collection view

@@ -28,7 +28,7 @@ import grade_app
 ROOT = Path(__file__).resolve().parents[1]
 BK = ROOT / "bin/bk"
 CI = bool(os.getenv("CI"))
-ENV = dict(os.environ, BK_BACKGROUND="1", DO_NOT_TRACK="1", PYTHONDONTWRITEBYTECODE="1")
+ENV = dict(os.environ, BK_BACKGROUND="1", BK_SIGN_ADHOC="1", DO_NOT_TRACK="1", PYTHONDONTWRITEBYTECODE="1")
 
 
 def run(cwd, *args, code=0, **overrides):

@@ -4,6 +4,7 @@
 #
 # Usage: ./scripts/test-bk-cli.sh
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 . "$ROOT/scripts/lib-local-lock.sh"

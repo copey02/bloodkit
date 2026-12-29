@@ -310,7 +310,19 @@ priv fn ui_native_text(mut presses: Vec<UiPress>, handle: u64, ev: Event) needs 
         id_hash: ev.a, surface_id: ev.d, text: host_event_text(handle, ev.text_off, ev.text_len),
         submitted: ev.kind == EV_NATIVE_TEXT_SUBMITTED, edit_rev: rev,
         flags: ui_native_text_event_flags(ev),
+        caret: ev.mods.to_i64() - 1i64, // the host counts from 1
     })
+}
+
+/// A key that a text area handed to its list (`NTF_LISTS`).
+priv fn ui_queue_list_key(mut presses: Vec<UiPress>, ev: Event) -> bool {
+    if ev.kind != EV_IME_COMMAND || ev.b != 2u32 { return false }
+    let key = if ev.a == IME_CMD_UP { "up" } else if ev.a == IME_CMD_DOWN { "down" } else if ev.a == IME_CMD_NEWLINE { "return" }
+        else if ev.a == IME_CMD_TAB { "tab" } else { "escape" }
+    let p = UiPress.none()
+    p.list_key = .Some(UiListKey { id_hash: ev.c, surface_id: ev.d, key })
+    presses.push(move p)
+    true
 }
 
 /// The inputs for drawing again within the same frame, so nothing appears a frame late: every event counts as seen,
@@ -642,6 +654,11 @@ pub fn ui_ingest_events<Msg: std.Clone>(
             ui_native_text(mut presses, app.win.handle, ev)
             continue
         }
+        if ui_queue_list_key(mut presses, ev) {
+            app.needs_redraw = true
+            app.idle_seconds = 0.0
+            continue
+        }
 
         // Native control changed (switch, slider, segmented, popup, stepper, date, color)
         if ev.kind == EV_NATIVE_CONTROL_CHANGED {
@@ -748,6 +765,19 @@ pub fn ui_ingest_events<Msg: std.Clone>(
             // macOS: split divider handling + AppController routing
             if ev.d == 0u32 || ev.d != rt.sheet_surface {
                 let _ = chrome_handle_event(mut rt.chrome, app.ctx, app.win.width_pt, ev)
+                if ui_is_field_escape(ev) {
+                    if rt.escape_key.len() > 0u64 {
+                        let p = UiPress.none()
+                        p.key = rt.escape_key.clone()
+                        p.mods = UI_MOD_FROM_FIELD
+                        presses.push(move p)
+                    } else {
+                        let _ = ui_keys_escape_page(rt, mut inp)
+                    }
+                    app.needs_redraw = true
+                    app.idle_seconds = 0.0
+                    continue
+                }
                 if ui_keys_event(mut rt, mut app, mut inp, ev) {
                     if inp.shortcut_key.len() > 0u64 {
                         let p = UiPress.none()
@@ -1266,8 +1296,13 @@ pub fn ui_exec_effects<Msg: std.Clone + std.Storable + std.Portable>(
             }
         } else if cmd.kind == UI_FX_WORK {
             if cmd.msg_idx_a >= 0i64 && cmd.msg_idx_a.to_u64() < msg_slots.len() {
-                if msg_slots[cmd.msg_idx_a.to_u64()].take() is .Some(m) { work_give(BkHost.work_box(), move m) }
+                if msg_slots[cmd.msg_idx_a.to_u64()].take() is .Some(m) {
+                    let worker_box = work_give_on(BkHost.work_box(), cmd.a, move m)
+                    if worker_box != 0u64 { BkHost.work_lane(worker_box) }
+                }
             }
+        } else if cmd.kind == UI_FX_SHOW_PICTURES {
+            let _ = host_show_pictures(win.handle, cmd.paths.view_of(), cmd.u.to_u64())
         } else if cmd.kind == UI_FX_SHARE_TEXT {
             host_share_show(win.handle, Point.new(win.width_pt * 0.5, win.height_pt * 0.5), cmd.a, false)
         } else if cmd.kind == UI_FX_EXCLUDE_FROM_BACKUP {
@@ -1292,6 +1327,8 @@ pub fn ui_exec_effects<Msg: std.Clone + std.Storable + std.Portable>(
             rt_set_goal(mut rt, cmd.a, "", "", UI_GOAL_LIST | UI_GOAL_ANIMATED)
         } else if cmd.kind == UI_FX_SCROLL_ROW {
             rt_set_goal(mut rt, cmd.a, cmd.b, cmd.c, cmd.u)
+        } else if cmd.kind == UI_FX_TEXT_REPLACE {
+            rt.text_edits.push(UiTextEdit { field: cmd.a.clone(), from: cmd.msg_idx_a.to_u64(), to: cmd.msg_idx_b.to_u64(), text: cmd.b.clone() })
         } else if cmd.kind == UI_FX_FOCUS_FIELD {
             rt.focus_field_req = cmd.a.clone()
             rt.unfocus_req = cmd.a.len() == 0u64
@@ -1312,6 +1349,10 @@ pub fn ui_exec_effects<Msg: std.Clone + std.Storable + std.Portable>(
             let _ = host_notify_schedule_at(win.handle, rt_alloc_req_id(mut rt), cmd.a, cmd.b, cmd.c, cmd.f)
         } else if cmd.kind == UI_FX_NOTIFY_DAILY {
             let _ = host_notify_schedule_daily(win.handle, rt_alloc_req_id(mut rt), cmd.a, cmd.b, cmd.c, cmd.i1, cmd.i2)
+        } else if cmd.kind == UI_FX_NOTIFY_OPEN {
+            let _ = host_notify_open(win.handle, rt_alloc_req_id(mut rt), cmd.a, cmd.b, cmd.c, cmd.d, cmd.f, cmd.u != 0u32, cmd.actions.view_of())
+        } else if cmd.kind == UI_FX_NOTIFY_SETTINGS {
+            let _ = host_open_notification_settings()
         } else if cmd.kind == UI_FX_NOTIFY_CANCEL {
             host_notify_cancel(cmd.a)
         } else if cmd.kind == UI_FX_SAVE_WIN_STATE {

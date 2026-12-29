@@ -38,6 +38,9 @@ pub const UI_FX_NOTIFY_CANCEL: u32      = 30u32
 pub const UI_FX_SAVE_WIN_STATE: u32     = 31u32
 pub const UI_FX_REPEAT_EVERY: u32       = 32u32
 pub const UI_FX_REPEAT_STOP: u32        = 33u32
+pub const UI_FX_NOTIFY_OPEN: u32        = 34u32
+pub const UI_FX_NOTIFY_SETTINGS: u32    = 35u32
+pub const UI_FX_TEXT_REPLACE: u32       = 36u32
 pub const UI_FX_TIMER_AFTER: u32        = 40u32
 pub const UI_FX_TIMER_CANCEL: u32       = 41u32
 pub const UI_FX_OPEN_FILE: u32          = 42u32
@@ -56,6 +59,7 @@ pub const UI_FX_UNDO_PERFORM: u32       = 65u32
 pub const UI_FX_SET_BADGE: u32          = 66u32
 pub const UI_FX_DB_WATCH: u32           = 67u32
 pub const UI_FX_COPY_TEXT: u32          = 68u32
+pub const UI_FX_SHOW_PICTURES: u32      = 69u32
 
 /// `UiEffectCmd.u` of a notice whose button undoes the step before it, and the request-ID bit that marks its answer.
 pub const UI_NOTICE_UNDO: u32 = 0x80000000u32
@@ -85,6 +89,17 @@ pub fn Effects.exclude_from_backup<Msg>(mut fx: Effects<Msg>, path: str) {
     fx_push_cmd(mut fx, UI_FX_EXCLUDE_FROM_BACKUP, path, "", "", 0u32, Color.clear(), -1i64, -1i64)
 }
 
+/// Shows the image files at `paths` one at a time over everything in the window, starting with `paths[index]`: a
+/// lightbox on the Mac and a full screen on iPhone and iPad. The arrow keys turn to the next, and so does a swipe on iPhone
+/// and iPad. A double click or a pinch zooms, and Escape closes it. An `index` past the end is the last picture, and no paths show nothing.
+pub fn Effects.show_pictures<Msg>(mut fx: Effects<Msg>, paths: Vec<str>, index: u32) {
+    if paths.len() == 0u64 { return }
+    let cmd = fx_cmd(UI_FX_SHOW_PICTURES, "", "", "")
+    cmd.u = index
+    cmd.paths = paths.clone()
+    fx.cmds.push(move cmd)
+}
+
 pub struct UiEffectCmd {
     pub kind: u32
     pub a: str
@@ -103,6 +118,68 @@ pub struct UiEffectCmd {
     pub color: Color
     pub msg_idx_a: i64
     pub msg_idx_b: i64
+    /// The files of UI_FX_SHOW_PICTURES
+    pub paths: Vec<str> = []
+    /// The buttons of UI_FX_NOTIFY_OPEN
+    pub actions: Vec<NotifyAction> = []
+}
+
+/// A button of a notification, for `fx.notify_with_actions`. Pressing it sends `url` to `app.on_open_url`:
+/// `NotifyAction.button("Approve", "demo://run/7/approve")`, `NotifyAction.reply("Reply", "demo://chat/7", "Message")`.
+@derive(Eq)
+pub struct NotifyAction {
+    pub title: str
+    /// Empty: the notification's own
+    pub url: str = ""
+    /// Asks for a line of text. It comes with the URL: read it with `notify_reply(url)`.
+    pub reply: bool = false
+    pub placeholder: str = ""
+    /// Red, for what can't be undone
+    pub destructive: bool = false
+    /// Brings the app forward too. Without it the user stays where they are.
+    pub opens_app: bool = false
+}
+
+pub fn NotifyAction.button(title: str, url: str) -> NotifyAction { NotifyAction { title: title.clone(), url: url.clone() } }
+pub fn NotifyAction.reply(title: str, url: str, placeholder: str) -> NotifyAction {
+    NotifyAction { title: title.clone(), url: url.clone(), reply: true, placeholder: placeholder.clone() }
+}
+pub fn NotifyAction.with_destructive(move a: NotifyAction, on: bool) -> NotifyAction { a.destructive = on; a }
+pub fn NotifyAction.with_opens_app(move a: NotifyAction, on: bool) -> NotifyAction { a.opens_app = on; a }
+
+/// What the user typed into the reply of a notification, from the URL `app.on_open_url` got: BloodKit adds it as the last
+/// query item, `reply`. `.None` for any other URL.
+pub fn notify_reply(url: str) -> Option<str> {
+    let b = std.bytes.of_str(url)
+    let end = b.len()
+    for i in 0..b.len() { if b[i] == 35u8 { end = i; break } } // '#'
+    let name = std.bytes.of_str("reply=")
+    let from = 0u64 // 0: there is none
+    for i in 1..end {
+        if (b[i - 1u64] != 63u8 && b[i - 1u64] != 38u8) || i + name.len() > end { continue } // '?' and '&'
+        let same = true
+        for k in 0..name.len() { if b[i + k] != name[k] { same = false; break } }
+        if same { from = i + name.len() }
+    }
+    if from == 0u64 { return .None }
+    let out: Vec<u8> = Vec.new()
+    let i = from
+    while i < end {
+        if b[i] == 38u8 { return .None } // not the last, so not ours
+        if b[i] == 37u8 && i + 2u64 < end && ui_hex_digit(b[i + 1u64]) < 16u8 && ui_hex_digit(b[i + 2u64]) < 16u8 {
+            out.push(ui_hex_digit(b[i + 1u64]) * 16u8 + ui_hex_digit(b[i + 2u64]))
+            i = i + 3u64
+        } else {
+            out.push(b[i])
+            i = i + 1u64
+        }
+    }
+    .Some(bytes_to_str_lossy(out.view_of(), out.len()))
+}
+
+/// 16 for what is no digit
+priv fn ui_hex_digit(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else { 16u8 }
 }
 
 pub struct Effects<Msg> {
@@ -424,6 +501,15 @@ pub fn Effects.focus_field<Msg>(mut fx: Effects<Msg>, field_id: str) {
     fx_push_cmd(mut fx, UI_FX_FOCUS_FIELD, field_id, "", "", 0u32, Color.clear(), -1i64, -1i64)
 }
 
+/// Puts `text` in place of the bytes from `from` up to `to` of a text field or area, as if it had been typed: Undo takes it back,
+/// the caret stands after it, and the binding hears of it as of any edit. For taking a name or command from a list
+/// (`TextAreaOptions.with_lists`, `s.on_typed`): `fx.text_replace("note", at, caret, "@ann ")`. Setting the binding instead
+/// would clear Undo. Nothing happens past the end of the text, in the middle of a character, or in a field out of sight.
+/// The keyboard stays where it is, but a one-line field on the Mac takes it.
+pub fn Effects.text_replace<Msg>(mut fx: Effects<Msg>, field: str, from: u64, to: u64, text: str) {
+    fx_push_cmd(mut fx, UI_FX_TEXT_REPLACE, field, text, "", 0u32, Color.clear(), from.to_i64(), to.to_i64())
+}
+
 pub fn Effects.unfocus<Msg>(mut fx: Effects<Msg>) {
     fx_push_cmd(mut fx, UI_FX_UNFOCUS, "", "", "", 0u32, Color.clear(), -1i64, -1i64)
 }
@@ -441,7 +527,44 @@ pub fn Effects.prompt<Msg>(mut fx: Effects<Msg>, key: str, title: str, message: 
     fx.cmds.push(move cmd)
 }
 
+/// Sends a notification that opens something: a click on it brings the app forward and sends `url` to `app.on_open_url`, also
+/// when the app wasn't running. A newer one with the same `url` replaces it, and `fx.notify_cancel(url)` takes it back.
+/// `quiet`: not shown while the app is in front. Asks for permission when nobody has yet.
+pub fn Effects.notify_open<Msg>(mut fx: Effects<Msg>, title: str, body: str, url: str, quiet: bool) {
+    fx.notify_schedule_with_actions(url, title, body, url, 0.0, quiet, [])
+}
+
+/// `notify_open` with buttons, such as Approve and Reply. iOS shows up to four and a Mac up to ten.
+pub fn Effects.notify_with_actions<Msg>(mut fx: Effects<Msg>, title: str, body: str, url: str, quiet: bool, move actions: Vec<NotifyAction>) {
+    fx.notify_schedule_with_actions(url, title, body, url, 0.0, quiet, move actions)
+}
+
+/// `notify_open` in `after_secs` seconds, also when the app is closed by then. One with the same `id` replaces it, and
+/// `fx.notify_cancel(id)` cancels it.
+pub fn Effects.notify_schedule_open<Msg>(mut fx: Effects<Msg>, id: str, title: str, body: str, url: str, after_secs: f64, quiet: bool) {
+    fx.notify_schedule_with_actions(id, title, body, url, after_secs, quiet, [])
+}
+
+/// `notify_schedule_open` with buttons.
+pub fn Effects.notify_schedule_with_actions<Msg>(
+    mut fx: Effects<Msg>, id: str, title: str, body: str, url: str, after_secs: f64, quiet: bool, move actions: Vec<NotifyAction>
+) {
+    let cmd = fx_cmd(UI_FX_NOTIFY_OPEN, id, title, body)
+    cmd.d = url.clone()
+    cmd.f = after_secs
+    cmd.u = if quiet { 1u32 } else { 0u32 }
+    cmd.actions = move actions
+    fx.cmds.push(move cmd)
+}
+
+/// Opens the app's own page of the notification settings, for a user who refused them and wants them back.
+pub fn Effects.open_notification_settings<Msg>(mut fx: Effects<Msg>) {
+    fx.cmds.push(fx_cmd(UI_FX_NOTIFY_SETTINGS, "", "", ""))
+}
+
 /// Asks for permission to send notifications. The answer arrives in `app.notify_permission_changed()`.
+/// The system asks the user once. On the Mac it asks with a banner, and one that goes away unanswered counts as a refusal, so
+/// when `app.notify_permission_denied()` offer a button that does `fx.open_notification_settings()`.
 pub fn Effects.notify_request_permission<Msg>(mut fx: Effects<Msg>) {
     fx.cmds.push(fx_cmd(UI_FX_NOTIFY_AUTH, "", "", ""))
 }
@@ -549,10 +672,21 @@ pub fn Effects.post_wake<Msg>(mut fx: Effects<Msg>, key: str, payload: str) {
 
 /// Hands `msg` to the app's worker, whose `w.next()` gives it. Needs `pub fn work(w: bloodkit.Worker<Msg>)`; without
 /// one it goes nowhere.
-pub fn Effects.work<Msg>(mut fx: Effects<Msg>, move msg: Msg) {
+pub fn Effects.work<Msg>(mut fx: Effects<Msg>, move msg: Msg) { fx.work_on("", move msg) }
+
+/// `fx.work(msg)` for a worker of its own: the jobs of one `lane` run one after another, and never wait for another
+/// lane's. So an upload or a stream that stays open holds up no lookup. The first message to a lane starts its thread,
+/// which runs the same `work` function, and there `w.lane()` is this name. It lives until the app quits, so use a few
+/// fixed names ("stream", "uploads"), not one for each job. Lane "" is the one of `fx.work`.
+///
+/// ```blood
+/// fx.work_on("stream", .Listen(url))
+/// fx.work_on("lookups", .Find(text))
+/// ```
+pub fn Effects.work_on<Msg>(mut fx: Effects<Msg>, lane: str, move msg: Msg) {
     let idx = fx.msgs.len().to_i64()
     fx.msgs.push(move msg)
-    fx_push_cmd(mut fx, UI_FX_WORK, "", "", "", 0u32, Color.clear(), idx, -1i64)
+    fx_push_cmd(mut fx, UI_FX_WORK, lane, "", "", 0u32, Color.clear(), idx, -1i64)
 }
 
 /// Posts a numeric-tagged wake message directly from `on(...)`, read via `app.wake_tag(tag)`.

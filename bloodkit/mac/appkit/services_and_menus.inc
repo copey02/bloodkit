@@ -162,6 +162,7 @@ static void bk_menu_flags_apply(BkWindowSlot *slot) {
 @implementation BKCanvasView (Commands)
 - (BOOL)sidebarHasNewSelection { return [_sidebarMgr hasNewSelection]; }
 - (BOOL)coverIsOpen { return _coverOpen; }
+- (void)toolbarFollowsInspector { [_toolbarMgr followInspector]; }
 - (BOOL)focusToolbarSearch:(BOOL)act { return [_toolbarMgr focusSearch:act]; }
 @end
 

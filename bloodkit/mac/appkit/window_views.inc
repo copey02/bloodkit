@@ -88,6 +88,8 @@ static void bk_report_scale(BkWindowSlot *slot) {
 @interface BKCanvasView (Commands)
 /// The full-window page over all others is open.
 - (BOOL)coverIsOpen;
+/// Lets the toolbar's items over the inspector go with its edge.
+- (void)toolbarFollowsInspector;
 /// Whether there is a search field in the toolbar to go to, and with `act` goes there.
 - (BOOL)focusToolbarSearch:(BOOL)act;
 /// The user picked another sidebar row, and the app has not heard of it yet.

@@ -3,6 +3,7 @@
 # doesn't have, shows its label. One with a symbol shows only that, also after the symbol changes while the app runs.
 # Every one keeps its name for VoiceOver and in the menu of a toolbar that is too narrow, and answers a press.
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 test_harness_init bk_mac_toolbar
 

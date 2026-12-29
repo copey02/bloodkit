@@ -845,8 +845,13 @@ static NSText *bk_editor_of(NSView *v) {
 @property (nonatomic, assign) BOOL dirtySubmitted;
 @property (nonatomic, assign) BOOL isFocused;
 @property (nonatomic, assign) BOOL suppressing;
+@property (nonatomic, assign) BOOL escapes;     // BK_NTF_ESCAPES
+@property (nonatomic, assign) BOOL lists;       // BK_NTF_LISTS
+@property (nonatomic, strong) BKTextMarks *marks;
+@property (nonatomic, assign) BOOL appReveals;  // the app's last word on BK_NTF_REVEALED
 @property (nonatomic, assign) BOOL usedThisFrame;
 - (NSString *)currentText;
+- (uint32_t)caretMark;
 @end
 
 @implementation BKMacHostedTextEntry
@@ -854,6 +859,11 @@ static NSText *bk_editor_of(NSView *v) {
 - (uint32_t)hostedId { return self.fieldId; }
 - (NSString *)currentText { return (self.textView ? self.textView.string : self.field.stringValue) ?: @""; }
 - (NSView *)keyView { return self.textView ?: self.field; }
+/// See bk_native_text_caret.
+- (uint32_t)caretMark {
+    NSText *ed = self.textView ?: self.field.currentEditor;
+    return ed ? bk_caret_mark(ed.string ?: @"", ed.selectedRange.location) : 0u;
+}
 @end
 
 @interface BKMacPopoverEntry : NSObject
@@ -950,6 +960,7 @@ static NSText *bk_editor_of(NSView *v) {
 - (NSSearchField *)searchField;
 - (void)refreshTrackingSeparators;
 - (void)refreshInspectorTrackingSeparator;
+- (void)followInspector;
 - (void)shutdown;
 @end
 
@@ -965,6 +976,9 @@ static NSText *bk_editor_of(NSView *v) {
 - (instancetype)initWithHandle:(uint64_t)handle canvas:(BKCanvasView *)canvas;
 - (void)syncSplit:(const BkMacSplitConfig *)cfg strings:(const uint8_t *)strings stringsLen:(size_t)stringsLen;
 - (void)readLayout:(BkMacSplitLayout *)outLayout;
+- (void)holdInspectorWidth;
+- (CGFloat)inspectorShown;
+- (CGFloat)inspectorWidth;
 - (void)toggleSidebar;
 - (void)toggleInspector;
 - (void)setOpenSidebar:(int32_t)sidebarOpen inspector:(int32_t)inspectorOpen animated:(BOOL)animated;

@@ -101,6 +101,14 @@
 - (UIScrollView *)bkEdgeScroll;
 @end
 
+/// The tabs of a page, in the navigation bar.
+@interface BKIOSNavTabs : UISegmentedControl
+@property (nonatomic, assign) uint64_t bkKey;        // which tabs it was made for
+@property (nonatomic, assign) uint64_t bkPickEvent;  // the event of the last pick
+@end
+@implementation BKIOSNavTabs
+@end
+
 @interface BKIOSNavPageViewController : UIViewController
 @property (nonatomic, strong) UIView *bkSnapshot;
 @property (nonatomic, assign) uint32_t bkLevelIndex;

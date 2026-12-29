@@ -199,12 +199,16 @@
     bk_slot_push_event(slot, ev);
 }
 
-- (void)pushImeCmd:(uint32_t)cmd {
+- (void)pushImeCmd:(uint32_t)cmd { [self pushImeCmd:cmd fromField:NO]; }
+
+/// `fromField` for a key that a text field with the keyboard passed on: the page takes it as if nobody was typing.
+- (void)pushImeCmd:(uint32_t)cmd fromField:(BOOL)fromField {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot) return;
     BkEvent ev = {0};
     ev.kind = BK_EV_IME_COMMAND;
     ev.a = cmd;
+    ev.b = fromField ? 1u : 0u;
     bk_slot_push_event(slot, ev);
     [self requestDisplayLinkWake:YES];
 }

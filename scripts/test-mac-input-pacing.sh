@@ -16,6 +16,7 @@
 #      all 22 messages in exact order while pacing presented frames to the refresh rate.
 #   8. Shared data updates on a 120 Hz window reach its 60 Hz peer at the peer's own rate.
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 
 . "$(dirname "$0")/lib-test-harness.sh"
 test_harness_init bk_input_pacing_mac

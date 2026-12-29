@@ -194,6 +194,13 @@ static void bk_slot_push_prompt_result(BkWindowSlot *slot, uint32_t request_id, 
     if (slot->canvas) [slot->canvas requestDisplayLinkWake:YES];
 }
 
+/// A URL that came with a notification, shortcut or activity, unless it is a file's.
+static NSURL *bk_inbound_url(id value) {
+    if (![value isKindOfClass:NSString.class]) return nil;
+    NSURL *url = [NSURL URLWithString:value];
+    return url.scheme.length && !url.isFileURL ? url : nil;
+}
+
 // Deliver a URL whole or not at all. It can carry OAuth tokens, so log only its size.
 static void bk_slot_push_open_url(BkWindowSlot *slot, NSString *url_str) {
     if (!slot || !url_str.length) return;
