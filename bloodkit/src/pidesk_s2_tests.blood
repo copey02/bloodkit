@@ -384,3 +384,65 @@ test "tabs take the title's place on iPhone and iPad" {
     ios_split_toggle_primary(mut split)
     assert((split.cfg.flags & ISPLIT_TOGGLE_PRIMARY) != 0u32)
 }
+
+/// Two destinations that keep their details as they were left, one without any, and one that always opens them.
+priv fn keeping_plan(active: str, shows: u64 = 0u64) -> UiPlan {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    let app = App<str>.new(move inp)
+    for id in ["a", "b", "plain", "opens"] {
+        app.destination(id, id, "circle") { d =>
+            d.form { f => f.section("") { s => s.text("Page") } }
+            if id != "plain" { d.detail("info", "Info") { p => p.form { f => f.section("") { s => s.text("Detail") } } } }
+            if id == "a" || id == "b" { d.keep_detail(); d.show_detail(shows) }
+        }
+    }
+    app.plan.active_dest_id = active.clone()
+    app.plan.clone()
+}
+
+@tag("vm")
+test "keep_detail has an inspector to open and doesn't open it" {
+    let plan = keeping_plan("a")
+    let d = plan.destinations[0].clone()
+    let r = UiDetailRequests {}
+    assert(d.detail_keeps && r.wants_inspector(d))
+    // Whatever else the app says of it, its button is there
+    d.reveal_detail = false
+    assert(r.wants_inspector(d) && !r.wants_inspector(plan.destinations[2]))
+}
+
+test "keep_detail: closed at launch with its button there, and then as it was left on every destination" {
+    provide { BkHost } {
+        for first in ["a", "plain"] {
+            let win = window_create(WindowConfig.headless("Keeps", 1200.0, 700.0))
+            let ctx = RenderContext.new(win.handle)
+            let rt = UiWindowRuntime.new("Keeps", "dev.bloodkit.test.keeps")
+            keeping_shows(mut rt, mut win, mut ctx, first, 0u64, false)
+            // Closed on each until the person opens it
+            keeping_shows(mut rt, mut win, mut ctx, "a", 0u64, false)
+            keeping_shows(mut rt, mut win, mut ctx, "b", 0u64, false)
+            chrome_toggle_inspector(mut rt.chrome, win)
+            for id in ["b", "a", "b"] { keeping_shows(mut rt, mut win, mut ctx, id, 0u64, true) }
+            // One without details between them changes nothing
+            keeping_shows(mut rt, mut win, mut ctx, "plain", 0u64, false)
+            keeping_shows(mut rt, mut win, mut ctx, "a", 0u64, true)
+            chrome_toggle_inspector(mut rt.chrome, win)
+            for id in ["a", "plain", "b", "a"] { keeping_shows(mut rt, mut win, mut ctx, id, 0u64, false) }
+            // The app can ask for it, and the usual kind opens its own
+            keeping_shows(mut rt, mut win, mut ctx, "a", 1u64, true)
+            chrome_toggle_inspector(mut rt.chrome, win)
+            keeping_shows(mut rt, mut win, mut ctx, "a", 1u64, false)
+            keeping_shows(mut rt, mut win, mut ctx, "opens", 1u64, true)
+            window_destroy(win)
+        }
+    }
+}
+
+/// Shows a destination, whose inspector must then be open or not, with the button for it in the toolbar if it has one.
+priv fn keeping_shows(mut rt: UiWindowRuntime, mut win: Window, mut ctx: RenderContext, active: str, shows: u64, open: bool) needs { BkHost, std.test.Asserts } {
+    let _ = ui_render_mac(mut rt, mut win, mut ctx, keeping_plan(active, shows), false)
+    if rt.chrome.inspector_open != open || rt.chrome.has_inspector != (active != "plain") {
+        std.test.fail_msg("${active}: the inspector is ${if rt.chrome.inspector_open { "open" } else { "closed" }}")
+    }
+}

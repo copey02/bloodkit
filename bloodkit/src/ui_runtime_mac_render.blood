@@ -2298,8 +2298,17 @@ priv fn ui_mac_limits_for(rt: UiWindowRuntime, win: Window, want_sidebar: bool, 
     ui_mac_inspector_limits(win.width_pt, sw, UI_MAC_CONTENT_MIN_W, requested)
 }
 
-/// Gives the window the panes that the plan has, and tells where they are.
-priv fn ui_mac_panes(mut rt: UiWindowRuntime, win: Window, want_sidebar: bool, want_inspector: bool, limits: UiInspectorLimits) -> ChromeLayout needs { BkHost } {
+/// Whether the inspector is about to be there for the first time since launch, on a destination that lets it start closed
+/// (`Destination.keep_detail`). One that was open before `bk dev` started the app again is not at a launch.
+priv fn ui_mac_starts_closed(rt: UiWindowRuntime, dest: UiDestinationPlan) -> bool {
+    if !dest.has_detail || !dest.detail_keeps || rt.detail_shown_in.len() > 0u64 { return false }
+    let was = kept_find(rt.dev.kept, "inspector")
+    was < 0i64 || !rt.dev.kept[was.to_u64()].yes
+}
+
+/// Gives the window the panes that `dest` has, and tells where they are.
+priv fn ui_mac_panes(mut rt: UiWindowRuntime, win: Window, want_sidebar: bool, want_inspector: bool, dest: UiDestinationPlan, limits: UiInspectorLimits) -> ChromeLayout needs { BkHost } {
+    let starts_closed = want_inspector && ui_mac_starts_closed(rt, dest)
     let in_min = if limits.min_w > 1.0 { limits.min_w } else { UI_MAC_INSPECTOR_DEFAULT_MIN_W }
     let in_max = if limits.max_w >= in_min { limits.max_w } else { in_min }
     let in_target0 = if want_inspector {
@@ -2327,11 +2336,13 @@ priv fn ui_mac_panes(mut rt: UiWindowRuntime, win: Window, want_sidebar: bool, w
             if want_inspector && rt.chrome.inspector_target_w < 120.0 { rt.chrome.inspector_target_w = 290.0 }
             // The person may have hidden or shown the inspector since the last frame. Hear about it while it is still there.
             chrome_sync_hosted_split(mut rt.chrome)
+            if starts_closed { rt.chrome.user_inspector_open = false }
             chrome_set_panes(mut rt.chrome, want_sidebar, want_inspector)
         } else if changed && rt.chrome.hosted {
             chrome_sync_hosted_split(mut rt.chrome)
         }
     }
+    if starts_closed && rt.chrome.inspector_open { chrome_set_inspector_open(mut rt.chrome, false, false) }
     chrome_layout_hosted(mut rt.chrome, win)
 }
 
@@ -2373,7 +2384,7 @@ priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPl
                 for d in plan.destinations { if !d.ios_only { shown = shown + 1u64 } }
                 let want_ins = rt.detail_requests.wants_inspector(dest)
                 let lim = ui_mac_limits_for(rt, win, shown >= 2u64, dest)
-                let lay = ui_mac_panes(mut rt, win, shown >= 2u64, want_ins, lim)
+                let lay = ui_mac_panes(mut rt, win, shown >= 2u64, want_ins, dest, lim)
                 if if n > 0u64 { ui_mac_page_asks(mut rt, dest.pushed_pages[n - 1u64], lay.content.w, false, passes) } else { ui_mac_page_asks(mut rt, dest.root_page, lay.content.w, false, passes) } { again = true }
                 if adapts {
                     let w = ui_mac_form_box_w(lay.content.w, false)
@@ -2497,12 +2508,12 @@ pub fn ui_render_mac(
     let want_inspector = active_di >= 0i64 && rt.detail_requests.wants_inspector(active_dest)
     let limits = ui_mac_limits_for(rt, win, want_sidebar, active_dest)
 
-    let lay = ui_mac_panes(mut rt, win, want_sidebar, want_inspector, limits)
+    let lay = ui_mac_panes(mut rt, win, want_sidebar, want_inspector, active_dest, limits)
 
     // `Destination.reveal_detail`: open on frame 1, on destination switches, and when reveal turns back on.
-    // `Destination.show_detail`: open whenever the app asks again. `toggle_detail`: open or close.
+    // `Destination.show_detail`: open whenever the app asks again. `toggle_detail`: open or close. `keep_detail`: as it is.
     if active_di >= 0i64 && active_dest.has_detail {
-        let should_open = ui_detail_reveal_should_open(rt.detail_shown_in, rt.detail_revealed, active_dest.id, active_dest.reveal_detail, active_dest.has_detail, lay.inspector_visible)
+        let should_open = ui_detail_reveal_should_open(rt.detail_shown_in, rt.detail_revealed, active_dest.id, active_dest.reveal_detail && !active_dest.detail_keeps, active_dest.has_detail, lay.inspector_visible)
         let is_open = lay.inspector_visible && rt.chrome.inspector_open
         let shows = rt.detail_requests.now == active_dest.id
         let turned = rt.detail_requests.toggle == active_dest.id && !shows
