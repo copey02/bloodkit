@@ -67,6 +67,12 @@ def run(cmd, cwd=None, env=None, check=False, timeout=120):
     return proc
 
 
+def dx_queries():
+    """Searches that agents missed, written by `bk dx-report --write-regressions scripts --apply`."""
+    path = Path(__file__).resolve().parent / "dx-queries.json"
+    return [(e["query"], e["expected"]) for e in json.loads(path.read_text())] if path.is_file() else []
+
+
 def audit_manifest():
     manifest = json.loads((RECIPES / "manifest.json").read_text())
     entries = manifest.get("recipes", [])
@@ -283,6 +289,9 @@ def verify_packages(entries, shadow, check_notes=True):
 
 
 UPDATE_UNCOVERED = False
+
+
+QUERIES += dx_queries()
 
 
 def main():

@@ -32,15 +32,31 @@ def blood(obj, stage):
         if detail and not obj.get("ok"):
             errors.append(test["name"] + ": " + detail)
     for raw in errors:
-        match = re.match(r"\[\w+\] rejected (\w+): (.*)", raw, re.S)
-        code, message = match.groups() if match else ("failed", raw.splitlines()[0])
+        head = raw.split("\n", 1)[0]
+        match = re.match(r"\[\w+\] rejected (\w+): (.*)", head, re.S)
+        unsupported = re.match(r"\[\w+\] unsupported closure: (.*)", head, re.S)
+        if match:
+            code, message = match.groups()
+        elif unsupported:
+            code, message = "unsupported:closure", unsupported[1]
+        else:
+            code, message = "failed", head
         loc = re.search(r"([^\s:()]+\.blood):(\d+):(\d+)", raw)
         if loc:
             path, line, col = loc.groups()
+            # Cut only the primary location suffix; messages may say "at" elsewhere.
             message = message.split(" at " + path)[0]
-            yield diagnostic(stage, code, message, path.strip(), int(line), int(col))
+            item = diagnostic(stage, code, message, path.strip(), int(line), int(col))
         else:
-            yield diagnostic(stage, code, message)
+            item = diagnostic(stage, code, message)
+        related = [dict(file=m[0], line=int(m[1]), column=int(m[2]), message=m[3].strip())
+                   for m in re.findall(r"(?m)^ *at ([^\s:()]+\.blood):(\d+):(\d+) \(expr \d+\): (.*)$", raw)]
+        hint = re.search(r"(?m)^ *hint: (.*)$", raw)
+        if related:
+            item["related"] = related
+        if hint:
+            item["hint"] = hint[1].strip()
+        yield item
 
 
 def sarif(obj):
@@ -110,6 +126,11 @@ def main():
         import bk_diag
         bk_diag.enrich_all(findings)
     except Exception:
+        pass
+    try:
+        import trace_dx
+        trace_dx.command(command, findings, proc.returncode == 0)
+    except ImportError:
         pass
     report(command, stages, findings, proc.returncode)
 

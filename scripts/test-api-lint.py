@@ -33,7 +33,9 @@ for alias in ("app.page", "p.virtual_list", "r.icon", "c.rows", "f.section", "s.
 
 for name in ("rows100k", "log", "player"):
     result = lint(ROOT, name)
-    assert result["ok"] and not any(d["stage"] == "bloodkit" for d in result["diagnostics"])
+    # The draw-cost rules are advice and fire on real work in log and player.
+    assert result["ok"] and not any(d["stage"] == "bloodkit" and not d["code"].startswith("bk/draw-")
+                                    for d in result["diagnostics"])
 
 with tempfile.TemporaryDirectory() as tmp:
     cwd = Path(tmp)
@@ -86,3 +88,35 @@ shader, = parse("shader.metal:31:9: error: bad declaration", "metal")
 assert shader["line"] == 31 and shader["column"] == 9
 issue, = parse("  ! Missing compiler\n    Fix: Install it\n", "doctor")
 assert issue["severity"] == "warning" and issue["fix"] == "Install it"
+
+# Draw-loop, draw-sort, draw-scan and interpolation shorthand, without a compile.
+import bk_lint
+
+helpers = """
+fn visible(data: Data) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0u64..data.items.len() { out.push(i) }
+    out
+}
+fn ordered(mut v: Vec<u64>) { v.sort_by({ a, b => a.cmp(b) }) }
+fn page(mut data: Data) { ordered(mut data.items) }
+"""
+view = """
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    for item in 0u64..data.items.len() { app.title("$data.count items, $5, ${data.count}, $name.") }
+    let rows = visible(data)
+    page(mut data)
+    data.items.sort()
+    let cached = win.cache.ensure(key, { => visible(data) })
+    // bk-lint: allow draw-sort
+    data.items.sort()
+    app.page("p", "P") { p => p.virtual_list("rows_$data", 1u64) { r => r.title("x") } }
+}
+"""
+files = {Path("state.blood"): helpers, Path("draw.blood"): view}
+parsed = {path: bk_lint.tokenize(text) for path, text in files.items()}
+table = bk_lint.functions(parsed)
+found = Counter(d["code"][3:] for path, text in files.items()
+                for d in bk_lint.scan(path, text, parsed[path], set(), {}, table))
+assert found == Counter({"draw-loop": 1, "draw-scan": 1, "draw-sort": 2, "interp-shorthand": 1, "unstable-id": 1}), found
+print("draw-cost and interpolation rules ok")
