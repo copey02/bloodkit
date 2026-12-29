@@ -1,5 +1,6 @@
 // Loaded into the app of scripts/test-pidesk-s2.sh on the Mac. Presses keys, clicks and sends commands, and looks at the real
 // AppKit views. The app stays in the background: `active` below only pretends, and secure input is counted, never switched on.
+#include <stdatomic.h>
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UserNotifications/UserNotifications.h>
@@ -162,6 +163,185 @@ static void testDetail(void) {
     command("show");
     step(0.8, ^{});
     check(!inspector().isCollapsed, @"show_detail: the next request opens it again");
+}
+
+// --- Tabs and buttons over the inspector ---
+
+static _Atomic uint64_t g_frames, g_wakes, g_steps;
+static uint64_t all(void) { return atomic_load(&g_frames) + atomic_load(&g_wakes) + atomic_load(&g_steps); }
+static _Atomic BOOL g_pretends;
+static CGFloat g_shown;
+
+static id splits(void) {
+    NSView *canvas = find(mainWindow().contentView, ^BOOL(NSView *x) { return [x respondsToSelector:NSSelectorFromString(@"splitManager")]; });
+    return [canvas valueForKey:@"splitManager"];
+}
+static CGFloat shownNow(void) { return [[splits() valueForKey:@"inspectorShown"] doubleValue]; }
+static NSToolbarItem *barItem(NSString *label) {
+    for (NSToolbarItem *i in mainWindow().toolbar.items) if ([i.label isEqualToString:label]) return i;
+    return nil;
+}
+static NSView *viewerOf(NSToolbarItem *item) {
+    return item ? find(mainWindow().contentView.superview, ^BOOL(NSView *x) {
+        return [NSStringFromClass(x.class) isEqualToString:@"NSToolbarItemViewer"] && [x valueForKey:@"item"] == item;
+    }) : nil;
+}
+static NSRect placeOf(NSString *label) {
+    NSView *v = viewerOf(barItem(label));
+    return v ? [v convertRect:v.bounds toView:nil] : NSZeroRect;
+}
+static NSSegmentedControl *tabs(void) { return (NSSegmentedControl *)find(barItem(@"Info").view, ^BOOL(NSView *x) { return [x isKindOfClass:NSSegmentedControl.class]; }); }
+/// Whether a flexible space stands right of the last item over the inspector, and holds the button at the window's edge.
+static BOOL spaceAtEdge(void) {
+    NSArray<NSToolbarItem *> *all = mainWindow().toolbar.items;
+    return all.count > 1u && [all[all.count - 2u].itemIdentifier isEqualToString:NSToolbarFlexibleSpaceItemIdentifier];
+}
+/// The toolbar as it is when so much of the inspector is in the window.
+static void pretend(CGFloat shown) {
+    g_shown = shown;
+    atomic_store(&g_pretends, shown >= 0.0);
+    NSView *canvas = find(mainWindow().contentView, ^BOOL(NSView *x) { return [x respondsToSelector:NSSelectorFromString(@"toolbarFollowsInspector")]; });
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    [canvas performSelector:NSSelectorFromString(@"toolbarFollowsInspector")];
+#pragma clang diagnostic pop
+    [mainWindow().contentView.superview layoutSubtreeIfNeeded];
+}
+
+/// Follows one slide until it rests, turned round once so much of the pane is left (or never, below 0).
+static void slide(NSString *what, const char *request, BOOL opens, CGFloat turnAt) {
+    __block CGFloat last = -1.0, edge = NSMinX(placeOf(@"Page")), worst = 0.0, corner = 0.0;
+    __block BOOL inside = YES, faded = NO, turned = NO, jumped = NO, moved = NO;
+    __block int still = 0, between = 0;
+    step(0.0, ^{ last = shownNow(); corner = NSMaxX(placeOf(@"Inspector")); });
+    post(0, 900u, 0u, (const uint8_t *)request, strlen(request));
+    for (int i = 0; i < 400 && still < 15; i++) step(0.008, ^{
+        CGFloat now = shownNow(), wide = mainWindow().frame.size.width;
+        still = moved && now == last ? still + 1 : 0;
+        if (now != last) moved = YES;
+        CGFloat at = NSMinX(placeOf(@"Page"));
+        // The page's own button goes with the pane: never further in one step than the pane did, but for the last few points
+        CGFloat extra = fabs(at - edge) - fabs(now - last);
+        worst = fmax(worst, extra);
+        if (extra > 24.0) jumped = YES;
+        edge = at;
+        last = now;
+        if (now > 0.0 && now < 289.0) between++;
+        for (NSString *label in @[@"Info", @"Pin", @"More"]) {
+            NSRect r = placeOf(label);
+            if (NSIsEmptyRect(r)) continue;
+            // Over the pane, and clear of the button at the window's edge. The glass reaches a few points past the item.
+            if (now < 289.0 && (NSMinX(r) < wide - now - 4.0 || NSMaxX(r) > wide - 40.0)) inside = NO;
+            NSView *seen = [label isEqualToString:@"Info"] ? tabs() : viewerOf(barItem(label)).subviews.firstObject;
+            if (seen.alphaValue < 0.95) faded = YES;
+        }
+        if (turnAt >= 0.0 && !turned && moved && (opens ? now > turnAt : now < turnAt)) {
+            turned = YES;
+            post(0, 900u, 0u, (const uint8_t *)"toggle", 6u);
+        }
+    });
+    BOOL open = turnAt >= 0.0 ? !opens : opens;
+    step(0.3, ^{
+        check(between > 3 && (turnAt < 0.0 || turned), [NSString stringWithFormat:@"%@: seen in %d steps on the way", what, between]);
+        check(open ? shownNow() > 289.0 : shownNow() == 0.0, [NSString stringWithFormat:@"%@: ends %@ (%.0f pt)", what, open ? @"open" : @"closed", shownNow()]);
+        check(inside && !jumped, [NSString stringWithFormat:@"%@: the items stay over the pane, and the page's button beside it (%.0f pt off at most)", what, worst]);
+        check(faded, [what stringByAppendingString:@": they fade"]);
+        check((barItem(@"Info") != nil) == open && (barItem(@"Pin") != nil) == open && (barItem(@"More") != nil) == open, [what stringByAppendingString:open ? @": all of them are there" : @": none is left"]);
+        check(fabs(NSMaxX(placeOf(@"Inspector")) - corner) < 1.0, [what stringByAppendingString:@": the button at the window's edge stays"]);
+    });
+}
+
+static void testTabs(void) {
+    step(0.0, ^{ check(shownNow() > 289.0, @"tabs: the inspector is open"); });
+    step(0.0, ^{
+        NSSegmentedControl *t = tabs();
+        check(t.segmentCount == 3 && t.selectedSegment == 0 && [t imageForSegment:1] != nil, @"tabs: three symbols in the toolbar, the first chosen");
+        check([[t imageForSegment:1].accessibilityDescription isEqualToString:@"Files"] && [[t toolTipForSegment:1] isEqualToString:@"Files"], @"tabs: a name for VoiceOver and the pointer");
+        NSRect i = placeOf(@"Info"), p = placeOf(@"Pin"), m = placeOf(@"More");
+        CGFloat left = mainWindow().frame.size.width - shownNow();
+        check(NSMinX(i) >= left - 1.0 && NSMinX(p) >= NSMaxX(i) && NSMinX(m) >= NSMaxX(p) && NSMinX(placeOf(@"Page")) < left, @"tabs: over the inspector, then its buttons, and the page's own button left of it");
+        t.selectedSegment = 1;
+        [t sendAction:t.action to:t.target];
+    });
+    check(says(@"last=tab ") && says(@"tab=1 "), [@"tabs: a pick reaches the app: " stringByAppendingString:title()]);
+    step(0.1, ^{ check(tabs().selectedSegment == 1, @"tabs: and stays"); });
+    step(0.0, ^{ NSToolbarItem *pin = barItem(@"Pin"); [NSApp sendAction:pin.action to:pin.target from:pin]; });
+    check(says(@"last=pin "), @"tabs: the button beside them too");
+
+    // Every step of the way, whatever the display and the spring make of it
+    Class c = NSClassFromString(@"BKMacHostedSplitManager");
+    Method m = class_getInstanceMethod(c, NSSelectorFromString(@"inspectorShown"));
+    CGFloat (*was)(id, SEL) = (void *)method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^CGFloat(id me) { return atomic_load(&g_pretends) ? g_shown : was(me, NSSelectorFromString(@"inspectorShown")); }));
+    command("tabs");
+    step(0.2, ^{
+        CGFloat whole = tabs().intrinsicContentSize.width;
+        struct { CGFloat shown; BOOL tabs, space; } at[] = {
+            {260, YES, YES}, {130, YES, YES}, {96, YES, YES}, {95, NO, YES}, {45, NO, YES}, {44, NO, NO}, {43, NO, NO}, {36, NO, NO}, {35, NO, NO}, {0, NO, NO},
+            {35, NO, NO}, {36, NO, NO}, {43, NO, NO}, {44, NO, NO}, {45, NO, YES}, {95, NO, YES}, {96, YES, YES}, {130, YES, YES}, {260, YES, YES},
+        };
+        for (size_t i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+            pretend(at[i].shown);
+            CGFloat w = tabs().superview.frame.size.width, want = fmin(whole, at[i].shown - 60.0);
+            check((barItem(@"Info") != nil) == at[i].tabs && spaceAtEdge() == at[i].space && (!at[i].tabs || fabs(w - want) < 0.6),
+                  [NSString stringWithFormat:@"%.0f pt of the inspector: %@%@ (%.0f pt of %.0f)", at[i].shown, at[i].tabs ? @"tabs" : @"no tabs", at[i].space ? @" and the space" : @", no space", w, whole]);
+        }
+        pretend(110.0);
+        NSView *glass = tabs();
+        while (glass && ![NSStringFromClass(glass.class) isEqualToString:@"NSToolbarPlatterView"]) glass = glass.superview;
+        check(tabs().alphaValue < 0.2 && (!glass || (glass.alphaValue > tabs().alphaValue && glass.alphaValue < 0.5)),
+              [NSString stringWithFormat:@"110 pt: the symbols fade before their glass (%.2f, %.2f)", tabs().alphaValue, glass ? glass.alphaValue : 1.0]);
+        pretend(-1.0);
+        check(tabs().alphaValue == 1.0 && fabs(tabs().superview.frame.size.width - whole) < 0.6, @"and whole again at rest");
+    });
+    command("buttons");
+    step(0.2, ^{
+        check(barItem(@"Info") == nil && barItem(@"Pin") && barItem(@"More"), @"buttons without tabs");
+        BOOL before = YES;
+        int leaves = 0;
+        for (CGFloat w = 289.0; w >= 0.0; w -= 1.0) {
+            pretend(w);
+            BOOL pin = barItem(@"Pin") != nil, more = barItem(@"More") != nil;
+            if (more && !pin) before = NO; // they leave from the right
+            NSRect last = placeOf(more ? @"More" : @"Pin");
+            if ((pin || more) && NSMaxX(last) > mainWindow().frame.size.width - 40.0) before = NO;
+            if (!pin && !more && !leaves) leaves = (int)w;
+        }
+        check(before && leaves > 44 && leaves < 130, [NSString stringWithFormat:@"buttons: they leave from the right, the last at %d pt, before they would touch the one at the edge", leaves]);
+        pretend(-1.0);
+        check(barItem(@"Pin") && barItem(@"More"), @"buttons: back again");
+    });
+    command("both");
+    step(0.2, ^{});
+    command("other");
+
+    slide(@"toggle_detail closes", "toggle", NO, -1.0);
+    command("other");
+    step(0.3, ^{ check(shownNow() == 0.0, @"toggle_detail: another update leaves it closed"); });
+    slide(@"toggle_detail opens", "toggle", YES, -1.0);
+    slide(@"turned round while it closes", "toggle", NO, 150.0);
+    step(0.0, ^{ check(tabs().alphaValue == 1.0 && tabs().selectedSegment == 1, @"turned round: the tabs are whole, on the same tab"); });
+    slide(@"closes again", "toggle", NO, -1.0);
+    slide(@"turned round while it opens", "toggle", YES, 150.0);
+    command("show");
+    step(0.8, ^{ check(shownNow() > 289.0 && barItem(@"Info") != nil, [NSString stringWithFormat:@"show_detail opens it with its tabs (%.0f pt, %@)", shownNow(), mainWindow().title]); });
+
+    // Nothing at rest: no frame, and nothing that asks for one. The last two count also behind a locked screen, where macOS
+    // refreshes no window. The system may flush once by itself.
+    uint64_t busy = atomic_load(&g_wakes), steps = atomic_load(&g_steps);
+    check(busy > 0u && steps > 20u, [NSString stringWithFormat:@"the slides asked for frames %llu times and moved the toolbar in %llu steps", busy, steps]);
+    uint64_t stray = 1;
+    for (int attempt = 0; attempt < 2 && stray; attempt++) {
+        uint64_t before = all();
+        for (int i = 0, still = 0; i < 100 && still < 10; i++) {
+            step(0.1, ^{});
+            still = all() == before ? still + 1 : 0;
+            before = all();
+        }
+        step(3.0, ^{});
+        stray = all() - before;
+    }
+    check(stray == 0u, [NSString stringWithFormat:@"at rest: %llu frames, wakes and steps in 3 s (%llu frames before)", stray, atomic_load(&g_frames)]);
 }
 
 static void testBare(void) {
@@ -381,6 +561,7 @@ static void run(void) {
     });
     step(0.5, ^{});
     testDetail();
+    testTabs();
     testBare();
     testEscapes();
     testLists();
@@ -397,5 +578,21 @@ done:
 __attribute__((constructor)) static void start(void) {
     post = dlsym(RTLD_MAIN_ONLY, "bk_post_user_message");
     if (!post) { printf("BAD  bk_post_user_message is not there\nSMALLS_FAIL\n"); fflush(stdout); _exit(1); }
+    // Whatever lies over the window: AppKit's idea of a window nobody sees would make "no frame at rest" easy
+    swap(NSWindow.class, @selector(occlusionState), ^NSWindowOcclusionState(id me) { (void)me; return NSWindowOcclusionStateVisible; });
+    Method m = class_getInstanceMethod(CAMetalLayer.class, @selector(nextDrawable));
+    id (*was)(id, SEL) = (void *)method_getImplementation(m);
+    swap(CAMetalLayer.class, @selector(nextDrawable), ^id(id me) { atomic_fetch_add(&g_frames, 1u); return was(me, @selector(nextDrawable)); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120ll * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        printf("BAD  stuck for two minutes\nSMALLS_FAIL\n");
+        fflush(stdout);
+        _exit(1);
+    });
+    Class canvas = NSClassFromString(@"BKCanvasView");
+    SEL wake = NSSelectorFromString(@"requestDisplayLinkWake:"), follow = NSSelectorFromString(@"toolbarFollowsInspector");
+    void (*wakes)(id, SEL, BOOL) = (void *)method_getImplementation(class_getInstanceMethod(canvas, wake));
+    void (*follows)(id, SEL) = (void *)method_getImplementation(class_getInstanceMethod(canvas, follow));
+    swap(canvas, wake, ^(id me, BOOL app) { atomic_fetch_add(&g_wakes, 1u); wakes(me, wake, app); });
+    swap(canvas, follow, ^(id me) { atomic_fetch_add(&g_steps, 1u); follows(me, follow); });
     [NSThread detachNewThreadWithBlock:^{ usleep(500000); run(); }];
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The small features for text, notifications, the detail and pictures, in a real app built with the ordinary build script:
-# show_detail, bare and secret text areas, fields that pass Escape on, a list for what is being typed (with_lists, on_typed,
+# show_detail and toggle_detail, tabs and buttons that follow the inspector's edge (Mac) or stand in the navigation bar (iOS), bare and secret text areas, fields that pass Escape on, a list for what is being typed (with_lists, on_typed,
 # text_replace, with_marks), show_pictures, open_notification_settings and notifications with buttons.
 # The app stays in the background. No notification, System Settings page or secure input reaches the system.
 #   ./scripts/test-pidesk-s2.sh          the Mac app

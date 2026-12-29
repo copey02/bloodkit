@@ -319,6 +319,66 @@ static void testSecret(void) {
     step(0.2, ^{ check(dot(tv, 0) && tv.secureTextEntry, @"secret: with_revealed(false) hides it"); });
 }
 
+// --- Tabs in the bar, and the detail beside the list ---
+
+static UISplitViewController *splitIn(UIViewController *vc) {
+    if ([vc isKindOfClass:UISplitViewController.class]) return (UISplitViewController *)vc;
+    for (UIViewController *c in vc.childViewControllers) { UISplitViewController *s = splitIn(c); if (s) return s; }
+    return nil;
+}
+static UISplitViewController *split(void) { return splitIn(mainWindow().rootViewController); }
+static UINavigationItem *detailItem(void) {
+    UIViewController *vc = [split() viewControllerForColumn:UISplitViewControllerColumnSecondary];
+    UINavigationController *nav = [vc isKindOfClass:UINavigationController.class] ? (UINavigationController *)vc : vc.navigationController;
+    return nav.topViewController.navigationItem;
+}
+static UISegmentedControl *tabs(void) {
+    UIView *v = detailItem().titleView;
+    return [v isKindOfClass:UISegmentedControl.class] ? (UISegmentedControl *)v : nil;
+}
+
+static void testTabs(void) {
+    check(waits(^BOOL { return tabs() != nil; }), @"tabs: a segmented control in place of the detail's title");
+    __block UISegmentedControl *t;
+    step(0.0, ^{
+        t = tabs();
+        check(t.numberOfSegments == 3u && t.selectedSegmentIndex == 0 && [t imageForSegmentAtIndex:1] != nil, @"tabs: three symbols, the first chosen");
+        check([[t imageForSegmentAtIndex:1].accessibilityLabel isEqualToString:@"Files"], @"tabs: a name for VoiceOver");
+        check([detailItem().title isEqualToString:@"Info"] && detailItem().rightBarButtonItems.count + detailItem().leftBarButtonItems.count == 2u, @"tabs: the page keeps its title and its two buttons");
+        check(t.window != nil && t.bounds.size.width > 90.0, [NSString stringWithFormat:@"tabs: they show, %.0f pt wide", t.bounds.size.width]);
+        t.selectedSegmentIndex = 1;
+        [t sendActionsForControlEvents:UIControlEventValueChanged];
+    });
+    __block BOOL back = NO;
+    check(waits(^BOOL { if (tabs().selectedSegmentIndex != 1) back = YES; return [titleIn(mainWindow().rootViewController) containsString:@"tab=1 "]; }) && says(@"last=tab "), [@"tabs: a pick reaches the app: " stringByAppendingString:title()]);
+    step(0.2, ^{ check(!back && tabs() == t && t.selectedSegmentIndex == 1, @"tabs: the pick stays all the while, in the same control"); });
+    command("buttons");
+    check(waits(^BOOL { return detailItem().titleView == nil; }), @"tabs: gone when the page has none, and the title is back");
+    command("tabs");
+    check(waits(^BOOL { return tabs() != nil && detailItem().rightBarButtonItems.count + detailItem().leftBarButtonItems.count == 0u; }), @"tabs: back without buttons");
+    step(0.0, ^{ check(tabs().selectedSegmentIndex == 1, @"tabs: on the tab the app has"); });
+    command("both");
+
+    // The detail is always there: the list goes over it and away
+    step(0.0, ^{
+        check(split() && !split().isCollapsed, @"toggle_detail: a list beside its detail");
+        fprintf(g_out, "     display mode %ld\n", (long)split().displayMode);
+    });
+    __block UISplitViewControllerDisplayMode mode;
+    step(0.0, ^{ mode = split().displayMode; });
+    command("toggle");
+    step(0.6, ^{ check(split().displayMode == mode, @"toggle_detail: beside each other both stay"); });
+    step(0.0, ^{ split().preferredSplitBehavior = UISplitViewControllerSplitBehaviorOverlay; split().preferredDisplayMode = UISplitViewControllerDisplayModeSecondaryOnly; });
+    check(waits(^BOOL { return split().displayMode == UISplitViewControllerDisplayModeSecondaryOnly; }), @"toggle_detail: a list that is away");
+    command("toggle");
+    check(waits(^BOOL { return split().displayMode == UISplitViewControllerDisplayModeOneOverSecondary; }), @"toggle_detail: comes over the detail");
+    step(0.6, ^{});
+    command("toggle");
+    check(waits(^BOOL { return split().displayMode == UISplitViewControllerDisplayModeSecondaryOnly; }), @"toggle_detail: and goes away again");
+    step(0.0, ^{ split().preferredSplitBehavior = UISplitViewControllerSplitBehaviorTile; split().preferredDisplayMode = UISplitViewControllerDisplayModeOneBesideSecondary; });
+    check(waits(^BOOL { return split().displayMode == mode; }), @"toggle_detail: beside each other again");
+}
+
 static void testEffects(void) {
     command("settings");
     check(waits(^{ return (BOOL)(g_opened.count == 2u); }) && [g_opened[0].absoluteString isEqualToString:UIApplicationOpenNotificationSettingsURLString] &&
@@ -358,6 +418,7 @@ static void run(void) {
     testSecret();
     command("show");
     check(says(@"last=show"), @"show_detail: another count is no harm on a page without a hidden detail");
+    testTabs();
     testEffects();
     fprintf(g_out, "%s\n", g_bad == 0 ? "SMALLS_PASS" : "SMALLS_FAIL");
     fflush(g_out);
