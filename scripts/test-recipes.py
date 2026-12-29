@@ -51,10 +51,11 @@ QUERIES = [
     ("form validation error", "form-validation"),
     ("markdown render", "rich-text"),
     ("highlight code", "rich-text"),
+    ("offline scene fixture", "scene-fixtures"),
 ]
 # Recipes newer than recipes/uncovered.txt: members only they use may still be listed there until the release
 # regenerates it.
-NEWER = ()
+NEWER = ("scene-fixtures",)
 
 
 def code_lines(folder, files=("src/state.blood", "src/draw.blood")):
@@ -255,7 +256,7 @@ def audit_coverage(entries):
 def make_shadow(include_notes=False):
     tmp = Path(tempfile.mkdtemp(prefix="bk_recipes_"))
     shutil.copytree(ROOT / "bloodkit", tmp / "bloodkit", ignore=shutil.ignore_patterns(".blood", ".DS_Store"))
-    shutil.copytree(RECIPES, tmp / "recipes")
+    shutil.copytree(RECIPES, tmp / "recipes", ignore=shutil.ignore_patterns("build"))
     ids = sorted(p.name for p in RECIPES.iterdir() if p.is_dir())
     members = ['"bloodkit"'] + [f'"recipes/{rid}"' for rid in ids]
     if include_notes and (ROOT / "examples" / "notes" / "package.blood").is_file():
