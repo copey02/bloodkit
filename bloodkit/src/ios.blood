@@ -3079,6 +3079,11 @@ priv fn ios_row_text_x(t: IOSRowText) -> f32 {
 /// edge, and the text before it ends at 42.7.
 priv fn ios_row_end_pad(chevron: bool) -> f32 { if chevron { 42.7 } else { 20.0 } }
 
+/// Less than this, or than a letter of a large title, between what's at a row's start and at its end, as beside UIKit's
+/// grabber in a Duo pane, makes the row narrow: the icon or picture goes above the text, and the chevron goes, as UIKit
+/// hides it in edit mode.
+priv const IOS_ROW_NARROW_W: f32 = 48.0
+
 /// From one line to the next in Apple's text styles: 22 pt at 17, 20 pt at 15.
 pub fn ios_line_pitch(size_pt: f32) -> f32 { (size_pt * 1.24 + 1.4).round() }
 
@@ -3108,6 +3113,8 @@ priv struct IOSRowLayout {
     val_lines: u64
     content_h: f32
     total_h: f32
+    /// Whether there is room for the chevron the row asks for
+    chevron: bool
 }
 
 priv fn ios_measure_wrapped_count(mut ctx: RenderContext, text: str, max_w: f32, font_sz: f32, weight: u32) -> u64 needs { BkHost } {
@@ -3153,18 +3160,30 @@ priv fn ios_compute_row_layout(
     let val_lh = ios_line_pitch(val_sz)
     let pad_v: f32 = if subtitle.len() > 0u64 { 13.83 } else { 15.0 }
 
-    let right_x_pad: f32 = ios_row_end_pad(t.show_chevron) + t.trailing
+    let chevron = t.show_chevron
+    let right_x_pad: f32 = ios_row_end_pad(chevron) + t.trailing
     // Leave at least one em for large glyphs. Move the artwork above the text if it crowds out the badge and value.
     let min_value_w = if val_sz > 40.0 { val_sz } else { 40.0 }
     let left_x_off = ios_row_text_x(t)
     let art_above_h: f32 = 0.0
-    if dt >= 1.5 && (t.picture <= 0.0 || managed_picture) && t.has_badge && value_text.len() > 0u64 && left_x_off > IOS_ROW_PICTURE_X
-        && row_w - left_x_off - right_x_pad < IOS_ROW_BADGE_W + min_value_w {
+    let beside_art = row_w - left_x_off - right_x_pad
+    let crowded = dt >= 1.5 && t.has_badge && value_text.len() > 0u64 && beside_art < IOS_ROW_BADGE_W + min_value_w
+    // Only a row that may grow has room for that
+    let narrow_w = fmax_f32(IOS_ROW_NARROW_W, title_sz)
+    let narrow = beside_art < narrow_w && title.len() > 0u64 && room >= 94.0
+    if (t.picture <= 0.0 || managed_picture) && left_x_off > IOS_ROW_PICTURE_X && (crowded || narrow) {
         left_x_off = IOS_ROW_PICTURE_X
         art_above_h = (if t.picture > 0.0 { t.picture } else { 30.0 }) + 12.0
     }
+    // A button's place is the caller's
+    if chevron && t.trailing <= 0.0 && row_w - left_x_off - right_x_pad < narrow_w {
+        chevron = false
+        right_x_pad = ios_row_end_pad(false)
+    }
     let raw_avail = row_w - left_x_off - right_x_pad
-    let avail_w: f32 = if raw_avail > 40.0 { raw_avail } else { 40.0 }
+    // The least a text gets. Beside a button it is less, so as not to run into it.
+    let min_text_w = if t.trailing > 0.0 && dt < 1.5 { 20.0 } else { 40.0 }
+    let avail_w: f32 = if raw_avail > min_text_w { raw_avail } else { min_text_w }
 
     let val_sz_1 = if value_text.len() > 0u64 {
         ctx_measure_text(mut ctx, text_first_line(value_text) ?? value_text.clone(), val_sz, 400u32, false)
@@ -3174,7 +3193,6 @@ priv fn ios_compute_row_layout(
     // cell and SwiftUI's LabeledContent. Beside a subtitle only a value that needs more than half of the row does: a time or
     // a count stays at the end, and the text wraps.
     let big = dt >= 1.50
-    let min_text_w = 40.0
     let both_w = avail_w - 16.0 - (if t.has_badge { IOS_ROW_BADGE_W } else { 0.0 })
     let is_long = val_sz_1.w > both_w * 0.5
     let text_w = if value_text.len() > 0u64 && (is_long || subtitle.len() == 0u64) {
@@ -3191,7 +3209,8 @@ priv fn ios_compute_row_layout(
     // A badge and a value that leave too little of the row for a text column beside them go below it, as at accessibility sizes.
     let side_title_w = both_w - side_val_w
     let badge_stacks = t.has_badge && value_text.len() > 0u64 && room >= title_lh + val_lh + 30.0 && side_title_w < fmin_f32(text_w, 24.0)
-    let stacked = value_text.len() > 0u64 && (big || badge_stacks || (title.len() > 0u64 && !t.has_badge && t.trailing <= 0.0
+    let squeezed = raw_avail < narrow_w + 16.0 && side_title_w < 24.0 && title.len() > 0u64 && room >= title_lh + val_lh + 30.0
+    let stacked = value_text.len() > 0u64 && (big || badge_stacks || squeezed || (title.len() > 0u64 && !t.has_badge && t.trailing <= 0.0
         && room >= title_lh + val_lh + 30.0
         && text_w + 16.0 + val_sz_1.w > avail_w))
     let val_max_w = if stacked { val_sz_1.w } else { side_val_w }
@@ -3265,6 +3284,7 @@ priv fn ios_compute_row_layout(
         val_lines,
         content_h,
         total_h,
+        chevron,
     }
 }
 
@@ -3399,22 +3419,6 @@ priv fn ios_list_row_of_state(
     let m = ios_compute_row_layout(mut ctx, t, r.w, r.h, managed_picture)
     let cy = rect_center_y(r)
     let text_x = r.x + m.left_x_off
-    if has_sym && symbol != IOS_ROW_ICON_SPACE {
-        let icon_y = if m.stacked && m.big { r.y + m.pad_v + 2.0 } else { cy - 15.0 }
-        let ir = Rect.new(r.x + 20.0, icon_y, 30.0, 30.0)
-        ctx_add_rect(mut ctx, layer, ir, icon_bg, 8.0, 0.0, Color.clear())
-        ctx_add_symbol(mut ctx, layer, symbol, rect_center_x(ir), rect_center_y(ir), 16.0, 500u32, Color.white(0.98), VIBRANCY_NONE)
-    }
-
-    // Before the chevron and the caller's button
-    let rx = r.x + r.w - m.right_x_pad
-    if t.show_chevron {
-        ctx_add_symbol(mut ctx, layer, "chevron.right", r.x + r.w - 26.2, cy, 13.0, 600u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
-    }
-
-    let is_interactive = id.len() > 0u64
-    if is_interactive { ctx_push_decorative(mut ctx) }
-
     // A row whose height the caller fixed shows one line of each, cut off at the end
     let wraps = m.stacked || r.h >= m.total_h - 2.0
     let content_h = if wraps { m.content_h } else {
@@ -3422,6 +3426,22 @@ priv fn ios_list_row_of_state(
             - (if m.sub_lines > 1u64 { (m.sub_lines - 1u64).to_f32() * m.sub_lh } else { 0.0 })
     }
     let cur_y = (if r.h > content_h + 2.0 { r.y + (r.h - content_h) * 0.5 } else { r.y + m.pad_v }) + (if subtitle.len() > 0u64 { 1.0 } else { 0.0 })
+
+    if has_sym && symbol != IOS_ROW_ICON_SPACE {
+        let icon_y = if m.art_above_h > 0.0 { cur_y } else if m.stacked && m.big { r.y + m.pad_v + 2.0 } else { cy - 15.0 }
+        let ir = Rect.new(r.x + 20.0, icon_y, 30.0, 30.0)
+        ctx_add_rect(mut ctx, layer, ir, icon_bg, 8.0, 0.0, Color.clear())
+        ctx_add_symbol(mut ctx, layer, symbol, rect_center_x(ir), rect_center_y(ir), 16.0, 500u32, Color.white(0.98), VIBRANCY_NONE)
+    }
+
+    // Before the chevron and the caller's button
+    let rx = r.x + r.w - m.right_x_pad
+    if m.chevron {
+        ctx_add_symbol(mut ctx, layer, "chevron.right", r.x + r.w - 26.2, cy, 13.0, 600u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
+    }
+
+    let is_interactive = id.len() > 0u64
+    if is_interactive { ctx_push_decorative(mut ctx) }
 
     let picture_y = if m.art_above_h > 0.0 { cur_y } else { cy - t.picture * 0.5 }
     cur_y = cur_y + m.art_above_h
@@ -3501,9 +3521,35 @@ priv fn ios_list_row_of_state(
         hr.value_str = value_text.clone()
         hr.selected = selected
         hr.cursor = CURSOR_POINTER
+        ios_grow_row_button(mut ctx, id)
         ctx_add_hit(mut ctx, hr)
     }
     picture_y
+}
+
+/// A row's button is a capsule 30 pt high, too low for a finger. A second region under the capsule's own, 44 by 44 or more,
+/// takes the touches around it. VoiceOver finds only the capsule. The button was registered just before its row was drawn.
+priv fn ios_grow_row_button(mut ctx: RenderContext, row_id: str) {
+    let n = ctx.hit_regions.len()
+    let from = if n > 4u64 { n - 4u64 } else { 0u64 }
+    for i in from..n {
+        let id = ctx.hit_regions[i].id
+        if id.len() != row_id.len() + 5u64 || !id.starts_with(row_id) || !id.ends_with("::btn") { continue }
+        let button = ctx.hit_regions[i].clone()
+        let r = ctx_logical_rect(ctx, button.rect)
+        let w = fmax_f32(r.w, 44.0)
+        let h = fmax_f32(r.h, 44.0)
+        let around = HitRegion.new(button.id.clone(), Rect.new(r.x - (w - r.w) * 0.5, r.y - (h - r.h) * 0.5, w, h), 31, button.role, button.label.clone())
+        // A place of no height is none for VoiceOver
+        around.ax_rect = Rect.new(r.x, r.y, 1.0, 0.0)
+        ctx_add_hit(mut ctx, around)
+        // The capsule's stays the last one of its id
+        let last = ctx.hit_regions.len() - 1u64
+        let added = ctx.hit_regions[last].clone()
+        ctx.hit_regions[last] = button
+        ctx.hit_regions[i] = added
+        return
+    }
 }
 
 priv fn ios_register_hosted_swipe_row(
@@ -4224,18 +4270,25 @@ pub fn ios_segmented_control(
             }
         }
         let joined = std.bytes.Bytes.with_capacity(64u64)
+        // VoiceOver's name for the whole control: its titles, as on Mac
+        let named = std.bytes.Bytes.with_capacity(64u64)
         for i in 0..labels.len() {
-            if i > 0u64 { joined.push_str("\t") }
+            if i > 0u64 {
+                joined.push_str("\t")
+                named.push_str(", ")
+            }
             joined.push_str(labels[i])
+            named.push_str(labels[i])
         }
         let items_str = bytes_to_str_lossy(joined.view_of(), joined.len())
+        let ax_lbl = bytes_to_str_lossy(named.view_of(), named.len())
         let sel_lbl = if selected.to_u64() < labels.len() { labels[selected.to_u64()] } else { "" }
         let fl: u32 = (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
             | (if disabled { NCTL_DISABLED } else { 0u32 })
         ctx_add_native_control(
-            mut ctx, id, NCTL_KIND_SEGMENTED, r, 45, AX_ROLE_GROUP, fl,
+            mut ctx, id, NCTL_KIND_SEGMENTED, r, 45, AX_ROLE_TAB, fl,
             selected.to_f64(), 0.0, labels.len().to_f64(), 1.0,
-            Color.clear(), id, sel_lbl, items_str, false
+            Color.clear(), ax_lbl, sel_lbl, items_str, false
         )
         return changed && !disabled
     }
