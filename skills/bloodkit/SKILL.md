@@ -146,8 +146,14 @@ Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `ac
 ./bin/bk run mac       # build and launch on Mac
 ./bin/bk run ios --udid UDID  # omit --udid UDID for automatic selection
 ./bin/bk look ios      # one PNG of the app in light, dark and the largest text
+./bin/bk audit --stress  # layout and accessibility faults, also with long, right-to-left, high-contrast and largest text
+./bin/bk doctor --fix  # repair the toolchain where possible, then warm up
+./bin/bk warmup        # build the host caches, start the daemon and boot a simulator, so the next build is quick
+./bin/bk upgrade --dry-run  # what a newer BloodKit would change in this app; without --dry-run, merge it
+./bin/bk scorecard --brief  # grade the app in an isolated copy
 ./bin/bk build mac     # build only, or use build ios
 ./bin/bk archive ios --version 1.0 --build 1 --icon AppIcon.png  # .xcarchive with a dSYM, needs a 1024x1024 PNG or a .icon
+./bin/bk ship mac --dry-run  # check a release; without --dry-run, audit, sign and package it (mac or ios)
 ```
 
 `bk archive ios` is experimental (#7): offline `.xcarchive` creation works, while `--export` and `--upload` remain

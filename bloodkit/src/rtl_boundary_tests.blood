@@ -138,3 +138,83 @@ test "R4 P5 rewritten form text forces a sync only on the changed draw" {
         }
     }
 }
+
+@tag("metal")
+test "a stack is mirrored once right to left, on the screen and for VoiceOver" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Stack", 402.0, 874.0))
+        defer { window_destroy(win) }
+        let box = Rect.new(20.0, 40.0, 362.0, 300.0)
+        let fills: Vec<Vec<Rect>> = Vec.new()
+        let hits: Vec<Vec<Rect>> = Vec.new()
+        for rtl in [false, true] {
+            let inp = UiFrameInputs.empty()
+            inp.platform = PLATFORM_IOS
+            inp.canvas_width = box.w
+            inp.layout_right_to_left = rtl
+            inp.is_rtl = rtl
+            let app = App.new<str>(move inp)
+            app.page("home", "Home") { p =>
+                p.stack("stats", "Overview") { st =>
+                    st.hstack { row =>
+                        row.card { c => c.metric("Plants", "12", "3 need water") }
+                        row.card { c =>
+                            c.split_row("Last", "Today")
+                            c.badge("Healthy", .Green)
+                        }
+                    }
+                    st.button("water", "Water", .Accent, "water")
+                }
+            }
+            let c = app.plan.destinations[0].root_page.form_sections[0].controls[0].clone()
+            let ctx = RenderContext.new(win.handle)
+            let prefs = win.prefs
+            prefs.layout_rtl = if rtl { 1u32 } else { 0u32 }
+            ctx_begin_frame(mut ctx, win.handle, 402.0, 874.0, 2.0, true, 0.0, prefs)
+            ui_draw_canvas_cmds(mut ctx, LAYER_BASE_CHROME, box, c.canvas_cmds.view_of(), SystemColors.fallback(true))
+            let drawn: Vec<Rect> = Vec.new()
+            for q in ctx.ui_layers[LAYER_BASE_CHROME.to_u64()] { drawn.push(audit_pt(q.rect, 2.0)) }
+            let read: Vec<Rect> = Vec.new()
+            for h in ctx.hit_regions { read.push(h.rect) }
+            fills.push(move drawn)
+            hits.push(move read)
+        }
+        let moved = 0u64
+        for (ltr, rtl) in [(fills[0].clone(), fills[1].clone()), (hits[0].clone(), hits[1].clone())] {
+            assert(ltr.len() >= 4u64 && ltr.len() == rtl.len())
+            for i in 0..ltr.len() {
+                assert((rtl[i].x - (402.0 - ltr[i].x - ltr[i].w)).abs() <= 0.5 && rtl[i].y == ltr[i].y)
+                if (rtl[i].x - ltr[i].x).abs() > 1.0 { moved = moved + 1u64 }
+            }
+        }
+        assert(moved >= 6u64)
+    }
+}
+
+@tag("metal")
+test "the native audit draws a right-to-left profile right to left" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Audit", 402.0, 874.0)))
+        for base in ui_audit_profiles() {
+            if base.name != "iphone/light" && base.name != "mac-narrow/light" { continue }
+            let p = base.clone()
+            p.rtl = true
+            let app = App.new<str>(ui_audit_inputs(p))
+            app.page("home", "Home") { page =>
+                page.stack("stats", "Overview") { st => st.button("water", "Water", .Accent, "water") }
+            }
+            let widths: Vec<UiCanvasWidth> = Vec.new()
+            let out = UiAuditReport.new()
+            ui_audit_plan(mut host, p, app.plan.clone(), mut widths, mut out)
+            if out.errors() > 0u64 { std.test.fail_msg(std.json.encode(out.findings)) }
+            assert(out.controls > 0u64)
+            if p.platform != PLATFORM_MACOS {
+                assert(ctx_is_rtl(host.ctx))
+                let found = false
+                for h in host.ctx.hit_regions { if h.id.ends_with("/water") { found = h.rect.x > 201.0 } }
+                assert(found)
+            }
+        }
+        window_destroy(host.win)
+    }
+}

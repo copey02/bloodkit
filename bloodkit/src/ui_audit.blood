@@ -24,9 +24,10 @@ pub const AUDIT_PSEUDO_TRUNCATED: str = "pseudo-truncated"
 pub const AUDIT_HC_BORDER: str = "hc-border"
 /// With Differentiate Without Color, a status that only a colour tells.
 pub const AUDIT_DWC: str = "dwc-color-only"
-/// A drawing that is the same left to right and right to left. `RTL_NOT_WIRED` in the detail: none of it moved.
+/// A canvas that comes out the same left to right and right to left. BloodKit mirrors canvases as it draws them, so one that
+/// also mirrors itself ends up where it was. `RTL_NOT_WIRED` in the detail: none of it moved.
 pub const AUDIT_RTL_UNMIRRORED: str = "rtl-unmirrored"
-/// Right-to-left text that a canvas starts at its left edge.
+/// Right-to-left text that starts on the left side of a canvas, because the canvas mirrored it a second time.
 pub const AUDIT_RTL_BIDI: str = "rtl-bidi"
 /// Something that can be pressed, which VoiceOver announces as a group or as text.
 pub const AUDIT_AX_TRAIT: str = "ax-trait"
@@ -237,6 +238,8 @@ pub fn ui_audit_inputs(p: UiAuditProfile) -> UiFrameInputs {
     inp.is_light_mode = p.light
     inp.dynamic_type_scale = p.text_scale
     inp.is_rtl = p.rtl
+    inp.layout_right_to_left = p.rtl
+    inp.diff_without_color = p.dwc
     inp.viewport_w = p.width
     inp.viewport_h = if p.platform == PLATFORM_MACOS { p.height } else { AUDIT_PAGE_H }
     // An ordinary weekday, the same one in every run
@@ -334,7 +337,8 @@ priv fn audit_scrolls_sideways(ctx: RenderContext, at: Point) -> bool {
     // Its header is above the scroll view and moves with it
     for s in ctx.native_scroll_pending {
         let wide = s.content_w.to_f32()
-        if wide > s.rect.w + 1.0 && rect_contains(Rect.new(s.rect.x - wide, s.rect.y - 32.0, wide * 2.0, s.rect.h + 32.0), at) { return true }
+        let r = ctx_dir_rect(ctx, s.rect)
+        if wide > r.w + 1.0 && rect_contains(Rect.new(r.x - wide, r.y - 32.0, wide * 2.0, r.h + 32.0), at) { return true }
     }
     false
 }
@@ -576,6 +580,8 @@ priv fn audit_begin_ios(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan,
     prefs.accent_g = accent.g
     prefs.accent_b = accent.b
     if p.contrast { prefs.increase_contrast = 1u32 }
+    prefs.layout_rtl = if p.rtl { 1u32 } else { 0u32 }
+    prefs.diff_without_color = if p.dwc { 1u32 } else { 0u32 }
     ctx_begin_frame(mut host.ctx, host.win.handle, w, AUDIT_PAGE_H, 2.0, p.light, 0.0, prefs)
     // On a Mac the host answers with AppKit's colours
     host.ctx.is_ios_platform = true
@@ -659,6 +665,8 @@ priv fn audit_mac(p: UiAuditProfile, plan: UiPlan, mut widths: Vec<UiCanvasWidth
     win.prefs.accent_g = accent.g
     win.prefs.accent_b = accent.b
     if p.contrast { win.prefs.increase_contrast = 1u32 }
+    win.prefs.layout_rtl = if p.rtl { 1u32 } else { 0u32 }
+    win.prefs.diff_without_color = if p.dwc { 1u32 } else { 0u32 }
     let one = plan.clone()
     for i in 0..plan.destinations.len() {
         if plan.destinations[i].ios_only { continue }
@@ -672,7 +680,7 @@ priv fn audit_mac(p: UiAuditProfile, plan: UiPlan, mut widths: Vec<UiCanvasWidth
         }
         // Without a window the toolbar and sidebar are stand-ins that no one sees
         let c = rt.last_content_r
-        ui_audit_frame(ctx, false, Rect.new(c.x, c.y, p.width - c.x, p.height - c.y), mut out)
+        ui_audit_frame(ctx, false, ctx_dir_rect(ctx, Rect.new(c.x, c.y, p.width - c.x, p.height - c.y)), mut out)
         audit_toolbar(plan.destinations[i].root_page, mut out)
         audit_keep_widths(rt, mut widths)
     }
@@ -858,6 +866,8 @@ priv fn audit_pure_begin(p: UiAuditProfile, w: f32, h: f32) -> RenderContext {
     ctx.dynamic_type_scale = p.text_scale
     ctx.dynamic_type_override = p.text_scale
     ctx.prefs.increase_contrast = if p.contrast { 1u32 } else { 0u32 }
+    // Positions stay as laid out left to right. The context mirrors them as it adds them, as on the screen
+    ctx.prefs.layout_rtl = if p.rtl { 1u32 } else { 0u32 }
     let accent = SystemColors.fallback(p.light).blue
     ctx.palette = Palette.for_mode(p.light, p.contrast, true, accent)
     ctx.system_colors = SystemColors.fallback(p.light)
@@ -898,15 +908,14 @@ priv fn audit_pure_line(
     if one_line { audit_pure_pseudo(p, "error", source, id, Rect.new(x, y, box_w, size * 1.2), size, weight, mut out) }
     let shown = audit_pure_fit(audit_text(p, source), box_w, size, weight, false)
     if shown.len() == 0u64 { return }
-    let at = if p.rtl { ctx.viewport.w - x - UiHost.measure_text(shown, size, weight, false).w } else { x }
-    let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, at, y, size, weight, false, audit_pure_ink(p))
+    let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, x, y, size, weight, false, audit_pure_ink(p))
     out.texts = out.texts + 1u64
 }
 
 priv fn audit_pure_hit(
     mut ctx: RenderContext, p: UiAuditProfile, id: str, x: f32, y: f32, w: f32, h: f32, role: u32, label: str, disabled: bool
 ) {
-    let hr = HitRegion.new(id, Rect.new(ui_mirror_x(x, w, ctx.viewport.w, p.rtl), y, w, h), 10, role, label)
+    let hr = HitRegion.new(id, Rect.new(x, y, w, h), 10, role, label)
     hr.disabled = disabled
     ctx_add_hit(mut ctx, hr)
 }
@@ -963,9 +972,6 @@ priv fn audit_pure_canvas_cmds(
             let text = if stack { m.text.clone() } else { audit_text(p, m.text) }
             let fit = m.kind == UI_CV_TEXT_FIT
             if fit && !stack { audit_pure_pseudo(p, "note", m.text, c.id, Rect.new(x, y, m.w, m.font_size * 1.3), m.font_size, m.weight, mut out) }
-            if p.rtl && !stack && (fit || m.kind == UI_CV_TEXT) && m.x < cr.w * 0.5 && text_runs_from_right(m.text) {
-                audit_add_ex(mut out, AUDIT_RTL_BIDI, "error", c.id, "right-to-left text starts at the left edge: end it at the leading edge with cv.text_right", Rect.new(x, y, m.w, m.font_size * 1.3), audit_axis(p), m.text, 0.0, 0.0)
-            }
             let shown = if fit { audit_pure_fit(text, m.w, m.font_size, m.weight, false) } else { text.trim().clone() }
             if shown.len() > 0u64 {
                 let sw = UiHost.measure_text(shown, m.font_size, m.weight, false).w
@@ -1282,35 +1288,45 @@ priv fn audit_span(m: UiCanvasDraw) -> (f32, f32) {
     (m.x, m.x + m.w)
 }
 
-/// Compares each canvas drawn left to right with the same one drawn right to left.
+/// Compares where each canvas lands left to right with where the same one lands right to left, after the context mirrored it.
 priv fn audit_rtl_pair(p: UiAuditProfile, ltr: UiPlan, rtl: UiPlan, mut out: UiAuditReport) {
     let a = audit_canvases(p, ltr)
     let b = audit_canvases(p, rtl)
     out.profile = p.name.clone()
+    let ctx = audit_pure_begin(p, p.width, 1.0)
     for i in 0..a.len() {
         let (page, c) = a[i].clone()
         for j in 0..b.len() {
             let (other_page, d) = b[j].clone()
             if other_page != page || d.id != c.id || d.canvas_cmds.len() != c.canvas_cmds.len() { continue }
             let w = c.f32_val
+            ctx.viewport.w = w
             let lopsided = 0u64
             let moved = 0u64
             let wrong = 0u64
             for k in 0..c.canvas_cmds.len() {
                 let (l0, l1) = audit_span(c.canvas_cmds[k].clone())
-                let (r0, r1) = audit_span(d.canvas_cmds[k].clone())
+                let (at, end) = audit_span(d.canvas_cmds[k].clone())
+                let r0 = ctx_dir_x(ctx, at, end - at)
+                let r1 = r0 + end - at
                 if (l0 - r0).abs() > 1.0 || (l1 - r1).abs() > 1.0 { moved = moved + 1u64 }
                 // In the middle or as wide as the canvas, it looks the same either way
                 if (l0 - (w - l1)).abs() <= 1.0 { continue }
                 lopsided = lopsided + 1u64
-                if (r0 - (w - l1)).abs() > 1.5 || (r1 - (w - l0)).abs() > 1.5 { wrong = wrong + 1u64 }
+                if (r0 - (w - l1)).abs() <= 1.5 && (r1 - (w - l0)).abs() <= 1.5 { continue }
+                wrong = wrong + 1u64
+                let text = d.canvas_cmds[k].text.clone()
+                if r1 < w * 0.5 && text_runs_from_right(text) {
+                    out.page = page.clone()
+                    audit_add_ex(mut out, AUDIT_RTL_BIDI, "error", c.id, "right-to-left text starts on the left side: draw it at the same place as left to right, and BloodKit mirrors it", Rect.new(r0, d.canvas_cmds[k].y, r1 - r0, d.canvas_cmds[k].font_size * 1.3), audit_axis(p), text, 0.0, 0.0)
+                }
             }
             if wrong == 0u64 { continue }
             out.page = page.clone()
             let detail = if moved == 0u64 {
-                "RTL_NOT_WIRED: nothing of this canvas moves right to left, so ${lopsided} elements stay on the left-to-right side"
+                "RTL_NOT_WIRED: nothing of this canvas moves right to left, so ${lopsided} elements stay on the left-to-right side. BloodKit mirrors canvases: don't also mirror them in draw"
             } else {
-                "${wrong} of ${lopsided} elements don't mirror right to left"
+                "${wrong} of ${lopsided} elements don't mirror right to left. BloodKit mirrors canvases: don't also mirror them in draw"
             }
             audit_add_ex(mut out, AUDIT_RTL_UNMIRRORED, "error", c.id, detail, Rect.new(0.0, 0.0, w, c.height), audit_axis(p), "", 0.0, 0.0)
         }

@@ -145,11 +145,12 @@ priv const STRESS_CLEAN: u32 = 0u32
 priv const STRESS_SEGMENT: u32 = 1u32
 priv const STRESS_HAIRLINE: u32 = 2u32
 priv const STRESS_DOTS: u32 = 3u32
-priv const STRESS_UNMIRRORED: u32 = 4u32
+priv const STRESS_MIRRORED_TWICE: u32 = 4u32
 priv const STRESS_BIDI: u32 = 5u32
 priv const STRESS_DUPLICATE: u32 = 6u32
 priv const STRESS_UNNAMED: u32 = 7u32
 priv const STRESS_HALF_MIRRORED: u32 = 8u32
+priv const STRESS_CANVAS: u32 = 9u32
 
 priv fn stress_draw(mut data: StressData, mut win: StressWin, mut app: App<str>) {
     let fault = data.fault
@@ -187,8 +188,14 @@ priv fn stress_draw(mut data: StressData, mut win: StressWin, mut app: App<str>)
                         cv.circle(30.0, 10.0, 5.0, .Green)
                     }
                 }
-                if fault == STRESS_UNMIRRORED {
-                    s.canvas("bar", 20.0, "Progress") { cv => cv.rect(0.0, 6.0, 60.0, 8.0, 4.0, .Blue) }
+                if fault == STRESS_MIRRORED_TWICE {
+                    s.canvas("bar", 20.0, "Progress") { cv => cv.rect(if rtl { cv.width - 60.0 } else { 0.0 }, 6.0, 60.0, 8.0, 4.0, .Blue) }
+                }
+                if fault == STRESS_CANVAS {
+                    s.canvas("bar", 30.0, "Progress") { cv =>
+                        cv.rect(0.0, 24.0, 60.0, 4.0, 2.0, .Blue)
+                        cv.text("שלום", 4.0, 4.0, 15.0, 400u32, .Custom(Color.hex(0x606060u32, 1.0)))
+                    }
                 }
                 if fault == STRESS_HALF_MIRRORED {
                     s.canvas("bars", 40.0, "Progress") { cv =>
@@ -197,7 +204,10 @@ priv fn stress_draw(mut data: StressData, mut win: StressWin, mut app: App<str>)
                     }
                 }
                 if fault == STRESS_BIDI {
-                    s.canvas("hello", 30.0, "Greeting") { cv => cv.text("שלום", 4.0, 4.0, 15.0, 400u32, .Custom(Color.hex(0x808080u32, 1.0))) }
+                    s.canvas("hello", 30.0, "Greeting") { cv =>
+                        let ink: UiTint = .Custom(Color.hex(0x606060u32, 1.0))
+                        if rtl { cv.text_right("שלום", cv.width - 4.0, 4.0, 15.0, 400u32, ink) } else { cv.text("שלום", 4.0, 4.0, 15.0, 400u32, ink) }
+                    }
                 }
             }
         }
@@ -271,7 +281,10 @@ test "stress audit reports pseudo truncation and hairlines and duplicate names" 
 @tag("vm")
 test "stress audit reports colour-only status and right-to-left faults" {
     assert(stress_found(stress_audit(STRESS_DOTS, UiAuditOptions { dwc: true }), AUDIT_DWC))
-    let still = stress_audit(STRESS_UNMIRRORED, UiAuditOptions { rtl: true })
+    // The context mirrors every canvas, so one that is drawn left to right is right, and one that mirrors itself is not
+    let plain = stress_audit(STRESS_CANVAS, UiAuditOptions { rtl: true })
+    if plain.errors() > 0u64 { std.test.fail_msg(std.json.encode(plain.findings)) }
+    let still = stress_audit(STRESS_MIRRORED_TWICE, UiAuditOptions { rtl: true })
     let unwired = false
     for f in still.findings { if f.rule == AUDIT_RTL_UNMIRRORED && f.detail.contains("RTL_NOT_WIRED") { unwired = true } }
     assert(unwired)
@@ -280,6 +293,24 @@ test "stress audit reports colour-only status and right-to-left faults" {
     for f in half.findings { if f.rule == AUDIT_RTL_UNMIRRORED && f.detail.contains("1 of 2") { partial = true } }
     assert(partial)
     assert(stress_found(stress_audit(STRESS_BIDI, UiAuditOptions { rtl: true }), AUDIT_RTL_BIDI))
+}
+
+@tag("vm")
+test "stress audit draws and lays out through the same right-to-left boundary as the screen" {
+    let p = ui_audit_profiles()[0].clone()
+    p.rtl = true
+    p.dwc = true
+    let app = App.new<str>(ui_audit_inputs(p))
+    assert(app.inputs.layout_right_to_left && app.diff_without_color())
+    let ctx = audit_pure_begin(p, 402.0, 874.0)
+    assert(ctx_is_rtl(ctx))
+    audit_pure_hit(mut ctx, p, "go", 16.0, 20.0, 100.0, 44.0, AX_ROLE_BUTTON, "Go", false)
+    assert(ctx.hit_regions[0].rect.x == 286.0)
+    let size = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, "Go", 16.0, 20.0, 17.0, 400u32, false, Color.black(1.0))
+    let first = ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()][0]
+    assert((first.rect.x - (386.0 - size.w)).abs() < 0.1)
+    p.rtl = false
+    assert(!App.new<str>(ui_audit_inputs(p)).inputs.layout_right_to_left && !ctx_is_rtl(audit_pure_begin(p, 402.0, 874.0)))
 }
 
 @tag("vm")

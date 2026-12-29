@@ -20,6 +20,19 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-29: Open, use and undo a database in any new app without extra setup. `Db.tx` and `Db.tx_at` put their edits on the
+  app's own Undo, shared by all windows, `fx.db_watch` tells the app to read its rows again and `fx.undo_notice` offers Undo
+  for the last edit. Read the history with `rev`, `can_undo`, `can_redo`, `undo_label`, `redo_label` and `undo_history`.
+- 2026-12-29: Bring back the page, path, search, sort, selection, scroll position and unsent form text when macOS restores an
+  app's windows or iOS launches the app again. Secure fields are never stored.
+- 2026-12-29: Add `bk warmup` to prepare the hosts, the daemon and a simulator, `bk upgrade` to update a generated app and
+  undo the update if its checks fail, `bk ship` for signed releases, `bk scorecard` to grade an app, and `bk doctor --fix`.
+- 2026-12-29: Add typed lists with `Page.list`, `Id`, `Selection` and `Draft`, and cards with `p.stack` and `s.stack` that
+  reflow at accessibility text sizes.
+- 2026-12-29: Check an app with right-to-left layout, doubled text, high contrast, no color differences and the largest text
+  size with `bk audit --stress`, and pick readable accents with the `ui_accent` helpers.
+- 2026-12-29: Show doc comments and type fields with `bk api show`, and add recipes for SQLite with Undo, form validation and
+  Markdown with a diff.
 - 2026-12-29: Find commands and pages with Cmd+K on Mac, preview files with Space and drop files on sidebar items.
   Resize, reorder or hide table columns across launches and drag to select rows.
 - 2026-12-29: Set up to four iOS sheet heights, including a fraction of the screen or a fit to content. Bind the selected
@@ -71,6 +84,10 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Changed
 
+- 2026-12-29: `bk lint` and `bk verify` fail on warnings unless given `--allow-warnings`. Advice about the cost of `draw` and
+  about directional symbols never fails them.
+- 2026-12-29: Lay out canvases and stacks left to right and let BloodKit mirror them once. The audit reports a canvas that
+  mirrors itself as well.
 - 2026-12-29: Return precise edits in `bk_diag` v2, flag costly work in `draw`, include vendored sources in
   verification cache keys, and reject App Store icons with an alpha channel before compilation.
 - 2026-12-29: Use international text metrics in the pure UI host v2 to keep grapheme clusters intact and respect
@@ -113,6 +130,11 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Fixed
 
+- 2026-12-29: Make `bk verify` and `bk audit` pass only when their checks ran, and work in an app without a git repository.
+- 2026-12-29: Mirror `p.stack` and `s.stack` once instead of twice in right-to-left layouts, and have the audit draw
+  right-to-left pages as the screen does.
+- 2026-12-29: Deliver files dropped on an iOS app instead of discarding them, and refuse calls on a closed `Db`.
+- 2026-12-29: Fill the selection to the end of long unwrapped lines and of lines that end in CRLF.
 - 2026-12-29: Remove the gap above full-screen Mac pages and update the display scale once when moving between screens.
 - 2026-12-29: Preserve navigation and text focus when folding or unfolding iPhone Duo. Keep text, taps and VoiceOver
   aligned in right-to-left layouts.

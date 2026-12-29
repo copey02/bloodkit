@@ -174,7 +174,8 @@ def scan(path, source, parsed, uses, symbols, funcs=None):
                 yield warn("internal-inputs-in-draw", "Undocumented frame input " + t[i+4], "Use a public binding or event handler")
         if (method in ('"chevron.left"', '"chevron.right"') and not allowed("raw-directional-symbol")
                 and not any(t[j] == "ui_icon_for_dir" and pairs.get(j+1, -1) > i for j in range(i-1, -1, -1))):
-            yield warn("raw-directional-symbol", "Directional symbol may point the wrong way in RTL", "Use ui_icon_for_dir")
+            yield warn("raw-directional-symbol", "Directional symbol may point the wrong way in RTL",
+                       "Use chevron.backward or chevron.forward, which the system mirrors too")
         if method.startswith('"') and not (i and t[i-1] == "r" and offsets[i-1] + 1 == offsets[i]):
             hit = SHORTHAND.search(BRACED.sub(lambda m: " " * len(m[0]), method))
             if hit:

@@ -46,7 +46,8 @@ def bk(root, *args, **kwargs):
 
 def test_verify(app):
     tiers = ["lint", "type", "vm", "audit"]
-    result = bk(app, "verify")
+    # Four cold tiers can outlast the default 20 s on a shared runner.
+    result = bk(app, "verify", *(("--budget-ms", "120000") if CI else ()))
     assert [s["name"] for s in result["stages"] if s["ok"] and not s.get("skipped")] == tiers
     assert "ios-sim" in bk(app, "verify", "--full", "--plan")["tiers"]
     assert bk(app, "verify", "--ios-sim", "--plan")["tiers"] == tiers + ["ios-sim"]
@@ -162,7 +163,10 @@ def test_warmup(tmp, app):
     locked.chmod(0o700)
     cache = tmp / "hosts"
     ENV.update(BK_HOST_CACHE_ROOT=str(cache), BKD_SOCK=str(tmp / "test.sock"))
-    for i, limit in enumerate((25 if CI else 8, 1.5)):
+    # The first one may boot a simulator, which takes minutes on a shared runner.
+    if CI:
+        ENV.setdefault("BK_SIM_BOOT_TIMEOUT", "240")
+    for i, limit in enumerate((300, 10) if CI else (8, 1.5)):
         start = time.monotonic()
         report = bk(app, "warmup")
         elapsed = time.monotonic() - start

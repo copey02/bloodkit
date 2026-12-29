@@ -23,6 +23,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `win.path.at_id(level)` / `win.path.at_title(level)` | Read the ID or title (`str`) at a zero-based `u64` level. Level 0 is the first pushed page. Out-of-range reads return `""` |
 | `win.path.pop()` / `win.path.pop_to_depth(depth)` | Keep the first `depth` pushed pages (`u64`). Pass `0u64` to return to the root. A depth at or above the current depth changes nothing |
 | `app.shortcut(key, mods, menu_title, msg)` | Keyboard shortcut + automatic macOS menu command |
+| `app.shortcut_when_not_typing(key, mods, menu_title, msg)` | The same, but a text field with the keyboard gets the key instead. For keys without Cmd, such as Space or a letter |
 | `app.menu(title) { m => ... }` | Mac menu bar: `m.item`, `m.checked_item`, `m.item_ex`, `m.separator` |
 | `app.on_startup(msg)` / `app.time_changed()` | Once in each window, when it opens / calendar-day & timezone change |
 | `app.on_background(msg)` / `app.on_foreground(msg)` | Once in each window, when the app goes to the background / comes back. See [Background and foreground](#background-and-foreground) |
@@ -43,6 +44,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `app.is_online() -> bool` / `app.is_on_cellular() -> bool` | The current network path is satisfied / uses cellular. An expensive Wi-Fi hotspot alone does not count as cellular. A path cannot guarantee a server will respond. Both the initial and headless defaults are online and non-cellular. Tests can set `UiFrameInputs.is_online` and `.is_on_cellular`. |
 | `app.on_open_url { url => .Open(url.clone()) }` | Map each URL the OS delivered at launch or while running to a message, in delivery order, including duplicates. Register the scheme in the app bundle and validate incoming URLs. Only the first draw sees them. Tests can push strings into `UiFrameInputs.opened_urls`. |
 | `app.is_mac()` / `app.is_ios()` / `app.is_compact()` / `app.is_split()` / `app.is_light_mode()` | Query the platform, size class and appearance. In regular width, `is_split()` reflects the previous iOS layout with a detail column. It is false on Mac |
+| `app.diff_without_color()` | Differentiate Without Color is on: tell a status by a symbol or a word too, not by color alone |
 | `app.page(id, title) { p => ... }` | Single-page app shorthand (no tabs/sidebar) |
 | `app.destination(id, label, symbol) { d => ... }` | Tab on iOS, sidebar row on macOS |
 | `d.sidebar_only()` / `d.ios_only()` / `d.count(n)` / `d.badge(n)` | Platform visibility, sidebar-only item count (`count`), and red attention badge (`badge`) |
@@ -159,12 +161,13 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `s.button(id, label, msg)` / `s.destructive_button(id, label, msg)` | Standard / destructive action row: red on iOS; on the Mac a plain push button, as SwiftUI's |
 | `s.prominent_button(id, label, sym, msg)` / `s.prominent_button_tinted(id, label, sym, tint, msg)` | Filled button as wide as the form (`UIButton` / `NSButton`). Alone in its section on iOS it takes the place of the card |
 | `s.button_row { b => ... }` | Two to five buttons side by side, as an `HStack` of buttons in SwiftUI: `b.button(id, label, sym, role, msg)`, `b.icon(id, label, sym, role, msg)` for a symbol alone (`label` is its tooltip and VoiceOver name), `b.button_ex(id, label, sym, icon_only, role, tooltip, disabled, msg)`. `.Primary` is the filled one. On iPhone, buttons that don't fit side by side come closer first and then go on to a second line, whole; on Mac their texts are cut. Works in a page, an inspector, a sheet, a cover and Settings |
-| `s.canvas(id, h, ax_label) { cv => cv.rect/cv.line/cv.circle/cv.text/text_right/text_center/text_fit(...) }` | Custom Metal canvas slot inside a form, `cv.width` by `cv.height` points. `cv.width` is the real width from the first frame on. To choose the height by it, keep it in `Win`: `draw` runs again before the frame is shown. `cv.text(text, x, y, size, weight, tint)` starts at `x`, `cv.text_right(text, right_x, y, ...)` ends at `right_x` and `cv.text_center(text, center_x, y, ...)` has its middle at `center_x`, both by the text's real width. `cv.text_fit(text, x, y, max_w, size, weight, tint)` cuts text wider than `max_w` with `...`, and draws nothing if even that has no room. For all four, `y` is the top of a line box `size * 1.3` high, not the baseline or the middle |
+| `s.canvas(id, h, ax_label) { cv => cv.rect/cv.line/cv.circle/cv.text/text_right/text_center/text_fit(...) }` | Custom Metal canvas slot inside a form, `cv.width` by `cv.height` points. `cv.width` is the real width from the first frame on. To choose the height by it, keep it in `Win`: `draw` runs again before the frame is shown. `cv.text(text, x, y, size, weight, tint)` starts at `x`, `cv.text_right(text, right_x, y, ...)` ends at `right_x` and `cv.text_center(text, center_x, y, ...)` has its middle at `center_x`, both by the text's real width. `cv.text_fit(text, x, y, max_w, size, weight, tint)` cuts text wider than `max_w` with `...`, and draws nothing if even that has no room. For all four, `y` is the top of a line box `size * 1.3` high, not the baseline or the middle. Right to left, BloodKit mirrors the whole canvas and its texts, so always draw it left to right |
 
 | `s.field_error(id, message)` | Message under a field; `""` hides it. Build with `required`, `min_length`, `email` -> `FieldError`; read with `error_for(errors, id)`, `first_error`, `all_valid`. In `on`, `submit_or_show(mut fx, errors)` focuses and announces the first bad field (recipe `form-validation`) |
+| `s.error(id, text)` | An error in red that belongs to no single field, such as a failed save. VoiceOver finds it with the Errors rotor |
 | `s.date_picker_calendar(id, label, mut epoch_s)` | A whole month, inline |
 | `s.text_area_ex(id, label, mut text, h, options)` / `s.text_area_submit(...)` | `TextAreaOptions.new()` then `.with_return_sends`, `.with_return_key`, `.with_alternate_return`, `.with_font_size`, `.with_plain`, `.with_accepts_files` |
-| `p.stack(id, ax_label) { st => ... }` / `s.stack(...)` | Drawn cards: `st.hstack`, `st.vstack`, `st.grid(cols)`, `st.card`; `st.metric(label, value, caption)`, `st.split_row(label, value)`, `st.badge(text, tint)`, `st.text`, `st.spacer`, `st.divider`, `st.button(id, label, tint, msg)`. No height to keep; rows stack vertically from text scale 1.5. Tests tap `"stack_id/button_id"` |
+| `p.stack(id, ax_label) { st => ... }` / `s.stack(...)` | Drawn cards: `st.hstack`, `st.vstack`, `st.grid(cols)`, `st.card`; `st.metric(label, value, caption)`, `st.split_row(label, value)`, `st.badge(text, tint)`, `st.text`, `st.spacer`, `st.divider`, `st.button(id, label, tint, msg)`. No height to keep; rows stack vertically from text scale 1.5 and mirror by themselves right to left. Tests tap `"stack_id/button_id"` |
 
 ### Controls backed by worker state
 
@@ -207,13 +210,18 @@ s.button_row { b =>
 | `sh.confirm(symbol, enabled, msg)` / `sh.cancel(msg)` | iOS: centered title, 44 pt glass close left, confirm tick right (grey when disabled). Mac: Cancel and confirm in the bottom right corner, Return confirms. Always give `sh.cancel`: without it the Mac shows no Cancel, and the close button on iOS does nothing |
 | `sh.confirm_title(title)` | Mac confirm button title and iOS VoiceOver label for the tick (default `"Done"`). On Mac, long titles end in an ellipsis when space runs out. |
 | `sh.dirty(has_changes, .AskDiscard)` | Native `"Discard Changes?"` guard on swipe-down (iOS) or Escape (Mac) (`.AllowDismiss`, `.AskDiscard`, `.PreventDismiss`) |
-| `sh.detent_medium()` / `sh.detent_large()` / `sh.form { f => ... }` | Detent sizing (iOS only) and scrollable form body |
+| `sh.form { f => ... }` | Scrollable form body |
+| `sh.detent_medium()` / `sh.detent_large()` / `sh.detent_fraction(0.3)` / `sh.detent_height(280.0)` / `sh.detent_fit()` | Heights an iOS sheet stops at: half, full, a fraction of the full height, points, or as high as its form. Up to four, lowest first. Numbered from 1 in the order declared. Ignored on Mac |
+| `sh.detent_selected(mut id)` / `sh.on_detent { id => .Resized(id) }` | Bind the number (`u32`) of the height the sheet is at / a message when the user drags it to another |
+| `sh.undimmed_through(id)` | Up to this height the page behind stays bright and can be used |
 | `sh.discard(msg)` / `sh.on_dismiss_prevented(msg)` | Swipe or Escape closed it (no close button) / was refused by `.PreventDismiss` |
 
 ## Effects (`Effects<Msg>` in `on`)
 | Call | Purpose |
 |---|---|
 | `fx.undo(undo_msg, redo_msg)` / `fx.undo_action(label, undo_msg, redo_msg)` / `fx.undo_last()` | Native undo step / the same with an Undo notice / run it from a button |
+| `fx.undo_notice(title, action_label)` | A notice whose button undoes the latest step, for an edit that is on the Undo stack already, such as a `Db.tx`: `fx.undo_notice("Note deleted", "Undo")` |
+| `fx.db_watch(reload_msg)` | Sends `reload_msg` when Undo or Redo changed rows of a database, so that `on` reads them again. Ask once, after `Db.open`. The app's own writes don't send it |
 | `fx.announce(text)` / `fx.set_badge(count)` | VoiceOver announcement / app icon badge |
 | `fx.exclude_from_backup(path)` | Best effort on macOS and iOS. A relative name such as `"episode.json"` is a plain file or directory name inside the app's data directory, where `fx.save_data` writes. Only its final component is used, so don't pass a subpath. An absolute path is used as given, and the caller chooses what it points to. Rewriting a file with `fx.save_data` clears its exclusion. Reapply it after saving or exclude the parent directory. Missing paths, symbolic links and special files are ignored. No result message is sent |
 | `fx.save_data(key, filename, text)` / `fx.load_data(key, filename)` | Save UTF-8 text atomically or read one snapshot. All arguments are `str`. Check `app.data_saved(key)` or `app.data_read(key)` in `draw` |
@@ -425,7 +433,8 @@ and `edit` copies: `dirty()`, `commit()`, `revert()`.
 
 | Type | Use |
 |---|---|
-| `Db` | SQLite: `Db.open(path, migrations, tables, .Normal)`, `db.query`, `db.tx(label, stmts, "")`, `db.tx_no_undo`, `db.exec`, `db.table_rev`, `db.poll`, `db.pragma_text`, `db.is_ready`, `db.close`. Statements: `DbStmt.new(sql).arg(..)`. Bind with `DbArg.int/.real/.text/.blob/.null`; read `DbValue.as_i64/.as_str`. Calls need `BkDbHost`; `Db.for_test()` is closed (recipe `sqlite-store`) |
+| `Db` | SQLite: `Db.open(path, migrations, tables, .Normal)`, `db.query`, `db.tx(label, stmts, "")`, `db.tx_no_undo`, `db.exec`, `db.table_rev`, `db.poll`, `db.pragma_text`, `db.is_ready`, `db.close`. Statements: `DbStmt.new(sql).arg(..)`. Bind with `DbArg.int/.real/.text/.blob/.null`; read `DbValue.as_i64/.as_str`. `db.rev()` counts every change of the database, `db.table_rev(table)` those of one table. Calls need `BkDbHost`; `Db.for_test()` is closed (recipe `sqlite-store`) |
+| `Db` undo | `db.tx` puts its step on the app's own Undo, so `Cmd+Z`, the Edit menu, shake and `fx.undo_last()` take it back: see `fx.db_watch` and `fx.undo_notice`. For a history of your own: `db.can_undo()`, `db.can_redo()`, `db.undo_label()`, `db.redo_label()`, `db.undo()`, `db.redo()`, `db.undo_history()`, `db.clear_undo()`. Edits with the same third argument within half a second join into one step; `db.tx_at` takes the time, for tests of that |
 | `UiUndoStore` | Undo for databases: `push`, `push_db`, `undo`, `redo`, `can_undo`, `can_redo`, `undo_label`, `redo_label`, `undo_len`, `redo_len`, `barrier`, `touch`, `clear`, `reset`, `changeset_len`, `changeset_tables` |
 | `Derived<K, V>` | Cached value: `ensure(key) { k => ... }`, then read `val`; `invalidate` |
 | `MdDoc`, `DiffDoc` | `md_parse(src, streaming)`, `md_layout(doc, width, UiTextSizing.body(), measure)`; `diff_parse`, `diff_layout`. No control draws a layout: walk `lines`/`spans` in `s.canvas` (recipe `rich-text`) |

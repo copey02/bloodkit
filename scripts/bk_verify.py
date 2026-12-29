@@ -21,7 +21,7 @@ AUDIT_FIX = {
     "pseudo-truncated": "Allow expanded localized text to wrap.",
     "hc-border": "Increase border contrast in high contrast mode.",
     "dwc-color-only": "Add a symbol or text alongside color.",
-    "rtl-unmirrored": "Mirror directional symbols with ui_icon_for_dir.",
+    "rtl-unmirrored": "Draw the canvas left to right. BloodKit mirrors it.",
     "rtl-bidi": "Isolate mixed-direction text.",
     "ax-trait": "Set the accessibility trait for the control.",
     "label-duplicate": "Give each control a distinct accessibility label.",

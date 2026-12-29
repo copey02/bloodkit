@@ -28,6 +28,8 @@ UiUndoOutcome UiUndoStore
 Derived FieldError HlDoc HlFind HlLang HlLexer HlLine HlTok ThumbHashImage
 UiEmptyKind UiSel UiTextQuad UiTextViewport
 DirFrame UiAxNote UiFuzzyHit UiLasso UiTableRuntime UiTableView
+UiStackNode UiStackStyle Identifiable Id Selection Draft UiAuditOptions
+DbUndoResult DbUndoStatus UiUndoHistoryItem
 """.split()
 FUNCTIONS = set("""
 fnv1a_u32 ui_audit_app ui_audit_frame ui_audit_inputs ui_audit_plan
@@ -58,26 +60,13 @@ ctx_push_force_ltr ios_edit_menu symbol_mirrors_rtl
 mac_row_selection_bar mac_table_header_arranged table_apply_layout table_edge_at
 table_layout_text table_shown_columns ui_command_match ui_command_rank ui_fuzzy_match
 ui_lasso_rect ui_menu_destination ui_table_event ui_table_menu_action ui_table_sync
+ui_accent ui_accent_backdrop ui_accent_ink ui_audit_app_vm_ex ui_audit_profiles_with ui_ax_reflow
+ui_icon_for_dir ui_lead_x ui_legible ui_mirror_x ui_pseudo_double ui_pseudo_rtl_text
+ui_stack_fill ui_stack_ink ui_stack_layout ui_stack_pill_parts ui_text_x ui_trail_x
 """.split())
-# Public names docs/llms.txt does not list yet. `show` prints them and the index leaves them out until the
-# release regenerates llms.txt; empty this then. None hides a whole type.
-PENDING = {
-    "Page": {"list", "stack"},
-    "Section": {"stack"},
-    "UiStackScope": None,
-    "UiStackNode": None,
-    "UiStackStyle": None,
-    "Selection": None,
-    "Draft": None,
-    "Id": None,
-    "UiAuditOptions": None,
-    "UiTestHarness": {"tap_toolbar", "select_tab", "select_sidebar", "search", "sheet_escape", "cover_dismiss",
-                      "with_axes", "assert_audit_clean"},
-    "Functions": {"ui_audit_app_vm_ex", "ui_audit_profiles_with", "ui_pseudo_double", "ui_pseudo_rtl_text",
-                  "ui_icon_for_dir", "ui_mirror_x", "ui_lead_x", "ui_trail_x", "ui_text_x",
-                  "ui_accent", "ui_accent_ink", "ui_accent_backdrop", "ui_legible",
-                  "ui_stack_layout", "ui_stack_fill", "ui_stack_ink", "ui_stack_pill_parts", "ui_ax_reflow"},
-}
+# Public names docs/llms.txt does not list yet: {owner: {member, ...}}, or None for a whole type. `show` prints them and
+# the index leaves them out until llms.txt is regenerated.
+PENDING = {}
 # Things apps ask for that no declarative control draws.
 UNSUPPORTED = {
     "webview": "No built-in web view. fx.open_url opens a page in the browser.",
@@ -90,6 +79,7 @@ DECL = re.compile(r"(?:@\w+(?:\([^)]*\))?\s+)*pub\s+(fn|struct|enum|trait)\s+([A
 DOC_LINES = 12
 
 MEMORY = {}  # (root, kit) -> (stamp, signatures), for bkd
+DETAILS = {}  # (root, kit) -> (signatures, details), for bkd: every_signature returns the same ones until a source changes
 
 
 def signatures(kit, root=".", env=None):
@@ -126,13 +116,18 @@ def source_docs(folder):
 def signature_details(kit, root=".", env=None):
     """name -> {"sig", "doc"} for every member, function and public type, with its `///` block (12 lines at most).
     A type's "sig" is its declaration, fields included."""
+    every = every_signature(kit, root, env)
+    held = DETAILS.get((str(root), kit))
+    if kit and held and held[0] is every:
+        return held[1]
     source = source_docs(Path(root, kit or "bloodkit"))
     details = {name: {"sig": item["type"], "doc": item["doc"][:DOC_LINES]}
                for name, item in source.items() if "type" in item}
-    for owner, members in every_signature(kit, root, env).items():
+    for owner, members in every.items():
         for member, sig in members.items():
             name = member if owner == "Functions" else owner + "." + member
             details[name] = {"sig": sig, "doc": source.get(name, {}).get("doc", [])[:DOC_LINES]}
+    DETAILS[str(root), kit] = every, details
     return details
 
 
@@ -153,7 +148,7 @@ def every_signature(kit, root, env):
     result = subprocess.check_output(["blood", "map", "bloodkit", "--docs", "--json"], cwd=root, env=env)
     data = {name: {} for name in OWNERS + [n for n in PENDING if n not in OWNERS and n != "Functions"]}
     data["Functions"] = {}
-    functions = FUNCTIONS | PENDING["Functions"]
+    functions = FUNCTIONS | PENDING.get("Functions", set())
     for item in json.loads(result)["sigs"]:
         parts = item["name"].split(".")
         if len(parts) == 3 and parts[1] in data and item["visibility"] == "pub":

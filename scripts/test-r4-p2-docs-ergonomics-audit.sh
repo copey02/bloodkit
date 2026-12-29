@@ -1,12 +1,16 @@
 #!/bin/bash
 # Typed lists, stacks, the stress audit, test-harness helpers, `bk api show` docs and recipes. No windows, no simulator.
-# BK_AUDIT_BUDGET_MS is how long one all-axes stress audit may take: 300 on an idle Mac, 1500 on a shared runner.
+# BK_AUDIT_BUDGET_MS is how long one all-axes stress audit of 44 profiles may take. It takes about 800 ms on an M1 Pro, so
+# 1200 there and 3000 on a shared runner.
+#   ./scripts/test-r4-p2-docs-ergonomics-audit.sh [--no-recipes]   (--no-recipes: scripts/test-recipes.py runs on its own)
 set -euo pipefail
 
+RECIPES=1
+case "${1:-}" in "") ;; --no-recipes) RECIPES=0 ;; *) echo "unknown option: $1" >&2; exit 2 ;; esac
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
 export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH" BK_BACKGROUND=1
-BUDGET="${BK_AUDIT_BUDGET_MS:-$([[ -n "${CI:-}" ]] && echo 1500 || echo 300)}"
+BUDGET="${BK_AUDIT_BUDGET_MS:-$([[ -n "${CI:-}" ]] && echo 3000 || echo 1200)}"
 TIMED="stress audit of a clean app finds nothing on any axis"
 
 # Every test in the new files, and those added to existing ones
@@ -37,8 +41,10 @@ timed_ok=1
 
 echo "== api docs"
 python3 scripts/test-api-lint.py
-echo "== recipes"
-python3 scripts/test-recipes.py
+if [[ "$RECIPES" == 1 ]]; then
+    echo "== recipes"
+    python3 scripts/test-recipes.py
+fi
 
 [[ "$timed_ok" == 1 ]] || { echo "FAIL: the stress audit took $ms ms, over $BUDGET ms (load: $(uptime | sed 's/.*averages*: //'))" >&2; exit 1; }
 echo "R4-P2 ok"

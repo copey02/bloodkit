@@ -1,7 +1,8 @@
 namespace bloodkit
 
 // `s.stack` and `p.stack`: a small stack layout for dashboards and cards, solved while `draw` runs and drawn as one
-// canvas, so it needs no state in `Win` and lays out right on the first frame.
+// canvas, so it needs no state in `Win` and lays out right on the first frame. Everything here is laid out left to right:
+// the render context mirrors the canvas right to left, so mirroring it here too would undo that.
 
 priv const UI_ST_VSTACK: u32 = 1u32
 priv const UI_ST_HSTACK: u32 = 2u32
@@ -120,7 +121,6 @@ pub struct UiStackStyle {
     pub scale: f32 = 1.0
     pub touch: bool = true
     pub light: bool = true
-    pub rtl: bool = false
 }
 
 priv fn ui_st_body(style: UiStackStyle) -> f32 { (if style.touch { 15.0 } else { 13.0 }) * style.scale }
@@ -170,7 +170,7 @@ priv fn ui_st_cmd(mut out: Vec<UiCanvasDraw>, kind: u32, x: f32, y: f32, w: f32,
 
 /// Wrapped lines of `text` from the leading edge of the box, or one line at its trailing edge. Returns the height.
 priv fn ui_st_lines(
-    mut out: Vec<UiCanvasDraw>, style: UiStackStyle, text: str, x: f32, y: f32, w: f32, size: f32, weight: u32,
+    mut out: Vec<UiCanvasDraw>, text: str, x: f32, y: f32, w: f32, size: f32, weight: u32,
     tint: UiTint, trailing: bool
 ) -> f32 {
     if text.len() == 0u64 { return 0.0 }
@@ -184,15 +184,10 @@ priv fn ui_st_lines(
         let a = layout.lines[i].plain_off.to_u64()
         let z = a + layout.lines[i].plain_len.to_u64()
         let line = layout.plain[a..z].trim().clone()
-        // Leading text starts at the box's leading edge and trailing text ends at its trailing edge; right to left,
-        // those are the other way round.
-        let edge = if trailing { x + w } else { x }
-        if trailing != style.rtl {
-            ui_st_cmd(mut out, UI_CV_TEXT_RIGHT, ui_mirror_x(edge, 0.0, style.width, style.rtl), at, 0.0, 0.0, 0.0, size, weight, tint, line)
-        } else if trailing {
-            ui_st_cmd(mut out, UI_CV_TEXT, ui_mirror_x(edge, 0.0, style.width, style.rtl), at, 0.0, 0.0, 0.0, size, weight, tint, line)
+        if trailing {
+            ui_st_cmd(mut out, UI_CV_TEXT_RIGHT, x + w, at, 0.0, 0.0, 0.0, size, weight, tint, line)
         } else {
-            ui_st_cmd(mut out, UI_CV_TEXT_FIT, edge, at, w, 0.0, 0.0, size, weight, tint, line)
+            ui_st_cmd(mut out, UI_CV_TEXT_FIT, x, at, w, 0.0, 0.0, size, weight, tint, line)
         }
         at = at + line_h
     }
@@ -207,31 +202,31 @@ priv fn ui_st_place(
     let body = ui_st_body(style)
     let small = ui_st_small(style)
     let ax = ui_ax_reflow(style.scale)
-    if n.kind == UI_ST_TEXT { return ui_st_lines(mut out, style, n.text, x, y, w, body, 400u32, ui_st_ink(style), false) }
+    if n.kind == UI_ST_TEXT { return ui_st_lines(mut out, n.text, x, y, w, body, 400u32, ui_st_ink(style), false) }
     if n.kind == UI_ST_METRIC {
-        let h = ui_st_lines(mut out, style, n.text, x, y, w, small, 400u32, ui_st_muted(style), false)
-        h = h + ui_st_lines(mut out, style, n.detail, x, y + h, w, ui_st_value(style), 700u32, ui_st_ink(style), false)
-        return h + ui_st_lines(mut out, style, n.caption, x, y + h, w, small, 400u32, ui_st_muted(style), false)
+        let h = ui_st_lines(mut out, n.text, x, y, w, small, 400u32, ui_st_muted(style), false)
+        h = h + ui_st_lines(mut out, n.detail, x, y + h, w, ui_st_value(style), 700u32, ui_st_ink(style), false)
+        return h + ui_st_lines(mut out, n.caption, x, y + h, w, small, 400u32, ui_st_muted(style), false)
     }
     if n.kind == UI_ST_SPLIT {
         if ax || ui_st_natural(nodes, at, style) > w {
-            let h = ui_st_lines(mut out, style, n.text, x, y, w, body, 400u32, ui_st_muted(style), false)
-            return h + ui_st_lines(mut out, style, n.detail, x, y + h, w, body, 600u32, ui_st_ink(style), false)
+            let h = ui_st_lines(mut out, n.text, x, y, w, body, 400u32, ui_st_muted(style), false)
+            return h + ui_st_lines(mut out, n.detail, x, y + h, w, body, 600u32, ui_st_ink(style), false)
         }
         let vw = ui_st_width(n.detail, body, 600u32)
-        let h = ui_st_lines(mut out, style, n.text, x, y, w - vw - 16.0, body, 400u32, ui_st_muted(style), false)
-        return fmax_f32(h, ui_st_lines(mut out, style, n.detail, x + w - vw - 1.0, y, vw + 1.0, body, 600u32, ui_st_ink(style), true))
+        let h = ui_st_lines(mut out, n.text, x, y, w - vw - 16.0, body, 400u32, ui_st_muted(style), false)
+        return fmax_f32(h, ui_st_lines(mut out, n.detail, x + w - vw - 1.0, y, vw + 1.0, body, 600u32, ui_st_ink(style), true))
     }
     if n.kind == UI_ST_BADGE {
         let bw = fmin_f32(w, ui_st_natural(nodes, at, style))
         let h = small * 1.3 + 6.0
-        ui_st_cmd(mut out, UI_CV_BADGE, ui_mirror_x(x, bw, style.width, style.rtl), y, bw, h, h * 0.5, small, 600u32, n.tint, n.text)
+        ui_st_cmd(mut out, UI_CV_BADGE, x, y, bw, h, h * 0.5, small, 600u32, n.tint, n.text)
         return h
     }
     if n.kind == UI_ST_BUTTON {
         let bw = if ax { w } else { fmin_f32(w, ui_st_natural(nodes, at, style)) }
         let h = if style.touch { fmax_f32(44.0, body * 1.3 + 18.0) } else { fmax_f32(28.0, body * 1.3 + 8.0) }
-        ui_st_cmd(mut out, UI_CV_BUTTON, ui_mirror_x(x, bw, style.width, style.rtl), y, bw, h, 10.0, body, 600u32, n.tint, "${n.detail}\u{1f}${n.text}")
+        ui_st_cmd(mut out, UI_CV_BUTTON, x, y, bw, h, 10.0, body, 600u32, n.tint, "${n.detail}\u{1f}${n.text}")
         return h
     }
     if n.kind == UI_ST_SPACER { return UI_ST_GAP }
@@ -243,7 +238,6 @@ priv fn ui_st_place(
         let slot = out.len()
         ui_st_cmd(mut out, UI_CV_CARD, x, y, w, 0.0, 12.0, 0.0, 400u32, UiTint.Default, "")
         let h = ui_st_column(nodes, at, x + UI_ST_PAD, y + UI_ST_PAD, w - 2.0 * UI_ST_PAD, style, mut out) + 2.0 * UI_ST_PAD
-        out[slot].x = ui_mirror_x(x, w, style.width, style.rtl)
         out[slot].h = h
         return h
     }
@@ -291,7 +285,7 @@ priv fn ui_st_place(
                 cx = cx + kw + UI_ST_GAP
             }
             for i in 0..rules.len() {
-                ui_st_cmd(mut out, UI_CV_DIVIDER, ui_mirror_x(rules[i], 1.0, style.width, style.rtl), y, 1.0, row_h, 0.0, 0.0, 400u32, UiTint.Gray, "")
+                ui_st_cmd(mut out, UI_CV_DIVIDER, rules[i], y, 1.0, row_h, 0.0, 0.0, 400u32, UiTint.Gray, "")
             }
             return row_h
         }
@@ -348,7 +342,7 @@ pub fn Section.stack<Msg>(
     if width < 1.0 { width = 320.0 }
     let scale = if s.inputs.dynamic_type_scale > 0.0 { fmin_f32(fmax_f32(s.inputs.dynamic_type_scale, 0.8), 3.2) } else { 1.0 }
     let style = UiStackStyle {
-        width, scale, touch: s.inputs.platform != PLATFORM_MACOS, light: s.inputs.is_light_mode, rtl: s.inputs.is_rtl,
+        width, scale, touch: s.inputs.platform != PLATFORM_MACOS, light: s.inputs.is_light_mode,
     }
     let cmds: Vec<UiCanvasDraw> = Vec.new()
     let height = ui_stack_layout(st, style, ax_label, mut cmds)

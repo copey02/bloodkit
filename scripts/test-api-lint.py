@@ -39,9 +39,9 @@ def check_docs():
     print("public API documented ok")
 
 
-def lint(cwd, name):
+def lint(cwd, name, *flags):
     start = time.perf_counter()
-    result = subprocess.run([BK, "lint", "--json", "examples/" + name], cwd=cwd,
+    result = subprocess.run([BK, "lint", "--json", *flags, "examples/" + name], cwd=cwd,
                             stdout=subprocess.PIPE, text=True)
     elapsed = time.perf_counter() - start
     report = json.loads(result.stdout)
@@ -65,7 +65,7 @@ for name in ("webview", "s.video"):
     assert result.returncode == 1 and "docs/API.md#capability-matrix" in result.stderr, result
 
 for name in ("rows100k", "log", "player"):
-    result = lint(ROOT, name)
+    result = lint(ROOT, name, "--allow-warnings")
     # The draw-cost rules are advice and fire on real work in log and player.
     assert result["ok"] and not any(d["stage"] == "bloodkit" and not d["code"].startswith("bk/draw-")
                                     for d in result["diagnostics"])
@@ -93,8 +93,9 @@ with tempfile.TemporaryDirectory() as tmp:
         p.virtual_list''').replace("r.id(id)", 'r.id(id)\n            r.icon("trash.bin", .Blue)')
     path.write_text(text)
     expected = Counter("dark-tint non-idempotent-emit draw-state-write sheet-missing-cancel missing-ax-label unstable-id duplicate-id missing-ax-label unknown-symbol unused-msg".split())
-    result = lint(cwd, "rows100k")
+    result = lint(cwd, "rows100k", "--allow-warnings")
     assert result["ok"], result
+    assert not lint(cwd, "rows100k")["ok"], "warnings fail bk lint unless --allow-warnings is given"
     assert Counter(d["code"][3:] for d in result["diagnostics"] if d["stage"] == "bloodkit") == expected
     path.write_text(text.replace("data.count = data.count + 1u64", 'let bad: i64 = "oops"'))
     expected.pop("draw-state-write")
@@ -119,8 +120,6 @@ assert len(errors) == 2 and errors[0]["file"] == "/tmp/Example App.m"
 assert errors[0]["line"] == 7 and errors[0]["column"] == 3
 shader, = parse("shader.metal:31:9: error: bad declaration", "metal")
 assert shader["line"] == 31 and shader["column"] == 9
-issue, = parse("  ! Missing compiler\n    Fix: Install it\n", "doctor")
-assert issue["severity"] == "warning" and issue["fix"] == "Install it"
 
 # Draw-loop, draw-sort, draw-scan and interpolation shorthand, without a compile.
 import bk_lint

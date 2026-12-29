@@ -125,8 +125,9 @@ presses at random from a replayable `std.Tape`.
 `ui_audit_app_vm_ex(init_data, init_win, draw, on, bloodkit.UiAuditOptions { pseudo_double: true, rtl: true, hc: true,
 dwc: true, ax5: true })` in a `@tag("vm")` test. The axes are doubled pseudo text, right to left, Increase Contrast,
 Differentiate Without Color and the largest text. Its rules add `pseudo-truncated`, `hc-border`, `dwc-color-only`,
-`rtl-unmirrored`, `rtl-bidi`, `ax-trait` and `label-duplicate`. It runs no native layout: right-to-left mirroring and
-text shaping are UIKit's and AppKit's, so look at those on a simulator too.
+`rtl-unmirrored`, `rtl-bidi`, `ax-trait` and `label-duplicate`. It mirrors
+positions as the renderer does, so `rtl-unmirrored` and `rtl-bidi` mean that a canvas mirrored itself as well. Bars and
+text shaping are UIKit's and AppKit's, so look at those on a simulator too. `bk audit --stress` turns on all five axes.
 
 ## Look at an app
 
@@ -154,7 +155,8 @@ With `--baseline DIR` the first run stores its pictures there, and the next ones
 
 `bk audit` draws each page in 28 combinations of size, appearance and text size, and checks what was drawn. It handles the
 app's messages but carries out no effect. It doesn't see text that ends in `...`, bars and sheets that the system draws, covers,
-right-to-left layouts, text that lies wholly outside its box, or contrast on glass and pictures.
+text that lies wholly outside its box, or contrast on glass and pictures. `--stress`, or `--rtl`, `--pseudo-double`, `--hc`,
+`--dwc` and `--ax5` one at a time, adds the stress audit above.
 `bloodkit/src/ui_audit_tests.blood` plants faults and expects each to be found.
 
 `scripts/gen-entry.sh` provides `std.sys.SystemEnv` while `bk_ios_app_open` runs, in every iOS build, releases too. So
@@ -169,6 +171,15 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ```sh
 # bk api and bk lint in a throwaway workspace, no windows
 ./scripts/test-api-lint.py                  # Member index parity, lint fixtures and JSON diagnostics
+
+# New apps from `bk new`: verify, audit, ship, warm up, upgrade and scorecard. Boots a simulator, opens no window
+python3 scripts/test-r4-p1-toolchain.py
+
+# Typed lists, stacks, the stress audit and its time budget, API docs and recipes, on the VM
+./scripts/test-r4-p2-docs-ergonomics-audit.sh               # --no-recipes leaves out scripts/test-recipes.py
+
+# The database on the app's Undo, and what a window goes on with after Quit
+./scripts/test-r4-p3-db-undo-kept.sh                        # Or one part: host, blood, mac or ios
 
 # Local Git dependency, no windows or remote repository
 ./scripts/test-git-consumer.sh              # Pinned workspace Blood toolchain

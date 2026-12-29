@@ -132,8 +132,10 @@ def main():
                                    capture_output=True, text=True, check=True)
         plan = json.loads(plan_proc.stdout)
         assert plan["tiers"] == ["lint", "type", "vm", "audit"] and plan["selected"]["app"] == "probe"
-        proc, report, elapsed, data = run_verify(tmp)
-        assert proc.returncode == 0 and report["ok"] is True and len(data) <= 1800
+        # Four cold tiers can outlast the default 20 s on a shared runner.
+        slow = ("--budget-ms", "120000") if ci else ()
+        proc, report, elapsed, data = run_verify(tmp, *slow, timeout=150)
+        assert proc.returncode == 0 and report["ok"] is True and len(data) <= 1800, report
         assert all(s["ok"] and "skipped" not in s for s in report["stages"]), report
         print(f"ok   fast pass: {len(data)} bytes, stages {[s['name'] for s in report['stages']]}")
 

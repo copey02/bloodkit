@@ -8,7 +8,7 @@ pub struct Data {
     pub error: str
 }
 pub struct Win {}
-pub enum Msg { Open, Add, Delete(i64) }
+pub enum Msg { Open, Reload, Add, Delete(i64) }
 
 pub fn init_data() -> Data {
     // Closed until `.Open`; tests keep it closed.
@@ -42,14 +42,16 @@ pub fn notes_of(q: bloodkit.DbQueryResult) -> Vec<Note> {
     notes
 }
 
-fn write(mut data: Data, sql: str, arg: bloodkit.DbArg) -> bool needs { bloodkit.BkDbHost } {
-    let result = data.db.tx("Edit Note", statement(sql, arg), "")
+/// One undo step: the Edit menu says "Undo Delete Note" for `label` "Delete Note".
+fn write(mut data: Data, label: str, sql: str, arg: bloodkit.DbArg) -> bool needs { bloodkit.BkDbHost } {
+    let result = data.db.tx(label, statement(sql, arg), "")
     data.error = result.error.clone()
+    reload(mut data)
     result.ok
 }
 
-/// Queries only when the table changed, so `draw` may call it.
-pub fn reload(mut data: Data) needs { bloodkit.BkDbHost } {
+/// Queries only when the table changed.
+fn reload(mut data: Data) needs { bloodkit.BkDbHost } {
     let rev = data.db.table_rev("notes")
     if data.notes.key is .Some(seen) && seen == rev { return }
     data.notes.val = notes_of(data.db.query("SELECT id, title FROM notes ORDER BY id DESC", Vec.new()))
@@ -58,11 +60,20 @@ pub fn reload(mut data: Data) needs { bloodkit.BkDbHost } {
 
 pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) needs { bloodkit.BkDbHost } {
     match msg {
-        .Open => open(mut data),
+        // Each window sends it, and all windows share the database.
+        .Open => if !data.db.is_ready() {
+            open(mut data)
+            // Undo and Redo change the rows without a message of the app's own.
+            fx.db_watch(.Reload)
+            reload(mut data)
+        },
+        .Reload => reload(mut data),
         .Add => if data.draft.len() > 0u64 {
             let title = data.draft.clone()
-            if write(mut data, "INSERT INTO notes(title) VALUES(?)", .Text(title)) { data.draft = "" }
+            if write(mut data, "Add Note", "INSERT INTO notes(title) VALUES(?)", .Text(title)) { data.draft = "" }
         },
-        .Delete(id) => { let _ = write(mut data, "DELETE FROM notes WHERE id = ?", .Int(id)) },
+        .Delete(id) => if write(mut data, "Delete Note", "DELETE FROM notes WHERE id = ?", .Int(id)) {
+            fx.undo_notice("Note deleted", "Undo")
+        },
     }
 }
