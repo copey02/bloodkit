@@ -473,6 +473,13 @@ void bk_mac_accessory_sync(uint64_t handle, const BkMacAccessoryConfig *cfg, con
     (void)handle; (void)cfg; (void)strings; (void)strings_len;
 }
 
+void bk_mac_accessory_player(uint64_t handle, const BkMacAccessoryPlayer *player, const BkNowPlayingItem *items, size_t item_count,
+                             const BkNowPlayingOption *options, size_t option_count, const float *marks, size_t mark_count,
+                             const uint8_t *strings, size_t strings_len) {
+    (void)handle; (void)player; (void)items; (void)item_count; (void)options; (void)option_count;
+    (void)marks; (void)mark_count; (void)strings; (void)strings_len;
+}
+
 void bk_mac_cover_sync(uint64_t handle, const BkMacCoverConfig *cfg, const uint8_t *strings, size_t strings_len) {
     (void)handle; (void)cfg; (void)strings; (void)strings_len;
 }

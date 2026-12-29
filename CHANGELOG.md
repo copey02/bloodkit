@@ -20,6 +20,8 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-29: Fill the Mac's player bar like the one in Music: `a.back_button` and `a.forward_button` around the primary button,
+  `a.times` beside the progress, `a.mark` for skipped stretches and chapter gaps, and `a.button` and `a.menu` at its end.
 - 2026-12-29: Show Markdown, highlighted source code and unified diffs with `s.markdown`, `s.code` and `s.diff`, also on `p`.
   They wrap to the row and follow the text size and appearance, and VoiceOver reads them.
 - 2026-12-29: Add `s.text_field_changed`, `s.text_area_changed` and `s.text_area_ex_changed`, which send each edit to `on`
@@ -90,6 +92,8 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Changed
 
+- 2026-12-29: Draw the Mac's player bar as a taller capsule over the page and the inspector, with the title and subtitle on one
+  line, the progress under them and the main buttons on the left. The end of the inspector scrolls clear of it.
 - 2026-12-29: Draw canvas text with the tint `.Default` in the label color and `.Gray` in the secondary label color. `.Default`
   was blue before: pass `.Blue` or `.Accent` to keep a color.
 - 2026-12-29: Ask before discarding when Cancel or the close button is pressed on a sheet with `sh.dirty(true, .AskDiscard)`,
@@ -142,6 +146,8 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Fixed
 
+- 2026-12-29: Fix `bk build mac`, `bk run mac` and `bk look mac` failing with "malformed clang depfile" in apps that take
+  BloodKit from Git.
 - 2026-12-29: Show the label of a stack's button instead of its internal key, and deliver its presses.
 - 2026-12-29: Build, audit and grade apps that use `Db` or read environment variables in `init_win` on the Mac.
 - 2026-12-29: Show the toolbar buttons and menus of an inspector page in the Mac toolbar.

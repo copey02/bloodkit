@@ -805,6 +805,17 @@ test_git_app() {
     cp "$kit/package.blood" vendor/bloodkit/
     echo 'this is no Blood' > vendor/bloodkit/src/stray.blood
     expect "Git app: version, with a folder nobody uses" 0 "BloodKit:         ${rev:0:12} ($BLOOD_CACHE_DIR" bk version
+    # Blood checks what a Git package includes with clang's own reports, which BloodKit's cache of compiled hosts must not make up.
+    export BK_HOST_CACHE_ROOT="$TMP/git/hosts" BK_HOST_CACHE_TRACE="$TMP/git/trace"
+    expect "Git app: build mac" 0 "bundled $app/build/Git App.app" bk build mac
+    if ! grep -q "^exec.*-fno-gnu-inline-asm.*bloodkit_metal\.m" "$BK_HOST_CACHE_TRACE" || grep "^hit" "$BK_HOST_CACHE_TRACE"; then
+        echo "FAIL  Git app: clang did not check BloodKit's sources itself"; return 1
+    fi
+    # Another BloodKit's shim is in the cache, though the hosts are all there.
+    printf '#!/bin/bash\necho "an old shim" >&2; exit 1\n' > "$BK_HOST_CACHE_ROOT/_shims/bin/bk-host-shim"
+    echo old > "$BK_HOST_CACHE_ROOT/_shims/source.sha256"
+    expect "Git app: build mac after another BloodKit" 0 "bundled $app/build/Git App.app" bk build mac
+    unset BK_HOST_CACHE_ROOT BK_HOST_CACHE_TRACE
     expect "Git app: build ios" 0 "Built sim bundle: $app/build/ios-sim/Git App.app" bk build ios --dev-release
     expect "Git app: the clone fits" 1 "error: --version needs one to three numbers" bk archive ios --version x --build 1
     if bk build ios --version x 2>&1 | grep "warning: the app takes"; then echo "FAIL  Git app: a warning for the right clone"; return 1; fi

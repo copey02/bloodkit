@@ -151,6 +151,9 @@ int main(int argc, char **argv) {
         if (n > 2 && strcmp(argv[i] + n - 2, ".m") == 0) src = argv[i];
     }
     if (!src) goto forward;
+    /* Blood restricts the code of a package from Git, and proves from clang's own depfile and include log what it reads. The
+       cached objects have no such restrictions, and only clang can give the proof. */
+    if (arg_index(argc, argv, "-fno-gnu-inline-asm") >= 0) goto forward;
     if (mode_xcrun && (!clang_word || !has_c)) goto forward;
     if (!mode_xcrun && !has_c && !has_E) goto forward;
 
@@ -575,6 +578,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             if cached.get("stamp") == qstamp and (Path(cached["entry"]) / "libbloodkit_host.a").is_file() \
                     and (CACHE_ROOT / "_shims/bin/clang").is_file() and all(
                         (Path(cached["entry"]) / "objs" / (Path(src).stem + ".o")).is_file() for src in qsources):
+                ensure_shim()  # the one that is there can be from another BloodKit
                 print("BK_HOST_RESULT=hit")
                 sys.stdout.write(cached["out"])
                 return 0

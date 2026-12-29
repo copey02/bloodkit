@@ -281,7 +281,7 @@ enum {
     BK_EV_NATIVE_TEXT_FOCUSED   = 48, // a: field_id_hash, b: 1=focused / 0=blurred
     BK_EV_HOSTED_TAB_SELECTED     = 49, // a: tab_index, b: bit0=search_tab, bit1=reselected
     BK_EV_HOSTED_NAV_ACTION       = 50, // a: action_id (or new_depth on back pop), b: 0=bar_button, 1=menu_item, 2=back_pop
-    BK_EV_HOSTED_ACCESSORY_TAP    = 51, // a: button_id (0=body, 1=btn1, 2=btn2), c: button generation. Mac a=3 drags to x (0..1), b: 1=let go
+    BK_EV_HOSTED_ACCESSORY_TAP    = 51, // a: button_id (0=body, 1=btn1, 2=btn2; more on the Mac, see BkMacAccessoryPlayer), c: button generation. Mac a=3 drags to x (0..1), b: 1=let go
     // a: control ID hash, b: BK_NCTL_KIND_*, d: surface, y: tracking.
     // c: switch 0/1, segmented/menu index, or color 0xAARRGGBB (including clear).
     // For steppers c is the rounded nonnegative value on UIKit, increment flag on AppKit.
@@ -660,6 +660,19 @@ typedef struct BkNowPlayingOption {
     uint32_t flags;             // bit0=checked, bit1=destructive, bit2=starts a group
     uint32_t symbol_off, symbol_len, text_off, text_len;
 } BkNowPlayingOption;
+// The rest of the Mac's bar: a button on each side of the main one, the times beside the progress, and buttons and menus at its
+// end. Call it right before bk_mac_accessory_sync, which lays the bar out.
+// A press is BK_EV_HOSTED_ACCESSORY_TAP with a=4 (back), 5 (forward), or 256 * (item + 1) + option.
+typedef struct BkMacAccessoryPlayer {
+    uint32_t back_sym_off, back_sym_len, back_label_off, back_label_len;
+    uint32_t forward_sym_off, forward_sym_len, forward_label_off, forward_label_len;
+    uint32_t gone_off, gone_len, left_off, left_len;
+} BkMacAccessoryPlayer;
+// `marks` are pairs from 0 to 1: a stretch that will be skipped, or a gap where both are the same.
+void     bk_mac_accessory_player(uint64_t handle, const BkMacAccessoryPlayer *player,
+                                 const BkNowPlayingItem *items, size_t item_count,
+                                 const BkNowPlayingOption *options, size_t option_count,
+                                 const float *marks, size_t mark_count, const uint8_t *strings, size_t strings_len);
 // `marks` are pairs of seconds, each a stretch the slider shows cut out.
 void     bk_now_playing_sync(uint64_t handle, uint32_t surface_id, const BkNowPlayingConfig *cfg,
                              const BkNowPlayingItem *items, size_t item_count,
