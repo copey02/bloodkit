@@ -271,6 +271,14 @@ priv fn audit_union(a: Rect, b: Rect) -> Rect {
 
 priv fn audit_same_vec(a: Vec4, b: Vec4) -> bool { a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w }
 
+/// Whether what is drawn at `r` goes on the line that ends with `last`.
+priv fn audit_joins(last: Rect, r: Rect) -> bool {
+    let gap = r.x - rect_right(last)
+    let tall = fmax_f32(last.h, r.h)
+    let shared = fmin_f32(rect_bottom(r), rect_bottom(last)) - fmax_f32(r.y, last.y)
+    gap > -0.35 * tall && gap < tall && (shared > 0.0 || fmin_f32(last.h, r.h) < tall * 0.4) && shared > -0.6 * tall
+}
+
 priv fn audit_runs(ctx: RenderContext) -> Vec<AuditRun> {
     let runs: Vec<AuditRun> = Vec.new()
     for li in 0..ctx.glyph_layers.len() {
@@ -283,11 +291,7 @@ priv fn audit_runs(ctx: RenderContext) -> Vec<AuditRun> {
                 let k = runs.len() - 1u64
                 let before = ctx.glyph_layers[li][i - 1u64]
                 let last = runs[k].r
-                let gap = r.x - rect_right(last)
-                let tall = fmax_f32(last.h, r.h)
-                let shared = fmin_f32(rect_bottom(r), rect_bottom(last)) - fmax_f32(r.y, last.y)
-                if runs[k].layer == li && audit_same_vec(before.color, g.color) && audit_same_vec(before.clip_rect, g.clip_rect)
-                    && gap > -0.35 * tall && gap < tall && (shared > 0.0 || fmin_f32(last.h, r.h) < tall * 0.4) && shared > -0.6 * tall {
+                if runs[k].layer == li && audit_same_vec(before.color, g.color) && audit_same_vec(before.clip_rect, g.clip_rect) && audit_joins(last, r) {
                     runs[k].r = audit_union(last, r)
                     runs[k].glyphs = runs[k].glyphs + 1u64
                     continue
@@ -312,6 +316,17 @@ priv fn audit_is_control(role: u32) -> bool {
 }
 
 priv fn audit_shown(h: HitRegion) -> Rect { if h.has_clip { rect_isect(h.rect, h.clip_rect) } else { h.rect } }
+
+/// Whether a larger region of the same control takes the touches around `hits[at]`, as beside a row's button.
+priv fn audit_has_room(hits: Vec<HitRegion>, at: u64) -> bool {
+    let h = hits[at]
+    for i in 0..hits.len() {
+        if i == at || hits[i].id != h.id { continue }
+        let o = hits[i]
+        if o.surface_id == h.surface_id && o.layer_base == h.layer_base && o.rect.w >= 43.9 && o.rect.h >= 43.9 && audit_inside(h.rect, o.rect) { return true }
+    }
+    false
+}
 
 priv fn audit_inside(inner: Rect, outer: Rect) -> bool {
     inner.x >= outer.x - 0.5 && inner.y >= outer.y - 0.5 && rect_right(inner) <= rect_right(outer) + 0.5 && rect_bottom(inner) <= rect_bottom(outer) + 0.5
@@ -426,6 +441,9 @@ priv fn audit_is_system_ink(ctx: RenderContext, c: Color, bg: Color) -> bool {
 
 // --- The rules ---
 
+/// What a finding calls a run. Said only when there is a finding: the text takes steps to make.
+priv fn audit_what(glyphs: u64) -> str { if glyphs == 1u64 { "a symbol or letter" } else { "a text of ${glyphs} letters" } }
+
 priv fn audit_add(mut out: UiAuditReport, rule: str, severity: str, id: str, detail: str, r: Rect) {
     audit_add_ex(mut out, rule, severity, id, detail, r, "", "", 0.0, 0.0)
 }
@@ -460,8 +478,12 @@ priv fn audit_n(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
 /// Only what has its middle in `area` counts. Also for an app that draws its own passes: `out.page` and `out.profile` say what
 /// the findings belong to.
 pub fn ui_audit_frame(ctx: RenderContext, touch: bool, area: Rect, mut out: UiAuditReport) {
+    audit_rules(ctx, audit_runs(ctx), touch, area, mut out)
+}
+
+/// The rules of `ui_audit_frame`, for what `ctx` has to be pressed and the text in `runs`.
+priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: Rect, mut out: UiAuditReport) {
     out.frames = out.frames + 1u64
-    let runs = audit_runs(ctx)
     let hits = ctx.hit_regions
 
     for i in 0..hits.len() {
@@ -474,6 +496,9 @@ pub fn ui_audit_frame(ctx: RenderContext, touch: bool, area: Rect, mut out: UiAu
     }
 
     let controls: Vec<u64> = Vec.new()
+    // The part of each that is seen
+    let shown: Vec<Rect> = Vec.new()
+    let rects: Vec<Rect> = Vec.new()
     for i in 0..hits.len() {
         let h = hits[i]
         if !audit_is_control(h.role) || !rect_contains(area, audit_mid(ctx, h.rect, h.has_clip, h.clip_rect)) { continue }
@@ -491,22 +516,24 @@ pub fn ui_audit_frame(ctx: RenderContext, touch: bool, area: Rect, mut out: UiAu
         let seen = audit_shown(h)
         if seen.w <= 0.5 || seen.h <= 0.5 { continue }
         controls.push(i)
+        shown.push(seen)
+        rects.push(h.rect)
         out.controls = out.controls + 1u64
         // Switches and steppers of UIKit have Apple's own size, and VoiceOver gets their whole row
-        if touch && !h.disabled && !h.native_hosted && (h.rect.w < 43.9 || h.rect.h < 43.9) {
+        if touch && !h.disabled && !h.native_hosted && (h.rect.w < 43.9 || h.rect.h < 43.9) && !audit_has_room(hits, i) {
             audit_add(mut out, AUDIT_TARGET, "error", h.id, "${audit_n(h.rect.w)} x ${audit_n(h.rect.h)} points, less than 44 x 44", h.rect)
         }
     }
 
     for a in 0..controls.len() {
         for b in a + 1u64..controls.len() {
+            let pr = shown[a]
+            let qr = shown[b]
+            let both = rect_isect(pr, qr)
+            if both.w <= 1.0 || both.h <= 1.0 { continue }
             let p = hits[controls[a]]
             let q = hits[controls[b]]
             if p.surface_id != q.surface_id || p.layer_base != q.layer_base || p.id == q.id { continue }
-            let pr = audit_shown(p)
-            let qr = audit_shown(q)
-            let both = rect_isect(pr, qr)
-            if both.w <= 1.0 || both.h <= 1.0 { continue }
             // A row holds its button, and a text field its clear button. Else one of the two can't be hit in part
             if (audit_inside(qr, pr) && (p.role == AX_ROLE_ROW || p.press_row || p.role == AX_ROLE_TEXT_FIELD))
                 || (audit_inside(pr, qr) && (q.role == AX_ROLE_ROW || q.press_row || q.role == AX_ROLE_TEXT_FIELD)) { continue }
@@ -518,12 +545,11 @@ pub fn ui_audit_frame(ctx: RenderContext, touch: bool, area: Rect, mut out: UiAu
         let t = runs[i]
         let mid = audit_mid(ctx, t.r, t.has_clip, t.clip)
         if !rect_contains(area, mid) { continue }
-        let what = if t.glyphs == 1u64 { "a symbol or letter" } else { "a text of ${t.glyphs} letters" }
         let cut = audit_cut(ctx, t.r, t.has_clip, t.clip, area)
         // A letter's picture has a pixel of room around it
         if cut > 1.0 {
             let big = ctx.dynamic_type_scale > 2.0 && !audit_scrolls(ctx, t.clip) && t.has_clip
-            audit_add(mut out, if big { AUDIT_OVERFLOW } else { AUDIT_CLIPPED }, "error", "", "${audit_n(cut)} points of ${what} are cut off", t.r)
+            audit_add(mut out, if big { AUDIT_OVERFLOW } else { AUDIT_CLIPPED }, "error", "", "${audit_n(cut)} points of ${audit_what(t.glyphs)} are cut off", t.r)
         }
         let cx = mid.x
         let cy = mid.y
@@ -531,25 +557,29 @@ pub fn ui_audit_frame(ctx: RenderContext, touch: bool, area: Rect, mut out: UiAu
         out.texts = out.texts + 1u64
 
         let dim = false
-        for ci in controls {
-            let h = hits[ci]
-            if !rect_contains(h.rect, Point.new(cx, cy)) { continue }
+        for k in 0..controls.len() {
+            let at = rects[k]
+            if cy < at.y || cy > at.y + at.h || !rect_contains(at, Point.new(cx, cy)) { continue }
+            let h = hits[controls[k]]
             if h.disabled { dim = true }
             // Its own letters: nothing may stick out of a row or a button
             let over = fmax_f32(h.rect.y - t.r.y, rect_bottom(t.r) - rect_bottom(h.rect))
             if !audit_scrolls_sideways(ctx, mid) { over = fmax_f32(over, fmax_f32(h.rect.x - t.r.x, rect_right(t.r) - rect_right(h.rect))) }
             if over > 1.0 && !h.native_hosted {
-                audit_add(mut out, AUDIT_OVERFLOW, "error", h.id, "${what} sticks ${audit_n(over)} points out of it", t.r)
+                audit_add(mut out, AUDIT_OVERFLOW, "error", h.id, "${audit_what(t.glyphs)} sticks ${audit_n(over)} points out of it", t.r)
             }
         }
 
+        // Most lines are above or below this one, and a whole run isn't copied to see that: a test on the VM has only so
+        // many steps
+        let top = t.r.y + 2.0
+        let bottom = rect_bottom(t.r) - 2.0
         for k in i + 1u64..runs.len() {
-            let o = runs[k]
-            if o.layer != t.layer { continue }
-            let both = rect_isect(t.r, o.r)
+            if runs[k].r.y >= bottom || runs[k].r.y + runs[k].r.h <= top || runs[k].layer != t.layer { continue }
+            let both = rect_isect(t.r, runs[k].r)
             // Tails of one line and tall letters of the next may touch
-            if both.w > 2.0 && both.h > 2.0 && both.h > fmin_f32(t.r.h, o.r.h) * 0.3 {
-                audit_add(mut out, AUDIT_OVERLAP, "error", "", "${what} and another text share ${audit_n(both.w)} x ${audit_n(both.h)} points", both)
+            if both.w > 2.0 && both.h > 2.0 && both.h > fmin_f32(t.r.h, runs[k].r.h) * 0.3 {
+                audit_add(mut out, AUDIT_OVERLAP, "error", "", "${audit_what(t.glyphs)} and another text share ${audit_n(both.w)} x ${audit_n(both.h)} points", both)
             }
         }
 
@@ -561,7 +591,7 @@ pub fn ui_audit_frame(ctx: RenderContext, touch: bool, area: Rect, mut out: UiAu
         let least: f32 = if t.glyphs == 1u64 || t.r.h > 24.0 { 3.0 } else { 4.5 }
         if ratio < least {
             let sys = audit_is_system_ink(ctx, t.color, bg)
-            audit_add(mut out, AUDIT_CONTRAST, if sys { "note" } else { "error" }, "", "${what} has ${audit_n(ratio)}:1, less than ${least}:1", t.r)
+            audit_add(mut out, AUDIT_CONTRAST, if sys { "note" } else { "error" }, "", "${audit_what(t.glyphs)} has ${audit_n(ratio)}:1, less than ${least}:1", t.r)
         }
     }
 }
@@ -802,7 +832,7 @@ priv fn audit_role(kind: u32) -> u32 {
         UI_CTRL_TEXT_AREA => AX_ROLE_TEXT_AREA,
         UI_CTRL_STEPPER => AX_ROLE_STEPPER,
         UI_CTRL_PICKER => AX_ROLE_POPUP,
-        UI_CTRL_SEGMENTED => AX_ROLE_RADIO,
+        UI_CTRL_SEGMENTED => AX_ROLE_TAB,
         _ => AX_ROLE_BUTTON,
     }
 }
@@ -877,24 +907,71 @@ priv fn audit_pure_begin(p: UiAuditProfile, w: f32, h: f32) -> RenderContext {
     ctx
 }
 
-priv fn audit_pure_fit(text: str, max_w: f32, size: f32, weight: u32, mono: bool) -> str needs { UiHost } {
+/// What the pure audit keeps as it goes. The VM gives a test only so many steps, and drawing each letter as a glyph to
+/// group them into lines again took most of them: a larger app's audit ran out (`trap 7`). So a line goes into `runs` as
+/// one, and one that was measured before, on another profile or page, isn't measured again.
+priv struct AuditPure {
+    /// The text of the page that is drawn now
+    runs: Vec<AuditRun>
+    /// By size, weight and text
+    widths: Map<str, f32>
+}
+
+priv fn audit_pure_new() -> AuditPure { AuditPure { runs: Vec.new(), widths: Map.new() } }
+
+priv fn audit_pure_width(mut pure: AuditPure, text: str, size: f32, weight: u32) -> f32 needs { UiHost } {
+    let key = "${(size * 100.0).to_u64()} ${weight} ${text}"
+    if pure.widths.get_cloned(key) is .Some(w) { return w }
+    let w = UiHost.measure_text(text, size, weight, false).w
+    pure.widths.insert(key.clone(), w)
+    w
+}
+
+priv fn audit_pure_fit(mut pure: AuditPure, text: str, max_w: f32, size: f32, weight: u32) -> str needs { UiHost } {
     let trimmed = text.trim()
     if trimmed.len() == 0u64 || max_w <= 8.0 { return "" }
-    let w = UiHost.measure_text(trimmed, size, weight, mono).w
-    if w <= max_w { return trimmed.clone() }
-    let cut = UiHost.truncate_text(trimmed, max_w, size, weight, mono)
+    if audit_pure_width(mut pure, trimmed, size, weight) <= max_w { return trimmed.clone() }
+    let cut = UiHost.truncate_text(trimmed, max_w, size, weight, false)
     if cut == 0u64 { return "" }
     trimmed[0u64..cut].clone()
 }
 
+/// Puts a line of `text` at `x`, `y` into the runs, mirrored right to left as `ui_host_emit_line` draws it. With `join`,
+/// it may go on the line before it, if that is the `join`th or a later one: the pieces of one canvas do.
+priv fn audit_pure_put(
+    mut ctx: RenderContext, mut pure: AuditPure, text: str, x: f32, y: f32, size: f32, weight: u32, color: Color, join: Option<u64>
+) needs { UiHost } {
+    if color.a <= 0.01 { return }
+    let letters = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 && (b & 0xC0u8) != 0x80u8 { letters = letters + 1u64 }
+    }
+    if letters == 0u64 { return }
+    let w = audit_pure_width(mut pure, text, size, weight)
+    let r = Rect.new(ctx_dir_x(ctx, x, w), y, w, size * 1.1777)
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    if join is .Some(first) && pure.runs.len() > first {
+        let k = pure.runs.len() - 1u64
+        let last = pure.runs[k].r
+        let c = pure.runs[k].color
+        if c.r == color.r && c.g == color.g && c.b == color.b && c.a == color.a && audit_joins(last, r) {
+            pure.runs[k].r = audit_union(last, r)
+            pure.runs[k].glyphs = pure.runs[k].glyphs + letters
+            return
+        }
+    }
+    pure.runs.push(AuditRun { r, clip: Rect.zero(), has_clip: false, color, layer: LAYER_BASE_CHROME.to_u64(), glyphs: letters, colored: false })
+}
+
 /// Reports a one-line text that fits as the app wrote it and no longer does when doubled.
 priv fn audit_pure_pseudo(
-    p: UiAuditProfile, severity: str, source: str, id: str, r: Rect, size: f32, weight: u32, mut out: UiAuditReport
+    p: UiAuditProfile, severity: str, source: str, id: str, r: Rect, size: f32, weight: u32, mut pure: AuditPure, mut out: UiAuditReport
 ) needs { UiHost } {
     if !p.pseudo_double || source.trim().len() == 0u64 || r.w <= 8.0 { return }
     let tol = fmax_f32(1.5, r.w * 0.02)
-    if UiHost.measure_text(source.trim(), size, weight, false).w > r.w + tol { return }
-    let long = UiHost.measure_text(audit_text(p, source).trim(), size, weight, false).w
+    if audit_pure_width(mut pure, source.trim(), size, weight) > r.w + tol { return }
+    let long = audit_pure_width(mut pure, audit_text(p, source).trim(), size, weight)
     if long <= r.w + tol { return }
     audit_add_ex(mut out, AUDIT_PSEUDO_TRUNCATED, severity, id, "\"${source}\" needs ${audit_n(long)} points when twice as long and has ${audit_n(r.w)}", r, audit_axis(p), source, long, r.w)
 }
@@ -902,13 +979,13 @@ priv fn audit_pure_pseudo(
 /// One line of text as the profile shows it, in the box from `x`, at the box's leading edge.
 priv fn audit_pure_line(
     mut ctx: RenderContext, p: UiAuditProfile, source: str, id: str, x: f32, y: f32, box_w: f32,
-    size: f32, weight: u32, one_line: bool, mut out: UiAuditReport
+    size: f32, weight: u32, one_line: bool, mut pure: AuditPure, mut out: UiAuditReport
 ) needs { UiHost } {
     if source.trim().len() == 0u64 { return }
-    if one_line { audit_pure_pseudo(p, "error", source, id, Rect.new(x, y, box_w, size * 1.2), size, weight, mut out) }
-    let shown = audit_pure_fit(audit_text(p, source), box_w, size, weight, false)
+    if one_line { audit_pure_pseudo(p, "error", source, id, Rect.new(x, y, box_w, size * 1.2), size, weight, mut pure, mut out) }
+    let shown = audit_pure_fit(mut pure, audit_text(p, source), box_w, size, weight)
     if shown.len() == 0u64 { return }
-    let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, x, y, size, weight, false, audit_pure_ink(p))
+    audit_pure_put(mut ctx, mut pure, shown, x, y, size, weight, audit_pure_ink(p), .None)
     out.texts = out.texts + 1u64
 }
 
@@ -931,8 +1008,9 @@ priv fn audit_hairline(p: UiAuditProfile, col: Color, id: str, r: Rect, mut out:
 
 /// Draws a canvas's commands as the renderer places them, inside `cr`, and checks what only a drawing can get wrong.
 priv fn audit_pure_canvas_cmds(
-    mut ctx: RenderContext, p: UiAuditProfile, c: UiControlPlan, cr: Rect, mut out: UiAuditReport
+    mut ctx: RenderContext, p: UiAuditProfile, c: UiControlPlan, cr: Rect, mut pure: AuditPure, mut out: UiAuditReport
 ) needs { UiHost } {
+    let first = pure.runs.len()
     let stack = c.symbol == "stack"
     let sys = ctx.system_colors
     let accent = sys.blue
@@ -971,12 +1049,12 @@ priv fn audit_pure_canvas_cmds(
             // A stack was laid out for the text it was given, so only the app's own drawings are stressed
             let text = if stack { m.text.clone() } else { audit_text(p, m.text) }
             let fit = m.kind == UI_CV_TEXT_FIT
-            if fit && !stack { audit_pure_pseudo(p, "note", m.text, c.id, Rect.new(x, y, m.w, m.font_size * 1.3), m.font_size, m.weight, mut out) }
-            let shown = if fit { audit_pure_fit(text, m.w, m.font_size, m.weight, false) } else { text.trim().clone() }
+            if fit && !stack { audit_pure_pseudo(p, "note", m.text, c.id, Rect.new(x, y, m.w, m.font_size * 1.3), m.font_size, m.weight, mut pure, mut out) }
+            let shown = if fit { audit_pure_fit(mut pure, text, m.w, m.font_size, m.weight) } else { text.trim().clone() }
             if shown.len() > 0u64 {
-                let sw = UiHost.measure_text(shown, m.font_size, m.weight, false).w
+                let sw = audit_pure_width(mut pure, shown, m.font_size, m.weight)
                 let at = if m.kind == UI_CV_TEXT_RIGHT { x - sw } else if m.kind == UI_CV_TEXT_CENTER { x - sw * 0.5 } else { x }
-                let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, at, y, m.font_size, m.weight, false, col)
+                audit_pure_put(mut ctx, mut pure, shown, at, y, m.font_size, m.weight, col, .Some(first))
                 out.texts = out.texts + 1u64
             }
         } else if m.kind == UI_CV_CARD {
@@ -987,10 +1065,10 @@ priv fn audit_pure_canvas_cmds(
             let r = Rect.new(x, y, m.w, m.h)
             ctx_add_rect(mut ctx, LAYER_BASE_CHROME, r, fill, m.radius, 0.0, Color.clear())
             let (hit, label) = ui_stack_pill_parts(m)
-            let shown = audit_pure_fit(label, m.w - 12.0, m.font_size, m.weight, false)
+            let shown = audit_pure_fit(mut pure, label, m.w - 12.0, m.font_size, m.weight)
             if shown.len() > 0u64 {
-                let sw = UiHost.measure_text(shown, m.font_size, m.weight, false).w
-                let _ = ui_host_emit_line(mut ctx, LAYER_BASE_CHROME, shown, x + (m.w - sw) * 0.5, y + (m.h - m.font_size * 1.3) * 0.5, m.font_size, m.weight, false, ui_stack_ink(fill))
+                let sw = audit_pure_width(mut pure, shown, m.font_size, m.weight)
+                audit_pure_put(mut ctx, mut pure, shown, x + (m.w - sw) * 0.5, y + (m.h - m.font_size * 1.3) * 0.5, m.font_size, m.weight, ui_stack_ink(fill), .Some(first))
                 out.texts = out.texts + 1u64
             }
             if hit.len() > 0u64 {
@@ -1011,7 +1089,52 @@ priv fn audit_pure_canvas_cmds(
     }
 }
 
-priv fn audit_pure_control(mut ctx: RenderContext, p: UiAuditProfile, c: UiControlPlan, x: f32, y: f32, w: f32, mut out: UiAuditReport) -> f32 needs { UiHost } {
+/// The buttons of `s.button_row` on an iPhone or iPad: each as wide as what it shows, on as many lines as they need, as
+/// the screen breaks them. Returns how high the lines are together.
+priv fn audit_pure_button_lines(
+    mut ctx: RenderContext, p: UiAuditProfile, c: UiControlPlan, x: f32, y: f32, w: f32, size: f32, h: f32,
+    mut pure: AuditPure, mut out: UiAuditReport
+) -> f32 needs { UiHost } {
+    let n = c.buttons.len()
+    let widths: Vec<f32> = Vec.with_capacity(n)
+    let symbols: Vec<f32> = Vec.with_capacity(n)
+    // The room beside a button's text, less where they don't fit on one line
+    let pad: f32 = 24.0
+    let sum = 8.0 * (n.to_f32() - 1.0)
+    for i in 0..n {
+        let b = c.buttons[i]
+        let symbol: f32 = if b.symbol.len() == 0u64 { 0.0 } else if b.icon_only { size * 1.2 } else { size * 1.2 + 6.0 }
+        let text: f32 = if b.icon_only { 0.0 } else { audit_pure_width(mut pure, audit_text(p, b.label).trim(), size, 400u32) }
+        symbols.push(symbol)
+        widths.push(symbol + text)
+        sum = sum + fmax_f32(44.0, symbol + text + pad)
+    }
+    if sum > w { pad = 16.0 }
+    for i in 0..n { widths[i] = fmax_f32(44.0, widths[i] + pad) }
+    let ends = ui_button_row_lines(widths.view_of(), 8.0, w)
+    let top = y
+    let first = 0u64
+    for end in ends {
+        let least: Vec<f32> = Vec.with_capacity(end - first)
+        for i in first..end { least.push(if widths[i] < h * 1.5 || c.buttons[i].icon_only { widths[i] } else { h * 1.5 }) }
+        let ws = ui_button_row_widths(widths[first..end], least.view_of(), 8.0, w)
+        let bx = x
+        for i in first..end {
+            let b = c.buttons[i]
+            let bw = ws[i - first]
+            audit_pure_hit(mut ctx, p, b.id, bx, top, bw, h, AX_ROLE_BUTTON, b.label, b.disabled)
+            if !b.icon_only {
+                audit_pure_line(mut ctx, p, b.label, b.id, bx + 8.0 + symbols[i], top + fmax_f32(4.0, (h - size * 1.1777) * 0.5), bw - 16.0 - symbols[i], size, 400u32, true, mut pure, mut out)
+            }
+            bx = bx + bw + 8.0
+        }
+        first = end
+        top = top + h + 8.0
+    }
+    top - y - 8.0
+}
+
+priv fn audit_pure_control(mut ctx: RenderContext, p: UiAuditProfile, c: UiControlPlan, x: f32, y: f32, w: f32, mut pure: AuditPure, mut out: UiAuditReport) -> f32 needs { UiHost } {
     let touch = p.platform != PLATFORM_MACOS
     let size: f32 = if touch { 17.0 * p.text_scale } else { 13.0 }
     let base_h: f32 = if touch { fmax_f32(44.0, 44.0 * p.text_scale) } else { 28.0 }
@@ -1027,17 +1150,19 @@ priv fn audit_pure_control(mut ctx: RenderContext, p: UiAuditProfile, c: UiContr
     if c.kind == UI_CTRL_CANVAS {
         let cr = Rect.new(x, y + 10.0, if c.f32_val > 1.0 { c.f32_val } else { w }, c.height)
         if c.label.len() > 0u64 { audit_pure_hit(mut ctx, p, c.id, cr.x, cr.y, cr.w, cr.h, AX_ROLE_GROUP, c.label, false) }
-        audit_pure_canvas_cmds(mut ctx, p, c, cr, mut out)
+        audit_pure_canvas_cmds(mut ctx, p, c, cr, mut pure, mut out)
         return h + 8.0
     }
     if c.kind == UI_CTRL_BUTTON_ROW && c.buttons.len() > 0u64 {
+        if touch { return audit_pure_button_lines(mut ctx, p, c, x, y, w, size, h, mut pure, mut out) + 8.0 }
+        // A Mac keeps them on one line and cuts their texts
         let n = c.buttons.len().to_f32()
         let bw = (w - 8.0 * (n - 1.0)) / n
         for i in 0..c.buttons.len() {
             let bx = x + i.to_f32() * (bw + 8.0)
             audit_pure_hit(mut ctx, p, c.buttons[i].id, bx, y, bw, h, AX_ROLE_BUTTON, c.buttons[i].label, c.buttons[i].disabled)
             if !c.buttons[i].icon_only {
-                audit_pure_line(mut ctx, p, c.buttons[i].label, c.buttons[i].id, bx + 8.0, y + fmax_f32(4.0, (h - size * 1.1777) * 0.5), bw - 16.0, size, 400u32, true, mut out)
+                audit_pure_line(mut ctx, p, c.buttons[i].label, c.buttons[i].id, bx + 8.0, y + fmax_f32(4.0, (h - size * 1.1777) * 0.5), bw - 16.0, size, 400u32, true, mut pure, mut out)
             }
         }
         return h + 8.0
@@ -1052,10 +1177,10 @@ priv fn audit_pure_control(mut ctx: RenderContext, p: UiAuditProfile, c: UiContr
         let seg = w / c.options.len().to_f32() - 16.0
         for i in 0..c.options.len() {
             // A segmented control's text keeps its size at every text size
-            audit_pure_pseudo(p, "error", c.options[i], c.id, Rect.new(x, y, seg, h), 13.0, 400u32, mut out)
+            audit_pure_pseudo(p, "error", c.options[i], c.id, Rect.new(x, y, seg, h), 13.0, 400u32, mut pure, mut out)
         }
     }
-    audit_pure_line(mut ctx, p, name, c.id, x + 12.0, y + fmax_f32(4.0, (h - size * 1.1777) * 0.5), w - 24.0, size, 400u32, !touch, mut out)
+    audit_pure_line(mut ctx, p, name, c.id, x + 12.0, y + fmax_f32(4.0, (h - size * 1.1777) * 0.5), w - 24.0, size, 400u32, !touch, mut pure, mut out)
     h + 8.0
 }
 
@@ -1077,7 +1202,7 @@ priv fn audit_duplicate_labels(p: UiAuditProfile, sec: UiFormSectionPlan, mut ou
     }
 }
 
-priv fn audit_pure_forms(mut ctx: RenderContext, p: UiAuditProfile, sections: Vec<UiFormSectionPlan>, x: f32, mut y: f32, w: f32, mut out: UiAuditReport) -> f32 needs { UiHost } {
+priv fn audit_pure_forms(mut ctx: RenderContext, p: UiAuditProfile, sections: Vec<UiFormSectionPlan>, x: f32, mut y: f32, w: f32, mut pure: AuditPure, mut out: UiAuditReport) -> f32 needs { UiHost } {
     let touch = p.platform != PLATFORM_MACOS
     let head_size: f32 = if touch { 13.0 * p.text_scale } else { 11.0 }
     let body_size: f32 = if touch { 17.0 * p.text_scale } else { 13.0 }
@@ -1085,16 +1210,16 @@ priv fn audit_pure_forms(mut ctx: RenderContext, p: UiAuditProfile, sections: Ve
         audit_duplicate_labels(p, sec.clone(), mut out)
         let head = sec.title.trim()
         if head.len() > 0u64 && y + head_size * 1.5 <= ctx.viewport.h {
-            audit_pure_line(mut ctx, p, head, "", x, y, w, head_size, 600u32, false, mut out)
+            audit_pure_line(mut ctx, p, head, "", x, y, w, head_size, 600u32, false, mut pure, mut out)
             y = y + head_size * 1.8 + 6.0
         }
         for c in sec.controls {
             if y >= ctx.viewport.h - 8.0 { break }
-            y = y + audit_pure_control(mut ctx, p, c.clone(), x, y, w, mut out)
+            y = y + audit_pure_control(mut ctx, p, c.clone(), x, y, w, mut pure, mut out)
         }
         let foot = sec.footer.trim()
         if foot.len() > 0u64 && y + body_size * 1.4 <= ctx.viewport.h {
-            audit_pure_line(mut ctx, p, foot, "", x, y, w, body_size * 0.8, 400u32, false, mut out)
+            audit_pure_line(mut ctx, p, foot, "", x, y, w, body_size * 0.8, 400u32, false, mut pure, mut out)
             y = y + body_size * 1.6
         }
         y = y + 12.0
@@ -1105,24 +1230,31 @@ priv fn audit_pure_forms(mut ctx: RenderContext, p: UiAuditProfile, sections: Ve
 /// Rows that look alike but for a status colour.
 priv fn audit_pure_dwc_rows(p: UiAuditProfile, rows: Vec<UiRowPlan>, mut out: UiAuditReport) {
     if !p.dwc { return }
-    let n = std.num.min(rows.len(), 64u64)
-    for i in 0..n {
-        for j in (i + 1u64)..n {
-            let a = rows[i].clone()
-            let b = rows[j].clone()
-            if a.subtitle != b.subtitle || a.value != b.value || a.badge_symbol != b.badge_symbol { continue }
-            let icons = a.icon_symbol.len() > 0u64 && a.icon_symbol == b.icon_symbol && a.icon_tint != b.icon_tint
-                && audit_status_tint(a.icon_tint) && audit_status_tint(b.icon_tint)
-            let badges = a.badge_symbol.len() > 0u64 && a.badge_tint != b.badge_tint && audit_status_tint(a.badge_tint) && audit_status_tint(b.badge_tint)
+    // Only rows with a symbol or a badge in a status colour can be told apart by that alone
+    let marked: Vec<u64> = Vec.new()
+    for i in 0..std.num.min(rows.len(), 64u64) {
+        if (rows[i].icon_symbol.len() > 0u64 && audit_status_tint(rows[i].icon_tint))
+            || (rows[i].badge_symbol.len() > 0u64 && audit_status_tint(rows[i].badge_tint)) { marked.push(i) }
+    }
+    for x in 0..marked.len() {
+        for y in (x + 1u64)..marked.len() {
+            let a = marked[x]
+            let b = marked[y]
+            if rows[a].subtitle != rows[b].subtitle || rows[a].value != rows[b].value || rows[a].badge_symbol != rows[b].badge_symbol { continue }
+            let icons = rows[a].icon_symbol.len() > 0u64 && rows[a].icon_symbol == rows[b].icon_symbol && rows[a].icon_tint != rows[b].icon_tint
+                && audit_status_tint(rows[a].icon_tint) && audit_status_tint(rows[b].icon_tint)
+            let badges = rows[a].badge_symbol.len() > 0u64 && rows[a].badge_tint != rows[b].badge_tint
+                && audit_status_tint(rows[a].badge_tint) && audit_status_tint(rows[b].badge_tint)
             if icons || badges {
-                audit_add_ex(mut out, AUDIT_DWC, "error", a.full_id, "rows differ only by the colour of a symbol: use another symbol or say the status", Rect.zero(), audit_axis(p), "", 0.0, 0.0)
+                audit_add_ex(mut out, AUDIT_DWC, "error", rows[a].full_id, "rows differ only by the colour of a symbol: use another symbol or say the status", Rect.zero(), audit_axis(p), "", 0.0, 0.0)
                 return
             }
         }
     }
 }
 
-priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool, mut out: UiAuditReport) needs { UiHost } {
+priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool, mut pure: AuditPure, mut out: UiAuditReport) needs { UiHost } {
+    pure.runs.clear()
     out.page = page.id.clone()
     let h = if p.platform == PLATFORM_MACOS { p.height } else { AUDIT_PAGE_H }
     let ctx = audit_pure_begin(p, w, h)
@@ -1135,16 +1267,16 @@ priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool
     let y: f32 = if touch { 12.0 } else { 40.0 }
     // Form sections first if the page has no collection, then collections; both use a linear stack.
     if page.collections.len() == 0u64 {
-        y = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut out)
+        y = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut pure, mut out)
     }
     for col in page.collections {
         for sec in col.sections {
             let head = sec.header.trim()
             if head.len() > 0u64 && y + title_size * 1.5 <= h {
-                audit_pure_line(mut ctx, p, head, "", x, y, content_w, title_size * 0.85, 600u32, false, mut out)
+                audit_pure_line(mut ctx, p, head, "", x, y, content_w, title_size * 0.85, 600u32, false, mut pure, mut out)
                 y = y + title_size * 1.5 + 4.0
             }
-            audit_pure_dwc_rows(p, sec.rows.clone(), mut out)
+            audit_pure_dwc_rows(p, sec.rows, mut out)
             for row in sec.rows {
                 if y + row_h > h - 4.0 { break }
                 let id = if row.full_id.len() > 0u64 { row.full_id.clone() } else { "row_${row.index}" }
@@ -1159,28 +1291,29 @@ priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool
                 let ty = y + 8.0
                 let avail = fmax_f32(40.0, content_w - 32.0)
                 if title.len() > 0u64 {
-                    let one = if touch { row.title_lines == 1 } else { row.title_lines <= 1 }
-                    audit_pure_line(mut ctx, p, title, id, x + 16.0, ty, avail, title_size, 400u32, one, mut out)
+                    // An iPhone wraps a row unless it is told one line. A Mac keeps to one unless told more, or 0 for all it needs
+                    let one = row.title_lines == 1 || (!touch && row.title_lines == UI_LINES_UNSET)
+                    audit_pure_line(mut ctx, p, title, id, x + 16.0, ty, avail, title_size, 400u32, one, mut pure, mut out)
                     ty = ty + title_size * 1.25
                 }
                 if subtitle.len() > 0u64 && ty + sub_size * 1.2 <= y + row_h - 4.0 {
-                    let one = if touch { row.subtitle_lines == 1 } else { row.subtitle_lines <= 1 }
-                    audit_pure_line(mut ctx, p, subtitle, id, x + 16.0, ty, avail, sub_size, 400u32, one, mut out)
+                    let one = row.subtitle_lines == 1 || (!touch && row.subtitle_lines == UI_LINES_UNSET)
+                    audit_pure_line(mut ctx, p, subtitle, id, x + 16.0, ty, avail, sub_size, 400u32, one, mut pure, mut out)
                 }
                 y = y + row_h
             }
             let foot = sec.footer.trim()
             if foot.len() > 0u64 && y + sub_size * 1.4 <= h {
-                audit_pure_line(mut ctx, p, foot, "", x, y, content_w, sub_size * 0.85, 400u32, false, mut out)
+                audit_pure_line(mut ctx, p, foot, "", x, y, content_w, sub_size * 0.85, 400u32, false, mut pure, mut out)
                 y = y + sub_size * 1.5
             }
             y = y + 8.0
         }
     }
     if page.collections.len() > 0u64 {
-        let _ = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut out)
+        let _ = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut pure, mut out)
     }
-    ui_audit_frame(ctx, touch, Rect.new(0.0, 0.0, w, h), mut out)
+    audit_rules(ctx, pure.runs, touch, Rect.new(0.0, 0.0, w, h), mut out)
 }
 
 /// The pages the pure audit draws, each with the width it gets.
@@ -1212,13 +1345,13 @@ priv fn audit_pure_pages(p: UiAuditProfile, plan: UiPlan) -> Vec<(UiPagePlan, f3
     out
 }
 
-priv fn audit_pure_plan(p: UiAuditProfile, plan: UiPlan, mut out: UiAuditReport) needs { UiHost } {
+priv fn audit_pure_plan(p: UiAuditProfile, plan: UiPlan, mut pure: AuditPure, mut out: UiAuditReport) needs { UiHost } {
     out.profile = p.name.clone()
     let touch = p.platform != PLATFORM_MACOS
     let pages = audit_pure_pages(p, plan.clone())
     for i in 0..pages.len() {
         let (page, w) = pages[i].clone()
-        audit_pure_page(p, page, w, touch, mut out)
+        audit_pure_page(p, page, w, touch, mut pure, mut out)
     }
     if touch && plan.sheet.open {
         out.page = "sheet ${plan.sheet.id}"
@@ -1226,16 +1359,23 @@ priv fn audit_pure_plan(p: UiAuditProfile, plan: UiPlan, mut out: UiAuditReport)
         let w = fmin_f32(p.width, 540.0)
         let ctx = audit_pure_begin(p, w, h)
         let ystart: f32 = 56.0
-        let _ = audit_pure_forms(mut ctx, p, plan.sheet.form_sections.clone(), 16.0, mut ystart, w - 32.0, mut out)
-        ui_audit_frame(ctx, true, Rect.new(0.0, 0.0, w, h), mut out)
+        pure.runs.clear()
+        let _ = audit_pure_forms(mut ctx, p, plan.sheet.form_sections.clone(), 16.0, mut ystart, w - 32.0, mut pure, mut out)
+        audit_rules(ctx, pure.runs, true, Rect.new(0.0, 0.0, w, h), mut out)
     }
 }
 
 /// Pure-VM page audit: builds a deterministic RenderContext from a `UiPlan` using
 /// the committed SF metrics, without BkHost or CoreText.
 pub fn ui_audit_plan_pure(p: UiAuditProfile, plan: UiPlan, mut out: UiAuditReport) {
+    let pure = audit_pure_new()
+    audit_pure_into(p, plan, mut pure, mut out)
+}
+
+/// `ui_audit_plan_pure` for one of many plans: what `pure` has measured is kept for the next.
+priv fn audit_pure_into(p: UiAuditProfile, plan: UiPlan, mut pure: AuditPure, mut out: UiAuditReport) {
     provide { UiHost.Sf } {
-        audit_pure_plan(p, plan, mut out)
+        audit_pure_plan(p, plan, mut pure, mut out)
     }
 }
 
@@ -1385,10 +1525,11 @@ priv fn audit_vm_profiles<Data: std.Storable, Win: std.Storable, Msg: std.Storab
     on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> (),
     mut out: UiAuditReport
 ) {
+    let pure = audit_pure_new()
     for i in 0..profiles.len() {
         let p = profiles[i].clone()
         let plans = audit_vm_plans<Data, Win, Msg>(p, data, win, draw, on, false)
-        for k in 0..plans.len() { ui_audit_plan_pure(p, plans[k].clone(), mut out) }
+        for k in 0..plans.len() { audit_pure_into(p, plans[k].clone(), mut pure, mut out) }
         // Right to left, canvases are also compared with how the same app draws them left to right
         if p.rtl {
             let ltr = p.clone()
