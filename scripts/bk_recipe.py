@@ -8,12 +8,31 @@ from pathlib import Path
 import sys
 
 
+ENVIRON, CWD = None, None  # bkd sets those of the client that asked
+
+
+def environ():
+    return os.environ if ENVIRON is None else ENVIRON
+
+
+def here():
+    return Path(CWD or os.getcwd()).resolve()
+
+
+def record(action, query, hit, found=None):
+    try:
+        import trace_dx
+        trace_dx.lookup("recipe", action, query, hit, found, str(here()))
+    except ImportError:
+        pass
+
+
 def find_root():
-    if os.environ.get("BK_RECIPES_DIR"):
-        return Path(os.environ["BK_RECIPES_DIR"]).resolve()
-    env = os.environ.get("BK_VERIFY_WORKSPACE")
+    if environ().get("BK_RECIPES_DIR"):
+        return (here() / environ()["BK_RECIPES_DIR"]).resolve()
+    env = environ().get("BK_VERIFY_WORKSPACE")
     starts = [Path(env).resolve()] if env else []
-    starts.append(Path.cwd().resolve())
+    starts.append(here())
     for start in starts:
         for at in [start, *start.parents]:
             if (at / "workspace.blood").exists():
@@ -92,6 +111,7 @@ def cmd_list(args):
                 scored.append((s, i, recipe))
         scored.sort(key=lambda item: (-item[0], item[1]))
         chosen = [recipe for _, _, recipe in scored[:3]]
+        record("list", " ".join(args.query), chosen, chosen[0]["id"] if chosen else None)
         if not chosen:
             ids = [r["id"] for r in recipes]
             near = difflib.get_close_matches(" ".join(args.query), ids, n=2)
@@ -111,7 +131,7 @@ def cmd_list(args):
 
 
 def app_namespace():
-    at = Path.cwd().resolve()
+    at = here()
     for candidate in [at, *at.parents]:
         if (candidate / "bk.json").exists() and (candidate / "workspace.blood").exists():
             try:
@@ -128,6 +148,7 @@ def cmd_show(args):
     ids = [r["id"] for r in recipes]
     target = args.id
     matches = [r for r in recipes if r["id"] == target] or [r for r in recipes if r["id"].startswith(target)]
+    record("show", target, len(matches) == 1, matches[0]["id"] if len(matches) == 1 else None)
     if not matches:
         near = difflib.get_close_matches(target, ids, n=1) or \
             [max(ids, key=lambda i: difflib.SequenceMatcher(None, target, i).ratio())]
@@ -165,7 +186,9 @@ def cmd_show(args):
     return 0
 
 
-def main():
+def main(argv=None, cwd=None, env=None):
+    global CWD, ENVIRON
+    CWD, ENVIRON = cwd, env
     parser = argparse.ArgumentParser(prog="bk recipe")
     sub = parser.add_subparsers(dest="action")
     p_list = sub.add_parser("list")
@@ -177,7 +200,7 @@ def main():
     p_show.add_argument("--namespace")
     p_show.add_argument("--json", action="store_true")
     try:
-        args = parser.parse_args()
+        args = parser.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code or 2)
     if args.action == "list":

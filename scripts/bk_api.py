@@ -43,17 +43,24 @@ ui_text_plain_range ui_text_pos_at ui_text_quads ui_text_query_fold ui_text_visi
 """.split())
 
 
-def signatures(kit):
-    cache = Path("build/bk-api.json")
-    sources = [Path(__file__), Path("workspace.blood"), Path("package.lock")]
+MEMORY = {}  # (root, kit) -> (stamp, signatures), for bkd
+
+
+def signatures(kit, root=".", env=None):
+    cache = Path(root, "build/bk-api.json")
+    sources = [Path(__file__), Path(root, "workspace.blood"), Path(root, "package.lock")]
     if kit:
-        sources.extend(Path(kit, "src").rglob("*.blood"))
+        sources.extend(Path(root, kit, "src").rglob("*.blood"))
     stamp = {str(p): p.stat().st_mtime_ns for p in sources if p.exists()}
+    held = MEMORY.get((str(root), kit))
+    if held and held[0] == stamp:
+        return held[1]
     if cache.exists():
         old, data = json.loads(cache.read_text())
         if old == stamp:
+            MEMORY[str(root), kit] = stamp, data
             return data
-    result = subprocess.check_output(["blood", "map", "bloodkit", "--docs", "--json"])
+    result = subprocess.check_output(["blood", "map", "bloodkit", "--docs", "--json"], cwd=root, env=env)
     data = {name: {} for name in OWNERS}
     data["Functions"] = {}
     for item in json.loads(result)["sigs"]:
@@ -68,32 +75,43 @@ def signatures(kit):
     with tempfile.NamedTemporaryFile(mode="w", dir=cache.parent, delete=False) as out:
         json.dump([stamp, data], out)
     os.replace(out.name, cache)
+    MEMORY[str(root), kit] = stamp, data
     return data
 
 
-def main():
+def record(name, hit, root):
+    try:
+        import trace_dx
+        trace_dx.lookup("api", "show", name, hit, name if hit else None, root)
+    except ImportError:
+        pass
+
+
+def main(argv=None, root=".", kit=None, env=None):
     parser = argparse.ArgumentParser(prog="bk api")
     parser.add_argument("action", choices=["show", "index"], default="index", nargs="?")
     parser.add_argument("names", nargs="*")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if bool(args.names) != (args.action == "show"):
         parser.error("use bk api index or bk api show p.virtual_list [Type.member ...]")
-    data = signatures(os.environ.get("BK_KIT"))
+    data = signatures(kit or os.environ.get("BK_KIT"), root, env)
     if args.action == "index":
         print("bk api show p.virtual_list | docs/API.md")
         aliases = {v: k for k, v in ALIASES.items()}
         for owner, methods in data.items():
             label = owner + ("=" + aliases[owner] if owner in aliases else "")
             print(label, *sorted(methods))
-        return
+        return 0
     status = 0
     for name in args.names:
         receiver, _, member = name.partition(".")
         if "." not in name and name in data["Functions"]:
             print(data["Functions"][name])
+            record(name, True, root)
             continue
         owner = ALIASES.get(receiver, receiver)
         methods = data.get(owner, {})
+        record(name, member in methods, root)
         if member in methods:
             print(methods[member])
         else:
@@ -102,8 +120,8 @@ def main():
             hint = " Did you mean " + near[0] + "?" if near else ""
             print(f"Unknown {name}.{hint} Available:", *options, file=sys.stderr)
             status = 1
-    sys.exit(status)
+    return status
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -14,6 +14,16 @@ class Failed(Exception):
     """What went wrong, for the person or agent who asked."""
 
 
+class Usage(Exception):
+    """A wrong call, with what argparse would have printed."""
+
+
+class Parser(argparse.ArgumentParser):
+    # bkd runs this in its own process, so nothing here may write to stderr or exit.
+    def error(self, message):
+        raise Usage("%s%s: error: %s\n" % (self.format_usage(), self.prog, message))
+
+
 class Control:
     """The state folder of one running app, held open like the app itself holds it."""
 
@@ -76,9 +86,9 @@ def is_running(folder):
         return False
 
 
-def find_state(root, platform, app):
-    if os.environ.get("BK_DEV_DIR"):
-        return os.environ["BK_DEV_DIR"]
+def find_state(root, platform, app, env=os.environ):
+    if env.get("BK_DEV_DIR"):
+        return os.path.join(root, env["BK_DEV_DIR"])
     base = os.path.join(root, "build", ".dev")
     names = sorted(os.listdir(base)) if os.path.isdir(base) else []
     live = [n for n in names if n.startswith(platform) and (not app or n.partition("-")[2] == app) and is_running(os.path.join(base, n))]
@@ -93,12 +103,13 @@ def nodes_with(tree, name):
     return [dict(n, group=g["name"]) for g in tree["groups"] for n in g["nodes"] if name in (n["id"], n["ref"])]
 
 
-def main():
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--root", default=os.getcwd(), help=argparse.SUPPRESS)
+def run(argv, root=None, env=os.environ):
+    """What the command prints. Failed and Usage say what went wrong."""
+    common = Parser(add_help=False)
+    common.add_argument("--root", default=root or os.getcwd(), help=argparse.SUPPRESS)
     common.add_argument("--platform", choices=["mac", "ios"], default="")
     common.add_argument("--app", default="", help="the name of the app's package, if several run")
-    p = argparse.ArgumentParser(prog="bk", allow_abbrev=False)
+    p = Parser(prog="bk", allow_abbrev=False)
     ops = p.add_subparsers(dest="op", required=True)
     inspect = ops.add_parser("inspect", parents=[common])
     inspect.add_argument("target", nargs="?", default="")
@@ -115,9 +126,16 @@ def main():
             to = v.add_mutually_exclusive_group(required=True)
             to.add_argument("row", nargs="?", type=int, help="the row to put at the top, from 0")
             to.add_argument("--by", type=float, help="points to go down, or up if below 0")
-    opts = p.parse_args()
+    opts = p.parse_args(argv)
 
-    control = Control(find_state(opts.root, opts.platform, opts.app))
+    control = Control(find_state(opts.root, opts.platform, opts.app, env))
+    try:
+        return answer(control, opts, p)
+    finally:
+        control.close()
+
+
+def answer(control, opts, p):
     if opts.op == "act":
         more = {"verb": opts.verb, "target": opts.target, "show": opts.show}
         if opts.verb == "type":
@@ -126,8 +144,7 @@ def main():
             if opts.row is not None and opts.row < 0:
                 p.error("a row counts from 0. To go up, use --by")
             more.update(row=-1 if opts.row is None else opts.row, by=opts.by or 0.0)
-        sys.stdout.write(control.ask("act", **more)[1])
-        return 0
+        return control.ask("act", **more)[1]
     body = control.ask(opts.op)[1]
     if opts.op == "inspect":
         tree = json.loads(body)
@@ -136,13 +153,20 @@ def main():
             if not tree:
                 raise Failed('nothing on screen has the id or ref "%s"' % opts.target)
         body = json.dumps(tree, ensure_ascii=False, indent=1) + "\n"
-    sys.stdout.write(body)
+    return body
+
+
+def main(argv=None):
+    try:
+        sys.stdout.write(run(sys.argv[1:] if argv is None else argv))
+    except Failed as e:
+        print("bk: %s" % e, file=sys.stderr)
+        return 1
+    except Usage as e:
+        sys.stderr.write(str(e))
+        return 2
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except Failed as e:
-        print("bk: %s" % e, file=sys.stderr)
-        sys.exit(1)
+    sys.exit(main())

@@ -65,7 +65,8 @@ def classify(paths):
                    or p.endswith((".m", ".mm", ".h", ".inc", ".metal"))],
         "scripts": [p for p in paths if p.startswith("scripts/") or p.startswith("bin/")],
         "docs": [p for p in paths if p.endswith((".md", ".txt")) or p.startswith("docs/")],
-        "config": [p for p in paths if p.rsplit("/", 1)[-1] in ("workspace.blood", "package.blood", "package.lock", "bk.json")],
+        "config": [p for p in paths if p.rsplit("/", 1)[-1] in ("workspace.blood", "package.blood", "package.lock", "bk.json",
+                                                             "ui_spec.json")],
     }
     classes["ui_blood"] = [p for p in classes["blood"] if p.endswith(("state.blood", "draw.blood"))
                            or "/src/" in p or p.startswith("examples/")]
