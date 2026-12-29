@@ -40,6 +40,7 @@ QUERIES = [
     ("now playing bar cover", "media-player"),
     ("http fetch pull refresh", "async-fetch"),
     ("draw bars canvas", "custom-canvas"),
+    ("full page canvas scrubber", "custom-canvas-view"),
     ("two windows shared data", "multi-window"),
     ("grid of photos adaptive", "adaptive-grid"),
     ("background thread file parse", "worker"),
@@ -55,7 +56,7 @@ QUERIES = [
 ]
 # Recipes newer than recipes/uncovered.txt: members only they use may still be listed there until the release
 # regenerates it.
-NEWER = ()
+NEWER = ("custom-canvas-view",)
 
 
 def code_lines(folder, files=("src/state.blood", "src/draw.blood")):
