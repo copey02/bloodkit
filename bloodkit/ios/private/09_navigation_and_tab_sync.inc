@@ -722,6 +722,21 @@ static BOOL bk_nav_may_go_back(UINavigationController *nav) {
     return nav.viewControllers.count > 1 && !nav.transitionCoordinator;
 }
 
+/// A swipe across the page that begins where the drawing is dragged is that drag, as on a slider. One from the screen's edge
+/// always goes back.
+static BOOL bk_pan_drags_canvas(UINavigationController *nav, UIGestureRecognizer *pan) {
+    BKIOSNavPageViewController *page = (BKIOSNavPageViewController *)nav.topViewController;
+    if (pan == nav.interactivePopGestureRecognizer || ![page isKindOfClass:BKIOSNavPageViewController.class]) return NO;
+    BKIOSCanvasView *canvas = page.bkSurfaceCanvas ?: page.bkCanvasView;
+    if (!canvas) return NO;
+    CGPoint pt = [pan locationInView:canvas];
+    if ([pan isKindOfClass:UIPanGestureRecognizer.class]) {
+        CGPoint moved = [(UIPanGestureRecognizer *)pan translationInView:canvas];
+        pt = CGPointMake(pt.x - moved.x, pt.y - moved.y);
+    }
+    return [canvas dragsAtPoint:pt];
+}
+
 // UIGestureRecognizerDelegate (native UIKit swipe-back in multi-surface mode)
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     // Allow interactive swipe-back on either column's navigation controller when split is active
@@ -738,7 +753,7 @@ static BOOL bk_nav_may_go_back(UINavigationController *nav) {
             }
 #endif
             if (isPop) {
-                return bk_nav_may_go_back(n);
+                return bk_nav_may_go_back(n) && !bk_pan_drags_canvas(n, gestureRecognizer);
             }
         }
     }
@@ -751,7 +766,7 @@ static BOOL bk_nav_may_go_back(UINavigationController *nav) {
     }
 #endif
     if (isPopGR) {
-        return bk_nav_may_go_back(nav);
+        return bk_nav_may_go_back(nav) && !bk_pan_drags_canvas(nav, gestureRecognizer);
     }
     return YES;
 }

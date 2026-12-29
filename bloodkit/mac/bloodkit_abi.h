@@ -137,6 +137,7 @@ enum {
     BK_AX_FLAG_ROW_BELOW     = 1u << 8,
     BK_AX_FLAG_ERROR         = 1u << 9,
     BK_AX_FLAG_SELECTABLE    = 1u << 10, // iOS: text that a long press selects
+    BK_AX_FLAG_DRAGS         = 1u << 11, // iOS: a finger moves something here, so no gesture of the system's begins on it
     BK_AX_ROLE_LINK          = 17,
 };
 

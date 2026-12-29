@@ -815,31 +815,7 @@ priv fn ui_mac_draw_form_sections(
                 if c.rich.rev != 0u64 {
                     ui_draw_rich(mut rt, mut ctx, layer, cr, c, sys, scroll_id, area.y, area.y + area.h - bottom)
                 } else {
-                    // The label of a stack is the whole text, which VoiceOver should read once
-                    let read_whole = c.symbol == "stack" && c.label.len() > 0u64
-                    if read_whole { ctx_push_decorative(mut ctx) }
-                    ui_draw_canvas_cmds(mut ctx, layer, cr, c.canvas_cmds.view_of(), sys)
-                    if read_whole { ctx_pop_decorative(mut ctx) }
-                    if c.label.len() > 0u64 {
-                        let hr = HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_GROUP, c.label)
-                        ctx_add_hit(mut ctx, hr)
-                    }
-                }
-                for ai in 0..c.menus.len() {
-                    let ma = c.menus[ai].clone()
-                    let ar = Rect.new(cr.x + ma.x, cr.y + ma.y, ma.w, ma.h)
-                    if ar.w <= 0.5 || ar.h <= 0.5 || !rects_overlap_strict(ar, cr) { continue }
-                    let mhr = HitRegion.new(ma.id.clone(), ar, 25, AX_ROLE_BUTTON, if ma.label.len() > 0u64 { ma.label } else { "Menu" })
-                    mhr.cursor = CURSOR_POINTER
-                    ctx_add_hit(mut ctx, mhr)
-                    rt.menu_anchors.push(UiMenuAnchor {
-                        id: ma.id.clone(), x: ar.x, y: ar.y, w: ar.w, h: ar.h,
-                        label: ma.label.clone(), options: ma.options.clone(), open_now: false,
-                    })
-                    if ma.open_now && ma.options.len() > 0u64 {
-                        let mb = ui_build_menu_builder(ma.options.view_of())
-                        ctx_menu_show_from(mb, win_handle, ar)
-                    }
+                    ui_draw_canvas_control(mut rt, mut ctx, win_handle, layer, cr, c, sys)
                 }
             }
 
@@ -1772,6 +1748,8 @@ priv fn ui_mac_draw_page(
     tiled: bool,
     bottom: f32
 ) -> bool needs { BkHost } {
+    if ui_page_chat(page) is .Some(i) { return ui_mac_draw_chat(mut rt, mut ctx, win_handle, area, page, page.chats[i], bottom) }
+    if ui_page_canvas(page) is .Some(i) { return ui_mac_draw_canvas(mut rt, mut ctx, win_handle, area, page, page.form_sections[i].controls[0], bottom) }
     let hero_h = ui_page_hero_height(PLATFORM_MACOS, page)
     if hero_h > 0.0 {
         let with_hero = ui_page_with_hero_in(mut rt, page, ui_mac_form_box_w(ui_mac_form_area_w(page, area.w, in_inspector), in_inspector) - 20.0)
@@ -1843,8 +1821,8 @@ priv fn ui_mac_draw_blocks(
             let grid = page.grids[b.first]
             let w = ui_mac_form_box_w(area.w, in_inspector)
             ui_note_grid_place(mut rt, page, grid, w, total_h, before)
-            rt_note_grid_rows(mut rt, page, grid, sc_idx, ui_grid_layout(w, grid.min_tile_w, false), total_h, (area.h - bottom).to_f64())
-            ui_grid_height(ui_grid_layout(w, grid.min_tile_w, false), grid.total_count)
+            rt_note_grid_rows(mut rt, page, grid, sc_idx, ui_grid_layout(w, grid.min_tile_w, false, grid.card_h), total_h, (area.h - bottom).to_f64())
+            ui_grid_height(ui_grid_layout(w, grid.min_tile_w, false, grid.card_h), grid.total_count)
         } else {
             let known = ui_empty_state_height(PLATFORM_MACOS)
             let needs_h = (ui_mac_empty_fit(mut ctx, area.w, page.empty_state).h + 48.0).to_f64()
@@ -2011,8 +1989,8 @@ priv fn ui_scroll_offset(rt: UiWindowRuntime, sc: u64) -> f64 {
 /// Another width puts another number of tiles in a row, and makes each row higher or lower. Finds where the page has to go to
 /// keep the tiles at the top of the screen, or what is below the grid. `ui_scroll_to_kept` goes there.
 priv fn ui_keep_grid_place(mut rt: UiWindowRuntime, at: f64, i: u64, grid: UiGridPlan, old_w: f32, w: f32, top: f64) {
-    let from = ui_grid_layout(old_w, grid.min_tile_w, rt.platform != PLATFORM_MACOS)
-    let to = ui_grid_layout(w, grid.min_tile_w, rt.platform != PLATFORM_MACOS)
+    let from = ui_grid_layout(old_w, grid.min_tile_w, rt.platform != PLATFORM_MACOS, grid.card_h)
+    let to = ui_grid_layout(w, grid.min_tile_w, rt.platform != PLATFORM_MACOS, grid.card_h)
     let into = at - rt.scrolls[i].top - UI_GRID_TOP
     let old_h = ui_grid_height(from, grid.total_count)
     if into < -0.5001 || grid.total_count == 0u64 { return }
@@ -2064,7 +2042,7 @@ priv fn ui_mac_draw_grid(
     let w = ui_mac_form_box_w(area.w, in_inspector)
     let left = area.x + (area.w - w) * 0.5
     if at is .None { ui_note_grid_place(mut rt, page, grid, w, 0.0) }
-    let gm = ui_grid_layout(w, grid.min_tile_w, false)
+    let gm = ui_grid_layout(w, grid.min_tile_w, false, grid.card_h)
     let page_id = ui_page_scroll_id(page)
     let sc_idx = rt_ensure_scroll(mut rt, page_id)
     let content_y = if at is .Some(y) { y } else {
@@ -2088,6 +2066,7 @@ priv fn ui_mac_draw_grid(
 
         let art_r = Rect.new(tx, ty, gm.tile_w, gm.art_h)
         let tile_r = Rect.new(tx, ty, gm.tile_w, gm.art_h + gm.label_h)
+        if grid.card_h > 0.0 { ui_mac_draw_card(mut rt, mut ctx, layer, tile_r, item); continue }
 
         if item.selected {
             ctx_add_rect(mut ctx, layer, Rect.new(art_r.x - 3.0, art_r.y - 3.0, art_r.w + 6.0, art_r.h + 6.0), Color.clear(), 11.0, 2.5, ctx.palette.accent)
@@ -2275,6 +2254,12 @@ priv fn ui_mac_cover_rect(win: Window) -> Rect {
     Rect.new((win.width_pt - w) * 0.5, 56.0, w, if win.height_pt > 56.0 { win.height_pt - 56.0 } else { 1.0 })
 }
 
+/// The part that its canvas takes: all below the title and the Close button.
+priv fn ui_mac_cover_canvas_rect(win: Window) -> Rect {
+    let form = ui_mac_cover_rect(win)
+    Rect.new(0.0, form.y, win.width_pt, form.h)
+}
+
 /// Live sidebar width used by the inspector width math: 0 when absent or collapsed.
 priv fn ui_mac_live_sidebar_w(rt: UiWindowRuntime, want_sidebar: bool) -> f32 {
     if !want_sidebar { return 0.0 }
@@ -2296,8 +2281,17 @@ priv fn ui_mac_limits_for(rt: UiWindowRuntime, win: Window, want_sidebar: bool, 
     ui_mac_inspector_limits(win.width_pt, sw, UI_MAC_CONTENT_MIN_W, requested)
 }
 
-/// Gives the window the panes that the plan has, and tells where they are.
-priv fn ui_mac_panes(mut rt: UiWindowRuntime, win: Window, want_sidebar: bool, want_inspector: bool, limits: UiInspectorLimits) -> ChromeLayout needs { BkHost } {
+/// Whether the inspector is about to be there for the first time since launch, on a destination that lets it start closed
+/// (`Destination.keep_detail`). One that was open before `bk dev` started the app again is not at a launch.
+priv fn ui_mac_starts_closed(rt: UiWindowRuntime, dest: UiDestinationPlan) -> bool {
+    if !dest.has_detail || !dest.detail_keeps || rt.detail_shown_in.len() > 0u64 { return false }
+    let was = kept_find(rt.dev.kept, "inspector")
+    was < 0i64 || !rt.dev.kept[was.to_u64()].yes
+}
+
+/// Gives the window the panes that `dest` has, and tells where they are.
+priv fn ui_mac_panes(mut rt: UiWindowRuntime, win: Window, want_sidebar: bool, want_inspector: bool, dest: UiDestinationPlan, limits: UiInspectorLimits) -> ChromeLayout needs { BkHost } {
+    let starts_closed = want_inspector && ui_mac_starts_closed(rt, dest)
     let in_min = if limits.min_w > 1.0 { limits.min_w } else { UI_MAC_INSPECTOR_DEFAULT_MIN_W }
     let in_max = if limits.max_w >= in_min { limits.max_w } else { in_min }
     let in_target0 = if want_inspector {
@@ -2325,12 +2319,21 @@ priv fn ui_mac_panes(mut rt: UiWindowRuntime, win: Window, want_sidebar: bool, w
             if want_inspector && rt.chrome.inspector_target_w < 120.0 { rt.chrome.inspector_target_w = 290.0 }
             // The person may have hidden or shown the inspector since the last frame. Hear about it while it is still there.
             chrome_sync_hosted_split(mut rt.chrome)
+            if starts_closed { rt.chrome.user_inspector_open = false }
             chrome_set_panes(mut rt.chrome, want_sidebar, want_inspector)
         } else if changed && rt.chrome.hosted {
             chrome_sync_hosted_split(mut rt.chrome)
         }
     }
+    if starts_closed && rt.chrome.inspector_open { chrome_set_inspector_open(mut rt.chrome, false, false) }
     chrome_layout_hosted(mut rt.chrome, win)
+}
+
+/// Measures what a page that shows `area` has to know its size for: the canvases of its form, its chat, or its own canvas.
+priv fn ui_mac_page_asks(mut rt: UiWindowRuntime, page: UiPagePlan, area: Size, in_inspector: bool, passes: u32) -> bool {
+    if ui_page_chat(page) is .Some(_) { return ui_chat_asks(mut rt, page, area.w, passes) }
+    if ui_page_canvas(page) is .Some(i) { return ui_canvas_asks(mut rt, page.form_sections[i].controls[0], area, passes) }
+    ui_canvases_ask(mut rt, page.form_sections.view_of(), ui_mac_form_box_w(area.w, in_inspector) - 20.0, passes)
 }
 
 /// Measures the canvases and adaptive collections that `ui_render_mac` is about to show, wherever they are. True if `draw`
@@ -2342,7 +2345,8 @@ priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPl
         let form = plan.settings.page.form_sections.view_of()
         if !ui_has_canvas(form) && plan.settings.page.adaptive.len() == 0u64 { return false }
         window_sync_size(mut win)
-        again = ui_canvases_ask(mut rt, form, ui_mac_form_box_w(win.width_pt, false) - 20.0, passes)
+        let top = host_safe_area_insets(win.handle).top
+        again = ui_mac_page_asks(mut rt, plan.settings.page, Size.new(win.width_pt, fmax_f32(win.height_pt - top, 1.0)), false, passes)
         if ui_adaptives_ask(mut rt, plan.settings.page, ui_mac_form_box_w(win.width_pt, false), false) { again = true }
     } else {
         if plan.sheet.open && ui_canvases_ask(mut rt, plan.sheet.form_sections.view_of(), ui_mac_form_box_w(MAC_SHEET_W, false) - 20.0, passes) { again = true }
@@ -2350,7 +2354,10 @@ priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPl
         if plan.cover.open {
             if ui_has_canvas(plan.cover.form_sections.view_of()) {
                 window_sync_size(mut win)
-                if ui_canvases_ask(mut rt, plan.cover.form_sections.view_of(), ui_mac_form_box_w(ui_mac_cover_rect(win).w, false) - 20.0, passes) { again = true }
+                if ui_cover_canvas(plan.cover) is .Some(i) {
+                    let r = ui_mac_cover_canvas_rect(win)
+                    if ui_canvas_asks(mut rt, plan.cover.form_sections[i].controls[0], Size.new(r.w, r.h), passes) { again = true }
+                } else if ui_canvases_ask(mut rt, plan.cover.form_sections.view_of(), ui_mac_form_box_w(ui_mac_cover_rect(win).w, false) - 20.0, passes) { again = true }
             }
         } else if di >= 0i64 {
             let dest = plan.destinations[di.to_u64()]
@@ -2365,15 +2372,19 @@ priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPl
                 for d in plan.destinations { if !d.ios_only { shown = shown + 1u64 } }
                 let want_ins = rt.detail_requests.wants_inspector(dest)
                 let lim = ui_mac_limits_for(rt, win, shown >= 2u64, dest)
-                let lay = ui_mac_panes(mut rt, win, shown >= 2u64, want_ins, lim)
-                if ui_canvases_ask(mut rt, form, ui_mac_form_box_w(lay.content.w, false) - 20.0, passes) { again = true }
+                let lay = ui_mac_panes(mut rt, win, shown >= 2u64, want_ins, dest, lim)
+                // The toolbar is laid out later in the frame. It is as high as it was in the last one, or as its safe area says,
+                // or as BloodKit draws one where AppKit has none
+                let top = if rt.last_content_r.y > 0.0 { rt.last_content_r.y - lay.content.y } else if lay.content_safe_top > 0.0 { lay.content_safe_top } else { MAC_DRAWN_TOOLBAR_H }
+                let area = Size.new(lay.content.w, fmax_f32(lay.content.h - top - ui_mac_bar_inset(plan), 1.0))
+                if if n > 0u64 { ui_mac_page_asks(mut rt, dest.pushed_pages[n - 1u64], area, false, passes) } else { ui_mac_page_asks(mut rt, dest.root_page, area, false, passes) } { again = true }
                 if adapts {
                     let w = ui_mac_form_box_w(lay.content.w, false)
                     if if n > 0u64 { ui_adaptives_ask(mut rt, dest.pushed_pages[n - 1u64], w, false) } else { ui_adaptives_ask(mut rt, dest.root_page, w, false) } { again = true }
                 }
                 if dest.has_detail && lay.inspector_visible && ui_adaptives_ask(mut rt, dest.detail_page, ui_mac_form_box_w(mac_inspector_inner_w(lay), true), false) { again = true }
-                if dest.has_detail && lay.inspector_visible &&
-                    ui_canvases_ask(mut rt, dest.detail_page.form_sections.view_of(), ui_mac_form_box_w(mac_inspector_inner_w(lay), true) - 20.0, passes) { again = true }
+                let inner = Size.new(mac_inspector_inner_w(lay), fmax_f32(mac_inspector_inner_h(lay) - ui_mac_bar_inset(plan), 1.0))
+                if dest.has_detail && lay.inspector_visible && ui_mac_page_asks(mut rt, dest.detail_page, inner, true, passes) { again = true }
             }
         }
     }
@@ -2407,6 +2418,8 @@ pub fn ui_render_mac(
         }
     }
     rt.menu_anchors = Vec.new()
+    rt.canvas_spots.clear()
+    rt.canvas_taps.clear()
     ui_rich_begin(mut rt)
     for i in 0..rt.chrome.tables.views.len() { rt.chrome.tables.views[i].state.last_header_rect = Rect.zero() }
     rt.reorder_areas.clear()
@@ -2458,10 +2471,14 @@ pub fn ui_render_mac(
         ctx.draw_backdrop = true
         ctx.over_clear = false
         ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, win.width_pt, win.height_pt), ctx.palette.canvas_bg, 0.0, 0.0, Color.clear())
-        let cover_r = ui_mac_cover_rect(win)
-        let secs = ui_cover_sections(plan.cover, ui_mac_form_box_w(cover_r.w, false) - 20.0)
-        let size = ui_mac_form_size(mut ctx, secs.view_of(), cover_r.w, false)
-        let moving = ui_mac_draw_form_sections(mut rt, mut ctx, win.handle, cover_r, "__bk_mac_cover_form", secs.view_of(), size, false, 0.0, .None)
+        let moving = if ui_cover_canvas(plan.cover) is .Some(i) {
+            ui_mac_draw_canvas(mut rt, mut ctx, win.handle, ui_mac_cover_canvas_rect(win), ui_cover_canvas_page(plan.cover), plan.cover.form_sections[i].controls[0], 0.0)
+        } else {
+            let cover_r = ui_mac_cover_rect(win)
+            let secs = ui_cover_sections(plan.cover, ui_mac_form_box_w(cover_r.w, false) - 20.0)
+            let size = ui_mac_form_size(mut ctx, secs.view_of(), cover_r.w, false)
+            ui_mac_draw_form_sections(mut rt, mut ctx, win.handle, cover_r, "__bk_mac_cover_form", secs.view_of(), size, false, 0.0, .None)
+        }
         if ui_mac_draw_sheet(mut rt, mut ctx, win, plan) { moving = true }
         ui_finish_pictures(mut rt, win.handle)
         ui_rich_finish(mut rt, mut ctx)
@@ -2490,12 +2507,12 @@ pub fn ui_render_mac(
     let want_inspector = active_di >= 0i64 && rt.detail_requests.wants_inspector(active_dest)
     let limits = ui_mac_limits_for(rt, win, want_sidebar, active_dest)
 
-    let lay = ui_mac_panes(mut rt, win, want_sidebar, want_inspector, limits)
+    let lay = ui_mac_panes(mut rt, win, want_sidebar, want_inspector, active_dest, limits)
 
     // `Destination.reveal_detail`: open on frame 1, on destination switches, and when reveal turns back on.
-    // `Destination.show_detail`: open whenever the app asks again. `toggle_detail`: open or close.
+    // `Destination.show_detail`: open whenever the app asks again. `toggle_detail`: open or close. `keep_detail`: as it is.
     if active_di >= 0i64 && active_dest.has_detail {
-        let should_open = ui_detail_reveal_should_open(rt.detail_shown_in, rt.detail_revealed, active_dest.id, active_dest.reveal_detail, active_dest.has_detail, lay.inspector_visible)
+        let should_open = ui_detail_reveal_should_open(rt.detail_shown_in, rt.detail_revealed, active_dest.id, active_dest.reveal_detail && !active_dest.detail_keeps, active_dest.has_detail, lay.inspector_visible)
         let is_open = lay.inspector_visible && rt.chrome.inspector_open
         let shows = rt.detail_requests.now == active_dest.id
         let turned = rt.detail_requests.toggle == active_dest.id && !shows

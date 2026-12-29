@@ -142,18 +142,22 @@ void bk_clipboard_set_text(const uint8_t *text, size_t text_len) {
     if (!text || text_len == 0) return;
     @autoreleasepool {
         NSString *s = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
-        if (s) [UIPasteboard generalPasteboard].string = s;
+        if (s) bk_clipboard_put(s);
     }
+}
+
+static void bk_clipboard_put(NSString *s) {
+    if (bk_clipboard_is_own()) bk_own_clipboard_put(s);
+    else [UIPasteboard generalPasteboard].string = s;
 }
 
 // UIKit's edit menu asks for the text when it is copied
 void bk_canvas_selection(uint64_t handle, const uint8_t *text, size_t text_len) { (void)handle; (void)text; (void)text_len; }
 
 static NSString *bk_clipboard_string(void) {
+    if (bk_clipboard_is_own()) return bk_own_clipboard_string();
     return [UIPasteboard generalPasteboard].string;
 }
-
-#include "../../mac/bloodkit_clipboard.h"
 
 void bk_set_ime_rect(uint64_t handle, float x_pt, float y_pt, float w_pt, float h_pt) {
     BkWindowSlot *slot = bk_slot_get(handle);

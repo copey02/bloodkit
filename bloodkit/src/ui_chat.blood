@@ -1,0 +1,1493 @@
+namespace bloodkit
+
+// --- A conversation (`Page.chat`, `Destination.chat`) ---
+//
+// A stream of messages of any height that stays at its end while text arrives, over a composer that grows with what is typed.
+// What was said is laid out here, while `draw` runs, from the cached layouts of ui_rich.blood. Fields, buttons and the list of
+// completions stand below and over it, and ui_runtime_chat.blood gives them their places.
+//
+// Everything that holds text is in two form sections of the page: `log` has a rich canvas for each piece of the conversation, and
+// the one after it has the native fields and switches. So finding, focus, drafts, snapshots and the audit know them already.
+
+/// How the parts of the conversation look. The page places a message by it, and a bubble hugs its text.
+pub const UI_CHAT_ANSWER: u32 = 1u32
+pub const UI_CHAT_BUBBLE: u32 = 2u32
+pub const UI_CHAT_ASIDE: u32 = 3u32
+pub const UI_CHAT_ERROR: u32 = 4u32
+pub const UI_CHAT_NOTE: u32 = 5u32
+pub const UI_CHAT_DIVIDER: u32 = 6u32
+pub const UI_CHAT_STEP: u32 = 7u32
+pub const UI_CHAT_WORKING: u32 = 8u32
+pub const UI_CHAT_PICTURES: u32 = 9u32
+
+/// Whose message it is.
+@derive(Copy, Eq)
+pub enum ChatRole {
+    /// In a bubble at the trailing edge, with its line breaks as they were typed
+    User,
+    /// As wide as the column, without a bubble
+    Assistant,
+}
+
+// --- Its plan ---
+
+/// A canvas of the `log` section that belongs to an item, and where it is within the item.
+@derive(Eq)
+pub struct UiChatPart {
+    pub control: u64 = 0u64
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+@derive(Eq)
+pub struct UiChatPicture {
+    pub id: str = ""
+    pub path: str = ""
+    pub label: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    /// Shown whole; else it fills its box and is cut
+    pub whole: bool = false
+}
+
+/// A button that the page draws. With a symbol only that shows, unless it has a title too. `label` is what VoiceOver says.
+@derive(Eq)
+pub struct UiChatButton {
+    pub id: str = ""
+    pub label: str = ""
+    pub title: str = ""
+    pub detail: str = ""
+    pub symbol: str = ""
+    pub role: UiButtonRole = .Plain
+    pub disabled: bool = false
+    /// Its place within its item. The buttons around the composer get theirs when they are drawn
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// The moving grid of work under way.
+@derive(Eq)
+pub struct UiChatPulse {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub side: f32 = 0.0
+    pub label: str = ""
+}
+
+@derive(Eq)
+pub struct UiChatItemPlan {
+    pub id: str = ""
+    pub kind: u32 = UI_CHAT_ANSWER
+    /// Its place in the conversation. A long one is higher than an `f32` counts well
+    pub y: f64 = 0.0
+    pub h: f32 = 0.0
+    pub parts: Vec<UiChatPart> = Vec.new()
+    pub pictures: Vec<UiChatPicture> = Vec.new()
+    pub buttons: Vec<UiChatButton> = Vec.new()
+    pub pulse: Option<UiChatPulse> = .None
+    pub actions: Vec<UiSwipePlan> = Vec.new()
+}
+
+pub const UI_CHAT_TOOL_BUTTON: u32 = 1u32
+pub const UI_CHAT_TOOL_MENU: u32 = 2u32
+pub const UI_CHAT_TOOL_SWITCH: u32 = 3u32
+
+/// Something in the composer's bottom row. `at` is a menu's place in `menus` or a switch's among the fields.
+@derive(Eq)
+pub struct UiChatTool {
+    pub kind: u32 = UI_CHAT_TOOL_BUTTON
+    pub button: UiChatButton = UiChatButton {}
+    pub at: u64 = 0u64
+}
+
+/// A chip over the text: a file, or a picture with a `path`.
+@derive(Eq)
+pub struct UiChatChip {
+    pub name: str = ""
+    pub symbol: str = ""
+    pub path: str = ""
+    pub remove: UiChatButton = UiChatButton {}
+}
+
+@derive(Eq)
+pub struct UiChatComposerPlan {
+    /// The app's id of the text area, and its place among the fields
+    pub id: str = ""
+    pub control: u64 = 0u64
+    pub max_lines: u64 = 10u64
+    pub chips: Vec<UiChatChip> = Vec.new()
+    pub tools: Vec<UiChatTool> = Vec.new()
+    pub menus: Vec<UiMenuAnchor> = Vec.new()
+    pub send: UiChatButton = UiChatButton {}
+    pub stop: Option<UiChatButton> = .None
+    /// The second way to send, in the menu of the send button and on Option+Return
+    pub alternate: Vec<UiSwipePlan> = Vec.new()
+}
+
+@derive(Eq)
+pub struct UiChatStatus {
+    pub text: str = ""
+    pub symbol: str = ""
+    pub button: Option<UiChatButton> = .None
+}
+
+@derive(Eq)
+pub struct UiChatQueuedPlan {
+    pub id: str = ""
+    pub text: str = ""
+    pub buttons: Vec<UiChatButton> = Vec.new()
+}
+
+@derive(Eq)
+pub struct UiChatPromptPlan {
+    pub id: str = ""
+    pub question: str = ""
+    pub detail: str = ""
+    pub choices: Vec<UiChatButton> = Vec.new()
+    /// The place of its answer among the fields
+    pub control: Option<u64> = .None
+    pub send: UiChatButton = UiChatButton {}
+    pub dismiss: Option<UiChatButton> = .None
+}
+
+/// A row of the list over the composer. `heading` stands above it when it begins a group.
+@derive(Eq)
+pub struct UiChatChoice {
+    pub id: str = ""
+    pub title: str = ""
+    pub detail: str = ""
+    pub symbol: str = ""
+    pub heading: str = ""
+}
+
+@derive(Eq)
+pub struct UiChatListPlan {
+    pub id: str = ""
+    pub items: Vec<UiChatChoice> = Vec.new()
+    pub active: u64 = 0u64
+}
+
+@derive(Eq)
+pub struct UiChatFindPlan {
+    pub control: u64 = 0u64
+    pub status: str = ""
+    pub prev: UiChatButton = UiChatButton {}
+    pub next: UiChatButton = UiChatButton {}
+    pub close: UiChatButton = UiChatButton {}
+}
+
+@derive(Eq)
+pub struct UiChatPlan {
+    /// The key of the chat, which its scroll view has too
+    pub id: str = ""
+    /// Where `draw` keeps the width of its page
+    pub place: str = ""
+    /// The width it was laid out for, and that of its column of text
+    pub width: f32 = 0.0
+    pub column: f32 = 0.0
+    /// The form section with the conversation. The next one has the fields
+    pub log: u64 = 0u64
+    pub items: Vec<UiChatItemPlan> = Vec.new()
+    pub height: f64 = 0.0
+    pub empty: Option<UiEmptyStatePlan> = .None
+    pub find: Option<UiChatFindPlan> = .None
+    pub status: Option<UiChatStatus> = .None
+    pub queue: Vec<UiChatQueuedPlan> = Vec.new()
+    pub prompt: Option<UiChatPromptPlan> = .None
+    pub composer: Option<UiChatComposerPlan> = .None
+    pub list: Option<UiChatListPlan> = .None
+}
+
+/// The widest a line of a conversation gets.
+pub const UI_CHAT_COLUMN: f32 = 720.0
+
+/// The margin beside the column, in which the page's scroller moves.
+pub fn ui_chat_margin(is_ios: bool) -> f32 { if is_ios { 16.0 } else { 20.0 } }
+
+/// How wide the text is on a page that is `width` wide.
+pub fn ui_chat_column(width: f32, is_ios: bool) -> f32 {
+    fmin_f32(fmax_f32(width - 2.0 * ui_chat_margin(is_ios), 120.0), UI_CHAT_COLUMN).floor()
+}
+
+// --- Its builders ---
+
+/// A conversation while it is being described, see `Page.chat`.
+pub struct Chat<Msg> {
+    pub plan: UiChatPlan
+    pub inputs: UiFrameInputs
+    pub emitted: Vec<Msg>
+    pub binding_changed: bool = false
+    /// What the texts are laid out for
+    look: UiStackStyle
+    log: Section<Msg>
+    dock: Section<Msg>
+    /// The buttons under the last item, which get their places when it is done
+    pills: Vec<UiChatButton> = Vec.new()
+    open_item: bool = false
+}
+
+/// What part of the thing `id` is clicked as, for `inp.clicked_id` in an app's tests: "send", "stop" and "alternate" of a
+/// composer, "remove" of an attachment, "edit", "remove" and "send" of a queued message, "answer" and "dismiss" of a prompt,
+/// "status" of a chat, and "find", "next", "prev", "close" and "jump" of a chat.
+pub fn chat_part_id(id: str, part: str) -> str { "${id}\u{1e}${part}" }
+
+priv fn ui_chat_section<Msg>(inputs: UiFrameInputs) -> Section<Msg> {
+    Section {
+        plan: UiFormSectionPlan { title: "", footer: "", controls: Vec.new() },
+        inputs: inputs.clone(), emitted: Vec.new(), binding_changed: false,
+    }
+}
+
+/// The text size of a conversation that is `column` wide: letters only get so large that a long word still fits on a line.
+priv fn ui_chat_scale(scale: f32, column: f32) -> f32 { fmin_f32(scale, fmax_f32(column * 0.135 / 17.0, 1.0)) }
+
+priv fn ui_chat_begin<Msg>(mut p: Page<Msg>, id: str) -> Chat<Msg> {
+    let inputs = p.inputs.clone()
+    let place = "${inputs.place}/${p.plan.id}/chat/${id}"
+    // As wide as the page was last time, or until it was drawn as the window
+    let width = if inputs.viewport_w > 1.0 { inputs.viewport_w } else { 390.0 }
+    for w in inputs.canvas_widths.view_of() { if w.place == place { width = w.w } }
+    let is_ios = inputs.platform != PLATFORM_MACOS
+    let column = ui_chat_column(width, is_ios)
+    let scale = if inputs.dynamic_type_scale > 0.0 { ui_chat_scale(fmin_f32(fmax_f32(inputs.dynamic_type_scale, 0.8), 3.2), column) } else { 1.0 }
+    let c = Chat {
+        plan: UiChatPlan { id: ui_key(inputs, UI_BLOCK_CHAT, id), place: move place, width, column, height: if is_ios { 12.0 } else { 16.0 } },
+        look: UiStackStyle { width: column, scale, touch: is_ios, light: inputs.is_light_mode },
+        log: ui_chat_section(inputs), dock: ui_chat_section(inputs),
+        emitted: Vec.new(), inputs: move inputs,
+    }
+    std.mem.swap(mut c.log.rich, mut p.rich)
+    c.log.inputs.canvas_widths.clear()
+    c
+}
+
+priv fn ui_chat_end<Msg>(mut p: Page<Msg>, move c: Chat<Msg>) {
+    ui_chat_finish_item(mut c)
+    c.plan.height = c.plan.height + (if c.look.touch { 12.0 } else { 16.0 })
+    std.mem.swap(mut p.rich, mut c.log.rich)
+    if c.binding_changed || c.log.binding_changed || c.dock.binding_changed { p.binding_changed = true }
+    for m in move c.emitted { p.emitted.push(move m) }
+    for m in move c.dock.emitted { p.emitted.push(move m) }
+    c.plan.log = p.plan.form_sections.len()
+    p.plan.form_sections.push(move c.log.plan)
+    p.plan.form_sections.push(move c.dock.plan)
+    let n = p.plan.chats.len()
+    p.plan.chats.push(move c.plan)
+    ui_page_add_block(mut p, UI_BLOCK_CHAT, n, n + 1u64, 0.0)
+}
+
+/// A conversation that fills the page: messages, errors, steps and pictures from top to bottom, and below them a composer.
+///
+/// ```blood
+/// p.chat("talk") { c =>
+///     for m in data.messages {
+///         if m.mine { c.user(m.id, m.text) } else { c.message(m.id, .Assistant, m.text, ChatMessageOptions.new().with_streaming(!m.done)) }
+///         c.context_action("Copy", "doc.on.doc", .Plain, .Copy(m.id.clone()))
+///     }
+///     c.composer("draft", .Send) { b =>
+///         b.text(mut win.draft, "Message")
+///         b.stop(data.busy, .Stop)
+///     }
+/// }
+/// ```
+///
+/// It stays at its end while text arrives, until the user scrolls up; a button then leads back. Only what is near the screen is
+/// drawn. Text can be selected across messages. It is the only block of its page.
+@inline
+pub fn Page.chat<Msg>(mut p: Page<Msg>, id: str, body: (mut Chat<Msg>) -> () from { body }) {
+    let c = ui_chat_begin(mut p, id)
+    body(mut c)
+    ui_chat_end(mut p, move c)
+}
+
+/// `Page.chat` on the destination's own page.
+@inline
+pub fn Destination.chat<Msg>(mut d: Destination<Msg>, id: str, body: (mut Chat<Msg>) -> () from { body }) {
+    let c = ui_chat_begin(mut d.root, id)
+    body(mut c)
+    ui_chat_end(mut d.root, move c)
+}
+
+// --- The conversation ---
+
+/// The room above an item. Steps and what belongs to one answer stand closer together than messages.
+priv fn ui_chat_gap(above: u32, kind: u32, touch: bool) -> f32 {
+    let close: f32 = if touch { 8.0 } else { 6.0 }
+    let wide: f32 = if touch { 20.0 } else { 18.0 }
+    if above == 0u32 { return 0.0 }
+    if above == UI_CHAT_DIVIDER || kind == UI_CHAT_DIVIDER { return wide + 4.0 }
+    if above == UI_CHAT_STEP && kind == UI_CHAT_STEP { return close }
+    if above == UI_CHAT_PICTURES || kind == UI_CHAT_PICTURES { return close }
+    if kind == UI_CHAT_STEP || above == UI_CHAT_STEP || kind == UI_CHAT_WORKING || kind == UI_CHAT_ASIDE || above == UI_CHAT_ASIDE { return close + 4.0 }
+    wide
+}
+
+priv fn ui_chat_begin_item<Msg>(mut c: Chat<Msg>, id: str, kind: u32) {
+    ui_chat_finish_item(mut c)
+    let n = c.plan.items.len()
+    let gap = ui_chat_gap(if n > 0u64 { c.plan.items[n - 1u64].kind } else { 0u32 }, kind, c.look.touch)
+    c.plan.items.push(UiChatItemPlan { id: ui_key(c.inputs, UI_CTRL_CANVAS, id), kind, y: c.plan.height + gap.to_f64() })
+    c.open_item = true
+}
+
+/// Sets things of these widths side by side, and those that don't fit on the next line. Returns where each one begins and its
+/// line, counted from 0.
+pub fn ui_chat_flow(widths: [f32], gap: f32, w: f32, trailing: bool) -> Vec<(f32, u64)> {
+    let out: Vec<(f32, u64)> = Vec.new()
+    let x: f32 = 0.0
+    let row = 0u64
+    let first = 0u64
+    for i in 0..widths.len() {
+        if x > 0.0 && x + widths[i] > w + 0.5 {
+            if trailing { for k in first..i { out[k].0 = out[k].0 + w - x + gap } }
+            x = 0.0
+            row = row + 1u64
+            first = i
+        }
+        out.push((x, row))
+        x = x + widths[i] + gap
+    }
+    if trailing { for k in first..out.len() { out[k].0 = out[k].0 + w - x + gap } }
+    out
+}
+
+/// Puts the buttons of the last item under it and makes room for what comes next.
+priv fn ui_chat_finish_item<Msg>(mut c: Chat<Msg>) {
+    if !c.open_item { return }
+    c.open_item = false
+    let i = c.plan.items.len() - 1u64
+    if c.pills.len() > 0u64 {
+        let h = ui_chat_button_h(c.look)
+        let size = ui_chat_pill_size(c.look)
+        let widths: Vec<f32> = Vec.new()
+        // An answer has its Copy button there, and they come after it
+        let beside = ui_chat_copy_place(c, i)
+        if beside is .Some(at) { widths.push(at.0 - 4.0) }
+        let lead = widths.len()
+        for b in c.pills.view_of() {
+            let w = ui_rich_measure(b.title, size, 500u16, UI_FONT_PROPORTIONAL) + 24.0 + (if b.symbol.len() > 0u64 { size * 1.5 } else { 0.0 })
+            widths.push(fmin_f32(w.ceil(), c.plan.column))
+        }
+        let places = ui_chat_flow(widths.view_of(), 8.0, c.plan.column, c.plan.items[i].kind == UI_CHAT_BUBBLE)
+        let y = if beside is .Some(at) { at.1 - h * 0.5 } else { c.plan.items[i].h + 6.0 }
+        for k in 0..c.pills.len() {
+            let b = c.pills[k].clone()
+            b.x = places[lead + k].0
+            b.y = y + places[lead + k].1.to_f32() * (h + 6.0)
+            b.w = widths[lead + k]
+            b.h = h
+            c.plan.items[i].h = fmax_f32(c.plan.items[i].h, b.y + h)
+            c.plan.items[i].buttons.push(move b)
+        }
+        c.pills.clear()
+    }
+    c.plan.height = c.plan.items[i].y + c.plan.items[i].h.to_f64()
+}
+
+/// Where the Copy button at the end of item `i` stops, and its middle, if there is nothing beside it.
+priv fn ui_chat_copy_place<Msg>(c: Chat<Msg>, i: u64) -> Option<(f32, f32)> {
+    let n = c.plan.items[i].parts.len()
+    if c.plan.items[i].kind != UI_CHAT_ANSWER || n == 0u64 { return .None }
+    let part = c.plan.items[i].parts[n - 1u64].clone()
+    let l = c.log.plan.controls[part.control]
+    let k = l.rich.buttons.len()
+    if k == 0u64 { return .None }
+    let b = l.rich.buttons[k - 1u64]
+    if b.kind != UI_RICH_COPY || b.x > b.w || b.y + b.h < l.height - 0.5 { return .None }
+    for cmd in l.canvas_cmds { if cmd.kind == UI_CV_TEXT_FIT && cmd.y >= b.y { return .None } }
+    .Some((part.x + b.x + b.w, part.y + b.y + b.h * 0.5))
+}
+
+/// Takes the canvas that was added last into the last item, `gap` below what it has.
+priv fn ui_chat_take<Msg>(mut c: Chat<Msg>, x: f32, gap: f32) {
+    let i = c.plan.items.len() - 1u64
+    let k = c.log.plan.controls.len() - 1u64
+    c.log.plan.controls[k].text = c.plan.place.clone()
+    let y = c.plan.items[i].h + gap
+    c.plan.items[i].parts.push(UiChatPart { control: k, x, y })
+    c.plan.items[i].h = y + c.log.plan.controls[k].height
+}
+
+/// Options of `c.message`. Each `with_` takes the options and gives them back:
+/// `ChatMessageOptions.new().with_streaming(true).with_title("Research")`.
+@derive(Eq)
+pub struct ChatMessageOptions {
+    pub streaming: bool = false
+    pub copy_button: bool = false
+    pub code_copy: bool = true
+    pub title: str = ""
+    pub detail: str = ""
+    pub badge: str = ""
+    pub badge_tint: UiTint = .Gray
+}
+
+pub fn ChatMessageOptions.new() -> ChatMessageOptions { ChatMessageOptions {} }
+/// The text is still arriving: Markdown that isn't finished shows as if it were, and the copy button waits.
+pub fn ChatMessageOptions.with_streaming(move o: ChatMessageOptions, on: bool) -> ChatMessageOptions { o.streaming = on; o }
+/// A button under the message that copies it as it was written.
+pub fn ChatMessageOptions.with_copy_button(move o: ChatMessageOptions, on: bool) -> ChatMessageOptions { o.copy_button = on; o }
+/// A copy button on every code block, on by default.
+pub fn ChatMessageOptions.with_code_copy(move o: ChatMessageOptions, on: bool) -> ChatMessageOptions { o.code_copy = on; o }
+/// Who or what it is from, in small letters above it.
+pub fn ChatMessageOptions.with_title(move o: ChatMessageOptions, title: str) -> ChatMessageOptions { o.title = title.clone(); o }
+/// A quiet line under it, such as the time or how long it took.
+pub fn ChatMessageOptions.with_detail(move o: ChatMessageOptions, detail: str) -> ChatMessageOptions { o.detail = detail.clone(); o }
+/// A word on a pill beside the title.
+pub fn ChatMessageOptions.with_badge(move o: ChatMessageOptions, badge: str, tint: UiTint) -> ChatMessageOptions { o.badge = badge.clone(); o.badge_tint = tint; o }
+
+/// A message of the user's, in a bubble at the trailing edge. It is Markdown whose line breaks stay.
+pub fn Chat.user<Msg>(mut c: Chat<Msg>, id: str, body: str) {
+    c.message(id, .User, body, ChatMessageOptions.new())
+}
+
+/// An answer in Markdown, as wide as the column, with copy buttons under it and on its code.
+pub fn Chat.assistant<Msg>(mut c: Chat<Msg>, id: str, body: str) {
+    c.message(id, .Assistant, body, ChatMessageOptions.new().with_copy_button(true))
+}
+
+/// A message with options: text that is still arriving, a title, a badge, a quiet line under it, and copy buttons.
+pub fn Chat.message<Msg>(mut c: Chat<Msg>, id: str, role: ChatRole, body: str, options: ChatMessageOptions) {
+    ui_chat_add_text(mut c, id, if role is .User { UI_CHAT_BUBBLE } else { UI_CHAT_ANSWER }, body, options)
+}
+
+/// A side remark, a train of thought or a word from the system: Markdown in smaller, quieter letters.
+pub fn Chat.aside<Msg>(mut c: Chat<Msg>, id: str, body: str) {
+    ui_chat_add_text(mut c, id, UI_CHAT_ASIDE, body, ChatMessageOptions.new())
+}
+
+/// Something that went wrong, in red on a card. Add `c.action` for what helps, such as "Try Again".
+pub fn Chat.error<Msg>(mut c: Chat<Msg>, id: str, text: str) {
+    ui_chat_add_text(mut c, id, UI_CHAT_ERROR, text, ChatMessageOptions.new())
+}
+
+/// Something worth knowing, on a grey card.
+pub fn Chat.note<Msg>(mut c: Chat<Msg>, id: str, text: str) {
+    ui_chat_add_text(mut c, id, UI_CHAT_NOTE, text, ChatMessageOptions.new())
+}
+
+/// A line across the conversation with words in its middle: a date, or "Conversation summarized".
+pub fn Chat.divider<Msg>(mut c: Chat<Msg>, id: str, text: str) {
+    ui_chat_add_text(mut c, id, UI_CHAT_DIVIDER, text, ChatMessageOptions.new())
+}
+
+/// Work under way: the moving grid of `bk.working` and what is being done.
+pub fn Chat.working<Msg>(mut c: Chat<Msg>, id: str, label: str) {
+    ui_chat_add_text(mut c, id, UI_CHAT_WORKING, label, ChatMessageOptions.new())
+    let st = ui_rich_style(c.look)
+    let side = st.sizing.body_size + 1.0
+    let i = c.plan.items.len() - 1u64
+    c.plan.items[i].pulse = .Some(UiChatPulse { x: 0.0, y: (st.sizing.body_size * 1.4 - side) * 0.5, side, label: "Working" })
+}
+
+priv fn ui_chat_add_text<Msg>(mut c: Chat<Msg>, id: str, look: u32, body: str, o: ChatMessageOptions) {
+    ui_chat_begin_item(mut c, id, look)
+    let st = ui_rich_style(c.look)
+    let flags = (if o.streaming { 1u32 } else { 0u32 }) | (if o.copy_button { 2u32 } else { 0u32 }) | (if o.code_copy { 4u32 } else { 0u32 }) | (look << 4u32)
+    let extra = if o.title.len() + o.detail.len() + o.badge.len() == 0u64 { "" } else { "${o.title}\u{1f}${o.detail}\u{1f}${o.badge}\u{1f}${ui_chat_tint_key(o.badge_tint)}" }
+    let key = ui_rich_key(UI_RICH_KIND_CHAT, body, extra, flags, st)
+    let l = if ui_rich_cached(mut c.log.rich, key, body, extra) is .Some(hit) { move hit } else {
+        let out = ui_chat_lay_text(look, body, o, c.look, st)
+        ui_rich_store(mut c.log.rich, key, body, extra, out)
+        move out
+    }
+    let w = if l.width > 0.0 { l.width } else { c.plan.column }
+    ui_rich_push(mut c.log, id, c.plan.place, w, ui_rich_rev(key), move l)
+    ui_chat_take(mut c, c.plan.column - w, 0.0)
+}
+
+/// Options of `c.step`. Each `with_` takes the options and gives them back:
+/// `ChatStepOptions.new().with_symbol("terminal").with_detail("npm test").with_status("Failed", .Red)`.
+@derive(Eq)
+pub struct ChatStepOptions {
+    pub symbol: str = ""
+    pub detail: str = ""
+    pub status: str = ""
+    pub status_tint: UiTint = .Gray
+    pub running: bool = false
+}
+
+pub fn ChatStepOptions.new() -> ChatStepOptions { ChatStepOptions {} }
+pub fn ChatStepOptions.with_symbol(move o: ChatStepOptions, symbol: str) -> ChatStepOptions { o.symbol = symbol.clone(); o }
+/// Quiet words after the title, such as a path or a command. They are cut where the row ends.
+pub fn ChatStepOptions.with_detail(move o: ChatStepOptions, detail: str) -> ChatStepOptions { o.detail = detail.clone(); o }
+/// How it went, at the row's end.
+pub fn ChatStepOptions.with_status(move o: ChatStepOptions, status: str, tint: UiTint) -> ChatStepOptions { o.status = status.clone(); o.status_tint = tint; o }
+/// Shows the moving grid of `bk.working` in place of the symbol.
+pub fn ChatStepOptions.with_running(move o: ChatStepOptions, on: bool) -> ChatStepOptions { o.running = on; o }
+
+/// What a step shows under its row, see `Chat.step`.
+pub struct ChatStep<Msg> {
+    chat: Section<Msg>
+    header: str
+    /// `.None` until `s.expanded`: what it shows is always there, and the row is no button
+    open: Option<bool> = .None
+}
+
+/// Lets a click on the row open and close the step, and returns whether it is open. Describe what it shows only then.
+pub fn ChatStep.expanded<Msg>(mut s: ChatStep<Msg>, mut open: bool) -> bool {
+    if !s.chat.inputs.consumed && s.chat.inputs.clicked_id == s.header {
+        open = !open
+        s.chat.binding_changed = true
+    }
+    s.open = .Some(open)
+    open
+}
+
+/// Markdown in an open step.
+pub fn ChatStep.markdown<Msg>(mut s: ChatStep<Msg>, id: str, body: str) { s.chat.markdown_ex(id, body, MarkdownOptions.new()) }
+pub fn ChatStep.markdown_ex<Msg>(mut s: ChatStep<Msg>, id: str, body: str, options: MarkdownOptions) { s.chat.markdown_ex(id, body, options) }
+/// Code or what a command printed, on a card. `lang` "" leaves it plain.
+pub fn ChatStep.code<Msg>(mut s: ChatStep<Msg>, id: str, lang: str, source: str) { s.chat.code_ex(id, lang, source, CodeOptions.new()) }
+pub fn ChatStep.code_ex<Msg>(mut s: ChatStep<Msg>, id: str, lang: str, source: str, options: CodeOptions) { s.chat.code_ex(id, lang, source, options) }
+/// A unified diff on a card.
+pub fn ChatStep.diff<Msg>(mut s: ChatStep<Msg>, id: str, patch: str) { s.chat.diff(id, patch) }
+
+priv fn ui_chat_begin_step<Msg>(mut c: Chat<Msg>, id: str) -> ChatStep<Msg> {
+    let s = ChatStep { chat: ui_chat_section(c.log.inputs), header: rich_header_id(ui_key(c.inputs, UI_CTRL_CANVAS, id)) }
+    s.chat.inputs.canvas_width = c.plan.column - ui_chat_indent(c.look)
+    std.mem.swap(mut s.chat.rich, mut c.log.rich)
+    s
+}
+
+/// How far what a step shows is set in.
+priv fn ui_chat_indent(at: UiStackStyle) -> f32 { if ui_ax_reflow(at.scale) { 0.0 } else { UI_RICH_PAD } }
+
+priv fn ui_chat_end_step<Msg>(mut c: Chat<Msg>, id: str, title: str, o: ChatStepOptions, move s: ChatStep<Msg>) {
+    std.mem.swap(mut s.chat.rich, mut c.log.rich)
+    if s.chat.binding_changed { c.binding_changed = true }
+    ui_chat_begin_item(mut c, id, UI_CHAT_STEP)
+    let st = ui_rich_style(c.look)
+    let extra = "${o.symbol}\u{1f}${o.detail}\u{1f}${o.status}\u{1f}${ui_chat_tint_key(o.status_tint)}"
+    let flags = (match s.open { .None => 0u32, .Some(on) => if on { 5u32 } else { 4u32 } }) | (if o.running { 2u32 } else { 0u32 }) | (UI_CHAT_STEP << 4u32)
+    let key = ui_rich_key(UI_RICH_KIND_CHAT, title, extra, flags, st)
+    let l = if ui_rich_cached(mut c.log.rich, key, title, extra) is .Some(hit) { move hit } else {
+        let out = ui_chat_lay_step(title, o, s.open, c.look, st)
+        ui_rich_store(mut c.log.rich, key, title, extra, out)
+        move out
+    }
+    ui_rich_push(mut c.log, id, c.plan.place, c.plan.column, ui_rich_rev(key), move l)
+    ui_chat_take(mut c, 0.0, 0.0)
+    if o.running {
+        let side = st.sizing.body_size + 1.0
+        let i = c.plan.items.len() - 1u64
+        c.plan.items[i].pulse = .Some(UiChatPulse { x: UI_RICH_PAD, y: (ui_chat_step_row(st) - side) * 0.5, side, label: "Running" })
+    }
+    if s.open is .Some(on) && !on { return }
+    let gap: f32 = 8.0
+    for part in move s.chat.plan.controls {
+        c.log.plan.controls.push(move part)
+        ui_chat_take(mut c, ui_chat_indent(c.look), gap)
+    }
+}
+
+/// One step of the work behind an answer, such as a command or a changed file: a row with a symbol, `title` and how it went, and
+/// under it the block's text, code and diffs. With `s.expanded` a click on the row shows and hides them.
+///
+/// ```blood
+/// c.step(call.id, "Ran a command", ChatStepOptions.new().with_symbol("terminal").with_detail(call.command)) { s =>
+///     if s.expanded(mut call.open) { s.code("${call.id}/out", "", call.output) }
+/// }
+/// ```
+@inline
+pub fn Chat.step<Msg>(mut c: Chat<Msg>, id: str, title: str, options: ChatStepOptions, body: (mut ChatStep<Msg>) -> () from { body }) {
+    let s = ui_chat_begin_step(mut c, id)
+    body(mut s)
+    ui_chat_end_step(mut c, id, title, options, move s)
+}
+
+/// Pictures in a row, see `Chat.thumbnails`.
+pub struct ChatPictures<Msg> {
+    inputs: UiFrameInputs
+    pictures: Vec<UiChatPicture> = Vec.new()
+    emitted: Vec<Msg> = Vec.new()
+}
+
+/// A square picture from a file or an address. A click sends `msg`, which can open it with `fx.show_pictures`.
+pub fn ChatPictures.picture<Msg>(mut t: ChatPictures<Msg>, id: str, path: str, label: str, move msg: Msg) {
+    let key = ui_key(t.inputs, UI_CTRL_IMAGE, id)
+    if !t.inputs.consumed && t.inputs.clicked_id == key { t.emitted.push(move msg) }
+    t.pictures.push(UiChatPicture { id: move key, path: path.clone(), label: label.clone() })
+}
+
+priv fn ui_chat_begin_pictures<Msg>(mut c: Chat<Msg>, id: str) -> ChatPictures<Msg> {
+    ui_chat_begin_item(mut c, id, UI_CHAT_PICTURES)
+    ChatPictures { inputs: c.inputs.clone() }
+}
+
+priv fn ui_chat_end_pictures<Msg>(mut c: Chat<Msg>, role: ChatRole, move t: ChatPictures<Msg>) {
+    for m in move t.emitted { c.emitted.push(move m) }
+    let n = t.pictures.len()
+    if n == 0u64 { return }
+    let side: f32 = if c.look.touch { 84.0 } else { 72.0 }
+    let gap: f32 = 8.0
+    let cols = std.num.max(((c.plan.column + gap) / (side + gap)).floor().to_u64(), 1u64)
+    let i = c.plan.items.len() - 1u64
+    for k in 0..n {
+        let p = t.pictures[k].clone()
+        let row = k / cols
+        let in_row = std.num.min(n - row * cols, cols)
+        let left = if role is .User { c.plan.column - in_row.to_f32() * (side + gap) + gap } else { 0.0 }
+        p.x = left + (k % cols).to_f32() * (side + gap)
+        p.y = row.to_f32() * (side + gap)
+        p.w = side
+        p.h = side
+        c.plan.items[i].pictures.push(move p)
+    }
+    c.plan.items[i].h = ((n - 1u64) / cols + 1u64).to_f32() * (side + gap) - gap
+}
+
+/// A row of thumbnails, under a message of the user's at the trailing edge. More than fit go on in the next row.
+///
+/// ```blood
+/// c.thumbnails("${m.id}/pictures", .User) { t =>
+///     for p in m.pictures { t.picture(p.id, p.path, p.name, .ShowPicture(p.id.clone())) }
+/// }
+/// ```
+@inline
+pub fn Chat.thumbnails<Msg>(mut c: Chat<Msg>, id: str, role: ChatRole, body: (mut ChatPictures<Msg>) -> () from { body }) {
+    let t = ui_chat_begin_pictures(mut c, id)
+    body(mut t)
+    ui_chat_end_pictures(mut c, role, move t)
+}
+
+/// One picture from a file or an address, shown whole and at most `height` high. A click sends `msg`.
+pub fn Chat.picture<Msg>(mut c: Chat<Msg>, id: str, path: str, label: str, height: f32, move msg: Msg) {
+    let t = ui_chat_begin_pictures(mut c, id)
+    t.picture(id, path, label, move msg)
+    for m in move t.emitted { c.emitted.push(move m) }
+    let i = c.plan.items.len() - 1u64
+    let p = t.pictures[0].clone()
+    p.h = fmax_f32(height, 44.0)
+    p.w = fmin_f32(c.plan.column, p.h * 2.0)
+    p.whole = true
+    c.plan.items[i].h = p.h
+    c.plan.items[i].pictures.push(move p)
+}
+
+/// A small button under the last item, such as "Try Again" or "Show More". Several stand side by side.
+pub fn Chat.action<Msg>(mut c: Chat<Msg>, id: str, title: str, symbol: str, move msg: Msg) {
+    let key = ui_key(c.inputs, UI_CTRL_BUTTON, id)
+    if !c.inputs.consumed && c.inputs.clicked_id == key { c.emitted.push(move msg) }
+    if c.open_item { c.pills.push(UiChatButton { id: move key, label: title.clone(), title: title.clone(), symbol: symbol.clone() }) }
+}
+
+/// A command in the menu of the last item: a right click on the Mac, and on iOS a long press. On text it stands with Copy.
+pub fn Chat.context_action<Msg>(mut c: Chat<Msg>, title: str, symbol: str, role: UiButtonRole, move msg: Msg) {
+    if !c.open_item { return }
+    let i = c.plan.items.len() - 1u64
+    let name = "${c.plan.items[i].id}::c_${c.plan.items[i].actions.len()}_${title}"
+    let menu_id = 0x54000000u32 | (fnv1a_u32(name) & 0x00FFFFFFu32)
+    if !c.inputs.consumed && c.inputs.menu_action_id == menu_id { c.emitted.push(move msg) }
+    c.plan.items[i].actions.push(UiSwipePlan {
+        action_id: move name, title: title.clone(), symbol: symbol.clone(), role, tint: if role is .Destructive { .Red } else { .Default }, leading: false, menu_id,
+    })
+}
+
+/// The address of a link that was clicked, among the messages described so far. They all leave their links to the app from now on.
+priv fn ui_chat_clicked_link<Msg>(mut c: Chat<Msg>) -> Option<str> {
+    let clicked: Option<str> = .None
+    for i in 0..c.log.plan.controls.len() {
+        c.log.plan.controls[i].rich.app_links = true
+        if c.inputs.consumed || c.inputs.clicked_id.len() == 0u64 { continue }
+        for k in 0..c.log.plan.controls[i].rich.links.len() {
+            if c.inputs.clicked_id == rich_link_id(c.log.plan.controls[i].id, k) { clicked = .Some(c.log.plan.controls[i].rich.links[k].clone()) }
+        }
+    }
+    clicked
+}
+
+/// Hands the links of all messages before this call to the app. Without it web, mail and phone links open by themselves.
+@inline
+pub fn Chat.on_link<Msg>(mut c: Chat<Msg>, build_msg: (str) -> Msg from { build_msg }) {
+    if ui_chat_clicked_link(mut c) is .Some(url) { c.emitted.push(build_msg(url)) }
+}
+
+/// What a conversation without messages shows in its middle.
+pub fn Chat.empty_state<Msg>(mut c: Chat<Msg>, symbol: str, title: str, message: str) {
+    c.plan.empty = .Some(UiEmptyStatePlan { enabled: true, symbol: symbol.clone(), title: title.clone(), subtitle: message.clone(), button_id: "", button_label: "" })
+}
+
+// --- The layout of its texts ---
+
+priv const UI_RICH_KIND_CHAT: u32 = 4u32
+
+priv fn ui_chat_tint_key(t: UiTint) -> str {
+    match t {
+        .Custom(c) => "c${ui_color_to_argb(c)}",
+        .Default => "d", .Accent => "a", .Red => "r", .Orange => "o", .Yellow => "y", .Green => "g", .Teal => "t", .Blue => "b",
+        .Indigo => "i", .Purple => "u", .Pink => "p", .Gray => "k",
+    }
+}
+
+/// Small letters that are still easy to read.
+priv fn ui_chat_quiet(light: bool) -> UiTint { UiTint.Custom(ui_accent(.Gray, light, false)) }
+priv fn ui_chat_small(st: UiRichStyle) -> f32 { st.sizing.body_size * (if st.touch { 0.765 } else { 0.85 }) }
+
+/// The letters of a button.
+priv fn ui_chat_pill_size(at: UiStackStyle) -> f32 { ui_st_body(at) * (if at.touch { 1.0 } else { 0.92 }) }
+
+/// How high a button is that can be pressed by itself.
+priv fn ui_chat_button_h(at: UiStackStyle) -> f32 { if at.touch { fmax_f32(44.0, ui_st_body(at) * 1.3 + 16.0) } else { 26.0 } }
+
+/// Adds what was laid out by itself with its top left at `(dx, dy)`.
+priv fn ui_chat_inset(mut out: UiRichLayout, move inner: UiRichLayout, dx: f32, dy: f32) {
+    let cmd = out.cmds.len().to_u32()
+    let off = out.text.len().to_u32()
+    let links = out.links.len().to_u32()
+    for c in move inner.cmds { c.x = c.x + dx; c.y = c.y + dy; out.cmds.push(move c) }
+    for r in move inner.runs {
+        r.cmd = r.cmd + cmd
+        r.off = r.off + off
+        r.y = r.y + dy
+        if r.link != 0u32 { r.link = r.link + links }
+        out.runs.push(move r)
+    }
+    for b in move inner.buttons { b.x = b.x + dx; b.y = b.y + dy; out.buttons.push(move b) }
+    for l in move inner.links { out.links.push(move l) }
+    out.text.push(inner.text)
+}
+
+priv fn ui_chat_say(mut out: Vec<UiCanvasDraw>, kind: u32, x: f32, y: f32, w: f32, size: f32, weight: u32, tint: UiTint, text: str) {
+    ui_rich_cmd(mut out, kind, x, y, w, 0.0, 0.0, tint)
+    let n = out.len() - 1u64
+    out[n].font_size = size
+    out[n].weight = weight
+    out[n].text = text.clone()
+}
+
+/// Plain text, which stays as it was written, wrapped to `w`. Returns its height.
+priv fn ui_chat_plain(mut out: UiRichLayout, text: str, x: f32, y: f32, w: f32, size: f32, weight: u16, align: u8, tint: UiTint, light: bool) -> f32 {
+    let sizing = UiTextSizing.body()
+    sizing.body_size = size
+    sizing.weight = weight
+    sizing.line_h = size * 1.4
+    let l = ui_text_layout_plain(text, fmax_f32(w, size), sizing, ui_rich_measure)
+    let from = out.cmds.len()
+    let base = out.text.len()
+    out.text.push(l.plain)
+    ui_rich_lines(mut out, base, l.spans.view_of(), l.lines.view_of(), x, y, align, w, false, light)
+    for i in from..out.cmds.len() { out.cmds[i].tint = tint }
+    fmax_f32(l.h, size * 1.4)
+}
+
+/// The width of the letters of a layout, or that of the whole box if a card or a table fills it.
+priv fn ui_chat_used_w(cmds: [UiCanvasDraw], w: f32) -> f32 {
+    let used: f32 = 0.0
+    for c in cmds {
+        if c.kind == UI_CV_CARD || c.kind == UI_CV_DIVIDER { return w }
+        used = fmax_f32(used, c.x + c.w)
+    }
+    fmin_f32(used.ceil(), w)
+}
+
+/// Keeps the line breaks of what someone typed: Markdown takes a single one for a space. Code has them anyway.
+pub fn ui_chat_keep_lines(body: str) -> str {
+    let has = false
+    for i in 0..body.len() { if body.byte(i) == 10u8 { has = true; break } }
+    if !has { return body.clone() }
+    let out = ""
+    let in_code = false
+    let at = 0u64
+    while at < body.len() {
+        let end = md_line_end(body, at)
+        let line = body[at..end].clone()
+        let fence = line.trim().starts_with("```")
+        if fence { in_code = !in_code }
+        out.push(line)
+        if end < body.len() {
+            if !in_code && !fence && line.trim().len() > 0u64 { out.push("  ") }
+            out.push("\n")
+        }
+        at = end + 1u64
+    }
+    out
+}
+
+/// The title and the badge above a message. Returns how wide and how high they are.
+priv fn ui_chat_lay_head(mut out: UiRichLayout, o: ChatMessageOptions, w: f32, trailing: bool, y: f32, st: UiRichStyle) -> (f32, f32) {
+    if o.title.len() + o.badge.len() == 0u64 { return (0.0, 0.0) }
+    let size = ui_chat_small(st)
+    let h = (size * 1.3 + 6.0).round()
+    let badge_w = if o.badge.len() > 0u64 { fmin_f32((ui_rich_measure(o.badge, size, 600u16, UI_FONT_PROPORTIONAL) + 14.0).ceil(), w) } else { 0.0 }
+    let gap: f32 = if badge_w > 0.0 && o.title.len() > 0u64 { 8.0 } else { 0.0 }
+    let title_w = if o.title.len() > 0u64 { fmin_f32(ui_rich_measure(o.title, size, 600u16, UI_FONT_PROPORTIONAL).ceil(), fmax_f32(w - badge_w - gap, 1.0)) } else { 0.0 }
+    let left = if trailing { w - title_w - gap - badge_w } else { 0.0 }
+    if title_w > 0.0 { ui_chat_say(mut out.cmds, UI_CV_TEXT_FIT, left, y + 3.0, title_w + 1.0, size, 600u32, ui_chat_quiet(st.light), o.title) }
+    if badge_w > 0.0 {
+        ui_chat_say(mut out.cmds, UI_CV_BADGE, left + title_w + gap, y, badge_w, size, 600u32, o.badge_tint, o.badge)
+        let n = out.cmds.len() - 1u64
+        out.cmds[n].h = h
+        out.cmds[n].radius = h * 0.5
+    }
+    (title_w + gap + badge_w, h + 4.0)
+}
+
+priv fn ui_chat_lay_text(look: u32, body: str, o: ChatMessageOptions, at: UiStackStyle, st: UiRichStyle) -> UiRichLayout {
+    let out = UiRichLayout {}
+    let size = st.sizing.body_size
+    let small = ui_chat_small(st)
+    let quiet = ui_chat_quiet(st.light)
+    if look == UI_CHAT_DIVIDER {
+        // As much of the line as reads as one stays on both sides
+        let most = fmin_f32(fmax_f32(st.width - 72.0, size * 6.0), st.width)
+        let h = ui_chat_plain(mut out, body, (st.width - most) * 0.5, 0.0, most, small, 500u16, 1u8, quiet, st.light)
+        let used: f32 = 0.0
+        for c in out.cmds.view_of() { used = fmax_f32(used, st.width - 2.0 * c.x) }
+        let side = fmax_f32((st.width - used) * 0.5 - 12.0, 0.0)
+        ui_rich_cmd(mut out.cmds, UI_CV_DIVIDER, 0.0, (h * 0.5).floor(), side, 1.0, 0.0, .Gray)
+        ui_rich_cmd(mut out.cmds, UI_CV_DIVIDER, st.width - side, (h * 0.5).floor(), side, 1.0, 0.0, .Gray)
+        out.height = h
+        out.label = out.text.clone()
+        return out
+    }
+    if look == UI_CHAT_WORKING {
+        out.height = ui_chat_plain(mut out, body, size + 9.0, 0.0, st.width - size - 9.0, size, 400u16, 0u8, quiet, st.light)
+        out.label = out.text.clone()
+        return out
+    }
+    if look == UI_CHAT_ERROR || look == UI_CHAT_NOTE {
+        let is_error = look == UI_CHAT_ERROR
+        let pad = UI_RICH_PAD
+        // Its symbol is beside the words, or over them where these are large
+        let over = ui_ax_reflow(at.scale)
+        let x = if over { pad } else { pad + size * 1.7 }
+        let y = pad - 2.0 + (if over { size * 1.5 } else { 0.0 })
+        let ink = if is_error { UiTint.Custom(ui_accent(.Red, st.light, true)) } else { UiTint.Default }
+        ui_rich_cmd(mut out.cmds, UI_CV_CARD, 0.0, 0.0, st.width, 0.0, 10.0, .Default)
+        if is_error { ui_rich_cmd(mut out.cmds, UI_CV_RECT, 0.0, 0.0, st.width, 0.0, 10.0, .Custom(color_with_alpha(ui_accent(.Red, st.light, false), if st.light { 0.07 } else { 0.14 }))) }
+        let h = ui_chat_plain(mut out, body, x, y, st.width - x - pad, size, 400u16, 0u8, ink, st.light) + y + pad - 2.0
+        for i in 0u64..(if is_error { 2u64 } else { 1u64 }) { out.cmds[i].h = h }
+        ui_chat_say(mut out.cmds, UI_CV_SYMBOL, pad + size * 0.55, pad - 2.0 + size * 0.7, 0.0, size, 500u32, if is_error { ink } else { quiet }, if is_error { "exclamationmark.triangle.fill" } else { "info.circle" })
+        out.height = h
+        out.label = if is_error { "Error: ${out.text}" } else { out.text.clone() }
+        return out
+    }
+    let text = if look == UI_CHAT_BUBBLE { ui_chat_keep_lines(body) } else { body.clone() }
+    let doc = if o.streaming { md_parse(md_close_unfinished(text), true) } else { md_parse(text, false) }
+    if look == UI_CHAT_BUBBLE {
+        let pad_x: f32 = if st.touch { 14.0 } else { 12.0 }
+        let pad_y: f32 = if st.touch { 10.0 } else { 8.0 }
+        let most = if ui_ax_reflow(at.scale) { st.width } else { fmin_f32(st.width * 0.8, 560.0) }
+        let within = st.clone()
+        within.width = fmax_f32(most - 2.0 * pad_x, size)
+        let inner = UiRichLayout {}
+        let inner_h = ui_rich_markdown(doc, within, o.code_copy, mut inner)
+        for link in doc.links.view_of() { inner.links.push(link.url.clone()) }
+        let bubble_w = fmin_f32(fmax_f32(ui_chat_used_w(inner.cmds.view_of(), within.width) + 2.0 * pad_x, 2.0 * pad_x + size), most)
+        // The parts above and below the bubble can be wider than it
+        let room = UiRichLayout {}
+        let head = ui_chat_lay_head(mut room, o, st.width, true, 0.0, st)
+        let foot_w = if o.detail.len() > 0u64 { fmin_f32((ui_rich_measure(o.detail, small, 400u16, UI_FONT_PROPORTIONAL) + 2.0).ceil(), st.width) } else { 0.0 }
+        out.width = fmax_f32(bubble_w, fmax_f32(head.0, foot_w)).ceil()
+        let card_h = inner_h + 2.0 * pad_y
+        ui_rich_cmd(mut out.cmds, UI_CV_CARD, out.width - bubble_w, head.1, bubble_w, card_h, if st.touch { 18.0 } else { 14.0 }, .Default)
+        ui_chat_inset(mut out, move inner, out.width - bubble_w + pad_x, head.1 + pad_y)
+        let _ = ui_chat_lay_head(mut out, o, out.width, true, 0.0, st)
+        out.height = head.1 + card_h
+        if foot_w > 0.0 {
+            ui_chat_say(mut out.cmds, UI_CV_TEXT_RIGHT, out.width, out.height + 4.0, 0.0, small, 400u32, quiet, o.detail)
+            out.height = out.height + 4.0 + small * 1.4
+        }
+        out.label = ui_chat_label(if o.title.len() > 0u64 { o.title } else { "You" }, o, out.text)
+        return out
+    }
+    let within = if look == UI_CHAT_ASIDE { ui_rich_style(UiStackStyle { width: at.width, scale: at.scale * 0.88, touch: at.touch, light: at.light }) } else { st.clone() }
+    let head = ui_chat_lay_head(mut out, o, st.width, false, 0.0, st)
+    let inner = UiRichLayout {}
+    let h = ui_rich_markdown(doc, within, o.code_copy, mut inner)
+    for link in doc.links.view_of() { inner.links.push(link.url.clone()) }
+    if look == UI_CHAT_ASIDE {
+        for i in 0..inner.cmds.len() {
+            if inner.cmds[i].tint is .Default && inner.cmds[i].kind != UI_CV_CARD { inner.cmds[i].tint = quiet }
+        }
+    }
+    ui_chat_inset(mut out, move inner, 0.0, head.1)
+    out.height = head.1 + h
+    let copies = o.copy_button && !o.streaming && body.len() > 0u64
+    if copies || o.detail.len() > 0u64 {
+        let bar = if copies { ui_rich_bar_h(st) } else { small * 1.4 }
+        let y = out.height + (if copies { 2.0 } else { 6.0 })
+        let x: f32 = 0.0
+        if copies {
+            let w = fmax_f32(bar, 28.0)
+            // Its symbol begins where the text does
+            ui_rich_copy(mut out, w - (w - 14.0) * 0.5 + 1.0, y, bar, "Copy message", body)
+            x = w * 0.5 + 15.0
+        }
+        if o.detail.len() > 0u64 { ui_chat_say(mut out.cmds, UI_CV_TEXT_FIT, x, y + (bar - small * 1.3) * 0.5, fmax_f32(st.width - x, 1.0), small, 400u32, quiet, o.detail) }
+        out.height = y + bar
+    }
+    out.label = ui_chat_label(o.title, o, out.text)
+    out
+}
+
+/// What VoiceOver reads of a message: whose it is, its badge, its text and the line under it.
+priv fn ui_chat_label(title: str, o: ChatMessageOptions, text: str) -> str {
+    let out = title.clone()
+    if o.badge.len() > 0u64 { if out.len() > 0u64 { out.push(", ") }; out.push(o.badge) }
+    if out.len() > 0u64 { out.push(":\n") }
+    out.push(text)
+    if o.detail.len() > 0u64 { out.push("\n${o.detail}") }
+    out
+}
+
+/// How high the row of a step is with one line.
+priv fn ui_chat_step_row(st: UiRichStyle) -> f32 { fmax_f32(if st.touch { 44.0 } else { 30.0 }, st.sizing.body_size * 1.4 + 10.0).round() }
+
+/// The row of a step, which is one button: its symbol, its title and what follows it, how it went, and whether it is open.
+priv fn ui_chat_lay_step(title: str, o: ChatStepOptions, open: Option<bool>, at: UiStackStyle, st: UiRichStyle) -> UiRichLayout {
+    let out = UiRichLayout {}
+    let size = st.sizing.body_size * (if st.touch { 0.9 } else { 1.0 })
+    let row = ui_chat_step_row(st)
+    let quiet = ui_chat_quiet(st.light)
+    ui_rich_cmd(mut out.cmds, UI_CV_CARD, 0.0, 0.0, st.width, row, 8.0, .Default)
+    let left = UI_RICH_PAD
+    if o.running || o.symbol.len() > 0u64 {
+        if !o.running { ui_chat_say(mut out.cmds, UI_CV_SYMBOL, left + st.sizing.body_size * 0.5, row * 0.5, 0.0, size * 0.95, 500u32, quiet, o.symbol) }
+        left = left + st.sizing.body_size + 9.0
+    }
+    let right = st.width - UI_RICH_PAD
+    if open is .Some(on) {
+        ui_chat_say(mut out.cmds, UI_CV_SYMBOL, right - size * 0.3, row * 0.5, 0.0, size * 0.72, 600u32, quiet, if on { "chevron.down" } else { "chevron.right" })
+        right = right - size * 1.1
+    }
+    let stacks = ui_ax_reflow(at.scale)
+    let status_w = ui_rich_measure(o.status, size, 500u16, UI_FONT_PROPORTIONAL).ceil()
+    let status_ink = match o.status_tint { .Gray => quiet, .Default => quiet, _ => UiTint.Custom(ui_accent(o.status_tint, st.light, true)) }
+    let line_y = (row - size * 1.4) * 0.5
+    if o.status.len() > 0u64 && !stacks {
+        // It never takes more than a third of the row
+        let w = fmin_f32(status_w + 1.0, st.width * 0.34)
+        ui_chat_say(mut out.cmds, UI_CV_TEXT_FIT, right - w, line_y + size * 0.05, w, size, 500u32, status_ink, o.status)
+        right = right - w - 8.0
+    }
+    let title_h = ui_chat_plain(mut out, title, left, line_y, right - left, size, 500u16, 0u8, .Default, st.light)
+    let h = fmax_f32(row, title_h + 2.0 * line_y)
+    let below = stacks || title_h > size * 1.5
+    if o.detail.len() > 0u64 {
+        let used: f32 = 0.0
+        for r in out.runs.view_of() { let c = out.cmds[r.cmd.to_u64()]; used = fmax_f32(used, c.x + c.w) }
+        let x = if below { left } else { used + 8.0 }
+        // Cut to fewer than a few letters it would say nothing
+        if below || right - x > size * 4.0 {
+            ui_chat_say(mut out.cmds, UI_CV_TEXT_FIT, x, (if below { h - line_y } else { line_y }) + size * 0.05, fmax_f32(right - x, 1.0), size, 400u32, quiet, o.detail)
+            if below { h = h + size * 1.4 }
+        }
+    }
+    if o.status.len() > 0u64 && stacks {
+        ui_chat_say(mut out.cmds, UI_CV_TEXT_FIT, left, h - line_y, fmax_f32(right - left, 1.0), size, 500u32, status_ink, o.status)
+        h = h + size * 1.4
+    }
+    out.cmds[0].h = h
+    out.height = h
+    let label = title.clone()
+    if o.detail.len() > 0u64 { label.push(", ${o.detail}") }
+    if o.running { label.push(", running") }
+    if o.status.len() > 0u64 { label.push(", ${o.status}") }
+    if open is .Some(on) {
+        out.buttons.push(UiRichButton { kind: UI_RICH_TOGGLE, x: 0.0, y: 0.0, w: st.width, h, label: move label, value: if on { "Expanded" } else { "Collapsed" } })
+    } else { out.label = move label }
+    out
+}
+
+/// Whether something of the chat that can be pressed has this id. Its fields are in the page's form sections.
+priv fn ui_chat_has(chat: UiChatPlan, id: str) -> bool {
+    for item in chat.items {
+        for p in item.pictures { if p.id == id { return true } }
+        if ui_chat_one_is(item.buttons, id) { return true }
+    }
+    for q in chat.queue { if ui_chat_one_is(q.buttons, id) { return true } }
+    if chat.status is .Some(s) && s.button is .Some(b) && b.id == id { return true }
+    if chat.prompt is .Some(q) && (ui_chat_one_is(q.choices, id) || q.send.id == id || (q.dismiss is .Some(b) && b.id == id)) { return true }
+    if chat.find is .Some(f) && (f.prev.id == id || f.next.id == id || f.close.id == id) { return true }
+    if chat.list is .Some(l) { for item in l.items { if item.id == id { return true } } }
+    let .Some(b) = chat.composer else { return false }
+    for t in b.tools { if t.button.id == id { return true } }
+    for c in b.chips { if c.remove.id == id { return true } }
+    b.send.id == id || (b.stop is .Some(stop) && stop.id == id)
+}
+
+priv fn ui_chat_one_is(buttons: Vec<UiChatButton>, id: str) -> bool {
+    for b in buttons { if b.id == id { return true } }
+    false
+}
+
+// --- Finding ---
+
+/// A bar over the conversation that finds text in the messages before this call, while `shown` is on. It counts the matches,
+/// Return and Down go to the next one, Up to the one before, and Escape closes it.
+///
+/// ```blood
+/// app.shortcut("f", MOD_CMD, .Find)   // on: win.finding = true
+/// c.find(mut win.find, mut win.finding)
+/// ```
+pub fn Chat.find<Msg>(mut c: Chat<Msg>, mut find: RichFind, mut shown: bool) {
+    let app_id = chat_part_id(ui_key_id(c.plan.id), "find")
+    let field = ui_key(c.inputs, UI_CTRL_TEXT_AREA, app_id)
+    let key = c.plan.id.clone()
+    let was = (find.query.clone(), find.active, find.count, shown)
+    if shown && !c.inputs.consumed {
+        let clicked = c.inputs.clicked_id.clone()
+        if ui_find_text_ev(c.inputs, field) is .Some(ev) { find.query = ev.text.replace("\n", "") }
+        let press = ui_list_key(c.inputs, app_id)
+        // Shift+Return isn't for a list, so it comes as a new line
+        if press == "down" || press == "return" || clicked == chat_part_id(key, "next") { find.next() }
+        if press == "up" || clicked == chat_part_id(key, "prev") { find.prev() }
+        if press == "escape" || clicked == chat_part_id(key, "close") || (c.inputs.shortcut_key == "escape" && c.inputs.shortcut_mods == 0u32) { shown = false }
+    }
+    if !shown { find.clear() }
+    let sections: Vec<UiFormSectionPlan> = Vec.new()
+    let own = UiFormSectionPlan { title: "", footer: "", controls: Vec.new() }
+    std.mem.swap(mut own, mut c.log.plan)
+    sections.push(move own)
+    if ui_rich_find(mut sections, mut c.log.rich, mut find) { c.binding_changed = true }
+    std.mem.swap(mut sections[0], mut c.log.plan)
+    if was.0 != find.query || was.1 != find.active || was.3 != shown { c.binding_changed = true }
+    if !shown { return }
+    let n = c.dock.plan.controls.len()
+    c.dock.plan.controls.push(ui_chat_field(c.inputs, field, "Find in conversation", "Find", find.query, TextAreaOptions.new().with_lists(true).with_return_key(RET_SEARCH)))
+    let idle = find.count == 0u64
+    c.plan.find = .Some(UiChatFindPlan {
+        control: n, status: find.status(),
+        prev: UiChatButton { id: chat_part_id(key, "prev"), label: "Previous match", symbol: "chevron.up", disabled: idle },
+        next: UiChatButton { id: chat_part_id(key, "next"), label: "Next match", symbol: "chevron.down", disabled: idle },
+        close: UiChatButton { id: chat_part_id(key, "close"), label: "Close", symbol: "xmark" },
+    })
+}
+
+/// A text area without a frame, which the page draws around.
+priv fn ui_chat_field(inputs: UiFrameInputs, key: str, label: str, placeholder: str, text: str, move o: TextAreaOptions) -> UiControlPlan {
+    let c = ui_ctrl_base(UI_CTRL_TEXT_AREA, key, label)
+    c.text = text.clone()
+    c.placeholder = placeholder.clone()
+    if ui_find_text_ev(inputs, key) is .Some(ev) { c.edit_rev = ev.edit_rev }
+    o.bare = !o.secret
+    o.docked = true
+    c.secure = o.secret
+    c.text_options = move o
+    c
+}
+
+// --- Over the composer ---
+
+/// A line over the composer, such as "Reconnecting".
+pub fn Chat.status<Msg>(mut c: Chat<Msg>, symbol: str, text: str) {
+    c.plan.status = .Some(UiChatStatus { text: text.clone(), symbol: symbol.clone() })
+}
+
+/// `c.status` with a button at its end, such as "Cancel" for "Editing your message".
+pub fn Chat.status_action<Msg>(mut c: Chat<Msg>, symbol: str, text: str, title: str, move msg: Msg) {
+    let id = chat_part_id(c.plan.id, "status")
+    if !c.inputs.consumed && c.inputs.clicked_id == id { c.emitted.push(move msg) }
+    c.plan.status = .Some(UiChatStatus {
+        text: text.clone(), symbol: symbol.clone(), button: .Some(UiChatButton { id: move id, label: title.clone(), title: title.clone() }),
+    })
+}
+
+/// The buttons of a queued message, see `Chat.queued`.
+pub struct ChatQueued<Msg> {
+    key: str
+    clicked: str
+    buttons: Vec<UiChatButton> = Vec.new()
+    emitted: Vec<Msg> = Vec.new()
+}
+
+priv fn ui_chat_queued_button<Msg>(mut q: ChatQueued<Msg>, part: str, label: str, symbol: str, move msg: Msg) {
+    let id = chat_part_id(q.key, part)
+    if q.clicked == id { q.emitted.push(move msg) }
+    q.buttons.push(UiChatButton { id: move id, label: label.clone(), symbol: symbol.clone() })
+}
+
+pub fn ChatQueued.edit<Msg>(mut q: ChatQueued<Msg>, move msg: Msg) { ui_chat_queued_button(mut q, "edit", "Edit", "pencil", move msg) }
+pub fn ChatQueued.remove<Msg>(mut q: ChatQueued<Msg>, move msg: Msg) { ui_chat_queued_button(mut q, "remove", "Remove", "xmark", move msg) }
+pub fn ChatQueued.send_now<Msg>(mut q: ChatQueued<Msg>, move msg: Msg) { ui_chat_queued_button(mut q, "send", "Send now", "arrow.up", move msg) }
+
+priv fn ui_chat_begin_queued<Msg>(c: Chat<Msg>, id: str) -> ChatQueued<Msg> {
+    ChatQueued { key: ui_key(c.inputs, UI_CTRL_BUTTON, id), clicked: if c.inputs.consumed { "" } else { c.inputs.clicked_id.clone() } }
+}
+
+priv fn ui_chat_end_queued<Msg>(mut c: Chat<Msg>, text: str, move q: ChatQueued<Msg>) {
+    for m in move q.emitted { c.emitted.push(move m) }
+    // One line is all it gets
+    c.plan.queue.push(UiChatQueuedPlan { id: move q.key, text: text.trim().replace("\n", " "), buttons: move q.buttons })
+}
+
+/// A message that waits to be sent, on a row of its own over the composer. Each call adds one.
+///
+/// ```blood
+/// for m in data.waiting { c.queued(m.id, m.text) { q => q.send_now(.SendNow(m.id.clone())); q.edit(.Edit(m.id.clone())); q.remove(.Drop(m.id.clone())) } }
+/// ```
+@inline
+pub fn Chat.queued<Msg>(mut c: Chat<Msg>, id: str, text: str, body: (mut ChatQueued<Msg>) -> () from { body }) {
+    let q = ui_chat_begin_queued(c, id)
+    body(mut q)
+    ui_chat_end_queued(mut c, text, move q)
+}
+
+/// A question to the user, see `Chat.prompt`.
+pub struct ChatPrompt<Msg> {
+    inputs: UiFrameInputs
+    plan: UiChatPromptPlan
+    field: Option<UiControlPlan> = .None
+    emitted: Vec<Msg> = Vec.new()
+    binding_changed: bool = false
+}
+
+/// Quiet words under the question.
+pub fn ChatPrompt.detail<Msg>(mut q: ChatPrompt<Msg>, text: str) { q.plan.detail = text.clone() }
+
+/// An answer to choose, on a button of its own.
+pub fn ChatPrompt.choice<Msg>(mut q: ChatPrompt<Msg>, id: str, title: str, move msg: Msg) { q.choice_ex(id, title, "", .Plain, move msg) }
+
+/// `q.choice` with a few words that explain it and a role: `.Primary` is the suggested one.
+pub fn ChatPrompt.choice_ex<Msg>(mut q: ChatPrompt<Msg>, id: str, title: str, detail: str, role: UiButtonRole, move msg: Msg) {
+    let key = ui_key(q.inputs, UI_CTRL_BUTTON, id)
+    if !q.inputs.consumed && q.inputs.clicked_id == key { q.emitted.push(move msg) }
+    q.plan.choices.push(UiChatButton {
+        id: move key, label: if detail.len() > 0u64 { "${title}, ${detail}" } else { title.clone() }, title: title.clone(), detail: detail.clone(), role,
+    })
+}
+
+/// An answer in the user's own words. Return sends `msg` on the Mac, and the button beside it everywhere.
+pub fn ChatPrompt.answer<Msg>(mut q: ChatPrompt<Msg>, id: str, mut text: str, placeholder: str, move msg: Msg) {
+    ui_chat_prompt_field(mut q, id, mut text, placeholder, TextAreaOptions.new(), move msg)
+}
+
+/// An answer nobody should read along, such as a password: dots, an eye button, and no copying.
+pub fn ChatPrompt.secret<Msg>(mut q: ChatPrompt<Msg>, id: str, mut text: str, placeholder: str, move msg: Msg) {
+    ui_chat_prompt_field(mut q, id, mut text, placeholder, TextAreaOptions.new().with_secret(true), move msg)
+}
+
+priv fn ui_chat_prompt_field<Msg>(mut q: ChatPrompt<Msg>, id: str, mut text: str, placeholder: str, move o: TextAreaOptions, move msg: Msg) {
+    let key = ui_key(q.inputs, UI_CTRL_TEXT_AREA, id)
+    let submitted = false
+    if ui_find_text_ev(q.inputs, key) is .Some(ev) {
+        submitted = ev.submitted
+        if ev.text != text { text = ev.text; q.binding_changed = true }
+    }
+    let send = chat_part_id(q.plan.id, "answer")
+    let ready = text.trim().len() > 0u64
+    if ready && (submitted || (!q.inputs.consumed && q.inputs.clicked_id == send)) { q.emitted.push(move msg) }
+    o.return_sends = q.inputs.platform == PLATFORM_MACOS
+    q.field = .Some(ui_chat_field(q.inputs, key, if placeholder.len() > 0u64 { placeholder } else { "Answer" }, placeholder, text, move o))
+    q.plan.send = UiChatButton { id: move send, label: "Answer", symbol: "arrow.up", disabled: !ready }
+}
+
+/// A quiet button that turns the question down, such as "Skip".
+pub fn ChatPrompt.dismiss<Msg>(mut q: ChatPrompt<Msg>, title: str, move msg: Msg) {
+    let id = chat_part_id(q.plan.id, "dismiss")
+    if !q.inputs.consumed && q.inputs.clicked_id == id { q.emitted.push(move msg) }
+    q.plan.dismiss = .Some(UiChatButton { id: move id, label: title.clone(), title: title.clone() })
+}
+
+priv fn ui_chat_begin_prompt<Msg>(c: Chat<Msg>, id: str, question: str) -> ChatPrompt<Msg> {
+    ChatPrompt { inputs: c.inputs.clone(), plan: UiChatPromptPlan { id: ui_key(c.inputs, UI_CTRL_BUTTON, id), question: question.clone() } }
+}
+
+priv fn ui_chat_end_prompt<Msg>(mut c: Chat<Msg>, move q: ChatPrompt<Msg>) {
+    for m in move q.emitted { c.emitted.push(move m) }
+    if q.binding_changed { c.binding_changed = true }
+    if q.field.take() is .Some(field) {
+        q.plan.control = .Some(c.dock.plan.controls.len())
+        c.dock.plan.controls.push(move field)
+    }
+    c.plan.prompt = .Some(move q.plan)
+}
+
+/// A card over the composer that asks the user something: `q.choice` for answers to choose, `q.answer` for one in words or
+/// `q.secret` for one in dots, and `q.dismiss` to turn it down.
+///
+/// ```blood
+/// c.prompt("allow", "Run `rm -rf build`?") { q =>
+///     q.choice_ex("yes", "Run it", "", .Primary, .Allow)
+///     q.choice("no", "Don't run it", .Deny)
+/// }
+/// ```
+@inline
+pub fn Chat.prompt<Msg>(mut c: Chat<Msg>, id: str, question: str, body: (mut ChatPrompt<Msg>) -> () from { body }) {
+    let q = ui_chat_begin_prompt(c, id, question)
+    body(mut q)
+    ui_chat_end_prompt(mut c, move q)
+}
+
+// --- The composer ---
+
+/// What stands around the text that is being written, see `Chat.composer`.
+pub struct ChatComposer<Msg> {
+    plan: UiChatComposerPlan
+    inputs: UiFrameInputs
+    key: str
+    options: TextAreaOptions
+    /// The switches, which come after the text among the fields
+    own: Section<Msg>
+    emitted: Vec<Msg> = Vec.new()
+    can_send: Option<bool> = .None
+    wants_alternate: bool = false
+    said: str = ""
+    placeholder: str = "Message"
+}
+
+/// The text that is being written. Clear it when the message is sent. `placeholder` shows while it is empty.
+pub fn ChatComposer.text<Msg>(mut b: ChatComposer<Msg>, mut text: str, placeholder: str) {
+    if ui_find_text_ev(b.inputs, b.key) is .Some(ev) && ev.text != text {
+        text = ev.text
+        b.own.binding_changed = true
+    }
+    b.said = text.clone()
+    if placeholder.len() > 0u64 { b.placeholder = placeholder.clone() }
+}
+
+/// A file that goes with the message, on a chip over the text. Its button sends `on_remove`.
+pub fn ChatComposer.attachment<Msg>(mut b: ChatComposer<Msg>, id: str, name: str, symbol: str, move on_remove: Msg) {
+    ui_chat_add_chip(mut b, id, name, symbol, "", move on_remove)
+}
+
+/// A picture that goes with the message, on a chip that shows it.
+pub fn ChatComposer.attachment_picture<Msg>(mut b: ChatComposer<Msg>, id: str, name: str, path: str, move on_remove: Msg) {
+    ui_chat_add_chip(mut b, id, name, "photo", path, move on_remove)
+}
+
+priv fn ui_chat_add_chip<Msg>(mut b: ChatComposer<Msg>, id: str, name: str, symbol: str, path: str, move on_remove: Msg) {
+    let key = chat_part_id(ui_key(b.inputs, UI_CTRL_BUTTON, id), "remove")
+    if !b.inputs.consumed && b.inputs.clicked_id == key { b.emitted.push(move on_remove) }
+    b.plan.chips.push(UiChatChip { name: name.clone(), symbol: symbol.clone(), path: path.clone(), remove: UiChatButton { id: move key, label: "Remove ${name}", symbol: "xmark" } })
+}
+
+priv fn ui_chat_tool_button(key: str, symbol: str, label: str) -> UiChatButton {
+    UiChatButton { id: key.clone(), label: label.clone(), title: if symbol.len() > 0u64 { "" } else { label.clone() }, symbol: symbol.clone() }
+}
+
+/// A button in the bottom row. With a symbol only that shows and VoiceOver reads the label; with "" the label shows.
+pub fn ChatComposer.button<Msg>(mut b: ChatComposer<Msg>, id: str, symbol: str, label: str, move msg: Msg) {
+    let key = ui_key(b.inputs, UI_CTRL_BUTTON, id)
+    if !b.inputs.consumed && b.inputs.clicked_id == key { b.emitted.push(move msg) }
+    b.plan.tools.push(UiChatTool { button: ui_chat_tool_button(key, symbol, label) })
+}
+
+/// A native switch in the bottom row, with its label before it.
+pub fn ChatComposer.switch<Msg>(mut b: ChatComposer<Msg>, id: str, label: str, mut on: bool) {
+    b.own.switch(id, label, mut on)
+    let n = b.own.plan.controls.len()
+    b.plan.tools.push(UiChatTool { kind: UI_CHAT_TOOL_SWITCH, button: UiChatButton { id: b.own.plan.controls[n - 1u64].id.clone(), label: label.clone(), title: label.clone() }, at: n - 1u64 })
+}
+
+priv fn ui_chat_begin_menu<Msg>(b: ChatComposer<Msg>, id: str) -> Menu<Msg> {
+    Menu { options: Vec.new(), menu_action_id: b.inputs.menu_action_id, consumed: b.inputs.consumed, emitted: Vec.new(), prefix: ui_key(b.inputs, UI_CTRL_BUTTON, id) }
+}
+
+priv fn ui_chat_end_menu<Msg>(mut b: ChatComposer<Msg>, symbol: str, label: str, move m: Menu<Msg>) {
+    for msg in move m.emitted { b.emitted.push(move msg) }
+    let open_now = !b.inputs.consumed && b.inputs.clicked_id == m.prefix
+    b.plan.tools.push(UiChatTool { kind: UI_CHAT_TOOL_MENU, button: ui_chat_tool_button(m.prefix, symbol, label), at: b.plan.menus.len() })
+    b.plan.menus.push(UiMenuAnchor { id: move m.prefix, x: 0.0, y: 0.0, w: 0.0, h: 0.0, label: label.clone(), options: move m.options, open_now })
+}
+
+/// A native menu in the bottom row, such as the model or the files to add. It shows its symbol, or with "" its label.
+///
+/// ```blood
+/// b.menu("model", "", win.model) { m => for name in data.models { m.option(name, name == win.model, .Model(name.clone())) } }
+/// ```
+@inline
+pub fn ChatComposer.menu<Msg>(mut b: ChatComposer<Msg>, id: str, symbol: str, label: str, body: (mut Menu<Msg>) -> () from { body }) {
+    let m = ui_chat_begin_menu(b, id)
+    body(mut m)
+    ui_chat_end_menu(mut b, symbol, label, move m)
+}
+
+/// A stop button beside the send button while `busy`.
+pub fn ChatComposer.stop<Msg>(mut b: ChatComposer<Msg>, busy: bool, move msg: Msg) {
+    let id = chat_part_id(b.key, "stop")
+    if busy && !b.inputs.consumed && b.inputs.clicked_id == id { b.emitted.push(move msg) }
+    b.plan.stop = if busy { .Some(UiChatButton { id: move id, label: "Stop", symbol: "stop.fill" }) } else { .None }
+}
+
+/// A second way to send, such as "Queue": Option+Return on the Mac and Shift+Return on an iPad's keyboard, and an item in the
+/// menu of the send button.
+pub fn ChatComposer.alternate<Msg>(mut b: ChatComposer<Msg>, title: str, move msg: Msg) {
+    let name = chat_part_id(b.key, "alternate")
+    let menu_id = 0x54000000u32 | (fnv1a_u32(name) & 0x00FFFFFFu32)
+    b.wants_alternate = true
+    b.options.alternate_return = true
+    b.plan.alternate.push(UiSwipePlan { action_id: name.clone(), title: title.clone(), symbol: "", role: .Plain, tint: .Default, leading: false, menu_id })
+    let typed = ui_find_text_ev(b.inputs, b.key)
+    let pressed = typed is .Some(ev) && ev.submitted && (ev.flags & UI_TEXT_EV_FLAG_ALTERNATE) != 0u32
+    if pressed || (!b.inputs.consumed && (b.inputs.menu_action_id == menu_id || b.inputs.clicked_id == name)) { b.emitted.push(move msg) }
+}
+
+/// Whether there is something to send. Without this call: a text that isn't blank, or an attachment.
+pub fn ChatComposer.can_send<Msg>(mut b: ChatComposer<Msg>, on: bool) { b.can_send = .Some(on) }
+/// How many lines the text grows to before it scrolls. 10 without this call.
+pub fn ChatComposer.max_lines<Msg>(mut b: ChatComposer<Msg>, lines: u64) { b.plan.max_lines = std.num.max(lines, 1u64) }
+/// Words shown in the accent colour, such as the names after an "@".
+pub fn ChatComposer.marks<Msg>(mut b: ChatComposer<Msg>, words: [str]) {
+    b.options.marks = Vec.new()
+    for w in words { b.options.marks.push(w.clone()) }
+}
+/// Files dropped on the text or pasted go to the app's `on_file_drop` in place of their names.
+pub fn ChatComposer.accepts_files<Msg>(mut b: ChatComposer<Msg>, on: bool) { b.options.accepts_files = on }
+/// Whether Return sends. Without this call it does on the Mac, where Shift+Return starts a line, and not on iOS.
+pub fn ChatComposer.return_sends<Msg>(mut b: ChatComposer<Msg>, on: bool) { b.options.return_sends = on }
+
+priv fn ui_chat_begin_composer<Msg>(c: Chat<Msg>, id: str) -> ChatComposer<Msg> {
+    ChatComposer {
+        plan: UiChatComposerPlan { id: id.clone() }, inputs: c.inputs.clone(), key: ui_key(c.inputs, UI_CTRL_TEXT_AREA, id), own: ui_chat_section(c.inputs),
+        options: TextAreaOptions.new().with_return_sends(c.inputs.platform == PLATFORM_MACOS),
+    }
+}
+
+priv fn ui_chat_end_composer<Msg>(mut c: Chat<Msg>, move b: ChatComposer<Msg>, move on_send: Msg) {
+    let ready = if b.can_send is .Some(on) { on } else { b.said.trim().len() > 0u64 || b.plan.chips.len() > 0u64 }
+    let send = chat_part_id(b.key, "send")
+    let typed = ui_find_text_ev(c.inputs, b.key)
+    // Return with Option is for the second way to send, if there is one
+    let returned = typed is .Some(ev) && ev.submitted && !(b.wants_alternate && (ev.flags & UI_TEXT_EV_FLAG_ALTERNATE) != 0u32)
+    if ready && (returned || (!c.inputs.consumed && c.inputs.clicked_id == send)) { c.emitted.push(move on_send) }
+    for m in move b.emitted { c.emitted.push(move m) }
+    for m in move b.own.emitted { c.emitted.push(move m) }
+    if b.own.binding_changed { c.binding_changed = true }
+    b.plan.send = UiChatButton { id: move send, label: "Send", symbol: "arrow.up", disabled: !ready }
+    b.plan.control = c.dock.plan.controls.len()
+    c.dock.plan.controls.push(ui_chat_field(c.inputs, b.key, b.placeholder, b.placeholder, b.said, move b.options))
+    for i in 0..b.plan.tools.len() { if b.plan.tools[i].kind == UI_CHAT_TOOL_SWITCH { b.plan.tools[i].at = b.plan.tools[i].at + c.dock.plan.controls.len() } }
+    for s in move b.own.plan.controls { c.dock.plan.controls.push(move s) }
+    c.plan.composer = .Some(move b.plan)
+}
+
+/// The field for the next message, at the bottom of the page and above the keyboard. It grows with its text and then scrolls by
+/// itself. The send button, and Return on the Mac, send `on_send`.
+///
+/// ```blood
+/// c.composer("draft", .Send) { b =>
+///     b.text(mut win.draft, "Message")
+///     for f in win.files { b.attachment(f.id, f.name, "doc", .Detach(f.id.clone())) }
+///     b.button("add", "plus", "Add files", .AddFiles)
+///     b.switch("web", "Web search", mut win.web)
+///     b.stop(data.busy, .Stop)
+///     b.alternate("Queue", .Queue)
+/// }
+/// ```
+@inline
+pub fn Chat.composer<Msg>(mut c: Chat<Msg>, id: str, move on_send: Msg, body: (mut ChatComposer<Msg>) -> () from { body }) {
+    let b = ui_chat_begin_composer(c, id)
+    body(mut b)
+    ui_chat_end_composer(mut c, move b, move on_send)
+}
+
+/// Sends `build_msg(caret)` when the user edits the composer before this call. `text[0..caret]` is what stands before the caret,
+/// such as the "@an" to complete with `c.completion`; -1 if it isn't known.
+@inline
+pub fn Chat.on_typed<Msg>(mut c: Chat<Msg>, build_msg: (i64) -> Msg from { build_msg }) {
+    if ui_chat_typed_caret(c) is .Some(caret) { c.emitted.push(build_msg(caret)) }
+}
+
+priv fn ui_chat_typed_caret<Msg>(c: Chat<Msg>) -> Option<i64> {
+    let .Some(b) = c.plan.composer else { return .None }
+    ui_typed_caret(c.inputs, b.id)
+}
+
+// --- The list of completions ---
+
+/// Which row of `c.completion` the keys are on. Keep one in `Win`. A list with other rows begins at its first one.
+@derive(Eq)
+pub struct ChatCompletion {
+    pub active: u64 = 0u64
+    /// The row itself: Return picks what the user saw, also if rows came before it since
+    id: str = ""
+    rows: u32 = 0u32
+}
+
+pub fn ChatCompletion.new() -> ChatCompletion { ChatCompletion {} }
+
+/// The rows of `Chat.completion`.
+pub struct ChatChoices<Msg> {
+    plan: UiChatListPlan
+    inputs: UiFrameInputs
+    /// The key that was pressed in the composer
+    key: str
+    heading: str = ""
+    /// What each row sends
+    picks: Vec<Msg> = Vec.new()
+    emitted: Vec<Msg> = Vec.new()
+    binding_changed: bool = false
+}
+
+/// A heading over the rows that follow.
+pub fn ChatChoices.heading<Msg>(mut l: ChatChoices<Msg>, title: str) { l.heading = title.clone() }
+
+/// A row. A click, or Return or Tab while it is the active one, sends `msg`.
+pub fn ChatChoices.item<Msg>(mut l: ChatChoices<Msg>, id: str, title: str, detail: str, symbol: str, move msg: Msg) {
+    l.plan.items.push(UiChatChoice { id: ui_key(l.inputs, UI_CTRL_BUTTON, id), title: title.clone(), detail: detail.clone(), symbol: symbol.clone(), heading: std.mem.take(mut l.heading) })
+    l.picks.push(move msg)
+}
+
+/// Gives the list the composer's Up, Down, Return and Tab. Call it after the rows.
+@overflow(wrap)
+pub fn ChatChoices.keys<Msg>(mut l: ChatChoices<Msg>, mut at: ChatCompletion) {
+    let n = l.plan.items.len()
+    let was = (at.active, at.rows)
+    if n == 0u64 {
+        at = ChatCompletion.new()
+        if was.1 != 0u32 { l.binding_changed = true }
+        return
+    }
+    if l.key == "return" || l.key == "tab" {
+        // The row that the user saw, also if others came before it since
+        for i in 0..n { if ui_key_id(l.plan.items[i].id) == at.id { ui_chat_pick(mut l, i); l.key = ""; break } }
+    }
+    let rows = 2166136261u32
+    for item in l.plan.items.view_of() { rows = (rows ^ fnv1a_u32(item.id)) * 16777619u32 }
+    if rows == 0u32 { rows = 1u32 }
+    if rows != at.rows || at.active >= n { at.active = 0u64 }
+    else if l.key == "down" { at.active = (at.active + 1u64) % n }
+    else if l.key == "up" { at.active = (at.active + n - 1u64) % n }
+    at.rows = rows
+    at.id = ui_key_id(l.plan.items[at.active].id)
+    if was.0 != at.active || was.1 != at.rows { l.binding_changed = true }
+    l.plan.active = at.active
+}
+
+priv fn ui_chat_pick<Msg>(mut l: ChatChoices<Msg>, i: u64) {
+    try { l.emitted.push(l.picks.swap_remove(i)?) } catch { std.NotFound { .. } => () }
+}
+
+/// Sends `msg` on Escape. The list stays until the app stops describing its rows.
+pub fn ChatChoices.on_close<Msg>(mut l: ChatChoices<Msg>, move msg: Msg) { if l.key == "escape" { l.emitted.push(move msg) } }
+
+priv fn ui_chat_begin_choices<Msg>(c: Chat<Msg>, id: str) -> ChatChoices<Msg> {
+    let key = if c.plan.composer is .Some(b) { ui_list_key(c.inputs, b.id) } else { "" }
+    ChatChoices { plan: UiChatListPlan { id: ui_key(c.inputs, UI_CTRL_BUTTON, id) }, inputs: c.inputs.clone(), key: move key }
+}
+
+priv fn ui_chat_end_choices<Msg>(mut c: Chat<Msg>, move l: ChatChoices<Msg>) {
+    if l.binding_changed { c.binding_changed = true }
+    if l.plan.items.len() == 0u64 { return }
+    if !l.inputs.consumed && l.picks.len() == l.plan.items.len() {
+        for i in 0..l.plan.items.len() { if l.plan.items[i].id == l.inputs.clicked_id { ui_chat_pick(mut l, i); break } }
+    }
+    for m in move l.emitted { c.emitted.push(move m) }
+    let .Some(b) = c.plan.composer else { return }
+    c.dock.plan.controls[b.control].text_options.lists = true
+    c.plan.list = .Some(move l.plan)
+}
+
+/// A list over the composer for what is being typed, such as names after an "@" or commands after a "/". While it has rows Up
+/// and Down move in it, Return and Tab pick, and Escape closes it. Declare it after the composer.
+///
+/// ```blood
+/// c.on_typed { caret => .Typed(caret) }
+/// c.completion("names") { l =>
+///     for n in win.names { l.item(n.id, n.name, n.role, "person", .Pick(n.id.clone())) }
+///     l.keys(mut win.choice)
+///     l.on_close(.CloseNames)
+/// }
+/// ```
+@inline
+pub fn Chat.completion<Msg>(mut c: Chat<Msg>, id: str, body: (mut ChatChoices<Msg>) -> () from { body }) {
+    let l = ui_chat_begin_choices(c, id)
+    body(mut l)
+    ui_chat_end_choices(mut c, move l)
+}

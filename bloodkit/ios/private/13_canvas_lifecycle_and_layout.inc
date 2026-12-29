@@ -64,6 +64,18 @@ static void bk_ios_release_scopes(uint64_t handle);
     return text;
 }
 
+/// Whether a finger at `pt` drags something in the drawing (`cv.drag_region`), and not a button on top of that.
+- (BOOL)dragsAtPoint:(CGPoint)pt {
+    BOOL drags = NO;
+    for (size_t i = 0; i < _axNodeCount; i++) {
+        const BkAxNode *n = &_axNodes[i];
+        if (!CGRectContainsPoint(CGRectMake(n->x, n->y, n->w, n->h), pt)) continue;
+        if (n->flags & BK_AX_FLAG_DRAGS) drags = YES;
+        else if (n->role == 1u) drags = NO;
+    }
+    return drags;
+}
+
 - (void)onTextSelectPress:(UILongPressGestureRecognizer *)gr {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot) return;
@@ -74,6 +86,9 @@ static void bk_ios_release_scopes(uint64_t handle);
     else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) ev.a = 3u;
     else return;
     if (ev.a == 1u) [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+    // As when text of UIKit's is selected, a field that is typed in gives the keyboard up, or no menu would open. Not while the
+    // finger is down: the page moves along with the keyboard.
+    if (ev.a == 3u && [self hasEditingResponder]) [self.window endEditing:YES];
     bk_slot_push_event(slot, ev);
     [self requestDisplayLinkWake:YES];
 }

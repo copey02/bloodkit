@@ -34,6 +34,7 @@
 /// Tells the manager about every slide, also one that AppKit's own toolbar buttons and menu items start.
 @interface BKMacSplitVC : NSSplitViewController
 @property (nonatomic, weak) BKMacHostedSplitManager *splitMgr;
+- (void)turnInspector;
 @end
 
 @implementation BKMacSplitVC
@@ -41,9 +42,10 @@
     [self.splitMgr slide:^{ [super toggleSidebar:sender]; }];
 }
 - (IBAction)toggleInspector:(id)sender {
-    [self.splitMgr holdInspectorWidth];
-    [self.splitMgr slide:^{ [super toggleInspector:sender]; }];
+    (void)sender;
+    [self.splitMgr toggleInspector];
 }
+- (void)turnInspector { [super toggleInspector:nil]; }
 @end
 
 @implementation BKMacHostedSplitManager {
@@ -63,8 +65,11 @@
     double _lastMotionTime;
     int _slides;             // running, each ends in its completion handler
     double _slideDeadline;   // in case one never does
+    BOOL _restWaits;         // all have ended, and `inspectorCameToRest` is next
     BOOL _paneChangeWaits;   // a pane is to come or go once the slide has ended
     BOOL _inspectorWanted;   // open or hidden, for an inspector that is not there yet
+    int _inspectorGoal;      // what was asked for last, while a slide runs: 1 open, -1 hidden, 0 for nothing
+    int _inspectorTries;     // how often it may still be turned again to get there
     float _sidebarW, _inspectorW;          // as the person left them, 0 when not known
     CGFloat _inspectorLeast;               // the inspector's own least width, while it is held at `_inspectorW`
     float _sidebarInitW, _inspectorInitW;  // the app's widths at that time
@@ -99,6 +104,7 @@
     _splitVC = nil;
     _rootVC = nil;
     _slides = 0;
+    _inspectorGoal = 0;
     _inspectorLeast = 0.0;
     _paneChangeWaits = NO;
 }
@@ -117,10 +123,51 @@
     } completionHandler:^{
         BKMacHostedSplitManager *me = weakSelf;
         if (!me || me->_slides == 0) return;
-        me->_slides--;
-        if (me->_slides == 0) [me letGoOfInspectorWidth];
-        if (me->_slides == 0 && me->_paneChangeWaits) [me->_canvas requestDisplayLinkWake:YES];
+        if (--me->_slides > 0) return;
+        me->_restWaits = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf inspectorCameToRest]; });
     }];
+}
+
+/// Whether the inspector is open, or will be when it has come to rest.
+- (BOOL)inspectorOpen {
+    if (_inspectorGoal != 0 && [self isSliding]) return _inspectorGoal > 0;
+    return !_inspectorItem.isCollapsed;
+}
+
+/// Opens or hides the inspector, also in the middle of a slide. `isCollapsed` says what AppKit's last slide set out to do, and
+/// that isn't always what comes of it: a turn in the last frame of a slide is undone as that slide reports its end, and the next
+/// press would then go the wrong way. So what was asked for is kept until all slides have ended.
+- (void)bringInspector:(BOOL)open {
+    _inspectorGoal = open ? 1 : -1;
+    _inspectorTries = 3;
+    [self turnInspector];
+    if (![self isSliding]) _inspectorGoal = 0;
+}
+
+- (void)turnInspector {
+    if (!_inspectorItem || _inspectorItem.isCollapsed == (_inspectorGoal < 0)) return;
+    [self holdInspectorWidth];
+    if (@available(macOS 14.0, *)) {
+        [self slide:^{ [self->_splitVC turnInspector]; }];
+    } else {
+        [self slide:^{ self->_inspectorItem.animator.collapsed = !self->_inspectorItem.isCollapsed; }];
+    }
+}
+
+/// The last slide has ended, and AppKit is done with it: what it does at the end of one would undo a turn made there. The width
+/// is only let go of now, as that moves the divider.
+- (void)inspectorCameToRest {
+    _restWaits = NO;
+    if (_slides > 0) return; // turned again since, and that slide comes here too
+    if (_inspectorGoal != 0 && _inspectorTries > 0 && _inspectorItem && _inspectorItem.isCollapsed == (_inspectorGoal > 0)) {
+        _inspectorTries--;
+        [self turnInspector];
+        if (_slides > 0) return;
+    }
+    _inspectorGoal = 0;
+    [self letGoOfInspectorWidth];
+    if (_paneChangeWaits) [_canvas requestDisplayLinkWake:YES];
 }
 
 /// AppKit forgets how wide an inspector was when it is turned round on its way in, and opens it as narrow as may be the next
@@ -145,7 +192,7 @@
     [sv setPosition:sv.bounds.size.width - held ofDividerAtIndex:(NSInteger)[_splitVC.splitViewItems indexOfObject:_inspectorItem] - 1];
 }
 
-- (BOOL)isSliding { return _slides > 0 && CACurrentMediaTime() < _slideDeadline; }
+- (BOOL)isSliding { return (_slides > 0 || _restWaits) && CACurrentMediaTime() < _slideDeadline; }
 
 - (void)onSplitGeometryChanged:(NSNotification *)note {
     (void)note;
@@ -484,7 +531,7 @@
     outLayout->sidebar_visible = sbVis ? 1u : 0u;
     outLayout->inspector_visible = inVis ? 1u : 0u;
     outLayout->sidebar_collapsed = (_sidebarItem && _sidebarItem.isCollapsed) ? 1u : 0u;
-    outLayout->inspector_collapsed = (_inspectorItem ? _inspectorItem.isCollapsed : !_inspectorWanted) ? 1u : 0u;
+    outLayout->inspector_collapsed = (_inspectorItem ? !self.inspectorOpen : !_inspectorWanted) ? 1u : 0u;
     outLayout->animating = [self isAnimating] ? 1u : 0u;
 
     outLayout->sidebar_x = (float)sbR.origin.x;
@@ -514,11 +561,7 @@
 
 - (void)toggleInspector {
     if (!_active || !_splitVC || !_inspectorItem) return;
-    if (@available(macOS 14.0, *)) {
-        [_splitVC toggleInspector:nil];
-    } else {
-        [self slide:^{ self->_inspectorItem.animator.collapsed = !self->_inspectorItem.isCollapsed; }];
-    }
+    [self bringInspector:!self.inspectorOpen];
 }
 
 - (void)setOpenSidebar:(int32_t)sidebarOpen inspector:(int32_t)inspectorOpen animated:(BOOL)animated {
@@ -536,18 +579,15 @@
         }
     }
     if (_inspectorItem && inspectorOpen >= 0) {
-        BOOL wantCol = (inspectorOpen == 0);
-        if (_inspectorItem.isCollapsed != wantCol) {
+        BOOL open = (inspectorOpen != 0);
+        if (self.inspectorOpen != open) {
             _lastMotionTime = CACurrentMediaTime();
             if (_canvas) [_canvas requestDisplayLinkWake:YES];
             if (animated) {
-                if (@available(macOS 14.0, *)) {
-                    [_splitVC toggleInspector:nil];
-                } else {
-                    [self slide:^{ self->_inspectorItem.animator.collapsed = wantCol; }];
-                }
+                [self bringInspector:open];
             } else {
-                _inspectorItem.collapsed = wantCol;
+                _inspectorItem.collapsed = !open;
+                if ([self isSliding]) { _inspectorGoal = open ? 1 : -1; _inspectorTries = 1; }
             }
         }
     }

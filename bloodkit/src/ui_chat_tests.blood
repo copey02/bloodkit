@@ -1,0 +1,939 @@
+/// `Page.chat`: what a conversation is planned as, how it stays at its end, and all of it in headless windows of both platforms.
+/// Nothing here copies: scripts/test-v080-chat-and-cards.sh does that, with a pasteboard of its own.
+namespace bloodkit
+
+priv struct ChatData {
+    draft: str = ""
+    find: RichFind = RichFind {}
+    finding: bool = false
+    choice: ChatCompletion = ChatCompletion {}
+    names: bool = false
+    web: bool = false
+    step: bool = false
+    busy: bool = false
+    files: u64 = 0u64
+    queued: u64 = 0u64
+    status: str = ""
+    asks: u64 = 0u64
+    answer: str = ""
+    /// How many turns there are, and the text of the answer that is still being written
+    turns: u64 = 6u64
+    live: str = ""
+    older: u64 = 0u64
+    empty: bool = false
+    said: Vec<str> = Vec.new()
+}
+
+priv const CHAT_ANSWER: str = "Here is what I found. The **parser** reads each line once, and keeps [its notes](https://example.com/notes) for the next pass.\n\n- One line for each item\n- Another with a needle in it\n\n```swift\nlet total = lines.count\nprint(total)\n```\n\nThat is all of it."
+priv const CHAT_PATCH: str = "diff --git a/src/app.swift b/src/app.swift\n--- a/src/app.swift\n+++ b/src/app.swift\n@@ -1,3 +1,3 @@\n import Foundation\n-let limit = 10\n+let limit = 20\n print(limit)\n"
+
+priv fn chat_draw(mut data: ChatData, mut win: bool, mut app: App<str>) {
+    app.title("Chat")
+    app.page("home", "Chat") { p => chat_page(mut data, mut p) }
+}
+
+priv fn chat_page(mut data: ChatData, mut p: Page<str>) {
+    p.chat("chat") { c =>
+        chat_items(mut data, mut c)
+        c.on_link { url => "link ${url}" }
+        c.empty_state("bubble.left", "Nothing said yet", "Write the first message below.")
+        c.find(mut data.find, mut data.finding)
+        if data.status.len() > 0u64 { c.status_action("pencil", data.status, "Cancel", "cancel") }
+        for i in 0..data.queued {
+            c.queued("q${i}", "Waiting message ${i}, which is long enough to be cut off at the end of its row") { q =>
+                q.edit("edit ${i}")
+                q.remove("unqueue ${i}")
+                q.send_now("now ${i}")
+            }
+        }
+        if data.asks == 1u64 {
+            c.prompt("allow", "Run `rm -rf build` in the project folder?") { q =>
+                q.detail("It can't be undone.")
+                q.choice_ex("yes", "Run it", "And ask again next time", .Primary, "allow")
+                q.choice("always", "Always run it", "always")
+                q.choice_ex("no", "Don't run it", "", .Destructive, "deny")
+            }
+        } else if data.asks == 2u64 {
+            c.prompt("name", "What should the branch be called?") { q =>
+                q.answer("name", mut data.answer, "fix/parser", "answer")
+                q.dismiss("Skip", "skip")
+            }
+        } else if data.asks == 3u64 {
+            c.prompt("key", "Password for the server") { q => q.secret("key", mut data.answer, "Password", "answer") }
+        }
+        c.composer("draft", "send") { b =>
+            b.text(mut data.draft, "Ask anything")
+            for i in 0..data.files { b.attachment("f${i}", "notes-${i}.txt", "doc", "detach ${i}") }
+            b.button("add", "plus", "Add files", "add")
+            b.menu("model", "", "Fast") { m =>
+                m.option("Fast", true, "fast")
+                m.option("Careful", false, "careful")
+            }
+            b.switch("web", "Web", mut data.web)
+            b.stop(data.busy, "stop")
+            b.alternate("Queue", "queue")
+        }
+        c.on_typed { caret => "typed ${caret}" }
+        c.completion("names") { l =>
+            if data.names {
+                l.heading("People")
+                l.item("ada", "Ada", "Engineer", "person", "pick ada")
+                l.item("bob", "Bob", "Designer", "person", "pick bob")
+                l.heading("Files")
+                for i in 0u64..20u64 { l.item("file${i}", "file-${i}.swift", "src", "doc", "pick ${i}") }
+            }
+            l.keys(mut data.choice)
+            l.on_close("close")
+        }
+    }
+}
+
+priv fn chat_items(mut data: ChatData, mut c: Chat<str>) {
+    if data.empty { return }
+    for i in 0..data.older { c.assistant("older${i}", "An older answer, number ${i}.") }
+    c.divider("start", "Today")
+    for i in 0..data.turns {
+        c.user("ask${i}", if i % 2u64 == 0u64 { "Question ${i}" } else { "Question ${i}, which goes on for a while so that it needs more than one line in its bubble, however wide the window is made by the person who asks it." })
+        c.context_action("Edit", "pencil", .Plain, "edit ask${i}")
+        c.assistant("reply${i}", CHAT_ANSWER)
+        c.action("again${i}", "Try again", "arrow.clockwise", "again ${i}")
+        c.context_action("Branch", "arrow.triangle.branch", .Plain, "branch ${i}")
+        c.context_action("Delete", "trash", .Destructive, "delete ${i}")
+    }
+    c.aside("aside", "Thinking about which of the *two* files to change first.")
+    c.step("run", "Edited app.swift", ChatStepOptions.new().with_symbol("pencil").with_detail("1 file").with_status("Done", .Green)) { s =>
+        if s.expanded(mut data.step) {
+            s.markdown("run-text", "Raised the limit.")
+            s.diff("run-diff", CHAT_PATCH)
+            s.code("run-out", "sh", "swift test\nTest passed")
+        }
+    }
+    c.context_action("Copy command", "doc.on.doc", .Plain, "copy command")
+    c.error("err", "The connection was lost. It is tried again in a moment.")
+    c.note("note", "The model was changed to Careful.")
+    c.thumbnails("pics", .User) { t => for i in 0u64..3u64 { t.picture("pic${i}", "/nowhere/${i}.png", "Picture ${i}", "show ${i}") } }
+    c.picture("wide", "/nowhere/wide.png", "A wide picture", 160.0, "show wide")
+    c.divider("sum", "Conversation summarized")
+    if data.live.len() > 0u64 { c.message("live", .Assistant, data.live, ChatMessageOptions.new().with_streaming(true)) }
+    if data.busy { c.working("busy", "Working") }
+}
+
+priv fn chat_on(mut data: ChatData, mut win: bool, move msg: str, mut fx: Effects<str>) { data.said.push(move msg) }
+
+priv struct ChatMac {
+    rt: UiWindowRuntime
+    app: AppController
+    q: UiMsgQueue<str>
+    data: ChatData
+    sent: Vec<str> = Vec.new()
+}
+
+priv fn chat_mac(move data: ChatData, w: f32 = 800.0, h: f32 = 600.0) -> ChatMac needs { BkHost } {
+    let m = ChatMac {
+        rt: UiWindowRuntime.new("Chat", "dev.bloodkit.chat"), app: AppController.create(WindowConfig.headless("Chat", w, h)),
+        q: UiMsgQueue.new<str>(), data: move data,
+    }
+    for _ in 0..4 { chat_mac_frame(mut m, []) }
+    m
+}
+
+priv fn chat_plan(mut rt: UiWindowRuntime, mut data: ChatData, mut sent: Vec<str>, move inp: UiFrameInputs) -> (UiPlan, bool) {
+    let app = App.new<str>(move inp)
+    std.mem.swap(mut app.rich, mut rt.rich_cache)
+    let win = false
+    chat_draw(mut data, mut win, mut app)
+    ui_rich_keep(mut rt, mut app.rich)
+    for m in app.emitted { sent.push(m.clone()) }
+    (app.plan.clone(), app.binding_changed)
+}
+
+/// One tick of the window: its events, `draw`, and the frame.
+priv fn chat_mac_frame(mut m: ChatMac, evs: [Event]) needs { BkHost } {
+    let out: Vec<Event> = Vec.new()
+    for ev in evs {
+        let e = ev
+        e.d = m.app.win.handle.to_u32()
+        out.push(e)
+    }
+    m.rt.needs_settle = false
+    m.rt.last_now_s = m.rt.last_now_s + 0.016
+    let inp = ui_ingest_events(mut m.rt, mut m.q, mut m.app, out.view_of(), false)
+    ui_canvas_begin_frame(mut m.rt)
+    let (plan, again) = chat_plan(mut m.rt, mut m.data, mut m.sent, inp.clone())
+    let _ = again
+    for _ in 0..3 {
+        plan = chat_plan(mut m.rt, mut m.data, mut m.sent, ui_inputs_again(inp, mut m.rt)).0
+        if !ui_mac_canvases_ask(mut m.rt, mut m.app.win, plan, false) { break }
+    }
+    let _ = ui_render_mac(mut m.rt, mut m.app.win, mut m.app.ctx, plan, false)
+    m.rt.last_plan = move plan
+}
+
+priv struct ChatIos {
+    rt: UiWindowRuntime
+    host: IOSHostState
+    q: UiMsgQueue<str>
+    data: ChatData
+    sent: Vec<str> = Vec.new()
+    look: UiAuditProfile
+    keyboard: f32 = 0.0
+}
+
+/// An iPhone, or what else is in the profiles of the audit.
+priv fn chat_look(name: str) -> UiAuditProfile {
+    for p in ui_audit_profiles_with(UiAuditOptions { rtl: true, hc: true, ax5: false }) { if p.name == name { return p.clone() } }
+    assert(false)
+    ui_audit_profiles()[0].clone()
+}
+
+priv fn chat_ios(move data: ChatData, look: str = "iphone/light", height: f32 = 0.0) -> ChatIos needs { BkHost } {
+    let p = chat_look(look)
+    if height > 0.0 { p.height = height }
+    let m = ChatIos {
+        rt: UiWindowRuntime.new("Chat", "dev.bloodkit.chat"), host: IOSHostState.from_window(window_create(WindowConfig.headless("Chat", p.width, p.height))),
+        q: UiMsgQueue.new<str>(), data: move data, look: move p,
+    }
+    m.rt.platform = PLATFORM_IOS
+    m.host.platform = PLATFORM_IOS
+    for _ in 0..4 { chat_ios_frame(mut m, []) }
+    m
+}
+
+/// UIKit gives a headless window no page to draw on, so the page is drawn here as `ui_render_ios` draws it.
+priv fn chat_ios_frame(mut m: ChatIos, evs: [Event]) needs { BkHost } {
+    m.rt.needs_settle = false
+    m.rt.last_now_s = m.rt.last_now_s + 0.016
+    let inp = ui_ingest_events_ios(mut m.rt, mut m.q, m.host, evs)
+    let seen = ui_audit_inputs(m.look)
+    inp.platform = PLATFORM_IOS
+    inp.is_light_mode = seen.is_light_mode
+    inp.dynamic_type_scale = seen.dynamic_type_scale
+    inp.is_rtl = seen.is_rtl
+    inp.layout_right_to_left = seen.is_rtl
+    let plan = chat_plan(mut m.rt, mut m.data, mut m.sent, inp.clone()).0
+    plan = chat_plan(mut m.rt, mut m.data, mut m.sent, ui_inputs_again(inp, mut m.rt)).0
+    let p = m.look.clone()
+    audit_begin_ios(mut m.host, p, plan, p.width, p.insets)
+    m.host.ctx.viewport.h = p.height
+    m.host.ctx.surface_keyboard_h = m.keyboard
+    m.rt.row_contexts.clear()
+    m.rt.menu_anchors.clear()
+    ui_rich_begin(mut m.rt)
+    let _ = ui_ios_draw_page_surface(mut m.rt, mut m.host, plan.destinations[0].root_page, false)
+    ui_rich_finish(mut m.rt, mut m.host.ctx)
+    m.rt.last_plan = move plan
+}
+
+priv fn chat_faults(report: UiAuditReport) -> str {
+    let out = ""
+    for f in report.findings { if f.severity == "error" { out.push("${f.rule} ${f.profile} ${f.id}: ${f.detail} [${f.x} ${f.y} ${f.w} ${f.h}]\n") } }
+    out
+}
+
+/// The states of a chat that look different, small enough to be laid out many times.
+priv fn chat_state(state: u64) -> ChatData {
+    let d = ChatData {}
+    d.turns = 1u64
+    if state == 1 { d.draft = "Something"; d.files = 2u64; d.queued = 7u64; d.status = "Editing your message"; d.busy = true; d.live = "Still **writing"; d.step = true }
+    if state == 2 { d.finding = true; d.find.query = "needle"; d.names = true }
+    if state == 3 { d.asks = 1u64; d.empty = true }
+    if state == 4 { d.asks = 2u64 }
+    if state == 5 { d.asks = 3u64; d.answer = "secret words"; d.empty = true }
+    d
+}
+
+test "chat: the harness finds nothing wrong with any state, with and without stress" {
+    provide { BkHost } {
+        // All of them are too much for the VM, which has no clock
+        assert(host_time_seconds() > 0.0)
+        for state in 0u64..6u64 {
+            let h = UiTestHarness.new(chat_draw, chat_on, chat_state(state), false)
+            h.start()
+            h.assert_audit_clean(UiAuditOptions {})
+            h.assert_audit_clean(UiAuditOptions { rtl: true, hc: true, dwc: true, ax5: true, pseudo_double: true })
+        }
+    }
+}
+
+@tag("vm")
+test "chat: the harness finds nothing wrong on the VM either" {
+    let h = UiTestHarness.new(chat_draw, chat_on, chat_state(3u64), false)
+    h.start()
+    h.assert_audit_clean(UiAuditOptions {})
+}
+
+@tag("vm")
+test "chat: the harness finds nothing wrong on the VM either, from right to left at the largest text size" {
+    let h = UiTestHarness.new(chat_draw, chat_on, chat_state(3u64), false)
+    h.start()
+    h.assert_audit_clean(UiAuditOptions { rtl: true, hc: true, dwc: true, ax5: true })
+}
+
+test "chat: the drawn audit of every screen finds nothing wrong" {
+    provide { BkHost } {
+        let faults = chat_faults(ui_audit_app({ => chat_state(0u64) }, { => false }, chat_draw, chat_on))
+        faults.push(chat_faults(ui_audit_app({ => chat_state(1u64) }, { => false }, chat_draw, chat_on)))
+        faults.push(chat_faults(ui_audit_app({ => chat_state(2u64) }, { => false }, chat_draw, chat_on)))
+        faults.push(chat_faults(ui_audit_app({ => chat_state(3u64) }, { => false }, chat_draw, chat_on)))
+        faults.push(chat_faults(ui_audit_app({ => chat_state(4u64) }, { => false }, chat_draw, chat_on)))
+        if faults.len() > 0u64 { std.test.fail_msg(faults) }
+    }
+}
+
+// --- What is planned ---
+
+priv fn chat_harness(move d: ChatData) -> UiTestHarness<ChatData, bool, str> {
+    let h = UiTestHarness.new(chat_draw, chat_on, move d, false)
+    h.start()
+    h
+}
+
+priv fn chat_of(h: UiTestHarness<ChatData, bool, str>) -> UiChatPlan { h.plan.destinations[0].root_page.chats[0].clone() }
+priv fn chat_joined(parts: [str], by: str) -> str {
+    let out = ""
+    for i in 0..parts.len() { if i > 0u64 { out.push(by) }; out.push(parts[i]) }
+    out
+}
+
+/// What the app was told since the last call.
+priv fn chat_said(mut h: UiTestHarness<ChatData, bool, str>) -> str { chat_joined(std.mem.take(mut h.data.said).view_of(), "|") }
+
+priv fn chat_typed(id: str, text: str, submitted: bool, flags: u32 = 0u32, caret: i64 = -1i64) -> UiFrameInputs {
+    let inp = UiFrameInputs.empty()
+    inp.text_evs.push(UiTextInputEv { id_hash: fnv1a_u32(id), text: text.clone(), submitted, edit_rev: 1u32, flags, caret })
+    inp
+}
+
+priv fn chat_key(id: str, key: str) -> UiFrameInputs {
+    let inp = UiFrameInputs.empty()
+    inp.list_key = .Some(UiListKey { id_hash: fnv1a_u32(id), key: key.clone() })
+    inp
+}
+
+@tag("vm")
+test "chat: every kind of item has its place, one below the other" {
+    let d = chat_state(1u64)
+    let h = chat_harness(move d)
+    let c = chat_of(h)
+    let kinds: Vec<u32> = Vec.new()
+    let ids: Vec<str> = Vec.new()
+    let end: f64 = 0.0
+    for item in c.items.view_of() {
+        kinds.push(item.kind)
+        ids.push(item.id.clone())
+        assert(item.y >= end && item.h > 0.0)
+        end = item.y + item.h.to_f64()
+    }
+    assert(c.height > end)
+    assert(chat_joined(ids.view_of(), " ") == "start ask0 reply0 aside run err note pics wide sum live busy")
+    assert(kinds == [UI_CHAT_DIVIDER, UI_CHAT_BUBBLE, UI_CHAT_ANSWER, UI_CHAT_ASIDE, UI_CHAT_STEP, UI_CHAT_ERROR, UI_CHAT_NOTE, UI_CHAT_PICTURES, UI_CHAT_PICTURES, UI_CHAT_DIVIDER, UI_CHAT_ANSWER, UI_CHAT_WORKING].to_vec())
+    // The open step has its row and three blocks, and the last item of all shows that work goes on
+    assert(c.items[4].parts.len() == 4u64 && c.items[4].actions.len() == 1u64 && c.items[11].pulse is .Some(_))
+    assert(c.items[7].pictures.len() == 3u64 && !c.items[7].pictures[0].whole && c.items[8].pictures.len() == 1u64 && c.items[8].pictures[0].whole)
+    let log = h.plan.destinations[0].root_page.form_sections[c.log].controls.clone()
+    assert(log[c.items[0].parts[0].control].label == "Today")
+    assert(log[c.items[5].parts[0].control].label == "Error: The connection was lost. It is tried again in a moment.")
+    // What is still being written has its bold words closed
+    assert(log[c.items[10].parts[0].control].rich.text == "Still writing")
+}
+
+@tag("vm")
+test "chat: a click on a picture, a button, an item of a menu and a row of the composer reaches the app" {
+    let d = chat_state(1u64)
+    let h = chat_harness(move d)
+    for id in ["pic1", "wide", "again0", "add"] { h.assert_has_control(id); h.tap(id) }
+    assert(chat_said(mut h) == "show 1|show wide|again 0|add")
+    h.tap(chat_part_id("f1", "remove"))
+    h.tap(chat_part_id("q0", "edit"))
+    h.tap(chat_part_id("q2", "remove"))
+    h.tap(chat_part_id("q1", "send"))
+    h.tap(chat_part_id("chat", "status"))
+    h.tap(chat_part_id("draft", "stop"))
+    assert(chat_said(mut h) == "detach 1|edit 0|unqueue 2|now 1|cancel|stop")
+    // The menus: of an answer, of a step, of the model and of the send button
+    let c = chat_of(h)
+    let picks: Vec<u32> = Vec.new()
+    for a in c.items[2].actions.view_of() { picks.push(a.menu_id) }
+    assert(c.items[2].actions[1].title == "Delete" && c.items[2].actions[1].role is .Destructive)
+    picks.push(c.items[4].actions[0].menu_id)
+    let b = c.composer ?? UiChatComposerPlan {}
+    picks.push(b.menus[0].options[1].item_id)
+    picks.push(b.alternate[0].menu_id)
+    for id in picks.view_of() {
+        let inp = UiFrameInputs.empty()
+        inp.menu_action_id = id
+        h.frame(move inp)
+    }
+    assert(chat_said(mut h) == "branch 0|delete 0|copy command|careful|queue")
+    let link = UiFrameInputs.empty()
+    link.clicked_id = rich_link_id("reply0", 0u64)
+    h.frame(move link)
+    assert(chat_said(mut h) == "link https://example.com/notes")
+}
+
+@tag("vm")
+test "chat: things flow into lines, from either side" {
+    let flow = ui_chat_flow([60.0f32, 60.0, 60.0], 10.0, 135.0, false)
+    assert(flow == [(0.0f32, 0u64), (70.0, 0u64), (0.0, 1u64)].to_vec())
+    let trailing = ui_chat_flow([60.0f32, 60.0, 60.0], 10.0, 135.0, true)
+    assert(trailing == [(5.0f32, 0u64), (75.0, 0u64), (75.0, 1u64)].to_vec())
+    // One that is too wide stands alone
+    let wide = ui_chat_flow([500.0f32, 20.0], 4.0, 100.0, false)
+    assert(wide[0] == (0.0f32, 0u64) && wide[1] == (0.0f32, 1u64))
+    assert(ui_chat_flow([], 4.0, 100.0, false).len() == 0u64)
+}
+
+@tag("vm")
+test "chat: line breaks stay as they were typed, and code keeps its own" {
+    assert(ui_chat_keep_lines("one line") == "one line")
+    assert(ui_chat_keep_lines("one\ntwo\n\nthree") == "one  \ntwo  \n\nthree")
+    assert(ui_chat_keep_lines("a\n```\nx\ny\n```\nb") == "a  \n```\nx\ny\n```\nb")
+}
+
+@tag("vm")
+test "chat: letters grow with the text size until a long word fills the column" {
+    assert(ui_chat_scale(1.0, 100.0) == 1.0 && ui_chat_scale(1.3, 361.0) == 1.3)
+    assert(ui_chat_scale(3.1, 167.0) < 1.4 && ui_chat_scale(3.1, 361.0) > 2.8 && ui_chat_scale(3.1, 720.0) == 3.1)
+}
+
+// --- Staying at the end ---
+
+priv fn chat_rows(ids: [str], h: f32 = 100.0) -> Vec<UiChatItemPlan> {
+    let out: Vec<UiChatItemPlan> = Vec.new()
+    for i in 0..ids.len() { out.push(UiChatItemPlan { id: ids[i].clone(), y: i.to_f64() * h.to_f64(), h }) }
+    out
+}
+
+/// One frame of a page that is 200 points high.
+priv fn chat_step(mut st: UiChatRt, items: Vec<UiChatItemPlan>, live: f64, grabbed: bool = false, away: bool = false, width: f32 = 400.0, now: f64 = 0.0) -> Option<f64> {
+    let total: f64 = 0.0
+    for item in items.view_of() { total = item.y + item.h.to_f64() }
+    ui_chat_settle(mut st, items.view_of(), live, grabbed, away, total, 200.0, width, now)
+}
+
+@tag("vm")
+test "chat: the page follows new text until the user scrolls up, and again once they are back" {
+    let st = UiChatRt {}
+    let five = chat_rows(["a", "b", "c", "d", "e"])
+    assert(chat_step(mut st, five, 0.0) == .Some(300.0))      // it opens at its end
+    assert(chat_step(mut st, five, 300.0) == .None && st.follow)
+    let six = chat_rows(["a", "b", "c", "d", "e", "f"])
+    assert(chat_step(mut st, six, 300.0) == .Some(400.0))     // a new message
+    assert(chat_step(mut st, six, 350.0) == .None && !st.follow)  // scrolled up a little
+    let seven = chat_rows(["a", "b", "c", "d", "e", "f", "g"])
+    assert(chat_step(mut st, seven, 350.0) == .None)          // and another message leaves that alone
+    assert(chat_step(mut st, seven, 420.0) == .None && !st.follow)
+    assert(chat_step(mut st, seven, 495.0) == .Some(500.0) && st.follow)  // back at the end
+    assert(chat_step(mut st, seven, 500.0) == .None)
+    // A finger that holds the page isn't pulled away from it
+    let eight = chat_rows(["a", "b", "c", "d", "e", "f", "g", "h"])
+    assert(chat_step(mut st, eight, 500.0, true) == .None && st.follow)
+    assert(chat_step(mut st, eight, 500.0) == .Some(600.0))
+}
+
+@tag("vm")
+test "chat: a page that got shorter is still at its end, and one that fits has no other place" {
+    let st = UiChatRt {}
+    let _ = chat_step(mut st, chat_rows(["a", "b", "c", "d", "e"]), 0.0)
+    // The scroll view has moved for the lower content by itself
+    assert(chat_step(mut st, chat_rows(["a", "b", "c"]), 100.0) == .None && st.follow)
+    assert(chat_step(mut st, chat_rows(["a"]), 0.0) == .None && st.follow)
+    assert(chat_step(mut st, chat_rows(["a", "b", "c", "d"]), 0.0) == .Some(200.0) && st.follow)
+}
+
+@tag("vm")
+test "chat: what is read stays in its place when older messages come, or the window gets another width" {
+    let st = UiChatRt {}
+    let rows = chat_rows(["a", "b", "c", "d", "e", "f"])
+    let _ = chat_step(mut st, rows, 0.0)
+    assert(chat_step(mut st, rows, 150.0) == .None && !st.follow)
+    // Two older ones above: "b" is 200 points lower
+    let more = chat_rows(["x", "y", "a", "b", "c", "d", "e", "f"])
+    assert(chat_step(mut st, more, 150.0) == .Some(350.0))
+    // Twice as high in a narrow window: the middle of "b" is still at the top
+    assert(chat_step(mut st, chat_rows(["x", "y", "a", "b", "c", "d", "e", "f"], 200.0), 350.0, false, false, 200.0) == .Some(700.0))
+    // The message at the top is gone: the next one counts
+    let st2 = UiChatRt {}
+    let _ = chat_step(mut st2, rows, 0.0)
+    let _ = chat_step(mut st2, rows, 150.0)
+    assert(chat_step(mut st2, chat_rows(["a", "c", "d", "e", "f"]), 150.0) == .Some(50.0))
+}
+
+@tag("vm")
+test "chat: a step opens downwards, a search takes the page away, and another conversation opens at its end" {
+    let st = UiChatRt {}
+    let rows = chat_rows(["a", "b", "c", "d"])
+    let _ = chat_step(mut st, rows, 0.0)
+    // The row of "d" was pressed: it stays under the pointer
+    st.held = true
+    assert(chat_step(mut st, chat_rows(["a", "b", "c", "d", "e", "f"]), 200.0) == .None && !st.follow)
+    let _ = chat_step(mut st, chat_rows(["a", "b", "c", "d", "e", "f"]), 400.0)
+    assert(st.follow)
+    assert(chat_step(mut st, chat_rows(["a", "b", "c", "d", "e", "f"]), 100.0, false, true) == .None && !st.follow)
+    assert(chat_step(mut st, chat_rows(["p", "q", "r", "s"]), 100.0) == .Some(200.0) && st.follow)
+}
+
+@tag("vm")
+test "chat: the way back to the end is a glide that a scroll up interrupts" {
+    let st = UiChatRt {}
+    let rows = chat_rows(["a", "b", "c", "d", "e", "f", "g", "h"])
+    let _ = chat_step(mut st, rows, 0.0)
+    let _ = chat_step(mut st, rows, 100.0)
+    st.follow = true
+    st.glide_until = 1.0
+    assert(chat_step(mut st, rows, 200.0, false, false, 400.0, 0.1) == .None && st.glide_until == 1.0)
+    assert(chat_step(mut st, rows, 150.0, false, false, 400.0, 0.2) == .None && st.glide_until == 0.0 && !st.follow)
+    st.follow = true
+    st.glide_until = 1.0
+    st.at = 150.0
+    // It didn't get there in time
+    assert(chat_step(mut st, rows, 300.0, false, false, 400.0, 1.1) == .Some(600.0) && st.glide_until == 0.0)
+}
+
+// --- The composer ---
+
+@tag("vm")
+test "chat: the composer sends what is written, and only if there is something" {
+    let h = chat_harness(chat_state(3u64))
+    h.tap(chat_part_id("draft", "send"))
+    h.frame(chat_typed("draft", "  ", true))
+    assert(chat_said(mut h) == "")
+    h.frame(chat_typed("draft", "Hello @a", false, 0u32, 8i64))
+    assert(h.data.draft == "Hello @a" && chat_said(mut h) == "typed 8")
+    h.tap(chat_part_id("draft", "send"))
+    h.frame(chat_typed("draft", "Hello", true))
+    assert(chat_said(mut h) == "send|send")
+    // Option+Return is the second way
+    h.frame(chat_typed("draft", "Hello", true, UI_TEXT_EV_FLAG_ALTERNATE))
+    assert(chat_said(mut h) == "queue")
+    h.toggle("web", true)
+    assert(h.data.web)
+    let b = chat_of(h).composer ?? UiChatComposerPlan {}
+    assert(!b.send.disabled && b.stop is .None && b.tools.len() == 3u64)
+    // A file alone is enough
+    h.data.draft = ""
+    h.data.files = 1u64
+    h.frame(UiFrameInputs.empty())
+    h.tap(chat_part_id("draft", "send"))
+    assert(chat_said(mut h) == "send")
+}
+
+@tag("vm")
+test "chat: Return sends on the Mac and starts a line on a phone" {
+    let mac = chat_harness(chat_state(3u64))
+    let phone = UiTestHarness.new(chat_draw, chat_on, chat_state(3u64), false)
+    phone.platform = PLATFORM_IOS
+    phone.compact = true
+    phone.start()
+    for ios in [false, true] {
+        let c = if ios { chat_of(phone) } else { chat_of(mac) }
+        let page = if ios { phone.plan.destinations[0].root_page.clone() } else { mac.plan.destinations[0].root_page.clone() }
+        let field = page.form_sections[c.log + 1u64].controls[(c.composer ?? UiChatComposerPlan {}).control].clone()
+        assert(field.text_options.return_sends == !ios && field.text_options.bare && field.text_options.docked && field.text_options.alternate_return)
+        assert(!field.text_options.lists && field.placeholder == "Ask anything" && field.label == "Ask anything")
+    }
+}
+
+@tag("vm")
+test "chat: the list of completions takes the arrows, Return, Tab and Escape while it is open" {
+    let d = chat_state(3u64)
+    d.names = true
+    let h = chat_harness(move d)
+    let c = chat_of(h)
+    let l = c.list ?? UiChatListPlan {}
+    assert(l.items.len() == 22u64 && l.active == 0u64 && l.items[0].heading == "People" && l.items[1].heading == "" && l.items[2].heading == "Files")
+    let fields = h.plan.destinations[0].root_page.form_sections[c.log + 1u64].controls.clone()
+    let b = c.composer ?? UiChatComposerPlan {}
+    assert(fields[b.control].text_options.lists)
+    h.frame(chat_key("draft", "down"))
+    assert(h.data.choice.active == 1u64)
+    h.frame(chat_key("draft", "return"))
+    h.frame(chat_key("draft", "up"))
+    h.frame(chat_key("draft", "up"))
+    assert(h.data.choice.active == 21u64)
+    h.frame(chat_key("draft", "tab"))
+    h.frame(chat_key("draft", "down"))
+    h.tap("file3")
+    h.frame(chat_key("draft", "escape"))
+    assert(h.data.choice.active == 0u64 && chat_said(mut h) == "pick bob|pick 19|pick 3|close")
+    // Another list begins at its first row, and without rows there is none
+    h.frame(chat_key("draft", "down"))
+    h.data.names = false
+    h.frame(UiFrameInputs.empty())
+    assert(chat_of(h).list is .None && h.data.choice == ChatCompletion.new())
+}
+
+// --- Questions ---
+
+@tag("vm")
+test "chat: a question takes one of its answers, the user's own words, or a secret that stays out of the snapshot" {
+    let h = chat_harness(chat_state(3u64))
+    h.tap("always")
+    h.click("no")
+    assert(chat_said(mut h) == "always|deny")
+    let own = chat_harness(chat_state(4u64))
+    own.tap(chat_part_id("name", "answer"))
+    own.frame(chat_typed("name", "", true))
+    assert(chat_said(mut own) == "")
+    own.type_text("name", "fix/list")
+    own.tap(chat_part_id("name", "answer"))
+    own.frame(chat_typed("name", "fix/lists", true))
+    own.tap(chat_part_id("name", "dismiss"))
+    assert(own.data.answer == "fix/lists" && chat_said(mut own) == "answer|answer|skip")
+    let secret = chat_harness(chat_state(5u64))
+    let page = secret.plan.destinations[0].root_page.clone()
+    let q = page.chats[0].prompt ?? UiChatPromptPlan {}
+    assert(page.form_sections[1].controls[q.control ?? 99u64].secure)
+    let shot = plan_snapshot_json(plan_snapshot(secret.plan))
+    assert(!shot.contains("secret words") && shot.contains("Password for the server") && shot.contains("chat_composer"))
+}
+
+// --- Finding ---
+
+@tag("vm")
+test "chat: finding counts the matches, goes from one to the next, and Escape ends it" {
+    let d = chat_state(2u64)
+    d.names = false
+    d.turns = 2u64
+    let h = chat_harness(move d)
+    let f = chat_of(h).find ?? UiChatFindPlan {}
+    assert(f.status == "1 of 2" && !f.next.disabled)
+    h.tap(chat_part_id("chat", "next"))
+    assert(h.data.find.status() == "2 of 2")
+    h.frame(chat_key(chat_part_id("chat", "find"), "return"))
+    assert(h.data.find.status() == "1 of 2")
+    h.frame(chat_key(chat_part_id("chat", "find"), "up"))
+    assert(h.data.find.status() == "2 of 2")
+    h.type_text(chat_part_id("chat", "find"), "nowhere to be seen")
+    assert(h.data.find.status() == "No matches" && (chat_of(h).find ?? UiChatFindPlan {}).next.disabled)
+    h.frame(chat_key(chat_part_id("chat", "find"), "escape"))
+    assert(!h.data.finding && chat_of(h).find is .None)
+}
+
+@tag("vm")
+test "chat: the row of a step opens it, and what it shows is then found too" {
+    let d = chat_state(2u64)
+    d.names = false
+    d.find.query = "Test passed"
+    let h = chat_harness(move d)
+    assert(h.data.find.count == 0u64 && chat_of(h).items[4].parts.len() == 1u64)
+    h.tap(rich_header_id("run"))
+    assert(h.data.step && h.data.find.count == 1u64 && chat_of(h).items[4].parts.len() == 4u64)
+    h.tap(rich_header_id("run"))
+    assert(!h.data.step)
+}
+
+@tag("vm")
+test "chat: a copy button stands under a finished answer, and none under one that is being written" {
+    let app = App.for_test<str>()
+    app.page("home", "Home") { p =>
+        p.chat("chat") { c =>
+            c.assistant("done", "All **done**.")
+            c.message("live", .Assistant, "Not yet", ChatMessageOptions.new().with_streaming(true))
+            c.message("bare", .Assistant, "No button", ChatMessageOptions.new().with_copy_button(false).with_title("Reviewer").with_badge("Draft", .Orange).with_detail("2 min"))
+            c.user("mine", "My words")
+        }
+    }
+    let page = app.plan.destinations[0].root_page
+    let count: Vec<u64> = Vec.new()
+    for c in page.form_sections[0].controls { count.push(c.rich.buttons.len()) }
+    assert(count == [1u64, 0u64, 0u64, 0u64].to_vec())
+    assert(page.form_sections[0].controls[0].rich.buttons[0].value == "All **done**.")
+    let said = page.form_sections[0].controls[2].label.clone()
+    assert(said.contains("Reviewer") && said.contains("Draft") && said.contains("2 min") && said.contains("No button"))
+}
+
+// --- On screen ---
+
+/// Where the conversation is scrolled to.
+priv fn chat_scroll(rt: UiWindowRuntime) -> u64 {
+    for i in 0..rt.scrolls.len() { if rt.scrolls[i].id == rt.chats[0].key { return i } }
+    assert(false)
+    0u64
+}
+
+priv fn chat_offset(rt: UiWindowRuntime) -> f64 { ui_scroll_offset(rt, chat_scroll(rt)) }
+
+/// Scrolls as the wheel does: the scroll view is somewhere else when the next frame begins.
+priv fn chat_wheel(mut m: ChatMac, to: f64) needs { BkHost } {
+    let sc = chat_scroll(m.rt)
+    scroll_set_offset(mut m.rt.scrolls[sc].mac_y, to, false)
+    chat_mac_frame(mut m, [])
+}
+
+priv fn chat_end(m: ChatMac) -> f64 { ui_chat_most(m.rt.chats[0].total, m.rt.chats[0].view_h) }
+
+priv fn chat_find_hit(ctx: RenderContext, end: str) -> Option<HitRegion> {
+    for hr in ctx.hit_regions { if hr.id == end || hr.id.ends_with("\u{1f}${end}") { return .Some(hr.clone()) } }
+    .None
+}
+
+priv fn chat_hit(ctx: RenderContext, end: str) -> HitRegion needs { std.test.Asserts } {
+    if chat_find_hit(ctx, end) is .Some(hr) { return hr }
+    std.test.fail_msg("nothing to press is called ${end}")
+    ctx.hit_regions[0].clone()
+}
+
+priv fn chat_click(mut m: ChatMac, end: str) needs { BkHost, std.test.Asserts } {
+    let r = chat_hit(m.app.ctx, end).rect
+    let at = Point.new(rect_center_x(r), rect_center_y(r))
+    chat_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, at, 1u32), rt_event(EV_MOUSE_UP, at, 1u32)])
+}
+
+test "chat: new text is followed, a scroll up ends that, and the button leads back to the end" {
+    provide { BkHost } {
+        let m = chat_mac(ChatData {})
+        assert(chat_end(m) > 600.0 && (chat_offset(m.rt) - chat_end(m)).abs() < 1.0)
+        let jump = chat_part_id("chat", "jump")
+        assert(chat_find_hit(m.app.ctx, jump) is .None)
+        // An answer grows
+        for word in ["Once", "Once upon a time\n\nthere", "Once upon a time\n\nthere\n\nwas\n\na\n\nlong\n\nanswer"] {
+            m.data.live = word.clone()
+            chat_mac_frame(mut m, [])
+            assert((chat_offset(m.rt) - chat_end(m)).abs() < 1.0)
+        }
+        let up = chat_end(m) - 300.0
+        chat_wheel(mut m, up)
+        m.data.live.push("\n\nthat\n\ngoes\n\non")
+        chat_mac_frame(mut m, [])
+        assert((chat_offset(m.rt) - up).abs() < 1.0 && chat_end(m) - chat_offset(m.rt) > 350.0)
+        let pill = chat_hit(m.app.ctx, jump)
+        assert(pill.role == AX_ROLE_BUTTON && pill.label == "Jump to latest" && !pill.ax_hidden && pill.rect.h >= 24.0)
+        // Older messages come in above: the same words stay in sight
+        let before = rt_at(mut m.rt, mut m.app.ctx, "sum", "summarized")
+        m.data.older = 5u64
+        chat_mac_frame(mut m, [])
+        let after = rt_at(mut m.rt, mut m.app.ctx, "sum", "summarized")
+        assert((after.y - before.y).abs() < 1.5 && chat_offset(m.rt) > up + 50.0)
+        // The headless window doesn't glide: it is there in time
+        chat_click(mut m, jump)
+        for _ in 0..60 { chat_mac_frame(mut m, []) }
+        assert((chat_offset(m.rt) - chat_end(m)).abs() < 1.0 && m.rt.chats[0].follow)
+        assert(chat_find_hit(m.app.ctx, jump) is .None && m.sent.len() == 0u64)
+        window_destroy(m.app.win)
+    }
+}
+
+test "chat: nothing asks for another frame once a page is at rest" {
+    provide { BkHost } {
+        for state in 0u64..6u64 {
+            let m = chat_mac(chat_state(state))
+            for _ in 0..3 { chat_mac_frame(mut m, []) }
+            assert(!m.rt.needs_settle && m.rt.chats[0].glide_until == 0.0)
+            window_destroy(m.app.win)
+            let p = chat_ios(chat_state(state))
+            for _ in 0..3 { chat_ios_frame(mut p, []) }
+            // Without UIKit a field that is to have the keyboard never gets it
+            assert(!p.rt.needs_settle || state == 2u64)
+            window_destroy(p.host.win)
+        }
+    }
+}
+
+test "chat: a step opens where it is, also at the end of the page" {
+    provide { BkHost } {
+        let m = chat_mac(ChatData {})
+        let head = rich_header_id("run")
+        let top = chat_hit(m.app.ctx, head)
+        assert(top.role == AX_ROLE_BUTTON && top.value_str == "Collapsed" && top.label == "Edited app.swift, 1 file, Done" && top.has_menu)
+        chat_click(mut m, head)
+        chat_mac_frame(mut m, [])
+        let open = chat_hit(m.app.ctx, head)
+        assert(m.data.step && open.value_str == "Expanded" && (open.rect.y - top.rect.y).abs() < 1.0)
+        assert(!m.rt.chats[0].follow && chat_offset(m.rt) < chat_end(m) - 50.0)
+        window_destroy(m.app.win)
+    }
+}
+
+test "chat: the composer grows with its text, up to its most lines and to half of a low page" {
+    provide { BkHost } {
+        let hs: Vec<f32> = Vec.new()
+        for lines in [0u64, 1u64, 3u64, 10u64, 40u64] {
+            let d = ChatData {}
+            for i in 0..lines { if i > 0u64 { d.draft.push("\n") }; d.draft.push("line ${i}") }
+            let m = chat_mac(move d, 800.0, 800.0)
+            let box = chat_hit(m.app.ctx, "draft").rect
+            hs.push(box.h)
+            // It grows upwards, and the conversation is still at its end over it
+            let send = chat_hit(m.app.ctx, chat_part_id("draft", "send")).rect
+            assert(rect_bottom(send) > 760.0 && rect_bottom(send) < 800.0 && rect_bottom(box) <= send.y + 1.0)
+            assert((chat_offset(m.rt) - chat_end(m)).abs() < 1.0)
+            let last = rt_at(mut m.rt, mut m.app.ctx, "sum", "summarized")
+            assert(last.y < box.y)
+            window_destroy(m.app.win)
+        }
+        assert(hs[0] == hs[1] && (hs[2] - hs[1] - 32.0).abs() < 0.6 && (hs[3] - hs[1] - 144.0).abs() < 0.6 && hs[4] == hs[3])
+        let d = ChatData {}
+        d.draft = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk"
+        let low = chat_mac(move d, 800.0, 260.0)
+        assert(chat_hit(low.app.ctx, "draft").rect.h < 120.0 && low.rt.chats[0].view_h >= 80.0)
+        window_destroy(low.app.win)
+    }
+}
+
+test "chat: the buttons around the composer can be pressed, and tell VoiceOver what they do" {
+    provide { BkHost } {
+        let m = chat_mac(chat_state(1u64))
+        for want in [(chat_part_id("f0", "remove"), "Remove notes-0.txt"), ("add", "Add files"), ("model", "Fast"), (chat_part_id("draft", "stop"), "Stop"), (chat_part_id("draft", "send"), "Send"), (chat_part_id("chat", "status"), "Cancel")] {
+            let hr = chat_hit(m.app.ctx, want.0)
+            assert(hr.role == AX_ROLE_BUTTON && hr.label == want.1 && !hr.disabled && hr.cursor == CURSOR_POINTER)
+            let mid = Point.new(rect_center_x(hr.rect), rect_center_y(hr.rect))
+            assert((ctx_hit_test(m.app.ctx, mid) ?? HitRegion.new("", Rect.zero(), 0i32, 0u32, "")).id == hr.id)
+        }
+        let edit = chat_hit(m.app.ctx, chat_part_id("q0", "edit"))
+        assert(edit.label.starts_with("Edit: Waiting message 0"))
+        chat_click(mut m, chat_part_id("draft", "send"))
+        chat_click(mut m, chat_part_id("draft", "stop"))
+        chat_click(mut m, "add")
+        assert(chat_joined(m.sent.view_of(), "|") == "send|stop|add")
+        // The second way to send is in the menu of the button
+        assert(chat_hit(m.app.ctx, chat_part_id("draft", "send")).has_menu)
+        window_destroy(m.app.win)
+    }
+}
+
+test "chat: the list of completions stands over the composer, and its active row stays in sight" {
+    provide { BkHost } {
+        let d = ChatData {}
+        d.names = true
+        let m = chat_mac(move d)
+        let box = chat_hit(m.app.ctx, "draft").rect
+        let list = chat_hit(m.app.ctx, "names").rect
+        assert(rect_bottom(list) <= box.y && list.h <= 320.5 && list.w > 300.0)
+        let first = chat_hit(m.app.ctx, "ada")
+        assert(first.selected && first.label == "Ada, Engineer" && !chat_hit(m.app.ctx, "bob").selected)
+        // It scrolls by itself, over the conversation
+        let id = chat_part_id(m.rt.chats[0].key, "list")
+        let regions = 0u64
+        for s in m.app.ctx.native_scroll_pending { if s.scroll_id == fnv1a_u32(id) { regions = regions + 1u64; assert(s.content_h > s.rect.h.to_f64() && s.z_index == UI_CHAT_LIST_Z) } }
+        assert(regions == 1u64)
+        // Up from the first row goes to the last one
+        m.data.choice.active = 21u64
+        chat_mac_frame(mut m, [])
+        chat_mac_frame(mut m, [])
+        let last = chat_hit(m.app.ctx, "file19")
+        assert(last.selected && last.rect.y >= list.y && rect_bottom(last.rect) <= rect_bottom(list) + 0.5)
+        let r = last.rect
+        chat_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, Point.new(rect_center_x(r), rect_center_y(r)), 1u32), rt_event(EV_MOUSE_UP, Point.new(rect_center_x(r), rect_center_y(r)), 1u32)])
+        assert(chat_joined(m.sent.view_of(), "|") == "pick 19")
+        window_destroy(m.app.win)
+    }
+}
+
+test "chat: a selection goes from one message into the next, and out of the composer Copy still means it" {
+    provide { BkHost } {
+        let m = chat_mac(ChatData {})
+        let from = rt_at(mut m.rt, mut m.app.ctx, "err", "lost")
+        let to = rt_at(mut m.rt, mut m.app.ctx, "note", "was")
+        chat_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, from, 1u32)])
+        chat_mac_frame(mut m, [rt_event(EV_MOUSE_DRAGGED, to)])
+        chat_mac_frame(mut m, [rt_event(EV_MOUSE_UP, to, 1u32)])
+        assert(rt_selected(m.rt) == "lost. It is tried again in a moment.\n\nThe model ")
+        // AppKit's Edit menu and Cmd+C ask the canvas, which was told the same
+        assert(m.rt.rich.told == rt_selected(m.rt))
+        // `copy:` means it even while the composer has the focus, and Cmd+C then doesn't. Asked only: the clipboard is the user's
+        let copy = rt_event(EV_IME_COMMAND, from, IME_CMD_COPY)
+        let key = rt_event(EV_KEY_DOWN, from, 8u32, MOD_CMD)
+        assert(ui_rich_is_copy(m.rt, copy, true) && ui_rich_is_copy(m.rt, copy, false))
+        assert(!ui_rich_is_copy(m.rt, key, true) && ui_rich_is_copy(m.rt, key, false))
+        assert(!ui_rich_is_copy(m.rt, rt_event(EV_KEY_DOWN, from, 8u32, MOD_CMD | MOD_SHIFT), false))
+        // All of it, also what is far out of sight
+        chat_mac_frame(mut m, [rt_event(EV_KEY_DOWN, from, 0u32, MOD_CMD)])
+        let all = rt_selected(m.rt)
+        assert(all.starts_with("Today") && all.contains("Question 3, which goes on") && all.contains("let total = lines.count") && all.ends_with("Conversation summarized"))
+        // Nothing is selected after a click beside the text, and nothing is copied
+        chat_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, Point.new(2.0, 300.0), 1u32), rt_event(EV_MOUSE_UP, Point.new(2.0, 300.0), 1u32)])
+        assert(m.rt.rich.told == "" && !ui_rich_is_copy(m.rt, copy, true))
+        window_destroy(m.app.win)
+    }
+}
+
+test "chat: a right click has the app's items for its message after those for the text" {
+    provide { BkHost } {
+        let m = chat_mac(ChatData {})
+        let word = rt_at(mut m.rt, mut m.app.ctx, "reply5", "found")
+        let sc = chat_scroll(m.rt)
+        // It is out of sight, over the page
+        chat_wheel(mut m, ui_scroll_offset(m.rt, sc) - 300.0 + word.y.to_f64())
+        word = rt_at(mut m.rt, mut m.app.ctx, "reply5", "found")
+        let hr = ctx_hit_test(m.app.ctx, word) ?? HitRegion.new("", Rect.zero(), 0i32, 0u32, "")
+        assert(ui_key_id(hr.id) == "reply5" && hr.has_menu)
+        let _ = ui_rich_aim_menu(mut m.rt, m.app.win.handle, hr.id, word, false)
+        let titles = rt_titles(m.rt)
+        assert(rt_selected(m.rt) == "found" && titles.contains("Copy") && titles.contains("Branch") && titles.contains("Delete"))
+        // One without items of its own has the text's only
+        let note = rt_at(mut m.rt, mut m.app.ctx, "ask5", "question")
+        let _ = ui_rich_aim_menu(mut m.rt, m.app.win.handle, chat_hit(m.app.ctx, "ask5").id, note, false)
+        assert(rt_titles(m.rt).contains("Edit") && !rt_titles(m.rt).contains("Branch"))
+        window_destroy(m.app.win)
+    }
+}
+
+test "chat: finding goes to its match, and the end lets go of the page" {
+    provide { BkHost } {
+        let d = ChatData {}
+        d.finding = true
+        let m = chat_mac(move d)
+        assert(m.rt.chats[0].follow && chat_hit(m.app.ctx, chat_part_id("chat", "close")).label == "Close")
+        m.data.find.query = "Question 0"
+        for _ in 0..60 { chat_mac_frame(mut m, []) }
+        let at = rt_at(mut m.rt, mut m.app.ctx, "ask0", "question")
+        let bar = chat_hit(m.app.ctx, chat_part_id("chat", "close")).rect
+        assert(at.y > rect_bottom(bar) && at.y < 500.0 && !m.rt.chats[0].follow)
+        // A new message leaves the match where it is
+        m.data.live = "More\n\nand more"
+        chat_mac_frame(mut m, [])
+        assert((rt_at(mut m.rt, mut m.app.ctx, "ask0", "question").y - at.y).abs() < 1.0)
+        chat_click(mut m, chat_part_id("chat", "close"))
+        assert(!m.data.finding && chat_find_hit(m.app.ctx, chat_part_id("chat", "close")) is .None)
+        window_destroy(m.app.win)
+    }
+}
+
+test "chat: on a phone the composer stands on the keyboard, and everything to press is as large as a finger" {
+    provide { BkHost } {
+        let m = chat_ios(chat_state(1u64))
+        let low = chat_hit(m.host.ctx, chat_part_id("draft", "send")).rect
+        assert(rect_bottom(low) < 874.0 - 20.0 && rect_bottom(low) > 780.0)
+        for hr in m.host.ctx.hit_regions {
+            if hr.role == AX_ROLE_BUTTON && !hr.native_hosted { assert(hr.rect.w >= 43.9 && hr.rect.h >= 43.9) }
+        }
+        assert((chat_offset(m.rt) - ui_chat_most(m.rt.chats[0].total, m.rt.chats[0].view_h)).abs() < 1.0)
+        m.keyboard = 336.0
+        chat_ios_frame(mut m, [])
+        chat_ios_frame(mut m, [])
+        let high = chat_hit(m.host.ctx, chat_part_id("draft", "send")).rect
+        assert(rect_bottom(high) <= 874.0 - 336.0 && rect_bottom(high) > 874.0 - 336.0 - 24.0)
+        // The end of the conversation came along
+        assert((chat_offset(m.rt) - ui_chat_most(m.rt.chats[0].total, m.rt.chats[0].view_h)).abs() < 1.0)
+        window_destroy(m.host.win)
+    }
+}
+
+test "chat: a long press on a phone selects words across messages, and its menu has the message's items" {
+    provide { BkHost } {
+        let m = chat_ios(chat_state(0u64))
+        let from = rt_at(mut m.rt, mut m.host.ctx, "err", "lost")
+        let to = rt_at(mut m.rt, mut m.host.ctx, "note", "changed")
+        let surface = m.rt.rich.blocks[0].surface
+        chat_ios_frame(mut m, [rt_press(1u32, from, surface)])
+        chat_ios_frame(mut m, [rt_press(2u32, to, surface)])
+        chat_ios_frame(mut m, [rt_press(3u32, to, surface)])
+        assert(rt_selected(m.rt) == "lost. It is tried again in a moment.\n\nThe model was changed" && m.rt.rich.menu)
+        window_destroy(m.host.win)
+    }
+}
+
+@tag("vm")
+test "chat: a destination has one too, and what stands beside it is reported" {
+    let app = App.for_test<str>()
+    app.destination("talk", "Talk", "bubble.left") { d => d.chat("chat") { c => c.assistant("a", "Hello") } }
+    assert(app.plan.destinations[0].root_page.chats.len() == 1u64 && app.plan.destinations[0].root_page.blocks[0].kind == UI_BLOCK_CHAT)
+    assert(ui_id_clashes(app.plan).len() == 0u64)
+    app.destination("two", "Two", "bubble.left") { d =>
+        d.chat("chat") { c => c.queued("q", "One") { _ => () }; c.queued("q", "The same") { _ => () } }
+        d.cards("cards", 1u64, 200.0, 120.0) { g => g.title("Never seen") }
+    }
+    let told = ui_id_clashes(app.plan)
+    assert(told.len() == 2u64 && told[0].contains("page two has a chat, which takes all of its page") && told[1].contains("two queued messages in page two have the id \"q\""))
+}

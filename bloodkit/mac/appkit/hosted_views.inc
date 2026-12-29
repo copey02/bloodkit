@@ -435,6 +435,23 @@ static void bk_paste_track_dir(NSString *dir) {
 }
 
 @implementation BKMacHostedTextView
+/// What is selected in the text that the page draws, while nothing is here: Copy means that then. A message field can have the
+/// keyboard while some of the conversation above it is selected.
+- (NSString *)bkDrawnSelection {
+    if (self.selectedRange.length > 0u) return nil;
+    for (NSView *v = self.superview; v; v = v.superview) {
+        if ([v isKindOfClass:BKCanvasView.class]) return ((BKCanvasView *)v)->_drawnSelection.length > 0u ? ((BKCanvasView *)v)->_drawnSelection : nil;
+    }
+    return nil;
+}
+- (void)copy:(id)sender {
+    NSString *drawn = self.bkDrawnSelection;
+    if (drawn) bk_clipboard_put(drawn);
+    else [super copy:sender];
+}
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+    return (item.action == @selector(copy:) && self.bkDrawnSelection) || [super validateUserInterfaceItem:item];
+}
 - (BOOL)becomeFirstResponder {
     BOOL ok = [super becomeFirstResponder];
     if (ok && self.bkOnFocus) self.bkOnFocus();

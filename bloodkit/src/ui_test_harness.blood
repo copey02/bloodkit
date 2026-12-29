@@ -380,13 +380,26 @@ priv fn ui_mouse_center(hits: Vec<HitRegion>, id: str, kind: u32) -> Option<HitR
     .None
 }
 
-// The VM draws the current page with the audit's metrics. Render tests can supply the actual frame instead.
 priv fn ui_harness_mouse<D, W, M>(h: UiTestHarness<D, W, M>, id: str, kind: u32, hits: Vec<HitRegion>) -> Option<HitRegion> {
     if hits.len() > 0u64 { return ui_mouse_center(hits, id, kind) }
+    ui_mouse_center(ui_harness_hits(h, id), id, kind)
+}
+
+/// What can be pressed on the page with `id`: the canvas of an open cover, the page on top, or else the details beside it. The
+/// VM draws it with the audit's metrics.
+priv fn ui_harness_hits<D, W, M>(h: UiTestHarness<D, W, M>, id: str) -> Vec<HitRegion> {
     let mac = h.scene.platform == PLATFORM_MACOS
+    if audit_cover_page(h.plan) is .Some(page) { return ui_harness_page_hits(h, page) }
     let active = ui_find_active_dest(h.plan, mac)
-    if active < 0i64 { return .None }
-    let page = ui_mac_top_page(h.plan.destinations[active.to_u64()])
+    if active < 0i64 { return Vec.new() }
+    let d = h.plan.destinations[active.to_u64()]
+    let out = ui_harness_page_hits(h, ui_mac_top_page(d))
+    for r in out { if r.id == id { return out } }
+    if d.has_detail && (mac || h.scene.split_both) { ui_harness_page_hits(h, d.detail_page) } else { out }
+}
+
+priv fn ui_harness_page_hits<D, W, M>(h: UiTestHarness<D, W, M>, page: UiPagePlan) -> Vec<HitRegion> {
+    let mac = h.scene.platform == PLATFORM_MACOS
     let p = UiAuditProfile { name: "mouse", platform: h.scene.platform, width: h.scene.viewport_w,
         height: h.scene.viewport_h, insets: EdgeInsets.zero(), compact: h.scene.compact, light: h.scene.is_light_mode,
         text_scale: h.scene.dynamic_type_scale, rtl: h.scene.is_rtl }
@@ -394,7 +407,7 @@ priv fn ui_harness_mouse<D, W, M>(h: UiTestHarness<D, W, M>, id: str, kind: u32,
     let report = UiAuditReport.new()
     provide { UiHost.Sf } {
         let ctx = audit_pure_page(p, page, p.width, !mac, mut pure, mut report)
-        ui_mouse_center(ctx.hit_regions, id, kind)
+        move ctx.hit_regions
     }
 }
 
@@ -420,6 +433,33 @@ pub fn UiTestHarness.click<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarne
     let .Some(hit) = ui_harness_mouse(h, id, EV_MOUSE_DOWN, hits) else { return "" }
     h.tap(hit.id)
     hit.id
+}
+
+/// Drags on the `cv.drag_region` called `id`, `from` and `to` being places in it from 0 to 1. The app hears of the press, a
+/// step halfway, one at `to` and the end, each in a frame of its own. Returns the id of what the press hit, or "" on a miss; if
+/// that isn't the region, nothing is dragged.
+pub fn UiTestHarness.drag<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, id: str, from: Point, to: Point, hits: Vec<HitRegion> = Vec.new()) -> str {
+    let there = if hits.len() > 0u64 { hits.clone() } else { ui_harness_hits(h, id) }
+    let hit = ""
+    for r in there {
+        if r.id != id || !r.no_scroll_cancel { continue }
+        let x = if h.scene.is_rtl { 1.0 - from.x } else { from.x }
+        if hit_test_vec(there, r.surface_id, Point.new(r.rect.x + r.rect.w * x, r.rect.y + r.rect.h * from.y), EV_MOUSE_DOWN) is .Some(got) { hit = got.id.clone() }
+        break
+    }
+    if hit == id { ui_harness_drag(mut h, id, from, to) }
+    hit
+}
+
+priv fn ui_harness_drag<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, id: str, from: Point, to: Point) {
+    let steps: [(Point, CanvasDragPhase); 4] = [
+        (from, .Began), (Point.new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5), .Changed), (to, .Changed), (to, .Ended),
+    ]
+    for (at, phase) in steps {
+        let inp = UiFrameInputs.empty()
+        inp.canvas_drags.push(UiCanvasDragEv { id: id.clone(), x: fmin_f32(fmax_f32(at.x, 0.0), 1.0), y: fmin_f32(fmax_f32(at.y, 0.0), 1.0), phase })
+        h.frame(move inp)
+    }
 }
 
 /// Clicks the control with this id.
@@ -648,6 +688,7 @@ priv fn test_form_has(sections: Vec<UiFormSectionPlan>, id: str) -> bool {
         for c in section.controls {
             if c.id == id { return true }
             for b in c.buttons { if b.id == id { return true } }
+            for r in c.regions { if r.id == id { return true } }
         }
     }
     false
@@ -656,12 +697,14 @@ priv fn test_form_has(sections: Vec<UiFormSectionPlan>, id: str) -> bool {
 priv fn test_page_has(page: UiPagePlan, id: str) -> bool {
     for button in page.toolbar { if button.id == id { return true } }
     if page.tabs is .Some(tabs) && tabs.id == id { return true }
+    for chat in page.chats { if ui_chat_has(chat, id) { return true } }
     test_form_has(page.form_sections, id)
 }
 
-/// Fails unless a form control, one of a `button_row`'s buttons, a toolbar button or tabs with this id is declared.
+/// Fails unless a form control, one of a `button_row`'s buttons, a canvas or a region of it, a button or picture of a chat, a
+/// toolbar button or tabs with this id is declared.
 pub fn UiTestHarness.assert_has_control<D, W, M>(h: UiTestHarness<D, W, M>, id: str) needs { std.test.Asserts } {
-    if test_form_has(h.plan.sheet.form_sections, id) { return }
+    if test_form_has(h.plan.sheet.form_sections, id) || (h.plan.cover.open && test_form_has(h.plan.cover.form_sections, id)) { return }
     for d in h.plan.destinations {
         if test_page_has(d.root_page, id) || test_page_has(d.detail_page, id) { return }
         for page in d.pushed_pages { if test_page_has(page, id) { return } }

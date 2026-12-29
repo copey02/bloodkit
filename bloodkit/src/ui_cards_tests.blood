@@ -1,0 +1,305 @@
+/// `Page.cards` and `Destination.cards`: the plan, the parts of a card, keys and clicks in a real headless window, the iPhone,
+/// and the audits.
+namespace bloodkit
+
+priv struct CardsData {
+    sel: SelectionSet = SelectionSet.new()
+    count: u64 = 40u64
+    said: str = ""
+}
+
+priv const CARDS_LONG: str = "Move the settings of every window into one place, so that a second window starts out with what the first one had when it closed"
+
+priv fn cards_item(mut g: GridItem<str>) {
+    g.id("c${g.index}")
+    if g.index == 0u64 { g.symbol(SIDEBAR_WORKING_SYMBOL) } else if g.index != 3u64 { g.symbol("folder", .Blue) }
+    g.title(if g.index % 2u64 == 0u64 { CARDS_LONG } else { "Card ${g.index}" })
+    if g.index != 2u64 { g.text("The first words of what is in here. ${CARDS_LONG}") }
+    if g.index != 3u64 { g.note(if g.index == 1u64 { "New" } else { "2 h" }, if g.index == 1u64 { .Accent } else { .Gray }) }
+    if g.index != 4u64 { g.foot("bloodkit · main") }
+    g.on_tap("tap ${g.index}")
+    g.on_double_tap("open ${g.index}")
+    g.context_action("Archive", "archivebox", .Plain, "archive ${g.index}")
+    g.context_action("Delete", "trash", .Destructive, "delete ${g.index}")
+}
+
+priv fn cards_draw(mut data: CardsData, mut win: bool, mut app: App<str>) {
+    app.title("Cards")
+    app.destination("work", "Work", "square.grid.2x2") { d =>
+        d.cards_with_selection("cards", data.count, 240.0, 170.0, mut data.sel) { g => cards_item(mut g) }
+    }
+}
+
+priv fn cards_plain(mut data: CardsData, mut win: bool, mut app: App<str>) {
+    app.title("Cards")
+    app.page("work", "Work") { p => p.cards("cards", data.count, 240.0, 170.0) { g => cards_item(mut g) } }
+}
+
+priv fn cards_on(mut data: CardsData, mut win: bool, move msg: str, mut fx: Effects<str>) { data.said = move msg }
+priv fn cards_data() -> CardsData { CardsData {} }
+priv fn cards_win() -> bool { false }
+
+priv fn cards_faults(r: UiAuditReport) -> str {
+    let out = ""
+    for f in r.findings { if f.severity == "error" { out.push("${f.profile} ${f.rule} ${f.id}: ${f.detail}\n") } }
+    out
+}
+
+priv fn cards_inputs(platform: u32, scale: f32 = 1.0) -> UiFrameInputs {
+    let inp = UiFrameInputs.empty()
+    inp.platform = platform
+    inp.dynamic_type_scale = scale
+    inp
+}
+
+priv fn cards_grid(move inp: UiFrameInputs) -> UiGridPlan {
+    let app = App.new<str>(move inp)
+    let data = CardsData {}
+    let win = false
+    cards_plain(mut data, mut win, mut app)
+    app.plan.destinations[0].root_page.grids[0].clone()
+}
+
+@tag("vm")
+test "cards: a card has all its parts, and a grid of pictures is as it was" {
+    let g = cards_grid(cards_inputs(PLATFORM_MACOS))
+    assert(g.card_h == 170.0 && g.min_tile_w == 240.0 && g.total_count == 40u64 && !g.has_selection)
+    let one = g.items[1]
+    assert(one.title == "Card 1" && one.note == "New" && one.note_tint == .Accent && one.foot == "bloodkit · main")
+    assert(one.placeholder_symbol == "folder" && one.symbol_tint == .Blue && one.context_actions.len() == 2u64)
+    assert(one.text.starts_with("The first words"))
+    assert(g.items[0].placeholder_symbol == "bk.working" && g.items[3].placeholder_symbol == "")
+    assert(ui_card_ax_label(one).starts_with("Card 1, New, bloodkit · main. The first words"))
+
+    let app = App.new<str>(cards_inputs(PLATFORM_MACOS))
+    app.page("p", "P") { p => p.grid("pics", 3u64, 150.0) { t => t.title("Tile") } }
+    let pics = app.plan.destinations[0].root_page.grids[0]
+    assert(pics.card_h == 0.0 && pics.items[0].placeholder_symbol == "photo")
+    let m = ui_grid_layout(860.0, 150.0, false)
+    let same = ui_grid_layout(860.0, 150.0, false, 0.0)
+    assert(m.art_h == m.tile_w && m.row_stride == same.row_stride && m.cols == same.cols)
+}
+
+@tag("vm")
+test "cards: every card on screen is planned, few others are, and the rows are the card's height apart" {
+    for platform in [PLATFORM_MACOS, PLATFORM_IOS] {
+        let m = ui_grid_layout(860.0, 240.0, platform == PLATFORM_IOS, 170.0)
+        assert(m.art_h == 0.0 && m.label_h == 170.0 && m.row_stride == 170.0 + m.gap)
+        assert(ui_grid_height(m, 40u64) == UI_GRID_TOP + ((40u64 + m.cols - 1u64) / m.cols).to_f64() * m.row_stride.to_f64())
+    }
+    let app = App.new<str>(cards_inputs(PLATFORM_MACOS))
+    app.page("p", "P") { p => p.cards("many", 100000u64, 240.0, 170.0) { g => g.title("${g.index}") } }
+    let g = app.plan.destinations[0].root_page.grids[0]
+    assert(g.total_count == 100000u64 && g.items.len() > 0u64 && g.items.len() < 100u64)
+}
+
+@tag("vm")
+test "cards: larger text on an iPhone makes them higher and fewer in a row, and the Mac has one size" {
+    let usual = cards_grid(cards_inputs(PLATFORM_IOS))
+    let large = cards_grid(cards_inputs(PLATFORM_IOS, 3.1))
+    let small = cards_grid(cards_inputs(PLATFORM_IOS, 0.82))
+    assert(usual.card_h == 170.0 && large.card_h == 527.0 && small.card_h == 170.0)
+    assert(usual.min_tile_w == 240.0 && large.min_tile_w == 480.0 && small.min_tile_w == 240.0)
+    assert(cards_grid(cards_inputs(PLATFORM_MACOS, 3.1)).card_h == 170.0)
+}
+
+@tag("vm")
+test "cards: the parts of a card never cover each other, at any height and text size" {
+    for is_ios in [false, true] {
+        for scale in [0.82f32, 1.0, 1.35, 2.0, 3.1] {
+            let t = ui_card_type(is_ios, scale)
+            for h in [72.0f32, 90.0, 120.0, 170.0, 260.0, 527.0] {
+                for shape in 0..8u64 {
+                    let head = shape % 2u64 == 1u64
+                    let foot = shape >= 4u64
+                    let needs = if shape % 4u64 >= 2u64 { 5u64 } else { 1u64 }
+                    let p = ui_card_parts(t, h, head, head && shape % 4u64 == 3u64, needs, foot)
+                    let end = if foot { p.foot_y } else { h }
+                    assert(p.title_lines >= 1u64 && p.title_lines <= 2u64)
+                    assert(p.title_y >= (if head { t.head_h } else { 0.0 }))
+                    if p.title_lines == 2u64 { assert(p.title_y + 2.0 * t.title_lh <= end) }
+                    if p.text_lines > 0u64 { assert(p.text_y >= p.title_y + p.title_lines.to_f32() * t.title_lh && p.text_y + p.text_lines.to_f32() * t.text_lh <= end) }
+                    // The next line would no longer fit: the words fill what is there
+                    if p.text_lines > 0u64 { assert(p.text_y + (p.text_lines + 1u64).to_f32() * t.text_lh > end - (if foot { 2.0 } else { 12.0 })) }
+                }
+            }
+        }
+    }
+    assert(ui_card_parts(ui_card_type(false, 1.0), 170.0, true, false, 0u64, false).title_lines == 0u64)
+}
+
+@tag("vm")
+test "cards: the harness clicks, opens menus and finds nothing wrong with them" {
+    let h = UiTestHarness.new(cards_draw, cards_on, CardsData {}, false)
+    h.start()
+    assert(h.click("cards::c1") == "cards::c1" && h.data.said == "tap 1" && h.data.sel.contains("c1"))
+    assert(h.hover("cards::c1") == "cards::c1")
+    assert(h.right_click("cards::c1") == "cards::c1")
+    assert(h.row_title("cards", "c1") is .Some(t) && t == "Card 1")
+    h.assert_audit_clean(UiAuditOptions {})
+    h.assert_audit_clean(UiAuditOptions { rtl: true, hc: true, dwc: true, ax5: true, pseudo_double: true })
+}
+
+@tag("vm")
+test "cards: the audit of a whole app is clean on every screen, with and without stress" {
+    let report = ui_audit_app_vm_ex(cards_data, cards_win, cards_draw, cards_on, UiAuditOptions { pseudo_double: true, rtl: true, hc: true, dwc: true, ax5: true })
+    assert(cards_faults(report) == "")
+    assert( report.texts > 0u64 && report.controls > 0u64)
+}
+
+@tag("vm")
+test "cards: a snapshot names what a card shows" {
+    let app = App.new<str>(cards_inputs(PLATFORM_MACOS))
+    let data = CardsData {}
+    let win = false
+    cards_plain(mut data, mut win, mut app)
+    let before = plan_snapshot(app.plan.clone())
+    let json = plan_snapshot_json(before)
+    assert(json.contains("card_h") && json.contains("bloodkit · main") && json.contains("symbol_tint"))
+    app.plan.destinations[0].root_page.grids[0].items[1].note = "Old"
+    assert(!plan_diff(before, plan_snapshot(app.plan.clone())).is_empty())
+}
+
+priv struct CardsMac {
+    rt: UiWindowRuntime
+    app: AppController
+    q: UiMsgQueue<str>
+    data: CardsData
+}
+
+priv fn cards_mac(width: f32 = 900.0) -> CardsMac needs { BkHost } {
+    let m = CardsMac {
+        rt: UiWindowRuntime.new("Cards", "dev.bloodkit.cards"), app: AppController.create(WindowConfig.headless("Cards", width, 700.0)),
+        q: UiMsgQueue.new<str>(), data: CardsData {},
+    }
+    for _ in 0..3 {
+        m.rt.needs_settle = false // as each pass of a frame does
+        let _ = cards_frame(mut m, [])
+    }
+    m
+}
+
+/// One tick of the window. Returns what the cards sent.
+priv fn cards_frame(mut m: CardsMac, evs: [Event]) -> Vec<str> needs { BkHost } {
+    let sent: Vec<Event> = Vec.new()
+    for ev in evs {
+        let e = ev
+        e.d = m.app.win.handle.to_u32()
+        sent.push(e)
+    }
+    let app = App.new<str>(ui_ingest_events(mut m.rt, mut m.q, mut m.app, sent.view_of(), false))
+    app.page("work", "Work") { p => p.cards_with_selection("cards", m.data.count, 240.0, 170.0, mut m.data.sel) { g => cards_item(mut g) } }
+    let _ = ui_render_mac(mut m.rt, mut m.app.win, mut m.app.ctx, app.plan.clone(), false)
+    m.rt.last_plan = app.plan.clone()
+    app.emitted
+}
+
+priv fn cards_hit(ctx: RenderContext, id: str) -> HitRegion {
+    for hr in ctx.hit_regions { if hr.id.ends_with("::${id}") { return hr.clone() } }
+    assert(false)
+    ctx.hit_regions[0].clone()
+}
+
+test "cards on the Mac: arrows, Shift, Return, a click and a double click" {
+    provide { BkHost } {
+        let m = cards_mac()
+        let cols = ui_grid_layout(860.0, 240.0, false, 170.0).cols
+        assert(cols == 3u64)
+        let _ = cards_frame(mut m, [test_key(125u32, 0u32)])
+        assert(m.data.sel.count() == 1u64 && m.data.sel.contains("c0"))
+        let _ = cards_frame(mut m, [test_key(124u32, 0u32)])
+        assert(m.data.sel.contains("c1"))
+        // Down goes a row at a time, and the page after it
+        for step in 1..=8u64 {
+            let _ = cards_frame(mut m, [test_key(125u32, 0u32)])
+            let hr = cards_hit(m.app.ctx, "c${1u64 + step * cols}")
+            assert(hr.selected && hr.rect.y >= 0.0 && hr.rect.y + hr.rect.h <= 700.0)
+        }
+        assert(cards_frame(mut m, [test_key(36u32, 0u32)])[0] == "open 25")
+        let _ = cards_frame(mut m, [test_key(124u32, MOD_SHIFT)])
+        assert(m.data.sel.count() == 2u64 && m.data.sel.contains("c26"))
+
+        let box = cards_hit(m.app.ctx, "c22").rect
+        let at = Point.new(rect_center_x(box), rect_center_y(box))
+        let said = cards_frame(mut m, [rt_event(EV_MOUSE_DOWN, at, 1u32), rt_event(EV_MOUSE_UP, at, 1u32)])
+        assert(said.len() == 1u64 && said[0] == "tap 22" && m.data.sel.count() == 1u64)
+        let _ = cards_frame(mut m, [rt_event(EV_RIGHT_MOUSE_DOWN, at)])
+        assert(m.rt.row_contexts.len() > 0u64 && cards_hit(m.app.ctx, "c22").has_menu)
+        window_destroy(m.app.win)
+    }
+}
+
+/// What is wrong with a frame, in the audit's eyes.
+priv fn cards_seen(ctx: RenderContext) -> str {
+    let out = UiAuditReport.new()
+    ui_audit_frame(ctx, ctx.is_ios_platform, Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h), mut out)
+    cards_faults(out)
+}
+
+test "cards on the Mac: two lines of title, words that fill the card, a note at the far side and dots that stand still" {
+    provide { BkHost } {
+        let m = cards_mac()
+        assert(cards_seen(m.app.ctx) == "")
+        let box = cards_hit(m.app.ctx, "c0").rect
+        // The working card asks the host for its moving grid, and nothing in the window runs because of it
+        assert(ui_mac_is_moving(m.rt.scrolls[0].mac_y) == false && !m.rt.needs_settle)
+        let ys: Vec<f32> = Vec.new()
+        for r in audit_runs(m.app.ctx) {
+            if r.r.x < box.x || r.r.x > box.x + box.w || r.r.y < box.y || r.r.y > box.y + box.h { continue }
+            assert(r.r.x + r.r.w <= box.x + box.w && r.r.y + r.r.h <= box.y + box.h)
+            ys.push(r.r.y)
+        }
+        // The note, two lines of title, three of words and the foot
+        assert(ys.len() == 7u64)
+        // Hover lights up a card, and a card that is out of reach of the pointer stays as it is
+        let _ = cards_frame(mut m, [rt_event(EV_MOUSE_MOVE, Point.new(rect_center_x(box), rect_center_y(box)))])
+        assert(m.app.ctx.hovered_id.ends_with("::c0"))
+        window_destroy(m.app.win)
+    }
+}
+
+test "cards: the native audit finds nothing in light, dark, high contrast, right to left and the largest text" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Cards audit", 402.0, 874.0)))
+        let out = UiAuditReport.new()
+        for p in ui_audit_profiles_with(UiAuditOptions { rtl: true, hc: true, dwc: true, ax5: true }) {
+            let app = App.new<str>(ui_audit_inputs(p))
+            let data = CardsData {}
+            let win = false
+            data.sel.set_single("c1")
+            cards_draw(mut data, mut win, mut app)
+            let widths: Vec<UiCanvasWidth> = Vec.new()
+            out.profile = p.name.clone()
+            ui_audit_plan(mut host, p, app.plan, mut widths, mut out)
+        }
+        assert(cards_faults(out) == "")
+        assert( out.controls > 100u64)
+        window_destroy(host.win)
+    }
+}
+
+test "cards right to left: the symbol is at the right and the note at the left" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Cards RTL", 402.0, 874.0)))
+        for rtl in [false, true] {
+            let p = ui_audit_profiles()[0].clone()
+            p.platform = PLATFORM_IOS
+            p.width = 402.0
+            p.rtl = rtl
+            let app = App.new<str>(ui_audit_inputs(p))
+            let data = CardsData {}
+            let win = false
+            cards_plain(mut data, mut win, mut app)
+            let rt = UiWindowRuntime.new("Cards RTL", "dev.bloodkit.cards")
+            rt.platform = PLATFORM_IOS
+            audit_begin_ios(mut host, p, app.plan, 402.0, EdgeInsets.zero())
+            let _ = ui_ios_draw_page_surface(mut rt, mut host, app.plan.destinations[0].root_page, false)
+            let box = cards_hit(host.ctx, "c1").rect
+            let note = Rect.zero()
+            for r in audit_runs(host.ctx) { if r.r.y < box.y + 34.0 && r.r.y >= box.y && r.glyphs == 3u64 { note = r.r } }
+            assert(note.w > 0.0)
+            assert((rect_center_x(note) < rect_center_x(box)) == rtl)
+        }
+        window_destroy(host.win)
+    }
+}

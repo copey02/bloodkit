@@ -115,6 +115,7 @@ Use `h.hover(id)`, `h.right_click(id)` and `h.click(id)` to hit-test the center 
 active page. Pass the rendered hit regions as a second argument to check custom drawing or overlapping controls.
 `h.hovered_id` holds the last hover result. The audit reports `unreachable-menu` if a right click at a menu region's
 center misses its owner.
+`h.drag(id, from, to)` drags on a `cv.drag_region`, between places in it from 0 to 1.
 
 It also has `tap_toolbar`, `select_tab`, `select_sidebar`, `search`, `sheet_escape`, `cover_dismiss`, `select_row`,
 `toggle`, `press_key`, `advance(ms)`, `undo`, `redo` and `accept`. `h.sim.env` scripts replies (`respond(url, status,
@@ -124,6 +125,10 @@ body)`, `net_rules`, `online`, `save_error`, `files`).
 `h.with_axes(options)` switches right-to-left and the largest text. `UiChaosSession.new(h, init_win)` adds windows
 (`focus`, `reopen`, `close`) and `inject(axis, target)`, which applies one of `UI_CHAOS_AXES`; `ui_chaos_fuzz(mut h, mut tape, steps)`
 presses at random from a replayable `std.Tape`.
+
+**The clipboard.** A process that never had a window, such as `blood test` and `bk audit`, keeps what it copies to itself: copying
+and pasting work, and your own clipboard stays as it is. `BK_TEST_CLIPBOARD=1` does the same for an app with windows, except for
+what is copied in AppKit's and UIKit's own fields. `BK_TEST_CLIPBOARD=0` always uses the system's.
 
 ## Stress audit
 
@@ -323,6 +328,8 @@ python3 scripts/test-gauntlet-p0-cli.py
 ./scripts/test-together.sh             # Navigation, controls, dragging, Undo, and a worker
 ./scripts/test-pidesk-s2.sh            # Detail on request, tabs over the inspector as it slides, bare and secret areas, lists while typing, pictures, notifications. Also in CI
 ./scripts/test-pidesk-s3-richtext.sh   # Markdown, code and diffs: selecting, Copy, Services, links, find, streaming. --ios runs it with UIKit. Also in CI
+./scripts/test-v080-chat-and-cards.sh  # Cards, and a chat: following the end, composer, completions, questions, find, copying, 0 Hz at rest. --ios runs it with UIKit. Also in CI
+./scripts/test-v080-canvas-and-fixes.sh # Canvases on a page, a cover and in the inspector: pictures, buttons, drags, 0 Hz at rest. Mac: keep_detail, an inspector turned round as it slides, Cmd+C for drawn text. --ios runs it with UIKit. Also in CI
 
 ./scripts/test-now-playing.sh          # The iPhone's full player, with UIKit on this Mac
 ./scripts/test-ios-sidebar-interactive.sh # The iPad's sidebar with pinned cards, folders and drags. --udid runs it on a simulator. Also in CI

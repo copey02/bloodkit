@@ -40,6 +40,7 @@ QUERIES = [
     ("now playing bar cover", "media-player"),
     ("http fetch pull refresh", "async-fetch"),
     ("draw bars canvas", "custom-canvas"),
+    ("full page canvas scrubber", "custom-canvas-view"),
     ("two windows shared data", "multi-window"),
     ("grid of photos adaptive", "adaptive-grid"),
     ("background thread file parse", "worker"),

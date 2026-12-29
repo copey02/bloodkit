@@ -727,7 +727,7 @@ pub fn Menu.separator<Msg>(mut m: Menu<Msg>) {
     })
 }
 
-// --- Canvas Scope (for `s.canvas(id, height, ax_label)`) ---
+// --- Canvas Scope (for `s.canvas` and `p.canvas`, the rest is in ui_canvas.blood) ---
 
 pub struct CanvasScope<Msg = str> {
     pub cmds: Vec<UiCanvasDraw>
@@ -739,6 +739,10 @@ pub struct CanvasScope<Msg = str> {
     pub menu_action_id: u32 = 0u32
     pub consumed: bool = false
     pub prefix: str = ""
+    pub regions: Vec<UiCanvasRegion> = Vec.new()
+    /// What its regions are named with, see `ui_key`, and the drags that came in
+    pane: str = ""
+    drags: Vec<UiCanvasDragEv> = Vec.new()
 }
 
 pub fn CanvasScope.rect<Msg>(mut cv: CanvasScope<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, tint: UiTint) {
@@ -2589,25 +2593,10 @@ pub fn Section.canvas<Msg>(
     let w = s.inputs.canvas_width
     let place = "${s.inputs.place}/${s.plan.controls.len()}"
     for cw in s.inputs.canvas_widths { if cw.place == place { w = cw.w } }
-    let h = if height > 1.0 { height } else { 1.0 }
-    let cv = CanvasScope<Msg> {
-        cmds: Vec.new(),
-        width: w,
-        height: h,
-        clicked_id: s.inputs.clicked_id.clone(),
-        menu_action_id: s.inputs.menu_action_id,
-        consumed: s.inputs.consumed,
-        prefix: id.clone(),
-    }
+    let cv = ui_canvas_begin(s.inputs, id, w, if height > 1.0 { height } else { 1.0 })
     body(mut cv)
+    s.plan.controls.push(ui_canvas_end(mut cv, ax_label, move place))
     for msg in move cv.emitted { s.emitted.push(move msg) }
-    let c = ui_ctrl_base(UI_CTRL_CANVAS, id, ax_label)
-    c.height = h
-    c.f32_val = w
-    c.text = move place
-    c.canvas_cmds = move cv.cmds
-    c.menus = move cv.menus
-    s.plan.controls.push(move c)
 }
 
 // --- Form Scope ---
@@ -3282,10 +3271,23 @@ pub fn Destination.search_stays<Msg>(mut d: Destination<Msg>) {
     d.root.search_stays()
 }
 
-/// Shows or hides the inspector automatically for this destination. The default is `true`; `false` keeps
-/// the inspector closed unless the person opens it.
+/// The Mac's inspector for this destination. With `true`, the default, it opens each time the destination comes on screen. With
+/// `false` it is hidden together with its toolbar button until `show_detail` or `toggle_detail` asks for it. For one that is
+/// closed at launch and then stays as the person left it, use `keep_detail`.
 pub fn Destination.reveal_detail<Msg>(mut d: Destination<Msg>, reveal: bool) {
     d.plan.reveal_detail = reveal
+}
+
+/// Leaves the Mac's inspector to the person: it is closed at launch, its button is always in the toolbar, and from then on it
+/// stays open or closed as they left it, also when another destination comes on screen. `show_detail` and `toggle_detail` still
+/// open and close it. On iPad and an open iPhone Duo the detail is always beside the list, so this changes nothing there.
+///
+/// ```blood
+/// d.keep_detail()
+/// d.detail("info", "Info") { p => info_page(data, mut p) }
+/// ```
+pub fn Destination.keep_detail<Msg>(mut d: Destination<Msg>) {
+    d.plan.detail_keeps = true
 }
 
 /// Opens the detail when `count` differs from the last frame's, for a button or shortcut that shows something there: keep a
@@ -3866,13 +3868,15 @@ pub fn ui_grid_cols(avail_w: f32, min_tile_w: f32, gap: f32) -> u64 {
     if c < 1u64 { 1u64 } else { c }
 }
 
-/// How a grid lays its tiles out in `w` points. The plan of a page and both renderers ask here, so they agree.
-pub fn ui_grid_layout(w: f32, min_tile_w: f32, is_ios: bool) -> UiGridMetrics {
+/// How a grid lays its tiles out in `w` points. The plan of a page and both renderers ask here, so they agree. `card_h` is
+/// the height of a card without a picture, and 0 for a grid of pictures.
+pub fn ui_grid_layout(w: f32, min_tile_w: f32, is_ios: bool, card_h: f32 = 0.0) -> UiGridMetrics {
     let gap: f32 = if is_ios { 12.0 } else { 16.0 }
     let label_h: f32 = if is_ios { 46.0 } else { 44.0 }
     let avail_w: f32 = if w > 64.0 { w } else { 64.0 }
     let cols = ui_grid_cols(avail_w, min_tile_w, gap)
     let tile_w = (avail_w - gap * (cols - 1u64).to_f32()) / cols.to_f32()
+    if card_h > 0.0 { return UiGridMetrics { cols, gap, tile_w, art_h: 0.0, label_h: card_h, row_stride: card_h + gap } }
     UiGridMetrics { cols, gap, tile_w, art_h: tile_w, label_h, row_stride: tile_w + label_h + gap }
 }
 
@@ -4018,13 +4022,13 @@ pub struct UiGridScope {
     pub ids: Vec<str>
 }
 
-pub fn ui_page_begin_grid<Msg>(p: Page<Msg>, id: str, count: u64, min_tile_w: f32, has_selection: bool) -> UiGridScope {
+pub fn ui_page_begin_grid<Msg>(p: Page<Msg>, id: str, count: u64, min_tile_w: f32, has_selection: bool, card_h: f32 = 0.0) -> UiGridScope {
     let id = ui_key(p.inputs, UI_KEY_LIST, id)
     let metric = ui_page_scroll_metric(p.inputs, p.plan, id)
     // The width is the grid's own, as it was drawn last; before that, nearly the window's
     let own_w = ui_find_scroll_metric(p.inputs, ui_list_block_id(p.plan, id)).viewport_w
     let min_w: f32 = if min_tile_w > 48.0 { min_tile_w } else { 120.0 }
-    let m = ui_grid_layout(own_w, min_w, p.inputs.platform != PLATFORM_MACOS)
+    let m = ui_grid_layout(own_w, min_w, p.inputs.platform != PLATFORM_MACOS, card_h)
     let late_hero_h = if p.plan.hero_image_height > 0.0 { 0.0 } else { metric.block_h }
     let above = ui_page_above(p.plan, late_hero_h > 0.0 || ui_page_hero_height(p.inputs.platform, p.plan) > 0.0)
     let gap = ui_block_gap(p.inputs.platform, p.plan, UiBlockPlan { kind: UI_BLOCK_GRID, first: 0u64, end: 0u64 }, above)
@@ -4038,6 +4042,7 @@ pub fn ui_page_begin_grid<Msg>(p: Page<Msg>, id: str, count: u64, min_tile_w: f3
             has_selection,
             goal_row: -1i64,
             items: Vec.with_capacity(range.1 - range.0),
+            card_h,
         },
         first: range.0,
         end: range.1,
@@ -4099,7 +4104,7 @@ pub fn ui_page_begin_grid_item<Msg>(p: Page<Msg>, sc: UiGridScope, index: u64) -
             image_path: "",
             image_tex_id: 0u32,
             image_fit: false,
-            placeholder_symbol: "photo",
+            placeholder_symbol: if sc.plan.card_h > 0.0 { "" } else { "photo" },
             selected: false,
             context_actions: Vec.new(),
         },

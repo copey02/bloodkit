@@ -1,0 +1,259 @@
+namespace bloodkit
+
+// --- A canvas that takes a whole page (`Page.canvas`, `Destination.canvas`, `Cover.canvas`) ---
+//
+// The commands are those of `Section.canvas`. The page's canvas is the only control of a form section, so ids, fields, the
+// snapshot and the audit find it where they find a form's. ui_runtime_canvas.blood draws it and follows the drags.
+
+/// Where a drag on a `cv.drag_region` stands in it.
+@derive(Copy, Eq)
+pub enum CanvasDragPhase {
+    /// The press itself, before anything moved: a click on a track goes there at once
+    Began,
+    Changed,
+    /// The mouse or finger went up, or the system took the touch away. It comes once after every `Began`
+    Ended,
+}
+
+/// A step of a drag on a `cv.drag_region`.
+@derive(Copy, Eq)
+pub struct CanvasDrag {
+    /// 0 at the side of the region where the canvas's own x is smallest, 1 at the other one. It stays within them when the
+    /// pointer leaves the region
+    pub x: f32
+    /// 0 at the top, 1 at the bottom
+    pub y: f32
+    pub phase: CanvasDragPhase
+}
+
+/// How a `cv.drag_region_ex` describes itself to VoiceOver.
+pub struct CanvasDragOptions {
+    pub at: f32 = -1.0
+    pub value: str = ""
+}
+
+pub fn CanvasDragOptions.new() -> CanvasDragOptions { CanvasDragOptions {} }
+/// Where the region stands now, from 0 to 1, and what VoiceOver says for that: "1:24 of 3:50". Swiping up or down in
+/// VoiceOver then moves on from there by a tenth
+pub fn CanvasDragOptions.with_value(move o: CanvasDragOptions, at: f32, text: str) -> CanvasDragOptions {
+    o.at = fmin_f32(fmax_f32(at, 0.0), 1.0)
+    o.value = text.clone()
+    o
+}
+
+/// A step of a drag as the window heard it, on the region with the key `id`.
+pub struct UiCanvasDragEv {
+    pub id: str
+    pub x: f32
+    pub y: f32
+    pub phase: CanvasDragPhase
+}
+
+// --- Its builders ---
+
+/// A canvas that is about to be described, `w` by `h` points large.
+priv fn ui_canvas_begin<Msg>(inputs: UiFrameInputs, key: str, w: f32, h: f32) -> CanvasScope<Msg> {
+    CanvasScope {
+        cmds: Vec.new(),
+        width: w,
+        height: h,
+        clicked_id: inputs.clicked_id.clone(),
+        menu_action_id: inputs.menu_action_id,
+        consumed: inputs.consumed,
+        prefix: key.clone(),
+        pane: inputs.pane.clone(),
+        drags: inputs.canvas_drags.clone(),
+    }
+}
+
+/// Its control in the plan. The messages stay in the scope.
+priv fn ui_canvas_end<Msg>(mut cv: CanvasScope<Msg>, ax_label: str, move place: str) -> UiControlPlan {
+    let c = ui_ctrl_base(UI_CTRL_CANVAS, cv.prefix, ax_label)
+    c.height = cv.height
+    c.f32_val = cv.width
+    c.text = move place
+    c.canvas_cmds = std.mem.take(mut cv.cmds)
+    c.menus = std.mem.take(mut cv.menus)
+    c.regions = std.mem.take(mut cv.regions)
+    c
+}
+
+/// The size a canvas that takes a page or cover was drawn at last, or the window's until it was.
+priv fn ui_canvas_size(inputs: UiFrameInputs, place: str, height: f32) -> (f32, f32) {
+    let w = if inputs.viewport_w > 1.0 { inputs.viewport_w } else { 390.0 }
+    let h = if inputs.viewport_h > 1.0 { inputs.viewport_h } else { 700.0 }
+    for known in inputs.canvas_widths.view_of() {
+        if known.place != place { continue }
+        w = known.w
+        if known.h > 0.0 { h = known.h }
+    }
+    (w, if height > 0.0 { fmax_f32(height, 1.0) } else { h })
+}
+
+/// The one section that holds a page's or a cover's canvas.
+priv fn ui_canvas_section(move c: UiControlPlan, fills: bool) -> UiFormSectionPlan {
+    c.fills = fills
+    let controls: Vec<UiControlPlan> = Vec.with_capacity(1u64)
+    controls.push(move c)
+    UiFormSectionPlan { title: "", footer: "", controls: move controls }
+}
+
+priv fn ui_page_canvas_place<Msg>(p: Page<Msg>, id: str) -> str { "${p.inputs.place}/${p.plan.id}/canvas/${id}" }
+
+priv fn ui_page_begin_canvas<Msg>(p: Page<Msg>, id: str, height: f32) -> CanvasScope<Msg> {
+    let (w, h) = ui_canvas_size(p.inputs, ui_page_canvas_place(p, id), height)
+    ui_canvas_begin(p.inputs, ui_key(p.inputs, UI_CTRL_CANVAS, id), w, h)
+}
+
+priv fn ui_page_end_canvas<Msg>(mut p: Page<Msg>, move cv: CanvasScope<Msg>, id: str, height: f32, ax_label: str) {
+    let c = ui_canvas_end(mut cv, ax_label, ui_page_canvas_place(p, id))
+    for m in move cv.emitted { p.emitted.push(move m) }
+    let n = p.plan.form_sections.len()
+    p.plan.form_sections.push(ui_canvas_section(move c, height <= 0.0))
+    ui_page_add_block(mut p, UI_BLOCK_CANVAS, n, n + 1u64, 0.0)
+}
+
+/// A drawing that takes the whole page, in place of a list or form: a player, a timeline, a board. The bars, the sidebar and
+/// the sheets around it stay the system's.
+///
+/// With `height` 0 it is exactly as large as the page between its bars, and `cv.width` and `cv.height` say how large that
+/// is. With a height above 0 it is as wide as the page and scrolls in a native scroll view.
+///
+/// ```blood
+/// p.canvas("player", 0.0, "Now playing: ${song.title}") { cv =>
+///     cv.image(song.cover, 24.0, 24.0, 240.0, 240.0, 12.0)
+///     cv.text(song.title, 24.0, 280.0, 22.0, 700u32, .Default)
+///     cv.tap_region("play", 24.0, 320.0, 44.0, 44.0, "Play", .TogglePlay)
+/// }
+/// ```
+///
+/// `ax_label` says what the drawing shows, for VoiceOver. It is the only block of its page; give a drawing among other
+/// blocks to `s.canvas`. At rest it takes no frames.
+@inline
+pub fn Page.canvas<Msg>(mut p: Page<Msg>, id: str, height: f32, ax_label: str, body: (mut CanvasScope<Msg>) -> () from { body }) {
+    let cv = ui_page_begin_canvas(p, id, height)
+    body(mut cv)
+    ui_page_end_canvas(mut p, move cv, id, height, ax_label)
+}
+
+/// `Page.canvas` on the destination's own page.
+@inline
+pub fn Destination.canvas<Msg>(mut d: Destination<Msg>, id: str, height: f32, ax_label: str, body: (mut CanvasScope<Msg>) -> () from { body }) {
+    let cv = ui_page_begin_canvas(d.root, id, height)
+    body(mut cv)
+    ui_page_end_canvas(mut d.root, move cv, id, height, ax_label)
+}
+
+priv fn ui_cover_begin_canvas<Msg>(c: Cover<Msg>, id: str, height: f32) -> CanvasScope<Msg> {
+    let (w, h) = ui_canvas_size(c.inputs, "cover/canvas/${id}", height)
+    ui_canvas_begin(c.inputs, ui_key(c.inputs, UI_CTRL_CANVAS, id), w, h)
+}
+
+priv fn ui_cover_end_canvas<Msg>(mut c: Cover<Msg>, move cv: CanvasScope<Msg>, id: str, height: f32, ax_label: str) {
+    let ctrl = ui_canvas_end(mut cv, ax_label, "cover/canvas/${id}")
+    for m in move cv.emitted { c.emitted.push(move m) }
+    c.plan.has_canvas = true
+    c.plan.form_sections.push(ui_canvas_section(move ctrl, height <= 0.0))
+}
+
+/// `Page.canvas` for all of a cover below its title and Close button. It takes the place of a form.
+@inline
+pub fn Cover.canvas<Msg>(mut c: Cover<Msg>, id: str, height: f32, ax_label: str, body: (mut CanvasScope<Msg>) -> () from { body }) {
+    let cv = ui_cover_begin_canvas(c, id, height)
+    body(mut cv)
+    ui_cover_end_canvas(mut c, move cv, id, height, ax_label)
+}
+
+/// The canvas that takes all of a page, by its form section.
+priv fn ui_page_canvas(page: UiPagePlan) -> Option<u64> {
+    for b in page.blocks { if b.kind == UI_BLOCK_CANVAS { return .Some(b.first) } }
+    .None
+}
+
+/// The canvas that takes all of a cover, by its form section.
+priv fn ui_cover_canvas(cover: UiCoverPlan) -> Option<u64> {
+    if !cover.has_canvas { return .None }
+    for i in 0..cover.form_sections.len() {
+        let s = cover.form_sections[i]
+        if s.controls.len() == 1u64 && s.controls[0].kind == UI_CTRL_CANVAS && s.controls[0].text.starts_with("cover/canvas/") { return .Some(i) }
+    }
+    .None
+}
+
+// --- What is in a canvas besides shapes and text ---
+
+priv fn ui_canvas_picture<Msg>(mut cv: CanvasScope<Msg>, kind: u32, path: str, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    cv.cmds.push(UiCanvasDraw { kind, x, y, w, h, radius: fmax_f32(radius, 0.0), stroke: 0.0, font_size: 0.0, weight: 400u32, tint: .Default, text: path.clone() })
+}
+
+/// A picture from a file or an `http(s)://` address that fills its box, with round corners; what doesn't fit is cut off
+/// evenly. It is decoded once, off the main thread, at the size it is shown. Until it is there, or if it can't be read, a
+/// quiet box with a photo symbol takes its place.
+///
+/// Shapes drawn after it lie over it, and so does all text.
+pub fn CanvasScope.image<Msg>(mut cv: CanvasScope<Msg>, path: str, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    ui_canvas_picture(mut cv, UI_CV_IMAGE, path, x, y, w, h, radius)
+}
+
+/// `cv.image` shown whole in the middle of its box.
+pub fn CanvasScope.image_fit<Msg>(mut cv: CanvasScope<Msg>, path: str, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    ui_canvas_picture(mut cv, UI_CV_IMAGE_FIT, path, x, y, w, h, radius)
+}
+
+/// An SF Symbol with its middle at `cx`, `cy`, for what a `cv.tap_region` over it does. `.Default` is the label color, as in
+/// `cv.text`.
+pub fn CanvasScope.symbol<Msg>(mut cv: CanvasScope<Msg>, name: str, cx: f32, cy: f32, size: f32, weight: u32, tint: UiTint) {
+    cv.cmds.push(UiCanvasDraw { kind: UI_CV_SYMBOL, x: cx, y: cy, w: 0.0, h: 0.0, radius: 0.0, stroke: 0.0, font_size: size, weight, tint, text: name.clone() })
+}
+
+/// Makes a part of the drawing a button that sends `msg`. It draws nothing itself. VoiceOver finds it as a button called
+/// `ax_label`, the pointer becomes a hand over it, and on the Mac Tab and Space reach it. Give a finger 44 by 44 points.
+///
+/// For content that has no native control, such as a card on a board. A button of the page belongs in its toolbar.
+pub fn CanvasScope.tap_region<Msg>(mut cv: CanvasScope<Msg>, id: str, x: f32, y: f32, w: f32, h: f32, ax_label: str, move msg: Msg) {
+    let key = ui_pane_key(cv.pane, UI_CTRL_CANVAS, id)
+    if !cv.consumed && cv.clicked_id == key { cv.emitted.push(move msg) }
+    cv.regions.push(UiCanvasRegion { id: move key, x, y, w, h, label: ax_label.clone() })
+}
+
+/// Makes a part of the drawing something to drag: a scrubber, a knob, a crop handle. `build_msg` is called for the press,
+/// each move and the end, with where the pointer is in the region. The drag goes on outside the region until the mouse or
+/// finger goes up, and on iOS the page doesn't scroll under it.
+///
+/// ```blood
+/// cv.drag_region("scrub", 24.0, 300.0, cv.width - 48.0, 44.0, "Position") { d => .Scrub(d.x, d.phase) }
+/// ```
+///
+/// The region draws nothing itself. Use `cv.drag_region_ex` to tell VoiceOver where it stands.
+@inline
+pub fn CanvasScope.drag_region<Msg>(
+    mut cv: CanvasScope<Msg>, id: str, x: f32, y: f32, w: f32, h: f32, ax_label: str,
+    build_msg: (CanvasDrag) -> Msg from { build_msg }
+) {
+    let key = ui_canvas_drag_region(mut cv, id, x, y, w, h, ax_label, CanvasDragOptions.new())
+    for i in 0..cv.drags.len() { if ui_canvas_drag_is(cv, i, key) { cv.emitted.push(build_msg(ui_canvas_drag_at(cv, i))) } }
+}
+
+/// `cv.drag_region` with a value for VoiceOver.
+///
+/// ```blood
+/// cv.drag_region_ex("scrub", 24.0, 300.0, cv.width - 48.0, 44.0, "Position", CanvasDragOptions.new().with_value(at, "1:24 of 3:50")) { d => .Scrub(d.x, d.phase) }
+/// ```
+@inline
+pub fn CanvasScope.drag_region_ex<Msg>(
+    mut cv: CanvasScope<Msg>, id: str, x: f32, y: f32, w: f32, h: f32, ax_label: str, move options: CanvasDragOptions,
+    build_msg: (CanvasDrag) -> Msg from { build_msg }
+) {
+    let key = ui_canvas_drag_region(mut cv, id, x, y, w, h, ax_label, move options)
+    for i in 0..cv.drags.len() { if ui_canvas_drag_is(cv, i, key) { cv.emitted.push(build_msg(ui_canvas_drag_at(cv, i))) } }
+}
+
+priv fn ui_canvas_drag_region<Msg>(mut cv: CanvasScope<Msg>, id: str, x: f32, y: f32, w: f32, h: f32, ax_label: str, move options: CanvasDragOptions) -> str {
+    let key = ui_pane_key(cv.pane, UI_CTRL_CANVAS, id)
+    cv.regions.push(UiCanvasRegion { id: key.clone(), x, y, w, h, label: ax_label.clone(), drags: true, at: options.at, value: move options.value })
+    key
+}
+
+priv fn ui_canvas_drag_is<Msg>(cv: CanvasScope<Msg>, i: u64, key: str) -> bool { !cv.consumed && cv.drags[i].id == key }
+
+priv fn ui_canvas_drag_at<Msg>(cv: CanvasScope<Msg>, i: u64) -> CanvasDrag { CanvasDrag { x: cv.drags[i].x, y: cv.drags[i].y, phase: cv.drags[i].phase } }

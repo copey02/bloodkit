@@ -570,6 +570,17 @@ static uint32_t bk_list_key(SEL selector) {
     return entries;
 }
 
+/// Text was selected in what the page draws. There is one selection at a time, so a text area's ends. Copy goes to whoever has
+/// the keyboard, and that can still be the sidebar or a field: the page takes it, except from a text area, which copies this
+/// selection itself (`bkDrawnSelection`), and in a sheet, whose page never has it.
+- (void)takeKeysForSelection {
+    for (BKMacHostedTextEntry *e in _hostedTexts.allValues) {
+        NSRange sel = e.textView.selectedRange;
+        if (e.textView && sel.length > 0u && !e.textView.hasMarkedText) e.textView.selectedRange = NSMakeRange(NSMaxRange(sel), 0u);
+    }
+    if (!_inSheet && ![self.window.firstResponder isKindOfClass:BKMacHostedTextView.class]) [self giveKeysTo:self];
+}
+
 /// Tab goes through the fields and controls in that order, in a window from the sidebar and the page's list to the search
 /// field, and in a sheet then to its buttons.
 - (NSArray<NSView *> *)keyViewsInOrder {

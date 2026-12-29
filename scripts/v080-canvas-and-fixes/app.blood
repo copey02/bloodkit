@@ -1,0 +1,134 @@
+/// The app of scripts/test-v080-canvas-and-fixes.sh: canvases that take a page, a cover, a pushed page and the inspector, and a
+/// page of selectable text beside fields. The harness sends it commands and reads the page's title, which says how it stands.
+namespace studio
+
+pub struct Data { pub art: str }
+pub struct Win {
+    pub n: u64       // how many things happened
+    pub last: str    // the last of them
+    pub at: f32      // where the scrubber stands
+    pub drags: str   // the steps of the last drag: b(egan), c(hanged), e(nded)
+    pub spot: str    // where the board was dragged to
+    pub tab: str
+    pub path: bloodkit.NavPath
+    pub cover: bool
+    pub asked: u64   // how often the app asked for the inspector
+    pub draft: str
+    pub name: str
+}
+
+pub enum Msg { Command(str), Press(str), Scrub(bloodkit.CanvasDrag), Move(bloodkit.CanvasDrag) }
+
+pub fn init_data() -> Data { Data { art: "" } }
+pub fn init_win() -> Win {
+    Win {
+        n: 0u64, last: "start", at: 0.25, drags: "", spot: "", tab: "stage", path: bloodkit.NavPath.new(), cover: false, asked: 0u64,
+        draft: "Words of my own", name: "Song",
+    }
+}
+
+fn percent(v: f32) -> str { "${(v * 100.0).round().to_u64()}" }
+
+/// A player: a picture, one that is missing, two buttons and a scrubber. The pad stands 20 points above the bottom, and its
+/// name says how large the drawing is.
+fn player(d: Data, w: Win, mut cv: bloodkit.CanvasScope<Msg>, name: str) {
+    cv.image(d.art, 20.0, 20.0, 120.0, 120.0, 16.0)
+    cv.image("/nowhere/missing.png", 160.0, 20.0, 120.0, 120.0, 16.0)
+    cv.text("The ${name}", 20.0, 150.0, 17.0, 600u32, .Default)
+    cv.symbol("backward.fill", 42.0, 202.0, 18.0, 600u32, .Default)
+    cv.tap_region("back", 20.0, 180.0, 44.0, 44.0, "Back", .Press("back"))
+    cv.symbol("play.fill", 102.0, 202.0, 24.0, 600u32, .Blue)
+    cv.tap_region("play", 80.0, 180.0, 44.0, 44.0, "Play", .Press("play:${name}"))
+    let track = cv.width - 40.0
+    cv.rect(20.0, 250.0, track, 4.0, 2.0, .Gray)
+    cv.circle(20.0 + track * w.at, 252.0, 7.0, .Blue)
+    cv.drag_region_ex("scrub", 20.0, 230.0, track, 44.0, "Position", bloodkit.CanvasDragOptions.new().with_value(w.at, "${percent(w.at)} percent")) { s => .Scrub(s) }
+    cv.rect(20.0, cv.height - 70.0, 100.0, 50.0, 8.0, .Green)
+    cv.drag_region("pad", 20.0, cv.height - 70.0, 100.0, 50.0, "Pad ${cv.width.round().to_u64()} by ${cv.height.round().to_u64()}") { s => .Move(s) }
+}
+
+pub fn draw(mut d: Data, mut w: Win, mut app: bloodkit.App<Msg>) {
+    if app.wake_tag(900u32) is .Some(c) { app.emit(.Command(c.1)) }
+    app.active_destination(mut w.tab)
+    app.nav_path(mut w.path)
+    let state = "n=${w.n} last=${w.last} at=${percent(w.at)} drags=[${w.drags}] spot=[${w.spot}] tab=${w.tab} depth=${w.path.depth()} draft=[${w.draft.replace("\n", "|")}] "
+    app.title("Studio")
+    app.destination("stage", "Stage", "play.circle") { p =>
+        p.title(state)
+        p.canvas("board", 0.0, "Now playing") { cv => player(d, w, mut cv, "stage") }
+        if w.path.top_id() == "deep" { p.pushed_page("deep", state) { q => q.canvas("board", 0.0, "Now playing, deeper") { cv => player(d, w, mut cv, "deep") } } }
+        if app.inputs.platform == bloodkit.PLATFORM_MACOS {
+            p.detail("info", "Info") { q => q.canvas("board", 0.0, "Waveform") { cv =>
+                cv.rect(20.0, 20.0, cv.width - 40.0, 60.0, 8.0, .Purple)
+                cv.tap_region("wave", 20.0, 20.0, cv.width - 40.0, 60.0, "Waveform", .Press("wave"))
+            } }
+            p.keep_detail()
+            p.show_detail(w.asked)
+        }
+    }
+    app.destination("tall", "Tall", "arrow.up.and.down") { p =>
+        p.title(state)
+        p.canvas("board", 2000.0, "A long board") { cv => player(d, w, mut cv, "tall") }
+        if app.inputs.platform == bloodkit.PLATFORM_MACOS {
+            p.detail("info", "Info") { q => q.form { f => f.section("Tall") { s => s.text("Its details") } } }
+            p.keep_detail()
+        }
+    }
+    app.destination("notes", "Notes", "note.text") { p =>
+        p.title(state)
+        p.form { f =>
+            f.section("Mine") { s =>
+                s.text_field("name", "Name", mut w.name, "")
+                s.text_area("draft", "Draft", mut w.draft, 60.0)
+            }
+            f.section("Drawn") { s =>
+                s.markdown("said", "Markdown words to copy.")
+                s.code("code", "swift", "let copied = true")
+                s.diff("patch", "--- a/one.txt\n+++ b/one.txt\n@@ -1 +1 @@\n-before the change\n+after the change\n")
+            }
+        }
+    }
+    app.destination("talk", "Talk", "bubble") { p =>
+        p.title(state)
+        p.chat("talk") { c =>
+            c.user("ask", "A question")
+            c.assistant("reply", "Chat words to copy.")
+            c.composer("own", .Press("send")) { b => b.text(mut w.draft, "Message") }
+        }
+    }
+    if w.cover { app.cover("full") { c =>
+        c.title(state)
+        c.on_dismiss(.Press("closed"))
+        c.canvas("board", 0.0, "Now playing, large") { cv => player(d, w, mut cv, "cover") }
+    } }
+}
+
+fn step(mut w: Win, s: bloodkit.CanvasDrag) {
+    match s.phase {
+        .Began => w.drags = "b",
+        .Changed => w.drags.push("c"),
+        .Ended => w.drags.push("e"),
+    }
+}
+
+pub fn on(mut d: Data, mut w: Win, move m: Msg, mut fx: bloodkit.Effects<Msg>) {
+    w.n = w.n + 1u64
+    match m {
+        .Command(c) => {
+            w.last = "command"
+            if c.starts_with("go:") { w.tab = c[3u64..c.len()].clone() }
+            else if c.starts_with("art:") { d.art = c[4u64..c.len()].clone() }
+            else if c.starts_with("copy:") { fx.copy_text(c[5u64..c.len()].clone()) }
+            else if c == "push" { w.path.push("deep", "Deeper") }
+            else if c == "pop" { let _ = w.path.pop() }
+            else if c == "cover" { w.cover = true }
+            else if c == "ask" { w.asked = w.asked + 1u64 }
+        }
+        .Press(what) => {
+            w.last = what.clone()
+            if what == "closed" { w.cover = false }
+        }
+        .Scrub(s) => { w.last = "scrub"; w.at = s.x; step(mut w, s) }
+        .Move(s) => { w.last = "pad"; w.spot = "${percent(s.x)},${percent(s.y)}"; step(mut w, s) }
+    }
+}

@@ -313,8 +313,9 @@ priv fn audit_runs(ctx: RenderContext) -> Vec<AuditRun> {
     runs
 }
 
-priv fn audit_is_control(role: u32) -> bool {
-    (role >= AX_ROLE_BUTTON && role <= AX_ROLE_STEPPER) || role == AX_ROLE_ROW
+priv fn audit_is_control(h: HitRegion) -> bool {
+    // A part of a canvas that is dragged on without telling where it stands is a group to VoiceOver
+    (h.role >= AX_ROLE_BUTTON && h.role <= AX_ROLE_STEPPER) || h.role == AX_ROLE_ROW || h.no_scroll_cancel
 }
 
 priv fn audit_shown(h: HitRegion) -> Rect { if h.has_clip { rect_isect(h.rect, h.clip_rect) } else { h.rect } }
@@ -342,10 +343,29 @@ priv fn audit_mid(ctx: RenderContext, r: Rect, has_clip: bool, clip: Rect) -> Po
     Point.new(rect_center_x(of), rect_center_y(of))
 }
 
+/// Whether `clip` is the part of the scroll view at `r` that a bar, or a list over it, leaves free.
+priv fn audit_is_view_of(r: Rect, clip: Rect) -> bool {
+    clip.w >= r.w - 1.0 && clip.y >= r.y - 1.0 && rect_bottom(clip) <= rect_bottom(r) + 1.0
+}
+
+/// Whether the box around a text is itself cut off at the edge of its scroll view, so all of it can come into view.
+priv fn audit_goes_on(ctx: RenderContext, r: Rect, box: Rect) -> bool {
+    if r.x < box.x - 1.0 || rect_right(r) > rect_right(box) + 1.0 { return false }
+    for h in ctx.hit_regions {
+        let view = h.clip_rect
+        if !h.has_clip || ((view.y - box.y).abs() >= 1.0 && (rect_bottom(view) - rect_bottom(box)).abs() >= 1.0) { continue }
+        for s in ctx.native_scroll_pending { if audit_is_view_of(s.rect, view) { return true } }
+    }
+    false
+}
+
 /// A clip that high is a page or a list, which scrolls: what it cuts off above or below comes into view.
 priv fn audit_scrolls(ctx: RenderContext, clip: Rect) -> bool {
     if clip.h >= ctx.viewport.h * 0.4 { return true }
-    for s in ctx.native_scroll_pending { if (s.rect.y - clip.y).abs() < 1.0 && (s.rect.h - clip.h).abs() < 1.0 { return true } }
+    for s in ctx.native_scroll_pending {
+        if (s.rect.y - clip.y).abs() < 1.0 && (s.rect.h - clip.h).abs() < 1.0 { return true }
+        if audit_is_view_of(s.rect, clip) { return true }
+    }
     false
 }
 
@@ -362,6 +382,8 @@ priv fn audit_scrolls_sideways(ctx: RenderContext, at: Point) -> bool {
 
 /// How far `r` sticks out of what shows it, in points: past its sides, and past its top or bottom if that doesn't scroll.
 priv fn audit_cut(ctx: RenderContext, r: Rect, has_clip: bool, clip: Rect, area: Rect) -> f32 {
+    // A box within a scroll view, and the part of that which is seen, have nothing in common: it is scrolled away
+    if has_clip && rect_right(clip) < -100000.0 { return 0.0 }
     // Wholly out of sight: a row that is scrolled away, or the slack a list keeps around its screen
     if has_clip && (r.y >= rect_bottom(clip) || rect_bottom(r) <= clip.y) && audit_scrolls(ctx, clip) { return 0.0 }
     let x0 = if has_clip { fmax_f32(0.0, clip.x) } else { 0.0 }
@@ -486,7 +508,10 @@ pub fn ui_audit_frame(ctx: RenderContext, touch: bool, area: Rect, mut out: UiAu
 priv fn audit_menus(hits: Vec<HitRegion>, mut out: UiAuditReport) {
     for h in hits {
         if !h.has_menu { continue }
-        let center = Point.new(rect_center_x(h.rect), rect_center_y(h.rect))
+        // Of a row or card at the edge of its page, the part that is seen
+        let seen = audit_shown(h)
+        if seen.w <= 1.0 || seen.h <= 1.0 { continue }
+        let center = Point.new(rect_center_x(seen), rect_center_y(seen))
         if hit_test_vec(hits, h.surface_id, center, EV_RIGHT_MOUSE_DOWN) is .Some(hit) && hit.id == h.id { continue }
         audit_add(mut out, AUDIT_UNREACHABLE_MENU, "error", h.id, "a right click at the center cannot reach this context menu", h.rect)
     }
@@ -511,10 +536,9 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
     let controls: Vec<u64> = Vec.new()
     // The part of each that is seen
     let shown: Vec<Rect> = Vec.new()
-    let rects: Vec<Rect> = Vec.new()
     for i in 0..hits.len() {
         let h = hits[i]
-        if !audit_is_control(h.role) || !rect_contains(area, audit_mid(ctx, h.rect, h.has_clip, h.clip_rect)) { continue }
+        if !audit_is_control(h) || !rect_contains(area, audit_mid(ctx, h.rect, h.has_clip, h.clip_rect)) { continue }
         if h.rect.w <= 0.5 || h.rect.h <= 0.5 {
             audit_add(mut out, AUDIT_CLIPPED, "error", h.id, "the control is ${audit_n(h.rect.w)} x ${audit_n(h.rect.h)} points", h.rect)
             continue
@@ -530,7 +554,6 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
         if seen.w <= 0.5 || seen.h <= 0.5 { continue }
         controls.push(i)
         shown.push(seen)
-        rects.push(h.rect)
         out.controls = out.controls + 1u64
         // Switches and steppers of UIKit have Apple's own size, and VoiceOver gets their whole row
         if touch && !h.disabled && !h.native_hosted && (h.rect.w < 43.9 || h.rect.h < 43.9) && !audit_has_room(hits, i) {
@@ -550,6 +573,8 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
             // A row holds its button, and a text field its clear button. Else one of the two can't be hit in part
             if (audit_inside(qr, pr) && (p.role == AX_ROLE_ROW || p.press_row || p.role == AX_ROLE_TEXT_FIELD))
                 || (audit_inside(pr, qr) && (q.role == AX_ROLE_ROW || q.press_row || q.role == AX_ROLE_TEXT_FIELD)) { continue }
+            // A board that is dragged holds what can be pressed on it, if that comes after it
+            if p.no_scroll_cancel && audit_inside(qr, pr) { continue }
             audit_add(mut out, AUDIT_OVERLAP, "error", q.id, "covers ${audit_n(both.w)} x ${audit_n(both.h)} points of ${ui_key_id(p.id)}", both)
         }
     }
@@ -560,7 +585,7 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
         if !rect_contains(area, mid) { continue }
         let cut = audit_cut(ctx, t.r, t.has_clip, t.clip, area)
         // A letter's picture has a pixel of room around it
-        if cut > 1.0 {
+        if cut > 1.0 && !(t.has_clip && audit_goes_on(ctx, t.r, t.clip)) {
             let big = ctx.dynamic_type_scale > 2.0 && !audit_scrolls(ctx, t.clip) && t.has_clip
             audit_add(mut out, if big { AUDIT_OVERFLOW } else { AUDIT_CLIPPED }, "error", "", "${audit_n(cut)} points of ${audit_what(t.glyphs)} are cut off", t.r)
         }
@@ -571,14 +596,14 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
 
         let dim = false
         for k in 0..controls.len() {
-            let at = rects[k]
+            let at = shown[k]
             if cy < at.y || cy > at.y + at.h || !rect_contains(at, Point.new(cx, cy)) { continue }
             let h = hits[controls[k]]
             if h.disabled { dim = true }
-            // Its own letters: nothing may stick out of a row or a button
+            // Its own letters: nothing may stick out of a row or a button. What is dragged shows no box that they could leave
             let over = fmax_f32(h.rect.y - t.r.y, rect_bottom(t.r) - rect_bottom(h.rect))
             if !audit_scrolls_sideways(ctx, mid) { over = fmax_f32(over, fmax_f32(h.rect.x - t.r.x, rect_right(t.r) - rect_right(h.rect))) }
-            if over > 1.0 && !h.native_hosted {
+            if over > 1.0 && !h.native_hosted && !h.no_scroll_cancel {
                 audit_add(mut out, AUDIT_OVERFLOW, "error", h.id, "${audit_what(t.glyphs)} sticks ${audit_n(over)} points out of it", t.r)
             }
         }
@@ -590,6 +615,9 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
         for k in i + 1u64..runs.len() {
             if runs[k].r.y >= bottom || runs[k].r.y + runs[k].r.h <= top || runs[k].layer != t.layer { continue }
             let both = rect_isect(t.r, runs[k].r)
+            // Text that is scrolled out of its view is under a bar or a list without being seen there
+            if t.has_clip { both = rect_isect(both, t.clip) }
+            if runs[k].has_clip { both = rect_isect(both, runs[k].clip) }
             // Tails of one line and tall letters of the next may touch
             if both.w > 2.0 && both.h > 2.0 && both.h > fmin_f32(t.r.h, runs[k].r.h) * 0.3 {
                 audit_add(mut out, AUDIT_OVERLAP, "error", "", "${audit_what(t.glyphs)} and another text share ${audit_n(both.w)} x ${audit_n(both.h)} points", both)
@@ -611,7 +639,7 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
 
 // --- Drawing a plan ---
 
-priv fn audit_begin_ios(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan, w: f32, insets: EdgeInsets) needs { BkHost } {
+priv fn audit_begin_ios(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan, w: f32, insets: EdgeInsets, h: f32 = AUDIT_PAGE_H) needs { BkHost } {
     host.platform = p.platform
     host.horizontal_size_class = if p.compact { SIZE_CLASS_COMPACT } else { SIZE_CLASS_REGULAR }
     host.vertical_size_class = if p.height < 500.0 { SIZE_CLASS_COMPACT } else { SIZE_CLASS_REGULAR }
@@ -625,7 +653,7 @@ priv fn audit_begin_ios(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan,
     if p.contrast { prefs.increase_contrast = 1u32 }
     prefs.layout_rtl = if p.rtl { 1u32 } else { 0u32 }
     prefs.diff_without_color = if p.dwc { 1u32 } else { 0u32 }
-    ctx_begin_frame(mut host.ctx, host.win.handle, w, AUDIT_PAGE_H, 2.0, p.light, 0.0, prefs)
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, h, 2.0, p.light, 0.0, prefs)
     // On a Mac the host answers with AppKit's colours
     host.ctx.is_ios_platform = true
     host.ctx.surface_insets = insets
@@ -639,9 +667,12 @@ priv fn audit_ios_page(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan, 
     out.page = page.id.clone()
     let rt = UiWindowRuntime.new("Audit", "dev.bloodkit.audit")
     rt.platform = p.platform
+    // A canvas that fills its page has the screen's height, everything else as much as it needs
+    let h = AUDIT_PAGE_H
+    if ui_page_canvas(page) is .Some(i) && page.form_sections[i].controls[0].fills { h = p.height }
     // A list takes its row height from the first rows it draws, so the second frame is the one a person sees
     for _ in 0..2u64 {
-        audit_begin_ios(mut host, p, plan, w, insets)
+        audit_begin_ios(mut host, p, plan, w, insets, h)
         let _ = ui_ios_draw_page_surface(mut rt, mut host, page, list_beside)
     }
     ui_audit_frame(host.ctx, true, Rect.new(0.0, 0.0, host.ctx.viewport.w, host.ctx.viewport.h), mut out)
@@ -659,7 +690,19 @@ priv fn audit_has_canvas(plan: UiPlan) -> bool {
         if ui_has_canvas(d.root_page.form_sections.view_of()) || ui_has_canvas(d.detail_page.form_sections.view_of()) { return true }
         for g in d.pushed_pages { if ui_has_canvas(g.form_sections.view_of()) { return true } }
     }
+    if plan.cover.open && plan.cover.has_canvas { return true }
     (plan.sheet.open && ui_has_canvas(plan.sheet.form_sections.view_of())) || (plan.settings.enabled && ui_has_canvas(plan.settings.page.form_sections.view_of()))
+}
+
+/// The canvas of an open cover, as a page that has nothing else.
+priv fn audit_cover_page(plan: UiPlan) -> Option<UiPagePlan> {
+    if !plan.cover.open { return .None }
+    let .Some(i) = ui_cover_canvas(plan.cover) else { return .None }
+    let page = ui_cover_canvas_page(plan.cover)
+    page.id = "cover ${plan.cover.id}"
+    page.form_sections.push(plan.cover.form_sections[i].clone())
+    page.blocks.push(UiBlockPlan { kind: UI_BLOCK_CANVAS, first: 0u64, end: 1u64 })
+    .Some(move page)
 }
 
 /// The system draws bar buttons, and only their names can be wrong.
@@ -685,6 +728,7 @@ priv fn audit_ios(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan, mut w
             audit_ios_page(mut host, p, plan, pushed, p.width - (if split { list_w } else { 0.0 }), beside, false, mut widths, mut out)
         }
     }
+    if audit_cover_page(plan) is .Some(page) { audit_ios_page(mut host, p, plan, page, p.width, p.insets, false, mut widths, mut out) }
     if plan.sheet.open {
         out.page = "sheet ${plan.sheet.id}"
         let rt = UiWindowRuntime.new("Audit", "dev.bloodkit.audit")
@@ -1041,7 +1085,10 @@ priv fn audit_pure_canvas_cmds(
         let col = ui_resolve_tint(m.tint, sys, accent)
         let x = cr.x + m.x
         let y = cr.y + m.y
-        if m.kind == UI_CV_RECT || m.kind == UI_CV_DIVIDER {
+        if ui_canvas_is_picture(m) {
+            // Its box, as it looks until the picture is there
+            ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(x, y, m.w, m.h), ctx.palette.surface_subtle, m.radius, 0.0, Color.clear())
+        } else if m.kind == UI_CV_RECT || m.kind == UI_CV_DIVIDER {
             let ink = if m.kind == UI_CV_DIVIDER && !p.contrast { Color.rgba(col.r, col.g, col.b, 0.35) } else { col }
             let r = Rect.new(x, y, m.w, m.h)
             ctx_add_rect(mut ctx, LAYER_BASE_CHROME, r, ink, m.radius, 0.0, Color.clear())
@@ -1119,6 +1166,7 @@ priv fn audit_pure_canvas_cmds(
             }
         }
     }
+    for area in c.regions { ctx_add_hit(mut ctx, ui_canvas_region_hit(area, Rect.new(cr.x + area.x, cr.y + area.y, area.w, area.h))) }
     ctx_pop_clip(mut ctx)
     if p.dwc && texts == 0u64 {
         for i in 1..dots.len() {
@@ -1297,9 +1345,15 @@ priv fn audit_pure_dwc_rows(p: UiAuditProfile, rows: Vec<UiRowPlan>, mut out: Ui
 priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool, mut pure: AuditPure, mut out: UiAuditReport) -> RenderContext needs { UiHost } {
     pure.runs.clear()
     out.page = page.id.clone()
-    let h = if p.platform == PLATFORM_MACOS { p.height } else { AUDIT_PAGE_H }
+    if ui_page_canvas(page) is .Some(i) { return audit_pure_canvas_page(p, page, page.form_sections[i].controls[0], w, mut pure, mut out) }
+    let talk = ui_page_chat(page)
+    let h = if p.platform == PLATFORM_MACOS && talk is .None { p.height } else { AUDIT_PAGE_H }
     let ctx = audit_pure_begin(p, w, h)
     audit_toolbar(page, mut out)
+    if talk is .Some(i) {
+        audit_pure_chat(mut ctx, p, page, page.chats[i], w, mut pure, mut out)
+        return ctx
+    }
     let x: f32 = 16.0
     let content_w = fmax_f32(60.0, w - 32.0)
     let row_h: f32 = if touch { fmax_f32(74.0, 44.0 * p.text_scale) } else { 52.0 }
@@ -1353,9 +1407,167 @@ priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool
         }
     }
     if page.collections.len() > 0u64 {
-        let _ = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut pure, mut out)
+        y = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut pure, mut out)
     }
+    for g in page.grids { if g.card_h > 0.0 { y = audit_pure_cards(mut ctx, p, g, x, y, content_w, mut pure, mut out) } }
     ctx
+}
+
+/// The title bar of a Mac window, or the title of a cover there.
+priv const AUDIT_MAC_BAR_H: f32 = 56.0
+
+/// Where the canvas of a page `w` points wide begins, and how large it is if it fills that page.
+priv fn audit_canvas_area(p: UiAuditProfile, w: f32) -> Rect {
+    let top = if p.platform == PLATFORM_MACOS { AUDIT_MAC_BAR_H } else { p.insets.top }
+    Rect.new(p.insets.left, top, fmax_f32(w - p.insets.left - p.insets.right, 60.0), fmax_f32(p.height - top - p.insets.bottom, 1.0))
+}
+
+/// A page that is one canvas, at the size it was described for.
+priv fn audit_pure_canvas_page(p: UiAuditProfile, page: UiPagePlan, c: UiControlPlan, w: f32, mut pure: AuditPure, mut out: UiAuditReport) -> RenderContext needs { UiHost } {
+    let area = audit_canvas_area(p, w)
+    let cr = Rect.new(area.x, area.y, c.f32_val, c.height)
+    let ctx = audit_pure_begin(p, w, fmax_f32(p.height, rect_bottom(cr) + p.insets.bottom))
+    audit_toolbar(page, mut out)
+    audit_pure_hit(mut ctx, p, c.id, cr.x, cr.y, cr.w, cr.h, AX_ROLE_GROUP, c.label, false)
+    audit_pure_canvas_cmds(mut ctx, p, c, cr, mut pure, mut out)
+    ctx
+}
+
+/// The cards of `Page.cards`, with their parts where the renderers draw them.
+priv fn audit_pure_cards(mut ctx: RenderContext, p: UiAuditProfile, g: UiGridPlan, x: f32, y: f32, w: f32, mut pure: AuditPure, mut out: UiAuditReport) -> f32 needs { UiHost } {
+    let touch = p.platform != PLATFORM_MACOS
+    let m = ui_grid_layout(w, g.min_tile_w, touch, g.card_h)
+    let t = ui_card_type(touch, if touch { ios_clamped_dt_scale(p.text_scale) } else { 1.0 })
+    let box_w = m.tile_w - t.pad * 2.0
+    for item in g.items {
+        let left = x + (item.index % m.cols).to_f32() * (m.tile_w + m.gap)
+        let top = y + UI_GRID_TOP.to_f32() + (item.index / m.cols).to_f32() * m.row_stride
+        if top + g.card_h > ctx.viewport.h { break }
+        audit_pure_hit(mut ctx, p, item.full_id, left, top, m.tile_w, g.card_h, AX_ROLE_BUTTON, ui_card_ax_label(item), false)
+        ctx.hit_regions[ctx.hit_regions.len() - 1u64].has_menu = item.context_actions.len() > 0u64
+        let has_symbol = item.placeholder_symbol.len() > 0u64
+        let title = audit_text(p, item.title)
+        let lines = if title.trim().len() == 0u64 { 0u64 } else if audit_pure_width(mut pure, title, t.title, 600u32) > box_w { 2u64 } else { 1u64 }
+        let parts = ui_card_parts(t, g.card_h, has_symbol, item.note.len() > 0u64, lines, item.foot.len() > 0u64)
+        let note_x = left + t.pad + (if has_symbol && !t.stacks { t.symbol + 14.0 } else { 0.0 })
+        audit_pure_line(mut ctx, p, item.note, item.full_id, note_x, top + parts.note_y, left + t.pad + box_w - note_x, t.note, 500u32, true, mut pure, mut out)
+        if parts.title_lines > 0u64 { audit_pure_line(mut ctx, p, item.title, item.full_id, left + t.pad, top + parts.title_y, box_w, t.title, 600u32, false, mut pure, mut out) }
+        if parts.text_lines > 0u64 { audit_pure_line(mut ctx, p, item.text, item.full_id, left + t.pad, top + parts.text_y, box_w, t.text, 400u32, false, mut pure, mut out) }
+        audit_pure_line(mut ctx, p, item.foot, item.full_id, left + t.pad, top + parts.foot_y + 2.0, box_w, t.foot, 500u32, false, mut pure, mut out)
+    }
+    y + ui_grid_height(m, g.total_count).to_f32()
+}
+
+/// A button of a chat as high as it can be pressed, with its title if that shows.
+priv fn audit_pure_chat_button(mut ctx: RenderContext, p: UiAuditProfile, b: UiChatButton, x: f32, y: f32, w: f32, h: f32, size: f32, mut pure: AuditPure, mut out: UiAuditReport) needs { UiHost } {
+    audit_pure_hit(mut ctx, p, b.id, x, y, w, h, AX_ROLE_BUTTON, b.label, b.disabled)
+    if b.title.len() == 0u64 || b.disabled { return }
+    let lead: f32 = 10.0 + (if b.symbol.len() > 0u64 { size * 1.5 } else { 0.0 })
+    audit_pure_line(mut ctx, p, b.title, b.id, x + lead, y + (h - size * 1.2) * 0.5, w - lead - 6.0, size, 500u32, false, mut pure, mut out)
+}
+
+/// Buttons side by side, and below each other where they don't fit. Returns how high they are.
+priv fn audit_pure_chat_row(mut ctx: RenderContext, p: UiAuditProfile, buttons: [UiChatButton], x: f32, y: f32, w: f32, hit: f32, size: f32, mut pure: AuditPure, mut out: UiAuditReport) -> f32 needs { UiHost } {
+    if buttons.len() == 0u64 { return 0.0 }
+    let widths: Vec<f32> = Vec.new()
+    for b in buttons {
+        let text = if b.title.len() > 0u64 { audit_pure_width(mut pure, audit_text(p, b.title), size, 500u32) + 20.0 + (if b.symbol.len() > 0u64 { size * 1.5 } else { 0.0 }) } else { 0.0 }
+        widths.push(fmin_f32(fmax_f32(text, hit), w))
+    }
+    let places = ui_chat_flow(widths.view_of(), 4.0, w, false)
+    for i in 0..buttons.len() { audit_pure_chat_button(mut ctx, p, buttons[i], x + places[i].0, y + places[i].1.to_f32() * hit, widths[i], hit, size, mut pure, mut out) }
+    (places[places.len() - 1u64].1 + 1u64).to_f32() * hit
+}
+
+/// A chat: its messages where `draw` put them, as far as they fit, and below them what is around the composer.
+priv fn audit_pure_chat(mut ctx: RenderContext, p: UiAuditProfile, page: UiPagePlan, chat: UiChatPlan, w: f32, mut pure: AuditPure, mut out: UiAuditReport) needs { UiHost } {
+    let touch = p.platform != PLATFORM_MACOS
+    let scale = if touch { ui_chat_scale(ios_clamped_dt_scale(p.text_scale), chat.column) } else { 1.0 }
+    let body: f32 = if touch { 17.0 * scale } else { 13.0 }
+    let size: f32 = if touch { 15.0 * scale } else { 12.0 }
+    let hit: f32 = if touch { fmax_f32(44.0, body * 1.3 + 14.0) } else { 26.0 }
+    let x = fmax_f32((w - chat.column) * 0.5, 0.0)
+    let log = page.form_sections[chat.log].controls.view_of()
+    let fields = page.form_sections[chat.log + 1u64].controls.view_of()
+    let top: f32 = if touch { 12.0 } else { 40.0 }
+    let room = ctx.viewport.h * 0.5
+    let end = top
+    for item in chat.items {
+        let y = top + item.y.to_f32()
+        if y + item.h > room { break }
+        end = y + item.h
+        for part in item.parts {
+            let c = log[part.control]
+            let cr = Rect.new(x + part.x, y + part.y, c.f32_val, c.height)
+            if c.label.len() > 0u64 { audit_pure_hit(mut ctx, p, c.id, cr.x, cr.y, cr.w, cr.h, AX_ROLE_GROUP, c.label, false) }
+            audit_pure_canvas_cmds(mut ctx, p, c, cr, mut pure, mut out)
+            for b in c.rich.buttons { audit_pure_hit(mut ctx, p, b.id, cr.x + b.x, cr.y + b.y, b.w, b.h, AX_ROLE_BUTTON, b.label, false) }
+        }
+        for pic in item.pictures { audit_pure_hit(mut ctx, p, pic.id, x + pic.x, y + pic.y, pic.w, pic.h, AX_ROLE_BUTTON, if pic.label.len() > 0u64 { pic.label } else { "Picture" }, false) }
+        for b in item.buttons { audit_pure_chat_button(mut ctx, p, b, x + b.x, y + b.y, b.w, b.h, size, mut pure, mut out) }
+    }
+
+    let y = end + 24.0
+    if chat.empty is .Some(es) && chat.items.len() == 0u64 {
+        audit_pure_line(mut ctx, p, es.title, "", x, y, chat.column, body * 1.2, 600u32, false, mut pure, mut out)
+        audit_pure_line(mut ctx, p, es.subtitle, "", x, y + body * 1.6, chat.column, body, 400u32, false, mut pure, mut out)
+        y = y + body * 3.4
+    }
+    if chat.find is .Some(f) {
+        y = y + audit_pure_control(mut ctx, p, fields[f.control], x, y, chat.column, mut pure, mut out)
+        audit_pure_line(mut ctx, p, f.status, "", x, y, chat.column, size, 400u32, false, mut pure, mut out)
+        y = y + size * 1.6
+        let row: Vec<UiChatButton> = [f.prev.clone(), f.next.clone(), f.close.clone()].to_vec()
+        y = y + audit_pure_chat_row(mut ctx, p, row.view_of(), x, y, chat.column, hit, size, mut pure, mut out) + 8.0
+    }
+    if chat.prompt is .Some(q) {
+        audit_pure_line(mut ctx, p, q.question, "", x, y, chat.column, body, 600u32, false, mut pure, mut out)
+        y = y + body * 1.4
+        audit_pure_line(mut ctx, p, q.detail, "", x, y, chat.column, size, 400u32, false, mut pure, mut out)
+        y = y + size * 1.6
+        for b in q.choices {
+            audit_pure_chat_button(mut ctx, p, b, x, y, chat.column, hit, size, mut pure, mut out)
+            y = y + hit + 6.0
+        }
+        if q.control is .Some(i) {
+            y = y + audit_pure_control(mut ctx, p, fields[i], x, y, chat.column, mut pure, mut out)
+            audit_pure_chat_button(mut ctx, p, q.send, x, y, hit, hit, size, mut pure, mut out)
+            y = y + hit + 6.0
+        }
+        if q.dismiss is .Some(b) { let row: Vec<UiChatButton> = [b.clone()].to_vec(); y = y + audit_pure_chat_row(mut ctx, p, row.view_of(), x, y, chat.column, hit, size, mut pure, mut out) + 6.0 }
+    }
+    for q in chat.queue {
+        audit_pure_line(mut ctx, p, q.text, q.id, x, y, chat.column, size, 400u32, false, mut pure, mut out)
+        y = y + size * 1.6
+        y = y + audit_pure_chat_row(mut ctx, p, q.buttons.view_of(), x, y, chat.column, hit, size, mut pure, mut out) + 6.0
+    }
+    if chat.status is .Some(s) {
+        audit_pure_line(mut ctx, p, s.text, "", x, y, chat.column, size, 500u32, false, mut pure, mut out)
+        y = y + size * 1.6
+        if s.button is .Some(b) { let row: Vec<UiChatButton> = [b.clone()].to_vec(); y = y + audit_pure_chat_row(mut ctx, p, row.view_of(), x, y, chat.column, hit, size, mut pure, mut out) + 6.0 }
+    }
+    if chat.list is .Some(l) {
+        for item in l.items {
+            audit_pure_hit(mut ctx, p, item.id, x, y, chat.column, fmax_f32(hit, 28.0), AX_ROLE_BUTTON, item.title, false)
+            audit_pure_line(mut ctx, p, item.title, item.id, x + 40.0, y + 6.0, chat.column - 50.0, size, 500u32, false, mut pure, mut out)
+            y = y + fmax_f32(hit, 28.0)
+        }
+        y = y + 8.0
+    }
+    let .Some(b) = chat.composer else { return }
+    for c in b.chips {
+        audit_pure_line(mut ctx, p, c.name, c.remove.id, x, y + 8.0, chat.column - hit - 8.0, size, 400u32, false, mut pure, mut out)
+        audit_pure_chat_button(mut ctx, p, c.remove, x + chat.column - hit, y, hit, hit, size, mut pure, mut out)
+        y = y + hit
+    }
+    y = y + audit_pure_control(mut ctx, p, fields[b.control], x, y, chat.column, mut pure, mut out)
+    let row: Vec<UiChatButton> = Vec.new()
+    for t in b.tools {
+        if t.kind == UI_CHAT_TOOL_SWITCH { y = y + audit_pure_control(mut ctx, p, fields[t.at], x, y, chat.column, mut pure, mut out) } else { row.push(t.button.clone()) }
+    }
+    if b.stop is .Some(stop) { row.push(stop.clone()) }
+    row.push(b.send.clone())
+    let _ = audit_pure_chat_row(mut ctx, p, row.view_of(), x, y, chat.column, hit, size, mut pure, mut out)
 }
 
 /// The pages the pure audit draws, each with the width it gets.
@@ -1371,6 +1583,7 @@ priv fn audit_pure_pages(p: UiAuditProfile, plan: UiPlan) -> Vec<(UiPagePlan, f3
             page.id = "settings"
             out.push((page, p.width))
         }
+        if audit_cover_page(plan) is .Some(page) { out.push((move page, p.width)) }
         return out
     }
     for d in plan.destinations {
@@ -1384,6 +1597,7 @@ priv fn audit_pure_pages(p: UiAuditProfile, plan: UiPlan) -> Vec<(UiPagePlan, f3
             out.push((pushed.clone(), if split { p.width - list_w } else { p.width }))
         }
     }
+    if audit_cover_page(plan) is .Some(page) { out.push((move page, p.width)) }
     out
 }
 
@@ -1440,12 +1654,19 @@ priv fn audit_canvases(p: UiAuditProfile, plan: UiPlan) -> Vec<(str, UiControlPl
     out
 }
 
-/// What the pure audit gives each canvas: the width of its page less the margins.
+/// What the pure audit gives each canvas: the width of its page less the margins. One that is a page has all of it.
 priv fn audit_pure_widths(p: UiAuditProfile, plan: UiPlan) -> Vec<UiCanvasWidth> {
     let out: Vec<UiCanvasWidth> = Vec.new()
     let pages = audit_pure_pages(p, plan.clone())
     for i in 0..pages.len() {
         let (page, w) = pages[i].clone()
+        // A chat has all of its page
+        if ui_page_chat(page) is .Some(k) { out.push(UiCanvasWidth { place: page.chats[k].place.clone(), w }); continue }
+        if ui_page_canvas(page) is .Some(k) {
+            let area = audit_canvas_area(p, w)
+            out.push(UiCanvasWidth { place: page.form_sections[k].controls[0].text.clone(), w: area.w, h: area.h })
+            continue
+        }
         for sec in page.form_sections {
             for c in sec.controls { if c.kind == UI_CTRL_CANVAS { out.push(UiCanvasWidth { place: c.text.clone(), w: fmax_f32(60.0, w - 32.0) }) } }
         }
@@ -1796,6 +2017,7 @@ priv fn craft_blank(page: UiPagePlan) -> bool {
     for c in page.collections { if c.total_count > 0u64 { return false } }
     for g in page.grids { if g.total_count > 0u64 { return false } }
     for s in page.form_sections { if s.controls.len() > 0u64 { return false } }
+    for c in page.chats { if c.empty is .Some(_) { return false } }
     page.adaptive.len() == 0u64
 }
 
@@ -1805,7 +2027,7 @@ priv fn craft_page(p: UiAuditProfile, page: UiPagePlan, root: bool, w: f32, in_i
     craft_toolbar(page, root, mut out)
     craft_empty(page, mut out)
     if craft_blank(page) { craft_add(mut out, AUDIT_CRAFT_BLANK, "error", "page", "there is nothing on this page") }
-    if p.platform == PLATFORM_MACOS && !in_inspector && page.form_sections.len() > 0u64 && !ui_has_canvas(page.form_sections.view_of()) && page.grids.len() == 0u64 && page.adaptive.len() == 0u64 {
+    if p.platform == PLATFORM_MACOS && !in_inspector && page.form_sections.len() > 0u64 && page.chats.len() == 0u64 && !ui_has_canvas(page.form_sections.view_of()) && page.grids.len() == 0u64 && page.adaptive.len() == 0u64 {
         ui_audit_craft_form(ui_mac_form_box_w(ui_mac_form_area_w(page, w, false), false), mut out)
     }
 }
