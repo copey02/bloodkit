@@ -1,0 +1,263 @@
+/// `Page.chat`: what a conversation is planned as, how it stays at its end, and all of it in headless windows of both platforms.
+/// Nothing here copies: scripts/test-v080-chat-and-cards.sh does that, with a pasteboard of its own.
+namespace bloodkit
+
+priv struct ChatData {
+    draft: str = ""
+    find: RichFind = RichFind {}
+    finding: bool = false
+    choice: ChatCompletion = ChatCompletion {}
+    names: bool = false
+    web: bool = false
+    step: bool = false
+    busy: bool = false
+    files: u64 = 0u64
+    queued: u64 = 0u64
+    status: str = ""
+    asks: u64 = 0u64
+    answer: str = ""
+    /// How many turns there are, and the text of the answer that is still being written
+    turns: u64 = 6u64
+    live: str = ""
+    older: u64 = 0u64
+    empty: bool = false
+    said: Vec<str> = Vec.new()
+}
+
+priv const CHAT_ANSWER: str = "Here is what I found. The **parser** reads each line once, and keeps [its notes](https://example.com/notes) for the next pass.\n\n- One line for each item\n- Another with a needle in it\n\n```swift\nlet total = lines.count\nprint(total)\n```\n\nThat is all of it."
+priv const CHAT_PATCH: str = "diff --git a/src/app.swift b/src/app.swift\n--- a/src/app.swift\n+++ b/src/app.swift\n@@ -1,3 +1,3 @@\n import Foundation\n-let limit = 10\n+let limit = 20\n print(limit)\n"
+
+priv fn chat_draw(mut data: ChatData, mut win: bool, mut app: App<str>) {
+    app.title("Chat")
+    app.page("home", "Chat") { p => chat_page(mut data, mut p) }
+}
+
+priv fn chat_page(mut data: ChatData, mut p: Page<str>) {
+    p.chat("chat") { c =>
+        chat_items(mut data, mut c)
+        c.on_link { url => "link ${url}" }
+        c.empty_state("bubble.left", "Nothing said yet", "Write the first message below.")
+        c.find(mut data.find, mut data.finding)
+        if data.status.len() > 0u64 { c.status_action("pencil", data.status, "Cancel", "cancel") }
+        for i in 0..data.queued {
+            c.queued("q${i}", "Waiting message ${i}, which is long enough to be cut off at the end of its row") { q =>
+                q.edit("edit ${i}")
+                q.remove("unqueue ${i}")
+                q.send_now("now ${i}")
+            }
+        }
+        if data.asks == 1u64 {
+            c.prompt("allow", "Run `rm -rf build` in the project folder?") { q =>
+                q.detail("It can't be undone.")
+                q.choice_ex("yes", "Run it", "And ask again next time", .Primary, "allow")
+                q.choice("always", "Always run it", "always")
+                q.choice_ex("no", "Don't run it", "", .Destructive, "deny")
+            }
+        } else if data.asks == 2u64 {
+            c.prompt("name", "What should the branch be called?") { q =>
+                q.answer("name", mut data.answer, "fix/parser", "answer")
+                q.dismiss("Skip", "skip")
+            }
+        } else if data.asks == 3u64 {
+            c.prompt("key", "Password for the server") { q => q.secret("key", mut data.answer, "Password", "answer") }
+        }
+        c.composer("draft", "send") { b =>
+            b.text(mut data.draft, "Ask anything")
+            for i in 0..data.files { b.attachment("f${i}", "notes-${i}.txt", "doc", "detach ${i}") }
+            b.button("add", "plus", "Add files", "add")
+            b.menu("model", "", "Fast") { m =>
+                m.option("Fast", true, "fast")
+                m.option("Careful", false, "careful")
+            }
+            b.switch("web", "Web", mut data.web)
+            b.stop(data.busy, "stop")
+            b.alternate("Queue", "queue")
+        }
+        c.on_typed { caret => "typed ${caret}" }
+        c.completion("names") { l =>
+            if data.names {
+                l.heading("People")
+                l.item("ada", "Ada", "Engineer", "person", "pick ada")
+                l.item("bob", "Bob", "Designer", "person", "pick bob")
+                l.heading("Files")
+                for i in 0u64..20u64 { l.item("file${i}", "file-${i}.swift", "src", "doc", "pick ${i}") }
+            }
+            l.keys(mut data.choice)
+            l.on_close("close")
+        }
+    }
+}
+
+priv fn chat_items(mut data: ChatData, mut c: Chat<str>) {
+    if data.empty { return }
+    for i in 0..data.older { c.assistant("older${i}", "An older answer, number ${i}.") }
+    c.divider("start", "Today")
+    for i in 0..data.turns {
+        c.user("ask${i}", if i % 2u64 == 0u64 { "Question ${i}" } else { "Question ${i}, which goes on for a while so that it needs more than one line in its bubble, however wide the window is made by the person who asks it." })
+        c.context_action("Edit", "pencil", .Plain, "edit ask${i}")
+        c.assistant("reply${i}", CHAT_ANSWER)
+        c.action("again${i}", "Try again", "arrow.clockwise", "again ${i}")
+        c.context_action("Branch", "arrow.triangle.branch", .Plain, "branch ${i}")
+        c.context_action("Delete", "trash", .Destructive, "delete ${i}")
+    }
+    c.aside("aside", "Thinking about which of the *two* files to change first.")
+    c.step("run", "Edited app.swift", ChatStepOptions.new().with_symbol("pencil").with_detail("1 file").with_status("Done", .Green)) { s =>
+        if s.expanded(mut data.step) {
+            s.markdown("run-text", "Raised the limit.")
+            s.diff("run-diff", CHAT_PATCH)
+            s.code("run-out", "sh", "swift test\nTest passed")
+        }
+    }
+    c.context_action("Copy command", "doc.on.doc", .Plain, "copy command")
+    c.error("err", "The connection was lost. It is tried again in a moment.")
+    c.note("note", "The model was changed to Careful.")
+    c.thumbnails("pics", .User) { t => for i in 0u64..3u64 { t.picture("pic${i}", "/nowhere/${i}.png", "Picture ${i}", "show ${i}") } }
+    c.picture("wide", "/nowhere/wide.png", "A wide picture", 160.0, "show wide")
+    c.divider("sum", "Conversation summarized")
+    if data.live.len() > 0u64 { c.message("live", .Assistant, data.live, ChatMessageOptions.new().with_streaming(true)) }
+    if data.busy { c.working("busy", "Working") }
+}
+
+priv fn chat_on(mut data: ChatData, mut win: bool, move msg: str, mut fx: Effects<str>) { data.said.push(move msg) }
+
+priv struct ChatMac {
+    rt: UiWindowRuntime
+    app: AppController
+    q: UiMsgQueue<str>
+    data: ChatData
+    sent: Vec<str> = Vec.new()
+}
+
+priv fn chat_mac(move data: ChatData, w: f32 = 800.0, h: f32 = 600.0) -> ChatMac needs { BkHost } {
+    let m = ChatMac {
+        rt: UiWindowRuntime.new("Chat", "dev.bloodkit.chat"), app: AppController.create(WindowConfig.headless("Chat", w, h)),
+        q: UiMsgQueue.new<str>(), data: move data,
+    }
+    for _ in 0..4 { chat_mac_frame(mut m, []) }
+    m
+}
+
+priv fn chat_plan(mut rt: UiWindowRuntime, mut data: ChatData, mut sent: Vec<str>, move inp: UiFrameInputs) -> (UiPlan, bool) {
+    let app = App.new<str>(move inp)
+    std.mem.swap(mut app.rich, mut rt.rich_cache)
+    let win = false
+    chat_draw(mut data, mut win, mut app)
+    ui_rich_keep(mut rt, mut app.rich)
+    for m in app.emitted { sent.push(m.clone()) }
+    (app.plan.clone(), app.binding_changed)
+}
+
+/// One tick of the window: its events, `draw`, and the frame.
+priv fn chat_mac_frame(mut m: ChatMac, evs: [Event]) needs { BkHost } {
+    let out: Vec<Event> = Vec.new()
+    for ev in evs {
+        let e = ev
+        e.d = m.app.win.handle.to_u32()
+        out.push(e)
+    }
+    m.rt.needs_settle = false
+    m.rt.last_now_s = m.rt.last_now_s + 0.016
+    let inp = ui_ingest_events(mut m.rt, mut m.q, mut m.app, out.view_of(), false)
+    ui_canvas_begin_frame(mut m.rt)
+    let (plan, again) = chat_plan(mut m.rt, mut m.data, mut m.sent, inp.clone())
+    let _ = again
+    for _ in 0..3 {
+        plan = chat_plan(mut m.rt, mut m.data, mut m.sent, ui_inputs_again(inp, mut m.rt)).0
+        if !ui_mac_canvases_ask(mut m.rt, mut m.app.win, plan, false) { break }
+    }
+    let _ = ui_render_mac(mut m.rt, mut m.app.win, mut m.app.ctx, plan, false)
+    m.rt.last_plan = move plan
+}
+
+priv struct ChatIos {
+    rt: UiWindowRuntime
+    host: IOSHostState
+    q: UiMsgQueue<str>
+    data: ChatData
+    sent: Vec<str> = Vec.new()
+    look: UiAuditProfile
+    keyboard: f32 = 0.0
+}
+
+/// An iPhone, or what else is in the profiles of the audit.
+priv fn chat_look(name: str) -> UiAuditProfile {
+    for p in ui_audit_profiles_with(UiAuditOptions { rtl: true, hc: true, ax5: false }) { if p.name == name { return p.clone() } }
+    assert(false)
+    ui_audit_profiles()[0].clone()
+}
+
+priv fn chat_ios(move data: ChatData, look: str = "iphone/light", height: f32 = 0.0) -> ChatIos needs { BkHost } {
+    let p = chat_look(look)
+    if height > 0.0 { p.height = height }
+    let m = ChatIos {
+        rt: UiWindowRuntime.new("Chat", "dev.bloodkit.chat"), host: IOSHostState.from_window(window_create(WindowConfig.headless("Chat", p.width, p.height))),
+        q: UiMsgQueue.new<str>(), data: move data, look: move p,
+    }
+    m.rt.platform = PLATFORM_IOS
+    m.host.platform = PLATFORM_IOS
+    for _ in 0..4 { chat_ios_frame(mut m, []) }
+    m
+}
+
+/// UIKit gives a headless window no page to draw on, so the page is drawn here as `ui_render_ios` draws it.
+priv fn chat_ios_frame(mut m: ChatIos, evs: [Event]) needs { BkHost } {
+    m.rt.needs_settle = false
+    m.rt.last_now_s = m.rt.last_now_s + 0.016
+    let inp = ui_ingest_events_ios(mut m.rt, mut m.q, m.host, evs)
+    let seen = ui_audit_inputs(m.look)
+    inp.platform = PLATFORM_IOS
+    inp.is_light_mode = seen.is_light_mode
+    inp.dynamic_type_scale = seen.dynamic_type_scale
+    inp.is_rtl = seen.is_rtl
+    inp.layout_right_to_left = seen.is_rtl
+    let plan = chat_plan(mut m.rt, mut m.data, mut m.sent, inp.clone()).0
+    plan = chat_plan(mut m.rt, mut m.data, mut m.sent, ui_inputs_again(inp, mut m.rt)).0
+    let p = m.look.clone()
+    audit_begin_ios(mut m.host, p, plan, p.width, p.insets)
+    m.host.ctx.viewport.h = p.height
+    m.host.ctx.surface_keyboard_h = m.keyboard
+    m.rt.row_contexts.clear()
+    m.rt.menu_anchors.clear()
+    ui_rich_begin(mut m.rt)
+    let _ = ui_ios_draw_page_surface(mut m.rt, mut m.host, plan.destinations[0].root_page, false)
+    ui_rich_finish(mut m.rt, mut m.host.ctx)
+    m.rt.last_plan = move plan
+}
+
+priv fn chat_faults(report: UiAuditReport) -> str {
+    let out = ""
+    for f in report.findings { if f.severity == "error" { out.push("${f.rule} ${f.profile} ${f.id}: ${f.detail} [${f.x} ${f.y} ${f.w} ${f.h}]\n") } }
+    out
+}
+
+/// The states of a chat that look different, small enough to be laid out many times.
+priv fn chat_state(state: u64) -> ChatData {
+    let d = ChatData {}
+    d.turns = 1u64
+    if state == 1 { d.draft = "Something"; d.files = 2u64; d.queued = 7u64; d.status = "Editing your message"; d.busy = true; d.live = "Still **writing"; d.step = true }
+    if state == 2 { d.finding = true; d.find.query = "needle"; d.names = true }
+    if state == 3 { d.asks = 1u64; d.empty = true }
+    if state == 4 { d.asks = 2u64 }
+    if state == 5 { d.asks = 3u64; d.answer = "secret words"; d.empty = true }
+    d
+}
+
+test "chat: the harness finds nothing wrong with any state, with and without stress" {
+    for state in 0u64..6u64 {
+        let h = UiTestHarness.new(chat_draw, chat_on, chat_state(state), false)
+        h.start()
+        h.assert_audit_clean(UiAuditOptions {})
+        h.assert_audit_clean(UiAuditOptions { rtl: true, hc: true, dwc: true, ax5: true, pseudo_double: true })
+    }
+}
+
+test "chat: the drawn audit of every screen finds nothing wrong" {
+    provide { BkHost } {
+        let faults = chat_faults(ui_audit_app({ => chat_state(0u64) }, { => false }, chat_draw, chat_on))
+        faults.push(chat_faults(ui_audit_app({ => chat_state(1u64) }, { => false }, chat_draw, chat_on)))
+        faults.push(chat_faults(ui_audit_app({ => chat_state(2u64) }, { => false }, chat_draw, chat_on)))
+        faults.push(chat_faults(ui_audit_app({ => chat_state(3u64) }, { => false }, chat_draw, chat_on)))
+        faults.push(chat_faults(ui_audit_app({ => chat_state(4u64) }, { => false }, chat_draw, chat_on)))
+        if faults.len() > 0u64 { std.test.fail_msg(faults) }
+    }
+}

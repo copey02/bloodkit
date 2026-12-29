@@ -1,0 +1,988 @@
+namespace bloodkit
+
+// Draws `Page.chat` on the Mac and on iOS: the conversation in a native scroll view that stays at its end, below it what stands
+// around the composer, and over it the bar that finds text, the button to the end and the list of completions.
+
+// --- Staying at the end ---
+
+priv struct UiChatTop {
+    id: u32
+    y: f64
+    h: f32
+}
+
+/// What a window remembers of a chat from frame to frame.
+priv struct UiChatRt {
+    key: str = ""
+    /// The page moves along with the end
+    follow: bool = true
+    fresh: bool = true
+    /// The row of a step was pressed: what the user looks at stays, also at the end
+    held: bool = false
+    /// The button to the end was pressed, and until when the page is on its way
+    go: bool = false
+    glide_until: f64 = 0.0
+    /// Where the last frame left the page, and what it had
+    at: f64 = 0.0
+    total: f64 = 0.0
+    view_h: f64 = 0.0
+    width: f32 = 0.0
+    tops: Vec<UiChatTop> = Vec.new()
+    finding: bool = false
+    active: str = ""
+}
+
+/// How near to its end a page counts as there again, once the user scrolls down to it.
+priv const UI_CHAT_NEAR: f64 = 8.0
+/// How far from its end a page gets the button that leads back.
+priv const UI_CHAT_FAR: f64 = 40.0
+priv const UI_CHAT_GLIDE_S: f64 = 0.6
+
+priv fn ui_chat_most(total: f64, view_h: f64) -> f64 { if total > view_h { total - view_h } else { 0.0 } }
+
+/// Where a page goes in this frame, `.None` to leave it to the user. `live` is where it is now, and `grabbed` whether a finger
+/// holds it. It follows its end until the user scrolls up from there, or a search takes the page `away`. Then the first item in
+/// sight stays where it is, whatever comes or goes above it.
+priv fn ui_chat_settle(mut st: UiChatRt, items: [UiChatItemPlan], live: f64, grabbed: bool, away: bool, total: f64, view_h: f64, width: f32, now: f64) -> Option<f64> {
+    let max = ui_chat_most(total, view_h)
+    // The scroll view has the new height of the page already, and may have moved for it
+    let was = ui_chat_most(st.total, view_h)
+    let known = st.fresh
+    for i in 0..items.len() { if known { break }; let h = fnv1a_u32(items[i].id); for t in st.tops.view_of() { if t.id == h { known = true; break } } }
+    if st.fresh || !known {
+        // The first frame, or another conversation under the same id
+        st.fresh = false
+        st.follow = true
+        st.held = false
+        st.glide_until = 0.0
+        ui_chat_note(mut st, items, max, total, view_h, width)
+        return .Some(max)
+    }
+    if away { st.follow = false; st.glide_until = 0.0 }
+    if st.glide_until > 0.0 {
+        if live < st.at - 1.0 { st.follow = false; st.glide_until = 0.0 }
+        else if live >= max - 1.0 || now >= st.glide_until { st.glide_until = 0.0 }
+        else {
+            ui_chat_note(mut st, items, live, total, view_h, width)
+            return .None
+        }
+    } else if st.follow {
+        let rest = st.at
+        if was < rest { rest = was }
+        if max < rest { rest = max }
+        if live < rest - 1.0 { st.follow = false }
+    }
+    if !st.follow && !away && (live >= max - 1.0 || (live > st.at + 0.5 && live >= was - UI_CHAT_NEAR)) { st.follow = true }
+    let to: Option<f64> = .None
+    if st.held {
+        st.held = false
+        st.follow = live >= max - 1.0
+    }
+    if st.follow {
+        if !grabbed && (live - max).abs() > 0.5 { to = .Some(max) }
+    } else if !away {
+        let by = ui_chat_shift(st, items, live, width)
+        if by.abs() >= 0.5 { to = .Some(if live + by > max { max } else if live + by < 0.0 { 0.0 } else { live + by }) }
+    }
+    ui_chat_note(mut st, items, to ?? live, total, view_h, width)
+    to
+}
+
+/// How far the first item in sight has moved down since the last frame.
+priv fn ui_chat_shift(st: UiChatRt, items: [UiChatItemPlan], live: f64, width: f32) -> f64 {
+    for t in st.tops.view_of() {
+        if t.y + t.h.to_f64() <= live { continue }
+        for i in 0..items.len() {
+            if fnv1a_u32(items[i].id) != t.id { continue }
+            // In a wider or narrower window the same words of a long message stay at the top
+            let within = live - t.y
+            if within > 0.0 && t.h > 1.0 && (width - st.width).abs() >= 0.5 { return items[i].y - t.y + within * (items[i].h / t.h - 1.0).to_f64() }
+            return items[i].y - t.y
+        }
+    }
+    0.0
+}
+
+priv fn ui_chat_note(mut st: UiChatRt, items: [UiChatItemPlan], at: f64, total: f64, view_h: f64, width: f32) {
+    st.at = at
+    st.total = total
+    st.view_h = view_h
+    st.width = width
+    st.tops.clear()
+    for i in 0..items.len() { st.tops.push(UiChatTop { id: fnv1a_u32(items[i].id), y: items[i].y, h: items[i].h }) }
+}
+
+priv fn ui_chat_state(mut rt: UiWindowRuntime, key: str) -> u64 {
+    for i in 0..rt.chats.len() { if rt.chats[i].key == key { return i } }
+    rt.chats.push(UiChatRt { key: key.clone() })
+    rt.chats.len() - 1u64
+}
+
+/// A click that a chat answers itself: the button to the end. The row of a step goes on to the app.
+priv fn ui_chat_click(mut rt: UiWindowRuntime, id: str) -> bool {
+    for i in 0..rt.chats.len() {
+        if id == chat_part_id(rt.chats[i].key, "jump") {
+            rt.chats[i].go = true
+            rt.needs_settle = true
+            return true
+        }
+        if id.ends_with("\u{1e}h") { for t in rt.chats[i].tops.view_of() { if fnv1a_u32(id[0u64..(id.len() - 2u64)]) == t.id { rt.chats[i].held = true; break } } }
+    }
+    false
+}
+
+/// The chat of a page.
+priv fn ui_page_chat(page: UiPagePlan) -> Option<u64> {
+    for b in page.blocks { if b.kind == UI_BLOCK_CHAT { return .Some(b.first) } }
+    .None
+}
+
+/// Stands for all of a chat's canvases where a width is asked for or remembered: they share one place.
+priv fn ui_chat_width_note(chat: UiChatPlan) -> UiControlPlan {
+    let c = ui_ctrl_base(UI_CTRL_CANVAS, chat.id, "")
+    c.text = chat.place.clone()
+    c.f32_val = chat.width
+    c
+}
+
+/// Asks for the width of a page with a chat before it is drawn, as `ui_canvases_ask` does for a form.
+priv fn ui_chat_asks(mut rt: UiWindowRuntime, page: UiPagePlan, w: f32, passes: u32) -> bool {
+    let .Some(i) = ui_page_chat(page) else { return false }
+    let moved = ui_keep_canvas_width(mut rt, ui_chat_width_note(page.chats[i]), w)
+    passes < UI_CANVAS_PASSES && (moved || passes > 0u32)
+}
+
+// --- What it is drawn with ---
+
+priv struct UiChatLook {
+    touch: bool
+    light: bool
+    hc: bool
+    /// Text is so large that rows of buttons go under it
+    large: bool
+    /// The letters of a field, and quieter ones
+    body: f32
+    small: f32
+    line: f32
+    /// The height of what is pressed, how wide it is with a symbol only, and what can be seen of that
+    hit: f32
+    side: f32
+    face: f32
+    pad: f32
+    radius: f32
+    fill: Color
+    edge: Color
+    soft: Color
+    quiet: Color
+    /// The quiet ink on `soft`
+    hint: Color
+    accent: Color
+}
+
+/// `w` is how wide the column of the conversation is.
+priv fn ui_chat_look(ctx: RenderContext, w: f32) -> UiChatLook {
+    let touch = ctx.is_ios_platform
+    let light = ctx.is_light_mode
+    let hc = ctx.prefs.increase_contrast != 0u32
+    let k = if touch { ui_chat_scale(ios_clamped_dt_scale(ctx.dynamic_type_scale), w) } else { 1.0 }
+    let body = if touch { 17.0 * k } else { 13.0 }
+    let hit = if touch { fmax_f32(44.0, body * 1.3 + 14.0).round() } else { 26.0 }
+    // In a narrow pane three of them still go side by side
+    let side = fmin_f32(hit, fmax_f32(if touch { 44.0 } else { 24.0 }, (w / 3.4).floor()))
+    UiChatLook {
+        touch, light, hc, large: touch && ui_ax_reflow(ctx.dynamic_type_scale), body, small: if touch { 14.0 * k } else { 11.5 },
+        line: if touch { (body * 1.24).ceil() } else { 16.0 },
+        hit, side, face: if touch { fmin_f32((32.0 * fmax_f32(fmin_f32(k, 2.0), 1.0)).round(), side - 8.0) } else { 24.0 },
+        pad: if touch { 6.0 } else { 8.0 }, radius: if touch { 22.0 } else { 12.0 },
+        fill: if touch { ui_accent_backdrop(light) } else if light { Color.white(1.0) } else { Color.hex(0x2A2A2Cu32, 1.0) },
+        edge: if hc { hc_col(ctx) } else if touch { Color.clear() } else if light { Color.black(0.13) } else { Color.white(0.14) },
+        soft: if light { Color.black(0.06) } else { Color.white(0.11) },
+        quiet: ui_accent(.Gray, light, hc),
+        hint: if light { ui_accent(.Gray, light, true) } else if hc { Color.hex(0xD8D8DCu32, 1.0) } else { Color.hex(0xB8B8BCu32, 1.0) },
+        accent: ui_stack_fill(.Accent, light, hc, ui_shape_accent(ctx)),
+    }
+}
+
+priv const UI_CHAT_PLAIN: u32 = 0u32
+priv const UI_CHAT_SOFT: u32 = 1u32
+priv const UI_CHAT_SOLID: u32 = 2u32
+/// Above the text of the conversation, and below the list of completions
+priv const UI_CHAT_Z: i32 = 30i32
+priv const UI_CHAT_LIST_Z: i32 = 45i32
+
+/// How wide a button is that shows its title.
+priv fn ui_chat_button_w(mut ctx: RenderContext, k: UiChatLook, b: UiChatButton, is_menu: bool) -> f32 needs { BkHost } {
+    if b.title.len() == 0u64 { return k.side }
+    let size = ui_chat_title_size(k)
+    (ctx_measure_text(mut ctx, b.title, size, 500u32, false).w + 20.0 + (if b.symbol.len() > 0u64 { size * 1.5 } else { 0.0 }) + (if is_menu { size * 1.1 } else { 0.0 })).ceil()
+}
+
+priv fn ui_chat_title_size(k: UiChatLook) -> f32 { if k.touch { k.body * 0.88 } else { 12.0 } }
+
+/// Draws a button into `r`, all of which can be pressed.
+priv fn ui_chat_button(mut ctx: RenderContext, layer: u32, k: UiChatLook, b: UiChatButton, r: Rect, style: u32, is_menu: bool) needs { BkHost } {
+    let hot = !b.disabled && (ctx.hovered_id == b.id || ctx.pressed_id == b.id)
+    let only_symbol = b.title.len() == 0u64
+    let side = fmin_f32(k.face, fmin_f32(r.w, r.h))
+    let face_h = if k.touch && !only_symbol { r.h - 8.0 } else { r.h }
+    let face = if only_symbol { Rect.new(rect_center_x(r) - side * 0.5, rect_center_y(r) - side * 0.5, side, side) } else { Rect.new(r.x, rect_center_y(r) - face_h * 0.5, r.w, face_h) }
+    let radius = if k.touch || (only_symbol && style == UI_CHAT_SOLID) { face.h * 0.5 } else { 7.0 }
+    let fill = if style == UI_CHAT_SOLID && !b.disabled { k.accent } else if style == UI_CHAT_PLAIN { if hot { k.soft } else { Color.clear() } } else { k.soft }
+    let ink = if style == UI_CHAT_SOLID && !b.disabled { ui_stack_ink(k.accent) }
+        else if b.role is .Destructive { ui_accent(.Red, k.light, true) }
+        else if only_symbol && !hot { k.quiet } else { ctx.palette.text_primary }
+    if b.disabled { ink = color_with_alpha(ink, 0.45) }
+    if fill.a > 0.0 { ctx_add_rect(mut ctx, layer, face, fill, radius, if k.hc && style != UI_CHAT_PLAIN { 1.0 } else { 0.0 }, if k.hc { hc_col(ctx) } else { Color.clear() }) }
+    if hot && style != UI_CHAT_PLAIN { ctx_add_rect(mut ctx, layer, face, k.soft, radius, 0.0, Color.clear()) }
+    let size = ui_chat_title_size(k)
+    if only_symbol {
+        ctx_add_symbol(mut ctx, layer, b.symbol, rect_center_x(face), rect_center_y(face), if k.touch { k.face * 0.47 } else { 12.5 }, 600u32, ink, VIBRANCY_NONE)
+    } else {
+        let before: f32 = if b.symbol.len() > 0u64 { size * 1.5 } else { 0.0 }
+        let after: f32 = if is_menu { size * 1.1 } else { 0.0 }
+        let room = face.w - 16.0 - before - after
+        let shown = fmin_f32(ctx_measure_text(mut ctx, b.title, size, 500u32, false).w, room)
+        let x = face.x + (face.w - shown - before - after) * 0.5
+        let y = rect_center_y(face) - size * 0.65
+        ctx_push_decorative(mut ctx)
+        if before > 0.0 { ctx_add_symbol(mut ctx, layer, b.symbol, x + size * 0.5, rect_center_y(face), size * 0.92, 500u32, ink, VIBRANCY_NONE) }
+        let _ = ctx_add_text_truncated(mut ctx, layer, b.title, x + before, y, room + 0.5, size, 500u32, false, ink, VIBRANCY_NONE)
+        if is_menu { ctx_add_symbol(mut ctx, layer, "chevron.down", x + before + shown + size * 0.75, rect_center_y(face), size * 0.62, 700u32, ink, VIBRANCY_NONE) }
+        ctx_pop_decorative(mut ctx)
+    }
+    let hr = HitRegion.new(b.id, r, UI_CHAT_Z, AX_ROLE_BUTTON, b.label)
+    hr.disabled = b.disabled
+    hr.cursor = if b.disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+    ctx_add_hit(mut ctx, hr)
+}
+
+/// Words wrapped to `w` on at most `most` lines. Returns their height; only draws with `draw`.
+priv fn ui_chat_words(mut ctx: RenderContext, layer: u32, text: str, x: f32, y: f32, w: f32, size: f32, weight: u32, col: Color, most: u64, draw: bool) -> f32 needs { BkHost } {
+    let line = (size * 1.32).ceil()
+    let n = std.num.min(std.num.max(ctx_wrap_lines(mut ctx, text, w, size, weight, false), 1u64), most)
+    if draw { let _ = ctx_add_wrapped_text_clamped(mut ctx, layer, text, Rect.new(x, y, w, 0.0), size, weight, false, col, VIBRANCY_NONE, line, n) }
+    n.to_f32() * line
+}
+
+/// The commands of an item: a right click on `ids` on the Mac.
+priv fn ui_chat_menu_note(mut rt: UiWindowRuntime, id: str, actions: Vec<UiSwipePlan>) {
+    if actions.len() > 0u64 { rt.row_contexts.push(UiRowContextCache { full_id: id.clone(), actions: actions.clone() }) }
+}
+
+// --- The fields ---
+
+/// How high a field is that shows up to `most` lines of its text, and what of that its lines take, from its top.
+priv fn ui_chat_field_h(mut ctx: RenderContext, k: UiChatLook, c: UiControlPlan, w: f32, most: u64) -> (f32, f32) needs { BkHost } {
+    let text = if c.secure && !c.text_options.revealed { "" } else { c.text.clone() }
+    // NSTextView keeps 5 points free on both sides
+    let n = if text.len() == 0u64 { 1u64 } else { ctx_wrap_lines(mut ctx, text, fmax_f32(if k.touch { w } else { w - 10.0 }, 20.0), k.body, 400u32, false) }
+    if text.ends_with("\n") && !ui_chat_counts_last_line(mut ctx, k) { n = n + 1u64 }
+    if c.secure { n = std.num.max(n, 2u64) }
+    let lines = std.num.max(std.num.min(n, most), 1u64).to_f32() * k.line
+    // UITextView keeps 6 points free above and below, and a finger needs 44
+    if k.touch { (fmax_f32(lines + 12.0, 44.0), lines + 12.0) } else { (lines + 4.0, lines) }
+}
+
+/// Whether the host counts the empty line after a line break.
+priv fn ui_chat_counts_last_line(mut ctx: RenderContext, k: UiChatLook) -> bool needs { BkHost } {
+    ctx_wrap_lines(mut ctx, "a\n", 200.0, k.body, 400u32, false) > 1u64
+}
+
+priv fn ui_chat_dots(text: str) -> str {
+    let out = ""
+    for _ in text.chars() { out.push("\u{2022}") }
+    out
+}
+
+/// The native text area `c` in `r`.
+priv fn ui_chat_draw_field(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, k: UiChatLook, c: UiControlPlan, r: Rect, hint: Color) needs { BkHost } {
+    if !k.touch {
+        let native = ctx_use_mac_native_controls(ctx)
+        if !native {
+            // Drawn only without a window (headless and offscreen)
+            let text = if c.secure { ui_chat_dots(c.text) } else { c.text.clone() }
+            ctx_push_clip(mut ctx, r)
+            ctx_push_decorative(mut ctx)
+            let _ = ctx_add_wrapped_text(mut ctx, LAYER_BASE_CHROME, text, Rect.new(r.x + 5.0, r.y, r.w - 10.0, 0.0), k.body, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE, k.line)
+            ctx_pop_decorative(mut ctx)
+            ctx_pop_clip(mut ctx)
+            let hr = HitRegion.new(c.id, r, 24, AX_ROLE_TEXT_AREA, c.label)
+            hr.focused = ctx.focused_id == c.id
+            hr.value_str = move text
+            hr.cursor = CURSOR_IBEAM
+            ctx_add_hit(mut ctx, hr)
+        } else { ui_mac_form_text(mut rt, mut ctx, LAYER_BASE_CHROME, c, r) }
+        // AppKit's text view has no placeholder
+        if c.text.len() == 0u64 && c.placeholder.len() > 0u64 {
+            ctx_push_decorative(mut ctx)
+            let _ = ctx_add_text_truncated(mut ctx, LAYER_BASE_CHROME, c.placeholder, r.x + 5.0, r.y, r.w - 10.0, k.body, 400u32, false, hint, VIBRANCY_NONE)
+            ctx_pop_decorative(mut ctx)
+        }
+        return
+    }
+    let sized = c.clone()
+    sized.text_options.font_size = k.body / ios_clamped_dt_scale(ctx.dynamic_type_scale)
+    ctx_push_clip(mut ctx, r)
+    let focused = ui_ios_form_text(mut rt, mut ctx, sized, r)
+    ctx_pop_clip(mut ctx)
+    if rt.focus_field_key.len() == 0u64 || rt.focus_field_key != c.id { return }
+    if focused { rt.focus_field_key = ""; rt.focus_field_req = "" } else { ios_text_focus(win, c.id) }
+}
+
+/// The composer with its top left at `(x, y)`. Returns its height; only draws with `draw`.
+priv fn ui_chat_composer(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, k: UiChatLook, b: UiChatComposerPlan, fields: [UiControlPlan], x: f32, y: f32, w: f32, most: u64, draw: bool) -> f32 needs { BkHost } {
+    let layer = LAYER_BASE_CHROME
+    let left = x + k.pad
+    let inner = w - 2.0 * k.pad
+    let at = y + k.pad
+    let size = ui_chat_title_size(k)
+
+    // The chips
+    let chip_h: f32 = if k.touch { k.hit - 8.0 } else { 24.0 }
+    let chip_ws: Vec<f32> = Vec.new()
+    for c in b.chips.view_of() { chip_ws.push(fmin_f32((ctx_measure_text(mut ctx, c.name, size, 400u32, false).w + size * 1.6 + 14.0 + chip_h).ceil(), fmin_f32(inner, 260.0 * size / 12.0))) }
+    let chips = ui_chat_flow(chip_ws.view_of(), if k.touch { 10.0 } else { 6.0 }, inner, false)
+    let chip_step = chip_h + (if k.touch { 8.0 } else { 6.0 })
+    let chips_h: f32 = if chips.len() > 0u64 { (chips[chips.len() - 1u64].1 + 1u64).to_f32() * chip_step } else { 0.0 }
+
+    // The buttons at the end, and the tools before them, or above them if one of these is too wide for that
+    let ends = if b.stop is .Some(_) { 2u64 } else { 1u64 }
+    let end_w = ends.to_f32() * k.side + (if k.touch { 0.0 } else { (ends - 1u64).to_f32() * 4.0 })
+    let tool_ws: Vec<f32> = Vec.new()
+    let switch_w: f32 = if k.touch { IOS_SWITCH_W } else { 36.0 }
+    let widest: f32 = 0.0
+    for t in b.tools.view_of() {
+        let tw = if t.kind == UI_CHAT_TOOL_SWITCH { (ctx_measure_text(mut ctx, t.button.title, size, 400u32, false).w + 8.0 + switch_w).ceil() + 8.0 } else { ui_chat_button_w(mut ctx, k, t.button, t.kind == UI_CHAT_TOOL_MENU) }
+        tool_ws.push(fmin_f32(tw, inner))
+        widest = fmax_f32(widest, tw)
+    }
+    let has_tools = b.tools.len() > 0u64
+    let apart = widest > inner - end_w - 8.0
+    let gap: f32 = if k.large { size } else { 4.0 }
+    let tools = ui_chat_flow(tool_ws.view_of(), gap, if apart { inner } else { inner - end_w - 8.0 }, false)
+    let tool_rows = if has_tools { tools[tools.len() - 1u64].1 + (if apart { 2u64 } else { 1u64 }) } else { 0u64 }
+
+    let c = fields[b.control].clone()
+    let field_x = left + (if k.touch { 10.0 } else { 1.0 })
+    let field_w = left + inner - field_x - (if has_tools { if k.touch { 10.0 } else { 0.0 } } else { end_w + 6.0 })
+    let (field_h, lines_h) = ui_chat_field_h(mut ctx, k, c, field_w, std.num.min(b.max_lines, most))
+    let row_h = if has_tools { field_h + (if k.touch { 0.0 } else { 6.0 }) } else { fmax_f32(field_h, k.hit) }
+    let h = 2.0 * k.pad + chips_h + row_h + tool_rows.to_f32() * k.hit
+    if !draw { return h }
+
+    ctx_add_rect(mut ctx, layer, Rect.new(x, y, w, h), k.fill, k.radius, if k.edge.a > 0.0 { 1.0 } else { 0.0 }, k.edge)
+    for i in 0..b.chips.len() {
+        let r = Rect.new(left + chips[i].0, at + chips[i].1.to_f32() * chip_step, chip_ws[i], chip_h)
+        ui_chat_chip(mut rt, mut ctx, win, layer, k, b.chips[i], r)
+    }
+    at = at + chips_h
+    let field_y = if has_tools { at } else { at + (row_h - lines_h) * 0.5 }
+    ui_chat_draw_field(mut rt, mut ctx, win, k, c, Rect.new(field_x, field_y, field_w, field_h), k.quiet)
+    at = at + row_h
+    for i in 0..b.tools.len() {
+        let r = Rect.new(left + tools[i].0, at + tools[i].1.to_f32() * k.hit, tool_ws[i], k.hit)
+        ui_chat_tool(mut rt, mut ctx, win, layer, k, b, fields, b.tools[i], r)
+    }
+    let end_y = y + h - k.pad - k.hit
+    let send = Rect.new(left + inner - k.side, end_y, k.side, k.hit)
+    ui_chat_button(mut ctx, layer, k, b.send, send, UI_CHAT_SOLID, false)
+    if b.alternate.len() > 0u64 && !b.send.disabled {
+        ctx.hit_regions[ctx.hit_regions.len() - 1u64].has_menu = !k.touch
+        ui_chat_menu_note(mut rt, b.send.id, b.alternate)
+        if k.touch { ui_ios_context_menu(mut ctx, b.send.id, send, k.hit * 0.5, b.alternate, k.fill, false) }
+    }
+    if b.stop is .Some(stop) { ui_chat_button(mut ctx, layer, k, stop, Rect.new(left + inner - end_w, end_y, k.side, k.hit), UI_CHAT_SOFT, false) }
+    h
+}
+
+priv fn ui_chat_chip(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, layer: u32, k: UiChatLook, c: UiChatChip, r: Rect) needs { BkHost } {
+    let size = ui_chat_title_size(k)
+    ctx_add_rect(mut ctx, layer, r, k.soft, if k.touch { 10.0 } else { 6.0 }, if k.hc { 1.0 } else { 0.0 }, if k.hc { hc_col(ctx) } else { Color.clear() })
+    let side = r.h - 6.0
+    let x = r.x + 8.0 + size * 1.6
+    let pic: (u32, f32, f32) = (0u32, 0.0, 0.0)
+    if c.path.len() > 0u64 { pic = ui_load_photo_info(mut rt, win, c.path, ui_photo_cover_px(side, side, ctx.scale)) }
+    if pic.0 != 0u32 {
+        ctx_add_image_fill(mut ctx, layer, Rect.new(r.x + 3.0, r.y + 3.0, side, side), pic.0, pic.1, pic.2, 4.0, 1.0)
+        x = fmax_f32(x, r.x + 9.0 + side)
+    } else if c.symbol.len() > 0u64 {
+        ctx_add_symbol(mut ctx, layer, c.symbol, r.x + 8.0 + size * 0.5, rect_center_y(r), size, 500u32, k.quiet, VIBRANCY_NONE)
+    } else { x = r.x + 10.0 }
+    let _ = ctx_add_text_truncated(mut ctx, layer, c.name, x, rect_center_y(r) - size * 0.65, fmax_f32(r.x + r.w - r.h - x, 8.0), size, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+    // The finger has room above and below the chip too
+    let hit = if k.touch { 44.0 } else { r.h }
+    ui_chat_button(mut ctx, layer, k, c.remove, Rect.new(r.x + r.w - (r.h + hit) * 0.5, rect_center_y(r) - hit * 0.5, hit, hit), UI_CHAT_PLAIN, false)
+}
+
+priv fn ui_chat_tool(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, layer: u32, k: UiChatLook, b: UiChatComposerPlan, fields: [UiControlPlan], t: UiChatTool, r: Rect) needs { BkHost } {
+    if t.kind == UI_CHAT_TOOL_SWITCH {
+        let size = ui_chat_title_size(k)
+        let c = fields[t.at].clone()
+        let on = c.bool_val
+        let sw = if k.touch { IOS_SWITCH_W } else { 36.0 }
+        ctx_push_decorative(mut ctx) // the switch says its label itself
+        let _ = ctx_add_text_truncated(mut ctx, layer, c.label, r.x + 4.0, rect_center_y(r) - size * 0.65, fmax_f32(r.w - sw - 12.0, 8.0), size, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+        ctx_pop_decorative(mut ctx)
+        let sx = r.x + r.w - sw - 4.0
+        let first = ctx.native_controls_pending.len()
+        let changed = if k.touch { ios_switch_hosted(mut ctx, layer, c.id, c.label, sx, rect_center_y(r) - IOS_SWITCH_H * 0.5, mut on, c.disabled) } else { mac_switch_hosted(mut ctx, c.id, c.label, Rect.new(sx, rect_center_y(r) - 11.0, sw, 22.0), mut on, c.disabled) }
+        if changed {
+            rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_SWITCH, int_val: if on { 1i64 } else { 0i64 }, f32_val: 0.0, f64_val: 0.0, color_val: Color.clear() })
+            rt.needs_settle = true
+        }
+        ui_note_form_controls(rt, mut ctx, first)
+        return
+    }
+    ui_chat_button(mut ctx, layer, k, t.button, r, UI_CHAT_PLAIN, t.kind == UI_CHAT_TOOL_MENU)
+    if t.kind != UI_CHAT_TOOL_MENU { return }
+    let m = b.menus[t.at].clone()
+    let opens = m.open_now && m.options.len() > 0u64
+    m.x = r.x
+    m.y = r.y
+    m.w = r.w
+    m.h = r.h
+    m.open_now = false
+    if opens { ctx_menu_show_from(ui_build_menu_builder(m.options.view_of()), win, r) }
+    rt.menu_anchors.push(move m)
+}
+
+// --- Over the composer ---
+
+/// The most queued messages that show. The rest is a number.
+priv const UI_CHAT_QUEUE_MAX: u64 = 5u64
+
+/// The status, the messages that wait and the question, from the top down. Returns their height with the room below them; only
+/// draws with `draw`.
+priv fn ui_chat_above(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, k: UiChatLook, chat: UiChatPlan, fields: [UiControlPlan], x: f32, y: f32, w: f32, draw: bool) -> f32 needs { BkHost } {
+    let layer = LAYER_BASE_CHROME
+    let at = y
+    if chat.prompt is .Some(q) { at = at + ui_chat_prompt(mut rt, mut ctx, win, k, q, fields, x, at, w, draw) + 8.0 }
+    let n = std.num.min(chat.queue.len(), UI_CHAT_QUEUE_MAX)
+    if n > 0u64 {
+        // The buttons are beside the words, or below them where these are large or the pane is narrow
+        let stacks = k.large || (k.touch && w < 3.0 * k.side + 150.0)
+        let words_h = if stacks { (ui_chat_title_size(k) * 1.32).ceil() + 6.0 } else { 0.0 }
+        let row = if k.touch { k.hit + words_h } else { 28.0 }
+        let more = chat.queue.len() - n
+        let h = n.to_f32() * row + (if more > 0u64 { (k.small * 1.8).ceil() } else { 0.0 }) + 6.0
+        if draw {
+            ctx_add_rect(mut ctx, layer, Rect.new(x, at, w, h), k.fill, fmin_f32(k.radius, 14.0), if k.edge.a > 0.0 { 1.0 } else { 0.0 }, k.edge)
+            for i in 0..n {
+                let q = chat.queue[i].clone()
+                let buttons_y = at + 3.0 + i.to_f32() * row + words_h + (row - words_h) * 0.5
+                let mid = if stacks { at + 6.0 + i.to_f32() * row + words_h * 0.5 } else { buttons_y }
+                let size = ui_chat_title_size(k)
+                ctx_add_symbol(mut ctx, layer, "clock", x + 10.0 + size * 0.5, mid, size, 500u32, k.quiet, VIBRANCY_NONE)
+                let right = x + w - 4.0
+                for bi in 0..q.buttons.len() {
+                    right = right - k.side
+                    let b = q.buttons[q.buttons.len() - 1u64 - bi].clone()
+                    b.label = "${b.label}: ${q.text}"
+                    ui_chat_button(mut ctx, layer, k, b, Rect.new(right, buttons_y - k.hit * 0.5, k.side, k.hit), UI_CHAT_PLAIN, false)
+                }
+                if stacks { right = x + w - 4.0 }
+                let tx = x + 16.0 + size * 1.2
+                let _ = ctx_add_text_truncated(mut ctx, layer, q.text, tx, mid - size * 0.65, fmax_f32(right - 6.0 - tx, 8.0), size, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+            }
+            if more > 0u64 { let _ = ctx_add_text_truncated(mut ctx, layer, "and ${more} more", x + 16.0 + ui_chat_title_size(k) * 1.2, at + 3.0 + n.to_f32() * row, w - 40.0, k.small, 400u32, false, k.quiet, VIBRANCY_NONE) }
+        }
+        at = at + h + 8.0
+    }
+    if chat.status is .Some(s) {
+        let button_w = if s.button is .Some(b) { fmin_f32(ui_chat_button_w(mut ctx, k, b, false), w - 16.0) } else { 0.0 }
+        // Its button is beside the words, or below them if they would have less than half of the room
+        let below = button_w > w * 0.5
+        let beside = if below || button_w <= 0.0 { 0.0 } else { button_w + 8.0 }
+        let tx = x + 10.0 + (if s.symbol.len() > 0u64 { k.small * 1.7 } else { 0.0 })
+        let room = fmax_f32(x + w - tx - 6.0 - beside, 40.0)
+        let words = ui_chat_words(mut ctx, layer, s.text, tx, at, room, k.small, 500u32, k.quiet, 3u64, false)
+        let h = if beside > 0.0 { fmax_f32(words, k.hit) } else if below { words + k.hit } else { words }
+        if draw {
+            let top = if below { at } else { at + (h - words) * 0.5 }
+            let _ = ui_chat_words(mut ctx, layer, s.text, tx, top, room, k.small, 500u32, k.quiet, 3u64, true)
+            if s.symbol.len() > 0u64 { ctx_add_symbol(mut ctx, layer, s.symbol, x + 10.0 + k.small * 0.55, top + k.small * 0.66, k.small, 500u32, k.quiet, VIBRANCY_NONE) }
+            if s.button is .Some(b) { ui_chat_button(mut ctx, layer, k, b, if below { Rect.new(x + 8.0, at + words, button_w, k.hit) } else { Rect.new(x + w - button_w - 4.0, at + (h - k.hit) * 0.5, button_w, k.hit) }, UI_CHAT_SOFT, false) }
+        }
+        at = at + h + (if k.touch { 6.0 } else { 8.0 })
+    }
+    at - y
+}
+
+/// The card with a question. Returns its height; only draws with `draw`.
+priv fn ui_chat_prompt(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, k: UiChatLook, q: UiChatPromptPlan, fields: [UiControlPlan], x: f32, y: f32, w: f32, draw: bool) -> f32 needs { BkHost } {
+    let layer = LAYER_BASE_CHROME
+    let pad: f32 = 12.0
+    let left = x + pad
+    let inner = w - 2.0 * pad
+    if draw {
+        let h = ui_chat_prompt(mut rt, mut ctx, win, k, q, fields, x, y, w, false)
+        ctx_add_rect(mut ctx, layer, Rect.new(x, y, w, h), k.fill, fmin_f32(k.radius, 16.0), if k.edge.a > 0.0 { 1.0 } else { 0.0 }, k.edge)
+    }
+    let at = y + pad
+    at = at + ui_chat_words(mut ctx, layer, q.question, left, at, inner, k.body, 600u32, ctx.palette.text_primary, 1000u64, draw)
+    if q.detail.len() > 0u64 { at = at + 3.0 + ui_chat_words(mut ctx, layer, q.detail, left, at + 3.0, inner, k.small, 400u32, k.quiet, 1000u64, draw) }
+    at = at + 10.0
+    let size = ui_chat_title_size(k)
+    for b in q.choices.view_of() {
+        let solid = b.role is .Primary && !b.disabled
+        let ink = if solid { ui_stack_ink(k.accent) } else if b.role is .Destructive { ui_accent(.Red, k.light, true) } else { ctx.palette.text_primary }
+        let title_h = ui_chat_words(mut ctx, layer, b.title, 0.0, 0.0, inner - 24.0, size, 500u32, ink, 1000u64, false)
+        let detail_h = if b.detail.len() > 0u64 { ui_chat_words(mut ctx, layer, b.detail, 0.0, 0.0, inner - 24.0, k.small, 400u32, ink, 1000u64, false) + 1.0 } else { 0.0 }
+        let r = Rect.new(left, at, inner, fmax_f32(title_h + detail_h + 12.0, if k.touch { 44.0 } else { 30.0 }))
+        if draw {
+            let hot = ctx.hovered_id == b.id || ctx.pressed_id == b.id
+            ctx_add_rect(mut ctx, layer, r, if solid { k.accent } else { k.soft }, if k.touch { 12.0 } else { 7.0 }, if k.hc { 1.0 } else { 0.0 }, if k.hc { hc_col(ctx) } else { Color.clear() })
+            if hot { ctx_add_rect(mut ctx, layer, r, k.soft, if k.touch { 12.0 } else { 7.0 }, 0.0, Color.clear()) }
+            ctx_push_decorative(mut ctx)
+            let ty = r.y + (r.h - title_h - detail_h) * 0.5
+            let _ = ui_chat_words(mut ctx, layer, b.title, left + 12.0, ty, inner - 24.0, size, 500u32, ink, 1000u64, true)
+            if detail_h > 0.0 { let _ = ui_chat_words(mut ctx, layer, b.detail, left + 12.0, ty + title_h + 1.0, inner - 24.0, k.small, 400u32, if solid { ink } else { k.quiet }, 1000u64, true) }
+            ctx_pop_decorative(mut ctx)
+            let hr = HitRegion.new(b.id, r, UI_CHAT_Z, AX_ROLE_BUTTON, b.label)
+            hr.cursor = CURSOR_POINTER
+            ctx_add_hit(mut ctx, hr)
+        }
+        at = at + r.h + 6.0
+    }
+    if q.control is .Some(ci) {
+        let c = fields[ci].clone()
+        let box_w = inner - k.side - 6.0
+        let in_x: f32 = if k.touch { 12.0 } else { 3.0 }
+        let (field_h, lines_h) = ui_chat_field_h(mut ctx, k, c, box_w - 2.0 * in_x, 6u64)
+        let box_h = fmax_f32(field_h + (if k.touch { 0.0 } else { 8.0 }), k.hit)
+        if draw {
+            // One that hides its text has a background of its own
+            if !c.secure || !ctx_use_mac_native_controls(ctx) { ctx_add_rect(mut ctx, layer, Rect.new(left, at, box_w, box_h), k.soft, if k.touch { 12.0 } else { 7.0 }, if k.hc { 1.0 } else { 0.0 }, if k.hc { hc_col(ctx) } else { Color.clear() }) }
+            ui_chat_draw_field(mut rt, mut ctx, win, k, c, Rect.new(left + in_x, at + (box_h - lines_h) * 0.5, box_w - 2.0 * in_x, field_h), k.hint)
+            ui_chat_button(mut ctx, layer, k, q.send, Rect.new(left + box_w + 6.0, at + box_h - k.hit, k.side, k.hit), UI_CHAT_SOLID, false)
+        }
+        at = at + box_h + 6.0
+    }
+    if q.dismiss is .Some(b) {
+        if draw { ui_chat_button(mut ctx, layer, k, b, Rect.new(left - 10.0, at, fmin_f32(ui_chat_button_w(mut ctx, k, b, false), inner), k.hit), UI_CHAT_PLAIN, false) }
+        at = at + k.hit + 6.0
+    }
+    at - 6.0 + pad - y
+}
+
+/// Everything below the conversation, with its bottom at `bottom` and never higher than most of the page's `room`. Returns its top.
+priv fn ui_chat_dock(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, k: UiChatLook, chat: UiChatPlan, fields: [UiControlPlan], x: f32, w: f32, bottom: f32, room: f32) -> f32 needs { BkHost } {
+    let at = bottom
+    if chat.composer is .Some(b) {
+        // The text gets fewer lines on a low page, before the conversation has no room left
+        let bare = ui_chat_composer(mut rt, mut ctx, win, k, b, fields, x, 0.0, w, 1u64, false)
+        let most = std.num.max((fmax_f32(room * 0.5 - bare, 0.0) / k.line).floor().to_u64() + 1u64, 1u64)
+        let h = ui_chat_composer(mut rt, mut ctx, win, k, b, fields, x, 0.0, w, most, false)
+        at = bottom - h
+        let _ = ui_chat_composer(mut rt, mut ctx, win, k, b, fields, x, at, w, most, true)
+    }
+    let above = ui_chat_above(mut rt, mut ctx, win, k, chat, fields, x, 0.0, w, false)
+    if above <= 0.0 { return at }
+    let most = fmax_f32(at - (bottom - room) - fmax_f32(room * 0.25, 60.0), 80.0)
+    if above <= most {
+        let _ = ui_chat_above(mut rt, mut ctx, win, k, chat, fields, x, at - above, w, true)
+        return at - above
+    }
+    // A long question scrolls by itself
+    let view = Rect.new(x, at - most, w, most - 8.0)
+    let y = ui_chat_region(mut rt, mut ctx, chat_part_id(chat.id, "above"), view, (above - 8.0).to_f64(), UI_CHAT_Z - 1i32)
+    ctx_push_clip(mut ctx, view)
+    let _ = ui_chat_above(mut rt, mut ctx, win, k, chat, fields, x, view.y - y, w, true)
+    ctx_pop_clip(mut ctx)
+    at - most
+}
+
+/// A native scroll view of its own within the page. Returns how far it is scrolled.
+priv fn ui_chat_region(mut rt: UiWindowRuntime, mut ctx: RenderContext, id: str, r: Rect, content_h: f64, z: i32) -> f32 needs { BkHost } {
+    let sc = rt_ensure_scroll(mut rt, id)
+    rt.scrolls[sc].last_viewport_h = r.h
+    rt.scrolls[sc].surface_id = ctx.surface_id
+    let n = ctx.native_scroll_pending.len()
+    if ctx.is_ios_platform {
+        let cfg = HostedScrollConfig.vertical()
+        cfg.kb_dismiss_mode = KB_DISMISS_NONE
+        cfg.scrolls_to_top = false
+        cfg.top_edge_style = SCROLL_EDGE_NONE
+        cfg.bottom_edge_style = SCROLL_EDGE_NONE
+        let _ = ios_scroll_region(mut ctx, id, r, content_h, cfg, mut rt.scrolls[sc].ios_y)
+    } else {
+        let _ = mac_scroll_region(mut ctx, id, r, content_h, ui_mac_scroll_config(28.0, 0.0), mut rt.scrolls[sc].mac_y)
+    }
+    ctx_untile_last_scroll(mut ctx)
+    if ctx.native_scroll_pending.len() > n { ctx.native_scroll_pending[n].z_index = z }
+    ui_scroll_offset(rt, sc).to_f32()
+}
+
+// --- The list of completions ---
+
+/// How high the rows of the list are, and the headings.
+priv fn ui_chat_list_rows(k: UiChatLook) -> (f32, f32) { (if k.touch { k.hit } else { 28.0 }, (k.small * 1.32 + 10.0).ceil()) }
+
+/// The place of the list over the composer, whose top is at `bottom`, over the conversation that begins at `top`.
+priv fn ui_chat_list_rect(k: UiChatLook, l: UiChatListPlan, x: f32, w: f32, top: f32, bottom: f32) -> Rect {
+    let (row, head) = ui_chat_list_rows(k)
+    let total = 12.0 + l.items.len().to_f32() * row
+    for item in l.items.view_of() { if item.heading.len() > 0u64 { total = total + head } }
+    let h = fmin_f32(total, fmax_f32(fmin_f32(if k.touch { 300.0 } else { 320.0 }, bottom - top - 16.0), row + 12.0))
+    Rect.new(x, bottom - 8.0 - h, w, h)
+}
+
+priv fn ui_chat_list(mut rt: UiWindowRuntime, mut ctx: RenderContext, k: UiChatLook, chat: UiChatPlan, si: u64, l: UiChatListPlan, r: Rect) needs { BkHost } {
+    let layer = LAYER_GLASS_CHROME
+    let size = ui_chat_title_size(k)
+    let (row, head) = ui_chat_list_rows(k)
+    let (x, w, h) = (r.x, r.w, r.h)
+    let ys: Vec<f32> = Vec.new()
+    let total: f32 = 6.0
+    for item in l.items.view_of() {
+        if item.heading.len() > 0u64 { total = total + head }
+        ys.push(total)
+        total = total + row
+    }
+    total = total + 6.0
+    ctx_add_shadow(mut ctx, layer, r, 12.0, 14.0, 5.0, Color.black(if k.light { 0.18 } else { 0.45 }), false)
+    ctx_add_rect(mut ctx, layer, r, if k.light { Color.white(1.0) } else { Color.hex(0x2C2C2Eu32, 1.0) }, 12.0, 1.0, if k.hc { hc_col(ctx) } else if k.light { Color.black(0.12) } else { Color.white(0.14) })
+    // Nothing goes through it to the text behind
+    let back = HitRegion.new(l.id, r, UI_CHAT_LIST_Z - 1i32, AX_ROLE_GROUP, "Suggestions")
+    ctx_add_hit(mut ctx, back)
+    let id = chat_part_id(chat.id, "list")
+    let sc = rt_ensure_scroll(mut rt, id)
+    // The active row stays in sight as the keys move
+    let active = l.items[l.active].id.clone()
+    if rt.chats[si].active != active {
+        rt.chats[si].active = active
+        let from = ui_scroll_offset(rt, sc)
+        let lead: f32 = if l.items[l.active].heading.len() > 0u64 { head + 6.0 } else { 6.0 }
+        let to = ui_reveal_offset(from, h.to_f64(), (ys[l.active] - lead).to_f64(), (row + lead + 6.0).to_f64())
+        if (to - from).abs() > 0.5 { ui_chat_set_offset(mut rt, sc, to, total.to_f64(), h.to_f64()) }
+    }
+    let off = ui_chat_region(mut rt, mut ctx, id, r, total.to_f64(), UI_CHAT_LIST_Z)
+    ctx_push_clip(mut ctx, r)
+    for i in 0..l.items.len() {
+        let item = l.items[i].clone()
+        let y = r.y + ys[i] - off
+        if y > r.y + r.h || y + row < r.y - head { continue }
+        if item.heading.len() > 0u64 { let _ = ctx_add_text_truncated(mut ctx, layer, item.heading, x + 14.0, y - head + 6.0, w - 28.0, k.small, 600u32, false, k.quiet, VIBRANCY_NONE) }
+        let on = i == l.active
+        let rr = Rect.new(x + 6.0, y, w - 12.0, row)
+        if on || ctx.hovered_id == item.id { ctx_add_rect(mut ctx, layer, rr, if on { k.accent } else { k.soft }, 7.0, 0.0, Color.clear()) }
+        let ink = if on { ui_stack_ink(k.accent) } else { ctx.palette.text_primary }
+        ctx_push_decorative(mut ctx)
+        let tx = rr.x + 10.0
+        if item.symbol.len() > 0u64 {
+            ctx_add_symbol(mut ctx, layer, item.symbol, tx + size * 0.6, rect_center_y(rr), size, 500u32, if on { ink } else { k.quiet }, VIBRANCY_NONE)
+            tx = tx + size * 1.2 + 9.0
+        }
+        let room = rr.x + rr.w - 10.0 - tx
+        let shown = ctx_add_text_truncated(mut ctx, layer, item.title, tx, rect_center_y(rr) - size * 0.65, room, size, 500u32, false, ink, VIBRANCY_NONE)
+        if item.detail.len() > 0u64 && room - shown > size * 5.0 { let _ = ctx_add_text_truncated(mut ctx, layer, item.detail, tx + shown + 10.0, rect_center_y(rr) - size * 0.62, room - shown - 10.0, size * 0.95, 400u32, false, if on { ink } else { k.quiet }, VIBRANCY_NONE) }
+        ctx_pop_decorative(mut ctx)
+        let hr = HitRegion.new(item.id, rr, UI_CHAT_LIST_Z + 1i32, AX_ROLE_BUTTON, if item.detail.len() > 0u64 { "${item.title}, ${item.detail}" } else { item.title })
+        hr.selected = on
+        hr.cursor = CURSOR_POINTER
+        ctx_add_hit(mut ctx, hr)
+    }
+    ctx_pop_clip(mut ctx)
+}
+
+/// Puts a scroll view at `to` in this frame.
+priv fn ui_chat_set_offset(mut rt: UiWindowRuntime, sc: u64, to: f64, total: f64, view_h: f64) {
+    if rt.platform == PLATFORM_MACOS {
+        scroll_set_bounds_f64(mut rt.scrolls[sc].mac_y, total, view_h)
+        scroll_set_offset(mut rt.scrolls[sc].mac_y, to, false)
+    } else {
+        rt.scrolls[sc].ios_y.max_scroll = ui_chat_most(total, view_h).to_f32() + 1.0
+        touch_scroll_set_offset(mut rt.scrolls[sc].ios_y, to, false)
+    }
+}
+
+// --- The bar that finds text ---
+
+/// Whether the field has a row of its own over the buttons: with large text, or in a narrow pane.
+priv fn ui_chat_find_stacks(k: UiChatLook, w: f32) -> bool { k.large || w < 3.0 * k.side + 150.0 }
+
+/// How high the bar is.
+priv fn ui_chat_find_h(k: UiChatLook, w: f32) -> f32 { (if ui_chat_find_stacks(k, w) { 2.0 * k.hit + 6.0 } else { k.hit }) + (if k.touch { 12.0 } else { 14.0 }) }
+
+priv fn ui_chat_find_bar(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, k: UiChatLook, f: UiChatFindPlan, fields: [UiControlPlan], area_x: f32, area_w: f32, x: f32, w: f32, y: f32) needs { BkHost } {
+    let layer = LAYER_BASE_CHROME
+    let h = ui_chat_find_h(k, w)
+    let stacks = ui_chat_find_stacks(k, w)
+    let mid = if stacks { y + 6.0 + k.hit * 0.5 } else { y + h * 0.5 }
+    ctx_add_rect(mut ctx, layer, Rect.new(area_x, y + h - 1.0, area_w, 1.0), if k.hc { hc_col(ctx) } else { k.soft }, 0.0, 0.0, Color.clear())
+    let right = x + w - k.side
+    ui_chat_button(mut ctx, layer, k, f.close, Rect.new(right, mid - k.hit * 0.5, k.side, k.hit), UI_CHAT_PLAIN, false)
+    // The arrows are before it, or below the field with the count
+    let arrows = if stacks { x + w } else { right }
+    let arrows_y = if stacks { mid + k.hit + 6.0 } else { mid }
+    ui_chat_button(mut ctx, layer, k, f.next, Rect.new(arrows - k.side, arrows_y - k.hit * 0.5, k.side, k.hit), UI_CHAT_PLAIN, false)
+    ui_chat_button(mut ctx, layer, k, f.prev, Rect.new(arrows - 2.0 * k.side, arrows_y - k.hit * 0.5, k.side, k.hit), UI_CHAT_PLAIN, false)
+    if stacks {
+        let _ = ctx_add_text_truncated(mut ctx, layer, f.status, x + 6.0, arrows_y - k.small * 0.65, arrows - 2.0 * k.side - 8.0 - x, k.small, 400u32, false, k.quiet, VIBRANCY_NONE)
+    } else { right = right - 2.0 * k.side }
+    let r = Rect.new(x, mid - k.hit * 0.5, right - 6.0 - x, k.hit)
+    ctx_add_rect(mut ctx, layer, r, k.soft, if k.touch { 12.0 } else { 7.0 }, if k.hc { 1.0 } else { 0.0 }, if k.hc { hc_col(ctx) } else { Color.clear() })
+    let size = ui_chat_title_size(k)
+    // Without the symbol there is room for a word even in the narrowest pane
+    let has_symbol = r.w > size * 7.0
+    if has_symbol { ctx_add_symbol(mut ctx, layer, "magnifyingglass", r.x + 9.0 + size * 0.5, mid, size, 500u32, k.quiet, VIBRANCY_NONE) }
+    let status_w = if f.status.len() > 0u64 && !stacks { fmin_f32(ctx_measure_text(mut ctx, f.status, k.small, 400u32, false).w.ceil() + 2.0, r.w * 0.45) } else { 0.0 }
+    if status_w > 0.0 { let _ = ctx_add_text_truncated(mut ctx, layer, f.status, r.x + r.w - 10.0 - status_w, mid - k.small * 0.65, status_w + 1.0, k.small, 400u32, false, k.hint, VIBRANCY_NONE) }
+    let fx = r.x + (if !has_symbol { 10.0 } else { 14.0 + size * (if k.touch { 1.2 } else { 0.9 }) })
+    let lines_h = k.line + (if k.touch { 12.0 } else { 0.0 })
+    let c = fields[f.control].clone()
+    ui_chat_draw_field(mut rt, mut ctx, win, k, c, Rect.new(fx, mid - lines_h * 0.5, fmax_f32(r.x + r.w - 16.0 - status_w - fx, 20.0), if k.touch { fmax_f32(lines_h, 44.0) } else { lines_h }), k.hint)
+}
+
+// --- The conversation ---
+
+/// A bubble hugs its text, and the words of a divider are in its middle. `draw` only knows about how wide letters are, so what is
+/// near the screen is put right here, with their real widths. The numbers of its layout then name another drawing.
+priv fn ui_chat_fitted(mut ctx: RenderContext, c: UiControlPlan, kind: u32) -> UiControlPlan needs { BkHost } {
+    let out = c.clone()
+    let n = out.canvas_cmds.len()
+    if n == 0u64 { return out }
+    // The real width of each line, at its first run
+    let lines: Vec<(u64, f32)> = Vec.new()
+    for i in 0..n {
+        let kind_i = out.canvas_cmds[i].kind
+        if kind_i == UI_CV_TEXT { lines.push((i, 0.0)) }
+        if (kind_i == UI_CV_TEXT || kind_i == UI_CV_TEXT_FLOW) && lines.len() > 0u64 { let k = lines.len() - 1u64; lines[k].1 = lines[k].1 + ui_rich_run_width(mut ctx, out.canvas_cmds[i], out.canvas_cmds[i].text) }
+    }
+    if kind == UI_CHAT_DIVIDER {
+        let widest: f32 = 0.0
+        for l in lines.view_of() {
+            let k = l.0
+            out.canvas_cmds[k].x = (c.f32_val - l.1) * 0.5
+            widest = fmax_f32(widest, l.1)
+        }
+        let side = fmax_f32(((c.f32_val - widest) * 0.5 - 12.0).floor(), 0.0)
+        for i in 0..n {
+            if out.canvas_cmds[i].kind != UI_CV_DIVIDER { continue }
+            if out.canvas_cmds[i].x > 0.0 { out.canvas_cmds[i].x = c.f32_val - side }
+            out.canvas_cmds[i].w = side
+        }
+    } else {
+        for i in 1u64..n { if out.canvas_cmds[i].kind == UI_CV_CARD || out.canvas_cmds[i].kind == UI_CV_DIVIDER { return out } }
+        let used: f32 = 0.0
+        let guess: f32 = 0.0
+        let first = out.canvas_cmds[0].x
+        for l in lines.view_of() { used = fmax_f32(used, out.canvas_cmds[l.0].x + l.1) }
+        for i in 0..n { if out.canvas_cmds[i].kind == UI_CV_TEXT || out.canvas_cmds[i].kind == UI_CV_TEXT_FLOW { guess = fmax_f32(guess, out.canvas_cmds[i].x + out.canvas_cmds[i].w) } }
+        let by = (guess.ceil() - used.ceil())
+        // Never narrower than it is round
+        if out.canvas_cmds[0].w - by < out.canvas_cmds[0].radius * 2.0 { by = out.canvas_cmds[0].w - out.canvas_cmds[0].radius * 2.0 }
+        if by < 0.0 - first { by = 0.0 - first }
+        out.canvas_cmds[0].x = first + by
+        out.canvas_cmds[0].w = out.canvas_cmds[0].w - by
+        for i in 1u64..n { if out.canvas_cmds[i].kind == UI_CV_TEXT || out.canvas_cmds[i].kind == UI_CV_TEXT_FLOW || out.canvas_cmds[i].kind == UI_CV_RECT || out.canvas_cmds[i].kind == UI_CV_SYMBOL { out.canvas_cmds[i].x = out.canvas_cmds[i].x + by } }
+    }
+    out.rich.rev = out.rich.rev ^ 0x5A5A0000u64
+    if out.rich.rev == 0u64 { out.rich.rev = 1u64 }
+    out
+}
+
+/// Draws one item at `(x, y)`. `top` and `bottom` are what can be seen of the page.
+priv fn ui_chat_item(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, k: UiChatLook, sys: SystemColors, log: [UiControlPlan], item: UiChatItemPlan, scroll_id: str, x: f32, y: f32, top: f32, bottom: f32) needs { BkHost } {
+    let layer = LAYER_BASE_CHROME
+    let has_menu = item.actions.len() > 0u64
+    let page_bg = if k.touch { sys.bg } else { ctx.palette.canvas_bg }
+    for part in item.parts.view_of() {
+        let c = log[part.control]
+        let cr = Rect.new(x + part.x, y + part.y, c.f32_val, c.height)
+        let near = cr.y < ctx.viewport.h + 100.0 && cr.y + cr.h > -100.0
+        if near && (item.kind == UI_CHAT_BUBBLE || item.kind == UI_CHAT_DIVIDER) {
+            let fitted = ui_chat_fitted(mut ctx, c, item.kind)
+            ui_draw_rich(mut rt, mut ctx, layer, cr, fitted, sys, scroll_id, top, bottom)
+        } else { ui_draw_rich(mut rt, mut ctx, layer, cr, c, sys, scroll_id, top, bottom) }
+        if !has_menu { continue }
+        ui_chat_menu_note(mut rt, c.id, item.actions)
+        for b in c.rich.buttons.view_of() {
+            if b.kind != UI_RICH_TOGGLE { continue }
+            ui_chat_menu_note(mut rt, b.id, item.actions)
+            if k.touch { ui_ios_context_menu(mut ctx, b.id, Rect.new(cr.x + b.x, cr.y + b.y, b.w, b.h), 8.0, item.actions, page_bg, false) }
+        }
+    }
+    if item.pulse is .Some(p) { ui_draw_working(mut ctx, chat_part_id(item.id, "working"), layer, Rect.new(x + p.x, y + p.y, p.side, p.side), p.label) }
+    for p in item.pictures.view_of() {
+        let r = Rect.new(x + p.x, y + p.y, p.w, p.h)
+        let pic = ui_load_photo_info(mut rt, win, p.path, ui_photo_cover_px(p.w, p.h, ctx.scale))
+        if p.whole {
+            // Until it is there, a square of its height holds its place
+            let ratio = if pic.0 != 0u32 && pic.1 > 0.5 && pic.2 > 0.5 { pic.1 / pic.2 } else { 1.0 }
+            r.w = fmin_f32(p.w, p.h * ratio)
+            r.h = fmin_f32(p.h, r.w / ratio)
+        }
+        if pic.0 != 0u32 { ctx_add_image_fill(mut ctx, layer, r, pic.0, pic.1, pic.2, 10.0, 1.0) } else {
+            ctx_add_rect(mut ctx, layer, r, k.soft, 10.0, 0.0, Color.clear())
+            ctx_add_symbol(mut ctx, layer, "photo", rect_center_x(r), rect_center_y(r), 18.0, 400u32, k.quiet, VIBRANCY_NONE)
+        }
+        if ctx.hovered_id == p.id || ctx.pressed_id == p.id { ctx_add_rect_over_images(mut ctx, layer, r, Color.black(0.12), 10.0) }
+        let hr = HitRegion.new(p.id, r, 20, AX_ROLE_BUTTON, if p.label.len() > 0u64 { p.label } else { "Picture" })
+        hr.cursor = CURSOR_POINTER
+        hr.has_menu = has_menu && !k.touch
+        ctx_add_hit(mut ctx, hr)
+        if !has_menu { continue }
+        ui_chat_menu_note(mut rt, p.id, item.actions)
+        if k.touch { ui_ios_context_menu(mut ctx, p.id, r, 10.0, item.actions, page_bg, false) }
+    }
+    for b in item.buttons.view_of() { ui_chat_button(mut ctx, layer, k, b, Rect.new(x + b.x, y + b.y, b.w, b.h), UI_CHAT_SOFT, false) }
+}
+
+/// The button that leads back to the end, in the middle over the composer.
+priv fn ui_chat_jump(mut ctx: RenderContext, k: UiChatLook, chat: UiChatPlan, cx: f32, bottom: f32) needs { BkHost } {
+    let layer = LAYER_GLASS_CHROME
+    let b = UiChatButton { id: chat_part_id(chat.id, "jump"), label: "Jump to latest", title: "Latest", symbol: "arrow.down" }
+    let w = ui_chat_button_w(mut ctx, k, b, false) + 8.0
+    let h: f32 = if k.touch { k.hit } else { 28.0 }
+    let r = Rect.new((cx - w * 0.5).round(), bottom - h - 10.0, w, h)
+    let face = if k.touch { Rect.new(r.x, r.y + 4.0, r.w, r.h - 8.0) } else { r }
+    ctx_add_shadow(mut ctx, layer, face, face.h * 0.5, 8.0, 3.0, Color.black(if k.light { 0.18 } else { 0.45 }), false)
+    ctx_add_rect(mut ctx, layer, face, if k.light { Color.white(1.0) } else { Color.hex(0x3A3A3Cu32, 1.0) }, face.h * 0.5, 1.0, if k.hc { hc_col(ctx) } else if k.light { Color.black(0.12) } else { Color.white(0.16) })
+    let size = ui_chat_title_size(k)
+    let tw = ctx_measure_text(mut ctx, b.title, size, 500u32, false).w
+    let x = face.x + (face.w - tw - size * 1.4) * 0.5
+    ctx_push_decorative(mut ctx)
+    if ctx.hovered_id == b.id || ctx.pressed_id == b.id { ctx_add_rect(mut ctx, layer, face, k.soft, face.h * 0.5, 0.0, Color.clear()) }
+    ctx_add_symbol(mut ctx, layer, b.symbol, x + size * 0.5, rect_center_y(face), size * 0.9, 600u32, ctx.palette.text_primary, VIBRANCY_NONE)
+    let _ = ctx_add_text(mut ctx, layer, b.title, x + size * 1.4, rect_center_y(face) - size * 0.65, size, 500u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+    ctx_pop_decorative(mut ctx)
+    let hr = HitRegion.new(b.id, r, 40, AX_ROLE_BUTTON, b.label)
+    hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+}
+
+/// Draws a chat into the part of a page from `top` to `bottom`, which is above the keyboard. On iOS the conversation goes on
+/// behind the bar at the top. Returns whether it moves.
+priv fn ui_chat_draw(
+    mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, page: UiPagePlan, chat: UiChatPlan,
+    area_x: f32, area_w: f32, top: f32, bottom: f32, lay: Option<SafeAreaLayout>
+) -> bool needs { BkHost } {
+    let k = ui_chat_look(ctx, chat.column)
+    let sys = ios_system_colors(mut ctx)
+    let log = page.form_sections[chat.log].controls.view_of()
+    let fields = page.form_sections[chat.log + 1u64].controls.view_of()
+    ui_note_canvas_width(mut rt, ui_chat_width_note(chat), area_w)
+    let si = ui_chat_state(mut rt, chat.id)
+
+    // The bar gets the keys as it comes, and the composer as it goes
+    let finding = chat.find is .Some(_)
+    if finding != rt.chats[si].finding {
+        rt.chats[si].finding = finding
+        let field = if chat.find is .Some(f) { ui_key_id(fields[f.control].id) } else if chat.composer is .Some(b) { b.id.clone() } else { "" }
+        // An app that asked for another field keeps it
+        if field.len() > 0u64 && rt.focus_field_req.len() == 0u64 { rt.focus_field_req = field; if k.touch { rt.needs_settle = true } }
+    }
+    if chat.list is .None { rt.chats[si].active = "" }
+
+    let column_x = area_x + ((area_w - chat.column) * 0.5).floor()
+    let dock_w = fmin_f32(chat.column + 24.0, area_w - (if k.touch { 16.0 } else { 24.0 }))
+    let dock_x = area_x + ((area_w - dock_w) * 0.5).floor()
+    let find_h = if finding { ui_chat_find_h(k, chat.column) } else { 0.0 }
+    let view_top = top + find_h
+    let dock_bottom = bottom - (if k.touch { 8.0 } else { 14.0 })
+    let dock_top = ui_chat_dock(mut rt, mut ctx, win, k, chat, fields, dock_x, dock_w, dock_bottom, dock_bottom - view_top)
+    let has_dock = dock_top < dock_bottom - 0.5
+    let view_bottom = if has_dock { dock_top - (if k.touch { 6.0 } else { 8.0 }) } else { bottom }
+    let view_h = fmax_f32(view_bottom - view_top, 1.0).to_f64()
+    if chat.find is .Some(f) { ui_chat_find_bar(mut rt, mut ctx, win, k, f, fields, area_x, area_w, column_x, chat.column, top) }
+
+    if chat.items.len() == 0u64 {
+        if chat.empty is .Some(es) {
+            if lay is .Some(l) { ui_ios_draw_empty_block(mut ctx, l, view_top, view_bottom, es) } else { ui_mac_draw_empty_state(mut ctx, Rect.new(area_x, view_top, area_w, view_h.to_f32()), es) }
+        }
+        rt.chats[si].fresh = true
+        return false
+    }
+
+    let sc = rt_ensure_scroll(mut rt, chat.id)
+    rt.scrolls[sc].last_viewport_h = view_h.to_f32()
+    rt.scrolls[sc].surface_id = ctx.surface_id
+    let max = ui_chat_most(chat.height, view_h)
+    let (live, flags) = rt_live_scroll(rt, win, sc)
+    let away = rt.scrolls[sc].away
+    rt.scrolls[sc].away = false
+    let go = rt.chats[si].go
+    rt.chats[si].go = false
+    if go { rt.chats[si].follow = true; rt.chats[si].held = false }
+    if go && live < max - 1.0 && ctx.prefs.reduce_motion == 0u32 && win != 0u64 {
+        rt.chats[si].glide_until = rt.last_now_s + UI_CHAT_GLIDE_S
+        rt.chats[si].at = live
+    }
+    let to = ui_chat_settle(mut rt.chats[si], chat.items.view_of(), live, (flags & NSV_POLL_DRAGGING) != 0u32, away, chat.height, view_h, chat.width, rt.last_now_s)
+    if go && rt.chats[si].glide_until == 0.0 && rt.chats[si].follow { to = .Some(max) }
+    if to is .Some(y) { ui_chat_set_offset(mut rt, sc, y, chat.height, view_h) }
+    if k.touch {
+        ui_chat_scroll_ios(mut rt, mut ctx, page, chat, sc, view_top, view_bottom, max)
+    } else {
+        let _ = mac_scroll_region(mut ctx, chat.id, Rect.new(area_x, view_top, area_w, view_h.to_f32()), chat.height, ui_mac_scroll_config(37.0, 0.0), mut rt.scrolls[sc].mac_y)
+        ctx_untile_last_scroll(mut ctx)
+    }
+    if rt.chats[si].glide_until > 0.0 {
+        if go { rt_move_page(mut rt, ctx, sc, chat.id, max, true) }
+        rt.needs_settle = true
+    }
+
+    let offset = ui_scroll_offset(rt, sc)
+    let clip_top = if k.touch && !finding { 0.0 } else { view_top }
+    // What the list covers can't be seen or pressed. It is wider than the column, so its corners show none of that
+    let list_r = if chat.list is .Some(l) { ui_chat_list_rect(k, l, dock_x, dock_w, view_top, if has_dock { dock_top } else { view_bottom }) } else { Rect.zero() }
+    let clip_bottom = if chat.list is .Some(_) { fmin_f32(list_r.y + 1.0, view_bottom) } else { view_bottom }
+    // On a phone on its side it goes under the camera, as the scroll view does
+    let (clip_x, clip_w) = if k.touch { (0.0f32, ctx.viewport.w) } else { (area_x, area_w) }
+    ctx_push_clip(mut ctx, Rect.new(clip_x, clip_top, clip_w, fmax_f32(clip_bottom - clip_top, 0.0)))
+    for item in chat.items.view_of() {
+        let y = view_top.to_f64() + item.y - offset
+        // VoiceOver goes on to what is a page or two away, and a selection to all of it
+        if y + item.h.to_f64() < view_top.to_f64() - 2.0 * view_h || y > view_bottom.to_f64() + 2.0 * view_h {
+            for part in item.parts.view_of() {
+                let c = log[part.control]
+                ui_rich_note(mut rt, ctx, c, Rect.new(column_x + part.x, y.to_f32() + part.y, c.f32_val, c.height), chat.id, view_top, view_bottom)
+            }
+            continue
+        }
+        ui_chat_item(mut rt, mut ctx, win, k, sys, log, item, chat.id, column_x, y.to_f32(), view_top, view_bottom)
+    }
+    ctx_pop_clip(mut ctx)
+
+    if chat.list is .Some(l) {
+        ui_chat_list(mut rt, mut ctx, k, chat, si, l, list_r)
+    } else if max - offset > UI_CHAT_FAR && !rt.chats[si].follow {
+        ui_chat_jump(mut ctx, k, chat, area_x + area_w * 0.5, view_bottom)
+    }
+    if k.touch { rt.scrolls[sc].ios_y.dragging || rt.scrolls[sc].ios_y.velocity_y.abs() > 0.5 } else { ui_mac_is_moving(rt.scrolls[sc].mac_y) }
+}
+
+/// The scroll view of the conversation on iOS. It goes on behind the bar at the top, and ends where the composer begins.
+priv fn ui_chat_scroll_ios(mut rt: UiWindowRuntime, mut ctx: RenderContext, page: UiPagePlan, chat: UiChatPlan, sc: u64, view_top: f32, view_bottom: f32, max: f64) needs { BkHost } {
+    let cfg = HostedScrollConfig.vertical()
+    cfg.bottom_edge_style = SCROLL_EDGE_NONE
+    // The composer stands still while the finger goes over the keyboard, so the keyboard doesn't go along with it
+    cfg.kb_dismiss_mode = KB_DISMISS_ON_DRAG
+    cfg.refresh_control = page.refresh_id.len() > 0u64
+    rt.scrolls[sc].ios_y.refreshing = cfg.refresh_control && (page.refreshing || rt.next_refreshed == page.refresh_id)
+    let known = rt.scrolls[sc].ios_y.content_inset_top
+    if ios_scroll_region(mut ctx, chat.id, Rect.new(0.0, 0.0, ctx.viewport.w, view_bottom), ui_ios_content_height(chat.height, view_top, known, 0.0), cfg, mut rt.scrolls[sc].ios_y) {
+        rt.next_refreshed = page.refresh_id.clone()
+        rt.needs_settle = true
+    }
+    ctx_untile_last_scroll(mut ctx)
+    ios_scroll_region_set_content_h(mut ctx, chat.id, ui_ios_content_height(chat.height, view_top, rt.scrolls[sc].ios_y.content_inset_top, 0.0))
+    // Without the bar at the top, which UIKit adds by itself
+    rt.scrolls[sc].ios_y.max_scroll = max.to_f32()
+}
+
+priv fn ui_mac_draw_chat(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, area: Rect, page: UiPagePlan, chat: UiChatPlan, bottom: f32) -> bool needs { BkHost } {
+    ui_chat_draw(mut rt, mut ctx, win, page, chat, area.x, area.w, area.y, area.y + area.h - bottom, .None)
+}
+
+priv fn ui_ios_draw_chat(mut rt: UiWindowRuntime, mut host: IOSHostState, page: UiPagePlan, chat: UiChatPlan) -> bool needs { BkHost } {
+    let lay = ios_surface_layout(host.ctx, host)
+    let sys = ios_system_colors(mut host.ctx)
+    ctx_add_rect(mut host.ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, lay.win_w, lay.win_h), sys.bg, 0.0, 0.0, Color.clear())
+    let covered = fmax_f32(lay.keyboard_height, lay.insets.bottom)
+    ui_chat_draw(mut rt, mut host.ctx, host.win.handle, page, chat, lay.insets.left, ui_ios_chat_w(lay), lay.insets.top, lay.win_h - covered, .Some(lay))
+}
+
+/// How wide a chat is on an iPhone or iPad: all of its page between the safe areas.
+priv fn ui_ios_chat_w(lay: SafeAreaLayout) -> f32 { lay.win_w - lay.insets.left - lay.insets.right }
