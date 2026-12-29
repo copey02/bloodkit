@@ -1,0 +1,296 @@
+// Round 2 P5 — Local-first SQLite3 (WAL + FTS5 + session changeset undo) tests.
+namespace bloodkit
+
+priv fn db_test_vec(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+priv fn db_test_notes_migrations() -> Vec<str> {
+    let m: Vec<str> = Vec.new()
+    m.push("CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', rating REAL NOT NULL DEFAULT 0);".clone())
+    m.push("CREATE VIRTUAL TABLE notes_fts USING fts5(title, body, content='notes', content_rowid='id', tokenize='porter unicode61 remove_diacritics 2');\nCREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN INSERT INTO notes_fts(rowid,title,body) VALUES(new.id,new.title,new.body); END;\nCREATE TRIGGER notes_ad AFTER DELETE ON notes BEGIN INSERT INTO notes_fts(notes_fts,rowid,title,body) VALUES('delete',old.id,old.title,old.body); END;\nCREATE TRIGGER notes_au AFTER UPDATE ON notes BEGIN INSERT INTO notes_fts(notes_fts,rowid,title,body) VALUES('delete',old.id,old.title,old.body); INSERT INTO notes_fts(rowid,title,body) VALUES(new.id,new.title,new.body); END;".clone())
+    m
+}
+
+priv fn db_test_tables() -> Vec<str> { db_test_vec(["notes"]) }
+
+priv fn db_test_insert(mut db: Db, id: i64, title: str, body: str) -> u64 needs { BkDbHost } {
+    let stmts: Vec<DbStmt> = Vec.new()
+    let args: Vec<DbArg> = Vec.new()
+    args.push(DbArg.Int(id))
+    args.push(DbArg.text(title))
+    args.push(DbArg.text(body))
+    stmts.push(DbStmt { sql: "INSERT INTO notes(id,title,body) VALUES(?,?,?)".clone(), args })
+    let res = db.tx("insert", stmts, "")
+    assert(res.ok && res.changeset != 0u64)
+    res.changeset
+}
+
+priv fn db_test_update(mut db: Db, id: i64, col: str, title: str, body: str) -> u64 needs { BkDbHost } {
+    let stmts: Vec<DbStmt> = Vec.new()
+    let args: Vec<DbArg> = Vec.new()
+    if col == "title" {
+        args.push(DbArg.text(title))
+    } else {
+        args.push(DbArg.text(body))
+    }
+    args.push(DbArg.Int(id))
+    stmts.push(DbStmt { sql: "UPDATE notes SET ${col} = ? WHERE id = ?", args })
+    let res = db.tx("update", stmts, "")
+    assert(res.ok && res.changeset != 0u64)
+    res.changeset
+}
+
+priv fn db_test_scalar(mut db: Db, sql: str) -> i64 needs { BkDbHost } {
+    let q = db.query(sql, Vec.new())
+    assert(q.ok && q.rows.len() == 1u64 && q.rows[0].len() == 1u64)
+    match q.rows[0][0] {
+        .Int(v) => v,
+        _ => -999999i64,
+    }
+}
+
+priv fn db_test_text(mut db: Db, sql: str) -> str needs { BkDbHost } {
+    let q = db.query(sql, Vec.new())
+    assert(q.ok && q.rows.len() == 1u64 && q.rows[0].len() == 1u64)
+    match q.rows[0][0] {
+        .Text(s) => s.clone(),
+        _ => "",
+    }
+}
+
+test "R2P5 db: :memory: open runs migrations once and applies pragmas" {
+    provide { std.sys.Host, BkDbHost } {
+        let migrations = db_test_notes_migrations()
+        let db = Db.open("", migrations.clone(), db_test_tables(), .Normal)
+        assert(db.is_ready())
+        assert(db.pragma_text("PRAGMA user_version") == "2")
+        assert(db.pragma_text("PRAGMA foreign_keys") == "1")
+        assert(db.pragma_text("PRAGMA journal_mode") == "memory")
+        assert(db.pragma_text("PRAGMA synchronous") == "1")
+        let q = db.query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='notes'", Vec.new())
+        assert(q.ok && q.rows.len() == 1u64)
+        assert(db_test_scalar(mut db, "SELECT count(*) FROM notes") == 0i64)
+        db.close()
+    }
+}
+
+test "R2P5 db: disk open uses WAL/NORMAL/foreign_keys and user_version rejects newer files" {
+    provide { std.sys.Host, BkDbHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-r2p5-db")?
+        let path = "${dir.path()}/notes.sqlite"
+        defer std.r#test.TempDir.close(move dir)?
+        let migrations = db_test_notes_migrations()
+        let db = Db.open(path.clone(), migrations.clone(), db_test_tables(), .Normal)
+        assert(db.is_ready())
+        assert(db.pragma_text("PRAGMA journal_mode") == "wal")
+        assert(db.pragma_text("PRAGMA synchronous") == "1")
+        assert(db.pragma_text("PRAGMA foreign_keys") == "1")
+        assert(db.pragma_text("PRAGMA user_version") == "2")
+        // Reopening with the same migrations is a no-op and preserves data.
+        let stmts: Vec<DbStmt> = Vec.new()
+        let args: Vec<DbArg> = Vec.new()
+        args.push(DbArg.Int(1i64))
+        args.push(DbArg.Text("Kenya"))
+        args.push(DbArg.Text("jasmine"))
+        args.push(DbArg.Real(4.5))
+        stmts.push(DbStmt { sql: "INSERT INTO notes(id,title,body,rating) VALUES(?,?,?,?)".clone(), args })
+        assert(db.tx("seed", stmts, "").ok)
+        db.close()
+        let again = Db.open(path.clone(), migrations.clone(), db_test_tables(), .Normal)
+        assert(again.is_ready())
+        assert(db_test_scalar(mut again, "SELECT count(*) FROM notes") == 1i64)
+        let rating = again.query("SELECT rating FROM notes WHERE id=1", Vec.new())
+        assert(rating.ok && rating.rows.len() == 1u64)
+        match rating.rows[0][0] {
+            .Real(v) => assert(v > 4.49 && v < 4.51),
+            _ => assert(false),
+        }
+        again.close()
+        // A future user_version is refused without modifying the file.
+        let newer = Db.open(path.clone(), db_test_vec(["CREATE TABLE notes(id INTEGER PRIMARY KEY);"]), db_test_tables(), .Normal)
+        assert(!newer.is_ready())
+        assert(newer.error.contains("newer"))
+        newer.close()
+    }
+}
+
+test "R2P5 db: failed migration rolls back DDL and user_version" {
+    provide { std.sys.Host, BkDbHost } {
+        let migrations = db_test_vec([
+            "CREATE TABLE good(id INTEGER PRIMARY KEY);",
+            "CREATE TABLE bad(id INTEGER PRIMARY KEY);\nSELECT * FROM missing_table;",
+        ])
+        let tables = db_test_vec(["good"])
+        let db = Db.open("", migrations, tables, .Normal)
+        assert(!db.is_ready())
+        db.close()
+        // A diagnostic connection proves the first migration committed and the second rolled back.
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-r2p5-mig")?
+        let path = "${dir.path()}/mig.sqlite"
+        defer std.r#test.TempDir.close(move dir)?
+        let migs = db_test_vec([
+            "CREATE TABLE good(id INTEGER PRIMARY KEY);",
+            "CREATE TABLE bad(id INTEGER PRIMARY KEY);\nSELECT * FROM missing_table;",
+        ])
+        let failed = Db.open(path.clone(), migs, db_test_vec(["good"]), .Normal)
+        assert(!failed.is_ready())
+        failed.close()
+        let inspect = Db.open(path, db_test_vec(["CREATE TABLE good(id INTEGER PRIMARY KEY);"]), db_test_vec(["good"]), .Normal)
+        assert(inspect.is_ready())
+        assert(inspect.pragma_text("PRAGMA user_version") == "1")
+        assert(db_test_scalar(mut inspect, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='bad'") == 0i64)
+        inspect.close()
+    }
+}
+
+test "R2P5 db: tx attaches only explicit base tables and FTS5 survives 100 undo/redo cycles" {
+    provide { std.sys.Host, BkDbHost } {
+        let migrations = db_test_notes_migrations()
+        let db = Db.open("", migrations, db_test_tables(), .Normal)
+        assert(db.is_ready())
+        let tok = db_test_insert(mut db, 1i64, "Kenya", "jasmine notes")
+        assert(UiUndoStore.changeset_tables(tok) == "notes")
+        assert(db_test_scalar(mut db, "SELECT count(*) FROM notes_fts") == 1i64)
+        let store: UiUndoStore<str> = UiUndoStore.new()
+        store.push_db("Add note", "", 0.0, db.handle, tok, .Some("undo"), .Some("redo"))
+        for cycle in 0..100u64 {
+            let u = store.undo()
+            assert(u.ok && u.had_entry)
+            assert(db_test_scalar(mut db, "SELECT count(*) FROM notes") == 0i64)
+            assert(db_test_scalar(mut db, "SELECT count(*) FROM notes_fts") == 0i64)
+            let r = store.redo()
+            assert(r.ok && r.had_entry)
+            assert(db_test_scalar(mut db, "SELECT count(*) FROM notes") == 1i64)
+            assert(db_test_scalar(mut db, "SELECT count(*) FROM notes_fts") == 1i64)
+            if cycle % 10u64 == 0u64 {
+                let check = db.exec("INSERT INTO notes_fts(notes_fts) VALUES('integrity-check')", Vec.new())
+                assert(check.ok)
+            }
+        }
+        let check = db.exec("INSERT INTO notes_fts(notes_fts) VALUES('integrity-check')", Vec.new())
+        assert(check.ok)
+        let hits = db.query("SELECT rowid FROM notes_fts WHERE notes_fts MATCH 'jasmine'", Vec.new())
+        assert(hits.ok && hits.rows.len() == 1u64)
+        store.clear()
+        db.close()
+    }
+}
+
+test "R2P5 db: column-level conflict aborts atomically while another column undoes" {
+    provide { std.sys.Host, BkDbHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-r2p5-conflict")?
+        let path = "${dir.path()}/conflict.sqlite"
+        defer std.r#test.TempDir.close(move dir)?
+        let migrations = db_test_notes_migrations()
+        let a = Db.open(path.clone(), migrations.clone(), db_test_tables(), .Normal)
+        assert(a.is_ready())
+        let _ = db_test_insert(mut a, 1i64, "first", "body0")
+        let b = Db.open(path.clone(), migrations.clone(), db_test_tables(), .Normal)
+        assert(b.is_ready())
+
+        // Connection A updates title; connection B changes body -> undo A succeeds.
+        let tok1 = db_test_update(mut a, 1i64, "title", "second", "body0")
+        assert(b.exec("UPDATE notes SET body='from B' WHERE id=1", Vec.new()).ok)
+        let store: UiUndoStore<str> = UiUndoStore.new()
+        store.push_db("Edit title", "", 1.0, a.handle, tok1, .Some("undo"), .Some("redo"))
+        let u1 = store.undo()
+        assert(u1.ok)
+        assert(db_test_text(mut a, "SELECT title FROM notes WHERE id=1") == "first")
+        assert(db_test_text(mut a, "SELECT body FROM notes WHERE id=1") == "from B")
+        // Redo restores title without clobbering body.
+        let r1 = store.redo()
+        assert(r1.ok)
+        assert(db_test_text(mut a, "SELECT title FROM notes WHERE id=1") == "second")
+        assert(db_test_text(mut a, "SELECT body FROM notes WHERE id=1") == "from B")
+
+        // Connection A updates title; connection B updates title too -> undo aborts with DATA.
+        let tok2 = db_test_update(mut a, 1i64, "title", "third", "body0")
+        assert(b.exec("UPDATE notes SET title='by B', body='B body' WHERE id=1", Vec.new()).ok)
+        let store2: UiUndoStore<str> = UiUndoStore.new()
+        store2.push_db("Edit title again", "", 2.0, a.handle, tok2, .Some("undo"), .Some("redo"))
+        let u2 = store2.undo()
+        assert(!u2.ok && u2.had_entry && u2.conflict == 1u32)
+        assert(db_test_text(mut a, "SELECT title FROM notes WHERE id=1") == "by B")
+        assert(db_test_text(mut a, "SELECT body FROM notes WHERE id=1") == "B body")
+        assert(!store2.can_undo() && !store2.can_redo())
+
+        // NOTFOUND: undo an insert whose row another connection deleted.
+        let tok3 = db_test_insert(mut a, 2i64, "ephemeral", "gone")
+        assert(b.exec("DELETE FROM notes WHERE id=2", Vec.new()).ok)
+        let store3: UiUndoStore<str> = UiUndoStore.new()
+        store3.push_db("Add ephemeral", "", 3.0, a.handle, tok3, .Some("undo"), .Some("redo"))
+        let u3 = store3.undo()
+        assert(!u3.ok && u3.had_entry && u3.conflict == 2u32)
+        assert(db_test_scalar(mut a, "SELECT count(*) FROM notes WHERE id=2") == 0i64)
+        assert(!store3.can_undo() && !store3.can_redo())
+
+        store.clear()
+        a.close()
+        b.close()
+    }
+}
+
+priv fn db_test_update_item(mut db: Db, val: str) -> DbTxResult needs { BkDbHost } {
+    let ss: Vec<DbStmt> = Vec.new()
+    let aa: Vec<DbArg> = Vec.new()
+    aa.push(DbArg.text(val))
+    aa.push(DbArg.Int(1i64))
+    ss.push(DbStmt { sql: "UPDATE items SET title=? WHERE id=?".clone(), args: aa })
+    db.tx("edit", ss, "")
+}
+
+test "R2P5 db: UiUndoStore coalesces within 500 ms and splits after barrier/window/key" {
+    provide { std.sys.Host, BkDbHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-r2p5-undo")?
+        let path = "${dir.path()}/undo.sqlite"
+        defer std.r#test.TempDir.close(move dir)?
+        let migrations = db_test_vec(["CREATE TABLE items(id INTEGER PRIMARY KEY, title TEXT NOT NULL);"])
+        let tables = db_test_vec(["items"])
+        let db = Db.open(path, migrations, tables, .Normal)
+        assert(db.is_ready())
+        let stmts: Vec<DbStmt> = Vec.new()
+        let args: Vec<DbArg> = Vec.new()
+        args.push(DbArg.Int(1i64))
+        args.push(DbArg.Text("v0"))
+        stmts.push(DbStmt { sql: "INSERT INTO items(id,title) VALUES(?,?)".clone(), args })
+        let seed = db.tx("seed", stmts, "")
+        assert(seed.ok)
+        let store: UiUndoStore<str> = UiUndoStore.new()
+        store.push_db("seed", "", 0.0, db.handle, seed.changeset, .None, .None)
+        assert(store.undo_len() == 1u64)
+
+        // Two edits at t=1.0 and t=1.4 with the same key coalesce into one entry.
+        let t1 = db_test_update_item(mut db, "v1")
+        let t2 = db_test_update_item(mut db, "v2")
+        store.push_db("Edit title", "title:1", 1.0, db.handle, t1.changeset, .Some("undo1"), .Some("redo1"))
+        store.push_db("Edit title", "title:1", 1.4, db.handle, t2.changeset, .Some("undo2"), .Some("redo2"))
+        assert(store.undo_len() == 2u64) // seed + merged edit
+        let u = store.undo()
+        assert(u.ok && u.msg == .Some("undo1"))
+        assert(db_test_text(mut db, "SELECT title FROM items WHERE id=1") == "v0")
+        let r = store.redo()
+        assert(r.ok && r.msg == .Some("redo2"))
+        assert(db_test_text(mut db, "SELECT title FROM items WHERE id=1") == "v2")
+
+        // A different key starts a new entry even inside the window.
+        let t3 = db_test_update_item(mut db, "v3")
+        let t4 = db_test_update_item(mut db, "v4")
+        store.push_db("Edit title", "title:1", 2.0, db.handle, t3.changeset, .None, .None)
+        store.push_db("Edit title", "other:1", 2.1, db.handle, t4.changeset, .None, .None)
+        assert(store.undo_len() == 4u64)
+        // Barrier closes the coalescing run.
+        store.push_db("Edit title", "title:1", 3.0, db.handle, db_test_update_item(mut db, "v5").changeset, .None, .None)
+        store.barrier()
+        store.push_db("Edit title", "title:1", 3.1, db.handle, db_test_update_item(mut db, "v6").changeset, .None, .None)
+        assert(store.undo_len() == 6u64)
+        // Reset bumps generation and clears both stacks.
+        store.push_db("Edit title", "title:1", 4.0, db.handle, db_test_update_item(mut db, "v7").changeset, .None, .None)
+        store.reset()
+        assert(!store.can_undo() && !store.can_redo())
+        assert(store.generation == 2u64)
+        db.close()
+    }
+}

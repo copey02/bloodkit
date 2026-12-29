@@ -1,0 +1,1297 @@
+// Pure source-addressable Markdown document model + layout.
+// No platform dependencies; measurement is passed in as a function.
+namespace bloodkit
+
+pub const MD_BOLD: u32 = 1u32
+pub const MD_CODE: u32 = 2u32
+pub const MD_ITALIC: u32 = 4u32
+pub const MD_LINK: u32 = 8u32
+pub const MD_MUTED: u32 = 16u32
+pub const MD_STRIKE: u32 = 32u32
+
+pub const MD_BLOCK_PARAGRAPH: u32 = 1u32
+pub const MD_BLOCK_HEADING: u32 = 2u32
+pub const MD_BLOCK_CODE: u32 = 3u32
+pub const MD_BLOCK_ITEM: u32 = 4u32
+pub const MD_BLOCK_QUOTE: u32 = 5u32
+pub const MD_BLOCK_TABLE: u32 = 6u32
+pub const MD_BLOCK_RULE: u32 = 7u32
+pub const MD_BLOCK_IMAGE: u32 = 8u32
+
+pub struct MdSpan {
+    pub style: u32 = 0u32
+    pub off: u64 = 0u64
+    pub len: u64 = 0u64
+    pub src_off: u64 = 0u64
+    pub src_len: u64 = 0u64
+    pub link: u32 = 0u32
+    pub open: bool = false
+}
+
+pub struct MdCell {
+    pub spans: Vec<MdSpan> = Vec.new()
+    pub align: u8 = 0u8
+}
+
+pub struct MdRow {
+    pub cells: Vec<MdCell> = Vec.new()
+}
+
+pub struct MdLink {
+    pub text: str = ""
+    pub url: str = ""
+    pub text_off: u64 = 0u64
+    pub text_len: u64 = 0u64
+    pub src_off: u64 = 0u64
+    pub src_len: u64 = 0u64
+}
+
+pub struct MdBlock {
+    pub kind: u32 = 0u32
+    pub level: u8 = 0u8
+    pub depth: u16 = 0u16
+    pub marker: str = ""
+    pub spans: Vec<MdSpan> = Vec.new()
+    pub lang_off: u64 = 0u64
+    pub lang_len: u64 = 0u64
+    pub rows: Vec<MdRow> = Vec.new()
+    pub url: str = ""
+    pub url_src_off: u64 = 0u64
+    pub url_src_len: u64 = 0u64
+    pub src_off: u64 = 0u64
+    pub src_len: u64 = 0u64
+    pub closed: bool = true
+}
+
+pub struct MdDoc {
+    pub text: str = ""
+    pub src: str = ""
+    pub blocks: Vec<MdBlock> = Vec.new()
+    pub links: Vec<MdLink> = Vec.new()
+    pub settled_blocks: u64 = 0u64
+    pub tail_open: bool = false
+}
+
+priv fn md_is_space_b(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 13u8 }
+
+priv fn md_line_end(src: str, from: u64) -> u64 {
+    let i = from
+    let n = src.len()
+    while i < n && src.byte(i) != 10u8 { i = i + 1u64 }
+    i
+}
+
+priv fn md_trim(src: str, lo: u64, hi: u64) -> (u64, u64) {
+    let a = lo
+    let b = hi
+    while a < b && md_is_space_b(src.byte(a)) { a = a + 1u64 }
+    while b > a && md_is_space_b(src.byte(b - 1u64)) { b = b - 1u64 }
+    (a, b)
+}
+
+priv fn md_starts_at(src: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > src.len() { return false }
+    for i in 0..lit.len() {
+        if src.byte(at + i) != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn md_find_byte(src: str, from: u64, hi: u64, ch: u8) -> Option<u64> {
+    let i = from
+    while i < hi {
+        if src.byte(i) == ch { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn md_find_run_close(src: str, from: u64, hi: u64, ch: u8, want: u64) -> Option<u64> {
+    let i = from
+    while i < hi {
+        if src.byte(i) == ch {
+            let run = 1u64
+            while i + run < hi && src.byte(i + run) == ch { run = run + 1u64 }
+            if run >= want {
+                if want == 1u64 { return .Some(i) }
+                return .Some(i + run - want)
+            }
+            i = i + run
+        } else {
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+priv fn md_escape_char(b: u8) -> bool {
+    b == 92u8 || b == 42u8 || b == 95u8 || b == 96u8 || b == 91u8 || b == 93u8
+        || b == 40u8 || b == 41u8 || b == 35u8 || b == 43u8 || b == 45u8 || b == 46u8
+        || b == 33u8 || b == 126u8 || b == 62u8 || b == 124u8 || b == 60u8
+}
+
+struct MdParser {
+    streaming: bool,
+    text: str,
+    cur_spans: Vec<MdSpan>,
+    blocks: Vec<MdBlock>,
+    links: Vec<MdLink>,
+}
+
+priv fn md_emit_raw(
+    mut p: MdParser, disp: str, src_off: u64, src_len: u64,
+    style: u32, open: bool, link: u32
+) {
+    let len = disp.len()
+    if len == 0u64 { return }
+    let off = p.text.len()
+    p.text.push(disp)
+    p.cur_spans.push(MdSpan { style, off, len, src_off, src_len, link, open })
+}
+
+priv fn md_emit_slice(
+    mut p: MdParser, src: str, lo: u64, hi: u64,
+    style: u32, open: bool, link: u32
+) {
+    if hi <= lo { return }
+    let disp = src[lo..hi].clone()
+    md_emit_raw(mut p, disp, lo, hi - lo, style, open, link)
+}
+
+priv fn md_inline_parse(
+    src: str, mut p: MdParser, lo: u64, hi: u64,
+    base: u32, link: u32, depth: u32
+) {
+    if depth > 8u32 || hi <= lo { return }
+    let i = lo
+    while i < hi {
+        let b = src.byte(i)
+        if b == 92u8 && i + 1u64 < hi && md_escape_char(src.byte(i + 1u64)) {
+            let ch = src[i + 1u64..i + 2u64].clone()
+            md_emit_raw(mut p, ch, i, 2u64, base, false, link)
+            i = i + 2u64
+        } else if b == 96u8 {
+            let k = 1u64
+            while i + k < hi && src.byte(i + k) == 96u8 { k = k + 1u64 }
+            let content_start = i + k
+            if md_find_run_close(src, content_start, hi, 96u8, k) is .Some(close) {
+                md_emit_slice(mut p, src, content_start, close, base | MD_CODE, false, link)
+                i = close + k
+            } else {
+                md_emit_slice(mut p, src, content_start, hi, base | MD_CODE, true, link)
+                i = hi
+            }
+        } else if (b == 33u8 || b == 91u8) && (b == 91u8 || i + 1u64 < hi) {
+            let is_img = b == 33u8
+            let start = i
+            if is_img {
+                if i + 1u64 >= hi || src.byte(i + 1u64) != 91u8 {
+                    let ch = src[i..i + 1u64].clone()
+                    md_emit_raw(mut p, ch, i, 1u64, base, false, link)
+                    i = i + 1u64
+                    continue
+                }
+                start = i + 1u64
+            }
+            let done = false
+            if md_find_byte(src, start + 1u64, hi, 93u8) is .Some(rb) {
+                if rb + 1u64 < hi && src.byte(rb + 1u64) == 40u8 {
+                    if md_find_byte(src, rb + 2u64, hi, 41u8) is .Some(rp) {
+                        let text_lo = start + 1u64
+                        let url_lo = rb + 2u64
+                        let url_hi = rp
+                        let url = md_trim(src, url_lo, url_hi)
+                        let link_url = src[url.0..url.1].clone()
+                        let link_id = p.links.len().to_u32() + 1u32
+                        let text_start = p.text.len()
+                        p.links.push(MdLink {
+                            text: "",
+                            url: link_url.clone(),
+                            text_off: text_start,
+                            text_len: 0u64,
+                            src_off: i,
+                            src_len: rp + 1u64 - i,
+                        })
+                        md_inline_parse(src, mut p, text_lo, rb, base | MD_LINK, link_id, depth + 1u32)
+                        let tlen = p.text.len() - text_start
+                        let text_disp = p.text[text_start..text_start + tlen].clone()
+                        let li = link_id.to_u64() - 1u64
+                        p.links[li].text_len = tlen
+                        p.links[li].text = text_disp
+                        i = rp + 1u64
+                        done = true
+                    }
+                }
+            }
+            if !done {
+                let slen = if is_img { 2u64 } else { 1u64 }
+                let ch = src[i..i + slen].clone()
+                md_emit_raw(mut p, ch, i, slen, base, false, link)
+                i = i + slen
+            }
+        } else if b == 60u8 {
+            if md_find_byte(src, i + 1u64, hi, 62u8) is .Some(gt) {
+                let inner = src[i + 1u64..gt].clone()
+                let is_auto = inner.starts_with("http://") || inner.starts_with("https://") || inner.starts_with("mailto:")
+                if is_auto {
+                    let link_id = p.links.len().to_u32() + 1u32
+                    let text_start = p.text.len()
+                    p.links.push(MdLink {
+                        text: inner.clone(),
+                        url: inner.clone(),
+                        text_off: text_start,
+                        text_len: inner.len(),
+                        src_off: i,
+                        src_len: gt + 1u64 - i,
+                    })
+                    md_emit_raw(mut p, inner, i + 1u64, gt - i - 1u64, base | MD_LINK, false, link_id)
+                    i = gt + 1u64
+                } else {
+                    let ch = src[i..i + 1u64].clone()
+                    md_emit_raw(mut p, ch, i, 1u64, base, false, link)
+                    i = i + 1u64
+                }
+            } else {
+                let ch = src[i..i + 1u64].clone()
+                md_emit_raw(mut p, ch, i, 1u64, base, false, link)
+                i = i + 1u64
+            }
+        } else if b == 42u8 || b == 95u8 || b == 126u8 {
+            let run = 1u64
+            while i + run < hi && src.byte(i + run) == b { run = run + 1u64 }
+            let want = 1u64
+            let add_style = MD_ITALIC
+            if b == 126u8 {
+                if run < 2u64 {
+                    let ch = src[i..i + 1u64].clone()
+                    md_emit_raw(mut p, ch, i, 1u64, base, false, link)
+                    i = i + 1u64
+                    continue
+                }
+                want = 2u64
+                add_style = MD_STRIKE
+            } else if run >= 2u64 {
+                want = 2u64
+                add_style = MD_BOLD
+            }
+            let content_start = i + want
+            if content_start <= hi {
+                if md_find_run_close(src, content_start, hi, b, want) is .Some(close) {
+                    md_inline_parse(src, mut p, content_start, close, base | add_style, link, depth + 1u32)
+                    i = close + want
+                } else {
+                    md_emit_slice(mut p, src, content_start, hi, base | add_style, true, link)
+                    i = hi
+                }
+            } else {
+                let ch = src[i..hi].clone()
+                md_emit_raw(mut p, ch, i, hi - i, base, false, link)
+                i = hi
+            }
+        } else {
+            let start = i
+            while i < hi {
+                let c = src.byte(i)
+                if c == 92u8 || c == 96u8 || c == 42u8 || c == 95u8 || c == 126u8
+                    || c == 91u8 || c == 33u8 || c == 60u8 { break }
+                i = i + 1u64
+            }
+            if i == start {
+                let ch = src[i..i + 1u64].clone()
+                md_emit_raw(mut p, ch, i, 1u64, base, false, link)
+                i = i + 1u64
+            } else {
+                md_emit_slice(mut p, src, start, i, base, false, link)
+            }
+        }
+    }
+}
+
+priv fn md_is_rule_line(src: str, lo: u64, hi: u64) -> bool {
+    let (a, b) = md_trim(src, lo, hi)
+    if b <= a + 2u64 { return false }
+    let ch = src.byte(a)
+    if ch != 45u8 && ch != 42u8 && ch != 95u8 { return false }
+    let count = 0u64
+    for i in a..b {
+        let c = src.byte(i)
+        if c == ch { count = count + 1u64 }
+        else if c != 32u8 && c != 9u8 { return false }
+    }
+    count >= 3u64
+}
+
+priv fn md_fence_info(src: str, lo: u64, hi: u64) -> (u8, u64, u64, u64) {
+    // returns (fence char, fence len, info start, info end) or char 0 when not a fence.
+    let (a, b) = md_trim(src, lo, hi)
+    if b <= a { return (0u8, 0u64, 0u64, 0u64) }
+    let ch = src.byte(a)
+    if ch != 96u8 && ch != 126u8 { return (0u8, 0u64, 0u64, 0u64) }
+    let len = 1u64
+    while a + len < b && src.byte(a + len) == ch { len = len + 1u64 }
+    if len < 3u64 { return (0u8, 0u64, 0u64, 0u64) }
+    let (ia, ib) = md_trim(src, a + len, b)
+    (ch, len, ia, ib)
+}
+
+priv fn md_heading_level(src: str, lo: u64, hi: u64) -> (u32, u64) {
+    let (a, b) = md_trim(src, lo, hi)
+    let lvl = 0u64
+    while a + lvl < b && lvl < 6u64 && src.byte(a + lvl) == 35u8 { lvl = lvl + 1u64 }
+    if lvl == 0u64 { return (0u32, 0u64) }
+    if a + lvl < b && src.byte(a + lvl) != 32u8 && src.byte(a + lvl) != 9u8 { return (0u32, 0u64) }
+    (lvl.to_u32(), a + lvl)
+}
+
+priv fn md_heading_content(src: str, lo: u64, hi: u64) -> (u64, u64) {
+    let (a, b) = md_trim(src, lo, hi)
+    let lvl = 0u64
+    while a + lvl < b && lvl < 6u64 && src.byte(a + lvl) == 35u8 { lvl = lvl + 1u64 }
+    let end = b
+    while end > a + lvl && src.byte(end - 1u64) == 35u8 { end = end - 1u64 }
+    md_trim(src, a + lvl, end)
+}
+
+priv fn md_list_marker(src: str, lo: u64, hi: u64) -> (bool, u64, u64, u64, str) {
+    // (is_item, depth, content_start, content_end, marker)
+    let (a, b) = md_trim(src, lo, hi)
+    let indent = a - lo
+    if a >= b { return (false, 0u64, 0u64, 0u64, "") }
+    let c = src.byte(a)
+    if (c == 45u8 || c == 42u8 || c == 43u8) && a + 1u64 < b && (src.byte(a + 1u64) == 32u8 || src.byte(a + 1u64) == 9u8) {
+        let marker = src[a..a + 1u64].clone()
+        let (ca, cb) = md_trim(src, a + 2u64, b)
+        return (true, indent / 2u64, ca, cb, marker)
+    }
+    if c >= 48u8 && c <= 57u8 {
+        let p = a
+        while p < b && src.byte(p) >= 48u8 && src.byte(p) <= 57u8 { p = p + 1u64 }
+        if p > a && p < b && (src.byte(p) == 46u8 || src.byte(p) == 41u8) && p + 1u64 < b && (src.byte(p + 1u64) == 32u8 || src.byte(p + 1u64) == 9u8) {
+            let marker = src[a..p + 1u64].clone()
+            let (ca, cb) = md_trim(src, p + 2u64, b)
+            return (true, indent / 2u64, ca, cb, marker)
+        }
+    }
+    (false, 0u64, 0u64, 0u64, "")
+}
+
+priv fn md_is_table_delim(src: str, lo: u64, hi: u64) -> bool {
+    let (a, b) = md_trim(src, lo, hi)
+    if b <= a { return false }
+    let dash = 0u64
+    for i in a..b {
+        let c = src.byte(i)
+        if c == 45u8 { dash = dash + 1u64 }
+        else if c != 58u8 && c != 124u8 && c != 32u8 && c != 9u8 { return false }
+    }
+    dash > 0u64
+}
+
+priv fn md_split_cells(src: str, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let (a, b) = md_trim(src, lo, hi)
+    if b <= a { return out }
+    let start = a
+    if src.byte(start) == 124u8 { start = start + 1u64 }
+    let end = b
+    if end > start && src.byte(end - 1u64) == 124u8 { end = end - 1u64 }
+    let seg = start
+    let i = start
+    while i <= end {
+        if i == end || src.byte(i) == 124u8 {
+            let (ca, cb) = md_trim(src, seg, i)
+            out.push((ca, cb))
+            seg = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn md_cell_align(src: str, lo: u64, hi: u64) -> u8 {
+    let (a, b) = md_trim(src, lo, hi)
+    if b <= a { return 0u8 }
+    let left = src.byte(a) == 58u8
+    let right = src.byte(b - 1u64) == 58u8
+    if left && right { 1u8 } else if right { 2u8 } else { 0u8 }
+}
+
+priv fn md_line_starts_block(src: str, lo: u64, hi: u64) -> bool {
+    let (a, b) = md_trim(src, lo, hi)
+    if b <= a { return true }
+    let c = src.byte(a)
+    if c == 35u8 {
+        let (lvl, _) = md_heading_level(src, lo, hi)
+        if lvl > 0u64 { return true }
+    }
+    if md_is_rule_line(src, lo, hi) { return true }
+    let (fc, _, _, _) = md_fence_info(src, lo, hi)
+    if fc != 0u8 { return true }
+    let (is_item, _, _, _, _) = md_list_marker(src, lo, hi)
+    if is_item { return true }
+    if c == 62u8 { return true }
+    if c == 33u8 && a + 1u64 < b && src.byte(a + 1u64) == 91u8 { return true }
+    false
+}
+
+priv fn md_parse_slice(src: str, streaming: bool) -> MdDoc {
+    let p = MdParser {
+        streaming,
+        text: "",
+        cur_spans: Vec.new(),
+        blocks: Vec.new(),
+        links: Vec.new(),
+    }
+    let n = src.len()
+    let pos = 0u64
+    while pos < n {
+        let le = md_line_end(src, pos)
+        let (a, b) = md_trim(src, pos, le)
+        if b <= a {
+            pos = if le < n { le + 1u64 } else { n }
+            continue
+        }
+        let c0 = src.byte(a)
+        // Fenced code block
+        let (fc, flen, info_lo, info_hi) = md_fence_info(src, pos, le)
+        if fc != 0u8 {
+            let block_start = pos
+            let info_off = if info_hi > info_lo { info_lo } else { pos }
+            let info_len = if info_hi > info_lo { info_hi - info_lo } else { 0u64 }
+            pos = if le < n { le + 1u64 } else { n }
+            p.cur_spans.clear()
+            let closed = false
+            let content_lines = 0u64
+            while pos < n {
+                let lle = md_line_end(src, pos)
+                let (fa, fb) = md_trim(src, pos, lle)
+                let is_close = false
+                if fb > fa && src.byte(fa) == fc {
+                    let run = 1u64
+                    while fa + run < fb && src.byte(fa + run) == fc { run = run + 1u64 }
+                    if run >= flen && fb == fa + run { is_close = true }
+                }
+                if is_close {
+                    closed = true
+                    pos = if lle < n { lle + 1u64 } else { n }
+                    break
+                }
+                if content_lines > 0u64 { p.text.push("\n") }
+                let (line_end_trim, _) = (lle, lle)
+                let line_hi = line_end_trim
+                if line_hi > pos && src.byte(line_hi - 1u64) == 13u8 { line_hi = line_hi - 1u64 }
+                md_emit_slice(mut p, src, pos, line_hi, MD_CODE, false, 0u32)
+                content_lines = content_lines + 1u64
+                pos = if lle < n { lle + 1u64 } else { n }
+            }
+            let spans = std.mem.take(mut p.cur_spans)
+            let block_end = pos
+            p.blocks.push(MdBlock {
+                kind: MD_BLOCK_CODE,
+                level: 0u8,
+                depth: 0u16,
+                marker: "",
+                spans,
+                lang_off: info_off,
+                lang_len: info_len,
+                rows: Vec.new(),
+                url: "",
+                url_src_off: 0u64,
+                url_src_len: 0u64,
+                src_off: block_start,
+                src_len: block_end - block_start,
+                closed,
+            })
+            continue
+        }
+        // ATX heading
+        let (hlvl, _) = md_heading_level(src, pos, le)
+        if hlvl > 0u64 {
+            let (ca, cb) = md_heading_content(src, pos, le)
+            p.cur_spans.clear()
+            md_inline_parse(src, mut p, ca, cb, 0u32, 0u32, 0u32)
+            let spans = std.mem.take(mut p.cur_spans)
+            p.blocks.push(MdBlock {
+                kind: MD_BLOCK_HEADING,
+                level: hlvl.to_u8(),
+                depth: 0u16,
+                marker: "",
+                spans,
+                lang_off: 0u64,
+                lang_len: 0u64,
+                rows: Vec.new(),
+                url: "",
+                url_src_off: 0u64,
+                url_src_len: 0u64,
+                src_off: pos,
+                src_len: le - pos,
+                closed: true,
+            })
+            pos = if le < n { le + 1u64 } else { n }
+            continue
+        }
+        // Horizontal rule
+        if md_is_rule_line(src, pos, le) {
+            p.blocks.push(MdBlock {
+                kind: MD_BLOCK_RULE,
+                level: 0u8,
+                depth: 0u16,
+                marker: "",
+                spans: Vec.new(),
+                lang_off: 0u64,
+                lang_len: 0u64,
+                rows: Vec.new(),
+                url: "",
+                url_src_off: 0u64,
+                url_src_len: 0u64,
+                src_off: pos,
+                src_len: le - pos,
+                closed: true,
+            })
+            pos = if le < n { le + 1u64 } else { n }
+            continue
+        }
+        // Standalone image block
+        if c0 == 33u8 && a + 1u64 < b && src.byte(a + 1u64) == 91u8 && src.byte(b - 1u64) == 41u8 {
+            if md_find_byte(src, a + 2u64, b, 93u8) is .Some(rb) {
+                if rb + 1u64 < b && src.byte(rb + 1u64) == 40u8 {
+                    let alt_lo = a + 2u64
+                    let url_lo = rb + 2u64
+                    let url_hi = b - 1u64
+                    let url_trim = md_trim(src, url_lo, url_hi)
+                    let url = src[url_trim.0..url_trim.1].clone()
+                    p.cur_spans.clear()
+                    md_emit_slice(mut p, src, alt_lo, rb, 0u32, false, 0u32)
+                    let spans = std.mem.take(mut p.cur_spans)
+                    let text_start = p.text.len() - (rb - alt_lo)
+                    let alt_text = p.text[text_start..p.text.len()].clone()
+                    let link_id = p.links.len().to_u32() + 1u32
+                    p.links.push(MdLink {
+                        text: alt_text,
+                        url: url.clone(),
+                        text_off: text_start,
+                        text_len: rb - alt_lo,
+                        src_off: pos,
+                        src_len: le - pos,
+                    })
+                    let _ = link_id
+                    p.blocks.push(MdBlock {
+                        kind: MD_BLOCK_IMAGE,
+                        level: 0u8,
+                        depth: 0u16,
+                        marker: "",
+                        spans,
+                        lang_off: 0u64,
+                        lang_len: 0u64,
+                        rows: Vec.new(),
+                        url,
+                        url_src_off: url_trim.0,
+                        url_src_len: url_trim.1 - url_trim.0,
+                        src_off: pos,
+                        src_len: le - pos,
+                        closed: true,
+                    })
+                    pos = if le < n { le + 1u64 } else { n }
+                    continue
+                }
+            }
+        }
+        // Table
+        if b > a && md_find_byte(src, a, b, 124u8) is .Some(_) && le < n {
+            let nle = md_line_end(src, le + 1u64)
+            if md_is_table_delim(src, le + 1u64, nle) {
+                let header_cells = md_split_cells(src, pos, le)
+                let delim_cells = md_split_cells(src, le + 1u64, nle)
+                let rows: Vec<MdRow> = Vec.new()
+                let header_row = MdRow { cells: Vec.new() }
+                for ci in 0..header_cells.len() {
+                    let (ca, cb) = header_cells[ci]
+                    let align = if ci < delim_cells.len() {
+                        let dc = delim_cells[ci]
+                        md_cell_align(src, dc.0, dc.1)
+                    } else { 0u8 }
+                    p.cur_spans.clear()
+                    md_inline_parse(src, mut p, ca, cb, 0u32, 0u32, 0u32)
+                    let spans = std.mem.take(mut p.cur_spans)
+                    header_row.cells.push(MdCell { spans, align })
+                }
+                rows.push(header_row)
+                let row_pos = if nle < n { nle + 1u64 } else { n }
+                while row_pos < n {
+                    let rle = md_line_end(src, row_pos)
+                    let (ra, rb) = md_trim(src, row_pos, rle)
+                    if rb <= ra { break }
+                    if md_find_byte(src, ra, rb, 124u8) is .None { break }
+                    let cells_ranges = md_split_cells(src, row_pos, rle)
+                    let row = MdRow { cells: Vec.new() }
+                    for ci in 0..cells_ranges.len() {
+                        let (ca, cb) = cells_ranges[ci]
+                        let align = if ci < delim_cells.len() {
+                            let dc = delim_cells[ci]
+                            md_cell_align(src, dc.0, dc.1)
+                        } else { 0u8 }
+                        p.cur_spans.clear()
+                        md_inline_parse(src, mut p, ca, cb, 0u32, 0u32, 0u32)
+                        let spans = std.mem.take(mut p.cur_spans)
+                        row.cells.push(MdCell { spans, align })
+                    }
+                    rows.push(row)
+                    row_pos = if rle < n { rle + 1u64 } else { n }
+                }
+                p.blocks.push(MdBlock {
+                    kind: MD_BLOCK_TABLE,
+                    level: 0u8,
+                    depth: 0u16,
+                    marker: "",
+                    spans: Vec.new(),
+                    lang_off: 0u64,
+                    lang_len: 0u64,
+                    rows,
+                    url: "",
+                    url_src_off: 0u64,
+                    url_src_len: 0u64,
+                    src_off: pos,
+                    src_len: row_pos - pos,
+                    closed: true,
+                })
+                pos = row_pos
+                continue
+            }
+        }
+        // Blockquote
+        if c0 == 62u8 {
+            let block_start = pos
+            p.cur_spans.clear()
+            let lines = 0u64
+            while pos < n {
+                let qle = md_line_end(src, pos)
+                let (qa, qb) = md_trim(src, pos, qle)
+                if qb <= qa || src.byte(qa) != 62u8 { break }
+                let content = qa + 1u64
+                if content < qb && (src.byte(content) == 32u8 || src.byte(content) == 9u8) { content = content + 1u64 }
+                if lines > 0u64 { p.text.push("\n") }
+                md_inline_parse(src, mut p, content, qb, MD_MUTED, 0u32, 0u32)
+                lines = lines + 1u64
+                pos = if qle < n { qle + 1u64 } else { n }
+            }
+            let spans = std.mem.take(mut p.cur_spans)
+            p.blocks.push(MdBlock {
+                kind: MD_BLOCK_QUOTE,
+                level: 0u8,
+                depth: 1u16,
+                marker: "",
+                spans,
+                lang_off: 0u64,
+                lang_len: 0u64,
+                rows: Vec.new(),
+                url: "",
+                url_src_off: 0u64,
+                url_src_len: 0u64,
+                src_off: block_start,
+                src_len: pos - block_start,
+                closed: true,
+            })
+            continue
+        }
+        // List item
+        let (is_item, depth, ca, cb, marker) = md_list_marker(src, pos, le)
+        if is_item {
+            p.cur_spans.clear()
+            md_inline_parse(src, mut p, ca, cb, 0u32, 0u32, 0u32)
+            let spans = std.mem.take(mut p.cur_spans)
+            p.blocks.push(MdBlock {
+                kind: MD_BLOCK_ITEM,
+                level: 0u8,
+                depth: if depth > 65535u64 { 65535u16 } else { depth.to_u16() },
+                marker,
+                spans,
+                lang_off: 0u64,
+                lang_len: 0u64,
+                rows: Vec.new(),
+                url: "",
+                url_src_off: 0u64,
+                url_src_len: 0u64,
+                src_off: pos,
+                src_len: le - pos,
+                closed: true,
+            })
+            pos = if le < n { le + 1u64 } else { n }
+            continue
+        }
+        // Paragraph: consecutive lines until blank or a new block starts.
+        let block_start = pos
+        p.cur_spans.clear()
+        let para_lines = 0u64
+        let line_pos = pos
+        while line_pos < n {
+            let ple = md_line_end(src, line_pos)
+            let (pa, pb) = md_trim(src, line_pos, ple)
+            if pb <= pa { break }
+            if para_lines > 0u64 {
+                if md_line_starts_block(src, line_pos, ple) { break }
+                p.text.push("\n")
+            }
+            md_inline_parse(src, mut p, line_pos, ple, 0u32, 0u32, 0u32)
+            para_lines = para_lines + 1u64
+            line_pos = if ple < n { ple + 1u64 } else { n }
+        }
+        let spans = std.mem.take(mut p.cur_spans)
+        p.blocks.push(MdBlock {
+            kind: MD_BLOCK_PARAGRAPH,
+            level: 0u8,
+            depth: 0u16,
+            marker: "",
+            spans,
+            lang_off: 0u64,
+            lang_len: 0u64,
+            rows: Vec.new(),
+            url: "",
+            url_src_off: 0u64,
+            url_src_len: 0u64,
+            src_off: block_start,
+            src_len: line_pos - block_start,
+            closed: true,
+        })
+        pos = line_pos
+    }
+    let nblocks = p.blocks.len()
+    let tail_open = false
+    if streaming && nblocks > 0u64 {
+        let last = p.blocks[nblocks - 1u64]
+        if !last.closed { tail_open = true }
+        for i in 0..last.spans.len() {
+            if last.spans[i].open { tail_open = true }
+        }
+        if last.kind == MD_BLOCK_CODE && !last.closed { tail_open = true }
+        if last.src_off + last.src_len >= src.len() && !src.ends_with("\n\n") {
+            tail_open = true
+        }
+    }
+    let settled = if tail_open && nblocks > 0u64 { nblocks - 1u64 } else { nblocks }
+    MdDoc {
+        text: std.mem.take(mut p.text),
+        src: src.clone(),
+        blocks: std.mem.take(mut p.blocks),
+        links: std.mem.take(mut p.links),
+        settled_blocks: settled,
+        tail_open,
+    }
+}
+
+pub fn md_parse(src: str, streaming: bool) -> MdDoc {
+    md_parse_slice(src, streaming)
+}
+
+pub fn md_plain_text(doc: MdDoc) -> str {
+    doc.text.clone()
+}
+
+pub fn md_links(doc: MdDoc) -> Vec<MdLink> {
+    let out: Vec<MdLink> = Vec.with_capacity(doc.links.len())
+    for i in 0..doc.links.len() {
+        let l = doc.links[i]
+        out.push(MdLink {
+            text: l.text.clone(),
+            url: l.url.clone(),
+            text_off: l.text_off,
+            text_len: l.text_len,
+            src_off: l.src_off,
+            src_len: l.src_len,
+        })
+    }
+    out
+}
+
+// ----------------------------------------------------------------------------
+// Markdown layout over UiTextLayout
+// ----------------------------------------------------------------------------
+
+pub struct MdBlockLayout {
+    pub key: u64 = 0u64,
+    pub rev: u64 = 0u64,
+    pub kind: u16 = 0u16,
+    pub plain: str = "",
+    pub spans: Vec<UiTextSpan> = Vec.new(),
+    pub lines: Vec<UiTextLine> = Vec.new(),
+    pub boxes: Vec<UiTextBox> = Vec.new(),
+    pub links: Vec<UiTextLink> = Vec.new(),
+    pub h: f32 = 0.0,
+}
+
+@overflow(wrap)
+priv fn md_fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211u64
+}
+
+pub fn md_block_key(block: MdBlock, doc: MdDoc, width: f32, sizing: UiTextSizing) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = md_fnv_byte(h, block.kind.to_u8())
+    h = md_fnv_byte(h, block.level)
+    h = md_fnv_byte(h, block.depth.to_u8())
+    let a = if block.src_off < doc.src.len() { block.src_off } else { doc.src.len() }
+    let b = if block.src_off + block.src_len < doc.src.len() { block.src_off + block.src_len } else { doc.src.len() }
+    let i = a
+    while i < b {
+        h = md_fnv_byte(h, doc.src.byte(i))
+        i = i + 1u64
+    }
+    h = md_fnv_byte(h, (width * 2.0 + 0.5).to_u8())
+    h = md_fnv_byte(h, sizing.body_size.to_u8())
+    h
+}
+
+priv fn md_span_size(block: MdBlock, style: u32, sizing: UiTextSizing) -> f32 {
+    if block.kind == MD_BLOCK_CODE || (style & MD_CODE) != 0u32 { return sizing.code_size }
+    if block.kind == MD_BLOCK_HEADING {
+        let lvl = block.level
+        let boost: f32 = if lvl <= 1u8 { 1.6 } else if lvl == 2u8 { 1.4 } else if lvl == 3u8 { 1.22 } else { 1.12 }
+        return sizing.body_size * boost
+    }
+    sizing.body_size
+}
+
+priv fn md_span_weight(block: MdBlock, style: u32, sizing: UiTextSizing) -> u16 {
+    if block.kind == MD_BLOCK_HEADING || (style & MD_BOLD) != 0u32 { 700u16 } else { sizing.weight }
+}
+
+priv fn md_span_font(block: MdBlock, style: u32) -> u8 {
+    if block.kind == MD_BLOCK_CODE || (style & MD_CODE) != 0u32 { UI_FONT_MONO }
+    else if (style & MD_ITALIC) != 0u32 { UI_FONT_ITALIC }
+    else { UI_FONT_PROPORTIONAL }
+}
+
+priv fn md_span_ink(block: MdBlock, style: u32) -> u8 {
+    if (style & MD_LINK) != 0u32 { UI_INK_LINK }
+    else if (style & MD_MUTED) != 0u32 || block.kind == MD_BLOCK_QUOTE { UI_INK_MUTED }
+    else if (style & MD_CODE) != 0u32 { UI_INK_TEXT }
+    else { UI_INK_TEXT }
+}
+
+priv fn md_layout_spans(
+    mut b: UiTextBuilder, block: MdBlock, doc: MdDoc, spans: Vec<MdSpan>,
+    sizing: UiTextSizing, measure: fn(str, f32, u16, u8) -> f32,
+    synthetic_prefix: str, synthetic_ink: u8
+) {
+    if synthetic_prefix.len() > 0u64 {
+        let ink = synthetic_ink
+        let sr = UiStyleRun {
+            text: synthetic_prefix.clone(),
+            src_off: UI_NO_SRC,
+            src_len: 0u32,
+            style: 0u32,
+            ink,
+            font: UI_FONT_PROPORTIONAL,
+            weight: sizing.weight,
+            size: sizing.body_size,
+            token: UI_TOKEN_NONE,
+            link: 0u32,
+            synthetic: true,
+        }
+        ui_builder_add_run(mut b, sr, measure)
+    }
+    for si in 0..spans.len() {
+        let sp = spans[si]
+        if sp.len == 0u64 { continue }
+        let a = sp.off
+        let z = sp.off + sp.len
+        if z > doc.text.len() { continue }
+        let txt = doc.text[a..z].clone()
+        let style = sp.style
+        let size = md_span_size(block, style, sizing)
+        let weight = md_span_weight(block, style, sizing)
+        let font = md_span_font(block, style)
+        let ink = md_span_ink(block, style)
+        let run = UiStyleRun {
+            text: txt,
+            src_off: if sp.src_off <= 4294967295u64 { sp.src_off.to_u32() } else { UI_NO_SRC },
+            src_len: if sp.src_len <= 4294967295u64 { sp.src_len.to_u32() } else { 0u32 },
+            style,
+            ink,
+            font,
+            weight,
+            size,
+            token: if font == UI_FONT_MONO { 1u16 } else { UI_TOKEN_NONE },
+            link: sp.link,
+            synthetic: false,
+        }
+        ui_builder_add_run(mut b, run, measure)
+    }
+}
+
+priv fn md_build_block_layout(
+    doc: MdDoc, block: MdBlock, key: u64, rev: u64,
+    width: f32, sizing: UiTextSizing,
+    measure: fn(str, f32, u16, u8) -> f32
+) -> MdBlockLayout {
+    let b = ui_builder_new(width, sizing)
+    let kind: u16 = block.kind.to_u16()
+    ui_builder_begin_block(mut b, kind, key, rev)
+    if block.kind == MD_BLOCK_CODE {
+        for si in 0..block.spans.len() {
+            if si > 0u64 { ui_builder_newline(mut b) }
+            let sp = block.spans[si]
+            if sp.len == 0u64 { continue }
+            let a = sp.off
+            let z = sp.off + sp.len
+            if z > doc.text.len() { continue }
+            let txt = doc.text[a..z].clone()
+            let run = UiStyleRun {
+                text: txt,
+                src_off: sp.src_off.to_u32(),
+                src_len: sp.src_len.to_u32(),
+                style: MD_CODE,
+                ink: UI_INK_TEXT,
+                font: UI_FONT_MONO,
+                weight: sizing.weight,
+                size: sizing.code_size,
+                token: 1u16,
+                link: 0u32,
+                synthetic: false,
+            }
+            ui_builder_add_run(mut b, run, measure)
+        }
+        // language marker as synthetic gutter text
+        if block.lang_len > 0u64 && doc.src.len() >= block.lang_off + block.lang_len {
+            // Keep the info string out of plain text; exposed through MdBlock only.
+        }
+    } else if block.kind == MD_BLOCK_TABLE {
+        for ri in 0..block.rows.len() {
+            let row = block.rows[ri]
+            for ci in 0..row.cells.len() {
+                if ci > 0u64 {
+                    let sep = UiStyleRun {
+                        text: "  ".clone(),
+                        src_off: UI_NO_SRC,
+                        src_len: 0u32,
+                        style: 0u32,
+                        ink: UI_INK_FAINT,
+                        font: UI_FONT_MONO,
+                        weight: sizing.weight,
+                        size: sizing.body_size,
+                        token: UI_TOKEN_NONE,
+                        link: 0u32,
+                        synthetic: true,
+                    }
+                    ui_builder_add_run(mut b, sep, measure)
+                }
+                let cell = row.cells[ci]
+                let cell_block = MdBlock {
+                    kind: MD_BLOCK_PARAGRAPH,
+                    level: 0u8,
+                    depth: 0u16,
+                    marker: "",
+                    spans: Vec.new(),
+                    lang_off: 0u64,
+                    lang_len: 0u64,
+                    rows: Vec.new(),
+                    url: "",
+                    url_src_off: 0u64,
+                    url_src_len: 0u64,
+                    src_off: block.src_off,
+                    src_len: block.src_len,
+                    closed: true,
+                }
+                md_layout_spans(mut b, cell_block, doc, cell.spans, sizing, measure, "", UI_INK_TEXT)
+            }
+            if ri + 1u64 < block.rows.len() { ui_builder_newline(mut b) }
+        }
+    } else if block.kind == MD_BLOCK_IMAGE {
+        let alt_spans: Vec<MdSpan> = block.spans.clone()
+        md_layout_spans(mut b, block, doc, alt_spans, sizing, measure, "[image] ", UI_INK_MUTED)
+    } else if block.kind == MD_BLOCK_RULE {
+        let sr = UiStyleRun {
+            text: "────────────────".clone(),
+            src_off: UI_NO_SRC,
+            src_len: 0u32,
+            style: 0u32,
+            ink: UI_INK_FAINT,
+            font: UI_FONT_PROPORTIONAL,
+            weight: sizing.weight,
+            size: sizing.body_size,
+            token: UI_TOKEN_NONE,
+            link: 0u32,
+            synthetic: true,
+        }
+        ui_builder_add_run(mut b, sr, measure)
+    } else if block.kind == MD_BLOCK_ITEM {
+        let marker = if block.marker.len() > 0u64 { "${block.marker} " } else { "• " }
+        let all_spans: Vec<MdSpan> = block.spans.clone()
+        md_layout_spans(mut b, block, doc, all_spans, sizing, measure, marker, UI_INK_MUTED)
+    } else if block.kind == MD_BLOCK_QUOTE {
+        let all_spans: Vec<MdSpan> = block.spans.clone()
+        md_layout_spans(mut b, block, doc, all_spans, sizing, measure, "│ ", UI_INK_MUTED)
+    } else {
+        let all_spans: Vec<MdSpan> = block.spans.clone()
+        md_layout_spans(mut b, block, doc, all_spans, sizing, measure, "", UI_INK_TEXT)
+    }
+    ui_builder_end_block(mut b)
+    let h: f32 = if b.blocks.len() > 0u64 { b.blocks[0].h } else { 0.0 }
+    MdBlockLayout {
+        key,
+        rev,
+        kind,
+        plain: std.mem.take(mut b.plain),
+        spans: std.mem.take(mut b.spans),
+        lines: std.mem.take(mut b.lines),
+        boxes: std.mem.take(mut b.boxes),
+        links: std.mem.take(mut b.links),
+        h,
+    }
+}
+
+priv fn md_shift_layout_src(mut blk: MdBlockLayout, delta: u32) {
+    if delta == 0u32 { return }
+    for i in 0..blk.spans.len() {
+        if blk.spans[i].src_off != UI_NO_SRC {
+            blk.spans[i].src_off = blk.spans[i].src_off + delta
+        }
+    }
+    for i in 0..blk.links.len() {
+        if blk.links[i].src_off != UI_NO_SRC {
+            blk.links[i].src_off = blk.links[i].src_off + delta
+        }
+    }
+}
+
+priv fn md_assemble(blocks: Vec<MdBlockLayout>, width: f32, sizing: UiTextSizing, rev: u64) -> UiTextLayout {
+    let out = UiTextLayout { w: width, h: 0.0, plain: "", spans: Vec.new(), lines: Vec.new(), boxes: Vec.new(), copies: Vec.new(), blocks: Vec.new(), links: Vec.new(), rev }
+    let y: f32 = 0.0
+    for bi in 0..blocks.len() {
+        let blk = blocks[bi]
+        let plain_base = out.plain.len()
+        if blk.plain.len() > 0u64 { out.plain.push(blk.plain.clone()) }
+        let span_base = out.spans.len()
+        let line_base = out.lines.len()
+        let block_index = out.blocks.len().to_u32()
+        for si in 0..blk.spans.len() {
+            let sp = blk.spans[si]
+            out.spans.push(UiTextSpan {
+                text: sp.text.clone(),
+                plain_off: sp.plain_off + plain_base.to_u32(),
+                plain_len: sp.plain_len,
+                src_off: sp.src_off,
+                src_len: sp.src_len,
+                line: sp.line + line_base.to_u32(),
+                x: sp.x,
+                y: sp.y + y,
+                w: sp.w,
+                h: sp.h,
+                size: sp.size,
+                weight: sp.weight,
+                font: sp.font,
+                style: sp.style,
+                ink: sp.ink,
+                token: sp.token,
+                link: sp.link,
+                flags: sp.flags,
+            })
+        }
+        for li in 0..blk.lines.len() {
+            let ln = blk.lines[li]
+            out.lines.push(UiTextLine {
+                y: ln.y + y,
+                h: ln.h,
+                baseline: ln.baseline + y,
+                span_first: ln.span_first + span_base.to_u32(),
+                span_count: ln.span_count,
+                plain_off: ln.plain_off + plain_base.to_u32(),
+                plain_len: ln.plain_len,
+                block: block_index,
+                flags: ln.flags,
+            })
+        }
+        for bxi in 0..blk.boxes.len() {
+            let bx = blk.boxes[bxi]
+            out.boxes.push(UiTextBox {
+                r: Rect.new(bx.r.x, bx.r.y + y, bx.r.w, bx.r.h),
+                fill: bx.fill,
+                radius: bx.radius,
+                outlined: bx.outlined,
+                layer: bx.layer,
+            })
+        }
+        for lki in 0..blk.links.len() {
+            let lk = blk.links[lki]
+            out.links.push(UiTextLink {
+                url: lk.url.clone(),
+                plain_off: lk.plain_off + plain_base.to_u32(),
+                plain_len: lk.plain_len,
+                src_off: lk.src_off,
+                src_len: lk.src_len,
+                line: lk.line + line_base.to_u32(),
+                x: lk.x,
+                y: lk.y + y,
+                w: lk.w,
+                h: lk.h,
+            })
+        }
+        out.blocks.push(UiTextBlock {
+            kind: blk.kind,
+            y,
+            h: blk.h,
+            line_first: line_base.to_u32(),
+            line_count: blk.lines.len().to_u32(),
+            plain_off: plain_base.to_u32(),
+            plain_len: blk.plain.len().to_u32(),
+            key: blk.key,
+            rev: blk.rev,
+        })
+        y = y + blk.h
+        if bi + 1u64 < blocks.len() { y = y + sizing.block_gap }
+    }
+    out.h = y
+    out
+}
+
+pub fn md_layout(
+    doc: MdDoc, width: f32, sizing: UiTextSizing,
+    measure: fn(str, f32, u16, u8) -> f32
+) -> UiTextLayout {
+    let blocks: Vec<MdBlockLayout> = Vec.with_capacity(doc.blocks.len())
+    for bi in 0..doc.blocks.len() {
+        let blk = doc.blocks[bi]
+        let key = md_block_key(blk, doc, width, sizing)
+        blocks.push(md_build_block_layout(doc, blk, key, key, width, sizing, measure))
+    }
+    let rev = ui_fnv1a64(doc.src) ^ (width * 100.0 + 0.5).to_u64()
+    md_assemble(blocks, width, sizing, rev)
+}
+
+/// Layout reusing block keys from a previous layout when their content still matches.
+pub fn md_layout_with_prev(
+    prev: UiTextLayout, doc: MdDoc, width: f32, sizing: UiTextSizing,
+    measure: fn(str, f32, u16, u8) -> f32
+) -> UiTextLayout {
+    let blocks: Vec<MdBlockLayout> = Vec.with_capacity(doc.blocks.len())
+    for bi in 0..doc.blocks.len() {
+        let blk = doc.blocks[bi]
+        let key = md_block_key(blk, doc, width, sizing)
+        let rev = key
+        if bi < prev.blocks.len() && prev.blocks[bi].key == key {
+            rev = prev.blocks[bi].rev
+        }
+        blocks.push(md_build_block_layout(doc, blk, key, rev, width, sizing, measure))
+    }
+    let rev = ui_fnv1a64(doc.src) ^ (width * 100.0 + 0.5).to_u64()
+    md_assemble(blocks, width, sizing, rev)
+}
+
+pub struct UiMdStreamState {
+    pub width: f32 = 0.0,
+    pub sizing: UiTextSizing = UiTextSizing.body(),
+    pub committed_len: u64 = 0u64,
+    pub scan_pos: u64 = 0u64,
+    pub in_fence: bool = false,
+    pub blocks: Vec<MdBlockLayout> = Vec.new(),
+    pub tail_key: u64 = 0u64,
+    pub tail_rev: u64 = 0u64,
+    pub rev: u64 = 0u64,
+    pub last_len: u64 = 0u64,
+    pub last_hash: u64 = 0u64,
+    pub layout: UiTextLayout = UiTextLayout {},
+}
+
+pub fn UiMdStreamState.new(width: f32, sizing: UiTextSizing) -> UiMdStreamState {
+    UiMdStreamState {
+        width,
+        sizing: sizing.clone(),
+        committed_len: 0u64,
+        scan_pos: 0u64,
+        in_fence: false,
+        blocks: Vec.new(),
+        tail_key: 0u64,
+        tail_rev: 0u64,
+        rev: 0u64,
+        last_len: 0u64,
+        last_hash: 0u64,
+        layout: UiTextLayout {},
+    }
+}
+
+pub fn md_stream_update(
+    mut st: UiMdStreamState, src: str, measure: fn(str, f32, u16, u8) -> f32
+) -> UiTextLayout {
+    let src_hash = ui_fnv1a64(src)
+    if src_hash == st.last_hash && src.len() == st.last_len && st.last_len > 0u64 {
+        return st.layout.clone()
+    }
+    if src.len() < st.committed_len || src.len() < st.last_len {
+        st.committed_len = 0u64
+        st.scan_pos = 0u64
+        st.in_fence = false
+        st.blocks.clear()
+        st.tail_key = 0u64
+        st.tail_rev = 0u64
+    }
+    let n = src.len()
+    let p = st.scan_pos
+    let safe = st.committed_len
+    let in_fence = st.in_fence
+    while p < n {
+        let le = md_line_end(src, p)
+        if le >= n { break }
+        let (a, b) = md_trim(src, p, le)
+        let (fc, flen, _, _) = md_fence_info(src, p, le)
+        if fc != 0u8 {
+            let trimmed_char = if a < b { src.byte(a) } else { 0u8 }
+            if trimmed_char == fc {
+                // Toggle when this line is only a fence marker (info only on opening).
+                let run = 1u64
+                while a + run < b && src.byte(a + run) == fc { run = run + 1u64 }
+                let is_close = in_fence && run >= flen && b == a + run
+                if !in_fence || is_close {
+                    in_fence = !in_fence
+                    if !in_fence { safe = le + 1u64 }
+                }
+            }
+        } else if !in_fence && b <= a {
+            safe = le + 1u64
+        }
+        p = le + 1u64
+    }
+    st.scan_pos = p
+    st.in_fence = in_fence
+    if safe > st.committed_len {
+        let slice = src[st.committed_len..safe].clone()
+        let doc = md_parse(slice, false)
+        for bi in 0..doc.blocks.len() {
+            let blk = doc.blocks[bi]
+            let key = md_block_key(blk, doc, st.width, st.sizing)
+            st.rev = st.rev + 1u64
+            let lay = md_build_block_layout(doc, blk, key, st.rev, st.width, st.sizing, measure)
+            md_shift_layout_src(mut lay, st.committed_len.to_u32())
+            st.blocks.push(move lay)
+        }
+        st.committed_len = safe
+    }
+    let tail = src[st.committed_len..n].clone()
+    let tdoc = md_parse(tail, true)
+    let tail_blocks: Vec<MdBlockLayout> = Vec.new()
+    let tkey: u64 = 14695981039346656037u64
+    for bi in 0..tdoc.blocks.len() {
+        let blk = tdoc.blocks[bi]
+        let bk = md_block_key(blk, tdoc, st.width, st.sizing)
+        tkey = md_fnv_byte(tkey, (bk & 255u64).to_u8())
+        tkey = md_fnv_byte(tkey, ((bk >> 8u64) & 255u64).to_u8())
+        tkey = md_fnv_byte(tkey, ((bk >> 16u64) & 255u64).to_u8())
+        tkey = md_fnv_byte(tkey, ((bk >> 24u64) & 255u64).to_u8())
+        tail_blocks.push(md_build_block_layout(tdoc, blk, bk, 0u64, st.width, st.sizing, measure))
+    }
+    if tkey != st.tail_key || tail_blocks.len() == 0u64 && tdoc.blocks.len() == 0u64 {
+        st.tail_key = tkey
+        st.tail_rev = st.tail_rev + 1u64
+    }
+    for i in 0..tail_blocks.len() {
+        tail_blocks[i].rev = st.tail_rev
+        md_shift_layout_src(mut tail_blocks[i], st.committed_len.to_u32())
+    }
+    st.rev = st.rev + 1u64
+    let all: Vec<MdBlockLayout> = Vec.with_capacity(st.blocks.len() + tail_blocks.len())
+    for i in 0..st.blocks.len() { all.push(st.blocks[i].clone()) }
+    for i in 0..tail_blocks.len() { all.push(tail_blocks[i].clone()) }
+    let layout = md_assemble(all, st.width, st.sizing, st.rev)
+    st.layout = layout.clone()
+    st.last_len = n
+    st.last_hash = src_hash
+    layout
+}
