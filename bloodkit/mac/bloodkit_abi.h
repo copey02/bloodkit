@@ -768,6 +768,12 @@ void     bk_status_item_set(uint64_t handle,
 uint32_t bk_network_flags(uint64_t handle);
 uint32_t bk_notice_show(uint64_t handle, uint32_t request_id, const uint8_t *message, size_t message_len,
                         const uint8_t *action, size_t action_len);
+// With this bit in the request_id, the notice's button undoes the latest step and BK_EV_UNDO answers for it. The notice
+// goes away without an event once that step is undone, or when bk_notice_undo_stale says that a newer one follows.
+#define BK_NOTICE_UNDO 0x80000000u
+void     bk_notice_undo_stale(uint64_t handle);
+// Speaks `text` through VoiceOver without showing anything. Does nothing when VoiceOver is off.
+void     bk_announce(uint64_t handle, const uint8_t *text, size_t text_len);
 uint32_t bk_alert_show_id(uint64_t handle,
                           uint32_t request_id,
                           const uint8_t *title, size_t title_len,

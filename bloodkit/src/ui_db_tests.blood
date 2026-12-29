@@ -294,3 +294,142 @@ test "R2P5 db: UiUndoStore coalesces within 500 ms and splits after barrier/wind
         db.close()
     }
 }
+
+// ----------------------------------------------------------------------------
+// Round 3 P5: Db.table_rev, Db.poll and Derived
+// ----------------------------------------------------------------------------
+
+priv fn rev_exec(mut db: Db, sql: str) needs { BkDbHost } {
+    let r = db.exec(sql, [])
+    assert(r.ok)
+}
+
+test "R3P5 db: table_rev moves on every kind of write and on nothing else" {
+    provide { std.sys.Host, BkDbHost } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bk-r3p5-rev")?
+        let path = "${dir.path()}/rev.sqlite"
+        defer std.r#test.TempDir.close(move dir)?
+        let mig = db_test_vec([
+            "CREATE TABLE a(id INTEGER PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE b(id INTEGER PRIMARY KEY);
+CREATE TABLE w(k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;
+CREATE TABLE child(id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES a(id) ON DELETE CASCADE);
+CREATE TABLE audit(id INTEGER PRIMARY KEY, what TEXT);
+CREATE TRIGGER a_del AFTER DELETE ON b BEGIN INSERT INTO audit(what) VALUES('b'); END;",
+        ])
+        let db = Db.open(path.clone(), mig.clone(), db_test_vec(["a", "b"]), .Normal)
+        assert(db.is_ready())
+        let kinds = 0u64
+        let seen = db.table_rev("a")
+        let other = db.table_rev("b")
+        for sql in ["INSERT INTO a(id,n) VALUES(1,1),(2,2),(3,3)", "UPDATE a SET n = n + 1 WHERE id = 1", "REPLACE INTO a(id,n) VALUES(2,9)",
+                    "DELETE FROM a WHERE id = 3", "DELETE FROM a"] {
+            rev_exec(mut db, sql)
+            assert(db.table_rev("a") != seen)
+            seen = db.table_rev("a")
+            kinds = kinds + 1u64
+        }
+        // Names compare the way SQLite compares them, and other tables stay put.
+        assert(db.table_rev("A") == seen && db.table_rev("b") == other)
+        // Statements that change nothing: a read, an UPDATE and a DELETE matching no rows, an ignored insert, an error.
+        rev_exec(mut db, "INSERT INTO a(id,n) VALUES(1,1)")
+        seen = db.table_rev("a")
+        for sql in ["UPDATE a SET n = 5 WHERE id = 99", "DELETE FROM a WHERE id = 99", "INSERT OR IGNORE INTO a(id,n) VALUES(1,1)"] { rev_exec(mut db, sql) }
+        assert(db.query("SELECT * FROM a", []).ok)
+        assert(!db.exec("INSERT INTO a(id,n) VALUES(1,1)", []).ok)
+        assert(!db.tx("fails", [DbStmt.new("UPDATE a SET n = 7"), DbStmt.new("INSERT INTO a(id) VALUES(1)")], "").ok)
+        assert(db.table_rev("a") == seen)
+        // WITHOUT ROWID tables, which the update hook never reports.
+        let w = db.table_rev("w")
+        for sql in ["INSERT INTO w VALUES('x', 1)", "UPDATE w SET v = 2", "DELETE FROM w"] {
+            rev_exec(mut db, sql)
+            assert(db.table_rev("w") != w)
+            w = db.table_rev("w")
+            kinds = kinds + 1u64
+        }
+        // Foreign-key cascades, triggers, and INSERT ... RETURNING through `query`.
+        rev_exec(mut db, "INSERT INTO child(id,a_id) VALUES(1,1)")
+        let child = db.table_rev("child")
+        rev_exec(mut db, "DELETE FROM a WHERE id = 1")
+        assert(db.table_rev("child") != child)
+        rev_exec(mut db, "INSERT INTO b(id) VALUES(1)")
+        let audit = db.table_rev("audit")
+        rev_exec(mut db, "DELETE FROM b")
+        assert(db.table_rev("audit") != audit)
+        let b = db.table_rev("b")
+        assert(db.query("INSERT INTO b(id) VALUES(5) RETURNING id", []).rows.len() == 1u64 && db.table_rev("b") != b)
+        kinds = kinds + 3u64
+        // Undo and redo apply changesets.
+        let undo: UiUndoStore<u32> = UiUndoStore.new()
+        let tx = db.tx("add", [DbStmt.new("INSERT INTO a(id,n) VALUES(7,7)")], "")
+        undo.push_db("add", "", 1.0, db.handle, tx.changeset, .None, .None)
+        seen = db.table_rev("a")
+        b = db.table_rev("b")
+        assert(undo.undo().ok && db.table_rev("a") != seen && db.table_rev("b") == b)
+        seen = db.table_rev("a")
+        assert(undo.redo().ok && db.table_rev("a") != seen)
+        kinds = kinds + 2u64
+        undo.clear()
+        // A new trigger changes what a statement already prepared writes; DDL and ROLLBACK move everything.
+        let bb = db.table_rev("b")
+        rev_exec(mut db, "CREATE TRIGGER a_ins AFTER INSERT ON a BEGIN INSERT INTO audit(what) VALUES('a'); END")
+        assert(db.table_rev("b") != bb)
+        audit = db.table_rev("audit")
+        rev_exec(mut db, "INSERT INTO a(id,n) VALUES(1,1),(20,2),(21,3)")
+        assert(db.table_rev("audit") != audit)
+        rev_exec(mut db, "BEGIN")
+        rev_exec(mut db, "DELETE FROM b")
+        b = db.table_rev("b")
+        rev_exec(mut db, "ROLLBACK")
+        assert(db.table_rev("b") != b)
+        kinds = kinds + 2u64
+        // A second connection: nothing until poll, then everything, once.
+        assert(!db.poll())
+        let two = Db.open(path.clone(), mig, db_test_vec(["a"]), .Normal)
+        assert(two.table_rev("a") != db.table_rev("a"))
+        rev_exec(mut two, "UPDATE w SET v = 3")
+        rev_exec(mut two, "INSERT INTO w VALUES('y', 1)")
+        seen = db.table_rev("a")
+        assert(db.poll() && db.table_rev("a") != seen && db.table_rev("never_written") != 0u64)
+        seen = db.table_rev("a")
+        assert(!db.poll() && db.table_rev("a") == seen && !two.poll())
+        kinds = kinds + 1u64
+        two.close()
+        db.close()
+        assert(db.table_rev("a") == 0u64 && !db.poll())
+        std.sys.Stdio.eprintln("R3P5_METRIC table_rev_write_kinds=${kinds}")
+    }
+}
+
+@derive(Eq)
+struct DerivedTestQuery { rev: u64, search: str }
+
+test "R3P5 native timing: Derived recomputes once for 100 passes over 100k items" {
+    provide { std.sys.Host } {
+        let items: Vec<str> = Vec.with_capacity(100000u64)
+        for i in 0..100000u64 { items.push("Item ${(i * 7919u64) % 100000u64}") }
+        let empty: Vec<u32> = []
+        let rows: Derived<DerivedTestQuery, Vec<u32>> = Derived.new(move empty)
+        let search = "9"
+        let pass_ns: Vec<u64> = []
+        let first = 0u64
+        for pass in 0..101u64 {
+            let t0 = std.perf.now_ns()
+            let fresh = rows.ensure(DerivedTestQuery { rev: 1u64, search: search.clone() }) { q =>
+                let out: Vec<u32> = []
+                for i in 0..items.len() { if items[i].contains(q.search) { out.push(i.to_u32()) } }
+                out
+            }
+            let dt = std.perf.now_ns() - t0
+            assert(fresh == (pass == 0u64) && rows.val.len() > 0u64)
+            if pass == 0u64 { first = dt } else { pass_ns.push(dt) }
+        }
+        pass_ns.sort()
+        assert(rows.misses == 1u64 && rows.hits == 100u64)
+        std.sys.Stdio.eprintln("R3P5_METRIC derived_misses=${rows.misses} derived_hits=${rows.hits} derived_hit_ms=${pass_ns[50].to_f64() / 1000000.0} derived_hit_worst_ms=${pass_ns[99].to_f64() / 1000000.0} derived_miss_ms=${first.to_f64() / 1000000.0}")
+        // Each part of the key counts, and invalidate forces one recompute.
+        assert(rows.ensure(DerivedTestQuery { rev: 2u64, search: search.clone() }) { q => [q.rev.to_u32()] } && rows.val[0] == 2u32)
+        rows.invalidate()
+        assert(rows.ensure(DerivedTestQuery { rev: 2u64, search: search.clone() }) { q => [] } && rows.val.len() == 0u64)
+    }
+}

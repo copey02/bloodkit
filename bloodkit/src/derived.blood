@@ -1,0 +1,32 @@
+// A value computed from other state and kept until what it was computed from changes.
+namespace bloodkit
+
+/// Keep one beside the state it comes from and call `ensure` before using `val`:
+///
+///     win.rows.ensure(NoteQuery { rev: data.rev, search: win.search.clone() }) { q => filter_notes(data, q) }
+///
+/// The key holds everything the computation reads. Leave something out and the value goes stale; for large data put
+/// a revision counter in the key (one the app bumps on every change, or `Db.table_rev`) and not the data itself.
+pub struct Derived<K: Eq + std.Clone, Val> {
+    pub key: Option<K>
+    pub val: Val
+    pub hits: u64
+    pub misses: u64
+}
+
+/// `initial` is what `val` holds until the first `ensure`.
+pub fn Derived.new<K: Eq + std.Clone, Val>(move initial: Val) -> Derived<K, Val> {
+    Derived { key: .None, val: move initial, hits: 0u64, misses: 0u64 }
+}
+
+/// Recomputes `val` when `key` differs from the last one. Returns true when it did.
+pub fn Derived.ensure<K: Eq + std.Clone, Val>(mut d: Derived<K, Val>, key: K, compute: |K| -> Val) -> bool {
+    if d.key is .Some(k) && k == key { d.hits = d.hits + 1u64; return false }
+    d.val = compute(key)
+    d.key = .Some(key.clone())
+    d.misses = d.misses + 1u64
+    true
+}
+
+/// Makes the next `ensure` recompute whatever its key.
+pub fn Derived.invalidate<K: Eq + std.Clone, Val>(mut d: Derived<K, Val>) { d.key = .None }

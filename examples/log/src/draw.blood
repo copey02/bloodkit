@@ -8,25 +8,36 @@ priv fn title(roast: Roast) -> str {
     if std.text.trim(roast.origin) == "" { "Untitled Roast" } else { roast.origin.clone() }
 }
 
+/// Filters and sorts the journal when it or the search changed, and otherwise keeps the last result.
+priv fn ensure_rows(data: Data, mut win: Win) {
+    let q = LogQuery {
+        roasts_revision: data.roasts_revision, count: data.journal.roasts.len(),
+        search: std.text.ascii_lower_str(std.text.trim(win.search)),
+    }
+    let _ = win.rows.ensure(q) { q => log_rows(data.journal.roasts, q.search) }
+}
+
 priv fn visible(j: Journal, search: str) -> Vec<u64> {
-    let q = std.text.ascii_lower_str(std.text.trim(search))
-    let indices: Vec<u64> = Vec.new()
-    for i in 0..j.roasts.len() {
-        if q != "" {
-            let r = j.roasts[i]
+    log_rows(j.roasts, std.text.ascii_lower_str(std.text.trim(search))).order
+}
+
+priv fn log_rows(roasts: Vec<Roast>, search: str) -> LogRows {
+    let rows = LogRows { order: Vec.new(), index_of: std.Map.with_capacity(roasts.len()) }
+    for i in 0..roasts.len() {
+        let r = roasts[i]
+        rows.index_of.insert(r.id, i)
+        if search != "" {
             let text = "${r.origin} ${r.roaster} ${level_name(r.level)} ${r.notes}"
-            if !std.text.contains(std.text.ascii_lower_str(text), q) { continue }
+            if !std.text.contains(std.text.ascii_lower_str(text), search) { continue }
         }
-        indices.push(i)
+        rows.order.push(i)
     }
-    indices.sort_by() { a, b =>
-        if j.roasts[a].date > j.roasts[b].date { .Less }
-        else if j.roasts[a].date < j.roasts[b].date { .Greater }
-        else if j.roasts[a].id > j.roasts[b].id { .Less }
-        else if j.roasts[a].id < j.roasts[b].id { .Greater }
-        else { .Equal }
+    rows.order.sort_by() { a, b =>
+        if roasts[a].date > roasts[b].date { .Less }
+        else if roasts[a].date < roasts[b].date { .Greater }
+        else { roasts[b].id.cmp(roasts[a].id) }
     }
-    indices
+    rows
 }
 
 priv fn roast_form(mut f: bloodkit.Form<Msg>, mut roast: Roast) {
@@ -74,10 +85,11 @@ priv fn draw_list(data: Data, mut win: Win, clock: bloodkit.UiClock, ios: bool, 
     p.search(mut win.search, "Search roasts and notes")
     p.toolbar_button("new_roast", "New Roast", "plus", .Plain, .NewRoast)
     if data.storage is .SaveFailed(reason) { p.form { f => save_notice(mut f, reason) } }
-    let rows = visible(data.journal, win.search)
+    ensure_rows(data, mut win)
+    let rows = win.rows.val.order.clone()
     if rows.len() == 0u64 {
         if win.search != "" {
-            p.empty_state_plain("magnifyingglass", "No Matching Roasts", "Try an origin, roast level or tasting note.")
+            p.no_results("magnifyingglass", "No Matching Roasts", "Try an origin, roast level or tasting note.")
         } else {
             p.empty_state("cup.and.saucer", "No Roasts Yet", "Record your first batch.", "New Roast", .NewRoast)
         }
@@ -128,9 +140,13 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     if app.data_saved("store") is .Some(res) { app.emit(.Saved(res)) }
     if writable(data) { app.shortcut("n", bloodkit.MOD_CMD, "New Roast", .NewRoast) }
     // A deletion in another Mac window can invalidate this window’s selection.
-    let selected = win.selected.ids()
-    for i in 0..selected.len() {
-        if find(data, selected[i]) is .None { win.selected.remove(selected[i]) }
+    if !win.selected.is_empty() {
+        ensure_rows(data, mut win)
+        let selected = win.selected.ids()
+        for rid in selected {
+            let live = if id_of(rid) is .Some(id) { win.rows.val.index_of.contains(id) } else { false }
+            if !live { win.selected.remove(rid) }
+        }
     }
     if !win.path.is_empty() && !win.selected.contains(win.path.top_id()) { win.path.pop_to_root() }
 

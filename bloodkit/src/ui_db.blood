@@ -13,6 +13,8 @@ pub extern service BkDbHost {
     ) -> u32 = "bk_db_open"
     fn db_close(handle: u64) = "bk_db_close"
     fn db_last_error(handle: u64, mut out_buf: [u8]) -> u32 = "bk_db_last_error"
+    fn db_table_rev(handle: u64, table: [u8]) -> u64 = "bk_db_table_rev"
+    fn db_poll(handle: u64) -> u32 = "bk_db_poll"
     fn db_exec(handle: u64, sql: [u8], args: [u8]) -> u32 = "bk_db_exec"
     fn db_tx(handle: u64, stmts: [u8], undo: u32, @ptr mut out_changeset: [u64]) -> u32 = "bk_db_tx"
     fn db_query(handle: u64, sql: [u8], args: [u8]) -> u64 = "bk_db_query"
@@ -324,6 +326,21 @@ pub fn Db.close(mut db: Db) needs { BkDbHost } {
     if db.handle != 0u64 { BkDbHost.db_close(db.handle) }
     db.handle = 0u64
     db.state = .Closed
+}
+
+/// A number that changes whenever rows of `table` may have changed: by `exec`, `tx`, `query`, undo or redo, through
+/// triggers and cascades, or by another connection once `poll` has seen it. It reads memory and runs no SQL, so it is
+/// cheap enough for `draw`: put it in a `Derived` key to query only when the table changed. Name a base table, not a view.
+pub fn Db.table_rev(db: Db, table: str) -> u64 needs { BkDbHost } {
+    if db.handle == 0u64 { return 0u64 }
+    let t: [u8] = table
+    BkDbHost.db_table_rev(db.handle, t)
+}
+
+/// Checks whether another connection (a widget, an extension, a second process) has committed since the last call, and
+/// if so changes every table's `table_rev`. Call it from `on` when the app comes to the front or on a timer.
+pub fn Db.poll(mut db: Db) -> bool needs { BkDbHost } {
+    db.handle != 0u64 && BkDbHost.db_poll(db.handle) != 0u32
 }
 
 pub fn Db.exec(mut db: Db, sql: str, args: Vec<DbArg>) -> DbExecResult needs { BkDbHost } {

@@ -1,0 +1,68 @@
+namespace bloodkit
+
+/// One rule checked against a form field: `message` says how to put it right and is empty when the value is fine.
+///
+///     pub fn problems(d: Draft) -> Vec<FieldError> { [required("name", d.name, "a name"), email("mail", d.mail)] }
+///
+/// Work the errors out from the draft every time, in `draw` for `s.field_error(id, error_for(errors, id))` and in `on` for
+/// `submit_or_show`. Show them only after the first try to save, and leave the save button enabled until then.
+@derive(Eq)
+pub struct FieldError { pub id: str, pub message: str }
+
+pub fn required(id: str, value: str, what: str) -> FieldError {
+    FieldError { id: id.clone(), message: if std.text.trim(value).len() == 0u64 { "Enter ${what}." } else { "" } }
+}
+
+/// Counts characters as the user sees them, not bytes.
+pub fn min_length(id: str, value: str, least: u64, what: str) -> FieldError {
+    let n = 0u64
+    let at = 0u64
+    while at < value.len() && n < least { at = ui_grapheme_ceil(value, at + 1u64); n = n + 1u64 }
+    FieldError { id: id.clone(), message: if n < least { "Use at least ${least} characters for ${what}." } else { "" } }
+}
+
+/// Accepts what looks like an address: only sending mail to it can prove that it works. An empty value is an error too.
+pub fn email(id: str, value: str) -> FieldError {
+    FieldError { id: id.clone(), message: if ui_looks_like_email(std.text.trim(value)) { "" } else { "Enter an email address like name@example.com." } }
+}
+
+priv fn ui_looks_like_email(v: str) -> bool {
+    let b = std.bytes.of_str(v)
+    let at = 0u64
+    let ats = 0u64
+    let dot = 0u64
+    for i in 0..b.len() {
+        if b[i] <= 32u8 { return false }
+        if b[i] == 64u8 { at = i; ats = ats + 1u64 }
+        if b[i] == 46u8 {
+            if i > 0u64 && b[i - 1u64] == 46u8 { return false }
+            dot = i
+        }
+    }
+    ats == 1u64 && at > 0u64 && dot > at + 1u64 && dot + 1u64 < b.len()
+}
+
+/// The first field that needs attention, in the order of `errors`.
+pub fn first_error(errors: [FieldError]) -> Option<FieldError> {
+    for e in errors { if e.message.len() > 0u64 { return .Some(e.clone()) } }
+    .None
+}
+
+/// What to show under the field `id`; "" when all of its rules hold.
+pub fn error_for(errors: [FieldError], id: str) -> str {
+    for e in errors { if e.id == id && e.message.len() > 0u64 { return e.message.clone() } }
+    ""
+}
+
+pub fn all_valid(errors: [FieldError]) -> bool { first_error(errors) is .None }
+
+/// For the save message in `on`: true when everything is valid. Else it moves the focus to the first field with an error,
+/// scrolls it into view, has VoiceOver say what is wrong, and returns false.
+///
+///     .Save => { win.tried = true; if bloodkit.submit_or_show(mut fx, problems(win.draft)) { save(mut data, mut win) } }
+pub fn submit_or_show<Msg>(mut fx: Effects<Msg>, errors: [FieldError]) -> bool {
+    let .Some(e) = first_error(errors) else { return true }
+    fx.focus_field(e.id)
+    fx.announce(e.message)
+    false
+}

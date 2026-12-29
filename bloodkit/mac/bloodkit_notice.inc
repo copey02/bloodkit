@@ -110,6 +110,12 @@ static char noticeKey;
     slot->canvas.noticeView = nil;
 #endif
     [self removeFromSuperview];
+    if (self.requestID & BK_NOTICE_UNDO) {
+        // The step's own message arrives through BK_EV_UNDO, as it does for Cmd-Z.
+        if (accepted) bk_undo_perform(self.handle);
+        [slot->canvas requestDisplayLinkWake:YES];
+        return;
+    }
     bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_ALERT_RESULT, .a = accepted, .b = self.requestID,
                                      .d = (uint32_t)self.handle});
     [slot->canvas requestDisplayLinkWake:YES];
@@ -117,6 +123,11 @@ static char noticeKey;
 - (void)activateNotice:(id)sender {
     (void)sender;
     [self finish:YES];
+}
+// The step this notice offers to undo is no longer the latest one.
+- (void)undoStackMoved:(NSNotification *)note {
+    (void)note;
+    [self finish:NO];
 }
 @end
 
@@ -206,6 +217,46 @@ static void bk_notice_layout(BKCanvasView *canvas) {
 }
 #endif
 
+// Speaks `text` through VoiceOver. An alert interrupts what is being read; anything else waits its turn.
+static void bk_announce_text(BkWindowSlot *slot, NSString *text, BOOL alert) {
+#if TARGET_OS_IPHONE
+    (void)slot;
+    NSAttributedString *spoken = [[NSAttributedString alloc] initWithString:text
+        attributes:@{UIAccessibilitySpeechAttributeQueueAnnouncement: @(!alert)}];
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, spoken);
+#else
+    // VoiceOver reads announcements from the window in front, which is the sheet while one is open.
+    id element = slot->window.attachedSheet ?: slot->canvas;
+    NSAccessibilityPostNotificationWithUserInfo(element, NSAccessibilityAnnouncementRequestedNotification,
+        @{NSAccessibilityAnnouncementKey: text,
+          NSAccessibilityPriorityKey: @(alert ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium)});
+#endif
+}
+
+void bk_announce(uint64_t handle, const uint8_t *text, size_t text_len) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || slot->is_headless || !slot->window || !text_len) return;
+    NSString *spoken = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
+    if (!spoken) return;
+#if TARGET_OS_IPHONE
+    if (!UIAccessibilityIsVoiceOverRunning()) return;
+    // UIKit drops an announcement made while a control is taking focus, as after a rejected form.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10), dispatch_get_main_queue(), ^{
+        BkWindowSlot *live = bk_slot_get(handle);
+        if (live) bk_announce_text(live, spoken, NO);
+    });
+#else
+    bk_announce_text(slot, spoken, YES);
+#endif
+}
+
+void bk_notice_undo_stale(uint64_t handle) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->window) return;
+    BKNotice *notice = objc_getAssociatedObject(slot->window, &noticeKey);
+    if (notice.requestID & BK_NOTICE_UNDO) [notice finish:NO];
+}
+
 uint32_t bk_notice_show(uint64_t handle, uint32_t request_id, const uint8_t *message, size_t message_len,
                         const uint8_t *action, size_t action_len) {
     BkWindowSlot *slot = bk_slot_get(handle);
@@ -213,11 +264,19 @@ uint32_t bk_notice_show(uint64_t handle, uint32_t request_id, const uint8_t *mes
     NSString *text = [[NSString alloc] initWithBytes:message length:message_len encoding:NSUTF8StringEncoding];
     NSString *title = [[NSString alloc] initWithBytes:action length:action_len encoding:NSUTF8StringEncoding];
     if (!text || !title) return 0;
+    BOOL undoes = (request_id & BK_NOTICE_UNDO) != 0;
+    if (undoes && !slot->undo_mgr.canUndo) return 0;
     BKNotice *previous = objc_getAssociatedObject(slot->window, &noticeKey);
     [previous finish:NO];
     BKNotice *notice = [BKNotice new];
     notice.handle = handle;
     notice.requestID = request_id;
+    if (undoes) {
+        for (NSNotificationName moved in @[NSUndoManagerDidUndoChangeNotification, NSUndoManagerDidRedoChangeNotification]) {
+            [NSNotificationCenter.defaultCenter addObserver:notice selector:@selector(undoStackMoved:) name:moved
+                                                     object:slot->undo_mgr];
+        }
+    }
     notice.translatesAutoresizingMaskIntoConstraints = NO;
     NSString *announcement = [NSString stringWithFormat:@"%@. %@", text, title];
 #if TARGET_OS_IPHONE
@@ -300,11 +359,8 @@ uint32_t bk_notice_show(uint64_t handle, uint32_t request_id, const uint8_t *mes
     objc_setAssociatedObject(slot->window, &noticeKey, notice, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 #if TARGET_OS_IPHONE
     bk_notice_sync(slot);
-    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, announcement);
-#else
-    NSAccessibilityPostNotificationWithUserInfo(parent, NSAccessibilityAnnouncementRequestedNotification,
-        @{NSAccessibilityAnnouncementKey: announcement, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityHigh)});
 #endif
+    bk_announce_text(slot, announcement, YES);
     __weak BKNotice *weakNotice = notice;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (voiceOver ? 15 : 5) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         [weakNotice finish:NO];

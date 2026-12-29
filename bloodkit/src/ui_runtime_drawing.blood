@@ -1,5 +1,67 @@
 namespace bloodkit
 
+priv const CTX_THUMBS_MAX: u64 = 128
+
+/// Where a row's picture goes in its square place: `Row.remote_image` may be wider or higher.
+priv fn ui_row_picture_box(row: UiRowPlan, place: Rect) -> Rect {
+    if row.image_box_w <= 0.0 || row.image_box_h <= 0.0 { return place }
+    // Never larger than the place, which has a size of its own for a very small picture
+    let k = fmin_f32(1.0, fmin_f32(place.w / row.image_box_w, place.h / row.image_box_h))
+    let w = row.image_box_w * k
+    let h = row.image_box_h * k
+    Rect.new(place.x + (place.w - w) * 0.5, place.y + (place.h - h) * 0.5, w, h)
+}
+
+/// Where the preview for `hash` is in `ctx.thumbs`. It is made once, at first sight, which takes about 0.1 ms.
+priv fn ui_thumb(mut ctx: RenderContext, hash: str) -> u64 needs { BkHost } {
+    ctx.thumb_uses = ctx.thumb_uses + 1u64
+    for i in 0..ctx.thumbs.len() { if ctx.thumbs[i].hash == hash { ctx.thumbs[i].used = ctx.thumb_uses; return i } }
+    let made = CtxThumb { hash: hash.clone(), tex_id: 0u32, w: 0.0, h: 0.0, avg: Color.clear(), used: ctx.thumb_uses }
+    if thumbhash_decode(hash) is .Some(img) {
+        made.avg = img.avg
+        made.w = img.w.to_f32()
+        made.h = img.h.to_f32()
+        made.tex_id = texture_load_rgba(ctx.handle, img.rgba.view_of(), img.w, img.h).id
+    }
+    if ctx.thumbs.len() < CTX_THUMBS_MAX { ctx.thumbs.push(move made); return ctx.thumbs.len() - 1u64 }
+    let oldest: u64 = 0u64
+    for i in 1..ctx.thumbs.len() { if ctx.thumbs[i].used < ctx.thumbs[oldest].used { oldest = i } }
+    if ctx.thumbs[oldest].tex_id != 0u32 { texture_release_id(ctx.handle, ctx.thumbs[oldest].tex_id) }
+    ctx.thumbs[oldest] = move made
+    oldest
+}
+
+/// What stands in for a picture that isn't there yet: its blurred preview, or, if the GPU has no room for that, its average
+/// colour. False if there is no such hash, and then a symbol does.
+priv fn ui_draw_thumb(mut ctx: RenderContext, layer: u32, box: Rect, radius: f32, hash: str) -> bool needs { BkHost } {
+    if hash.len() == 0u64 { return false }
+    let i = ui_thumb(mut ctx, hash)
+    let (tex_id, w, h, avg) = (ctx.thumbs[i].tex_id, ctx.thumbs[i].w, ctx.thumbs[i].h, ctx.thumbs[i].avg)
+    if w <= 0.0 { return false }
+    if tex_id != 0u32 { ctx_add_image_fill(mut ctx, layer, box, tex_id, w, h, radius, 1.0) } else { ctx_add_rect(mut ctx, layer, box, avg, radius, 0.0, Color.clear()) }
+    true
+}
+
+/// Remembers where a zoom source is that can be seen, and tells UIKit if a page is zooming out of it right now. True if
+/// UIKit shows it itself, so it isn't to be drawn.
+priv fn ui_note_zoom_source(mut ctx: RenderContext, id: str, r: Rect, radius: f32) -> bool needs { BkHost } {
+    if id.len() == 0u64 { return false }
+    let seen = rect_isect(r, Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h))
+    if seen.w > 0.5 && seen.h > 0.5 { ctx.zoom_sources.push(CtxZoomSource { id: fnv1a_u32(id), surface_id: ctx.surface_id, rect: r, radius }) }
+    ios_zoom_source(mut ctx, id, r, radius)
+}
+
+/// Before a page notes its zoom sources: those it had in its last frame are gone.
+priv fn ui_forget_zoom_sources(mut ctx: RenderContext) {
+    let n = 0u64
+    for i in 0..ctx.zoom_sources.len() {
+        if ctx.zoom_sources[i].surface_id == ctx.surface_id { continue }
+        ctx.zoom_sources[n] = ctx.zoom_sources[i].clone()
+        n = n + 1u64
+    }
+    ctx.zoom_sources.truncate(n)
+}
+
 /// The picture or symbol at the start of a Mac row. Returns where the text starts.
 priv fn ui_mac_row_icon(mut ctx: RenderContext, layer: u32, r: Rect, row: UiRowPlan, pic: (u32, f32, f32), sys: SystemColors) -> f32 needs { BkHost } {
     let x = r.x + 12.0
@@ -7,9 +69,11 @@ priv fn ui_mac_row_icon(mut ctx: RenderContext, layer: u32, r: Rect, row: UiRowP
     let rad: f32 = if row.image_radius >= 0.0 { row.image_radius } else { 7.0 }
     let box = Rect.new(x, r.y + (r.h - sz) * 0.5, sz, sz)
     if pic.0 != 0u32 {
-        ctx_add_image_fill(mut ctx, layer, box, pic.0, pic.1, pic.2, rad, 1.0)
+        ctx_add_image_fill(mut ctx, layer, ui_row_picture_box(row, box), pic.0, pic.1, pic.2, rad, 1.0)
     } else if row.image_tex_id != 0u32 {
         ctx_add_image_fill(mut ctx, layer, box, row.image_tex_id, sz, sz, rad, 1.0)
+    } else if ui_draw_thumb(mut ctx, layer, ui_row_picture_box(row, box), rad, row.image_thumbhash) {
+        // until the picture is there
     } else if row.icon_symbol.len() > 0u64 {
         let base = if row.selected { color_over(ctx.palette.selection_row_bg, ctx.palette.canvas_bg) } else { ctx.palette.canvas_bg }
         let fill = color_over(ui_resolve_tint(row.icon_tint, sys, ui_shape_accent(ctx)), base)
@@ -57,9 +121,11 @@ priv fn ui_ios_row(mut ctx: RenderContext, r: Rect, row: UiRowPlan, pic: (u32, f
     let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
     let box = Rect.new(r.x + IOS_ROW_PICTURE_X, picture_y, sz, sz)
     if pic.0 != 0u32 {
-        ctx_add_image_fill(mut ctx, layer, box, pic.0, pic.1, pic.2, rad, 1.0)
+        ctx_add_image_fill(mut ctx, layer, ui_row_picture_box(row, box), pic.0, pic.1, pic.2, rad, 1.0)
     } else if row.image_tex_id != 0u32 {
         ctx_add_image_fill(mut ctx, layer, box, row.image_tex_id, sz, sz, rad, 1.0)
+    } else if ui_draw_thumb(mut ctx, layer, ui_row_picture_box(row, box), rad, row.image_thumbhash) {
+        // until the picture is there
     } else if is_plain {
         ctx_add_rect(mut ctx, layer, box, Color.rgba(0.47, 0.47, 0.5, 0.2), rad, 0.0, Color.clear())
         ctx_add_symbol(mut ctx, layer, row.icon_symbol, rect_center_x(box), rect_center_y(box), sz * 17.0 / 36.0, 400u32, ctx.palette.text_secondary, VIBRANCY_NONE)
@@ -370,6 +436,7 @@ priv fn ui_page_with_hero(page: UiPagePlan) -> UiPagePlan {
 /// somewhere else than `draw` thought.
 priv fn ui_page_with_hero_in(mut rt: UiWindowRuntime, page: UiPagePlan, avail: f32) -> UiPagePlan {
     let out = ui_page_with_hero(page)
+    out.form_sections[0].controls[0].zoom_hero = page.zoom_from.len() > 0u64
     if page.hero_fit_side <= 0.0 { return out }
     let side = ui_fit_side(out.form_sections[0].controls[0], avail)
     out.hero_image_height = side

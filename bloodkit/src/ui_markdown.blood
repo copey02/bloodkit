@@ -480,7 +480,9 @@ priv fn md_parse_slice(src: str, streaming: bool) -> MdDoc {
                 let (line_end_trim, _) = (lle, lle)
                 let line_hi = line_end_trim
                 if line_hi > pos && src.byte(line_hi - 1u64) == 13u8 { line_hi = line_hi - 1u64 }
-                md_emit_slice(mut p, src, pos, line_hi, MD_CODE, false, 0u32)
+                // One span per code line, blank lines included, so the layout keeps them.
+                if line_hi > pos { md_emit_slice(mut p, src, pos, line_hi, MD_CODE, false, 0u32) }
+                else { p.cur_spans.push(MdSpan { style: MD_CODE, off: p.text.len(), src_off: pos }) }
                 content_lines = content_lines + 1u64
                 pos = if lle < n { lle + 1u64 } else { n }
             }
@@ -816,7 +818,12 @@ pub struct MdBlockLayout {
     pub boxes: Vec<UiTextBox> = Vec.new(),
     pub links: Vec<UiTextLink> = Vec.new(),
     pub h: f32 = 0.0,
+    pub gap_after: f32 = 0.0,
+    pub continues: bool = false,   // a chunk of a code block that goes on in the next entry
 }
+
+/// Lines per laid-out chunk of a code block, so streaming or editing one line redoes 64 lines and not the block.
+pub const MD_CODE_CHUNK: u64 = 64u64
 
 @overflow(wrap)
 priv fn md_fnv_byte(h: u64, b: u8) -> u64 {
@@ -835,8 +842,16 @@ pub fn md_block_key(block: MdBlock, doc: MdDoc, width: f32, sizing: UiTextSizing
         h = md_fnv_byte(h, doc.src.byte(i))
         i = i + 1u64
     }
-    h = md_fnv_byte(h, (width * 2.0 + 0.5).to_u8())
-    h = md_fnv_byte(h, sizing.body_size.to_u8())
+    md_key_sizing(h, width, sizing)
+}
+
+/// Folds in everything about the sizing that changes a layout.
+priv fn md_key_sizing(h0: u64, width: f32, sizing: UiTextSizing) -> u64 {
+    let h = h0
+    for v in [width, sizing.body_size, sizing.code_size, sizing.line_h, sizing.weight.to_f32()] {
+        let q = (fmax_f32(v, 0.0) * 2.0 + 0.5).to_u32()
+        for k in 0..4u32 { h = md_fnv_byte(h, ((q >> (k * 8u32)) & 255u32).to_u8()) }
+    }
     h
 }
 
@@ -926,35 +941,7 @@ priv fn md_build_block_layout(
     let b = ui_builder_new(width, sizing)
     let kind: u16 = block.kind.to_u16()
     ui_builder_begin_block(mut b, kind, key, rev)
-    if block.kind == MD_BLOCK_CODE {
-        for si in 0..block.spans.len() {
-            if si > 0u64 { ui_builder_newline(mut b) }
-            let sp = block.spans[si]
-            if sp.len == 0u64 { continue }
-            let a = sp.off
-            let z = sp.off + sp.len
-            if z > doc.text.len() { continue }
-            let txt = doc.text[a..z].clone()
-            let run = UiStyleRun {
-                text: txt,
-                src_off: sp.src_off.to_u32(),
-                src_len: sp.src_len.to_u32(),
-                style: MD_CODE,
-                ink: UI_INK_TEXT,
-                font: UI_FONT_MONO,
-                weight: sizing.weight,
-                size: sizing.code_size,
-                token: 1u16,
-                link: 0u32,
-                synthetic: false,
-            }
-            ui_builder_add_run(mut b, run, measure)
-        }
-        // language marker as synthetic gutter text
-        if block.lang_len > 0u64 && doc.src.len() >= block.lang_off + block.lang_len {
-            // Keep the info string out of plain text; exposed through MdBlock only.
-        }
-    } else if block.kind == MD_BLOCK_TABLE {
+    if block.kind == MD_BLOCK_TABLE {
         for ri in 0..block.rows.len() {
             let row = block.rows[ri]
             for ci in 0..row.cells.len() {
@@ -1036,6 +1023,75 @@ priv fn md_build_block_layout(
         boxes: std.mem.take(mut b.boxes),
         links: std.mem.take(mut b.links),
         h,
+        gap_after: sizing.block_gap,
+    }
+}
+
+/// Lays out one Markdown block and appends it to `out`: one entry, or one per 64 lines of a code block.
+/// An entry whose key matches the one at the same place in `prev` is taken from there, revision included;
+/// a new one gets revision 0 for the caller to set.
+priv fn md_push_block(
+    mut lx: Option<HlLexer>, doc: MdDoc, block: MdBlock, width: f32, sizing: UiTextSizing,
+    measure: fn(str, f32, u16, u8) -> f32, prev: Vec<MdBlockLayout>, mut out: Vec<MdBlockLayout>
+) {
+    if block.kind != MD_BLOCK_CODE {
+        let key = md_block_key(block, doc, width, sizing)
+        if out.len() < prev.len() && prev[out.len()].key == key { out.push(prev[out.len()].clone()) }
+        else { out.push(md_build_block_layout(doc, block, key, 0u64, width, sizing, measure)) }
+        return
+    }
+    let lang = HL_NONE
+    if block.lang_len > 0u64 && doc.src.len() >= block.lang_off + block.lang_len {
+        let info = doc.src[block.lang_off..block.lang_off + block.lang_len].clone()
+        let end = 0u64
+        while end < info.len() && info.byte(end) != 32u8 && info.byte(end) != 123u8 { end = end + 1u64 }
+        if end > 0u64 {
+            if lx is .None { lx = .Some(HlLexer.new()) }
+            if lx is .Some(l) { lang = l.lang_for(info[0..end]) }
+        }
+    }
+    let state = HL_ST_ROOT
+    let n = block.spans.len()
+    let first = 0u64
+    let toks: Vec<HlTok> = Vec.new()
+    let starts: Vec<u64> = Vec.new()
+    while true {
+        let end = std.num.min(first + MD_CODE_CHUNK, n)
+        // Scanning is cheap and gives the state the next chunk starts in, so it runs even for a reused chunk.
+        toks.clear()
+        starts.clear()
+        let key = md_fnv_byte(md_fnv_byte(md_key_sizing(ui_fnv1a64("code"), width, sizing), lang), if end < n { 1u8 } else { 0u8 })
+        key = md_fnv_byte(md_fnv_byte(key, (state & 255u16).to_u8()), (state >> 8u16).to_u8())
+        for si in first..end {
+            let sp = block.spans[si]
+            toks.push(HlTok { off: 0u32, len: 0u32, kind: 0u16 })   // keeps lines' tokens apart
+            starts.push(toks.len())
+            key = md_fnv_byte(ui_fnv1a64_add(key, doc.text[sp.off..sp.off + sp.len]), 10u8)
+            if lx is .Some(l) { state = hl_scan_line(l, lang, doc.text[sp.off..sp.off + sp.len], state, mut toks) }
+        }
+        starts.push(toks.len() + 1u64)
+        let at = out.len()
+        if at < prev.len() && prev[at].key == key { out.push(prev[at].clone()) }
+        else {
+            let b = ui_builder_new(width, sizing)
+            ui_builder_begin_block(mut b, MD_BLOCK_CODE.to_u16(), key, 0u64)
+            for si in first..end {
+                let sp = block.spans[si]
+                let line = doc.text[sp.off..sp.off + sp.len]
+                hl_layout_line(mut b, line, sp.src_off.to_u32(), MD_CODE,
+                    toks[starts[si - first]..(starts[si - first + 1u64] - 1u64)], sizing.code_size, sizing.weight, measure)
+                if si + 1u64 < n { ui_builder_newline(mut b) } else { ui_builder_finish_line(mut b, UI_LINE_HARD_BREAK) }
+            }
+            ui_builder_end_block(mut b)
+            out.push(MdBlockLayout {
+                key, kind: MD_BLOCK_CODE.to_u16(),
+                plain: std.mem.take(mut b.plain), spans: std.mem.take(mut b.spans), lines: std.mem.take(mut b.lines),
+                h: if b.blocks.len() > 0u64 { b.blocks[0].h } else { 0.0 },
+                gap_after: if end < n { 0.0 } else { sizing.block_gap }, continues: end < n,
+            })
+        }
+        first = end
+        if first >= n { break }
     }
 }
 
@@ -1058,6 +1114,12 @@ priv fn md_assemble(blocks: Vec<MdBlockLayout>, width: f32, sizing: UiTextSizing
     let y: f32 = 0.0
     for bi in 0..blocks.len() {
         let blk = blocks[bi]
+        if bi > 0u64 && !blocks[bi - 1u64].continues {
+            // Blocks are separate paragraphs in the text too, so Copy and triple-click don't run them together.
+            out.plain.push("\n")
+            let last = out.lines.len()
+            if last > 0u64 { out.lines[last - 1u64].flags = out.lines[last - 1u64].flags | UI_LINE_HARD_BREAK }
+        }
         let plain_base = out.plain.len()
         if blk.plain.len() > 0u64 { out.plain.push(blk.plain.clone()) }
         let span_base = out.spans.len()
@@ -1137,7 +1199,7 @@ priv fn md_assemble(blocks: Vec<MdBlockLayout>, width: f32, sizing: UiTextSizing
             rev: blk.rev,
         })
         y = y + blk.h
-        if bi + 1u64 < blocks.len() { y = y + sizing.block_gap }
+        if bi + 1u64 < blocks.len() { y = y + blk.gap_after }
     }
     out.h = y
     out
@@ -1147,14 +1209,7 @@ pub fn md_layout(
     doc: MdDoc, width: f32, sizing: UiTextSizing,
     measure: fn(str, f32, u16, u8) -> f32
 ) -> UiTextLayout {
-    let blocks: Vec<MdBlockLayout> = Vec.with_capacity(doc.blocks.len())
-    for bi in 0..doc.blocks.len() {
-        let blk = doc.blocks[bi]
-        let key = md_block_key(blk, doc, width, sizing)
-        blocks.push(md_build_block_layout(doc, blk, key, key, width, sizing, measure))
-    }
-    let rev = ui_fnv1a64(doc.src) ^ (width * 100.0 + 0.5).to_u64()
-    md_assemble(blocks, width, sizing, rev)
+    md_layout_with_prev(UiTextLayout {}, doc, width, sizing, measure)
 }
 
 /// Layout reusing block keys from a previous layout when their content still matches.
@@ -1163,14 +1218,10 @@ pub fn md_layout_with_prev(
     measure: fn(str, f32, u16, u8) -> f32
 ) -> UiTextLayout {
     let blocks: Vec<MdBlockLayout> = Vec.with_capacity(doc.blocks.len())
-    for bi in 0..doc.blocks.len() {
-        let blk = doc.blocks[bi]
-        let key = md_block_key(blk, doc, width, sizing)
-        let rev = key
-        if bi < prev.blocks.len() && prev.blocks[bi].key == key {
-            rev = prev.blocks[bi].rev
-        }
-        blocks.push(md_build_block_layout(doc, blk, key, rev, width, sizing, measure))
+    let lx: Option<HlLexer> = .None
+    for bi in 0..doc.blocks.len() { md_push_block(mut lx, doc, doc.blocks[bi], width, sizing, measure, [], mut blocks) }
+    for i in 0..blocks.len() {
+        blocks[i].rev = if i < prev.blocks.len() && prev.blocks[i].key == blocks[i].key { prev.blocks[i].rev } else { blocks[i].key }
     }
     let rev = ui_fnv1a64(doc.src) ^ (width * 100.0 + 0.5).to_u64()
     md_assemble(blocks, width, sizing, rev)
@@ -1183,8 +1234,8 @@ pub struct UiMdStreamState {
     pub scan_pos: u64 = 0u64,
     pub in_fence: bool = false,
     pub blocks: Vec<MdBlockLayout> = Vec.new(),
-    pub tail_key: u64 = 0u64,
-    pub tail_rev: u64 = 0u64,
+    pub tail: Vec<MdBlockLayout> = Vec.new(),   // blocks after committed_len, as last laid out
+    pub lexer: Option<HlLexer> = .None,          // built when the first fence with a known language arrives
     pub rev: u64 = 0u64,
     pub last_len: u64 = 0u64,
     pub last_hash: u64 = 0u64,
@@ -1199,8 +1250,8 @@ pub fn UiMdStreamState.new(width: f32, sizing: UiTextSizing) -> UiMdStreamState 
         scan_pos: 0u64,
         in_fence: false,
         blocks: Vec.new(),
-        tail_key: 0u64,
-        tail_rev: 0u64,
+        tail: Vec.new(),
+        lexer: .None,
         rev: 0u64,
         last_len: 0u64,
         last_hash: 0u64,
@@ -1220,8 +1271,7 @@ pub fn md_stream_update(
         st.scan_pos = 0u64
         st.in_fence = false
         st.blocks.clear()
-        st.tail_key = 0u64
-        st.tail_rev = 0u64
+        st.tail.clear()
     }
     let n = src.len()
     let p = st.scan_pos
@@ -1254,41 +1304,35 @@ pub fn md_stream_update(
     if safe > st.committed_len {
         let slice = src[st.committed_len..safe].clone()
         let doc = md_parse(slice, false)
+        let done = st.blocks.len()
         for bi in 0..doc.blocks.len() {
-            let blk = doc.blocks[bi]
-            let key = md_block_key(blk, doc, st.width, st.sizing)
+            md_push_block(mut st.lexer, doc, doc.blocks[bi], st.width, st.sizing, measure, [], mut st.blocks)
+        }
+        for i in done..st.blocks.len() {
             st.rev = st.rev + 1u64
-            let lay = md_build_block_layout(doc, blk, key, st.rev, st.width, st.sizing, measure)
-            md_shift_layout_src(mut lay, st.committed_len.to_u32())
-            st.blocks.push(move lay)
+            st.blocks[i].rev = st.rev
+            md_shift_layout_src(mut st.blocks[i], st.committed_len.to_u32())
         }
         st.committed_len = safe
+        st.tail.clear()   // its offsets counted from the old committed_len
     }
     let tail = src[st.committed_len..n].clone()
     let tdoc = md_parse(tail, true)
     let tail_blocks: Vec<MdBlockLayout> = Vec.new()
-    let tkey: u64 = 14695981039346656037u64
     for bi in 0..tdoc.blocks.len() {
-        let blk = tdoc.blocks[bi]
-        let bk = md_block_key(blk, tdoc, st.width, st.sizing)
-        tkey = md_fnv_byte(tkey, (bk & 255u64).to_u8())
-        tkey = md_fnv_byte(tkey, ((bk >> 8u64) & 255u64).to_u8())
-        tkey = md_fnv_byte(tkey, ((bk >> 16u64) & 255u64).to_u8())
-        tkey = md_fnv_byte(tkey, ((bk >> 24u64) & 255u64).to_u8())
-        tail_blocks.push(md_build_block_layout(tdoc, blk, bk, 0u64, st.width, st.sizing, measure))
-    }
-    if tkey != st.tail_key || tail_blocks.len() == 0u64 && tdoc.blocks.len() == 0u64 {
-        st.tail_key = tkey
-        st.tail_rev = st.tail_rev + 1u64
+        md_push_block(mut st.lexer, tdoc, tdoc.blocks[bi], st.width, st.sizing, measure, st.tail, mut tail_blocks)
     }
     for i in 0..tail_blocks.len() {
-        tail_blocks[i].rev = st.tail_rev
+        if tail_blocks[i].rev != 0u64 { continue }   // unchanged since the last call
+        st.rev = st.rev + 1u64
+        tail_blocks[i].rev = st.rev
         md_shift_layout_src(mut tail_blocks[i], st.committed_len.to_u32())
     }
     st.rev = st.rev + 1u64
     let all: Vec<MdBlockLayout> = Vec.with_capacity(st.blocks.len() + tail_blocks.len())
     for i in 0..st.blocks.len() { all.push(st.blocks[i].clone()) }
     for i in 0..tail_blocks.len() { all.push(tail_blocks[i].clone()) }
+    st.tail = move tail_blocks
     let layout = md_assemble(all, st.width, st.sizing, st.rev)
     st.layout = layout.clone()
     st.last_len = n

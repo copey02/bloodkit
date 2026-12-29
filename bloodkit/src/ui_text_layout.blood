@@ -772,7 +772,8 @@ pub fn ui_text_line_range(layout: UiTextLayout, y0: f32, y1: f32) -> (u32, u32) 
     (first.to_u32(), end.to_u32())
 }
 
-priv fn ui_line_for_plain(layout: UiTextLayout, plain_off: u32) -> u32 {
+/// Index of the visual line holding plain-text offset `plain_off` (binary search).
+pub fn ui_line_for_plain(layout: UiTextLayout, plain_off: u32) -> u32 {
     let n = layout.lines.len()
     if n == 0u64 { return 0u32 }
     let lo = 0u64
@@ -788,19 +789,51 @@ priv fn ui_line_for_plain(layout: UiTextLayout, plain_off: u32) -> u32 {
     if lo >= n { (n - 1u64).to_u32() } else { lo.to_u32() }
 }
 
-priv fn ui_span_partial_width(
-    span: UiTextSpan, rel_start: u64, rel_len: u64,
-    measure: fn(str, f32, u16, u8) -> f32
-) -> (f32, f32) {
-    let s = span.text
-    let n = s.len()
-    let a = if rel_start > n { n } else { rel_start }
-    let b = if a + rel_len > n { n } else { a + rel_len }
-    let prefix = if a == 0u64 { 0.0 } else { measure(s[0..a].clone(), span.size, span.weight, span.font) }
-    let width = if b <= a { 0.0 } else { measure(s[a..b].clone(), span.size, span.weight, span.font) }
-    (prefix, width)
+/// True when a cluster may start at byte `i` of `s` (`i` must be a scalar boundary).
+priv fn ui_grapheme_break(s: str, i: u64) -> bool {
+    if i == 0u64 || i >= s.len() { return true }
+    if s.byte(i) < 0x80u8 { return !(s.byte(i) == 10u8 && s.byte(i - 1u64) == 13u8) }
+    let cp = utf8_codepoint_at(s, i)
+    if is_grapheme_extend_cp(cp) || cp == 0x200Du32 { return false }
+    let p = prev_boundary(s, i)
+    if utf8_codepoint_at(s, p) == 0x200Du32 { return false }
+    if !is_regional_indicator(cp) { return true }
+    // Flags pair up from the start of the run of regional indicators.
+    let run = 0u64
+    let q = i
+    while q > 0u64 {
+        let r = prev_boundary(s, q)
+        if !is_regional_indicator(utf8_codepoint_at(s, r)) { break }
+        run = run + 1u64
+        q = r
+    }
+    run % 2u64 == 0u64
 }
 
+/// Largest grapheme-cluster boundary at or before byte `i`.
+pub fn ui_grapheme_floor(s: str, i: u64) -> u64 {
+    let p = clamp_boundary(s, i)
+    while !ui_grapheme_break(s, p) { p = prev_boundary(s, p) }
+    p
+}
+
+/// Smallest grapheme-cluster boundary at or after byte `i`.
+pub fn ui_grapheme_ceil(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let p = clamp_boundary(s, i)
+    if p < i { p = next_boundary(s, p) }
+    while p < n && !ui_grapheme_break(s, p) { p = next_boundary(s, p) }
+    p
+}
+
+priv fn ui_span_prefix(span: UiTextSpan, rel: u64, measure: fn(str, f32, u16, u8) -> f32) -> f32 {
+    if rel == 0u64 { return 0.0 }
+    if rel >= span.text.len() { return span.w }
+    measure(span.text[0..rel].clone(), span.size, span.weight, span.font)
+}
+
+/// Text offset nearest a layout-local point. Left of the text is the line's start, right of it the line's end.
+/// Both the span and the position inside it are binary searched, and the result sits on a grapheme boundary.
 pub fn ui_text_pos_at(
     layout: UiTextLayout, x: f32, y: f32, measure: fn(str, f32, u16, u8) -> f32
 ) -> UiTextPos {
@@ -808,27 +841,94 @@ pub fn ui_text_pos_at(
     let li = ui_text_line_at(layout, y)
     let line = layout.lines[li.to_u64()]
     let first = line.span_first.to_u64()
-    let count = line.span_count.to_u64()
-    for k in 0..count {
-        let idx = first + k
-        if idx >= layout.spans.len() { break }
-        let sp = layout.spans[idx]
-        if (sp.flags & UI_SPAN_SYNTHETIC) != 0u32 { continue }
-        if x < sp.x - 0.001 { continue }
-        if x > sp.x + sp.w + 0.001 { continue }
-        let s = sp.text.clone()
-        let best = 0u64
-        let q = 0u64
-        while q < s.len() {
-            q = ui_next_scalar(s, q)
-            let w = measure(s[0..q].clone(), sp.size, sp.weight, sp.font)
-            if sp.x + w <= x + 0.001 { best = q } else { break }
-        }
-        let off = sp.plain_off + best.to_u32()
-        let max_off = sp.plain_off + sp.plain_len
-        return UiTextPos { line: li, plain_off: if off > max_off { max_off } else { off }, valid: true }
+    let end = std.num.min(first + line.span_count.to_u64(), layout.spans.len())
+    // Last span starting at or before x.
+    let lo = first
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if layout.spans[mid].x <= x { lo = mid + 1u64 } else { hi = mid }
     }
-    UiTextPos { line: li, plain_off: line.plain_off, valid: true }
+    if lo == first { return UiTextPos { line: li, plain_off: line.plain_off, valid: true } }
+    let sp = layout.spans[lo - 1u64]
+    // A synthetic span (bullet, gutter) carries the offset of the text after it.
+    if (sp.flags & UI_SPAN_SYNTHETIC) != 0u32 { return UiTextPos { line: li, plain_off: sp.plain_off, valid: true } }
+    if x >= sp.x + sp.w { return UiTextPos { line: li, plain_off: sp.plain_off + sp.plain_len, valid: true } }
+    let rel_x = x - sp.x
+    let a = 0u64
+    let b = sp.text.len()
+    let wa: f32 = 0.0
+    let wb: f32 = sp.w
+    while true {
+        let mid = ui_grapheme_floor(sp.text, a + (b - a) / 2u64)
+        if mid <= a { mid = ui_grapheme_ceil(sp.text, a + 1u64) }
+        if mid >= b { break }
+        let w = ui_span_prefix(sp, mid, measure)
+        if w <= rel_x { a = mid; wa = w } else { b = mid; wb = w }
+    }
+    let off = if rel_x - wa <= wb - rel_x { a } else { b }
+    UiTextPos { line: li, plain_off: sp.plain_off + off.to_u32(), valid: true }
+}
+
+pub struct UiTextQuad {
+    pub r: Rect = Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub first: bool = false       // holds the selection's start
+    pub last: bool = false        // holds the selection's end
+    pub full_line: bool = false   // runs to the right edge: the selection continues past this line
+}
+
+/// x of a text offset on one line. `trailing` picks the end of the text before it over the start of the text after.
+priv fn ui_line_x(
+    layout: UiTextLayout, line: UiTextLine, off: u32, trailing: bool, measure: fn(str, f32, u16, u8) -> f32
+) -> f32 {
+    let first = line.span_first.to_u64()
+    let end = std.num.min(first + line.span_count.to_u64(), layout.spans.len())
+    let lo = first
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let e = layout.spans[mid].plain_off + layout.spans[mid].plain_len
+        if e > off || (trailing && e == off) { hi = mid } else { lo = mid + 1u64 }
+    }
+    if lo < end {
+        let sp = layout.spans[lo]
+        return sp.x + ui_span_prefix(sp, if off > sp.plain_off { off - sp.plain_off } else { 0u32 }.to_u64(), measure)
+    }
+    if end > first { layout.spans[end - 1u64].x + layout.spans[end - 1u64].w } else { 0.0 }
+}
+
+/// One rectangle per visual line touched by a selection, top to bottom. A line the selection continues past is
+/// filled to the layout's right edge, so blank lines and crossed line breaks show too. Synthetic text is left out.
+pub fn ui_text_sel_rects(
+    layout: UiTextLayout, a_plain: u32, b_plain: u32, measure: fn(str, f32, u16, u8) -> f32
+) -> Vec<UiTextQuad> {
+    let out: Vec<UiTextQuad> = Vec.new()
+    let n = layout.plain.len()
+    let lo = ui_grapheme_floor(layout.plain, std.num.min(a_plain.to_u64(), b_plain.to_u64())).to_u32()
+    let hi = ui_grapheme_ceil(layout.plain, std.num.min(std.num.max(a_plain.to_u64(), b_plain.to_u64()), n)).to_u32()
+    if hi <= lo { return out }
+    // First line whose text, or the newline after it, reaches past `lo`.
+    let li = 0u64
+    let hi_line = layout.lines.len()
+    while li < hi_line {
+        let mid = li + (hi_line - li) / 2u64
+        let ln = layout.lines[mid]
+        let nl = if (ln.flags & UI_LINE_HARD_BREAK) != 0u32 { 1u32 } else { 0u32 }
+        if ln.plain_off + ln.plain_len + nl > lo { hi_line = mid } else { li = mid + 1u64 }
+    }
+    while li < layout.lines.len() && layout.lines[li].plain_off < hi {
+        let ln = layout.lines[li]
+        let l_end = ln.plain_off + ln.plain_len
+        let past = hi > l_end
+        let x0 = ui_line_x(layout, ln, if lo > ln.plain_off { lo } else { ln.plain_off }, false, measure)
+        let x1 = if past { fmax_f32(layout.w, x0) } else { ui_line_x(layout, ln, hi, true, measure) }
+        out.push(UiTextQuad {
+            r: Rect.new(x0, ln.y, x1 - x0, ln.h), first: out.len() == 0u64, last: false, full_line: past,
+        })
+        li = li + 1u64
+    }
+    if out.len() > 0u64 { out[out.len() - 1u64].last = true }
+    out
 }
 
 pub fn ui_text_quads(
@@ -836,29 +936,7 @@ pub fn ui_text_quads(
     measure: fn(str, f32, u16, u8) -> f32
 ) -> Vec<Rect> {
     let out: Vec<Rect> = Vec.new()
-    let lo = if a_plain <= b_plain { a_plain } else { b_plain }
-    let hi = if a_plain <= b_plain { b_plain } else { a_plain }
-    if hi <= lo { return out }
-    for li in 0..layout.lines.len() {
-        let line = layout.lines[li]
-        let l_end = line.plain_off + line.plain_len
-        if l_end <= lo || line.plain_off >= hi { continue }
-        let first = line.span_first.to_u64()
-        let count = line.span_count.to_u64()
-        for k in 0..count {
-            let idx = first + k
-            if idx >= layout.spans.len() { break }
-            let sp = layout.spans[idx]
-            if (sp.flags & UI_SPAN_SYNTHETIC) != 0u32 { continue }
-            let s_end = sp.plain_off + sp.plain_len
-            if s_end <= lo || sp.plain_off >= hi { continue }
-            let a = if lo > sp.plain_off { lo - sp.plain_off } else { 0u32 }.to_u64()
-            let b = if hi < s_end { hi - sp.plain_off } else { sp.plain_len }.to_u64()
-            if b <= a { continue }
-            let (prefix, width) = ui_span_partial_width(sp, a, b - a, measure)
-            out.push(Rect.new(sp.x + prefix, sp.y, width, sp.h))
-        }
-    }
+    for q in ui_text_sel_rects(layout, a_plain, b_plain, measure) { out.push(q.r) }
     out
 }
 
@@ -874,36 +952,61 @@ pub fn ui_text_plain_range(layout: UiTextLayout, a_plain: u32, b_plain: u32) -> 
     out
 }
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+/// Case-folds a find query. Text is folded the same way, one scalar at a time, by `ui_fold_match`.
+pub fn ui_text_query_fold(q: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < q.len() {
+        let j = next_boundary(q, i)
+        out.push(q[i..j].lower())
+        i = j
+    }
+    out
 }
 
-pub fn ui_text_query_fold(q: str) -> str {
-    q.lower()
+/// End of a case-insensitive match of the folded `query` starting at byte `at` of `hay`, or 0 for none.
+/// Folding can change a scalar's length, so the matched span is measured in `hay`'s own bytes.
+pub fn ui_fold_match(hay: str, at: u64, query: str) -> u64 {
+    let n = hay.len()
+    let i = at
+    let k = 0u64
+    while k < query.len() {
+        if i >= n { return 0u64 }
+        let b = hay.byte(i)
+        if b < 0x80u8 {
+            if ascii_lo(b) != query.byte(k) { return 0u64 }
+            i = i + 1u64
+            k = k + 1u64
+        } else {
+            let j = next_boundary(hay, i)
+            let folded = hay[i..j].lower()
+            if k + folded.len() > query.len() { return 0u64 }
+            for m in 0..folded.len() {
+                if folded.byte(m) != query.byte(k + m) { return 0u64 }
+            }
+            k = k + folded.len()
+            i = j
+        }
+    }
+    i
 }
 
 pub fn ui_text_find(layout: UiTextLayout, query_fold: str, from_plain: u32) -> Vec<UiFindHit> {
     let out: Vec<UiFindHit> = Vec.new()
-    let qlen = query_fold.len()
-    if qlen == 0u64 || layout.plain.len() < qlen { return out }
-    let hay = layout.plain
-    let start = from_plain.to_u64()
-    let i = if start > hay.len() { hay.len() } else { start }
-    while i + qlen <= hay.len() {
-        let matched = true
-        for k in 0..qlen {
-            let hc = ascii_lower_byte(hay.byte(i + k))
-            let qc = query_fold.byte(k)
-            if hc != qc { matched = false; break }
-        }
-        if matched {
-            // Only selectable (non-synthetic) text is in plain, so chrome can never match.
-            let line = ui_line_for_plain(layout, i.to_u32())
-            out.push(UiFindHit { plain_off: i.to_u32(), len: qlen.to_u32(), line })
-            i = i + qlen
-        } else {
-            i = i + 1u64
-        }
+    let n = layout.plain.len()
+    if query_fold.len() == 0u64 { return out }
+    // Only selectable (non-synthetic) text is in plain, so chrome can never match.
+    let i = std.num.min(from_plain.to_u64(), n)
+    let first = query_fold.byte(0u64)
+    while i < n {
+        let b = layout.plain.byte(i)
+        if (b < 0x80u8 && ascii_lo(b) != first) || utf8_is_cont(b) { i = i + 1u64; continue }
+        let e = ui_fold_match(layout.plain, i, query_fold)
+        if e == 0u64 { i = i + 1u64; continue }
+        // A hit covers whole characters: "e" found in a decomposed accented letter takes the accent along.
+        e = ui_grapheme_ceil(layout.plain, e)
+        out.push(UiFindHit { plain_off: i.to_u32(), len: (e - i).to_u32(), line: ui_line_for_plain(layout, i.to_u32()) })
+        i = e
     }
     out
 }

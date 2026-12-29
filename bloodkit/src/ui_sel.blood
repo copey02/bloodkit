@@ -1,0 +1,125 @@
+// Text selection over a UiTextLayout's `plain` string (pure). Offsets are plain-text bytes on grapheme boundaries.
+namespace bloodkit
+
+pub const UI_SEL_CHAR: u8 = 0u8
+pub const UI_SEL_WORD: u8 = 1u8
+pub const UI_SEL_LINE: u8 = 2u8
+
+/// `anchor` stays put while `focus` follows the pointer, so either one can come first in the text.
+@derive(Copy)
+pub struct UiSel {
+    pub anchor: u32 = 0u32
+    pub focus: u32 = 0u32
+    pub kind: u8 = UI_SEL_CHAR     // what a drag extends by, from the click count
+    pub active: bool = false       // false until something is pressed or selected
+    pub dragging: bool = false
+    pub base_lo: u32 = 0u32        // the word or line first pressed: always stays selected during a drag
+    pub base_hi: u32 = 0u32
+}
+
+/// Where the text sits in the window, so both platforms convert pointer positions the same way.
+@derive(Copy)
+pub struct UiTextViewport { pub x: f32 = 0.0, pub y: f32 = 0.0, pub scroll_x: f32 = 0.0, pub scroll_y: f32 = 0.0 }
+
+pub fn UiTextViewport.to_local(v: UiTextViewport, x: f32, y: f32) -> (f32, f32) {
+    (x - v.x + v.scroll_x, y - v.y + v.scroll_y)
+}
+
+pub fn UiTextViewport.from_local(v: UiTextViewport, r: Rect) -> Rect {
+    Rect.new(r.x + v.x - v.scroll_x, r.y + v.y - v.scroll_y, r.w, r.h)
+}
+
+pub fn UiSel.lo(s: UiSel) -> u32 { std.num.min(s.anchor, s.focus) }
+pub fn UiSel.hi(s: UiSel) -> u32 { std.num.max(s.anchor, s.focus) }
+pub fn UiSel.is_empty(s: UiSel) -> bool { !s.active || s.anchor == s.focus }
+pub fn UiSel.clear(mut s: UiSel) { s = UiSel {} }
+
+/// The word, run of spaces, or run of punctuation around `off`. Never crosses a line break.
+pub fn ui_sel_word_range(plain: str, off: u32) -> (u32, u32) {
+    let n = plain.len()
+    if n == 0u64 { return (0u32, 0u32) }
+    let pos = clamp_boundary(plain, std.num.min(off.to_u64(), n))
+    // Past the end of a line, take what is just before the break.
+    if pos > 0u64 && (pos == n || plain.byte(pos) == 10u8) {
+        let p = prev_boundary(plain, pos)
+        if plain.byte(p) != 10u8 { pos = p }
+    }
+    if pos >= n || plain.byte(pos) == 10u8 { return (pos.to_u32(), pos.to_u32()) }
+    let word = is_word_b(plain.byte(pos))
+    let space = is_space_b(plain.byte(pos))
+    let lo = pos
+    while lo > 0u64 {
+        let p = prev_boundary(plain, lo)
+        let b = plain.byte(p)
+        if b == 10u8 || is_word_b(b) != word || is_space_b(b) != space { break }
+        lo = p
+    }
+    let hi = next_boundary(plain, pos)
+    while hi < n {
+        let b = plain.byte(hi)
+        if b == 10u8 || is_word_b(b) != word || is_space_b(b) != space { break }
+        hi = next_boundary(plain, hi)
+    }
+    (ui_grapheme_floor(plain, lo).to_u32(), ui_grapheme_ceil(plain, hi).to_u32())
+}
+
+/// The whole line around `off` up to its line break, however many visual lines it wraps onto.
+pub fn ui_sel_line_range(plain: str, off: u32) -> (u32, u32) {
+    let p = clamp_boundary(plain, std.num.min(off.to_u64(), plain.len()))
+    (line_start_of(plain, p).to_u32(), line_end_of(plain, p).to_u32())
+}
+
+priv fn ui_sel_unit(plain: str, kind: u8, off: u32) -> (u32, u32) {
+    if kind == UI_SEL_WORD { ui_sel_word_range(plain, off) }
+    else if kind == UI_SEL_LINE { ui_sel_line_range(plain, off) }
+    else { (off, off) }
+}
+
+/// Mouse down. One click places the caret, two select a word, three or more a line; Shift extends what is selected.
+pub fn UiSel.press(mut s: UiSel, plain: str, off: u32, clicks: u64, shift: bool) {
+    let at = ui_grapheme_floor(plain, off.to_u64()).to_u32()
+    s.dragging = true
+    if shift && s.active {
+        // The end away from the click stays: that is the anchor for a selection made by dragging.
+        s.kind = UI_SEL_CHAR
+        s.base_lo = s.anchor
+        s.base_hi = s.anchor
+        s.focus = at
+        return
+    }
+    s.active = true
+    s.kind = if clicks >= 3u64 { UI_SEL_LINE } else if clicks == 2u64 { UI_SEL_WORD } else { UI_SEL_CHAR }
+    let (lo, hi) = ui_sel_unit(plain, s.kind, at)
+    s.base_lo = lo
+    s.base_hi = hi
+    s.anchor = lo
+    s.focus = hi
+}
+
+/// Pointer moved with the button down: extends by characters, words or lines, whichever the press chose.
+pub fn UiSel.drag(mut s: UiSel, plain: str, off: u32) {
+    if !s.dragging { return }
+    let at = ui_grapheme_floor(plain, off.to_u64()).to_u32()
+    let (lo, hi) = ui_sel_unit(plain, s.kind, at)
+    if lo < s.base_lo { s.anchor = s.base_hi; s.focus = lo }
+    else { s.anchor = s.base_lo; s.focus = std.num.max(hi, s.base_hi) }
+}
+
+pub fn UiSel.release(mut s: UiSel) { s.dragging = false }
+
+pub fn UiSel.select_all(mut s: UiSel, plain: str) {
+    s = UiSel { anchor: 0u32, focus: plain.len().to_u32(), active: true }
+}
+
+/// What Copy puts on the clipboard. Soft wraps add no newline and list bullets or gutters are not in `plain`.
+pub fn UiSel.copy_text(s: UiSel, plain: str) -> str {
+    if s.is_empty() { return "" }
+    let lo = ui_grapheme_floor(plain, std.num.min(s.lo().to_u64(), plain.len()))
+    let hi = ui_grapheme_ceil(plain, std.num.min(s.hi().to_u64(), plain.len()))
+    plain[lo..hi].clone()
+}
+
+pub fn UiSel.rects(s: UiSel, layout: UiTextLayout, measure: fn(str, f32, u16, u8) -> f32) -> Vec<UiTextQuad> {
+    if s.is_empty() { return [] }
+    ui_text_sel_rects(layout, s.lo(), s.hi(), measure)
+}

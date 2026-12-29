@@ -792,6 +792,34 @@ pub fn Row.image_ex<Msg>(mut r: Row<Msg>, path_or_url: str, size_pt: f32, radius
     r.plan.has_image = true
 }
 
+/// A picture from the web in a place of `w` x `h` points, held open from the first frame. Until it has loaded, the row shows
+/// `thumbhash`, the blurred preview your server sends with the address as base64 (24 to 36 letters), or a symbol without
+/// one. With `w` or `h` 0 that side follows from the hash.
+///
+///     r.remote_image(album.cover_url, 60.0, 60.0, album.cover_hash)
+pub fn Row.remote_image<Msg>(mut r: Row<Msg>, url: str, w: f32, h: f32, thumbhash: str) {
+    let box_w = fmax_f32(w, 0.0)
+    let box_h = fmax_f32(h, 0.0)
+    if box_w == 0.0 || box_h == 0.0 {
+        let aspect = thumbhash_aspect(thumbhash)
+        if aspect <= 0.0 { aspect = 1.0 }
+        if box_w == 0.0 && box_h == 0.0 { box_h = 44.0 }
+        if box_w == 0.0 { box_w = box_h * aspect } else { box_h = box_w / aspect }
+    }
+    r.image_ex(url, fmax_f32(box_w, box_h), 6.0, "photo")
+    r.plan.image_box_w = box_w
+    r.plan.image_box_h = box_h
+    r.plan.image_thumbhash = thumbhash.clone()
+}
+
+/// A page pushed with `p.zoom_from(id)` grows out of this row's picture, or out of the row if it has none, and goes back
+/// into it. `radius` rounds its corners, below 0 as the picture's are. UIKit's own zoom, on an iPhone; side by side with
+/// its list, on an iPad or an open iPhone Duo, and on a Mac, a page just appears.
+pub fn Row.zoom_source<Msg>(mut r: Row<Msg>, id: str, radius: f32) {
+    r.plan.zoom_id = id.clone()
+    r.plan.zoom_radius = radius
+}
+
 /// Displays a pre-loaded GPU texture handle ID on the row.
 pub fn Row.image_tex<Msg>(mut r: Row<Msg>, tex_id: u32, size_pt: f32, radius_pt: f32, placeholder_symbol: str) {
     r.plan.image_tex_id = tex_id
@@ -1755,6 +1783,12 @@ pub fn Section.date_picker<Msg>(mut s: Section<Msg>, id: str, label: str, mut ep
     s.plan.controls.push(move c)
 }
 
+/// A date shown as a whole month instead of a field: for a form whose point is the date.
+pub fn Section.date_picker_calendar<Msg>(mut s: Section<Msg>, id: str, label: str, mut epoch_s: f64) {
+    s.date_picker(id, label, mut epoch_s)
+    s.plan.controls[s.plan.controls.len() - 1u64].bool_val = true
+}
+
 pub fn Section.time_picker<Msg>(mut s: Section<Msg>, id: str, label: str, mut epoch_s: f64) {
     let id = ui_key(s.inputs, UI_CTRL_TIME, id)
     if ui_find_ctrl_ev(s.inputs, id) is .Some(ev) {
@@ -1946,6 +1980,15 @@ pub fn Section.picker_value_changed<Msg, T: std.Eq>(
     }
     if ui_picker_input(mut s, id, label, mut index, labels[0..count]) {
         if values[index] != value { s.emitted.push(build_msg(values[index])) }
+    }
+}
+
+/// Shows `message` in red under the control `id`, which comes before this call in the same section; "" shows nothing.
+/// Say how to put it right ("Enter an email address like name@example.com."). `submit_or_show` in `on` moves the focus to
+/// the first control with an error.
+pub fn Section.field_error<Msg>(mut s: Section<Msg>, id: str, message: str) {
+    for i in 0..s.plan.controls.len() {
+        if ui_key_id(s.plan.controls[i].id) == id { s.plan.controls[i].error = message.clone(); return }
     }
 }
 
@@ -2496,6 +2539,13 @@ pub fn Page.back_title<Msg>(mut p: Page<Msg>, back_title: str) {
     p.plan.back_title = back_title.clone()
 }
 
+/// This page grows out of the row or tile that has `r.zoom_source(id)`, and follows the finger back into it. For a pushed
+/// page or a detail page on an iPhone. If the source isn't on screen the page slides in. A `hero_image` ends up where the
+/// source's picture was.
+pub fn Page.zoom_from<Msg>(mut p: Page<Msg>, id: str) {
+    p.plan.zoom_from = id.clone()
+}
+
 /// Displays a large async off-main-thread downsampled hero photo at the top of a page, above its first block.
 pub fn Page.hero_image<Msg>(mut p: Page<Msg>, path: str, height: f32, placeholder_symbol: str) {
     p.next_y = p.next_y - ui_page_first_y(p.inputs.platform, p.plan)
@@ -2814,6 +2864,7 @@ priv fn ui_page_set_empty_state<Msg>(mut p: Page<Msg>, move es: UiEmptyStatePlan
     ui_page_add_block(mut p, UI_BLOCK_EMPTY, 0u64, 0u64, ui_empty_state_height(p.inputs.platform) + more)
 }
 
+/// For a page with nothing in it yet. `button_label` is what makes the first one, as a verb and a noun: "Add Plant".
 pub fn Page.empty_state<Msg>(mut p: Page<Msg>, symbol: str, title: str, subtitle: str, button_label: str, move msg: Msg) {
     let bid = ui_key(p.inputs, UI_KEY_EMPTY, "${p.plan.id}::empty_btn")
     ui_page_set_empty_state(mut p, UiEmptyStatePlan {
@@ -2823,10 +2874,18 @@ pub fn Page.empty_state<Msg>(mut p: Page<Msg>, symbol: str, title: str, subtitle
         subtitle: subtitle.clone(),
         button_id: bid.clone(),
         button_label: button_label.clone(),
+        kind: .NoData,
     })
     if !p.inputs.consumed && p.inputs.clicked_id == bid {
         p.emitted.push(move msg)
     }
+}
+
+/// For a search or filter that found nothing: "No Matches", and what to try instead. It has no button, as what is typed in
+/// the search field is the way out.
+pub fn Page.no_results<Msg>(mut p: Page<Msg>, symbol: str, title: str, subtitle: str) {
+    p.empty_state_plain(symbol, title, subtitle)
+    p.plan.empty_state.kind = .NoResults
 }
 
 pub fn Page.empty_state_plain<Msg>(mut p: Page<Msg>, symbol: str, title: str, subtitle: str) {
@@ -2852,6 +2911,12 @@ pub struct Destination<Msg> {
 
 pub fn Destination.sidebar_only<Msg>(mut d: Destination<Msg>) {
     d.plan.sidebar_only = true
+}
+
+/// The heading above this destination's row in the Mac's sidebar, for a sidebar with groups. Give the destinations of a group
+/// the same one, in a row. Without it rows have no heading.
+pub fn Destination.sidebar_section<Msg>(mut d: Destination<Msg>, title: str) {
+    d.plan.sidebar_section = title.clone()
 }
 
 pub fn Destination.ios_only<Msg>(mut d: Destination<Msg>) {
@@ -3049,6 +3114,10 @@ pub fn Destination.empty_state<Msg>(mut d: Destination<Msg>, symbol: str, title:
     d.root.empty_state(symbol, title, subtitle, button_label, move msg)
 }
 
+pub fn Destination.no_results<Msg>(mut d: Destination<Msg>, symbol: str, title: str, subtitle: str) {
+    d.root.no_results(symbol, title, subtitle)
+}
+
 pub fn Destination.empty_state_plain<Msg>(mut d: Destination<Msg>, symbol: str, title: str, subtitle: str) {
     d.root.empty_state_plain(symbol, title, subtitle)
 }
@@ -3182,6 +3251,27 @@ pub fn Sheet.cancel<Msg>(mut sh: Sheet<Msg>, move msg: Msg) {
     }
 }
 
+/// Sent when a swipe or Escape closes the sheet, or the user chose Discard Changes. `cancel` does this too and adds a close
+/// button; a sheet with neither can't be closed by the user.
+pub fn Sheet.discard<Msg>(mut sh: Sheet<Msg>, move msg: Msg) {
+    if sh.inputs.consumed { return }
+    let guarded = sh.plan.dirty && !(sh.plan.dirty_policy is .AllowDismiss)
+    if sh.inputs.sheet_dismissed || (sh.inputs.sheet_dismiss_attempt && !guarded) {
+        sh.emitted.push(move msg)
+    } else if sh.inputs.sheet_dismiss_attempt && sh.plan.dirty_policy is .AskDiscard {
+        sh.discard_prompt_needed = true
+    }
+}
+
+/// Sent when the user tries to close a sheet that `sh.dirty(true, .PreventDismiss)` holds open. Tell them why, with
+/// `fx.notice` or `s.field_error`, or it looks broken.
+pub fn Sheet.on_dismiss_prevented<Msg>(mut sh: Sheet<Msg>, move msg: Msg) {
+    if !sh.inputs.consumed && sh.inputs.sheet_dismiss_attempt && sh.plan.dirty && sh.plan.dirty_policy is .PreventDismiss {
+        sh.emitted.push(move msg)
+    }
+}
+
+/// Call it before `cancel`, `discard` and `on_dismiss_prevented`.
 pub fn Sheet.dirty<Msg>(mut sh: Sheet<Msg>, is_dirty: bool, policy: UiDirtyPolicy) {
     sh.plan.dirty = is_dirty
     sh.plan.dirty_policy = policy
@@ -3458,6 +3548,11 @@ pub fn GridItem.title<Msg>(mut g: GridItem<Msg>, title: str) {
 
 pub fn GridItem.subtitle<Msg>(mut g: GridItem<Msg>, subtitle: str) {
     g.plan.subtitle = subtitle.clone()
+}
+
+/// A page pushed with `p.zoom_from(id)` grows out of this tile's picture. See `Row.zoom_source`.
+pub fn GridItem.zoom_source<Msg>(mut g: GridItem<Msg>, id: str) {
+    g.plan.zoom_id = id.clone()
 }
 
 pub fn GridItem.badge<Msg>(mut g: GridItem<Msg>, badge: str) {

@@ -412,3 +412,240 @@ test "R2P5 native timing: 12k stream and unchanged 160-item frame" {
     std.sys.Stdio.eprintln("R2P5_METRIC rich_unchanged_cache_ms=${unchanged_ms} rich_stream_avg_ms=${avg_ms} rich_frame160_ms=${tick_ms}")
     }
 }
+
+priv fn rich_near(a: f32, b: f32) -> bool { a - b < 0.01 && b - a < 0.01 }
+
+test "R3P5 markdown: code fences are highlighted, chunked and copied whole" {
+    let sizing = UiTextSizing.body()
+    let src = "Before.\n\n```swift\nlet a = 1\n\n/* open\nstill */ let b = \"s\"\n```\n\n- item\n"
+    let lay = md_layout(md_parse(src, false), 400.0, sizing, ui_text_measure_approx)
+    // Blank code lines stay, and blocks are separate lines of the copied text.
+    assert(lay.plain == "Before.\nlet a = 1\n\n/* open\nstill */ let b = \"s\"\nitem")
+    let kw = 0u64
+    let comment = 0u64
+    for sp in lay.spans {
+        if (sp.flags & UI_SPAN_SYNTHETIC) != 0u32 { continue }
+        assert(sp.text == lay.plain[sp.plain_off.to_u64()..(sp.plain_off + sp.plain_len).to_u64()])
+        assert(sp.text == src[sp.src_off.to_u64()..(sp.src_off + sp.src_len).to_u64()])
+        if sp.token == UI_TOK_KEYWORD { kw = kw + 1u64; assert(sp.text == "let") }
+        if sp.token == UI_TOK_COMMENT { comment = comment + 1u64 }
+    }
+    assert(kw == 2u64 && comment >= 3u64)
+    // A long fence: chunks of 64 lines that meet without a gap, the comment's state carried across them.
+    let long = "```c\n/*\n"
+    for i in 0..199u64 { long.push("line ${i}\n") }
+    long.push("```\n\nAfter.")
+    let l = md_layout(md_parse(long, false), 400.0, sizing, ui_text_measure_approx)
+    assert(l.blocks.len() == 5u64 && l.lines.len() == 201u64)
+    for i in 1..4u64 { assert(rich_near(l.blocks[i].y, l.blocks[i - 1u64].y + l.blocks[i - 1u64].h)) }
+    assert(rich_near(l.blocks[4].y, l.blocks[3].y + l.blocks[3].h + sizing.block_gap))
+    for sp in l.spans { assert(sp.token == UI_TOK_COMMENT || sp.text == "After.") }
+    let hit = ui_text_find(l, "line 130", 0u32)
+    assert(hit.len() == 1u64 && ui_text_sel_rects(l, hit[0].plain_off, hit[0].plain_off + 8u32, ui_text_measure_approx).len() == 1u64)
+    // Widths 100 points apart have different keys.
+    let doc = md_parse("para", false)
+    assert(md_block_key(doc.blocks[0], doc, 300.0, sizing) != md_block_key(doc.blocks[0], doc, 400.0, sizing))
+    // Streaming into an open fence keeps finished chunks' revisions and ends up where a fresh layout does.
+    let st = UiMdStreamState.new(400.0, sizing)
+    let part = "Hi\n\n```py\n"
+    for i in 0..150u64 { part.push("x = ${i}\n") }
+    let l1 = md_stream_update(mut st, part, ui_text_measure_approx)
+    part.push("def f(): pass\n")
+    let l2 = md_stream_update(mut st, part, ui_text_measure_approx)
+    assert(l1.blocks.len() == 4u64 && l2.blocks.len() == 4u64)
+    assert(l1.blocks[1].rev == l2.blocks[1].rev && l1.blocks[2].rev == l2.blocks[2].rev && l1.blocks[3].rev != l2.blocks[3].rev)
+    let fresh = md_layout(md_parse(part, true), 400.0, sizing, ui_text_measure_approx)
+    assert(l2.plain == fresh.plain && l2.spans.len() == fresh.spans.len() && rich_near(l2.h, fresh.h))
+    for i in 0..fresh.spans.len() { assert(l2.spans[i].src_off == fresh.spans[i].src_off && l2.spans[i].token == fresh.spans[i].token) }
+}
+
+test "R3P5 undo: undo_action registers one step, undo_last performs it natively" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Undo", 420.0, 680.0))
+        defer { window_destroy(win) }
+        let rt = UiWindowRuntime.new("Undo", "dev.bloodkit.test.undo")
+        let q = UiMsgQueue.new<str>()
+        let timers = UiAppTimers.new<str>()
+        let fx = Effects.new<str>()
+        fx.undo_action("Delete Note", "restore", "delete")
+        assert(fx.cmds.len() == 2u64 && fx.cmds[1].kind == UI_FX_NOTICE && fx.cmds[1].u == UI_NOTICE_UNDO)
+        assert(fx.cmds[1].a == "Delete Note" && fx.cmds[1].b == "Undo")
+        assert(fx.msgs[fx.cmds[1].msg_idx_a.to_u64()] == "restore")
+        ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+        assert(q.undos.len() == 1u64 && q.alerts.len() == 0u64 && undo_menu_title(win.handle) == "Undo Delete Note")
+
+        let undo = Effects.new<str>()
+        undo.undo_last()
+        undo.undo_last()
+        undo.set_badge(3u32)
+        undo.set_badge(0u32)
+        undo.announce("3 results")
+        undo.announce("")
+        assert(undo.cmds.len() == 5u64 && undo.cmds[0].kind == UI_FX_UNDO_PERFORM && undo.cmds[2].u == 3u32)
+        ui_exec_effects(mut rt, mut q, mut timers, win, move undo)
+        assert(!undo_can_undo(win.handle) && undo_can_redo(win.handle))
+        for ev in window_poll(mut win, 0u32) {
+            if ev.kind == EV_UNDO { ui_msg_queue_handle_undo(mut q, ev.a, ev.b != 0u32) }
+        }
+        assert(q.ready.len() == 1u64 && q.ready[0] == "restore")
+    }
+}
+
+@tag("vm")
+test "R3P5 validation: rules say how to put a value right, and saving goes to the first that fails" {
+    let draft = [required("name", "  ", "a name"), email("mail", "x@example"), min_length("code", "\u{1F469}\u{200D}\u{1F680}ab", 4u64, "the code")]
+    assert(draft[0].message == "Enter a name." && draft[1].message.len() > 0u64 && draft[2].message == "Use at least 4 characters for the code.")
+    assert(!all_valid(draft) && error_for(draft, "mail") == draft[1].message && error_for(draft, "none") == "")
+    assert(min_length("code", "\u{1F469}\u{200D}\u{1F680}abc", 4u64, "the code").message == "")
+    for good in ["a@b.co", " first.last+tag@mail.example.com ", "ü@example.org"] { assert(email("m", good).message == "") }
+    for bad in ["", "a", "a@b", "@b.co", "a@.co", "a@b.", "a b@c.de", "a@b@c.de", "a@b..de"] { assert(email("m", bad).message != "") }
+
+    let fx = Effects.new<str>()
+    assert(!submit_or_show(mut fx, draft))
+    let kinds: Vec<u32> = Vec.new()
+    for c in fx.cmds { kinds.push(c.kind) }
+    assert(kinds.len() == 2u64 && kinds[1] == UI_FX_ANNOUNCE && fx.cmds[0].a.contains("name") && fx.cmds[1].a == "Enter a name.")
+    let fine = Effects.new<str>()
+    assert(submit_or_show(mut fine, [required("name", "Ada", "a name")]) && fine.cmds.len() == 0u64)
+}
+
+/// A sheet that is asked to close, and what it sends.
+priv fn rich_sheet_sends(dirty: bool, policy: UiDirtyPolicy, attempt: bool) -> (str, bool) {
+    let inp = UiFrameInputs.empty()
+    inp.sheet_dismiss_attempt = attempt
+    inp.sheet_dismissed = !attempt
+    let app = App.new<str>(move inp)
+    let asks = false
+    app.sheet("edit", "Edit") { sh =>
+        sh.dirty(dirty, policy)
+        sh.discard("discard")
+        sh.on_dismiss_prevented("held")
+        asks = sh.discard_prompt_needed
+        assert(!sh.plan.has_confirm && sh.plan.cancel_id == "")
+    }
+    let sent = ""
+    for m in app.emitted { sent = "${sent}${m}" }
+    (sent, asks)
+}
+
+@tag("vm")
+test "R3P5 sheet: closing sends discard, asks first, or says why it can't" {
+    assert(rich_sheet_sends(false, .PreventDismiss, true) == ("discard", false))
+    assert(rich_sheet_sends(true, .AllowDismiss, true) == ("discard", false))
+    assert(rich_sheet_sends(true, .AskDiscard, true) == ("", true))
+    assert(rich_sheet_sends(true, .PreventDismiss, true) == ("held", false))
+    // It is gone already
+    assert(rich_sheet_sends(true, .AskDiscard, false) == ("discard", false))
+}
+
+/// A form with a field, a switch and a calendar. Returns how high its box is.
+priv fn rich_form(mut host: IOSHostState, platform: u32, w: f32, error: str, calendar: bool) -> f32 needs { BkHost } {
+    let inp = UiFrameInputs.empty()
+    inp.platform = platform
+    let app = App.new<str>(move inp)
+    app.page("p", "") { p => p.form { f => f.section("") { s =>
+        let mail = "x"
+        let on = true
+        let when = 0.0f64
+        s.text_field("mail", "Email", mut mail, "")
+        s.field_error("mail", error)
+        s.field_error("nothing", "Not shown")
+        s.switch("on", "Newsletter", mut on)
+        if calendar { s.date_picker_calendar("day", "Day", mut when) } else { s.date_picker("day", "Day", mut when) }
+    } } }
+    let page = app.plan.destinations[0].root_page.clone()
+    let rt = UiWindowRuntime.new("Form", "dev.bloodkit.test.form")
+    rt.platform = platform
+    host.platform = platform
+    ctx_begin_frame(mut host.ctx, host.win.handle, w, 874.0, 2.0, true, 0.0, host.win.prefs)
+    if platform == PLATFORM_IOS { let _ = ui_ios_draw_page_surface(mut rt, mut host, page, false) }
+    else { let _ = ui_mac_draw_page(mut rt, mut host.ctx, host.win.handle, Rect.new(0.0, 0.0, w, 874.0), page, false, false, 0.0) }
+    form_card_h(host.ctx, if platform == PLATFORM_IOS { w - 32.0 } else { fmin_f32(w - 40.0, MAC_FORM_MAX_W) })
+}
+
+priv fn rich_field(ctx: RenderContext) -> Rect {
+    for h in ctx.hit_regions { if h.role == AX_ROLE_TEXT_FIELD { return h.rect } }
+    assert(false)
+    Rect.zero()
+}
+
+@tag("metal")
+test "R3P5 field error: a red line under its own control, which stays where it was" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        defer { window_destroy(host.win) }
+        for platform in [PLATFORM_IOS, PLATFORM_MACOS] {
+            let plain_h = rich_form(mut host, platform, 402.0, "", false)
+            let red = ios_system_colors(mut host.ctx).red
+            let field_y = rich_field(host.ctx).y
+            assert(form_text_box(host.ctx, red, 10000u64).glyphs == 0u64)
+            let message = "Enter an email address like name@example.com."
+            let one_h = rich_form(mut host, platform, 402.0, message, false)
+            let line = form_text_box(host.ctx, red, 10000u64)
+            let field = rich_field(host.ctx)
+            assert(field.y == field_y && line.y0 >= field.y + field.h * 0.5 + 6.0 && line.y1 <= host.ctx.native_controls_pending[0].rect.y)
+            assert(line.glyphs == form_letters(message) && line.x0 >= 20.0 && line.x1 <= 382.0)
+            assert(plain_h > 0.0 && one_h > plain_h + 12.0 && one_h < plain_h + 26.0)
+            // A long one wraps, and the box grows with it
+            let long = "${message} It has to be one that you can read, as the receipt is sent there."
+            let more_h = rich_form(mut host, platform, 402.0, long, false)
+            let lines = form_text_box(host.ctx, red, 10000u64)
+            assert(more_h > one_h + 10.0 && lines.glyphs == form_letters(long) && lines.x1 <= 382.0 && lines.y1 - lines.y0 > line.y1 - line.y0 + 10.0)
+        }
+    }
+}
+
+@tag("metal")
+test "R3P5 calendar: a whole month has the room it needs" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        defer { window_destroy(host.win) }
+        for (platform, month_h) in [(PLATFORM_IOS, UI_IOS_CALENDAR_H), (PLATFORM_MACOS, MAC_CALENDAR_H)] {
+            let field_h = rich_form(mut host, platform, 402.0, "", false)
+            let calendar_h = rich_form(mut host, platform, 402.0, "", true)
+            assert(field_h > 0.0 && calendar_h - field_h > month_h - 60.0 && calendar_h - field_h < month_h + 40.0)
+        }
+    }
+}
+
+@tag("metal")
+test "R3P5 craft defaults: forms stop at 744 points in the middle, and digits have one width" {
+    provide { BkHost, std.sys.Host } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Form", 440.0, 874.0)))
+        defer { window_destroy(host.win) }
+        for w in [402.0f32, 784.0, 1280.0, 1800.0] {
+            let _ = rich_form(mut host, PLATFORM_MACOS, w, "", false)
+            let box = Rect.zero()
+            for r in host.ctx.ui_layers[LAYER_BASE_CHROME.to_u64()] { if r.rect.z * 0.5 > box.w && r.rect.z * 0.5 < w - 1.0 && r.rect.w > 60.0 { box = Rect.new(r.rect.x * 0.5, r.rect.y * 0.5, r.rect.z * 0.5, r.rect.w * 0.5) } }
+            assert((box.w - fmin_f32(w - 40.0, 744.0)).abs() < 1.5 && (rect_center_x(box) - w * 0.5).abs() < 1.0)
+        }
+        assert(ctx_value_font("12:34") == FONT_TABULAR && ctx_value_font("Monday") != FONT_TABULAR)
+        let a = ctx_measure_text_style(mut host.ctx, "11:11", 13.0, 400u32, ctx_value_font("11:11")).w
+        assert((a - ctx_measure_text_style(mut host.ctx, "00:00", 13.0, 400u32, ctx_value_font("00:00")).w).abs() < 0.01)
+        let st = SplitChromeState.for_os_version(26u32, 232.0, 0.0)
+        assert(st.sidebar_min_w == 225.0 && st.sidebar_max_w == 350.0)
+    }
+}
+
+@tag("metal")
+test "R3P5 craft defaults: the filled button is last, after the search field" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Toolbar", 800.0, 600.0))
+        defer { window_destroy(win) }
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Toolbar", "dev.bloodkit.test.toolbar")
+        let app = App.new<str>(UiFrameInputs.empty())
+        let query = ""
+        app.page("p", "P") { p =>
+            p.toolbar_button("done", "Done", "checkmark", .Primary, "done")
+            p.toolbar_button("share", "Share", "square.and.arrow.up", .Plain, "share")
+            p.search(mut query, "Search")
+        }
+        let page = app.plan.destinations[0].root_page
+        let tb = mac_toolbar_begin(ctx, "P", "")
+        ui_mac_page_toolbar(mut rt, ctx, mut tb, page, false, Color.clear())
+        assert(tb.fb_items.len() == 3u64 && tb.fb_items[0].label == "Share" && tb.fb_items[2].label == "Done")
+        let last = ui_primary_last(page.toolbar.view_of())
+        assert(last.len() == 2u64 && last[0].label == "Share" && last[1].label == "Done")
+    }
+}

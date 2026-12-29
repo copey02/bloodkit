@@ -1,0 +1,218 @@
+/// ThumbHash against its reference implementation (thumbhash.js), and against what a server should never send.
+namespace bloodkit
+
+/// The hash of the project's own page: opaque, 32 x 23.
+priv const THUMB_OFFICIAL: str = "3OcRJYB4d3h/iIeHeEh3eIhw+j3A"
+
+/// Every 37th pixel of what the reference implementation makes of each hash, premultiplied, in hex.
+priv const THUMB_GOLDENS: [(str, u32, u32, str); 3] = [
+    ("3OcRJYB4d3h/iIeHeEh3eIhw+j3A", 32u32, 23u32, "7d899fff8591a9ff919eb8ff929ebbff8a96b2ffa9b6d0ff8d99b2ff9fabbfff96a2b6ff8591a3ff6d7a88ff66727aff434f4eff1d2912ff333f22ff3b4827ff3d4924ff28340bff3e4a1bff505c29ff"),
+    ("YJqGPQw7sFlslqhFafSE+Q6oJ1h2iHB2Rw==", 32u32, 32u32, "00000000000000002e20244f383f437c6d8065bf818340aa474012539c3f36b1af6771ff797487ff7e968bffb6bc74ffab9635c3982b22a9c0464afb874c60ff705e63ffa08555ffdd9c2bffa26605a7cb2a23cccf404bffa44a54ffb16547f8aa5e1bb3130a00130000000059131359"),
+    ("2IqDBQQnxnj0JoLYdM3P8ahpuDeHiHdwZw==", 32u32, 32u32, "1401031562070e687c0b13874a090b536d10117c82151596560f0e649f0a17a8a60d18b2320508371c04041f7c13148e941818aba80b18b2a80d19b53c06094100000000520c0d5e991a18b28417159b920e169f961117a6510b0d5c651110758718169e450d0b522c05073188111598"),
+]
+
+priv fn thumb_digit(c: u8) -> i32 { if c >= 97u8 { (c - 87u8).to_i32() } else { (c - 48u8).to_i32() } }
+
+@tag("vm")
+test "R3P5 thumbhash: every sampled pixel is the reference implementation's" {
+    for (hash, w, h, hex) in THUMB_GOLDENS {
+        let .Some(img) = thumbhash_decode(hash) else { assert(false); return }
+        assert(img.w == w && img.h == h && img.rgba.len() == (w * h * 4u32).to_u64())
+        let at = 0u64
+        let px = 0u64
+        while px < (w * h).to_u64() {
+            for c in 0..4u64 {
+                let want = thumb_digit(hex.byte(at)) * 16i32 + thumb_digit(hex.byte(at + 1u64))
+                // One step apart is the rounding of 32 bits against 64
+                assert((img.rgba[px * 4u64 + c].to_i32() - want).abs() <= 1i32)
+                at = at + 2u64
+            }
+            px = px + 37u64
+        }
+        assert(at == hex.len())
+        // No colour is brighter than its alpha
+        for i in 0..img.rgba.len() / 4u64 { for c in 0..3u64 { assert(img.rgba[i * 4u64 + c] <= img.rgba[i * 4u64 + 3u64]) } }
+    }
+}
+
+@tag("vm")
+test "R3P5 thumbhash: the average and the shape come from the header" {
+    let .Some(img) = thumbhash_decode(THUMB_OFFICIAL) else { assert(false); return }
+    let .Some(avg) = thumbhash_average(THUMB_OFFICIAL) else { assert(false); return }
+    assert(avg.r == img.avg.r && avg.g == img.avg.g && avg.b == img.avg.b && avg.a == 1.0)
+    assert((thumbhash_aspect(THUMB_OFFICIAL) - 1.4).abs() < 0.001)
+    // The header's average is that of the pixels
+    let sum = [0.0f32, 0.0, 0.0]
+    for i in 0..img.rgba.len() / 4u64 { for c in 0..3u64 { sum[c] = sum[c] + img.rgba[i * 4u64 + c].to_f32() / 255.0 } }
+    let n = (img.w * img.h).to_f32()
+    assert((sum[0] / n - avg.r).abs() < 0.02 && (sum[1] / n - avg.g).abs() < 0.02 && (sum[2] / n - avg.b).abs() < 0.02)
+}
+
+@tag("vm")
+test "R3P5 thumbhash: what isn't one gives nothing" {
+    let long = "A"
+    while long.len() < 4096u64 { long = "${long}${long}" }
+    for bad in [
+        "", "A", "3Oc=", "3OcRJYA=", "not a hash at all!", "3OcRJYB4d3h/iIeHeEh3eIhw+j3\u{e9}",
+        // Letters of another alphabet, padding in the middle, and one letter too many
+        "3OcRJYB4d3h_iIeHeEh3eIhw-j3A", "3OcR=YB4d3h/iIeHeEh3eIhw+j3A", "3OcRJYB4d3h/iIeHeEh3eIhw+j3AB",
+        // Cut off, with alpha but no byte for it, and without a height
+        "3OcRJYB4d3h/iIeHeEh3eA==", "AACAAAA=", "3OcRAAB4d3h/iIeHeEh3eIhw+j3A",
+        long,
+    ] {
+        assert(thumbhash_decode(bad) is .None)
+        assert(thumbhash_average(bad) is .None)
+        assert(thumbhash_aspect(bad) == 0.0)
+    }
+    // The same without its padding is one
+    assert(thumbhash_decode("YJqGPQw7sFlslqhFafSE+Q6oJ1h2iHB2Rw") is .Some(_))
+}
+
+@tag("vm")
+test "R3P5 thumbhash: no bytes at all make it read past the end or draw more than 32 pixels" {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let seed = 12345u64
+    let read = 0u64
+    for round in 0..60u64 {
+        let text = ""
+        for _ in 0..(round % 40u64) + 4u64 {
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let k = (seed / 65536u64) % 64u64
+            text = "${text}${letters[k..k + 1u64]}"
+        }
+        if thumbhash_decode(text) is .Some(img) {
+            read = read + 1u64
+            assert(img.w >= 1u32 && img.h >= 1u32 && img.w <= 32u32 && img.h <= 32u32 && (img.w == 32u32 || img.h == 32u32))
+        }
+    }
+    assert(read > 5u64)
+}
+
+test "R3P5 thumbhash metric: how long the official hash takes" {
+    provide { std.sys.Host } {
+        let best = 1000000000u64
+        for _ in 0..200u64 {
+            let t = std.perf.now_ns()
+            let img = thumbhash_decode(THUMB_OFFICIAL)
+            let d = std.perf.now_ns() - t
+            assert(img is .Some(_))
+            if d < best { best = d }
+        }
+        std.sys.Stdio.eprintln("R3P5_METRIC thumbhash_decode_ms=${best.to_f64() / 1000000.0}")
+    }
+}
+
+// ---- In a row ----
+
+priv fn thumb_page(platform: u32, url: str, hash: str, w: f32, h: f32) -> UiPagePlan {
+    let inp = UiFrameInputs.empty()
+    inp.platform = platform
+    let app = App.new<str>(move inp)
+    app.page("albums", "Albums") { p => p.virtual_list("rows", 2u64) { r =>
+        r.id("r${r.index}")
+        r.title("Blue")
+        r.remote_image(url, w, h, hash)
+        r.zoom_source("cover${r.index}", -1.0)
+        r.on_tap("open")
+    } }
+    app.plan.destinations[0].root_page.clone()
+}
+
+/// The pictures and rectangles drawn with this texture or colour, in points.
+priv fn thumb_cards(ctx: RenderContext) -> Vec<Rect> {
+    let out: Vec<Rect> = Vec.new()
+    for l in ctx.card_layers { for c in l { out.push(Rect.new(c.rect.x / ctx.scale, c.rect.y / ctx.scale, c.rect.z / ctx.scale, c.rect.w / ctx.scale)) } }
+    out
+}
+
+@tag("metal")
+test "R3P5 remote image: its place is held, and the preview, the average colour or a symbol is in it until it loads" {
+    provide { BkHost, std.sys.Host } {
+        host_tiled_scroll_set_enabled(false)
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Remote", 402.0, 874.0)))
+        defer { window_destroy(host.win) }
+        for platform in [PLATFORM_IOS, PLATFORM_MACOS] {
+            host.platform = platform
+            // How high a row is does not depend on what is there of its picture
+            let row_h: f32 = 0.0
+            for (what, url, hash) in [("preview", "/nowhere/cover.png", THUMB_OFFICIAL), ("symbol", "/nowhere/cover.png", "junk"), ("symbol", "", "")] {
+                let rt = UiWindowRuntime.new("Remote", "dev.bloodkit.test.remote")
+                rt.platform = platform
+                let page = thumb_page(platform, url, hash, 70.0, 0.0)
+                let row = page.collections[0].sections[0].rows[0]
+                assert(row.image_size == 70.0 && row.image_box_w == 70.0)
+                assert((row.image_box_h - if what == "preview" { 50.0 } else { 70.0 }).abs() < 0.01)
+                for _ in 0..2u64 {
+                    ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 2.0, true, 0.0, host.win.prefs)
+                    if platform == PLATFORM_IOS { let _ = ui_ios_draw_page_surface(mut rt, mut host, page, false) }
+                    else { let _ = ui_mac_draw_page(mut rt, mut host.ctx, host.win.handle, Rect.new(0.0, 0.0, 402.0, 874.0), page, false, false, 0.0) }
+                }
+                let cards = thumb_cards(host.ctx)
+                if what == "preview" {
+                    assert(cards.len() == 2u64)
+                    for c in cards { assert((c.w - 70.0).abs() < 0.6 && (c.h - 50.0).abs() < 0.6) }
+                } else { assert(cards.len() == 0u64) }
+                let h: f32 = 0.0
+                for hit in host.ctx.hit_regions { if hit.id.ends_with("r0") { h = hit.rect.h } }
+                assert(h >= 70.0 && (row_h == 0.0 || h == row_h))
+                row_h = h
+            }
+        }
+        // Each hash is decoded once, the unreadable one too, and rows share it
+        assert(host.ctx.thumbs.len() == 2u64)
+        let official = ui_thumb(mut host.ctx, THUMB_OFFICIAL)
+        assert(host.ctx.thumbs[official].tex_id != 0u32)
+
+        // A GPU that takes no texture gets the average colour
+        texture_release_id(host.win.handle, host.ctx.thumbs[official].tex_id)
+        host.ctx.thumbs[official].tex_id = 0u32
+        ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 2.0, true, 0.0, host.win.prefs)
+        assert(ui_draw_thumb(mut host.ctx, LAYER_BASE_CHROME, Rect.new(10.0, 10.0, 70.0, 50.0), 6.0, THUMB_OFFICIAL))
+        let solid = host.ctx.ui_layers[LAYER_BASE_CHROME.to_u64()]
+        assert(solid.len() == 1u64 && (solid[0].fill_color.x - host.ctx.thumbs[official].avg.r).abs() < 0.01)
+        assert(!ui_draw_thumb(mut host.ctx, LAYER_BASE_CHROME, Rect.new(10.0, 10.0, 70.0, 50.0), 6.0, "junk"))
+        // No more than 128 are kept, and the one in use is not the one that goes
+        for i in 0..200u64 { let _ = ui_thumb(mut host.ctx, "junk${i}"); let _ = ui_thumb(mut host.ctx, THUMB_OFFICIAL) }
+        assert(host.ctx.thumbs.len() == CTX_THUMBS_MAX)
+        assert(host.ctx.thumbs[ui_thumb(mut host.ctx, THUMB_OFFICIAL)].w == 32.0)
+    }
+}
+
+@tag("metal")
+test "R3P5 zoom: a pushed page grows out of its row's picture, where that was last seen" {
+    provide { BkHost, std.sys.Host } {
+        for tiled in [false, true] {
+            host_tiled_scroll_set_enabled(tiled)
+            let host = IOSHostState.from_window(window_create(WindowConfig.headless("Zoom", 402.0, 874.0)))
+            defer { window_destroy(host.win) }
+            host.platform = PLATFORM_IOS
+            let rt = UiWindowRuntime.new("Zoom", "dev.bloodkit.test.zoom")
+            rt.platform = PLATFORM_IOS
+            let page = thumb_page(PLATFORM_IOS, "", THUMB_OFFICIAL, 56.0, 40.0)
+            for _ in 0..3u64 {
+                ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 2.0, true, 0.0, host.win.prefs)
+                host.ctx.is_ios_platform = true
+                let _ = ui_ios_draw_page_surface(mut rt, mut host, page, false)
+            }
+            // Only what the last frame had
+            assert(host.ctx.zoom_sources.len() == 2u64)
+            let row = Rect.zero()
+            for hit in host.ctx.hit_regions { if hit.id.ends_with("r1") { row = hit.rect } }
+            let from = host.ctx.zoom_sources[1].rect
+            assert(row.h > 0.0 && from.w == 56.0 && from.h == 40.0 && host.ctx.zoom_sources[1].radius == 6.0)
+            assert(from.x == row.x + IOS_ROW_PICTURE_X && (rect_center_y(from) - rect_center_y(row)).abs() < 0.6)
+
+            let hb = HostedBarsBuilder.new()
+            let pushed = page.clone()
+            for (id, zooms) in [("cover1", true), ("elsewhere", false), ("", false)] {
+                pushed.zoom_from = id.clone()
+                hosted_bars_push_level(mut hb, "Blue", "", "", HNAV_LARGE_NEVER)
+                ui_ios_zoom_level(mut hb, host.ctx, pushed)
+                let level = hb.levels[hb.levels.len() - 1u64]
+                assert(((level.pad & HNAV_LV_ZOOM) != 0u32) == zooms)
+                if zooms { assert(level.zoom_source_id == fnv1a_u32("cover1") && level.zoom_x == from.x && level.zoom_y == from.y && level.zoom_w == 56.0 && level.zoom_corner_radius == 6.0) }
+            }
+        }
+        host_tiled_scroll_set_enabled(false)
+    }
+}

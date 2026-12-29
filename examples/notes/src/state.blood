@@ -81,6 +81,29 @@ pub struct Win {
     pub shown_selected_ids: Option<std.Set<str>>
     pub path: bloodkit.NavPath
     pub draft: Option<EditDraft>
+    // What each list shows, kept until an item, the search, the filter or the sort changes.
+    pub rows: bloodkit.Derived<NoteQuery, NoteRows>
+    pub fav_rows: bloodkit.Derived<NoteQuery, NoteRows>
+}
+
+/// Everything a list's rows depend on.
+@derive(Eq)
+pub struct NoteQuery {
+    pub items_revision: u64
+    pub count: u64
+    pub store_revision: u64
+    pub search: str
+    pub favorites_only: bool
+    pub sort_col: str
+    pub sort_asc: bool
+}
+
+/// The matching items as indices into `Data.items`, in display order.
+pub struct NoteRows {
+    pub pinned: Vec<u64>
+    pub others: Vec<u64>
+    pub index_of: std.Map<u64, u64>   // a matching item's ID to its index
+    pub favorites: u32                // of all items, matching or not
 }
 
 pub enum Change {
@@ -221,7 +244,13 @@ pub fn init_win() -> Win {
         shown_selected_ids: .None,
         path: bloodkit.NavPath.new(),
         draft: .None,
+        rows: bloodkit.Derived.new(no_rows()),
+        fav_rows: bloodkit.Derived.new(no_rows()),
     }
+}
+
+priv fn no_rows() -> NoteRows {
+    NoteRows { pinned: Vec.new(), others: Vec.new(), index_of: std.Map.new(), favorites: 0u32 }
 }
 
 pub fn draft_is_dirty(d: EditDraft) -> bool {
@@ -241,10 +270,13 @@ pub fn find_item_idx(data: Data, id: u64) -> i64 {
 }
 
 pub fn find_item_idx_by_row_id(data: Data, row_id: str) -> i64 {
-    for i in 0..data.items.len() {
-        if item_row_id(data.items[i].id) == row_id { return i.to_i64() }
-    }
-    -1i64
+    if item_id_of(row_id) is .Some(id) { find_item_idx(data, id) } else { -1i64 }
+}
+
+/// The inverse of `item_row_id`.
+priv fn item_id_of(row_id: str) -> Option<u64> {
+    if !row_id.starts_with("item_") { return .None }
+    try { .Some(std.num.parse_u64(row_id[5u64..row_id.len()])?) } catch { _ => .None }
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -271,16 +303,6 @@ priv fn str_contains(hay: str, needle: str) -> bool {
     false
 }
 
-priv fn str_lt(a: str, b: str) -> bool {
-    let ab = std.bytes.of_str(a)
-    let bb = std.bytes.of_str(b)
-    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
-    for i in 0..n {
-        if ab[i] != bb[i] { return ab[i] < bb[i] }
-    }
-    ab.len() < bb.len()
-}
-
 priv fn matches_item(it: NoteItem, q: str, favorites_only: bool) -> bool {
     if favorites_only && !it.favorite { return false }
     q.len() == 0u64 || str_contains(ascii_lower(it.title), q)
@@ -289,57 +311,55 @@ priv fn matches_item(it: NoteItem, q: str, favorites_only: bool) -> bool {
 }
 
 // Include matching selections outside the viewport.
-priv fn visible_selected_ids(data: Data, win: Win) -> std.Set<str> {
+priv fn visible_selected_ids(data: Data, mut win: Win) -> std.Set<str> {
     let visible: std.Set<str> = std.Set.new()
     if win.selected.is_empty() || (win.tab != "items" && win.tab != "favorites") { return visible }
-    let selected: std.Set<str> = std.Set.new()
-    for i in 0..win.selected.items.len() { let _ = selected.insert(win.selected.items[i].clone()) }
-    let q = ascii_lower(win.search)
-    let only_fav = data.favorites_only || win.tab == "favorites"
-    for i in 0..data.items.len() {
-        let id = item_row_id(data.items[i].id)
-        if selected.contains(id) && matches_item(data.items[i], q, only_fav) {
-            let _ = visible.insert(id)
+    let fav_tab = win.tab == "favorites"
+    ensure_rows(data, mut win, fav_tab)
+    for rid in win.selected.items {
+        if item_id_of(rid) is .Some(id) {
+            let shown = if fav_tab { win.fav_rows.val.index_of.contains(id) } else { win.rows.val.index_of.contains(id) }
+            if shown { let _ = visible.insert(rid.clone()) }
         }
     }
     visible
 }
 
-/// Returns filtered and sorted item indices (`want_pinned`: `0` = unpinned, `1` = pinned, `2` = all).
-pub fn visible_indices(data: Data, search: str, fav_tab: bool, want_pinned: u32) -> Vec<u64> {
-    let q = ascii_lower(search)
-    let out: Vec<u64> = Vec.new()
-    for i in 0..data.items.len() {
-        let it = data.items[i].clone()
-        if want_pinned == 1u32 && !it.favorite { continue }
-        if want_pinned == 0u32 && it.favorite { continue }
-        if matches_item(it, q, data.favorites_only || fav_tab) { out.push(i) }
+/// Brings one list's rows up to date. Drawing again without a change compares the query and nothing more.
+pub fn ensure_rows(data: Data, mut win: Win, fav_tab: bool) {
+    let q = NoteQuery {
+        items_revision: data.items_revision, count: data.items.len(), store_revision: data.store_revision, search: ascii_lower(win.search),
+        favorites_only: data.favorites_only || fav_tab, sort_col: data.sort_col.clone(), sort_asc: data.sort_asc,
     }
-    // Insertion sort by active sort column
-    for i in 1..out.len() {
-        let key_idx = out[i]
-        let j = i
-        while j > 0u64 {
-            let a = data.items[out[j - 1u64]].clone()
-            let b = data.items[key_idx].clone()
-            let swap = if data.sort_col == "Priority" {
-                if data.sort_asc { b.priority < a.priority } else { b.priority > a.priority }
-            } else if data.sort_col == "Category" {
-                let ca = category_name(a.category)
-                let cb = category_name(b.category)
-                if data.sort_asc { str_lt(cb, ca) } else { str_lt(ca, cb) }
-            } else {
-                let ta = ascii_lower(a.title)
-                let tb = ascii_lower(b.title)
-                if data.sort_asc { str_lt(tb, ta) } else { str_lt(ta, tb) }
-            }
-            if !swap { break }
-            out[j] = out[j - 1u64]
-            j = j - 1u64
-        }
-        out[j] = key_idx
+    let _ = if fav_tab { win.fav_rows.ensure(q) { q => note_rows(data.items, q) } }
+        else { win.rows.ensure(q) { q => note_rows(data.items, q) } }
+}
+
+/// Filters and sorts once, then splits the pinned items from the rest.
+pub fn note_rows(items: Vec<NoteItem>, q: NoteQuery) -> NoteRows {
+    let rows = no_rows()
+    let order: Vec<u64> = Vec.new()
+    for i in 0..items.len() {
+        if items[i].favorite { rows.favorites = rows.favorites + 1u32 }
+        if matches_item(items[i], q.search, q.favorites_only) { order.push(i); rows.index_of.insert(items[i].id, i) }
     }
-    out
+    // Lowercase titles once, not in every comparison.
+    let by_priority = q.sort_col == "Priority"
+    let keys: Vec<str> = Vec.with_capacity(if by_priority { 0u64 } else { items.len() })
+    if !by_priority {
+        for it in items { keys.push(if q.sort_col == "Category" { category_name(it.category) } else { ascii_lower(it.title) }) }
+    }
+    order.sort_by() { a, b =>
+        let c = if by_priority { priority_cmp(items[a].priority, items[b].priority) } else { std.text.cmp(keys[a], keys[b]) }
+        // Equal items keep their stored order in both directions.
+        if c == .Equal { a.cmp(b) } else if q.sort_asc { c } else if c == .Less { .Greater } else { .Less }
+    }
+    for i in order { if items[i].favorite { rows.pinned.push(i) } else { rows.others.push(i) } }
+    rows
+}
+
+priv fn priority_cmp(a: f32, b: f32) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
 // Leave a valid next ID after allocating the entire batch.
@@ -393,9 +413,11 @@ priv fn reconcile_selection(data: Data, mut win: Win) {
     // Only a deletion or store replacement can make another window's selected IDs stale.
     if win.seen_revision != data.items_revision {
         win.seen_revision = data.items_revision
-        let ids = win.selected.ids()
-        for i in 0..ids.len() {
-            if find_item_idx_by_row_id(data, ids[i]) < 0i64 { win.selected.remove(ids[i]) }
+        let live = std.Set.with_capacity<u64>(data.items.len())
+        for it in data.items { let _ = live.insert(it.id) }
+        let ids = std.mem.take(mut win.selected.items)
+        for rid in move ids {
+            if item_id_of(rid) is .Some(id) && live.contains(id) { win.selected.items.push(rid) }
         }
         repair_anchor(mut win.selected)
     }

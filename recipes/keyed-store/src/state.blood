@@ -6,7 +6,7 @@ pub struct Entry { pub id: u64, pub text: str, pub done: bool }
 pub struct Store { pub next_id: u64, pub items: Vec<Entry> }
 pub struct Data { pub next_id: u64, pub items: Vec<Entry>, pub status: str, pub error: str, pub started: bool }
 pub struct Win { pub selected: bloodkit.SelectionSet }
-pub enum Msg { Start, Loaded(bloodkit.DataLoadResult), Saved(bloodkit.DataSaveResult), Add, Toggle(u64), Retry }
+pub enum Msg { Start, Loaded(bloodkit.DataLoadResult), Saved(bloodkit.DataSaveResult), Add, Toggle(u64), Retry, RetrySave }
 
 pub fn init_data() -> Data { Data { next_id: 1u64, items: Vec.new(), status: "idle", error: "", started: false } }
 pub fn init_win() -> Win { Win { selected: bloodkit.SelectionSet.new() } }
@@ -18,6 +18,9 @@ priv fn decode(text: str) -> Option<Store> {
         .Some(parsed)
     } catch { std.json.Bad { .. } => .None }
 }
+
+/// Only a store that was read may be changed: saving over a corrupt or unread file would lose what is in it.
+pub fn ready(data: Data) -> bool { data.status == "ready" }
 
 priv fn seed() -> Vec<Entry> { let v: Vec<Entry> = Vec.new(); v.push(Entry { id: 1u64, text: "Welcome", done: false }); v }
 priv fn save(data: Data, mut fx: bloodkit.Effects<Msg>) { fx.save_data("store", "store.json", std.json.encode(Store { next_id: data.next_id, items: data.items.clone() })) }
@@ -33,11 +36,12 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
             .Error => { data.status = "error"; data.error = res.error.clone() },
         },
         .Saved(res) => if res.ok { data.status = "ready" } else { data.status = "save_error"; data.error = res.error.clone() },
-        .Add => { let id = data.next_id; data.next_id = id + 1u64; data.items.push(Entry { id: id, text: "Item ${id}", done: false }); save(data, mut fx) },
-        .Toggle(id) => {
+        .Add => if ready(data) { let id = data.next_id; data.next_id = id + 1u64; data.items.push(Entry { id: id, text: "Item ${id}", done: false }); save(data, mut fx) },
+        .Toggle(id) => if ready(data) {
             for i in 0..data.items.len() { if data.items[i].id == id { data.items[i].done = !data.items[i].done } }
             save(data, mut fx)
         },
+        .RetrySave => save(data, mut fx),   // the changes are still in memory; loading again would drop them
         .Retry => { data.status = "loading"; data.error = ""; fx.load_data("store", "store.json") },
     }
 }
