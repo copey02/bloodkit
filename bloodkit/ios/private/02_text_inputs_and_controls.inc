@@ -207,7 +207,11 @@ extern void bk_ios_track_paste_temp_dir(NSString *dir);
 - (void)bkUpdateScrollEnabled;
 @end
 
-@implementation BKIOSHostedTextView
+@implementation BKIOSHostedTextView {
+    uint32_t _bkListKeyTaken; // the last list key sent, when, and whether a key command brought it
+    CFTimeInterval _bkListKeyAt;
+    BOOL _bkListKeyCommanded;
+}
 - (instancetype)initWithFrame:(CGRect)frame textContainer:(NSTextContainer *)textContainer {
     self = [super initWithFrame:frame textContainer:textContainer];
     if (!self) return nil;
@@ -261,12 +265,47 @@ extern void bk_ios_track_paste_temp_dir(NSString *dir);
         [d bkSubmitHostedTextView:self alternate:(shift && self.bkAlternateReturn)];
     }
 }
+/// UIKit may report one key both as a press and as a key command. Only the first counts, while a held key, which repeats
+/// as a command, counts each time.
+- (void)bkTakeListKey:(uint32_t)key commanded:(BOOL)commanded {
+    id<UITextViewDelegate> d = self.delegate;
+    if (![d respondsToSelector:@selector(bkListKey:field:)]) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    BOOL again = key == _bkListKeyTaken && commanded != _bkListKeyCommanded && now - _bkListKeyAt < 0.05;
+    if (again) { _bkListKeyTaken = 0u; return; }
+    _bkListKeyTaken = key;
+    _bkListKeyAt = now;
+    _bkListKeyCommanded = commanded;
+    [(id<BKIOSHostedEscapeDelegate>)d bkListKey:key field:_bkFieldId];
+}
+- (void)bkListKeyCommand:(UIKeyCommand *)command {
+    NSString *input = command.input;
+    uint32_t key = [input isEqualToString:UIKeyInputUpArrow] ? BK_IME_CMD_UP
+        : [input isEqualToString:UIKeyInputDownArrow]        ? BK_IME_CMD_DOWN
+        : [input isEqualToString:UIKeyInputEscape]           ? BK_IME_CMD_ESCAPE
+        : [input isEqualToString:@"\t"]                      ? BK_IME_CMD_TAB
+                                                             : BK_IME_CMD_NEWLINE;
+    if (_bkLists) [self bkTakeListKey:key commanded:YES];
+}
+/// Text views keep the arrows, Tab and Return to themselves unless a key command asks to come first.
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    NSArray<UIKeyCommand *> *own = [super keyCommands];
+    if (!_bkLists || self.markedTextRange) return own;
+    NSMutableArray<UIKeyCommand *> *all = [NSMutableArray array];
+    for (NSString *input in @[UIKeyInputUpArrow, UIKeyInputDownArrow, UIKeyInputEscape, @"\t", @"\r"]) {
+        UIKeyCommand *c = [UIKeyCommand keyCommandWithInput:input modifierFlags:0 action:@selector(bkListKeyCommand:)];
+        c.wantsPriorityOverSystemBehavior = YES;
+        [all addObject:c];
+    }
+    if (own) [all addObjectsFromArray:own];
+    return all;
+}
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     id<UITextViewDelegate> d = self.delegate;
-    if (_bkLists && !self.markedTextRange && [d respondsToSelector:@selector(bkListKey:field:)]) {
+    if (_bkLists && !self.markedTextRange) {
         for (UIPress *press in presses) {
             uint32_t key = bk_list_key(press.key);
-            if (key) { [(id<BKIOSHostedEscapeDelegate>)d bkListKey:key field:_bkFieldId]; return; }
+            if (key) { [self bkTakeListKey:key commanded:NO]; return; }
         }
     }
     if (_bkEscapes && !self.markedTextRange && bk_presses_escape(presses) && [d respondsToSelector:@selector(bkHostedFieldEscaped)]) {

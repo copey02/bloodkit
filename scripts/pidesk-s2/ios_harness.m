@@ -192,6 +192,30 @@ static void testLists(void) {
         key(note, [k[0] integerValue], 0);
         check(says([NSString stringWithFormat:@"last=key:%@ ", k[1]]), [NSString stringWithFormat:@"with_lists: %@ goes to the page", k[1]]);
     }
+    // UIKit asks the area itself for its key commands: those that come before its own arrows, Tab and Return
+    __block NSArray<UIKeyCommand *> *first;
+    step(0.0, ^{ first = [note.keyCommands filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(UIKeyCommand *c, NSDictionary *b) { (void)b; return c.wantsPriorityOverSystemBehavior && c.modifierFlags == 0; }]]; });
+    NSDictionary *inputs = @{UIKeyInputUpArrow : @"up", UIKeyInputDownArrow : @"down", @"\r" : @"return", @"\t" : @"tab", UIKeyInputEscape : @"escape"};
+    check(first.count == inputs.count, @"with_lists: key commands for the five keys come before the text's own");
+    for (UIKeyCommand *c in first) {
+        command("other");
+        step(0.0, ^{ [UIApplication.sharedApplication sendAction:c.action to:note from:c forEvent:nil]; });
+        check(inputs[c.input] && says([NSString stringWithFormat:@"last=key:%@ ", inputs[c.input]]), [NSString stringWithFormat:@"with_lists: the command for %@ goes to the page", inputs[c.input]]);
+    }
+    step(0.1, ^{});
+    int sent = count(title());
+    key(note, UIKeyboardHIDUsageKeyboardDownArrow, 0);
+    step(0.1, ^{});
+    int each = count(title()) - sent;
+    step(0.0, ^{
+        TestPress *p = [TestPress new];
+        p.testKey = [TestKey new];
+        p.testKey.code = UIKeyboardHIDUsageKeyboardDownArrow;
+        [note pressesBegan:[NSSet setWithObject:p] withEvent:nil];
+        for (UIKeyCommand *c in first) if ([c.input isEqualToString:UIKeyInputDownArrow]) [UIApplication.sharedApplication sendAction:c.action to:note from:c forEvent:nil];
+    });
+    step(0.1, ^{});
+    check(each > 0 && count(title()) - sent == 2 * each, [NSString stringWithFormat:@"with_lists: a key that comes both ways counts once (%d, %d)", each, count(title()) - sent]);
     command("other");
     step(0.0, ^{ check(![note.delegate textView:note shouldChangeTextInRange:note.selectedRange replacementText:@"\n"], @"with_lists: the screen's Return isn't typed"); });
     check(says(@"last=key:return") && says(@"@anna]"), @"with_lists: it goes to the page");
@@ -201,6 +225,11 @@ static void testLists(void) {
     check(says(@"@anna||]"), @"with_lists: Option+Return too");
     step(0.0, ^{ [note deleteBackward]; [note deleteBackward]; });
     command("lists");
+    step(0.0, ^{
+        BOOL none = YES;
+        for (UIKeyCommand *c in note.keyCommands) none = none && ![c.input isEqualToString:UIKeyInputUpArrow];
+        check(none, @"without a list the arrows are the text's");
+    });
     step(0.0, ^{ check([note.delegate textView:note shouldChangeTextInRange:note.selectedRange replacementText:@"\n"], @"without a list Return breaks the line"); });
 }
 
