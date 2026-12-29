@@ -584,6 +584,15 @@ the last hover. To test an exact rendered frame, pass its `ctx.hit_regions` as t
 | `TextAreaOptions.docked` / `.with_docked(on)` | Mac: a text area over a list, such as a composer, stays outside the list's scroll view, and focusing it leaves the list where it is |
 | `NTF_DOCKED` | The same for a `NativeTextField` you sync yourself: add it to `flags` |
 
+**Driving the real app.** While `bk dev` runs, `./bin/bk a11y` lists what is on screen and `./bin/bk act` works it by ref, by ID, or
+by a label that only one control has. On the Mac that includes the native sidebar (`today`, `work`, `nav/pinned`) and toolbar
+(your button IDs, `toggle_sidebar`, `toggle_inspector`, and `<tabs id>/<tab>` for `p.tabs`), `click` and `drag` are real mouse events, and
+`--record OUT.png` shows each frame that the action changed. What people have typed comes back after each save, except in
+password and secret fields. See [TESTING.md](TESTING.md#drive-a-running-app).
+
+**Scenes.** `bk look --scene NAME` sets `BK_LOOK_SCENE`. To show the same data each time without a server, let the one function that
+makes your URL return a `file:` URL in a scene: `./bin/bk recipe show scene-fixtures`. `fx.net_get` reads it like any other answer.
+
 ## Capability Matrix
 
 | Declarative | Escape hatch | Not built in |
@@ -688,7 +697,7 @@ pub fn bk_app_work(worker_box: u64) {
 
 **Upgrading BloodKit:** `./bin/bk upgrade --from ../bloodkit` merges a newer BloodKit into the app's copy, runs `bk check`, and takes everything back if that fails. Where you and BloodKit changed the same lines, it stops with `<<<<<<< local` and `>>>>>>> upstream` in those files. Edit them, then run `./bin/bk upgrade --continue`; later upgrades go on merging those files. `./bin/bk upgrade --abort` brings back every file as it was. `--keep-local PATH` keeps your version now and later, and `--take-upstream PATH` takes BloodKit's where they conflict.
 
-**Trying a BloodKit change:** `./bin/bk dev ios --bloodkit ../bloodkit` builds the app with the BloodKit clone in that folder. `run`, `look` and `build` take it too, `archive` refuses it. The build happens in a copy under `build/`, so `package.blood` and `package.lock` stay as they are.
+**Trying a BloodKit change:** `./bin/bk dev ios --bloodkit ../bloodkit` builds the app with the BloodKit clone in that folder. `run`, `look`, `build` and `audit` take it too, `archive` refuses it. The build happens in a copy under `build/`, so `package.blood` and `package.lock` stay as they are.
 
 **BloodKit from Git:** such an app has no `bin/bk` and no `scripts/`. Run the `bk` of a clone from inside the app: `../bloodkit/bin/bk dev ios`. It builds with the revision in `package.lock`.
 
