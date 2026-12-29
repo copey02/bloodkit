@@ -175,6 +175,9 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 # New apps from `bk new`: verify, audit, ship, warm up, upgrade and scorecard. Boots a simulator, opens no window
 python3 scripts/test-r4-p1-toolchain.py
 
+# A new app with an accent, background audio and the SQLite recipe: audit, scorecard and lint. Builds for Mac and iOS
+python3 scripts/test-gauntlet-p0-cli.py
+
 # Typed lists, stacks, the stress audit and its time budget, API docs and recipes, on the VM
 ./scripts/test-r4-p2-docs-ergonomics-audit.sh               # --no-recipes leaves out scripts/test-recipes.py
 

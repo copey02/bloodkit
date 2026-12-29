@@ -8,6 +8,7 @@ Use the compiler pinned in workspace.blood. Add ~/.blood/bin and /opt/homebrew/b
 
 - `./bin/bk doctor` checks the toolchain and simulators (`--fix` repairs what it can); `./bin/bk warmup` builds the host caches and boots a simulator so the first build is quick.
 - `./bin/bk api` is the member index (`docs/llms.txt`); `./bin/bk api show p.virtual_list Db.tx UiTextLayout` prints signatures, their `///` docs and type fields.
+- `./bin/bk new <Name> <bundle-id> <dir>`, in the BloodKit repository, makes an app. `--accent RRGGBB[,DARK_RRGGBB]` and `--background-audio` set those in its `bk.json`.
 - `./bin/bk recipe list [words]` lists or searches verified idioms; `./bin/bk recipe show <id>` prints one (code only, no tests). In this repo pass `--app examples/rows100k` to dev/look; `examples/notes` is a whole app.
 - `./bin/bk dev mac|ios` reloads on saves. While it runs, `./bin/bk a11y` outlines the screen, `./bin/bk inspect [ID|REF]` gives JSON with bounds, `./bin/bk act tap|type|scroll` drives it without focus.
 - `./bin/bk look mac|ios` makes contact sheets; `./bin/bk audit` finds clipped, overlapping, unnamed, tiny or pale controls without a window (`--stress` adds long, right-to-left, high-contrast and largest text; `--store` checks what App Review would refuse).
@@ -29,4 +30,4 @@ Keep shared Data, per-window Win, Msg, init_data, init_win and on in state.blood
 
 ## Before finishing
 
-Run `./bin/bk lint`, `./bin/bk test` and `./bin/bk check`; `./bin/bk verify --json` gives one compact verdict (exits 0, 1, 2, 3, 75, 124). `bk check --sweep --json` shows errors hidden behind the first. All support `--json`. For UI changes verify Mac and iPhone, including Duo folded and open, both orientations where supported, dark mode and large text.
+Run `./bin/bk lint`, `./bin/bk test` and `./bin/bk check`; `./bin/bk verify --json` gives one compact verdict (exits 0, 1, 2, 3, 75, 124). `bk check --sweep --json` shows errors hidden behind the first. All support `--json`. Where `draw` cost or a directional symbol is intended, put `// bk-lint: allow <rule>` on that line or the one above, such as `// bk-lint: allow draw-sort`. For UI changes verify Mac and iPhone, including Duo folded and open, both orientations where supported, dark mode and large text.

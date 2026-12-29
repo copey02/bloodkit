@@ -20,6 +20,12 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-29: Show Markdown, highlighted source code and unified diffs with `s.markdown`, `s.code` and `s.diff`, also on `p`.
+  They wrap to the row and follow the text size and appearance, and VoiceOver reads them.
+- 2026-12-29: Add `s.text_field_changed`, `s.text_area_changed` and `s.text_area_ex_changed`, which send each edit to `on`
+  instead of binding a variable, `d.stack`, `cv.mono_text` for SF Mono in a canvas, and `fx.copy_text` for the clipboard.
+- 2026-12-29: Choose the accent color and background audio of a new app with `bk new --accent` and `--background-audio`, and
+  silence advice from `bk lint` for one line with `// bk-lint: allow <rule>`.
 - 2026-12-29: Open, use and undo a database in any new app without extra setup. `Db.tx` and `Db.tx_at` put their edits on the
   app's own Undo, shared by all windows, `fx.db_watch` tells the app to read its rows again and `fx.undo_notice` offers Undo
   for the last edit. Read the history with `rev`, `can_undo`, `can_redo`, `undo_label`, `redo_label` and `undo_history`.
@@ -84,6 +90,12 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Changed
 
+- 2026-12-29: Draw canvas text with the tint `.Default` in the label color and `.Gray` in the secondary label color. `.Default`
+  was blue before: pass `.Blue` or `.Accent` to keep a color.
+- 2026-12-29: Ask before discarding when Cancel or the close button is pressed on a sheet with `sh.dirty(true, .AskDiscard)`,
+  as a swipe or Escape does, and chain the `with_*` calls of `TextAreaOptions`.
+- 2026-12-29: `bk audit` draws database apps with the native engine, and `bk look ios` waits up to 10 seconds for a busy
+  simulator and stops when `simctl` hangs. Set `BK_LOOK_LOCK_WAIT` and `BK_SIMCTL_TIMEOUT` to change that.
 - 2026-12-29: `bk lint` and `bk verify` fail on warnings unless given `--allow-warnings`. Advice about the cost of `draw` and
   about directional symbols never fails them.
 - 2026-12-29: Lay out canvases and stacks left to right and let BloodKit mirror them once. The audit reports a canvas that
@@ -130,6 +142,17 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Fixed
 
+- 2026-12-29: Show the label of a stack's button instead of its internal key, and deliver its presses.
+- 2026-12-29: Build, audit and grade apps that use `Db` or read environment variables in `init_win` on the Mac.
+- 2026-12-29: Show the toolbar buttons and menus of an inspector page in the Mac toolbar.
+- 2026-12-29: Take touches on `r.inline_button` in at least 44 by 44 points, in short and in scrolling iOS lists, and keep
+  very narrow iOS rows clear of the reorder handle.
+- 2026-12-29: Give iOS segmented controls a role and name that VoiceOver and `bk audit` accept, and let `bk act tap` choose the
+  next option of a picker or segmented control.
+- 2026-12-29: Audit long lists without running out of VM steps, and match the screen for wrapped rows, button rows and the
+  colors, fonts and positions of canvas text. `UiTestHarness` finds the tiles of an `adaptive_collection` and the buttons
+  of a `button_row`.
+- 2026-12-29: Stop `bk lint` from flagging badge texts, work cached by `Derived` and the same control ID in both arms of an `if`.
 - 2026-12-29: Make `bk verify` and `bk audit` pass only when their checks ran, and work in an app without a git repository.
 - 2026-12-29: Mirror `p.stack` and `s.stack` once instead of twice in right-to-left layouts, and have the audit draw
   right-to-left pages as the screen does.
