@@ -831,10 +831,19 @@ test "chat: a selection goes from one message into the next, and out of the comp
         assert(rt_selected(m.rt) == "lost. It is tried again in a moment.\n\nThe model ")
         // AppKit's Edit menu and Cmd+C ask the canvas, which was told the same
         assert(m.rt.rich.told == rt_selected(m.rt))
+        // `copy:` means it even while the composer has the focus, and Cmd+C then doesn't. Asked only: the clipboard is the user's
+        let copy = rt_event(EV_IME_COMMAND, from, IME_CMD_COPY)
+        let key = rt_event(EV_KEY_DOWN, from, 8u32, MOD_CMD)
+        assert(ui_rich_is_copy(m.rt, copy, true) && ui_rich_is_copy(m.rt, copy, false))
+        assert(!ui_rich_is_copy(m.rt, key, true) && ui_rich_is_copy(m.rt, key, false))
+        assert(!ui_rich_is_copy(m.rt, rt_event(EV_KEY_DOWN, from, 8u32, MOD_CMD | MOD_SHIFT), false))
         // All of it, also what is far out of sight
         chat_mac_frame(mut m, [rt_event(EV_KEY_DOWN, from, 0u32, MOD_CMD)])
         let all = rt_selected(m.rt)
         assert(all.starts_with("Today") && all.contains("Question 3, which goes on") && all.contains("let total = lines.count") && all.ends_with("Conversation summarized"))
+        // Nothing is selected after a click beside the text, and nothing is copied
+        chat_mac_frame(mut m, [rt_event(EV_MOUSE_DOWN, Point.new(2.0, 300.0), 1u32), rt_event(EV_MOUSE_UP, Point.new(2.0, 300.0), 1u32)])
+        assert(m.rt.rich.told == "" && !ui_rich_is_copy(m.rt, copy, true))
         window_destroy(m.app.win)
     }
 }
@@ -915,11 +924,16 @@ test "chat: a long press on a phone selects words across messages, and its menu 
     }
 }
 
-test "chat: a destination has one too, and two of them on one page are reported" {
-    provide { BkHost } {
-        let app = App.for_test<str>()
-        app.destination("talk", "Talk", "bubble.left") { d => d.chat("chat") { c => c.assistant("a", "Hello") } }
-        assert(app.plan.destinations[0].root_page.chats.len() == 1u64 && app.plan.destinations[0].root_page.blocks[0].kind == UI_BLOCK_CHAT)
-        window_destroy(window_create(WindowConfig.headless("None", 10.0, 10.0)))
+@tag("vm")
+test "chat: a destination has one too, and what stands beside it is reported" {
+    let app = App.for_test<str>()
+    app.destination("talk", "Talk", "bubble.left") { d => d.chat("chat") { c => c.assistant("a", "Hello") } }
+    assert(app.plan.destinations[0].root_page.chats.len() == 1u64 && app.plan.destinations[0].root_page.blocks[0].kind == UI_BLOCK_CHAT)
+    assert(ui_id_clashes(app.plan).len() == 0u64)
+    app.destination("two", "Two", "bubble.left") { d =>
+        d.chat("chat") { c => c.queued("q", "One") { _ => () }; c.queued("q", "The same") { _ => () } }
+        d.cards("cards", 1u64, 200.0, 120.0) { g => g.title("Never seen") }
     }
+    let told = ui_id_clashes(app.plan)
+    assert(told.len() == 2u64 && told[0].contains("page two has a chat, which takes all of its page") && told[1].contains("two queued messages in page two have the id \"q\""))
 }

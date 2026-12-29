@@ -716,6 +716,9 @@ priv fn ui_rich_press(mut rt: UiWindowRuntime, handle: u64, hit: Option<HitRegio
             rt.rich.pane = rt.rich.blocks[i].pane.clone()
             if !hr.selectable { return }
             if ui_rich_spot(mut rt, handle, rt.rich.pane.clone(), ev.x, ev.y) is .Some(at) {
+                // As with AppKit's own text the keyboard comes along, or Cmd+C would go to the field that had it. A sheet's
+                // page never has it.
+                if ev.d == 0u32 || ev.d != rt.sheet_surface { BkHost.mac_keys_move(handle, KEYS_TO_PAGE) }
                 rt.rich.sel.press(rt.rich.blocks.view_of(), at.0, at.1, std.num.max(ev.a, 1u32).to_u64(), (ev.mods & MOD_SHIFT) != 0u32)
                 ui_rich_tell(mut rt, handle)
             }
@@ -755,17 +758,25 @@ priv fn ui_rich_select_all(mut rt: UiWindowRuntime, handle: u64) -> bool needs {
     rt.rich.sel.active
 }
 
+priv fn ui_rich_is_cmd(ev: Event) -> bool { ev.kind == EV_KEY_DOWN && (ev.mods & (MOD_CMD | MOD_SHIFT | MOD_ALT | MOD_CTRL)) == MOD_CMD }
+
+/// Whether an event copies the selection. Edit > Copy (`copy:`) comes to the page only when no field took it, so it means
+/// this text even if a field still has the focus: in a sheet, or for a frame. A key may be the field's.
+priv fn ui_rich_is_copy(rt: UiWindowRuntime, ev: Event, typing: bool) -> bool {
+    if !rt.rich.sel.active || rt.rich.sel.is_empty() { return false }
+    (ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_COPY) || (!typing && ui_rich_is_cmd(ev) && keycode_to_str(ev.a) == "c")
+}
+
 /// The Mac's pointer and keys, before the rest of the window sees them. Returns whether that is all there is to an event.
 priv fn ui_rich_event_mac(mut rt: UiWindowRuntime, app: AppController, ev: Event) -> bool needs { BkHost } {
     let handle = app.win.handle
     if ev.kind == EV_MOUSE_DOWN { ui_rich_press(mut rt, handle, app_hit_test(app, ev), ev); return false }
     if ev.kind == EV_MOUSE_DRAGGED { return ui_rich_drag(mut rt, handle, ev.x, ev.y) }
     if ev.kind == EV_MOUSE_UP { rt.rich.sel.release(); return false }
-    if ctx_is_text_focused(app.ctx) { return false }
-    let cmd = ev.kind == EV_KEY_DOWN && (ev.mods & MOD_CMD) != 0u32 && (ev.mods & (MOD_SHIFT | MOD_ALT | MOD_CTRL)) == 0u32
-    let key = if cmd || ev.kind == EV_KEY_DOWN { keycode_to_str(ev.a) } else { "" }
-    if (ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_COPY) || (cmd && key == "c") { return ui_rich_copy_selection(rt) }
-    if (ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_SELECT_ALL) || (cmd && key == "a") { return ui_rich_select_all(mut rt, handle) }
+    let typing = ctx_is_text_focused(app.ctx)
+    if ui_rich_is_copy(rt, ev, typing) { return ui_rich_copy_selection(rt) }
+    if typing { return false }
+    if (ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_SELECT_ALL) || (ui_rich_is_cmd(ev) && keycode_to_str(ev.a) == "a") { return ui_rich_select_all(mut rt, handle) }
     if rt.rich.sel.active && !rt.rich.sel.is_empty() && ((ev.kind == EV_KEY_DOWN && ev.a == 53u32) || (ev.kind == EV_IME_COMMAND && ev.a == IME_CMD_ESCAPE && ev.b == 0u32)) {
         rt.rich.sel.clear()
         ui_rich_tell(mut rt, handle)
