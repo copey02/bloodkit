@@ -1,0 +1,266 @@
+namespace bloodkit
+
+@derive(Eq)
+priv enum SideMsg {
+    Moved(str, SidebarDropTarget),
+    NewList,
+}
+
+priv struct SideWin { pub tab: str, pub work_open: bool }
+
+/// Inbox is locked, Today and Notes are pinned, Work is a folder with Plans in it.
+priv fn side_draw(mut app: App<SideMsg>, mut win: SideWin, style: SidebarPinStyle) {
+    app.active_destination(mut win.tab)
+    app.sidebar_pinned(style)
+    app.sidebar_nesting(true)
+    app.sidebar_unpin_label("Hierher ziehen")
+    app.on_sidebar_move { id, to => .Moved(id.clone(), to.clone()) }
+    app.sidebar_footer("new", "New List", "plus.circle", .NewList)
+    app.destination("inbox", "Inbox", "tray") { d =>
+        d.draggable(false)
+        d.accepts_nest(false)
+    }
+    app.destination("today", "Today", "calendar") { d =>
+        d.pinned(true)
+        d.icon_tint(.Green)
+        d.sidebar_section("My Lists")
+        d.count(3u32)
+    }
+    app.destination("notes", "Notes", "note.text") { d => d.pinned(true) }
+    app.destination("work", "Work", "folder") { d =>
+        d.sidebar_section("My Lists")
+        d.folder(mut win.work_open)
+    }
+    app.destination("plans", "Plans", "list.bullet") { d => d.parent("work") }
+    app.destination("home", "Home", "house") { d => d.sidebar_section("My Lists") }
+}
+
+priv fn side_frame(move inp: UiFrameInputs, style: SidebarPinStyle) -> App<SideMsg> {
+    let app = App.new<SideMsg>(move inp)
+    let win = SideWin { tab: "inbox", work_open: true }
+    side_draw(mut app, mut win, style)
+    app
+}
+
+priv fn side_rows(plan: UiPlan) -> MacSidebarListBuilder needs { BkHost } {
+    let rt = UiWindowRuntime.new("Sidebar", "dev.bloodkit.test.sidebar")
+    let ctx = RenderContext.new(0u64)
+    let sb = mac_sidebar_list_begin(SplitChromeState.new(220.0, 0.0), ctx, plan.active_dest_id)
+    let shown: Vec<u64> = Vec.new()
+    for i in 0..plan.destinations.len() { shown.push(i) }
+    ui_sidebar_fill(mut rt, 0u64, ctx, plan, shown.view_of(), mut sb)
+    sb
+}
+
+/// The rows as "id<parent" with a letter for each flag: P pinned, D draggable, N takes others, F folder, E expanded
+priv fn side_outline(sb: MacSidebarListBuilder) -> str {
+    let out = ""
+    for i in 0..sb.items.len() {
+        let it = sb.items[i]
+        if i > 0u64 { out.push(" ") }
+        out.push(msbl_lookup_id(sb.fb_items.view_of(), it.item_id))
+        if it.parent_id != 0u32 { out.push("<${msbl_lookup_id(sb.fb_items.view_of(), it.parent_id)}") }
+        out.push(":")
+        if (it.flags & MSBL_IFLAG_PINNED) != 0u32 { out.push("P") }
+        if (it.flags & MSBL_IFLAG_DRAGGABLE) != 0u32 { out.push("D") }
+        if (it.flags & MSBL_IFLAG_NESTS) != 0u32 { out.push("N") }
+        if (it.flags & MSBL_IFLAG_FOLDER) != 0u32 { out.push("F") }
+        if (it.flags & MSBL_IFLAG_EXPANDED) != 0u32 { out.push("E") }
+    }
+    out
+}
+
+priv fn side_move(id: str, target: SidebarDropTarget) -> UiFrameInputs {
+    let inp = UiFrameInputs.empty()
+    inp.sidebar_moves.push(UiSidebarMove { id: id.clone(), target: target.clone() })
+    inp
+}
+
+test "a sidebar without the new calls stays as it was" {
+    let app = App.for_test<SideMsg>()
+    app.destination("a", "A", "tray") { d => d.count(1u32) }
+    app.destination("b", "B", "tray") { d => d.count(1u32) }
+    assert(app.plan.sidebar == UiSidebarPlan.new())
+    assert(app.plan.sidebar.pin_style is .Off && !app.plan.sidebar.moves && !app.plan.sidebar.nesting && app.plan.sidebar.footer is .None)
+    assert(app.plan.sidebar.pinned_title == "Pinned" && app.plan.sidebar.unpin_label == "Drop here to unpin")
+    let d = app.plan.destinations[0]
+    assert(!d.pinned && d.draggable && d.accepts_nest is .None && !d.is_folder && d.parent_id == "" && d.icon_tint is .Default)
+    assert(!ui_ios_wants_sidebar(app.plan, 1366.0, false, false))
+    provide { BkHost } {
+        let sb = side_rows(app.plan)
+        assert(!sb.cards && !sb.moves && sb.footer_id == "")
+        assert(side_outline(sb) == "a:D b:D")
+    }
+}
+
+test "pinned destinations are cards, a section, or rows where they stand" {
+    provide { BkHost } {
+        let cards = side_rows(side_frame(UiFrameInputs.empty(), .Cards).plan)
+        assert(cards.cards && cards.moves && cards.pinned_title == "Pinned" && cards.unpin_label == "Hierher ziehen")
+        assert(side_outline(cards) == "today:PDN notes:PDN inbox: nav/My Lists:E work<nav/My Lists:DNFE plans<work:DN home<nav/My Lists:DN")
+
+        let section = side_rows(side_frame(UiFrameInputs.empty(), .Section).plan)
+        assert(!section.cards && section.moves)
+        assert(side_outline(section) == "nav/\u{1f}pinned:PE today<nav/\u{1f}pinned:PDN notes<nav/\u{1f}pinned:PDN inbox: nav/My Lists:E work<nav/My Lists:DNFE plans<work:DN home<nav/My Lists:DN")
+
+        let off = side_rows(side_frame(UiFrameInputs.empty(), .Off).plan)
+        assert(!off.cards)
+        assert(side_outline(off) == "inbox: nav/My Lists:E today<nav/My Lists:DN notes:DN nav/My Lists:E work<nav/My Lists:DNFE plans<work:DN home<nav/My Lists:DN")
+    }
+}
+
+test "a tint, a count and a menu reach the row" {
+    provide { BkHost } {
+        let app = App.for_test<SideMsg>()
+        app.sidebar_pinned(.Cards, "Favorites")
+        app.destination("a", "A", "tray") { d =>
+            d.pinned(true)
+            d.icon_tint(.Custom(Color.rgb(0.2, 0.4, 0.6)))
+            d.count(7u32)
+            d.context_action("Rename", "pencil", .NewList)
+        }
+        app.destination("b", "B", "tray") { d => d.badge(2u32) }
+        let sb = side_rows(app.plan)
+        assert(sb.pinned_title == "Favorites" && sb.items.len() == 2u64)
+        assert((sb.items[0].flags & MSBL_IFLAG_HAS_TINT) != 0u32 && (sb.items[0].tint_g - 0.4).abs() < 0.001)
+        assert(sb.items[0].menu_count == 1u32 && sb.fb_items[0].count == 7u64)
+        assert((sb.items[1].flags & MSBL_IFLAG_HAS_TINT) == 0u32 && sb.fb_items[1].count == 2u64)
+    }
+}
+
+test "a heading stays over a group whose rows are all pinned" {
+    provide { BkHost } {
+        let app = App.for_test<SideMsg>()
+        app.sidebar_pinned(.Cards)
+        app.on_sidebar_move { id, to => .Moved(id.clone(), to.clone()) }
+        app.destination("a", "A", "tray") { d =>
+            d.pinned(true)
+            d.sidebar_section("My Lists")
+        }
+        app.destination("b", "B", "tray") { d =>
+            d.pinned(true)
+            d.sidebar_section("My Lists")
+        }
+        assert(side_outline(side_rows(app.plan)) == "a:PD b:PD nav/My Lists:E")
+    }
+}
+
+test "a folder follows its triangle, and only its own" {
+    let inp = UiFrameInputs.empty()
+    inp.sidebar_toggles.push(("work", false))
+    let app = App.new<SideMsg>(move inp)
+    let win = SideWin { tab: "inbox", work_open: true }
+    side_draw(mut app, mut win, .Cards)
+    assert(!win.work_open && app.binding_changed && !app.plan.destinations[3].folder_expanded && app.plan.destinations[3].is_folder)
+
+    let other = UiFrameInputs.empty()
+    other.sidebar_toggles.push(("home", false))
+    let app2 = App.new<SideMsg>(move other)
+    let win2 = SideWin { tab: "inbox", work_open: true }
+    side_draw(mut app2, mut win2, .Cards)
+    assert(win2.work_open && !app2.binding_changed)
+
+    let done = UiFrameInputs.empty()
+    done.sidebar_toggles.push(("work", false))
+    done.consumed = true
+    let app3 = App.new<SideMsg>(move done)
+    let win3 = SideWin { tab: "inbox", work_open: true }
+    side_draw(mut app3, mut win3, .Cards)
+    assert(win3.work_open && !app3.binding_changed)
+}
+
+test "a parent that is missing, no folder, a card or below its own child doesn't count" {
+    provide { BkHost } {
+        let app = App.for_test<SideMsg>()
+        let open = true
+        app.sidebar_pinned(.Cards)
+        app.destination("a", "A", "folder") { d =>
+            d.folder(mut open)
+            d.parent("b")
+        }
+        app.destination("b", "B", "folder") { d =>
+            d.folder(mut open)
+            d.parent("a")
+        }
+        app.destination("c", "C", "tray") { d => d.parent("nobody") }
+        app.destination("d", "D", "tray") { d => d.parent("c") }
+        app.destination("e", "E", "folder") { d =>
+            d.folder(mut open)
+            d.pinned(true)
+        }
+        app.destination("f", "F", "tray") { d => d.parent("e") }
+        app.destination("g", "G", "folder") { d => d.folder(mut open) }
+        app.destination("h", "H", "folder") { d =>
+            d.folder(mut open)
+            d.parent("g")
+        }
+        app.destination("i", "I", "tray") { d => d.parent("h") }
+        assert(side_outline(side_rows(app.plan)) == "e:PDFE a:DFE b:DFE c:D d:D f:D g:DFE h<g:DFE i<h:D")
+    }
+}
+
+test "every drop target arrives once" {
+    for target in [SidebarDropTarget.Before("home"), .After("home"), .Into("work"), .Pin(1u32), .Unpin(2u32)] {
+        let inp = side_move("plans", target)
+        let app = side_frame(inp.clone(), .Cards)
+        assert(app.emitted.len() == 1u64 && app.emitted[0] == SideMsg.Moved("plans", target.clone()))
+        inp.consumed = true
+        assert(side_frame(move inp, .Cards).emitted.len() == 0u64)
+    }
+}
+
+test "without on_sidebar_move nothing can be dragged" {
+    provide { BkHost } {
+        let app = App.new<SideMsg>(side_move("a", .Pin(0u32)))
+        app.sidebar_pinned(.Section)
+        app.destination("a", "A", "tray") { d => d.count(1u32) }
+        app.destination("b", "B", "tray") { d => d.count(1u32) }
+        assert(!app.plan.sidebar.moves && app.emitted.len() == 0u64)
+        assert(side_outline(side_rows(app.plan)) == "a:D b:D")
+    }
+}
+
+test "the footer sends its message" {
+    let app = side_frame(UiFrameInputs.empty(), .Cards)
+    assert(app.emitted.len() == 0u64)
+    if app.plan.sidebar.footer is .Some(f) { assert(f.label == "New List" && f.symbol == "plus.circle") } else { assert(false) }
+    let inp = UiFrameInputs.empty()
+    inp.clicked_id = "new"
+    let clicked = side_frame(move inp, .Cards)
+    assert(clicked.emitted.len() == 1u64 && clicked.emitted[0] == SideMsg.NewList)
+}
+
+test "a native answer becomes the next frame's inputs" {
+    provide { BkHost } {
+        let plan = side_frame(UiFrameInputs.empty(), .Cards).plan
+        let sb = side_rows(plan)
+        let kinds: [(u32, SidebarDropTarget); 5] = [(MSBL_MOVE_BEFORE, .Before("home")), (MSBL_MOVE_AFTER, .After("home")),
+            (MSBL_MOVE_INTO, .Into("home")), (MSBL_MOVE_PIN, .Pin(1u32)), (MSBL_MOVE_UNPIN, .Unpin(1u32))]
+        for k in kinds {
+            let p = MacSidebarPollC.zero()
+            p.flags = MSBL_POLL_MOVED
+            p.moved_id = fnv1a_u32("plans")
+            p.move_kind = k.0
+            p.move_target_id = fnv1a_u32("home")
+            p.move_index = 1u32
+            if msbl_move(sb.fb_items.view_of(), p) is .Some(m) { assert(m.id == "plans" && m.target == k.1) } else { assert(false) }
+            p.moved_id = 7u32
+            assert(msbl_move(sb.fb_items.view_of(), p) is .None)
+        }
+        let rt = UiWindowRuntime.new("Sidebar", "dev.bloodkit.test.sidebar")
+        ui_sidebar_answer(mut rt, plan, MacSidebarListResult {
+            hosted: true, selection_changed: true, selected_id: "home", section_toggled: true, toggled_section_id: "work",
+            toggled_expanded: false, menu_item_id: 0u32, menu_row_id: "", moved: .Some(UiSidebarMove { id: "home", target: .Pin(0u32) }),
+            footer_clicked: true,
+        })
+        assert(rt.next_sidebar_selected == "home" && rt.next_sidebar_toggles.len() == 1u64 && rt.next_sidebar_moves.len() == 1u64)
+        assert(rt.next_clicked == "new" && rt.needs_settle)
+    }
+}
+
+test "the iPad shows the sidebar where it fits and an iPhone keeps its tabs" {
+    let plan = side_frame(UiFrameInputs.empty(), .Cards).plan
+    assert(ui_ios_wants_sidebar(plan, 1194.0, false, true) && ui_ios_wants_sidebar(plan, 834.0, false, false))
+    assert(!ui_ios_wants_sidebar(plan, 834.0, false, true) && !ui_ios_wants_sidebar(plan, 393.0, true, false))
+    assert(!ui_ios_wants_sidebar(plan, 932.0, true, false))
+}

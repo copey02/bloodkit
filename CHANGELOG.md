@@ -20,6 +20,11 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-29: Pin sidebar destinations as cards or in a section of their own with `app.sidebar_pinned(.Cards | .Section)` and
+  `d.pinned`, and let people drag them with `app.on_sidebar_move`: to reorder, to pin and unpin with dashed drop zones and a
+  row that turns into a card and back, or into another item with `app.sidebar_nesting`. Add folders that open and close with
+  `d.folder` and `d.parent`, symbol colors with `d.icon_tint`, and a button at the bottom with `app.sidebar_footer`. It works
+  on the Mac, the iPad and a wide open iPhone Duo; narrower windows keep their tabs, and other apps keep their sidebar.
 - 2026-12-29: Point at controls in tests with `h.hover`, `h.right_click`, `h.click` and `h.hovered_id`, which return what the
   mouse really hits. `bk audit` reports `unreachable-menu` when a right click can't reach a context menu.
 - 2026-12-29: Let static text take hover and right clicks with `HitRegion.wants_hover`, keep a composer over a list in place with

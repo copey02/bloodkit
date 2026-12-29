@@ -1855,6 +1855,8 @@ enum {
     BK_MSBL_HAS_SELECTION   = 1u << 2,
     BK_MSBL_FORCE_SELECTION = 1u << 3,
     BK_MSBL_KEEP_FOCUS      = 1u << 4,  // clicks on rows leave the keyboard with the canvas
+    BK_MSBL_CARDS           = 1u << 5,  // pinned rows are cards in two columns above the list
+    BK_MSBL_MOVES           = 1u << 6,  // rows with BK_MSBL_IFLAG_DRAGGABLE can be dragged
 };
 
 enum {
@@ -1869,6 +1871,11 @@ enum {
     BK_MSBL_IFLAG_HAS_TINT    = 1u << 2,
     BK_MSBL_IFLAG_DISABLED    = 1u << 3,
     BK_MSBL_IFLAG_HAS_BADGE   = 1u << 4,
+    BK_MSBL_IFLAG_PINNED      = 1u << 5,  // a pinned row, or the section of the pinned rows
+    BK_MSBL_IFLAG_DRAGGABLE   = 1u << 6,
+    BK_MSBL_IFLAG_NESTS       = 1u << 7,  // other rows can be dropped on it
+    BK_MSBL_IFLAG_FOLDER      = 1u << 8,  // a row that holds the rows with its id as their parent
+    BK_MSBL_IFLAG_COUNTS      = 1u << 9,  // it has a count, also when that is 0 and no badge says so. A card shows the 0
 };
 
 enum {
@@ -1876,19 +1883,39 @@ enum {
     BK_MSBL_POLL_SELECTED = 1u << 1,
     BK_MSBL_POLL_TOGGLED  = 1u << 2,
     BK_MSBL_POLL_MENU     = 1u << 3,
+    BK_MSBL_POLL_MOVED    = 1u << 4,
+    BK_MSBL_POLL_FOOTER   = 1u << 5,
+};
+
+// Where a dragged row was dropped
+enum {
+    BK_MSBL_MOVE_NONE   = 0,
+    BK_MSBL_MOVE_BEFORE = 1,  // beside move_target_id
+    BK_MSBL_MOVE_AFTER  = 2,
+    BK_MSBL_MOVE_INTO   = 3,  // on move_target_id
+    BK_MSBL_MOVE_PIN    = 4,  // at move_index of the pinned rows
+    BK_MSBL_MOVE_UNPIN  = 5,  // at move_index of the rows that are not pinned
 };
 
 typedef struct {
     uint32_t flags;             // BK_MSBL_*
     uint32_t selected_id;       // fnv1a(selected row id), 0 = none
     float    bottom_inset;      // reserved bottom height in pt (e.g. footer meter / mini-player)
-    uint32_t pad;
+    uint32_t footer_id;         // fnv1a(id of the button at the bottom), 0 = none
+    uint32_t pin_title_off;     // heading above the cards, in strings arena
+    uint32_t pin_title_len;
+    uint32_t unpin_off;         // caption of the place that unpins a card
+    uint32_t unpin_len;
+    uint32_t footer_label_off;
+    uint32_t footer_label_len;
+    uint32_t footer_symbol_off;
+    uint32_t footer_symbol_len;
 } BkMacSidebarConfig;
-_Static_assert(sizeof(BkMacSidebarConfig) == 16, "BkMacSidebarConfig must be 16 bytes");
+_Static_assert(sizeof(BkMacSidebarConfig) == 48, "BkMacSidebarConfig must be 48 bytes");
 
 typedef struct {
     uint32_t item_id;           // stable fnv1a(id)
-    uint32_t parent_id;         // 0 for top-level section or root row; section item_id for child row
+    uint32_t parent_id;         // 0 for top-level section or root row; item_id of the section or folder for a child row
     uint32_t kind;              // BK_MSBL_ITEM_*
     uint32_t flags;             // BK_MSBL_IFLAG_*
     uint32_t label_off;         // UTF-8 label in strings arena
@@ -1915,8 +1942,14 @@ typedef struct {
     uint32_t toggled_expanded;  // 1 = expanded, 0 = collapsed
     uint32_t menu_item_id;      // chosen menu item id (when POLL_MENU)
     uint32_t menu_row_id;       // row item_id right-clicked (when POLL_MENU)
+    uint32_t moved_id;          // row item_id that was dragged (when POLL_MOVED)
+    uint32_t move_kind;         // BK_MSBL_MOVE_*
+    uint32_t move_target_id;
+    uint32_t move_index;
 } BkMacSidebarPoll;
-_Static_assert(sizeof(BkMacSidebarPoll) == 24, "BkMacSidebarPoll must be 24 bytes");
+_Static_assert(sizeof(BkMacSidebarPoll) == 40, "BkMacSidebarPoll must be 40 bytes");
+
+// The iPad's sidebar takes the same rows and answers the same polls.
 
 void bk_mac_sidebar_sync(uint64_t handle,
                          const BkMacSidebarConfig *cfg,

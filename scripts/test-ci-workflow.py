@@ -108,6 +108,8 @@ for paths, mode, flags in [
     (['scripts/bk_ship.py', 'scripts/grade_app.py', 'scripts/test-api-lint.py', 'scripts/test-gauntlet-p0-cli.py'], 'tools', ''),
     (['scripts/test-pidesk-s1-bugs.py'], 'tools', ''),
     (['scripts/test-r4-p1-toolchain.py'], 'code', 'ib'),
+    (['scripts/test-mac-sidebar-interactive.sh', 'scripts/test-ios-sidebar-interactive.sh'], 'code', 'ib'),
+    (['scripts/lib-pinlab.sh'], 'code', 'ib'),
     (['scripts/test-r4-p2-docs-ergonomics-audit.sh', 'scripts/test-r4-p3-db-undo-kept.sh'], 'code', 'ib'),
     (['scripts/test-bk-diag.py', 'scripts/test-bk-verify.py', 'scripts/test-recipes.py'], 'tools', ''),
     (['recipes/starter/src/draw.blood', 'recipes/manifest.json'], 'tools', ''),

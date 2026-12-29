@@ -1899,9 +1899,13 @@ pub fn ui_render_ios(
     }
 
     // 1. Sync UITabBarController & UINavigationController (HostedBarsBuilder)
+    // The sidebar stays while the tabs change, so one page beside a list decides for all
+    let any_split = false
+    for i in ios_dests.view_of() { if plan.destinations[i].has_detail { any_split = true } }
+    let want_sidebar = ui_ios_wants_sidebar(plan, host.win.width_pt, is_compact, any_split)
     let hb = HostedBarsBuilder.new()
     if ios_dests.len() >= 2u64 {
-        hosted_bars_enable_tabs(mut hb, active_tab_idx, if plan.tab_bar_shrinks { HTAB_MIN_ON_SCROLL_DOWN } else { HTAB_MIN_AUTO }, false)
+        hosted_bars_enable_tabs(mut hb, active_tab_idx, if plan.tab_bar_shrinks { HTAB_MIN_ON_SCROLL_DOWN } else { HTAB_MIN_AUTO }, want_sidebar)
     }
     // The sole remaining destination still owns its root navigation stack with the bar off.
     for ti in 0..ios_dests.len() {
@@ -1952,6 +1956,19 @@ pub fn ui_render_ios(
         }
     }
     let _ = ios_hosted_bars_sync(mut host.ctx, hb)
+    if want_sidebar {
+        let sb = mac_sidebar_list_begin(rt.chrome, host.ctx, plan.active_dest_id)
+        ui_sidebar_fill(mut rt, host.win.handle, host.ctx, plan, ios_dests.view_of(), mut sb)
+        let res = sidebar_list_sync(host.win.handle, sb.clone())
+        if res.selection_changed && res.selected_id == plan.active_dest_id {
+            rt.tab_tapped_again = res.selected_id.clone()
+            rt.needs_settle = true
+        }
+        ui_sidebar_answer(mut rt, plan, move res)
+    } else if rt.had_sidebar {
+        sidebar_list_hide(host.win.handle)
+    }
+    rt.had_sidebar = want_sidebar
 
     // 2. Sync UISplitViewController on regular width (open iPhone Duo / iPadOS)
     let moving = false

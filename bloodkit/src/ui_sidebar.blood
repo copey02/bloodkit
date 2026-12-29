@@ -1,0 +1,171 @@
+namespace bloodkit
+
+// ----------------------------------------------------------------------------
+// The native sidebar of the Mac and the iPad, from the destinations of a plan
+// ----------------------------------------------------------------------------
+
+/// Whether an iPad or an open iPhone Duo shows the sidebar instead of tabs. Only an app that uses one of its features gets
+/// it, and only where the page keeps enough room: a page with a list and a detail beside it needs more. Else tabs do the work.
+pub fn ui_ios_wants_sidebar(plan: UiPlan, width_pt: f32, is_compact: bool, is_split: bool) -> bool {
+    if is_compact || width_pt < (if is_split { 1000.0 } else { 700.0 }) { return false }
+    let places = 0u64
+    let used = plan.sidebar.moves || plan.sidebar.footer is .Some(_)
+    for d in plan.destinations.view_of() {
+        if d.sidebar_only { continue }
+        places = places + 1u64
+        if d.is_folder || (d.pinned && !(plan.sidebar.pin_style is .Off)) { used = true }
+    }
+    used && places >= 2u64
+}
+
+/// Whether destination `i` stands among the pinned ones, not where it was declared.
+priv fn ui_sidebar_is_pinned(plan: UiPlan, i: u64) -> bool { plan.destinations[i].pinned && !(plan.sidebar.pin_style is .Off) }
+
+/// The folder that destination `i` is in, -1 for none: one that isn't there, isn't a folder, is a card or lies in `i` itself
+/// doesn't count.
+priv fn ui_sidebar_folder(plan: UiPlan, shown: [u64], i: u64) -> i64 {
+    if ui_sidebar_is_pinned(plan, i) { return -1i64 }
+    let first = -1i64
+    let at = i
+    for _ in 0..shown.len() {
+        let want = plan.destinations[at].parent_id.clone()
+        if want.len() == 0u64 || (at != i && ui_sidebar_is_pinned(plan, at)) { return first }
+        let found = -1i64
+        for k in shown { if plan.destinations[k].id == want { found = k.to_i64() } }
+        if found < 0i64 || !plan.destinations[found.to_u64()].is_folder { return first }
+        if plan.sidebar.pin_style is .Cards && plan.destinations[found.to_u64()].pinned { return first }
+        if first < 0i64 { first = found }
+        at = found.to_u64()
+        if at == i { return -1i64 }
+    }
+    // Went round and round among folders above it
+    -1i64
+}
+
+priv fn ui_sidebar_add(mut rt: UiWindowRuntime, handle: u64, ctx: RenderContext, plan: UiPlan, i: u64, parent: u32, mut sb: MacSidebarListBuilder) needs { BkHost } {
+    let d = plan.destinations[i]
+    let badge = if d.badge > 0u32 { d.badge } else { d.count }
+    let sym = if d.working || d.symbol == SIDEBAR_WORKING_SYMBOL { SIDEBAR_WORKING_SYMBOL } else { d.symbol.clone() }
+    let menu: Option<ContextMenuBuilder> = if d.context_actions.len() > 0u64 { .Some(ui_build_menu_builder(d.context_actions.view_of())) } else { .None }
+    let tint = if d.icon_tint is .Default { Color.clear() } else { ui_shape_tint(ctx, d.icon_tint, ctx.system_colors) }
+    mac_sidebar_list_item_ex(mut sb, parent, d.id, sym, tint, d.label, if badge > 0u32 { "${badge}" } else { "" }, false, menu)
+    let n = sb.items.len() - 1u64
+    sb.fb_items[n].count = badge.to_u64()
+    if d.image_path.len() > 0u64 || d.image_tex_id != 0u32 {
+        let pic: (u32, f32, f32) = if d.image_path.len() > 0u64 {
+            ui_load_photo_info(mut rt, handle, d.image_path, ui_photo_cover_px(24.0, 24.0, ctx.scale))
+        } else {
+            (d.image_tex_id, 24.0, 24.0)
+        }
+        if pic.0 != 0u32 {
+            sb.items[n].image_tex = pic.0
+            sb.fb_items[n].image = .Some(TextureHandle { id: pic.0, width: pic.1.to_u32(), height: pic.2.to_u32() })
+        }
+    }
+    // Its page takes files, see `App.on_file_drop`
+    sb.items[n].pad = 1u32
+    let nests = if d.accepts_nest is .Some(own) { own } else { plan.sidebar.nesting }
+    sb.items[n].flags = sb.items[n].flags
+        | (if ui_sidebar_is_pinned(plan, i) { MSBL_IFLAG_PINNED } else { 0u32 })
+        | (if d.draggable { MSBL_IFLAG_DRAGGABLE } else { 0u32 })
+        | (if nests { MSBL_IFLAG_NESTS } else { 0u32 })
+        | (if d.counts { MSBL_IFLAG_COUNTS } else { 0u32 })
+        | (if d.is_folder { MSBL_IFLAG_FOLDER | MSBL_IFLAG_COLLAPSIBLE } else { 0u32 })
+        | (if d.is_folder && d.folder_expanded { MSBL_IFLAG_EXPANDED } else { 0u32 })
+}
+
+/// Puts the destinations `shown` in the sidebar: the pinned ones first, then the others under their headings and in their folders.
+priv fn ui_sidebar_fill(mut rt: UiWindowRuntime, handle: u64, ctx: RenderContext, plan: UiPlan, shown: [u64], mut sb: MacSidebarListBuilder) needs { BkHost } {
+    let side = plan.sidebar.clone()
+    sb.cards = side.pin_style is .Cards
+    sb.moves = side.moves
+    sb.pinned_title = side.pinned_title.clone()
+    sb.unpin_label = side.unpin_label.clone()
+    if side.footer is .Some(f) {
+        sb.footer_id = f.full_id.clone()
+        sb.footer_label = f.label.clone()
+        sb.footer_symbol = f.symbol.clone()
+    }
+
+    let pins: Vec<u64> = Vec.new()
+    let rest: Vec<u64> = Vec.new()
+    for i in shown { if ui_sidebar_is_pinned(plan, i) { pins.push(i) } else { rest.push(i) } }
+    let pin_sec: u32 = 0u32
+    // Where rows can be dragged the heading stays without rows too, to drop the first on
+    if side.pin_style is .Section && (pins.len() > 0u64 || side.moves) {
+        pin_sec = mac_sidebar_list_section_ex(mut sb, "nav/\u{1f}pinned", side.pinned_title, true, true)
+        let n = sb.items.len() - 1u64
+        sb.items[n].flags = sb.items[n].flags | MSBL_IFLAG_PINNED
+    }
+    for i in pins { ui_sidebar_add(mut rt, handle, ctx, plan, i, pin_sec, mut sb) }
+
+    // A heading only where the app gave one (`d.sidebar_section`). The app's own name above its rows says nothing
+    let sec_id: u32 = 0u32
+    let section = ""
+    for i in rest {
+        let d = plan.destinations[i]
+        let folder = ui_sidebar_folder(plan, shown, i)
+        if folder >= 0i64 {
+            ui_sidebar_add(mut rt, handle, ctx, plan, i, fnv1a_u32(plan.destinations[folder.to_u64()].id), mut sb)
+            continue
+        }
+        if d.sidebar_section != section {
+            section = d.sidebar_section.clone()
+            sec_id = if section.len() == 0u64 { 0u32 } else { mac_sidebar_list_section_ex(mut sb, "nav/${section}", section, true, false) }
+        }
+        ui_sidebar_add(mut rt, handle, ctx, plan, i, sec_id, mut sb)
+    }
+    // A group whose rows are all pinned keeps its heading, over the place to unpin them
+    if !side.moves { return }
+    let kept: Vec<str> = Vec.new()
+    for i in rest { kept.push(plan.destinations[i].sidebar_section.clone()) }
+    for i in pins {
+        let title = plan.destinations[i].sidebar_section.clone()
+        if title.len() == 0u64 { continue }
+        let there = false
+        for k in kept.view_of() { if k == title { there = true } }
+        if there { continue }
+        let _ = mac_sidebar_list_section_ex(mut sb, "nav/${title}", title, true, false)
+        kept.push(move title)
+    }
+}
+
+/// Keeps what was done in the sidebar for the next frame's inputs.
+priv fn ui_sidebar_answer(mut rt: UiWindowRuntime, plan: UiPlan, move res: MacSidebarListResult) {
+    if res.selection_changed && res.selected_id.len() > 0u64 && res.selected_id != plan.active_dest_id {
+        rt.next_sidebar_selected = res.selected_id.clone()
+        rt.needs_settle = true
+    }
+    if res.section_toggled && res.toggled_section_id.len() > 0u64 {
+        for d in plan.destinations.view_of() {
+            if d.is_folder && d.id == res.toggled_section_id {
+                rt.next_sidebar_toggles.push((d.id.clone(), res.toggled_expanded))
+                rt.needs_settle = true
+            }
+        }
+    }
+    if res.moved is .Some(m) {
+        rt.next_sidebar_moves.push(m.clone())
+        rt.needs_settle = true
+    }
+    if res.footer_clicked && plan.sidebar.footer is .Some(f) {
+        rt.next_clicked = f.full_id.clone()
+        rt.needs_settle = true
+    }
+}
+
+/// Whether the last frame heard something of the sidebar that the app hasn't been told.
+priv fn ui_has_sidebar_news(rt: UiWindowRuntime) -> bool {
+    rt.next_sidebar_selected.len() > 0u64 || rt.next_sidebar_moves.len() > 0u64 || rt.next_sidebar_toggles.len() > 0u64
+        || rt.next_clicked.len() > 0u64
+}
+
+/// Hands it to this frame. The button at the bottom is a press like others.
+priv fn ui_take_sidebar(mut rt: UiWindowRuntime, mut inp: UiFrameInputs) {
+    if rt.next_sidebar_selected.len() > 0u64 {
+        inp.sidebar_selected_id = rt.next_sidebar_selected.clone()
+        rt.next_sidebar_selected = ""
+    }
+    inp.sidebar_moves = std.mem.take(mut rt.next_sidebar_moves)
+    inp.sidebar_toggles = std.mem.take(mut rt.next_sidebar_toggles)
+}

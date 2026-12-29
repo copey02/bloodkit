@@ -478,6 +478,42 @@ pub fn App.nav_path<Msg>(mut app: App<Msg>, mut path: NavPath) {
     ui_dev_note_path(mut app.plan.dev, path)
 }
 
+/// How the sidebar shows the destinations with `d.pinned(true)`: as cards in two columns above the list, or as rows under
+/// their own heading. `title` is that heading.
+pub fn App.sidebar_pinned<Msg>(mut app: App<Msg>, style: SidebarPinStyle, title: str = "Pinned") {
+    app.plan.sidebar.pin_style = style
+    app.plan.sidebar.pinned_title = title.clone()
+}
+
+/// What stands in the place a pinned card can be dropped to unpin it. "Drop here to unpin" unless set.
+pub fn App.sidebar_unpin_label<Msg>(mut app: App<Msg>, label: str) {
+    app.plan.sidebar.unpin_label = label.clone()
+}
+
+/// Whether a sidebar item can be dropped on another, to go into a folder or to make one. Off unless set.
+/// `d.accepts_nest` decides for one destination.
+pub fn App.sidebar_nesting<Msg>(mut app: App<Msg>, enabled: bool) {
+    app.plan.sidebar.nesting = enabled
+}
+
+/// Lets people drag the items of the Mac's and iPad's sidebar, and sends the id of the one that was dropped with its new
+/// place. The sidebar shows it there at once. Store it, or the next frame puts the item back.
+pub fn App.on_sidebar_move<Msg>(
+    mut app: App<Msg>,
+    f: (str, SidebarDropTarget) -> Msg from { f }
+) {
+    app.plan.sidebar.moves = true
+    if app.inputs.consumed { return }
+    for m in app.inputs.sidebar_moves { app.emitted.push(f(m.id, m.target)) }
+}
+
+/// A button that stays at the bottom of the sidebar, such as New List.
+pub fn App.sidebar_footer<Msg>(mut app: App<Msg>, id: str, label: str, symbol: str, move msg: Msg) {
+    let key = ui_key(app.inputs, UI_KEY_SIDEBAR_FOOTER, id)
+    if !app.inputs.consumed && key.len() > 0u64 && app.inputs.clicked_id == key { app.emitted.push(move msg) }
+    app.plan.sidebar.footer = .Some(UiSidebarFooterPlan { full_id: move key, label: label.clone(), symbol: symbol.clone() })
+}
+
 /// Declares a keyboard shortcut that also automatically generates a native macOS menu command.
 pub fn App.shortcut<Msg>(mut app: App<Msg>, key: str, mods: u32, menu_title: str, move msg: Msg) {
     app.add_shortcut(key, mods, menu_title, true, move msg)
@@ -3390,6 +3426,48 @@ pub fn Destination.sidebar_section<Msg>(mut d: Destination<Msg>, title: str) {
     d.plan.sidebar_section = title.clone()
 }
 
+/// Puts this destination among the pinned ones: a card or a row of the pinned section, as `app.sidebar_pinned` says. Without
+/// that it stays where it is. An iPhone's tabs don't change.
+pub fn Destination.pinned<Msg>(mut d: Destination<Msg>, is_pinned: bool) {
+    d.plan.pinned = is_pinned
+}
+
+/// The color of its symbol in the sidebar, in a row and on a card. `.Default` leaves it to the system.
+pub fn Destination.icon_tint<Msg>(mut d: Destination<Msg>, tint: UiTint) {
+    d.plan.icon_tint = tint
+}
+
+/// `false` holds this destination in place, for views such as Inbox or Today. Others can still be dropped beside it. Without
+/// `app.on_sidebar_move` nothing can be dragged.
+pub fn Destination.draggable<Msg>(mut d: Destination<Msg>, can_drag: bool) {
+    d.plan.draggable = can_drag
+}
+
+/// Whether other destinations can be dropped on this one (`SidebarDropTarget.Into`). Without it `app.sidebar_nesting` decides.
+pub fn Destination.accepts_nest<Msg>(mut d: Destination<Msg>, can_nest: bool) {
+    d.plan.accepts_nest = .Some(can_nest)
+}
+
+/// Makes this destination a folder of the sidebar, which holds the destinations that name it with `d.parent`. `expanded`
+/// follows its triangle, and a drag held over the closed folder. On an iPhone it is a tab like any other.
+pub fn Destination.folder<Msg>(mut d: Destination<Msg>, mut expanded: bool) {
+    if !d.app_inputs.consumed {
+        for t in d.app_inputs.sidebar_toggles {
+            if t.0 == d.plan.id && t.1 != expanded {
+                expanded = t.1
+                d.binding_changed = true
+            }
+        }
+    }
+    d.plan.is_folder = true
+    d.plan.folder_expanded = expanded
+}
+
+/// Shows this destination in the folder `folder_id`, a destination with `d.folder`. Without such a folder it stays outside.
+pub fn Destination.parent<Msg>(mut d: Destination<Msg>, folder_id: str) {
+    d.plan.parent_id = folder_id.clone()
+}
+
 pub fn Destination.ios_only<Msg>(mut d: Destination<Msg>) {
     d.plan.ios_only = true
 }
@@ -3397,6 +3475,7 @@ pub fn Destination.ios_only<Msg>(mut d: Destination<Msg>) {
 /// Sidebar item count (shown muted in Mac & open Duo/iPad sidebars; never shows a red iPhone tab badge).
 pub fn Destination.count<Msg>(mut d: Destination<Msg>, count: u32) {
     d.plan.count = count
+    d.plan.counts = true
 }
 
 /// Real attention badge (shows a red badge on iPhone/iPad tab bar and badge on sidebar).

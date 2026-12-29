@@ -15,6 +15,7 @@
 // Keep one translation unit for the package, the native harnesses and offline apps. These private
 // sections share file-local state and helper functions. Include the view types before the canvas,
 // and the canvas before its delegates and the C entry points that use it.
+#include "bloodkit_sidebar_tree.h"
 #include "appkit/window_state.inc"
 #include "appkit/window_views.inc"
 #include "appkit/scroll_views.inc"
