@@ -334,11 +334,13 @@
     } else {
         holder.hasLastShowSecondary = YES;
         holder.lastShowSecondary = wantSec;
-        if (reveal) {
+        BOOL toggles = !reveal && (cfg->flags & BK_ISPLIT_TOGGLE_PRIMARY) != 0u;
+        if (reveal || toggles) {
             __weak UISplitViewController *weakSvc = svc;
             bk_after_frame(^{
                 UISplitViewControllerDisplayMode m = weakSvc.displayMode;
                 if (m == UISplitViewControllerDisplayModeOneOverSecondary) [weakSvc hideColumn:UISplitViewControllerColumnPrimary];
+                else if (toggles && m == UISplitViewControllerDisplayModeSecondaryOnly) [weakSvc showColumn:UISplitViewControllerColumnPrimary];
             });
         }
     }

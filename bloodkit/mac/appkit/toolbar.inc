@@ -9,6 +9,10 @@
 @property (nonatomic, copy) NSString *ident;
 @property (nonatomic, strong) NSToolbarItem *toolbarItem;
 @property (nonatomic, strong) NSSegmentedControl *segmentedControl;
+@property (nonatomic, strong) NSLayoutConstraint *overWhole;   // tabs over the inspector: as wide as they are
+@property (nonatomic, strong) NSLayoutConstraint *overWidth;   // or cut off
+@property (nonatomic, assign) CGFloat buttonWidth;             // of a button over the inspector, 0 until it was shown
+@property (nonatomic, assign) BOOL over;                       // it stands over the inspector and goes with its edge
 @property (nonatomic, strong) NSSlider *sliderControl;
 @property (nonatomic, strong) NSLayoutConstraint *sliderWidthConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *searchWidthConstraint;
@@ -49,6 +53,10 @@
     NSMutableDictionary<NSString *, BKMacToolbarEntry *> *_entries;
     NSMutableDictionary<NSNumber *, BKMacToolbarEntry *> *_entriesById;
     NSMutableArray<NSToolbarItemIdentifier> *_orderedIds;
+    NSArray<NSToolbarItemIdentifier> *_wantedIds;   // all that the app asked for, in the toolbar or not
+    NSArray<BKMacToolbarEntry *> *_over;            // those over the inspector, from the left
+    CGFloat _overFor;                               // how much of the inspector they were last placed for
+    BOOL _overRests;                                // and whether that was all of it
     BOOL _active;
     BOOL _compact;
     NSData *_lastCfgBytes;
@@ -94,6 +102,7 @@
     if (slot && slot->window && slot->window.toolbar && slot->window.toolbar.delegate == self) {
         slot->window.toolbar.delegate = nil;
     }
+    _over = nil;
     [_entries removeAllObjects];
     [_entriesById removeAllObjects];
     [_orderedIds removeAllObjects];
@@ -329,7 +338,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
     NSInteger selIdx = (NSInteger)llround(entry.liveValue);
     for (NSUInteger i = 0; i < parts.count; i++) {
         NSString *raw = parts[i];
-        NSString *t = [raw hasPrefix:@"sf:"] ? [raw substringFromIndex:3] : raw;
+        NSString *t = [raw hasPrefix:@"sf:"] ? [[raw substringFromIndex:3] componentsSeparatedByString:@"|"].lastObject : raw;
         NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:t action:@selector(onToolbarOverflowSegment:) keyEquivalent:@""];
         mi.target = self;
         mi.tag = (NSInteger)i;
@@ -552,6 +561,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
             strings:(const uint8_t *)strings stringsLen:(size_t)stringsLen {
     BkWindowSlot *slot = bk_slot_get(_handle);
     if (!slot || !slot->window || slot->is_headless || !cfg) return;
+    [self followInspector];
 
     size_t cfgBytes = sizeof(BkMacToolbarConfig);
     size_t itBytes = itemCount * sizeof(BkMacToolbarItem);
@@ -578,6 +588,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         }
         win.titleVisibility = NSWindowTitleHidden;
         win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+        _over = nil;
         [_orderedIds removeAllObjects];
         return;
     }
@@ -629,6 +640,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
     NSMutableArray<NSToolbarItemIdentifier> *desiredIds = [NSMutableArray arrayWithCapacity:itemCount];
     NSMutableSet<NSToolbarItemIdentifier> *desiredCentered = [NSMutableSet set];
     NSMutableSet<NSString *> *usedCustomIdents = [NSMutableSet set];
+    NSMutableArray<BKMacToolbarEntry *> *over = [NSMutableArray array];
     BOOL kindReplaced = NO;
 
     for (size_t i = 0; i < itemCount; i++) {
@@ -688,7 +700,8 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         BOOL highPri = (d->flags & BK_MTB_IFLAG_HIGH_PRIORITY) != 0u;
 
         BKMacToolbarEntry *entry = _entries[ident];
-        if (entry && entry.kind != d->kind) {
+        BOOL isOver = (d->flags & BK_MTB_IFLAG_OVER_INSPECTOR) != 0u;
+        if (entry && (entry.kind != d->kind || entry.over != isOver)) {
             if (entry.searchItem) entry.searchItem.searchField.delegate = nil;
             [_entries removeObjectForKey:ident];
             [_entriesById removeObjectForKey:@(d->item_id)];
@@ -709,6 +722,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
             entry.itemId = d->item_id;
             entry.kind = d->kind;
             entry.ident = ident;
+            entry.over = isOver;
             entry.liveValue = d->value;
             entry.lastAppValue = d->value;
 
@@ -750,6 +764,23 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
                 seg.target = self;
                 seg.action = @selector(onToolbarSegmentedAction:);
                 ti.view = seg;
+                if (isOver) {
+                    // It narrows from the right, and what no longer fits is cut off
+                    NSView *box = [[NSView alloc] initWithFrame:seg.frame];
+                    box.clipsToBounds = YES;
+                    box.translatesAutoresizingMaskIntoConstraints = NO;
+                    seg.translatesAutoresizingMaskIntoConstraints = NO;
+                    [box addSubview:seg];
+                    entry.overWidth = [box.widthAnchor constraintEqualToConstant:120.0];
+                    entry.overWhole = [seg.trailingAnchor constraintEqualToAnchor:box.trailingAnchor];
+                    [NSLayoutConstraint activateConstraints:@[
+                        entry.overWhole,
+                        [seg.leadingAnchor constraintEqualToAnchor:box.leadingAnchor],
+                        [seg.topAnchor constraintEqualToAnchor:box.topAnchor],
+                        [seg.bottomAnchor constraintEqualToAnchor:box.bottomAnchor],
+                    ]];
+                    ti.view = box;
+                }
                 entry.segmentedControl = seg;
                 entry.toolbarItem = ti;
             } else if (d->kind == BK_MTB_ITEM_SLIDER) {
@@ -784,6 +815,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         }
 
         NSToolbarItem *ti = entry.toolbarItem;
+        if (isOver) [over addObject:entry];
         entry.disabled = disabled;
         if (![entry.lastLabel isEqualToString:lblStr]) {
             ti.label = lblStr;
@@ -856,8 +888,11 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
                 for (NSUInteger si = 0; si < parts.count; si++) {
                     NSString *p = parts[si];
                     if ([p hasPrefix:@"sf:"] && p.length > 3) {
-                        NSString *sn = [p substringFromIndex:3];
-                        NSImage *img = [NSImage imageWithSystemSymbolName:sn accessibilityDescription:sn];
+                        // "sf:folder|Files": the name is for VoiceOver and the pointer
+                        NSArray<NSString *> *face = [[p substringFromIndex:3] componentsSeparatedByString:@"|"];
+                        NSString *sn = face.firstObject, *named = face.lastObject;
+                        NSImage *img = [NSImage imageWithSystemSymbolName:sn accessibilityDescription:named];
+                        [seg setToolTip:face.count > 1u ? named : nil forSegment:(NSInteger)si];
                         [seg setImage:img forSegment:(NSInteger)si];
                         [seg setImageScaling:NSImageScaleProportionallyDown forSegment:(NSInteger)si];
                         [seg setLabel:@"" forSegment:(NSInteger)si];
@@ -1017,14 +1052,44 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         }
     }
 
+    _wantedIds = [desiredIds copy];
     [_orderedIds setArray:desiredIds];
+    _over = over.count > 0u ? over : nil;
+    _overFor = -1.0;
+    if (_over) [self followInspector];
+    else [self showItems:desiredIds in:tb replaced:kindReplaced];
+    if (!_over) _overRests = NO;
 
+    if (@available(macOS 13.0, *)) {
+        if (![tb.centeredItemIdentifiers isEqualToSet:desiredCentered]) {
+            tb.centeredItemIdentifiers = desiredCentered;
+        }
+    }
+
+    // Prune stale custom entries no longer in the toolbar
+    NSMutableArray<NSString *> *stale = nil;
+    for (NSString *k in _entries) {
+        if (![usedCustomIdents containsObject:k]) {
+            if (!stale) stale = [NSMutableArray array];
+            [stale addObject:k];
+        }
+    }
+    for (NSString *k in stale) {
+        BKMacToolbarEntry *old = _entries[k];
+        if (old.searchItem) old.searchItem.searchField.delegate = nil;
+        [_entriesById removeObjectForKey:@(old.itemId)];
+        [_entries removeObjectForKey:k];
+    }
+}
+
+/// Brings the toolbar's items in line with `desiredIds`.
+- (void)showItems:(NSArray<NSToolbarItemIdentifier> *)desiredIds in:(NSToolbar *)tb replaced:(BOOL)replaced {
     // Minimal diff against tb.items so active NSSearchToolbarItem keeps focus when sibling items change!
     NSMutableArray<NSToolbarItemIdentifier> *curIds = [NSMutableArray arrayWithCapacity:tb.items.count];
     for (NSToolbarItem *it in tb.items) {
         [curIds addObject:it.itemIdentifier];
     }
-    if (kindReplaced || ![curIds isEqualToArray:desiredIds]) {
+    if (replaced || ![curIds isEqualToArray:desiredIds]) {
         for (NSUInteger idx = 0; idx < desiredIds.count; idx++) {
             NSToolbarItemIdentifier wantId = desiredIds[idx];
             while (idx < tb.items.count && ![tb.items[idx].itemIdentifier isEqualToString:wantId]) {
@@ -1061,27 +1126,117 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
             [tb removeItemAtIndex:(NSInteger)tb.items.count - 1];
         }
     }
+}
 
-    if (@available(macOS 13.0, *)) {
-        if (![tb.centeredItemIdentifiers isEqualToSet:desiredCentered]) {
-            tb.centeredItemIdentifiers = desiredCentered;
+/// The view that a toolbar shows an item in. AppKit has no public way from one to the other.
+static NSView *bk_toolbar_viewer(NSView *in, NSToolbarItem *item) {
+    if ([NSStringFromClass(in.class) isEqualToString:@"NSToolbarItemViewer"]) {
+        return [in respondsToSelector:@selector(item)] && [(id)in performSelector:@selector(item)] == item ? in : nil;
+    }
+    for (NSView *v in in.subviews) {
+        NSView *found = [v isKindOfClass:BKCanvasView.class] ? nil : bk_toolbar_viewer(v, item);
+        if (found) return found;
+    }
+    return nil;
+}
+
+/// What is inside the glass of an item: its button, or the tabs. nil while it isn't in the toolbar.
+- (NSView *)contentOf:(BKMacToolbarEntry *)entry {
+    if (entry.segmentedControl) return entry.segmentedControl;
+    NSWindow *win = _canvas.window;
+    return bk_toolbar_viewer(win.contentView.superview, entry.toolbarItem).subviews.firstObject;
+}
+
+/// How wide an item over the inspector is when it is whole.
+- (CGFloat)wholeWidthOf:(BKMacToolbarEntry *)entry {
+    if (entry.overWidth) return entry.segmentedControl.intrinsicContentSize.width;
+    if (_overRests) {
+        CGFloat w = [self contentOf:entry].frame.size.width;
+        if (w > 1.0) entry.buttonWidth = w;
+    }
+    if (entry.buttonWidth > 0.0) return entry.buttonWidth;
+    // It was never in a toolbar
+    NSToolbarItem *ti = entry.toolbarItem;
+    CGFloat words = ti.title.length > 0u ? ceil([ti.title sizeWithAttributes:@{NSFontAttributeName: [NSFont systemFontOfSize:13.0]}].width) + 24.0 : 0.0;
+    return words + (ti.image ? 36.0 : 0.0) + (entry.menuItem.showsIndicator ? 7.0 : 0.0);
+}
+
+/// The items over the inspector go with its edge: as it closes they are cut off at the right and fade, and each is gone before
+/// there is no more room for it. So they never stand over the page, nor make the items beside them jump. Called for each step
+/// of a slide.
+- (void)followInspector {
+    BkWindowSlot *slot = bk_slot_get(_handle);
+    NSToolbar *tb = slot ? slot->window.toolbar : nil;
+    if (!_over || !_active || tb.delegate != self) return;
+    BKMacHostedSplitManager *sm = _canvas ? (BKMacHostedSplitManager *)[_canvas performSelector:@selector(splitManager)] : nil;
+    BOOL has = sm.active && sm.hasInspector;
+    CGFloat shown = has ? sm.inspectorShown : 0.0, whole = has ? sm.inspectorWidth : 0.0;
+    if (shown == _overFor) return;
+    _overFor = shown;
+
+    // Beside them: the button that hides the inspector, and the gaps
+    static const CGFloat beside = 60.0, gap = 8.0, apart = 8.0, least = 36.0, spaceFrom = 44.0;
+    NSMutableArray<NSToolbarItemIdentifier> *ids = [_wantedIds mutableCopy];
+    // The space right of them holds the button at the window's edge. In a closed inspector it would push the page's items away.
+    NSUInteger space = [ids indexOfObject:_over.lastObject.ident] + 1u;
+    if (shown <= spaceFrom && space < ids.count && [ids[space] isEqualToString:NSToolbarFlexibleSpaceItemIdentifier]) [ids removeObjectAtIndex:space];
+
+    // An open pane that is too narrow for all of them leaves it to AppKit, which puts the rest in a menu
+    BOOL rests = shown > 0.0 && shown >= whole - 0.5;
+    CGFloat spare[_over.count], most[_over.count], x = 0.0;
+    for (NSUInteger i = 0; i < _over.count; i++) {
+        BKMacToolbarEntry *e = _over[i];
+        CGFloat full = [self wholeWidthOf:e], keeps = e.overWidth ? least : full;
+        spare[i] = shown - beside - x - keeps;
+        most[i] = whole - beside - x - keeps;
+        if (e.overWidth) {
+            spare[i] = fmin(spare[i], full - least);
+            most[i] = fmin(most[i], full - least);
+        }
+        if (!rests && spare[i] < 0.0) {
+            NSUInteger at = [ids indexOfObject:e.ident];
+            [ids removeObjectAtIndex:at];
+            if (at > 0u && [ids[at - 1u] isEqualToString:NSToolbarSpaceItemIdentifier]) [ids removeObjectAtIndex:at - 1u];
+        }
+        // A fixed space keeps the tabs and the first button in glass of their own
+        x += full + gap + (e.overWidth ? apart : 0.0);
+    }
+    _overRests = rests;
+    [_orderedIds setArray:ids];
+
+    [NSAnimationContext beginGrouping];
+    NSAnimationContext.currentContext.duration = 0.0;
+    NSAnimationContext.currentContext.allowsImplicitAnimation = NO;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSUInteger i = 0; i < _over.count; i++) {
+        BKMacToolbarEntry *e = _over[i];
+        (rests ? e.overWidth : e.overWhole).active = NO;
+        (rests ? e.overWhole : e.overWidth).active = YES;
+        e.overWidth.constant = least + fmax(0.0, spare[i]);
+    }
+    [self showItems:ids in:tb replaced:NO];
+    Class platter = NSClassFromString(@"NSToolbarPlatterView");
+    NSView *glass = nil;
+    for (NSUInteger i = 0; i < _over.count; i++) {
+        if (!rests && spare[i] < 0.0) continue;
+        // What it shows fades first, then the glass around it. Neither jumps where the pane has little room to spare when open.
+        BOOL solid = rests || spare[i] >= most[i];
+        CGFloat inner = fmax(1.0, fmin(_over[i].overWidth ? 70.0 : 28.0, most[i] - 8.0)), outer = fmax(1.0, fmin(least, most[i]));
+        NSView *content = [self contentOf:_over[i]];
+        content.alphaValue = solid ? 1.0 : fmin(1.0, fmax(0.0, (spare[i] - 8.0) / inner));
+        for (NSView *v = content; v && v != slot->window.contentView; v = v.superview) {
+            // Buttons side by side share it, and the first of them stays longest
+            if (platter && [v isKindOfClass:platter] && v != glass) {
+                glass = v;
+                v.alphaValue = solid ? 1.0 : fmin(1.0, spare[i] / outer);
+            }
+            // A toolbar grows new items from nothing, which is one motion too many here
+            if (!solid) [v.layer removeAllAnimations];
         }
     }
-
-    // Prune stale custom entries no longer in the toolbar
-    NSMutableArray<NSString *> *stale = nil;
-    for (NSString *k in _entries) {
-        if (![usedCustomIdents containsObject:k]) {
-            if (!stale) stale = [NSMutableArray array];
-            [stale addObject:k];
-        }
-    }
-    for (NSString *k in stale) {
-        BKMacToolbarEntry *old = _entries[k];
-        if (old.searchItem) old.searchItem.searchField.delegate = nil;
-        [_entriesById removeObjectForKey:@(old.itemId)];
-        [_entries removeObjectForKey:k];
-    }
+    [CATransaction commit];
+    [NSAnimationContext endGrouping];
 }
 
 - (void)getLayout:(BkMacToolbarLayout *)outLayout {

@@ -231,3 +231,156 @@ test "text_replace carries its field, range and text" {
     assert(fx.cmds[0].kind == UI_FX_TEXT_REPLACE && fx.cmds[0].a == "note" && fx.cmds[0].b == "@ann ")
     assert(fx.cmds[0].msg_idx_a == 3i64 && fx.cmds[0].msg_idx_b == 6i64)
 }
+
+enum TabsMsg { To(u64), Pin }
+
+fn tabs_draw(mut app: App<TabsMsg>, mut tab: u64, message: bool) {
+    app.destination("a", "A", "a") { d =>
+        d.toolbar_button("pin", "Pin", "pin", .Plain, .Pin)
+        d.toggle_detail(tab)
+        d.detail("info", "Info") { p =>
+            if message {
+                p.tabs_changed("tab", ["info.circle", "folder"], ["Info", "Files", "Words"], tab) { to => .To(to) }
+            } else {
+                p.tabs("tab", ["info.circle", "folder"], ["Info", "Files", "Words"], mut tab)
+            }
+            p.toolbar_button("pin", "Pin", "pin", .Plain, .Pin)
+            p.toolbar_menu("more", "More", "ellipsis") { m => m.option("One", false, .Pin) }
+            p.form { f => f.section("") { s => s.text("Detail") } }
+        }
+    }
+}
+
+test "tabs bind their index, or send it, once for each pick" {
+    let app = App<TabsMsg>.new(UiFrameInputs.empty())
+    let tab = 0u64
+    tabs_draw(mut app, mut tab, false)
+    assert(app.plan.destinations[0].detail_toggles == .Some(0u64) && app.plan.destinations[0].root_page.tabs is .None)
+    let .Some(tabs) = app.plan.destinations[0].detail_page.tabs.clone() else { assert(false); return }
+    assert(tabs.options.len() == 3u64 && tabs.options[0].checked && !tabs.options[1].checked)
+    assert(tabs.options[1].label == "Files" && tabs.options[1].symbol == "folder" && tabs.options[2].symbol == "")
+
+    let pick = UiFrameInputs.empty()
+    pick.menu_action_id = tabs.options[2].item_id
+    let bound = App<TabsMsg>.new(pick.clone())
+    tabs_draw(mut bound, mut tab, false)
+    assert(tab == 2u64 && bound.emitted.len() == 0u64)
+    let .Some(after) = bound.plan.destinations[0].detail_page.tabs.clone() else { assert(false); return }
+    assert(after.options[2].checked && !after.options[0].checked)
+
+    let from = 0u64
+    let sent = App<TabsMsg>.new(pick.clone())
+    tabs_draw(mut sent, mut from, true)
+    assert(from == 0u64 && sent.emitted.len() == 1u64 && sent.emitted[0] is .To(2))
+    // The one that is chosen already, and a second pass over the same events, say nothing
+    let same = App<TabsMsg>.new(pick.clone())
+    tabs_draw(mut same, mut tab, true)
+    assert(same.emitted.len() == 0u64)
+    pick.consumed = true
+    let again = App<TabsMsg>.new(pick)
+    tabs_draw(mut again, mut from, true)
+    assert(again.emitted.len() == 0u64)
+}
+
+test "an index past the last tab chooses none, and no tabs are none" {
+    let app = App<TabsMsg>.new(UiFrameInputs.empty())
+    app.destination("a", "A", "a") { d =>
+        d.tabs_changed("tab", [], ["One"], 9u64) { to => .To(to) }
+        d.detail("info", "Info") { p => p.tabs_changed("tab", [], [], 0u64) { to => .To(to) } }
+    }
+    let .Some(tabs) = app.plan.destinations[0].root_page.tabs.clone() else { assert(false); return }
+    assert(!tabs.options[0].checked && app.plan.destinations[0].detail_page.tabs is .None)
+}
+
+test "toggle_detail turns the detail round where the person can see it" {
+    let r = UiDetailRequests {}
+    r.note([s2_toggled("a", 4u64, true), s2_toggled("b", 0u64, true)], 0i64)
+    assert(r.toggle == "" && r.now == "") // the first count, whatever it is
+    r.note([s2_toggled("a", 5u64, true), s2_toggled("b", 0u64, true)], 0i64)
+    assert(r.toggle == "a" && r.now == "")
+    r.note([s2_toggled("a", 5u64, true), s2_toggled("b", 0u64, true)], 0i64)
+    assert(r.toggle == "a") // a frame that is drawn twice still has it to do
+    r.done()
+    r.note([s2_toggled("a", 5u64, true), s2_toggled("b", 1u64, true)], 0i64)
+    assert(r.toggle == "")
+    // One that changed while another destination was shown is over when its own comes, also in the frame that brings it
+    r.note([s2_toggled("a", 5u64, true), s2_toggled("b", 1u64, true)], 1i64)
+    assert(r.toggle == "")
+    r.note([s2_toggled("a", 6u64, true), s2_toggled("b", 1u64, true)], 0i64)
+    assert(r.toggle == "")
+    r.note([s2_toggled("a", 7u64, true), s2_toggled("b", 1u64, true)], 0i64)
+    assert(r.toggle == "a")
+}
+
+fn s2_toggled(id: str, count: u64, reveal: bool) -> UiDestinationPlan {
+    let d = s2_dest(id, 0u64, reveal)
+    d.detail_shows = .None
+    d.detail_toggles = .Some(count)
+    d
+}
+
+test "toggle_detail beside show_detail and reveal_detail" {
+    let r = UiDetailRequests {}
+    let both = s2_dest("a", 0u64, true)
+    both.detail_toggles = .Some(0u64)
+    r.note([both.clone()], 0i64)
+    both.detail_shows = .Some(1u64)
+    both.detail_toggles = .Some(1u64)
+    r.note([both.clone()], 0i64)
+    assert(r.now == "a" && r.toggle == "a") // the runtimes let `now` win
+    r.done()
+    // A detail that `reveal_detail(false)` hides is there from the first toggle on
+    let hidden = UiDetailRequests {}
+    hidden.note([s2_toggled("a", 0u64, false)], 0i64)
+    assert(!hidden.wants_inspector(s2_toggled("a", 0u64, false)))
+    hidden.note([s2_toggled("a", 1u64, false)], 0i64)
+    assert(hidden.toggle == "a" && hidden.wants_inspector(s2_toggled("a", 1u64, false)))
+}
+
+test "the tabs and buttons of a detail page stand over the inspector" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Tabs", 1200.0, 700.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Tabs", "dev.bloodkit.test.tabs")
+        let app = App<TabsMsg>.new(UiFrameInputs.empty())
+        let tab = 1u64
+        tabs_draw(mut app, mut tab, false)
+        let dest = app.plan.destinations[0].clone()
+        let tb = mac_toolbar_begin(ctx, "A", "")
+        ui_mac_toolbar_items(mut rt, ctx, mut tb, dest.root_page, false, false, Color.clear())
+        assert(ui_mac_toolbar_tabs(mut rt, ctx, mut tb, dest.detail_page, true))
+        ui_mac_toolbar_items(mut rt, ctx, mut tb, dest.detail_page, false, false, Color.clear(), "detail/")
+        assert(tb.items.len() == 4u64)
+        assert((tb.items[0].flags & MTB_IFLAG_OVER_INSPECTOR) == 0u32)
+        assert(tb.items[1].kind == MTB_ITEM_SEGMENTED && (tb.items[1].value - 1.0).abs() < 0.01)
+        for i in 1u64..4u64 { assert((tb.items[i].flags & MTB_IFLAG_OVER_INSPECTOR) != 0u32) }
+        // Those of any other page stand where its buttons do
+        let own = mac_toolbar_begin(ctx, "A", "")
+        assert(ui_mac_toolbar_tabs(mut rt, ctx, mut own, dest.detail_page, false) && !ui_mac_toolbar_tabs(mut rt, ctx, mut own, dest.root_page, false))
+        assert(own.items.len() == 1u64 && (own.items[0].flags & MTB_IFLAG_OVER_INSPECTOR) == 0u32)
+        window_destroy(win)
+    }
+}
+
+test "tabs take the title's place on iPhone and iPad" {
+    let app = App<TabsMsg>.new(UiFrameInputs.empty())
+    let tab = 1u64
+    tabs_draw(mut app, mut tab, false)
+    let page = app.plan.destinations[0].detail_page.clone()
+
+    let bars = HostedBarsBuilder.new()
+    hosted_bars_push_level(mut bars, "Info", "", "", HNAV_LARGE_NEVER)
+    ui_ios_add_toolbar_to_bars(mut bars, page)
+    assert(bars.buttons.len() == 3u64 && (bars.buttons[0].flags & HNAV_BTN_TABS) != 0u32 && bars.buttons[0].menu_count == 3u32)
+    assert((bars.buttons[1].flags & HNAV_BTN_TABS) == 0u32 && (bars.buttons[2].flags & HNAV_BTN_TABS) == 0u32)
+
+    let split = IOSSplitBuilder.new(true)
+    let _ = ios_split_push_primary(mut split, "A", "", "", HNAV_LARGE_ALWAYS)
+    let _ = ios_split_push_secondary(mut split, "Info", "", "", HNAV_LARGE_NEVER)
+    ui_ios_add_toolbar_to_split(mut split, ISPLIT_COL_SECONDARY, page)
+    assert(split.primary_buttons.len() == 0u64 && split.secondary_buttons.len() == 3u64)
+    assert((split.secondary_buttons[0].flags & HNAV_BTN_TABS) != 0u32 && split.secondary_buttons[0].menu_count == 3u32)
+    assert((split.cfg.flags & ISPLIT_TOGGLE_PRIMARY) == 0u32)
+    ios_split_toggle_primary(mut split)
+    assert((split.cfg.flags & ISPLIT_TOGGLE_PRIMARY) != 0u32)
+}

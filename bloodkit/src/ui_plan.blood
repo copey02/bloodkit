@@ -74,6 +74,13 @@ pub struct UiToolbarItemPlan {
     pub menu_options: Vec<UiMenuOptionPlan>
 }
 
+/// The tabs of a page, in the window's toolbar or the navigation bar (`Page.tabs`). The chosen one is `checked`.
+@derive(Eq)
+pub struct UiToolbarTabsPlan {
+    pub id: str
+    pub options: Vec<UiMenuOptionPlan>
+}
+
 @derive(Eq)
 pub struct UiColumnPlan {
     pub name: str
@@ -611,6 +618,8 @@ pub struct UiPagePlan {
     /// On iPhone: the search field stays while the page scrolls (UIKit hides it by default)
     pub search_stays: bool
     pub toolbar: Vec<UiToolbarItemPlan>
+    /// Tabs beside the toolbar's buttons
+    pub tabs: Option<UiToolbarTabsPlan> = .None
     pub collections: Vec<UiCollectionPlan>
     pub grids: Vec<UiGridPlan>
     pub form_sections: Vec<UiFormSectionPlan>
@@ -995,6 +1004,8 @@ pub struct UiDestinationPlan {
     pub reveal_detail: bool = true
     /// The count given to `Destination.show_detail`.
     pub detail_shows: Option<u64> = .None
+    /// The count given to `Destination.toggle_detail`.
+    pub detail_toggles: Option<u64> = .None
     /// Minimum width requested for the inspector pane, 0 for the default.
     pub detail_min_w: f32 = 0.0
     /// Shimmering working indicator (sidebar on the Mac, tab fallback on iOS).
@@ -1140,34 +1151,61 @@ pub fn ui_detail_reveal_should_open(prev_in: str, prev_reveal: bool, id: str, re
     !prev_reveal
 }
 
-/// What `Destination.show_detail` asked for so far.
+/// What `Destination.show_detail` and `toggle_detail` asked for so far.
 pub struct UiDetailRequests {
     /// The last count seen of each destination
     pub seen: Vec<(str, u64)> = Vec.new()
+    /// The same of `toggle_detail`
+    pub toggled: Vec<(str, u64)> = Vec.new()
     /// Destinations that `reveal_detail(false)` hides the detail of, but that were asked to show it since
     pub shown: Vec<str> = Vec.new()
     /// The destination whose detail is to open in this frame, or ""
     pub now: str = ""
+    /// The destination whose detail is to open or close in this frame, whichever it isn't, or "". `now` comes first.
+    pub toggle: str = ""
+    /// The active destination of the last frame
+    pub active: str = ""
 }
 
-/// Compares the counts with the last ones. The first count of a destination opens nothing, and a change waits until its
-/// destination is the active one.
+/// Notes a count and gives whether it differs from the last one. The first one doesn't.
+priv fn ui_count_changed(mut seen: Vec<(str, u64)>, id: str, count: u64) -> bool {
+    for i in 0..seen.len() {
+        if seen[i].0 != id { continue }
+        if seen[i].1 == count { return false }
+        seen[i] = (id.clone(), count)
+        return true
+    }
+    seen.push((id.clone(), count))
+    false
+}
+
+/// Compares the counts with the last ones. The first count of a destination opens nothing. A new one of `show_detail` waits
+/// until its destination is the active one, and a new one of `toggle_detail` counts only where the person can see it happen.
 pub fn UiDetailRequests.note(mut r: UiDetailRequests, dests: [UiDestinationPlan], active: i64) {
     for i in 0..dests.len() {
         let d = dests[i]
         let is_active = active >= 0i64 && active.to_u64() == i
         if is_active && d.reveal_detail { r.shown.retain({ id => id != d.id }) }
-        let .Some(count) = d.detail_shows else { continue }
-        let at = 0u64
-        while at < r.seen.len() && r.seen[at].0 != d.id { at = at + 1u64 }
-        if at == r.seen.len() {
-            r.seen.push((d.id.clone(), count))
-        } else if r.seen[at].1 != count && is_active && d.has_detail {
-            r.seen[at] = (d.id.clone(), count)
-            r.now = d.id.clone()
-            if !d.reveal_detail && !r.shown.contains(d.id) { r.shown.push(d.id.clone()) }
+        let asked = false
+        if d.detail_shows is .Some(count) {
+            let known = false
+            for s in r.seen { if s.0 == d.id { known = true } }
+            if !known || (is_active && d.has_detail) { asked = ui_count_changed(mut r.seen, d.id, count) }
         }
+        let turned = false
+        if d.detail_toggles is .Some(count) {
+            turned = ui_count_changed(mut r.toggled, d.id, count) && is_active && d.has_detail && r.active == d.id
+        }
+        if asked { r.now = d.id.clone() }
+        if turned { r.toggle = d.id.clone() }
+        if (asked || turned) && !d.reveal_detail && !r.shown.contains(d.id) { r.shown.push(d.id.clone()) }
     }
+    r.active = if active >= 0i64 { dests[active.to_u64()].id.clone() } else { "" }
+}
+
+pub fn UiDetailRequests.done(mut r: UiDetailRequests) {
+    r.now = ""
+    r.toggle = ""
 }
 
 /// Whether the Mac window has an inspector for this destination, open or closed.

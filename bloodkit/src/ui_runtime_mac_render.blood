@@ -2186,6 +2186,7 @@ priv fn ui_mac_goes_under_bar(page: UiPagePlan) -> bool { page.blocks.len() == 1
 
 /// The page's own buttons and search field in the window's toolbar.
 priv fn ui_mac_page_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, has_tint: bool, tint: Color) needs { BkHost } {
+    if ui_mac_toolbar_tabs(mut rt, ctx, mut tb, page, false) && page.toolbar.len() > 0u64 { mac_toolbar_space(mut tb) }
     ui_mac_toolbar_items(mut rt, ctx, mut tb, page, false, has_tint, tint)
     if page.has_search {
         let q = page.search_query.clone()
@@ -2204,8 +2205,29 @@ priv fn ui_mac_page_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb:
 
 priv fn ui_is_primary_item(item: UiToolbarItemPlan) -> bool { !item.is_menu && item.role is .Primary }
 
-/// The buttons before a page's search field, or those after it: Apple puts the one filled button last.
+/// The page's tabs, if it has any. `over` puts them over the inspector.
+priv fn ui_mac_toolbar_tabs(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, over: bool) -> bool needs { BkHost } {
+    let .Some(tabs) = page.tabs else { return false }
+    let native = ctx_use_mac_native_controls(ctx)
+    let faces: Vec<str> = Vec.with_capacity(tabs.options.len())
+    let chosen = 0u64
+    for i in 0..tabs.options.len() {
+        let o = tabs.options[i]
+        if o.checked { chosen = i }
+        faces.push(if native && o.symbol.len() > 0u64 { "sf:${o.symbol}|${o.label}" } else { o.label.clone() })
+    }
+    let tb_id = if !native { tabs.id.clone() } else if over { "detail/${ui_key_id(tabs.id)}" } else { ui_key_id(tabs.id) }
+    if mac_toolbar_segmented_item(mut tb, ctx, tb_id, if page.title.len() > 0u64 { page.title } else { "Tabs" }, faces.view_of(), mut chosen, false, false, over) {
+        rt.next_menu_action = tabs.options[chosen].item_id
+        rt.needs_settle = true
+    }
+    true
+}
+
+/// The buttons before a page's search field, or those after it: Apple puts the one filled button last. Those of the inspector
+/// have a `prefix`.
 priv fn ui_mac_toolbar_items(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, after_search: bool, has_tint: bool, tint: Color, prefix: str = "") needs { BkHost } {
+    let over = prefix.len() > 0u64
     for ti in 0..page.toolbar.len() {
         let item = page.toolbar[ti].clone()
         if (page.has_search && ui_is_primary_item(item)) != after_search { continue }
@@ -2216,7 +2238,7 @@ priv fn ui_mac_toolbar_items(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb
         let words = if item.symbol.len() == 0u64 { item.label.clone() } else { "" }
         if item.is_menu {
             let mb = ui_build_menu_builder(item.menu_options.view_of())
-            if mac_toolbar_menu(mut tb, ctx, tb_id, item.label, words, item.symbol, mb, true, item.disabled) is .Some(mid) {
+            if mac_toolbar_menu(mut tb, ctx, tb_id, item.label, words, item.symbol, mb, true, item.disabled, over) is .Some(mid) {
                 rt.next_menu_action = mid
                 rt.needs_settle = true
             }
@@ -2224,7 +2246,7 @@ priv fn ui_mac_toolbar_items(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb
             let primary = item.role is .Primary
             let tinted = primary && has_tint
             if mac_toolbar_item_ex(mut tb, ctx, tb_id, item.label, words, item.symbol, item.label,
-                false, primary, false, tinted, if tinted { tint } else { Color.clear() }, item.disabled) {
+                false, primary, false, tinted, if tinted { tint } else { Color.clear() }, item.disabled, over) {
                 rt.next_toolbar_action = item.action_id
                 rt.needs_settle = true
             }
@@ -2460,11 +2482,19 @@ pub fn ui_render_mac(
     let lay = ui_mac_panes(mut rt, win, want_sidebar, want_inspector, limits)
 
     // `Destination.reveal_detail`: open on frame 1, on destination switches, and when reveal turns back on.
-    // `Destination.show_detail`: open whenever the app asks again.
+    // `Destination.show_detail`: open whenever the app asks again. `toggle_detail`: open or close.
     if active_di >= 0i64 && active_dest.has_detail {
         let should_open = ui_detail_reveal_should_open(rt.detail_shown_in, rt.detail_revealed, active_dest.id, active_dest.reveal_detail, active_dest.has_detail, lay.inspector_visible)
-        let asked = rt.detail_requests.now == active_dest.id && !(lay.inspector_visible && rt.chrome.inspector_open)
-        rt.detail_requests.now = ""
+        let is_open = lay.inspector_visible && rt.chrome.inspector_open
+        let shows = rt.detail_requests.now == active_dest.id
+        let turned = rt.detail_requests.toggle == active_dest.id && !shows
+        rt.detail_requests.done()
+        let asked = !is_open && (turned || shows)
+        if turned && is_open {
+            chrome_set_inspector_open(mut rt.chrome, false, true)
+            rt.needs_settle = true
+            lay = chrome_layout_hosted(mut rt.chrome, win)
+        }
         if should_open || asked {
             if limits.min_w > 1.0 && limits.available_w < limits.min_w {
                 let need = limits.sidebar_w + limits.content_min_w + limits.min_w
@@ -2510,9 +2540,15 @@ pub fn ui_render_mac(
     }
     if want_inspector {
         mac_toolbar_inspector_separator(mut tb)
-        // The detail page's own buttons stand over its pane, before the button that hides it, and go when it is hidden.
-        if lay.inspector_visible {
-            ui_mac_toolbar_items(mut rt, ctx, mut tb, plan.destinations[active_di.to_u64()].detail_page, false, plan.has_tint, plan.tint, "detail/")
+        // The detail page's own tabs and buttons stand over its pane, before the button that hides it. AppKit's side gets them
+        // all the time and lets them come and go with the pane's edge (`followInspector`); drawn ones go when it is hidden.
+        if lay.inspector_visible || ctx_use_mac_native_controls(ctx) {
+            let detail = plan.destinations[active_di.to_u64()].detail_page
+            let tabs = ui_mac_toolbar_tabs(mut rt, ctx, mut tb, detail, true)
+            if tabs && detail.toolbar.len() > 0u64 { mac_toolbar_space(mut tb) }
+            ui_mac_toolbar_items(mut rt, ctx, mut tb, detail, false, plan.has_tint, plan.tint, "detail/")
+            // They stand at the pane's edge, and the button that hides it at the window's
+            if tabs || detail.toolbar.len() > 0u64 { mac_toolbar_flexible_space(mut tb) }
         }
         mac_toolbar_toggle_inspector(mut tb)
     }

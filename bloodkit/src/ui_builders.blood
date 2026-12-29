@@ -3121,6 +3121,48 @@ pub fn Page.search_stays<Msg>(mut p: Page<Msg>) {
     p.plan.search_stays = true
 }
 
+/// Tabs for a page that shows one of several things, such as an inspector: an SF Symbol for each and its name in `labels`,
+/// for VoiceOver and the pointer. A name without a symbol is shown itself. `selected` is the index of the tab that is chosen.
+///
+/// On the Mac the tabs of a detail page stand over the inspector, in the window's toolbar, and go with the pane's edge while
+/// it opens and closes, as the page's buttons do. Those of another page stand before its buttons. On iPhone and iPad they are a
+/// segmented control in place of the title in the navigation bar.
+///
+/// ```blood
+/// d.detail("info", "Details") { p =>
+///     p.tabs("tab", ["info.circle", "folder"], ["Info", "Files"], mut win.tab)
+///     if win.tab == 0u64 { draw_info(mut p) } else { draw_files(mut p) }
+/// }
+/// ```
+pub fn Page.tabs<Msg>(mut p: Page<Msg>, id: str, symbols: [str], labels: [str], mut selected: u64) {
+    let id = ui_key(p.inputs, UI_KEY_TOOLBAR, id)
+    let tabs = UiToolbarTabsPlan { id: id.clone(), options: Vec.new() }
+    for i in 0..labels.len() {
+        let tab = ui_menu_action_id("${p.plan.id}::tabs::${id}", i, labels[i])
+        if !p.inputs.consumed && p.inputs.menu_action_id == tab && i != selected {
+            selected = i
+            p.binding_changed = true
+        }
+        tabs.options.push(UiMenuOptionPlan {
+            item_id: tab, label: labels[i].clone(), symbol: if i < symbols.len() { symbols[i].clone() } else { "" },
+            checked: false, disabled: false, destructive: false, is_separator: false,
+        })
+    }
+    if selected < tabs.options.len() { tabs.options[selected].checked = true }
+    p.plan.tabs = if tabs.options.len() > 0u64 { .Some(move tabs) } else { .None }
+}
+
+/// `Page.tabs` that sends a message for the tab the person chose, with its index, in place of binding a variable.
+@inline
+pub fn Page.tabs_changed<Msg>(
+    mut p: Page<Msg>, id: str, symbols: [str], labels: [str], selected: u64,
+    build_msg: (u64) -> Msg from { build_msg }
+) {
+    let next = selected
+    p.tabs(id, symbols, labels, mut next)
+    if next != selected { p.emitted.push(build_msg(next)) }
+}
+
 pub fn Page.toolbar_button<Msg>(mut p: Page<Msg>, id: str, label: str, symbol: str, role: UiButtonRole, move msg: Msg) {
     p.toolbar_button_disabled(id, label, symbol, role, false, move msg)
 }
@@ -3597,6 +3639,19 @@ pub fn Destination.show_detail<Msg>(mut d: Destination<Msg>, count: u64) {
     d.plan.detail_shows = .Some(count)
 }
 
+/// Opens the detail if it is closed, and closes it if it is open, when `count` differs from the last frame's: `show_detail` for
+/// a button or shortcut that does both. The Mac's inspector slides, also when it is turned round halfway. On iPad and an open
+/// iPhone Duo the detail is always there: a list that is away comes over it, one that lies over it goes away, and beside each
+/// other both stay. iPhone has no detail beside the page, so nothing happens there. The first count does nothing, nor does one
+/// that changes while another destination is shown. With a new count of `show_detail` in the same frame the detail opens.
+///
+/// ```blood
+/// d.toggle_detail(win.info_toggles)     // in `on`: .ToggleInfo => win.info_toggles = win.info_toggles + 1u64
+/// ```
+pub fn Destination.toggle_detail<Msg>(mut d: Destination<Msg>, count: u64) {
+    d.plan.detail_toggles = .Some(count)
+}
+
 /// Minimum inspector width in points for this destination (0 restores the 240 pt default). Clamped so
 /// the page keeps at least 380 pt beside the live sidebar and `min <= max` always holds.
 pub fn Destination.detail_min_width<Msg>(mut d: Destination<Msg>, width: f32) {
@@ -3643,6 +3698,22 @@ pub fn Destination.context_menu<Msg>(mut d: Destination<Msg>, body: (mut Menu<Ms
     body(mut m)
     for o in move m.options { d.plan.context_actions.push(move o) }
     for msg in move m.emitted { d.emitted.push(move msg) }
+}
+
+/// `Page.tabs` for the destination's own page.
+pub fn Destination.tabs<Msg>(mut d: Destination<Msg>, id: str, symbols: [str], labels: [str], mut selected: u64) {
+    d.root.tabs(id, symbols, labels, mut selected)
+}
+
+/// `Page.tabs_changed` for the destination's own page.
+@inline
+pub fn Destination.tabs_changed<Msg>(
+    mut d: Destination<Msg>, id: str, symbols: [str], labels: [str], selected: u64,
+    build_msg: (u64) -> Msg from { build_msg }
+) {
+    let next = selected
+    d.root.tabs(id, symbols, labels, mut next)
+    if next != selected { d.root.emitted.push(build_msg(next)) }
 }
 
 pub fn Destination.toolbar_button<Msg>(mut d: Destination<Msg>, id: str, label: str, symbol: str, role: UiButtonRole, move msg: Msg) {

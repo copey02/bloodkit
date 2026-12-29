@@ -1222,6 +1222,7 @@ enum {
     BK_HNAV_BTN_DISABLED  = 1u << 2,
     BK_HNAV_BTN_HAS_TINT  = 1u << 3,
     BK_HNAV_BTN_HAS_MENU  = 1u << 4,
+    BK_HNAV_BTN_TABS      = 1u << 5, // the menu's items are the segments of a control in the title's place
 };
 
 enum {
@@ -1633,6 +1634,7 @@ enum {
     BK_MTB_IFLAG_HIGH_PRIORITY = 1u << 6, // NSToolbarItemVisibilityPriorityHigh
     BK_MTB_IFLAG_NO_INDICATOR  = 1u << 7, // NSMenuToolbarItem.showsIndicator = NO
     BK_MTB_IFLAG_UNBORDERED    = 1u << 8, // item.bordered = NO (default: YES -> NSToolbarPlatterView)
+    BK_MTB_IFLAG_OVER_INSPECTOR = 1u << 9, // stands over the inspector and comes and goes with its edge
 };
 
 enum {
@@ -2012,6 +2014,7 @@ enum {
     BK_ISPLIT_SEARCH_HIDES_SCROLL  = 1u << 8,
     BK_ISPLIT_SEARCH_FORCE_TEXT    = 1u << 9,
     BK_ISPLIT_REVEAL_SECONDARY     = 1u << 10,  // once: hide a primary column over it, go back to it when collapsed
+    BK_ISPLIT_TOGGLE_PRIMARY       = 1u << 11,  // once: bring a primary column that is away over the secondary, or take it away
 };
 
 enum {

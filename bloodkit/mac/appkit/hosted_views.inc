@@ -960,6 +960,7 @@ static NSText *bk_editor_of(NSView *v) {
 - (NSSearchField *)searchField;
 - (void)refreshTrackingSeparators;
 - (void)refreshInspectorTrackingSeparator;
+- (void)followInspector;
 - (void)shutdown;
 @end
 
@@ -975,6 +976,9 @@ static NSText *bk_editor_of(NSView *v) {
 - (instancetype)initWithHandle:(uint64_t)handle canvas:(BKCanvasView *)canvas;
 - (void)syncSplit:(const BkMacSplitConfig *)cfg strings:(const uint8_t *)strings stringsLen:(size_t)stringsLen;
 - (void)readLayout:(BkMacSplitLayout *)outLayout;
+- (void)holdInspectorWidth;
+- (CGFloat)inspectorShown;
+- (CGFloat)inspectorWidth;
 - (void)toggleSidebar;
 - (void)toggleInspector;
 - (void)setOpenSidebar:(int32_t)sidebarOpen inspector:(int32_t)inspectorOpen animated:(BOOL)animated;
