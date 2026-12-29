@@ -524,6 +524,8 @@ void bk_get_system_colors(uint64_t handle, uint32_t is_light, uint32_t high_cont
         out_colors->selected_content_bg = bk_pack_uicolor(tintCol, tc);
         out_colors->unemphasized_selected_bg = bk_pack_uicolor([UIColor systemFillColor], tc);
         out_colors->alternating_row_bg = bk_pack_uicolor([UIColor secondarySystemBackgroundColor], tc);
+        out_colors->selected_control_text = out_colors->label;
+        out_colors->alternate_selected_control_text = 0xFFFFFFFFu;
         out_colors->quinary_label = bk_pack_uicolor([UIColor tertiarySystemFillColor], tc);
     }
 }

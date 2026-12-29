@@ -86,6 +86,13 @@ _LIB.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
 _LIB.proc_pid_rusage.restype = ctypes.c_int
 
 
+# proc_pid_rusage reports CPU time in Mach absolute ticks, including on Apple Silicon.
+_timebase = (ctypes.c_uint32 * 2)()
+if _LIB.mach_timebase_info(ctypes.byref(_timebase)) != 0 or not _timebase[1]:
+    raise RuntimeError("mach_timebase_info failed")
+_NUMER, _DENOM = _timebase
+
+
 def rusage(pid: int) -> dict:
     ri = rusage_info_v6()
     rc = _LIB.proc_pid_rusage(pid, 6, ctypes.byref(ri))
@@ -95,8 +102,8 @@ def rusage(pid: int) -> dict:
         "instructions": int(ri.ri_instructions),
         "phys_footprint": int(ri.ri_phys_footprint),
         "resident_size": int(ri.ri_resident_size),
-        "user_ns": int(ri.ri_user_time),
-        "sys_ns": int(ri.ri_system_time),
+        "user_ns": ri.ri_user_time * _NUMER // _DENOM,
+        "sys_ns": ri.ri_system_time * _NUMER // _DENOM,
     }
 
 

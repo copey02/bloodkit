@@ -95,6 +95,8 @@ void bk_get_system_colors(uint64_t handle, uint32_t is_light, uint32_t high_cont
             sc.grouped_bg = is_light ? 0xFFF2F2F7u : 0xFF000000u;
             sc.secondary_grouped_bg = is_light ? 0xFFFFFFFFu : 0xFF1C1C1Eu;
             sc.separator = bk_pack_nscolor([NSColor separatorColor]);
+            sc.selected_control_text = bk_pack_nscolor(NSColor.selectedControlTextColor);
+            sc.alternate_selected_control_text = bk_pack_nscolor(NSColor.alternateSelectedControlTextColor);
             sc.selected_content_bg = bk_pack_nscolor([NSColor selectedContentBackgroundColor]);
             sc.unemphasized_selected_bg = bk_pack_nscolor([NSColor unemphasizedSelectedContentBackgroundColor]);
             NSArray<NSColor *> *altCols = [NSColor alternatingContentBackgroundColors];

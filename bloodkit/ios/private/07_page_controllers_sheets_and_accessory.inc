@@ -96,6 +96,7 @@
 @end
 
 @interface BKIOSNavPageViewController : UIViewController
+@property (nonatomic, strong) UIView *bkSnapshot;
 @property (nonatomic, assign) uint32_t bkLevelIndex;
 @property (nonatomic, assign) uint64_t bkLastNavHash;
 @property (nonatomic, assign) uint32_t bkLargeTitleMode;
@@ -108,6 +109,14 @@
 @end
 
 @implementation BKIOSNavPageViewController
+- (void)preserveCanvas:(UIView *)canvas {
+    if (canvas.superview != self.view || _bkSnapshot) return;
+    _bkSnapshot = [canvas snapshotViewAfterScreenUpdates:NO];
+    if (!_bkSnapshot) return;
+    _bkSnapshot.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _bkSnapshot.userInteractionEnabled = NO;
+    [self.view addSubview:_bkSnapshot];
+}
 - (void)loadView {
     CGRect f = (_bkCanvasView && _bkCanvasView.bounds.size.width > 1.0) ? _bkCanvasView.bounds : CGRectMake(0, 0, 393, 852);
     UIView *v = [[UIView alloc] initWithFrame:f];
@@ -552,51 +561,44 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 }
 @end
 
-@interface BKIOSNavBarCrossFadeAnimator : NSObject <UIViewControllerAnimatedTransitioning>
-@property (nonatomic, weak) BKIOSCanvasView *canvasView;
-@property (nonatomic, assign) UINavigationControllerOperation operation;
-@property (nonatomic, copy) void (^onComplete)(BOOL cancelled);
+// Only the low-level, caller-driven percent API needs a custom interaction controller.
+@interface BKIOSDrivenPop : NSObject <UIViewControllerAnimatedTransitioning, UINavigationControllerDelegate>
+@property (nonatomic, strong) UIPercentDrivenInteractiveTransition *driver;
+@property (nonatomic, copy) dispatch_block_t onComplete;
 @end
 
-@implementation BKIOSNavBarCrossFadeAnimator
+@implementation BKIOSDrivenPop
+- (id<UIViewControllerAnimatedTransitioning>)navigationController:(UINavigationController *)nav
+    animationControllerForOperation:(UINavigationControllerOperation)operation
+    fromViewController:(UIViewController *)from toViewController:(UIViewController *)to {
+    return self;
+}
+- (id<UIViewControllerInteractiveTransitioning>)navigationController:(UINavigationController *)nav
+    interactionControllerForAnimationController:(id<UIViewControllerAnimatedTransitioning>)animator {
+    return self.driver;
+}
 - (NSTimeInterval)transitionDuration:(id<UIViewControllerContextTransitioning>)transitionContext {
     (void)transitionContext;
-    return 0.30;
+    return 0.35;
 }
 - (void)animateTransition:(id<UIViewControllerContextTransitioning>)transitionContext {
     UIViewController *fromVC = [transitionContext viewControllerForKey:UITransitionContextFromViewControllerKey];
     UIViewController *toVC = [transitionContext viewControllerForKey:UITransitionContextToViewControllerKey];
     UIView *container = transitionContext.containerView;
-    BKIOSCanvasView *canvas = self.canvasView;
-    if (toVC) {
-        toVC.view.frame = [transitionContext finalFrameForViewController:toVC];
-        [container addSubview:toVC.view];
-    }
-    // Keep BKIOSCanvasView pinned smoothly at container index 0 so Metal draws both pages at 120Hz with zero flicker!
-    if (canvas) {
-        [canvas setValue:@YES forKey:@"bkIsReparenting"];
-        canvas.frame = container.bounds;
-        [container insertSubview:canvas atIndex:0];
-        [canvas setValue:@NO forKey:@"bkIsReparenting"];
-    }
-    toVC.view.alpha = 0.0;
-    [UIView animateWithDuration:[self transitionDuration:transitionContext]
-                          delay:0.0
-                        options:UIViewAnimationOptionCurveLinear
-                     animations:^{
-        toVC.view.alpha = 1.0;
+    toVC.view.frame = [transitionContext finalFrameForViewController:toVC];
+    [container insertSubview:toVC.view belowSubview:fromVC.view];
+    CGFloat dx = container.bounds.size.width;
+    if (container.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft) dx = -dx;
+    toVC.view.transform = CGAffineTransformMakeTranslation(-dx / 3, 0);
+    [UIView animateWithDuration:[self transitionDuration:transitionContext] animations:^{
+        fromVC.view.transform = CGAffineTransformMakeTranslation(dx, 0);
+        toVC.view.transform = CGAffineTransformIdentity;
     } completion:^(BOOL finished) {
         (void)finished;
-        BOOL cancelled = transitionContext.transitionWasCancelled;
-        UIViewController *finalVC = cancelled ? fromVC : toVC;
-        if (canvas && finalVC) {
-            [canvas setValue:@YES forKey:@"bkIsReparenting"];
-            canvas.frame = finalVC.view.bounds;
-            [finalVC.view insertSubview:canvas atIndex:0];
-            [canvas setValue:@NO forKey:@"bkIsReparenting"];
-        }
-        [transitionContext completeTransition:!cancelled];
-        if (self.onComplete) self.onComplete(cancelled);
+        [transitionContext completeTransition:!transitionContext.transitionWasCancelled];
+        fromVC.view.transform = CGAffineTransformIdentity;
+        toVC.view.transform = CGAffineTransformIdentity;
+        if (self.onComplete) self.onComplete();
     }];
 }
 @end

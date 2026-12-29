@@ -418,6 +418,9 @@ void bk_context_menu_show_from(uint64_t handle, float x_pt, float y_pt, float w_
             }
             [menu addItem:mi];
         }
+        // Mouse requests return synchronously to AppKit. Keyboard, AX and ordinary
+        // asynchronous app ticks still open the menu on the next run-loop turn.
+        if (!h_pt && [slot->canvas captureContextMenu:rootMenu]) return;
         NSMenu *menu = rootMenu;
         NSPoint at = NSMakePoint(x_pt, y_pt);
         if (h_pt > 0.0f) {

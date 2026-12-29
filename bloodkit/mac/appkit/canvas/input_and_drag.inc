@@ -23,10 +23,58 @@
 
 
 - (void)mouseMoved:(NSEvent *)event     { [self pushMouseEvent:BK_EV_MOUSE_MOVE event:event]; }
-- (void)mouseDown:(NSEvent *)event      { [self settleTileHitAxIfNeeded]; self.lastMouseDownEvent = event; if (!_inSheet && !_pageAsksForKeys) [self.window makeFirstResponder:self]; [self pushMouseEvent:BK_EV_MOUSE_DOWN event:event]; }
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    if (event.type != NSEventTypeRightMouseDown &&
+        !(event.type == NSEventTypeLeftMouseDown && (event.modifierFlags & NSEventModifierFlagControl))) {
+        return [super menuForEvent:event];
+    }
+    // AppKit may ask before dispatching mouseDown:. Deliver the hit just once.
+    if (_contextEvent == event) return _contextResponse;
+    _contextEvent = event;
+    _contextResponse = nil;
+    [self settleTileHitAxIfNeeded];
+    [self pushMouseEvent:BK_EV_RIGHT_MOUSE_DOWN event:event];
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (slot && slot->canvas && !g_live_tick_slot && !self.isStepping) {
+        BKCanvasView *main = slot->canvas;
+        main->_contextResponse = nil;
+        main->_askingForContextMenu = YES;
+        bk_invoke_live_tick(slot);
+        main->_askingForContextMenu = NO;
+        _contextResponse = main->_contextResponse;
+        if (main != self) main->_contextResponse = nil;
+    }
+    return _contextResponse;
+}
+
+- (BOOL)captureContextMenu:(NSMenu *)menu {
+    if (!_askingForContextMenu) return NO;
+    _contextResponse = menu;
+    return YES;
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    if (event.modifierFlags & NSEventModifierFlagControl) {
+        [self rightMouseDown:event];
+        return;
+    }
+    [self settleTileHitAxIfNeeded];
+    self.lastMouseDownEvent = event;
+    if (!_inSheet && !_pageAsksForKeys) [self.window makeFirstResponder:self];
+    [self pushMouseEvent:BK_EV_MOUSE_DOWN event:event];
+}
 - (void)mouseDragged:(NSEvent *)event   { [self pushMouseEvent:BK_EV_MOUSE_DRAGGED event:event]; }
-- (void)mouseUp:(NSEvent *)event        { [self pushMouseEvent:BK_EV_MOUSE_UP event:event]; }
-- (void)rightMouseDown:(NSEvent *)event { [self settleTileHitAxIfNeeded]; [self pushMouseEvent:BK_EV_RIGHT_MOUSE_DOWN event:event]; }
+- (void)mouseUp:(NSEvent *)event {
+    [self pushMouseEvent:(event.modifierFlags & NSEventModifierFlagControl) ? BK_EV_RIGHT_MOUSE_UP : BK_EV_MOUSE_UP event:event];
+}
+- (void)rightMouseDown:(NSEvent *)event {
+    NSMenu *menu = [self menuForEvent:event];
+    if (!menu) return;
+    g_ctxmenu = menu;
+    g_ctxmenu_window = self.bkHandle;
+    [NSMenu popUpContextMenu:menu withEvent:event forView:self];
+    g_ctxmenu = nil;
+}
 - (void)rightMouseUp:(NSEvent *)event   { [self pushMouseEvent:BK_EV_RIGHT_MOUSE_UP event:event]; }
 - (void)mouseExited:(NSEvent *)event    { [self pushMouseEvent:BK_EV_MOUSE_EXITED event:event]; }
 

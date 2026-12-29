@@ -22,6 +22,18 @@ ROTATE = [("ROTATE", "DONE ROTATE 402x874->874x402"), ("RESET_ROTATE", "OK RESET
 REPLIES = dict(MAIN + ROTATE + [("QUIT", "BYE")])
 
 
+class Timebase(unittest.TestCase):
+    def test_cpu_ticks_are_converted_once(self):
+        ri = measure.rusage_info_v6(ri_user_time=24_000_000, ri_system_time=3, ri_instructions=123)
+        with patch.object(measure, "rusage_info_v6", return_value=ri), \
+                patch.object(measure._LIB, "proc_pid_rusage", return_value=0), \
+                patch.multiple(measure, _NUMER=125, _DENOM=3):
+            result = measure.rusage(42)
+        self.assertEqual(result["user_ns"], 1_000_000_000)
+        self.assertEqual(result["sys_ns"], 125)
+        self.assertEqual(result["instructions"], 123)
+
+
 class Sessions(unittest.TestCase):
     def sample(self, *, replies=None, reuse_pid=False, tiles="0", runs=1):
         replies = replies or {}

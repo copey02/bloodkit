@@ -93,7 +93,7 @@
     if (!_suspended || _inTick || _inPreTransitionDraw || !_appOpened || !bk_ios_app_tick) return;
     _inTick = YES;
     g_in_background_tick = YES;
-    (void)bk_ios_app_tick(_appHandle, self.bkHandle, CACurrentMediaTime());
+    (void)bk_ios_app_tick(_appHandle, self.bkHandle, [self frameTime:CACurrentMediaTime()]);
     g_in_background_tick = NO;
     _inTick = NO;
 }
@@ -111,6 +111,12 @@
         if (slot && slot->ev_polled == polled) return NO;
     }
     return slot != NULL;
+}
+
+- (double)frameTime:(double)now {
+    // Immediate layout and tile passes may precede the last predicted presentation.
+    _lastTickTime = fmax(now, _lastTickTime);
+    return _lastTickTime;
 }
 
 - (void)runBloodTick:(double)now {
@@ -133,7 +139,7 @@
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     slot->background_tick_active = backgroundAudio;
-    uint32_t req = bk_ios_app_tick(_appHandle, self.bkHandle, now);
+    uint32_t req = bk_ios_app_tick(_appHandle, self.bkHandle, [self frameTime:now]);
     slot->background_tick_active = NO;
     [CATransaction commit];
     bk_scroll_log_end_tick(slot->metal, CACurrentMediaTime());
@@ -158,7 +164,7 @@
     // A push that changes the safe area, or a field that takes the keyboard, can ask for the next frame while this one is
     // drawn. Pausing now would leave that change waiting for the next touch. (An app that reads no events gets no more ticks.)
     BOOL queued = slot->ev_head != slot->ev_tail && slot->ev_polled != polled;
-    if (wantsFrame || _wakeAsked || queued || [self hasActiveTouches] || [self hasActiveHostedScrollMotion] ||
+    if (wantsFrame || _wakeAsked || queued || [self hasMovingSwipeRow] ||
         _turning || (_hostedBars && [_hostedBars hasActiveSplitAnimation])) {
         _reclaimedIdle = NO;
         _idlePurgeGen++;
@@ -203,7 +209,7 @@
     g_in_frame_tick = YES;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    uint32_t req = bk_ios_app_tick(_appHandle, self.bkHandle, CACurrentMediaTime());
+    uint32_t req = bk_ios_app_tick(_appHandle, self.bkHandle, [self frameTime:CACurrentMediaTime()]);
     [CATransaction commit];
     g_in_frame_tick = prevInFrame;
     if (g_after_frame.count > 0) {
@@ -242,7 +248,7 @@
     bk_scroll_log_begin_tick(slot->metal, tickStart);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    uint32_t req = bk_ios_app_tick(_appHandle, self.bkHandle, tickStart);
+    uint32_t req = bk_ios_app_tick(_appHandle, self.bkHandle, [self frameTime:tickStart]);
     [CATransaction commit];
     bk_scroll_log_end_tick(slot->metal, CACurrentMediaTime());
     g_in_frame_tick = NO;
@@ -415,7 +421,8 @@
     if (!slot) return;
     bk_scroll_log_note_display_link(link.timestamp, link.targetTimestamp);
     [self tickHostedSwipeRows];
-    double now = CACurrentMediaTime();
+    double now = link.targetTimestamp;
+    if (!isfinite(now) || now <= link.timestamp) now = CACurrentMediaTime();
     BkEvent ev = {0};
     ev.kind = BK_EV_FRAME_TICK;
     ev.dy = (float)now;
