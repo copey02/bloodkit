@@ -53,6 +53,10 @@ static void bk_lazy_photos_ui_load(void) {
 @end
 
 @implementation BKIOSViewController
+- (UIEditingInteractionConfiguration)editingInteractionConfiguration {
+    return UIEditingInteractionConfigurationDefault;
+}
+
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -192,15 +196,7 @@ static void bk_lazy_photos_ui_load(void) {
 
 - (void)didReceiveMemoryWarning {
     [super didReceiveMemoryWarning];
-    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
-    if (slot) {
-        if (_canvasView) [_canvasView reclaimTiledScrollMemory];
-        if (slot->metal) bk_metal_reclaim_memory(slot->metal);
-        BkEvent ev = {0};
-        ev.kind = BK_EV_MEMORY_WARNING;
-        bk_slot_push_event(slot, ev);
-        [_canvasView requestDisplayLinkWake:YES];
-    }
+    [_canvasView handleMemoryPressure];
 }
 
 - (BOOL)scrollViewShouldScrollToTop:(UIScrollView *)scrollView {
@@ -332,16 +328,57 @@ static BOOL bk_wants_landscape_launch(void) {
 @property (nonatomic, strong) UIWindow *window;
 @end
 
+static void bk_ios_track_scoped_url(uint64_t handle, NSURL *url);
+static void bk_ios_install_notifications(void);
+static void bk_ios_flush_notifications(BkWindowSlot *slot, UNNotificationResponse *response);
+
+static NSURL *bk_inbound_url(id value) {
+    if (![value isKindOfClass:NSString.class]) return nil;
+    NSURL *url = [NSURL URLWithString:value];
+    return url.scheme.length && !url.isFileURL ? url : nil;
+}
+
+static BOOL bk_deliver_url(BkWindowSlot *slot, NSURL *url) {
+    if (!slot || !url.absoluteString.length) return NO;
+    if (url.isFileURL) bk_ios_track_scoped_url(slot->handle, url);
+    bk_slot_push_open_url(slot, url.absoluteString);
+    return YES;
+}
+
 @implementation BKIOSSceneDelegate
-- (void)bkDeliverURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
-    if (URLContexts.count == 0) return;
-    uint64_t targetHandle = g_primary_handle;
-    if ([self.window.rootViewController isKindOfClass:[BKIOSViewController class]]) {
-        targetHandle = ((BKIOSViewController *)self.window.rootViewController).bkHandle;
-    }
-    BkWindowSlot *slot = bk_slot_get(targetHandle);
+- (BkWindowSlot *)bkTarget {
+    UIViewController *root = self.window.rootViewController;
+    return bk_slot_get([root isKindOfClass:BKIOSViewController.class] ? ((BKIOSViewController *)root).bkHandle : g_primary_handle);
+}
+
+- (void)bkDeliverURLContexts:(NSSet<UIOpenURLContext *> *)contexts {
+    BkWindowSlot *slot = [self bkTarget];
+    for (UIOpenURLContext *ctx in contexts) bk_deliver_url(slot, ctx.URL);
+}
+
+- (void)scene:(UIScene *)scene continueUserActivity:(NSUserActivity *)activity {
+    NSURL *url = bk_inbound_url(activity.userInfo[@"url"]) ?:
+                 bk_inbound_url(activity.userInfo[@"kCSSearchableItemActivityIdentifier"]) ?: activity.webpageURL;
+    bk_deliver_url([self bkTarget], url);
+}
+
+- (void)windowScene:(UIWindowScene *)scene performActionForShortcutItem:(UIApplicationShortcutItem *)item
+  completionHandler:(void (^)(BOOL))completion {
+    completion(bk_deliver_url([self bkTarget], bk_inbound_url(item.userInfo[@"url"]) ?: bk_inbound_url(item.type)));
+}
+
+- (void)windowScene:(UIWindowScene *)scene didUpdateEffectiveGeometry:(UIWindowSceneGeometry *)previous API_AVAILABLE(ios(26.0)) {
+    BkWindowSlot *slot = [self bkTarget];
     if (!slot) return;
-    for (UIOpenURLContext *ctx in URLContexts) bk_slot_push_open_url(slot, ctx.URL.absoluteString);
+    [slot->canvas updatePowerPolicy];
+    [slot->canvas checkLayoutRegionsChanged:YES];
+    [slot->canvas setNeedsLayout];
+    [slot->canvas requestDisplayLinkWake:YES];
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    BkWindowSlot *slot = [self bkTarget];
+    if (slot) [slot->canvas onAppDidEnterBackground:nil];
 }
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)opts {
@@ -361,6 +398,9 @@ static BOOL bk_wants_landscape_launch(void) {
     if (opts.URLContexts.count > 0) {
         [self bkDeliverURLContexts:opts.URLContexts];
     }
+    for (NSUserActivity *activity in opts.userActivities) [self scene:scene continueUserActivity:activity];
+    if (opts.shortcutItem) [self windowScene:ws performActionForShortcutItem:opts.shortcutItem completionHandler:^(BOOL ok) { (void)ok; }];
+    bk_ios_flush_notifications([self bkTarget], opts.notificationResponse);
     if (rootVC.canvasView) {
         [rootVC.canvasView renderSynchronousLaunchFrame];
     }
@@ -402,6 +442,7 @@ uint32_t bk_r2_ios_main_menu_configured(void) { return g_bk_r2_ios_menu_configur
 @implementation BKIOSAppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)launchOptions;
+    bk_ios_install_notifications();
     application.applicationSupportsShakeToEdit = YES;
 #if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
     if (@available(iOS 26.0, *)) {
@@ -429,6 +470,7 @@ uint32_t bk_r2_ios_main_menu_configured(void) { return g_bk_r2_ios_menu_configur
         BKIOSViewController *rootVC = [[BKIOSViewController alloc] init];
         self.window.rootViewController = rootVC;
         [self.window makeKeyAndVisible];
+        bk_ios_flush_notifications(bk_slot_get(rootVC.bkHandle), nil);
         if (rootVC.canvasView) {
             [rootVC.canvasView renderSynchronousLaunchFrame];
         }
@@ -441,9 +483,7 @@ uint32_t bk_r2_ios_main_menu_configured(void) { return g_bk_r2_ios_menu_configur
             options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
     (void)application; (void)options;
     BkWindowSlot *slot = bk_slot_get(g_primary_handle);
-    if (!slot || !url.absoluteString.length) return NO;
-    bk_slot_push_open_url(slot, url.absoluteString);
-    return YES;
+    return bk_deliver_url(slot, url);
 }
 
 - (UISceneConfiguration *)application:(UIApplication *)application

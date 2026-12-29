@@ -12,6 +12,11 @@
     BOOL _inPreTransitionDraw;
     CGRect _bkGivenRoom; // the part of this surface that the app was last told it can fill
     BOOL _suspended;
+    BOOL _gpuActive;
+    BOOL _onDemand;
+    CFTimeInterval _pressureUntil;
+    dispatch_source_t _pressureSource;
+    UIVisualEffectView *_glassContainer;
     BOOL _reclaimedBackgroundDrawables;
     BOOL _wakeAsked;  // a frame was asked for and no tick has begun since
     int _failedPresents;
@@ -186,6 +191,10 @@
 - (void)setTiledBgOnly:(BOOL)active scrollId:(uint32_t)scrollId color:(UIColor *)bg;
 @property (nonatomic, assign) CGFloat bkKeyboardHeightPt;
 @property (nonatomic, assign) uint32_t pendingFocusFieldId;
+- (BOOL)allowsBlur;
+- (void)discardGlass;
+- (void)updatePowerPolicy;
+- (void)handleMemoryPressure;
 - (BOOL)sampleKeyboardGuide;
 - (BOOL)sampleKeyboardGuides;
 - (BOOL)bkInterceptHardwareKeyCode:(UIKeyboardHIDUsage)keyCode modifiers:(UIKeyModifierFlags)mods;
@@ -264,7 +273,6 @@ static uint64_t bk_hash_bytes_acc(uint64_t h, const void *data, size_t len) {
     BKIOSNavigationController *nav = [[BKIOSNavigationController alloc] initWithRootViewController:rootPage];
     nav.bkOwnerToken = _tabEnabled ? [self activeTabSlotVC].bkTabToken : _rootTabToken;
     nav.delegate = self;
-    nav.toolbarHidden = YES;
     nav.view.backgroundColor = multiSurface ? [UIColor systemBackgroundColor] : [UIColor clearColor];
     nav.interactivePopGestureRecognizer.enabled = YES;
     if (multiSurface) {
@@ -513,7 +521,12 @@ static void bk_apply_nav_user_interface_style(UINavigationController *nav, UIUse
         vc.definesPresentationContext = YES;
         sc = [[UISearchController alloc] initWithSearchResultsController:nil];
         sc.obscuresBackgroundDuringPresentation = NO;
-        sc.hidesNavigationBarDuringPresentation = YES;
+        if (@available(iOS 26.0, *)) {
+            sc.hidesNavigationBarDuringPresentation = NO;
+            vc.navigationItem.preferredSearchBarPlacement = UINavigationItemSearchBarPlacementIntegrated;
+            vc.navigationItem.searchBarPlacementAllowsToolbarIntegration = YES;
+            vc.navigationItem.searchBarPlacementAllowsExternalIntegration = YES;
+        }
         sc.automaticallyShowsCancelButton = YES;
         sc.searchResultsUpdater = self;
         sc.delegate = self;
@@ -560,7 +573,7 @@ static void bk_apply_nav_user_interface_style(UINavigationController *nav, UIUse
                                                       appSearchRev, _searchRev, q, curSearch);
     if (shouldWriteSearch) {
         vc.bkSuppressSearchEvent = YES;
-        bk_set_uitextinput_preserving_caret(searchFocused ? sc.searchBar.searchTextField : nil, curSearch, q, ^(NSString *t) {
+        bk_set_uitextinput_preserving_caret(sc.searchBar.searchTextField, curSearch, q, ^(NSString *t) {
             sc.searchBar.text = t;
         });
         _lastSearchText = [q copy];
@@ -670,6 +683,11 @@ static void bk_apply_nav_user_interface_style(UINavigationController *nav, UIUse
             } else if (pvc.navigationItem.searchController == sc) {
                 pvc.navigationItem.searchController = nil;
             }
+        }
+        if (@available(iOS 26.0, *)) {
+            BOOL hide = nav.topViewController.navigationItem.searchController == nil;
+            if (nav.toolbarHidden != hide) [nav setToolbarHidden:hide animated:NO];
+            if (!hide) nav.toolbar.accessibilityElementsHidden = NO;
         }
     }
 }
@@ -843,6 +861,7 @@ static UIMenu *bk_build_uimenu_range(const BkContextMenuItem *items, size_t coun
                 item.accessibilityLabel = bTitle;
             }
         }
+        if (!item.title.length) item.title = bTitle.length ? bTitle : (img.accessibilityLabel ?: (bSym.length ? bSym : @"Action"));
         if ((b->flags & BK_HNAV_BTN_HAS_TINT) != 0u) {
             item.tintColor = [UIColor colorWithRed:b->tint_r green:b->tint_g blue:b->tint_b alpha:b->tint_a];
         }

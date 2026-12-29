@@ -67,7 +67,7 @@ static uint32_t bk_undo_add(uint64_t handle, uint32_t action_id, const uint8_t *
         [um endUndoGrouping];
         // Ensure responder chain owns this NSUndoManager for shake-to-undo & 3-finger swipe
         // whenever no native UITextField / UITextView is actively editing.
-        if (slot->canvas && !slot->canvas.isFirstResponder && ![slot->canvas hasFocusedHostedTextInput]) {
+        if (slot->canvas && !slot->canvas.isFirstResponder && ![slot->canvas hasEditingResponder]) {
             [slot->canvas becomeFirstResponder];
         }
     }

@@ -1,6 +1,6 @@
 
 // ----------------------------------------------------------------------------
-// Atomic App Data Storage (iOS Documents / macOS Application Support)
+// Atomic App Data Storage (Application Support)
 // ----------------------------------------------------------------------------
 
 #include <errno.h>
@@ -10,24 +10,42 @@
 #include <unistd.h>
 
 static NSURL *bk_app_data_url_for_name(const uint8_t *name, size_t name_len) {
-    if (!name || name_len == 0) return nil;
+    if (!name || name_len == 0 || memchr(name, 0, name_len)) return nil;
     NSString *raw = [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding];
     if (!raw || raw.length == 0) return nil;
     if ([raw hasPrefix:@"/"]) return [NSURL fileURLWithPath:raw];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *clean = [raw lastPathComponent];
     if (!clean || clean.length == 0 || [clean isEqualToString:@"."] || [clean isEqualToString:@".."]) return nil;
-#if TARGET_OS_IPHONE
-    NSURL *base = [[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
-#else
     NSURL *appSup = [[fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask] firstObject];
     NSString *sub = [[NSBundle mainBundle] bundleIdentifier];
     if (!sub || sub.length == 0) sub = [[NSProcessInfo processInfo] processName];
     if (!sub || sub.length == 0) sub = @"BloodKitApp";
     NSURL *base = appSup ? [appSup URLByAppendingPathComponent:sub isDirectory:YES] : nil;
-#endif
     if (!base) return nil;
     return [base URLByAppendingPathComponent:clean isDirectory:NO];
+}
+
+// Migrate only named private stores. Never relocate an absolute document URL,
+// overwrite a newer store, or redirect a failed write back into Files.
+static NSURL *bk_data_store_url(const uint8_t *name, size_t len, BOOL reading) {
+    (void)reading;
+    NSURL *target = bk_app_data_url_for_name(name, len);
+#if TARGET_OS_IPHONE
+    if (!target || name[0] == '/') return target;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    struct stat st;
+    if (lstat(target.fileSystemRepresentation, &st) == 0 || errno != ENOENT) return target;
+    NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *old = [docs URLByAppendingPathComponent:target.lastPathComponent isDirectory:NO];
+    if (!old || lstat(old.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode)) return target;
+    // Both directories live in the same app container. RENAME_EXCL makes the move
+    // atomic even if another reader migrates the same file at the same time.
+    if ([fm createDirectoryAtURL:target.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil] &&
+        renameatx_np(AT_FDCWD, old.fileSystemRepresentation, AT_FDCWD, target.fileSystemRepresentation, RENAME_EXCL) == 0) return target;
+    if (reading && lstat(target.fileSystemRepresentation, &st) != 0 && errno == ENOENT) return old;
+#endif
+    return target;
 }
 
 uint32_t bk_exclude_from_backup(const uint8_t *path, size_t path_len) {
@@ -51,7 +69,7 @@ uint32_t bk_app_data_write(const uint8_t *name, size_t name_len, const uint8_t *
 
 uint32_t bk_app_data_read(const uint8_t *name, size_t name_len, uint8_t *out_buf, size_t cap) {
     @autoreleasepool {
-        NSURL *url = bk_app_data_url_for_name(name, name_len);
+        NSURL *url = bk_data_store_url(name, name_len, YES);
         if (!url) return 0u;
         NSData *nsd = [NSData dataWithContentsOfURL:url options:0 error:nil];
         if (!nsd || nsd.length == 0) return 0u;
@@ -84,7 +102,7 @@ static uint32_t bk_prepare_data_write(const uint8_t *name, size_t name_len, NSUR
         *message = @"Specify a file name without a trailing slash.";
         return BK_DATA_ERROR;
     }
-    NSURL *url = bk_app_data_url_for_name(name, name_len);
+    NSURL *url = bk_data_store_url(name, name_len, NO);
     if (!url) {
         *message = @"Invalid file name.";
         return BK_DATA_INVALID_NAME;
@@ -204,7 +222,9 @@ uint32_t bk_app_data_export_unique(const uint8_t *name, size_t name_len, const u
             if (n <= 0) break;
             offset += (size_t)n;
         }
-        bool published = close(fd) == 0 && offset == data_len &&
+        int synced;
+        do { synced = fsync(fd); } while (synced < 0 && errno == EINTR);
+        bool published = close(fd) == 0 && synced == 0 && offset == data_len &&
             bk_publish_export(dirfd, &identity, tmp, parent, leaf, out_path, out_cap, out_path_len);
         if (!published) {
             while (unlinkat(dirfd, tmp, 0) < 0 && errno == EINTR) {}
@@ -250,7 +270,7 @@ uint64_t bk_app_data_read_begin(const uint8_t *name, size_t name_len, uint32_t *
     @autoreleasepool {
         if (out_len) *out_len = 0;
         if (out_err_len) *out_err_len = 0;
-        NSURL *url = name && !memchr(name, 0, name_len) ? bk_app_data_url_for_name(name, name_len) : nil;
+        NSURL *url = name && !memchr(name, 0, name_len) ? bk_data_store_url(name, name_len, YES) : nil;
         if (!url) {
             if (out_status) *out_status = BK_DATA_INVALID_NAME;
             bk_data_error(@"Invalid file name.", err_buf, err_cap, out_err_len);

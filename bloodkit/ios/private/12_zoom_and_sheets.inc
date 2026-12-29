@@ -107,7 +107,7 @@
 #if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000
 - (UIViewControllerTransition *)makeZoomTransitionForHandle:(BKIOSZoomHandle *)zh API_AVAILABLE(ios(18.0)) {
     UIZoomTransitionOptions *opts = [[UIZoomTransitionOptions alloc] init];
-    if (zh.dimBlur) {
+    if (zh.dimBlur && [self allowsBlur]) {
         opts.dimmingVisualEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
     }
     if (zh.dimmingAlpha >= 0.0f) {
@@ -130,8 +130,13 @@
         return h.alignRect;
     };
     return [UIViewControllerTransition zoomWithOptions:opts sourceViewProvider:^UIView *(UIZoomTransitionSourceViewProviderContext *sctx) {
-        (void)sctx;
+        UIViewController *target = sctx.zoomedViewController;
+        if ([target isKindOfClass:UINavigationController.class]) {
+            target = ((UINavigationController *)target).viewControllers.firstObject;
+        }
         BKIOSZoomHandle *h = weakH;
+        if ([target isKindOfClass:BKIOSHostedSheetVC.class]) h = ((BKIOSHostedSheetVC *)target).bkZoomHandle;
+        if ([target isKindOfClass:BKIOSNavPageViewController.class]) h = ((BKIOSNavPageViewController *)target).bkZoomHandle;
         if (!h || !h.sourceCanvas) return nil;
         if (h.fromAccessory) {
             BKIOSCanvasView *master = h.sourceCanvas.isSubSurface ? h.sourceCanvas.masterCanvas : h.sourceCanvas;
@@ -296,7 +301,9 @@
     BOOL isPlayer = isFullScreen && (flags & BK_SHEET_NOW_PLAYING) != 0u;
     if (isPlayer) { flags &= ~(BK_SHEET_LIGHT_MODE | BK_SHEET_ZOOM); isLight = NO; }
     BOOL zoomFromAcc = (flags & BK_SHEET_ZOOM_FROM_ACCESSORY) != 0u;
-    BOOL wantZoom = !isPlayer && (flags & BK_SHEET_ZOOM) != 0u && cfg &&
+    BOOL supportsZoom = isFullScreen;
+    if (@available(iOS 26.0, *)) supportsZoom = YES;
+    BOOL wantZoom = supportsZoom && !isPlayer && (flags & BK_SHEET_ZOOM) != 0u && cfg &&
                     (zoomFromAcc || (cfg->zoom_w > 0.5f && cfg->zoom_h > 0.5f));
 
     if (!svc) {

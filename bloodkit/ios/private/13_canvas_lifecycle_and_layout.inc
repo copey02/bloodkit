@@ -1,5 +1,23 @@
 
+// Main thread only. Metal's mipmap gate is shared by all connected scenes.
+- (void)setSceneGPUActive:(BOOL)active {
+    if (_isSubSurface || _gpuActive == active) return;
+    _gpuActive = active;
+    if (active) {
+        if (bk_foreground_canvases++ == 0) bk_metal_allow_gpu(YES);
+    } else if (--bk_foreground_canvases == 0) {
+        bk_metal_allow_gpu(NO);
+    }
+}
+
+static void bk_ios_release_scopes(uint64_t handle);
+
 - (void)shutdown {
+    if (!_isSubSurface) bk_ios_release_scopes(self.bkHandle);
+    [self setSceneGPUActive:NO];
+    if (_pressureSource) dispatch_source_cancel(_pressureSource);
+    _pressureSource = nil;
+    [_materialHost removeFromSuperview];
     _idlePurgeGen++;
     _suspended = YES;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -229,6 +247,19 @@
     [self requestDisplayLinkWake:YES];
 }
 
+- (void)didMoveToSuperview {
+    [super didMoveToSuperview];
+    [_materialHost removeFromSuperview];
+    if (!self.superview) return;
+    if (!_materialHost) {
+        _materialHost = [[UIView alloc] initWithFrame:self.frame];
+        _materialHost.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        _materialHost.userInteractionEnabled = NO;
+    }
+    _materialHost.frame = self.frame;
+    [self.superview insertSubview:_materialHost belowSubview:self];
+}
+
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     if (_isSubSurface) {
@@ -272,7 +303,7 @@
         return;
     }
 
-    _suspended = NO;
+    _suspended = _reclaimedBackgroundDrawables;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (slot) {
         slot->window = self.window;
@@ -286,17 +317,9 @@
     // A full-screen cover chose the status bar's colour while this view was out of the window.
     [self.window.rootViewController setNeedsStatusBarAppearanceUpdate];
 
-    // Install behind-canvas material host view in superview if needed
-    if (!_materialHost && self.superview) {
-        _materialHost = [[UIView alloc] initWithFrame:self.bounds];
-        _materialHost.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        _materialHost.userInteractionEnabled = NO;
-        _materialHost.backgroundColor = [UIColor clearColor];
-        [self.superview insertSubview:_materialHost belowSubview:self];
-    }
-
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
-    [self configureDisplayLinkRate];
+    if (!_reclaimedBackgroundDrawables) [self setSceneGPUActive:YES];
+    [self updatePowerPolicy];
     [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 
     if (!_appOpened && bk_ios_app_open) {
@@ -306,14 +329,28 @@
     [self requestDisplayLinkWake:YES];
 }
 
-- (void)configureDisplayLinkRate {
-    if (!_displayLink) return;
-    BOOL lowPower = [NSProcessInfo processInfo].isLowPowerModeEnabled;
-    if (lowPower) {
-        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 60.0f, 60.0f);
-    } else {
-        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
-    }
+static CAFrameRateRange bk_power_range(NSInteger screenHz, NSProcessInfoThermalState state, BOOL lowPower) {
+    float hz = screenHz > 0 ? (float)screenHz : 60;
+    BOOL hot = state >= NSProcessInfoThermalStateSerious;
+    BOOL save = lowPower || state >= NSProcessInfoThermalStateFair;
+    float max = fminf(hz, hot ? 30 : save ? 60 : 120);
+    return CAFrameRateRangeMake(fminf(max, hot ? 15 : save ? 30 : 80), max, max);
+}
+
+- (void)applyPowerState:(NSProcessInfoThermalState)state lowPower:(BOOL)lowPower screenHz:(NSInteger)hz {
+    _displayLink.preferredFrameRateRange = bk_power_range(hz, state, lowPower);
+    bk_image_http_set_throttled(state >= NSProcessInfoThermalStateSerious);
+    BOOL critical = state == NSProcessInfoThermalStateCritical;
+    if (critical == _onDemand) return;
+    _onDemand = critical;
+    if (critical) [self discardGlass];
+    [self requestDisplayLinkWake:YES];
+}
+
+- (void)updatePowerPolicy {
+    NSProcessInfo *process = NSProcessInfo.processInfo;
+    [self applyPowerState:process.thermalState lowPower:process.lowPowerModeEnabled
+                 screenHz:self.window.screen.maximumFramesPerSecond];
 }
 
 // UIKit removes the root from its window for a full-screen cover. Its bounds
@@ -388,10 +425,12 @@ static void bk_update_window_insets(BkWindowSlot *slot, UIEdgeInsets sa) {
         UIViewReservedRegionKind *rk = (kind == BK_RESERVED_REGION_DIVISION)
             ? [UIViewReservedRegionKind divisionRegionKind]
             : [UIViewReservedRegionKind occlusionRegionKind];
-        NSArray<UIViewReservedRegion *> *regions = [self.windowLayoutView reservedRegionsOfKind:rk];
+        NSArray<UIViewReservedRegion *> *regions = [self.windowLayoutView reservedRegionsOfKind:rk options:UIViewReservedRegionQueryOptionsIncludeInactive];
         uint32_t written = 0;
         for (UIViewReservedRegion *reg in regions) {
-            if (!reg.active) continue;
+            // An inactive division can still guide column parity. Occlusions
+            // only take layout space while they actually cover content.
+            if (!reg.active && kind != BK_RESERVED_REGION_DIVISION) continue;
             CGRect f = reg.frame;
             if (f.size.width <= 0.0 || f.size.height <= 0.0) continue;
             if (outRects && (size_t)written < maxRects) {

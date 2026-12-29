@@ -348,19 +348,39 @@ static void bk_answer_panel(BkWindowSlot *slot, uint32_t request_id, NSArray<NSS
     if (slot->canvas) [slot->canvas requestDisplayLinkWake:YES];
 }
 
-static NSMutableArray<NSURL *> *g_bk_ios_scoped_urls = nil;
-static void bk_ios_track_scoped_url(NSURL *url) {
-    if (!url) return;
-    if (!g_bk_ios_scoped_urls) g_bk_ios_scoped_urls = [NSMutableArray array];
-    if ([url startAccessingSecurityScopedResource]) {
-        // Cap tracked scoped resources so old picks are cleanly released
-        while (g_bk_ios_scoped_urls.count >= 8u) {
-            NSURL *old = g_bk_ios_scoped_urls.firstObject;
-            [old stopAccessingSecurityScopedResource];
-            [g_bk_ios_scoped_urls removeObjectAtIndex:0];
-        }
-        [g_bk_ios_scoped_urls addObject:url];
+// The host has no document-close event. A window holds one lease per open
+// path, shared across repeated opens and released when its canvas shuts down.
+static NSMutableDictionary<NSString *, NSURL *> *bk_scope_urls;
+static NSMutableDictionary<NSNumber *, NSMutableSet<NSString *> *> *bk_window_paths;
+static NSCountedSet<NSString *> *bk_scope_refs;
+
+static void bk_ios_track_scoped_url(uint64_t handle, NSURL *url) {
+    if (!url.isFileURL || !url.path.length) return;
+    NSString *path = url.path.stringByStandardizingPath;
+    if ([bk_window_paths[@(handle)] containsObject:path]) return;
+    if (!bk_scope_urls) {
+        bk_scope_urls = [NSMutableDictionary dictionary];
+        bk_window_paths = [NSMutableDictionary dictionary];
+        bk_scope_refs = [NSCountedSet set];
     }
+    if (!bk_scope_urls[path]) {
+        if (![url startAccessingSecurityScopedResource]) return;
+        bk_scope_urls[path] = url;
+    }
+    [bk_scope_refs addObject:path];
+    if (!bk_window_paths[@(handle)]) bk_window_paths[@(handle)] = [NSMutableSet set];
+    [bk_window_paths[@(handle)] addObject:path];
+}
+
+static void bk_ios_release_scopes(uint64_t handle) {
+    for (NSString *path in bk_window_paths[@(handle)]) {
+        [bk_scope_refs removeObject:path];
+        if ([bk_scope_refs countForObject:path] == 0) {
+            [bk_scope_urls[path] stopAccessingSecurityScopedResource];
+            [bk_scope_urls removeObjectForKey:path];
+        }
+    }
+    [bk_window_paths removeObjectForKey:@(handle)];
 }
 
 @interface BKIOSAsyncDocDelegate : NSObject <UIDocumentPickerDelegate>
@@ -376,7 +396,7 @@ static void bk_ios_track_scoped_url(NSURL *url) {
     if (!slot) return;
     NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
     for (NSURL *u in urls) {
-        if (self.needsSecurityScope) bk_ios_track_scoped_url(u);
+        if (self.needsSecurityScope) bk_ios_track_scoped_url(self.bkHandle, u);
         if (u.path.length > 0) [paths addObject:u.path];
     }
     bk_answer_panel(slot, self.requestId, paths);
@@ -462,7 +482,7 @@ uint32_t bk_open_panel_async(uint64_t handle,
     if (!slot) return;
     if (urls.count > 0 && urls[0].path.length > 0) {
         NSURL *dirURL = urls[0];
-        bk_ios_track_scoped_url(dirURL);
+        bk_ios_track_scoped_url(self.bkHandle, dirURL);
         NSString *name = self.defaultName.lastPathComponent;
         if (!name.length || [name containsString:@"/"] || [name isEqual:@"."] || [name isEqual:@".."])
             name = @"export.dat";

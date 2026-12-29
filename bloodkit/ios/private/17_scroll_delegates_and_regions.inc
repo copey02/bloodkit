@@ -802,11 +802,27 @@ static void bk_tell_ignored_tiles(void) {
         : ((_hostedBars && (_hostedBars.navEnabled || _hostedBars.tabEnabled))
             ? [_hostedBars activeContentViewController]
             : root);
-    if (contentVC) {
+    if (contentVC && !upsertOnly) {
         UIScrollView *desiredEdge = primaryEdgeEntry ? primaryEdgeEntry.scrollView : nil;
         if (_primaryEdgeScroll != desiredEdge || [contentVC contentScrollViewForEdge:NSDirectionalRectEdgeTop] != desiredEdge) {
             _primaryEdgeScroll = desiredEdge;
             [contentVC setContentScrollView:desiredEdge forEdge:NSDirectionalRectEdgeAll];
+        }
+        if (@available(iOS 26.0, *)) {
+            BKIOSHostedBarsManager *bars = _isSubSurface ? _masterCanvas.hostedBars : _hostedBars;
+            UIView *chrome = bars.accessoryView;
+            if (chrome && [bars activeContentViewController] == contentVC) {
+                UIScrollEdgeElementContainerInteraction *binding = nil;
+                for (id<UIInteraction> interaction in chrome.interactions) {
+                    if ([interaction isKindOfClass:UIScrollEdgeElementContainerInteraction.class]) binding = (id)interaction;
+                }
+                if (!binding && desiredEdge) {
+                    binding = [UIScrollEdgeElementContainerInteraction new];
+                    binding.edge = UIRectEdgeBottom;
+                    [chrome addInteraction:binding];
+                }
+                binding.scrollView = desiredEdge;
+            }
         }
         // Propagate to the owning tab slot VC (including through UISplitViewController) so tabBarMinimizeBehavior
         // & UITabAccessory inline collapse trigger cleanly!
@@ -831,6 +847,8 @@ static void bk_tell_ignored_tiles(void) {
         }
     }
 }
+
+- (UIScrollView *)bkEdgeScroll { return _primaryEdgeScroll; }
 
 - (uint32_t)pollNativeScrollRegion:(uint32_t)scrollId
                         outOffsetX:(double *)outOffsetX

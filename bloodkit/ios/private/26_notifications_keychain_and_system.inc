@@ -1,4 +1,61 @@
 
+@interface BKIOSNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
+@end
+
+// UIKit can report the same cold tap through both connection options and
+// the notification delegate. Only consume each response once, on the main queue.
+static NSMutableArray<UNNotificationResponse *> *bk_pending_responses;
+static NSMutableOrderedSet<NSArray *> *bk_recent_responses;
+
+static void bk_ios_flush_notifications(BkWindowSlot *slot, UNNotificationResponse *response) {
+    if (response) {
+        if (!bk_pending_responses) bk_pending_responses = [NSMutableArray array];
+        [bk_pending_responses addObject:response];
+    }
+    if (!slot || !bk_pending_responses.count) return;
+    if (!bk_recent_responses) bk_recent_responses = [NSMutableOrderedSet orderedSet];
+    for (UNNotificationResponse *tap in bk_pending_responses) {
+        UNNotificationRequest *request = tap.notification.request;
+        NSArray *key = @[request.identifier, tap.notification.date, tap.actionIdentifier];
+        if ([bk_recent_responses containsObject:key]) continue;
+        [bk_recent_responses addObject:key];
+        if (bk_recent_responses.count > 32) [bk_recent_responses removeObjectAtIndex:0];
+        if ([tap.actionIdentifier isEqualToString:UNNotificationDismissActionIdentifier]) continue;
+        NSURL *url = bk_inbound_url(request.content.userInfo[@"url"]) ?: bk_inbound_url(request.identifier);
+        if (!url) {
+            NSURLComponents *parts = [NSURLComponents componentsWithString:@"bloodkit://notification"];
+            parts.queryItems = @[[NSURLQueryItem queryItemWithName:@"id" value:request.identifier],
+                                 [NSURLQueryItem queryItemWithName:@"action" value:tap.actionIdentifier]];
+            url = parts.URL;
+        }
+        bk_deliver_url(slot, url);
+    }
+    [bk_pending_responses removeAllObjects];
+}
+
+@implementation BKIOSNotificationDelegate
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completion {
+    completion(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList |
+               UNNotificationPresentationOptionSound | UNNotificationPresentationOptionBadge);
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response
+         withCompletionHandler:(void (^)(void))completion {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        bk_ios_flush_notifications(bk_slot_get(g_primary_handle), response);
+        completion();
+    });
+}
+@end
+
+static void bk_ios_install_notifications(void) {
+    static BKIOSNotificationDelegate *delegate;
+    if (!NSBundle.mainBundle.bundleIdentifier) return;
+    delegate = [BKIOSNotificationDelegate new];
+    UNUserNotificationCenter.currentNotificationCenter.delegate = delegate;
+}
+
 uint32_t bk_notify(const uint8_t *title, size_t title_len, const uint8_t *body, size_t body_len) {
     if (!title || title_len == 0) return 0;
     @autoreleasepool {
@@ -149,10 +206,12 @@ void bk_notify_cancel(const uint8_t *key, size_t key_len) {
             UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
             if (!key || key_len == 0) {
                 bk_notify_ticket_cancel(center, nil);
+                [center removeAllDeliveredNotifications];
             } else {
                 NSString *kStr = [[NSString alloc] initWithBytes:key length:key_len encoding:NSUTF8StringEncoding];
                 if (kStr.length > 0) {
                     bk_notify_ticket_cancel(center, kStr);
+                    [center removeDeliveredNotificationsWithIdentifiers:@[kStr]];
                 }
             }
         } @catch (NSException *ex) {
@@ -465,12 +524,17 @@ void bk_handoff_set_activity(const uint8_t *type, size_t type_len,
         if (url && url_len) {
             NSString *u = [[NSString alloc] initWithBytes:url length:url_len encoding:NSUTF8StringEncoding];
             NSURL *parsed = u ? [NSURL URLWithString:u] : nil;
+            if (parsed.scheme.length) {
+                act.userInfo = @{@"url": u};
+                act.requiredUserInfoKeys = [NSSet setWithObject:@"url"];
+            }
             NSString *scheme = parsed.scheme.lowercaseString;
             if (parsed && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
                 act.webpageURL = parsed;
             }
         }
         act.eligibleForHandoff = YES;
+        [g_ios_handoff_activity invalidate];
         [act becomeCurrent];
         g_ios_handoff_activity = act;
     }

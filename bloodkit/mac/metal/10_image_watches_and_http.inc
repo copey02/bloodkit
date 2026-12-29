@@ -359,6 +359,38 @@ void bk_picture_forget(uint64_t handle, const uint8_t *path, size_t path_len) {
     }
 }
 
+#if TARGET_OS_IPHONE
+#import <os/proc.h>
+#endif
+
+static BOOL bk_image_has_headroom(uint64_t bytes) {
+#if TARGET_OS_IPHONE
+    // The OS estimate is per process. Leave room for the next drawable and UIKit.
+    size_t available = os_proc_available_memory();
+    // Hosts without a jetsam limit always report zero. Once the process
+    // has reported a budget, zero instead means the budget is exhausted.
+    static _Atomic bool hasBudget;
+    if (!available) return !atomic_load(&hasBudget);
+    atomic_store(&hasBudget, true);
+    return available > bytes + 16ull * 1024 * 1024;
+#else
+    (void)bytes;
+    return YES;
+#endif
+}
+
+static _Atomic bool bk_image_throttled;
+static NSUInteger bk_image_http_limit(void) {
+    return atomic_load(&bk_image_throttled) ? 2 : BK_IMAGE_HTTP_MAX_CONCURRENT;
+}
+
+static dispatch_semaphore_t bk_image_decode_limit(void) {
+    static dispatch_once_t once;
+    static dispatch_semaphore_t reduced;
+    dispatch_once(&once, ^{ reduced = dispatch_semaphore_create(2); });
+    return atomic_load(&bk_image_throttled) ? reduced : bk_metal_decode_sem();
+}
+
 @interface BKImageLoadOp : NSObject {
 @public
     _Atomic int32_t cancelled;
@@ -399,6 +431,80 @@ static uint32_t bk_classify_url_error(NSError *error) {
     }
     return 3u;
 }
+
+#if TARGET_OS_IPHONE
+// A zero-budget Blood trim still protects the most recently drawn rows. Keep
+// their IDs reserved with the engine's transparent fallback while suspended.
+// Only reloadable async pictures participate, never app-owned RGBA textures.
+@interface BKImageSource : NSObject
+@property(nonatomic, copy) NSString *path;
+@property(nonatomic) uint32_t maxPx;
+@end
+@implementation BKImageSource
+@end
+
+// Main queue only. Weak keys follow texture and engine lifetimes.
+static NSMapTable<id<MTLTexture>, BKImageSource *> *bk_image_sources;
+static NSMapTable<id<MTLTexture>, NSMutableDictionary<NSNumber *, BKImageSource *> *> *bk_parked_images;
+
+void bk_image_park_textures(BkMetalEngine *eng) {
+    if (!eng || !eng->dummyTex1x1) return;
+    // Caller has already waited for every ring slot.
+    for (unsigned i = 0; i < BK_RING_SLOTS; i++) [eng->retiredTextures[i] removeAllObjects];
+    if (!bk_parked_images) bk_parked_images = [NSMapTable weakToStrongObjectsMapTable];
+    NSMutableDictionary *parked = [bk_parked_images objectForKey:eng->dummyTex1x1];
+    for (unsigned i = 0; i < BK_MAX_TEXTURES; i++) {
+        if (!eng->textures[i]) continue;
+        BKImageSource *source = [bk_image_sources objectForKey:eng->textures[i]];
+        if (!source) continue;
+        if (!parked) {
+            parked = [NSMutableDictionary dictionary];
+            [bk_parked_images setObject:parked forKey:eng->dummyTex1x1];
+        }
+        parked[@(i)] = source;
+        eng->textures[i] = eng->dummyTex1x1;
+        eng->textureBytesTotal -= eng->textureBytes[i];
+        eng->textureBytes[i] = 0;
+        eng->textureVersion++;
+    }
+}
+
+static void bk_restore_picture(uint64_t handle, BkMetalEngine *eng, NSMutableDictionary *parked,
+                               NSNumber *key, BKImageSource *source, unsigned retry) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || slot->metal != eng || parked[key] != source || bk_window_is_suspended(handle)) return;
+    bk_metal_texture_load_source_async(handle, 0, eng, source.path, source.maxPx,
+        ^(id<MTLTexture> tex, uint32_t w, uint32_t h, uint32_t rgb, uint32_t status) {
+            (void)w; (void)h; (void)rgb;
+            BkWindowSlot *current = bk_slot_get(handle);
+            if (!current || current->metal != eng || parked[key] != source || bk_window_is_suspended(handle)) return;
+            unsigned idx = key.unsignedIntValue;
+            if (eng->textures[idx] != eng->dummyTex1x1) return;
+            if (!tex) {
+                if (status == 3 && retry < 3) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (1LL << retry) * NSEC_PER_SEC),
+                                   dispatch_get_main_queue(), ^{
+                        bk_restore_picture(handle, eng, parked, key, source, retry + 1);
+                    });
+                }
+                return;
+            }
+            [parked removeObjectForKey:key];
+            eng->textures[idx] = tex;
+            eng->textureBytes[idx] = bk_metal_texture_byte_size(tex);
+            eng->textureBytesTotal += eng->textureBytes[idx];
+            eng->textureVersion++;
+            eng->sceneCacheValid = NO;
+            [current->canvas requestDisplayLinkWake:YES];
+        });
+}
+
+void bk_image_restore_textures(uint64_t handle, BkMetalEngine *eng) {
+    if (!eng) return;
+    NSMutableDictionary *parked = [bk_parked_images objectForKey:eng->dummyTex1x1];
+    for (NSNumber *key in parked.allKeys) bk_restore_picture(handle, eng, parked, key, parked[key], 0);
+}
+#endif
 
 @interface BKImageHTTPManager : NSObject <NSURLSessionDataDelegate> {
     NSOperationQueue *_mgrQueue;
@@ -461,6 +567,20 @@ static uint32_t bk_classify_url_error(NSError *error) {
         if (!cb || atomic_load(&op->cancelled)) return;
         // Out of _allOps, so no later cancel can reach it.
         dispatch_async(dispatch_get_main_queue(), ^{
+#if TARGET_OS_IPHONE
+            if (op.winHandle && tex) {
+                // Completion may have left the manager queue just before the purge.
+                if (bk_window_is_suspended(op.winHandle)) {
+                    cb(nil, 0, 0, 0, 3u);
+                    return;
+                }
+                if (!bk_image_sources) bk_image_sources = [NSMapTable weakToStrongObjectsMapTable];
+                BKImageSource *source = [BKImageSource new];
+                source.path = op.source;
+                source.maxPx = op.maxPx;
+                [bk_image_sources setObject:source forKey:tex];
+            }
+#endif
             cb(tex, w, h, avgRgb, statusCode);
         });
     }];
@@ -468,7 +588,7 @@ static uint32_t bk_classify_url_error(NSError *error) {
 
 - (void)pumpLocked {
     // LIFO dispatch: newest visible requests start first, and timeouts start ONLY on resume (#4)
-    while (_byTask.count < BK_IMAGE_HTTP_MAX_CONCURRENT && _waiting.count > 0) {
+    while (_byTask.count < bk_image_http_limit() && _waiting.count > 0) {
         BKImageLoadOp *op = _waiting.lastObject;
         [_waiting removeLastObject];
         if (!op || atomic_load(&op->cancelled)) {
@@ -486,6 +606,55 @@ static uint32_t bk_classify_url_error(NSError *error) {
     }
 }
 
+- (void)policyChanged {
+    [_mgrQueue addOperationWithBlock:^{ [self pumpLocked]; }];
+}
+
+// The serial delegate queue owns all buffers. A barrier also waits for cancellation
+// requests submitted by the undrawn Blood tick, without waiting for the network.
+- (void)purgeWindow:(uint64_t)handle {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    NSOperationQueue *queue = _mgrQueue;
+    [queue addBarrierBlock:^{
+        for (BKImageLoadOp *op in [self->_allOps copy]) {
+            if (op.winHandle != handle) continue;
+            atomic_store(&op->cancelled, YES);
+            [op.task cancel];
+            if (op.task) [self->_byTask removeObjectForKey:@(op.task.taskIdentifier)];
+            op.task = nil;
+            op.buffer = nil;
+            // A still-visible request needs a transient result to retry on resume.
+            typeof(op.completion) cb = op.completion;
+            op.completion = nil;
+            if (cb) dispatch_async(dispatch_get_main_queue(), ^{ cb(nil, 0, 0, 0, 3u); });
+            [self->_waiting removeObjectIdenticalTo:op];
+            [self->_allOps removeObjectIdenticalTo:op];
+        }
+        [self pumpLocked];
+        dispatch_semaphore_signal(done);
+    }];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+}
+
+// A waiter may outlive a thermal change. Re-check the selected semaphore
+// after admission so a backlog cannot keep decoding at the old rate.
+- (dispatch_semaphore_t)beginDecode:(BKImageLoadOp *)op {
+    while (!atomic_load(&op->cancelled)) {
+        dispatch_semaphore_t sem = bk_image_decode_limit();
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC))) continue;
+        if (atomic_load(&op->cancelled) || sem != bk_image_decode_limit()) {
+            dispatch_semaphore_signal(sem);
+            continue;
+        }
+        uint64_t edge = op.maxPx ? MIN(op.maxPx, 8192u) : 2048u;
+        if (bk_image_has_headroom(edge * edge * 12)) return sem;
+        dispatch_semaphore_signal(sem);
+        [self finishOp:op tex:nil w:0 h:0 avgRgb:0 statusCode:3u];
+        return nil;
+    }
+    return nil;
+}
+
 - (void)enqueueOp:(BKImageLoadOp *)op {
     if (!op) return;
     if (op.url) {
@@ -500,14 +669,9 @@ static uint32_t bk_classify_url_error(NSError *error) {
             if (atomic_load(&op->cancelled)) { op.completion = nil; return; }
             [self->_allOps addObject:op];
         }];
-        dispatch_semaphore_t sem = bk_metal_decode_sem();
         dispatch_async(bk_metal_decode_queue(), ^{
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-            if (atomic_load(&op->cancelled)) {
-                dispatch_semaphore_signal(sem);
-                [self finishOp:op tex:nil w:0 h:0 avgRgb:0 statusCode:2u];
-                return;
-            }
+            dispatch_semaphore_t sem = [self beginDecode:op];
+            if (!sem) return;
             bk_picture_will_read(op.source);
             uint32_t w = 0, h = 0, avgRgb = 0;
             id<MTLTexture> tex = bk_metal_decode_file_to_texture(op.device, op.source, op.maxPx, &w, &h, &avgRgb);
@@ -606,6 +770,11 @@ didReceiveResponse:(NSURLResponse *)response
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
+    if (!bk_image_has_headroom(expected > 0 ? (uint64_t)expected : 65536u)) {
+        op.failStatus = 3u;
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
     NSUInteger initCap = (expected > 0 && expected <= (long long)(1024 * 1024))
         ? (NSUInteger)expected
         : (64 * 1024);
@@ -619,6 +788,12 @@ didReceiveResponse:(NSURLResponse *)response
     (void)session;
     BKImageLoadOp *op = _byTask[@(dataTask.taskIdentifier)];
     if (!op || atomic_load(&op->cancelled)) {
+        [dataTask cancel];
+        return;
+    }
+    if (op.failStatus || !bk_image_has_headroom(op.buffer.length + data.length)) {
+        if (!op.failStatus) op.failStatus = 3u;
+        op.buffer = nil;
         [dataTask cancel];
         return;
     }
@@ -640,8 +815,7 @@ didReceiveResponse:(NSURLResponse *)response
  willCacheResponse:(NSCachedURLResponse *)proposedResponse
  completionHandler:(void (^)(NSCachedURLResponse *cachedResponse))completionHandler {
     (void)session;
-    (void)dataTask;
-    if (proposedResponse.data.length <= BK_IMAGE_HTTP_MAX_BYTES) {
+    if (_byTask[@(dataTask.taskIdentifier)] && proposedResponse.data.length <= BK_IMAGE_HTTP_MAX_BYTES) {
         completionHandler(proposedResponse);
     } else {
         completionHandler(nil);
@@ -686,14 +860,9 @@ didCompleteWithError:(NSError *)error {
         return;
     }
 
-    dispatch_semaphore_t sem = bk_metal_decode_sem();
     dispatch_async(bk_metal_decode_queue(), ^{
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-        if (atomic_load(&op->cancelled)) {
-            dispatch_semaphore_signal(sem);
-            [self finishOp:op tex:nil w:0 h:0 avgRgb:0 statusCode:2u];
-            return;
-        }
+        dispatch_semaphore_t sem = [self beginDecode:op];
+        if (!sem) return;
         uint32_t w = 0, h = 0, avgRgb = 0;
         id<MTLTexture> tex = bk_metal_decode_data_to_texture(op.device, payload, op.maxPx, &w, &h, &avgRgb);
         dispatch_semaphore_signal(sem);
@@ -712,6 +881,25 @@ didCompleteWithError:(NSError *)error {
 }
 
 @end
+
+#if TARGET_OS_IPHONE
+void bk_image_http_set_throttled(BOOL throttled) {
+    if (atomic_exchange(&bk_image_throttled, !!throttled) && !throttled) {
+        [[BKImageHTTPManager shared] policyChanged];
+    }
+}
+
+// Some embedded hosts leave out the optional networking translation unit.
+__attribute__((weak)) void bk_net_cache_clear(void) {}
+void bk_image_http_clear_caches_and_waiting(uint64_t handle) {
+    [[BKImageHTTPManager shared] purgeWindow:handle];
+    for (NSURLCache *cache in @[bk_shared_image_url_cache(), NSURLCache.sharedURLCache]) {
+        // Lowering memoryCapacity alone leaves live responses resident.
+        if (cache.currentMemoryUsage) [cache removeAllCachedResponses];
+    }
+    bk_net_cache_clear();
+}
+#endif
 
 void bk_metal_texture_load_source_async(uint64_t win_handle, uint32_t req_id, BkMetalEngine *eng,
                                         NSString *source, uint32_t max_px,
@@ -771,6 +959,9 @@ void bk_metal_texture_release(BkMetalEngine *eng, uint32_t tex_id) {
     uint32_t idx = tex_id - 1u;
     id<MTLTexture> old = eng->textures[idx];
     if (!old) return;
+#if TARGET_OS_IPHONE
+    if (old == eng->dummyTex1x1) [[bk_parked_images objectForKey:old] removeObjectForKey:@(idx)];
+#endif
     // Defer actual MTLTexture deallocation until the youngest in-flight GPU ring slot completes!
     uint32_t lastSlot = (eng->ringIdx > 0u) ? ((eng->ringIdx - 1u) % BK_RING_SLOTS) : 0u;
     if (eng->slotCmdBuf[lastSlot] && eng->retiredTextures[lastSlot]) {

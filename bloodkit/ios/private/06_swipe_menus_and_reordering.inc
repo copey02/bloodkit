@@ -171,11 +171,22 @@
         }
     }
 
-    NSString *ident = rm.rowIdStr.length > 0 ? rm.rowIdStr : [NSString stringWithFormat:@"%u", rm.rowId];
-    NSItemProvider *prov = [[NSItemProvider alloc] initWithObject:ident];
+    // The model is localObject. Even a process-local reader needs no row identifier.
+    NSItemProvider *prov = [NSItemProvider new];
+    [prov registerDataRepresentationForTypeIdentifier:@"com.bloodkit.row-token"
+                                          visibility:NSItemProviderRepresentationVisibilityOwnProcess
+                                         loadHandler:^NSProgress *(void (^complete)(NSData *, NSError *)) {
+        complete(NSData.data, nil);
+        return nil;
+    }];
     UIDragItem *item = [[UIDragItem alloc] initWithItemProvider:prov];
     item.localObject = rm;
     return @[item];
+}
+
+- (BOOL)collectionView:(UICollectionView *)collectionView dragSessionIsRestrictedToDraggingApplication:(id<UIDragSession>)session {
+    (void)collectionView; (void)session;
+    return YES;
 }
 
 - (void)collectionView:(UICollectionView *)collectionView dragSessionWillBegin:(id<UIDragSession>)session {

@@ -208,52 +208,63 @@
                 _tabSlotVCs[i].bkIsSearch = (tabs[i].flags & BK_HTAB_ITEM_SEARCH) != 0u;
             }
             if (@available(iOS 18.0, *)) {
-                NSMutableArray<UITab *> *uiTabs = [NSMutableArray arrayWithCapacity:tabCount];
-                for (size_t i = 0; i < tabCount; i++) {
-                    BKIOSHostedTabSlotVC *slotVC = _tabSlotVCs[i];
-                    BOOL isSearch = slotVC.bkIsSearch;
-                    NSString *tTitle = bk_hosted_str(strings, stringsLen, tabs[i].title_off, tabs[i].title_len);
-                    NSString *tSym = bk_hosted_str(strings, stringsLen, tabs[i].symbol_off, tabs[i].symbol_len);
-                    NSString *tBadge = bk_hosted_str(strings, stringsLen, tabs[i].badge_off, tabs[i].badge_len);
-                    UIImage *img = (tSym.length > 0) ? [UIImage systemImageNamed:tSym] : nil;
-                    // Reuse existing UITab instances in place so viewController ownership never throws!
-                    NSUInteger oldIndex = [oldSlots indexOfObjectIdenticalTo:slotVC];
-                    UITab *ut = oldIndex < _tabController.tabs.count ? _tabController.tabs[oldIndex] : nil;
-                    if (ut && [ut isKindOfClass:UISearchTab.class] == isSearch) {
-                        if (!isSearch) {
-                            ut.title = tTitle;
-                            ut.image = img;
+                // Native opt-in until the hosted bars ABI has a sidebar field.
+                BOOL sidebar = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"BKTabSidebar"] boolValue];
+                for (UITab *tab in _tabController.tabs) if ([tab isKindOfClass:UITabGroup.class]) sidebar = YES;
+                _tabController.mode = sidebar ? UITabBarControllerModeTabSidebar : UITabBarControllerModeAutomatic;
+                if (@available(iOS 27.0, *)) {
+                    if (sidebar) _tabController.sidebar.preferredPlacement = UITabBarControllerSidebarPlacementSidebar;
+                }
+                void (^updateTabs)(void) = ^{
+                    NSMutableArray<UITab *> *uiTabs = [NSMutableArray arrayWithCapacity:tabCount];
+                    for (size_t i = 0; i < tabCount; i++) {
+                        BKIOSHostedTabSlotVC *slotVC = self.tabSlotVCs[i];
+                        BOOL isSearch = slotVC.bkIsSearch;
+                        NSString *tTitle = bk_hosted_str(strings, stringsLen, tabs[i].title_off, tabs[i].title_len);
+                        NSString *tSym = bk_hosted_str(strings, stringsLen, tabs[i].symbol_off, tabs[i].symbol_len);
+                        NSString *tBadge = bk_hosted_str(strings, stringsLen, tabs[i].badge_off, tabs[i].badge_len);
+                        UIImage *img = (tSym.length > 0) ? [UIImage systemImageNamed:tSym] : nil;
+                        // Reuse existing UITab instances in place so viewController ownership never throws!
+                        NSUInteger oldIndex = [oldSlots indexOfObjectIdenticalTo:slotVC];
+                        UITab *ut = oldIndex < self.tabController.tabs.count ? self.tabController.tabs[oldIndex] : nil;
+                        if (ut && [ut isKindOfClass:UISearchTab.class] == isSearch) {
+                            if (!isSearch) {
+                                ut.title = tTitle;
+                                ut.image = img;
+                            }
+                            ut.badgeValue = (tBadge.length > 0) ? tBadge : nil;
+                            [uiTabs addObject:ut];
+                            continue;
+                        }
+                        ut = nil;
+                        if (isSearch) {
+                            UISearchTab *st = [[UISearchTab alloc] initWithViewControllerProvider:^UIViewController *(__kindof UITab *t) {
+                                (void)t;
+                                return slotVC;
+                            }];
+    #if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+                            if (@available(iOS 26.0, *)) {
+                                st.automaticallyActivatesSearch = YES;
+                            }
+    #endif
+                            ut = st;
+                        } else {
+                            NSString *ident = slotVC.bkTabToken ? [NSString stringWithFormat:@"bk_owner_%u", slotVC.bkTabToken]
+                                                               : [NSString stringWithFormat:@"bk_tab_%u", tabs[i].tab_index];
+                            ut = [[UITab alloc] initWithTitle:tTitle image:img identifier:ident viewControllerProvider:^UIViewController *(__kindof UITab *t) {
+                                (void)t;
+                                return slotVC;
+                            }];
                         }
                         ut.badgeValue = (tBadge.length > 0) ? tBadge : nil;
                         [uiTabs addObject:ut];
-                        continue;
                     }
-                    ut = nil;
-                    if (isSearch) {
-                        UISearchTab *st = [[UISearchTab alloc] initWithViewControllerProvider:^UIViewController *(__kindof UITab *t) {
-                            (void)t;
-                            return slotVC;
-                        }];
-#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
-                        if (@available(iOS 26.0, *)) {
-                            st.automaticallyActivatesSearch = YES;
-                        }
-#endif
-                        ut = st;
-                    } else {
-                        NSString *ident = slotVC.bkTabToken ? [NSString stringWithFormat:@"bk_owner_%u", slotVC.bkTabToken]
-                                                           : [NSString stringWithFormat:@"bk_tab_%u", tabs[i].tab_index];
-                        ut = [[UITab alloc] initWithTitle:tTitle image:img identifier:ident viewControllerProvider:^UIViewController *(__kindof UITab *t) {
-                            (void)t;
-                            return slotVC;
-                        }];
+                    if (![self.tabController.tabs isEqualToArray:uiTabs]) {
+                        self.tabController.tabs = uiTabs;
                     }
-                    ut.badgeValue = (tBadge.length > 0) ? tBadge : nil;
-                    [uiTabs addObject:ut];
-                }
-                if (![_tabController.tabs isEqualToArray:uiTabs]) {
-                    _tabController.tabs = uiTabs;
-                }
+                };
+                if (@available(iOS 27.0, *)) [_tabController performBatchUpdates:updateTabs];
+                else updateTabs();
             } else {
                 for (size_t i = 0; i < tabCount; i++) {
                     BKIOSHostedTabSlotVC *slotVC = _tabSlotVCs[i];
@@ -267,6 +278,7 @@
                 _tabController.viewControllers = [_tabSlotVCs copy];
             }
             _suppressTabEvent = NO;
+            for (BKIOSHostedTabSlotVC *slotVC in _tabSlotVCs) slotVC.tabBarItem.springLoaded = YES;
             _lastTabsHash = th;
         }
 
