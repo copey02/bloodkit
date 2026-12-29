@@ -332,6 +332,11 @@
     view.layer.zPosition = z;
 }
 
+- (BKMacAccessoryBarView *)macAccessoryBar {
+    if (!_accessoryBarView) _accessoryBarView = [[BKMacAccessoryBarView alloc] initWithHandle:self.bkHandle];
+    return _accessoryBarView;
+}
+
 - (void)syncMacAccessory:(const BkMacAccessoryConfig *)cfg
                  strings:(const uint8_t *)strings
               stringsLen:(size_t)stringsLen {
@@ -341,7 +346,7 @@
         return;
     }
     _accessoryWantedVisible = YES;
-    if (!_accessoryBarView) _accessoryBarView = [[BKMacAccessoryBarView alloc] initWithHandle:self.bkHandle];
+    (void)[self macAccessoryBar];
     [self bringForward:_accessoryBarView zPosition:BK_Z_PLAYER_BAR];
     [_accessoryBarView syncConfig:cfg strings:strings stringsLen:stringsLen canvasBounds:self.bounds];
     _accessoryBarView.hidden = _coverOpen;

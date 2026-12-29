@@ -4359,6 +4359,8 @@ pub struct UiAccessoryMessages<Msg> {
     pub body: Option<Msg> = .None
     pub primary: Option<Msg> = .None
     pub secondary: Option<Msg> = .None
+    /// The Mac's other buttons and the lines of its menus, by the number the host sends for them
+    pub others: Vec<(u32, Msg)> = []
 }
 
 pub struct Accessory<Msg> {
@@ -4367,7 +4369,7 @@ pub struct Accessory<Msg> {
     pub seeks: Vec<(f32, bool)>
     pub consumed: bool
     pub emitted: Vec<Msg>
-    pub messages: UiAccessoryMessages<Msg> = UiAccessoryMessages { generation: 0u32, body: .None, primary: .None, secondary: .None }
+    pub messages: UiAccessoryMessages<Msg> = UiAccessoryMessages { generation: 0u32, body: .None, primary: .None, secondary: .None, others: Vec.new() }
     pub bound_action: i32 = -1i32
     pub bound_at: Option<u64> = .None
 }
@@ -4438,7 +4440,70 @@ priv fn ui_accessory_message<Msg>(mut a: Accessory<Msg>, id: i32, move msg: Msg)
     if a.bound_action == id { a.bound_at = .Some(a.emitted.len()) }
     if id == 0i32 { a.messages.body = .Some(move msg) }
     else if id == 1i32 { a.messages.primary = .Some(move msg) }
-    else { a.messages.secondary = .Some(move msg) }
+    else if id == 2i32 { a.messages.secondary = .Some(move msg) }
+    else { a.messages.others.push((id.to_u32(), move msg)) }
+}
+
+// What the host calls the buttons that only the Mac's bar has. A button or menu at its end is ACC_ITEM * (place + 1), plus the line of the menu.
+priv const ACC_BACK: i32 = 4i32
+priv const ACC_FORWARD: i32 = 5i32
+priv const ACC_ITEM: i32 = 256i32
+
+/// A button left of the primary one, such as the previous song or 15 seconds back. Only the Mac's bar shows it. The iPhone's bar
+/// has room for the primary and the secondary button; the Mac leaves the secondary one out beside a forward button.
+pub fn Accessory.back_button<Msg>(mut a: Accessory<Msg>, symbol: str, label: str, move msg: Msg) {
+    a.plan.back_symbol = symbol.clone()
+    a.plan.back_label = label.clone()
+    ui_accessory_message(mut a, ACC_BACK, move msg)
+}
+
+/// A button right of the primary one, such as the next song or 30 seconds on. Only the Mac's bar shows it, in place of
+/// `a.secondary_button`.
+pub fn Accessory.forward_button<Msg>(mut a: Accessory<Msg>, symbol: str, label: str, move msg: Msg) {
+    a.plan.forward_symbol = symbol.clone()
+    a.plan.forward_label = label.clone()
+    ui_accessory_message(mut a, ACC_FORWARD, move msg)
+}
+
+/// The time gone and the time left, such as "1:59" and "−46:01", at both ends of the progress. Only the Mac's bar shows them.
+pub fn Accessory.times<Msg>(mut a: Accessory<Msg>, gone: str, left: str) {
+    a.plan.gone = gone.clone()
+    a.plan.left = left.clone()
+}
+
+/// A stretch of the progress, from 0 to 1, that will be skipped, such as an ad: the Mac's bar draws it thin and orange. Where
+/// `from` and `to` are the same it is a gap, such as between two chapters. Call it in order of position.
+pub fn Accessory.mark<Msg>(mut a: Accessory<Msg>, from: f32, to: f32) {
+    if to < from { return }
+    a.plan.marks.push(c_clamp01(from))
+    a.plan.marks.push(c_clamp01(to))
+}
+
+/// A button at the end of the Mac's bar, shown as `symbol`, `text` or both. `label` is its tooltip and what VoiceOver says, and
+/// `on` gives it the accent color. A narrow bar leaves out the first ones, so offer the same elsewhere too.
+pub fn Accessory.button<Msg>(mut a: Accessory<Msg>, id: str, symbol: str, text: str, label: str, on: bool, move msg: Msg) {
+    a.plan.items.push(UiNowItem { kind: .Button, id: id.clone(), symbol: symbol.clone(), text: text.clone(), label: label.clone(), on })
+    ui_accessory_message(mut a, ACC_ITEM * a.plan.items.len().to_i32(), move msg)
+}
+
+/// A menu at the end of the Mac's bar, shown like `a.button`. Fill it with `m.option(text, symbol, checked, msg)` and `m.divider()`.
+@inline
+pub fn Accessory.menu<Msg>(mut a: Accessory<Msg>, id: str, symbol: str, text: str, label: str, on: bool, body: (mut NowMenu<Msg>) -> () from { body }) {
+    let m = ui_accessory_begin_menu(a)
+    body(mut m)
+    ui_accessory_end_menu(mut a, UiNowItem { kind: .Menu, id: id.clone(), symbol: symbol.clone(), text: text.clone(), label: label.clone(), on }, move m)
+}
+
+pub fn ui_accessory_begin_menu<Msg>(_: Accessory<Msg>) -> NowMenu<Msg> { NowMenu { options: Vec.new(), kept: Vec.new() } }
+
+pub fn ui_accessory_end_menu<Msg>(mut a: Accessory<Msg>, move item: UiNowItem, move m: NowMenu<Msg>) {
+    item.options = move m.options
+    a.plan.items.push(move item)
+    let id = ACC_ITEM * a.plan.items.len().to_i32()
+    for x in move m.kept {
+        ui_accessory_message(mut a, id, move x)
+        id += 1i32
+    }
 }
 
 pub fn ui_app_begin_accessory<Msg>(app: App<Msg>) -> Accessory<Msg> {

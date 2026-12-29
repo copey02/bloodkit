@@ -583,3 +583,56 @@ test "media background iOS tick runs draw, on and loads without beginning a fram
         window_destroy(win)
     }
 }
+
+priv fn media_player_draw(mut app: App<str>, speed: str) {
+    app.accessory { a =>
+        a.title("Song")
+        a.back_button("backward.fill", "Previous", "back")
+        a.primary_button("pause.fill", "Pause", "pause")
+        a.forward_button("forward.fill", "Next", "forward")
+        a.times("0:42", "−3:29")
+        a.mark(0.1, 0.2)
+        a.mark(0.5, 0.5)
+        a.mark(0.9, 0.8)
+        a.mark(0.95, 1.5)
+        a.menu("speed", "", speed, "Speed", false) { m =>
+            m.option("1×", "", true, "speed 1")
+            m.divider()
+            m.option("2×", "", false, "speed 2")
+        }
+        a.button("lyrics", "quote.bubble", "", "Lyrics", false, "lyrics")
+    }
+}
+
+test "the Mac's bar sends what its other buttons and the lines of its menus say, once each" {
+    provide { BkHost } {
+        let shown = App.for_test<str>()
+        media_player_draw(mut shown, "1×")
+        let plan = shown.plan.accessory
+        assert(plan.back_label == "Previous" && plan.forward_label == "Next" && plan.gone == "0:42")
+        // A stretch that ends before it starts is none, and one past the end stops there.
+        assert(plan.marks.len() == 6u64 && plan.marks[2] == plan.marks[3] && plan.marks[5] == 1.0)
+        assert(plan.items.len() == 2u64 && plan.items[0].options.len() == 2u64 && plan.items[0].options[1].starts_group)
+        assert(shown.emitted.is_empty())
+
+        let host = AppController.create(WindowConfig.headless("Bar", 720.0, 600.0))
+        defer { window_destroy(host.win) }
+        let rt = UiWindowRuntime.new("Bar", "dev.bloodkit.test.player")
+        let q = UiMsgQueue.new<str>()
+        q.accessory_messages = move shown.accessory_messages
+        // 6 and 999 are nothing it shows, and are left out.
+        let batch: Vec<Event> = Vec.new()
+        for id in [4u32, 5u32, 6u32, 257u32, 512u32, 999u32, 1u32] { batch.push(media_bar_event(id)) }
+        let inp = ui_ingest_events(mut rt, mut q, mut host, batch.view_of(), false)
+        let heard = ""
+        loop {
+            let app = ui_app_for_press(mut q, inp)
+            media_player_draw(mut app, "2×")
+            ui_finish_accessory(mut app)
+            for m in app.emitted { heard = "${heard}/${m}" }
+            let .Some(p) = ui_pop_waiting_press(mut rt) else { break }
+            inp = ui_next_press_inputs(inp, mut rt, p)
+        }
+        assert(heard == "/back/forward/speed 2/lyrics/pause")
+    }
+}

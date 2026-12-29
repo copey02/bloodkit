@@ -1021,6 +1021,11 @@ static NSComparisonResult bk_compare_mac_clip_views(__kindof NSView *a, __kindof
 @interface BKMacAccessoryBarView : BKMacOverPageView
 @property (nonatomic, assign) uint64_t bkHandle;
 - (instancetype)initWithHandle:(uint64_t)handle;
+- (void)syncPlayer:(const BkMacAccessoryPlayer *)player
+             items:(const BkNowPlayingItem *)items itemCount:(size_t)itemCount
+           options:(const BkNowPlayingOption *)options optionCount:(size_t)optionCount
+             marks:(const float *)marks markCount:(size_t)markCount
+           strings:(const uint8_t *)strings stringsLen:(size_t)stringsLen;
 - (void)syncConfig:(const BkMacAccessoryConfig *)cfg
            strings:(const uint8_t *)strings
         stringsLen:(size_t)stringsLen

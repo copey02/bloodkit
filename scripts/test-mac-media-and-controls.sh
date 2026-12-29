@@ -251,6 +251,12 @@ static BOOL is_in_front(NSView *canvas, NSString *cls) { return bkViewInFront(ca
 
 static NSView *find_view(NSView *in, NSString *cls) { return bkFindViewNamed(in, cls); }
 
+static NSArray<NSView *> *views_in(NSView *v) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSView *c in v.subviews) { [out addObject:c]; [out addObjectsFromArray:views_in(c)]; }
+    return out;
+}
+
 static NSArray *all_elements(id e) {
     NSMutableArray *out = [NSMutableArray array];
     for (id c in NSAccessibilityUnignoredChildren([e accessibilityChildren] ?: @[])) {
@@ -494,6 +500,62 @@ int main(int argc, char **argv) {
             fprintf(stderr, "FAIL: the bar has %d loose texts and %d progress indicators for VoiceOver\n", texts, progress);
             return 1;
         }
+
+        // The bar with everything: a button on each side of the main one, the times, a menu and a button at its end
+        const char *ps = "backward.fillPreviousforward.fillNext0:423:29speedometer2xSpeed";
+        BkMacAccessoryPlayer pc = { .back_sym_off = 0, .back_sym_len = 13, .back_label_off = 13, .back_label_len = 8,
+            .forward_sym_off = 21, .forward_sym_len = 12, .forward_label_off = 33, .forward_label_len = 4,
+            .gone_off = 37, .gone_len = 4, .left_off = 41, .left_len = 4 };
+        BkNowPlayingItem pi[2] = {
+            { .kind = BK_NOW_KIND_MENU, .text_off = 56, .text_len = 2, .label_off = 58, .label_len = 5, .option_count = 1 },
+            { .kind = BK_NOW_KIND_BUTTON, .symbol_off = 45, .symbol_len = 11, .label_off = 58, .label_len = 5 } };
+        BkNowPlayingOption po[1] = { { .flags = 1, .text_off = 56, .text_len = 2 } };
+        float pm[4] = { 0.1f, 0.2f, 0.5f, 0.5f };
+        bk_mac_accessory_player(h, &pc, pi, 2, po, 1, pm, 4, (const uint8_t *)ps, strlen(ps));
+        acfg.flags &= ~4u; // the forward button stands in the secondary one's place
+        bk_mac_accessory_sync(h, &acfg, (const uint8_t *)strs, strlen(strs));
+        if (fabs(bar.frame.size.height - 66.0) > 0.5) { fprintf(stderr, "FAIL: the player bar is %g high\n", bar.frame.size.height); return 1; }
+        BkEvent pbuf[64];
+        (void)bk_poll_events(h, pbuf, 64, 0);
+        CGFloat before = -1.0;
+        int shown = 0;
+        for (NSString *name in @[@"Previous", @"Play", @"Next", @"Speed, 2x", @"Speed"]) {
+            for (id e in all_elements(bar)) {
+                if (![e isKindOfClass:NSButtonCell.class] && ![e isKindOfClass:NSButton.class]) continue;
+                NSButton *b = [e isKindOfClass:NSButton.class] ? e : (NSButton *)[(NSButtonCell *)e controlView];
+                if (b.hidden || ![b.accessibilityLabel isEqualToString:name]) continue;
+                if (NSMinX(b.frame) <= before) { fprintf(stderr, "FAIL: %s is out of its place in the bar\n", name.UTF8String); return 1; }
+                before = NSMinX(b.frame);
+                shown++;
+                if (![name isEqualToString:@"Speed, 2x"]) [b performClick:nil];
+                break;
+            }
+        }
+        uint32_t pn = bk_poll_events(h, pbuf, 64, 0), said[8] = {0}, sn = 0;
+        for (uint32_t i = 0; i < pn && sn < 8; i++) if (pbuf[i].kind == BK_EV_HOSTED_ACCESSORY_TAP) said[sn++] = pbuf[i].a;
+        if (shown != 5 || sn != 4 || said[0] != 4u || said[1] != 1u || said[2] != 5u || said[3] != 512u) {
+            fprintf(stderr, "FAIL: the bar shows %d buttons, and %u presses said %u %u %u %u\n", shown, sn, said[0], said[1], said[2], said[3]);
+            return 1;
+        }
+        // A menu that is open while the app draws: its line is found again by name where it moved to, and one that is gone does nothing
+        NSButton *speed = nil;
+        for (NSView *v in views_in(bar)) if ([v.accessibilityLabel isEqualToString:@"Speed, 2x"]) speed = (NSButton *)v;
+        if (![speed.accessibilityRole isEqualToString:NSAccessibilityMenuButtonRole]) { fprintf(stderr, "FAIL: the bar's menu is no menu button for VoiceOver\n"); return 1; }
+        BkNowPlayingOption moved[2] = { { .text_off = 37, .text_len = 4 }, { .flags = 1, .text_off = 56, .text_len = 2 } };
+        pi[0].option_count = 2;
+        pi[1].flags = 1u;
+        bk_mac_accessory_player(h, &pc, pi, 2, moved, 2, pm, 4, (const uint8_t *)ps, strlen(ps));
+        for (NSString *name in @[@"2x", @"Gone"]) {
+            NSMenuItem *line = [[NSMenuItem alloc] initWithTitle:name action:NSSelectorFromString(@"onBarLine:") keyEquivalent:@""];
+            line.representedObject = speed;
+            [NSApp sendAction:line.action to:bar from:line];
+        }
+        pn = bk_poll_events(h, pbuf, 64, 0); sn = 0;
+        for (uint32_t i = 0; i < pn && sn < 8; i++) if (pbuf[i].kind == BK_EV_HOSTED_ACCESSORY_TAP) said[sn++] = pbuf[i].a;
+        if (sn != 1 || said[0] != 257u) { fprintf(stderr, "FAIL: an open menu whose lines moved sent %u presses, the first %u\n", sn, said[0]); return 1; }
+        BOOL lit = NO;
+        for (NSView *v in views_in(bar)) if ([v.accessibilityLabel isEqualToString:@"Speed"]) lit = v.accessibilitySelected;
+        if (!lit) { fprintf(stderr, "FAIL: VoiceOver does not hear that a button of the bar is on\n"); return 1; }
 
         // A click beside the bar's buttons stays in the bar: the page behind it must not hear of it
         BkEvent cbuf[64];
