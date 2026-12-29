@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/logo.png" width="96" height="96" alt="">
 
 # BloodKit
 
@@ -194,6 +194,8 @@ BloodKit scroll benchmarks and macOS input/render/present measurements.
 | `examples/rows100k/` | Minimal 100,000-row virtual list example |
 | `examples/log/` | Roast Log — keyed storage, safe autosave, retry, and undo |
 | `examples/player/` | Blood Tunes — declarative media commands, local `AudioPlayer` playback, player bar scrubbing, and Now Playing |
+| `examples/plants/` | Houseplants — sortable table, inspector with a chart, and swipe actions |
+| `examples/records/` | Records — artwork grid, album pages and the player bar |
 | [`Benchmarks/`](Benchmarks/README.md) | Reproducible macOS and iOS Simulator benchmarks and recorded results |
 | `bin/bk` & `scripts/` | CLI, build/dev scripts, and native test harnesses |
 
