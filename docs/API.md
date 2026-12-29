@@ -22,7 +22,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `win.path.depth()` / `win.path.top_id()` / `win.path.top_title()` | Number of pushed pages (`u64`) and the last page's ID and title (`str`). At the root, depth is zero and both strings are empty |
 | `win.path.at_id(level)` / `win.path.at_title(level)` | Read the ID or title (`str`) at a zero-based `u64` level. Level 0 is the first pushed page. Out-of-range reads return `""` |
 | `win.path.pop()` / `win.path.pop_to_depth(depth)` | Keep the first `depth` pushed pages (`u64`). Pass `0u64` to return to the root. A depth at or above the current depth changes nothing |
-| `app.shortcut(key, mods, menu_title, msg)` | Keyboard shortcut + automatic macOS menu command |
+| `app.shortcut(key, mods, menu_title, msg)` | Keyboard shortcut + automatic macOS menu command. A command on `Cmd+F`, `Cmd+G` or `Shift+Cmd+G` takes the key from the Edit menu's Find item, which gets it back when the app drops the command |
 | `app.shortcut_when_not_typing(key, mods, menu_title, msg)` | The same, but a text field with the keyboard gets the key instead. For keys without Cmd, such as Space or a letter |
 | `app.menu(title) { m => ... }` | Mac menu bar: `m.item`, `m.checked_item`, `m.item_ex`, `m.separator` |
 | `app.on_startup(msg)` / `app.time_changed()` | Once in each window, when it opens / calendar-day & timezone change |
@@ -454,6 +454,18 @@ and `edit` copies: `dirty()`, `commit()`, `revert()`.
 [TESTING.md](TESTING.md). Also public: `Effects.with_clock`, `plan_snapshot`, `plan_snapshot_json`, `plan_diff`,
 `plan_diff_json`, `ui_chaos_inject`, `ui_chaos_no_regression`, `UiSim.deliver`, `fnv1a_u32`, `ui_host_measure_style`,
 `ctx_add_text_centered_style`, `ctx_add_wrapped_text_style_clamped`, `ios_project_velocity_normal`.
+
+**Mouse in tests.** `h.hover(id)`, `h.right_click(id)` and `h.click(id)` point at the center of a control or row, such as
+`"plants::plant_1"`, and return the id that was hit, or `""` on a miss. `h.right_click` asks the app for the menu of what it
+hit and `h.click` presses it, so a covered control gives a different id; `h.tap(id)` skips the hit test. `h.hovered_id` holds
+the last hover. To test an exact rendered frame, pass its `ctx.hit_regions` as the second argument.
+
+| Name | Use |
+|---|---|
+| `HitRegion.wants_hover` | Set it on a static text region that should get hover and right clicks. Left clicks still go to the row under it. `has_menu` implies it |
+| `AUDIT_UNREACHABLE_MENU` | The audit rule `"unreachable-menu"`: a right click at the center of a region with a context menu lands somewhere else, for example on a control over it. Check for it with `report.has(...)` |
+| `TextAreaOptions.docked` / `.with_docked(on)` | Mac: a text area over a list, such as a composer, stays outside the list's scroll view, and focusing it leaves the list where it is |
+| `NTF_DOCKED` | The same for a `NativeTextField` you sync yourself: add it to `flags` |
 
 ## Capability Matrix
 

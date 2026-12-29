@@ -178,6 +178,9 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 # bk api and bk lint in a throwaway workspace, no windows
 ./scripts/test-api-lint.py                  # Member index parity, lint fixtures and JSON diagnostics
 
+# The place bk lint names when Blood gives no line, and the oldest iOS SDK of bk check. No build
+python3 scripts/test-pidesk-s1-bugs.py
+
 # New apps from `bk new`: verify, audit, ship, warm up, upgrade and scorecard. Boots a simulator, opens no window
 python3 scripts/test-r4-p1-toolchain.py
 
