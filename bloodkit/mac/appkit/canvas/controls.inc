@@ -378,6 +378,9 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
                 sp.controlSize = NSControlSizeSmall;
                 sp.indeterminate = YES;
                 container = sp;
+            } else if (c->kind == BK_NCTL_KIND_PULSE_GRID) {
+                BKPulseGridView *pg = [[BKPulseGridView alloc] initWithFrame:NSMakeRect(0, 0, fmaxf(16.0f, c->w), fmaxf(16.0f, c->h))];
+                container = pg;
             }
 
             if (ctrl) {
@@ -739,6 +742,7 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
                 }
             }
         } else if (c->kind == BK_NCTL_KIND_SPINNER) {
+            if (![entry.containerView isKindOfClass:[BKMacHostedSpinner class]]) continue;
             BKMacHostedSpinner *sp = (BKMacHostedSpinner *)entry.containerView;
             if (sp.bkSpins == occluded) {
                 sp.bkSpins = !occluded;
@@ -749,6 +753,15 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
                 sp.accessibilityLabel = lblStr;
                 entry.lastLabel = lblStr;
             }
+        } else if (c->kind == BK_NCTL_KIND_PULSE_GRID) {
+            if (![entry.containerView isKindOfClass:[BKPulseGridView class]]) continue;
+            BKPulseGridView *pg = (BKPulseGridView *)entry.containerView;
+            if (![entry.lastLabel isEqualToString:lblStr]) {
+                entry.lastLabel = lblStr;
+                pg.accessibilityLabel = lblStr.length > 0u ? lblStr : @"Working";
+            }
+            if (pg.bkOccluded != occluded) pg.bkOccluded = occluded;
+            [pg bkRefreshAnimationState];
         } else if (c->kind == BK_NCTL_KIND_COLOR_WELL && [entry.control isKindOfClass:[NSColorWell class]]) {
             NSColorWell *cw = (NSColorWell *)entry.control;
             if (@available(macOS 14.0, *)) {

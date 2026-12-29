@@ -34,6 +34,13 @@ List only what is merged on main. Take the entry from the pull request's title.
 - 2026-12-28: Add `bk api` for the declarative member index and signatures, `bk lint` with Blood and BloodKit diagnostics
   including CoreGlyphs SF Symbol checks, and unified `--json` reports on `bk check`, `bk test`, `bk lint` and `bk doctor`.
   Trim `AGENTS.md` and add `docs/llms.txt`.
+- 2026-12-28: Add a local-first SQLite layer (`Db`, transactions with session changesets and `UiUndoStore`), a pure
+  source-addressable Markdown, diff and rich text layout kernel, `Effects.child`/`Effects.embed`, and `PlanSnapshot`
+  with semantic diffing.
+- 2026-12-28: Add Pi Desk PR1 UI pieces: `Destination.detail_min_width`, context menus and actions, `Menu.submenu_option`,
+  `CanvasScope.menu_button`, `TextAreaOptions`, picture viewer navigation with VoiceOver, and the `bk.working` pulse grid.
+- 2026-12-28: Add spring and motion primitives (`Spring1D`, `MotionResolve`, `ScrollAxisState`) and session-relative
+  `f64` clocks, with native Mac and UIKit parity for scroll, sheets, navigation, menus, accessibility and frame pacing.
 
 ### Changed
 

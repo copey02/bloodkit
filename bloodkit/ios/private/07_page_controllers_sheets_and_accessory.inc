@@ -366,6 +366,9 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 // The navigation stack owns this controller as its root.
 @property (nonatomic, weak) UINavigationController *bkSheetNav;
 @property (nonatomic, weak) UIView *bkModalHiddenView;
+@property (nonatomic, weak) UIView *bkPresenterView;
+/// The sheet's detent set includes medium and `largestUndimmedDetentIdentifier == medium`.
+@property (nonatomic, assign) BOOL bkLargestUndimmedMedium;
 @property (nonatomic, assign) uint64_t bkLastNavHash;
 @property (nonatomic, assign) BOOL bkHasNavBar;
 @property (nonatomic, assign) BOOL bkHasFormHeaderBar;
@@ -392,6 +395,7 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 @property (nonatomic, assign) uint32_t lastFlags;
 @property (nonatomic, strong) BKIOSZoomHandle *bkZoomHandle;
 - (void)restoreModalHiddenView;
+- (void)updateModalAccessibilityForDetent;
 @end
 
 @implementation BKIOSHostedSheetVC
@@ -411,6 +415,33 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
     if (v) {
         v.accessibilityElementsHidden = NO;
         UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+    }
+}
+/// Dynamic modal VoiceOver isolation: an undimmed-medium sheet stops hiding its presenter at
+/// medium but must hide it again once dragged to large (and restore on the way back).
+- (void)updateModalAccessibilityForDetent {
+    if (_bkIsPlayer) return;
+    BOOL modal = _bkIsFullScreen || !_bkLargestUndimmedMedium || _currentDetent > 1u;
+    UIView *presenter = _bkPresenterView ?: (_bkMasterCanvas ? _bkMasterCanvas.superview : nil);
+    if (modal) {
+        if (presenter && !presenter.accessibilityElementsHidden) {
+            _bkModalHiddenView = presenter;
+            presenter.accessibilityElementsHidden = YES;
+        }
+        if (@available(iOS 15.0, *)) {
+            UIView *container = _bkSheetNav.presentationController.containerView;
+            UIView *presented = _bkSheetNav.presentationController.presentedView;
+            if (container) container.accessibilityViewIsModal = YES;
+            if (presented) presented.accessibilityViewIsModal = YES;
+        }
+    } else {
+        if (_bkModalHiddenView) [self restoreModalHiddenView];
+        if (@available(iOS 15.0, *)) {
+            UIView *container = _bkSheetNav.presentationController.containerView;
+            UIView *presented = _bkSheetNav.presentationController.presentedView;
+            if (container) container.accessibilityViewIsModal = NO;
+            if (presented) presented.accessibilityViewIsModal = NO;
+        }
     }
 }
 - (void)loadView {
@@ -538,6 +569,7 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
     } else if ([detId isEqualToString:UISheetPresentationControllerDetentIdentifierLarge]) {
         _currentDetent = 2u;
     }
+    [self updateModalAccessibilityForDetent];
     if (_bkMasterCanvas) [_bkMasterCanvas requestDisplayLinkWake:YES];
 }
 - (void)dealloc {
@@ -940,6 +972,7 @@ static void bk_after_frame(dispatch_block_t b) {
 @property (nonatomic, assign) double lastTabEventTime;
 @property (nonatomic, assign) uint32_t lastTabEventIdx;
 @property (nonatomic, assign) uint32_t lastTabEventToken;
+@property (nonatomic, assign) BOOL wantTabBarHidden;
 @property (nonatomic, assign) uint64_t lastTabsHash;
 @property (nonatomic, assign) uint64_t lastAccessoryHash;
 @property (nonatomic, copy) NSString *lastSearchText;
@@ -954,6 +987,8 @@ static void bk_after_frame(dispatch_block_t b) {
 - (UIViewController *)activeContentViewController;
 - (UIView *)accessoryZoomSourceView;
 - (void)reattachCanvasToActiveContainer;
+- (void)applyTabBarHidden:(BOOL)hidden animated:(BOOL)animated;
+- (void)reattachActiveSearchController;
 - (uint32_t)fillPageInfoForLevel:(uint32_t)level outInfo:(BkSurfaceInfo *)outInfo;
 - (void)syncIOSSplit:(const BkIOSSplitConfig *)cfg
        primaryLevels:(const BkHostedNavLevel *)primaryLevels primaryCount:(size_t)primaryCount

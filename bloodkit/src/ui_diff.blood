@@ -1,0 +1,405 @@
+// Pure unified diff document model + layout.
+namespace bloodkit
+
+pub const DIFF_CONTEXT: u8 = 0u8
+pub const DIFF_ADD: u8 = 1u8
+pub const DIFF_DEL: u8 = 2u8
+pub const DIFF_META: u8 = 3u8
+pub const DIFF_NO_NEWLINE: u8 = 4u8
+
+pub const DIFF_DEFAULT_MAX_LINES: u64 = 1200u64
+pub const DIFF_TRUNCATED_TEXT: str = "… more diff lines not shown"
+
+pub struct DiffLine {
+    pub kind: u8 = DIFF_CONTEXT
+    pub old_no: u64 = 0u64
+    pub new_no: u64 = 0u64
+    pub plain_off: u32 = 0u32
+    pub plain_len: u32 = 0u32
+    pub src_off: u32 = 0u32
+    pub src_len: u32 = 0u32
+    pub cont: u8 = 0u8
+}
+
+pub struct DiffHunk {
+    pub old_start: u64 = 0u64
+    pub old_count: u64 = 0u64
+    pub new_start: u64 = 0u64
+    pub new_count: u64 = 0u64
+    pub section_off: u32 = 0u32
+    pub section_len: u32 = 0u32
+    pub line_first: u32 = 0u32
+    pub line_count: u32 = 0u32
+}
+
+pub struct DiffDoc {
+    pub hunks: Vec<DiffHunk> = Vec.new()
+    pub lines: Vec<DiffLine> = Vec.new()
+    pub adds: u64 = 0u64
+    pub dels: u64 = 0u64
+    pub raw: bool = false
+    pub truncated_lines: u64 = 0u64
+    pub patch: str = ""
+    pub text: str = ""
+}
+
+priv fn diff_line_end(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n && s.byte(i) != 10u8 { i = i + 1u64 }
+    i
+}
+
+priv fn diff_line_len_no_cr(s: str, lo: u64, hi: u64) -> u64 {
+    if hi > lo && s.byte(hi - 1u64) == 13u8 { hi - lo - 1u64 } else { hi - lo }
+}
+
+struct DiffHunkHead {
+    ok: bool,
+    old_start: u64,
+    old_count: u64,
+    new_start: u64,
+    new_count: u64,
+    section_off: u64,
+    section_len: u64,
+}
+
+priv fn diff_parse_u64(s: str, at: u64, hi: u64) -> (u64, u64, bool) {
+    let i = at
+    let val = 0u64
+    let any = false
+    while i < hi && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        val = val * 10u64 + (s.byte(i) - 48u8).to_u64()
+        i = i + 1u64
+        any = true
+    }
+    (val, i, any)
+}
+
+priv fn diff_parse_hunk_head(s: str, lo: u64, hi: u64) -> DiffHunkHead {
+    let bad = DiffHunkHead { ok: false, old_start: 0, old_count: 0, new_start: 0, new_count: 0, section_off: lo, section_len: 0 }
+    if hi < lo + 4u64 { return bad }
+    if s.byte(lo) != 64u8 || s.byte(lo + 1u64) != 64u8 { return bad }
+    let i = lo + 2u64
+    while i < hi && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i = i + 1u64 }
+    if i >= hi || s.byte(i) != 45u8 { return bad }
+    i = i + 1u64
+    let (os, i1, ok1) = diff_parse_u64(s, i, hi)
+    if !ok1 { return bad }
+    i = i1
+    let oc = 1u64
+    if i < hi && s.byte(i) == 44u8 {
+        let (c, i2, okc) = diff_parse_u64(s, i + 1u64, hi)
+        if !okc { return bad }
+        oc = c
+        i = i2
+    }
+    if i >= hi || s.byte(i) != 32u8 { return bad }
+    i = i + 1u64
+    if i >= hi || s.byte(i) != 43u8 { return bad }
+    i = i + 1u64
+    let (ns, i3, ok2) = diff_parse_u64(s, i, hi)
+    if !ok2 { return bad }
+    i = i3
+    let nc = 1u64
+    if i < hi && s.byte(i) == 44u8 {
+        let (c, i4, okc) = diff_parse_u64(s, i + 1u64, hi)
+        if !okc { return bad }
+        nc = c
+        i = i4
+    }
+    while i < hi && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i = i + 1u64 }
+    if i + 1u64 >= hi || s.byte(i) != 64u8 || s.byte(i + 1u64) != 64u8 { return bad }
+    i = i + 2u64
+    while i < hi && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i = i + 1u64 }
+    DiffHunkHead {
+        ok: true,
+        old_start: os,
+        old_count: oc,
+        new_start: ns,
+        new_count: nc,
+        section_off: i,
+        section_len: if hi > i { hi - i } else { 0u64 },
+    }
+}
+
+priv fn diff_text_push(mut out: str, s: str, lo: u64, len: u64) {
+    if len > 0u64 && lo + len <= s.len() {
+        out.push(s[lo..lo + len].clone())
+    }
+}
+
+pub fn diff_parse(patch: str, max_lines: u64) -> DiffDoc {
+    let doc = DiffDoc { hunks: Vec.new(), lines: Vec.new(), adds: 0, dels: 0, raw: false, truncated_lines: 0, patch: patch.clone(), text: "" }
+    let n = patch.len()
+    let pos = 0u64
+    let in_hunk = false
+    let old_no = 0u64
+    let new_no = 0u64
+    let emitted = 0u64
+    let cap = if max_lines == 0u64 { 0u64 } else { max_lines }
+    let hunk_index: i64 = -1i64
+    while pos < n {
+        let le = diff_line_end(patch, pos)
+        let line_len = diff_line_len_no_cr(patch, pos, le)
+        let (a, _b) = (pos, pos + line_len)
+        let is_hunk = line_len >= 2u64 && patch.byte(a) == 64u8 && patch.byte(a + 1u64) == 64u8
+        if is_hunk {
+            if hunk_index >= 0i64 {
+                let hi_idx = hunk_index.to_u64()
+                doc.hunks[hi_idx].line_count = (doc.lines.len() - doc.hunks[hi_idx].line_first.to_u64()).to_u32()
+            }
+            let head = diff_parse_hunk_head(patch, pos, pos + line_len)
+            if head.ok {
+                old_no = head.old_start
+                new_no = head.new_start
+                in_hunk = true
+                let next = if doc.text.len() > 0u64 { doc.text.len() + 1u64 } else { 0u64 }
+                let plain_start = doc.text.len()
+                if doc.lines.len() > 0u64 { doc.text.push("\n") }
+                let plain_off = doc.text.len()
+                diff_text_push(mut doc.text, patch, pos, line_len)
+                let plain_len = doc.text.len() - plain_off
+                doc.hunks.push(DiffHunk {
+                    old_start: head.old_start,
+                    old_count: head.old_count,
+                    new_start: head.new_start,
+                    new_count: head.new_count,
+                    section_off: head.section_off.to_u32(),
+                    section_len: head.section_len.to_u32(),
+                    line_first: doc.lines.len().to_u32(),
+                    line_count: 0u32,
+                })
+                hunk_index = doc.hunks.len().to_i64() - 1i64
+                doc.lines.push(DiffLine {
+                    kind: DIFF_META,
+                    old_no: 0u64,
+                    new_no: 0u64,
+                    plain_off: plain_off.to_u32(),
+                    plain_len: plain_len.to_u32(),
+                    src_off: pos.to_u32(),
+                    src_len: line_len.to_u32(),
+                    cont: 0u8,
+                })
+                let _ = plain_start
+                let _ = next
+                emitted = emitted + 1u64
+                pos = if le < n { le + 1u64 } else { n }
+                continue
+            }
+        }
+        if line_len >= 5u64 && patch.byte(a) == 100u8 && patch.byte(a + 1u64) == 105u8 && patch.byte(a + 2u64) == 102u8 && patch.byte(a + 3u64) == 102u8 && patch.byte(a + 4u64) == 32u8 {
+            if hunk_index >= 0i64 {
+                let hi_idx = hunk_index.to_u64()
+                doc.hunks[hi_idx].line_count = (doc.lines.len() - doc.hunks[hi_idx].line_first.to_u64()).to_u32()
+            }
+            in_hunk = false
+            hunk_index = -1i64
+        }
+        if cap > 0u64 && emitted >= cap {
+            doc.truncated_lines = doc.truncated_lines + 1u64
+            pos = if le < n { le + 1u64 } else { n }
+            continue
+        }
+        let first = if line_len > 0u64 { patch.byte(a) } else { 0u8 }
+        let kind = DIFF_META
+        let code_off = a
+        let code_len = line_len
+        if in_hunk {
+            if first == 43u8 {
+                kind = DIFF_ADD
+                code_off = a + 1u64
+                code_len = if line_len > 0u64 { line_len - 1u64 } else { 0u64 }
+            } else if first == 45u8 {
+                kind = DIFF_DEL
+                code_off = a + 1u64
+                code_len = if line_len > 0u64 { line_len - 1u64 } else { 0u64 }
+            } else if first == 32u8 {
+                kind = DIFF_CONTEXT
+                code_off = a + 1u64
+                code_len = if line_len > 0u64 { line_len - 1u64 } else { 0u64 }
+            } else if first == 92u8 {
+                kind = DIFF_NO_NEWLINE
+                code_off = a
+                code_len = line_len
+            } else if line_len == 0u64 {
+                kind = DIFF_CONTEXT
+                code_off = a
+                code_len = 0u64
+            } else {
+                kind = DIFF_META
+            }
+        } else {
+            kind = DIFF_META
+        }
+        if doc.lines.len() > 0u64 { doc.text.push("\n") }
+        let plain_off = doc.text.len()
+        diff_text_push(mut doc.text, patch, code_off, code_len)
+        let plain_len = doc.text.len() - plain_off
+        let lold = if kind == DIFF_ADD { 0u64 } else { old_no }
+        let lnew = if kind == DIFF_DEL { 0u64 } else { new_no }
+        if kind == DIFF_ADD {
+            doc.adds = doc.adds + 1u64
+            new_no = new_no + 1u64
+        } else if kind == DIFF_DEL {
+            doc.dels = doc.dels + 1u64
+            old_no = old_no + 1u64
+        } else if kind == DIFF_CONTEXT {
+            old_no = old_no + 1u64
+            new_no = new_no + 1u64
+        }
+        doc.lines.push(DiffLine {
+            kind,
+            old_no: lold,
+            new_no: lnew,
+            plain_off: plain_off.to_u32(),
+            plain_len: plain_len.to_u32(),
+            src_off: pos.to_u32(),
+            src_len: line_len.to_u32(),
+            cont: 0u8,
+        })
+        emitted = emitted + 1u64
+        pos = if le < n { le + 1u64 } else { n }
+    }
+    if hunk_index >= 0i64 {
+        let hi_idx = hunk_index.to_u64()
+        doc.hunks[hi_idx].line_count = (doc.lines.len() - doc.hunks[hi_idx].line_first.to_u64()).to_u32()
+    }
+    if doc.hunks.len() == 0u64 { doc.raw = true }
+    if doc.truncated_lines > 0u64 {
+        if doc.lines.len() > 0u64 { doc.text.push("\n") }
+        let plain_off = doc.text.len()
+        doc.text.push(DIFF_TRUNCATED_TEXT)
+        let plain_len = doc.text.len() - plain_off
+        doc.lines.push(DiffLine {
+            kind: DIFF_META,
+            old_no: 0u64,
+            new_no: 0u64,
+            plain_off: plain_off.to_u32(),
+            plain_len: plain_len.to_u32(),
+            src_off: 0u32,
+            src_len: 0u32,
+            cont: 0u8,
+        })
+    }
+    doc
+}
+
+pub fn diff_plain_text(doc: DiffDoc) -> str {
+    doc.text.clone()
+}
+
+priv fn diff_gutter_text(line: DiffLine) -> str {
+    if line.kind == DIFF_ADD { return "     + " }
+    if line.kind == DIFF_DEL { return "     - " }
+    if line.kind == DIFF_CONTEXT {
+        if line.old_no > 0u64 || line.new_no > 0u64 { return "     · " }
+        return "     · "
+    }
+    "     ! "
+}
+
+pub fn diff_layout(
+    doc: DiffDoc, width: f32, sizing: UiTextSizing,
+    measure: fn(str, f32, u16, u8) -> f32
+) -> UiTextLayout {
+    let key = ui_fnv1a64(doc.patch) ^ (width * 100.0 + 0.5).to_u64()
+    let b = ui_builder_new(width, sizing)
+    ui_builder_begin_block(mut b, 1u16, key, key)
+    if doc.raw {
+        for li in 0..doc.lines.len() {
+            let line = doc.lines[li]
+            let a = line.plain_off.to_u64()
+            let z = a + line.plain_len.to_u64()
+            if z <= doc.text.len() && z > a {
+                let txt = doc.text[a..z].clone()
+                let run = UiStyleRun {
+                    text: txt,
+                    src_off: line.src_off,
+                    src_len: line.plain_len,
+                    style: MD_MUTED,
+                    ink: UI_INK_MUTED,
+                    font: UI_FONT_MONO,
+                    weight: sizing.weight,
+                    size: sizing.code_size,
+                    token: 1u16,
+                    link: 0u32,
+                    synthetic: false,
+                }
+                ui_builder_add_run(mut b, run, measure)
+            }
+            if li + 1u64 < doc.lines.len() { ui_builder_newline(mut b) }
+        }
+    } else {
+        for li in 0..doc.lines.len() {
+            let line = doc.lines[li]
+            let line_before = b.lines.len()
+            let gutter = diff_gutter_text(line)
+            let sign_run = UiStyleRun {
+                text: gutter,
+                src_off: UI_NO_SRC,
+                src_len: 0u32,
+                style: MD_MUTED,
+                ink: UI_INK_FAINT,
+                font: UI_FONT_MONO,
+                weight: sizing.weight,
+                size: sizing.code_size,
+                token: UI_TOKEN_NONE,
+                link: 0u32,
+                synthetic: true,
+            }
+            ui_builder_add_run(mut b, sign_run, measure)
+            let a = line.plain_off.to_u64()
+            let z = a + line.plain_len.to_u64()
+            if z <= doc.text.len() && z > a {
+                let txt = doc.text[a..z].clone()
+                let ink = UI_INK_TEXT
+                let style = 0u32
+                let code_src_off = line.src_off
+                let code_src_len = if line.plain_len <= line.src_len { line.plain_len } else { line.src_len }
+                if line.kind == DIFF_ADD {
+                    ink = UI_INK_GREEN
+                    code_src_off = line.src_off + 1u32
+                } else if line.kind == DIFF_DEL {
+                    ink = UI_INK_RED
+                    code_src_off = line.src_off + 1u32
+                } else if line.kind == DIFF_CONTEXT {
+                    code_src_off = line.src_off + 1u32
+                } else if line.kind == DIFF_META {
+                    ink = UI_INK_MUTED
+                    style = MD_MUTED
+                    code_src_off = line.src_off
+                    code_src_len = line.src_len
+                }
+                let run = UiStyleRun {
+                    text: txt,
+                    src_off: code_src_off,
+                    src_len: code_src_len,
+                    style,
+                    ink,
+                    font: UI_FONT_MONO,
+                    weight: sizing.weight,
+                    size: sizing.code_size,
+                    token: 1u16,
+                    link: 0u32,
+                    synthetic: false,
+                }
+                ui_builder_add_run(mut b, run, measure)
+            }
+            if li + 1u64 < doc.lines.len() { ui_builder_newline(mut b) }
+            else { ui_builder_finish_line(mut b, UI_LINE_HARD_BREAK) }
+            if line.kind == DIFF_ADD || line.kind == DIFF_DEL || line.kind == DIFF_META {
+                if b.lines.len() > line_before {
+                    let first = b.lines[line_before]
+                    let last = b.lines[b.lines.len() - 1u64]
+                    let fill = if line.kind == DIFF_ADD { UI_FILL_ADDED } else if line.kind == DIFF_DEL { UI_FILL_GONE } else { UI_FILL_BLOCK }
+                    let top = first.y
+                    let bottom = last.y + last.h
+                    ui_builder_add_box(mut b, Rect.new(0.0, top, b.w, bottom - top), fill, 3.0, false, 0u8)
+                }
+            }
+        }
+    }
+    ui_builder_end_block(mut b)
+    ui_builder_finish(move b, key)
+}

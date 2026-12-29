@@ -609,6 +609,15 @@ static CTFontRef bk_create_system_ctfont(float size_pt, uint32_t weight, uint32_
         uiFont = [UIFont monospacedSystemFontOfSize:size_pt weight:uw];
     } else if (mono == 2u) {
         uiFont = [UIFont monospacedDigitSystemFontOfSize:size_pt weight:uw];
+    } else if (mono == 3u) {
+        UIFont *base = [UIFont systemFontOfSize:size_pt weight:uw];
+        uiFont = base;
+        if (base) {
+            UIFontDescriptorSymbolicTraits traits = base.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic;
+            UIFontDescriptor *desc = [base.fontDescriptor fontDescriptorWithSymbolicTraits:traits];
+            UIFont *slanted = desc ? [UIFont fontWithDescriptor:desc size:size_pt] : nil;
+            if (slanted) uiFont = slanted;
+        }
     } else {
         uiFont = [UIFont systemFontOfSize:size_pt weight:uw];
     }
@@ -620,6 +629,15 @@ static CTFontRef bk_create_system_ctfont(float size_pt, uint32_t weight, uint32_
         nsFont = [NSFont monospacedSystemFontOfSize:size_pt weight:nw];
     } else if (mono == 2u) {
         nsFont = [NSFont monospacedDigitSystemFontOfSize:size_pt weight:nw];
+    } else if (mono == 3u) {
+        NSFont *base = [NSFont systemFontOfSize:size_pt weight:nw];
+        nsFont = base;
+        if (base) {
+            NSFontDescriptorSymbolicTraits traits = base.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic;
+            NSFontDescriptor *desc = [base.fontDescriptor fontDescriptorWithSymbolicTraits:traits];
+            NSFont *slanted = desc ? [NSFont fontWithDescriptor:desc size:size_pt] : nil;
+            if (slanted) nsFont = slanted;
+        }
     } else {
         nsFont = [NSFont systemFontOfSize:size_pt weight:nw];
     }

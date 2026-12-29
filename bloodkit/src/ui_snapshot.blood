@@ -1,0 +1,883 @@
+// Tier-A semantic PlanSnapshot + Merkle hashes + O(n log n) LIS semantic diff.
+// Pure Blood: reads UiPlan without mutating it, runs on --engine vm.
+namespace bloodkit
+
+pub struct PlanNode {
+    pub id: u64 = 0u64
+    pub key: str = ""
+    pub kind: str = ""
+    pub props: Vec<(str, str)> = Vec.new()
+    pub children: Vec<u64> = Vec.new()
+    pub hash: u64 = 0u64
+}
+
+pub struct PlanSnapshot {
+    pub nodes: Vec<PlanNode> = Vec.new()
+    pub root: u64 = 0u64
+    pub hash: u64 = 0u64
+    pub node_count: u64 = 0u64
+}
+
+pub struct PlanChange {
+    pub path: str = ""
+    pub kind: str = ""
+    pub key: str = ""
+}
+
+pub struct PlanMove {
+    pub path: str = ""
+    pub kind: str = ""
+    pub key: str = ""
+    pub old_index: u64 = 0u64
+    pub new_index: u64 = 0u64
+}
+
+pub struct PlanPropChange {
+    pub path: str = ""
+    pub kind: str = ""
+    pub key: str = ""
+    pub prop: str = ""
+    pub before: str = ""
+    pub after: str = ""
+}
+
+pub struct PlanDiff {
+    pub added: Vec<PlanChange> = Vec.new()
+    pub removed: Vec<PlanChange> = Vec.new()
+    pub moved: Vec<PlanMove> = Vec.new()
+    pub changed_props: Vec<PlanPropChange> = Vec.new()
+    pub hash_before: u64 = 0u64
+    pub hash_after: u64 = 0u64
+}
+
+pub fn PlanDiff.is_empty(d: PlanDiff) -> bool {
+    d.added.len() == 0u64 && d.removed.len() == 0u64 && d.moved.len() == 0u64 && d.changed_props.len() == 0u64
+}
+
+@overflow(wrap)
+priv fn snap_fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211u64
+}
+
+@overflow(wrap)
+priv fn snap_mix(h: u64, s: str) -> u64 {
+    let x = snap_fnv_byte(h, 0xffu8)
+    for i in 0..s.len() { x = snap_fnv_byte(x, s.byte(i)) }
+    x
+}
+
+priv fn snap_add(mut s: PlanSnapshot, key: str, kind: str, props: Vec<(str, str)>) -> u64 {
+    let id = s.nodes.len()
+    s.nodes.push(PlanNode {
+        id,
+        key: key.clone(),
+        kind: kind.clone(),
+        props: props.clone(),
+        children: Vec.new(),
+        hash: 0u64,
+    })
+    id
+}
+
+priv fn snap_add_child(
+    mut s: PlanSnapshot, parent: u64, key: str, kind: str, props: Vec<(str, str)>
+) -> u64 {
+    let id = snap_add(mut s, key, kind, props)
+    s.nodes[parent].children.push(id)
+    id
+}
+
+priv fn snap_prop(mut props: Vec<(str, str)>, key: str, value: str) {
+    props.push((key.clone(), value.clone()))
+}
+
+priv fn snap_bool(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn snap_f32(v: f32) -> str {
+    let scaled = (v.to_f64() * 1000.0).round()
+    "${scaled.to_i64()}"
+}
+
+priv fn snap_f64(v: f64) -> str {
+    let scaled = (v * 1000.0).round()
+    "${scaled.to_i64()}"
+}
+
+priv fn snap_color(c: Color) -> str {
+    "${(c.r * 1000.0).round().to_i64()},${(c.g * 1000.0).round().to_i64()},${(c.b * 1000.0).round().to_i64()},${(c.a * 1000.0).round().to_i64()}"
+}
+
+priv fn snap_tint(t: UiTint) -> str {
+    match t {
+        .Default => "Default",
+        .Accent => "Accent",
+        .Red => "Red",
+        .Orange => "Orange",
+        .Yellow => "Yellow",
+        .Green => "Green",
+        .Teal => "Teal",
+        .Blue => "Blue",
+        .Indigo => "Indigo",
+        .Purple => "Purple",
+        .Pink => "Pink",
+        .Gray => "Gray",
+        .Custom(c) => "Custom:${snap_color(c)}",
+    }
+}
+
+priv fn snap_button_role(r: UiButtonRole) -> str {
+    match r { .Plain => "Plain", .Primary => "Primary", .Destructive => "Destructive" }
+}
+
+priv fn snap_dirty_policy(d: UiDirtyPolicy) -> str {
+    match d { .AllowDismiss => "AllowDismiss", .AskDiscard => "AskDiscard", .PreventDismiss => "PreventDismiss" }
+}
+
+priv fn snap_join_opts(opts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..opts.len() {
+        if i > 0u64 { out.push("|") }
+        out.push(opts[i])
+    }
+    out
+}
+
+priv fn snap_join_f32(vals: Vec<f32>) -> str {
+    let out = ""
+    for i in 0..vals.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(snap_f32(vals[i]))
+    }
+    out
+}
+
+priv fn snap_cells(cells: Vec<UiCellPlan>) -> str {
+    let out = ""
+    for i in 0..cells.len() {
+        if i > 0u64 { out.push("|") }
+        out.push(cells[i].col_name)
+        out.push(":")
+        out.push(cells[i].text)
+    }
+    out
+}
+
+priv fn snap_swipes(items: Vec<UiSwipePlan>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0u64 { out.push("|") }
+        out.push(items[i].action_id)
+        out.push(":")
+        out.push(items[i].title)
+        out.push(":")
+        out.push(items[i].symbol)
+        out.push(":")
+        out.push(snap_button_role(items[i].role))
+        out.push(":")
+        out.push(if items[i].leading { "L" } else { "T" })
+    }
+    out
+}
+
+priv fn snap_toolbar_item(
+    mut s: PlanSnapshot, parent: u64, item: UiToolbarItemPlan, index: u64
+) {
+    let props: Vec<(str, str)> = Vec.new()
+    snap_prop(mut props, "label", item.label)
+    snap_prop(mut props, "symbol", item.symbol)
+    snap_prop(mut props, "role", snap_button_role(item.role))
+    snap_prop(mut props, "disabled", snap_bool(item.disabled))
+    snap_prop(mut props, "is_menu", snap_bool(item.is_menu))
+    let mo = ""
+    for i in 0..item.menu_options.len() {
+        if i > 0u64 { mo.push("|") }
+        let o = item.menu_options[i]
+        mo.push(o.label)
+        mo.push(":")
+        mo.push(if o.checked { "C" } else { "" })
+        mo.push(if o.disabled { "D" } else { "" })
+        mo.push(if o.destructive { "X" } else { "" })
+        mo.push(if o.is_separator { "S" } else { "" })
+    }
+    snap_prop(mut props, "menu_options", mo)
+    let key = if item.id.len() > 0u64 { "toolbar:${item.id}" } else { "toolbar:${index}" }
+    let _ = snap_add_child(mut s, parent, key, "toolbar_item", props)
+}
+
+priv fn snap_control(mut s: PlanSnapshot, parent: u64, c: UiControlPlan, occurrence: u64) {
+    let props: Vec<(str, str)> = Vec.new()
+    snap_prop(mut props, "kind", "${c.kind}")
+    snap_prop(mut props, "label", c.label)
+    snap_prop(mut props, "text", c.text)
+    snap_prop(mut props, "placeholder", c.placeholder)
+    snap_prop(mut props, "symbol", c.symbol)
+    snap_prop(mut props, "bool_val", snap_bool(c.bool_val))
+    if c.kind != UI_CTRL_IMAGE {
+        snap_prop(mut props, "u64_val", "${c.u64_val}")
+    } else {
+        snap_prop(mut props, "u64_val", "tex=<masked>")
+    }
+    snap_prop(mut props, "f32_val", snap_f32(c.f32_val))
+    snap_prop(mut props, "f64_val", snap_f64(c.f64_val))
+    snap_prop(mut props, "min_val", snap_f64(c.min_val))
+    snap_prop(mut props, "max_val", snap_f64(c.max_val))
+    snap_prop(mut props, "step_val", snap_f64(c.step_val))
+    snap_prop(mut props, "height", snap_f32(c.height))
+    snap_prop(mut props, "image_fit", snap_bool(c.image_fit))
+    snap_prop(mut props, "fit_side", snap_f32(c.fit_side))
+    snap_prop(mut props, "shadow", snap_bool(c.shadow))
+    snap_prop(mut props, "secure", snap_bool(c.secure))
+    snap_prop(mut props, "disabled", snap_bool(c.disabled))
+    snap_prop(mut props, "color", snap_color(c.color))
+    snap_prop(mut props, "tint", snap_tint(c.tint))
+    snap_prop(mut props, "options", snap_join_opts(c.options.clone()))
+    snap_prop(mut props, "chart_values", snap_join_f32(c.chart_values.clone()))
+    snap_prop(mut props, "canvas_count", "${c.canvas_cmds.len()}")
+    // edit_rev is volatile and intentionally omitted.
+    let key = if c.id.len() > 0u64 {
+        if occurrence > 0u64 { "control:${c.id}#${occurrence}" } else { "control:${c.id}" }
+    } else { "control:#${occurrence}" }
+    let nid = snap_add_child(mut s, parent, key, "control", props)
+    for bi in 0..c.buttons.len() {
+        let b = c.buttons[bi]
+        let bp: Vec<(str, str)> = Vec.new()
+        snap_prop(mut bp, "label", b.label)
+        snap_prop(mut bp, "symbol", b.symbol)
+        snap_prop(mut bp, "icon_only", snap_bool(b.icon_only))
+        snap_prop(mut bp, "role", snap_button_role(b.role))
+        snap_prop(mut bp, "tooltip", b.tooltip)
+        snap_prop(mut bp, "disabled", snap_bool(b.disabled))
+        let bkey = if b.id.len() > 0u64 { "button:${b.id}" } else { "button:${bi}" }
+        let _ = snap_add_child(mut s, nid, bkey, "button", bp)
+    }
+}
+
+priv fn snap_form_section(mut s: PlanSnapshot, parent: u64, sec: UiFormSectionPlan, index: u64, prefix: str) {
+    let props: Vec<(str, str)> = Vec.new()
+    snap_prop(mut props, "title", sec.title)
+    snap_prop(mut props, "footer", sec.footer)
+    let key = "${prefix}:${index}"
+    let nid = snap_add_child(mut s, parent, key, "form_section", props)
+    for ci in 0..sec.controls.len() {
+        let c = sec.controls[ci]
+        let occ = 0u64
+        for j in 0..ci {
+            if sec.controls[j].id == c.id { occ = occ + 1u64 }
+        }
+        snap_control(mut s, nid, c, occ)
+    }
+}
+
+priv fn snap_row(mut s: PlanSnapshot, parent: u64, r: UiRowPlan, occurrence: u64) {
+    let props: Vec<(str, str)> = Vec.new()
+    snap_prop(mut props, "title", r.title)
+    snap_prop(mut props, "subtitle", r.subtitle)
+    snap_prop(mut props, "value", r.value)
+    snap_prop(mut props, "badge_symbol", r.badge_symbol)
+    snap_prop(mut props, "icon_symbol", r.icon_symbol)
+    snap_prop(mut props, "show_chevron", snap_bool(r.show_chevron))
+    snap_prop(mut props, "selected", snap_bool(r.selected))
+    snap_prop(mut props, "can_select", snap_bool(r.can_select))
+    snap_prop(mut props, "title_lines", "${r.title_lines}")
+    snap_prop(mut props, "subtitle_lines", "${r.subtitle_lines}")
+    snap_prop(mut props, "image_path", r.image_path)
+    snap_prop(mut props, "image_size", snap_f32(r.image_size))
+    snap_prop(mut props, "image_radius", snap_f32(r.image_radius))
+    snap_prop(mut props, "image_plain", snap_bool(r.image_plain))
+    snap_prop(mut props, "has_image", snap_bool(r.has_image))
+    snap_prop(mut props, "cells", snap_cells(r.cells.clone()))
+    snap_prop(mut props, "inline_btn_id", r.inline_btn_id)
+    snap_prop(mut props, "inline_btn_label", r.inline_btn_label)
+    snap_prop(mut props, "inline_btn_symbol", r.inline_btn_symbol)
+    snap_prop(mut props, "swipes", snap_swipes(r.swipes.clone()))
+    snap_prop(mut props, "context_actions", snap_swipes(r.context_actions.clone()))
+    // Volatile/renderer fields image_tex_id, index and dev omit.
+    let base = if r.full_id.len() > 0u64 { r.full_id.clone() } else if r.id.len() > 0u64 { r.id.clone() } else { "row_${r.index}" }
+    let key = if occurrence > 0u64 { "row:${base}#${occurrence}" } else { "row:${base}" }
+    let _ = snap_add_child(mut s, parent, key, "row", props)
+}
+
+priv fn snap_collection(mut s: PlanSnapshot, parent: u64, col: UiCollectionPlan, occurrence: u64) {
+    let props: Vec<(str, str)> = Vec.new()
+    snap_prop(mut props, "id", col.id)
+    snap_prop(mut props, "total_count", "${col.total_count}")
+    snap_prop(mut props, "sort_col", col.sort_col)
+    snap_prop(mut props, "sort_asc", snap_bool(col.sort_asc))
+    snap_prop(mut props, "has_sort", snap_bool(col.has_sort))
+    snap_prop(mut props, "has_selection", snap_bool(col.has_selection))
+    snap_prop(mut props, "reorderable", snap_bool(col.reorderable))
+    snap_prop(mut props, "reorder_edit_mode", snap_bool(col.reorder_edit_mode))
+    snap_prop(mut props, "varies", snap_bool(col.varies))
+    let cols = ""
+    for i in 0..col.columns.len() {
+        if i > 0u64 { cols.push("|") }
+        cols.push(col.columns[i].name)
+        cols.push(":")
+        cols.push(snap_f32(col.columns[i].width))
+        cols.push(",")
+        cols.push(snap_f32(col.columns[i].min_width))
+    }
+    snap_prop(mut props, "columns", cols)
+    // dev, sections_sig, key_place, key_scrolls, goal_row, lifted, lifted_ids are volatile/transient.
+    let key = if occurrence > 0u64 { "collection:${col.id}#${occurrence}" } else { "collection:${col.id}" }
+    let nid = snap_add_child(mut s, parent, key, "collection", props)
+    for si in 0..col.sections.len() {
+        let sec = col.sections[si]
+        let sp: Vec<(str, str)> = Vec.new()
+        snap_prop(mut sp, "header", sec.header)
+        snap_prop(mut sp, "footer", sec.footer)
+        snap_prop(mut sp, "total_count", "${sec.total_count}")
+        // first_visible and rows_h are viewport/text-measured volatile values.
+        let skey = if sec.id.len() > 0u64 { "section:${sec.id}:${si}" } else { "section:${si}" }
+        let snid = snap_add_child(mut s, nid, skey, "section", sp)
+        for ri in 0..sec.rows.len() {
+            let r = sec.rows[ri]
+            let occ = 0u64
+            let idkey = if r.full_id.len() > 0u64 { r.full_id.clone() } else { r.id.clone() }
+            for j in 0..ri {
+                let pidkey = if sec.rows[j].full_id.len() > 0u64 { sec.rows[j].full_id.clone() } else { sec.rows[j].id.clone() }
+                if pidkey == idkey { occ = occ + 1u64 }
+            }
+            snap_row(mut s, snid, r, occ)
+        }
+    }
+}
+
+priv fn snap_grid(mut s: PlanSnapshot, parent: u64, g: UiGridPlan, occurrence: u64) {
+    let props: Vec<(str, str)> = Vec.new()
+    snap_prop(mut props, "id", g.id)
+    snap_prop(mut props, "total_count", "${g.total_count}")
+    snap_prop(mut props, "min_tile_w", snap_f32(g.min_tile_w))
+    snap_prop(mut props, "has_selection", snap_bool(g.has_selection))
+    let key = if occurrence > 0u64 { "grid:${g.id}#${occurrence}" } else { "grid:${g.id}" }
+    let nid = snap_add_child(mut s, parent, key, "grid", props)
+    for ii in 0..g.items.len() {
+        let it = g.items[ii]
+        let ip: Vec<(str, str)> = Vec.new()
+        snap_prop(mut ip, "title", it.title)
+        snap_prop(mut ip, "subtitle", it.subtitle)
+        snap_prop(mut ip, "badge", it.badge)
+        snap_prop(mut ip, "image_path", it.image_path)
+        snap_prop(mut ip, "image_fit", snap_bool(it.image_fit))
+        snap_prop(mut ip, "placeholder_symbol", it.placeholder_symbol)
+        snap_prop(mut ip, "selected", snap_bool(it.selected))
+        snap_prop(mut ip, "context_actions", snap_swipes(it.context_actions.clone()))
+        let base = if it.full_id.len() > 0u64 { it.full_id.clone() } else { it.id.clone() }
+        let ikey = if base.len() > 0u64 { "grid_item:${base}" } else { "grid_item:${ii}" }
+        let _ = snap_add_child(mut s, nid, ikey, "grid_item", ip)
+    }
+}
+
+priv fn snap_page(mut s: PlanSnapshot, parent: u64, p: UiPagePlan) {
+    let props: Vec<(str, str)> = Vec.new()
+    snap_prop(mut props, "id", p.id)
+    snap_prop(mut props, "depth", "${p.depth}")
+    snap_prop(mut props, "pane", p.pane)
+    snap_prop(mut props, "title", p.title)
+    snap_prop(mut props, "subtitle", p.subtitle)
+    snap_prop(mut props, "back_title", p.back_title)
+    snap_prop(mut props, "has_search", snap_bool(p.has_search))
+    snap_prop(mut props, "search_query", p.search_query)
+    snap_prop(mut props, "search_placeholder", p.search_placeholder)
+    snap_prop(mut props, "search_stays", snap_bool(p.search_stays))
+    snap_prop(mut props, "hero_path", p.hero_image_path)
+    snap_prop(mut props, "hero_placeholder", p.hero_image_placeholder)
+    snap_prop(mut props, "hero_late", snap_bool(p.hero_image_late))
+    snap_prop(mut props, "hero_shadow", snap_bool(p.hero_shadow))
+    snap_prop(mut props, "hero_label", p.hero_label)
+    snap_prop(mut props, "refresh_id", p.refresh_id)
+    // search_rev, refresh/refreshing, hero fitted side/radius and image_tex fields are volatile.
+    let key = "page:${p.pane}:${p.id}:${p.depth}"
+    let nid = snap_add_child(mut s, parent, key, "page", props)
+    for ti in 0..p.toolbar.len() { snap_toolbar_item(mut s, nid, p.toolbar[ti].clone(), ti) }
+    for ci in 0..p.collections.len() { snap_collection(mut s, nid, p.collections[ci].clone(), 0u64) }
+    for gi in 0..p.grids.len() { snap_grid(mut s, nid, p.grids[gi].clone(), 0u64) }
+    for fi in 0..p.form_sections.len() { snap_form_section(mut s, nid, p.form_sections[fi].clone(), fi, "form") }
+    // empty state
+    let es = p.empty_state
+    let ep: Vec<(str, str)> = Vec.new()
+    snap_prop(mut ep, "enabled", snap_bool(es.enabled))
+    snap_prop(mut ep, "symbol", es.symbol)
+    snap_prop(mut ep, "title", es.title)
+    snap_prop(mut ep, "subtitle", es.subtitle)
+    snap_prop(mut ep, "button_id", es.button_id)
+    snap_prop(mut ep, "button_label", es.button_label)
+    let _ = snap_add_child(mut s, nid, "empty_state", "empty_state", ep)
+    for bi in 0..p.blocks.len() {
+        let blk = p.blocks[bi]
+        let bp: Vec<(str, str)> = Vec.new()
+        snap_prop(mut bp, "kind", "${blk.kind}")
+        snap_prop(mut bp, "first", "${blk.first}")
+        snap_prop(mut bp, "end", "${blk.end}")
+        let _ = snap_add_child(mut s, nid, "block:${bi}", "block", bp)
+    }
+    for ai in 0..p.adaptive.len() {
+        let ad = p.adaptive[ai]
+        let ap: Vec<(str, str)> = Vec.new()
+        snap_prop(mut ap, "block_id", ad.block_id)
+        snap_prop(mut ap, "min_tile_w", snap_f32(ad.min_tile_w))
+        snap_prop(mut ap, "as_rows", snap_bool(ad.as_rows))
+        let _ = snap_add_child(mut s, nid, "adaptive:${ai}", "adaptive", ap)
+    }
+}
+
+priv fn snap_now_playing(mut s: PlanSnapshot, parent: u64, n: UiNowPlayingPlan) {
+    let props: Vec<(str, str)> = Vec.new()
+    snap_prop(mut props, "title", n.title)
+    snap_prop(mut props, "subtitle", n.subtitle)
+    snap_prop(mut props, "track_id", n.track_id)
+    snap_prop(mut props, "playing", snap_bool(n.playing))
+    snap_prop(mut props, "can_seek", snap_bool(n.can_seek))
+    snap_prop(mut props, "length_s", snap_f64(n.length_s))
+    snap_prop(mut props, "note", n.note)
+    let _ = snap_add_child(mut s, parent, "now_playing", "now_playing", props)
+}
+
+pub fn plan_snapshot(plan: UiPlan) -> PlanSnapshot {
+    let s = PlanSnapshot { nodes: Vec.new(), root: 0u64, hash: 0u64, node_count: 0u64 }
+    let rp: Vec<(str, str)> = Vec.new()
+    snap_prop(mut rp, "app_title", plan.app_title)
+    snap_prop(mut rp, "app_subtitle", plan.app_subtitle)
+    snap_prop(mut rp, "has_tint", snap_bool(plan.has_tint))
+    snap_prop(mut rp, "tint", snap_color(plan.tint))
+    snap_prop(mut rp, "tab_bar_shrinks", snap_bool(plan.tab_bar_shrinks))
+    snap_prop(mut rp, "active_dest_id", plan.active_dest_id)
+    let root = snap_add(mut s, "plan", "plan", rp)
+    s.root = root
+    for di in 0..plan.destinations.len() {
+        let d = plan.destinations[di]
+        let dp: Vec<(str, str)> = Vec.new()
+        snap_prop(mut dp, "label", d.label)
+        snap_prop(mut dp, "symbol", d.symbol)
+        snap_prop(mut dp, "image_path", d.image_path)
+        snap_prop(mut dp, "count", "${d.count}")
+        snap_prop(mut dp, "badge", "${d.badge}")
+        snap_prop(mut dp, "sidebar_only", snap_bool(d.sidebar_only))
+        snap_prop(mut dp, "ios_only", snap_bool(d.ios_only))
+        snap_prop(mut dp, "has_detail", snap_bool(d.has_detail))
+        let dkey = "dest:${d.id}"
+        let dnid = snap_add_child(mut s, root, dkey, "destination", dp)
+        snap_page(mut s, dnid, d.root_page.clone())
+        if d.has_detail { snap_page(mut s, dnid, d.detail_page.clone()) }
+        for pi in 0..d.pushed_pages.len() { snap_page(mut s, dnid, d.pushed_pages[pi].clone()) }
+    }
+    for si in 0..plan.shortcuts.len() {
+        let sc = plan.shortcuts[si]
+        let sp: Vec<(str, str)> = Vec.new()
+        snap_prop(mut sp, "key", sc.key)
+        snap_prop(mut sp, "mods", "${sc.mods}")
+        snap_prop(mut sp, "menu_title", sc.menu_title)
+        let key = if sc.id.len() > 0u64 { "shortcut:${sc.id}" } else { "shortcut:${si}" }
+        let _ = snap_add_child(mut s, root, key, "shortcut", sp)
+    }
+    for mi in 0..plan.menus.len() {
+        let m = plan.menus[mi]
+        let mp: Vec<(str, str)> = Vec.new()
+        snap_prop(mut mp, "title", m.title)
+        let key = if m.title.len() > 0u64 { "menu:${m.title}:${mi}" } else { "menu:${mi}" }
+        let mnid = snap_add_child(mut s, root, key, "menu", mp)
+        for ii in 0..m.items.len() {
+            let it = m.items[ii]
+            let ip: Vec<(str, str)> = Vec.new()
+            snap_prop(mut ip, "title", it.title)
+            snap_prop(mut ip, "symbol", it.symbol)
+            snap_prop(mut ip, "key", it.key)
+            snap_prop(mut ip, "mods", "${it.mods}")
+            snap_prop(mut ip, "enabled", snap_bool(it.enabled))
+            snap_prop(mut ip, "checked", snap_bool(it.checked))
+            snap_prop(mut ip, "is_separator", snap_bool(it.is_separator))
+            let ikey = if it.title.len() > 0u64 { "menu_item:${it.title}:${ii}" } else { "menu_item:${ii}" }
+            let _ = snap_add_child(mut s, mnid, ikey, "menu_item", ip)
+        }
+    }
+    // sheet
+    let sh = plan.sheet
+    let shp: Vec<(str, str)> = Vec.new()
+    snap_prop(mut shp, "open", snap_bool(sh.open))
+    snap_prop(mut shp, "id", sh.id)
+    snap_prop(mut shp, "title", sh.title)
+    snap_prop(mut shp, "confirm_id", sh.confirm_id)
+    snap_prop(mut shp, "confirm_symbol", sh.confirm_symbol)
+    snap_prop(mut shp, "confirm_title", sh.confirm_title)
+    snap_prop(mut shp, "confirm_enabled", snap_bool(sh.confirm_enabled))
+    snap_prop(mut shp, "has_confirm", snap_bool(sh.has_confirm))
+    snap_prop(mut shp, "cancel_id", sh.cancel_id)
+    snap_prop(mut shp, "dirty", snap_bool(sh.dirty))
+    snap_prop(mut shp, "dirty_policy", snap_dirty_policy(sh.dirty_policy))
+    snap_prop(mut shp, "medium_detent", snap_bool(sh.medium_detent))
+    let shnid = snap_add_child(mut s, root, "sheet", "sheet", shp)
+    for fi in 0..sh.form_sections.len() { snap_form_section(mut s, shnid, sh.form_sections[fi].clone(), fi, "form") }
+    // settings
+    let st = plan.settings
+    let stp: Vec<(str, str)> = Vec.new()
+    snap_prop(mut stp, "enabled", snap_bool(st.enabled))
+    snap_prop(mut stp, "title", st.title)
+    snap_prop(mut stp, "width", snap_f32(st.width))
+    snap_prop(mut stp, "height", snap_f32(st.height))
+    let stnid = snap_add_child(mut s, root, "settings", "settings", stp)
+    if st.enabled { snap_page(mut s, stnid, st.page.clone()) }
+    // accessory
+    let ac = plan.accessory
+    let acp: Vec<(str, str)> = Vec.new()
+    snap_prop(mut acp, "visible", snap_bool(ac.visible))
+    snap_prop(mut acp, "title", ac.title)
+    snap_prop(mut acp, "subtitle", ac.subtitle)
+    snap_prop(mut acp, "artwork_path", ac.artwork_path)
+    snap_prop(mut acp, "placeholder_symbol", ac.placeholder_symbol)
+    snap_prop(mut acp, "progress_01", snap_f32(ac.progress_01))
+    snap_prop(mut acp, "can_seek", snap_bool(ac.can_seek))
+    snap_prop(mut acp, "has_tint", snap_bool(ac.has_tint))
+    snap_prop(mut acp, "tint", snap_color(ac.tint))
+    snap_prop(mut acp, "has_primary", snap_bool(ac.has_primary))
+    snap_prop(mut acp, "primary_symbol", ac.primary_symbol)
+    snap_prop(mut acp, "primary_label", ac.primary_label)
+    snap_prop(mut acp, "has_secondary", snap_bool(ac.has_secondary))
+    snap_prop(mut acp, "secondary_symbol", ac.secondary_symbol)
+    snap_prop(mut acp, "secondary_label", ac.secondary_label)
+    let _ = snap_add_child(mut s, root, "accessory", "accessory", acp)
+    // cover
+    let cv = plan.cover
+    let cvp: Vec<(str, str)> = Vec.new()
+    snap_prop(mut cvp, "open", snap_bool(cv.open))
+    snap_prop(mut cvp, "id", cv.id)
+    snap_prop(mut cvp, "title", cv.title)
+    snap_prop(mut cvp, "zoom_from_accessory", snap_bool(cv.zoom_from_accessory))
+    snap_prop(mut cvp, "can_pull", snap_bool(cv.can_pull))
+    let cvnid = snap_add_child(mut s, root, "cover", "cover", cvp)
+    if cv.hero is .Some(h) { snap_control(mut s, cvnid, h, 0u64) }
+    for fi in 0..cv.form_sections.len() { snap_form_section(mut s, cvnid, cv.form_sections[fi].clone(), fi, "form") }
+    if cv.now_playing is .Some(np) { snap_now_playing(mut s, cvnid, np) }
+    // Merkle hashes bottom-up (children always have larger indices than parents).
+    let n = s.nodes.len()
+    let idx = n
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let node = s.nodes[idx]
+        let h: u64 = 14695981039346656037u64
+        h = snap_mix(h, node.kind)
+        h = snap_mix(h, node.key)
+        for pi in 0..node.props.len() {
+            h = snap_mix(h, node.props[pi].0)
+            h = snap_mix(h, node.props[pi].1)
+        }
+        for ci in 0..node.children.len() {
+            let ch = s.nodes[node.children[ci]].hash
+            h = snap_fnv_byte(h, (ch & 255u64).to_u8())
+            h = snap_fnv_byte(h, ((ch >> 8u64) & 255u64).to_u8())
+            h = snap_fnv_byte(h, ((ch >> 16u64) & 255u64).to_u8())
+            h = snap_fnv_byte(h, ((ch >> 24u64) & 255u64).to_u8())
+            h = snap_fnv_byte(h, ((ch >> 32u64) & 255u64).to_u8())
+            h = snap_fnv_byte(h, ((ch >> 40u64) & 255u64).to_u8())
+            h = snap_fnv_byte(h, ((ch >> 48u64) & 255u64).to_u8())
+            h = snap_fnv_byte(h, ((ch >> 56u64) & 255u64).to_u8())
+        }
+        s.nodes[idx].hash = h
+    }
+    s.node_count = s.nodes.len()
+    s.hash = s.nodes[root].hash
+    s
+}
+
+// ----------------------------------------------------------------------------
+// Diff + LIS sibling moves
+// ----------------------------------------------------------------------------
+
+priv fn snap_prop_value(props: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..props.len() {
+        if props[i].0 == name { return .Some(props[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn snap_prop_has(props: Vec<(str, str)>, name: str) -> bool {
+    for i in 0..props.len() {
+        if props[i].0 == name { return true }
+    }
+    false
+}
+
+priv fn snap_diff_props(
+    mut out: PlanDiff, path: str, kind: str, key: str, before: Vec<(str, str)>, after: Vec<(str, str)>
+) {
+    for i in 0..after.len() {
+        let name = after[i].0
+        let nv = after[i].1
+        let ov = snap_prop_value(before, name)
+        if ov is .Some(v) {
+            if v != nv {
+                out.changed_props.push(PlanPropChange { path: path.clone(), kind: kind.clone(), key: key.clone(), prop: name.clone(), before: v, after: nv.clone() })
+            }
+        } else {
+            out.changed_props.push(PlanPropChange { path: path.clone(), kind: kind.clone(), key: key.clone(), prop: name.clone(), before: "", after: nv.clone() })
+        }
+    }
+    for i in 0..before.len() {
+        let name = before[i].0
+        if !snap_prop_has(after, name) {
+            out.changed_props.push(PlanPropChange { path: path.clone(), kind: kind.clone(), key: key.clone(), prop: name.clone(), before: before[i].1.clone(), after: "" })
+        }
+    }
+}
+
+priv fn snap_lis_keep(seq: Vec<u64>) -> Vec<bool> {
+    let n = seq.len()
+    let keep: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { keep.push(false) }
+    if n == 0u64 { return keep }
+    let tails: Vec<u64> = Vec.with_capacity(n)
+    let tail_idx: Vec<u64> = Vec.with_capacity(n)
+    let prev: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = seq[i]
+        let lo = 0u64
+        let hi = tails.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if tails[mid] < v { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo == tails.len() {
+            tails.push(v)
+            tail_idx.push(i)
+        } else {
+            tails[lo] = v
+            tail_idx[lo] = i
+        }
+        prev.push(if lo > 0u64 { tail_idx[lo - 1u64].to_i64() } else { -1i64 })
+    }
+    let k = tail_idx[tails.len() - 1u64]
+    while true {
+        keep[k] = true
+        let p = prev[k]
+        if p < 0i64 { break }
+        k = p.to_u64()
+    }
+    keep
+}
+
+priv fn snap_diff_node(
+    before: PlanSnapshot, after: PlanSnapshot,
+    bi: u64, ai: u64, path: str, mut out: PlanDiff
+) {
+    let bn = before.nodes[bi]
+    let an = after.nodes[ai]
+    if bn.hash == an.hash {
+        // Identical subtree (including child order) requires no diff.
+        return
+    }
+    snap_diff_props(mut out, path, an.kind, an.key, bn.props.clone(), an.props.clone())
+    let bc = bn.children
+    let ac = an.children
+    // Map identity key -> old index.
+    let old_map: Map<str, u64> = Map.new()
+    for i in 0..bc.len() {
+        let c = before.nodes[bc[i]]
+        let occ = 0u64
+        let ident0 = "${c.kind}|${c.key}"
+        for j in 0..i {
+            let p = before.nodes[bc[j]]
+            if p.kind == c.kind && p.key == c.key { occ = occ + 1u64 }
+        }
+        let id = if occ > 0u64 { "${ident0}#${occ}" } else { ident0 }
+        old_map.insert(id, i)
+    }
+    // Pair after children with old children.
+    let matched_old: Vec<u64> = Vec.with_capacity(ac.len())
+    let matched_key: Vec<str> = Vec.with_capacity(ac.len())
+    let matched_kind: Vec<str> = Vec.with_capacity(ac.len())
+    let matched_path: Vec<str> = Vec.with_capacity(ac.len())
+    let matched_after_positions: Vec<bool> = Vec.with_capacity(ac.len())
+    let old_matched: Vec<bool> = Vec.with_capacity(bc.len())
+    for _ in 0..bc.len() { old_matched.push(false) }
+    let after_occ_map: Map<str, u64> = Map.new()
+    for ai_idx in 0..ac.len() {
+        let ac_idx = ac[ai_idx]
+        let c = after.nodes[ac_idx]
+        let ident0 = "${c.kind}|${c.key}"
+        let occ = 0u64
+        if after_occ_map.get_cloned(ident0) is .Some(v) { occ = v + 1u64 }
+        after_occ_map.insert(ident0.clone(), occ)
+        let id = if occ > 0u64 { "${ident0}#${occ}" } else { ident0.clone() }
+        if old_map.get_cloned(id) is .Some(old_i) {
+            let old_child = bc[old_i]
+            old_matched[old_i] = true
+            matched_old.push(old_i)
+            matched_key.push(c.key.clone())
+            matched_kind.push(c.kind.clone())
+            let child_path = if occ > 0u64 { "${path}/${c.key}#${occ}" } else { "${path}/${c.key}" }
+            matched_path.push(child_path.clone())
+            matched_after_positions.push(true)
+            // Recurse paired nodes (identical hash subtrees short-circuit inside).
+            snap_diff_node(before, after, old_child, ac_idx, child_path, mut out)
+        } else {
+            let child_path = if occ > 0u64 { "${path}/${c.key}#${occ}" } else { "${path}/${c.key}" }
+            out.added.push(PlanChange { path: child_path, kind: c.kind.clone(), key: c.key.clone() })
+            matched_old.push(0u64)
+            matched_key.push("")
+            matched_kind.push("")
+            matched_path.push("")
+            matched_after_positions.push(false)
+        }
+    }
+    for i in 0..bc.len() {
+        if old_matched[i] { continue }
+        let c = before.nodes[bc[i]]
+        out.removed.push(PlanChange { path: "${path}/${c.key}", kind: c.kind.clone(), key: c.key.clone() })
+    }
+    // LIS over matched old positions in new sibling order.
+    let seq: Vec<u64> = Vec.with_capacity(matched_old.len())
+    for i in 0..matched_after_positions.len() {
+        if matched_after_positions[i] { seq.push(matched_old[i]) }
+    }
+    if seq.len() > 1u64 {
+        let keep = snap_lis_keep(seq)
+        let k = 0u64
+        for ai_idx in 0..ac.len() {
+            if !matched_after_positions[ai_idx] { continue }
+            if !keep[k] {
+                out.moved.push(PlanMove {
+                    path: matched_path[ai_idx].clone(),
+                    kind: matched_kind[ai_idx].clone(),
+                    key: matched_key[ai_idx].clone(),
+                    old_index: matched_old[ai_idx],
+                    new_index: ai_idx,
+                })
+            }
+            k = k + 1u64
+        }
+    }
+}
+
+pub fn plan_diff(before: PlanSnapshot, after: PlanSnapshot) -> PlanDiff {
+    let out = PlanDiff { added: Vec.new(), removed: Vec.new(), moved: Vec.new(), changed_props: Vec.new(), hash_before: before.hash, hash_after: after.hash }
+    if before.hash == after.hash && before.nodes.len() == after.nodes.len() {
+        return out
+    }
+    snap_diff_node(before, after, before.root, after.root, "plan", mut out)
+    out
+}
+
+// ----------------------------------------------------------------------------
+// Compact JSON
+// ----------------------------------------------------------------------------
+
+priv fn json_escape(mut out: str, s: str) {
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 { out.push("\\\""); i = i + 1u64 }
+        else if b == 92u8 { out.push("\\\\"); i = i + 1u64 }
+        else if b == 10u8 { out.push("\\n"); i = i + 1u64 }
+        else if b == 13u8 { out.push("\\r"); i = i + 1u64 }
+        else if b == 9u8 { out.push("\\t"); i = i + 1u64 }
+        else if b < 32u8 {
+            out.push("\\u00")
+            let hi = b >> 4u8
+            let lo = b & 15u8
+            match hi { 0u8 => out.push("0"), 1u8 => out.push("1"), 2u8 => out.push("2"), 3u8 => out.push("3"), 4u8 => out.push("4"), 5u8 => out.push("5"), 6u8 => out.push("6"), 7u8 => out.push("7"), 8u8 => out.push("8"), 9u8 => out.push("9"), 10u8 => out.push("a"), 11u8 => out.push("b"), 12u8 => out.push("c"), 13u8 => out.push("d"), 14u8 => out.push("e"), _ => out.push("f") }
+            match lo { 0u8 => out.push("0"), 1u8 => out.push("1"), 2u8 => out.push("2"), 3u8 => out.push("3"), 4u8 => out.push("4"), 5u8 => out.push("5"), 6u8 => out.push("6"), 7u8 => out.push("7"), 8u8 => out.push("8"), 9u8 => out.push("9"), 10u8 => out.push("a"), 11u8 => out.push("b"), 12u8 => out.push("c"), 13u8 => out.push("d"), 14u8 => out.push("e"), _ => out.push("f") }
+            i = i + 1u64
+        } else if b < 128u8 {
+            out.push(s[i..i + 1u64].clone())
+            i = i + 1u64
+        } else {
+            let need: u64 = if (b & 0xE0u8) == 0xC0u8 { 1u64 } else if (b & 0xF0u8) == 0xE0u8 { 2u64 } else if (b & 0xF8u8) == 0xF0u8 { 3u64 } else { 0u64 }
+            let end = if i + need < n { i + need + 1u64 } else { n }
+            out.push(s[i..end].clone())
+            i = end
+        }
+    }
+}
+
+priv fn json_str(mut out: str, s: str) {
+    out.push("\"")
+    json_escape(mut out, s)
+    out.push("\"")
+}
+
+pub fn plan_diff_json(d: PlanDiff) -> str {
+    let out = ""
+    out.push("{\"added\":[")
+    for i in 0..d.added.len() {
+        if i > 0u64 { out.push(",") }
+        let c = d.added[i]
+        out.push("{\"path\":")
+        json_str(mut out, c.path)
+        out.push(",\"kind\":")
+        json_str(mut out, c.kind)
+        out.push(",\"key\":")
+        json_str(mut out, c.key)
+        out.push("}")
+    }
+    out.push("],\"removed\":[")
+    for i in 0..d.removed.len() {
+        if i > 0u64 { out.push(",") }
+        let c = d.removed[i]
+        out.push("{\"path\":")
+        json_str(mut out, c.path)
+        out.push(",\"kind\":")
+        json_str(mut out, c.kind)
+        out.push(",\"key\":")
+        json_str(mut out, c.key)
+        out.push("}")
+    }
+    out.push("],\"moved\":[")
+    for i in 0..d.moved.len() {
+        if i > 0u64 { out.push(",") }
+        let m = d.moved[i]
+        out.push("{\"path\":")
+        json_str(mut out, m.path)
+        out.push(",\"kind\":")
+        json_str(mut out, m.kind)
+        out.push(",\"key\":")
+        json_str(mut out, m.key)
+        out.push(",\"old_index\":${m.old_index},\"new_index\":${m.new_index}}")
+    }
+    out.push("],\"changed_props\":[")
+    for i in 0..d.changed_props.len() {
+        if i > 0u64 { out.push(",") }
+        let c = d.changed_props[i]
+        out.push("{\"path\":")
+        json_str(mut out, c.path)
+        out.push(",\"kind\":")
+        json_str(mut out, c.kind)
+        out.push(",\"key\":")
+        json_str(mut out, c.key)
+        out.push(",\"prop\":")
+        json_str(mut out, c.prop)
+        out.push(",\"before\":")
+        json_str(mut out, c.before)
+        out.push(",\"after\":")
+        json_str(mut out, c.after)
+        out.push("}")
+    }
+    out.push("],\"hash_before\":${d.hash_before},\"hash_after\":${d.hash_after}}")
+    out
+}
+
+pub fn plan_snapshot_json(s: PlanSnapshot) -> str {
+    let out = ""
+    plan_node_json(s, s.root, mut out)
+    out
+}
+
+priv fn plan_node_json(s: PlanSnapshot, idx: u64, mut out: str) {
+    let n = s.nodes[idx]
+    out.push("{\"kind\":")
+    json_str(mut out, n.kind)
+    out.push(",\"key\":")
+    json_str(mut out, n.key)
+    out.push(",\"props\":{")
+    for i in 0..n.props.len() {
+        if i > 0u64 { out.push(",") }
+        json_str(mut out, n.props[i].0)
+        out.push(":")
+        json_str(mut out, n.props[i].1)
+    }
+    out.push("},\"children\":[")
+    for i in 0..n.children.len() {
+        if i > 0u64 { out.push(",") }
+        plan_node_json(s, n.children[i], mut out)
+    }
+    out.push("],\"hash\":${n.hash}}")
+}

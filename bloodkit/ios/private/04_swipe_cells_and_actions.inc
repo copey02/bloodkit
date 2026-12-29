@@ -542,6 +542,8 @@ static const char kBKRowCardKey = 0;
     }
 
     UISwipeActionsConfiguration *cfg = [UISwipeActionsConfiguration configurationWithActions:acts];
-    cfg.performsFirstActionWithFullSwipe = leading ? rm.fullLeading : rm.fullTrailing;
+    // Opt-in only: full swipe is enabled solely when the row flags BK_SWIPE_ROW_FULL_* explicitly.
+    BOOL fullSwipe = leading ? rm.fullLeading : rm.fullTrailing;
+    cfg.performsFirstActionWithFullSwipe = fullSwipe;
     return cfg;
 }

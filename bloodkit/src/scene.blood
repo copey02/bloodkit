@@ -1270,9 +1270,22 @@ pub fn ctx_add_native_glass(mut ctx: RenderContext, id: u32, r: Rect, radius: f3
     ctx.sync_tx = true
 }
 
+// Native text-mode flags (match bloodkit_abi.h; bits 8+ are free alongside BK_NTF_PLAIN bit 7).
+pub const NTF_FIND_BAR: u32         = 1u32 << 8u32
+pub const NTF_SPELL: u32            = 1u32 << 9u32
+pub const NTF_CODE: u32             = 1u32 << 10u32
+pub const NTF_RETURN_SENDS: u32     = 1u32 << 11u32
+pub const NTF_ALTERNATE_RETURN: u32 = 1u32 << 12u32
+pub const NTF_ACCEPTS_FILES: u32    = 1u32 << 13u32
+
 pub const FONT_PROPORTIONAL: u32 = 0u32
 pub const FONT_MONO: u32         = 1u32
 pub const FONT_TABULAR: u32      = 2u32
+pub const FONT_STYLE_ITALIC: u32 = 3u32
+/// Back-compat alias for `FONT_STYLE_ITALIC`.
+pub const FONT_ITALIC: u32       = 3u32
+/// Explicit native control kind for the shimmering pulse grid (never an overloaded spinner value).
+pub const NCTL_KIND_PULSE_GRID: u32 = 12u32
 
 @overflow(wrap)
 priv fn fnv1a_u64(s: view str) -> u64 {
@@ -1376,6 +1389,24 @@ pub fn ctx_add_text(
     ctx_add_text_style(mut ctx, layer, text, x_pt, y_pt, size_pt, weight, if mono { FONT_MONO } else { FONT_PROPORTIONAL }, col, vibrancy)
 }
 
+pub fn ctx_add_text_centered_style(
+    mut ctx: RenderContext,
+    layer: u32,
+    text: str,
+    r: Rect,
+    size_pt: f32,
+    weight: u32,
+    font_style: u32,
+    col: Color,
+    vibrancy: u32
+) needs { BkHost } {
+    if text.len() == 0u64 { return }
+    let sz = ctx_measure_text_style(mut ctx, text, size_pt, weight, font_style)
+    let tx = r.x + (r.w - sz.w) * 0.5
+    let ty = r.y + (r.h - sz.h) * 0.5
+    let _ = ctx_add_text_style(mut ctx, layer, text, tx, ty, size_pt, weight, font_style, col, vibrancy)
+}
+
 pub fn ctx_add_text_centered(
     mut ctx: RenderContext,
     layer: u32,
@@ -1387,15 +1418,7 @@ pub fn ctx_add_text_centered(
     col: Color,
     vibrancy: u32
 ) needs { BkHost } {
-    if text.len() == 0u64 { return }
-    ctx.str_scratch.clear()
-    ctx.str_scratch.push_str(text)
-    let ow: [f32; 1] = [0.0]
-    let oh: [f32; 1] = [size_pt * 1.3]
-    BkHost.text_measure(ctx.handle, ctx.str_scratch.view_of(), size_pt, weight, if mono { 1u32 } else { 0u32 }, mut ow, mut oh)
-    let tx = r.x + (r.w - ow[0]) * 0.5
-    let ty = r.y + (r.h - oh[0]) * 0.5
-    let _ = ctx_add_text(mut ctx, layer, text, tx, ty, size_pt, weight, mono, col, vibrancy)
+    ctx_add_text_centered_style(mut ctx, layer, text, r, size_pt, weight, if mono { FONT_MONO } else { FONT_PROPORTIONAL }, col, vibrancy)
 }
 
 /// What shows on one line of a text with a line break: its first line, and `...` if any text follows. Nothing without a break.
@@ -1414,6 +1437,69 @@ priv fn text_first_line(text: str) -> Option<str> {
 /// Emits single-line text cleanly truncated with a trailing ellipsis (`...`) if it exceeds `max_w`.
 /// Of a text with line breaks it shows the first line, and VoiceOver reads all of it.
 /// Uses single-call CoreText `bk_text_truncate_bytes` (zero binary-search FFI loops!).
+pub fn ctx_add_text_truncated_style(
+    mut ctx: RenderContext,
+    layer: u32,
+    text: str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    size_pt: f32,
+    weight: u32,
+    font_style: u32,
+    col: Color,
+    vibrancy: u32
+) -> f32 needs { BkHost } {
+    if max_w <= 4.0 || text.len() == 0u64 { return 0.0 }
+    if text_first_line(text) is .Some(line) {
+        ctx_push_decorative(mut ctx)
+        let w = ctx_add_text_truncated_style(mut ctx, layer, line, x, y, max_w, size_pt, weight, font_style, col, vibrancy)
+        ctx_pop_decorative(mut ctx)
+        if ctx.a11y_decorative_depth == 0u32 && w > 0.5 {
+            let h = ctx_measure_text_style(mut ctx, line, size_pt, weight, font_style).h
+            ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(x, y, w, h), text)
+        }
+        return w
+    }
+    // Fast conservative upper bound: every UTF-8 byte contributes at most 1.05 em, so short strings
+    // guaranteed to fit skip the redundant measure FFI round-trip before shaping.
+    if (text.len().to_f32() * size_pt * 1.05) <= max_w {
+        return ctx_add_text_style(mut ctx, layer, text, x, y, size_pt, weight, font_style, col, vibrancy).w
+    }
+    let emit_a11y = ctx.a11y_decorative_depth == 0u32
+    let full = ctx_measure_text_style(mut ctx, text, size_pt, weight, font_style)
+    if full.w <= max_w {
+        return ctx_add_text_style(mut ctx, layer, text, x, y, size_pt, weight, font_style, col, vibrancy).w
+    }
+    let ell = "..."
+    let ell_w = ctx_measure_text_style(mut ctx, ell, size_pt, weight, font_style).w
+    let budget = max_w - ell_w
+    ctx_push_decorative(mut ctx)
+    let drawn_sz = if budget <= 1.0 {
+        ctx_add_text_style(mut ctx, layer, ell, x, y, size_pt, weight, font_style, col, vibrancy)
+    } else {
+        ctx.str_scratch.clear()
+        ctx.str_scratch.push_str(text)
+        let cut = BkHost.text_truncate_bytes(ctx.handle, ctx.str_scratch.view_of(), budget, size_pt, weight, font_style).to_u64()
+        let bs = std.bytes.of_str(text)
+        let final_cut = if cut > bs.len() { bs.len() } else { cut }
+        while final_cut > 0u64 && bs[final_cut - 1u64] == 32u8 {
+            final_cut = final_cut - 1u64
+        }
+        let prefix = bytes_to_str_lossy(bs.view_of(), final_cut)
+        let out = "${prefix}${ell}"
+        ctx_add_text_style(mut ctx, layer, out, x, y, size_pt, weight, font_style, col, vibrancy)
+    }
+    ctx_pop_decorative(mut ctx)
+    if emit_a11y && drawn_sz.w > 0.5 && drawn_sz.h > 0.5 {
+        let tid = "__bk_txt_${ctx.hit_regions.len()}"
+        ctx_add_a11y_text(mut ctx, tid, Rect.new(x, y, drawn_sz.w, drawn_sz.h), text)
+    }
+    drawn_sz.w
+}
+
+/// Emits single-line text cleanly truncated with a trailing ellipsis (`...`) if it exceeds `max_w`.
+/// Of a text with line breaks it shows the first line, and VoiceOver reads all of it.
 pub fn ctx_add_text_truncated(
     mut ctx: RenderContext,
     layer: u32,
@@ -1427,52 +1513,7 @@ pub fn ctx_add_text_truncated(
     col: Color,
     vibrancy: u32
 ) -> f32 needs { BkHost } {
-    if max_w <= 4.0 || text.len() == 0u64 { return 0.0 }
-    if text_first_line(text) is .Some(line) {
-        ctx_push_decorative(mut ctx)
-        let w = ctx_add_text_truncated(mut ctx, layer, line, x, y, max_w, size_pt, weight, mono, col, vibrancy)
-        ctx_pop_decorative(mut ctx)
-        if ctx.a11y_decorative_depth == 0u32 && w > 0.5 {
-            let h = ctx_measure_text(mut ctx, line, size_pt, weight, mono).h
-            ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(x, y, w, h), text)
-        }
-        return w
-    }
-    // Fast conservative upper bound: every UTF-8 byte contributes at most 1.05 em, so short strings
-    // guaranteed to fit skip the redundant measure FFI round-trip before shaping.
-    if (text.len().to_f32() * size_pt * 1.05) <= max_w {
-        return ctx_add_text(mut ctx, layer, text, x, y, size_pt, weight, mono, col, vibrancy).w
-    }
-    let emit_a11y = ctx.a11y_decorative_depth == 0u32
-    let full = ctx_measure_text(mut ctx, text, size_pt, weight, mono)
-    if full.w <= max_w {
-        return ctx_add_text(mut ctx, layer, text, x, y, size_pt, weight, mono, col, vibrancy).w
-    }
-    let ell = "..."
-    let ell_w = ctx_measure_text(mut ctx, ell, size_pt, weight, mono).w
-    let budget = max_w - ell_w
-    ctx_push_decorative(mut ctx)
-    let drawn_sz = if budget <= 1.0 {
-        ctx_add_text(mut ctx, layer, ell, x, y, size_pt, weight, mono, col, vibrancy)
-    } else {
-        ctx.str_scratch.clear()
-        ctx.str_scratch.push_str(text)
-        let cut = BkHost.text_truncate_bytes(ctx.handle, ctx.str_scratch.view_of(), budget, size_pt, weight, if mono { 1u32 } else { 0u32 }).to_u64()
-        let bs = std.bytes.of_str(text)
-        let final_cut = if cut > bs.len() { bs.len() } else { cut }
-        while final_cut > 0u64 && bs[final_cut - 1u64] == 32u8 {
-            final_cut = final_cut - 1u64
-        }
-        let prefix = bytes_to_str_lossy(bs.view_of(), final_cut)
-        let out = "${prefix}${ell}"
-        ctx_add_text(mut ctx, layer, out, x, y, size_pt, weight, mono, col, vibrancy)
-    }
-    ctx_pop_decorative(mut ctx)
-    if emit_a11y && drawn_sz.w > 0.5 && drawn_sz.h > 0.5 {
-        let tid = "__bk_txt_${ctx.hit_regions.len()}"
-        ctx_add_a11y_text(mut ctx, tid, Rect.new(x, y, drawn_sz.w, drawn_sz.h), text)
-    }
-    drawn_sz.w
+    ctx_add_text_truncated_style(mut ctx, layer, text, x, y, max_w, size_pt, weight, if mono { FONT_MONO } else { FONT_PROPORTIONAL }, col, vibrancy)
 }
 
 pub fn ctx_add_symbol(
@@ -1688,14 +1729,14 @@ pub fn ctx_add_video_card(
 
 /// Breaks `text` into lines at `max_w` points, the way Apple's labels do. The lines' byte ranges go into `ctx.wrap_starts`
 /// and `ctx.wrap_ends`; returns how many there are. Known texts are remembered, so this is cheap to call on every frame.
-pub fn ctx_wrap_lines(mut ctx: RenderContext, text: str, max_w: f32, size_pt: f32, weight: u32, mono: bool) -> u64 needs { BkHost } {
+pub fn ctx_wrap_lines_style(mut ctx: RenderContext, text: str, max_w: f32, size_pt: f32, weight: u32, font_style: u32) -> u64 needs { BkHost } {
     if text.len() == 0u64 { return 0u64 }
     ctx.str_scratch.clear()
     ctx.str_scratch.push_str(text)
     while true {
         let n = BkHost.text_wrap_lines(
             ctx.handle, ctx.str_scratch.view_of(), max_w, size_pt, weight,
-            if mono { 1u32 } else { 0u32 },
+            font_style,
             mut ctx.wrap_starts, mut ctx.wrap_ends
         ).to_u64()
         if n < ctx.wrap_starts.len() { return n }
@@ -1705,40 +1746,42 @@ pub fn ctx_wrap_lines(mut ctx: RenderContext, text: str, max_w: f32, size_pt: f3
     0u64
 }
 
+pub fn ctx_wrap_lines(mut ctx: RenderContext, text: str, max_w: f32, size_pt: f32, weight: u32, mono: bool) -> u64 needs { BkHost } {
+    ctx_wrap_lines_style(mut ctx, text, max_w, size_pt, weight, if mono { FONT_MONO } else { FONT_PROPORTIONAL })
+}
+
 /// CoreText word-wrapped paragraph renderer (Unicode/CJK/emoji-aware via `CTTypesetter`).
 /// Returns the total rendered paragraph height in points.
-pub fn ctx_add_wrapped_text(
+pub fn ctx_add_wrapped_text_style(
     mut ctx: RenderContext,
     layer: u32,
     text: str,
     r: Rect,
     size_pt: f32,
     weight: u32,
-    mono: bool,
+    font_style: u32,
     col: Color,
     vibrancy: u32,
     line_height: f32
 ) -> f32 needs { BkHost } {
-    ctx_add_wrapped_text_clamped(mut ctx, layer, text, r, size_pt, weight, mono, col, vibrancy, line_height, 0u64)
+    ctx_add_wrapped_text_style_clamped(mut ctx, layer, text, r, size_pt, weight, font_style, col, vibrancy, line_height, 0u64)
 }
 
-/// CoreText word-wrapped text with an optional maximum line count (`max_lines > 0`).
-/// When text exceeds `max_lines`, the final visible line is truncated cleanly with an ellipsis (`…`).
-pub fn ctx_add_wrapped_text_clamped(
+pub fn ctx_add_wrapped_text_style_clamped(
     mut ctx: RenderContext,
     layer: u32,
     text: str,
     r: Rect,
     size_pt: f32,
     weight: u32,
-    mono: bool,
+    font_style: u32,
     col: Color,
     vibrancy: u32,
     line_height: f32,
     max_lines: u64
 ) -> f32 needs { BkHost } {
     if text.len() == 0u64 || r.w <= 4.0 || col.a <= 0.002 { return 0.0 }
-    let raw_count = ctx_wrap_lines(mut ctx, text, r.w, size_pt, weight, mono)
+    let raw_count = ctx_wrap_lines_style(mut ctx, text, r.w, size_pt, weight, font_style)
     let raw_lh = if line_height <= 0.0 {
         size_pt * 1.29
     } else if line_height < 4.0 {
@@ -1761,12 +1804,12 @@ pub fn ctx_add_wrapped_text_clamped(
         let e = ctx.wrap_ends[i].to_u64()
         if y + lh * 2.0 < seen.y || y - lh > seen.y + seen.h {
         } else if truncated && i + 1u64 == draw_count && s < text.len() {
-            // Final clamped line: truncate remaining tail cleanly with ellipsis ("…")
+            // Final clamped line: truncate remaining tail cleanly with ellipsis ("...")
             let tail = text_slice(text, s, text.len())
-            let _ = ctx_add_text_truncated(mut ctx, layer, tail, r.x, y, r.w, size_pt, weight, mono, col, vibrancy)
+            let _ = ctx_add_text_truncated_style(mut ctx, layer, tail, r.x, y, r.w, size_pt, weight, font_style, col, vibrancy)
         } else if e > s && e <= text.len() {
             let line = text_slice(text, s, e)
-            let _ = ctx_add_text(mut ctx, layer, line, r.x, y, size_pt, weight, mono, col, vibrancy)
+            let _ = ctx_add_text_style(mut ctx, layer, line, r.x, y, size_pt, weight, font_style, col, vibrancy)
         }
         drawn = drawn + 1u64
         y = y + lh
@@ -1780,6 +1823,39 @@ pub fn ctx_add_wrapped_text_clamped(
         ctx_add_a11y_text(mut ctx, tid, Rect.new(r.x, r.y, r.w, box_h), text)
     }
     total_h
+}
+
+pub fn ctx_add_wrapped_text(
+    mut ctx: RenderContext,
+    layer: u32,
+    text: str,
+    r: Rect,
+    size_pt: f32,
+    weight: u32,
+    mono: bool,
+    col: Color,
+    vibrancy: u32,
+    line_height: f32
+) -> f32 needs { BkHost } {
+    ctx_add_wrapped_text_style(mut ctx, layer, text, r, size_pt, weight, if mono { FONT_MONO } else { FONT_PROPORTIONAL }, col, vibrancy, line_height)
+}
+
+/// CoreText word-wrapped text with an optional maximum line count (`max_lines > 0`).
+/// When text exceeds `max_lines`, the final visible line is truncated cleanly with an ellipsis (`...`).
+pub fn ctx_add_wrapped_text_clamped(
+    mut ctx: RenderContext,
+    layer: u32,
+    text: str,
+    r: Rect,
+    size_pt: f32,
+    weight: u32,
+    mono: bool,
+    col: Color,
+    vibrancy: u32,
+    line_height: f32,
+    max_lines: u64
+) -> f32 needs { BkHost } {
+    ctx_add_wrapped_text_style_clamped(mut ctx, layer, text, r, size_pt, weight, if mono { FONT_MONO } else { FONT_PROPORTIONAL }, col, vibrancy, line_height, max_lines)
 }
 
 pub struct RichSpan {
@@ -2304,6 +2380,39 @@ pub fn ctx_add_native_spinner(mut ctx: RenderContext, id: str, layer: u32, r: Re
         id: id.clone(),
         control_id: fnv1a_u32(id),
         kind: NCTL_KIND_SPINNER,
+        flags: if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 },
+        rect: r,
+        has_clip,
+        clip_rect: if has_clip { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.zero() },
+        draw_layer: layer,
+        layer_base: ctx.hit_layer_base,
+        same_layer_ui_end: ctx.ui_layers[clamp_l(layer)].len(),
+        hit_index: hit_idx,
+        z_index: 20 + ctx.hit_layer_base,
+        value: 0.0, min_val: 0.0, max_val: 0.0, step_val: 0.0,
+        tint_color: Color.clear(),
+        a11y_label: label.clone(),
+        items_joined: "",
+    })
+    true
+}
+
+/// Shows the shimmering working grid: 12 animated dots in a 4x4 grid without corners. Hosted as
+/// native `BKPulseGridView` (AppKit) / `BKIOSPulseGridView` (UIKit) with explicit
+/// `NCTL_KIND_PULSE_GRID`; never overloaded onto the spinner. Returns false when native controls
+/// are not hosted (headless / offscreen), where callers may keep drawing frames.
+pub fn ctx_add_native_pulse_grid(mut ctx: RenderContext, id: str, layer: u32, r: Rect, label: str) -> bool {
+    let hosted = if ctx.is_ios_platform { !ctx.prefer_drawn_controls } else { ctx_use_mac_native_controls(ctx) }
+    if !hosted || id.len() == 0u64 { return false }
+    let hit_idx = ctx.hit_regions.len()
+    let hr = HitRegion.new(id, r, -199, AX_ROLE_STATIC_TEXT, label)
+    hr.native_hosted = true
+    ctx_add_hit(mut ctx, hr)
+    let has_clip = ctx.clip_stack.len() > 0u64
+    ctx.native_controls_pending.push(PendingNativeControl {
+        id: id.clone(),
+        control_id: fnv1a_u32(id),
+        kind: NCTL_KIND_PULSE_GRID,
         flags: if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 },
         rect: r,
         has_clip,

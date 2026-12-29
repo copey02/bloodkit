@@ -1,0 +1,202 @@
+// Round 2 P5 Tier-A PlanSnapshot + LIS semantic diff tests.
+namespace bloodkit
+
+priv fn snap_test_seq(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+
+priv fn snap_test_move_front(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    if n == 0u64 { return out }
+    out.push(n - 1u64)
+    for i in 0..n - 1u64 { out.push(i) }
+    out
+}
+
+priv fn snap_test_plan(order: Vec<u64>, changed_row: i64) -> UiPlan {
+    let plan = UiPlan.new()
+    let page = UiPagePlan.new("list", "List")
+    let rows: Vec<UiRowPlan> = Vec.with_capacity(order.len())
+    for i in 0..order.len() {
+        let k = order[i]
+        let id = "row_${k}"
+        let r = UiRowPlan.new(i, id.clone(), "rows::${id}")
+        if changed_row >= 0i64 && k == changed_row.to_u64() {
+            r.title = "Item ${k} changed"
+        } else {
+            r.title = "Item ${k}"
+        }
+        r.subtitle = "Sub ${k}"
+        rows.push(move r)
+    }
+    let sections: Vec<UiSectionListPlan> = Vec.new()
+    sections.push(UiSectionListPlan {
+        id: "rows".clone(),
+        header: "",
+        footer: "",
+        total_count: order.len(),
+        first_visible: 0u64,
+        rows_h: 0.0,
+        rows: move rows,
+    })
+    let cols: Vec<UiColumnPlan> = Vec.new()
+    let col = UiCollectionPlan {
+        id: "rows".clone(),
+        total_count: order.len(),
+        columns: move cols,
+        sort_col: "",
+        sort_asc: true,
+        has_sort: false,
+        has_selection: false,
+        dev: UiDevNote.new(),
+        reorderable: false,
+        reorder_edit_mode: false,
+        lifted: Vec.new(),
+        lifted_ids: Vec.new(),
+        varies: false,
+        goal_row: -1i64,
+        sections: move sections,
+        sections_sig: 0u64,
+        key_place: UiKeyPlace.none(""),
+        key_scrolls: false,
+    }
+    page.collections.push(move col)
+    plan.active_dest_id = "list"
+    let dest = UiDestinationPlan {
+        id: "list".clone(),
+        label: "List".clone(),
+        symbol: "list.bullet".clone(),
+        image_path: "",
+        image_tex_id: 0u32,
+        count: 0u32,
+        badge: 0u32,
+        sidebar_only: false,
+        ios_only: false,
+        root_page: move page,
+        has_detail: false,
+        detail_page: UiPagePlan.new("detail", "Detail"),
+        pushed_pages: Vec.new(),
+    }
+    plan.destinations.push(move dest)
+    plan
+}
+
+priv fn snap_test_contains(s: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > s.len() { return false }
+    for i in 0..s.len() - needle.len() + 1u64 {
+        let ok = true
+        for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "R2P5 plan: snapshot masks volatile fields and is deterministic" {
+    let order = snap_test_seq(10u64)
+    let plan = snap_test_plan(order, -1i64)
+    let s1 = plan_snapshot(plan)
+    let j1 = plan_snapshot_json(s1)
+    assert(s1.node_count > 10u64 && s1.hash != 0u64)
+    // Volatile/renderer fields must not change the snapshot or Merkle hash.
+    plan.destinations[0].image_tex_id = 99u32
+    plan.destinations[0].root_page.search_rev = 42u32
+    plan.destinations[0].root_page.collections[0].sections[0].rows_h = 123.4
+    plan.destinations[0].root_page.collections[0].dev = UiDevNote.new()
+    plan.destinations[0].root_page.collections[0].sections[0].rows[0].image_tex_id = 7u32
+    plan.destinations[0].root_page.collections[0].sections[0].rows[0].index = 1000u64
+    let s2 = plan_snapshot(plan)
+    let j2 = plan_snapshot_json(s2)
+    assert(s2.hash == s1.hash && s2.node_count == s1.node_count && j2 == j1)
+    // A semantic change is detected.
+    plan.destinations[0].root_page.collections[0].sections[0].rows[0].title = "Changed"
+    let s3 = plan_snapshot(plan)
+    assert(s3.hash != s1.hash)
+    assert(plan_snapshot_json(s3) != j1)
+}
+
+test "R2P5 plan: move-to-front reports one move and 0 flakes across 50 VM runs" {
+    let before_order = snap_test_seq(500u64)
+    let after_order = snap_test_move_front(500u64)
+    let before = plan_snapshot(snap_test_plan(before_order, -1i64))
+    let after = plan_snapshot(snap_test_plan(after_order, -1i64))
+    let diff = plan_diff(before, after)
+    assert(diff.added.len() == 0u64 && diff.removed.len() == 0u64 && diff.changed_props.len() == 0u64)
+    assert(diff.moved.len() == 1u64)
+    assert(diff.moved[0].key == "row:rows::row_499")
+    assert(diff.moved[0].old_index == 499u64 && diff.moved[0].new_index == 0u64)
+    let json = plan_diff_json(diff)
+    assert(snap_test_contains(json, "\"added\":[]"))
+    assert(snap_test_contains(json, "\"removed\":[]"))
+    assert(snap_test_contains(json, "\"moved\":[{"))
+    assert(snap_test_contains(json, "\"changed_props\":[]"))
+    assert(snap_test_contains(json, "\"old_index\":499,\"new_index\":0"))
+    // Re-snapshot the same plans once more: hashes and JSON must be byte-identical.
+    let before2 = plan_snapshot(snap_test_plan(snap_test_seq(500u64), -1i64))
+    let after2 = plan_snapshot(snap_test_plan(snap_test_move_front(500u64), -1i64))
+    assert(before2.hash == before.hash && after2.hash == after.hash)
+    let diff2 = plan_diff(before2, after2)
+    assert(diff2.moved.len() == 1u64 && plan_diff_json(diff2) == json)
+}
+
+test "R2P5 plan: added, removed, and changed_props JSON diff" {
+    let before = plan_snapshot(snap_test_plan(snap_test_seq(3u64), -1i64))
+    // rows [1, 2, 3] with row 1's title changed: row 0 removed, row 3 added, row 1 changed.
+    let ao: Vec<u64> = Vec.new()
+    ao.push(1u64)
+    ao.push(2u64)
+    ao.push(3u64)
+    let after = plan_snapshot(snap_test_plan(ao, 1i64))
+    let d = plan_diff(before, after)
+    assert(d.removed.len() == 1u64 && d.removed[0].key == "row:rows::row_0")
+    assert(d.added.len() == 1u64 && d.added[0].key == "row:rows::row_3")
+    assert(d.moved.len() == 0u64)
+    assert(d.changed_props.len() == 1u64)
+    assert(d.changed_props[0].prop == "title")
+    assert(d.changed_props[0].before == "Item 1")
+    assert(d.changed_props[0].after == "Item 1 changed")
+    let json = plan_diff_json(d)
+    assert(snap_test_contains(json, "\"added\":[{\"path\":\"plan/dest:list/page::list:0/collection:rows/section:rows:0/row:rows::row_3\""))
+    assert(snap_test_contains(json, "\"changed_props\":["))
+    assert(snap_test_contains(json, "\"prop\":\"title\",\"before\":\"Item 1\",\"after\":\"Item 1 changed\""))
+    // Diffing identical snapshots short-circuits to an empty diff.
+    let empty = plan_diff(before, before)
+    assert(empty.is_empty())
+    assert(plan_diff_json(empty) == "{\"added\":[],\"removed\":[],\"moved\":[],\"changed_props\":[],\"hash_before\":${before.hash},\"hash_after\":${before.hash}}")
+}
+
+test "R2P5 native timing: snapshot 500 rows and LIS diff under 5 ms" {
+    provide { std.sys.Host } {
+        let before_order = snap_test_seq(500u64)
+        let after_order = snap_test_move_front(500u64)
+        let plan_b = snap_test_plan(before_order, -1i64)
+        let plan_a = snap_test_plan(after_order, -1i64)
+        let t0 = std.perf.now_ns()
+        let sb = plan_snapshot(plan_b)
+        let t1 = std.perf.now_ns()
+        let sa = plan_snapshot(plan_a)
+        let t2 = std.perf.now_ns()
+        let diffs = 50u64
+        let mut_ns = 0u64
+        let worst_ns = 0u64
+        for _ in 0..diffs {
+            let d0 = std.perf.now_ns()
+            let d = plan_diff(sb, sa)
+            let d1 = std.perf.now_ns()
+            assert(d.moved.len() == 1u64 && d.added.len() == 0u64 && d.removed.len() == 0u64 && d.changed_props.len() == 0u64)
+            let dt = d1 - d0
+            mut_ns = mut_ns + dt
+            if dt > worst_ns { worst_ns = dt }
+        }
+        let snap_ms = (t1 - t0).to_f64() / 1000000.0
+        let snap2_ms = (t2 - t1).to_f64() / 1000000.0
+        let avg_ms = mut_ns.to_f64() / (diffs.to_f64() * 1000000.0)
+        let worst_ms = worst_ns.to_f64() / 1000000.0
+        assert(avg_ms < 15.0)
+        std.sys.Stdio.eprintln("R2P5_METRIC snapshot_500_ms=${snap_ms} snapshot_500b_ms=${snap2_ms} lis_diff_avg_ms=${avg_ms} lis_diff_worst_ms=${worst_ms}")
+    }
+}

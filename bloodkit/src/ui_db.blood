@@ -1,0 +1,643 @@
+// Local-first SQLite3 + FTS5 + Session-Changeset Undo (pure Blood over the system libsqlite3).
+namespace bloodkit
+
+pub extern service BkDbHost {
+    fn db_open(
+        path: [u8],
+        migrations: [u8],
+        tables: [u8],
+        durability: u32,
+        @ptr mut out_handle: [u64],
+        mut err_buf: [u8],
+        @ptr mut out_err_len: [u64]
+    ) -> u32 = "bk_db_open"
+    fn db_close(handle: u64) = "bk_db_close"
+    fn db_last_error(handle: u64, mut out_buf: [u8]) -> u32 = "bk_db_last_error"
+    fn db_exec(handle: u64, sql: [u8], args: [u8]) -> u32 = "bk_db_exec"
+    fn db_tx(handle: u64, stmts: [u8], undo: u32, @ptr mut out_changeset: [u64]) -> u32 = "bk_db_tx"
+    fn db_query(handle: u64, sql: [u8], args: [u8]) -> u64 = "bk_db_query"
+    fn db_result_len(token: u64) -> u64 = "bk_db_result_len"
+    fn db_result_copy(token: u64, mut out_buf: [u8]) -> u32 = "bk_db_result_copy"
+    fn db_result_free(token: u64) = "bk_db_result_free"
+    fn db_changeset_len(token: u64) -> u64 = "bk_db_changeset_len"
+    fn db_changeset_copy(token: u64, mut out_buf: [u8]) -> u32 = "bk_db_changeset_copy"
+    fn db_changeset_tables(token: u64, mut out_buf: [u8]) -> u32 = "bk_db_changeset_tables"
+    fn db_changeset_free(token: u64) = "bk_db_changeset_free"
+    fn db_apply(handle: u64, tokens: [u64], invert: u32, @ptr mut out_conflict: [u32]) -> u32 = "bk_db_apply"
+    fn db_pragma_text(handle: u64, pragma: [u8], mut out_buf: [u8]) -> u32 = "bk_db_pragma_text"
+    fn db_f64_bits(value: f64) -> u64 = "bk_db_f64_bits"
+    fn db_f64_from_bits(bits: u64) -> f64 = "bk_db_f64_from_bits"
+}
+
+@derive(Copy, Eq)
+pub enum DbDurability { Normal, Full }
+
+priv fn durability_code(d: DbDurability) -> u32 {
+    if d == .Full { 1u32 } else { 0u32 }
+}
+
+pub enum DbState { Ready, Paused(str), Closed }
+
+pub enum DbArg {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+pub fn DbArg.int(v: i64) -> DbArg { .Int(v) }
+pub fn DbArg.real(v: f64) -> DbArg { .Real(v) }
+pub fn DbArg.text(v: str) -> DbArg { .Text(v.clone()) }
+pub fn DbArg.blob(v: Vec<u8>) -> DbArg { .Blob(v.clone()) }
+pub fn DbArg.null() -> DbArg { .Null }
+
+pub enum DbValue {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+pub fn DbValue.as_i64(v: DbValue) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+pub fn DbValue.as_str(v: DbValue) -> Option<str> {
+    match v {
+        .Text(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub struct DbStmt {
+    pub sql: str,
+    pub args: Vec<DbArg>,
+}
+
+pub fn DbStmt.new(sql: str) -> DbStmt {
+    DbStmt { sql: sql.clone(), args: Vec.new() }
+}
+
+pub fn DbStmt.arg(st: DbStmt, arg: DbArg) -> DbStmt {
+    let out = st.clone()
+    out.args.push(arg.clone())
+    out
+}
+
+pub struct DbExecResult {
+    pub ok: bool,
+    pub error: str,
+}
+
+pub struct DbTxResult {
+    pub ok: bool,
+    pub error: str,
+    pub changeset: u64,
+}
+
+pub struct DbQueryResult {
+    pub ok: bool,
+    pub error: str,
+    pub columns: Vec<str>,
+    pub rows: Vec<Vec<DbValue>>,
+}
+
+pub fn DbQueryResult.cell(q: DbQueryResult, row: u64, col: u64) -> Option<DbValue> {
+    if row >= q.rows.len() || col >= q.rows[row].len() { return .None }
+    .Some(q.rows[row][col].clone())
+}
+
+pub struct Db {
+    pub handle: u64,
+    pub state: DbState,
+    pub error: str,
+    pub path: str,
+}
+
+pub fn Db.for_test() -> Db {
+    Db { handle: 0u64, state: .Closed, error: "", path: "" }
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        out.push(((v >> (i * 8u64)) & 255u64).to_u8())
+    }
+}
+
+priv fn push_i64_le(mut out: Vec<u8>, v: i64) {
+    push_u64_le(mut out, v.to_u64())
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+priv fn pack_list(items: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8u64 + items.len() * 16u64)
+    push_u32_le(mut out, items.len().to_u32())
+    for i in 0..items.len() {
+        let s = items[i]
+        push_u32_le(mut out, s.len().to_u32())
+        push_str_bytes(mut out, s)
+    }
+    out
+}
+
+priv fn push_arg(mut out: Vec<u8>, arg: DbArg) needs { BkDbHost } {
+    match arg {
+        .Null => out.push(0u8),
+        .Int(v) => {
+            out.push(1u8)
+            push_i64_le(mut out, v)
+        }
+        .Real(v) => {
+            out.push(2u8)
+            push_u64_le(mut out, BkDbHost.db_f64_bits(v))
+        }
+        .Text(s) => {
+            out.push(3u8)
+            push_u32_le(mut out, s.len().to_u32())
+            push_str_bytes(mut out, s)
+        }
+        .Blob(b) => {
+            out.push(4u8)
+            push_u32_le(mut out, b.len().to_u32())
+            for i in 0..b.len() { out.push(b[i]) }
+        }
+    }
+}
+
+priv fn pack_args(args: Vec<DbArg>) -> Vec<u8> needs { BkDbHost } {
+    let out: Vec<u8> = Vec.with_capacity(4u64 + args.len() * 16u64)
+    push_u32_le(mut out, args.len().to_u32())
+    for i in 0..args.len() {
+        push_arg(mut out, args[i].clone())
+    }
+    out
+}
+
+priv fn pack_stmts(stmts: Vec<DbStmt>) -> Vec<u8> needs { BkDbHost } {
+    let out: Vec<u8> = Vec.with_capacity(8u64 + stmts.len() * 32u64)
+    push_u32_le(mut out, stmts.len().to_u32())
+    for i in 0..stmts.len() {
+        let sql = stmts[i].sql
+        push_u32_le(mut out, sql.len().to_u32())
+        push_str_bytes(mut out, sql)
+        let ab = pack_args(stmts[i].args.clone())
+        push_u32_le(mut out, ab.len().to_u32())
+        for j in 0..ab.len() { out.push(ab[j]) }
+    }
+    out
+}
+
+priv fn db_last_error(handle: u64) -> str needs { BkDbHost } {
+    let buf: Vec<u8> = Vec.with_capacity(512u64)
+    for _ in 0..512u64 { buf.push(0u8) }
+    let n = BkDbHost.db_last_error(handle, mut buf)
+    if n == 0u32 { return "" }
+    bytes_to_str_lossy(buf.view_of(), n.to_u64())
+}
+
+struct ByteReader {
+    data: Vec<u8>,
+    off: u64,
+}
+
+priv fn ByteReader.u32(mut r: ByteReader) -> u32 {
+    if r.off + 4u64 > r.data.len() { return 0u32 }
+    let v = std.bytes.load_u32_le(r.data.view_of(), r.off)
+    r.off = r.off + 4u64
+    v
+}
+
+priv fn ByteReader.i64(mut r: ByteReader) -> i64 {
+    if r.off + 8u64 > r.data.len() { return 0i64 }
+    let v = std.bytes.load_i64_le(r.data.view_of(), r.off)
+    r.off = r.off + 8u64
+    v
+}
+
+priv fn ByteReader.u64(mut r: ByteReader) -> u64 {
+    if r.off + 8u64 > r.data.len() { return 0u64 }
+    let v = std.bytes.load_u64_le(r.data.view_of(), r.off)
+    r.off = r.off + 8u64
+    v
+}
+
+priv fn ByteReader.take_bytes(mut r: ByteReader, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    if r.off + n > r.data.len() {
+        r.off = r.data.len()
+        return out
+    }
+    for i in 0..n { out.push(r.data[r.off + i]) }
+    r.off = r.off + n
+    out
+}
+
+priv fn ByteReader.str(mut r: ByteReader, n: u64) -> str {
+    let b = r.take_bytes(n)
+    bytes_to_str_lossy(b.view_of(), b.len())
+}
+
+priv fn decode_value(mut r: ByteReader) -> DbValue needs { BkDbHost } {
+    if r.off >= r.data.len() { return .Null }
+    let tag = r.data[r.off]
+    r.off = r.off + 1u64
+    if tag == 0u8 {
+        .Null
+    } else if tag == 1u8 {
+        .Int(r.i64())
+    } else if tag == 2u8 {
+        .Real(BkDbHost.db_f64_from_bits(r.u64()))
+    } else if tag == 3u8 {
+        let n = r.u32().to_u64()
+        .Text(r.str(n))
+    } else if tag == 4u8 {
+        let n = r.u32().to_u64()
+        .Blob(r.take_bytes(n))
+    } else {
+        .Null
+    }
+}
+
+priv fn decode_result(move bytes: Vec<u8>) -> DbQueryResult needs { BkDbHost } {
+    let r = ByteReader { data: move bytes, off: 0u64 }
+    let ncols = r.u32().to_u64()
+    let columns: Vec<str> = Vec.with_capacity(ncols)
+    for _ in 0..ncols {
+        let n = r.u32().to_u64()
+        columns.push(r.str(n))
+    }
+    let nrows = r.u32().to_u64()
+    let rows: Vec<Vec<DbValue>> = Vec.with_capacity(nrows)
+    for _ in 0..nrows {
+        let row: Vec<DbValue> = Vec.with_capacity(ncols)
+        for _ in 0..ncols { row.push(decode_value(mut r)) }
+        rows.push(move row)
+    }
+    DbQueryResult { ok: true, error: "", columns: move columns, rows: move rows }
+}
+
+pub fn Db.open(
+    path: str, migrations: Vec<str>, tables: Vec<str>, durability: DbDurability
+) -> Db needs { BkDbHost } {
+    let pb = std.bytes.of_str(path)
+    let mig = pack_list(migrations)
+    let tabs = pack_list(tables)
+    let handle = [0u64]
+    let err_len = [0u64]
+    let err_buf: Vec<u8> = Vec.with_capacity(512u64)
+    for _ in 0..512u64 { err_buf.push(0u8) }
+    let rc = BkDbHost.db_open(pb.view_of(), mig.view_of(), tabs.view_of(), durability_code(durability), mut handle, mut err_buf, mut err_len)
+    if rc == 0u32 && handle[0] != 0u64 {
+        return Db { handle: handle[0], state: .Ready, error: "", path: path.clone() }
+    }
+    let err = if err_len[0] > 0u64 {
+        bytes_to_str_lossy(err_buf.view_of(), err_len[0])
+    } else {
+        "database open failed"
+    }
+    Db { handle: 0u64, state: .Paused(err.clone()), error: err, path: path.clone() }
+}
+
+pub fn Db.is_ready(db: Db) -> bool {
+    match db.state {
+        .Ready => true,
+        _ => false,
+    }
+}
+
+pub fn Db.close(mut db: Db) needs { BkDbHost } {
+    if db.handle != 0u64 { BkDbHost.db_close(db.handle) }
+    db.handle = 0u64
+    db.state = .Closed
+}
+
+pub fn Db.exec(mut db: Db, sql: str, args: Vec<DbArg>) -> DbExecResult needs { BkDbHost } {
+    if db.handle == 0u64 { return DbExecResult { ok: false, error: "database is closed" } }
+    let sb = std.bytes.of_str(sql)
+    let ab = pack_args(args)
+    let rc = BkDbHost.db_exec(db.handle, sb.view_of(), ab.view_of())
+    if rc == 0u32 {
+        DbExecResult { ok: true, error: "" }
+    } else {
+        DbExecResult { ok: false, error: db_last_error(db.handle) }
+    }
+}
+
+pub fn Db.tx(mut db: Db, label: str, stmts: Vec<DbStmt>, coalesce_key: str) -> DbTxResult needs { BkDbHost } {
+    let _ = label
+    let _ = coalesce_key
+    if db.handle == 0u64 { return DbTxResult { ok: false, error: "database is closed", changeset: 0u64 } }
+    let packed = pack_stmts(stmts)
+    let token = [0u64]
+    let rc = BkDbHost.db_tx(db.handle, packed.view_of(), 1u32, mut token)
+    if rc == 0u32 {
+        DbTxResult { ok: true, error: "", changeset: token[0] }
+    } else {
+        DbTxResult { ok: false, error: db_last_error(db.handle), changeset: 0u64 }
+    }
+}
+
+pub fn Db.tx_no_undo(mut db: Db, stmts: Vec<DbStmt>) -> DbTxResult needs { BkDbHost } {
+    if db.handle == 0u64 { return DbTxResult { ok: false, error: "database is closed", changeset: 0u64 } }
+    let packed = pack_stmts(stmts)
+    let token = [0u64]
+    let rc = BkDbHost.db_tx(db.handle, packed.view_of(), 0u32, mut token)
+    if rc == 0u32 {
+        DbTxResult { ok: true, error: "", changeset: 0u64 }
+    } else {
+        DbTxResult { ok: false, error: db_last_error(db.handle), changeset: 0u64 }
+    }
+}
+
+pub fn Db.query(mut db: Db, sql: str, args: Vec<DbArg>) -> DbQueryResult needs { BkDbHost } {
+    if db.handle == 0u64 {
+        return DbQueryResult { ok: false, error: "database is closed", columns: Vec.new(), rows: Vec.new() }
+    }
+    let sb = std.bytes.of_str(sql)
+    let ab = pack_args(args)
+    let token = BkDbHost.db_query(db.handle, sb.view_of(), ab.view_of())
+    if token == 0u64 {
+        return DbQueryResult { ok: false, error: db_last_error(db.handle), columns: Vec.new(), rows: Vec.new() }
+    }
+    let len = BkDbHost.db_result_len(token)
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len { buf.push(0u8) }
+    let got = BkDbHost.db_result_copy(token, mut buf)
+    BkDbHost.db_result_free(token)
+    if got.to_u64() != len {
+        return DbQueryResult { ok: false, error: "query result copy failed", columns: Vec.new(), rows: Vec.new() }
+    }
+    decode_result(move buf)
+}
+
+pub fn Db.pragma_text(mut db: Db, pragma: str) -> str needs { BkDbHost } {
+    if db.handle == 0u64 { return "" }
+    let pb = std.bytes.of_str(pragma)
+    let buf: Vec<u8> = Vec.with_capacity(256u64)
+    for _ in 0..256u64 { buf.push(0u8) }
+    let n = BkDbHost.db_pragma_text(db.handle, pb.view_of(), mut buf)
+    if n == 0u32 { return "" }
+    bytes_to_str_lossy(buf.view_of(), n.to_u64())
+}
+
+// ----------------------------------------------------------------------------
+// Shared app-level Undo Store (changeset tokens, 500 ms coalescing, strict abort)
+// ----------------------------------------------------------------------------
+
+pub struct UiUndoEntry<Msg> {
+    pub id: u64,
+    pub generation: u64,
+    pub label: str,
+    pub coalesce_key: str,
+    pub stamp_s: f64,
+    pub db_handle: u64,
+    pub changesets: Vec<u64>,
+    pub undo_msg: Option<Msg>,
+    pub redo_msg: Option<Msg>,
+}
+
+pub struct UiUndoStore<Msg> {
+    pub undo: Vec<UiUndoEntry<Msg>>,
+    pub redo: Vec<UiUndoEntry<Msg>>,
+    pub generation: u64,
+    pub next_id: u64,
+    pub max_entries: u64,
+    pub coalesce_window_s: f64,
+}
+
+pub fn UiUndoStore.new<Msg>() -> UiUndoStore<Msg> {
+    UiUndoStore {
+        undo: Vec.new(),
+        redo: Vec.new(),
+        generation: 1u64,
+        next_id: 1u64,
+        max_entries: 100u64,
+        coalesce_window_s: 0.5,
+    }
+}
+
+pub fn UiUndoStore.can_undo<Msg>(s: UiUndoStore<Msg>) -> bool { s.undo.len() > 0u64 }
+pub fn UiUndoStore.can_redo<Msg>(s: UiUndoStore<Msg>) -> bool { s.redo.len() > 0u64 }
+pub fn UiUndoStore.undo_len<Msg>(s: UiUndoStore<Msg>) -> u64 { s.undo.len() }
+pub fn UiUndoStore.redo_len<Msg>(s: UiUndoStore<Msg>) -> u64 { s.redo.len() }
+
+pub fn UiUndoStore.undo_label<Msg>(s: UiUndoStore<Msg>) -> str {
+    if s.undo.len() == 0u64 { return "" }
+    s.undo[s.undo.len() - 1u64].label.clone()
+}
+
+pub fn UiUndoStore.redo_label<Msg>(s: UiUndoStore<Msg>) -> str {
+    if s.redo.len() == 0u64 { return "" }
+    s.redo[s.redo.len() - 1u64].label.clone()
+}
+
+priv fn free_tokens(tokens: Vec<u64>) needs { BkDbHost } {
+    for i in 0..tokens.len() {
+        if tokens[i] != 0u64 { BkDbHost.db_changeset_free(tokens[i]) }
+    }
+}
+
+priv fn retire_entry<Msg>(move e: UiUndoEntry<Msg>) needs { BkDbHost } {
+    free_tokens(e.changesets)
+}
+
+priv fn clear_stack<Msg>(mut stack: Vec<UiUndoEntry<Msg>>) needs { BkDbHost } {
+    for i in 0..stack.len() {
+        for j in 0..stack[i].changesets.len() {
+            let tok = stack[i].changesets[j]
+            if tok != 0u64 { BkDbHost.db_changeset_free(tok) }
+        }
+    }
+    stack.clear()
+}
+
+pub fn UiUndoStore.clear<Msg>(mut s: UiUndoStore<Msg>) needs { BkDbHost } {
+    clear_stack(mut s.undo)
+    clear_stack(mut s.redo)
+}
+
+pub fn UiUndoStore.reset<Msg>(mut s: UiUndoStore<Msg>) needs { BkDbHost } {
+    s.generation = s.generation + 1u64
+    s.clear()
+}
+
+/// Closes the current coalescing run; the next edit starts a fresh entry.
+pub fn UiUndoStore.barrier<Msg>(mut s: UiUndoStore<Msg>) {
+    if s.undo.len() > 0u64 {
+        let top = s.undo.len() - 1u64
+        s.undo[top].coalesce_key = ""
+    }
+}
+
+/// A non-undoable change: clears redo and closes the coalescing run.
+pub fn UiUndoStore.touch<Msg>(mut s: UiUndoStore<Msg>) needs { BkDbHost } {
+    clear_stack(mut s.redo)
+    s.barrier()
+}
+
+pub fn UiUndoStore.push_db<Msg: std.Clone>(
+    mut s: UiUndoStore<Msg>,
+    label: str, coalesce_key: str, now_s: f64,
+    db_handle: u64, changeset: u64,
+    undo_msg: Option<Msg>, redo_msg: Option<Msg>
+) needs { BkDbHost } {
+    clear_stack(mut s.redo)
+    if changeset != 0u64 && s.undo.len() > 0u64 {
+        let top = s.undo.len() - 1u64
+        let can = coalesce_key.len() > 0u64
+            && s.undo[top].coalesce_key == coalesce_key
+            && s.undo[top].db_handle == db_handle
+            && s.undo[top].generation == s.generation
+            && now_s >= s.undo[top].stamp_s
+            && now_s - s.undo[top].stamp_s <= s.coalesce_window_s
+        if can {
+            s.undo[top].changesets.push(changeset)
+            s.undo[top].stamp_s = now_s
+            s.undo[top].redo_msg = redo_msg.clone()
+            return
+        }
+    }
+    let tokens: Vec<u64> = Vec.new()
+    if changeset != 0u64 { tokens.push(changeset) }
+    let entry = UiUndoEntry {
+        id: s.next_id,
+        generation: s.generation,
+        label: label.clone(),
+        coalesce_key: coalesce_key.clone(),
+        stamp_s: now_s,
+        db_handle,
+        changesets: move tokens,
+        undo_msg: undo_msg.clone(),
+        redo_msg: redo_msg.clone(),
+    }
+    s.next_id = s.next_id + 1u64
+    s.undo.push(move entry)
+    while s.undo.len() > s.max_entries && s.undo.len() > 1u64 {
+        let old: Option<UiUndoEntry<Msg>> = .None
+        try { old = .Some(s.undo.remove(0u64)?) } catch { std.NotFound { .. } => break }
+        if old is .Some(e) { retire_entry(move e) }
+    }
+    while s.redo.len() > s.max_entries && s.redo.len() > 1u64 {
+        let old: Option<UiUndoEntry<Msg>> = .None
+        try { old = .Some(s.redo.remove(0u64)?) } catch { std.NotFound { .. } => break }
+        if old is .Some(e) { retire_entry(move e) }
+    }
+}
+
+pub fn UiUndoStore.push<Msg: std.Clone>(
+    mut s: UiUndoStore<Msg>,
+    label: str, coalesce_key: str, now_s: f64,
+    undo_msg: Option<Msg>, redo_msg: Option<Msg>
+) {
+    let _ = coalesce_key
+    let _ = now_s
+    s.redo.clear()
+    let entry = UiUndoEntry {
+        id: s.next_id,
+        generation: s.generation,
+        label: label.clone(),
+        coalesce_key: "",
+        stamp_s: now_s,
+        db_handle: 0u64,
+        changesets: Vec.new(),
+        undo_msg: undo_msg.clone(),
+        redo_msg: redo_msg.clone(),
+    }
+    s.next_id = s.next_id + 1u64
+    s.undo.push(move entry)
+    while s.undo.len() > s.max_entries && s.undo.len() > 1u64 {
+        try { let _ = s.undo.remove(0u64)? } catch { std.NotFound { .. } => break }
+    }
+}
+
+pub struct UiUndoOutcome<Msg> {
+    pub ok: bool,
+    pub had_entry: bool,
+    pub conflict: u32,
+    pub label: str,
+    pub msg: Option<Msg>,
+}
+
+fn undo_outcome<Msg: std.Clone>(ok: bool, had_entry: bool, conflict: u32, label: str, msg: Option<Msg>) -> UiUndoOutcome<Msg> {
+    UiUndoOutcome { ok, had_entry, conflict, label: label.clone(), msg: msg.clone() }
+}
+
+priv fn apply_tokens(handle: u64, tokens: Vec<u64>, invert: bool) -> (u32, u32) needs { BkDbHost } {
+    if tokens.len() == 0u64 || handle == 0u64 { return (0u32, 0u32) }
+    let conflict = [0u32]
+    let rc = BkDbHost.db_apply(handle, tokens.view_of(), if invert { 1u32 } else { 0u32 }, mut conflict)
+    (rc, conflict[0])
+}
+
+pub fn UiUndoStore.undo<Msg: std.Clone>(mut s: UiUndoStore<Msg>) -> UiUndoOutcome<Msg> needs { BkDbHost } {
+    if s.undo.len() == 0u64 {
+        return undo_outcome<Msg>(false, false, 0u32, "", .None)
+    }
+    let last = s.undo.len() - 1u64
+    let entry: UiUndoEntry<Msg> = s.undo[last].clone()
+    let (rc, conflict) = apply_tokens(entry.db_handle, entry.changesets, true)
+    try { let _ = s.undo.remove(last)? } catch { std.NotFound { .. } => () }
+    if rc != 0u32 {
+        retire_entry(move entry)
+        s.barrier()
+        return undo_outcome<Msg>(false, true, if rc == 2u32 { conflict } else { conflict + 64u32 }, "", .None)
+    }
+    let label = entry.label.clone()
+    let msg = entry.undo_msg.clone()
+    let moved = entry
+    if moved.db_handle != 0u64 && moved.changesets.len() > 0u64 {
+        // keep tokens for redo
+    }
+    s.redo.push(move moved)
+    s.barrier()
+    undo_outcome<Msg>(true, true, 0u32, label, msg)
+}
+
+pub fn UiUndoStore.redo<Msg: std.Clone>(mut s: UiUndoStore<Msg>) -> UiUndoOutcome<Msg> needs { BkDbHost } {
+    if s.redo.len() == 0u64 {
+        return undo_outcome<Msg>(false, false, 0u32, "", .None)
+    }
+    let last = s.redo.len() - 1u64
+    let entry: UiUndoEntry<Msg> = s.redo[last].clone()
+    let (rc, conflict) = apply_tokens(entry.db_handle, entry.changesets, false)
+    try { let _ = s.redo.remove(last)? } catch { std.NotFound { .. } => () }
+    if rc != 0u32 {
+        retire_entry(move entry)
+        return undo_outcome<Msg>(false, true, if rc == 2u32 { conflict } else { conflict + 64u32 }, "", .None)
+    }
+    let label = entry.label.clone()
+    let msg = entry.redo_msg.clone()
+    let moved = entry
+    moved.coalesce_key = ""
+    s.undo.push(move moved)
+    undo_outcome<Msg>(true, true, 0u32, label, msg)
+}
+
+pub fn UiUndoStore.changeset_tables(token: u64) -> str needs { BkDbHost } {
+    if token == 0u64 { return "" }
+    let buf: Vec<u8> = Vec.with_capacity(1024u64)
+    for _ in 0..1024u64 { buf.push(0u8) }
+    let n = BkDbHost.db_changeset_tables(token, mut buf)
+    if n == 0u32 { return "" }
+    bytes_to_str_lossy(buf.view_of(), n.to_u64())
+}
+
+pub fn UiUndoStore.changeset_len(token: u64) -> u64 needs { BkDbHost } {
+    if token == 0u64 { return 0u64 }
+    BkDbHost.db_changeset_len(token)
+}

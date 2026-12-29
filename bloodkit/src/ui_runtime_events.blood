@@ -78,10 +78,35 @@ priv fn ui_read_open_url(mut inp: UiFrameInputs, ev: Event) needs { BkHost } {
     if url.len() > 0u64 { inp.opened_urls.push(move url) }
 }
 
+/// Splits a NUL-separated UTF-8 path list (host dropped-file queue) into strings.
+pub fn ui_parse_dropped_paths(buf: [u8], len: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n0 = len.to_u64()
+    let n = if n0 > buf.len() { buf.len() } else { n0 }
+    let cur: Vec<u8> = Vec.new()
+    for i in 0..n {
+        let b = buf[i]
+        if b == 0u8 {
+            if cur.len() > 0u64 { out.push(bytes_to_str_lossy(cur.view_of(), cur.len())); cur.clear() }
+        } else { cur.push(b) }
+    }
+    if cur.len() > 0u64 { out.push(bytes_to_str_lossy(cur.view_of(), cur.len())) }
+    out
+}
+
 priv fn ui_read_path(mut inp: UiFrameInputs, handle: u64) needs { BkHost } {
     let flags = BkHost.network_flags(handle)
     inp.is_online = (flags & 1u32) != 0u32
     inp.is_on_cellular = (flags & 2u32) != 0u32
+    if handle != 0u64 && BkHost.dropped_paths_count(handle) > 0u32 {
+        let buf = Vec.zeroed_u8(65536u64)
+        let got = BkHost.take_dropped_paths(handle, mut buf)
+        if got > 0u32 {
+            for p in ui_parse_dropped_paths(buf.view_of(), got) {
+                if p.len() > 0u64 { inp.dropped_files.push(p.clone()) }
+            }
+        }
+    }
 }
 
 /// Copy the window and its layout without replaying input, replies or loaded state.
@@ -255,11 +280,34 @@ priv fn ui_note_form_controls(rt: UiWindowRuntime, mut ctx: RenderContext, start
     }
 }
 
+/// Opens the native menu of the drawn button `id` from the last rendered frame, if there is one.
+pub fn ui_open_menu_anchor(rt: UiWindowRuntime, handle: u64, id: str) -> bool needs { BkHost } {
+    for i in 0..rt.menu_anchors.len() {
+        if rt.menu_anchors[i].id == id {
+            let anchor = rt.menu_anchors[i].clone()
+            if anchor.options.len() == 0u64 { return false }
+            let mb = ui_build_menu_builder(anchor.options.view_of())
+            ctx_menu_show_from(mb, handle, Rect.new(anchor.x, anchor.y, anchor.w, anchor.h))
+            return true
+        }
+    }
+    false
+}
+
+/// Dedicated alternate-submit bit on `UiTextInputEv.flags`. Only the explicit high-bit event flag maps;
+/// iOS return-key-type values (`RET_GOOGLE = 2`) can never produce an alternate event.
+pub fn ui_native_text_event_flags(ev: Event) -> u32 {
+    if ev.kind == EV_NATIVE_TEXT_SUBMITTED && (ev.b & BK_EVTEXT_FLAG_ALTERNATE) != 0u32 {
+        UI_TEXT_EV_FLAG_ALTERNATE
+    } else { 0u32 }
+}
+
 priv fn ui_native_text(mut presses: Vec<UiPress>, handle: u64, ev: Event) needs { BkHost } {
     let rev = ev.c & NTF_POLL_REV_MASK
     ui_queue_text(mut presses, UiTextInputEv {
         id_hash: ev.a, surface_id: ev.d, text: host_event_text(handle, ev.text_off, ev.text_len),
         submitted: ev.kind == EV_NATIVE_TEXT_SUBMITTED, edit_rev: rev,
+        flags: ui_native_text_event_flags(ev),
     })
 }
 
@@ -675,11 +723,13 @@ pub fn ui_ingest_events<Msg: std.Clone>(
         if is_ios {
             if ev.kind == EV_MOUSE_UP || ev.kind == EV_TOUCH_ENDED {
                 if ctx_hit_test_event(app.ctx, ev) is .Some(hr) {
-                    let p = UiPress.none()
-                    p.clicked_id = hr.id.clone()
-                    p.mods = ev.mods
-                    p.double = ev.a >= 2u32
-                    presses.push(move p)
+                    if !ui_open_menu_anchor(rt, app.win.handle, hr.id) {
+                        let p = UiPress.none()
+                        p.clicked_id = hr.id.clone()
+                        p.mods = ev.mods
+                        p.double = ev.a >= 2u32
+                        presses.push(move p)
+                    }
                 }
             } else if ev.kind == EV_MENU_ACTION {
                 let p = UiPress.none()
@@ -746,17 +796,21 @@ pub fn ui_ingest_events<Msg: std.Clone>(
                     presses.push(move p)
                 }
             } else if act.kind == ACTION_CLICK {
+                // A drawn menu button opens its native menu and stops after the first match.
+                let hit_menu = ui_open_menu_anchor(rt, app.win.handle, act.id)
                 // Check if click hit a table column header
                 let hit_col = false
-                for ci in 0..rt.col_clicks.len() {
-                    if rt.col_clicks[ci].hit_id == act.id {
-                        inp.sort_clicked_collection = rt.col_clicks[ci].col_id.clone()
-                        inp.sort_clicked_col = rt.col_clicks[ci].col_name.clone()
-                        hit_col = true
-                        break
+                if !hit_menu {
+                    for ci in 0..rt.col_clicks.len() {
+                        if rt.col_clicks[ci].hit_id == act.id {
+                            inp.sort_clicked_collection = rt.col_clicks[ci].col_id.clone()
+                            inp.sort_clicked_col = rt.col_clicks[ci].col_name.clone()
+                            hit_col = true
+                            break
+                        }
                     }
                 }
-                if !hit_col {
+                if !hit_col && !hit_menu {
                     let p = UiPress.none()
                     p.clicked_id = act.id.clone()
                     p.mods = act.mods

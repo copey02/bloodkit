@@ -235,6 +235,50 @@ uint32_t bk_menu_bar_add_standard_edit_menu(void) {
     NSMenuItem *selAllItem = [[NSMenuItem alloc] initWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
     selAllItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     [sub addItem:selAllItem];
+
+    [sub addItem:[NSMenuItem separatorItem]];
+
+    // Edit → Find (nil-target `performTextFinderAction:` validated by first responder / NSTextView UsesFindBar).
+    NSMenuItem *findTop = [[NSMenuItem alloc] initWithTitle:@"Find" action:nil keyEquivalent:@""];
+    NSMenu *findMenu = [[NSMenu alloc] initWithTitle:@"Find"];
+    findMenu.autoenablesItems = YES;
+    findTop.submenu = findMenu;
+    [sub addItem:findTop];
+    struct { NSString *title; NSInteger tag; NSString *key; NSEventModifierFlags mods; } findItems[] = {
+        { @"Find…", 1, @"f", NSEventModifierFlagCommand },
+        { @"Find and Replace…", 12, @"f", NSEventModifierFlagCommand | NSEventModifierFlagOption },
+        { @"Find Next", 2, @"g", NSEventModifierFlagCommand },
+        { @"Find Previous", 3, @"g", NSEventModifierFlagCommand | NSEventModifierFlagShift },
+        { @"Use Selection for Find", 7, @"e", NSEventModifierFlagCommand },
+    };
+    for (size_t fi = 0; fi < sizeof(findItems) / sizeof(findItems[0]); fi++) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:findItems[fi].title
+                                                    action:@selector(performTextFinderAction:)
+                                             keyEquivalent:findItems[fi].key];
+        it.tag = findItems[fi].tag;
+        it.keyEquivalentModifierMask = findItems[fi].mods;
+        [findMenu addItem:it];
+    }
+
+    // Edit → Spelling and Grammar (first-responder actions for NSTextView).
+    NSMenuItem *spellTop = [[NSMenuItem alloc] initWithTitle:@"Spelling and Grammar" action:nil keyEquivalent:@""];
+    NSMenu *spellMenu = [[NSMenu alloc] initWithTitle:@"Spelling and Grammar"];
+    spellMenu.autoenablesItems = YES;
+    spellTop.submenu = spellMenu;
+    [sub addItem:spellTop];
+    NSMenuItem *spellWhileTyping = [[NSMenuItem alloc] initWithTitle:@"Check Spelling While Typing"
+                                                               action:@selector(toggleContinuousSpellChecking:)
+                                                        keyEquivalent:@""];
+    [spellMenu addItem:spellWhileTyping];
+    NSMenuItem *showSpelling = [[NSMenuItem alloc] initWithTitle:@"Show Spelling and Grammar"
+                                                           action:@selector(showGuessPanel:)
+                                                    keyEquivalent:@":"];
+    showSpelling.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    [spellMenu addItem:showSpelling];
+    NSMenuItem *checkGrammar = [[NSMenuItem alloc] initWithTitle:@"Check Grammar With Spelling"
+                                                           action:@selector(toggleGrammarChecking:)
+                                                    keyEquivalent:@""];
+    [spellMenu addItem:checkGrammar];
     return editIdx;
 }
 

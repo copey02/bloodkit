@@ -106,6 +106,33 @@ pub struct Effects<Msg> {
 pub fn Effects.with_clock<Msg>(move clock: UiClock) -> Effects<Msg> { Effects { cmds: Vec.new(), msgs: Vec.new(), clock } }
 pub fn Effects.new<Msg>() -> Effects<Msg> { Effects.for_test_at<Msg>(0.0, 0i64) }
 
+/// A fresh child effect queue that shares the parent's clock.
+pub fn Effects.child<Sub, Parent>(fx: Effects<Parent>) -> Effects<Sub> {
+    Effects.with_clock<Sub>(fx.clock.clone())
+}
+
+/// Append a child queue's effects to a parent queue, lifting its queued messages
+/// and rebasing every command message index by the number of parent messages.
+/// `UI_FX_POST_WAKE` tagged wakes use `msg_idx_b == 1i64` as a sentinel, not an index,
+/// so those commands are copied verbatim.
+pub fn Effects.embed<Parent, Sub>(
+    mut fx: Effects<Parent>,
+    move sub: Effects<Sub>,
+    lift: fn(move Sub) -> Parent
+) {
+    let up = lift
+    let offset = fx.msgs.len().to_i64()
+    for m in move sub.msgs { fx.msgs.push(up(m)) }
+    for cmd in move sub.cmds {
+        let is_tag_wake = cmd.kind == UI_FX_POST_WAKE && cmd.msg_idx_b == 1i64
+        if !is_tag_wake {
+            if cmd.msg_idx_a >= 0i64 { cmd.msg_idx_a = cmd.msg_idx_a + offset }
+            if cmd.msg_idx_b >= 0i64 { cmd.msg_idx_b = cmd.msg_idx_b + offset }
+        }
+        fx.cmds.push(cmd)
+    }
+}
+
 /// `Effects` for a test, with the time standing still at `now_epoch_s`.
 pub fn Effects.for_test_at<Msg>(now_epoch_s: f64, tz_offset_s: i64) -> Effects<Msg> {
     Effects.with_clock<Msg>(UiClock.fixed(now_epoch_s, tz_offset_s))

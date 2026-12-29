@@ -228,6 +228,9 @@ pub extern service BkHost {
 
     fn context_menu_show(handle: u64, x_pt: f32, y_pt: f32, items: [ContextMenuItem], strings: [u8]) = "bk_context_menu_show"
     fn context_menu_show_from(handle: u64, x_pt: f32, y_pt: f32, w_pt: f32, h_pt: f32, items: [ContextMenuItem], strings: [u8]) = "bk_context_menu_show_from"
+    fn lightbox_show(handle: u64, paths_buf: [u8], index: u32) = "bk_lightbox_show"
+    fn dropped_paths_count(handle: u64) -> u32 = "bk_dropped_paths_count"
+    fn take_dropped_paths(handle: u64, mut out_buf: [u8]) -> u32 = "bk_take_dropped_paths"
     fn open_panel(handle: u64, title: [u8], allow_dirs: u32, mut out_path: [u8]) -> u32 = "bk_open_panel"
     fn open_panel_multi(handle: u64, title: [u8], allow_dirs: u32, mut out_paths: [u8]) -> u32 = "bk_open_panel_multi"
     fn save_panel(handle: u64, title: [u8], default_name: [u8], mut out_path: [u8]) -> u32 = "bk_save_panel"
@@ -805,6 +808,36 @@ pub fn bytes_to_str_lossy(buf: [u8], len: u64) -> str {
         }
     }
     try { std.text.from_utf8(v)? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn ui_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Length-prefixed binary path-pack for `host_show_pictures` / `bk_lightbox_show`:
+/// `[u32 count][u32 byte_len][utf8 bytes]...` (little-endian). Filenames with newlines survive intact.
+pub fn ui_picture_paths_pack(paths: [str]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    ui_push_u32_le(mut out, paths.len().to_u32())
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let bs = std.bytes.of_str(p)
+        ui_push_u32_le(mut out, bs.len().to_u32())
+        for j in 0..bs.len() { out.push(bs[j]) }
+    }
+    out
+}
+
+/// Opens the native picture viewer/lightbox on the window `handle` (Mac `BKPictureViewer`, iOS
+/// `BKIOSPictureViewerViewController`), starting at `index` (clamped by the host).
+pub fn host_show_pictures(handle: u64, paths: [str], index: u64) -> bool needs { BkHost } {
+    if handle == 0u64 || paths.len() == 0u64 { return false }
+    let buf = ui_picture_paths_pack(paths)
+    BkHost.lightbox_show(handle, buf.view_of(), index.to_u32())
+    true
 }
 
 pub fn host_time_seconds() -> f64 needs { BkHost } {

@@ -4,6 +4,7 @@
 // ----------------------------------------------------------------------------
 
 - (void)syncRenderForTransition {
+    [self sampleKeyboardGuides];
     if (_suspended || _inTick || !_appOpened || !bk_ios_app_tick) return;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot) return;
@@ -116,7 +117,57 @@
 - (double)frameTime:(double)now {
     // Immediate layout and tile passes may precede the last predicted presentation.
     _lastTickTime = fmax(now, _lastTickTime);
-    return _lastTickTime;
+    bk_ios_session_anchor(_lastTickTime);
+    return _lastTickTime - g_ios_session_t0;
+}
+
+/// Exact overlap of a keyboard rect (already in the canvas's own coordinate space) with the
+/// canvas: the intersection **height**, never `maxY - minY`. A floating/undocked keyboard
+/// away from this canvas yields 0 pt instead of a bogus screen-bottom push.
+static CGFloat bk_ios_keyboard_overlap_height(CGRect viewBounds, CGRect keyboardRect) {
+    if (CGRectIsNull(viewBounds) || CGRectIsNull(keyboardRect)) return 0.0;
+    CGRect inter = CGRectIntersection(viewBounds, keyboardRect);
+    if (CGRectIsNull(inter) || inter.size.width < 0.5 || inter.size.height <= 0.5) return 0.0;
+    return fmax(0.0, CGRectGetHeight(inter));
+}
+
+CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
+    return bk_ios_keyboard_overlap_height(viewBounds, keyboardRect);
+}
+
+/// Samples this canvas's `UIKeyboardLayoutGuide` (in its own coordinate space). Returns YES if changed.
+- (BOOL)sampleKeyboardGuide {
+    if (!self.window) return NO;
+    CGRect guide = self.keyboardLayoutGuide.layoutFrame;
+    CGFloat overlap = bk_ios_keyboard_overlap_height(self.bounds, guide);
+    if (fabs(overlap - _bkKeyboardHeightPt) < 0.5) return NO;
+    _bkKeyboardHeightPt = overlap;
+    return YES;
+}
+
+/// Samples master + all sub-surface canvases. Per-canvas overlap tracks the real keyboard during
+/// show/hide/interactive-dismiss/fold frames with no screen-space notification math.
+- (BOOL)sampleKeyboardGuides {
+    BOOL changed = [self sampleKeyboardGuide];
+    for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
+        if ([sub sampleKeyboardGuide]) changed = YES;
+    }
+    if (!changed) return NO;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (slot) {
+        float newH = (float)_bkKeyboardHeightPt;
+        BOOL slotChanged = fabsf(slot->keyboard_height_pt - newH) >= 0.5f;
+        slot->keyboard_height_pt = newH;
+        if (slotChanged) {
+            BkEvent ev = {0};
+            ev.kind = BK_EV_KEYBOARD_CHANGED;
+            ev.x = newH;
+            ev.a = newH > 1.0f ? 1u : 0u;
+            bk_slot_push_event(slot, ev);
+        }
+    }
+    [self requestDisplayLinkWake:YES];
+    return YES;
 }
 
 - (void)runBloodTick:(double)now {
@@ -131,6 +182,8 @@
     _inTick = YES;
     g_in_frame_tick = YES;
     _wakeAsked = NO;  // this frame answers everything asked for until now
+    // Per-canvas keyboard guide is the single source of truth; sample before the app tick.
+    [self sampleKeyboardGuides];
     uint64_t polled = slot->ev_polled;
     double tickStart = CACurrentMediaTime();
     bk_scroll_log_begin_tick(slot->metal, tickStart);
@@ -160,11 +213,12 @@
     if (wantsKb != _wantsKeyboard) {
         [self setKeyboardVisible:wantsKb keyboardType:0 returnKeyType:0];
     }
+    BOOL kbSettling = CACurrentMediaTime() < _keyboardWakeUntil;
 
     // A push that changes the safe area, or a field that takes the keyboard, can ask for the next frame while this one is
     // drawn. Pausing now would leave that change waiting for the next touch. (An app that reads no events gets no more ticks.)
     BOOL queued = slot->ev_head != slot->ev_tail && slot->ev_polled != polled;
-    if (wantsFrame || _wakeAsked || queued || [self hasMovingSwipeRow] ||
+    if (wantsFrame || _wakeAsked || queued || kbSettling || [self hasMovingSwipeRow] ||
         _turning || (_hostedBars && [_hostedBars hasActiveSplitAnimation])) {
         _reclaimedIdle = NO;
         _idlePurgeGen++;
@@ -207,6 +261,7 @@
     _inPreTransitionDraw = YES;
     BOOL prevInFrame = g_in_frame_tick;
     g_in_frame_tick = YES;
+    [self sampleKeyboardGuides];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     uint32_t req = bk_ios_app_tick(_appHandle, self.bkHandle, [self frameTime:CACurrentMediaTime()]);
@@ -648,57 +703,18 @@
 }
 
 - (void)onKeyboardWillChangeFrame:(NSNotification *)note {
-    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
-    if (!slot) return;
-    double dur = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
-    CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-    BOOL anyFocused = _wantsKeyboard || (_hiddenInput && _hiddenInput.isFirstResponder) || [self hasFocusedHostedTextInput] || [self searchHasKeyboard];
-    // Guard against ghost keyboard frames fired during iPhone Duo fold/unfold when nothing is focused!
-    CGFloat overlap = 0.0;
-    if (anyFocused) {
-        CGRect local = [self convertRect:endFrame fromView:nil];
-        CGRect inter = CGRectIntersection(self.bounds, local);
-        if (!CGRectIsNull(inter) && inter.size.height > 0.5 && inter.size.width > 0.5) {
-            overlap = fmax(0.0, CGRectGetMaxY(self.bounds) - CGRectGetMinY(inter));
-        }
-    }
-    // Also compute exact local keyboard overlap for every active sub-surface (pages & sheets)!
-    for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
-        CGFloat subOv = 0.0;
-        if (anyFocused && sub.window) {
-            CGRect sloc = [sub convertRect:endFrame fromView:nil];
-            CGRect sinter = CGRectIntersection(sub.bounds, sloc);
-            if (!CGRectIsNull(sinter) && sinter.size.height > 0.5 && sinter.size.width > 0.5) {
-                subOv = fmax(0.0, CGRectGetMaxY(sub.bounds) - CGRectGetMinY(sinter));
-            }
-        }
-        sub.bkKeyboardHeightPt = subOv;
-    }
-    if (fabsf(slot->keyboard_height_pt - (float)overlap) < 0.5f && overlap == 0.0 && _subSurfaces.count == 0) return;
-    slot->keyboard_height_pt = (float)overlap;
-    BkEvent ev = {0};
-    ev.kind = BK_EV_KEYBOARD_CHANGED;
-    ev.x = (float)overlap;
-    ev.y = (float)dur;
-    ev.a = overlap > 1.0 ? 1u : 0u;
-    bk_slot_push_event(slot, ev);
+    (void)note;
+    // Wake-only: the per-canvas UIKeyboardLayoutGuide is sampled every tick (exact through
+    // interactive dismissal, floating/split keyboards, Duo folds & Stage Manager offsets).
+    _keyboardWakeUntil = CACurrentMediaTime() + 0.4;
     [self requestDisplayLinkWake:YES];
 }
 
 - (void)onKeyboardWillHide:(NSNotification *)note {
-    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
-    if (!slot) return;
-    double dur = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
-    slot->keyboard_height_pt = 0.0f;
-    for (BKIOSCanvasView *sub in _subSurfaces.allValues) {
-        sub.bkKeyboardHeightPt = 0.0;
-    }
-    BkEvent ev = {0};
-    ev.kind = BK_EV_KEYBOARD_CHANGED;
-    ev.x = 0.0f;
-    ev.y = (float)dur;
-    ev.a = 0u;
-    bk_slot_push_event(slot, ev);
+    (void)note;
+    // Never zero early on WillHide: interactive dismissal is still on screen until the guide
+    // reports 0; sampling tracks it continuously and handles cancelled dismissals.
+    _keyboardWakeUntil = CACurrentMediaTime() + 0.4;
     [self requestDisplayLinkWake:YES];
 }
 

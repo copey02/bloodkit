@@ -181,7 +181,9 @@
     float ctMin  = (cfg->content_min_w > 40.0f) ? cfg->content_min_w : 280.0f;
     float inInit = (cfg->inspector_init_w > 40.0f) ? cfg->inspector_init_w : 290.0f;
     float inMin  = (cfg->inspector_min_w > 40.0f) ? cfg->inspector_min_w : 240.0f;
-    float inMax  = (cfg->inspector_max_w >= inMin) ? cfg->inspector_max_w : 400.0f;
+    // Never invert the bounds (the old fallback returned 400 > min when max < min; now clamp max >= min).
+    float inMax  = (cfg->inspector_max_w >= inMin) ? cfg->inspector_max_w : inMin;
+    if (inMax < inMin) inMax = inMin;
     NSString *autosave = bk_utf8_slice(strings, stringsLen, cfg->autosave_off, cfg->autosave_len);
     _inspectorWanted = (cfg->flags & BK_MSPLIT_INSPECTOR_OPEN) != 0u;
 

@@ -141,6 +141,95 @@ pub fn spring_is_settled(s: Spring1D) -> bool {
     (s.value - s.target).abs() < 0.0005 && s.velocity.abs() < 0.002
 }
 
+// ----------------------------------------------------------------------------
+// Closed-Form Damped Harmonic Spring (analytic over a session-relative f64 clock)
+// ----------------------------------------------------------------------------
+
+/// Evaluates the exact analytic solution of `d'' + 2*zeta*omega0*d' + omega0^2*d = 0`
+/// where `d = value - target`, with initial displacement `p0` and velocity `v0` at `t = 0`.
+/// Returns `(value, velocity)` at absolute elapsed time `t` seconds. Handles underdamped
+/// (`zeta < 1`), critically damped (`zeta == 1`, tolerance 1e-6) and overdamped (`zeta > 1`)
+/// branches with zero integration error and no step-size dependence.
+pub fn spring_at(omega0: f64, zeta: f64, p0: f64, v0: f64, target: f64, t: f64) -> (f64, f64) {
+    if t <= 0.0 { return (p0, v0) }
+    if t > 4.0 { return (target, 0.0) }
+    let w: f64 = if omega0 > 0.0 { omega0 } else { 1.0 }
+    let z: f64 = if zeta < 0.0 { 0.0 } else { zeta }
+    let d0: f64 = p0 - target
+    if z < 1.0 - 0.000001 {
+        let wd: f64 = w * std.f64.sqrt(1.0 - z * z)
+        let decay: f64 = std.f64.exp(-z * w * t)
+        let c: f64 = d0
+        let s: f64 = (v0 + z * w * d0) / wd
+        let (sn, cs) = std.f64.sin_cos(wd * t)
+        let d: f64 = decay * (c * cs + s * sn)
+        let dv: f64 = decay * ((-z * w) * (c * cs + s * sn) + (-c * wd * sn + s * wd * cs))
+        return (target + d, dv)
+    }
+    if z <= 1.0 + 0.000001 {
+        let decay: f64 = std.f64.exp(-w * t)
+        let b: f64 = v0 + w * d0
+        let d: f64 = (d0 + b * t) * decay
+        let dv: f64 = (b - w * (d0 + b * t)) * decay
+        return (target + d, dv)
+    }
+    let root: f64 = std.f64.sqrt(z * z - 1.0)
+    let r1: f64 = w * (-z + root)
+    let r2: f64 = w * (-z - root)
+    let c1: f64 = (v0 - r2 * d0) / (r1 - r2)
+    let c2: f64 = d0 - c1
+    let e1: f64 = std.f64.exp(r1 * t)
+    let e2: f64 = std.f64.exp(r2 * t)
+    let d: f64 = c1 * e1 + c2 * e2
+    let dv: f64 = c1 * r1 * e1 + c2 * r2 * e2
+    (target + d, dv)
+}
+
+// ----------------------------------------------------------------------------
+// Central Reduce Motion Resolver Table (single policy for every drawn motion)
+// ----------------------------------------------------------------------------
+
+pub const MOTION_KIND_ENTER_EXIT: u32 = 1u32
+pub const MOTION_KIND_MORPH: u32 = 2u32
+pub const MOTION_KIND_CONTROL: u32 = 3u32
+pub const MOTION_KIND_SHIMMER: u32 = 4u32
+
+@derive(Copy)
+pub struct MotionResolve {
+    /// Multiplier for spatial channels (translation, scale, geometry, clip height). `0` under Reduce Motion.
+    pub spatial: f64
+    /// Duration in milliseconds for the resolved motion (fade/crossfade under Reduce Motion).
+    pub duration_ms: f64
+    /// Crossfade duration in milliseconds under Reduce Motion (`0` when the channel snaps).
+    pub crossfade_ms: f64
+    /// Whether the channel animates at all under the resolved policy.
+    pub animate: bool
+}
+
+/// The one place Reduce Motion is resolved for declarative motion classes:
+/// - Enter/exit & morph keep spatial motion normally; under Reduce Motion spatial snaps to `0`
+///   and content cross-fades over `200 ms`.
+/// - Control micro-interactions snap to their final state under Reduce Motion.
+/// - Shimmer never runs under Reduce Motion.
+pub fn motion_resolve(reduce_motion: bool, kind: u32) -> MotionResolve {
+    if reduce_motion {
+        if kind == MOTION_KIND_ENTER_EXIT || kind == MOTION_KIND_MORPH {
+            return MotionResolve { spatial: 0.0, duration_ms: 200.0, crossfade_ms: 200.0, animate: true }
+        }
+        return MotionResolve { spatial: 0.0, duration_ms: 0.0, crossfade_ms: 0.0, animate: false }
+    }
+    if kind == MOTION_KIND_SHIMMER {
+        return MotionResolve { spatial: 1.0, duration_ms: 1800.0, crossfade_ms: 0.0, animate: true }
+    }
+    if kind == MOTION_KIND_MORPH {
+        return MotionResolve { spatial: 1.0, duration_ms: 360.0, crossfade_ms: 0.0, animate: true }
+    }
+    if kind == MOTION_KIND_ENTER_EXIT {
+        return MotionResolve { spatial: 1.0, duration_ms: 250.0, crossfade_ms: 0.0, animate: true }
+    }
+    return MotionResolve { spatial: 1.0, duration_ms: 0.0, crossfade_ms: 0.0, animate: true }
+}
+
 /// Advances `s` by `dt` seconds. When `reduce_motion` (or `s.reduce_motion`) is true, uses a
 /// monotonic critically-fast non-bouncing cross-fade (zero overshoot, velocity = 0).
 pub fn spring_step_reduced(mut s: Spring1D, dt: f64, reduce_motion: bool) -> bool {

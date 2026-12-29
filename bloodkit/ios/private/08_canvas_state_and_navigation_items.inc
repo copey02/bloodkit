@@ -114,6 +114,10 @@
     CGSize _liveResizeFrom;
     UIEdgeInsets _liveResizeFromInsets;
     CGFloat _bkKeyboardHeightPt;
+    double _keyboardWakeUntil;
+    UIPointerInteraction *_pointerInteraction;
+    uint32_t _focusedNodeId;
+    uint32_t _focusedSurfaceId;
     uint32_t _activeSurfaceId;
     uint32_t _nextSurfaceId;
     NSMutableDictionary<NSNumber *, BKIOSCanvasView *> *_subSurfaces;
@@ -182,6 +186,9 @@
 - (void)setTiledBgOnly:(BOOL)active scrollId:(uint32_t)scrollId color:(UIColor *)bg;
 @property (nonatomic, assign) CGFloat bkKeyboardHeightPt;
 @property (nonatomic, assign) uint32_t pendingFocusFieldId;
+- (BOOL)sampleKeyboardGuide;
+- (BOOL)sampleKeyboardGuides;
+- (BOOL)bkInterceptHardwareKeyCode:(UIKeyboardHIDUsage)keyCode modifiers:(UIKeyModifierFlags)mods;
 @end
 
 static NSString *bk_hosted_str(const uint8_t *strings, size_t stringsLen, uint32_t off, uint32_t len) {
@@ -512,9 +519,14 @@ static void bk_apply_nav_user_interface_style(UINavigationController *nav, UIUse
         sc.delegate = self;
         sc.searchBar.delegate = self;
         vc.bkSearchController = sc;
-        vc.navigationItem.searchController = sc;
-    } else if (vc.navigationItem.searchController != sc) {
-        vc.navigationItem.searchController = sc;
+    }
+    // iOS 26 regression [839339]: attaching navigationItem.searchController on more than one
+    // tab makes the other tab's field non-interactive. Retain the controller on the page, but
+    // attach it only while this page is the active tab's visible page.
+    if ([self pageShouldOwnSearchAttachment:vc]) {
+        if (vc.navigationItem.searchController != sc) vc.navigationItem.searchController = sc;
+    } else if (vc.navigationItem.searchController == sc) {
+        vc.navigationItem.searchController = nil;
     }
 
     BOOL hidesOnScroll = (cfg->nav_flags & BK_HNAV_SEARCH_HIDES_ON_SCROLL) != 0u;
@@ -592,8 +604,9 @@ static void bk_apply_nav_user_interface_style(UINavigationController *nav, UIUse
 }
 
 - (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
+    // Canonical cancel is emitted once from didDismissSearchController (empty text, inactive).
     (void)searchBar;
-    [self emitSearchEvent:BK_EV_HOSTED_SEARCH_CHANGED text:@"" active:NO];
+    [self.canvasView requestDisplayLinkWake:YES];
 }
 
 - (void)willDismissSearchController:(UISearchController *)searchController {
@@ -602,7 +615,63 @@ static void bk_apply_nav_user_interface_style(UINavigationController *nav, UIUse
 }
 
 - (void)didDismissSearchController:(UISearchController *)searchController {
-    [self emitSearchEvent:BK_EV_HOSTED_SEARCH_CHANGED text:(searchController.searchBar.text ?: @"") active:NO];
+    (void)searchController;
+    // Single canonical cancel event: empty text, inactive. Never resurrect stale query text.
+    [self emitSearchEvent:BK_EV_HOSTED_SEARCH_CHANGED text:@"" active:NO];
+}
+
+/// Only the active tab's visible page may own `navigationItem.searchController`.
+- (BOOL)pageShouldOwnSearchAttachment:(BKIOSNavPageViewController *)vc {
+    if (!vc) return NO;
+    UINavigationController *nav = vc.navigationController;
+    if (!nav) return NO;
+    BKIOSSplitHolder *h = [self activeSplitHolder];
+    if (h) {
+        if (nav == h.primaryNav) {
+            return vc == nav.topViewController && (!h.splitVC.isCollapsed || !h.lastShowSecondary);
+        }
+        if (nav == h.secondaryNav) return NO;
+    }
+    UINavigationController *activeNav = [self activeNavController];
+    if (!activeNav || nav != activeNav) return NO;
+    if (_tabEnabled && _tabController && _currentSelectedTab < _tabSlotVCs.count) {
+        BKIOSHostedTabSlotVC *sel = _tabSlotVCs[_currentSelectedTab];
+        UINavigationController *slotNav = sel.bkTabNavController ?: _navController;
+        if (slotNav && slotNav != nav) return NO;
+    }
+    return vc == nav.topViewController;
+}
+
+- (void)reattachActiveSearchController {
+    NSMutableArray<UINavigationController *> *navs = [NSMutableArray array];
+    if (_navController) [navs addObject:_navController];
+    for (BKIOSHostedTabSlotVC *slot in _tabSlotVCs) {
+        if (slot.bkTabNavController && ![navs containsObject:slot.bkTabNavController]) [navs addObject:slot.bkTabNavController];
+    }
+    if (_rootSplitHolder) {
+        if (_rootSplitHolder.primaryNav && ![navs containsObject:_rootSplitHolder.primaryNav]) [navs addObject:_rootSplitHolder.primaryNav];
+        if (_rootSplitHolder.secondaryNav && ![navs containsObject:_rootSplitHolder.secondaryNav]) [navs addObject:_rootSplitHolder.secondaryNav];
+    }
+    for (BKIOSHostedTabSlotVC *slot in _tabSlotVCs) {
+        BKIOSSplitHolder *sh = slot.bkSplitHolder;
+        if (!sh) continue;
+        if (sh.primaryNav && ![navs containsObject:sh.primaryNav]) [navs addObject:sh.primaryNav];
+        if (sh.secondaryNav && ![navs containsObject:sh.secondaryNav]) [navs addObject:sh.secondaryNav];
+    }
+    for (UINavigationController *nav in navs) {
+        for (UIViewController *vc in nav.viewControllers) {
+            if (![vc isKindOfClass:[BKIOSNavPageViewController class]]) continue;
+            BKIOSNavPageViewController *pvc = (BKIOSNavPageViewController *)vc;
+            UISearchController *sc = pvc.bkSearchController;
+            if (!sc) continue;
+            BOOL own = [self pageShouldOwnSearchAttachment:pvc];
+            if (own) {
+                if (pvc.navigationItem.searchController != sc) pvc.navigationItem.searchController = sc;
+            } else if (pvc.navigationItem.searchController == sc) {
+                pvc.navigationItem.searchController = nil;
+            }
+        }
+    }
 }
 
 static UIMenu *bk_build_uimenu_range(const BkContextMenuItem *items, size_t count, size_t *ioIdx,

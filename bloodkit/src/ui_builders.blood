@@ -576,6 +576,11 @@ pub fn Menu.option<Msg>(mut m: Menu<Msg>, label: str, checked: bool, move msg: M
     m.option_ex(label, "", checked, false, false, move msg)
 }
 
+/// Stable 24-bit action id for menu items. Shared by `Menu` and `Destination.context_action`.
+pub fn ui_menu_action_id(prefix: str, idx: u64, label: str) -> u32 {
+    0x52000000u32 | (fnv1a_u32("${prefix}_${idx}_${label}") & 0x00FFFFFFu32)
+}
+
 pub fn Menu.option_ex<Msg>(
     mut m: Menu<Msg>,
     label: str,
@@ -586,7 +591,7 @@ pub fn Menu.option_ex<Msg>(
     move msg: Msg
 ) {
     let idx = m.options.len()
-    let item_id = 0x52000000u32 | (fnv1a_u32("${m.prefix}_${idx}_${label}") & 0x00FFFFFFu32)
+    let item_id = ui_menu_action_id(m.prefix, idx, label)
     m.options.push(UiMenuOptionPlan {
         item_id,
         label: label.clone(),
@@ -595,6 +600,40 @@ pub fn Menu.option_ex<Msg>(
         disabled,
         destructive,
         is_separator: false,
+        submenu: "",
+    })
+    if !m.consumed && !disabled && m.menu_action_id == item_id {
+        m.emitted.push(move msg)
+    }
+}
+
+/// An option inside a grouped submenu. Adjacent calls with the same `submenu` title render as one
+/// nested child menu on both the Mac and iOS; separators keep the current group.
+pub fn Menu.submenu_option<Msg>(mut m: Menu<Msg>, submenu: str, label: str, checked: bool, move msg: Msg) {
+    m.submenu_option_ex(submenu, label, "", checked, false, false, move msg)
+}
+
+pub fn Menu.submenu_option_ex<Msg>(
+    mut m: Menu<Msg>,
+    submenu: str,
+    label: str,
+    symbol: str,
+    checked: bool,
+    disabled: bool,
+    destructive: bool,
+    move msg: Msg
+) {
+    let idx = m.options.len()
+    let item_id = ui_menu_action_id("${m.prefix}::${submenu}", idx, label)
+    m.options.push(UiMenuOptionPlan {
+        item_id,
+        label: label.clone(),
+        symbol: symbol.clone(),
+        checked,
+        disabled,
+        destructive,
+        is_separator: false,
+        submenu: submenu.clone(),
     })
     if !m.consumed && !disabled && m.menu_action_id == item_id {
         m.emitted.push(move msg)
@@ -602,6 +641,8 @@ pub fn Menu.option_ex<Msg>(
 }
 
 pub fn Menu.separator<Msg>(mut m: Menu<Msg>) {
+    // A separator stays in the open submenu group when it follows a grouped option.
+    let sub = if m.options.len() > 0u64 { m.options[m.options.len() - 1u64].submenu.clone() } else { "" }
     m.options.push(UiMenuOptionPlan {
         item_id: 0u32,
         label: "",
@@ -610,49 +651,85 @@ pub fn Menu.separator<Msg>(mut m: Menu<Msg>) {
         disabled: false,
         destructive: false,
         is_separator: true,
+        submenu: move sub,
     })
 }
 
 // --- Canvas Scope (for `s.canvas(id, height, ax_label)`) ---
 
-pub struct CanvasScope {
+pub struct CanvasScope<Msg = str> {
     pub cmds: Vec<UiCanvasDraw>
     pub width: f32
     pub height: f32
+    pub menus: Vec<UiMenuAnchor> = Vec.new()
+    pub emitted: Vec<Msg> = Vec.new()
+    pub clicked_id: str = ""
+    pub menu_action_id: u32 = 0u32
+    pub consumed: bool = false
+    pub prefix: str = ""
 }
 
-pub fn CanvasScope.rect(mut cv: CanvasScope, x: f32, y: f32, w: f32, h: f32, radius: f32, tint: UiTint) {
+pub fn CanvasScope.rect<Msg>(mut cv: CanvasScope<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, tint: UiTint) {
     cv.cmds.push(UiCanvasDraw { kind: UI_CV_RECT, x, y, w, h, radius, stroke: 0.0, font_size: 0.0, weight: 400u32, tint, text: "" })
 }
 
-pub fn CanvasScope.line(mut cv: CanvasScope, x1: f32, y1: f32, x2: f32, y2: f32, stroke: f32, tint: UiTint) {
+pub fn CanvasScope.line<Msg>(mut cv: CanvasScope<Msg>, x1: f32, y1: f32, x2: f32, y2: f32, stroke: f32, tint: UiTint) {
     cv.cmds.push(UiCanvasDraw { kind: UI_CV_LINE, x: x1, y: y1, w: x2, h: y2, radius: 0.0, stroke, font_size: 0.0, weight: 400u32, tint, text: "" })
 }
 
-pub fn CanvasScope.circle(mut cv: CanvasScope, cx: f32, cy: f32, r: f32, tint: UiTint) {
+pub fn CanvasScope.circle<Msg>(mut cv: CanvasScope<Msg>, cx: f32, cy: f32, r: f32, tint: UiTint) {
     cv.cmds.push(UiCanvasDraw { kind: UI_CV_CIRCLE, x: cx, y: cy, w: r, h: r, radius: r, stroke: 0.0, font_size: 0.0, weight: 400u32, tint, text: "" })
 }
 
 /// One line of text that starts at `x`. `y` is the top of its line box, which is `size * 1.3` high. It is not the baseline or
 /// the middle. The other `cv.text_*` calls place `y` the same way.
-pub fn CanvasScope.text(mut cv: CanvasScope, text: str, x: f32, y: f32, size: f32, weight: u32, tint: UiTint) {
+pub fn CanvasScope.text<Msg>(mut cv: CanvasScope<Msg>, text: str, x: f32, y: f32, size: f32, weight: u32, tint: UiTint) {
     cv.cmds.push(UiCanvasDraw { kind: UI_CV_TEXT, x, y, w: 0.0, h: 0.0, radius: 0.0, stroke: 0.0, font_size: size, weight, tint, text: text.clone() })
 }
 
 /// Text that ends at `right_x`, by its real width in the font. `y` is the top of its `size * 1.3` line box, as in `cv.text`.
-pub fn CanvasScope.text_right(mut cv: CanvasScope, text: str, right_x: f32, y: f32, size: f32, weight: u32, tint: UiTint) {
+pub fn CanvasScope.text_right<Msg>(mut cv: CanvasScope<Msg>, text: str, right_x: f32, y: f32, size: f32, weight: u32, tint: UiTint) {
     cv.cmds.push(UiCanvasDraw { kind: UI_CV_TEXT_RIGHT, x: right_x, y, w: 0.0, h: 0.0, radius: 0.0, stroke: 0.0, font_size: size, weight, tint, text: text.clone() })
 }
 
 /// Text with its middle at `center_x`, by its real width in the font. `y` is the top of its `size * 1.3` line box, as in `cv.text`.
-pub fn CanvasScope.text_center(mut cv: CanvasScope, text: str, center_x: f32, y: f32, size: f32, weight: u32, tint: UiTint) {
+pub fn CanvasScope.text_center<Msg>(mut cv: CanvasScope<Msg>, text: str, center_x: f32, y: f32, size: f32, weight: u32, tint: UiTint) {
     cv.cmds.push(UiCanvasDraw { kind: UI_CV_TEXT_CENTER, x: center_x, y, w: 0.0, h: 0.0, radius: 0.0, stroke: 0.0, font_size: size, weight, tint, text: text.clone() })
 }
 
 /// Text that starts at `x` and is cut with `...` if it is wider than `max_w`. It never ends past `x + max_w`, and draws nothing
 /// if even the `...` has no room. `y` is the top of its `size * 1.3` line box, as in `cv.text`.
-pub fn CanvasScope.text_fit(mut cv: CanvasScope, text: str, x: f32, y: f32, max_w: f32, size: f32, weight: u32, tint: UiTint) {
+pub fn CanvasScope.text_fit<Msg>(mut cv: CanvasScope<Msg>, text: str, x: f32, y: f32, max_w: f32, size: f32, weight: u32, tint: UiTint) {
     cv.cmds.push(UiCanvasDraw { kind: UI_CV_TEXT_FIT, x, y, w: max_w, h: 0.0, radius: 0.0, stroke: 0.0, font_size: size, weight, tint, text: text.clone() })
+}
+
+/// Declares a native pull-down menu anchored to a drawn button (`rect` is in canvas-local points).
+/// On the Mac the button opens a native `NSMenu`; on iOS a pure UIKit `UIMenu` using `activeSurfaceCanvas`.
+pub fn CanvasScope.menu_button<Msg>(
+    mut cv: CanvasScope<Msg>,
+    id: str,
+    rect: Rect,
+    label: str,
+    body: (mut Menu<Msg>) -> () from { body }
+) {
+    let anchor_id = if cv.prefix.len() > 0u64 { "${cv.prefix}::mb::${id}" } else { id.clone() }
+    let m = Menu<Msg> {
+        options: Vec.new(),
+        menu_action_id: cv.menu_action_id,
+        consumed: cv.consumed,
+        emitted: Vec.new(),
+        prefix: anchor_id.clone(),
+    }
+    body(mut m)
+    for msg in move m.emitted { cv.emitted.push(move msg) }
+    let open_now = !cv.consumed && cv.clicked_id == anchor_id
+    cv.menus.push(UiMenuAnchor {
+        id: anchor_id,
+        x: rect.x, y: rect.y, w: rect.w, h: rect.h,
+        label: label.clone(),
+        options: move m.options,
+        open_now,
+    })
 }
 
 // --- Row Scope (virtualised: only constructed for visible rows!) ---
@@ -1930,6 +2007,18 @@ pub fn Section.text_field_secure<Msg>(mut s: Section<Msg>, id: str, label: str, 
 }
 
 pub fn Section.text_area<Msg>(mut s: Section<Msg>, id: str, label: str, mut text: str, height: f32) {
+    s.text_area_ex(id, label, mut text, height, TextAreaOptions.new())
+}
+
+/// Multiline text area with explicit `TextAreaOptions` (plain/code mode, return-sends, alternate submit, file paste, font size).
+pub fn Section.text_area_ex<Msg>(
+    mut s: Section<Msg>,
+    id: str,
+    label: str,
+    mut text: str,
+    height: f32,
+    options: TextAreaOptions
+) {
     let id = ui_key(s.inputs, UI_CTRL_TEXT_AREA, id)
     let rev: u32 = 0u32
     if ui_find_text_ev(s.inputs, id) is .Some(ev) {
@@ -1943,8 +2032,49 @@ pub fn Section.text_area<Msg>(mut s: Section<Msg>, id: str, label: str, mut text
     c.text = text.clone()
     c.height = if height > 44.0 { height } else { 88.0 }
     c.edit_rev = rev
+    c.text_options = options.clone()
     s.plan.controls.push(move c)
 }
+
+/// Multiline text area that emits `on_submit` when Return (or the alternate return combo) submits.
+pub fn Section.text_area_submit<Msg>(
+    mut s: Section<Msg>,
+    id: str,
+    label: str,
+    mut text: str,
+    height: f32,
+    options: TextAreaOptions,
+    move on_submit: Msg
+) {
+    let id = ui_key(s.inputs, UI_CTRL_TEXT_AREA, id)
+    let rev: u32 = 0u32
+    let did_submit = false
+    if ui_find_text_ev(s.inputs, id) is .Some(ev) {
+        rev = ev.edit_rev
+        if ev.text != text {
+            text = ev.text
+            s.binding_changed = true
+        }
+        if ev.submitted { did_submit = true }
+    }
+    if did_submit { s.emitted.push(move on_submit) }
+    let opts = options.clone()
+    opts.return_sends = true
+    let c = ui_ctrl_base(UI_CTRL_TEXT_AREA, id, label)
+    c.text = text.clone()
+    c.height = if height > 44.0 { height } else { 88.0 }
+    c.edit_rev = rev
+    c.text_options = opts
+    s.plan.controls.push(move c)
+}
+
+/// Builder-style options for `Section.text_area_ex` / `Section.text_area_submit`.
+pub fn TextAreaOptions.with_plain(mut o: TextAreaOptions, on: bool) -> TextAreaOptions { o.plain = on; o }
+pub fn TextAreaOptions.with_return_key(mut o: TextAreaOptions, key: u32) -> TextAreaOptions { o.return_key = key; o }
+pub fn TextAreaOptions.with_return_sends(mut o: TextAreaOptions, on: bool) -> TextAreaOptions { o.return_sends = on; o }
+pub fn TextAreaOptions.with_alternate_return(mut o: TextAreaOptions, on: bool) -> TextAreaOptions { o.alternate_return = on; o }
+pub fn TextAreaOptions.with_accepts_files(mut o: TextAreaOptions, on: bool) -> TextAreaOptions { o.accepts_files = on; o }
+pub fn TextAreaOptions.with_font_size(mut o: TextAreaOptions, size: f32) -> TextAreaOptions { o.font_size = if size > 0.0 { size } else { 13.0 }; o }
 
 pub fn Section.button<Msg>(mut s: Section<Msg>, id: str, label: str, move msg: Msg) {
     let id = ui_key(s.inputs, UI_CTRL_BUTTON, id)
@@ -2231,20 +2361,30 @@ pub fn Section.canvas<Msg>(
     id: str,
     height: f32,
     ax_label: str,
-    body: (mut CanvasScope) -> () from { body }
+    body: (mut CanvasScope<Msg>) -> () from { body }
 ) {
     let id = ui_key(s.inputs, UI_CTRL_CANVAS, id)
     let w = s.inputs.canvas_width
     let place = "${s.inputs.place}/${s.plan.controls.len()}"
     for cw in s.inputs.canvas_widths { if cw.place == place { w = cw.w } }
     let h = if height > 1.0 { height } else { 1.0 }
-    let cv = CanvasScope { cmds: Vec.new(), width: w, height: h }
+    let cv = CanvasScope<Msg> {
+        cmds: Vec.new(),
+        width: w,
+        height: h,
+        clicked_id: s.inputs.clicked_id.clone(),
+        menu_action_id: s.inputs.menu_action_id,
+        consumed: s.inputs.consumed,
+        prefix: id.clone(),
+    }
     body(mut cv)
+    for msg in move cv.emitted { s.emitted.push(move msg) }
     let c = ui_ctrl_base(UI_CTRL_CANVAS, id, ax_label)
     c.height = h
     c.f32_val = w
     c.text = move place
     c.canvas_cmds = move cv.cmds
+    c.menus = move cv.menus
     s.plan.controls.push(move c)
 }
 
@@ -2782,6 +2922,60 @@ pub fn Destination.search_stays<Msg>(mut d: Destination<Msg>) {
     d.root.search_stays()
 }
 
+/// Shows or hides the inspector automatically for this destination. The default is `true`; `false` keeps
+/// the inspector closed unless the person opens it.
+pub fn Destination.reveal_detail<Msg>(mut d: Destination<Msg>, reveal: bool) {
+    d.plan.reveal_detail = reveal
+}
+
+/// Minimum inspector width in points for this destination (0 restores the 240 pt default). Clamped so
+/// the page keeps at least 380 pt beside the live sidebar and `min <= max` always holds.
+pub fn Destination.detail_min_width<Msg>(mut d: Destination<Msg>, width: f32) {
+    d.plan.detail_min_w = if width > 1.0 { width } else { 0.0 }
+}
+
+/// Marks the destination as busy: the Mac sidebar shows a shimmering pulse grid and iOS shows a safe
+/// SF Symbol fallback never passing `bk.working` to UIKit.
+pub fn Destination.working<Msg>(mut d: Destination<Msg>, working: bool) {
+    d.plan.working = working
+}
+
+/// `Sidebar.WORKING_SYMBOL`: `d.symbol` value that draws the shimmering working grid in the Mac sidebar.
+pub const SIDEBAR_WORKING_SYMBOL: str = "bk.working"
+
+/// Adds one right-click action to this destination's sidebar row (also works for inactive destinations).
+pub fn Destination.context_action<Msg>(mut d: Destination<Msg>, title: str, icon: str, move msg: Msg) {
+    let idx = d.plan.context_actions.len()
+    let mid = ui_menu_action_id("${d.plan.id}::sidebar", idx, title)
+    d.plan.context_actions.push(UiMenuOptionPlan {
+        item_id: mid,
+        label: title.clone(),
+        symbol: icon.clone(),
+        checked: false,
+        disabled: false,
+        destructive: false,
+        is_separator: false,
+        submenu: "",
+    })
+    if !d.app_inputs.consumed && d.app_inputs.menu_action_id == mid {
+        d.emitted.push(move msg)
+    }
+}
+
+/// Builds the sidebar row's right-click menu with the full `Menu` builder (submenus, separators, checked items).
+pub fn Destination.context_menu<Msg>(mut d: Destination<Msg>, body: (mut Menu<Msg>) -> () from { body }) {
+    let m = Menu<Msg> {
+        options: Vec.new(),
+        menu_action_id: d.app_inputs.menu_action_id,
+        consumed: d.app_inputs.consumed,
+        emitted: Vec.new(),
+        prefix: "${d.plan.id}::sidebar",
+    }
+    body(mut m)
+    for o in move m.options { d.plan.context_actions.push(move o) }
+    for msg in move m.emitted { d.emitted.push(move msg) }
+}
+
 pub fn Destination.toolbar_button<Msg>(mut d: Destination<Msg>, id: str, label: str, symbol: str, role: UiButtonRole, move msg: Msg) {
     d.root.toolbar_button(id, label, symbol, role, move msg)
 }
@@ -3048,6 +3242,10 @@ pub fn ui_app_begin_dest<Msg>(app: App<Msg>, id: str, label: str, symbol: str) -
             has_detail: false,
             detail_page: UiPagePlan.new("", ""),
             pushed_pages: Vec.new(),
+            context_actions: Vec.new(),
+            reveal_detail: true,
+            detail_min_w: 0.0,
+            working: false,
         },
         root: move root,
         app_inputs: app.inputs.clone(),

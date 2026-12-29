@@ -84,6 +84,8 @@
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
     BKMacHostedTextEntry *e = [self findTextEntryForObject:control];
     if (!e) return NO;
+    // While an input method has marked text, Return confirms the candidate instead of submitting.
+    if ([textView isKindOfClass:[NSTextView class]] && textView.hasMarkedText) return NO;
     if (commandSelector == @selector(insertNewline:)) {
         e.liveText = e.field.stringValue ?: @"";
         if (e.nativeRev == 0u) e.nativeRev = bk_next_text_rev();
@@ -116,6 +118,30 @@
         return YES;
     }
     return NO;
+}
+
+// Multiline text areas: Return submits when return-sends is on, Shift+Return inserts a newline,
+// and Option+Return sends an alternate submit. Marked IME text owns the key first.
+- (BOOL)textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
+    if (![textView isKindOfClass:[BKMacHostedTextView class]]) return NO;
+    BKMacHostedTextView *tv = (BKMacHostedTextView *)textView;
+    if (tv.hasMarkedText) return NO;
+    BKMacHostedTextEntry *e = [self findTextEntryForObject:textView];
+    if (!e || !e.textView) return NO;
+    BOOL isReturn = commandSelector == @selector(insertNewline:);
+    BOOL isAltReturn = commandSelector == @selector(insertNewlineIgnoringFieldEditor:);
+    if (!isReturn && !isAltReturn) return NO;
+    if (!tv.bkReturnSends) return NO;
+    NSEventModifierFlags mods = NSApp.currentEvent ? NSApp.currentEvent.modifierFlags : 0;
+    if ((mods & NSEventModifierFlagShift) != 0 && !isAltReturn) return NO;
+    BOOL wantAlt = isAltReturn || (mods & NSEventModifierFlagOption) != 0;
+    if (wantAlt && !tv.bkAlternateReturn) return NO;
+    e.liveText = tv.string ?: @"";
+    if (e.nativeRev == 0u) e.nativeRev = bk_next_text_rev();
+    uint32_t b = wantAlt ? BK_EVTEXT_FLAG_ALTERNATE : 1u;
+    if (![self pushTextFieldEvent:BK_EV_NATIVE_TEXT_SUBMITTED entry:e b:b]) return YES;
+    e.dirtySubmitted = YES;
+    return YES;
 }
 
 - (void)syncNativeTextFields:(const BkNativeTextField *)fields count:(size_t)fieldCount
@@ -264,6 +290,46 @@
             _hostedTexts[key] = entry;
         }
         entry.usedThisFrame = YES;
+
+        BOOL codeMode = (f->flags & BK_NTF_CODE) != 0u;
+        BOOL prose = !codeMode;
+        BOOL findBar = (f->flags & BK_NTF_FIND_BAR) != 0u;
+        BOOL returnSends = (f->flags & BK_NTF_RETURN_SENDS) != 0u;
+        BOOL alternateReturn = (f->flags & BK_NTF_ALTERNATE_RETURN) != 0u;
+        BOOL acceptsFiles = (f->flags & BK_NTF_ACCEPTS_FILES) != 0u;
+        BOOL flagPlain = (f->flags & BK_NTF_PLAIN) != 0u;
+        BOOL flagSpell = (f->flags & BK_NTF_SPELL) != 0u || prose;
+        CGFloat ptsz = (f->font_size_pt > 4.0f) ? (CGFloat)f->font_size_pt : 13.0;
+        NSColor *txtCol = [NSColor colorWithSRGBRed:f->text_r green:f->text_g blue:f->text_b alpha:f->text_a];
+        NSColor *inkCol = [NSColor colorWithSRGBRed:f->tint_r green:f->tint_g blue:f->tint_b alpha:f->tint_a];
+        if (entry.textView) {
+            BKMacHostedTextView *tv = (BKMacHostedTextView *)entry.textView;
+            tv.bkReturnSends = returnSends;
+            tv.bkAlternateReturn = alternateReturn;
+            tv.bkAcceptsFiles = acceptsFiles;
+            tv.usesFindBar = findBar;
+            tv.incrementalSearchingEnabled = findBar;
+            tv.automaticQuoteSubstitutionEnabled = prose;
+            tv.automaticDashSubstitutionEnabled = prose;
+            tv.automaticTextReplacementEnabled = prose;
+            tv.automaticSpellingCorrectionEnabled = prose;
+            tv.smartInsertDeleteEnabled = prose;
+            tv.continuousSpellCheckingEnabled = flagSpell && !codeMode;
+            tv.font = [NSFont systemFontOfSize:ptsz];
+            if (f->text_a > 0.001f) tv.textColor = txtCol;
+            if (f->tint_a > 0.001f) tv.insertionPointColor = inkCol;
+            if (flagPlain) {
+                tv.drawsBackground = NO;
+                if ([entry.view isKindOfClass:[NSScrollView class]]) {
+                    NSScrollView *sv = (NSScrollView *)entry.view;
+                    sv.drawsBackground = NO;
+                    sv.borderType = NSNoBorder;
+                }
+            }
+        } else if (entry.field) {
+            entry.field.font = [NSFont systemFontOfSize:ptsz];
+            if (f->text_a > 0.001f) entry.field.textColor = txtCol;
+        }
 
         BOOL occluded = (f->flags & BK_NTF_OCCLUDED) != 0u;
         // Only scrolled out of sight, not covered: clip it away instead, because Tab skips hidden views.

@@ -1,0 +1,414 @@
+// Round 2 P5 pure kernel tests (Effects.embed, MdDoc, DiffDoc, UiTextLayout).
+namespace bloodkit
+
+// ----------------------------------------------------------------------------
+// Effects.child / Effects.embed
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum EmbedSubMsg { Notice, Confirm, UndoUndo, UndoRedo, Timer, Timer2, Work, Net, TagWake }
+
+@derive(Copy, Eq)
+pub enum EmbedParentMsg { Sub(EmbedSubMsg), Root }
+
+priv fn embed_lift(move m: EmbedSubMsg) -> EmbedParentMsg { .Sub(m) }
+
+test "R2P5 effects: embed rebases six effect kinds and preserves post_wake sentinel" {
+    let parent: Effects<EmbedParentMsg> = Effects.for_test_at(123.5, 0i64)
+    parent.undo("parent", .Root, .Root)
+    let offset = parent.msgs.len().to_i64()
+    assert(offset == 2i64)
+    let child: Effects<EmbedSubMsg> = Effects.child<EmbedSubMsg, EmbedParentMsg>(parent)
+    assert(child.now() == 123.5)
+    // Timers (after + every + work)
+    child.after("a", 10u32, .Timer)
+    child.every("r", 20u32, .Timer2)
+    child.work(.Work)
+    // Network
+    child.net_get("net", "https://example.test/")
+    // Wake (ordinary and tagged sentinel)
+    child.post_wake("w", "payload")
+    child.post_wake_tag(7u32, 9u32, "tagged")
+    // Alerts
+    child.notice("hello", "ok", .Notice)
+    // Dialogs
+    child.confirm("q", "sure?", "yes", .Confirm)
+    // Storage
+    child.save_data("k", "file", "text")
+    child.load_data("k", "file")
+    // Undo pair
+    child.undo("child", .UndoUndo, .UndoRedo)
+    let child_msg_count = child.msgs.len()
+    parent.embed<EmbedParentMsg, EmbedSubMsg>(move child, embed_lift)
+    assert(parent.msgs.len() == offset.to_u64() + child_msg_count)
+    assert(parent.cmds.len() == 1u64 + 11u64)
+    // Parent's own undo cmd was not rebased.
+    assert(parent.cmds[0].kind == UI_FX_UNDO && parent.cmds[0].msg_idx_a == 0i64 && parent.cmds[0].msg_idx_b == 1i64)
+    let mut_in_dividers = 0u64
+    for i in 1..parent.cmds.len() {
+        let c = parent.cmds[i]
+        if c.kind == UI_FX_TIMER_AFTER {
+            assert(c.msg_idx_a == offset && c.msg_idx_b == -1i64)
+            assert(parent.msgs[c.msg_idx_a.to_u64()] == .Sub(.Timer))
+        } else if c.kind == UI_FX_REPEAT_EVERY {
+            assert(c.msg_idx_a == offset + 1i64)
+            assert(parent.msgs[c.msg_idx_a.to_u64()] == .Sub(.Timer2))
+        } else if c.kind == UI_FX_WORK {
+            assert(c.msg_idx_a == offset + 2i64)
+            assert(parent.msgs[c.msg_idx_a.to_u64()] == .Sub(.Work))
+        } else if c.kind == UI_FX_NET_GET {
+            assert(c.msg_idx_a == -1i64 && c.msg_idx_b == -1i64)
+        } else if c.kind == UI_FX_POST_WAKE {
+            if c.msg_idx_b == 1i64 {
+                // Tagged wake: arg and sentinel are not message indices.
+                assert(c.msg_idx_a == 9i64 && c.msg_idx_b == 1i64 && c.b == "tagged")
+                mut_in_dividers = mut_in_dividers + 1u64
+            } else {
+                assert(c.msg_idx_a == -1i64)
+            }
+        } else if c.kind == UI_FX_NOTICE {
+            assert(c.msg_idx_a == offset + 3i64)
+            assert(parent.msgs[c.msg_idx_a.to_u64()] == .Sub(.Notice))
+        } else if c.kind == UI_FX_CONFIRM {
+            assert(c.msg_idx_a == offset + 4i64)
+            assert(parent.msgs[c.msg_idx_a.to_u64()] == .Sub(.Confirm))
+        } else if c.kind == UI_FX_SAVE_DATA || c.kind == UI_FX_LOAD_DATA || c.kind == UI_FX_NET_CANCEL {
+            assert(c.msg_idx_a == -1i64 && c.msg_idx_b == -1i64)
+        } else if c.kind == UI_FX_UNDO {
+            assert(c.msg_idx_a == offset + 5i64 && c.msg_idx_b == offset + 6i64)
+            assert(parent.msgs[c.msg_idx_a.to_u64()] == .Sub(.UndoUndo))
+            assert(parent.msgs[c.msg_idx_b.to_u64()] == .Sub(.UndoRedo))
+        }
+    }
+    assert(mut_in_dividers == 1u64)
+}
+
+// ----------------------------------------------------------------------------
+// Markdown
+// ----------------------------------------------------------------------------
+
+priv fn md_test_contains(s: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > s.len() { return false }
+    for i in 0..s.len() - needle.len() + 1u64 {
+        let ok = true
+        for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn md_test_slice_eq(a: str, ao: u64, al: u64, b: str, bo: u64, bl: u64) -> bool {
+    if al != bl || ao + al > a.len() || bo + bl > b.len() { return false }
+    for i in 0..al {
+        if a.byte(ao + i) != b.byte(bo + i) { return false }
+    }
+    true
+}
+
+priv fn md_test_has_style(block: MdBlock, style: u32) -> bool {
+    for i in 0..block.spans.len() {
+        if (block.spans[i].style & style) == style { return true }
+    }
+    false
+}
+
+test "R2P5 markdown: offsets, fences, tables, strike, images, streaming open spans" {
+    let src = "# Title\n\nHello **bold *both*** and ~~gone~~ with `code` and [link](https://example.test).\n\n- one\n- two\n\n> quote\n\n```swift\nlet x = 1\nlet y = 2\n```\n\n| Name | Qty |\n| :-- | --: |\n| Tea | 12 |\n| Coffee | 3 |\n\n![alt text](/tmp/pic.png)\n\n---\n"
+    let doc = md_parse(src, false)
+    assert(!doc.tail_open && doc.settled_blocks == doc.blocks.len())
+    assert(doc.blocks.len() == 9u64)
+    assert(doc.blocks[0].kind == MD_BLOCK_HEADING && doc.blocks[0].level == 1u8)
+    let code = doc.blocks[5]
+    assert(code.kind == MD_BLOCK_CODE && code.closed)
+    let lang = doc.src[code.lang_off..code.lang_off + code.lang_len].clone()
+    assert(lang == "swift")
+    let table = doc.blocks[6]
+    assert(table.kind == MD_BLOCK_TABLE && table.rows.len() == 3u64)
+    assert(table.rows[0].cells.len() == 2u64)
+    assert(table.rows[0].cells[0].align == 0u8 && table.rows[0].cells[1].align == 2u8)
+    assert(table.rows[1].cells[1].align == 2u8)
+    assert(table.rows[2].cells[0].spans.len() == 1u64)
+    let item = doc.blocks[2]
+    assert(item.kind == MD_BLOCK_ITEM && item.marker == "-" && item.depth == 0u16)
+    let quote = doc.blocks[4]
+    assert(quote.kind == MD_BLOCK_QUOTE && md_test_has_style(quote, MD_MUTED))
+    let img = doc.blocks[7]
+    assert(img.kind == MD_BLOCK_IMAGE && img.url == "/tmp/pic.png")
+    assert(doc.blocks[8].kind == MD_BLOCK_RULE)
+    // Nested styles: bold + italic in paragraph, strike, code, link.
+    let para = doc.blocks[1]
+    assert(md_test_has_style(para, MD_BOLD))
+    assert(md_test_has_style(para, MD_BOLD | MD_ITALIC))
+    assert(md_test_has_style(para, MD_STRIKE))
+    assert(md_test_has_style(para, MD_CODE))
+    assert(md_test_has_style(para, MD_LINK))
+    assert(doc.links.len() == 2u64)
+    assert(doc.links[0].text == "link" && doc.links[0].url == "https://example.test")
+    assert(doc.links[1].text == "alt text" && doc.links[1].url == "/tmp/pic.png")
+    // Display text is markers-stripped plain text; every span round-trips to source bytes.
+    let plain = md_plain_text(doc)
+    assert(md_test_contains(plain, "Title"))
+    assert(!md_test_contains(plain, "**") && !md_test_contains(plain, "```") && !md_test_contains(plain, "!["))
+    let checked = 0u64
+    for bi in 0..doc.blocks.len() {
+        let blk = doc.blocks[bi]
+        for si in 0..blk.spans.len() {
+            let sp = blk.spans[si]
+            assert(sp.off + sp.len <= doc.text.len())
+            assert(sp.src_off + sp.src_len <= doc.src.len())
+            assert(sp.len == sp.src_len)
+            assert(doc.text[sp.off..sp.off + sp.len] == doc.src[sp.src_off..sp.src_off + sp.src_len])
+            checked = checked + 1u64
+        }
+        for ri in 0..blk.rows.len() {
+            let row = blk.rows[ri]
+            for ci in 0..row.cells.len() {
+                let cell = row.cells[ci]
+                for si in 0..cell.spans.len() {
+                    let sp = cell.spans[si]
+                    assert(sp.off + sp.len <= doc.text.len() && sp.src_off + sp.src_len <= doc.src.len())
+                    assert(sp.len == sp.src_len)
+                    assert(doc.text[sp.off..sp.off + sp.len] == doc.src[sp.src_off..sp.src_off + sp.src_len])
+                    checked = checked + 1u64
+                }
+            }
+        }
+    }
+    assert(checked > 20u64)
+    // Streaming: open emphasis is represented as MdSpan.open, never a text mutation.
+    let stream = md_parse("Hello **wor", true)
+    assert(stream.text == "Hello wor" && stream.tail_open)
+    assert(stream.blocks.len() == 1u64 && stream.settled_blocks == 0u64)
+    assert(stream.blocks[0].spans.len() == 2u64)
+    let sp_last = stream.blocks[0].spans[1]
+    assert((sp_last.style & MD_BOLD) != 0u32 && sp_last.open)
+    assert(stream.src == "Hello **wor")
+    let fence = md_parse("```swift\nlet x", true)
+    assert(fence.blocks.len() == 1u64 && fence.blocks[0].kind == MD_BLOCK_CODE && !fence.blocks[0].closed && fence.tail_open)
+    assert(fence.src[fence.blocks[0].lang_off..fence.blocks[0].lang_off + fence.blocks[0].lang_len] == "swift")
+}
+
+// ----------------------------------------------------------------------------
+// Unified diff
+// ----------------------------------------------------------------------------
+
+test "R2P5 diff: unified hunks, counts, source offsets, raw fallback, truncation" {
+    let patch = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,3 +1,4 @@ fn main\n line1\n-old2\n+new2\n+extra\n line3\n"
+    let doc = diff_parse(patch, 0u64)
+    assert(!doc.raw && doc.hunks.len() == 1u64)
+    let h = doc.hunks[0]
+    assert(h.old_start == 1u64 && h.old_count == 3u64 && h.new_start == 1u64 && h.new_count == 4u64)
+    assert(h.section_len == 7u64 && doc.patch[h.section_off..h.section_off + h.section_len] == "fn main")
+    assert(doc.adds == 2u64 && doc.dels == 1u64)
+    assert(doc.lines.len() == 9u64)
+    let kinds = [DIFF_META, DIFF_META, DIFF_META, DIFF_META, DIFF_CONTEXT, DIFF_DEL, DIFF_ADD, DIFF_ADD, DIFF_CONTEXT]
+    let plains = ["diff --git a/f b/f", "--- a/f", "+++ b/f", "@@ -1,3 +1,4 @@ fn main", "line1", "old2", "new2", "extra", "line3"]
+    for i in 0..doc.lines.len() {
+        let ln = doc.lines[i]
+        assert(ln.kind == kinds[i])
+            assert(doc.text[ln.plain_off..ln.plain_off + ln.plain_len] == plains[i].clone())
+        assert(ln.src_off.to_u64() + ln.src_len.to_u64() <= doc.patch.len())
+    }
+    assert(doc.lines[4].old_no == 1u64 && doc.lines[4].new_no == 1u64)
+    assert(doc.lines[5].old_no == 2u64 && doc.lines[5].new_no == 0u64)
+    assert(doc.lines[6].old_no == 0u64 && doc.lines[6].new_no == 2u64)
+    assert(doc.lines[8].old_no == 3u64 && doc.lines[8].new_no == 4u64)
+    // raw fallback
+    let raw = diff_parse("just text\nsecond line\n", 0u64)
+    assert(raw.raw && raw.hunks.len() == 0u64 && raw.lines.len() == 2u64)
+    // truncation cap
+    let big = "@@ -1,11 +1,11 @@\n"
+    for i in 0..10u64 { big.push(" line${i}\n") }
+    let cut = diff_parse(big, 4u64)
+    assert(cut.truncated_lines > 0u64)
+    assert(cut.lines.len() == 5u64) // 4 emitted + marker
+    let marker = cut.lines[4]
+    assert(marker.kind == DIFF_META)
+    assert(cut.text[marker.plain_off..marker.plain_off + marker.plain_len] == DIFF_TRUNCATED_TEXT)
+}
+
+// ----------------------------------------------------------------------------
+// UiTextLayout
+// ----------------------------------------------------------------------------
+
+test "R2P5 layout: wraps, binary-search culling, pos/quads/find skip synthetic, LRU cache" {
+    let sizing = UiTextSizing.body()
+    let lay = ui_text_layout_plain("hello world this is a long line that wraps across several rows", 80.0, sizing, ui_text_measure_approx)
+    assert(lay.lines.len() > 2u64 && lay.spans.len() > 5u64)
+    assert(lay.plain == "hello world this is a long line that wraps across several rows")
+    // Binary search matches linear scan for every line.
+    for li in 0..lay.lines.len() {
+        let y = lay.lines[li].y + lay.lines[li].h * 0.5
+        let found = ui_text_line_at(lay, y)
+        assert(found.to_u64() == li)
+    }
+    let (ra, rb) = ui_text_line_range(lay, lay.lines[0].y, lay.lines[0].y + lay.lines[0].h + 0.1)
+    assert(ra == 0u32 && rb == 2u32)
+    // pos_at inside the first word.
+    let pos = ui_text_pos_at(lay, 0.0, 2.0, ui_text_measure_approx)
+    assert(pos.valid && pos.line == 0u32 && pos.plain_off == 0u32)
+    // quads for first word never includes synthetic; find is case-insensitive.
+    let quads = ui_text_quads(lay, 0u32, 5u32, ui_text_measure_approx)
+    assert(quads.len() >= 1u64 && quads[0].w > 0.0 && quads[0].w <= lay.spans[0].w + 0.01)
+    let q = ui_text_query_fold("LONG LINE")
+    assert(q == "long line")
+    let hits = ui_text_find(lay, q, 0u32)
+    assert(hits.len() == 1u64 && hits[0].len == 9u32)
+
+    // Markdown list item: synthetic bullet marker is skipped by quads/find/pos.
+    let mdoc = md_parse("- needle\n", false)
+    let m = md_layout(mdoc, 200.0, sizing, ui_text_measure_approx)
+    assert(m.spans.len() == 2u64)
+    assert((m.spans[0].flags & UI_SPAN_SYNTHETIC) != 0u32)
+    assert((m.spans[1].flags & UI_SPAN_SYNTHETIC) == 0u32)
+    assert(m.plain == "needle")
+    assert(ui_text_find(m, "-", 0u32).len() == 0u64)
+    let found = ui_text_find(m, "needle", 0u32)
+    assert(found.len() == 1u64 && found[0].plain_off == 0u32)
+    let mq = ui_text_quads(m, 0u32, 6u32, ui_text_measure_approx)
+    assert(mq.len() == 1u64)
+    assert(mq[0].x >= m.spans[1].x - 0.01 && mq[0].x > 1.0)
+    let mp = ui_text_pos_at(m, 2.0, 2.0, ui_text_measure_approx)
+    assert(mp.valid && mp.plain_off == 0u32)
+
+    // Diff layout: synthetic gutters/signs skipped by quads and find; boxes mark add/del lines.
+    let patch = "@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n"
+    let ddoc = diff_parse(patch, 0u64)
+    let dl = diff_layout(ddoc, 260.0, sizing, ui_text_measure_approx)
+    assert(dl.lines.len() >= 4u64)
+    assert(dl.boxes.len() >= 3u64)
+    let synth = 0u64
+    for i in 0..dl.spans.len() {
+        if (dl.spans[i].flags & UI_SPAN_SYNTHETIC) != 0u32 { synth = synth + 1u64 }
+    }
+    assert(synth >= 4u64)
+    assert(dl.plain == "@@ -1,2 +1,2 @@\nold\nnew\nctx")
+    assert(ui_text_find(dl, "     + ", 0u32).len() == 0u64)
+    assert(ui_text_find(dl, "new", 0u32).len() == 1u64)
+    let start = 0u32
+    let end = 0u32
+    let hits_new = ui_text_find(dl, "new", 0u32)
+    if hits_new.len() == 1u64 { start = hits_new[0].plain_off; end = start + 3u32 }
+    let dq = ui_text_quads(dl, start, end, ui_text_measure_approx)
+    assert(dq.len() >= 1u64 && dq[0].x > 1.0)
+    // Source round-trip for diff code spans.
+    for i in 0..dl.spans.len() {
+        let sp = dl.spans[i]
+        if (sp.flags & UI_SPAN_SYNTHETIC) == 0u32 && sp.src_off != UI_NO_SRC {
+            assert(sp.src_off.to_u64() + sp.src_len.to_u64() <= patch.len())
+            assert(sp.src_len == sp.plain_len)
+        }
+    }
+    // Structured UiLayoutKey + LRU cache: touch protects from eviction, missing evicts oldest by tick.
+    let cache = UiLayoutCache.new()
+    cache.max_entries = 2u64
+    let k1 = UiLayoutKey.new(1u64, 10u64, 100.0, 1.0, 0u32, 0u32)
+    let k2 = UiLayoutKey.new(2u64, 11u64, 100.0, 1.0, 0u32, 0u32)
+    let k3 = UiLayoutKey.new(3u64, 12u64, 100.0, 1.0, 0u32, 0u32)
+    let k1b = UiLayoutKey.new(1u64, 10u64, 100.2, 1.0, 0u32, 0u32)
+    assert(k1 == k1b)
+    let l1 = ui_text_layout_plain("one", 100.0, sizing, ui_text_measure_approx)
+    let l2 = ui_text_layout_plain("two", 100.0, sizing, ui_text_measure_approx)
+    let l3 = ui_text_layout_plain("three", 100.0, sizing, ui_text_measure_approx)
+    cache.put(k1, l1)
+    cache.put(k2, l2)
+    assert(cache.get(k1) is .Some(_))
+    cache.put(k3, l3)
+    assert(cache.get(k2) is .None)
+    assert(cache.get(k1) is .Some(_) && cache.get(k3) is .Some(_))
+    assert(cache.hits == 3u64 && cache.misses == 1u64 && cache.evictions == 1u64)
+
+    // Markdown block key/rev reuse when only the tail block changes.
+    let src_a = "First paragraph stays.\n\nSecond paragraph v1.\n"
+    let src_b = "First paragraph stays.\n\nSecond paragraph v2 changed.\n"
+    let da = md_parse(src_a, false)
+    let db = md_parse(src_b, false)
+    let la = md_layout(da, 240.0, sizing, ui_text_measure_approx)
+    let lb = md_layout_with_prev(la, db, 240.0, sizing, ui_text_measure_approx)
+    assert(lb.blocks.len() == 2u64)
+    assert(lb.blocks[0].key == la.blocks[0].key && lb.blocks[0].rev == la.blocks[0].rev)
+    assert(lb.blocks[1].key != la.blocks[1].key && lb.blocks[1].rev != la.blocks[1].rev)
+}
+
+test "R2P5 layout: stream reuses committed blocks across appends" {
+    let sizing = UiTextSizing.body()
+    let st = UiMdStreamState.new(240.0, sizing)
+    let s1 = "First committed paragraph with enough words to wrap across two lines.\n\nTail one"
+    let l1 = md_stream_update(mut st, s1, ui_text_measure_approx)
+    assert(l1.blocks.len() >= 2u64)
+    let key0 = l1.blocks[0].key
+    let rev0 = l1.blocks[0].rev
+    let s2 = "First committed paragraph with enough words to wrap across two lines.\n\nTail one plus more"
+    let l2 = md_stream_update(mut st, s2, ui_text_measure_approx)
+    assert(l2.blocks.len() >= 2u64)
+    assert(l2.blocks[0].key == key0 && l2.blocks[0].rev == rev0)
+    // The same source returns the cached layout immediately.
+    let l2b = md_stream_update(mut st, s2, ui_text_measure_approx)
+    assert(l2b.h == l2.h && l2b.plain == l2.plain)
+}
+
+test "R2P5 native timing: 12k stream and unchanged 160-item frame" {
+    provide { std.sys.Host } {
+    let sizing = UiTextSizing.body()
+    // Build a ~12k char stream with 60 paragraphs (each ~200 chars), separated by blank lines.
+    let para = "The quick brown fox jumps over the lazy dog while amber light warms the quiet metal desk and keeps every word crisp and readable."
+    let base = ""
+    for i in 0..60u64 {
+        if i > 0u64 { base.push("\n\n") }
+        base.push("P${i} ")
+        base.push(para)
+    }
+    while base.len() < 12000u64 { base.push(" "); base.push(para) }
+    let st = UiMdStreamState.new(420.0, sizing)
+    let _ = md_stream_update(mut st, base, ui_text_measure_approx)
+    // Warm the layout once (same source is an instant cache hit).
+    let warm0 = std.perf.now_ns()
+    let _ = md_stream_update(mut st, base, ui_text_measure_approx)
+    let warm1 = std.perf.now_ns()
+    let unchanged_ms = (warm1 - warm0).to_f64() / 1000000.0
+    assert(unchanged_ms < 2.5)
+    // Append sentences to the tail over several streaming frames; average per frame.
+    let src = base
+    let frames = 0u64
+    let total_ns = 0u64
+    for step in 0..20u64 {
+        src.push(" streamed tail word${step}.")
+        let t0 = std.perf.now_ns()
+        let lay = md_stream_update(mut st, src, ui_text_measure_approx)
+        let t1 = std.perf.now_ns()
+        total_ns = total_ns + (t1 - t0)
+        frames = frames + 1u64
+        assert(lay.plain.len() > 12000u64)
+    }
+    let avg_ms = total_ns.to_f64() / (frames.to_f64() * 1000000.0)
+    assert(avg_ms <= 2.5)
+
+    // Unchanged 160-item frame: cached layout lookups + binary-search culling.
+    let cache = UiLayoutCache.new()
+    cache.max_entries = 200u64
+    let keys: Vec<UiLayoutKey> = Vec.with_capacity(160u64)
+    for i in 0..160u64 {
+        let k = UiLayoutKey.new(i + 1u64, 1u64, 320.0, 1.0, 0u32, 0u32)
+        let l = ui_text_layout_plain("item ${i} unchanged cached layout row", 320.0, sizing, ui_text_measure_approx)
+        cache.put(k, l)
+        keys.push(k)
+    }
+    let tick0 = std.perf.now_ns()
+    let (f, e) = ui_text_line_range(cache.entries[0].layout, 0.0, 400.0)
+    let visible = e - f
+    for i in 0..160u64 {
+        if cache.find(keys[i]) is .Some(idx) {
+            let (a, z) = ui_text_line_range(cache.entries[idx].layout, 0.0, 400.0)
+            visible = visible + (z - a)
+        }
+    }
+    let tick1 = std.perf.now_ns()
+    let tick_ms = (tick1 - tick0).to_f64() / 1000000.0
+    assert(visible > 160u64)
+    assert(tick_ms <= 1.0)
+    std.sys.Stdio.eprintln("R2P5_METRIC rich_unchanged_cache_ms=${unchanged_ms} rich_stream_avg_ms=${avg_ms} rich_frame160_ms=${tick_ms}")
+    }
+}

@@ -40,7 +40,26 @@ pub struct UiMenuOptionPlan {
     pub disabled: bool
     pub destructive: bool
     pub is_separator: bool
+    /// Non-empty when the option belongs to a grouped submenu with this title.
+    pub submenu: str = ""
 }
+
+/// A menu declared by a drawn canvas button (`CanvasScope.menu_button`).
+@derive(Eq)
+pub struct UiMenuAnchor {
+    pub id: str
+    /// Canvas-local rect of the drawn button.
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub label: str
+    pub options: Vec<UiMenuOptionPlan>
+    /// Set when this frame's click hit the drawn button; renderers open the native menu at the rect.
+    pub open_now: bool = false
+}
+
+pub fn UiMenuAnchor.rect(a: UiMenuAnchor) -> Rect { Rect.new(a.x, a.y, a.w, a.h) }
 
 @derive(Eq)
 pub struct UiToolbarItemPlan {
@@ -253,6 +272,33 @@ pub struct UiRowButtonPlan {
     pub disabled: bool
 }
 
+/// Public options for multiline text areas (`Section.text_area_ex` / `Section.text_area_submit`).
+@derive(Eq)
+pub struct TextAreaOptions {
+    /// Plain/code mode: no background, disables smart quotes, dashes, text replacement and autocorrect.
+    pub plain: bool = false
+    pub return_key: u32 = RET_DEFAULT
+    /// Return submits instead of inserting a newline.
+    pub return_sends: bool = false
+    /// Option+Return on the Mac / Shift+Return on iOS sends an alternate submit.
+    pub alternate_return: bool = false
+    /// File and image drops/paste become file-drop events instead of inserting text.
+    pub accepts_files: bool = false
+    /// `0.0` keeps the platform default (13 pt on the Mac, 17 pt on iOS).
+    pub font_size: f32 = 0.0
+}
+
+pub fn TextAreaOptions.new() -> TextAreaOptions {
+    TextAreaOptions {
+        plain: false,
+        return_key: RET_DEFAULT,
+        return_sends: false,
+        alternate_return: false,
+        accepts_files: false,
+        font_size: 0.0,
+    }
+}
+
 @derive(Eq)
 pub struct UiControlPlan {
     pub kind: u32
@@ -283,6 +329,8 @@ pub struct UiControlPlan {
     pub canvas_cmds: Vec<UiCanvasDraw>
     pub edit_rev: u32
     pub buttons: Vec<UiRowButtonPlan>
+    pub text_options: TextAreaOptions = TextAreaOptions.new()
+    pub menus: Vec<UiMenuAnchor> = Vec.new()
 }
 
 @derive(Eq)
@@ -839,6 +887,76 @@ pub struct UiDestinationPlan {
     pub has_detail: bool
     pub detail_page: UiPagePlan
     pub pushed_pages: Vec<UiPagePlan>
+    /// Sidebar row right-click menu (see `Destination.context_action` / `Destination.context_menu`).
+    pub context_actions: Vec<UiMenuOptionPlan> = Vec.new()
+    /// Whether the inspector should be revealed when this destination is active.
+    pub reveal_detail: bool = true
+    /// Minimum width requested for the inspector pane, 0 for the default.
+    pub detail_min_w: f32 = 0.0
+    /// Shimmering working indicator (sidebar on the Mac, tab fallback on iOS).
+    pub working: bool = false
+}
+
+pub fn UiDestinationPlan.empty() -> UiDestinationPlan {
+    UiDestinationPlan {
+        id: "",
+        label: "",
+        symbol: "",
+        image_path: "",
+        image_tex_id: 0u32,
+        count: 0u32,
+        badge: 0u32,
+        sidebar_only: false,
+        ios_only: false,
+        root_page: UiPagePlan.new("", ""),
+        has_detail: false,
+        detail_page: UiPagePlan.new("", ""),
+        pushed_pages: Vec.new(),
+        context_actions: Vec.new(),
+        reveal_detail: true,
+        detail_min_w: 0.0,
+        working: false,
+    }
+}
+
+/// Smallest width kept for the page beside the sidebar and inspector on the Mac.
+pub const UI_MAC_CONTENT_MIN_W: f32 = 380.0
+/// Default minimum inspector width when `detail_min_width` is not set.
+pub const UI_MAC_INSPECTOR_DEFAULT_MIN_W: f32 = 240.0
+/// Largest inspector width the Mac split controller will allow.
+pub const UI_MAC_INSPECTOR_MAX_W: f32 = 760.0
+
+/// Computed inspector pane bounds for the Mac.
+@derive(Eq)
+pub struct UiInspectorLimits {
+    pub min_w: f32
+    pub max_w: f32
+    pub content_min_w: f32
+    pub sidebar_w: f32
+    pub available_w: f32
+}
+
+/// Computes the Mac inspector min/max bounds from the live sidebar width, keeping the page at least
+/// `content_min_w` (never below `UI_MAC_CONTENT_MIN_W`) when the window has room, and always clamping
+/// `min_w <= max_w` (so a large `detail_min_width` can never invert the split view constraints).
+pub fn ui_mac_inspector_limits(win_w: f32, sidebar_w: f32, content_min_w: f32, detail_min_w: f32) -> UiInspectorLimits {
+    let content_min = if content_min_w >= 380.0 { content_min_w } else { UI_MAC_CONTENT_MIN_W }
+    let sidebar = if sidebar_w > 0.5 { sidebar_w } else { 0.0 }
+    let avail0 = win_w - sidebar - content_min
+    let available = if avail0 > 0.0 { avail0 } else { 0.0 }
+    let max_by_window = if available > UI_MAC_INSPECTOR_MAX_W { UI_MAC_INSPECTOR_MAX_W } else { available }
+    let want_min = if detail_min_w > 1.0 { detail_min_w } else { UI_MAC_INSPECTOR_DEFAULT_MIN_W }
+    let min_w = if want_min < max_by_window { want_min } else { max_by_window }
+    let max_w = if max_by_window >= min_w { max_by_window } else { min_w }
+    UiInspectorLimits { min_w, max_w, content_min_w: content_min, sidebar_w: sidebar, available_w: available }
+}
+
+/// Pure transition for `Destination.reveal_detail`: opens the inspector on first appearance, on a
+/// destination switch, and when a hidden destination turns reveal back on, without fighting a manual close.
+pub fn ui_detail_reveal_should_open(prev_in: str, prev_reveal: bool, id: str, reveal: bool, has_detail: bool, visible: bool) -> bool {
+    if !has_detail || !reveal || visible { return false }
+    if prev_in != id { return true }
+    !prev_reveal
 }
 
 @derive(Eq)

@@ -1,0 +1,321 @@
+/// Round 2 Prototype R2-P4: Pi Desk PR 1 general UI primitives (Mac + pure UIKit iOS).
+namespace bloodkit
+
+test "pidesk pr1 submenu options build nested context menu flags with internal separators" {
+    let m = Menu<str> {
+        options: Vec.new(),
+        menu_action_id: 0u32,
+        consumed: false,
+        emitted: Vec.new(),
+        prefix: "test::menu",
+    }
+    m.option("Top", false, "top")
+    m.submenu_option("Models", "Fast", true, "fast")
+    m.separator()
+    m.submenu_option_ex("Models", "Deep", "brain", false, false, false, "deep")
+    m.separator()
+    m.option("Bottom", false, "bottom")
+    assert(m.options.len() == 6u64)
+    assert(m.options[0].submenu == "" && m.options[1].submenu == "Models")
+    // A separator after a grouped option stays inside that child menu.
+    assert(m.options[2].is_separator && m.options[2].submenu == "Models")
+    assert(m.options[3].submenu == "Models" && m.options[3].symbol == "brain")
+    assert(m.options[4].is_separator && m.options[4].submenu == "Models")
+    assert(m.options[5].submenu == "" && !m.options[5].is_separator)
+
+    let mb = ui_build_menu_builder(m.options.view_of())
+    // [top, submenu_begin, fast, separator, deep, separator, submenu_end, bottom]
+    assert(mb.items.len() == 8u64)
+    assert((mb.items[0].flags & CTX_MENU_FLAG_SUBMENU_BEGIN) == 0u32)
+    assert((mb.items[1].flags & CTX_MENU_FLAG_SUBMENU_BEGIN) != 0u32)
+    assert((mb.items[2].flags & CTX_MENU_FLAG_CHECKED) != 0u32)
+    assert((mb.items[3].flags & CTX_MENU_FLAG_SEPARATOR) != 0u32)
+    assert(mb.items[4].item_id == m.options[3].item_id)
+    assert((mb.items[5].flags & CTX_MENU_FLAG_SEPARATOR) != 0u32)
+    assert((mb.items[6].flags & CTX_MENU_FLAG_SUBMENU_END) != 0u32)
+    assert(mb.items[7].item_id == m.options[5].item_id)
+}
+
+test "pidesk pr1 canvas menu_button records plan anchor, opens on click and emits option" {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    let app = App<str>.new(inp)
+    pidesk_draw_canvas_menu(mut app)
+    assert(app.plan.destinations.len() == 1u64)
+    let root = app.plan.destinations[0].root_page
+    let c0 = root.form_sections[0].controls[0]
+    assert(c0.kind == UI_CTRL_CANVAS && c0.menus.len() == 1u64)
+    let anchor = c0.menus[0]
+    assert(anchor.id.ends_with("::mb::more") && anchor.label == "More" && anchor.options.len() == 2u64)
+    assert(!anchor.open_now)
+
+    // Clicking the drawn button sets open_now and still yields the anchor.
+    let inp2 = UiFrameInputs.empty()
+    inp2.platform = PLATFORM_MACOS
+    inp2.clicked_id = anchor.id.clone()
+    let app2 = App<str>.new(inp2)
+    pidesk_draw_canvas_menu(mut app2)
+    let anchor2 = app2.plan.destinations[0].root_page.form_sections[0].controls[0].menus[0]
+    assert(anchor2.open_now)
+
+    // Choosing a menu option feeds menu_action_id through the Menu builder.
+    let inp3 = UiFrameInputs.empty()
+    inp3.platform = PLATFORM_MACOS
+    inp3.menu_action_id = anchor.options[1].item_id
+    let app3 = App<str>.new(inp3)
+    pidesk_draw_canvas_menu(mut app3)
+    assert(app3.emitted.len() == 1u64 && app3.emitted[0] == "picked")
+}
+
+priv fn pidesk_draw_canvas_menu(mut app: App<str>) {
+    app.destination("home", "Home", "house") { d =>
+        d.form { f =>
+            f.section("Draw") { s =>
+                s.canvas("cv", 60.0, "Canvas") { cv =>
+                    cv.menu_button("more", Rect.new(4.0, 4.0, 28.0, 28.0), "More") { m =>
+                        m.option("Copy", false, "copy")
+                        m.option("Picked", false, "picked")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "pidesk pr1 destination context actions work for inactive destinations" {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    let app = App<str>.new(inp)
+    let home = "home"
+    app.active_destination(mut home)
+    pidesk_dest_context_draw(mut app)
+    assert(app.plan.destinations.len() == 2u64)
+    assert(app.plan.destinations[1].context_actions.len() == 2u64)
+    let action_id = app.plan.destinations[1].context_actions[0].item_id
+    let menu_id = app.plan.destinations[1].context_actions[1].item_id
+    assert(action_id != 0u32 && menu_id != 0u32 && action_id != menu_id)
+
+    // The second destination is inactive; its sidebar menu action must still fire.
+    let inp2 = UiFrameInputs.empty()
+    inp2.platform = PLATFORM_MACOS
+    inp2.menu_action_id = action_id
+    let app2 = App<str>.new(inp2)
+    let home2 = "home"
+    app2.active_destination(mut home2)
+    pidesk_dest_context_draw(mut app2)
+    assert(app2.emitted.len() == 1u64 && app2.emitted[0] == "archive")
+
+    let inp3 = UiFrameInputs.empty()
+    inp3.platform = PLATFORM_MACOS
+    inp3.menu_action_id = menu_id
+    let app3 = App<str>.new(inp3)
+    let home3 = "home"
+    app3.active_destination(mut home3)
+    pidesk_dest_context_draw(mut app3)
+    assert(app3.emitted.len() == 1u64 && app3.emitted[0] == "pin")
+
+    // The full menu builder keeps submenu grouping on sidebar rows too.
+    let mb = ui_build_menu_builder(app.plan.destinations[1].context_actions.view_of())
+    assert(mb.items.len() == 4u64)
+    assert(mb.items[0].item_id == action_id)
+    assert((mb.items[1].flags & CTX_MENU_FLAG_SUBMENU_BEGIN) != 0u32)
+    assert((mb.items[2].flags & CTX_MENU_FLAG_CHECKED) != 0u32)
+    assert((mb.items[3].flags & CTX_MENU_FLAG_SUBMENU_END) != 0u32)
+    assert(app.plan.destinations[1].working)
+}
+
+priv fn pidesk_dest_context_draw(mut app: App<str>) {
+    app.destination("home", "Home", "house") { d => d.form { f => f.section("") { s => s.text("Home") } } }
+    app.destination("archive", "Archive", "archivebox") { d =>
+        d.working(true)
+        d.context_action("Archive", "archivebox", "archive")
+        d.context_menu { m =>
+            m.submenu_option("Pin", "Pinned", true, "pin")
+        }
+        d.form { f => f.section("") { s => s.text("Archive") } }
+    }
+}
+
+test "pidesk pr1 inspector limits hold min<=max and content_min_w=380 across widths and sidebar states" {
+    provide { std.sys.Host, BkHost } {
+    let widths: [f32; 6] = [600.0, 800.0, 1000.0, 1280.0, 1440.0, 1920.0]
+    let sidebars: [f32; 3] = [220.0, 0.0, 0.0] // open, collapsed, absent
+    let states: [str; 3] = ["open", "collapsed", "absent"]
+    let rooms: [f32; 3] = [0.0, 460.0, 900.0]
+    let cases: u64 = 0u64
+    let ok_count: u64 = 0u64
+    for wi in 0..6 {
+        for si in 0..3 {
+            let lim0 = ui_mac_inspector_limits(widths[wi], sidebars[si], 280.0, 0.0)
+            let lim2 = ui_mac_inspector_limits(widths[wi], sidebars[si], 280.0, 460.0)
+            let lim9 = ui_mac_inspector_limits(widths[wi], sidebars[si], 280.0, 900.0)
+            if lim0.min_w <= lim0.max_w && lim2.min_w <= lim2.max_w && lim9.min_w <= lim9.max_w && lim0.content_min_w == 380.0 { ok_count = ok_count + 1u64 }
+            std.sys.Stdio.eprintln("PIDEK_METRICS detail w=${widths[wi]} sidebar=${states[si]} min=${lim0.min_w} max=${lim0.max_w} content_min=${lim0.content_min_w} room460_min=${lim2.min_w} room900_max=${lim9.max_w}")
+        }
+    }
+    for w in widths {
+        for sb in sidebars {
+            for room in rooms {
+                let lim = ui_mac_inspector_limits(w, sb, 280.0, room)
+                assert(lim.min_w <= lim.max_w + 0.001)
+                assert(lim.content_min_w == 380.0)
+                assert(lim.sidebar_w == sb)
+                // Requested room can never invert the split constraints even above 760.
+                if room > 760.0 { assert(lim.max_w <= 760.0 && lim.min_w <= 760.0) }
+                cases = cases + 1u64
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("PIDEK_METRICS detail_summary cases=${cases} width_state_ok=${ok_count}/18")
+    assert(cases == 54u64 && ok_count == 18u64)
+    // Live sidebar width shifts the available inspector room.
+    let a = ui_mac_inspector_limits(1280.0, 220.0, 380.0, 0.0)
+    let b = ui_mac_inspector_limits(1280.0, 0.0, 380.0, 0.0)
+    assert(b.available_w - a.available_w == 220.0)
+    assert(a.available_w == 1280.0 - 220.0 - 380.0)
+    // content_min_w below 380 is raised to 380.
+    let c = ui_mac_inspector_limits(1000.0, 220.0, 240.0, 0.0)
+    assert(c.content_min_w == 380.0)
+    }
+}
+
+test "pidesk pr1 detail reveal opens on frame 1 and destination switch without swallowing" {
+    assert(ui_detail_reveal_should_open("", false, "a", true, true, false))
+    assert(ui_detail_reveal_should_open("a", true, "b", true, true, false))
+    assert(ui_detail_reveal_should_open("a", false, "a", true, true, false))
+    // Already visible: no fight with a manual close.
+    assert(!ui_detail_reveal_should_open("a", true, "a", true, true, true))
+    assert(!ui_detail_reveal_should_open("a", true, "a", false, true, false))
+    assert(!ui_detail_reveal_should_open("a", true, "a", true, false, false))
+
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    let app = App<str>.new(inp)
+    let aa = "a"
+    app.active_destination(mut aa)
+    app.destination("a", "A", "a") { d =>
+        d.reveal_detail(true)
+        d.detail_min_width(460.0)
+        d.detail("info", "Info") { p => p.form { f => f.section("") { s => s.text("Detail") } } }
+        d.form { f => f.section("") { s => s.text("A") } }
+    }
+    let plan = app.plan.destinations[0]
+    assert(plan.reveal_detail && plan.detail_min_w == 460.0 && plan.has_detail)
+}
+
+test "pidesk pr1 text area options reach the plan and alternate bit never collides with RET_GOOGLE" {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    let app = App<str>.new(inp)
+    let text_a = ""
+    let text_b = ""
+    app.destination("home", "Home", "house") { d =>
+        d.form { f =>
+            f.section("Compose") { s =>
+                let opts = TextAreaOptions.new()
+                opts.plain = true
+                opts.return_sends = true
+                opts.alternate_return = true
+                opts.accepts_files = true
+                opts.font_size = 15.0
+                s.text_area_ex("draft", "Draft", mut text_a, 120.0, opts)
+                s.text_area_submit("send", "Send", mut text_b, 96.0, TextAreaOptions.new(), "sent")
+            }
+        }
+    }
+    let controls = app.plan.destinations[0].root_page.form_sections[0].controls
+    assert(controls.len() == 2u64)
+    assert(controls[0].kind == UI_CTRL_TEXT_AREA && controls[0].text_options.plain && controls[0].text_options.return_sends)
+    assert(controls[0].text_options.alternate_return && controls[0].text_options.accepts_files && controls[0].text_options.font_size == 15.0)
+    assert(controls[1].text_options.return_sends && !controls[1].text_options.plain)
+
+    // RET_GOOGLE = 2 in ev.b must produce zero alternate flags.
+    let ev = Event.zero()
+    ev.kind = EV_NATIVE_TEXT_SUBMITTED
+    ev.b = 2u32
+    assert(ui_native_text_event_flags(ev) == 0u32)
+    ev.b = 1u32
+    assert(ui_native_text_event_flags(ev) == 0u32)
+    ev.b = BK_EVTEXT_FLAG_ALTERNATE
+    assert(ui_native_text_event_flags(ev) == UI_TEXT_EV_FLAG_ALTERNATE)
+    // Only a submitted event can carry it.
+    ev.kind = EV_NATIVE_TEXT_CHANGED
+    assert(ui_native_text_event_flags(ev) == 0u32)
+}
+
+test "pidesk pr1 text area submit emits on submit and carries edit revision" {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    inp.text_evs.push(UiTextInputEv {
+        id_hash: fnv1a_u32("send"), surface_id: 0u32, text: "hello", submitted: true, edit_rev: 7u32, flags: UI_TEXT_EV_FLAG_ALTERNATE,
+    })
+    let app = App<str>.new(inp)
+    let content = "initial"
+    app.destination("home", "Home", "house") { d =>
+        d.form { f => f.section("") { s => s.text_area_submit("send", "Send", mut content, 120.0, TextAreaOptions.new(), "submitted") } }
+    }
+    assert(content == "hello")
+    assert(app.emitted.len() == 1u64 && app.emitted[0] == "submitted")
+    assert(app.plan.destinations[0].root_page.form_sections[0].controls[0].edit_rev == 7u32)
+}
+
+test "pidesk pr1 picture paths pack is length-prefixed and keeps newline filenames whole" {
+    let paths: Vec<str> = Vec.new()
+    paths.push("/tmp/a\nb.png")
+    paths.push("/tmp/c.png")
+    let buf = ui_picture_paths_pack(paths.view_of())
+    assert(buf.len() == 34u64)
+    assert(buf[0] == 2u8 && buf[1] == 0u8 && buf[2] == 0u8 && buf[3] == 0u8)
+    assert(buf[4] == 12u8 && buf[5] == 0u8 && buf[6] == 0u8 && buf[7] == 0u8)
+    assert(buf[8u64 + 6u64] == 10u8) // embedded '\n' is data, not a delimiter
+    assert(buf[20] == 10u8 && buf[21] == 0u8 && buf[22] == 0u8 && buf[23] == 0u8)
+    let empty: Vec<str> = Vec.new()
+    let eb = ui_picture_paths_pack(empty.view_of())
+    assert(eb.len() == 4u64 && eb[0] == 0u8)
+    let parsed = ui_parse_dropped_paths([65u8, 0u8, 66u8, 67u8], 4u32)
+    assert(parsed.len() == 2u64 && parsed[1] == "BC")
+}
+
+test "pidesk pr1 pulse grid uses an explicit kind and platform symbol fallback" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Pulse", 320.0, 200.0))
+        defer { window_destroy(win) }
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 320.0, 200.0, 2.0, false, 0.0, win.prefs)
+        ctx.use_native_mac_controls = true
+        assert(ctx_add_native_pulse_grid(mut ctx, "work_mac", LAYER_BASE_CHROME, Rect.new(10.0, 10.0, 16.0, 16.0), "Working"))
+        assert(ctx.native_controls_pending.len() == 1u64)
+        assert(ctx.native_controls_pending[0].kind == NCTL_KIND_PULSE_GRID)
+        assert(ctx.native_controls_pending[0].a11y_label == "Working")
+        ctx_resolve_native_control_layout(mut ctx)
+        assert(ctx.native_controls.len() == 1u64 && ctx.native_controls[0].kind == NCTL_KIND_PULSE_GRID)
+        assert((ctx.native_controls[0].flags & NCTL_OCCLUDED) == 0u32)
+
+        ctx_begin_frame(mut ctx, win.handle, 393.0, 852.0, 3.0, true, 0.0, win.prefs)
+        ctx.is_ios_platform = true
+        assert(ctx_add_native_pulse_grid(mut ctx, "work_ios", LAYER_BASE_CHROME, Rect.new(10.0, 10.0, 20.0, 20.0), "Attaching"))
+        ctx_resolve_native_control_layout(mut ctx)
+        assert(ctx.native_controls.len() == 1u64 && ctx.native_controls[0].kind == NCTL_KIND_PULSE_GRID)
+        assert(ctx.native_controls[0].w == 20.0)
+    }
+    assert(SIDEBAR_WORKING_SYMBOL == "bk.working")
+    assert(ui_platform_symbol(SIDEBAR_WORKING_SYMBOL, true) != "bk.working")
+    assert(ui_platform_symbol(SIDEBAR_WORKING_SYMBOL, true).len() > 0u64)
+    assert(ui_platform_symbol(SIDEBAR_WORKING_SYMBOL, false) == "bk.working")
+}
+
+test "pidesk pr1 italic style is a distinct font style id and measures differently" {
+    assert(FONT_STYLE_ITALIC == 3u32 && FONT_ITALIC == FONT_STYLE_ITALIC)
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Italic", 400.0, 200.0))
+        defer { window_destroy(win) }
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 400.0, 200.0, 2.0, true, 0.0, win.prefs)
+        let w0 = ctx_measure_text_style(mut ctx, "Hamburgefonstiv 123", 24.0, 400u32, FONT_PROPORTIONAL).w
+        let w1 = ctx_measure_text_style(mut ctx, "Hamburgefonstiv 123", 24.0, 400u32, FONT_MONO).w
+        let w2 = ctx_measure_text_style(mut ctx, "Hamburgefonstiv 123", 24.0, 400u32, FONT_TABULAR).w
+        let w3 = ctx_measure_text_style(mut ctx, "Hamburgefonstiv 123", 24.0, 400u32, FONT_STYLE_ITALIC).w
+        assert(w0 > 1.0 && w1 > w0 * 1.2 && w3 > 1.0)
+        assert((w0 - w2).abs() > 0.01 || (w0 - w3).abs() > 0.01)
+    }
+}

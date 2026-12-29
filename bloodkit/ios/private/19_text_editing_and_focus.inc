@@ -72,7 +72,7 @@
                 BkEvent ev = {0};
                 ev.kind = BK_EV_NATIVE_TEXT_SUBMITTED;
                 ev.a = entry.fieldId;
-                ev.b = entry.lastReturnKeyType;
+                ev.b = 1u; // normal Return submit; alternate uses BK_EVTEXT_FLAG_ALTERNATE
                 ev.c = entry.nativeRev;
                 ev.d = self.bkSurfaceId;
                 if (bk_ring_set_field_text(slot, &ev, txt)) {
@@ -94,6 +94,79 @@
         [self requestDisplayLinkWake:YES];
     }
     return NO;
+}
+
+// Multiline Return: when `return_sends` is on, Return submits instead of inserting a newline.
+- (BOOL)textView:(UITextView *)textView shouldChangeTextInRange:(NSRange)range replacementText:(NSString *)text {
+    if (![textView isKindOfClass:[BKIOSHostedTextView class]]) return YES;
+    BKIOSHostedTextView *tv = (BKIOSHostedTextView *)textView;
+    if (!tv.bkReturnSends) return YES;
+    if (tv.markedTextRange != nil) return YES;
+    if (![text isEqualToString:@"\n"] && ![text isEqualToString:@"\r"]) return YES;
+    BKIOSHostedTextEntry *entry = _hostedTextFields[@(tv.bkFieldId)];
+    if (!entry || !entry.returnSends) return YES;
+    [self bkSubmitHostedTextView:tv alternate:NO];
+    return NO;
+}
+
+- (void)bkSubmitHostedTextView:(BKIOSHostedTextView *)tv alternate:(BOOL)alternate {
+    if (!tv) return;
+    BKIOSHostedTextEntry *entry = _hostedTextFields[@(tv.bkFieldId)];
+    if (!entry) return;
+    if (tv.markedTextRange != nil) return;
+    NSString *txt = entry.currentText;
+    entry.lastNativeText = txt;
+    if (entry.nativeRev == 0u) entry.nativeRev = bk_next_text_rev();
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (slot) {
+        BkEvent ev = {0};
+        ev.kind = BK_EV_NATIVE_TEXT_SUBMITTED;
+        ev.a = entry.fieldId;
+        ev.b = alternate ? BK_EVTEXT_FLAG_ALTERNATE : 1u;
+        ev.c = entry.nativeRev;
+        ev.d = self.bkSurfaceId;
+        if (bk_ring_set_field_text(slot, &ev, txt)) {
+            entry.dirtySubmitted = YES;
+            bk_slot_push_event(slot, ev);
+        }
+    }
+    [self requestDisplayLinkWake:YES];
+}
+
+- (BOOL)bkAcceptsFilesForField:(uint32_t)fieldId {
+    BKIOSHostedTextEntry *entry = _hostedTextFields[@(fieldId)];
+    return entry ? entry.acceptsFiles : NO;
+}
+
+- (void)bkQueuePastedPaths:(NSArray<NSString *> *)paths {
+    if (!paths || paths.count == 0u) return;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    uint64_t wh = slot ? slot->handle : self.bkHandle;
+    bk_ios_queue_dropped_paths(wh, paths);
+}
+
+- (void)bkHandlePastedPaths:(NSArray<NSString *> *)paths field:(uint32_t)fieldId {
+    (void)fieldId;
+    [self bkQueuePastedPaths:paths];
+}
+
+- (void)bkHandlePastedImageData:(NSData *)data suggestedName:(NSString *)name field:(uint32_t)fieldId {
+    (void)name; (void)fieldId;
+    if (data.length == 0u) return;
+    UIImage *img = [UIImage imageWithData:data];
+    NSData *png = img ? UIImagePNGRepresentation(img) : data;
+    if (png.length == 0u) return;
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"bk-ios-paste-%@", NSUUID.UUID.UUIDString]];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return;
+    NSString *path = [dir stringByAppendingPathComponent:@"Pasted image.png"];
+    if (![png writeToFile:path atomically:YES]) {
+        [fm removeItemAtPath:dir error:nil];
+        return;
+    }
+    bk_ios_track_paste_temp_dir(dir);
+    [self bkQueuePastedPaths:@[path]];
 }
 
 - (void)textViewDidBeginEditing:(UITextView *)textView {
@@ -178,6 +251,10 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
         BOOL isLight = (f->flags & BK_NTF_LIGHT_MODE) != 0;
         BOOL forceText = (f->flags & BK_NTF_FORCE_TEXT) != 0;
         BOOL flagOccluded = (f->flags & BK_NTF_OCCLUDED) != 0;
+        BOOL codeMode = (f->flags & BK_NTF_CODE) != 0u;
+        BOOL returnSends = (f->flags & BK_NTF_RETURN_SENDS) != 0u;
+        BOOL alternateReturn = (f->flags & BK_NTF_ALTERNATE_RETURN) != 0u;
+        BOOL acceptsFiles = (f->flags & BK_NTF_ACCEPTS_FILES) != 0u;
 
         NSString *appText = bk_slice_nsstring(strings, stringsLen, f->text_off, f->text_len);
         NSString *phText = bk_slice_nsstring(strings, stringsLen, f->ph_off, f->ph_len);
@@ -201,6 +278,11 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
                 BKIOSHostedTextView *tv = [[BKIOSHostedTextView alloc] initWithFrame:CGRectZero];
                 tv.bkFieldId = f->field_id;
                 tv.delegate = self;
+                entry.pasteDelegate = [[BKIOSHostedTextPasteDelegate alloc] init];
+                entry.pasteDelegate.handler = (id<BKIOSHostedPasteHandler>)self;
+                entry.pasteDelegate.fieldId = f->field_id;
+                tv.pasteDelegate = entry.pasteDelegate;
+                tv.bkSubmitDelegate = (id<BKIOSHostedTextSubmitDelegate>)self;
                 entry.textView = tv;
                 [entry.wrapper addSubview:tv];
             } else {
@@ -334,8 +416,12 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
                 tv.keyboardType = kbType;
                 tv.returnKeyType = retType;
                 tv.textContentType = ct;
-                tv.autocorrectionType = ac;
+                tv.autocorrectionType = codeMode ? UITextAutocorrectionTypeNo : ac;
                 tv.autocapitalizationType = cap;
+                tv.smartQuotesType = codeMode ? UITextSmartQuotesTypeNo : UITextSmartQuotesTypeDefault;
+                tv.smartDashesType = codeMode ? UITextSmartDashesTypeNo : UITextSmartDashesTypeDefault;
+                tv.smartInsertDeleteType = codeMode ? UITextSmartInsertDeleteTypeNo : UITextSmartInsertDeleteTypeDefault;
+                tv.spellCheckingType = codeMode ? UITextSpellCheckingTypeNo : UITextSpellCheckingTypeDefault;
                 if (tv.secureTextEntry != wantSecure) tv.secureTextEntry = wantSecure;
                 tv.editable = !wantDisabled;
                 tv.bkPlaceholderLabel.text = phText;
@@ -380,6 +466,22 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
             }
         }
 
+        entry.returnSends = returnSends;
+        entry.alternateReturn = alternateReturn;
+        entry.acceptsFiles = acceptsFiles;
+        entry.codeMode = codeMode;
+        if (wantMulti) {
+            BKIOSHostedTextView *tv = entry.textView;
+            tv.bkReturnSends = returnSends;
+            tv.bkAlternateReturn = alternateReturn;
+            tv.bkAcceptsFiles = acceptsFiles;
+            tv.bkSubmitDelegate = (id<BKIOSHostedTextSubmitDelegate>)self;
+            if (entry.pasteDelegate) {
+                entry.pasteDelegate.handler = (id<BKIOSHostedPasteHandler>)self;
+                entry.pasteDelegate.fieldId = f->field_id;
+                if (tv.pasteDelegate != entry.pasteDelegate) tv.pasteDelegate = entry.pasteDelegate;
+            }
+        }
         // Revision-checked sync from Blood -> UIKit:
         // - Stale app frames (appRev != entry.nativeRev) are echoes of earlier keystrokes and NEVER overwrite newer typing.
         // - Genuine app changes built on the latest native edit (appRev == entry.nativeRev, e.g. uppercase, reject char, clear on submit) win immediately!

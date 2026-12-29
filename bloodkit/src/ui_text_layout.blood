@@ -1,0 +1,918 @@
+// Source-addressable rich text layout kernel (pure: measurement is a callback).
+namespace bloodkit
+
+pub const UI_SPAN_SYNTHETIC: u32 = 1u32
+pub const UI_SPAN_BOLD: u32 = 2u32
+pub const UI_SPAN_ITALIC: u32 = 4u32
+pub const UI_SPAN_CODE: u32 = 8u32
+pub const UI_SPAN_STRIKE: u32 = 16u32
+pub const UI_SPAN_LINK: u32 = 32u32
+pub const UI_NO_SRC: u32 = 0xFFFFFFFFu32
+
+pub const UI_LINE_WRAPPED: u32 = 1u32
+pub const UI_LINE_HARD_BREAK: u32 = 2u32
+pub const UI_LINE_TRUNCATED: u32 = 4u32
+pub const UI_LINE_SYNTHETIC_ONLY: u32 = 8u32
+
+pub const UI_FONT_PROPORTIONAL: u8 = 0u8
+pub const UI_FONT_MONO: u8 = 1u8
+pub const UI_FONT_ITALIC: u8 = 2u8
+
+pub const UI_INK_TEXT: u8 = 0u8
+pub const UI_INK_MUTED: u8 = 1u8
+pub const UI_INK_FAINT: u8 = 2u8
+pub const UI_INK_LINK: u8 = 3u8
+pub const UI_INK_RED: u8 = 4u8
+pub const UI_INK_GREEN: u8 = 5u8
+
+pub const UI_FILL_NONE: u16 = 0u16
+pub const UI_FILL_CODE: u16 = 1u16
+pub const UI_FILL_BLOCK: u16 = 2u16
+pub const UI_FILL_USER: u16 = 3u16
+pub const UI_FILL_LINE: u16 = 4u16
+pub const UI_FILL_ADDED: u16 = 5u16
+pub const UI_FILL_GONE: u16 = 6u16
+
+pub const UI_TOKEN_NONE: u16 = 0u16
+
+pub struct UiTextSizing {
+    pub body_size: f32 = 14.0
+    pub code_size: f32 = 13.0
+    pub weight: u16 = 400u16
+    pub heading_scale: f32 = 1.35
+    pub line_h: f32 = 20.0
+    pub code_line_h: f32 = 18.0
+    pub block_gap: f32 = 8.0
+}
+
+pub fn UiTextSizing.body() -> UiTextSizing {
+    UiTextSizing {
+        body_size: 14.0,
+        code_size: 13.0,
+        weight: 400u16,
+        heading_scale: 1.35,
+        line_h: 20.0,
+        code_line_h: 18.0,
+        block_gap: 8.0,
+    }
+}
+
+pub struct UiTextSpan {
+    pub text: str = ""
+    pub plain_off: u32 = 0u32
+    pub plain_len: u32 = 0u32
+    pub src_off: u32 = UI_NO_SRC
+    pub src_len: u32 = 0u32
+    pub line: u32 = 0u32
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub size: f32 = 14.0
+    pub weight: u16 = 400u16
+    pub font: u8 = UI_FONT_PROPORTIONAL
+    pub style: u32 = 0u32
+    pub ink: u8 = UI_INK_TEXT
+    pub token: u16 = UI_TOKEN_NONE
+    pub link: u32 = 0u32
+    pub flags: u32 = 0u32
+}
+
+pub struct UiTextLine {
+    pub y: f32 = 0.0
+    pub h: f32 = 0.0
+    pub baseline: f32 = 0.0
+    pub span_first: u32 = 0u32
+    pub span_count: u32 = 0u32
+    pub plain_off: u32 = 0u32
+    pub plain_len: u32 = 0u32
+    pub block: u32 = 0u32
+    pub flags: u32 = 0u32
+}
+
+pub struct UiTextBox {
+    pub r: Rect = Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub fill: u16 = UI_FILL_NONE
+    pub radius: f32 = 0.0
+    pub outlined: bool = false
+    pub layer: u8 = 0u8
+}
+
+pub struct UiTextCopy {
+    pub r: Rect = Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub text: str = ""
+    pub id_kind: u16 = 0u16
+}
+
+pub struct UiTextBlock {
+    pub kind: u16 = 0u16
+    pub y: f32 = 0.0
+    pub h: f32 = 0.0
+    pub line_first: u32 = 0u32
+    pub line_count: u32 = 0u32
+    pub plain_off: u32 = 0u32
+    pub plain_len: u32 = 0u32
+    pub key: u64 = 0u64
+    pub rev: u64 = 0u64
+}
+
+pub struct UiTextLink {
+    pub url: str = ""
+    pub plain_off: u32 = 0u32
+    pub plain_len: u32 = 0u32
+    pub src_off: u32 = UI_NO_SRC
+    pub src_len: u32 = 0u32
+    pub line: u32 = 0u32
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub struct UiTextLayout {
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub plain: str = ""
+    pub spans: Vec<UiTextSpan> = Vec.new()
+    pub lines: Vec<UiTextLine> = Vec.new()
+    pub boxes: Vec<UiTextBox> = Vec.new()
+    pub copies: Vec<UiTextCopy> = Vec.new()
+    pub blocks: Vec<UiTextBlock> = Vec.new()
+    pub links: Vec<UiTextLink> = Vec.new()
+    pub rev: u64 = 0u64
+}
+
+pub struct UiTextPos {
+    pub line: u32 = 0u32
+    pub plain_off: u32 = 0u32
+    pub valid: bool = false
+}
+
+pub struct UiFindHit {
+    pub plain_off: u32 = 0u32
+    pub len: u32 = 0u32
+    pub line: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct UiLayoutKey {
+    pub id_hash: u64 = 0u64
+    pub content_rev: u64 = 0u64
+    pub width_q: u32 = 0u32
+    pub scale_q: u16 = 1000u16
+    pub flags: u32 = 0u32
+    pub hl_rev: u32 = 0u32
+}
+
+pub fn UiLayoutKey.new(
+    id_hash: u64, content_rev: u64, width: f32, scale: f32, flags: u32, hl_rev: u32
+) -> UiLayoutKey {
+    let wq: f32 = width * 2.0 + 0.5
+    let sq: f32 = scale * 1000.0 + 0.5
+    UiLayoutKey {
+        id_hash,
+        content_rev,
+        width_q: if wq > 0.0 { wq.to_u32() } else { 0u32 },
+        scale_q: if sq > 0.0 { sq.to_u16() } else { 0u16 },
+        flags,
+        hl_rev,
+    }
+}
+
+pub struct UiLayoutCacheEntry {
+    pub key: UiLayoutKey = UiLayoutKey {}
+    pub layout: UiTextLayout = UiTextLayout {}
+    pub bytes: u64 = 0u64
+    pub tick: u64 = 0u64
+}
+
+pub struct UiLayoutCache {
+    pub entries: Vec<UiLayoutCacheEntry> = Vec.new()
+    pub max_bytes: u64 = 25165824u64
+    pub max_entries: u64 = 1500u64
+    pub bytes: u64 = 0u64
+    pub tick: u64 = 0u64
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub evictions: u64 = 0u64
+    slots: Vec<i64> = Vec.new()
+}
+
+pub fn UiLayoutCache.new() -> UiLayoutCache {
+    let c = UiLayoutCache {
+        entries: Vec.new(),
+        max_bytes: 24u64 * 1024u64 * 1024u64,
+        max_entries: 1500u64,
+        bytes: 0u64,
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+        slots: Vec.new(),
+    }
+    ui_cache_rebuild_slots(mut c)
+    c
+}
+
+@overflow(wrap)
+priv fn ui_key_hash(k: UiLayoutKey) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = (h ^ k.id_hash) * 1099511628211u64
+    h = (h ^ k.content_rev) * 1099511628211u64
+    h = (h ^ k.width_q.to_u64()) * 1099511628211u64
+    h = (h ^ k.scale_q.to_u64()) * 1099511628211u64
+    h = (h ^ k.flags.to_u64()) * 1099511628211u64
+    h = (h ^ k.hl_rev.to_u64()) * 1099511628211u64
+    h
+}
+
+priv fn ui_cache_rebuild_slots(mut c: UiLayoutCache) {
+    c.slots.clear()
+    for _ in 0..4096u64 { c.slots.push(-1i64) }
+    for i in 0..c.entries.len() {
+        let h = ui_key_hash(c.entries[i].key) & 4095u64
+        let s = h
+        while c.slots[s] >= 0i64 { s = (s + 1u64) & 4095u64 }
+        c.slots[s] = i.to_i64()
+    }
+}
+
+priv fn ui_cache_locate(c: UiLayoutCache, key: UiLayoutKey) -> Option<u64> {
+    if c.slots.len() == 0u64 { return .None }
+    let h = ui_key_hash(key) & 4095u64
+    let s = h
+    for _ in 0..4096u64 {
+        let idx = c.slots[s]
+        if idx < 0i64 { return .None }
+        let i = idx.to_u64()
+        if i < c.entries.len() && c.entries[i].key == key { return .Some(i) }
+        s = (s + 1u64) & 4095u64
+    }
+    .None
+}
+
+priv fn ui_layout_bytes(l: UiTextLayout) -> u64 {
+    l.plain.len()
+        + l.spans.len() * 96u64
+        + l.lines.len() * 48u64
+        + l.blocks.len() * 64u64
+        + l.boxes.len() * 32u64
+        + 128u64
+}
+
+priv fn ui_cache_evict_one(mut c: UiLayoutCache) {
+    if c.entries.len() == 0u64 { return }
+    let oldest = 0u64
+    for i in 1..c.entries.len() {
+        if c.entries[i].tick < c.entries[oldest].tick { oldest = i }
+    }
+    let e = c.entries[oldest].clone()
+    if c.bytes >= e.bytes { c.bytes = c.bytes - e.bytes } else { c.bytes = 0u64 }
+    try { let _ = c.entries.remove(oldest)? } catch { std.NotFound { .. } => () }
+    c.evictions = c.evictions + 1u64
+}
+
+pub fn UiLayoutCache.find(mut c: UiLayoutCache, key: UiLayoutKey) -> Option<u64> {
+    if ui_cache_locate(c, key) is .Some(i) {
+        c.tick = c.tick + 1u64
+        c.entries[i].tick = c.tick
+        c.hits = c.hits + 1u64
+        return .Some(i)
+    }
+    c.misses = c.misses + 1u64
+    .None
+}
+
+pub fn UiLayoutCache.get(mut c: UiLayoutCache, key: UiLayoutKey) -> Option<UiTextLayout> {
+    if c.find(key) is .Some(i) {
+        return .Some(c.entries[i].layout.clone())
+    }
+    .None
+}
+
+pub fn UiLayoutCache.put(mut c: UiLayoutCache, key: UiLayoutKey, layout: UiTextLayout) {
+    let bytes = ui_layout_bytes(layout)
+    if ui_cache_locate(c, key) is .Some(idx) {
+        if c.bytes >= c.entries[idx].bytes { c.bytes = c.bytes - c.entries[idx].bytes } else { c.bytes = 0u64 }
+        c.bytes = c.bytes + bytes
+        c.entries[idx].layout = layout.clone()
+        c.entries[idx].bytes = bytes
+        c.tick = c.tick + 1u64
+        c.entries[idx].tick = c.tick
+        while (c.bytes > c.max_bytes || c.entries.len() > c.max_entries) && c.entries.len() > 1u64 {
+            ui_cache_evict_one(mut c)
+        }
+        ui_cache_rebuild_slots(mut c)
+        return
+    }
+    c.tick = c.tick + 1u64
+    c.entries.push(UiLayoutCacheEntry { key, layout: layout.clone(), bytes, tick: c.tick })
+    c.bytes = c.bytes + bytes
+    while (c.bytes > c.max_bytes || c.entries.len() > c.max_entries) && c.entries.len() > 1u64 {
+        ui_cache_evict_one(mut c)
+    }
+    ui_cache_rebuild_slots(mut c)
+}
+
+pub fn UiLayoutCache.touch(mut c: UiLayoutCache, key: UiLayoutKey) -> bool {
+    if ui_cache_locate(c, key) is .Some(i) {
+        c.tick = c.tick + 1u64
+        c.entries[i].tick = c.tick
+        return true
+    }
+    false
+}
+
+pub fn ui_text_measure_approx(s: str, size: f32, weight: u16, font: u8) -> f32 {
+    let factor: f32 = if font == UI_FONT_MONO { 0.60 } else if font == UI_FONT_ITALIC { 0.56 } else { 0.54 }
+    let wf: f32 = if weight >= 700u16 { 1.06 } else if weight >= 600u16 { 1.03 } else { 1.0 }
+    s.len().to_f32() * size * factor * wf
+}
+
+pub struct UiStyleRun {
+    pub text: str = ""
+    pub src_off: u32 = UI_NO_SRC
+    pub src_len: u32 = 0u32
+    pub style: u32 = 0u32
+    pub ink: u8 = UI_INK_TEXT
+    pub font: u8 = UI_FONT_PROPORTIONAL
+    pub weight: u16 = 400u16
+    pub size: f32 = 14.0
+    pub token: u16 = UI_TOKEN_NONE
+    pub link: u32 = 0u32
+    pub synthetic: bool = false
+}
+
+pub fn UiStyleRun.new(text: str, src_off: u32, src_len: u32, size: f32) -> UiStyleRun {
+    UiStyleRun {
+        text: text.clone(),
+        src_off,
+        src_len,
+        style: 0u32,
+        ink: UI_INK_TEXT,
+        font: UI_FONT_PROPORTIONAL,
+        weight: 400u16,
+        size,
+        token: UI_TOKEN_NONE,
+        link: 0u32,
+        synthetic: false,
+    }
+}
+
+pub struct UiTextBuilder {
+    pub w: f32 = 0.0,
+    pub sizing: UiTextSizing = UiTextSizing.body(),
+    pub plain: str = "",
+    pub spans: Vec<UiTextSpan> = Vec.new(),
+    pub lines: Vec<UiTextLine> = Vec.new(),
+    pub boxes: Vec<UiTextBox> = Vec.new(),
+    pub copies: Vec<UiTextCopy> = Vec.new(),
+    pub blocks: Vec<UiTextBlock> = Vec.new(),
+    pub links: Vec<UiTextLink> = Vec.new(),
+    pub y: f32 = 0.0,
+    pub cur_span_first: u64 = 0u64,
+    pub cur_span_count: u64 = 0u64,
+    pub cur_plain_start: u64 = 0u64,
+    pub cur_x: f32 = 0.0,
+    pub cur_h: f32 = 0.0,
+    pub cur_has_real: bool = false,
+    pub cur_has_synth: bool = false,
+    pub block_y: f32 = 0.0,
+    pub block_line_first: u64 = 0u64,
+    pub block_span_first: u64 = 0u64,
+    pub block_plain_start: u64 = 0u64,
+    pub block_kind: u16 = 0u16,
+    pub block_key: u64 = 0u64,
+    pub block_rev: u64 = 0u64,
+    pub in_block: bool = false,
+}
+
+pub fn ui_builder_new(width: f32, sizing: UiTextSizing) -> UiTextBuilder {
+    UiTextBuilder {
+        w: if width > 1.0 { width } else { 1.0 },
+        sizing: sizing.clone(),
+        plain: "",
+        spans: Vec.new(),
+        lines: Vec.new(),
+        boxes: Vec.new(),
+        copies: Vec.new(),
+        blocks: Vec.new(),
+        links: Vec.new(),
+        y: 0.0,
+        cur_span_first: 0u64,
+        cur_span_count: 0u64,
+        cur_plain_start: 0u64,
+        cur_x: 0.0,
+        cur_h: 0.0,
+        cur_has_real: false,
+        cur_has_synth: false,
+        block_y: 0.0,
+        block_line_first: 0u64,
+        block_span_first: 0u64,
+        block_plain_start: 0u64,
+        block_kind: 0u16,
+        block_key: 0u64,
+        block_rev: 0u64,
+        in_block: false,
+    }
+}
+
+pub fn ui_builder_finish_line(mut b: UiTextBuilder, flags: u32) {
+    if b.cur_span_count == 0u64 && flags == 0u32 { return }
+    let h: f32 = if b.cur_h > 0.0 { b.cur_h } else { b.sizing.body_size * 1.4 }
+    // Default line height for the current line is at least the body pitch.
+    let line_h: f32 = if h > b.sizing.line_h { h } else { b.sizing.line_h }
+    let lf = flags
+    if b.cur_has_synth && !b.cur_has_real { lf = lf | UI_LINE_SYNTHETIC_ONLY }
+    let line_index = b.lines.len().to_u32()
+    let plain_len = if b.plain.len() > b.cur_plain_start { b.plain.len() - b.cur_plain_start } else { 0u64 }
+    let block_index = if b.in_block { b.blocks.len().to_u32() } else { 0u32 }
+    b.lines.push(UiTextLine {
+        y: b.y,
+        h: line_h,
+        baseline: b.y + line_h * 0.78,
+        span_first: b.cur_span_first.to_u32(),
+        span_count: b.cur_span_count.to_u32(),
+        plain_off: b.cur_plain_start.to_u32(),
+        plain_len: plain_len.to_u32(),
+        block: block_index,
+        flags: lf,
+    })
+    let _ = line_index
+    b.y = b.y + line_h
+    b.cur_span_first = b.spans.len()
+    b.cur_span_count = 0u64
+    b.cur_plain_start = b.plain.len()
+    b.cur_x = 0.0
+    b.cur_h = 0.0
+    b.cur_has_real = false
+    b.cur_has_synth = false
+}
+
+pub fn ui_builder_newline(mut b: UiTextBuilder) {
+    ui_builder_finish_line(mut b, UI_LINE_HARD_BREAK)
+    b.plain.push("\n")
+    b.cur_plain_start = b.plain.len()
+}
+
+priv fn ui_run_map_src(run: UiStyleRun, local_off: u64, piece_len: u64) -> (u32, u32) {
+    if run.synthetic || run.src_off == UI_NO_SRC { return (UI_NO_SRC, 0u32) }
+    let rlen: u64 = run.src_len.to_u64()
+    let tlen: u64 = run.text.len()
+    if rlen == tlen {
+        return (run.src_off + local_off.to_u32(), piece_len.to_u32())
+    }
+    if local_off >= rlen { return (run.src_off + run.src_len, 0u32) }
+    let avail: u64 = rlen - local_off
+    let take: u64 = if piece_len < avail { piece_len } else { avail }
+    (run.src_off + local_off.to_u32(), take.to_u32())
+}
+
+priv fn ui_builder_emit(
+    mut b: UiTextBuilder,
+    text: str,
+    src_off: u32,
+    src_len: u32,
+    run: UiStyleRun,
+    synthetic: bool,
+    measure: fn(str, f32, u16, u8) -> f32
+) -> f32 {
+    if text.len() == 0u64 { return 0.0 }
+    let w = measure(text, run.size, run.weight, run.font)
+    let plain_start = b.plain.len().to_u32()
+    if !synthetic {
+        b.plain.push(text)
+    }
+    let span = UiTextSpan {
+        text: text.clone(),
+        plain_off: plain_start,
+        plain_len: if synthetic { 0u32 } else { text.len().to_u32() },
+        src_off: if synthetic { UI_NO_SRC } else { src_off },
+        src_len: if synthetic { 0u32 } else { src_len },
+        line: b.lines.len().to_u32(),
+        x: b.cur_x,
+        y: b.y,
+        w,
+        h: run.size * 1.4,
+        size: run.size,
+        weight: run.weight,
+        font: run.font,
+        style: run.style,
+        ink: run.ink,
+        token: run.token,
+        link: run.link,
+        flags: if synthetic { UI_SPAN_SYNTHETIC } else { 0u32 },
+    }
+    if b.cur_span_count == 0u64 { b.cur_span_first = b.spans.len() }
+    b.spans.push(span)
+    b.cur_span_count = b.cur_span_count + 1u64
+    b.cur_x = b.cur_x + w
+    let sh = run.size * 1.4
+    if sh > b.cur_h { b.cur_h = sh }
+    if synthetic { b.cur_has_synth = true } else { b.cur_has_real = true }
+    w
+}
+
+priv fn ui_next_scalar(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n { return n }
+    let b = s.byte(i)
+    let j = i + 1u64
+    if (b & 0x80u8) == 0u8 {
+        return if j > n { n } else { j }
+    }
+    let need: u64 = if (b & 0xE0u8) == 0xC0u8 { 1u64 } else if (b & 0xF0u8) == 0xE0u8 { 2u64 } else if (b & 0xF8u8) == 0xF0u8 { 3u64 } else { 0u64 }
+    let k: u64 = 0u64
+    while k < need && j < n && (s.byte(j) & 0xC0u8) == 0x80u8 {
+        j = j + 1u64
+        k = k + 1u64
+    }
+    if j > n { n } else { j }
+}
+
+priv fn ui_builder_add_segment(
+    mut b: UiTextBuilder,
+    run: UiStyleRun,
+    seg_start: u64,
+    seg_end: u64,
+    measure: fn(str, f32, u16, u8) -> f32
+) {
+    if seg_end <= seg_start { return }
+    let s = run.text
+    if run.synthetic {
+        let piece = s[seg_start..seg_end].clone()
+        let w = measure(piece, run.size, run.weight, run.font)
+        if b.cur_x > 0.0 && b.cur_x + w > b.w + 0.001 {
+            ui_builder_finish_line(mut b, UI_LINE_WRAPPED)
+        }
+        let (so, sl) = ui_run_map_src(run, seg_start, seg_end - seg_start)
+        ui_builder_emit(mut b, piece, so, sl, run, true, measure)
+        return
+    }
+    let p = seg_start
+    while p < seg_end {
+        // Token = non-space run plus any following spaces/tabs.
+        let tok_start = p
+        let tok_end = p
+        while tok_end < seg_end {
+            let ch = s.byte(tok_end)
+            if ch == 32u8 || ch == 9u8 { break }
+            tok_end = ui_next_scalar(s, tok_end)
+        }
+        while tok_end < seg_end {
+            let ch = s.byte(tok_end)
+            if ch == 32u8 || ch == 9u8 { tok_end = tok_end + 1u64 } else { break }
+        }
+        if tok_end == tok_start { tok_end = ui_next_scalar(s, tok_start) }
+        let token = s[tok_start..tok_end].clone()
+        let tw = measure(token, run.size, run.weight, run.font)
+        let all_space = tok_start < tok_end && (s.byte(tok_start) == 32u8 || s.byte(tok_start) == 9u8)
+        if b.cur_x > 0.0 && b.cur_x + tw > b.w + 0.001 {
+            ui_builder_finish_line(mut b, UI_LINE_WRAPPED)
+            if all_space { p = tok_end; continue }
+        }
+        let avail = if b.w > b.cur_x { b.w - b.cur_x } else { 0.0 }
+        if tw <= avail + 0.001 || (all_space && b.cur_x == 0.0) {
+            let (so, sl) = ui_run_map_src(run, tok_start, tok_end - tok_start)
+            ui_builder_emit(mut b, token, so, sl, run, false, measure)
+        } else {
+            // Long word: break on UTF-8 scalar boundaries.
+            let q = tok_start
+            while q < tok_end {
+                let next = ui_next_scalar(s, q)
+                let piece = s[q..next].clone()
+                let cw = measure(piece, run.size, run.weight, run.font)
+                if b.cur_x > 0.0 && b.cur_x + cw > b.w + 0.001 {
+                    ui_builder_finish_line(mut b, UI_LINE_WRAPPED)
+                }
+                let (so, sl) = ui_run_map_src(run, q, next - q)
+                ui_builder_emit(mut b, piece, so, sl, run, false, measure)
+                q = next
+            }
+        }
+        p = tok_end
+    }
+}
+
+pub fn ui_builder_add_run(
+    mut b: UiTextBuilder,
+    run: UiStyleRun,
+    measure: fn(str, f32, u16, u8) -> f32
+) {
+    let s = run.text
+    let n = s.len()
+    if n == 0u64 { return }
+    let p = 0u64
+    while p < n {
+        let nl = p
+        while nl < n && s.byte(nl) != 10u8 { nl = nl + 1u64 }
+        ui_builder_add_segment(mut b, run, p, nl, measure)
+        if nl < n {
+            ui_builder_newline(mut b)
+            p = nl + 1u64
+            if p == n { return }
+        } else {
+            p = n
+        }
+    }
+}
+
+pub fn ui_builder_add_box(
+    mut b: UiTextBuilder, r: Rect, fill: u16, radius: f32, outlined: bool, layer: u8
+) {
+    b.boxes.push(UiTextBox { r, fill, radius, outlined, layer })
+}
+
+pub fn ui_builder_add_link(
+    mut b: UiTextBuilder, url: str, plain_off: u32, plain_len: u32, src_off: u32, src_len: u32,
+    line: u32, x: f32, y: f32, w: f32, h: f32
+) {
+    b.links.push(UiTextLink { url: url.clone(), plain_off, plain_len, src_off, src_len, line, x, y, w, h })
+}
+
+pub fn ui_builder_begin_block(mut b: UiTextBuilder, kind: u16, key: u64, rev: u64) {
+    if b.cur_span_count > 0u64 { ui_builder_finish_line(mut b, 0u32) }
+    b.in_block = true
+    b.block_kind = kind
+    b.block_key = key
+    b.block_rev = rev
+    b.block_y = b.y
+    b.block_line_first = b.lines.len()
+    b.block_span_first = b.spans.len()
+    b.block_plain_start = b.plain.len()
+}
+
+pub fn ui_builder_end_block(mut b: UiTextBuilder) {
+    if b.cur_span_count > 0u64 { ui_builder_finish_line(mut b, 0u32) }
+    if b.in_block {
+        let h = b.y - b.block_y
+        let line_count = b.lines.len() - b.block_line_first
+        let plain_len = if b.plain.len() > b.block_plain_start { b.plain.len() - b.block_plain_start } else { 0u64 }
+        b.blocks.push(UiTextBlock {
+            kind: b.block_kind,
+            y: b.block_y,
+            h,
+            line_first: b.block_line_first.to_u32(),
+            line_count: line_count.to_u32(),
+            plain_off: b.block_plain_start.to_u32(),
+            plain_len: plain_len.to_u32(),
+            key: b.block_key,
+            rev: b.block_rev,
+        })
+        b.in_block = false
+        if h > 0.0 || line_count > 0u64 {
+            b.block_y = b.y
+            let gap = b.sizing.block_gap
+            b.y = b.y + gap
+            b.block_y = b.y
+        }
+    }
+}
+
+pub fn ui_builder_finish(move b: UiTextBuilder, rev: u64) -> UiTextLayout {
+    let b = b
+    if b.cur_span_count > 0u64 { ui_builder_finish_line(mut b, 0u32) }
+    let h = b.y
+    if b.blocks.len() > 0u64 {
+        let last = b.blocks.len() - 1u64
+        let end = b.blocks[last].y + b.blocks[last].h
+        if h > end && h - end <= b.sizing.block_gap + 0.01 { h = end }
+    }
+    UiTextLayout {
+        w: b.w,
+        h,
+        plain: b.plain,
+        spans: b.spans,
+        lines: b.lines,
+        boxes: b.boxes,
+        copies: b.copies,
+        blocks: b.blocks,
+        links: b.links,
+        rev,
+    }
+}
+
+@overflow(wrap)
+pub fn ui_fnv1a64(text: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn ui_fnv1a64_add(h: u64, text: str) -> u64 {
+    let x = h
+    for i in 0..text.len() {
+        x = (x ^ text.byte(i).to_u64()) * 1099511628211u64
+    }
+    x
+}
+
+pub fn ui_text_layout_plain(
+    text: str, width: f32, sizing: UiTextSizing, measure: fn(str, f32, u16, u8) -> f32
+) -> UiTextLayout {
+    let b = ui_builder_new(width, sizing)
+    let run = UiStyleRun {
+        text: text.clone(),
+        src_off: 0u32,
+        src_len: text.len().to_u32(),
+        style: 0u32,
+        ink: UI_INK_TEXT,
+        font: UI_FONT_PROPORTIONAL,
+        weight: sizing.weight,
+        size: sizing.body_size,
+        token: UI_TOKEN_NONE,
+        link: 0u32,
+        synthetic: false,
+    }
+    ui_builder_add_run(mut b, run, measure)
+    let rev = ui_fnv1a64(text) ^ (width * 100.0 + 0.5).to_u64()
+    ui_builder_finish(move b, rev)
+}
+
+pub fn ui_text_line_at(layout: UiTextLayout, y: f32) -> u32 {
+    let n = layout.lines.len()
+    if n == 0u64 { return 0u32 }
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let line = layout.lines[mid]
+        if lines_bottom(line) <= y { lo = mid + 1u64 }
+        else if line.y > y { hi = mid }
+        else { return mid.to_u32() }
+    }
+    if lo >= n { return (n - 1u64).to_u32() }
+    lo.to_u32()
+}
+
+priv fn lines_bottom(l: UiTextLine) -> f32 { l.y + l.h }
+
+/// Binary-search the half-open range of lines intersecting [y0, y1).
+pub fn ui_text_line_range(layout: UiTextLayout, y0: f32, y1: f32) -> (u32, u32) {
+    let n = layout.lines.len()
+    if n == 0u64 || y1 <= y0 { return (0u32, 0u32) }
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if layout.lines[mid].y + layout.lines[mid].h <= y0 { lo = mid + 1u64 } else { hi = mid }
+    }
+    let first = lo
+    lo = first
+    hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if layout.lines[mid].y < y1 { lo = mid + 1u64 } else { hi = mid }
+    }
+    let end = lo
+    if end <= first { return (0u32, 0u32) }
+    (first.to_u32(), end.to_u32())
+}
+
+priv fn ui_line_for_plain(layout: UiTextLayout, plain_off: u32) -> u32 {
+    let n = layout.lines.len()
+    if n == 0u64 { return 0u32 }
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let l = layout.lines[mid]
+        let end = l.plain_off + l.plain_len
+        if end <= plain_off && mid + 1u64 < n && layout.lines[mid + 1u64].plain_off <= plain_off { lo = mid + 1u64 }
+        else if l.plain_off > plain_off { hi = mid }
+        else { return mid.to_u32() }
+    }
+    if lo >= n { (n - 1u64).to_u32() } else { lo.to_u32() }
+}
+
+priv fn ui_span_partial_width(
+    span: UiTextSpan, rel_start: u64, rel_len: u64,
+    measure: fn(str, f32, u16, u8) -> f32
+) -> (f32, f32) {
+    let s = span.text
+    let n = s.len()
+    let a = if rel_start > n { n } else { rel_start }
+    let b = if a + rel_len > n { n } else { a + rel_len }
+    let prefix = if a == 0u64 { 0.0 } else { measure(s[0..a].clone(), span.size, span.weight, span.font) }
+    let width = if b <= a { 0.0 } else { measure(s[a..b].clone(), span.size, span.weight, span.font) }
+    (prefix, width)
+}
+
+pub fn ui_text_pos_at(
+    layout: UiTextLayout, x: f32, y: f32, measure: fn(str, f32, u16, u8) -> f32
+) -> UiTextPos {
+    if layout.lines.len() == 0u64 { return UiTextPos { line: 0u32, plain_off: 0u32, valid: false } }
+    let li = ui_text_line_at(layout, y)
+    let line = layout.lines[li.to_u64()]
+    let first = line.span_first.to_u64()
+    let count = line.span_count.to_u64()
+    for k in 0..count {
+        let idx = first + k
+        if idx >= layout.spans.len() { break }
+        let sp = layout.spans[idx]
+        if (sp.flags & UI_SPAN_SYNTHETIC) != 0u32 { continue }
+        if x < sp.x - 0.001 { continue }
+        if x > sp.x + sp.w + 0.001 { continue }
+        let s = sp.text.clone()
+        let best = 0u64
+        let q = 0u64
+        while q < s.len() {
+            q = ui_next_scalar(s, q)
+            let w = measure(s[0..q].clone(), sp.size, sp.weight, sp.font)
+            if sp.x + w <= x + 0.001 { best = q } else { break }
+        }
+        let off = sp.plain_off + best.to_u32()
+        let max_off = sp.plain_off + sp.plain_len
+        return UiTextPos { line: li, plain_off: if off > max_off { max_off } else { off }, valid: true }
+    }
+    UiTextPos { line: li, plain_off: line.plain_off, valid: true }
+}
+
+pub fn ui_text_quads(
+    layout: UiTextLayout, a_plain: u32, b_plain: u32,
+    measure: fn(str, f32, u16, u8) -> f32
+) -> Vec<Rect> {
+    let out: Vec<Rect> = Vec.new()
+    let lo = if a_plain <= b_plain { a_plain } else { b_plain }
+    let hi = if a_plain <= b_plain { b_plain } else { a_plain }
+    if hi <= lo { return out }
+    for li in 0..layout.lines.len() {
+        let line = layout.lines[li]
+        let l_end = line.plain_off + line.plain_len
+        if l_end <= lo || line.plain_off >= hi { continue }
+        let first = line.span_first.to_u64()
+        let count = line.span_count.to_u64()
+        for k in 0..count {
+            let idx = first + k
+            if idx >= layout.spans.len() { break }
+            let sp = layout.spans[idx]
+            if (sp.flags & UI_SPAN_SYNTHETIC) != 0u32 { continue }
+            let s_end = sp.plain_off + sp.plain_len
+            if s_end <= lo || sp.plain_off >= hi { continue }
+            let a = if lo > sp.plain_off { lo - sp.plain_off } else { 0u32 }.to_u64()
+            let b = if hi < s_end { hi - sp.plain_off } else { sp.plain_len }.to_u64()
+            if b <= a { continue }
+            let (prefix, width) = ui_span_partial_width(sp, a, b - a, measure)
+            out.push(Rect.new(sp.x + prefix, sp.y, width, sp.h))
+        }
+    }
+    out
+}
+
+pub fn ui_text_plain_range(layout: UiTextLayout, a_plain: u32, b_plain: u32) -> str {
+    let lo = if a_plain <= b_plain { a_plain } else { b_plain }.to_u64()
+    let hi = if a_plain <= b_plain { b_plain } else { a_plain }.to_u64()
+    let n = layout.plain.len()
+    let a = if lo > n { n } else { lo }
+    let b = if hi > n { n } else { hi }
+    if b <= a { return "" }
+    let out = ""
+    out.push(layout.plain[a..b])
+    out
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn ui_text_query_fold(q: str) -> str {
+    q.lower()
+}
+
+pub fn ui_text_find(layout: UiTextLayout, query_fold: str, from_plain: u32) -> Vec<UiFindHit> {
+    let out: Vec<UiFindHit> = Vec.new()
+    let qlen = query_fold.len()
+    if qlen == 0u64 || layout.plain.len() < qlen { return out }
+    let hay = layout.plain
+    let start = from_plain.to_u64()
+    let i = if start > hay.len() { hay.len() } else { start }
+    while i + qlen <= hay.len() {
+        let matched = true
+        for k in 0..qlen {
+            let hc = ascii_lower_byte(hay.byte(i + k))
+            let qc = query_fold.byte(k)
+            if hc != qc { matched = false; break }
+        }
+        if matched {
+            // Only selectable (non-synthetic) text is in plain, so chrome can never match.
+            let line = ui_line_for_plain(layout, i.to_u32())
+            out.push(UiFindHit { plain_off: i.to_u32(), len: qlen.to_u32(), line })
+            i = i + qlen
+        } else {
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn ui_text_visible_span_count(layout: UiTextLayout, y0: f32, y1: f32) -> u64 {
+    let (first, end) = ui_text_line_range(layout, y0, y1)
+    let total: u64 = 0u64
+    for i in first.to_u64()..end.to_u64() {
+        total = total + layout.lines[i].span_count.to_u64()
+    }
+    total
+}

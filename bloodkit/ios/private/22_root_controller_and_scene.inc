@@ -161,6 +161,15 @@ static void bk_lazy_photos_ui_load(void) {
     return YES;
 }
 - (UIView *)inputView { return bk_no_keyboard(); }
+- (void)buildMenuWithBuilder:(id<UIMenuBuilder>)builder {
+    [super buildMenuWithBuilder:builder];
+    bk_ios_r2_install_menu(builder);
+}
+- (void)bkPerformMenuFind:(UICommand *)sender {
+    (void)sender;
+    [self becomeFirstResponder];
+}
+- (void)bkPerformFind:(id)sender { (void)sender; }
 
 - (NSUndoManager *)undoManager {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
@@ -382,6 +391,10 @@ static BOOL bk_wants_landscape_launch(void) {
 }
 @end
 
+static uint32_t g_bk_r2_ios_menu_configured = 0u;
+
+uint32_t bk_r2_ios_main_menu_configured(void) { return g_bk_r2_ios_menu_configured; }
+
 @interface BKIOSAppDelegate : UIResponder <UIApplicationDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
@@ -390,9 +403,28 @@ static BOOL bk_wants_landscape_launch(void) {
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)launchOptions;
     application.applicationSupportsShakeToEdit = YES;
+#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+    if (@available(iOS 26.0, *)) {
+        // iPadOS 26 visible menu bar + Cmd-hold HUD: register one build handler on UIMainMenuSystem.
+        UIMainMenuSystemConfiguration *cfg = [[UIMainMenuSystemConfiguration alloc] init];
+        cfg.newScenePreference = UIMenuSystemElementGroupPreferenceIncluded;
+        cfg.documentPreference = UIMenuSystemElementGroupPreferenceIncluded;
+        cfg.printingPreference = UIMenuSystemElementGroupPreferenceIncluded;
+        cfg.findingPreference = UIMenuSystemElementGroupPreferenceIncluded;
+        cfg.toolbarPreference = UIMenuSystemElementGroupPreferenceIncluded;
+        cfg.sidebarPreference = UIMenuSystemElementGroupPreferenceIncluded;
+        cfg.inspectorPreference = UIMenuSystemElementGroupPreferenceIncluded;
+        cfg.textFormattingPreference = UIMenuSystemElementGroupPreferenceIncluded;
+        [[UIMainMenuSystem sharedSystem] setBuildConfiguration:cfg buildHandler:^(id<UIMenuBuilder> builder) {
+            bk_ios_r2_install_menu(builder);
+        }];
+        g_bk_r2_ios_menu_configured = 1u;
+    }
+#endif
     // Fallback for Info.plists without UIApplicationSceneManifest
     if (![[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"]) {
-        self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+        // No main screen: on a two-display (Duo) device the main screen is ambiguous.
+        self.window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 393, 852)];
         self.window.backgroundColor = [UIColor systemBackgroundColor];
         BKIOSViewController *rootVC = [[BKIOSViewController alloc] init];
         self.window.rootViewController = rootVC;
@@ -422,6 +454,11 @@ configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
                                                                sessionRole:connectingSceneSession.role];
     cfg.delegateClass = [BKIOSSceneDelegate class];
     return cfg;
+}
+
+- (void)buildMenuWithBuilder:(id<UIMenuBuilder>)builder {
+    [super buildMenuWithBuilder:builder];
+    bk_ios_r2_install_menu(builder);
 }
 @end
 

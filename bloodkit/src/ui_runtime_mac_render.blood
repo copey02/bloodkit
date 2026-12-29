@@ -447,16 +447,25 @@ priv fn ui_mac_form_text(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer:
         focused = (pf[0] & NTF_POLL_FOCUSED) != 0u32
     }
     let area = c.kind == UI_CTRL_TEXT_AREA
+    let opts = c.text_options
     let fl: u32 = (if area { NTF_MULTILINE } else { NTF_PLAIN })
         | (if c.secure { NTF_SECURE } else { 0u32 })
         | (if ctx.is_light_mode { NTF_LIGHT_MODE } else { 0u32 })
         | (if c.disabled { NTF_DISABLED } else { 0u32 })
+        | (if area && opts.plain { NTF_PLAIN | NTF_CODE } else { 0u32 })
+        | (if area { NTF_FIND_BAR } else { 0u32 })
+        | (if area && !opts.plain && !c.secure { NTF_SPELL } else { 0u32 })
+        | (if area && opts.return_sends { NTF_RETURN_SENDS } else { 0u32 })
+        | (if area && opts.alternate_return { NTF_ALTERNATE_RETURN } else { 0u32 })
+        | (if area && opts.accepts_files { NTF_ACCEPTS_FILES } else { 0u32 })
+    let font_pt: f32 = if area && opts.font_size > 4.0 { opts.font_size } else { 13.0 }
+    let ret_key: u32 = if area { opts.return_key } else { RET_DEFAULT }
     // NSTextField puts its text at the top and keeps 2 points free on both sides of it
     let fr = if area { r } else { Rect.new(r.x - 2.0, r.y + (r.h - 16.0) * 0.5, r.w + 4.0, 20.0) }
     ctx_push_layer(mut ctx, layer)
     ctx_add_native_text_field_rev(
-        mut ctx, c.id, fr, 24, fl, 13.0, 400u32, if area { TEXT_ALIGN_LEADING } else { TEXT_ALIGN_TRAILING },
-        KB_DEFAULT, RET_DEFAULT, CONTENT_NONE, AUTOCORRECT_DEFAULT, AUTOCAP_NONE, CLEAR_NEVER,
+        mut ctx, c.id, fr, 24, fl, font_pt, 400u32, if area { TEXT_ALIGN_LEADING } else { TEXT_ALIGN_TRAILING },
+        KB_DEFAULT, ret_key, CONTENT_NONE, if area && opts.plain { AUTOCORRECT_NO } else { AUTOCORRECT_DEFAULT }, AUTOCAP_NONE, CLEAR_NEVER,
         ctx.palette.text_primary, ctx.palette.text_tertiary, ctx.palette.accent,
         text, c.placeholder, c.label, focused, true, sync_rev
     )
@@ -732,6 +741,22 @@ priv fn ui_mac_draw_form_sections(
                 if c.label.len() > 0u64 {
                     let hr = HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_GROUP, c.label)
                     ctx_add_hit(mut ctx, hr)
+                }
+                for ai in 0..c.menus.len() {
+                    let ma = c.menus[ai].clone()
+                    let ar = Rect.new(cr.x + ma.x, cr.y + ma.y, ma.w, ma.h)
+                    if ar.w <= 0.5 || ar.h <= 0.5 || !rects_overlap_strict(ar, cr) { continue }
+                    let mhr = HitRegion.new(ma.id.clone(), ar, 25, AX_ROLE_BUTTON, if ma.label.len() > 0u64 { ma.label } else { "Menu" })
+                    mhr.cursor = CURSOR_POINTER
+                    ctx_add_hit(mut ctx, mhr)
+                    rt.menu_anchors.push(UiMenuAnchor {
+                        id: ma.id.clone(), x: ar.x, y: ar.y, w: ar.w, h: ar.h,
+                        label: ma.label.clone(), options: ma.options.clone(), open_now: false,
+                    })
+                    if ma.open_now && ma.options.len() > 0u64 {
+                        let mb = ui_build_menu_builder(ma.options.view_of())
+                        ctx_menu_show_from(mb, win_handle, ar)
+                    }
                 }
             }
 
@@ -2005,18 +2030,60 @@ priv fn ui_mac_cover_rect(win: Window) -> Rect {
     Rect.new((win.width_pt - w) * 0.5, 56.0, w, if win.height_pt > 56.0 { win.height_pt - 56.0 } else { 1.0 })
 }
 
+/// Live sidebar width used by the inspector width math: 0 when absent or collapsed.
+priv fn ui_mac_live_sidebar_w(rt: UiWindowRuntime, want_sidebar: bool) -> f32 {
+    if !want_sidebar { return 0.0 }
+    if rt.chrome_inited {
+        if !rt.chrome.has_sidebar || !rt.chrome.sidebar_open { return 0.0 }
+        if rt.chrome.hosted && rt.chrome.hosted_layout.active != 0u32 {
+            if rt.chrome.hosted_layout.sidebar_visible == 0u32 { return 0.0 }
+            if rt.chrome.hosted_layout.sidebar_w > 0.5 { return rt.chrome.hosted_layout.sidebar_w }
+        }
+        if rt.chrome.sidebar_target_w > 0.5 { return rt.chrome.sidebar_target_w }
+        return 220.0
+    }
+    220.0
+}
+
+priv fn ui_mac_limits_for(rt: UiWindowRuntime, win: Window, want_sidebar: bool, dest: UiDestinationPlan) -> UiInspectorLimits {
+    let sw = ui_mac_live_sidebar_w(rt, want_sidebar)
+    let requested = if dest.has_detail { dest.detail_min_w } else { 0.0 }
+    ui_mac_inspector_limits(win.width_pt, sw, UI_MAC_CONTENT_MIN_W, requested)
+}
+
 /// Gives the window the panes that the plan has, and tells where they are.
-priv fn ui_mac_panes(mut rt: UiWindowRuntime, win: Window, want_sidebar: bool, want_inspector: bool) -> ChromeLayout needs { BkHost } {
+priv fn ui_mac_panes(mut rt: UiWindowRuntime, win: Window, want_sidebar: bool, want_inspector: bool, limits: UiInspectorLimits) -> ChromeLayout needs { BkHost } {
+    let in_min = if limits.min_w > 1.0 { limits.min_w } else { UI_MAC_INSPECTOR_DEFAULT_MIN_W }
+    let in_max = if limits.max_w >= in_min { limits.max_w } else { in_min }
+    let in_target0 = if want_inspector {
+        if 290.0 < in_min { in_min } else if 290.0 > in_max { in_max } else { 290.0 }
+    } else { 0.0 }
     if !rt.chrome_inited {
-        rt.chrome = SplitChromeState.hosted(win, if want_sidebar { 220.0 } else { 0.0 }, if want_inspector { 290.0 } else { 0.0 })
+        rt.chrome = SplitChromeState.hosted(win, if want_sidebar { 220.0 } else { 0.0 }, in_target0)
+        // Apply the live limits on frame 1 (including content_min_w = 380 and clamped min <= max).
+        rt.chrome.content_min_w = UI_MAC_CONTENT_MIN_W
+        rt.chrome.inspector_min_w = in_min
+        rt.chrome.inspector_max_w = in_max
+        if want_inspector { rt.chrome.inspector_target_w = in_target0 }
+        chrome_sync_hosted_split(mut rt.chrome)
         ui_dev_chrome(mut rt)
         rt.chrome_inited = true
-    } else if rt.chrome.has_sidebar != want_sidebar || rt.chrome.has_inspector != want_inspector {
-        if want_sidebar && rt.chrome.sidebar_target_w < 120.0 { rt.chrome.sidebar_target_w = 220.0 }
-        if want_inspector && rt.chrome.inspector_target_w < 120.0 { rt.chrome.inspector_target_w = 290.0 }
-        // The person may have hidden or shown the inspector since the last frame. Hear about it while it is still there.
-        chrome_sync_hosted_split(mut rt.chrome)
-        chrome_set_panes(mut rt.chrome, want_sidebar, want_inspector)
+    } else {
+        let changed = (rt.chrome.content_min_w - UI_MAC_CONTENT_MIN_W).abs() > 0.01 ||
+            (rt.chrome.inspector_min_w - in_min).abs() > 0.01 ||
+            (rt.chrome.inspector_max_w - in_max).abs() > 0.01
+        rt.chrome.content_min_w = UI_MAC_CONTENT_MIN_W
+        rt.chrome.inspector_min_w = in_min
+        rt.chrome.inspector_max_w = in_max
+        if rt.chrome.has_sidebar != want_sidebar || rt.chrome.has_inspector != want_inspector {
+            if want_sidebar && rt.chrome.sidebar_target_w < 120.0 { rt.chrome.sidebar_target_w = 220.0 }
+            if want_inspector && rt.chrome.inspector_target_w < 120.0 { rt.chrome.inspector_target_w = 290.0 }
+            // The person may have hidden or shown the inspector since the last frame. Hear about it while it is still there.
+            chrome_sync_hosted_split(mut rt.chrome)
+            chrome_set_panes(mut rt.chrome, want_sidebar, want_inspector)
+        } else if changed && rt.chrome.hosted {
+            chrome_sync_hosted_split(mut rt.chrome)
+        }
     }
     chrome_layout_hosted(mut rt.chrome, win)
 }
@@ -2050,7 +2117,9 @@ priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPl
                 ui_mac_sync_hosted_cover(mut rt, win, plan)
                 let shown: u64 = 0u64
                 for d in plan.destinations { if !d.ios_only { shown = shown + 1u64 } }
-                let lay = ui_mac_panes(mut rt, win, shown >= 2u64, dest.has_detail)
+                let want_ins = dest.has_detail && dest.reveal_detail
+                let lim = ui_mac_limits_for(rt, win, shown >= 2u64, dest)
+                let lay = ui_mac_panes(mut rt, win, shown >= 2u64, want_ins, lim)
                 if ui_canvases_ask(mut rt, form, ui_mac_form_box_w(lay.content.w, false) - 20.0, passes) { again = true }
                 if adapts {
                     let w = ui_mac_form_box_w(lay.content.w, false)
@@ -2090,6 +2159,7 @@ pub fn ui_render_mac(
             if drew { return false }
         }
     }
+    rt.menu_anchors = Vec.new()
     rt.reorder_areas.clear()
     rt.reorder_handles.clear()
     rt.reorder_picked.clear()
@@ -2163,9 +2233,28 @@ pub fn ui_render_mac(
     let active_di = ui_find_active_dest(plan, true)
     if active_di >= 0i64 { rt.shown_pane = plan.destinations[active_di.to_u64()].root_page.pane.clone() }
     let want_sidebar = mac_dests.len() >= 2u64
-    let want_inspector = active_di >= 0i64 && plan.destinations[active_di.to_u64()].has_detail
+    let active_dest = if active_di >= 0i64 { plan.destinations[active_di.to_u64()].clone() } else { UiDestinationPlan.empty() }
+    let want_inspector = active_di >= 0i64 && active_dest.has_detail && active_dest.reveal_detail
+    let limits = ui_mac_limits_for(rt, win, want_sidebar, active_dest)
 
-    let lay = ui_mac_panes(mut rt, win, want_sidebar, want_inspector)
+    let lay = ui_mac_panes(mut rt, win, want_sidebar, want_inspector, limits)
+
+    // `Destination.reveal_detail`: open on frame 1, on destination switches, and when reveal turns back on.
+    if active_di >= 0i64 && active_dest.has_detail {
+        let should_open = ui_detail_reveal_should_open(rt.detail_shown_in, rt.detail_revealed, active_dest.id, active_dest.reveal_detail, active_dest.has_detail, lay.inspector_visible)
+        if should_open {
+            if limits.min_w > 1.0 && limits.available_w < limits.min_w {
+                let need = limits.sidebar_w + limits.content_min_w + limits.min_w
+                if need > win.width_pt + 0.5 { BkHost.window_set_size(win.handle, need, win.height_pt); window_sync_size(mut win) }
+            }
+            rt.chrome.inspector_target_w = if limits.min_w > 1.0 { if limits.min_w > 290.0 { limits.min_w } else { 290.0 } } else { 290.0 }
+            chrome_set_inspector_open(mut rt.chrome, true, true)
+            rt.needs_settle = true
+            lay = chrome_layout_hosted(mut rt.chrome, win)
+        }
+        rt.detail_shown_in = active_dest.id.clone()
+        rt.detail_revealed = active_dest.reveal_detail
+    }
 
     // Native NSToolbar
     // The page on top, which is not copied: it can hold a thousand rows
@@ -2220,6 +2309,8 @@ pub fn ui_render_mac(
         for mi in 0..mac_dests.len() {
             let d = plan.destinations[mac_dests[mi]]
             let sb_badge = if d.badge > 0u32 { d.badge.to_u64() } else { d.count.to_u64() }
+            let sym = if d.working || d.symbol == SIDEBAR_WORKING_SYMBOL { SIDEBAR_WORKING_SYMBOL } else { d.symbol.clone() }
+            let has_menu = d.context_actions.len() > 0u64
             if d.image_path.len() > 0u64 || d.image_tex_id != 0u32 {
                 let pic: (u32, f32, f32) = if d.image_path.len() > 0u64 {
                     ui_load_photo_info(mut rt, win.handle, d.image_path, sb_px)
@@ -2231,9 +2322,13 @@ pub fn ui_render_mac(
                 } else {
                     .None
                 }
-                mac_sidebar_list_item_image(mut sb, sec_id, d.id, art_opt, d.symbol, d.label, sb_badge, .None)
+                let menu_opt: Option<ContextMenuBuilder> = if has_menu { .Some(ui_build_menu_builder(d.context_actions.view_of())) } else { .None }
+                mac_sidebar_list_item_image(mut sb, sec_id, d.id, art_opt, sym, d.label, sb_badge, menu_opt)
+            } else if has_menu {
+                let menu_opt: Option<ContextMenuBuilder> = .Some(ui_build_menu_builder(d.context_actions.view_of()))
+                mac_sidebar_list_item_ex(mut sb, sec_id, d.id, sym, Color.clear(), d.label, if sb_badge > 0u64 { "${sb_badge}" } else { "" }, false, menu_opt)
             } else {
-                mac_sidebar_list_item(mut sb, sec_id, d.id, d.symbol, Color.clear(), d.label, sb_badge)
+                mac_sidebar_list_item(mut sb, sec_id, d.id, sym, Color.clear(), d.label, sb_badge)
             }
         }
         let sres = mac_sidebar_list_end(rt.chrome, mut ctx, lay, sb)

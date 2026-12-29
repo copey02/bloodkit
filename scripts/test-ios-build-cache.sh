@@ -33,7 +33,7 @@ build() {
 }
 
 dev_cache=ios-sim/host-cache/sim-iphonesimulator-dev
-build "dev cold" 6 "$dev_cache" --sim --dev
+build "dev cold" 7 "$dev_cache" --sim --dev
 dep="build/$dev_cache/bloodkit_uikit.o.d"
 grep -Fq 'private/row\ types.h' "$dep"
 build "dev unchanged" 0 "$dev_cache" --sim --dev
@@ -47,7 +47,7 @@ echo 'invalid' > "$dep"
 build "dev malformed depfile, UIKit only" 1 "$dev_cache" --sim --dev
 
 release_cache=ios-sim/host-cache/sim-iphonesimulator
-build "release cold, separate cache" 6 "$release_cache" --sim
+build "release cold, separate cache" 7 "$release_cache" --sim
 [[ ! -e "build/ios-sim/CacheTest.app/Assets.car" ]] && ! grep -q 'actool' "$TMP/log" \
     || { echo "FAIL: release ran actool without an accent or icon"; exit 1; }
 release_dep="build/$release_cache/bloodkit_uikit.o.d"
@@ -57,9 +57,9 @@ touch "$header"
 build "release nested header changed, UIKit only" 1 "$release_cache" --sim
 
 small_cache=ios-sim/host-cache/sim-iphonesimulator-small
-build "release --small cold, separate cache" 6 "$small_cache" --sim --small
+build "release --small cold, separate cache" 7 "$small_cache" --sim --small
 build "release --small unchanged" 0 "$small_cache" --sim --small
 
 device_cache=ios-device/host-cache/device-iphoneos
-build "device release cold, separate cache" 6 "$device_cache" --device
+build "device release cold, separate cache" 7 "$device_cache" --device
 build "device release unchanged" 0 "$device_cache" --device

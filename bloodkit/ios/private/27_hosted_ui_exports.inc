@@ -1,4 +1,6 @@
 
+#import <ImageIO/ImageIO.h>
+
 void bk_native_text_sync(uint64_t handle,
                          const BkNativeTextField *fields, size_t field_count,
                          const BkTextOccluder *occluders, size_t occluder_count,
@@ -140,16 +142,467 @@ void bk_hosted_bars_layout(uint64_t handle, BkHostedBarsLayout *out_layout) {
     }
 }
 
+static const void *kBKIOSPulseGridsKey = &kBKIOSPulseGridsKey;
+
+/// Syncs explicit `BK_NCTL_KIND_PULSE_GRID` controls into `BKIOSPulseGridView`s mounted on the
+/// active surface canvas without changing the shared control recycler.
+static void bk_ios_sync_pulse_grids(BKIOSCanvasView *canvas,
+                                    const BkNativeControl *controls, size_t control_count,
+                                    const uint8_t *strings, size_t strings_len) {
+    if (!canvas) return;
+    NSMutableDictionary<NSNumber *, BKIOSPulseGridView *> *map = objc_getAssociatedObject(canvas, kBKIOSPulseGridsKey);
+    if (!map) {
+        BOOL any = NO;
+        for (size_t i = 0; i < control_count; i++) if (controls[i].kind == BK_NCTL_KIND_PULSE_GRID) { any = YES; break; }
+        if (!any) return;
+        map = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(canvas, kBKIOSPulseGridsKey, map, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
+    for (size_t i = 0; i < control_count; i++) {
+        const BkNativeControl *c = &controls[i];
+        if (c->kind != BK_NCTL_KIND_PULSE_GRID) continue;
+        NSNumber *key = @(c->control_id);
+        [seen addObject:key];
+        BKIOSPulseGridView *grid = map[key];
+        if (!grid) {
+            grid = [[BKIOSPulseGridView alloc] initWithFrame:CGRectZero];
+            [canvas addSubview:grid];
+            map[key] = grid;
+        }
+        NSString *lbl = bk_slice_nsstring(strings, strings_len, c->label_off, c->label_len);
+        grid.accessibilityLabel = lbl.length > 0 ? lbl : @"Working";
+        if ((c->flags & BK_NCTL_HAS_TINT) != 0u) {
+            grid.bkColor = [UIColor colorWithRed:c->tint_r green:c->tint_g blue:c->tint_b alpha:c->tint_a];
+        } else {
+            grid.bkColor = [UIColor systemBlueColor];
+        }
+        CGRect raw = CGRectMake((CGFloat)c->x, (CGFloat)c->y, fmaxf(1.0f, c->w), fmaxf(1.0f, c->h));
+        CGRect clip = (c->clip_w > 0.5f && c->clip_h > 0.5f)
+            ? CGRectMake((CGFloat)c->clip_x, (CGFloat)c->clip_y, (CGFloat)c->clip_w, (CGFloat)c->clip_h)
+            : canvas.bounds;
+        CGRect vis = CGRectIntersection(raw, CGRectIntersection(clip, canvas.bounds));
+        BOOL occluded = (c->flags & BK_NCTL_OCCLUDED) != 0u ||
+            CGRectIsNull(vis) || vis.size.width <= 0.5 || vis.size.height <= 0.5;
+        grid.bkOccluded = occluded;
+        if (occluded) {
+            grid.hidden = YES;
+            if (!CGRectIsEmpty(grid.frame)) grid.frame = CGRectZero;
+        } else {
+            grid.hidden = NO;
+            if (!CGRectEqualToRect(grid.frame, vis)) grid.frame = vis;
+            [grid setNeedsLayout];
+            [grid bkRefreshAnimationState];
+        }
+    }
+    for (NSNumber *key in [map.allKeys copy]) {
+        if ([seen containsObject:key]) continue;
+        BKIOSPulseGridView *grid = map[key];
+        grid.bkOccluded = YES;
+        [grid removeFromSuperview];
+        [map removeObjectForKey:key];
+    }
+}
+
 void bk_native_controls_sync(uint64_t handle,
                              const BkNativeControl *controls, size_t control_count,
                              const BkTextOccluder *occluders, size_t occluder_count,
                              const uint8_t *strings, size_t strings_len) {
     BkWindowSlot *slot = bk_slot_get(handle);
-    if (slot && slot->canvas) {
-        BKIOSCanvasView *cv = [slot->canvas activeSurfaceCanvas];
+    if (!slot || !slot->canvas) return;
+    BKIOSCanvasView *cv = [slot->canvas activeSurfaceCanvas];
+    bk_ios_sync_pulse_grids(cv, controls, control_count, strings, strings_len);
+    size_t other = 0;
+    for (size_t i = 0; i < control_count; i++) if (controls[i].kind != BK_NCTL_KIND_PULSE_GRID) other++;
+    if (other == control_count) {
         [cv syncNativeControls:controls count:control_count
                      occluders:occluders occluderCount:occluder_count
                        strings:strings stringsLen:strings_len];
+        return;
+    }
+    if (other == 0) {
+        [cv syncNativeControls:NULL count:0
+                     occluders:occluders occluderCount:occluder_count
+                       strings:strings stringsLen:strings_len];
+        return;
+    }
+    BkNativeControl *tmp = malloc(other * sizeof(BkNativeControl));
+    if (!tmp) return;
+    size_t n = 0;
+    for (size_t i = 0; i < control_count; i++) if (controls[i].kind != BK_NCTL_KIND_PULSE_GRID) tmp[n++] = controls[i];
+    [cv syncNativeControls:tmp count:n
+                 occluders:occluders occluderCount:occluder_count
+                   strings:strings stringsLen:strings_len];
+    free(tmp);
+}
+
+// ----------------------------------------------------------------------------
+// Dropped paths from native paste (iOS) + photo paste temp cleanup
+// ----------------------------------------------------------------------------
+
+static NSMutableDictionary<NSNumber *, NSMutableArray<NSString *> *> *g_bkIOSDroppedPaths = nil;
+static NSMutableArray<NSString *> *g_bkIOSPasteTempDirs = nil;
+
+void bk_ios_track_paste_temp_dir(NSString *dir) {
+    if (dir.length == 0u) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_bkIOSPasteTempDirs = [NSMutableArray array];
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            NSFileManager *fm = [NSFileManager defaultManager];
+            for (NSString *d in g_bkIOSPasteTempDirs) [fm removeItemAtPath:d error:nil];
+            [g_bkIOSPasteTempDirs removeAllObjects];
+        }];
+    });
+    [g_bkIOSPasteTempDirs addObject:dir];
+}
+
+void bk_ios_queue_dropped_paths(uint64_t handle, NSArray<NSString *> *paths) {
+    if (!g_bkIOSDroppedPaths) g_bkIOSDroppedPaths = [NSMutableDictionary dictionary];
+    NSNumber *key = @(handle);
+    NSMutableArray<NSString *> *q = g_bkIOSDroppedPaths[key];
+    if (!q) { q = [NSMutableArray array]; g_bkIOSDroppedPaths[key] = q; }
+    for (NSString *p in paths) if (p.length > 0u) [q addObject:p];
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (slot) {
+        BkEvent ev = {0};
+        ev.kind = BK_EV_FILE_DROP;
+        ev.d = (uint32_t)slot->handle;
+        bk_slot_push_event(slot, ev);
+        if (slot->canvas) [slot->canvas requestDisplayLinkWake:YES];
+    }
+}
+
+uint32_t bk_dropped_paths_count(uint64_t handle) {
+    NSArray<NSString *> *q = g_bkIOSDroppedPaths[@(handle)];
+    return q ? (uint32_t)q.count : 0u;
+}
+
+uint32_t bk_take_dropped_paths(uint64_t handle, uint8_t *out_buf, size_t cap) {
+    NSNumber *key = @(handle);
+    NSMutableArray<NSString *> *q = g_bkIOSDroppedPaths[key];
+    if (!q || q.count == 0u || !out_buf || cap == 0u) return 0u;
+    NSMutableData *data = [NSMutableData data];
+    for (NSUInteger i = 0; i < q.count; i++) {
+        if (i > 0u) [data appendBytes:"\0" length:1u];
+        NSData *u = [q[(NSUInteger)i] dataUsingEncoding:NSUTF8StringEncoding];
+        if (u.length > 0u) [data appendData:u];
+    }
+    NSUInteger n = data.length < cap ? data.length : cap;
+    if (n > 0u) memcpy(out_buf, data.bytes, n);
+    [q removeAllObjects];
+    return (uint32_t)n;
+}
+
+// ----------------------------------------------------------------------------
+// Pure UIKit Picture Viewer Lightbox (`bk_lightbox_show`)
+// ----------------------------------------------------------------------------
+
+static NSCache<NSString *, UIImage *> *bk_ios_picture_cache(void) {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [[NSCache alloc] init]; cache.countLimit = 8; });
+    return cache;
+}
+
+static NSArray<NSString *> *bk_ios_lightbox_parse_paths(const uint8_t *buf, size_t len) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    if (!buf || len < 4u) return out;
+    NSUInteger pos = 0;
+    uint32_t count = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+    pos = 4u;
+    for (uint32_t i = 0; i < count && pos + 4u <= len; i++) {
+        uint32_t n = (uint32_t)buf[pos] | ((uint32_t)buf[pos + 1u] << 8) | ((uint32_t)buf[pos + 2u] << 16) | ((uint32_t)buf[pos + 3u] << 24);
+        pos += 4u;
+        if ((size_t)n > len - pos) break;
+        NSString *p = [[NSString alloc] initWithBytes:buf + pos length:n encoding:NSUTF8StringEncoding];
+        if (p) [out addObject:p];
+        pos += n;
+    }
+    return out;
+}
+
+static UIImage *bk_ios_decode_picture(NSString *path) {
+    if (path.length == 0u) return nil;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!src) return nil;
+    NSDictionary *opts = @{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @4096,
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+    };
+    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    if (!cg) return nil;
+    UIImage *img = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return img;
+}
+
+@interface BKIOSPictureViewerViewController : UIViewController <UIScrollViewDelegate, UIGestureRecognizerDelegate>
+@property (nonatomic, copy) NSArray<NSString *> *bkPaths;
+@property (nonatomic, assign) NSInteger bkIndex;
+@property (nonatomic, assign) BOOL bkImageLoaded;
+@property (nonatomic, assign) NSUInteger bkGeneration;
+@property (nonatomic, strong) UIScrollView *bkScroll;
+@property (nonatomic, strong) UIImageView *bkImageView;
+@property (nonatomic, strong) UILabel *bkCounterLabel;
+@property (nonatomic, strong) UILabel *bkStatusLabel;
+@property (nonatomic, strong) UIButton *bkCloseButton;
+- (instancetype)initWithPaths:(NSArray<NSString *> *)paths index:(NSUInteger)index;
+- (void)bkShowIndex:(NSInteger)index;
+- (void)bkKeyClose;
+- (void)bkKeyNext;
+- (void)bkKeyPrev;
+- (void)bkTapAtPoint:(CGPoint)pt;
+- (void)bkDoubleTapAtPoint:(CGPoint)pt;
+- (NSString *)bkCounterText;
+- (CGFloat)bkZoomScale;
+@end
+
+@implementation BKIOSPictureViewerViewController
+- (instancetype)initWithPaths:(NSArray<NSString *> *)paths index:(NSUInteger)index {
+    self = [super initWithNibName:nil bundle:nil];
+    if (!self) return nil;
+    _bkPaths = [paths copy];
+    _bkIndex = (NSInteger)index;
+    _bkImageLoaded = NO;
+    _bkGeneration = 0u;
+    self.modalPresentationStyle = UIModalPresentationFullScreen;
+    self.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    return self;
+}
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (void)loadView {
+    UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 844)];
+    v.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.96];
+    v.accessibilityViewIsModal = YES;
+    self.view = v;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.bkScroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    self.bkScroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.bkScroll.backgroundColor = [UIColor clearColor];
+    self.bkScroll.showsHorizontalScrollIndicator = NO;
+    self.bkScroll.showsVerticalScrollIndicator = NO;
+    self.bkScroll.bouncesZoom = YES;
+    self.bkScroll.minimumZoomScale = 1.0;
+    self.bkScroll.maximumZoomScale = 8.0;
+    self.bkScroll.delegate = self;
+    [self.view addSubview:self.bkScroll];
+
+    self.bkImageView = [[UIImageView alloc] initWithFrame:CGRectZero];
+    self.bkImageView.contentMode = UIViewContentModeScaleAspectFit;
+    self.bkImageView.userInteractionEnabled = YES;
+    self.bkImageView.isAccessibilityElement = YES;
+    self.bkImageView.accessibilityTraits = UIAccessibilityTraitImage;
+    [self.bkScroll addSubview:self.bkImageView];
+
+    self.bkCounterLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.bkCounterLabel.textAlignment = NSTextAlignmentCenter;
+    self.bkCounterLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+    self.bkCounterLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+    self.bkCounterLabel.userInteractionEnabled = NO;
+    [self.view addSubview:self.bkCounterLabel];
+
+    self.bkStatusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.bkStatusLabel.textAlignment = NSTextAlignmentCenter;
+    self.bkStatusLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightRegular];
+    self.bkStatusLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.75];
+    self.bkStatusLabel.userInteractionEnabled = NO;
+    [self.view addSubview:self.bkStatusLabel];
+
+    self.bkCloseButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.bkCloseButton setTitle:@"Close" forState:UIControlStateNormal];
+    [self.bkCloseButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    self.bkCloseButton.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+    self.bkCloseButton.accessibilityLabel = @"Close";
+    [self.bkCloseButton addTarget:self action:@selector(bkCloseTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.bkCloseButton];
+
+    UITapGestureRecognizer *single = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onSingleTap:)];
+    single.numberOfTapsRequired = 1;
+    single.cancelsTouchesInView = NO;
+    single.delegate = self;
+    [self.view addGestureRecognizer:single];
+    UITapGestureRecognizer *dbl = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onDoubleTap:)];
+    dbl.numberOfTapsRequired = 2;
+    dbl.delegate = self;
+    [self.bkScroll addGestureRecognizer:dbl];
+    [single requireGestureRecognizerToFail:dbl];
+
+    [self bkShowIndex:self.bkIndex];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    self.bkScroll.frame = self.view.bounds;
+    UIEdgeInsets sa = self.view.safeAreaInsets;
+    self.bkCounterLabel.frame = CGRectMake(0.0, sa.top + 10.0, self.view.bounds.size.width, 22.0);
+    self.bkStatusLabel.frame = CGRectMake(20.0, (self.view.bounds.size.height - 24.0) * 0.5, self.view.bounds.size.width - 40.0, 24.0);
+    self.bkCloseButton.frame = CGRectMake(self.view.bounds.size.width - 76.0, sa.top + 6.0, 64.0, 32.0);
+    if (self.bkScroll.zoomScale <= 1.001) [self bkFitImage];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self becomeFirstResponder];
+}
+- (void)bkFitImage {
+    CGFloat w = self.view.bounds.size.width, h = self.view.bounds.size.height;
+    if (w < 4.0 || h < 4.0) return;
+    CGSize sz = self.bkImageView.image ? self.bkImageView.image.size : CGSizeMake(1.0, 1.0);
+    if (sz.width < 1.0 || sz.height < 1.0) sz = CGSizeMake(1.0, 1.0);
+    CGFloat availW = fmax(1.0, w - 40.0), availH = fmax(1.0, h - 120.0);
+    CGFloat k = fmin(availW / sz.width, availH / sz.height);
+    if (k > 1.0) k = 1.0;
+    CGFloat iw = fmax(1.0, sz.width * k), ih = fmax(1.0, sz.height * k);
+    self.bkImageView.frame = CGRectMake((w - iw) * 0.5, (h - ih) * 0.5, iw, ih);
+    self.bkScroll.contentSize = CGSizeMake(w, h);
+    self.bkScroll.contentInset = UIEdgeInsetsZero;
+}
+- (void)bkUpdateLabels {
+    NSInteger count = (NSInteger)self.bkPaths.count;
+    NSInteger cur = count > 0 ? self.bkIndex + 1 : 0;
+    NSString *text = [NSString stringWithFormat:@"Image %ld of %ld", (long)cur, (long)count];
+    self.bkCounterLabel.text = text;
+    self.view.accessibilityValue = text;
+    NSString *name = count > 0 ? self.bkPaths[(NSUInteger)self.bkIndex].lastPathComponent : @"";
+    self.bkImageView.accessibilityLabel = name.length > 0 ? name : @"Picture";
+    self.bkImageView.accessibilityValue = text;
+}
+- (void)bkShowIndex:(NSInteger)index {
+    NSInteger count = (NSInteger)self.bkPaths.count;
+    if (count <= 0) return;
+    if (index < 0) index = 0;
+    if (index >= count) index = count - 1;
+    self.bkIndex = index;
+    self.bkImageLoaded = NO;
+    self.bkGeneration = self.bkGeneration + 1u;
+    [self.bkScroll setZoomScale:1.0 animated:NO];
+    [self bkUpdateLabels];
+    NSString *path = self.bkPaths[(NSUInteger)index];
+    self.bkImageView.image = nil;
+    UIImage *cached = [bk_ios_picture_cache() objectForKey:path];
+    if (cached) {
+        self.bkImageView.image = cached;
+        self.bkImageLoaded = YES;
+        self.bkStatusLabel.text = @"";
+        self.bkStatusLabel.hidden = YES;
+        [self bkResetScroll];
+        return;
+    }
+    self.bkStatusLabel.text = @"Loading…";
+    self.bkStatusLabel.hidden = NO;
+    NSUInteger gen = self.bkGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        UIImage *img = bk_ios_decode_picture(path);
+        if (img) [bk_ios_picture_cache() setObject:img forKey:path];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BKIOSPictureViewerViewController *s = weakSelf;
+            if (!s || gen != s.bkGeneration) return;
+            s.bkImageLoaded = img != nil;
+            s.bkImageView.image = img;
+            s.bkStatusLabel.text = img ? @"" : @"Unable to load image";
+            s.bkStatusLabel.hidden = (img != nil);
+            [s bkFitImage];
+            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, s.bkImageView);
+        });
+    });
+}
+- (void)bkResetScroll {
+    self.bkScroll.zoomScale = 1.0;
+    self.bkScroll.contentOffset = CGPointZero;
+    [self bkFitImage];
+}
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+    (void)scrollView;
+    return self.bkImageView;
+}
+- (void)scrollViewDidZoom:(UIScrollView *)scrollView {
+    CGFloat w = self.bkImageView.frame.size.width, h = self.bkImageView.frame.size.height;
+    UIEdgeInsets ins = UIEdgeInsetsZero;
+    if (w < scrollView.bounds.size.width) ins.left = (scrollView.bounds.size.width - w) * 0.5;
+    if (h < scrollView.bounds.size.height) ins.top = (scrollView.bounds.size.height - h) * 0.5;
+    scrollView.contentInset = ins;
+}
+- (void)bkKeyClose {
+    if (self.presentingViewController) [self dismissViewControllerAnimated:NO completion:nil];
+    else [self.view removeFromSuperview];
+}
+- (void)bkKeyNext {
+    if (self.bkIndex + 1 < (NSInteger)self.bkPaths.count) [self bkShowIndex:self.bkIndex + 1];
+}
+- (void)bkKeyPrev {
+    if (self.bkIndex > 0) [self bkShowIndex:self.bkIndex - 1];
+}
+- (void)bkTapAtPoint:(CGPoint)pt {
+    CGRect imgInView = [self.bkImageView convertRect:self.bkImageView.bounds toView:self.view];
+    if (CGRectIsEmpty(imgInView) || !CGRectContainsPoint(imgInView, pt)) [self bkKeyClose];
+}
+- (void)bkDoubleTapAtPoint:(CGPoint)pt {
+    if (!self.bkImageView.image) return;
+    if (self.bkScroll.zoomScale > 1.05) {
+        [self.bkScroll setZoomScale:1.0 animated:NO];
+        [self bkFitImage];
+        return;
+    }
+    CGPoint p = [self.bkScroll convertPoint:pt fromView:self.view];
+    CGSize sz = CGSizeMake(self.bkScroll.bounds.size.width / 2.5, self.bkScroll.bounds.size.height / 2.5);
+    CGRect rect = CGRectMake(p.x - sz.width * 0.5, p.y - sz.height * 0.5, sz.width, sz.height);
+    [self.bkScroll zoomToRect:rect animated:NO];
+}
+- (void)onSingleTap:(UITapGestureRecognizer *)gr {
+    [self bkTapAtPoint:[gr locationInView:self.view]];
+}
+- (void)onDoubleTap:(UITapGestureRecognizer *)gr {
+    [self bkDoubleTapAtPoint:[gr locationInView:self.view]];
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    (void)gestureRecognizer; (void)other;
+    return YES;
+}
+- (void)bkCloseTapped:(id)sender { (void)sender; [self bkKeyClose]; }
+- (void)bkKeyCloseAction:(id)sender { (void)sender; [self bkKeyClose]; }
+- (void)bkKeyNextAction:(id)sender { (void)sender; [self bkKeyNext]; }
+- (void)bkKeyPrevAction:(id)sender { (void)sender; [self bkKeyPrev]; }
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    NSMutableArray<UIKeyCommand *> *cmds = [NSMutableArray array];
+#if defined(__IPHONE_13_4) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 130400
+    UIKeyCommand *esc = [UIKeyCommand keyCommandWithInput:UIKeyInputEscape modifierFlags:0 action:@selector(bkKeyCloseAction:)];
+    UIKeyCommand *space = [UIKeyCommand keyCommandWithInput:@" " modifierFlags:0 action:@selector(bkKeyCloseAction:)];
+    UIKeyCommand *left = [UIKeyCommand keyCommandWithInput:UIKeyInputLeftArrow modifierFlags:0 action:@selector(bkKeyPrevAction:)];
+    UIKeyCommand *right = [UIKeyCommand keyCommandWithInput:UIKeyInputRightArrow modifierFlags:0 action:@selector(bkKeyNextAction:)];
+    for (UIKeyCommand *c in @[esc, space, left, right]) {
+        if (@available(iOS 15.0, *)) c.wantsPriorityOverSystemBehavior = YES;
+        [cmds addObject:c];
+    }
+#endif
+    return cmds;
+}
+- (NSString *)bkCounterText { return self.bkCounterLabel.text ?: @""; }
+- (CGFloat)bkZoomScale { return self.bkScroll.zoomScale; }
+@end
+
+void bk_lightbox_show(uint64_t handle, const uint8_t *paths_buf, size_t paths_len, uint32_t index) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->canvas) return;
+    @autoreleasepool {
+        NSArray<NSString *> *paths = bk_ios_lightbox_parse_paths(paths_buf, paths_len);
+        if (paths.count == 0u) return;
+        UIViewController *root = slot->window.rootViewController ?: slot->canvas.window.rootViewController ?: slot->canvas.bkRootViewController;
+        if (!root) return;
+        UIViewController *top = root;
+        while (top.presentedViewController && !top.presentedViewController.isBeingDismissed) top = top.presentedViewController;
+        BKIOSPictureViewerViewController *viewer = [[BKIOSPictureViewerViewController alloc] initWithPaths:paths index:(NSUInteger)index];
+        void (^present)(void) = ^{ [top presentViewController:viewer animated:NO completion:nil]; };
+        if ([top isKindOfClass:[BKIOSPictureViewerViewController class]]) {
+            [top dismissViewControllerAnimated:NO completion:present];
+        } else {
+            present();
+        }
     }
 }
 

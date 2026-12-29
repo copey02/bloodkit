@@ -848,3 +848,53 @@ willDisplayMenuForConfiguration:(UIContextMenuConfiguration *)configuration
     }
     return NO;
 }
+
+// ----------------------------------------------------------------------------
+// iPadOS Main Menu / Cmd-Hold HUD Commands
+// ----------------------------------------------------------------------------
+
+static UIKeyCommand *bk_ios_menu_key(NSString *title, NSString *input, UIKeyModifierFlags mods, SEL action) {
+    UIKeyCommand *cmd = [UIKeyCommand keyCommandWithInput:input modifierFlags:mods action:action];
+    cmd.discoverabilityTitle = title;
+    cmd.wantsPriorityOverSystemBehavior = NO; // never steal Tab/arrows/Space/Return from UIFocusSystem
+    return cmd;
+}
+
+/// Standard responder-chain commands offered to the iPadOS 26+ main menu / Cmd-hold HUD.
+static NSArray<UIMenu *> *bk_ios_r2_host_menus(void) {
+    NSArray<UIKeyCommand *> *items = @[
+        bk_ios_menu_key(@"Undo", @"z", UIKeyModifierCommand, @selector(undo:)),
+        bk_ios_menu_key(@"Redo", @"z", UIKeyModifierCommand | UIKeyModifierShift, @selector(redo:)),
+        bk_ios_menu_key(@"Cut", @"x", UIKeyModifierCommand, @selector(cut:)),
+        bk_ios_menu_key(@"Copy", @"c", UIKeyModifierCommand, @selector(copy:)),
+        bk_ios_menu_key(@"Paste", @"v", UIKeyModifierCommand, @selector(paste:)),
+        bk_ios_menu_key(@"Select All", @"a", UIKeyModifierCommand, @selector(selectAll:)),
+        bk_ios_menu_key(@"Find…", @"f", UIKeyModifierCommand, @selector(bkPerformMenuFind:)),
+    ];
+    UIMenu *actions = [UIMenu menuWithTitle:@"Actions" image:nil identifier:@"bk.actions" options:0 children:items];
+    return @[actions];
+}
+
+NSArray<UIMenu *> *bk_r2_ios_host_menus(void) { return bk_ios_r2_host_menus(); }
+
+static void bk_ios_r2_install_menu(id<UIMenuBuilder> builder) {
+    if (!builder) return;
+    NSArray<UIMenu *> *menus = bk_ios_r2_host_menus();
+    for (UIMenu *m in menus) {
+        @try {
+            if ([builder menuForIdentifier:m.identifier] != nil) continue;
+            [builder insertSiblingMenu:m afterMenuForIdentifier:UIMenuView];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+}
+
+- (void)buildMenuWithBuilder:(id<UIMenuBuilder>)builder {
+    [super buildMenuWithBuilder:builder];
+    bk_ios_r2_install_menu(builder);
+}
+- (void)bkPerformMenuFind:(UICommand *)sender {
+    (void)sender;
+    [[UIApplication sharedApplication] sendAction:@selector(bkPerformFind:) to:nil from:self forEvent:nil];
+}

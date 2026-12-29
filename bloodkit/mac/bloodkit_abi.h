@@ -687,6 +687,11 @@ void     bk_context_menu_show(uint64_t handle, float x_pt, float y_pt,
 void     bk_context_menu_show_from(uint64_t handle, float x_pt, float y_pt, float w_pt, float h_pt,
                                    const BkContextMenuItem *items, size_t item_count,
                                    const uint8_t *strings, size_t strings_len);
+// Picture viewer / lightbox: length-prefixed binary path list `[u32 count][u32 len][utf8]...` little-endian.
+void     bk_lightbox_show(uint64_t handle, const uint8_t *paths_buf, size_t paths_len, uint32_t index);
+// Dropped paths queued by native paste (iOS): NUL-separated UTF-8 buffer.
+uint32_t bk_dropped_paths_count(uint64_t handle);
+uint32_t bk_take_dropped_paths(uint64_t handle, uint8_t *out_buf, size_t cap);
 
 uint32_t bk_open_panel(uint64_t handle,
                        const uint8_t *title, size_t title_len,
@@ -909,6 +914,18 @@ enum {
     BK_NTF_OCCLUDED   = 1u << 5, // covered by higher modal/sheet/alert/menu or clipped out
     BK_NTF_SEARCH     = 1u << 6, // search field styling hints
     BK_NTF_PLAIN      = 1u << 7, // macOS: borderless / no-bezel NSTextField for grouped form rows & inspectors
+    BK_NTF_FIND_BAR   = 1u << 8, // NSTextView: usesFindBar + incrementalSearchingEnabled
+    BK_NTF_SPELL      = 1u << 9, // prose spell checking (code/plain mode disables it)
+    BK_NTF_CODE       = 1u << 10, // plain/code mode: disable smart quotes/dashes/replacement/autocorrect
+    BK_NTF_RETURN_SENDS = 1u << 11, // Return submits instead of inserting a newline
+    BK_NTF_ALTERNATE_RETURN = 1u << 12, // Option+Return (Mac) / Shift+Return (iOS) alternate submit
+    BK_NTF_ACCEPTS_FILES = 1u << 13, // paste/drop files and images as file-drop events
+};
+
+// Dedicated high bit on BkEvent.b for BK_EV_NATIVE_TEXT_SUBMITTED: alternate submit.
+// Return-key-type values (BK_RETURN_GOOGLE = 2, etc.) never set this bit.
+enum {
+    BK_EVTEXT_FLAG_ALTERNATE = 1u << 20,
 };
 
 typedef struct {
@@ -975,6 +992,9 @@ void     bk_native_text_sync(uint64_t handle,
                              const BkNativeTextField *fields, size_t field_count,
                              const BkTextOccluder *occluders, size_t occluder_count,
                              const uint8_t *strings, size_t strings_len);
+// Font-style truncation cache diagnostics (tests).
+uint32_t bk_text_truncation_cache_count(void);
+void     bk_text_truncation_cache_clear(void);
 uint32_t bk_native_text_poll(uint64_t handle, uint32_t field_id,
                              uint32_t *out_flags, uint8_t *out_buf, size_t cap);
 void     bk_native_text_set_focus(uint64_t handle, uint32_t field_id, uint32_t focused);
@@ -1283,6 +1303,7 @@ enum {
     BK_NCTL_KIND_DATE_PICKER = 9,
     BK_NCTL_KIND_COLOR_WELL  = 10,
     BK_NCTL_KIND_SPINNER     = 11, // UIActivityIndicatorView / NSProgressIndicator: the system turns it, the app draws no frame
+    BK_NCTL_KIND_PULSE_GRID  = 12, // BKPulseGridView / BKIOSPulseGridView: explicit 12-dot shimmering working grid
 };
 
 enum {

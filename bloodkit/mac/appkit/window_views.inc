@@ -1,4 +1,10 @@
 // ----------------------------------------------------------------------------
+// Session-Relative Clock Origin (anchored once at host startup)
+// ----------------------------------------------------------------------------
+
+static double g_session_t0 = 0.0;
+
+// ----------------------------------------------------------------------------
 // Menu Action Dispatcher
 // ----------------------------------------------------------------------------
 
@@ -72,7 +78,26 @@ static BKMenuTarget *g_status_target = nil;
 - (BOOL)isAccessibilityElement { return NO; }
 @end
 
-static NSView *bk_make_glass_subview(uint32_t style) {
+/// Pre-macOS 26 NSVisualEffectView material mapping for the four glass styles
+/// (0=Regular, 1=Clear, 2=Sidebar, 3=HUD). Regular/Clear never map to dark HUD.
+NSVisualEffectMaterial bk_r2_mac_glass_fallback_material(uint32_t style) {
+    if (style == 2) return NSVisualEffectMaterialSidebar;
+    if (style == 3) return NSVisualEffectMaterialHUDWindow;
+    return NSVisualEffectMaterialUnderWindowBackground;
+}
+
+static NSView *bk_make_glass_subview_with_rt(uint32_t style, BOOL reduceTransparency) {
+    // Reduce Transparency (and Increase Contrast mirroring it on macOS 26/27): use an opaque
+    // solid fallback with a hairline boundary so window edges never collapse.
+    if (reduceTransparency) {
+        NSView *solid = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
+        solid.wantsLayer = YES;
+        solid.layer.backgroundColor = [NSColor windowBackgroundColor].CGColor;
+        solid.layer.borderColor = [NSColor separatorColor].CGColor;
+        solid.layer.borderWidth = 0.5;
+        solid.alphaValue = 0.0;
+        return solid;
+    }
     NSView *v = nil;
     if (style == 0 || style == 1) {
         Class glassCls = NSClassFromString(@"NSGlassEffectView");
@@ -91,12 +116,20 @@ static NSView *bk_make_glass_subview(uint32_t style) {
         ve.wantsLayer = YES;
         ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
         ve.state = NSVisualEffectStateFollowsWindowActiveState;
-        ve.material = (style == 2) ? NSVisualEffectMaterialSidebar : NSVisualEffectMaterialHUDWindow;
+        ve.material = bk_r2_mac_glass_fallback_material(style);
         v = ve;
     }
     // Rune invariant: park visible at alphaValue=0 so AppKit builds backdrop layers immediately!
     v.alphaValue = 0.0;
     return v;
+}
+
+NSView *bk_make_glass_subview(uint32_t style) {
+    return bk_make_glass_subview_with_rt(style, [NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceTransparency ? YES : NO);
+}
+
+NSView *bk_r2_make_glass_subview_for_test(uint32_t style, uint32_t reduceTransparency) {
+    return bk_make_glass_subview_with_rt(style, reduceTransparency != 0u);
 }
 
 static void bk_apply_glass_radius(NSView *v, float radius_pt) {
@@ -248,6 +281,15 @@ static NSAccessibilityRole bk_ax_role(uint32_t r) {
 // ----------------------------------------------------------------------------
 
 static BOOL bk_is_tab(NSEvent *event) { return event.type == NSEventTypeKeyDown && event.keyCode == 48; }
+
+// Non-activating HUD / floating utility panel: never activates the app or makes itself main.
+// Clicking it over another app leaves NSApp.isActive == NO and the existing key window untouched.
+@interface BKPanel : NSPanel
+@property (nonatomic, assign) uint64_t bkHandle;
+@end
+@implementation BKPanel
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
 
 @implementation BKWindow
 - (BOOL)canBecomeKeyWindow { return YES; }

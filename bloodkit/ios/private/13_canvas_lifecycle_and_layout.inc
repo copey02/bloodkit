@@ -443,6 +443,7 @@ static void bk_update_window_insets(BkWindowSlot *slot, UIEdgeInsets sa) {
     [super layoutSubviews];
     if (_materialHost) _materialHost.frame = self.frame;
     [self syncMetalLayerFrame];
+    [self sampleKeyboardGuide];
     if (_isSubSurface) {
         [self updateSubSurfaceDrawableMetrics];
         [self requestDisplayLinkWake:YES];

@@ -17,6 +17,18 @@ typedef struct {
 
 static BkTruncCacheEntry g_truncCache[1024];
 
+/// Diagnostic seam used by the native regression tests: count distinct valid truncation cache entries.
+uint32_t bk_text_truncation_cache_count(void) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < 1024u; i++) if (g_truncCache[i].valid) n++;
+    return n;
+}
+
+/// Clears the truncation cache so tests can count fresh entries deterministically.
+void bk_text_truncation_cache_clear(void) {
+    memset(g_truncCache, 0, sizeof(g_truncCache));
+}
+
 /// The width of each UTF-16 unit of the line, by its place in the text, or nil if the whole line runs from left to right.
 static NSData *bk_rtl_advances(CTLineRef line, NSUInteger len) {
     CFArrayRef runs = CTLineGetGlyphRuns(line);
@@ -91,7 +103,12 @@ uint32_t bk_metal_text_truncate_bytes(BkMetalEngine *eng,
 
     uint32_t qw = (uint32_t)lroundf(max_w_pt * 2.0f);
     uint32_t qsz = (uint32_t)lroundf(font_size_pt * 4.0f);
-    uint64_t key = bk_fnv1a64(text, text_len) ^ ((uint64_t)qw << 32) ^ ((uint64_t)qsz << 12) ^ ((uint64_t)weight << 1) ^ (mono ? 1ULL : 0ULL);
+    // Encode the full font-style bitmask (proportional/mono/tabular/italic) with the other key inputs.
+    uint64_t key = bk_fnv1a64(text, text_len);
+    key = (key ^ (uint64_t)qw) * 1099511628211ULL;
+    key = (key ^ (uint64_t)qsz) * 1099511628211ULL;
+    key = (key ^ (uint64_t)weight) * 1099511628211ULL;
+    key = (key ^ (uint64_t)mono) * 1099511628211ULL;
     BkTruncCacheEntry *ce = &g_truncCache[key & 1023u];
     if (ce->valid && ce->key == key && ce->result <= text_len) {
         return ce->result;

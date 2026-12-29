@@ -2,6 +2,8 @@
 // Thread-Safe Wakeup, Dock Badge, Color Panel, Share Sheet, Notifications, Keychain & Fonts
 // ----------------------------------------------------------------------------
 
+#import <ImageIO/ImageIO.h>
+
 @interface BKColorPanelTarget : NSObject
 @property (nonatomic, assign) uint64_t bkHandle;
 - (void)onColorChanged:(NSColorPanel *)panel;
@@ -694,5 +696,336 @@ uint32_t bk_vertical_bar_edge(uint64_t handle) {
 
 uint32_t bk_reserved_regions(uint64_t handle, uint32_t kind, BkRect *out_rects, size_t max_rects) {
     (void)handle; (void)kind; (void)out_rects; (void)max_rects;
+    return 0u;
+}
+
+// ----------------------------------------------------------------------------
+// Native macOS Picture Viewer / Lightbox (`bk_lightbox_show`) + dropped-path stubs
+// ----------------------------------------------------------------------------
+
+/// Parses the length-prefixed binary path buffer: `[u32 count][u32 byte_len][utf8]...` (little-endian).
+static NSArray<NSString *> *bk_lightbox_parse_paths(const uint8_t *buf, size_t len) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    if (!buf || len < 4u) return out;
+    NSUInteger pos = 0;
+    uint32_t count = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+    pos = 4u;
+    for (uint32_t i = 0; i < count && pos + 4u <= len; i++) {
+        uint32_t n = (uint32_t)buf[pos] | ((uint32_t)buf[pos + 1u] << 8) | ((uint32_t)buf[pos + 2u] << 16) | ((uint32_t)buf[pos + 3u] << 24);
+        pos += 4u;
+        if ((size_t)n > len - pos) break;
+        NSString *p = [[NSString alloc] initWithBytes:buf + pos length:n encoding:NSUTF8StringEncoding];
+        if (p) [out addObject:p];
+        pos += n;
+    }
+    return out;
+}
+
+@interface BKPassthroughLabel : NSTextField
+@end
+@implementation BKPassthroughLabel
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+@end
+
+static NSCache<NSString *, NSImage *> *bk_picture_cache(void) {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [[NSCache alloc] init]; cache.countLimit = 8; });
+    return cache;
+}
+
+static CGImageRef bk_picture_decode_cgimage(NSString *path) {
+    if (path.length == 0u) return NULL;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!src) return NULL;
+    NSDictionary *opts = @{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @4096,
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+    };
+    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    return cg;
+}
+
+@interface BKPictureViewer : NSView <NSGestureRecognizerDelegate>
+@property (nonatomic, strong) NSArray<NSString *> *paths;
+@property (nonatomic, assign) NSInteger index;
+@property (nonatomic, assign) uint32_t generation;
+@property (nonatomic, assign) BOOL loaded;
+@property (nonatomic, strong) NSScrollView *scroll;
+@property (nonatomic, strong) NSImageView *imageView;
+@property (nonatomic, strong) BKPassthroughLabel *counterLabel;
+@property (nonatomic, strong) BKPassthroughLabel *statusLabel;
+@property (nonatomic, strong) NSButton *closeButton;
+@property (nonatomic, weak) NSResponder *previousResponder;
+@property (nonatomic, strong) id keyMonitor;
+- (instancetype)initWithPaths:(NSArray<NSString *> *)paths index:(NSInteger)index;
+- (void)bkShowIndex:(NSInteger)index;
+- (void)bkClose;
+- (void)bkStepBy:(NSInteger)delta;
+- (void)bkToggleZoomAtPoint:(NSPoint)pt;
+@end
+
+@implementation BKPictureViewer {
+    BOOL _zoomed;
+}
+- (instancetype)initWithPaths:(NSArray<NSString *> *)paths index:(NSInteger)index {
+    self = [super initWithFrame:NSZeroRect];
+    if (!self) return nil;
+    _paths = [paths copy];
+    _index = 0;
+    _generation = 0u;
+    _loaded = NO;
+    _zoomed = NO;
+    self.wantsLayer = YES;
+    self.layer.backgroundColor = [NSColor colorWithWhite:0.0 alpha:0.92].CGColor;
+    self.accessibilityElement = YES;
+    self.accessibilityRole = NSAccessibilityImageRole;
+    self.accessibilityLabel = @"Picture Viewer";
+
+    _scroll = [[NSScrollView alloc] initWithFrame:self.bounds];
+    _scroll.drawsBackground = NO;
+    _scroll.borderType = NSNoBorder;
+    _scroll.hasHorizontalScroller = YES;
+    _scroll.hasVerticalScroller = YES;
+    _scroll.autohidesScrollers = YES;
+    _scroll.allowsMagnification = YES;
+    _scroll.minMagnification = 1.0;
+    _scroll.maxMagnification = 8.0;
+    _scroll.magnification = 1.0;
+    _scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [self addSubview:_scroll];
+
+    _imageView = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    _imageView.imageScaling = NSImageScaleProportionallyUpOrDown;
+    _imageView.imageAlignment = NSImageAlignCenter;
+    _imageView.editable = NO;
+    _imageView.allowsCutCopyPaste = NO;
+    [_scroll setDocumentView:_imageView];
+
+    _counterLabel = [[BKPassthroughLabel alloc] initWithFrame:NSZeroRect];
+    _counterLabel.bezeled = NO;
+    _counterLabel.drawsBackground = NO;
+    _counterLabel.editable = NO;
+    _counterLabel.selectable = NO;
+    _counterLabel.alignment = NSTextAlignmentCenter;
+    _counterLabel.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+    _counterLabel.textColor = [NSColor colorWithWhite:1.0 alpha:0.92];
+    _counterLabel.stringValue = @"";
+    _counterLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:_counterLabel];
+
+    _statusLabel = [[BKPassthroughLabel alloc] initWithFrame:NSZeroRect];
+    _statusLabel.bezeled = NO;
+    _statusLabel.drawsBackground = NO;
+    _statusLabel.editable = NO;
+    _statusLabel.selectable = NO;
+    _statusLabel.alignment = NSTextAlignmentCenter;
+    _statusLabel.font = [NSFont systemFontOfSize:15.0 weight:NSFontWeightRegular];
+    _statusLabel.textColor = [NSColor colorWithWhite:1.0 alpha:0.75];
+    _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:_statusLabel];
+
+    _closeButton = [NSButton buttonWithTitle:@"Close" target:self action:@selector(bkCloseButtonClicked:)];
+    _closeButton.bezelStyle = NSBezelStyleCircular;
+    _closeButton.refusesFirstResponder = YES;
+    _closeButton.keyEquivalent = @"";
+    _closeButton.accessibilityLabel = @"Close";
+    _closeButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:_closeButton];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_counterLabel.topAnchor constraintEqualToAnchor:self.topAnchor constant:16.0],
+        [_counterLabel.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+        [_statusLabel.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+        [_statusLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_closeButton.topAnchor constraintEqualToAnchor:self.topAnchor constant:12.0],
+        [_closeButton.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-14.0],
+    ]];
+
+    NSClickGestureRecognizer *single = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(onSingleClick:)];
+    single.numberOfClicksRequired = 1;
+    single.delegate = self;
+    [_scroll addGestureRecognizer:single];
+    NSClickGestureRecognizer *dbl = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(onDoubleClick:)];
+    dbl.numberOfClicksRequired = 2;
+    dbl.delegate = self;
+    [_imageView addGestureRecognizer:dbl];
+
+    __weak typeof(self) weakSelf = self;
+    _keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+        BKPictureViewer *s = weakSelf;
+        if (!s || !s.window || event.window != s.window) return event;
+        NSEventModifierFlags mods = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
+        if (mods != 0) return event;
+        if (event.keyCode == 53u) { [s bkClose]; return nil; }              // Escape
+        if (event.keyCode == 49u) { [s bkClose]; return nil; }              // Space
+        if (event.keyCode == 123u) { [s bkStepBy:-1]; return nil; }         // Left
+        if (event.keyCode == 124u) { [s bkStepBy:1]; return nil; }          // Right
+        return event;
+    }];
+    [self bkShowIndex:index];
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)becomeFirstResponder { return YES; }
+- (void)dealloc {
+    if (_keyMonitor) [NSEvent removeMonitor:_keyMonitor];
+    _keyMonitor = nil;
+}
+- (void)layout {
+    [super layout];
+    if (!_zoomed) [self fitImage];
+}
+- (void)fitImage {
+    NSImage *img = _imageView.image;
+    NSRect b = _scroll.bounds;
+    if (!img || b.size.width < 4.0 || b.size.height < 4.0) {
+        _imageView.frame = NSMakeRect(0.0, 0.0, b.size.width, b.size.height);
+        return;
+    }
+    NSSize isz = img.size;
+    if (isz.width < 1.0 || isz.height < 1.0) isz = NSMakeSize(1.0, 1.0);
+    CGFloat pad = 24.0;
+    CGFloat availW = fmax(1.0, b.size.width - pad * 2.0);
+    CGFloat availH = fmax(1.0, b.size.height - pad * 2.0 - 28.0);
+    CGFloat k = fmin(availW / isz.width, availH / isz.height);
+    if (k > 1.0) k = 1.0;
+    CGFloat w = fmax(1.0, isz.width * k);
+    CGFloat h = fmax(1.0, isz.height * k);
+    _imageView.frame = NSMakeRect((b.size.width - w) * 0.5, (b.size.height - h) * 0.5 + 12.0, w, h);
+}
+- (void)bkUpdateLabels {
+    NSInteger count = (NSInteger)_paths.count;
+    NSInteger cur = count > 0 ? _index + 1 : 0;
+    NSString *v = [NSString stringWithFormat:@"Image %ld of %ld", (long)cur, (long)count];
+    self.accessibilityValue = v;
+    _counterLabel.stringValue = v;
+    NSString *name = count > 0 ? _paths[(NSUInteger)_index].lastPathComponent : @"";
+    self.accessibilityLabel = name.length > 0 ? name : @"Picture Viewer";
+}
+- (void)bkShowIndex:(NSInteger)index {
+    NSInteger count = (NSInteger)_paths.count;
+    if (count <= 0) return;
+    if (index < 0) index = 0;
+    if (index >= count) index = count - 1;
+    _index = index;
+    _zoomed = NO;
+    _scroll.magnification = 1.0;
+    _loaded = NO;
+    [self bkUpdateLabels];
+    NSString *path = _paths[(NSUInteger)_index];
+    NSImage *cached = [bk_picture_cache() objectForKey:path];
+    if (cached) {
+        _imageView.image = cached;
+        _loaded = YES;
+        _statusLabel.stringValue = @"";
+        _statusLabel.hidden = YES;
+        [_scroll.contentView scrollToPoint:NSZeroPoint];
+        [self fitImage];
+        return;
+    }
+    _imageView.image = nil;
+    _statusLabel.hidden = NO;
+    _statusLabel.stringValue = @"Loading…";
+    uint32_t gen = ++_generation;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        CGImageRef cg = bk_picture_decode_cgimage(path);
+        NSImage *img = cg ? [[NSImage alloc] initWithCGImage:cg size:NSZeroSize] : nil;
+        if (cg) CGImageRelease(cg);
+        if (img) [bk_picture_cache() setObject:img forKey:path];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BKPictureViewer *s = weakSelf;
+            if (!s || gen != s.generation) return;
+            s->_loaded = img != nil;
+            s->_imageView.image = img;
+            s->_statusLabel.stringValue = img ? @"" : @"Unable to load image";
+            s->_statusLabel.hidden = (img != nil);
+            [s fitImage];
+        });
+    });
+}
+- (void)bkStepBy:(NSInteger)delta {
+    NSInteger count = (NSInteger)_paths.count;
+    if (count <= 1) return;
+    NSInteger next = _index + delta;
+    if (next < 0 || next >= count) return;
+    [self bkShowIndex:next];
+}
+- (void)bkClose {
+    if (_keyMonitor) { [NSEvent removeMonitor:_keyMonitor]; _keyMonitor = nil; }
+    NSWindow *win = self.window;
+    NSResponder *prev = _previousResponder;
+    [self removeFromSuperview];
+    if (win) {
+        if (prev && prev != self && [prev isKindOfClass:[NSView class]] && ((NSView *)prev).window == win && ((NSView *)prev).acceptsFirstResponder) {
+            [win makeFirstResponder:prev];
+        } else if (win.contentView) {
+            [win makeFirstResponder:win.contentView];
+        }
+    }
+}
+- (void)bkCloseButtonClicked:(id)sender { (void)sender; [self bkClose]; }
+- (void)bkToggleZoomAtPoint:(NSPoint)pt {
+    if (!_imageView.image) return;
+    if (_scroll.magnification > 1.05) {
+        _zoomed = NO;
+        [_scroll setMagnification:1.0 centeredAtPoint:pt];
+    } else {
+        _zoomed = YES;
+        [_scroll setMagnification:2.5 centeredAtPoint:pt];
+    }
+}
+- (void)onSingleClick:(NSClickGestureRecognizer *)gr {
+    NSPoint p = [gr locationInView:self];
+    NSRect imgRect = [self convertRect:_imageView.bounds fromView:_imageView];
+    if (!NSPointInRect(p, imgRect)) [self bkClose];
+}
+- (void)onDoubleClick:(NSClickGestureRecognizer *)gr {
+    NSPoint p = [gr locationInView:_scroll];
+    [self bkToggleZoomAtPoint:p];
+}
+- (BOOL)gestureRecognizer:(NSGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(NSGestureRecognizer *)other {
+    (void)gestureRecognizer; (void)other;
+    return YES;
+}
+- (void)cancelOperation:(id)sender { (void)sender; [self bkClose]; }
+@end
+
+void bk_lightbox_show(uint64_t handle, const uint8_t *paths_buf, size_t paths_len, uint32_t index) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->window || slot->is_headless) return;
+    @autoreleasepool {
+        NSArray<NSString *> *paths = bk_lightbox_parse_paths(paths_buf, paths_len);
+        if (paths.count == 0u) return;
+        NSWindow *win = slot->window;
+        NSView *host = win.contentView.superview ?: win.contentView;
+        if (!host) return;
+        for (NSView *v in [host.subviews copy]) {
+            if ([v isKindOfClass:[BKPictureViewer class]]) [(BKPictureViewer *)v bkClose];
+        }
+        BKPictureViewer *viewer = [[BKPictureViewer alloc] initWithPaths:paths index:(NSInteger)index];
+        viewer.previousResponder = win.firstResponder;
+        viewer.frame = host.bounds;
+        viewer.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [host addSubview:viewer positioned:NSWindowAbove relativeTo:nil];
+        [viewer bkShowIndex:(NSInteger)index];
+        [win makeFirstResponder:viewer];
+        [viewer setNeedsLayout:YES];
+        [viewer layoutSubtreeIfNeeded];
+    }
+}
+
+uint32_t bk_dropped_paths_count(uint64_t handle) {
+    (void)handle;
+    return 0u;
+}
+
+uint32_t bk_take_dropped_paths(uint64_t handle, uint8_t *out_buf, size_t cap) {
+    (void)handle; (void)out_buf; (void)cap;
     return 0u;
 }

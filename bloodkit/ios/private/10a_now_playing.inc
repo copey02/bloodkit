@@ -22,6 +22,23 @@ static void bk_spring_step(BkSpring *s, double to, double t, double z, double dt
 }
 static BOOL bk_spring_rests(BkSpring s, double at) { return fabs(s.x - at) < 0.0008 && fabs(s.v) < 0.01; }
 static double bk_mix(double a, double b, double t) { return a + (b - a) * t; }
+/// C1 UIScrollView rubber-band: f(x,d) = x*d*0.55/(d + 0.55*x), odd in x, asymptote ±d.
+static double bk_now_rubber(double x, double dim) {
+    double a = fabs(x), d = dim > 1e-6 ? dim : 1.0;
+    double r = (a * d * 0.55) / (d + 0.55 * a);
+    return x < 0.0 ? -r : r;
+}
+/// Inverse of the rubber-band curve: seeds raw finger travel when catching a mid-flight bounce.
+static double bk_now_rubber_inv(double shown, double dim) {
+    double d = dim > 1e-6 ? dim : 1.0;
+    double a = fmin(fabs(shown), d * 0.999999);
+    double raw = (1.0 / (1.0 - a / d) - 1.0) * d / 0.55;
+    return shown < 0.0 ? -raw : raw;
+}
+/// Apple `.normal` momentum projection (rate 0.998 => 0.499 s of travel).
+static double bk_now_project(double v, double rate) {
+    return (v / 1000.0) * rate / (1.0 - rate);
+}
 static double bk_ramp(double a, double b, double x) {
     double t = fmin(1.0, fmax(0.0, (x - a) / (b - a)));
     return t * t * (3.0 - 2.0 * t);
@@ -356,7 +373,7 @@ static __weak BKIOSNowPlayingView *g_now_view;
     // Where things are between the bar (0) and the player (1). The top leads, or follows the finger, and the rest comes after.
     BkSpring _top, _side, _bottom, _artAt, _flood, _press;
     BOOL _open, _wasShown, _dragging, _reported;
-    CGFloat _dragFrom, _dragX;
+    CGFloat _dragFrom, _dragX, _dragRawFrom;
     dispatch_block_t _closed;
     CGRect _bar, _barArt;
     CGFloat _barRadius;
@@ -1370,7 +1387,7 @@ enum { BK_NOW_SMALL = 48 };
         [UIView animateWithDuration:0.25 animations:^{ self.alpha = 1.0; }];
     }
     _press.x = [self restingSize];
-    if (g_now_lift.on) { _dragging = YES; _dragFrom = 0.0; _dragX = g_now_lift.x; [self liftMoved]; }
+    if (g_now_lift.on) { _dragging = YES; _dragFrom = 0.0; _dragRawFrom = 0.0; _dragX = g_now_lift.x; [self liftMoved]; }
     [self setNeedsLayout];
     [self layoutIfNeeded];
     [self wake];
@@ -1493,16 +1510,20 @@ enum { BK_NOW_SMALL = 48 };
     return !_open || _top.x < 0.97 || (v.y > 0.0 && fabs(v.y) > fabs(v.x));
 }
 - (void)moveTop:(double)p velocity:(double)v {
-    // Past the end it gives a little
-    _top.x = p > 1.0 ? 1.0 + 0.04 * (1.0 - exp(-(p - 1.0) * 6.0)) : p < 0.0 ? p * 0.3 : p;
+    // Raw finger progress -> C1 rubber-band soft boundary at [0, 1] (matches UIScrollView).
+    double x = p;
+    if (x < 0.0) _top.x = -bk_now_rubber(-x, 1.0);
+    else if (x > 1.0) _top.x = 1.0 + bk_now_rubber(x - 1.0, 1.0);
+    else _top.x = x;
     _top.v = v;
     [self wake];
 }
 - (void)letTopGo:(double)v {
     _dragging = NO;
-    _top.v = fmin(9.0, fmax(-9.0, v));
-    // A short flick is enough, either way
-    _open = _top.x + _top.v * 0.14 > (_dragFrom < 0.5 ? 0.24 : 0.70);
+    _top.v = fmin(20.0, fmax(-20.0, v));
+    // Apple `.normal` momentum projection (0.499 s), then nearest endpoint.
+    double projected = _top.x + bk_now_project(_top.v, 0.998);
+    _open = projected > 0.5;
     if ((_flags & BK_NOW_CAN_PULL) == 0u) _open = YES; // a short pull at the bar opened it all the same
     if (_closed) _open = NO; // the app already took it away
     [self wake];
@@ -1512,17 +1533,22 @@ enum { BK_NOW_SMALL = 48 };
     double way = fmax(120.0, _bar.origin.y);
     double v = -[g velocityInView:self].y / way;
     switch (g.state) {
-        case UIGestureRecognizerStateBegan:
+        case UIGestureRecognizerStateBegan: {
             [self findBar];
             [self takeWords];
             _dragFrom = _top.x;
+            // Catch mid-bounce without a jump: invert the rubber band to seed raw finger travel.
+            if (_top.x < 0.0) _dragRawFrom = -bk_now_rubber_inv(-_top.x, 1.0);
+            else if (_top.x > 1.0) _dragRawFrom = 1.0 + bk_now_rubber_inv(_top.x - 1.0, 1.0);
+            else _dragRawFrom = _top.x;
             _dragging = YES;
             _dragX = [g locationInView:self].x;
             [self wake];
             break;
+        }
         case UIGestureRecognizerStateChanged:
             _dragX = bk_mix(_dragX, [g locationInView:self].x, 0.35);
-            [self moveTop:_dragFrom - [g translationInView:self].y / way velocity:v];
+            [self moveTop:_dragRawFrom - [g translationInView:self].y / way velocity:v];
             break;
         case UIGestureRecognizerStateEnded: [self letTopGo:v]; break;
         case UIGestureRecognizerStateCancelled:

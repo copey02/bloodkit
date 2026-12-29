@@ -99,6 +99,9 @@ static void bk_mount_wrapper_in_container(UIView *wrapper, UIView *container, BK
     for (BKIOSHostedScrollEntry *e in _hostedScrolls.allValues) {
         if (e.refreshControl == rc) {
             e.dirtyRefreshTriggered = YES;
+            e.refreshBeganAt = CACurrentMediaTime();
+            e.refreshEndPending = NO;
+            e.scrollView.bkRefreshBeganAt = e.refreshBeganAt;
             [self requestDisplayLinkWake:YES];
             break;
         }
@@ -159,6 +162,8 @@ static void bk_mount_wrapper_in_container(UIView *wrapper, UIView *container, BK
             return;
         }
     }
+    // Per-frame silhouette sampling tracks interactive keyboard dismissal / floating keyboards.
+    if (_hostedBars == nil || _wantsKeyboard || [self hasFocusedHostedTextInput]) [self sampleKeyboardGuide];
     [self requestDisplayLinkWake:YES];
 }
 
@@ -600,8 +605,9 @@ static void bk_tell_ignored_tiles(void) {
         sv.indicatorStyle = isLight ? UIScrollViewIndicatorStyleBlack : UIScrollViewIndicatorStyleWhite;
         sv.overrideUserInterfaceStyle = isLight ? UIUserInterfaceStyleLight : UIUserInterfaceStyleDark;
 
-        // Native UIRefreshControl lifecycle
+        // Native UIRefreshControl lifecycle: 450 ms minimum dwell + deferred offscreen beginRefreshing.
         entry.loads = wantRefresh && isRefreshing;
+        sv.bkRefreshLoads = entry.loads;
         if (wantRefresh && !entry.refreshControl) {
             UIRefreshControl *rc = [[UIRefreshControl alloc] init];
             [rc addTarget:self action:@selector(onHostedRefreshTriggered:) forControlEvents:UIControlEventValueChanged];
@@ -611,14 +617,57 @@ static void bk_tell_ignored_tiles(void) {
         UIRefreshControl *rc = entry.refreshControl;
         if (rc && !wantRefresh) {
             entry.refreshControl = nil;
-            bk_after_frame(^{
-                [sv bkEndRefreshing:rc];
-                if (sv.refreshControl == rc) sv.refreshControl = nil;
-            });
-        } else if (rc && !entry.dirtyRefreshTriggered && entry.loads != rc.isRefreshing) {
-            // Loading that no pull began keeps the pull from beginning it again, and shows once the page is pulled.
-            if (entry.loads) [rc beginRefreshing];
-            else bk_after_frame(^{ if (!entry.loads && rc.isRefreshing) [sv bkEndRefreshing:rc]; });
+            sv.bkRefreshLoads = NO;
+            sv.bkRefreshBeginPending = NO;
+            bk_after_frame(^{ [sv bkEndRefreshing:rc]; if (sv.refreshControl == rc) sv.refreshControl = nil; });
+        } else if (rc) {
+            if (entry.loads && !rc.isRefreshing) {
+                // Offscreen programmatic beginRefreshing is dropped by iOS 17+; defer until onscreen.
+                if (sv.window && sv.superview && sv.bounds.size.height > 1.0) {
+                    sv.bkRefreshBeginPending = NO;
+                    if (!entry.dirtyRefreshTriggered) {
+                        __weak BKIOSHostedScrollView *weakSV = sv;
+                        __weak UIRefreshControl *weakRC = rc;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            BKIOSHostedScrollView *s = weakSV;
+                            UIRefreshControl *r = weakRC;
+                            if (!s || !r || !s.bkRefreshLoads || r.isRefreshing) return;
+                            if (!s.window || s.superview == nil || s.bounds.size.height <= 1.0) {
+                                s.bkRefreshBeginPending = YES;
+                                return;
+                            }
+                            [r beginRefreshing];
+                            s.bkRefreshBeganAt = CACurrentMediaTime();
+                        });
+                    }
+                } else {
+                    sv.bkRefreshBeginPending = YES;
+                }
+            } else if (!entry.loads && rc.isRefreshing) {
+                double began = sv.bkRefreshBeganAt > 0.0 ? sv.bkRefreshBeganAt : entry.refreshBeganAt;
+                double elapsed = CACurrentMediaTime() - began;
+                if (began <= 0.0 || elapsed >= 0.45) {
+                    bk_after_frame(^{ if (!sv.bkRefreshLoads && rc.isRefreshing) [sv bkEndRefreshing:rc]; });
+                } else {
+                    // Hold the spinner for the remainder of the 450 ms floor instead of flashing one frame.
+                    entry.refreshEndPending = YES;
+                    __weak BKIOSHostedScrollView *weakSV = sv;
+                    __weak UIRefreshControl *weakRC = rc;
+                    int64_t remainNs = (int64_t)((0.45 - elapsed) * NSEC_PER_SEC);
+                    if (remainNs < 0) remainNs = 0;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, remainNs), dispatch_get_main_queue(), ^{
+                        BKIOSHostedScrollView *s = weakSV;
+                        UIRefreshControl *r = weakRC;
+                        if (s && r && s.refreshControl == r && !s.bkRefreshLoads && r.isRefreshing) {
+                            [s bkEndRefreshing:r];
+                        }
+                    });
+                }
+            } else if (entry.loads && rc.isRefreshing) {
+                if (sv.bkRefreshBeganAt <= 0.0) sv.bkRefreshBeganAt = CACurrentMediaTime();
+                entry.refreshEndPending = NO;
+                entry.refreshBeganAt = sv.bkRefreshBeganAt;
+            }
         }
 
         // Native iOS 26/27 UIScrollEdgeEffect (per-edge automatic/soft/hard/hidden)
