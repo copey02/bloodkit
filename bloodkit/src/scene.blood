@@ -13,6 +13,7 @@ pub struct HitRegion {
     pub value_str: str
     pub disabled: bool
     pub selected: bool
+    pub ax_error: bool = false
     pub focused: bool
     pub native_hosted: bool
     /// A right click shows a menu here, so VoiceOver offers Show Menu
@@ -141,7 +142,84 @@ pub struct TextMeasureMemo {
     pub h: f32 = 0.0
 }
 
+/// Logical positions are absolute within the surface. A pane keeps its
+/// physical origin when its children opt out of the parent direction.
+@derive(Copy)
+pub struct DirFrame {
+    pub logical_x: f32
+    pub physical_x: f32
+    pub width: f32
+    pub rtl: bool
+}
+
+priv fn ctx_dir_frame(ctx: RenderContext) -> DirFrame {
+    if ctx.dir_stack.len() > 0u64 { return ctx.dir_stack[ctx.dir_stack.len() - 1u64] }
+    DirFrame { logical_x: 0.0, physical_x: 0.0, width: ctx.viewport.w, rtl: ctx.prefs.layout_rtl != 0u32 }
+}
+
+pub fn ctx_is_rtl(ctx: RenderContext) -> bool { ctx_dir_frame(ctx).rtl }
+
+pub fn ctx_dir_x(ctx: RenderContext, x: f32, w: f32) -> f32 {
+    let d = ctx_dir_frame(ctx)
+    let local = x - d.logical_x
+    d.physical_x + (if d.rtl { d.width - local - w } else { local })
+}
+
+pub fn ctx_dir_rect(ctx: RenderContext, r: Rect) -> Rect {
+    Rect.new(ctx_dir_x(ctx, r.x, r.w), r.y, r.w, r.h)
+}
+
+priv fn ctx_logical_rect(ctx: RenderContext, r: Rect) -> Rect {
+    let d = ctx_dir_frame(ctx)
+    let local = r.x - d.physical_x
+    Rect.new(d.logical_x + (if d.rtl { d.width - local - r.w } else { local }), r.y, r.w, r.h)
+}
+
+pub fn ctx_push_dir_pane(mut ctx: RenderContext, pane: Rect, rtl: bool) -> Rect {
+    let physical = ctx_dir_rect(ctx, pane)
+    // Clips are intersected in logical space. Rebase the inherited clip
+    // so changing direction cannot move an ancestor's physical edge.
+    let n = ctx.clip_stack.len()
+    let clip = if n > 0u64 { ctx_dir_rect(ctx, ctx.clip_stack[n - 1u64]) } else { Rect.zero() }
+    ctx.dir_stack.push(DirFrame { logical_x: pane.x, physical_x: physical.x, width: pane.w, rtl })
+    if n > 0u64 { ctx.clip_stack[n - 1u64] = ctx_logical_rect(ctx, clip) }
+    physical
+}
+
+pub fn ctx_push_force_ltr(mut ctx: RenderContext, pane: Rect) -> Rect {
+    ctx_push_dir_pane(mut ctx, pane, false)
+}
+
+pub fn ctx_pop_dir_pane(mut ctx: RenderContext) {
+    if ctx.dir_stack.len() == 0u64 { return }
+    let n = ctx.clip_stack.len()
+    let clip = if n > 0u64 { ctx_dir_rect(ctx, ctx.clip_stack[n - 1u64]) } else { Rect.zero() }
+    let _ = ctx.dir_stack.pop() ?? ctx_dir_frame(ctx)
+    if n > 0u64 { ctx.clip_stack[n - 1u64] = ctx_logical_rect(ctx, clip) }
+}
+
+pub fn ctx_pop_force_ltr(mut ctx: RenderContext) { ctx_pop_dir_pane(mut ctx) }
+
+pub fn symbol_mirrors_rtl(name: str) -> bool {
+    for n in ["chevron.left", "chevron.right", "chevron.backward", "chevron.forward", "chevron.left.2", "chevron.right.2",
+              "chevron.left.circle", "chevron.right.circle", "chevron.left.circle.fill", "chevron.right.circle.fill",
+              "arrow.left", "arrow.right", "arrow.backward", "arrow.forward", "arrow.up.left", "arrow.up.right",
+              "arrow.down.left", "arrow.down.right", "arrow.left.circle", "arrow.right.circle", "arrowtriangle.left",
+              "arrowtriangle.right", "arrowtriangle.left.fill", "arrowtriangle.right.fill", "sidebar.left", "sidebar.right",
+              "rectangle.leadinghalf.inset.filled", "rectangle.trailinghalf.inset.filled", "increase.indent", "decrease.indent",
+              "list.bullet.indent", "text.alignleft", "text.alignright"] {
+        if name == n { return true }
+    }
+    false
+}
+
+priv fn ctx_font_bits(ctx: RenderContext, style: u32) -> u32 {
+    if ctx_is_rtl(ctx) { style | 8u32 } else { style }
+}
+
 pub struct RenderContext {
+    pub drag_regions: Vec<IOSDragRegionC> = Vec.new()
+    pub drag_strings: Vec<u8> = Vec.new()
     pub handle: u64
     pub viewport: Size
     pub scale: f32
@@ -181,6 +259,7 @@ pub struct RenderContext {
     pub max_blur_mip: u32
     pub sync_tx: bool
     pub skip_metal_present: bool
+    pub dir_stack: Vec<DirFrame>
     pub clip_stack: Vec<Rect>
     pub hit_layer_stack: Vec<i32>
     pub hit_layer_base: i32
@@ -286,6 +365,7 @@ pub struct SurfaceFrameSave {
     pub cutouts: Vec<CutoutUniforms>
     pub glass_regions: Vec<GlassRegion>
     pub hit_regions: Vec<HitRegion>
+    pub dir_stack: Vec<DirFrame>
     pub clip_stack: Vec<Rect>
     pub hit_layer_stack: Vec<i32>
     pub hit_layer_base: i32
@@ -468,6 +548,7 @@ pub fn RenderContext.new(handle: u64) -> RenderContext {
         max_blur_mip: 0u32,
         sync_tx: false,
         skip_metal_present: false,
+        dir_stack: Vec.new(),
         clip_stack: Vec.new(),
         hit_layer_stack: Vec.new(),
         hit_layer_base: 0,
@@ -911,6 +992,7 @@ pub fn ctx_begin_frame(
     ctx.last_focused_text_id = ""
     ctx.last_swiped_row_shifted = false
     ctx.last_swiped_row_rect = Rect.zero()
+    ctx.dir_stack.clear()
     ctx.clip_stack.clear()
     ctx.hit_layer_stack.clear()
     ctx.hit_layer_base = 0
@@ -1000,10 +1082,11 @@ pub fn ctx_set_scroll_pocket(mut ctx: RenderContext, min_x: f32, max_x: f32, cut
                      color_with_alpha(ctx.palette.canvas_bg, 0.96 * k), 0.0, 0.0, Color.clear())
         return
     }
+    let left = ctx_dir_x(ctx, min_x, max_x - min_x)
     ctx.scroll_pocket = ScrollEdgePocketUniforms {
         resolution: Vec2 { x: ctx.viewport.w * ctx.scale, y: ctx.viewport.h * ctx.scale },
         uv_scale: Vec2 { x: 1.0, y: 1.0 },
-        bounds_x: Vec2 { x: min_x * ctx.scale, y: max_x * ctx.scale },
+        bounds_x: Vec2 { x: left * ctx.scale, y: (left + max_x - min_x) * ctx.scale },
         cutoff_pt,
         mask_sigma_pt: 20.0,
         backing_scale: ctx.scale,
@@ -1078,7 +1161,7 @@ pub fn ctx_current_layer(ctx: RenderContext, default_layer: u32) -> u32 {
 }
 
 priv fn ctx_to_px(ctx: RenderContext, r: Rect) -> Vec4 {
-    Vec4 { x: r.x * ctx.scale, y: r.y * ctx.scale, z: r.w * ctx.scale, w: r.h * ctx.scale }
+    Vec4 { x: ctx_dir_x(ctx, r.x, r.w) * ctx.scale, y: r.y * ctx.scale, z: r.w * ctx.scale, w: r.h * ctx.scale }
 }
 
 priv fn ctx_clip_px(ctx: RenderContext) -> Vec4 {
@@ -1284,7 +1367,7 @@ pub fn ctx_add_cutout(mut ctx: RenderContext, r: Rect, radius: f32, opacity: f32
 pub fn ctx_add_native_glass(mut ctx: RenderContext, id: u32, r: Rect, radius: f32, alpha: f32, style: u32) {
     if r.w <= 1.0 || r.h <= 1.0 { return }
     ctx.glass_regions.push(GlassRegion {
-        x: r.x, y: r.y, w: r.w, h: r.h,
+        x: ctx_dir_x(ctx, r.x, r.w), y: r.y, w: r.w, h: r.h,
         radius_pt: radius,
         alpha: fclamp_f32(alpha, 0.0, 1.0),
         style, id,
@@ -1331,6 +1414,7 @@ priv const TEXT_MEASURE_MEMO_MAX: u64 = 512u64
 
 priv fn ctx_measure_text_view(mut ctx: RenderContext, text: view str, size_pt: f32, weight: u32, font_style: u32) -> Size needs { BkHost } {
     if text.len() == 0u64 { return Size.new(0.0, size_pt * 1.3) }
+    let font_style = ctx_font_bits(ctx, font_style)
     let hash = fnv1a_u64(text)
     for i in 0..ctx.text_measure_memo.len() {
         let m = ctx.text_measure_memo[i]
@@ -1387,9 +1471,10 @@ pub fn ctx_add_text_style(
     let oh: [f32; 1] = [size_pt * 1.3]
     let cp = ctx_clip_px(ctx)
     let (ink, blend) = ink_over_clear(ctx, col, vibrancy)
+    let width = if ctx_is_rtl(ctx) { ctx_measure_text_style(mut ctx, text, size_pt, weight, font_style).w } else { 0.0 }
     let emitted = BkHost.text_shape_line(
-        ctx.handle, ctx.str_scratch.view_of(), x_pt, y_pt, size_pt, weight,
-        font_style,
+        ctx.handle, ctx.str_scratch.view_of(), ctx_dir_x(ctx, x_pt, width), y_pt, size_pt, weight,
+        ctx_font_bits(ctx, font_style),
         ink.r, ink.g, ink.b, ink.a, blend,
         cp.x, cp.y, cp.z, cp.w,
         mut ctx.glyph_scratch, mut ow, mut oh
@@ -1511,7 +1596,7 @@ pub fn ctx_add_text_truncated_style(
     } else {
         ctx.str_scratch.clear()
         ctx.str_scratch.push_str(text)
-        let cut = BkHost.text_truncate_bytes(ctx.handle, ctx.str_scratch.view_of(), budget, size_pt, weight, font_style).to_u64()
+        let cut = BkHost.text_truncate_bytes(ctx.handle, ctx.str_scratch.view_of(), budget, size_pt, weight, ctx_font_bits(ctx, font_style)).to_u64()
         let bs = std.bytes.of_str(text)
         let final_cut = if cut > bs.len() { bs.len() } else { cut }
         while final_cut > 0u64 && bs[final_cut - 1u64] == 32u8 {
@@ -1564,8 +1649,9 @@ pub fn ctx_add_symbol(
     let cp = ctx_clip_px(ctx)
     let out: [GlyphInstance; 1] = [GlyphInstance.zero()]
     let (ink, blend) = ink_over_clear(ctx, col, vibrancy)
+    let symbol_weight = if ctx_is_rtl(ctx) && symbol_mirrors_rtl(name) { weight | 0x80000000u32 } else { weight }
     let ok = BkHost.symbol_emit(
-        ctx.handle, ctx.str_scratch.view_of(), x_pt, y_pt, size_pt, weight,
+        ctx.handle, ctx.str_scratch.view_of(), ctx_dir_x(ctx, x_pt, 0.0), y_pt, size_pt, symbol_weight,
         ink.r, ink.g, ink.b, ink.a, blend,
         cp.x, cp.y, cp.z, cp.w, mut out
     )
@@ -1767,7 +1853,7 @@ pub fn ctx_wrap_lines_style(mut ctx: RenderContext, text: str, max_w: f32, size_
     while true {
         let n = BkHost.text_wrap_lines(
             ctx.handle, ctx.str_scratch.view_of(), max_w, size_pt, weight,
-            font_style,
+            ctx_font_bits(ctx, font_style),
             mut ctx.wrap_starts, mut ctx.wrap_ends
         ).to_u64()
         if n < ctx.wrap_starts.len() { return n }
@@ -1954,6 +2040,9 @@ pub fn ctx_add_hit(mut ctx: RenderContext, hr: HitRegion) {
         r.clip_rect = ctx.clip_stack[ctx.clip_stack.len() - 1u64]
         r.has_clip = true
     }
+    r.rect = ctx_dir_rect(ctx, r.rect)
+    if r.has_clip { r.clip_rect = ctx_dir_rect(ctx, r.clip_rect) }
+    if r.ax_rect.w > 0.5 { r.ax_rect = ctx_dir_rect(ctx, r.ax_rect) }
     ctx.hit_regions.push(r)
 }
 
@@ -2014,18 +2103,18 @@ pub fn ctx_add_native_text_field_rev(
     ctx_add_hit(mut ctx, hr)
 
     if focused {
-        ctx.last_focused_text_rect = Rect.new(r.x.round(), r.y.round(), r.w.round(), r.h.round())
+        ctx.last_focused_text_rect = Rect.new(ctx_dir_x(ctx, r.x, r.w).round(), r.y.round(), r.w.round(), r.h.round())
         ctx.last_focused_text_id = id.clone()
         ctx.has_focused_text_rect = true
     }
 
     let has_clip = ctx.clip_stack.len() > 0u64
-    let clip_rect = if has_clip { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.zero() }
+    let clip_rect = if has_clip { ctx_dir_rect(ctx, ctx.clip_stack[ctx.clip_stack.len() - 1u64]) } else { Rect.zero() }
     let same_end = ctx.ui_layers[clamp_l(draw_layer)].len()
     ctx.native_text_pending.push(PendingNativeText {
         id: id.clone(),
         field_id: fnv1a_u32(id),
-        rect: r,
+        rect: ctx_dir_rect(ctx, r),
         has_clip,
         clip_rect,
         draw_layer,
@@ -2147,22 +2236,23 @@ pub fn ctx_resolve_native_text_layout(mut ctx: RenderContext) needs { BkHost } {
                 }
                 if draw_str.len() > 0u64 {
                     let col = if has_txt { p.text_color } else { p.ph_color }
-                    ctx_push_clip(mut ctx, base_vis)
+                    let box = ctx_logical_rect(ctx, p.rect)
+                    ctx_push_clip(mut ctx, ctx_logical_rect(ctx, base_vis))
                     ctx_push_decorative(mut ctx)
                     if (p.flags & NTF_MULTILINE) != 0u32 {
-                        let mh = if p.rect.h > 12.0 { p.rect.h - 12.0 } else { p.rect.h }
-                        let _ = ctx_add_wrapped_text(mut ctx, p.draw_layer, draw_str, Rect.new(p.rect.x, p.rect.y + 6.0, p.rect.w, mh), p.font_size_pt, p.font_weight, false, col, VIBRANCY_NONE, p.font_size_pt * 1.24)
+                        let mh = if box.h > 12.0 { box.h - 12.0 } else { box.h }
+                        let _ = ctx_add_wrapped_text(mut ctx, p.draw_layer, draw_str, Rect.new(box.x, box.y + 6.0, box.w, mh), p.font_size_pt, p.font_weight, false, col, VIBRANCY_NONE, p.font_size_pt * 1.24)
                     } else {
                         let msz = ctx_measure_text(mut ctx, draw_str, p.font_size_pt, p.font_weight, false)
-                        let tx = if p.text_align == TEXT_ALIGN_CENTER && msz.w < p.rect.w {
-                            p.rect.x + (p.rect.w - msz.w) * 0.5
-                        } else if p.text_align == TEXT_ALIGN_TRAILING && msz.w < p.rect.w {
-                            p.rect.x + p.rect.w - msz.w
+                        let tx = if p.text_align == TEXT_ALIGN_CENTER && msz.w < box.w {
+                            box.x + (box.w - msz.w) * 0.5
+                        } else if p.text_align == TEXT_ALIGN_TRAILING && msz.w < box.w {
+                            box.x + box.w - msz.w
                         } else {
-                            p.rect.x
+                            box.x
                         }
-                        let ty = rect_center_y(p.rect) - msz.h * 0.5
-                        let _ = ctx_add_text_truncated(mut ctx, p.draw_layer, draw_str, tx, ty, p.rect.w, p.font_size_pt, p.font_weight, false, col, VIBRANCY_NONE)
+                        let ty = rect_center_y(box) - msz.h * 0.5
+                        let _ = ctx_add_text_truncated(mut ctx, p.draw_layer, draw_str, tx, ty, box.w, p.font_size_pt, p.font_weight, false, col, VIBRANCY_NONE)
                     }
                     ctx_pop_decorative(mut ctx)
                     ctx_pop_clip(mut ctx)
@@ -2369,14 +2459,14 @@ pub fn ctx_add_native_control(
     ctx_add_hit(mut ctx, hr)
 
     let has_clip = ctx.clip_stack.len() > 0u64
-    let clip_rect = if has_clip { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.zero() }
+    let clip_rect = if has_clip { ctx_dir_rect(ctx, ctx.clip_stack[ctx.clip_stack.len() - 1u64]) } else { Rect.zero() }
     let same_end = ctx.ui_layers[clamp_l(draw_layer)].len()
     ctx.native_controls_pending.push(PendingNativeControl {
         id: id.clone(),
         control_id: fnv1a_u32(id),
         kind,
         flags,
-        rect: r,
+        rect: ctx_dir_rect(ctx, r),
         has_clip,
         clip_rect,
         draw_layer,
@@ -2412,9 +2502,9 @@ pub fn ctx_add_native_spinner(mut ctx: RenderContext, id: str, layer: u32, r: Re
         control_id: fnv1a_u32(id),
         kind: NCTL_KIND_SPINNER,
         flags: if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 },
-        rect: r,
+        rect: ctx_dir_rect(ctx, r),
         has_clip,
-        clip_rect: if has_clip { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.zero() },
+        clip_rect: if has_clip { ctx_dir_rect(ctx, ctx.clip_stack[ctx.clip_stack.len() - 1u64]) } else { Rect.zero() },
         draw_layer: layer,
         layer_base: ctx.hit_layer_base,
         same_layer_ui_end: ctx.ui_layers[clamp_l(layer)].len(),
@@ -2445,9 +2535,9 @@ pub fn ctx_add_native_pulse_grid(mut ctx: RenderContext, id: str, layer: u32, r:
         control_id: fnv1a_u32(id),
         kind: NCTL_KIND_PULSE_GRID,
         flags: if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 },
-        rect: r,
+        rect: ctx_dir_rect(ctx, r),
         has_clip,
-        clip_rect: if has_clip { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.zero() },
+        clip_rect: if has_clip { ctx_dir_rect(ctx, ctx.clip_stack[ctx.clip_stack.len() - 1u64]) } else { Rect.zero() },
         draw_layer: layer,
         layer_base: ctx.hit_layer_base,
         same_layer_ui_end: ctx.ui_layers[clamp_l(layer)].len(),
@@ -2679,6 +2769,8 @@ pub fn ctx_resolve_native_scroll_layout(mut ctx: RenderContext) {
 
     for i in 0..n {
         let p = ctx.native_scroll_pending[i].clone()
+        p.rect = ctx_dir_rect(ctx, p.rect)
+        if p.has_clip { p.clip_rect = ctx_dir_rect(ctx, p.clip_rect) }
         let occluded = (top_modal > p.layer_base)
         let occ_start = ctx.native_scroll_occluders.len().to_u32()
 
@@ -2777,7 +2869,8 @@ pub fn ctx_set_last_ax_rect(mut ctx: RenderContext, r: Rect) {
     let n = ctx.hit_regions.len()
     if n == 0u64 { return }
     let clips = ctx.clip_stack.len()
-    ctx.hit_regions[n - 1u64].ax_rect = if clips > 0u64 { rect_isect(r, ctx.clip_stack[clips - 1u64]) } else { r }
+    let ax = if clips > 0u64 { rect_isect(r, ctx.clip_stack[clips - 1u64]) } else { r }
+    ctx.hit_regions[n - 1u64].ax_rect = ctx_dir_rect(ctx, ax)
 }
 
 /// Where VoiceOver finds it. Empty when it doesn't.
@@ -2846,12 +2939,9 @@ pub fn is_focusable_role(role: u32) -> bool {
 
 /// Returns true if the currently focused `HitRegion` is a text input (`AX_ROLE_TEXT_FIELD` or `AX_ROLE_TEXT_AREA`).
 pub fn ctx_is_text_focused(ctx: RenderContext) -> bool {
-    if ctx.focused_id.len() == 0u64 { return false }
-    for i in 0..ctx.hit_regions.len() {
-        let r = ctx.hit_regions[i].clone()
-        if r.id == ctx.focused_id {
-            return r.role == AX_ROLE_TEXT_FIELD || r.role == AX_ROLE_TEXT_AREA
-        }
+    for r in ctx.hit_regions.view_of() {
+        if (r.focused || (ctx.focused_id.len() > 0u64 && r.id == ctx.focused_id)) &&
+            (r.role == AX_ROLE_TEXT_FIELD || r.role == AX_ROLE_TEXT_AREA) { return true }
     }
     false
 }
@@ -2944,6 +3034,7 @@ pub fn ctx_sync_a11y_hash(ctx: RenderContext) -> u32 {
         let qw: u32 = (vis.w * 2.0).to_i32().to_u32()
         let qh: u32 = (vis.h * 2.0).to_i32().to_u32()
         let fl: u32 = (if r.disabled { AX_FLAG_DISABLED } else { 0u32 })
+            | (if r.ax_error { AX_FLAG_ERROR } else { 0u32 })
             | (if r.selected { AX_FLAG_SELECTED } else { 0u32 })
             | (if r.focused { AX_FLAG_FOCUSED } else { 0u32 })
             | (if r.native_hosted { AX_FLAG_NATIVE_HOSTED } else { 0u32 })
@@ -2956,7 +3047,7 @@ pub fn ctx_sync_a11y_hash(ctx: RenderContext) -> u32 {
         h = (h ^ fnv1a_u32(r.id)) * 16777619u32
         h = (h ^ fnv1a_u32(r.label)) * 16777619u32
         h = (h ^ fnv1a_u32(r.value_str)) * 16777619u32
-        h = (h ^ ((r.role << 9u32) | fl)) * 16777619u32
+        h = (h ^ ((r.role << 10u32) | fl)) * 16777619u32
         h = (h ^ r.z_order.to_u32()) * 16777619u32
         h = (h ^ qx) * 16777619u32
         h = (h ^ qy) * 16777619u32
@@ -2988,6 +3079,7 @@ priv fn ctx_sync_a11y(mut ctx: RenderContext) needs { BkHost } {
         let vl = r.value_str.len().to_u32()
         ctx.ax_strings.push_str(r.value_str)
         let fl: u32 = (if r.disabled { AX_FLAG_DISABLED } else { 0u32 })
+            | (if r.ax_error { AX_FLAG_ERROR } else { 0u32 })
             | (if r.selected { AX_FLAG_SELECTED } else { 0u32 })
             | (if r.focused { AX_FLAG_FOCUSED } else { 0u32 })
             | (if r.native_hosted { AX_FLAG_NATIVE_HOSTED } else { 0u32 })
@@ -3093,13 +3185,13 @@ pub fn ctx_add_context_menu_region(
 ) {
     if id.len() == 0u64 || rect.w <= 0.5 || rect.h <= 0.5 || menu.items.len() == 0u64 { return }
     let has_clip = ctx.clip_stack.len() > 0u64
-    let clip_rect = if has_clip { ctx.clip_stack[ctx.clip_stack.len() - 1u64] } else { Rect.zero() }
+    let clip_rect = if has_clip { ctx_dir_rect(ctx, ctx.clip_stack[ctx.clip_stack.len() - 1u64]) } else { Rect.zero() }
     let fl: u32 = if ctx.is_light_mode { CTXMENU_LIGHT_MODE } else { 0u32 }
     if mask_underneath { fl = fl | CTXMENU_MASK_UNDERNEATH }
     ctx.context_menu_pending.push(PendingContextMenuRegion {
         region_id: fnv1a_u32(id),
         flags: fl,
-        rect,
+        rect: ctx_dir_rect(ctx, rect),
         corner_radius,
         z_index: ctx.hit_layer_base + z_order,
         layer_base: ctx.hit_layer_base,
@@ -3315,6 +3407,7 @@ pub fn ctx_push_surface(mut ctx: RenderContext, info: SurfaceInfo) needs { BkHos
         cutouts: ctx.cutouts,
         glass_regions: ctx.glass_regions,
         hit_regions: ctx.hit_regions,
+        dir_stack: ctx.dir_stack,
         clip_stack: ctx.clip_stack,
         hit_layer_stack: ctx.hit_layer_stack,
         hit_layer_base: ctx.hit_layer_base,
@@ -3364,6 +3457,7 @@ pub fn ctx_push_surface(mut ctx: RenderContext, info: SurfaceInfo) needs { BkHos
     ctx.cutouts = Vec.new()
     ctx.glass_regions = Vec.new()
     ctx.hit_regions = Vec.new()
+    ctx.dir_stack = Vec.new()
     ctx.clip_stack = Vec.new()
     ctx.hit_layer_stack = Vec.new()
     ctx.hit_layer_base = 0
@@ -3372,6 +3466,8 @@ pub fn ctx_push_surface(mut ctx: RenderContext, info: SurfaceInfo) needs { BkHos
     ctx.native_scroll_pending = Vec.new()
     ctx.native_controls_pending = Vec.new()
     ctx.context_menu_pending = Vec.new()
+    ctx.drag_regions.clear()
+    ctx.drag_strings.clear()
     ctx.native_swipe_pending = Vec.new()
     ctx.sync_tx = (info.flags & SURFACE_SYNC_TX) != 0u32
     ctx.skip_metal_present = false
@@ -3440,6 +3536,7 @@ pub fn ctx_pop_surface_and_present(mut ctx: RenderContext) needs { BkHost } {
         ctx.cutouts = saved.cutouts
         ctx.glass_regions = saved.glass_regions
         ctx.hit_regions = saved.hit_regions
+        ctx.dir_stack = saved.dir_stack
         ctx.clip_stack = saved.clip_stack
         ctx.hit_layer_stack = saved.hit_layer_stack
         ctx.hit_layer_base = saved.hit_layer_base
@@ -3493,6 +3590,7 @@ pub fn ctx_pop_surface_skip_present(mut ctx: RenderContext) needs { BkHost } {
         ctx.cutouts = saved.cutouts
         ctx.glass_regions = saved.glass_regions
         ctx.hit_regions = saved.hit_regions
+        ctx.dir_stack = saved.dir_stack
         ctx.clip_stack = saved.clip_stack
         ctx.hit_layer_stack = saved.hit_layer_stack
         ctx.hit_layer_base = saved.hit_layer_base
@@ -3666,6 +3764,7 @@ pub fn ctx_begin_tile(mut tile_ctx: RenderContext, parent: RenderContext, req: S
     tile_ctx.sync_tx = false
     tile_ctx.hit_layer_base = 0
     tile_ctx.a11y_decorative_depth = 1u32 // tiles are pure pixels; hit/AX regions are emitted once by the host page!
+    tile_ctx.dir_stack.clear()
     tile_ctx.clip_stack.clear()
     tile_ctx.hit_regions.clear()
     tile_ctx.cutouts.clear()

@@ -36,8 +36,7 @@ void bk_native_text_set_focus(uint64_t handle, uint32_t field_id, uint32_t focus
 uint32_t bk_native_text_is_focused(uint64_t handle, uint32_t field_id) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (slot && slot->canvas) {
-        BKIOSCanvasView *cv = [slot->canvas activeSurfaceCanvas];
-        return [cv isNativeTextFocused:field_id] ? 1u : 0u;
+        return [slot->canvas isNativeTextFocused:field_id] ? 1u : 0u;
     }
     return 0u;
 }
@@ -678,6 +677,19 @@ uint32_t bk_surface_sheet_sync(uint64_t handle, uint32_t sheet_id, uint32_t open
     return 0u;
 }
 
+uint32_t bk_surface_sheet_sync_detents(uint64_t handle, uint32_t sheet_id, uint32_t open,
+    const BkHostedSheetConfig *cfg, const BkSheetOptions *options, BkSurfaceInfo *out_info) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (out_info) memset(out_info, 0, sizeof(*out_info));
+    if (!slot) return 0;
+    return [slot->canvas syncHostedSheet:sheet_id open:open != 0 cfg:cfg options:options outInfo:out_info];
+}
+
+uint32_t bk_surface_sheet_selected_detent(uint64_t handle, uint32_t sheet_id) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    return slot ? [slot->canvas selectedDetentForSheet:sheet_id] : 0;
+}
+
 uint32_t bk_surface_sheet_dismissing(uint64_t handle, uint32_t sheet_id) {
     BkWindowSlot *slot = bk_slot_get(handle);
     return slot && [slot->canvas isDismissingSheet:sheet_id] ? 1u : 0u;
@@ -1131,4 +1143,13 @@ void bk_host_push_media_event(uint64_t handle, uint32_t cmd, float value) {
     bk_slot_push_event(slot, ev);
     [slot->canvas requestDisplayLinkWake:YES];
     [slot->canvas runBackgroundTick];
+}
+
+void bk_ios_drag_sync(uint64_t handle, const BkIOSDragRegion *regions, size_t count, const uint8_t *strings, size_t len) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot) return;
+    BKIOSDragDropCoordinator *drag = bk_drag(slot->canvas.activeSurfaceCanvas);
+    if (!count && !drag.regions.length) return;
+    drag.regions = [NSData dataWithBytes:regions length:count * sizeof(*regions)];
+    drag.strings = [NSData dataWithBytes:strings length:len];
 }

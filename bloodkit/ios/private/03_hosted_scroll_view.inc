@@ -490,7 +490,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (void)setNeedsFocusUpdate { [(UIView *)self.owner setNeedsFocusUpdate]; }
 - (void)updateFocusIfNeeded { [(UIView *)self.owner updateFocusIfNeeded]; }
 - (BOOL)shouldUpdateFocusInContext:(UIFocusUpdateContext *)context { (void)context; return YES; }
-- (UIFocusEffect *)focusEffect { return nil; }
+- (UIFocusEffect *)focusEffect { return [UIFocusHaloEffect effectWithRoundedRect:self.itemFrame cornerRadius:12 curve:kCACornerCurveContinuous]; }
 - (UIFocusGroupPriority)focusGroupPriority { return self.focusable ? UIFocusGroupPriorityPrioritized : UIFocusGroupPriorityIgnored; }
 - (NSString *)focusGroupIdentifier { return [NSString stringWithFormat:@"bk.%u", self.surfaceId]; }
 - (void)didUpdateFocusInContext:(UIFocusUpdateContext *)context withAnimationCoordinator:(UIFocusAnimationCoordinator *)coordinator {

@@ -135,6 +135,8 @@ enum {
     BK_AX_FLAG_PRESS_ROW     = 1u << 6, // iOS: a whole row that is pressed as one, so it turns grey under the finger
     BK_AX_FLAG_ROW_ABOVE     = 1u << 7, // its card goes on above it, also when no node says so
     BK_AX_FLAG_ROW_BELOW     = 1u << 8,
+    BK_AX_FLAG_ERROR         = 1u << 9,
+    BK_AX_ROLE_LINK          = 17,
 };
 
 typedef struct {
@@ -377,8 +379,9 @@ typedef struct {
     float accent_g;
     float accent_b;
     float backing_scale;
+    uint32_t layout_rtl;
 } BkSystemPrefs;
-_Static_assert(sizeof(BkSystemPrefs) == 40, "BkSystemPrefs must be 40 bytes");
+_Static_assert(sizeof(BkSystemPrefs) == 44, "BkSystemPrefs must be 44 bytes");
 
 typedef struct {
     uint32_t item_id;
@@ -386,6 +389,36 @@ typedef struct {
     uint32_t title_off;
     uint32_t title_len;
 } BkContextMenuItem;
+
+enum {
+    BK_EDITMENU_LIGHT_MODE = 1, BK_EDITMENU_OCCLUDED = 2, BK_EDITMENU_SHOW_SYSTEM = 4,
+    BK_EDITMENU_EDITABLE = 8, BK_EDITMENU_CAN_COPY = 16, BK_EDITMENU_CAN_SELECT_ALL = 32
+};
+typedef struct {
+    uint32_t region_id, flags;
+    float x, y, w, h, source_x, source_y;
+    uint32_t arrow;
+    int32_t z_index;
+    uint32_t item_off, item_count, reserved[4];
+} BkEditMenuRegion;
+_Static_assert(sizeof(BkEditMenuRegion) == 64, "BkEditMenuRegion");
+void bk_edit_menu_regions_sync(uint64_t handle, const BkEditMenuRegion *regions, size_t count,
+    const BkContextMenuItem *items, size_t item_count, const uint8_t *strings, size_t len);
+uint32_t bk_edit_menu_presented_id(uint64_t handle);
+
+typedef struct {
+    float x, y, w, h;
+    uint32_t row_id, file, payload_off, payload_len;
+} BkIOSDragRegion;
+void bk_ios_drag_sync(uint64_t handle, const BkIOSDragRegion *regions, size_t count, const uint8_t *strings, size_t len);
+
+enum { BK_CMD_DISABLED = 1, BK_CMD_CHECKED = 2, BK_CMD_NOT_TYPING = 4, BK_CMD_TAB = 8, BK_CMD_BACK = 16 };
+typedef struct {
+    uint32_t action_id, mods, flags, owner;
+    uint32_t title_off, title_len, key_off, key_len, group_off, group_len;
+} BkIOSCommand;
+void bk_ios_commands_sync(uint64_t handle, const BkIOSCommand *commands, size_t count,
+                          const uint8_t *strings, size_t len);
 _Static_assert(sizeof(BkContextMenuItem) == 16, "BkContextMenuItem must be 16 bytes");
 
 typedef struct {
@@ -1442,9 +1475,43 @@ typedef struct {
 _Static_assert(sizeof(BkSurfaceInfo) == 48, "BkSurfaceInfo must be 48 bytes");
 
 void     bk_surface_bind(uint64_t handle, uint32_t surface_id);
+enum { BK_DETENT_MEDIUM, BK_DETENT_LARGE, BK_DETENT_FRACTION, BK_DETENT_HEIGHT, BK_DETENT_FIT };
+typedef struct { uint32_t kind, id_hash; float value, reserved; } BkSheetDetent;
+typedef struct {
+    uint32_t version, count, selected, undimmed_through, flags;
+    float fit_height_pt, corner_radius_pt, reserved;
+    BkSheetDetent detents[4]; // increasing height, one-based selection
+} BkSheetOptions;
+_Static_assert(sizeof(BkSheetOptions) == 96, "BkSheetOptions");
+uint32_t bk_surface_sheet_sync_detents(uint64_t handle, uint32_t sheet_id, uint32_t open,
+    const BkHostedSheetConfig *cfg, const BkSheetOptions *options, BkSurfaceInfo *out_info);
+uint32_t bk_surface_sheet_selected_detent(uint64_t handle, uint32_t sheet_id);
+
 uint32_t bk_surface_page_info(uint64_t handle, uint32_t nav_level, BkSurfaceInfo *out_info);
 uint32_t bk_surface_sheet_sync(uint64_t handle, uint32_t sheet_id, uint32_t open,
                                const BkHostedSheetConfig *cfg, BkSurfaceInfo *out_info);
+// The AppKit headless host also links the UIKit renderer for cross-platform
+// tests. Keep the extensions inert there and reuse its existing mock sheet.
+// Internal Objective-C units share this header, so coalesce their fallbacks.
+#if defined(BLOODKIT_INTERNAL_H) && !TARGET_OS_IPHONE
+__attribute__((weak)) void bk_ios_commands_sync(uint64_t h, const BkIOSCommand *c, size_t n, const uint8_t *s, size_t len) {
+    (void)h; (void)c; (void)n; (void)s; (void)len;
+}
+__attribute__((weak)) void bk_ios_drag_sync(uint64_t h, const BkIOSDragRegion *r, size_t n, const uint8_t *s, size_t len) {
+    (void)h; (void)r; (void)n; (void)s; (void)len;
+}
+__attribute__((weak)) void bk_edit_menu_regions_sync(uint64_t h, const BkEditMenuRegion *r, size_t n,
+    const BkContextMenuItem *items, size_t count, const uint8_t *s, size_t len) {
+    (void)h; (void)r; (void)n; (void)items; (void)count; (void)s; (void)len;
+}
+__attribute__((weak)) uint32_t bk_edit_menu_presented_id(uint64_t h) { (void)h; return 0; }
+__attribute__((weak)) uint32_t bk_surface_sheet_selected_detent(uint64_t h, uint32_t id) { (void)h; (void)id; return 0; }
+__attribute__((weak)) uint32_t bk_surface_sheet_sync_detents(uint64_t handle, uint32_t sheet_id, uint32_t open,
+    const BkHostedSheetConfig *cfg, const BkSheetOptions *opts, BkSurfaceInfo *info) {
+    (void)handle; (void)sheet_id; (void)open; (void)cfg; (void)opts; (void)info;
+    return 0;
+}
+#endif
 // A sheet whose presenter is changing must wait for an interactive dismissal to finish or cancel.
 uint32_t bk_surface_sheet_dismissing(uint64_t handle, uint32_t sheet_id);
 uint32_t bk_surface_sheet_header_sync(uint64_t handle, uint32_t surface_id,

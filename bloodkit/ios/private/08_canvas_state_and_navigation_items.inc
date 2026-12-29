@@ -3,7 +3,7 @@
 // BKIOSCanvasView (CAMetalLayer + Multi-Touch + IME + ProMotion CADisplayLink)
 // ----------------------------------------------------------------------------
 
-@interface BKIOSCanvasView () <UITextFieldDelegate, UITextViewDelegate, UIScrollViewDelegate, UIGestureRecognizerDelegate, UIPointerInteractionDelegate, UIContextMenuInteractionDelegate> {
+@interface BKIOSCanvasView () <UITextFieldDelegate, UITextViewDelegate, UIScrollViewDelegate, UIGestureRecognizerDelegate, UIPointerInteractionDelegate, UIContextMenuInteractionDelegate, UIEditMenuInteractionDelegate> {
     CAMetalLayer *_metalLayer;
     CADisplayLink *_displayLink;
     uint64_t _appHandle;
@@ -66,6 +66,9 @@
     NSMutableArray<BKIOSHostedMenuButton *> *_recycledMenuButtons;
 
     // Hosted native UIContextMenuInteraction regions with lifted Metal previews (PR D)
+    UIEditMenuInteraction *_bkEditMenu;
+    BkEditMenuRegion _bkEditRegion;
+    UIMenu *_bkEditExtra;
     BKIOSPassThroughView *_contextMenuHost;
     BkContextMenuRegion *_ctxMenuRegions;
     size_t _ctxMenuRegionCount;
@@ -154,6 +157,9 @@
     uint8_t *_axStrings;
     size_t _axStringsLen;
     NSArray *_axCache;
+    NSMutableDictionary<NSNumber *, BKIOSA11yElement *> *_axById;
+    NSMutableDictionary<NSNumber *, BKIOSFocusItem *> *_focusById;
+    NSArray<UIAccessibilityCustomRotor *> *_bkRotors;
     BOOL _axDirty;
     uint32_t _axFollowId; // what VoiceOver is on, while the page scrolls to it
     NSString *_axFollowLabel;
@@ -172,6 +178,10 @@
     UIUserInterfaceLevel _cachedPageBgLevel;
     BOOL _cachedPageBgOpaque;
 }
+@property (nonatomic) uint64_t bkCommandHash;
+@property (nonatomic, copy) NSArray<UIMenu *> *bkCommandMenus;
+@property (nonatomic, copy) NSSet *bkCommandIDs;
+@property (nonatomic) uint32_t bkPresentedEditId;
 @property (nonatomic, assign) BOOL bkIsReparenting;
 @property (nonatomic, weak) UIViewController *bkRootViewController;
 @property (nonatomic, assign) BOOL isSubSurface;

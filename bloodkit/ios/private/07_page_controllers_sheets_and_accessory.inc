@@ -69,6 +69,8 @@
 - (void)fillIOSSplitLayout:(BkIOSSplitLayout *)outLayout;
 - (uint32_t)fillIOSSplitPageInfo:(uint32_t)column navLevel:(uint32_t)navLevel outInfo:(BkSurfaceInfo *)outInfo;
 - (uint32_t)syncHostedSheet:(uint32_t)sheetId open:(BOOL)open cfg:(const BkHostedSheetConfig *)cfg outInfo:(BkSurfaceInfo *)outInfo;
+- (uint32_t)syncHostedSheet:(uint32_t)sheetId open:(BOOL)open cfg:(const BkHostedSheetConfig *)cfg options:(const BkSheetOptions *)opts outInfo:(BkSurfaceInfo *)outInfo;
+- (uint32_t)selectedDetentForSheet:(uint32_t)sheetId;
 - (BOOL)isDismissingSheet:(uint32_t)sheetId;
 - (void)fillSurfaceInfo:(BkSurfaceInfo *)outInfo visible:(BOOL)visible dismissed:(BOOL)dismissed detent:(uint32_t)detent;
 - (void)updateDrawableMetrics;
@@ -377,8 +379,11 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 @property (nonatomic, weak) UINavigationController *bkSheetNav;
 @property (nonatomic, weak) UIView *bkModalHiddenView;
 @property (nonatomic, weak) UIView *bkPresenterView;
-/// The sheet's detent set includes medium and `largestUndimmedDetentIdentifier == medium`.
-@property (nonatomic, assign) BOOL bkLargestUndimmedMedium;
+@property (nonatomic) BkSheetOptions bkOptions;
+@property (nonatomic) BOOL bkUsesOrdinals;
+@property (nonatomic) uint32_t bkRequestedDetent;
+@property (nonatomic) UIView *bkFoldAnchor;
+@property (nonatomic) CGRect bkFreeRegion;
 @property (nonatomic, assign) uint64_t bkLastNavHash;
 @property (nonatomic, assign) BOOL bkHasNavBar;
 @property (nonatomic, assign) BOOL bkHasFormHeaderBar;
@@ -408,7 +413,112 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 - (void)updateModalAccessibilityForDetent;
 @end
 
+static CGRect bk_sheet_free_region(CGRect bounds, CGRect band) {
+    band = CGRectIntersection(bounds, band);
+    if (CGRectIsEmpty(band)) return bounds;
+    BOOL vertical = band.size.height > band.size.width;
+    CGFloat center = vertical ? CGRectGetMidX(band) : CGRectGetMidY(band);
+    CGFloat half = MAX(20, (vertical ? band.size.width : band.size.height) / 2);
+    CGRect a = bounds, b = bounds;
+    if (vertical) {
+        a.size.width = center - half - CGRectGetMinX(bounds);
+        b.origin.x = center + half;
+        b.size.width = CGRectGetMaxX(bounds) - b.origin.x;
+        return a.size.width > b.size.width ? a : b;
+    }
+    a.size.height = center - half - CGRectGetMinY(bounds);
+    b.origin.y = center + half;
+    b.size.height = CGRectGetMaxY(bounds) - b.origin.y;
+    return a.size.height > b.size.height ? a : b;
+}
+
 @implementation BKIOSHostedSheetVC
+- (void)fitFold {
+    UIWindow *window = _bkMasterCanvas.window;
+    if (!window || _bkIsFullScreen || _bkSheetNav.isBeingDismissed) return;
+    CGRect free = window.bounds;
+    if (@available(iOS 27.1, *)) {
+        for (UIViewReservedRegion *r in [window reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind options:0]) {
+            if (r.active) free = bk_sheet_free_region(free, r.frame);
+        }
+    }
+    if (CGRectEqualToRect(free, _bkFreeRegion)) return;
+    _bkFreeRegion = free;
+    UISheetPresentationController *sheet = _bkSheetNav.sheetPresentationController;
+    BOOL split = !CGRectEqualToRect(free, window.bounds);
+    sheet.prefersPageSizing = !split;
+    sheet.widthFollowsPreferredContentSizeWhenEdgeAttached = split;
+    if (split) {
+        if (!_bkFoldAnchor) {
+            _bkFoldAnchor = [[UIView alloc] init];
+            _bkFoldAnchor.userInteractionEnabled = NO;
+            _bkFoldAnchor.accessibilityElementsHidden = YES;
+            [window insertSubview:_bkFoldAnchor atIndex:0];
+        }
+        _bkFoldAnchor.frame = free;
+        sheet.sourceView = _bkFoldAnchor;
+        _bkSheetNav.preferredContentSize = CGSizeMake(MIN(540, MAX(1, free.size.width - 16)), MAX(1, free.size.height - 16));
+    } else {
+        sheet.sourceView = nil;
+        [_bkFoldAnchor removeFromSuperview];
+        _bkFoldAnchor = nil;
+        _bkSheetNav.preferredContentSize = CGSizeZero;
+    }
+    [sheet invalidateDetents];
+}
+
+
+- (void)configureSheet:(UISheetPresentationController *)sheet options:(BkSheetOptions)o
+             ordinals:(BOOL)ordinals flags:(uint32_t)flags initial:(BOOL)initial {
+    if (!sheet || _bkSheetNav.isBeingDismissed) return;
+    BOOL update = initial || ordinals != _bkUsesOrdinals || o.count != _bkOptions.count ||
+        memcmp(o.detents, _bkOptions.detents, sizeof(o.detents)) != 0 ||
+        o.undimmed_through != _bkOptions.undimmed_through ||
+        o.corner_radius_pt != _bkOptions.corner_radius_pt || o.fit_height_pt != _bkOptions.fit_height_pt;
+    // Repeating the initial declaration after a drag must not snap back.
+    BOOL requested = o.selected && (o.selected != _bkRequestedDetent || (flags & BK_SHEET_FORCE_DETENT));
+    _bkRequestedDetent = o.selected;
+    _bkUsesOrdinals = ordinals;
+    _bkOptions = o;
+    uint32_t next = requested ? o.selected : _currentDetent;
+    if (ordinals) {
+        if (!next || next > o.count) next = 1;
+    } else if (o.count == 1) next = o.detents[0].kind + 1;
+    else if (!next || next > 2) next = 1;
+    if (!update && next == _lastAppliedDetent) return;
+    _currentDetent = _lastAppliedDetent = next;
+    NSMutableArray<UISheetPresentationControllerDetent *> *stops = [NSMutableArray array];
+    for (uint32_t i = 0; i < o.count; i++) {
+        BkSheetDetent d = o.detents[i];
+        if (d.kind == BK_DETENT_MEDIUM) [stops addObject:UISheetPresentationControllerDetent.mediumDetent];
+        else if (d.kind == BK_DETENT_LARGE) [stops addObject:UISheetPresentationControllerDetent.largeDetent];
+        else {
+            CGFloat fit = o.fit_height_pt;
+            NSString *key = [NSString stringWithFormat:@"bk.d%u", i+1];
+            [stops addObject:[UISheetPresentationControllerDetent customDetentWithIdentifier:key resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
+                CGFloat max = ctx.maximumDetentValue;
+                CGFloat h = d.kind == BK_DETENT_FRACTION ? d.value * max : d.kind == BK_DETENT_FIT ? fit : d.value;
+                return MIN(max, h > 0 ? h : max / 2);
+            }]];
+        }
+    }
+    NSUInteger selected = ordinals ? next - 1 : MIN(next - 1, o.count - 1);
+    void (^apply)(void) = ^{
+        if (update) {
+            sheet.largestUndimmedDetentIdentifier = nil;
+            sheet.detents = stops;
+            if (o.undimmed_through && o.undimmed_through <= o.count)
+                sheet.largestUndimmedDetentIdentifier = stops[o.undimmed_through - 1].identifier;
+            sheet.preferredCornerRadius = o.corner_radius_pt > 0 ? o.corner_radius_pt : UISheetPresentationControllerAutomaticDimension;
+            [sheet invalidateDetents];
+        }
+        sheet.selectedDetentIdentifier = stops[selected].identifier;
+    };
+    if (initial || bk_reduce_motion_enabled()) apply();
+    else [sheet animateChanges:apply];
+    if (!initial) [self updateModalAccessibilityForDetent];
+    [self fitFold];
+}
 - (UIStatusBarStyle)preferredStatusBarStyle {
     if (!_bkIsPlayer) return super.preferredStatusBarStyle;
     if (_bkPlayerIsUp) return UIStatusBarStyleLightContent;
@@ -431,7 +541,8 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 /// medium but must hide it again once dragged to large (and restore on the way back).
 - (void)updateModalAccessibilityForDetent {
     if (_bkIsPlayer) return;
-    BOOL modal = _bkIsFullScreen || !_bkLargestUndimmedMedium || _currentDetent > 1u;
+    BOOL modal = _bkIsFullScreen || !_bkOptions.undimmed_through || _currentDetent > _bkOptions.undimmed_through;
+    _bkSheetNav.view.accessibilityViewIsModal = modal;
     UIView *presenter = _bkPresenterView ?: (_bkMasterCanvas ? _bkMasterCanvas.superview : nil);
     if (modal) {
         if (presenter && !presenter.accessibilityElementsHidden) {
@@ -574,15 +685,25 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 }
 - (void)sheetPresentationControllerDidChangeSelectedDetentIdentifier:(UISheetPresentationController *)sheetPresentationController {
     UISheetPresentationControllerDetentIdentifier detId = sheetPresentationController.selectedDetentIdentifier;
-    if ([detId isEqualToString:UISheetPresentationControllerDetentIdentifierMedium]) {
-        _currentDetent = 1u;
-    } else if ([detId isEqualToString:UISheetPresentationControllerDetentIdentifierLarge]) {
-        _currentDetent = 2u;
+    if (_userDismissed || !detId || _bkSheetNav.isBeingDismissed) return;
+    NSUInteger index = [[sheetPresentationController.detents valueForKey:@"identifier"] indexOfObject:detId];
+    if (index == NSNotFound) return;
+    uint32_t selected = _bkUsesOrdinals ? (uint32_t)index + 1u :
+        ([detId isEqual:UISheetPresentationControllerDetentIdentifierMedium] ? 1u : 2u);
+    if (_currentDetent == selected) return;
+    _currentDetent = _lastAppliedDetent = selected;
+    bk_ios_tick(0.3f, 0.55f);
+    BkWindowSlot *slot = _bkMasterCanvas ? bk_slot_get(_bkMasterCanvas.bkHandle) : NULL;
+    if (_bkUsesOrdinals && slot && [_bkMasterCanvas canvasForSurfaceId:_bkSurfaceCanvas.bkSurfaceId] == _bkSurfaceCanvas) {
+        BkEvent ev = { .kind = BK_EV_NATIVE_CONTROL_CHANGED, .a = _bkSheetId, .b = BK_NCTL_KIND_SEGMENTED,
+                       .c = selected, .d = _bkSurfaceCanvas.bkSurfaceId, .timestamp_s = CACurrentMediaTime() };
+        bk_slot_push_event(slot, ev);
     }
     [self updateModalAccessibilityForDetent];
     if (_bkMasterCanvas) [_bkMasterCanvas requestDisplayLinkWake:YES];
 }
 - (void)dealloc {
+    [_bkFoldAnchor removeFromSuperview];
     UIView *v = _bkModalHiddenView;
     _bkModalHiddenView = nil;
     if (v) {

@@ -162,6 +162,7 @@ static NSColor *bk_effective_tint(BkWindowSlot *slot) {
 void bk_get_system_prefs(uint64_t handle, BkSystemPrefs *out_prefs) {
     if (!out_prefs) return;
     memset(out_prefs, 0, sizeof(*out_prefs));
+    out_prefs->layout_rtl = NSApp.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft;
     out_prefs->is_dark = 1;
     out_prefs->is_active = 1;
     out_prefs->accent_r = 0.204f;

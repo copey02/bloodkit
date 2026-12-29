@@ -430,7 +430,6 @@ priv fn ui_ios_form_text(mut rt: UiWindowRuntime, mut ctx: RenderContext, c: UiC
     if c.edit_rev != 0u32 { rt.text_fields[ti].edit_rev = c.edit_rev }
     rt.text_fields[ti].ios_st.edit_rev = rt.text_fields[ti].edit_rev
     rt.text_fields[ti].ios_st.text = c.text.clone()
-    rt.text_fields[ti].ios_st.last_synced_text = c.text.clone()
     rt.text_fields[ti].last_app_text = c.text.clone()
     let cfg = if c.kind == UI_CTRL_TEXT_AREA { IOSTextFieldConfig.multiline(c.placeholder) } else { IOSTextFieldConfig.new(c.placeholder) }
     cfg.a11y_label = c.label.clone()
@@ -453,6 +452,25 @@ priv fn ui_ios_form_text(mut rt: UiWindowRuntime, mut ctx: RenderContext, c: UiC
         })
         rt.text_fields[ti].ios_st.edit_rev = rt.text_fields[ti].edit_rev
         rt.needs_settle = true
+    }
+    // While Returns are queued the binding can lag several edits behind UIKit.
+    // Compare the eventual binding with the latest native snapshot, never with
+    // the interim app value (e.g. a cleared draft after the first Return).
+    if delivery is .Waiting {
+        for pending in rt.waiting_presses.view_of() {
+            if pending.text_evs is .Some(edits) {
+                for ev in edits {
+                    if ev.id_hash == fid && (ev.surface_id == 0u32 || ev.surface_id == ctx.surface_id) {
+                        rt.text_fields[ti].ios_st.last_synced_text = ev.text.clone()
+                    }
+                }
+            }
+        }
+        for ev in rt.next_text_evs.view_of() {
+            if ev.id_hash == fid && (ev.surface_id == 0u32 || ev.surface_id == ctx.surface_id) {
+                rt.text_fields[ti].ios_st.last_synced_text = ev.text.clone()
+            }
+        }
     }
     if c.kind == UI_CTRL_TEXT_AREA {
         let extra: u32 = (if opts.plain { NTF_PLAIN | NTF_CODE } else { 0u32 })
@@ -556,7 +574,7 @@ priv fn ui_ios_draw_form_sections(
                 }
             } else if c.kind == UI_CTRL_PARAGRAPH {
                 let py = (rh - fit.lines.to_f32() * lh + lh - th) * 0.5
-                let _ = ctx_add_wrapped_text(mut ctx, layer, c.text, Rect.new(lx, ry + py, card_w - 40.0, 0.0), 17.0 * dt, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE, lh)
+                let _ = ctx_add_wrapped_text(mut ctx, layer, c.text, Rect.new(lx, ry + py, card_w - 40.0, 0.0), 17.0 * dt, 400u32, false, if c.is_error { sys.red } else { ctx.palette.text_primary }, VIBRANCY_NONE, lh)
             } else if c.kind == UI_CTRL_LOADING {
                 let sp_r = Rect.new(lx, ry + (rh - 20.0) * 0.5, 20.0, 20.0)
                 let hosted = ctx_add_native_spinner(mut ctx, "${scroll_id}_loading_${si}_${ci}", layer, sp_r, c.label)
@@ -750,17 +768,27 @@ priv fn ui_ios_draw_form_sections(
             // VoiceOver finds these at their whole row, as in SwiftUI, and goes on to the ones that are out of sight. The
             // rows of a stepper and a date have a text that it finds there.
             if ctx.hit_regions.len() > hits {
+                if c.kind == UI_CTRL_LINK {
+                    ctx.hit_regions[hits].role = AX_ROLE_LINK
+                    ctx.hit_regions[hits].value_str = c.text.clone()
+                }
+                if c.is_error {
+                    ctx.hit_regions[hits].id = c.id.clone()
+                    ctx.hit_regions[hits].ax_error = true
+                }
                 ctx.hit_regions[hits].row_above = ci > 0u64
                 ctx.hit_regions[hits].row_below = !is_last
                 if c.kind == UI_CTRL_SWITCH || c.kind == UI_CTRL_COLOR || c.kind == UI_CTRL_SLIDER || c.kind == UI_CTRL_LOADING || c.kind == UI_CTRL_PICKER {
                     ctx_set_last_ax_rect(mut ctx, row_r)
                 } else if c.kind == UI_CTRL_SEGMENTED || c.kind == UI_CTRL_TEXT_FIELD || c.kind == UI_CTRL_TEXT_AREA || c.kind == UI_CTRL_PROMINENT_BTN {
-                    ctx_set_last_ax_rect(mut ctx, ctx.hit_regions[ctx.hit_regions.len() - 1u64].rect)
+                    ctx_set_last_ax_rect(mut ctx, ctx_logical_rect(ctx, ctx.hit_regions[ctx.hit_regions.len() - 1u64].rect))
                 }
             }
 
             if fit.error_h > 0.0 {
+                let before = ctx.hit_regions.len()
                 let _ = ctx_add_wrapped_text(mut ctx, layer, c.error, Rect.new(lx, ry + rh - 9.0, card_w - 40.0, 0.0), 13.0 * dt, 400u32, false, sys.red, VIBRANCY_NONE, 18.0 * dt)
+                for i in before..ctx.hit_regions.len() { ctx.hit_regions[i].ax_error = true }
             }
             if !is_last {
                 ctx_add_rect(mut ctx, layer, Rect.new(card_x + 20.0, ry + fit.h - 1.0, card_w - 40.0, 1.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
@@ -898,12 +926,20 @@ priv fn ui_ios_register_list_row_regions(
         let radius = if row.zoom_radius >= 0.0 { row.zoom_radius } else if !beside { IOS_CARD_RADIUS } else if row.image_radius >= 0.0 { row.image_radius } else { 8.0 }
         let _ = ui_note_zoom_source(mut ctx, row.zoom_id, from, radius)
     }
+    if row.drag_payload.len() > 0u64 {
+        let r = ctx_dir_rect(ctx, draw_r)
+        let payload = ui_pack_str(mut ctx.drag_strings, row.drag_payload)
+        ctx.drag_regions.push(IOSDragRegionC { x: r.x, y: r.y, w: r.w, h: r.h,
+            row_id: fnv1a_u32(row.full_id), file: if row.drag_file { 1u32 } else { 0u32 },
+            payload_off: payload.0, payload_len: payload.1 })
+    }
     if register_row_hit {
         let ax_lbl_ios = ui_row_ax_label(row.title, row.subtitle, "")
         let hr = HitRegion.new(row.full_id, draw_r, 20, AX_ROLE_ROW, ax_lbl_ios)
         hr.press_row = true
         hr.value_str = row.value.clone()
         hr.selected = row.selected
+        hr.has_menu = row.context_actions.len() > 0u64
         ctx_add_hit(mut ctx, hr)
     }
     // Hosted UIKit UIContextMenuInteraction press-and-hold lifted row preview (ONLY `context_actions` — never auto-including swipes on iOS!)
@@ -1082,7 +1118,7 @@ priv fn ui_ios_draw_placed_collection(
         let inset_adj = if top_y > inset_t { inset_t } else { top_y }
         let base_c_y: f64 = (top_y - inset_adj).to_f64() + list_top
         let extra_h: u32 = (if show_split_selection { 1u32 } else { 0u32 }) ^ (col.sections_sig >> 32u64).to_u32()
-        let gen = ui_tile_content_gen(rt.state_gen, ctx.is_light_mode, 1u32, ctx.prefs.increase_contrast, ctx.dynamic_type_scale, lay.win_w, total_rows_ios, ctx.palette.accent, ctx.palette.selection_row_bg, extra_h)
+        let gen = ui_tile_content_gen(rt.state_gen ^ (ctx.prefs.layout_rtl.to_u64() << 63u32) ^ (ctx.prefs.diff_without_color.to_u64() << 62u32), ctx.is_light_mode, 1u32, ctx.prefs.increase_contrast, ctx.dynamic_type_scale, lay.win_w, total_rows_ios, ctx.palette.accent, ctx.palette.selection_row_bg, extra_h)
         let cgen = ui_tile_gen_for_rows(ui_tile_gen_for_rows(gen, base_c_y, row_h), card_x.to_f64(), card_w)
         if rt.scrolls[li].varies { cgen = rt_varied_gen(rt, block_id, cgen) }
         let tile_bg = ios_grouped_bg_in(mut ctx)
@@ -1575,7 +1611,7 @@ priv fn ui_ios_forget_closed_pages(mut rt: UiWindowRuntime, plan: UiPlan, compac
         let known = false
         for d in plan.destinations.view_of() { if d.id == old.dest { known = true } }
         let open = false
-        for p in now.view_of() { if p.page == old.page { open = true } }
+        for p in now.view_of() { if p.dest == old.dest && p.page == old.page && p.scroll == old.scroll { open = true } }
         if open { continue }
         if known { ui_forget_page(mut rt, old.scroll) } else { now.push(old.clone()) }
     }
@@ -1586,17 +1622,22 @@ priv fn ui_ios_forget_closed_pages(mut rt: UiWindowRuntime, plan: UiPlan, compac
 /// List IDs include the pane. Both the scroll state and the measured rows need the receiving pane's keys.
 priv fn ui_ios_open_page(mut rt: UiWindowRuntime, dest: str, p: UiPagePlan, beside: bool, compact: bool) -> UiOpenPage {
     let next = UiOpenPage { dest: dest.clone(), page: "${p.pane}/${p.id}", id: p.id.clone(), beside, depth: p.depth, scroll: ui_page_scroll_id(p) }
-    // A further push may reuse the same item ID. Only the first level represents the detail.
-    if compact == rt.last_compact || beside == compact || next.depth > 1u64 { return next }
+    // Opening the split moves the first push beside the list. All deeper
+    // pages shift by one level, even when two levels have the same ID.
+    if compact == rt.last_compact { return next }
     for i in 0..rt.open_pages.len() {
         let old = rt.open_pages[i]
-        if old.beside == beside || old.depth > 1u64 || old.id != next.id || old.dest != dest { continue }
+        if old.id != next.id || old.dest != dest { continue }
+        if compact {
+            if beside || old.depth + 1u64 != next.depth { continue }
+        } else if old.beside || next.depth + 1u64 != old.depth { continue }
         let source = old.scroll.clone()
         let from = rt_ensure_scroll(mut rt, source)
         let to = rt_ensure_scroll(mut rt, next.scroll)
         let y = rt.scrolls[from].ios_y.offset_y_f64
         rt.scrolls[to].ios_y.offset_y_f64 = y
         rt.scrolls[to].ios_y.offset_y = y.to_f32()
+        rt.scrolls[to].last_viewport_w = rt.scrolls[from].last_viewport_w
         rt.scrolls[to].land = y
         rt.scrolls[to].away = rt_is_scrolled_away(rt, from, y, 0u32)
         rt.scrolls[to].fly_until = 0.0
@@ -1646,6 +1687,7 @@ priv fn ui_ios_live_owner(rt: UiWindowRuntime, token: u32) -> Option<str> {
 /// its controls follow and its picture stays: a second one could wait a second for a free drawable.
 priv fn ui_ios_show_surface(mut rt: UiWindowRuntime, mut ctx: RenderContext) needs { BkHost } {
     if rt.shown_surfaces.contains(ctx.surface_id) { ctx.skip_metal_present = true } else { rt.shown_surfaces.push(ctx.surface_id) }
+    BkHost.ios_drag_sync(ctx.handle, ctx.drag_regions.view_of(), ctx.drag_strings.view_of())
     ctx_pop_surface_and_present(mut ctx)
 }
 
@@ -1688,6 +1730,45 @@ priv fn ui_ios_stop_for_canvases(mut rt: UiWindowRuntime, mut ctx: RenderContext
 /// Renders one `UiPlan` frame on iPhone, iPhone Duo (closed & open), and iPadOS using real
 /// `UITabBarController`, `UINavigationController`, `UISplitViewController`, `UIScrollView`,
 /// `UICollectionView` swipe rows, and `UISheetPresentationController`.
+priv fn ui_ios_command(mut cmds: Vec<IOSCommandC>, mut strings: Vec<u8>, title: str, key: str, mods: u32,
+    action: u32, flags: u32, owner: u32, group: str) {
+    let t = ui_pack_str(mut strings, title)
+    let k = ui_pack_str(mut strings, key)
+    let g = ui_pack_str(mut strings, group)
+    cmds.push(IOSCommandC { action_id: action, mods, flags, owner, title_off: t.0, title_len: t.1,
+        key_off: k.0, key_len: k.1, group_off: g.0, group_len: g.1 })
+}
+
+priv fn ui_ios_sync_commands(mut rt: UiWindowRuntime, handle: u64, plan: UiPlan, tabs: [u64], depth: u64) needs { BkHost } {
+    let cmds: Vec<IOSCommandC> = Vec.new()
+    let strings: Vec<u8> = Vec.new()
+    for sc in plan.shortcuts.view_of() {
+        ui_ios_command(mut cmds, mut strings, sc.menu_title, sc.key, sc.mods, sc.menu_id, if sc.typing { 0u32 } else { 4u32 }, 0u32, "Actions")
+    }
+    for menu in plan.menus.view_of() {
+        for item in menu.items.view_of() {
+            if item.is_separator { continue }
+            let flags = (if item.enabled { 0u32 } else { 1u32 }) | (if item.checked { 2u32 } else { 0u32 })
+            ui_ios_command(mut cmds, mut strings, item.title, item.key, item.mods, item.menu_id, flags, 0u32, menu.title)
+        }
+    }
+    if !plan.sheet.open && !plan.cover.open {
+        for i in 0..tabs.len() {
+            if i >= 9u64 { break }
+            let d = plan.destinations[tabs[i]]
+            let owner = ui_ios_tab_token(mut rt, d.id)
+            ui_ios_command(mut cmds, mut strings, d.label, "${i + 1u64}", MOD_CMD, i.to_u32(), 8u32, owner, "Go")
+        }
+        if depth > 0u64 {
+            for key in ["[", "Escape"] {
+                ui_ios_command(mut cmds, mut strings, "Back", key, if key == "[" { MOD_CMD } else { 0u32 },
+                    (depth - 1u64).to_u32(), 20u32, 0u32, "Go")
+            }
+        }
+    }
+    BkHost.ios_commands_sync(handle, cmds.view_of(), strings.view_of())
+}
+
 pub fn ui_render_ios(
     mut rt: UiWindowRuntime,
     mut host: IOSHostState,
@@ -1738,10 +1819,46 @@ pub fn ui_render_ios(
         // The rows may have turned out to differ in height just now
         return rt.needs_settle
     }
+    // Project live window traits alongside the other layout measurements,
+    // including on the passes that do not replay any input events.
+    let rtl = host.win.prefs.layout_rtl != 0u32
+    let dwc = host.win.prefs.diff_without_color != 0u32
+    let typing = ios_text_any_focused(host.win.handle)
+    let known = false
+    for i in 0..rt.adaptive_places.len() {
+        if rt.adaptive_places[i].block_id.len() != 0u64 { continue }
+        known = true
+        if rt.adaptive_places[i].layout_right_to_left != rtl || rt.adaptive_places[i].diff_without_color != dwc ||
+            rt.adaptive_places[i].text_focused != typing {
+            rt.adaptive_places[i].text_focused = typing
+            rt.adaptive_places[i].layout_right_to_left = rtl
+            rt.adaptive_places[i].diff_without_color = dwc
+            rt.needs_settle = true
+        }
+        break
+    }
+    if !known && (rtl || dwc || typing) {
+        rt.adaptive_places.push(UiAdaptivePlace { block_id: "", width: host.win.width_pt, beside: use_split,
+            layout_right_to_left: rtl, diff_without_color: dwc, text_focused: typing })
+        rt.needs_settle = true
+    }
     rt.menu_anchors = Vec.new()
     std.mem.swap(mut rt.shown_rows, mut rt.shown_before)
     rt.shown_rows.clear()
 
+    // Resolve the old first responder while its surface is still mounted.
+    // Field keys include the pane, so transfer the local ID to the new page.
+    if is_compact != rt.last_compact && !rt.unfocus_req && rt.focus_field_req.len() == 0u64 &&
+        !plan.sheet.open && !plan.cover.open && has_active && plan.destinations[active_di.to_u64()].id == rt.shown_dest_id &&
+        typing {
+        for field in rt.text_fields.view_of() {
+            if field.pane is .Page && ios_text_is_focused(host.win.handle, field.id) {
+                let local = ui_key_id(field.id)
+                if ui_ios_field_key(plan, active_di, use_split, local).len() > 0u64 { rt.focus_field_req = local }
+                break
+            }
+        }
+    }
     ui_ios_forget_closed_pages(mut rt, plan, is_compact)
     if rt.unfocus_req { ios_text_unfocus_all(host.win.handle) }
     rt.unfocus_req = false
@@ -1768,6 +1885,7 @@ pub fn ui_render_ios(
         ios_dests.push(i)
         rt.dest_tab_ids.push(plan.destinations[i].id.clone())
     }
+    ui_ios_sync_commands(mut rt, host.win.handle, plan, ios_dests.view_of(), rt.nav_shown_depth)
     rt.active_surface_split_both = use_split
     rt_note_front_lists(mut rt, plan, false)
     if has_active { ui_forget_popped_pages(mut rt, plan.destinations[active_di.to_u64()]) }
@@ -2033,9 +2151,21 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
     let sheet_surface = 0u32
     if sh_open && sheet_changed { ui_forget_scroll(mut rt, UI_IOS_SHEET_FORM) }
     if sh_open && cover_ready {
-        let scfg = if plan.sheet.medium_detent { HostedSheetConfig.medium_and_large() } else { HostedSheetConfig.large() }
+        let scfg = if plan.sheet.medium_detent { HostedSheetConfig.medium() } else { HostedSheetConfig.large() }
+        let n = plan.sheet.detents.len()
+        let empty = SheetDetentC { kind: 1u32, value: 0.0 }
+        let opts = SheetOptionsC { count: n.to_u32(), selected: plan.sheet.selected_detent,
+            undimmed_through: plan.sheet.undimmed, detents: [empty, empty, empty, empty] }
+        for i in 0..n {
+            opts.detents[i] = plan.sheet.detents[i]
+            if opts.detents[i].kind == 4u32 {
+                let width = (if host.win.width_pt < 540.0 { host.win.width_pt } else { 540.0 }) - 40.0
+                opts.fit_height_pt = 56.0 + ui_ios_form_size(mut host.ctx, width, plan.sheet.form_sections.view_of(), true).h
+            }
+        }
+        scfg.show_grabber = scfg.show_grabber || n > 1u64
         scfg.dismiss_disabled = plan.sheet.dirty && !(plan.sheet.dirty_policy is .AllowDismiss)
-        if ios_sheet_begin(mut host.ctx, sid, scfg, mut sh_open) {
+        if ios_sheet_begin(mut host.ctx, sid, scfg, mut sh_open, .Some(opts)) {
             sheet_surface = host.ctx.surface_id
             if ui_canvases_ask(mut rt, plan.sheet.form_sections.view_of(), ui_ios_canvas_w(host.ctx, host), passes) { rt.canvas_again = true }
         }

@@ -67,6 +67,7 @@
         return;
     }
     _lastCtxMenuHash = h;
+    _axDirty = YES;
 
     if (regionCount > 0 && regions) {
         BkContextMenuRegion *p = (BkContextMenuRegion *)realloc(_ctxMenuRegions, regionCount * sizeof(BkContextMenuRegion));
@@ -875,8 +876,8 @@ static UIKeyCommand *bk_ios_menu_key(NSString *title, NSString *input, UIKeyModi
 /// Standard responder-chain commands offered to the iPadOS 26+ main menu / Cmd-hold HUD.
 static NSArray<UIMenu *> *bk_ios_r2_host_menus(void) {
     NSArray<UIKeyCommand *> *items = @[
-        bk_ios_menu_key(@"Undo", @"z", UIKeyModifierCommand, @selector(undo:)),
-        bk_ios_menu_key(@"Redo", @"z", UIKeyModifierCommand | UIKeyModifierShift, @selector(redo:)),
+        bk_ios_menu_key(@"Undo", @"z", UIKeyModifierCommand, @selector(bkUndoAction:)),
+        bk_ios_menu_key(@"Redo", @"z", UIKeyModifierCommand | UIKeyModifierShift, @selector(bkRedoAction:)),
         bk_ios_menu_key(@"Cut", @"x", UIKeyModifierCommand, @selector(cut:)),
         bk_ios_menu_key(@"Copy", @"c", UIKeyModifierCommand, @selector(copy:)),
         bk_ios_menu_key(@"Paste", @"v", UIKeyModifierCommand, @selector(paste:)),
@@ -891,10 +892,14 @@ NSArray<UIMenu *> *bk_r2_ios_host_menus(void) { return bk_ios_r2_host_menus(); }
 
 static void bk_ios_r2_install_menu(id<UIMenuBuilder> builder) {
     if (!builder) return;
-    NSArray<UIMenu *> *menus = bk_ios_r2_host_menus();
+    BkWindowSlot *slot = bk_slot_get(g_primary_handle);
+    NSArray<UIMenu *> *menus = (slot ? slot->canvas.bkCommandMenus : nil) ?: bk_ios_r2_host_menus();
     for (UIMenu *m in menus) {
         @try {
-            if ([builder menuForIdentifier:m.identifier] != nil) continue;
+            if ([builder menuForIdentifier:m.identifier] != nil) {
+                [builder replaceMenuForIdentifier:m.identifier withMenu:m];
+                continue;
+            }
             [builder insertSiblingMenu:m afterMenuForIdentifier:UIMenuView];
         } @catch (NSException *ex) {
             (void)ex;
@@ -906,7 +911,197 @@ static void bk_ios_r2_install_menu(id<UIMenuBuilder> builder) {
     [super buildMenuWithBuilder:builder];
     bk_ios_r2_install_menu(builder);
 }
-- (void)bkPerformMenuFind:(UICommand *)sender {
+
+static UIKeyModifierFlags bk_key_mods(uint32_t mods) {
+    return ((mods & BK_MOD_CMD) ? UIKeyModifierCommand : 0) | ((mods & BK_MOD_SHIFT) ? UIKeyModifierShift : 0) |
+        ((mods & BK_MOD_ALT) ? UIKeyModifierAlternate : 0) | ((mods & BK_MOD_CTRL) ? UIKeyModifierControl : 0);
+}
+
+void bk_ios_commands_sync(uint64_t handle, const BkIOSCommand *commands, size_t count,
+                          const uint8_t *strings, size_t len) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    BKIOSCanvasView *cv = slot ? slot->canvas : nil;
+    if (!cv || (!commands && count) || (!strings && len)) return;
+    uint64_t hash = bk_hash_bytes_acc(14695981039346656037ULL ^ count, commands, count * sizeof(*commands));
+    hash = bk_hash_bytes_acc(hash, strings, len);
+    if (cv.bkCommandMenus && hash == cv.bkCommandHash) return;
+    cv.bkCommandHash = hash;
+    NSMutableDictionary<NSString *, NSMutableArray *> *groups = [NSMutableDictionary dictionary];
+    NSMutableArray *order = [NSMutableArray array];
+    NSMutableSet *claims = [NSMutableSet set], *ids = [NSMutableSet set];
+    for (size_t i = 0; i < count; i++) {
+        BkIOSCommand c = commands[i];
+        NSString *title = bk_hosted_str(strings, len, c.title_off, c.title_len);
+        NSString *key = bk_hosted_str(strings, len, c.key_off, c.key_len);
+        NSString *group = bk_hosted_str(strings, len, c.group_off, c.group_len);
+        if ([key isEqual:@"Escape"]) key = UIKeyInputEscape;
+        UIKeyModifierFlags mods = bk_key_mods(c.mods);
+        NSArray *claim = @[key.lowercaseString, @(mods)];
+        if (!title.length || (key.length && [claims containsObject:claim])) continue;
+        if (key.length) [claims addObject:claim];
+        NSArray *payload = @[@(c.action_id), @(c.flags), @(c.owner), @(hash)];
+        [ids addObject:payload];
+        UICommand *command;
+        if (key.length) {
+            UIKeyCommand *k = [UIKeyCommand commandWithTitle:title image:nil action:@selector(bkInvokeCommand:) input:key modifierFlags:mods propertyList:payload];
+            k.discoverabilityTitle = title;
+            k.wantsPriorityOverSystemBehavior = NO;
+            command = k;
+        } else {
+            command = [UICommand commandWithTitle:title image:nil action:@selector(bkInvokeCommand:) propertyList:payload];
+        }
+        if (c.flags & BK_CMD_DISABLED) command.attributes = UIMenuElementAttributesDisabled;
+        if (c.flags & BK_CMD_CHECKED) command.state = UIMenuElementStateOn;
+        if (!groups[group]) { groups[group] = [NSMutableArray array]; [order addObject:group]; }
+        [groups[group] addObject:command];
+    }
+    NSMutableArray *menus = [NSMutableArray array], *standard = [NSMutableArray array];
+    for (UIKeyCommand *k in bk_ios_r2_host_menus().firstObject.children)
+        if (![claims containsObject:@[k.input.lowercaseString, @(k.modifierFlags)]]) [standard addObject:k];
+    if (standard.count) [menus addObject:[UIMenu menuWithTitle:@"Editing" image:nil identifier:@"bk.actions" options:0 children:standard]];
+    for (NSString *name in order) {
+        NSString *identifier = [NSString stringWithFormat:@"bk.commands.%lu", (unsigned long)menus.count];
+        [menus addObject:[UIMenu menuWithTitle:name image:nil identifier:identifier options:0 children:groups[name]]];
+    }
+    cv.bkCommandIDs = ids;
+    cv.bkCommandMenus = menus;
+    [UIMenuSystem.mainSystem setNeedsRebuild];
+}
+
+- (UISearchController *)bkSearch {
+    BKIOSHostedBarsManager *bars = (_masterCanvas ?: self).hostedBars;
+    BKIOSSplitHolder *split = bars.activeSplitHolder;
+    return bars.activeNavController.topViewController.navigationItem.searchController ?:
+        split.primaryNav.topViewController.navigationItem.searchController ?:
+        split.secondaryNav.topViewController.navigationItem.searchController;
+}
+
+static BOOL bk_edit_selector(SEL a) {
+    return a == @selector(cut:) || a == @selector(copy:) || a == @selector(paste:) ||
+        a == @selector(selectAll:) || a == @selector(delete:) || a == @selector(bkPerformMenuFind:) ||
+        a == @selector(bkUndoAction:) || a == @selector(bkRedoAction:) || a == @selector(bkInvokeCommand:);
+}
+
+- (BOOL)canPerformAction:(SEL)a withSender:(id)sender {
+    if (a == @selector(bkInvokeCommand:)) {
+        NSArray *p = [sender isKindOfClass:UICommand.class] ? [sender propertyList] : nil;
+        if (!p || ![(_masterCanvas ?: self).bkCommandIDs containsObject:p]) return NO;
+        uint32_t flags = [p[1] unsignedIntValue];
+        return !(flags & BK_CMD_DISABLED) && (!(flags & BK_CMD_NOT_TYPING) || ![self hasEditingResponder]);
+    }
+    if (a == @selector(bkPerformMenuFind:)) return self.bkSearch != nil;
+    if (!bk_edit_selector(a)) return [super canPerformAction:a withSender:sender];
+    if ([self hasEditingResponder]) return NO;
+    if (a == @selector(bkUndoAction:)) return self.undoManager.canUndo;
+    if (a == @selector(bkRedoAction:)) return self.undoManager.canRedo;
+    uint32_t f = _bkEditRegion.region_id ? _bkEditRegion.flags : 0;
+    if (a == @selector(selectAll:)) return (f & BK_EDITMENU_CAN_SELECT_ALL) != 0;
+    if (a == @selector(copy:)) return (f & BK_EDITMENU_CAN_COPY) != 0;
+    if (!(f & BK_EDITMENU_EDITABLE)) return NO;
+    if (a == @selector(cut:)) return (f & BK_EDITMENU_CAN_COPY) != 0;
+    if (a == @selector(paste:)) return UIPasteboard.generalPasteboard.hasStrings;
+    return a == @selector(delete:);
+}
+- (void)validateCommand:(UICommand *)command {
+    if (!bk_edit_selector(command.action)) { [super validateCommand:command]; return; }
+    if ([self canPerformAction:command.action withSender:command]) command.attributes &= ~UIMenuElementAttributesDisabled;
+    else command.attributes |= UIMenuElementAttributesDisabled;
+}
+
+- (void)bkInvokeCommand:(UICommand *)command {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || ![self canPerformAction:_cmd withSender:command]) return;
+    NSArray *p = command.propertyList;
+    uint32_t flags = [p[1] unsignedIntValue];
+    BkEvent ev = { .a = [p[0] unsignedIntValue], .mods = [p[2] unsignedIntValue], .timestamp_s = CACurrentMediaTime() };
+    if (flags & BK_CMD_TAB) ev.kind = BK_EV_HOSTED_TAB_SELECTED;
+    else if (flags & BK_CMD_BACK) { ev.kind = BK_EV_HOSTED_NAV_ACTION; ev.b = 2; } // HNAV_ACTION_BACK_POP
+    else ev.kind = BK_EV_MENU_ACTION;
+    bk_slot_push_event(slot, ev);
+    [self requestDisplayLinkWake:YES];
+}
+- (void)bkEdit:(SEL)selector command:(uint32_t)command {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || ![self canPerformAction:selector withSender:nil]) return;
+    BkEvent ev = { .kind = BK_EV_IME_COMMAND, .a = command, .b = _bkEditRegion.region_id, .d = self.bkSurfaceId };
+    bk_slot_push_event(slot, ev);
+    [self requestDisplayLinkWake:YES];
+}
+- (void)cut:(id)sender { (void)sender; [self bkEdit:_cmd command:BK_IME_CMD_CUT]; }
+- (void)copy:(id)sender { (void)sender; [self bkEdit:_cmd command:BK_IME_CMD_COPY]; }
+- (void)paste:(id)sender { (void)sender; [self bkEdit:_cmd command:BK_IME_CMD_PASTE]; }
+- (void)delete:(id)sender { (void)sender; [self bkEdit:_cmd command:BK_IME_CMD_DELETE_FORWARD]; }
+- (void)selectAll:(id)sender { (void)sender; [self bkEdit:_cmd command:BK_IME_CMD_SELECT_ALL]; }
+- (void)bkUndoAction:(id)sender { if ([self canPerformAction:_cmd withSender:sender]) bk_undo_perform(self.bkHandle); }
+- (void)bkRedoAction:(id)sender { if ([self canPerformAction:_cmd withSender:sender]) bk_redo_perform(self.bkHandle); }
+- (void)bkPerformMenuFind:(id)sender {
     (void)sender;
-    [[UIApplication sharedApplication] sendAction:@selector(bkPerformFind:) to:nil from:self forEvent:nil];
+    UISearchController *search = self.bkSearch;
+    if (!search) return;
+    search.active = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ [search.searchBar.searchTextField becomeFirstResponder]; });
+}
+
+static UIMenu *bk_build_ios_uimenu(uint64_t, const BkContextMenuItem *, size_t, const uint8_t *, size_t);
+
+- (void)bkSyncEdit:(BkEditMenuRegion)r extra:(UIMenu *)extra {
+    BOOL same = _bkEditRegion.region_id == r.region_id;
+    _bkEditRegion = r;
+    _bkEditExtra = extra;
+    if (!r.region_id) {
+        [_bkEditMenu dismissMenu];
+        self.bkPresentedEditId = 0;
+        return;
+    }
+    if (same) {
+        if (self.bkPresentedEditId) [_bkEditMenu updateVisibleMenuPositionAnimated:NO];
+        return;
+    }
+    if (!_bkEditMenu) {
+        _bkEditMenu = [[UIEditMenuInteraction alloc] initWithDelegate:self];
+        [self addInteraction:_bkEditMenu];
+    }
+    if ([self hasEditingResponder]) return;
+    [self becomeFirstResponder];
+    UIEditMenuConfiguration *cfg = [UIEditMenuConfiguration configurationWithIdentifier:@(r.region_id) sourcePoint:CGPointMake(r.source_x, r.source_y)];
+    cfg.preferredArrowDirection = (UIEditMenuArrowDirection)r.arrow;
+    self.bkPresentedEditId = r.region_id;
+    [_bkEditMenu presentEditMenuWithConfiguration:cfg];
+}
+- (CGRect)editMenuInteraction:(UIEditMenuInteraction *)interaction targetRectForConfiguration:(UIEditMenuConfiguration *)configuration {
+    (void)interaction; (void)configuration;
+    return CGRectMake(_bkEditRegion.x, _bkEditRegion.y, _bkEditRegion.w, _bkEditRegion.h);
+}
+- (UIMenu *)editMenuInteraction:(UIEditMenuInteraction *)interaction menuForConfiguration:(UIEditMenuConfiguration *)configuration
+              suggestedActions:(NSArray<UIMenuElement *> *)actions {
+    (void)interaction; (void)configuration;
+    NSMutableArray *items = [NSMutableArray array];
+    if (_bkEditRegion.flags & BK_EDITMENU_SHOW_SYSTEM) [items addObjectsFromArray:actions];
+    if (_bkEditExtra) [items addObjectsFromArray:_bkEditExtra.children];
+    return [UIMenu menuWithChildren:items];
+}
+- (void)editMenuInteraction:(UIEditMenuInteraction *)interaction willDismissMenuForConfiguration:(UIEditMenuConfiguration *)configuration
+                   animator:(id<UIEditMenuInteractionAnimating>)animator {
+    (void)interaction; (void)animator;
+    if ([(NSNumber *)configuration.identifier unsignedIntValue] == self.bkPresentedEditId) self.bkPresentedEditId = 0;
+}
+
+void bk_edit_menu_regions_sync(uint64_t handle, const BkEditMenuRegion *regions, size_t count,
+    const BkContextMenuItem *items, size_t item_count, const uint8_t *strings, size_t len) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot) return;
+    BKIOSCanvasView *canvas = slot->canvas.activeSurfaceCanvas;
+    BkEditMenuRegion r = {0};
+    for (size_t i = 0; regions && i < count; i++) {
+        if (regions[i].flags & BK_EDITMENU_OCCLUDED) continue;
+        if (!r.region_id || regions[i].z_index >= r.z_index) r = regions[i];
+    }
+    UIMenu *extra = nil;
+    if (items && r.item_count && r.item_off <= item_count && r.item_count <= item_count - r.item_off)
+        extra = bk_build_ios_uimenu(handle, items + r.item_off, r.item_count, strings, len);
+    [canvas bkSyncEdit:r extra:extra];
+}
+uint32_t bk_edit_menu_presented_id(uint64_t handle) {
+    BkWindowSlot *slot = bk_slot_get(handle);
+    return slot ? slot->canvas.activeSurfaceCanvas.bkPresentedEditId : 0;
 }

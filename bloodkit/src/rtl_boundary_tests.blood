@@ -1,0 +1,140 @@
+namespace bloodkit
+
+test "R4 P5 emitted pixels, clips, hits, glass and AX share a physical coordinate space" {
+    let ctx = RenderContext.new(0u64)
+    ctx.scale = 2.0
+    let changed = 0u64
+    for width in [320.0f32, 402.0, 669.0, 1024.0] {
+        ctx.viewport = Size.new(width, 800.0)
+        for x in [13.25f32, width - 50.25] {
+            let logical = Rect.new(x, 10.0, 37.0, 24.0)
+            ctx.prefs.layout_rtl = 0u32
+            let ltr = ctx_dir_rect(ctx, logical)
+            ctx.prefs.layout_rtl = 1u32
+            let rtl = ctx_dir_rect(ctx, logical)
+            assert((rtl.x - (width - ltr.x - ltr.w)).abs() <= 0.5)
+            if (ltr.x - rtl.x).abs() > 0.5 { changed += 1u64 }
+            ctx_push_clip(mut ctx, logical)
+            ctx_add_rect(mut ctx, 0u32, logical, Color.white(1.0), 0.0, 0.0, Color.clear())
+            ctx_add_hit(mut ctx, HitRegion.new("link", logical, 1, AX_ROLE_LINK, "Open"))
+            ctx_set_last_ax_rect(mut ctx, logical)
+            ctx_add_native_glass(mut ctx, 2u32, logical, 4.0, 1.0, 0u32)
+            ctx_pop_clip(mut ctx)
+            let index = changed - 1u64
+            assert(ctx.ui_layers[0].len() == changed)
+            assert(ctx.ui_layers[0][index].rect.x == rtl.x * 2.0)
+            assert(ctx.ui_layers[0][index].clip_rect.x == rtl.x * 2.0)
+            assert(ctx.hit_regions[index].rect.x == rtl.x && ctx.hit_regions[index].ax_rect.x == rtl.x)
+            assert(ctx.glass_regions[index].x == rtl.x)
+        }
+    }
+    assert(changed == 8u64)
+    assert(symbol_mirrors_rtl("chevron.right") && !symbol_mirrors_rtl("play.fill"))
+    ctx_push_clip(mut ctx, Rect.new(24.0, 0.0, 110.0, 100.0))
+    let prior = ctx_clip_px(ctx)
+    let pane = ctx_push_force_ltr(mut ctx, Rect.new(24.0, 0.0, 300.0, 200.0))
+    assert(!ctx_is_rtl(ctx) && ctx_dir_x(ctx, 34.0, 16.0) == pane.x + 10.0)
+    assert(ctx_clip_px(ctx).x == prior.x)
+    ctx_pop_force_ltr(mut ctx)
+    assert(ctx_clip_px(ctx).x == prior.x)
+    ctx_pop_clip(mut ctx)
+    assert(ctx_is_rtl(ctx))
+}
+
+test "R4 P5 focus, typing suppression and compact cell fallback" {
+    let ctx = RenderContext.new(0u64)
+    let field = HitRegion.new("name", Rect.new(1.0, 2.0, 80.0, 44.0), 1, AX_ROLE_TEXT_FIELD, "Name")
+    field.focused = true
+    ctx_add_hit(mut ctx, field)
+    assert(ctx_is_text_focused(ctx))
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IOS
+    inp.shortcut_key = "j"
+    inp.text_focused = true
+    inp.diff_without_color = true
+    inp.dropped_files.push("/tmp/example")
+    let app = App.new<str>(move inp)
+    app.shortcut_when_not_typing("j", 0u32, "Jump", "jump")
+    assert(app.emitted.len() == 0u64 && app.diff_without_color())
+    app.on_file_drop { path => path.clone() }
+    assert(app.emitted.len() == 1u64)
+    let row = UiRowPlan.new(0u64, "entry", "row")
+    let columns: Vec<UiColumnPlan> = Vec.new()
+    for col in ["Name", "City", "Score"] {
+        columns.push(UiColumnPlan { name: col.clone(), width: 120.0, min_width: 40.0 })
+        row.cells.push(UiCellPlan { col_name: col.clone(), text: col.clone() })
+    }
+    row.subtitle = "Explicit"
+    ui_fill_compact_row(mut row, columns.view_of())
+    assert(row.title == "Name" && row.subtitle == "Explicit" && row.value == "Score")
+}
+
+test "R4 P5 detents are ordered, bounded and scoped to their live surface" {
+    let app = App.new<u32>(UiFrameInputs.empty())
+    let sheet = ui_app_begin_sheet(app, "panel", "Panel")
+    sheet.detent_medium()
+    assert(sheet.plan.detents.len() == 1u64 && sheet.plan.detents[0].kind == 0u32)
+    sheet.detent_fraction(0.75)
+    sheet.detent_height(600.0)
+    sheet.detent_large()
+    sheet.detent_fit()
+    sheet.undimmed_through(2u32)
+    assert(sheet.plan.detents.len() == 4u64 && sheet.plan.undimmed == 2u32)
+    let selected = 1u32
+    sheet.inputs.sheet_surface = 8u32
+    sheet.inputs.ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(ui_ios_sheet_key("panel")), surface_id: 7u32,
+        kind: NCTL_KIND_SEGMENTED, int_val: 2i64, f32_val: 0.0, f64_val: 0.0, color_val: Color.clear() })
+    sheet.detent_selected(mut selected)
+    assert(selected == 1u32)
+    sheet.inputs.sheet_surface = 7u32
+    sheet.detent_selected(mut selected)
+    sheet.on_detent { id => id }
+    assert(sheet.binding_changed && selected == 2u32 && sheet.emitted[0] == 2u32)
+}
+
+test "R4 P5 a depth two push returns to its own tab after both fold directions" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Deep", "dev.bloodkit.deep")
+        rt.platform = PLATFORM_IOS
+        let compact = UiPagePlan.new("notes", "Notes")
+        compact.pane = "n1/inbox"
+        compact.depth = 2u64
+        let wide = UiPagePlan.new("notes", "Notes")
+        wide.pane = "n0/inbox"
+        wide.depth = 1u64
+        rt.last_compact = true
+        let old = ui_ios_open_page(mut rt, "inbox", compact, false, true)
+        rt.open_pages.push(old)
+        let source = rt_ensure_scroll(mut rt, ui_page_scroll_id(compact))
+        rt.scrolls[source].ios_y.offset_y_f64 = 731.5
+        let target = rt_ensure_scroll(mut rt, ui_page_scroll_id(wide))
+        let _ = ui_ios_open_page(mut rt, "archive", wide, false, false)
+        assert(rt.scrolls[target].ios_y.offset_y_f64 == 0.0)
+        let next = ui_ios_open_page(mut rt, "inbox", wide, false, false)
+        assert(rt.scrolls[target].ios_y.offset_y_f64 == 731.5)
+        rt.open_pages.clear()
+        rt.open_pages.push(next)
+        rt.last_compact = false
+        rt.scrolls[target].ios_y.offset_y_f64 = 427.25
+        let _ = ui_ios_open_page(mut rt, "inbox", compact, false, true)
+        assert(rt.scrolls[source].ios_y.offset_y_f64 == 427.25)
+    }
+}
+
+test "R4 P5 rewritten form text forces a sync only on the changed draw" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Rewrite", 402.0, 874.0))
+        defer { window_destroy(win) }
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Rewrite", "dev.bloodkit.rewrite")
+        rt.platform = PLATFORM_IOS
+        let field = ui_ctrl_base(UI_CTRL_TEXT_FIELD, "draft", "Draft")
+        for pass in 0..3 {
+            ctx_begin_frame(mut ctx, win.handle, 402.0, 874.0, 2.0, true, 0.0, win.prefs)
+            field.text = if pass == 0 { "draft" } else { "DRAFT" }
+            let _ = ui_ios_form_text(mut rt, mut ctx, field, Rect.new(12.0, 32.0, 360.0, 44.0))
+            assert(ctx.native_text_pending.len() == 1u64)
+            assert(((ctx.native_text_pending[0].flags & NTF_FORCE_TEXT) != 0u32) == (pass < 2))
+        }
+    }
+}

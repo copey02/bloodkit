@@ -248,6 +248,12 @@
 }
 
 - (uint32_t)syncHostedSheet:(uint32_t)sheetId open:(BOOL)open cfg:(const BkHostedSheetConfig *)cfg outInfo:(BkSurfaceInfo *)outInfo {
+    return [self syncHostedSheet:sheetId open:open cfg:cfg options:NULL outInfo:outInfo];
+}
+- (uint32_t)selectedDetentForSheet:(uint32_t)sheetId {
+    return _hostedSheets[@(sheetId)].currentDetent;
+}
+- (uint32_t)syncHostedSheet:(uint32_t)sheetId open:(BOOL)open cfg:(const BkHostedSheetConfig *)cfg options:(const BkSheetOptions *)opts outInfo:(BkSurfaceInfo *)outInfo {
     if (outInfo) memset(outInfo, 0, sizeof(BkSurfaceInfo));
     NSNumber *key = @(sheetId);
     BKIOSHostedSheetVC *svc = _hostedSheets[key];
@@ -292,7 +298,18 @@
     }
 
     uint32_t flags = cfg ? cfg->flags : (BK_SHEET_DETENT_LARGE | BK_SHEET_GRABBER | BK_SHEET_SCROLL_EXPANDS);
-    uint32_t wantDetent = cfg ? cfg->selected_detent : 0u;
+    BOOL custom = opts && opts->version == 1 && opts->count && opts->count <= 4 && !opts->flags;
+    BkSheetOptions options = { .selected = cfg ? cfg->selected_detent : 0, .corner_radius_pt = cfg ? cfg->corner_radius_pt : -1 };
+    if (custom) {
+        options = *opts;
+        if (options.undimmed_through > options.count) options.undimmed_through = 0;
+    } else {
+        if (flags & BK_SHEET_DETENT_MEDIUM) {
+            options.detents[options.count++].kind = BK_DETENT_MEDIUM;
+            options.undimmed_through = !!(flags & BK_SHEET_UNDIMMED_MEDIUM);
+        }
+        if (!options.count || (flags & BK_SHEET_DETENT_LARGE)) options.detents[options.count++].kind = BK_DETENT_LARGE;
+    }
     BOOL isLight = (flags & BK_SHEET_LIGHT_MODE) != 0u;
     BOOL disDismiss = (flags & BK_SHEET_DISMISS_DISABLED) != 0u;
     BOOL showGrabber = (flags & BK_SHEET_GRABBER) != 0u;
@@ -354,33 +371,10 @@
             UISheetPresentationController *sheet = sheetNav.sheetPresentationController;
             if (sheet) {
                 sheet.delegate = svc;
-                NSMutableArray<UISheetPresentationControllerDetent *> *dets = [NSMutableArray array];
-                if ((flags & BK_SHEET_DETENT_MEDIUM) != 0u) [dets addObject:[UISheetPresentationControllerDetent mediumDetent]];
-                if ((flags & BK_SHEET_DETENT_LARGE) != 0u || dets.count == 0) [dets addObject:[UISheetPresentationControllerDetent largeDetent]];
-                sheet.detents = dets;
-                if (wantDetent == 1u && (flags & BK_SHEET_DETENT_MEDIUM) != 0u) {
-                    sheet.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
-                    svc.currentDetent = 1u;
-                } else if (wantDetent == 2u) {
-                    sheet.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierLarge;
-                    svc.currentDetent = 2u;
-                } else {
-                    svc.currentDetent = ((flags & BK_SHEET_DETENT_MEDIUM) != 0u) ? 1u : 2u;
-                }
-                svc.lastAppliedDetent = wantDetent;
                 sheet.prefersGrabberVisible = showGrabber;
                 sheet.prefersScrollingExpandsWhenScrolledToEdge = scrollExpands;
                 sheet.prefersEdgeAttachedInCompactHeight = YES;
-                // Explicit page sizing: default flipped between iOS 17.4 (YES) and 18+ (NO).
-                sheet.prefersPageSizing = YES;
-                if (cfg && cfg->corner_radius_pt > 0.5f) {
-                    sheet.preferredCornerRadius = cfg->corner_radius_pt;
-                }
-                BOOL hasMediumDetent = (flags & BK_SHEET_DETENT_MEDIUM) != 0u;
-                svc.bkLargestUndimmedMedium = ((flags & BK_SHEET_UNDIMMED_MEDIUM) != 0u) && hasMediumDetent;
-                if (svc.bkLargestUndimmedMedium) {
-                    sheet.largestUndimmedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
-                }
+                [svc configureSheet:sheet options:options ordinals:custom flags:flags initial:YES];
             }
         } else {
             svc.currentDetent = 2u;
@@ -416,6 +410,13 @@
             : self.bounds.size;
         CGFloat estW = isFullScreen ? winSz.width : ((winSz.width > 640.0) ? fmin(540.0, winSz.width) : winSz.width);
         CGFloat estH = isFullScreen ? winSz.height : ((svc.currentDetent == 1u) ? (winSz.height * 0.50) : (winSz.height * 0.92));
+        if (svc.bkFoldAnchor) estW = sheetNav.preferredContentSize.width;
+        if (custom && !isFullScreen) {
+            BkSheetDetent d = options.detents[svc.currentDetent - 1];
+            CGFloat max = winSz.height * 0.92;
+            estH = d.kind == BK_DETENT_FRACTION ? d.value * max : d.kind == BK_DETENT_HEIGHT ? MIN(max, d.value) :
+                d.kind == BK_DETENT_FIT ? MIN(max, options.fit_height_pt) : d.kind == BK_DETENT_MEDIUM ? max / 2 : max;
+        }
         svc.bkSurfaceCanvas.frame = CGRectMake(0, 0, fmax(1.0, estW), fmax(1.0, estH));
         [svc.bkSurfaceCanvas updateSubSurfaceDrawableMetrics];
 
@@ -439,7 +440,8 @@
                 }
 #endif
                 svc.bkPresenterView = presenter.view;
-                BOOL isModalSheet = isFullScreen || !svc.bkLargestUndimmedMedium || svc.currentDetent > 1u;
+                BOOL isModalSheet = isFullScreen || !svc.bkOptions.undimmed_through || svc.currentDetent > svc.bkOptions.undimmed_through;
+                sheetNav.view.accessibilityViewIsModal = isModalSheet;
                 if (isModalSheet && presenter.view && !presenter.view.accessibilityElementsHidden) {
                     svc.bkModalHiddenView = presenter.view;
                     presenter.view.accessibilityElementsHidden = YES;
@@ -477,24 +479,8 @@
                 if (sheet.prefersScrollingExpandsWhenScrolledToEdge != scrollExpands) {
                     sheet.prefersScrollingExpandsWhenScrolledToEdge = scrollExpands;
                 }
-                if (sheet.prefersPageSizing != YES) sheet.prefersPageSizing = YES;
-                BOOL forceDetent = (flags & BK_SHEET_FORCE_DETENT) != 0u;
-                if (wantDetent != 0u && (forceDetent || wantDetent != svc.lastAppliedDetent)) {
-                    svc.lastAppliedDetent = wantDetent;
-                    UISheetPresentationControllerDetentIdentifier tid = (wantDetent == 1u)
-                        ? UISheetPresentationControllerDetentIdentifierMedium
-                        : UISheetPresentationControllerDetentIdentifierLarge;
-                    if (![sheet.selectedDetentIdentifier isEqualToString:tid]) {
-                        svc.currentDetent = wantDetent;
-                        bk_after_frame(^{
-                            if (![sheet.selectedDetentIdentifier isEqualToString:tid]) {
-                                [sheet animateChanges:^{
-                                    sheet.selectedDetentIdentifier = tid;
-                                }];
-                            }
-                        });
-                    }
-                }
+                [svc fitFold];
+                [svc configureSheet:sheet options:options ordinals:custom flags:flags initial:NO];
             }
         }
         if (svc.bkZoomHandle && svc.bkZoomHandle.sourceCanvas && cfg && (flags & BK_SHEET_ZOOM) != 0u) {

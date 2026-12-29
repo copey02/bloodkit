@@ -401,7 +401,8 @@
             selSlot = (BKIOSHostedTabSlotVC *)_tabController.selectedViewController;
         }
     }
-    if (wantNav && [self activeSplitHolder] && [self waitForBackBeforeReplacingStack]) return;
+    BOOL folding = wantNav && [self activeSplitHolder] != nil;
+    if (folding && [self waitForBackBeforeReplacingStack]) return;
     _navEnabled = wantNav;
     if (wantNav) {
         // Detach any hosted split controller on the active container when switching back to single-column nav
@@ -485,7 +486,7 @@
         if (!_interactivePopActive && !singleCancelGuard) {
             NSArray<UIViewController *> *curVCs = activeNav.viewControllers;
             size_t curN = curVCs.count;
-            BOOL anim = !bk_reduce_motion_enabled() && curN > 0;
+            BOOL anim = !folding && !bk_reduce_motion_enabled() && curN > 0;
 
             // Update existing shared levels in place (titles, buttons, search controller)
             BOOL anyExplicitSearch = NO;

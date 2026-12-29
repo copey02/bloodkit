@@ -832,6 +832,13 @@ static UIDatePickerMode bk_date_picker_mode(double v) {
         return;
     }
     UIKey *key = presses.anyObject.key;
+    // UIKit dispatches the main menu commands. Keep only row activation
+    // and the four caret movements on the raw HID path.
+    if (key && (key.modifierFlags & UIKeyModifierCommand) &&
+        (key.keyCode < UIKeyboardHIDUsageKeyboardRightArrow || key.keyCode > UIKeyboardHIDUsageKeyboardUpArrow)) {
+        [super pressesBegan:presses withEvent:event];
+        return;
+    }
     if (key && [self bkInterceptHardwareKeyCode:key.keyCode modifiers:key.modifierFlags]) return;
     [super pressesBegan:presses withEvent:event];
 }

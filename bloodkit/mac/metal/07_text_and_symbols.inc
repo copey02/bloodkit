@@ -1,3 +1,14 @@
+// Bit 3 travels with the style through both platform wrappers. Only the
+// paragraph and line caches depend on it. Glyphs and fonts are shared.
+enum { BK_TEXT_RTL = 8u };
+static NSDictionary *bk_paragraph_attrs(CFDictionaryRef fontAttrs, uint32_t style) {
+    CTWritingDirection direction = (style & BK_TEXT_RTL) ? kCTWritingDirectionRightToLeft : kCTWritingDirectionNatural;
+    CTParagraphStyleSetting setting = { kCTParagraphStyleSpecifierBaseWritingDirection, sizeof(direction), &direction };
+    NSMutableDictionary *attrs = [(__bridge NSDictionary *)fontAttrs mutableCopy];
+    attrs[(__bridge NSString *)kCTParagraphStyleAttributeName] = CFBridgingRelease(CTParagraphStyleCreate(&setting, 1));
+    return attrs;
+}
+
 
 // ----------------------------------------------------------------------------
 // CoreText Typography & SF Symbols Public Entry Points
@@ -47,7 +58,7 @@ static const BkCTLineEntry *bk_atlas_get_ctline(
         return NULL;
     }
     uint32_t qsz = (uint32_t)lroundf(font_size_pt * 4.0f);
-    uint32_t fkey = (qsz << 13) | ((weight & 0x3FFu) << 3) | (mono & 7u);
+    uint32_t fkey = (qsz << 13) | ((weight & 0x3FFu) << 3) | (mono & 7u) | ((mono & BK_TEXT_RTL) << 28);
     uint64_t th = bk_fnv1a64(text, text_len);
     uint64_t key = bk_splitmix64(th ^ ((uint64_t)fkey << 20));
     if (key == 0) key = 1;
@@ -78,7 +89,7 @@ static const BkCTLineEntry *bk_atlas_get_ctline(
         }
     }
 
-    BkFontEntry *fe = bk_atlas_get_font(a, font_size_pt, weight, mono);
+    BkFontEntry *fe = bk_atlas_get_font(a, font_size_pt, weight, mono & 7u);
     if (!fe || !fe->font || !fe->ct_attrs) return NULL;
     if (a->ctline_bytes + text_len > BK_CTLINE_MAX_TOTAL) bk_atlas_clear_ctlines(a);
     // Note: both lines above may have cleared ctline_cache and bumped a->font_epoch
@@ -105,7 +116,7 @@ static const BkCTLineEntry *bk_atlas_get_ctline(
 
     CFStringRef cfStr = CFStringCreateWithBytes(kCFAllocatorDefault, text, (CFIndex)text_len, kCFStringEncodingUTF8, false);
     if (!cfStr) return NULL;
-    CFAttributedStringRef cfAttr = CFAttributedStringCreate(kCFAllocatorDefault, cfStr, fe->ct_attrs);
+    CFAttributedStringRef cfAttr = CFAttributedStringCreate(kCFAllocatorDefault, cfStr, (__bridge CFDictionaryRef)bk_paragraph_attrs(fe->ct_attrs, mono));
     if (!cfAttr) {
         CFRelease(cfStr);
         return NULL;
@@ -167,7 +178,7 @@ static const BkShapedLineEntry *bk_atlas_lookup_or_shape_line(
     BOOL useSubX = (scale < 1.5f);
     uint8_t effPhase = useSubX ? (x_phase & 3u) : 0u;
     uint32_t qsz = (uint32_t)lroundf(font_size_pt * 4.0f);
-    uint32_t fkey = (qsz << 13) | ((weight & 0x3FFu) << 3) | (mono & 7u);
+    uint32_t fkey = (qsz << 13) | ((weight & 0x3FFu) << 3) | (mono & 7u) | ((mono & BK_TEXT_RTL) << 28);
     uint16_t qsc = (uint16_t)lroundf(scale * 2.0f);
     uint64_t th = bk_fnv1a64(text, text_len);
     uint64_t key = bk_splitmix64(th ^ ((uint64_t)fkey << 20) ^ ((uint64_t)qsc << 4) ^ (uint64_t)effPhase);
@@ -378,8 +389,8 @@ void bk_metal_text_measure(BkMetalEngine *eng,
     if (!eng || !text || text_len == 0) return;
 
     // Fast path for monospace ASCII (FONT_MONO = 1; FONT_TABULAR uses OpenType tnum substitution via CoreText)
-    if (mono == 1u && bk_is_ascii_printable_span(text, text_len)) {
-        BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono);
+    if (!(mono & BK_TEXT_RTL) && mono == 1u && bk_is_ascii_printable_span(text, text_len)) {
+        BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono & 7u);
         if (fe && bk_font_ensure_ascii(fe)) {
             float w = 0.0f;
             for (size_t i = 0; i < text_len; i++) {
@@ -399,11 +410,11 @@ void bk_metal_text_measure(BkMetalEngine *eng,
         return;
     }
 
-    BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono);
+    BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono & 7u);
     if (!fe || !fe->ct_attrs) return;
     CFStringRef cfStr = CFStringCreateWithBytes(kCFAllocatorDefault, text, (CFIndex)text_len, kCFStringEncodingUTF8, false);
     if (!cfStr) return;
-    CFAttributedStringRef cfAttr = CFAttributedStringCreate(kCFAllocatorDefault, cfStr, fe->ct_attrs);
+    CFAttributedStringRef cfAttr = CFAttributedStringCreate(kCFAllocatorDefault, cfStr, (__bridge CFDictionaryRef)bk_paragraph_attrs(fe->ct_attrs, mono));
     CFRelease(cfStr);
     if (!cfAttr) return;
     CTLineRef line = CTLineCreateWithAttributedString(cfAttr);
@@ -439,8 +450,8 @@ uint32_t bk_metal_text_shape_line(BkMetalEngine *eng,
     }
 
     // Zero-CoreText fast path for monospace ASCII (FONT_MONO = 1 — bit-exact with CoreText, zero CTLine allocs!)
-    if (mono == 1u && bk_is_ascii_printable_span(text, text_len)) {
-        BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono);
+    if (!(mono & BK_TEXT_RTL) && mono == 1u && bk_is_ascii_printable_span(text, text_len)) {
+        BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono & 7u);
         if (fe && bk_font_ensure_ascii(fe)) {
             float emitOx = useSubX ? (float)oxInt : ox;
             float baselinePx = roundf((y_pt + fe->ascent) * scale);
@@ -519,10 +530,10 @@ uint32_t bk_metal_text_shape_line(BkMetalEngine *eng,
     uint32_t emitted = 0;
 
     @autoreleasepool {
-        BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono);
+        BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono & 7u);
         NSString *ns = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
         if (!ns) return 0;
-        NSDictionary *attrs = @{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)fe->font };
+        NSDictionary *attrs = bk_paragraph_attrs(fe->ct_attrs, mono);
         NSAttributedString *as = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
         CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
 
@@ -607,10 +618,12 @@ uint32_t bk_metal_symbol_emit(BkMetalEngine *eng,
     if (!eng || !sym_name || sym_len == 0 || !out_glyph) return 0;
     float scale = fmaxf(1.0f, eng->atlas.backing_scale);
 
+    BOOL flip = (weight & 0x80000000u) != 0;
+    weight &= 0x7fffffffu;
     uint64_t nh = bk_fnv1a64(sym_name, sym_len);
     uint32_t qsz = (uint32_t)lroundf(size_pt * 2.0f);
     uint32_t qsc = (uint32_t)lroundf(scale * 2.0f);
-    uint64_t key = nh ^ ((uint64_t)qsz << 20) ^ ((uint64_t)weight << 8) ^ (uint64_t)qsc;
+    uint64_t key = nh ^ ((uint64_t)qsz << 20) ^ ((uint64_t)weight << 8) ^ (uint64_t)qsc ^ ((uint64_t)flip << 63);
 
     if (!eng->atlas.symbols || eng->atlas.sym_cap == 0) return 0;
     uint32_t mask = eng->atlas.sym_cap - 1u;
@@ -691,6 +704,7 @@ uint32_t bk_metal_symbol_emit(BkMetalEngine *eng,
             CGColorSpaceRelease(cs);
             if (cg) {
                 const double mx = 2.0 * bw / pw, my = 2.0 * bh / ph;
+                if (flip) { CGContextTranslateCTM(cg, bw, 0); CGContextScaleCTM(cg, -1, 1); }
                 CGRect drawR = CGRectMake(mx, my, (double)bw - 2.0 * mx, (double)bh - 2.0 * my);
 #if TARGET_OS_IPHONE
                 UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
