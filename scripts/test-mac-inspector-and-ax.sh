@@ -10,6 +10,7 @@
 #      and offers VoiceOver's Show Menu where a right click shows one, and only there
 # Runs both with tiles OFF and tiles ON (--bk-tiled-scroll) in background (--bk-background).
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 test_harness_init bk_mac_insp_ax
 BLOOD="${BLOOD:-$(command -v blood 2>/dev/null || echo "$HOME/.blood/bin/blood")}"

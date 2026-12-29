@@ -5,6 +5,7 @@
 #   ./scripts/test-player.sh          the Mac app, in the background
 #   ./scripts/test-player.sh --ios    the iPhone app, on this Mac (Mac Catalyst)
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_DIR="$(mktemp -d /tmp/bk_player.XXXXXX)"; TMP_DIR="$(cd "$TMP_DIR" && pwd -P)"
 trap 'rm -rf "$TMP_DIR"' EXIT

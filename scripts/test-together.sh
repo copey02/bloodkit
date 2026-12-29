@@ -5,6 +5,7 @@
 #   ./scripts/test-together.sh [--shots DIR]    the Mac app, in the background, with tiles and without
 #   ./scripts/test-together.sh --ios [--shots DIR]    the iPhone host on this Mac (Mac Catalyst), with tiles
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_DIR="$(mktemp -d /tmp/bk_together.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT

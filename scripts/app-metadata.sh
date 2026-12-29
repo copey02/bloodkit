@@ -52,6 +52,34 @@ bk_check_entitlements() {
     fi
 }
 
+# bk_mac_identity: who signs a development build of a Mac app: CODESIGN_IDENTITY, else the first valid Developer ID Application
+# or Apple Development certificate, else "-" (ad hoc). BK_SIGN_ADHOC=1 leaves the certificates alone.
+bk_mac_identity() {
+    local found=""
+    if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then printf '%s\n' "$CODESIGN_IDENTITY"; return; fi
+    if [[ "${BK_SIGN_ADHOC:-0}" != 1 ]]; then
+        found="$(security find-identity -v -p codesigning 2>/dev/null |
+            awk '!found && /"(Developer ID Application|Apple Development)[:"]/ { print $2; found = 1 }')" || found=""
+    fi
+    printf '%s\n' "${found:--}"
+}
+
+# bk_sign_mac_app <app> [entitlements] [identity]. A certificate stays the same from build to build, and with it what the
+# person allowed the app: notifications, files, the keychain. An ad-hoc signature is a new app to macOS each time.
+# One that was found here and can't sign, as in a locked keychain, gives way to ad hoc. One that was asked for must work.
+bk_sign_mac_app() {
+    local app="$1" entitlements="${2:-}" asked="${3:-${CODESIGN_IDENTITY:-}}" identity why
+    local options=(--force)
+    if [[ -n "$entitlements" ]]; then options+=(--entitlements "$entitlements"); fi
+    identity="${asked:-$(bk_mac_identity)}"
+    if [[ "$identity" != - ]]; then
+        if why="$(codesign "${options[@]}" --timestamp=none --sign "$identity" "$app" 2>&1)"; then return 0; fi
+        if [[ -n "$asked" ]]; then printf '%s\n' "$why" >&2; return 1; fi
+        echo "note: the certificate $identity could not sign $app, so it is signed ad hoc: $(tail -n 1 <<< "$why")" >&2
+    fi
+    if ! why="$(codesign "${options[@]}" --sign - "$app" 2>&1)"; then printf '%s\n' "$why" >&2; return 1; fi
+}
+
 # bk_check_layered_icon <file.icon>: Icon Composer saves a folder with an icon.json.
 bk_check_layered_icon() {
     if [[ ! -d "$1" ]]; then echo "error: there is no icon file '$1'" >&2; return 1; fi

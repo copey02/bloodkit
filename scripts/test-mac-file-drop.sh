@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Exercise the registered AppKit drag destination and both windows' Blood state.
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 test_harness_init bk_drop
 tmp="$TMP_DIR"

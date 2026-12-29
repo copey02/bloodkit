@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Exercise both sides of split-view installation in a real draw/on app.
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 test_harness_init bk-notice
 "$ROOT/scripts/new-app.sh" NoticeLab dev.bloodkit.noticelab "$TMP_DIR/app" >/dev/null

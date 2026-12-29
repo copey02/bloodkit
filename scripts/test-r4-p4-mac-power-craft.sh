@@ -16,6 +16,7 @@
 # It never comes to the front. The halves run side by side.
 #   ./scripts/test-r4-p4-mac-power-craft.sh [host|app]
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 PART="${1:-all}"
 case "$PART" in all|host|app) ;; *) echo "unknown part: $PART" >&2; exit 2 ;; esac

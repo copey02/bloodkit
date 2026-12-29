@@ -4,6 +4,7 @@
 #
 # Usage: ./scripts/test-dev-git.sh
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 TMP="$(cd "$(mktemp -d /tmp/bk_dev_git.XXXXXX)" && pwd -P)"

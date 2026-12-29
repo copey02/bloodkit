@@ -8,6 +8,7 @@
 #       --ref    tests BloodKit as it was at that commit (ed6f4a5 has the fault)
 #       --shots  keeps a picture of the window at each stage
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 REF=""
 while [[ $# -gt 0 ]]; do

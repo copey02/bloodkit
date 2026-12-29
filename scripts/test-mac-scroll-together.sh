@@ -9,6 +9,7 @@
 #      scroll and without
 #   ./scripts/test-mac-scroll-together.sh [--ref REV]     REV: tests BloodKit as it was at that commit (dec64af has the fault)
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 REF=""
 if [[ "${1:-}" == "--ref" ]]; then REF="$2"; elif [[ $# -gt 0 ]]; then echo "unknown option: $1" >&2; exit 2; fi

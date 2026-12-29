@@ -273,7 +273,7 @@ MADE_NOW="$(printf '%q ' "$APP_NAME" "$BUNDLE_ID" "$ACCENT")$(cat "$ROOT/scripts
 if [[ -n "$DEV" && -x "$APP_BIN" && "$(cat "$MADE_WITH" 2>/dev/null)" == "$MADE_NOW" ]]; then
     # A new file in place of the old one: the app that still runs keeps its own.
     mv -f "$BIN_OUT" "$APP_BIN"
-    codesign --force --sign - "$OUT_ROOT/${APP_NAME}.app" 2>/dev/null
+    bk_sign_mac_app "$OUT_ROOT/${APP_NAME}.app"
     bk_profile_report
     exit 0
 fi

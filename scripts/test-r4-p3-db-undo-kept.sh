@@ -10,6 +10,7 @@
 #   ios    the same app for the simulator
 #   ./scripts/test-r4-p3-db-undo-kept.sh [host|blood|mac|ios]
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 PART="${1:-all}"
 case "$PART" in all|host|blood|mac|ios) ;; *) echo "unknown part: $PART" >&2; exit 2 ;; esac

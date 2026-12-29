@@ -2,6 +2,7 @@
 # R2-P1 benchmark gate: shared host cache, native bkclient/bkd, pure-VM ui_audit.
 # Reports exact numbers and fails if a target is missed.
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
 export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-/tmp/bk-r2-p1-cache}"

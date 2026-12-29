@@ -4,6 +4,7 @@
 # panel paths, drag images and drop targets, and a real draw/on app for sibling timer cancellation and fx.post_wake.
 # Formerly scripts/test-mac-pr94-media.sh and scripts/test-mac-pr95-regressions.sh.
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 . "$(dirname "$0")/lib-test-harness.sh"
 test_harness_init bk_media_controls
 BASE="$TMP_DIR"

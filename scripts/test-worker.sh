@@ -5,6 +5,7 @@
 #   ./scripts/test-worker.sh          the Mac app, in the background
 #   ./scripts/test-worker.sh --ios    the iPhone host on this Mac (Mac Catalyst), also while the app is in the background
 set -euo pipefail
+export BK_SIGN_ADHOC=1  # no certificate, and no question from the keychain
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_DIR="$(mktemp -d /tmp/bk_worker.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
