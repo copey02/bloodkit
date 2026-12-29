@@ -125,6 +125,10 @@ body)`, `net_rules`, `online`, `save_error`, `files`).
 (`focus`, `reopen`, `close`) and `inject(axis, target)`, which applies one of `UI_CHAOS_AXES`; `ui_chaos_fuzz(mut h, mut tape, steps)`
 presses at random from a replayable `std.Tape`.
 
+**The clipboard.** A process that never had a window, such as `blood test` and `bk audit`, keeps what it copies to itself: copying
+and pasting work, and your own clipboard stays as it is. `BK_TEST_CLIPBOARD=1` does the same for an app with windows, except for
+what is copied in AppKit's and UIKit's own fields. `BK_TEST_CLIPBOARD=0` always uses the system's.
+
 ## Stress audit
 
 `assert_audit_clean` audits the screen the harness is on. To audit an app from its start, call

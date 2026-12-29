@@ -507,6 +507,7 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
         slot->metal = bk_metal_create(nil, YES);
         return slot->handle;
     }
+    bk_clipboard_had_window = YES;
 
     @autoreleasepool {
         BOOL isPanel = (style_mode == BK_WIN_FLOATING_PANEL || style_mode == BK_WIN_OVERLAY_HUD);

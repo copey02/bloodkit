@@ -1,5 +1,41 @@
-// Included by each host after its platform-specific bk_clipboard_string().
+// The clipboard of both hosts. Each defines the string in it and how to replace it.
+#pragma once
+#import <Foundation/Foundation.h>
 #import <os/lock.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+
+static NSString *bk_clipboard_string(void);
+static void bk_clipboard_put(NSString *s);
+
+// The clipboard is the person's. A process that never had a window, such as `blood test` and `bk audit`, keeps what it copies
+// to itself. `BK_TEST_CLIPBOARD=1` does that in an app with windows too, and `0` always takes the system's.
+static _Atomic(BOOL) bk_clipboard_had_window;
+static os_unfair_lock bk_own_clipboard_lock = OS_UNFAIR_LOCK_INIT;
+static NSString *bk_own_clipboard;
+
+static BOOL bk_clipboard_is_own(void) {
+    static int forced;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("BK_TEST_CLIPBOARD");
+        forced = !v || !*v ? 0 : (strcmp(v, "0") == 0 ? -1 : 1);
+    });
+    return forced ? forced > 0 : !bk_clipboard_had_window;
+}
+
+static void bk_own_clipboard_put(NSString *s) {
+    os_unfair_lock_lock(&bk_own_clipboard_lock);
+    bk_own_clipboard = [s copy];
+    os_unfair_lock_unlock(&bk_own_clipboard_lock);
+}
+
+static NSString *bk_own_clipboard_string(void) {
+    os_unfair_lock_lock(&bk_own_clipboard_lock);
+    NSString *s = bk_own_clipboard;
+    os_unfair_lock_unlock(&bk_own_clipboard_lock);
+    return s;
+}
 
 static uint32_t bk_clipboard_copy(NSData *data, uint8_t *out_buf, size_t cap) {
     size_t n = out_buf ? MIN(data.length, MIN(cap, UINT32_MAX)) : 0;

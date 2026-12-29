@@ -73,6 +73,7 @@ static void bk_lazy_photos_ui_load(void) {
     [self.view addSubview:_scrollToTopSentinel];
 
     BkWindowSlot *slot = bk_slot_alloc();
+    bk_clipboard_had_window = YES;
     if (slot) {
         self.bkHandle = slot->handle;
         slot->style_mode = BK_WIN_STANDARD;

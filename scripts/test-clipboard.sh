@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 tmp="$(mktemp -d /tmp/bk_clipboard.XXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 export BLOOD_CACHE_DIR="$tmp/blood-cache" # Blood rejects a cache inside the workspace
+export BK_TEST_CLIPBOARD=0 # without a window BloodKit would not ask for the pasteboard, which is a fake one here
 dir="$tmp/ws"
 mkdir "$dir"
 cp -R bloodkit "$dir/"
@@ -32,7 +33,7 @@ static NSString *contents;
 }
 - (void)setString:(NSString *)s { contents = [s copy]; }
 - (void)clearContents { self.string = nil; }
-- (void)setString:(NSString *)s forType:(NSString *)type { (void)type; self.string = s; }
+- (BOOL)setString:(NSString *)s forType:(NSString *)type { (void)type; self.string = s; return YES; }
 - (NSString *)stringForType:(NSString *)type { (void)type; return self.string; }
 @end
 

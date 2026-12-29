@@ -999,7 +999,7 @@ static BOOL bk_edit_selector(SEL a) {
     if (a == @selector(copy:)) return (f & BK_EDITMENU_CAN_COPY) != 0;
     if (!(f & BK_EDITMENU_EDITABLE)) return NO;
     if (a == @selector(cut:)) return (f & BK_EDITMENU_CAN_COPY) != 0;
-    if (a == @selector(paste:)) return UIPasteboard.generalPasteboard.hasStrings;
+    if (a == @selector(paste:)) return bk_clipboard_is_own() ? bk_own_clipboard_string().length > 0u : UIPasteboard.generalPasteboard.hasStrings;
     return a == @selector(delete:);
 }
 - (void)validateCommand:(UICommand *)command {
