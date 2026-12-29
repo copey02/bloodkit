@@ -110,6 +110,12 @@ h.assert_row("plants", "plant_1")
 h.assert_audit_clean(bloodkit.UiAuditOptions { rtl: true, ax5: true })
 ```
 
+Use `h.hover(id)`, `h.right_click(id)` and `h.click(id)` to hit-test the center of a control or row (for example
+`"plants::plant_1"`). Each returns the id the pointer reached, or `""` on a miss. The VM uses the audit layout of the
+active page. Pass the rendered hit regions as a second argument to check custom drawing or overlapping controls.
+`h.hovered_id` holds the last hover result. The audit reports `unreachable-menu` if a right click at a menu region's
+center misses its owner.
+
 It also has `tap_toolbar`, `select_tab`, `select_sidebar`, `search`, `sheet_escape`, `cover_dismiss`, `select_row`,
 `toggle`, `press_key`, `advance(ms)`, `undo`, `redo` and `accept`. `h.sim.env` scripts replies (`respond(url, status,
 body)`, `net_rules`, `online`, `save_error`, `files`).

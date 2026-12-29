@@ -23,6 +23,7 @@ AUDIT_FIX = {
     "dwc-color-only": "Add a symbol or text alongside color.",
     "rtl-unmirrored": "Draw the canvas left to right. BloodKit mirrors it.",
     "rtl-bidi": "Isolate mixed-direction text.",
+    "unreachable-menu": "Check clipping and overlapping controls at the center of the menu region.",
     "ax-trait": "Set the accessibility trait for the control.",
     "label-duplicate": "Give each control a distinct accessibility label.",
     "label": "Give the control or view a non-empty accessibility label (VoiceOver name).",

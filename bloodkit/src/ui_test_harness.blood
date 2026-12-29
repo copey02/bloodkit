@@ -230,6 +230,8 @@ pub struct UiTestHarness<D, W, M> {
     pub data: D
     pub win: W
     pub plan: UiPlan
+    /// The last target found by `hover`, or an empty string when the pointer missed.
+    pub hovered_id: str = ""
     pub sim: UiSim<M>
     pub platform: u32 = PLATFORM_MACOS
     pub compact: bool = false
@@ -365,6 +367,57 @@ pub fn UiTestHarness.accept<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarn
     let answer = std.mem.take(mut h.sim.answer)
     assert(answer is .Some(_))
     let _ = h.pump(UiFrameInputs.empty(), move answer)
+}
+
+priv fn ui_mouse_center(hits: Vec<HitRegion>, id: str, kind: u32) -> Option<HitRegion> {
+    for h in hits {
+        if h.id != id { continue }
+        let center = Point.new(rect_center_x(h.rect), rect_center_y(h.rect))
+        return hit_test_vec(hits, h.surface_id, center, kind)
+    }
+    .None
+}
+
+// The VM draws the current page with the audit's metrics. Render tests can supply the actual frame instead.
+priv fn ui_harness_mouse<D, W, M>(h: UiTestHarness<D, W, M>, id: str, kind: u32, hits: Vec<HitRegion>) -> Option<HitRegion> {
+    if hits.len() > 0u64 { return ui_mouse_center(hits, id, kind) }
+    let mac = h.scene.platform == PLATFORM_MACOS
+    let active = ui_find_active_dest(h.plan, mac)
+    if active < 0i64 { return .None }
+    let page = ui_mac_top_page(h.plan.destinations[active.to_u64()])
+    let p = UiAuditProfile { name: "mouse", platform: h.scene.platform, width: h.scene.viewport_w,
+        height: h.scene.viewport_h, insets: EdgeInsets.zero(), compact: h.scene.compact, light: h.scene.is_light_mode,
+        text_scale: h.scene.dynamic_type_scale, rtl: h.scene.is_rtl }
+    let pure = audit_pure_new()
+    let report = UiAuditReport.new()
+    provide { UiHost.Sf } {
+        let ctx = audit_pure_page(p, page, p.width, !mac, mut pure, mut report)
+        ui_mouse_center(ctx.hit_regions, id, kind)
+    }
+}
+
+/// Hover at the center of `id`. Returns the actual target or "". Pass `ctx.hit_regions` to test an exact rendered frame.
+pub fn UiTestHarness.hover<D, W, M>(mut h: UiTestHarness<D, W, M>, id: str, hits: Vec<HitRegion> = Vec.new()) -> str {
+    h.hovered_id = if ui_harness_mouse(h, id, EV_MOUSE_MOVE, hits) is .Some(hit) { hit.id } else { "" }
+    h.hovered_id.clone()
+}
+
+/// Right-click the center of `id` and send the menu owner's actual id to the app. Returns the hit id or "".
+pub fn UiTestHarness.right_click<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, id: str, hits: Vec<HitRegion> = Vec.new()) -> str {
+    let .Some(hit) = ui_harness_mouse(h, id, EV_RIGHT_MOUSE_DOWN, hits) else { return "" }
+    if hit.has_menu {
+        let inp = UiFrameInputs.empty()
+        inp.context_row_id = hit.id.clone()
+        h.frame(move inp)
+    }
+    hit.id
+}
+
+/// Left-click the center of `id`. Unlike `tap`, this dispatches to the hit target, returning its id or "" on a miss.
+pub fn UiTestHarness.click<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, id: str, hits: Vec<HitRegion> = Vec.new()) -> str {
+    let .Some(hit) = ui_harness_mouse(h, id, EV_MOUSE_DOWN, hits) else { return "" }
+    h.tap(hit.id)
+    hit.id
 }
 
 /// Clicks the control with this id.

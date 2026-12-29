@@ -310,3 +310,92 @@ test "harness audit: a clean screen passes and an unnamed button is found" {
     let report = ui_harness_audit(mut bad, UiAuditOptions {})
     assert(report.errors() > 0u64)
 }
+
+priv fn mouse_draw(mut data: str, mut win: bool, mut app: App<str>) {
+    if app.inputs.context_row_id != "" { app.emit("menu ${app.inputs.context_row_id}") }
+    app.page("page", "Page") { p =>
+        p.virtual_list("list", 1u64) { r =>
+            r.id("row")
+            r.title("Row")
+            r.on_tap("click")
+            r.context_action("Copy", "", .Plain, "copy")
+        }
+    }
+}
+
+priv fn mouse_on(mut data: str, mut win: bool, move msg: str, mut fx: Effects<str>) { data = move msg }
+
+@tag("vm")
+test "mouse helpers dispatch to the target hit at the id's center" {
+    let h = UiTestHarness.new(mouse_draw, mouse_on, "", false)
+    h.start()
+    assert(h.hover("list::row") == "list::row")
+    assert(h.right_click("list::row") == "list::row" && h.data == "menu list::row")
+    assert(h.click("list::row") == "list::row" && h.data == "click")
+    assert(h.hover("absent") == "" && h.hovered_id == "")
+
+    let ctx = RenderContext.new(0u64)
+    let box = Rect.new(10.0, 10.0, 120.0, 48.0)
+    ctx_add_hit(mut ctx, HitRegion.new("list::row", box, 1, AX_ROLE_ROW, "Row"))
+    let text = HitRegion.new("text", box, 2, AX_ROLE_STATIC_TEXT, "Text")
+    ctx_add_hit(mut ctx, text)
+    assert(h.hover("text", ctx.hit_regions) == "list::row")
+    ctx.hit_regions[1].wants_hover = true
+    assert(h.hover("text", ctx.hit_regions) == "text" && h.hovered_id == "text")
+    assert(h.right_click("text", ctx.hit_regions) == "text" && h.data == "click")
+    ctx.hit_regions[1].wants_hover = false
+    ctx.hit_regions[1].has_menu = true
+    assert(h.right_click("text", ctx.hit_regions) == "text" && h.data == "menu text")
+    assert(h.click("text", ctx.hit_regions) == "list::row" && h.data == "click")
+    let report = UiAuditReport.new()
+    ui_audit_frame(ctx, false, box, mut report)
+    assert(!report.has(AUDIT_UNREACHABLE_MENU))
+    ctx_add_hit(mut ctx, HitRegion.new("cover", box, 3, AX_ROLE_BUTTON, "Cover"))
+    assert(h.right_click("text", ctx.hit_regions) == "cover" && h.data == "click")
+    ui_audit_frame(ctx, false, box, mut report)
+    assert(report.has(AUDIT_UNREACHABLE_MENU))
+    ctx.hit_regions[2].disabled = true
+    assert(h.click("text", ctx.hit_regions) == "")
+}
+
+test "Mac mouse events hover and right click menu text but press the row beneath it" {
+    provide { BkHost } {
+        let app = AppController.create(WindowConfig.headless("Mouse", 600.0, 400.0))
+        defer { window_destroy(app.win) }
+        let h = UiTestHarness.new(mouse_draw, mouse_on, "", false)
+        h.start()
+        let rt = UiWindowRuntime.new("Mouse", "dev.bloodkit.mouse")
+        let q = UiMsgQueue.new<str>()
+        for _ in 0..2 { let _ = ui_render_mac(mut rt, mut app.win, mut app.ctx, h.plan.clone(), false) }
+        // Give the rendered row's menu to a static text region at the same position.
+        let .Some(row) = ui_mouse_center(app.ctx.hit_regions, "list::row", EV_MOUSE_DOWN) else { assert(false); return }
+        assert(row.has_menu)
+        let box = row.rect
+        let text = HitRegion.new("text", box, row.z_order + 1, AX_ROLE_STATIC_TEXT, "Text")
+        text.has_menu = true
+        ctx_add_hit(mut app.ctx, text)
+        rt.row_contexts[0].full_id = "text"
+        assert(h.hover("text", app.ctx.hit_regions) == "text")
+        let ev = Event.zero()
+        ev.x = rect_center_x(box)
+        ev.y = rect_center_y(box)
+        ev.d = app.win.handle.to_u32()
+        ev.kind = EV_MOUSE_MOVE
+        let _ = app_route_event(mut app, ev)
+        assert(app.ctx.hovered_id == "text")
+        ev.kind = EV_RIGHT_MOUSE_DOWN
+        let menu = ui_ingest_events(mut rt, mut q, mut app, [ev], false)
+        assert(menu.context_row_id == "text")
+        ev.kind = EV_MOUSE_DOWN
+        let _ = app_route_event(mut app, ev)
+        ev.kind = EV_MOUSE_UP
+        let click = app_route_event(mut app, ev)
+        assert(click.kind == ACTION_CLICK && click.id == "list::row")
+        text.surface_id = 42u32
+        app.ctx.multi_surface_hits.push(text)
+        ev.d = 42u32
+        assert(ctx_hit_test_event(app.ctx, ev) is .None)
+        ev.kind = EV_RIGHT_MOUSE_DOWN
+        assert(ctx_hit_test_event(app.ctx, ev) is .Some(hit) && hit.id == "text")
+    }
+}

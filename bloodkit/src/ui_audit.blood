@@ -5,6 +5,8 @@ namespace bloodkit
 
 /// Something was drawn outside of what shows it, or a control has no size.
 pub const AUDIT_CLIPPED: str = "clipped"
+/// A right click at the center of a region with a context menu cannot reach it.
+pub const AUDIT_UNREACHABLE_MENU: str = "unreachable-menu"
 /// Two controls, or two texts, lie over each other.
 pub const AUDIT_OVERLAP: str = "overlap"
 /// A control of an iPhone or iPad is smaller than 44 x 44 points.
@@ -481,10 +483,21 @@ pub fn ui_audit_frame(ctx: RenderContext, touch: bool, area: Rect, mut out: UiAu
     audit_rules(ctx, audit_runs(ctx), touch, area, mut out)
 }
 
+priv fn audit_menus(hits: Vec<HitRegion>, mut out: UiAuditReport) {
+    for h in hits {
+        if !h.has_menu { continue }
+        let center = Point.new(rect_center_x(h.rect), rect_center_y(h.rect))
+        if hit_test_vec(hits, h.surface_id, center, EV_RIGHT_MOUSE_DOWN) is .Some(hit) && hit.id == h.id { continue }
+        audit_add(mut out, AUDIT_UNREACHABLE_MENU, "error", h.id, "a right click at the center cannot reach this context menu", h.rect)
+    }
+}
+
 /// The rules of `ui_audit_frame`, for what `ctx` has to be pressed and the text in `runs`.
 priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: Rect, mut out: UiAuditReport) {
     out.frames = out.frames + 1u64
     let hits = ctx.hit_regions
+    audit_menus(hits, mut out)
+    audit_menus(ctx.multi_surface_hits, mut out)
 
     for i in 0..hits.len() {
         let h = hits[i]
@@ -1278,7 +1291,7 @@ priv fn audit_pure_dwc_rows(p: UiAuditProfile, rows: Vec<UiRowPlan>, mut out: Ui
     }
 }
 
-priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool, mut pure: AuditPure, mut out: UiAuditReport) needs { UiHost } {
+priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool, mut pure: AuditPure, mut out: UiAuditReport) -> RenderContext needs { UiHost } {
     pure.runs.clear()
     out.page = page.id.clone()
     let h = if p.platform == PLATFORM_MACOS { p.height } else { AUDIT_PAGE_H }
@@ -1313,6 +1326,7 @@ priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool
                 if label.len() == 0u64 && row.cells.len() > 0u64 { label = row.cells[0].text.trim().clone() }
                 audit_pure_hit(mut ctx, p, id, x, y, content_w, row_h, AX_ROLE_ROW, label, false)
                 ctx.hit_regions[ctx.hit_regions.len() - 1u64].press_row = true
+                ctx.hit_regions[ctx.hit_regions.len() - 1u64].has_menu = row.context_actions.len() > 0u64 || (!touch && row.swipes.len() > 0u64)
                 let ty = y + 8.0
                 let avail = fmax_f32(40.0, content_w - 32.0)
                 if title.len() > 0u64 {
@@ -1338,7 +1352,7 @@ priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool
     if page.collections.len() > 0u64 {
         let _ = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut pure, mut out)
     }
-    audit_rules(ctx, pure.runs, touch, Rect.new(0.0, 0.0, w, h), mut out)
+    ctx
 }
 
 /// The pages the pure audit draws, each with the width it gets.
@@ -1376,7 +1390,8 @@ priv fn audit_pure_plan(p: UiAuditProfile, plan: UiPlan, mut pure: AuditPure, mu
     let pages = audit_pure_pages(p, plan.clone())
     for i in 0..pages.len() {
         let (page, w) = pages[i].clone()
-        audit_pure_page(p, page, w, touch, mut pure, mut out)
+        let ctx = audit_pure_page(p, page, w, touch, mut pure, mut out)
+        audit_rules(ctx, pure.runs, touch, Rect.new(0.0, 0.0, w, ctx.viewport.h), mut out)
     }
     if touch && plan.sheet.open {
         out.page = "sheet ${plan.sheet.id}"
