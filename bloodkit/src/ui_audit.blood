@@ -486,7 +486,10 @@ pub fn ui_audit_frame(ctx: RenderContext, touch: bool, area: Rect, mut out: UiAu
 priv fn audit_menus(hits: Vec<HitRegion>, mut out: UiAuditReport) {
     for h in hits {
         if !h.has_menu { continue }
-        let center = Point.new(rect_center_x(h.rect), rect_center_y(h.rect))
+        // Of a row or card at the edge of its page, the part that is seen
+        let seen = audit_shown(h)
+        if seen.w <= 1.0 || seen.h <= 1.0 { continue }
+        let center = Point.new(rect_center_x(seen), rect_center_y(seen))
         if hit_test_vec(hits, h.surface_id, center, EV_RIGHT_MOUSE_DOWN) is .Some(hit) && hit.id == h.id { continue }
         audit_add(mut out, AUDIT_UNREACHABLE_MENU, "error", h.id, "a right click at the center cannot reach this context menu", h.rect)
     }
@@ -1353,9 +1356,35 @@ priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool
         }
     }
     if page.collections.len() > 0u64 {
-        let _ = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut pure, mut out)
+        y = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut pure, mut out)
     }
+    for g in page.grids { if g.card_h > 0.0 { y = audit_pure_cards(mut ctx, p, g, x, y, content_w, mut pure, mut out) } }
     ctx
+}
+
+/// The cards of `Page.cards`, with their parts where the renderers draw them.
+priv fn audit_pure_cards(mut ctx: RenderContext, p: UiAuditProfile, g: UiGridPlan, x: f32, y: f32, w: f32, mut pure: AuditPure, mut out: UiAuditReport) -> f32 needs { UiHost } {
+    let touch = p.platform != PLATFORM_MACOS
+    let m = ui_grid_layout(w, g.min_tile_w, touch, g.card_h)
+    let t = ui_card_type(touch, if touch { ios_clamped_dt_scale(p.text_scale) } else { 1.0 })
+    let box_w = m.tile_w - t.pad * 2.0
+    for item in g.items {
+        let left = x + (item.index % m.cols).to_f32() * (m.tile_w + m.gap)
+        let top = y + UI_GRID_TOP.to_f32() + (item.index / m.cols).to_f32() * m.row_stride
+        if top + g.card_h > ctx.viewport.h { break }
+        audit_pure_hit(mut ctx, p, item.full_id, left, top, m.tile_w, g.card_h, AX_ROLE_BUTTON, ui_card_ax_label(item), false)
+        ctx.hit_regions[ctx.hit_regions.len() - 1u64].has_menu = item.context_actions.len() > 0u64
+        let has_symbol = item.placeholder_symbol.len() > 0u64
+        let title = audit_text(p, item.title)
+        let lines = if title.trim().len() == 0u64 { 0u64 } else if audit_pure_width(mut pure, title, t.title, 600u32) > box_w { 2u64 } else { 1u64 }
+        let parts = ui_card_parts(t, g.card_h, has_symbol, item.note.len() > 0u64, lines, item.foot.len() > 0u64)
+        let note_x = left + t.pad + (if has_symbol && !t.stacks { t.symbol + 14.0 } else { 0.0 })
+        audit_pure_line(mut ctx, p, item.note, item.full_id, note_x, top + parts.note_y, left + t.pad + box_w - note_x, t.note, 500u32, true, mut pure, mut out)
+        if parts.title_lines > 0u64 { audit_pure_line(mut ctx, p, item.title, item.full_id, left + t.pad, top + parts.title_y, box_w, t.title, 600u32, false, mut pure, mut out) }
+        if parts.text_lines > 0u64 { audit_pure_line(mut ctx, p, item.text, item.full_id, left + t.pad, top + parts.text_y, box_w, t.text, 400u32, false, mut pure, mut out) }
+        audit_pure_line(mut ctx, p, item.foot, item.full_id, left + t.pad, top + parts.foot_y + 2.0, box_w, t.foot, 500u32, false, mut pure, mut out)
+    }
+    y + ui_grid_height(m, g.total_count).to_f32()
 }
 
 /// The pages the pure audit draws, each with the width it gets.
