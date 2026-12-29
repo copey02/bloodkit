@@ -109,3 +109,74 @@ bk_heavy_unlock() {
     if [ "${BK_HEAVY_LOCK_OWNER:-}" = "$$" ] && [ "$(_bk_lock_read pid)" = "$$" ]; then _bk_lock_remove; fi
     if [ "${BK_HEAVY_LOCK_OWNER:-}" = "$$" ]; then unset BK_HEAVY_LOCK_OWNER; fi
 }
+
+# --- Per-UDID simulator lane claims -------------------------------------------------
+# A claim is an atomic O_EXCL file (the shell writes it with set -C noclobber) under
+# ~/Library/Caches/bloodkit/lanes/<udid>.claim.  It names the lane, the live PID and
+# that PID's start time, so a killed process is reclaimed and a reused PID is not
+# mistaken for the holder.
+
+_bk_lane_claim_dir() {
+    printf '%s\n' "${BK_LANE_CLAIM_DIR:-${HOME:-/tmp}/Library/Caches/bloodkit/lanes}"
+}
+
+_bk_lane_claim_read() {  # _bk_lane_claim_read <file> <key>
+    sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1
+}
+
+# bk_lane_claim <udid> [pid]
+bk_lane_claim() {
+    local udid="$1" pid="${2:-$$}" dir claim started current_pid current_started
+    dir="$(_bk_lane_claim_dir)"
+    mkdir -p "$dir" 2>/dev/null || return 1
+    chmod 700 "$dir" 2>/dev/null || true
+    claim="$dir/$udid.claim"
+    if [ -L "$claim" ]; then return 1; fi
+    started="$(_bk_lock_started "$pid")"
+    local tries=0
+    while [ "$tries" -lt 3 ]; do
+        tries=$((tries + 1))
+        if ( set -C; printf 'lane=%s\npid=%s\nstarted=%s\n' "${BK_LANE_ID:-}" "$pid" "$started" > "$claim" ) 2>/dev/null; then
+            return 0
+        fi
+        current_pid="$(_bk_lane_claim_read "$claim" pid)"
+        current_started="$(_bk_lane_claim_read "$claim" started)"
+        if [ "$current_pid" = "$pid" ]; then
+            return 0
+        fi
+        case "$current_pid" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ -n "$current_started" ] && [ "$current_started" != "$(_bk_lock_started "$current_pid")" ]; then
+                    rm -f "$claim" 2>/dev/null || true
+                    continue
+                fi
+                if kill -0 "$current_pid" 2>/dev/null; then return 1; fi
+                ;;
+        esac
+        rm -f "$claim" 2>/dev/null || true
+    done
+    return 1
+}
+
+# bk_lane_release <udid> [pid]
+bk_lane_release() {
+    local udid="$1" pid="${2:-$$}" claim dir current_pid
+    dir="$(_bk_lane_claim_dir)"
+    claim="$dir/$udid.claim"
+    current_pid="$(_bk_lane_claim_read "$claim" pid)"
+    if [ "$current_pid" = "$pid" ]; then rm -f "$claim" 2>/dev/null || true; fi
+}
+
+# bk_lane_claimed_by_live_other <udid> <pid>: true when a different live process owns it.
+bk_lane_claimed_by_live_other() {
+    local udid="$1" mypid="${2:-$$}" dir claim current_pid current_started
+    dir="$(_bk_lane_claim_dir)"
+    claim="$dir/$udid.claim"
+    current_pid="$(_bk_lane_claim_read "$claim" pid)"
+    case "$current_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$current_pid" = "$mypid" ] && return 1
+    current_started="$(_bk_lane_claim_read "$claim" started)"
+    if [ -n "$current_started" ] && [ "$current_started" != "$(_bk_lock_started "$current_pid")" ]; then return 1; fi
+    kill -0 "$current_pid" 2>/dev/null
+}
