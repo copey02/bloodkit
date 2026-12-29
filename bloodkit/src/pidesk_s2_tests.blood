@@ -56,3 +56,59 @@ test "show_detail reaches the plan" {
     app.destination("b", "B", "b") { d => d.form { f => f.section("") { s => s.text("B") } } }
     assert(app.plan.destinations[0].detail_shows == .Some(3u64) && app.plan.destinations[1].detail_shows == .None)
 }
+
+test "bare keeps the help with prose that plain takes away" {
+    let c = ui_ctrl_base(UI_CTRL_TEXT_AREA, "a", "A")
+    assert(ui_text_option_flags(c) == NTF_SPELL | NTF_FIND_BAR)
+    c.text_options = TextAreaOptions.new().with_plain(true)
+    assert(ui_text_option_flags(c) == NTF_PLAIN | NTF_CODE | NTF_FIND_BAR)
+    c.text_options = TextAreaOptions.new().with_bare(true)
+    assert(ui_text_option_flags(c) == NTF_PLAIN | NTF_SPELL)
+    c.text_options = TextAreaOptions.new().with_bare(true).with_plain(true).with_return_sends(true)
+    assert(ui_text_option_flags(c) == NTF_PLAIN | NTF_CODE | NTF_RETURN_SENDS)
+}
+
+test "a secret text area is secure wherever a password is" {
+    let inp = UiFrameInputs.empty()
+    let app = App<str>.new(inp)
+    let key = "hunter2\nhunter3"
+    app.destination("a", "A", "a") { d =>
+        d.form { f => f.section("") { s =>
+            s.text_area_ex("key", "Key", mut key, 90.0, TextAreaOptions.new().with_secret(true))
+            s.text_area_submit("shown", "Shown", mut key, 90.0, TextAreaOptions.new().with_secret(true).with_revealed(true), "sent")
+            s.text_area("note", "Note", mut key, 90.0)
+        } }
+    }
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls
+    assert(c[0].secure && c[1].secure && !c[2].secure)
+    // Never spell checked, learned from or searched
+    assert(ui_text_option_flags(c[0]) == NTF_CODE)
+    assert(ui_text_option_flags(c[1]) == NTF_CODE | NTF_REVEALED | NTF_RETURN_SENDS)
+}
+
+test "Escape from a field runs the app's own command, also one for when nobody types" {
+    let inp = UiFrameInputs.empty()
+    inp.text_focused = true
+    inp.shortcut_key = "escape"
+    let typing = App<str>.new(inp.clone())
+    typing.shortcut_when_not_typing("escape", 0u32, "Close Find", "close")
+    assert(typing.emitted.len() == 0u64 && ui_escape_key(typing.plan) == "escape")
+    inp.shortcut_mods = UI_MOD_FROM_FIELD
+    let app = App<str>.new(inp)
+    app.shortcut_when_not_typing("escape", 0u32, "Close Find", "close")
+    let find = ""
+    app.destination("a", "A", "a") { d =>
+        d.form { f => f.section("") { s =>
+            s.text_field_escapes("find", "Find", mut find, "Find")
+            s.text_field("name", "Name", mut find, "")
+        } }
+    }
+    assert(app.emitted.len() == 1u64 && app.emitted[0] == "close")
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls
+    assert(ui_text_option_flags(c[0]) == NTF_ESCAPES && ui_text_option_flags(c[1]) == 0u32)
+    let other = App<str>.new(UiFrameInputs.empty())
+    other.shortcut("escape", MOD_CMD, "Other", "other")
+    assert(ui_escape_key(other.plan) == "")
+    other.menu("Edit") { m => m.item("Stop", "Esc", 0u32, true, "stop") }
+    assert(ui_escape_key(other.plan) == "Esc")
+}

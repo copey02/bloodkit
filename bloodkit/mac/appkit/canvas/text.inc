@@ -102,6 +102,7 @@
     if (commandSelector == @selector(cancelOperation:)) {
         // Goes on to the sheet's window or the popover, and leaves the keyboard in the field
         if (_inSheet || _isSubSurface) return NO;
+        if (e.escapes) { [self pushImeCmd:BK_IME_CMD_ESCAPE fromField:YES]; return YES; }
         // A field keeps its text and the keyboard, as everywhere on the Mac. It must not take the page away under the user either
         if (!e.isSearch) return YES;
         // SwiftUI macOS search field clears query on Escape AND drops focus!
@@ -132,6 +133,11 @@
     if (tv.hasMarkedText) return NO;
     BKMacHostedTextEntry *e = [self findTextEntryForObject:textView];
     if (!e || !e.textView) return NO;
+    if (commandSelector == @selector(cancelOperation:) && e.escapes && !e.textView.enclosingScrollView.findBarVisible) {
+        if (_inSheet || _isSubSurface) [e.textView.nextResponder tryToPerform:commandSelector with:textView];
+        else [self pushImeCmd:BK_IME_CMD_ESCAPE fromField:YES];
+        return YES;
+    }
     BOOL isReturn = commandSelector == @selector(insertNewline:);
     BOOL isAltReturn = commandSelector == @selector(insertNewlineIgnoringFieldEditor:);
     if (!isReturn && !isAltReturn) return NO;
@@ -238,10 +244,20 @@
             NSRect box = NSMakeRect(0, 0, fmaxf(20.0f, f->w), fmaxf(20.0f, f->h));
             NSTextField *tf = nil;
             if ((f->flags & BK_NTF_MULTILINE) != 0u) {
-                NSScrollView *sv = [[BKMacTextAreaScrollView alloc] initWithFrame:box];
+                BKMacHostedTextView *tv;
+                NSScrollView *sv;
+                if ((f->flags & BK_NTF_SECURE) != 0u) {
+                    BKMacSecretTextView *secret = [BKMacSecretTextView bkSecretViewWithFrame:box];
+                    entry.appReveals = secret.bkRevealed = (f->flags & BK_NTF_REVEALED) != 0u;
+                    sv = [[BKMacSecretScrollView alloc] initWithFrame:box textView:secret];
+                    tv = secret;
+                } else {
+                    tv = [[BKMacHostedTextView alloc] initWithFrame:box];
+                    sv = [[BKMacTextAreaScrollView alloc] initWithFrame:box];
+                    sv.documentView = tv;
+                }
                 sv.hasVerticalScroller = YES;
                 sv.autohidesScrollers = YES;
-                BKMacHostedTextView *tv = [[BKMacHostedTextView alloc] initWithFrame:box];
                 tv.bkOnFocus = onFocus;
                 tv.verticallyResizable = YES;
                 tv.autoresizingMask = NSViewWidthSizable;
@@ -252,7 +268,6 @@
                 tv.font = [NSFont systemFontOfSize:f->font_size_pt];
                 tv.delegate = self;
                 tv.string = startStr;
-                sv.documentView = tv;
                 entry.textView = tv;
                 entry.view = sv;
             } else if ((f->flags & BK_NTF_SECURE) != 0u) {
@@ -295,6 +310,7 @@
         }
         entry.usedThisFrame = YES;
 
+        entry.escapes = (f->flags & BK_NTF_ESCAPES) != 0u;
         BOOL codeMode = (f->flags & BK_NTF_CODE) != 0u;
         BOOL prose = !codeMode;
         BOOL findBar = (f->flags & BK_NTF_FIND_BAR) != 0u;
@@ -319,17 +335,17 @@
             tv.automaticSpellingCorrectionEnabled = prose;
             tv.smartInsertDeleteEnabled = prose;
             tv.continuousSpellCheckingEnabled = flagSpell && !codeMode;
-            tv.font = [NSFont systemFontOfSize:ptsz];
+            if ([tv isKindOfClass:[BKMacSecretTextView class]]) {
+                tv.font = [NSFont monospacedSystemFontOfSize:ptsz weight:NSFontWeightRegular];
+                BOOL reveals = (f->flags & BK_NTF_REVEALED) != 0u;
+                if (reveals != entry.appReveals) entry.appReveals = ((BKMacSecretTextView *)tv).bkRevealed = reveals;
+            } else {
+                tv.font = [NSFont systemFontOfSize:ptsz];
+            }
             if (f->text_a > 0.001f) tv.textColor = txtCol;
             if (f->tint_a > 0.001f) tv.insertionPointColor = inkCol;
-            if (flagPlain) {
-                tv.drawsBackground = NO;
-                if ([entry.view isKindOfClass:[NSScrollView class]]) {
-                    NSScrollView *sv = (NSScrollView *)entry.view;
-                    sv.drawsBackground = NO;
-                    sv.borderType = NSNoBorder;
-                }
-            }
+            tv.drawsBackground = !flagPlain;
+            ((NSScrollView *)entry.view).drawsBackground = !flagPlain;
         } else if (entry.field) {
             entry.field.font = [NSFont systemFontOfSize:ptsz];
             if (f->text_a > 0.001f) entry.field.textColor = txtCol;

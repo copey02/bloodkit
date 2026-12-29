@@ -104,7 +104,17 @@ static NSTextAlignment bk_text_align(uint32_t a) {
 }
 @end
 
+@protocol BKIOSHostedEscapeDelegate <NSObject>
+/// Escape on a hardware keyboard, in a field with BK_NTF_ESCAPES.
+- (void)bkHostedFieldEscaped;
+@end
+static BOOL bk_presses_escape(NSSet<UIPress *> *presses) {
+    for (UIPress *press in presses) if (press.key.keyCode == UIKeyboardHIDUsageKeyboardEscape) return YES;
+    return NO;
+}
+
 @interface BKIOSHostedTextField : UITextField
+@property (nonatomic, assign) BOOL bkEscapes;
 @property (nonatomic, assign) uint32_t bkFieldId;
 @property (nonatomic, assign) int32_t bkZ;
 @property (nonatomic, assign) CGRect bkVisibleRectInCanvas;
@@ -122,6 +132,14 @@ static NSTextAlignment bk_text_align(uint32_t a) {
 }
 // UIKit gives the keyboard back to a page that returns, also to a field that is out of sight there.
 - (BOOL)canBecomeFirstResponder { return !_bkOccluded && [super canBecomeFirstResponder]; }
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    id<UITextFieldDelegate> d = self.delegate;
+    if (_bkEscapes && !self.markedTextRange && bk_presses_escape(presses) && [d respondsToSelector:@selector(bkHostedFieldEscaped)]) {
+        [(id<BKIOSHostedEscapeDelegate>)d bkHostedFieldEscaped];
+        return;
+    }
+    [super pressesBegan:presses withEvent:event];
+}
 - (void)bkRebuildClearButtonForTraitChange {
     UITextFieldViewMode cm = self.clearButtonMode;
     if (cm == UITextFieldViewModeNever) return;
@@ -162,6 +180,7 @@ extern void bk_ios_track_paste_temp_dir(NSString *dir);
 @property (nonatomic, assign) CGRect bkVisibleRectInCanvas;
 @property (nonatomic, assign) BOOL bkOccluded;
 @property (nonatomic, strong) UILabel *bkPlaceholderLabel;
+@property (nonatomic, assign) BOOL bkEscapes;
 @property (nonatomic, assign) BOOL bkReturnSends;
 @property (nonatomic, assign) BOOL bkAlternateReturn;
 @property (nonatomic, assign) BOOL bkAcceptsFiles;
@@ -226,6 +245,11 @@ extern void bk_ios_track_paste_temp_dir(NSString *dir);
     }
 }
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    id<UITextViewDelegate> d = self.delegate;
+    if (_bkEscapes && !self.markedTextRange && bk_presses_escape(presses) && [d respondsToSelector:@selector(bkHostedFieldEscaped)]) {
+        [(id<BKIOSHostedEscapeDelegate>)d bkHostedFieldEscaped];
+        return;
+    }
     if (self.bkReturnSends) {
         for (UIPress *press in presses) {
             UIKey *key = press.key;
@@ -552,6 +576,8 @@ static void bk_set_uitextinput_preserving_caret(id<UITextInput> input, NSString 
 @interface BKIOSHostedTextEntry : NSObject
 @property (nonatomic, assign) uint32_t fieldId;
 @property (nonatomic, assign) BOOL isMultiline;
+@property (nonatomic, assign) BOOL isSecret;    // its text view is a BKIOSSecretTextView
+@property (nonatomic, assign) BOOL appReveals;  // the app's last word on BK_NTF_REVEALED
 @property (nonatomic, strong) BKIOSHostedTextWrapper *wrapper;
 @property (nonatomic, strong) BKIOSHostedTextField *textField;
 @property (nonatomic, strong) BKIOSHostedTextView *textView;

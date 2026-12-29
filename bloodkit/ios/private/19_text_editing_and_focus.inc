@@ -58,6 +58,15 @@
     [self requestDisplayLinkWake:YES];
 }
 
+/// The page takes it as if nobody was typing: see BK_NTF_ESCAPES.
+- (void)bkHostedFieldEscaped {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return;
+    BkEvent ev = { .kind = BK_EV_IME_COMMAND, .a = BK_IME_CMD_ESCAPE, .b = 1u, .d = self.bkSurfaceId };
+    bk_slot_push_event(slot, ev);
+    [self requestDisplayLinkWake:YES];
+}
+
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     if ([textField isKindOfClass:[BKIOSHostedTextField class]]) {
         if (textField.markedTextRange) return YES;
@@ -261,7 +270,8 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
         NSString *lblText = bk_slice_nsstring(strings, stringsLen, f->label_off, f->label_len);
 
         BKIOSHostedTextEntry *entry = _hostedTextFields[key];
-        if (entry && entry.isMultiline != wantMulti) {
+        BOOL wantSecret = wantMulti && wantSecure, wantRevealed = (f->flags & BK_NTF_REVEALED) != 0;
+        if (entry && (entry.isMultiline != wantMulti || entry.isSecret != wantSecret)) {
             [entry.wrapper removeFromSuperview];
             [_hostedTextFields removeObjectForKey:key];
             entry = nil;
@@ -273,9 +283,11 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
             entry = [[BKIOSHostedTextEntry alloc] init];
             entry.fieldId = f->field_id;
             entry.isMultiline = wantMulti;
+            entry.isSecret = wantSecret;
             entry.wrapper = [[BKIOSHostedTextWrapper alloc] initWithFrame:CGRectZero];
             if (wantMulti) {
-                BKIOSHostedTextView *tv = [[BKIOSHostedTextView alloc] initWithFrame:CGRectZero];
+                BKIOSHostedTextView *tv = wantSecret ? [BKIOSSecretTextView bkSecretView] : [[BKIOSHostedTextView alloc] initWithFrame:CGRectZero];
+                if (wantSecret) entry.appReveals = ((BKIOSSecretTextView *)tv).bkRevealed = wantRevealed;
                 tv.bkFieldId = f->field_id;
                 tv.delegate = self;
                 entry.pasteDelegate = [[BKIOSHostedTextPasteDelegate alloc] init];
@@ -404,6 +416,10 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
 
             if (wantMulti) {
                 BKIOSHostedTextView *tv = entry.textView;
+                if (wantSecret) {
+                    font = [UIFont monospacedSystemFontOfSize:fsz weight:bk_uifont_weight(f->font_weight)];
+                    wantSecure = !((BKIOSSecretTextView *)tv).bkRevealed; // else what it shows couldn't be copied
+                }
                 BOOL traitsChanged = (tv.keyboardType != kbType || tv.returnKeyType != retType ||
                                       tv.keyboardAppearance != kbApp || tv.autocorrectionType != ac ||
                                       tv.autocapitalizationType != cap || tv.secureTextEntry != wantSecure);
@@ -470,6 +486,10 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
         entry.alternateReturn = alternateReturn;
         entry.acceptsFiles = acceptsFiles;
         entry.codeMode = codeMode;
+        entry.textField.bkEscapes = entry.textView.bkEscapes = (f->flags & BK_NTF_ESCAPES) != 0u;
+        if (wantSecret && wantRevealed != entry.appReveals) {
+            entry.appReveals = ((BKIOSSecretTextView *)entry.textView).bkRevealed = wantRevealed;
+        }
         if (wantMulti) {
             BKIOSHostedTextView *tv = entry.textView;
             tv.bkReturnSends = returnSends;

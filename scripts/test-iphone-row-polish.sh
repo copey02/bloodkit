@@ -155,7 +155,7 @@ MAC_SDK=$(xcrun --sdk macosx --show-sdk-path)
 clang -fobjc-arc -fmodules -Wno-c23-extensions -isysroot "$MAC_SDK" -I "$ROOT/bloodkit/mac" \
     "$TMP/test_snapshot_unclipped.m" \
     "$ROOT/bloodkit/mac/bloodkit_metal.m" \
-    -framework Cocoa -framework Metal -framework QuartzCore -framework IOSurface \
+    -framework Cocoa -framework Carbon -framework Metal -framework QuartzCore -framework IOSurface \
     -framework CoreText -framework ImageIO -framework AVFoundation -framework CoreMedia \
     -framework CoreVideo \
     -o "$TMP/test_snapshot_unclipped"

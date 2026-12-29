@@ -845,6 +845,8 @@ static NSText *bk_editor_of(NSView *v) {
 @property (nonatomic, assign) BOOL dirtySubmitted;
 @property (nonatomic, assign) BOOL isFocused;
 @property (nonatomic, assign) BOOL suppressing;
+@property (nonatomic, assign) BOOL escapes;     // BK_NTF_ESCAPES
+@property (nonatomic, assign) BOOL appReveals;  // the app's last word on BK_NTF_REVEALED
 @property (nonatomic, assign) BOOL usedThisFrame;
 - (NSString *)currentText;
 @end

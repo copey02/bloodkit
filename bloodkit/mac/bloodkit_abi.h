@@ -963,7 +963,7 @@ uint32_t bk_reserved_regions(uint64_t handle, uint32_t kind, BkRect *out_rects, 
 // Hosted Native iOS Text Input (UITextField / UITextView)
 enum {
     BK_NTF_MULTILINE  = 1u << 0, // 0=UITextField, 1=UITextView
-    BK_NTF_SECURE     = 1u << 1, // secureTextEntry
+    BK_NTF_SECURE     = 1u << 1, // secureTextEntry. With MULTILINE: dots and an eye button
     BK_NTF_DISABLED   = 1u << 2, // non-editable / disabled
     BK_NTF_LIGHT_MODE = 1u << 3, // 1=light appearance, 0=dark appearance
     BK_NTF_FORCE_TEXT = 1u << 4, // Blood-side programmatic text change / recycled row reset
@@ -976,6 +976,8 @@ enum {
     BK_NTF_RETURN_SENDS = 1u << 11, // Return submits instead of inserting a newline
     BK_NTF_ALTERNATE_RETURN = 1u << 12, // Option+Return (Mac) / Shift+Return (iOS) alternate submit
     BK_NTF_ACCEPTS_FILES = 1u << 13, // paste/drop files and images as file-drop events
+    BK_NTF_ESCAPES = 1u << 20, // Escape goes on to the page: BK_EV_IME_COMMAND with BK_IME_CMD_ESCAPE and b = 1
+    BK_NTF_REVEALED = 1u << 22, // with MULTILINE | SECURE: the app wants the text shown. The eye button has its own say after that
     BK_NTF_DOCKED = 1u << 23, // macOS: hosted outside the scroll view, even when overlaid
 };
 

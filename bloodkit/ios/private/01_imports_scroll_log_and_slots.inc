@@ -9,6 +9,7 @@
 // - Native haptics, alerts, share sheet, color picker, clipboard, Keychain, UserDefaults, notifications
 
 #import "../mac/bloodkit_event_ring.h"
+#import "../mac/bloodkit_secret.h"
 #import <UIKit/UIGestureRecognizerSubclass.h>
 #import <Security/Security.h>
 #import <UserNotifications/UserNotifications.h>
