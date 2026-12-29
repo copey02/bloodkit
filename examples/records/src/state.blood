@@ -1,0 +1,125 @@
+namespace records
+
+pub struct Album {
+    pub id: u64
+    pub title: str
+    pub artist: str
+    pub year: u64
+    pub shelf: u64          // 0 is Records, 1 is Tapes
+    pub cover: str          // file name without its extension
+    pub songs: Vec<str>
+    pub lengths: Vec<f32>   // seconds
+}
+
+pub struct Data {
+    pub albums: Vec<Album>
+    pub album: u64
+    pub song: u64
+    pub playing: bool
+    pub position: f32
+    pub repeat: bool
+}
+
+pub struct Win {
+    pub tab: str
+    pub search: str
+    pub path: bloodkit.NavPath
+}
+
+@derive(Copy)
+pub enum Msg {
+    Open(u64),
+    Play(u64, u64),
+    Toggle,
+    Back,
+    Next,
+    Repeat,
+    Seek(f32),
+    Tick,
+}
+
+priv fn album(id: u64, title: str, artist: str, year: u64, shelf: u64, cover: str, songs: Vec<str>, lengths: Vec<f32>) -> Album {
+    Album { id, title: title.clone(), artist: artist.clone(), year, shelf, cover: cover.clone(), songs: songs.clone(), lengths: lengths.clone() }
+}
+
+pub fn init_data() -> Data {
+    let v: Vec<Album> = Vec.new()
+    v.push(album(1u64, "Low Tide", "Paper Islands", 2024u64, 0u64, "low-tide", ["After the Rain", "Glass Harbour", "Breakwater", "Driftline", "Slack Water"], [178.0, 196.0, 212.0, 241.0, 305.0]))
+    v.push(album(2u64, "Shortwave", "June Vale", 2023u64, 0u64, "shortwave", ["Signal Hill", "Radio Silence", "Channel Seven", "Carrier"], [204.0, 223.0, 244.0, 187.0]))
+    v.push(album(3u64, "Transfers", "Milo North", 2025u64, 0u64, "transfers", ["Night Bus", "Blue Line", "Mind the Gap", "Last Stop"], [251.0, 185.0, 199.0, 276.0]))
+    v.push(album(4u64, "Greenhouse", "Tall Ferns", 2022u64, 0u64, "greenhouse", ["Condensation", "Monstera", "Glass Roof"], [231.0, 208.0, 262.0]))
+    v.push(album(5u64, "Night Drive", "Vanta Coupe", 2021u64, 1u64, "night-drive", ["Ignition", "Overpass", "Neon Exit", "Home by Four"], [193.0, 247.0, 221.0, 330.0]))
+    v.push(album(6u64, "Paper Moons", "Odile Marsh", 2024u64, 1u64, "paper-moons", ["Crescent", "Tidelock", "New Moon"], [214.0, 239.0, 201.0]))
+    v.push(album(7u64, "Building Blocks", "The Primaries", 2020u64, 0u64, "blocks", ["Red", "Yellow", "Teal", "Grid"], [142.0, 156.0, 171.0, 188.0]))
+    v.push(album(8u64, "Hinterland", "Osk", 2023u64, 0u64, "hinterland", ["Foothills", "Dusk", "Long Way Down"], [266.0, 218.0, 301.0]))
+    v.push(album(9u64, "Orchard", "Nine Apples", 2025u64, 1u64, "orchard", ["Windfall", "Ladder", "Cider"], [167.0, 182.0, 224.0]))
+    v.push(album(10u64, "Salt Range", "Kestrel & Low", 2022u64, 0u64, "salt", ["Base Camp", "Thin Air", "Ridge"], [288.0, 254.0, 236.0]))
+    v.push(album(11u64, "Static", "Row Major", 2019u64, 1u64, "static", ["Noise Floor", "Dither", "Checksum"], [133.0, 149.0, 162.0]))
+    v.push(album(12u64, "Long Division", "Remainder", 2021u64, 0u64, "long-division", ["Carry the One", "Quotient", "Zero"], [205.0, 197.0, 259.0]))
+    Data { albums: v, album: 1u64, song: 1u64, playing: false, position: 74.0, repeat: false }
+}
+
+pub fn init_win() -> Win { Win { tab: "albums", search: "", path: bloodkit.NavPath.new() } }
+
+pub fn find(data: Data, id: u64) -> Option<u64> {
+    for i in 0..data.albums.len() { if data.albums[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn find_row(data: Data, rid: str) -> Option<u64> {
+    for i in 0..data.albums.len() { if "album_${data.albums[i].id}" == rid { return .Some(i) } }
+    .None
+}
+
+pub fn length(data: Data) -> f32 {
+    if find(data, data.album) is .Some(i) { data.albums[i].lengths[data.song] } else { 1.0 }
+}
+
+priv fn next(mut data: Data) {
+    if find(data, data.album) is .Some(i) {
+        data.song = (data.song + 1u64) % data.albums[i].songs.len()
+        data.position = 0.0
+    }
+}
+
+// The songs are made up, so playback is only a clock. `examples/player` plays real files.
+priv fn clock(data: Data, mut fx: bloodkit.Effects<Msg>) {
+    if data.playing { fx.every("playback", 1000u32, .Tick) } else { fx.stop("playback") }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Open(id) => {
+            if find(data, id) is .Some(i) {
+                win.path.pop_to_root()
+                win.path.push("album_${id}", data.albums[i].title.clone())
+            }
+        }
+        .Play(id, song) => {
+            if find(data, id) is .Some(i) {
+                if song < data.albums[i].songs.len() {
+                    data.album = id
+                    data.song = song
+                    data.position = 0.0
+                    data.playing = true
+                    clock(data, mut fx)
+                }
+            }
+        }
+        .Toggle => {
+            data.playing = !data.playing
+            clock(data, mut fx)
+        }
+        .Back => {
+            if data.position < 3.0 && data.song > 0u64 { data.song -= 1u64 }
+            data.position = 0.0
+        }
+        .Next => next(mut data),
+        .Repeat => { data.repeat = !data.repeat }
+        .Seek(seconds) => { data.position = seconds }
+        .Tick => {
+            data.position += 1.0
+            if data.position >= length(data) { if data.repeat { data.position = 0.0 } else { next(mut data) } }
+        }
+    }
+}

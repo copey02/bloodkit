@@ -128,7 +128,7 @@ test_repo() {
     expect "lint --json examples" 0 '"schema_version": 1' bk lint --json --allow-warnings
     # Hands over to dev.sh, which wants to know the app
     expect "dev in the repository, mac by default" 1 "Name it with --app" bk dev
-    expect "check --headless" 0 "bk check: all 14 passed." bk check --headless
+    expect "check --headless" 0 "bk check: all 18 passed." bk check --headless
     cd bloodkit/src
     expect "test from a folder further down" 0 "failed=0" bk test
 }
@@ -592,7 +592,7 @@ PY
     mkdir -p .blood/bin bloodkit/mac bloodkit/ios
     for f in cua-driver blood xcrun; do print_arguments ".blood/bin/$f"; done
     for f in mac/shaders.metallib ios/shaders_ios.metallib ios/shaders_iossim.metallib; do echo stub > "bloodkit/$f"; done
-    for f in examples/log examples/player; do
+    for f in examples/log examples/player examples/plants examples/records; do
         expect "repository: check $f" 0 "blood [check] [--all-errors] [$f]" bk check --headless
         expect "repository: test $f" 0 "blood [test] [$f]" bk check --headless
     done
@@ -611,7 +611,7 @@ PY
         expect "repository: Mac $f" 0 $'\n'"$f"$'\n' bk check --mac
         expect "repository: Catalyst $f" 0 "$f [--ios]" bk check --ios
     done
-    expect "repository: check --all" 0 "bk check: all 45 passed." bk check --all
+    expect "repository: check --all" 0 "bk check: all 49 passed." bk check --all
     echo 'exit 3' >> scripts/test-mac-one.sh
     expect "repository: a test that fails" 1 "FAIL  test-mac-one.sh" bk check --mac
 }

@@ -1,0 +1,105 @@
+namespace records
+
+priv fn time(seconds: f32) -> str {
+    let n = seconds.to_u64()
+    let s = n % 60u64
+    if s < 10u64 { "${n / 60u64}:0${s}" } else { "${n / 60u64}:${s}" }
+}
+
+/// The pictures come from the folder that the app was started with: `--covers "$PWD/examples/records/covers"`.
+priv fn picture(covers: str, a: Album) -> str { if covers == "" { "" } else { "${covers}/${a.cover}.png" } }
+
+priv fn album_page(data: Data, covers: str, i: u64, mut p: bloodkit.Page<Msg>) {
+    let a = data.albums[i]
+    p.hero_image_fit(picture(covers, data.albums[i]), 260.0, 14.0, true, "music.note", a.title.clone())
+    p.form { f =>
+        f.section("${a.artist}, ${a.year}") { s =>
+            s.button_row { b =>
+                b.button("play", "Play", "play.fill", .Primary, .Play(a.id, 0u64))
+                b.button("last", "Play Last Song", "forward.end.fill", .Plain, .Play(a.id, a.songs.len() - 1u64))
+            }
+        }
+    }
+    p.virtual_list("songs", a.songs.len()) { r =>
+        let k = r.index
+        r.id("song_${k}")
+        r.title(a.songs[k].clone())
+        r.value(time(a.lengths[k]))
+        if data.album == a.id && data.song == k { r.badge(if data.playing { "waveform" } else { "pause.fill" }, .Accent) }
+        r.on_tap(.Play(a.id, k))
+    }
+}
+
+priv fn shelf(data: Data, covers: str, mut win: Win, kind: u64, mut d: bloodkit.Destination<Msg>) {
+    let q = std.text.ascii_lower_str(std.text.trim(win.search))
+    let rows: Vec<u64> = Vec.new()
+    for i in 0..data.albums.len() {
+        let a = data.albums[i]
+        if kind < 2u64 && a.shelf != kind { continue }
+        if q != "" && !std.text.contains(std.text.ascii_lower_str("${a.title} ${a.artist}"), q) { continue }
+        rows.push(i)
+    }
+    d.count(rows.len().to_u32())
+    d.search(mut win.search, "Search albums and artists")
+    if rows.len() == 0u64 {
+        d.no_results("magnifyingglass", "No Matching Albums", "Try another title or artist.")
+        return
+    }
+    d.grid("albums", rows.len(), 158.0) { g =>
+        let i = rows[g.index]
+        let a = data.albums[i]
+        g.id("album_${a.id}")
+        g.title(a.title.clone())
+        g.subtitle(a.artist.clone())
+        g.image(picture(covers, data.albums[i]), "music.note")
+        g.on_tap(.Open(a.id))
+        g.context_action("Play", "play.fill", .Plain, .Play(a.id, 0u64))
+    }
+    if find_row(data, win.path.top_id()) is .Some(i) {
+        d.pushed_page(win.path.top_id(), data.albums[i].title.clone()) { p => album_page(data, covers, i, mut p) }
+    }
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Records")
+    let tint = bloodkit.Color.hex(if app.is_light_mode() { 0xD9381Eu32 } else { 0xFF7A5Cu32 }, 1.0)
+    app.tint(tint)
+    let covers = app.launch_arg_value("--covers") ?? ""
+    app.active_destination(mut win.tab)
+    app.nav_path(mut win.path)
+    app.shortcut_when_not_typing("space", 0u32, "Play or Pause", .Toggle)
+    // bk-lint: allow draw-scan (twelve albums)
+    app.destination("albums", "Albums", "square.grid.2x2.fill") { d => shelf(data, covers, mut win, 2u64, mut d) }
+    app.destination("records", "Records", "opticaldisc.fill") { d =>
+        d.sidebar_section("Shelves")
+        shelf(data, covers, mut win, 0u64, mut d)
+    }
+    app.destination("tapes", "Tapes", "recordingtape") { d => shelf(data, covers, mut win, 1u64, mut d) }
+    // bk-lint: allow draw-scan (twelve albums)
+    if find(data, data.album) is .Some(i) {
+        let a = data.albums[i]
+        // bk-lint: allow draw-scan (twelve albums)
+        let total = length(data)
+        let position = data.position
+        let playing = data.playing
+        let song = data.song
+        let art = picture(covers, data.albums[i])
+        app.accessory { bar =>
+            bar.title(a.songs[song].clone())
+            bar.subtitle(a.artist.clone())
+            bar.artwork(art, "music.note")
+            bar.tint(tint)
+            bar.progress(position / total)
+            bar.primary_button(if playing { "pause.fill" } else { "play.fill" }, if playing { "Pause" } else { "Play" }, .Toggle)
+            bar.secondary_button("forward.fill", "Next", .Next)
+            // The Mac's bar has room for these too.
+            bar.back_button("backward.fill", "Previous", .Back)
+            bar.forward_button("forward.fill", "Next", .Next)
+            bar.times(time(position), "−${time(total - position)}")
+            bar.button("repeat", "repeat", "", "Repeat Song", data.repeat, .Repeat)
+            bar.menu("more", "ellipsis", "", "More", false) { m => m.option("Go to Album", "square.stack", false, .Open(a.id)) }
+            bar.on_seek { at, _ => .Seek(at * total) }
+            bar.on_tap(.Open(a.id))
+        }
+    }
+}
