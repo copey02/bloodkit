@@ -524,7 +524,54 @@
     [self requestDisplayLinkWake:YES];
 }
 
+static BOOL bk_pointer_role_is_interactive(uint32_t role) {
+    return (role >= 1u && role <= 10u) || role == 15u;
+}
+
+- (const BkAxNode *)pointerNodeAtPoint:(CGPoint)pt {
+    const BkAxNode *best = NULL;
+    for (size_t i = 0; i < _axNodeCount; i++) {
+        const BkAxNode *n = &_axNodes[i];
+        if ((n->flags & 1u) != 0u) continue; // disabled
+        if ((n->flags & 8u) != 0u) continue; // native hosted controls keep their own pointer effects
+        if (!bk_pointer_role_is_interactive(n->role)) continue;
+        if (n->w <= 0.5f || n->h <= 0.5f) continue;
+        CGRect r = CGRectMake(n->x, n->y, n->w, n->h);
+        if (n->role != 15u) r = CGRectInset(r, -12.0, -12.0);
+        if (!CGRectContainsPoint(r, pt)) continue;
+        if (!best || n->z_index >= best->z_index) best = n;
+    }
+    return best;
+}
+
+- (UIPointerRegion *)pointerInteraction:(UIPointerInteraction *)interaction
+                   regionForRequest:(UIPointerRegionRequest *)request
+                      defaultRegion:(UIPointerRegion *)defaultRegion {
+    (void)interaction; (void)defaultRegion;
+    if (_touchCount > 0) return nil;
+    if (_axNodeCount == 0 || !request) return nil;
+    const BkAxNode *n = [self pointerNodeAtPoint:request.location];
+    if (!n) return nil;
+    CGRect r = CGRectMake(n->x, n->y, n->w, n->h);
+    if (n->role != 15u) r = CGRectInset(r, -12.0, -12.0);
+    r = CGRectIntersection(r, self.bounds);
+    if (CGRectIsNull(r) || r.size.width < 1.0 || r.size.height < 1.0) return nil;
+    return [UIPointerRegion regionWithRect:r identifier:@(n->id)];
+}
+
 - (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)interaction styleForRegion:(UIPointerRegion *)region {
     (void)interaction; (void)region;
-    return nil; // System adaptive pointer on iPadOS trackpad
+    // Explicit system pointer everywhere: blank canvas never receives an automatic whole-view effect.
+    return [UIPointerStyle systemPointerStyle];
+}
+
+UIPointerRegion *bk_r2_pointer_region_for_point(BKIOSCanvasView *cv, CGPoint pt) {
+    if (!cv || !cv.window) return nil;
+    const BkAxNode *n = [cv pointerNodeAtPoint:pt];
+    if (!n) return nil;
+    CGRect r = CGRectMake(n->x, n->y, n->w, n->h);
+    if (n->role != 15u) r = CGRectInset(r, -12.0, -12.0);
+    r = CGRectIntersection(r, cv.bounds);
+    if (CGRectIsNull(r) || r.size.width < 1.0 || r.size.height < 1.0) return nil;
+    return [UIPointerRegion regionWithRect:r identifier:@(n->id)];
 }

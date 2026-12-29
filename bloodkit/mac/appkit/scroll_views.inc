@@ -10,6 +10,12 @@
 - (BOOL)isOpaque { return NO; }
 + (BOOL)isCompatibleWithResponsiveScrolling { return NO; }
 - (BOOL)isAccessibilityElement { return NO; }
+// Hosted clips live inside docView; wheel events over them bubble here and scroll this list.
+- (void)scrollWheel:(NSEvent *)event {
+    NSScrollView *sv = self.enclosingScrollView;
+    if (sv) [sv scrollWheel:event];
+    else [super scrollWheel:event];
+}
 @end
 
 @interface BKMacHostedScrollView : NSScrollView
@@ -31,6 +37,9 @@
     NSView *hit = [super hitTest:point];
     if (!hit) return nil;
     if ([hit isKindOfClass:[NSScroller class]]) return hit;
+    // Hosted AppKit controls/text fields live inside docView: descendant controls always
+    // receive clicks (including mouseDown); only scroll background passes through to the canvas.
+    if (hit != self && hit != self.contentView && hit != self.documentView) return hit;
     NSEvent *ev = [NSApp currentEvent];
     if (ev) {
         NSEventType t = ev.type;

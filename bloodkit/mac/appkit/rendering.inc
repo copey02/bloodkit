@@ -1,3 +1,7 @@
+@interface BKCanvasView (R2P3Scroll)
+- (void)mountHostedViewsInDocViews;
+@end
+
 static uint64_t bk_hash_glass_regions(const BkGlassRegion *r, size_t count) {
     uint64_t h = 14695981039346656037ULL ^ count;
     const uint8_t *p = (const uint8_t *)r;
@@ -93,6 +97,9 @@ uint32_t bk_present_frame(uint64_t handle,
                   firstReveal ||
                   (slot->canvas && [slot->canvas isSplitViewMoving]);
     BKCanvasView *target = slot->canvas ? [slot->canvas activeSurfaceCanvas] : nil;
+    // Move hosted AppKit clips inside their scroll entries' docView before presenting so native scrolling
+    // moves every control/text field with zero per-frame frame rewrites and no syncTx transaction.
+    if (target) [target mountHostedViewsInDocViews];
     BOOL withViews = [target hostedMovedLately];
     if (withViews) syncTx = YES;
     if (!syncTx) [target flushSyncTransaction];
@@ -122,11 +129,23 @@ uint32_t bk_present_frame(uint64_t handle,
             }
         }
         if (slot->canvas.bkInLiveResize) syncTx = YES;
-        uint64_t gh = (glass_region_count > 0 && glass_regions) ? bk_hash_glass_regions(glass_regions, glass_region_count) : 0;
+        // Inactive windows de-emphasise native glass (matching AppKit's foggy non-key material).
+        const BkGlassRegion *effGlass = glass_regions;
+        size_t effGlassCount = glass_region_count;
+        BkGlassRegion *inactiveGlass = NULL;
+        if (glass_region_count > 0 && glass_regions && slot->window && !slot->window.isKeyWindow && !slot->window.isSheet) {
+            inactiveGlass = (BkGlassRegion *)malloc(glass_region_count * sizeof(BkGlassRegion));
+            if (inactiveGlass) {
+                memcpy(inactiveGlass, glass_regions, glass_region_count * sizeof(BkGlassRegion));
+                for (size_t gi = 0; gi < glass_region_count; gi++) inactiveGlass[gi].alpha *= 0.86f;
+                effGlass = inactiveGlass;
+            }
+        }
+        uint64_t gh = (effGlassCount > 0 && effGlass) ? bk_hash_glass_regions(effGlass, effGlassCount) : 0;
         if (gh != slot->last_glass_hash) {
             slot->last_glass_hash = gh;
             slot->static_glass_frames = 0;
-            slot->has_dynamic_glass_motion = (glass_region_count > 0);
+            slot->has_dynamic_glass_motion = (effGlassCount > 0);
         } else if (slot->has_dynamic_glass_motion) {
             slot->static_glass_frames++;
             if (slot->static_glass_frames > 4) {
@@ -134,7 +153,8 @@ uint32_t bk_present_frame(uint64_t handle,
             }
         }
         if (slot->has_dynamic_glass_motion) syncTx = YES;
-        [slot->canvas syncGlassRegions:glass_regions count:glass_region_count];
+        [slot->canvas syncGlassRegions:effGlass count:effGlassCount];
+        if (inactiveGlass) free(inactiveGlass);
     }
 
     double presentStart = CACurrentMediaTime();
@@ -150,7 +170,8 @@ uint32_t bk_present_frame(uint64_t handle,
     if (firstReveal) {
         slot->awaiting_first_present = NO;
         [slot->canvas takeFirstKeys];
-        if (slot->no_activate) {
+        BOOL isPanel = (slot->style_mode == BK_WIN_FLOATING_PANEL || slot->style_mode == BK_WIN_OVERLAY_HUD);
+        if (slot->no_activate || isPanel) {
             [slot->window orderFront:nil];
         } else {
             [slot->window makeKeyAndOrderFront:nil];

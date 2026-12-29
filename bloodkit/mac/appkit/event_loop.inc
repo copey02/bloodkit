@@ -1,4 +1,14 @@
 static double g_last_update_windows_time = 0.0;
+/// Session-relative clock: origin `g_session_t0` is anchored once at host startup
+/// (see window_views.inc) so BloodKit times start at 0.0 and avoid the ~0.5 s f32 ULP cliff.
+static double bk_session_now(void) {
+    if (g_session_t0 <= 0.0) g_session_t0 = CACurrentMediaTime();
+    return CACurrentMediaTime() - g_session_t0;
+}
+
+__attribute__((constructor)) static void bk_session_clock_ctor(void) {
+    if (g_session_t0 <= 0.0) g_session_t0 = CACurrentMediaTime();
+}
 
 static void bk_maybe_update_windows(void) {
     double now = CACurrentMediaTime();
@@ -37,6 +47,10 @@ static void bk_poll_appkit(BkWindowSlot *only, BOOL queued, uint32_t wait_ms) {
     g_poll_waiting = wasWaiting;
     g_poll_window = previous;
     bk_maybe_update_windows();
+}
+
+static void bk_session_anchor_if_needed(void) {
+    if (g_session_t0 <= 0.0) g_session_t0 = CACurrentMediaTime();
 }
 
 uint32_t bk_poll_events(uint64_t handle, BkEvent *out_events, size_t max_events, uint32_t wait_ms) {
@@ -104,8 +118,13 @@ void bk_set_idle_paused(uint64_t handle, uint32_t paused) {
     if (slot && slot->canvas) [slot->canvas setDisplayLinkPaused:(paused != 0)];
 }
 
+uint32_t bk_r2_session_clock_ready(void) {
+    bk_session_anchor_if_needed();
+    return g_session_t0 > 0.0 ? 1u : 0u;
+}
+
 double bk_time_seconds(void) {
-    return CACurrentMediaTime();
+    return bk_session_now();
 }
 
 void bk_get_system_prefs(uint64_t handle, BkSystemPrefs *out_prefs) {

@@ -780,6 +780,46 @@ static UIDatePickerMode bk_date_picker_mode(double v) {
     return fl;
 }
 
+/// Hardware key interception: Command shortcuts and Space/Return activation of a focused
+/// Metal row only. Tab, Shift+Tab, arrows, Escape, Backspace/Delete flow to UIFocusSystem and
+/// the responder chain so iPad keyboard navigation works.
+- (BOOL)bkInterceptHardwareKeyCode:(UIKeyboardHIDUsage)keyCode modifiers:(UIKeyModifierFlags)mods {
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot) return NO;
+    BOOL hasCmd = (mods & UIKeyModifierCommand) != 0;
+    BOOL hasShift = (mods & UIKeyModifierShift) != 0;
+    if (!hasCmd) {
+        if ((keyCode == UIKeyboardHIDUsageKeyboardSpacebar || keyCode == UIKeyboardHIDUsageKeyboardReturnOrEnter) &&
+            _focusedNodeId != 0u) {
+            BkEvent ev = {0};
+            ev.kind = BK_EV_AX_PRESS;
+            ev.a = _focusedNodeId;
+            ev.d = _focusedSurfaceId ? _focusedSurfaceId : self.bkSurfaceId;
+            bk_slot_push_event(slot, ev);
+            [self requestDisplayLinkWake:YES];
+            return YES;
+        }
+        return NO; // Tab / arrows / Escape / Delete go to UIFocusSystem & UIResponder
+    }
+    uint32_t cmd = BK_IME_CMD_NONE;
+    if (keyCode == UIKeyboardHIDUsageKeyboardC) cmd = BK_IME_CMD_COPY;
+    else if (keyCode == UIKeyboardHIDUsageKeyboardV) cmd = BK_IME_CMD_PASTE;
+    else if (keyCode == UIKeyboardHIDUsageKeyboardX) cmd = BK_IME_CMD_CUT;
+    else if (keyCode == UIKeyboardHIDUsageKeyboardA) cmd = BK_IME_CMD_SELECT_ALL;
+    else if (keyCode == UIKeyboardHIDUsageKeyboardZ) cmd = hasShift ? BK_IME_CMD_REDO : BK_IME_CMD_UNDO;
+    else if (keyCode == UIKeyboardHIDUsageKeyboardLeftArrow) cmd = BK_IME_CMD_LINE_START;
+    else if (keyCode == UIKeyboardHIDUsageKeyboardRightArrow) cmd = BK_IME_CMD_LINE_END;
+    else if (keyCode == UIKeyboardHIDUsageKeyboardUpArrow) cmd = BK_IME_CMD_DOC_START;
+    else if (keyCode == UIKeyboardHIDUsageKeyboardDownArrow) cmd = BK_IME_CMD_DOC_END;
+    if (cmd == BK_IME_CMD_NONE) return NO;
+    BkEvent ev = {0};
+    ev.kind = BK_EV_IME_COMMAND;
+    ev.a = cmd;
+    bk_slot_push_event(slot, ev);
+    [self requestDisplayLinkWake:YES];
+    return YES;
+}
+
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     // Let hosted native UITextField / UITextView handle all hardware keyboard typing/editing/shortcuts natively!
     if ([self hasFocusedHostedTextInput]) {
@@ -791,50 +831,15 @@ static UIDatePickerMode bk_date_picker_mode(double v) {
         [super pressesBegan:presses withEvent:event];
         return;
     }
-    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     UIKey *key = presses.anyObject.key;
-    if (slot && key) {
-        BOOL hasCmd = (key.modifierFlags & UIKeyModifierCommand) != 0;
-        BOOL hasShift = (key.modifierFlags & UIKeyModifierShift) != 0;
-        BOOL hasAlt = (key.modifierFlags & UIKeyModifierAlternate) != 0;
-        uint32_t cmd = BK_IME_CMD_NONE;
-        if (hasCmd) {
-            if (key.keyCode == UIKeyboardHIDUsageKeyboardC) cmd = BK_IME_CMD_COPY;
-            else if (key.keyCode == UIKeyboardHIDUsageKeyboardV) cmd = BK_IME_CMD_PASTE;
-            else if (key.keyCode == UIKeyboardHIDUsageKeyboardX) cmd = BK_IME_CMD_CUT;
-            else if (key.keyCode == UIKeyboardHIDUsageKeyboardA) cmd = BK_IME_CMD_SELECT_ALL;
-            else if (key.keyCode == UIKeyboardHIDUsageKeyboardZ) cmd = hasShift ? BK_IME_CMD_REDO : BK_IME_CMD_UNDO;
-            else if (key.keyCode == UIKeyboardHIDUsageKeyboardLeftArrow) cmd = BK_IME_CMD_LINE_START;
-            else if (key.keyCode == UIKeyboardHIDUsageKeyboardRightArrow) cmd = BK_IME_CMD_LINE_END;
-            else if (key.keyCode == UIKeyboardHIDUsageKeyboardUpArrow) cmd = BK_IME_CMD_DOC_START;
-            else if (key.keyCode == UIKeyboardHIDUsageKeyboardDownArrow) cmd = BK_IME_CMD_DOC_END;
-        } else if (key.keyCode == UIKeyboardHIDUsageKeyboardEscape) {
-            cmd = BK_IME_CMD_ESCAPE;
-        } else if (key.keyCode == UIKeyboardHIDUsageKeyboardTab) {
-            cmd = hasShift ? BK_IME_CMD_BACKTAB : BK_IME_CMD_TAB;
-        } else if (key.keyCode == UIKeyboardHIDUsageKeyboardReturnOrEnter) {
-            cmd = BK_IME_CMD_NEWLINE;
-        } else if (key.keyCode == UIKeyboardHIDUsageKeyboardDeleteOrBackspace) {
-            cmd = hasAlt ? BK_IME_CMD_DELETE_WORD : BK_IME_CMD_DELETE_BACKWARD;
-        } else if (key.keyCode == UIKeyboardHIDUsageKeyboardDeleteForward) {
-            cmd = BK_IME_CMD_DELETE_FORWARD;
-        } else if (key.keyCode == UIKeyboardHIDUsageKeyboardLeftArrow) {
-            cmd = hasAlt ? BK_IME_CMD_WORD_LEFT : (hasShift ? BK_IME_CMD_LEFT_SELECT : BK_IME_CMD_LEFT);
-        } else if (key.keyCode == UIKeyboardHIDUsageKeyboardRightArrow) {
-            cmd = hasAlt ? BK_IME_CMD_WORD_RIGHT : (hasShift ? BK_IME_CMD_RIGHT_SELECT : BK_IME_CMD_RIGHT);
-        } else if (key.keyCode == UIKeyboardHIDUsageKeyboardUpArrow) {
-            cmd = hasShift ? BK_IME_CMD_UP_SELECT : BK_IME_CMD_UP;
-        } else if (key.keyCode == UIKeyboardHIDUsageKeyboardDownArrow) {
-            cmd = hasShift ? BK_IME_CMD_DOWN_SELECT : BK_IME_CMD_DOWN;
-        }
-        if (cmd != BK_IME_CMD_NONE) {
-            BkEvent ev = {0};
-            ev.kind = BK_EV_IME_COMMAND;
-            ev.a = cmd;
-            bk_slot_push_event(slot, ev);
-            [self requestDisplayLinkWake:YES];
-            return;
-        }
-    }
+    if (key && [self bkInterceptHardwareKeyCode:key.keyCode modifiers:key.modifierFlags]) return;
     [super pressesBegan:presses withEvent:event];
+}
+
+- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [super pressesEnded:presses withEvent:event];
+}
+
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [super pressesCancelled:presses withEvent:event];
 }

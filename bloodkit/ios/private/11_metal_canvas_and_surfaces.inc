@@ -194,10 +194,23 @@ static NSDictionary<NSString *, id<CAAction>> *bk_ios_no_layer_actions(void) {
 
     // Host CAMetalLayer as a child sublayer of a plain backing CALayer so resting surfaces can
     // hide Metal without hiding child UIKit subviews (matches macOS BKCanvasView).
+    // Never reference main screen on a multi-display (Duo) device: use traits/backing slot.
     CGFloat initScale = self.traitCollection.displayScale;
-    if (initScale < 1.0) initScale = [UIScreen mainScreen].scale;
+    if (initScale < 1.0 && self.window.screen) initScale = self.window.screen.scale;
+    if (initScale < 1.0) {
+        BkWindowSlot *scaleSlot = bk_slot_get(self.bkHandle);
+        if (scaleSlot && scaleSlot->backing_scale >= 1.0f) initScale = scaleSlot->backing_scale;
+    }
     if (initScale < 1.0) initScale = 2.0;
     [self installChildMetalLayerWithScale:initScale frame:frame engine:NULL];
+
+    // Keyboard tracking via the per-canvas layout guide: frame-independent across Duo Split View,
+    // Stage Manager and floating/split keyboards (usesBottomSafeArea=NO -> 0 when dismissed).
+    self.keyboardLayoutGuide.usesBottomSafeArea = NO;
+    self.keyboardLayoutGuide.followsUndockedKeyboard = YES;
+    if (@available(iOS 17.0, *)) {
+        self.keyboardLayoutGuide.keyboardDismissPadding = 0.0;
+    }
 
     // Hidden UITextField for legacy iOS software keyboard & IME (deferred while touches active)
     _hiddenInput = [[UITextField alloc] initWithFrame:CGRectMake(-1000, -1000, 1, 1)];
@@ -258,7 +271,8 @@ static NSDictionary<NSString *, id<CAAction>> *bk_ios_no_layer_actions(void) {
     // iPadOS pointer / Apple Pencil hover recognizer + magnetic pointer interaction + native long-press menu
     UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(onHover:)];
     [self addGestureRecognizer:hover];
-    [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
+    _pointerInteraction = [[UIPointerInteraction alloc] initWithDelegate:self];
+    [self addInteraction:_pointerInteraction];
     [self addInteraction:[[UIContextMenuInteraction alloc] initWithDelegate:self]];
 
     // Register iOS 17+ trait observation (Display Scale, Size Classes). The view controller watches
@@ -356,9 +370,10 @@ static NSDictionary<NSString *, id<CAAction>> *bk_ios_no_layer_actions(void) {
     CGFloat subScale = master.traitCollection.displayScale;
     if (subScale < 1.0 && master.window) subScale = master.window.screen.scale;
     if (subScale < 1.0 && slot && slot->backing_scale >= 1.0f) subScale = slot->backing_scale;
-    if (subScale < 1.0) subScale = [UIScreen mainScreen].scale;
     if (subScale < 1.0) subScale = 2.0;
     [self installChildMetalLayerWithScale:subScale frame:frame engine:(slot ? slot->metal : NULL)];
+    self.keyboardLayoutGuide.usesBottomSafeArea = NO;
+    self.keyboardLayoutGuide.followsUndockedKeyboard = YES;
 
     _scrollHost = [[BKIOSPassThroughView alloc] initWithFrame:self.bounds];
     _scrollHost.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -402,7 +417,8 @@ static NSDictionary<NSString *, id<CAAction>> *bk_ios_no_layer_actions(void) {
 
     UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(onHover:)];
     [self addGestureRecognizer:hover];
-    [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
+    _pointerInteraction = [[UIPointerInteraction alloc] initWithDelegate:self];
+    [self addInteraction:_pointerInteraction];
     [self addInteraction:[[UIContextMenuInteraction alloc] initWithDelegate:self]];
 
     [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class] withAction:@selector(textSizeChanged)];

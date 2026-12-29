@@ -692,6 +692,64 @@
     }
 }
 
+// ----------------------------------------------------------------------------
+// UIFocusItemContainer for Metal-drawn rows / tiles (merged with [super focusItemsInRect:])
+// ----------------------------------------------------------------------------
+
+- (void)bkFocusDidMoveToNodeId:(uint32_t)nodeId surfaceId:(uint32_t)sid focused:(BOOL)focused {
+    if (focused) {
+        _focusedNodeId = nodeId;
+        _focusedSurfaceId = sid ? sid : _bkSurfaceId;
+        _axDirty = YES;
+        _axCache = nil;
+    } else if (_focusedNodeId == nodeId) {
+        _focusedNodeId = 0u;
+        _focusedSurfaceId = 0u;
+    }
+    [self requestDisplayLinkWake:YES];
+}
+
+- (NSArray<id<UIFocusItem>> *)focusItemsInRect:(CGRect)rect {
+    // Must merge UIKit's own focus items (hosted controls/text fields/buttons) with Metal rows.
+    NSMutableArray<id<UIFocusItem>> *items = [NSMutableArray array];
+    NSArray<id<UIFocusItem>> *superItems = [super focusItemsInRect:rect];
+    if (superItems.count > 0) [items addObjectsFromArray:superItems];
+    if (_axNodeCount == 0 || _axNodes == NULL) return items;
+    if (_tileHitAxStale && !g_in_frame_tick) {
+        _tileHitAxStale = NO;
+        BKIOSCanvasView *master = _isSubSurface ? _masterCanvas : self;
+        if (master) [master runPreTransitionDrawPass];
+    }
+    NSMutableArray<BKIOSFocusItem *> *metal = [NSMutableArray array];
+    for (size_t i = 0; i < _axNodeCount; i++) {
+        const BkAxNode *n = &_axNodes[i];
+        if ((n->flags & 1u) != 0u) continue; // disabled
+        if ((n->flags & 8u) != 0u) continue; // native hosted handled by super
+        if (!bk_pointer_role_is_interactive(n->role)) continue;
+        if (n->w <= 0.5f || n->h <= 0.5f) continue;
+        CGRect nr = CGRectMake(n->x, n->y, n->w, n->h);
+        if (!CGRectIntersectsRect(nr, rect)) continue;
+        if (!CGRectIntersectsRect(nr, self.bounds)) continue; // only visible rows reach UIFocusSystem
+        BKIOSFocusItem *it = [[BKIOSFocusItem alloc] init];
+        it.nodeId = n->id;
+        it.surfaceId = _bkSurfaceId;
+        it.itemFrame = nr;
+        it.focusable = YES;
+        it.owner = self;
+        it.containerView = self;
+        [metal addObject:it];
+    }
+    [metal sortUsingComparator:^NSComparisonResult(BKIOSFocusItem *a, BKIOSFocusItem *b) {
+        if (a.itemFrame.origin.y < b.itemFrame.origin.y - 0.5) return NSOrderedAscending;
+        if (a.itemFrame.origin.y > b.itemFrame.origin.y + 0.5) return NSOrderedDescending;
+        if (a.itemFrame.origin.x < b.itemFrame.origin.x - 0.5) return NSOrderedAscending;
+        if (a.itemFrame.origin.x > b.itemFrame.origin.x + 0.5) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    [items addObjectsFromArray:metal];
+    return items;
+}
+
 - (uint32_t)pollNativeSwipeAction:(uint32_t)rowId {
     if (rowId == 0u) return 0u;
     NSNumber *key = @(rowId);

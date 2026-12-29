@@ -191,7 +191,7 @@ void bk_set_idle_paused(uint64_t handle, uint32_t paused) {
 }
 
 double bk_time_seconds(void) {
-    return CACurrentMediaTime();
+    return bk_ios_session_now();
 }
 
 void bk_get_system_prefs(uint64_t handle, BkSystemPrefs *out_prefs) {

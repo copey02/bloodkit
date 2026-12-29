@@ -5,6 +5,20 @@
 
 #define BK_MAX_SCROLL_OCCS 128
 
+// Session-relative f64 clock (anchored once at iOS host startup).
+static double g_ios_session_t0 = 0.0;
+static void bk_ios_session_anchor(double now) {
+    if (g_ios_session_t0 <= 0.0 && now > 0.0) g_ios_session_t0 = now;
+}
+static double bk_ios_session_now(void) {
+    double now = CACurrentMediaTime();
+    bk_ios_session_anchor(now);
+    return now - g_ios_session_t0;
+}
+__attribute__((constructor)) static void bk_ios_session_clock_ctor(void) {
+    bk_ios_session_anchor(CACurrentMediaTime());
+}
+
 static UIButtonConfiguration *bk_row_button_configuration(NSString *title, NSString *symbol, BOOL prominent, BOOL narrow, UIColor *tint);
 
 @interface BKIOSCanvasView (HorizSwipeBridge)
@@ -125,7 +139,11 @@ static UIButtonConfiguration *bk_row_button_configuration(NSString *title, NSStr
 @property (nonatomic, weak) BKIOSSwipeCollectionView *bkSwipeCollectionView;
 @property (nonatomic, copy) void (^bkBeforeTouch)(void);
 @property (nonatomic, assign) BOOL bkArrives; // it has just come to the screen, and no frame has shown it yet
+@property (nonatomic, assign) BOOL bkRefreshLoads;
+@property (nonatomic, assign) BOOL bkRefreshBeginPending;
+@property (nonatomic, assign) double bkRefreshBeganAt;
 - (void)bkEndRefreshing:(UIRefreshControl *)rc;
+- (void)bkRescheduleRefreshBegin;
 - (void)bkSetOccluders:(const BkTextOccluder *)occs count:(uint32_t)count;
 @end
 
@@ -134,8 +152,30 @@ static UIButtonConfiguration *bk_row_button_configuration(NSString *title, NSStr
     [super didMoveToWindow];
     if (!self.window) return;
     self.bkArrives = YES;
+    [self bkRescheduleRefreshBegin];
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{ weakSelf.bkArrives = NO; });
+}
+/// Programmatic beginRefreshing is dropped while offscreen on iOS 17+; defer until laid out onscreen.
+- (void)bkRescheduleRefreshBegin {
+    if (!self.bkRefreshBeginPending || !self.bkRefreshLoads) return;
+    if (!self.window || self.superview == nil || self.bounds.size.height <= 1.0) return;
+    self.bkRefreshBeginPending = NO;
+    UIRefreshControl *rc = self.refreshControl;
+    if (!rc || rc.isRefreshing) return;
+    __weak typeof(self) weakSelf = self;
+    __weak UIRefreshControl *weakRC = rc;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BKIOSHostedScrollView *sv = weakSelf;
+        UIRefreshControl *r = weakRC;
+        if (!sv || !r || !sv.bkRefreshLoads || r.isRefreshing) return;
+        if (!sv.window || sv.superview == nil || sv.bounds.size.height <= 1.0) {
+            sv.bkRefreshBeginPending = YES;
+            return;
+        }
+        [r beginRefreshing];
+        sv.bkRefreshBeganAt = CACurrentMediaTime();
+    });
 }
 /// The large title and the search field go up with the rows in an animation, which UIKit makes only outside a frame. A page
 /// that loaded out of sight comes back without one: its title would fly in over the search field.
@@ -259,6 +299,7 @@ static UIButtonConfiguration *bk_row_button_configuration(NSString *title, NSStr
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+    [self bkRescheduleRefreshBegin];
     // Keep touch forwarder pinned over the visible viewport even at 6M+ pt contentOffset
     CGRect vis = self.bounds;
     if (!CGRectEqualToRect(_bkTouchForwardView.frame, vis)) {
@@ -394,6 +435,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 @property (nonatomic, strong) BKIOSHostedScrollView *scrollView;
 @property (nonatomic, strong) UIRefreshControl *refreshControl;
 @property (nonatomic, assign) BOOL loads; // the app says so, and the refresh control follows
+@property (nonatomic, assign) double refreshBeganAt; // when the spinner began (450 ms minimum dwell)
+@property (nonatomic, assign) BOOL refreshEndPending;
 @property (nonatomic, assign) UIEdgeInsets ownInsets; // what the page asked for; a turning refresh control adds its own
 @property (nonatomic, assign) CGFloat extraInsetBottom; // the room for the keyboard
 @property (nonatomic, assign) BOOL dirtyRefreshTriggered;
@@ -419,6 +462,47 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 @end
 
 @implementation BKIOSHostedScrollEntry
+@end
+
+// ----------------------------------------------------------------------------
+// UIFocusItem for Metal-drawn rows / tiles (iPadOS keyboard & Full Keyboard Access)
+// ----------------------------------------------------------------------------
+
+@interface BKIOSCanvasView (R2P3Focus)
+- (void)bkFocusDidMoveToNodeId:(uint32_t)nodeId surfaceId:(uint32_t)sid focused:(BOOL)focused;
+@end
+
+@interface BKIOSFocusItem : NSObject <UIFocusItem>
+@property (nonatomic, assign) uint32_t nodeId;
+@property (nonatomic, assign) uint32_t surfaceId;
+@property (nonatomic, assign) CGRect itemFrame;
+@property (nonatomic, assign) BOOL focusable;
+@property (nonatomic, weak) BKIOSCanvasView *owner;
+@property (nonatomic, weak) UIView *containerView;
+@end
+
+@implementation BKIOSFocusItem
+- (CGRect)frame { return self.itemFrame; }
+- (BOOL)canBecomeFocused { return self.focusable && self.owner != nil; }
+- (id<UIFocusEnvironment>)parentFocusEnvironment { return self.containerView ?: (id<UIFocusEnvironment>)self.owner; }
+- (NSArray<id<UIFocusEnvironment>> *)preferredFocusEnvironments { return @[]; }
+- (id<UIFocusItemContainer>)focusItemContainer { return nil; }
+- (void)setNeedsFocusUpdate { [(UIView *)self.owner setNeedsFocusUpdate]; }
+- (void)updateFocusIfNeeded { [(UIView *)self.owner updateFocusIfNeeded]; }
+- (BOOL)shouldUpdateFocusInContext:(UIFocusUpdateContext *)context { (void)context; return YES; }
+- (UIFocusEffect *)focusEffect { return nil; }
+- (UIFocusGroupPriority)focusGroupPriority { return self.focusable ? UIFocusGroupPriorityPrioritized : UIFocusGroupPriorityIgnored; }
+- (NSString *)focusGroupIdentifier { return [NSString stringWithFormat:@"bk.%u", self.surfaceId]; }
+- (void)didUpdateFocusInContext:(UIFocusUpdateContext *)context withAnimationCoordinator:(UIFocusAnimationCoordinator *)coordinator {
+    (void)coordinator;
+    BKIOSCanvasView *owner = self.owner;
+    if (!owner) return;
+    if (context.nextFocusedItem == self) {
+        [owner bkFocusDidMoveToNodeId:self.nodeId surfaceId:self.surfaceId focused:YES];
+    } else if (context.previouslyFocusedItem == self) {
+        [owner bkFocusDidMoveToNodeId:self.nodeId surfaceId:self.surfaceId focused:NO];
+    }
+}
 @end
 
 /// Where the content begins when the page stands at its top. The room a turning refresh control takes is not part of it: a

@@ -363,10 +363,15 @@
                 svc.lastAppliedDetent = wantDetent;
                 sheet.prefersGrabberVisible = showGrabber;
                 sheet.prefersScrollingExpandsWhenScrolledToEdge = scrollExpands;
+                sheet.prefersEdgeAttachedInCompactHeight = YES;
+                // Explicit page sizing: default flipped between iOS 17.4 (YES) and 18+ (NO).
+                sheet.prefersPageSizing = YES;
                 if (cfg && cfg->corner_radius_pt > 0.5f) {
                     sheet.preferredCornerRadius = cfg->corner_radius_pt;
                 }
-                if ((flags & BK_SHEET_UNDIMMED_MEDIUM) != 0u) {
+                BOOL hasMediumDetent = (flags & BK_SHEET_DETENT_MEDIUM) != 0u;
+                svc.bkLargestUndimmedMedium = ((flags & BK_SHEET_UNDIMMED_MEDIUM) != 0u) && hasMediumDetent;
+                if (svc.bkLargestUndimmedMedium) {
                     sheet.largestUndimmedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
                 }
             }
@@ -426,12 +431,14 @@
                     }
                 }
 #endif
-                BOOL isModalSheet = isFullScreen || ((flags & BK_SHEET_UNDIMMED_MEDIUM) == 0u);
+                svc.bkPresenterView = presenter.view;
+                BOOL isModalSheet = isFullScreen || !svc.bkLargestUndimmedMedium || svc.currentDetent > 1u;
                 if (isModalSheet && presenter.view && !presenter.view.accessibilityElementsHidden) {
                     svc.bkModalHiddenView = presenter.view;
                     presenter.view.accessibilityElementsHidden = YES;
                 }
                 [presenter presentViewController:sheetNav animated:anim completion:^{
+                    [svc updateModalAccessibilityForDetent];
                     if (isModalSheet) {
                         if (sheetNav.presentationController.containerView) {
                             sheetNav.presentationController.containerView.accessibilityViewIsModal = YES;
@@ -463,6 +470,7 @@
                 if (sheet.prefersScrollingExpandsWhenScrolledToEdge != scrollExpands) {
                     sheet.prefersScrollingExpandsWhenScrolledToEdge = scrollExpands;
                 }
+                if (sheet.prefersPageSizing != YES) sheet.prefersPageSizing = YES;
                 BOOL forceDetent = (flags & BK_SHEET_FORCE_DETENT) != 0u;
                 if (wantDetent != 0u && (forceDetent || wantDetent != svc.lastAppliedDetent)) {
                     svc.lastAppliedDetent = wantDetent;

@@ -109,6 +109,13 @@
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot || !win) return;
     float newScale = (float)(win.backingScaleFactor > 0.5 ? win.backingScaleFactor : 1.0);
+    // Never reallocate the swapchain while miniaturized (it would undo the 1x1 reclaim). Color-space-only
+    // changes carry the same scale and are already handled by the canvas view's own callback.
+    if (win.isMiniaturized) {
+        slot->backing_scale = newScale;
+        return;
+    }
+    if (fabsf(slot->backing_scale - newScale) < 0.001f) return;
     slot->backing_scale = newScale;
     if (slot->metal) {
         bk_metal_update_drawable_size(slot->metal, slot->width_pt, slot->height_pt, newScale, slot->canvas ? slot->canvas.bkInLiveResize : NO);
@@ -234,10 +241,12 @@ static void bk_begin_turn(void) {
 
 void bk_app_init(void) {
     if (g_app_initialized) return;
+    if (g_session_t0 <= 0.0) g_session_t0 = CACurrentMediaTime();
     g_app_initialized = YES;
     bk_metal_prepare();
     @autoreleasepool {
         [NSApplication sharedApplication];
+        [NSWindow setAllowsAutomaticWindowTabbing:NO];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         g_menu_target = [[BKMenuTarget alloc] init];
         g_app_delegate = [[BKAppDelegate alloc] init];
@@ -325,25 +334,46 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
     }
 
     @autoreleasepool {
+        BOOL isPanel = (style_mode == BK_WIN_FLOATING_PANEL || style_mode == BK_WIN_OVERLAY_HUD);
         NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                  NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
                                  NSWindowStyleMaskFullSizeContentView;
-        if (style_mode == BK_WIN_FLOATING_PANEL || style_mode == BK_WIN_OVERLAY_HUD) {
-            mask = NSWindowStyleMaskBorderless | NSWindowStyleMaskFullSizeContentView;
+        if (isPanel) {
+            // Non-activating panel: HUDs/utility panels must not activate the app or steal key focus.
+            mask = NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskFullSizeContentView;
         } else if (style_mode == BK_WIN_SETTINGS) {
             mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView;
             h_pt += (float)bk_settings_title_bar_height();
             slot->height_pt = h_pt;
         }
         NSRect frame = NSMakeRect(0, 0, w_pt, h_pt);
-        BKWindow *win = [[BKWindow alloc] initWithContentRect:frame
-                                                    styleMask:mask
-                                                      backing:NSBackingStoreBuffered
-                                                        defer:NO];
-        win.bkHandle = slot->handle;
+        NSWindow *win = nil;
+        if (isPanel) {
+            BKPanel *panel = [[BKPanel alloc] initWithContentRect:frame
+                                                       styleMask:mask
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+            panel.becomesKeyOnlyIfNeeded = YES;
+            panel.floatingPanel = YES;
+            panel.hidesOnDeactivate = NO;
+            panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                       NSWindowCollectionBehaviorFullScreenAuxiliary;
+            panel.bkHandle = slot->handle;
+            win = panel;
+        } else {
+            BKWindow *bkw = [[BKWindow alloc] initWithContentRect:frame
+                                                       styleMask:mask
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+            bkw.bkHandle = slot->handle;
+            win = bkw;
+        }
         win.titleVisibility = (style_mode == BK_WIN_SETTINGS) ? NSWindowTitleVisible : NSWindowTitleHidden;
         win.titlebarAppearsTransparent = (style_mode != BK_WIN_SETTINGS);
         win.releasedWhenClosed = NO;
+        // Custom 44pt unified titlebars draw under the full-size content view; AppKit tabbing
+        // would overlay a 44pt tab strip that we do not lay out.
+        win.tabbingMode = NSWindowTabbingModeDisallowed;
         if (style_mode == BK_WIN_STANDARD) {
             // Attach a lightweight per-window unified toolbar so macOS centers traffic lights at y=26
             // (matching Finder/Music) without cross-window toolbar identifier interference.
@@ -357,7 +387,6 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
             win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
         } else if (style_mode == BK_WIN_SETTINGS) {
             win.toolbarStyle = NSWindowToolbarStylePreference;
-            win.tabbingMode = NSWindowTabbingModeDisallowed;
             win.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace;
         }
         if (min_w_pt > 0 && min_h_pt > 0) {
@@ -386,7 +415,7 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
         win.delegate = del;
         objc_setAssociatedObject(win, "bk_delegate", del, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-        slot->window = win;
+        slot->window = (BKWindow *)win;
         slot->canvas = cv;
         slot->backing_scale = (float)(win.backingScaleFactor > 0.5 ? win.backingScaleFactor : 1.0);
         slot->metal = bk_metal_create(cv.metalLayer, NO);
@@ -395,13 +424,25 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
         }
 
         [win center];
-        // Cascade additional standard windows off the current key window so Cmd+N windows don't stack invisibly
+        // Cascade additional standard windows off the current key window so Cmd+N windows don't stack invisibly.
+        // cascadeTopLeftFromPoint: is stateless: it positions the window and returns the next start point.
         if (style_mode == BK_WIN_STANDARD) {
+            static NSPoint g_next_cascade_point = {0.0, 0.0};
+            static BOOL g_has_cascade_point = NO;
             NSWindow *kw = [NSApp keyWindow];
-            if (kw && kw != win && kw.isVisible) {
-                NSPoint topLeft = NSMakePoint(NSMinX(kw.frame), NSMaxY(kw.frame));
-                NSPoint next = [win cascadeTopLeftFromPoint:topLeft];
-                [win cascadeTopLeftFromPoint:next];
+            if (kw && kw != win && kw.isVisible && [kw isKindOfClass:[BKWindow class]] &&
+                (kw.styleMask & NSWindowStyleMaskTitled) != 0) {
+                NSPoint start = NSMakePoint(NSMinX(kw.frame), NSMaxY(kw.frame));
+                NSPoint afterStart = [win cascadeTopLeftFromPoint:start];
+                // Position the new window one cascade step from kw's top-left and retain the next point.
+                g_next_cascade_point = [win cascadeTopLeftFromPoint:afterStart];
+                g_has_cascade_point = YES;
+            } else if (g_has_cascade_point) {
+                g_next_cascade_point = [win cascadeTopLeftFromPoint:g_next_cascade_point];
+            } else {
+                // NSZeroPoint leaves the centered frame in place and returns the next cascade point.
+                g_next_cascade_point = [win cascadeTopLeftFromPoint:NSZeroPoint];
+                g_has_cascade_point = YES;
             }
         }
         // Hold the window offscreen until its very first Metal frame presents synchronously
@@ -479,7 +520,8 @@ void bk_window_set_visible(uint64_t handle, uint32_t visible) {
     if (!slot || !slot->window) return;
     if (visible) {
         slot->awaiting_first_present = NO;
-        if (slot->no_activate) {
+        BOOL isPanel = (slot->style_mode == BK_WIN_FLOATING_PANEL || slot->style_mode == BK_WIN_OVERLAY_HUD);
+        if (slot->no_activate || isPanel) {
             [slot->window orderFront:nil];
         } else {
             [slot->window makeKeyAndOrderFront:nil];

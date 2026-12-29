@@ -12,6 +12,32 @@
     tab.bkSplitHolder = nil;
 }
 
+/// Drives `setTabBarHidden:animated:` directly and re-asserts the target across an interactive
+/// pop/push transition (iOS 26 `hidesBottomBarWhenPushed` regressions [791287]/[805740]).
+- (void)applyTabBarHidden:(BOOL)hidden animated:(BOOL)animated {
+    self.wantTabBarHidden = hidden;
+    if (!_tabController) return;
+    id<UIViewControllerTransitionCoordinator> tc = [self activeNavController].transitionCoordinator;
+    if (@available(iOS 18.0, *)) {
+        UITabBarController *tbc = _tabController;
+        if (tbc.isTabBarHidden != hidden) {
+            [tbc setTabBarHidden:hidden animated:animated];
+        }
+        if (tc) {
+            [tc notifyWhenInteractionChangesUsingBlock:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                (void)ctx;
+                if (tbc.isTabBarHidden != hidden) [tbc setTabBarHidden:hidden animated:NO];
+            }];
+            [tc animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                (void)ctx;
+                if (tbc.isTabBarHidden != hidden) [tbc setTabBarHidden:hidden animated:NO];
+            }];
+        }
+    } else {
+        _tabController.tabBar.hidden = hidden;
+    }
+}
+
 - (void)syncWithConfig:(const BkHostedBarsConfig *)cfg
                 levels:(const BkHostedNavLevel *)levels levelCount:(size_t)levelCount
                buttons:(const BkHostedBarButton *)buttons buttonCount:(size_t)btnCount
@@ -262,23 +288,13 @@
                     tbc.selectedIndex = targetTab;
                 }
                 s.suppressTabEvent = NO;
+                [s reattachActiveSearchController];
+                [s applyTabBarHidden:s.wantTabBarHidden animated:NO];
             });
         }
 
         BOOL tabHidden = (cfg->tab_flags & BK_HTAB_HIDDEN) != 0u;
-        if (@available(iOS 18.0, *)) {
-            if (_tabController.isTabBarHidden != tabHidden) {
-                UITabBarController *tbc = _tabController;
-                BOOL anim = !bk_reduce_motion_enabled();
-                bk_after_frame(^{
-                    if (tbc.isTabBarHidden != tabHidden) {
-                        [tbc setTabBarHidden:tabHidden animated:anim];
-                    }
-                });
-            }
-        } else {
-            _tabController.tabBar.hidden = tabHidden;
-        }
+        [self applyTabBarHidden:tabHidden animated:!bk_reduce_motion_enabled()];
 
         // Sync iOS 26/27 bottomAccessory (mini player above tab bar / inline when minimized!)
 #if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
@@ -588,6 +604,7 @@
                                 [nav setViewControllers:pushVCs animated:NO];
                             }
                             s.suppressPopEvent = NO;
+                            [s reattachActiveSearchController];
                         });
                     } else {
                         UINavigationController *nav = activeNav;
@@ -606,6 +623,7 @@
                             }
                             [s reattachCanvasToActiveContainer];
                             s.suppressPopEvent = NO;
+                            [s reattachActiveSearchController];
                         });
                     }
                 } else if (levelCount < curN) {
@@ -624,12 +642,14 @@
                             if (!wantMulti) [s reattachCanvasToActiveContainer];
                         }
                         s.suppressPopEvent = NO;
+                        [s reattachActiveSearchController];
                     });
                 }
             }
         }
     }
 
+    [self reattachActiveSearchController];
     [self reattachCanvasToActiveContainer];
 }
 
@@ -844,6 +864,21 @@ static BOOL bk_nav_may_go_back(UINavigationController *nav) {
                     animated:(BOOL)animated {
     (void)animated;
     if (!_multiSurface) _navTransitioning = animated;
+    if (_tabController) {
+        BOOL hidden = self.wantTabBarHidden;
+        UITabBarController *tbc = _tabController;
+        id<UIViewControllerTransitionCoordinator> navTc = navigationController.transitionCoordinator;
+        if (@available(iOS 18.0, *)) {
+            if (navTc) {
+                [navTc notifyWhenInteractionChangesUsingBlock:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                    (void)ctx;
+                    if (tbc.isTabBarHidden != hidden) [tbc setTabBarHidden:hidden animated:NO];
+                }];
+            } else if (tbc.isTabBarHidden != hidden) {
+                [tbc setTabBarHidden:hidden animated:NO];
+            }
+        }
+    }
     [self pagesMovedIn:navigationController];
     [self redrawDroppedTilesOfPage:viewController];
     id<UIViewControllerTransitionCoordinator> tc = navigationController.transitionCoordinator;
@@ -891,6 +926,8 @@ static BOOL bk_nav_may_go_back(UINavigationController *nav) {
         _navTransitioning = NO;
         [self reattachCanvasToActiveContainer];
     }
+    [self applyTabBarHidden:self.wantTabBarHidden animated:NO];
+    [self reattachActiveSearchController];
     [self pagesMovedIn:navigationController];
     [self redrawDroppedTilesOfPage:viewController];
 }
@@ -930,6 +967,8 @@ static BOOL bk_nav_may_go_back(UINavigationController *nav) {
     }
     _currentSelectedTab = idx;
     [self reattachCanvasToActiveContainer];
+    [self reattachActiveSearchController];
+    [self applyTabBarHidden:self.wantTabBarHidden animated:NO];
     if (!_suppressTabEvent) {
         double now = CACurrentMediaTime();
         // Deduplicate shouldSelectTab + didSelectTab + didSelectViewController firing in the same tap

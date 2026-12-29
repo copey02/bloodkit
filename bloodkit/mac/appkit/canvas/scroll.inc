@@ -1,4 +1,83 @@
 // Hosted Native NSScrollView Synchronization & Polling
+/// Finds the scroll entry whose visible frame contains/intersects a canvas-space hosted rect.
+- (BKMacHostedScrollEntry *)scrollEntryContainingCanvasRect:(CGRect)r {
+    if (CGRectIsEmpty(r) || _hostedScrolls.count == 0) return nil;
+    CGPoint mid = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+    BKMacHostedScrollEntry *best = nil;
+    for (BKMacHostedScrollEntry *e in _hostedScrolls.allValues) {
+        if (!e.scrollView || e.scrollView.hidden) continue;
+        CGRect f = e.scrollView.frame;
+        if (!CGRectContainsPoint(f, mid) && !CGRectIntersectsRect(f, r)) continue;
+        if (!best || e.scrollView.bkZIndex >= best.scrollView.bkZIndex) best = e;
+    }
+    return best;
+}
+
+- (void)mountHostedViewsInDocViews {
+    if (_hostedScrolls.count == 0 && _hostedControls.count == 0 && _hostedTexts.count == 0) return;
+    // Controls
+    BOOL controlOrderDirty = NO;
+    for (BKMacHostedControlEntry *e in _hostedControls.allValues) {
+        BKMacHostedClipContainer *clip = e.clipView;
+        if (!clip) continue;
+        CGRect canvasClip = CGRectIsEmpty(e.lastClip) ? e.lastRect : e.lastClip;
+        BKMacHostedScrollEntry *entry = [self scrollEntryContainingCanvasRect:canvasClip];
+        if (entry && entry.docView) {
+            if (!entry.docView.wantsLayer) entry.docView.wantsLayer = YES;
+            if (clip.superview != entry.docView) {
+                clip.frame = [entry.docView convertRect:canvasClip fromView:self];
+                [entry.docView addSubview:clip];
+                controlOrderDirty = YES;
+            } else {
+                CGRect f = [entry.docView convertRect:canvasClip fromView:self];
+                if (!CGRectEqualToRect(clip.frame, f)) clip.frame = f;
+            }
+        } else if (self.controlHost) {
+            if (clip.superview != self.controlHost) {
+                clip.frame = canvasClip;
+                [self.controlHost addSubview:clip];
+                controlOrderDirty = YES;
+            } else if (!CGRectEqualToRect(clip.frame, canvasClip)) {
+                clip.frame = canvasClip;
+            }
+        }
+    }
+    if (controlOrderDirty) {
+        for (BKMacHostedScrollEntry *entry in _hostedScrolls.allValues) {
+            if (entry.docView.subviews.count > 1) {
+                [entry.docView sortSubviewsUsingFunction:bk_compare_mac_clip_views context:NULL];
+            }
+        }
+        if (self.controlHost.subviews.count > 1) {
+            [self.controlHost sortSubviewsUsingFunction:bk_compare_mac_clip_views context:NULL];
+        }
+    }
+    // Text fields
+    for (BKMacHostedTextEntry *e in _hostedTexts.allValues) {
+        BKMacHostedClipContainer *clip = e.clipView;
+        if (!clip) continue;
+        CGRect canvasClip = CGRectIsEmpty(e.lastClip) ? e.lastRect : e.lastClip;
+        BKMacHostedScrollEntry *entry = [self scrollEntryContainingCanvasRect:canvasClip];
+        if (entry && entry.docView) {
+            if (!entry.docView.wantsLayer) entry.docView.wantsLayer = YES;
+            if (clip.superview != entry.docView) {
+                clip.frame = [entry.docView convertRect:canvasClip fromView:self];
+                [entry.docView addSubview:clip];
+            } else {
+                CGRect f = [entry.docView convertRect:canvasClip fromView:self];
+                if (!CGRectEqualToRect(clip.frame, f)) clip.frame = f;
+            }
+        } else if (self.textHost) {
+            if (clip.superview != self.textHost) {
+                clip.frame = canvasClip;
+                [self.textHost addSubview:clip];
+            } else if (!CGRectEqualToRect(clip.frame, canvasClip)) {
+                clip.frame = canvasClip;
+            }
+        }
+    }
+}
+
 - (void)refreshEntryOffsets:(BKMacHostedScrollEntry *)entry {
     if (!entry || !entry.scrollView) return;
     NSPoint o = entry.scrollView.contentView.bounds.origin;
@@ -47,7 +126,6 @@
         // the 2D tiled body: emit a full wake (b=0) synchronously so the header never lags or freezes!
         _tileHitAxStale = NO;
         _tileSettleGen++;
-        _hostedMovedAt = now;
         BkWindowSlot *slot = bk_slot_get(self.bkHandle);
         if (slot) {
             BkEvent ev = {0};
@@ -101,7 +179,7 @@
             return;
         }
     }
-    _hostedMovedAt = now; // the scroller's knob, and what lies in the scroll view
+    // Hosted clips live inside docView and scroll with it; scrolling no longer needs a syncTx window.
     // A sheet or popover has no display link of its own: the window's canvas asks for its frames.
     BKCanvasView *main = _masterCanvas ?: self;
     main->_scrollDirty = YES;
@@ -351,7 +429,16 @@ static NSData *bk_copy_bytes_data(const void *ptr, size_t len) {
 
 /// A view of AppKit's is on screen with the next commit, a drawable up to three refreshes later. So while views move, the
 /// drawing goes out in their transaction, and for a moment longer: changing the way in the middle of a scroll costs frames.
-- (BOOL)hostedMovedLately { return CACurrentMediaTime() - _hostedMovedAt < 0.3; }
+/// During scroll, hosted clips are children of docView and move natively, so a scroll must never force syncTx.
+- (BOOL)hostedMovedLately {
+    double now = CACurrentMediaTime();
+    if (_scrollDirty || (_lastScrollChangeTime > 0.0 && now - _lastScrollChangeTime < 0.3)) return NO;
+    for (BKMacHostedScrollEntry *e in _hostedScrolls.allValues) {
+        if (e.isLiveScrolling) return NO;
+        if (e.lastChangeTime > 0.0 && now - e.lastChangeTime < 0.3) return NO;
+    }
+    return now - _hostedMovedAt < 0.3;
+}
 
 - (void)syncNativeScrollRegions:(const BkNativeScrollRegion *)regions count:(size_t)regionCount
                       occluders:(const BkTextOccluder *)occluders occluderCount:(size_t)occCount {
@@ -382,7 +469,6 @@ static NSData *bk_copy_bytes_data(const void *ptr, size_t len) {
     }
 
     [self beginSyncTransaction];
-    _hostedMovedAt = CACurrentMediaTime();
 
     BOOL orderDirty = NO;
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];

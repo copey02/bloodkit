@@ -59,6 +59,10 @@ pub fn ios_is_compact_for_size_class(win_w: f32, win_h: f32, size_class: u32) ->
 
 /// Realistic iPhone / iPad safe-area insets for macOS interactive preview & headless verification captures.
 pub fn ios_simulated_insets(win_w: f32, win_h: f32) -> EdgeInsets {
+    // Landscape iPhone: Dynamic Island side safe area + home indicator
+    if win_w > win_h && win_h < 500.0 {
+        return EdgeInsets.new(0.0, 62.0, 21.0, 62.0)
+    }
     if win_w < 700.0 {
         if win_h > 700.0 {
             EdgeInsets.new(59.0, 0.0, 34.0, 0.0)
@@ -132,6 +136,80 @@ pub fn ios_content_rect_for_edge(
     let w_raw = lay.win_w - lay.insets.left - lay.insets.right - extra_l - extra_r
     let h_raw = lay.win_h - top_y - bot_h
     Rect.new(x, top_y, if w_raw > 1.0 { w_raw } else { 1.0 }, if h_raw > 1.0 { h_raw } else { 1.0 })
+}
+
+/// Horizontal center of the safe content rect (handles asymmetric Duo / Split View / vertical-bar insets).
+pub fn ios_safe_center_x(lay: SafeAreaLayout) -> f32 {
+    lay.insets.left + (lay.win_w - lay.insets.left - lay.insets.right) * 0.5
+}
+
+/// Keeps a floating sheet/panel rect clear of active iPhone Duo fold / division bands.
+/// Chooses the largest free side (trailing preferred for a vertical band, above preferred for
+/// a horizontal laptop-pose band) and clamps inside the safe area with 16pt margins. Scrolling
+/// content is never displaced; only chrome/sheets use this.
+pub fn ios_region_fit(lay: SafeAreaLayout, divisions: [Rect], desired: Rect) -> Rect {
+    let x = desired.x
+    let y = desired.y
+    let w = desired.w
+    let h = desired.h
+    let margin: f32 = 16.0
+    for i in 0..divisions.len() {
+        let d = divisions[i]
+        if d.w <= 0.5 && d.h <= 0.5 { continue }
+        let overlaps = x < d.x + d.w && x + w > d.x && y < d.y + d.h && y + h > d.y
+        if !overlaps { continue }
+        if d.h > d.w {
+            // Vertical fold band: pick larger of left / right free regions (prefer trailing on tie)
+            let left_start = lay.insets.left + margin
+            let left_end = d.x - margin
+            let right_start = d.x + d.w + margin
+            let right_end = lay.win_w - lay.insets.right - margin
+            let left_w = if left_end > left_start { left_end - left_start } else { 0.0 }
+            let right_w = if right_end > right_start { right_end - right_start } else { 0.0 }
+            if right_w >= left_w && right_w > 1.0 {
+                if w > right_w { w = right_w }
+                x = right_start + (right_w - w) * 0.5
+            } else if left_w > 1.0 {
+                if w > left_w { w = left_w }
+                x = left_start + (left_w - w) * 0.5
+            } else {
+                let avail = lay.win_w - lay.insets.left - lay.insets.right - margin * 2.0
+                w = if avail > 1.0 { avail } else { 1.0 }
+                x = lay.insets.left + margin
+            }
+        } else {
+            // Horizontal fold band: prefer region above (laptop pose keyboard fills lower half)
+            let top_start = lay.insets.top + margin
+            let top_end = d.y - margin
+            let bot_start = d.y + d.h + margin
+            let bot_end = lay.win_h - lay.insets.bottom - margin
+            let top_h = if top_end > top_start { top_end - top_start } else { 0.0 }
+            let bot_h = if bot_end > bot_start { bot_end - bot_start } else { 0.0 }
+            // Prefer the region above a horizontal fold (laptop pose keyboard fills the lower half).
+            if top_h > 1.0 {
+                if h > top_h { h = top_h }
+                y = top_start + (top_h - h) * 0.5
+            } else if bot_h > 1.0 {
+                if h > bot_h { h = bot_h }
+                y = bot_start + (bot_h - h) * 0.5
+            } else {
+                let avail = lay.win_h - lay.insets.top - lay.insets.bottom - margin * 2.0
+                h = if avail > 1.0 { avail } else { 1.0 }
+                y = lay.insets.top + margin
+            }
+        }
+    }
+    let min_x = lay.insets.left + margin
+    let max_x = lay.win_w - lay.insets.right - margin
+    if w > max_x - min_x && max_x > min_x { w = max_x - min_x }
+    if x < min_x { x = min_x }
+    if x + w > max_x && max_x > min_x { x = max_x - w }
+    let min_y = lay.insets.top + margin
+    let max_y = lay.win_h - lay.insets.bottom - margin
+    if h > max_y - min_y && max_y > min_y { h = max_y - min_y }
+    if y < min_y { y = min_y }
+    if y + h > max_y && max_y > min_y { y = max_y - h }
+    Rect.new(x, y, if w > 1.0 { w } else { 1.0 }, if h > 1.0 { h } else { 1.0 })
 }
 
 /// Horizontal center X for iPhone Duo / Split View vertical side bars (`ios_side_tab_bar`, `ios_side_bar_buttons`).
@@ -398,6 +476,30 @@ pub fn ios_rubber_band(overshoot: f32, dim: f32) -> f32 {
     let d = if dim > 1.0 { dim } else { 1.0 }
     let res = (a * d * 0.55) / (d + 0.55 * a)
     if overshoot < 0.0 { -res } else { res }
+}
+
+/// Inverse of [[ios_rubber_band]]: given the displayed overshoot, returns raw finger travel
+/// so a drag that catches a mid-flight rubber band continues with zero jump.
+pub fn ios_rubber_band_inverse(shown: f32, dim: f32) -> f32 {
+    let d = if dim > 1.0 { dim } else { 1.0 }
+    let a = if shown < 0.0 { -shown } else { shown }
+    let capped = if a > d * 0.999999 { d * 0.999999 } else { a }
+    let raw = (1.0 / (1.0 - capped / d) - 1.0) * d / 0.55
+    if shown < 0.0 { -raw } else { raw }
+}
+
+/// Apple's momentum projection (`UIScrollView.DecelerationRateNormal = 0.998` -> 0.499 s travel).
+pub const IOS_DECELERATION_RATE_NORMAL: f64 = 0.998
+pub const IOS_DECELERATION_RATE_FAST: f64 = 0.99
+
+/// Projects a release velocity (`pt/s` or `progress/s`) over the deceleration time constant.
+/// `project(v, 0.998) = (v / 1000) * 0.998 / (1 - 0.998) ≈ v * 0.499 s`.
+pub fn ios_project_velocity(v: f64, rate: f64) -> f64 {
+    (v / 1000.0) * rate / (1.0 - rate)
+}
+
+pub fn ios_project_velocity_normal(v: f64) -> f64 {
+    ios_project_velocity(v, IOS_DECELERATION_RATE_NORMAL)
 }
 
 pub fn touch_scroll_begin(mut st: TouchScrollState, x: f32, y: f32, now_s: f64) {
@@ -1111,10 +1213,10 @@ pub fn swipe_row_move_at(
         trail_open + 28.0
     }
     let target: f32 = if raw > free_pos {
-        let r = free_pos + (raw - free_pos) * 0.28
+        let r = free_pos + ios_rubber_band(raw - free_pos, 320.0)
         if r > max_pos { max_pos } else { r }
     } else if raw < -free_neg {
-        let r = -free_neg + (raw + free_neg) * 0.28
+        let r = -free_neg - ios_rubber_band(-raw - free_neg, 320.0)
         if r < -max_neg { -max_neg } else { r }
     } else {
         raw
@@ -1186,7 +1288,8 @@ pub fn swipe_row_end_ex(
     let tgt = st.drag_target_x
     let v_raw = st.drag_velocity_x
     let v_cl = if v_raw > 1200.0 { 1200.0 } else if v_raw < -1200.0 { -1200.0 } else { v_raw }
-    let proj = tgt + v_cl * 0.14
+    // Apple `.normal` (0.998) momentum projection: 0.499 s of travel, not 0.14 s.
+    let proj = tgt + ios_project_velocity_normal(v_cl.to_f64()).to_f32()
     st.full_swipe_armed = false
     st.full_swipe_side = 0
     // Keep chasing the 66 ms delayed finger for 28 ms after release (carrying the row cleanly past -80 to -83.3 pt!),
@@ -1537,11 +1640,20 @@ pub fn sheet_drag_end(mut st: BottomSheetState, win_h: f32) -> u32 {
     if !st.dragging { return st.detent }
     st.dragging = false
     let cur = st.height_anim.value.to_f32()
-    let ratio = if win_h > 1.0 { cur / win_h } else { 0.0 }
     let vel_h = st.drag_velocity_h
-    let next_detent = if ratio < 0.28 || (vel_h < -650.0 && ratio < 0.65) {
+    // Momentum projection over Apple `.normal` (0.499 s) then nearest detent:
+    // a fast downward flick from Large closes, an upward flick from Medium reaches Large.
+    let projected = cur.to_f64() + ios_project_velocity_normal(vel_h.to_f64())
+    let closed_h: f64 = 0.0
+    let med_h = sheet_detent_height(SHEET_DETENT_MEDIUM, win_h).to_f64()
+    let large_h = sheet_detent_height(SHEET_DETENT_LARGE, win_h).to_f64()
+    let clamped = if projected < closed_h { closed_h } else if projected > large_h { large_h } else { projected }
+    let d_closed = (clamped - closed_h).abs()
+    let d_med = (clamped - med_h).abs()
+    let d_large = (clamped - large_h).abs()
+    let next_detent = if d_closed <= d_med && d_closed <= d_large {
         SHEET_DETENT_CLOSED
-    } else if ratio < 0.68 {
+    } else if d_med <= d_large {
         SHEET_DETENT_MEDIUM
     } else {
         SHEET_DETENT_LARGE
@@ -1712,7 +1824,7 @@ pub fn ios_nav_bar_ex(
         let t_pt = 17.0 * ios_chrome_type_scale(ctx, 1.2)
         let tsz = ctx_measure_text(mut ctx, title, t_pt, 600u32, false)
         let draw_w = if max_tw > 40.0 && tsz.w > max_tw { max_tw } else { tsz.w }
-        let tx = (lay.win_w - draw_w) * 0.5
+        let tx = ios_safe_center_x(lay) - draw_w * 0.5
         let ty = top_y + bar_h * 0.5 - tsz.h * 0.5
         let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, title, tx, ty, if max_tw > 40.0 { max_tw } else { 40.0 }, t_pt, 600u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
     } else if collapse > 0.52 {
@@ -1723,7 +1835,7 @@ pub fn ios_nav_bar_ex(
         let tsz = ctx_measure_text(mut ctx, title, 16.0, 700u32, false)
         let raw_pw = tsz.w + 34.0
         let pill_w = if raw_pw > max_pill_w && max_pill_w > 72.0 { max_pill_w } else { raw_pw }
-        let pr = Rect.new((lay.win_w - pill_w) * 0.5, top_y + 6.0, pill_w, 36.0)
+        let pr = Rect.new(ios_safe_center_x(lay) - pill_w * 0.5, top_y + 6.0, pill_w, 36.0)
         ctx_add_shadow(mut ctx, LAYER_GLASS_CHROME, pr, 18.0, 6.0, 1.5, Color.rgba(0.0, 0.0, 0.0, (if ctx.is_light_mode { 0.04 } else { 0.14 }) * alpha), false)
         ctx_add_liquid_glass(mut ctx, LAYER_GLASS_CHROME, pr, 18.0, color_with_alpha(bar_btn_tint, alpha), alpha, false)
         if collapse < 0.55 { ctx_push_decorative(mut ctx) }
@@ -1876,7 +1988,7 @@ pub fn ios_tab_bar(
     let pill_w: f32 = if n == 1u64 { bar_w - inner_pad * 2.0 } else { pill_w_raw * scale_x }
     let tab_step: f32 = if n > 1u64 { (bar_w - inner_pad * 2.0 - pill_w) / (n - 1u64).to_f32() } else { 0.0 }
 
-    let bar_x = (lay.win_w - bar_w) * 0.5
+    let bar_x = ios_safe_center_x(lay) - bar_w * 0.5
     let bar_y = ios_tab_bar_y(lay, bar_h)
     let bar_r = Rect.new(bar_x, bar_y, bar_w, bar_h)
     let bar_rad = bar_h * 0.5
@@ -2038,7 +2150,7 @@ pub fn ios_tab_bar_state(
     let pill_w_raw: f32 = step_raw + 8.0
     let ideal_w: f32 = inner_pad * 2.0 + pill_w_raw + (if n > 1u64 { (n - 1u64).to_f32() * step_raw } else { 0.0 })
     let bar_w: f32 = if ideal_w > avail_w { avail_w } else { ideal_w }
-    let bar_x = (lay.win_w - bar_w) * 0.5
+    let bar_x = ios_safe_center_x(lay) - bar_w * 0.5
     st.last_bar_x = bar_x + inner_pad + (if n > 1u64 { (bar_w - inner_pad * 2.0) / n.to_f32() * 0.5 } else { 0.0 })
     st.last_bar_w = if n > 1u64 { (bar_w - inner_pad * 2.0) * (n - 1u64).to_f32() / n.to_f32() } else { bar_w }
 
@@ -2099,7 +2211,7 @@ pub fn ios_tab_bar_with_search(
     let pill_w: f32 = if n == 1u64 { bar_w - inner_pad * 2.0 } else { pill_w_raw * scale_x }
     let tab_step: f32 = if n > 1u64 { (bar_w - inner_pad * 2.0 - pill_w) / (n - 1u64).to_f32() } else { 0.0 }
 
-    let start_x = (lay.win_w - (bar_w + gap + search_d)) * 0.5
+    let start_x = ios_safe_center_x(lay) - (bar_w + gap + search_d) * 0.5
     let bar_y = ios_tab_bar_y(lay, bar_h)
     let bar_r = Rect.new(start_x, bar_y, bar_w, bar_h)
     let bar_rad = bar_h * 0.5
@@ -3523,7 +3635,8 @@ pub fn ios_swipe_row_actions_ex(
 ) -> Rect needs { BkHost } {
     if ctx.is_ios_platform && !ctx.prefer_drawn_controls {
         if leading_actions.len() > 0u64 || trailing_actions.len() > 0u64 {
-            ios_register_hosted_swipe_row(mut ctx, row_id, r, leading_actions, trailing_actions, true, true)
+            // Full swipe is opt-in (low-level ios_swipe_row_ex(..., true, ...)); declarative rows require a tap.
+            ios_register_hosted_swipe_row(mut ctx, row_id, r, leading_actions, trailing_actions, false, false)
         }
         ctx.last_swiped_row_shifted = false
         return r
@@ -4355,18 +4468,29 @@ priv fn ios_bottom_sheet_begin_impl(
     ctx_add_hit(mut ctx, shr)
 
     let safe_w = lay.win_w - lay.insets.left - lay.insets.right
-    let sheet_w = if lay.is_compact { safe_w } else if safe_w < 540.0 { safe_w } else { 540.0 }
-    let sheet_x = lay.insets.left + (safe_w - sheet_w) * 0.5
+    let sheet_w_raw: f32 = if lay.is_compact { safe_w } else if safe_w < 540.0 { safe_w } else { 540.0 }
+    let sheet_x_raw = lay.insets.left + (safe_w - sheet_w_raw) * 0.5
     let kb_h = if lay.keyboard_height > 0.0 { lay.keyboard_height } else { 0.0 }
     let sheet_y_raw = lay.win_h - sh - kb_h
-    let sheet_y = if sheet_y_raw < lay.insets.top + 8.0 { lay.insets.top + 8.0 } else { sheet_y_raw }
+    let sheet_y_clamped = if sheet_y_raw < lay.insets.top + 8.0 { lay.insets.top + 8.0 } else { sheet_y_raw }
+    // Keep sheets/chrome clear of an active iPhone Duo fold band (scrolling content untouched).
+    let divisions: Vec<Rect> = if host_platform_kind() != PLATFORM_MACOS {
+        host_reserved_regions(ctx.handle, RESERVED_REGION_DIVISION)
+    } else {
+        Vec.new()
+    }
+    let fitted = ios_region_fit(lay, divisions.view_of(), Rect.new(sheet_x_raw, sheet_y_clamped, sheet_w_raw, sh))
+    let sheet_x = fitted.x
+    let sheet_w = fitted.w
+    let sheet_y = fitted.y
+    let fit_sh = fitted.h
     let content_bottom = lay.win_h - kb_h
     let vis_sh = if content_bottom > sheet_y { content_bottom - sheet_y } else { 0.0 }
     let sheet_r = Rect.new(sheet_x, sheet_y, sheet_w, (lay.win_h - sheet_y) + 32.0)
 
     // Native iOS 27 sheet material: solid grouped background at full height (`(242,242,247)` light / `(28,28,30)` dark)
     // so icons behind the form never bleed through as coloured blobs; Liquid Glass at medium height!
-    let h_ratio = if lay.win_h > 1.0 { sh / lay.win_h } else { 0.0 }
+    let h_ratio = if lay.win_h > 1.0 { fit_sh / lay.win_h } else { 0.0 }
     let solid_t: f32 = if !st.dragging && st.detent == SHEET_DETENT_LARGE {
         1.0
     } else if h_ratio >= 0.78 {
