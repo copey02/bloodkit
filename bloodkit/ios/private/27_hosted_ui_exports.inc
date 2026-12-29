@@ -586,7 +586,7 @@ static UIImage *bk_ios_decode_picture(NSString *path) {
 @end
 
 void bk_lightbox_show(uint64_t handle, const uint8_t *paths_buf, size_t paths_len, uint32_t index) {
-    BkWindowSlot *slot = bk_slot_get(handle);
+    BkWindowSlot *slot = bk_slot_get(handle ? handle : g_primary_handle);
     if (!slot || !slot->canvas) return;
     @autoreleasepool {
         NSArray<NSString *> *paths = bk_ios_lightbox_parse_paths(paths_buf, paths_len);

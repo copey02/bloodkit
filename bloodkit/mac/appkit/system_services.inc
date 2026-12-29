@@ -1074,8 +1074,25 @@ static CGImageRef bk_picture_decode_cgimage(NSString *path) {
 - (void)cancelOperation:(id)sender { (void)sender; [self bkClose]; }
 @end
 
+/// The window for something that names none: the key one, else the main one, else the front one. A panel or sheet leads
+/// to the window it belongs to.
+static BkWindowSlot *bk_front_slot(void) {
+    NSMutableArray<NSWindow *> *windows = [NSMutableArray array];
+    if (NSApp.keyWindow) [windows addObject:NSApp.keyWindow];
+    if (NSApp.mainWindow) [windows addObject:NSApp.mainWindow];
+    [windows addObjectsFromArray:NSApp.orderedWindows];
+    for (NSWindow *w in windows) {
+        NSWindow *top = w;
+        while (top.sheetParent ?: top.parentWindow) top = top.sheetParent ?: top.parentWindow;
+        for (int i = 0; i < BK_MAX_WINDOWS; i++) {
+            if (g_slots[i].in_use && !g_slots[i].is_headless && g_slots[i].window == top && top.visible) return &g_slots[i];
+        }
+    }
+    return bk_app_slot();
+}
+
 void bk_lightbox_show(uint64_t handle, const uint8_t *paths_buf, size_t paths_len, uint32_t index) {
-    BkWindowSlot *slot = bk_slot_get(handle);
+    BkWindowSlot *slot = handle ? bk_slot_get(handle) : bk_front_slot();
     if (!slot || !slot->window || slot->is_headless) return;
     @autoreleasepool {
         NSArray<NSString *> *paths = bk_lightbox_parse_paths(paths_buf, paths_len);

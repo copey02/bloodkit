@@ -734,6 +734,7 @@ void     bk_context_menu_show_from(uint64_t handle, float x_pt, float y_pt, floa
                                    const BkContextMenuItem *items, size_t item_count,
                                    const uint8_t *strings, size_t strings_len);
 // Picture viewer / lightbox: length-prefixed binary path list `[u32 count][u32 len][utf8]...` little-endian.
+// Handle 0 is the key window of the app, else its main or front one.
 void     bk_lightbox_show(uint64_t handle, const uint8_t *paths_buf, size_t paths_len, uint32_t index);
 // Dropped paths queued by native paste (iOS): NUL-separated UTF-8 buffer.
 uint32_t bk_dropped_paths_count(uint64_t handle);

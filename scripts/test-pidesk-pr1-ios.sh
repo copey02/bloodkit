@@ -582,7 +582,7 @@ static void test_lightbox(void) {
     pump(0.35);
     CHECK(top_controller(slot) != vc, "backdrop tap did not dismiss viewer");
     // Reopen at index 1, then Escape/Space key action closes.
-    bk_lightbox_show(win, (const uint8_t *)buf.bytes, buf.length, 1u);
+    bk_lightbox_show(0u, (const uint8_t *)buf.bytes, buf.length, 1u);  // the app's own window
     pump(0.3);
     UIViewController *vc2 = top_controller(slot);
     CHECK([NSStringFromClass(vc2.class) isEqualToString:@"BKIOSPictureViewerViewController"], "second lightbox missing");
