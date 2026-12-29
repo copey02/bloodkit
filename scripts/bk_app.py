@@ -10,6 +10,7 @@ bk.json, next to workspace.blood, names the app and what its bundle needs:
       "accent": "8B3DFF",
       "icon": "assets/App.icon",                  iOS: a PNG, or a layered .icon
       "display_name": "Notes",                    iOS: the name under the icon
+      "platforms": ["macos", "ios"],              what bk check, verify and upgrade look at. Both without it
       "ios": {
         "background_audio": true,
         "frameworks": ["MediaPlayer"],
@@ -25,6 +26,7 @@ Without a bk.json the settings come from scripts/run-mac.sh and scripts/run-ios.
                                                   the workspace IN: ROOT, or its copy
     bk_app.py kit ROOT                            the folder of the BloodKit that a Git dependency uses
     bk_app.py copy ROOT PLATFORM BLOODKIT_DIR     makes the private copy: its folder, and BloodKit's folder in it
+    bk_app.py platforms ROOT                      the platforms the app is for: macos, ios or both
     bk_app.py identity NAME BUNDLE_ID             whether a bk.json can have them
 
 A NUL ends each argument and folder: a folder's name can have a line break in it, and an argument can be empty.
@@ -105,6 +107,7 @@ IOS = dict(SHARED, background_audio=YES, frameworks=LIST, resources=LIST, entitl
 # A Mac build has no use for the icon and the display name.
 MAC = {key: SHARED[key] for key in ("app", "name", "bundle_id", "accent", "documents")}
 NEEDED = ("app", "name", "bundle_id")
+PLATFORMS = ("macos", "ios")
 # In the order of the arguments. The last four are only for iOS.
 FLAGS = (("app", "--app"), ("name", "--name"), ("display_name", "--display-name"), ("bundle_id", "--bundle-id"),
          ("accent", "--accent"), ("icon", "--icon"), ("entitlements", "--entitlements"), ("frameworks", "--framework"),
@@ -295,7 +298,8 @@ def no_double(pairs):
     return found
 
 
-def read_bk_json(root, platform, paths=True):
+def load_bk_json(root):
+    """The object in bk.json, and the platforms it is for. Those are no setting of a build, so they are not in the object."""
     try:
         with open(os.path.join(root, "bk.json"), encoding="utf-8") as f:
             whole = json.load(f, object_pairs_hook=no_double)
@@ -303,6 +307,20 @@ def read_bk_json(root, platform, paths=True):
         raise Stop("bk.json can't be read: %s" % error)
     if not isinstance(whole, dict):
         raise Stop("bk.json: it must be an object, { ... }")
+    named = whole.pop("platforms", list(PLATFORMS))
+    if (not isinstance(named, list) or not named or not all(isinstance(p, str) and p in PLATFORMS for p in named)
+            or len(set(named)) != len(named)):
+        raise Stop('bk.json: "platforms" must be a list with "macos", "ios" or both, each once, not %s' % json.dumps(named))
+    return whole, tuple(p for p in PLATFORMS if p in named)
+
+
+def platforms(root):
+    """What the app is for. bk check, verify and upgrade leave out what only another platform needs."""
+    return load_bk_json(root)[1] if os.path.lexists(os.path.join(root, "bk.json")) else PLATFORMS
+
+
+def read_bk_json(root, platform, paths=True):
+    whole, _ = load_bk_json(root)
     sections = {}
     for name, allowed in (("ios", IOS), ("mac", MAC)):
         sections[name] = whole.pop(name, {})
@@ -583,6 +601,8 @@ def main():
     elif command == "kit" and len(args) == 1:
         workspace = Workspace(args[0])
         answer([workspace.kit_source])
+    elif command == "platforms" and len(args) == 1:
+        answer(platforms(args[0]))
     elif command == "identity" and len(args) == 2:
         check_text('"name"', args[0])
         check_text('"bundle_id"', args[1])

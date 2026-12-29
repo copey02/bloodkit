@@ -179,7 +179,8 @@ Usage: bk check [--json] [--sweep] [--headless] [--mac] [--ios] [--all]
   --headless   the default, opens no window: blood check, blood test, the native code with clang for all three
                SDKs with warnings as errors, and whether the compiled shaders belong to their source. In the
                BloodKit repository also whether text wraps as in TextKit, and whether the native code uses an
-               Apple API that the privacy manifest doesn't declare
+               Apple API that the privacy manifest doesn't declare. With "platforms": ["macos"] in an app's bk.json
+               the native code for iOS is skipped, and no iOS SDK is needed; with ["ios"], that for the Mac
   --mac        all scripts/test-mac-*.sh suites in background windows, including the player pixel test if
                cua-driver is installed
   --ios        the iOS build cache and iPhone tests that run on this Mac without a simulator
@@ -202,7 +203,18 @@ runs them with lock protection and an ok-only cache, and prints a compact verdic
 Exit codes: 0 pass, 1 findings, 2 usage, 3 compile/infra, 75 busy, 124 budget exceeded.
 EOF
         warmup) echo "Usage: bk warmup [--no-sim] [--json]" ;;
-        upgrade) echo "Usage: bk upgrade [--from SDK] [--app DIR] [--dry-run] [--keep-local [PATH]] [--json]" ;;
+        upgrade) cat <<'EOF' ;;
+Usage: bk upgrade [--from SDK] [--app DIR] [--dry-run] [--keep-local [PATH]] [--take-upstream [PATH]] [--json]
+       bk upgrade --continue | --abort
+Merges a newer BloodKit into the app's copy, runs 'bk check', and takes everything back if that fails.
+  --dry-run               say what would change, merge and conflict, and write nothing
+  --keep-local [PATH]     keep your version of PATH, now and in later upgrades (every changed file without PATH)
+  --take-upstream [PATH]  where the merge of PATH conflicts, take BloodKit's version (every conflict without PATH)
+If you and BloodKit changed the same lines, the upgrade stops with <<<<<<< local and >>>>>>> upstream in those files.
+Edit them, then run --continue: it checks the app and finishes, and later upgrades go on merging those files.
+--abort brings back every file as it was before the upgrade.
+Exit codes: 0 done, 1 conflicts, 2 it can't run, 3 'bk check' failed, 75 another upgrade is running.
+EOF
         ship) echo "Usage: bk ship mac|ios [--distribution developer-id|app-store] [--dry-run] [--json]" ;;
         scorecard) echo "Usage: bk scorecard [--app DIR] [--contract DIR] [--brief] [--json]" ;;
         doctor) echo "Usage: bk doctor [--fix] [--offline] [--json]"
@@ -633,11 +645,16 @@ cmd_version() {
 
 # --- bk check ---
 
-TMP="" ; PASSED=0 ; FAILED=""
+TMP="" ; PASSED=0 ; FAILED="" ; SKIPPED=0
 
 step() {  # step <name> <command...>
     if [[ -n "${BK_CAPTURE:-}" ]]; then echo "BK_STAGE $1"; fi
     if "${@:2}"; then PASSED=$((PASSED + 1)); echo "PASS  $1"; else FAILED="$FAILED  $1"$'\n'; echo "FAIL  $1"; fi
+}
+
+skip() {  # skip <name> <why>
+    if [[ -n "${BK_CAPTURE:-}" ]]; then echo "BK_STAGE $1"; fi
+    SKIPPED=$((SKIPPED + 1)); echo "SKIP  $1 ($2)"
 }
 
 clang_check() {  # clang_check <sdk> <oldest system> <host file>
@@ -668,11 +685,17 @@ check_shaders() {
 }
 
 check_headless() {
-    local mac sim ios example
+    local mac="" sim="" ios="" example only
+    ask_bk_app platforms "$ROOT" || exit 1
+    only=" ${ANSWER[*]} "
     # clang goes on beside blood. Two bloods in one workspace can't.
-    clang_check macosx -mmacosx-version-min=14.0 mac/bloodkit_appkit.m > "$TMP/mac.log" 2>&1 & mac=$!
-    clang_check iphonesimulator -mios-simulator-version-min=17.4 ios/bloodkit_uikit.m > "$TMP/sim.log" 2>&1 & sim=$!
-    clang_check iphoneos -miphoneos-version-min=17.4 ios/bloodkit_uikit.m > "$TMP/ios.log" 2>&1 & ios=$!
+    if [[ "$only" == *" macos "* ]]; then
+        clang_check macosx -mmacosx-version-min=14.0 mac/bloodkit_appkit.m > "$TMP/mac.log" 2>&1 & mac=$!
+    fi
+    if [[ "$only" == *" ios "* ]]; then  # another app needs no iOS SDK, or may have an older one
+        clang_check iphonesimulator -mios-simulator-version-min=17.4 ios/bloodkit_uikit.m > "$TMP/sim.log" 2>&1 & sim=$!
+        clang_check iphoneos -miphoneos-version-min=17.4 ios/bloodkit_uikit.m > "$TMP/ios.log" 2>&1 & ios=$!
+    fi
     step "blood check --all-errors" blood_check
     if [[ "$IS_REPO" -eq 1 ]]; then
         step "blood test" blood_test bloodkit
@@ -690,9 +713,10 @@ check_headless() {
             step "blood test $example" blood_test "$example"
         done
     fi
-    step "native code, macosx" clang_result "$mac" mac
-    step "native code, iphonesimulator" clang_result "$sim" sim
-    step "native code, iphoneos" clang_result "$ios" ios
+    only="\"platforms\" in bk.json: ${only:1:${#only}-2}"
+    if [[ -n "$mac" ]]; then step "native code, macosx" clang_result "$mac" mac; else skip "native code, macosx" "$only"; fi
+    if [[ -n "$sim" ]]; then step "native code, iphonesimulator" clang_result "$sim" sim; else skip "native code, iphonesimulator" "$only"; fi
+    if [[ -n "$ios" ]]; then step "native code, iphoneos" clang_result "$ios" ios; else skip "native code, iphoneos" "$only"; fi
     step "compiled shaders" check_shaders
     if [[ "$IS_REPO" -eq 1 ]]; then
         run_script test-text-wrapping.sh
@@ -757,7 +781,7 @@ cmd_check() {
         run_script test-together.sh --ios
     fi
     if [[ -n "$FAILED" ]]; then printf 'bk check: %d passed. Failed:\n%s' "$PASSED" "$FAILED"; exit 1; fi
-    echo "bk check: all $PASSED passed."
+    if [[ "$SKIPPED" -gt 0 ]]; then echo "bk check: all $PASSED passed, $SKIPPED skipped."; else echo "bk check: all $PASSED passed."; fi
 }
 
 # --- Which command ---
@@ -819,6 +843,10 @@ case "$CMD" in
         if [[ "$CMD" == scorecard ]]; then tool=grade_app; fi
         if find_workspace; then export BK_COMMAND_ROOT="$ROOT"; fi
         if [[ "$CMD" == warmup || "$CMD" == ship ]]; then cd "${ROOT:-$BK_HOME}"; fi
+        # An upgrade that waits for its conflicts goes on with the script that began it: this app's own may be in conflict
+        if [[ "$CMD" == upgrade && -f "$ROOT/.bk-upgrade-state.json" && -f "$ROOT/build/.upgrade/txn/tools/bk_upgrade.py" ]]; then
+            exec /usr/bin/python3 -B "$ROOT/build/.upgrade/txn/tools/bk_upgrade.py" "$@"
+        fi
         exec /usr/bin/python3 -B "$BK_HOME/scripts/$tool.py" "$@" ;;
     shaders|version) [[ $# -eq 0 ]] || misuse "it takes no arguments, but got '$1'." "$CMD"; "cmd_$CMD" ;;
     *) "cmd_$CMD" "$@" ;;

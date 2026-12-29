@@ -625,12 +625,15 @@ pub fn bk_app_work(worker_box: u64) {
 | `background_audio` | `ios` | `true` declares the audio background mode |
 | `frameworks`, `resources` | `ios` | More Apple frameworks to link, and files or folders to put next to the program |
 | `entitlements` | `ios` | A property list to sign with |
+| `platforms` | top | `["macos"]`, `["ios"]` or both, as without it: what `bk check`, `bk verify` and `bk upgrade` look at. A Mac-only app needs no iOS SDK for them |
 
 - `ios` and `mac` win over the settings at the top, so one workspace can have a different app for each.
 - Options win over `bk.json`. `--framework` and `--resource` add to its lists. `--app` with another app, or `--entry`, starts without its settings.
 - `./bin/bk new <Name> <bundle-id> <dir> --accent RRGGBB[,DARK_RRGGBB] --background-audio` writes `accent` and `background_audio` for you.
 - Paths are relative to `bk.json`. `app` has to be in the workspace; the others can lead out of it. A missing file, an unknown setting or a wrong type stops the build.
 - An app without `bk.json` takes its settings from `scripts/run-mac.sh` and `scripts/run-ios.sh`. With one, those scripts are not read.
+
+**Upgrading BloodKit:** `./bin/bk upgrade --from ../bloodkit` merges a newer BloodKit into the app's copy, runs `bk check`, and takes everything back if that fails. Where you and BloodKit changed the same lines, it stops with `<<<<<<< local` and `>>>>>>> upstream` in those files. Edit them, then run `./bin/bk upgrade --continue`; later upgrades go on merging those files. `./bin/bk upgrade --abort` brings back every file as it was. `--keep-local PATH` keeps your version now and later, and `--take-upstream PATH` takes BloodKit's where they conflict.
 
 **Trying a BloodKit change:** `./bin/bk dev ios --bloodkit ../bloodkit` builds the app with the BloodKit clone in that folder. `run`, `look` and `build` take it too, `archive` refuses it. The build happens in a copy under `build/`, so `package.blood` and `package.lock` stay as they are.
 
