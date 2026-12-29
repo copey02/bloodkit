@@ -4,7 +4,7 @@
 // NSSearchField / NSTextField, and Native NSPopover Sub-Surfaces
 // ----------------------------------------------------------------------------
 
-@interface BKMacHostedClipContainer : NSView {
+@interface BKMacHostedClipContainer : BKFlippedView {
     CAShapeLayer *_bkMask;
     CGPathRef _bkMaskPath;
     CAGradientLayer *_bkFade;
@@ -30,7 +30,6 @@
     if (self) self.accessibilityElement = NO;
     return self;
 }
-- (BOOL)isFlipped { return YES; }
 - (BOOL)isAccessibilityElement { return NO; }
 - (NSAccessibilityRole)accessibilityRole { return NSAccessibilityGroupRole; }
 - (NSView *)hitTest:(NSPoint)point {
@@ -101,7 +100,6 @@
     if (self) self.accessibilityElement = NO;
     return self;
 }
-- (BOOL)isFlipped { return YES; }
 - (BOOL)isAccessibilityElement { return NO; }
 - (NSAccessibilityRole)accessibilityRole { return NSAccessibilityGroupRole; }
 - (NSView *)hitTest:(NSPoint)point {
@@ -121,7 +119,6 @@
     if (self) self.accessibilityElement = NO;
     return self;
 }
-- (BOOL)isFlipped { return YES; }
 - (BOOL)isAccessibilityElement { return NO; }
 - (NSAccessibilityRole)accessibilityRole { return NSAccessibilityGroupRole; }
 - (NSView *)hitTest:(NSPoint)point {
@@ -305,8 +302,8 @@ void bk_row_button_size(const uint8_t *label, size_t label_len, const uint8_t *s
     static NSButton *btn = nil;
     static NSMutableDictionary<NSString *, NSValue *> *known = nil;
     @autoreleasepool {
-        NSString *title = [[NSString alloc] initWithBytes:label length:label_len encoding:NSUTF8StringEncoding] ?: @"";
-        NSString *sym = [[NSString alloc] initWithBytes:symbol length:symbol_len encoding:NSUTF8StringEncoding] ?: @"";
+        NSString *title = bk_utf8(label, label_len);
+        NSString *sym = bk_utf8(symbol, symbol_len);
         NSString *key = [NSString stringWithFormat:@"%@\t%@", title, sym];
         NSValue *v = known[key];
         if (!v) {
@@ -674,7 +671,7 @@ static NSComparisonResult bk_compare_mac_clip_views(__kindof NSView *a, __kindof
 
 /// Lies over the page and keeps its clicks. A view that ignores a click hands it to the canvas, which would press what is
 /// behind. Scrolling still goes on to the page.
-@interface BKMacOverPageView : NSView
+@interface BKMacOverPageView : BKFlippedView
 @end
 
 @implementation BKMacOverPageView

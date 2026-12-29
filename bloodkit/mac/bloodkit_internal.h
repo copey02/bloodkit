@@ -14,6 +14,17 @@
 #import <CoreGraphics/CoreGraphics.h>
 #include "bloodkit_abi.h"
 
+// UTF-8 bytes as an NSString; empty or invalid input becomes @"".
+static inline NSString *bk_utf8(const uint8_t *bytes, uint32_t len) {
+    if (!bytes || len == 0u) return @"";
+    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static inline NSString *bk_utf8_slice(const uint8_t *bytes, size_t len, uint32_t off, uint32_t slen) {
+    if (!bytes || slen == 0u || (size_t)off + (size_t)slen > len) return @"";
+    return bk_utf8(bytes + off, slen);
+}
+
 #define BK_EVENT_RING_CAP 512
 #define BK_EVENT_TEXT_RECENT 1024
 #define BK_MAX_WINDOWS    16
@@ -139,19 +150,26 @@ typedef struct BkWindowSlot {
 
 #else
 
-@interface BKMaterialHostView : NSView
+@interface BKFlippedView : NSView
 @end
 
-@interface BKMacScrollHostView : NSView
+static inline NSString *bk_timer_key(uint64_t handle, uint32_t timer_id) {
+    return [NSString stringWithFormat:@"%llu:%u", (unsigned long long)handle, timer_id];
+}
+
+@interface BKMaterialHostView : BKFlippedView
 @end
 
-@interface BKMacControlHostView : NSView
+@interface BKMacScrollHostView : BKFlippedView
 @end
 
-@interface BKMacTextHostView : NSView
+@interface BKMacControlHostView : BKFlippedView
 @end
 
-@interface BKCanvasView : NSView <NSTextInputClient>
+@interface BKMacTextHostView : BKFlippedView
+@end
+
+@interface BKCanvasView : BKFlippedView <NSTextInputClient>
 @property (nonatomic, assign) uint64_t bkHandle;
 @property (nonatomic, assign) uint32_t bkSurfaceId;
 @property (nonatomic, strong) CALayer *rootLayer;

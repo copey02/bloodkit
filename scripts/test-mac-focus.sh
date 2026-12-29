@@ -14,23 +14,13 @@
 #   (11) Control+Down is for a list that has the keyboard, and a page down without one
 # The test never comes to the front and never touches the clipboard.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOODKIT_DIR="$ROOT/bloodkit"
-TMP_DIR="$(mktemp -d /tmp/bk_focus_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_focus_mac
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
-#import <Cocoa/Cocoa.h>
 #import <objc/runtime.h>
-#include "bloodkit_abi.h"
-
-#define CHECK(cond, fmt, ...) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "FOCUS_MAC_FAIL line %d: %s\n", __LINE__, [NSString stringWithFormat:@fmt, ##__VA_ARGS__].UTF8String); \
-        exit(1); \
-    } \
-} while (0)
+#define BK_HARNESS_FAIL_PREFIX "FOCUS_MAC_FAIL"
+#include "mac_harness.h"
 #define PASS(msg) fprintf(stderr, "PASS: %s\n", msg)
 
 enum { ONE = 1, TWO, PASSWORD, AREA, FAR, INSP, FIELDS }; // ids; FAR lies below the window, INSP in the inspector
@@ -371,20 +361,8 @@ int main(void) {
 EOF
 
 echo "[test-mac-focus] Compiling native macOS host + test harness (-Werror)..."
-clang -x objective-c -fobjc-arc -fmodules -O2 -Wall -Wextra -Werror \
-    -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations -Wno-c23-extensions \
-    -I "$BLOODKIT_DIR/mac" \
-    "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_metal.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_net.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
-    "$TMP_DIR/harness.m" \
-    -framework Cocoa -framework Metal -framework IOSurface -framework QuartzCore \
-    -framework CoreGraphics -framework CoreText -framework ImageIO \
-    -framework AVFoundation -framework CoreMedia -framework CoreVideo \
-    -framework AudioToolbox -framework UserNotifications -framework LocalAuthentication \
-    -framework UniformTypeIdentifiers -framework Security \
-    -o "$TMP_DIR/focus_test"
+mac_host_compile "$TMP_DIR/focus_test" "$TMP_DIR/harness.m" \
+    -fmodules -O2 -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations
 
 echo "[test-mac-focus] Running live macOS test..."
 OUT="$("$TMP_DIR/focus_test" 2>&1 || true)"

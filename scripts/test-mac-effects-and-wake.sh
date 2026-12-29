@@ -6,20 +6,15 @@ set -euo pipefail
 # 2. Thread-safe background-to-UI wake messages (bk_post_user_message from a real background GCD queue waking poll_events_wait)
 # 3. Hiding and showing the app reaches every window once, and losing or gaining focus sends no lifecycle event
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-TMPDIR_WORK="$(mktemp -d /tmp/bk_effects_wake.XXXXXX)"
-trap 'rm -rf "$TMPDIR_WORK"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_effects_wake
 
-HARNESS="$TMPDIR_WORK/test_effects_wake.m"
-BIN="$TMPDIR_WORK/test_effects_wake"
+HARNESS="$TMP_DIR/test_effects_wake.m"
+BIN="$TMP_DIR/test_effects_wake"
 
 cat > "$HARNESS" <<'EOF'
-#import <Cocoa/Cocoa.h>
-#import <QuartzCore/QuartzCore.h>
 #import <dispatch/dispatch.h>
-#import <stdio.h>
-#import <string.h>
-#import "bloodkit/mac/bloodkit_abi.h"
+#include "mac_harness.h"
 
 int main(void) {
     @autoreleasepool {
@@ -208,15 +203,6 @@ int main(void) {
 }
 EOF
 
-SDK="$(xcrun --sdk macosx --show-sdk-path)"
-xcrun clang -fobjc-arc -isysroot "$SDK" -mmacosx-version-min=15.0 \
-    -Wall -Wextra -Werror -Wno-c23-extensions \
-    -I"$ROOT" \
-    "$HARNESS" "$ROOT/bloodkit/mac/bloodkit_appkit.m" "$ROOT/bloodkit/mac/bloodkit_metal.m" \
-    -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText \
-    -framework IOSurface -framework ImageIO -framework UniformTypeIdentifiers -framework Security \
-    -framework UserNotifications -framework LocalAuthentication -framework AVFoundation \
-    -framework CoreMedia -framework MediaPlayer \
-    -o "$BIN"
+mac_host_compile "$BIN" "$HARNESS" -mmacosx-version-min=15.0
 
 "$BIN"

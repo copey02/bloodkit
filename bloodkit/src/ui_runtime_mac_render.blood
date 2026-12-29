@@ -758,50 +758,6 @@ priv fn ui_mac_draw_form_sections(
     moving || drawn_spinner
 }
 
-@overflow(wrap)
-priv fn ui_color_hash_u64(c: Color) -> u64 {
-    let r = (c.r * 255.0).to_i64().to_u64() & 255u64
-    let g = (c.g * 255.0).to_i64().to_u64() & 255u64
-    let b = (c.b * 255.0).to_i64().to_u64() & 255u64
-    let a = (c.a * 255.0).to_i64().to_u64() & 255u64
-    r | (g << 8u64) | (b << 16u64) | (a << 24u64)
-}
-
-@overflow(wrap)
-priv fn ui_tile_content_gen(
-    state_gen: u64,
-    is_light: bool,
-    is_active: u32,
-    high_contrast: u32,
-    dt_scale: f32,
-    width_pt: f32,
-    total_rows: u64,
-    accent: Color,
-    sel_bg: Color,
-    extra_hash: u32
-) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    h = (h ^ state_gen) * 1099511628211u64
-    let flags: u64 = (if is_light { 1u64 } else { 0u64 }) | (is_active.to_u64() << 1u64) | (high_contrast.to_u64() << 2u64)
-    h = (h ^ flags) * 1099511628211u64
-    h = (h ^ (dt_scale * 100.0).to_i64().to_u64()) * 1099511628211u64
-    h = (h ^ (width_pt * 10.0).to_i64().to_u64()) * 1099511628211u64
-    h = (h ^ total_rows) * 1099511628211u64
-    h = (h ^ ui_color_hash_u64(accent)) * 1099511628211u64
-    h = (h ^ ui_color_hash_u64(sel_bg)) * 1099511628211u64
-    h = (h ^ extra_hash.to_u64()) * 1099511628211u64
-    if h == 0u64 { 1u64 } else { h }
-}
-
-/// Tiles drawn with the rows at another place or size no longer fit: on iPhone both follow the bars and
-/// the text size, which settle after a list has first been drawn.
-@overflow(wrap)
-pub fn ui_tile_gen_for_rows(gen: u64, at: f64, size: f32) -> u64 {
-    let h = (gen ^ (at * 8.0).to_i64().to_u64()) * 1099511628211u64
-    h = (h ^ (size * 100.0).to_i64().to_u64()) * 1099511628211u64
-    if h == 0u64 { 1u64 } else { h }
-}
-
 priv fn ui_row_ax_label(title: str, subtitle: str, value: str) -> str {
     let out = title.clone()
     if subtitle.len() > 0u64 {
@@ -983,17 +939,6 @@ priv fn ui_mac_reorder_to_bottom(mut rt: UiWindowRuntime, col: UiCollectionPlan)
     if col.reorderable && col.sections.len() > 0u64 && n > 0u64 { rt.reorder_areas[n - 1u64].place.end_y = 1.0e12 }
 }
 
-/// What EV_ROW_REORDERED says. The Mac names the slot between rows a row goes to, iOS the row's new index.
-pub fn ui_take_row_move(mut inp: UiFrameInputs, ev: Event, to_is_slot: bool) {
-    inp.reorder_col_hash = ev.a
-    inp.reorder_section_hash = ev.text_off
-    inp.reorder_row_hash = ev.text_len
-    inp.reorder_is_single_row = (ev.mods & 1u32) != 0u32
-    inp.reorder_from = ev.b.to_u64()
-    inp.reorder_to = ev.c.to_u64()
-    inp.reorder_dest_is_slot = to_is_slot
-}
-
 priv fn ui_forget_mac_drag(mut rt: UiWindowRuntime) {
     rt.reorder_drag_col = ""
     rt.reorder_drag_scroll = 0u32
@@ -1124,32 +1069,6 @@ priv fn ui_sync_mac_reorder(mut rt: UiWindowRuntime, win_handle: u64) needs { Bk
             found.view_of(), rt.reorder_picked.view_of())
     }
     if !rt.reorder_drag_on { ui_forget_mac_drag(mut rt) }
-}
-
-/// Hands the page's movable rows to UIKit, which lifts, drags and drops them, and to VoiceOver.
-priv fn ui_sync_ios_reorder_rows(mut rt: UiWindowRuntime, mut ctx: RenderContext) needs { BkHost } {
-    if rt.ios_reorder_rows.len() == 0u64 && !rt.reorder_had_native { return }
-    ctx_flush_native_scroll_for_tiles(mut ctx)
-    BkHost.native_reorder_sync(ctx.handle, rt.ios_reorder_rows.view_of())
-    rt.reorder_had_native = true // a page beside this one may have had some
-    rt.ios_reorder_rows.clear()
-}
-
-priv fn ui_ios_note_reorder_row(mut rt: UiWindowRuntime, ctx: RenderContext, lay: SafeAreaLayout, col: UiCollectionPlan, li: u64, sec: UiSectionListPlan, ri: u64, r: Rect) {
-    if !col.reorderable { return }
-    let flags: u32 = (if ctx.is_light_mode { REORDER_ROW_LIGHT_MODE } else { 0u32 })
-        | (if col.reorder_edit_mode { REORDER_ROW_EDIT_MODE } else { 0u32 }) | (if rt.scrolls[li].varies { REORDER_ROW_VARIED } else { 0u32 })
-    rt.ios_reorder_rows.push(NativeReorderRowC {
-        row_id: fnv1a_u32(sec.rows[ri].full_id),
-        col_id_hash: fnv1a_u32(col.id),
-        row_index: (sec.first_visible + ri).to_u32(),
-        total_rows: sec.total_count.to_u32(),
-        flags,
-        z_index: 20,
-        x: r.x, y: r.y, w: r.w, h: r.h,
-        clip_x: 0.0, clip_y: 0.0, clip_w: lay.win_w, clip_h: lay.win_h,
-        section_hash: fnv1a_u32(sec.id), pad1: 0u32,
-    })
 }
 
 /// How wide each column of a table is in `avail_w` points, and all of them together. The first one takes what is left
@@ -1584,23 +1503,6 @@ priv fn ui_mac_draw_rows(
     ui_mac_draw_picked_rows(mut rt, mut ctx, col, places.view_of(), area, content_y, no_names.view_of(), no_widths.view_of(), 0.0)
     ctx_pop_clip(mut ctx)
     at is .None && ui_mac_is_moving(rt.scrolls[sc_idx].mac_y)
-}
-
-/// The key (see `ui_key`) of the first text field with this id in the app's words, "" without one.
-priv fn ui_field_key(sections: [UiFormSectionPlan], id: str) -> str {
-    for si in 0..sections.len() {
-        for ci in 0..sections[si].controls.len() {
-            let c = sections[si].controls[ci]
-            if (c.kind == UI_CTRL_TEXT_FIELD || c.kind == UI_CTRL_TEXT_AREA) && ui_key_id(c.id) == id { return c.id.clone() }
-        }
-    }
-    ""
-}
-
-/// The same on a page.
-priv fn ui_page_field_key(page: UiPagePlan, id: str) -> str {
-    for b in page.blocks { if b.kind == UI_BLOCK_FORM { return ui_field_key(page.form_sections.view_of(), id) } }
-    ""
 }
 
 /// The field that `fx.focus_field` means on the Mac, where several can have the id: the one in the sheet or the cover, which
@@ -2044,43 +1946,6 @@ priv fn ui_mac_draw_sheet(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: 
         if previous != rt.sheet_surface { rt.pending_discard_req = 0u32 }
     }
     moving
-}
-
-priv fn ui_note_id(mut seen: Set<str>, mut out: Vec<str>, what: str, place: str, id: str) {
-    if id.len() == 0u64 || seen.insert("${what}/${place}/${id}") { return }
-    out.push("two ${what}s in ${place} have the id \"${id}\", so one can answer for the other. Give each its own.")
-}
-
-priv fn ui_note_form(mut seen: Set<str>, mut out: Vec<str>, place: str, sections: [UiFormSectionPlan]) {
-    for s in sections {
-        for c in s.controls {
-            if c.kind != UI_CTRL_BUTTON_ROW { ui_note_id(mut seen, mut out, "control", place, ui_key_id(c.id)) }
-            for b in c.buttons { ui_note_id(mut seen, mut out, "control", place, ui_key_id(b.id)) }
-        }
-    }
-}
-
-priv fn ui_note_page(mut seen: Set<str>, mut out: Vec<str>, place: str, page: UiPagePlan) {
-    for t in page.toolbar { ui_note_id(mut seen, mut out, "toolbar button", place, ui_key_id(t.id)) }
-    for l in page.collections { ui_note_id(mut seen, mut out, "list", place, ui_key_id(l.id)) }
-    for g in page.grids { ui_note_id(mut seen, mut out, "list", place, ui_key_id(g.id)) }
-    ui_note_form(mut seen, mut out, place, page.form_sections.view_of())
-}
-
-/// One sentence for every id that is used twice in one place
-pub fn ui_id_clashes(plan: UiPlan) -> Vec<str> {
-    let seen: Set<str> = Set.new()
-    let out: Vec<str> = Vec.new()
-    for d in plan.destinations {
-        ui_note_id(mut seen, mut out, "destination", "the app", d.id)
-        ui_note_page(mut seen, mut out, "page ${d.id}", d.root_page)
-        if d.has_detail { ui_note_page(mut seen, mut out, "the detail of ${d.id}", d.detail_page) }
-        for i in 0..d.pushed_pages.len() { ui_note_page(mut seen, mut out, "pushed page ${i + 1u64} of ${d.id}", d.pushed_pages[i]) }
-    }
-    if plan.sheet.open { ui_note_form(mut seen, mut out, "sheet ${plan.sheet.id}", plan.sheet.form_sections.view_of()) }
-    if plan.cover.open { ui_note_form(mut seen, mut out, "cover ${plan.cover.id}", plan.cover.form_sections.view_of()) }
-    if plan.settings.enabled { ui_note_page(mut seen, mut out, "Settings", plan.settings.page) }
-    out
 }
 
 priv fn ui_warn_id_clashes(plan: UiPlan) needs { BkHost } {

@@ -28,6 +28,19 @@ __attribute__((weak)) extern uint64_t bk_ios_app_open(uint64_t win_handle);
 __attribute__((weak)) extern uint32_t bk_ios_app_tick(uint64_t app_handle, uint64_t win_handle, double now_s);
 __attribute__((weak)) extern void     bk_ios_app_close(uint64_t app_handle);
 
+/// Removes every entry of `dict` whose key is not in `seen`. `onUnseen` runs before each removal; returning NO keeps the
+/// entry. Returns whether any entry was unseen.
+static BOOL bk_reconcile_dict(NSMutableDictionary *dict, NSSet *seen, BOOL (^onUnseen)(id key, id value)) {
+    BOOL any = NO;
+    for (id key in [dict.allKeys copy]) {
+        if ([seen containsObject:key]) continue;
+        any = YES;
+        id value = dict[key];
+        if (!onUnseen || onUnseen(key, value)) [dict removeObjectForKey:key];
+    }
+    return any;
+}
+
 // ----------------------------------------------------------------------------
 // Opt-In iOS Scroll Frame Log & Shareable Post-Scroll HUD (BKScrollLog)
 // Zero overhead when off. Never mutates or redraws the HUD during a scroll.

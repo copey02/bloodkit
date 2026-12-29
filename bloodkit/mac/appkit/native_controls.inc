@@ -234,8 +234,8 @@ uint32_t bk_mac_sheet_sync(uint64_t handle, uint32_t sheet_id, uint32_t open, fl
         return [slot->canvas syncSheet:sheet_id
                                   open:(open != 0u)
                             formHeight:form_h
-                                 title:[[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding] ?: @""
-                               confirm:[[NSString alloc] initWithBytes:confirm length:confirm_len encoding:NSUTF8StringEncoding] ?: @""
+                                 title:bk_utf8(title, title_len)
+                               confirm:bk_utf8(confirm, confirm_len)
                                  flags:flags
                                outInfo:out_info];
     }

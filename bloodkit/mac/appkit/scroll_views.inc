@@ -3,11 +3,10 @@
 // Native Overlay/Legacy NSScrollers, 2D Table Scroll & Unified Toolbar Edge Blur)
 // ----------------------------------------------------------------------------
 
-@interface BKMacHostedDocView : NSView
+@interface BKMacHostedDocView : BKFlippedView
 @end
 
 @implementation BKMacHostedDocView
-- (BOOL)isFlipped { return YES; }
 - (BOOL)isOpaque { return NO; }
 + (BOOL)isCompatibleWithResponsiveScrolling { return NO; }
 - (BOOL)isAccessibilityElement { return NO; }
@@ -49,7 +48,6 @@
     if (self) self.accessibilityElement = NO;
     return self;
 }
-- (BOOL)isFlipped { return YES; }
 - (BOOL)isAccessibilityElement { return NO; }
 - (NSAccessibilityRole)accessibilityRole { return NSAccessibilityGroupRole; }
 - (NSView *)hitTest:(NSPoint)point {

@@ -445,10 +445,9 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
     }
 
     // Prune unemitted fields (unfocused removed immediately -> zero stale recycled-row text; focused kept alive at CGRectZero)
-    NSArray<NSNumber *> *allKeys = [_hostedTextFields.allKeys copy];
-    for (NSNumber *k in allKeys) {
-        if ([seen containsObject:k]) continue;
-        BKIOSHostedTextEntry *e = _hostedTextFields[k];
+    if (bk_reconcile_dict(_hostedTextFields, seen, ^BOOL(id key, id value) {
+        (void)key;
+        BKIOSHostedTextEntry *e = (BKIOSHostedTextEntry *)value;
         if (e.controlIsFirstResponder) {
             e.occluded = YES;
             e.visibleRectInCanvas = CGRectZero;
@@ -458,13 +457,11 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
             e.wrapper.accessibilityElementsHidden = YES;
             if (e.isMultiline) { e.textView.bkOccluded = YES; e.textView.bkVisibleRectInCanvas = CGRectZero; }
             else { e.textField.bkOccluded = YES; e.textField.bkVisibleRectInCanvas = CGRectZero; }
-            axChanged = YES;
-        } else {
-            [e.wrapper removeFromSuperview];
-            [_hostedTextFields removeObjectForKey:k];
-            axChanged = YES;
+            return NO;
         }
-    }
+        [e.wrapper removeFromSuperview];
+        return YES;
+    })) axChanged = YES;
 
     if (axChanged) {
         _axDirty = YES;

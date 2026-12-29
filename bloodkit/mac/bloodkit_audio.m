@@ -12,7 +12,7 @@
 #import <AppKit/AppKit.h>
 #endif
 
-#include "bloodkit_abi.h"
+#include "bloodkit_internal.h"
 #include <dlfcn.h>
 #include <math.h>
 #include <string.h>
@@ -302,17 +302,12 @@ void bk_audio_session_request(uint64_t handle, uint32_t mode) {
 #endif
 }
 
-static NSString *bk_audio_nsstring(const uint8_t *bytes, size_t len) {
-    if (!bytes || len == 0) return @"";
-    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
-}
-
 uint32_t bk_audio_open_file(const uint8_t *path, size_t path_len) {
     if (!path || path_len == 0) return 0u;
     @autoreleasepool {
         BK_AUDIO_LOCK { if (g_audioSlots.count >= BK_MAX_AUDIO_PLAYERS) return 0u; }
 
-        NSString *pStr = bk_audio_nsstring(path, path_len);
+        NSString *pStr = bk_utf8(path, path_len);
         if (pStr.length == 0) return 0u;
         NSURL *url = [NSURL fileURLWithPath:pStr];
         NSError *err = nil;
@@ -803,9 +798,9 @@ void bk_now_playing_set(const uint8_t *title, size_t title_len,
         if (!center) return;
 
         NSMutableDictionary<NSString *, id> *info = [NSMutableDictionary dictionary];
-        NSString *t = bk_audio_nsstring(title, title_len);
-        NSString *ar = bk_audio_nsstring(artist, artist_len);
-        NSString *al = bk_audio_nsstring(album, album_len);
+        NSString *t = bk_utf8(title, title_len);
+        NSString *ar = bk_utf8(artist, artist_len);
+        NSString *al = bk_utf8(album, album_len);
         NSString *kTitle = bk_mp_const_str("MPMediaItemPropertyTitle");
         NSString *kArtist = bk_mp_const_str("MPMediaItemPropertyArtist");
         NSString *kAlbum = bk_mp_const_str("MPMediaItemPropertyAlbumTitle");
@@ -823,7 +818,7 @@ void bk_now_playing_set(const uint8_t *title, size_t title_len,
         if (kRate) info[kRate] = @(is_playing ? (double)fmaxf(0.0f, rate) : 0.0);
         if (kDefRate) info[kDefRate] = @1.0;
 
-        NSString *artPath = bk_audio_nsstring(artwork, artwork_len);
+        NSString *artPath = bk_utf8(artwork, artwork_len);
         BOOL load = NO;
         uint64_t generation;
         BK_AUDIO_LOCK {

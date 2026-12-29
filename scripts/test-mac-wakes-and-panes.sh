@@ -7,27 +7,12 @@
 #   5. An inspector that goes and comes back is as wide, and as hidden, as the person left it.
 #   6. A loading row is the system's spinner: it turns without a tick, stops when it is out of sight, and goes away.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOODKIT_DIR="$ROOT/bloodkit"
-TMP_DIR="$(mktemp -d /tmp/bk_wakes_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_wakes_mac
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
-#import <Cocoa/Cocoa.h>
-#import <QuartzCore/QuartzCore.h>
-#include <math.h>
-#include "bloodkit_abi.h"
-#include "bloodkit_internal.h"
-
-#define CHECK(cond, fmt, ...) do { \
-    if (!(cond)) { \
-        NSString *_bkMsg = [NSString stringWithFormat:@fmt, ##__VA_ARGS__]; \
-        fprintf(stderr, "WAKES_PANES_FAIL (line %d): %s\n", __LINE__, _bkMsg.UTF8String); \
-        fflush(stderr); \
-        exit(1); \
-    } \
-} while (0)
+#define BK_HARNESS_FAIL_PREFIX "WAKES_PANES_FAIL"
+#include "mac_harness.h"
 
 // The app's side of a live tick. `appBusy` is an app that waits for the menu itself, so it cannot answer.
 static uint32_t liveTicks = 0, liveEvents = 0;
@@ -145,22 +130,8 @@ static void testWakeAfterLastStep(uint64_t h, NSWindow *win) {
     fprintf(stderr, "PASS: a change right after an animation's last step is drawn once\n");
 }
 
-static NSView *findView(NSView *v, Class cls) {
-    if ([v isKindOfClass:cls]) return v;
-    for (NSView *sub in v.subviews) {
-        NSView *f = findView(sub, cls);
-        if (f) return f;
-    }
-    return nil;
-}
-
 static void syncSplit(uint64_t h, uint32_t extra) {
-    BkMacSplitConfig cfg = {0};
-    cfg.flags = BK_MSPLIT_ENABLED | BK_MSPLIT_HAS_SIDEBAR | BK_MSPLIT_SIDEBAR_OPEN | extra;
-    cfg.sidebar_min_w = 180.0f; cfg.sidebar_max_w = 320.0f; cfg.sidebar_init_w = 220.0f;
-    cfg.content_min_w = 260.0f;
-    cfg.inspector_min_w = 220.0f; cfg.inspector_max_w = 380.0f; cfg.inspector_init_w = 290.0f;
-    bk_mac_split_sync(h, &cfg, NULL, 0);
+    bkSyncStandardSplit(h, BK_MSPLIT_ENABLED | BK_MSPLIT_HAS_SIDEBAR | BK_MSPLIT_SIDEBAR_OPEN | extra, 260.0f);
     hasSplit = YES;
 }
 
@@ -187,7 +158,7 @@ static void testQuickPicks(uint64_t h, NSWindow *win) {
     syncSplit(h, 0u);
     syncSidebar(h, 1u, 3);
     runLoopIn(NSDefaultRunLoopMode, 0.1);
-    NSOutlineView *list = (NSOutlineView *)findView(win.contentView, NSOutlineView.class);
+    NSOutlineView *list = (NSOutlineView *)bkFindView(win.contentView, NSOutlineView.class);
     CHECK(list != nil && list.selectedRow == 0, "the sidebar did not start on row 1");
     void (^pick)(NSUInteger) = ^(NSUInteger row) {
         [list selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
@@ -235,7 +206,7 @@ static uint32_t runApp(uint64_t h, uint32_t flags, double seconds) {
 static const uint32_t kWith = BK_MSPLIT_HAS_INSPECTOR | BK_MSPLIT_INSPECTOR_OPEN;
 
 static void testPanes(uint64_t h, NSWindow *win) {
-    NSSplitView *split = (NSSplitView *)findView(win.contentView, NSSplitView.class);
+    NSSplitView *split = (NSSplitView *)bkFindView(win.contentView, NSSplitView.class);
     CHECK(split != nil, "no split view");
 
     // Coming and going.
@@ -329,7 +300,7 @@ static void testSpinner(uint64_t h, NSWindow *win) {
     }
     c[1].flags = BK_NCTL_OCCLUDED;
     bk_native_controls_sync(h, c, 2, NULL, 0, (const uint8_t *)label, strlen(label));
-    NSProgressIndicator *sp = (NSProgressIndicator *)findView(win.contentView, NSProgressIndicator.class);
+    NSProgressIndicator *sp = (NSProgressIndicator *)(NSProgressIndicator *)bkFindView(win.contentView, NSProgressIndicator.class);
     CHECK(sp && spins(sp) && !sp.isHiddenOrHasHiddenAncestor && sp.indeterminate, "no spinner");
     CHECK(NSWidth(sp.frame) == 16.0 && [sp.accessibilityLabel isEqualToString:@"Fetching"], "wrong spinner");
     NSPoint mid = [sp convertPoint:NSMakePoint(8.0, 8.0) toView:win.contentView.superview];
@@ -339,7 +310,7 @@ static void testSpinner(uint64_t h, NSWindow *win) {
     NSUInteger found = 0, hidden = 0;
     for (id kid in canvas.accessibilityChildren) if (kid == sp || [NSAccessibilityUnignoredAncestor(sp) isEqual:kid]) found++;
     for (NSView *clip in canvas.controlHost.subviews) {
-        NSProgressIndicator *other = (NSProgressIndicator *)findView(clip, NSProgressIndicator.class);
+        NSProgressIndicator *other = (NSProgressIndicator *)bkFindView(clip, NSProgressIndicator.class);
         if (other && clip.hidden && !spins(other)) hidden++;
     }
     CHECK(found == 1u, "VoiceOver finds the spinner %lu times", (unsigned long)found);
@@ -358,7 +329,7 @@ static void testSpinner(uint64_t h, NSWindow *win) {
     bk_native_controls_sync(h, c, 1, NULL, 0, (const uint8_t *)label, strlen(label));
     CHECK(spins(sp) && !sp.isHiddenOrHasHiddenAncestor, "the spinner did not come back");
     bk_native_controls_sync(h, NULL, 0, NULL, 0, NULL, 0);
-    CHECK(!findView(win.contentView, NSProgressIndicator.class), "the spinner stayed");
+    CHECK(!bkFindView(win.contentView, NSProgressIndicator.class), "the spinner stayed");
     fprintf(stderr, "PASS: the loading row's spinner turns for free, and stops out of sight\n");
 }
 
@@ -388,17 +359,6 @@ int main(void) {
 }
 EOF
 
-xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Wno-c23-extensions \
-    -I"$BLOODKIT_DIR/mac" \
-    "$TMP_DIR/harness.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_metal.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
-    -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText \
-    -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework IOSurface \
-    -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers \
-    -framework UserNotifications -framework ImageIO \
-    -framework CoreMedia -framework MediaPlayer -framework Security -framework LocalAuthentication \
-    -o "$TMP_DIR/test_wakes_panes_mac"
+mac_host_compile "$TMP_DIR/test_wakes_panes_mac" "$TMP_DIR/harness.m"
 
 "$TMP_DIR/test_wakes_panes_mac"

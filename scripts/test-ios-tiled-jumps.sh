@@ -33,8 +33,8 @@
 # VoiceOver doesn't find in their place, still_drawing = the app draws although nothing happens.
 # The last line is TILE_JUMPS_PASS or TILE_JUMPS_FAIL.
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib-test-harness.sh"
 BLOOD="${BLOOD:-$(command -v blood 2>/dev/null || echo "$HOME/.blood/bin/blood")}"
 UDID="" ; MAC=0 ; HALVES=() ; TEST=tiled-jumps ; REF="" ; WANT_FAIL=0 ; WATCH=0 ; OUT=""
 while [[ $# -gt 0 ]]; do
@@ -87,15 +87,9 @@ mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"; rm -f "$OUT/log.txt"
 # 1. A workspace of its own: BloodKit from here or from REF, and the test app.
 WS="$TMP_DIR/ws"
 mkdir -p "$WS/tilejumps/src"
-if [[ -n "$REF" ]]; then
-    git -C "$ROOT" archive "$REF" bloodkit | tar -x -C "$WS"
-else
-    cp -R "$ROOT/bloodkit" "$WS/bloodkit"
-fi
+workspace_init "$WS" "$REF" tilejumps
 BK="$WS/bloodkit"
-TOOLCHAIN="$("$ROOT/scripts/workspace-toolchain.sh")"
-printf 'Workspace {\n    toolchain: "%s"\n    members: ["bloodkit", "tilejumps"]\n}\n' "$TOOLCHAIN" > "$WS/workspace.blood"
-sed 's/rows100k/tilejumps/' "$ROOT/examples/rows100k/package.blood" > "$WS/tilejumps/package.blood"
+workspace_example_package "$WS" tilejumps
 sed 's/^namespace .*/namespace tilejumps/' "$ROOT/scripts/$TEST/app.blood" > "$WS/tilejumps/src/app.blood"
 sips -s format png /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericFolderIcon.icns --out "$TMP_DIR/art.png" >/dev/null
 "$ROOT/scripts/gen-entry.sh" "$WS/tilejumps" tilejumps TileJumps "$ID" >/dev/null

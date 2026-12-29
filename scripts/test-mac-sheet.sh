@@ -12,22 +12,12 @@
 #   (8) the same fields in a page: Tab, Undo in a field and of the app's steps, and VoiceOver reads fields, controls and labels in page order
 # It draws like an app does: only when the state changes or bk_poll_events has an event.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOODKIT_DIR="$ROOT/bloodkit"
-TMP_DIR="$(mktemp -d /tmp/bk_sheet_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_sheet_mac
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
-#import <Cocoa/Cocoa.h>
-#include "bloodkit_abi.h"
-
-#define CHECK(cond, fmt, ...) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "SHEET_MAC_FAIL line %d: %s\n", __LINE__, [NSString stringWithFormat:@fmt, ##__VA_ARGS__].UTF8String); \
-        exit(1); \
-    } \
-} while (0)
+#define BK_HARNESS_FAIL_PREFIX "SHEET_MAC_FAIL"
+#include "mac_harness.h"
 #define PASS(msg) fprintf(stderr, "PASS: %s\n", msg)
 
 enum { FIELDS = 3, SCROLL_ID = 77 }; // a text field, a password and a text area
@@ -777,20 +767,8 @@ int main(int argc, char **argv) {
 EOF
 
 echo "[test-mac-sheet] Compiling native macOS host + test harness (-Werror)..."
-clang -x objective-c -fobjc-arc -fmodules -O2 -Wall -Wextra -Werror \
-    -Wno-deprecated-declarations -Wno-c23-extensions \
-    -I "$BLOODKIT_DIR/mac" \
-    "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_metal.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_net.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
-    "$TMP_DIR/harness.m" \
-    -framework Cocoa -framework Metal -framework IOSurface -framework QuartzCore \
-    -framework CoreGraphics -framework CoreText -framework ImageIO \
-    -framework AVFoundation -framework CoreMedia -framework CoreVideo \
-    -framework AudioToolbox -framework UserNotifications -framework LocalAuthentication \
-    -framework UniformTypeIdentifiers -framework Security \
-    -o "$TMP_DIR/mac_sheet_test"
+mac_host_compile "$TMP_DIR/mac_sheet_test" "$TMP_DIR/harness.m" \
+    -fmodules -O2 -Wno-deprecated-declarations
 
 echo "[test-mac-sheet] Running live macOS test..."
 OUT="$("$TMP_DIR/mac_sheet_test" "$@" 2>&1 || true)"

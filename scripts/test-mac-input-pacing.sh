@@ -17,24 +17,13 @@
 #   8. Shared data updates on a 120 Hz window reach its 60 Hz peer at the peer's own rate.
 set -euo pipefail
 
-export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOODKIT_DIR="$ROOT/bloodkit"
-TMP_DIR="$(mktemp -d /tmp/bk_input_pacing_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-export BLOOD_CACHE_DIR="$TMP_DIR/blood-cache"
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_input_pacing_mac
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
-#import <Cocoa/Cocoa.h>
-#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include "bloodkit_abi.h"
-#include "bloodkit_internal.h"
+#define BK_HARNESS_FAIL_PREFIX "INPUT_PACING_FAIL"
+#include "mac_harness.h"
 
 @interface BKCanvasView (PacingTest)
 - (BOOL)isPacingHeld;
@@ -50,15 +39,6 @@ cat > "$TMP_DIR/harness.m" <<'EOF'
 - (void)recordPresentFrom:(double)start to:(double)end path:(BkPresentPath)path
                     sync:(BOOL)sync withViews:(BOOL)withViews subsurface:(BOOL)subsurface;
 @end
-
-#define CHECK(cond, fmt, ...) do { \
-    if (!(cond)) { \
-        NSString *_bkMsg = [NSString stringWithFormat:@fmt, ##__VA_ARGS__]; \
-        fprintf(stderr, "INPUT_PACING_FAIL (line %d): %s\n", __LINE__, _bkMsg.UTF8String); \
-        fflush(stderr); \
-        exit(1); \
-    } \
-} while (0)
 
 static double now_s(void) { return CACurrentMediaTime(); }
 
@@ -77,19 +57,7 @@ static void presentWith(uint64_t h, uint32_t flags) {
 
 static void presentSimple(uint64_t h) { presentWith(h, 0u); }
 
-static void pumpApp(double seconds) {
-    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
-    while ([until timeIntervalSinceNow] > 0.0) {
-        @autoreleasepool {
-            NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                             untilDate:[NSDate dateWithTimeIntervalSinceNow:0.002]
-                                                inMode:NSDefaultRunLoopMode
-                                               dequeue:YES];
-            if (ev) [NSApp sendEvent:ev];
-            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
-        }
-    }
-}
+static void pumpApp(double seconds) { bkPumpRunLoop(seconds, 0.002); }
 
 static NSEvent *makeWheel(double dy) {
     CGEventRef cg = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, (int32_t)llround(dy));
@@ -113,16 +81,7 @@ static NSEvent *makeMouse(NSEventType type, NSWindow *win, NSPoint pt, NSInteger
 }
 
 static NSEvent *makeKey(NSWindow *win, unsigned short keyCode, NSString *chars) {
-    return [NSEvent keyEventWithType:NSEventTypeKeyDown
-                            location:NSZeroPoint
-                       modifierFlags:0
-                           timestamp:now_s()
-                        windowNumber:win.windowNumber
-                             context:nil
-                          characters:chars
-         charactersIgnoringModifiers:chars
-                           isARepeat:NO
-                             keyCode:keyCode];
+    return bkMakeKeyEvent(win, keyCode, chars);
 }
 
 static void setWindowDisplayLinkFPS(uint64_t h, float fps) {
@@ -834,18 +793,7 @@ int main(int argc, const char *argv[]) {
 EOF
 
 echo "[test-mac-input-pacing] Compiling native host harness (-Werror)..."
-xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Wno-c23-extensions \
-    -I"$BLOODKIT_DIR/mac" \
-    "$TMP_DIR/harness.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_metal.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
-    -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText \
-    -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework IOSurface \
-    -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers \
-    -framework UserNotifications -framework ImageIO \
-    -framework CoreMedia -framework MediaPlayer -framework Security -framework LocalAuthentication \
-    -o "$TMP_DIR/test_input_pacing_host"
+mac_host_compile "$TMP_DIR/test_input_pacing_host" "$TMP_DIR/harness.m"
 
 "$TMP_DIR/test_input_pacing_host"
 
@@ -915,11 +863,9 @@ echo "[test-mac-input-pacing] Building real declarative PacingLab app..."
 (cd "$APP_DIR" && ./scripts/build-mac.sh --app pacing_lab --name PacingLab --bundle-id dev.bloodkit.pacinglab) >/dev/null
 
 cat > "$TMP_DIR/driver.m" <<'EOF'
-#import <Cocoa/Cocoa.h>
-#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
-#include <stdio.h>
-#include <stdlib.h>
+#define BK_HARNESS_FAIL_PREFIX "PACING_APP_FAIL"
+#include "mac_harness.h"
 
 @interface NSView (PacingPeer)
 - (void)requestDisplayLinkWake:(BOOL)immediate;
@@ -949,14 +895,7 @@ static void hookedMarkPresentedAt(id self, SEL cmd, double now, double dur, BOOL
     ((void (*)(id, SEL, double, double, BOOL, BOOL))g_origMark)(self, cmd, now, dur, inTransaction, withViews);
 }
 
-static NSView *findView(NSView *v, Class c) {
-    if (c && [v isKindOfClass:c]) return v;
-    for (NSView *s in v.subviews) {
-        NSView *hit = findView(s, c);
-        if (hit) return hit;
-    }
-    return nil;
-}
+
 
 static NSString *findStateText(NSView *canvas) {
     for (id<NSAccessibility> e in canvas.accessibilityChildren) {
@@ -969,16 +908,7 @@ static NSString *findStateText(NSView *canvas) {
 }
 
 static NSEvent *makeKey(NSWindow *win, unsigned short keyCode, NSString *ch) {
-    return [NSEvent keyEventWithType:NSEventTypeKeyDown
-                            location:NSZeroPoint
-                       modifierFlags:0
-                           timestamp:CACurrentMediaTime()
-                        windowNumber:win.windowNumber
-                             context:nil
-                          characters:ch
-         charactersIgnoringModifiers:ch
-                           isARepeat:NO
-                             keyCode:keyCode];
+    return bkMakeKeyEvent(win, keyCode, ch);
 }
 
 static void setCanvasFPS(Class canvasCls, NSView *canvas, float fps) {
@@ -994,7 +924,7 @@ static void runSecondWindowCheck(NSWindow *win1, NSView *canvas1, Class canvasCl
     for (NSWindow *w in NSApp.windows) {
         if (w != win1) { win2 = w; break; }
     }
-    NSView *canvas2 = win2 ? findView(win2.contentView, canvasCls) : nil;
+    NSView *canvas2 = win2 ? bkFindView(win2.contentView, canvasCls) : nil;
     NSString *st2 = canvas2 ? findStateText(canvas2) : nil;
     if (tries > 0 && !(canvas2 && [st2 hasPrefix:@"STATE keys=20 "])) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
@@ -1086,7 +1016,7 @@ static void judgeBurst(NSWindow *win, NSView *canvas, Class canvasCls, int tries
 static void start(int tries) {
     NSWindow *win = NSApp.windows.firstObject;
     Class canvasCls = NSClassFromString(@"BKCanvasView");
-    NSView *canvas = (win && canvasCls) ? findView(win.contentView, canvasCls) : nil;
+    NSView *canvas = (win && canvasCls) ? bkFindView(win.contentView, canvasCls) : nil;
     NSString *st = canvas ? findStateText(canvas) : nil;
     if (tries > 0 && !(canvas && [st isEqualToString:@"STATE keys=0 clicks=0 seq="])) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
@@ -1111,7 +1041,7 @@ static void start(int tries) {
     setCanvasFPS(canvasCls, canvas, 60.0f);
 
     [win makeFirstResponder:canvas];
-    NSButton *btn = (NSButton *)findView(canvas, [NSButton class]);
+    NSButton *btn = (NSButton *)bkFindView(canvas, [NSButton class]);
     if (!btn) {
         fprintf(stderr, "PACING_APP_FAIL: Tap Me button missing\n");
         _exit(1);
@@ -1151,6 +1081,6 @@ __attribute__((constructor)) static void init(void) {
 }
 EOF
 
-xcrun --sdk macosx clang -dynamiclib -fobjc-arc -O2 -Wall -Wextra -Werror "$TMP_DIR/driver.m" -framework Cocoa -framework QuartzCore -o "$TMP_DIR/libdriver.dylib"
+mac_driver_compile "$TMP_DIR/driver.m" "$TMP_DIR/libdriver.dylib" -framework QuartzCore
 DYLD_INSERT_LIBRARIES="$TMP_DIR/libdriver.dylib" BK_RUN_PACING_TEST=1 "$APP_DIR/build/PacingLab.app/Contents/MacOS/PacingLab" --bk-background
 echo "ALL_MAC_INPUT_PACING_TESTS_PASSED"

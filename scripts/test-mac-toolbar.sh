@@ -3,12 +3,8 @@
 # doesn't have, shows its label. One with a symbol shows only that, also after the symbol changes while the app runs.
 # Every one keeps its name for VoiceOver and in the menu of a toolbar that is too narrow, and answers a press.
 set -euo pipefail
-
-export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-TMP_DIR="$(mktemp -d /tmp/bk_mac_toolbar.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-export BLOOD_CACHE_DIR="$TMP_DIR/blood-cache"
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_mac_toolbar
 
 "$ROOT/scripts/new-app.sh" BarLab dev.bloodkit.barlab "$TMP_DIR/app" >/dev/null
 
@@ -155,7 +151,6 @@ static void bk_bar_lab_driver_init(void) {
 }
 EOF
 
-xcrun --sdk macosx clang -dynamiclib -fobjc-arc -O2 -Wall -Wextra -Werror \
-    "$TMP_DIR/driver.m" -framework Cocoa -o "$TMP_DIR/libdriver.dylib"
+mac_driver_compile "$TMP_DIR/driver.m" "$TMP_DIR/libdriver.dylib"
 DYLD_INSERT_LIBRARIES="$TMP_DIR/libdriver.dylib" BK_RUN_TOOLBAR_TEST=1 \
     "$TMP_DIR/app/build/BarLab.app/Contents/MacOS/BarLab" --bk-background

@@ -2,6 +2,10 @@
 // Menu Action Dispatcher
 // ----------------------------------------------------------------------------
 
+@implementation BKFlippedView
+- (BOOL)isFlipped { return YES; }
+@end
+
 @interface BKMenuTarget : NSObject
 @property (nonatomic, assign) uint64_t bkHandle;
 @property (nonatomic, assign) BOOL preferKeyWindow;
@@ -64,7 +68,6 @@ static BKMenuTarget *g_status_target = nil;
 @end
 
 @implementation BKMaterialHostView
-- (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
 - (BOOL)isAccessibilityElement { return NO; }
 @end

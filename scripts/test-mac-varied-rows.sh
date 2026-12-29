@@ -4,23 +4,18 @@
 # resizes, adds and removes rows, and lets the app scroll to a row in every way. No line may move under the reader.
 #   ./scripts/test-mac-varied-rows.sh [--shots DIR]     --shots keeps a picture of the window at each stage
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_varied_rows
 if [[ "${1:-}" == "--shots" ]]; then mkdir -p "$2"; export BK_VARIED_SHOTS="$(cd "$2" && pwd)"; fi
-TMP_DIR="$(mktemp -d /tmp/bk_varied_rows.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-export BLOOD_CACHE_DIR="$TMP_DIR/blood-cache" # Blood rejects a cache inside the workspace
 WS="$TMP_DIR/ws"
 
 mkdir -p "$WS/variedrows/src"
-cp -R "$ROOT/bloodkit" "$WS/bloodkit"
-cp -R "$ROOT/scripts" "$WS/scripts"
-TOOLCHAIN="$("$ROOT/scripts/workspace-toolchain.sh")"
-printf 'Workspace {\n    toolchain: "%s"\n    members: ["bloodkit", "variedrows"]\n}\n' "$TOOLCHAIN" > "$WS/workspace.blood"
-sed 's/rows100k/variedrows/' "$ROOT/examples/rows100k/package.blood" > "$WS/variedrows/package.blood"
+workspace_init "$WS" "" variedrows
+workspace_example_package "$WS" variedrows
 cp "$ROOT/scripts/varied-rows/app.blood" "$WS/variedrows/src/app.blood"
 (cd "$WS" && ./scripts/build-mac.sh --app variedrows --name VariedRows --bundle-id dev.bloodkit.test.variedrows --out-dir "$WS/out")
-xcrun --sdk macosx clang -target arm64-apple-macos14.0 -fobjc-arc -O2 -Wall -Wextra -Werror -dynamiclib "$ROOT/scripts/varied-rows/mac_harness.m" \
-    -framework Cocoa -framework IOSurface -framework QuartzCore -o "$WS/harness.dylib"
+mac_driver_compile "$ROOT/scripts/varied-rows/mac_harness.m" "$WS/harness.dylib" \
+    -target arm64-apple-macos14.0 -framework IOSurface -framework QuartzCore
 cp /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericFolderIcon.icns "$WS/art.icns"
 sips -s format png "$WS/art.icns" --out "$WS/art.png" >/dev/null
 BAD=0

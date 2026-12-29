@@ -182,7 +182,7 @@
     float inInit = (cfg->inspector_init_w > 40.0f) ? cfg->inspector_init_w : 290.0f;
     float inMin  = (cfg->inspector_min_w > 40.0f) ? cfg->inspector_min_w : 240.0f;
     float inMax  = (cfg->inspector_max_w >= inMin) ? cfg->inspector_max_w : 400.0f;
-    NSString *autosave = bk_tb_str(strings, stringsLen, cfg->autosave_off, cfg->autosave_len);
+    NSString *autosave = bk_utf8_slice(strings, stringsLen, cfg->autosave_off, cfg->autosave_len);
     _inspectorWanted = (cfg->flags & BK_MSPLIT_INSPECTOR_OPEN) != 0u;
 
     // Adding or removing a pane lays all of them out from their present widths, and in a slide those are not the real ones.

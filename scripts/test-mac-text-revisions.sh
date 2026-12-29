@@ -7,27 +7,15 @@
 #   (4) Clear on submit, then immediately type a 25-char burst at once
 #   (5) Japanese IME marked text ("にほんご" -> "日本語") preserved through (1), (2), and (3)
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOODKIT_DIR="$ROOT/bloodkit"
-TMP_DIR="$(mktemp -d /tmp/bk_text_rev_mac.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+. "$(dirname "$0")/lib-test-harness.sh"
+test_harness_init bk_text_rev_mac
 
 cat > "$TMP_DIR/harness.m" <<'EOF'
-#import <Cocoa/Cocoa.h>
-#include "bloodkit_abi.h"
+#define BK_HARNESS_FAIL_PREFIX "TEXT_REV_MAC_FAIL"
+#include "mac_harness.h"
 
 static const NSString *kBurst = @"The quick brown fox jumps";
 static const NSString *kBurstUpper = @"THE QUICK BROWN FOX JUMPS";
-
-#define CHECK(cond, fmt, ...) do { \
-    if (!(cond)) { \
-        NSString *_bkMsg = [NSString stringWithFormat:@fmt, ##__VA_ARGS__]; \
-        fprintf(stderr, "TEXT_REV_MAC_FAIL: %s\n", _bkMsg.UTF8String); \
-        fflush(stderr); \
-        exit(1); \
-    } \
-} while (0)
 
 static NSTextField *findHostedField(NSView *root) {
     if (!root) return nil;
@@ -325,20 +313,8 @@ int main(int argc, const char *argv[]) {
 EOF
 
 echo "[test-mac-text-revisions] Compiling native macOS host + test harness (-Werror)..."
-clang -x objective-c -fobjc-arc -fmodules -O2 -Wall -Wextra -Werror \
-    -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations -Wno-c23-extensions \
-    -I "$BLOODKIT_DIR/mac" \
-    "$BLOODKIT_DIR/mac/bloodkit_appkit.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_metal.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_net.m" \
-    "$BLOODKIT_DIR/mac/bloodkit_audio.m" \
-    "$TMP_DIR/harness.m" \
-    -framework Cocoa -framework Metal -framework IOSurface -framework QuartzCore \
-    -framework CoreGraphics -framework CoreText -framework ImageIO \
-    -framework AVFoundation -framework CoreMedia -framework CoreVideo \
-    -framework AudioToolbox -framework UserNotifications -framework LocalAuthentication \
-    -framework UniformTypeIdentifiers -framework Security \
-    -o "$TMP_DIR/mac_text_rev_test"
+mac_host_compile "$TMP_DIR/mac_text_rev_test" "$TMP_DIR/harness.m" \
+    -fmodules -O2 -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations
 
 echo "[test-mac-text-revisions] Running live macOS test..."
 OUT="$("$TMP_DIR/mac_text_rev_test" 2>&1 || true)"

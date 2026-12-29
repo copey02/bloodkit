@@ -747,13 +747,11 @@
         vev.alpha = r->alpha;
     }
 
-    NSArray<NSNumber *> *allKeys = [_glassViews.allKeys copy];
-    for (NSNumber *k in allKeys) {
-        if (![seen containsObject:k]) {
-            [_glassViews[k] removeFromSuperview];
-            [_glassViews removeObjectForKey:k];
-        }
-    }
+    (void)bk_reconcile_dict(_glassViews, seen, ^BOOL(id key, id value) {
+        (void)key;
+        [(UIVisualEffectView *)value removeFromSuperview];
+        return YES;
+    });
 }
 
 - (void)setGlassRegionTint:(uint32_t)regionId r:(float)r g:(float)g b:(float)b a:(float)a interactive:(BOOL)interactive {

@@ -4,10 +4,6 @@
 
 static NSMutableDictionary<NSString *, dispatch_source_t> *g_bk_mac_timers = nil;
 
-static NSString *bk_timer_key(uint64_t handle, uint32_t timer_id) {
-    return [NSString stringWithFormat:@"%llu:%u", (unsigned long long)handle, timer_id];
-}
-
 static void bk_timer_cancel_on_main(uint64_t handle, uint32_t timer_id) {
     if (!g_bk_mac_timers) return;
     NSString *key = bk_timer_key(handle, timer_id);
@@ -250,10 +246,10 @@ uint32_t bk_action_sheet_show(uint64_t handle,
         NSAlert *alert = [[NSAlert alloc] init];
         alert.alertStyle = NSAlertStyleInformational;
         if (title && title_len > 0) {
-            alert.messageText = [[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding] ?: @"";
+            alert.messageText = bk_utf8(title, title_len);
         }
         if (msg && msg_len > 0) {
-            alert.informativeText = [[NSString alloc] initWithBytes:msg length:msg_len encoding:NSUTF8StringEncoding] ?: @"";
+            alert.informativeText = bk_utf8(msg, msg_len);
         }
         NSMutableArray<NSNumber *> *btnIds = [NSMutableArray array];
         for (size_t i = 0; i < item_count; i++) {
@@ -323,10 +319,10 @@ uint32_t bk_alert_prompt(uint64_t handle,
         NSAlert *alert = [[NSAlert alloc] init];
         alert.alertStyle = ((flags & BK_PROMPT_DESTRUCTIVE) != 0u) ? NSAlertStyleCritical : NSAlertStyleInformational;
         if (title && title_len > 0) {
-            alert.messageText = [[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding] ?: @"";
+            alert.messageText = bk_utf8(title, title_len);
         }
         if (msg && msg_len > 0) {
-            alert.informativeText = [[NSString alloc] initWithBytes:msg length:msg_len encoding:NSUTF8StringEncoding] ?: @"";
+            alert.informativeText = bk_utf8(msg, msg_len);
         }
         NSString *okStr = (ok_label && ok_len > 0)
             ? [[NSString alloc] initWithBytes:ok_label length:ok_len encoding:NSUTF8StringEncoding]
@@ -346,10 +342,10 @@ uint32_t bk_alert_prompt(uint64_t handle,
             ? [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)]
             : [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
         if (placeholder && ph_len > 0) {
-            field.placeholderString = [[NSString alloc] initWithBytes:placeholder length:ph_len encoding:NSUTF8StringEncoding] ?: @"";
+            field.placeholderString = bk_utf8(placeholder, ph_len);
         }
         if (initial_text && init_len > 0) {
-            field.stringValue = [[NSString alloc] initWithBytes:initial_text length:init_len encoding:NSUTF8StringEncoding] ?: @"";
+            field.stringValue = bk_utf8(initial_text, init_len);
         }
         alert.accessoryView = field;
         [alert layout];

@@ -145,14 +145,20 @@ Run these from the repository root. For UIKit tests marked `--mac`, omit the fla
 ./scripts/test-ios-form-look.sh                     # Artwork, tint, accessibility sizes, and VoiceOver
 
 # AppKit in background windows
-./scripts/test-mac-tiled-jumps.sh      # Reports SKIPPED if it cannot find free screen space
+./scripts/test-mac-tiled-jumps.sh       # Reports SKIPPED if it cannot find free screen space
+./scripts/test-mac-tiled-and-resize.sh  # Tiled scroll pool, window resize, split panes, Settings, and accent colour
 ./scripts/test-mac-varied-rows.sh
-./scripts/test-mac-scroll-together.sh  # Check that text and controls move together
-./scripts/test-mac-focus.sh            # Text fields, caret, and Tab
-./scripts/test-mac-empty-state.sh      # Long empty-state text, list headers, and VoiceOver headings
-./scripts/test-mac-toolbar.sh          # Toolbar buttons with and without a symbol
-./scripts/test-mac-file-drop.sh        # File drops reach the receiving Mac window in pasteboard order. Also in CI
-./scripts/test-mac-notice.sh           # Notices above the player bar, their action and outline. Also in CI
+./scripts/test-mac-scroll-together.sh   # Check that text and controls move together
+./scripts/test-mac-input-pacing.sh       # Refresh-paced input bursts, a real app, and shared data across windows
+./scripts/test-mac-pacing-and-split.sh   # One-frame-per-change pacing and inspector/split view transitions
+./scripts/test-mac-effects-and-wake.sh   # Idle timers, background wakes, reorder accessibility actions, and lifecycle events
+./scripts/test-mac-wakes-and-panes.sh    # Menu/panel wakes, sidebar picks, pane widths, and the loading spinner
+./scripts/test-mac-media-and-controls.sh # Media loading/cache/JPEG/Display P3/retries, player bar and cover, timers, wakes, drag/drop
+./scripts/test-mac-focus.sh              # Text fields, caret, and Tab
+./scripts/test-mac-empty-state.sh        # Long empty-state text, list headers, and VoiceOver headings
+./scripts/test-mac-toolbar.sh            # Toolbar buttons with and without a symbol
+./scripts/test-mac-file-drop.sh          # File drops reach the receiving Mac window in pasteboard order. Also in CI
+./scripts/test-mac-notice.sh             # Notices above the player bar, their action and outline. Also in CI
 
 # Add --ios to run these with UIKit on this Mac
 ./scripts/test-player.sh               # Artwork, buttons, and scrubbing (Mac needs cua-driver)
