@@ -834,6 +834,32 @@ static CGImageRef bk_picture_decode_cgimage(NSString *path) {
     return cg;
 }
 
+/// Keeps a picture that is smaller than the window in its middle, also while it is zoomed. A clip view by itself puts it into
+/// the corner, wherever its frame says it is.
+@interface BKPictureClipView : NSClipView
+@end
+@implementation BKPictureClipView
+- (NSRect)constrainBoundsRect:(NSRect)proposed {
+    NSRect r = [super constrainBoundsRect:proposed];
+    NSRect doc = self.documentView.frame;
+    if (doc.size.width < r.size.width) r.origin.x = NSMidX(doc) - r.size.width * 0.5;
+    if (doc.size.height < r.size.height) {
+        // 12 pt lower at any zoom, for the counter and the Close button, as far as there is room
+        CGFloat zoom = self.frame.size.height / r.size.height;
+        CGFloat down = fmin(12.0 / zoom, (r.size.height - doc.size.height) * 0.5);
+        r.origin.y = NSMidY(doc) - r.size.height * 0.5 + (self.isFlipped ? -down : down);
+    }
+    return r;
+}
+@end
+
+/// Its disk is its layer, so it must have the size that the constraints say: a plain button is 4 pt higher than that.
+@interface BKPictureCloseButton : NSButton
+@end
+@implementation BKPictureCloseButton
+- (NSEdgeInsets)alignmentRectInsets { return NSEdgeInsetsZero; }
+@end
+
 @interface BKPictureViewer : NSView <NSGestureRecognizerDelegate>
 @property (nonatomic, strong) NSArray<NSString *> *paths;
 @property (nonatomic, assign) NSInteger index;
@@ -865,7 +891,8 @@ static CGImageRef bk_picture_decode_cgimage(NSString *path) {
     _loaded = NO;
     _zoomed = NO;
     self.wantsLayer = YES;
-    self.layer.backgroundColor = [NSColor colorWithWhite:0.0 alpha:0.92].CGColor;
+    self.layer.backgroundColor = [NSColor colorWithWhite:0.0 alpha:0.94].CGColor;
+    self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     self.accessibilityElement = YES;
     self.accessibilityRole = NSAccessibilityImageRole;
     self.accessibilityLabel = @"Picture Viewer";
@@ -882,6 +909,10 @@ static CGImageRef bk_picture_decode_cgimage(NSString *path) {
     _scroll.magnification = 1.0;
     _scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [self addSubview:_scroll];
+
+    BKPictureClipView *clip = [[BKPictureClipView alloc] initWithFrame:_scroll.bounds];
+    clip.drawsBackground = NO;
+    _scroll.contentView = clip;
 
     _imageView = [[NSImageView alloc] initWithFrame:NSZeroRect];
     _imageView.imageScaling = NSImageScaleProportionallyUpOrDown;
@@ -913,8 +944,18 @@ static CGImageRef bk_picture_decode_cgimage(NSString *path) {
     _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:_statusLabel];
 
-    _closeButton = [NSButton buttonWithTitle:@"Close" target:self action:@selector(bkCloseButtonClicked:)];
-    _closeButton.bezelStyle = NSBezelStyleCircular;
+    NSImage *cross = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"Close"];
+    _closeButton = [BKPictureCloseButton buttonWithImage:[cross imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:13.0 weight:NSFontWeightSemibold]] ?: cross
+                                      target:self action:@selector(bkCloseButtonClicked:)];
+    // A disk with a rim of its own: a system bezel is black here in a light window, as is what lies behind it
+    _closeButton.bordered = NO;
+    _closeButton.contentTintColor = [NSColor colorWithWhite:1.0 alpha:0.92];
+    _closeButton.wantsLayer = YES;
+    _closeButton.layer.backgroundColor = [NSColor colorWithWhite:0.24 alpha:1.0].CGColor;
+    _closeButton.layer.cornerRadius = 16.0;
+    _closeButton.layer.borderWidth = 1.0;
+    _closeButton.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.28].CGColor;
+    _closeButton.toolTip = @"Close";
     _closeButton.refusesFirstResponder = YES;
     _closeButton.keyEquivalent = @"";
     _closeButton.accessibilityLabel = @"Close";
@@ -926,7 +967,9 @@ static CGImageRef bk_picture_decode_cgimage(NSString *path) {
         [_counterLabel.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
         [_statusLabel.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
         [_statusLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
-        [_closeButton.topAnchor constraintEqualToAnchor:self.topAnchor constant:12.0],
+        [_closeButton.topAnchor constraintEqualToAnchor:self.topAnchor constant:10.0],
+        [_closeButton.widthAnchor constraintEqualToConstant:32.0],
+        [_closeButton.heightAnchor constraintEqualToConstant:32.0],
         [_closeButton.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-14.0],
     ]];
 
@@ -981,7 +1024,10 @@ static CGImageRef bk_picture_decode_cgimage(NSString *path) {
     if (k > 1.0) k = 1.0;
     CGFloat w = fmax(1.0, isz.width * k);
     CGFloat h = fmax(1.0, isz.height * k);
-    _imageView.frame = NSMakeRect((b.size.width - w) * 0.5, (b.size.height - h) * 0.5 + 12.0, w, h);
+    _imageView.frame = NSMakeRect(0.0, 0.0, w, h);
+    NSClipView *clip = _scroll.contentView;
+    [clip scrollToPoint:[clip constrainBoundsRect:clip.bounds].origin];
+    [_scroll reflectScrolledClipView:clip];
 }
 - (void)bkUpdateLabels {
     NSInteger count = (NSInteger)_paths.count;
@@ -1009,7 +1055,6 @@ static CGImageRef bk_picture_decode_cgimage(NSString *path) {
         _loaded = YES;
         _statusLabel.stringValue = @"";
         _statusLabel.hidden = YES;
-        [_scroll.contentView scrollToPoint:NSZeroPoint];
         [self fitImage];
         return;
     }
@@ -1057,9 +1102,11 @@ static CGImageRef bk_picture_decode_cgimage(NSString *path) {
 - (void)bkCloseButtonClicked:(id)sender { (void)sender; [self bkClose]; }
 - (void)bkToggleZoomAtPoint:(NSPoint)pt {
     if (!_imageView.image) return;
+    pt = [_scroll.contentView convertPoint:pt fromView:_scroll];
     if (_scroll.magnification > 1.05) {
         _zoomed = NO;
         [_scroll setMagnification:1.0 centeredAtPoint:pt];
+        [self fitImage]; // the window may have another size by now
     } else {
         _zoomed = YES;
         [_scroll setMagnification:2.5 centeredAtPoint:pt];
