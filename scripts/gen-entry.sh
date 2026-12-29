@@ -105,7 +105,7 @@ cat > "$OUT_FILE" <<EOF
 namespace ${PKG_NAME}
 
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { bloodkit.BkHost, bloodkit.BkDbHost } {${WORK_START}
+    provide { bloodkit.BkHost, bloodkit.BkDbHost, std.sys.SystemEnv } {${WORK_START}
         bloodkit.ui_mac_run<Data, Win, Msg>(
             "${APP_TITLE}",
             "${BUNDLE_ID}",
@@ -119,7 +119,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 
 @export("bk_macos_live_tick")
 pub fn bk_macos_live_tick(app_handle: u64, win_handle: u64) {
-    provide { bloodkit.BkHost, bloodkit.BkDbHost } {
+    provide { bloodkit.BkHost, bloodkit.BkDbHost, std.sys.SystemEnv } {
         bloodkit.ui_mac_live_tick<Data, Win, Msg>(
             app_handle,
             win_handle,

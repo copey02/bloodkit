@@ -69,6 +69,37 @@ if [[ "$RELEASE" -eq 0 ]]; then BUILD+=(--dev); fi
 
 # --- The simulators ---
 
+LOCK_WAIT="${BK_LOOK_LOCK_WAIT:-10}"
+[[ "$LOCK_WAIT" =~ ^(0|[1-9][0-9]*)$ ]] || misuse "BK_LOOK_LOCK_WAIT must be a nonnegative whole number of seconds."
+[[ "${BK_SIMCTL_TIMEOUT:-45}" =~ ^[1-9][0-9]*$ ]] || misuse "BK_SIMCTL_TIMEOUT must be a positive whole number of seconds."
+
+# Bound device discovery too. Kill the whole group if xcrun or the lane picker spawned simctl.
+bounded() {
+    /usr/bin/python3 -B - "${BK_SIMCTL_TIMEOUT:-$1}" "${@:2}" <<'PY'
+import os, signal, subprocess, sys
+timeout, cmd = int(sys.argv[1]), sys.argv[2:]
+# An app that isn't running is normal. A timeout while terminating it still matters.
+terminate = cmd[:3] == ["xcrun", "simctl", "terminate"]
+proc = subprocess.Popen(cmd, start_new_session=True, stderr=subprocess.DEVNULL if terminate else None)
+try:
+    rc = proc.wait(timeout=timeout)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+    print(f"bk look: CoreSimulator did not respond within {timeout}s; try killall -9 com.apple.CoreSimulator.CoreSimulatorService", file=sys.stderr)
+    sys.exit(124)
+sys.exit(0 if terminate else rc)
+PY
+}
+simctl() {
+    local timeout=45
+    if [[ "$1" == bootstatus ]]; then timeout=90; fi
+    bounded "$timeout" xcrun simctl "$@"
+}
+
 LANES_DIR="$HOME/Library/Caches/bloodkit/lanes"
 if [[ -f "$ROOT/scripts/lib-local-lock.sh" ]]; then
     export BK_LANE_CLAIM_DIR="$LANES_DIR"
@@ -117,26 +148,26 @@ release_claims() {
 
 # One line for each: UDID, tab, label. Without a UDID, the iPhone that `bk run ios` takes, and a Duo if there is one.
 if [[ -n "$LANE" && -f "$ROOT/scripts/sim_lanes.py" ]]; then
-    DEVICES="$(/usr/bin/python3 -B "$ROOT/scripts/sim_lanes.py" choose --scripts "$ROOT/scripts" --phone "$PHONE" --duo "$DUO" --lane "$LANE" --pid "$$" --lanes-dir "$LANES_DIR")" || exit 1
+    DEVICES="$(bounded 45 /usr/bin/python3 -B "$ROOT/scripts/sim_lanes.py" choose --scripts "$ROOT/scripts" --phone "$PHONE" --duo "$DUO" --lane "$LANE" --pid "$$" --lanes-dir "$LANES_DIR")" || exit 1
 else
-DEVICES="$(/usr/bin/python3 -B - "$ROOT/scripts" "$PHONE" "$DUO" <<'PY'
-import json, re, subprocess, sys
+LIST="$(simctl list devices available -j)"
+DEVICES="$(/usr/bin/python3 -B - "$ROOT/scripts" "$PHONE" "$DUO" 3<<< "$LIST" <<'PY'
+import json, re, sys
 sys.path.insert(0, sys.argv[1])
 import dev_loop
 phone, duo = sys.argv[2:]
 try:
-    chosen = [dev_loop.choose_ios_simulator(udid, allow_boot=True)[0] for udid in ([phone] if phone else [""])]
+    data = json.load(open(3))
+    chosen = [dev_loop.select_ios_simulator(data, phone, allow_boot=True)[0]]
     if duo:
-        chosen.append(dev_loop.choose_ios_simulator(duo, allow_boot=True)[0])
-    out = subprocess.run(["xcrun", "simctl", "list", "devices", "available", "-j"], capture_output=True, text=True, check=True)
-    data = json.loads(out.stdout)
+        chosen.append(dev_loop.select_ios_simulator(data, duo, allow_boot=True)[0])
     if not phone and not duo:
         duos = [(rank, d) for _, _, rank, d in dev_loop.list_ios_simulators(data) if "Duo" in dev_loop.simulator_kind(d)]
         if duos:
             chosen.append(dev_loop.highest_ranked_device(duos))
 except dev_loop.Stop as error:
     sys.exit("bk look: %s" % error)
-except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
     sys.exit("bk look: cannot read simulator devices. Run bk doctor.")
 seen = set()
 for d in chosen:
@@ -148,17 +179,23 @@ PY
 fi
 
 # Claim the selected simulators before building, so a dying build releases them.
+LOCK_DEADLINE=$((SECONDS + LOCK_WAIT))
+trap 'release_claims' EXIT
 if [[ -n "$DEVICES" ]]; then
     while IFS=$'\t' read -r CLAIM_UDID _; do
         [[ -n "$CLAIM_UDID" ]] || continue
-        if ! _claim_acquire "$CLAIM_UDID" "$$"; then
-            release_claims
-            die "another 'bk look' is running on this Mac. Try again when it is done."
-        fi
+        until _claim_acquire "$CLAIM_UDID" "$$"; do
+            claim="$LANES_DIR/$CLAIM_UDID.claim"
+            [[ ! -L "$claim" ]] || die "$claim must not be a link."
+            if [[ "$SECONDS" -ge "$LOCK_DEADLINE" ]]; then
+                holder="$(_claim_read "$claim" pid || true)"
+                die "another 'bk look' is running on $CLAIM_UDID (PID ${holder:-unknown}). Try again when it is done."
+            fi
+            sleep 0.2
+        done
         CLAIMED_UDIDS+=("$CLAIM_UDID")
     done <<< "$DEVICES"
 fi
-trap 'release_claims' EXIT
 
 # --- Build ---
 
@@ -174,14 +211,20 @@ if [[ -L "$LOCKS/look.lock" ]]; then die "$LOCKS/look.lock must not be a link.";
 LOCK_COUNT=0
 while IFS=$'\t' read -r LOCK_UDID _; do
     [[ -n "$LOCK_UDID" ]] || continue
+    lock="$LOCKS/look-$LOCK_UDID.lock"
+    [[ ! -L "$lock" ]] || die "$lock must not be a link."
     if [[ "$LOCK_COUNT" -eq 0 ]]; then
-        if [[ -L "$LOCKS/look-$LOCK_UDID.lock" ]]; then die "$LOCKS/look-$LOCK_UDID.lock must not be a link."; fi
-        exec 9>>"$LOCKS/look-$LOCK_UDID.lock"
-        lockf -s -t 0 9 || die "another 'bk look' is running on this Mac. Try again when it is done."
+        exec 9>>"$lock"
+        fd=9
     else
-        if [[ -L "$LOCKS/look-$LOCK_UDID.lock" ]]; then die "$LOCKS/look-$LOCK_UDID.lock must not be a link."; fi
-        exec 8>>"$LOCKS/look-$LOCK_UDID.lock"
-        lockf -s -t 0 8 || die "another 'bk look' is running on this Mac. Try again when it is done."
+        exec 8>>"$lock"
+        fd=8
+    fi
+    remaining=$((LOCK_DEADLINE - SECONDS))
+    if [[ "$remaining" -lt 0 ]]; then remaining=0; fi
+    if ! lockf -s -t "$remaining" "$fd"; then
+        holder="$(lsof -t "$lock" 8>&- 9>&- 2>/dev/null | grep -vx "$$" | head -n 1 || true)"
+        die "another 'bk look' is running on $LOCK_UDID (PID ${holder:-unknown}). Try again when it is done."
     fi
     LOCK_COUNT=$((LOCK_COUNT + 1))
 done <<< "$DEVICES"
@@ -206,18 +249,20 @@ UDID="" OLD_APPEARANCE="" OLD_SIZE="" FAILED=0 DISPLAY_ARG=()
 # Tries both settings. What fails stays pending, so `finish` tries only that again: two times in all for each device.
 restore() {
     if [[ -z "$UDID" ]]; then return 0; fi
-    xcrun simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+    local rc=0
+    simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null || rc=$?
     if [[ -n "$OLD_APPEARANCE" ]]; then
-        if xcrun simctl ui "$UDID" appearance "$OLD_APPEARANCE"; then OLD_APPEARANCE=""
+        if simctl ui "$UDID" appearance "$OLD_APPEARANCE"; then OLD_APPEARANCE=""
         else echo "bk look: could not restore appearance $OLD_APPEARANCE on $UDID" >&2; fi
     fi
     if [[ -n "$OLD_SIZE" ]]; then
-        if xcrun simctl ui "$UDID" content_size "$OLD_SIZE"; then OLD_SIZE=""
+        if simctl ui "$UDID" content_size "$OLD_SIZE"; then OLD_SIZE=""
         else echo "bk look: could not restore content size $OLD_SIZE on $UDID" >&2; fi
     fi
     # Counted here, so a try that a signal cuts short is not one of the two
     if [[ -n "$OLD_APPEARANCE$OLD_SIZE" ]]; then FAILED=$((FAILED + 1)); return 1; fi
     UDID=""
+    return "$rc"
 }
 finish() {
     local rc=$?
@@ -235,7 +280,7 @@ trap 'exit 130' INT
 trap 'exit 141' PIPE
 trap 'exit 143' TERM
 
-shoot() { xcrun simctl io "$UDID" screenshot ${DISPLAY_ARG[@]+"${DISPLAY_ARG[@]}"} "$1" > "$TMP/shoot.log" 2>&1; }
+shoot() { simctl io "$UDID" screenshot ${DISPLAY_ARG[@]+"${DISPLAY_ARG[@]}"} "$1" > "$TMP/shoot.log" 2>&1; }
 
 # Asks contact-sheet a yes or no question. Any other exit code than 0 and 1 is no answer.
 is() {
@@ -293,10 +338,10 @@ unset SIMCTL_CHILD_BK_LOOK_SCENE
 if [[ -n "$SCENE" ]]; then export SIMCTL_CHILD_BK_LOOK_SCENE="$SCENE"; fi
 while IFS=$'\t' read -r NEXT DEVICE <&3; do
     N=$((N + 1)) PID="" FAILED=0
-    xcrun simctl bootstatus "$NEXT" -b > /dev/null
+    simctl bootstatus "$NEXT" -b > /dev/null
     # Without both settings there is nothing to give back, so then nothing may be changed.
-    OLD_APPEARANCE="$(xcrun simctl ui "$NEXT" appearance)" || OLD_APPEARANCE=""
-    OLD_SIZE="$(xcrun simctl ui "$NEXT" content_size)" || OLD_SIZE=""
+    OLD_APPEARANCE="$(simctl ui "$NEXT" appearance)" || OLD_APPEARANCE=""
+    OLD_SIZE="$(simctl ui "$NEXT" content_size)" || OLD_SIZE=""
     case "$OLD_APPEARANCE" in
         light|dark) ;;
         *) die "cannot read the appearance of $DEVICE (got '$OLD_APPEARANCE'), so it was left as it is." ;;
@@ -307,21 +352,21 @@ while IFS=$'\t' read -r NEXT DEVICE <&3; do
         accessibility-extra-extra-large|accessibility-extra-extra-extra-large) ;;
         *) die "cannot read the text size of $DEVICE (got '$OLD_SIZE'), so it was left as it is." ;;
     esac
+    simctl terminate "$NEXT" "$BUNDLE_ID" >/dev/null
     UDID="$NEXT"  # from here on, `restore` has something to do
-    xcrun simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
-    xcrun simctl install "$UDID" "$APP"
-    xcrun simctl ui "$UDID" appearance light
-    xcrun simctl ui "$UDID" content_size large
+    simctl install "$UDID" "$APP"
+    simctl ui "$UDID" appearance light
+    simctl ui "$UDID" content_size large
     find_display
     settle "$TMP/home.png" "" 5 || true  # what the app has to replace
-    PID="$(xcrun simctl launch "$UDID" "$BUNDLE_ID" | sed -n 's/^.*: \([0-9][0-9]*\)$/\1/p')"
+    PID="$(simctl launch "$UDID" "$BUNDLE_ID" | sed -n 's/^.*: \([0-9][0-9]*\)$/\1/p')"
     [[ -n "$PID" ]] || die "$NAME did not start on $DEVICE."
     pose Light "$TMP/$N-light.png" "$TMP/home.png" 15
     if is --same "$TMP/home.png" "$TMP/$N-light.png"; then die "$NAME started on $DEVICE but never came on screen."; fi
-    xcrun simctl ui "$UDID" appearance dark
+    simctl ui "$UDID" appearance dark
     pose Dark "$TMP/$N-dark.png" "$TMP/$N-light.png" 5
-    xcrun simctl ui "$UDID" appearance light
-    xcrun simctl ui "$UDID" content_size "$LARGEST"
+    simctl ui "$UDID" appearance light
+    simctl ui "$UDID" content_size "$LARGEST"
     pose "Largest text" "$TMP/$N-text.png" "$TMP/$N-dark.png" 5
     restore || die "$DEVICE did not get its settings back."
 done 3<<< "$DEVICES"

@@ -105,7 +105,7 @@ for paths, mode, flags in [
     (['scripts/bk_diag.py', 'scripts/bk_recipe.py', 'scripts/bk_verify.py', 'scripts/verify_plan.py', 'scripts/bk_host_cache.py'], 'tools', ''),
     (['scripts/bkclient.c', 'scripts/bkd.py', 'scripts/sim_lanes.py'], 'tools', ''),
     (['scripts/bk_doctor.py', 'scripts/bk_warmup.py', 'scripts/bk_upgrade.py', 'scripts/bk_vendor.py'], 'tools', ''),
-    (['scripts/bk_ship.py', 'scripts/grade_app.py', 'scripts/test-api-lint.py'], 'tools', ''),
+    (['scripts/bk_ship.py', 'scripts/grade_app.py', 'scripts/test-api-lint.py', 'scripts/test-gauntlet-p0-cli.py'], 'tools', ''),
     (['scripts/test-r4-p1-toolchain.py'], 'code', 'ib'),
     (['scripts/test-r4-p2-docs-ergonomics-audit.sh', 'scripts/test-r4-p3-db-undo-kept.sh'], 'code', 'ib'),
     (['scripts/test-bk-diag.py', 'scripts/test-bk-verify.py', 'scripts/test-recipes.py'], 'tools', ''),

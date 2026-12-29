@@ -467,12 +467,13 @@ priv fn ui_harness_audit_plan<D, W, M: std.Clone + std.Storable>(
 /// The audit of the state the harness is in now, at every size and appearance of `ui_audit_profiles_with(o)`.
 priv fn ui_harness_audit<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, o: UiAuditOptions) -> UiAuditReport {
     let out = UiAuditReport.new()
+    let pure = audit_pure_new()
     let profiles = ui_audit_profiles_with(o)
     for i in 0..profiles.len() {
         let p = profiles[i].clone()
         let plan = ui_harness_audit_plan(mut h, p, Vec.new())
         if audit_has_canvas(plan) { plan = ui_harness_audit_plan(mut h, p, audit_pure_widths(p, plan.clone())) }
-        ui_audit_plan_pure(p, plan.clone(), mut out)
+        audit_pure_into(p, plan.clone(), mut pure, mut out)
         if p.rtl {
             let ltr = p.clone()
             ltr.rtl = false
@@ -567,10 +568,15 @@ priv fn test_page_row(page: UiPagePlan, list: str, id: str) -> Option<str> {
             for r in section.rows { if r.id == id { return .Some(r.title.clone()) } }
         }
     }
+    // An `adaptive_collection` with room for tiles is planned as a grid
+    for g in page.grids {
+        if g.id != list { continue }
+        for item in g.items { if item.id == id { return .Some(item.title.clone()) } }
+    }
     .None
 }
 
-/// The title of a row in the current plan, or None.
+/// The title of a row, or of a grid's tile, in the current plan, or None.
 pub fn UiTestHarness.row_title<D, W, M>(h: UiTestHarness<D, W, M>, list: str, id: str) -> Option<str> {
     for d in h.plan.destinations {
         if test_page_row(d.root_page, list, id) is .Some(title) { return .Some(title) }
@@ -583,7 +589,12 @@ pub fn UiTestHarness.row_title<D, W, M>(h: UiTestHarness<D, W, M>, list: str, id
 }
 
 priv fn test_form_has(sections: Vec<UiFormSectionPlan>, id: str) -> bool {
-    for section in sections { for c in section.controls { if c.id == id { return true } } }
+    for section in sections {
+        for c in section.controls {
+            if c.id == id { return true }
+            for b in c.buttons { if b.id == id { return true } }
+        }
+    }
     false
 }
 
@@ -592,7 +603,7 @@ priv fn test_page_has(page: UiPagePlan, id: str) -> bool {
     test_form_has(page.form_sections, id)
 }
 
-/// Fails unless a form control or toolbar button with this id is declared.
+/// Fails unless a form control, one of a `button_row`'s buttons or a toolbar button with this id is declared.
 pub fn UiTestHarness.assert_has_control<D, W, M>(h: UiTestHarness<D, W, M>, id: str) needs { std.test.Asserts } {
     if test_form_has(h.plan.sheet.form_sections, id) { return }
     for d in h.plan.destinations {
@@ -602,12 +613,12 @@ pub fn UiTestHarness.assert_has_control<D, W, M>(h: UiTestHarness<D, W, M>, id: 
     std.test.fail_msg("Missing control '${id}'")
 }
 
-/// Fails unless the list has this row.
+/// Fails unless the list or grid has this row.
 pub fn UiTestHarness.assert_row<D, W, M>(h: UiTestHarness<D, W, M>, list: str, id: str) needs { std.test.Asserts } {
     std.test.assert_msg(h.row_title(list, id) is .Some(_), "Missing row '${list}::${id}'")
 }
 
-/// Fails if the list has this row.
+/// Fails if the list or grid has this row.
 pub fn UiTestHarness.assert_absent<D, W, M>(h: UiTestHarness<D, W, M>, list: str, id: str) needs { std.test.Asserts } {
     std.test.assert_msg(h.row_title(list, id) is .None, "Unexpected row '${list}::${id}'")
 }

@@ -709,8 +709,15 @@ pub fn CanvasScope.circle<Msg>(mut cv: CanvasScope<Msg>, cx: f32, cy: f32, r: f3
 
 /// One line of text that starts at `x`. `y` is the top of its line box, which is `size * 1.3` high. It is not the baseline or
 /// the middle. The other `cv.text_*` calls place `y` the same way.
+///
+/// In all of them `.Default` is the colour of a label, `.Gray` that of a secondary label and `.Accent` the app's tint.
 pub fn CanvasScope.text<Msg>(mut cv: CanvasScope<Msg>, text: str, x: f32, y: f32, size: f32, weight: u32, tint: UiTint) {
     cv.cmds.push(UiCanvasDraw { kind: UI_CV_TEXT, x, y, w: 0.0, h: 0.0, radius: 0.0, stroke: 0.0, font_size: size, weight, tint, text: text.clone() })
+}
+
+/// `cv.text` in SF Mono, for code and figures.
+pub fn CanvasScope.mono_text<Msg>(mut cv: CanvasScope<Msg>, text: str, x: f32, y: f32, size: f32, weight: u32, tint: UiTint) {
+    cv.cmds.push(UiCanvasDraw { kind: UI_CV_TEXT, x, y, w: 0.0, h: 0.0, radius: 0.0, stroke: 0.0, font_size: size, weight, tint, text: text.clone(), mono: true })
 }
 
 /// Text that ends at `right_x`, by its real width in the font. `y` is the top of its `size * 1.3` line box, as in `cv.text`.
@@ -2013,6 +2020,40 @@ pub fn Section.slider_edit<Msg>(
     }
 }
 
+/// `text_field` that sends `build_msg(new_text)` with every edit instead of binding a variable, for text that `on` stores
+/// itself, as in a database.
+@inline
+pub fn Section.text_field_changed<Msg>(
+    mut s: Section<Msg>, id: str, label: str, value: str, placeholder: str,
+    build_msg: (str) -> Msg from { build_msg }
+) {
+    let next = value.clone()
+    s.text_field(id, label, mut next, placeholder)
+    if next != value { s.emitted.push(build_msg(next)) }
+}
+
+/// `text_area` that sends `build_msg(new_text)` with every edit.
+@inline
+pub fn Section.text_area_changed<Msg>(
+    mut s: Section<Msg>, id: str, label: str, value: str, height: f32,
+    build_msg: (str) -> Msg from { build_msg }
+) {
+    let next = value.clone()
+    s.text_area(id, label, mut next, height)
+    if next != value { s.emitted.push(build_msg(next)) }
+}
+
+/// `text_area_ex` that sends `build_msg(new_text)` with every edit.
+@inline
+pub fn Section.text_area_ex_changed<Msg>(
+    mut s: Section<Msg>, id: str, label: str, value: str, height: f32, options: TextAreaOptions,
+    build_msg: (str) -> Msg from { build_msg }
+) {
+    let next = value.clone()
+    s.text_area_ex(id, label, mut next, height, options)
+    if next != value { s.emitted.push(build_msg(next)) }
+}
+
 /// Match by value. Only paired labels and values can be selected.
 @inline
 pub fn Section.picker_value_changed<Msg, T: std.Eq>(
@@ -2157,13 +2198,14 @@ pub fn Section.text_area_submit<Msg>(
     s.plan.controls.push(move c)
 }
 
-/// Builder-style options for `Section.text_area_ex` / `Section.text_area_submit`.
-pub fn TextAreaOptions.with_plain(mut o: TextAreaOptions, on: bool) -> TextAreaOptions { o.plain = on; o }
-pub fn TextAreaOptions.with_return_key(mut o: TextAreaOptions, key: u32) -> TextAreaOptions { o.return_key = key; o }
-pub fn TextAreaOptions.with_return_sends(mut o: TextAreaOptions, on: bool) -> TextAreaOptions { o.return_sends = on; o }
-pub fn TextAreaOptions.with_alternate_return(mut o: TextAreaOptions, on: bool) -> TextAreaOptions { o.alternate_return = on; o }
-pub fn TextAreaOptions.with_accepts_files(mut o: TextAreaOptions, on: bool) -> TextAreaOptions { o.accepts_files = on; o }
-pub fn TextAreaOptions.with_font_size(mut o: TextAreaOptions, size: f32) -> TextAreaOptions { o.font_size = if size > 0.0 { size } else { 13.0 }; o }
+/// Builder-style options for `Section.text_area_ex` / `Section.text_area_submit`. Each takes the options and gives them
+/// back: `TextAreaOptions.new().with_plain(true).with_font_size(15.0)`.
+pub fn TextAreaOptions.with_plain(move o: TextAreaOptions, on: bool) -> TextAreaOptions { o.plain = on; o }
+pub fn TextAreaOptions.with_return_key(move o: TextAreaOptions, key: u32) -> TextAreaOptions { o.return_key = key; o }
+pub fn TextAreaOptions.with_return_sends(move o: TextAreaOptions, on: bool) -> TextAreaOptions { o.return_sends = on; o }
+pub fn TextAreaOptions.with_alternate_return(move o: TextAreaOptions, on: bool) -> TextAreaOptions { o.alternate_return = on; o }
+pub fn TextAreaOptions.with_accepts_files(move o: TextAreaOptions, on: bool) -> TextAreaOptions { o.accepts_files = on; o }
+pub fn TextAreaOptions.with_font_size(move o: TextAreaOptions, size: f32) -> TextAreaOptions { o.font_size = if size > 0.0 { size } else { 13.0 }; o }
 
 pub fn Section.button<Msg>(mut s: Section<Msg>, id: str, label: str, move msg: Msg) {
     let id = ui_key(s.inputs, UI_CTRL_BUTTON, id)
@@ -2475,6 +2517,331 @@ pub fn Section.canvas<Msg>(
     c.canvas_cmds = move cv.cmds
     c.menus = move cv.menus
     s.plan.controls.push(move c)
+}
+
+// --- Rich text blocks (`s.markdown`, `s.code`, `s.diff`) ---
+// Laid out while `draw` runs, at the width the canvas really has, and drawn as canvas commands. `draw` can't ask the host how
+// wide a text is, so lines break by an estimate and the renderer sets the runs of a line one after the other by their real width.
+
+priv const UI_RICH_PAD: f32 = 12.0
+priv const UI_RICH_CELL_PAD: f32 = 10.0
+
+priv struct UiRichStyle {
+    width: f32
+    light: bool
+    sizing: UiTextSizing
+}
+
+priv fn ui_rich_style(at: UiStackStyle) -> UiRichStyle {
+    let body = (if at.touch { 17.0 } else { 13.0 }) * at.scale
+    let code = (if at.touch { 14.0 } else { 12.0 }) * at.scale
+    let sizing = UiTextSizing.body()
+    sizing.body_size = body
+    sizing.code_size = code
+    sizing.line_h = body * 1.4
+    sizing.code_line_h = code * 1.45
+    sizing.block_gap = body * 0.7
+    UiRichStyle { width: at.width, light: at.light, sizing: move sizing }
+}
+
+/// How wide an ASCII character of SF Pro is, for a size of 1.
+priv fn ui_rich_em(b: u8) -> f32 {
+    if b == 32u8 { return 0.28 }
+    if b == 9u8 { return 1.12 }
+    // i j l I ' ! . , : ; |
+    if b == 105u8 || b == 106u8 || b == 108u8 || b == 73u8 || b == 39u8 || b == 33u8 || b == 46u8 || b == 44u8 || b == 58u8 || b == 59u8 || b == 124u8 { return 0.3 }
+    // f r t ( ) [ ] { } / \ " `
+    if b == 102u8 || b == 114u8 || b == 116u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 47u8 || b == 92u8 || b == 34u8 || b == 96u8 { return 0.4 }
+    if b == 109u8 || b == 77u8 { return 0.9 } // m M
+    if b == 87u8 || b == 64u8 { return 1.0 } // W @
+    if b == 119u8 || b == 37u8 { return 0.84 } // w %
+    if b == 67u8 || b == 68u8 || b == 71u8 || b == 72u8 || b == 78u8 || b == 79u8 || b == 81u8 || b == 85u8 { return 0.78 } // C D G H N O Q U
+    if b >= 65u8 && b <= 90u8 { return 0.69 }
+    if b >= 48u8 && b <= 57u8 { return 0.65 }
+    if b >= 97u8 && b <= 122u8 { return 0.6 }
+    0.66
+}
+
+/// `ui_text_measure_approx` with the widths of the letters, so that a line seldom ends early and never past the edge.
+priv fn ui_rich_measure(s: str, size: f32, weight: u16, font: u8) -> f32 {
+    let em: f32 = 0.0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 128u8 && b < 192u8 { continue } // inside a character
+        em = em + if b >= 240u8 { 1.4 } else if b >= 226u8 { 1.02 } else if font == UI_FONT_MONO { if b == 9u8 { 2.48 } else { 0.62 } } else if b >= 128u8 { 0.7 } else { ui_rich_em(b) }
+    }
+    em * size * (if font != UI_FONT_MONO && weight >= 600u16 { 1.06 } else { 1.0 })
+}
+
+priv fn ui_rich_tint(sp: UiTextSpan, light: bool) -> UiTint {
+    let named: UiTint = match sp.token {
+        UI_TOK_KEYWORD => .Pink,
+        UI_TOK_TYPE => .Teal,
+        UI_TOK_STRING => .Red,
+        UI_TOK_NUMBER => .Indigo,
+        UI_TOK_FUNC => .Purple,
+        UI_TOK_META => .Orange,
+        UI_TOK_VAR => .Teal,
+        UI_TOK_ADD => .Green,
+        UI_TOK_DEL => .Red,
+        UI_TOK_HEADING => .Indigo,
+        UI_TOK_COMMENT => return .Gray,
+        UI_TOK_LINK => return .Accent,
+        _ => match sp.ink {
+            UI_INK_LINK => return .Accent,
+            UI_INK_MUTED => return .Gray,
+            UI_INK_FAINT => return .Gray,
+            // The changed lines of a diff stand on a band of their own colour, which takes contrast from the usual accent
+            UI_INK_GREEN => return .Custom(ui_accent(.Green, light, true)),
+            UI_INK_RED => return .Custom(ui_accent(.Red, light, true)),
+            _ => return .Default,
+        },
+    }
+    .Custom(ui_accent(named, light, false)) // the system colours are too light for small text
+}
+
+/// Whether two runs of a line can be drawn as one. A layout has a run for every word.
+priv fn ui_rich_same(a: UiTextSpan, b: UiTextSpan) -> bool {
+    a.size == b.size && a.weight == b.weight && a.font == b.font && a.ink == b.ink && a.token == b.token && a.style == b.style
+}
+
+priv fn ui_rich_cmd(mut out: Vec<UiCanvasDraw>, kind: u32, x: f32, y: f32, w: f32, h: f32, radius: f32, tint: UiTint) {
+    out.push(UiCanvasDraw { kind, x, y, w, h, radius, stroke: 0.0, font_size: 0.0, weight: 400u32, tint, text: "" })
+}
+
+/// Draws laid-out lines with their top left at `(x, y)`; `chips` puts inline code on a chip. A cell of a table has a width
+/// to align its lines in (`align`: 0 leading, 1 centre, 2 trailing).
+priv fn ui_rich_lines(mut out: Vec<UiCanvasDraw>, spans: [UiTextSpan], lines: [UiTextLine], x: f32, y: f32, align: u8, w: f32, chips: bool, light: bool) {
+    for li in 0..lines.len() {
+        let first = lines[li].span_first.to_u64()
+        let end = first + lines[li].span_count.to_u64()
+        let tallest: f32 = 0.0
+        let line_w: f32 = 0.0
+        for i in first..end {
+            tallest = fmax_f32(tallest, spans[i].size)
+            line_w = line_w + spans[i].w
+        }
+        let top = y + lines[li].y + (lines[li].h - tallest * 1.3) * 0.5
+        let at = x + (if align == 1u8 { (w - line_w) * 0.5 } else if align == 2u8 { w - line_w } else { 0.0 })
+        let i = first
+        while i < end {
+            let sp = spans[i].clone()
+            let text = sp.text.clone()
+            let run_w = sp.w
+            let j = i + 1u64
+            while j < end && ui_rich_same(sp, spans[j]) {
+                text.push(spans[j].text)
+                run_w = run_w + spans[j].w
+                j = j + 1u64
+            }
+            out.push(UiCanvasDraw {
+                kind: if i == first { UI_CV_TEXT } else { UI_CV_TEXT_FLOW },
+                x: at, y: top + tallest - sp.size, w: run_w, h: 0.0, // on one baseline
+                radius: if chips && (sp.style & MD_CODE) != 0u32 { 4.0 } else { 0.0 },
+                stroke: if (sp.style & MD_STRIKE) != 0u32 { fmax_f32(1.0, sp.size * 0.06) } else { 0.0 },
+                font_size: sp.size, weight: sp.weight.to_u32(), tint: ui_rich_tint(sp, light), text: text.replace("\t", "    "),
+                mono: sp.font == UI_FONT_MONO, italic: sp.font == UI_FONT_ITALIC,
+            })
+            at = at + run_w
+            i = j
+        }
+    }
+}
+
+/// Inline Markdown wrapped to `width`. A line break in the source is a space, and one after two spaces starts a line.
+priv fn ui_rich_inline(doc: MdDoc, spans: [MdSpan], width: f32, size: f32, weight: u16, st: UiRichStyle) -> UiTextLayout {
+    let sizing = st.sizing.clone()
+    sizing.line_h = size * 1.4
+    let b = ui_builder_new(width, sizing)
+    let kind = MdBlock { kind: MD_BLOCK_PARAGRAPH }
+    for i in 0..spans.len() {
+        let sp = spans[i].clone()
+        let text = doc.text[sp.off..(sp.off + sp.len)].clone()
+        let before = if i > 0u64 { spans[i - 1u64].off + spans[i - 1u64].len } else { 0u64 }
+        let breaks = i > 0u64 && before < doc.text.len() && doc.text.byte(before) == 10u8 && sp.off > before
+        if breaks && doc.text[0u64..before].ends_with("  ") {
+            ui_builder_newline(mut b)
+        } else if breaks && !doc.text[0u64..before].ends_with(" ") {
+            ui_builder_add_run(mut b, UiStyleRun.new(" ", UI_NO_SRC, 0u32, size), ui_rich_measure)
+        }
+        if i == 0u64 || breaks {
+            let lead = 0u64
+            while lead < text.len() && (text.byte(lead) == 32u8 || text.byte(lead) == 9u8) { lead = lead + 1u64 }
+            text = text[lead..text.len()].clone()
+        }
+        let run = UiStyleRun.new(text, UI_NO_SRC, 0u32, if (sp.style & MD_CODE) != 0u32 { size * 0.9 } else { size })
+        run.style = sp.style
+        run.ink = md_span_ink(kind, sp.style)
+        run.font = md_span_font(kind, sp.style)
+        run.weight = if (sp.style & MD_BOLD) != 0u32 { 700u16 } else { weight }
+        ui_builder_add_run(mut b, run, ui_rich_measure)
+    }
+    ui_builder_finish(move b, 0u64)
+}
+
+/// Draws a table and returns its height. Columns share the width; those too wide for it wrap.
+priv fn ui_rich_table(mut out: Vec<UiCanvasDraw>, doc: MdDoc, rows: [MdRow], y: f32, st: UiRichStyle) -> f32 {
+    let size = st.sizing.body_size * 0.94
+    let ideal: Vec<f32> = Vec.new()
+    let least: Vec<f32> = Vec.new()
+    for r in 0..rows.len() {
+        for c in 0..rows[r].cells.len() {
+            if c == ideal.len() { ideal.push(0.0); least.push(0.0) }
+            let cell = ui_rich_inline(doc, rows[r].cells[c].spans.view_of(), 100000.0, size, if r == 0u64 { 600u16 } else { 400u16 }, st)
+            let w = 2.0 * UI_RICH_CELL_PAD
+            for sp in cell.spans { w = w + sp.w }
+            ideal[c] = fmax_f32(ideal[c], w)
+            least[c] = fmin_f32(ideal[c], size * 3.0 + 2.0 * UI_RICH_CELL_PAD)
+        }
+    }
+    let cols = ideal.len()
+    if cols == 0u64 { return 0.0 }
+    let widths = ui_button_row_widths(ideal.view_of(), least.view_of(), 0.0, st.width)
+    let sum: f32 = 0.0
+    for w in widths { sum = sum + w }
+    let spare = fmax_f32(0.0, st.width - sum) / cols.to_f32()
+    let card = out.len()
+    ui_rich_cmd(mut out, UI_CV_CARD, 0.0, y, st.width, 0.0, 8.0, .Default)
+    let at = y
+    for r in 0..rows.len() {
+        if r > 0u64 { ui_rich_cmd(mut out, UI_CV_DIVIDER, 0.0, at, st.width, 1.0, 0.0, .Gray) }
+        let row_h = size * 1.4
+        let x: f32 = 0.0
+        for c in 0..rows[r].cells.len() {
+            let w = widths[c] + spare
+            let cell = ui_rich_inline(doc, rows[r].cells[c].spans.view_of(), w - 2.0 * UI_RICH_CELL_PAD, size, if r == 0u64 { 600u16 } else { 400u16 }, st)
+            ui_rich_lines(mut out, cell.spans.view_of(), cell.lines.view_of(), x + UI_RICH_CELL_PAD, at + 7.0, rows[r].cells[c].align, w - 2.0 * UI_RICH_CELL_PAD, true, st.light)
+            row_h = fmax_f32(row_h, cell.h)
+            x = x + w
+        }
+        at = at + row_h + 14.0
+    }
+    out[card].h = at - y
+    at - y
+}
+
+/// Lays Markdown out from the top left. Returns its height; `out` gets the canvas commands.
+priv fn ui_rich_markdown(doc: MdDoc, st: UiRichStyle, mut out: Vec<UiCanvasDraw>) -> f32 {
+    let body = st.sizing.body_size
+    let code = st.sizing.clone()
+    code.line_h = st.sizing.code_line_h
+    let lexer: Option<HlLexer> = .None
+    let y: f32 = 0.0
+    let above = 0u32
+    for bi in 0..doc.blocks.len() {
+        let b = doc.blocks[bi].clone()
+        if bi > 0u64 {
+            y = y + body * (if above == MD_BLOCK_HEADING || (above == MD_BLOCK_ITEM && b.kind == MD_BLOCK_ITEM) { 0.35 } else if b.kind == MD_BLOCK_HEADING { 1.2 } else { 0.75 })
+        }
+        above = b.kind
+        if b.kind == MD_BLOCK_CODE {
+            let card = out.len()
+            ui_rich_cmd(mut out, UI_CV_CARD, 0.0, y, st.width, 0.0, 8.0, .Default)
+            let parts: Vec<MdBlockLayout> = Vec.new()
+            md_push_block(mut lexer, doc, b, st.width - 2.0 * UI_RICH_PAD, code, ui_rich_measure, [], mut parts)
+            let h = UI_RICH_PAD
+            for p in parts {
+                ui_rich_lines(mut out, p.spans.view_of(), p.lines.view_of(), UI_RICH_PAD, y + h, 0u8, 0.0, false, st.light)
+                h = h + p.h
+            }
+            out[card].h = fmax_f32(h, UI_RICH_PAD + code.line_h) + UI_RICH_PAD
+            y = y + out[card].h
+        } else if b.kind == MD_BLOCK_TABLE {
+            y = y + ui_rich_table(mut out, doc, b.rows.view_of(), y, st)
+        } else if b.kind == MD_BLOCK_RULE {
+            ui_rich_cmd(mut out, UI_CV_DIVIDER, 0.0, y, st.width, 1.0, 0.0, .Gray)
+            y = y + 1.0
+        } else {
+            let x: f32 = 0.0
+            if b.kind == MD_BLOCK_QUOTE { x = body }
+            if b.kind == MD_BLOCK_ITEM {
+                // The text hangs beside its bullet or number
+                let marker = if b.marker == "-" || b.marker == "*" || b.marker == "+" { "•" } else { b.marker.clone() }
+                let left = fmin_f32(b.depth.to_f32(), 6.0) * body
+                x = left + fmax_f32(body * 1.2, ui_rich_measure(marker, body, 400u16, UI_FONT_PROPORTIONAL) + body * 0.35)
+                ui_rich_cmd(mut out, UI_CV_TEXT, left, y + body * 0.05, 0.0, 0.0, 0.0, .Gray)
+                let n = out.len() - 1u64
+                out[n].font_size = body
+                out[n].text = move marker
+            }
+            let size = if b.kind == MD_BLOCK_HEADING { md_span_size(b, 0u32, st.sizing) } else { body }
+            let text = ui_rich_inline(doc, b.spans.view_of(), fmax_f32(st.width - x, size), size, if b.kind == MD_BLOCK_HEADING { 700u16 } else { 400u16 }, st)
+            if b.kind == MD_BLOCK_QUOTE { ui_rich_cmd(mut out, UI_CV_RECT, 0.0, y, 3.0, text.h, 1.5, .Accent) }
+            ui_rich_lines(mut out, text.spans.view_of(), text.lines.view_of(), x, y, 0u8, 0.0, true, st.light)
+            y = y + fmax_f32(text.h, size * 1.4)
+        }
+    }
+    y
+}
+
+/// Code in a card, with the colours of its language. Returns its height.
+priv fn ui_rich_code(lang: str, source: str, st: UiRichStyle, mut out: Vec<UiCanvasDraw>) -> f32 {
+    let lexer = HlLexer.new()
+    let text = if source.ends_with("\n") { source[0u64..(source.len() - 1u64)].clone() } else { source.clone() }
+    let doc = HlDoc.open(lexer, text, lexer.lang_for(lang))
+    let l = doc.layout(0u64, doc.line_count(), st.width - 2.0 * UI_RICH_PAD, true, st.sizing, ui_rich_measure)
+    let h = fmax_f32(l.h, st.sizing.code_line_h) + 2.0 * UI_RICH_PAD
+    ui_rich_cmd(mut out, UI_CV_CARD, 0.0, 0.0, st.width, h, 8.0, .Default)
+    ui_rich_lines(mut out, l.spans.view_of(), l.lines.view_of(), UI_RICH_PAD, UI_RICH_PAD, 0u8, 0.0, false, st.light)
+    h
+}
+
+/// A unified diff in a card, each changed line on a band of its colour. Returns its height.
+priv fn ui_rich_diff(doc: DiffDoc, st: UiRichStyle, mut out: Vec<UiCanvasDraw>) -> f32 {
+    let code = st.sizing.clone()
+    code.line_h = st.sizing.code_line_h
+    let l = diff_layout(doc, st.width - 2.0 * UI_RICH_PAD, code, ui_rich_measure)
+    let h = fmax_f32(l.h, code.line_h) + 2.0 * UI_RICH_PAD
+    ui_rich_cmd(mut out, UI_CV_CARD, 0.0, 0.0, st.width, h, 8.0, .Default)
+    for b in l.boxes {
+        let col = ui_accent(if b.fill == UI_FILL_ADDED { .Green } else if b.fill == UI_FILL_GONE { .Red } else { .Gray }, st.light, false)
+        ui_rich_cmd(mut out, UI_CV_RECT, 0.0, UI_RICH_PAD + b.r.y, st.width, b.r.h, 0.0, .Custom(color_with_alpha(col, if st.light { 0.1 } else { 0.18 })))
+    }
+    ui_rich_lines(mut out, l.spans.view_of(), l.lines.view_of(), UI_RICH_PAD, UI_RICH_PAD, 0u8, 0.0, false, st.light)
+    h
+}
+
+/// Adds the canvas of a rich block. VoiceOver reads `label` in place of the drawing.
+priv fn ui_rich_push<Msg>(mut s: Section<Msg>, id: str, label: str, place: str, width: f32, height: f32, move cmds: Vec<UiCanvasDraw>) {
+    let c = ui_ctrl_base(UI_CTRL_CANVAS, ui_key(s.inputs, UI_CTRL_CANVAS, id), label)
+    c.height = fmax_f32(height, 1.0)
+    c.f32_val = width
+    c.text = place.clone()
+    c.symbol = "stack" // laid out for the text it has, see `Section.stack`
+    c.canvas_cmds = move cmds
+    s.plan.controls.push(move c)
+}
+
+/// Markdown as native-looking text: headings, lists, quotes, tables, inline code and highlighted code blocks. It wraps to the
+/// row, follows Dynamic Type and light and dark, and VoiceOver reads all of it. Links are coloured but can't be tapped, and
+/// a picture shows its description.
+///
+/// It is parsed each time `draw` runs, which is fine for notes and messages. For a long document see `md_parse`.
+pub fn Section.markdown<Msg>(mut s: Section<Msg>, id: str, body: str) {
+    let (place, at) = ui_stack_place(s)
+    let doc = md_parse(body, false)
+    let cmds: Vec<UiCanvasDraw> = Vec.new()
+    let height = ui_rich_markdown(doc, ui_rich_style(at), mut cmds)
+    ui_rich_push(mut s, id, md_plain_text(doc), place, at.width, height, move cmds)
+}
+
+/// Source code in SF Mono on a card, coloured for `lang`: a name or a file extension, such as `"swift"` or `"py"`. One it
+/// doesn't know stays plain. Long lines wrap.
+pub fn Section.code<Msg>(mut s: Section<Msg>, id: str, lang: str, source: str) {
+    let (place, at) = ui_stack_place(s)
+    let cmds: Vec<UiCanvasDraw> = Vec.new()
+    let height = ui_rich_code(lang, source, ui_rich_style(at), mut cmds)
+    ui_rich_push(mut s, id, if lang.len() > 0u64 { "${lang}\n${source}" } else { source.clone() }, place, at.width, height, move cmds)
+}
+
+/// A unified diff (`git diff`) in SF Mono on a card, with added lines on green and removed ones on red. It shows the first
+/// `DIFF_DEFAULT_MAX_LINES` lines.
+pub fn Section.diff<Msg>(mut s: Section<Msg>, id: str, patch: str) {
+    let (place, at) = ui_stack_place(s)
+    let doc = diff_parse(patch, DIFF_DEFAULT_MAX_LINES)
+    let cmds: Vec<UiCanvasDraw> = Vec.new()
+    let height = ui_rich_diff(doc, ui_rich_style(at), mut cmds)
+    ui_rich_push(mut s, id, "+${doc.adds} -${doc.dels}\n${patch}", place, at.width, height, move cmds)
 }
 
 // --- Form Scope ---
@@ -2923,6 +3290,33 @@ pub fn Page.form<Msg>(
     ui_page_end_form(mut p, move f)
 }
 
+/// `s.markdown` as its own form section of a page.
+pub fn Page.markdown<Msg>(mut p: Page<Msg>, id: str, body: str) {
+    let f = ui_page_begin_form(p)
+    let s = ui_form_begin_section(f, "", "")
+    s.markdown(id, body)
+    ui_form_end_section(mut f, move s)
+    ui_page_end_form(mut p, move f)
+}
+
+/// `s.code` as its own form section of a page.
+pub fn Page.code<Msg>(mut p: Page<Msg>, id: str, lang: str, source: str) {
+    let f = ui_page_begin_form(p)
+    let s = ui_form_begin_section(f, "", "")
+    s.code(id, lang, source)
+    ui_form_end_section(mut f, move s)
+    ui_page_end_form(mut p, move f)
+}
+
+/// `s.diff` as its own form section of a page.
+pub fn Page.diff<Msg>(mut p: Page<Msg>, id: str, patch: str) {
+    let f = ui_page_begin_form(p)
+    let s = ui_form_begin_section(f, "", "")
+    s.diff(id, patch)
+    ui_form_end_section(mut f, move s)
+    ui_page_end_form(mut p, move f)
+}
+
 priv fn ui_page_set_empty_state<Msg>(mut p: Page<Msg>, move es: UiEmptyStatePlan) {
     let is_new = !p.plan.empty_state.enabled
     p.plan.empty_state = move es
@@ -3303,6 +3697,7 @@ pub fn Sheet.confirm_title<Msg>(mut sh: Sheet<Msg>, title: str) {
     sh.plan.confirm_title = title.clone()
 }
 
+/// The sheet's close button, and what a swipe or Escape does. With `sh.dirty(true, .AskDiscard)` all three ask first.
 pub fn Sheet.cancel<Msg>(mut sh: Sheet<Msg>, move msg: Msg) {
     let cid = "__bk_ui_sheet_cancel_${sh.plan.id}"
     sh.plan.cancel_id = cid.clone()
@@ -3310,9 +3705,10 @@ pub fn Sheet.cancel<Msg>(mut sh: Sheet<Msg>, move msg: Msg) {
         let clicked_close = sh.inputs.clicked_id == cid
         let dismissed = sh.inputs.sheet_dismissed
         let attempt_allow = sh.inputs.sheet_dismiss_attempt && (!sh.plan.dirty || sh.plan.dirty_policy is .AllowDismiss)
-        if clicked_close || dismissed || attempt_allow {
+        let asks = sh.plan.dirty && sh.plan.dirty_policy is .AskDiscard
+        if dismissed || attempt_allow || (clicked_close && !asks) {
             sh.emitted.push(move msg)
-        } else if sh.inputs.sheet_dismiss_attempt && sh.plan.dirty && sh.plan.dirty_policy is .AskDiscard {
+        } else if asks && (clicked_close || sh.inputs.sheet_dismiss_attempt) {
             sh.discard_prompt_needed = true
         }
     }

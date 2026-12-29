@@ -2,7 +2,7 @@
 # Behind `bk audit`: draws an app's pages without a window on screen, in iPhone, Duo, iPad and Mac sizes, light and dark, at
 # the default and the largest text size, and prints the layout and accessibility faults it finds. Exit code 1 if there are any.
 #
-# Runs the pure-VM audit engine by default (no native host link, ~0.7 s); pass --native
+# Runs non-database apps in the VM by default (no native host link, ~0.7 s); pass --native
 # (or BK_AUDIT_ENGINE=native) to force the CoreText/AppKit host build, which is also
 # used automatically when the VM run fails/refuses so findings and exit code match it.
 #
@@ -13,7 +13,7 @@ ROOT="${BK_AUDIT_ROOT:-$(cd "$(dirname "$0")/.." && pwd -P)}"
 misuse() { echo "bk audit: $1" >&2; echo "Run 'bk audit --help' to see how to use it." >&2; exit 2; }
 
 APP="" JSON=0 NOTES=0 OUT_ROOT="$ROOT/build"
-ENGINE="${BK_AUDIT_ENGINE:-vm}"
+ENGINE="${BK_AUDIT_ENGINE:-auto}"
 PSEUDO=false RTL=false HC=false DWC=false AX5=false CRAFT=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
         --craft) CRAFT=true; shift ;;
         --vm) ENGINE=vm; shift ;;
         --engine)
-            if [[ -z "${2:-}" || ( "$2" != vm && "$2" != native ) ]]; then misuse "--engine takes vm or native."; fi
+            if [[ -z "${2:-}" || ( "$2" != auto && "$2" != vm && "$2" != native ) ]]; then misuse "--engine takes auto, vm or native."; fi
             ENGINE="$2"; shift 2 ;;
         --app|--out-dir)
             if [[ -z "${2:-}" || "$2" == --* ]]; then misuse "$1 requires a value."; fi
@@ -116,7 +116,7 @@ audit_native() {
 cat >> "$GEN" <<BLOOD
 
 pub fn main() needs { std.sys.Stdio } {
-    provide { bloodkit.BkHost } {
+    provide { bloodkit.BkHost, bloodkit.BkDbHost, std.sys.SystemEnv } {
         let report = bloodkit.$NATIVE_FN<Data, Win, Msg>(
             init_data,
             init_win,
@@ -136,7 +136,14 @@ rm -f "$GEN"
 "$BIN" > "$BIN.json" || { echo "bk audit: $PKG stopped while its pages were drawn." >&2; exit 2; }
 
 }
-if [[ "$ENGINE" != vm ]] || ! audit_vm; then
+# Skip the VM for SQLite apps. Indirect host requirements still fall back on a failed VM run.
+if [[ "$ENGINE" == auto ]] && grep -Erq --include='*.blood' --exclude=bk_entry_gen.blood \
+        '(^|[^[:alnum:]_])(BkDbHost|bloodkit\.(Db|BkDbHost))([^[:alnum:]_]|$)' "$APP/src"; then
+    ENGINE=native
+fi
+if [[ "$ENGINE" != native ]] && audit_vm; then
+    ENGINE=vm
+else
     ENGINE=native
     audit_native
 fi

@@ -1,0 +1,319 @@
+/// Markdown, code and diffs in a page, the inks and SF Mono of a canvas, `*_changed` fields, the clipboard, the inspector's
+/// toolbar, a sheet that asks before it closes, and the room below a page for the player bar.
+namespace bloodkit
+
+priv const RICH_MD: str = "# Title\n\nSome **bold** and `mono_code` text that is long enough to wrap onto a second line at this width.\n\n- one\n- two\n\n> quoted words\n\n| Name | Value |\n|---|---:|\n| a | 1 |\n\n```swift\nlet x = \"hi\" // note\n```\n"
+priv const RICH_PATCH: str = "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n keep\n-old line\n+new line\n end\n"
+
+priv fn rich_inputs(width: f32, light: bool, scale: f32) -> UiFrameInputs {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_IOS
+    inp.canvas_width = width
+    inp.is_light_mode = light
+    inp.dynamic_type_scale = scale
+    inp
+}
+
+priv fn rich_control(move inp: UiFrameInputs, what: str) -> UiControlPlan {
+    let app = App.new<str>(move inp)
+    app.page("home", "Home") { p =>
+        if what == "markdown" { p.markdown("rich", RICH_MD) }
+        if what == "code" { p.code("rich", "swift", "let x = \"hi\" // note\nfunc go() {}\n") }
+        if what == "diff" { p.diff("rich", RICH_PATCH) }
+    }
+    app.plan.destinations[0].root_page.form_sections[0].controls[0].clone()
+}
+
+/// The first run with `text` in it
+priv fn rich_run(c: UiControlPlan, text: str) -> UiCanvasDraw {
+    for cmd in c.canvas_cmds { if cmd.text.contains(text) { return cmd.clone() } }
+    assert(false)
+    c.canvas_cmds[0].clone()
+}
+
+priv fn rich_count(c: UiControlPlan, kind: u32) -> u64 {
+    let n = 0u64
+    for cmd in c.canvas_cmds { if cmd.kind == kind { n = n + 1u64 } }
+    n
+}
+
+@tag("vm")
+test "gauntlet: markdown lays out text, code, tables, quotes and lists in one canvas" {
+    let c = rich_control(rich_inputs(360.0, true, 1.0), "markdown")
+    assert(c.kind == UI_CTRL_CANVAS && c.symbol == "stack" && c.f32_val == 360.0)
+    // VoiceOver hears the words, not the marks
+    assert(c.label.contains("Title") && c.label.contains("bold") && c.label.contains("quoted words") && !c.label.contains("**"))
+    let title = rich_run(c, "Title")
+    let body = rich_run(c, "Some")
+    assert(title.font_size > body.font_size && title.weight == 700u32 && body.tint == .Default && !body.mono)
+    assert(rich_run(c, "bold").weight == 700u32)
+    let code = rich_run(c, "mono_code")
+    assert(code.mono && code.radius > 0.0)
+    assert(rich_run(c, "let").mono && rich_run(c, "let").tint != .Default)
+    assert(rich_run(c, "•").tint == .Gray && rich_run(c, "one").x > rich_run(c, "•").x)
+    assert(rich_count(c, UI_CV_CARD) == 2u64) // the table and the code
+    assert(rich_run(c, "Value").x > rich_run(c, "Name").x)
+    let bar = false
+    for cmd in c.canvas_cmds {
+        if cmd.kind == UI_CV_RECT && cmd.tint == .Accent { bar = true }
+        assert(cmd.x >= 0.0 && cmd.y >= 0.0 && cmd.x + cmd.w <= 360.5 && cmd.y + cmd.h <= c.height + 0.5)
+        assert(cmd.text.len() == 0u64 || cmd.y + cmd.font_size <= c.height + 0.5)
+    }
+    assert(bar)
+}
+
+@tag("vm")
+test "gauntlet: rich blocks wrap to the real width, follow the text size and tint for light and dark" {
+    for what in ["markdown", "code", "diff"] {
+        let wide = rich_control(rich_inputs(600.0, true, 1.0), what)
+        let large = rich_control(rich_inputs(600.0, true, 2.0), what)
+        assert(large.height > wide.height * 1.5)
+        // The runtime reports the width that this canvas had, which wins over the page's
+        let inp = rich_inputs(600.0, true, 1.0)
+        inp.canvas_widths.push(UiCanvasWidth { place: wide.text.clone(), w: 200.0 })
+        let narrow = rich_control(move inp, what)
+        assert(narrow.f32_val == 200.0 && narrow.text == wide.text && narrow.height >= wide.height)
+        if what == "markdown" { assert(narrow.height > wide.height) }
+        // Nothing to lay out takes no room to speak of, and doesn't fail
+        let empty = App.new<str>(rich_inputs(0.0, true, 1.0))
+        empty.page("home", "Home") { p => p.markdown("a", ""); p.code("b", "", ""); p.diff("c", "") }
+        assert(empty.plan.destinations[0].root_page.form_sections.len() == 3u64)
+    }
+    let light = rich_run(rich_control(rich_inputs(360.0, true, 1.0), "code"), "let").tint
+    let dark = rich_run(rich_control(rich_inputs(360.0, false, 1.0), "code"), "let").tint
+    assert(light != dark)
+}
+
+@tag("vm")
+test "gauntlet: code and diffs are SF Mono on a card, and changed lines have bands" {
+    let code = rich_control(rich_inputs(360.0, true, 1.0), "code")
+    assert(rich_count(code, UI_CV_CARD) == 1u64)
+    for cmd in code.canvas_cmds { assert(cmd.text.len() == 0u64 || cmd.mono) }
+    assert(rich_run(code, "note").tint == .Gray && rich_run(code, "hi").tint != rich_run(code, "let").tint)
+    let diff = rich_control(rich_inputs(360.0, true, 1.0), "diff")
+    for cmd in diff.canvas_cmds { assert(cmd.text.len() == 0u64 || cmd.mono) }
+    assert(diff.label.starts_with("+1 -1"))
+    let added = rich_run(diff, "new line")
+    let gone = rich_run(diff, "old line")
+    let bands = 0u64
+    for cmd in diff.canvas_cmds {
+        if cmd.kind != UI_CV_RECT { continue }
+        let .Custom(col) = cmd.tint else { continue }
+        if added.y >= cmd.y && added.y < cmd.y + cmd.h && col.g > col.r { bands = bands + 1u64 }
+        if gone.y >= cmd.y && gone.y < cmd.y + cmd.h && col.r > col.g { bands = bands + 1u64 }
+    }
+    assert(bands == 2u64)
+}
+
+@tag("vm")
+test "gauntlet: cv.mono_text is SF Mono and cv.text is not" {
+    let cv = CanvasScope { cmds: Vec.new(), width: 200.0, height: 50.0 }
+    cv.text("Plain", 0.0, 0.0, 13.0, 400u32, .Default)
+    cv.mono_text("Mono", 0.0, 20.0, 13.0, 400u32, .Default)
+    assert(!cv.cmds[0].mono && cv.cmds[1].mono && cv.cmds[1].kind == UI_CV_TEXT && cv.cmds[1].text == "Mono")
+}
+
+@tag("metal")
+test "gauntlet: canvas text is ink by default, mono text has equal advances, and estimated widths hold" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Rich", 900.0, 1200.0))
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 900.0, 1200.0, 2.0, true, 0.0, win.prefs)
+        for light in [true, false] {
+            ctx_begin_frame(mut ctx, win.handle, 900.0, 1200.0, 2.0, light, 0.0, win.prefs)
+            let sys = SystemColors.fallback(light)
+            let ink = ui_canvas_ink(ctx, .Default, sys)
+            assert(ink == ctx.palette.text_primary && ink != ui_shape_tint(ctx, .Default, sys))
+            assert(ui_canvas_ink(ctx, .Gray, sys) == ctx.palette.text_secondary)
+            assert(ui_canvas_ink(ctx, .Accent, sys) == ui_shape_tint(ctx, .Accent, sys))
+        }
+        let mono = UiCanvasDraw { kind: UI_CV_TEXT, x: 0.0, y: 0.0, w: 0.0, h: 0.0, radius: 0.0, stroke: 0.0, font_size: 20.0, weight: 400u32, tint: .Default, text: "iiii", mono: true }
+        let wide = mono.clone()
+        wide.text = "WWWW"
+        let plain = mono.clone()
+        plain.mono = false
+        let iw = ui_draw_canvas_run(mut ctx, LAYER_BASE_CHROME, mono, 0.0, 0.0, Color.black(1.0))
+        assert((iw - ui_draw_canvas_run(mut ctx, LAYER_BASE_CHROME, wide, 0.0, 0.0, Color.black(1.0))).abs() < 0.1)
+        assert(iw > ui_draw_canvas_run(mut ctx, LAYER_BASE_CHROME, plain, 0.0, 0.0, Color.black(1.0)) + 1.0)
+        // The width of a line is estimated in `draw`. It has to hold the real one, or text would run past the edge.
+        for text in ["The quick brown fox jumps over the lazy dog", "WWW MMM iii lll 1234567890", "ILLINOIS WILL FILL IT", "func go(x: Int) -> Bool { x > 1 }", "Größe élan naïve", "日本語の文章です"] {
+            for weight in [400u32, 700u32] {
+                for size in [12.0f32, 17.0f32, 34.0f32] {
+                    for font in [UI_FONT_PROPORTIONAL, UI_FONT_MONO] {
+                        let real = ctx_measure_text(mut ctx, text, size, weight, font == UI_FONT_MONO).w
+                        let guess = ui_rich_measure(text, size, weight.to_u16(), font)
+                        if guess < real * 0.985 || guess > real * 1.35 {
+                            std.sys.Stdio.eprintln("'${text}' ${size} pt ${weight} font ${font}: estimated ${guess}, really ${real}")
+                            assert(false)
+                        }
+                    }
+                }
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("vm")
+test "gauntlet: text area options chain" {
+    let opts = TextAreaOptions.new().with_font_size(15.0)
+    assert(opts.font_size == 15.0 && !opts.plain)
+    let all = TextAreaOptions.new().with_plain(true).with_return_sends(true).with_accepts_files(true).with_alternate_return(true).with_font_size(0.0)
+    assert(all.plain && all.return_sends && all.accepts_files && all.alternate_return && all.font_size == 13.0)
+}
+
+priv fn rich_fields(mut app: App<str>, value: str) {
+    app.page("home", "Home") { p =>
+        p.form { f =>
+            f.section("") { s =>
+                s.text_field_changed("name", "Name", value, "Name") { t => "name:${t}" }
+                s.text_area_changed("notes", "Notes", value, 90.0) { t => "notes:${t}" }
+                s.text_area_ex_changed("draft", "Draft", value, 90.0, TextAreaOptions.new().with_plain(true)) { t => "draft:${t}" }
+            }
+        }
+    }
+}
+
+@tag("vm")
+test "gauntlet: a changed field sends its new text once, and nothing else does" {
+    for id in ["", "name", "notes", "draft"] {
+        let inp = UiFrameInputs.empty()
+        if id != "" { inp.text_evs.push(UiTextInputEv { id_hash: fnv1a_u32(id), text: "new", submitted: false, edit_rev: 1u32 }) }
+        let app = App.new<str>(move inp)
+        rich_fields(mut app, "old")
+        if id == "" { assert(app.emitted.len() == 0u64); continue }
+        assert(app.emitted.len() == 1u64 && app.emitted[0] == "${id}:new")
+    }
+    // An event with the text that is there already isn't a change
+    let same = UiFrameInputs.empty()
+    same.text_evs.push(UiTextInputEv { id_hash: fnv1a_u32("name"), text: "old", submitted: false, edit_rev: 1u32 })
+    let app = App.new<str>(move same)
+    rich_fields(mut app, "old")
+    assert(app.emitted.len() == 0u64)
+    assert(app.plan.destinations[0].root_page.form_sections[0].controls[2].text_options.plain)
+}
+
+@tag("vm")
+test "gauntlet: copy_text queues the clipboard, and leaves it alone for an empty text" {
+    // Only queued: running it would replace what the person at this Mac has copied.
+    let fx = Effects.new<str>()
+    fx.copy_text("")
+    assert(fx.cmds.len() == 0u64)
+    fx.copy_text("let x = 1\n")
+    assert(fx.cmds.len() == 1u64 && fx.cmds[0].kind == UI_FX_COPY_TEXT && fx.cmds[0].a == "let x = 1\n")
+}
+
+priv fn rich_inspector(mut app: App<str>) {
+    app.destination("items", "Items", "tray") { d =>
+        d.toolbar_button("share", "Share", "square.and.arrow.up", .Plain, "root")
+        d.form { f => f.section("") { s => s.value("A", "B") } }
+        d.detail("det", "Inspector") { p =>
+            // The same id as the page's own button
+            p.toolbar_button("share", "Share Item", "square.and.arrow.up", .Plain, "detail")
+            p.toolbar_menu("more", "More", "ellipsis") { m => m.option("Rename", false, "rename") }
+            p.form { f => f.section("Info") { s => s.value("Status", "Active") } }
+        }
+    }
+}
+
+test "gauntlet: the inspector's toolbar buttons and menus are in the Mac toolbar and send their messages" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Inspector", 1200.0, 700.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Inspector", "dev.bloodkit.test.inspector")
+        let inp = UiFrameInputs.empty()
+        inp.platform = PLATFORM_MACOS
+        inp.pane = "p"
+        let app = App.new<str>(move inp)
+        rich_inspector(mut app)
+        let detail = app.plan.destinations[0].detail_page.clone()
+        assert(detail.toolbar.len() == 2u64)
+        let _ = ui_render_mac(mut rt, mut win, mut ctx, app.plan.clone(), false)
+        for item in detail.toolbar {
+            let shown = 0u64
+            for h in ctx.hit_regions { if h.id == item.id { shown = shown + 1u64 } }
+            assert(shown == 1u64)
+        }
+        // AppKit gets one name for each button, though both pages call theirs "share"
+        let tb = mac_toolbar_begin(ctx, "Items", "")
+        ui_mac_toolbar_items(mut rt, ctx, mut tb, app.plan.destinations[0].root_page, false, false, Color.clear())
+        ui_mac_toolbar_items(mut rt, ctx, mut tb, detail, false, false, Color.clear(), "detail/")
+        assert(tb.items.len() == 3u64 && tb.items[0].item_id != tb.items[1].item_id)
+        // A press, by the native action or the drawn button, is the detail page's own message
+        for native in [true, false] {
+            let press = UiFrameInputs.empty()
+            press.platform = PLATFORM_MACOS
+            press.pane = "p"
+            if native { press.toolbar_action_id = detail.toolbar[0].action_id } else { press.clicked_id = detail.toolbar[0].id.clone() }
+            let next = App.new<str>(move press)
+            rich_inspector(mut next)
+            assert(next.emitted.len() == 1u64 && next.emitted[0] == "detail")
+        }
+        let pick = UiFrameInputs.empty()
+        pick.platform = PLATFORM_MACOS
+        pick.pane = "p"
+        pick.menu_action_id = detail.toolbar[1].menu_options[0].item_id
+        let picked = App.new<str>(move pick)
+        rich_inspector(mut picked)
+        assert(picked.emitted.len() == 1u64 && picked.emitted[0] == "rename")
+        window_destroy(win)
+    }
+}
+
+@tag("vm")
+test "gauntlet: Cancel on a dirty sheet asks like a swipe does" {
+    // (dirty, policy, what happens on Cancel)
+    for dirty in [true, false] {
+        for policy in [UiDirtyPolicy.AskDiscard, UiDirtyPolicy.PreventDismiss, UiDirtyPolicy.AllowDismiss] {
+            for answer in [false, true] {
+                let inp = UiFrameInputs.empty()
+                if answer { inp.sheet_dismissed = true } else { inp.clicked_id = "__bk_ui_sheet_cancel_edit" }
+                let app = App.new<str>(move inp)
+                app.sheet("edit", "Edit") { sh => sh.dirty(dirty, policy); sh.cancel("cancelled") }
+                let asks = dirty && policy is .AskDiscard && !answer
+                assert(app.sheet_discard_prompt == asks)
+                assert(app.emitted.len() == (if asks { 0u64 } else { 1u64 }))
+            }
+        }
+    }
+}
+
+test "gauntlet: a Mac page scrolls its last row clear of the player bar" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Bar", 900.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        for what in ["list", "form"] {
+            let reach: Vec<f64> = Vec.new()
+            let landed: Vec<f64> = Vec.new()
+            for bar in [false, true] {
+                let rt = UiWindowRuntime.new("Bar", "dev.bloodkit.test.bar")
+                let inp = UiFrameInputs.empty()
+                inp.platform = PLATFORM_MACOS
+                let app = App.new<str>(move inp)
+                app.destination("songs", "Songs", "music.note") { d =>
+                    if what == "list" {
+                        d.collection("songs", 60u64) { c => c.rows { r => r.id("s${r.index}"); r.title("Song ${r.index}") } }
+                    } else {
+                        d.form { f => f.section("") { s => for i in 0..60u64 { s.value("Row ${i}", "x") } } }
+                    }
+                }
+                if bar { app.accessory { a => a.title("Now Playing") } }
+                let _ = ui_render_mac(mut rt, mut win, mut ctx, app.plan.clone(), false)
+                let sc = rt_page_scroll(mut rt, app.plan.destinations[0].root_page)
+                reach.push(rt.scrolls[sc].mac_y.max_offset_f64)
+                if what == "form" { continue }
+                // `fx.scroll_to_row` stops with the last row above the bar, not behind it
+                let q = UiMsgQueue.new<str>()
+                let timers = UiAppTimers.new<str>()
+                let fx = Effects.new<str>()
+                fx.scroll_to_row("songs", 59u64, .Nearest, false)
+                ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+                let _ = ui_render_mac(mut rt, mut win, mut ctx, app.plan.clone(), false)
+                landed.push(rt.scrolls[sc].mac_y.offset_f64)
+            }
+            assert(reach[0] > 0.0 && (reach[1] - reach[0] - 76.0).abs() < 1.0)
+            if what == "list" { assert(landed[0] > 0.0 && (landed[1] - landed[0] - 76.0).abs() < 1.0) }
+        }
+        window_destroy(win)
+    }
+}

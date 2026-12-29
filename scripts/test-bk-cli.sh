@@ -62,6 +62,14 @@ test_usage() {
     expect "help of an unknown command" 2 "there is no command 'nope'" bk help nope
     expect "new without arguments" 2 "got 0 argument(s)" bk new
     expect "new with two arguments" 2 "got 2 argument(s)" bk new App com.example.app
+    expect "new accent help" 0 "--accent RRGGBB[,DARK_RRGGBB]" bk new --help
+    expect "new audio help" 0 "--background-audio" bk new --help
+    expect "lint suppression help" 0 "// bk-lint: allow <rule>" bk lint --help
+    expect "new missing accent" 2 "--accent takes" bk new App com.example.app "$TMP/invalid" --accent
+    for c in 12345 1234567 12345G 123456, 123456,ABC 123456,ABCDEF,123456 '#123456'; do
+        expect "new invalid accent $c" 2 "--accent takes" bk new App com.example.app "$TMP/invalid" --accent "$c"
+    done
+    [[ ! -e "$TMP/invalid" ]] || { echo "FAIL  new: made a folder for an invalid accent"; return 1; }
     expect "dev for a wrong platform" 2 "'windows' is no platform" bk dev windows
     expect "build without a platform" 2 "say which platform" bk build
     expect "run for a wrong platform" 2 "'windows' is no platform" bk run windows
@@ -126,6 +134,10 @@ test_repo() {
 
 test_app() {
     cd "$TMP"
+    expect "new with options interleaved" 0 "Created BloodKit starter app" \
+        bk new --background-audio Audio --accent aBcDeF com.example.audio audio
+    expect "new accent persisted" 0 "aBcDeF" plutil -extract accent raw audio/bk.json
+    expect "new background audio persisted" 0 "true" plutil -extract ios.background_audio raw audio/bk.json
     expect "new" 0 "Created BloodKit starter app" bk new "Field Notes" com.example.fieldnotes "my apps/field-notes"
     expect "new in a folder that is not empty" 1 "not empty" bk new "Field Notes" com.example.fieldnotes "my apps/field-notes"
     cd "$APP"
@@ -993,6 +1005,7 @@ echo "$*" >> calls
 case "$*" in
     "-sdk iphonesimulator clang "*) touch "${!#}" && chmod +x "${!#}" ;;
     "simctl list devices available -j") cat devices.json ;;
+    "simctl bootstatus "*) if [[ -e wedge ]]; then echo $$ > wedged.pid; exec sleep 60; fi ;;
     "simctl ui "*)
         if [[ $# -eq 4 ]]; then cat "$3.$4"; exit; fi
         # `fail.<setting>` makes giving it back fail, which is after the app ran: always, or only the first time
@@ -1034,6 +1047,11 @@ EOF
     print_arguments blood-args
     export BLOOD="$PWD/blood-args"
     echo $$ > pid
+    touch wedge
+    expect "look: wedged boot" 124 "CoreSimulator did not respond within 1s; try killall -9 com.apple.CoreSimulator.CoreSimulatorService" \
+        env BK_SIMCTL_TIMEOUT=1 "${look[@]}" --udid PHONE
+    rm wedge
+    if kill -0 "$(cat wedged.pid)" 2>/dev/null; then echo "FAIL  look: simctl survived timeout"; return 1; fi
     expect "look: iPhone and Duo" 0 "Contact sheet: $PWD/out dir/both.png" "${look[@]}" --scene "two words" --out "out dir/both.png"
     expect "look: a dev build" 0 "[--opt] [0]" cat build/look/build.log
     expect "look: scene" 0 "scene: two words" cat scene
@@ -1064,7 +1082,7 @@ EOF
     echo $$ > pid; rm -f scene
     "${look[@]}" > signal.log 2>&1 & local pid=$! rc=0
     until [[ -e scene ]] || ! kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
-    expect "look: one at a time" 1 "another 'bk look' is running" "${look[@]}"
+    expect "look: one at a time" 1 "another 'bk look' is running" env BK_LOOK_LOCK_WAIT=0 "${look[@]}"
     kill -TERM "$pid"; wait "$pid" || rc=$?
     [[ "$rc" -eq 143 ]] || { echo "FAIL  look: exit code $rc after SIGTERM"; cat signal.log; return 1; }
     expect "look: settings restored after SIGTERM" 0 "dark small" settings
@@ -1142,10 +1160,12 @@ EOF
     env TMPDIR="$PWD/tmp" "${look[@]}" --udid PHONE --out first.png > first.log 2>&1 & pid=$!
     until [[ -e scene ]] || ! kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
     : > calls
-    expect "look: one at a time with another TMPDIR" 1 "another 'bk look' is running" \
-        env TMPDIR="$PWD/tmp2" XDG_CACHE_HOME="$PWD/tmp2" "${look[@]}" --udid PHONE --out second.png
+    expect "look: one at a time with another TMPDIR" 1 "another 'bk look' is running on PHONE (PID $pid)" \
+        env BK_LOOK_LOCK_WAIT=1 TMPDIR="$PWD/tmp2" XDG_CACHE_HOME="$PWD/tmp2" "${look[@]}" --udid PHONE --out second.png
     expect "look: the second one leaves the simulator alone" 1 "" grep -E "simctl (ui|install|launch|terminate|io)" calls
-    rm hold; wait "$pid" || rc=$?
+    (sleep 0.5; rm hold) &
+    expect "look: waits for a brief overlap" 0 "Contact sheet:" "${look[@]}" --udid PHONE --out queued.png
+    wait "$pid" || rc=$?
     [[ "$rc" -eq 0 && -s first.png && ! -e second.png ]] || { echo "FAIL  look: the first of two, exit code $rc"; cat first.log; return 1; }
     expect "look: another TMPDIR after the first is done" 0 "Contact sheet: $PWD/second.png" \
         env TMPDIR="$PWD/tmp2" "${look[@]}" --udid PHONE --out second.png

@@ -237,6 +237,38 @@ priv fn dev_secure_ids(plan: UiPlan, dest: i64) -> Vec<str> {
     out
 }
 
+/// A form's picker or segmented control. Its choices open in a view of the system, so `bk act tap` takes the next one.
+priv struct DevChoice {
+    id: str
+    kind: u32
+    selected: u64
+    count: u64
+}
+
+priv fn dev_note_choices(mut out: Vec<DevChoice>, sections: Vec<UiFormSectionPlan>) {
+    for s in sections {
+        for c in s.controls {
+            if (c.kind != UI_CTRL_PICKER && c.kind != UI_CTRL_SEGMENTED) || c.options.len() == 0u64 { continue }
+            let kind = if c.kind == UI_CTRL_PICKER { NCTL_KIND_MENU_BUTTON } else { NCTL_KIND_SEGMENTED }
+            out.push(DevChoice { id: c.id.clone(), kind, selected: c.u64_val, count: c.options.len() })
+        }
+    }
+}
+
+priv fn dev_choices(plan: UiPlan, dest: i64) -> Vec<DevChoice> {
+    let out: Vec<DevChoice> = Vec.new()
+    dev_note_choices(mut out, plan.settings.page.form_sections)
+    dev_note_choices(mut out, plan.sheet.form_sections)
+    dev_note_choices(mut out, plan.cover.form_sections)
+    if dest >= 0i64 {
+        let d = plan.destinations[dest.to_u64()].clone()
+        dev_note_choices(mut out, d.root_page.form_sections)
+        dev_note_choices(mut out, d.detail_page.form_sections)
+        for p in d.pushed_pages { dev_note_choices(mut out, p.form_sections) }
+    }
+    out
+}
+
 priv fn dev_half(v: f32) -> f64 { (v.to_f64() * 2.0).round() / 2.0 }
 
 /// Stays the same from frame to frame, as it comes from the id. Of two that would be the same the later one is longer.
@@ -286,9 +318,14 @@ priv fn dev_text_rev(rt: UiWindowRuntime, id: str) -> u32 {
 }
 
 /// How a hit region takes input: "" if `bk act` can't give it any.
-priv fn dev_hit_route(rt: UiWindowRuntime, hr: HitRegion) -> DevRoute {
+priv fn dev_hit_route(rt: UiWindowRuntime, hr: HitRegion, choices: Vec<DevChoice>) -> DevRoute {
     let id = dev_short_id(hr.id)
     let hash = fnv1a_u32(hr.id)
+    for c in choices {
+        if c.id != hr.id { continue }
+        let next = ((c.selected + 1u64) % c.count).to_u32()
+        return dev_route(id, "tap", EV_NATIVE_CONTROL_CHANGED, hash, c.kind, next, hr.surface_id)
+    }
     if hr.role == AX_ROLE_TEXT_FIELD || hr.role == AX_ROLE_TEXT_AREA {
         // The revision that the field had last: the host then takes the app's new text as the answer to it
         return dev_route(id, "type", EV_NATIVE_TEXT_CHANGED, hash, 0u32, dev_text_rev(rt, hr.id), hr.surface_id)
@@ -309,13 +346,15 @@ priv fn dev_group_of(rt: UiWindowRuntime, hr: HitRegion) -> str {
     if rt.platform == PLATFORM_MACOS && split.inspector_visible != 0u32 && hr.rect.x >= split.inspector_x { "inspector" } else { "content" }
 }
 
-priv fn dev_add_hits(mut snap: DevSnapshot, rt: UiWindowRuntime, hits: Vec<HitRegion>, only: u32, layer: i32, secure: Vec<str>) {
+priv fn dev_add_hits(
+    mut snap: DevSnapshot, rt: UiWindowRuntime, hits: Vec<HitRegion>, only: u32, layer: i32, secure: Vec<str>, choices: Vec<DevChoice>
+) {
     for hr in hits {
         if (only != 0u32 && hr.surface_id != only) || hr.layer_base < layer || hr.id == "__bk_titlebar_drag" { continue }
         let vis = hit_ax_rect(hr)
         if vis.w <= 0.5 || vis.h <= 0.5 { continue }
         let text = ax_role_is_text(hr.role)
-        let route = dev_hit_route(rt, hr)
+        let route = dev_hit_route(rt, hr, choices)
         if !text && route.verb.len() > 0u64 {
             route.ref = dev_ref(snap, fnv1a_u32(hr.id))
             route.enabled = !hr.disabled
@@ -375,6 +414,7 @@ pub fn dev_snapshot_with(rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, 
                         width: ctx.viewport.w.to_f64(), height: ctx.viewport.h.to_f64(), state: rt.state_gen, moving, groups: Vec.new(), lists: Vec.new() },
         routes: Vec.new(),
     }
+    let choices = dev_choices(plan, di)
     let only = if plan.sheet.open { rt.sheet_surface } else if plan.cover.open { rt.cover_surface } else { 0u32 }
     if rt.dev.settings {
         snap.tree.page = "settings"
@@ -399,9 +439,9 @@ pub fn dev_snapshot_with(rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, 
             dev_add_bar(mut snap, "sheet", "button", s.confirm_title, "", s.confirm_enabled, dev_route("confirm", "tap", EV_SHEET_ACTION, fnv1a_u32(s.id), SURFACE_CONFIRMED, 0u32, rt.sheet_surface))
         }
     }
-    if only == 0u32 { dev_add_hits(mut snap, rt, ctx.hit_regions, 0u32, ctx_top_modal_layer(ctx), secure) }
+    if only == 0u32 { dev_add_hits(mut snap, rt, ctx.hit_regions, 0u32, ctx_top_modal_layer(ctx), secure, choices) }
     // The Mac's window is a surface of its own; on the iPhone each page is
-    dev_add_hits(mut snap, rt, ctx.multi_surface_hits, only, 0, secure)
+    dev_add_hits(mut snap, rt, ctx.multi_surface_hits, only, 0, secure, choices)
     for s in rt.shown_rows {
         let rows = 0u64
         for n in s.counts { rows = rows + n }

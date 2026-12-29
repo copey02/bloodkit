@@ -158,6 +158,8 @@ pub fn ui_next_press_inputs(inp: UiFrameInputs, mut rt: UiWindowRuntime, p: UiPr
 
 pub fn ui_pop_waiting_press(mut rt: UiWindowRuntime) -> Option<UiPress> {
     if rt.waiting_presses.len() == 0u64 { return .None }
+    // On iOS only the first press of a frame can ask to discard changes, so the sheet's close button waits for the next one.
+    if rt.platform != PLATFORM_MACOS && rt.waiting_presses[0].clicked_id.starts_with("__bk_ui_sheet_cancel_") { return .None }
     try { .Some(rt.waiting_presses.remove(0u64)?) } catch { std.NotFound { .. } => .None }
 }
 
@@ -1193,6 +1195,8 @@ pub fn ui_exec_effects<Msg: std.Clone + std.Storable + std.Portable>(
         } else if cmd.kind == UI_FX_ANNOUNCE {
             let text = std.bytes.of_str(cmd.a)
             BkHost.announce(win.handle, text.view_of())
+        } else if cmd.kind == UI_FX_COPY_TEXT {
+            host_clipboard_set(cmd.a)
         } else if cmd.kind == UI_FX_SET_BADGE {
             host_dock_set_badge(if cmd.u == 0u32 { "" } else { "${cmd.u}" })
         } else if cmd.kind == UI_FX_NET_GET || cmd.kind == UI_FX_NET_POST_JSON {
@@ -1331,7 +1335,7 @@ pub fn ui_exec_effects<Msg: std.Clone + std.Storable + std.Portable>(
     }
 }
 
-/// Triggers the native `.AskDiscard` sheet confirmation dialog when the user tries to swipe away a dirty sheet.
+/// Shows the native `.AskDiscard` dialog when the user tries to close a dirty sheet: its close button, a swipe or Escape.
 pub fn ui_prompt_sheet_discard(mut rt: UiWindowRuntime, win: Window) needs { BkHost } {
     if rt.pending_discard_req != 0u32 { return }
     let rid = rt_alloc_req_id(mut rt)
