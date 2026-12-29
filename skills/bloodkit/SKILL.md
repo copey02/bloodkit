@@ -10,7 +10,12 @@ the full declarative API** before writing code — both are in the BloodKit repo
 Don't guess names from SwiftUI.
 
 **AppKit and UIKit own behavior and structure. BloodKit’s Metal renderer owns content, including list rows and glass, and schedules frames.**
-Never draw your own bar, scroll view, switch, text field, sheet or alert.
+Never draw an imitation of system chrome or a standard control: a bar, scroll view, switch, text field, sheet or alert.
+Content of your own, such as a player, timeline or board, is welcome on a canvas.
+
+The built-in views (lists, tables, forms, chat) are optional: any view can draw its own Metal canvas (`p.canvas`, `d.canvas`,
+`c.canvas` or `s.canvas`) while navigation, sidebar, toolbar and sheets stay native, and `docs/LOW_LEVEL_API.md` gives full
+control of the window when needed.
 
 Use it for apps with lists, tables, forms, a sidebar or tabs. For your own Metal passes, audio, video or raw events, read
 `docs/LOW_LEVEL_API.md` too. Widgets, App Intents and Live Activities need a Swift extension. There is no built-in web,

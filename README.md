@@ -11,6 +11,10 @@ The shell and controls are Apple's own AppKit and UIKit views, because people no
 field, swipe gesture, or menu feels slightly off. Everything between them — virtual lists, tables, forms, charts, and
 Liquid Glass — is rendered by BloodKit in Metal so large lists and custom visuals stay fast.
 
+The built-in views — lists, tables, forms, chat — are optional: any view can draw its own Metal canvas (`p.canvas`,
+`d.canvas`, `c.canvas` or `s.canvas`) and keep native navigation, sidebars, toolbars, and sheets, and
+[docs/LOW_LEVEL_API.md](docs/LOW_LEVEL_API.md) gives you the whole window when you need it.
+
 The goal is a simple way to ship native Apple apps: one codebase for every screen size, no Xcode project to maintain,
 and one CLI (`bin/bk`) to create, run, test, and build.
 
@@ -41,7 +45,7 @@ unfolded.
 | Layer | What it handles | Rendered by |
 |---|---|---|
 | **Native shell & controls** | Mac: `NSSplitViewController`, `NSToolbar`, `NSMenu`, AppKit sheets. iOS & iPadOS: `UITabBarController`, `UINavigationController`, `UISplitViewController`, `UISearchController`, swipe actions. Both: scroll views, switches, sliders, steppers, pickers, text fields (with IME), VoiceOver | Apple |
-| **Content** | Virtual lists (100,000+ rows), tables, forms, grids, charts, `s.canvas`, Liquid Glass shaders | BloodKit (Metal) |
+| **Content** | Virtual lists (100,000+ rows), tables, forms, grids, charts, chat, your own canvases (`p.canvas`, `s.canvas`), Liquid Glass shaders | BloodKit (Metal) |
 | **Escape hatch** | `RenderContext`, custom Metal passes, audio, video, and raw events — see [docs/LOW_LEVEL_API.md](docs/LOW_LEVEL_API.md) | You |
 
 Most apps only need the first two layers. `draw` runs when state, input, window size, or appearance changes — an app at

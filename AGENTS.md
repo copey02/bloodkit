@@ -1,6 +1,8 @@
 # BloodKit
 
-AppKit and UIKit own behavior and structure. Use native shells and controls through the declarative API. Never draw bars, scrolling, switches, text fields, sheets or alerts yourself. Metal renders content and BloodKit schedules frames.
+AppKit and UIKit own behavior and structure. Use native shells and controls through the declarative API. Never draw imitations of system chrome or standard controls: bars, scroll views, switches, text fields, sheets, alerts. Content of your own is welcome on a canvas. Metal renders content and BloodKit schedules frames.
+
+The built-in views (lists, tables, forms, chat) are optional: any view can draw its own Metal canvas (`p.canvas`, `d.canvas`, `c.canvas` or `s.canvas`) while navigation, sidebar, toolbar and sheets stay native, and `docs/LOW_LEVEL_API.md` gives full control of the window when needed.
 
 ## Start
 
