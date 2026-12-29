@@ -20,6 +20,11 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Added
 
+- 2026-12-28: Add `bk recipe list|show` with 17 compiler-verified recipe packages and the compact starter, `bk verify --json`
+  with tiered changed-path planning, locks and an ok-only cache, app-scoped `bk test` (`--all`/`--vendor` and `--vm`), and
+  `bk check --sweep --json` to reveal compiler errors hidden by Blood's one-error-per-definition cap.
+- 2026-12-28: Add pure-VM `ui_audit` with a pure SF Pro and SF Mono metrics host and a native CoreText drift test, the
+  native `bkclient.c`/`bkd.py` version-metadata daemon, and the 62-test `examples/notes` example.
 - 2026-12-28: Add `UiTestHarness`, `UiSim` and `UiMockEnv` with deterministic effect simulation and `std.Tape` fuzz/shrink helpers,
   so app `draw` and `on` flows run and shrink on the VM without a native host.
 - 2026-12-28: Add `bk audit` for headless layout and accessibility reports, `bk look mac` for light/dark narrow/wide Mac contact
@@ -32,6 +37,10 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Changed
 
+- 2026-12-28: Generate new apps from `recipes/starter` and ship the verified recipes in generated apps; add focusless Mac
+  launch flags (`bk run mac --background`, `bk dev mac --background|--foreground`, `bk dev --once`), document hidden
+  launch flags and app-local Mac frameworks in `docs/LOW_LEVEL_API.md`, and run `audit.sh` through the VM path with a
+  native fallback.
 - 2026-12-28: Restore native single-surface iOS push/pop and swipe-back, fix 0 Hz resting-finger wakeups and the `measure.py`
   Mach timebase conversion, resolve Mac context menus synchronously, and check selection and `r.icon` contrast against their fills.
 
@@ -47,6 +56,12 @@ List only what is merged on main. Take the entry from the pull request's title.
 - 2026-12-28: Fold the PR-numbered media and control regressions into one Mac suite, share Mac harness setup and compile
   helpers, reuse tiled workspace setup between the Mac and UIKit jump tests, and make `bk check --mac` run every
   `scripts/test-mac-*.sh` suite.
+
+### Performance
+
+- 2026-12-28: Cache compiled BloodKit host objects in a shared content-addressed cache so warm Mac edits and fresh
+  generated-app iOS builds invoke no host clang, use per-UDID look locks and parallel simulator lanes, and add
+  `scripts/test-r2-p1-speed.sh` to gate the speed targets.
 
 ### Fixed
 
