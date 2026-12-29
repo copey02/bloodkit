@@ -35,6 +35,11 @@ pub fn DevKept.new(key: str) -> DevKept {
 }
 
 pub struct UiDev {
+    handle: u64 = 0u64
+    settings: bool = false
+    published: bool = false
+    timer: bool = false
+    effect: bool = false
     pub on: bool        // the app was started by dev.sh
     pub keeps: bool     // the window whose state is kept
     pub warns: bool
@@ -544,8 +549,9 @@ pub fn ui_dev_rendered(mut rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan
                 rt.dev.written = json
             }
         }
-        dev_publish(mut rt, ctx, plan, moving)
     }
+    dev_publish(mut rt, ctx, plan, moving)
+    rt.dev.published = true
     if rt.dev.warns && !moving { dev_check_plan(mut rt.dev, plan, rt.platform, rt.state_gen, detail, pushed) }
 }
 
@@ -686,6 +692,7 @@ priv fn dev_note_secure(mut out: Vec<str>, sections: Vec<UiFormSectionPlan>) {
 /// The controls whose text is a secret. It never leaves the app.
 priv fn dev_secure_ids(plan: UiPlan, dest: i64) -> Vec<str> {
     let out: Vec<str> = Vec.new()
+    dev_note_secure(mut out, plan.settings.page.form_sections)
     dev_note_secure(mut out, plan.sheet.form_sections)
     dev_note_secure(mut out, plan.cover.form_sections)
     if dest >= 0i64 {
@@ -764,6 +771,7 @@ priv fn dev_hit_route(rt: UiWindowRuntime, hr: HitRegion) -> DevRoute {
 priv fn dev_group_of(rt: UiWindowRuntime, hr: HitRegion) -> str {
     if hr.surface_id != 0u32 && hr.surface_id == rt.sheet_surface { return "sheet" }
     if hr.surface_id != 0u32 && hr.surface_id == rt.cover_surface { return "cover" }
+    if rt.platform == PLATFORM_MACOS && hr.surface_id != 0u32 { return "popover" }
     let split = rt.chrome.hosted_layout
     if rt.platform == PLATFORM_MACOS && split.inspector_visible != 0u32 && hr.rect.x >= split.inspector_x { "inspector" } else { "content" }
 }
@@ -779,9 +787,11 @@ priv fn dev_add_hits(mut snap: DevSnapshot, rt: UiWindowRuntime, hits: Vec<HitRe
             route.ref = dev_ref(snap, fnv1a_u32(hr.id))
             route.enabled = !hr.disabled
         }
+        let masked = secure.contains(hr.id) && hr.value_str.len() > 0u64
         let node = DevNode {
-            ref: route.ref.clone(), id: if text { "" } else { route.id.clone() }, role: dev_role(hr.role), label: hr.label.clone(),
-            value: if secure.contains(hr.id) && hr.value_str.len() > 0u64 { "(secret)" } else { hr.value_str.clone() },
+            ref: route.ref.clone(), id: if text { "" } else { route.id.clone() }, role: dev_role(hr.role),
+            label: if masked && hr.label == hr.value_str { "" } else { hr.label.clone() },
+            value: if masked { "***" } else { hr.value_str.clone() },
             bounds: [dev_half(vis.x), dev_half(vis.y), dev_half(vis.w), dev_half(vis.h)],
             enabled: !hr.disabled, selected: hr.selected, focused: hr.focused, list: if hr.role == AX_ROLE_ROW { dev_list_of(hr.id) } else { "" },
         }
@@ -833,7 +843,11 @@ pub fn dev_snapshot_with(rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, 
         routes: Vec.new(),
     }
     let only = if plan.sheet.open { rt.sheet_surface } else if plan.cover.open { rt.cover_surface } else { 0u32 }
-    if di >= 0i64 {
+    if rt.dev.settings {
+        snap.tree.page = "settings"
+        snap.tree.sheet = ""
+        only = 0u32
+    } else if di >= 0i64 {
         let dest = plan.destinations[di.to_u64()].clone()
         snap.tree.page = dest.id.clone()
         for p in dest.pushed_pages { snap.tree.path.push(p.id.clone()) }
@@ -843,7 +857,7 @@ pub fn dev_snapshot_with(rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, 
             dev_add_bars(mut snap, rt, plan, dest, page)
         }
     }
-    if mac && plan.sheet.open && rt.sheet_surface != 0u32 {
+    if mac && !rt.dev.settings && plan.sheet.open && rt.sheet_surface != 0u32 {
         let s = plan.sheet.clone()
         if s.cancel_id.len() > 0u64 {
             dev_add_bar(mut snap, "sheet", "button", "Cancel", "", true, dev_route("cancel", "tap", EV_SHEET_ACTION, fnv1a_u32(s.id), SURFACE_CANCELLED, 0u32, rt.sheet_surface))
@@ -854,7 +868,7 @@ pub fn dev_snapshot_with(rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, 
     }
     if only == 0u32 { dev_add_hits(mut snap, rt, ctx.hit_regions, 0u32, ctx_top_modal_layer(ctx), secure) }
     // The Mac's window is a surface of its own; on the iPhone each page is
-    if only != 0u32 || !mac { dev_add_hits(mut snap, rt, ctx.multi_surface_hits, only, 0, secure) }
+    dev_add_hits(mut snap, rt, ctx.multi_surface_hits, only, 0, secure)
     for s in rt.shown_rows {
         let rows = 0u64
         for n in s.counts { rows = rows + n }
@@ -939,6 +953,8 @@ priv fn dev_publish(mut rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, m
 priv fn dev_take_scroll(mut rt: UiWindowRuntime) needs { BkHost } {
     let buf: Vec<u8> = Vec.with_capacity(1024u64)
     for _ in 0..1024 { buf.push(0u8) }
+    // In/out buffer starts with the requesting handle (little endian).
+    for i in 0..8u64 { buf[i] = ((rt.dev.handle >> (8u64 * i)) & 255u64).to_u8() }
     let n = BkHost.dev_scroll_take(mut buf).to_u64()
     if n == 0u64 { return }
     try {
@@ -987,13 +1003,15 @@ pub fn dev_warn(mut dev: UiDev, key: str, message: str) needs { BkHost } {
 // Event.a is the native ID for ID-bearing events. Warn once per unknown kind per window.
 // test-event-dispatch.py verifies the contiguous range and both hosts' handling of known kinds.
 pub fn ui_dev_event(mut rt: UiWindowRuntime, kind: u32, id: u32) needs { BkHost } {
-    if rt.dev.keeps && kind == EV_WAKE { dev_take_scroll(mut rt) }
+    if kind == EV_TIMER_FIRED || kind == EV_REPEAT_TICK { rt.dev.timer = true }
+    if rt.dev.on && kind == EV_WAKE { dev_take_scroll(mut rt) }
     if rt.dev.warns && kind > EV_NOW_PLAYING {
         dev_warn(mut rt.dev, "unknown_event ${kind}", "Dropped unknown event kind=${kind} id=${id}")
     }
 }
 
 pub fn ui_dev_effect(mut rt: UiWindowRuntime, kind: u32) needs { BkHost } {
+    rt.dev.effect = true
     if rt.dev.warns && rt.platform == PLATFORM_IOS { dev_check_effect(mut rt.dev, kind) }
 }
 
@@ -1105,4 +1123,41 @@ pub fn dev_check_plan(mut dev: UiDev, plan: UiPlan, platform: u32, gen: u64, det
     if pushed {
         for i in 0..dest.pushed_pages.len() { dev_check_lists(mut dev, dest.pushed_pages[i]) }
     }
+}
+
+pub fn ui_dev_window(mut rt: UiWindowRuntime, handle: u64, settings: bool) {
+    rt.dev.handle = handle
+    rt.dev.settings = settings
+}
+
+@derive(std.Json)
+priv struct DevStep {
+    window: str
+    state: u64
+    wasted: bool
+    empty_diff: bool
+    msg_noop: bool
+    timer_noise: bool
+    settle_exhausted: bool
+}
+
+priv fn dev_step_record(rt: UiWindowRuntime, moving: bool, before: u64, sent: bool, exhausted: bool) -> DevStep {
+    let empty = before != 0u64 && before == rt.last_plan_hash
+    let noop = empty && sent && !rt.dev.effect
+    DevStep { window: "w${rt.dev.handle}", state: rt.state_gen,
+        wasted: noop && !moving, empty_diff: empty, msg_noop: noop,
+        timer_noise: rt.dev.timer && noop, settle_exhausted: exhausted }
+}
+
+/// One end-of-tick record, even for Settings, covers and bar-only updates.
+/// No message payload, control value or plan hash crosses this boundary.
+pub fn ui_dev_step(mut rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, moving: bool, before: u64, sent: bool, exhausted: bool) needs { BkHost } {
+    if !rt.dev.on { return }
+    if !rt.dev.published { dev_publish(mut rt, ctx, plan, moving) }
+    let step = dev_step_record(rt, moving, before, sent, exhausted)
+    let b = std.bytes.of_str("BK_STEP ${std.json.encode(step)}")
+    BkHost.dev_log(b.view_of())
+    rt.dev.timer = false
+    rt.dev.effect = false
+    rt.dev.published = false
 }

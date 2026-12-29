@@ -96,3 +96,128 @@ test "P2 cancellation and keyed defaults share a reply frame" {
     assert(next.net_results.len() == 0u64)
     assert(next.loaded_defaults[0].key == "theme" && next.loaded_defaults[0].value == "dark")
 }
+
+priv struct SceneSpy {
+    expected: UiScene
+    seen: u64 = 0u64
+    missed: u64 = 0u64
+    events: str = ""
+    text: str = ""
+    enabled: bool = false
+}
+
+priv fn scene_draw(mut d: SceneSpy, mut w: bool, mut app: App<str>) {
+    d.seen = d.seen + 1u64
+    if !ui_chaos_scene(d.expected, app.inputs) { d.missed = d.missed + 1u64 }
+    app.shortcut("x", MOD_CMD, "Test", "key")
+    app.page("home", "Home") { p =>
+        p.toolbar_button("tap", "Tap", "plus", .Plain, "tap")
+        p.form { f => f.section("") { s =>
+            s.text_field("name", "Name", mut d.text, "")
+            s.switch("sync", "Sync", mut d.enabled)
+        } }
+    }
+}
+
+priv fn scene_on(mut d: SceneSpy, mut w: bool, move msg: str, mut fx: Effects<str>) {
+    d.events.push(msg)
+    if msg == "tap" { fx.after("timer", 10u32, "tick") }
+}
+
+@tag("vm")
+test "ui_chaos O9 scene spy across binding, tap, text, key and timer" {
+    let scene = UiScene { platform: PLATFORM_IOS, compact: true, is_light_mode: false, dynamic_type_scale: AUDIT_AX5,
+        online: false, cellular: true, viewport_w: 402.0, viewport_h: 874.0, keyboard_h: 320.0, is_rtl: true, reduce_motion: true }
+    let h = UiTestHarness.new(scene_draw, scene_on, SceneSpy { expected: scene }, false)
+    let inp = UiFrameInputs.empty()
+    scene.apply(mut inp)
+    h.frame(move inp)
+    h.toggle("sync", true)
+    h.tap("tap")
+    h.type_text("name", "Ada")
+    h.press_key("x", MOD_CMD)
+    let result = h.advance(10u64)
+    assert(result.fired == 1u64 && !result.hit_limit)
+    assert(h.data.enabled && h.data.text == "Ada" && h.data.events == "tapkeytick")
+    assert(h.data.seen >= 10u64 && h.data.missed == 0u64)
+}
+
+@tag("vm")
+test "ui_chaos HTTP live status boundaries and load errors" {
+    let sim = UiSim<str> { env: UiMockEnv {} }
+    for status in [199u32, 200u32, 302u32, 399u32, 400u32] {
+        sim.env.respond("url", status, "body")
+        let fx = Effects.new<str>()
+        fx.net_get("k", "url")
+        let inp = UiFrameInputs.empty()
+        sim.exec(move fx, mut inp)
+        assert(inp.net_results[0].ok == (status >= 200u32 && status <= 399u32))
+    }
+    sim.env.load_rules.insert("store", "denied")
+    let fx = Effects.new<str>()
+    fx.load_data("k", "store")
+    let inp = UiFrameInputs.empty()
+    sim.exec(move fx, mut inp)
+    assert(inp.storage.reads[0].state is .Error && inp.storage.reads[0].error == "denied")
+}
+
+@tag("vm")
+test "r3 runtime: 100 no-op dispatches preserve generation and tile keys" {
+    let h = UiTestHarness.new(sim_draw, sim_on, SimState {}, false)
+    h.frame(UiFrameInputs.empty())
+    let generation = 1u64
+    let last = plan_snapshot(h.plan).hash
+    let clear = Color.clear()
+    let tile = ui_tile_content_gen(generation, true, 1u32, 0u32, 1.0, 402.0, 100u64, clear, clear, 0u32)
+    for i in 0..100u64 {
+        let outcome = h.pump(UiFrameInputs.empty(), .Some("n"))
+        assert(outcome.converged && outcome.draws == 2u64)
+        assert(!ui_plan_commit(mut last, mut generation, h.plan, false))
+        assert(generation == 1u64 && tile == ui_tile_content_gen(generation, true, 1u32, 0u32, 1.0, 402.0, 100u64, clear, clear, 0u32))
+    }
+    assert(h.data.events.len() == 100u64)
+    h.toggle("sync", true)
+    assert(ui_plan_commit(mut last, mut generation, h.plan, false) && generation == 2u64)
+    assert(ui_plan_commit(mut last, mut generation, h.plan, true) && generation == 3u64)
+}
+
+priv fn heartbeat_draw(mut calls: u64, mut title: str, mut app: App<str>) {
+    app.page("list", title) { p =>
+        p.virtual_list("list", 100u64) { row =>
+            row.id("row_${row.index}")
+            row.title("${title} ${row.index}")
+        }
+    }
+}
+
+priv fn heartbeat_on(mut calls: u64, mut title: str, move msg: str, mut fx: Effects<str>) {
+    calls = calls + 1u64
+    if msg == "change" { title = "Updated" }
+}
+
+@tag("metal")
+test "r3 runner: actual post-dispatch timer frames skip generation but render real mutations" {
+    provide { BkHost } {
+        let bx = UiIosSceneBox<u64, str, str> {
+            data: 0u64, win_state: "Rows",
+            host: IOSHostState.from_window(window_create(WindowConfig.headless("Heartbeat", 402.0, 874.0))),
+            rt: UiWindowRuntime.new("Heartbeat", "dev.bloodkit.test.heartbeat"),
+            q: UiMsgQueue.new<str>(), timers: UiAppTimers.new<str>(),
+        }
+        let _ = ui_ios_frame(mut bx, [], heartbeat_draw, heartbeat_on)
+        let gen = bx.rt.state_gen
+        let initial = bx.rt.last_plan_hash
+        let clear = Color.clear()
+        let tile = ui_tile_content_gen(gen, true, 1u32, 0u32, 1.0, 402.0, 100u64, clear, clear, 0u32)
+        for i in 0..100u64 {
+            bx.q.ready_timers.push_back(UiPendingTimerMsg { timer_id: 1u32, key: "pulse", msg: "noop" })
+            let _ = ui_ios_frame(mut bx, [], heartbeat_draw, heartbeat_on)
+            assert(bx.data == i + 1u64 && bx.rt.state_gen == gen && bx.rt.last_plan_hash == initial)
+            assert(tile == ui_tile_content_gen(bx.rt.state_gen, true, 1u32, 0u32, 1.0, 402.0, 100u64, clear, clear, 0u32))
+        }
+        bx.q.ready.push("change")
+        let _ = ui_ios_frame(mut bx, [], heartbeat_draw, heartbeat_on)
+        assert(bx.rt.state_gen == gen + 1u64 && bx.rt.last_plan_hash != initial)
+        window_destroy(bx.host.win)
+    }
+}

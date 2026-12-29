@@ -1,0 +1,193 @@
+namespace bloodkit
+
+/// Deterministic fault profiles. Layout RTL in the VM verifies content and
+/// direction inputs only. UIKit/AppKit own native mirroring and shaping.
+pub const UI_CHAOS_AXES: [str; 10] = ["offline", "http-500", "http-429", "slow-net",
+    "data-extremes", "rtl", "ax5-dark", "reduce-motion", "resize-fold", "close-mid-edit"]
+
+pub fn ui_chaos_inject(mut scene: UiScene, mut env: UiMockEnv, axis: str, target: str) {
+    if axis == "offline" { scene.online = false; env.online = false }
+    if axis == "http-500" { env.net_rules.push(NetRule { url: target.clone(), status: 500u32, body: "<html>oops" }) }
+    if axis == "http-429" { env.net_rules.push(NetRule { url: target.clone(), status: 429u32, retry_after_ms: 1000i64 }) }
+    if axis == "slow-net" { env.net_rules.push(NetRule { url: target.clone(), status: 200u32, latency_ms: 2000u64, body: "late" }) }
+    if axis == "data-extremes" { env.load_rules.insert(target.clone(), "invalid UTF-8") }
+    if axis == "rtl" { scene.is_rtl = true }
+    if axis == "ax5-dark" { scene.dynamic_type_scale = AUDIT_AX5; scene.is_light_mode = false }
+    if axis == "reduce-motion" { scene.reduce_motion = true }
+    if axis == "resize-fold" { scene.fold(true) }
+    // close-mid-edit is a lifecycle operation on UiChaosSession.
+}
+
+pub fn UiChaosSession.inject<D, W: std.Storable, M: std.Clone + std.Storable>(
+    mut s: UiChaosSession<D, W, M>, axis: str, target: str
+) {
+    if axis == "close-mid-edit" { s.close(); return }
+    ui_chaos_inject(mut s.active.scene, mut s.active.sim.env, axis, target)
+    s.active.frame(UiFrameInputs.empty())
+}
+
+pub fn UiScene.fold(mut scene: UiScene, closed: bool) {
+    scene.platform = PLATFORM_IOS
+    scene.compact = closed
+    scene.split_both = !closed
+    scene.viewport_w = if closed { 199.0 } else { 669.0 }
+    scene.viewport_h = if closed { 678.0 } else { 951.0 }
+}
+
+/// O1. A failed convergence is data so sibling seeds still run.
+pub fn ui_chaos_bounded(frame: UiFrameOutcome, time: UiAdvanceOutcome) -> bool {
+    frame.converged && frame.passes <= 8u64 && frame.draws <= 8u64 && !time.hit_limit && time.fired <= 10000u64
+}
+
+/// O2. The default app title is also present on an entirely blank frame.
+pub fn ui_chaos_content(plan: UiPlan, notice: str) -> bool {
+    if notice != "" || plan.sheet.open || plan.cover.open { return true }
+    for d in plan.destinations {
+        let p = ui_mac_top_page(d)
+        if p.title != "" || p.empty_state.enabled || p.toolbar.len() > 0u64 || p.grids.len() > 0u64 { return true }
+        for f in p.form_sections { if f.controls.len() > 0u64 { return true } }
+        for c in p.collections { for s in c.sections { if s.rows.len() > 0u64 { return true } } }
+    }
+    false
+}
+
+/// O3. A rejected write must preserve the old bytes. JSON validation is
+/// opt-in because save_data also accepts opaque text.
+pub fn ui_chaos_storage(before: str, after: str, rejected: bool, json: bool) -> bool {
+    if rejected { return before == after }
+    if after == "" { return false }
+    if !json { return true }
+    try { let _ = std.json.decode<std.json.Value>(after)?; true } catch { _ => false }
+}
+
+/// O4. Reflow may alter layout properties, never row identity or LIS order.
+pub fn ui_chaos_stable(before: PlanSnapshot, after: PlanSnapshot, reflow: bool) -> bool {
+    let diff = plan_diff(before, after)
+    diff.moved.len() == 0u64 && diff.added.len() == 0u64 && diff.removed.len() == 0u64 &&
+        (reflow || diff.changed_props.len() == 0u64)
+}
+
+/// O5. Only newly introduced errors count.
+pub fn ui_chaos_audit(scene: UiScene, plan: UiPlan) -> UiAuditReport {
+    let r = UiAuditReport.new()
+    ui_audit_plan_pure(UiAuditProfile { name: "chaos", platform: scene.platform, width: scene.viewport_w,
+        height: scene.viewport_h, insets: EdgeInsets.zero(), compact: scene.compact, light: scene.is_light_mode,
+        text_scale: scene.dynamic_type_scale }, plan, mut r)
+    r
+}
+
+pub fn ui_chaos_no_regression(before: UiAuditReport, after: UiAuditReport) -> bool {
+    for f in after.findings {
+        if f.severity != "error" { continue }
+        let known = false
+        for b in before.findings {
+            if b.severity == "error" && f.id == b.id && f.rule == b.rule && f.page == b.page && f.detail == b.detail { known = true; break }
+        }
+        if !known { return false }
+    }
+    true
+}
+
+/// O6. Check attempts for a single request key, measured on virtual time.
+pub fn ui_chaos_recovered(attempts: Vec<u64>, retry_at: u64, pending: u64) -> bool {
+    if pending != 0u64 { return false }
+    for i in 1u64..attempts.len() {
+        if attempts[i] < retry_at || attempts[i] <= attempts[i - 1u64] { return false }
+        if i >= 3u64 && attempts[i] - attempts[i - 3u64] < 10000u64 { return false }
+    }
+    true
+}
+
+/// O7. Snapshot size follows the visible range, even for 100k items.
+pub fn ui_chaos_virtual(snapshot: PlanSnapshot, cap: u64) -> bool {
+    let rows = 0u64
+    for n in snapshot.nodes { if n.kind == "row" { rows = rows + 1u64 } }
+    rows <= cap && snapshot.node_count <= 4u64 * cap + 64u64
+}
+
+/// O8. Check the entire UTF-8 payload but do not materialize 50 KB of glyphs.
+pub fn ui_chaos_text(sent: str, received: str) -> bool {
+    if sent != received { return false }
+    let end = sf_truncate(sent, 402.0, 17.0, 400u32, false)
+    sf_measure(sent[0u64..end], 17.0, 400u32, false).w <= 402.5
+}
+
+/// O9. Observe the inputs inside draw, before App consumes events.
+pub fn ui_chaos_scene(expected: UiScene, actual: UiFrameInputs) -> bool {
+    expected == UiScene.read(actual)
+}
+
+/// O10. A fresh window must not inherit a pending confirmation or edit.
+pub fn ui_chaos_clean<M>(plan: UiPlan, sim: UiSim<M>, stores_before: u64) -> bool {
+    if plan.sheet.open || sim.answer.is_some() || sim.notice != "" { return false }
+    for i in stores_before..sim.cmds.len() {
+        if sim.cmds[i].kind == UI_FX_SAVE_DATA || sim.cmds[i].kind == UI_FX_SAVE_JSON { return false }
+    }
+    true
+}
+
+priv struct ChaosAction {
+    id: str
+    kind: u32 = UI_CTRL_BUTTON
+}
+
+priv fn chaos_controls(mut actions: Vec<ChaosAction>, forms: Vec<UiFormSectionPlan>) {
+    for f in forms { for c in f.controls {
+        if !c.disabled && !c.secure && (c.kind == UI_CTRL_SWITCH || c.kind == UI_CTRL_TEXT_FIELD ||
+            c.kind == UI_CTRL_BUTTON || c.kind == UI_CTRL_PROMINENT_BTN || c.kind == UI_CTRL_DESTRUCT_BTN) {
+            actions.push(ChaosAction { id: c.id.clone(), kind: c.kind })
+        }
+    } }
+}
+
+priv fn chaos_actions(plan: UiPlan) -> Vec<ChaosAction> {
+    let out: Vec<ChaosAction> = Vec.new()
+    if plan.sheet.open {
+        if plan.sheet.cancel_id != "" { out.push(ChaosAction { id: plan.sheet.cancel_id.clone() }) }
+        if plan.sheet.has_confirm && plan.sheet.confirm_enabled { out.push(ChaosAction { id: plan.sheet.confirm_id.clone() }) }
+        chaos_controls(mut out, plan.sheet.form_sections)
+    } else if plan.cover.open {
+        chaos_controls(mut out, plan.cover.form_sections)
+    } else {
+        for d in plan.destinations {
+            if plan.active_dest_id != "" && d.id != plan.active_dest_id { continue }
+            let page = ui_mac_top_page(d)
+            for b in page.toolbar { if !b.disabled && !b.is_menu { out.push(ChaosAction { id: b.id.clone() }) } }
+            chaos_controls(mut out, page.form_sections)
+            for c in page.collections { for s in c.sections { for r in s.rows {
+                out.push(ChaosAction { id: "${c.id}::${r.id}" })
+            } } }
+        }
+    }
+    out
+}
+
+/// Re-discover candidates after every action so deleting a span never leaves
+/// dangling row indices. All choices consume four slots, including idle.
+pub fn ui_chaos_fuzz<D, W, M: std.Clone + std.Storable>(mut h: UiTestHarness<D, W, M>, mut t: std.Tape, steps: u64) -> bool {
+    let len_slot = t.at
+    let n = t.uint_span(0u64, steps)
+    h.start()
+    if !h.outcome.converged { return false }
+    for i in 0..n {
+        let start = t.at
+        let actions = chaos_actions(h.plan)
+        let pick = t.uint_span(0u64, actions.len())
+        let delay = t.uint_span(0u64, 100u64)
+        let text = t.uint_span(0u64, 1000000u64)
+        let flag = t.uint_span(0u64, 1u64)
+        t.mark(len_slot, start)
+        if pick == 0u64 {
+            let time = h.advance(delay)
+            if time.hit_limit { return false }
+        } else {
+            let a = actions[pick - 1u64]
+            if t.tracing { t.show("target", a.id) }
+            if a.kind == UI_CTRL_SWITCH { h.toggle(a.id, flag != 0u64) }
+            else if a.kind == UI_CTRL_TEXT_FIELD { h.type_text(a.id, "Edit ${text}") }
+            else { h.tap(a.id) }
+        }
+        if !h.outcome.converged || !ui_chaos_content(h.plan, h.sim.notice) { return false }
+    }
+    true
+}
