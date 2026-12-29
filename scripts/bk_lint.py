@@ -14,7 +14,7 @@ from diagnostics import blood, diagnostic, report
 CATALOG = Path("/System/Library/CoreServices/CoreGlyphs.bundle/Contents/Resources/name_availability.plist")
 TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\w+|=>|==|\S', re.S)
 SYMBOL = {name: pos for pos, names in enumerate([
-    "badge empty_state empty_state_plain confirm primary_button secondary_button back_button forward_button",
+    "symbol empty_state empty_state_plain confirm primary_button secondary_button back_button forward_button",
     "context_action inline_button swipe_leading swipe_trailing option_ex artwork",
     "destination toolbar_button toolbar_button_disabled toolbar_menu prominent_button prominent_button_tinted button_ex",
     "link_row photo_row", "", "image_button hero_image_fit"
@@ -77,7 +77,7 @@ BRACED = re.compile(r"\$\{(?:[^{}]|\{[^{}]*\})*\}")
 
 
 def _header_end(tokens, pairs, i):
-    """The `{` that opens a loop body."""
+    """The `{` that opens a loop or conditional body."""
     while i < len(tokens) and tokens[i] != "{":
         i = pairs.get(i, i) + 1
     return i
@@ -86,6 +86,18 @@ def _header_end(tokens, pairs, i):
 def _data_loop(tokens, pairs, i):
     head = tokens[i + 1:_header_end(tokens, pairs, i + 1)]
     return any(t == "." and head[k + 1:k + 2] in (["len"], ["items"]) for k, t in enumerate(head))
+
+
+def ensure_end(tokens, pairs, i):
+    """Derived.ensure(key, { => ... }) only computes on a cache miss."""
+    if tokens[i-1:i+2] != [".", "ensure", "("] or i + 1 not in pairs:
+        return -1
+    end = pairs[i + 1]
+    # Blood also accepts `.ensure(key) { k => compute(k) }`.
+    if (tokens[end+1:end+2] == ["{"] and end + 1 in pairs
+            and "=>" in tokens[end+2:end+4]):
+        return pairs[end + 1]
+    return end
 
 
 def functions(parsed):
@@ -110,7 +122,12 @@ def functions(parsed):
             if body not in pairs or name == "draw":
                 continue
             info = {"method": method, "loop": False, "sort": False, "calls": set()}
+            memoized = -1
             for j in range(body + 1, pairs[body]):
+                if tokens[j] == "ensure":
+                    memoized = max(memoized, ensure_end(tokens, pairs, j))
+                if j <= memoized:
+                    continue
                 if tokens[j] in ("for", "while") and _data_loop(tokens, pairs, j):
                     info["loop"] = True
                 elif tokens[j + 1:j + 2] == ["("]:
@@ -142,6 +159,7 @@ def reaches(table, name, method, depth=3, seen=()):
 def scan(path, source, parsed, uses, symbols, funcs=None):
     t, offsets, pairs = parsed
     scopes, seen, draw = [], set(), -1
+    before_else, after_else = {}, {}
     funcs = functions({path: parsed}) if funcs is None else funcs
     start_draw, memoized, reported = -1, -1, set()
     lines = source.split("\n")
@@ -159,6 +177,17 @@ def scan(path, source, parsed, uses, symbols, funcs=None):
     for i, method in enumerate(t):
         while scopes and i >= scopes[-1][0]:
             scopes.pop()
+        # Both arms inherit the IDs before the if. Afterward either arm may have run.
+        if method == "if":
+            then = _header_end(t, pairs, i + 1)
+            other = pairs.get(then, len(t)) + 1
+            if t[other:other+2] == ["else", "{"] and other + 1 in pairs:
+                before_else[other] = seen.copy()
+        if i in before_else:
+            after_else[pairs[i + 1]] = seen
+            seen = before_else.pop(i)
+        if i in after_else:
+            seen.update(after_else.pop(i))
         if method == "fn":
             seen.clear()
         if method == "fn" and i + 1 < len(t) and (t[i+1] == "draw" or t[i+1].endswith("_draw")):
@@ -182,9 +211,8 @@ def scan(path, source, parsed, uses, symbols, funcs=None):
                 full = re.match(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", method[hit.start(1):])[0]
                 yield warn("interp-shorthand", f'"${hit[1]}" interpolates `{hit[1]}` only; the rest is literal text',
                            f"Write ${{{full}}}")
-        # `Derived.ensure(key, { => ... })` only computes on a miss.
-        if method == "ensure" and t[i-1:i] == ["."] and i + 1 in pairs:
-            memoized = max(memoized, pairs[i+1])
+        if method == "ensure":
+            memoized = max(memoized, ensure_end(t, pairs, i))
         if start_draw < i < draw and i > memoized:
             finding = None
             if method in ("for", "while") and _data_loop(t, pairs, i):
