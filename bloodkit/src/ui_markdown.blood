@@ -1044,6 +1044,20 @@ priv fn md_span_size(block: MdBlock, style: u32, sizing: UiTextSizing) -> f32 {
     sizing.body_size
 }
 
+/// Line pitch of a block for a size of 1. The larger a title, the less room it needs between its lines. Scripts with tall marks or
+/// letters that fill the line, as Arabic, Thai, Hindi and Chinese, would touch at that, so they keep the pitch of running text.
+priv fn md_block_leading(block: MdBlock, doc: MdDoc) -> f32 {
+    if block.kind != MD_BLOCK_HEADING { return UI_TEXT_LEADING }
+    for sp in block.spans {
+        for i in sp.off..std.num.min(sp.off + sp.len, doc.text.len()) {
+            let c = doc.text.byte(i)
+            // 0xE2 starts dashes, quotes and symbols, 0xEF the selector after an emoji, and 0xF0 the emoji themselves
+            if c >= 0xD6u8 && c < 0xEFu8 && c != 0xE2u8 { return UI_TEXT_LEADING }
+        }
+    }
+    if block.level <= 1u8 { 1.1 } else if block.level == 2u8 { 1.15 } else if block.level == 3u8 { 1.2 } else { 1.3 }
+}
+
 priv fn md_span_weight(block: MdBlock, style: u32, sizing: UiTextSizing) -> u16 {
     if block.kind == MD_BLOCK_HEADING || (style & MD_BOLD) != 0u32 { 700u16 } else { sizing.weight }
 }
@@ -1118,6 +1132,10 @@ priv fn md_build_block_layout(
     measure: fn(str, f32, u16, u8) -> f32
 ) -> MdBlockLayout {
     let b = ui_builder_new(width, sizing)
+    if block.kind == MD_BLOCK_HEADING {
+        b.leading = md_block_leading(block, doc)
+        b.sizing.line_h = md_span_size(block, 0u32, sizing) * b.leading
+    }
     let kind: u16 = block.kind.to_u16()
     ui_builder_begin_block(mut b, kind, key, rev)
     if block.kind == MD_BLOCK_TABLE {
@@ -1522,4 +1540,36 @@ pub fn md_stream_update(
     st.last_len = n
     st.last_hash = src_hash
     layout
+}
+
+@tag("vm")
+test "markdown: titles are set tighter the larger they are, and stay inside their block" {
+    let words = "A title that is long enough to need three lines or more at this width"
+    let last: f32 = 0.0
+    for level in 1u64..5u64 {
+        let marks = "####"
+        let doc = md_parse("${marks[0u64..level]} ${words}\n", false)
+        let l = md_layout(doc, 160.0, UiTextSizing.body(), ui_text_measure_approx)
+        assert(l.lines.len() >= 3u64)
+        let size = l.spans[0].size
+        let n = l.lines.len()
+        let pitch = (l.lines[1].baseline - l.lines[0].baseline) / size
+        assert(pitch >= 1.0999 && pitch <= 1.3001 && pitch > last)
+        last = pitch
+        // One pitch all the way, no gap between the lines, and the whole height of the font above the first and below the last
+        for i in 1..n {
+            assert(((l.lines[i].baseline - l.lines[i - 1u64].baseline) / size - pitch).abs() < 0.001)
+            assert((l.lines[i].y - l.lines[i - 1u64].y - l.lines[i - 1u64].h).abs() < 0.001)
+        }
+        assert(l.lines[0].baseline - size * UI_SF_ASCENT >= -0.001)
+        assert(l.h - l.lines[n - 1u64].baseline - size * UI_SF_DESCENT >= -0.001)
+    }
+    // Running text, and titles in scripts whose lines would touch
+    for text in [words.clone(), "# एक लंबा शीर्षक जो कई पंक्तियों में आता है", "# 这是一个很长的标题 需要 很多行 才能 显示"] {
+        let l = md_layout(md_parse(text, false), 120.0, UiTextSizing.body(), ui_text_measure_approx)
+        assert(l.lines.len() >= 2u64 && (l.lines[1].baseline - l.lines[0].baseline) / l.spans[0].size >= UI_TEXT_LEADING - 0.001)
+    }
+    // An emoji or a dash changes nothing
+    let plain = md_layout(md_parse("# Launch day", false), 2000.0, UiTextSizing.body(), ui_text_measure_approx)
+    assert(plain.h == md_layout(md_parse("# 🚀 Launch — “day” ❤️", false), 2000.0, UiTextSizing.body(), ui_text_measure_approx).h)
 }
