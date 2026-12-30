@@ -39,7 +39,7 @@ pub const AUDIT_LABEL_DUPLICATE: str = "label-duplicate"
 // The craft rules (`ui_audit_craft_app`) look at the plan and not at pixels. They are taste with numbers: what Apple's own
 // apps keep to. They are apart from the faults above, which break an app for someone.
 
-/// C1: a page has more than five buttons in its bar.
+/// C1: a page has more than five buttons in its bar, or more than four tabs, or the player bar has too many controls.
 pub const AUDIT_CRAFT_TOOLBAR_BUDGET: str = "craft-toolbar-budget"
 /// C2: two `.Primary` buttons on a page, or one that adds or deletes.
 pub const AUDIT_CRAFT_TOOLBAR_PRIMARY: str = "craft-toolbar-primary"
@@ -51,22 +51,43 @@ pub const AUDIT_CRAFT_SIDEBAR_WIDTH: str = "craft-sidebar-width"
 pub const AUDIT_CRAFT_SIDEBAR_DENSITY: str = "craft-sidebar-density"
 /// C6: a sidebar heading that only repeats the app's name.
 pub const AUDIT_CRAFT_SIDEBAR_CHROME: str = "craft-sidebar-chrome"
-/// C9: a detail page with a second prominent button, a heading twice, or nothing in it.
+/// C9: a detail page with a second prominent button, a heading twice, or an empty state that belongs on the page beside it.
 pub const AUDIT_CRAFT_INSPECTOR_SCOPE: str = "craft-inspector-scope"
 /// C10: an empty page that doesn't offer the way out of it, or offers one where there is none.
 pub const AUDIT_CRAFT_EMPTY_CTA: str = "craft-empty-cta"
 /// C11: the words of an empty page.
 pub const AUDIT_CRAFT_EMPTY_COPY: str = "craft-empty-copy"
-/// C18: a Mac form wider than its rows can be read across.
+/// C18: a Mac form wider than its rows can be read across, also beside tiles or a chart.
 pub const AUDIT_CRAFT_MEASURE_GRID: str = "craft-measure-grid"
 /// A page with nothing on it at all.
 pub const AUDIT_CRAFT_BLANK: str = "craft-blank"
 
+// What makes a page look bought or homemade: `bk audit --beauty` takes points away for these.
+
+/// B1: a row of buttons in a form's box, or a prominent button there among other controls.
+pub const AUDIT_CRAFT_GROUPED_BUTTONS: str = "craft-grouped-buttons"
+/// B2: white letters that are hard to read on the colour that the app gave its prominent buttons.
+pub const AUDIT_CRAFT_BUTTON_CONTRAST: str = "craft-button-contrast"
+/// B3: one surface that stands out twice: two borders, a border and a shadow, or a card in a card.
+pub const AUDIT_CRAFT_DEPTH_CUES: str = "craft-depth-cues"
+/// B4: rounded corners that don't run beside the ones around them.
+pub const AUDIT_CRAFT_CONCENTRIC_RADII: str = "craft-concentric-radii"
+/// B6: a detail pane, or a titled section in it, with nothing in it.
+pub const AUDIT_CRAFT_INSPECTOR_VOID: str = "craft-inspector-void"
+/// B7: three full stops where an Apple app has “…”.
+pub const AUDIT_CRAFT_ASCII_ELLIPSIS: str = "craft-ascii-ellipsis"
+/// B8: a running time whose digits have different widths, so it jitters.
+pub const AUDIT_CRAFT_TABULAR_VALUES: str = "craft-tabular-values"
+/// Something an app drew itself that is hard to hit with a mouse.
+pub const AUDIT_CRAFT_HIT_TARGET: str = "craft-hit-target"
+
 /// Every craft rule, for a test or a tool that goes through them.
-pub fn ui_audit_craft_rules() -> [str; 11] {
+pub fn ui_audit_craft_rules() -> [str; 19] {
     [AUDIT_CRAFT_TOOLBAR_BUDGET, AUDIT_CRAFT_TOOLBAR_PRIMARY, AUDIT_CRAFT_TOOLBAR_SYMBOLS_TITLE, AUDIT_CRAFT_SIDEBAR_WIDTH,
         AUDIT_CRAFT_SIDEBAR_DENSITY, AUDIT_CRAFT_SIDEBAR_CHROME, AUDIT_CRAFT_INSPECTOR_SCOPE, AUDIT_CRAFT_EMPTY_CTA,
-        AUDIT_CRAFT_EMPTY_COPY, AUDIT_CRAFT_MEASURE_GRID, AUDIT_CRAFT_BLANK]
+        AUDIT_CRAFT_EMPTY_COPY, AUDIT_CRAFT_MEASURE_GRID, AUDIT_CRAFT_BLANK, AUDIT_CRAFT_GROUPED_BUTTONS,
+        AUDIT_CRAFT_BUTTON_CONTRAST, AUDIT_CRAFT_DEPTH_CUES, AUDIT_CRAFT_CONCENTRIC_RADII, AUDIT_CRAFT_INSPECTOR_VOID,
+        AUDIT_CRAFT_ASCII_ELLIPSIS, AUDIT_CRAFT_TABULAR_VALUES, AUDIT_CRAFT_HIT_TARGET]
 }
 
 @derive(std.Json, Eq)
@@ -107,6 +128,8 @@ pub struct UiAuditReport {
     pub profile: str
     pub page: str
     pub seen_in: Vec<str>
+    /// Whether `ui_audit_frame` also looks for `ui_audit_surfaces`
+    pub surfaces: bool = false
 }
 
 pub fn UiAuditReport.new() -> UiAuditReport {
@@ -419,27 +442,50 @@ priv fn audit_over(top: Color, below: Color) -> Color {
 
 priv fn audit_has(r: Vec4, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x <= r.x + r.z && y <= r.y + r.w }
 
-/// The colour behind a point of a layer. Nothing over a picture, glass or another effect, whose colour only the GPU knows.
-priv fn audit_behind(ctx: RenderContext, layer: u64, x: f32, y: f32) -> Option<Color> {
+/// About the colour that glass or a material has in its middle, over `below`. The shader blurs what is behind it, which
+/// changes no even colour, and lightens it by this much (`appleApplyGlassMatrix`, `UI_MODE_APPLE_MATERIAL`).
+priv fn audit_glass(ctx: RenderContext, u: UIInstance, below: Color) -> Color {
+    if u.params0.z == UI_MODE_APPLE_MATERIAL { return audit_over(color_with_alpha(ctx.palette.surface_elevated, 0.7), below) }
+    let bg = audit_over(Color.white(if ctx.is_light_mode { 0.2 } else { 0.08 }), below)
+    // The tint the app gave it, at the strength it gave it
+    audit_over(Color.rgba(u.fill_color.x, u.fill_color.y, u.fill_color.z, u.fill_color.w), bg)
+}
+
+/// The colour behind a point of a layer, and whether it is only close to it, as over glass. Nothing over a picture or an
+/// effect, whose colour only the GPU knows.
+priv fn audit_behind(ctx: RenderContext, layer: u64, x: f32, y: f32) -> Option<(Color, bool)> {
     let px = x * ctx.scale
     let py = y * ctx.scale
     let bg = ctx.palette.canvas_bg
     let known = true
+    let close = false
     for li in 0..layer + 1u64 {
         for u in ctx.ui_layers[li] {
             if !audit_has(u.rect, px, py) || (u.clip_rect.z > 0.0 && !audit_has(u.clip_rect, px, py)) || u.params0.w <= 0.01 || u.params0.z == UI_MODE_SHADOW { continue }
+            if u.params0.z == UI_MODE_LIQUID_GLASS || u.params0.z == UI_MODE_APPLE_MATERIAL {
+                bg = audit_glass(ctx, u, bg)
+                close = true
+                continue
+            }
             if u.params0.z != UI_MODE_SOLID { known = false; continue }
             let c = Color.rgba(u.fill_color.x, u.fill_color.y, u.fill_color.z, u.fill_color.w)
             if u.fill_color_bottom.w >= 0.0 {
                 let t = if u.params1.y > 0.5 { (px - u.rect.x) / u.rect.z } else { (py - u.rect.y) / u.rect.w }
                 c = color_lerp(c, Color.rgba(u.fill_color_bottom.x, u.fill_color_bottom.y, u.fill_color_bottom.z, u.fill_color_bottom.w), t)
             }
-            if c.a >= 0.99 { known = true }
+            if c.a >= 0.99 { known = true; close = false }
             bg = audit_over(c, bg)
         }
-        for c in ctx.card_layers[li] { if audit_has(c.rect, px, py) && (c.clip_rect.z <= 0.0 || audit_has(c.clip_rect, px, py)) { known = false } }
+        for c in ctx.card_layers[li] {
+            if !audit_has(c.rect, px, py) || (c.clip_rect.z > 0.0 && !audit_has(c.clip_rect, px, py)) { continue }
+            // The box that stands in for a picture has a colour, and the picture is what the person put there
+            if c.params2.x > 0.5 || c.tint_color.w <= 0.01 { known = false; continue }
+            let fill = Color.rgba(c.tint_color.x, c.tint_color.y, c.tint_color.z, c.tint_color.w * c.params0.w)
+            if fill.a >= 0.99 { known = true; close = false }
+            bg = audit_over(fill, bg)
+        }
     }
-    if known { .Some(bg) } else { .None }
+    if known { .Some((bg, close)) } else { .None }
 }
 
 priv fn audit_same_ink(a: Color, b: Color) -> bool {
@@ -503,6 +549,7 @@ priv fn audit_n(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
 /// the findings belong to.
 pub fn ui_audit_frame(ctx: RenderContext, touch: bool, area: Rect, mut out: UiAuditReport) {
     audit_rules(ctx, audit_runs(ctx), touch, area, mut out)
+    if out.surfaces { ui_audit_surfaces(ctx, area, mut out) }
 }
 
 priv fn audit_menus(hits: Vec<HitRegion>, mut out: UiAuditReport) {
@@ -626,14 +673,144 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
 
         // Disabled controls are exempt in WCAG
         if dim || t.colored { continue }
-        let .Some(bg) = audit_behind(ctx, t.layer, cx, cy) else { continue }
+        let .Some((bg, close)) = audit_behind(ctx, t.layer, cx, cy) else { continue }
         let ratio = ui_contrast_ratio(audit_over(t.color, bg), bg)
         // A capital is about 0.72 of the font size: from 24 points on, and for symbols, 3:1 is enough
         let least: f32 = if t.glyphs == 1u64 || t.r.h > 24.0 { 3.0 } else { 4.5 }
         if ratio < least {
-            let sys = audit_is_system_ink(ctx, t.color, bg)
-            audit_add(mut out, AUDIT_CONTRAST, if sys { "note" } else { "error" }, "", "${audit_what(t.glyphs)} has ${audit_n(ratio)}:1, less than ${least}:1", t.r)
+            // Over glass the ratio is only about right, so there it takes more to be a fault
+            let sys = audit_is_system_ink(ctx, t.color, bg) || (close && ratio >= least * 0.67)
+            audit_add(mut out, AUDIT_CONTRAST, if sys { "note" } else { "error" }, "", "${audit_what(t.glyphs)} has ${if close { "about " } else { "" }}${audit_n(ratio)}:1${if close { " over glass" } else { "" }}, less than ${least}:1", t.r)
         }
+    }
+}
+
+// --- How surfaces sit in each other ---
+
+/// A box with round corners, as it was drawn.
+priv struct AuditBox {
+    r: Rect
+    radius: f32
+    fill: Color
+    /// How thick its border is, 0 for one that can't be seen
+    border: f32
+    shadow: bool
+    /// Glass or a material fills it, and this is only what is behind or around that
+    glass: bool
+    /// It is a button, or in one
+    control: bool
+}
+
+/// More of them than this are a chart, or a picture made of boxes.
+priv const AUDIT_BOXES: u64 = 48
+
+priv fn audit_same_place(a: Rect, b: Rect) -> bool {
+    (a.x - b.x).abs() <= 2.0 && (a.y - b.y).abs() <= 2.0 && (rect_right(a) - rect_right(b)).abs() <= 2.0 && (rect_bottom(a) - rect_bottom(b)).abs() <= 2.0
+}
+
+priv fn audit_boxes(ctx: RenderContext, area: Rect) -> Vec<AuditBox> {
+    let out: Vec<AuditBox> = Vec.new()
+    for li in 0..ctx.ui_layers.len() {
+        for u in ctx.ui_layers[li] {
+            let radius = u.params0.x / ctx.scale
+            if u.params0.z != UI_MODE_SOLID || u.params0.w <= 0.01 || radius < 4.0 { continue }
+            let r = audit_pt(u.rect, ctx.scale)
+            if fmin_f32(r.w, r.h) < 24.0 || !rect_contains(area, Point.new(rect_center_x(r), rect_center_y(r))) { continue }
+            let border = if u.border_color.w >= 0.05 { u.params0.y / ctx.scale } else { 0.0 }
+            if u.fill_color.w < 0.02 && border < 0.4 { continue }
+            if out.len() >= AUDIT_BOXES { return Vec.new() }
+            out.push(AuditBox {
+                r, radius: fmin_f32(radius, fmin_f32(r.w, r.h) * 0.5), fill: Color.rgba(u.fill_color.x, u.fill_color.y, u.fill_color.z, u.fill_color.w),
+                border, shadow: false, glass: false, control: false,
+            })
+        }
+    }
+    if out.len() == 0u64 { return out }
+    for li in 0..ctx.ui_layers.len() {
+        for u in ctx.ui_layers[li] {
+            if u.params0.z == UI_MODE_SOLID || u.params0.w <= 0.01 { continue }
+            let at = audit_pt(u.rect, ctx.scale)
+            let shadow = u.params0.z == UI_MODE_SHADOW
+            if shadow {
+                // `ctx_add_shadow` made it larger by this much on all sides, and moved it down
+                let pad = u.params2.x / ctx.scale
+                at = Rect.new(at.x + pad, at.y + pad - u.params2.z / ctx.scale, at.w - pad * 2.0, at.h - pad * 2.0)
+            }
+            for i in 0..out.len() {
+                if !audit_same_place(out[i].r, at) { continue }
+                if shadow { out[i].shadow = true } else { out[i].glass = true }
+            }
+        }
+    }
+    for h in ctx.hit_regions {
+        if !audit_is_control(h) { continue }
+        for i in 0..out.len() { if audit_inside(out[i].r, h.rect) { out[i].control = true } }
+    }
+    out
+}
+
+/// The canvas or other part of the page that a box is in, so that a finding can name it.
+priv fn audit_box_owner(ctx: RenderContext, r: Rect) -> str {
+    let id = ""
+    let size: f32 = 0.0
+    for h in ctx.hit_regions {
+        if !audit_inside(r, h.rect) || (size > 0.0 && h.rect.w * h.rect.h >= size) { continue }
+        id = h.id.clone()
+        size = h.rect.w * h.rect.h
+    }
+    id
+}
+
+/// Looks at a drawn frame, as `ui_audit_frame` does, for surfaces that stand out more than once (`craft-depth-cues`) and
+/// corners that don't run beside each other (`craft-concentric-radii`). Increase Contrast adds borders of its own, so there
+/// is nothing to look at then.
+pub fn ui_audit_surfaces(ctx: RenderContext, area: Rect, mut out: UiAuditReport) {
+    if ctx.prefs.increase_contrast != 0u32 { return }
+    let boxes = audit_boxes(ctx, area)
+    // How many cards each one is in
+    let depths: Vec<u64> = Vec.new()
+    for b in 0..boxes.len() {
+        let inner = boxes[b].r
+        depths.push(0u64)
+        if boxes[b].glass { continue }
+        let ring = boxes[b].border >= 0.4 && boxes[b].border < 2.0
+        if boxes[b].radius >= 8.0 && ring && boxes[b].shadow {
+            audit_add_ex(mut out, AUDIT_CRAFT_DEPTH_CUES, "error", audit_box_owner(ctx, inner), "a box has a border and a shadow: one of them is enough", inner, "", "border and shadow", 0.0, 0.0)
+        }
+        for a in 0..b {
+            let outer = boxes[a].r
+            if boxes[a].glass || !audit_inside(inner, outer) { continue }
+            if audit_same_place(inner, outer) {
+                if ring && boxes[a].border >= 0.4 && boxes[a].border < 2.0 && boxes[a].radius >= 8.0 && boxes[b].radius >= 8.0 {
+                    audit_add_ex(mut out, AUDIT_CRAFT_DEPTH_CUES, "error", audit_box_owner(ctx, inner), "two borders run around the same box", inner, "", "two borders", 0.0, 0.0)
+                }
+                continue
+            }
+            if boxes[b].control { continue }
+            let sides = [inner.x - outer.x, inner.y - outer.y, rect_right(outer) - rect_right(inner), rect_bottom(outer) - rect_bottom(inner)]
+            let least = sides[0]
+            let most = sides[0]
+            for side in sides { least = fmin_f32(least, side); most = fmax_f32(most, side) }
+            let share = (inner.w * inner.h) / (outer.w * outer.h)
+            // Past the outer corner's own radius, a smaller one is as good as none
+            let fits = fmax_f32(boxes[a].radius - least, 0.0)
+            let off = if least >= boxes[a].radius { boxes[b].radius > boxes[a].radius + 2.0 } else { (boxes[b].radius - fits).abs() > 2.0 }
+            if share >= 0.2 && least >= 2.0 && most - least <= 1.5 && off {
+                let said = "${audit_n(boxes[b].radius)} in ${audit_n(boxes[a].radius)} at ${audit_n(least)}"
+                audit_add_ex(mut out, AUDIT_CRAFT_CONCENTRIC_RADII, "error", audit_box_owner(ctx, inner),
+                    "a corner of ${audit_n(boxes[b].radius)} points lies ${audit_n(least)} points inside one of ${audit_n(boxes[a].radius)}: ${if least >= boxes[a].radius { "it should be no rounder than that" } else { "make it ${audit_n(fits)}, so that they run beside each other" }}", inner, "", said, 0.0, 0.0)
+            }
+            // A page's background isn't a card
+            let page = outer.w >= ctx.viewport.w * 0.85 && outer.h >= ctx.viewport.h * 0.85
+            let other = (boxes[a].fill.r - boxes[b].fill.r).abs() >= 0.02 || (boxes[a].fill.g - boxes[b].fill.g).abs() >= 0.02
+                || (boxes[a].fill.b - boxes[b].fill.b).abs() >= 0.02 || (boxes[a].fill.a - boxes[b].fill.a).abs() >= 0.02 || boxes[b].border > 0.0 || boxes[b].shadow
+            if page || !other || least < 6.0 || share < 0.25 || boxes[a].radius < 8.0 || boxes[b].radius < 8.0 || inner.w * inner.h < 2000.0 { continue }
+            depths[b] = std.num.max(depths[b], depths[a] + 1u64)
+        }
+        if depths[b] == 0u64 { continue }
+        let bold = depths[b] > 1u64 || boxes[b].border > 0.0 || boxes[b].shadow
+        audit_add_ex(mut out, AUDIT_CRAFT_DEPTH_CUES, if bold { "error" } else { "note" }, audit_box_owner(ctx, inner),
+            if depths[b] > 1u64 { "a card is in a card that is in a card: use room or a line between them" } else { "a card is in another card: use room or a line between them" }, inner, "", "card in card", 0.0, 0.0)
     }
 }
 
@@ -746,6 +923,25 @@ priv fn audit_ios(mut host: IOSHostState, p: UiAuditProfile, plan: UiPlan, mut w
     }
 }
 
+/// The detail page of `plan.destinations[i]` in the inspector of its window. Not where the window is too narrow for one.
+priv fn audit_mac_inspector(p: UiAuditProfile, mut win: Window, mut ctx: RenderContext, plan: UiPlan, i: u64, mut widths: Vec<UiCanvasWidth>, mut out: UiAuditReport) needs { BkHost } {
+    let one = plan.clone()
+    // Open, also where the person has to open it
+    one.destinations[i].detail_keeps = false
+    one.destinations[i].reveal_detail = true
+    let rt = UiWindowRuntime.new("Audit", "dev.bloodkit.audit")
+    for _ in 0..2u64 {
+        ctx.use_native_mac_controls = true
+        let _ = ui_render_mac(mut rt, mut win, mut ctx, one.clone(), false)
+    }
+    let left = rect_right(rt.last_content_r)
+    if !rt.chrome.inspector_open || p.width - left < 120.0 { return }
+    out.page = plan.destinations[i].detail_page.id.clone()
+    ui_audit_frame(ctx, false, ctx_dir_rect(ctx, Rect.new(left, rt.last_content_r.y, p.width - left, p.height - rt.last_content_r.y)), mut out)
+    audit_toolbar(plan.destinations[i].detail_page, mut out)
+    audit_keep_widths(rt, mut widths)
+}
+
 priv fn audit_mac(p: UiAuditProfile, plan: UiPlan, mut widths: Vec<UiCanvasWidth>, mut out: UiAuditReport) needs { BkHost } {
     let win = window_create(WindowConfig.headless("Audit", p.width, p.height))
     let ctx = RenderContext.new(win.handle)
@@ -773,6 +969,7 @@ priv fn audit_mac(p: UiAuditProfile, plan: UiPlan, mut widths: Vec<UiCanvasWidth
         ui_audit_frame(ctx, false, ctx_dir_rect(ctx, Rect.new(c.x, c.y, p.width - c.x, p.height - c.y)), mut out)
         audit_toolbar(plan.destinations[i].root_page, mut out)
         audit_keep_widths(rt, mut widths)
+        if plan.destinations[i].has_detail { audit_mac_inspector(p, mut win, mut ctx, one, i, mut widths, mut out) }
     }
     if plan.settings.enabled {
         let rt = UiWindowRuntime.new("Audit", "dev.bloodkit.audit")
@@ -798,6 +995,7 @@ priv fn audit_presses(plan: UiPlan) -> Vec<(str, str)> {
         for c in d.root_page.collections {
             for s in c.sections { if s.rows.len() > 0u64 { out.push((d.id.clone(), s.rows[0].full_id.clone())); break } }
         }
+        for g in d.root_page.grids { if g.items.len() > 0u64 { out.push((d.id.clone(), g.items[0].full_id.clone())) } }
         for t in d.root_page.toolbar { if !t.disabled && !t.is_menu { out.push((d.id.clone(), t.id.clone())) } }
     }
     out
@@ -841,6 +1039,36 @@ pub fn ui_audit_app<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(
 ) -> UiAuditReport needs { BkHost } {
     let started = host_time_seconds()
     let out = UiAuditReport.new()
+    audit_app_into<Data, Win, Msg>(data, win, draw, on, mut out)
+    out.millis = (host_time_seconds() - started) * 1000.0
+    out
+}
+
+/// `ui_audit_app` and `ui_audit_craft_app` in one, and how the surfaces that BloodKit's own renderers draw sit in each other.
+/// `bk audit --beauty --native` runs it.
+@inline
+pub fn ui_audit_beauty_app<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(
+    data: () -> Data,
+    win: () -> Win,
+    draw: (mut Data, mut Win, mut App<Msg>) -> (),
+    on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> ()
+) -> UiAuditReport needs { BkHost } {
+    let started = host_time_seconds()
+    let out = UiAuditReport.new()
+    audit_craft_into<Data, Win, Msg>(data, win, draw, on, mut out)
+    out.surfaces = true
+    audit_app_into<Data, Win, Msg>(data, win, draw, on, mut out)
+    out.millis = (host_time_seconds() - started) * 1000.0
+    out
+}
+
+priv fn audit_app_into<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(
+    data: () -> Data,
+    win: () -> Win,
+    draw: (mut Data, mut Win, mut App<Msg>) -> (),
+    on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> (),
+    mut out: UiAuditReport
+) needs { BkHost } {
     host_tiled_scroll_set_enabled(false)
     let host = IOSHostState.from_window(window_create(WindowConfig.headless("Audit", 402.0, 874.0)))
     for p in ui_audit_profiles() {
@@ -878,8 +1106,6 @@ pub fn ui_audit_app<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(
         }
     }
     window_destroy(host.win)
-    out.millis = (host_time_seconds() - started) * 1000.0
-    out
 }
 
 // --- Pure-VM plan audit (`--engine vm`) -------------------------------------
@@ -1420,7 +1646,10 @@ priv fn audit_pure_page(p: UiAuditProfile, page: UiPagePlan, w: f32, touch: bool
     if page.collections.len() > 0u64 {
         y = audit_pure_forms(mut ctx, p, page.form_sections.clone(), x, mut y, content_w, mut pure, mut out)
     }
-    for g in page.grids { if g.card_h > 0.0 { y = audit_pure_cards(mut ctx, p, g, x, y, content_w, mut pure, mut out) } }
+    for g in page.grids {
+        y = if g.card_h > 0.0 { audit_pure_cards(mut ctx, p, g, x, y, content_w, mut pure, mut out) } else { audit_pure_tiles(mut ctx, p, g, x, y, content_w, mut pure, mut out) }
+    }
+    if page.empty_state.enabled { audit_pure_empty(mut ctx, p, page.empty_state, x, y, content_w, mut pure, mut out) }
     ctx
 }
 
@@ -1442,6 +1671,37 @@ priv fn audit_pure_canvas_page(p: UiAuditProfile, page: UiPagePlan, c: UiControl
     audit_pure_hit(mut ctx, p, c.id, cr.x, cr.y, cr.w, cr.h, AX_ROLE_GROUP, c.label, false)
     audit_pure_canvas_cmds(mut ctx, p, c, cr, mut pure, mut out)
     ctx
+}
+
+/// The symbol of an empty page isn't looked at: it says nothing that its title doesn't.
+priv fn audit_pure_empty(mut ctx: RenderContext, p: UiAuditProfile, es: UiEmptyStatePlan, x: f32, y: f32, w: f32, mut pure: AuditPure, mut out: UiAuditReport) needs { UiHost } {
+    let touch = p.platform != PLATFORM_MACOS
+    let scale: f32 = if touch { p.text_scale } else { 1.0 }
+    let title: f32 = if touch { 22.0 * scale } else { 16.0 }
+    let text: f32 = if touch { 20.0 * scale } else { 13.0 }
+    let box_w = if touch { w } else { fmin_f32(w, 360.0) }
+    let at = y + 60.0 * scale
+    audit_pure_line(mut ctx, p, es.title, "", x, at, box_w, title, 600u32, false, mut pure, mut out)
+    at = at + title * 1.5
+    audit_pure_line(mut ctx, p, es.subtitle, "", x, at, box_w, text, 400u32, false, mut pure, mut out)
+    if es.button_id.len() == 0u64 || es.button_label.len() == 0u64 { return }
+    audit_pure_hit(mut ctx, p, es.button_id, x, at + text * 1.5 + 12.0, box_w, if touch { 44.0 * scale } else { 24.0 }, AX_ROLE_BUTTON, es.button_label, false)
+}
+
+/// The pictures of `Page.grid`, with the words below them where the renderers draw them.
+priv fn audit_pure_tiles(mut ctx: RenderContext, p: UiAuditProfile, g: UiGridPlan, x: f32, y: f32, w: f32, mut pure: AuditPure, mut out: UiAuditReport) -> f32 needs { UiHost } {
+    let touch = p.platform != PLATFORM_MACOS
+    let m = ui_grid_layout(w, g.min_tile_w, touch, 0.0)
+    for item in g.items {
+        let left = x + (item.index % m.cols).to_f32() * (m.tile_w + m.gap)
+        let top = y + UI_GRID_TOP.to_f32() + (item.index / m.cols).to_f32() * m.row_stride
+        if top + m.art_h + m.label_h > ctx.viewport.h { break }
+        audit_pure_hit(mut ctx, p, item.full_id, left, top, m.tile_w, m.art_h + m.label_h, AX_ROLE_BUTTON, ui_row_ax_label(item.title, item.subtitle, item.badge), false)
+        ctx.hit_regions[ctx.hit_regions.len() - 1u64].has_menu = item.context_actions.len() > 0u64
+        audit_pure_line(mut ctx, p, item.title, item.full_id, left, top + m.art_h + 6.0, m.tile_w, if touch { 14.0 } else { 13.0 }, 500u32, false, mut pure, mut out)
+        audit_pure_line(mut ctx, p, item.subtitle, item.full_id, left, top + m.art_h + (if touch { 24.0 } else { 23.0 }), m.tile_w, if touch { 12.0 } else { 11.5 }, 400u32, false, mut pure, mut out)
+    }
+    y + ui_grid_height(m, g.total_count).to_f32()
 }
 
 /// The cards of `Page.cards`, with their parts where the renderers draw them.
@@ -1581,6 +1841,9 @@ priv fn audit_pure_chat(mut ctx: RenderContext, p: UiAuditProfile, page: UiPageP
     let _ = audit_pure_chat_row(mut ctx, p, row.view_of(), x, y, chat.column, hit, size, mut pure, mut out)
 }
 
+/// The width an inspector opens with
+priv const AUDIT_INSPECTOR_W: f32 = 290.0
+
 /// The pages the pure audit draws, each with the width it gets.
 priv fn audit_pure_pages(p: UiAuditProfile, plan: UiPlan) -> Vec<(UiPagePlan, f32)> {
     let out: Vec<(UiPagePlan, f32)> = Vec.new()
@@ -1588,6 +1851,8 @@ priv fn audit_pure_pages(p: UiAuditProfile, plan: UiPlan) -> Vec<(UiPagePlan, f3
         for d in plan.destinations {
             if d.ios_only { continue }
             out.push((d.root_page.clone(), p.width))
+            // Beside it, in the inspector
+            if d.has_detail { out.push((d.detail_page.clone(), fmax_f32(d.detail_min_w, AUDIT_INSPECTOR_W))) }
         }
         if plan.settings.enabled {
             let page = plan.settings.page.clone()
@@ -1644,6 +1909,24 @@ pub fn ui_audit_plan_pure(p: UiAuditProfile, plan: UiPlan, mut out: UiAuditRepor
 priv fn audit_pure_into(p: UiAuditProfile, plan: UiPlan, mut pure: AuditPure, mut out: UiAuditReport) {
     provide { UiHost.Sf } {
         audit_pure_plan(p, plan, mut pure, mut out)
+    }
+}
+
+/// The surfaces of what the app drew itself, on the pages that have a canvas: `ui_audit_surfaces` for the VM. BloodKit's own
+/// boxes aren't in it, so `bk audit --beauty --native` sees more.
+priv fn audit_pure_surfaces(p: UiAuditProfile, plan: UiPlan, mut out: UiAuditReport) {
+    let pure = audit_pure_new()
+    let touch = p.platform != PLATFORM_MACOS
+    let pages = audit_pure_pages(p, plan.clone())
+    for i in 0..pages.len() {
+        let (page, w) = pages[i].clone()
+        if page.chats.len() > 0u64 || !ui_has_canvas(page.form_sections.view_of()) { continue }
+        let unread = UiAuditReport.new()
+        provide { UiHost.Sf } {
+            let ctx = audit_pure_page(p, page, w, touch, mut pure, mut unread)
+            out.page = unread.page.clone()
+            ui_audit_surfaces(ctx, Rect.new(0.0, 0.0, w, ctx.viewport.h), mut out)
+        }
     }
 }
 
@@ -1850,6 +2133,12 @@ pub const CRAFT_INSPECTOR_MAX_W: f32 = 400.0
 pub const CRAFT_SIDEBAR_ROWS: u64 = 8
 pub const CRAFT_SIDEBAR_SECTIONS: u64 = 3
 pub const CRAFT_SIDEBAR_SECTION_CHARS: u64 = 20
+pub const CRAFT_TABS_MAX: u64 = 4
+pub const CRAFT_ACCESSORY_MAX: u64 = 5
+/// What a click should have around it on a Mac. Its own controls are smaller, and people know them
+pub const CRAFT_MAC_TARGET: f32 = 32.0
+/// What the letters on a prominent button have, whatever its colour
+priv const CRAFT_BUTTON_INK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.98 }
 
 priv fn craft_words(text: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
@@ -1952,6 +2241,31 @@ priv fn craft_toolbar(page: UiPagePlan, root: bool, mut out: UiAuditReport) {
         craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "error", "toolbar", "${n} buttons, more than ${CRAFT_TOOLBAR_MAX}")
     } else if n >= 4u64 && menus == 0u64 {
         craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "note", "toolbar", "${n} buttons and no menu for the ones used less")
+    } else if page.has_search && n > 3u64 {
+        craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "note", "search", "${n} buttons beside a search field leave it no room")
+    }
+    if page.tabs is .Some(tabs) && tabs.options.len() > CRAFT_TABS_MAX {
+        craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "error", "tabs", "${tabs.options.len()} tabs in the bar, more than ${CRAFT_TABS_MAX}: make them a menu, or places in the sidebar")
+    }
+}
+
+/// The player bar, which has as little room as a toolbar (B5).
+priv fn craft_accessory(a: UiAccessoryPlan, mut out: UiAuditReport) {
+    if !a.visible { return }
+    out.page = "accessory"
+    let n = a.items.len()
+    let menus = 0u64
+    for item in a.items { if item.kind == .Menu { menus = menus + 1u64 } }
+    for there in [a.has_primary, a.has_secondary, a.back_symbol.len() > 0u64, a.forward_symbol.len() > 0u64] { if there { n = n + 1u64 } }
+    if n > CRAFT_ACCESSORY_MAX {
+        craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "error", "controls", "${n} controls in the player bar, more than ${CRAFT_ACCESSORY_MAX}: keep playing and skipping, and put the others in a menu")
+    } else if n == CRAFT_ACCESSORY_MAX && menus == 0u64 {
+        craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "note", "controls", "${n} controls in the player bar and no menu for the ones used less")
+    }
+    for item in a.items { craft_dots(item.label, item.id, mut out) }
+    let second = a.secondary_label.trim()
+    if a.has_secondary && a.forward_symbol.len() > 0u64 && second.len() > 0u64 && craft_low(second) == craft_low(a.forward_label) {
+        craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "error", "twice", "“${second}” is in the player bar twice: declare a.secondary_button or a.forward_button, not both")
     }
 }
 
@@ -1965,7 +2279,7 @@ priv fn craft_empty(page: UiPagePlan, mut out: UiAuditReport) {
     match e.kind {
         .NoData => if cta.len() == 0u64 || e.button_id.len() == 0u64 { craft_add(mut out, AUDIT_CRAFT_EMPTY_CTA, "error", "cta", "“${title}” has no button to add the first one") },
         .NoResults => if cta.len() > 0u64 { craft_add(mut out, AUDIT_CRAFT_EMPTY_CTA, "note", "cta", "a search that found nothing has the button “${cta}”") },
-        .Plain => if cta.len() == 0u64 && craft_starts_with(body, "add|create|open|import|try|tap|click|press|pull|record|load") {
+        _ => if cta.len() == 0u64 && craft_starts_with(body, "add|create|open|import|try|tap|click|press|pull|record|load") {
             craft_add(mut out, AUDIT_CRAFT_EMPTY_CTA, "error", "cta", "“${body}” says what to do and has no button for it")
         },
     }
@@ -2014,32 +2328,191 @@ priv fn craft_inspector(page: UiPagePlan, root_primary: bool, beside: bool, mut 
     if beside && root_primary {
         for t in page.toolbar { if t.role == .Primary { craft_add(mut out, AUDIT_CRAFT_INSPECTOR_SCOPE, "error", t.id, "“${t.label}” is a second prominent button beside the page's own") } }
     }
-    if page.empty_state.enabled { craft_add(mut out, AUDIT_CRAFT_INSPECTOR_SCOPE, "note", "empty", "an empty state in the details: hide them while nothing is selected") }
+    // That nothing is selected is what the pane should say then. What to add or search for belongs beside it
+    let kind = page.empty_state.kind
+    if page.empty_state.enabled && (kind == .NoData || kind == .NoResults) {
+        craft_add(mut out, AUDIT_CRAFT_INSPECTOR_SCOPE, "note", "empty", "the details have an empty state of the list: say p.empty_state_plain with what isn't selected")
+    }
+    if !craft_has_body(page) {
+        craft_add(mut out, AUDIT_CRAFT_INSPECTOR_VOID, "error", "page", if page.toolbar.len() > 0u64 { "the details have a bar and nothing below it: say p.empty_state_plain with what isn't selected" } else { "the details are empty: say p.empty_state_plain with what isn't selected" })
+    }
     for i in 0..page.form_sections.len() {
         let title = page.form_sections[i].title.trim()
         if title.len() == 0u64 { continue }
+        if page.form_sections[i].controls.len() == 0u64 && page.form_sections[i].footer.trim().len() == 0u64 {
+            craft_add(mut out, AUDIT_CRAFT_INSPECTOR_VOID, "error", title, "nothing is below the heading “${title}”: leave it out while it has no rows")
+        }
         for k in 0..i { if page.form_sections[k].title.trim() == title { craft_add(mut out, AUDIT_CRAFT_INSPECTOR_SCOPE, "error", title, "two sections are called “${title}”"); break } }
     }
 }
 
-/// Nothing to see or press. A page that shows a picture or draws itself isn't blank.
-priv fn craft_blank(page: UiPagePlan) -> bool {
-    if page.empty_state.enabled || page.header is .Some(_) || page.hero_image_path.len() > 0u64 || page.hero_image_placeholder.len() > 0u64 || page.toolbar.len() > 0u64 { return false }
-    for c in page.collections { if c.total_count > 0u64 { return false } }
-    for g in page.grids { if g.total_count > 0u64 { return false } }
-    for s in page.form_sections { if s.controls.len() > 0u64 { return false } }
-    for c in page.chats { if c.empty is .Some(_) { return false } }
-    page.adaptive.len() == 0u64
+/// Whether there is something to see below the bar. A page that shows a picture or draws itself has that.
+priv fn craft_has_body(page: UiPagePlan) -> bool {
+    if page.empty_state.enabled || page.header is .Some(_) || page.hero_image_path.len() > 0u64 || page.hero_image_placeholder.len() > 0u64 { return true }
+    for c in page.collections { if c.total_count > 0u64 { return true } }
+    for g in page.grids { if g.total_count > 0u64 { return true } }
+    for s in page.form_sections { if s.controls.len() > 0u64 { return true } }
+    for c in page.chats { if c.empty is .Some(_) { return true } }
+    page.adaptive.len() > 0u64
 }
 
-priv fn craft_page(p: UiAuditProfile, page: UiPagePlan, root: bool, w: f32, in_inspector: bool, mut out: UiAuditReport) {
+/// The form's sections that hold words and fields. A chart or a picture gains from every point of a wide page, and they don't.
+priv fn craft_reads_across(sec: UiFormSectionPlan) -> bool {
+    for c in sec.controls {
+        match c.kind {
+            UI_CTRL_CANVAS => {}, UI_CTRL_BAR_CHART => {}, UI_CTRL_IMAGE => {}, UI_CTRL_IMAGE_BTN => {}, UI_CTRL_PHOTO => {},
+            _ => return true,
+        }
+    }
+    false
+}
+
+// --- What makes a page look homemade ---
+
+/// What a prominent button is filled with and the ink on it, as `ui_draw_control_row` and the native hosts have them.
+priv fn craft_filled(p: UiAuditProfile, plan: UiPlan, tint: UiTint) -> (Color, Color) {
+    let sys = SystemColors.fallback(p.light)
+    let accent = if plan.has_tint { plan.tint } else { sys.blue }
+    let fill = audit_over(ui_resolve_tint(if tint is .Default { .Accent } else { tint }, sys, accent), if p.light { Color.white(1.0) } else { Color.black(1.0) })
+    (fill, audit_over(CRAFT_BUTTON_INK, fill))
+}
+
+/// The ink on the button's own colour (B2). The colours of the system are Apple's choice, also where they are below WCAG.
+priv fn craft_button_ink(p: UiAuditProfile, plan: UiPlan, id: str, label: str, tint: UiTint, mut out: UiAuditReport) {
+    let own = match tint { .Custom(_) => true, .Accent => plan.has_tint, .Default => plan.has_tint, _ => false }
+    if !own && (tint is .Accent || tint is .Default) { return }
+    let (fill, ink) = craft_filled(p, plan, tint)
+    let ratio = ui_contrast_ratio(ink, fill)
+    if ratio >= 4.5 { return }
+    let look = if p.light { "light" } else { "dark" }
+    audit_add_ex(mut out, AUDIT_CRAFT_BUTTON_CONTRAST, if own { "error" } else { "note" }, id,
+        "white on “${label}” has ${audit_n(ratio)}:1 in ${look} mode, less than 4.5:1: ${if tint is .Custom(_) { "give it a darker colour there" } else { "give it a darker one of its own with s.prominent_button_tinted, or app.tint a darker one there" }}",
+        Rect.zero(), "", look, 0.0, 0.0)
+}
+
+/// Buttons in the boxes of a form (B1), and the ink on them. A row in the accent colour, as `s.button` makes, is how a
+/// grouped form says an action, and a prominent button alone in its section has the page to itself.
+priv fn craft_buttons(p: UiAuditProfile, plan: UiPlan, sections: Vec<UiFormSectionPlan>, mut out: UiAuditReport) {
+    for sec in sections {
+        for c in sec.controls {
+            if c.kind == UI_CTRL_BUTTON_ROW && c.buttons.len() > 0u64 {
+                let more = if c.buttons.len() > 1u64 { " and ${c.buttons.len() - 1u64} more" } else { "" }
+                craft_add(mut out, AUDIT_CRAFT_GROUPED_BUTTONS, "error", c.buttons[0].id, "“${c.buttons[0].label}”${more} stand in a form's box: put them in the page's toolbar, or make them rows with s.button")
+                for b in c.buttons { if b.role == .Primary && !b.disabled { craft_button_ink(p, plan, b.id, b.label, .Accent, mut out) } }
+            } else if c.kind == UI_CTRL_PROMINENT_BTN {
+                if sec.controls.len() > 1u64 { craft_add(mut out, AUDIT_CRAFT_GROUPED_BUTTONS, "error", c.id, "“${c.label}” stands in a box with ${sec.controls.len() - 1u64} other rows: make it the page's .Primary toolbar button, or give it a section of its own") }
+                if !c.disabled { craft_button_ink(p, plan, c.id, c.label, c.tint, mut out) }
+            }
+        }
+    }
+}
+
+priv fn craft_dots(text: str, id: str, mut out: UiAuditReport) {
+    if !text.contains("...") { return }
+    audit_add_ex(mut out, AUDIT_CRAFT_ASCII_ELLIPSIS, "error", id, "“${text}” has three full stops: use “…”", Rect.zero(), "", text, 0.0, 0.0)
+}
+
+/// Words with three full stops (B7), in what BloodKit shows for the app. What a person wrote, as in a chat, is theirs.
+priv fn craft_section_dots(sections: Vec<UiFormSectionPlan>, mut out: UiAuditReport) {
+    for sec in sections {
+        craft_dots(sec.title, sec.title, mut out)
+        craft_dots(sec.footer, sec.title, mut out)
+        for c in sec.controls {
+            craft_dots(c.label, c.id, mut out)
+            craft_dots(c.placeholder, c.id, mut out)
+            // What is typed is the person's own, and a paragraph may be a text of theirs
+            if c.kind == UI_CTRL_TEXT || c.kind == UI_CTRL_VALUE || c.kind == UI_CTRL_LOADING { craft_dots(c.text, c.id, mut out) }
+            for o in c.options { craft_dots(o, c.id, mut out) }
+            for b in c.buttons { craft_dots(b.label, b.id, mut out) }
+        }
+    }
+}
+
+priv fn craft_page_dots(page: UiPagePlan, mut out: UiAuditReport) {
+    craft_dots(page.title, "title", mut out)
+    craft_dots(page.subtitle, "subtitle", mut out)
+    craft_dots(page.search_placeholder, "search", mut out)
+    if page.empty_state.enabled {
+        craft_dots(page.empty_state.title, "empty", mut out)
+        craft_dots(page.empty_state.subtitle, "empty", mut out)
+        craft_dots(page.empty_state.button_label, "empty", mut out)
+    }
+    for t in page.toolbar {
+        craft_dots(t.label, t.id, mut out)
+        for o in t.menu_options { craft_dots(o.label, t.id, mut out) }
+    }
+    if page.tabs is .Some(tabs) { for o in tabs.options { craft_dots(o.label, tabs.id, mut out) } }
+    if page.chats.len() > 0u64 { return }
+    craft_section_dots(page.form_sections, mut out)
+    for c in page.collections {
+        for sec in c.sections {
+            craft_dots(sec.header, sec.header, mut out)
+            craft_dots(sec.footer, sec.header, mut out)
+            // The title of a row is mostly a name that a person gave
+            for row in sec.rows {
+                craft_dots(row.value, row.full_id, mut out)
+                craft_dots(row.inline_btn_label, row.full_id, mut out)
+            }
+        }
+    }
+}
+
+/// Whether this is the time of something that runs, such as 0:42 or -3:07.
+priv fn craft_is_clock(text: str) -> bool {
+    let digits = 0u64
+    let colons = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 48u8 && b <= 57u8 { digits = digits + 1u64 } else if b == 58u8 { colons = colons + 1u64 } else if b != 45u8 && b != 43u8 && b != 32u8 { return false }
+    }
+    digits >= 3u64 && colons > 0u64
+}
+
+/// What an app draws itself: a clock in digits of different widths (B8), and on a Mac what is too small to hit. BloodKit's
+/// own rows and controls have even digits, and the size of the system's.
+priv fn craft_drawn(p: UiAuditProfile, sections: Vec<UiFormSectionPlan>, mut out: UiAuditReport) {
+    let mac = p.platform == PLATFORM_MACOS
+    for sec in sections {
+        for c in sec.controls {
+            if mac && c.kind == UI_CTRL_IMAGE_BTN && !c.disabled && c.height > 0.0 && c.height < CRAFT_MAC_TARGET {
+                craft_add(mut out, AUDIT_CRAFT_HIT_TARGET, "error", c.id, "the picture is ${audit_n(c.height)} points high to click, less than ${audit_n(CRAFT_MAC_TARGET)}")
+            }
+            if c.kind != UI_CTRL_CANVAS || c.rich.rev != 0u64 { continue }
+            for area in c.regions {
+                // A scrubber is as thin as its track, and it is dragged from wherever the press was
+                if !mac || area.drags || (area.w >= CRAFT_MAC_TARGET && area.h >= CRAFT_MAC_TARGET) { continue }
+                craft_add(mut out, AUDIT_CRAFT_HIT_TARGET, "error", area.id, "“${area.label}” is ${audit_n(area.w)} x ${audit_n(area.h)} points to click, less than ${audit_n(CRAFT_MAC_TARGET)} x ${audit_n(CRAFT_MAC_TARGET)}: make cv.tap_region larger than what it shows")
+            }
+            for i in 0..c.canvas_cmds.len() {
+                let m = c.canvas_cmds[i].kind
+                if c.canvas_cmds[i].mono || (m != UI_CV_TEXT && m != UI_CV_TEXT_RIGHT && m != UI_CV_TEXT_CENTER && m != UI_CV_TEXT_FIT) || !craft_is_clock(c.canvas_cmds[i].text) { continue }
+                // One for each canvas: the text is another one every second
+                craft_add(mut out, AUDIT_CRAFT_TABULAR_VALUES, "error", c.id, "“${c.canvas_cmds[i].text}” is drawn with digits of different widths, so it jitters as it runs: use cv.mono_text, or s.value")
+                break
+            }
+        }
+    }
+}
+
+priv fn craft_form(p: UiAuditProfile, plan: UiPlan, sections: Vec<UiFormSectionPlan>, mut out: UiAuditReport) {
+    craft_buttons(p, plan, sections, mut out)
+    craft_drawn(p, sections, mut out)
+}
+
+priv fn craft_page(p: UiAuditProfile, plan: UiPlan, page: UiPagePlan, root: bool, w: f32, in_details: bool, in_inspector: bool, mut out: UiAuditReport) {
     out.page = page.id.clone()
     out.frames = out.frames + 1u64
     craft_toolbar(page, root, mut out)
     craft_empty(page, mut out)
-    if craft_blank(page) { craft_add(mut out, AUDIT_CRAFT_BLANK, "error", "page", "there is nothing on this page") }
-    if p.platform == PLATFORM_MACOS && !in_inspector && page.form_sections.len() > 0u64 && page.chats.len() == 0u64 && !ui_has_canvas(page.form_sections.view_of()) && page.grids.len() == 0u64 && page.adaptive.len() == 0u64 {
-        ui_audit_craft_form(ui_mac_form_box_w(ui_mac_form_area_w(page, w, false), false), mut out)
+    let empty = page.empty_state
+    if empty.enabled && empty.button_id != "" && empty.button_label != "" { craft_button_ink(p, plan, empty.button_id, empty.button_label, .Accent, mut out) }
+    craft_page_dots(page, mut out)
+    if !in_details && page.toolbar.len() == 0u64 && !craft_has_body(page) { craft_add(mut out, AUDIT_CRAFT_BLANK, "error", "page", "there is nothing on this page") }
+    if page.chats.len() > 0u64 { return }
+    craft_form(p, plan, page.form_sections, mut out)
+    if p.platform != PLATFORM_MACOS || in_inspector { return }
+    for sec in page.form_sections {
+        if craft_reads_across(sec) { ui_audit_craft_form(ui_mac_form_box_w(ui_mac_form_area_w(page, w, false), false), mut out); break }
     }
 }
 
@@ -2056,7 +2529,7 @@ pub fn ui_audit_craft_plan(p: UiAuditProfile, plan: UiPlan, mut out: UiAuditRepo
     for d in plan.destinations {
         if (mac && d.ios_only) || (!mac && d.sidebar_only) { continue }
         let page = d.root_page
-        craft_page(p, page, true, p.width, false, mut out)
+        craft_page(p, plan, page, true, p.width, false, false, mut out)
         // What is pushed is named after the user's own things, which may be long
         let title = page.title.trim()
         if craft_chars(title) > CRAFT_TITLE_MAX {
@@ -2067,15 +2540,29 @@ pub fn ui_audit_craft_plan(p: UiAuditProfile, plan: UiPlan, mut out: UiAuditRepo
         let root_primary = false
         for t in page.toolbar { if t.role == .Primary { root_primary = true } }
         if d.has_detail {
-            craft_page(p, d.detail_page, false, p.width, mac, mut out)
+            craft_page(p, plan, d.detail_page, false, p.width, true, mac, mut out)
             craft_inspector(d.detail_page, root_primary, mac || !p.compact, mut out)
         }
         for pushed in d.pushed_pages {
             if d.has_detail && pushed.id == d.detail_page.id { continue }
-            craft_page(p, pushed, false, p.width, false, mut out)
+            craft_page(p, plan, pushed, false, p.width, false, false, mut out)
         }
     }
-    if mac && plan.settings.enabled { craft_page(p, plan.settings.page, false, fmin_f32(p.width, plan.settings.width), false, mut out) }
+    if mac && plan.settings.enabled { craft_page(p, plan, plan.settings.page, false, fmin_f32(p.width, plan.settings.width), false, false, mut out) }
+    craft_accessory(plan.accessory, mut out)
+    if plan.sheet.open {
+        out.page = "sheet ${plan.sheet.id}"
+        craft_dots(plan.sheet.title, "title", mut out)
+        craft_dots(plan.sheet.confirm_title, plan.sheet.confirm_id, mut out)
+        craft_section_dots(plan.sheet.form_sections, mut out)
+        craft_form(p, plan, plan.sheet.form_sections, mut out)
+    }
+    if plan.cover.open {
+        out.page = "cover ${plan.cover.id}"
+        craft_dots(plan.cover.title, "title", mut out)
+        craft_section_dots(plan.cover.form_sections, mut out)
+        craft_form(p, plan, plan.cover.form_sections, mut out)
+    }
 }
 
 /// Draws the app as `ui_audit_app_vm` does and looks at it with the craft rules, on an iPhone, an iPad and a Mac, and with
@@ -2092,6 +2579,17 @@ pub fn ui_audit_craft_app<Data: std.Storable, Win: std.Storable, Msg: std.Storab
     on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> ()
 ) -> UiAuditReport {
     let out = UiAuditReport.new()
+    audit_craft_into<Data, Win, Msg>(data, win, draw, on, mut out)
+    out
+}
+
+priv fn audit_craft_into<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(
+    data: () -> Data,
+    win: () -> Win,
+    draw: (mut Data, mut Win, mut App<Msg>) -> (),
+    on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> (),
+    mut out: UiAuditReport
+) {
     let profiles = ui_audit_contrast_profiles()
     for p in ui_audit_profiles() { if p.name == "iphone/light" || p.name == "ipad/light" || p.name == "mac-wide/light" { profiles.push(p.clone()) } }
     for p in profiles {
@@ -2117,8 +2615,8 @@ pub fn ui_audit_craft_app<Data: std.Storable, Win: std.Storable, Msg: std.Storab
             if at == 0u64 { for more in audit_presses(plan.clone()) { presses.push(more.clone()) } }
             if p.contrast { ui_audit_plan_pure(p, plan.clone(), mut out) }
             ui_audit_craft_plan(p, plan, mut out)
+            if !p.contrast { audit_pure_surfaces(p, plan, mut out) }
             at = at + 1u64
         }
     }
-    out
 }
