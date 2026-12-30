@@ -56,7 +56,11 @@ if "--check-docs" in sys.argv[1:]:
     sys.exit()
 assert subprocess.check_output([BK, "api"], cwd=ROOT) == (ROOT / "docs/llms.txt").read_bytes()
 for alias in ("app.page", "p.virtual_list", "r.icon", "c.rows", "f.section", "s.canvas", "fx.undo",
-              "UiScene.fold", "UiChaosSession.inject", "ui_chaos_fuzz"):
+              "UiScene.fold", "UiChaosSession.inject", "ui_chaos_fuzz",
+              "cv.image", "g.symbol", "i.title", "a.on_seek", "n.artwork", "b.icon", "w.poll",
+              "Chat.composer", "ChatComposer.max_lines", "ChatPrompt.choice", "RichFind.next", "TableColumn.flex",
+              "SwipeAction.destructive", "NotifyAction.reply", "MarkdownOptions.with_streaming", "CodeOptions.new",
+              "DiffOptions.with_path"):
     assert b"pub fn " in subprocess.check_output([BK, "api", "show", alias], cwd=ROOT)
 
 shown = subprocess.check_output([BK, "api", "show", "UiTextLayout", "md_layout"], cwd=ROOT, text=True)
