@@ -100,11 +100,17 @@ pub fn SplitChromeState.new(sidebar_w: f32, inspector_w: f32) -> SplitChromeStat
 pub fn SplitChromeState.hosted(win: Window, sidebar_w: f32, inspector_w: f32) -> SplitChromeState needs { BkHost } {
     let st = SplitChromeState.new(sidebar_w, inspector_w)
     chrome_enable_hosted_split(mut st, win, sidebar_w > 0.0, inspector_w > 0.0, true, "")
+    // An inspector that comes later opens as wide as one that is there from the start
+    if st.hosted && inspector_w <= 0.0 { st.inspector_target_w = CHROME_INSPECTOR_W }
     st
 }
 
+// The widths that a pane opens with, and goes back to on a double-click on its edge
+priv const CHROME_SIDEBAR_W: f32 = 240.0
+priv const CHROME_INSPECTOR_W: f32 = 290.0
+
 pub fn SplitChromeState.for_os_version(major: u32, sidebar_w: f32, inspector_w: f32) -> SplitChromeState {
-    let sw = if sidebar_w > 0.0 { sidebar_w } else { 232.0 }
+    let sw = if sidebar_w > 0.0 { sidebar_w } else { CHROME_SIDEBAR_W }
     let iw = if inspector_w > 0.0 { inspector_w } else { 276.0 }
     SplitChromeState {
         macos_major: major,
@@ -118,7 +124,7 @@ pub fn SplitChromeState.for_os_version(major: u32, sidebar_w: f32, inspector_w: 
         sidebar_min_w: 225.0,
         sidebar_max_w: 350.0,
         inspector_min_w: 240.0,
-        inspector_max_w: 380.0,
+        inspector_max_w: 400.0,
         content_min_w: 280.0,
         sidebar_anim: Spring1D.apple(if sidebar_w > 0.0 { sw.to_f64() } else { 0.0 }, 0.28, 0.88),
         inspector_anim: Spring1D.apple(if inspector_w > 0.0 { iw.to_f64() } else { 0.0 }, 0.28, 0.88),
@@ -413,7 +419,10 @@ pub fn chrome_layout(st: SplitChromeState, win_w: f32, win_h: f32) -> ChromeLayo
     }
 }
 
-/// Handles native edge-resize dragging for the Sidebar and Inspector split edges.
+priv fn chrome_clamp_w(w: f32, lo: f32, hi: f32) -> f32 { if w < lo { lo } else if w > hi { hi } else { w } }
+
+/// Handles native edge-resize dragging for the Sidebar and Inspector split edges. A double-click on an edge gives its pane
+/// the default width again.
 /// When a real AppKit `NSSplitViewController` is hosted, AppKit owns divider dragging natively.
 pub fn chrome_handle_event(mut st: SplitChromeState, ctx: RenderContext, win_w: f32, ev: Event) -> bool {
     if st.hosted { return false }
@@ -421,15 +430,30 @@ pub fn chrome_handle_event(mut st: SplitChromeState, ctx: RenderContext, win_w: 
     if ev.kind == EV_MOUSE_DOWN {
         let pt = Point.new(ev.x, ev.y)
         if ctx_hit_test(ctx, pt) is .Some(hr) {
-            if hr.id == "__bk_edge_sidebar" { st.dragging_sidebar = true; return true }
-            if hr.id == "__bk_edge_inspector" { st.dragging_inspector = true; return true }
+            let twice = ev.a >= 2u32
+            if hr.id == "__bk_edge_sidebar" {
+                st.dragging_sidebar = !twice
+                if twice {
+                    st.sidebar_target_w = chrome_clamp_w(CHROME_SIDEBAR_W, st.sidebar_min_w, st.sidebar_max_w)
+                    st.sidebar_anim.target = st.sidebar_target_w.to_f64()
+                }
+                return true
+            }
+            if hr.id == "__bk_edge_inspector" {
+                st.dragging_inspector = !twice
+                if twice {
+                    st.inspector_target_w = chrome_clamp_w(CHROME_INSPECTOR_W, st.inspector_min_w, st.inspector_max_w)
+                    st.inspector_anim.target = st.inspector_target_w.to_f64()
+                }
+                return true
+            }
         }
         return false
     }
     if ev.kind == EV_MOUSE_DRAGGED {
         if st.dragging_sidebar {
             let nw = ev.x - margin
-            let cl = if nw < st.sidebar_min_w { st.sidebar_min_w } else if nw > st.sidebar_max_w { st.sidebar_max_w } else { nw }
+            let cl = chrome_clamp_w(nw, st.sidebar_min_w, st.sidebar_max_w)
             st.sidebar_target_w = cl
             st.sidebar_anim.value = cl.to_f64()
             st.sidebar_anim.target = cl.to_f64()
@@ -437,7 +461,7 @@ pub fn chrome_handle_event(mut st: SplitChromeState, ctx: RenderContext, win_w: 
         }
         if st.dragging_inspector {
             let nw = win_w - margin - ev.x
-            let cl = if nw < st.inspector_min_w { st.inspector_min_w } else if nw > st.inspector_max_w { st.inspector_max_w } else { nw }
+            let cl = chrome_clamp_w(nw, st.inspector_min_w, st.inspector_max_w)
             st.inspector_target_w = cl
             st.inspector_anim.value = cl.to_f64()
             st.inspector_anim.target = cl.to_f64()
@@ -1544,7 +1568,8 @@ pub fn mac_sidebar_begin(st: SplitChromeState, mut ctx: RenderContext, lay: Chro
             ctx_add_apple_material(mut ctx, LAYER_GLASS_CHROME, sb, rad, 0u32)
         }
         if lay.floating_panes {
-            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, sb, Color.clear(), rad, 0.75, ctx.palette.glass_border)
+            // AppKit's own glass has its rim already
+            if !st.desktop_glass { ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, sb, Color.clear(), rad, 0.75, ctx.palette.glass_border) }
         } else {
             ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(sb.x + sb.w - 1.0, sb.y, 1.0, sb.h), ctx.palette.divider, 0.0, 0.0, Color.clear())
         }
@@ -1609,7 +1634,7 @@ pub fn mac_sidebar_row(
     let vib = glass_vibrancy(ctx.is_light_mode)
 
     if selected {
-        // macOS 27 Liquid Glass sidebar selection: soft translucent neutral pill + bold text (not solid accent fill)
+        // macOS 27 Liquid Glass sidebar selection: soft translucent neutral pill (not solid accent fill). The text keeps its weight, so nothing moves
         let sel_bg = if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.095) } else { Color.rgba(1.0, 1.0, 1.0, 0.145) }
         ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, pill, sel_bg, 9.0, 0.0, Color.clear())
     } else if hov {
@@ -1623,16 +1648,16 @@ pub fn mac_sidebar_row(
     let sc = if selected && icon_tint.a <= 0.01 { ctx.palette.accent } else { icon_tint }
 
     if symbol.len() > 0u64 {
-        ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, symbol, pill.x + 14.0, cy, 13.0, if selected { 600u32 } else { 500u32 }, sc, VIBRANCY_NONE)
+        ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, symbol, pill.x + 14.0, cy, 13.0, 500u32, sc, VIBRANCY_NONE)
     }
     ctx_push_decorative(mut ctx)
-    let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, label, pill.x + 30.0, r.y + (r.h - 15.0) * 0.5, 13.0, if selected { 700u32 } else { 400u32 }, false, tc, tv)
+    let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, label, pill.x + 30.0, r.y + (r.h - 15.0) * 0.5, 13.0, 400u32, false, tc, tv)
 
     if count > 0u64 {
         let cs = "${count}"
-        let csz = ctx_measure_text(mut ctx, cs, 11.5, if selected { 600u32 } else { 500u32 }, true)
+        let csz = ctx_measure_text(mut ctx, cs, 11.5, 500u32, true)
         let cc = if selected { ctx.palette.text_secondary } else { glass_ink_secondary(ctx.is_light_mode) }
-        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, cs, pill.x + pill.w - csz.w - 10.0, r.y + (r.h - csz.h) * 0.5, 11.5, if selected { 600u32 } else { 500u32 }, true, cc, tv)
+        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, cs, pill.x + pill.w - csz.w - 10.0, r.y + (r.h - csz.h) * 0.5, 11.5, 500u32, true, cc, tv)
     }
     ctx_pop_decorative(mut ctx)
 
@@ -1669,13 +1694,13 @@ pub fn mac_sidebar_tag_row(
     ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(pill.x + 10.0, cy - 4.5, 9.0, 9.0), dot_col, 4.5, 0.5, Color.white(0.35))
     let tc = if selected { ctx.palette.text_primary } else { glass_ink(ctx.is_light_mode) }
     let tv = if selected { VIBRANCY_NONE } else { vib }
-    let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, label, pill.x + 28.0, r.y + (r.h - 15.0) * 0.5, 13.0, if selected { 700u32 } else { 400u32 }, false, tc, tv)
+    let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, label, pill.x + 28.0, r.y + (r.h - 15.0) * 0.5, 13.0, 400u32, false, tc, tv)
 
     if count > 0u64 {
         let cs = "${count}"
-        let csz = ctx_measure_text(mut ctx, cs, 11.5, if selected { 600u32 } else { 500u32 }, true)
+        let csz = ctx_measure_text(mut ctx, cs, 11.5, 500u32, true)
         let cc = if selected { ctx.palette.text_secondary } else { glass_ink_secondary(ctx.is_light_mode) }
-        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, cs, pill.x + pill.w - csz.w - 10.0, r.y + (r.h - csz.h) * 0.5, 11.5, if selected { 600u32 } else { 500u32 }, true, cc, tv)
+        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, cs, pill.x + pill.w - csz.w - 10.0, r.y + (r.h - csz.h) * 0.5, 11.5, 500u32, true, cc, tv)
     }
 
     let hr = HitRegion.new(id, pill, 58, AX_ROLE_TAB, label)
@@ -2206,7 +2231,8 @@ pub fn mac_inspector_begin(st: SplitChromeState, mut ctx: RenderContext, lay: Ch
             ctx_add_apple_material(mut ctx, LAYER_GLASS_CHROME, ir, rad, 0u32)
         }
         if lay.floating_panes {
-            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, ir, Color.clear(), rad, 0.75, ctx.palette.glass_border)
+            // AppKit's own glass has its rim already
+            if !st.desktop_glass { ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, ir, Color.clear(), rad, 0.75, ctx.palette.glass_border) }
         } else {
             ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(ir.x, ir.y, 1.0, ir.h), ctx.palette.divider, 0.0, 0.0, Color.clear())
         }
@@ -2293,7 +2319,7 @@ pub fn mac_inspector_tabs(
             ctx_add_rect(mut ctx, layer, Rect.new(sr.x - 0.5, ctrl_r.y + 5.0, 1.0, ctrl_r.h - 10.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
         }
         let ink = if is_sel { glass_ink(ctx.is_light_mode) } else { glass_ink_secondary(ctx.is_light_mode) }
-        let w: u32 = if is_sel { 600u32 } else { 500u32 }
+        let w: u32 = 500u32
         let sym = if i < symbols.len() { symbols[i] } else { "" }
         let has_sym = sym.len() > 0u64
         let lsz = ctx_measure_text(mut ctx, labels[i], 12.5, w, false)
@@ -2360,7 +2386,7 @@ pub fn mac_inspector_segmented_labeled(mut ctx: RenderContext, id_prefix: str, a
             ctx_add_rect(mut ctx, layer, Rect.new(sr.x - 0.5, ctrl_r.y + 5.0, 1.0, ctrl_r.h - 10.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
         }
         let tc = if is_sel { glass_ink(ctx.is_light_mode) } else { glass_ink_secondary(ctx.is_light_mode) }
-        ctx_add_text_centered(mut ctx, layer, labels[i], sr, 12.5, if is_sel { 600u32 } else { 500u32 }, false, tc, vib)
+        ctx_add_text_centered(mut ctx, layer, labels[i], sr, 12.5, 500u32, false, tc, vib)
         let hr = HitRegion.new("${id_prefix}_${i}", sr, 60, AX_ROLE_TAB, labels[i])
         hr.selected = is_sel; hr.cursor = CURSOR_POINTER
         ctx_add_hit(mut ctx, hr)
