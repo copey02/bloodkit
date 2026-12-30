@@ -62,6 +62,9 @@ priv fn ui_forget_zoom_sources(mut ctx: RenderContext) {
     ctx.zoom_sources.truncate(n)
 }
 
+/// The size of a Mac row's symbol in the place of a picture: 18 points in 28.
+const MAC_ROW_SYMBOL: f32 = 18.0 / 28.0
+
 /// The picture or symbol at the start of a Mac row. Returns where the text starts.
 priv fn ui_mac_row_icon(mut ctx: RenderContext, layer: u32, r: Rect, row: UiRowPlan, pic: (u32, f32, f32), sys: SystemColors) -> f32 needs { BkHost } {
     let x = r.x + 12.0
@@ -75,11 +78,11 @@ priv fn ui_mac_row_icon(mut ctx: RenderContext, layer: u32, r: Rect, row: UiRowP
     } else if ui_draw_thumb(mut ctx, layer, ui_row_picture_box(row, box), rad, row.image_thumbhash) {
         // until the picture is there
     } else if row.icon_symbol.len() > 0u64 {
+        // A symbol alone, as in the lists of Finder, Mail and Notes. Only the iPhone puts it on a tile.
         let base = if row.selected { color_over(ctx.palette.selection_row_bg, ctx.palette.canvas_bg) } else { ctx.palette.canvas_bg }
-        let fill = color_over(ui_resolve_tint(row.icon_tint, sys, ui_shape_accent(ctx)), base)
-        let ink = mac_readable_ink(Color.white(0.98), fill, 3.0)
-        ctx_add_rect(mut ctx, layer, box, fill, rad, 0.0, Color.clear())
-        ctx_add_symbol(mut ctx, layer, row.icon_symbol, rect_center_x(box), rect_center_y(box), sz * 0.5, 500u32, ink, VIBRANCY_NONE)
+        let tint = ui_resolve_tint(row.icon_tint, sys, ui_shape_accent(ctx))
+        let ink = if row.selected { mac_readable_ink(tint, base, 3.0) } else { color_ensure_contrast(tint, base, 3.0) }
+        ctx_add_symbol(mut ctx, layer, row.icon_symbol, rect_center_x(box), rect_center_y(box), sz * MAC_ROW_SYMBOL, 500u32, ink, VIBRANCY_NONE)
     } else {
         return x
     }
@@ -209,25 +212,53 @@ priv fn ui_note_canvas_width(mut rt: UiWindowRuntime, c: UiControlPlan, w: f32) 
     if rt.canvas_late_runs < UI_CANVAS_LATE_RUNS { rt.needs_settle = true }
 }
 
+/// The fill and the ink of a prominent button in `t`. In a window at the back both are grey.
+priv fn ui_button_pair(ctx: RenderContext, t: UiTint, sys: SystemColors) -> (Color, Color) {
+    if t is .Accent || ctx.prefs.is_active == 0u32 { return (ctx.palette.accent_fill, ctx.palette.accent_fill_ink) }
+    ui_filled_pair(ui_resolve_tint(t, sys, ui_shape_accent(ctx)), ctx.prefs.increase_contrast != 0u32)
+}
+
+/// A prominent button drawn by BloodKit, where the host has none of its own.
+priv fn ui_draw_filled_button(mut ctx: RenderContext, layer: u32, r: Rect, id: str, label: str, symbol: str, a11y_label: str, pair: (Color, Color), radius: f32, disabled: bool) needs { BkHost } {
+    let pressed = !disabled && ctx.pressed_id == id
+    let dim: f32 = if disabled { 0.45 } else { 1.0 }
+    let fill = if pressed { shift_oklab_lightness(pair.0, if pair.1.r > 0.5 { -0.05 } else { 0.04 }) } else { pair.0 }
+    let hc = ctx.prefs.increase_contrast != 0u32
+    ctx_add_rect(mut ctx, layer, r, color_with_alpha(fill, dim), radius, if hc { 1.0 } else { 0.0 }, if hc { ctx.palette.border_strong } else { Color.clear() })
+    let ink = color_with_alpha(pair.1, if disabled { 0.6 } else { 1.0 })
+    let sz = if ctx.is_ios_platform { ctx_ios_font(ctx, 13.0) } else { 13.0 }
+    let has_symbol = symbol.len() > 0u64
+    let gap: f32 = if has_symbol && label.len() > 0u64 { 6.0 } else { 0.0 }
+    let sym_w: f32 = if has_symbol { sz + 2.0 } else { 0.0 }
+    let room = r.w - 16.0 - sym_w - gap
+    let tm = if label.len() > 0u64 { ctx_measure_text(mut ctx, label, sz, 500u32, false) } else { Size.new(0.0, 0.0) }
+    let tw = fmin_f32(tm.w, room)
+    let x = rect_center_x(r) - (sym_w + gap + tw) * 0.5
+    if has_symbol { ctx_add_symbol(mut ctx, layer, symbol, x + sym_w * 0.5, rect_center_y(r), sz, 500u32, ink, VIBRANCY_NONE) }
+    if label.len() > 0u64 {
+        ctx_push_decorative(mut ctx)
+        let _ = ctx_add_text_truncated(mut ctx, layer, label, x + sym_w + gap, r.y + (r.h - tm.h) * 0.5, room + 0.5, sz, 500u32, false, ink, VIBRANCY_NONE)
+        ctx_pop_decorative(mut ctx)
+    }
+    let hit = HitRegion.new(id, r, 24, AX_ROLE_BUTTON, a11y_label)
+    hit.disabled = disabled
+    ctx_add_hit(mut ctx, hit)
+}
+
 /// Apple's own filled button: an `NSButton` or a `UIButton`.
 priv fn ui_draw_prominent_button(mut ctx: RenderContext, layer: u32, r: Rect, c: UiControlPlan, sys: SystemColors) needs { BkHost } {
-    let tint = ui_resolve_tint(c.tint, sys, ctx.palette.accent)
     if ctx_use_mac_native_controls(ctx) || (ctx.is_ios_platform && !ctx.prefer_drawn_controls) {
         let fl = NCTL_SYNTH_CLICK | NCTL_STYLE_PROMINENT | NCTL_STYLE_CAPSULE
             | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
             | (if c.tint is .Accent { 0u32 } else { NCTL_HAS_TINT })
+        // The system greys it itself in a window at the back
+        let (fill, _) = ui_filled_pair(ui_resolve_tint(c.tint, sys, ui_shape_accent(ctx)), ctx.prefs.increase_contrast != 0u32)
         ctx_push_layer(mut ctx, layer)
-        ctx_add_native_control(mut ctx, c.id, NCTL_KIND_BUTTON, r, 24, AX_ROLE_BUTTON, fl, 0.0, 0.0, 1.0, 1.0, tint, c.label, "", "${c.label}\t${c.symbol}", false)
+        ctx_add_native_control(mut ctx, c.id, NCTL_KIND_BUTTON, r, 24, AX_ROLE_BUTTON, fl, 0.0, 0.0, 1.0, 1.0, fill, c.label, "", "${c.label}\t${c.symbol}", false)
         ctx_pop_layer(mut ctx)
         return
     }
-    ctx_add_rect(mut ctx, layer, r, tint, r.h * 0.5, 0.0, Color.clear())
-    let sz = if ctx.is_ios_platform { ctx_ios_font(ctx, 13.0) } else { 13.0 }
-    let tm = ctx_measure_text(mut ctx, c.label, sz, 500u32, false)
-    ctx_push_decorative(mut ctx)
-    let _ = ctx_add_text(mut ctx, layer, c.label, rect_center_x(r) - tm.w * 0.5, r.y + (r.h - tm.h) * 0.5, sz, 500u32, false, Color.white(0.98), VIBRANCY_NONE)
-    ctx_pop_decorative(mut ctx)
-    ctx_add_hit(mut ctx, HitRegion.new(c.id, r, 24, AX_ROLE_BUTTON, c.label))
+    ui_draw_filled_button(mut ctx, layer, r, c.id, c.label, c.symbol, c.label, ui_button_pair(ctx, c.tint, sys), capsule_radius(r.h), false)
 }
 
 /// Between the buttons of `s.button_row`, and between its lines on the iPhone
@@ -287,8 +318,12 @@ priv fn ui_draw_button_row(mut ctx: RenderContext, layer: u32, r: Rect, c: UiCon
             let br = Rect.new(x, y, ws[i - first], fit.line_h)
             x = x + br.w + UI_ROW_BUTTON_GAP
             let label = if b.icon_only { "" } else { b.label.clone() }
+            if !fit.hosted && b.role is .Primary {
+                ui_draw_filled_button(mut ctx, layer, br, b.id, label, b.symbol, b.label, (ctx.palette.accent_fill, ctx.palette.accent_fill_ink), UI_RADIUS_SM, b.disabled)
+                continue
+            }
             if !fit.hosted {
-                mac_push_button_a11y(mut ctx, layer, b.id, br, label, b.symbol, b.label, if b.role is .Primary { .Prominent } else if b.role is .Destructive { .Destructive } else { .Bordered }, b.disabled)
+                mac_push_button_a11y(mut ctx, layer, b.id, br, label, b.symbol, b.label, if b.role is .Destructive { .Destructive } else { .Bordered }, b.disabled)
                 continue
             }
             let fl = NCTL_SYNTH_CLICK
@@ -298,7 +333,7 @@ priv fn ui_draw_button_row(mut ctx: RenderContext, layer: u32, r: Rect, c: UiCon
             ctx_push_layer(mut ctx, layer)
             // A third part marks a button in a row, a fourth one with little room
             let more = if fit.narrow { "\tnarrow" } else { "" }
-            ctx_add_native_control(mut ctx, b.id, NCTL_KIND_BUTTON, br, 24, AX_ROLE_BUTTON, fl, 0.0, 0.0, 1.0, 1.0, ctx.palette.accent, b.label, "", "${label}\t${b.symbol}\t${b.tooltip}${more}", false)
+            ctx_add_native_control(mut ctx, b.id, NCTL_KIND_BUTTON, br, 24, AX_ROLE_BUTTON, fl, 0.0, 0.0, 1.0, 1.0, if b.role is .Primary { ctx.palette.accent_fill } else { Color.clear() }, b.label, "", "${label}\t${b.symbol}\t${b.tooltip}${more}", false)
             ctx_pop_layer(mut ctx)
         }
         first = end
@@ -451,12 +486,14 @@ priv fn ui_is_fitted_hero(sec: UiFormSectionPlan) -> bool {
     sec.controls.len() == 1u64 && sec.controls[0].fit_side > 0.0 && sec.controls[0].bool_val
 }
 
-/// SwiftUI's rounded corner takes 1.53 times its radius along each side, and a picture's corner here takes exactly its radius.
-const UI_FIT_CORNER: f32 = 1.528665
+/// The radius of a fitted picture for one point of the radius the app gave it. The shader rounds a picture as SwiftUI does,
+/// so there is nothing to make up for.
+const UI_FIT_CORNER: f32 = 1.0
 
-/// A picture that fits its box, with its shadow, which a row (`row`) cuts off as a grouped form's does.
+/// A picture that fits its box, with its shadow, which a row (`row`) cuts off as a grouped form's does. On a dark page a black
+/// shadow only dirties it, so there the line inside the picture's edge does its work.
 priv fn ui_add_fitted_picture(mut ctx: RenderContext, layer: u32, r: Rect, row: Option<Rect>, c: UiControlPlan, tex_id: u32, tex_w: f32, tex_h: f32, radius: f32) {
-    if c.shadow {
+    if c.shadow && ctx.is_light_mode {
         if row is .Some(clip) { ctx_push_clip(mut ctx, clip) }
         ctx_add_shadow(mut ctx, layer, ui_fit_rect(r, tex_w, tex_h), radius, 8.0, 4.0, Color.rgba(0.0, 0.0, 0.0, 0.29), false)
         if row.is_some() { ctx_pop_clip(mut ctx) }

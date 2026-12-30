@@ -408,31 +408,41 @@ inline float3 ios6GlossShade(float3 baseCol, float2 uvLocal, float2 pxPos, float
     return col;
 }
 
-inline float sdRoundedRect(float2 p, float2 halfSize, float radius) {
-    float minH = min(halfSize.x, halfSize.y);
+// The one rounded rectangle of every fill, picture, shadow, cutout and glass: Apple's continuous (G2) corner, as
+// `CALayerCornerCurve.continuous` draws it (4th-degree Horner polynomial), which turns into a circle where the radius comes
+// near half the height. Returns the distance and the normal, in the unit of its arguments.
+inline float3 sdContinuousRect(float2 p, float2 halfSize, float radius) {
+    float minH = max(min(halfSize.x, halfSize.y), 0.5);
     float r = clamp(radius, 0.0, minH);
+    float2 sgn = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    float2 ap = abs(p);
     if (r < 0.25) {
-        float2 d = abs(p) - halfSize;
-        return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+        float2 q = ap - halfSize;
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+        float2 n = (q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0)) * sgn;
+        return float3(d, n.x, n.y);
     }
-    // Apple G2 continuous superellipse squircle for cards, single-row cards, and wide capsule buttons;
-    // drop to exact circle (n=2.0) only for true 1:1 circular buttons/badges so wide cards & pills
-    // ease continuously into their straight edges matching SwiftUI `.continuous`.
-    float2 inner = max(halfSize - float2(r), float2(0.0));
-    float2 q = max(abs(p) - inner, float2(0.0));
-    float maxH = max(halfSize.x, halfSize.y);
-    float aspect = maxH / max(minH, 1e-4);
-    float circleFactor = (1.0 - smoothstep(1.05, 1.35, aspect)) * smoothstep(minH * 0.85, minH * 0.98, r);
-    float n = mix(3.4, 2.0, circleFactor);
-    float qx = max(q.x, 1e-5);
-    float qy = max(q.y, 1e-5);
-    float qScale = max(qx, qy);
-    float2 qn = float2(qx, qy) / qScale;
-    float cornerDist = qScale * pow(pow(qn.x, n) + pow(qn.y, n), 1.0 / n);
-    float2 raw = abs(p) - halfSize;
-    float outside = cornerDist - r;
-    float inside = min(max(raw.x, raw.y), 0.0);
-    return (q.x > 0.0 && q.y > 0.0) ? outside : (length(max(raw, 0.0)) + inside);
+    float circ = smoothstep(minH * 0.65, minH * 0.98, r);
+    float kr = r * 1.528665;
+    float rEff = mix(kr, r, circ);
+    float2 qEff = ap - halfSize + float2(rEff);
+    float2 a = abs(max(float2(0.0), (ap - halfSize + float2(kr)) / kr));
+    float lenA = length(a);
+    float mMax = max(a.x, a.y);
+    float mMin = min(a.x, a.y);
+    float ratio = (mMax == 0.0) ? 0.0 : saturate(mMin / mMax);
+    float poly = ((((-0.926054 * ratio + 3.15601) * ratio - 3.64122) * ratio + 1.26803) * ratio + 0.268531);
+    float sq = lenA + 1.0 - 1.0 / (1.0 - ratio * ratio * saturate(lenA) * poly);
+    float ci = length(max(float2(0.0), a * 1.528665 - 0.528665)) * 0.65416557 + 0.34583443;
+    float v = mix(sq, ci, circ);
+    float cornerD = (v - 1.0) * kr;
+    float interiorD = min(max(qEff.x, qEff.y), 0.0);
+    float2 cg = max(float2(0.0), qEff);
+    float cgDot = dot(cg, cg);
+    float2 cn = (cgDot > 1e-10) ? (cg * rsqrt(cgDot)) : float2(0.0);
+    float2 bn = (qEff.x > qEff.y) ? float2(1.0, 0.0) : float2(0.0, 1.0);
+    float2 n = (((cn.x + cn.y) > 0.0) ? cn : bn) * sgn;
+    return float3(interiorD + cornerD, n.x, n.y);
 }
 
 // Fast Abramowitz-Stegun erf approximation (max error < 5e-4) for exact 2D Gaussian drop shadows.
@@ -452,7 +462,7 @@ inline float gaussianShadowAlpha(float2 p, float2 halfSize, float radius, float 
     float gy = 0.5 * (approxErf((p.y + halfSize.y) * invS) - approxErf((p.y - halfSize.y) * invS));
     float boxG = saturate(gx * gy);
     if (radius > 0.5) {
-        float d = sdRoundedRect(p, halfSize, radius);
+        float d = sdContinuousRect(p, halfSize, radius).x;
         float sdfG = 0.5 * (1.0 - approxErf(d * invS));
         float win = 1.0 - smoothstep(s * 1.85, s * 2.55, max(d, 0.0));
         return min(boxG, sdfG) * win;
@@ -460,61 +470,10 @@ inline float gaussianShadowAlpha(float2 p, float2 halfSize, float radius, float 
     return boxG;
 }
 
-// Analytical C1-continuous Apple G2 squircle SDF returning float3(dist, normal.x, normal.y).
-inline float3 sdRoundedRectWithNormal(float2 p, float2 halfSize, float radius) {
-    float2 s = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
-    float2 ap = abs(p);
-    float minH = min(halfSize.x, halfSize.y);
-    float r = clamp(radius, 0.0, minH);
-
-    if (r < 0.25) {
-        float2 raw = ap - halfSize;
-        float2 outsideVec = max(raw, 0.0);
-        float outsideLen = length(outsideVec);
-        float inside = min(max(raw.x, raw.y), 0.0);
-        float dist = outsideLen + inside;
-        float2 n;
-        if (outsideLen > 1e-5) {
-            n = (outsideVec / outsideLen) * s;
-        } else {
-            float k = smoothstep(-1.5, 1.5, raw.x - raw.y);
-            n = normalize(mix(float2(0.0, s.y), float2(s.x, 0.0), k));
-        }
-        return float3(dist, n.x, n.y);
-    }
-
-    float2 inner = max(halfSize - float2(r), float2(0.0));
-    float2 q = ap - inner;
-
-    if (q.x > 0.0 && q.y > 0.0) {
-        float maxH = max(halfSize.x, halfSize.y);
-        float aspect = maxH / max(minH, 1e-4);
-        float circleFactor = (1.0 - smoothstep(1.05, 1.35, aspect)) * smoothstep(minH * 0.85, minH * 0.98, r);
-        float nExp = mix(3.4, 2.0, circleFactor);
-        float qx = max(q.x, 1e-5);
-        float qy = max(q.y, 1e-5);
-        float qScale = max(qx, qy);
-        float2 qn = float2(qx, qy) / qScale;
-        float cornerDist = qScale * pow(pow(qn.x, nExp) + pow(qn.y, nExp), 1.0 / nExp);
-        float dist = cornerDist - r;
-        float2 grad = float2(pow(qn.x, nExp - 1.0), pow(qn.y, nExp - 1.0));
-        float gLen = max(length(grad), 1e-6);
-        float2 n = (grad / gLen) * s;
-        return float3(dist, n.x, n.y);
-    }
-
-    float2 raw = ap - halfSize;
-    float dist = max(raw.x, raw.y);
-    float2 n;
-    if (q.x <= 0.0 && q.y > 0.0) {
-        n = float2(0.0, s.y);
-    } else if (q.y <= 0.0 && q.x > 0.0) {
-        n = float2(s.x, 0.0);
-    } else {
-        float k = smoothstep(-2.0, 2.0, raw.x - raw.y);
-        n = normalize(mix(float2(0.0, s.y), float2(s.x, 0.0), k));
-    }
-    return float3(dist, n.x, n.y);
+// Whether an instance is turned, or drawn at another size around its pivot (`xform` is the pivot, then the sine and cosine times
+// the size). All zeros is no transform either.
+inline bool hasTransform(float4 xform) {
+    return abs(xform.z) > 1e-5 || (abs(xform.w) > 1e-5 && abs(xform.w - 1.0) > 1e-5);
 }
 
 inline bool isClipped(float2 px, float4 clipRect) {
@@ -1028,7 +987,7 @@ fragment float4 liveCutoutFragment(
     float2 px = in.uv * u.resolution;
     float2 halfSize = u.rect.zw * 0.5;
     float2 center = u.rect.xy + halfSize;
-    float d = sdRoundedRect(px - center, halfSize, u.radiusPx);
+    float d = sdContinuousRect(px - center, halfSize, u.radiusPx).x;
     float mask = 1.0 - smoothstep(-0.75, 0.75, d);
     if (mask <= 0.001) discard_fragment();
     return float4(0.0, 0.0, 0.0, mask * u.opacity);
@@ -1079,7 +1038,7 @@ vertex CardVertexOut cardSurfaceVertex(
 
     float2 center = inst.rect.xy + inst.rect.zw * 0.5;
     float2 pixelPos = center + projected;
-    if (abs(inst.xform.z) > 1e-5) {
+    if (hasTransform(inst.xform)) {
         float2 rd = pixelPos - inst.xform.xy;
         pixelPos = inst.xform.xy + float2(rd.x * inst.xform.w - rd.y * inst.xform.z,
                                           rd.x * inst.xform.z + rd.y * inst.xform.w);
@@ -1265,7 +1224,7 @@ fragment float4 cardSurfaceFragment(
     }
     float dimAmount = in.params4.z;
 
-    float d = sdRoundedRect(in.localPx, in.cardHalfPx, radius);
+    float d = sdContinuousRect(in.localPx, in.cardHalfPx, radius).x;
     float aa = max(fwidth(d), 0.75);
     // How far the picture moves from pixel to pixel, taken here where all pixels of a quad still run: behind the early returns
     // below the sampler would take it from pixels that are gone, and pick a tiny mipmap at the edge.
@@ -1429,7 +1388,7 @@ vertex UIVertexOut uiSurfaceVertex(
     float2 paddedSize = inst.rect.zw + float2(padPx * 2.0);
     float2 localTL = uv * paddedSize - float2(padPx);
     float2 px = inst.rect.xy + localTL;
-    if (abs(inst.xform.z) > 1e-5) {
+    if (hasTransform(inst.xform)) {
         float2 rd = px - inst.xform.xy;
         px = inst.xform.xy + float2(rd.x * inst.xform.w - rd.y * inst.xform.z,
                                     rd.x * inst.xform.z + rd.y * inst.xform.w);
@@ -1513,39 +1472,25 @@ inline float3 appleVibrantRimColor(float3 dst) {
     ), float3(-0.75), float3(1.0));
 }
 
-// Continuous G2 supercircle SDF (CALayerCornerCurve.continuous, 4th-degree Horner polynomial)
-inline float3 appleSupercircleSDF(float2 p, float2 halfSize, float radius) {
-    float minH = max(min(halfSize.x, halfSize.y), 0.5);
-    float r = clamp(radius, 0.0, minH);
-    float2 sgn = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
-    float2 ap = abs(p);
-    if (r < 0.25) {
-        float2 q = ap - halfSize;
-        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
-        float2 n = (q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0)) * sgn;
-        return float3(d, n.x, n.y);
+// The face of a prominent button: its own colour, a little lighter at the top than at the bottom, with at most 14% of what is
+// behind it. Its luminance stays where the button's ink keeps its contrast: 4.5:1 for white, 7:1 for the dark ink of a bright
+// fill (`ui_filled_pair`), with room for the rounding of a pixel to 8 bits.
+inline float3 prominentGlassPlate(float3 fill, float3 behind, float y) {
+    float3 plate = saturate(fill * mix(1.08, 0.86, smoothstep(0.0, 1.0, y)));
+    float3 lin = srgbToLinear(saturate(mix(plate, behind, 0.14)));
+    const float3 weights = float3(0.2126, 0.7152, 0.0722);
+    float luma = dot(lin, weights);
+    if (dot(srgbToLinear(fill), weights) < 0.1834) {
+        lin *= min(1.0, 0.18 / max(luma, 1e-4));
+    } else if (luma < 0.345) {
+        lin = mix(lin, float3(1.0), (0.345 - luma) / (1.0 - luma));
     }
-    float circ = smoothstep(minH * 0.65, minH * 0.98, r);
-    float kr = r * 1.528665;
-    float rEff = mix(kr, r, circ);
-    float2 qEff = ap - halfSize + float2(rEff);
-    float2 a = abs(max(float2(0.0), (ap - halfSize + float2(kr)) / kr));
-    float lenA = length(a);
-    float mMax = max(a.x, a.y);
-    float mMin = min(a.x, a.y);
-    float ratio = (mMax == 0.0) ? 0.0 : saturate(mMin / mMax);
-    float poly = ((((-0.926054 * ratio + 3.15601) * ratio - 3.64122) * ratio + 1.26803) * ratio + 0.268531);
-    float sq = lenA + 1.0 - 1.0 / (1.0 - ratio * ratio * saturate(lenA) * poly);
-    float ci = length(max(float2(0.0), a * 1.528665 - 0.528665)) * 0.65416557 + 0.34583443;
-    float v = mix(sq, ci, circ);
-    float cornerD = (v - 1.0) * kr;
-    float interiorD = min(max(qEff.x, qEff.y), 0.0);
-    float2 cg = max(float2(0.0), qEff);
-    float cgDot = dot(cg, cg);
-    float2 cn = (cgDot > 1e-10) ? (cg * rsqrt(cgDot)) : float2(0.0);
-    float2 bn = (qEff.x > qEff.y) ? float2(1.0, 0.0) : float2(0.0, 1.0);
-    float2 n = (((cn.x + cn.y) > 0.0) ? cn : bn) * sgn;
-    return float3(interiorD + cornerD, n.x, n.y);
+    return linearToDisplayP3(lin); // P3 has the same curve as sRGB
+}
+
+// Its light edge keeps the hue of the face, where that of clear glass is nearly white.
+inline float3 prominentGlassRim(float3 face, float lightMode) {
+    return saturate(face * 1.20 + 0.10 * (1.0 - lightMode));
 }
 
 struct LiquidFieldUniforms {
@@ -1568,7 +1513,7 @@ inline float evalLiquidFieldSDF(float2 pPt, constant LiquidFieldUniforms& lf, th
         if (abs(rd.y) > 1e-4) {
             q = float2(q.x * rd.z + q.y * rd.y, -q.x * rd.y + q.y * rd.z);
         }
-        float di = appleSupercircleSDF(q, max(sh.zw, float2(1.0)), rd.x).x;
+        float di = sdContinuousRect(q, max(sh.zw, float2(1.0)), rd.x).x;
         if (i == 0) {
             d = di;
         } else {
@@ -2068,9 +2013,7 @@ fragment float4 uiSurfaceFragment(
         float2 halfPt = max(halfSize / backing, float2(1.0));
         float rPt = min(radius / backing, min(halfPt.x, halfPt.y));
 
-        float3 sdf = (in.params2.x > 0.5 && rPt > 0.5)
-            ? appleSupercircleSDF(pPt, halfPt, rPt)
-            : sdRoundedRectWithNormal(pPt, halfPt, rPt);
+        float3 sdf = sdContinuousRect(pPt, halfPt, rPt);
         float dPt = sdf.x;
         float2 nrm = sdf.yz;
         float aaPt = max(fwidth(dPt), 1e-4);
@@ -2183,7 +2126,7 @@ fragment float4 uiSurfaceFragment(
         float2 halfPt = max(halfSize / backing, float2(1.0));
         float rPt = min(radius / backing, min(halfPt.x, halfPt.y));
 
-        float3 sdf = appleSupercircleSDF(pPt, halfPt, rPt);
+        float3 sdf = sdContinuousRect(pPt, halfPt, rPt);
         float dPt = sdf.x;
         float2 nrm = sdf.yz;
         float aaPt = max(fwidth(dPt), 1e-4);
@@ -2340,8 +2283,8 @@ fragment float4 uiSurfaceFragment(
         float2 cB = in.params3.xy / backing, hB = max(in.params3.zw / backing, float2(1.0));
         float rA = in.params4.x / backing, rB = in.params4.y / backing, k = max(in.params4.z / backing, 1.0);
 
-        float dA = appleSupercircleSDF(pPt - cA, hA, rA).x;
-        float dB = appleSupercircleSDF(pPt - cB, hB, rB).x;
+        float dA = sdContinuousRect(pPt - cA, hA, rA).x;
+        float dB = sdContinuousRect(pPt - cB, hB, rB).x;
         float h = clamp(0.5 + 0.5 * (dB - dA) / k, 0.0, 1.0);
         float dPt = mix(dB, dA, h) - k * h * (1.0 - h);
 
@@ -2350,12 +2293,12 @@ fragment float4 uiSurfaceFragment(
 
         // Exact `glass_background` outer 0.5pt dark bevel (`stroke_mode = 1`, Schlick p = 0.5)
         float eps = 0.5;
-        float dAx = appleSupercircleSDF(pPt + float2(eps, 0) - cA, hA, rA).x;
-        float dBx = appleSupercircleSDF(pPt + float2(eps, 0) - cB, hB, rB).x;
+        float dAx = sdContinuousRect(pPt + float2(eps, 0) - cA, hA, rA).x;
+        float dBx = sdContinuousRect(pPt + float2(eps, 0) - cB, hB, rB).x;
         float hx = clamp(0.5 + 0.5 * (dBx - dAx) / k, 0.0, 1.0);
         float dx = (mix(dBx, dAx, hx) - k * hx * (1.0 - hx)) - dPt;
-        float dAy = appleSupercircleSDF(pPt + float2(0, eps) - cA, hA, rA).x;
-        float dBy = appleSupercircleSDF(pPt + float2(0, eps) - cB, hB, rB).x;
+        float dAy = sdContinuousRect(pPt + float2(0, eps) - cA, hA, rA).x;
+        float dBy = sdContinuousRect(pPt + float2(0, eps) - cB, hB, rB).x;
         float hy = clamp(0.5 + 0.5 * (dBy - dAy) / k, 0.0, 1.0);
         float dy = (mix(dBy, dAy, hy) - k * hy * (1.0 - hy)) - dPt;
         float2 nrm = normalize(float2(dx, dy) + float2(1e-5, 0.0));
@@ -2448,8 +2391,8 @@ fragment float4 uiSurfaceFragment(
 
             // Step 6: Ring Shadow (offset +8pt down along fused metaball SDF, stroke 4pt, blur 5pt, opacity 0.06)
             float2 rsP = pPt - float2(0.0, 8.0);
-            float rsDA = appleSupercircleSDF(rsP - cA, hA, rA).x;
-            float rsDB = appleSupercircleSDF(rsP - cB, hB, rB).x;
+            float rsDA = sdContinuousRect(rsP - cA, hA, rA).x;
+            float rsDB = sdContinuousRect(rsP - cB, hB, rB).x;
             float rsH = clamp(0.5 + 0.5 * (rsDB - rsDA) / k, 0.0, 1.0);
             float rsD = mix(rsDB, rsDA, rsH) - k * rsH * (1.0 - rsH);
             float rd0 = rsD / 5.0;
@@ -2539,7 +2482,7 @@ fragment float4 uiSurfaceFragment(
     if (mode > 1.5 && mode < 2.5) {
         float feather = max(in.params2.x, 24.0 * max(in.params1.w, 1.0));
         float2 innerHalf = max(halfSize - float2(feather), float2(1.0));
-        float d = sdRoundedRect(in.localPos, innerHalf, radius);
+        float d = sdContinuousRect(in.localPos, innerHalf, radius).x;
         float t = saturate(d / max(feather, 1.0));
         float win = 1.0 - smoothstep(0.72, 1.0, t);
         float mask = exp(-t * t * 3.8) * win;
@@ -2582,11 +2525,13 @@ fragment float4 uiSurfaceFragment(
         float2 halfPt = halfSize / backing;
         float radiusPt = radius / backing;
 
-        float3 sdf = appleSupercircleSDF(pPt, halfPt, radiusPt);
+        float3 sdf = sdContinuousRect(pPt, halfPt, radiusPt);
         float dPt = sdf.x;
         float2 nrm = sdf.yz;
         float aaPt = max(fwidth(dPt), 1e-4);
         float coverage = saturate(0.5 - dPt / aaPt);
+
+        bool prominent = in.params3.x > 0.5;
 
         // Smoothly interpolate between Pill (24-38pt) and Card (196pt+) optical presets
         float minHalfPt = max(min(halfPt.x, halfPt.y), 1.0);
@@ -2703,7 +2648,7 @@ fragment float4 uiSurfaceFragment(
             // CABackdropLayer capturing the ALREADY-RENDERED parent card (MaxLuma + FaceCM + parent Edge Bleed)
             // before applying the child pill's own glass matrix (verified 1.0/255 vs macOS active key-window).
             if (in.params2.x > 0.5) {
-                float3 pDark = appleApplyGlassMatrix(appleApplyMaxLuma(faceRGB, 1.0 - 0.35), 1.125, 0.125, 1.3, float4(0.0));
+                float3 pDark = appleApplyGlassMatrix(appleApplyMaxLuma(faceRGB, 1.0 - 0.35), 1.125, 0.04, 1.3, float4(0.0));
                 float3 pLight = appleApplyGlassMatrix(appleApplyMaxLuma(faceRGB, 1.0 - 0.94), 1.03, 0.40, 1.2, float4(1.0, 1.0, 1.0, 0.2));
                 float3 pFace = mix(pDark, pLight, lightMode);
                 // Apply parent card's Edge Bleed (bDist = 1.0 inside parent card, op = 0.8 Dark / 0.5 Light)
@@ -2720,10 +2665,13 @@ fragment float4 uiSurfaceFragment(
                 faceRGB = saturate(mix(pFace, pbCm, pbw));
             }
 
+            // A button in the app's tint shows only a little of what is behind it
+            float3 seenRGB = faceRGB;
+
             // Step 4: MaxLuma Soft Compression + Decoupled Luma/Chroma FaceColorMatrix
             float darkMaxLuma = mix(0.60, 0.35, cardT);
             float3 darkPre = appleApplyMaxLuma(faceRGB, 1.0 - darkMaxLuma);
-            float3 darkFace = appleApplyGlassMatrix(darkPre, 1.125, 0.125, 1.3, float4(0.0));
+            float3 darkFace = appleApplyGlassMatrix(darkPre, 1.125, 0.04, 1.3, float4(0.0));
 
             float3 lightPre = appleApplyMaxLuma(faceRGB, 1.0 - 0.94);
             float3 lightFace = appleApplyGlassMatrix(lightPre, 1.03, 0.40, 1.2, float4(1.0, 1.0, 1.0, 0.2));
@@ -2749,13 +2697,15 @@ fragment float4 uiSurfaceFragment(
             }
 
             // Step 6: Ring Shadow (offset +8pt down, stroke 4pt, blur 5pt, opacity 0.06)
-            float rsD = appleSupercircleSDF(pPt - float2(0.0, 8.0), halfPt, radiusPt).x;
+            float rsD = sdContinuousRect(pPt - float2(0.0, 8.0), halfPt, radiusPt).x;
             float rd0 = rsD / 5.0;
             float rsBand = saturate(appleApproxErfcHalf(rd0 * 0.7071) - appleApproxErfcHalf((rd0 + 0.8) * 0.7071));
             faceRGB *= (1.0 - 0.06 * rsBand);
 
             // Optional caller tint veil (0.0 for pure Liquid Glass; >0 for Command Palette / Frosted Sheet / hover pills)
-            if (in.fillColor.a > 0.001) {
+            if (prominent) {
+                faceRGB = prominentGlassPlate(in.fillColor.rgb, seenRGB, in.localTopLeft.y / max(in.rect.w, 1.0));
+            } else if (in.fillColor.a > 0.001) {
                 faceRGB = mix(faceRGB, in.fillColor.rgb, saturate(in.fillColor.a));
             }
 
@@ -2777,7 +2727,8 @@ fragment float4 uiSurfaceFragment(
         float spDiff = cos(keySpreadRad * 0.65);
         float invSpSpec = 1.0 / max(1.0 - spSpec, 1e-6);
         float invSpDiff = 1.0 / max(1.0 - spDiff, 1e-6);
-        float ndotl = -nrm.y;
+        // The light comes from the top left, so the ends of a capsule catch some of it too
+        float ndotl = dot(nrm, normalize(float2(-0.35, -0.94)));
 
         float tS = saturate(negDAll / 1.0);
         float fS = (tS < 1.0) ? (0.25 + 0.75 * (1.0 - tS)) : 0.0;
@@ -2812,7 +2763,7 @@ fragment float4 uiSurfaceFragment(
                 if (outA <= 0.001) discard_fragment();
                 float3 outRGB = (faceRGB * coverage) / max(outA, 1e-5);
                 if (rimA > 1e-4) {
-                    float3 vDst = appleVibrantRimColor(outRGB);
+                    float3 vDst = (prominent ? prominentGlassRim(outRGB, lightMode) : appleVibrantRimColor(outRGB));
                     outRGB = saturate(outRGB * (1.0 - rimA) + vDst * rimA);
                 }
                 return float4(saturate(outRGB + glassDither), outA * opacity);
@@ -2820,14 +2771,14 @@ fragment float4 uiSurfaceFragment(
                 // Top-level card: combine face + highlight extension before darkening, then apply vibrant rim
                 float4 bgM0Raw = glassMipTex.sample(sMip, clamp(in.sampleUV, minUV, maxUV), level(0.0));
                 float3 bgM0 = bgM0Raw.rgb / max(bgM0Raw.a, 1e-6);
-                float3 bgCmDark = appleApplyGlassMatrix(appleApplyMaxLuma(bgM0, 1.0 - 0.35), 1.125, 0.125, 1.3, float4(0.0));
+                float3 bgCmDark = appleApplyGlassMatrix(appleApplyMaxLuma(bgM0, 1.0 - 0.35), 1.125, 0.04, 1.3, float4(0.0));
                 float3 bgCmLight = appleApplyGlassMatrix(appleApplyMaxLuma(bgM0, 1.0 - 0.94), 1.03, 0.40, 1.2, float4(1.0, 1.0, 1.0, 0.2));
                 float3 bgCm = min(mix(bgCmDark, bgCmLight, lightMode), bgM0);
                 float3 ext = mix(bgM0, bgCm, kfhBg);
                 float3 combined = faceRGB * coverage + ext * (1.0 - coverage);
                 float3 darkened = saturate(combined * (1.0 + (-0.25 * kfhBg) * (3.0 - 2.0 * combined)));
                 if (rimA > 1e-4) {
-                    float3 vDst = appleVibrantRimColor(darkened);
+                    float3 vDst = (prominent ? prominentGlassRim(darkened, lightMode) : appleVibrantRimColor(darkened));
                     darkened = saturate(darkened * (1.0 - rimA) + vDst * rimA);
                 }
                 // Output exact darkened result blended smoothly over background across the bevel band
@@ -2839,7 +2790,7 @@ fragment float4 uiSurfaceFragment(
         }
 
         if (rimA > 1e-4) {
-            float3 vDst = appleVibrantRimColor(faceRGB);
+            float3 vDst = (prominent ? prominentGlassRim(faceRGB, lightMode) : appleVibrantRimColor(faceRGB));
             faceRGB = saturate(faceRGB * (1.0 - rimA) + vDst * rimA);
         }
 
@@ -2916,12 +2867,7 @@ fragment float4 uiSurfaceFragment(
     }
 
     float backing0 = max(in.params1.w, 1.0);
-    float d;
-    if (in.params2.x > 0.5 && radius > 0.5) {
-        d = appleSupercircleSDF(in.localPos / backing0, halfSize / backing0, radius / backing0).x * backing0;
-    } else {
-        d = sdRoundedRect(in.localPos, halfSize, radius);
-    }
+    float d = sdContinuousRect(in.localPos, halfSize, radius).x;
     float aa = max(fwidth(d), 0.75);
     float shapeMask = 1.0 - smoothstep(-aa * 0.55, aa * 0.55, d);
     if (shapeMask <= 0.001) discard_fragment();
@@ -3215,7 +3161,7 @@ vertex GlyphVertexOut glyphQuadVertex(
     GlyphInstance g = instances[iid];
     float2 c = kCorners[vid];
     float2 pos = g.rect.xy + c * g.rect.zw;
-    if (abs(g.xform.z) > 1e-5) {
+    if (hasTransform(g.xform)) {
         float2 rd = pos - g.xform.xy;
         pos = g.xform.xy + float2(rd.x * g.xform.w - rd.y * g.xform.z,
                                   rd.x * g.xform.z + rd.y * g.xform.w);
@@ -3513,7 +3459,9 @@ fragment float4 nowPlayingFragment(FullscreenOut in [[stage_in]],
         float2 uv = (p - u.art.xy) / max(u.art.zw - u.art.xy, float2(1.0));
         float3 a = mix(artOld.sample(sharp, uv).rgb, artNew.sample(sharp, uv).rgb, u.artMix);
         a = mix(col * 0.72 + 0.10, a, u.hasArt);
-        a += (1.0 - smoothstep(0.0, 1.0 * u.scale, -da)) * 0.07;
+        // The line inside the edge that every picture has: dark on a light bar, light on a dark one
+        float onLight = step(0.5, u.base.g);
+        a = mix(a, float3(1.0 - onLight), (1.0 - smoothstep(0.0, 1.0 * u.scale, -da)) * mix(0.12, 0.08, onLight));
         out = float4(a * artA, artA) + out * (1.0 - artA);
     }
     return out;

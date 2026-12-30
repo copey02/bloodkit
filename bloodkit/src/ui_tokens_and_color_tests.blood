@@ -1,0 +1,211 @@
+namespace bloodkit
+
+@tag("vm")
+test "tokens: spacing goes up in steps of 4, and a nested corner has the centre of the outer one" {
+    for s in [UI_SPACE_1, UI_SPACE_2, UI_SPACE_3, UI_SPACE_4, UI_SPACE_5, UI_SPACE_6, UI_SPACE_8] { assert(s > 0.0 && (s / 4.0).round() * 4.0 == s) }
+    let radii = [UI_RADIUS_XS, UI_RADIUS_SM, UI_RADIUS_CTRL, UI_RADIUS_FIELD, UI_RADIUS_CARD_MAC, UI_RADIUS_PANE, UI_RADIUS_IOS_CARD, UI_RADIUS_SHEET_GLASS, UI_RADIUS_SHEET_SOLID]
+    for i in 1..radii.len() { assert(radii[i] > radii[i - 1u64]) }
+    assert(UI_RADIUS_IOS_CARD == IOS_CARD_RADIUS)
+    // A row in a floating sidebar, on the Mac and on an iPad
+    assert(concentric_radius(UI_RADIUS_PANE, 10.0) == UI_RADIUS_SM && concentric_radius(UI_RADIUS_IOS_CARD, 14.0) == UI_RADIUS_CARD_MAC)
+    assert(concentric_radius(8.0, 12.0) == 0.0)
+    assert(capsule_radius(28.0) == 14.0)
+}
+
+priv fn hue_of(c: Color) -> (f32, f32, f32) {
+    let lab = rgb_to_oklab(c)
+    let chroma = (lab.a * lab.a + lab.b * lab.b).sqrt()
+    (lab.a / fmax_f32(chroma, 0.0001), lab.b / fmax_f32(chroma, 0.0001), chroma)
+}
+
+/// Whether two colours have a hue within about 6 degrees of each other, or one of them hardly has any.
+priv fn same_hue(a: Color, b: Color) -> bool {
+    let (ax, ay, ac) = hue_of(a)
+    let (bx, by, bc) = hue_of(b)
+    ac < 0.03 || bc < 0.03 || ax * bx + ay * by > 0.994
+}
+
+/// Tints that apps have picked, and hard ones: very dark, very pale and grey.
+const TINTS: [u32; 24] = [
+    0xFF7A5C, 0xD9381E, 0x5BD37F, 0x1F7A3D, 0xFFCC00, 0x00C7BE, 0x34C759, 0xFF8D28, 0xFF9500, 0x32ADE6, 0x0088FF, 0x0091FF,
+    0xFF383C, 0xFF2D55, 0xE2407F, 0xFFB3C7, 0x1B3A8C, 0xAF52DE, 0xB4A7FF, 0xBFFF00, 0x8E8E93, 0xD4A017, 0xFFFFFF, 0x000000,
+]
+
+@tag("vm")
+test "filled pair: every tint gets ink that reads on its fill, in its own hue" {
+    let dark = Color.hex(UI_DARK_INK, 1.0)
+    for hex in TINTS { for high in [false, true] {
+        let tint = Color.hex(hex, 1.0)
+        let (fill, ink) = ui_filled_pair(tint, high)
+        let ratio = color_contrast_ratio(ink, fill)
+        assert(ink.a == 1.0 && fill.a == 1.0)
+        if ink.r > 0.5 {
+            assert(ink == Color.white(1.0) && ratio >= (if high { 7.0 } else { 4.5 }))
+            assert(rgb_to_oklab(fill).l >= fmin_f32(rgb_to_oklab(tint).l, 0.38) - 0.005)
+            assert(same_hue(tint, fill))
+        } else {
+            // Bright fills stay as the app gave them
+            assert(ink == dark && ratio >= 7.0 && fill == tint)
+        }
+    } }
+}
+
+@tag("vm")
+test "filled pair: coral turns to burnt coral for white ink, and yellow, mint and green take dark ink" {
+    let (coral, white) = ui_filled_pair(Color.hex(0xFF7A5C, 1.0), false)
+    let want = Color.hex(0xC6472A, 1.0)
+    assert((coral.r - want.r).abs() < 0.005 && (coral.g - want.g).abs() < 0.005 && (coral.b - want.b).abs() < 0.005)
+    assert(white == Color.white(1.0) && (color_contrast_ratio(white, coral) - 4.84).abs() < 0.03)
+    for bright in [0xFFCC00u32, 0x00C7BEu32, 0x34C759u32, 0x5BD37Fu32, 0xBFFF00u32, 0xFFB3C7u32] {
+        assert(ui_filled_pair(Color.hex(bright, 1.0), false).1 == Color.hex(UI_DARK_INK, 1.0))
+    }
+    // One that is dark enough stays as it is
+    let green = Color.hex(0x1F7A3D, 1.0)
+    assert(ui_filled_pair(green, false).0 == green)
+}
+
+@tag("vm")
+test "palette: the tint reads on the page in light, dark and high contrast, in its own hue" {
+    for hex in TINTS { for light in [true, false] { for high in [false, true] { for ios in [false, true] {
+        let tint = Color.hex(hex, 1.0)
+        let p = Palette.from_system(SystemColors.fallback(light), light, high, true, tint, ios)
+        let least: f32 = if high { 7.0 } else { 4.5 }
+        assert(color_contrast_ratio(p.accent, p.canvas_bg) >= least - 0.01)
+        assert(color_contrast_ratio(p.accent_fill_ink, p.accent_fill) >= least - 0.01)
+        let (fill, ink) = ui_filled_pair(tint, high)
+        assert(p.accent_fill == fill && p.accent_fill_ink == ink)
+        // One that already reads is left alone
+        if color_contrast_ratio(tint, p.canvas_bg) >= least { assert((p.accent.r - tint.r).abs() < 0.001 && (p.accent.b - tint.b).abs() < 0.001) }
+        assert((p.focus_ring.g - p.accent.g).abs() < 0.001 && (p.selection_bg.g - p.accent.g).abs() < 0.001)
+    } } } }
+    // A window at the back has a grey button with ink that still reads
+    for light in [true, false] {
+        let p = Palette.for_mode(light, false, false, Color.hex(0xFF7A5C, 1.0))
+        assert(p.accent_fill == p.accent && color_contrast_ratio(color_over(p.accent_fill_ink, p.accent_fill), p.accent_fill) >= 4.5)
+    }
+}
+
+@tag("vm")
+test "palette: rings are neutral, and the light on a card's top edge is only there in the dark" {
+    for light in [true, false] { for high in [false, true] {
+        let p = Palette.for_mode(light, high, true, Color.hex(0xFF7A5C, 1.0))
+        for c in [p.card_ring, p.image_ring] { assert(c.r == c.g && c.g == c.b && c.a > 0.0 && c.r == (if light { 0.0 } else { 1.0 })) }
+        assert((p.rim_top.a > 0.0) == !light)
+        if !high { assert((p.image_ring.a - (if light { 0.08 } else { 0.12 })).abs() < 0.001) }
+    } }
+    let dark = Palette.for_mode(false, false, true, Color.hex(0xFF7A5C, 1.0))
+    assert((dark.glass_tint.a - 0.10).abs() < 0.001 && (dark.glass_border.a - 0.32).abs() < 0.001)
+}
+
+@tag("metal")
+test "a picture has a neutral line inside its edge, half a point wide" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Picture ring", 300.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        for light in [true, false] {
+            ctx_begin_frame(mut ctx, win.handle, 300.0, 200.0, 2.0, light, 0.0, win.prefs)
+            assert(ui_hairline(ctx) == 0.5)
+            ctx_add_image_fill(mut ctx, LAYER_BASE_CHROME, Rect.new(10.0, 10.0, 80.0, 80.0), 1u32, 80.0, 80.0, 8.0, 1.0)
+            let i = ctx.card_layers[0][0]
+            assert(i.params0.y == 1.0 && i.params4.y == 0.0)
+            assert(i.border_color.x == (if light { 0.0 } else { 1.0 }) && (i.border_color.w - (if light { 0.08 } else { 0.12 })).abs() < 0.001)
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "glass is a solid pane with an edge under Reduce Transparency and Increase Contrast" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Solid glass", 300.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        let r = Rect.new(10.0, 10.0, 120.0, 60.0)
+        for (rt, hc) in [(0u32, 0u32), (1u32, 0u32), (0u32, 1u32)] { for light in [true, false] {
+            let prefs = win.prefs
+            prefs.reduce_transparency = rt
+            prefs.increase_contrast = hc
+            ctx_begin_frame(mut ctx, win.handle, 300.0, 200.0, 2.0, light, 0.0, prefs)
+            ctx_add_apple_material(mut ctx, LAYER_GLASS_CHROME, r, 16.0, 0u32)
+            ctx_add_liquid_glass(mut ctx, LAYER_GLASS_CHROME, r, 16.0, ctx.palette.glass_tint, 1.0, false)
+            ctx_add_native_glass(mut ctx, 7u32, r, 16.0, 1.0, GLASS_STYLE_REGULAR)
+            ctx_add_prominent_glass(mut ctx, LAYER_GLASS_CHROME, r, 16.0, ctx.palette.accent_fill)
+            let solid = rt + hc > 0u32
+            let layer = ctx.ui_layers[LAYER_GLASS_CHROME.to_u64()].clone()
+            assert(layer.len() == (if solid { 4u64 } else { 3u64 }) && ctx.glass_regions.len() == (if solid { 0u64 } else { 1u64 }))
+            assert(ctx.needs_blur_pyramid == !solid)
+            if solid {
+                for i in 0..3u64 {
+                    assert(layer[i].params0.z == UI_MODE_SOLID && layer[i].fill_color.w == 1.0 && layer[i].params0.y == 2.0)
+                    assert((layer[i].border_color.w - ctx.palette.border_strong.a).abs() < 0.001)
+                }
+                assert(layer[3].params0.z == UI_MODE_SOLID && (layer[3].fill_color.x - ctx.palette.accent_fill.r).abs() < 0.001)
+            } else {
+                assert(layer[1].params3.x == 0.0 && layer[2].params3.x == 1.0)
+            }
+        } }
+        window_destroy(win)
+    }
+}
+
+/// The buttons of a form in `ctx`: a prominent one, then a row with a primary, a plain and a destructive one.
+priv fn draw_test_buttons(mut ctx: RenderContext) needs { BkHost } {
+    let app = App.new<str>(UiFrameInputs.empty())
+    app.page("p", "P") { p => p.form { f => f.section("S") { s =>
+        s.prominent_button("water", "Water Now", "drop.fill", "water")
+        s.button_row { b =>
+            b.button("play", "Play", "play.fill", .Primary, "play")
+            b.button("last", "Play Last Song", "", .Plain, "last")
+            b.button("gone", "Remove", "", .Destructive, "gone")
+        }
+    } } }
+    let sec = app.plan.destinations[0].root_page.form_sections[0].clone()
+    ui_draw_prominent_button(mut ctx, LAYER_BASE_CHROME, Rect.new(10.0, 10.0, 300.0, 28.0), sec.controls[0], SystemColors.fallback(ctx.is_light_mode))
+    ui_draw_button_row(mut ctx, LAYER_BASE_CHROME, Rect.new(10.0, 60.0, 500.0, 24.0), sec.controls[1])
+}
+
+@tag("metal")
+test "prominent buttons have the filled pair of the app's tint, and a plain one in a row has no colour" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Button ink", 540.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        for (hex, dark_ink) in [(0xFF7A5Cu32, false), (0xFFCC00u32, true)] { for hc in [0u32, 1u32] { for light in [true, false] {
+            let prefs = win.prefs
+            let tint = Color.hex(hex, 1.0)
+            prefs.accent_r = tint.r
+            prefs.accent_g = tint.g
+            prefs.accent_b = tint.b
+            prefs.is_active = 1u32
+            prefs.increase_contrast = hc
+            let (fill, ink) = ui_filled_pair(tint, hc != 0u32)
+            assert((ink.r < 0.5) == dark_ink)
+            // Drawn by BloodKit: the first box is the prominent button and the second the primary one, and their text is opaque
+            ctx.prefer_drawn_controls = true
+            ctx_begin_frame(mut ctx, win.handle, 540.0, 200.0, 2.0, light, 0.0, prefs)
+            draw_test_buttons(mut ctx)
+            for i in 0..2u64 {
+                let c = ctx.ui_layers[0][i].fill_color
+                assert((c.x - fill.r).abs() < 0.001 && (c.y - fill.g).abs() < 0.001 && (c.z - fill.b).abs() < 0.001 && c.w == 1.0)
+            }
+            let inked = 0u64
+            for g in ctx.glyph_layers[0] {
+                if (g.color.x - ink.r).abs() > 0.001 || g.color.w < 0.999 { continue }
+                assert(g.flags.z == VIBRANCY_NONE.to_f32())
+                inked = inked + 1u64
+            }
+            assert(inked >= "WaterNowPlay".len())
+            // Left to AppKit
+            ctx.prefer_drawn_controls = false
+            ctx.use_native_mac_controls = true
+            ctx_begin_frame(mut ctx, win.handle, 540.0, 200.0, 2.0, light, 0.0, prefs)
+            ctx.use_native_mac_controls = true
+            draw_test_buttons(mut ctx)
+            assert(ctx.native_controls_pending.len() == 4u64)
+            for i in 0..4u64 {
+                let c = ctx.native_controls_pending[i]
+                assert(((c.flags & NCTL_STYLE_PROMINENT) != 0u32) == (i < 2u64))
+                assert(if i < 2u64 { c.tint_color == fill } else { c.tint_color.a == 0.0 })
+            }
+        } } }
+        window_destroy(win)
+    }
+}
