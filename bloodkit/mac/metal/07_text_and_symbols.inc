@@ -154,7 +154,7 @@ static const BkCTLineEntry *bk_atlas_get_ctline(
     victim->line = line;
     victim->cf_str = cfStr;
     victim->width_pt = width_pt;
-    victim->height_pt = (float)(fe->ascent + fe->descent);
+    victim->height_pt = bk_font_line_height(fe);
     victim->ascent_pt = fe->ascent;
     victim->last_used = ++a->ctline_use_tick;
     if (out_fe) *out_fe = fe;
@@ -380,6 +380,17 @@ static BOOL bk_font_ensure_ascii(BkFontEntry *fe) {
     return YES;
 }
 
+/// What a line of this font takes above and below its baseline, and the space between two lines, in points. Rich text is laid
+/// out where no window can be asked, from the numbers in ui_text_layout.blood, whose tests compare them with these.
+void bk_text_font_metrics(float size_pt, uint32_t weight, uint32_t style, float *out_ascent, float *out_descent, float *out_leading);
+void bk_text_font_metrics(float size_pt, uint32_t weight, uint32_t style, float *out_ascent, float *out_descent, float *out_leading) {
+    CTFontRef font = bk_create_system_ctfont(size_pt, weight, style);
+    if (out_ascent) *out_ascent = (float)CTFontGetAscent(font);
+    if (out_descent) *out_descent = (float)CTFontGetDescent(font);
+    if (out_leading) *out_leading = (float)CTFontGetLeading(font);
+    CFRelease(font);
+}
+
 void bk_metal_text_measure(BkMetalEngine *eng,
                            const uint8_t *text, size_t text_len,
                            float font_size_pt, uint32_t weight, uint32_t mono,
@@ -388,8 +399,8 @@ void bk_metal_text_measure(BkMetalEngine *eng,
     if (out_h_pt) *out_h_pt = font_size_pt * 1.3f;
     if (!eng || !text || text_len == 0) return;
 
-    // Fast path for monospace ASCII (FONT_MONO = 1; FONT_TABULAR uses OpenType tnum substitution via CoreText)
-    if (!(mono & BK_TEXT_RTL) && mono == 1u && bk_is_ascii_printable_span(text, text_len)) {
+    // Fast path for monospace ASCII, which is not kerned
+    if (!(mono & BK_TEXT_RTL) && (mono & BK_FONT_MONO) && bk_is_ascii_printable_span(text, text_len)) {
         BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono & 7u);
         if (fe && bk_font_ensure_ascii(fe)) {
             float w = 0.0f;
@@ -397,7 +408,7 @@ void bk_metal_text_measure(BkMetalEngine *eng,
                 w += fe->ascii_adv[text[i] - 0x20u];
             }
             if (out_w_pt) *out_w_pt = w;
-            if (out_h_pt) *out_h_pt = (float)(fe->ascent + fe->descent);
+            if (out_h_pt) *out_h_pt = bk_font_line_height(fe);
             return;
         }
     }
@@ -424,7 +435,7 @@ void bk_metal_text_measure(BkMetalEngine *eng,
     double w = CTLineGetTypographicBounds(line, &asc, &desc, &lead);
     CFRelease(line);
     if (out_w_pt) *out_w_pt = (float)w;
-    if (out_h_pt) *out_h_pt = (float)(fe->ascent + fe->descent);
+    if (out_h_pt) *out_h_pt = bk_font_line_height(fe);
 }
 
 uint32_t bk_metal_text_shape_line(BkMetalEngine *eng,
@@ -449,8 +460,8 @@ uint32_t bk_metal_text_shape_line(BkMetalEngine *eng,
         bk_quantize_subpixel_x(ox, &oxInt, &linePhase);
     }
 
-    // Zero-CoreText fast path for monospace ASCII (FONT_MONO = 1 — bit-exact with CoreText, zero CTLine allocs!)
-    if (!(mono & BK_TEXT_RTL) && mono == 1u && bk_is_ascii_printable_span(text, text_len)) {
+    // Zero-CoreText fast path for monospace ASCII (bit-exact with CoreText, zero CTLine allocs!)
+    if (!(mono & BK_TEXT_RTL) && (mono & BK_FONT_MONO) && bk_is_ascii_printable_span(text, text_len)) {
         BkFontEntry *fe = bk_atlas_get_font(&eng->atlas, font_size_pt, weight, mono & 7u);
         if (fe && bk_font_ensure_ascii(fe)) {
             float emitOx = useSubX ? (float)oxInt : ox;
@@ -490,7 +501,7 @@ uint32_t bk_metal_text_shape_line(BkMetalEngine *eng,
                 penPt += advPt;
             }
             if (out_w_pt) *out_w_pt = penPt;
-            if (out_h_pt) *out_h_pt = (float)(fe->ascent + fe->descent);
+            if (out_h_pt) *out_h_pt = bk_font_line_height(fe);
             return emitted;
         }
     }
@@ -540,7 +551,7 @@ uint32_t bk_metal_text_shape_line(BkMetalEngine *eng,
         CGFloat asc = 0, desc = 0, lead = 0;
         double lineW = CTLineGetTypographicBounds(line, &asc, &desc, &lead);
         if (out_w_pt) *out_w_pt = (float)lineW;
-        if (out_h_pt) *out_h_pt = (float)(fe->ascent + fe->descent);
+        if (out_h_pt) *out_h_pt = bk_font_line_height(fe);
 
         // Round the baseline ONCE per line; glyph bearing_y is an exact integer.
         float baselinePx = roundf((y_pt + fe->ascent) * scale);
