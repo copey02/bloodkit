@@ -5,15 +5,288 @@ namespace bloodkit
 // An outline is a `UiCollectionPlan` like any other, with its tiles and its selection. Its rows know how deep they are and
 // whether they are open; those under a closed one aren't in the plan.
 
+/// How much further in each level starts.
+priv const UI_OUTLINE_STEP: f32 = 16.0
+/// Room for the arrow in front of a row's content, which leaf rows leave empty.
+priv const UI_OUTLINE_GUTTER: f32 = 16.0
+priv const UI_OUTLINE_IOS_GUTTER: f32 = 28.0
+/// Deeper rows stay where these start: some room has to be left for their words.
+priv const UI_OUTLINE_LEVELS: u32 = 12u32
+priv const UI_OUTLINE_IOS_LEVELS: u32 = 6u32
+
+/// What `Row.on_toggle` answers to in the row that the keys had built for it (`ui_key_fold`).
+priv const UI_OUTLINE_KEY: str = "\u{1f}toggle"
+
+// --- Declaring them ---
+
+pub fn ui_page_begin_outline<Msg>(p: Page<Msg>, id: str, count: u64) -> Collection<Msg> {
+    let c = ui_page_begin_collection(p, id, count)
+    c.plan.is_outline = true
+    c
+}
+
+/// Declares the rows of an outline that are near the screen, as `Page.virtual_list` does.
+priv fn ui_outline_rows<Msg>(mut c: Collection<Msg>, count: u64, row_body: (mut Row<Msg>) -> () from { row_body }) {
+    let range = ui_collection_visible_rows(c, "", count)
+    let sec = UiSectionListPlan {
+        id: "",
+        header: "",
+        footer: "",
+        total_count: count,
+        first_visible: range.0,
+        rows_h: 0.0,
+        rows: Vec.with_capacity(range.1 - range.0),
+    }
+    let i = ui_collection_first_row(mut c, sec, range.1)
+    while i >= 0i64 {
+        let r = ui_collection_open_row(c, sec, range.1, i)
+        r.plan.is_outline = true
+        row_body(mut r)
+        i = ui_collection_next_row(mut c, mut sec, range.1, i, move r)
+    }
+    ui_collection_end_section(mut c, move sec)
+}
+
+/// Before the rows are declared: which of them are selected.
+pub fn ui_outline_bind<Msg>(mut c: Collection<Msg>, mut sel: SelectionSet) {
+    if ui_dev_selection(c.inputs, c.plan.id, mut sel) { c.binding_changed = true }
+    c.plan.has_selection = true
+    c.bound_sel_active = true
+    c.bound_sel_ids = sel.ids()
+    c.bound_anchor = sel.anchor.clone()
+}
+
+/// A list whose rows form a tree. `count` is how many rows show: a row under a closed one isn't declared (`ui_outline_visible`
+/// works out which do). Every row says how deep it is, and one with rows under it whether they show:
+///
+///     p.outline("files", shown.len()) { r =>
+///         let f = data.file(shown[r.index])
+///         r.id(f.id)
+///         r.title(f.name)
+///         r.depth(f.depth)
+///         if f.is_folder { r.children(win.open.contains(f.id)); r.on_toggle(.Toggle(f.id)) }
+///     }
+@inline
+pub fn Page.outline<Msg>(
+    mut p: Page<Msg>,
+    id: str,
+    count: u64,
+    row_body: (mut Row<Msg>) -> () from { row_body }
+) {
+    let c = ui_page_begin_outline(p, id, count)
+    ui_outline_rows(mut c, count, row_body)
+    ui_page_end_collection(mut p, move c)
+}
+
+/// `Page.outline` with a selection, as `Collection.with_selection` binds it.
+@inline
+pub fn Page.outline_with_selection<Msg>(
+    mut p: Page<Msg>,
+    id: str,
+    count: u64,
+    mut sel: SelectionSet,
+    row_body: (mut Row<Msg>) -> () from { row_body }
+) {
+    let c = ui_page_begin_outline(p, id, count)
+    ui_outline_bind(mut c, mut sel)
+    ui_outline_rows(mut c, count, row_body)
+    c.selection(mut sel)
+    ui_page_end_collection(mut p, move c)
+}
+
+/// `Page.outline` on the destination's own page.
+@inline
+pub fn Destination.outline<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    count: u64,
+    row_body: (mut Row<Msg>) -> () from { row_body }
+) {
+    let c = ui_page_begin_outline(d.root, id, count)
+    ui_outline_rows(mut c, count, row_body)
+    ui_page_end_collection(mut d.root, move c)
+}
+
+/// `Page.outline_with_selection` on the destination's own page.
+@inline
+pub fn Destination.outline_with_selection<Msg>(
+    mut d: Destination<Msg>,
+    id: str,
+    count: u64,
+    mut sel: SelectionSet,
+    row_body: (mut Row<Msg>) -> () from { row_body }
+) {
+    let c = ui_page_begin_outline(d.root, id, count)
+    ui_outline_bind(mut c, mut sel)
+    ui_outline_rows(mut c, count, row_body)
+    c.selection(mut sel)
+    ui_page_end_collection(mut d.root, move c)
+}
+
+/// How deep the row is in its outline: 0 at the top, 1 under one of those.
+pub fn Row.depth<Msg>(mut r: Row<Msg>, level: u32) {
+    r.plan.depth = level
+}
+
+/// The row has rows under it, which show while it is `expanded`. That gives it an arrow. Leave it out for a row that can't
+/// have any.
+pub fn Row.children<Msg>(mut r: Row<Msg>, expanded: bool) {
+    r.plan.has_children = true
+    r.plan.expanded = expanded
+}
+
+/// A click on the row's arrow, and on the Mac Left and Right while the row is selected. Turn round what you give
+/// `Row.children`. Call it after `r.id`.
+pub fn Row.on_toggle<Msg>(mut r: Row<Msg>, move msg: Msg) {
+    r.plan.toggle_id = "${r.plan.full_id}::toggle"
+    if !r.inputs.consumed && (r.inputs.clicked_id == r.plan.toggle_id || r.inputs.clicked_id == UI_OUTLINE_KEY) {
+        r.emitted.push(move msg)
+    }
+}
+
+/// The rows of a tree that show, from the top down. `parents[i]` is the id of what `ids[i]` is under, "" at the top, and
+/// `expanded` has the ids of the open ones. Rows under the same one keep the order they have in `ids`. One whose parent isn't
+/// in `ids` stands at the top.
+pub fn ui_outline_visible(ids: [str], parents: [str], expanded: [str]) -> Vec<str> {
+    let n = if ids.len() < parents.len() { ids.len() } else { parents.len() }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..n { let _ = at.insert(ids[i].clone(), i) }
+    let open: Set<str> = Set.new()
+    for id in expanded { let _ = open.insert(id.clone()) }
+    // The first row under each one, the last one (the top) being `n`, and the row that follows it there. -1 for none
+    let first: Vec<i64> = Vec.with_capacity(n + 1u64)
+    let next: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n { first.push(-1i64); next.push(-1i64) }
+    first.push(-1i64)
+    for k in 0..n {
+        let i = n - 1u64 - k
+        let over = if parents[i].len() == 0u64 || parents[i] == ids[i] { n } else { at.get(parents[i]) ?? n }
+        next[i] = first[over]
+        first[over] = i.to_i64()
+    }
+    let out: Vec<str> = Vec.with_capacity(n)
+    // Where to go on once everything under an open row was listed
+    let back: Vec<i64> = Vec.new()
+    let i = first[n]
+    loop {
+        if i < 0i64 {
+            if back.len() == 0u64 { break }
+            i = back.pop() ?? -1i64
+            continue
+        }
+        let u = i.to_u64()
+        out.push(ids[u].clone())
+        if first[u] >= 0i64 && open.contains(ids[u]) {
+            back.push(next[u])
+            i = first[u]
+        } else {
+            i = next[u]
+        }
+    }
+    out
+}
+
+// --- Drawing ---
+
+priv fn ui_outline_level(row: UiRowPlan, is_ios: bool) -> u32 {
+    let most = if is_ios { UI_OUTLINE_IOS_LEVELS } else { UI_OUTLINE_LEVELS }
+    if row.depth < most { row.depth } else { most }
+}
+
 /// How much further in than a list's the content of a row starts. Measuring and drawing both ask here.
-priv fn ui_outline_indent(_row: UiRowPlan, _is_ios: bool) -> f32 { 0.0 }
+priv fn ui_outline_indent(row: UiRowPlan, is_ios: bool) -> f32 {
+    if !row.is_outline { return 0.0 }
+    ui_outline_level(row, is_ios).to_f32() * UI_OUTLINE_STEP + if is_ios { UI_OUTLINE_IOS_GUTTER } else { UI_OUTLINE_GUTTER }
+}
+
+/// The middle of the arrow of a row at `level`.
+priv fn ui_outline_arrow_x(row_r: Rect, level: u32, is_ios: bool) -> f32 {
+    row_r.x + level.to_f32() * UI_OUTLINE_STEP + if is_ios { 20.0 } else { 17.0 }
+}
 
 /// Draws what an outline has beside a row's content: the lines of the levels above it and its arrow. `row_r` is all of the row.
-priv fn ui_outline_draw(mut _ctx: RenderContext, _layer: u32, _row_r: Rect, _row: UiRowPlan) needs { BkHost } {}
+priv fn ui_outline_draw(mut ctx: RenderContext, layer: u32, row_r: Rect, row: UiRowPlan) needs { BkHost } {
+    let ios = ctx.is_ios_platform
+    let level = ui_outline_level(row, ios)
+    let on_accent = row.selected && !ios
+    let strong = ctx.prefs.increase_contrast != 0u32
+    let line = if on_accent { color_with_alpha(mac_row_ink(ctx), 0.22) }
+        else if ctx.is_light_mode { Color.black(if strong { 0.30 } else { 0.09 }) } else { Color.white(if strong { 0.36 } else { 0.11 }) }
+    // Rows of the Mac are 2 pt apart, and the lines go through
+    let over: f32 = if ios { 0.0 } else { 1.0 }
+    for k in 0u32..level {
+        let x = ((ui_outline_arrow_x(row_r, k, ios) - 0.5) * ctx.scale).round() / ctx.scale
+        ctx_add_rect(mut ctx, layer, Rect.new(x, row_r.y - over, 1.0, row_r.h + over * 2.0), line, 0.0, 0.0, Color.clear())
+    }
+    if !row.has_children { return }
+    let open = ctx_disclosure_open(mut ctx, row.toggle_id, row.expanded)
+    let ink = if on_accent { mac_row_ink(ctx) } else if ios { ctx.palette.accent } else { ctx.palette.text_secondary }
+    let size: f32 = if ios { 13.0 * fmin_f32(ios_clamped_dt_scale(ctx.dynamic_type_scale), 1.6) } else { 9.5 }
+    ctx_add_symbol_rot(mut ctx, layer, "chevron.right", ui_outline_arrow_x(row_r, level, ios), rect_center_y(row_r), size, 600u32, ink, VIBRANCY_NONE, open * UI_FOLD_TURN)
+}
 
 /// Where the arrow is clicked (`row.toggle_id`), and what VoiceOver hears of the row's level. Tiled lists only draw above, and
 /// call this on the page.
-priv fn ui_outline_regions(mut _rt: UiWindowRuntime, mut _ctx: RenderContext, _row_r: Rect, _row: UiRowPlan) needs { BkHost } {}
+priv fn ui_outline_regions(mut _rt: UiWindowRuntime, mut ctx: RenderContext, row_r: Rect, row: UiRowPlan) needs { BkHost } {
+    let n = ctx.hit_regions.len()
+    let at: Option<u64> = .None
+    // A row's button can have been added after it
+    for k in 0u64..6u64 {
+        if k >= n || at is .Some(_) { break }
+        if ctx.hit_regions[n - 1u64 - k].id == row.full_id { at = .Some(n - 1u64 - k) }
+    }
+    if at is .Some(i) {
+        let value = "Level ${row.depth + 1u32}"
+        if row.has_children { value = "${value}, ${if row.expanded { "Expanded" } else { "Collapsed" }}" }
+        let own = ctx.hit_regions[i].value_str.clone()
+        ctx.hit_regions[i].value_str = if own.len() > 0u64 { "${own}, ${value}" } else { value }
+    }
+    let ios = ctx.is_ios_platform
+    let side: f32 = if ios { 44.0 } else { 22.0 }
+    let level = ui_outline_level(row, ios)
+    // A finger's target ends where the row's content starts, so that neither lies over a part of the other
+    let left = if ios { row_r.x + ui_outline_indent(row, true) - side } else { ui_outline_arrow_x(row_r, level, false) - side * 0.5 }
+    if ios && at is .None {
+        // Without tiles the row brings its own region, which starts at its content. This one takes the touches in front of
+        // that, and VoiceOver doesn't find it: a place of no height is none
+        let from = fmin_f32(left, row_r.x)
+        let around = HitRegion.new(row.full_id, Rect.new(from, row_r.y, rect_right(row_r) - from, row_r.h), 19, AX_ROLE_ROW, row.title)
+        around.press_row = true
+        around.ax_rect = Rect.new(row_r.x, row_r.y, 1.0, 0.0)
+        ctx_add_hit(mut ctx, around)
+    }
+    if !row.has_children || row.toggle_id.len() == 0u64 { return }
+    // The tiles turn the arrow by this one, which the frames that follow go on with
+    let _ = ctx_disclosure_open(mut ctx, row.toggle_id, row.expanded)
+    if !ios && ctx.hovered_id == row.toggle_id {
+        // The row stays lit while the pointer is on its arrow
+        mac_row_hover(mut ctx, ctx_current_layer(ctx, LAYER_BASE_CHROME), row_r, row.toggle_id, row.selected, MAC_LIST_ROW_RADIUS)
+    }
+    let h = if ios { fmax_f32(row_r.h, side) } else { row_r.h }
+    let hr = HitRegion.new(row.toggle_id, Rect.new(left, rect_center_y(row_r) - h * 0.5, side, h), if ios { 32 } else { 28 }, AX_ROLE_BUTTON, "${if row.expanded { "Collapse" } else { "Expand" }} ${row.title}")
+    hr.cursor = if ios { CURSOR_POINTER } else { CURSOR_ARROW }
+    ctx_add_hit(mut ctx, hr)
+    // `ui_mac_cache_row_context` looks for the row at the end
+    if at is .Some(i) && i + 1u64 == n && ctx.hit_regions.len() == n + 1u64 {
+        let own = ctx.hit_regions[i].clone()
+        ctx.hit_regions[i] = ctx.hit_regions[n].clone()
+        ctx.hit_regions[n] = move own
+    }
+}
 
 /// Changes with every frame in which an arrow turns, so that the tiles under it are drawn again.
-priv fn ui_outline_tile_sig(_ctx: RenderContext, _col: UiCollectionPlan) -> u32 { 0u32 }
+@overflow(wrap)
+priv fn ui_outline_tile_sig(ctx: RenderContext, col: UiCollectionPlan) -> u32 {
+    if !col.is_outline || ctx.disclosure_anims.len() == 0u64 { return 0u32 }
+    let sig = 0u32
+    for a in ctx.disclosure_anims {
+        if spring_is_settled(a.spring) { continue }
+        for sec in col.sections {
+            for row in sec.rows {
+                if !row.has_children || row.toggle_id.len() == 0u64 || fnv1a_u32(row.toggle_id) != a.id_hash { continue }
+                sig = (sig ^ a.id_hash ^ (a.spring.value * 4096.0).round().to_i64().to_u32()) * 16777619u32 | 1u32
+            }
+        }
+    }
+    sig
+}
