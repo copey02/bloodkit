@@ -515,7 +515,8 @@ priv fn plain_input(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: Window
     for g in ctx.glyph_layers[PLAIN_LAYER.to_u64()] {
         if g.rect.y > (if title.len() > 0u64 { 40.0 } else { 0.0 }) && test_color_near(Color.rgba(g.color.x, g.color.y, g.color.z, g.color.w), col, 0.01) { letters = letters + 1u64 }
     }
-    (h.to_f32(), plain_hit(ctx, "in").rect, letters)
+    assert(ctx.native_text_pending.len() == 1u64)
+    (h.to_f32(), ctx.native_text_pending[0].rect, letters)
 }
 
 @tag("metal")
@@ -530,6 +531,15 @@ test "a filled text field on the phone keeps its name above its text, and typing
             let (h1, r1, n1) = plain_input(mut rt, mut ctx, win, kind, "", "Species", "Species", "Fern", dt)
             assert(n0 == 0u64 && n1 == 7u64 && h0 == h1)
             assert(r1.y > r0.y && r1.y + r1.h <= h1 + 0.1 && r1.h >= 43.9)
+            // A finger on the name is on the field: together they fill the row, with nothing of the name outside, and UIKit is
+            // told how far up that goes
+            if kind == UI_CTRL_TEXT_FIELD {
+                let at = plain_hit(ctx, "in").rect
+                assert(at.y == 0.0 && (at.h - h1).abs() < 0.1 && at.w == r1.w)
+                ctx_resolve_native_text_layout(mut ctx)
+                assert(ctx.native_text_fields.len() == 1u64 && (ctx.native_text_fields[0].touch_above - r1.y).abs() < 0.1)
+                assert(plain_same(plain_hit(ctx, "in").clip_rect, at))
+            }
             // No letter of the name is in the way of the text, which has 4 pt or more above its letters. Its line is in the middle
             // of a field and at the top of an area.
             let lh = ios_body_line_height(dt)
@@ -538,6 +548,10 @@ test "a filled text field on the phone keeps its name above its text, and typing
                 if !test_color_near(Color.rgba(g.color.x, g.color.y, g.color.z, g.color.w), ctx.palette.text_secondary, 0.01) { continue }
                 assert(g.rect.y >= 0.0 && g.rect.y + g.rect.w <= text_y + 3.0 * dt)
             }
+            // Without a name above it, a field has its own place only
+            let _ = plain_input(mut rt, mut ctx, win, kind, "", "Species", "Species", "", dt)
+            ctx_resolve_native_text_layout(mut ctx)
+            assert(ctx.native_text_fields[0].touch_above == 0.0)
             // Another placeholder than the name doesn't say the name
             assert(plain_input(mut rt, mut ctx, win, kind, "", "Species", "Boston fern", "", dt).2 == 7u64)
             // The section's title may say it already, and an input can do without

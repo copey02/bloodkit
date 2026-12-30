@@ -1053,8 +1053,9 @@ typedef struct {
     uint32_t edit_rev;        // latest native edit revision observed by app (0 = none/legacy)
     uint32_t marks_off;       // words to show in the tint colour, one on a line
     uint32_t marks_len;
+    float touch_above;        // iOS: points above the field that are for it too, as its name in a form row
 } BkNativeTextField;
-_Static_assert(sizeof(BkNativeTextField) == 172, "BkNativeTextField must be 172 bytes");
+_Static_assert(sizeof(BkNativeTextField) == 176, "BkNativeTextField must be 176 bytes");
 
 // Poll flag bit packing: bits 0..7 are status flags; bits 8..31 carry the 24-bit monotonic native edit_rev.
 enum {

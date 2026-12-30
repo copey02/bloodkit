@@ -69,6 +69,7 @@ List only what is merged on main. Take the entry from the pull request's title.
   way up, and with Reduce Transparency there is no glass.
 - 2026-12-29: Make the Mac's search field narrower, down to 170 points, before the page's buttons go into the overflow menu.
 - 2026-12-29: Name the fields of an iOS form above what is typed in them, as the text would otherwise hide what a field is for.
+  A tap on the name goes to its field.
 - 2026-12-29: Give all example apps and core recipes real content, and make new apps from the starter recipe's own manifest.
 
 ### Performance

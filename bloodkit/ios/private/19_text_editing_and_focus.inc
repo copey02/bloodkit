@@ -381,6 +381,7 @@ static NSString *bk_slice_nsstring(const uint8_t *strings, size_t stringsLen, ui
             const BkTextOccluder *fOccs = (occluders && f->occ_count > 0 && (size_t)f->occ_off + f->occ_count <= occCount)
                 ? (occluders + f->occ_off) : NULL;
             [entry.wrapper applyOccluders:fOccs count:fOccs ? f->occ_count : 0u origin:snappedVis.origin scale:scale];
+            entry.wrapper.bkTouchAbove = f->touch_above;
             // Last, when the field is in its place: UIKit gives the cursor back here to a field that lost it, and
             // scrolls to where the field is then.
             entry.wrapper.userInteractionEnabled = !wantDisabled;

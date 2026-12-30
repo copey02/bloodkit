@@ -402,6 +402,8 @@ extern void bk_ios_track_paste_temp_dir(NSString *dir);
     CAGradientLayer *_gradientMaskLayer;
 }
 @property (nonatomic, assign) BOOL bkPassThroughEmpty;
+/// Points above it that are for its field too: a form row has the field's name there.
+@property (nonatomic, assign) CGFloat bkTouchAbove;
 - (void)applyOccluders:(const BkTextOccluder *)occs count:(uint32_t)count origin:(CGPoint)origin scale:(CGFloat)scale;
 - (BOOL)pointIsOccludedInWrapper:(CGPoint)pt;
 @end
@@ -434,8 +436,12 @@ extern void bk_ios_track_paste_temp_dir(NSString *dir);
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (!self.userInteractionEnabled || self.hidden || self.alpha < 0.01) return nil;
-    if (!CGRectContainsPoint(self.bounds, point)) return nil;
+    CGRect reach = self.bounds;
+    reach.origin.y -= _bkTouchAbove;
+    reach.size.height += _bkTouchAbove;
+    if (!CGRectContainsPoint(reach, point)) return nil;
     if ([self pointIsOccludedInWrapper:point]) return nil;
+    point.y = fmax(point.y, CGRectGetMinY(self.bounds));
     UIView *hit = [super hitTest:point withEvent:event];
     if (_bkPassThroughEmpty && hit == self) return nil;
     return hit;
