@@ -634,11 +634,16 @@ priv fn kept_top_row(rt: UiWindowRuntime, sc: u64, y: f64) -> Vec<str> {
 
 priv fn kept_number(s: str) -> u64 { try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 } }
 
-/// Sends a page to the row that was at the top of its screen (`kept_top_row`), once that list is drawn and has the row.
-priv fn kept_go_to_row(mut rt: UiWindowRuntime, e: DevKept) -> bool {
+/// For how many frames a page waits for the row that was at the top of its screen.
+priv const KEPT_ROW_FRAMES: u64 = 10u64
+
+/// Sends a page to the row that was at the top of its screen (`kept_top_row`), once that list is drawn and has the row. A list
+/// that comes below another one has no rows in the first frames, so nobody knows yet that they differ in height. By `at_last`
+/// that no longer matters.
+priv fn kept_go_to_row(mut rt: UiWindowRuntime, e: DevKept, at_last: bool) -> bool {
     if e.ids.len() != 3u64 { return false }
     for i in 0..rt.shown_rows.len() {
-        if rt.shown_rows[i].block_id != e.ids[0] || !rt.shown_rows[i].varies { continue }
+        if rt.shown_rows[i].block_id != e.ids[0] || !(rt.shown_rows[i].varies || at_last) { continue }
         let left = kept_number(e.ids[1])
         for n in rt.shown_rows[i].counts {
             if left < n {
@@ -652,8 +657,24 @@ priv fn kept_go_to_row(mut rt: UiWindowRuntime, e: DevKept) -> bool {
     false
 }
 
+/// What `kept_seek_row` found out about the row of an entry
+priv const KEPT_ROW_NONE: u32 = 0u32 // there is none to go to: the offset has to do
+priv const KEPT_ROW_WENT: u32 = 1u32
+priv const KEPT_ROW_LATER: u32 = 2u32 // it may be there in the next frame
+
+/// Goes to the row of an entry that names one, or asks for another frame to find it in. The frames are counted in `text`,
+/// which a scroll entry has no other use for.
+priv fn kept_seek_row(mut rt: UiWindowRuntime, mut e: DevKept) -> u32 {
+    if e.ids.len() != 3u64 { return KEPT_ROW_NONE }
+    let frames = kept_number(e.text) + 1u64
+    if kept_go_to_row(mut rt, e, frames == KEPT_ROW_FRAMES) { return KEPT_ROW_WENT }
+    if frames > KEPT_ROW_FRAMES { return KEPT_ROW_NONE }
+    e.text = "${frames}"
+    if frames < KEPT_ROW_FRAMES { KEPT_ROW_LATER } else { KEPT_ROW_NONE }
+}
+
 /// Moves a list that stands at the top although it was further down: on the iPhone after its first frame, and on
-/// both when it was still empty then, as soon as it is long enough.
+/// both when it was still empty then, as soon as it is long enough. A page goes to its row from there, once that is known.
 priv fn kept_scroll_on(mut rt: UiWindowRuntime) {
     let mac = rt.platform == PLATFORM_MACOS
     let rest: Vec<DevKept> = Vec.new()
@@ -661,23 +682,26 @@ priv fn kept_scroll_on(mut rt: UiWindowRuntime) {
         let e = rt.dev.waiting[i].clone()
         if !e.key.starts_with("scroll ") { rest.push(move e); continue }
         let k = rt_ensure_scroll(mut rt, e.key[7u64..e.key.len()].clone())
-        if mac {
-            if !rt.scrolls[k].mac_y.hosted { rest.push(move e); continue }
-            if kept_go_to_row(mut rt, e) { rt.needs_settle = true; continue }
-            if (rt.scrolls[k].mac_y.offset_f64 - e.y).abs() < 1.0 { continue }
-            if rt.scrolls[k].mac_y.max_offset_f64 < e.y - 1.0 { rest.push(move e); continue }
-            rt.scrolls[k].mac_y.pending_offset = e.y
-            rt.scrolls[k].mac_y.pending_set = true
-        } else {
-            if !rt.scrolls[k].ios_y.hosted { rest.push(move e); continue }
-            if kept_go_to_row(mut rt, e) { rt.needs_settle = true; continue }
-            if (rt.scrolls[k].ios_y.offset_y_f64 - e.y).abs() < 1.0 { continue }
-            if rt.scrolls[k].ios_y.max_scroll.to_f64() < e.y - 1.0 { rest.push(move e); continue }
-            rt.scrolls[k].ios_y.pending_offset_x = e.x
-            rt.scrolls[k].ios_y.pending_offset_y = e.y
-            rt.scrolls[k].ios_y.pending_set_offset = true
+        if !(if mac { rt.scrolls[k].mac_y.hosted } else { rt.scrolls[k].ios_y.hosted }) { rest.push(move e); continue }
+        let row = kept_seek_row(mut rt, mut e)
+        if row != KEPT_ROW_NONE { rt.needs_settle = true }
+        if row == KEPT_ROW_WENT { continue }
+        let offset = if mac { rt.scrolls[k].mac_y.offset_f64 } else { rt.scrolls[k].ios_y.offset_y_f64 }
+        let max = if mac { rt.scrolls[k].mac_y.max_offset_f64 } else { rt.scrolls[k].ios_y.max_scroll.to_f64() }
+        let there = (offset - e.y).abs() < 1.0
+        let short = max < e.y - 1.0
+        if !there && !short {
+            if mac {
+                rt.scrolls[k].mac_y.pending_offset = e.y
+                rt.scrolls[k].mac_y.pending_set = true
+            } else {
+                rt.scrolls[k].ios_y.pending_offset_x = e.x
+                rt.scrolls[k].ios_y.pending_offset_y = e.y
+                rt.scrolls[k].ios_y.pending_set_offset = true
+            }
+            rt.needs_settle = true
         }
-        rt.needs_settle = true
+        if row == KEPT_ROW_LATER || (short && !there) { rest.push(move e) }
     }
     rt.dev.waiting = move rest
 }
@@ -722,7 +746,9 @@ pub fn kept_window(mut rt: UiWindowRuntime, plan: UiPlan) {
     let waiting = DevKept.new("waiting")
     for i in 0..rt.dev.waiting.len() {
         waiting.ids.push(rt.dev.waiting[i].key.clone())
-        kept_put(mut rt.dev.kept, rt.dev.waiting[i].clone())
+        let e = rt.dev.waiting[i].clone()
+        if e.key.starts_with("scroll ") { e.text = "" } // the next launch counts its own frames
+        kept_put(mut rt.dev.kept, move e)
     }
     kept_put(mut rt.dev.kept, move waiting)
 }

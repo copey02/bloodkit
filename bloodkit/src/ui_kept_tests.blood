@@ -313,3 +313,87 @@ test "R4P3 kept: a draft ends when the app sets the value, the choice is gone, t
         assert(quick.win_state.title == "" && quick.win_state.tab == "list")
     }
 }
+
+/// A window that comes back to row 120 of the list "more", 9 points past its top, as `kept_top_row` wrote it down.
+priv fn kept_test_row_window(platform: u32) -> UiWindowRuntime needs { BkHost } {
+    let rt = UiWindowRuntime.new("Kept", "dev.bloodkit.kept.rows")
+    rt.platform = platform
+    let e = DevKept.new("scroll blocks::page0")
+    e.y = 9000.0
+    e.ids = ["blocks::page0::more", "120", "9"]
+    rt.dev.kept = [move e]
+    kept_start(mut rt)
+    let k = rt_ensure_scroll(mut rt, "blocks::page0")
+    rt.scrolls[k].mac_y.hosted = platform == PLATFORM_MACOS
+    rt.scrolls[k].mac_y.max_offset_f64 = 20000.0
+    rt.scrolls[k].ios_y.hosted = platform == PLATFORM_IOS
+    rt.scrolls[k].ios_y.max_scroll = 20000.0
+    let counts: Vec<u64> = [300u64]
+    rt.shown_rows.push(UiShownRows {
+        list: "more", block_id: "blocks::page0::more", sc: k, top: 4000.0, list_top: 4000.0, view_h: 700.0, pad: 8.0, row_h: 52.0,
+        places: Vec.new(), counts: move counts, varies: false, cols: 0u64, tile_h: 0.0, is_wide: false,
+    })
+    rt
+}
+
+/// A frame of it: whether it asks for another one
+priv fn kept_test_row_frame(mut rt: UiWindowRuntime) -> bool {
+    rt.needs_settle = false
+    kept_scroll_on(mut rt)
+    rt.needs_settle
+}
+
+test "R5W14 kept: a page waits for a list below another one until its rows are known to differ in height" {
+    provide { BkHost } {
+        for platform in [PLATFORM_MACOS, PLATFORM_IOS] {
+            let rt = kept_test_row_window(platform)
+            let k = rt_ensure_scroll(mut rt, "blocks::page0")
+            for frame in 0..3 {
+                assert(kept_test_row_frame(mut rt))
+                assert(rt.dev.waiting.len() == 1u64 && rt.goals.len() == 0u64)
+                // The iPhone goes to the offset at once, so that the rows there are the first to be built
+                if platform == PLATFORM_IOS && frame == 0 {
+                    assert(rt.scrolls[k].ios_y.pending_set_offset && rt.scrolls[k].ios_y.pending_offset_y == 9000.0)
+                    rt.scrolls[k].ios_y.offset_y_f64 = 9000.0
+                    rt.scrolls[k].ios_y.pending_set_offset = false
+                }
+            }
+            // What is stored in the meantime is the row, and no count of frames
+            kept_window(mut rt, UiPlan.new())
+            let stored = rt.dev.kept[kept_find(rt.dev.kept, "scroll blocks::page0").to_u64()].clone()
+            assert(stored.ids == ["blocks::page0::more", "120", "9"] && stored.text == "")
+            rt.shown_rows[0].varies = true
+            assert(kept_test_row_frame(mut rt))
+            assert(rt.dev.waiting.len() == 0u64 && rt.goals.len() == 1u64)
+            assert(rt.goals[0].list == "more" && rt.goals[0].index == 120u64 && rt.goals[0].by == 9.0 && rt.goals[0].flags == UI_GOAL_TOP)
+            assert(!kept_test_row_frame(mut rt) && rt.goals.len() == 1u64)
+        }
+    }
+}
+
+test "R5W14 kept: a page doesn't wait for a row for ever, and then sleeps" {
+    provide { BkHost } {
+        // The rows are all as high now: it goes to the row by the usual height
+        let same = kept_test_row_window(PLATFORM_MACOS)
+        let frames: u64 = 0u64
+        while kept_test_row_frame(mut same) && frames < 50u64 { frames = frames + 1u64 }
+        assert(frames == KEPT_ROW_FRAMES && same.dev.waiting.len() == 0u64 && same.goals.len() == 1u64)
+        // The list is gone from the page: it stays at the offset
+        let gone = kept_test_row_window(PLATFORM_MACOS)
+        gone.shown_rows = Vec.new()
+        frames = 0u64
+        while kept_test_row_frame(mut gone) && frames < 50u64 { frames = frames + 1u64 }
+        assert(frames == KEPT_ROW_FRAMES - 1u64 && gone.dev.waiting.len() == 0u64 && gone.goals.len() == 0u64)
+        // The app still reads its data: the page goes on waiting without a frame of its own, until the rows are there
+        let loads = kept_test_row_window(PLATFORM_MACOS)
+        let k = rt_ensure_scroll(mut loads, "blocks::page0")
+        loads.shown_rows[0].counts = [0u64]
+        loads.scrolls[k].mac_y.offset_f64 = 0.0
+        loads.scrolls[k].mac_y.max_offset_f64 = 0.0
+        for _ in 0..KEPT_ROW_FRAMES { let _ = kept_test_row_frame(mut loads) }
+        assert(!kept_test_row_frame(mut loads) && loads.dev.waiting.len() == 1u64)
+        loads.shown_rows[0].counts = [300u64]
+        loads.shown_rows[0].varies = true
+        assert(kept_test_row_frame(mut loads) && loads.goals.len() == 1u64 && loads.dev.waiting.len() == 0u64)
+    }
+}
