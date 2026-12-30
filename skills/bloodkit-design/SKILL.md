@@ -106,9 +106,8 @@ These stay in place while the page scrolls. Most pages need none, and one rarely
 ./bin/bk look mac --record --act 'click "Toggle Inspector"'   # every frame of what that moves, in one picture
 ./bin/bk look ios             # iPhone and iPhone Duo: light, dark and the largest text
 ./bin/bk preview <scene>      # in a clone of BloodKit: how one component looks, in under two seconds. --list names them
-./bin/bk audit --craft --beauty      # what Apple's apps keep to: bars, buttons, sections, empty pages, contrast. Fix every fault
-./bin/bk audit --stress       # cut-off, overlapping, unnamed, tiny or pale parts, also right to left and with long words
-./bin/bk scorecard            # grades the whole app out of 100, 20 of them for how it looks
+./bin/bk audit --stress       # cut-off, overlapping, unnamed, tiny or pale parts and blank pages, also right to left and with long words
+./bin/bk scorecard            # grades how the whole app is built, out of 100. Not how it looks
 ```
 
 Open the pictures and judge them; a clean audit is not a good design. Use realistic content, long names included, and look at the empty

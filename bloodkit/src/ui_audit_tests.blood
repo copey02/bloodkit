@@ -255,3 +255,145 @@ test "audit: SF advance table matches native CoreText within 2 percent" {
         window_destroy(win)
     }
 }
+
+priv fn blank_draw(mut data: u32, mut win: bool, mut app: App<str>) {
+    app.title("Garden")
+    app.destination("plants", "Plants", "leaf.fill") { d =>
+        d.collection("plants", 1u64) { c => c.rows { r => r.id("fern"); r.title("Fern"); r.on_tap("fern") } }
+        // Details that say nothing get BloodKit's own words
+        d.detail("plant", "Fern") { p => }
+    }
+    app.destination("tools", "Tools", "wrench.fill") { d => if win { d.empty_state_plain("wrench.fill", "No Tools", "Tools you add appear here.") } }
+}
+priv fn blank_data() -> u32 { 0u32 }
+priv fn blank_nothing() -> bool { false }
+priv fn blank_words() -> bool { true }
+priv fn blank_on(mut data: u32, mut win: bool, move msg: str, mut fx: Effects<str>) {}
+
+/// The blank pages of a report, which has to be one fault for all sizes.
+priv fn blank_pages(r: UiAuditReport) -> str {
+    let out = ""
+    for f in r.findings { if f.rule == AUDIT_BLANK { assert(f.severity == "error" && f.profiles == 28u64); out = "${out}${f.page} " } }
+    out
+}
+
+test "audit: a page with nothing on it is found by both engines, and one that says so isn't" {
+    provide { BkHost, BkDbHost, std.sys.SystemEnv } {
+        let vm = ui_audit_app_vm<u32, bool, str>(blank_data, blank_nothing, { d, w, a => blank_draw(mut d, mut w, mut a) }, { d, w, move m, fx => blank_on(mut d, mut w, move m, mut fx) })
+        assert(blank_pages(vm) == "tools ")
+        let native = ui_audit_app<u32, bool, str>(blank_data, blank_nothing, { d, w, a => blank_draw(mut d, mut w, mut a) }, { d, w, move m, fx => blank_on(mut d, mut w, move m, mut fx) })
+        assert(blank_pages(native) == "tools ")
+        let said = ui_audit_app_vm<u32, bool, str>(blank_data, blank_words, { d, w, a => blank_draw(mut d, mut w, mut a) }, { d, w, move m, fx => blank_on(mut d, mut w, move m, mut fx) })
+        assert(blank_pages(said) == "")
+    }
+}
+
+/// A list with its details beside it. On the page the words are black, in the details as pale as `ink`.
+priv fn inspector_draw(mut app: App<str>, ink: Color) {
+    app.title("Garden")
+    app.destination("plants", "Plants", "leaf.fill") { d =>
+        d.keep_detail()
+        d.collection("plants", 1u64) { c => c.rows { r => r.id("fern"); r.title("Fern") } }
+        d.detail("plant", "Fern") { p => p.form { f => f.section("Light") { s => s.canvas("light", 60.0, "Light by day") { cv => cv.text("Half shade", 10.0, 10.0, 13.0, 400u32, .Custom(ink)) } } } }
+    }
+}
+
+test "audit: a Mac's details are drawn in the inspector, and what is wrong there is found" {
+    provide { BkHost } {
+        host_tiled_scroll_set_enabled(false)
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("Audit", 402.0, 874.0)))
+        for ink in [Color.rgb(0.0, 0.0, 0.0), Color.rgb(0.8, 0.8, 0.8)] {
+            let out = UiAuditReport.new()
+            for p in ui_audit_profiles() {
+                if p.name != "mac-wide/light" { continue }
+                let app = App.new<str>(ui_audit_inputs(p))
+                inspector_draw(mut app, ink)
+                let widths: Vec<UiCanvasWidth> = Vec.new()
+                ui_audit_plan(mut host, p, app.plan, mut widths, mut out)
+                // The canvas is as wide as a row of the inspector
+                assert(widths.len() > 0u64 && widths[widths.len() - 1u64].w > 180.0 && widths[widths.len() - 1u64].w < 290.0)
+            }
+            assert(out.frames == 2u64)
+            assert(out.errors() == (if ink.r > 0.5 { 1u64 } else { 0u64 }))
+            for f in out.findings { assert(f.rule == AUDIT_CONTRAST && f.page.contains("plant") && f.x > 900.0) }
+        }
+        window_destroy(host.win)
+    }
+}
+
+priv fn glass_ctx(light: bool) -> RenderContext {
+    for p in ui_audit_profiles() { if p.name == (if light { "mac-wide/light" } else { "mac-wide/dark" }) { return audit_pure_begin(p, 800.0, 600.0) } }
+    RenderContext.new(0u64)
+}
+
+@tag("vm")
+test "audit: text on glass is measured, and on a picture it isn't" {
+    for (light, ink, faults, notes) in [
+        // Bright glass over white, dark glass over black
+        (true, Color.white(1.0), 1u64, 0u64), (true, Color.black(1.0), 0u64, 0u64), (true, Color.rgb(0.52, 0.52, 0.52), 0u64, 1u64),
+        (false, Color.black(1.0), 1u64, 0u64), (false, Color.white(1.0), 0u64, 0u64),
+    ] {
+        for kind in 0..2u64 {
+            let ctx = glass_ctx(light)
+            let r = Rect.new(100.0, 100.0, 300.0, 60.0)
+            if kind == 0u64 { ctx_add_liquid_glass(mut ctx, LAYER_BASE_CHROME, r, 16.0, Color.clear(), 1.0, false) } else { ctx_add_apple_material(mut ctx, LAYER_BASE_CHROME, r, 16.0, 0u32) }
+            let pure = audit_pure_new()
+            provide { UiHost.Sf } { audit_pure_put(mut ctx, mut pure, "Half shade", 120.0, 120.0, 13.0, 400u32, ink, .None) }
+            let out = UiAuditReport.new()
+            audit_rules(ctx, pure.runs, false, Rect.new(0.0, 0.0, 800.0, 600.0), mut out)
+            assert(out.errors() == faults && out.findings.len() - out.errors() == notes)
+        }
+    }
+    // Vibrant ink is taken from bright glass and added to dark glass, so white can be read on either. The other way round it
+    // disappears.
+    for (light, vibrancy, faults) in [
+        (true, VIBRANCY_PLUS_DARKER, 0u64), (true, VIBRANCY_PLUS_LIGHTER, 1u64), (false, VIBRANCY_PLUS_LIGHTER, 0u64), (false, VIBRANCY_PLUS_DARKER, 1u64),
+    ] {
+        let ctx = glass_ctx(light)
+        ctx_add_liquid_glass(mut ctx, LAYER_BASE_CHROME, Rect.new(100.0, 100.0, 300.0, 60.0), 16.0, Color.clear(), 1.0, false)
+        let g = GlyphInstance.zero()
+        g.rect = Vec4 { x: 120.0 * ctx.scale, y: 120.0 * ctx.scale, z: 18.0 * ctx.scale, w: 18.0 * ctx.scale }
+        let ink = glass_ink(light)
+        g.color = Vec4 { x: ink.r, y: ink.g, z: ink.b, w: ink.a }
+        g.flags.z = vibrancy.to_f32()
+        ctx.glyph_layers[LAYER_BASE_CHROME.to_u64()].push(g)
+        let runs = audit_runs(ctx)
+        assert(runs.len() == 1u64 && runs[0].vibrancy == vibrancy)
+        let out = UiAuditReport.new()
+        audit_rules(ctx, runs, false, Rect.new(0.0, 0.0, 800.0, 600.0), mut out)
+        assert(out.errors() == faults)
+    }
+    // White on the box that waits for a picture, and on the picture itself
+    for picture in [false, true] {
+        let ctx = glass_ctx(true)
+        let r = Rect.new(100.0, 100.0, 300.0, 60.0)
+        ctx_add_card(mut ctx, LAYER_BASE_CHROME, r, 12.0, 0.0, 0.0, 0.0, 0.0, Color.rgb(0.9, 0.9, 0.9), 0.0, false)
+        if !picture { ctx.card_layers[LAYER_BASE_CHROME.to_u64()][0].params2.x = 0.0 }
+        let pure = audit_pure_new()
+        provide { UiHost.Sf } { audit_pure_put(mut ctx, mut pure, "Half shade", 120.0, 120.0, 13.0, 400u32, Color.white(1.0), .None) }
+        let out = UiAuditReport.new()
+        audit_rules(ctx, pure.runs, false, Rect.new(0.0, 0.0, 800.0, 600.0), mut out)
+        assert(out.has(AUDIT_CONTRAST) == !picture)
+    }
+}
+
+@tag("vm")
+test "audit: frosted glass keeps the colour below it, under its tint" {
+    for light in [true, false] {
+        let ctx = glass_ctx(light)
+        let r = Rect.new(100.0, 100.0, 300.0, 60.0)
+        let below = Color.rgb(0.5, 0.4, 0.4)
+        ctx_add_frosted_glass(mut ctx, LAYER_GLASS_CHROME, r, 16.0, Color.clear(), 6.0, 1.0)
+        ctx_add_frosted_glass(mut ctx, LAYER_GLASS_CHROME, r, 16.0, Color.clear(), 6.0, 0.0)
+        ctx_add_frosted_glass(mut ctx, LAYER_GLASS_CHROME, r, 16.0, Color.white(0.5), 6.0, 1.0)
+        ctx_add_liquid_glass(mut ctx, LAYER_GLASS_CHROME, r, 16.0, Color.clear(), 1.0, false)
+        let glass = ctx.ui_layers[LAYER_GLASS_CHROME.to_u64()].clone()
+        let plain = audit_glass(ctx, glass[0], below)
+        assert((plain.r - 0.5).abs() < 0.001 && (plain.g - 0.4).abs() < 0.001 && (plain.b - 0.4).abs() < 0.001)
+        let grey = audit_glass(ctx, glass[1], below)
+        assert((grey.r - 0.4213).abs() < 0.001 && (grey.b - 0.4213).abs() < 0.001)
+        assert((audit_glass(ctx, glass[2], below).r - 0.75).abs() < 0.001)
+        // Liquid Glass is brighter than what it lies on
+        assert(audit_glass(ctx, glass[3], below).r > 0.53)
+    }
+}

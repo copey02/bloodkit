@@ -3,7 +3,6 @@
 #   - 13-language highlighter, find and selection on a 10,000-line file
 #   - Derived<K, V> and Db.table_rev, which runs no SQL
 #   - ThumbHash, inline form errors, the undo pill, sheets, zoom sources
-#   - the craft audit: every planted fault is found, and the recipes and examples have none
 #   - the four recipes whose bugs R3-45 found
 # Timings are measured first, with nothing beside them.
 set -euo pipefail
@@ -33,32 +32,6 @@ cp -R "$ROOT/examples/notes" "$ROOT/examples/log" "$APPS/examples/"
     for r in $RECIPES; do printf ', "recipes/%s"' "$r"; done
     printf ']\n}\n'
 } > "$APPS/workspace.blood"
-
-# craft_test <app folder>: adds a test that runs the craft audit on the whole app.
-craft_test() {
-    local name
-    name="$(sed -n 's/^namespace[[:space:]]*//p' "$1/src/state.blood" | head -n 1)"
-    cat > "$1/src/r3p5_craft_tests.blood" <<EOF
-namespace $name
-
-@tag("vm")
-test "R3P5 craft audit" {
-    let report = bloodkit.ui_audit_craft_app<Data, Win, Msg>(
-        init_data,
-        init_win,
-        { d, w, a => draw(mut d, mut w, mut a) },
-        { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }
-    )
-    let found = ""
-    for f in report.findings { if f.severity == "error" { found = "\${found}\${f.rule} on \${f.page}: \${f.detail}; " } }
-    assert(found == "")
-    assert(report.frames > 0u64)
-}
-EOF
-}
-for r in $RECIPES; do craft_test "$APPS/recipes/$r"; done
-craft_test "$APPS/examples/notes"
-craft_test "$APPS/examples/log"
 
 cat > "$APPS/recipes/keyed-store/src/r3p5_tests.blood" <<'EOF'
 namespace recipe_keyed_store
@@ -160,12 +133,11 @@ import re, sys
 m = {k: float(v) for k, v in re.findall(r'(\w+)=([-+0-9.e]+)', open(sys.argv[1]).read())}
 most = dict(hl_edit1_ms=0.1, hl_block_open_ms=0.5, hl_block_close_ms=0.5, sel_drag_ms=0.05, eol_jumps=0,
             derived_hit_ms=0.1, notes_100k_hit_ms=0.1, thumbhash_decode_ms=0.2)
-exact = dict(hl_golden_langs=13, derived_misses=1, derived_hits=100, craft_rules=11)
+exact = dict(hl_golden_langs=13, derived_misses=1, derived_hits=100)
 least = dict(hl_block_lines=500, table_rev_write_kinds=5)
 bad = [f"{k}: {m.get(k)} is over {v}" for k, v in most.items() if m.get(k, 1e9) > v]
 bad += [f"{k}: {m.get(k)} is not {v}" for k, v in exact.items() if m.get(k) != v]
 bad += [f"{k}: {m.get(k)} is under {v}" for k, v in least.items() if m.get(k, -1) < v]
-if m.get("craft_planted", 0) < 1 or m.get("craft_found") != m.get("craft_planted"): bad.append("craft faults were missed")
 for b in bad: print("      " + b)
 if bad: sys.exit(1)
 print("ok    targets: " + ", ".join(f"{k} {m[k]:g} <= {v:g}" for k, v in most.items()))
@@ -236,13 +208,13 @@ CEOF
 vm() {
     local out k
     cd "$ROOT" || return 1
-    for k in "R3P5 craft:" "R3P5 thumbhash:" "R3P5 validation" "R3P5 sheet"; do
+    for k in "R3P5 thumbhash:" "R3P5 validation" "R3P5 sheet"; do
         out="$("$BLOOD" test bloodkit -k "$k" --engine vm 2>&1)" || { echo "$out"; return 1; }
         echo "$k $(echo "$out" | tail -n 1)"
     done
 }
 
-# Each app's own tests, those added above, and the craft audit.
+# Each recipe's own tests and those added above.
 apps() {
     local out r
     export BLOOD_CACHE_DIR="$BLOOD_CACHE_DIR/apps"
@@ -251,10 +223,6 @@ apps() {
         out="$("$BLOOD" test "recipes/$r" --engine vm 2>&1)" || { echo "$out"; return 1; }
         echo "$r $(echo "$out" | tail -n 1)"
         /usr/bin/python3 -B "$ROOT/scripts/bk_lint.py" --strict "recipes/$r" || return 1
-    done
-    for r in notes log; do
-        out="$("$BLOOD" test "examples/$r" -k "R3P5 craft audit" --engine vm 2>&1)" || { echo "$out"; return 1; }
-        echo "$r $(echo "$out" | tail -n 1)"
     done
 }
 
@@ -267,7 +235,7 @@ BAD=""
 wait "$NATIVE" && ok "native code compiles without a warning on macOS, iOS and the simulator" || BAD="$BAD native"
 wait "$NO_SQL" && ok "Db.table_rev runs no SQL: $(cat "$TMP/no_sql.log")" || BAD="$BAD no_sql"
 wait "$VM" && ok "pure tests in the VM" || BAD="$BAD vm"
-wait "$APPS_PID" && ok "recipes, Notes and Log: their tests, the four fixed bugs, and 0 craft errors" || BAD="$BAD apps"
+wait "$APPS_PID" && ok "recipes: their tests and the four fixed bugs" || BAD="$BAD apps"
 if [ -n "$BAD" ]; then for b in $BAD; do echo "-- $b"; cat "$TMP/$b.log"; done; fail "$BAD"; fi
 cat "$TMP/vm.log" "$TMP/apps.log"
 
