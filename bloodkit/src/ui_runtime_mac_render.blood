@@ -2213,14 +2213,24 @@ priv fn ui_page_titles(page: UiPagePlan) -> (str, str) { (page.title.clone(), pa
 /// Whether a page scrolls under the window's glass toolbar, as in AppKit. Lists have headings that rest below it, and tiles.
 priv fn ui_mac_goes_under_bar(page: UiPagePlan) -> bool { page.blocks.len() == 1u64 && page.blocks[0].kind == UI_BLOCK_FORM }
 
-/// The page's own buttons and search field in the window's toolbar.
-priv fn ui_mac_page_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, has_tint: bool, tint: Color) needs { BkHost } {
+/// How wide the search field is in the toolbar over a page of `pane_w`. AppKit gives it all it asks for and puts the buttons that
+/// don't fit then into a menu, so in a narrow window it asks for less, and keeps the page's buttons in sight. Below 160 pt AppKit
+/// would show a magnifying glass alone, in all the room of the field.
+priv fn ui_mac_search_w(page: UiPagePlan, pane_w: f32) -> f32 {
+    // The title, the inspector's button and the room around them. In steps, as each new width lays out the whole toolbar
+    let left = pane_w - 236.0
+    for item in page.toolbar { left -= if item.symbol.len() == 0u64 { 24.0 + 7.0 * item.label.len().to_f32() } else if item.is_menu { 60.0 } else { 46.0 } }
+    fmin_f32(fmax_f32((left / 10.0).floor() * 10.0, 160.0), 210.0)
+}
+
+/// The page's own buttons and search field in the window's toolbar. `pane_w` is the width of the page below.
+priv fn ui_mac_page_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, page: UiPagePlan, has_tint: bool, tint: Color, pane_w: f32 = 1000.0) needs { BkHost } {
     if ui_mac_toolbar_tabs(mut rt, ctx, mut tb, page, false) && page.toolbar.len() > 0u64 { mac_toolbar_space(mut tb) }
     ui_mac_toolbar_items(mut rt, ctx, mut tb, page, false, has_tint, tint)
     if page.has_search {
         let q = page.search_query.clone()
         let srev = if page.search_rev != 0u32 { page.search_rev } else { rt.search_rev }
-        if mac_toolbar_search_rev(mut tb, ctx, "__bk_ui_search", page.search_placeholder, mut q, 210.0, false, mut srev) {
+        if mac_toolbar_search_rev(mut tb, ctx, "__bk_ui_search", page.search_placeholder, mut q, ui_mac_search_w(page, pane_w), false, mut srev) {
             rt.search_rev = srev
             rt.next_search_changed = true
             rt.next_search_text = q
@@ -2623,9 +2633,9 @@ pub fn ui_render_mac(
     }
     mac_toolbar_flexible_space(mut tb)
     if pushed > 0u64 {
-        ui_mac_page_toolbar(mut rt, ctx, mut tb, plan.destinations[active_di.to_u64()].pushed_pages[pushed - 1u64], plan.has_tint, plan.tint)
+        ui_mac_page_toolbar(mut rt, ctx, mut tb, plan.destinations[active_di.to_u64()].pushed_pages[pushed - 1u64], plan.has_tint, plan.tint, lay.content.w)
     } else if active_di >= 0i64 {
-        ui_mac_page_toolbar(mut rt, ctx, mut tb, plan.destinations[active_di.to_u64()].root_page, plan.has_tint, plan.tint)
+        ui_mac_page_toolbar(mut rt, ctx, mut tb, plan.destinations[active_di.to_u64()].root_page, plan.has_tint, plan.tint, lay.content.w)
     }
     if want_inspector {
         mac_toolbar_inspector_separator(mut tb)
