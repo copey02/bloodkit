@@ -1,0 +1,68 @@
+/// The Mac's way in, in place of the one that scripts/gen-entry.sh writes. The declarative API has no popover, so the scene
+/// `popover` draws its window itself, as an app of docs/LOW_LEVEL_API.md does. All other scenes are the app of draw.blood.
+namespace gallery
+
+/// `shown` is false in the first frame: AppKit opens no popover at a window that isn't on screen yet, and doesn't try again.
+struct Popover { shown: bool, open: bool, downloaded: bool, live: bool }
+
+priv fn is_popover() -> bool needs { std.sys.Env } { (std.sys.Env.var("BK_LOOK_SCENE") ?? "") == "popover" }
+
+priv fn popover_tick(mut p: Popover, mut app: bloodkit.AppController, evs: Vec<bloodkit.Event>) needs { bloodkit.BkHost } {
+    for ev in evs { if ev.kind == bloodkit.EV_CLOSE_REQUESTED { app.running = false } }
+    if evs.len() == 0u64 && !app.needs_redraw { return }
+    app.needs_redraw = !p.shown
+    bloodkit.window_sync_size(mut app.win)
+    let prefs = bloodkit.host_get_prefs(app.win.handle)
+    bloodkit.ctx_begin_frame(mut app.ctx, app.win.handle, app.win.width_pt, app.win.height_pt, app.win.scale, prefs.is_dark == 0u32, 0.0, prefs)
+    let bg = app.ctx.palette.canvas_bg
+    bloodkit.ctx_set_backdrop(mut app.ctx, 0.0, 0.0, bg, bg, bg)
+    let ink = app.ctx.palette.text_primary
+    let soft = app.ctx.palette.text_secondary
+    let base = bloodkit.LAYER_BASE_CHROME
+    let _ = bloodkit.ctx_add_text(mut app.ctx, base, "Songs", 40.0, 72.0, 22.0, 700u32, false, ink, 0u32)
+    let filter = bloodkit.Rect.new(40.0, 112.0, 90.0, 24.0)
+    bloodkit.mac_push_button(mut app.ctx, "filter", filter, "Filter", "line.3.horizontal.decrease", .Bordered, false)
+    for i in 0..8u64 {
+        let y = 152.0 + i.to_f32() * 44.0
+        let _ = bloodkit.ctx_add_text(mut app.ctx, base, TITLES[i], 40.0, y, 13.0, 500u32, false, ink, 0u32)
+        let _ = bloodkit.ctx_add_text(mut app.ctx, base, ARTISTS[i % 3u64], 40.0, y + 17.0, 11.0, 400u32, false, soft, 0u32)
+    }
+    if p.shown && bloodkit.mac_popover_begin(mut app.ctx, "filters", filter, 260.0, 132.0, bloodkit.POPOVER_EDGE_MAX_X, false, mut p.open) {
+        let _ = bloodkit.ctx_add_text(mut app.ctx, base, "Show Only", 20.0, 18.0, 13.0, 600u32, false, ink, 0u32)
+        let _ = bloodkit.ctx_add_text(mut app.ctx, base, "Downloaded", 20.0, 52.0, 13.0, 400u32, false, ink, 0u32)
+        let _ = bloodkit.mac_switch_hosted(mut app.ctx, "downloaded", "Downloaded", bloodkit.Rect.new(204.0, 52.0, 36.0, 16.0), mut p.downloaded, false)
+        let _ = bloodkit.ctx_add_text(mut app.ctx, base, "Live Recordings", 20.0, 86.0, 13.0, 400u32, false, ink, 0u32)
+        let _ = bloodkit.mac_switch_hosted(mut app.ctx, "live", "Live Recordings", bloodkit.Rect.new(204.0, 86.0, 36.0, 16.0), mut p.live, false)
+        bloodkit.mac_popover_end(mut app.ctx)
+    }
+    let _ = bloodkit.ctx_present(mut app.ctx, .None)
+    p.shown = true
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { bloodkit.BkHost, bloodkit.BkDbHost, std.sys.SystemEnv } {
+        if is_popover() {
+            let app = bloodkit.AppController.create(bloodkit.WindowConfig.standard("Gallery", 700.0, 800.0))
+            bloodkit.app_run_window<Popover>(Popover { shown: false, open: true, downloaded: true, live: false }, move app, { p, a, evs => popover_tick(mut p, mut a, evs) })
+        } else {
+            bloodkit.ui_mac_run<Data, Win, Msg>(
+                "Gallery", "dev.bloodkit.gallery", move init_data(), move init_win(),
+                { d, w, a => draw(mut d, mut w, mut a) }, { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }
+            )
+        }
+    }
+}
+
+@export("bk_macos_live_tick")
+pub fn bk_macos_live_tick(app_handle: u64, win_handle: u64) {
+    provide { bloodkit.BkHost, bloodkit.BkDbHost, std.sys.SystemEnv } {
+        if is_popover() {
+            bloodkit.app_live_tick<Popover>(app_handle, win_handle, { p, a, evs => popover_tick(mut p, mut a, evs) })
+        } else {
+            bloodkit.ui_mac_live_tick<Data, Win, Msg>(
+                app_handle, win_handle,
+                { d, w, a => draw(mut d, mut w, mut a) }, { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }
+            )
+        }
+    }
+}

@@ -563,6 +563,7 @@ PY
     expect "app: look ios keeps the app" 0 \
         "look-ios.sh [--bloodkit-dir] [$app/vendor/bloodkit] [--app] [$app/args_app] [--name] [Args App] [--bundle-id] [com.example.args] [--scene] [--app]" \
         bk look ios --scene --app
+    expect "app: preview" 1 "which only its repository has" bk preview header
     expect "app: look ios with values like options keeps the app" 0 \
         "[--bundle-id] [com.example.args] [--framework] [--app] [--resource] [--entry] [--entitlements] [--app] [--out-dir] [--entry]" \
         bk look ios --framework --app --resource --entry --entitlements --app --out-dir --entry
@@ -877,6 +878,8 @@ test_look() {
      expect "look mac for a simulator" 2 "it doesn't know '--udid'" bk look mac --udid A
      expect "look mac --out without .png" 2 "must name a .png file" bk look mac --out sheet.jpg
      expect "look ios --catalyst with a simulator" 2 "takes no UDID" bk look ios --catalyst --udid A
+     expect "preview of a missing scene" 2 "there is no scene 'nope'" bk preview nope
+     expect "preview --list" 0 "header     the top of a page" bk preview --list
      expect "audit of a missing folder" 2 "there is no folder" bk audit --app nowhere)
     expect "look help names the scene variable" 0 "BK_LOOK_SCENE=NAME" bk look --help
     expect "look help names frameworks and resources" 0 "--framework NAME, --resource PATH" bk look --help
