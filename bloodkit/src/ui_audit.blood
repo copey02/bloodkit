@@ -2172,8 +2172,6 @@ pub const CRAFT_TABS_MAX: u64 = 4
 pub const CRAFT_ACCESSORY_MAX: u64 = 5
 /// What a click should have around it on a Mac. Its own controls are smaller, and people know them
 pub const CRAFT_MAC_TARGET: f32 = 32.0
-/// What the letters on a prominent button have, whatever its colour
-priv const CRAFT_BUTTON_INK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.98 }
 
 priv fn craft_words(text: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
@@ -2414,41 +2412,50 @@ priv fn craft_reads_across(sec: UiFormSectionPlan) -> bool {
 
 // --- What makes a page look homemade ---
 
-/// What a prominent button is filled with and the ink on it, as `ui_draw_control_row` and the native hosts have them.
+/// What a prominent button is filled with and the ink on it: the pair that `ui_draw_prominent_button` and the native hosts use.
 priv fn craft_filled(p: UiAuditProfile, plan: UiPlan, tint: UiTint) -> (Color, Color) {
     let sys = SystemColors.fallback(p.light)
-    let accent = if plan.has_tint { plan.tint } else { sys.blue }
-    let fill = audit_over(ui_resolve_tint(if tint is .Default { .Accent } else { tint }, sys, accent), if p.light { Color.white(1.0) } else { Color.black(1.0) })
-    (fill, audit_over(CRAFT_BUTTON_INK, fill))
+    ui_filled_pair(ui_resolve_tint(tint, sys, if plan.has_tint { plan.tint } else { sys.blue }), p.contrast)
 }
 
-/// The ink on the button's own colour (B2). The colours of the system are Apple's choice, also where they are below WCAG.
-priv fn craft_button_ink(p: UiAuditProfile, plan: UiPlan, id: str, label: str, tint: UiTint, mut out: UiAuditReport) {
-    let own = match tint { .Custom(_) => true, .Accent => plan.has_tint, .Default => plan.has_tint, _ => false }
-    if !own && (tint is .Accent || tint is .Default) { return }
-    let (fill, ink) = craft_filled(p, plan, tint)
-    let ratio = ui_contrast_ratio(ink, fill)
-    if ratio >= 4.5 { return }
+/// Whether the ink reads on the button's fill (B2). BloodKit adapts every tint until it does, so this finds a fault of its own.
+priv fn craft_ink(p: UiAuditProfile, id: str, label: str, pair: (Color, Color), mut out: UiAuditReport) {
+    let need: f32 = if p.contrast { 7.0 } else { 4.5 }
+    let ratio = ui_contrast_ratio(pair.1, pair.0)
+    if ratio >= need { return }
     let look = if p.light { "light" } else { "dark" }
-    audit_add_ex(mut out, AUDIT_CRAFT_BUTTON_CONTRAST, if own { "error" } else { "note" }, id,
-        "white on “${label}” has ${audit_n(ratio)}:1 in ${look} mode, less than 4.5:1: ${if tint is .Custom(_) { "give it a darker colour there" } else { "give it a darker one of its own with s.prominent_button_tinted, or app.tint a darker one there" }}",
-        Rect.zero(), "", look, 0.0, 0.0)
+    audit_add_ex(mut out, AUDIT_CRAFT_BUTTON_CONTRAST, "error", id, "“${label}” has ${audit_n(ratio)}:1 on its fill in ${look} mode, less than ${audit_n(need)}:1", Rect.zero(), "", look, 0.0, 0.0)
 }
 
 /// Buttons in the boxes of a form (B1), and the ink on them. A row in the accent colour, as `s.button` makes, is how a
-/// grouped form says an action, and a prominent button alone in its section has the page to itself.
+/// grouped form says an action. Where the renderers leave the box out, the buttons stand on the page itself.
 priv fn craft_buttons(p: UiAuditProfile, plan: UiPlan, sections: Vec<UiFormSectionPlan>, mut out: UiAuditReport) {
     for sec in sections {
+        let boxed = !ui_section_is_plain(sec, p.platform != PLATFORM_MACOS)
         for c in sec.controls {
             if c.kind == UI_CTRL_BUTTON_ROW && c.buttons.len() > 0u64 {
-                let more = if c.buttons.len() > 1u64 { " and ${c.buttons.len() - 1u64} more" } else { "" }
-                craft_add(mut out, AUDIT_CRAFT_GROUPED_BUTTONS, "error", c.buttons[0].id, "“${c.buttons[0].label}”${more} stand in a form's box: put them in the page's toolbar, or make them rows with s.button")
-                for b in c.buttons { if b.role == .Primary && !b.disabled { craft_button_ink(p, plan, b.id, b.label, .Accent, mut out) } }
+                if boxed { craft_boxed(sec, c.buttons[0].id, c.buttons[0].label, mut out) }
+                for b in c.buttons { if b.role == .Primary && !b.disabled { craft_ink(p, b.id, b.label, craft_filled(p, plan, .Accent), mut out) } }
             } else if c.kind == UI_CTRL_PROMINENT_BTN {
-                if sec.controls.len() > 1u64 { craft_add(mut out, AUDIT_CRAFT_GROUPED_BUTTONS, "error", c.id, "“${c.label}” stands in a box with ${sec.controls.len() - 1u64} other rows: make it the page's .Primary toolbar button, or give it a section of its own") }
-                if !c.disabled { craft_button_ink(p, plan, c.id, c.label, c.tint, mut out) }
+                if boxed { craft_boxed(sec, c.id, c.label, mut out) }
+                if !c.disabled { craft_ink(p, c.id, c.label, craft_filled(p, plan, c.tint), mut out) }
             }
         }
+    }
+}
+
+priv fn craft_boxed(sec: UiFormSectionPlan, id: str, label: str, mut out: UiAuditReport) {
+    let fix = if sec.style is .Grouped { "leave out s.style(.Grouped)" }
+        else if sec.title.len() > 0u64 || sec.footer.len() > 0u64 { "leave out the section's title and footer, or use f.plain" }
+        else { "give the buttons a section of their own, or put them in the page's toolbar" }
+    craft_add(mut out, AUDIT_CRAFT_GROUPED_BUTTONS, "error", id, "“${label}” stands in a form's box: ${fix}")
+}
+
+/// The header's buttons, which stand on the page.
+priv fn craft_header(p: UiAuditProfile, plan: UiPlan, h: UiHeaderPlan, mut out: UiAuditReport) {
+    for b in h.buttons {
+        if b.role == .Primary && !b.disabled { craft_ink(p, b.id, b.label, craft_filled(p, plan, .Accent), mut out) }
+        craft_dots(b.label, b.id, mut out)
     }
 }
 
@@ -2550,14 +2557,15 @@ priv fn craft_page(p: UiAuditProfile, plan: UiPlan, page: UiPagePlan, root: bool
     craft_toolbar(page, root, mut out)
     craft_empty(page, mut out)
     let empty = page.empty_state
-    if empty.enabled && empty.button_id != "" && empty.button_label != "" { craft_button_ink(p, plan, empty.button_id, empty.button_label, .Accent, mut out) }
+    if empty.enabled && empty.button_id != "" && empty.button_label != "" { craft_ink(p, empty.button_id, empty.button_label, craft_filled(p, plan, .Accent), mut out) }
+    if page.header is .Some(h) { craft_header(p, plan, h, mut out) }
     craft_page_dots(page, mut out)
     if !in_details && page.toolbar.len() == 0u64 && !craft_has_body(page) { craft_add(mut out, AUDIT_CRAFT_BLANK, "error", "page", "there is nothing on this page") }
     if page.chats.len() > 0u64 { return }
     craft_form(p, plan, page.form_sections, mut out)
     if p.platform != PLATFORM_MACOS || in_inspector { return }
     for sec in page.form_sections {
-        if craft_reads_across(sec) { ui_audit_craft_form(ui_mac_form_box_w(ui_mac_form_area_w(page, w, false), false), mut out); break }
+        if craft_reads_across(sec) { ui_audit_craft_form(ui_mac_section_box_w(sec, ui_mac_form_area_w(page, w, false), false), mut out) }
     }
 }
 

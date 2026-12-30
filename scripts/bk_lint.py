@@ -77,9 +77,11 @@ swipe_trailing option option_ex primary_button secondary_button empty_state empt
 button_tinted search tabs sidebar_section large_title text_right text_center
 """.split())
 # Heuristics about cost and looks: reported as warnings, but they fail neither `--strict` nor `bk verify`. `bk audit --craft`
-# looks at the finished pages and does fail for what these two guess.
-ADVISORY = {"bk/raw-directional-symbol", "bk/draw-loop", "bk/draw-sort", "bk/draw-scan",
-            "bk/grouped-buttons", "bk/prominent-contrast"}
+# looks at the finished pages and does fail for grouped buttons.
+ADVISORY = {"bk/raw-directional-symbol", "bk/draw-loop", "bk/draw-sort", "bk/draw-scan", "bk/grouped-buttons"}
+# What a form section can hold without a box (`ui_control_has_shape`)
+FILLED = {"button_row", "prominent_button", "prominent_button_tinted"}
+SHAPES = FILLED | {"image", "image_ex", "image_fit", "image_tex", "image_button", "style"}
 SHORTHAND = re.compile(r"(?<![$\\])\$([A-Za-z_]\w*)(?=\.[A-Za-z_]|\[|\()")
 BRACED = re.compile(r"\$\{(?:[^{}]|\{[^{}]*\})*\}")
 
@@ -108,22 +110,12 @@ def ensure_end(tokens, pairs, i):
     return end
 
 
-def pale(code):
-    """The first `0xRRGGBB` of the code on which white has less than 4.5:1, and that contrast."""
-    for color in re.findall(r"0x([0-9a-fA-F]{6})", code):
-        rgb = [int(color[k:k+2], 16) / 255 for k in (0, 2, 4)]
-        rgb = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in rgb]
-        ratio = 1.05 / (sum(w * v for w, v in zip((.2126, .7152, .0722), rgb)) + .05)
-        if ratio < 4.5:
-            return color.upper(), ratio
-
-
 def boxed(tokens, pairs, open_, at):
-    """Whether another row is always in the same section as the call `at`: `open_` is the `{` of `{ s => ... }`."""
+    """Whether a row that needs a box is always in the same section as the call `at`: `open_` is the `{` of `{ s => ... }`."""
     name, end = tokens[open_ + 1], pairs[open_]
     around = [k for k in range(open_ + 1, at) if tokens[k] == "{" and pairs.get(k, -1) > at]
     for j in range(open_ + 3, end):
-        if j == at or tokens[j-2:j] != [name, "."] or tokens[j+1:j+2] not in (["("], ["{"]):
+        if tokens[j] in SHAPES or tokens[j-2:j] != [name, "."] or tokens[j+1:j+2] not in (["("], ["{"]):
             continue
         # A row in a branch or loop of its own may not be there
         if all(k in around for k in range(open_ + 1, j) if tokens[k] == "{" and pairs.get(k, -1) > j):
@@ -195,8 +187,6 @@ def scan(path, source, parsed, uses, symbols, funcs=None):
     start_draw, memoized, reported = -1, -1, set()
     lines = source.split("\n")
     sections = []
-    # Buttons that BloodKit fills with the tint
-    filled = "prominent_button" in uses or "empty_state" in uses or {"button_row", "Primary"} <= uses
 
     def allowed(rule):
         line = source.count("\n", 0, offsets[i])
@@ -273,14 +263,14 @@ def scan(path, source, parsed, uses, symbols, funcs=None):
                 yield warn("draw-state-write", "State assignment during draw", "Move the mutation into on")
         while sections and i >= sections[-1][0]:
             sections.pop()
-        if (sections and method in ("button_row", "prominent_button", "prominent_button_tinted")
-                and t[i-2:i] == [t[sections[-1][1] + 1], "."] and not allowed("grouped-buttons")):
-            if method == "button_row":
-                yield warn("grouped-buttons", "Buttons side by side in a form's box",
-                           "Put them in the page's toolbar, or make them rows with s.button")
+        if (sections and method in FILLED and t[i-2:i] == [t[sections[-1][1] + 1], "."]
+                and not allowed("grouped-buttons")):
+            if sections[-1][2]:
+                yield warn("grouped-buttons", "A titled section puts its buttons in a box",
+                           "Leave out the title, or use f.plain")
             elif boxed(t, pairs, sections[-1][1], i):
-                yield warn("grouped-buttons", "A prominent button among the rows of a form",
-                           "Make it the page's .Primary toolbar button, or give it a section of its own")
+                yield warn("grouped-buttons", "A filled button among the rows of a form",
+                           "Give the buttons a section of their own, or put them in the page's toolbar")
         if i < 2 or t[i-1] != "." or t[i+1:i+2] != ["("] or i+1 not in pairs:
             continue
         receiver = t[i-2]
@@ -305,18 +295,7 @@ def scan(path, source, parsed, uses, symbols, funcs=None):
         if method in WORDS and any(re.search(r'[^\W\d_}]\.\.\."$|\}\.\.\."$', a) for a in args) and not allowed("ascii-ellipsis"):
             yield warn("ascii-ellipsis", "Three full stops in a text people read", "Write “…”")
         if method == "section" and end in pairs and t[end] == "{" and t[end+2:end+3] == ["=>"]:
-            sections.append((pairs[end], end))
-        if not allowed("prominent-contrast"):
-            code = ""
-            if method == "prominent_button_tinted" and len(args) > 3:
-                code = args[3]
-            elif method == "tint" and receiver == "app" and filled:
-                known = re.findall(rf"\blet\s+{first}\s*=([^\n]*)", source[:offsets[i]]) if first.isidentifier() else []
-                code = known[-1] if known else first
-            hit = pale(code)
-            if hit:
-                yield warn("prominent-contrast", "White on #%s has %.1f:1, less than 4.5:1" % hit,
-                           "Choose a darker colour, or give the button one of its own with s.prominent_button_tinted")
+            sections.append((pairs[end], end, first.startswith('"') and first != '""'))
         if method in ("tint", "set_tint_color") and receiver in ("app", "fx"):
             color = re.search(r"0x([0-9a-fA-F]{6})", first)
             if color and "is_light_mode" not in first and "is_light_mode" not in t[max(0,i-12):i]:

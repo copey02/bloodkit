@@ -156,16 +156,18 @@ found = Counter(d["code"][3:] for path, text in files.items()
 assert found == Counter({"draw-loop": 1, "draw-scan": 1, "draw-sort": 2, "interp-shorthand": 1, "unstable-id": 1}), found
 print("draw-cost and interpolation rules ok")
 
-# Looks: what a form's box holds, white on a pale colour, and three full stops.
-def looks(body, uses=()):
+# Looks: what a form's box holds, and three full stops.
+def looks(body):
     tokens = bk_lint.tokenize(body)
-    return Counter(d["code"][3:] for d in bk_lint.scan(Path("draw.blood"), body, tokens, set(uses), {}))
+    return Counter(d["code"][3:] for d in bk_lint.scan(Path("draw.blood"), body, tokens, set(), {}))
 
 
-section = 'pub fn draw(mut app: App<Msg>) { app.page("p", "P") { p => p.form { f => f.section("Tea") { s => %s } } } }'
+section = 'pub fn draw(mut app: App<Msg>) { app.page("p", "P") { p => p.form { f => f.section("") { s => %s } } } }'
+steep = 's.button_row { b => b.button("a", "Steep", "timer", .Primary, .Steep) }'
 save = 's.prominent_button("save", "Save", "", .Save)'
 for body, wrong in [
-        ('s.button_row { b => b.button("a", "Steep", "timer", .Primary, .Steep) }', 1),
+        (steep, 0), (steep + '; ' + save, 0), ('s.image_fit("tea.jpg", 200.0); ' + steep, 0),
+        ('s.value("Tin", "Full"); ' + steep, 1),
         ('s.value("Tin", "Full"); ' + save, 1),
         ('if win.on { ' + save + ' }\n s.switch("on", "On", mut win.on)', 1),
         (save, 0),
@@ -173,21 +175,13 @@ for body, wrong in [
         ('s.button("save", "Save", .Save); s.value("Tin", "Full")', 0),
         ('// bk-lint: allow grouped-buttons\n s.value("Tin", "Full"); ' + save, 0)]:
     assert looks(section % body) == Counter({"grouped-buttons": 1} if wrong else {}), (body, looks(section % body))
+for body in (steep, save):
+    assert looks(section.replace('section("")', 'section("Tea")') % body) == Counter({"grouped-buttons": 1}), body
 # The next section starts anew
 two = section.replace("%s", 's.value("Tin", "Full") }\n f.section("") { s => ' + save)
 assert not looks(two), looks(two)
 
 tint = "pub fn draw(mut app: App<Msg>) { %s }"
-hexes = "bloodkit.Color.hex(if app.is_light_mode() { 0x%s } else { 0x%s }, 1.0)"
-for body, uses, wrong in [
-        ("app.tint(%s)" % (hexes % ("1E7B3Cu32", "5BD37Fu32")), {"prominent_button"}, 1),
-        ("let c = %s\n app.tint(c)" % (hexes % ("1E7B3Cu32", "FF7A5Cu32")), {"button_row", "Primary"}, 1),
-        ("app.tint(%s)" % (hexes % ("1E7B3Cu32", "5BD37Fu32")), {"button"}, 0),
-        ("app.tint(%s)" % (hexes % ("1E7B3Cu32", "8A5A2Bu32")), {"prominent_button"}, 0),
-        ('s.prominent_button_tinted("a", "Go", "", .Custom(Color.hex(0xFFCC00u32, 1.0)), .Go)', (), 1),
-        ('s.prominent_button_tinted("a", "Go", "", .Green, .Go)', (), 0)]:
-    assert looks(tint % body, uses) == Counter({"prominent-contrast": 1} if wrong else {}), (body, looks(tint % body, uses))
-
 for text, wrong in [("Loading...", 1), ("${name}...", 1), ("Loading…", 0), ("0...9", 0), ("...", 0)]:
     assert looks(tint % f'p.toolbar_button("go", "{text}", "plus", .Plain, .Go)')["ascii-ellipsis"] == wrong, text
 assert not looks('fn f() { std.debug.print("wait...") }')

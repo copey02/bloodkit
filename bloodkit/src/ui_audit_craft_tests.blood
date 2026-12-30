@@ -12,10 +12,10 @@ priv const CRAFT_FAULTS: [str; 60] = [
     "C9 second primary", "C9 same heading", "C9 empty",
     "C10 no button", "C10 dead end", "C10 vague button", "C10 long button", "C10 lower case", "C10 button for no results",
     "C11 generic title", "C11 one word", "C11 full stop", "C11 two sentences", "C11 no full stop", "C11 cheers", "C11 emoji", "C11 short", "C11 long",
-    "C18 wide form", "C18 beside tiles", "C18 beside a chart",
+    "C18 wide form", "C18 beside a chart",
     "blank page",
-    "B1 row of buttons", "B1 button among rows", "B1 in a sheet",
-    "B2 pale tint", "B2 pale button",
+    "B1 row of buttons", "B1 button among rows", "B1 in a sheet", "B1 under a title", "B1 grouped",
+    "B2 white on a pale fill",
     "B3 card in card in card",
     "B4 round in round",
     "B6 only a bar", "B6 nothing", "B6 bare heading",
@@ -39,8 +39,8 @@ priv fn craft_rule(fault: str) -> str {
 /// Plants, in a garden app that is all right without `fault`.
 priv fn craft_draw(mut app: App<str>, fault: str) {
     app.title("Garden")
-    // White on this green is 5.2:1, on the pale one 1.9:1. On black the dark one can't be read
-    if fault == "B2 pale tint" { app.tint(Color.hex(0x5BD37Fu32, 1.0)) } else if app.is_light_mode() { app.tint(Color.hex(0x1E7B3Cu32, 1.0)) }
+    // White on this green is 5.2:1, on the pale one 1.9:1, which the renderers have to adapt
+    app.tint(Color.hex(if fault == "a pale tint" { 0x5BD37Fu32 } else { 0x1E7B3Cu32 }, 1.0))
     app.destination("plants", "Plants", "leaf.fill") { d =>
         if fault == "C3 long title" { d.title("A Very Long Window Title") }
         if fault == "C3 app title" { d.title("Garden") }
@@ -89,9 +89,15 @@ priv fn craft_draw(mut app: App<str>, fault: str) {
         app.destination("more${i}", "Tools ${i}", "wrench.fill") { d =>
             if fault == "C5 four sections" { d.sidebar_section("Part ${i}") }
             if fault != "blank page" { d.form { f => f.section(if fault == "B7 heading" { "In the shed..." } else { "" }) { s => craft_tools(mut s, fault) } } }
-            if fault != "blank page" { d.form { f => f.section("") { s => if fault == "B2 pale button" { s.prominent_button_tinted("all", "Sharpen All", "checkmark", .Custom(Color.hex(0xFF7A5Cu32, 1.0)), "all") } else { s.prominent_button("all", "Sharpen All", "checkmark", "all") } } } }
-            if fault == "C18 beside tiles" { d.grid("photos", 3u64, 160.0) { g => g.title("Rake") } }
-            if fault == "C18 beside a chart" { d.form { f => f.section("Height") { s => s.canvas("chart", 80.0, "Height by week") { cv => cv.rect(0.0, 0.0, cv.width, 7.0, 0.0, .Blue) } } } }
+            if fault != "blank page" { d.form { f => f.section("") { s => if fault == "a pale tint" { s.prominent_button_tinted("all", "Sharpen All", "checkmark", .Custom(Color.hex(0xFF7A5Cu32, 1.0)), "all") } else { s.prominent_button("all", "Sharpen All", "checkmark", "all") } } } }
+            if fault == "an action section" || fault == "B1 under a title" || fault == "B1 grouped" {
+                d.form { f => f.section(if fault == "B1 under a title" { "Actions" } else { "" }) { s =>
+                    if fault == "B1 grouped" { s.style(.Grouped) }
+                    s.button_row { b => b.button("oil", "Oil", "drop", .Primary, "oil"); b.button("lend", "Lend", "person", .Plain, "lend") }
+                } }
+            }
+            if fault == "a form beside tiles" { d.grid("photos", 3u64, 160.0) { g => g.title("Rake") } }
+            if fault == "C18 beside a chart" { d.form { f => f.section("Height") { s => s.value("Now", "12 cm"); s.canvas("chart", 80.0, "Height by week") { cv => cv.rect(0.0, 0.0, cv.width, 7.0, 0.0, .Blue) } } } }
         }
     }
     if fault.starts_with("B3") || fault.starts_with("B4") || fault == "B8 clock" || fault == "hit small region" {
@@ -150,6 +156,7 @@ priv fn craft_look(name: str, fault: str) -> UiAuditReport {
         ui_audit_craft_split(st, mut out)
     }
     if fault == "C18 wide form" { ui_audit_craft_form(1200.0, mut out) }
+    if fault == "B2 white on a pale fill" { for p in ui_audit_profiles() { if p.name == name { craft_ink(p, "all", "Sharpen All", (Color.hex(0x5BD37Fu32, 1.0), Color.white(1.0)), mut out) } } }
     out
 }
 
@@ -201,6 +208,32 @@ test "R3P5 craft: the same app without a fault is clean in every profile" {
     for p in ui_audit_profiles() {
         let r = craft_look(p.name, "")
         assert(r.findings.len() == 0u64 && r.frames >= 2u64)
+    }
+}
+
+@tag("vm")
+test "R5 craft: BloodKit takes care of a pale tint, a section of buttons and a form beside tiles" {
+    for p in ui_audit_profiles() {
+        for look in ["a pale tint", "an action section", "a form beside tiles"] { assert(craft_look(p.name, look).findings.len() == 0u64) }
+    }
+}
+
+@tag("vm")
+test "R5 craft: the audit measures the ink of a filled button on the colour that is drawn" {
+    let profiles = ui_audit_contrast_profiles()
+    for p in ui_audit_profiles() { profiles.push(p.clone()) }
+    for p in profiles {
+        // The tints of the example apps, a pale green and none
+        for tint in [0xD9381Eu32, 0xFF7A5Cu32, 0x1F7A3Du32, 0x5BD37Fu32, 0x8F5B00u32, 0xFFC857u32, 0u32] {
+            let plan = UiPlan.new()
+            if tint != 0u32 { plan.has_tint = true; plan.tint = Color.hex(tint, 1.0) }
+            let pair = craft_filled(p, plan, .Accent)
+            assert(ui_contrast_ratio(pair.1, pair.0) >= (if p.contrast { 7.0 } else { 4.5 }))
+            // As a window in front has it
+            let accent = if tint != 0u32 { plan.tint } else { SystemColors.fallback(p.light).blue }
+            let palette = Palette.for_mode(p.light, p.contrast, true, accent)
+            assert(pair.0 == palette.accent_fill && pair.1 == palette.accent_fill_ink)
+        }
     }
 }
 
