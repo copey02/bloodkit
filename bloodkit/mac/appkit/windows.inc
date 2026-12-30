@@ -132,6 +132,16 @@ static void bk_notify_install_delegate(void);
     [slot->canvas noteScreenChanged];
     if (!slot->canvas->_hiddenWindow) [slot->canvas requestDisplayLinkWake:YES];
 }
+/// A tab bar came or went. The window keeps its size, and the page below the bars doesn't (see bk_window_set_tabbing_mode).
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change context:(void *)context {
+    (void)keyPath; (void)object; (void)context;
+    if ([change[NSKeyValueChangeOldKey] isEqual:change[NSKeyValueChangeNewKey]]) return;
+    BkWindowSlot *slot = bk_slot_get(self.bkHandle);
+    if (!slot || !slot->canvas || slot->awaiting_first_present) return;
+    [slot->canvas bkSyncGeometryWithWindow];
+    [slot->canvas drawInThisTransaction];
+}
 /// The bar and the traffic lights leave the page in full screen and come back after it, without a change of size at times.
 - (void)bkFullScreenChanged {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
@@ -167,6 +177,8 @@ static void bk_notify_install_delegate(void);
 @end
 
 static BKAppDelegate *g_app_delegate = nil;
+enum { BK_MENU_NEW_WINDOW = 0x41000002u }; // UI_MENU_NEW_WINDOW
+static BOOL g_new_tab_wanted = NO; // the next window that opens is a tab of the one in front
 
 static uint32_t g_sys_colors_epoch = 1u;
 
@@ -238,6 +250,15 @@ static void bk_push_lifecycle(uint32_t phase) {
     bk_slot_push_event(slot, ev);
     [slot->canvas requestDisplayLinkWake:YES];
     return YES;
+}
+/// The + of a tab bar, and New Tab in the File menu: the app makes a window, which `bk_window_set_tabbing_mode` makes a tab.
+- (void)newWindowForTab:(id)sender {
+    (void)sender;
+    BkWindowSlot *slot = [g_menu_target slot];
+    if (!slot) return;
+    g_new_tab_wanted = YES;
+    bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_MENU_ACTION, .a = BK_MENU_NEW_WINDOW, .d = (uint32_t)slot->handle});
+    [slot->canvas requestDisplayLinkWake:YES];
 }
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
     (void)application;
@@ -332,7 +353,7 @@ static void bk_restore_ask_for_windows(void) {
     for (NSString *name in g_restores) {
         if (bk_window_named(name) || [name rangeOfString:@"_Win_[0-9]+$" options:NSRegularExpressionSearch].location == NSNotFound) continue;
         BkWindowSlot *slot = bk_app_slot();
-        bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_MENU_ACTION, .a = 0x41000002u, .d = (uint32_t)slot->handle}); // UI_MENU_NEW_WINDOW
+        bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_MENU_ACTION, .a = BK_MENU_NEW_WINDOW, .d = (uint32_t)slot->handle});
         [slot->canvas requestDisplayLinkWake:YES];
     }
 }
@@ -412,7 +433,7 @@ void bk_app_init(void) {
     bk_metal_prepare();
     @autoreleasepool {
         [NSApplication sharedApplication];
-        [NSWindow setAllowsAutomaticWindowTabbing:NO];
+        [NSWindow setAllowsAutomaticWindowTabbing:NO]; // until a window asks for tabs, see bk_window_set_tabbing_mode
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         g_menu_target = [[BKMenuTarget alloc] init];
         g_app_delegate = [[BKAppDelegate alloc] init];
@@ -479,8 +500,17 @@ static BOOL bk_background_launch_enabled(void) {
 }
 
 /// The height asked for a Settings window is its page's, as in SwiftUI. The page also runs under the title bar, which blurs it.
-static CGFloat bk_settings_title_bar_height(void) {
+/// This is what the title bar takes, with the toolbar of a window with panes (`win`, nil before there is one).
+static CGFloat bk_settings_chrome_height(NSWindow *win) {
+    if (win.toolbar.isVisible) return NSHeight(win.contentView.frame) - NSHeight(win.contentLayoutRect);
     return [NSWindow frameRectForContentRect:NSZeroRect styleMask:NSWindowStyleMaskTitled].size.height;
+}
+
+/// The smallest size of a window, with the bars on top that its page goes under. AppKit would add them once more.
+static void bk_window_set_min_size(NSWindow *win, CGFloat w, CGFloat h) {
+    win.minSize = NSMakeSize(w, h);
+    CGFloat added = win.minSize.height - h;
+    if (added > 0) win.minSize = NSMakeSize(w, h - added);
 }
 
 uint64_t bk_window_create(const uint8_t *title, size_t title_len,
@@ -518,8 +548,8 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
             // Non-activating panel: HUDs/utility panels must not activate the app or steal key focus.
             mask = NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskFullSizeContentView;
         } else if (style_mode == BK_WIN_SETTINGS) {
-            mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView;
-            h_pt += (float)bk_settings_title_bar_height();
+            mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView;
+            h_pt += (float)bk_settings_chrome_height(nil);
             slot->height_pt = h_pt;
         }
         NSRect frame = NSMakeRect(0, 0, w_pt, h_pt);
@@ -547,9 +577,7 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
         win.titleVisibility = (style_mode == BK_WIN_SETTINGS) ? NSWindowTitleVisible : NSWindowTitleHidden;
         win.titlebarAppearsTransparent = (style_mode != BK_WIN_SETTINGS);
         win.releasedWhenClosed = NO;
-        // Custom 44pt unified titlebars draw under the full-size content view; AppKit tabbing
-        // would overlay a 44pt tab strip that we do not lay out.
-        win.tabbingMode = NSWindowTabbingModeDisallowed;
+        win.tabbingMode = NSWindowTabbingModeDisallowed; // until the app asks for tabs, see bk_window_set_tabbing_mode
         win.restorable = NO; // until it has a name, see bk_window_set_autosave_name
         if (style_mode == BK_WIN_STANDARD) {
             // Attach a lightweight per-window unified toolbar so macOS centers traffic lights at y=26
@@ -571,12 +599,7 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
             min_w_pt = 480.0f;
             min_h_pt = 360.0f;
         }
-        if (min_w_pt > 0 && min_h_pt > 0) {
-            win.minSize = NSMakeSize(min_w_pt, min_h_pt);
-            // AppKit adds the toolbar's height, though the content goes under it.
-            CGFloat added = win.minSize.height - min_h_pt;
-            if (added > 0) win.minSize = NSMakeSize(min_w_pt, min_h_pt - added);
-        }
+        if (min_w_pt > 0 && min_h_pt > 0) bk_window_set_min_size(win, min_w_pt, min_h_pt);
         if (style_mode == BK_WIN_FLOATING_PANEL) {
             win.level = NSFloatingWindowLevel;
             win.backgroundColor = [NSColor windowBackgroundColor];
@@ -643,6 +666,7 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
     return slot->handle;
 }
 
+static void bk_window_follow_tab_bar(NSWindow *win, BOOL on);
 static void bk_mac_repeat_timers_cancel_window(uint64_t handle);
 static void bk_timers_cancel_for_window(uint64_t handle);
 
@@ -678,6 +702,7 @@ void bk_window_destroy(uint64_t handle) {
         for (NSWindow *sheet in [slot->window.sheets copy]) [slot->window endSheet:sheet];
         bk_restore_finish(slot->window, NO);
         if (!g_terminating) [slot->window setFrameAutosaveName:@""]; // the next window may take the name before this one is gone
+        bk_window_follow_tab_bar(slot->window, NO);
         [slot->window close];
     }
     if (slot->metal) {
@@ -705,25 +730,55 @@ void bk_window_set_title(uint64_t handle, const uint8_t *title, size_t title_len
 }
 
 void bk_window_set_represented_url(uint64_t handle, const uint8_t *path, size_t len) {
-    (void)handle; (void)path; (void)len;
+    BK_CALL_POOL;
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->window) return;
+    NSString *file = path && len > 0 ? [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding] : nil;
+    slot->window.representedURL = file.length > 0 ? [NSURL fileURLWithPath:file.stringByExpandingTildeInPath] : nil;
 }
 
 void bk_window_set_document_edited(uint64_t handle, uint32_t edited) {
-    (void)handle; (void)edited;
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (slot && slot->window) slot->window.documentEdited = edited != 0u;
 }
 
 void bk_window_set_subtitle(uint64_t handle, const uint8_t *text, size_t len) {
-    (void)handle; (void)text; (void)len;
+    BK_CALL_POOL;
+    BkWindowSlot *slot = bk_slot_get(handle);
+    if (!slot || !slot->window) return;
+    slot->window.subtitle = (text && len > 0 ? [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] : nil) ?: @"";
 }
 
+/// Gives a Settings window the size of its pane, its top left corner in place. A pane that is taller than the screen scrolls.
 void bk_window_settings_resize(uint64_t handle, float width, float height, uint32_t animated) {
-    (void)handle; (void)width; (void)height; (void)animated;
+    BK_CALL_POOL;
+    BkWindowSlot *slot = bk_slot_get(handle);
+    NSWindow *win = slot ? slot->window : nil;
+    if (!win || slot->style_mode != BK_WIN_SETTINGS || width < 1.0f || height < 1.0f) return;
+    NSRect now = win.frame;
+    NSRect to = [win frameRectForContentRect:NSMakeRect(0, 0, width, height + bk_settings_chrome_height(win))];
+    NSScreen *screen = win.screen ?: NSScreen.mainScreen;
+    if (screen) to.size.height = fmin(to.size.height, NSHeight(screen.visibleFrame));
+    to.origin = NSMakePoint(NSMinX(now), NSMaxY(now) - NSHeight(to));
+    // One that would end below the screen moves up, as when a person makes a window taller
+    if (screen && NSMinY(to) < NSMinY(screen.visibleFrame)) to.origin.y = NSMinY(screen.visibleFrame);
+    bk_window_set_min_size(win, NSWidth(to), NSHeight(to));
+    if (NSEqualRects(NSIntegralRect(now), NSIntegralRect(to))) return;
+    if (!animated || !win.isVisible || slot->awaiting_first_present) {
+        [win setFrame:to display:NO];
+        return;
+    }
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *move) {
+        move.duration = 0.2;
+        move.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [win.animator setFrame:to display:YES];
+    }];
 }
 
 void bk_window_set_size(uint64_t handle, float w_pt, float h_pt) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot) return;
-    if (slot->style_mode == BK_WIN_SETTINGS) h_pt += (float)bk_settings_title_bar_height();
+    if (slot->style_mode == BK_WIN_SETTINGS) h_pt += (float)bk_settings_chrome_height(slot->window);
     slot->width_pt = w_pt;
     slot->height_pt = h_pt;
     if (slot->window) {

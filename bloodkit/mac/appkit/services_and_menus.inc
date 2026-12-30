@@ -140,13 +140,14 @@ void bk_canvas_selection(uint64_t handle, const uint8_t *text, size_t text_len) 
 static NSMutableDictionary<NSNumber *, NSNumber *> *g_pending_flags = nil; // item id -> 1 greyed, 2 checked
 static NSMutableString *g_pending_symbols = nil;
 static NSMenu *g_pending_services_menu = nil;
+enum { BK_MENU_CUSTOMIZE_TOOLBAR = 0x41000008u }; // UI_MENU_CUSTOMIZE_TOOLBAR
 static NSString *g_bar_structure = nil; // of the installed menu bar as it was made; AppKit adds items of its own to it
 
 /// What a menu consists of, without what changes while the app runs: checks and greyed items.
 static void bk_menu_structure(NSMenu *menu, NSMutableString *out) {
     for (NSMenuItem *it in menu.itemArray) {
-        [out appendFormat:@"%@\x1f%@\x1f%ld\x1f%@\x1f%lx\x1e", it.isSeparatorItem ? @"-" : it.title, it.action ? NSStringFromSelector(it.action) : @"",
-            (long)it.tag, it.keyEquivalent, (unsigned long)it.keyEquivalentModifierMask];
+        [out appendFormat:@"%@\x1f%@\x1f%ld\x1f%@\x1f%lx\x1f%d\x1e", it.isSeparatorItem ? @"-" : it.title, it.action ? NSStringFromSelector(it.action) : @"",
+            (long)it.tag, it.keyEquivalent, (unsigned long)it.keyEquivalentModifierMask, it.isAlternate];
         if (!it.submenu) continue;
         [out appendString:@"{"];
         bk_menu_structure(it.submenu, out);
@@ -597,6 +598,34 @@ static NSString *bk_bundle_app_name(void) {
     return (pn && pn.length > 0) ? pn : @"App";
 }
 
+@interface BKAboutTarget : NSObject
+@end
+@implementation BKAboutTarget
+/// The standard panel, which finds the name, the version, the icon and the copyright in the Info.plist. The credits of
+/// `bk.json` (`mac.credits`) are there too, and AppKit would only look for them in a file.
+- (void)onAbout:(id)sender {
+    (void)sender;
+    NSMutableDictionary<NSAboutPanelOptionKey, id> *options = [NSMutableDictionary dictionary];
+    NSString *credits = [NSBundle.mainBundle objectForInfoDictionaryKey:@"BKCredits"];
+    if ([credits isKindOfClass:[NSString class]] && credits.length > 0) {
+        NSMutableParagraphStyle *centered = [[NSMutableParagraphStyle alloc] init];
+        centered.alignment = NSTextAlignmentCenter;
+        options[NSAboutPanelOptionCredits] = [[NSAttributedString alloc] initWithString:credits attributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:NSFont.smallSystemFontSize],
+            NSForegroundColorAttributeName: NSColor.labelColor,
+            NSParagraphStyleAttributeName: centered,
+        }];
+    }
+    [NSApp orderFrontStandardAboutPanelWithOptions:options];
+}
+@end
+
+static BKAboutTarget *bk_about_target(void) {
+    static BKAboutTarget *target = nil;
+    if (!target) target = [[BKAboutTarget alloc] init];
+    return target;
+}
+
 uint32_t bk_menu_bar_add_standard_app_menu(const uint8_t *app_name, size_t app_name_len,
                                            uint32_t has_settings, uint32_t settings_id, uint32_t quit_id) {
     if (!g_pending_bar || g_pending_menu_count >= BK_MAX_MENUS) return UINT32_MAX;
@@ -611,9 +640,9 @@ uint32_t bk_menu_bar_add_standard_app_menu(const uint8_t *app_name, size_t app_n
     g_pending_submenus[idx] = sub;
 
     NSMenuItem *aboutItem = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"About %@", name]
-                                                       action:@selector(orderFrontStandardAboutPanel:)
+                                                       action:@selector(onAbout:)
                                                 keyEquivalent:@""];
-    aboutItem.target = NSApp;
+    aboutItem.target = bk_about_target();
     [sub addItem:aboutItem];
     [sub addItem:[NSMenuItem separatorItem]];
 
@@ -708,6 +737,10 @@ void bk_menu_bar_add_item(uint32_t menu_idx, uint32_t item_id,
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:t action:@selector(onMenuItem:) keyEquivalent:k];
     item.tag = (NSInteger)item_id;
     item.target = g_menu_target;
+    if (item_id == BK_MENU_CUSTOMIZE_TOOLBAR) { // the window in front does it, and greys it out without a toolbar to change
+        item.action = @selector(runToolbarCustomizationPalette:);
+        item.target = nil;
+    }
     NSEventModifierFlags mask = 0;
     if (mods & BK_MOD_SHIFT) mask |= NSEventModifierFlagShift;
     if (mods & BK_MOD_CTRL)  mask |= NSEventModifierFlagControl;
@@ -807,6 +840,39 @@ uint32_t bk_menu_bar_add_standard_edit_menu(void) {
     return editIdx;
 }
 
+/// The Window menu of an app whose windows can be tabs. AppKit has the actions and greys them out, but adds no items.
+static void bk_menu_add_tab_items(NSMenu *menu) {
+    struct { NSString *title; SEL action; NSString *key; NSEventModifierFlags mods; } items[] = {
+        {@"Show Previous Tab", @selector(selectPreviousTab:), @"\t", NSEventModifierFlagControl | NSEventModifierFlagShift},
+        {@"Show Next Tab", @selector(selectNextTab:), @"\t", NSEventModifierFlagControl},
+        {@"Show Tab Bar", @selector(toggleTabBar:), @"", 0},
+        {@"Show All Tabs", @selector(toggleTabOverview:), @"\\", NSEventModifierFlagCommand | NSEventModifierFlagShift},
+        {@"Move Tab to New Window", @selector(moveTabToNewWindow:), @"", 0},
+        {@"Merge All Windows", @selector(mergeAllWindows:), @"", 0},
+    };
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:items[i].title action:items[i].action keyEquivalent:items[i].key];
+        if (items[i].key.length > 0) item.keyEquivalentModifierMask = items[i].mods;
+        [menu addItem:item];
+    }
+    [menu addItem:[NSMenuItem separatorItem]];
+}
+
+/// New Tab goes below New Window. An app that has a Cmd+T of its own keeps it.
+static void bk_menu_add_new_tab(void) {
+    __block NSMenuItem *newWindow = nil;
+    __block NSMenu *file = nil;
+    __block BOOL taken = NO;
+    bk_menu_each_item(g_pending_bar, ^(NSMenuItem *item, NSMenu *menu) {
+        if (item.action != @selector(onMenuItem:)) return;
+        if (item.tag == (NSInteger)BK_MENU_NEW_WINDOW) { newWindow = item; file = menu; }
+        if (item.keyEquivalentModifierMask == NSEventModifierFlagCommand && [item.keyEquivalent isEqualToString:@"t"]) taken = YES;
+    });
+    if (!newWindow) return;
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"New Tab" action:@selector(newWindowForTab:) keyEquivalent:taken ? @"" : @"t"];
+    [file insertItem:item atIndex:[file indexOfItem:newWindow] + 1];
+}
+
 uint32_t bk_menu_bar_add_standard_window_menu(void) {
     if (!g_pending_bar || g_pending_menu_count >= BK_MAX_MENUS) return UINT32_MAX;
     NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:@"Window" action:nil keyEquivalent:@""];
@@ -825,6 +891,10 @@ uint32_t bk_menu_bar_add_standard_window_menu(void) {
     [sub addItem:zoomItem];
 
     [sub addItem:[NSMenuItem separatorItem]];
+    if (NSWindow.allowsAutomaticWindowTabbing) {
+        bk_menu_add_tab_items(sub);
+        bk_menu_add_new_tab();
+    }
 
     NSMenuItem *frontItem = [[NSMenuItem alloc] initWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
     [sub addItem:frontItem];
@@ -899,6 +969,16 @@ void bk_menu_bar_add_item_ex(uint32_t menu_idx, uint32_t item_id,
     if (mods & BK_MOD_ALT)   mask |= NSEventModifierFlagOption;
     if (mods & BK_MOD_CMD)   mask |= NSEventModifierFlagCommand;
     item.keyEquivalentModifierMask = mask;
+    // AppKit shows it in place of the item above while the keys that the two differ in are held. Without a key of its own it
+    // has the one of the item above, plus Option.
+    if ((flags & BK_MENU_FLAG_ALTERNATE) != 0u) {
+        NSMenuItem *above = g_pending_submenus[menu_idx].itemArray.lastObject;
+        if (above && !above.isSeparatorItem && (k.length == 0 || mask == above.keyEquivalentModifierMask)) {
+            if (k.length == 0) item.keyEquivalent = above.keyEquivalent;
+            item.keyEquivalentModifierMask = above.keyEquivalentModifierMask | NSEventModifierFlagOption;
+        }
+        item.alternate = YES;
+    }
     [g_pending_submenus[menu_idx] addItem:item];
 }
 

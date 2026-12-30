@@ -7,6 +7,10 @@
 #   - pre-26 glass fallback materials + Reduce Transparency solid fallback
 #   - zero-jitter Mac mixed scroll: hosted clips reparented into docView, 0 syncTx frames in 120 frames
 #   - blank canvas hitTest passes through while descendant controls receive mouseDown
+#   - Settings panes: preference toolbar, title, size with the top edge in place, clicks
+#   - document icon and dot, subtitle, alternate menu items, the About panel's credits, tabs only when asked for
+#   - toolbar: a group for the page's tabs, no stale title, no doubled names, red buttons, what people make of it
+#   - destructive sheets: a red button that says so
 set -euo pipefail
 . "$(dirname "$0")/lib-test-harness.sh"
 test_harness_init bk_r2p3_mac
@@ -51,6 +55,251 @@ static int findMenu(NSMenu *menu, NSString *title) {
         if ([menu itemAtIndex:i].submenu && [[menu itemAtIndex:i].title isEqualToString:title]) return (int)i;
     }
     return -1;
+}
+
+static NSMenu *menuNamed(NSString *title) {
+    int i = findMenu(NSApp.mainMenu, title);
+    return i < 0 ? nil : [NSApp.mainMenu itemAtIndex:i].submenu;
+}
+
+static BOOL hasAction(NSMenu *menu, SEL action) {
+    for (NSMenuItem *i in menu.itemArray) if (i.action == action) return YES;
+    return NO;
+}
+
+static NSButton *buttonIn(NSView *view, NSString *title) {
+    if ([view isKindOfClass:NSButton.class] && [((NSButton *)view).title isEqualToString:title]) return (NSButton *)view;
+    for (NSView *v in view.subviews) {
+        NSButton *b = buttonIn(v, title);
+        if (b) return b;
+    }
+    return nil;
+}
+
+static int eventsOf(uint64_t h, uint32_t kind, BkEvent *last) {
+    BkEvent evs[64];
+    uint32_t n = bk_poll_events(h, evs, 64, 0);
+    int found = 0;
+    for (uint32_t i = 0; i < n; i++) if (evs[i].kind == kind) { found++; *last = evs[i]; }
+    return found;
+}
+
+/// The strings of an ABI call, one after the other.
+typedef struct { char text[1024]; uint32_t len; } Strings;
+static uint32_t put(Strings *s, const char *text) {
+    uint32_t at = s->len, n = (uint32_t)strlen(text);
+    memcpy(s->text + at, text, n);
+    s->len += n;
+    return at;
+}
+
+static uint64_t makeWindow(const char *title, float w, float h, uint32_t style) {
+    uint64_t win = bk_window_create((const uint8_t *)title, strlen(title), w, h, 0.0f, 0.0f, style, BK_WINF_NO_ACTIVATE);
+    CHECK(win != 0, "window %s was not made", title);
+    presentWindow(win, bk_slot_get(win)->width_pt, bk_slot_get(win)->height_pt, 0u);
+    pumpRunLoop(0.05);
+    return win;
+}
+
+static void settingsPanes(void) {
+    uint64_t h = bk_window_create((const uint8_t *)"Settings", 8, 500.0f, 360.0f, 500.0f, 360.0f, BK_WIN_SETTINGS, BK_WINF_NO_ACTIVATE);
+    NSWindow *w = bk_slot_get(h)->window;
+    Strings s = {0};
+    BkSettingsPaneItem panes[2] = {
+        {put(&s, "general"), 7, put(&s, "General"), 7, put(&s, "gearshape"), 9},
+        {put(&s, "account"), 7, put(&s, "Account"), 7, put(&s, "person.crop.circle"), 18},
+    };
+    bk_settings_toolbar_sync(h, panes, 2, 0, (const uint8_t *)s.text, s.len);
+    CHECK(w.toolbarStyle == NSWindowToolbarStylePreference && w.toolbar.displayMode == NSToolbarDisplayModeIconAndLabel, "not a preference toolbar");
+    CHECK(!w.toolbar.allowsUserCustomization && w.toolbar.items.count == 2, "%lu panes", (unsigned long)w.toolbar.items.count);
+    CHECK([w.toolbar.items[1].label isEqual:@"Account"] && w.toolbar.items[1].image, "a pane has no name or picture");
+    CHECK([w.toolbar.selectedItemIdentifier isEqual:w.toolbar.items[0].itemIdentifier] && [w.title isEqual:@"General"], "the first pane isn't open");
+
+    // The page has the height it asked for, below the toolbar
+    bk_window_settings_resize(h, 500.0f, 300.0f, 0u);
+    CHECK(fabs(NSHeight(w.contentLayoutRect) - 300.0) < 1.0 && NSWidth(w.frame) == 500.0, "the page has %s", NSStringFromRect(w.contentLayoutRect).UTF8String);
+    presentWindow(h, bk_slot_get(h)->width_pt, bk_slot_get(h)->height_pt, 0u);
+    bk_window_set_visible(h, 1u);
+    pumpRunLoop(0.1);
+    double top = NSMaxY(w.frame), left = NSMinX(w.frame), before = NSHeight(w.frame);
+
+    // A click opens a pane once the app says so, and the window grows downwards
+    BkEvent ev;
+    (void)eventsOf(h, BK_EV_SETTINGS_PANE, &ev);
+    NSToolbarItem *second = w.toolbar.items[1];
+    CHECK([NSApp sendAction:second.action to:second.target from:second], "a pane has no action");
+    CHECK(eventsOf(h, BK_EV_SETTINGS_PANE, &ev) == 1 && ev.a == 1u, "no event for the pane");
+    bk_settings_toolbar_sync(h, panes, 2, 1, (const uint8_t *)s.text, s.len);
+    CHECK([w.title isEqual:@"Account"] && [w.toolbar.selectedItemIdentifier isEqual:second.itemIdentifier], "the second pane isn't open");
+    bk_window_settings_resize(h, 500.0f, 420.0f, 1u);
+    int between = 0;
+    for (int i = 0; i < 100 && NSHeight(w.frame) < before + 119.5; i++) {
+        pumpRunLoop(0.01);
+        CHECK(fabs(NSMaxY(w.frame) - top) < 1.0 && fabs(NSMinX(w.frame) - left) < 1.0, "the top left corner moved to %s", NSStringFromRect(w.frame).UTF8String);
+        if (NSHeight(w.frame) > before + 1.0 && NSHeight(w.frame) < before + 119.0) between++;
+    }
+    CHECK(fabs(NSHeight(w.frame) - before - 120.0) < 1.0 && between > 1, "grew by %.1f in %d steps", NSHeight(w.frame) - before, between);
+    CHECK(fabs(w.minSize.height - NSHeight(w.frame)) < 1.0, "it can be made smaller than its pane: %s", NSStringFromSize(w.minSize).UTF8String);
+    bk_window_settings_resize(h, 500.0f, 200.0f, 0u);
+    CHECK(fabs(NSMaxY(w.frame) - top) < 1.0 && fabs(NSHeight(w.contentLayoutRect) - 200.0) < 1.0, "it did not shrink in place");
+    printf("settings: 2 panes, grew by 120 pt in %d steps with the top edge in place\n", between);
+    bk_window_destroy(h);
+}
+
+static void windowDetails(void) {
+    uint64_t h = makeWindow("Doc", 700.0f, 500.0f, BK_WIN_STANDARD);
+    NSWindow *w = bk_slot_get(h)->window;
+    CHECK(!w.representedURL && !w.documentEdited && w.subtitle.length == 0, "a window has a document of its own");
+    bk_window_set_represented_url(h, (const uint8_t *)"/usr/share/dict/words", 21);
+    bk_window_set_document_edited(h, 1u);
+    bk_window_set_subtitle(h, (const uint8_t *)"3 notes", 7);
+    CHECK([w.representedURL.path isEqual:@"/usr/share/dict/words"] && w.documentEdited && [w.subtitle isEqual:@"3 notes"], "document, dot or subtitle missing");
+    bk_window_set_represented_url(h, NULL, 0);
+    bk_window_set_document_edited(h, 0u);
+    bk_window_set_subtitle(h, NULL, 0);
+    CHECK(!w.representedURL && !w.documentEdited && w.subtitle.length == 0, "document, dot or subtitle stayed");
+
+    // Menus: an item that Option brings up, the About panel, and tabs only once a window asks for them
+    for (int tabs = 0; tabs < 2; tabs++) {
+        if (tabs) bk_window_set_tabbing_mode(h, 0u);
+        CHECK(NSWindow.allowsAutomaticWindowTabbing == (tabs == 1), "tabs are %d", NSWindow.allowsAutomaticWindowTabbing);
+        bk_menu_bar_begin();
+        (void)bk_menu_bar_add_standard_app_menu((const uint8_t *)"App", 3, 1u, 0x41000001u, 0x41000003u);
+        uint32_t file = bk_menu_bar_add_menu((const uint8_t *)"File", 4);
+        bk_menu_bar_add_item(file, 0x41000002u, (const uint8_t *)"New Window", 10, (const uint8_t *)"n", 1, BK_MOD_CMD);
+        bk_menu_bar_add_item_ex(file, 7u, (const uint8_t *)"Close", 5, (const uint8_t *)"w", 1, BK_MOD_CMD, NULL, 0, 0u);
+        bk_menu_bar_add_item_ex(file, 8u, (const uint8_t *)"Close All", 9, NULL, 0, 0u, NULL, 0, BK_MENU_FLAG_ALTERNATE);
+        (void)bk_menu_bar_add_standard_window_menu();
+        bk_menu_bar_finish(h);
+        NSMenu *m = menuNamed(@"File");
+        NSInteger all = [m indexOfItemWithTitle:@"Close All"];
+        NSMenuItem *alt = all > 0 ? [m itemAtIndex:all] : nil;
+        CHECK(alt.isAlternate && ![m itemAtIndex:all - 1].isAlternate, "Close All isn't an alternate item");
+        CHECK([alt.keyEquivalent isEqual:@"w"] && alt.keyEquivalentModifierMask == (NSEventModifierFlagCommand | NSEventModifierFlagOption), "Close All has the key %@", alt.keyEquivalent);
+        CHECK(([m indexOfItemWithTitle:@"New Tab"] == [m indexOfItemWithTitle:@"New Window"] + 1) == (tabs == 1), "New Tab with tabs=%d", tabs);
+        CHECK(hasAction(menuNamed(@"Window"), @selector(mergeAllWindows:)) == (tabs == 1), "tab items with tabs=%d", tabs);
+    }
+    NSMenuItem *about = [NSApp.mainMenu itemAtIndex:0].submenu.itemArray.firstObject;
+    CHECK([about.title hasPrefix:@"About"] && [about.target respondsToSelector:about.action], "the About item does nothing");
+    CHECK(w.tabbingMode == NSWindowTabbingModeAutomatic && w.tabbingIdentifier.length > 0, "the window can't be a tab");
+    BkEvent ev;
+    (void)eventsOf(h, BK_EV_MENU_ACTION, &ev);
+    [(id)NSApp.delegate newWindowForTab:nil];
+    CHECK(eventsOf(h, BK_EV_MENU_ACTION, &ev) == 1 && ev.a == 0x41000002u, "New Tab asks for no window");
+    bk_window_set_tabbing_mode(h, 2u);
+    CHECK(w.tabbingMode == NSWindowTabbingModeDisallowed, "the window can still be a tab");
+    NSWindow.allowsAutomaticWindowTabbing = NO;
+    printf("window: document, dot, subtitle, alternate item, About and opt-in tabs ok\n");
+    bk_window_destroy(h);
+}
+
+static BkMacToolbarItem toolItem(Strings *s, uint32_t id, uint32_t kind, uint32_t flags, const char *label, const char *title, const char *symbol, const char *items) {
+    BkMacToolbarItem i;
+    memset(&i, 0, sizeof(i));
+    i.item_id = id; i.kind = kind; i.flags = flags;
+    i.label_off = put(s, label); i.label_len = (uint32_t)strlen(label);
+    i.title_off = put(s, title); i.title_len = (uint32_t)strlen(title);
+    i.symbol_off = put(s, symbol); i.symbol_len = (uint32_t)strlen(symbol);
+    i.items_off = put(s, items); i.items_len = (uint32_t)strlen(items);
+    return i;
+}
+
+/// A page with tabs, a red button, a button of words and one with a symbol. `tab` is the open one.
+static void syncToolbar(uint64_t h, uint32_t flags, const char *title, double tab) {
+    Strings s = {0};
+    BkMacToolbarConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.flags = BK_MTB_ENABLED | BK_MTB_SHOW_TITLE | BK_MTB_LIGHT_MODE | flags;
+    cfg.title_off = put(&s, title);
+    cfg.title_len = (uint32_t)strlen(title);
+    BkMacToolbarItem items[5] = {
+        toolItem(&s, 1, BK_MTB_ITEM_SEGMENTED, BK_MTB_IFLAG_CENTERED | BK_MTB_IFLAG_HIGH_PRIORITY, "Kind", "", "", "sf:doc|Text\tsf:photo|Photos"),
+        toolItem(&s, 0, BK_MTB_ITEM_FLEX_SPACE, 0, "", "", "", ""),
+        toolItem(&s, 2, BK_MTB_ITEM_BUTTON, BK_MTB_IFLAG_DESTRUCTIVE, "Delete", "", "trash", ""),
+        toolItem(&s, 3, BK_MTB_ITEM_BUTTON, 0, "Edit", "Edit", "", ""),
+        toolItem(&s, 4, BK_MTB_ITEM_BUTTON, 0, "Share", "", "square.and.arrow.up", ""),
+    };
+    items[0].value = tab;
+    bk_mac_toolbar_sync(h, &cfg, items, 5, NULL, 0, (const uint8_t *)s.text, s.len);
+    pumpRunLoop(0.05);
+}
+
+static NSToolbarItem *itemWith(NSWindow *w, uint32_t id) {
+    NSString *end = [NSString stringWithFormat:@".%u", id];
+    for (NSToolbarItem *i in w.toolbar.items) if ([i.itemIdentifier hasPrefix:@"bk.tb."] && [i.itemIdentifier hasSuffix:end]) return i;
+    return nil;
+}
+
+static void toolbarCraft(void) {
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"BloodKitToolbarArrangements"];
+    uint64_t h = makeWindow("Bar", 900.0f, 500.0f, BK_WIN_STANDARD);
+    NSWindow *w = bk_slot_get(h)->window;
+    syncToolbar(h, 0u, "Notes", 1.0);
+    NSToolbarItemGroup *tabs = (NSToolbarItemGroup *)itemWith(w, 1);
+    CHECK([tabs isKindOfClass:NSToolbarItemGroup.class] && tabs.selectionMode == NSToolbarItemGroupSelectionModeSelectOne, "the tabs are no group: %@", tabs);
+    CHECK(tabs.controlRepresentation == NSToolbarItemGroupControlRepresentationAutomatic && tabs.selectedIndex == 1 && tabs.subitems.count == 2, "the group is set up wrong");
+    CHECK([w.toolbar.centeredItemIdentifiers containsObject:tabs.itemIdentifier] && tabs.visibilityPriority >= NSToolbarItemVisibilityPriorityHigh, "the tabs aren't in the middle");
+    CHECK(itemWith(w, 4).visibilityPriority < NSToolbarItemVisibilityPriorityHigh, "a plain button is as important as the tabs");
+    CHECK(!w.toolbar.allowsUserCustomization, "people can change a toolbar whose app didn't ask for it");
+    BkEvent ev;
+    (void)eventsOf(h, BK_EV_NATIVE_CONTROL_CHANGED, &ev);
+    tabs.selectedIndex = 0;
+    CHECK([NSApp sendAction:tabs.action to:tabs.target from:tabs], "the tabs have no action");
+    CHECK(eventsOf(h, BK_EV_NATIVE_CONTROL_CHANGED, &ev) == 1 && ev.a == 1u && ev.c == 0u, "a click on a tab says nothing");
+
+    // The next page has no title: the last one's is gone
+    CHECK([w.title isEqual:@"Notes"], "the title is %@", w.title);
+    syncToolbar(h, 0u, "", 0.0);
+    CHECK(w.title.length == 0, "the title of the last page stayed: %@", w.title);
+
+    // With names below the buttons, a button of words has its own only once
+    syncToolbar(h, BK_MTB_SHOW_LABELS, "Notes", 0.0);
+    CHECK(itemWith(w, 3).label.length == 0 && [itemWith(w, 3).title isEqual:@"Edit"] && [itemWith(w, 4).label isEqual:@"Share"], "names are doubled or missing");
+    syncToolbar(h, 0u, "Notes", 0.0);
+    CHECK([itemWith(w, 3).label isEqual:@"Edit"], "the name did not come back for the overflow menu");
+
+    // What a person takes out stays out on that page, also in a window that opens later, until they put it back
+    uint32_t mine = BK_MTB_CUSTOMIZABLE;
+    syncToolbar(h, mine, "Notes", 0.0);
+    CHECK(w.toolbar.allowsUserCustomization && !w.toolbar.autosavesConfiguration, "the toolbar can't be changed, or AppKit keeps one list for all pages");
+    NSToolbarItemIdentifier share = itemWith(w, 4).itemIdentifier;
+    [w.toolbar removeItemAtIndex:(NSInteger)[w.toolbar.items indexOfObject:itemWith(w, 4)]];
+    pumpRunLoop(0.1);
+    for (int i = 0; i < 3; i++) syncToolbar(h, mine, "Notes", (double)(i % 2));
+    CHECK(!itemWith(w, 4) && itemWith(w, 2) && itemWith(w, 3), "a button that was taken out came back");
+    uint64_t h2 = makeWindow("Bar 2", 900.0f, 500.0f, BK_WIN_STANDARD);
+    syncToolbar(h2, mine, "Notes", 0.0);
+    NSWindow *w2 = bk_slot_get(h2)->window;
+    CHECK(!itemWith(w2, 4) && itemWith(w2, 3), "the second window has another toolbar");
+    [w2.toolbar insertItemWithItemIdentifier:share atIndex:(NSInteger)w2.toolbar.items.count];
+    pumpRunLoop(0.1);
+    syncToolbar(h2, mine, "Notes", 0.0);
+    syncToolbar(h, mine, "Notes", 1.0);
+    CHECK(itemWith(w2, 4) && itemWith(w, 4), "a button that was put back is missing");
+    CHECK(![NSUserDefaults.standardUserDefaults objectForKey:@"BloodKitToolbarArrangements"], "kept without BK_MTB_AUTOSAVE");
+    printf("toolbar: centered group of tabs, titles, names and the person's own arrangement ok\n");
+    bk_window_destroy(h2);
+    bk_window_destroy(h);
+}
+
+static void destructiveSheet(void) {
+    uint64_t h = makeWindow("Sheet", 700.0f, 500.0f, BK_WIN_STANDARD);
+    NSWindow *w = bk_slot_get(h)->window;
+    BkSurfaceInfo info;
+    uint32_t flags = BK_SHEET_CONFIRM_ENABLED | BK_SHEET_HAS_CANCEL;
+    for (int red = 0; red < 2; red++) {
+        bk_mac_sheet_sync(h, 9, 1, 200, (const uint8_t *)"Delete?", 7, (const uint8_t *)"Delete Note", 11, flags | (red ? BK_SHEET_DESTRUCTIVE : 0u), &info);
+        pumpRunLoop(0.05);
+        NSWindow *sheet = w.sheets.firstObject;
+        for (NSWindow *other in NSApp.windows) if (!sheet && [other.title isEqual:@"Delete?"]) sheet = other;
+        NSButton *confirm = buttonIn(sheet.contentView, @"Delete Note"), *cancel = buttonIn(sheet.contentView, @"Cancel");
+        CHECK(confirm && cancel, "the sheet has no buttons");
+        CHECK(confirm.hasDestructiveAction == (red == 1) && !cancel.hasDestructiveAction, "red=%d: the button says %d", red, confirm.hasDestructiveAction);
+        CHECK([confirm.bezelColor isEqual:NSColor.systemRedColor] == (red == 1) && ![cancel.bezelColor isEqual:NSColor.systemRedColor], "red=%d: the button is %@", red, confirm.bezelColor);
+    }
+    bk_mac_sheet_sync(h, 9, 0, 0, NULL, 0, NULL, 0, 0, &info);
+    printf("sheet: the button is red only when it destroys something\n");
+    bk_window_destroy(h);
 }
 
 int main(void) {
@@ -321,6 +570,12 @@ int main(void) {
         printf("scroll: 120 mixed frames, syncTx=0, withViews=0, presentPath=%d, clipsInDocView=%lu\n",
                (int)bk_metal_present_path(slot->metal), (unsigned long)clipsInDoc);
         bk_window_destroy(sh);
+
+        // --- 5. Settings panes, window details, toolbar and destructive sheets ---
+        settingsPanes();
+        windowDetails();
+        toolbarCraft();
+        destructiveSheet();
     }
     return 0;
 }
