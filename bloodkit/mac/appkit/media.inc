@@ -364,6 +364,7 @@ static BOOL bk_is_dark(NSAppearance *a);
 
     float _lastContentX;
     float _lastContentW;
+    float _bottomInset; // the page's status bar, which it stands above
     float _lastProgress;
     uint32_t _lastFlags;
     uint32_t _lastTintArgb;
@@ -715,7 +716,7 @@ static BOOL bk_is_dark(NSAppearance *a);
     CGFloat barW = fmin(820.0, fmax(fmin(320.0, cw), cw - 48.0));
     CGFloat barH = 66.0;
     CGFloat barX = round(cx + (cw - barW) * 0.5);
-    CGFloat barY = round(canvasBounds.size.height - barH - 18.0);
+    CGFloat barY = round(canvasBounds.size.height - barH - 18.0 - _bottomInset);
     NSRect desired = NSMakeRect(barX, barY, barW, barH);
     if (!NSEqualRects(self.frame, desired)) {
         self.frame = desired;
@@ -734,6 +735,7 @@ static BOOL bk_is_dark(NSAppearance *a);
         _lastContentW = cfg->content_w;
         needsLayout = YES;
     }
+    _bottomInset = cfg->bottom_inset > 0.0f ? cfg->bottom_inset : 0.0f;
     if (cfg->flags != _lastFlags) {
         _lastFlags = cfg->flags;
         needsLayout = YES;

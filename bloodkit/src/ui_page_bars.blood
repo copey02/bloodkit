@@ -5,25 +5,508 @@ namespace bloodkit
 // From the top: the path bar, the banner and the scope bar, then the content, which scrolls by itself, and the status bar. The
 // renderers ask here for the room that is left. Without a strip (`ui_page_has_strips`) nothing here is called.
 
+// --- Describing them ---
+
+/// Built by `Page.path_bar`.
+pub struct PathBar<Msg> {
+    pub plan: UiPathBarPlan
+    /// `UiFrameInputs.pane`
+    pub pane: str
+    pub clicked_id: str
+    pub emitted: Vec<Msg>
+}
+
+/// A place that the page's own is in, from the outermost inwards. A click sends `msg`, which should go there.
+pub fn PathBar.crumb<Msg>(mut b: PathBar<Msg>, id: str, label: str, symbol: str, move msg: Msg) {
+    let key = ui_pane_key(b.pane, UI_KEY_PATH_BAR, id)
+    b.plan.items.push(UiPathItemPlan { id: key.clone(), label: label.clone(), symbol: symbol.clone() })
+    if key.len() > 0u64 && b.clicked_id == key { b.emitted.push(move msg) }
+}
+
+/// The place this page shows, at the end of the path. It isn't clicked.
+pub fn PathBar.current<Msg>(mut b: PathBar<Msg>, label: str, symbol: str = "") {
+    b.plan.items.push(UiPathItemPlan { id: "", label: label.clone(), symbol: symbol.clone() })
+}
+
+/// What `path_bar { }` starts from. Call that instead.
+pub fn ui_page_begin_path_bar<Msg>(p: Page<Msg>) -> PathBar<Msg> {
+    PathBar { plan: UiPathBarPlan { items: Vec.new() }, pane: p.inputs.pane.clone(), clicked_id: if p.inputs.consumed { "" } else { p.inputs.clicked_id.clone() }, emitted: Vec.new() }
+}
+
+/// Gives the page the path bar that `path_bar { }` described. Call that instead.
+pub fn ui_page_end_path_bar<Msg>(mut p: Page<Msg>, move b: PathBar<Msg>) {
+    for m in move b.emitted { p.emitted.push(move m) }
+    p.plan.path_bar = if b.plan.items.len() > 0u64 { .Some(move b.plan) } else { .None }
+}
+
+/// Where the page is, as a line of places under the bar at the top: folders, a project and its parts. Where there isn't room
+/// for all of them the outermost are left out.
+///
+/// ```blood
+/// d.path_bar { b =>
+///     b.crumb("home", "Library", "books.vertical", .GoTo(0u64))
+///     b.crumb("shelf", "Field guides", "folder", .GoTo(1u64))
+///     b.current("Alpine flowers")
+/// }
+/// ```
+@inline
+pub fn Page.path_bar<Msg>(mut p: Page<Msg>, body: (mut PathBar<Msg>) -> () from { body }) {
+    let b = ui_page_begin_path_bar(p)
+    body(mut b)
+    ui_page_end_path_bar(mut p, move b)
+}
+
+/// `Page.path_bar` for the destination's own page.
+@inline
+pub fn Destination.path_bar<Msg>(mut d: Destination<Msg>, body: (mut PathBar<Msg>) -> () from { body }) {
+    let b = ui_page_begin_path_bar(d.root)
+    body(mut b)
+    ui_page_end_path_bar(mut d.root, move b)
+}
+
+/// Built by `Page.status_bar_ex`.
+pub struct StatusBar<Msg> {
+    pub plan: UiStatusBarPlan
+    pub inputs: UiFrameInputs
+    pub emitted: Vec<Msg>
+    pub binding_changed: bool
+}
+
+/// A small button at the end of the bar that shows `symbol`; `label` is what the pointer and VoiceOver get to know of it.
+/// Without a symbol it shows the label. Only on the Mac: on iOS such actions belong in the toolbar.
+pub fn StatusBar.action<Msg>(mut s: StatusBar<Msg>, id: str, label: str, symbol: str, move msg: Msg, disabled: bool = false) {
+    let key = ui_key(s.inputs, UI_KEY_STATUS_BAR, id)
+    s.plan.buttons.push(UiRowButtonPlan {
+        id: key.clone(), label: label.clone(), symbol: symbol.clone(), icon_only: symbol.len() > 0u64, role: .Plain,
+        tooltip: if symbol.len() > 0u64 { label.clone() } else { "" }, disabled,
+    })
+    if !disabled && key.len() > 0u64 && !s.inputs.consumed && s.inputs.clicked_id == key { s.emitted.push(move msg) }
+}
+
+/// A thin bar beside the text that shows how much of something is done, from 0 to 1.
+pub fn StatusBar.progress<Msg>(mut s: StatusBar<Msg>, fraction: f32) { s.plan.progress = ui_fraction(fraction) }
+
+/// A small slider at the end of the bar, such as for the size of a grid's tiles. `label` is what VoiceOver says. Only on the Mac.
+pub fn StatusBar.zoom<Msg>(mut s: StatusBar<Msg>, id: str, label: str, mut val: f32, min_val: f32, max_val: f32) {
+    let key = ui_key(s.inputs, UI_KEY_STATUS_BAR, id)
+    let (lo, hi) = (min_val.to_f64(), max_val.to_f64())
+    let span: f64 = if hi > lo { hi - lo } else { 1.0 }
+    if ui_find_ctrl_ev(s.inputs, key) is .Some(ev) {
+        let next = (lo + fclamp_f32(ev.f32_val, 0.0, 1.0).to_f64() * span).to_f32()
+        if next != val {
+            val = next
+            s.binding_changed = true
+        }
+    }
+    s.plan.slider_id = key
+    s.plan.slider_label = label.clone()
+    s.plan.slider_val = val.to_f64()
+    s.plan.slider_min = lo
+    s.plan.slider_max = hi
+}
+
+/// `zoom` that sends a message with the new value in place of binding a variable.
+@inline
+pub fn StatusBar.zoom_changed<Msg>(
+    mut s: StatusBar<Msg>, id: str, label: str, value: f32, min_val: f32, max_val: f32,
+    build_msg: (f32) -> Msg from { build_msg }
+) {
+    let next = value
+    s.zoom(id, label, mut next, min_val, max_val)
+    if next != value { s.emitted.push(build_msg(next)) }
+}
+
+/// What `status_bar_ex { }` starts from. Call that instead.
+pub fn ui_page_begin_status_bar<Msg>(p: Page<Msg>, text: str) -> StatusBar<Msg> {
+    StatusBar { plan: UiStatusBarPlan { text: text.clone() }, inputs: p.inputs.clone(), emitted: Vec.new(), binding_changed: false }
+}
+
+/// Gives the page the status bar that `status_bar_ex { }` described. Call that instead.
+pub fn ui_page_end_status_bar<Msg>(mut p: Page<Msg>, move s: StatusBar<Msg>) {
+    for m in move s.emitted { p.emitted.push(move m) }
+    if s.binding_changed { p.binding_changed = true }
+    p.plan.status_bar = .Some(move s.plan)
+}
+
+/// A line of small text along the bottom of the page: how many there are, how much room is left. On iOS it stands above the
+/// tab bar, and makes room for the keyboard and for the player bar.
+///
+/// ```blood
+/// d.status_bar("12 plants, 3 to water")
+/// ```
+pub fn Page.status_bar<Msg>(mut p: Page<Msg>, text: str) { p.plan.status_bar = .Some(UiStatusBarPlan { text: text.clone() }) }
+
+/// `status_bar` with small buttons, a slider or progress at its end.
+///
+/// ```blood
+/// d.status_bar_ex("248 photos") { s =>
+///     s.action("add", "Add photos", "plus", .Add)
+///     s.zoom("size", "Tile size", mut win.tile, 80.0, 240.0)
+/// }
+/// ```
+@inline
+pub fn Page.status_bar_ex<Msg>(mut p: Page<Msg>, text: str, body: (mut StatusBar<Msg>) -> () from { body }) {
+    let s = ui_page_begin_status_bar(p, text)
+    body(mut s)
+    ui_page_end_status_bar(mut p, move s)
+}
+
+/// `Page.status_bar` for the destination's own page.
+pub fn Destination.status_bar<Msg>(mut d: Destination<Msg>, text: str) { d.root.status_bar(text) }
+
+/// `Page.status_bar_ex` for the destination's own page.
+@inline
+pub fn Destination.status_bar_ex<Msg>(mut d: Destination<Msg>, text: str, body: (mut StatusBar<Msg>) -> () from { body }) {
+    let s = ui_page_begin_status_bar(d.root, text)
+    body(mut s)
+    ui_page_end_status_bar(mut d.root, move s)
+}
+
+// --- Sizes ---
+
 /// What a window remembers for this file from one frame to the next.
 priv struct UiPageStripsRt {
-    /// What the strips of the pages that were drawn last take: scroll id of the page, points above and below its content
-    taken: Vec<(str, f32, f32)> = Vec.new()
+    /// How high the banner of a page was when it was drawn last: scroll id of the page, height of its strip
+    banners: Vec<(str, f32)> = Vec.new()
+    /// How far the scope bars that are longer than their page have been scrolled
+    scopes: Vec<UiScopeScroll> = Vec.new()
+    /// Pictures whose preview has been on screen, which they come out of (`ui_grid_picture_in`)
+    fades: Vec<UiPictureFade> = Vec.new()
+    /// iOS: what `ui_ios_strips_layout` has added to the surface's insets, above and below, until the strips are drawn
+    lent_above: f32 = 0.0
+    lent_below: f32 = 0.0
+}
+
+/// What the strips' buttons stand on. Under it is `UI_SCOPE_SCROLL_Z`'s scroll view and, on iOS, what keeps touches from the page.
+priv const UI_STRIP_BLOCK_Z: i32 = 56
+
+priv fn ui_path_bar_h(is_ios: bool) -> f32 { if is_ios { 32.0 } else { 28.0 } }
+
+/// Mac: a slider needs four points more than text and buttons.
+priv fn ui_mac_status_bar_h(page: UiPagePlan) -> f32 {
+    let .Some(s) = page.status_bar else { return 0.0 }
+    if s.slider_id.len() > 0u64 { 28.0 } else { 24.0 }
+}
+
+/// Letters of the status bar on iOS. They grow less than others do, as those of a tab bar.
+priv fn ui_ios_status_size(ctx: RenderContext) -> f32 { 12.0 * fclamp_f32(ui_header_scale(ctx), 1.0, UI_PINNED_TEXT_MAX) }
+
+priv fn ui_ios_status_bar_h(ctx: RenderContext) -> f32 { (ui_ios_status_size(ctx) * 1.25 + 11.0).round() }
+
+/// iOS: whether the status bar is shown. The keyboard and the player bar take its place.
+priv fn ui_ios_status_shows(page: UiPagePlan, lay: SafeAreaLayout, player_h: f32) -> bool {
+    page.status_bar is .Some(_) && lay.keyboard_height <= lay.insets.bottom && player_h <= 0.0
+}
+
+/// How high the strips above the content are, in a pane `w` wide.
+priv fn ui_top_strips_h(mut ctx: RenderContext, page: UiPagePlan, w: f32, margin: f32, end: f32, in_inspector: bool) -> f32 needs { BkHost } {
+    let path = if page.path_bar is .Some(_) && !in_inspector { ui_path_bar_h(ctx.is_ios_platform) } else { 0.0 }
+    path + ui_page_banner_h(mut ctx, page, w, margin, end) + ui_scope_bar_h(mut ctx, page, w)
+}
+
+// --- Drawing them ---
+
+/// Draws the strips above the content from `r.y` on, in `r.w` points. `true` while something in them moves.
+priv fn ui_draw_top_strips(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, r: Rect, page: UiPagePlan, margin: f32, end: f32, in_inspector: bool) -> bool needs { BkHost } {
+    let y = r.y
+    let moving = false
+    if !in_inspector {
+        if page.path_bar is .Some(path) {
+            let h = ui_path_bar_h(ctx.is_ios_platform)
+            ui_draw_path_bar(mut ctx, layer, Rect.new(r.x, y, r.w, h), path, margin)
+            y = y + h
+        }
+    }
+    let banner_h = ui_page_banner_h(mut ctx, page, r.w, margin, end)
+    if banner_h > 0.0 {
+        if ui_page_banner_draw(mut rt, mut ctx, layer, Rect.new(r.x, y, r.w, banner_h), page, margin, end) { moving = true }
+        y = y + banner_h
+    }
+    let scope_h = ui_scope_bar_h(mut ctx, page, r.w)
+    if scope_h > 0.0 && ui_scope_bar_draw(mut rt, mut ctx, layer, Rect.new(r.x, y, r.w, scope_h), page, margin) { moving = true }
+    moving
+}
+
+/// Draws the places of a path one after the other from the leading edge.
+priv fn ui_draw_path_bar(mut ctx: RenderContext, layer: u32, r: Rect, path: UiPathBarPlan, margin: f32) needs { BkHost } {
+    let phone = ctx.is_ios_platform
+    let size = if phone { 13.0 * fclamp_f32(ui_header_scale(ctx), 1.0, UI_PINNED_TEXT_MAX) } else { 12.0 }
+    let pill_h: f32 = if phone { 26.0 } else { 22.0 }
+    let pad: f32 = 6.0
+    // Between two places, with the mark in the middle
+    let gap: f32 = 12.0
+    let n = path.items.len()
+    let ws: Vec<f32> = Vec.with_capacity(n)
+    let sum = gap * (n.to_f32() - 1.0)
+    for i in 0..n {
+        let it = path.items[i]
+        let weight = if it.id.len() == 0u64 { 600u32 } else { 500u32 }
+        let sym = if it.symbol.len() == 0u64 { 0.0 } else if it.label.len() == 0u64 { size * 1.4 } else { size * 1.75 }
+        ws.push((pad * 2.0 + sym + ctx_measure_text(mut ctx, it.label, size, weight, false).w).ceil())
+        sum = sum + ws[i]
+    }
+    // Its text lines up with what is below, so the first shape begins before the margin
+    let avail = r.w - margin * 2.0 + pad * 2.0
+    let first = 0u64
+    let more_w = size + gap
+    while first + 1u64 < n && sum + (if first > 0u64 { more_w } else { 0.0 }) > avail {
+        sum = sum - ws[first] - gap
+        first = first + 1u64
+    }
+    let x = r.x + margin - pad
+    let mid = rect_center_y(r)
+    let faint = if ctx.prefs.increase_contrast != 0u32 { ctx.palette.text_secondary } else { ctx.palette.text_tertiary }
+    let mark = if ctx_is_rtl(ctx) { "chevron.compact.left" } else { "chevron.compact.right" }
+    ctx_push_decorative(mut ctx)
+    if first > 0u64 {
+        ctx_add_symbol(mut ctx, layer, "ellipsis", x + pad + size * 0.5, mid, size, 500u32, faint, VIBRANCY_NONE)
+        x = x + pad + size
+        ctx_add_symbol(mut ctx, layer, mark, x + gap * 0.5, mid, size, 500u32, faint, VIBRANCY_NONE)
+        x = x + gap
+    }
+    ctx_pop_decorative(mut ctx)
+    let end = r.x + r.w - margin + pad
+    for i in first..n {
+        let it = path.items[i]
+        let here = it.id.len() == 0u64
+        let w = fmin_f32(ws[i], fmax_f32(end - x, pill_h))
+        let pr = ui_on_pixels(ctx, Rect.new(x, mid - pill_h * 0.5, w, pill_h))
+        let pressed = !here && ctx.pressed_id == it.id
+        if pressed || (!here && !phone && ctx.hovered_id == it.id) {
+            ctx_add_rect(mut ctx, layer, pr, color_with_alpha(ctx.palette.text_primary, if pressed { 0.12 } else { 0.06 }), if phone { pill_h * 0.5 } else { 6.0 }, 0.0, Color.clear())
+        }
+        let ink = if here { ctx.palette.text_primary } else { ctx.palette.text_secondary }
+        let weight = if here { 600u32 } else { 500u32 }
+        let tx = pr.x + pad
+        ctx_push_decorative(mut ctx)
+        if it.symbol.len() > 0u64 {
+            ctx_add_symbol(mut ctx, layer, ui_platform_symbol(it.symbol, phone), tx + size * 0.7, mid, size, 500u32, ink, VIBRANCY_NONE)
+            tx = tx + size * 1.75
+        }
+        let m = ctx_measure_text(mut ctx, it.label, size, weight, false)
+        let _ = ctx_add_text_truncated(mut ctx, layer, it.label, tx, mid - m.h * 0.5, fmax_f32(pr.x + pr.w - pad - tx, 1.0) + 0.5, size, weight, false, ink, VIBRANCY_NONE)
+        if i + 1u64 < n { ctx_add_symbol(mut ctx, layer, mark, x + w + gap * 0.5, mid, size, 500u32, faint, VIBRANCY_NONE) }
+        ctx_pop_decorative(mut ctx)
+        if here {
+            let hr = HitRegion.new("__bk_path_here", pr, -200, AX_ROLE_STATIC_TEXT, it.label)
+            hr.selected = true
+            ctx_add_hit(mut ctx, hr)
+        } else {
+            if !phone && ctx.focused_id == it.id && ctx.prefs.is_active != 0u32 { draw_focus(mut ctx, layer, Rect.new(pr.x + 3.0, pr.y + 3.0, pr.w - 6.0, pr.h - 6.0), 3.0) }
+            let hr = HitRegion.new(it.id, if phone { Rect.new(pr.x, r.y - 6.0, pr.w, r.h + 12.0) } else { pr }, UI_SCOPE_SCROLL_Z, AX_ROLE_BUTTON, if it.label.len() > 0u64 { it.label } else { ui_key_id(it.id) })
+            ctx_add_hit(mut ctx, hr)
+        }
+        x = x + w + gap
+    }
+}
+
+/// The text of a status bar in the middle of `r`, or as near to it as `trail` points at the end allow, and its progress.
+priv fn ui_draw_status_text(mut ctx: RenderContext, layer: u32, r: Rect, s: UiStatusBarPlan, size: f32, trail: f32) needs { BkHost } {
+    let bar_w: f32 = if s.progress is .Some(_) { 64.0 } else { 0.0 }
+    let bar_gap: f32 = if bar_w > 0.0 && s.text.len() > 0u64 { 8.0 } else { 0.0 }
+    let m = ctx_measure_text_style(mut ctx, s.text, size, 500u32, FONT_TABULAR)
+    let room = fmax_f32(r.w - trail - 12.0 - bar_w - bar_gap, 1.0)
+    let tw = fmin_f32(m.w, room)
+    let all = tw + bar_gap + bar_w
+    let x = fmax_f32(fmin_f32(r.x + (r.w - all) * 0.5, r.x + r.w - trail - all), r.x + 12.0)
+    let mid = rect_center_y(r)
+    ctx_push_decorative(mut ctx)
+    let _ = ctx_add_text_truncated_style(mut ctx, layer, s.text, x, mid - m.h * 0.5, tw + 0.5, size, 500u32, FONT_TABULAR, ctx.palette.text_secondary, VIBRANCY_NONE)
+    if s.progress is .Some(v) { ui_draw_progress_line(mut ctx, layer, Rect.new(x + tw + bar_gap, mid - UI_PROGRESS_H * 0.5, bar_w, UI_PROGRESS_H), v, ui_shape_accent(ctx)) }
+    ctx_pop_decorative(mut ctx)
+    if all <= 0.0 { return }
+    let hr = HitRegion.new("__bk_status_text", Rect.new(x, r.y, all, r.h), -200, if bar_w > 0.0 { AX_ROLE_PROGRESS } else { AX_ROLE_STATIC_TEXT }, s.text)
+    if s.progress is .Some(v) { hr.value_str = ui_percent_text(v.to_f64()) }
+    ctx_add_hit(mut ctx, hr)
+}
+
+priv fn ui_mac_draw_status_bar(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, r: Rect, s: UiStatusBarPlan) needs { BkHost } {
+    let line = ui_hairline(ctx)
+    ctx_add_rect(mut ctx, layer, Rect.new(r.x, r.y, r.w, line), if ctx.prefs.increase_contrast != 0u32 { ctx.palette.border_strong } else { ctx.palette.divider }, 0.0, 0.0, Color.clear())
+    let mid = rect_center_y(r)
+    let x = r.x + r.w - 8.0
+    // AppKit moves a control that reaches into a list along with the list: these end where the bar does
+    ctx_push_clip(mut ctx, r)
+    if s.slider_id.len() > 0u64 {
+        x = x - 96.0
+        let span = s.slider_max - s.slider_min
+        let v = if span > 0.0 { fclamp_f32(((s.slider_val - s.slider_min) / span).to_f32(), 0.0, 1.0) } else { 0.0 }
+        if mac_slider_hosted(mut ctx, s.slider_id, s.slider_label, Rect.new(x, mid - 11.0, 96.0, 22.0), mut v, 0u64, false) {
+            rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(s.slider_id), surface_id: ctx.surface_id, kind: NCTL_KIND_SLIDER, int_val: 0i64, f32_val: v, f64_val: v.to_f64(), color_val: Color.clear() })
+            rt.needs_settle = true
+        }
+        x = x - 8.0
+    }
+    for k in 0..s.buttons.len() {
+        let b = s.buttons[s.buttons.len() - 1u64 - k]
+        let w = if b.icon_only { 24.0 } else { ctx_measure_text(mut ctx, b.label, 11.0, 500u32, false).w.ceil() + 12.0 }
+        x = x - w
+        let br = ui_on_pixels(ctx, Rect.new(x, mid - 11.0, w, 22.0))
+        if b.icon_only && ctx_use_mac_native_controls(ctx) {
+            // AppKit's own, for the text it shows under the pointer
+            let fl = NCTL_SYNTH_CLICK | NCTL_STYLE_SUBTLE | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 }) | (if b.disabled { NCTL_DISABLED } else { 0u32 })
+            ctx_push_layer(mut ctx, layer)
+            ctx_add_native_control(mut ctx, b.id, NCTL_KIND_BUTTON, br, UI_SCOPE_SCROLL_Z, AX_ROLE_BUTTON, fl, 0.0, 0.0, 1.0, 1.0, Color.clear(), b.label, "", "\t${b.symbol}\t${b.tooltip}", false)
+            ctx_pop_layer(mut ctx)
+        } else {
+            ui_draw_quiet_button(mut ctx, layer, br, b.id, b.label, b.symbol, if b.icon_only { 13.0 } else { 11.0 }, 500u32, ctx.palette.text_secondary, UI_SCOPE_SCROLL_Z, b.label, b.disabled)
+        }
+        x = x - 2.0
+    }
+    ctx_pop_clip(mut ctx)
+    ui_draw_status_text(mut ctx, layer, r, s, 11.0, r.x + r.w - x + 8.0)
+}
+
+// --- Mac ---
+
+priv fn ui_note_banner(mut rt: UiWindowRuntime, page: UiPagePlan, h: f32) {
+    let id = ui_page_scroll_id(page)
+    for i in 0..rt.strips.banners.len() {
+        if rt.strips.banners[i].0 != id { continue }
+        if (rt.strips.banners[i].1 - h).abs() > 0.1 {
+            rt.strips.banners[i].1 = h
+            // Something that is told its size before it is drawn was told another
+            if ui_page_chat(page) is .Some(_) || ui_page_canvas(page) is .Some(_) { rt.needs_settle = true }
+        }
+        return
+    }
+    rt.strips.banners.push((id, h))
+    if (h - ui_banner_guess(page)).abs() > 0.1 && (ui_page_chat(page) is .Some(_) || ui_page_canvas(page) is .Some(_)) { rt.needs_settle = true }
+}
+
+/// A banner with one line of text.
+priv fn ui_banner_guess(page: UiPagePlan) -> f32 {
+    let .Some(b) = page.banner else { return 0.0 }
+    40.0 + (if b.message.len() > 0u64 { 12.0 } else { 0.0 }) + (if b.progress is .Some(_) { 9.0 } else { 0.0 }) + (if page.scope is .Some(_) { 8.0 } else { 16.0 })
 }
 
 /// Mac: draws the strips of a page around `area` and returns what is left for its content. `bottom` is what the player bar
 /// covers. A frame that only fills tiles (`rt.tile_fill_only`) wants the room and nothing drawn.
-priv fn ui_mac_page_strips(mut _rt: UiWindowRuntime, mut _ctx: RenderContext, _win_handle: u64, area: Rect, _page: UiPagePlan, _in_inspector: bool, _bottom: f32, mut _moving: bool) -> Rect needs { BkHost } { area }
+priv fn ui_mac_page_strips(mut rt: UiWindowRuntime, mut ctx: RenderContext, _win_handle: u64, area: Rect, page: UiPagePlan, in_inspector: bool, _bottom: f32, mut moving: bool) -> Rect needs { BkHost } {
+    let margin: f32 = if in_inspector { 10.0 } else { 12.0 }
+    let above = ui_top_strips_h(mut ctx, page, area.w, margin, margin, in_inspector)
+    let below = if in_inspector { 0.0 } else { ui_mac_status_bar_h(page) }
+    let rest = Rect.new(area.x, area.y + above, area.w, fmax_f32(area.h - above - below, 1.0))
+    if rt.tile_fill_only { return rest }
+    let layer = LAYER_BASE_CHROME
+    if page.banner is .Some(_) { ui_note_banner(mut rt, page, ui_page_banner_h(mut ctx, page, area.w, margin, margin)) }
+    if ui_draw_top_strips(mut rt, mut ctx, layer, Rect.new(area.x, area.y, area.w, above), page, margin, margin, in_inspector) { moving = true }
+    if above > 0.0 && (page.scope is .Some(_) || (page.path_bar is .Some(_) && !in_inspector)) {
+        let line = ui_hairline(ctx)
+        ctx_add_rect(mut ctx, layer, Rect.new(area.x, area.y + above - line, area.w, line), if ctx.prefs.increase_contrast != 0u32 { ctx.palette.border_strong } else { ctx.palette.divider }, 0.0, 0.0, Color.clear())
+    }
+    if below > 0.0 {
+        if page.status_bar is .Some(s) { ui_mac_draw_status_bar(mut rt, mut ctx, layer, Rect.new(area.x, area.y + area.h - below, area.w, below), s) }
+    }
+    rest
+}
 
 /// Mac: the same room, before anything of the frame is drawn, for a canvas that has to know its size.
-priv fn ui_mac_strips_rest(_rt: UiWindowRuntime, _page: UiPagePlan, area: Size, _in_inspector: bool) -> Size { area }
+priv fn ui_mac_strips_rest(rt: UiWindowRuntime, page: UiPagePlan, area: Size, in_inspector: bool) -> Size {
+    let h = if page.scope is .Some(_) { 44.0 } else { 0.0 }
+    if !in_inspector { h = h + ui_mac_status_bar_h(page) + (if page.path_bar is .Some(_) { ui_path_bar_h(false) } else { 0.0 }) }
+    if page.banner is .Some(_) {
+        let id = ui_page_scroll_id(page)
+        let known = ui_banner_guess(page)
+        for i in 0..rt.strips.banners.len() { if rt.strips.banners[i].0 == id { known = rt.strips.banners[i].1 } }
+        h = h + known
+    }
+    Size.new(area.w, fmax_f32(area.h - h, 1.0))
+}
 
 /// Mac: how far the player bar moves up for the status bar under it.
-priv fn ui_mac_accessory_lift(_plan: UiPlan) -> f32 { 0.0 }
+priv fn ui_mac_accessory_lift(plan: UiPlan) -> f32 {
+    let di = ui_find_active_dest(plan, true)
+    if di < 0i64 { return 0.0 }
+    let d = plan.destinations[di.to_u64()]
+    let n = d.pushed_pages.len()
+    ui_mac_status_bar_h(if n > 0u64 { d.pushed_pages[n - 1u64] } else { d.root_page })
+}
+
+// --- iOS ---
+
+/// iOS: how high the strips above and below a page's content are.
+priv fn ui_ios_strip_hs(mut ctx: RenderContext, lay: SafeAreaLayout, page: UiPagePlan) -> (f32, f32) needs { BkHost } {
+    let above = ui_top_strips_h(mut ctx, page, lay.win_w - lay.insets.left - lay.insets.right, lay.margin_leading, lay.margin_trailing, false)
+    let below = if ui_ios_status_shows(page, lay, ios_hosted_bars_layout(ctx).acc_h) { ui_ios_status_bar_h(ctx) } else { 0.0 }
+    (above, below)
+}
 
 /// iOS: the layout with the room of a page's strips added to the safe area, so that content scrolls under them and rests
 /// beside them.
-priv fn ui_ios_strips_layout(mut _rt: UiWindowRuntime, mut _ctx: RenderContext, lay: SafeAreaLayout, _page: UiPagePlan) -> SafeAreaLayout needs { BkHost } { lay }
+priv fn ui_ios_strips_layout(mut rt: UiWindowRuntime, mut ctx: RenderContext, lay: SafeAreaLayout, page: UiPagePlan) -> SafeAreaLayout needs { BkHost } {
+    let (above, below) = ui_ios_strip_hs(mut ctx, lay, page)
+    let out = lay
+    out.insets.top = lay.insets.top + above
+    out.insets.bottom = lay.insets.bottom + below
+    rt.strips.lent_above = 0.0
+    rt.strips.lent_below = 0.0
+    // A chat and a page's one canvas ask the surface itself how much of it is free
+    if !rt.tile_fill_only && (ui_page_chat(page) is .Some(_) || ui_page_canvas(page) is .Some(_)) {
+        rt.strips.lent_above = above
+        rt.strips.lent_below = below
+        ctx.surface_insets.top = ctx.surface_insets.top + above
+        ctx.surface_insets.bottom = ctx.surface_insets.bottom + below
+    }
+    out
+}
 
 /// iOS: draws the strips over the page's content. `lay` is the page's layout without them. `true` while something in them moves.
-priv fn ui_ios_draw_page_strips(mut _rt: UiWindowRuntime, mut _ctx: RenderContext, _win_handle: u64, _lay: SafeAreaLayout, _page: UiPagePlan) -> bool needs { BkHost } { false }
+priv fn ui_ios_draw_page_strips(mut rt: UiWindowRuntime, mut ctx: RenderContext, _win_handle: u64, lay: SafeAreaLayout, page: UiPagePlan) -> bool needs { BkHost } {
+    let (lent_above, lent_below) = (rt.strips.lent_above, rt.strips.lent_below)
+    let lay = lay
+    lay.insets.top = lay.insets.top - lent_above
+    lay.insets.bottom = lay.insets.bottom - lent_below
+    ctx.surface_insets.top = ctx.surface_insets.top - lent_above
+    ctx.surface_insets.bottom = ctx.surface_insets.bottom - lent_below
+    rt.strips.lent_above = 0.0
+    rt.strips.lent_below = 0.0
+
+    let (above, below) = ui_ios_strip_hs(mut ctx, lay, page)
+    // Over all that a page draws
+    let layer = LAYER_GLASS_CHROME
+    let plain = ui_page_chat(page) is .Some(_) || ui_page_canvas(page) is .Some(_)
+    let bg = if plain { ios_system_colors(mut ctx).bg } else { ios_grouped_bg_in(mut ctx) }
+    let line = ui_hairline(ctx)
+    let edge = if ctx.prefs.increase_contrast != 0u32 { ctx.palette.border_strong } else { ctx.palette.divider }
+    let id = ui_page_scroll_id(page)
+    let moving = false
+    let scrolled = false
+    for i in 0..rt.scrolls.len() {
+        if rt.scrolls[i].id != id { continue }
+        scrolled = rt.scrolls[i].ios_y.offset_y > 0.5
+        // UIKit knows of the safe area at the bottom, and not of the strip above it
+        if below > 0.0 && rt.scrolls[i].ios_y.content_inset_top > 0.1 {
+            let sid = fnv1a_u32(id)
+            for k in 0..ctx.native_scroll_pending.len() {
+                if ctx.native_scroll_pending[k].scroll_id == sid { ctx.native_scroll_pending[k].content_h = ctx.native_scroll_pending[k].content_h + below.to_f64() }
+            }
+        }
+        break
+    }
+    if above > 0.0 {
+        let end = lay.insets.top + above
+        ctx_add_rect(mut ctx, layer, Rect.new(0.0, 0.0, lay.win_w, end), bg, 0.0, 0.0, Color.clear())
+        if scrolled { ctx_add_rect(mut ctx, layer, Rect.new(0.0, end - line, lay.win_w, line), edge, 0.0, 0.0, Color.clear()) }
+        ui_ios_block_page(mut ctx, "__bk_strips_above", Rect.new(0.0, lay.insets.top, lay.win_w, above))
+        let r = Rect.new(lay.insets.left, lay.insets.top, lay.win_w - lay.insets.left - lay.insets.right, above)
+        if ui_draw_top_strips(mut rt, mut ctx, layer, r, page, lay.margin_leading, lay.margin_trailing, false) { moving = true }
+    }
+    if below > 0.0 {
+        if page.status_bar is .Some(s) {
+            let y = lay.win_h - lay.insets.bottom - below
+            ctx_add_rect(mut ctx, layer, Rect.new(0.0, y, lay.win_w, lay.win_h - y), bg, 0.0, 0.0, Color.clear())
+            ctx_add_rect(mut ctx, layer, Rect.new(0.0, y, lay.win_w, line), edge, 0.0, 0.0, Color.clear())
+            ui_ios_block_page(mut ctx, "__bk_strips_below", Rect.new(0.0, y, lay.win_w, below))
+            ui_draw_status_text(mut ctx, layer, Rect.new(lay.insets.left, y, lay.win_w - lay.insets.left - lay.insets.right, below), s, ui_ios_status_size(ctx), 12.0)
+        }
+    }
+    moving
+}
+
+/// Keeps touches on a strip from the rows that are scrolled under it.
+priv fn ui_ios_block_page(mut ctx: RenderContext, id: str, r: Rect) {
+    let hr = HitRegion.new(id, r, UI_STRIP_BLOCK_Z, AX_ROLE_GROUP, "")
+    hr.ax_hidden = true
+    ctx_add_hit(mut ctx, hr)
+}
