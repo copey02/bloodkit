@@ -210,6 +210,7 @@ BloodKit scroll benchmarks and macOS input/render/present measurements.
 - [docs/LOW_LEVEL_API.md](docs/LOW_LEVEL_API.md) — `RenderContext`, custom Metal passes, and raw events
 - [docs/TESTING.md](docs/TESTING.md) — repository AppKit and UIKit test harnesses
 - [skills/bloodkit/SKILL.md](skills/bloodkit/SKILL.md) — compact coding-agent skill
+- [skills/bloodkit-design/SKILL.md](skills/bloodkit-design/SKILL.md) — coding-agent skill for designing screens, with an iPhone Duo guide
 - [CHANGELOG.md](CHANGELOG.md) — version history and upgrade notes
 - [CONTRIBUTING.md](CONTRIBUTING.md) — local checks and pull request guidelines
 - [SECURITY.md](SECURITY.md) — how to report a vulnerability privately
