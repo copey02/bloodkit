@@ -17,13 +17,15 @@
 #import <pwd.h>
 #import <sys/stat.h>
 
-// Linked from here, so that no release build has them for this
+// For a host that compiles this file by itself. In an app `package.blood` names them, and Blood's own compiler takes no such asm
+#if __has_extension(gnu_asm)
 __asm__(".linker_option \"-framework\", \"ScreenCaptureKit\"");
 __asm__(".linker_option \"-framework\", \"AVFoundation\"");
 __asm__(".linker_option \"-framework\", \"CoreMedia\"");
 __asm__(".linker_option \"-framework\", \"CoreVideo\"");
 __asm__(".linker_option \"-framework\", \"CoreText\"");
 __asm__(".linker_option \"-framework\", \"ImageIO\"");
+#endif
 
 enum { DEV_KEEP = 160, DEV_SHOW = 48 };             // frames in memory, and on the sheet
 static const double DEV_QUIET = 0.35;               // seconds without a change: it is over
@@ -216,7 +218,8 @@ static BOOL g_launching; // to be recorded as soon as there is a window
     BOOL _shows;              // there was a frame that isn't blank
     double _acted, _moved;    // when something was done last, and when something changed at all
     NSString *_why;
-    BOOL _streams, _backing;  // the stream gave a frame; it won't, and the backing is all there is
+    BOOL _streams, _backing;  // the stream gave a frame; it won't, or no more, and the backing is all there is
+    BOOL _suspended, _joins;  // macOS suspended the stream; the next frame is the backing's first after the stream's last
     NSUInteger _frames, _changes, _stride, _dropped, _blank;
     NSString *_reason;        // why it isn't the stream
     NSTask *_task;            // the broker's
@@ -315,6 +318,24 @@ static BOOL g_launching; // to be recorded as soon as there is a window
     [self withoutStream:[session[@"CGSSessionScreenIsLocked"] boolValue] ? [why stringByAppendingString:@" while the screen is locked"] : why];
 }
 
+- (void)checkSuspended {
+    __block BOOL still = NO;
+    dispatch_sync(_queue, ^{ still = self->_suspended; });
+    if (still) [self lostStream:@"macOS suspended the stream"];
+}
+
+/// It gave frames, and now it gives no more. Those stay, and the backing goes on from there. A broker would come too late.
+- (void)lostStream:(NSString *)why {
+    if (_over || _reason) return;
+    dispatch_sync(_queue, ^{ self->_joins = YES; });
+    if ([self.capture isEqual:@"sck"] || ![self takeBacking]) return [self addNote:[NSString stringWithFormat:@"ScreenCaptureKit gave no frames for a part of the recording: %@.", why]];
+    _reason = why;
+    _backing = YES;
+    [_stream stopCaptureWithCompletionHandler:nil];
+    _stream = nil;
+    [self addNote:[NSString stringWithFormat:@"Recorded from the window's backing from the middle on, not with ScreenCaptureKit: %@. Frames can be missing.", why]];
+}
+
 /// ScreenCaptureKit is no use. What comes next is the broker with the backing beside it, or the backing alone.
 - (void)withoutStream:(NSString *)why {
     if (_over || _reason) return;
@@ -401,8 +422,12 @@ static BOOL g_launching; // to be recorded as soon as there is a window
     NSDictionary *info = ((__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false)).firstObject;
     CVPixelBufferRef px = CMSampleBufferGetImageBuffer(sample);
     SCFrameStatus status = [info[SCStreamFrameInfoStatus] integerValue];
-    if (status == SCFrameStatusSuspended && !_streams) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self checkStream:@"macOS suspended the stream"]; });
+    _suspended = status == SCFrameStatusSuspended;
+    if (_suspended) {
+        BOOL streams = _streams;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (streams) [self checkSuspended]; else [self checkStream:@"macOS suspended the stream"];
+        });
     }
     if (status != SCFrameStatusComplete || !px) return; // nothing new was drawn
     static mach_timebase_info_data_t base;
@@ -446,8 +471,7 @@ static BOOL g_launching; // to be recorded as soon as there is a window
         if (self->_over) return;
         __block BOOL any = NO;
         dispatch_sync(self->_queue, ^{ any = self->_streams; });
-        if (any) [self addNote:[NSString stringWithFormat:@"The recording stopped early: %@.", error.localizedDescription]];
-        else [self withoutStream:error.localizedDescription];
+        if (any) [self lostStream:error.localizedDescription]; else [self withoutStream:error.localizedDescription];
     });
 }
 
@@ -457,6 +481,14 @@ static BOOL g_launching; // to be recorded as soon as there is a window
 - (void)take:(CVPixelBufferRef)px at:(double)at {
     if (_over) return;
     BOOL first = !_last, early = _start > 0.0 && at < _start;
+    if (_joins) { // the same window looks a little different in the other way
+        _joins = NO;
+        if (_last && dev_alike(_last, px, 1)) {
+            CVPixelBufferRetain(px);
+            CVPixelBufferRelease(_last);
+            _last = px;
+        }
+    }
     if (!_shows && (_streams || !dev_blank(px))) _shows = YES;
     if (!early) _frames++;
     if (!first && dev_same_pixels(_last, px)) return;
@@ -731,7 +763,7 @@ static BOOL g_launching; // to be recorded as soon as there is a window
         for (NSUInteger i = 0; i < most; i++) [shown addObject:self->_kept[most < 2 ? 0 : (i * (n - 1) + (most - 1) / 2) / (most - 1)]];
         if (self->_brokered) {
             [self addNote:[NSString stringWithFormat:@"Recorded by the capture broker, not by the app itself: %@. It takes fewer frames, and a time is right to about one of them.", self->_reason]];
-        } else if (self->_reason) {
+        } else if (self->_reason && !self->_streams) {
             [self addNote:[NSString stringWithFormat:@"Recorded from the window's backing, not with ScreenCaptureKit: %@. Frames can be missing.", self->_reason]];
             if (wrong) [self addNote:[NSString stringWithFormat:@"The capture broker was no help: %@.", wrong]];
         }
