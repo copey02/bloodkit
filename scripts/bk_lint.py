@@ -76,8 +76,7 @@ title subtitle text value note foot badge label section confirm cancel context_a
 swipe_trailing option option_ex primary_button secondary_button empty_state empty_state_plain no_results loading alert toast
 button_tinted search tabs sidebar_section large_title text_right text_center
 """.split())
-# Heuristics about cost and looks: reported as warnings, but they fail neither `--strict` nor `bk verify`. `bk audit --craft`
-# looks at the finished pages and does fail for grouped buttons.
+# Heuristics about cost and looks: reported as warnings, but they fail neither `--strict` nor `bk verify`.
 ADVISORY = {"bk/raw-directional-symbol", "bk/draw-loop", "bk/draw-sort", "bk/draw-scan", "bk/grouped-buttons"}
 # What a form section can hold without a box (`ui_control_has_shape`)
 FILLED = {"button_row", "prominent_button", "prominent_button_tinted"}

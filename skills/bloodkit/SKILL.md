@@ -55,7 +55,7 @@ in an untitled section of its own, which has no box. Never among fields, nor und
 Call `d.keep_detail()` on every list+detail destination, so the Mac inspector stays as the person left it. Empty data:
 `empty_state` (a noun title of 2–5 words, one sentence of 4–14 words, a button of at most 3 words that says what it
 does). Filtered to nothing: `no_results`, no button. Sidebar: at most 8 places, 3 headings and 20 letters a name, never
-the app's name. Run `./bin/bk audit --beauty` before calling a screen done.
+the app's name. Run `./bin/bk audit` before calling a screen done.
 
 ## Three shapes
 
@@ -167,7 +167,7 @@ Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `ac
 ./bin/bk run ios --udid UDID  # omit --udid UDID for automatic selection
 ./bin/bk look ios      # one PNG of the app in light, dark and the largest text
 ./bin/bk look mac --surface sheet  # that sheet alone; also popover, or main for the window
-./bin/bk audit --beauty  # layout, accessibility and taste, with a score; --craft is taste alone
+./bin/bk audit         # layout and accessibility faults, and blank pages
 ./bin/bk audit --stress  # layout also with long, right-to-left, high-contrast and largest text
 ./bin/bk doctor --fix  # repair the toolchain where possible, then warm up
 ./bin/bk warmup        # build the host caches, start the daemon and boot a simulator, so the next build is quick
@@ -191,6 +191,6 @@ The scripts in `scripts/` also work on their own.
 
 1. `./bin/bk test` passes, with a test for each new `Msg` in `on`.
 2. The Mac and the iOS Simulator builds both work.
-3. `bk dev` prints no warnings about repeated or changing ids, and `./bin/bk audit --beauty` finds nothing.
+3. `bk dev` prints no warnings about repeated or changing ids, and `./bin/bk audit` finds nothing.
 4. Check the Mac, an iPhone and an open and closed iPhone Duo. Try light and dark modes, the largest text size and both orientations where supported.
 5. Say what you did not run. A simulator does not prove scrolling, haptics, memory or launch time on a real phone.

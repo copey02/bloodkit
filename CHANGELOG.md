@@ -49,9 +49,8 @@ List only what is merged on main. Take the entry from the pull request's title.
 - 2026-12-29: Leave out the box around a form section with `f.plain`, `f.plain_ex` or `s.style(.Plain)`, or keep it with
   `s.style(.Grouped)`. An untitled section that holds only buttons or pictures has none by itself.
 - 2026-12-29: Align numbers in a Mac table at the column's right edge with `c.column_right`, in digits of one width.
-- 2026-12-29: Judge taste with `bk audit --craft` and `--beauty`: filled buttons among fields, ink that is too pale for its fill,
-  crowded bars, an inspector or page with nothing in it, corners that don't fit and glass that is hard to read. `bk verify`
-  looks at it too, and 20 of the points of `bk scorecard` are for it.
+- 2026-12-30: Find pages with nothing on them with `bk audit`, not even an empty state. It also measures text on glass now, and
+  the Mac's inspector.
 - 2026-12-29: Take a picture of an open sheet or popover alone with `bk look mac --surface sheet` or `popover`.
 - 2026-12-29: Add the `bloodkit-design` skill, which helps coding agents choose structure and controls for a screen and adapt it to
   iPhone Duo (#87).
@@ -79,7 +78,7 @@ List only what is merged on main. Take the entry from the pull request's title.
   iPhone. `--baseline` finds what changed.
 - 2026-12-30: Compare the iPhone's pictures with an earlier run with `bk look ios --baseline`, or take them without a simulator with
   `--catalyst`.
-- 2026-12-30: Add the `chat`, `cards` and `craft-reference` recipes.
+- 2026-12-30: Add the `chat`, `cards` and `small-app` recipes.
 - 2026-12-30: Set the texts of the Mac's About panel with `mac.copyright` and `mac.credits` in `bk.json`.
 
 ### Changed
@@ -140,6 +139,12 @@ List only what is merged on main. Take the entry from the pull request's title.
   keyboard. A selection in the text area itself still comes first (#85).
 - 2026-12-29: Keep what tests copy off the system's clipboard. A process without a window, such as `blood test` and `bk audit`,
   has a clipboard of its own, and `BK_TEST_CLIPBOARD=1` gives one to an app with windows (#85).
+
+### Removed
+
+- 2026-12-30: Remove the craft audit: `bk audit --craft`, its rules and the `ui_audit_craft_*` functions. It judged taste by numbers,
+  which said little about how good an app looks. `bk lint` still warns about filled buttons among fields. Look at the
+  pictures of `bk look` instead.
 
 ## [0.7.0] - 2026-12-29
 

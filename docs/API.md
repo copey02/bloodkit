@@ -20,7 +20,7 @@ in an untitled section of its own, which has no box. Never among fields, nor und
 Call `d.keep_detail()` on every list+detail destination, so the Mac inspector stays as the person left it. Empty data:
 `empty_state` (a noun title of 2–5 words, one sentence of 4–14 words, a button of at most 3 words that says what it
 does). Filtered to nothing: `no_results`, no button. Sidebar: at most 8 places, 3 headings and 20 letters a name, never
-the app's name. Run `./bin/bk audit --beauty` before calling a screen done.
+the app's name. Run `./bin/bk audit` before calling a screen done.
 
 ## App & Navigation (`App<Msg>`, `Destination<Msg>`, `Page<Msg>`)
 
