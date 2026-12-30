@@ -19,6 +19,22 @@ import verify_plan
 
 LOCKS_ORDER = ("verify", "heavy", "blood", "entry_gen", "out_dir", "sim_udid")
 AUDIT_FIX = {
+    "craft-toolbar-budget": "Move the less-used buttons to p.toolbar_menu, or out of the player bar.",
+    "craft-toolbar-primary": "Keep one .Primary, declared last, for the page's main action. Adding and deleting are .Plain.",
+    "craft-toolbar-symbols-title": "Use an outline symbol, and a page title that isn't the app's name.",
+    "craft-sidebar-density": "Keep to 8 places, 3 headings and 20 letters, without the app's name.",
+    "craft-inspector-scope": "Leave the main action to the page's toolbar and don't repeat a heading.",
+    "craft-empty-cta": "Give p.empty_state a button that adds the first one.",
+    "craft-empty-copy": "Name what is missing in 2 to 5 words, then say how to change that in one sentence.",
+    "craft-blank": "Show content, p.empty_state or a loading row.",
+    "craft-grouped-buttons": "Put the action in the page's toolbar, or make it a row with s.button.",
+    "craft-button-contrast": "Choose a darker colour for the button: s.prominent_button_tinted.",
+    "craft-depth-cues": "Keep one border or one shadow around a surface, and no card in a card.",
+    "craft-concentric-radii": "Make the inner radius the outer one minus the space between them.",
+    "craft-inspector-void": "Show what is selected, or p.empty_state_plain that says nothing is.",
+    "craft-ascii-ellipsis": "Write “…” instead of three full stops.",
+    "craft-tabular-values": "Draw a time that changes with cv.mono_text.",
+    "craft-hit-target": "Make what is clicked at least 32 x 32 pt on a Mac.",
     "pseudo-truncated": "Allow expanded localized text to wrap.",
     "hc-border": "Increase border contrast in high contrast mode.",
     "dwc-color-only": "Add a symbol or text alongside color.",
@@ -519,7 +535,7 @@ def stage_audit(root, plan, args, env, deadline, logs):
     if not script.is_file():
         return "skipped", 0.0, [], None
     env = dict(env, BK_AUDIT_ROOT=str(root))
-    cmd = ["/bin/bash", str(script), "--app", app_dir, "--json"]
+    cmd = ["/bin/bash", str(script), "--app", app_dir, "--beauty", "--json"]
     rc, out, elapsed, timed_out = run_command(cmd, root, remaining(deadline), env, logs / "audit.log")
     if timed_out:
         return "timeout", elapsed, [], "run --stage audit --budget-ms 60000"
