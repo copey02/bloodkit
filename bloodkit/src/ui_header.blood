@@ -176,7 +176,15 @@ priv fn ui_header_fit(mut ctx: RenderContext, c: UiControlPlan, avail: f32) -> U
     let text_h: f32 = 0.0
     for i in 0u64..3u64 {
         if c.options[i].len() == 0u64 { continue }
-        fit.hs[i] = ctx_wrap_lines(mut ctx, c.options[i], fit.text_w, fit.sizes[i], weights[i], false).to_f32() * fit.line_hs[i]
+        let size = fit.sizes[i]
+        let lines = ctx_wrap_lines(mut ctx, c.options[i], fit.text_w, size, weights[i], false)
+        // Smaller letters rather than a word in two pieces, down to 60%
+        while ui_wrap_cuts_word(ctx, c.options[i], lines) && fit.sizes[i] > size * 0.6 {
+            fit.sizes[i] = fmax_f32(fit.sizes[i] * 0.94, size * 0.6)
+            lines = ctx_wrap_lines(mut ctx, c.options[i], fit.text_w, fit.sizes[i], weights[i], false)
+        }
+        fit.line_hs[i] = fit.line_hs[i] * fit.sizes[i] / size
+        fit.hs[i] = lines.to_f32() * fit.line_hs[i]
         text_h = text_h + ui_header_text_gap(i, text_h) + fit.hs[i]
     }
 
@@ -208,6 +216,24 @@ priv fn ui_header_fit(mut ctx: RenderContext, c: UiControlPlan, avail: f32) -> U
     }
     fit.buttons_y = fit.text_y + text_h + button_gap
     fit
+}
+
+/// Whether the letter that ends before byte `end` or, with `after`, starts at it is one of a word that must stay whole. The
+/// letters of Chinese, Japanese and Thai, which break anywhere, are not.
+priv fn ui_word_letter(text: str, end: u64, after: bool) -> bool {
+    let i = if after { end } else { end - 1u64 }
+    while i > 0u64 && text.byte(i) >= 0x80u8 && text.byte(i) < 0xC0u8 { i = i - 1u64 }
+    let b = text.byte(i)
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 0xC3u8 && b < 0xE0u8)
+}
+
+/// Whether one of the `lines` that `ctx_wrap_lines` just made of `text` starts in the middle of a word: it is wider than a line.
+priv fn ui_wrap_cuts_word(ctx: RenderContext, text: str, lines: u64) -> bool {
+    for i in 1u64..lines {
+        let at = ctx.wrap_starts[i].to_u64()
+        if at > 0u64 && at < text.len() && ui_word_letter(text, at, false) && ui_word_letter(text, at, true) { return true }
+    }
+    false
 }
 
 priv fn ui_is_header(sec: UiFormSectionPlan) -> bool { sec.controls.len() == 1u64 && sec.controls[0].kind == UI_CTRL_HEADER }
