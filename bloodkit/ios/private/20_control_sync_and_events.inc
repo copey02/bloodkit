@@ -4,6 +4,7 @@
 // ----------------------------------------------------------------------------
 
 static uint32_t bk_pack_uicolor(UIColor *c, UITraitCollection *tc);
+static UIColor *bk_ink_on(UIColor *fill);
 
 // Two increments below a thousandth can still be different on a reused stepper.
 static uint64_t bk_control_range_bits(double value) {
@@ -637,6 +638,11 @@ static UIDatePickerMode bk_date_picker_mode(double v) {
                 bcfg.image = (parts.count > 1 && parts[1].length > 0) ? [UIImage systemImageNamed:parts[1]] : nil;
                 bcfg.imagePadding = 8.0;
                 bcfg.baseBackgroundColor = tintCol;
+                if ((c->flags & BK_NCTL_STYLE_PROMINENT) != 0u && c->tint_a > 0.01f) {
+                    // The page has made the app's tint as dark as white ink needs
+                    bcfg.baseBackgroundColor = [UIColor colorWithRed:c->tint_r green:c->tint_g blue:c->tint_b alpha:c->tint_a];
+                    if (!wantDisabled) bcfg.baseForegroundColor = bk_ink_on(bcfg.baseBackgroundColor);
+                }
                 ((BKIOSHostedButton *)ctrl).configuration = bcfg;
                 }
             } else if (c->kind == BK_NCTL_KIND_DATE_PICKER) {

@@ -110,6 +110,27 @@ pub fn oklab_to_rgb(lab: Oklab, alpha: f32) -> Color {
     }
 }
 
+/// `lab` as an opaque colour, with as much less chroma as sRGB needs to show it. Cutting off the channels that don't fit
+/// would change its hue.
+priv fn oklab_in_srgb(lab: Oklab) -> Color {
+    let k: f32 = 1.0
+    for _ in 0..20u64 {
+        let (a, b) = (lab.a * k, lab.b * k)
+        let l_: f32 = lab.l + 0.3963377774 * a + 0.2158037573 * b
+        let m_: f32 = lab.l - 0.1055613458 * a - 0.0638541728 * b
+        let s_: f32 = lab.l - 0.0894841775 * a - 1.2914855480 * b
+        let l: f32 = l_ * l_ * l_
+        let m: f32 = m_ * m_ * m_
+        let s: f32 = s_ * s_ * s_
+        let red: f32 = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+        let green: f32 = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+        let blue: f32 = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        if fmin_f32(red, fmin_f32(green, blue)) >= -0.004 && fmax_f32(red, fmax_f32(green, blue)) <= 1.004 { break }
+        k = k - 0.05
+    }
+    oklab_to_rgb(Oklab { l: lab.l, a: lab.a * k, b: lab.b * k }, 1.0)
+}
+
 /// Perceptually uniform hover/press lightness shift in OKLab space.
 pub fn shift_oklab_lightness(c: Color, delta_l: f32) -> Color {
     let lab = rgb_to_oklab(c)
@@ -210,8 +231,12 @@ pub struct Palette {
     pub text_primary: Color
     pub text_secondary: Color
     pub text_tertiary: Color
+    /// The app's tint for text, icons and lines, as light or dark as it has to be to read on `canvas_bg`.
     pub accent: Color
     pub accent_hover: Color
+    /// The app's tint for a filled button, and the ink that reads on it (`ui_filled_pair`).
+    pub accent_fill: Color
+    pub accent_fill_ink: Color
     pub link: Color
     pub destructive: Color
     pub success: Color
@@ -222,17 +247,39 @@ pub struct Palette {
     pub alternating_row_bg: Color
     pub form_card_bg: Color
     pub focus_ring: Color
+    /// The line around a card.
+    pub card_ring: Color
+    /// The light on the top edge of a raised card, which only shows in dark mode.
+    pub rim_top: Color
+    /// The line just inside the edge of a picture. It is never tinted, or it would look like part of the picture.
+    pub image_ring: Color
 }
 
-pub fn Palette.for_mode(is_light: bool, high_contrast: bool, is_active: bool, raw_accent: Color) -> Palette {
-    let accent = if is_active {
+/// Sets the colours that come from the app's tint, for a `canvas_bg` that is already known.
+priv fn palette_apply_accent(mut p: Palette, is_light: bool, high_contrast: bool, is_active: bool, raw_accent: Color) {
+    // A window at the back shows grey instead, as AppKit does
+    let raw = if is_active {
         raw_accent
     } else if is_light {
         Color.hex(0xBDBDBF, 1.0)
     } else {
         Color.hex(0x515152, 1.0)
     }
-    let accent_hover = shift_oklab_lightness(accent, if is_light { -0.05 } else { 0.06 })
+    p.accent = if is_active { color_ensure_contrast(raw, p.canvas_bg, if high_contrast { 7.0 } else { 4.5 }) } else { raw }
+    p.accent_hover = shift_oklab_lightness(p.accent, if is_light { -0.05 } else { 0.06 })
+    if is_active {
+        let (fill, ink) = ui_filled_pair(raw, high_contrast)
+        p.accent_fill = fill
+        p.accent_fill_ink = ink
+    } else {
+        p.accent_fill = raw
+        p.accent_fill_ink = mac_readable_ink(if is_light { Color.black(0.85) } else { Color.white(0.85) }, raw, 4.5)
+    }
+    p.selection_bg = color_with_alpha(p.accent, if is_light { 0.24 } else { 0.34 })
+    p.focus_ring = color_with_alpha(p.accent, if is_light { if high_contrast { 0.90 } else { 0.52 } } else { if high_contrast { 0.92 } else { 0.58 } })
+}
+
+pub fn Palette.for_mode(is_light: bool, high_contrast: bool, is_active: bool, raw_accent: Color) -> Palette {
     // Native iOS 27 / macOS 27 systemBlue (0,136,255) light / (0,145,255) dark; stays blue when inactive
     let link = if is_light {
         Color.rgb(0.0, 136.0 / 255.0, 1.0)
@@ -240,7 +287,7 @@ pub fn Palette.for_mode(is_light: bool, high_contrast: bool, is_active: bool, ra
         Color.rgb(0.0, 145.0 / 255.0, 1.0)
     }
 
-    if is_light {
+    let p = if is_light {
         Palette {
             canvas_bg:                  Color.hex(0xFFFFFF, 1.0),
             sidebar_bg:                 Color.rgba(0.95, 0.96, 0.98, 0.72),
@@ -255,18 +302,23 @@ pub fn Palette.for_mode(is_light: bool, high_contrast: bool, is_active: bool, ra
             text_primary:               Color.rgba(0.0, 0.0, 0.0, 0.85),
             text_secondary:             Color.rgba(0.0, 0.0, 0.0, if high_contrast { 0.72 } else { 0.50 }),
             text_tertiary:              Color.rgba(0.0, 0.0, 0.0, if high_contrast { 0.50 } else { 0.26 }),
-            accent:                     accent,
-            accent_hover:               accent_hover,
+            accent:                     raw_accent,
+            accent_hover:               raw_accent,
+            accent_fill:                raw_accent,
+            accent_fill_ink:            Color.white(1.0),
             link:                       link,
             destructive:                Color.hex(0xFF383C, 1.0),
             success:                    Color.hex(0x34C759, 1.0),
             warning:                    Color.hex(0xFF8D28, 1.0),
-            selection_bg:               color_with_alpha(accent, 0.24),
+            selection_bg:               raw_accent,
             selection_row_bg:           if is_active { Color.hex(0x0064E1, 1.0) } else { Color.hex(0xDCDCDC, 1.0) },
             selection_row_unfocused_bg: Color.hex(0xDCDCDC, 1.0),
             alternating_row_bg:         Color.hex(0xF4F5F5, 1.0),
             form_card_bg:               Color.rgba(0.0, 0.0, 0.0, 0.035),
-            focus_ring:                 color_with_alpha(accent, if high_contrast { 0.90 } else { 0.52 }),
+            focus_ring:                 raw_accent,
+            card_ring:                  Color.black(if high_contrast { 0.34 } else { 0.10 }),
+            rim_top:                    Color.clear(),
+            image_ring:                 Color.black(if high_contrast { 0.30 } else { 0.08 }),
         }
     } else {
         Palette {
@@ -275,28 +327,35 @@ pub fn Palette.for_mode(is_light: bool, high_contrast: bool, is_active: bool, ra
             surface:                    Color.hex(0x1E1E1E, 1.0),
             surface_subtle:             Color.rgba(1.0, 1.0, 1.0, 0.065),
             surface_elevated:           Color.hex(0x262628, 0.96),
-            glass_tint:                 Color.rgba(1.0, 1.0, 1.0, 0.05),
-            glass_border:               if high_contrast { Color.rgba(1.0, 1.0, 1.0, 0.48) } else { Color.rgba(1.0, 1.0, 1.0, 0.22) },
+            glass_tint:                 Color.rgba(1.0, 1.0, 1.0, 0.10),
+            glass_border:               if high_contrast { Color.rgba(1.0, 1.0, 1.0, 0.48) } else { Color.rgba(1.0, 1.0, 1.0, 0.32) },
             border:                     if high_contrast { Color.rgba(1.0, 1.0, 1.0, 0.38) } else { Color.rgba(1.0, 1.0, 1.0, 0.11) },
             border_strong:              if high_contrast { Color.rgba(1.0, 1.0, 1.0, 0.58) } else { Color.rgba(1.0, 1.0, 1.0, 0.22) },
             divider:                    if high_contrast { Color.rgba(1.0, 1.0, 1.0, 0.30) } else { Color.rgba(1.0, 1.0, 1.0, 0.12) },
             text_primary:               Color.rgba(1.0, 1.0, 1.0, 0.85),
             text_secondary:             Color.rgba(1.0, 1.0, 1.0, if high_contrast { 0.75 } else { 0.55 }),
             text_tertiary:              Color.rgba(1.0, 1.0, 1.0, if high_contrast { 0.50 } else { 0.25 }),
-            accent:                     accent,
-            accent_hover:               accent_hover,
+            accent:                     raw_accent,
+            accent_hover:               raw_accent,
+            accent_fill:                raw_accent,
+            accent_fill_ink:            Color.white(1.0),
             link:                       link,
             destructive:                Color.hex(0xFF4245, 1.0),
             success:                    Color.hex(0x30D158, 1.0),
             warning:                    Color.hex(0xFF9230, 1.0),
-            selection_bg:               color_with_alpha(accent, 0.34),
+            selection_bg:               raw_accent,
             selection_row_bg:           if is_active { Color.hex(0x0059D1, 1.0) } else { Color.hex(0x464646, 1.0) },
             selection_row_unfocused_bg: Color.hex(0x464646, 1.0),
             alternating_row_bg:         Color.rgba(1.0, 1.0, 1.0, 0.047),
             form_card_bg:               Color.rgba(1.0, 1.0, 1.0, 0.038),
-            focus_ring:                 color_with_alpha(accent, if high_contrast { 0.92 } else { 0.58 }),
+            focus_ring:                 raw_accent,
+            card_ring:                  Color.white(if high_contrast { 0.38 } else { 0.11 }),
+            rim_top:                    Color.white(if high_contrast { 0.30 } else { 0.14 }),
+            image_ring:                 Color.white(if high_contrast { 0.34 } else { 0.12 }),
         }
     }
+    palette_apply_accent(mut p, is_light, high_contrast, is_active, raw_accent)
+    p
 }
 
 /// Builds the live semantic `Palette` directly from OS `NSColor` / `UIColor` (`SystemColors`) so
@@ -342,6 +401,8 @@ pub fn Palette.from_system(
     if sys.quinary_label.a > 0.005 {
         p.form_card_bg = sys.quinary_label
     }
+    // The tint is made for the page it stands on, which is only known now
+    palette_apply_accent(mut p, is_light, high_contrast, is_active, raw_accent)
     p
 }
 

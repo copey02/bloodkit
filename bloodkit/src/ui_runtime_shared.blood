@@ -159,12 +159,12 @@ priv fn ui_draw_canvas_run(mut ctx: RenderContext, layer: u32, c: UiCanvasDraw, 
     w
 }
 
-/// `ctx_add_text_truncated` can end a point or two past the width it gets, and draws its `...` even where that has no room.
+/// `ctx_add_text_truncated` can end a point or two past the width it gets, and draws its `…` even where that has no room.
 /// The edge of the canvas would clip it there, so this cuts again until all of it is within `c.w`. A text that runs from right
-/// to left can end far past it at every cut, and then only the `...` is drawn.
+/// to left can end far past it at every cut, and then only the `…` is drawn.
 priv fn ui_draw_canvas_text_fit(mut ctx: RenderContext, layer: u32, c: UiCanvasDraw, x: f32, y: f32, col: Color) needs { BkHost } {
     if text_first_line(c.text) is .Some(line) {
-        // Its first line may fit where the dots alone, or `ctx_add_text_truncated`, have no room
+        // Its first line may fit where the ellipsis alone, or `ctx_add_text_truncated`, have no room
         if ctx_measure_text(mut ctx, line, c.font_size, c.weight, c.mono).w <= c.w {
             ctx_push_decorative(mut ctx)
             let size = ctx_add_text(mut ctx, layer, line, x, y, c.font_size, c.weight, c.mono, col, VIBRANCY_NONE)
@@ -176,7 +176,7 @@ priv fn ui_draw_canvas_text_fit(mut ctx: RenderContext, layer: u32, c: UiCanvasD
         let _ = ctx_add_text(mut ctx, layer, c.text, x, y, c.font_size, c.weight, c.mono, col, VIBRANCY_NONE)
         return
     }
-    let dots = ctx_measure_text(mut ctx, "...", c.font_size, c.weight, c.mono).w
+    let dots = ctx_measure_text(mut ctx, "…", c.font_size, c.weight, c.mono).w
     // Written this way round, a width that is no number has no room either
     if !(dots <= c.w) { return }
     let li = clamp_l(layer)
@@ -196,7 +196,7 @@ priv fn ui_draw_canvas_text_fit(mut ctx: RenderContext, layer: u32, c: UiCanvasD
     }
     // VoiceOver still reads the whole text
     ctx_push_decorative(mut ctx)
-    let size = ctx_add_text(mut ctx, layer, "...", x, y, c.font_size, c.weight, c.mono, col, VIBRANCY_NONE)
+    let size = ctx_add_text(mut ctx, layer, "…", x, y, c.font_size, c.weight, c.mono, col, VIBRANCY_NONE)
     ctx_pop_decorative(mut ctx)
     if ctx.a11y_decorative_depth == 0u32 { ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(x, y, size.w, size.h), c.text) }
 }
@@ -214,6 +214,32 @@ pub fn ui_stack_fill(tint: UiTint, light: bool, high_contrast: bool, accent: Col
     let own = match tint { .Default => true, .Accent => true, _ => false }
     if own { return ui_legible(accent, light, if high_contrast { 7.5 } else { 5.0 }) }
     ui_accent(tint, light, high_contrast)
+}
+
+/// The dark ink on a fill that is too bright for white.
+pub const UI_DARK_INK: u32 = 0x111113u32
+
+/// The fill of a prominent button in the colour `tint`, and its ink, which has a contrast of 4.5:1 on it, or 7:1 with
+/// Increase Contrast. The fill is as dark as white ink needs, in the same hue. A yellow, mint or bright green, or a pale
+/// colour, would turn to mud that way, so it stays and gets dark ink.
+pub fn ui_filled_pair(tint: Color, high_contrast: bool) -> (Color, Color) {
+    let need: f32 = if high_contrast { 7.0 } else { 4.5 }
+    let white = Color.white(1.0)
+    let dark = Color.hex(UI_DARK_INK, 1.0)
+    let fill = Color.rgb(tint.r, tint.g, tint.b)
+    if color_contrast_ratio(fill, white) >= need { return (fill, white) }
+    let lab = rgb_to_oklab(fill)
+    let chroma = (lab.a * lab.a + lab.b * lab.b).sqrt()
+    // Within 62 degrees of the hue between yellow and mint
+    let is_yellow_to_mint = chroma > 0.03 && lab.b * 0.676 - lab.a * 0.737 >= chroma * 0.4617
+    if (lab.l >= 0.78 || (is_yellow_to_mint && lab.l >= 0.70)) && color_contrast_ratio(fill, dark) >= 7.0 { return (fill, dark) }
+    let l = lab.l
+    while l > 0.38 {
+        l = fmax_f32(l - 0.02, 0.38)
+        fill = oklab_in_srgb(Oklab { l, a: lab.a, b: lab.b })
+        if color_contrast_ratio(fill, white) >= need { break }
+    }
+    (fill, white)
 }
 
 /// White or black, whichever reads better on `fill`.
