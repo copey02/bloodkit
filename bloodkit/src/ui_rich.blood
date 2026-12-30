@@ -20,7 +20,7 @@ priv fn ui_rich_style(at: UiStackStyle) -> UiRichStyle {
     let sizing = UiTextSizing.body()
     sizing.body_size = body
     sizing.code_size = code
-    sizing.line_h = body * 1.4
+    sizing.line_h = body * UI_TEXT_LEADING
     sizing.code_line_h = code * 1.45
     sizing.block_gap = body * 0.7
     UiRichStyle { width: at.width, light: at.light, touch: at.touch, sizing: move sizing }
@@ -110,13 +110,8 @@ priv fn ui_rich_lines(mut out: UiRichLayout, base: u64, spans: [UiTextSpan], lin
     for li in 0..lines.len() {
         let first = lines[li].span_first.to_u64()
         let end = first + lines[li].span_count.to_u64()
-        let tallest: f32 = 0.0
         let line_w: f32 = 0.0
-        for i in first..end {
-            tallest = fmax_f32(tallest, spans[i].size)
-            line_w = line_w + spans[i].w
-        }
-        let top = y + lines[li].y + (lines[li].h - tallest * 1.3) * 0.5
+        for i in first..end { line_w = line_w + spans[i].w }
         let at = x + (if align == 1u8 { (w - line_w) * 0.5 } else if align == 2u8 { w - line_w } else { 0.0 })
         let i = first
         while i < end {
@@ -138,7 +133,7 @@ priv fn ui_rich_lines(mut out: UiRichLayout, base: u64, spans: [UiTextSpan], lin
             }
             out.cmds.push(UiCanvasDraw {
                 kind: if i == first { UI_CV_TEXT } else { UI_CV_TEXT_FLOW },
-                x: at, y: top + tallest - sp.size, w: run_w, h: 0.0, // on one baseline
+                x: at, y: y + lines[li].baseline - sp.size * UI_SF_ASCENT, w: run_w, h: 0.0, // on one baseline
                 radius: if chips && (sp.style & MD_CODE) != 0u32 { 4.0 } else { 0.0 },
                 stroke: if (sp.style & MD_STRIKE) != 0u32 { fmax_f32(1.0, sp.size * 0.06) } else { 0.0 },
                 font_size: sp.size, weight: sp.weight.to_u32(), tint: ui_rich_tint(sp, light), text: text.replace("\t", "    "),
@@ -151,10 +146,11 @@ priv fn ui_rich_lines(mut out: UiRichLayout, base: u64, spans: [UiTextSpan], lin
 }
 
 /// Inline Markdown wrapped to `width`. A line break in the source is a space, and one after two spaces starts a line.
-priv fn ui_rich_inline(doc: MdDoc, spans: [MdSpan], width: f32, size: f32, weight: u16, st: UiRichStyle) -> UiTextLayout {
+priv fn ui_rich_inline(doc: MdDoc, spans: [MdSpan], width: f32, size: f32, weight: u16, st: UiRichStyle, leading: f32 = UI_TEXT_LEADING) -> UiTextLayout {
     let sizing = st.sizing.clone()
-    sizing.line_h = size * 1.4
+    sizing.line_h = size * leading
     let b = ui_builder_new(width, sizing)
+    b.leading = leading
     let kind = MdBlock { kind: MD_BLOCK_PARAGRAPH }
     for i in 0..spans.len() {
         let sp = spans[i].clone()
@@ -208,7 +204,7 @@ priv fn ui_rich_table(mut out: UiRichLayout, doc: MdDoc, rows: [MdRow], y: f32, 
     let at = y
     for r in 0..rows.len() {
         if r > 0u64 { out.text.push("\n"); ui_rich_cmd(mut out.cmds, UI_CV_DIVIDER, 0.0, at, st.width, 1.0, 0.0, .Gray) }
-        let row_h = size * 1.4
+        let row_h = size * UI_TEXT_LEADING
         let x: f32 = 0.0
         for c in 0..rows[r].cells.len() {
             let w = widths[c] + spare
@@ -227,7 +223,7 @@ priv fn ui_rich_table(mut out: UiRichLayout, doc: MdDoc, rows: [MdRow], y: f32, 
 }
 
 /// How high the row with the Copy button is. Under a finger it has the 44 points of Apple's guidelines.
-priv fn ui_rich_bar_h(st: UiRichStyle) -> f32 { if st.touch { 44.0 } else { fmax_f32(28.0, st.sizing.code_size * 1.3 + 12.0) } }
+priv fn ui_rich_bar_h(st: UiRichStyle) -> f32 { if st.touch { 44.0 } else { fmax_f32(28.0, ui_font_line_h(st.sizing.code_size) + 12.0) } }
 
 /// Reserves the room of a Copy button that ends at `right`. Its symbol is drawn later, as it turns into a checkmark.
 priv fn ui_rich_copy(mut out: UiRichLayout, right: f32, y: f32, h: f32, label: str, value: str) {
@@ -240,7 +236,7 @@ priv fn ui_rich_code_bar(mut out: UiRichLayout, lang: str, source: str, y: f32, 
     let h = ui_rich_bar_h(st)
     if lang.len() > 0u64 {
         let size = st.sizing.code_size * 0.92
-        ui_rich_cmd(mut out.cmds, UI_CV_TEXT_FIT, UI_RICH_PAD, y + (h - size * 1.3) * 0.5, fmax_f32(st.width - 2.0 * UI_RICH_PAD - fmax_f32(h, 28.0), 1.0), 0.0, 0.0, .Gray)
+        ui_rich_cmd(mut out.cmds, UI_CV_TEXT_FIT, UI_RICH_PAD, y + (h - ui_font_line_h(size)) * 0.5, fmax_f32(st.width - 2.0 * UI_RICH_PAD - fmax_f32(h, 28.0), 1.0), 0.0, 0.0, .Gray)
         let n = out.cmds.len() - 1u64
         out.cmds[n].font_size = size
         out.cmds[n].text = lang.clone()
@@ -299,7 +295,7 @@ priv fn ui_rich_markdown(doc: MdDoc, st: UiRichStyle, code_copy: bool, mut out: 
                 let marker = if b.marker == "-" || b.marker == "*" || b.marker == "+" { "•" } else { b.marker.clone() }
                 let left = fmin_f32(b.depth.to_f32(), 6.0) * body
                 x = left + fmax_f32(body * 1.2, ui_rich_measure(marker, body, 400u16, UI_FONT_PROPORTIONAL) + body * 0.35)
-                ui_rich_cmd(mut out.cmds, UI_CV_TEXT, left, y + body * 0.05, 0.0, 0.0, 0.0, .Gray)
+                ui_rich_cmd(mut out.cmds, UI_CV_TEXT, left, y + (body * UI_TEXT_LEADING - ui_font_line_h(body)) * 0.5, 0.0, 0.0, 0.0, .Gray)
                 let n = out.cmds.len() - 1u64
                 out.cmds[n].font_size = body
                 // The marker can't be selected, but it is copied along with its item
@@ -309,12 +305,13 @@ priv fn ui_rich_markdown(doc: MdDoc, st: UiRichStyle, code_copy: bool, mut out: 
                 out.cmds[n].text = move marker
             }
             let size = if b.kind == MD_BLOCK_HEADING { md_span_size(b, 0u32, st.sizing) } else { body }
-            let text = ui_rich_inline(doc, b.spans.view_of(), fmax_f32(st.width - x, size), size, if b.kind == MD_BLOCK_HEADING { 700u16 } else { 400u16 }, st)
+            let leading = md_block_leading(b, doc)
+            let text = ui_rich_inline(doc, b.spans.view_of(), fmax_f32(st.width - x, size), size, if b.kind == MD_BLOCK_HEADING { 700u16 } else { 400u16 }, st, leading)
             if b.kind == MD_BLOCK_QUOTE { ui_rich_cmd(mut out.cmds, UI_CV_RECT, 0.0, y, 3.0, text.h, 1.5, .Accent) }
             let base = out.text.len()
             out.text.push(text.plain)
             ui_rich_lines(mut out, base, text.spans.view_of(), text.lines.view_of(), x, y, 0u8, 0.0, true, st.light)
-            y = y + fmax_f32(text.h, size * 1.4)
+            y = y + fmax_f32(text.h, size * leading)
         }
     }
     y
@@ -376,8 +373,8 @@ priv fn ui_index_of(s: str, b: u8) -> Option<u64> {
 /// The header of a diff: whether it is open, its file, and how many lines were added and removed. Returns its height.
 priv fn ui_rich_diff_head(mut out: UiRichLayout, doc: DiffDoc, o: DiffOptions, open: bool, st: UiRichStyle) -> f32 {
     let size = st.sizing.body_size
-    let h = fmax_f32(if st.touch { 44.0 } else { 32.0 }, size * 1.4 + 12.0)
-    let y = (h - size * 1.3) * 0.5
+    let h = fmax_f32(if st.touch { 44.0 } else { 32.0 }, size * UI_TEXT_LEADING + 12.0)
+    let y = (h - ui_font_line_h(size)) * 0.5
     let left = UI_RICH_PAD
     if o.collapsible {
         ui_rich_cmd(mut out.cmds, UI_CV_SYMBOL, left + size * 0.4, h * 0.5, 0.0, 0.0, 0.0, .Gray)

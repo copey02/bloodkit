@@ -35,6 +35,22 @@ pub const UI_FILL_GONE: u16 = 6u16
 
 pub const UI_TOKEN_NONE: u16 = 0u16
 
+// What a line of San Francisco takes above and below its baseline, and the gap below it, for a size of 1: the ascent, descent
+// and leading that CoreText has for SF Pro and SF Mono in every size, weight and style. A layout can't ask the host while `draw`
+// runs, so they are written down here, and a test compares them with `bk_text_font_metrics`.
+priv const UI_SF_ASCENT: f32 = 0.966797
+priv const UI_SF_DESCENT: f32 = 0.210938
+priv const UI_SF_LEADING: f32 = 0.0
+
+/// From one baseline to the next in running text, for a size of 1.
+priv const UI_TEXT_LEADING: f32 = 1.4
+
+/// How high a line of the font itself is.
+priv fn ui_font_line_h(size: f32) -> f32 { size * (UI_SF_ASCENT + UI_SF_DESCENT + UI_SF_LEADING) }
+
+/// Where the baseline is in a line `h` high that has the letters in its middle.
+priv fn ui_line_baseline(size: f32, h: f32) -> f32 { (h - ui_font_line_h(size)) * 0.5 + size * UI_SF_ASCENT }
+
 /// Font sizes, line heights and weight used by the rich-text layouts.
 pub struct UiTextSizing {
     pub body_size: f32 = 14.0
@@ -399,6 +415,12 @@ pub struct UiTextBuilder {
     pub cur_plain_start: u64 = 0u64,
     pub cur_x: f32 = 0.0,
     pub cur_h: f32 = 0.0,
+    /// Size of the largest run on the current line, whose metrics place the baseline.
+    pub cur_size: f32 = 0.0,
+    /// Line pitch for a size of 1. Titles are set tighter than running text.
+    pub leading: f32 = UI_TEXT_LEADING,
+    /// What the last line needs below its pitch, where titles are set tighter than their font is high.
+    pub overhang: f32 = 0.0,
     pub cur_has_real: bool = false,
     pub cur_has_synth: bool = false,
     pub block_y: f32 = 0.0,
@@ -429,6 +451,9 @@ pub fn ui_builder_new(width: f32, sizing: UiTextSizing) -> UiTextBuilder {
         cur_plain_start: 0u64,
         cur_x: 0.0,
         cur_h: 0.0,
+        cur_size: 0.0,
+        leading: UI_TEXT_LEADING,
+        overhang: 0.0,
         cur_has_real: false,
         cur_has_synth: false,
         block_y: 0.0,
@@ -445,9 +470,13 @@ pub fn ui_builder_new(width: f32, sizing: UiTextSizing) -> UiTextBuilder {
 /// Ends the current visual line with `UI_LINE_*` flags.
 pub fn ui_builder_finish_line(mut b: UiTextBuilder, flags: u32) {
     if b.cur_span_count == 0u64 && flags == 0u32 { return }
-    let h: f32 = if b.cur_h > 0.0 { b.cur_h } else { b.sizing.body_size * 1.4 }
+    let size: f32 = if b.cur_size > 0.0 { b.cur_size } else { b.sizing.body_size }
+    let h: f32 = if b.cur_h > 0.0 { b.cur_h } else { size * b.leading }
     // Default line height for the current line is at least the body pitch.
     let line_h: f32 = if h > b.sizing.line_h { h } else { b.sizing.line_h }
+    // Lines closer together than their font is high still have to stay inside the block at its top and bottom
+    b.overhang = fmax_f32((ui_font_line_h(size) - line_h) * 0.5, 0.0)
+    let top: f32 = if b.lines.len() == b.block_line_first { b.overhang } else { 0.0 }
     let lf = flags
     if b.cur_has_synth && !b.cur_has_real { lf = lf | UI_LINE_SYNTHETIC_ONLY }
     let line_index = b.lines.len().to_u32()
@@ -455,8 +484,8 @@ pub fn ui_builder_finish_line(mut b: UiTextBuilder, flags: u32) {
     let block_index = if b.in_block { b.blocks.len().to_u32() } else { 0u32 }
     b.lines.push(UiTextLine {
         y: b.y,
-        h: line_h,
-        baseline: b.y + line_h * 0.78,
+        h: top + line_h,
+        baseline: b.y + top + ui_line_baseline(size, line_h),
         span_first: b.cur_span_first.to_u32(),
         span_count: b.cur_span_count.to_u32(),
         plain_off: b.cur_plain_start.to_u32(),
@@ -465,14 +494,25 @@ pub fn ui_builder_finish_line(mut b: UiTextBuilder, flags: u32) {
         flags: lf,
     })
     let _ = line_index
-    b.y = b.y + line_h
+    b.y = b.y + top + line_h
     b.cur_span_first = b.spans.len()
     b.cur_span_count = 0u64
     b.cur_plain_start = b.plain.len()
     b.cur_x = 0.0
     b.cur_h = 0.0
+    b.cur_size = 0.0
     b.cur_has_real = false
     b.cur_has_synth = false
+}
+
+/// Ends the last line of a block, with room for what hangs below it.
+priv fn ui_builder_finish_lines(mut b: UiTextBuilder) {
+    if b.cur_span_count > 0u64 { ui_builder_finish_line(mut b, 0u32) }
+    if b.lines.len() == b.block_line_first { return }
+    let last = b.lines.len() - 1u64
+    b.lines[last].h = b.lines[last].h + b.overhang
+    b.y = b.y + b.overhang
+    b.overhang = 0.0
 }
 
 /// Ends the line with a hard break and adds "\n" to `plain`.
@@ -520,7 +560,7 @@ priv fn ui_builder_emit(
         x: b.cur_x,
         y: b.y,
         w,
-        h: run.size * 1.4,
+        h: run.size * b.leading,
         size: run.size,
         weight: run.weight,
         font: run.font,
@@ -534,8 +574,9 @@ priv fn ui_builder_emit(
     b.spans.push(span)
     b.cur_span_count = b.cur_span_count + 1u64
     b.cur_x = b.cur_x + w
-    let sh = run.size * 1.4
+    let sh = run.size * b.leading
     if sh > b.cur_h { b.cur_h = sh }
+    if run.size > b.cur_size { b.cur_size = run.size }
     if synthetic { b.cur_has_synth = true } else { b.cur_has_real = true }
     w
 }
@@ -675,7 +716,7 @@ pub fn ui_builder_begin_block(mut b: UiTextBuilder, kind: u16, key: u64, rev: u6
 
 /// Closes the open block.
 pub fn ui_builder_end_block(mut b: UiTextBuilder) {
-    if b.cur_span_count > 0u64 { ui_builder_finish_line(mut b, 0u32) }
+    ui_builder_finish_lines(mut b)
     if b.in_block {
         let h = b.y - b.block_y
         let line_count = b.lines.len() - b.block_line_first
@@ -704,7 +745,7 @@ pub fn ui_builder_end_block(mut b: UiTextBuilder) {
 /// Consumes the builder into a layout.
 pub fn ui_builder_finish(move b: UiTextBuilder, rev: u64) -> UiTextLayout {
     let b = b
-    if b.cur_span_count > 0u64 { ui_builder_finish_line(mut b, 0u32) }
+    ui_builder_finish_lines(mut b)
     let h = b.y
     if b.blocks.len() > 0u64 {
         let last = b.blocks.len() - 1u64
@@ -1095,4 +1136,93 @@ test "a CRLF is a line break, not selected text" {
     let past_break = ui_text_sel_rects(lay, 0u32, 4u32, ui_text_measure_approx)
     assert(text_only.len() == 1u64 && !text_only[0].full_line)
     assert(past_break.len() == 1u64 && past_break[0].full_line && past_break[0].r.w == 100.0)
+}
+
+priv extern service FontTestHost {
+    fn metrics(size: f32, weight: u32, style: u32, @ptr mut ascent: [f32], @ptr mut descent: [f32], @ptr mut leading: [f32]) = "bk_text_font_metrics"
+}
+
+test "typography: the numbers of San Francisco here are those of CoreText" {
+    provide { FontTestHost } {
+        for size in [9.0f32, 11.0f32, 13.0f32, 17.0f32, 20.8f32, 27.2f32, 34.0f32, 53.0f32] {
+            for weight in [400u32, 600u32, 700u32] {
+                for style in 0u32..8u32 {
+                    let ascent = [0.0f32]
+                    let descent = [0.0f32]
+                    let leading = [-1.0f32]
+                    FontTestHost.metrics(size, weight, style, mut ascent, mut descent, mut leading)
+                    assert((ascent[0] - size * UI_SF_ASCENT).abs() < 0.01)
+                    assert((descent[0] - size * UI_SF_DESCENT).abs() < 0.01)
+                    assert((leading[0] - size * UI_SF_LEADING).abs() < 0.01)
+                    // The baseline is where the letters end up when their line box is centred
+                    assert((ui_line_baseline(size, 40.0) - ((40.0 - ascent[0] - descent[0] - leading[0]) * 0.5 + ascent[0])).abs() < 0.02)
+                }
+            }
+        }
+    }
+}
+
+priv fn typo_w(mut ctx: RenderContext, text: str, size: f32, weight: u32, style: u32) -> f32 needs { BkHost } {
+    ctx_measure_text_style(mut ctx, text, size, weight, style).w
+}
+
+test "typography: font styles go together" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Styles", 400.0, 200.0))
+        defer { window_destroy(win) }
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 400.0, 200.0, 2.0, true, 0.0, win.prefs)
+        let word = "Hamburgefonstiv"
+        for size in [10.0f32, 13.0f32, 17.0f32, 28.0f32] {
+            for weight in [400u32, 500u32, 700u32] {
+                // Digits of one width, among the letters of the upright or the italic font
+                for style in [FONT_PROPORTIONAL, FONT_ITALIC] {
+                    let even = style | FONT_TABULAR
+                    assert((typo_w(mut ctx, "1111", size, weight, even) - typo_w(mut ctx, "8888", size, weight, even)).abs() < 0.01)
+                    assert((typo_w(mut ctx, "1111", size, weight, style) - typo_w(mut ctx, "8888", size, weight, style)).abs() > 0.5)
+                    assert((typo_w(mut ctx, word, size, weight, even) - typo_w(mut ctx, word, size, weight, style)).abs() < 0.01)
+                }
+                assert((typo_w(mut ctx, word, size, weight, FONT_ITALIC | FONT_TABULAR) - typo_w(mut ctx, word, size, weight, FONT_TABULAR)).abs() > 0.01)
+                // Every letter of the monospaced font is as wide as every other, whatever else is asked for
+                for style in [FONT_MONO, FONT_MONO | FONT_TABULAR, FONT_MONO | FONT_ITALIC, FONT_MONO | FONT_TABULAR | FONT_ITALIC] {
+                    let cell = typo_w(mut ctx, "iiii", size, weight, style)
+                    assert((typo_w(mut ctx, "WWWW", size, weight, style) - cell).abs() < 0.01 && (typo_w(mut ctx, "1111", size, weight, style) - cell).abs() < 0.01)
+                }
+            }
+        }
+    }
+}
+
+// CoreText sets San Francisco with Apple's tracking for its size. Nothing here adds to it, so the three have to agree.
+test "typography: a line is measured, broken and drawn at one width" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Widths", 900.0, 200.0))
+        defer { window_destroy(win) }
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 900.0, 200.0, 2.0, true, 0.0, win.prefs)
+        for text in ["Total 1,204 of 8,888 files", "Größe für Ärzte: 12 €", "AVATAR To Wave, 17.05"] {
+            for size in [9.0f32, 10.0f32, 11.0f32, 13.0f32, 17.0f32, 20.0f32, 28.0f32, 34.0f32] {
+                for style in [FONT_PROPORTIONAL, FONT_TABULAR, FONT_ITALIC, FONT_TABULAR | FONT_ITALIC, FONT_MONO, FONT_MONO | FONT_ITALIC] {
+                    let measured = ctx_measure_text_style(mut ctx, text, size, 400u32, style).w
+                    let drawn = ctx_add_text_style(mut ctx, LAYER_BASE_CHROME, text, 0.0, 20.0, size, 400u32, style, Color.black(1.0), VIBRANCY_NONE).w
+                    assert((measured - drawn).abs() < 0.01)
+                    assert(ctx_wrap_lines_style(mut ctx, text, measured + 0.5, size, 400u32, style) == 1u64)
+                    assert(ctx_wrap_lines_style(mut ctx, text, measured - 0.5, size, 400u32, style) == 2u64)
+                }
+            }
+        }
+    }
+}
+
+@tag("vm")
+test "typography: the runs of a line stand on one baseline, whatever their size" {
+    let b = ui_builder_new(400.0, UiTextSizing.body())
+    ui_builder_add_run(mut b, UiStyleRun.new("Large ", 0u32, 6u32, 28.0), ui_text_measure_approx)
+    ui_builder_add_run(mut b, UiStyleRun.new("small", 6u32, 5u32, 11.0), ui_text_measure_approx)
+    let l = ui_builder_finish(move b, 0u64)
+    assert(l.lines.len() == 1u64 && (l.lines[0].h - 28.0 * UI_TEXT_LEADING).abs() < 0.01)
+    // The largest run is in the middle of the line
+    let above = l.lines[0].baseline - 28.0 * UI_SF_ASCENT
+    let below = l.lines[0].h - l.lines[0].baseline - 28.0 * (UI_SF_DESCENT + UI_SF_LEADING)
+    assert(above > 0.0 && (above - below).abs() < 0.01)
 }
