@@ -783,3 +783,59 @@ test "a sibling pause and resume cancel an abandoned preview so EOF still advanc
         assert(data.current == 1u64 && data.queue.len() == 3u64)
     }
 }
+
+test "a song taken out of Up Next comes back to its place with one undo" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let before = data.queue.clone()
+        win.queue_selection.set_single("entry_2")
+        let removed = send(mut data, mut win, .RemoveEntry(2u64))
+        assert(data.queue.len() == 3u64 && win.queue_selection.is_empty())
+        assert(removed.cmds.len() == 1u64 && removed.cmds[0].kind == bloodkit.UI_FX_UNDO)
+        let undo = removed.msgs[removed.cmds[0].msg_idx_a.to_u64()].clone()
+        let redo = removed.msgs[removed.cmds[0].msg_idx_b.to_u64()].clone()
+        for _ in 0..2u64 {
+            let back = send(mut data, mut win, undo.clone())
+            assert(data.queue == before && back.cmds.len() == 0u64)
+            let again = send(mut data, mut win, redo.clone())
+            assert(data.queue.len() == 3u64 && again.cmds.len() == 0u64)
+        }
+        let gone = send(mut data, mut win, .RemoveEntry(2u64))
+        assert(gone.cmds.len() == 0u64 && data.queue.len() == 3u64)
+    }
+}
+
+test "a tap in Up Next plays that song and leaves the others" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        win.destination = "queue"
+        let app = bloodkit.App.for_test<Msg>()
+        app.inputs.platform = bloodkit.PLATFORM_IOS
+        app.inputs.shown_dest_id = "queue"
+        app.inputs.clicked_id = "up_next::entry_3"
+        draw(mut data, mut win, mut app)
+        assert(app.emitted.len() == 1u64 && app.emitted[0] is .PlayEntry(3u64))
+        let _ = send(mut data, mut win, app.emitted[0].clone())
+        assert(data.playing && data.current == 3u64 && data.queue.len() == 3u64 && data.queue[0].id == 1u64)
+        let late = send(mut data, mut win, .PlayEntry(3u64))
+        assert(data.current == 3u64 && late.cmds.len() == 0u64)
+    }
+}
+
+test "Play Next goes first, and an empty Up Next leads to the library" {
+    provide { bloodkit.BkHost } {
+        let data = init_data()
+        let win = init_win()
+        let _ = send(mut data, mut win, .EnqueueNext(7u64))
+        assert(data.queue[0].track == 7u64 && data.queue.len() == 5u64)
+        let _ = send(mut data, mut win, .StopAndClear)
+        win.destination = "queue"
+        let app = bloodkit.App.for_test<Msg>()
+        draw(mut data, mut win, mut app)
+        assert(app.plan.destinations[1].root_page.empty_state.button_label == "Browse Library")
+        let _ = send(mut data, mut win, .ShowLibrary)
+        assert(win.destination == "library")
+    }
+}

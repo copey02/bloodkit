@@ -6,17 +6,24 @@ priv fn time(seconds: f32) -> str {
     if s < 10u64 { "${n / 60u64}:0${s}" } else { "${n / 60u64}:${s}" }
 }
 
-/// The pictures come from the folder that the app was started with: `--covers "$PWD/examples/records/covers"`.
-priv fn picture(covers: str, a: Album) -> str { if covers == "" { "" } else { "${covers}/${a.cover}.png" } }
+priv fn picture(covers: str, a: Album) -> str { "${covers}/${a.cover}.png" }
+
+/// "Paper Islands · 2024 · 5 songs · 19 min"
+priv fn facts(a: Album) -> str {
+    let total: f32 = 0.0
+    for s in a.lengths { total += s }
+    "${a.artist} · ${a.year} · ${a.songs.len()} songs · ${((total + 30.0) / 60.0).to_u64()} min"
+}
 
 priv fn album_page(data: Data, covers: str, i: u64, mut p: bloodkit.Page<Msg>) {
     let a = data.albums[i]
+    p.subtitle(facts(data.albums[i]))
     p.hero_image_fit(picture(covers, data.albums[i]), 260.0, 14.0, true, "music.note", a.title.clone())
     p.form { f =>
-        f.section("${a.artist}, ${a.year}") { s =>
+        f.section("") { s =>
             s.button_row { b =>
                 b.button("play", "Play", "play.fill", .Primary, .Play(a.id, 0u64))
-                b.button("last", "Play Last Song", "forward.end.fill", .Plain, .Play(a.id, a.songs.len() - 1u64))
+                b.button("shuffle", "Shuffle", "shuffle", .Plain, .Shuffle(a.id))
             }
         }
     }
@@ -25,7 +32,7 @@ priv fn album_page(data: Data, covers: str, i: u64, mut p: bloodkit.Page<Msg>) {
         r.id("song_${k}")
         r.title(a.songs[k].clone())
         r.value(time(a.lengths[k]))
-        if data.album == a.id && data.song == k { r.badge(if data.playing { "waveform" } else { "pause.fill" }, .Accent) }
+        if data.album == a.id && data.song == k { r.badge("waveform", if data.playing { .Accent } else { .Gray }) }
         r.on_tap(.Play(a.id, k))
     }
 }
@@ -53,7 +60,9 @@ priv fn shelf(data: Data, covers: str, mut win: Win, kind: u64, mut d: bloodkit.
         g.subtitle(a.artist.clone())
         g.image(picture(covers, data.albums[i]), "music.note")
         g.on_tap(.Open(a.id))
-        g.context_action("Play", "play.fill", .Plain, .Play(a.id, 0u64))
+        g.context_action("Open Album", "square.stack", .Plain, .Open(a.id))
+        g.context_action("Play", "play", .Plain, .Play(a.id, 0u64))
+        g.context_action("Shuffle", "shuffle", .Plain, .Shuffle(a.id))
     }
     if find_row(data, win.path.top_id()) is .Some(i) {
         d.pushed_page(win.path.top_id(), data.albums[i].title.clone()) { p => album_page(data, covers, i, mut p) }
@@ -64,17 +73,25 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     app.title("Records")
     let tint = bloodkit.Color.hex(if app.is_light_mode() { 0xD9381Eu32 } else { 0xFF7A5Cu32 }, 1.0)
     app.tint(tint)
-    let covers = app.launch_arg_value("--covers") ?? ""
+    let covers = app.launch_arg_value("--covers") ?? data.covers.clone()
     app.active_destination(mut win.tab)
     app.nav_path(mut win.path)
     app.shortcut_when_not_typing("space", 0u32, "Play or Pause", .Toggle)
-    // bk-lint: allow draw-scan (twelve albums)
-    app.destination("albums", "Albums", "square.grid.2x2.fill") { d => shelf(data, covers, mut win, 2u64, mut d) }
-    app.destination("records", "Records", "opticaldisc.fill") { d =>
+    app.destination("albums", "Albums", "square.stack.fill") { d =>
+        d.sidebar_section("Library")
+        // bk-lint: allow draw-scan (twelve albums)
+        shelf(data, covers, mut win, 2u64, mut d)
+    }
+    app.destination("vinyl", "Vinyl", "opticaldisc.fill") { d =>
         d.sidebar_section("Shelves")
+        // bk-lint: allow draw-scan (twelve albums)
         shelf(data, covers, mut win, 0u64, mut d)
     }
-    app.destination("tapes", "Tapes", "recordingtape") { d => shelf(data, covers, mut win, 1u64, mut d) }
+    app.destination("tapes", "Tapes", "recordingtape") { d =>
+        d.sidebar_section("Shelves")
+        // bk-lint: allow draw-scan (twelve albums)
+        shelf(data, covers, mut win, 1u64, mut d)
+    }
     // bk-lint: allow draw-scan (twelve albums)
     if find(data, data.album) is .Some(i) {
         let a = data.albums[i]

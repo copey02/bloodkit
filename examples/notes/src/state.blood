@@ -81,6 +81,7 @@ pub struct Win {
     pub shown_selected_ids: Option<std.Set<str>>
     pub path: bloodkit.NavPath
     pub draft: Option<EditDraft>
+    pub detail_requests: u64
     // What each list shows, kept until an item, the search, the filter or the sort changes.
     pub rows: bloodkit.Derived<NoteQuery, NoteRows>
     pub fav_rows: bloodkit.Derived<NoteQuery, NoteRows>
@@ -100,7 +101,8 @@ pub struct NoteQuery {
 
 /// The matching items as indices into `Data.items`, in display order.
 pub struct NoteRows {
-    pub pinned: Vec<u64>
+    pub order: Vec<u64>
+    pub pinned: Vec<u64>              // the favorites among them, then the rest
     pub others: Vec<u64>
     pub index_of: std.Map<u64, u64>   // a matching item's ID to its index
     pub favorites: u32                // of all items, matching or not
@@ -123,6 +125,7 @@ pub enum Msg {
     FavPrefLoaded(str),
     CatPrefLoaded(str),
     OpenDetail(u64, str),
+    ShowDetails,
     OpenAdd(u64),
     OpenEdit(u64, u64),
     SaveDraft(u64),
@@ -161,12 +164,11 @@ pub fn category_symbol(cat: u64) -> str {
     else { "doc.text.fill" }
 }
 
-pub fn category_tint(cat: u64) -> bloodkit.UiTint {
-    if cat == 1u64 { .Blue }
-    else if cat == 2u64 { .Orange }
-    else if cat == 3u64 { .Purple }
-    else { .Teal }
+pub fn priority_name(priority: f32) -> str {
+    if priority < 0.34 { "Low" } else if priority < 0.67 { "Medium" } else { "High" }
 }
+
+pub fn count_label(count: u64) -> str { if count == 1u64 { "1 note" } else { "${count} notes" } }
 
 pub fn item_row_id(id: u64) -> str { "item_${id}" }
 
@@ -174,39 +176,39 @@ pub fn seed_items() -> Vec<NoteItem> {
     let v: Vec<NoteItem> = Vec.with_capacity(4u64)
     v.push(NoteItem {
         id: 1u64,
-        title: "Welcome to Notes",
-        subtitle: "Swipe rows on iOS or right-click on Mac",
-        category: 0u64,
+        title: "Welcome-Home Dinner for Maya",
+        subtitle: "Saturday at seven, six people",
+        category: 3u64,
         priority: 0.8,
         favorite: true,
-        notes: "Built declaratively with draw and on over real Apple UIKit and AppKit controls.",
+        notes: "Lemon roast chicken, fennel salad, and the pear tart from Nonna’s card. Theo brings two chairs. Still to buy: candles, sparkling water, good butter.",
     })
     v.push(NoteItem {
         id: 2u64,
-        title: "Architecture Checklist",
-        subtitle: "Sectioned list, dirty sheet, undo, multi-select",
+        title: "Questions for Monday’s Review",
+        subtitle: "Timeline, budget, who owns launch",
         category: 1u64,
         priority: 0.65,
         favorite: false,
-        notes: "State and message handling live in state.blood; UI description lives in draw.blood.",
+        notes: "Can the pilot start two weeks early? Which costs repeat every year? Ask Priya who signs off on the final copy.",
     })
     v.push(NoteItem {
         id: 3u64,
-        title: "Offline Persistence",
-        subtitle: "Atomic JSON in Documents / Application Support",
+        title: "Paper Lantern Walk",
+        subtitle: "For the first snow of the year",
         category: 2u64,
         priority: 0.5,
         favorite: true,
-        notes: "Items save automatically via fx.save_data. Preferences use NSUserDefaults.",
+        notes: "Meet at the old mill, follow the river to the bridge. Jam jars, wire and tea lights are enough for a dozen lanterns.",
     })
     v.push(NoteItem {
         id: 4u64,
-        title: "Weekend Packing List",
-        subtitle: "Camera, charger, notebook, espresso",
+        title: "Weekend in Lisbon",
+        subtitle: "Packing and places to eat",
         category: 3u64,
         priority: 0.3,
         favorite: false,
-        notes: "Tap Edit to update this item, or swipe left to delete it with Undo support.",
+        notes: "Camera, charger, linen shirt, comfortable shoes. Tram 28 before nine. Grilled sardines in Alfama, custard tarts in Belém.",
     })
     v
 }
@@ -244,13 +246,14 @@ pub fn init_win() -> Win {
         shown_selected_ids: .None,
         path: bloodkit.NavPath.new(),
         draft: .None,
+        detail_requests: 0u64,
         rows: bloodkit.Derived.new(no_rows()),
         fav_rows: bloodkit.Derived.new(no_rows()),
     }
 }
 
 priv fn no_rows() -> NoteRows {
-    NoteRows { pinned: Vec.new(), others: Vec.new(), index_of: std.Map.new(), favorites: 0u32 }
+    NoteRows { order: Vec.new(), pinned: Vec.new(), others: Vec.new(), index_of: std.Map.new(), favorites: 0u32 }
 }
 
 pub fn draft_is_dirty(d: EditDraft) -> bool {
@@ -308,6 +311,7 @@ priv fn matches_item(it: NoteItem, q: str, favorites_only: bool) -> bool {
     q.len() == 0u64 || str_contains(ascii_lower(it.title), q)
         || str_contains(ascii_lower(it.subtitle), q)
         || str_contains(ascii_lower(category_name(it.category)), q)
+        || str_contains(ascii_lower(it.notes), q)
 }
 
 // Include matching selections outside the viewport.
@@ -335,7 +339,7 @@ pub fn ensure_rows(data: Data, mut win: Win, fav_tab: bool) {
         else { win.rows.ensure(q) { q => note_rows(data.items, q) } }
 }
 
-/// Filters and sorts once, then splits the pinned items from the rest.
+/// Filters and sorts once, then splits the favorites from the rest.
 pub fn note_rows(items: Vec<NoteItem>, q: NoteQuery) -> NoteRows {
     let rows = no_rows()
     let order: Vec<u64> = Vec.new()
@@ -355,6 +359,7 @@ pub fn note_rows(items: Vec<NoteItem>, q: NoteQuery) -> NoteRows {
         if c == .Equal { a.cmp(b) } else if q.sort_asc { c } else if c == .Less { .Greater } else { .Less }
     }
     for i in order { if items[i].favorite { rows.pinned.push(i) } else { rows.others.push(i) } }
+    rows.order = order
     rows
 }
 
@@ -450,7 +455,7 @@ priv fn remove_items(mut data: Data, mut win: Win, rids: Vec<str>, replay: Optio
     }
     if removed.len() == 0u64 { return false }
     let token = if replay is .Some(id) { id } else {
-        let label = if removed.len() == 1u64 { "Delete Item" } else { "Delete ${removed.len()} Items" }
+        let label = if removed.len() == 1u64 { "Delete Note" } else { "Delete ${removed.len()} Notes" }
         fx.haptic(bloodkit.HAPTIC_RIGID)
         register_undo(mut data, label, .RestoreItems(removed.clone()), .RemoveItems(removed.clone()), mut fx)
     }
@@ -518,13 +523,13 @@ priv fn record_edit(mut data: Data, label: str, before: NoteItem, after: NoteIte
 priv fn save_draft(mut data: Data, mut win: Win, revision: u64, keep_attempt: u64, mut fx: bloodkit.Effects<Msg>) {
     if revision != data.store_revision { return }
     if win.draft is .Some(d) {
-        if d.title.len() == 0u64 { return }
+        if d.title.trim() == "" { return }
         let idx = find_item_idx(data, d.edit_id)
         if d.is_new || d.store_revision != revision || idx < 0i64 {
             // Only the sheet's explicit Save as New can recover an orphaned edit.
             if keep_attempt != 0u64 { return }
             if !has_id_headroom(data.next_id, 1u64) {
-                fx.alert("Can’t Add Item", "No more item IDs are available. Your draft is still open.")
+                fx.alert("Can’t Add Note", "Notes can’t hold any more notes. Your draft is still open.")
                 return
             }
             let nid = data.next_id
@@ -543,7 +548,7 @@ priv fn save_draft(mut data: Data, mut win: Win, revision: u64, keep_attempt: u6
             win.selected.set_single(item_row_id(nid))
             let items: Vec<NoteItem> = Vec.with_capacity(1u64)
             items.push(added)
-            let _ = register_undo(mut data, "Add Item", .RemoveItems(items.clone()), .RestoreItems(items), mut fx)
+            let _ = register_undo(mut data, "Add Note", .RemoveItems(items.clone()), .RestoreItems(items), mut fx)
         } else {
             let u = idx.to_u64()
             let live = data.items[u].clone()
@@ -553,11 +558,11 @@ priv fn save_draft(mut data: Data, mut win: Win, revision: u64, keep_attempt: u6
             let merged = NoteItem {
                 id: live.id,
                 title: merge_field("Title", d.orig_title, d.title, live.title, seen.title, mut fields),
-                subtitle: merge_field("Subtitle", d.orig_subtitle, d.subtitle, live.subtitle, seen.subtitle, mut fields),
+                subtitle: merge_field("Summary", d.orig_subtitle, d.subtitle, live.subtitle, seen.subtitle, mut fields),
                 category: merge_field("Category", d.orig_category, d.category, live.category, seen.category, mut fields),
                 priority: merge_field("Priority", d.orig_priority, d.priority, live.priority, seen.priority, mut fields),
                 favorite: merge_field("Favorite", d.orig_favorite, d.favorite, live.favorite, seen.favorite, mut fields),
-                notes: merge_field("Notes", d.orig_notes, d.notes, live.notes, seen.notes, mut fields),
+                notes: merge_field("Note", d.orig_notes, d.notes, live.notes, seen.notes, mut fields),
             }
             // A queued Keep applies only to the conflicts and snapshot the user saw.
             let attempt = 0u64
@@ -573,7 +578,7 @@ priv fn save_draft(mut data: Data, mut win: Win, revision: u64, keep_attempt: u6
                 win.draft = .Some(pending)
                 return
             }
-            record_edit(mut data, "Edit Item", live, merged, mut fx)
+            record_edit(mut data, "Edit Note", live, merged, mut fx)
             data.items[u] = merged
         }
         data.items_revision = data.items_revision + 1u64
@@ -587,7 +592,7 @@ priv fn save_draft(mut data: Data, mut win: Win, revision: u64, keep_attempt: u6
 priv fn can_reset_samples(data: Data, revision: u64, items_rev: u64, count: u64, mut fx: bloodkit.Effects<Msg>) -> bool {
     if data.store_protected || revision != data.store_revision || items_rev != data.items_revision { return false }
     if !has_id_headroom(data.next_id, count) {
-        fx.alert("Can’t Reset Sample Data", "There aren’t enough item IDs for the sample items. Your items are unchanged.")
+        fx.alert("Can’t Reset Sample Data", "Notes can’t hold the samples too. Your notes are unchanged.")
         return false
     }
     true
@@ -648,9 +653,9 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
         }
         .AskReplaceStore => {
             if data.store_protected && !data.load_pending {
-                fx.confirm_destructive("Replace items.json?",
-                    "This writes the current items to items.json and resumes autosaving. Any existing file will be permanently replaced.",
-                    "Replace File", .ReplaceStore(data.load_attempt))
+                fx.confirm_destructive("Replace Your Saved Notes?",
+                    "The notes you see now are saved in place of the ones that can’t be read. You can’t undo this.",
+                    "Replace", .ReplaceStore(data.load_attempt))
             }
         }
         .ReplaceStore(attempt) => {
@@ -677,6 +682,7 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
                 win.path.push(rid, data.items[idx.to_u64()].title.clone())
             }
         }
+        .ShowDetails => win.detail_requests = win.detail_requests + 1u64,
         .OpenAdd(revision) => {
             if revision != data.store_revision { return }
             win.draft = .Some(EditDraft {
@@ -775,8 +781,8 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
         }
         .AskReset(revision, items_rev) => {
             if !can_reset_samples(data, revision, items_rev, seed_items().len(), mut fx) { return }
-            fx.confirm_destructive("Replace All Items with Samples?",
-                "This permanently replaces all current items with the default sample items and cannot be undone.",
+            fx.confirm_destructive("Replace All Notes with Samples?",
+                "This removes every note and brings back the four samples. You can’t undo this.",
                 "Replace All", .ResetSamples(revision, items_rev))
         }
         .ResetSamples(revision, items_rev) => {

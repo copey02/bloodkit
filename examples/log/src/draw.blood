@@ -44,35 +44,36 @@ priv fn roast_form(mut f: bloodkit.Form<Msg>, mut roast: Roast) {
     let id = roast.id
     f.section("Coffee") { s =>
         s.text_field("origin_${id}", "Origin", mut roast.origin, "Country and region")
-        s.text_field("roaster_${id}", "Roaster", mut roast.roaster, "Machine or method")
+        s.text_field("roaster_${id}", "Roaster", mut roast.roaster, "Roaster or machine")
         s.date_picker("date_${id}", "Roasted", mut roast.date)
     }
-    f.section("Roast profile") { s =>
+    f.section("Roast Profile") { s =>
         s.picker("level_${id}", "Level", mut roast.level, ["Light", "Medium", "Dark"])
         s.stepper("weight_${id}", "Batch (g)", mut roast.grams, 5.0, 5000.0, 5.0)
         s.stepper("drop_${id}", "Drop (°C)", mut roast.drop_c, 150.0, 260.0, 1.0)
     }
     f.section("Tasting") { s =>
-        s.stepper("rating_${id}", "Rating / 5", mut roast.rating, 1.0, 5.0, 1.0)
-        s.text_area("notes_${id}", "Notes", mut roast.notes, 96.0)
+        s.stepper("rating_${id}", "Rating (of 5)", mut roast.rating, 1.0, 5.0, 1.0)
+    }
+    f.section("Notes") { s =>
+        s.text_area("notes_${id}", "Tasting Notes", mut roast.notes, 96.0)
     }
 }
 
 priv fn save_notice(mut f: bloodkit.Form<Msg>, reason: str) {
     f.section("Save Failed") { s =>
-        s.paragraph(reason)
-        s.paragraph("Your changes are only in memory. Retry before closing Roast Log.")
-        s.button("retry_save", "Save Failed — Retry", .RetrySave)
+        s.paragraph("Your latest changes aren’t saved yet. ${reason}")
+        s.button("retry_save", "Retry Save", .RetrySave)
     }
 }
 
-priv fn draw_list(data: Data, mut win: Win, clock: bloodkit.UiClock, ios: bool, mut p: bloodkit.Page<Msg>) {
-    if data.storage is .Paused(reason) {
+priv fn draw_list(data: Data, mut win: Win, clock: bloodkit.UiClock, ios: bool, compact: bool, mut p: bloodkit.Page<Msg>) {
+    // What exactly is wrong with the file stays in `Paused`; nobody can act on a byte offset.
+    if data.storage is .Paused(_) {
         p.form { f =>
-            f.section("Autosave Paused") { s =>
-                s.paragraph(reason)
-                s.paragraph("Roast Log left your file untouched. Retry after fixing the file, or replace it with samples.")
-                s.button("retry_load", "Retry Load", .RetryLoad)
+            f.section("Can’t Read Your Roasts") { s =>
+                s.paragraph("The saved file is damaged, unavailable or from a newer version of Roast Log. It hasn’t been changed.")
+                s.button("retry_load", "Try Again", .RetryLoad)
                 s.destructive_button("reset", "Reset to Samples", .AskReset)
             }
         }
@@ -101,28 +102,22 @@ priv fn draw_list(data: Data, mut win: Win, clock: bloodkit.UiClock, ios: bool, 
             c.rows { r =>
                 let roast = data.journal.roasts[rows[r.index]]
                 let rid = row_id(roast.id)
-                let date = clock.format_date(roast.date, bloodkit.DATE_FMT_MEDIUM, bloodkit.DATE_FMT_NONE)
                 r.id(rid.clone())
                 r.title(title(roast))
-                r.subtitle("${date} · ${roast.drop_c.to_i64()} °C · ${level_name(roast.level)}")
-                r.value("${roast.rating.to_i64()}/5 · ${roast.grams.to_i64()} g")
-                if roast.level == 0u64 { r.badge("sun.max.fill", .Orange) }
-                else if roast.level == 1u64 { r.badge("sun.haze.fill", .Custom(bloodkit.Color.hex(0xC17842u32, 1.0))) }
-                else { r.badge("moon.fill", .Indigo) }
-                if ios {
-                    r.chevron(true)
-                    r.on_tap(.Open(rid))
-                }
+                r.subtitle("${clock.relative_day(roast.date)} · ${level_name(roast.level)}")
+                r.value("${roast.rating.to_i64()}/5")
+                r.chevron(compact)
+                if ios { r.on_tap(.Open(rid)) }
                 r.swipe_trailing("Delete", "trash", .Destructive, .Red, .Delete(roast.clone()))
             }
         }
     }
 }
 
-priv fn detail(mut p: bloodkit.Page<Msg>, old: Roast, storage: Storage) {
+priv fn detail(mut p: bloodkit.Page<Msg>, old: Roast, failed: str) {
     let roast = old.clone()
     p.form { f =>
-        if storage is .SaveFailed(reason) { save_notice(mut f, reason) }
+        if failed != "" { save_notice(mut f, failed) }
         roast_form(mut f, mut roast)
         // Delete checks the stored roast against its snapshot, so commit the fields first.
         if old != roast { f.emitted.push(.Edit(old.clone(), roast.clone())) }
@@ -158,13 +153,15 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     let ios = app.is_ios()
     let compact = app.is_compact()
     let clock = app.clock()
-    app.destination("journal", "Roast Log", "cup.and.saucer.fill") { d =>
-        draw_list(data, mut win, clock, ios, mut d.root)
+    app.destination("journal", "Roasts", "cup.and.saucer.fill") { d =>
+        draw_list(data, mut win, clock, ios, compact, mut d.root)
         if shown is .Some(rid) && find(data, rid) is .Some(i) {
             let roast = data.journal.roasts[i]
-            d.detail(rid.clone(), title(roast)) { p => detail(mut p, roast, data.storage) }
+            // Beside the list, the list already says that a save failed.
+            d.detail(rid.clone(), title(roast)) { p => detail(mut p, roast, "") }
             if compact && prev_depth > 0u64 {
-                d.pushed_page(rid, title(roast)) { p => detail(mut p, roast, data.storage) }
+                let failed = if data.storage is .SaveFailed(reason) { reason.clone() } else { "" }
+                d.pushed_page(rid, title(roast)) { p => detail(mut p, roast, failed) }
             }
         }
     }

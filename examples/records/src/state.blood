@@ -5,16 +5,18 @@ pub struct Album {
     pub title: str
     pub artist: str
     pub year: u64
-    pub shelf: u64          // 0 is Records, 1 is Tapes
+    pub shelf: u64          // 0 is Vinyl, 1 is Tapes
     pub cover: str          // file name without its extension
     pub songs: Vec<str>
     pub lengths: Vec<f32>   // seconds
 }
 
 pub struct Data {
+    pub covers: str         // the folder with the pictures
     pub albums: Vec<Album>
     pub album: u64
     pub song: u64
+    pub order: Vec<u64>     // the album's songs in the order they play
     pub playing: bool
     pub position: f32
     pub repeat: bool
@@ -30,6 +32,7 @@ pub struct Win {
 pub enum Msg {
     Open(u64),
     Play(u64, u64),
+    Shuffle(u64),
     Toggle,
     Back,
     Next,
@@ -42,7 +45,19 @@ priv fn album(id: u64, title: str, artist: str, year: u64, shelf: u64, cover: st
     Album { id, title: title.clone(), artist: artist.clone(), year, shelf, cover: cover.clone(), songs: songs.clone(), lengths: lengths.clone() }
 }
 
-pub fn init_data() -> Data {
+/// Where the pictures are when nobody passes `--covers`. `bk` builds into the clone's `build` folder, so the program's own
+/// path leads back to the clone. Started from somewhere else, it looks in the folder it was started in.
+pub fn covers_folder(program: str) -> str {
+    let parts = program.split("/build/")
+    if parts.len() > 1u64 { "${parts[0]}/examples/records/covers" } else { "examples/records/covers" }
+}
+
+pub fn init_data() -> Data needs { std.sys.Env } {
+    let program = if std.sys.Env.arg0_bytes() is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+    library(covers_folder(program))
+}
+
+pub fn library(covers: str) -> Data {
     let v: Vec<Album> = Vec.new()
     v.push(album(1u64, "Low Tide", "Paper Islands", 2024u64, 0u64, "low-tide", ["After the Rain", "Glass Harbour", "Breakwater", "Driftline", "Slack Water"], [178.0, 196.0, 212.0, 241.0, 305.0]))
     v.push(album(2u64, "Shortwave", "June Vale", 2023u64, 0u64, "shortwave", ["Signal Hill", "Radio Silence", "Channel Seven", "Carrier"], [204.0, 223.0, 244.0, 187.0]))
@@ -56,7 +71,7 @@ pub fn init_data() -> Data {
     v.push(album(10u64, "Salt Range", "Kestrel & Low", 2022u64, 0u64, "salt", ["Base Camp", "Thin Air", "Ridge"], [288.0, 254.0, 236.0]))
     v.push(album(11u64, "Static", "Row Major", 2019u64, 1u64, "static", ["Noise Floor", "Dither", "Checksum"], [133.0, 149.0, 162.0]))
     v.push(album(12u64, "Long Division", "Remainder", 2021u64, 0u64, "long-division", ["Carry the One", "Quotient", "Zero"], [205.0, 197.0, 259.0]))
-    Data { albums: v, album: 1u64, song: 1u64, playing: false, position: 74.0, repeat: false }
+    Data { covers: covers.clone(), albums: v, album: 1u64, song: 1u64, order: [0u64, 1u64, 2u64, 3u64, 4u64], playing: false, position: 74.0, repeat: false }
 }
 
 pub fn init_win() -> Win { Win { tab: "albums", search: "", path: bloodkit.NavPath.new() } }
@@ -75,11 +90,42 @@ pub fn length(data: Data) -> f32 {
     if find(data, data.album) is .Some(i) { data.albums[i].lengths[data.song] } else { 1.0 }
 }
 
-priv fn next(mut data: Data) {
-    if find(data, data.album) is .Some(i) {
-        data.song = (data.song + 1u64) % data.albums[i].songs.len()
-        data.position = 0.0
+/// The numbers below `count` in an order that depends on `seed`: a Fisher-Yates shuffle.
+pub fn shuffled(count: u64, seed: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.new()
+    for i in 0..count { v.push(i) }
+    let r = seed % 2147483646u64 + 1u64
+    let left = count
+    while left > 1u64 {
+        r = r * 48271u64 % 2147483647u64
+        let pick = r % left
+        left = left - 1u64
+        let last = v[left]
+        v[left] = v[pick]
+        v[pick] = last
     }
+    v
+}
+
+/// The song's place in the order they play
+priv fn place(data: Data) -> u64 {
+    for k in 0..data.order.len() { if data.order[k] == data.song { return k } }
+    0u64
+}
+
+priv fn next(mut data: Data) {
+    if data.order.len() == 0u64 { return }
+    data.song = data.order[(place(data) + 1u64) % data.order.len()]
+    data.position = 0.0
+}
+
+priv fn start(mut data: Data, album: u64, song: u64, move order: Vec<u64>, mut fx: bloodkit.Effects<Msg>) {
+    data.album = album
+    data.song = song
+    data.order = move order
+    data.position = 0.0
+    data.playing = true
+    clock(data, mut fx)
 }
 
 // The songs are made up, so playback is only a clock. `examples/player` plays real files.
@@ -97,13 +143,17 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
         }
         .Play(id, song) => {
             if find(data, id) is .Some(i) {
-                if song < data.albums[i].songs.len() {
-                    data.album = id
-                    data.song = song
-                    data.position = 0.0
-                    data.playing = true
-                    clock(data, mut fx)
-                }
+                let count = data.albums[i].songs.len()
+                let order: Vec<u64> = Vec.new()
+                for k in 0..count { order.push(k) }
+                if song < count { start(mut data, id, song, move order, mut fx) }
+            }
+        }
+        .Shuffle(id) => {
+            if find(data, id) is .Some(i) {
+                let order = shuffled(data.albums[i].songs.len(), (fx.now() * 1000.0).to_u64())
+                let first = order[0]
+                start(mut data, id, first, move order, mut fx)
             }
         }
         .Toggle => {
@@ -111,7 +161,8 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
             clock(data, mut fx)
         }
         .Back => {
-            if data.position < 3.0 && data.song > 0u64 { data.song -= 1u64 }
+            let k = place(data)
+            if data.position < 3.0 && k > 0u64 { data.song = data.order[k - 1u64] }
             data.position = 0.0
         }
         .Next => next(mut data),
