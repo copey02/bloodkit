@@ -1,0 +1,690 @@
+/// Sections without a card, the Mac's list and table rows, and what an iPhone's form, rows and sheets draw.
+namespace bloodkit
+
+const PLAIN_LAYER: u32 = LAYER_BASE_CHROME
+
+priv fn plain_section(kinds: [u32], title: str, footer: str, style: UiSectionStyle) -> UiFormSectionPlan {
+    let sec = UiFormSectionPlan { title: title.clone(), footer: footer.clone(), controls: Vec.new(), style }
+    for k in kinds { sec.controls.push(ui_ctrl_base(k, "c${sec.controls.len()}", "Go")) }
+    sec
+}
+
+/// Where a rect or a letter was drawn, in points.
+priv fn plain_at(ctx: RenderContext, px: Vec4) -> Rect {
+    ctx_logical_rect(ctx, Rect.new(px.x / ctx.scale, px.y / ctx.scale, px.z / ctx.scale, px.w / ctx.scale))
+}
+
+priv fn plain_same(a: Rect, b: Rect) -> bool {
+    (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01 && (a.w - b.w).abs() < 0.01 && (a.h - b.h).abs() < 0.01
+}
+
+/// The rects drawn since `from` in this colour, in points.
+priv fn plain_rects(ctx: RenderContext, from: u64, col: Color) -> Vec<Rect> {
+    let out: Vec<Rect> = Vec.new()
+    let us = ctx.ui_layers[PLAIN_LAYER.to_u64()].view_of()
+    for i in from..us.len() {
+        let f = us[i].fill_color
+        if !test_color_near(Color.rgba(f.x, f.y, f.z, f.w), col, 0.001) { continue }
+        out.push(plain_at(ctx, us[i].rect))
+    }
+    out
+}
+
+/// The hit region of an id, or of the id in its list.
+priv fn plain_hit(ctx: RenderContext, id: str) -> HitRegion needs { std.test.Asserts } {
+    for hr in ctx.hit_regions { if hr.id == id || hr.id.ends_with("::${id}") { return hr.clone() } }
+    let ids = ""
+    for hr in ctx.hit_regions { ids = "${ids} ${hr.id}" }
+    std.test.fail_msg("no ${id} in${ids}")
+    ctx.hit_regions[0].clone()
+}
+
+@tag("vm")
+test "a section of buttons or a picture has no card, and one that says more has" {
+    // What it holds, then whether it is plain on the Mac and on the iPhone
+    let cases: [([u32; 2], u64, bool, bool); 9] = [
+        ([UI_CTRL_BUTTON_ROW, 0u32], 1u64, true, true),
+        ([UI_CTRL_PROMINENT_BTN, 0u32], 1u64, true, true),
+        ([UI_CTRL_IMAGE_BTN, 0u32], 1u64, true, true),
+        ([UI_CTRL_IMAGE, UI_CTRL_BUTTON_ROW], 2u64, true, true),
+        // An iPhone's red button stands in a card, as in Settings
+        ([UI_CTRL_DESTRUCT_BTN, 0u32], 1u64, true, false),
+        ([UI_CTRL_BUTTON, 0u32], 1u64, true, false),
+        ([UI_CTRL_SWITCH, 0u32], 1u64, false, false),
+        ([UI_CTRL_BUTTON_ROW, UI_CTRL_VALUE], 2u64, false, false),
+        ([UI_CTRL_TEXT, UI_CTRL_PROMINENT_BTN], 2u64, false, false),
+    ]
+    for (kinds, n, mac, ios) in cases {
+        let auto = plain_section(kinds[0u64..n], "", "", .Auto)
+        assert(ui_section_is_plain(auto, false) == mac && ui_section_is_plain(auto, true) == ios)
+        // The app has the last word, and a title or footer needs the card it belongs to
+        for is_ios in [false, true] {
+            assert(ui_section_is_plain(plain_section(kinds[0u64..n], "Title", "Footer", .Plain), is_ios))
+            assert(!ui_section_is_plain(plain_section(kinds[0u64..n], "", "", .Grouped), is_ios))
+        }
+        assert(!ui_section_is_plain(plain_section(kinds[0u64..n], "Title", "", .Auto), false))
+        assert(!ui_section_is_plain(plain_section(kinds[0u64..n], "", "Footer", .Auto), false))
+    }
+    assert(!ui_section_is_plain(plain_section([], "", "", .Auto), false))
+}
+
+@tag("vm")
+test "Form.plain and Section.style say so in the plan and its snapshot" {
+    let app = App.for_test<TestDeclMsg>()
+    app.page("p", "P") { p =>
+        p.form { f =>
+            f.plain("About") { s => s.paragraph("Words on the page itself") }
+            f.plain_ex("Terms", "Read them") { s => s.text("Text") }
+            f.section("") { s => s.style(.Grouped); s.button("go", "Go", .Saved) }
+            f.section("") { s => s.button("on", "On", .Saved) }
+        }
+    }
+    let secs = app.plan.destinations[0].root_page.form_sections.clone()
+    assert(secs[0].style is .Plain && secs[0].title == "About" && secs[1].style is .Plain && secs[1].footer == "Read them")
+    assert(secs[2].style is .Grouped && secs[3].style is .Auto)
+    assert(!ui_section_is_plain(secs[2], false) && ui_section_is_plain(secs[3], false))
+}
+
+/// The same form on both platforms: a card, then sections without one, then a card again. `styled` makes them all cards.
+priv fn plain_form(boxed: bool) -> Vec<UiFormSectionPlan> {
+    let out: Vec<UiFormSectionPlan> = Vec.new()
+    let own: UiSectionStyle = if boxed { .Grouped } else { .Auto }
+    out.push(plain_section([UI_CTRL_VALUE], "First", "", .Auto))
+    let row = plain_section([UI_CTRL_BUTTON_ROW], "", "", own)
+    row.controls[0].buttons.push(UiRowButtonPlan { id: "a", label: "Water Now", symbol: "", icon_only: false, role: .Primary, tooltip: "", disabled: false })
+    row.controls[0].buttons.push(UiRowButtonPlan { id: "b", label: "Skip", symbol: "", icon_only: false, role: .Plain, tooltip: "", disabled: false })
+    out.push(move row)
+    let two = plain_section([UI_CTRL_IMAGE, UI_CTRL_PROMINENT_BTN], "", "", own)
+    two.controls[0].height = 100.0
+    out.push(move two)
+    out.push(plain_section([UI_CTRL_TEXT, UI_CTRL_TEXT], "Words", "", if boxed { .Grouped } else { .Plain }))
+    out.push(plain_section([UI_CTRL_VALUE, UI_CTRL_VALUE], "", "", .Auto))
+    out
+}
+
+@tag("metal")
+test "a Mac section without a card is as high as it was measured, and as wide as the cards" {
+    provide { BkHost } {
+        let app_st = AppController.create(WindowConfig.headless("Plain", 900.0, 900.0))
+        let rt = UiWindowRuntime.new("Plain", "dev.bloodkit.test.plain")
+        for in_inspector in [false, true] { for boxed in [false, true] {
+            let area = Rect.new(0.0, 0.0, if in_inspector { 300.0 } else { 900.0 }, 900.0)
+            let secs = plain_form(boxed)
+            let last_top: f32 = 0.0
+            ctx_begin_frame(mut app_st.ctx, app_st.win.handle, 900.0, 900.0, 2.0, true, 0.0, app_st.win.prefs)
+            let size = ui_mac_form_size(mut app_st.ctx, secs.view_of(), area.w, in_inspector)
+            let _ = ui_mac_draw_form_sections(mut rt, mut app_st.ctx, app_st.win.handle, area, "f", secs.view_of(), size, in_inspector, 0.0, .Some(0.0))
+            // The cards: a form's own, or an inspector's groups
+            let cards: Vec<Rect> = Vec.new()
+            let box_w = ui_mac_section_box_w(secs[0], area.w, in_inspector)
+            for u in app_st.ctx.ui_layers[(if in_inspector { LAYER_GLASS_CHROME } else { PLAIN_LAYER }).to_u64()] {
+                let r = plain_at(app_st.ctx, u.rect)
+                if (r.w - box_w).abs() < 0.6 && r.h > 20.0 && r.h < 300.0 && u.params0.x > 16.0 { cards.push(r) }
+            }
+            assert(cards.len() == if boxed { 5u64 } else { 2u64 })
+            last_top = cards[cards.len() - 1u64].y
+            // Whatever is above it, the last card ends as far from the measured end as it does alone
+            let only = ui_mac_form_size(mut app_st.ctx, secs[4u64..5u64], area.w, in_inspector)
+            assert((size.h - (last_top + cards[cards.len() - 1u64].h) - (only.h - ui_mac_form_gap(secs[4u64..5u64], 0u64, in_inspector) - only.group_hs[0])).abs() < 1.1)
+            if boxed || in_inspector { continue }
+            // Its buttons begin and its picture ends where the cards do
+            let first = plain_hit(app_st.ctx, "a").rect
+            assert((first.x - cards[0].x).abs() < 0.6)
+            let pics = plain_rects(app_st.ctx, 0u64, app_st.ctx.palette.surface_subtle)
+            assert(pics.len() == 1u64 && (pics[0].x - cards[0].x).abs() < 0.6 && (pics[0].w - cards[0].w).abs() < 0.6)
+            // Lines are between the rows of a card only
+            assert(plain_rects(app_st.ctx, 0u64, app_st.ctx.palette.divider).len() == 1u64)
+        } }
+        window_destroy(app_st.win)
+    }
+}
+
+@tag("metal")
+test "an iPhone's section without a card is as high as it was measured, and as wide as the cards" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Plain", 402.0, 1400.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Plain", "dev.bloodkit.test.plain")
+        let lay = ios_safe_layout(402.0, 6000.0, EdgeInsets { top: 0.0, left: 0.0, bottom: 0.0, right: 0.0 }, 0.0, PLATFORM_IOS)
+        for dt in [1.0f32, 1.3529412, 2.3529412] { for boxed in [false, true] {
+            look_begin(mut ctx, win, dt)
+            let secs = plain_form(boxed)
+            let sys = ios_system_colors(mut ctx)
+            let cx = ios_card_x(lay)
+            let cw = ios_card_w(lay)
+            let drawn_h: f64 = 0.0
+            let _ = ui_ios_draw_form(mut rt, mut ctx, win.handle, lay, 0.0, "f", secs.view_of(), .Some(0.0), mut drawn_h)
+            let cards: Vec<Rect> = Vec.new()
+            for u in ctx.ui_layers[PLAIN_LAYER.to_u64()] {
+                if u.params0.x == IOS_CARD_RADIUS && (u.rect.z - cw).abs() < 0.1 && u.rect.w > 40.0 && test_color_near(Color.rgba(u.fill_color.x, u.fill_color.y, u.fill_color.z, u.fill_color.w), sys.secondary_grouped_bg, 0.01) {
+                    cards.push(Rect.new(u.rect.x, u.rect.y, u.rect.z, u.rect.w))
+                }
+            }
+            assert(cards.len() == if boxed { 5u64 } else { 2u64 })
+            let last = cards[cards.len() - 1u64]
+            assert((drawn_h.to_f32() - (last.y + last.h)).abs() < 0.1)
+            if boxed { continue }
+            assert(plain_hit(ctx, "a").rect.x == cx)
+            let pics = plain_rects(ctx, 0u64, ctx.palette.surface_subtle)
+            assert(pics.len() == 1u64 && pics[0].x == cx && pics[0].w == cw)
+            assert(plain_rects(ctx, 0u64, ctx.palette.divider).len() == 1u64)
+        } }
+        // A prominent button that is alone takes the place of the card. In a card it has the card's margins
+        for style in [UiSectionStyle.Auto, .Grouped] {
+            look_begin(mut ctx, win, 1.0)
+            ctx.prefer_drawn_controls = true
+            let secs: Vec<UiFormSectionPlan> = Vec.new()
+            secs.push(plain_section([UI_CTRL_PROMINENT_BTN], "", "", style))
+            let drawn_h: f64 = 0.0
+            let _ = ui_ios_draw_form(mut rt, mut ctx, win.handle, lay, 0.0, "f", secs.view_of(), .Some(0.0), mut drawn_h)
+            let r = plain_hit(ctx, "c0").rect
+            let plain = style is .Auto
+            assert(r.h > 49.0 && r.w == if plain { ios_card_w(lay) } else { ios_card_w(lay) - 40.0 })
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "a Mac list has rows of 30 pt, 44 with a subtitle, and stripes on every other one" {
+    provide { BkHost } {
+        let was = host_tiled_scroll_is_enabled()
+        for tiled in [false, true] {
+            host_tiled_scroll_set_enabled(tiled)
+            let app_st = AppController.create(WindowConfig.headless("Rows", 800.0, 700.0))
+            let rt = UiWindowRuntime.new("Rows", "dev.bloodkit.test.rows")
+            let app = App.for_test<TestDeclMsg>()
+            app.page("p", "P") { p =>
+                p.collection("l", 9u64) { c =>
+                    c.section("one", "One", "", 5u64) { r =>
+                        r.id("a${r.index}")
+                        r.title("Title")
+                        if r.index == 1u64 || r.index == 3u64 { r.subtitle("Below it") }
+                    }
+                    c.section("two", "Two", "", 4u64) { r => r.id("b${r.index}"); r.title("Title") }
+                }
+            }
+            for _ in 0..3 { let _ = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, app.plan.clone(), false) }
+            let at: Vec<Rect> = Vec.new()
+            for id in ["a0", "a1", "a2", "a3", "a4", "b0", "b1"] { at.push(plain_hit(app_st.ctx, id).rect) }
+            let hs: [f32; 7] = [30.0, 44.0, 30.0, 44.0, 30.0, 30.0, 30.0]
+            for i in 0..7u64 {
+                // Rows are drawn a point inside their place on both sides
+                assert((at[i].h - hs[i]).abs() <= 2.0)
+                if i > 0u64 && i != 5u64 { assert((at[i].y - at[i - 1u64].y - hs[i - 1u64]).abs() < 0.6) }
+            }
+            // The room between two sections, and the second one's header
+            assert((at[5].y - at[4].y - 30.0 - UI_MAC_LIST_GAP.to_f32() - 26.0).abs() < 0.6)
+            if !tiled {
+                // Every other row of the whole list, so the two around the header differ as well, and none below the last one
+                let stripes = plain_rects(app_st.ctx, 0u64, mac_row_stripe(app_st.ctx))
+                assert(stripes.len() == 4u64)
+                for i in 0..4u64 { assert((stripes[i].y - plain_hit(app_st.ctx, ["a1", "a3", "b0", "b2"][i]).rect.y).abs() < 1.1) }
+            }
+            window_destroy(app_st.win)
+        }
+        host_tiled_scroll_set_enabled(was)
+    }
+}
+
+@tag("metal")
+test "numbers in a trailing column end at the same place, below their title, whatever their digits" {
+    provide { BkHost } {
+        let was = host_tiled_scroll_is_enabled()
+        host_tiled_scroll_set_enabled(false)
+        let app_st = AppController.create(WindowConfig.headless("Numbers", 800.0, 500.0))
+        let rt = UiWindowRuntime.new("Numbers", "dev.bloodkit.test.numbers")
+        let app = App.for_test<TestDeclMsg>()
+        app.page("p", "P") { p =>
+            p.collection("t", 3u64) { c =>
+                c.column("Name", 200.0, 120.0)
+                c.column_right("Size", 120.0, 60.0)
+                c.rows { r => r.id("r${r.index}"); r.cell("Name", "N"); r.cell("Size", ["1,111", "8,888", "40"][r.index]) }
+            }
+        }
+        assert(app.plan.destinations[0].root_page.collections[0].columns[1].align == TABLE_CELL_TRAILING)
+        let _ = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, app.plan.clone(), false)
+        // Where the last letter of each line in the second column ends
+        let title = plain_hit(app_st.ctx, "__bk_ui_tbl_t_col_1").rect
+        let ends: Vec<f32> = Vec.new()
+        let starts: Vec<f32> = Vec.new()
+        for id in ["r0", "r1", "r2"] {
+            let row = plain_hit(app_st.ctx, id).rect
+            let end: f32 = 0.0
+            let start: f32 = 9000.0
+            for g in app_st.ctx.glyph_layers[PLAIN_LAYER.to_u64()] {
+                let r = plain_at(app_st.ctx, g.rect)
+                if r.x < title.x || rect_center_y(r) < row.y || rect_center_y(r) > row.y + row.h { continue }
+                end = fmax_f32(end, r.x + r.w)
+                start = fmin_f32(start, r.x)
+            }
+            ends.push(end)
+            starts.push(start)
+        }
+        for i in 0..3u64 { assert(ends[i] <= title.x + title.w && ends[i] > title.x + title.w - 14.0) }
+        let ones = ctx_measure_text_style(mut app_st.ctx, "1,111", 13.0, 400u32, FONT_TABULAR).w
+        assert((ones - ctx_measure_text_style(mut app_st.ctx, "8,888", 13.0, 400u32, FONT_TABULAR).w).abs() < 0.01)
+        // The narrow ones take as much room as the wide eights
+        assert((starts[0] - starts[1]).abs() < 3.0 && starts[2] > starts[1] + 12.0)
+        window_destroy(app_st.win)
+        host_tiled_scroll_set_enabled(was)
+    }
+}
+
+@tag("metal")
+test "a cell whose text only fits with the digits' own widths is not cut" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Dates", 400.0, 200.0))
+        let ctx = RenderContext.new(win.handle)
+        look_begin(mut ctx, win, 1.0)
+        let date = "Jan 11, 2027"
+        let own = ctx_measure_text_style(mut ctx, date, 13.0, 400u32, FONT_PROPORTIONAL).w
+        let even = ctx_measure_text_style(mut ctx, date, 13.0, 400u32, FONT_TABULAR).w
+        assert(even > own + 1.0)
+        let (pad_l, pad_r) = mac_table_cell_pad(100.0)
+        let li = PLAIN_LAYER.to_u64()
+        for align in [0u32, TABLE_CELL_TRAILING] {
+            let counts: Vec<u64> = Vec.new()
+            for text_w in [200.0f32, (own + even) * 0.5] {
+                let from = ctx.glyph_layers[li].len()
+                mac_table_row_cells(mut ctx, PLAIN_LAYER, 0.0, 28.0, [date.clone()], [pad_l + text_w + pad_r], [align], 0.0, 0.0, 400.0, 0.0, Color.black(1.0))
+                counts.push(ctx.glyph_layers[li].len() - from)
+                let last = plain_at(ctx, ctx.glyph_layers[li][ctx.glyph_layers[li].len() - 1u64].rect)
+                assert(last.x + last.w <= pad_l + text_w + 3.0) // with the empty edge of its picture
+            }
+            // All of its letters, and no dots
+            assert(counts[0] == 10u64 && counts[1] == 10u64)
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "selected rows below each other are one shape with round corners at its ends only" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Joins", 400.0, 300.0))
+        let ctx = RenderContext.new(win.handle)
+        ctx_begin_frame(mut ctx, win.handle, 400.0, 300.0, 2.0, true, 0.0, win.prefs)
+        let joins: [u32; 4] = [0u32, ROW_JOINS_BELOW, ROW_JOINS_ABOVE | ROW_JOINS_BELOW, ROW_JOINS_ABOVE]
+        for i in 0..4u64 {
+            let r = Rect.new(10.0, 40.0, 300.0, 28.0)
+            let from = ctx.ui_layers[PLAIN_LAYER.to_u64()].len()
+            mac_row_selection(mut ctx, PLAIN_LAYER, r, 8.0, joins[i], 1.0)
+            let u = ctx.ui_layers[PLAIN_LAYER.to_u64()][from]
+            let d = plain_at(ctx, u.rect)
+            assert(d.x == r.x && d.w == r.w && u.params0.x == 16.0)
+            // A side that goes on in the next row has its corners outside of what is seen
+            let up = (joins[i] & ROW_JOINS_ABOVE) != 0u32
+            let down = (joins[i] & ROW_JOINS_BELOW) != 0u32
+            assert((d.y <= r.y - 8.0) == up && (d.y + d.h >= r.y + r.h + 8.0) == down)
+            if !up && !down { continue }
+            assert((u.clip_rect.y * 0.5 - (r.y - if up { 1.0 } else { 0.0 })).abs() < 0.01)
+            assert(((u.clip_rect.y + u.clip_rect.w) * 0.5 - (r.y + r.h + if down { 1.0 } else { 0.0 })).abs() < 0.01)
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "the row under the pointer lights up on the page, with and without tiles, and goes dark with the list" {
+    provide { BkHost } {
+        let was = host_tiled_scroll_is_enabled()
+        for tiled in [false, true] { for is_table in [false, true] {
+            host_tiled_scroll_set_enabled(tiled)
+            let app_st = AppController.create(WindowConfig.headless("Hover", 800.0, 500.0))
+            let rt = UiWindowRuntime.new("Hover", "dev.bloodkit.test.hover")
+            let app = App.for_test<TestDeclMsg>()
+            app.page("p", "P") { p =>
+                p.collection("t", 5u64) { c =>
+                    if is_table { c.column("Name", 200.0, 120.0) }
+                    c.rows { r => r.id("r${r.index}"); r.title("Row"); r.cell("Name", "Row"); r.selected(r.index == 3u64); r.on_tap(.Saved) }
+                }
+            }
+            for _ in 0..2 { let _ = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, app.plan.clone(), false) }
+            for i in [2u64, 3u64] {
+                let row = plain_hit(app_st.ctx, "r${i}")
+                app_st.ctx.hovered_id = row.id.clone()
+                let _ = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, app.plan.clone(), false)
+                let lit = plain_rects(app_st.ctx, 0u64, app_st.ctx.palette.surface_subtle)
+                let over = 0u64
+                for r in lit { if (rect_center_y(r) - rect_center_y(row.rect)).abs() < 1.5 && r.w > 300.0 { over = over + 1u64 } }
+                // A selected row has a colour already
+                assert(over == if i == 2u64 { 1u64 } else { 0u64 })
+            }
+            window_destroy(app_st.win)
+        } }
+        host_tiled_scroll_set_enabled(was)
+    }
+}
+
+/// The page with one picker, and the width of its button.
+priv fn plain_picker_w(mut rt: UiWindowRuntime, mut app_st: AppController, at: u64) -> f32 needs { BkHost, std.test.Asserts } {
+    let app = App.for_test<TestDeclMsg>()
+    let i = at
+    app.page("p", "P") { p => p.form { f => f.section("Plant") { s => s.picker("every", "Water", mut i, ["Never", "Every day", "On the first day of every other month"]) } } }
+    let _ = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, app.plan, false)
+    for c in app_st.ctx.native_controls_pending { if c.id.ends_with("every") { return c.rect.w } }
+    plain_hit(app_st.ctx, "every").rect.w
+}
+
+@tag("metal")
+test "a Mac picker is as wide as its longest option, whichever is chosen" {
+    provide { BkHost } {
+        let app_st = AppController.create(WindowConfig.headless("Picker", 900.0, 500.0))
+        let rt = UiWindowRuntime.new("Picker", "dev.bloodkit.test.picker")
+        let first = plain_picker_w(mut rt, mut app_st, 0u64)
+        assert(first >= mac_popup_button_form_intrinsic_width(mut app_st.ctx, "On the first day of every other month") - 0.01)
+        for i in 1u64..3u64 { assert(plain_picker_w(mut rt, mut app_st, i) == first) }
+        window_destroy(app_st.win)
+    }
+}
+
+@tag("metal")
+test "a form's cards stop at 744 pt beside a chart, a canvas or a grid, and a canvas has the whole page" {
+    provide { BkHost } {
+        let app_st = AppController.create(WindowConfig.headless("Wide", 1600.0, 900.0))
+        for with in 0..3u64 {
+            let rt = UiWindowRuntime.new("Wide", "dev.bloodkit.test.wide")
+            let app = App.for_test<TestDeclMsg>()
+            app.page("p", "P") { p =>
+                p.form { f =>
+                    f.section("Numbers") { s => s.value("A", "B") }
+                    if with == 0u64 { f.section("Chart") { s => s.bar_chart("chart", ["a", "b"], [1.0f32, 2.0], .Accent, 120.0) } }
+                    if with == 1u64 { f.section("Canvas") { s => s.canvas("cv", 100.0, "Drawing") { cv => cv.rect(0.0, 0.0, 10.0, 10.0, 0.0, .Accent) } } }
+                }
+                if with == 2u64 { p.grid("g", 3u64, 150.0) { g => g.id("g${g.index}"); g.title("Tile") } }
+            }
+            let page = app.plan.destinations[0].root_page.clone()
+            let area_w: f32 = 1400.0
+            assert(ui_mac_section_box_w(page.form_sections[0], area_w, false) == MAC_FORM_MAX_W)
+            for s in page.form_sections { for c in s.controls { if c.kind == UI_CTRL_CANVAS { assert(ui_mac_section_box_w(s, area_w, false) == area_w - 40.0) } } }
+            let _ = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, app.plan.clone(), false)
+            let cards = plain_rects(app_st.ctx, 0u64, app_st.ctx.palette.form_card_bg)
+            assert(cards.len() >= 1u64 && (cards[0].w - MAC_FORM_MAX_W).abs() < 0.6)
+        }
+        window_destroy(app_st.win)
+    }
+}
+
+@tag("metal")
+test "a Mac's prominent button is as wide as its label and ends the row" {
+    provide { BkHost } {
+        let app_st = AppController.create(WindowConfig.headless("Go", 1000.0, 500.0))
+        let rt = UiWindowRuntime.new("Go", "dev.bloodkit.test.go")
+        let app = App.for_test<TestDeclMsg>()
+        app.page("p", "P") { p => p.form { f =>
+            f.section("Plan") { s => s.value("A", "B") }
+            f.section("") { s => s.prominent_button("go", "Save", "", .Saved) }
+        } }
+        let _ = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, app.plan, false)
+        let card = plain_rects(app_st.ctx, 0u64, app_st.ctx.palette.form_card_bg)
+        assert(card.len() == 1u64)
+        let r = Rect.zero()
+        for c in app_st.ctx.native_controls_pending { if c.id.ends_with("go") { r = c.rect } }
+        if r.w == 0.0 { r = plain_hit(app_st.ctx, "go").rect }
+        assert(r.w >= 80.0 && r.w < 120.0 && (r.x + r.w - card[0].x - card[0].w).abs() < 0.6)
+        window_destroy(app_st.win)
+    }
+}
+
+/// Two destinations that open their details whenever they come up.
+priv fn plain_opening_plan(active: str) -> UiPlan {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    let app = App<str>.new(move inp)
+    for id in ["one", "two"] {
+        app.destination(id, id, "circle") { d =>
+            d.form { f => f.section("") { s => s.text("Page") } }
+            d.detail("info", "Info") { p => p.form { f => f.section("") { s => s.text("Detail") } } }
+        }
+    }
+    app.plan.active_dest_id = active.clone()
+    app.plan.clone()
+}
+
+test "an inspector's limits leave out how wide the sidebar is now, which they would move" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Limits", 850.0, 600.0))
+        let rt = UiWindowRuntime.new("Limits", "dev.bloodkit.test.limits")
+        let plan = plain_opening_plan("one")
+        rt.chrome_inited = true
+        rt.chrome.has_sidebar = true
+        rt.chrome.sidebar_open = true
+        for w in [700.0f32, 850.0, 860.0, 1280.0] {
+            win.width_pt = w
+            rt.chrome.sidebar_target_w = 225.0
+            let slim = ui_mac_limits_for(rt, win, true, plan.destinations[0])
+            for side in [240.0f32, 350.0] {
+                rt.chrome.sidebar_target_w = side
+                let lim = ui_mac_limits_for(rt, win, true, plan.destinations[0])
+                assert(lim.min_w == slim.min_w && lim.max_w == slim.max_w)
+            }
+            assert(slim.max_w <= UI_MAC_INSPECTOR_MAX_W)
+        }
+        // A sidebar that is hidden takes nothing
+        win.width_pt = 850.0
+        let beside = ui_mac_limits_for(rt, win, true, plan.destinations[0]).max_w
+        rt.chrome.sidebar_open = false
+        assert(ui_mac_limits_for(rt, win, true, plan.destinations[0]).max_w > beside)
+        window_destroy(win)
+    }
+}
+
+test "an inspector that was closed stays closed when bk dev starts the app again, and opens on another destination" {
+    provide { BkHost } {
+        for was_open in [false, true] {
+            let win = window_create(WindowConfig.headless("Again", 1200.0, 700.0))
+            let ctx = RenderContext.new(win.handle)
+            let rt = UiWindowRuntime.new("Again", "dev.bloodkit.test.again")
+            let e = DevKept.new("inspector")
+            e.yes = was_open
+            rt.dev.kept.push(move e)
+            rt.chrome.inspector_open = was_open
+            for _ in 0..3 {
+                let _ = ui_render_mac(mut rt, mut win, mut ctx, plain_opening_plan("one"), false)
+                assert(rt.chrome.inspector_open == was_open)
+            }
+            // Only at the start: another destination shows its details as ever, and the first one after it
+            for id in ["two", "one"] {
+                let _ = ui_render_mac(mut rt, mut win, mut ctx, plain_opening_plan(id), false)
+                assert(rt.chrome.inspector_open)
+                chrome_set_inspector_open(mut rt.chrome, false, false)
+            }
+            window_destroy(win)
+        }
+    }
+}
+
+/// One text field or area of an iPhone's form: how high its row is, where its text goes, and how many letters are drawn.
+priv fn plain_input(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: Window, kind: u32, title: str, label: str, placeholder: str, text: str, dt: f32) -> (f32, Rect, u64) needs { BkHost, std.test.Asserts } {
+    look_begin(mut ctx, win, dt)
+    let sec = UiFormSectionPlan { title: title.clone(), footer: "", controls: Vec.new() }
+    let c = ui_ctrl_base(kind, "in", label)
+    c.placeholder = placeholder.clone()
+    c.text = text.clone()
+    if kind == UI_CTRL_TEXT_AREA { c.height = 90.0 }
+    sec.controls.push(move c)
+    let secs: Vec<UiFormSectionPlan> = Vec.new()
+    secs.push(move sec)
+    let lay = ios_safe_layout(402.0, 6000.0, EdgeInsets { top: 0.0, left: 0.0, bottom: 0.0, right: 0.0 }, 0.0, PLATFORM_IOS)
+    let h: f64 = 0.0
+    let _ = ui_ios_draw_form(mut rt, mut ctx, win.handle, lay, 0.0, "in", secs.view_of(), .Some(0.0), mut h)
+    // Only the name is in this colour and this small
+    let col = ctx.palette.text_secondary
+    let letters = 0u64
+    for g in ctx.glyph_layers[PLAIN_LAYER.to_u64()] {
+        if g.rect.y > (if title.len() > 0u64 { 40.0 } else { 0.0 }) && test_color_near(Color.rgba(g.color.x, g.color.y, g.color.z, g.color.w), col, 0.01) { letters = letters + 1u64 }
+    }
+    assert(ctx.native_text_pending.len() == 1u64)
+    (h.to_f32(), ctx.native_text_pending[0].rect, letters)
+}
+
+@tag("metal")
+test "a filled text field on the phone keeps its name above its text, and typing doesn't move the page" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Inputs", 402.0, 800.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Inputs", "dev.bloodkit.test.inputs")
+        for dt in [1.0f32, 1.3529412, 3.1176471] { for kind in [UI_CTRL_TEXT_FIELD, UI_CTRL_TEXT_AREA] {
+            // Empty: its placeholder is the name. Filled: the name is above
+            let (h0, r0, n0) = plain_input(mut rt, mut ctx, win, kind, "", "Species", "Species", "", dt)
+            let (h1, r1, n1) = plain_input(mut rt, mut ctx, win, kind, "", "Species", "Species", "Fern", dt)
+            assert(n0 == 0u64 && n1 == 7u64 && h0 == h1)
+            assert(r1.y > r0.y && r1.y + r1.h <= h1 + 0.1 && r1.h >= 43.9)
+            // A finger on the name is on the field: together they fill the row, with nothing of the name outside, and UIKit is
+            // told how far up that goes
+            if kind == UI_CTRL_TEXT_FIELD {
+                let at = plain_hit(ctx, "in").rect
+                assert(at.y == 0.0 && (at.h - h1).abs() < 0.1 && at.w == r1.w)
+                ctx_resolve_native_text_layout(mut ctx)
+                assert(ctx.native_text_fields.len() == 1u64 && (ctx.native_text_fields[0].touch_above - r1.y).abs() < 0.1)
+                assert(plain_same(plain_hit(ctx, "in").clip_rect, at))
+            }
+            // No letter of the name is in the way of the text, which has 4 pt or more above its letters. Its line is in the middle
+            // of a field and at the top of an area.
+            let lh = ios_body_line_height(dt)
+            let text_y = if kind == UI_CTRL_TEXT_FIELD { rect_center_y(r1) - lh * 0.5 } else { r1.y }
+            for g in ctx.glyph_layers[PLAIN_LAYER.to_u64()] {
+                if !test_color_near(Color.rgba(g.color.x, g.color.y, g.color.z, g.color.w), ctx.palette.text_secondary, 0.01) { continue }
+                assert(g.rect.y >= 0.0 && g.rect.y + g.rect.w <= text_y + 3.0 * dt)
+            }
+            // Without a name above it, a field has its own place only
+            let _ = plain_input(mut rt, mut ctx, win, kind, "", "Species", "Species", "", dt)
+            ctx_resolve_native_text_layout(mut ctx)
+            assert(ctx.native_text_fields[0].touch_above == 0.0)
+            // Another placeholder than the name doesn't say the name
+            assert(plain_input(mut rt, mut ctx, win, kind, "", "Species", "Boston fern", "", dt).2 == 7u64)
+            // The section's title may say it already, and an input can do without
+            assert(plain_input(mut rt, mut ctx, win, kind, "Species", "Species", "Species", "Fern", dt).2 == 0u64)
+            assert(plain_input(mut rt, mut ctx, win, kind, "", "", "Species", "Fern", dt).2 == 0u64)
+        } }
+        assert(plain_input(mut rt, mut ctx, win, UI_CTRL_TEXT_FIELD, "", "Species", "Species", "Fern", 1.0).0 == 52.0)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "the button of an empty iPhone page is 44 pt high, fades under a finger and can be read on any tint" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Empty", 402.0, 874.0))
+        let ctx = RenderContext.new(win.handle)
+        let lay = ios_safe_layout(402.0, 874.0, EdgeInsets { top: 116.0, left: 0.0, bottom: 83.0, right: 0.0 }, 0.0, PLATFORM_IOS)
+        let es = UiEmptyStatePlan { enabled: true, symbol: "leaf", title: "No Plants", subtitle: "Add one", button_label: "+", button_id: "add" }
+        for tint in [Color.hex(0x007AFF, 1.0), Color.hex(0xFFD60A, 1.0), Color.hex(0x1B3A8C, 1.0)] {
+            let (fill, ink) = ui_filled_pair(tint, false)
+            assert(color_contrast_ratio(ink, fill) >= 4.5)
+            look_begin(mut ctx, win, 1.0)
+            ctx.palette.accent_fill = fill
+            ctx.palette.accent_fill_ink = ink
+            ctx.pressed_id = ""
+            ui_ios_draw_empty_state(mut ctx, lay, es)
+            let r = plain_hit(ctx, "add").rect
+            assert(r.h >= 44.0 && r.w >= 44.0)
+            assert(plain_rects(ctx, 0u64, fill).len() == 1u64)
+            look_begin(mut ctx, win, 1.0)
+            ctx.palette.accent_fill = fill
+            ctx.pressed_id = "add"
+            ui_ios_draw_empty_state(mut ctx, lay, es)
+            assert(plain_rects(ctx, 0u64, fill).len() == 0u64 && plain_rects(ctx, 0u64, color_with_alpha(fill, 0.75)).len() == 1u64)
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "a finger's highlight fills an iPhone's row and keeps to the corners of its card" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Press", 402.0, 400.0))
+        let ctx = RenderContext.new(win.handle)
+        let card = Rect.new(16.0, 60.0, 370.0, 156.0)
+        // On a page, on a card, and on a sheet that has rows without a card
+        for under in 0..3u64 { for i in 0..3u64 {
+            let with_card = under == 1u64
+            // At a phone's 3 pixels a point
+            ctx_begin_frame(mut ctx, win.handle, 402.0, 400.0, 3.0, true, 0.0, win.prefs)
+            ctx.is_ios_platform = true
+            if with_card { ios_grouped_card(mut ctx, card) }
+            if under == 2u64 { ctx_add_rect(mut ctx, PLAIN_LAYER, Rect.new(card.x - 40.0, 20.0, card.w + 80.0, 360.0), ctx.palette.surface, 36.0, 0.0, Color.clear()) }
+            let row = Rect.new(card.x, card.y + i.to_f32() * 52.0, card.w, 52.0)
+            ctx_trigger_row_highlight(mut ctx, "row")
+            let from = ctx.ui_layers[PLAIN_LAYER.to_u64()].len()
+            ios_list_row(mut ctx, "row", row, "", Color.clear(), "Title", "", "", false, false)
+            let u = ctx.ui_layers[PLAIN_LAYER.to_u64()][from]
+            assert(plain_same(plain_at(ctx, u.clip_rect), row))
+            let want = if with_card { card } else { row }
+            assert(plain_same(plain_at(ctx, u.rect), want) && u.params0.x == 3.0 * if with_card { IOS_CARD_RADIUS } else { 12.0 })
+        } }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "drawn controls on the phone have 44 pt for a finger" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Touch", 402.0, 400.0))
+        let ctx = RenderContext.new(win.handle)
+        look_begin(mut ctx, win, 1.0)
+        ctx.prefer_drawn_controls = true
+        let sel = 0u32
+        let _ = ios_segmented_control(mut ctx, PLAIN_LAYER, "seg", Rect.new(20.0, 100.0, 300.0, 31.0), ["Day", "Week"], mut sel, false)
+        let v = 3.0f64
+        let _ = ios_stepper(mut ctx, PLAIN_LAYER, "st", "Count", 200.0, 200.0, mut v, 0.0, 9.0, 1.0, false)
+        for (id, mid) in [("seg_0", 115.5f32), ("seg_1", 115.5), ("st_dec", 216.0), ("st_inc", 216.0)] {
+            let r = plain_hit(ctx, id).rect
+            assert(r.h == 44.0 && rect_center_y(r) == mid)
+        }
+        // The two halves meet and don't overlap
+        let first = plain_hit(ctx, "seg_0").rect
+        assert(first.x + first.w == plain_hit(ctx, "seg_1").rect.x)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "a drawn sheet's corners follow its height, and one with a form's header has its grabber" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Sheet", 402.0, 874.0))
+        let ctx = RenderContext.new(win.handle)
+        let lay = ios_safe_layout(402.0, 874.0, EdgeInsets { top: 59.0, left: 0.0, bottom: 34.0, right: 0.0 }, 0.0, PLATFORM_IOS)
+        let before: f32 = 0.0
+        for h in [430.0f32, 560.0, 640.0, 680.0, 720.0, 760.0, 800.0] {
+            look_begin(mut ctx, win, 1.0)
+            let st = BottomSheetState.new()
+            st.detent = SHEET_DETENT_MEDIUM
+            st.dragging = true
+            st.height_anim.value = h.to_f64()
+            st.last_win_h = 874.0
+            let _ = ios_bottom_sheet_begin_form(mut ctx, st, lay, "New Plant", "x", "ok", "checkmark", true)
+            let rad: f32 = 0.0
+            let grabs = 0u64
+            for u in ctx.ui_layers[LAYER_OVERLAY.to_u64()] {
+                if u.rect.w > 300.0 && u.params0.x >= 30.0 && u.params0.x <= 36.0 { rad = u.params0.x }
+                if u.rect.z == 36.0 && u.rect.w == 5.0 { grabs = grabs + 1u64; assert(u.rect.x == 183.0) }
+            }
+            assert(grabs == 1u64 && rad >= 30.0)
+            // 40 pt of a finger's way are never the whole step from one radius to the other
+            if before > 0.0 { assert(rad >= before && rad - before < 5.0) }
+            before = rad
+            ios_bottom_sheet_end(mut ctx, st)
+        }
+        assert(before > 31.0)
+        window_destroy(win)
+    }
+}
+
+@tag("vm")
+test "sizes: cards, stacks and a conversation's column" {
+    let mac = ui_card_type(false, 1.0)
+    assert(mac.title == 13.0 && mac.note == 11.0 && mac.foot == 11.0)
+    assert(ui_chat_column(1400.0, false) == 640.0 && ui_chat_column(1400.0, true) == 720.0 && ui_chat_column(402.0, true) == 370.0)
+    // The text of a stack is a phone's body text, and its numbers ask for digits that don't move about
+    let app = App.for_test<TestDeclMsg>()
+    app.page("p", "P") { p => p.form { f => f.section("") { s => s.stack("st", "Numbers") { st => st.metric("Total", "128", "words"); st.split_row("Price", "9.50"); st.split_row("Kind", "Fern") } } } }
+    let cmds = app.plan.destinations[0].root_page.form_sections[0].controls[0].canvas_cmds.clone()
+    for (text, tabular) in [("128", true), ("9.50", true), ("Fern", false), ("Total", false), ("Price", false)] {
+        let found = false
+        for c in cmds { if c.text == text { found = true; assert(c.tabular == tabular) } }
+        assert(found)
+    }
+    assert(ui_st_body(UiStackStyle { width: 300.0 }) == 17.0 && ui_st_body(UiStackStyle { width: 300.0, touch: false }) == 13.0)
+}

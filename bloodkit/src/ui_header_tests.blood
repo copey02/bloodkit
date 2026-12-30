@@ -1,0 +1,239 @@
+/// `Page.header`: the plan, clicks, the layout at every width and text size, real frames on the Mac and the iPhone, the title in
+/// the bar, and the audits.
+namespace bloodkit
+
+priv struct HeaderData {
+    said: str = ""
+    many: u64 = 60u64
+    long: bool = false
+}
+
+priv const HEADER_LONG: str = "The Complete Recordings of a Very Small Orchestra, Live at the Harbour, Volume Two (Remastered)"
+
+priv fn header_draw(mut data: HeaderData, mut win: bool, mut app: App<str>) {
+    app.title("Records")
+    app.destination("albums", "Albums", "square.stack") { d =>
+        d.virtual_list("all", 1u64) { r => r.title("One") }
+        d.pushed_page("album", "Low Tide") { p =>
+            p.header { h =>
+                h.artwork("", "music.note", "Cover of Low Tide")
+                if data.long { h.title(HEADER_LONG) }
+                h.subtitle("Paper Islands")
+                h.detail("2024 · 5 songs")
+                h.icon("shuffle", "Shuffle", "shuffle", "shuffle")
+                h.primary("play", "Play", "play.fill", "play")
+                h.icon("gone", "Download", "arrow.down", "download", true)
+            }
+            p.virtual_list("songs", data.many) { r =>
+                r.id("s${r.index}")
+                r.title("Song ${r.index}")
+            }
+        }
+    }
+}
+
+priv fn header_on(mut data: HeaderData, mut win: bool, move msg: str, mut fx: Effects<str>) { data.said = move msg }
+
+priv fn header_plan(platform: u32, long: bool = false) -> UiPlan {
+    let inp = UiFrameInputs.empty()
+    inp.platform = platform
+    let app = App.new<str>(move inp)
+    let data = HeaderData { long }
+    let win = false
+    header_draw(mut data, mut win, mut app)
+    app.plan.clone()
+}
+
+priv fn header_page(plan: UiPlan) -> UiPagePlan { plan.destinations[0].pushed_pages[0].clone() }
+
+@tag("vm")
+test "header: it is no form, its title is the page's, and one hero or header is on a page" {
+    let page = header_page(header_plan(PLATFORM_MACOS))
+    let .Some(h) = page.header else {
+            std.test.fail_msg("no header")
+            return
+        }
+    assert(h.title == "Low Tide" && h.subtitle == "Paper Islands" && h.detail == "2024 · 5 songs")
+    assert(page.form_sections.len() == 0u64 && page.blocks.len() == 1u64)
+    assert(h.buttons.len() == 3u64 && h.buttons[0].icon_only && h.buttons[1].role == .Primary && !h.buttons[1].icon_only && h.buttons[2].disabled)
+    assert(ui_page_hero_height(PLATFORM_MACOS, page) > 0.0)
+
+    let app = App.new<str>(UiFrameInputs.empty())
+    app.page("p", "P") { p =>
+        p.header { h => h.subtitle("Words alone") }
+        assert(ui_page_hero_height(PLATFORM_IOS, p.plan) > 0.0)
+        let y = p.next_y
+        p.header { h => h.subtitle("Words alone") }
+        assert(p.next_y == y)
+        p.hero_image("/x.png", 200.0, "photo")
+        assert(p.plan.header is .None)
+    }
+}
+
+@tag("vm")
+test "header: its buttons click, a disabled one doesn't, and the harness finds them" {
+    let h = UiTestHarness.new(header_draw, header_on, HeaderData {}, false)
+    h.start()
+    h.tap("play")
+    assert(h.data.said == "play")
+    h.tap("shuffle")
+    assert(h.data.said == "shuffle")
+    h.tap("gone")
+    assert(h.data.said == "shuffle")
+    h.assert_has_control("play")
+    h.assert_audit_clean(UiAuditOptions {})
+    h.assert_audit_clean(UiAuditOptions { rtl: true, hc: true, dwc: true, ax5: true, pseudo_double: true })
+}
+
+@tag("vm")
+test "header: a destination has one too, with a plain button beside the filled one" {
+    let app = App.new<str>(UiFrameInputs.empty())
+    app.destination("me", "Me", "person") { d =>
+        d.header { h =>
+            h.primary("write", "Write", "pencil", "write")
+            h.button("call", "Call", "phone.fill", "call")
+        }
+    }
+    let .Some(h) = app.plan.destinations[0].root_page.header else {
+        std.test.fail_msg("no header")
+        return
+    }
+    assert(h.title == "Me" && h.buttons.len() == 2u64)
+    assert(h.buttons[1].label == "Call" && h.buttons[1].role != .Primary && !h.buttons[1].icon_only)
+}
+
+@tag("vm")
+test "header: two buttons with one id are reported" {
+    let app = App.new<str>(UiFrameInputs.empty())
+    app.page("p", "P") { p => p.header { h =>
+        h.primary("a", "Play", "play.fill", "a")
+        h.icon("a", "Shuffle", "shuffle", "b")
+    } }
+    assert(ui_id_clashes(app.plan).len() == 1u64)
+}
+
+test "header: nothing overlaps, leaves the page or is cut, at any width and text size" {
+    provide { BkHost } {
+        let st = AppController.create(WindowConfig.headless("Header", 900.0, 640.0))
+        for is_ios in [false, true] {
+            for long in [false, true] {
+                let page = header_page(header_plan(if is_ios { PLATFORM_IOS } else { PLATFORM_MACOS }, long))
+                let c = ui_page_with_hero(page).form_sections[0].controls[0].clone()
+                for scale in [1.0f32, 1.35, 2.4] {
+                    st.ctx.is_ios_platform = is_ios
+                    ctx_set_dynamic_type_scale(mut st.ctx, scale)
+                    for w in [220.0f32, 361.0, 479.0, 480.0, 724.0, 1100.0] {
+                        let f = ui_header_fit(mut st.ctx, c, w)
+                        assert(f.beside == (w >= 480.0 && (!is_ios || scale < 1.5)))
+                        assert(f.art.w > 0.0 && f.art.w <= 240.0 && f.art.x >= 0.0 && f.art.x + f.art.w <= w + 0.5)
+                        let text_h = f.buttons_y - f.text_y
+                        if f.beside {
+                            // The buttons end where the picture ends
+                            assert(f.text_x >= f.art.w && (f.art.y + f.art.h - f.h).abs() < 0.01)
+                        } else {
+                            assert(f.text_y >= f.art.y + f.art.h && f.text_x == 0.0)
+                        }
+                        assert(f.text_y > -0.01 && text_h > f.hs[0] + f.hs[1] + f.hs[2])
+                        assert((f.buttons_y + f.ends.len().to_f32() * (f.button_h + 12.0) - 12.0 - f.h).abs() < 0.01)
+                        assert(f.ends[f.ends.len() - 1u64] == 3u64 && f.button_h >= (if is_ios { 50.0 } else { 36.0 }))
+                        let first = 0u64
+                        for end in f.ends {
+                            let line = 12.0 * (end - first).to_f32() - 12.0
+                            for i in first..end { line = line + f.button_ws[i] }
+                            assert(line <= f.text_w + 0.5)
+                            first = end
+                        }
+                        assert(f.button_ws[0] == f.button_h && f.button_ws[1] > f.button_h)
+                    }
+                }
+            }
+        }
+        window_destroy(st.win)
+    }
+}
+
+test "header: a word wider than the page gets smaller letters instead of a break, and other scripts break as before" {
+    provide { BkHost } {
+        let st = AppController.create(WindowConfig.headless("Header", 402.0, 874.0))
+        st.ctx.is_ios_platform = true
+        let c = ui_page_with_hero(header_page(header_plan(PLATFORM_IOS))).form_sections[0].controls[0].clone()
+        for case in [("Greenhouse", 1u64, true), ("Gewächshäuser", 1u64, true), ("Low Tide at the Greenhouse", 0u64, true), ("東京の小さな温室で録音した曲", 0u64, false)] {
+            c.options[0] = case.0.clone()
+            ctx_set_dynamic_type_scale(mut st.ctx, 1.0)
+            assert(ui_header_fit(mut st.ctx, c, 362.0).sizes[0] == 22.0)
+            ctx_set_dynamic_type_scale(mut st.ctx, 3.0)
+            let full = 22.0 * ui_header_scale(st.ctx)
+            let f = ui_header_fit(mut st.ctx, c, 362.0)
+            let lines = ctx_wrap_lines(mut st.ctx, case.0, f.text_w, f.sizes[0], 700u32, false)
+            assert(!ui_wrap_cuts_word(st.ctx, case.0, lines) && f.sizes[0] >= full * 0.6)
+            assert((f.sizes[0] < full) == case.2)
+            assert(case.1 == 0u64 || lines == case.1)
+            assert((f.hs[0] - lines.to_f32() * f.line_hs[0]).abs() < 0.01 && (f.line_hs[0] / f.sizes[0] - 28.0 / 22.0).abs() < 0.01)
+        }
+        // Nothing helps a word this long: it stops at 60% and breaks
+        c.options[0] = "Donaudampfschifffahrtselektrizitätenhauptbetriebswerk"
+        let f = ui_header_fit(mut st.ctx, c, 362.0)
+        assert((f.sizes[0] - 22.0 * ui_header_scale(st.ctx) * 0.6).abs() < 0.01)
+        window_destroy(st.win)
+    }
+}
+
+test "header: on a phone on its side the picture leaves the buttons in sight" {
+    provide { BkHost } {
+        let st = AppController.create(WindowConfig.headless("Header", 874.0, 402.0))
+        st.ctx.is_ios_platform = true
+        ctx_set_dynamic_type_scale(mut st.ctx, 1.0)
+        let rt = UiWindowRuntime.new("Header", "dev.bloodkit.header")
+        let page = header_page(header_plan(PLATFORM_IOS))
+        for size in [(874.0f32, 402.0f32), (669.0, 951.0)] {
+            st.ctx.viewport = Size.new(size.0, size.1)
+            let laid = ui_page_with_hero_in(mut rt, mut st.ctx, page, size.0 - 40.0)
+            let c = laid.form_sections[0].controls[0].clone()
+            let fit = ui_header_fit(mut st.ctx, c, size.0 - 40.0)
+            assert(fit.beside && fit.h == laid.hero_image_height)
+            // The bars of a phone on its side leave about 175 points between them
+            if size.1 < 500.0 { assert(fit.h < 170.0 && fit.text_y > -0.01) } else { assert(fit.art.w == 240.0) }
+        }
+        window_destroy(st.win)
+    }
+}
+
+test "header: on the Mac the list starts below it, and the bar has the title only once the header's is gone" {
+    provide { BkHost } {
+        let st = AppController.create(WindowConfig.headless("Header", 900.0, 640.0))
+        let rt = UiWindowRuntime.new("Header", "dev.bloodkit.header")
+        let plan = header_plan(PLATFORM_MACOS)
+        let page = header_page(plan)
+        let _ = ui_render_mac(mut rt, mut st.win, mut st.ctx, plan, false)
+        let play: Option<Rect> = .None
+        let song: Option<Rect> = .None
+        for r in st.ctx.hit_regions {
+            if r.id == "play" { play = .Some(r.rect) }
+            if song is .None && r.id.ends_with("s0") { song = .Some(r.rect) }
+        }
+        let .Some(b) = play else {
+            std.test.fail_msg("no Play")
+            return
+        }
+        let .Some(s) = song else {
+            std.test.fail_msg("no first song")
+            return
+        }
+        assert(b.h == 36.0 && b.w >= 130.0 && s.y >= b.y + b.h)
+        assert(!ui_bar_has_title(rt, page) && ui_bar_title(rt, page) == "")
+
+        let sc = rt_ensure_scroll(mut rt, ui_page_scroll_id(page))
+        rt.scrolls[sc].mac_y.offset_f64 = 400.0
+        rt.needs_settle = false
+        ui_note_header_title(mut rt, page)
+        assert(rt.needs_settle && ui_bar_title(rt, page) == "Low Tide")
+        rt.needs_settle = false
+        ui_note_header_title(mut rt, page)
+        assert(!rt.needs_settle) // the app comes to rest
+        rt.scrolls[sc].mac_y.offset_f64 = 0.0
+        ui_note_header_title(mut rt, page)
+        assert(rt.needs_settle && !ui_bar_has_title(rt, page))
+        assert(ui_bar_has_title(rt, plan.destinations[0].root_page))
+        window_destroy(st.win)
+    }
+}

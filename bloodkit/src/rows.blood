@@ -56,10 +56,13 @@ pub struct UiFrontList {
 // In `draw`
 // ----------------------------------------------------------------------------
 
-/// Whether a row makes the heights of a Mac list differ. An iPhone's rows are measured as they are drawn
-/// (`rt_ios_list_varies`).
-priv fn ui_row_varies(is_table: bool, row: UiRowPlan) -> bool {
-    if is_table { row.image_size > 20.0 } else { row.image_size > 44.0 || ui_row_wraps(row) }
+/// Notes a row built for a Mac list or table: as long as all are equally high, a list of any length needs no more than that
+/// one height. An iPhone's rows are measured as they are drawn (`rt_ios_list_varies`).
+priv fn ui_note_row_height(mut col: UiCollectionPlan, row: UiRowPlan) {
+    if col.columns.len() > 0u64 { col.varies = row.image_size > 20.0; return }
+    if ui_row_wraps(row) { col.varies = true; return }
+    let h = ui_mac_list_row_height(row)
+    if col.row_h > 0.0 && (col.row_h - h).abs() > 0.01 { col.varies = true } else { col.row_h = h }
 }
 
 /// Whether a Mac row says how many lines its text may take. Its height is then its own; any other row's is the usual one.
@@ -182,7 +185,7 @@ priv fn varied_place_sections(mut v: UiVariedList, platform: u32, col: UiCollect
     let y: f64 = 0.0
     let above = UI_ABOVE_NOTHING
     for si in 0..v.sections.len() {
-        if col.sections[si].total_count > 0u64 { y = y + ui_section_gap(platform, above, col.sections[si].header.len() > 0u64) }
+        if col.sections[si].total_count > 0u64 { y = y + ui_list_section_gap(platform, col.columns.len() > 0u64, above, col.sections[si].header.len() > 0u64) }
         above = ui_above_after(col.sections[si], above)
         v.sections[si].header_y = y
         // An iPhone list shows nothing of a section without rows
@@ -430,7 +433,7 @@ priv fn rt_vary_rows(mut rt: UiWindowRuntime, mut ctx: RenderContext, at: UiVary
     let view_top = offset - at.top
 
     // The rows built, with their heights now
-    let usual_h = ui_collection_usual_row_h(rt.platform, is_table)
+    let usual_h = ui_collection_usual_row_h(rt.platform, col)
     let heights: Vec<Vec<f32>> = Vec.with_capacity(col.sections.len())
     let froms: Vec<u64> = Vec.with_capacity(col.sections.len())
     let vf = rt_find_varied(rt, at.block_id)
@@ -619,8 +622,8 @@ priv fn rt_ios_list_varies(mut rt: UiWindowRuntime, mut ctx: RenderContext, li: 
 }
 
 /// Height of every row of a list whose rows are equally high.
-priv fn ui_collection_usual_row_h(platform: u32, is_table: bool) -> f32 {
-    if platform == PLATFORM_MACOS { ui_mac_row_height(is_table) } else { 60.0 }
+priv fn ui_collection_usual_row_h(platform: u32, col: UiCollectionPlan) -> f32 {
+    if platform == PLATFORM_MACOS { ui_mac_equal_row_height(col) } else { 60.0 }
 }
 
 /// Whether what is remembered of a list is of the list it is now: the same sections.
@@ -776,16 +779,24 @@ priv fn varied_places(v: UiVariedList, col: UiCollectionPlan) -> Vec<UiSectionPl
 /// The same for a list measured already in this frame.
 priv fn rt_varied_places(rt: UiWindowRuntime, block_id: str, col: UiCollectionPlan) -> Vec<UiSectionPlace> {
     let vi = rt_find_varied(rt, block_id)
-    if vi < 0i64 { return ui_section_places(rt.platform, col, ui_collection_usual_row_h(rt.platform, col.columns.len() > 0u64), [], []) }
+    if vi < 0i64 { return ui_section_places(rt.platform, col, ui_collection_usual_row_h(rt.platform, col), [], []) }
     varied_places(rt.varied[vi.to_u64()], col)
+}
+
+/// Remembers how high the rows of a Mac list are, for `draw` to know in the next frame which of them to build.
+priv fn rt_note_mac_row_height(mut rt: UiWindowRuntime, block_id: str, col: UiCollectionPlan) {
+    if col.varies || col.columns.len() > 0u64 { return }
+    let li = rt_ensure_scroll(mut rt, block_id)
+    rt.scrolls[li].measured_row_h = if col.row_h > 0.0 { col.row_h } else { 28.0 }
 }
 
 /// Before a Mac page of several blocks is drawn: measures a list in it that starts `above` points down the page, and returns
 /// the height it takes there.
 priv fn ui_mac_note_block_rows(mut rt: UiWindowRuntime, mut ctx: RenderContext, col: UiCollectionPlan, sc: u64, page_id: str, width: f32, above: f64, view_h: f64) -> f64 needs { BkHost } {
     let is_table = col.columns.len() > 0u64
-    let row_h = ui_mac_row_height(is_table)
+    let row_h = ui_mac_equal_row_height(col)
     let block_id = "${page_id}::${col.id}"
+    rt_note_mac_row_height(mut rt, block_id, col)
     // A table's header stays in sight above its rows
     let top = above + (if is_table { 0.0 } else { UI_MAC_LIST_TOP })
     let rows_view_h = view_h - (if is_table { 28.0 } else { 0.0 })
@@ -1289,9 +1300,8 @@ priv fn ui_mac_row_widths(mut ctx: RenderContext, row: UiRowPlan, width: f32) ->
         let text_w = if w > 48.0 { w * 0.5 } else { 24.0 }
         if value_w > w - text_w {
             // The sizes `ui_mac_draw_list_row_visuals` draws them in. A point more, so that rounding never cuts or wraps them
-            let wraps = ui_row_wraps(row)
-            let title_w = ui_mac_row_text_need(mut ctx, row.title, row.title_lines, 13.0, if wraps { 400u32 } else { 500u32 }) + 1.0
-            let sub_w = ui_mac_row_text_need(mut ctx, row.subtitle, row.subtitle_lines, if wraps { 11.0 } else { 11.5 }, 400u32) + 1.0
+            let title_w = ui_mac_row_text_need(mut ctx, row.title, row.title_lines, 13.0, 400u32) + 1.0
+            let sub_w = ui_mac_row_text_need(mut ctx, row.subtitle, row.subtitle_lines, 11.0, 400u32) + 1.0
             let need = if title_w > sub_w { title_w } else { sub_w }
             let most = w - (if need < text_w { need } else { text_w })
             if value_w > most { value_w = if most > 0.0 { most } else { 0.0 } }
@@ -1301,17 +1311,15 @@ priv fn ui_mac_row_widths(mut ctx: RenderContext, row: UiRowPlan, width: f32) ->
     (if w > 24.0 { w } else { 24.0 }, value_w)
 }
 
-/// Height of a Mac row in a list whose rows differ. One that limits its lines has 4 pt above and below what is in it, like
-/// SwiftUI's; any other the usual height, or what its picture needs.
+/// Height of a Mac row in a list whose rows differ. One that limits its lines grows with them, and then has 4 pt above and
+/// below its text, like SwiftUI's; it is never lower than a row that doesn't.
 priv fn ui_mac_own_row_height(mut ctx: RenderContext, is_table: bool, row: UiRowPlan, width: f32) -> f32 needs { BkHost } {
     if is_table {
         let need = ui_mac_table_picture_size(row) + 8.0
         return if need > 28.0 { need } else { 28.0 }
     }
-    let h: f32 = if row.image_size > 44.0 { row.image_size + 8.0 } else { 52.0 }
+    let h = ui_mac_list_row_height(row)
     if !ui_row_wraps(row) { return h }
-    h = 24.0
-    if row.image_path.len() > 0u64 || row.image_tex_id != 0u32 || row.icon_symbol.len() > 0u64 { h = (if row.image_size > 8.0 { row.image_size } else { 28.0 }) + 8.0 }
     let (text_w, _) = ui_mac_row_widths(mut ctx, row, width)
     let text_h = ui_mac_row_text_height(ui_mac_row_lines(mut ctx, row, text_w)) + 8.0
     (if text_h > h { text_h } else { h }).ceil()

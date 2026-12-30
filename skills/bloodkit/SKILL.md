@@ -45,6 +45,18 @@ In the generated package (`my_app/` for `MyApp`), edit `src/state.blood` (`Data`
 `src/draw.blood` (`draw`). On macOS, all windows share `Data` and each has its own `Win`. On iOS and iPadOS, apps
 run in a single scene. Change state in `on` or through a control's `mut` binding. The build scripts generate `main()` and the `bk_*` entry points.
 
+## Taste (what Apple's apps keep to)
+
+A toolbar holds at most 5 items; from 4, put the less-used ones in `p.toolbar_menu`. Exactly one `.Primary`, declared
+last, for the page's confirmation or single main action; never for Add or Delete (`.Plain`). Outline symbols only; word
+labels only for Edit, Done, Cancel, Save and Select. On a detail page: a hero picture only for one media entity; form
+sections hold fields and values; the item's action is a toolbar `.Primary`, a button in `p.header`, or one filled button
+in an untitled section of its own, which has no box. Never among fields, nor under a section title.
+Call `d.keep_detail()` on every list+detail destination, so the Mac inspector stays as the person left it. Empty data:
+`empty_state` (a noun title of 2–5 words, one sentence of 4–14 words, a button of at most 3 words that says what it
+does). Filtered to nothing: `no_results`, no button. Sidebar: at most 8 places, 3 headings and 20 letters a name, never
+the app's name. Run `./bin/bk audit --beauty` before calling a screen done.
+
 ## Three shapes
 
 ### One page without tabs or a sidebar
@@ -71,6 +83,7 @@ let ios = app.is_ios()
 let selected = if ios { win.path.top_id() } else { win.selected_id.clone() }
 let title = if ios { win.path.top_title() } else { win.name.clone() }
 app.destination("plants", "Plants", "leaf.fill") { d =>
+    d.keep_detail()
     d.virtual_list("plants", data.items.len()) { r =>
         let plant = data.items[r.index]
         r.id(plant.id)
@@ -153,7 +166,9 @@ Put what the bundle needs in `bk.json`: `icon` (a PNG or a layered `.icon`), `ac
 ./bin/bk run mac       # build and launch on Mac
 ./bin/bk run ios --udid UDID  # omit --udid UDID for automatic selection
 ./bin/bk look ios      # one PNG of the app in light, dark and the largest text
-./bin/bk audit --stress  # layout and accessibility faults, also with long, right-to-left, high-contrast and largest text
+./bin/bk look mac --surface sheet  # that sheet alone; also popover, or main for the window
+./bin/bk audit --beauty  # layout, accessibility and taste, with a score; --craft is taste alone
+./bin/bk audit --stress  # layout also with long, right-to-left, high-contrast and largest text
 ./bin/bk doctor --fix  # repair the toolchain where possible, then warm up
 ./bin/bk warmup        # build the host caches, start the daemon and boot a simulator, so the next build is quick
 ./bin/bk upgrade --dry-run  # what a newer BloodKit would change in this app; without --dry-run, merge it
@@ -176,6 +191,6 @@ The scripts in `scripts/` also work on their own.
 
 1. `./bin/bk test` passes, with a test for each new `Msg` in `on`.
 2. The Mac and the iOS Simulator builds both work.
-3. `bk dev` prints no warnings about repeated or changing ids.
+3. `bk dev` prints no warnings about repeated or changing ids, and `./bin/bk audit --beauty` finds nothing.
 4. Check the Mac, an iPhone and an open and closed iPhone Duo. Try light and dark modes, the largest text size and both orientations where supported.
 5. Say what you did not run. A simulator does not prove scrolling, haptics, memory or launch time on a real phone.

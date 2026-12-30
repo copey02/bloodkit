@@ -4,6 +4,7 @@
 // ----------------------------------------------------------------------------
 
 static uint32_t bk_pack_uicolor(UIColor *c, UITraitCollection *tc);
+static UIColor *bk_ink_on(UIColor *fill);
 
 // Two increments below a thousandth can still be different on a reused stepper.
 static uint64_t bk_control_range_bits(double value) {
@@ -625,8 +626,22 @@ static UIDatePickerMode bk_date_picker_mode(double v) {
                 NSArray<NSString *> *parts = [itemsText componentsSeparatedByString:@"\t"];
                 if (parts.count > 2) {
                     BKIOSHostedButton *rb = (BKIOSHostedButton *)ctrl;
-                    rb.configuration = bk_row_button_configuration(parts[0], parts[1], (c->flags & BK_NCTL_STYLE_PROMINENT) != 0u, parts.count > 3,
+                    UIButtonConfiguration *rcfg = bk_row_button_configuration(parts[0], parts[1], (c->flags & BK_NCTL_STYLE_PROMINENT) != 0u, parts.count > 3,
                         (c->flags & BK_NCTL_STYLE_DESTRUCTIVE) != 0u ? UIColor.systemRedColor : [UIColor colorWithRed:c->tint_r green:c->tint_g blue:c->tint_b alpha:c->tint_a]);
+                    if (parts.count > 3 && [parts[3] isEqualToString:@"large"]) {
+                        // In a page's header: as high as its row makes it, and a circle without a title
+                        rcfg.buttonSize = UIButtonConfigurationSizeLarge;
+                        UIFont *semibold = [UIFontMetrics.defaultMetrics scaledFontForFont:[UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold]];
+                        rcfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithFont:semibold scale:UIImageSymbolScaleMedium];
+                        rcfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *in) {
+                            NSMutableDictionary<NSAttributedStringKey, id> *out = [in mutableCopy];
+                            // Made anew each time, as the text size can change while the button is there
+                            out[NSFontAttributeName] = [UIFontMetrics.defaultMetrics scaledFontForFont:[UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold]];
+                            return out;
+                        };
+                        if (!rcfg.title) rcfg.contentInsets = NSDirectionalEdgeInsetsZero;
+                    }
+                    rb.configuration = rcfg;
                     rb.toolTip = parts[2].length > 0 ? parts[2] : nil;
                 } else {
                 UIButtonConfiguration *bcfg = (c->flags & BK_NCTL_STYLE_PROMINENT) != 0u
@@ -637,6 +652,11 @@ static UIDatePickerMode bk_date_picker_mode(double v) {
                 bcfg.image = (parts.count > 1 && parts[1].length > 0) ? [UIImage systemImageNamed:parts[1]] : nil;
                 bcfg.imagePadding = 8.0;
                 bcfg.baseBackgroundColor = tintCol;
+                if ((c->flags & BK_NCTL_STYLE_PROMINENT) != 0u && c->tint_a > 0.01f) {
+                    // The page has made the app's tint as dark as white ink needs
+                    bcfg.baseBackgroundColor = [UIColor colorWithRed:c->tint_r green:c->tint_g blue:c->tint_b alpha:c->tint_a];
+                    if (!wantDisabled) bcfg.baseForegroundColor = bk_ink_on(bcfg.baseBackgroundColor);
+                }
                 ((BKIOSHostedButton *)ctrl).configuration = bcfg;
                 }
             } else if (c->kind == BK_NCTL_KIND_DATE_PICKER) {
@@ -657,7 +677,7 @@ static UIDatePickerMode bk_date_picker_mode(double v) {
             }
         }
 
-        if (c->kind == BK_NCTL_KIND_MENU_BUTTON) {
+        if (c->kind == BK_NCTL_KIND_MENU_BUTTON || c->kind == BK_NCTL_KIND_BUTTON) {
             // Its row was measured for the text size of this moment
             CGFloat pt = [UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize;
             if (entry.menuFontPt != pt) {

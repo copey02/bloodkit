@@ -10,13 +10,25 @@ For `RenderContext`, custom Metal passes, audio/video, and raw events, see [LOW_
 > allocate ids. Do those in `on`; ask for them with `app.emit`, `app.emit_once` or `app.on_startup`.
 > `bk lint` reports `draw-state-write` and `non-idempotent-emit`.
 
+## Taste (what Apple's apps keep to)
+
+A toolbar holds at most 5 items; from 4, put the less-used ones in `p.toolbar_menu`. Exactly one `.Primary`, declared
+last, for the page's confirmation or single main action; never for Add or Delete (`.Plain`). Outline symbols only; word
+labels only for Edit, Done, Cancel, Save and Select. On a detail page: a hero picture only for one media entity; form
+sections hold fields and values; the item's action is a toolbar `.Primary`, a button in `p.header`, or one filled button
+in an untitled section of its own, which has no box. Never among fields, nor under a section title.
+Call `d.keep_detail()` on every list+detail destination, so the Mac inspector stays as the person left it. Empty data:
+`empty_state` (a noun title of 2–5 words, one sentence of 4–14 words, a button of at most 3 words that says what it
+does). Filtered to nothing: `no_results`, no button. Sidebar: at most 8 places, 3 headings and 20 letters a name, never
+the app's name. Run `./bin/bk audit --beauty` before calling a screen done.
+
 ## App & Navigation (`App<Msg>`, `Destination<Msg>`, `Page<Msg>`)
 
 On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut for New Item, so New Window uses `Option+Cmd+N`. If the app claims both, use the menu.
 
 | Call | Purpose |
 |---|---|
-| `app.title(t)` / `app.subtitle(s)` / `app.tint(col)` | Window / app title, subtitle, and tint color, as SwiftUI's `.tint`: controls, buttons, sliders, icons of link rows, drawn accents, and on iOS icons, bars and shapes with the tint `.Default`. Mac sidebar icons, selection & search text keep the accent color (`build-mac.sh --accent`). A dark `app.tint` makes buttons unreadable in dark mode — pick a lighter shade when `!app.is_light_mode()` |
+| `app.title(t)` / `app.subtitle(s)` / `app.tint(col)` | Window / app title, subtitle, and tint color, as SwiftUI's `.tint`: controls, buttons, sliders, icons of link rows, drawn accents, and on iOS icons, bars and shapes with the tint `.Default`. Mac sidebar icons, selection & search text keep the accent color (`build-mac.sh --accent`). One color is enough: what BloodKit draws in the tint gets as light or dark as it has to be to read in light and dark mode and with Increase Contrast, in the same hue, and a filled button gets white or black ink to match. Pass another one for `!app.is_light_mode()` to choose the shade yourself |
 | `app.active_destination(mut win.tab)` | Bind active tab (iOS) / sidebar selection (Mac) |
 | `app.nav_path(mut win.path)` | Bind multi-level `NavPath` (synced with UIKit swipe-back) |
 | `win.path.depth()` / `win.path.top_id()` / `win.path.top_title()` | Number of pushed pages (`u64`) and the last page's ID and title (`str`). At the root, depth is zero and both strings are empty |
@@ -60,6 +72,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `d.pages(path) { p, move id => ... }` | One page for each level of a `NavPath`, with the title the path has for it. The first level is `d.detail` in regular width (the Mac's inspector) and `d.pushed_page` in compact width; every further level is a `pushed_page`. Bind the same path with `app.nav_path`. It replaces the loop over the levels: don't also declare a detail or pushed pages for that path. Use `d.detail` and `d.pushed_page` where a wide window without a selection has a detail to show too |
 | `p.hero_image(path, height, placeholder_sym)` | Large picture above everything else on the page (a form, lists, grids), loaded off the main thread; it scrolls with them |
 | `p.hero_image_fit(path, size, radius, shadow, placeholder_sym, ax_label)` | The same shown whole and centred on the page itself, like an album's art: at most `size` points wide and high, smaller where the page or the inspector is narrower |
+| `p.header { h => ... }` (also on `d`) | The top of a page about one thing: an album, a person, a book. Picture, title and buttons stand on the page itself, never in a card, and scroll with what is below. `h.artwork(path, placeholder_sym, ax_label, size = 240.0)`, `h.title(text)` (the page's title without it), `h.subtitle(text)`, `h.detail(text)`, and the buttons in the order declared: `h.primary(id, label, sym, msg)` is the filled one, `h.button(...)` a plain one and `h.icon(...)` a round one with a symbol alone (`label` is its tooltip and VoiceOver name); all take `disabled = true`. With 480 points or more the words stand beside the picture and the buttons end where it ends; narrower, or at the accessibility text sizes, all of it is centred below. The bar leaves the page's title out until the header's has scrolled away. Use it instead of a form with a picture and buttons, and in place of `hero_image` |
 | `app.accessory { a => ... }` | Persistent player bar. On Mac, the native bar can update progress without a Metal redraw. On iOS 26 and later, `UITabAccessory` needs at least two visible destinations. Use `a.title`, `a.subtitle`, `a.artwork`, `a.progress`, `a.tint`, `a.primary_button`, `a.secondary_button` and `a.on_tap`. The Mac's bar is a capsule over the page and the inspector, with room for more: `a.back_button(symbol, label, msg)` and `a.forward_button(symbol, label, msg)` around the primary button (a forward button takes the secondary one's place), `a.times(gone, left)` beside the progress, `a.mark(from, to)` for a stretch that is skipped or, with both the same, a gap between chapters, and `a.button(id, symbol, text, label, on, msg)` and `a.menu(id, symbol, text, label, on) { m => m.option(...) }` at its end. A narrow bar leaves out the first of those at its end. The iPhone's bar ignores all six |
 | `a.artwork_tex(tex_id, placeholder_symbol)` | Supply player artwork from a texture ID (`u32`). An empty placeholder symbol (`str`) defaults to `"music.note"` |
 | `a.on_seek { at, done => .Seek(at, done) }` | The Mac bar reports a fraction from 0 to 1. Each release sends `done == true`. Within a frame, a later move or the release replaces the pending move. Update the displayed time on every message and seek the player on release. VoiceOver exposes a slider. On iPhone, put `s.slider` in the cover the bar opens |
@@ -69,7 +82,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `p.search(mut query, placeholder)` | Use `d.search` or the root page on iOS. The native search controller scrolls away by default. On Mac the toolbar search field follows the root or pushed page |
 | `p.search_stays()` / `d.search_stays()` | Keep the iOS root search field in sight while scrolling |
 | `app.tab_bar_shrinks()` | On iOS 26 and later with at least two iOS-visible destinations, ask UIKit to minimize the tab bar on scroll down |
-| `p.toolbar_button(id, label, sym, role, msg)` / `p.toolbar_button_disabled(...)` (also on `d`) | Native toolbar or navigation bar button (`.Plain`, `.Primary`, `.Destructive`). Use `.Plain` for Add. Reserve `.Primary` for a confirmation such as Done, at most once per page. On macOS 26 and later it gets a prominent background in `app.tint` or the system accent. |
+| `p.toolbar_button(id, label, sym, role, msg)` / `p.toolbar_button_disabled(...)` (also on `d`) | Native toolbar or navigation bar button (`.Plain`, `.Primary`, `.Destructive`). Use `.Plain` for Add. Keep `.Primary` for the page's confirmation, such as Done, or its single main action, at most once per page and declared last. On macOS 26 and later it gets a prominent background in `app.tint` or the system accent. |
 | `p.toolbar_menu(id, label, sym) { m => m.option(lbl, checked, msg) }` | Native pull-down `UIMenu` / `NSMenu` (`m.option_ex`, `m.submenu_option_ex`, `m.separator`) |
 | `p.tabs(id, symbols, labels, mut selected)` / `p.tabs_changed(id, symbols, labels, selected) { to => .Tab(to) }` (also on `d`) | Tabs for a page that shows one of several things, such as an inspector: an SF Symbol for each, its name in `labels` for VoiceOver and the pointer, and the chosen index (`u64`), bound or sent as a message. On the Mac a detail page's tabs stand in the toolbar over the inspector and, like its toolbar buttons, are cut off and fade with the pane's edge while it slides. On iPhone and iPad they are a segmented control in place of the navigation bar's title |
 | `p.back_title(title)` | Optional back-button label (empty = iOS 27 chevron-only default). The Mac button is always a chevron; there it is the button's name and tooltip |
@@ -138,6 +151,7 @@ item where it was dropped at once; if the next frame has it elsewhere, it goes t
 | `p.virtual_list(id, count) { r => ... }` | Virtualised single-section list (100k+ rows, on iPhone each as tall as its text) |
 | `p.collection(id, count) { c => ... }` | Full collection (sections, Mac table columns, sort, selection); `count` is the rows of all sections |
 | `c.column(name, width, min_width)` | Declare macOS table column. The first one takes the width that is left over, like Name in the Finder, so put the text that needs it there. In a narrower pane each shrinks towards its `min_width`. A table by itself then scrolls sideways, and one on a page with other blocks shrinks further |
+| `c.column_right(name, width, min_width)` | The same for numbers to compare: heading and cells end at the column's right edge, and digits have one width |
 | `c.sort(mut col_name, mut asc)` | Bind sortable Mac table header column & direction |
 | `natural_order(names, ascending)` / `natural_cmp(a, b)` | The order to show names in, as Finder sorts: `Track 2` before `Track 10`, `Élan` beside `elan` (Latin letters) |
 | `c.with_selection(mut win.selected) { c => ... }` | Multi-select on Mac (`⌘A`, Shift, Cmd, and the arrow keys and typing as in `NSTableView`); split grey highlight on Duo/iPad (off on iPhone). Declare the rows inside it: `⌘A` and Shift-click then reach every row. They build all rows once; `c.id_at { i => id }` before `c.rows` (`c.section_id_at(count) { i => id }` per section) builds only their ids. With several lists or grids on a page, `⌘A`, the arrow keys and typing are for the one clicked last, at first for the first one that binds a selection |
@@ -198,7 +212,9 @@ On iOS a form's text follows the user's text size, except in a segmented control
 
 | Call | Purpose |
 |---|---|
-| `f.section(title) { s => ... }` / `f.section_ex(title, footer) { s => ... }` | Inset-grouped card (iOS) / grouped form box (Mac) |
+| `f.section(title) { s => ... }` / `f.section_ex(title, footer) { s => ... }` | Inset-grouped card (iOS) / grouped form box (Mac). A section without a title or footer that holds nothing but buttons or pictures has no box: they stand on the page itself. So leave the title out over a row of buttons |
+| `f.plain(title) { s => ... }` / `f.plain_ex(title, footer) { s => ... }` | A section without a box, whatever it holds |
+| `s.style(style)` | The same choice inside a section, a `UiSectionStyle`: `.Auto` as above, `.Grouped` with a box, `.Plain` without |
 | `s.text(t)` / `s.value(label, val)` / `s.paragraph(t)` / `s.loading(label)` | Wrapping static text, key/value row, wrapping paragraph (same behavior as `s.text`), spinner row |
 | `s.photo_row(id, label, path, placeholder_sym, msg)` | Async-loaded thumbnail row, its picture cut to a square + tap action |
 | `s.image(id, path_or_url, height, placeholder_sym)` / `s.image_ex(id, path_or_url, height, radius, fit, placeholder_sym, ax_label)` / `s.image_button(id, label, path_or_url, height, radius, placeholder_sym, msg)` | Full-width async image (crop-to-fill or `fit = true` letterbox, explicit VoiceOver label, or clickable image button) |
@@ -217,7 +233,7 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `s.text_field_submit(id, label, mut text, placeholder, move on_submit)` | Bind a single-line field (all four text arguments are `str`). Return updates the binding before sending `on_submit` (`Msg`). Read the submitted text from state in `on` |
 | `s.text_area(id, label, mut text, height)` | Hosted `UITextView` / `NSTextView` |
 | `s.button(id, label, msg)` / `s.destructive_button(id, label, msg)` | Standard / destructive action row: red on iOS; on the Mac a plain push button, as SwiftUI's |
-| `s.prominent_button(id, label, sym, msg)` / `s.prominent_button_tinted(id, label, sym, tint, msg)` | Filled button as wide as the form (`UIButton` / `NSButton`). Alone in its section on iOS it takes the place of the card |
+| `s.prominent_button(id, label, sym, msg)` / `s.prominent_button_tinted(id, label, sym, tint, msg)` | Filled button as wide as the form (`UIButton` / `NSButton`). In an untitled section of its own it stands on the page without a box. Its ink reads on any tint. For an item's main action a `.Primary` toolbar button or `h.primary` in `p.header` is the first choice |
 | `s.button_row { b => ... }` | Two to five buttons side by side, as an `HStack` of buttons in SwiftUI: `b.button(id, label, sym, role, msg)`, `b.icon(id, label, sym, role, msg)` for a symbol alone (`label` is its tooltip and VoiceOver name), `b.button_ex(id, label, sym, icon_only, role, tooltip, disabled, msg)`. `.Primary` is the filled one. On iPhone, buttons that don't fit side by side come closer first and then go on to a second line, whole; on Mac their texts are cut. Works in a page, an inspector, a sheet, a cover and Settings |
 | `s.canvas(id, h, ax_label) { cv => cv.rect/cv.line/cv.circle/cv.text/mono_text/text_right/text_center/text_fit(...) }` | Custom Metal canvas slot inside a form, `cv.width` by `cv.height` points. Pictures, symbols, buttons and drags are in [Pages you draw yourself](#pages-you-draw-yourself). `cv.width` is the real width from the first frame on. To choose the height by it, keep it in `Win`: `draw` runs again before the frame is shown. `cv.text(text, x, y, size, weight, tint)` starts at `x`, `cv.text_right(text, right_x, y, ...)` ends at `right_x` and `cv.text_center(text, center_x, y, ...)` has its middle at `center_x`, both by the text's real width. `cv.text_fit(text, x, y, max_w, size, weight, tint)` cuts text wider than `max_w` with `...`, and draws nothing if even that has no room. `cv.mono_text` takes what `cv.text` takes and draws in SF Mono. In all of them `.Default` is the label color, `.Gray` the secondary label's and `.Accent` the app's tint. For all five, `y` is the top of a line box `size * 1.3` high, not the baseline or the middle. Right to left, BloodKit mirrors the whole canvas and its texts, so always draw it left to right |
 
@@ -708,7 +724,10 @@ and `edit` copies: `dirty()`, `commit()`, `revert()`.
 `UiTestHarness` drives `draw`/`on` in the VM and `UiChaosSession.inject` with `UiScene.fold` injects faults: see
 [TESTING.md](TESTING.md). Also public: `Effects.with_clock`, `plan_snapshot`, `plan_snapshot_json`, `plan_diff`,
 `plan_diff_json`, `ui_chaos_inject`, `ui_chaos_no_regression`, `UiSim.deliver`, `fnv1a_u32`, `ui_host_measure_style`,
-`ctx_add_text_centered_style`, `ctx_add_wrapped_text_style_clamped`, `ios_project_velocity_normal`.
+`ctx_add_text_centered_style`, `ctx_add_wrapped_text_style_clamped`, `ios_project_velocity_normal`. For a table or swipe
+row you draw through `RenderContext`: `TableColumn` (`new`, `right`, `center`, and `fixed`, `flex` with their `fixed_*` and
+`flex_*` alignments) and `SwipeAction` (`new`, `destructive`). `UiClock.fixed(now_s, tz_offset_s)` is a clock that stands
+still, for tests; `UiClock.of(now_s, zone, text)` builds one from the zone changes and words the host reads.
 
 **Mouse in tests.** `h.hover(id)`, `h.right_click(id)` and `h.click(id)` point at the center of a control or row, such as
 `"plants::plant_1"`, and return the id that was hit, or `""` on a miss. `h.right_click` asks the app for the menu of what it
@@ -866,6 +885,7 @@ let clock = app.clock()
 let names = Vec.from_fn(data.plants.len(), { i => data.plants[i].name.clone() })
 let order = bloodkit.natural_order(names.view_of(), win.asc)
 app.destination("plants", "Plants", "leaf.fill") { d =>
+    d.keep_detail()
     d.virtual_list("plants", order.len()) { r =>
         let q = data.plants[order[r.index]]
         r.id(q.id)
@@ -906,8 +926,8 @@ fn show_plant(mut p: bloodkit.Page<Msg>, plant: Plant) {
         f.section("Level") { s =>
             s.canvas("level", 24.0, "Water level") { cv => cv.rect(0.0, 0.0, cv.width * 0.4, cv.height, 6.0, .Blue) }
         }
-        f.section("") { s => s.prominent_button("water", "Water Now", "drop.fill", .Water) }
     }
+    p.toolbar_button("water", "Water Now", "drop", .Primary, .Water)
 }
 ```
 

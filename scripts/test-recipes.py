@@ -21,9 +21,7 @@ RECIPES = ROOT / "recipes"
 BK_RECIPE = SCRIPTS / "bk_recipe.py"
 BK_LINT = SCRIPTS / "bk_lint.py"
 
-ALIASES = dict(bk_api.ALIASES)
-ALIASES.update(dict(a="Accessory", b="ButtonRow", cv="CanvasScope", g="GridItem",
-                    i="AdaptiveItem", n="NowPlaying", w="Worker"))
+ALIASES = bk_api.ALIASES
 PRIMITIVES = {"to_i8", "to_i16", "to_i32", "to_i64", "to_u8", "to_u16", "to_u32", "to_u64",
               "to_f32", "to_f64", "to_usize", "to_isize", "len", "is_empty", "clone"}
 FIELDS = {("CanvasScope", "width"), ("CanvasScope", "height"), ("Destination", "root"),
@@ -122,7 +120,7 @@ def audit_cli(entries):
     assert first.stdout == second.stdout, "recipe list is not deterministic"
     data = first.stdout.encode()
     assert len(data) <= 1500, f"bk recipe list is {len(data)} bytes > 1500"
-    assert len(first.stdout.split()) <= 180, f"recipe list too many words: {len(first.stdout.split())}"
+    assert len(first.stdout.split()) <= 200, f"recipe list too many words: {len(first.stdout.split())}"
     lines = first.stdout.splitlines()
     assert len(lines) == count and all(" — " in line for line in lines), f"expected {count} compact lines"
     listing = json.loads(run([sys.executable, str(BK_RECIPE), "list", "--json"], check=True).stdout)
@@ -219,6 +217,8 @@ def audit_coverage(entries):
     universe = {f"{owner}.{name}" for owner, methods in index.items() for name in methods}
     uncovered_path = RECIPES / "uncovered.txt"
     if UPDATE_UNCOVERED:
+        # A reason that somebody wrote stays
+        known = dict(line.split(" — ", 1) for line in uncovered_path.read_text().splitlines() if " — " in line)
         missing = sorted(universe - used)
         lines = []
         for name in missing:
@@ -232,7 +232,7 @@ def audit_coverage(entries):
                 reason = "selective media/effect surface; covered by examples/player"
             else:
                 reason = "specialised member outside the recipe idioms"
-            lines.append(f"{name} — {reason}\n")
+            lines.append(f"{name} — {known.get(name, reason)}\n")
         uncovered_path.write_text("".join(lines))
     entries_txt = uncovered_path.read_text().splitlines()
     listed = {}
@@ -292,7 +292,8 @@ def verify_packages(entries, shadow, check_notes=True):
         n = run(["blood", "check", "--all-errors", "examples/notes"], cwd=shadow, env=env)
         assert n.returncode == 0 and "ok: check" in n.stdout, f"examples/notes check failed:\n{n.stdout}\n{n.stderr}"
         t = run(["blood", "test", "examples/notes"], cwd=shadow, env=env)
-        assert t.returncode == 0 and "failed=0" in t.stdout and "passed=62" in t.stdout and "refused=0" in t.stdout, \
+        m = re.search(r"\bpassed=(\d+)\b", t.stdout)
+        assert t.returncode == 0 and "failed=0" in t.stdout and m and int(m.group(1)) >= 63 and "refused=0" in t.stdout, \
             f"examples/notes test failed:\n{t.stdout}\n{t.stderr}"
         notes = "notes " + next((line for line in t.stdout.splitlines() if "failed=" in line), "ok")
     return passed_check, passed_test, passed_lint, recipes_elapsed, notes

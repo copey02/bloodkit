@@ -93,6 +93,7 @@ windows, takes no focus and gets an empty home folder.
   --out-dir DIR     build in DIR/look instead of build/look, and write the picture there without --out
   --udid UDID       only ios: only this simulator, see 'bk doctor'
   --duo-udid UDID   only ios: this one as well
+  --surface NAME    only mac: main (the window), or sheet or popover for that one alone, which the scene has to open
   --baseline DIR    only mac: compare with the pictures in DIR, and show in build/look/mac/diff which pixels changed.
                     The exit code is 1 if any did. If DIR has none, this run's become the baseline.
   --record [SECS]   only mac: how the app moves, and not how it looks. Records the window while the app starts, up to 60 times
@@ -113,14 +114,21 @@ Also: --entry PKG.main, --accent RRGGBB[,DARK_RRGGBB], and for ios --display-nam
       --bloodkit DIR (build with the BloodKit clone in DIR)
 EOF
         audit) cat <<'EOF' ;;
-Usage: bk audit [--app DIR] [--json] [--notes] [--engine auto|vm|native] [--bloodkit DIR]
-  --engine auto (default) uses native for database apps and retries failed VM audits natively.
-  --stress enables --pseudo-double --rtl --hc --dwc --ax5 together.
+Usage: bk audit [--craft|--beauty|--stress] [--app DIR] [--json] [--notes] [--engine auto|vm|native] [--no-cache] [--bloodkit DIR]
 Draws the app's pages without a window or a simulator, in the sizes of iPhone, iPhone Duo, iPad and Mac, light and dark,
 at the default and the largest text size. Finds text and controls that are cut off or lie over each other, touch targets
 below 44 x 44 points, contrast below WCAG AA, unnamed controls, unreachable context menus and text that outgrows its row.
-It looks at the app as it first starts, and after one press of each bar button and of the first row of each list. The
-app's messages are handled, but no effect is carried out: nothing is saved, loaded or sent.
+It looks at the app as it first starts, and after one press of each bar button and of the first row or picture of each list.
+The app's messages are handled, but no effect is carried out: nothing is saved, loaded or sent.
+  --craft   look at taste instead, by what Apple's own apps keep to: crowded toolbars, buttons in the boxes of a form,
+            white on a pale tint, empty pages without a way on, an inspector with nothing in it, forms that are too wide,
+            borders on top of shadows, corners that don't run beside each other, "..." for "…", clocks whose digits jump
+  --beauty  layout and taste in one, as 'bk verify' has them, and how many of the 20 Beauty points of 'bk scorecard' are
+            left. With --native it also looks at how the surfaces that BloodKit itself draws sit in each other
+  --stress  longer text, right to left, Increase Contrast, no colour alone and the largest text at once. Also one by one:
+            --pseudo-double --rtl --hc --dwc --ax5
+  --engine  auto (default) uses native for database apps and retries failed VM audits natively
+  --no-cache  draw the pages again although no source has changed since the last audit (or BK_AUDIT_CACHE=0)
   --json    the whole report as JSON
   --notes   also contrast that Apple's own colours have
   --bloodkit DIR   audit the app with the BloodKit clone in DIR
@@ -220,7 +228,9 @@ Plans tiers from changed paths (T0 lint, T1 type/clang, T2 vm, T3 audit, T4 visu
 runs them with lock protection and an ok-only cache, and prints a compact verdict (<=500 tokens with --json).
 Exit codes: 0 pass, 1 findings, 2 usage, 3 compile/infra, 75 busy, 124 budget exceeded.
 EOF
-        warmup) echo "Usage: bk warmup [--no-sim] [--json]" ;;
+        warmup) echo "Usage: bk warmup [--no-sim] [--json]"
+                echo "Prepares host caches, a simulator, and the daemon that answers api, recipe, plan, inspect, a11y and act in"
+                echo "milliseconds. BK_NO_DAEMON=1 leaves the daemon out." ;;
         upgrade) cat <<'EOF' ;;
 Usage: bk upgrade [--from SDK] [--app DIR] [--dry-run] [--keep-local [PATH]] [--take-upstream [PATH]] [--json]
        bk upgrade --continue | --abort
@@ -234,7 +244,9 @@ Edit them, then run --continue: it checks the app and finishes, and later upgrad
 Exit codes: 0 done, 1 conflicts, 2 it can't run, 3 'bk check' failed, 75 another upgrade is running.
 EOF
         ship) echo "Usage: bk ship mac|ios [--distribution developer-id|app-store] [--dry-run] [--json]" ;;
-        scorecard) echo "Usage: bk scorecard [--app DIR] [--contract DIR] [--brief] [--json]" ;;
+        scorecard) echo "Usage: bk scorecard [--app DIR] [--contract DIR] [--brief] [--json]"
+                   echo "Checks, tests, audits, builds and draws an app in a copy of its own, and prints the points as JSON: 100 at most,"
+                   echo "20 of them for Beauty. In the BloodKit repository also of an example: bk scorecard --app examples/plants" ;;
         doctor) echo "Usage: bk doctor [--fix] [--offline] [--json]"
                 echo "Looks for Blood, Xcode, the SDKs, simulators and signing, and prints a fix for each problem." ;;
         shaders) echo "Usage: bk shaders"
@@ -251,7 +263,8 @@ Usage: bk <command> [arguments]
   bk a11y | inspect | act           See and drive the app that 'bk dev' runs, without taking the focus
   bk run <mac|ios>                  Release build, then start the app
   bk look <mac|ios>                 One picture of the app in light and dark, and more sizes
-  bk audit [--store]                Find layout and accessibility faults, or what the App Store would refuse
+  bk audit [--craft|--beauty]       Find layout and accessibility faults, or what Apple's own apps wouldn't do
+  bk audit --store                  Find what the App Store would refuse
   bk build <mac|ios>                Release build
   bk archive ios                    Make an .xcarchive, optionally export or upload (experimental)
   bk api [show p.virtual_list]      List declarative members or show signatures
@@ -373,6 +386,46 @@ need_script() { [[ -f "$SCRIPTS/$1" ]] || die "$SCRIPTS/$1 is missing. Copy it f
 use_blood() {
     export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
     command -v blood >/dev/null || die "the blood compiler was not found. 'bk doctor' says how to install it."
+}
+
+# --- The daemon ---
+
+# 'bk warmup' builds a small client for bkd.py, which keeps Python and the API index in memory and answers a lookup in a few
+# milliseconds. Its socket is named after this bk, so that no other copy's scripts ever answer.
+daemon_socket() {
+    local LC_ALL=C text="$BK_HOME/bin/bk" i byte hash=2166136261
+    if [[ -n "${BKD_SOCK:-}" ]]; then return; fi
+    for ((i = 0; i < ${#text}; i++)); do
+        printf -v byte %d "'${text:i:1}"
+        hash=$(( ((hash ^ (byte & 255)) * 16777619) & 0xffffffff ))
+    done
+    printf -v BKD_SOCK '/tmp/bkd-%d-%08x.sock' "$UID" "$hash"
+    export BKD_SOCK
+}
+
+# Ends this bk with the daemon's answer, or returns when the usual way has to do.
+ask_daemon() {
+    local client="${BK_HOST_CACHE_ROOT:-${HOME:-}/Library/Caches/bloodkit/v1}/bin/bkclient" here script rc=0
+    # BK_NO_DAEMON=1 leaves it out. The daemon sees it too, when it calls bk for what it doesn't know itself.
+    if [[ -n "${BK_NO_DAEMON:-}" || ! -x "$client" || ! -f "$BK_HOME/workspace.blood" || ! -f "$BK_HOME/scripts/bkd.py" ]]; then return 0; fi
+    here="$(pwd -P)"
+    case "$here/" in "$BK_HOME"/*) ;; *) return 0 ;; esac
+    daemon_socket
+    if [[ ! -S "$BKD_SOCK" ]]; then
+        case "$BK_HOME/" in /tmp/*|/private/*) return 0 ;; esac  # one that a test throws away gets no process that stays
+    else
+        for script in "$BK_HOME"/scripts/*.py; do  # what it has in memory is older than what is there now
+            if [[ "$script" -nt "$BKD_SOCK.pid" ]]; then
+                BK_CLIENT_TIMEOUT_MS=1000 "$client" __quit__ >/dev/null 2>&1 || return 0
+                break
+            fi
+        done
+    fi
+    export BK_NO_DAEMON=1 BK_BKD_SCRIPT="$BK_HOME/scripts/bkd.py"
+    "$client" "$@" || rc=$?
+    # 124 and 125: no answer. Only asking again does no harm; a tap may have arrived.
+    if [[ "$1" != act && ( "$rc" -eq 124 || "$rc" -eq 125 ) ]]; then return 0; fi
+    exit "$rc"
 }
 
 # --- Commands ---
@@ -559,7 +612,7 @@ cmd_audit() {
         case "$arg" in
             --app|--bloodkit) flag="$arg" ;;
             --engine) flag="$arg"; args+=("$arg") ;;
-            --vm|--native|--pseudo-double|--rtl|--hc|--dwc|--ax5|--stress|--json|--notes) args+=("$arg") ;;
+            --vm|--native|--pseudo-double|--rtl|--hc|--dwc|--ax5|--stress|--craft|--beauty|--no-cache|--json|--notes) args+=("$arg") ;;
             *) misuse "'bk audit' doesn't know '$arg'." audit ;;
         esac
     done
@@ -713,6 +766,7 @@ clang_check() {  # clang_check <sdk> <oldest system> <host file>
     return "$bad"
 }
 
+# Waits for what went on beside blood, and prints what it said
 clang_result() { local rc=0; wait "$1" || rc=1; cat "$TMP/$2.log"; return "$rc"; }
 
 check_shaders() {
@@ -724,7 +778,7 @@ check_shaders() {
 }
 
 check_headless() {
-    local mac="" sim="" ios="" example only
+    local mac="" sim="" ios="" wrapping="" dirfd="" example engine only
     ask_bk_app platforms "$ROOT" || exit 1
     only=" ${ANSWER[*]} "
     # clang goes on beside blood. Two bloods in one workspace can't.
@@ -734,6 +788,10 @@ check_headless() {
     if [[ "$only" == *" ios "* ]]; then  # another app needs no iOS SDK, or may have an older one
         clang_check iphonesimulator -mios-simulator-version-min=17.4 ios/bloodkit_uikit.m > "$TMP/sim.log" 2>&1 & sim=$!
         clang_check iphoneos -miphoneos-version-min=17.4 ios/bloodkit_uikit.m > "$TMP/ios.log" 2>&1 & ios=$!
+    fi
+    if [[ "$IS_REPO" -eq 1 ]]; then  # these two compile C of their own and need no blood either
+        "$ROOT/scripts/test-text-wrapping.sh" > "$TMP/wrapping.log" 2>&1 & wrapping=$!
+        "$ROOT/scripts/test-dev-host-dirfd.sh" > "$TMP/dirfd.log" 2>&1 & dirfd=$!
     fi
     step "blood check --all-errors" blood_check
     if [[ "$IS_REPO" -eq 1 ]]; then
@@ -748,8 +806,10 @@ check_headless() {
         run_script test-privacy-apis.py
         # Blood needs the directory path to run the log tests.
         for example in examples/log examples/player examples/plants examples/records; do
+            engine=""  # the player's tests call the audio host. The others are pure, and the VM has nothing to compile and link
+            if [[ "$example" != examples/player ]]; then engine=vm; fi
             step "blood check --all-errors $example" blood_check "$example"
-            step "blood test $example" blood_test "$example"
+            step "blood test $example" blood_test "$example" ${engine:+--engine "$engine"}
         done
     fi
     only="\"platforms\" in bk.json: ${only:1:${#only}-2}"
@@ -758,8 +818,8 @@ check_headless() {
     if [[ -n "$ios" ]]; then step "native code, iphoneos" clang_result "$ios" ios; else skip "native code, iphoneos" "$only"; fi
     step "compiled shaders" check_shaders
     if [[ "$IS_REPO" -eq 1 ]]; then
-        run_script test-text-wrapping.sh
-        run_script test-dev-host-dirfd.sh
+        step test-text-wrapping.sh clang_result "$wrapping" wrapping
+        step test-dev-host-dirfd.sh clang_result "$dirfd" dirfd
     fi
 }
 
@@ -779,7 +839,7 @@ cmd_check() {
     need_workspace; need_script compile-metallib.sh; use_blood
     if [[ "$IS_REPO$mac$ios" == 0*1* ]]; then die "the --mac and --ios tests are only in the BloodKit repository. In an app, use 'bk check'."; fi
     TMP="$(mktemp -d /tmp/bk_check.XXXXXX)"
-    trap 'rm -rf "$TMP"' EXIT
+    trap 'kill $(jobs -p) 2>/dev/null || :; rm -rf "$TMP"' EXIT
 
     if [[ "$headless" -eq 1 ]]; then check_headless; fi
     # One after the other: they open windows, and some measure time
@@ -851,6 +911,10 @@ for ARG in "$@"; do
     esac
     case "$ARG" in -h|--help) help_for "$CMD"; exit ;; esac
 done
+case "$CMD" in
+    api|recipe|plan|inspect|a11y|act) ask_daemon "$CMD" "$@" ;;
+    warmup|doctor) daemon_socket ;;  # the same one
+esac
 case "$CMD" in
     api|lint)
         need_workspace; use_blood

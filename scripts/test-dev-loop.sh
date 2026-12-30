@@ -802,7 +802,7 @@ grep -q "✗.*Xcode" "$TMP/doctor.log" || fail "doctor.sh doesn't report a broke
     || { cat "$TMP/doctor.log" >&2; fail "doctor.sh advises something else than DEVELOPER_DIR when only that is broken"; }
 DOC="$TMP/ws"
 mkdir -p "$DOC/scripts"
-cp "$ROOT/scripts/doctor.sh" "$ROOT/scripts/"{dev_loop,bk_dev_ctl,bk_app}.py "$DOC/scripts/"
+cp "$ROOT/scripts/doctor.sh" "$ROOT/scripts/"{bk_app,bk_dev_ctl,bk_diag,bk_doctor,bk_host_cache,bk_warmup,dev_loop,diagnostics}.py "$DOC/scripts/"
 doctor_pin() {
     doctor env > "$TMP/doctor.log"
     if grep -Eq "Traceback|Cannot read iOS Simulator devices" "$TMP/doctor.log"; then

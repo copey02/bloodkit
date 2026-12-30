@@ -1053,8 +1053,9 @@ typedef struct {
     uint32_t edit_rev;        // latest native edit revision observed by app (0 = none/legacy)
     uint32_t marks_off;       // words to show in the tint colour, one on a line
     uint32_t marks_len;
+    float touch_above;        // iOS: points above the field that are for it too, as its name in a form row
 } BkNativeTextField;
-_Static_assert(sizeof(BkNativeTextField) == 172, "BkNativeTextField must be 172 bytes");
+_Static_assert(sizeof(BkNativeTextField) == 176, "BkNativeTextField must be 176 bytes");
 
 // Poll flag bit packing: bits 0..7 are status flags; bits 8..31 carry the 24-bit monotonic native edit_rev.
 enum {
@@ -1470,6 +1471,7 @@ enum {
     BK_SURFACE_TOP_FLUSH  = 1u << 7, // iOS: a list starts at the bar's edge, not 35 pt below it: its title is large, or its controls are at the side
     BK_SURFACE_ROW_PRESS  = 1u << 8, // iOS: the host shows the grey of the pressed row, so the page draws none
     BK_SURFACE_SPINNER    = 1u << 9, // iOS: the spinner of a pulled page turns, and the insets may count its room
+    BK_SURFACE_CLEAR      = 1u << 10, // iOS: a sheet on UIKit's glass, which shows wherever nothing is drawn
 };
 
 enum {

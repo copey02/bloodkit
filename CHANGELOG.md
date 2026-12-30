@@ -43,11 +43,48 @@ List only what is merged on main. Take the entry from the pull request's title.
 - 2026-12-29: Add the `custom-canvas-view` recipe, a player that draws its own page, and say in the guides that the built-in
   views are optional (#85).
 - 2026-12-29: Leave the Mac's inspector open or closed as the person left it, on every destination, with `d.keep_detail` (#85).
+- 2026-12-29: Open a page about one thing, such as an album, with `p.header` and `d.header`: a picture, a title, two lines and
+  native buttons on the page itself, beside each other where there is room and centred on a phone. The bar takes the title
+  over once it has scrolled away.
+- 2026-12-29: Leave out the box around a form section with `f.plain`, `f.plain_ex` or `s.style(.Plain)`, or keep it with
+  `s.style(.Grouped)`. An untitled section that holds only buttons or pictures has none by itself.
+- 2026-12-29: Align numbers in a Mac table at the column's right edge with `c.column_right`, in digits of one width.
+- 2026-12-29: Judge taste with `bk audit --craft` and `--beauty`: filled buttons among fields, ink that is too pale for its fill,
+  crowded bars, an inspector or page with nothing in it, corners that don't fit and glass that is hard to read. `bk verify`
+  looks at it too, and 20 of the points of `bk scorecard` are for it.
+- 2026-12-29: Take a picture of an open sheet or popover alone with `bk look mac --surface sheet` or `popover`.
 - 2026-12-29: Add the `bloodkit-design` skill, which helps coding agents choose structure and controls for a screen and adapt it to
   iPhone Duo (#87).
 
+### Changed
+
+- 2026-12-29: Let any `app.tint` read. Text, icons and lines in the tint get lighter or darker in their own hue until they reach
+  4.5:1 on the page and its cards (7:1 with Increase Contrast), and filled buttons get a fill and an ink that go together, also in
+  rows, empty pages and sheets. White stays white on blue or coral; yellow and mint get dark ink.
+- 2026-12-29: Give Mac lists, tables and forms Mac sizes: rows of 30 and 44 points, bare symbols, headings of 20 points, forms
+  up to 744 points wide, and no stripes below the last row.
+- 2026-12-29: Open the Mac's sidebar 240 points wide (225 to 350) and the inspector 290 (240 to 400). A double-click on a divider
+  gives a pane that width again. Sidebar counts sit in capsules, and folders open row by row.
+- 2026-12-29: Show the glass of iOS 26 under a sheet that stands below its full height. It turns into the grouped page on the
+  way up, and with Reduce Transparency there is no glass.
+- 2026-12-29: Make the Mac's search field narrower, down to 170 points, before the page's buttons go into the overflow menu.
+- 2026-12-29: Name the fields of an iOS form above what is typed in them, as the text would otherwise hide what a field is for.
+  A tap on the name goes to its field.
+- 2026-12-29: Give all example apps and core recipes real content, and make new apps from the starter recipe's own manifest.
+
+### Performance
+
+- 2026-12-29: Run `bk check --headless` 35 to 60 seconds faster, notice a save within 80 ms in `bk dev`, answer `bk api`, `recipe`,
+  `plan`, `inspect`, `a11y` and `act` from the daemon when it runs, and keep the last audit while nothing has changed.
+
 ### Fixed
 
+- 2026-12-29: Keep an app alive when its Mac window gets narrow with a sidebar and an inspector open. The two kept moving each
+  other until AppKit ended the app.
+- 2026-12-29: Show one title in a Mac sheet, and let a popover follow the view it points at.
+- 2026-12-29: Turn glass solid when Reduce Transparency or Increase Contrast goes on while it is on the screen.
+- 2026-12-29: Fit a sheet beside the fold of a half-open iPhone Duo, and keep a press on the Now Playing scrubber from seeking.
+- 2026-12-29: Go on recording with `bk look mac --record` when macOS suspends the window's stream or the screen is locked.
 - 2026-12-29: Build Mac apps that take BloodKit from Git again, with Blood 0.0.25 and 0.0.26. Secret text areas linked Carbon
   with inline assembly, which Blood turns off for packages from Git. They now look it up when they first need it (#84).
 - 2026-12-29: Build and audit apps with a dash in their package name (#84).

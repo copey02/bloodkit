@@ -70,8 +70,18 @@ def arguments(tokens, pairs, start):
         yield "".join(tokens[first:stop])
 
 
-# Heuristics about cost: reported as warnings, but they fail neither `--strict` nor `bk verify`.
-ADVISORY = {"bk/raw-directional-symbol", "bk/draw-loop", "bk/draw-sort", "bk/draw-scan"}
+# Calls that show a text of the app
+WORDS = IDS | set("""
+title subtitle text value note foot badge label section confirm cancel context_action inline_button swipe_leading
+swipe_trailing option option_ex primary_button secondary_button empty_state empty_state_plain no_results loading alert toast
+button_tinted search tabs sidebar_section large_title text_right text_center
+""".split())
+# Heuristics about cost and looks: reported as warnings, but they fail neither `--strict` nor `bk verify`. `bk audit --craft`
+# looks at the finished pages and does fail for grouped buttons.
+ADVISORY = {"bk/raw-directional-symbol", "bk/draw-loop", "bk/draw-sort", "bk/draw-scan", "bk/grouped-buttons"}
+# What a form section can hold without a box (`ui_control_has_shape`)
+FILLED = {"button_row", "prominent_button", "prominent_button_tinted"}
+SHAPES = FILLED | {"image", "image_ex", "image_fit", "image_tex", "image_button", "style"}
 SHORTHAND = re.compile(r"(?<![$\\])\$([A-Za-z_]\w*)(?=\.[A-Za-z_]|\[|\()")
 BRACED = re.compile(r"\$\{(?:[^{}]|\{[^{}]*\})*\}")
 
@@ -98,6 +108,19 @@ def ensure_end(tokens, pairs, i):
             and "=>" in tokens[end+2:end+4]):
         return pairs[end + 1]
     return end
+
+
+def boxed(tokens, pairs, open_, at):
+    """Whether a row that needs a box is always in the same section as the call `at`: `open_` is the `{` of `{ s => ... }`."""
+    name, end = tokens[open_ + 1], pairs[open_]
+    around = [k for k in range(open_ + 1, at) if tokens[k] == "{" and pairs.get(k, -1) > at]
+    for j in range(open_ + 3, end):
+        if tokens[j] in SHAPES or tokens[j-2:j] != [name, "."] or tokens[j+1:j+2] not in (["("], ["{"]):
+            continue
+        # A row in a branch or loop of its own may not be there
+        if all(k in around for k in range(open_ + 1, j) if tokens[k] == "{" and pairs.get(k, -1) > j):
+            return True
+    return False
 
 
 def functions(parsed):
@@ -163,6 +186,7 @@ def scan(path, source, parsed, uses, symbols, funcs=None):
     funcs = functions({path: parsed}) if funcs is None else funcs
     start_draw, memoized, reported = -1, -1, set()
     lines = source.split("\n")
+    sections = []
 
     def allowed(rule):
         line = source.count("\n", 0, offsets[i])
@@ -237,6 +261,16 @@ def scan(path, source, parsed, uses, symbols, funcs=None):
         if i < draw and method in ("data", "win") and t[i+1:i+2] == ["."] and t[i+3:i+4] == ["="]:
             if t[i+4:i+6] != [".", "Some"]:
                 yield warn("draw-state-write", "State assignment during draw", "Move the mutation into on")
+        while sections and i >= sections[-1][0]:
+            sections.pop()
+        if (sections and method in FILLED and t[i-2:i] == [t[sections[-1][1] + 1], "."]
+                and not allowed("grouped-buttons")):
+            if sections[-1][2]:
+                yield warn("grouped-buttons", "A titled section puts its buttons in a box",
+                           "Leave out the title, or use f.plain")
+            elif boxed(t, pairs, sections[-1][1], i):
+                yield warn("grouped-buttons", "A filled button among the rows of a form",
+                           "Give the buttons a section of their own, or put them in the page's toolbar")
         if i < 2 or t[i-1] != "." or t[i+1:i+2] != ["("] or i+1 not in pairs:
             continue
         receiver = t[i-2]
@@ -258,6 +292,10 @@ def scan(path, source, parsed, uses, symbols, funcs=None):
                 yield warn("sheet-missing-cancel", "Sheet lacks a cancel action", "Bind cancel to a dismissal message")
         if method == "emit" and receiver == "app" and i < draw and (t[i-3] != "{" or pairs.get(i-3) == draw):
             yield warn("non-idempotent-emit", "Repeated draw can emit twice", "Guard the event or use app.emit_once")
+        if method in WORDS and any(re.search(r'[^\W\d_}]\.\.\."$|\}\.\.\."$', a) for a in args) and not allowed("ascii-ellipsis"):
+            yield warn("ascii-ellipsis", "Three full stops in a text people read", "Write “…”")
+        if method == "section" and end in pairs and t[end] == "{" and t[end+2:end+3] == ["=>"]:
+            sections.append((pairs[end], end, first.startswith('"') and first != '""'))
         if method in ("tint", "set_tint_color") and receiver in ("app", "fx"):
             color = re.search(r"0x([0-9a-fA-F]{6})", first)
             if color and "is_light_mode" not in first and "is_light_mode" not in t[max(0,i-12):i]:

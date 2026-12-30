@@ -3,6 +3,44 @@
 // NSStepper, NSPopUpButton, NSButton Glass/Push, NSGlassEffectContainerView)
 // ----------------------------------------------------------------------------
 
+/// White, or near black on a fill too bright for it. The page has already made the fill of an app's own tint dark enough for
+/// white where that suits its colour (`ui_filled_pair`), so only yellow, mint, green and pale ones get dark ink.
+static NSColor *bk_ink_on(NSColor *fill) {
+    NSColor *c = [fill colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!c) return NSColor.whiteColor;
+    CGFloat luma = 0.2126 * bk_srgb_to_linear(c.redComponent) + 0.7152 * bk_srgb_to_linear(c.greenComponent) + 0.0722 * bk_srgb_to_linear(c.blueComponent);
+    // Contrast with white 1.05 / (luma + 0.05), and with #111113, whose luminance is 0.0056
+    CGFloat onWhite = 1.05 / (luma + 0.05), onDark = (luma + 0.05) / 0.0556;
+    return onWhite >= 4.5 || onWhite >= onDark ? NSColor.whiteColor : [NSColor colorWithSRGBRed:0x11 / 255.0 green:0x11 / 255.0 blue:0x13 / 255.0 alpha:1.0];
+}
+
+/// A button's symbol in one ink. A button with a bezel ignores `contentTintColor` for its image.
+static NSImage *bk_inked_symbol(NSImage *symbol, NSColor *ink) {
+    if (!symbol || !ink) return symbol;
+    NSImage *inked = [NSImage imageWithSize:symbol.size flipped:NO drawingHandler:^BOOL(NSRect r) {
+        [symbol drawInRect:r];
+        [ink set];
+        NSRectFillUsingOperation(r, NSCompositingOperationSourceIn);
+        return YES;
+    }];
+    inked.alignmentRect = symbol.alignmentRect;
+    inked.accessibilityDescription = symbol.accessibilityDescription;
+    return inked;
+}
+
+/// The symbol with `gap` more points between it and the title, which AppKit sets close to it.
+static NSImage *bk_spaced_symbol(NSImage *symbol, CGFloat gap, BOOL rtl) {
+    if (!symbol) return symbol;
+    NSSize size = symbol.size;
+    NSImage *spaced = [NSImage imageWithSize:NSMakeSize(size.width + gap, size.height) flipped:NO drawingHandler:^BOOL(NSRect r) {
+        [symbol drawInRect:NSMakeRect(NSMinX(r) + (rtl ? gap : 0.0), NSMinY(r), size.width, size.height)];
+        return YES;
+    }];
+    spaced.template = symbol.isTemplate;
+    spaced.accessibilityDescription = symbol.accessibilityDescription;
+    return spaced;
+}
+
 - (void)pushSyntheticClickAt:(CGPoint)pt {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot) return;
@@ -496,11 +534,12 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
         }
         BOOL canSyncVal = !entry.isTracking && !entry.queuedChange &&
             (now >= entry.suppressSyncUntil || (c->flags & BK_NCTL_FORCE_VALUE) != 0u);
+        BOOL small = (c->flags & BK_NCTL_STYLE_SMALL) != 0u;
 
         if (c->kind == BK_NCTL_KIND_SWITCH && [entry.control isKindOfClass:[NSSwitch class]]) {
             NSSwitch *sw = (NSSwitch *)entry.control;
             // SwiftUI macOS 27 grouped form switch is NSControlSizeMini (36x16pt); Regular is 54x24pt
-            NSControlSize cs = ((c->flags & BK_NCTL_STYLE_SMALL) != 0u || rect.size.height <= 18.0) ? NSControlSizeMini : NSControlSizeRegular;
+            NSControlSize cs = (small || rect.size.height <= 18.0) ? NSControlSizeMini : NSControlSizeRegular;
             if (sw.controlSize != cs) sw.controlSize = cs;
             if (canSyncVal) {
                 NSControlStateValue want = (c->value > 0.5) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -510,7 +549,7 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
             bk_tint_switch(entry, tint);
         } else if (c->kind == BK_NCTL_KIND_SLIDER && [entry.control isKindOfClass:[NSSlider class]]) {
             NSSlider *sl = (NSSlider *)entry.control;
-            NSControlSize cs = ((c->flags & BK_NCTL_STYLE_SMALL) != 0u) ? NSControlSizeSmall : NSControlSizeRegular;
+            NSControlSize cs = small ? NSControlSizeSmall : NSControlSizeRegular;
             if (sl.controlSize != cs) sl.controlSize = cs;
             if (sl.trackFillColor != tint && ![sl.trackFillColor isEqual:tint]) sl.trackFillColor = tint;
             if (fabs(sl.minValue - c->min_val) > 1e-6) sl.minValue = c->min_val;
@@ -534,7 +573,7 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
             if (@available(macOS 26.0, *)) {
                 NSControlBorderShape bs = isCapsule ? NSControlBorderShapeCapsule : NSControlBorderShapeRoundedRectangle;
                 if (seg.borderShape != bs) seg.borderShape = bs;
-                NSControlSize cs = isCapsule
+                NSControlSize cs = small ? NSControlSizeSmall : isCapsule
                     ? ((rect.size.height >= 32.0) ? NSControlSizeExtraLarge : NSControlSizeLarge)
                     : ((rect.size.height <= 20.0) ? NSControlSizeSmall : NSControlSizeRegular);
                 if (seg.controlSize != cs) seg.controlSize = cs;
@@ -571,7 +610,7 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
             }
         } else if (c->kind == BK_NCTL_KIND_STEPPER && [entry.control isKindOfClass:[NSStepper class]]) {
             NSStepper *stp = (NSStepper *)entry.control;
-            NSControlSize cs = (rect.size.height <= 20.0) ? NSControlSizeSmall : NSControlSizeRegular;
+            NSControlSize cs = (small || rect.size.height <= 20.0) ? NSControlSizeSmall : NSControlSizeRegular;
             if (stp.controlSize != cs) stp.controlSize = cs;
             if ((c->flags & BK_NCTL_SYNTH_CLICK) != 0u) {
                 stp.minValue = -1e9;
@@ -604,7 +643,7 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
                 }
                 [pu setNeedsDisplay:YES];
             }
-            NSControlSize cs = (rect.size.height <= 20.0) ? NSControlSizeSmall : NSControlSizeRegular;
+            NSControlSize cs = (small || rect.size.height <= 20.0) ? NSControlSizeSmall : NSControlSizeRegular;
             if (pu.controlSize != cs) pu.controlSize = cs;
             if (![entry.lastItems isEqualToString:itemsStr]) {
                 [pu removeAllItems];
@@ -629,70 +668,103 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
             BOOL isSubt  = (c->flags & BK_NCTL_STYLE_SUBTLE) != 0u;
             BOOL isCirc  = (c->flags & BK_NCTL_STYLE_CIRCLE) != 0u;
             BOOL isCap   = (c->flags & BK_NCTL_STYLE_CAPSULE) != 0u;
+            NSArray<NSString *> *parts = [itemsStr componentsSeparatedByString:@"\t"];
+            // A third part marks a button in a row. Only a prominent one there has the app's colour; the others are plain.
+            BOOL isPlain = parts.count > 2 && !isProm && !explicitTint;
+            // Play and Shuffle in the header of an album: a page's main buttons, 36 points high
+            BOOL isLarge = parts.count > 3 && [parts[3] isEqualToString:@"large"];
+            NSColor *fill = isPlain ? nil : tint;
+            // In a window at the back AppKit draws a prominent button grey, with its own ink
+            BOOL isKey = self.window.isKeyWindow;
+            if (isProm && appTint && !explicitTint && c->tint_a > 0.01f) {
+                // The page has made the app's tint as dark as white ink needs, which it only sends with the window in front
+                fill = isKey ? [NSColor colorWithSRGBRed:c->tint_r green:c->tint_g blue:c->tint_b alpha:c->tint_a] : btn.bezelColor ?: tint;
+            }
+            NSColor *ink = isProm && fill && isKey && !disabled ? bk_ink_on(fill) : nil;
+            NSControlSize oldSize = btn.controlSize;
 
             if (isSubt) {
                 btn.bordered = NO;
                 btn.bezelStyle = NSBezelStyleAccessoryBarAction;
-                btn.controlSize = NSControlSizeRegular;
+                btn.controlSize = small ? NSControlSizeSmall : NSControlSizeRegular;
             } else {
                 btn.bordered = YES;
                 if (isGlass) {
                     if (@available(macOS 26.0, *)) {
                         btn.bezelStyle = NSBezelStyleGlass;
-                        btn.controlSize = (rect.size.height >= 32.0) ? NSControlSizeExtraLarge : NSControlSizeLarge;
+                        btn.controlSize = small ? NSControlSizeSmall : (rect.size.height >= 32.0) ? NSControlSizeExtraLarge : NSControlSizeLarge;
                     } else {
                         btn.bezelStyle = NSBezelStyleToolbar;
-                        btn.controlSize = NSControlSizeRegular;
+                        btn.controlSize = small ? NSControlSizeSmall : NSControlSizeRegular;
                     }
                 } else {
                     btn.bezelStyle = NSBezelStylePush;
-                    btn.controlSize = (rect.size.height <= 20.0) ? NSControlSizeSmall : (isProm && isCap && rect.size.height >= 28.0) ? NSControlSizeLarge : NSControlSizeRegular;
+                    btn.controlSize = (small || rect.size.height <= 20.0) ? NSControlSizeSmall : (isLarge || (isProm && isCap && rect.size.height >= 28.0)) ? NSControlSizeLarge : NSControlSizeRegular;
+                    if (@available(macOS 26.0, *)) {
+                        if (isLarge) btn.controlSize = NSControlSizeExtraLarge;
+                    }
                 }
             }
             if (@available(macOS 26.0, *)) {
                 // AppKit can keep the same button as the page changes its style. Restore both defaults too.
                 btn.borderShape = isSubt ? NSControlBorderShapeAutomatic :
-                    isGlass && isCirc ? NSControlBorderShapeCircle :
-                    isGlass || isCap ? NSControlBorderShapeCapsule : NSControlBorderShapeAutomatic;
+                    isCirc && (isGlass || isLarge) ? NSControlBorderShapeCircle :
+                    // At this size the automatic shape is a capsule, and unlike the explicit one it stays 36 points high with a larger font
+                    isGlass || (isCap && !isLarge) ? NSControlBorderShapeCapsule : NSControlBorderShapeAutomatic;
                 btn.tintProminence = isProm ? NSTintProminencePrimary :
-                    !isGlass && !isSubt && tint ? NSTintProminenceSecondary : NSTintProminenceAutomatic;
+                    !isGlass && !isSubt && fill ? NSTintProminenceSecondary : NSTintProminenceAutomatic;
             }
             if (@available(macOS 11.0, *)) {
                 btn.hasDestructiveAction = isDest;
             }
-            if (tint && (explicitTint || isProm || (!isGlass && !isSubt))) {
-                btn.bezelColor = tint;
+            if (fill && (explicitTint || isProm || (!isGlass && !isSubt))) {
+                btn.bezelColor = fill;
             } else if (isProm) {
                 btn.bezelColor = [NSColor controlAccentColor];
             } else {
                 btn.bezelColor = nil;
             }
 
-            CGFloat pt = (isGlass || (isSubt && rect.size.height >= 30.0)) ? 15.0 : 13.0;
-            if (entry.buttonSymbolSize != pt || ![entry.lastItems isEqualToString:itemsStr]) {
+            CGFloat pt = (isGlass || isLarge || (isSubt && rect.size.height >= 30.0)) ? 15.0 : 13.0;
+            BOOL newFont = isLarge != entry.largeButton;
+            if (newFont) {
+                entry.largeButton = isLarge;
+                btn.font = isLarge ? [NSFont systemFontOfSize:15.0 weight:NSFontWeightSemibold] : [NSFont systemFontOfSize:NSFont.systemFontSize];
+            }
+            NSString *title = parts.firstObject ?: @"";
+            BOOL newItems = entry.buttonSymbolSize != pt || ![entry.lastItems isEqualToString:itemsStr];
+            BOOL newInk = btn.contentTintColor != ink && ![btn.contentTintColor isEqual:ink];
+            if (newItems || newInk) {
                 entry.buttonSymbolSize = pt;
-                NSArray<NSString *> *parts = [itemsStr componentsSeparatedByString:@"\t"];
-                NSString *title = (parts.count > 0) ? parts[0] : @"";
                 NSString *sym   = (parts.count > 1) ? parts[1] : @"";
-                btn.title = title;
                 btn.toolTip = parts.count > 2 && parts[2].length > 0 ? parts[2] : nil;
-                if (parts.count > 2) {
+                if (parts.count > 2 && !isLarge) {
                     bk_set_row_button_image(btn, sym, title.length > 0);
                 } else if (sym.length > 0) {
                     NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:(lblStr.length > 0 ? lblStr : title)];
                     if (@available(macOS 12.0, *)) {
-                        NSImageSymbolConfiguration *scfg = [NSImageSymbolConfiguration configurationWithPointSize:pt weight:NSFontWeightMedium];
+                        NSImageSymbolConfiguration *scfg = [NSImageSymbolConfiguration configurationWithPointSize:pt weight:isLarge ? NSFontWeightSemibold : NSFontWeightMedium];
                         NSImage *cfgImg = [img imageWithSymbolConfiguration:scfg];
                         if (cfgImg) img = cfgImg;
                     }
-                    btn.image = img;
+                    btn.image = isLarge && title.length > 0 ? bk_spaced_symbol(img, 3.0, btn.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) : img;
                     btn.imagePosition = (title.length > 0) ? NSImageLeading : NSImageOnly;
                     btn.imageHugsTitle = YES;
                 } else {
                     btn.image = nil;
                     btn.imagePosition = NSNoImage;
                 }
+                btn.image = bk_inked_symbol(btn.image, ink);
                 entry.lastItems = itemsStr;
+            }
+            if (newItems || newInk || newFont || btn.controlSize != oldSize) {
+                btn.contentTintColor = ink;
+                btn.title = title;  // in AppKit's own font and ink
+                if (ink && title.length > 0) {
+                    NSMutableAttributedString *inked = [btn.attributedTitle mutableCopy];
+                    [inked addAttribute:NSForegroundColorAttributeName value:ink range:NSMakeRange(0, inked.length)];
+                    btn.attributedTitle = inked;
+                }
             }
         } else if (c->kind == BK_NCTL_KIND_GLASS_GROUP) {
             if (@available(macOS 26.0, *)) {
@@ -704,6 +776,11 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
             }
         } else if (c->kind == BK_NCTL_KIND_DATE_PICKER && [entry.control isKindOfClass:[NSDatePicker class]]) {
             NSDatePicker *dp = (NSDatePicker *)entry.control;
+            NSControlSize cs = small ? NSControlSizeSmall : NSControlSizeRegular;
+            if (dp.controlSize != cs) {
+                dp.controlSize = cs;
+                entry.lastRect = CGRectZero;
+            }
             BOOL graphical = (c->flags & BK_NCTL_STYLE_SUBTLE) != 0u;
             NSDatePickerStyle wantStyle = graphical ? NSDatePickerStyleClockAndCalendar : NSDatePickerStyleTextFieldAndStepper;
             if (dp.datePickerStyle != wantStyle) {

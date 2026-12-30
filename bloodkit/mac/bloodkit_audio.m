@@ -75,7 +75,46 @@ extern void bk_app_wake_window(uint64_t handle);
 @property (nonatomic) uint64_t ownerHandle;
 @property (nonatomic) uint32_t halts; // counts Pause and Stop, for a Play that is still starting the audio session
 @property (nonatomic) BOOL starting;  // main asked for a Play that waits for the audio session. The app sees it as playing.
+#if !TARGET_OS_IPHONE
+@property (nonatomic) BOOL silentPlaying; // headless Mac fallback when no visible window is open and CoreAudio output is unavailable
+@property (nonatomic) double silentBase;
+@property (nonatomic) double silentAnchor;
+@property (nonatomic) double silentRate;
+#endif
 @end
+
+#if !TARGET_OS_IPHONE
+static _Atomic(BOOL) g_audioSawVisibleWindow;
+
+static BOOL bk_audio_has_visible_window(void) {
+    if (NSThread.isMainThread && NSApp) {
+        for (NSWindow *w in NSApp.windows) {
+            if (w.isVisible) {
+                g_audioSawVisibleWindow = YES;
+                return YES;
+            }
+        }
+        return g_audioSawVisibleWindow;
+    }
+    return g_audioSawVisibleWindow;
+}
+
+static double bk_audio_silent_elapsed(BKAudioPlayerSlot *slot, BOOL *outFinished) {
+    double dur = slot.player ? slot.player.duration : 0.0;
+    double dt = fmax(0.0, CACurrentMediaTime() - slot.silentAnchor);
+    double rate = (slot.silentRate > 0.0) ? slot.silentRate : 1.0;
+    double pos = slot.silentBase + dt * rate;
+    if (dur > 0.0 && pos >= dur) {
+        if (slot.player && slot.player.numberOfLoops < 0) {
+            pos = fmod(pos, dur);
+        } else {
+            pos = dur;
+            if (outFinished) *outFinished = YES;
+        }
+    }
+    return pos;
+}
+#endif
 
 @implementation BKAudioPlayerSlot
 - (void)resetDelegate {
@@ -317,7 +356,7 @@ uint32_t bk_audio_open_file(const uint8_t *path, size_t path_len) {
 #if TARGET_OS_IPHONE
         bk_ios_observe_audio_session();
 #else
-        [ap prepareToPlay];
+        if (bk_audio_has_visible_window()) [ap prepareToPlay];
 #endif
 
         BKAudioPlayerSlot *slot = [[BKAudioPlayerSlot alloc] init];
@@ -347,10 +386,22 @@ static void bk_audio_start(BKAudioPlayerSlot *slot, uint32_t halts, uint32_t end
         slot.starting = NO;
 #if TARGET_OS_IPHONE
         if (ends != g_iosSessionEnds) return; // `play` would activate a session that was given up meanwhile
+        if (!ready || ![player play]) failed = slot.playback;
 #else
         (void)ends;
+        slot.silentPlaying = NO;
+        if (!ready) {
+            failed = slot.playback;
+        } else if (!bk_audio_has_visible_window()) {
+            // Windowless tests (blood test / CI) never touch CoreAudio output or hang on virtual/unavailable audio devices.
+            slot.silentPlaying = YES;
+            slot.silentBase = player.currentTime;
+            slot.silentAnchor = CACurrentMediaTime();
+            slot.silentRate = (player.rate > 0.0f) ? (double)player.rate : 1.0;
+        } else if (![player play]) {
+            failed = slot.playback;
+        }
 #endif
-        if (!ready || ![player play]) failed = slot.playback;
     }
     [failed audioPlayerDidFinishPlaying:player successfully:NO];
 }
@@ -399,6 +450,15 @@ void bk_audio_pause(uint32_t player_id) {
         if (!slot || !slot.player) return;
         slot.halts++;
         slot.starting = NO;
+#if !TARGET_OS_IPHONE
+        if (slot.silentPlaying) {
+            double pos = bk_audio_silent_elapsed(slot, NULL);
+            slot.silentPlaying = NO;
+            slot.player.currentTime = pos;
+            return;
+        }
+        if (!bk_audio_has_visible_window()) return;
+#endif
         [slot.player pause];
     } }
 }
@@ -409,6 +469,14 @@ void bk_audio_stop(uint32_t player_id) {
         if (!slot || !slot.player) return;
         slot.halts++;
         slot.starting = NO;
+#if !TARGET_OS_IPHONE
+        slot.silentPlaying = NO;
+        slot.player.delegate = nil;
+        if (!slot.playback.failed) slot.playback = nil;
+        if (bk_audio_has_visible_window()) [slot.player stop];
+        slot.player.currentTime = 0.0;
+        return;
+#endif
         slot.player.delegate = nil;
         if (!slot.playback.failed) slot.playback = nil;
         [slot.player stop];
@@ -421,9 +489,16 @@ void bk_audio_close(uint32_t player_id) {
         NSNumber *key = @(player_id);
         BKAudioPlayerSlot *slot = g_audioSlots[key];
         if (!slot) return;
+#if !TARGET_OS_IPHONE
+        slot.silentPlaying = NO;
+#endif
         if (slot.player) {
             slot.player.delegate = nil;
+#if !TARGET_OS_IPHONE
+            if (bk_audio_has_visible_window()) [slot.player stop];
+#else
             [slot.player stop];
+#endif
             slot.player = nil;
         }
         [g_audioSlots removeObjectForKey:key];
@@ -439,6 +514,12 @@ void bk_audio_seek(uint32_t player_id, double time_s) {
         // EOF or a decode error may already be waiting on the main queue for the old position.
         if (!slot.playback.failed) [slot resetDelegate];
         slot.player.currentTime = clamped;
+#if !TARGET_OS_IPHONE
+        if (slot.silentPlaying) {
+            slot.silentBase = clamped;
+            slot.silentAnchor = CACurrentMediaTime();
+        }
+#endif
     } }
 }
 
@@ -454,8 +535,16 @@ void bk_audio_set_rate(uint32_t player_id, float rate) {
     @autoreleasepool { BK_AUDIO_LOCK {
         BKAudioPlayerSlot *slot = g_audioSlots[@(player_id)];
         if (!slot || !slot.player) return;
+        float clamped = fmaxf(0.5f, fminf(2.0f, rate));
+#if !TARGET_OS_IPHONE
+        if (slot.silentPlaying) {
+            slot.silentBase = bk_audio_silent_elapsed(slot, NULL);
+            slot.silentAnchor = CACurrentMediaTime();
+            slot.silentRate = (double)clamped;
+        }
+#endif
         slot.player.enableRate = YES;
-        slot.player.rate = fmaxf(0.5f, fminf(2.0f, rate));
+        slot.player.rate = clamped;
     } }
 }
 
@@ -476,6 +565,21 @@ uint32_t bk_audio_status(uint32_t player_id, double *out_elapsed, double *out_du
             if (out_duration) *out_duration = 0.0;
             return 0u;
         }
+#if !TARGET_OS_IPHONE
+        if (slot.silentPlaying) {
+            BOOL done = NO;
+            double pos = bk_audio_silent_elapsed(slot, &done);
+            if (out_elapsed) *out_elapsed = pos;
+            if (out_duration) *out_duration = slot.player.duration;
+            if (done) {
+                slot.silentPlaying = NO;
+                slot.player.currentTime = pos;
+                slot.playback.finished = YES;
+                return BK_AUDIO_STATUS_VALID | BK_AUDIO_STATUS_FINISHED;
+            }
+            return BK_AUDIO_STATUS_VALID | BK_AUDIO_STATUS_PLAYING;
+        }
+#endif
         if (out_elapsed) *out_elapsed = slot.player.currentTime;
         if (out_duration) *out_duration = slot.player.duration;
         uint32_t flags = BK_AUDIO_STATUS_VALID;

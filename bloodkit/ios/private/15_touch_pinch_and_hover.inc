@@ -3,6 +3,9 @@
 // Multi-Touch, Pinch & Hover Routing
 // ----------------------------------------------------------------------------
 
+/// How far a finger may stray from where it came down and still tap. The row under it stays grey for exactly as long.
+static const CGFloat BKTouchSlop = 14.0;
+
 - (int)findTouchIndex:(UITouch *)touch {
     void *ptr = (__bridge void *)touch;
     for (int i = 0; i < _touchCount; i++) {
@@ -241,7 +244,7 @@
     }
     // Time for the app to answer the tap: when it pushes a page, the row stays grey under it. The page is there after some
     // 100 ms. A grey that has begun to go by then comes back with a jump.
-    [UIView animateWithDuration:0.25 delay:0.12 options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionAllowUserInteraction animations:^{
+    [UIView animateWithDuration:0.15 delay:0.12 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction animations:^{
         self->_rowPress.alpha = 0.0;
     } completion:^(BOOL finished) {
         if (finished && self->_rowPressTurn == turn) [self endRowPress:NO];
@@ -357,7 +360,7 @@
             if (isPrimary) {
                 CGFloat ddx = pt.x - _touches[idx].down_pt.x;
                 CGFloat ddy = pt.y - _touches[idx].down_pt.y;
-                if (ddx * ddx + ddy * ddy > 100.0) {
+                if (ddx * ddx + ddy * ddy > BKTouchSlop * BKTouchSlop) {
                     [self endRowPress:NO];
                 }
                 BkEvent mev = {0};
@@ -402,7 +405,7 @@
         if (isPrimary) {
             CGFloat dx = pt.x - downPt.x;
             CGFloat dy = pt.y - downPt.y;
-            if (dx * dx + dy * dy <= 196.0) {
+            if (dx * dx + dy * dy <= BKTouchSlop * BKTouchSlop) {
                 _pendingTapPt = pt;
                 _hasPendingTap = YES;
                 [self endRowPress:YES];

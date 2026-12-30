@@ -124,7 +124,7 @@ static NSUInteger bk_foreground_canvases;
 
 /// The screen is a frame ahead of the page while it grows, so what is behind it has the colour of the page.
 - (void)showPageColorOf:(const BkUIInstance *)u frame:(const BkFrameHeader *)hdr {
-    if (!_liveResize) return;
+    if (!_liveResize || !self.opaque) return;
     float s = fmaxf(1.0f, hdr->backing_scale);
     if (u->params0.z >= 0.5f || u->params0.x > 0.5f || u->rect.x > 1.0f || u->rect.y > 1.0f || u->fill_color.w * u->params0.w < 0.99f ||
         u->rect.z < hdr->width_pt * s - 1.5f || u->rect.w < hdr->height_pt * s - 1.5f) return;
@@ -559,6 +559,7 @@ static UIEdgeInsets bk_first_page_insets(UIEdgeInsets window, BOOL landscape, BO
     if ([self listStartsAtBar]) fl |= BK_SURFACE_TOP_FLUSH;
     for (BKIOSHostedScrollEntry *e in _hostedScrolls.allValues) if (e.refreshControl.isRefreshing) fl |= BK_SURFACE_SPINNER;
     if (_rowPress.superview) fl |= BK_SURFACE_ROW_PRESS;
+    if (_isSubSurface && !self.opaque) fl |= BK_SURFACE_CLEAR;
     outInfo->flags = fl;
     outInfo->selected_detent = detent;
 

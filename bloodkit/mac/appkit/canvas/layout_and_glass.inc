@@ -152,6 +152,12 @@
     [self bkSyncGeometryWithWindow];
 }
 
+/// The glass behind the whole window says which settings it was made under. Those of the regions say it on their entry.
+static const char kGlassPrefs = 0;
+static BOOL bk_glass_is_stale(NSView *full, uint32_t prefs) {
+    return full && [(NSNumber *)objc_getAssociatedObject(full, &kGlassPrefs) unsignedIntValue] != prefs;
+}
+
 // Behind-Window Desktop Glass & Per-Region NSGlassEffectView Pool
 - (void)setBehindWindowMode:(uint32_t)mode {
     _behindMode = mode;
@@ -163,11 +169,17 @@
         win.backgroundColor = transparent ? [NSColor clearColor] : [NSColor windowBackgroundColor];
     }
     if (mode == BK_BACKDROP_SYSTEM_DESKTOP_GLASS) {
+        uint32_t prefs = bk_glass_prefs();
+        if (bk_glass_is_stale(_fullBehindGlassView, prefs)) {
+            [_fullBehindGlassView removeFromSuperview];
+            _fullBehindGlassView = nil;
+        }
         if (!_fullBehindGlassView) {
-            _fullBehindGlassView = bk_make_glass_subview(0);
+            _fullBehindGlassView = bk_make_glass_subview_with_prefs(0, prefs);
+            objc_setAssociatedObject(_fullBehindGlassView, &kGlassPrefs, @(prefs), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             _fullBehindGlassView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
             _fullBehindGlassView.frame = self.bounds;
-            [self.materialHost addSubview:_fullBehindGlassView];
+            [self.materialHost addSubview:_fullBehindGlassView positioned:NSWindowBelow relativeTo:nil];
         }
         _fullBehindGlassView.hidden = NO;
         _fullBehindGlassView.alphaValue = 1.0;
@@ -179,8 +191,15 @@
 }
 
 - (void)syncGlassRegions:(const BkGlassRegion *)regions count:(size_t)count {
-    for (BKGlassPoolEntry *e in _glassPool) {
+    // Turning on Reduce Transparency or Increase Contrast sends a frame, and that frame gets views of the right kind
+    uint32_t prefs = _glassPool.count > 0 || count > 0 || _fullBehindGlassView ? bk_glass_prefs() : 0u;
+    if (_behindMode == BK_BACKDROP_SYSTEM_DESKTOP_GLASS && bk_glass_is_stale(_fullBehindGlassView, prefs)) [self setBehindWindowMode:_behindMode];
+    for (NSUInteger i = _glassPool.count; i-- > 0;) {
+        BKGlassPoolEntry *e = _glassPool[i];
         e.usedThisFrame = NO;
+        if (e.prefs == prefs) continue;
+        [e.view removeFromSuperview];
+        [_glassPool removeObjectAtIndex:i];
     }
     BOOL anyActive = (count > 0);
     if (anyActive || _behindMode != BK_BACKDROP_OPAQUE) {
@@ -204,7 +223,8 @@
             found = [[BKGlassPoolEntry alloc] init];
             found.regionId = r->id;
             found.style = r->style;
-            found.view = bk_make_glass_subview(r->style);
+            found.prefs = prefs;
+            found.view = bk_make_glass_subview_with_prefs(r->style, prefs);
             found.lastFrame = CGRectZero;
             found.lastRadius = -1.0f;
             found.lastAlpha = 0.0f;

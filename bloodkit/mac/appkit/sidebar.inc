@@ -38,7 +38,7 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
 #include "sidebar_views.inc"
 
 @interface BKMacSourceListCellView : NSTableCellView
-@property (nonatomic, strong) NSTextField *badgeField;
+@property (nonatomic, strong) BKMacSidebarBadge *badgeField;
 @property (nonatomic, strong) NSLayoutConstraint *textLeadingWithIcon;
 @property (nonatomic, strong) NSLayoutConstraint *textLeadingNoIcon;
 @property (nonatomic, strong) NSLayoutConstraint *textTrailingToBadge;
@@ -127,7 +127,10 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
 - (NSMenu *)menuForEvent:(NSEvent *)event {
     if (self.bkManager) {
         NSMenu *m = [self.bkManager menuForOutlineEvent:event];
-        if (m) return m;
+        if (m) {
+            self.menu = m; // AppKit puts its ring around the row for a menu of its own only
+            return [super menuForEvent:event] ?: m;
+        }
     }
     return [super menuForEvent:event];
 }
@@ -155,7 +158,7 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
 - (void)springLoadingHighlightChanged:(id<NSDraggingInfo>)info { (void)info; } // the outline view already marks the row
 @end
 
-@interface BKMacHostedSidebarManager () <NSDraggingSource>
+@interface BKMacHostedSidebarManager () <NSDraggingSource, NSMenuDelegate>
 @end
 
 @implementation BKMacHostedSidebarManager {
@@ -219,6 +222,10 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
     NSPoint _grab;
     __weak NSDraggingSession *_session;
     NSMutableArray<NSArray<NSNumber *> *> *_moves; // item, kind, target and index of each, for the app to read
+
+    NSMapTable<id, NSMutableArray<BKMacSidebarNode *> *> *_shown; // the list as it was before a drop, see `rowsShown`
+    BOOL _rowsStale;               // the outline view has begun anew, and has to be given all rows
+    uint32_t _contextId;           // the row or card whose menu is open
 }
 
 - (instancetype)initWithHandle:(uint64_t)handle canvas:(BKCanvasView *)canvas {
@@ -259,6 +266,8 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
 - (void)shutdown {
     _active = NO;
     _dragged = nil;
+    _shown = nil;
+    _contextId = 0u;
     [_footer removeFromSuperview];
     _footer = nil;
     _footerBottom = nil;
@@ -441,6 +450,7 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
     _outlineView.dataSource = self;
     _outlineView.delegate = self;
     _suppressSelection = _suppressExpand = NO;
+    _rowsStale = YES;
     _outlineView.floatsGroupRows = !moves; // a heading that floats would lie over the places to drop on
     [_outlineView unregisterDraggedTypes]; // new types would only be added
     [_outlineView registerForDraggedTypes:moves ? @[NSPasteboardTypeFileURL, BKSidebarItemType] : @[NSPasteboardTypeFileURL]];
@@ -456,6 +466,144 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
     [self openRows:_roots];
     _suppressExpand = NO;
     _suppressSelection = NO;
+    _rowsStale = NO;
+}
+
+/// The rows as the outline view has them now: the children of each open row, and those of the list itself under NSNull.
+- (NSMapTable<id, NSMutableArray<BKMacSidebarNode *> *> *)rowsShown {
+    NSMapTable *out = [NSMapTable strongToStrongObjectsMapTable];
+    [self noteRows:_roots of:nil in:out];
+    return out;
+}
+- (void)noteRows:(NSArray<BKMacSidebarNode *> *)list of:(BKMacSidebarNode *)parent in:(NSMapTable *)out {
+    [out setObject:[list mutableCopy] forKey:parent ?: (id)NSNull.null];
+    for (BKMacSidebarNode *n in list) if ([_outlineView isItemExpanded:n]) [self noteRows:n.children of:n in:out];
+}
+
+/// NO when a row is there twice, as two of the app's have the same id.
+static BOOL bk_sidebar_note_parents(NSArray<BKMacSidebarNode *> *list, id parent, NSMapTable *out) {
+    for (BKMacSidebarNode *n in list) {
+        if ([out objectForKey:n]) return NO;
+        [out setObject:parent forKey:n];
+        if (!bk_sidebar_note_parents(n.children, n, out)) return NO;
+    }
+    return YES;
+}
+
+/// Whether the outline view shows `list` from `row` on, and nothing else in between.
+- (BOOL)shows:(NSArray<BKMacSidebarNode *> *)list from:(NSInteger *)row {
+    for (BKMacSidebarNode *n in list) {
+        if ([_outlineView itemAtRow:(*row)++] != n) return NO;
+        if ([_outlineView isItemExpanded:n] && ![self shows:n.children from:row]) return NO;
+    }
+    return YES;
+}
+
+/// Shows `_roots` where `old` was: rows that stay slide to their places, the others come and go. `anew` are those of `old` that
+/// can't stay, as they are another kind of row now.
+- (void)showRowsFrom:(NSMapTable<id, NSMutableArray<BKMacSidebarNode *> *> *)old anew:(NSSet<BKMacSidebarNode *> *)anew animated:(BOOL)animated {
+    id top = NSNull.null;
+    NSMapTable<BKMacSidebarNode *, id> *was = [NSMapTable strongToStrongObjectsMapTable], *is = [NSMapTable strongToStrongObjectsMapTable];
+    BOOL clear = old && !_rowsStale && _outlineView.numberOfRows > 0 && bk_sidebar_note_parents(_roots, top, is);
+    for (id parent in old) {
+        for (BKMacSidebarNode *n in [old objectForKey:parent]) {
+            clear = clear && ![was objectForKey:n];
+            [was setObject:parent forKey:n];
+        }
+    }
+    if (!clear) {
+        [self showAllRows];
+        return;
+    }
+
+    // A row stays when all above it stay, where it was and where it goes, and it goes to an open one. Any other row leaves,
+    // with what is in it, and comes again.
+    NSMapTable<BKMacSidebarNode *, NSNumber *> *known = [NSMapTable strongToStrongObjectsMapTable];
+    __block __weak BOOL (^weakStays)(id);
+    BOOL (^stays)(id) = ^BOOL(id n) {
+        if (n == top) return YES;
+        NSNumber *k = [known objectForKey:n];
+        if (k) return k.boolValue;
+        [known setObject:@NO forKey:n]; // two that change places in each other
+        id from = [was objectForKey:n], to = [is objectForKey:n];
+        BOOL yes = from && to && ![anew containsObject:n] && [old objectForKey:to] && weakStays(from) && weakStays(to);
+        [known setObject:@(yes) forKey:n];
+        return yes;
+    };
+    weakStays = stays;
+    NSUInteger kept = 0u;
+    NSMapTable<BKMacSidebarNode *, NSNumber *> *opens = [NSMapTable strongToStrongObjectsMapTable];
+    for (BKMacSidebarNode *n in was) {
+        if (!stays(n)) continue;
+        kept++;
+        [opens setObject:@([_outlineView isExpandable:n]) forKey:n];
+    }
+    // Another list altogether is simply there
+    animated = animated && kept * 2u >= MAX(was.count, is.count);
+
+    _suppressSelection = _suppressExpand = YES;
+    NSTableViewAnimationOptions fade = animated && !bk_reduce_motion_enabled() ? NSTableViewAnimationEffectFade : NSTableViewAnimationEffectNone;
+    [self changeRows:animated by:^{
+        [self takeOut:old of:top but:stays with:fade];
+        [self putIn:self->_roots of:top now:old was:was but:stays with:fade];
+        [self fitGrid];
+    }];
+    for (BKMacSidebarNode *n in opens) {
+        if ([opens objectForKey:n].boolValue != [self outlineView:_outlineView isItemExpandable:n]) [_outlineView reloadItem:n];
+    }
+    [self slideFolders:_roots animated:animated];
+    _suppressSelection = _suppressExpand = NO;
+    NSInteger rows = 0;
+    if (![self shows:_roots from:&rows] || rows != _outlineView.numberOfRows) [self showAllRows];
+    else [self refreshVisibleRows];
+}
+
+- (void)takeOut:(NSMapTable<id, NSMutableArray<BKMacSidebarNode *> *> *)now of:(id)parent but:(BOOL (^)(id))stays with:(NSTableViewAnimationOptions)fade {
+    NSMutableArray<BKMacSidebarNode *> *list = [now objectForKey:parent];
+    for (NSUInteger i = list.count; i-- > 0u;) {
+        BKMacSidebarNode *n = list[i];
+        if (stays(n)) {
+            [self takeOut:now of:n but:stays with:fade];
+            continue;
+        }
+        [list removeObjectAtIndex:i];
+        [_outlineView removeItemsAtIndexes:[NSIndexSet indexSetWithIndex:i] inParent:parent == NSNull.null ? nil : parent withAnimation:fade];
+    }
+}
+
+/// Only rows that stay are left in `now`. From the top each is brought to its place, and new ones go in between.
+- (void)putIn:(NSArray<BKMacSidebarNode *> *)list of:(id)parent now:(NSMapTable<id, NSMutableArray<BKMacSidebarNode *> *> *)now
+          was:(NSMapTable<BKMacSidebarNode *, id> *)was but:(BOOL (^)(id))stays with:(NSTableViewAnimationOptions)fade {
+    NSMutableArray<BKMacSidebarNode *> *here = [now objectForKey:parent];
+    if (!here) return;
+    id to = parent == NSNull.null ? nil : parent;
+    for (NSUInteger i = 0u; i < list.count; i++) {
+        BKMacSidebarNode *n = list[i];
+        if (!stays(n)) {
+            [here insertObject:n atIndex:i];
+            [_outlineView insertItemsAtIndexes:[NSIndexSet indexSetWithIndex:i] inParent:to withAnimation:fade];
+            continue;
+        }
+        id up = [was objectForKey:n];
+        NSMutableArray<BKMacSidebarNode *> *from = [now objectForKey:up];
+        NSUInteger at = [from indexOfObjectIdenticalTo:n];
+        if (from != here || at != i) {
+            [from removeObjectAtIndex:at];
+            [here insertObject:n atIndex:i];
+            [_outlineView moveItemAtIndex:(NSInteger)at inParent:up == NSNull.null ? nil : up toIndex:(NSInteger)i inParent:to];
+        }
+        [self putIn:n.children of:n now:now was:was but:stays with:fade];
+    }
+}
+
+- (void)refreshVisibleRows {
+    NSRange seen = [_outlineView rowsInRect:_outlineView.visibleRect];
+    for (NSUInteger r = seen.location; r < NSMaxRange(seen); r++) {
+        id item = [_outlineView itemAtRow:(NSInteger)r];
+        if (![item isKindOfClass:[BKMacSidebarNode class]]) continue;
+        NSView *v = [_outlineView viewAtColumn:0 row:(NSInteger)r makeIfNecessary:NO];
+        if ([v isKindOfClass:[BKMacSourceListCellView class]]) [self configureCellView:(BKMacSourceListCellView *)v forNode:item];
+    }
 }
 
 - (void)openRows:(NSArray<BKMacSidebarNode *> *)list {
@@ -471,18 +619,22 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
     }
 }
 
-/// Opens and closes folders as the app has them, sliding.
-- (void)slideFolders:(NSArray<BKMacSidebarNode *> *)list {
+/// Opens and closes headings and folders as they should be. YES when one was not.
+- (BOOL)slideFolders:(NSArray<BKMacSidebarNode *> *)list animated:(BOOL)animated {
+    BOOL any = NO, slides = animated && !bk_reduce_motion_enabled() && _outlineView.window != nil;
     for (BKMacSidebarNode *n in list) {
-        if (bk_sidebar_is_folder(n) && n.children.count > 0u && [_outlineView isItemExpanded:n] != n.expanded) {
-            _suppressExpand = _suppressSelection = YES;
-            NSOutlineView *ov = bk_reduce_motion_enabled() ? _outlineView : _outlineView.animator;
-            if (n.expanded) [ov expandItem:n]; else [ov collapseItem:n];
-            _suppressExpand = _suppressSelection = NO;
-            [self applySelectionId:_liveSelectedId];
+        BOOL section = n.kind == BK_MSBL_ITEM_SECTION, open = n.expanded || (section && !n.collapsible);
+        if ((section || bk_sidebar_is_folder(n)) && [self outlineView:_outlineView isItemExpandable:n] && [_outlineView isItemExpanded:n] != open) {
+            any = YES;
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+                bk_sidebar_pace(ctx, slides);
+                NSOutlineView *ov = slides ? self->_outlineView.animator : self->_outlineView;
+                if (open) [ov expandItem:n]; else [ov collapseItem:n];
+            }];
         }
-        [self slideFolders:n.children];
+        if ([self slideFolders:n.children animated:animated]) any = YES;
     }
+    return any;
 }
 
 static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSNumber *> *out) {
@@ -516,6 +668,7 @@ static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSN
         cell.textField.stringValue = node.label ?: @"";
     }
     cell.textField.textColor = node.disabled ? [NSColor tertiaryLabelColor] : [NSColor labelColor];
+    cell.badgeField.textColor = node.disabled ? [NSColor tertiaryLabelColor] : [NSColor secondaryLabelColor];
     NSInteger row = [_outlineView rowForItem:node];
     [cell bkSetSelected:row >= 0 && [_outlineView isRowSelected:row]];
 
@@ -552,7 +705,7 @@ static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSN
         if (dot) {
             NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:9.0 weight:NSFontWeightRegular];
             cell.imageView.image = [dot imageWithSymbolConfiguration:cfg] ?: dot;
-            cell.imageView.contentTintColor = node.hasTint ? node.tintColor : [NSColor controlAccentColor];
+            cell.imageView.contentTintColor = bk_sidebar_icon_ink(node, NO);
             hasIcon = YES;
         }
     } else if (node.picture) {
@@ -677,6 +830,9 @@ static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSN
     BOOL keepFocus = (cfg->flags & BK_MSBL_KEEP_FOCUS) != 0u;
     if (_outlineView.refusesFirstResponder != keepFocus) _outlineView.refusesFirstResponder = keepFocus;
 
+    NSMapTable *shown = _rowsStale || _outlineView.numberOfRows == 0 ? nil : [self rowsShown];
+    NSMutableSet<BKMacSidebarNode *> *recast = [NSMutableSet set];
+
     // Build incoming structural order to detect structure-unchanged fast path
     NSMutableArray<NSNumber *> *oldOrder = [NSMutableArray arrayWithCapacity:_byId.count];
     if (_pinsNode) [_roots removeObjectIdenticalTo:_pinsNode];
@@ -698,6 +854,7 @@ static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSN
         if (!existing || node.parentId != d->parent_id || node.kind != d->kind || (node.flags & shape) != (d->flags & shape)) {
             structureMatches = NO;
         }
+        if (existing && node.kind != d->kind) [recast addObject:node];
         node.flags = d->flags;
         node.itemId = d->item_id;
         node.parentId = d->parent_id;
@@ -768,25 +925,20 @@ static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSN
 
     _roots = newRoots;
     _cards = newCards;
-    [_grid setNodes:_cards];
+    [_grid setNodes:_cards animated:YES];
     [self placePinsNode];
     _byId = newById;
     _pictures = pictures;
 
-    if (structureMatches && _outlineView.numberOfRows > 0) {
+    if (structureMatches && !_rowsStale && _outlineView.numberOfRows > 0) {
         // Structure unchanged: update visible cells in place without disturbing scroll, hover, or animations!
-        NSRange visRows = [_outlineView rowsInRect:_outlineView.visibleRect];
-        for (NSUInteger r = visRows.location; r < NSMaxRange(visRows); r++) {
-            id item = [_outlineView itemAtRow:(NSInteger)r];
-            if (![item isKindOfClass:[BKMacSidebarNode class]]) continue;
-            NSView *v = [_outlineView viewAtColumn:0 row:(NSInteger)r makeIfNecessary:NO];
-            if ([v isKindOfClass:[BKMacSourceListCellView class]]) {
-                [self configureCellView:(BKMacSourceListCellView *)v forNode:(BKMacSidebarNode *)item];
-            }
-        }
-        [self slideFolders:_roots];
+        [self refreshVisibleRows];
+        _suppressExpand = _suppressSelection = YES;
+        BOOL slid = [self slideFolders:_roots animated:YES];
+        _suppressExpand = _suppressSelection = NO;
+        if (slid) [self applySelectionId:_liveSelectedId];
     } else {
-        [self showAllRows];
+        [self showRowsFrom:shown anew:recast animated:YES];
     }
 
     BOOL hasSel = (cfg->flags & BK_MSBL_HAS_SELECTION) != 0u;
@@ -880,6 +1032,8 @@ static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSN
 
     NSMenu *root = [[NSMenu alloc] initWithTitle:node.label ?: @""];
     root.autoenablesItems = NO;
+    root.identifier = @(node.itemId).stringValue;
+    root.delegate = self;
     NSMutableArray<NSMenu *> *stack = [NSMutableArray arrayWithObject:root];
     for (BKMacSidebarMenuEntry *me in node.menuItems) {
         if (me.flags & 64u) {
@@ -919,6 +1073,17 @@ static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSN
         [cur addItem:mi];
     }
     return root;
+}
+
+/// What a menu is of has a ring for as long as the menu is open. AppKit draws the one of a row, see `menuForEvent:`.
+- (void)menuWillOpen:(NSMenu *)menu { [self setContextId:(uint32_t)menu.identifier.longLongValue]; }
+- (void)menuDidClose:(NSMenu *)menu {
+    if (_contextId == (uint32_t)menu.identifier.longLongValue) [self setContextId:0u];
+    if (_outlineView.menu == menu) _outlineView.menu = nil;
+}
+- (void)setContextId:(uint32_t)itemId {
+    _contextId = itemId;
+    for (BKMacSidebarCardView *c in _grid.cards) c.asked = itemId != 0u && c.node.itemId == itemId;
 }
 
 // --- NSOutlineViewDataSource ---
@@ -1122,6 +1287,7 @@ static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSN
             NSTextField *tf = [NSTextField labelWithString:@""];
             tf.translatesAutoresizingMaskIntoConstraints = NO;
             tf.lineBreakMode = NSLineBreakByTruncatingTail;
+            tf.allowsExpansionToolTips = YES;
             tf.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold];
             tf.textColor = [NSColor secondaryLabelColor];
             NSAccessibilityRole headingRole = @"AXHeading";
@@ -1161,19 +1327,15 @@ static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSN
         NSTextField *tf = [NSTextField labelWithString:@""];
         tf.translatesAutoresizingMaskIntoConstraints = NO;
         tf.lineBreakMode = NSLineBreakByTruncatingTail;
+        tf.allowsExpansionToolTips = YES;
         tf.maximumNumberOfLines = 1;
         [tf setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         [cell addSubview:tf];
         cell.textField = tf;
 
-        NSTextField *bf = [NSTextField labelWithString:@""];
-        bf.translatesAutoresizingMaskIntoConstraints = NO;
-        bf.alignment = NSTextAlignmentRight;
-        bf.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+        BKMacSidebarBadge *bf = [BKMacSidebarBadge badgeWithFont:BKSidebarBadgeFont];
         bf.textColor = [NSColor secondaryLabelColor];
         bf.hidden = YES;
-        [bf setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [bf setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
         [cell addSubview:bf];
         cell.badgeField = bf;
 

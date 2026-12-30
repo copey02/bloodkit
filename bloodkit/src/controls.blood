@@ -103,6 +103,12 @@ priv fn acc_bg(ctx: RenderContext, pressed: bool, disabled: bool) -> Color {
     else { ctx.palette.accent }
 }
 
+/// A filled button's colour and ink. A press moves the fill away from the ink, so its label reads just as well.
+priv fn button_pair(ctx: RenderContext, fill: Color, ink: Color, pressed: bool, disabled: bool) -> (Color, Color) {
+    if disabled { return (color_with_alpha(fill, 0.52), color_with_alpha(ink, 0.62)) }
+    (if pressed { shift_oklab_lightness(fill, if ink.r > 0.5 { -0.07 } else { 0.05 }) } else { fill }, ink)
+}
+
 priv fn lbl_col(ctx: RenderContext, disabled: bool) -> Color {
     if disabled {
         if ctx.is_light_mode { Color.rgba(0.0, 0.0, 0.0, 0.30) } else { Color.rgba(1.0, 1.0, 1.0, 0.34) }
@@ -111,9 +117,19 @@ priv fn lbl_col(ctx: RenderContext, disabled: bool) -> Color {
     }
 }
 
+/// What is drawn on a coloured tile or a small filled button: white as in Apple's own, or black where white can't be made out.
+priv fn ctx_fill_ink(ctx: RenderContext, fill: Color) -> Color {
+    mac_readable_ink(Color.white(0.98), color_over(fill, ctx.palette.canvas_bg), if ctx.prefs.increase_contrast != 0u32 { 4.5 } else { 3.0 })
+}
+
+/// The ring around what the keyboard is on, 1 pt off its edge. It is black or white and never the accent, which would not
+/// stand out from a control filled with it.
 priv fn draw_focus(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32) {
-    let ring = Rect.new(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0)
-    ctx_add_rect(mut ctx, layer, ring, Color.clear(), radius + 3.0, 3.0, ctx.palette.focus_ring)
+    let hc = ctx.prefs.increase_contrast != 0u32
+    let w: f32 = if hc { 4.0 } else { 3.0 }
+    let ink = if ctx.is_light_mode { Color.black(if hc { 1.0 } else { 0.85 }) } else { Color.white(if hc { 1.0 } else { 0.90 }) }
+    let out = w + 1.0
+    ctx_add_rect(mut ctx, layer, Rect.new(r.x - out, r.y - out, r.w + out * 2.0, r.h + out * 2.0), Color.clear(), radius + out, w, ink)
 }
 
 // ----------------------------------------------------------------------------
@@ -224,15 +240,16 @@ pub fn mac_push_button_a11y(
 
     match style_kind {
         .Prominent => {
-            ctx_add_rect(mut ctx, layer, r, acc_bg(ctx, pressed, disabled), radius, hc_w(ctx), hc_col(ctx))
-            text_col = Color.rgba(1.0, 1.0, 1.0, if disabled { 0.62 } else { 0.98 })
+            let (fill, ink) = button_pair(ctx, ctx.palette.accent_fill, ctx.palette.accent_fill_ink, pressed, disabled)
+            ctx_add_rect(mut ctx, layer, r, fill, radius, hc_w(ctx), hc_col(ctx))
+            text_col = ink
             weight = 500u32
         }
         .Destructive => {
-            let base = ctx.palette.destructive
-            let fill = if disabled { ctrl_bg(ctx, false, true) } else if pressed { shift_oklab_lightness(base, -0.07) } else { base }
-            ctx_add_rect(mut ctx, layer, r, fill, radius, hc_w(ctx), hc_col(ctx))
-            text_col = if disabled { lbl_col(ctx, true) } else { Color.rgba(1.0, 1.0, 1.0, 0.98) }
+            let (base, on_base) = ui_filled_pair(ctx.palette.destructive, ctx.prefs.increase_contrast != 0u32)
+            let (fill, ink) = button_pair(ctx, base, on_base, pressed, false)
+            ctx_add_rect(mut ctx, layer, r, if disabled { ctrl_bg(ctx, false, true) } else { fill }, radius, hc_w(ctx), hc_col(ctx))
+            text_col = if disabled { lbl_col(ctx, true) } else { ink }
             weight = 500u32
         }
         .Glass => {
@@ -626,7 +643,7 @@ pub fn mac_segmented_control(
             ctx_add_rect(mut ctx, layer, div_r, ctx.palette.divider, 0.0, 0.0, Color.clear())
         }
 
-        let w: u32 = if is_sel { 600u32 } else { 400u32 }
+        let w: u32 = 500u32 // the same for all, or a label moves when it is chosen
         let tc = if is_sel { lbl_col(ctx, disabled) } else { ctx.palette.text_secondary }
         ctx_push_decorative(mut ctx)
         ctx_add_text_centered(mut ctx, layer, labels[i], sr, 12.5, w, false, tc, VIBRANCY_NONE)
@@ -702,7 +719,7 @@ pub fn mac_toolbar_segmented(
             ctx_add_rect(mut ctx, layer, sr, hcol, thumb_rad, 0.0, Color.clear())
         }
 
-        let w: u32 = if is_sel { 600u32 } else { 500u32 }
+        let w: u32 = 500u32
         let tc = if disabled {
             ctx.palette.text_tertiary
         } else if is_sel {
@@ -1129,8 +1146,8 @@ pub fn mac_popup_button_hosted_fitted(
     disabled: bool
 ) -> bool needs { BkHost } {
     if options.len() == 0u64 { return false }
-    let idx = if selected_idx < options.len() { selected_idx } else { 0u64 }
-    let ideal_w = mac_popup_button_intrinsic_width(mut ctx, options[idx])
+    let ideal_w: f32 = 0.0
+    for i in 0..options.len() { ideal_w = fmax_f32(ideal_w, mac_popup_button_intrinsic_width(mut ctx, options[i])) }
     let bw = if ideal_w < slot_r.w { ideal_w } else { slot_r.w }
     let bh: f32 = if slot_r.h >= 20.0 && slot_r.h <= 26.0 { slot_r.h } else { 24.0 }
     let bx = if right_align { slot_r.x + slot_r.w - bw } else { slot_r.x }
@@ -1205,8 +1222,15 @@ pub fn mac_popup_button_form_intrinsic_width(mut ctx: RenderContext, selected_la
     if w < 72.0 { 72.0 } else { w }
 }
 
-/// Label-fitted grouped-form companion to `mac_popup_button_hosted_form` (`24pt` tall, intrinsic width
-/// capped to `slot_r.w`, right- or left-aligned inside `slot_r`, matching SwiftUI `.formStyle(.grouped)`).
+/// The width a grouped form's pop-up button needs for the longest of its options. It keeps that whichever is chosen.
+pub fn mac_popup_button_form_options_width(mut ctx: RenderContext, options: [str]) -> f32 needs { BkHost } {
+    let w: f32 = 0.0
+    for i in 0..options.len() { w = fmax_f32(w, mac_popup_button_form_intrinsic_width(mut ctx, options[i])) }
+    w
+}
+
+/// Label-fitted grouped-form companion to `mac_popup_button_hosted_form` (`24pt` tall, as wide as its longest option but no
+/// wider than `slot_r.w`, right- or left-aligned inside `slot_r`, matching SwiftUI `.formStyle(.grouped)`).
 pub fn mac_popup_button_hosted_fitted_form(
     mut ctx: RenderContext,
     id: str,
@@ -1218,8 +1242,7 @@ pub fn mac_popup_button_hosted_fitted_form(
     disabled: bool
 ) -> bool needs { BkHost } {
     if options.len() == 0u64 { return false }
-    let idx = if selected_idx < options.len() { selected_idx } else { 0u64 }
-    let ideal_w = mac_popup_button_form_intrinsic_width(mut ctx, options[idx])
+    let ideal_w = mac_popup_button_form_options_width(mut ctx, options)
     let bw = if ideal_w < slot_r.w { ideal_w } else { slot_r.w }
     let bh: f32 = if slot_r.h >= 20.0 && slot_r.h <= 26.0 { slot_r.h } else { 24.0 }
     let bx = if right_align { slot_r.x + slot_r.w - bw } else { slot_r.x }
@@ -2072,7 +2095,7 @@ pub fn floating_tab_bar(
 
         let ink = if is_sel { glass_ink(ctx.is_light_mode) } else { glass_ink_secondary(ctx.is_light_mode) }
         let sym = if i < symbols.len() { symbols[i] } else { "" }
-        let lsz = ctx_measure_text(mut ctx, titles[i], 12.0, if is_sel { 600u32 } else { 500u32 }, false)
+        let lsz = ctx_measure_text(mut ctx, titles[i], 12.0, 500u32, false)
         let has_sym = sym.len() > 0u64
         let tot = (if has_sym { 17.0 } else { 0.0 }) + lsz.w
         let sx = sr.x + (sr.w - tot) * 0.5
@@ -2080,7 +2103,7 @@ pub fn floating_tab_bar(
         if has_sym {
             ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, sym, sx + 6.5, my, 11.5, 500u32, ink, vib)
         }
-        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, titles[i], sx + (if has_sym { 17.0 } else { 0.0 }), my - lsz.h * 0.5, 12.0, if is_sel { 600u32 } else { 500u32 }, false, ink, vib)
+        let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, titles[i], sx + (if has_sym { 17.0 } else { 0.0 }), my - lsz.h * 0.5, 12.0, 500u32, false, ink, vib)
 
         let hr = HitRegion.new(tid, sr, 60, AX_ROLE_TAB, titles[i])
         hr.selected = is_sel; hr.cursor = CURSOR_POINTER
@@ -2268,6 +2291,7 @@ pub fn mac_table_header_scrolled(
 
 /// The header of an inset table whose columns the user can arrange. `ids` are the numbers of the shown columns as the app
 /// declares them, which their hit regions keep wherever they stand. `dragged` is the place of one that is being moved, or -1.
+/// `aligns` has `TABLE_CELL_TRAILING` for each column that ends at its trailing edge.
 pub fn mac_table_header_arranged(
     mut ctx: RenderContext,
     id_prefix: str,
@@ -2278,9 +2302,10 @@ pub fn mac_table_header_arranged(
     sort_asc: bool,
     scroll_x: f32,
     ids: [u64],
-    dragged: i64
+    dragged: i64,
+    aligns: [u32] = []
 ) needs { BkHost } {
-    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, true, scroll_x, ids, dragged)
+    mac_table_header_styled(mut ctx, id_prefix, r, columns, widths, sort_col, sort_asc, true, scroll_x, ids, dragged, aligns)
 }
 
 /// AppKit draws an inset table's rows rounded and 10 pt inside the pane while the columns fit. Once they are wider than
@@ -2289,6 +2314,94 @@ pub fn mac_table_is_wide(widths: [f32], pane_w: f32) -> bool {
     let w: f32 = 0.0
     for i in 0..widths.len() { w = w + widths[i] }
     w + 20.0 > pane_w + 1.0
+}
+
+/// Where a table's column has its title and its cells (`UiColumnPlan.align`).
+pub const TABLE_CELL_LEADING: u32 = 0u32
+pub const TABLE_CELL_TRAILING: u32 = 1u32
+
+priv fn mac_table_is_trailing(aligns: [u32], i: u64) -> bool { i < aligns.len() && aligns[i] == TABLE_CELL_TRAILING }
+
+/// The space on both sides of a column's text.
+priv fn mac_table_cell_pad(col_w: f32) -> (f32, f32) {
+    if col_w >= 26.0 { (10.0, 8.0) } else { (4.0, 4.0) }
+}
+
+/// The corners of a table's row that is selected, striped or under the pointer, and of a list's.
+pub const MAC_TABLE_ROW_RADIUS: f32 = 6.0
+pub const MAC_LIST_ROW_RADIUS: f32 = 8.0
+
+/// The row above a selected one is selected too, or the one below it (`mac_row_selection`).
+pub const ROW_JOINS_ABOVE: u32 = 1u32
+pub const ROW_JOINS_BELOW: u32 = 2u32
+
+/// Fills a selected row. Selected rows next to each other are one shape: only its outer corners are round. `gap` is what a
+/// row leaves free above and below itself.
+priv fn mac_row_selection(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, joins: u32, gap: f32 = 0.0) {
+    let fill = ctx.palette.selection_row_bg
+    if joins == 0u32 || (radius <= 0.0 && gap <= 0.0) { ctx_add_rect(mut ctx, layer, r, fill, radius, 0.0, Color.clear()); return }
+    let up: f32 = if (joins & ROW_JOINS_ABOVE) != 0u32 { gap } else { 0.0 }
+    let down: f32 = if (joins & ROW_JOINS_BELOW) != 0u32 { gap } else { 0.0 }
+    let seen = Rect.new(r.x, r.y - up, r.w, r.h + up + down)
+    // The round corners that aren't to be seen are cut off
+    let more_up: f32 = if (joins & ROW_JOINS_ABOVE) != 0u32 { radius * 2.0 } else { 0.0 }
+    let more_down: f32 = if (joins & ROW_JOINS_BELOW) != 0u32 { radius * 2.0 } else { 0.0 }
+    ctx_push_clip(mut ctx, seen)
+    ctx_add_rect(mut ctx, layer, Rect.new(seen.x, seen.y - more_up, seen.w, seen.h + more_up + more_down), fill, radius, 0.0, Color.clear())
+    ctx_pop_clip(mut ctx)
+}
+
+/// The fill of every second row. Tiles lie above the page, where the row under the pointer is lit (`mac_row_hover`), so it
+/// lets that through: the same colour as a thin veil over the page's own.
+priv fn mac_row_stripe(ctx: RenderContext) -> Color {
+    let c = ctx.palette.alternating_row_bg
+    let bg = ctx.palette.canvas_bg
+    if c.a < 0.999 || bg.a < 0.999 { return c }
+    let a = if ctx.is_light_mode { fmax_f32(bg.r - c.r, fmax_f32(bg.g - c.g, bg.b - c.b)) } else { fmax_f32(c.r - bg.r, fmax_f32(c.g - bg.g, c.b - bg.b)) }
+    if a <= 0.002 || a >= 0.5 { return c }
+    Color.rgba(clamp01_f32((c.r - bg.r * (1.0 - a)) / a), clamp01_f32((c.g - bg.g * (1.0 - a)) / a), clamp01_f32((c.b - bg.b * (1.0 - a)) / a), a)
+}
+
+/// Lights the row under the pointer. Tiles never hold it: over tiles it is drawn on the page behind them, so the pointer can
+/// move across a list without any of them being drawn again.
+priv fn mac_row_hover(mut ctx: RenderContext, layer: u32, r: Rect, id: str, selected: bool, radius: f32) {
+    if selected || id.len() == 0u64 || ctx.hovered_id != id { return }
+    ctx_add_rect(mut ctx, layer, r, ctx.palette.surface_subtle, radius, 0.0, Color.clear())
+}
+
+/// Draws a table row's texts; the first column starts at `x`. Columns outside `from`..`to` are left out. Digits are all as
+/// wide as each other where that fits, so numbers line up below each other.
+priv fn mac_table_row_cells(
+    mut ctx: RenderContext, layer: u32, y: f32, h: f32, cells: [str], widths: [f32], aligns: [u32],
+    x: f32, from: f32, to: f32, col0_extra_l: f32, ink: Color
+) needs { BkHost } {
+    let cx = x
+    for i in 0..cells.len() {
+        let cw = if i < widths.len() { widths[i] } else { 120.0 }
+        let (pad_l, pad_r) = mac_table_cell_pad(cw)
+        if i == 0u64 { pad_l = pad_l + col0_extra_l }
+        let cell_w = if cw > pad_l + pad_r { cw - pad_l - pad_r } else { 0.0 }
+        if cell_w > 2.0 && cx + cw > from && cx < to && cells[i].len() > 0u64 {
+            let digits = ctx_value_font(cells[i])
+            let tx = cx + pad_l
+            let trails = mac_table_is_trailing(aligns, i)
+            if trails || digits == FONT_TABULAR {
+                let line = text_first_line(cells[i]) ?? cells[i].clone()
+                let w = ctx_measure_text_style(mut ctx, line, 13.0, 400u32, digits).w
+                if w > cell_w && digits == FONT_TABULAR {
+                    // Some digits are wider that way. Out of line is better than cut.
+                    let own = ctx_measure_text_style(mut ctx, line, 13.0, 400u32, FONT_PROPORTIONAL).w
+                    if own <= cell_w { digits = FONT_PROPORTIONAL; w = own }
+                }
+                if trails && w < cell_w { tx = cx + cw - pad_r - w }
+            }
+            ctx_push_clip(mut ctx, Rect.new(cx, y, cw, h))
+            // A point more, so that rounding never cuts a text that fits
+            let _ = ctx_add_text_truncated_style(mut ctx, layer, cells[i], tx, y + (h - 16.0) * 0.5, cx + cw - pad_r - tx + (if tx > cx + pad_l { 1.0 } else { 0.0 }), 13.0, 400u32, digits, ink, VIBRANCY_NONE)
+            ctx_pop_clip(mut ctx)
+        }
+        cx = cx + cw
+    }
 }
 
 priv fn mac_table_header_styled(
@@ -2302,7 +2415,8 @@ priv fn mac_table_header_styled(
     inset_style: bool,
     scroll_x: f32,
     ids: [u64],
-    dragged: i64
+    dragged: i64,
+    aligns: [u32] = []
 ) needs { BkHost } {
     let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
     // Match AppKit NSTableHeaderView / SwiftUI Table: same background as the table with a hairline bottom divider
@@ -2322,25 +2436,31 @@ priv fn mac_table_header_styled(
         let cid = "${id_prefix}_col_${if i < ids.len() { ids[i] } else { i }}"
         let hov = ctx.hovered_id == cid
         if hov || dragged == i.to_i64() {
-            ctx_add_rect(mut ctx, layer, cr, ctx.palette.surface_elevated, 0.0, 0.0, Color.clear())
+            ctx_add_rect(mut ctx, layer, rect_inset(cr, 2.0, 3.0), ctx.palette.surface_subtle, 5.0, 0.0, Color.clear())
         }
         let is_sort = sort_col == i.to_i64()
         let show_chev = is_sort && cw >= 24.0
         let sort_pad: f32 = if show_chev { 16.0 } else { 0.0 }
-        let pad_l: f32 = if cw >= 26.0 { 10.0 } else { 4.0 }
-        let pad_r: f32 = if cw >= 26.0 { 8.0 } else { 4.0 }
+        let trails = mac_table_is_trailing(aligns, i)
+        let (pad_l, pad_r) = mac_table_cell_pad(cw)
         let avail_w: f32 = if cw > pad_l + pad_r + sort_pad { cw - pad_l - pad_r - sort_pad } else { 0.0 }
         let tc = ctx.palette.text_primary
         ctx_push_clip(mut ctx, cr)
+        // A title keeps its weight and its place when its column is sorted by. One at the trailing edge stands above the ends of
+        // its cells, with the arrow before it.
+        let title_w: f32 = 0.0
         if avail_w > 2.0 {
-            let _ = ctx_add_text_truncated(mut ctx, layer, columns[i], cx + pad_l, r.y + (r.h - 13.0) * 0.5, avail_w, 11.0, if is_sort { 600u32 } else { 500u32 }, false, tc, VIBRANCY_NONE)
+            title_w = if trails { fmin_f32(ctx_measure_text(mut ctx, columns[i], 11.0, 500u32, false).w + 1.0, avail_w) } else { avail_w }
+            let title_x = if trails { cx + cw - pad_r - title_w } else { cx + pad_l }
+            let _ = ctx_add_text_truncated(mut ctx, layer, columns[i], title_x, r.y + (r.h - 13.0) * 0.5, title_w, 11.0, 500u32, false, tc, VIBRANCY_NONE)
         }
         if show_chev {
             let sym = if sort_asc { "chevron.up" } else { "chevron.down" }
-            ctx_add_symbol(mut ctx, layer, sym, cx + cw - 12.0, r.y + r.h * 0.5, 8.5, 700u32, ctx.palette.text_secondary, VIBRANCY_NONE)
+            ctx_add_symbol(mut ctx, layer, sym, if trails { cx + cw - pad_r - title_w - 9.0 } else { cx + cw - 12.0 }, r.y + r.h * 0.5, 8.5, 700u32, ctx.palette.text_secondary, VIBRANCY_NONE)
         }
         ctx_pop_clip(mut ctx)
-        if i + 1u64 < columns.len() || cx + cw < clip_r.x + clip_r.w - 1.0 {
+        // Rounded rows have no lines between their columns, and so neither has their header
+        if !inset_style && (i + 1u64 < columns.len() || cx + cw < clip_r.x + clip_r.w - 1.0) {
             ctx_add_rect(mut ctx, layer, Rect.new(cx + cw - 0.5, r.y + 5.0, 1.0, r.h - 10.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
         }
         let vis_cr = rect_intersect(cr, clip_r)
@@ -2416,9 +2536,11 @@ pub fn mac_table_row_inset_scrolled_pad(
     row_index: u64,
     selected: bool,
     scroll_x: f32,
-    col0_extra_l: f32
+    col0_extra_l: f32,
+    aligns: [u32] = [],
+    joins: u32 = 0u32
 ) needs { BkHost } {
-    mac_table_row_styled_pad(mut ctx, id, r, cells, widths, row_index, selected, true, scroll_x, col0_extra_l)
+    mac_table_row_styled_pad(mut ctx, id, r, cells, widths, row_index, selected, true, scroll_x, col0_extra_l, aligns, joins)
 }
 
 /// Draws the part of an inset table's row that lies in the tile starting at `tile_x0`, as it looks in a pane `pane_w` wide.
@@ -2444,35 +2566,24 @@ pub fn mac_table_row_inset_tile_pad(
     selected: bool,
     tile_x0: f32,
     pane_w: f32,
-    col0_extra_l: f32
+    col0_extra_l: f32,
+    aligns: [u32] = [],
+    joins: u32 = 0u32
 ) needs { BkHost } {
     let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
     let wide = mac_table_is_wide(widths, pane_w)
     let bg_r = if wide { r } else { Rect.new(10.0 - tile_x0, r.y, pane_w - 20.0, r.h) }
-    let rad: f32 = if wide { 0.0 } else { 6.0 }
+    let rad: f32 = if wide { 0.0 } else { MAC_TABLE_ROW_RADIUS }
     if selected {
-        ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.selection_row_bg, rad, 0.0, Color.clear())
+        mac_row_selection(mut ctx, layer, bg_r, rad, joins)
         mac_row_selection_bar(mut ctx, layer, if wide { Rect.new(-tile_x0, r.y, pane_w, r.h) } else { bg_r })
     } else if row_index % 2u64 == 1u64 {
-        ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.alternating_row_bg, rad, 0.0, Color.clear())
+        ctx_add_rect(mut ctx, layer, bg_r, mac_row_stripe(ctx), rad, 0.0, Color.clear())
     }
     let tc = if selected { mac_row_ink(ctx) } else { ctx.palette.text_primary }
-    let cx = 10.0 - tile_x0
     ctx_push_clip(mut ctx, bg_r)
     ctx_push_decorative(mut ctx)
-    for i in 0..cells.len() {
-        let cw = if i < widths.len() { widths[i] } else { 120.0 }
-        let base_l: f32 = if cw >= 26.0 { 10.0 } else { 4.0 }
-        let pad_l: f32 = if i == 0u64 { base_l + col0_extra_l } else { base_l }
-        let pad_r: f32 = if cw >= 26.0 { 8.0 } else { 4.0 }
-        let cell_w = if cw > pad_l + pad_r { cw - pad_l - pad_r } else { 0.0 }
-        if cell_w > 2.0 && cx + cw > 0.0 && cx < r.w {
-            ctx_push_clip(mut ctx, Rect.new(cx, r.y, cw, r.h))
-            let _ = ctx_add_text_truncated(mut ctx, layer, cells[i], cx + pad_l, r.y + (r.h - 16.0) * 0.5, cell_w, 13.0, 400u32, false, tc, VIBRANCY_NONE)
-            ctx_pop_clip(mut ctx)
-        }
-        cx = cx + cw
-    }
+    mac_table_row_cells(mut ctx, layer, r.y, r.h, cells, widths, aligns, 10.0 - tile_x0, 0.0, r.w, col0_extra_l, tc)
     ctx_pop_decorative(mut ctx)
     ctx_pop_clip(mut ctx)
 }
@@ -2501,41 +2612,33 @@ priv fn mac_table_row_styled_pad(
     selected: bool,
     inset_style: bool,
     scroll_x: f32,
-    col0_extra_l: f32
+    col0_extra_l: f32,
+    aligns: [u32] = [],
+    joins: u32 = 0u32
 ) needs { BkHost } {
     let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
     let margin: f32 = if inset_style { 10.0 } else { 0.0 }
     let inset_bar = inset_style && !mac_table_is_wide(widths, r.w)
     let bg_r = if inset_bar { rect_inset(r, margin, 0.0) } else { r }
-    let rad: f32 = if inset_bar { 6.0 } else { 0.0 }
+    let rad: f32 = if inset_bar { MAC_TABLE_ROW_RADIUS } else { 0.0 }
     if selected {
-        ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.selection_row_bg, rad, 0.0, Color.clear())
+        mac_row_selection(mut ctx, layer, bg_r, rad, joins)
         mac_row_selection_bar(mut ctx, layer, bg_r)
     } else if row_index % 2u64 == 1u64 {
-        ctx_add_rect(mut ctx, layer, bg_r, ctx.palette.alternating_row_bg, rad, 0.0, Color.clear())
+        ctx_add_rect(mut ctx, layer, bg_r, mac_row_stripe(ctx), rad, 0.0, Color.clear())
     }
     let tc = if selected { mac_row_ink(ctx) } else { ctx.palette.text_primary }
+    mac_row_hover(mut ctx, layer, bg_r, id, selected, rad)
     let sx = if scroll_x > 0.0 { scroll_x } else { 0.0 }
-    let cx = r.x + margin - sx
     let joined = ""
     // Cells are drawn decoratively and exposed once via the row's joined label so VoiceOver never reads rows twice!
     ctx_push_clip(mut ctx, bg_r)
     ctx_push_decorative(mut ctx)
+    mac_table_row_cells(mut ctx, layer, r.y, r.h, cells, widths, aligns, r.x + margin - sx, bg_r.x, bg_r.x + bg_r.w, col0_extra_l, tc)
     for i in 0..cells.len() {
-        let cw = if i < widths.len() { widths[i] } else { 120.0 }
-        let base_l: f32 = if cw >= 26.0 { 10.0 } else { 4.0 }
-        let pad_l: f32 = if i == 0u64 { base_l + col0_extra_l } else { base_l }
-        let pad_r: f32 = if cw >= 26.0 { 8.0 } else { 4.0 }
-        let cell_w = if cw > pad_l + pad_r { cw - pad_l - pad_r } else { 0.0 }
-        if cell_w > 2.0 && cx + cw > bg_r.x && cx < bg_r.x + bg_r.w {
-            ctx_push_clip(mut ctx, Rect.new(cx, r.y, cw, r.h))
-            let _ = ctx_add_text_truncated(mut ctx, layer, cells[i], cx + pad_l, r.y + (r.h - 16.0) * 0.5, cell_w, 13.0, 400u32, false, tc, VIBRANCY_NONE)
-            ctx_pop_clip(mut ctx)
-        }
         if cells[i].len() > 0u64 {
             joined = if joined.len() == 0u64 { cells[i].clone() } else { "${joined}, ${cells[i]}" }
         }
-        cx = cx + cw
     }
     ctx_pop_decorative(mut ctx)
     ctx_pop_clip(mut ctx)
@@ -2574,11 +2677,11 @@ pub fn mac_outline_row(
     }
     let sx = r.x + indent + 16.0
     if symbol.len() > 0u64 {
-        ctx_add_symbol(mut ctx, layer, symbol, sx + 6.0, my, 12.0, if selected { 600u32 } else { 500u32 }, ctx.palette.accent, VIBRANCY_NONE)
+        ctx_add_symbol(mut ctx, layer, symbol, sx + 6.0, my, 12.0, 500u32, ctx.palette.accent, VIBRANCY_NONE)
         sx = sx + 19.0
     }
     ctx_push_decorative(mut ctx)
-    let _ = ctx_add_text(mut ctx, layer, label, sx, r.y + (r.h - 15.0) * 0.5, 13.0, if selected { 700u32 } else { 400u32 }, false, tc, VIBRANCY_NONE)
+    let _ = ctx_add_text(mut ctx, layer, label, sx, r.y + (r.h - 15.0) * 0.5, 13.0, 400u32, false, tc, VIBRANCY_NONE)
     ctx_pop_decorative(mut ctx)
 
     let hr = HitRegion.new(id, r, 20, AX_ROLE_LIST, label)

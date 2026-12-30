@@ -3,14 +3,18 @@
 // and the button at the bottom.
 // ----------------------------------------------------------------------------
 
+#include "../bloodkit_ui_tokens.h"
+
 static const CGFloat BKSidebarInset = 10.0;     // from the pane to the pill of a selected row
 static const CGFloat BKSidebarCardGap = 8.0;
 static const CGFloat BKSidebarCardHeight = 66.0;
-static const CGFloat BKSidebarCardRadius = 11.0;
+static const CGFloat BKSidebarCardRadius = BK_RADIUS_SIDEBAR_CARD;
 static const CGFloat BKSidebarCardIconMid = 18.0;  // from the top of a card
 static const CGFloat BKSidebarCardNameEnd = 7.0;   // from the bottom
 static const CGFloat BKSidebarCardFont = 12.0;
-static const CGFloat BKSidebarRowRadius = 8.0;
+static const CGFloat BKSidebarRowRadius = BK_RADIUS_SIDEBAR_INNER;
+static const CGFloat BKSidebarBadgeFont = 11.0;
+static const CGFloat BKSidebarCardBadgeFont = 13.0;
 
 typedef NS_ENUM(NSInteger, BKSidebarSlotLook) {
     BKSidebarSlotGap,  // the dragged row lands here
@@ -81,6 +85,73 @@ typedef NS_ENUM(NSInteger, BKSidebarSlotLook) {
 }
 @end
 
+// Counts: digits of one width in a capsule. A row, a card and the picture of either under the pointer have the same one.
+
+static NSFont *bk_sidebar_badge_font(CGFloat points) { return [NSFont monospacedDigitSystemFontOfSize:points weight:NSFontWeightSemibold]; }
+
+/// As high as its line, and never narrower than it is high.
+static NSSize bk_sidebar_badge_size(NSString *text, NSFont *font) {
+    if (text.length == 0u) return NSZeroSize;
+    NSSize s = [text sizeWithAttributes:@{ NSFontAttributeName: font }];
+    CGFloat h = ceil(s.height) + 2.0;
+    return NSMakeSize(fmax(h, ceil(s.width) + ceil(font.pointSize) + 1.0), h);
+}
+
+static BOOL bk_is_dark(NSAppearance *a);
+
+/// `filled` stands for the accent behind it.
+static void bk_sidebar_draw_badge(NSString *text, NSFont *font, NSColor *ink, BOOL filled, NSRect r) {
+    if (text.length == 0u) return;
+    // Where the sidebar is vibrant, its fills are opaque greys that only a vibrant view blends. This one lies over a card as well
+    __block NSColor *fill = [NSColor colorWithWhite:1.0 alpha:0.22];
+    if (!filled) {
+        NSAppearance *plain = [NSAppearance appearanceNamed:bk_is_dark(NSAppearance.currentDrawingAppearance) ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+        [plain performAsCurrentDrawingAppearance:^{ fill = [NSColor colorWithCGColor:NSColor.quaternaryLabelColor.CGColor]; }];
+    }
+    [fill setFill];
+    CGFloat rad = r.size.height * 0.5;
+    [[NSBezierPath bezierPathWithRoundedRect:r xRadius:rad yRadius:rad] fill];
+    NSDictionary *attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: ink };
+    NSSize s = [text sizeWithAttributes:attrs];
+    [text drawAtPoint:NSMakePoint(NSMidX(r) - s.width * 0.5, NSMidY(r) - s.height * 0.5) withAttributes:attrs];
+}
+
+@interface BKMacSidebarBadgeCell : NSTextFieldCell
+@end
+@implementation BKMacSidebarBadgeCell
+- (NSSize)cellSize { return bk_sidebar_badge_size(self.stringValue, self.font); }
+- (NSSize)cellSizeForBounds:(NSRect)rect { (void)rect; return self.cellSize; }
+- (void)drawWithFrame:(NSRect)frame inView:(NSView *)view {
+    // On the accent AppKit tells the cells of a row, and a card gives its count white ink itself
+    BOOL filled = self.backgroundStyle == NSBackgroundStyleEmphasized || [self.textColor isEqual:NSColor.whiteColor];
+    (void)view;
+    bk_sidebar_draw_badge(self.stringValue, self.font, filled ? NSColor.whiteColor : self.textColor, filled, frame);
+}
+@end
+
+@interface BKMacSidebarBadge : NSTextField
++ (instancetype)badgeWithFont:(CGFloat)points;
+@end
+@implementation BKMacSidebarBadge
++ (Class)cellClass { return BKMacSidebarBadgeCell.class; }
++ (instancetype)badgeWithFont:(CGFloat)points {
+    BKMacSidebarBadge *b = [self labelWithString:@""];
+    b.font = bk_sidebar_badge_font(points);
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    for (NSNumber *way in @[@(NSLayoutConstraintOrientationHorizontal), @(NSLayoutConstraintOrientationVertical)]) {
+        [b setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:way.integerValue];
+        [b setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:way.integerValue];
+    }
+    return b;
+}
+- (NSSize)intrinsicContentSize { return bk_sidebar_badge_size(self.stringValue, self.font); }
+- (BOOL)allowsVibrancy { return NO; } // all of a vibrant label has one ink, and the digits would be lost in the capsule
+- (void)setStringValue:(NSString *)s {
+    [super setStringValue:s];
+    [self invalidateIntrinsicContentSize];
+}
+@end
+
 @class BKPulseGridView;
 
 /// One pinned destination: its symbol and count above, its name in up to two lines below.
@@ -91,6 +162,7 @@ typedef NS_ENUM(NSInteger, BKSidebarSlotLook) {
 @property (nonatomic, assign) BOOL hovered;
 @property (nonatomic, assign) BOOL pressed;
 @property (nonatomic, assign) BOOL dropTarget; // files are held over it
+@property (nonatomic, assign) BOOL asked;      // its menu is open
 @property (nonatomic, readonly) NSImageView *icon;
 @property (nonatomic, readonly) NSTextField *title;
 @property (nonatomic, readonly) NSTextField *count;
@@ -108,7 +180,7 @@ typedef NS_ENUM(NSInteger, BKSidebarSlotLook) {
 @property (nonatomic, assign) BOOL dragging;          // keeps room for a card
 @property (nonatomic, readonly) NSArray<BKMacSidebarCardView *> *cards;
 @property (nonatomic, readonly) BKMacSidebarSlotView *slot;
-- (void)setNodes:(NSArray<BKMacSidebarNode *> *)nodes;
+- (void)setNodes:(NSArray<BKMacSidebarNode *> *)nodes animated:(BOOL)animated;
 - (CGFloat)heightNow;
 - (NSRect)frameOfPlace:(NSUInteger)index;
 - (NSInteger)placeAtPoint:(NSPoint)p;
@@ -155,13 +227,22 @@ typedef NS_ENUM(NSInteger, BKSidebarSlotLook) {
 - (BOOL)canDrag:(BKMacSidebarNode *)node;
 @end
 
-static NSColor *bk_sidebar_card_fill(BOOL dark, BOOL lit) {
-    if (dark) return lit ? [NSColor colorWithWhite:1.0 alpha:0.09] : [NSColor colorWithWhite:0.0 alpha:0.26];
-    return lit ? [NSColor colorWithWhite:1.0 alpha:0.95] : [NSColor colorWithWhite:1.0 alpha:0.66];
+/// The pane's glass shows through a card.
+static NSColor *bk_sidebar_card_fill(BOOL lit) { return lit ? NSColor.systemFillColor : NSColor.tertiarySystemFillColor; }
+
+/// A symbol without a colour of its own has the ink of the words, on a card as in a row.
+static NSColor *bk_sidebar_icon_ink(BKMacSidebarNode *node, BOOL filled) {
+    return filled ? NSColor.whiteColor : node.hasTint ? node.tintColor : node.disabled ? NSColor.tertiaryLabelColor : NSColor.labelColor;
 }
 
 static BOOL bk_is_dark(NSAppearance *a) {
     return [[a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+/// How the list and the cards move: fast, then settling.
+static void bk_sidebar_pace(NSAnimationContext *ctx, BOOL slides) {
+    ctx.duration = slides ? 0.26 : 0.0;
+    ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
 }
 
 static BOOL bk_sidebar_works(BKMacSidebarNode *node) { return !node.picture && [node.symbol isEqualToString:@"bk.working"]; }
@@ -202,12 +283,7 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     _title.cell.wraps = YES;
     _title.cell.truncatesLastVisibleLine = YES;
     _title.maximumNumberOfLines = 2;
-    _count = [NSTextField labelWithString:@""];
-    // Digits of one width, so a count that changes doesn't jump
-    NSFont *bold = [NSFont systemFontOfSize:17.0 weight:NSFontWeightBold];
-    NSFontDescriptor *tabular = [bold.fontDescriptor fontDescriptorByAddingAttributes:@{ NSFontFeatureSettingsAttribute: @[@{
-        NSFontFeatureTypeIdentifierKey: @(kNumberSpacingType), NSFontFeatureSelectorIdentifierKey: @(kMonospacedNumbersSelector) }] }];
-    _count.font = [NSFont fontWithDescriptor:tabular size:17.0] ?: bold;
+    _count = [BKMacSidebarBadge badgeWithFont:BKSidebarCardBadgeFont];
     for (NSView *v in @[_icon, _title, _count]) {
         v.translatesAutoresizingMaskIntoConstraints = NO;
         v.accessibilityElement = NO;
@@ -218,7 +294,7 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     [NSLayoutConstraint activateConstraints:@[
         [_icon.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11.0],
         [_icon.centerYAnchor constraintEqualToAnchor:self.topAnchor constant:BKSidebarCardIconMid],
-        [_count.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-11.0],
+        [_count.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-9.0],
         [_count.centerYAnchor constraintEqualToAnchor:_icon.centerYAnchor],
         [_count.leadingAnchor constraintGreaterThanOrEqualToAnchor:_icon.trailingAnchor constant:4.0],
         [_title.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11.0],
@@ -234,7 +310,7 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
 - (NSView *)hitTest:(NSPoint)point { return !self.hidden && [super hitTest:point] ? self : nil; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
-- (BOOL)allowsVibrancy { return NO; }
+- (BOOL)allowsVibrancy { return YES; }
 - (NSArray *)accessibilityChildren { return nil; } // the card says all of it
 - (BOOL)wantsUpdateLayer { return YES; }
 - (void)viewDidMoveToWindow {
@@ -260,6 +336,11 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
 - (void)setHovered:(BOOL)v { if (_hovered != v) { _hovered = v; self.needsDisplay = YES; } }
 - (void)setPressed:(BOOL)v { if (_pressed != v) { _pressed = v; self.needsDisplay = YES; } }
 - (void)setDropTarget:(BOOL)v { if (_dropTarget != v) { _dropTarget = v; self.needsDisplay = YES; } }
+- (void)setAsked:(BOOL)v { if (_asked != v) { _asked = v; self.needsDisplay = YES; } }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay = YES;
+}
 - (void)setSelected:(BOOL)v { if (_selected != v) { _selected = v; [self refresh]; } }
 /// A window in the back shows its selection in grey, as a source list does.
 - (BOOL)filled { return self.selected && self.window.isKeyWindow; }
@@ -287,7 +368,7 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     if (![_title.stringValue isEqualToString:name]) _title.stringValue = name;
     if (![_count.stringValue isEqualToString:badge]) _count.stringValue = badge;
     _icon.image = bk_sidebar_symbol(n, 15.0);
-    _icon.contentTintColor = filled ? NSColor.whiteColor : n.hasTint ? n.tintColor : NSColor.controlAccentColor;
+    _icon.contentTintColor = bk_sidebar_icon_ink(n, filled);
     _title.textColor = filled ? NSColor.whiteColor : n.disabled ? NSColor.tertiaryLabelColor : NSColor.labelColor;
     _count.textColor = _title.textColor;
     CGFloat room = self.bounds.size.width - 20.0;
@@ -303,14 +384,16 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     self.needsDisplay = YES;
 }
 - (void)updateLayer {
-    BOOL dark = bk_is_dark(self.effectiveAppearance);
+    BOOL ring = self.dropTarget || (self.asked && !self.selected);
     NSColor *fill = [self filled] ? NSColor.controlAccentColor
         : self.selected ? NSColor.unemphasizedSelectedContentBackgroundColor
-        : bk_sidebar_card_fill(dark, self.hovered || self.dropTarget);
+        : bk_sidebar_card_fill(self.hovered || self.dropTarget);
     if ([self filled] && (self.pressed || self.hovered)) fill = [fill blendedColorWithFraction:0.10 ofColor:NSColor.whiteColor] ?: fill;
     self.layer.backgroundColor = fill.CGColor;
-    self.layer.borderWidth = self.dropTarget ? 2.0 : dark ? 0.0 : 0.5;
-    self.layer.borderColor = (self.dropTarget ? NSColor.controlAccentColor : [NSColor colorWithWhite:0.0 alpha:0.07]).CGColor;
+    // The rim is what tells a card from the pane where the system asks for more contrast
+    BOOL rim = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
+    self.layer.borderWidth = ring ? 2.0 : rim ? 1.0 : 0.0;
+    self.layer.borderColor = (ring ? NSColor.controlAccentColor : NSColor.separatorColor).CGColor;
     self.alphaValue = self.pressed && ![self filled] ? 0.82 : 1.0;
 }
 - (void)mouseDown:(NSEvent *)event {
@@ -380,7 +463,8 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     _selectedId = itemId;
     for (BKMacSidebarCardView *c in _cards) c.selected = itemId != 0u && c.node.itemId == itemId;
 }
-- (void)setNodes:(NSArray<BKMacSidebarNode *> *)nodes {
+/// Those that stay slide to their new places. A new one is in its place at once.
+- (void)setNodes:(NSArray<BKMacSidebarNode *> *)nodes animated:(BOOL)animated {
     NSMutableArray<BKMacSidebarCardView *> *next = [NSMutableArray arrayWithCapacity:nodes.count];
     for (BKMacSidebarNode *n in nodes) {
         BKMacSidebarCardView *card = [self cardOf:n.itemId];
@@ -396,7 +480,14 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     }
     for (BKMacSidebarCardView *old in _cards) if (![next containsObject:old]) [old removeFromSuperview];
     _cards = next;
-    [self arrange:NO];
+    if (!animated || self.dragging || !self.window || bk_reduce_motion_enabled()) {
+        [self arrange:NO];
+        return;
+    }
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        bk_sidebar_pace(ctx, YES);
+        [self arrange:YES];
+    }];
 }
 - (BKMacSidebarCardView *)cardOf:(uint32_t)itemId {
     for (BKMacSidebarCardView *c in _cards) if (c.node.itemId == itemId) return c;

@@ -25,12 +25,15 @@ pub struct Win {
     pub ascending: bool
     pub selected: bloodkit.SelectionSet
     pub path: bloodkit.NavPath
+    pub detail_requests: u64
 }
 
 @derive(Copy)
 pub enum Msg {
     Start,
     Open(u64, bool),
+    ShowDetails,
+    SortBy(u64),           // index into sort_names()
     Water(u64),
     WaterAll,
 }
@@ -39,6 +42,7 @@ pub enum Msg {
 pub enum Status { Fine, Today, Overdue }
 
 pub fn room_names() -> Vec<str> { ["Living Room", "Kitchen", "Balcony"] }
+pub fn sort_names() -> Vec<str> { ["Plant", "Room", "Next Water", "Height"] }
 
 priv fn plant(id: u64, name: str, latin: str, symbol: str, room: u64, every: f64, ago: f64, light: u64, height: Vec<f32>, notes: str) -> Plant {
     Plant { id, name: name.clone(), latin: latin.clone(), symbol: symbol.clone(), room, every, ago, watered: 0.0, light, height: height.clone(), notes: notes.clone() }
@@ -68,7 +72,7 @@ pub fn init_data() -> Data {
 pub fn init_win() -> Win {
     let sel = bloodkit.SelectionSet.new()
     sel.set_single("plant_10")
-    Win { tab: "all", search: "", sort: "Plant", ascending: true, selected: sel, path: bloodkit.NavPath.new() }
+    Win { tab: "all", search: "", sort: "Plant", ascending: true, selected: sel, path: bloodkit.NavPath.new(), detail_requests: 0u64 }
 }
 
 /// When the plant next needs water. Before `Start` it is counted from now.
@@ -80,6 +84,23 @@ pub fn due(p: Plant, now: f64) -> f64 {
 pub fn status(p: Plant, clock: bloodkit.UiClock) -> Status {
     let days = clock.days_between(clock.now_s, due(p, clock.now_s))
     if days < 0i64 { .Overdue } else if days == 0i64 { .Today } else { .Fine }
+}
+
+/// Short names of the last `count` months, this one last.
+pub fn last_months(clock: bloodkit.UiClock, count: u64) -> Vec<str> {
+    let names: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let out: Vec<str> = Vec.new()
+    let month = month_of(clock.local_day(clock.now_s))
+    for back in 0..count { out.push(names[(month + 12u64 * count - (count - 1u64 - back)) % 12u64].clone()) }
+    out
+}
+
+/// The month, 0 for January, of a day counted from January 1, 1970. Years start in March here, so that a leap day comes last.
+priv fn month_of(day: i64) -> u64 {
+    let of_era = ((day + 719468i64) % 146097i64 + 146097i64) % 146097i64
+    let year = (of_era - of_era / 1460i64 + of_era / 36524i64 - of_era / 146096i64) / 365i64
+    let of_year = of_era - (365i64 * year + year / 4i64 - year / 100i64)
+    (((5i64 * of_year + 2i64) / 153i64 + 2i64) % 12i64).to_u64()
 }
 
 pub fn find(data: Data, rid: str) -> Option<u64> {
@@ -109,10 +130,16 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
                 if push { win.path.push(rid, data.plants[i].name.clone()) }
             }
         }
+        .ShowDetails => win.detail_requests += 1u64,
+        .SortBy(k) => {
+            // As a click on a column's heading: the same one again turns the order round.
+            let name = sort_names()[k].clone()
+            if win.sort == name { win.ascending = !win.ascending } else { win.sort = name; win.ascending = true }
+        }
         .Water(id) => { if find(data, "plant_${id}") is .Some(i) { data.plants[i].watered = now } }
         .WaterAll => {
             for i in 0..data.plants.len() {
-                if due(data.plants[i], now) < now + DAY { data.plants[i].watered = now }
+                if status(data.plants[i], fx.clock) != .Fine { data.plants[i].watered = now }
             }
         }
     }

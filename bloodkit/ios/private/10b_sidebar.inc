@@ -8,11 +8,12 @@
 // and follows the finger, and what the slot stands between at the end is the move.
 
 #include "../../mac/bloodkit_sidebar_tree.h"
+#include "../../mac/bloodkit_ui_tokens.h"
 
 static const CGFloat BKSidebarWidth = 304.0;
 static const CGFloat BKSidebarInset = 14.0; // of cards and rows in the panel
 static const CGFloat BKSidebarGap = 10.0;
-static const CGFloat BKSidebarCardRadius = 16.0;
+static const CGFloat BKSidebarCardRadius = BK_RADIUS_IOS_CARD - 14.0; // the same middle as the panel's corners, 14 pt further out
 static const CGFloat BKSidebarRowRadius = 12.0;
 
 // Items of the collection view: a row by its id, and what is not a row of the app above that
@@ -945,17 +946,31 @@ static void bk_sidebar_rest(UICollectionViewCell *cell, BOOL rests) {
 }
 - (NSUInteger)countWithoutSlot:(BKIOSSidebarNode *)parent { return [self listOf:parent].count - (_slotShown && _slotNode.parent == parent ? 1u : 0u); }
 
+/// Whether `v` has passed `edge`. A finger is never quite still, so from where the row is already it takes some points more to
+/// leave: `is` says on which side of the edge that is, 1 past it, -1 before it, and 0 for neither.
+static BOOL bk_sidebar_past(CGFloat v, CGFloat edge, int is) { return v >= edge - (CGFloat)is * BK_DRAG_HYSTERESIS; }
+
 /// The place among the cards at `p`, -1 below them. The places stand still while the cards move.
 - (NSInteger)placeAt:(CGPoint)p {
     NSInteger shown = [_source.snapshot numberOfItemsInSection:@0];
     if (shown == 0) return -1;
     CGRect first = [_list.collectionViewLayout layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:0 inSection:0]].frame;
     CGRect last = [_list.collectionViewLayout layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:shown - 1 inSection:0]].frame;
-    if (p.y > CGRectGetMaxY(last) + BKSidebarGap) return -1;
-    NSInteger columns = [self columns], row = MAX(0, (NSInteger)floor((p.y - first.origin.y + BKSidebarGap * 0.5) / (first.size.height + BKSidebarGap)));
+    BOOL here = _inGrid && _cardSlot >= 0;
+    if (bk_sidebar_past(p.y, CGRectGetMaxY(last) + BKSidebarGap, here ? -1 : 0)) return -1;
+    NSInteger columns = [self columns];
+    CGFloat step = first.size.height + BKSidebarGap, mid = CGRectGetMidX(_list.bounds);
     BOOL rtl = _list.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
-    BOOL second = columns == 2 && (p.x > CGRectGetMidX(_list.bounds)) != rtl;
     NSInteger most = (NSInteger)_cards.count - ([_cards containsObject:_dragged] ? 1 : 0);
+    if (here && _cardSlot <= most) {
+        // Around the place that the row has now
+        CGFloat top = first.origin.y - BKSidebarGap * 0.5 + (CGFloat)(_cardSlot / columns) * step;
+        BOOL right = (_cardSlot % columns == 1) != rtl;
+        BOOL beside = columns == 1 || (right ? p.x > mid - BK_DRAG_HYSTERESIS : p.x < mid + BK_DRAG_HYSTERESIS);
+        if (beside && p.y > top - BK_DRAG_HYSTERESIS && p.y < top + step + BK_DRAG_HYSTERESIS) return _cardSlot;
+    }
+    NSInteger row = MAX(0, (NSInteger)floor((p.y - first.origin.y + BKSidebarGap * 0.5) / step));
+    BOOL second = columns == 2 && (p.x > mid) != rtl;
     return MIN(most, row * columns + (second ? 1 : 0));
 }
 
@@ -991,8 +1006,10 @@ static void bk_sidebar_rest(UICollectionViewCell *cell, BOOL rests) {
         return;
     }
     CGRect r = [_list layoutAttributesForItemAtIndexPath:path].frame;
-    CGFloat down = (p.y - r.origin.y) / fmax(1.0, r.size.height);
-    if (down >= 0.25 && down <= 0.75 && bk_sidebar_can_nest(_dragged, on)) {
+    CGFloat h = fmax(1.0, r.size.height), down = p.y - r.origin.y;
+    // The ring holds on too, but leaves half of the quarter above and below it to the places beside the row
+    CGFloat ring = h * 0.25 - (_into == on ? fmin(BK_DRAG_HYSTERESIS, h * 0.125) : 0.0);
+    if (down >= ring && down <= h - ring && bk_sidebar_can_nest(_dragged, on)) {
         BOOL changed = _cardSlot >= 0;
         _inGrid = NO;
         _cardSlot = -1;
@@ -1003,7 +1020,12 @@ static void bk_sidebar_rest(UICollectionViewCell *cell, BOOL rests) {
     }
     BKIOSSidebarNode *parent = on.parent;
     NSUInteger at = [self indexWithoutSlot:on];
-    if (down >= 0.5) {
+    int side = 0; // where the gap is already, above this row or below it
+    if (_slotShown && !_into && !_inGrid && _slotNode.parent == parent) {
+        NSUInteger gap = [[self listOf:parent] indexOfObjectIdenticalTo:_slotNode];
+        side = gap == at ? -1 : gap == at + 1u ? 1 : 0;
+    }
+    if (bk_sidebar_past(down, h * 0.5, side)) {
         at++;
         if (bk_sidebar_is_folder(on) && on.children.count > 0u && on.expanded) {
             parent = on; // just below an open folder is its first row

@@ -381,7 +381,7 @@ def capture(tmp, host):
         done = app.bk("act", "--record", str(sheet), "--mp4", "tap", "Move the box", **env)
         out = json.loads(done.stdout or "{}")
         ok = done.returncode == code and (code or png_size(sheet)[0] > 500 and out["note"] in done.stderr and Path(out["mp4_path"]).stat().st_size > 1000)
-        return ok, out, out.get("note", "") if not code else "" if sheet.exists() else done.stderr.strip()
+        return ok, out, (out.get("note", "") or done.stderr.strip()) if not code else "" if sheet.exists() else done.stderr.strip()
 
     apps = {}
     movies = lambda: {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("bk-record-")}
@@ -412,11 +412,14 @@ def capture(tmp, host):
         left += movies() - had
         check(not left and all(a.run.poll() is None for a in apps.values()), "no file is left, and the apps go on running" + " ".join(left))
 
-        # The broker of this Mac, if it has one
+        # The broker of this Mac, if it has one (and the screen is not locked)
         if os.path.exists("/tmp/blood-visual.sock") and os.access(os.path.expanduser("~/.local/bin/blood-visual"), os.X_OK):
             ok, out, said = go(apps[""], "broker", BK_RECORD_CAPTURE="broker", BK_VISUAL_BROKER="1")
-            check(ok and out["capture_mode"] == "broker" and out["frames_changed"] > 3, "the broker of this Mac: %s changed frames of %s" % (out.get("frames_changed"), out.get("frames_captured"))
-                  if ok else "the broker of this Mac: " + said)
+            if not ok and "screen_locked" in said:
+                print("skip  this Mac's capture broker reports screen_locked")
+            else:
+                check(ok and out["capture_mode"] == "broker" and out["frames_changed"] > 3, "the broker of this Mac: %s changed frames of %s" % (out.get("frames_changed"), out.get("frames_captured"))
+                      if ok else "the broker of this Mac: " + said)
         else:
             print("skip  this Mac has no capture broker")
     finally:

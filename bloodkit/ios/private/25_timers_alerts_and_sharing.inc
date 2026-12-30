@@ -358,6 +358,22 @@ uint32_t bk_defaults_get(const uint8_t *key, size_t key_len, uint8_t *out_buf, s
     return n == UINT64_MAX ? 0 : (uint32_t)MIN(n, limit);
 }
 
+static CGFloat bk_srgb_to_linear(CGFloat v) {
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
+/// White, or near black on a fill too bright for it. The page has already made the fill of an app's own tint dark enough for
+/// white where that suits its colour (`ui_filled_pair`), so only yellow, mint, green and pale ones get dark ink.
+static UIColor *bk_ink_on(UIColor *fill) {
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![fill getRed:&r green:&g blue:&b alpha:&a]) return UIColor.whiteColor;
+    CGFloat luma = 0.2126 * bk_srgb_to_linear(r) + 0.7152 * bk_srgb_to_linear(g) + 0.0722 * bk_srgb_to_linear(b);
+    // Contrast with white 1.05 / (luma + 0.05), and with #111113, whose luminance is 0.0056
+    CGFloat onWhite = 1.05 / (luma + 0.05), onDark = (luma + 0.05) / 0.0556;
+    return onWhite >= 4.5 || onWhite >= onDark ? UIColor.whiteColor : [UIColor colorWithRed:0x11 / 255.0 green:0x11 / 255.0 blue:0x13 / 255.0 alpha:1.0];
+}
+
+/// `tint` is the fill of a prominent button, else the ink. Without one the ink is the label's.
 /// `narrow`: with the spaces of SwiftUI's bordered button anywhere but in a form, for a row that has little room.
 static UIButtonConfiguration *bk_row_button_configuration(NSString *title, NSString *symbol, BOOL prominent, BOOL narrow, UIColor *tint) {
     UIButtonConfiguration *cfg = prominent ? [UIButtonConfiguration filledButtonConfiguration] : [UIButtonConfiguration grayButtonConfiguration];
@@ -379,8 +395,13 @@ static UIButtonConfiguration *bk_row_button_configuration(NSString *title, NSStr
         cfg.contentInsets = NSDirectionalEdgeInsetsMake(7.0, 12.0 + side, 7.0, 12.0);
         cfg.imagePadding = 16.0 + side;
     }
-    if (prominent) cfg.baseBackgroundColor = tint;
-    else cfg.baseForegroundColor = tint;
+    BOOL hasTint = tint && CGColorGetAlpha(tint.CGColor) > 0.01;
+    if (prominent && hasTint) {
+        cfg.baseBackgroundColor = tint;
+        cfg.baseForegroundColor = bk_ink_on(tint);
+    } else if (!prominent) {
+        cfg.baseForegroundColor = hasTint ? tint : UIColor.labelColor;
+    }
     return cfg;
 }
 

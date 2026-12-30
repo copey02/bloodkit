@@ -1531,7 +1531,7 @@ test "batch6: 1x text baseline alignment and 4-phase subpixel integer glyph plac
 }
 
 @tag("metal")
-test "batch6: mac_table_row all-primary columns, inset table style & trailing stripes" {
+test "batch6: mac_table_row all-primary columns and inset table style" {
     provide { BkHost } {
         let cfg = WindowConfig.headless("Batch6 Table Style", 640.0, 360.0)
         let win = window_create(cfg)
@@ -1575,16 +1575,7 @@ test "batch6: mac_table_row all-primary columns, inset table style & trailing st
         assert((str_u.rect.z - 1160.0).abs() < 0.5)
         assert((str_u.params0.x - 12.0).abs() < 0.5)
 
-        // 3. Trailing stripes carry alternating stripes below the last row (2 populated rows -> rows 3, 5, 7, ... get stripes)
-        let ui_trail_before = ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].len()
-        mac_table_trailing_stripes(mut ctx, Rect.new(0.0, 24.0, 600.0, 240.0), 2u64, TABLE_INSET_ROW_H, 0.0, true)
-        let ui_trail_after = ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].len()
-        // Rows 2..9 (8 trailing rows) -> odd indices 3, 5, 7, 9 = 4 trailing rounded inset stripes!
-        assert(ui_trail_after - ui_trail_before == 4u64)
-        let t0 = ctx.ui_layers[LAYER_BASE_CHROME.to_u64()][ui_trail_before]
-        assert((t0.rect.x - 20.0).abs() < 0.5 && (t0.rect.z - 1160.0).abs() < 0.5 && (t0.params0.x - 12.0).abs() < 0.5)
-
-        // 4. Full-width style option stays intact (0 inset, 0 radius)
+        // 3. Full-width style option stays intact (0 inset, 0 radius)
         table_set_inset_style(mut st_inset, false)
         let ui_fw_idx = ctx.ui_layers[LAYER_BASE_CHROME.to_u64()].len()
         mac_table_row_rich(mut ctx, "fw_0", Rect.new(0.0, 24.0, 600.0, 24.0), rcells.view_of(), st_inset, 0u64, true, false)
@@ -1811,7 +1802,8 @@ test "batch7: min 22pt top margin, compact-height landscape bars, 71pt wrapped r
         // Drawn with card_rect's 26pt radius (78px @ 3x) and clipped strictly to row0_r (height 71pt = 213px @ 3x)!
         assert((sel_u.params0.x - 26.0 * 3.0).abs() < 0.5)
         assert((sel_u.clip_rect.y - 120.0 * 3.0).abs() < 0.5 && (sel_u.clip_rect.w - 71.0 * 3.0).abs() < 0.5)
-        assert((sel_u.fill_color.x * 255.0 - 223.0).abs() < 1.0)
+        // The palette's grey, never the accent
+        assert(test_color_near(Color.rgba(sel_u.fill_color.x, sel_u.fill_color.y, sel_u.fill_color.z, sel_u.fill_color.w), ctx.palette.selection_row_unfocused_bg, 0.001))
 
         // 5. mac_table_header_inset: full-width background + 10pt column inset matching mac_table_row_inset
         ctx_begin_frame(mut ctx, win.handle, 640.0, 360.0, 2.0, true, 0.0, win.prefs)
@@ -4082,7 +4074,6 @@ test "mac_primary_toolbar_draws_above_the_page_on_root_and_push" {
         let win = window_create(WindowConfig.headless("Toolbar", 600.0, 400.0))
         let ctx = RenderContext.new(win.handle)
         let rt = UiWindowRuntime.new("Toolbar", "dev.bloodkit.toolbar")
-        let original = host_get_prefs(win.handle).accent_r
         for pushed in [false, true] {
             let inp = UiFrameInputs.empty()
             inp.platform = PLATFORM_MACOS
@@ -4101,7 +4092,8 @@ test "mac_primary_toolbar_draws_above_the_page_on_root_and_push" {
             for tinted in [true, false] {
                 let plan = if tinted { app.plan.clone() } else { plain.clone() }
                 let _ = ui_render_mac(mut rt, mut win, mut ctx, plan, false)
-                let red: f32 = if tinted { 0.75 } else { original }
+                // The tint, made as dark as the ink on it needs
+                let red = ctx.palette.accent_fill.r
                 let found = false
                 for i in 0..ctx.ui_layers[LAYER_GLASS_CHROME.to_u64()].len() {
                     let item = ctx.ui_layers[LAYER_GLASS_CHROME.to_u64()][i]
@@ -4475,10 +4467,10 @@ test "declarative_full_order_selection_menus_cmd_n_and_ios_context_actions" {
     inp_shift.click_mods = MOD_SHIFT
     inp_shift.scroll_metrics.push(UiScrollMetric {
         id: "big::page0",
-        offset_y: 4000.0 * 52.0,
+        offset_y: 4000.0 * 30.0,
         viewport_w: 900.0,
         viewport_h: 600.0,
-        measured_row_h: 52.0,
+        measured_row_h: 30.0,
         overscan_top: 0.0,
         overscan_bottom: 0.0,
         header_hs: Vec.new(),
@@ -5273,7 +5265,7 @@ test "pictures are let go by size, never one on screen" {
     }
 }
 
-test "the stripes under a short table are drawn once, by the window or by the strips" {
+test "a short table has stripes on its rows only, drawn by the window or by the strips" {
     provide { std.sys.Host, BkHost } {
         for tiled in [false, true] {
             host_tiled_scroll_set_enabled(tiled)
@@ -5289,9 +5281,9 @@ test "the stripes under a short table are drawn once, by the window or by the st
             let _ = ui_render_mac(mut rt, mut st.win, mut st.ctx, app.plan, false)
             let stripes = 0u64
             for u in st.ctx.ui_layers[LAYER_BASE_CHROME.to_u64()] {
-                if test_color_near(Color.rgba(u.fill_color.x, u.fill_color.y, u.fill_color.z, u.fill_color.w), st.ctx.palette.alternating_row_bg, 0.001) { stripes = stripes + 1u64 }
+                if test_color_near(Color.rgba(u.fill_color.x, u.fill_color.y, u.fill_color.z, u.fill_color.w), mac_row_stripe(st.ctx), 0.001) { stripes = stripes + 1u64 }
             }
-            assert(if tiled { stripes == 0u64 } else { stripes > 5u64 })
+            assert(stripes == (if tiled { 0u64 } else { 1u64 }))
             window_destroy(st.win)
         }
         host_tiled_scroll_set_enabled(false)
@@ -5699,8 +5691,8 @@ test "a slider in a Mac form has the place and width of SwiftUI's" {
         ]
         for i in 0..8u64 {
             let insp = i == 7u64
-            // Wider than 744 pt SwiftUI's form stops growing, and its sliders with it. In BloodKit's a long label then has room
-            let want: [f32; 5] = if insp { [290.0, 137.0, 127.0, 127.0, 137.0] } else if i == 6u64 { [1600.0, 376.0, 376.0, 376.0, 376.0] } else { grouped[i] }
+            // Wider than 744 pt SwiftUI's form stops growing, and its sliders with it
+            let want: [f32; 5] = if insp { [290.0, 137.0, 127.0, 127.0, 137.0] } else if i == 6u64 { [1600.0, 376.0, 376.0, 366.0, 376.0] } else { grouped[i] }
             ctx_begin_frame(mut ctx, win.handle, want[0], 400.0, 2.0, true, 0.0, win.prefs)
             ctx.use_native_mac_controls = true
             let size = ui_mac_form_size(mut ctx, secs.view_of(), want[0], insp)
@@ -5709,7 +5701,7 @@ test "a slider in a Mac form has the place and width of SwiftUI's" {
             for k in 0..4u64 {
                 let r = ctx.native_controls_pending[k].rect
                 assert((r.w - want[k + 1u64]).abs() < 1.0)
-                assert((r.x + r.w - (want[0] - if insp { 20.0 } else { 30.0 })).abs() < 0.01)
+                assert((r.x + r.w - (if insp { want[0] - 20.0 } else { fmin_f32(want[0] - 30.0, want[0] * 0.5 + MAC_FORM_MAX_W * 0.5 - 10.0) })).abs() < 0.01)
             }
         }
         window_destroy(win)
@@ -6018,7 +6010,7 @@ test "iPhone presses: every one counts, however many come in one frame, and one 
 
 test "a grouped list scrolled past its first section" {
     let inp = UiFrameInputs.empty()
-    inp.scroll_metrics.push(UiScrollMetric { id: "g::page0", offset_y: 1140.0, viewport_w: 0.0, viewport_h: 648.0, measured_row_h: 52.0, overscan_top: 0.0, overscan_bottom: 0.0, block_h: 0.0, header_hs: Vec.new(), footer_hs: Vec.new(), needs_row: false, lists: Vec.new(), varied: Vec.new(), away: Vec.new() })
+    inp.scroll_metrics.push(UiScrollMetric { id: "g::page0", offset_y: 434.0, viewport_w: 0.0, viewport_h: 648.0, measured_row_h: 30.0, overscan_top: 0.0, overscan_bottom: 0.0, block_h: 0.0, header_hs: Vec.new(), footer_hs: Vec.new(), needs_row: false, lists: Vec.new(), varied: Vec.new(), away: Vec.new() })
     let app = App.new<TestDeclMsg>(move inp)
     app.page("g", "G") { p =>
         p.collection("g", 0u64) { c =>
@@ -6030,7 +6022,7 @@ test "a grouped list scrolled past its first section" {
     let below = col.sections[1].clone()
     // Those on screen and no others: the second section's own rows start after 3 rows and two headers
     assert(col.sections[0].rows.len() == 0u64 && below.rows.len() < 30u64)
-    assert(below.first_visible <= 17u64 && below.first_visible + below.rows.len() == 30u64)
+    assert(below.first_visible > 4u64 && below.first_visible <= 9u64 && below.first_visible + below.rows.len() == 30u64)
 }
 
 test "pr94 blocker 1: shared ui_grid_layout guarantees every visible tile is inside planned range across all widths and offsets" {
@@ -6694,10 +6686,11 @@ priv fn test_scrolled_inputs(platform: u32, offset_y: f64) -> UiFrameInputs {
 }
 
 test "every section of a list builds the rows near the screen, 100,000 rows down" {
-    let row_h: f64 = 52.0
+    let row_h: f64 = 30.0
     let sections: u64 = 3u64
     let per: u64 = 100000u64
-    let sec_h = 26.0 + per.to_f64() * row_h
+    // With the room above the next one
+    let sec_h = 26.0 + per.to_f64() * row_h + UI_MAC_LIST_GAP
     for s in 0..sections {
         for step in 0..3u64 {
             let row = if step == 0u64 { 300u64 } else if step == 1u64 { 50000u64 } else { 99980u64 }
@@ -6714,10 +6707,10 @@ test "every section of a list builds the rows near the screen, 100,000 rows down
                 }
             }
             let secs = app.plan.destinations[0].root_page.collections[0].sections.clone()
-            assert(built > 13u64 && built < 40u64)
+            assert(built >= 23u64 && built < 50u64)
             for k in 0..sections {
                 if k == s {
-                    assert(secs[k].first_visible <= row && secs[k].first_visible + secs[k].rows.len() >= row + 14u64)
+                    assert(secs[k].first_visible <= row && secs[k].first_visible + secs[k].rows.len() >= row + 20u64)
                 }
             }
         }
@@ -6769,18 +6762,18 @@ test "a page keeps its blocks in order, scrolls as one and stays lazy" {
             assert(page.collections[page.blocks[1].first].id == "big" && page.collections[page.blocks[2].first].id == "late")
             assert(page.blocks[3].kind == UI_BLOCK_FORM && page.blocks[3].first == 2u64 && page.blocks[3].end == 3u64)
             // The second list is far below the screen: none of its rows are built
-            assert(built > 0u64 && built < 40u64)
+            assert(built > 0u64 && built < 50u64)
             assert(page.collections[page.blocks[2].first].sections[0].rows.len() == 0u64)
             // The page is as tall as everything in it
             let si = rt_ensure_scroll(mut rt, "p::page0")
-            assert(rt.scrolls[si].mac_y.max_offset_f64 + 700.0 > 150000.0 * 52.0)
+            assert(rt.scrolls[si].mac_y.max_offset_f64 + 700.0 > 150000.0 * 30.0)
             window_destroy(app_st.win)
         }
         host_tiled_scroll_set_enabled(had_tiles)
     }
 
     // Scrolled to the second list, only that one builds rows
-    let app = App.new<TestDeclMsg>(test_scrolled_inputs(PLATFORM_MACOS, 100000.0 * 52.0 + 16.0 + 5000.0 * 52.0))
+    let app = App.new<TestDeclMsg>(test_scrolled_inputs(PLATFORM_MACOS, 8.0 + 100000.0 * 30.0 + UI_MAC_LIST_GAP + 5000.0 * 30.0))
     app.page("p", "P") { p =>
         p.virtual_list("big", 100000u64) { r => r.id("b_${r.index}") }
         p.virtual_list("late", 50000u64) { r => r.id("l_${r.index}") }
@@ -6788,7 +6781,7 @@ test "a page keeps its blocks in order, scrolls as one and stays lazy" {
     let page = app.plan.destinations[0].root_page.clone()
     assert(page.collections[0].sections[0].rows.len() == 0u64)
     let late = page.collections[1].sections[0].clone()
-    assert(late.first_visible > 4900u64 && late.first_visible <= 5000u64 && late.rows.len() > 13u64 && late.rows.len() < 40u64)
+    assert(late.first_visible > 4900u64 && late.first_visible <= 5000u64 && late.rows.len() > 23u64 && late.rows.len() < 50u64)
 }
 
 test "an empty list makes way for a page's other blocks and an empty state is one of them" {
@@ -6964,7 +6957,7 @@ test "a list told to scroll to its top goes there and not to where it is" {
 test "a page stays where it is while blocks above its list come and go, and opens at its top with another list" {
     for i in 0..2u64 {
         for step in 0..5u64 {
-            let inp = test_scrolled_inputs(if i == 0u64 { PLATFORM_MACOS } else { PLATFORM_IOS }, 52000.0)
+            let inp = if i == 0u64 { test_scrolled_inputs(PLATFORM_MACOS, 28000.0) } else { test_scrolled_inputs(PLATFORM_IOS, 52000.0) }
             inp.scroll_metrics[0].lists.push("all")
             let app = App.new<TestDeclMsg>(move inp)
             app.page("p", "P") { p =>
@@ -7236,7 +7229,7 @@ test "a list below a picture and wrapped text shows the row it was scrolled to" 
                 // 1: the top of the list. 2: 5,000 rows further
                 if deep > 0u64 {
                     let s = rt_ensure_scroll(mut rt, "p::page0")
-                    rt.scrolls[s].mac_y.offset_f64 = 1600.0 + (deep - 1u64).to_f64() * 5000.0 * 52.0
+                    rt.scrolls[s].mac_y.offset_f64 = 1600.0 + (deep - 1u64).to_f64() * 5000.0 * 30.0
                 }
                 let moving = true
                 let frames: u64 = 0u64
@@ -7276,7 +7269,7 @@ test "a list below a picture and wrapped text shows the row it was scrolled to" 
     }
 }
 
-test "the stripes under a table run to the bottom of its page only when it is the last block" {
+test "a table has no stripes under its last row, whether or not it is its page's last block" {
     provide { BkHost } {
         let counts: Vec<u64> = Vec.new()
         for last in [true, false] {
@@ -7294,13 +7287,13 @@ test "the stripes under a table run to the bottom of its page only when it is th
             let _ = ui_render_mac(mut rt, mut app_st.win, mut app_st.ctx, app.plan.clone(), false)
             let n: u64 = 0u64
             for u in app_st.ctx.ui_layers[LAYER_BASE_CHROME.to_u64()] {
-                if test_color_near(Color.rgba(u.fill_color.x, u.fill_color.y, u.fill_color.z, u.fill_color.w), app_st.ctx.palette.alternating_row_bg, 0.001) { n = n + 1u64 }
+                // A form's cards may have the same colour, but not a table row's 28 pt
+                if u.rect.w == 56.0 && test_color_near(Color.rgba(u.fill_color.x, u.fill_color.y, u.fill_color.z, u.fill_color.w), mac_row_stripe(app_st.ctx), 0.001) { n = n + 1u64 }
             }
             counts.push(n)
             window_destroy(app_st.win)
         }
-        assert(counts[1] == 1u64) // the second row's
-        assert(counts[0] > 8u64)
+        assert(counts[0] == 1u64 && counts[1] == 1u64) // the second row's
     }
 }
 
@@ -7355,7 +7348,7 @@ test "tiled lists: a tile lacks rows of any section, and every section's rows ar
         let rt = UiWindowRuntime.new("TiledSecs", "dev.bloodkit.tiledsecs")
         for step in 0..4u64 {
             // The top, a row far down in the first section, the seam, and far down in the second one
-            let at: f64 = if step == 0u64 { 0.0 } else if step == 1u64 { 400.0 * 52.0 } else if step == 2u64 { 1000.0 * 52.0 - 200.0 } else { 1700.0 * 52.0 }
+            let at: f64 = if step == 0u64 { 0.0 } else if step == 1u64 { 400.0 * 30.0 } else if step == 2u64 { 1000.0 * 30.0 - 200.0 } else { 1700.0 * 30.0 }
             rt.scrolls[rt_ensure_scroll(mut rt, "p::page0")].mac_y.offset_f64 = at
             for pass in 0..2u64 {
                 let inp = UiFrameInputs.empty()
@@ -7369,18 +7362,18 @@ test "tiled lists: a tile lacks rows of any section, and every section's rows ar
                     }
                 }
                 let col = app.plan.destinations[0].root_page.collections[0].clone()
-                assert(col.sections[0].rows.len() + col.sections[1].rows.len() < 30u64)
-                let places = ui_section_places(PLATFORM_MACOS, col, 52.0, [], [])
-                assert(8.0 + places[0].rows_y == 34.0 && 8.0 + places[1].rows_y == 34.0 + 1000.0 * 52.0 + 26.0)
+                assert(col.sections[0].rows.len() + col.sections[1].rows.len() < 50u64)
+                let places = ui_section_places(PLATFORM_MACOS, col, 30.0, [], [])
+                assert(8.0 + places[0].rows_y == 34.0 && 8.0 + places[1].rows_y == 34.0 + 1000.0 * 30.0 + UI_MAC_LIST_GAP + 26.0)
                 rt.tiles_short = false
                 rt.tiles_short_runs = 0u32
                 let tiles = test_host_tiles(at, 640.0, 0.0, false, 256.0)
                 let y = tiles.0
                 while y < tiles.1 {
-                    assert(rt_tile_gen(mut rt, col, places.view_of(), 8.0, 52.0, y, y + 256.0, 9u64) == 9u64)
+                    assert(rt_tile_gen(mut rt, col, places.view_of(), 8.0, 30.0, y, y + 256.0, 9u64) == 9u64)
                     y = y + 256.0
                 }
-                assert(rt_tile_gen(mut rt, col, places.view_of(), 8.0, 52.0, 90000.0 - at * 0.5, 90256.0 - at * 0.5, 9u64) != 9u64)
+                assert(rt_tile_gen(mut rt, col, places.view_of(), 8.0, 30.0, 50000.0 - at * 0.5, 50256.0 - at * 0.5, 9u64) != 9u64)
                 // As after the first real frame
                 rt.scrolls[rt_ensure_scroll(mut rt, "p::page0")].rows_y = 8.0
             }
@@ -8053,8 +8046,9 @@ test "list_rows_have_one_place" {
         let header = ui_section_header_height(PLATFORM_MACOS, is_table, "Alpha", 0.0)
         assert(places.len() == 2u64 && places[0].rows_before == 0u64 && places[1].rows_before == 6u64)
         assert(places[0].header_y == 0.0 && places[0].rows_y == header)
-        // One section ends where the next one's header begins, and a row one row height below the one before
-        assert(places[1].header_y == places[0].end_y && places[0].end_y == header + 6.0 * row_h.to_f64())
+        // A list has some room between one section's end and the next one's header, a table none. A row is one row height below the
+        // one before
+        assert(places[1].header_y == places[0].end_y + (if is_table { 0.0 } else { UI_MAC_LIST_GAP }) && places[0].end_y == header + 6.0 * row_h.to_f64())
         assert(ui_row_y(places[1], 0u64, row_h) == places[1].header_y + header)
         assert(ui_row_y(places[1], 3u64, row_h) - ui_row_y(places[1], 2u64, row_h) == row_h.to_f64())
         // A row is drawn inside its space and no other's
@@ -8292,8 +8286,10 @@ test "a fitted picture is a square in the middle, and what is below it knows whe
                 if h.label == "Art" { art = h.rect }
                 if h.label == "Small art" { small = h.rect }
             }
-            let room = ui_mac_form_box_w(width, false) - 20.0
-            let want: f32 = if room < 400.0 { room } else { 400.0 }
+            // The hero has no card, whose edges the small one stays 10 pt away from
+            let box_w = fmin_f32(ui_mac_form_box_w(width, false), MAC_FORM_MAX_W)
+            let room = box_w - 20.0
+            let want: f32 = if box_w < 400.0 { box_w } else { 400.0 }
             let want_small: f32 = if room < 300.0 { room } else { 300.0 }
             assert((art.w - want).abs() < 0.1 && art.w == art.h)
             assert((small.w - want_small).abs() < 0.1 && small.w == small.h)

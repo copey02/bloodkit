@@ -13,6 +13,7 @@ import sys
 
 sys.dont_write_bytecode = True
 import bk_api
+import bk_lint
 from diagnostics import parse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,7 +56,11 @@ if "--check-docs" in sys.argv[1:]:
     sys.exit()
 assert subprocess.check_output([BK, "api"], cwd=ROOT) == (ROOT / "docs/llms.txt").read_bytes()
 for alias in ("app.page", "p.virtual_list", "r.icon", "c.rows", "f.section", "s.canvas", "fx.undo",
-              "UiScene.fold", "UiChaosSession.inject", "ui_chaos_fuzz"):
+              "UiScene.fold", "UiChaosSession.inject", "ui_chaos_fuzz",
+              "cv.image", "g.symbol", "i.title", "a.on_seek", "n.artwork", "b.icon", "w.poll",
+              "Chat.composer", "ChatComposer.max_lines", "ChatPrompt.choice", "RichFind.next", "TableColumn.flex",
+              "SwipeAction.destructive", "NotifyAction.reply", "MarkdownOptions.with_streaming", "CodeOptions.new",
+              "DiffOptions.with_path"):
     assert b"pub fn " in subprocess.check_output([BK, "api", "show", alias], cwd=ROOT)
 
 shown = subprocess.check_output([BK, "api", "show", "UiTextLayout", "md_layout"], cwd=ROOT, text=True)
@@ -66,8 +71,8 @@ for name in ("webview", "s.video"):
 
 for name in ("rows100k", "log", "player"):
     result = lint(ROOT, name, "--allow-warnings")
-    # The draw-cost rules are advice and fire on real work in log and player.
-    assert result["ok"] and not any(d["stage"] == "bloodkit" and not d["code"].startswith("bk/draw-")
+    # The rules about cost and looks are advice, and right about log and player.
+    assert result["ok"] and not any(d["stage"] == "bloodkit" and d["code"] not in bk_lint.ADVISORY
                                     for d in result["diagnostics"])
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -122,8 +127,6 @@ shader, = parse("shader.metal:31:9: error: bad declaration", "metal")
 assert shader["line"] == 31 and shader["column"] == 9
 
 # Draw-loop, draw-sort, draw-scan and interpolation shorthand, without a compile.
-import bk_lint
-
 helpers = """
 fn visible(data: Data) -> Vec<u64> {
     let out = Vec.new<u64>()
@@ -152,3 +155,34 @@ found = Counter(d["code"][3:] for path, text in files.items()
                 for d in bk_lint.scan(path, text, parsed[path], set(), {}, table))
 assert found == Counter({"draw-loop": 1, "draw-scan": 1, "draw-sort": 2, "interp-shorthand": 1, "unstable-id": 1}), found
 print("draw-cost and interpolation rules ok")
+
+# Looks: what a form's box holds, and three full stops.
+def looks(body):
+    tokens = bk_lint.tokenize(body)
+    return Counter(d["code"][3:] for d in bk_lint.scan(Path("draw.blood"), body, tokens, set(), {}))
+
+
+section = 'pub fn draw(mut app: App<Msg>) { app.page("p", "P") { p => p.form { f => f.section("") { s => %s } } } }'
+steep = 's.button_row { b => b.button("a", "Steep", "timer", .Primary, .Steep) }'
+save = 's.prominent_button("save", "Save", "", .Save)'
+for body, wrong in [
+        (steep, 0), (steep + '; ' + save, 0), ('s.image_fit("tea.jpg", 200.0); ' + steep, 0),
+        ('s.value("Tin", "Full"); ' + steep, 1),
+        ('s.value("Tin", "Full"); ' + save, 1),
+        ('if win.on { ' + save + ' }\n s.switch("on", "On", mut win.on)', 1),
+        (save, 0),
+        ('if win.on { s.text("Wait") } else { ' + save + ' }', 0),
+        ('s.button("save", "Save", .Save); s.value("Tin", "Full")', 0),
+        ('// bk-lint: allow grouped-buttons\n s.value("Tin", "Full"); ' + save, 0)]:
+    assert looks(section % body) == Counter({"grouped-buttons": 1} if wrong else {}), (body, looks(section % body))
+for body in (steep, save):
+    assert looks(section.replace('section("")', 'section("Tea")') % body) == Counter({"grouped-buttons": 1}), body
+# The next section starts anew
+two = section.replace("%s", 's.value("Tin", "Full") }\n f.section("") { s => ' + save)
+assert not looks(two), looks(two)
+
+tint = "pub fn draw(mut app: App<Msg>) { %s }"
+for text, wrong in [("Loading...", 1), ("${name}...", 1), ("Loading…", 0), ("0...9", 0), ("...", 0)]:
+    assert looks(tint % f'p.toolbar_button("go", "{text}", "plus", .Plain, .Go)')["ascii-ellipsis"] == wrong, text
+assert not looks('fn f() { std.debug.print("wait...") }')
+print("rules about looks ok")

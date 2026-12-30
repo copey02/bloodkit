@@ -3,7 +3,7 @@ namespace plants
 priv const ALL: u64 = 3u64
 
 priv fn status_name(s: Status) -> str {
-    match s { .Fine => "Fine", .Today => "Water today", .Overdue => "Overdue" }
+    match s { .Fine => "Fine", .Today => "Due Today", .Overdue => "Overdue" }
 }
 
 priv fn status_symbol(s: Status) -> str {
@@ -14,8 +14,10 @@ priv fn status_tint(s: Status) -> bloodkit.UiTint {
     match s { .Fine => .Green, .Today => .Blue, .Overdue => .Orange }
 }
 
-priv fn room_tint(room: u64) -> bloodkit.UiTint {
-    if room == 0u64 { .Green } else if room == 1u64 { .Teal } else { .Orange }
+/// "Tomorrow · Dec 30, 2026"
+priv fn next_watering(p: Plant, clock: bloodkit.UiClock) -> str {
+    let at = due(p, clock.now_s)
+    "${clock.relative_day(at)} · ${clock.format_date(at, bloodkit.DATE_FMT_MEDIUM, bloodkit.DATE_FMT_NONE)}"
 }
 
 priv fn order(a: f64, b: f64, ascending: bool) -> std.Ordering {
@@ -35,7 +37,7 @@ priv fn rows_for(data: Data, win: Win, room: u64, now: f64) -> Vec<u64> {
         let x = data.plants[a]
         let y = data.plants[b]
         if win.sort == "Room" { order(x.room.to_f64(), y.room.to_f64(), win.ascending) }
-        else if win.sort == "Next Water" { order(due(x, now), due(y, now), win.ascending) }
+        else if win.sort == "Next Water" || win.sort == "Status" { order(due(x, now), due(y, now), win.ascending) }
         else if win.sort == "Height" { order(x.height[5].to_f64(), y.height[5].to_f64(), win.ascending) }
         else { order(x.id.to_f64(), y.id.to_f64(), win.ascending) }
     }
@@ -44,51 +46,60 @@ priv fn rows_for(data: Data, win: Win, room: u64, now: f64) -> Vec<u64> {
 
 priv fn inspector(mut data: Data, i: u64, clock: bloodkit.UiClock, mut p: bloodkit.Page<Msg>) {
     let id = data.plants[i].id
-    let next = clock.format_date(due(data.plants[i], clock.now_s), bloodkit.DATE_FMT_MEDIUM, bloodkit.DATE_FMT_NONE)
     p.form { f =>
-        f.section(data.plants[i].name.clone()) { s =>
+        f.section("Care") { s =>
             s.value("Species", data.plants[i].latin.clone())
-            s.value("Next water", next)
-            s.stepper("every_${id}", "Every (days)", mut data.plants[i].every, 1.0, 60.0, 1.0)
+            s.value("Next Watering", next_watering(data.plants[i], clock))
+            s.stepper("every_${id}", "Water Every (days)", mut data.plants[i].every, 1.0, 60.0, 1.0)
             s.picker("room_${id}", "Room", mut data.plants[i].room, room_names())
             s.segmented("light_${id}", "Light", mut data.plants[i].light, ["Low", "Medium", "Bright"])
         }
-        f.section("Height (cm)") { s =>
-            s.bar_chart("height_${id}", ["Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], data.plants[i].height.clone(), .Green, 130.0)
+        f.section("") { s => s.prominent_button("water_${id}", "Water Now", "drop.fill", .Water(id)) }
+        f.section("Height") { s =>
+            s.bar_chart_ex("height_${id}", last_months(clock, 6u64), data.plants[i].height.clone(), "cm", .Accent, 130.0)
         }
         f.section("Notes") { s =>
-            s.text_area("notes_${id}", "Notes", mut data.plants[i].notes, 64.0)
-        }
-        f.section("") { s =>
-            s.prominent_button("water_${id}", "Water Now", "drop.fill", .Water(id))
+            s.text_area("notes_${id}", "Care Notes", mut data.plants[i].notes, 96.0)
         }
     }
 }
 
-priv fn room_page(mut data: Data, mut win: Win, room: u64, clock: bloodkit.UiClock, ios: bool, compact: bool, mut d: bloodkit.Destination<Msg>) {
+priv fn room_page(mut data: Data, mut win: Win, room: u64, clock: bloodkit.UiClock, waiting: u32, ios: bool, compact: bool, mut d: bloodkit.Destination<Msg>) {
     let rooms = room_names()
     let rows = rows_for(data, win, room, clock.now_s)
     d.search(mut win.search, "Search plants")
-    d.toolbar_button("water_all", "Water All Due", "drop", .Plain, .WaterAll)
+    if ios {
+        // The Mac's table sorts by its column headings.
+        d.toolbar_menu("sort", "Sort", "arrow.up.arrow.down") { m =>
+            let names = sort_names()
+            for k in 0..names.len() {
+                if names[k] == "Room" && room != ALL { continue }
+                m.option(names[k], win.sort == names[k], .SortBy(k))
+            }
+        }
+    }
+    d.toolbar_button_disabled("water_all", "Water All Due", "drop", .Plain, waiting == 0u32, .WaterAll)
+    d.keep_detail()
+    d.show_detail(win.detail_requests)
     if rows.len() == 0u64 {
         d.no_results("magnifyingglass", "No Matching Plants", "Try another name or species.")
         return
     }
     d.collection("plants", rows.len()) { c =>
-        c.column("Plant", 220.0, 150.0)
-        if room == ALL { c.column("Room", 100.0, 80.0) }
-        c.column("Next Water", 110.0, 90.0)
-        c.column("Height", 70.0, 60.0)
-        c.column("Status", 100.0, 84.0)
+        c.column("Plant", 220.0, 130.0)
+        if room == ALL { c.column("Room", 110.0, 96.0) }
+        c.column("Next Water", 110.0, 88.0)
+        c.column_right("Height", 76.0, 68.0)
+        c.column("Status", 96.0, 84.0)
         c.sort(mut win.sort, mut win.ascending)
         c.with_selection(mut win.selected) { c =>
             c.id_at { i => "plant_${data.plants[rows[i]].id}" }
             c.rows { r =>
                 let p = data.plants[rows[r.index]]
                 let st = status(p, clock)
-                let next = clock.format_date(due(p, clock.now_s), bloodkit.DATE_FMT_MEDIUM, bloodkit.DATE_FMT_NONE)
+                let next = clock.relative_day(due(p, clock.now_s))
                 r.id("plant_${p.id}")
-                r.icon(p.symbol.clone(), room_tint(p.room))
+                r.icon(p.symbol.clone(), .Gray)
                 r.title(p.name.clone())
                 r.cell("Plant", p.name.clone())
                 r.cell("Room", rooms[p.room].clone())
@@ -96,10 +107,12 @@ priv fn room_page(mut data: Data, mut win: Win, room: u64, clock: bloodkit.UiClo
                 r.cell("Height", "${p.height[5].to_i64()} cm")
                 r.cell("Status", status_name(st))
                 if ios {
-                    if compact { r.subtitle(p.latin.clone()) }
-                    r.value(clock.relative_day(due(p, clock.now_s)))
+                    r.subtitle(p.latin.clone())
+                    r.value(next)
                     r.badge(status_symbol(st), status_tint(st))
                     r.on_tap(.Open(p.id, compact))
+                } else {
+                    r.on_double_tap(.ShowDetails)
                 }
                 r.swipe_leading("Water", "drop.fill", .Blue, .Water(p.id))
             }
@@ -121,7 +134,6 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     app.on_startup(.Start)
     app.nav_path(mut win.path)
     app.active_destination(mut win.tab)
-    app.shortcut("d", bloodkit.MOD_CMD, "Water All Due", .WaterAll)
     let clock = app.clock()
     let ios = app.is_ios()
     let compact = app.is_compact()
@@ -130,10 +142,11 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     let symbols: Vec<str> = ["sofa.fill", "fork.knife", "sun.max.fill"]
     // bk-lint: allow draw-scan (sixteen plants)
     let waiting = thirsty(data, clock).to_u32()
+    if waiting > 0u32 { app.shortcut("w", bloodkit.MOD_CMD | bloodkit.MOD_SHIFT, "Water All Due", .WaterAll) }
     app.destination("all", if ios { "Plants" } else { "All Plants" }, "leaf.fill") { d =>
         d.badge(waiting)
         // bk-lint: allow draw-sort (sixteen plants)
-        room_page(mut data, mut win, ALL, clock, ios, compact, mut d)
+        room_page(mut data, mut win, ALL, clock, waiting, ios, compact, mut d)
     }
     for k in 0u64..ALL {
         app.destination(ids[k].clone(), rooms[k].clone(), symbols[k].clone()) { d =>
@@ -142,7 +155,7 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
             // bk-lint: allow draw-loop (sixteen plants)
             for i in 0..data.plants.len() { if data.plants[i].room == k { n += 1u32 } }
             d.count(n)
-            room_page(mut data, mut win, k, clock, ios, compact, mut d)
+            room_page(mut data, mut win, k, clock, waiting, ios, compact, mut d)
         }
     }
 }

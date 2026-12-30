@@ -1253,10 +1253,22 @@ pub fn ctx_add_shadow(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, 
 
 pub fn ctx_add_liquid_glass(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, tint: Color, strength: f32, nested: bool) {
     if r.w <= 0.5 || r.h <= 0.5 { return }
+    if ctx_add_solid_glass(mut ctx, layer, r, radius) { return }
+    ctx_push_liquid_glass(mut ctx, layer, r, radius, tint, strength, nested, false)
+}
+
+/// Glass filled with the colour `fill`, for a button in the app's tint. What is behind it hardly shows, so ink that reads on
+/// `fill` (`ui_filled_pair`) reads on the glass, whatever it lies on.
+priv fn ctx_add_prominent_glass(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, fill: Color) {
+    if r.w <= 0.5 || r.h <= 0.5 { return }
     if ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32 {
-        ctx_add_rect(mut ctx, layer, r, ctx.palette.surface_elevated, radius, 1.0, ctx.palette.border_strong)
+        ctx_add_rect(mut ctx, layer, r, fill, radius, if ctx.prefs.increase_contrast != 0u32 { 1.0 } else { 0.0 }, ctx.palette.border_strong)
         return
     }
+    ctx_push_liquid_glass(mut ctx, layer, r, radius, fill, 1.0, false, true)
+}
+
+priv fn ctx_push_liquid_glass(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, tint: Color, strength: f32, nested: bool, prominent: bool) {
     ctx.needs_blur_pyramid = true
     let need_mips: u32 = if !nested && fmin_f32(r.w, r.h) <= 44.0 { 4u32 } else { 6u32 }
     if ctx.max_blur_mip < need_mips { ctx.max_blur_mip = need_mips }
@@ -1269,7 +1281,7 @@ pub fn ctx_add_liquid_glass(mut ctx: RenderContext, layer: u32, r: Rect, radius:
         params0: Vec4 { x: radius * ctx.scale, y: 0.5 * ctx.scale, z: UI_MODE_LIQUID_GLASS, w: 1.0 },
         params1: Vec4 { x: if ctx.is_light_mode { 1.0 } else { 0.0 }, y: strength, z: 0.0, w: ctx.scale },
         params2: Vec4 { x: if nested { 1.0 } else { 0.0 }, y: 0.0, z: 0.0, w: 0.0 },
-        params3: Vec4.zero(),
+        params3: Vec4 { x: if prominent { 1.0 } else { 0.0 }, y: 0.0, z: 0.0, w: 0.0 },
         params4: Vec4.zero(),
         xform: id_xform(),
     }
@@ -1320,8 +1332,18 @@ pub fn ctx_add_lift_lens(mut ctx: RenderContext, layer: u32, r: Rect, radius: f3
     ctx.ui_layers[clamp_l(layer)].push(inst)
 }
 
+/// What stands in for glass with Reduce Transparency or Increase Contrast: nothing shows through it, and it has an edge.
+/// False if neither is on, and then nothing is drawn.
+priv fn ctx_add_solid_glass(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32) -> bool {
+    if ctx.prefs.reduce_transparency == 0u32 && ctx.prefs.increase_contrast == 0u32 { return false }
+    let fill = color_over(ctx.palette.surface_elevated, ctx.palette.canvas_bg)
+    ctx_add_rect(mut ctx, layer, r, fill, radius, 1.0, ctx.palette.border_strong)
+    true
+}
+
 pub fn ctx_add_apple_material(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, variant: u32) {
     if r.w <= 0.5 || r.h <= 0.5 { return }
+    if ctx_add_solid_glass(mut ctx, layer, r, radius) { return }
     ctx.needs_blur_pyramid = true
     ctx.max_blur_mip = 6u32
     let inst = UIInstance {
@@ -1381,8 +1403,11 @@ pub fn ctx_add_cutout(mut ctx: RenderContext, r: Rect, radius: f32, opacity: f32
     })
 }
 
+/// The system's own glass under the page, which has to be cut out there (`ctx_add_cutout`). With Reduce Transparency or
+/// Increase Contrast a solid pane is drawn over it instead.
 pub fn ctx_add_native_glass(mut ctx: RenderContext, id: u32, r: Rect, radius: f32, alpha: f32, style: u32) {
     if r.w <= 1.0 || r.h <= 1.0 { return }
+    if ctx_add_solid_glass(mut ctx, ctx_current_layer(ctx, LAYER_GLASS_CHROME), r, radius) { return }
     ctx.glass_regions.push(GlassRegion {
         x: ctx_dir_x(ctx, r.x, r.w), y: r.y, w: r.w, h: r.h,
         radius_pt: radius,
@@ -1562,7 +1587,7 @@ pub fn ctx_add_text_centered(
     ctx_add_text_centered_style(mut ctx, layer, text, r, size_pt, weight, if mono { FONT_MONO } else { FONT_PROPORTIONAL }, col, vibrancy)
 }
 
-/// What shows on one line of a text with a line break: its first line, and `...` if any text follows. Nothing without a break.
+/// What shows on one line of a text with a line break: its first line, and `…` if any text follows. Nothing without a break.
 priv fn text_first_line(text: str) -> Option<str> {
     let n = text.len()
     let end: u64 = 0u64
@@ -1572,10 +1597,10 @@ priv fn text_first_line(text: str) -> Option<str> {
     while next < n && (text.byte(next) == 10u8 || is_space_b(text.byte(next))) { next = next + 1u64 }
     while end > 0u64 && is_space_b(text.byte(end - 1u64)) { end = end - 1u64 }
     let first = text_slice(text, 0u64, end)
-    .Some(if next < n { "${first}..." } else { first })
+    .Some(if next < n { "${first}…" } else { first })
 }
 
-/// Emits single-line text cleanly truncated with a trailing ellipsis (`...`) if it exceeds `max_w`.
+/// Emits single-line text cleanly truncated with a trailing ellipsis (`…`) if it exceeds `max_w`.
 /// Of a text with line breaks it shows the first line, and VoiceOver reads all of it.
 /// Uses single-call CoreText `bk_text_truncate_bytes` (zero binary-search FFI loops!).
 pub fn ctx_add_text_truncated_style(
@@ -1612,7 +1637,7 @@ pub fn ctx_add_text_truncated_style(
     if full.w <= max_w {
         return ctx_add_text_style(mut ctx, layer, text, x, y, size_pt, weight, font_style, col, vibrancy).w
     }
-    let ell = "..."
+    let ell = "…"
     let ell_w = ctx_measure_text_style(mut ctx, ell, size_pt, weight, font_style).w
     let budget = max_w - ell_w
     ctx_push_decorative(mut ctx)
@@ -1639,7 +1664,7 @@ pub fn ctx_add_text_truncated_style(
     drawn_sz.w
 }
 
-/// Emits single-line text cleanly truncated with a trailing ellipsis (`...`) if it exceeds `max_w`.
+/// Emits single-line text cleanly truncated with a trailing ellipsis (`…`) if it exceeds `max_w`.
 /// Of a text with line breaks it shows the first line, and VoiceOver reads all of it.
 pub fn ctx_add_text_truncated(
     mut ctx: RenderContext,
@@ -1731,7 +1756,8 @@ pub fn ctx_add_rect_over_images(mut ctx: RenderContext, layer: u32, r: Rect, col
     ctx.card_layers[clamp_l(layer)].push(inst)
 }
 
-/// Draws a texture aspect-filled (`cover`, center-cropped with zero distortion) into `r`.
+/// Draws a texture aspect-filled (`cover`, center-cropped with zero distortion) into `r`, with `palette.image_ring` just
+/// inside its edge, so that a picture as light or as dark as the page still has one.
 pub fn ctx_add_image_fill(
     mut ctx: RenderContext,
     layer: u32,
@@ -1766,9 +1792,9 @@ pub fn ctx_add_image_fill(
         rect: ctx_to_px(ctx, r),
         clip_rect: ctx_clip_px(ctx),
         uv_rect: Vec4 { x: u0, y: v0, z: u1, w: v1 },
-        border_color: color_to_vec4(Color.clear()),
+        border_color: color_to_vec4(ctx.palette.image_ring),
         tint_color: color_to_vec4(Color.clear()),
-        params0: Vec4 { x: radius * ctx.scale, y: 0.0, z: 0.0, w: fclamp_f32(opacity, 0.0, 1.0) },
+        params0: Vec4 { x: radius * ctx.scale, y: 0.5 * ctx.scale, z: 0.0, w: fclamp_f32(opacity, 0.0, 1.0) },
         params1: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
         params2: Vec4 { x: 1.0, y: 1.0, z: tex_id.to_f32(), w: 0.0 },
         params3: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: ctx.scale },
@@ -1946,7 +1972,7 @@ pub fn ctx_add_wrapped_text_style_clamped(
         let e = ctx.wrap_ends[i].to_u64()
         if y + lh * 2.0 < seen.y || y - lh > seen.y + seen.h {
         } else if truncated && i + 1u64 == draw_count && s < text.len() {
-            // Final clamped line: truncate remaining tail cleanly with ellipsis ("...")
+            // Final clamped line: truncate remaining tail cleanly with ellipsis (`…`)
             let tail = text_slice(text, s, text.len())
             let _ = ctx_add_text_truncated_style(mut ctx, layer, tail, r.x, y, r.w, size_pt, weight, font_style, col, vibrancy)
         } else if e > s && e <= text.len() {
@@ -1983,7 +2009,7 @@ pub fn ctx_add_wrapped_text(
 }
 
 /// CoreText word-wrapped text with an optional maximum line count (`max_lines > 0`).
-/// When text exceeds `max_lines`, the final visible line is truncated cleanly with an ellipsis (`...`).
+/// When text exceeds `max_lines`, the final visible line is truncated cleanly with an ellipsis (`…`).
 pub fn ctx_add_wrapped_text_clamped(
     mut ctx: RenderContext,
     layer: u32,
@@ -2399,14 +2425,19 @@ pub fn ctx_resolve_native_text_layout(mut ctx: RenderContext) needs { BkHost } {
         let occ_cnt = ctx.native_text_occluders.len().to_u32() - occ_start
 
         // Keep corresponding HitRegion's clip in exact sync for VoiceOver & hit-testing
+        let above: f32 = 0.0
         if p.hit_index < ctx.hit_regions.len() {
+            // A region that starts above its field, for the name there: as much of that as can be seen
+            if !occluded && vis.y <= p.rect.y + 0.5 {
+                above = fmax_f32(p.rect.y - fmax_f32(ctx.hit_regions[p.hit_index].rect.y, if p.has_clip { p.clip_rect.y } else { 0.0 }), 0.0)
+            }
             if occluded {
                 if !away { ctx.hit_regions[p.hit_index].ax_rect = Rect.zero() }
                 ctx.hit_regions[p.hit_index].has_clip = true
                 ctx.hit_regions[p.hit_index].clip_rect = Rect.zero()
             } else {
                 ctx.hit_regions[p.hit_index].has_clip = true
-                ctx.hit_regions[p.hit_index].clip_rect = vis
+                ctx.hit_regions[p.hit_index].clip_rect = Rect.new(vis.x, vis.y - above, vis.w, vis.h + above)
             }
         }
 
@@ -2451,6 +2482,7 @@ pub fn ctx_resolve_native_text_layout(mut ctx: RenderContext) needs { BkHost } {
             occ_off: occ_start, occ_count: if occluded { 0u32 } else { occ_cnt },
             edit_rev: p.edit_rev,
             marks_off: m_off, marks_len: m_len,
+            touch_above: above,
         })
     }
 }
@@ -3519,7 +3551,7 @@ pub fn ctx_push_surface(mut ctx: RenderContext, info: SurfaceInfo) needs { BkHos
     ctx.surface_keyboard_h = info.keyboard_height_pt
     ctx.surface_flags = info.flags
 
-    let base_c = ctx.palette.canvas_bg
+    let base_c = if (info.flags & SURFACE_CLEAR) != 0u32 { Color.clear() } else { ctx.palette.canvas_bg }
     let acc_a = if ctx.is_light_mode { Color.rgb(0.84, 0.89, 0.97) } else { Color.rgb(0.10, 0.24, 0.42) }
     let acc_b = if ctx.is_light_mode { Color.rgb(0.92, 0.90, 0.95) } else { Color.rgb(0.18, 0.14, 0.26) }
     ctx_set_backdrop(mut ctx, 1.0, 1.0, base_c, acc_a, acc_b)

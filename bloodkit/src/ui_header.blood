@@ -1,0 +1,367 @@
+namespace bloodkit
+
+// --- What a page is about (`Page.header`) ---
+//
+// The head of an album, a person, a place or a product: its picture, its name, a line or two about it, and what can be done
+// with it. It stands on the page itself, above the first block and in the slot of `Page.hero_image`. Where there is room the
+// words are beside the picture and the buttons end where it ends; on a phone all of it is in the middle, one below the other.
+
+/// Built by `Page.header`.
+pub struct PageHeader<Msg> {
+    pub plan: UiHeaderPlan
+    pub art_path: str
+    pub art_symbol: str
+    pub art_label: str
+    /// 0 without a picture
+    pub art_size: f32
+    /// `UiFrameInputs.pane`
+    pub pane: str
+    pub clicked_id: str
+    pub emitted: Vec<Msg>
+}
+
+/// The picture, shown whole and at most `size` points wide and high. `ax_label` is what VoiceOver says of it.
+pub fn PageHeader.artwork<Msg>(mut h: PageHeader<Msg>, path: str, placeholder_symbol: str, ax_label: str, size: f32 = 240.0) {
+    h.art_path = path.clone()
+    h.art_symbol = placeholder_symbol.clone()
+    h.art_label = ax_label.clone()
+    h.art_size = fmax_f32(size, 1.0)
+}
+
+/// The name in large letters. Without a call it is the page's title.
+pub fn PageHeader.title<Msg>(mut h: PageHeader<Msg>, title: str) { h.plan.title = title.clone() }
+
+/// The line under the name: an artist, an author, a place.
+pub fn PageHeader.subtitle<Msg>(mut h: PageHeader<Msg>, subtitle: str) { h.plan.subtitle = subtitle.clone() }
+
+/// A small line of facts under that: a year, a count, a length.
+pub fn PageHeader.detail<Msg>(mut h: PageHeader<Msg>, detail: str) { h.plan.detail = detail.clone() }
+
+/// The one thing this page is for, filled with the app's tint. Buttons stand in the order they were declared.
+pub fn PageHeader.primary<Msg>(mut h: PageHeader<Msg>, id: str, label: str, symbol: str, move msg: Msg, disabled: bool = false) {
+    ui_header_add_button(mut h, id, label, symbol, false, .Primary, disabled, move msg)
+}
+
+/// A quieter button with text.
+pub fn PageHeader.button<Msg>(mut h: PageHeader<Msg>, id: str, label: str, symbol: str, move msg: Msg, disabled: bool = false) {
+    ui_header_add_button(mut h, id, label, symbol, false, .Plain, disabled, move msg)
+}
+
+/// A round button that shows only its symbol. `label` is what the pointer and VoiceOver get to know of it.
+pub fn PageHeader.icon<Msg>(mut h: PageHeader<Msg>, id: str, label: str, symbol: str, move msg: Msg, disabled: bool = false) {
+    ui_header_add_button(mut h, id, label, symbol, true, .Plain, disabled, move msg)
+}
+
+priv fn ui_header_add_button<Msg>(mut h: PageHeader<Msg>, id: str, label: str, symbol: str, icon_only: bool, role: UiButtonRole, disabled: bool, move msg: Msg) {
+    let key = ui_pane_key(h.pane, UI_CTRL_HEADER, id)
+    h.plan.buttons.push(UiRowButtonPlan {
+        id: key.clone(),
+        label: label.clone(),
+        symbol: symbol.clone(),
+        icon_only: icon_only && symbol.len() > 0u64,
+        role,
+        tooltip: if icon_only { label.clone() } else { "" },
+        disabled,
+    })
+    if !disabled && key.len() > 0u64 && h.clicked_id == key { h.emitted.push(move msg) }
+}
+
+pub fn ui_page_begin_header<Msg>(p: Page<Msg>) -> PageHeader<Msg> {
+    PageHeader {
+        plan: UiHeaderPlan { title: p.plan.title.clone() },
+        art_path: "",
+        art_symbol: "",
+        art_label: "",
+        art_size: 0.0,
+        pane: p.inputs.pane.clone(),
+        clicked_id: if p.inputs.consumed { "" } else { p.inputs.clicked_id.clone() },
+        emitted: Vec.new(),
+    }
+}
+
+pub fn ui_page_end_header<Msg>(mut p: Page<Msg>, move h: PageHeader<Msg>) {
+    for m in move h.emitted { p.emitted.push(move m) }
+    p.next_y = p.next_y - ui_page_first_y(p.inputs.platform, p.plan)
+    // How high it was in the last frame: what stands below has to know before this one is measured
+    let known = ui_find_scroll_metric(p.inputs, ui_hero_block_id(p.plan)).block_h.to_f32()
+    p.plan.hero_image_height = if known > 0.0 { known } else { fmax_f32(h.art_size, 120.0) }
+    p.plan.hero_image_path = h.art_path.clone()
+    p.plan.hero_image_placeholder = h.art_symbol.clone()
+    p.plan.hero_image_late = p.plan.collections.len() > 0u64 || p.plan.grids.len() > 0u64
+    p.plan.hero_fit_side = h.art_size
+    p.plan.hero_radius = 10.0
+    p.plan.hero_shadow = true
+    p.plan.hero_label = h.art_label.clone()
+    p.plan.header = .Some(move h.plan)
+    p.next_y = p.next_y + ui_page_first_y(p.inputs.platform, p.plan)
+}
+
+/// What this page is about, above everything else on it. It takes the place of the title in the bar, which comes back once the
+/// header's own has scrolled away. A page has one header or one `hero_image`.
+@inline
+pub fn Page.header<Msg>(mut p: Page<Msg>, body: (mut PageHeader<Msg>) -> () from { body }) {
+    let h = ui_page_begin_header(p)
+    body(mut h)
+    ui_page_end_header(mut p, move h)
+}
+
+/// `Page.header` for a destination's own page.
+@inline
+pub fn Destination.header<Msg>(mut d: Destination<Msg>, body: (mut PageHeader<Msg>) -> () from { body }) {
+    let h = ui_page_begin_header(d.root)
+    body(mut h)
+    ui_page_end_header(mut d.root, move h)
+}
+
+/// The header as the control that the renderers draw in the page's hero section.
+priv fn ui_header_control(page: UiPagePlan, h: UiHeaderPlan) -> UiControlPlan {
+    let c = ui_ctrl_base(UI_CTRL_HEADER, "${page.id}_header", page.hero_label)
+    c.text = page.hero_image_path.clone()
+    c.symbol = page.hero_image_placeholder.clone()
+    c.image_fit = true
+    c.fit_side = page.hero_fit_side
+    c.f32_val = page.hero_radius
+    c.shadow = page.hero_shadow
+    c.options = [h.title.clone(), h.subtitle.clone(), h.detail.clone()]
+    c.buttons = h.buttons.clone()
+    c
+}
+
+// --- Layout ---
+
+/// Between the buttons of a header, and between its lines of them.
+priv const UI_HEADER_BUTTON_GAP: f32 = 12.0
+/// From this width on the words stand beside the picture.
+priv const UI_HEADER_BESIDE_W: f32 = 480.0
+
+/// How a header is laid out. All places are counted from its top left corner.
+priv struct UiHeaderFit {
+    beside: bool = false
+    art: Rect = Rect.zero()
+    text_x: f32 = 0.0
+    text_w: f32 = 0.0
+    text_y: f32 = 0.0
+    /// Text sizes, line heights and heights of the title, the subtitle and the detail
+    sizes: [f32; 3] = [0.0, 0.0, 0.0]
+    line_hs: [f32; 3] = [0.0, 0.0, 0.0]
+    hs: [f32; 3] = [0.0, 0.0, 0.0]
+    buttons_y: f32 = 0.0
+    button_h: f32 = 0.0
+    button_ws: Vec<f32> = Vec.new()
+    /// One past the last button of every line
+    ends: Vec<u64> = Vec.new()
+    h: f32 = 0.0
+}
+
+priv fn ui_header_scale(ctx: RenderContext) -> f32 { if ctx.is_ios_platform { ios_clamped_dt_scale(ctx.dynamic_type_scale) } else { 1.0 } }
+
+priv fn ui_header_button_size(ctx: RenderContext) -> f32 { if ctx.is_ios_platform { 17.0 * ui_header_scale(ctx) } else { 15.0 } }
+
+priv fn ui_header_fit(mut ctx: RenderContext, c: UiControlPlan, avail: f32) -> UiHeaderFit needs { BkHost } {
+    let phone = ctx.is_ios_platform
+    let dt = ui_header_scale(ctx)
+    let fit = UiHeaderFit {}
+    let w = fmax_f32(avail, 1.0)
+    // Letters at the accessibility sizes need all of the width
+    fit.beside = w >= UI_HEADER_BESIDE_W && dt < 1.5
+    let has_art = c.fit_side > 0.0
+    let side = if !has_art { 0.0 } else if fit.beside { fmin_f32(c.fit_side, w * 0.4) } else { fmin_f32(c.fit_side, if phone { w * 0.72 } else { w }) }
+    side = (side * ctx.scale).round() / ctx.scale
+    fit.text_x = if fit.beside && has_art { side + 28.0 } else { 0.0 }
+    fit.text_w = fmax_f32(w - fit.text_x, 1.0)
+
+    fit.sizes = [(if fit.beside { 28.0 } else { 22.0 }) * dt, (if phone || fit.beside { 20.0 } else { 17.0 }) * dt, 13.0 * dt]
+    fit.line_hs = [(if fit.beside { 34.0 } else { 28.0 }) * dt, (if phone || fit.beside { 25.0 } else { 22.0 }) * dt, (if phone { 18.0 } else { 16.0 }) * dt]
+    let weights = [700u32, 400u32, 400u32]
+    let text_h: f32 = 0.0
+    for i in 0u64..3u64 {
+        if c.options[i].len() == 0u64 { continue }
+        let size = fit.sizes[i]
+        let lines = ctx_wrap_lines(mut ctx, c.options[i], fit.text_w, size, weights[i], false)
+        // Smaller letters rather than a word in two pieces, down to 60%
+        while ui_wrap_cuts_word(ctx, c.options[i], lines) && fit.sizes[i] > size * 0.6 {
+            fit.sizes[i] = fmax_f32(fit.sizes[i] * 0.94, size * 0.6)
+            lines = ctx_wrap_lines(mut ctx, c.options[i], fit.text_w, fit.sizes[i], weights[i], false)
+        }
+        fit.line_hs[i] = fit.line_hs[i] * fit.sizes[i] / size
+        fit.hs[i] = lines.to_f32() * fit.line_hs[i]
+        text_h = text_h + ui_header_text_gap(i, text_h) + fit.hs[i]
+    }
+
+    fit.button_h = if phone { fmax_f32(ios_body_line_height(dt) + 28.0, 50.0) } else { 36.0 }
+    let buttons_h: f32 = 0.0
+    if c.buttons.len() > 0u64 {
+        let size = ui_header_button_size(ctx)
+        for b in c.buttons {
+            let bw = fit.button_h
+            if !b.icon_only {
+                bw = ctx_measure_text(mut ctx, b.label, size, 600u32, false).w + (if b.symbol.len() > 0u64 { size * 1.3 + 8.0 } else { 0.0 }) + fit.button_h
+                if b.role is .Primary { bw = fmax_f32(bw, if phone { 170.0 } else { 130.0 }) }
+            }
+            fit.button_ws.push(fmin_f32(bw.ceil(), fit.text_w))
+        }
+        fit.ends = ui_button_row_lines(fit.button_ws.view_of(), UI_HEADER_BUTTON_GAP, fit.text_w)
+        buttons_h = fit.ends.len().to_f32() * (fit.button_h + UI_HEADER_BUTTON_GAP) - UI_HEADER_BUTTON_GAP
+    }
+    let button_gap: f32 = if buttons_h > 0.0 && text_h > 0.0 { 20.0 } else { 0.0 }
+    if fit.beside {
+        // All of it ends where the picture ends
+        fit.h = fmax_f32(side, text_h + button_gap + buttons_h)
+        fit.art = Rect.new(0.0, fit.h - side, side, side)
+        fit.text_y = fit.h - buttons_h - button_gap - text_h
+    } else {
+        fit.art = Rect.new((w - side) * 0.5, 0.0, side, side)
+        fit.text_y = if has_art { side + (if text_h > 0.0 || buttons_h > 0.0 { 20.0 } else { 0.0 }) } else { 0.0 }
+        fit.h = fit.text_y + text_h + button_gap + buttons_h
+    }
+    fit.buttons_y = fit.text_y + text_h + button_gap
+    fit
+}
+
+/// Whether the letter that ends before byte `end` or, with `after`, starts at it is one of a word that must stay whole. The
+/// letters of Chinese, Japanese and Thai, which break anywhere, are not.
+priv fn ui_word_letter(text: str, end: u64, after: bool) -> bool {
+    let i = if after { end } else { end - 1u64 }
+    while i > 0u64 && text.byte(i) >= 0x80u8 && text.byte(i) < 0xC0u8 { i = i - 1u64 }
+    let b = text.byte(i)
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 0xC3u8 && b < 0xE0u8)
+}
+
+/// Whether one of the `lines` that `ctx_wrap_lines` just made of `text` starts in the middle of a word: it is wider than a line.
+priv fn ui_wrap_cuts_word(ctx: RenderContext, text: str, lines: u64) -> bool {
+    for i in 1u64..lines {
+        let at = ctx.wrap_starts[i].to_u64()
+        if at > 0u64 && at < text.len() && ui_word_letter(text, at, false) && ui_word_letter(text, at, true) { return true }
+    }
+    false
+}
+
+priv fn ui_is_header(sec: UiFormSectionPlan) -> bool { sec.controls.len() == 1u64 && sec.controls[0].kind == UI_CTRL_HEADER }
+
+/// Between the bar and the header on an iPhone or iPad. The picture has no box to keep away from the bar.
+priv fn ui_ios_header_gap(flush: bool) -> f32 { if flush { 0.0 } else { 10.0 } }
+
+/// Room above line `i` of the text, of which `above` points are there already.
+priv fn ui_header_text_gap(i: u64, above: f32) -> f32 { if above <= 0.0 { 0.0 } else if i == 2u64 { 6.0 } else { 2.0 } }
+
+/// The most points the picture takes on a page `page_h` points high, so that a phone on its side still shows the buttons.
+/// The page's whole height counts and not the part between its bars, which changes while the page scrolls.
+priv fn ui_header_side(size: f32, page_h: f32) -> f32 { if page_h > 1.0 { fmin_f32(size, page_h * 0.4) } else { size } }
+
+/// Measures the header where it has `avail` points, and remembers how high it is and where its title ends.
+priv fn ui_measure_header(mut rt: UiWindowRuntime, mut ctx: RenderContext, page: UiPagePlan, c: UiControlPlan, avail: f32) -> f32 needs { BkHost } {
+    let fit = ui_header_fit(mut ctx, c, avail)
+    let above: f32 = if rt.platform == PLATFORM_MACOS { 30.0 } else { ui_ios_header_gap((ctx.surface_flags & SURFACE_TOP_FLUSH) != 0u32) }
+    let i = rt_ensure_scroll(mut rt, ui_hero_block_id(page))
+    rt.scrolls[i].block_h = fit.h.to_f64()
+    rt.scrolls[i].title_end = (above + fit.text_y + fit.hs[0]).to_f64()
+    if (fit.h - page.hero_image_height).abs() > 0.25 { rt.needs_settle = true }
+    fit.h
+}
+
+// --- The title in the bar ---
+
+/// Whether the bar shows the page's title: not while its header says it.
+priv fn ui_bar_has_title(rt: UiWindowRuntime, page: UiPagePlan) -> bool {
+    if page.header is .Some(h) {
+        if h.title.len() == 0u64 { return true }
+        let id = ui_hero_block_id(page)
+        for s in rt.scrolls { if s.id == id { return s.title_gone } }
+        return false
+    }
+    true
+}
+
+priv fn ui_bar_title(rt: UiWindowRuntime, page: UiPagePlan) -> str { if ui_bar_has_title(rt, page) { page.title.clone() } else { "" } }
+
+priv fn ui_bar_subtitle(rt: UiWindowRuntime, page: UiPagePlan) -> str { if ui_bar_has_title(rt, page) { page.subtitle.clone() } else { "" } }
+
+/// UIKit keeps the room of a large title also while it is empty.
+priv fn ui_ios_large_title(page: UiPagePlan) -> u32 { if page.header is .Some(_) { HNAV_LARGE_NEVER } else { HNAV_LARGE_ALWAYS } }
+
+/// Once the page is drawn: whether the title of its header has scrolled away. If that changed, the bar needs another frame.
+priv fn ui_note_header_title(mut rt: UiWindowRuntime, page: UiPagePlan) {
+    if page.header is .None { return }
+    let sc = rt_ensure_scroll(mut rt, ui_page_scroll_id(page))
+    let i = rt_ensure_scroll(mut rt, ui_hero_block_id(page))
+    let gone = ui_scroll_offset(rt, sc) >= rt.scrolls[i].title_end
+    if gone == rt.scrolls[i].title_gone { return }
+    rt.scrolls[i].title_gone = gone
+    rt.needs_settle = true
+}
+
+// --- Drawing ---
+
+priv fn ui_draw_header(mut rt: UiWindowRuntime, mut ctx: RenderContext, win_handle: u64, layer: u32, r: Rect, c: UiControlPlan) needs { BkHost } {
+    let fit = ui_header_fit(mut ctx, c, r.w)
+    if fit.art.w > 0.0 { ui_draw_header_art(mut rt, mut ctx, win_handle, layer, ui_on_pixels(ctx, Rect.new(r.x + fit.art.x, r.y + fit.art.y, fit.art.w, fit.art.h)), c) }
+
+    let weights = [700u32, 400u32, 400u32]
+    let cols = [ctx.palette.text_primary, ctx.palette.text_primary, ctx.palette.text_secondary]
+    let y = r.y + fit.text_y
+    let above: f32 = 0.0
+    for i in 0u64..3u64 {
+        let text = c.options[i]
+        if text.len() == 0u64 { continue }
+        let gap = ui_header_text_gap(i, above)
+        y = y + gap
+        let hits = ctx.hit_regions.len()
+        if fit.beside {
+            let _ = ctx_add_wrapped_text(mut ctx, layer, text, Rect.new(r.x + fit.text_x, y, fit.text_w, fit.hs[i]), fit.sizes[i], weights[i], false, cols[i], VIBRANCY_NONE, fit.line_hs[i])
+        } else {
+            let _ = ui_centered_text(mut ctx, layer, text, r.x + fit.text_x + fit.text_w * 0.5, y, fit.text_w, fit.sizes[i], weights[i], fit.line_hs[i], cols[i])
+        }
+        if i == 0u64 { ctx_mark_heading(mut ctx, hits) }
+        y = y + fit.hs[i]
+        above = above + gap + fit.hs[i]
+    }
+
+    let by = r.y + fit.buttons_y
+    let first = 0u64
+    for end in fit.ends {
+        let line_w: f32 = 0.0
+        for i in first..end { line_w = line_w + fit.button_ws[i] + (if i > first { UI_HEADER_BUTTON_GAP } else { 0.0 }) }
+        let x = r.x + fit.text_x + (if fit.beside { 0.0 } else { (fit.text_w - line_w) * 0.5 })
+        for i in first..end {
+            ui_draw_header_button(mut ctx, layer, ui_on_pixels(ctx, Rect.new(x, by, fit.button_ws[i], fit.button_h)), c.buttons[i])
+            x = x + fit.button_ws[i] + UI_HEADER_BUTTON_GAP
+        }
+        first = end
+        by = by + fit.button_h + UI_HEADER_BUTTON_GAP
+    }
+}
+
+priv fn ui_on_pixels(ctx: RenderContext, r: Rect) -> Rect {
+    Rect.new((r.x * ctx.scale).round() / ctx.scale, (r.y * ctx.scale).round() / ctx.scale, r.w, r.h)
+}
+
+priv fn ui_draw_header_art(mut rt: UiWindowRuntime, mut ctx: RenderContext, win_handle: u64, layer: u32, r: Rect, c: UiControlPlan) needs { BkHost } {
+    if c.zoom_hero { ios_zoom_alignment(mut ctx, r) }
+    let pic: (u32, f32, f32) = if c.text.len() > 0u64 { ui_load_photo_info(mut rt, win_handle, c.text, ui_photo_bucket_px(r.w, ctx.scale)) } else { (0u32, 0.0, 0.0) }
+    if pic.0 != 0u32 {
+        ui_add_fitted_picture(mut ctx, layer, r, .None, c, pic.0, pic.1, pic.2, c.f32_val * UI_FIT_CORNER)
+    } else {
+        ctx_add_rect(mut ctx, layer, r, ctx.palette.surface_subtle, c.f32_val, 0.0, Color.clear())
+        ctx_add_symbol(mut ctx, layer, if c.symbol.len() > 0u64 { c.symbol } else { "photo" }, rect_center_x(r), rect_center_y(r), r.w * 0.25, 400u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
+    }
+    if c.label.len() > 0u64 { ctx_add_hit(mut ctx, HitRegion.new(c.id, r, 10, AX_ROLE_GROUP, c.label)) }
+}
+
+/// A capsule with text or a circle with a symbol: the system's own, or drawn where the host has none.
+priv fn ui_draw_header_button(mut ctx: RenderContext, layer: u32, r: Rect, b: UiRowButtonPlan) needs { BkHost } {
+    let prominent = b.role is .Primary
+    let label = if b.icon_only { "" } else { b.label.clone() }
+    if !(ctx_use_mac_native_controls(ctx) || (ctx.is_ios_platform && !ctx.prefer_drawn_controls)) {
+        let pair = if prominent { (ctx.palette.accent_fill, ctx.palette.accent_fill_ink) } else { (ctx.palette.surface_subtle, ctx.palette.text_primary) }
+        ui_draw_filled_button(mut ctx, layer, r, b.id, label, b.symbol, b.label, pair, capsule_radius(r.h), b.disabled, ui_header_button_size(ctx), 600u32)
+        return
+    }
+    let fl = NCTL_SYNTH_CLICK | (if b.icon_only { NCTL_STYLE_CIRCLE } else { NCTL_STYLE_CAPSULE })
+        | (if ctx.is_light_mode { NCTL_LIGHT_MODE } else { 0u32 })
+        | (if b.disabled { NCTL_DISABLED } else { 0u32 })
+        | (if prominent { NCTL_STYLE_PROMINENT } else { 0u32 })
+    ctx_push_layer(mut ctx, layer)
+    // The fourth part makes it as large as a page's main buttons are
+    ctx_add_native_control(mut ctx, b.id, NCTL_KIND_BUTTON, r, 24, AX_ROLE_BUTTON, fl, 0.0, 0.0, 1.0, 1.0, if prominent { ctx.palette.accent_fill } else { Color.clear() }, b.label, "", "${label}\t${b.symbol}\t${b.tooltip}\tlarge", false)
+    ctx_pop_layer(mut ctx)
+}

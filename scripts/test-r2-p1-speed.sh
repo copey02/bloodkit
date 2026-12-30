@@ -42,13 +42,11 @@ MAC_TIMES=()
 MAC_CALLS=0
 for i in 1 2 3; do
     python - "$MAC_SRC" "$i" <<'PY'
-import sys
+import re, sys
 p, i = sys.argv[1], sys.argv[2]
 s = open(p).read()
-s = s.replace('r.subtitle("Native Apple scroll, Metal pixels")', 'r.subtitle("Native Apple scroll, Metal pixels ' + i + '")')
-s = s.replace('r.subtitle("Native Apple scroll, Metal pixels 1")', 'r.subtitle("Native Apple scroll, Metal pixels ' + i + '")')
-s = s.replace('r.subtitle("Native Apple scroll, Metal pixels 2")', 'r.subtitle("Native Apple scroll, Metal pixels ' + i + '")')
-s = s.replace('r.subtitle("Native Apple scroll, Metal pixels 3")', 'r.subtitle("Native Apple scroll, Metal pixels ' + i + '")')
+s, n = re.subn(r'r\.title\("Row\d* ', 'r.title("Row' + i + ' ', s)
+assert n == 1, "the line to edit is gone from examples/rows100k"
 open(p, "w").write(s)
 PY
     : > "$TMP/mac.trace"

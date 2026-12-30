@@ -34,6 +34,7 @@ def test_app(app):
         code = code.replace("pub fn init_win() -> Win { Win {} }", '''pub fn init_win() -> Win needs { std.sys.Env } {
     Win { scene: std.sys.Env.var("BK_LOOK_SCENE") ?? "Notes" }
 }''')
+        code = code.replace("let win = init_win()", 'let win = Win { scene: "Notes" }')
         (src / path.name).write_text(code.replace('app.title("Notes")', 'app.title(win.scene.clone())'))
     state = (src / "state.blood").read_text()
     assert 'Db.open(""' in state and 'std.sys.Env.var("BK_LOOK_SCENE")' in state
