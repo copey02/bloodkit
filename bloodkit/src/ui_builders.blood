@@ -1106,6 +1106,13 @@ pub fn Collection.column<Msg>(mut c: Collection<Msg>, name: str, width: f32, min
     c.plan.columns.push(UiColumnPlan { name: name.clone(), width, min_width })
 }
 
+/// A column whose title and cells end at its trailing edge, for numbers to compare.
+///
+///     c.column_right("Size", 90.0, 60.0)
+pub fn Collection.column_right<Msg>(mut c: Collection<Msg>, name: str, width: f32, min_width: f32) {
+    c.plan.columns.push(UiColumnPlan { name: name.clone(), width, min_width, align: 1u32 })
+}
+
 pub fn Collection.sort<Msg>(mut c: Collection<Msg>, mut col_name: str, mut asc: bool) {
     if !c.inputs.consumed && c.inputs.sort_clicked_collection == c.plan.id && c.inputs.sort_clicked_col.len() > 0u64 {
         if col_name == c.inputs.sort_clicked_col {
@@ -1203,13 +1210,13 @@ pub fn ui_collection_finish_row<Msg>(mut c: Collection<Msg>, mut sec: UiSectionL
     }
     c.visible_row_ids.push(rid)
     for m in move r.emitted { c.emitted.push(move m) }
-    if !c.plan.varies && c.inputs.platform == PLATFORM_MACOS && ui_row_varies(c.plan.columns.len() > 0u64, row_plan) { c.plan.varies = true }
+    if !c.plan.varies && c.inputs.platform == PLATFORM_MACOS { ui_note_row_height(mut c.plan, row_plan) }
     sec.rows.push(move row_plan)
 }
 
-/// On the Mac a row's height is known; on iOS it is measured.
+/// On the Mac a row's height follows from what is in it; on iOS it is measured.
 pub fn ui_collection_row_height<Msg>(c: Collection<Msg>) -> f32 {
-    if c.inputs.platform == PLATFORM_MACOS && c.metric.varied.len() == 0u64 { ui_mac_row_height(c.plan.columns.len() > 0u64) } else { c.metric.measured_row_h }
+    if c.inputs.platform == PLATFORM_MACOS && c.metric.varied.len() == 0u64 { ui_mac_equal_row_height(c.plan) } else { c.metric.measured_row_h }
 }
 
 /// The rows of the next section to build: those near the screen. On the one frame that `Cmd+A`, a `Shift`-click or a
@@ -1220,9 +1227,14 @@ pub fn ui_collection_visible_rows<Msg>(c: Collection<Msg>, header: str, count: u
     if c.full_row_ids.len() == 0u64 && (((c.bound_sel_active || si > 0u64) && ui_collection_needs_ids(c)) || ui_collection_seeks_row(c)) { return (0u64, count) }
     let m = c.metric
     if si < m.varied.len() { return ui_varied_range(m.varied[si], count, m.viewport_h, m.measured_row_h) }
-    let rows_y = c.next_y + ui_section_gap(c.inputs.platform, c.above, header.len() > 0u64) + ui_section_header_height(c.inputs.platform, c.plan.columns.len() > 0u64, header, ui_measured_h(m.header_hs.view_of(), si))
+    let rows_y = c.next_y + ui_collection_gap(c, header) + ui_section_header_height(c.inputs.platform, c.plan.columns.len() > 0u64, header, ui_measured_h(m.header_hs.view_of(), si))
     let range = ui_visible_range_overscan(count, m.offset_y - rows_y, m.viewport_h, ui_collection_row_height(c), m.overscan_top, m.overscan_bottom)
     if m.needs_row && range.0 == range.1 && count > 0u64 { (0u64, 1u64) } else { range }
+}
+
+/// The room above the next section of a list.
+priv fn ui_collection_gap<Msg>(c: Collection<Msg>, header: str) -> f64 {
+    ui_list_section_gap(c.inputs.platform, c.plan.columns.len() > 0u64, c.above, header.len() > 0u64)
 }
 
 /// Adds a section to the plan, and works out where the next one starts.
@@ -1234,7 +1246,7 @@ pub fn ui_collection_end_section<Msg>(mut c: Collection<Msg>, move sec: UiSectio
     if sec.footer.len() > 0u64 { h = (h ^ (fnv1a_u32(sec.footer).to_u64() | (1u64 << 41u64))) * 1099511628211u64 }
     c.plan.sections_sig = h
     sec.rows_h = ui_varied_rows_h(c.metric, si, sec.total_count)
-    if sec.total_count > 0u64 { c.next_y = c.next_y + ui_section_gap(c.inputs.platform, c.above, sec.header.len() > 0u64) }
+    if sec.total_count > 0u64 { c.next_y = c.next_y + ui_collection_gap(c, sec.header) }
     c.above = ui_above_after(sec, c.above)
     c.next_y = c.next_y + ui_section_height(c.inputs.platform, c.plan.columns.len() > 0u64, sec, ui_collection_row_height(c), ui_measured_h(c.metric.header_hs.view_of(), si), ui_measured_h(c.metric.footer_hs.view_of(), si))
     if sec.rows.len() > 0u64 { c.metric.needs_row = false }
@@ -2599,6 +2611,12 @@ pub fn Section.canvas<Msg>(
     for msg in move cv.emitted { s.emitted.push(move msg) }
 }
 
+/// Whether the section stands in a box (`.Grouped`) or on the page itself (`.Plain`). `.Auto` leaves the box out where a
+/// section without a title or footer holds nothing but buttons or pictures.
+pub fn Section.style<Msg>(mut s: Section<Msg>, style: UiSectionStyle) {
+    s.plan.style = style
+}
+
 // --- Form Scope ---
 
 pub struct Form<Msg> {
@@ -2653,6 +2671,36 @@ pub fn Form.section_ex<Msg>(
     body: (mut Section<Msg>) -> () from { body }
 ) {
     let s = ui_form_begin_section(mut f, title, footer)
+    body(mut s)
+    ui_form_end_section(mut f, move s)
+}
+
+/// A section without a box: its controls stand on the page itself, as wide as the boxes of the others. A section without a
+/// title that holds nothing but buttons or pictures has none anyway.
+///
+///     f.plain("") { s => s.text("Changes are saved as you type.") }
+@inline
+pub fn Form.plain<Msg>(
+    mut f: Form<Msg>,
+    title: str,
+    body: (mut Section<Msg>) -> () from { body }
+) {
+    let s = ui_form_begin_section(mut f, title, "")
+    s.style(.Plain)
+    body(mut s)
+    ui_form_end_section(mut f, move s)
+}
+
+/// `Form.plain` with a footer below its controls.
+@inline
+pub fn Form.plain_ex<Msg>(
+    mut f: Form<Msg>,
+    title: str,
+    footer: str,
+    body: (mut Section<Msg>) -> () from { body }
+) {
+    let s = ui_form_begin_section(mut f, title, footer)
+    s.style(.Plain)
     body(mut s)
     ui_form_end_section(mut f, move s)
 }
@@ -2936,13 +2984,16 @@ pub fn ui_page_begin_collection<Msg>(p: Page<Msg>, id: str, count: u64) -> Colle
     metric.footer_hs = own.footer_hs
     metric.varied = own.varied
     plan.varies = metric.varied.len() > 0u64
+    // 28 pt is what the runtime starts with: it has drawn no row of this list yet
+    if p.inputs.platform == PLATFORM_MACOS && !plan.varies && own.measured_row_h > 28.0 { plan.row_h = own.measured_row_h }
     if p.plan.blocks.len() > 0u64 {
         // Beside other blocks there are no tiles to fill, and room to spare for what those measure anew
         metric.overscan_top = 0.0
         metric.overscan_bottom = 0.0
     }
     let late_hero_h = if p.plan.hero_image_height > 0.0 { 0.0 } else { metric.block_h }
-    let above = ui_page_above(p.plan, late_hero_h > 0.0 || ui_page_hero_height(p.inputs.platform, p.plan) > 0.0)
+    // The Mac's blocks bring the room between them
+    let above = if p.inputs.platform == PLATFORM_MACOS { UI_ABOVE_NOTHING } else { ui_page_above(p.plan, late_hero_h > 0.0 || ui_page_hero_height(p.inputs.platform, p.plan) > 0.0) }
     let inputs = p.inputs.clone()
     if ui_other_page_shown(inputs) { inputs.select_all_pressed = false }
     ui_dev_enter_page(mut inputs, p.plan.id)
@@ -2999,6 +3050,8 @@ pub fn ui_page_end_collection<Msg>(mut p: Page<Msg>, move c: Collection<Msg>) {
         }
     }
     if ui_collection_seeks_row(c) { c.plan.goal_row = ui_collection_find_row(c, c.inputs.goal_id) }
+    // The next rows of an empty list may be higher or lower than its last ones
+    if ui_collection_row_count(c.plan) == 0u64 { c.plan.row_h = 0.0 }
     if c.binding_changed { p.binding_changed = true }
     let tapped = ui_key_finish(mut c)
     let height = ui_collection_height(c.inputs.platform, c.plan, ui_collection_row_height(c), c.metric.header_hs.view_of(), c.metric.footer_hs.view_of())

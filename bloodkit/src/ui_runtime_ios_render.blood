@@ -54,14 +54,15 @@ priv fn ui_ios_draw_empty_block(mut ctx: RenderContext, lay: SafeAreaLayout, top
     let total: f32 = 0.0
     while true {
         t_lh = (27.0 * k).round()
-        s_lh = (24.7 * k).round()
+        s_lh = (22.0 * k).round()
         b_lh = (21.0 * k).round()
         sym_h = if es.symbol.len() > 0u64 { 44.0 * k + 21.0 } else { 0.0 }
         total = sym_h
         if es.title.len() > 0u64 { total = total + ctx_wrap_lines(mut ctx, es.title, w, 22.0 * k, 700u32, false).to_f32() * t_lh + 3.0 }
-        if es.subtitle.len() > 0u64 { total = total + ctx_wrap_lines(mut ctx, es.subtitle, w, 20.0 * k, 400u32, false).to_f32() * s_lh }
+        if es.subtitle.len() > 0u64 { total = total + ctx_wrap_lines(mut ctx, es.subtitle, w, 17.0 * k, 400u32, false).to_f32() * s_lh }
         if has_btn {
-            btn_h = ctx_wrap_lines(mut ctx, es.button_label, w - 36.0, 16.0 * k, 600u32, false).to_f32() * b_lh + 23.0
+            // However small the text had to become, a finger still needs 44 pt
+            btn_h = fmax_f32(ctx_wrap_lines(mut ctx, es.button_label, w - 36.0, 16.0 * k, 600u32, false).to_f32() * b_lh + 23.0, 44.0)
             total = total + 22.0 + btn_h
         }
         if total <= room || k <= 0.6 { break }
@@ -78,15 +79,18 @@ priv fn ui_ios_draw_empty_block(mut ctx: RenderContext, lay: SafeAreaLayout, top
         y = y + ui_centered_text(mut ctx, layer, es.title, cx, y, w, 22.0 * k, 700u32, t_lh, ctx.palette.text_primary) + 3.0
     }
     if es.subtitle.len() > 0u64 {
-        y = y + ui_centered_text(mut ctx, layer, es.subtitle, cx, y, w, 20.0 * k, 400u32, s_lh, ctx.palette.text_secondary)
+        y = y + ui_centered_text(mut ctx, layer, es.subtitle, cx, y, w, 17.0 * k, 400u32, s_lh, ctx.palette.text_secondary)
     }
     if has_btn {
         let bm = ctx_measure_text(mut ctx, es.button_label, 16.0 * k, 600u32, false)
-        let bw = if bm.w + 36.0 < w { bm.w + 36.0 } else { w }
+        let bw = if bm.w + 36.0 < w { fmax_f32(bm.w + 36.0, 44.0) } else { w }
         let br = Rect.new(cx - bw * 0.5, y + 22.0, bw, btn_h)
-        ctx_add_rect(mut ctx, layer, br, ctx.palette.accent, if btn_h < 60.0 { btn_h * 0.5 } else { 22.0 }, 0.0, Color.clear())
+        let fill = ctx.palette.accent
+        let ink = ctx_fill_ink(ctx, fill)
+        // As UIKit's filled button it fades under a finger
+        ctx_add_rect(mut ctx, layer, br, if ctx.pressed_id == es.button_id { color_with_alpha(fill, fill.a * 0.75) } else { fill }, if btn_h < 60.0 { btn_h * 0.5 } else { 22.0 }, 0.0, Color.clear())
         ctx_push_decorative(mut ctx) // the button says it
-        let _ = ui_centered_text(mut ctx, layer, es.button_label, cx, br.y + 11.5 + b_lh * 0.04, if bm.w + 36.0 < w { w } else { w - 36.0 }, 16.0 * k, 600u32, b_lh, Color.white(0.98))
+        let _ = ui_centered_text(mut ctx, layer, es.button_label, cx, br.y + (btn_h - ctx_wrap_lines(mut ctx, es.button_label, if bm.w + 36.0 < w { w } else { w - 36.0 }, 16.0 * k, 600u32, false).to_f32() * b_lh) * 0.5 + b_lh * 0.04, if bm.w + 36.0 < w { w } else { w - 36.0 }, 16.0 * k, 600u32, b_lh, ink)
         ctx_pop_decorative(mut ctx)
         ctx_add_hit(mut ctx, HitRegion.new(es.button_id, br, 24, AX_ROLE_BUTTON, es.button_label))
     }
@@ -124,13 +128,54 @@ priv fn ui_ios_row_fit(mut ctx: RenderContext, c: UiControlPlan, card_w: f32, al
     fit
 }
 
+/// Whether an input has a name that can stand above what is in it. One with its own text size is an editor and fills its page.
+priv fn ui_ios_may_have_caption(c: UiControlPlan) -> bool {
+    c.label.len() > 0u64 && !c.text_options.docked && (c.kind == UI_CTRL_TEXT_FIELD || c.text_options.font_size <= 4.0)
+}
+
+/// Whether it stands there now. An empty input shows its name in the place of the text, unless it has another placeholder.
+/// Where the section's title says the same just above, once is enough.
+priv fn ui_ios_has_caption(c: UiControlPlan, title: str) -> bool {
+    ui_ios_may_have_caption(c) && c.label != title && (c.text.len() > 0u64 || (c.placeholder.len() > 0u64 && c.placeholder != c.label))
+}
+
+/// Size and line height of that name.
+priv const UI_IOS_CAPTION_PT: f32 = 12.0
+priv fn ui_ios_caption_h(dt: f32) -> f32 { 14.3 * dt }
+
+/// Where a text field with its name above it goes in its row. The row stays as high as it is without: a letter typed into an
+/// empty field must not move what is below. The field reaches down to the end of the row and is 44 pt high at the default
+/// size, and UIKit puts its text in the middle of that.
+priv fn ui_ios_captioned_field(r: Rect, dt: f32) -> Rect {
+    let lh = ios_body_line_height(dt)
+    let below = fmax_f32(r.h - ui_ios_caption_h(dt) - lh, 0.0) * 0.7
+    let h = lh + below * 2.0
+    Rect.new(r.x, r.y + r.h - h, r.w, h)
+}
+
+/// A text area starts this far down its row, 15 pt without a name above it. At the default size the row is as high in both
+/// cases, with less room below the text.
+priv fn ui_ios_area_top(c: UiControlPlan, title: str, dt: f32) -> f32 { if ui_ios_has_caption(c, title) { 6.0 + ui_ios_caption_h(dt) } else { 15.0 } }
+
+/// Draws the name of an input at the top of its row. VoiceOver has it from the input itself.
+priv fn ui_ios_caption(mut ctx: RenderContext, layer: u32, text: str, x: f32, y: f32, w: f32, dt: f32) needs { BkHost } {
+    ctx_push_decorative(mut ctx)
+    let _ = ctx_add_text_truncated(mut ctx, layer, text, x, y, w, UI_IOS_CAPTION_PT * dt, 400u32, false, ctx.palette.text_secondary, VIBRANCY_NONE)
+    ctx_pop_decorative(mut ctx)
+}
+
 priv fn ui_ios_control_fit(mut ctx: RenderContext, c: UiControlPlan, card_w: f32, alone: bool) -> UiIosRowFit needs { BkHost } {
     let k = c.kind
     let dt = ios_clamped_dt_scale(ctx.dynamic_type_scale)
     let lh = ios_body_line_height(dt)
     let min_h = ui_ios_one_line_h(k, lh)
     let fit = UiIosRowFit { h: min_h, lines: 0u64, label_w: 0.0, below: 0.0, side_w: 0.0, error_h: 0.0 }
-    if k == UI_CTRL_TEXT_AREA || k == UI_CTRL_CANVAS || k == UI_CTRL_BAR_CHART { fit.h = c.height + 30.0; return fit }
+    if k == UI_CTRL_TEXT_AREA || k == UI_CTRL_CANVAS || k == UI_CTRL_BAR_CHART {
+        // Large text needs more than a row's usual margins for the name above it. As the row must not grow at the first
+        // letter, an empty input has that room too.
+        fit.h = c.height + 30.0 + (if k == UI_CTRL_TEXT_AREA && ui_ios_may_have_caption(c) { fmax_f32(ui_ios_caption_h(dt) - ui_ios_caption_h(1.0), 0.0) } else { 0.0 })
+        return fit
+    }
     if k == UI_CTRL_HEADER { fit.h = ui_header_fit(mut ctx, c, card_w).h; return fit }
     if c.fit_side > 0.0 { fit.h = if c.bool_val { ui_fit_side(c, card_w) } else { ui_fit_side(c, card_w - 40.0) + 30.0 }; return fit }
     if k == UI_CTRL_IMAGE || k == UI_CTRL_IMAGE_BTN { fit.h = if c.bool_val { c.height } else { c.height + 30.0 }; return fit }
@@ -139,7 +184,11 @@ priv fn ui_ios_control_fit(mut ctx: RenderContext, c: UiControlPlan, card_w: f32
         fit.h = (row.line_h + UI_ROW_BUTTON_GAP) * row.ends.len().to_f32() - UI_ROW_BUTTON_GAP + 30.0
         return fit
     }
-    if k == UI_CTRL_SEGMENTED || k == UI_CTRL_TEXT_FIELD { return fit }
+    if k == UI_CTRL_TEXT_FIELD {
+        fit.h = if ui_ios_may_have_caption(c) { fmax_f32(min_h, ui_ios_caption_h(dt) + lh + 8.0) } else { min_h }
+        return fit
+    }
+    if k == UI_CTRL_SEGMENTED { return fit }
     if k == UI_CTRL_DATE && c.bool_val {
         fit.label_w = fmax_f32(card_w - 40.0, 60.0)
         fit.lines = if c.label.len() == 0u64 { 0u64 } else { ctx_wrap_lines(mut ctx, c.label, fit.label_w, 17.0 * dt, 400u32, false) }
@@ -257,7 +306,7 @@ priv fn ui_ios_large_link_row(mut ctx: RenderContext, layer: u32, r: Rect, c: Ui
         // Beside the first line when the value is under the label
         let ir = Rect.new(r.x + 20.0, if fit.below > 0.0 { r.y + 15.0 + (lh - 30.0) * 0.5 } else { rect_center_y(r) - 15.0 }, 30.0, 30.0)
         ctx_add_rect(mut ctx, layer, ir, ui_shape_accent(ctx), 8.0, 0.0, Color.clear())
-        ctx_add_symbol(mut ctx, layer, c.symbol, rect_center_x(ir), rect_center_y(ir), 16.0, 500u32, Color.white(0.98), VIBRANCY_NONE)
+        ctx_add_symbol(mut ctx, layer, c.symbol, rect_center_x(ir), rect_center_y(ir), 16.0, 500u32, ctx_fill_ink(ctx, ui_shape_accent(ctx)), VIBRANCY_NONE)
     }
     let named = c.id.len() > 0u64
     ui_ios_row_text(mut ctx, layer, c.label, x, r.y, fit, 17.0, ctx.palette.text_primary, named)
@@ -385,6 +434,31 @@ priv struct UiIosFormSize {
     fits: Vec<UiIosRowFit>
 }
 
+/// Whether a section ends without the edge of a card. Then the room below it looks larger than it is.
+priv fn ui_ios_ends_open(sec: UiFormSectionPlan) -> bool { sec.footer.len() > 0u64 || ui_section_is_plain(sec, true) }
+
+/// The room above section `si` of a form that scrolls by itself. A page's header needs less, as it has no card.
+priv fn ui_ios_form_gap(sections: [UiFormSectionPlan], si: u64, flush: bool) -> f32 {
+    if si == 0u64 && ui_is_header(sections[0]) { return ui_ios_header_gap(flush) }
+    ui_ios_section_gap(si == 0u64, sections[si].title.len() > 0u64, si > 0u64 && ui_ios_ends_open(sections[si - 1u64]), flush)
+}
+
+/// Whether a control takes all of its card, and not only what is between the margins: a header, a hero, or a prominent
+/// button that is `alone`. That is the same without a card.
+priv fn ui_ios_fills_row(c: UiControlPlan, alone: bool) -> bool {
+    c.kind == UI_CTRL_HEADER || ((c.kind == UI_CTRL_IMAGE || c.kind == UI_CTRL_IMAGE_BTN) && c.bool_val) || (c.kind == UI_CTRL_PROMINENT_BTN && alone)
+}
+
+/// `ui_canvases_ask` for a form with cards `card_w` wide. A section without a card has its margins for its content.
+priv fn ui_ios_form_asks(mut rt: UiWindowRuntime, sections: [UiFormSectionPlan], card_w: f32, passes: u32) -> bool {
+    let again = false
+    for i in 0..sections.len() {
+        let w = if ui_section_is_plain(sections[i], true) { card_w } else { card_w - 40.0 }
+        if ui_canvases_ask(mut rt, sections[i..i + 1u64], w, passes) { again = true }
+    }
+    again
+}
+
 /// Measure the form at its current width before resolving a scroll to any block below it.
 /// Each control is fitted once. The first gap of a mixed page belongs to the page itself.
 priv fn ui_ios_form_size(mut ctx: RenderContext, card_w: f32, sections: [UiFormSectionPlan], standalone: bool) -> UiIosFormSize needs { BkHost } {
@@ -393,11 +467,15 @@ priv fn ui_ios_form_size(mut ctx: RenderContext, card_w: f32, sections: [UiFormS
     let fits: Vec<UiIosRowFit> = Vec.with_capacity(16u64)
     for si in 0..sections.len() {
         let sec = sections[si].clone()
+        // As in `ui_ios_draw_form_sections`
+        let plain = ui_section_is_plain(sec, true)
+        let row_w = if plain { card_w + 40.0 } else { card_w }
+        let alone = plain && sec.controls.len() == 1u64
         // The room above the first section of a block belongs to the page
-        if si > 0u64 || standalone { total_h = total_h + (if si == 0u64 && ui_is_header(sec) { ui_ios_header_gap(flush) } else { ui_ios_section_gap(si == 0u64, sec.title.len() > 0u64, si > 0u64 && sections[si - 1u64].footer.len() > 0u64, flush) }) }
+        if si > 0u64 || standalone { total_h = total_h + ui_ios_form_gap(sections, si, flush) }
         total_h = total_h + ui_ios_header_height(mut ctx, card_w, sec.title)
         for ci in 0..sec.controls.len() {
-            let fit = ui_ios_row_fit(mut ctx, sec.controls[ci], card_w, sec.controls.len() == 1u64)
+            let fit = ui_ios_row_fit(mut ctx, sec.controls[ci], if ui_ios_fills_row(sec.controls[ci], alone) { card_w } else { row_w }, alone)
             total_h = total_h + fit.h
             fits.push(fit)
         }
@@ -526,11 +604,9 @@ priv fn ui_ios_draw_form_sections(
 
     let y = start_y
     let row0 = 0u64
-    let after_footer = false
     for si in 0..sections.len() {
         let sec = sections[si].clone()
-        if si > 0u64 || at is .None { y = y + (if si == 0u64 && ui_is_header(sec) { ui_ios_header_gap(flush) } else { ui_ios_section_gap(si == 0u64, sec.title.len() > 0u64, after_footer, flush) }) }
-        after_footer = sec.footer.len() > 0u64
+        if si > 0u64 || at is .None { y = y + ui_ios_form_gap(sections, si, flush) }
         if sec.title.len() > 0u64 {
             y = ios_section_header_in(mut ctx, card_x, y + 10.0, card_w, sec.title)
         }
@@ -539,9 +615,11 @@ priv fn ui_ios_draw_form_sections(
             card_h = card_h + size.fits[row0 + ci].h
         }
         let card_r = Rect.new(card_x, y, card_w, card_h)
-        // A filled button alone in its section takes the place of the card
-        let bare = sec.controls.len() == 1u64 && (sec.controls[0].kind == UI_CTRL_PROMINENT_BTN || ui_is_fitted_hero(sec))
-        if !bare { ios_grouped_card(mut ctx, card_r) }
+        // Without a card what is in the section is as wide as the cards above and below. A filled button alone in it takes the
+        // place of a card.
+        let plain = ui_section_is_plain(sec, true)
+        let alone = plain && sec.controls.len() == 1u64
+        if !plain { ios_grouped_card(mut ctx, card_r) }
 
         let ry = y
         for ci in 0..sec.controls.len() {
@@ -549,9 +627,12 @@ priv fn ui_ios_draw_form_sections(
             let fit = size.fits[row0 + ci]
             let rh = fit.h - fit.error_h
             let is_last = ci + 1u64 >= sec.controls.len()
-            let row_r = Rect.new(card_x, ry, card_w, rh)
-            let lx = card_x + 20.0
-            let rx = card_x + card_w - 20.0
+            let wide = plain && !ui_ios_fills_row(c, alone)
+            let row_x = if wide { card_x - 20.0 } else { card_x }
+            let row_w = if wide { card_w + 40.0 } else { card_w }
+            let row_r = Rect.new(row_x, ry, row_w, rh)
+            let lx = row_x + 20.0
+            let rx = row_x + row_w - 20.0
             let hits = ctx.hit_regions.len()
 
             if c.kind == UI_CTRL_TEXT {
@@ -559,9 +640,9 @@ priv fn ui_ios_draw_form_sections(
             } else if c.kind == UI_CTRL_VALUE {
                 ui_ios_row_text(mut ctx, layer, c.label, lx, ry, fit, 17.0, ctx.palette.text_primary, false)
                 if fit.below > 0.0 {
-                    let _ = ctx_add_wrapped_text(mut ctx, layer, c.text, Rect.new(lx, ry + fit.below + (lh - th) * 0.5, card_w - 40.0, 0.0), 17.0 * dt, 400u32, false, ctx.palette.text_secondary, VIBRANCY_NONE, lh)
+                    let _ = ctx_add_wrapped_text(mut ctx, layer, c.text, Rect.new(lx, ry + fit.below + (lh - th) * 0.5, row_w - 40.0, 0.0), 17.0 * dt, 400u32, false, ctx.palette.text_secondary, VIBRANCY_NONE, lh)
                 } else {
-                    let cap = card_w - 40.0
+                    let cap = row_w - 40.0
                     let digits = ctx_value_font(c.text)
                     let vm = ctx_measure_text_style(mut ctx, c.text, 17.0 * dt, 400u32, digits)
                     let vx = if vm.w > cap { rx - cap } else { rx - vm.w }
@@ -569,7 +650,7 @@ priv fn ui_ios_draw_form_sections(
                 }
             } else if c.kind == UI_CTRL_PARAGRAPH {
                 let py = (rh - fit.lines.to_f32() * lh + lh - th) * 0.5
-                let _ = ctx_add_wrapped_text(mut ctx, layer, c.text, Rect.new(lx, ry + py, card_w - 40.0, 0.0), 17.0 * dt, 400u32, false, if c.is_error { sys.red } else { ctx.palette.text_primary }, VIBRANCY_NONE, lh)
+                let _ = ctx_add_wrapped_text(mut ctx, layer, c.text, Rect.new(lx, ry + py, row_w - 40.0, 0.0), 17.0 * dt, 400u32, false, if c.is_error { sys.red } else { ctx.palette.text_primary }, VIBRANCY_NONE, lh)
             } else if c.kind == UI_CTRL_LOADING {
                 let sp_r = Rect.new(lx, ry + (rh - 20.0) * 0.5, 20.0, 20.0)
                 let hosted = ctx_add_native_spinner(mut ctx, "${scroll_id}_loading_${si}_${ci}", layer, sp_r, c.label)
@@ -607,12 +688,12 @@ priv fn ui_ios_draw_form_sections(
                 }
             } else if c.kind == UI_CTRL_PICKER {
                 let si64 = c.u64_val.to_i64()
-                if ios_picker_row(mut ctx, card_x, ry, card_w, rh, c.id, c.label, c.options, mut si64, false) {
+                if ios_picker_row(mut ctx, row_x, ry, row_w, rh, c.id, c.label, c.options, mut si64, false) {
                     rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_MENU_BUTTON, int_val: si64, f32_val: 0.0, f64_val: 0.0, color_val: Color.clear() })
                     rt.needs_settle = true
                 }
             } else if c.kind == UI_CTRL_SEGMENTED {
-                let sr = Rect.new(lx, ry + (rh - 31.0) * 0.5, card_w - 40.0, 31.0)
+                let sr = Rect.new(lx, ry + (rh - 31.0) * 0.5, row_w - 40.0, 31.0)
                 let su = c.u64_val.to_u32()
                 if ios_segmented_control(mut ctx, layer, c.id, sr, c.options.view_of(), mut su, c.disabled) {
                     rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_SEGMENTED, int_val: su.to_i64(), f32_val: 0.0, f64_val: 0.0, color_val: Color.clear() })
@@ -623,7 +704,7 @@ priv fn ui_ios_draw_form_sections(
                 ui_ios_row_text(mut ctx, layer, c.label, lx, ry, fit, 17.0, ctx.palette.text_primary, false)
                 let dh = if c.bool_val { UI_IOS_CALENDAR_H } else { ui_ios_date_h(big, lh) }
                 let dr = if fit.below > 0.0 {
-                    Rect.new(lx, ry + fit.below, card_w - 40.0, dh)
+                    Rect.new(lx, ry + fit.below, row_w - 40.0, dh)
                 } else {
                     let dw = if big { fit.side_w } else { 140.0 }
                     Rect.new(rx - dw, ry + (rh - dh) * 0.5, dw, dh)
@@ -654,7 +735,7 @@ priv fn ui_ios_draw_form_sections(
                 let _ = ctx_add_text(mut ctx, layer, vstr, if fit.below > 0.0 { lx } else { rx - 104.0 - vm.w }, sy0 + (sh - th) * 0.5, 17.0 * dt, 400u32, true, ctx.palette.text_secondary, VIBRANCY_NONE)
                 ctx_pop_decorative(mut ctx)
                 // The buttons say the label, but not the value
-                ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(lx, ry, card_w - 144.0, rh), if c.label.len() > 0u64 { "${c.label}, ${vstr}" } else { vstr })
+                ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(lx, ry, row_w - 144.0, rh), if c.label.len() > 0u64 { "${c.label}, ${vstr}" } else { vstr })
                 let sv = c.f64_val
                 if ios_stepper(mut ctx, layer, c.id, c.label, rx - 94.0, sy0 + (sh - 32.0) * 0.5, mut sv, c.min_val, c.max_val, c.step_val, c.disabled) {
                     rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind: NCTL_KIND_STEPPER, int_val: 0i64, f32_val: 0.0, f64_val: sv, color_val: Color.clear() })
@@ -662,9 +743,9 @@ priv fn ui_ios_draw_form_sections(
                 }
             } else if c.kind == UI_CTRL_SLIDER {
                 ui_ios_row_text(mut ctx, layer, c.label, lx, ry, fit, 17.0, ctx.palette.text_primary, true)
-                let sw = if card_w > 180.0 { card_w - 130.0 } else { card_w * 0.5 }
+                let sw = if row_w > 180.0 { row_w - 130.0 } else { row_w * 0.5 }
                 let sr = if fit.below > 0.0 {
-                    Rect.new(lx, ry + fit.below, card_w - 40.0, 34.0)
+                    Rect.new(lx, ry + fit.below, row_w - 40.0, 34.0)
                 } else {
                     if fit.side_w > 0.0 { sw = fit.side_w }
                     Rect.new(rx - sw, ry + (rh - 34.0) * 0.5, sw, 34.0)
@@ -675,9 +756,15 @@ priv fn ui_ios_draw_form_sections(
                     rt.needs_settle = true
                 }
             } else if c.kind == UI_CTRL_TEXT_FIELD || c.kind == UI_CTRL_TEXT_AREA {
-                let fr = if c.kind == UI_CTRL_TEXT_AREA {
-                    Rect.new(lx, ry + 15.0, card_w - 40.0, c.height)
-                } else { Rect.new(lx, ry, card_w - 40.0, rh) }
+                let fr = Rect.new(lx, ry, row_w - 40.0, rh)
+                let named = ui_ios_has_caption(c, sec.title)
+                if c.kind == UI_CTRL_TEXT_AREA {
+                    if named { ui_ios_caption(mut ctx, layer, c.label, lx, ry + 5.0, fr.w, dt) }
+                    fr = Rect.new(lx, ry + ui_ios_area_top(c, sec.title, dt), fr.w, c.height)
+                } else if named {
+                    ui_ios_caption(mut ctx, layer, c.label, lx, ry + (rh - ui_ios_caption_h(dt) - lh) * 0.3, fr.w, dt)
+                    fr = ui_ios_captioned_field(fr, dt)
+                }
                 let pane: UiEditPane = if scroll_id == UI_IOS_SHEET_FORM { .Sheet } else if scroll_id == UI_IOS_COVER_FORM { .Cover } else { .Page }
                 let focused = ui_ios_form_text(mut rt, mut ctx, c, fr, pane)
                 ui_ios_focus_row(mut rt, win_handle, lay, sc_idx, c.id, focused, ry, fit.h)
@@ -690,17 +777,17 @@ priv fn ui_ios_draw_form_sections(
                     ctx_add_hit(mut ctx, hr)
                 }
             } else if c.kind == UI_CTRL_BUTTON_ROW {
-                ui_draw_button_row(mut ctx, layer, Rect.new(lx, ry + 15.0, card_w - 40.0, rh - 30.0), c)
+                ui_draw_button_row(mut ctx, layer, Rect.new(lx, ry + 15.0, row_w - 40.0, rh - 30.0), c)
             } else if c.kind == UI_CTRL_HEADER {
                 ui_draw_header(mut rt, mut ctx, win_handle, layer, row_r, c)
             } else if c.kind == UI_CTRL_PROMINENT_BTN {
-                ui_draw_prominent_button(mut ctx, layer, if !bare { Rect.new(lx, ry + 15.0, card_w - 40.0, rh - 30.0) } else if big { row_r } else { rect_inset(row_r, 0.0, 0.85) }, c, sys)
+                ui_draw_prominent_button(mut ctx, layer, if !alone { Rect.new(lx, ry + 15.0, row_w - 40.0, rh - 30.0) } else if big { row_r } else { rect_inset(row_r, 0.0, 0.85) }, c, sys)
             } else if c.kind == UI_CTRL_IMAGE || c.kind == UI_CTRL_IMAGE_BTN {
-                let ir = if c.bool_val { row_r } else { Rect.new(lx, ry + 15.0, card_w - 40.0, c.height) }
+                let ir = if c.bool_val { row_r } else { Rect.new(lx, ry + 15.0, row_w - 40.0, c.height) }
                 if c.fit_side > 0.0 {
-                    let avail = if c.bool_val { card_w } else { card_w - 40.0 }
+                    let avail = if c.bool_val { row_w } else { row_w - 40.0 }
                     let side = ui_fit_side(c, avail)
-                    ir = Rect.new(((card_x + (card_w - side) * 0.5) * ctx.scale).round() / ctx.scale, ry + (if c.bool_val { 0.0 } else { 15.0 }), side, side)
+                    ir = Rect.new(((row_x + (row_w - side) * 0.5) * ctx.scale).round() / ctx.scale, ry + (if c.bool_val { 0.0 } else { 15.0 }), side, side)
                 }
                 let rad: f32 = if c.fit_side > 0.0 { c.f32_val * UI_FIT_CORNER } else if !c.bool_val { c.f32_val } else if rh < IOS_CARD_RADIUS * 2.0 { rh * 0.5 } else { IOS_CARD_RADIUS }
                 let max_px = if c.image_fit { ui_photo_bucket_px(if ir.w > ir.h { ir.w } else { ir.h }, ctx.scale) } else { ui_photo_cover_px(ir.w, ir.h, ctx.scale) }
@@ -723,7 +810,7 @@ priv fn ui_ios_draw_form_sections(
                         ctx_add_image_fill(mut ctx, layer, ir, tex_id, tex_w, tex_h, rad, 1.0)
                     }
                 } else {
-                    ctx_add_rect(mut ctx, layer, ir, ctx.palette.surface_subtle, if c.fit_side > 0.0 { c.f32_val } else { rad }, 0.0, Color.clear())
+                    ctx_add_rect(mut ctx, layer, ir, ctx.palette.surface_subtle, rad, 0.0, Color.clear())
                     let sym = if c.symbol.len() > 0u64 { c.symbol } else { "photo" }
                     ctx_add_symbol(mut ctx, layer, sym, rect_center_x(ir), rect_center_y(ir), 32.0, 400u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
                 }
@@ -735,10 +822,10 @@ priv fn ui_ios_draw_form_sections(
                     ctx_add_hit(mut ctx, HitRegion.new(hid, ir, 10, AX_ROLE_GROUP, c.label))
                 }
             } else if c.kind == UI_CTRL_BAR_CHART {
-                let cr = Rect.new(lx, ry + 15.0, card_w - 40.0, c.height)
+                let cr = Rect.new(lx, ry + 15.0, row_w - 40.0, c.height)
                 ui_draw_bar_chart(mut ctx, layer, cr, c.id, c.options.view_of(), c.chart_values.view_of(), c.label, c.tint, rt.clock, sys)
             } else if c.kind == UI_CTRL_CANVAS {
-                let cr = Rect.new(lx, ry + 15.0, card_w - 40.0, c.height)
+                let cr = Rect.new(lx, ry + 15.0, row_w - 40.0, c.height)
                 ui_note_canvas_width(mut rt, c, cr.w)
                 if c.rich.rev != 0u64 {
                     ui_draw_rich(mut rt, mut ctx, layer, cr, c, sys, scroll_id, top_y, lay.win_h - lay.insets.bottom)
@@ -769,10 +856,10 @@ priv fn ui_ios_draw_form_sections(
 
             if fit.error_h > 0.0 {
                 let before = ctx.hit_regions.len()
-                let _ = ctx_add_wrapped_text(mut ctx, layer, c.error, Rect.new(lx, ry + rh - 9.0, card_w - 40.0, 0.0), 13.0 * dt, 400u32, false, sys.red, VIBRANCY_NONE, 18.0 * dt)
+                let _ = ctx_add_wrapped_text(mut ctx, layer, c.error, Rect.new(lx, ry + rh - 9.0, row_w - 40.0, 0.0), 13.0 * dt, 400u32, false, sys.red, VIBRANCY_NONE, 18.0 * dt)
                 for i in before..ctx.hit_regions.len() { ctx.hit_regions[i].ax_error = true }
             }
-            if !is_last {
+            if !is_last && !plain {
                 ctx_add_rect(mut ctx, layer, Rect.new(card_x + 20.0, ry + fit.h - 1.0, card_w - 40.0, 1.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
             }
             ry = ry + fit.h
@@ -785,7 +872,7 @@ priv fn ui_ios_draw_form_sections(
     if at is .None {
         let drawn_h = (y - start_y).to_f64()
         let inset_t = rt.scrolls[sc_idx].ios_y.content_inset_top
-        ios_scroll_region_set_content_h(mut ctx, scroll_id, ui_ios_content_height(drawn_h + ui_ios_list_end_gap(after_footer).to_f64(), top_y, inset_t, lay.insets.bottom))
+        ios_scroll_region_set_content_h(mut ctx, scroll_id, ui_ios_content_height(drawn_h + ui_ios_list_end_gap(sections.len() > 0u64 && sections[sections.len() - 1u64].footer.len() > 0u64).to_f64(), top_y, inset_t, lay.insets.bottom))
     }
     moving
 }
@@ -793,11 +880,12 @@ priv fn ui_ios_draw_form_sections(
 /// Draws the visuals of a single iOS grouped list row (selection highlight, icon, title/subtitle/value,
 /// badge, chevron, separator, and optional inline button) into `ctx` (either `rt.tile_ctx` for tiled
 /// scroll or the page `ctx` for non-tiled). Single source of truth so tiled and non-tiled never drift!
+/// `draw_r` is where the row is now: a swipe shifts all of it, with its button (`ui_ios_register_list_row_regions`).
 priv fn ui_ios_draw_list_row_visuals(
     mut ctx: RenderContext,
     sys: SystemColors,
     card_r: Rect,
-    row_r: Rect,
+    draw_r: Rect,
     row_w: f32,
     row: UiRowPlan,
     pic: (u32, f32, f32),
@@ -806,17 +894,18 @@ priv fn ui_ios_draw_list_row_visuals(
 ) needs { BkHost } {
     // Edge-to-edge grey selection highlight on open Duo / iPad split view ONLY (NOT on compact iPhone!)
     if show_split_selection && row.selected {
-        ios_list_row_selection(mut ctx, card_r, row_r)
+        ios_list_row_selection(mut ctx, card_r, draw_r)
     }
     let chevron = row.show_chevron && !show_split_selection
-    ui_ios_row(mut ctx, Rect.new(row_r.x, row_r.y, row_w, row_r.h), row, pic, chevron, show_sep, sys)
+    ui_ios_row(mut ctx, Rect.new(draw_r.x, draw_r.y, row_w, draw_r.h), row, pic, chevron, show_sep, sys)
     if row.inline_btn_label.len() > 0u64 && row.inline_btn_id.len() > 0u64 {
         let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
         let bm = ctx_measure_text(mut ctx, row.inline_btn_label, 14.0, 600u32, false)
-        let br = ui_ios_row_button_rect(row_r, row_w, bm.w, chevron)
-        ctx_add_rect(mut ctx, layer, br, ui_resolve_tint(row.inline_btn_tint, sys, ctx.palette.accent), 15.0, 0.0, Color.clear())
+        let br = ui_ios_row_button_rect(draw_r, row_w, bm.w, chevron)
+        let fill = ui_resolve_tint(row.inline_btn_tint, sys, ctx.palette.accent)
+        ctx_add_rect(mut ctx, layer, br, fill, 15.0, 0.0, Color.clear())
         ctx_push_decorative(mut ctx)
-        let _ = ctx_add_text(mut ctx, layer, row.inline_btn_label, rect_center_x(br) - bm.w * 0.5, br.y + (br.h - bm.h) * 0.5, 14.0, 600u32, false, Color.white(0.98), VIBRANCY_NONE)
+        let _ = ctx_add_text(mut ctx, layer, row.inline_btn_label, rect_center_x(br) - bm.w * 0.5, br.y + (br.h - bm.h) * 0.5, 14.0, 600u32, false, ctx_fill_ink(ctx, fill), VIBRANCY_NONE)
         ctx_pop_decorative(mut ctx)
     }
 }
@@ -1684,9 +1773,7 @@ priv fn ui_ios_show_surface(mut rt: UiWindowRuntime, mut ctx: RenderContext) nee
     ctx_pop_surface_and_present(mut ctx)
 }
 
-priv fn ui_ios_canvas_w(ctx: RenderContext, host: IOSHostState) -> f32 needs { BkHost } {
-    ios_card_w(ios_surface_layout(ctx, host)) - 40.0
-}
+priv fn ui_ios_surface_card_w(ctx: RenderContext, host: IOSHostState) -> f32 needs { BkHost } { ios_card_w(ios_surface_layout(ctx, host)) }
 
 priv fn ui_ios_page_asks(mut rt: UiWindowRuntime, mut host: IOSHostState, page: UiPagePlan, split: bool, column: u32, level: u32) -> bool needs { BkHost } {
     let form = page.form_sections.view_of()
@@ -1696,7 +1783,7 @@ priv fn ui_ios_page_asks(mut rt: UiWindowRuntime, mut host: IOSHostState, page: 
     let lay = ios_surface_layout(host.ctx, host)
     let again = if ui_page_chat(page) is .Some(_) { ui_chat_asks(mut rt, page, ui_ios_chat_w(lay), rt.canvas_passes) }
         else if ui_page_canvas(page) is .Some(i) { ui_canvas_asks(mut rt, form[i].controls[0], ui_ios_canvas_size(lay, lay.insets.top), rt.canvas_passes) }
-        else { ui_canvases_ask(mut rt, form, ui_ios_canvas_w(host.ctx, host), rt.canvas_passes) }
+        else { ui_ios_form_asks(mut rt, form, ui_ios_surface_card_w(host.ctx, host), rt.canvas_passes) }
     if ui_adaptives_ask(mut rt, page, ios_card_w(ios_surface_layout(host.ctx, host)), split && column == 0u32) { again = true }
     ctx_pop_surface_skip_present(mut host.ctx)
     again
@@ -2144,7 +2231,7 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
             if ui_cover_canvas(plan.cover) is .Some(i) {
                 let clay = ios_surface_layout(host.ctx, host)
                 if ui_canvas_asks(mut rt, plan.cover.form_sections[i].controls[0], ui_ios_canvas_size(clay, clay.insets.top + rt.cover_header_h), passes) { rt.canvas_again = true }
-            } else if ui_canvases_ask(mut rt, plan.cover.form_sections.view_of(), ui_ios_canvas_w(host.ctx, host), passes) { rt.canvas_again = true }
+            } else if ui_ios_form_asks(mut rt, plan.cover.form_sections.view_of(), ui_ios_surface_card_w(host.ctx, host), passes) { rt.canvas_again = true }
         }
         if cover_ready && plan.cover.now_playing is .Some(np) {
             // UIKit and a Metal layer of its own show it. The canvas under them is not seen.
@@ -2204,7 +2291,7 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
         scfg.dismiss_disabled = plan.sheet.dirty && !(plan.sheet.dirty_policy is .AllowDismiss)
         if ios_sheet_begin(mut host.ctx, sid, scfg, mut sh_open, .Some(opts)) {
             sheet_surface = host.ctx.surface_id
-            if ui_canvases_ask(mut rt, plan.sheet.form_sections.view_of(), ui_ios_canvas_w(host.ctx, host), passes) { rt.canvas_again = true }
+            if ui_ios_form_asks(mut rt, plan.sheet.form_sections.view_of(), ui_ios_surface_card_w(host.ctx, host), passes) { rt.canvas_again = true }
         }
         if sheet_surface != 0u32 && rt.canvas_again {
             ctx_pop_surface_skip_present(mut host.ctx)
