@@ -131,7 +131,7 @@
     _animation = run;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ac) {
         ac.allowsImplicitAnimation = YES;
-        ac.duration = 0.28;
+        ac.duration = bk_reduce_motion_enabled() ? 0.0 : 0.28;
         [self.scrollView.contentView.animator setBoundsOrigin:p];
     } completionHandler:^{
         if (self.animation != run) return;
