@@ -34,13 +34,23 @@ async function createGlass(canvas, picture, shader, fail) {
   const group = device.createBindGroup({layout:pipeline.getBindGroupLayout(0), entries:[
     {binding:0,resource:{buffer}}, {binding:1,resource:texture.createView()}, {binding:2,resource:sampler}
   ]});
+  // Overlay canvases can share the uploaded artwork, shader and device.
+  const surfaces = new WeakMap([[canvas, context]]);
   return {
-    draw(frame, host, backdrop, style, dark, face, focused, useImage, contrast) {
+    draw(frame, host, backdrop, style, dark, face, focused, useImage, contrast, target=canvas) {
+      if (!surfaces.has(target)) {
+        // If the host only supplies one context, let the second surface use browser blur.
+        const extra=target.getContext("webgpu");
+        if (!extra) return false;
+        try { extra.configure({device, format, alphaMode:"premultiplied"}); }
+        catch { return false; }
+        surfaces.set(target,extra);
+      }
       const scale = Math.min(devicePixelRatio, 3);
       const width = Math.round(host.width * scale), height = Math.round(host.height * scale);
       if (!width || !height || !backdrop.width || !backdrop.height) return;
-      if (canvas.width !== width) canvas.width = width;
-      if (canvas.height !== height) canvas.height = height;
+      if (target.width !== width) target.width = width;
+      if (target.height !== height) target.height = height;
       const fit = Math.max(backdrop.width / w, backdrop.height / h);
       const u = 1/(w*fit), v = 1/(h*fit);
       const tint = dark ? [36/255,36/255,38/255] : [1,1,1];
@@ -51,13 +61,14 @@ async function createGlass(canvas, picture, shader, fail) {
         b.x,b.y,b.w,b.h, ...face, frame.face_radius, frame.top.h || -10, +focused, +contrast]);
       device.queue.writeBuffer(buffer,0,params);
       const encoder = device.createCommandEncoder();
-      const pass = encoder.beginRenderPass({colorAttachments:[{view:context.getCurrentTexture().createView(),
+      const pass = encoder.beginRenderPass({colorAttachments:[{view:surfaces.get(target).getCurrentTexture().createView(),
         clearValue:[0,0,0,0], loadOp:"clear", storeOp:"store"}]});
       pass.setPipeline(pipeline);
       pass.setBindGroup(0,group);
       pass.draw(3);
       pass.end();
       device.queue.submit([encoder.finish()]);
+      return true;
     },
     close() { device.destroy(); }
   };

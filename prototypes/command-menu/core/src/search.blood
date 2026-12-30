@@ -1,0 +1,67 @@
+namespace commands
+
+/// Match whole strings and word prefixes before substrings and ordered abbreviations.
+/// Work in characters for the latter so two unrelated UTF-8 sequences cannot form a letter.
+priv fn score(part: str, label: str, aliases: str) -> i32 {
+    if label == part { return 100i32 }
+    if label.starts_with(part) { return 80i32 }
+    if label.contains(" ${part}") { return 70i32 }
+    if label.contains(part) { return 60i32 }
+    if aliases.contains(part) { return 45i32 }
+    if part.len() > label.len() { return 0i32 }
+    let chars: Vec<std.text.Char> = Vec.new()
+    for ch in part.chars() { chars.push(ch) }
+    let i = 0u64
+    for ch in label.chars() {
+        if ch == chars[i] {
+            i = i + 1u64
+            if i == chars.len() { return 20i32 }
+        }
+    }
+    0i32
+}
+
+struct Ranked { item: Item, rank: i32, index: u64 }
+
+priv fn results(pages: [Page], page: Page, text: str) -> Vec<Item> {
+    let query = text.lower().trim()
+    if query == "" { return page.items.clone() }
+    let matches: Vec<Ranked> = Vec.new()
+    let ids: Vec<str> = Vec.new()
+    ids.push(page.id.clone())
+    let i = 0u64
+    // Only follow links the page exposes. Visit each submenu at most once.
+    while i < ids.len() {
+        for source in pages {
+            if source.id != ids[i] { continue }
+            for row in source.items {
+                if page.deep && row.child != "" && !row.disabled && !ids.contains(row.child) {
+                    ids.push(row.child.clone())
+                }
+                if i > 0u64 && row.child != "" { continue }
+                let label = row.label.lower()
+                let aliases = row.aliases.lower()
+                let rank = 0i32
+                for part in query.split(" ") {
+                    if part == "" { continue }
+                    let points = score(part, label, aliases)
+                    if points == 0i32 { rank = 0i32; break }
+                    rank = rank + points
+                }
+                if rank == 0i32 { continue }
+                if label == query { rank = rank + 100i32 }
+                let item = row.clone()
+                item.group = ""
+                if i > 0u64 && item.detail == "" { item.detail = source.title.clone() }
+                matches.push(Ranked { item, rank, index: matches.len() })
+            }
+        }
+        i = i + 1u64
+    }
+    matches.sort_by() { a, b =>
+        if a.rank != b.rank { b.rank.cmp(a.rank) } else { a.index.cmp(b.index) }
+    }
+    let out: Vec<Item> = Vec.new()
+    for hit in move matches { out.push(move hit.item) }
+    out
+}

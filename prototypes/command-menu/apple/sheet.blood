@@ -1,0 +1,79 @@
+namespace composer
+
+/// UIKit provides detents, dismissal, the keyboard, text control and scrolling. Only the
+/// contents of the results are drawn in Metal. Each command is a separate VoiceOver target.
+fn menu_sheet(v: commands.View, style: commands.Style, mut app: bloodkit.App<Msg>) {
+    let scale = bloodkit.ios_clamped_dt_scale(app.inputs.dynamic_type_scale)
+    let size = std.num.min(28.0, 17.0 * scale)
+    let f = commands.frame(v, commands.Bounds {
+        area: commands.Box { w: app.inputs.viewport_w, h: app.inputs.viewport_h },
+        sheet: true, touch: true, line: size * 1.32,
+    }, style)
+    let light = app.is_light_mode()
+    app.sheet("cmd-sheet", v.title) { sh =>
+        sh.cancel(.Navigate(.Dismiss))
+        // Selecting a row commits immediately. The stock form defaults to a separate Done button.
+        if v.back {
+            sh.confirm("chevron.backward", true, .Navigate(.Back))
+            sh.confirm_title("Back")
+        } else {
+            sh.plan.confirm_symbol = ""
+            sh.plan.confirm_enabled = false
+        }
+        sh.detent_fit()
+        sh.detent_large()
+        sh.form { form =>
+            form.plain("") { s =>
+                if v.placeholder != "" {
+                    s.command_search(v.query, v.placeholder, .Navigate(.Accept)) { q => .Navigate(.Query(q.clone())) }
+                }
+                s.canvas("cmd-rows", f.reserved, v.title) { cv =>
+                    if v.rows.len() == 0u64 {
+                        cv.text_center("No matches", cv.width * 0.5, f.reserved * 0.5 - size * 0.65, size, 500u32, .Gray)
+                    }
+                    // bk-lint: allow draw-loop (one tap target for each command on this menu page)
+                    for i in 0..v.rows.len() {
+                        let r = v.rows[i]
+                        let y = f.positions[i]
+                        let cy = y + f.row * 0.5
+                        let right = cv.width - 18.0
+                        if r.group != "" && (i == 0u64 || r.group != v.rows[i - 1u64].group) {
+                            if r.group == "-" {
+                                cv.line(5.0, y - 5.5, cv.width - 5.0, y - 5.5, 0.5, .Gray)
+                            } else {
+                                let label_size = size * 0.8
+                                cv.text_fit(r.group, 10.0, y - f.heading * 0.5 - label_size * 0.65,
+                                    cv.width - 10.0, label_size, 600u32, .Custom(if light { bloodkit.Color.black(0.68) } else { bloodkit.Color.white(0.8) }))
+                            }
+                        }
+                        if r.checked {
+                            let fill = if light { bloodkit.Color.black(0.075) } else { bloodkit.Color.white(0.12) }
+                            cv.rect(0.0, y, cv.width, f.row, 14.0, .Custom(fill))
+                        }
+                        let color: bloodkit.UiTint = if r.symbol == "rays" { .Orange } else if r.symbol == "sparkle" { .Blue } else { .Default }
+                        cv.symbol(r.symbol, 23.0, cy, size, 500u32, color)
+                        let end = right + 10.0
+                        if r.checked {
+                            cv.symbol("checkmark", right, cy, 16.0, 600u32, .Accent)
+                            end = right - 18.0
+                        } else if r.child != "" {
+                            cv.symbol("chevron.forward", right, cy, 14.0, 600u32, .Gray)
+                            end = right - 18.0
+                        }
+                        if r.detail != "" && end > size * 16.0 {
+                            let detail = size * 0.88
+                            cv.text_right(r.detail, end, cy - detail * 0.65, detail, 400u32, .Gray)
+                            end = end - detail * 7.5
+                        }
+                        let start = std.num.max(46.0, 33.0 + size * 0.72)
+                        cv.text_fit(r.label, start, cy - size * 0.65, end - start - 2.0, size, 400u32, if r.disabled { .Gray } else { .Default })
+                        let label = bloodkit.command_label(r)
+                        if !r.disabled {
+                            cv.tap_region("cmd-${r.id}", 0.0, y, cv.width, f.row, label, .Navigate(.Pick(r.id.clone())))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

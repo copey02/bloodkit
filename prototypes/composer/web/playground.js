@@ -70,9 +70,14 @@ for (const el of document.querySelectorAll("[data-icon]")) {
   el.replaceChildren(icon(id,id==="plus" ? 21 : 18,id==="arrow" ? 2.6 : 1.8));
   if (el.hasAttribute("aria-label")) el.title=el.getAttribute("aria-label");
 }
+// Keep a stable File identity when multiple controls refer to the bundled print.
+let sampleFile;
 const sample = () => {
-  const bin = atob(art.src.split(",")[1]);
-  return new File([Uint8Array.from(bin,c=>c.charCodeAt(0))],"Headlands.jpg",{type:"image/jpeg"});
+  if (!sampleFile) {
+    const bin = atob(art.src.split(",")[1]);
+    sampleFile=new File([Uint8Array.from(bin,c=>c.charCodeAt(0))],"Headlands.jpg",{type:"image/jpeg"});
+  }
+  return sampleFile;
 };
 const print = new Image();
 print.src=art.src; print.alt="Headlands, coastal print";
