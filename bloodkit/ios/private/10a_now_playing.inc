@@ -109,12 +109,13 @@ static NSString *bk_now_clock(double s) {
 - (void)setHighlighted:(BOOL)on {
     [super setHighlighted:on];
     CGFloat rest = _lit ? 0.92 : 0.0;
-    [UIView animateWithDuration:on ? 0.12 : 0.42 delay:0.0 usingSpringWithDamping:on ? 1.0 : 0.55 initialSpringVelocity:0.0
+    BOOL still = bk_reduce_motion_enabled();
+    [UIView animateWithDuration:on ? 0.12 : 0.26 delay:0.0 usingSpringWithDamping:on ? 1.0 : 0.9 initialSpringVelocity:0.0
                         options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         self.disc.alpha = on ? fmax(rest, 0.16) : rest;
-        self.disc.transform = on && !self.lit ? CGAffineTransformMakeScale(1.06, 1.06) : CGAffineTransformIdentity;
-        CGAffineTransform t = on ? CGAffineTransformMakeScale(0.84, 0.84) : CGAffineTransformIdentity;
+        self.disc.transform = on && !self.lit && !still ? CGAffineTransformMakeScale(1.06, 1.06) : CGAffineTransformIdentity;
+        CGAffineTransform t = on && !still ? CGAffineTransformMakeScale(0.84, 0.84) : CGAffineTransformIdentity;
         self.glyph.transform = self.words.transform = t;
     } completion:nil];
 }
@@ -136,7 +137,10 @@ static NSString *bk_now_clock(double s) {
 }
 @end
 
-/// The place in what plays. It grows under a finger, which moves it from where it is, wherever it was touched.
+/// A finger that moved less than this over the slider only touched it.
+static const CGFloat BKNowScrubSlop = 8.0;
+
+/// The place in what plays. It gets thicker under a finger, which moves it from where it is, wherever it was touched.
 @interface BKIOSNowSlider : UIControl
 @property (nonatomic, assign) double at, length;
 @property (nonatomic, assign) BOOL held, canSeek;
@@ -148,7 +152,7 @@ static NSString *bk_now_clock(double s) {
     CALayer *_track, *_fill;
     CAShapeLayer *_cut;
     double _from, _letGo;
-    CGFloat _touchX;
+    CGFloat _touchX, _travel; // where the finger came down, and the farthest it was from there
     double _target;
 }
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -187,8 +191,9 @@ static NSString *bk_now_clock(double s) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.bounds;
-    CGFloat h = _held ? 14.0 : 7.0, grow = _held ? 4.0 : 0.0;
-    CGRect r = CGRectMake(-grow, (b.size.height - h) * 0.5, b.size.width + 2.0 * grow, h);
+    CGFloat h = _held ? 14.0 : 7.0;
+    // As wide while it is held: the place goes exactly as far as the finger, and doesn't jump when the finger comes down
+    CGRect r = CGRectMake(0, (b.size.height - h) * 0.5, b.size.width, h);
     double f = _length > 0.0 ? fmin(1.0, fmax(0.0, _at / _length)) : 0.0;
     _track.frame = r;
     _track.cornerRadius = h * 0.5;
@@ -205,6 +210,7 @@ static NSString *bk_now_clock(double s) {
 - (void)setHeld:(BOOL)held {
     _held = held;
     [self setNeedsLayout];
+    if (bk_reduce_motion_enabled()) [UIView performWithoutAnimation:^{ [self layoutIfNeeded]; }];
     [UIView animateWithDuration:0.32 delay:0.0 usingSpringWithDamping:0.72 initialSpringVelocity:0.0
                         options:UIViewAnimationOptionBeginFromCurrentState animations:^{
         [CATransaction begin];
@@ -221,6 +227,7 @@ static NSString *bk_now_clock(double s) {
     (void)event;
     if (!_canSeek || _length <= 0.0) return NO;
     _touchX = [touch locationInView:self].x;
+    _travel = 0.0;
     _from = _at;
     self.held = YES;
     return YES;
@@ -229,6 +236,7 @@ static NSString *bk_now_clock(double s) {
     (void)event;
     if (!_held) return NO; // it started over
     CGFloat dx = [touch locationInView:self].x - _touchX;
+    _travel = fmax(_travel, fabs(dx));
     double was = _at;
     _at = fmin(_length, fmax(0.0, _from + dx / fmax(1.0, self.bounds.size.width) * _length));
     if ((_at == 0.0 || _at == _length) && was != _at) bk_ios_tick(0.35f, 0.65f);
@@ -247,7 +255,7 @@ static NSString *bk_now_clock(double s) {
 }
 - (void)letGo:(BOOL)seek {
     if (!_held) return;
-    BOOL moved = seek && fabs(_at - _from) > 0.25;
+    BOOL moved = seek && _travel >= BKNowScrubSlop;
     if (!moved) _at = _from;
     else { _target = _at; _letGo = CACurrentMediaTime(); }
     self.held = NO;
@@ -772,11 +780,12 @@ static NSAttributedString *bk_now_note_cut(NSString *text, NSDictionary *look, N
         if (needsLayout) [self setNeedsLayout];
         return;
     }
-    if (show) { _note.hidden = NO; _note.alpha = 0.0; _note.transform = CGAffineTransformMakeScale(0.7, 0.7); [self setNeedsLayout]; [self layoutIfNeeded]; }
+    CGAffineTransform small = bk_reduce_motion_enabled() ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.94, 0.94);
+    if (show) { _note.hidden = NO; _note.alpha = 0.0; _note.transform = small; [self setNeedsLayout]; [self layoutIfNeeded]; }
     else if (needsLayout) [self setNeedsLayout];
-    [UIView animateWithDuration:0.4 delay:0.0 usingSpringWithDamping:0.7 initialSpringVelocity:0.0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
+    [UIView animateWithDuration:0.26 delay:0.0 usingSpringWithDamping:0.9 initialSpringVelocity:0.0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
         self->_note.alpha = show ? 1.0 : 0.0;
-        self->_note.transform = show ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.7, 0.7);
+        self->_note.transform = show ? CGAffineTransformIdentity : small;
     } completion:^(BOOL finished) { if (finished && !show) self->_note.hidden = YES; }];
 }
 
@@ -1581,7 +1590,7 @@ enum { BK_NOW_SMALL = 48 };
     if (!_dragging) return;
     _dragX = g_now_lift.x;
     if (g_now_lift.ended) { g_now_lift.on = NO; [self letTopGo:v]; return; }
-    [self moveTop:fmax(0.0, -g_now_lift.dy / way) velocity:v];
+    [self moveTop:-g_now_lift.dy / way velocity:v]; // below the bar it pulls against the finger, as `pull:` does
 }
 @end
 

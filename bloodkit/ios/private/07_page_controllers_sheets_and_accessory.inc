@@ -3,6 +3,8 @@
 // Hosted Native iOS UINavigationBar, UITabBarController, Multi-Surface Pages & Sheets
 // ----------------------------------------------------------------------------
 
+#include "../../mac/bloodkit_ui_tokens.h"
+
 @class BKIOSHostedBarsManager;
 @class BKIOSViewController;
 @class BKIOSHostedSheetVC;
@@ -99,6 +101,55 @@
 
 @interface BKIOSCanvasView (ScrollEdges)
 - (UIScrollView *)bkEdgeScroll;
+/// How high a sheet has to be to show all of this canvas's form, without the room for the home indicator. 0 before the form is
+/// laid out at the canvas's width. `bar` is what the bar above it takes, for as long as UIKit hasn't put it there.
+- (CGFloat)formHeightWithBar:(CGFloat)bar;
+@end
+
+/// One region of glass behind a canvas (`syncGlassRegions:`), or the solid plate that stands in for it.
+@interface BKIOSGlassView : UIVisualEffectView
+@property (nonatomic, strong) UIVisualEffect *glass; // nil for a plate
+@property (nonatomic, readonly) BOOL gone;           // it is on its way out, or was already
+/// Turns a new view into a plate in the colour of the page, with `tint` over it.
+- (void)showSolidWithTint:(UIColor *)tint;
+/// Melts the glass away or brings it back, from wherever it is on the way. `then` runs once it has gone for good.
+- (void)setGone:(BOOL)gone then:(dispatch_block_t)then;
+@end
+@implementation BKIOSGlassView {
+    uint32_t _turn;
+}
+- (void)showSolidWithTint:(UIColor *)tint {
+    self.contentView.backgroundColor = !tint ? UIColor.systemBackgroundColor : [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+        CGFloat r = 0, g = 0, b = 0, a = 0, pr = 0, pg = 0, pb = 0, pa = 0;
+        [tint getRed:&r green:&g blue:&b alpha:&a];
+        [[UIColor.systemBackgroundColor resolvedColorWithTraitCollection:t] getRed:&pr green:&pg blue:&pb alpha:&pa];
+        return [UIColor colorWithRed:pr + (r - pr) * a green:pg + (g - pg) * a blue:pb + (b - pb) * a alpha:1.0];
+    }];
+    if (self.layer.borderWidth > 0.0) return; // it is a plate already
+    self.clipsToBounds = YES;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.layer.borderWidth = 0.5;
+    [self takeEdge];
+    [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class, UITraitAccessibilityContrast.class] withAction:@selector(takeEdge)];
+}
+- (void)takeEdge {
+    self.layer.borderColor = [UIColor.separatorColor resolvedColorWithTraitCollection:self.traitCollection].CGColor;
+}
+- (void)setGone:(BOOL)gone then:(dispatch_block_t)then {
+    _gone = gone;
+    uint32_t turn = ++_turn;
+    if (bk_reduce_motion_enabled()) {
+        [UIView performWithoutAnimation:^{ self.effect = gone ? nil : self.glass; }];
+        if (then) then();
+        return;
+    }
+    [UIView animateWithDuration:0.2 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
+        self.effect = gone ? nil : self.glass;
+    } completion:^(BOOL finished) {
+        (void)finished;
+        if (self->_turn == turn && then) then();
+    }];
+}
 @end
 
 /// The tabs of a page, in the navigation bar.
@@ -417,6 +468,8 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 @property (nonatomic, assign) uint32_t lastAppliedDetent;
 @property (nonatomic, assign) uint32_t lastFlags;
 @property (nonatomic, strong) BKIOSZoomHandle *bkZoomHandle;
+/// How high the form is in the free part of a folded window, 0 where the window isn't divided or that isn't known yet.
+@property (nonatomic, assign) CGFloat bkFoldFit;
 - (void)restoreModalHiddenView;
 - (void)updateModalAccessibilityForDetent;
 @end
@@ -437,7 +490,8 @@ static CGRect bk_sheet_free_region(CGRect bounds, CGRect band) {
     a.size.height = center - half - CGRectGetMinY(bounds);
     b.origin.y = center + half;
     b.size.height = CGRectGetMaxY(bounds) - b.origin.y;
-    return a.size.height > b.size.height ? a : b;
+    // Of two equal halves the upper one: on a phone that stands like a laptop the keyboard fills the lower one
+    return a.size.height >= b.size.height ? a : b;
 }
 
 @implementation BKIOSHostedSheetVC
@@ -450,8 +504,14 @@ static CGRect bk_sheet_free_region(CGRect bounds, CGRect band) {
             if (r.active) free = bk_sheet_free_region(free, r.frame);
         }
     }
+    if (!CGRectEqualToRect(free, window.bounds)) {
+        // After this frame the form's scroll view knows how high the form is
+        __weak typeof(self) weakSelf = self;
+        bk_after_frame(^{ [weakSelf fitFormBesideFold]; });
+    }
     if (CGRectEqualToRect(free, _bkFreeRegion)) return;
     _bkFreeRegion = free;
+    _bkFoldFit = 0.0;
     UISheetPresentationController *sheet = _bkSheetNav.sheetPresentationController;
     BOOL split = !CGRectEqualToRect(free, window.bounds);
     sheet.prefersPageSizing = !split;
@@ -475,6 +535,19 @@ static CGRect bk_sheet_free_region(CGRect bounds, CGRect band) {
     [sheet invalidateDetents];
 }
 
+/// An app's form is measured for a sheet as wide as the window allows. Beside a fold the sheet is narrower, its rows wrap sooner
+/// and the form is higher, so there the sheet goes by the height that the form really got.
+- (void)fitFormBesideFold {
+    if (!_bkFoldAnchor || _bkIsFullScreen || _userDismissed || _bkSheetNav.isBeingDismissed) return;
+    BOOL fits = NO;
+    for (uint32_t i = 0; i < _bkOptions.count; i++) fits |= _bkOptions.detents[i].kind == BK_DETENT_FIT;
+    CGFloat h = fits ? [_bkSurfaceCanvas formHeightWithBar:_bkHasFormHeaderBar ? 56.0 : 0.0] : 0.0;
+    if (h <= 0.0 || fabs(h - _bkFoldFit) < 0.5) return;
+    _bkFoldFit = h;
+    UISheetPresentationController *sheet = _bkSheetNav.sheetPresentationController;
+    if (!_bkSheetNav.presentingViewController || _bkSheetNav.isBeingPresented || bk_reduce_motion_enabled()) [sheet invalidateDetents];
+    else [sheet animateChanges:^{ [sheet invalidateDetents]; }];
+}
 
 - (void)configureSheet:(UISheetPresentationController *)sheet options:(BkSheetOptions)o
              ordinals:(BOOL)ordinals flags:(uint32_t)flags initial:(BOOL)initial {
@@ -503,9 +576,10 @@ static CGRect bk_sheet_free_region(CGRect bounds, CGRect band) {
         else {
             CGFloat fit = o.fit_height_pt;
             NSString *key = [NSString stringWithFormat:@"bk.d%u", i+1];
+            __weak typeof(self) weakSelf = self;
             [stops addObject:[UISheetPresentationControllerDetent customDetentWithIdentifier:key resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
-                CGFloat max = ctx.maximumDetentValue;
-                CGFloat h = d.kind == BK_DETENT_FRACTION ? d.value * max : d.kind == BK_DETENT_FIT ? fit : d.value;
+                CGFloat max = ctx.maximumDetentValue, besideFold = weakSelf.bkFoldFit;
+                CGFloat h = d.kind == BK_DETENT_FRACTION ? d.value * max : d.kind == BK_DETENT_FIT ? (besideFold > 0.0 ? besideFold : fit) : d.value;
                 return MIN(max, h > 0 ? h : max / 2);
             }]];
         }
@@ -575,16 +649,23 @@ static CGRect bk_sheet_free_region(CGRect bounds, CGRect band) {
 }
 - (void)loadView {
     UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 500)];
-    v.backgroundColor = [UIColor systemBackgroundColor];
-    v.opaque = YES;
     // Do NOT set v.accessibilityViewIsModal = YES on the child VC inside UINavigationController:
     // sheetNav.view / presentedView already has accessibilityViewIsModal = YES, and setting it on
     // this inner child would hide sibling UINavigationBar / _UIFloatingBarContainerView (Close & Done on Duo!).
-    if (_bkIsPlayer) { v.backgroundColor = UIColor.clearColor; v.opaque = NO; }
     self.view = v;
+    [self takeBacking];
+}
+/// From iOS 26 on UIKit puts glass under a sheet, which shows wherever the app draws nothing. A cover has nothing under it, nor
+/// has a sheet of an older iOS, and with Reduce Transparency nothing may shine through.
+- (void)takeBacking {
+    BOOL solid = !_bkIsPlayer;
+    if (@available(iOS 26.0, *)) solid = solid && (_bkIsFullScreen || UIAccessibilityIsReduceTransparencyEnabled());
+    self.view.backgroundColor = solid ? UIColor.systemBackgroundColor : UIColor.clearColor;
+    self.view.opaque = solid;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(takeBacking) name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
     if (_bkSurfaceCanvas && _bkSurfaceCanvas.superview != self.view) {
         _bkSurfaceCanvas.frame = self.view.bounds;
         _bkSurfaceCanvas.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -833,8 +914,9 @@ static void bk_large_content(UIView *view, NSString *title, UIImage *image) {
     _artworkView.clipsToBounds = YES;
     _artworkView.layer.cornerCurve = kCACornerCurveContinuous;
     _artworkView.layer.cornerRadius = 7.0;
-    _artworkView.layer.borderWidth = 0.5;
-    _artworkView.layer.borderColor = [UIColor colorWithWhite:0.5 alpha:0.18].CGColor;
+    _artworkView.layer.borderWidth = BK_ARTWORK_RIM_W;
+    [self takeRim];
+    [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class] withAction:@selector(takeRim)];
     _artworkView.hidden = YES;
     [self addSubview:_artworkView];
 
@@ -890,6 +972,12 @@ static void bk_large_content(UIView *view, NSString *title, UIImage *image) {
     }
 #endif
     return self;
+}
+
+/// The hairline that keeps a pale picture from running into the bar. Pure black or white, or it would tint the picture.
+- (void)takeRim {
+    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+    _artworkView.layer.borderColor = [UIColor colorWithWhite:dark ? 1.0 : 0.0 alpha:dark ? BK_ARTWORK_RIM_ALPHA_DARK : BK_ARTWORK_RIM_ALPHA_LIGHT].CGColor;
 }
 
 - (void)emitAccessoryTap:(uint32_t)buttonId {

@@ -761,6 +761,17 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
 // ----------------------------------------------------------------------------
 // Behind-Canvas Native UIGlassEffect (iOS 26+) / UIVisualEffectView Pool
 // ----------------------------------------------------------------------------
+// A view stays in the pool under its key until its glass has gone. A region that comes back before that gets the same view
+// again: two of them on top of each other would blur the page twice.
+
+/// The accessibility settings that decide what stands in for glass: bit 0 Reduce Transparency, bit 1 Increase Contrast. They are
+/// part of a view's key, so that turning one on or off makes new views.
+static uint32_t bk_ios_glass_prefs(void) {
+    return (UIAccessibilityIsReduceTransparencyEnabled() ? 1u : 0u) | (UIAccessibilityDarkerSystemColorsEnabled() ? 2u : 0u);
+}
+static NSNumber *bk_ios_glass_key(const BkGlassRegion *r, uint32_t prefs) {
+    return @((uint64_t)r->id | ((uint64_t)(r->style & 0xFFFFu) << 32) | ((uint64_t)prefs << 48));
+}
 
 - (void)setBehindWindowMode:(uint32_t)mode {
     BOOL opaque = (mode == BK_BACKDROP_OPAQUE);
@@ -784,15 +795,31 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
 }
 
 - (void)syncGlassRegions:(const BkGlassRegion *)regions count:(size_t)count {
-    if (!_materialHost || ![self allowsBlur]) return;
+    if (!_materialHost || ![self allowsBlur] || (count == 0 && _glassViews.count == 0)) return;
+    uint32_t prefs = bk_ios_glass_prefs();
+    for (NSNumber *key in _glassViews.allKeys) {
+        if (key.unsignedLongLongValue >> 48 == prefs) continue;
+        [_glassViews[key] removeFromSuperview];
+        [_glassViews removeObjectForKey:key];
+    }
+    if (prefs != 0u) {
+        [_glassContainer removeFromSuperview];
+        _glassContainer = nil;
+    }
     NSMutableSet<NSNumber *> *seen = [NSMutableSet setWithCapacity:count];
     for (size_t i = 0; i < count; i++) {
         const BkGlassRegion *r = &regions[i];
         if (r->alpha <= 0.001f || r->w <= 0 || r->h <= 0) continue;
-        NSNumber *key = @((uint64_t)r->id | ((uint64_t)r->style << 32));
+        NSNumber *key = bk_ios_glass_key(r, prefs);
         [seen addObject:key];
-        UIVisualEffectView *vev = _glassViews[key];
-        if (!vev) {
+        BKIOSGlassView *vev = (BKIOSGlassView *)_glassViews[key];
+        if (!vev && prefs != 0u) {
+            vev = [[BKIOSGlassView alloc] initWithEffect:nil];
+            vev.userInteractionEnabled = NO;
+            [vev showSolidWithTint:nil];
+            [_materialHost addSubview:vev];
+            _glassViews[key] = vev;
+        } else if (!vev) {
             UIView *host = _materialHost;
             UIVisualEffect *fx = nil;
             if (@available(iOS 26.0, *)) {
@@ -810,14 +837,20 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
                 }
             }
             if (!fx) fx = [UIBlurEffect effectWithStyle:r->style == 2 ? UIBlurEffectStyleSystemMaterial : UIBlurEffectStyleSystemUltraThinMaterial];
-            vev = [[UIVisualEffectView alloc] initWithEffect:nil];
+            vev = [[BKIOSGlassView alloc] initWithEffect:nil];
             vev.userInteractionEnabled = NO;
+            vev.glass = fx;
             [host addSubview:vev];
             _glassViews[key] = vev;
-            [UIView animateWithDuration:bk_reduce_motion_enabled() ? 0 : 0.2 animations:^{ vev.effect = fx; }];
+            [vev setGone:NO then:nil];
+        } else if (vev.gone) {
+            [vev setGone:NO then:nil];
         }
+        if (fabs(vev.alpha - r->alpha) > 0.002) vev.alpha = r->alpha;
         vev.frame = CGRectMake(r->x, r->y, r->w, r->h);
-        if (@available(iOS 26.0, *)) {
+        if (!vev.glass) {
+            vev.layer.cornerRadius = fmin(fmax(0.0, r->radius_pt), fmin(r->w, r->h) * 0.5);
+        } else if (@available(iOS 26.0, *)) {
             vev.cornerConfiguration = r->radius_pt >= fmin(r->w, r->h) * 0.5
                 ? UICornerConfiguration.capsuleConfiguration
                 : [UICornerConfiguration configurationWithUniformRadius:[UICornerRadius fixedRadius:fmax(0, r->radius_pt)]];
@@ -827,20 +860,31 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
             vev.layer.cornerCurve = kCACornerCurveContinuous;
         }
     }
+    __weak typeof(self) weakSelf = self;
     (void)bk_reconcile_dict(_glassViews, seen, ^BOOL(id key, id value) {
-        (void)key;
-        UIVisualEffectView *view = value;
-        [UIView animateWithDuration:bk_reduce_motion_enabled() ? 0 : 0.2 animations:^{ view.effect = nil; }
-                         completion:^(BOOL finished) { (void)finished; [view removeFromSuperview]; }];
-        return YES;
+        BKIOSGlassView *view = value;
+        if (view.gone) return NO;
+        if (!view.glass) {
+            [view removeFromSuperview];
+            return YES;
+        }
+        __weak BKIOSGlassView *weakView = view;
+        [view setGone:YES then:^{
+            BKIOSGlassView *old = weakView;
+            BKIOSCanvasView *me = weakSelf;
+            [old removeFromSuperview];
+            if (me && old && me->_glassViews[key] == old) [me->_glassViews removeObjectForKey:key];
+        }];
+        return NO;
     });
 }
 
 - (void)setGlassRegionTint:(uint32_t)regionId r:(float)r g:(float)g b:(float)b a:(float)a interactive:(BOOL)interactive {
     for (NSNumber *k in _glassViews) {
         if ((uint32_t)(k.unsignedLongLongValue & 0xFFFFFFFFULL) != regionId) continue;
-        UIVisualEffectView *vev = _glassViews[k];
-        if (!vev || !vev.effect) continue;
+        BKIOSGlassView *vev = (BKIOSGlassView *)_glassViews[k];
+        if (!vev.glass) [vev showSolidWithTint:a > 0.001f ? [UIColor colorWithRed:r green:g blue:b alpha:a] : nil];
+        if (!vev.effect) continue;
         UIVisualEffect *fx = vev.effect;
         SEL tintSel = NSSelectorFromString(@"setTintColor:");
         if ([fx respondsToSelector:tintSel]) {
@@ -852,5 +896,6 @@ CGFloat bk_r2_ios_keyboard_overlap(CGRect viewBounds, CGRect keyboardRect) {
             ((void (*)(id, SEL, BOOL))objc_msgSend)(fx, intSel, interactive);
         }
         vev.effect = fx;
+        vev.glass = fx;
     }
 }
