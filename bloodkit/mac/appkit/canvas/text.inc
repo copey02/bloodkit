@@ -409,7 +409,7 @@ static uint32_t bk_list_key(SEL selector) {
         [entry.clipView bkCutOut:(cuts ? occluders + f->occ_off : NULL) count:(cuts ? f->occ_count : 0u) origin:clipR.origin];
 
         if (@available(macOS 26.0, *)) {
-            NSControlSize cs = (rect.size.height >= 32.0) ? NSControlSizeExtraLarge : NSControlSizeRegular;
+            NSControlSize cs = (f->flags & BK_NTF_SMALL) ? NSControlSizeSmall : (rect.size.height >= 32.0) ? NSControlSizeExtraLarge : NSControlSizeRegular;
             if (entry.field && entry.field.controlSize != cs) entry.field.controlSize = cs;
         }
 

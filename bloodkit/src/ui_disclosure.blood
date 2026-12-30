@@ -6,6 +6,99 @@ namespace bloodkit
 // `disclosure_id` is its id. `ctx_disclosure_open` moves both. What is hidden stays in the plan and keeps its height, so the
 // renderers ask here how much of each row shows, and cut the rest off.
 
+/// How much further in than its header a row starts, as wide as the arrow and the space after it.
+priv const UI_FOLD_INDENT: f32 = 16.0
+/// A quarter turn: `chevron.right` points down.
+priv const UI_FOLD_TURN: f32 = 1.5707964
+/// What the arrow at the end of a row takes on iOS.
+priv const UI_FOLD_IOS_TRAIL: f32 = 28.0
+
+// --- Declaring them ---
+
+/// Turns `expanded` round when `id` was clicked. True if it was.
+priv fn ui_fold_clicked(inputs: UiFrameInputs, id: str, mut expanded: bool) -> bool {
+    if inputs.consumed || inputs.clicked_id != id { return false }
+    expanded = !expanded
+    true
+}
+
+pub fn ui_form_begin_disclosure<Msg>(mut f: Form<Msg>, id: str, title: str, footer: str, mut expanded: bool) -> Section<Msg> {
+    let s = ui_form_begin_section(mut f, title, footer)
+    let id = ui_key(s.inputs, UI_CTRL_DISCLOSURE, id)
+    if ui_fold_clicked(s.inputs, id, mut expanded) { s.binding_changed = true }
+    s.plan.is_disclosure = true
+    s.plan.disclosure_id = move id
+    s.plan.disclosure_open = expanded
+    s
+}
+
+/// A section that folds away under its title: "Advanced". A click on the title turns `expanded` round, and the rows slide
+/// open. `body` runs either way, so its fields keep what is typed in them. Don't leave rows out of it when `expanded` is
+/// false: they would be gone before they have slid away.
+@inline
+pub fn Form.disclosure<Msg>(
+    mut f: Form<Msg>,
+    id: str,
+    title: str,
+    mut expanded: bool,
+    body: (mut Section<Msg>) -> () from { body }
+) {
+    let s = ui_form_begin_disclosure(mut f, id, title, "", mut expanded)
+    body(mut s)
+    ui_form_end_section(mut f, move s)
+}
+
+/// `Form.disclosure` with text below it. The text stays when the section is folded, so it can say what is in there.
+@inline
+pub fn Form.disclosure_ex<Msg>(
+    mut f: Form<Msg>,
+    id: str,
+    title: str,
+    footer: str,
+    mut expanded: bool,
+    body: (mut Section<Msg>) -> () from { body }
+) {
+    let s = ui_form_begin_disclosure(mut f, id, title, footer, mut expanded)
+    body(mut s)
+    ui_form_end_section(mut f, move s)
+}
+
+/// Adds the row that folds what comes after it, and returns where that starts.
+pub fn ui_section_begin_disclosure<Msg>(mut s: Section<Msg>, id: str, title: str, mut expanded: bool) -> u64 {
+    let id = ui_key(s.inputs, UI_CTRL_DISCLOSURE, id)
+    if ui_fold_clicked(s.inputs, id, mut expanded) { s.binding_changed = true }
+    let c = ui_ctrl_base(UI_CTRL_DISCLOSURE, id, title)
+    c.bool_val = expanded
+    s.plan.controls.push(move c)
+    s.plan.controls.len()
+}
+
+pub fn ui_section_end_disclosure<Msg>(mut s: Section<Msg>, first: u64) {
+    let id = s.plan.controls[first - 1u64].id.clone()
+    for i in first..s.plan.controls.len() {
+        s.plan.controls[i].indent = s.plan.controls[i].indent + 1u32
+        // One inside another folds its own rows
+        if s.plan.controls[i].disclosure_id.len() == 0u64 { s.plan.controls[i].disclosure_id = id.clone() }
+    }
+}
+
+/// A row of a section that folds the rows of `body`, which start a little further in. They can hold another one.
+/// See `Form.disclosure` for a section that folds as a whole.
+@inline
+pub fn Section.disclosure<Msg>(
+    mut s: Section<Msg>,
+    id: str,
+    title: str,
+    mut expanded: bool,
+    body: (mut Section<Msg>) -> () from { body }
+) {
+    let first = ui_section_begin_disclosure(mut s, id, title, mut expanded)
+    body(mut s)
+    ui_section_end_disclosure(mut s, first)
+}
+
+// --- How much of each row shows ---
+
 /// Whether anything in the section can fold.
 priv fn ui_can_fold(sec: UiFormSectionPlan) -> bool {
     if sec.is_disclosure { return true }
@@ -13,28 +106,153 @@ priv fn ui_can_fold(sec: UiFormSectionPlan) -> bool {
     false
 }
 
-/// Cuts the rows of a section that can fold to what shows of each, and returns how high they are together. `shown` has the
-/// whole height of each from `first` on. On the Mac that includes the 1 pt line below every row but the last, which the row
-/// above has to give up when nothing shows below it.
-priv fn ui_fold_rows(mut _ctx: RenderContext, _sec: UiFormSectionPlan, mut shown: Vec<f32>, first: u64) -> f32 {
+/// Leaves `room` points of the rows from `first` to `end`: the first of them whole, one cut, the others hidden. The rows below
+/// move over them like a blind, and nothing in them is squeezed.
+priv fn ui_fold_cut(mut shown: Vec<f32>, first: u64, end: u64, room: f32) {
+    let left = room
+    for i in first..end {
+        shown[i] = fclamp_f32(left, 0.0, shown[i])
+        left = left - shown[i]
+    }
+}
+
+priv fn ui_fold_sum(shown: Vec<f32>, first: u64, end: u64) -> f32 {
     let h: f32 = 0.0
-    for i in first..shown.len() { h = h + shown[i] }
+    for i in first..end { h = h + shown[i] }
     h
 }
 
+/// Cuts the rows of a section that can fold to what shows of each, and returns how high they are together. `shown` has the
+/// whole height of each from `first` on. On the Mac that includes the 1 pt line below every row but the last, which the row
+/// above has to give up when nothing shows below it.
+priv fn ui_fold_rows(mut ctx: RenderContext, sec: UiFormSectionPlan, mut shown: Vec<f32>, first: u64) -> f32 {
+    let n = sec.controls.len()
+    let whole = shown.clone()
+    // The inner ones first: an outer one then has only what they left
+    for k in 0..n {
+        let i = n - 1u64 - k
+        let c = sec.controls[i]
+        if c.kind != UI_CTRL_DISCLOSURE { continue }
+        let end = i + 1u64
+        while end < n && sec.controls[end].indent > c.indent { end = end + 1u64 }
+        let open = ctx_disclosure_open(mut ctx, c.id, c.bool_val)
+        if open < 1.0 { ui_fold_cut(mut shown, first + i + 1u64, first + end, open * ui_fold_sum(shown, first + i + 1u64, first + end)) }
+    }
+    if sec.is_disclosure {
+        let open = ctx_disclosure_open(mut ctx, sec.disclosure_id, sec.disclosure_open)
+        if open < 1.0 { ui_fold_cut(mut shown, first, first + n, open * ui_fold_sum(shown, first, first + n)) }
+    }
+    if !(ctx.form_layout is .Inspector) {
+        // The line goes as the last row below it does. A dense form has none
+        let below: f32 = 0.0
+        for k in 1u64..n {
+            let i = first + n - 1u64 - k
+            below = below + shown[i + 1u64]
+            if below >= 1.0 { break }
+            if shown[i] == whole[i] { shown[i] = fmax_f32(shown[i] - (1.0 - below), 0.0) }
+        }
+    }
+    ui_fold_sum(shown, first, first + n)
+}
+
 /// How much further in a control's row starts than the row that folds it.
-priv fn ui_fold_indent(_c: UiControlPlan, _is_ios: bool) -> f32 { 0.0 }
+priv fn ui_fold_indent(c: UiControlPlan, _is_ios: bool) -> f32 {
+    // A canvas was told its width before the app drew it, and that is the width of the section
+    if c.kind == UI_CTRL_CANVAS { 0.0 } else { UI_FOLD_INDENT * c.indent.to_f32() }
+}
+
+// --- Drawing ---
+
+/// The size of a title, its weight and its line height, for a section or for a row.
+@derive(Copy)
+priv struct UiFoldText { size: f32, weight: u32, line_h: f32 }
+
+priv fn ui_fold_text(ctx: RenderContext, is_row: bool) -> UiFoldText needs { BkHost } {
+    if ctx.is_ios_platform {
+        if !is_row {
+            let size = ios_section_header_font(ctx)
+            return UiFoldText { size, weight: 600u32, line_h: (size * 1.29).round() }
+        }
+        let dt = ios_clamped_dt_scale(ctx.dynamic_type_scale)
+        return UiFoldText { size: 17.0 * dt, weight: 400u32, line_h: ios_body_line_height(dt) }
+    }
+    if ctx.form_layout is .Inspector { return if is_row { UiFoldText { size: 12.0, weight: 400u32, line_h: 15.0 } } else { UiFoldText { size: 11.0, weight: 600u32, line_h: 14.0 } } }
+    UiFoldText { size: 13.0, weight: if is_row { 400u32 } else { 600u32 }, line_h: 16.0 }
+}
+
+/// How high the title is beside its arrow, in `w` points.
+priv fn ui_fold_title_h(mut ctx: RenderContext, title: str, w: f32, t: UiFoldText) -> f32 needs { BkHost } {
+    let room = fmax_f32(w - (if ctx.is_ios_platform { UI_FOLD_IOS_TRAIL } else { UI_FOLD_INDENT }), 20.0)
+    let n = ctx_wrap_lines(mut ctx, title, room, t.size, t.weight, false)
+    t.line_h * (if n > 1u64 { n } else { 1u64 }).to_f32()
+}
+
+/// The title and its arrow, and the button that both of them are. As in the system the arrow is in front of the title on the
+/// Mac and at the end of the row on iOS. `r` is what is between the margins, `hit` what can be clicked.
+priv fn ui_fold_draw(mut ctx: RenderContext, layer: u32, id: str, title: str, open: bool, hit: Rect, r: Rect, y: f32, t: UiFoldText, ink: Color) needs { BkHost } {
+    let ios = ctx.is_ios_platform
+    let at = ctx_disclosure_open(mut ctx, id, open)
+    let title_h = ui_fold_title_h(mut ctx, title, r.w, t)
+    if !ios && ctx.focused_id == id && ctx.prefs.is_active != 0u32 { draw_focus(mut ctx, layer, Rect.new(r.x - 4.0, y - 3.0, r.w + 8.0, title_h + 6.0), 5.0) }
+    let mid = y + t.line_h * 0.5
+    if ios {
+        ctx_add_symbol_rot(mut ctx, layer, "chevron.right", r.x + r.w - 7.0, y + title_h * 0.5, t.size * 0.82, 600u32, ctx.palette.accent, VIBRANCY_NONE, at * UI_FOLD_TURN)
+    } else {
+        let hot = ctx.hovered_id == id || ctx.pressed_id == id
+        ctx_add_symbol_rot(mut ctx, layer, "chevron.right", r.x + 4.0, mid, if t.size < 12.5 { 9.0 } else { 10.0 }, 700u32, if hot { ctx.palette.text_primary } else { ctx.palette.text_secondary }, VIBRANCY_NONE, at * UI_FOLD_TURN)
+    }
+    ctx_push_decorative(mut ctx) // VoiceOver reads the button
+    let text_r = Rect.new(if ios { r.x } else { r.x + UI_FOLD_INDENT }, y, fmax_f32(r.w - (if ios { UI_FOLD_IOS_TRAIL } else { UI_FOLD_INDENT }), 20.0), 0.0)
+    let _ = ctx_add_wrapped_text(mut ctx, layer, title, text_r, t.size, t.weight, false, ink, VIBRANCY_NONE, t.line_h)
+    ctx_pop_decorative(mut ctx)
+    let hr = HitRegion.new(id, hit, 24, AX_ROLE_BUTTON, title)
+    hr.value_str = if open { "Expanded" } else { "Collapsed" }
+    hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+}
 
 /// Height of the title of a section with `is_disclosure`, and of the space below it. `usual` is that of a title that doesn't
 /// fold, `w` the width of the text.
-priv fn ui_fold_head_h(mut _ctx: RenderContext, _sec: UiFormSectionPlan, _w: f32, usual: f32) -> f32 needs { BkHost } { usual }
+priv fn ui_fold_head_h(mut ctx: RenderContext, sec: UiFormSectionPlan, w: f32, usual: f32) -> f32 needs { BkHost } {
+    let title_h = ui_fold_title_h(mut ctx, sec.title, w, ui_fold_text(ctx, false))
+    // As much above and below it as `ios_section_header_in` leaves, and never too low for a finger
+    if ctx.is_ios_platform { return fmax_f32(18.3 + fmax_f32(title_h, 22.0), 44.0) }
+    if ctx.form_layout is .Inspector { return 10.0 + title_h }
+    fmax_f32(usual, 10.0 + title_h)
+}
 
 /// Draws that title in `r`, which is as wide as the section's card and as high as `ui_fold_head_h` says. `false` leaves it to
 /// the renderer, which draws a title that doesn't fold.
-priv fn ui_fold_draw_head(mut _ctx: RenderContext, _layer: u32, _sec: UiFormSectionPlan, _r: Rect) -> bool needs { BkHost } { false }
+priv fn ui_fold_draw_head(mut ctx: RenderContext, layer: u32, sec: UiFormSectionPlan, r: Rect) -> bool needs { BkHost } {
+    let t = ui_fold_text(ctx, false)
+    if ctx.is_ios_platform {
+        let sys = ctx_system_colors(mut ctx)
+        let ink = if sys.secondary_label.a > 0.01 { sys.secondary_label } else { ctx.palette.text_secondary }
+        let title_h = ui_fold_title_h(mut ctx, sec.title, r.w - 40.0, t)
+        ui_fold_draw(mut ctx, layer, sec.disclosure_id, sec.title, sec.disclosure_open, r, Rect.new(r.x + 20.0, r.y, r.w - 40.0, r.h), r.y + r.h - 8.3 - fmax_f32(title_h, 22.0), t, ink)
+        return true
+    }
+    if ctx.form_layout is .Inspector {
+        ui_fold_draw(mut ctx, layer, sec.disclosure_id, sec.title, sec.disclosure_open, Rect.new(r.x - DENSE_PAD, r.y, r.w + DENSE_PAD * 2.0, r.h), r, ui_mac_on_pixel(ctx, r.y + 5.0), t, ctx.palette.text_secondary)
+        return true
+    }
+    // Where the titles of the other sections begin, which stand over the text in their cards
+    let pad: f32 = if ui_section_is_plain(sec, false) { 0.0 } else { 10.0 }
+    ui_fold_draw(mut ctx, layer, sec.disclosure_id, sec.title, sec.disclosure_open, Rect.new(r.x, r.y - 5.0, r.w, r.h), Rect.new(r.x + pad, r.y, r.w - pad * 2.0, r.h), ui_mac_on_pixel(ctx, r.y), t, ctx.palette.text_primary)
+    true
+}
 
 /// Height of a `UI_CTRL_DISCLOSURE` row. `w` is the width between its margins.
-priv fn ui_disclosure_row_h(mut _ctx: RenderContext, _c: UiControlPlan, _w: f32) -> f32 needs { BkHost } { 0.0 }
+priv fn ui_disclosure_row_h(mut ctx: RenderContext, c: UiControlPlan, w: f32) -> f32 needs { BkHost } {
+    let title_h = ui_fold_title_h(mut ctx, c.label, w, ui_fold_text(ctx, true))
+    if ctx.is_ios_platform { return fmax_f32(title_h + 30.0, 52.0) }
+    if ctx.form_layout is .Inspector { 9.0 + title_h } else { 20.0 + title_h }
+}
 
 /// Draws it. `row_r` is all of the row, `r` what is between its margins.
-priv fn ui_disclosure_draw_row(mut _ctx: RenderContext, _layer: u32, _row_r: Rect, _r: Rect, _c: UiControlPlan) needs { BkHost } {}
+priv fn ui_disclosure_draw_row(mut ctx: RenderContext, layer: u32, row_r: Rect, r: Rect, c: UiControlPlan) needs { BkHost } {
+    let t = ui_fold_text(ctx, true)
+    let y = r.y + (r.h - ui_fold_title_h(mut ctx, c.label, r.w, t)) * 0.5
+    ui_fold_draw(mut ctx, layer, c.id, c.label, c.bool_val, row_r, r, if ctx.is_ios_platform { y } else { ui_mac_on_pixel(ctx, y) }, t, ctx.palette.text_primary)
+    if ctx.is_ios_platform { ctx.hit_regions[ctx.hit_regions.len() - 1u64].press_row = true }
+}

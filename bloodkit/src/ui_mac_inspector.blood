@@ -4,9 +4,60 @@ namespace bloodkit
 //
 // The pane at the right of a window and the dense form in it, how an app asks for a form style, and what the pane says while
 // nothing is selected.
+//
+// The dense form has no boxes: its sections reach from edge to edge of the pane, with a hairline between them. Rows are 24 pt
+// high, labels stand in a column of their own, and every control has AppKit's small size.
+
+/// Between the edge of the pane and what is in it.
+priv const DENSE_PAD: f32 = 12.0
+priv const DENSE_ROW_H: f32 = 24.0
+/// Size and line height of a row's text, and what is above its first line in a row that is one line high.
+priv const DENSE_TEXT: f32 = 12.0
+priv const DENSE_LINE_H: f32 = 15.0
+priv const DENSE_TEXT_Y: f32 = 4.5
+/// The middle of a row's first line, which controls are centred on.
+priv const DENSE_MID: f32 = 12.0
+priv const DENSE_GAP: f32 = 8.0
+priv const DENSE_CONTROL_H: f32 = 20.0
+/// A value with more lines than this goes under its label.
+priv const DENSE_VALUE_LINES: u64 = 3u64
+/// How wide what is in the form gets on a page, where it stands in the middle as the boxes of a grouped form do.
+priv const DENSE_MAX_W: f32 = 704.0
+/// Between the edge of the pane and a canvas. Apps draw charts for the width they had among the boxes of a grouped form, and
+/// keep it.
+priv const DENSE_CANVAS_PAD: f32 = 30.0
+
+// --- Which style a form has ---
+
+/// How the forms of this page look. `.Automatic` is compact in the Mac's inspector and grouped anywhere else, `.Inspector`
+/// makes a page of the Mac as compact, `.Grouped` keeps the boxes in an inspector too, and `.Plain` leaves them out. Rows of
+/// iOS are always as high as a finger needs.
+pub fn Page.form_style<Msg>(mut p: Page<Msg>, style: UiFormStyle) {
+    let before = p.plan.form_style
+    p.plan.form_style = style
+    // Also for what was declared above this
+    for i in 0..p.plan.form_sections.len() {
+        if style is .Plain && p.plan.form_sections[i].style is .Auto { p.plan.form_sections[i].style = .Plain }
+        if before is .Plain && !(style is .Plain) && p.plan.form_sections[i].style is .Plain { p.plan.form_sections[i].style = .Auto }
+    }
+}
+
+/// `Page.form_style` for the page of this destination. Its details have one of their own.
+pub fn Destination.form_style<Msg>(mut d: Destination<Msg>, style: UiFormStyle) {
+    d.root.form_style(style)
+}
+
+/// What the inspector says, in grey, while nothing is selected: "No Plant Selected". Call it in every `draw`. Then the pane
+/// stays where it is when `d.detail` isn't called, and one that is called with nothing in it says this too.
+/// Without it an empty `d.detail` says "No Selection".
+pub fn Destination.detail_placeholder<Msg>(mut d: Destination<Msg>, text: str) {
+    d.plan.detail_placeholder = text.clone()
+}
 
 /// How the forms of a page are laid out on the Mac. `ui_mac_draw_page` asks for every page it draws.
-priv fn ui_mac_form_layout(_page: UiPagePlan, _in_inspector: bool) -> UiFormLayout { .Grouped }
+priv fn ui_mac_form_layout(page: UiPagePlan, in_inspector: bool) -> UiFormLayout {
+    if page.form_style is .Inspector || in_inspector && page.form_style is .Automatic { .Inspector } else { .Grouped }
+}
 
 /// The section as its page's style wants it. One with a style of its own keeps it.
 priv fn ui_styled_section(style: UiFormStyle, move sec: UiFormSectionPlan) -> UiFormSectionPlan {
@@ -14,31 +65,414 @@ priv fn ui_styled_section(style: UiFormStyle, move sec: UiFormSectionPlan) -> Ui
     sec
 }
 
+// --- Nothing selected ---
+
+/// Whether a page shows nothing below its bar.
+priv fn ui_page_is_void(page: UiPagePlan) -> bool {
+    page.blocks.len() == 0u64 && page.adaptive.len() == 0u64 && page.chats.len() == 0u64 && page.header is .None
+        && page.hero_image_path.len() == 0u64 && page.hero_image_placeholder.len() == 0u64 && !ui_page_has_strips(page)
+}
+
 /// Before a destination goes into the plan: fills a detail pane that has nothing in it (`Destination.detail_placeholder`).
-priv fn ui_fill_detail(mut _dest: UiDestinationPlan, _platform: u32) {}
+priv fn ui_fill_detail(mut dest: UiDestinationPlan, platform: u32) {
+    let said = dest.detail_placeholder.len() > 0u64
+    if !dest.has_detail {
+        if !said { return }
+        // As `ui_dest_begin_subpage` names it, so that it isn't taken for the details of something
+        dest.detail_page = UiPagePlan.new("no_selection", "")
+        dest.detail_page.pane = if platform == PLATFORM_MACOS { "i/${dest.root_page.id}" } else { "i/${dest.root_page.id}\u{1f}no_selection" }
+        dest.has_detail = true
+    }
+    if !ui_page_is_void(dest.detail_page) { return }
+    // `enabled` only with the app's own words: `bk audit` goes on asking for them
+    dest.detail_page.empty_state.enabled = said
+    dest.detail_page.empty_state.title = if said { dest.detail_placeholder.clone() } else { "No Selection" }
+    dest.detail_page.empty_state.kind = .NoSelection
+    dest.detail_page.blocks.push(UiBlockPlan { kind: UI_BLOCK_EMPTY, first: 0u64, end: 0u64 })
+}
+
+/// As in Xcode and Pages: a quiet line in the middle of the pane, without a symbol.
+priv fn ui_mac_draw_no_selection(mut ctx: RenderContext, area: Rect, es: UiEmptyStatePlan) needs { BkHost } {
+    let layer = ctx_current_layer(ctx, LAYER_GLASS_CHROME)
+    let w = fmax_f32(area.w - 40.0, 40.0)
+    let h = ctx_wrap_lines(mut ctx, es.title, w, 13.0, 400u32, false).to_f32() * 16.0
+    let y = ui_mac_on_pixel(ctx, fmax_f32(rect_center_y(area) - h * 0.5, area.y))
+    let _ = ui_centered_text(mut ctx, layer, es.title, rect_center_x(area), y, w, 13.0, 400u32, 16.0, ctx.palette.text_secondary)
+}
+
+// --- The pane ---
 
 /// The size of what `ui_mac_inspector_draw` gives the page, as canvases and adaptive collections ask before anything is drawn.
-priv fn ui_mac_inspector_size(lay: ChromeLayout) -> Size { Size.new(mac_inspector_inner_w(lay), mac_inspector_inner_h(lay)) }
+priv fn ui_mac_inspector_size(lay: ChromeLayout) -> Size { Size.new(lay.inspector.w, mac_inspector_inner_h(lay)) }
 
 /// Draws the inspector pane with `page` in it. `bottom` is what the player bar covers. `true` while something in it moves.
 priv fn ui_mac_inspector_draw(mut rt: UiWindowRuntime, mut ctx: RenderContext, win_handle: u64, lay: ChromeLayout, page: UiPagePlan, bottom: f32) -> bool needs { BkHost } {
-    let r = mac_inspector_begin(rt.chrome, mut ctx, lay, "")
-    let moving = ui_mac_draw_page(mut rt, mut ctx, win_handle, r, page, true, false, bottom)
+    let inner = mac_inspector_begin(rt.chrome, mut ctx, lay, "")
+    // The page gets all of the pane's width. Its lists, grids and forms leave room at the sides themselves
+    let r = Rect.new(lay.inspector.x, inner.y, lay.inspector.w, inner.h)
+    let moving = false
+    if page.blocks.len() == 1u64 && page.blocks[0].kind == UI_BLOCK_EMPTY && page.empty_state.kind is .NoSelection {
+        ui_mac_draw_no_selection(mut ctx, Rect.new(r.x, r.y, r.w, r.h - bottom), page.empty_state)
+    } else {
+        moving = ui_mac_draw_page(mut rt, mut ctx, win_handle, r, page, true, false, bottom)
+    }
     mac_inspector_end(mut ctx, lay)
     moving
 }
 
 /// `ui_mac_form_asks` for a page in the inspector, whose rows can be wider than those of a card.
 priv fn ui_mac_inspector_asks(mut rt: UiWindowRuntime, page: UiPagePlan, area_w: f32, passes: u32) -> bool {
-    ui_mac_form_asks(mut rt, page.form_sections.view_of(), area_w, true, passes)
+    if !(ui_mac_form_layout(page, true) is .Inspector) { return ui_mac_form_asks(mut rt, page.form_sections.view_of(), area_w, true, passes) }
+    ui_canvases_ask(mut rt, page.form_sections.view_of(), fmax_f32(area_w - DENSE_CANVAS_PAD * 2.0, 1.0), passes)
+}
+
+// --- Measuring ---
+
+/// Where the rows of a dense form are in a pane `area_w` wide: how far in, and how wide.
+priv fn dense_body(area_w: f32, in_inspector: bool) -> (f32, f32) {
+    if in_inspector { return (DENSE_PAD, fmax_f32(area_w - DENSE_PAD * 2.0, 40.0)) }
+    let w = fmin_f32(fmax_f32(area_w - 40.0, 40.0), DENSE_MAX_W)
+    ((area_w - w) * 0.5, w)
+}
+
+/// How wide a canvas of `sec` is there, in the middle of the pane. On a page `ui_mac_form_asks` has told it the same.
+priv fn dense_canvas_w(sec: UiFormSectionPlan, area_w: f32, in_inspector: bool) -> f32 {
+    if in_inspector { return fmax_f32(area_w - DENSE_CANVAS_PAD * 2.0, 1.0) }
+    ui_mac_section_row_w(sec, ui_mac_section_box_w(sec, area_w, false)) - 20.0
+}
+
+/// The column that labels stand in, the same in every section. What they are beside begins `DENSE_GAP` further right.
+priv fn dense_label_col(w: f32) -> f32 { fclamp_f32((w * 0.4).round(), 64.0, 132.0) }
+
+/// How wide a text is when only its own line breaks end a line.
+priv fn dense_text_w(mut ctx: RenderContext, text: str, font: u32 = 0u32) -> f32 needs { BkHost } {
+    if text.len() == 0u64 { return 0.0 }
+    if !ui_has_line_break(text) { return ctx_measure_text_style(mut ctx, text, DENSE_TEXT, 400u32, font).w }
+    let widest: f32 = 0.0
+    for line in text.split("\n") { widest = fmax_f32(widest, ctx_measure_text(mut ctx, line.trim(), DENSE_TEXT, 400u32, false).w) }
+    widest
+}
+
+priv fn dense_lines(mut ctx: RenderContext, text: str, w: f32) -> u64 needs { BkHost } {
+    if text.len() == 0u64 { return 0u64 }
+    if !ui_has_line_break(text) && ctx_measure_text(mut ctx, text, DENSE_TEXT, 400u32, false).w <= w { return 1u64 }
+    ctx_wrap_lines(mut ctx, text, w, DENSE_TEXT, 400u32, false)
+}
+
+/// A pop-up button is as wide as its longest option, with the pill at its end.
+priv fn dense_popup_w(mut ctx: RenderContext, options: [str]) -> f32 needs { BkHost } {
+    if !ctx_use_mac_native_controls(ctx) { return mac_popup_button_form_options_width(mut ctx, options) }
+    let w: f32 = 0.0
+    for o in options { w = fmax_f32(w, ctx_measure_text(mut ctx, o, DENSE_TEXT, 400u32, false).w) }
+    fmax_f32(w.ceil() + 32.0, 48.0)
+}
+
+/// How a row is laid out: its height without what more lines and an error add, those lines, and where its text goes.
+@derive(Copy)
+priv struct DenseRow {
+    h: f32
+    more: f32
+    fit: UiMacRowFit
+    /// Width of its control
+    ctrl_w: f32 = 0.0
+}
+
+/// `w` is the width of the row, `col` the label column without what the row is indented by.
+priv fn dense_row(mut ctx: RenderContext, c: UiControlPlan, w: f32, col: f32) -> DenseRow needs { BkHost } {
+    let row = DenseRow { h: DENSE_ROW_H, more: 0.0, fit: UiMacRowFit { label_w: w, value_lines: 0u64, value_w: 0.0, below: false } }
+    let beside = fmax_f32(w - col - DENSE_GAP, 40.0)
+    if ui_row_has_own_file(c.kind) { row.h = ui_own_row_h(mut ctx, c, w); return row }
+    match c.kind {
+        UI_CTRL_HEADER => { row.h = ui_header_fit(mut ctx, c, w).h + 16.0; return row }
+        UI_CTRL_TEXT_AREA => { row.h = c.height + 8.0; return row }
+        UI_CTRL_CANVAS => { row.h = c.height + 8.0; return row }
+        UI_CTRL_BAR_CHART => { row.h = c.height + 8.0; return row }
+        UI_CTRL_IMAGE => { row.h = (if c.fit_side > 0.0 { ui_fit_side(c, w) } else { c.height }) + 8.0; return row }
+        UI_CTRL_IMAGE_BTN => { row.h = (if c.fit_side > 0.0 { ui_fit_side(c, w) } else { c.height }) + 8.0; return row }
+        UI_CTRL_BUTTON => { row.h = 28.0; return row }
+        UI_CTRL_DESTRUCT_BTN => { row.h = 28.0; return row }
+        UI_CTRL_BUTTON_ROW => { row.h = 28.0; return row }
+        UI_CTRL_PROMINENT_BTN => { row.h = 32.0; return row }
+        UI_CTRL_TEXT => { row.more = dense_more(mut ctx, c.text, w); return row }
+        UI_CTRL_PARAGRAPH => { row.more = dense_more(mut ctx, c.text, w); return row }
+        UI_CTRL_VALUE => { return dense_value_row(mut ctx, c, w, col) }
+        UI_CTRL_LINK => { return dense_value_row(mut ctx, c, w, col) }
+        _ => {}
+    }
+
+    // What is left is a label with something at the end of its row
+    if c.kind == UI_CTRL_PHOTO { row.h = 44.0 }
+    if c.kind == UI_CTRL_DATE && c.bool_val { row.h = MAC_CALENDAR_H + 8.0 }
+    row.ctrl_w = match c.kind {
+        UI_CTRL_SWITCH => 36.0,
+        UI_CTRL_COLOR => 36.0,
+        UI_CTRL_PHOTO => 36.0,
+        UI_CTRL_LOADING => 16.0,
+        UI_CTRL_DATE => if c.bool_val { MAC_CALENDAR_W } else { fmin_f32(beside, 116.0) },
+        UI_CTRL_TIME => fmin_f32(beside, 92.0),
+        UI_CTRL_STEPPER => 22.0 + ctx_measure_text(mut ctx, ui_stepper_widest(c), DENSE_TEXT, 400u32, true).w,
+        // These fill their column, and all of a row that has no label
+        UI_CTRL_SLIDER => if c.label.len() == 0u64 { w } else { fmin_f32(beside, 240.0) },
+        UI_CTRL_TEXT_FIELD => if c.label.len() == 0u64 { w } else { beside },
+        // A short label leaves it more than its column
+        UI_CTRL_PICKER => fmin_f32(dense_popup_w(mut ctx, c.options.view_of()), if c.label.len() == 0u64 { w } else { fmax_f32(beside, w - DENSE_GAP - dense_text_w(mut ctx, c.label)) }),
+        UI_CTRL_SEGMENTED => fmin_f32(mac_segmented_control_intrinsic_width(mut ctx, c.options.view_of()), w),
+        _ => 0.0,
+    }
+    if c.label.len() == 0u64 { return row }
+    if c.kind == UI_CTRL_SEGMENTED && row.ctrl_w + DENSE_GAP + fmin_f32(dense_text_w(mut ctx, c.label), col) > w {
+        // Too wide to stand beside its label: it gets the line below, all of it
+        row.fit.below = true
+        row.ctrl_w = w
+        row.more = dense_more(mut ctx, c.label, w) + DENSE_ROW_H - 2.0
+        return row
+    }
+    row.fit.label_w = fmax_f32(w - row.ctrl_w - DENSE_GAP, 40.0)
+    row.more = if row.h > DENSE_ROW_H { fmax_f32(DENSE_ROW_H + dense_more(mut ctx, c.label, row.fit.label_w) - row.h, 0.0) } else { dense_more(mut ctx, c.label, row.fit.label_w) }
+    row
+}
+
+/// What the lines after a text's first one add to its row.
+priv fn dense_more(mut ctx: RenderContext, text: str, w: f32) -> f32 needs { BkHost } {
+    let n = dense_lines(mut ctx, text, w)
+    if n > 1u64 { DENSE_LINE_H * (n - 1u64).to_f32() } else { 0.0 }
+}
+
+/// A value stays beside its label while both fit on a line. Else a short one keeps its line and the label takes more, and a
+/// long one takes lines of its own in the column beside the label. More than three go under the label. None of that asks how
+/// wide a wrapped text turned out, so nothing jumps while the pane is resized.
+priv fn dense_value_row(mut ctx: RenderContext, c: UiControlPlan, w: f32, col: f32) -> DenseRow needs { BkHost } {
+    let room = fmax_f32(w - (if c.kind == UI_CTRL_LINK { UI_MAC_LINK_TRAIL } else { 0.0 }), 40.0)
+    let row = DenseRow { h: DENSE_ROW_H, more: 0.0, fit: UiMacRowFit { label_w: room, value_lines: 0u64, value_w: room, below: false } }
+    let label_lines = 0u64
+    if c.text.len() == 0u64 {
+        label_lines = dense_lines(mut ctx, c.label, room)
+    } else if c.label.len() == 0u64 {
+        row.fit.value_lines = dense_lines(mut ctx, c.text, room)
+    } else {
+        let value_w = dense_text_w(mut ctx, c.text, ctx_value_font(c.text))
+        let column = fmax_f32(room - col - DENSE_GAP, 40.0)
+        if !ui_has_line_break(c.text) && (value_w <= column || dense_text_w(mut ctx, c.label) + 12.0 + value_w <= room) {
+            row.fit.value_lines = 1u64
+            row.fit.label_w = fmax_f32(room - 12.0 - value_w, 40.0)
+        } else {
+            row.fit.label_w = col
+            row.fit.value_w = column
+            row.fit.value_lines = dense_lines(mut ctx, c.text, column)
+            if row.fit.value_lines > DENSE_VALUE_LINES {
+                row.fit.below = true
+                row.fit.label_w = room
+                row.fit.value_w = room
+                row.fit.value_lines = dense_lines(mut ctx, c.text, room)
+            }
+        }
+        label_lines = dense_lines(mut ctx, c.label, row.fit.label_w)
+    }
+    let lines = if row.fit.below { label_lines + row.fit.value_lines } else if label_lines > row.fit.value_lines { label_lines } else { row.fit.value_lines }
+    row.more = DENSE_LINE_H * (if lines > 1u64 { lines - 1u64 } else { 0u64 }).to_f32() + (if row.fit.below { 2.0 } else { 0.0 })
+    row
+}
+
+/// Room above and below what is in a section, between its hairlines. One that is folded is a strip with its title.
+priv fn dense_pads(mut ctx: RenderContext, sec: UiFormSectionPlan) -> (f32, f32) {
+    if !sec.is_disclosure { return (8.0, 8.0) }
+    (3.0, 3.0 + 5.0 * ctx_disclosure_open(mut ctx, sec.disclosure_id, sec.disclosure_open))
 }
 
 /// `ui_mac_form_size` while `ctx.form_layout` is `.Inspector`.
 priv fn ui_mac_inspector_form_size(mut ctx: RenderContext, sections: [UiFormSectionPlan], area_w: f32, in_inspector: bool) -> UiMacFormSize needs { BkHost } {
-    ctx.form_layout = .Grouped
-    let size = ui_mac_form_size(mut ctx, sections, area_w, in_inspector)
-    ctx.form_layout = .Inspector
-    size
+    let sz = UiMacFormSize { row_hs: Vec.new(), more_hs: Vec.new(), error_hs: Vec.new(), fits: Vec.new(), head_hs: Vec.new(), group_hs: Vec.new(), foot_hs: Vec.new(), box_ws: Vec.new(), shown_hs: Vec.new(), h: 0.0 }
+    let (_, body_w) = dense_body(area_w, in_inspector)
+    let col = dense_label_col(body_w)
+    for si in 0..sections.len() {
+        sz.box_ws.push(body_w)
+        let (above, below) = dense_pads(mut ctx, sections[si])
+        let head_h: f32 = if sections[si].title.len() == 0u64 { 0.0 } else { 6.0 + 14.0 * fmax_f32(ctx_wrap_lines(mut ctx, sections[si].title, body_w, 11.0, 600u32, false).to_f32(), 1.0) }
+        if sections[si].is_disclosure { head_h = ui_fold_head_h(mut ctx, sections[si], body_w, head_h) }
+        sz.head_hs.push(head_h)
+        let group_h: f32 = 0.0
+        let first_row = sz.shown_hs.len()
+        for ci in 0..sections[si].controls.len() {
+            let indent = ui_fold_indent(sections[si].controls[ci], false)
+            let w = fmax_f32(body_w - indent, 40.0)
+            let row = dense_row(mut ctx, sections[si].controls[ci], w, fmax_f32(col - indent, 40.0))
+            let error = sections[si].controls[ci].error
+            let error_h = if error.len() == 0u64 { 0.0 } else { ctx_wrap_lines(mut ctx, error, w, 11.0, 400u32, false).to_f32() * 14.0 + 3.0 }
+            let h = row.h + row.more + error_h
+            sz.error_hs.push(error_h)
+            sz.row_hs.push(h)
+            sz.more_hs.push(row.more)
+            sz.fits.push(row.fit)
+            sz.shown_hs.push(h)
+            group_h = group_h + h
+        }
+        if ui_can_fold(sections[si]) { group_h = ui_fold_rows(mut ctx, sections[si], mut sz.shown_hs, first_row) }
+        sz.group_hs.push(group_h)
+        let lines = ctx_wrap_lines(mut ctx, sections[si].footer, body_w, 11.0, 400u32, false)
+        let foot_h: f32 = if lines == 0u64 { 0.0 } else { 4.0 + 14.0 * lines.to_f32() }
+        sz.foot_hs.push(foot_h)
+        sz.h = sz.h + above + head_h + group_h + foot_h + below
+    }
+    sz
+}
+
+// --- Drawing ---
+
+/// The line between two sections, one pixel high and as wide as the pane.
+priv fn dense_rule(mut ctx: RenderContext, layer: u32, x: f32, y: f32, w: f32) {
+    let strong = ctx.prefs.increase_contrast != 0u32
+    let col = if ctx.is_light_mode { Color.black(if strong { 0.42 } else { 0.12 }) } else { Color.white(if strong { 0.48 } else { 0.13 }) }
+    ctx_add_rect(mut ctx, layer, Rect.new(x, y, w, fmax_f32(0.5, 1.0 / ctx.scale)), col, 0.0, 0.0, Color.clear())
+}
+
+priv fn dense_label(mut ctx: RenderContext, layer: u32, text: str, x: f32, y: f32, w: f32, col: Color) needs { BkHost } {
+    if text.len() == 0u64 { return }
+    if dense_lines(mut ctx, text, w) <= 1u64 {
+        let _ = ctx_add_text(mut ctx, layer, text, x, y, DENSE_TEXT, 400u32, false, col, VIBRANCY_NONE)
+    } else {
+        let _ = ctx_add_wrapped_text(mut ctx, layer, text, Rect.new(x, y, w, 0.0), DENSE_TEXT, 400u32, false, col, VIBRANCY_NONE, DENSE_LINE_H)
+    }
+}
+
+/// A value whose lines all end at `right`. VoiceOver reads it as one text.
+priv fn dense_value(mut ctx: RenderContext, layer: u32, text: str, fit: UiMacRowFit, right: f32, y: f32) needs { BkHost } {
+    if fit.value_lines == 0u64 { return }
+    let col = ctx.palette.text_secondary
+    if fit.value_lines == 1u64 {
+        let font = ctx_value_font(text)
+        let w = ctx_measure_text_style(mut ctx, text, DENSE_TEXT, 400u32, font).w
+        let _ = ctx_add_text_style(mut ctx, layer, text, right - w, y, DENSE_TEXT, 400u32, font, col, VIBRANCY_NONE)
+        return
+    }
+    let lines = ctx_wrap_lines(mut ctx, text, fit.value_w, DENSE_TEXT, 400u32, false)
+    let parts: Vec<str> = Vec.with_capacity(lines)
+    for i in 0..lines { parts.push(text_slice(text, ctx.wrap_starts[i].to_u64(), ctx.wrap_ends[i].to_u64()).trim().clone()) }
+    let widest: f32 = 0.0
+    ctx_push_decorative(mut ctx)
+    for i in 0..lines {
+        let w = ctx_measure_text(mut ctx, parts[i], DENSE_TEXT, 400u32, false).w
+        let _ = ctx_add_text(mut ctx, layer, parts[i], right - w, y + DENSE_LINE_H * i.to_f32(), DENSE_TEXT, 400u32, false, col, VIBRANCY_NONE)
+        widest = fmax_f32(widest, w)
+    }
+    ctx_pop_decorative(mut ctx)
+    if ctx.a11y_decorative_depth == 0u32 {
+        ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(right - widest, y, widest, DENSE_LINE_H * lines.to_f32()), text)
+    }
+}
+
+/// A row that is clicked as a whole.
+priv fn dense_row_hit(mut ctx: RenderContext, c: UiControlPlan, r: Rect) {
+    let hr = HitRegion.new(c.id, r, 24, AX_ROLE_BUTTON, c.label)
+    hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+}
+
+/// AppKit's small text field with its bezel, which is what a dense row has to type in. `box` is where its bezel goes.
+priv fn dense_text_field(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, c: UiControlPlan, box: Rect) needs { BkHost } {
+    if !ctx_use_mac_native_controls(ctx) { ui_mac_form_text(mut rt, mut ctx, layer, c, box); return }
+    let before = ctx.native_text_pending.len()
+    // It places a field without a bezel around this
+    ui_mac_form_text(mut rt, mut ctx, layer, c, Rect.new(box.x + 2.0, box.y, box.w - 4.0, 16.0))
+    for i in before..ctx.native_text_pending.len() {
+        if !c.text_options.bare { ctx.native_text_pending[i].flags = ctx.native_text_pending[i].flags & (0xFFFFFFFFu32 ^ NTF_PLAIN) }
+        ctx.native_text_pending[i].text_align = TEXT_ALIGN_LEADING
+    }
+}
+
+/// What the user did to a control of AppKit's, for the next `draw`.
+priv fn dense_note(mut rt: UiWindowRuntime, ctx: RenderContext, c: UiControlPlan, kind: u32, int_val: i64, f64_val: f64, color: Color) {
+    rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind, int_val, f32_val: f64_val.to_f32(), f64_val, color_val: color })
+    rt.needs_settle = true
+}
+
+/// Draws the control of a row whose label is at its start. `right` is where it ends, `mid` the middle of the first line.
+priv fn dense_control(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, c: UiControlPlan, x: f32, right: f32, mid: f32, w: f32) needs { BkHost } {
+    let none = Color.clear()
+    let top = ui_mac_on_pixel(ctx, mid - DENSE_CONTROL_H * 0.5)
+    let slot = Rect.new(right - w, top, w, DENSE_CONTROL_H)
+    match c.kind {
+        UI_CTRL_SWITCH => {
+            let on = c.bool_val
+            if mac_switch_hosted(mut ctx, c.id, c.label, Rect.new(right - MAC_SWITCH_W, mid - MAC_SWITCH_H * 0.5, MAC_SWITCH_W, MAC_SWITCH_H), mut on, c.disabled) {
+                dense_note(mut rt, ctx, c, NCTL_KIND_SWITCH, if on { 1i64 } else { 0i64 }, 0.0, none)
+            }
+        }
+        UI_CTRL_PICKER => {
+            let i = c.u64_val
+            if mac_popup_button_hosted_fitted_form(mut ctx, c.id, c.label, slot, c.options.view_of(), mut i, true, c.disabled) {
+                dense_note(mut rt, ctx, c, NCTL_KIND_MENU_BUTTON, i.to_i64(), 0.0, none)
+            }
+        }
+        UI_CTRL_SEGMENTED => {
+            let i = c.u64_val
+            if mac_segmented_hosted_labeled(mut ctx, c.id, c.label, slot, c.options.view_of(), mut i, false, c.disabled) {
+                dense_note(mut rt, ctx, c, NCTL_KIND_SEGMENTED, i.to_i64(), 0.0, none)
+            }
+        }
+        UI_CTRL_DATE => {
+            let at = c.f64_val
+            if mac_date_picker(mut ctx, c.id, c.label, if c.bool_val { Rect.new(right - MAC_CALENDAR_W, mid - DENSE_MID + 4.0, MAC_CALENDAR_W, MAC_CALENDAR_H) } else { slot }, mut at, DATE_PICKER_DATE, 0.0, 0.0, c.bool_val, c.disabled) {
+                dense_note(mut rt, ctx, c, NCTL_KIND_DATE_PICKER, 0i64, at, none)
+            }
+        }
+        UI_CTRL_TIME => {
+            let at = c.f64_val
+            if mac_date_picker(mut ctx, c.id, c.label, slot, mut at, DATE_PICKER_TIME, 0.0, 0.0, c.bool_val, c.disabled) {
+                dense_note(mut rt, ctx, c, NCTL_KIND_DATE_PICKER, 0i64, at, none)
+            }
+        }
+        UI_CTRL_COLOR => {
+            let col = c.color
+            if mac_color_picker(mut ctx, c.id, c.label, slot, mut col, true, c.disabled) {
+                dense_note(mut rt, ctx, c, NCTL_KIND_COLOR_WELL, 0i64, 0.0, col)
+            }
+        }
+        UI_CTRL_STEPPER => {
+            let text = ui_stepper_text(c, rt.clock)
+            let text_w = ctx_measure_text(mut ctx, text, DENSE_TEXT, 400u32, true).w
+            let _ = ctx_add_text(mut ctx, layer, text, right - 22.0 - text_w, ui_mac_on_pixel(ctx, mid - DENSE_MID + DENSE_TEXT_Y), DENSE_TEXT, 400u32, true, ctx.palette.text_secondary, VIBRANCY_NONE)
+            let v = c.f64_val
+            if mac_stepper_hosted(mut ctx, c.id, c.label, Point.new(right - 18.0, mid - 12.0), mut v, c.min_val, c.max_val, c.step_val, false, c.disabled) {
+                dense_note(mut rt, ctx, c, NCTL_KIND_STEPPER, 0i64, v, none)
+            }
+        }
+        UI_CTRL_SLIDER => {
+            let v = c.f32_val
+            if mac_slider_hosted(mut ctx, c.id, c.label, Rect.new(right - w, mid - 11.0, w, 22.0), mut v, 0u64, c.disabled) {
+                dense_note(mut rt, ctx, c, NCTL_KIND_SLIDER, 0i64, v.to_f64(), none)
+            }
+        }
+        UI_CTRL_TEXT_FIELD => { dense_text_field(mut rt, mut ctx, layer, c, slot) }
+        _ => {}
+    }
+}
+
+/// A picture that fills its row or fits in it.
+priv fn dense_picture(mut rt: UiWindowRuntime, mut ctx: RenderContext, win_handle: u64, layer: u32, row_r: Rect, r: Rect, c: UiControlPlan, name: str) needs { BkHost } {
+    let ir = r
+    let rad = c.f32_val
+    if c.fit_side > 0.0 {
+        let side = ui_fit_side(c, r.w)
+        ir = Rect.new(ui_mac_on_pixel(ctx, r.x + (r.w - side) * 0.5), r.y, side, side)
+        rad = c.f32_val * UI_FIT_CORNER
+    }
+    let tex = (c.u64_val.to_u32(), ir.w, ir.h)
+    if c.text.len() > 0u64 {
+        tex = ui_load_photo_info(mut rt, win_handle, c.text, if c.image_fit { ui_photo_bucket_px(fmax_f32(ir.w, ir.h), ctx.scale) } else { ui_photo_cover_px(ir.w, ir.h, ctx.scale) })
+    }
+    if tex.0 == 0u32 {
+        ctx_add_rect(mut ctx, layer, ir, ctx.palette.surface_subtle, rad, 0.0, Color.clear())
+        ctx_add_symbol(mut ctx, layer, if c.symbol.len() > 0u64 { c.symbol } else { "photo" }, rect_center_x(ir), rect_center_y(ir), 24.0, 400u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
+    } else if c.image_fit {
+        ui_add_fitted_picture(mut ctx, layer, ir, if c.bool_val { .None } else { .Some(row_r) }, c, tex.0, tex.1, tex.2, rad)
+    } else {
+        ctx_add_image_fill(mut ctx, layer, ir, tex.0, tex.1, tex.2, rad, 1.0)
+    }
+    if c.kind == UI_CTRL_IMAGE_BTN && c.id.len() > 0u64 {
+        ctx_add_hit(mut ctx, HitRegion.new(c.id, ir, 24, AX_ROLE_BUTTON, if c.label.len() > 0u64 { c.label } else { "Image" }))
+    } else if c.label.len() > 0u64 {
+        ctx_add_hit(mut ctx, HitRegion.new(if c.id.len() > 0u64 { c.id } else { name }, ir, 10, AX_ROLE_GROUP, c.label))
+    }
 }
 
 /// `ui_mac_draw_form_sections` while `ctx.form_layout` is `.Inspector`.
@@ -54,8 +488,165 @@ priv fn ui_mac_inspector_draw_form(
     bottom: f32,
     at: Option<f64>
 ) -> bool needs { BkHost } {
-    ctx.form_layout = .Grouped
-    let moving = ui_mac_draw_form_sections(mut rt, mut ctx, win_handle, area, scroll_id, sections, size, in_inspector, bottom, at)
-    ctx.form_layout = .Inspector
-    moving
+    let sys = ios_system_colors(mut ctx)
+    let first_control = ctx.native_controls_pending.len()
+    let moving = false
+    let content_y = if at is .Some(y) { if y > 100000.0 { 100000.0 } else if y < -100000.0 { -100000.0 } else { y } } else {
+        let sc_idx = rt_ensure_scroll(mut rt, scroll_id)
+        rt.scrolls[sc_idx].last_viewport_h = area.h
+        let cy = mac_scroll_region(mut ctx, scroll_id, area, size.h.to_f64(), ui_mac_scroll_config(DENSE_ROW_H, bottom), mut rt.scrolls[sc_idx].mac_y)
+        moving = ui_mac_is_moving(rt.scrolls[sc_idx].mac_y)
+        cy
+    }
+    let layer = if in_inspector { LAYER_GLASS_CHROME } else { ctx_current_layer(ctx, LAYER_BASE_CHROME) }
+    let (body_in, body_w) = dense_body(area.w, in_inspector)
+    let left = area.x + ui_mac_on_pixel(ctx, body_in)
+    let right = left + body_w
+    let col = dense_label_col(body_w)
+    let ink = ctx.palette.text_primary
+    ctx_push_clip(mut ctx, area)
+    let y = content_y.to_f32()
+    let drawn_spinner = false
+    let row_i: u64 = 0u64
+
+    for si in 0..sections.len() {
+        let sec = sections[si].clone()
+        if si > 0u64 { dense_rule(mut ctx, layer, area.x, ui_mac_on_pixel(ctx, y), area.w) }
+        let (above, below) = dense_pads(mut ctx, sec)
+        y = y + above
+        let head_h = size.head_hs[si]
+        if sec.is_disclosure && ui_fold_draw_head(mut ctx, layer, sec, Rect.new(left, y, body_w, head_h)) {
+            // it drew itself
+        } else if sec.title.len() > 0u64 {
+            let hits = ctx.hit_regions.len()
+            let _ = ctx_add_wrapped_text(mut ctx, layer, sec.title, Rect.new(left, ui_mac_on_pixel(ctx, y + 2.0), body_w, 0.0), 11.0, 600u32, false, ctx.palette.text_secondary, VIBRANCY_NONE, 14.0)
+            ctx_mark_heading(mut ctx, hits)
+        }
+        y = y + head_h
+
+        let row_y = y
+        for ci in 0..sec.controls.len() {
+            let i = row_i
+            row_i = row_i + 1u64
+            let shown_h = size.shown_hs[i]
+            if shown_h <= 0.0 { continue } // folded away
+            let full_h = size.row_hs[i]
+            let row_top = row_y
+            row_y = row_y + shown_h
+            let kind = sec.controls[ci].kind
+            let indent = ui_fold_indent(sec.controls[ci], false)
+            let x = left + indent
+            let w = fmax_f32(body_w - indent, 40.0)
+            // A drawn row out of sight is skipped. AppKit's own controls go on: they must stay where the page puts them
+            let hosted = (kind >= UI_CTRL_SWITCH && kind <= UI_CTRL_DESTRUCT_BTN) || kind == UI_CTRL_PROMINENT_BTN || kind == UI_CTRL_BUTTON_ROW || kind == UI_CTRL_HEADER || kind == UI_CTRL_LOADING || ui_row_has_own_file(kind)
+            if !hosted && (row_top + full_h < area.y || row_top > area.y + area.h) {
+                if sec.controls[ci].rich.rev != 0u64 {
+                    let cw = dense_canvas_w(sec, area.w, in_inspector)
+                    ui_rich_note(mut rt, ctx, sec.controls[ci], Rect.new(area.x + (area.w - cw) * 0.5, ui_mac_on_pixel(ctx, row_top) + 4.0, cw, sec.controls[ci].height), scroll_id, area.y, area.y + area.h - bottom)
+                }
+                continue
+            }
+            let c = sec.controls[ci].clone()
+            let error_h = size.error_hs[i]
+            let row_h = full_h - error_h
+            let fit = size.fits[i]
+            let ry = ui_mac_on_pixel(ctx, row_top)
+            let is_cut = shown_h < full_h
+            if is_cut { ctx_push_clip(mut ctx, Rect.new(area.x, ry, area.w, shown_h)) }
+            // All of the pane's width, for what is clicked as a row
+            let row_r = Rect.new(area.x, ry, area.w, row_h)
+            let text_y = ui_mac_on_pixel(ctx, ry + DENSE_TEXT_Y)
+            let small_from = ctx.native_controls_pending.len()
+
+            if ui_row_has_own_file(kind) {
+                if ui_own_row_draw(mut rt, mut ctx, layer, row_r, Rect.new(x, ry, w, row_h), c) { moving = true }
+            } else if kind == UI_CTRL_TEXT || kind == UI_CTRL_PARAGRAPH {
+                dense_label(mut ctx, layer, c.text, x, text_y, w, ink)
+            } else if kind == UI_CTRL_VALUE || kind == UI_CTRL_LINK {
+                let end = if kind == UI_CTRL_LINK { right - UI_MAC_LINK_TRAIL } else { right }
+                dense_label(mut ctx, layer, c.label, x, text_y, fit.label_w, ink)
+                dense_value(mut ctx, layer, c.text, fit, end, if fit.below { ui_mac_on_pixel(ctx, ry + row_h - DENSE_TEXT_Y - DENSE_LINE_H * fit.value_lines.to_f32()) } else { text_y })
+                if kind == UI_CTRL_LINK {
+                    ctx_add_symbol(mut ctx, layer, "chevron.right", right - 5.0, ry + row_h * 0.5, 10.0, 600u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
+                    if c.id.len() > 0u64 {
+                        dense_row_hit(mut ctx, c, row_r)
+                        rt.chrome.ax_notes.push(UiAxNote { id: fnv1a_u32(c.id), kind: UI_AX_NOTE_LINK, text: "" })
+                    }
+                }
+            } else if kind == UI_CTRL_LOADING {
+                let sp_r = Rect.new(x, ry + DENSE_MID - 8.0, 16.0, 16.0)
+                if !ctx_add_native_spinner(mut ctx, "${scroll_id}_loading_${si}_${ci}", layer, sp_r, c.label) {
+                    mac_spinner(mut ctx, sp_r)
+                    drawn_spinner = drawn_spinner || rects_overlap_strict(sp_r, area)
+                }
+                dense_label(mut ctx, layer, c.label, x + 24.0, text_y, w - 24.0, ctx.palette.text_secondary)
+            } else if kind == UI_CTRL_PHOTO {
+                let text_h = DENSE_LINE_H * dense_lines(mut ctx, c.label, fit.label_w).to_f32()
+                dense_label(mut ctx, layer, c.label, x, ui_mac_on_pixel(ctx, ry + (row_h - text_h) * 0.5), fit.label_w, ink)
+                let thumb = Rect.new(right - 36.0, ui_mac_on_pixel(ctx, ry + (row_h - 36.0) * 0.5), 36.0, 36.0)
+                let pic = ui_load_photo_info(mut rt, win_handle, c.text, ui_photo_cover_px(36.0, 36.0, ctx.scale))
+                if pic.0 != 0u32 {
+                    ctx_add_image_fill(mut ctx, layer, thumb, pic.0, pic.1, pic.2, 6.0, 1.0)
+                } else {
+                    ctx_add_rect(mut ctx, layer, thumb, ctx.palette.surface_subtle, 6.0, 1.0, ctx.palette.divider)
+                    ctx_add_symbol(mut ctx, layer, if c.symbol.len() > 0u64 { c.symbol } else { "photo" }, rect_center_x(thumb), rect_center_y(thumb), 15.0, 400u32, ctx.palette.text_secondary, VIBRANCY_NONE)
+                }
+                if c.id.len() > 0u64 { dense_row_hit(mut ctx, c, row_r) }
+            } else if kind == UI_CTRL_HEADER {
+                ui_draw_header(mut rt, mut ctx, win_handle, layer, Rect.new(x, ry + 8.0, w, row_h - 16.0), c)
+            } else if kind == UI_CTRL_TEXT_AREA {
+                let field = Rect.new(x, ry + 4.0, w, c.height)
+                // `textBackgroundColor`, which the text view inside it draws too
+                ctx_add_rect(mut ctx, layer, field, Color.hex(if ctx.is_light_mode { 0xFFFFFFu32 } else { 0x1E1E1Eu32 }, 1.0), 5.0, fmax_f32(0.5, 1.0 / ctx.scale), ctx.palette.border)
+                ui_mac_form_text(mut rt, mut ctx, layer, c, Rect.new(field.x + 1.0, field.y + 4.0, field.w - 2.0, field.h - 8.0))
+            } else if kind == UI_CTRL_BUTTON || kind == UI_CTRL_DESTRUCT_BTN {
+                let bw = fmin_f32(mac_push_button_intrinsic_width(mut ctx, c.label, ""), w)
+                mac_push_button_on_layer(mut ctx, layer, c.id, Rect.new(x, ry + 4.0, bw, DENSE_CONTROL_H), c.label, "", if kind == UI_CTRL_DESTRUCT_BTN { .Destructive } else { .Bordered }, false)
+            } else if kind == UI_CTRL_BUTTON_ROW {
+                ui_draw_button_row(mut ctx, layer, Rect.new(x, ry + 2.0, w, 24.0), c)
+            } else if kind == UI_CTRL_PROMINENT_BTN {
+                let bw = ui_mac_prominent_w(mut ctx, c, w)
+                ui_draw_prominent_button(mut ctx, layer, Rect.new(right - bw, ry + 4.0, bw, 24.0), c, sys)
+            } else if kind == UI_CTRL_IMAGE || kind == UI_CTRL_IMAGE_BTN {
+                dense_picture(mut rt, mut ctx, win_handle, layer, row_r, Rect.new(x, ry + 4.0, w, c.height), c, "img_${row_i}")
+            } else if kind == UI_CTRL_BAR_CHART {
+                ui_draw_bar_chart(mut ctx, layer, Rect.new(x, ry + 4.0, w, c.height), c.id, c.options.view_of(), c.chart_values.view_of(), c.label, c.tint, rt.clock, sys)
+            } else if kind == UI_CTRL_CANVAS {
+                let cw = dense_canvas_w(sec, area.w, in_inspector)
+                let cr = Rect.new(ui_mac_on_pixel(ctx, area.x + (area.w - cw) * 0.5), ry + 4.0, cw, c.height)
+                ui_note_canvas_width(mut rt, c, cr.w)
+                if c.rich.rev != 0u64 {
+                    ui_draw_rich(mut rt, mut ctx, layer, cr, c, sys, scroll_id, area.y, area.y + area.h - bottom)
+                } else {
+                    ui_draw_canvas_control(mut rt, mut ctx, win_handle, layer, cr, c, sys)
+                }
+            } else {
+                dense_label(mut ctx, layer, c.label, x, text_y, fit.label_w, ink)
+                let ctrl_w = dense_row(mut ctx, c, w, fmax_f32(col - indent, 40.0)).ctrl_w
+                dense_control(mut rt, mut ctx, layer, c, x, right, if fit.below { ry + row_h - DENSE_MID } else { ry + DENSE_MID }, ctrl_w)
+            }
+
+            // The header's big buttons and AppKit's calendar have one size only, and so has what is drawn elsewhere
+            if kind != UI_CTRL_HEADER && kind != UI_CTRL_LOADING && !ui_row_has_own_file(kind) && !(kind == UI_CTRL_DATE && c.bool_val) {
+                for k in small_from..ctx.native_controls_pending.len() { ctx.native_controls_pending[k].flags = ctx.native_controls_pending[k].flags | NCTL_STYLE_SMALL }
+            }
+            if error_h > 0.0 {
+                let hits = ctx.hit_regions.len()
+                let _ = ctx_add_wrapped_text(mut ctx, layer, c.error, Rect.new(x, ui_mac_on_pixel(ctx, row_top + row_h - 1.0), w, 0.0), 11.0, 400u32, false, sys.red, VIBRANCY_NONE, 14.0)
+                for k in hits..ctx.hit_regions.len() {
+                    rt.chrome.ax_notes.push(UiAxNote { id: fnv1a_u32(ctx.hit_regions[k].id), kind: UI_AX_NOTE_ERROR, text: "" })
+                }
+            }
+            if is_cut { ctx_pop_clip(mut ctx) }
+        }
+
+        y = y + size.group_hs[si]
+        if sec.footer.len() > 0u64 {
+            let _ = ctx_add_wrapped_text(mut ctx, layer, sec.footer, Rect.new(left, ui_mac_on_pixel(ctx, y + 2.0), body_w, 0.0), 11.0, 400u32, false, ctx.palette.text_secondary, VIBRANCY_NONE, 14.0)
+        }
+        y = y + size.foot_hs[si] + below
+    }
+    ctx_pop_clip(mut ctx)
+    ui_note_form_controls(rt, mut ctx, first_control)
+    moving || drawn_spinner
 }
