@@ -221,7 +221,9 @@ Plans tiers from changed paths (T0 lint, T1 type/clang, T2 vm, T3 audit, T4 visu
 runs them with lock protection and an ok-only cache, and prints a compact verdict (<=500 tokens with --json).
 Exit codes: 0 pass, 1 findings, 2 usage, 3 compile/infra, 75 busy, 124 budget exceeded.
 EOF
-        warmup) echo "Usage: bk warmup [--no-sim] [--json]" ;;
+        warmup) echo "Usage: bk warmup [--no-sim] [--json]"
+                echo "Prepares host caches, a simulator, and the daemon that answers api, recipe, plan, inspect, a11y and act in"
+                echo "milliseconds. BK_NO_DAEMON=1 leaves the daemon out." ;;
         upgrade) cat <<'EOF' ;;
 Usage: bk upgrade [--from SDK] [--app DIR] [--dry-run] [--keep-local [PATH]] [--take-upstream [PATH]] [--json]
        bk upgrade --continue | --abort
@@ -374,6 +376,46 @@ need_script() { [[ -f "$SCRIPTS/$1" ]] || die "$SCRIPTS/$1 is missing. Copy it f
 use_blood() {
     export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
     command -v blood >/dev/null || die "the blood compiler was not found. 'bk doctor' says how to install it."
+}
+
+# --- The daemon ---
+
+# 'bk warmup' builds a small client for bkd.py, which keeps Python and the API index in memory and answers a lookup in a few
+# milliseconds. Its socket is named after this bk, so that no other copy's scripts ever answer.
+daemon_socket() {
+    local LC_ALL=C text="$BK_HOME/bin/bk" i byte hash=2166136261
+    if [[ -n "${BKD_SOCK:-}" ]]; then return; fi
+    for ((i = 0; i < ${#text}; i++)); do
+        printf -v byte %d "'${text:i:1}"
+        hash=$(( ((hash ^ (byte & 255)) * 16777619) & 0xffffffff ))
+    done
+    printf -v BKD_SOCK '/tmp/bkd-%d-%08x.sock' "$UID" "$hash"
+    export BKD_SOCK
+}
+
+# Ends this bk with the daemon's answer, or returns when the usual way has to do.
+ask_daemon() {
+    local client="${BK_HOST_CACHE_ROOT:-${HOME:-}/Library/Caches/bloodkit/v1}/bin/bkclient" here script rc=0
+    # BK_NO_DAEMON=1 leaves it out. The daemon sees it too, when it calls bk for what it doesn't know itself.
+    if [[ -n "${BK_NO_DAEMON:-}" || ! -x "$client" || ! -f "$BK_HOME/workspace.blood" || ! -f "$BK_HOME/scripts/bkd.py" ]]; then return 0; fi
+    here="$(pwd -P)"
+    case "$here/" in "$BK_HOME"/*) ;; *) return 0 ;; esac
+    daemon_socket
+    if [[ ! -S "$BKD_SOCK" ]]; then
+        case "$BK_HOME/" in /tmp/*|/private/*) return 0 ;; esac  # one that a test throws away gets no process that stays
+    else
+        for script in "$BK_HOME"/scripts/*.py; do  # what it has in memory is older than what is there now
+            if [[ "$script" -nt "$BKD_SOCK.pid" ]]; then
+                BK_CLIENT_TIMEOUT_MS=1000 "$client" __quit__ >/dev/null 2>&1 || return 0
+                break
+            fi
+        done
+    fi
+    export BK_NO_DAEMON=1 BK_BKD_SCRIPT="$BK_HOME/scripts/bkd.py"
+    "$client" "$@" || rc=$?
+    # 124 and 125: no answer. Only asking again does no harm; a tap may have arrived.
+    if [[ "$1" != act && ( "$rc" -eq 124 || "$rc" -eq 125 ) ]]; then return 0; fi
+    exit "$rc"
 }
 
 # --- Commands ---
@@ -859,6 +901,10 @@ for ARG in "$@"; do
     esac
     case "$ARG" in -h|--help) help_for "$CMD"; exit ;; esac
 done
+case "$CMD" in
+    api|recipe|plan|inspect|a11y|act) ask_daemon "$CMD" "$@" ;;
+    warmup|doctor) daemon_socket ;;  # the same one
+esac
 case "$CMD" in
     api|lint)
         need_workspace; use_blood
