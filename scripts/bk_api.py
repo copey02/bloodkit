@@ -10,10 +10,14 @@ import sys
 import tempfile
 
 ALIASES = dict(app="App", p="Page", d="Destination", c="Collection", r="Row",
-               f="Form", s="Section", sh="Sheet", fx="Effects", m="Menu", st="UiStackScope")
+               f="Form", s="Section", sh="Sheet", fx="Effects", m="Menu", st="UiStackScope",
+               cv="CanvasScope", g="GridItem", i="AdaptiveItem", a="Accessory", n="NowPlaying", b="ButtonRow", w="Worker")
 OWNERS = list(ALIASES.values()) + """
-ButtonRow Accessory Cover GridItem CanvasScope NowPlaying NowMenu MenuBarScope
-NavPath SelectionSet Worker
+Cover NowMenu MenuBarScope
+NavPath SelectionSet
+Chat ChatComposer ChatPrompt ChatStep ChatStepOptions ChatMessageOptions ChatPictures ChatChoices ChatCompletion ChatQueued
+RichFind UiRichSelection MarkdownOptions CodeOptions DiffOptions
+TableColumn SwipeAction NotifyAction CanvasDragOptions DataLoadResult UiClock
 UiTestHarness UiSim UiMockEnv UiAuditReport UiAuditFinding UiAuditProfile UiSimTimer
 UiScene NetRule UiNetDeadline UiFrameOutcome UiAdvanceOutcome UiChaosWindow UiChaosSession
 Db DbArg DbDurability DbExecResult DbQueryResult DbState DbStmt DbTxResult DbValue
