@@ -1,0 +1,90 @@
+namespace compose
+
+/// The host owns file access. Keys can be local paths or opaque handles to browser File objects.
+/// File contents never cross the Wasm boundary.
+@derive(std.Json, Eq)
+pub struct Attachment {
+    pub key: str
+    pub name: str
+    pub image: bool
+}
+
+/// The selectors belong to a particular message. Changing agents after queueing leaves earlier choices intact.
+@derive(std.Json, Eq)
+pub struct Message {
+    pub text: str = ""
+    pub agent: str = ""
+    pub effort: str = ""
+    pub files: Vec<Attachment> = Vec.new()
+}
+
+@derive(std.Json)
+pub struct State {
+    pub draft: Message = Message {}
+    pub waiting: Vec<Message> = Vec.new()
+}
+
+@derive(Copy)
+pub enum Action { Send, Enqueue, Edit, Next, SendNow, Remove }
+
+pub fn State.ready(s: State) -> bool { s.draft.text.trim().len() > 0u64 || s.draft.files.len() > 0u64 }
+
+pub fn Message.summary(m: Message) -> str {
+    let text = m.text.trim().replace("\n", " ")
+    if m.files.len() == 0u64 { return text }
+    let label = if m.files.len() == 1u64 { m.files[0].name.clone() } else { "${m.files.len()} files" }
+    if text.len() > 0u64 { "${label} · ${text}" } else { label }
+}
+
+pub fn State.attach(mut s: State, move item: Attachment) {
+    if item.key == "" || item.name == "" { return }
+    for f in s.draft.files { if f.key == item.key { return } }
+    s.draft.files.push(move item)
+}
+
+pub fn State.detach(mut s: State, key: str) {
+    for i in 0..s.draft.files.len() {
+        if s.draft.files[i].key != key { continue }
+        try { let _ = s.draft.files.remove(i)? } catch { std.NotFound { .. } => return }
+        return
+    }
+}
+
+priv fn State.take_draft(mut s: State) -> Message {
+    let text = std.mem.take(mut s.draft.text)
+    let files = std.mem.take(mut s.draft.files)
+    Message { text, files, agent: s.draft.agent.clone(), effort: s.draft.effort.clone() }
+}
+
+priv fn take_first(mut s: State) -> Option<Message> {
+    try { .Some(s.waiting.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// The host receives a message only on a send action. This component has no transport or storage.
+pub fn State.act(mut s: State, action: Action) -> Option<Message> {
+    match action {
+        .Send => {
+            if !s.ready() { return .None }
+            return .Some(s.take_draft())
+        },
+        .Enqueue => {
+            if s.ready() {
+                let message = s.take_draft()
+                s.waiting.push(move message)
+            }
+        },
+        .Edit => {
+            // Never overwrite an unsent draft. Swap it into the same place in the queue.
+            if s.waiting.len() > 0u64 {
+                if s.ready() { std.mem.swap(mut s.draft, mut s.waiting[0]) }
+                else if take_first(mut s) is .Some(m) { s.draft = move m }
+            }
+        },
+        .Next => if s.waiting.len() > 1u64 {
+            if take_first(mut s) is .Some(m) { s.waiting.push(move m) }
+        },
+        .SendNow => return take_first(mut s),
+        .Remove => { let _ = take_first(mut s) },
+    }
+    .None
+}
