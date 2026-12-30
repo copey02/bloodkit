@@ -4,6 +4,10 @@
 # writes none of your data. Needs no Screen Recording permission.
 #
 #   ./scripts/look-mac.sh --app examples/log --name Log --bundle-id dev.bloodkit.log [--scene NAME] [--out FILE.png] [--baseline DIR]
+#                         [--surface main|sheet|popover]
+#
+# --surface sheet or popover shows that one alone, light and dark, for a scene that opens it. It has the same size over every
+# window, so there are two pictures and not four.
 #
 # With --record it shows how the app moves instead: see look_record.py.
 set -euo pipefail
@@ -16,11 +20,11 @@ for arg in "$@"; do
     case "$arg" in --record|--record=*) exec /usr/bin/python3 -B "$ROOT/scripts/look_record.py" "$@" ;; esac
 done
 
-NAME=BloodKitApp SCENE="" OUT="" OUT_ROOT="$ROOT/build" BASE="" RELEASE=0 BUILD=()
+NAME=BloodKitApp SCENE="" SURFACE=main OUT="" OUT_ROOT="$ROOT/build" BASE="" RELEASE=0 BUILD=()
 while [[ $# -gt 0 ]]; do
     if [[ "$1" == --release ]]; then RELEASE=1; shift; continue; fi
     case "$1" in
-        --scene|--out|--out-dir|--baseline|--app|--entry|--name|--bundle-id|--accent)
+        --scene|--surface|--out|--out-dir|--baseline|--app|--entry|--name|--bundle-id|--accent)
             if [[ -z "${2:-}" || "$2" == --* ]]; then misuse "$1 requires a value."; fi
             if [[ "$2" == *[[:cntrl:]]* ]]; then misuse "$1 must not contain line breaks or other control characters."; fi ;;
         --act|--mp4|--mp4=*) misuse "$1 goes with --record." ;;
@@ -28,6 +32,8 @@ while [[ $# -gt 0 ]]; do
     esac
     case "$1" in
         --scene) SCENE="$2" ;;
+        --surface)
+            case "$2" in main|sheet|popover) SURFACE="$2" ;; *) misuse "--surface is main, sheet or popover, not '$2'." ;; esac ;;
         --out) OUT="$2" ;;
         --out-dir) OUT_ROOT="$2" ;;
         --baseline) BASE="$2" ;;
@@ -42,17 +48,21 @@ OUT="${OUT:-$OUT_ROOT/look/contact-sheet-mac.png}"
 if [[ "$RELEASE" -eq 0 ]]; then BUILD+=(--dev); fi
 mkdir -p "$LOOK/shots" "$(dirname "$OUT")"
 
-if ! "$ROOT/scripts/build-mac.sh" "${BUILD[@]}" --out-dir "$LOOK" > "$LOOK/build.log" 2>&1; then
-    cat "$LOOK/build.log" >&2
-    die "the build failed."
-fi
 TOOL="$LOOK/contact-sheet" DYLIB="$LOOK/harness.dylib"
 if [[ ! -x "$TOOL" || "$ROOT/scripts/contact-sheet.m" -nt "$TOOL" ]]; then
     xcrun --sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror "$ROOT/scripts/contact-sheet.m" -o "$TOOL" \
-        -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO
+        -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO & TOOL_PID=$!
 fi
 if [[ ! -f "$DYLIB" || "$ROOT/scripts/look/mac_harness.m" -nt "$DYLIB" ]]; then
-    xcrun --sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror -dynamiclib "$ROOT/scripts/look/mac_harness.m" -o "$DYLIB" -framework Cocoa
+    xcrun --sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror -dynamiclib "$ROOT/scripts/look/mac_harness.m" -o "$DYLIB" \
+        -framework Cocoa -framework QuartzCore & DYLIB_PID=$!
+fi
+BUILT=0; "$ROOT/scripts/build-mac.sh" "${BUILD[@]}" --out-dir "$LOOK" > "$LOOK/build.log" 2>&1 || BUILT=1
+if [[ -n "${TOOL_PID:-}" ]]; then wait "$TOOL_PID" || die "contact-sheet.m doesn't compile."; fi
+if [[ -n "${DYLIB_PID:-}" ]]; then wait "$DYLIB_PID" || die "mac_harness.m doesn't compile."; fi
+if [[ "$BUILT" -ne 0 ]]; then
+    cat "$LOOK/build.log" >&2
+    die "the build failed."
 fi
 echo "Built $NAME in ${SECONDS}s"
 
@@ -64,16 +74,25 @@ APP="$LOOK/$NAME.app"
 BIN="$APP/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist")"
 if [[ -n "$SCENE" ]]; then export BK_LOOK_SCENE="$SCENE"; else unset BK_LOOK_SCENE; fi
 front() { lsappinfo info -only bundleid "$(lsappinfo front)" 2>/dev/null | sed -n 's/^ *"*[bB]undleI[Dd]"*="\(.*\)".*/\1/p' | head -n 1; }
-BEFORE="$(front)"
+BEFORE="$(front)" BUNDLE="$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")"
+if [[ "$SURFACE" == main ]]; then
+    POSES=(light-narrow:"Light · 700 wide":light:700x800 light-wide:"Light · 1280 wide":light:1280x900
+           dark-narrow:"Dark · 700 wide":dark:700x800 dark-wide:"Dark · 1280 wide":dark:1280x900)
+else
+    POSES=("$SURFACE-light:Light · $SURFACE:light:1280x900@$SURFACE" "$SURFACE-dark:Dark · $SURFACE:dark:1280x900@$SURFACE")
+fi
+ASK=""
+for POSE in "${POSES[@]}"; do ASK="$ASK ${POSE%%:*}:${POSE#*:*:}"; done
+if [[ "$SURFACE" == main ]]; then set -- $ASK; ASK="$1 $3 $2 $4"; fi # a baseline was made in this order
 CFFIXED_USER_HOME="$TMP/home" BK_BACKGROUND=1 BK_LOOK_FORCE_DRAW=1 BK_LOOK_DIR="$TMP/shots" DYLD_INSERT_LIBRARIES="$DYLIB" \
-    BK_LOOK_POSES="light-narrow:light:700x800 dark-narrow:dark:700x800 light-wide:light:1280x900 dark-wide:dark:1280x900" \
+    BK_LOOK_POSES="${ASK# }" \
     "$BIN" > "$TMP/app.log" 2>&1 & PID=$!
 STOLEN=0
-for _ in {1..600}; do
-    if ! kill -0 "$PID" 2>/dev/null; then break; fi
-    NOW="$(front)"
-    if [[ "$NOW" == *"$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")"* ]]; then STOLEN=1; fi
-    sleep 0.1
+LIMIT=$((SECONDS + 90)) TURN=0
+while kill -0 "$PID" 2>/dev/null && [[ "$SECONDS" -lt "$LIMIT" ]]; do
+    # Asking for the app in front starts two programs, so not in each turn
+    if (( TURN++ % 5 == 0 )) && [[ "$(front)" == *"$BUNDLE"* ]]; then STOLEN=1; fi
+    sleep 0.02
 done
 if kill -0 "$PID" 2>/dev/null; then die "$NAME did not finish its poses in time."; fi
 RC=0; wait "$PID" || RC=$?
@@ -82,11 +101,15 @@ grep '^bk look:' "$TMP/app.log" >&2 || true
 [[ "$RC" -eq 0 ]] || { tail -20 "$TMP/app.log" >&2; die "$NAME ended with exit code $RC."; }
 [[ "$STOLEN" -eq 0 ]] || die "$NAME came to the front."
 
-SHEET=()
-for POSE in light-narrow:"Light · 700 wide" light-wide:"Light · 1280 wide" dark-narrow:"Dark · 700 wide" dark-wide:"Dark · 1280 wide"; do
-    SHOT="$TMP/shots/${POSE%%:*}.png"
-    if "$TOOL" --unlit "$SHOT"; then echo "bk look: WARNING: ${POSE#*:}: nothing is drawn." >&2; fi
-    SHEET+=("${POSE#*:}" "$SHOT")
+if grep -q ' with a sheet$' "$TMP/app.log"; then echo "bk look: note: a sheet is open, which these pictures of the window leave out. --surface sheet shows it." >&2; fi
+
+SHEET=() LOOKS=()
+for POSE in "${POSES[@]}"; do "$TOOL" --unlit "$TMP/shots/${POSE%%:*}.png" & LOOKS+=($!); done
+for I in "${!POSES[@]}"; do
+    POSE="${POSES[$I]}" TITLE="${POSES[$I]#*:}"
+    TITLE="${TITLE%%:*}"
+    if wait "${LOOKS[$I]}"; then echo "bk look: WARNING: $TITLE: nothing is drawn." >&2; fi
+    SHEET+=("$TITLE" "$TMP/shots/${POSE%%:*}.png")
 done
 "$TOOL" "$TMP/sheet.png" "$NAME${SCENE:+ · $SCENE}" 2 "${SHEET[@]}"
 mv -f "$TMP/sheet.png" "$OUT"
