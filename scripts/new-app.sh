@@ -78,31 +78,26 @@ Workspace {
 }
 EOF
 
-cat > "$OUT_ABS/$PKG_NAME/package.blood" <<'EOF'
-/// __APP_NAME__ — Declarative BloodKit app for macOS, iPhone, iPhone Duo & iPadOS.
-Package {
-    name: "__PKG_NAME__"
-    caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]
-    deps: [
-        Dep { name: "bloodkit", allow_ffi: true },
-    ]
-    ffi: .Some { value: Ffi {
-        symbols: ["bk_macos_live_tick", "bk_ios_app_*", "bk_app_work"]
-    } }
-}
-EOF
-
-# The 53-line starter comes straight from recipes/starter, with the app's namespace and title.
+# The manifest and the sources come straight from recipes/starter, with the app's own name, namespace and title.
 python3 - "$STARTER" "$OUT_ABS/$PKG_NAME" "$PKG_NAME" <<'PY'
 import pathlib, sys
 starter, dest, pkg = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-src = dest / "src"
-src.mkdir(parents=True, exist_ok=True)
-for name in ("state.blood", "draw.blood", "tests.blood"):
-    text = (starter / "src" / name).read_text()
-    text = text.replace("namespace recipe_starter", "namespace " + pkg, 1)
-    text = text.replace('pub const APP_TITLE: str = "Starter"', 'pub const APP_TITLE: str = "__APP_TEXT__"', 1)
-    (src / name).write_text(text)
+changes = {
+    "package.blood": [("/// Add or toggle list items — executable BloodKit recipe.",
+                       "/// __APP_NAME__ — Declarative BloodKit app for macOS, iPhone, iPhone Duo & iPadOS."),
+                      ('name: "recipe_starter"', 'name: "__PKG_NAME__"')],
+    "src/state.blood": [("namespace recipe_starter", "namespace " + pkg),
+                        ('pub const APP_TITLE: str = "Starter"', 'pub const APP_TITLE: str = "__APP_TEXT__"')],
+    "src/draw.blood": [("namespace recipe_starter", "namespace " + pkg)],
+    "src/tests.blood": [("namespace recipe_starter", "namespace " + pkg)],
+}
+for name, pairs in changes.items():
+    text = (starter / name).read_text(encoding="utf-8")
+    for old, new in pairs:
+        if old not in text:
+            sys.exit(f"bk new: recipes/starter/{name} no longer has: {old}")
+        text = text.replace(old, new, 1)
+    (dest / name).write_text(text, encoding="utf-8")
 PY
 
 # Replace each placeholder once, even when the name itself contains another placeholder.
