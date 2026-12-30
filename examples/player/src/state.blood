@@ -51,7 +51,13 @@ pub enum Msg {
     Scrub(u64, f32, bool),
     OpenCover,
     CloseCover,
+    ShowLibrary,
     Enqueue(u64),
+    EnqueueNext(u64),
+    PlayEntry(u64),
+    RemoveEntry(u64),
+    TakeEntry(u64),
+    PutEntry(u64, Entry),
     Reorder(Vec<u64>),
     RestoreOrder(Vec<u64>),
     StopAndClear,
@@ -87,6 +93,25 @@ pub fn init_win() -> Win {
         destination: "library", search: "", selected: bloodkit.SelectionSet.new(),
         queue_selection: bloodkit.SelectionSet.new(), show_cover: false,
     }
+}
+
+priv fn find_entry(queue: Vec<Entry>, id: u64) -> Option<u64> {
+    for i in 0..queue.len() { if queue[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Takes one entry out. It may be gone already: playback can reach it before a click or an undo does.
+priv fn take_entry(mut data: Data, id: u64) -> Option<(u64, Entry)> {
+    if find_entry(data.queue, id) is .Some(i) {
+        try { return .Some((i, data.queue.remove(i)?)) } catch { std.NotFound { .. } => return .None }
+    }
+    .None
+}
+
+/// Puts one entry back, or at the end when Up Next has become shorter since.
+priv fn put_entry(mut data: Data, at: u64, entry: Entry) {
+    let n = data.queue.len()
+    try { data.queue.insert(if at < n { at } else { n }, entry)? } catch { std.NotFound { .. } => data.queue.push(entry) }
 }
 
 priv fn queue_ids(queue: Vec<Entry>) -> Vec<u64> {
@@ -290,7 +315,30 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
         }
         .OpenCover => { win.show_cover = true; return }
         .CloseCover => { win.show_cover = false; return }
+        .ShowLibrary => { win.destination = "library"; return }
         .Enqueue(i) => { enqueue(mut data, i); return }
+        .EnqueueNext(i) => {
+            put_entry(mut data, 0u64, Entry { id: data.next_id, track: i })
+            data.next_id = data.next_id + 1u64
+            return
+        }
+        .RemoveEntry(id) => {
+            if take_entry(mut data, id) is .Some((at, entry)) {
+                win.queue_selection.remove("entry_${id}")
+                fx.undo("Remove from Up Next", .PutEntry(at, entry), .TakeEntry(id))
+            }
+            return
+        }
+        .TakeEntry(id) => {
+            let _ = take_entry(mut data, id)
+            win.queue_selection.remove("entry_${id}")
+            return
+        }
+        .PutEntry(at, entry) => {
+            if find_entry(data.queue, entry.id) is .Some(_) { return }
+            put_entry(mut data, at, entry)
+            return
+        }
         .Reorder(order) => {
             let before = queue_ids(data.queue)
             restore_order(mut data, order)
@@ -316,6 +364,15 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
         .PlayTrack(i) => {
             claim_commands(mut data, mut fx)
             cue(mut data, i)
+            data.playing = true
+            data.resume_after_interruption = false
+        }
+        .PlayEntry(id) => {
+            // The songs before it stay in Up Next.
+            let Some((_, entry)) = take_entry(mut data, id) else { return }
+            win.queue_selection.remove("entry_${id}")
+            claim_commands(mut data, mut fx)
+            cue(mut data, entry.track)
             data.playing = true
             data.resume_after_interruption = false
         }

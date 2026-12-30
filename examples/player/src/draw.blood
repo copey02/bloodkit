@@ -7,6 +7,9 @@ priv fn time_label(seconds: f32) -> str {
     if s < 10u64 { "${m}:0${s}" } else { "${m}:${s}" }
 }
 
+/// A local file's length is known once it has been opened. Until then its place is kept.
+priv fn length_label(t: Track) -> str { if t.duration_s > 0.0 { time_label(t.duration_s) } else { "–:––" } }
+
 priv fn matches(library: Vec<Track>, search: str) -> Vec<u64> {
     let query = std.text.ascii_lower_str(std.text.trim(search))
     let rows: Vec<u64> = Vec.new()
@@ -20,18 +23,10 @@ priv fn matches(library: Vec<Track>, search: str) -> Vec<u64> {
 }
 
 priv fn track_row(mut r: bloodkit.Row<Msg>, t: Track) {
+    r.icon(if t.file_path == "" { "music.note" } else { "waveform" }, .Gray)
     r.title(t.title)
-    if t.file_path != "" {
-        r.subtitle(t.artist)
-        r.icon("music.note", .Pink)
-        if t.duration_s > 0.0 { r.value(time_label(t.duration_s)) }
-        return
-    }
     r.subtitle("${t.artist} · ${t.album}")
-    r.value(time_label(t.duration_s))
-    if t.album == "Shortwave" { r.icon("antenna.radiowaves.left.and.right", .Pink) }
-    else if t.album == "Low Tide" { r.icon("water.waves", .Teal) }
-    else { r.icon("tram.fill", .Indigo) }
+    r.value(length_label(t))
 }
 
 priv fn library_page(data: Data, mut win: Win, mut p: bloodkit.Page<Msg>) {
@@ -50,19 +45,22 @@ priv fn library_page(data: Data, mut win: Win, mut p: bloodkit.Page<Msg>) {
                 r.id("song_${i}")
                 track_row(mut r, data.library[i])
                 if i == data.current {
-                    r.badge(if data.playing { "waveform" } else { "pause.fill" }, .Pink)
+                    r.badge("waveform", if data.playing { .Accent } else { .Gray })
                 }
                 r.on_tap(.PlayTrack(i))
+                r.swipe_leading("Play Next", "text.line.first.and.arrowtriangle.forward", .Accent, .EnqueueNext(i))
+                r.context_action("Play", "play", .Plain, .PlayTrack(i))
+                r.context_action("Play Next", "text.line.first.and.arrowtriangle.forward", .Plain, .EnqueueNext(i))
                 r.context_action("Add to Up Next", "text.badge.plus", .Plain, .Enqueue(i))
             }
         }
     }
 }
 
-priv fn queue_page(data: Data, mut win: Win, mut d: bloodkit.Destination<Msg>) {
+priv fn queue_page(data: Data, mut win: Win, ios: bool, mut d: bloodkit.Destination<Msg>) {
     d.count(data.queue.len().to_u32())
     if data.queue.len() == 0u64 {
-        d.empty_state_plain("list.bullet", "Up Next Is Empty", "Choose Add to Up Next from a song’s menu in Library.")
+        d.empty_state("list.bullet", "Nothing Up Next", "Songs you add from the library play here in order.", "Browse Library", .ShowLibrary)
         return
     }
     d.collection("up_next", data.queue.len()) { c =>
@@ -79,6 +77,11 @@ priv fn queue_page(data: Data, mut win: Win, mut d: bloodkit.Destination<Msg>) {
                 let entry = data.queue[r.index]
                 r.id("entry_${entry.id}")
                 track_row(mut r, data.library[entry.track])
+                // On the Mac one click selects, for dragging several songs at once.
+                if ios { r.on_tap(.PlayEntry(entry.id)) } else { r.on_double_tap(.PlayEntry(entry.id)) }
+                r.swipe_trailing("Remove", "minus.circle", .Destructive, .Red, .RemoveEntry(entry.id))
+                r.context_action("Play", "play", .Plain, .PlayEntry(entry.id))
+                r.context_action("Remove from Up Next", "minus.circle", .Destructive, .RemoveEntry(entry.id))
             }
         }
     }
@@ -95,17 +98,22 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
         app.menu("File") { m =>
             m.item("Open Audio File…", "o", bloodkit.MOD_CMD, true, .OpenFile)
         }
-        app.shortcut("p", bloodkit.MOD_CMD, "Play or Pause", .Media(.TogglePlayPause))
-        app.shortcut("]", bloodkit.MOD_CMD, "Next Song", .Media(.Next))
-        app.shortcut("[", bloodkit.MOD_CMD, "Previous Song", .Media(.Previous))
+        app.menu("Playback") { m =>
+            m.item(if data.playing { "Pause" } else { "Play" }, "p", bloodkit.MOD_CMD, data.audio_error == "", .Media(.TogglePlayPause))
+            m.item("Next Song", "]", bloodkit.MOD_CMD, true, .Media(.Next))
+            m.item("Previous Song", "[", bloodkit.MOD_CMD, true, .Media(.Previous))
+            m.separator()
+            m.item("Stop and Clear Queue", "", 0u32, data.playing || data.queue.len() > 0u64, .StopAndClear)
+        }
     }
+    let ios = app.is_ios()
     app.active_destination(mut win.destination)
     app.destination("library", "Library", "music.note.list") { d =>
         // bk-lint: allow draw-scan (a handful of songs)
         library_page(data, mut win, mut d.root)
     }
     app.destination("queue", "Up Next", "list.bullet") { d =>
-        queue_page(data, mut win, mut d)
+        queue_page(data, mut win, ios, mut d)
     }
 
     let t = data.library[data.current]
