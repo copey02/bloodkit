@@ -1,0 +1,150 @@
+namespace compose
+
+test "a pill grows upward, caps its lines and becomes a pill again" {
+    let m = Motion.new()
+    let i = Input { width: 320.0, room: 680.0, layout: .Pill, touch: true }
+    let a = frame(mut m, i, 1u32, 0.0, false)
+    assert(a.radius == a.surface.h * 0.5)
+    assert(a.agent.w == 0.0 && a.editor.w == text_width(i))
+    let b = frame(mut m, i, 3u32, 16.0, false)
+    assert(b.moving && b.surface.h > a.surface.h && b.radius < a.radius)
+    let c = frame(mut m, i, 3u32, 800.0, false)
+    assert(!c.moving && c.radius == 12.0)
+    let d = frame(mut m, i, 1000u32, 800.0, false)
+    assert(d.surface.h == frame(mut m, i, 6u32, 0.0, true).surface.h)
+    let e = frame(mut m, i, 1u32, 800.0, false)
+    assert(!e.moving && e.surface == a.surface)
+}
+
+test "adaptive keeps a real line of text during reversal and snaps on reduced motion" {
+    let m = Motion.new()
+    let i = Input { width: 400.0, room: 560.0, layout: .Adaptive, agent_width: 135.0, effort_width: 80.0 }
+    let a = frame(mut m, i, 1u32, 0.0, false)
+    assert(a.agent.w == 0.0)
+    i.writing = true
+    let b = frame(mut m, i, 1u32, 72.0, false)
+    assert(b.moving && b.opacity > 0.0 && b.opacity < 1.0)
+    i.writing = false
+    let c = frame(mut m, i, 1u32, 0.0, false)
+    assert(c.surface == b.surface)
+    i.writing = true
+    let d = frame(mut m, i, 1u32, 0.0, true)
+    assert(!d.moving && d.agent.w == 135.0 && d.effort.w == 80.0 && d.editor.w == text_width(i))
+    assert(d.editor.y + d.editor.h <= d.agent.y + 2.0)
+}
+
+test "narrow columns keep separate controls and collapse secondary selectors first" {
+    for width in [240.0f32, 272.0f32, 320.0f32, 350.0f32, 390.0f32, 720.0f32] {
+        for touch in [false, true] {
+            let m = Motion.new()
+            let i = Input { width, room: 570.0, touch, queued: true, agent_width: 136.0, effort_width: 86.0 }
+            let a = frame(mut m, i, 2u32, 0.0, false)
+            let hit: f32 = if touch { 44.0 } else { 40.0 }
+            let edge = 0.0f32
+            for slot in [a.add, a.agent, a.effort, a.queue, a.send] {
+                if slot.w == 0.0 { continue }
+                assert(slot.x >= edge && slot.w >= hit && slot.h >= hit)
+                edge = slot.x + slot.w
+                assert(edge <= width)
+            }
+            assert(a.top.h > 0.0 && a.edit.w >= hit && a.edit.x + a.edit.w <= a.now.x)
+            assert(a.editor.y >= a.top.h)
+            assert(a.send.y + a.send.h <= a.surface.h)
+        }
+    }
+}
+
+test "an empty send does nothing and editing a queued item cannot lose a draft" {
+    let s = State {}
+    s.draft.text = " \t\n"
+    assert(s.act(.Send) is .None)
+    let _ = s.act(.Enqueue)
+    assert(s.waiting.len() == 0u64)
+    s.draft = Message { text: "春の光 🌅", agent: "Design", effort: "High" }
+    let _ = s.act(.Enqueue)
+    assert(s.draft.text == "" && s.draft.agent == "Design")
+    s.draft = Message { text: "unfinished", agent: "Review" }
+    let _ = s.act(.Edit)
+    assert(s.draft.text == "春の光 🌅" && s.draft.effort == "High")
+    assert(s.waiting[0].text == "unfinished")
+    let _ = s.act(.Enqueue)
+    let _ = s.act(.Next)
+    assert(s.act(.SendNow) is .Some(a) && a.agent == "Design")
+    let _ = s.act(.Edit)
+    assert(s.draft.agent == "Review" && s.waiting.len() == 0u64)
+    assert(s.act(.Send) is .Some(b) && b.text == "unfinished")
+    assert(s.act(.Send) is .None && s.act(.SendNow) is .None)
+}
+
+test "files stay with their own message when editing, paging and sending without text" {
+    let s = State {}
+    let image = Attachment { key: "1", name: "Lake.jpg", image: true }
+    s.attach(image.clone())
+    s.attach(image.clone())
+    assert(s.ready() && s.draft.files.len() == 1u64 && s.draft.summary() == "Lake.jpg")
+    let _ = s.act(.Enqueue)
+    assert(!s.ready())
+    s.attach(Attachment { key: "2", name: "Lake.jpg", image: true })
+    let _ = s.act(.Edit)
+    assert(s.draft.files[0] == image && s.waiting[0].files[0].key == "2")
+    s.detach("2")
+    assert(s.ready())
+    s.detach("1")
+    assert(!s.ready())
+    assert(s.act(.SendNow) is .Some(m) && m.files[0].key == "2")
+}
+
+test "file previews fit beside the overflow button, below the queue and above the editor" {
+    for w in [240.0f32, 317.0f32, 350.0f32, 752.0f32] {
+        let m = Motion.new()
+        let i = Input { width: w, room: 570.0, touch: true, queued: true, files: 20u32, layout: .Pill }
+        let a = frame(mut m, i, 4u32, 0.0, true)
+        assert(a.top.h > 0.0 && a.tile.y > a.top.h)
+        assert(a.visible >= 1u32 && a.more.w >= 44.0)
+        assert(a.tile.x + (a.tile.w + 8.0) * a.visible.to_f32() <= a.more.x)
+        assert(a.tile.y + a.tile.h <= a.editor.y)
+    }
+}
+
+test "the keyboard can take away the queue and attachment strip without hiding the editor" {
+    let motion = Motion.new()
+    let i = Input { width: 386.0, room: 700.0, touch: true, line: 22.0, queued: true, files: 3u32,
+        layout: .Adaptive, writing: true, agent_width: 124.0 }
+    let full = frame(mut motion, i, 5u32, 0.0, false)
+    assert(full.visible > 0u32 && full.top.h > 0.0 && full.visible_lines == 5u32)
+    i.room = 89.0
+    let short = frame(mut motion, i, 5u32, 8.0, false)
+    assert(short.surface.h <= i.room && short.visible_lines == 1u32)
+    assert(short.top.h == 0.0 && short.visible == 0u32 && short.agent.w == 0.0)
+    assert(short.add.w >= 44.0 && short.send.w >= 44.0 && short.editor.w == text_width(i))
+    i.room = 700.0
+    let restored = frame(mut motion, i, 5u32, 0.0, true)
+    assert(restored.surface == full.surface && restored.visible == full.visible)
+}
+
+test "accessibility sizes reserve space for a complete line and give files a wider tile" {
+    let motion = Motion.new()
+    let i = Input { width: 386.0, room: 680.0, touch: true, files: 1u32, queued: true, line: 22.0 }
+    let normal = frame(mut motion, i, 1u32, 0.0, true)
+    i.line = 65.0
+    let large = frame(mut motion, i, 1u32, 0.0, true)
+    assert(large.editor.h >= 65.0 && large.tile.w > normal.tile.w)
+    assert(large.editor.y + large.editor.h <= large.add.y)
+    i.room = 189.0
+    let limited = frame(mut motion, i, 8u32, 0.0, true)
+    assert(limited.surface.h <= i.room && limited.visible_lines == 1u32)
+}
+
+test "style limits and motion are per composer" {
+    let custom = Style { tint: 2.0, saturation: 19.0, radius: 96.0, duration: 0.0, max_lines: 0u32, accent: 0xADEE4400u32 }
+    let resolved = custom.resolved()
+    assert(resolved.tint == 1.0 && resolved.saturation == 3.0 && resolved.radius == 32.0)
+    assert(resolved.max_lines == 1u32 && resolved.accent == 0xEE4400u32)
+    let m = Motion.new()
+    let i = Input { width: 502.0, room: 680.0, layout: .Adaptive, style: custom }
+    let a = frame(mut m, i, 1u32, 0.0, false)
+    i.writing = true
+    let b = frame(mut m, i, 7u32, 1.0, false)
+    assert(!b.moving && b.visible_lines == 1u32 && b.radius == 32.0 && b.surface.h > a.surface.h)
+    assert(Style.standard().duration == 220.0)
+}

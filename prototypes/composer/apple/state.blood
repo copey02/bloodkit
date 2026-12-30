@@ -1,0 +1,94 @@
+namespace composer
+
+pub struct Data { pub print: str = "" }
+
+pub struct Win {
+    pub state: compose.State = compose.State {}
+    pub sent: Vec<compose.Message> = Vec.new()
+    pub layout: compose.Layout = .Desk
+    pub style: compose.Style = compose.Style.standard()
+    pub effort: bool = true
+    pub queue: bool = true
+    pub chat: bool = false
+    pub settings: bool = false
+    pub files: bool = false
+}
+
+pub enum Msg {
+    Change(compose.Layout), Scene, Settings, Accent(u32), Limit(u32), Reset, Close, Focus,
+    Agent(str), Effort(str), Action(compose.Action), Example,
+    Choose, Photo, Attach(str), Detach(str), Preview(str), Files,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+fn new_window() -> Win {
+    let win = Win {}
+    win.state.draft.agent = "Opus 5.6"
+    win.state.draft.effort = "High"
+    win
+}
+
+/// Deterministic examples for bk look and the simulator. A normal launch always starts empty.
+pub fn init_win() -> Win needs { std.sys.Env, std.sys.Process } {
+    let win = new_window()
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    if scene == "pill" { win.layout = .Pill }
+    if scene == "chat" { win.chat = true }
+    if scene == "stack" {
+        win.layout = .Adaptive
+        win.state.draft.text = "Try a square crop for the album cover."
+        let _ = win.state.act(.Enqueue)
+        win.state.draft.text = "Can we give the sky a little more room?"
+        win.state.attach(attachment(init_data().print))
+    }
+    win
+}
+
+fn attachment(path: str) -> compose.Attachment {
+    let name = std.path.file_name(path) ?? path.clone()
+    let lower = name.lower()
+    let image = for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { break true }
+    } else { false }
+    compose.Attachment { key: path.clone(), name, image }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Change(mode) => win.layout = mode,
+        .Scene => win.chat = !win.chat,
+        .Settings => win.settings = true,
+        .Accent(color) => win.style.accent = color,
+        .Limit(lines) => win.style.max_lines = lines,
+        .Focus => fx.focus_field("draft"),
+        .Files => win.files = true,
+        .Reset => { win.style = compose.Style.standard(); win.effort = true; win.queue = true },
+        .Close => { win.settings = false; win.files = false },
+        .Agent(name) => win.state.draft.agent = move name,
+        .Effort(level) => win.state.draft.effort = move level,
+        .Action(action) => {
+            let focus = action is .Edit
+            if win.state.act(action) is .Some(item) {
+                win.sent.push(move item)
+                win.chat = true
+            }
+            if focus { fx.focus_field("draft") }
+        },
+        .Example => win.state.waiting.push(compose.Message {
+            text: "Try a square crop for the album cover.", agent: win.state.draft.agent.clone(), effort: win.state.draft.effort.clone(),
+        }),
+        .Choose => fx.open_files("attach", "Attach files"),
+        .Photo => fx.pick_photo("photo"),
+        .Attach(path) => win.state.attach(attachment(path)),
+        .Detach(path) => {
+            win.state.detach(path)
+            if win.state.draft.files.len() == 0u64 { win.files = false }
+        },
+        .Preview(path) => fx.show_pictures([path.clone()], 0u32),
+    }
+}

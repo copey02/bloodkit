@@ -1,0 +1,102 @@
+namespace compose_web
+
+/// A handle belongs to one mounted composer. The editor keeps the IME's live buffer until a command.
+struct Host {
+    state: compose.State = compose.State {}
+    motion: compose.Motion = compose.Motion.new()
+    input: compose.Input = compose.Input { width: 360.0, room: 480.0 }
+    result: str = ""
+}
+
+@derive(std.Json)
+struct Update {
+    text: str
+    agent: str
+    effort: str
+    action: str
+    added: Vec<compose.Attachment>
+    removed: str
+}
+
+@derive(std.Json)
+struct Result {
+    draft: compose.Message
+    summary: str
+    count: u64
+    sent: Option<compose.Message>
+    ready: bool
+    retained: Vec<str>
+}
+
+@export("cp_open")
+pub fn open() -> u64 { std.hot.box_new<Host>(Host { result: std.json.encode(compose.Style.standard()) }) }
+
+@export("cp_close")
+pub fn close(handle: u64) { let _ = std.hot.try_box_drop<Host>(handle) }
+
+/// Read the last result without replaying an event if the client needs a larger buffer.
+@export("cp_read")
+pub fn read(handle: u64, mut dst: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return 0u32 }
+    let n = h.result.len()
+    if n <= dst.len() { let _ = std.slice.copy_from(mut dst, h.result) }
+    let _ = std.hot.try_box_put(handle, move h)
+    n.to_u32()
+}
+
+priv fn command(mut state: compose.State, action: str) -> Option<compose.Message> {
+    match action {
+        "send" => state.act(.Send),
+        "enqueue" => state.act(.Enqueue),
+        "edit" => state.act(.Edit),
+        "next" => state.act(.Next),
+        "now" => state.act(.SendNow),
+        "remove" => state.act(.Remove),
+        _ => .None,
+    }
+}
+
+@export("cp_action")
+pub fn action(handle: u64, bytes: [u8]) -> bool {
+    let update = try { std.json.decode<Update>(std.text.from_utf8_lossy(bytes))? } catch { _ => return false }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    h.state.draft.text = move update.text
+    h.state.draft.agent = move update.agent
+    h.state.draft.effort = move update.effort
+    for f in move update.added { h.state.attach(move f) }
+    if update.removed != "" { h.state.detach(update.removed) }
+    let sent = command(mut h.state, update.action)
+    let count = h.state.waiting.len()
+    let summary = if count > 0u64 { h.state.waiting[0].summary() } else { "" }
+    let retained: Vec<str> = Vec.new()
+    for message in h.state.waiting { for file in message.files { retained.push(file.key.clone()) } }
+    h.result = std.json.encode(Result { retained, draft: h.state.draft.clone(), summary, count, sent, ready: h.state.ready() })
+    let _ = std.hot.try_box_put(handle, move h)
+    true
+}
+
+/// Two passes. First ask the shared component how wide its text is. The host can then measure
+/// with its real font, shaping engine, trailing newlines and line-break opportunities.
+@export("cp_measure")
+pub fn measure(handle: u64, width: f32, room: f32, touch: bool, line: f32, mode: u32,
+               writing: bool, agent: f32, effort: f32, queue_button: bool, style: [u8]) -> f32 {
+    let s = try { std.json.decode<compose.Style>(std.text.from_utf8_lossy(style))? } catch { _ => return 0.0 }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return 0.0 }
+    h.input = compose.Input {
+        width, room, touch, line, layout: if mode == 1u32 { .Pill } else if mode == 2u32 { .Adaptive } else { .Desk },
+        style: s.resolved(), writing, queued: h.state.waiting.len() > 0u64,
+        files: h.state.draft.files.len().to_u32(), agent_width: agent, effort_width: effort, queue_button,
+    }
+    let w = compose.text_width(h.input)
+    let _ = std.hot.try_box_put(handle, move h)
+    w
+}
+
+@export("cp_frame")
+pub fn frame(handle: u64, lines: u32, dt: f32, reduced: bool) -> bool {
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    let plan = compose.frame(mut h.motion, h.input, lines, dt, reduced)
+    h.result = std.json.encode(plan)
+    let _ = std.hot.try_box_put(handle, move h)
+    plan.moving
+}

@@ -1,0 +1,219 @@
+namespace compose
+
+/// One set of measurements for the editor, painted surface and hit targets, in points or CSS pixels.
+/// Desk keeps the accessory row. Pill stays inline. Adaptive tucks the row away when the draft is empty.
+@derive(Copy, Eq)
+pub enum Layout { Desk, Pill, Adaptive }
+
+@derive(Copy, Eq, std.Json)
+pub struct Style {
+    pub blur: f32 = 6.0
+    pub tint: f32 = 0.47
+    pub saturation: f32 = 2.3
+    pub radius: f32 = 12.0
+    pub duration: f32 = 220.0
+    pub max_lines: u32 = 6u32
+    /// Zero follows the foreground. Other values are a 24-bit RGB colour.
+    pub accent: u32 = 0u32
+}
+
+pub fn Style.standard() -> Style { Style {} }
+
+/// External values are intentionally bounded: slider limits are not a safety boundary.
+pub fn Style.resolved(s: Style) -> Style {
+    Style {
+        blur: std.num.clamp(s.blur, 0.1, 24.0), tint: std.num.clamp(s.tint, 0.0, 1.0),
+        saturation: std.num.clamp(s.saturation, 0.0, 3.0), radius: std.num.clamp(s.radius, 6.0, 32.0),
+        duration: std.num.clamp(s.duration, 0.0, 600.0), max_lines: std.num.clamp(s.max_lines, 1u32, 12u32),
+        accent: s.accent & 0xFFFFFFu32,
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Box {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+priv fn box(x: f32, y: f32, w: f32, h: f32) -> Box { Box { x, y, w, h } }
+
+/// A host supplies typography measurements and the slots it actually has. Zero width omits a menu.
+@derive(Copy)
+pub struct Input {
+    pub width: f32
+    pub room: f32
+    pub touch: bool = false
+    pub line: f32 = 20.0
+    pub layout: Layout = .Desk
+    pub style: Style = Style {}
+    pub writing: bool = false
+    pub queued: bool = false
+    pub files: u32 = 0u32
+    pub agent_width: f32 = 0.0
+    pub effort_width: f32 = 0.0
+    pub queue_button: bool = true
+}
+
+@derive(std.Json)
+pub struct Frame {
+    pub surface: Box
+    pub radius: f32
+    pub editor: Box
+    pub visible_lines: u32
+    pub add: Box
+    pub agent: Box
+    pub effort: Box
+    pub queue: Box
+    pub send: Box
+    pub face: Box
+    pub face_radius: f32
+    pub top: Box
+    pub next: Box
+    pub edit: Box
+    pub now: Box
+    pub remove: Box
+    pub files: Box
+    pub tile: Box
+    pub visible: u32
+    pub more: Box
+    pub opacity: f32
+    pub moving: bool
+}
+
+priv fn target(i: Input) -> f32 { if i.touch { 44.0 } else { 40.0 } }
+
+priv fn row(i: Input) -> bool {
+    let wants = i.layout is .Desk || (i.layout is .Adaptive && i.writing)
+    let hit = target(i)
+    wants && i.room >= std.num.max(hit * 2.0 + 12.0, hit + i.line + 30.0)
+}
+
+/// Measure the native text at its *destination* width before stepping motion. A wrap must never cause
+/// the accessory row to oscillate between showing and hiding as the available width changes.
+pub fn text_width(i: Input) -> f32 {
+    std.num.max(1.0, i.width - (if row(i) { 32.0 } else { 2.0 * target(i) + 16.0 }))
+}
+
+@derive(Copy)
+struct Spring {
+    value: f32 = 0.0
+    velocity: f32 = 0.0
+}
+
+/// Analytic critically damped spring. A reversal keeps its velocity. A resting frame requests no tick.
+priv fn Spring.step(mut s: Spring, goal: f32, dt: f32, duration: f32) -> f32 {
+    if duration > 0.0 {
+        let w = 8.0 / duration
+        let diff = s.value - goal
+        let v = s.velocity + w * diff
+        let decay = (0.0f32 - w * dt).exp()
+        s.value = goal + (diff + v * dt) * decay
+        s.velocity = (s.velocity - w * v * dt) * decay
+        if (s.value - goal).abs() > 0.02 || s.velocity.abs() > 0.001 { return s.value }
+    }
+    s.value = goal
+    s.velocity = 0.0
+    goal
+}
+
+/// Per instance, never global. Keep it across frames, reset it when switching examples.
+@derive(Copy)
+pub struct Motion {
+    ready: bool = false
+    mode: Layout = .Desk
+    body: Spring = Spring {}
+    tray: Spring = Spring {}
+    strip: Spring = Spring {}
+    tools: Spring = Spring {}
+    curve: Spring = Spring {}
+}
+
+pub fn Motion.new() -> Motion { Motion {} }
+
+/// All boxes are local to the glass. Anchor its bottom at the keyboard or bottom safe area.
+/// `lines` includes a trailing empty line. The host scrolls its editor past the configured limit.
+pub fn frame(mut m: Motion, i: Input, lines: u32, elapsed_ms: f32, reduced: bool) -> Frame {
+    let s = i.style.resolved()
+    let dt = std.num.clamp(elapsed_ms, 0.0, 1000.0)
+    // A fold or a keyboard can shrink the safe area in one frame. Never animate through it.
+    let outside = m.body.value + m.strip.value + m.tray.value > i.room
+    let ms = if reduced || outside || !m.ready || m.mode != i.layout { 0.0f32 } else { s.duration }
+    m.ready = true
+    m.mode = i.layout
+    let wide = row(i)
+    let w = i.width
+    let hit = target(i)
+    let line = std.num.max(14.0, i.line)
+    let extra = if wide { hit + 30.0 } else { 24.0 }
+    let min_body = std.num.max(line + extra, if wide { hit * 2.0 + 12.0 } else { hit + 12.0 })
+    let strip_h = if i.files > 0u32 && i.room >= min_body + hit + 16.0 { hit + 16.0 } else { 0.0 }
+    let tray_h = if i.queued && i.room >= strip_h + min_body + hit + 4.0 { hit + 4.0 } else { 0.0 }
+    let cap = std.num.max(1.0, ((i.room * 0.72 - tray_h - strip_h - extra) / line).floor()).to_u32()
+    let n = std.num.clamp(lines, 1u32, std.num.min(cap, s.max_lines))
+    let text_h = n.to_f32() * line
+    let height = std.num.max(text_h + extra, min_body)
+    let corner = if !wide && n == 1u32 && tray_h == 0.0 && strip_h == 0.0 { height * 0.5 } else { std.num.min(s.radius, height * 0.5) }
+    let goal = if wide { 100.0f32 } else { 0.0f32 }
+    let body = m.body.step(height, dt, ms)
+    let tray = m.tray.step(tray_h, dt, ms)
+    let strip = m.strip.step(strip_h, dt, ms)
+    let open = m.tools.step(goal, dt, ms)
+    let t = std.num.clamp(open * 0.01, 0.0, 1.0)
+    let radius = m.curve.step(corner, dt, ms)
+    let moving = body != height || tray != tray_h || strip != strip_h || open != goal || radius != corner
+    let h = body + tray + strip
+    let y = h - hit - 6.0
+    let add = box(6.0, y, hit, hit)
+    let send = box(w - hit - 6.0, y, hit, hit)
+    let face_size = if i.touch { 34.0f32 } else { 30.0f32 }
+    let side = (hit - face_size) * 0.5
+    let inset = (hit + 8.0) * (1.0 - t) + 16.0 * t
+    let field_h = std.num.max(line, body - hit * t - 12.0)
+    let editor = box(inset, tray + strip + (body - field_h - hit * t) * 0.5, std.num.max(1.0, w - inset * 2.0), field_h)
+    let face = box(send.x + side, send.y + side, face_size, face_size)
+    let face_radius = if i.touch { face_size * 0.5 } else { std.num.clamp(radius - 5.0, 6.0, face_size * 0.5) }
+
+    // Keep the primary selector, then the queue shortcut. The add menu also hosts any omitted actions.
+    let agent = Box {}
+    let effort = Box {}
+    let queue = Box {}
+    let start = add.x + add.w
+    let end = send.x - 2.0
+    if t > 0.0 {
+        if i.queue_button && end - start >= hit + (if i.agent_width > 0.0 { std.num.min(i.agent_width, 172.0) + 2.0 } else { 0.0 }) {
+            queue = box(end - hit, y, hit, hit)
+            end = queue.x - 2.0
+        }
+        if i.agent_width > 0.0 && end - start >= hit {
+            agent = box(start, y, std.num.clamp(i.agent_width, hit, end - start), hit)
+            start = start + agent.w + 2.0
+        }
+        if i.effort_width > 0.0 && end - start >= std.num.max(hit, i.effort_width) {
+            effort = box(start, y, std.num.max(hit, i.effort_width), hit)
+        }
+    }
+
+    // A single strip, with a target for the complete list when the files don't all fit.
+    // At accessibility sizes give filenames the full column before truncating.
+    let tile_min = std.num.clamp(line * 5.0, 156.0, 296.0)
+    let capacity = std.num.max(1.0, ((w - 16.0) / tile_min).floor()).to_u32()
+    let overflow = i.files > capacity
+    let spare = if overflow { hit + 6.0 } else { 0.0 }
+    let visible = if strip_h > 0.0 { std.num.min(i.files, capacity) } else { 0u32 }
+    let tile_w = std.num.min(std.num.clamp(line * 6.5, 204.0, 380.0), ((w - 16.0 - spare) / std.num.max(1u32, visible).to_f32()).floor() - 8.0)
+    let tile = box(12.0, tray + strip - hit - 6.0, tile_w, hit + 2.0)
+    let more = if overflow && visible > 0u32 { box(w - 10.0 - hit, tile.y, hit, hit) } else { Box {} }
+    Frame {
+        files: box(0.0, tray, w, strip), tile, visible, more,
+        surface: box(0.0, 0.0, w, h), radius, editor, visible_lines: n, add, agent, effort, queue, send, face, face_radius,
+        top: box(0.0, 0.0, w, tray),
+        next: box(6.0, tray - hit - 2.0, hit, hit),
+        edit: box(hit + 6.0, tray - hit - 2.0, std.num.max(0.0, w - 3.0 * hit - 12.0), hit),
+        now: box(w - hit * 2.0 - 6.0, tray - hit - 2.0, hit, hit),
+        remove: box(w - hit - 6.0, tray - hit - 2.0, hit, hit),
+        // The tools become legible only once the rising text clears their baseline.
+        opacity: std.num.clamp((t - 0.55) / 0.45, 0.0, 1.0), moving,
+    }
+}
