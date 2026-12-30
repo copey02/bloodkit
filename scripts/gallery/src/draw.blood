@@ -1,0 +1,308 @@
+namespace gallery
+
+priv const TITLES: [str; 12] = ["After the Rain", "Glass Harbour", "Breakwater", "Driftline", "Slack Water", "Signal Hill", "Radio Silence", "Channel Seven", "Night Bus", "Blue Line", "Last Stop", "Monstera"]
+priv const ARTISTS: [str; 3] = ["Paper Islands", "June Vale", "Milo North"]
+priv const TIMES: [str; 4] = ["2:58", "3:16", "4:01", "5:05"]
+priv const COVERS: [str; 6] = ["low-tide", "shortwave", "transfers", "greenhouse", "paper-moons", "hinterland"]
+
+priv const NOTE: str = """
+## Mixing notes
+
+Bring the **piano** down by *2 dB* and leave the room as it is.
+
+1. Listen in `mono` first
+2. Then compare it with [the demo](https://example.com)
+
+> The second take is the good one.
+"""
+
+priv const CODE: str = """
+func fade(_ x: Double) -> Double {
+    // Slow at both ends
+    x * x * (3 - 2 * x)
+}
+"""
+
+priv const PATCH: str = """
+diff --git a/mix.toml b/mix.toml
+--- a/mix.toml
++++ b/mix.toml
+@@ -4,3 +4,3 @@
+ [piano]
+-gain = -1.0
++gain = -3.0
+ pan = 0.2
+"""
+
+priv fn picture(data: Data, i: u64) -> str { if data.pictures == "" { "" } else { "${data.pictures}/${COVERS[i % 6u64]}.png" } }
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.title("Gallery")
+    // Without a tint it would be the accent colour in the settings of this Mac
+    app.tint(bloodkit.Color.hex(if app.is_light_mode() { 0x0A66D8u32 } else { 0x4C9DFFu32 }, 1.0))
+    app.on_startup(.Show)
+    app.active_destination(mut win.shown)
+    let all = win.scene == ""
+    if all || win.scene == "buttons" { app.destination("buttons", "Buttons", "button.horizontal") { d => buttons(mut d) } }
+    if all || win.scene == "header" { app.destination("header", "Header", "photo") { d => header(data, mut d) } }
+    if all || win.scene == "sections" { app.destination("sections", "Sections", "rectangle.grid.1x2") { d => sections(mut data, mut d) } }
+    if all || win.scene == "controls" { app.destination("controls", "Controls", "switch.2") { d => controls(mut data, mut d) } }
+    if all || win.scene == "cards" { app.destination("cards", "Cards", "square.grid.2x2") { d => cards(data, mut win, mut d) } }
+    if all || win.scene == "table" { app.destination("table", "Table", "tablecells") { d => table(mut win, mut d) } }
+    if all || win.scene == "form" { app.destination("form", "Form", "list.bullet.rectangle") { d => form(mut data, mut d) } }
+    if all || win.scene == "inspector" { inspector(mut data, mut win, mut app) }
+    if all || win.scene == "chat" { app.destination("chat", "Chat", "bubble.left.and.bubble.right") { d => chat(mut data, mut d) } }
+    if all || win.scene == "player" { app.destination("player", "Player", "play.circle") { d => songs(mut win, mut d) } }
+    if all || win.scene == "sheet" { app.destination("sheet", "Sheet", "rectangle.bottomhalf.inset.filled") { d => songs(mut win, mut d) } }
+    if all || win.scene == "notice" { app.destination("notice", "Notice", "bell") { d => songs(mut win, mut d) } }
+    if all || win.scene == "empty" { app.destination("empty", "Empty", "tray") { d =>
+        d.empty_state("square.stack", "No Albums Yet", "Albums you add appear here.", "Add Album", .Nothing)
+    } }
+    if win.scene == "player" {
+        app.destination("albums", "Albums", "square.stack") { d => d.empty_state_plain("square.stack", "No Albums Yet", "") } // an iPhone has a player bar only with two tabs
+        player(data, mut app)
+    }
+    if win.scene == "sheet" { sheet(mut data, mut app) }
+}
+
+priv fn buttons(mut d: bloodkit.Destination<Msg>) {
+    d.toolbar_button("share", "Share", "square.and.arrow.up", .Plain, .Nothing)
+    d.toolbar_button("done", "Done", "checkmark", .Primary, .Nothing)
+    d.form { f =>
+        f.section("") { s => s.prominent_button("save", "Save Changes", "checkmark", .Nothing) }
+        f.section("") { s => s.prominent_button_tinted("start", "Start Recording", "record.circle", .Red, .Nothing) }
+        f.section("") { s => s.button_row { b =>
+            b.button("play", "Play", "play.fill", .Primary, .Nothing)
+            b.button("shuffle", "Shuffle", "shuffle", .Plain, .Nothing)
+            b.button("remove", "Remove", "trash", .Destructive, .Nothing)
+        } }
+        f.section("") { s => s.button_row { b =>
+            b.icon("back", "Back 15 Seconds", "gobackward.15", .Plain, .Nothing)
+            b.icon("pause", "Pause", "pause.fill", .Primary, .Nothing)
+            b.icon("ahead", "Forward 15 Seconds", "goforward.15", .Plain, .Nothing)
+            b.button_ex("queue", "Add to Queue", "text.badge.plus", false, .Plain, "Nothing is playing", true, .Nothing)
+        } }
+        f.section("") { s =>
+            s.button("export", "Export as PDF…", .Nothing)
+            s.destructive_button("delete", "Delete Album…", .Nothing)
+        }
+    }
+}
+
+priv fn header(data: Data, mut d: bloodkit.Destination<Msg>) {
+    d.header { h =>
+        h.artwork(picture(data, 0u64), "music.note", "Cover of Low Tide")
+        h.title("Low Tide")
+        h.subtitle("Paper Islands")
+        h.detail("2024 · 5 songs · 19 min")
+        h.icon("shuffle", "Shuffle", "shuffle", .Nothing)
+        h.primary("play", "Play", "play.fill", .Nothing)
+        h.icon("download", "Download", "arrow.down", .Nothing)
+    }
+    d.virtual_list("songs", 5u64) { r =>
+        r.id("song_${r.index}")
+        r.title(TITLES[r.index])
+        r.value(TIMES[r.index % 4u64])
+        if r.index == 1u64 { r.badge("waveform", .Accent) }
+        r.on_tap(.Nothing)
+    }
+}
+
+priv fn sections(mut data: Data, mut d: bloodkit.Destination<Msg>) {
+    d.form { f =>
+        f.section("About") { s =>
+            s.value("Name", "Low Tide")
+            s.value("Released", "14 March 2024")
+            s.link_row("artist", "Artist", "Paper Islands", "person", .Nothing)
+            s.paragraph("Recorded in one week in a boathouse, with the tide in every take.")
+        }
+        f.section_ex("Storage", "Songs that you download can be played without a connection.") { s =>
+            s.value("Downloaded", "212 MB")
+            s.link_row("quality", "Quality", "High", "waveform", .Nothing)
+        }
+        f.section("Upload") { s =>
+            s.text_field("title", "Title", mut data.title, "Title")
+            s.field_error("title", "Another song has this title.")
+            s.error("server", "The server can't be reached.")
+        }
+        f.plain("Without a Box") { s =>
+            s.text("Text on the page itself.")
+            s.value("Bit rate", "320 kbit/s")
+        }
+    }
+}
+
+priv fn controls(mut data: Data, mut d: bloodkit.Destination<Msg>) {
+    d.form { f =>
+        f.section("Playback") { s =>
+            s.switch("crossfade", "Crossfade", mut data.on)
+            s.switch("mono", "Mono Audio", mut data.off)
+            s.slider("level", "Volume", mut data.level, 0.0, 1.0)
+            s.stepper("copies", "Copies", mut data.copies, 1.0, 9.0, 1.0)
+        }
+        f.section("Export") { s =>
+            s.picker("kind", "Format", mut data.kind, ["AAC", "Lossless", "MP3"])
+            s.segmented("size", "Size", mut data.size, ["Small", "Medium", "Large"])
+            s.color_picker("color", "Color", mut data.color)
+        }
+        f.section("Release") { s =>
+            s.date_picker("day", "Date", mut data.at)
+            s.time_picker("time", "Time", mut data.at)
+        }
+    }
+}
+
+priv fn cards(data: Data, mut win: Win, mut d: bloodkit.Destination<Msg>) {
+    let symbols: [str; 3] = ["pin.fill", "doc.text", "mic"]
+    let tints: [bloodkit.UiTint; 3] = [.Orange, .Blue, .Purple]
+    let texts: [str; 3] = ["Bring the piano down and leave the room as it is.", "Glass, rope, a gull, the boathouse door. Keep the door.", "Two takes from Tuesday."]
+    d.cards_with_selection("notes", 3u64, 200.0, 150.0, mut win.selected) { g =>
+        let i = g.index
+        g.id("row_$i")
+        g.symbol(symbols[i], tints[i])
+        g.note(["9:41", "Yesterday", "Monday"][i])
+        g.title(["Mixing notes", "Sounds to record", "Voice memos"][i])
+        g.text(texts[i])
+        g.foot(["Low Tide", "Shortwave", "Transfers"][i])
+        g.on_tap(.Nothing)
+    }
+    d.grid("albums", 6u64, 150.0) { g =>
+        g.id("album_${g.index}")
+        g.title(TITLES[g.index])
+        g.subtitle(ARTISTS[g.index % 3u64])
+        g.image(picture(data, g.index), "music.note")
+        g.on_tap(.Nothing)
+    }
+}
+
+priv fn row(mut r: bloodkit.Row<Msg>, i: u64) {
+    r.id("row_$i")
+    r.cell("Title", TITLES[i])
+    r.cell("Artist", ARTISTS[i % 3u64])
+    r.cell("Time", TIMES[i % 4u64])
+    if i == 3u64 { r.badge("arrow.down.circle.fill", .Green) }
+}
+
+priv fn table(mut win: Win, mut d: bloodkit.Destination<Msg>) {
+    d.toolbar_button("add", "Add Song", "plus", .Plain, .Nothing)
+    d.subtitle("9 songs")
+    d.collection("songs", 9u64) { c => c.with_selection(mut win.selected) { c =>
+        c.column("Title", 280.0, 160.0)
+        c.column("Artist", 180.0, 120.0)
+        c.column_right("Time", 70.0, 60.0)
+        c.section("tide", "Low Tide", "", 5u64) { r => row(mut r, r.index) }
+        c.section("wave", "Shortwave", "", 4u64) { r => row(mut r, r.index + 5u64) }
+    } }
+}
+
+priv fn songs(mut win: Win, mut d: bloodkit.Destination<Msg>) {
+    d.collection("songs", 12u64) { c => c.with_selection(mut win.selected) { c => c.rows { r =>
+        r.id("row_${r.index}")
+        r.icon("music.note", [bloodkit.UiTint.Blue, bloodkit.UiTint.Indigo, bloodkit.UiTint.Orange][r.index % 3u64])
+        r.title(TITLES[r.index])
+        r.subtitle(ARTISTS[r.index % 3u64])
+        r.value(TIMES[r.index % 4u64])
+    } } }
+}
+
+priv fn form(mut data: Data, mut d: bloodkit.Destination<Msg>) {
+    d.form { f =>
+        f.section("Artist") { s =>
+            s.text_field("name", "Name", mut data.name, "Name")
+            s.text_field("mail", "Email", mut data.mail, "name@example.com")
+            s.text_field_secure("key", "Password", mut data.key, "Password")
+            s.text_area("notes", "Notes", mut data.notes, 64.0)
+        }
+        f.section("Notes") { s => s.markdown("text", NOTE) }
+        f.section("Script") { s => s.code_ex("code", "swift", std.text.trim_end(CODE), bloodkit.CodeOptions.new().with_copy_button(true)) }
+        f.section("Change") { s => s.diff_ex("diff", PATCH, bloodkit.DiffOptions.new().with_header(true).with_path("mix.toml"), mut data.open) }
+        f.section("Plays by Day") { s => s.bar_chart("plays", ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], [12.0, 18.0, 9.0, 24.0, 31.0, 42.0, 27.0], .Accent, 120.0) }
+    }
+}
+
+priv fn inspector(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    app.sidebar_footer("add_list", "New Playlist", "plus", .Nothing)
+    app.destination("inspector", "Songs", "music.note.list") { d =>
+        d.sidebar_section("Library")
+        d.icon_tint(.Accent)
+        d.badge(12u32)
+        songs(mut win, mut d)
+        d.detail("info", "Song") { p =>
+            p.tabs("pane", ["info.circle", "slider.horizontal.3"], ["Info", "Sound"], mut data.tab)
+            p.form { f =>
+                f.section("") { s =>
+                    s.value("Title", "Glass Harbour")
+                    s.value("Artist", "June Vale")
+                    s.value("Length", "3:16")
+                }
+                f.section("Options") { s =>
+                    s.switch("skip", "Skip When Shuffling", mut data.off)
+                    s.slider("gain", "Volume", mut data.level, 0.0, 1.0)
+                    s.picker("eq", "Equalizer", mut data.kind, ["Flat", "Piano", "Bass"])
+                }
+            }
+        }
+    }
+    if win.scene == "inspector" {
+        app.destination("albums", "Albums", "square.stack") { d => d.sidebar_section("Library"); songs(mut win, mut d) }
+        app.destination("work", "Studio", "folder") { d => d.sidebar_section("Playlists"); d.folder(mut data.open); songs(mut win, mut d) }
+        app.destination("rough", "Rough Mixes", "waveform") { d => d.sidebar_section("Playlists"); d.parent("work"); d.icon_tint(.Orange); songs(mut win, mut d) }
+        app.destination("final", "Final", "checkmark.seal") { d => d.sidebar_section("Playlists"); d.parent("work"); d.icon_tint(.Green); songs(mut win, mut d) }
+    }
+}
+
+priv fn chat(mut data: Data, mut d: bloodkit.Destination<Msg>) {
+    d.chat("mix") { c =>
+        c.divider("day", "Today")
+        c.user("m1", "The piano is too loud in the second verse.")
+        c.message("m2", .Assistant, "I took **2 dB** off the piano:\n\n- `gain` is now −3.0\n- The room mics are as they were", bloodkit.ChatMessageOptions.new().with_copy_button(true))
+        c.step("run", "Changed mix.toml", bloodkit.ChatStepOptions.new().with_symbol("doc.text").with_status("Done", .Green)) { _s => () }
+        c.user("m3", "Good. Export it.")
+        c.prompt("format", "Which format do you want?") { q =>
+            q.choice("aac", "AAC", .Nothing)
+            q.choice("lossless", "Lossless", .Nothing)
+        }
+        c.composer("draft", .Nothing) { b =>
+            b.text(mut data.draft, "Message")
+            b.button("attach", "paperclip", "Attach File", .Nothing)
+        }
+    }
+}
+
+priv fn player(data: Data, mut app: bloodkit.App<Msg>) {
+    app.accessory { a =>
+        a.title("Glass Harbour")
+        a.subtitle("Paper Islands")
+        a.artwork(picture(data, 0u64), "music.note")
+        a.progress(0.38)
+        a.times("1:14", "−2:02")
+        a.mark(0.5, 0.62)
+        a.back_button("backward.fill", "Previous", .Nothing)
+        a.primary_button("pause.fill", "Pause", .Nothing)
+        a.secondary_button("forward.fill", "Next", .Nothing)
+        a.forward_button("forward.fill", "Next", .Nothing)
+        a.button("repeat", "repeat", "", "Repeat Song", true, .Nothing)
+        a.menu("more", "ellipsis", "", "More", false) { m => m.option("Go to Album", "square.stack", false, .Nothing) }
+        a.on_seek { _at, _done => .Nothing }
+        a.on_tap(.Nothing)
+    }
+}
+
+priv fn sheet(mut data: Data, mut app: bloodkit.App<Msg>) {
+    app.sheet("export", "Export Song") { sh =>
+        sh.confirm("checkmark", true, .Nothing)
+        sh.confirm_title("Export")
+        sh.cancel(.Nothing)
+        sh.form { f =>
+            f.section("") { s =>
+                s.value("Name", "Glass Harbour")
+                s.picker("kind", "Format", mut data.kind, ["AAC", "Lossless", "MP3"])
+                s.stepper("copies", "Copies", mut data.copies, 1.0, 9.0, 1.0)
+            }
+            f.section_ex("Details", "The cover is part of the file.") { s =>
+                s.switch("cover", "Include Cover", mut data.on)
+                s.switch("lyrics", "Include Lyrics", mut data.off)
+            }
+        }
+    }
+}
