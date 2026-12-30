@@ -869,12 +869,14 @@ test_look() {
     local bad look=(/bin/bash "$ROOT/bin/bk" look ios --entry example.main --name "Look App" --bundle-id com.example.look)
     expect "look without a platform" 2 "say which platform to look for" bk look
     expect "look for a wrong platform" 2 "'windows' is no platform" bk look windows
-    expect "look ios --baseline" 2 "only for 'bk look mac'" bk look ios --baseline old
+    expect "run mac --baseline" 2 "only for 'bk look'" bk run mac --baseline old
+    expect "look mac --catalyst" 2 "only for 'bk look ios'" bk look mac --catalyst
     expect "audit with a wrong option" 2 "doesn't know '--fast'" bk audit --fast
     expect "audit --app without a value" 2 "--app needs the app's folder" bk audit --app
     (cd "$ROOT"
      expect "look mac for a simulator" 2 "it doesn't know '--udid'" bk look mac --udid A
      expect "look mac --out without .png" 2 "must name a .png file" bk look mac --out sheet.jpg
+     expect "look ios --catalyst with a simulator" 2 "takes no UDID" bk look ios --catalyst --udid A
      expect "audit of a missing folder" 2 "there is no folder" bk audit --app nowhere)
     expect "look help names the scene variable" 0 "BK_LOOK_SCENE=NAME" bk look --help
     expect "look help names frameworks and resources" 0 "--framework NAME, --resource PATH" bk look --help
@@ -894,7 +896,7 @@ PY
     # bk puts $HOME/.blood/bin first. Keep every run inside the fixture.
     export HOME="$PWD"
     print_arguments .blood/bin/blood
-    for bad in --scene --out --out-dir --udid --duo-udid; do
+    for bad in --scene --out --out-dir --udid --duo-udid --baseline; do
         expect "look $bad without a value" 2 "$bad requires a value" "${look[@]}" "$bad"
         expect "look $bad with an option as value" 2 "$bad requires a value" "${look[@]}" "$bad" --release
         expect "look $bad with LF" 2 "$bad must not contain" "${look[@]}" "$bad" $'a\nb.png'
@@ -907,6 +909,9 @@ PY
     expect "look with a wrong UDID" 2 "takes a simulator UDID" "${look[@]}" --udid 'a;b'
     expect "look --out without .png" 2 "must name a .png file" "${look[@]}" --out sheet.jpg
     expect "look for a device" 2 "it doesn't know '--device'" "${look[@]}" --device
+    expect "look --catalyst without the app's folder" 2 "--catalyst needs the app's folder" "${look[@]}" --catalyst
+    expect "look --catalyst outside of the repository" 1 "only in the BloodKit repository" \
+        /bin/bash "$ROOT/bin/bk" look ios --catalyst --app app --name "Look App" --bundle-id com.example.look
     [[ ! -e build ]] || { echo "FAIL  look: a mistake started a build"; return 1; }
 
     # One color between a white top and bottom, the same with a clock, a blank app, and a display that is off
@@ -1084,6 +1089,15 @@ EOF
     expect "look: no Duo available" 0 "Contact sheet:" "${look[@]}"
     expect "look: extra-Small restored" 0 "dark extra-Small light extra-large" settings
     echo small > PHONE.content_size
+    # The clock isn't compared, and everything else is
+    expect "look: a baseline" 0 "iphone-18-300x600-light.png: kept in base" "${look[@]}" --baseline base
+    echo clock > bad.red
+    expect "look: a clock is no change" 0 "iphone-18-300x600-light.png: changed=0 of" "${look[@]}" --baseline base
+    echo speck > bad.red
+    expect "look: a small change ends with exit code 1" 1 "iphone-18-300x600-light.png: changed=100 of" "${look[@]}" --baseline base
+    [[ -s build/look/diff/iphone-18-300x600-light.png && -s build/look/contact-sheet.png ]] || { echo "FAIL  look: no picture of the change"; return 1; }
+    expect "look: settings restored after a change" 0 "dark small light extra-large" settings
+    rm -r bad.red base
     expect "look: unknown UDID" 1 "No available iOS simulator with UDID NOPE" "${look[@]}" --udid NOPE
 
     # No sheet after a crash, a signal, another look or a failed build, and the settings come back
