@@ -458,6 +458,8 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 @property (nonatomic, assign) uint32_t bkFormHeaderTintArgb;
 @property (nonatomic, strong) UIBarButtonItem *bkFormHeaderCloseItem;
 @property (nonatomic, strong) UIBarButtonItem *bkFormHeaderConfirmItem;
+/// The confirm button destroys something, and is red whatever the sheet's tint is.
+@property (nonatomic, assign) BOOL bkConfirmDestroys;
 @property (nonatomic, assign) BOOL bkIsFullScreen;
 /// The full player, which covers the canvas. It opens out of the player bar and closes into it by itself.
 @property (nonatomic, strong) BKIOSNowPlayingView *bkNowPlaying;
@@ -551,8 +553,18 @@ static CGRect bk_sheet_free_region(CGRect bounds, CGRect band) {
     else [sheet animateChanges:^{ [sheet invalidateDetents]; }];
 }
 
+- (void)setBkConfirmDestroys:(BOOL)destroys {
+    if (_bkConfirmDestroys == destroys) return;
+    _bkConfirmDestroys = destroys;
+    _bkFormHeaderConfirmItem.tintColor = destroys ? UIColor.systemRedColor : nil;
+}
+- (void)setBkFormHeaderConfirmItem:(UIBarButtonItem *)item {
+    _bkFormHeaderConfirmItem = item;
+    if (_bkConfirmDestroys) item.tintColor = UIColor.systemRedColor;
+}
 - (void)configureSheet:(UISheetPresentationController *)sheet options:(BkSheetOptions)o
              ordinals:(BOOL)ordinals flags:(uint32_t)flags initial:(BOOL)initial {
+    self.bkConfirmDestroys = (flags & BK_SHEET_DESTRUCTIVE) != 0u;
     if (!sheet || _bkSheetNav.isBeingDismissed) return;
     BOOL update = initial || ordinals != _bkUsesOrdinals || o.count != _bkOptions.count ||
         memcmp(o.detents, _bkOptions.detents, sizeof(o.detents)) != 0 ||

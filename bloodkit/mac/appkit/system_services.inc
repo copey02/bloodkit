@@ -533,12 +533,32 @@ uint32_t bk_open_panel_multi(uint64_t handle,
     }
 }
 
+/// A tab bar takes its height from the page, and AppKit tells nobody but observers of this.
+static void bk_window_follow_tab_bar(NSWindow *win, BOOL on) {
+    static char kFollowedKey;
+    if ((objc_getAssociatedObject(win, &kFollowedKey) != nil) == on) return;
+    NSObject *delegate = (NSObject *)win.delegate;
+    if (on) [win addObserver:delegate forKeyPath:@"contentLayoutRect" options:NSKeyValueObservingOptionOld | NSKeyValueObservingOptionNew context:NULL];
+    else [win removeObserver:delegate forKeyPath:@"contentLayoutRect"];
+    objc_setAssociatedObject(win, &kFollowedKey, on ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+/// Before a window is on screen, as it joins the tabs of the one in front when it gets there. `0` leaves a new window to what
+/// the person chose in System Settings, but one that New Tab asked for is a tab.
 void bk_window_set_tabbing_mode(uint64_t handle, uint32_t mode) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot || !slot->window) return;
-    if (mode == 1u) slot->window.tabbingMode = NSWindowTabbingModePreferred;
-    else if (mode == 2u) slot->window.tabbingMode = NSWindowTabbingModeDisallowed;
-    else slot->window.tabbingMode = NSWindowTabbingModeAutomatic;
+    if (mode == 2u) {
+        slot->window.tabbingMode = NSWindowTabbingModeDisallowed;
+        bk_window_follow_tab_bar(slot->window, NO);
+        return;
+    }
+    if (!NSWindow.allowsAutomaticWindowTabbing) NSWindow.allowsAutomaticWindowTabbing = YES;
+    BOOL newTab = g_new_tab_wanted && slot->awaiting_first_present;
+    if (newTab) g_new_tab_wanted = NO;
+    slot->window.tabbingIdentifier = [(NSBundle.mainBundle.bundleIdentifier ?: @"BloodKit") stringByAppendingString:@".window"];
+    slot->window.tabbingMode = mode == 1u || newTab ? NSWindowTabbingModePreferred : NSWindowTabbingModeAutomatic;
+    bk_window_follow_tab_bar(slot->window, YES);
 }
 
 void bk_window_merge_all_tabs(uint64_t handle) {
