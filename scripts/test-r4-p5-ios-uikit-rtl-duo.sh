@@ -210,6 +210,11 @@ static void sheets(BKIOSCanvasView *cv) {
     opts.fit_height_pt=284;
     CHECK(bk_surface_sheet_sync_detents(win,93,1,&cfg,&opts,&info));
     CHECK(info.selected_detent == 2 && [sheet.selectedDetentIdentifier isEqual:sheet.detents[1].identifier]);
+    CHECK(!vc.bkConfirmDestroys);
+    cfg.flags|=BK_SHEET_DESTRUCTIVE;
+    CHECK(bk_surface_sheet_sync_detents(win,93,1,&cfg,&opts,&info) && vc.bkConfirmDestroys);
+    cfg.flags&=~BK_SHEET_DESTRUCTIVE;
+    CHECK(bk_surface_sheet_sync_detents(win,93,1,&cfg,&opts,&info) && !vc.bkConfirmDestroys);
     LOG("fold clearance=40pt medium=1 custom=3 selected=%u modal=1",info.selected_detent);
     bk_surface_sheet_sync(win,93,0,&cfg,&info);
     pump(0.3);

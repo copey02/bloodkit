@@ -18,6 +18,42 @@ test "seams: no two kinds of control or key have the same number" {
     assert(FONT_MONO | FONT_TABULAR | FONT_ITALIC | FONT_RTL == 15u32)
 }
 
+@tag("vm")
+test "seams: a canvas's text can be monospaced, tabular and italic at once" {
+    for i in 0u32..8u32 {
+        let c = bleed_cmd(UI_CV_TEXT, Rect.zero(), .Default)
+        c.mono = i & FONT_MONO != 0u32
+        c.tabular = i & FONT_TABULAR != 0u32
+        c.italic = i & FONT_ITALIC != 0u32
+        assert(ui_canvas_font(c) == i)
+    }
+}
+
+@tag("metal")
+test "seams: an error is red on the Mac's page and in its inspector, and a paragraph isn't" {
+    provide { BkHost, std.sys.Host } {
+        for in_inspector in [false, true] {
+            let st = AppController.create(WindowConfig.headless("Seams", 400.0, 300.0))
+            let rt = UiWindowRuntime.new("Seams", "dev.bloodkit.test.seams")
+            let inks: Vec<Color> = Vec.new()
+            for bad in [false, true] {
+                let app = App.new<TestDeclMsg>(UiFrameInputs.empty())
+                app.page("p", "P") { p => p.form { f => f.section("") { s => if bad { s.error("save", "Not saved") } else { s.paragraph("Not saved") } } } }
+                ctx_begin_frame(mut st.ctx, st.win.handle, 400.0, 300.0, 2.0, true, 0.0, st.win.prefs)
+                let _ = ui_mac_draw_page(mut rt, mut st.ctx, st.win.handle, Rect.new(0.0, 0.0, 400.0, 300.0), app.plan.destinations[0].root_page, in_inspector, false, 0.0)
+                let drawn = 0u64
+                for layer in st.ctx.glyph_layers { for g in layer {
+                    if drawn == 0u64 { inks.push(Color { r: g.color.x, g: g.color.y, b: g.color.z, a: g.color.w }) }
+                    drawn = drawn + 1u64
+                } }
+                assert(drawn == 8u64)
+            }
+            assert(inks[0] == st.ctx.palette.text_primary && inks[1] == st.ctx.palette.destructive && inks[0] != inks[1])
+            window_destroy(st.win)
+        }
+    }
+}
+
 @tag("metal")
 test "seams: a disclosure starts where it is, moves when it is toggled, and comes to rest" {
     provide { BkHost, std.sys.Host } {
