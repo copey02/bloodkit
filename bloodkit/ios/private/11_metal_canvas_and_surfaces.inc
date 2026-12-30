@@ -720,9 +720,14 @@ static UIEdgeInsets bk_first_page_insets(UIEdgeInsets window, BOOL landscape, BO
     uint32_t result = [_hostedBars fillIOSSplitPageInfoForColumn:column level:navLevel outInfo:outInfo];
     BKIOSSplitHolder *holder = [_hostedBars activeSplitHolder];
     BKIOSCanvasView *page = outInfo ? _subSurfaces[@(outInfo->surface_id)] : nil;
+    // A column that is on screen has its real width: also for a page that is covered by another one, or about to be pushed.
+    UINavigationController *nav = column == BK_ISPLIT_COL_PRIMARY ? holder.primaryNav : holder.secondaryNav;
+    UIViewController *top = nav.topViewController;
+    BOOL stands = nav.view.window && [top isKindOfClass:BKIOSNavPageViewController.class] &&
+                  ((BKIOSNavPageViewController *)top).bkSurfaceCanvas.bkHasPresentedFrame && CGSizeEqualToSize(page.bounds.size, nav.view.bounds.size);
     // The split may already be attached while both new pages still have
     // the placeholder bounds copied from the master canvas.
-    if (holder && page && (!page.window || holder.primaryPending || holder.secondaryPending ||
+    if (holder && page && !stands && (!page.window || holder.primaryPending || holder.secondaryPending ||
         (!holder.splitVC.isCollapsed && !holder.primaryNav.view.layer.presentationLayer &&
          fabs(outInfo->width_pt - self.window.bounds.size.width) < 0.5))) {
         UISplitViewController *split = holder.splitVC;

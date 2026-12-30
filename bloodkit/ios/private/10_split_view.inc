@@ -3,6 +3,45 @@
 // Hosted Two-Column UISplitViewController (Open iPhone Duo / iPad)
 // ----------------------------------------------------------------------------
 
+/// What `bk_ios_split_set_secondary_zoom` said last, in points of the window. The next sync of the split view takes it.
+static struct { uint64_t handle; uint32_t sourceId; CGRect rect; CGFloat cornerRadius; } bk_split_zoom;
+
+/// The part of a page beside the sidebar. The page itself goes on below the sidebar, and a zoom that lines up with all of it goes
+/// sideways by the width of the sidebar.
+static CGRect bk_split_beside_sidebar(UIViewController *page) {
+    UIView *view = page.viewIfLoaded;
+    if (!view.window) return CGRectNull;
+    UIEdgeInsets safe = view.safeAreaInsets, screen = view.window.safeAreaInsets;
+    CGFloat left = fmax(0.0, safe.left - screen.left), right = fmax(0.0, safe.right - screen.right);
+    if (left + right < 1.0 || left + right >= view.bounds.size.width) return CGRectNull;
+    return UIEdgeInsetsInsetRect(view.bounds, UIEdgeInsetsMake(0.0, left, 0.0, right));
+}
+
+/// Where the page on top of the second column zooms out of, on the page below it. Nil if that can't be seen, or lies in the list
+/// of the first column: UIKit moves the whole page that it zooms out of, and the list would jump while it is being used.
+- (BKIOSZoomHandle *)splitZoomFrom:(UIViewController *)below holder:(BKIOSSplitHolder *)holder {
+    if (bk_split_zoom.handle != self.canvasView.bkHandle || CGRectIsEmpty(bk_split_zoom.rect)) return nil;
+    BkIOSSplitLayout panes;
+    [self fillIOSSplitLayout:&panes];
+    CGFloat w = self.canvasView.bounds.size.width;
+    BOOL rtl = holder.splitVC.view.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    CGFloat primaryX = rtl ? w - panes.primary_w : 0.0, secondaryX = rtl ? 0.0 : w - panes.secondary_w;
+    CGFloat mid = CGRectGetMidX(bk_split_zoom.rect);
+    if (panes.primary_visible && mid >= primaryX && mid < primaryX + panes.primary_w) return nil;
+    BKIOSCanvasView *canvas = [below isKindOfClass:BKIOSNavPageViewController.class] ? ((BKIOSNavPageViewController *)below).bkSurfaceCanvas : nil;
+    if (!canvas.window) return nil;
+    BKIOSZoomHandle *zh = [BKIOSZoomHandle new];
+    zh.sourceCanvas = canvas;
+    zh.sourceId = bk_split_zoom.sourceId;
+    zh.liveRect = zh.lastCfgRect = CGRectOffset(bk_split_zoom.rect, -secondaryX, 0.0);
+    zh.cornerRadius = fmax(0.0, bk_split_zoom.cornerRadius);
+    zh.sourceVisible = YES;
+    zh.alignRect = bk_split_beside_sidebar(below);
+    zh.hasAlignRect = !CGRectIsNull(zh.alignRect);
+    zh.dimmingAlpha = -1.0f;
+    return zh;
+}
+
 - (void)syncSplitColumnNav:(UINavigationController *)colNav
                     holder:(BKIOSSplitHolder *)holder
                     column:(uint32_t)col
@@ -70,6 +109,20 @@
                                  strings:strings stringsLen:stringsLen
                        anyExplicitSearch:anyExplicitSearch isFirstLevel:(i == 0)];
     }
+    BOOL pushedOn = col == BK_ISPLIT_COL_SECONDARY && levelCount > 1;
+    if (pushedOn && shared == levelCount && curVCs[levelCount - 1].bkZoomHandle.sourceCanvas) {
+        // The page can be pulled down at any time, and goes back to where its row is by then
+        BKIOSZoomHandle *known = curVCs[levelCount - 1].bkZoomHandle, *now = [self splitZoomFrom:curVCs[levelCount - 2] holder:holder];
+        if (now && now.sourceCanvas == known.sourceCanvas) {
+            [known.sourceCanvas syncZoomHandle:known sourceId:now.sourceId rect:now.liveRect cornerRadius:now.cornerRadius
+                                      hasAlign:now.hasAlignRect alignRect:now.alignRect dismissDisabled:NO];
+        }
+        // The sidebar may have come or gone since the push
+        if (!colNav.transitionCoordinator) {
+            known.alignRect = bk_split_beside_sidebar(curVCs[levelCount - 1]);
+            known.hasAlignRect = !CGRectIsNull(known.alignRect);
+        }
+    }
 
     // While collapsed and UIKit has pushed secondaryNav onto primaryNav, don't mutate primaryNav's stack.
     // UIKit adds a page to a column that itself slides only when the slide is over.
@@ -92,6 +145,7 @@
             if (colNav.view.bounds.size.width > 1.0 && colNav.view.bounds.size.height > 1.0) {
                 pvc.view.frame = colNav.view.bounds;
             }
+            if (pushedOn && i == levelCount - 1) pvc.bkZoomHandle = [self splitZoomFrom:nextVCs.lastObject holder:holder];
             [nextVCs addObject:pvc];
         }
         uint32_t targetDepth = (uint32_t)(levelCount - 1);
@@ -130,6 +184,15 @@
                 s.suppressPopEvent = YES;
                 bk_own(n).bkAppDepth = targetDepth;
                 if (pushVCs.count == n.viewControllers.count + 1) {
+#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000
+                    if (@available(iOS 18.0, *)) {
+                        BKIOSZoomHandle *zoom = [topPush isKindOfClass:BKIOSNavPageViewController.class] ? ((BKIOSNavPageViewController *)topPush).bkZoomHandle : nil;
+                        if (zoom.sourceCanvas.window) {
+                            [zoom.sourceCanvas registerOutgoingZoom:zoom];
+                            topPush.preferredTransition = [zoom.sourceCanvas makeZoomTransitionForHandle:zoom];
+                        }
+                    }
+#endif
                     [n pushViewController:topPush animated:anim];
                 } else {
                     [n setViewControllers:pushVCs animated:NO]; // see the same in syncWithConfig
@@ -714,6 +777,11 @@
 
 void bk_ios_split_set_secondary_zoom(uint64_t handle, const uint8_t *source_id, size_t source_len,
                                      float x, float y, float w, float h, float corner_radius) {
-    (void)handle; (void)source_id; (void)source_len;
-    (void)x; (void)y; (void)w; (void)h; (void)corner_radius;
+    // The same number as `fnv1a_u32` gives, by which a row says where it is while its page is open
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < source_len; i++) hash = (hash ^ source_id[i]) * 16777619u;
+    bk_split_zoom.handle = handle;
+    bk_split_zoom.sourceId = source_len ? hash : 0u;
+    bk_split_zoom.rect = source_len && w > 0.5f && h > 0.5f ? CGRectMake(x, y, w, h) : CGRectZero;
+    bk_split_zoom.cornerRadius = corner_radius;
 }
