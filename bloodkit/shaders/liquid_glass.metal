@@ -85,13 +85,18 @@ struct ScrollEdgePocketUniforms {
     float2 resolution;
     float2 uvScale;
     float2 boundsX;             // [minX, maxX] in px for content column
-    float cutoffPt;             // PocketMask step-edge Y in pt (~barHeight * 0.72)
+    float cutoffPt;             // PocketMask step edge in pt: a Y at the top (~barHeight * 0.72) and bottom, an X at the sides
     float maskSigmaPt;          // PocketMask Gaussian blur radius in pt (20.0, exact AppKit)
     float backingScale;
     float intensity;            // 0..1 scroll engagement
     float isLightMode;
-    float pad0;
+    float edge;                 // 0 = top, 1 = bottom, 2 = left, 3 = right, 4 = halo around `area`
     float4 tintColor;           // LuminanceAdjustment tint RGB + base scrim alpha
+    float4 area;                // x, y, w, h in pt: the band of a side or bottom pocket, or the glass of a halo
+    float radiusPt;             // corner radius of a halo's glass
+    float pad0;
+    float pad1;
+    float pad2;
 };
 
 struct BackdropUniforms {
@@ -929,55 +934,75 @@ inline float approxErfc(float x) {
     return x >= 0.0 ? erfcPos : (2.0 - erfcPos);
 }
 
-// macOS 26/27 AppKit NSScrollPocket soft top scroll-edge blur composite:
+// How far `pt` is from the step edge of the pocket, positive on the side of the content.
+inline float pocketDistance(float2 pt, constant ScrollEdgePocketUniforms& u) {
+    if (u.edge < 0.5) return pt.y - u.cutoffPt;
+    if (u.edge < 1.5) return u.cutoffPt - pt.y;
+    if (u.edge < 2.5) return pt.x - u.cutoffPt;
+    if (u.edge < 3.5) return u.cutoffPt - pt.x;
+    float2 halfSize = u.area.zw * 0.5;
+    return sdContinuousRect(pt - (u.area.xy + halfSize), halfSize, min(u.radiusPt, min(halfSize.x, halfSize.y))).x;
+}
+
+// The most of its tint a pocket lays over the content. The blur does the rest, so what scrolls below stays alive.
+constant float kPocketScrim = 0.28;
+// The smallest mip a pocket reads. `ctx_add_scroll_pocket_edge` asks for four, and what lies below them is whatever was there last.
+constant float kPocketLod = 3.0;
+
+// macOS 26/27 AppKit NSScrollPocket soft scroll-edge blur composite, at any edge or around floating glass:
 // 1. PocketMask: analytical erfc Gaussian falloff (sigma = 20pt)
-// 2. PocketBlur: PortalView colorMatrix alpha remap (1.25 * mask - 0.25) over optical blur
-// 3. LuminanceAdjustment: adaptive dark/light surface tint masked by PocketMask + IGN micro-dither
+// 2. PocketBlur: progressive. The mask picks the mip, from the content as it is to the full blur
+// 3. LuminanceAdjustment: a light tint, and more of it where the content is too bright or dark for what stands on it,
+//    masked by PocketMask + IGN micro-dither
+// It gives the finished pixel, premultiplied and with its alpha, and is drawn without blending: a page that AppKit draws the
+// ground of is clear where it is empty, and has to stay so. Every pocket is in it, so where two meet there is no seam.
 fragment float4 scrollEdgePocketFragment(
     FullscreenOut in [[stage_in]],
     texture2d<float> glassMipTex [[texture(0)]],
     texture2d<float> sceneTex [[texture(1)]],
-    constant ScrollEdgePocketUniforms& u [[buffer(0)]]
+    constant ScrollEdgePocketUniforms* pockets [[buffer(0)]],
+    constant uint& pocketCount [[buffer(1)]]
 ) {
-    (void)sceneTex;
-    float2 px = in.uv * u.resolution;
-    if (px.x < u.boundsX.x || px.x > u.boundsX.y) {
-        discard_fragment();
-    }
-    float yPt = px.y / max(u.backingScale, 1.0);
-    float z = (yPt - u.cutoffPt) / (1.41421356 * max(u.maskSigmaPt, 1.0));
-    float pocketMask = 0.5 * approxErfc(z);
-    if (pocketMask <= 0.002) {
-        discard_fragment();
-    }
-
-    // PortalView colorMatrix alpha remap: a' = clamp(1.25 * a - 0.25, 0, 1)
-    float blurAlpha = clamp(1.25 * pocketMask - 0.25, 0.0, 1.0) * u.intensity;
-
     constexpr sampler sMip(address::clamp_to_edge, filter::linear, mip_filter::linear);
+    constexpr sampler sScene(address::clamp_to_edge, filter::linear);
+    float2 px = in.uv * pockets[0].resolution;
     float2 ht = 0.5 / float2(max(1u, glassMipTex.get_width()), max(1u, glassMipTex.get_height()));
-    float2 uv = clamp(in.uv * u.uvScale, ht, max(u.uvScale - ht, ht));
-    float3 blur8 = glassMipTex.sample(sMip, uv, level(1.8)).rgb;
-    float3 blur20 = glassMipTex.sample(sMip, uv, level(2.8)).rgb;
-    float3 blurredRGB = mix(blur8, blur20, 0.35 * blurAlpha);
+    float2 uv = clamp(in.uv * pockets[0].uvScale, ht, max(pockets[0].uvScale - ht, ht));
+    float4 color = sceneTex.sample(sScene, in.uv * pockets[0].uvScale);
+    bool touched = false;
 
-    // Smooth ambient luminance adaptation (LuminanceAdjustment)
-    float luma = dot(blur20, float3(0.2126, 0.7152, 0.0722));
-    float adaptiveBoost = u.isLightMode > 0.5
-        ? smoothstep(0.68, 0.15, luma) * 0.22
-        : smoothstep(0.32, 0.85, luma) * 0.24;
-    float scrimAlpha = clamp(u.tintColor.a + adaptiveBoost, 0.0, 0.88) * pocketMask * u.intensity;
+    for (uint i = 0; i < min(pocketCount, 4u); i++) {
+        constant ScrollEdgePocketUniforms& u = pockets[i];
+        if (u.edge < 1.5 && (px.x < u.boundsX.x || px.x > u.boundsX.y)) continue;
+        float z = pocketDistance(px / max(u.backingScale, 1.0), u) / (1.41421356 * max(u.maskSigmaPt, 1.0));
+        float pocketMask = 0.5 * approxErfc(z);
+        if (pocketMask <= 0.002) continue;
+        touched = true;
 
-    float outAlpha = scrimAlpha + blurAlpha * (1.0 - scrimAlpha);
-    if (outAlpha <= 0.002) {
-        discard_fragment();
+        // Where the blur begins it is still sharp, so it can cover the content early and never shows it twice
+        float blurAlpha = smoothstep(0.004, 0.3, pocketMask) * u.intensity;
+        float lod = kPocketLod * smoothstep(0.0, 1.0, pocketMask);
+        float4 blurred = glassMipTex.sample(sMip, uv, level(lod));
+
+        // Smooth ambient luminance adaptation (LuminanceAdjustment). What is clear is as bright as the page behind it
+        const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
+        float4 around = glassMipTex.sample(sMip, uv, level(2.8));
+        float luma = dot(around.rgb + (1.0 - saturate(around.a)) * u.tintColor.rgb, kLuma);
+        float adaptiveBoost = u.isLightMode > 0.5
+            ? smoothstep(0.68, 0.15, luma) * 0.22
+            : smoothstep(0.32, 0.85, luma) * 0.24;
+        // Only content is tinted: the page's own ground, drawn by the system, would show the edge of the pocket
+        float scrimAlpha = (min(u.tintColor.a, kPocketScrim) + adaptiveBoost) * pocketMask * u.intensity * saturate(blurred.a);
+
+        color = mix(mix(color, blurred, blurAlpha), float4(u.tintColor.rgb, 1.0), scrimAlpha);
     }
-    float3 outRGB = (scrimAlpha * u.tintColor.rgb + (1.0 - scrimAlpha) * blurAlpha * blurredRGB) / max(outAlpha, 1e-4);
+    if (!touched) discard_fragment();
 
-    // Interleaved gradient noise micro-dither prevents 8-bit banding across the 84pt Gaussian feather
-    float ign = fract(52.9829189 * fract(dot(px, float2(0.06711056, 0.00583715))));
-    outRGB = saturate(outRGB + (ign - 0.5) / 255.0);
-    return float4(outRGB, saturate(outAlpha));
+    // Interleaved gradient noise micro-dither prevents 8-bit banding across the 84pt Gaussian feather, of the alpha as well.
+    // It is less than a step, so what is clear stays clear.
+    float noise = (fract(52.9829189 * fract(dot(px, float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    float alpha = saturate(color.a + noise);
+    return float4(clamp(color.rgb + noise, 0.0, alpha), alpha);
 }
 
 fragment float4 liveCutoutFragment(
