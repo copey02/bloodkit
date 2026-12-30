@@ -12,7 +12,7 @@ import tempfile
 ALIASES = dict(app="App", p="Page", d="Destination", c="Collection", r="Row",
                f="Form", s="Section", sh="Sheet", fx="Effects", m="Menu", st="UiStackScope")
 OWNERS = list(ALIASES.values()) + """
-ButtonRow Accessory Cover GridItem CanvasScope NowPlaying NowMenu MenuBarScope
+ButtonRow PageHeader Accessory Cover GridItem CanvasScope NowPlaying NowMenu MenuBarScope
 NavPath SelectionSet Worker
 UiTestHarness UiSim UiMockEnv UiAuditReport UiAuditFinding UiAuditProfile UiSimTimer
 UiScene NetRule UiNetDeadline UiFrameOutcome UiAdvanceOutcome UiChaosWindow UiChaosSession

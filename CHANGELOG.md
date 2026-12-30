@@ -43,6 +43,9 @@ List only what is merged on main. Take the entry from the pull request's title.
 - 2026-12-29: Add the `custom-canvas-view` recipe, a player that draws its own page, and say in the guides that the built-in
   views are optional (#85).
 - 2026-12-29: Leave the Mac's inspector open or closed as the person left it, on every destination, with `d.keep_detail` (#85).
+- 2026-12-29: Open a page about one thing, such as an album, with `p.header` and `d.header`: a picture, a title, two lines and
+  native buttons on the page itself, beside each other where there is room and centred on a phone. The bar takes the title
+  over once it has scrolled away (#86).
 - 2026-12-29: Add the `bloodkit-design` skill, which helps coding agents choose structure and controls for a screen and adapt it to
   iPhone Duo (#87).
 
