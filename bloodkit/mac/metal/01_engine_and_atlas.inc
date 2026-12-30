@@ -601,50 +601,43 @@ static NSFontWeight bk_ns_weight(uint32_t w) {
 
 static void bk_atlas_invalidate_lines(BkAtlas *atlas);
 
-static CTFontRef bk_create_system_ctfont(float size_pt, uint32_t weight, uint32_t mono) {
+// The bits of a text style that choose its font: FONT_MONO, FONT_TABULAR and FONT_ITALIC in scene.blood. BK_TEXT_RTL is the
+// paragraph's. They go together in any way.
+enum { BK_FONT_MONO = 1u, BK_FONT_TABULAR = 2u, BK_FONT_ITALIC = 4u };
+
+/// The bits that make a difference. SF Mono's digits are all as wide as each other already, so tabular ones are the same font.
+static uint32_t bk_font_style(uint32_t style) {
+    style &= BK_FONT_MONO | BK_FONT_TABULAR | BK_FONT_ITALIC;
+    return (style & BK_FONT_MONO) ? style & ~(uint32_t)BK_FONT_TABULAR : style;
+}
+
+static CTFontRef bk_create_system_ctfont(float size_pt, uint32_t weight, uint32_t style) {
+    style = bk_font_style(style);
 #if TARGET_OS_IPHONE
-    UIFontWeight uw = bk_ui_weight(weight);
-    UIFont *uiFont = nil;
-    if (mono == 1u) {
-        uiFont = [UIFont monospacedSystemFontOfSize:size_pt weight:uw];
-    } else if (mono == 2u) {
-        uiFont = [UIFont monospacedDigitSystemFontOfSize:size_pt weight:uw];
-    } else if (mono == 3u) {
-        UIFont *base = [UIFont systemFontOfSize:size_pt weight:uw];
-        uiFont = base;
-        if (base) {
-            UIFontDescriptorSymbolicTraits traits = base.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic;
-            UIFontDescriptor *desc = [base.fontDescriptor fontDescriptorWithSymbolicTraits:traits];
-            UIFont *slanted = desc ? [UIFont fontWithDescriptor:desc size:size_pt] : nil;
-            if (slanted) uiFont = slanted;
-        }
-    } else {
-        uiFont = [UIFont systemFontOfSize:size_pt weight:uw];
-    }
-    CTFontRef ct = (__bridge CTFontRef)uiFont;
+    UIFontWeight w = bk_ui_weight(weight);
+    UIFont *base = (style & BK_FONT_MONO) ? [UIFont monospacedSystemFontOfSize:size_pt weight:w] : [UIFont systemFontOfSize:size_pt weight:w];
 #else
-    NSFontWeight nw = bk_ns_weight(weight);
-    NSFont *nsFont = nil;
-    if (mono == 1u) {
-        nsFont = [NSFont monospacedSystemFontOfSize:size_pt weight:nw];
-    } else if (mono == 2u) {
-        nsFont = [NSFont monospacedDigitSystemFontOfSize:size_pt weight:nw];
-    } else if (mono == 3u) {
-        NSFont *base = [NSFont systemFontOfSize:size_pt weight:nw];
-        nsFont = base;
-        if (base) {
-            NSFontDescriptorSymbolicTraits traits = base.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic;
-            NSFontDescriptor *desc = [base.fontDescriptor fontDescriptorWithSymbolicTraits:traits];
-            NSFont *slanted = desc ? [NSFont fontWithDescriptor:desc size:size_pt] : nil;
-            if (slanted) nsFont = slanted;
-        }
-    } else {
-        nsFont = [NSFont systemFontOfSize:size_pt weight:nw];
-    }
-    CTFontRef ct = (__bridge CTFontRef)nsFont;
+    NSFontWeight w = bk_ns_weight(weight);
+    NSFont *base = (style & BK_FONT_MONO) ? [NSFont monospacedSystemFontOfSize:size_pt weight:w] : [NSFont systemFontOfSize:size_pt weight:w];
 #endif
-    CFRetain(ct);
-    return ct;
+    CTFontRef font = (CTFontRef)CFBridgingRetain(base);
+    if (style & BK_FONT_ITALIC) {
+        // A descriptor with the italic trait would turn SF Mono Medium into Regular. This keeps the weight.
+        CTFontRef slanted = CTFontCreateCopyWithSymbolicTraits(font, size_pt, NULL, kCTFontItalicTrait, kCTFontItalicTrait);
+        if (slanted) { CFRelease(font); font = slanted; }
+    }
+    if (style & BK_FONT_TABULAR) {
+        // The digits of the same font, so that its letters, weight and slant stay as they are
+        NSDictionary *digits = @{ (__bridge id)kCTFontFeatureSettingsAttribute: @[ @{
+            (__bridge id)kCTFontFeatureTypeIdentifierKey: @(kNumberSpacingType),
+            (__bridge id)kCTFontFeatureSelectorIdentifierKey: @(kMonospacedNumbersSelector),
+        } ] };
+        CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)digits);
+        CTFontRef even = CTFontCreateCopyWithAttributes(font, size_pt, NULL, desc);
+        CFRelease(desc);
+        if (even) { CFRelease(font); font = even; }
+    }
+    return font;
 }
 
 static void bk_atlas_clear_ctlines(BkAtlas *atlas) {
@@ -669,7 +662,7 @@ static void bk_atlas_clear_ctlines(BkAtlas *atlas) {
 
 static BkFontEntry *bk_atlas_get_font(BkAtlas *atlas, float size_pt, uint32_t weight, uint32_t mono) {
     uint32_t qsz = (uint32_t)lroundf(size_pt * 4.0f);
-    uint64_t key = ((uint64_t)qsz << 16) | ((uint64_t)(weight & 0x3FF) << 4) | (uint64_t)(mono & 0xFu);
+    uint64_t key = ((uint64_t)qsz << 16) | ((uint64_t)(weight & 0x3FF) << 4) | (uint64_t)bk_font_style(mono);
     int freeIdx = -1;
     int lruIdx = 0;
     uint64_t lruTick = UINT64_MAX;
@@ -705,6 +698,7 @@ static BkFontEntry *bk_atlas_get_font(BkAtlas *atlas, float size_pt, uint32_t we
         // rather than CTFontRef addresses, so evicting a font does not invalidate existing lines or glyphs.
     }
     CTFontRef ct = bk_create_system_ctfont(size_pt, weight, mono);
+    // No kCTKernAttributeName: CoreText already sets San Francisco with Apple's tracking for its size, as AppKit and UIKit do
     const void *attrKeys[1] = { kCTFontAttributeName };
     const void *attrVals[1] = { ct };
     e->ct_attrs = CFDictionaryCreate(kCFAllocatorDefault, attrKeys, attrVals, 1,
@@ -719,6 +713,9 @@ static BkFontEntry *bk_atlas_get_font(BkAtlas *atlas, float size_pt, uint32_t we
     e->leading = (float)CTFontGetLeading(ct);
     return e;
 }
+
+/// How high a line of the font is, as CoreText and TextKit have it.
+static float bk_font_line_height(const BkFontEntry *fe) { return fe->ascent + fe->descent + fe->leading; }
 
 static void bk_atlas_invalidate_lines(BkAtlas *atlas) {
     atlas->atlas_epoch++;

@@ -185,6 +185,111 @@ pub fn spring_at(omega0: f64, zeta: f64, p0: f64, v0: f64, target: f64, t: f64) 
     (target + d, dv)
 }
 
+/// How far something travels that is let go at `v` units per second and slows down by `rate` each millisecond.
+/// UIKit's own rates are 0.998 for a page and 0.99 for something that stops sooner.
+pub fn project(v: f64, rate: f64) -> f64 {
+    (v / 1000.0) * rate / (1.0 - rate)
+}
+
+// ----------------------------------------------------------------------------
+// Live Spring: a value on its way, worked out from the clock
+// ----------------------------------------------------------------------------
+
+/// A spring whose place depends only on the time, not on how many frames came before. A late frame lands where it should,
+/// and two draws of one frame get the same value. Send it somewhere else at any moment with `retarget`: it goes on from where
+/// it is, at the speed it has. When `active` is false it has arrived, and nothing needs another frame.
+///
+/// Use units that count on screen, such as points, or percent for an opacity: it has arrived within 0.05 of its target.
+@derive(Copy)
+pub struct LiveSpring {
+    pub id: u64
+    /// Where it is. Draw this one, never `target`
+    pub value: f64
+    /// Units per second
+    pub velocity: f64
+    pub from_value: f64
+    pub from_velocity: f64
+    pub target: f64
+    pub omega: f64
+    pub zeta: f64
+    pub t0: f64
+    /// How far it had to go when it set out
+    pub span0: f64
+    pub active: bool
+    pub reduce_motion: bool
+}
+
+/// At rest at `initial`. `response` and `damping_fraction` are those of SwiftUI: seconds, and 1 for no bounce.
+pub fn LiveSpring.new(initial: f64, response: f64, damping_fraction: f64) -> LiveSpring {
+    LiveSpring {
+        id: 0u64, value: initial, velocity: 0.0, from_value: initial, from_velocity: 0.0, target: initial,
+        omega: live_spring_omega(response), zeta: damping_fraction, t0: 0.0, span0: 0.0, active: false, reduce_motion: false,
+    }
+}
+
+priv fn live_spring_omega(response: f64) -> f64 { (2.0 * PI_F64) / (if response < 0.05 { 0.05 } else { response }) }
+
+/// Another feel from `now_s` on. What is on its way keeps its place and its speed.
+pub fn LiveSpring.set_params(mut s: LiveSpring, response: f64, damping_fraction: f64, now_s: f64) {
+    let omega = live_spring_omega(response)
+    if s.omega == omega && s.zeta == damping_fraction { return }
+    let _ = s.sample(now_s)
+    s.omega = omega
+    s.zeta = damping_fraction
+    if s.active { s.set_out(now_s) }
+}
+
+/// Where it is at `now_s`. Once it is as good as there it stops exactly on its target.
+pub fn LiveSpring.sample(mut s: LiveSpring, now_s: f64) -> f64 {
+    if !s.active { return s.value }
+    let t: f64 = if now_s > s.t0 { now_s - s.t0 } else { 0.0 }
+    let (value, velocity) = spring_at(s.omega, s.zeta, s.from_value, s.from_velocity, s.target, t)
+    s.value = value
+    s.velocity = velocity
+    if t >= 4.0 || ((s.target - value).abs() <= s.tolerance() && velocity.abs() <= 0.5) { s.snap(s.target) }
+    s.value
+}
+
+/// How near counts as there.
+pub fn LiveSpring.tolerance(s: LiveSpring) -> f64 { 0.05 + 0.0005 * s.span0 }
+
+/// Sends it to `target`, from where it is and at the speed it has. With `reduce_motion` it is there at once.
+pub fn LiveSpring.retarget(mut s: LiveSpring, target: f64, now_s: f64) {
+    if s.target == target && (s.active || s.value == target) { return }
+    let _ = s.sample(now_s)
+    s.target = target
+    s.set_out(now_s)
+}
+
+/// The same for what a finger or the wheel let go at `velocity`.
+pub fn LiveSpring.release(mut s: LiveSpring, target: f64, velocity: f64, now_s: f64) {
+    let _ = s.sample(now_s)
+    s.target = target
+    s.velocity = velocity
+    s.set_out(now_s)
+}
+
+priv fn LiveSpring.set_out(mut s: LiveSpring, now_s: f64) {
+    if s.reduce_motion { s.snap(s.target); return }
+    s.from_value = s.value
+    s.from_velocity = s.velocity
+    s.t0 = now_s
+    s.span0 = (s.target - s.value).abs()
+    s.active = s.span0 > 0.05 || s.velocity.abs() > 0.5
+    if !s.active { s.snap(s.target) }
+}
+
+/// At rest at `value`, at once.
+pub fn LiveSpring.snap(mut s: LiveSpring, value: f64) {
+    s.value = value
+    s.target = value
+    s.velocity = 0.0
+    s.from_value = value
+    s.from_velocity = 0.0
+    s.span0 = 0.0
+    s.active = false
+}
+
 // ----------------------------------------------------------------------------
 // Central Reduce Motion Resolver Table (single policy for every drawn motion)
 // ----------------------------------------------------------------------------
@@ -222,7 +327,7 @@ pub fn motion_resolve(reduce_motion: bool, kind: u32) -> MotionResolve {
         return MotionResolve { spatial: 1.0, duration_ms: 1800.0, crossfade_ms: 0.0, animate: true }
     }
     if kind == MOTION_KIND_MORPH {
-        return MotionResolve { spatial: 1.0, duration_ms: 360.0, crossfade_ms: 0.0, animate: true }
+        return MotionResolve { spatial: 1.0, duration_ms: 300.0, crossfade_ms: 0.0, animate: true }
     }
     if kind == MOTION_KIND_ENTER_EXIT {
         return MotionResolve { spatial: 1.0, duration_ms: 250.0, crossfade_ms: 0.0, animate: true }

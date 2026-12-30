@@ -1,0 +1,44 @@
+namespace recipe_chat
+
+pub struct Line { pub id: str, pub mine: bool, pub text: str }
+/// `rest` is the part of the answer still to come, and `offer` what the user can choose from.
+pub struct Data { pub lines: Vec<Line>, pub rest: str, pub error: str, pub offer: Vec<str> }
+pub struct Win { pub draft: str, pub find: bloodkit.RichFind, pub finding: bool }
+pub enum Msg { Send, Choose(str), Piece, Stop, Fail(str), Retry, Find }
+
+pub fn init_data() -> Data { Data { lines: Vec.new(), rest: "", error: "", offer: Vec.new() } }
+pub fn init_win() -> Win { Win { draft: "", find: bloodkit.RichFind.new(), finding: false } }
+
+/// An app asks its server here, in `on` with `fx.net_post_json` or in `work`, and sends `.Piece` for each part that comes.
+priv fn answer(mut data: Data, mut fx: bloodkit.Effects<Msg>) {
+    let asked = data.lines[data.lines.len() - 1u64].text.clone()
+    data.rest = "Here is a plan for **${asked}**:\n\n1. Walk along the river\n2. Lunch at the market\n3. The old town at dusk"
+    data.offer = if asked == "Somewhere warmer" { [] } else { ["Somewhere warmer"] }
+    data.error = ""
+    data.lines.push(Line { id: "m${data.lines.len()}", mine: false, text: "" })
+    fx.after("piece", 40u32, .Piece)
+}
+
+priv fn say(mut data: Data, text: str, mut fx: bloodkit.Effects<Msg>) {
+    if text.trim().len() == 0u64 || data.rest.len() > 0u64 { return }
+    data.lines.push(Line { id: "m${data.lines.len()}", mine: true, text: text.trim().clone() })
+    answer(mut data, mut fx)
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Send => { say(mut data, win.draft, mut fx); win.draft = "" },
+        .Choose(text) => say(mut data, text, mut fx),
+        .Piece => if data.rest.len() > 0u64 {
+            let end = bloodkit.ui_grapheme_ceil(data.rest, std.num.min(12u64, data.rest.len()))
+            let last = data.lines.len() - 1u64
+            data.lines[last].text.push(data.rest[0u64..end])
+            data.rest = data.rest[end..data.rest.len()].clone()
+            if data.rest.len() > 0u64 { fx.after("piece", 40u32, .Piece) }
+        },
+        .Stop => { fx.cancel_timer("piece"); data.rest = "" },
+        .Fail(why) => { fx.cancel_timer("piece"); data.rest = ""; data.error = why; let _ = data.lines.pop() ?? return },
+        .Retry => answer(mut data, mut fx),
+        .Find => win.finding = true,
+    }
+}

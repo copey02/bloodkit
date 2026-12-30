@@ -1,0 +1,373 @@
+/// `ui_mac_settings.blood`: the panes of a Settings window and its two columns, what an app says about its windows, the last
+/// word on the toolbar, and BloodKit's own items in the View menu.
+namespace bloodkit
+
+priv struct PanesState {
+    pane: u64 = 0u64
+    general: bool = false
+    account: bool = false
+    drawn: str = ""
+}
+
+priv fn panes_draw(mut app: App<TestDeclMsg>, mut st: PanesState, with_account: bool) {
+    let pane = st.pane
+    st.drawn = ""
+    app.settings_panes("Settings", mut pane) { s =>
+        s.pane("general", "General", "gearshape", 0.0, 0.0) { p =>
+            st.drawn = "${st.drawn}general"
+            p.form { f => f.section("") { s => s.switch("on", "Badges", mut st.general) } }
+        }
+        if with_account {
+            s.pane("account", "Account", "person", 620.0, 320.0) { p =>
+                st.drawn = "${st.drawn}account"
+                p.form { f => f.section("") { s =>
+                    s.switch("on", "Sync", mut st.account)
+                    s.button("out", "Sign Out", .Cancelled)
+                } }
+            }
+        }
+    }
+    st.pane = pane
+}
+
+@tag("vm")
+test "settings panes: only the open one is drawn, and the window takes its title and size" {
+    let st = PanesState {}
+    let app = App.for_test<TestDeclMsg>()
+    panes_draw(mut app, mut st, true)
+    assert(st.drawn == "general" && st.pane == 0u64 && !app.binding_changed)
+    assert(app.plan.has_settings_panes && app.plan.settings_panes.len() == 2u64 && app.plan.settings_pane_idx == 0u64)
+    assert(app.plan.settings_panes[1].title == "Account" && app.plan.settings_panes[1].symbol == "person")
+    assert(app.plan.settings.enabled && app.plan.settings.title == "General")
+    // Nothing was said about the size of this one
+    assert(app.plan.settings.width == 500.0 && app.plan.settings.height > 0.0 && app.plan.settings_panes[0].height == 0.0)
+
+    st.pane = 1u64
+    let app = App.for_test<TestDeclMsg>()
+    panes_draw(mut app, mut st, true)
+    assert(st.drawn == "account" && app.plan.settings.title == "Account" && app.plan.settings_pane_idx == 1u64)
+    assert(app.plan.settings.width == 620.0 && app.plan.settings.height == 320.0)
+}
+
+@tag("vm")
+test "settings panes: a click opens one, once, and the last one stands in for one that is gone" {
+    let st = PanesState {}
+    let inp = UiFrameInputs.empty()
+    inp.settings_pane_clicked = 1i64
+    let app = App.new<TestDeclMsg>(move inp)
+    panes_draw(mut app, mut st, true)
+    assert(st.pane == 1u64 && app.binding_changed && st.drawn == "account")
+
+    // `draw` runs again for the change, with the click used up
+    st.pane = 0u64
+    let used = UiFrameInputs.empty()
+    used.settings_pane_clicked = 1i64
+    used.consumed = true
+    let app = App.new<TestDeclMsg>(move used)
+    panes_draw(mut app, mut st, true)
+    assert(st.pane == 0u64 && !app.binding_changed)
+
+    // A click on the open one changes nothing
+    let same = UiFrameInputs.empty()
+    same.settings_pane_clicked = 0i64
+    let app = App.new<TestDeclMsg>(move same)
+    panes_draw(mut app, mut st, true)
+    assert(st.pane == 0u64 && !app.binding_changed)
+
+    st.pane = 7u64
+    let app = App.for_test<TestDeclMsg>()
+    panes_draw(mut app, mut st, false)
+    assert(st.pane == 0u64 && app.binding_changed && app.plan.settings_pane_idx == 0u64 && app.plan.settings.title == "General")
+
+    // No panes, no Settings window
+    let none = 0u64
+    let app = App.for_test<TestDeclMsg>()
+    app.settings_panes("Settings", mut none) { s => let _ = s.panes.len() }
+    assert(!app.plan.settings.enabled && !app.plan.has_settings_panes && none == 0u64)
+}
+
+@tag("vm")
+test "settings panes: two of them can use an id twice, and their buttons send" {
+    let st = PanesState {}
+    // As in an app that runs. Inputs made by hand name no pane, and controls then keep their bare ids
+    let live = UiFrameInputs.empty()
+    live.pane = "window"
+    let app = App.new<TestDeclMsg>(live.clone())
+    panes_draw(mut app, mut st, true)
+    let general = app.plan.settings.page.form_sections[0].controls[0].id.clone()
+    st.pane = 1u64
+    let app = App.new<TestDeclMsg>(move live)
+    panes_draw(mut app, mut st, true)
+    assert(app.plan.settings.page.form_sections[0].controls[0].id != general)
+
+    let inp = UiFrameInputs.empty()
+    inp.clicked_id = "out"
+    let app = App.new<TestDeclMsg>(move inp)
+    panes_draw(mut app, mut st, true)
+    assert(app.emitted.len() == 1u64 && app.emitted[0] is .Cancelled)
+    assert(!st.account && !st.general)
+
+    // `app.settings_window` is a window without panes
+    let app = App.for_test<TestDeclMsg>()
+    app.settings_window("Options", 480.0, 300.0) { p => p.form { f => f.section("") { s => s.value("A", "B") } } }
+    assert(app.plan.settings.enabled && !app.plan.has_settings_panes && app.plan.settings.title == "Options")
+}
+
+@tag("vm")
+test "what an app says about its windows is in the plan, and counts as a change" {
+    let app = App.for_test<TestDeclMsg>()
+    app.page("p", "P") { p => p.empty_state("tray", "Empty", "", "Add", .NewItem) }
+    let hashes: Set<u64> = Set.new()
+    assert(hashes.insert(plan_snapshot(app.plan).hash))
+    assert(!app.plan.window_tabs && !app.plan.toolbar_customizable && app.plan.document_path == "" && app.plan.window_subtitle == "")
+    app.document("/tmp/notes.txt", false)
+    assert(hashes.insert(plan_snapshot(app.plan).hash) && !app.plan.document_edited)
+    app.document("/tmp/notes.txt", true)
+    assert(hashes.insert(plan_snapshot(app.plan).hash) && app.plan.document_edited)
+    app.window_tabs(true)
+    assert(app.plan.window_tabs)
+    app.toolbar_customizable(true)
+    assert(app.plan.toolbar_customizable)
+    app.window_subtitle("3 notes")
+    assert(app.plan.window_subtitle == "3 notes")
+}
+
+@tag("vm")
+test "an alternate item stands for the item above it, and sends its own message" {
+    let app = App.for_test<TestDeclMsg>()
+    app.menu("File") { m =>
+        m.item("Close", "w", MOD_CMD, true, .Cancelled)
+        m.alternate_item("Close All", "", 0u32, true, .Saved)
+    }
+    let items = app.plan.menus[0].items.clone()
+    assert(items.len() == 2u64 && !items[0].is_alternate && items[1].is_alternate && items[1].title == "Close All")
+
+    let inp = UiFrameInputs.empty()
+    inp.menu_action_id = items[1].menu_id
+    let app = App.new<TestDeclMsg>(move inp)
+    app.menu("File") { m =>
+        m.item("Close", "w", MOD_CMD, true, .Cancelled)
+        m.alternate_item("Close All", "", 0u32, true, .Saved)
+    }
+    assert(app.emitted.len() == 1u64 && app.emitted[0] is .Saved)
+}
+
+@tag("vm")
+test "a sheet's button is red only when it is asked for" {
+    let app = App.for_test<TestDeclMsg>()
+    app.sheet("s", "Delete “Notes”?") { sh =>
+        sh.confirm_title("Delete")
+        sh.confirm_destructive("trash", false, .Deleted("n"))
+        sh.cancel(.Cancelled)
+    }
+    assert(app.plan.sheet.confirm_destructive && app.plan.sheet.has_confirm && !app.plan.sheet.confirm_enabled)
+    let app = App.for_test<TestDeclMsg>()
+    app.sheet("s", "New Note") { sh => sh.confirm("checkmark", true, .Saved) }
+    assert(!app.plan.sheet.confirm_destructive && app.plan.sheet.has_confirm)
+}
+
+priv fn chrome_app(platform_tabs: bool, title: str) -> App<TestDeclMsg> {
+    let inp = UiFrameInputs.empty()
+    inp.platform = PLATFORM_MACOS
+    let app = App.new<TestDeclMsg>(move inp)
+    app.title("The App")
+    let tab = 1u64
+    let query = ""
+    app.destination("notes", "Notes", "note") { d =>
+        d.title(title)
+        if platform_tabs { d.root.tabs("kind", ["doc", "photo"], ["Text", "Photos"], mut tab) }
+        d.root.search(mut query, "Search")
+        d.root.toolbar_button("trash", "Delete", "trash", .Destructive, .Cancelled)
+        d.root.toolbar_button("share", "Share", "square.and.arrow.up", .Plain, .Saved)
+        d.root.toolbar_button("new", "New", "plus", .Primary, .NewItem)
+        d.form { f => f.section("") { s => s.value("A", "B") } }
+        d.detail("info", "Info") { p => p.form { f => f.section("") { s => s.value("Words", "120") } } }
+    }
+    app.destination("other", "Other", "star") { d => d.form { f => f.section("") { s => s.value("A", "B") } } }
+    app
+}
+
+/// The toolbar of the first page and its inspector, as `ui_render_mac` puts it together.
+priv fn chrome_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan) -> MacToolbarBuilder needs { BkHost } {
+    let tb = mac_toolbar_begin(ctx, plan.app_title, "")
+    ui_mac_page_toolbar(mut rt, ctx, mut tb, plan.destinations[0].root_page, false, Color.clear())
+    mac_toolbar_inspector_separator(mut tb)
+    mac_toolbar_toggle_inspector(mut tb)
+    ui_mac_finish_toolbar(mut rt, ctx, mut tb, plan)
+    tb
+}
+
+@tag("metal")
+test "toolbar: tabs in the middle, search last over the page, and the overflow menu takes the plain buttons first" {
+    provide { BkHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Chrome", 1000.0, 600.0))
+        let ctx = RenderContext.new(win.handle)
+        let rt = UiWindowRuntime.new("Chrome", "dev.bloodkit.test.chrome")
+        ctx_begin_frame(mut ctx, win.handle, 1000.0, 600.0, 2.0, true, 0.0, win.prefs)
+
+        let app = chrome_app(true, "All Notes")
+        let tb = chrome_toolbar(mut rt, ctx, app.plan)
+        let kinds: Vec<u32> = Vec.new()
+        for it in tb.items { kinds.push(it.kind) }
+        assert(kinds == [MTB_ITEM_SEGMENTED, MTB_ITEM_FLEX_SPACE, MTB_ITEM_BUTTON, MTB_ITEM_BUTTON, MTB_ITEM_BUTTON, MTB_ITEM_SEARCH, MTB_ITEM_INSPECTOR_TRACK, MTB_ITEM_TOGGLE_INSPECTOR])
+        assert(tb.fb_items.len() == tb.items.len() && tb.fb_items[5].kind == MTB_ITEM_SEARCH && tb.fb_items[0].centered)
+        assert((tb.items[0].flags & MTB_IFLAG_CENTERED) != 0u32)
+        let first = MTB_IFLAG_HIGH_PRIORITY
+        assert((tb.items[0].flags & first) != 0u32 && (tb.items[4].flags & first) != 0u32 && (tb.items[5].flags & first) != 0u32)
+        assert((tb.items[2].flags & first) == 0u32 && (tb.items[3].flags & first) == 0u32)
+        // Red, and only that one
+        assert((tb.items[2].flags & MTB_IFLAG_DESTRUCTIVE) != 0u32)
+        assert((tb.items[3].flags & MTB_IFLAG_DESTRUCTIVE) == 0u32 && (tb.items[4].flags & MTB_IFLAG_DESTRUCTIVE) == 0u32)
+        // The page's title, and nothing people can change unless the app says so
+        assert(tb.title == "All Notes" && (tb.flags & (MTB_CUSTOMIZABLE | MTB_AUTOSAVE)) == 0u32)
+
+        // A page without a title has the name of its place, never the app's
+        let app = chrome_app(false, "")
+        app.toolbar_customizable(true)
+        app.window_subtitle("3 notes")
+        let tb = chrome_toolbar(mut rt, ctx, app.plan)
+        assert(tb.title == "Notes" && tb.subtitle == "3 notes" && tb.subtitle_len == 7u32)
+        assert((tb.flags & MTB_CUSTOMIZABLE) != 0u32 && (tb.flags & MTB_AUTOSAVE) != 0u32)
+        assert(tb.items[0].kind == MTB_ITEM_BUTTON && tb.items[3].kind == MTB_ITEM_SEARCH && tb.items[4].kind == MTB_ITEM_INSPECTOR_TRACK)
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
+test "View menu: its items follow the panes, and a click on them moves the panes" {
+    provide { BkHost, std.sys.Host } {
+        let st = AppController.create(WindowConfig.headless("View", 1000.0, 600.0))
+        let rt = UiWindowRuntime.new("View", "dev.bloodkit.test.view")
+        rt.platform = PLATFORM_MACOS
+        let app = chrome_app(false, "Notes")
+        let _ = ui_render_mac(mut rt, mut st.win, mut st.ctx, app.plan, false)
+        assert(ui_mac_view_panes(rt, app.plan) == (true, true))
+        let before = ui_mac_view_items_sig(rt, app.plan)
+        assert(rt.mac_settings.view_sig == before)
+
+        let open = rt.chrome.sidebar_open
+        assert(ui_mac_view_item_clicked(mut rt, st.win.handle, UI_MENU_TOGGLE_SIDEBAR) && rt.chrome.sidebar_open == !open && rt.needs_settle)
+        assert(ui_mac_view_items_sig(rt, app.plan) != before)
+        assert(ui_mac_view_item_clicked(mut rt, st.win.handle, UI_MENU_TOGGLE_INSPECTOR) && rt.detail_requests.toggle == "notes")
+        assert(ui_mac_view_item_clicked(mut rt, st.win.handle, UI_MENU_CUSTOMIZE_TOOLBAR))
+        assert(!ui_mac_view_item_clicked(mut rt, st.win.handle, 12u32))
+
+        // One place has no sidebar, and a page alone no inspector
+        let app = App.for_test<TestDeclMsg>()
+        app.page("p", "P") { p => p.empty_state("tray", "Empty", "", "Add", .NewItem) }
+        assert(ui_mac_view_panes(rt, app.plan) == (false, false) && ui_mac_view_items_sig(rt, app.plan) == 0u32)
+        app.toolbar_customizable(true)
+        assert(ui_mac_view_items_sig(rt, app.plan) != 0u32)
+        window_destroy(st.win)
+    }
+}
+
+@tag("vm")
+test "settings form: names end in one colon, and a button names itself" {
+    assert(ui_mac_grid_label(ui_ctrl_base(UI_CTRL_SWITCH, "a", "Badges")) == "Badges:")
+    assert(ui_mac_grid_label(ui_ctrl_base(UI_CTRL_SWITCH, "a", "Badges:")) == "Badges:")
+    assert(ui_mac_grid_label(ui_ctrl_base(UI_CTRL_SWITCH, "a", "Play a sound?")) == "Play a sound?")
+    assert(ui_mac_grid_label(ui_ctrl_base(UI_CTRL_SWITCH, "a", "")) == "")
+    assert(ui_mac_grid_label(ui_ctrl_base(UI_CTRL_BUTTON, "a", "Reset")) == "")
+    let link = ui_ctrl_base(UI_CTRL_LINK, "a", "Plan")
+    assert(ui_mac_grid_label(link) == "" && ui_mac_grid_text(link) == "Plan")
+    link.text = "Family"
+    assert(ui_mac_grid_label(link) == "Plan:" && ui_mac_grid_text(link) == "Family")
+    for kind in [UI_CTRL_SWITCH, UI_CTRL_PICKER, UI_CTRL_SLIDER, UI_CTRL_TEXT_FIELD, UI_CTRL_DATE, UI_CTRL_COLOR, UI_CTRL_BUTTON, UI_CTRL_VALUE] {
+        assert(ui_mac_in_grid(ui_ctrl_base(kind, "a", "A")))
+    }
+    for kind in [UI_CTRL_TEXT, UI_CTRL_PARAGRAPH, UI_CTRL_TEXT_AREA, UI_CTRL_CANVAS, UI_CTRL_IMAGE, UI_CTRL_CHIPS] {
+        assert(!ui_mac_in_grid(ui_ctrl_base(kind, "a", "A")))
+    }
+}
+
+@tag("metal")
+test "settings form: both columns stand in the middle, 6 points apart, and the window is as high as they are" {
+    provide { BkHost, std.sys.Host } {
+        let st = AppController.create(WindowConfig.headless("Grid", 500.0, 600.0))
+        ctx_begin_frame(mut st.ctx, st.win.handle, 500.0, 600.0, 2.0, true, 0.0, st.win.prefs)
+        let on = true
+        let at = 0.5f32
+        let text = ""
+        let draw = App.for_test<TestDeclMsg>()
+        draw.settings_window("Settings", 500.0, 600.0) { p =>
+            p.form { f =>
+                f.section("Alerts") { s =>
+                    s.switch("a", "Badges", mut on)
+                    s.slider("b", "Volume of the alerts", mut at, 0.0, 1.0)
+                }
+                f.section_ex("", "What this does.") { s => s.button("c", "Reset", .Saved) }
+                f.section("Rules") { s => s.text_area("d", "Rules", mut text, 80.0) }
+            }
+        }
+        let secs = draw.plan.settings.page.form_sections.clone()
+        let g = ui_mac_grid(mut st.ctx, secs.view_of(), 500.0)
+        let left = g.x - UI_MAC_GRID_GUTTER - g.label_w
+        assert(g.w == UI_MAC_GRID_FIELD_W && g.label_w > 100.0 && (left - (500.0 - g.x - g.w)).abs() <= 1.0)
+
+        st.ctx.form_layout = .Settings
+        let size = ui_mac_form_size(mut st.ctx, secs.view_of(), 500.0, false)
+        st.ctx.form_layout = .Grouped
+        assert(size.row_hs.len() == 4u64 && size.shown_hs.len() == 4u64)
+        // A row is 24 points high, and the space between two is 6
+        assert(size.row_hs[0] == 24.0 && size.group_hs[0] == 54.0)
+        // Titles and footers start where the controls do. A section with none of them has the whole width
+        assert(ui_mac_settings_text_x(secs[0], g, 500.0).0 == g.x && ui_mac_settings_text_x(secs[2], g, 500.0).0 == UI_MAC_GRID_MARGIN)
+        // The text area is in a card, with 10 points around it
+        assert(ui_mac_settings_in_card(secs[2], secs[2].controls[0]) && size.row_hs[3] == 100.0)
+        let sum: f32 = UI_MAC_GRID_MARGIN
+        for si in 0..secs.len() {
+            sum = sum + ui_mac_settings_gap(secs.view_of(), si).0 + size.head_hs[si] + size.group_hs[si] + size.foot_hs[si]
+        }
+        assert((sum - size.h).abs() < 0.01)
+
+        // Narrow, and with a name that has no end: nothing leaves the form
+        let long = secs.clone()
+        long[0].controls[0].label = "A very long name for a switch that nobody would ever give one, but here it is all the same"
+        let narrow = ui_mac_grid(mut st.ctx, long.view_of(), 300.0)
+        assert(narrow.x - UI_MAC_GRID_GUTTER - narrow.label_w >= 0.0 && narrow.x + narrow.w <= 300.0)
+        assert(ui_mac_grid_row(mut st.ctx, long[0].controls[0], narrow).0 > 40.0)
+        window_destroy(st.win)
+    }
+}
+
+@tag("metal")
+test "settings window: a pane that says no height is as high as its form, and is drawn" {
+    provide { BkHost, std.sys.Host } {
+        let st = AppController.create(WindowConfig.headless("Panes", 500.0, 360.0))
+        let rt = UiWindowRuntime.new("Panes", "dev.bloodkit.test.panes")
+        rt.platform = PLATFORM_MACOS
+        let ps = PanesState {}
+        let app = App.for_test<TestDeclMsg>()
+        panes_draw(mut app, mut ps, true)
+        let _ = ui_render_mac(mut rt, mut st.win, mut st.ctx, app.plan, true)
+        assert(rt.mac_settings.pane == 0i64 && rt.mac_settings.pane_size.w == 500.0)
+        // The space above, one row, and the space below
+        assert(rt.mac_settings.pane_size.h == 58.0)
+        assert(st.ctx.form_layout is .Grouped)
+
+        ps.pane = 1u64
+        let app = App.for_test<TestDeclMsg>()
+        panes_draw(mut app, mut ps, true)
+        let _ = ui_render_mac(mut rt, mut st.win, mut st.ctx, app.plan, true)
+        assert(rt.mac_settings.pane == 1i64 && rt.mac_settings.pane_size.w == 620.0 && rt.mac_settings.pane_size.h == 320.0)
+        window_destroy(st.win)
+    }
+}
+
+@tag("metal")
+test "settings form: a date picker is as wide as its widest text in every region" {
+    provide { BkHost, std.sys.Host } {
+        let st = AppController.create(WindowConfig.headless("Dates", 500.0, 360.0))
+        ctx_begin_frame(mut st.ctx, st.win.handle, 500.0, 360.0, 2.0, true, 0.0, st.win.prefs)
+        for zone in [0i64, -39600i64, 50400i64] {
+            let clock = UiClock.fixed(0.0, zone)
+            // What `fittingSize` gives for en_US
+            assert((ui_mac_grid_date_w(mut st.ctx, clock, false) - 98.0).abs() <= 1.0)
+            // Foundation puts a narrow space before "PM", and this clock an ordinary one
+            let time_w = ui_mac_grid_date_w(mut st.ctx, clock, true)
+            assert(time_w >= 82.0 && time_w <= 86.0)
+        }
+        window_destroy(st.win)
+    }
+}

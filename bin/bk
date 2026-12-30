@@ -94,8 +94,11 @@ windows, takes no focus and gets an empty home folder.
   --udid UDID       only ios: only this simulator, see 'bk doctor'
   --duo-udid UDID   only ios: this one as well
   --surface NAME    only mac: main (the window), or sheet or popover for that one alone, which the scene has to open
-  --baseline DIR    only mac: compare with the pictures in DIR, and show in build/look/mac/diff which pixels changed.
-                    The exit code is 1 if any did. If DIR has none, this run's become the baseline.
+  --baseline DIR    compare with the pictures in DIR, and show in build/look/mac/diff, or build/look/diff for ios, which
+                    pixels changed. The exit code is 1 if any did. If DIR has none, this run's become the baseline.
+                    The clock of a simulator is left out
+  --catalyst        only ios, and only in the BloodKit repository: the app's iPhone host on this Mac, without a simulator and
+                    in a second once it is built. Close, but the last word is the simulator's
   --record [SECS]   only mac: how the app moves, and not how it looks. Records the window while the app starts, up to 60 times
                     a second, until nothing moves (or for SECS seconds), and puts every frame that changed in one PNG with its
                     time: build/look/motion-mac.png. Prints JSON: sheet_path, capture_mode, frames_captured, frames_changed,
@@ -112,6 +115,23 @@ examples/rows100k:
 Also: --entry PKG.main, --accent RRGGBB[,DARK_RRGGBB], and for ios --display-name NAME, --icon FILE, --background-audio,
       --entitlements FILE, --framework NAME, --resource PATH (both can repeat),
       --bloodkit DIR (build with the BloodKit clone in DIR)
+EOF
+        preview) cat <<'EOF' ;;
+Usage: bk preview <scene> [options]
+       bk preview --all | --list
+One picture of one scene of scripts/gallery, which has everything that BloodKit draws, in under two seconds. The gallery is
+built first when BloodKit or the gallery has changed. It runs behind your windows, takes no focus and needs no simulator. Only
+in the BloodKit repository; for an app of your own use 'bk look'.
+  --dark, --light   the appearance, light without it. With --all only that one, and not both
+  --ios             on iPhone: its host, on this Mac. Close, but the last word is the simulator's, see 'bk look ios'
+  --large-text      with --ios: at the largest text size
+  --size WxH        of the window in points, 1000x760 without it and 402x874 with --ios
+  --out FILE.png    where to write the picture, build/preview/<mac|ios>/shots/<scene>-<light|dark>.png without it
+  --all             every scene, light and dark, in one labeled PNG: build/preview/<mac|ios>/gallery.png
+  --list            the scenes, and what each shows
+  --baseline DIR    compare with the pictures in DIR, and show in build/preview/<mac|ios>/diff which pixels changed. The exit
+                    code is 1 if any did. What DIR doesn't have yet is kept there
+  --json            print JSON: picture, pictures, seconds, built and changed
 EOF
         audit) cat <<'EOF' ;;
 Usage: bk audit [--craft|--beauty|--stress] [--app DIR] [--json] [--notes] [--engine auto|vm|native] [--no-cache] [--bloodkit DIR]
@@ -263,6 +283,7 @@ Usage: bk <command> [arguments]
   bk a11y | inspect | act           See and drive the app that 'bk dev' runs, without taking the focus
   bk run <mac|ios>                  Release build, then start the app
   bk look <mac|ios>                 One picture of the app in light and dark, and more sizes
+  bk preview <scene>                BloodKit's own gallery: one picture of one component, in under two seconds
   bk audit [--craft|--beauty]       Find layout and accessibility faults, or what Apple's own apps wouldn't do
   bk audit --store                  Find what the App Store would refuse
   bk build <mac|ios>                Release build
@@ -499,8 +520,9 @@ cmd_build() {
             --team|--auth-key-path|--auth-key-id|--auth-issuer-id|--privacy-manifest) flag="$arg" ;;
             --scene|--out|--duo-udid) flag="$arg" ;;
             --baseline)
-                [[ "$verb$platform" == lookmac ]] || misuse "--baseline is only for 'bk look mac'." "$verb"
+                [[ "$verb" == look ]] || misuse "--baseline is only for 'bk look'." "$verb"
                 flag="$arg" ;;
+            --catalyst) [[ "$verb$platform" == lookios ]] || misuse "--catalyst is only for 'bk look ios'." "$verb" ;;
             --record|--record=*|--mp4|--mp4=*|--act)
                 [[ "$verb$platform" == lookmac ]] || misuse "${arg%%=*} is only for 'bk look mac'." "$verb"
                 case "$arg" in --act|--mp4) flag="$arg" ;; esac ;;
@@ -602,6 +624,21 @@ cmd_audit_store() {  # reads files only: no compiler and no Xcode
     exec /usr/bin/python3 -X utf8 -B "$tool" --root "$ROOT" ${args[@]+"${args[@]}"}
 }
 
+# A recipe is no package of BloodKit's own workspace. A copy of it is audited in a workspace of its own, beside BloodKit's.
+audit_beside() {  # audit_beside APP [arguments]: ends this bk, or returns when the usual way has to do
+    local at rel copy
+    at="$(cd "$1" 2>/dev/null && pwd -P)" || return 0
+    rel="${at#"$ROOT"/}"
+    if [[ "$rel" == "$at" || ! -f "$at/package.blood" ]] || grep -qF "\"$rel\"" "$ROOT/workspace.blood"; then return 0; fi
+    shift
+    copy="$ROOT/build/.audit/${rel//\//-}"
+    mkdir -p "$copy/$rel"
+    rsync -a --delete --exclude build --exclude .blood --exclude __pycache__ "$KIT" "$SCRIPTS" "$copy/"
+    rsync -a --delete --exclude build --exclude .blood "$at/" "$copy/$rel/"
+    sed "s|members:.*|members: [\"bloodkit\", \"$rel\"]|" "$ROOT/workspace.blood" > "$copy/workspace.blood"
+    BK_AUDIT_ROOT="$copy" exec "$SCRIPTS/audit.sh" --app "$copy/$rel" --out-dir "$ROOT/build" "$@"
+}
+
 cmd_audit() {
     local arg flag="" own_app="" local_kit="" args=()
     case " $* " in *" --store "*) cmd_audit_store "$@" ;; esac
@@ -641,6 +678,7 @@ cmd_audit() {
             own_app="${ANSWER[1]}"
         fi
     fi
+    if [[ "$IS_REPO" -eq 1 ]]; then audit_beside "$own_app" ${args[@]+"${args[@]}"}; fi
     exec "$SCRIPTS/audit.sh" --app "$own_app" ${args[@]+"${args[@]}"}
 }
 
@@ -889,7 +927,7 @@ CMD="$1"; shift
 case "$CMD" in
     -h|--help|help) help_for "${1:-}"; exit ;;
     --version) CMD=version ;;
-    api|lint|new|dev|inspect|a11y|act|build|run|look|audit|archive|test|check|doctor|shaders|version|recipe|verify) ;;
+    api|lint|new|dev|inspect|a11y|act|build|run|look|preview|audit|archive|test|check|doctor|shaders|version|recipe|verify) ;;
     mcp|plan|trace-dx|dx-report|ship|upgrade|scorecard|warmup) ;;
     *) misuse "there is no command '$CMD'." ;;
 esac
@@ -930,6 +968,11 @@ case "$CMD" in
     plan) exec /usr/bin/python3 -X utf8 -B "$BK_HOME/scripts/bk_plan.py" "$@" ;;
     trace-dx) exec /usr/bin/python3 -X utf8 -B "$BK_HOME/scripts/trace_dx.py" "$@" ;;
     dx-report) exec /usr/bin/python3 -X utf8 -B "$BK_HOME/scripts/trace_dx.py" report "$@" ;;
+    preview)
+        need_workspace
+        [[ "$IS_REPO" -eq 1 && -f "$SCRIPTS/bk_preview.py" ]] || die "'bk preview' shows BloodKit's own gallery, which only its repository has. For your app: 'bk look mac' or 'bk look ios'."
+        use_blood
+        exec /usr/bin/python3 -B "$SCRIPTS/bk_preview.py" "$@" ;;
     verify)
         export BK_VERIFY_WORKSPACE="$PWD"
         exec /usr/bin/python3 -S -B "$BK_HOME/scripts/bk_verify.py" "$@" ;;

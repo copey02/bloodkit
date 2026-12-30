@@ -2,7 +2,13 @@
 # Behind `bk look ios`: builds the app, starts it in the simulator, and puts it in light, dark and the largest
 # text side by side in one labeled PNG. Needs nothing but Xcode. The simulator gets its own settings back.
 #
-#   ./scripts/look-ios.sh --app examples/log --name Log --bundle-id dev.bloodkit.log [--scene NAME] [--out FILE.png]
+#   ./scripts/look-ios.sh --app examples/log --name Log --bundle-id dev.bloodkit.log [--scene NAME] [--out FILE.png] [--baseline DIR]
+#                         [--catalyst]
+#
+# --catalyst takes the same three pictures without a simulator: the app's iPhone host runs on this Mac (Mac Catalyst), behind
+# the other windows, and starts in a second. It is for trying things out here, never for an app that ships, and it needs files
+# that only the BloodKit repository has. It has no status bar, and bars and colors are a little different: a simulator has the
+# last word.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -11,13 +17,15 @@ LARGEST=accessibility-extra-extra-extra-large
 die() { echo "bk look: $1" >&2; exit 1; }
 misuse() { echo "bk look: $1" >&2; echo "Run 'bk look --help' to see how to use it." >&2; exit 2; }
 
-NAME=BloodKitApp SCENE="" OUT="" OUT_ROOT="$ROOT/build" PHONE="" DUO="" RELEASE=0
+NAME=BloodKitApp SCENE="" OUT="" OUT_ROOT="$ROOT/build" PHONE="" DUO="" RELEASE=0 BASE="" CATALYST=0
+APP_DIR="" ENTRY="" BUNDLE_ID="" KIT="$ROOT/bloodkit"  # what --catalyst builds from
 BUILD=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --release) RELEASE=1; shift; continue ;;
+        --catalyst) CATALYST=1; shift; continue ;;
         --background-audio) BUILD+=("$1"); shift; continue ;;
-        --scene|--out|--out-dir|--udid|--duo-udid)
+        --scene|--out|--out-dir|--udid|--duo-udid|--baseline)
             if [[ -z "${2:-}" || "$2" == --* ]]; then misuse "$1 requires a value."; fi
             # A line break could end up as an argument or a label of its own. Bash arguments never have a NUL.
             if [[ "$2" == *[[:cntrl:]]* ]]; then misuse "$1 must not contain line breaks or other control characters."; fi ;;
@@ -37,9 +45,19 @@ while [[ $# -gt 0 ]]; do
             [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || misuse "$1 takes a simulator UDID, see 'bk doctor'."
             if [[ "$1" == --udid ]]; then PHONE="$2"; else DUO="$2"; fi ;;
         --name) NAME="$2" ;;
+        --baseline) BASE="$2" ;;
+        --app) APP_DIR="$2" ;;
+        --entry) ENTRY="$2" ;;
+        --bundle-id) BUNDLE_ID="$2" ;;
+        --bloodkit-dir) KIT="$2" ;;
     esac
     shift 2
 done
+if [[ "$CATALYST" -eq 1 ]]; then
+    [[ -z "$PHONE$DUO" ]] || misuse "--catalyst uses no simulator, so it takes no UDID."
+    [[ -n "$APP_DIR" && -z "$ENTRY" ]] || misuse "--catalyst needs the app's folder: --app DIR, and no --entry."
+    [[ -f "$ROOT/scripts/lib-catalyst.sh" && -f "$ROOT/scripts/gallery/catalyst_harness.m" ]] || die "--catalyst works only in the BloodKit repository."
+fi
 case "$OUT_ROOT" in /*) ;; *) OUT_ROOT="$PWD/$OUT_ROOT" ;; esac
 LANE="${BK_LANE_ID:-}"
 if [[ -n "$LANE" ]]; then
@@ -66,6 +84,83 @@ OUT="${OUT:-$LOOK/contact-sheet.png}"
 [[ ! -d "$OUT" ]] || misuse "--out is a folder: $OUT"
 case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 if [[ "$RELEASE" -eq 0 ]]; then BUILD+=(--dev); fi
+
+need_tool() {
+    if [[ -x "$TOOL" && ! "$ROOT/scripts/contact-sheet.m" -nt "$TOOL" ]]; then return 0; fi
+    xcrun --sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror "$ROOT/scripts/contact-sheet.m" -o "$TOOL" \
+        -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO
+}
+
+# remember <device> <pose> <picture>: the first run keeps the picture in --baseline, and the next ones are compared with it.
+# The name has the size in it, as an open Duo is another screen. The clock isn't compared: it is in the top sixteenth, or on a
+# closed Duo at the right below that. Nor are 2 of 255, by which the edges of the system's glass differ from run to run.
+CHANGED=0
+remember() {
+    local file w h ignore=() result rc=0
+    if [[ -z "$BASE" ]]; then return 0; fi
+    w="$(sips -g pixelWidth "$3" | sed -n 's/^ *pixelWidth: //p')" h="$(sips -g pixelHeight "$3" | sed -n 's/^ *pixelHeight: //p')"
+    file="$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C tr -cs 'a-z0-9' - | sed 's/^-//; s/-$//')-${w}x$h-$2.png"
+    mkdir -p "$BASE" "$LOOK/diff"
+    if [[ ! -f "$BASE/$file" ]]; then cp "$3" "$BASE/$file"; echo "$file: kept in $BASE"; return 0; fi
+    if [[ "$CATALYST" -eq 0 ]]; then
+        ignore=(--ignore-rect "0,0,$w,$((h / 16))")
+        case "$1" in *Duo*) ignore+=(--ignore-rect "$((w * 83 / 100)),$((h / 10)),$((w - w * 83 / 100)),$((h * 15 / 100))") ;; esac
+    fi
+    result="$("$TOOL" --diff "$BASE/$file" "$3" "$LOOK/diff/$file" --tolerance 2 ${ignore[@]+"${ignore[@]}"})" || rc=$?
+    [[ "$rc" -le 1 ]] || die "cannot compare $file."
+    echo "$file: $result"
+    if [[ "$rc" -eq 1 ]]; then CHANGED=1; fi
+}
+
+# --- This Mac, with --catalyst ---
+
+if [[ "$CATALYST" -eq 1 ]]; then
+    APP_DIR="$(cd "$APP_DIR" 2>/dev/null && pwd -P)" || die "there is no such folder: $APP_DIR"
+    PKG="$(sed -n 's/^ *name: "\([a-z0-9_]*\)".*/\1/p' "$APP_DIR/package.blood" 2>/dev/null | head -n 1)"
+    [[ -n "$PKG" ]] || die "$APP_DIR has no package.blood with a name."
+    WS="$LOOK/catalyst/$PKG" TMP="$(mktemp -d "${TMPDIR:-/tmp}/bk_look.XXXXXX")" PID=""
+    trap 'if [[ -n "$PID" ]]; then kill -9 "$PID" 2>/dev/null || true; fi; rm -rf "$TMP"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mkdir -p "$WS/$PKG" "$WS/bloodkit" "$WS/scripts" "$TMP/home/Library" "$TMP/shots" "$(dirname "$OUT")"
+    need_tool
+    # A workspace of its own: lib-catalyst.sh puts the Mac's shaders where the iPhone's are
+    rsync -a --delete --exclude build --exclude .blood --exclude bk_entry_gen.blood "$KIT/" "$WS/bloodkit/"
+    rsync -a --delete --exclude build --exclude __pycache__ --exclude /gallery "$ROOT/scripts/" "$WS/scripts/"
+    rsync -a --delete --exclude build --exclude .blood --exclude bk_entry_gen.blood "$APP_DIR/" "$WS/$PKG/"
+    printf 'Workspace {\n    toolchain: "%s"\n    members: ["bloodkit", "%s"]\n}\n' "$("$ROOT/scripts/workspace-toolchain.sh")" "$PKG" > "$WS/workspace.blood"
+    # In a bash of its own: a function that `if` calls goes on after a command that failed, and would show the app from before
+    if ! bash -euo pipefail -c '. "$1"; shift; build_catalyst "$@"' bash "$ROOT/scripts/lib-catalyst.sh" \
+        "$WS" "$PKG" "$NAME" "${BUNDLE_ID:-dev.bloodkit.look}" "$ROOT/scripts/gallery/catalyst_harness.m" > "$LOOK/build.log" 2>&1; then
+        cat "$LOOK/build.log" >&2
+        die "the build failed."
+    fi
+    echo "Built $NAME in ${SECONDS}s"
+    if [[ -n "$SCENE" ]]; then export BK_LOOK_SCENE="$SCENE"; else unset BK_LOOK_SCENE; fi
+    CFFIXED_USER_HOME="$TMP/home" BK_BACKGROUND=1 BK_LOOK_DIR="$TMP/shots" \
+        BK_LOOK_POSES="light:light:402x874:default dark:dark:402x874:default text:light:402x874:largest" \
+        "$WS/$NAME.app/Contents/MacOS/$NAME" > "$TMP/app.log" 2>&1 & PID=$!
+    LIMIT=$((SECONDS + 60)) RC=0
+    while kill -0 "$PID" 2>/dev/null; do
+        [[ "$SECONDS" -lt "$LIMIT" ]] || die "$NAME did not finish its poses in time."
+        sleep 0.05
+    done
+    wait "$PID" || RC=$?
+    PID=""
+    grep '^bk look:' "$TMP/app.log" >&2 || true
+    [[ "$RC" -eq 0 ]] || { tail -20 "$TMP/app.log" >&2; die "$NAME ended with exit code $RC."; }
+    SHEET=()
+    for POSE in light:Light dark:Dark text:"Largest text"; do
+        SHOT="$TMP/shots/${POSE%%:*}.png"
+        if "$TOOL" --unlit "$SHOT"; then echo "bk look: WARNING: ${POSE#*:}: nothing is drawn." >&2; fi
+        SHEET+=("iPhone host on this Mac · ${POSE#*:}" "$SHOT")
+        remember catalyst "${POSE%%:*}" "$SHOT"
+    done
+    "$TOOL" "$TMP/sheet.png" "$NAME${SCENE:+ · $SCENE}" 3 "${SHEET[@]}"
+    mv -f "$TMP/sheet.png" "$OUT"
+    echo "Contact sheet: $OUT (${SECONDS}s)"
+    exit "$CHANGED"
+fi
 
 # --- The simulators ---
 
@@ -228,10 +323,7 @@ while IFS=$'\t' read -r LOCK_UDID _; do
     fi
     LOCK_COUNT=$((LOCK_COUNT + 1))
 done <<< "$DEVICES"
-if [[ ! -x "$TOOL" || "$ROOT/scripts/contact-sheet.m" -nt "$TOOL" ]]; then
-    xcrun --sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror "$ROOT/scripts/contact-sheet.m" -o "$TOOL" \
-        -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO
-fi
+need_tool
 # 9>&-: the compiler can leave a process running, which must not keep the lock.
 if ! "$ROOT/scripts/build-ios.sh" ${BUILD[@]+"${BUILD[@]}"} --sim --out-dir "$LOOK" > "$LOOK/build.log" 2>&1 9>&-; then
     cat "$LOOK/build.log" >&2
@@ -331,9 +423,10 @@ pose() {
         3) echo "bk look: WARNING: $DEVICE, $1: nothing is drawn." >&2 ;;
     esac
     SHEET+=("$DEVICE · $1" "$2")
+    SHOTS+=("$DEVICE" "$2")
 }
 
-SHEET=() N=0
+SHEET=() SHOTS=() N=0
 unset SIMCTL_CHILD_BK_LOOK_SCENE
 if [[ -n "$SCENE" ]]; then export SIMCTL_CHILD_BK_LOOK_SCENE="$SCENE"; fi
 while IFS=$'\t' read -r NEXT DEVICE <&3; do
@@ -373,4 +466,9 @@ done 3<<< "$DEVICES"
 
 "$TOOL" "$TMP/sheet.png" "$NAME${SCENE:+ · $SCENE}" 3 "${SHEET[@]}"
 mv -f "$TMP/sheet.png" "$OUT"
+for ((I = 0; I < ${#SHOTS[@]}; I += 2)); do
+    SHOT="${SHOTS[I + 1]}" POSE="${SHOTS[I + 1]##*-}"
+    remember "${SHOTS[I]}" "${POSE%.png}" "$SHOT"
+done
 echo "Contact sheet: $OUT (${SECONDS}s)"
+exit "$CHANGED"

@@ -38,7 +38,7 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$EXECUTABLE"
 chmod +x "$MACOS_DIR/$EXECUTABLE"
 
-MAC_VERSION=1.0.0 MAC_BUILD=1 MAC_CATEGORY="" MAC_ICON="" MAC_ENTITLEMENTS=""
+MAC_VERSION=1.0.0 MAC_BUILD=1 MAC_CATEGORY="" MAC_ICON="" MAC_ENTITLEMENTS="" MAC_COPYRIGHT="" MAC_CREDITS=""
 if [[ -n "${BK_PLIST_APP:-}" && -f "${BK_PLIST_ROOT:-}/bk.json" ]]; then
   metadata="$(/usr/bin/python3 -I -B "$(dirname "$0")/bk_ship.py" _mac "$BK_PLIST_ROOT" "$BK_PLIST_APP")"
   eval "$metadata"
@@ -107,6 +107,13 @@ fi
 
 if [[ -n "$MAC_CATEGORY" ]]; then
   plutil -insert LSApplicationCategoryType -string "$MAC_CATEGORY" "$CONTENTS/Info.plist"
+fi
+# The About panel shows both. BloodKit reads BKCredits itself, as AppKit only knows a file for it.
+if [[ -n "$MAC_COPYRIGHT" ]]; then
+  plutil -insert NSHumanReadableCopyright -string "$MAC_COPYRIGHT" "$CONTENTS/Info.plist"
+fi
+if [[ -n "$MAC_CREDITS" ]]; then
+  plutil -insert BKCredits -string "$MAC_CREDITS" "$CONTENTS/Info.plist"
 fi
 if [[ -n "$ACCENT" ]]; then
   "$(dirname "$0")/accent-color.sh" "$ACCENT" macosx "$MACOS_MIN" "$RES_DIR" "$CONTENTS/Info.plist"

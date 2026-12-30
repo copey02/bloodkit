@@ -310,7 +310,7 @@ def main():
     parser = argparse.ArgumentParser(prog="test-recipes.py")
     parser.add_argument("--update-uncovered", action="store_true")
     parser.add_argument("--no-check", action="store_true")
-    parser.add_argument("--notes", action="store_true", help="also compile and natively run examples/notes (62 tests)")
+    parser.add_argument("--notes", action="store_true", help="also compile and natively run examples/notes")
     args = parser.parse_args()
     UPDATE_UNCOVERED = args.update_uncovered
     entries = audit_manifest()

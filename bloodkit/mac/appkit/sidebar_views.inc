@@ -225,6 +225,7 @@ static void bk_sidebar_draw_badge(NSString *text, NSFont *font, NSColor *ink, BO
 - (void)cardDragged:(BKMacSidebarCardView *)card from:(NSEvent *)down event:(NSEvent *)event;
 - (NSMenu *)menuForNode:(BKMacSidebarNode *)node;
 - (BOOL)canDrag:(BKMacSidebarNode *)node;
+- (void)landNow;
 @end
 
 /// The pane's glass shows through a card.
@@ -397,6 +398,7 @@ static NSImage *bk_sidebar_symbol(BKMacSidebarNode *node, CGFloat points) {
     self.alphaValue = self.pressed && ![self filled] ? 0.82 : 1.0;
 }
 - (void)mouseDown:(NSEvent *)event {
+    [self.bkManager landNow];
     if (self.node.disabled) return;
     _down = event;
     self.pressed = YES;

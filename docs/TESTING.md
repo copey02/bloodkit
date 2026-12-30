@@ -223,6 +223,10 @@ be given back, it tries again as it ends and exits with an error. One look runs 
 `bk look mac` needs no simulator: it puts a narrow and a wide window, light and dark, in `build/look/contact-sheet-mac.png`.
 The app runs behind the other windows with an empty home folder, and the command fails if it ever becomes the active app.
 With `--baseline DIR` the first run stores its pictures there, and the next ones print how many pixels changed and where.
+`bk look ios --baseline DIR` does the same and leaves out the status bar, whose clock would differ every minute.
+
+`bk look ios --catalyst` takes the iPhone's three pictures without a simulator, from the app's iPhone host on this Mac. It works only
+in this repository. Fonts, bars and sheets are close to the iPhone's but not the same, so finish on a simulator.
 
 `bk look mac --record [SECS]` shows how the app moves instead: every frame that changes while it starts, in
 `build/look/motion-mac.png`, with the JSON of [Recordings](#drive-a-running-app) and `scene`. It stops when nothing moves, so name a
@@ -231,6 +235,20 @@ of the start. It can repeat, and the JSON then has `actions`.
 
 A scene looks the same every time if its data does. `./bin/bk recipe show scene-fixtures` is an app that reads the answers to its
 requests from files while `BK_LOOK_SCENE` is set, and asks its server otherwise. Nothing is patched for it.
+
+### One component
+
+```sh
+./bin/bk preview inspector --dark          # build/preview/mac/shots/inspector-dark.png
+./bin/bk preview --all --ios               # every scene through the iPhone host, in build/preview/ios/gallery.png
+./bin/bk preview --all --baseline /tmp/a   # keeps the pictures, then finds what a change did to any of them
+```
+
+`scripts/gallery` is an app with 14 scenes and contents that never change. `bk preview` builds it when BloodKit or the gallery has
+changed and only starts it after that, which takes under two seconds. A new component gets a place in one of the scenes, or a scene of
+its own in `scenes.json`, `draw.blood` and the table of `scripts/test-look-gallery.py`.
+
+### Faults without a window
 
 ```sh
 ./bin/bk audit --app examples/log          # layout and accessibility faults, no window and no simulator
@@ -266,6 +284,10 @@ python3 scripts/test-v070-polish.py         # `platforms` or `upgrade` runs one 
 
 # bk act: labels, recordings, equal and blank frames, the JSON and its notes, and the scene recipe. Opens small windows behind the others. Also in CI
 python3 scripts/test-v080-agent-dx.py       # --only labels,record,capture,frames,cli,recipe runs some of it
+
+# bk preview: each scene draws something on the Mac and through the iPhone host, two runs are alike, one changed pixel is found, and a
+# picture takes under two seconds. Opens windows behind the others. About half a minute. Also in CI
+python3 scripts/test-look-gallery.py
 
 # A new app with an accent, background audio and the SQLite recipe: audit, scorecard and lint. Builds for Mac and iOS
 python3 scripts/test-gauntlet-p0-cli.py

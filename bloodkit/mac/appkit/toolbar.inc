@@ -19,6 +19,9 @@
 @property (nonatomic, strong) NSToolbarItemGroup *groupItem;
 @property (nonatomic, copy) NSArray<NSToolbarItem *> *groupSubitems;
 @property (nonatomic, assign) uint32_t groupDisabledMask;
+@property (nonatomic, strong) NSToolbarItemGroup *tabsGroup;        // the page's tabs; those over the inspector are a `segmentedControl`
+@property (nonatomic, assign) BOOL tabsHavePictures;
+@property (nonatomic, strong) NSButton *filledButton;               // a prominent button before macOS 26
 @property (nonatomic, strong) NSSearchToolbarItem *searchItem;
 @property (nonatomic, strong) NSMenuToolbarItem *menuItem;
 @property (nonatomic, assign) BOOL disabled;
@@ -59,6 +62,12 @@
     BOOL _overRests;                                // and whether that was all of it
     BOOL _active;
     BOOL _compact;
+    NSArray<NSToolbarItemIdentifier> *_givenIds;    // `_wantedIds` before the person arranged them
+    BOOL _autosaves;                                // their arrangement outlives the app
+    BOOL _placing;                                  // we move items, not the person
+    BOOL _arranging;                                // they just did, and it is yet to be kept
+    NSInteger _appDisplay;                          // the last display mode that the app asked for, -1 before the first
+    __weak NSToolbar *_followed;                    // whose display mode is observed
     NSData *_lastCfgBytes;
     NSData *_lastItemBytes;
     NSData *_lastMenuBytes;
@@ -73,10 +82,12 @@
     _entries = [NSMutableDictionary dictionary];
     _entriesById = [NSMutableDictionary dictionary];
     _orderedIds = [NSMutableArray array];
+    _appDisplay = -1;
     return self;
 }
 
 - (void)shutdown {
+    [self follow:nil];
     for (BKMacToolbarEntry *e in _entries.allValues) {
         if (e.searchItem) {
             e.searchItem.searchField.delegate = nil;
@@ -87,6 +98,7 @@
             e.segmentedControl.target = nil;
             e.segmentedControl.action = nil;
         }
+        e.filledButton.target = nil;
         if (e.sliderControl) {
             e.sliderControl.target = nil;
             e.sliderControl.action = nil;
@@ -141,8 +153,46 @@
 static NSToolbarItemIdentifier const BKToolbarSidebarTrackId   = @"bk.tb.track.sidebar";
 static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.inspector";
 
-- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
+/// Whether a button can be filled with a colour. Before macOS 26 it takes a button of our own.
+static BOOL bk_toolbar_has_prominence(void) {
+    if (@available(macOS 26.0, *)) return YES;
+    return NO;
+}
+
+/// What tabs are called: "Files", or "sf:folder|Files" for one with a symbol.
+static NSArray<NSString *> *bk_toolbar_tab_names(NSString *tabs) {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSString *face in tabs.length > 0 ? [tabs componentsSeparatedByString:@"\t"] : @[]) {
+        [names addObject:[face hasPrefix:@"sf:"] ? [[face substringFromIndex:3] componentsSeparatedByString:@"|"].lastObject : face];
+    }
+    return names;
+}
+
+static BOOL bk_toolbar_is_space(NSToolbarItemIdentifier ident) {
+    return [ident isEqualToString:NSToolbarFlexibleSpaceItemIdentifier] || [ident isEqualToString:NSToolbarSpaceItemIdentifier];
+}
+
+/// The items that belong to the window and not to the person: what shows and hides its panes, Back, and what stands over the
+/// inspector and comes and goes with it.
+- (NSSet<NSToolbarItemIdentifier> *)toolbarImmovableItemIdentifiers:(NSToolbar *)toolbar {
     (void)toolbar;
+    NSMutableSet<NSToolbarItemIdentifier> *fixed = [NSMutableSet setWithObjects:NSToolbarToggleSidebarItemIdentifier,
+        BKToolbarSidebarTrackId, BKToolbarInspectorTrackId, nil];
+    if (@available(macOS 14.0, *)) [fixed addObject:NSToolbarToggleInspectorItemIdentifier];
+    for (BKMacToolbarEntry *e in _entries.allValues) if (e.over || e.toolbarItem.navigational) [fixed addObject:e.ident];
+    return fixed;
+}
+
+- (void)toolbarWillAddItem:(NSNotification *)note { [self personMoved:note.object]; }
+- (void)toolbarDidRemoveItem:(NSNotification *)note { [self personMoved:note.object]; }
+
+- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
+    if (toolbar.allowsUserCustomization) { // the palette shows them in this order
+        NSMutableOrderedSet<NSToolbarItemIdentifier> *all = [NSMutableOrderedSet orderedSetWithArray:_givenIds ?: @[]];
+        [all addObject:NSToolbarSpaceItemIdentifier];
+        [all addObject:NSToolbarFlexibleSpaceItemIdentifier];
+        return all.array;
+    }
     NSMutableArray<NSToolbarItemIdentifier> *all = [NSMutableArray arrayWithArray:_entries.allKeys];
     [all addObject:NSToolbarFlexibleSpaceItemIdentifier];
     [all addObject:NSToolbarSpaceItemIdentifier];
@@ -160,14 +210,116 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
 }
 
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
-    (void)toolbar;
     return [_orderedIds copy];
+}
+
+// --- What the person makes of the toolbar ---
+//
+// One toolbar serves every page of a window, so its items change as the app goes from page to page. AppKit's autosave would
+// keep one list for all of them, and share it with every open window. This keeps a list for each set of items instead.
+
+static NSString *const kToolbarArrangements = @"BloodKitToolbarArrangements";
+static NSString *const kToolbarDisplay = @"BloodKitToolbarDisplayMode";
+static NSNotificationName const BKToolbarArrangedNotification = @"BKToolbarArranged";
+
+/// For the items that the app gave (`given`), what the person left of them in which order (`kept`). The last one is first.
+static NSMutableArray<NSDictionary<NSString *, NSArray<NSString *> *> *> *bk_toolbar_arrangements(BOOL saved) {
+    static NSMutableArray<NSDictionary<NSString *, NSArray<NSString *> *> *> *all = nil;
+    if (!all) {
+        all = [NSMutableArray array];
+        for (id one in saved ? [NSUserDefaults.standardUserDefaults arrayForKey:kToolbarArrangements] : nil) {
+            if ([one isKindOfClass:NSDictionary.class] && [one[@"given"] isKindOfClass:NSArray.class] && [one[@"kept"] isKindOfClass:NSArray.class]) [all addObject:one];
+        }
+    }
+    return all;
+}
+
+/// `ids` as the person wants them. What the app has added since they arranged them goes where the app has it.
+- (NSArray<NSToolbarItemIdentifier> *)arranged:(NSArray<NSToolbarItemIdentifier> *)ids {
+    NSUInteger own = 0, most = 0;
+    for (NSToolbarItemIdentifier i in ids) if (_entries[i]) own++;
+    NSDictionary<NSString *, NSArray<NSString *> *> *mine = nil;
+    for (NSDictionary<NSString *, NSArray<NSString *> *> *one in bk_toolbar_arrangements(_autosaves)) {
+        NSUInteger same = 0;
+        for (NSString *i in one[@"given"]) if (_entries[i] && [ids containsObject:i]) same++;
+        if (same > most) { most = same; mine = one; }
+    }
+    if (most * 2u <= own) return ids; // of another page
+    NSSet<NSToolbarItemIdentifier> *fixed = [self toolbarImmovableItemIdentifiers:_followed];
+    NSMutableArray<NSToolbarItemIdentifier> *out = [NSMutableArray array];
+    for (NSString *i in mine[@"kept"]) {
+        if (bk_toolbar_is_space(i) || ([ids containsObject:i] && ![out containsObject:i])) [out addObject:i];
+    }
+    for (NSUInteger k = 0; k < ids.count; k++) {
+        NSToolbarItemIdentifier i = ids[k];
+        if (bk_toolbar_is_space(i) || [out containsObject:i] || ([mine[@"given"] containsObject:i] && ![fixed containsObject:i])) continue;
+        NSUInteger at = 0;
+        for (NSUInteger j = k; j-- > 0u && at == 0u;) {
+            if (!bk_toolbar_is_space(ids[j]) && [out containsObject:ids[j]]) at = [out indexOfObject:ids[j]] + 1u;
+        }
+        [out insertObject:i atIndex:at];
+    }
+    return out;
+}
+
+/// AppKit says so for each item, and a drag takes one out before it puts it back.
+- (void)personMoved:(NSToolbar *)tb {
+    if (_placing || _arranging || !_active || tb != _followed || !tb.allowsUserCustomization) return;
+    _arranging = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self keepArrangement:tb]; });
+}
+
+- (void)keepArrangement:(NSToolbar *)tb {
+    _arranging = NO;
+    if (!_active || tb.delegate != self) return;
+    NSMutableArray<NSString *> *kept = [NSMutableArray array], *given = [(_givenIds ?: @[]) mutableCopy];
+    for (NSToolbarItem *it in tb.items) [kept addObject:it.itemIdentifier];
+    for (BKMacToolbarEntry *e in _over) if (![kept containsObject:e.ident]) [given removeObject:e.ident]; // gone with the inspector
+    NSMutableArray<NSDictionary<NSString *, NSArray<NSString *> *> *> *all = bk_toolbar_arrangements(_autosaves);
+    for (NSUInteger i = all.count; i-- > 0u;) if ([all[i][@"given"] isEqualToArray:given]) [all removeObjectAtIndex:i];
+    [all insertObject:@{@"given": given, @"kept": kept} atIndex:0];
+    if (all.count > 32u) [all removeLastObject];
+    if (_autosaves) [NSUserDefaults.standardUserDefaults setObject:all forKey:kToolbarArrangements];
+    [NSNotificationCenter.defaultCenter postNotificationName:BKToolbarArrangedNotification object:self];
+}
+
+/// Another window's toolbar was arranged, or this one was, or shows its names now.
+- (void)onArranged:(NSNotification *)note {
+    (void)note;
+    [self invalidateSyncCache];
+    BkWindowSlot *slot = bk_slot_get(_handle);
+    if (!slot || !_canvas) return;
+    bk_slot_push_event(slot, (BkEvent){.kind = BK_EV_WAKE, .d = (uint32_t)slot->handle});
+    [_canvas requestDisplayLinkWake:YES];
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change context:(void *)context {
+    (void)keyPath; (void)change; (void)context;
+    if (_placing) return;
+    if (_autosaves) [NSUserDefaults.standardUserDefaults setInteger:(NSInteger)((NSToolbar *)object).displayMode forKey:kToolbarDisplay];
+    [self onArranged:nil];
+}
+
+/// Only a toolbar that people can change is worth following. nil lets go of the one before.
+- (void)follow:(NSToolbar *)tb {
+    if (_followed == tb) return;
+    [_followed removeObserver:self forKeyPath:@"displayMode"];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:BKToolbarArrangedNotification object:nil];
+    _followed = tb;
+    if (!tb) return;
+    [tb addObserver:self forKeyPath:@"displayMode" options:0 context:NULL];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onArranged:) name:BKToolbarArrangedNotification object:nil];
+    NSInteger mode = _autosaves ? [NSUserDefaults.standardUserDefaults integerForKey:kToolbarDisplay] : 0;
+    if (mode > 0 && mode <= (NSInteger)NSToolbarDisplayModeLabelOnly) {
+        tb.displayMode = (NSToolbarDisplayMode)mode;
+        _appDisplay = -2; // theirs, until the app asks for another
+    }
 }
 
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar
      itemForItemIdentifier:(NSToolbarItemIdentifier)itemIdentifier
  willBeInsertedIntoToolbar:(BOOL)flag {
-    (void)toolbar; (void)flag;
     BKMacHostedSplitManager *sm = _canvas ? (BKMacHostedSplitManager *)[_canvas performSelector:@selector(splitManager)] : nil;
     if (@available(macOS 11.0, *)) {
         if ([itemIdentifier isEqualToString:BKToolbarSidebarTrackId] ||
@@ -190,6 +342,8 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         }
     }
     BKMacToolbarEntry *e = _entries[itemIdentifier];
+    // The palette shows one of its own beside that of the toolbar
+    if (e && !flag && toolbar.allowsUserCustomization) return [e.toolbarItem copy];
     return e ? e.toolbarItem : nil;
 }
 
@@ -219,6 +373,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         }
     }
     BKMacHostedSplitManager *sm = _canvas ? (BKMacHostedSplitManager *)[_canvas performSelector:@selector(splitManager)] : nil;
+    _placing = YES;
     for (NSInteger j = (NSInteger)reinsertIndices.count - 1; j >= 0; j--) {
         [tb removeItemAtIndex:reinsertIndices[(NSUInteger)j].integerValue];
     }
@@ -238,6 +393,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         if (idx > (NSInteger)tb.items.count) idx = (NSInteger)tb.items.count;
         [tb insertItemWithItemIdentifier:ident atIndex:idx];
     }
+    _placing = NO;
     [self invalidateSyncCache];
 }
 
@@ -261,6 +417,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
             [ids addObject:ident];
         }
     }
+    _placing = YES;
     for (NSInteger j = (NSInteger)indices.count - 1; j >= 0; j--) {
         [tb removeItemAtIndex:indices[(NSUInteger)j].integerValue];
     }
@@ -271,6 +428,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
             [tb insertItemWithItemIdentifier:ids[j] atIndex:idx];
         }
     }
+    _placing = NO;
     [self invalidateSyncCache];
 }
 
@@ -296,6 +454,25 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
     e.dirtyClicked = YES;
     [self invalidateSyncCache];
     [self pushEvent:BK_EV_HOSTED_NAV_ACTION a:e.itemId b:0u c:0u x:0.0f text:nil];
+}
+
+- (void)onToolbarOverflowButton:(NSMenuItem *)sender {
+    BKMacToolbarEntry *e = [sender.representedObject isKindOfClass:[NSString class]] ? _entries[sender.representedObject] : nil;
+    if (e) [self onToolbarButtonAction:e.toolbarItem];
+}
+
+- (void)onToolbarFilledAction:(NSButton *)sender {
+    for (BKMacToolbarEntry *e in _entries.allValues) if (e.filledButton == sender) { [self onToolbarButtonAction:e.toolbarItem]; return; }
+}
+
+- (void)onToolbarTabsAction:(NSToolbarItemGroup *)sender {
+    BKMacToolbarEntry *e = _entries[sender.itemIdentifier];
+    NSInteger idx = sender.selectedIndex;
+    if (!e || e.suppressing || e.disabled || idx < 0) return;
+    e.liveValue = (double)idx;
+    e.dirtyChanged = YES;
+    [self invalidateSyncCache];
+    [self pushEvent:BK_EV_NATIVE_CONTROL_CHANGED a:e.itemId b:BK_NCTL_KIND_SEGMENTED c:(uint32_t)idx x:(float)idx text:nil];
 }
 
 - (void)onToolbarSliderAction:(NSSlider *)sender {
@@ -582,6 +759,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
     if (!enabled) {
         _active = NO;
         if (win.toolbar && win.toolbar.delegate == self) {
+            win.toolbar.allowsUserCustomization = NO; // there is nothing in it
             while (win.toolbar.items.count > 0) {
                 [win.toolbar removeItemAtIndex:(NSInteger)win.toolbar.items.count - 1];
             }
@@ -610,20 +788,32 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         tb.delegate = self;
     }
 
+    BOOL customizable = (cfg->flags & BK_MTB_CUSTOMIZABLE) != 0u;
+    _autosaves = (cfg->flags & BK_MTB_AUTOSAVE) != 0u;
+    if (tb.allowsUserCustomization != customizable) tb.allowsUserCustomization = customizable;
+    [self follow:customizable ? tb : nil];
+    if (@available(macOS 15.0, *)) tb.allowsDisplayModeCustomization = customizable;
+
     NSWindowToolbarStyle targetStyle = _compact ? NSWindowToolbarStyleUnifiedCompact : NSWindowToolbarStyleUnified;
+    if ((cfg->flags & BK_MTB_STYLE_EXPANDED) != 0u) targetStyle = NSWindowToolbarStyleExpanded;
     if (win.toolbarStyle != targetStyle) win.toolbarStyle = targetStyle;
 
     NSWindowTitleVisibility targetVis = (cfg->flags & BK_MTB_SHOW_TITLE) ? NSWindowTitleVisible : NSWindowTitleHidden;
     if (win.titleVisibility != targetVis) win.titleVisibility = targetVis;
 
     NSToolbarDisplayMode targetDisp = (cfg->flags & BK_MTB_SHOW_LABELS) ? NSToolbarDisplayModeIconAndLabel : NSToolbarDisplayModeIconOnly;
-    if (tb.displayMode != targetDisp) tb.displayMode = targetDisp;
+    // Names or no names is the person's choice where they can change the toolbar, until the app asks for something else
+    if (tb.displayMode != targetDisp && (!customizable || (_appDisplay != -2 && _appDisplay != (NSInteger)targetDisp))) {
+        _placing = YES;
+        tb.displayMode = targetDisp;
+        _placing = NO;
+    }
+    _appDisplay = (NSInteger)targetDisp;
+    BOOL named = tb.displayMode == NSToolbarDisplayModeIconAndLabel;
 
     NSString *titleStr = bk_utf8_slice(strings, stringsLen, cfg->title_off, cfg->title_len);
     NSString *subStr = bk_utf8_slice(strings, stringsLen, cfg->subtitle_off, cfg->subtitle_len);
-    if (cfg->title_len > 0 && ![win.title isEqualToString:titleStr]) {
-        win.title = titleStr;
-    }
+    if (![win.title isEqualToString:titleStr]) win.title = titleStr; // an empty one too: the last page's would be wrong here
     if (@available(macOS 11.0, *)) {
         NSString *curSub = win.subtitle ?: @"";
         if (![curSub isEqualToString:subStr]) {
@@ -698,21 +888,27 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         BOOL bordered = (d->flags & BK_MTB_IFLAG_UNBORDERED) == 0u;
         BOOL hasTint = (d->flags & BK_MTB_IFLAG_HAS_TINT) != 0u && d->tint_a > 0.01f;
         BOOL highPri = (d->flags & BK_MTB_IFLAG_HIGH_PRIORITY) != 0u;
+        BOOL destructive = (d->flags & BK_MTB_IFLAG_DESTRUCTIVE) != 0u;
+        BOOL filled = prominent && d->kind == BK_MTB_ITEM_BUTTON && !bk_toolbar_has_prominence();
 
         BKMacToolbarEntry *entry = _entries[ident];
+        // A group is made for its number of tabs
+        BOOL moreTabs = entry.tabsGroup && entry.tabsGroup.subitems.count != bk_toolbar_tab_names(itsStr).count;
         BOOL isOver = (d->flags & BK_MTB_IFLAG_OVER_INSPECTOR) != 0u;
-        if (entry && (entry.kind != d->kind || entry.over != isOver)) {
+        if (entry && (entry.kind != d->kind || entry.over != isOver || (entry.filledButton != nil) != filled || moreTabs)) {
             if (entry.searchItem) entry.searchItem.searchField.delegate = nil;
             [_entries removeObjectForKey:ident];
             [_entriesById removeObjectForKey:@(d->item_id)];
             entry = nil;
             kindReplaced = YES;
             // Remove old item from toolbar before reinserting new class
+            _placing = YES;
             for (NSInteger r = (NSInteger)tb.items.count - 1; r >= 0; r--) {
                 if ([tb.items[(NSUInteger)r].itemIdentifier isEqualToString:ident]) {
                     [tb removeItemAtIndex:r];
                 }
             }
+            _placing = NO;
         }
 
         BOOL isNew = NO;
@@ -753,6 +949,19 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
                 NSMenuToolbarItem *mi = [[NSMenuToolbarItem alloc] initWithItemIdentifier:ident];
                 entry.menuItem = mi;
                 entry.toolbarItem = mi;
+            } else if (d->kind == BK_MTB_ITEM_SEGMENTED && !isOver) {
+                // The page's tabs, which AppKit makes a menu where a window is too narrow for them
+                NSArray<NSString *> *names = bk_toolbar_tab_names(itsStr);
+                NSToolbarItemGroup *grp = [NSToolbarItemGroup groupWithItemIdentifier:ident titles:names
+                                                                        selectionMode:NSToolbarItemGroupSelectionModeSelectOne
+                                                                               labels:names target:self action:@selector(onToolbarTabsAction:)];
+                grp.controlRepresentation = NSToolbarItemGroupControlRepresentationAutomatic;
+                grp.autovalidates = NO;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+                if (@available(macOS 27.0, *)) grp.role = NSToolbarItemGroupRoleTabs;
+#endif
+                entry.tabsGroup = grp;
+                entry.toolbarItem = grp;
             } else if (d->kind == BK_MTB_ITEM_SEGMENTED) {
                 NSToolbarItem *ti = [[NSToolbarItem alloc] initWithItemIdentifier:ident];
                 NSSegmentedControl *seg = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(0, 0, 120, 32)];
@@ -763,24 +972,21 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
                 }
                 seg.target = self;
                 seg.action = @selector(onToolbarSegmentedAction:);
-                ti.view = seg;
-                if (isOver) {
-                    // It narrows from the right, and what no longer fits is cut off
-                    NSView *box = [[NSView alloc] initWithFrame:seg.frame];
-                    box.clipsToBounds = YES;
-                    box.translatesAutoresizingMaskIntoConstraints = NO;
-                    seg.translatesAutoresizingMaskIntoConstraints = NO;
-                    [box addSubview:seg];
-                    entry.overWidth = [box.widthAnchor constraintEqualToConstant:120.0];
-                    entry.overWhole = [seg.trailingAnchor constraintEqualToAnchor:box.trailingAnchor];
-                    [NSLayoutConstraint activateConstraints:@[
-                        entry.overWhole,
-                        [seg.leadingAnchor constraintEqualToAnchor:box.leadingAnchor],
-                        [seg.topAnchor constraintEqualToAnchor:box.topAnchor],
-                        [seg.bottomAnchor constraintEqualToAnchor:box.bottomAnchor],
-                    ]];
-                    ti.view = box;
-                }
+                // It narrows from the right, and what no longer fits is cut off
+                NSView *box = [[NSView alloc] initWithFrame:seg.frame];
+                box.clipsToBounds = YES;
+                box.translatesAutoresizingMaskIntoConstraints = NO;
+                seg.translatesAutoresizingMaskIntoConstraints = NO;
+                [box addSubview:seg];
+                entry.overWidth = [box.widthAnchor constraintEqualToConstant:120.0];
+                entry.overWhole = [seg.trailingAnchor constraintEqualToAnchor:box.trailingAnchor];
+                [NSLayoutConstraint activateConstraints:@[
+                    entry.overWhole,
+                    [seg.leadingAnchor constraintEqualToAnchor:box.leadingAnchor],
+                    [seg.topAnchor constraintEqualToAnchor:box.topAnchor],
+                    [seg.bottomAnchor constraintEqualToAnchor:box.bottomAnchor],
+                ]];
+                ti.view = box;
                 entry.segmentedControl = seg;
                 entry.toolbarItem = ti;
             } else if (d->kind == BK_MTB_ITEM_SLIDER) {
@@ -808,6 +1014,11 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
                 ti.autovalidates = NO;
                 ti.target = self;
                 ti.action = @selector(onToolbarButtonAction:);
+                if (filled) {
+                    NSButton *b = [NSButton buttonWithTitle:@"" target:self action:@selector(onToolbarFilledAction:)];
+                    b.bezelStyle = NSBezelStylePush; // that of a toolbar button takes no colour
+                    ti.view = entry.filledButton = b;
+                }
                 entry.toolbarItem = ti;
             }
             _entries[ident] = entry;
@@ -832,17 +1043,29 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         NSToolbarItemVisibilityPriority wantPri = highPri ? NSToolbarItemVisibilityPriorityHigh : NSToolbarItemVisibilityPriorityStandard;
         if (ti.visibilityPriority != wantPri) ti.visibilityPriority = wantPri;
 
-        if (d->kind == BK_MTB_ITEM_BUTTON || d->kind == BK_MTB_ITEM_MENU) {
+        if (filled) {
+            NSButton *b = entry.filledButton;
+            b.image = symStr.length > 0 ? [NSImage imageWithSystemSymbolName:symStr accessibilityDescription:nil] : nil;
+            b.title = (ttlStr.length > 0 || b.image) ? ttlStr : lblStr;
+            b.imagePosition = b.title.length == 0 ? NSImageOnly : (b.image ? NSImageLeading : NSNoImage);
+            b.bezelColor = destructive ? NSColor.systemRedColor
+                : (hasTint ? [NSColor colorWithSRGBRed:d->tint_r green:d->tint_g blue:d->tint_b alpha:d->tint_a] : NSColor.controlAccentColor);
+            b.accessibilityLabel = lblStr.length > 0 ? lblStr : ttlStr;
+            b.enabled = ti.enabled = !disabled;
+            [b sizeToFit];
+        } else if (d->kind == BK_MTB_ITEM_BUTTON || d->kind == BK_MTB_ITEM_MENU) {
             if (ti.bordered != bordered) ti.bordered = bordered;
             if (ti.enabled != !disabled) ti.enabled = !disabled;
-            if (![entry.lastSymbol isEqualToString:symStr]) {
+            BOOL red = destructive && !prominent; // a prominent one is red all over
+            NSString *face = red ? [symStr stringByAppendingString:@"|red"] : symStr;
+            if (![entry.lastSymbol isEqualToString:face]) {
                 if (symStr.length > 0) {
                     NSImage *img = [NSImage imageWithSystemSymbolName:symStr accessibilityDescription:(lblStr.length > 0 ? lblStr : ttlStr)];
-                    ti.image = img;
+                    ti.image = red ? [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[NSColor.systemRedColor]]] : img;
                 } else {
                     ti.image = nil;
                 }
-                entry.lastSymbol = symStr;
+                entry.lastSymbol = face;
             }
             // A symbol the system doesn't have would leave an empty button
             NSString *words = (ttlStr.length > 0 || ti.image) ? ttlStr : lblStr;
@@ -850,10 +1073,23 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
                 ti.title = words;
                 entry.lastTitle = words;
             }
+            // A button of words has them inside it already where names stand below the buttons
+            NSString *below = named && [words isEqualToString:lblStr] ? @"" : lblStr;
+            if (![ti.label isEqualToString:below]) {
+                ti.label = below;
+                if (d->kind == BK_MTB_ITEM_BUTTON) {
+                    NSMenuItem *inMenu = below.length > 0 ? nil : [[NSMenuItem alloc] initWithTitle:lblStr action:@selector(onToolbarOverflowButton:) keyEquivalent:@""];
+                    inMenu.target = self;
+                    inMenu.representedObject = ident;
+                    ti.menuFormRepresentation = inMenu; // nil for the one that AppKit makes of the label
+                }
+            }
             if (@available(macOS 26.0, *)) {
                 NSToolbarItemStyle wantStyle = prominent ? NSToolbarItemStyleProminent : NSToolbarItemStylePlain;
                 if (ti.style != wantStyle) ti.style = wantStyle;
-                if (prominent && hasTint) {
+                if (prominent && destructive) {
+                    ti.backgroundTintColor = NSColor.systemRedColor;
+                } else if (prominent && hasTint) {
                     ti.backgroundTintColor = [NSColor colorWithSRGBRed:d->tint_r green:d->tint_g blue:d->tint_b alpha:d->tint_a];
                 } else if (ti.backgroundTintColor != nil) {
                     ti.backgroundTintColor = nil;
@@ -876,6 +1112,42 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
                     entry.lastMenuBytes = bk_copy_bytes_data(mSlice, mBytes);
                     entry.lastMenuStrBytes = bk_copy_bytes_data(strings, stringsLen);
                 }
+            }
+        } else if (entry.tabsGroup) {
+            NSToolbarItemGroup *grp = entry.tabsGroup;
+            if (grp.enabled != !disabled) grp.enabled = !disabled;
+            NSArray<NSString *> *names = bk_toolbar_tab_names(itsStr), *faces = [itsStr componentsSeparatedByString:@"\t"];
+            BOOL itemsChanged = isNew || ![entry.lastItems isEqualToString:itsStr];
+            if (itemsChanged) {
+                BOOL pictures = NO;
+                for (NSUInteger k = 0; k < names.count && k < grp.subitems.count; k++) {
+                    // "sf:folder|Files": the name is for VoiceOver, the pointer and the menu
+                    NSToolbarItem *tab = grp.subitems[k];
+                    NSString *symbol = [faces[k] hasPrefix:@"sf:"] ? [[faces[k] substringFromIndex:3] componentsSeparatedByString:@"|"].firstObject : nil;
+                    NSImage *img = symbol.length > 0 ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:names[k]] : nil;
+                    tab.image = img;
+                    tab.title = img ? @"" : names[k];
+                    tab.label = tab.paletteLabel = names[k];
+                    tab.toolTip = img ? names[k] : nil;
+                    if (img) pictures = YES;
+                }
+                entry.tabsHavePictures = pictures;
+                entry.lastItems = itsStr;
+            }
+            // Words need no name below them either
+            NSString *below = named && !entry.tabsHavePictures ? @"" : lblStr;
+            if (![grp.label isEqualToString:below]) grp.label = below;
+            BOOL appChangedVal = isNew || itemsChanged || ((d->flags & BK_MTB_IFLAG_FORCE_VALUE) != 0u) ||
+                                 (fabs(d->value - entry.lastAppValue) > 1e-6);
+            entry.lastAppValue = d->value;
+            if (appChangedVal && names.count > 0) {
+                NSInteger wantIdx = MAX(0, MIN((NSInteger)llround(d->value), (NSInteger)names.count - 1));
+                if (grp.selectedIndex != wantIdx) {
+                    entry.suppressing = YES;
+                    grp.selectedIndex = wantIdx;
+                    entry.suppressing = NO;
+                }
+                entry.liveValue = (double)wantIdx;
             }
         } else if (d->kind == BK_MTB_ITEM_SEGMENTED && entry.segmentedControl) {
             NSSegmentedControl *seg = entry.segmentedControl;
@@ -1052,12 +1324,13 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
         }
     }
 
-    _wantedIds = [desiredIds copy];
-    [_orderedIds setArray:desiredIds];
+    _givenIds = [desiredIds copy];
+    _wantedIds = customizable ? [self arranged:_givenIds] : _givenIds;
+    [_orderedIds setArray:_wantedIds];
     _over = over.count > 0u ? over : nil;
     _overFor = -1.0;
     if (_over) [self followInspector];
-    else [self showItems:desiredIds in:tb replaced:kindReplaced];
+    else [self showItems:_wantedIds in:tb replaced:kindReplaced];
     if (!_over) _overRests = NO;
 
     if (@available(macOS 13.0, *)) {
@@ -1084,6 +1357,9 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
 
 /// Brings the toolbar's items in line with `desiredIds`.
 - (void)showItems:(NSArray<NSToolbarItemIdentifier> *)desiredIds in:(NSToolbar *)tb replaced:(BOOL)replaced {
+    if (_arranging || tb.customizationPaletteIsRunning) return; // the person has it in hand, and we are asked again after that
+    BOOL placed = _placing;
+    _placing = YES;
     // Minimal diff against tb.items so active NSSearchToolbarItem keeps focus when sibling items change!
     NSMutableArray<NSToolbarItemIdentifier> *curIds = [NSMutableArray arrayWithCapacity:tb.items.count];
     for (NSToolbarItem *it in tb.items) {
@@ -1126,6 +1402,7 @@ static NSToolbarItemIdentifier const BKToolbarInspectorTrackId = @"bk.tb.track.i
             [tb removeItemAtIndex:(NSInteger)tb.items.count - 1];
         }
     }
+    _placing = placed;
 }
 
 /// The view that a toolbar shows an item in. AppKit has no public way from one to the other.
@@ -1135,6 +1412,15 @@ static NSView *bk_toolbar_viewer(NSView *in, NSToolbarItem *item) {
     }
     for (NSView *v in in.subviews) {
         NSView *found = [v isKindOfClass:BKCanvasView.class] ? nil : bk_toolbar_viewer(v, item);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static NSView *bk_first_view(NSView *in, Class kind) {
+    if ([in isKindOfClass:kind]) return in;
+    for (NSView *v in in.subviews) {
+        NSView *found = bk_first_view(v, kind);
         if (found) return found;
     }
     return nil;
@@ -1266,6 +1552,10 @@ static NSView *bk_toolbar_viewer(NSView *in, NSToolbarItem *item) {
     if (!e) {
         if (outValue) *outValue = 0.0;
         return 0u;
+    }
+    // AppKit makes the control of a page's tabs as it shows them, and `bk look` clicks on it
+    if (e.tabsGroup && !e.segmentedControl.window) {
+        e.segmentedControl = (NSSegmentedControl *)bk_first_view(bk_toolbar_viewer(_canvas.window.contentView.superview, e.tabsGroup), NSSegmentedControl.class);
     }
     if (outValue) *outValue = e.liveValue;
     uint32_t fl = BK_MTB_POLL_ACTIVE;

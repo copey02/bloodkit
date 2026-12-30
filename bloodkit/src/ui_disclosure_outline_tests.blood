@@ -1,0 +1,597 @@
+/// The compact inspector, what folds away in a form, and lists whose rows form a tree.
+namespace bloodkit
+
+priv enum FoldMsg { Toggle(str), Open(str), Save }
+
+priv struct FoldTest {
+    more: bool = false
+    inner: bool = false
+    adv: bool = false
+    name: str = ""
+    count: u64 = 3u64
+}
+
+/// A form with a section that folds as a whole, and one with a row that folds two others and a second such row.
+priv fn fold_form(mut t: FoldTest, mut p: Page<FoldMsg>) {
+    p.form { f =>
+        f.section("Plant") { s =>
+            s.value("Room", "Kitchen")
+            s.disclosure("more", "More", mut t.more) { s =>
+                s.value("Pot", "Clay")
+                s.disclosure("inner", "Soil", mut t.inner) { s => s.value("Mix", "Peat") }
+                s.text_field("name", "Name", mut t.name, "Fern")
+            }
+            s.value("Light", "Bright")
+        }
+        f.disclosure_ex("adv", "Advanced", "For people who know.", mut t.adv) { s => s.value("Seed", "42"); s.button("save", "Save", .Save) }
+    }
+}
+
+priv fn fold_draw(mut t: FoldTest, clicked: str) -> App<FoldMsg> {
+    let inp = UiFrameInputs.empty()
+    inp.clicked_id = clicked.clone()
+    let app = App.new<FoldMsg>(move inp)
+    app.page("p", "P") { p => fold_form(mut t, mut p) }
+    app
+}
+
+@tag("vm")
+test "disclosures: a click turns the binding round, and what is hidden stays in the plan" {
+    let t = FoldTest {}
+    let app = fold_draw(mut t, "")
+    assert(!app.binding_changed && !t.more && !t.adv)
+    let secs = app.plan.destinations[0].root_page.form_sections.clone()
+    assert(secs.len() == 2u64 && secs[0].controls.len() == 7u64)
+    let c = secs[0].controls.clone()
+    assert(c[1].kind == UI_CTRL_DISCLOSURE && c[1].label == "More" && !c[1].bool_val && c[1].indent == 0u32 && c[1].disclosure_id == "")
+    assert(c[2].disclosure_id == c[1].id && c[2].indent == 1u32 && c[2].label == "Pot")
+    assert(c[3].kind == UI_CTRL_DISCLOSURE && c[3].disclosure_id == c[1].id && c[3].indent == 1u32)
+    assert(c[4].disclosure_id == c[3].id && c[4].indent == 2u32)
+    assert(c[5].disclosure_id == c[1].id && c[5].indent == 1u32 && c[6].disclosure_id == "" && c[6].indent == 0u32)
+    assert(ui_can_fold(secs[0]) && ui_can_fold(secs[1]))
+    assert(secs[1].is_disclosure && !secs[1].disclosure_open && secs[1].footer == "For people who know." && secs[1].controls.len() == 2u64)
+
+    let opened = fold_draw(mut t, "more")
+    assert(opened.binding_changed && t.more && !t.adv && opened.plan.destinations[0].root_page.form_sections[0].controls[1].bool_val)
+    let section = fold_draw(mut t, "adv")
+    assert(section.binding_changed && t.adv && section.plan.destinations[0].root_page.form_sections[1].disclosure_open)
+    let _ = fold_draw(mut t, "more")
+    assert(!t.more && t.adv)
+    // The draw after a binding changed gets the same click, already used
+    let inp = UiFrameInputs.empty()
+    inp.clicked_id = "more"
+    inp.consumed = true
+    let again = App.new<FoldMsg>(move inp)
+    again.page("p", "P") { p => fold_form(mut t, mut p) }
+    assert(!t.more && !again.binding_changed)
+    assert(!ui_can_fold(UiFormSectionPlan { title: "", footer: "", controls: [ui_ctrl_base(UI_CTRL_TEXT, "t", "T")] }))
+}
+
+/// A context in the middle of a frame at `now`.
+priv fn fold_frame(mut st: AppController, now: f64, reduce: bool = false) needs { BkHost } {
+    let prefs = st.win.prefs
+    prefs.reduce_motion = if reduce { 1u32 } else { 0u32 }
+    prefs.increase_contrast = 0u32
+    ctx_begin_frame_at(mut st.ctx, st.win.handle, 400.0, 900.0, 2.0, true, now, prefs)
+}
+
+priv fn fold_near(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+@tag("metal")
+test "disclosures: rows are cut like a blind, and the line above a hidden row goes with it" {
+    provide { BkHost, std.sys.Host } {
+        let st = AppController.create(WindowConfig.headless("Fold", 400.0, 900.0))
+        let t = FoldTest {}
+        let sec = fold_draw(mut t, "").plan.destinations[0].root_page.form_sections[0].clone()
+        // As `ui_mac_form_size` has them: 30 high, and a line below each but the last
+        let whole: Vec<f32> = [31.0, 31.0, 31.0, 31.0, 31.0, 31.0, 30.0]
+        fold_frame(mut st, 10.0)
+        let shown = whole.clone()
+        let h = ui_fold_rows(mut st.ctx, sec, mut shown, 0u64)
+        assert(fold_near(h, 92.0) && shown[0] == 31.0 && shown[1] == 31.0 && shown[2] == 0.0 && shown[3] == 0.0 && shown[4] == 0.0 && shown[5] == 0.0 && shown[6] == 30.0)
+
+        // Opening: never lower than before, the inner one stays closed, and it ends at the whole height
+        t.more = true
+        sec = fold_draw(mut t, "").plan.destinations[0].root_page.form_sections[0].clone()
+        let now: f64 = 10.0
+        let last: f32 = 92.0
+        let cut = 0u64
+        for _ in 0u64..60u64 {
+            now = now + 1.0 / 60.0
+            fold_frame(mut st, now)
+            shown = whole.clone()
+            let h = ui_fold_rows(mut st.ctx, sec, mut shown, 0u64)
+            assert(h >= last - 0.01 && shown[4] == 0.0 && shown[6] == 30.0)
+            // The rows above the cut are whole, and those below it are hidden
+            if shown[2] < 31.0 { assert(shown[3] == 0.0 && shown[5] == 0.0) }
+            if h > 93.0 && h < 184.0 { cut = cut + 1u64 }
+            last = h
+            if !ctx_disclosure_moves(st.ctx) { break }
+        }
+        assert(cut > 3u64 && fold_near(last, 185.0) && !ctx_disclosure_moves(st.ctx))
+
+        // The last row of a card has no line. When only it folds, the row above gives up its own
+        let two = UiFormSectionPlan { title: "", footer: "", controls: [ui_ctrl_base(UI_CTRL_DISCLOSURE, "two", "Two"), ui_ctrl_base(UI_CTRL_VALUE, "", "V")] }
+        two.controls[1].disclosure_id = "two"
+        two.controls[1].indent = 1u32
+        fold_frame(mut st, now + 1.0)
+        shown = [31.0, 30.0]
+        assert(ui_fold_rows(mut st.ctx, two, mut shown, 0u64) == 30.0 && shown[0] == 30.0 && shown[1] == 0.0)
+        // Dense forms have no lines to give up
+        st.ctx.form_layout = .Inspector
+        shown = [24.0, 24.0]
+        assert(ui_fold_rows(mut st.ctx, two, mut shown, 0u64) == 24.0 && shown[0] == 24.0)
+
+        // With Reduce Motion it is there at once
+        two.controls[0].bool_val = true
+        fold_frame(mut st, now + 1.1, true)
+        st.ctx.form_layout = .Grouped
+        shown = [31.0, 30.0]
+        assert(ui_fold_rows(mut st.ctx, two, mut shown, 0u64) == 61.0 && !ctx_disclosure_moves(st.ctx))
+        window_destroy(st.win)
+    }
+}
+
+/// Draws the page in a pane 280 points wide, as the inspector does, or as an ordinary page 400 points wide.
+priv fn fold_show(mut st: AppController, mut rt: UiWindowRuntime, page: UiPagePlan, now: f64, in_inspector: bool, reduce: bool = false) -> bool needs { BkHost } {
+    fold_frame(mut st, now, reduce)
+    let area = Rect.new(if in_inspector { 120.0 } else { 0.0 }, 0.0, if in_inspector { 280.0 } else { 400.0 }, 900.0)
+    let moving = ui_mac_draw_page(mut rt, mut st.ctx, st.win.handle, area, page, in_inspector, false, 0.0)
+    moving || ctx_disclosure_moves(st.ctx)
+}
+
+priv fn fold_hit(ctx: RenderContext, id: str) -> Option<HitRegion> {
+    for h in ctx.hit_regions { if h.id == id { return .Some(h.clone()) } }
+    .None
+}
+
+priv fn fold_mid(r: Rect) -> Point { Point.new(r.x + r.w * 0.5, r.y + r.h * 0.5) }
+
+priv fn fold_text(ctx: RenderContext, text: str) -> Option<Rect> {
+    for h in ctx.hit_regions { if h.label == text && (h.role == AX_ROLE_STATIC_TEXT || h.role == AX_ROLE_HEADING) { return .Some(h.rect) } }
+    .None
+}
+
+@tag("metal")
+test "disclosures: the title is one button, on a page and in the inspector, and at rest nothing moves" {
+    provide { BkHost, std.sys.Host } {
+        for in_inspector in [false, true] {
+            let st = AppController.create(WindowConfig.headless("Fold", 400.0, 900.0))
+            let rt = UiWindowRuntime.new("Fold", "dev.bloodkit.test.fold")
+            let t = FoldTest {}
+            let page = fold_draw(mut t, "").plan.destinations[0].root_page.clone()
+            assert(!fold_show(mut st, mut rt, page, 5.0, in_inspector))
+            let .Some(head) = fold_hit(st.ctx, page.form_sections[1].disclosure_id) else { assert(false); return }
+            assert(head.role == AX_ROLE_BUTTON && head.label == "Advanced" && head.value_str == "Collapsed" && head.rect.h >= 24.0)
+            assert(fold_hit(st.ctx, page.form_sections[0].controls[1].id) is .Some(row) && row.value_str == "Collapsed")
+            // Hidden rows aren't there for VoiceOver either, and the title is read once
+            assert(fold_text(st.ctx, "Pot") is .None && fold_text(st.ctx, "Seed") is .None && fold_text(st.ctx, "Advanced") is .None)
+            let .Some(light) = fold_text(st.ctx, "Light") else { assert(false); return }
+
+            t.more = true
+            t.adv = true
+            page = fold_draw(mut t, "").plan.destinations[0].root_page.clone()
+            let now: f64 = 5.0
+            let frames = 0u64
+            while frames < 120u64 {
+                now = now + 1.0 / 60.0
+                frames = frames + 1u64
+                if !fold_show(mut st, mut rt, page, now, in_inspector) { break }
+            }
+            assert(frames > 5u64 && frames < 60u64)
+            assert(!fold_show(mut st, mut rt, page, now + 0.5, in_inspector))
+            assert(fold_text(st.ctx, "Pot") is .Some(_) && fold_text(st.ctx, "Mix") is .None && fold_text(st.ctx, "Seed") is .Some(_))
+            assert(fold_hit(st.ctx, page.form_sections[1].disclosure_id) is .Some(open) && open.value_str == "Expanded")
+            let .Some(below) = fold_text(st.ctx, "Light") else { assert(false); return }
+            assert(below.y > light.y + 70.0)
+            // What is in a disclosure starts further in than what is around it
+            let .Some(pot) = fold_text(st.ctx, "Pot") else { assert(false); return }
+            assert(fold_near(pot.x - below.x, UI_FOLD_INDENT))
+
+            // Reduce Motion: closed in the first frame
+            t.more = false
+            t.adv = false
+            page = fold_draw(mut t, "").plan.destinations[0].root_page.clone()
+            assert(!fold_show(mut st, mut rt, page, now + 1.0, in_inspector, true))
+            assert(fold_text(st.ctx, "Light") is .Some(r) && fold_near(r.y, light.y))
+            window_destroy(st.win)
+        }
+    }
+}
+
+/// A row of every kind that has a label and a control.
+priv fn fold_every(mut p: Page<FoldMsg>) {
+    let on = true
+    let pick = 1u64
+    let at = 1700000000.0f64
+    let n = 3.0f64
+    let v: f32 = 0.5
+    let col = Color.hex(0x3366CCu32, 1.0)
+    let text = "Fern"
+    let notes = "Likes shade"
+    p.form { f =>
+        f.section("One") { s =>
+            s.value("Room", "Kitchen")
+            s.switch("on", "Watered", mut on)
+            s.picker("pick", "Pot", mut pick, ["Clay", "Plastic"])
+            s.segmented("seg", "Size", mut pick, ["S", "M"])
+            s.text_field("name", "Name", mut text, "Name")
+            s.date_picker("day", "Bought", mut at)
+            s.color_picker("col", "Colour", mut col)
+            s.stepper("n", "Leaves", mut n, 0.0, 9.0, 1.0)
+            s.slider("v", "Light", mut v, 0.0, 1.0)
+        }
+        f.section("Two") { s =>
+            s.text_area("notes", "Notes", mut notes, 60.0)
+            s.button("water", "Water", .Save)
+            s.prominent_button("go", "Go", "", .Save)
+        }
+    }
+}
+
+@tag("metal")
+test "inspector: rows are 24 points high, sections reach from edge to edge, and AppKit's controls are small" {
+    provide { BkHost, std.sys.Host } {
+        let st = AppController.create(WindowConfig.headless("Dense", 400.0, 900.0))
+        let app = App.new<FoldMsg>(UiFrameInputs.empty())
+        app.page("p", "P") { p => fold_every(mut p) }
+        let page = app.plan.destinations[0].root_page.clone()
+        assert(ui_mac_form_layout(page, true) is .Inspector && ui_mac_form_layout(page, false) is .Grouped)
+        fold_frame(mut st, 1.0)
+        st.ctx.form_layout = .Inspector
+        let size = ui_mac_form_size(mut st.ctx, page.form_sections.view_of(), 280.0, true)
+        for i in 0u64..9u64 { assert(size.row_hs[i] == 24.0 && size.shown_hs[i] == 24.0) }
+        assert(size.group_hs[0] == 216.0 && size.box_ws[0] == 256.0)
+
+        let rt = UiWindowRuntime.new("Dense", "dev.bloodkit.test.dense")
+        assert(!fold_show(mut st, mut rt, page, 2.0, true))
+        // One line between the two sections, one pixel high and as wide as the pane. No box
+        let rules = 0u64
+        for l in 0u64..st.ctx.ui_layers.len() {
+            for q in st.ctx.ui_layers[l] {
+                if q.fill_color.w > 0.01 && fold_near(q.rect.w, 1.0) && fold_near(q.rect.z, 560.0) { rules = rules + 1u64; assert(fold_near(q.rect.x, 240.0)) }
+            }
+        }
+        assert(rules == 1u64)
+        // Labels stand 12 points from the edge
+        for text in ["One", "Room", "Watered", "Light", "Two"] { assert(fold_text(st.ctx, text) is .Some(r) && fold_near(r.x, 132.0)) }
+
+        // A page can be as compact, and an inspector can keep its boxes
+        page.form_style = .Inspector
+        assert(ui_mac_form_layout(page, false) is .Inspector)
+        page.form_style = .Grouped
+        assert(ui_mac_form_layout(page, true) is .Grouped)
+        page.form_style = .Plain
+        assert(ui_mac_form_layout(page, true) is .Grouped)
+        window_destroy(st.win)
+    }
+}
+
+priv fn dense_of(mut st: AppController, label: str, text: str) -> f32 needs { BkHost } {
+    let sec = UiFormSectionPlan { title: "", footer: "", controls: [ui_ctrl_base(UI_CTRL_VALUE, "", label)] }
+    sec.controls[0].text = text.clone()
+    ui_mac_inspector_form_size(mut st.ctx, [sec], 280.0, true).row_hs[0]
+}
+
+@tag("metal")
+test "inspector: a long value wraps, and past three lines goes below its label" {
+    provide { BkHost, std.sys.Host } {
+        let st = AppController.create(WindowConfig.headless("Dense", 400.0, 900.0))
+        fold_frame(mut st, 1.0)
+        st.ctx.form_layout = .Inspector
+        assert(dense_of(mut st, "Room", "Kitchen") == 24.0)
+        let two = dense_of(mut st, "Room", "On the shelf above the sink in the big kitchen")
+        assert(two > 24.0 && two <= 24.0 + DENSE_LINE_H * 2.0)
+        let long = "On the shelf above the kitchen sink. "
+        let sec = ui_ctrl_base(UI_CTRL_VALUE, "", "Room")
+        sec.text = "${long}${long}${long}${long}${long}${long}"
+        let col = dense_label_col(256.0)
+        let below = dense_value_row(mut st.ctx, sec, 256.0, col)
+        assert(below.fit.below && below.fit.value_w == 256.0 && below.fit.value_lines > 1u64)
+        assert(fold_near(dense_of(mut st, "Room", sec.text), 24.0 + DENSE_LINE_H * below.fit.value_lines.to_f32() + 2.0))
+        sec.text = "On the shelf above the sink in the big kitchen"
+        let beside = dense_value_row(mut st.ctx, sec, 256.0, col)
+        assert(!beside.fit.below && beside.fit.label_w == col && beside.fit.value_lines <= DENSE_VALUE_LINES)
+        window_destroy(st.win)
+    }
+}
+
+@tag("vm")
+test "inspector: a style asked for before or after the form is the same" {
+    for after in [false, true] {
+        let app = App.new<FoldMsg>(UiFrameInputs.empty())
+        app.destination("a", "A", "a") { d =>
+            if !after { d.form_style(.Plain) }
+            d.form { f => f.section("One") { s => s.value("A", "B") }; f.section("Two") { s => s.style(.Grouped); s.value("A", "B") } }
+            if after { d.form_style(.Plain) }
+        }
+        let page = app.plan.destinations[0].root_page.clone()
+        assert(page.form_style is .Plain && page.form_sections[0].style is .Plain && page.form_sections[1].style is .Grouped)
+    }
+}
+
+@tag("vm")
+test "inspector: with nothing selected it says so" {
+    for (says, declares, body, title, enabled) in [
+        ("", false, false, "", false), ("", true, false, "No Selection", false), ("No Plant Selected", false, false, "No Plant Selected", true),
+        ("No Plant Selected", true, false, "No Plant Selected", true), ("No Plant Selected", true, true, "", false),
+    ] {
+        for platform in [PLATFORM_MACOS, PLATFORM_IOS] {
+            let inp = UiFrameInputs.empty()
+            inp.platform = platform
+            let app = App.new<FoldMsg>(move inp)
+            app.destination("a", "A", "a") { d =>
+                d.form { f => f.section("") { s => s.value("A", "B") } }
+                if says.len() > 0u64 { d.detail_placeholder(says) }
+                if declares { d.detail("one", "One") { p => if body { p.form { f => f.section("") { s => s.value("A", "B") } } } } }
+            }
+            let d = app.plan.destinations[0].clone()
+            assert(d.has_detail == (declares || says.len() > 0u64))
+            if !d.has_detail { continue }
+            let es = d.detail_page.empty_state.clone()
+            assert(es.title == title && es.enabled == enabled)
+            assert(d.detail_page.blocks.len() == 1u64 && (d.detail_page.blocks[0].kind == UI_BLOCK_EMPTY) == (title.len() > 0u64))
+            if title.len() > 0u64 { assert(es.kind is .NoSelection) }
+        }
+    }
+}
+
+// --- Outlines ---
+
+/// Three folders of three files, "f1" to "f3" with "f1_1" and so on, and a file at the end.
+priv struct TreeTest {
+    open: Vec<str> = Vec.new()
+    sel: SelectionSet = SelectionSet.new()
+    place: UiKeyPlace = UiKeyPlace.none("tree")
+    top: f64 = 0.0
+    tapped: str = ""
+    built: u64 = 0u64
+}
+
+priv fn tree_ids() -> (Vec<str>, Vec<str>) {
+    let ids: Vec<str> = Vec.new()
+    let parents: Vec<str> = Vec.new()
+    for i in 1u64..4u64 {
+        ids.push("f${i}")
+        parents.push("")
+        for j in 1u64..4u64 { ids.push("f${i}_${j}"); parents.push("f${i}") }
+    }
+    ids.push("last")
+    parents.push("")
+    (move ids, move parents)
+}
+
+priv fn tree_join(v: Vec<str>) -> str {
+    let said = ""
+    for id in v { said = if said.len() == 0u64 { id.clone() } else { "${said} ${id}" } }
+    said
+}
+
+priv fn tree_shown(t: TreeTest) -> Vec<str> {
+    let (ids, parents) = tree_ids()
+    ui_outline_visible(ids.view_of(), parents.view_of(), t.open.view_of())
+}
+
+priv fn tree_row(mut r: Row<FoldMsg>, id: str, open: Vec<str>) {
+    r.id(id)
+    r.title(id)
+    r.depth(if id.contains("_") { 1u32 } else { 0u32 })
+    if id != "last" && !id.contains("_") {
+        r.children(open.contains(id))
+        r.on_toggle(.Toggle(id.clone()))
+    }
+    r.on_tap(.Open(id.clone()))
+}
+
+priv fn tree_draw(mut t: TreeTest, move inp: UiFrameInputs, bound: bool) -> App<FoldMsg> {
+    let app = App.new<FoldMsg>(move inp)
+    let shown = tree_shown(t)
+    let open = t.open.clone()
+    let built = 0u64
+    app.page("p", "P") { p =>
+        if bound {
+            p.outline_with_selection("tree", shown.len(), mut t.sel) { r => built = built + 1u64; tree_row(mut r, shown[r.index], open) }
+        } else {
+            p.outline("tree", shown.len()) { r => built = built + 1u64; tree_row(mut r, shown[r.index], open); r.selected(t.sel.contains(shown[r.index])) }
+        }
+    }
+    t.built = built
+    app
+}
+
+/// A bound list keeps its selection by itself. One the app keeps is told with the row's own message.
+priv fn tree_tap(bound: bool, id: str) -> str { if bound { "" } else { "open ${id};" } }
+
+/// One frame with a key, as the runtime gives it, and what the app does about it.
+priv fn tree_key(mut t: TreeTest, horiz: i32, bound: bool, move_by: i64 = 0i64) -> str {
+    let inp = UiFrameInputs.empty()
+    inp.key_list = "tree"
+    inp.key_horiz = horiz
+    inp.key_move = move_by
+    inp.key_place = t.place.clone()
+    inp.scroll_metrics.push(UiScrollMetric { id: "p::page0", offset_y: t.top, viewport_w: 0.0, viewport_h: 60.0, measured_row_h: 30.0, overscan_top: 1.0, overscan_bottom: 1.0, block_h: 0.0, header_hs: Vec.new(), footer_hs: Vec.new(), needs_row: false, lists: Vec.new(), varied: Vec.new(), away: Vec.new() })
+    let app = tree_draw(mut t, move inp, bound)
+    let col = app.plan.destinations[0].root_page.collections[0].clone()
+    if col.key_place.list.len() > 0u64 { t.place = col.key_place.clone() }
+    let said = ""
+    for m in move app.emitted {
+        match m {
+            .Toggle(id) => {
+                said = "${said}toggle ${id};"
+                let kept: Vec<str> = Vec.new()
+                let was = false
+                for o in t.open { if o == id { was = true } else { kept.push(o.clone()) } }
+                if !was { kept.push(id) }
+                t.open = move kept
+            }
+            .Open(id) => { said = "${said}open ${id};"; if !bound { t.sel.set_single(id) } }
+            .Save => {}
+        }
+    }
+    said
+}
+
+@tag("vm")
+test "outlines: which rows of a tree show" {
+    let (ids, parents) = tree_ids()
+    assert(tree_join(ui_outline_visible(ids.view_of(), parents.view_of(), [])) == "f1 f2 f3 last")
+    assert(tree_join(ui_outline_visible(ids.view_of(), parents.view_of(), ["f2", "gone"])) == "f1 f2 f2_1 f2_2 f2_3 f3 last")
+    // A row can come before the one it is under, an open one can be in a closed one, and one without its parent is at the top
+    let some = ["c", "a", "b", "orphan", "self"]
+    let over = ["b", "", "a", "nobody", "self"]
+    assert(tree_join(ui_outline_visible(some, over, ["b"])) == "a orphan self")
+    assert(tree_join(ui_outline_visible(some, over, ["a"])) == "a b orphan self")
+    assert(tree_join(ui_outline_visible(some, over, ["a", "b"])) == "a b c orphan self")
+    // Two that are under each other are under nothing: they don't show, and it ends
+    assert(ui_outline_visible(["x", "y"], ["y", "x"], ["x", "y"]).len() == 0u64)
+    assert(ui_outline_visible([], [], []).len() == 0u64)
+}
+
+@tag("vm")
+test "outlines: rows know their place, and the arrow is a click of its own" {
+    for bound in [false, true] {
+        let t = TreeTest { open: ["f1"] }
+        let app = tree_draw(mut t, UiFrameInputs.empty(), bound)
+        let col = app.plan.destinations[0].root_page.collections[0].clone()
+        assert(col.is_outline && col.total_count == 7u64 && col.has_selection == bound && col.sections.len() == 1u64)
+        let rows = col.sections[0].rows.clone()
+        assert(rows[0].is_outline && rows[0].has_children && rows[0].expanded && rows[0].depth == 0u32 && rows[0].toggle_id == "${rows[0].full_id}::toggle")
+        assert(rows[1].is_outline && !rows[1].has_children && rows[1].depth == 1u32 && rows[1].toggle_id == "" && !rows[4].expanded)
+        assert(ui_outline_indent(rows[0], false) == 16.0 && ui_outline_indent(rows[1], false) == 32.0 && ui_outline_indent(rows[1], true) == 44.0)
+
+        let inp = UiFrameInputs.empty()
+        inp.clicked_id = rows[0].toggle_id.clone()
+        let click = tree_draw(mut t, move inp, bound)
+        assert(click.emitted.len() == 1u64 && click.emitted[0] is .Toggle(id) && id == "f1")
+        assert(t.sel.is_empty())
+    }
+    // An ordinary list has none of it
+    assert(ui_outline_indent(UiRowPlan.new(0u64, "a", "a"), false) == 0.0)
+}
+
+@tag("vm")
+test "outlines: Left and Right open, close, and go up and down the tree" {
+    // The same with a bound selection, with one the app keeps itself, and with the row on and off the screen
+    for (bound, top) in [(true, 0.0f64), (false, 0.0f64), (true, 100000.0f64), (false, 100000.0f64)] {
+        let t = TreeTest { top }
+        // Nothing picked: nothing happens
+        assert(tree_key(mut t, 1i32, bound) == "" && t.sel.is_empty() && t.open.len() == 0u64)
+        assert(tree_key(mut t, 0i32, bound, 1i64) == tree_tap(bound, "f1") && t.sel.first() is .Some(a) && a == "f1")
+        // Right opens it, goes to its first row, and does nothing there
+        assert(tree_key(mut t, 1i32, bound) == "toggle f1;" && t.open.contains("f1") && t.sel.first() is .Some(b) && b == "f1")
+        assert(tree_key(mut t, 1i32, bound) == tree_tap(bound, "f1_1") && t.sel.first() is .Some(c) && c == "f1_1")
+        assert(tree_key(mut t, 1i32, bound) == "" && t.sel.first() is .Some(d) && d == "f1_1")
+        // Up and Down go on from there, and Left goes to the folder from any row in it
+        assert(tree_key(mut t, 0i32, bound, 2i64) == tree_tap(bound, "f1_3") && t.sel.first() is .Some(e) && e == "f1_3")
+        assert(tree_key(mut t, -1i32, bound) == tree_tap(bound, "f1") && t.sel.first() is .Some(f) && f == "f1")
+        assert(tree_key(mut t, -1i32, bound) == "toggle f1;" && t.open.len() == 0u64)
+        // Closed and at the top: Left has nowhere to go, and the keys stay
+        assert(tree_key(mut t, -1i32, bound) == "" && t.place.lead_id == "f1")
+        assert(tree_key(mut t, 0i32, bound, 1i64) == tree_tap(bound, "f2") && t.sel.first() is .Some(g) && g == "f2")
+        // A row without rows has nothing to open
+        assert(tree_key(mut t, 0i32, bound, UI_KEY_TO_END) == tree_tap(bound, "last"))
+        assert(tree_key(mut t, 1i32, bound) == "" && t.sel.first() is .Some(h) && h == "last")
+    }
+}
+
+@tag("vm")
+test "outlines: an arrow key does not build rows it doesn't need" {
+    let t = TreeTest {}
+    let _ = tree_key(mut t, 0i32, true, 1i64)
+    let _ = tree_key(mut t, 0i32, true)
+    let usual = t.built
+    let _ = tree_key(mut t, 1i32, true)
+    assert(t.built == usual + 1u64)
+}
+
+@tag("metal")
+test "outlines: arrows turn in the tiles while they move, and lie still at rest" {
+    provide { BkHost, std.sys.Host } {
+        let st = AppController.create(WindowConfig.headless("Tree", 400.0, 900.0))
+        let rt = UiWindowRuntime.new("Tree", "dev.bloodkit.test.tree")
+        let t = TreeTest {}
+        let page = tree_draw(mut t, UiFrameInputs.empty(), true).plan.destinations[0].root_page.clone()
+        assert(!fold_show(mut st, mut rt, page, 5.0, false))
+        assert(ui_outline_tile_sig(st.ctx, page.collections[0]) == 0u32)
+        let row = page.collections[0].sections[0].rows[0].clone()
+        let .Some(arrow) = fold_hit(st.ctx, row.toggle_id) else { assert(false); return }
+        assert(arrow.role == AX_ROLE_BUTTON && arrow.label == "Expand f1" && arrow.rect.w == 22.0)
+        // The arrow is found before the row it is in
+        let .Some(hit) = ctx_hit_test(st.ctx, fold_mid(arrow.rect)) else { assert(false); return }
+        assert(hit.id == row.toggle_id)
+        assert(fold_hit(st.ctx, row.full_id) is .Some(own) && own.value_str == "Level 1, Collapsed")
+
+        t.open.push("f1")
+        page = tree_draw(mut t, UiFrameInputs.empty(), true).plan.destinations[0].root_page.clone()
+        let now: f64 = 5.0
+        let last = 0u32
+        let turns = 0u64
+        for _ in 0u64..120u64 {
+            now = now + 1.0 / 60.0
+            let moving = fold_show(mut st, mut rt, page, now, false)
+            let sig = ui_outline_tile_sig(st.ctx, page.collections[0])
+            assert((sig != 0u32) == moving)
+            if !moving { break }
+            if sig != last { turns = turns + 1u64 }
+            last = sig
+        }
+        assert(turns > 5u64 && turns < 60u64 && !ctx_disclosure_moves(st.ctx))
+        assert(fold_hit(st.ctx, row.full_id) is .Some(open) && open.value_str == "Level 1, Expanded")
+        assert(fold_hit(st.ctx, page.collections[0].sections[0].rows[1].full_id) is .Some(leaf) && leaf.value_str == "Level 2")
+        // Reduce Motion: no frame in between
+        t.open.clear()
+        page = tree_draw(mut t, UiFrameInputs.empty(), true).plan.destinations[0].root_page.clone()
+        assert(!fold_show(mut st, mut rt, page, now + 1.0, false, true) && ui_outline_tile_sig(st.ctx, page.collections[0]) == 0u32)
+
+        // A finger needs 44 points, all of them in front of the row's content. The row takes the touches around them, unheard
+        st.ctx.is_ios_platform = true
+        st.ctx.hit_regions.clear()
+        let from = 0u64
+        ui_outline_regions(mut rt, mut st.ctx, Rect.new(0.0, 300.0, 370.0, 52.0), page.collections[0].sections[0].rows[0])
+        assert(st.ctx.hit_regions.len() == from + 2u64)
+        let around = st.ctx.hit_regions[from].clone()
+        let arrow = st.ctx.hit_regions[from + 1u64].clone()
+        assert(arrow.id == row.toggle_id && arrow.rect.w == 44.0 && arrow.rect.h >= 44.0 && rect_right(arrow.rect) == ui_outline_indent(row, true))
+        assert(around.id == row.full_id && around.press_row && around.ax_rect.h == 0.0 && around.rect.x <= arrow.rect.x && rect_right(around.rect) == 370.0)
+        assert(ctx_hit_test(st.ctx, Point.new(20.0, 326.0)) is .Some(a) && a.id == row.toggle_id)
+        assert(ctx_hit_test(st.ctx, Point.new(60.0, 326.0)) is .Some(b) && b.id == row.full_id)
+        window_destroy(st.win)
+    }
+}
+
+@tag("metal")
+test "outlines: an iPhone's row is as high as its text at the width that its level leaves" {
+    provide { BkHost } {
+        let host = IOSHostState.from_window(window_create(WindowConfig.headless("PhoneTree", 402.0, 874.0)))
+        host.platform = PLATFORM_IOS
+        let rt = UiWindowRuntime.new("PhoneTree", "dev.bloodkit.phonetree")
+        rt.platform = PLATFORM_IOS
+        let li = rt_ensure_scroll(mut rt, "tree")
+        let row = UiRowPlan.new(0u64, "a", "a")
+        row.title = "Drawings of the alpine garden that were made in the summer, with the names of all the plants in it and where each of them came from"
+        row.subtitle = "Changed by somebody else in the week before last"
+        // The usual size, and the largest one of the accessibility sizes
+        for scale in [1.0f32, 3.12f32] {
+            ctx_begin_frame(mut host.ctx, host.win.handle, 402.0, 874.0, 3.0, true, 0.0, host.win.prefs)
+            host.ctx.dynamic_type_scale = scale
+            row.is_outline = false
+            let plain = ui_ios_own_row_height(mut host.ctx, row, 370.0, false)
+            assert(rt_ios_row_height(mut rt, mut host.ctx, li, row, 370.0) == plain)
+            row.is_outline = true
+            let last = plain
+            for level in 0u32..5u32 {
+                row.depth = level
+                let indent = ui_outline_indent(row, true)
+                let h = rt_ios_row_height(mut rt, mut host.ctx, li, row, 370.0)
+                // What is remembered of one level isn't taken for another
+                assert(h == ui_ios_own_row_height(mut host.ctx, row, 370.0, false) && h >= last)
+                row.is_outline = false
+                assert(h == ui_ios_own_row_height(mut host.ctx, row, 370.0 - indent, false))
+                row.is_outline = true
+                last = h
+            }
+            assert(last > plain + 15.0)
+        }
+        window_destroy(host.win)
+    }
+}

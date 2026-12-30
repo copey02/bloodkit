@@ -208,6 +208,31 @@ priv fn snap_toolbar_item(
     let _ = snap_add_child(mut s, parent, key, "toolbar_item", props)
 }
 
+/// A scope bar, or the chips of a control.
+priv fn snap_scope(mut s: PlanSnapshot, parent: u64, sc: UiScopePlan) {
+    let props: Vec<(str, str)> = Vec.new()
+    snap_prop(mut props, "multi", snap_bool(sc.multi))
+    snap_prop(mut props, "ax_label", sc.ax_label)
+    for i in sc.items {
+        let count = if i.count is .Some(n) { "${n}" } else { "" }
+        snap_prop(mut props, "item/${i.id}", "${i.label}|${i.symbol}|${count}|${snap_bool(i.selected)}|${snap_bool(i.disabled)}")
+    }
+    let _ = snap_add_child(mut s, parent, "scope:${sc.id}", "scope", props)
+}
+
+priv fn snap_banner(mut s: PlanSnapshot, parent: u64, b: UiBannerPlan) {
+    let props: Vec<(str, str)> = Vec.new()
+    let kind = match b.kind { .Info => "info", .Warning => "warning", .Error => "error", .Offline => "offline", .Syncing => "syncing" }
+    snap_prop(mut props, "kind", kind)
+    snap_prop(mut props, "title", b.title)
+    snap_prop(mut props, "message", b.message)
+    snap_prop(mut props, "symbol", b.symbol)
+    snap_prop(mut props, "button_label", b.button_label)
+    snap_prop(mut props, "can_dismiss", snap_bool(b.dismiss_id.len() > 0u64))
+    if b.progress is .Some(v) { snap_prop(mut props, "progress", snap_f32(v)) }
+    let _ = snap_add_child(mut s, parent, "banner:${b.id}", "banner", props)
+}
+
 priv fn snap_control(mut s: PlanSnapshot, parent: u64, c: UiControlPlan, occurrence: u64) {
     let props: Vec<(str, str)> = Vec.new()
     snap_prop(mut props, "kind", "${c.kind}")
@@ -239,6 +264,7 @@ priv fn snap_control(mut s: PlanSnapshot, parent: u64, c: UiControlPlan, occurre
     snap_prop(mut props, "canvas_count", "${c.canvas_cmds.len()}")
     if c.fills { snap_prop(mut props, "fills", "true") }
     if c.rich.hits.len() > 0u64 { snap_prop(mut props, "matches", "${c.rich.hits.len()}") }
+    if c.disclosure_id.len() > 0u64 { snap_prop(mut props, "disclosure", "${c.disclosure_id}|${c.indent}") }
     // edit_rev is volatile and intentionally omitted.
     let key = if c.id.len() > 0u64 {
         if occurrence > 0u64 { "control:${c.id}#${occurrence}" } else { "control:${c.id}" }
@@ -256,6 +282,8 @@ priv fn snap_control(mut s: PlanSnapshot, parent: u64, c: UiControlPlan, occurre
         let bkey = if b.id.len() > 0u64 { "button:${b.id}" } else { "button:${bi}" }
         let _ = snap_add_child(mut s, nid, bkey, "button", bp)
     }
+    if c.chips is .Some(sc) { snap_scope(mut s, nid, sc) }
+    if c.banner is .Some(b) { snap_banner(mut s, nid, b) }
     for r in c.regions {
         let rp: Vec<(str, str)> = Vec.new()
         snap_prop(mut rp, "label", r.label)
@@ -270,6 +298,7 @@ priv fn snap_form_section(mut s: PlanSnapshot, parent: u64, sec: UiFormSectionPl
     snap_prop(mut props, "title", sec.title)
     snap_prop(mut props, "footer", sec.footer)
     snap_prop(mut props, "style", if sec.style is .Plain { "plain" } else if sec.style is .Grouped { "grouped" } else { "auto" })
+    if sec.is_disclosure { snap_prop(mut props, "disclosure", if sec.disclosure_open { "open" } else { "closed" }) }
     let key = "${prefix}:${index}"
     let nid = snap_add_child(mut s, parent, key, "form_section", props)
     for ci in 0..sec.controls.len() {
@@ -305,6 +334,7 @@ priv fn snap_row(mut s: PlanSnapshot, parent: u64, r: UiRowPlan, occurrence: u64
     snap_prop(mut props, "inline_btn_symbol", r.inline_btn_symbol)
     snap_prop(mut props, "swipes", snap_swipes(r.swipes.clone()))
     snap_prop(mut props, "context_actions", snap_swipes(r.context_actions.clone()))
+    if r.is_outline { snap_prop(mut props, "outline", "${r.depth}|${snap_bool(r.has_children)}|${snap_bool(r.expanded)}") }
     // Volatile/renderer fields image_tex_id, index and dev omit.
     let base = if r.full_id.len() > 0u64 { r.full_id.clone() } else if r.id.len() > 0u64 { r.id.clone() } else { "row_${r.index}" }
     let key = if occurrence > 0u64 { "row:${base}#${occurrence}" } else { "row:${base}" }
@@ -322,6 +352,7 @@ priv fn snap_collection(mut s: PlanSnapshot, parent: u64, col: UiCollectionPlan,
     snap_prop(mut props, "reorderable", snap_bool(col.reorderable))
     snap_prop(mut props, "reorder_edit_mode", snap_bool(col.reorder_edit_mode))
     snap_prop(mut props, "varies", snap_bool(col.varies))
+    if col.is_outline { snap_prop(mut props, "outline", "true") }
     let cols = ""
     for i in 0..col.columns.len() {
         if i > 0u64 { cols.push("|") }
@@ -375,6 +406,7 @@ priv fn snap_grid(mut s: PlanSnapshot, parent: u64, g: UiGridPlan, occurrence: u
         snap_prop(mut ip, "badge", it.badge)
         snap_prop(mut ip, "image_path", it.image_path)
         snap_prop(mut ip, "image_fit", snap_bool(it.image_fit))
+        if it.remote_url.len() > 0u64 { snap_prop(mut ip, "remote_url", it.remote_url) }
         snap_prop(mut ip, "placeholder_symbol", it.placeholder_symbol)
         snap_prop(mut ip, "selected", snap_bool(it.selected))
         snap_prop(mut ip, "context_actions", snap_swipes(it.context_actions.clone()))
@@ -476,6 +508,8 @@ priv fn snap_page(mut s: PlanSnapshot, parent: u64, p: UiPagePlan) {
     snap_prop(mut props, "hero_shadow", snap_bool(p.hero_shadow))
     snap_prop(mut props, "hero_label", p.hero_label)
     snap_prop(mut props, "refresh_id", p.refresh_id)
+    let form_style = match p.form_style { .Automatic => "", .Grouped => "grouped", .Inspector => "inspector", .Plain => "plain" }
+    if form_style.len() > 0u64 { snap_prop(mut props, "form_style", form_style) }
     // search_rev, refresh/refreshing, hero fitted side/radius and image_tex fields are volatile.
     let key = "page:${p.pane}:${p.id}:${p.depth}"
     let nid = snap_add_child(mut s, parent, key, "page", props)
@@ -486,6 +520,21 @@ priv fn snap_page(mut s: PlanSnapshot, parent: u64, p: UiPagePlan) {
         let _ = snap_add_child(mut s, nid, "tabs:${tabs.id}", "tabs", tp)
     }
     if p.header is .Some(h) { snap_control(mut s, nid, ui_header_control(p, h), 0u64) }
+    if p.path_bar is .Some(b) {
+        let bp: Vec<(str, str)> = Vec.new()
+        for i in b.items { snap_prop(mut bp, i.id, "${i.label}|${i.symbol}") }
+        let _ = snap_add_child(mut s, nid, "path_bar", "path_bar", bp)
+    }
+    if p.scope is .Some(sc) { snap_scope(mut s, nid, sc) }
+    if p.banner is .Some(b) { snap_banner(mut s, nid, b) }
+    if p.status_bar is .Some(b) {
+        let bp: Vec<(str, str)> = Vec.new()
+        snap_prop(mut bp, "text", b.text)
+        for x in b.buttons { snap_prop(mut bp, "button/${x.id}", "${x.label}|${x.symbol}|${snap_bool(x.disabled)}") }
+        if b.slider_id.len() > 0u64 { snap_prop(mut bp, "slider", "${b.slider_label}|${snap_f64(b.slider_val)}|${snap_f64(b.slider_min)}|${snap_f64(b.slider_max)}") }
+        if b.progress is .Some(v) { snap_prop(mut bp, "progress", snap_f32(v)) }
+        let _ = snap_add_child(mut s, nid, "status_bar", "status_bar", bp)
+    }
     for ci in 0..p.collections.len() { snap_collection(mut s, nid, p.collections[ci].clone(), 0u64) }
     for gi in 0..p.grids.len() { snap_grid(mut s, nid, p.grids[gi].clone(), 0u64) }
     for fi in 0..p.form_sections.len() { snap_form_section(mut s, nid, p.form_sections[fi].clone(), fi, "form") }
@@ -539,6 +588,10 @@ pub fn plan_snapshot(plan: UiPlan) -> PlanSnapshot {
     snap_prop(mut rp, "tint", snap_color(plan.tint))
     snap_prop(mut rp, "tab_bar_shrinks", snap_bool(plan.tab_bar_shrinks))
     snap_prop(mut rp, "active_dest_id", plan.active_dest_id)
+    if plan.document_path.len() > 0u64 { snap_prop(mut rp, "document", "${plan.document_path}|${snap_bool(plan.document_edited)}") }
+    if plan.window_subtitle.len() > 0u64 { snap_prop(mut rp, "window_subtitle", plan.window_subtitle) }
+    if plan.window_tabs { snap_prop(mut rp, "window_tabs", "true") }
+    if plan.toolbar_customizable { snap_prop(mut rp, "toolbar_customizable", "true") }
     let root = snap_add(mut s, "plan", "plan", rp)
     s.root = root
     for di in 0..plan.destinations.len() {
@@ -552,6 +605,7 @@ pub fn plan_snapshot(plan: UiPlan) -> PlanSnapshot {
         snap_prop(mut dp, "sidebar_only", snap_bool(d.sidebar_only))
         snap_prop(mut dp, "ios_only", snap_bool(d.ios_only))
         if d.pinned { snap_prop(mut dp, "pinned", "true") }
+        if d.detail_placeholder.len() > 0u64 { snap_prop(mut dp, "detail_placeholder", d.detail_placeholder) }
         if d.is_folder { snap_prop(mut dp, "folder", if d.folder_expanded { "open" } else { "closed" }) }
         if d.parent_id.len() > 0u64 { snap_prop(mut dp, "parent", d.parent_id) }
         snap_prop(mut dp, "has_detail", snap_bool(d.has_detail))
@@ -586,6 +640,7 @@ pub fn plan_snapshot(plan: UiPlan) -> PlanSnapshot {
             snap_prop(mut ip, "enabled", snap_bool(it.enabled))
             snap_prop(mut ip, "checked", snap_bool(it.checked))
             snap_prop(mut ip, "is_separator", snap_bool(it.is_separator))
+            if it.is_alternate { snap_prop(mut ip, "is_alternate", "true") }
             let ikey = if it.title.len() > 0u64 { "menu_item:${it.title}:${ii}" } else { "menu_item:${ii}" }
             let _ = snap_add_child(mut s, mnid, ikey, "menu_item", ip)
         }
@@ -601,6 +656,7 @@ pub fn plan_snapshot(plan: UiPlan) -> PlanSnapshot {
     snap_prop(mut shp, "confirm_title", sh.confirm_title)
     snap_prop(mut shp, "confirm_enabled", snap_bool(sh.confirm_enabled))
     snap_prop(mut shp, "has_confirm", snap_bool(sh.has_confirm))
+    if sh.confirm_destructive { snap_prop(mut shp, "confirm_destructive", "true") }
     snap_prop(mut shp, "cancel_id", sh.cancel_id)
     snap_prop(mut shp, "dirty", snap_bool(sh.dirty))
     snap_prop(mut shp, "dirty_policy", snap_dirty_policy(sh.dirty_policy))
@@ -614,6 +670,10 @@ pub fn plan_snapshot(plan: UiPlan) -> PlanSnapshot {
     snap_prop(mut stp, "title", st.title)
     snap_prop(mut stp, "width", snap_f32(st.width))
     snap_prop(mut stp, "height", snap_f32(st.height))
+    if plan.has_settings_panes {
+        snap_prop(mut stp, "pane", "${plan.settings_pane_idx}")
+        for p in plan.settings_panes { snap_prop(mut stp, "pane/${p.id}", "${p.title}|${p.symbol}|${snap_f32(p.width)}|${snap_f32(p.height)}") }
+    }
     let stnid = snap_add_child(mut s, root, "settings", "settings", stp)
     if st.enabled { snap_page(mut s, stnid, st.page.clone()) }
     // accessory

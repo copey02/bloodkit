@@ -37,6 +37,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `app.shortcut(key, mods, menu_title, msg)` | Keyboard shortcut + automatic macOS menu command. A command on `Cmd+F`, `Cmd+G` or `Shift+Cmd+G` takes the key from the Edit menu's Find item, which gets it back when the app drops the command |
 | `app.shortcut_when_not_typing(key, mods, menu_title, msg)` | The same, but a text field with the keyboard gets the key instead. For keys without Cmd, such as Space or a letter |
 | `app.menu(title) { m => ... }` | Mac menu bar: `m.item`, `m.checked_item`, `m.item_ex`, `m.separator` |
+| `m.alternate_item(title, key, mods, enabled, msg)` | Takes the place of the menu bar item declared before it while Option is held, as Close All does with Close. With `""` as its `key` it has that item's, with Option |
 | `app.on_startup(msg)` / `app.time_changed()` | Once in each window, when it opens / calendar-day & timezone change |
 | `app.on_background(msg)` / `app.on_foreground(msg)` | Once in each window, when the app goes to the background / comes back. See [Background and foreground](#background-and-foreground) |
 | `app.on_file_drop { path => .Import(path.clone()) }` | macOS only. Map each file dropped on this window to a message in pasteboard order, including duplicates. Sheets and popovers count as part of the window. Folders arrive as paths. Only the first draw sees the paths. Tests can push paths into `UiFrameInputs.dropped_files`. On iOS this does nothing. |
@@ -72,7 +73,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `d.pages(path) { p, move id => ... }` | One page for each level of a `NavPath`, with the title the path has for it. The first level is `d.detail` in regular width (the Mac's inspector) and `d.pushed_page` in compact width; every further level is a `pushed_page`. Bind the same path with `app.nav_path`. It replaces the loop over the levels: don't also declare a detail or pushed pages for that path. Use `d.detail` and `d.pushed_page` where a wide window without a selection has a detail to show too |
 | `p.hero_image(path, height, placeholder_sym)` | Large picture above everything else on the page (a form, lists, grids), loaded off the main thread; it scrolls with them |
 | `p.hero_image_fit(path, size, radius, shadow, placeholder_sym, ax_label)` | The same shown whole and centred on the page itself, like an album's art: at most `size` points wide and high, smaller where the page or the inspector is narrower |
-| `p.header { h => ... }` (also on `d`) | The top of a page about one thing: an album, a person, a book. Picture, title and buttons stand on the page itself, never in a card, and scroll with what is below. `h.artwork(path, placeholder_sym, ax_label, size = 240.0)`, `h.title(text)` (the page's title without it), `h.subtitle(text)`, `h.detail(text)`, and the buttons in the order declared: `h.primary(id, label, sym, msg)` is the filled one, `h.button(...)` a plain one and `h.icon(...)` a round one with a symbol alone (`label` is its tooltip and VoiceOver name); all take `disabled = true`. With 480 points or more the words stand beside the picture and the buttons end where it ends; narrower, or at the accessibility text sizes, all of it is centred below. The bar leaves the page's title out until the header's has scrolled away. Use it instead of a form with a picture and buttons, and in place of `hero_image` |
+| `p.header { h => ... }` (also on `d`) | The top of a page about one thing: an album, a person, a book. Picture, title and buttons stand on the page itself, never in a card, and scroll with what is below. `h.artwork(path, placeholder_sym, ax_label)` (at most 240 points wide and high, or a `size` after the label), `h.title(text)` (the page's title without it), `h.subtitle(text)`, `h.detail(text)`, and the buttons in the order declared: `h.primary(id, label, sym, msg)` is the filled one, `h.button(...)` a plain one and `h.icon(...)` a round one with a symbol alone (`label` is its tooltip and VoiceOver name); all take `true` after `msg` to be disabled: `h.primary("play", "Play", "play.fill", .Play, data.queue.is_empty())`. With 480 points or more the words stand beside the picture and the buttons end where it ends; narrower, or at the accessibility text sizes, all of it is centred below. The bar leaves the page's title out until the header's has scrolled away. Use it instead of a form with a picture and buttons, and in place of `hero_image` |
 | `app.accessory { a => ... }` | Persistent player bar. On Mac, the native bar can update progress without a Metal redraw. On iOS 26 and later, `UITabAccessory` needs at least two visible destinations. Use `a.title`, `a.subtitle`, `a.artwork`, `a.progress`, `a.tint`, `a.primary_button`, `a.secondary_button` and `a.on_tap`. The Mac's bar is a capsule over the page and the inspector, with room for more: `a.back_button(symbol, label, msg)` and `a.forward_button(symbol, label, msg)` around the primary button (a forward button takes the secondary one's place), `a.times(gone, left)` beside the progress, `a.mark(from, to)` for a stretch that is skipped or, with both the same, a gap between chapters, and `a.button(id, symbol, text, label, on, msg)` and `a.menu(id, symbol, text, label, on) { m => m.option(...) }` at its end. A narrow bar leaves out the first of those at its end. The iPhone's bar ignores all six |
 | `a.artwork_tex(tex_id, placeholder_symbol)` | Supply player artwork from a texture ID (`u32`). An empty placeholder symbol (`str`) defaults to `"music.note"` |
 | `a.on_seek { at, done => .Seek(at, done) }` | The Mac bar reports a fraction from 0 to 1. Each release sends `done == true`. Within a frame, a later move or the release replaces the pending move. Update the displayed time on every message and seek the player on release. VoiceOver exposes a slider. On iPhone, put `s.slider` in the cover the bar opens |
@@ -85,19 +86,73 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `p.toolbar_button(id, label, sym, role, msg)` / `p.toolbar_button_disabled(...)` (also on `d`) | Native toolbar or navigation bar button (`.Plain`, `.Primary`, `.Destructive`). Use `.Plain` for Add. Keep `.Primary` for the page's confirmation, such as Done, or its single main action, at most once per page and declared last. On macOS 26 and later it gets a prominent background in `app.tint` or the system accent. |
 | `p.toolbar_menu(id, label, sym) { m => m.option(lbl, checked, msg) }` | Native pull-down `UIMenu` / `NSMenu` (`m.option_ex`, `m.submenu_option_ex`, `m.separator`) |
 | `p.tabs(id, symbols, labels, mut selected)` / `p.tabs_changed(id, symbols, labels, selected) { to => .Tab(to) }` (also on `d`) | Tabs for a page that shows one of several things, such as an inspector: an SF Symbol for each, its name in `labels` for VoiceOver and the pointer, and the chosen index (`u64`), bound or sent as a message. On the Mac a detail page's tabs stand in the toolbar over the inspector and, like its toolbar buttons, are cut off and fade with the pane's edge while it slides. On iPhone and iPad they are a segmented control in place of the navigation bar's title |
+| `p.scope_bar(id, options, mut selected)` / `p.banner(id, kind, title, message)` / `p.path_bar { b => ... }` / `p.status_bar(text)` (also on `d`) | Filters, a message, the way to this place and a line of facts, at the edges of a page and in place while it scrolls. See [Bars and banners of a page](#bars-and-banners-of-a-page) |
 | `p.back_title(title)` | Optional back-button label (empty = iOS 27 chevron-only default). The Mac button is always a chevron; there it is the button's name and tooltip |
 | `p.empty_state(sym, title, sub, btn_lbl, msg)` / `p.empty_state_plain(...)` (also on `d`) | Centered empty state with optional action pill |
 | `p.no_results(sym, title, sub)` | A search or filter that found nothing |
 | `d.sidebar_section(title)` / `d.detail_min_width(points)` / `d.working(on)` | Mac sidebar group heading, inspector minimum width, busy indicator |
-| `app.sidebar_pinned(.Cards \| .Section, title: "Pinned")` / `d.pinned(on)` | Pinned destinations, as cards in two columns or under a heading of their own. See [Pins, folders and dragging in the sidebar](#pins-folders-and-dragging-in-the-sidebar) |
+| `app.sidebar_pinned(.Cards \| .Section)` / `d.pinned(on)` | Pinned destinations, as cards in two columns or under a heading of their own, `"Pinned"` or the text given after the style. See [Pins, folders and dragging in the sidebar](#pins-folders-and-dragging-in-the-sidebar) |
 | `d.folder(mut expanded)` / `d.parent(folder_id)` / `d.icon_tint(tint)` | A folder in the sidebar, a destination inside one, and the color of a sidebar symbol |
 | `app.on_sidebar_move { id, target => .Msg(..) }` / `app.sidebar_nesting(on)` / `d.draggable(on)` / `d.accepts_nest(on)` | Drag sidebar items to reorder, pin, unpin and nest them |
 | `app.sidebar_unpin_label(label)` / `app.sidebar_footer(id, label, symbol, .Msg)` | The words on the place that unpins a card, and a button at the bottom of the sidebar |
 | `d.show_detail(count)` | Opens the detail when `count` (`u64`) differs from the last frame's, for a button or shortcut that shows something there: count up in `on`. The Mac's inspector opens even after the user closed it, and on iPad a list that covers the detail slides away. While `count` stays the same the user opens and closes it as they like |
 | `d.toggle_detail(count)` | The same for a button or shortcut that opens and closes: a new `count` opens a closed detail and closes an open one, also halfway through a slide. The first count does nothing, nor does one that changes while another destination is shown, and a new `show_detail` in the same frame wins. On iPad and an open iPhone Duo the detail is always there: a hidden list comes over it, one that lies over it goes away, and beside each other both stay. On iPhone the detail is a page of its own, so nothing happens |
 | `d.keep_detail()` | Leaves the Mac inspector to the person: closed at launch, its button always in the toolbar, and then open or closed as they left it, on every destination that keeps it. `d.show_detail` and `d.toggle_detail` still work. Without it the inspector opens each time its destination comes on screen, and with `d.reveal_detail(false)` it is hidden together with its button until the app asks for it. On iPad and an open iPhone Duo the detail is always beside the list |
+| `d.detail_placeholder(text)` | What the Mac's inspector says in grey while nothing is selected, such as `"No Plant Selected"`. Call it in every `draw`: the pane then stays where it is when `d.detail` isn't called, and one with nothing in it says this too. Without it an empty `d.detail` says "No Selection" |
+| `p.form_style(style)` / `d.form_style(style)` | How the forms of the page look, a `UiFormStyle`. `.Automatic` is compact in the Mac's inspector (rows of 24 points from edge to edge, labels in one column, small controls) and grouped anywhere else. `.Inspector` makes a page of the Mac as compact, `.Grouped` keeps the boxes in an inspector too, and `.Plain` leaves them out. Rows on iOS always stay as high as a finger needs. A detail has a style of its own |
 | `m.submenu_option(submenu, label, checked, msg)` | Adjacent options with one `submenu` title form a child menu |
 | `app.settings_window(title, w, h) { p => ... }` | Singleton native macOS `Cmd+,` Settings window; `w` x `h` is the page, below the title bar |
+| `app.settings_panes(title, mut selected) { s => ... }` | The Settings window with more than one pane, each `s.pane(id, title, symbol, width, height) { p => ... }`. See [Settings and windows on the Mac](#settings-and-windows-on-the-mac) |
+| `app.document(path, edited)` / `app.window_subtitle(text)` / `app.window_tabs(on)` / `app.toolbar_customizable(on)` | What a Mac window says about its file and page, windows as tabs of one window, and a toolbar that people can arrange. See [Settings and windows on the Mac](#settings-and-windows-on-the-mac) |
+
+### Bars and banners of a page
+
+All of these stay where they are while the page scrolls. Every one is on `p` and on `d`, for the destination's own page, and is there
+for as long as `draw` calls it.
+
+```blood
+app.destination("mail", "Mail", "tray") { d =>
+    d.scope_bar("filter", ["All", "Unread", "Flagged"], mut win.filter)
+    if !online { d.banner("offline", .Offline, "You're offline", "Changes are sent when you're back.") }
+    d.virtual_list("mail", win.shown.len()) { r => mail_row(mut r, data, win) }
+    d.status_bar("${win.shown.len()} messages, ${data.unread} unread")
+}
+```
+
+| Call | Purpose |
+|---|---|
+| `p.scope_bar(id, options, mut selected)` | Filters above the list, of which one is chosen; `selected` is its index (`u64`). They scroll sideways when more are there than fit. Tabs (`p.tabs`) change what a page is, a scope bar only says which part of its list to show |
+| `p.scope_bar_ex(id, options, symbols, counts, mut selected)` | The same with an SF Symbol and a count for each. A list that is shorter leaves the options after its end without one, so `[]` is none at all |
+| `p.scope_bar_multi(id, options, counts, mut mask)` | Any number of them on at once: bit `i` of `mask` (`u64`) is option `i`, up to 64 |
+| `p.scope_bar_changed(id, options, selected) { i => .Filter(i) }` / `p.scope_bar_ex_changed(...)` / `p.scope_bar_multi_changed(...)` | The same without a binding: the new index or mask goes to `on` |
+| `p.banner(id, kind, title, message)` | A quiet strip above the content, one for a page. The kind, a `UiBannerKind`, gives its symbol and color: `.Info`, `.Warning`, `.Error`, `.Offline` or `.Syncing`. `message` is a second, softer line and may be left out |
+| `p.banner_ex(id, kind, title, message, action_label, action, dismiss)` | With a button and a close button, each `.Some(msg)` or `.None`. Closing only sends `dismiss`: your state then no longer declares the banner. An SF Symbol after that takes the place of the kind's |
+| `p.banner_progress(id, title, fraction)` | With a thin bar, for work that doesn't stop anybody, such as an upload. `fraction` goes from 0 to 1; below 0 the amount isn't known and the system's spinner turns. `action_label`, `action` and `dismiss` can follow |
+| `p.path_bar { b => ... }` | Where the page is, as a line of places: `b.crumb(id, label, symbol, msg)` for each from the outermost inwards, then `b.current(label)`, which isn't clicked. Without enough room the outermost are left out |
+| `p.status_bar(text)` | A line of small text along the bottom: how many there are, how much room is left. The player bar stands above it. On iOS it is above the tab bar and makes room for the keyboard |
+| `p.status_bar_ex(text) { s => ... }` | The same with `s.progress(fraction)`, and on the Mac also `s.action(id, label, symbol, msg)` for a small button and `s.zoom(id, label, mut val, min, max)` (or `s.zoom_changed`) for a small slider, such as for the size of a grid's tiles. On iOS such actions belong in the toolbar |
+
+### Settings and windows on the Mac
+
+```blood
+app.settings_panes("Settings", mut win.pane) { s =>
+    s.pane("general", "General", "gearshape", 500.0, 0.0) { p => draw_general(mut p, mut data) }
+    s.pane("account", "Account", "person.crop.circle", 500.0, 320.0) { p => draw_account(mut p, mut data) }
+}
+```
+
+- `app.settings_panes` opens with `Cmd+,` like `app.settings_window` and has a toolbar with an icon and a name for each pane, as Apple's
+  own apps do. `selected` is the index (`u64`) of the open one; only its body runs. The window takes that pane's title and size: 500
+  points wide with a `width` of 0, and as high as its form with a `height` of 0.
+- The Settings window has a `Win` of its own, which goes when it is closed. To open it where it was, keep the index in `Data`:
+  `let pane = data.pane` before the call, `mut pane` in it, and `data.pane = pane` after it.
+- `app.document(path, edited)` names the file the window shows. Its icon stands beside the title, can be dragged, and lists its folders
+  with a Cmd-click. `edited` puts a dot in the close button while something isn't saved.
+- `app.window_subtitle(text)` is the line below the title on every page, in place of `p.subtitle` and `app.subtitle`.
+- `app.window_tabs(true)` lets windows be tabs of one window, with New Tab in the File menu and AppKit's items in the Window menu.
+  What `Cmd+N` opens is up to the person's System Settings.
+- `app.toolbar_customizable(true)` lets people add, remove and move the toolbar's buttons, with Customize Toolbar… in the View menu.
+  Each page keeps what they made of it, so give its buttons IDs that stay the same.
 
 ### Pins, folders and dragging in the sidebar
 
@@ -172,6 +227,35 @@ item where it was dropped at once; if the next frame has it elsewhere, it goes t
 | `r.on_tap(msg)` / `r.on_double_tap(msg)` | Row tap / double-click action |
 | `r.remote_image(url, w, h, thumbhash)` | Web picture with a ThumbHash preview until it loads (`thumbhash_decode`, `thumbhash_aspect`, `thumbhash_average`) |
 | `r.zoom_source(id, radius)` + `p.zoom_from(id)` | iPhone zoom from a row into its pushed page |
+| `r.depth(level)` / `r.children(expanded)` / `r.on_toggle(msg)` | A row's place in an outline. See [Outlines](#outlines) |
+| `g.remote_image(url, thumbhash, placeholder_sym)` / `g.thumbhash(hash)` | A web picture for a tile of a grid, with its ThumbHash preview until it loads; it then fades in over that. Both texts after `url` may be left out. `g.thumbhash` gives the preview for a picture of `g.image` or `g.image_fit` |
+
+### Outlines
+
+`p.outline(id, count) { r => ... }` and `d.outline(...)` are lists whose rows form a tree, such as files in folders. `count` is how many
+rows show: a row under a closed one isn't declared, and `ui_outline_visible` works out which are.
+
+```blood
+// ids, parents ("" at the top) and the open ones, as Vec<str>
+let shown = bloodkit.ui_outline_visible(ids.view_of(), parents.view_of(), win.open.view_of())
+p.outline("files", shown.len()) { r =>
+    let f = data.file(shown[r.index])  // a function of your own, by ID
+    r.id(f.id)
+    r.title(f.name)
+    r.selected(win.selected.contains(f.id))
+    r.on_tap(.Pick(f.id.clone()))
+    r.depth(f.depth)
+    if f.is_folder { r.children(win.open.contains(f.id)); r.on_toggle(.Toggle(f.id.clone())) }
+}
+```
+
+- `r.depth(level)` (`u32`) is 0 at the top. `r.children(expanded)` gives the row its arrow; leave it out where there can't be any.
+- `r.on_toggle(msg)` comes from a click on the arrow, and on the Mac from Left and Right while the row is selected. Turn round in `on`
+  what you give `r.children`. Call it after `r.id`.
+- `p.outline_with_selection(id, count, mut win.selected) { r => ... }` binds a `SelectionSet` as `c.with_selection` does, in place of
+  `r.selected` and `r.on_tap`. Its body can't read `win` while that is bound, so take what it needs before:
+  `let open = win.open.clone()`.
+- Rows under the same one keep the order they have in `ids`. One whose parent isn't in `ids` stands at the top.
 
 ### Jumping to a row by ID
 
@@ -215,6 +299,8 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `f.section(title) { s => ... }` / `f.section_ex(title, footer) { s => ... }` | Inset-grouped card (iOS) / grouped form box (Mac). A section without a title or footer that holds nothing but buttons or pictures has no box: they stand on the page itself. So leave the title out over a row of buttons |
 | `f.plain(title) { s => ... }` / `f.plain_ex(title, footer) { s => ... }` | A section without a box, whatever it holds |
 | `s.style(style)` | The same choice inside a section, a `UiSectionStyle`: `.Auto` as above, `.Grouped` with a box, `.Plain` without |
+| `f.disclosure(id, title, mut expanded) { s => ... }` / `f.disclosure_ex(id, title, footer, mut expanded) { s => ... }` | A section that folds away under its title, such as "Advanced". The footer stays when it is folded, so it can say what is in there. The body runs either way and its fields keep what is typed in them: don't leave rows out of it when `expanded` is false |
+| `s.disclosure(id, title, mut expanded) { s => ... }` | A row that folds the rows of its body, which start a little further in. They can hold another one |
 | `s.text(t)` / `s.value(label, val)` / `s.paragraph(t)` / `s.loading(label)` | Wrapping static text, key/value row, wrapping paragraph (same behavior as `s.text`), spinner row |
 | `s.photo_row(id, label, path, placeholder_sym, msg)` | Async-loaded thumbnail row, its picture cut to a square + tap action |
 | `s.image(id, path_or_url, height, placeholder_sym)` / `s.image_ex(id, path_or_url, height, radius, fit, placeholder_sym, ax_label)` / `s.image_button(id, label, path_or_url, height, radius, placeholder_sym, msg)` | Full-width async image (crop-to-fill or `fit = true` letterbox, explicit VoiceOver label, or clickable image button) |
@@ -239,6 +325,10 @@ On iOS a form's text follows the user's text size, except in a segmented control
 
 | `s.field_error(id, message)` | Message under a field; `""` hides it. Build with `required`, `min_length`, `email` -> `FieldError`; read with `error_for(errors, id)`, `first_error`, `all_valid`. In `on`, `submit_or_show(mut fx, errors)` focuses and announces the first bad field (recipe `form-validation`) |
 | `s.error(id, text)` | An error in red that belongs to no single field, such as a failed save. VoiceOver finds it with the Errors rotor |
+| `s.banner(id, kind, title, message)` / `s.banner_ex(...)` / `s.banner_progress(...)` | The [banners of a page](#bars-and-banners-of-a-page) in a form, about what is around them. In a section of its own a banner has no box around it |
+| `s.progress(id, label, fraction)` / `s.progress_ex(id, label, fraction, tint, show_percent)` | A bar with the percentage at its end. `fraction` goes from 0 to 1; below 0 the amount isn't known and the system's spinner turns in its place. A known amount costs no frames while it stays the same. Pass `false` for `show_percent` if the label says how much is done |
+| `s.progress_ring(id, label, fraction, size, tint)` | The same as a ring with the percentage inside, 44 points wide without a `size`, which can be from 32 to 88 |
+| `s.chips(id, label, options, mut mask)` / `s.chips_ex(id, label, options, symbols, counts, mut mask)` / `s.chips_changed(id, label, options, mask) { m => .Tags(m) }` | Tags that can each be on or off, in as many lines as they need. Bit `i` of `mask` (`u64`) is option `i`, up to 64. `""` leaves the label out. For one choice out of a few there is `s.segmented`, and `s.picker` for one out of many |
 | `s.date_picker_calendar(id, label, mut epoch_s)` | A whole month, inline |
 | `s.text_area_ex(id, label, mut text, h, options)` / `s.text_area_submit(...)` | `TextAreaOptions.new()` then `.with_return_sends`, `.with_return_key`, `.with_alternate_return`, `.with_font_size`, `.with_plain`, `.with_accepts_files`, `.with_docked` (Mac only, for an area over a list that should stay still on focus). They chain: `TextAreaOptions.new().with_plain(true).with_font_size(15.0)` |
 | `TextAreaOptions` `.with_bare(on)` / `.with_escapes(on)` | No background and no find bar, for an area the page draws around; spell check, autocorrect and smart quotes stay, unlike with `.with_plain` / Escape as in `text_field_escapes` |
@@ -429,12 +519,13 @@ drawing among the controls of a form.
 | `cv.image(path, x, y, w, h, radius)` / `cv.image_fit(...)` | A picture from a file or an `http(s)://` address that fills its box, or is shown whole in it. It is decoded once, off the main thread, at the size it is shown. Until it is there, or if it is missing, a quiet box with a photo symbol stands in |
 | `cv.symbol(name, cx, cy, size, weight, tint)` | An SF Symbol with its middle at `cx`, `cy`. `.Default` is the label color |
 | `cv.tap_region(id, x, y, w, h, ax_label, msg)` | Makes that part a button: a click, a tap, VoiceOver, and Tab and Space on the Mac send `msg`, and the pointer is a hand over it. It draws nothing itself. Give a finger 44 by 44 points |
-| `cv.drag_region(id, x, y, w, h, ax_label) { drag => .Scrub(drag) }` | Makes that part something to drag. It sends a message with a `CanvasDrag` for the press, each move and the end: `drag.x` and `drag.y` go from 0 to 1 in the region, and `drag.phase` (`CanvasDragPhase`) is `.Began`, `.Changed` or `.Ended`. The drag goes on outside the region, and the page doesn't scroll under it |
+| `cv.drag_region(id, x, y, w, h, ax_label) { drag => .Scrub(drag) }` | Makes that part something to drag. It sends a message with a `CanvasDrag` for the press, each move and the end: `drag.x` and `drag.y` go from 0 to 1 in the region, and `drag.phase` (`CanvasDragPhase`) is `.Began`, `.Changed`, `.Ended` or `.Cancelled`. The drag goes on outside the region, where `drag.raw_x` and `drag.raw_y` go below 0 and above 1, and the page doesn't scroll under it |
 | `cv.drag_region_ex(..., ax_label, options) { drag => ... }` | The same with `CanvasDragOptions.new().with_value(at, "1:24 of 3:50")`: VoiceOver reads the value, and VoiceOver and the Mac's arrow keys move on from `at` by a tenth |
 
 - Shapes drawn after a picture lie over it, and text and symbols lie over both.
 - A region that comes later lies over the ones before it, so buttons can stand on a board that is dragged.
-- `.Ended` comes once after every `.Began`, also when the system takes the touch away. Save or seek there if each step costs much.
+- After every `.Began` comes one `.Ended`, or one `.Cancelled` when the system takes the touch away. Save or seek at `.Ended` if each step
+  costs much, and put back at `.Cancelled` what the drag has changed.
 - Draw content this way, not controls that AppKit and UIKit have: buttons of the page belong in its toolbar, and text is typed in
   native fields.
 - `./bin/bk recipe show custom-canvas-view` is a whole player, for wide and narrow pages.
@@ -478,6 +569,7 @@ s.button_row { b =>
 |---|---|
 | `app.sheet(id, title) { sh => ... }` | Hosted `UISheetPresentationController` (iOS) / AppKit sheet on its window, as high as its form (Mac) |
 | `sh.confirm(symbol, enabled, msg)` / `sh.cancel(msg)` | iOS: centered title, 44 pt glass close left, confirm tick right (grey when disabled). Mac: Cancel and confirm in the bottom right corner, Return confirms. Always give `sh.cancel`: without it the Mac shows no Cancel, and the close button on iOS does nothing |
+| `sh.confirm_destructive(symbol, enabled, msg)` | `sh.confirm` for what can't be undone, such as Delete: the button is red |
 | `sh.confirm_title(title)` | Mac confirm button title and iOS VoiceOver label for the tick (default `"Done"`). On Mac, long titles end in an ellipsis when space runs out. |
 | `sh.dirty(has_changes, .AskDiscard)` | Native `"Discard Changes?"` guard on Cancel or the close button, swipe-down (iOS) or Escape (Mac) (`.AllowDismiss`, `.AskDiscard`, `.PreventDismiss`) |
 | `sh.form { f => ... }` | Scrollable form body |
@@ -506,10 +598,12 @@ s.button_row { b =>
 | `fx.defaults_set(key, val)` / `fx.defaults_get(key, def_key)` | `NSUserDefaults` preference persistence |
 | `fx.undo(label, undo_msg, redo_msg)` | Real `NSUndoManager` (`Cmd+Z`, Edit `"Undo <label>"`, Shake-to-Undo) |
 | `fx.notice("Removed", "Undo", .Undo)` | Show a native notice and announce it to VoiceOver. Only pressing the action sends the message. On iOS it moves into an open sheet or cover, where VoiceOver can reach it, and back when that closes, and it stays above the docked software keyboard. A new notice in the same window replaces it, and it expires after five seconds (15 seconds when VoiceOver is running). Headless tests can inspect `fx.cmds` and `fx.msgs`. |
+| `fx.notice_with(message, options, action_label, action)` / `fx.dismiss_notice(key)` | A notice with a `bloodkit.NoticeOptions { key, symbol, duration_s, sticky, error, spinner }`, of which you name only what you need. `sticky` stays until its button is pressed, it is swiped away or `fx.dismiss_notice(key)` is called; `""` takes away all of them. One with the same `key` takes the place of the one before, and up to three with keys of their own are on screen together. The last two arguments, the button's title and `.Some(msg)`, may be left out |
 | `fx.alert(title, msg)` / `fx.confirm(t, m, ok, msg)` / `fx.confirm_destructive(...)` | Native `UIAlertController` / `NSAlert` |
 | `fx.prompt(key, title, msg, placeholder, initial, ok_label)` | Alert with a text field; the answer arrives in `app.prompt_done(key)` |
 | `fx.net_get(key, url)` / `fx.net_get_cached(...)` / `fx.net_post_json(...)` / `fx.net_cancel(key)` | Keyed `NSURLSession` + persistent `NSURLCache` (cancels stale requests for same key) |
 | `fx.haptic(kind)` / `fx.notify(title, body)` / `fx.set_tint_color(col)` | Taptic Engine, local notification, window tint. `app.tint` takes precedence. On Mac a native `.Primary` toolbar item uses `app.tint` or the system accent, independently of the window tint. |
+| `fx.haptic_prepare(kind)` | Wakes the Taptic Engine for an `fx.haptic(kind)` that is about to come, such as at the start of a drag, so that it is felt without a delay. It sleeps again after a second or two. Nothing on the Mac |
 | `fx.notify_request_permission()` / `fx.open_notification_settings()` | Ask to send notifications (scheduling one asks by itself) / open the app's page in System Settings or Settings. macOS takes a banner that nobody answered as a no and never asks again, so offer the second when `app.notify_permission_denied()` |
 | `fx.notify_schedule_at(key, title, body, t)` / `fx.notify_schedule_daily(key, title, body, hour, minute)` / `fx.notify_cancel(key)` / `fx.notify_cancel_all()` | Local notifications that arrive when the app is closed too. The same `key` replaces the one before |
 | `fx.notify_open(title, body, url, quiet)` / `fx.notify_schedule_open(id, title, body, url, after_secs, quiet)` | A notification that brings the app forward and sends `url` to `app.on_open_url` when pressed, now or in `after_secs` seconds. A newer one with the same `url` (or `id`) takes the place of the earlier one. `quiet` shows nothing while the app is active |
@@ -718,6 +812,8 @@ and `edit` copies: `dirty()`, `commit()`, `revert()`.
 | `UiRichBlock`, `UiRichSelection` | A selection through several blocks of text, for a view that draws its own: `press`, `drag`, `release`, `select_all`, `clear`, `range`, `copy_text`. `BkHost.canvas_selection(handle, bytes)` tells AppKit what is selected, for Edit > Copy and the Services menu |
 | `UiTextLayout`, `UiSel`, `UiTextViewport` | Laid-out text and selection: `press`, `drag`, `release`, `select_all`, `copy_text`, `rects`, `lo`, `hi`; `from_local`, `to_local` |
 | `Spring1D` | `Spring1D.apple(x, response, damping)` or a measured `ios_*` preset; respect `motion_resolve(reduce_motion, kind)` |
+| `LiveSpring` | A spring whose place depends on the time alone, for motion that can turn round at any moment: `LiveSpring.new(at, response, damping)`, `retarget(to, now_s)`, `release(to, velocity, now_s)` for what a finger let go, `sample(now_s)` for where it is, `snap(to)`, `set_params(response, damping, now_s)`. It keeps its place and speed when it is sent elsewhere, and while `active` is false nothing needs another frame. Set `reduce_motion` to be there at once. Use points or percent: it has arrived within `tolerance()`, 0.05 and a two-thousandth of its way |
+| `project(velocity, rate)` | How far something travels that is let go at `velocity` units per second, at UIKit's `rate` of 0.998 for a page or 0.99 for what stops sooner. Add it to where the finger let go to choose where to land |
 
 ## Testing and low-level helpers
 
@@ -756,6 +852,10 @@ without `bk dev`. What people have typed comes back after each save, except in p
 ./bin/bk act --record out.png click "Toggle Inspector"
 ./bin/bk look mac --record --act 'click "Toggle Inspector"'
 ```
+
+**BloodKit's own gallery.** In a clone of BloodKit, `./bin/bk preview <scene>` takes one picture of one component in under two seconds,
+without a simulator: `header`, `controls`, `inspector`, `chat`, `sheet` and nine others (`--list`), with `--dark`, `--ios`, `--large-text`
+or `--all`, and `--baseline DIR` to find what changed. For an app of your own use `bk look`.
 
 **Scenes.** `bk look --scene NAME` sets `BK_LOOK_SCENE`. To show the same data each time without a server, let the one function that
 makes your URL return a `file:` URL in a scene: `./bin/bk recipe show scene-fixtures`. `fx.net_get` reads it like any other answer.
@@ -854,6 +954,7 @@ pub fn bk_app_work(worker_box: u64) {
 | `background_audio` | `ios` | `true` declares the audio background mode |
 | `frameworks`, `resources` | `ios` | More Apple frameworks to link, and files or folders to put next to the program |
 | `entitlements` | `ios` | A property list to sign with |
+| `copyright`, `credits` | `mac` | Two texts for the About panel |
 | `platforms` | top | `["macos"]`, `["ios"]` or both, as without it: what `bk check`, `bk verify` and `bk upgrade` look at. A Mac-only app needs no iOS SDK for them |
 
 - `ios` and `mac` win over the settings at the top, so one workspace can have a different app for each.

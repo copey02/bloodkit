@@ -34,6 +34,17 @@ typedef struct {
 } BkBackdropUniforms;
 _Static_assert(sizeof(BkBackdropUniforms) == 80, "BkBackdropUniforms must be 80 bytes");
 
+// The edge a scroll pocket blurs. Only BK_POCKET_EDGE_TOP is encoded until the shader reads `edge` and `area`.
+enum {
+    BK_POCKET_EDGE_TOP    = 0,
+    BK_POCKET_EDGE_BOTTOM = 1,
+    BK_POCKET_EDGE_LEFT   = 2,
+    BK_POCKET_EDGE_RIGHT  = 3,
+    BK_POCKET_EDGE_HALO   = 4, // a soft ring around `area`, for glass that floats over content
+    BK_POCKET_MAX         = 4, // pockets in one frame
+};
+
+// The first 64 bytes are what the shader has always read. A top pocket needs nothing after them.
 typedef struct {
     BkVec2 resolution;
     BkVec2 uv_scale;
@@ -43,10 +54,15 @@ typedef struct {
     float backing_scale;
     float intensity;
     float is_light_mode;
-    float pad0;
+    float edge;        // BK_POCKET_EDGE_*
     BkVec4 tint_color;
+    BkVec4 area;       // x, y, w, h in points: the band of a side or bottom pocket, or the glass a halo surrounds
+    float radius_pt;   // corner radius of a halo's glass
+    float pad0;
+    float pad1;
+    float pad2;
 } BkScrollEdgePocketUniforms;
-_Static_assert(sizeof(BkScrollEdgePocketUniforms) == 64, "BkScrollEdgePocketUniforms must be 64 bytes");
+_Static_assert(sizeof(BkScrollEdgePocketUniforms) == 96, "BkScrollEdgePocketUniforms must be 96 bytes");
 
 typedef struct {
     BkVec4 rect;       // x, y, w, h in px
@@ -193,7 +209,7 @@ typedef struct {
     uint32_t flags;
 
     BkBackdropUniforms backdrop;
-    BkScrollEdgePocketUniforms scroll_pocket;
+    BkScrollEdgePocketUniforms pockets[BK_POCKET_MAX]; // `pocket_count` of them, with BK_FRAME_SCROLL_POCKET set
     BkLiquidFieldUniforms liquid_field;
     BkVec4 stage_3d[3];
 
@@ -205,8 +221,9 @@ typedef struct {
     uint32_t glyph_layer_count[6];
     uint32_t cutout_count;
     uint32_t glass_region_count;
+    uint32_t pocket_count;
 } BkFrameHeader;
-_Static_assert(sizeof(BkFrameHeader) == 776, "BkFrameHeader must be 776 bytes");
+_Static_assert(sizeof(BkFrameHeader) == 1100, "BkFrameHeader must be 1100 bytes");
 
 typedef struct {
     double cpu_encode_ms;
@@ -311,6 +328,7 @@ enum {
     BK_EV_REPEAT_TICK             = 69, // Native repeating timer fired (a=timer_id, d=window_handle)
     BK_EV_TIMER_FIRED             = 70, // One-shot cancellable timer fired (a=timer_id, d=window_handle)
     BK_EV_USER_MSG                = 66, // Thread-safe background wake message (a=tag_or_key_hash, b=arg, d=window_handle, text=UTF-8 payload)
+    BK_EV_SETTINGS_PANE           = 75, // macOS: a pane of the Settings window's toolbar was clicked (a=index, d=window_handle)
     BK_EV_ROW_REORDERED           = 67, // Native drag-to-reorder or VoiceOver move (a=col_id_hash, b=from_idx, c=to_idx, d=window_handle/surface_id)
 };
 
@@ -503,6 +521,12 @@ uint64_t bk_window_create(const uint8_t *title, size_t title_len,
                           uint32_t style_mode, uint32_t flags);
 void     bk_window_destroy(uint64_t handle);
 void     bk_window_set_title(uint64_t handle, const uint8_t *title, size_t title_len);
+// macOS window chrome of a document (no-ops on iOS). An empty path or text clears it.
+void     bk_window_set_represented_url(uint64_t handle, const uint8_t *path, size_t len);
+void     bk_window_set_document_edited(uint64_t handle, uint32_t edited);
+void     bk_window_set_subtitle(uint64_t handle, const uint8_t *text, size_t len);
+// Resizes a Settings window for its pane, its top left corner in place (no-op on iOS)
+void     bk_window_settings_resize(uint64_t handle, float width, float height, uint32_t animated);
 void     bk_window_set_size(uint64_t handle, float w_pt, float h_pt);
 void     bk_window_set_visible(uint64_t handle, uint32_t visible);
 void     bk_window_focus(uint64_t handle);
@@ -622,7 +646,9 @@ typedef struct BkMacAccessoryConfig {
     uint32_t btn2_sym_off, btn2_sym_len;
     uint32_t btn2_lbl_off, btn2_lbl_len;
     uint32_t artwork_tex;       // the artwork's texture; 0 while there is none, which shows the placeholder symbol
+    float    bottom_inset;      // points between the window's bottom edge and the bar's usual place, for a status or path bar
 } BkMacAccessoryConfig;
+_Static_assert(sizeof(BkMacAccessoryConfig) == 96, "BkMacAccessoryConfig must be 96 bytes");
 void     bk_mac_accessory_sync(uint64_t handle, const BkMacAccessoryConfig *cfg, const uint8_t *strings, size_t strings_len);
 
 // Real AppKit Hosted Modal Now Playing Cover header + toolbar/split-view accessibility isolation
@@ -729,7 +755,9 @@ void     bk_menu_bar_add_item_ex(uint32_t menu_idx, uint32_t item_id,
                                  const uint8_t *key_equiv, size_t key_len,
                                  uint32_t mods,
                                  const uint8_t *symbol, size_t sym_len,
-                                 uint32_t flags); // bit0=disabled, bit1=checked
+                                 uint32_t flags); // bit0=disabled, bit1=checked, bit2=BK_MENU_FLAG_ALTERNATE
+// NSMenuItem.alternate: takes the place of the item above it, which has the same key, while Option is held
+#define BK_MENU_FLAG_ALTERNATE 4u
 void     bk_menu_bar_finish(uint64_t handle);
 
 void     bk_context_menu_show(uint64_t handle, float x_pt, float y_pt,
@@ -826,6 +854,20 @@ uint32_t bk_notice_show(uint64_t handle, uint32_t request_id, const uint8_t *mes
 // goes away without an event once that step is undone, or when bk_notice_undo_stale says that a newer one follows.
 #define BK_NOTICE_UNDO 0x80000000u
 void     bk_notice_undo_stale(uint64_t handle);
+enum {
+    BK_NOTICE_FLAG_STICKY  = 1u << 0, // stays until it is answered or dismissed
+    BK_NOTICE_FLAG_ERROR   = 1u << 1, // red symbol, and VoiceOver reads it at once
+    BK_NOTICE_FLAG_SPINNER = 1u << 2, // a spinner in the symbol's place
+};
+// bk_notice_show with a key, a symbol and a duration. A notice with the key of the one on screen replaces it in place.
+// `duration_s` of 0 keeps the usual time. Returns what bk_notice_show does.
+uint32_t bk_notice_show_ex(uint64_t handle, uint32_t request_id, const uint8_t *message, size_t message_len,
+                           const uint8_t *action, size_t action_len, const uint8_t *key, size_t key_len,
+                           const uint8_t *symbol, size_t symbol_len, float duration_s, uint32_t flags);
+// Takes the notice with this key away, or any notice when the key is empty.
+void     bk_notice_dismiss(uint64_t handle, const uint8_t *key, size_t key_len);
+// Points a notice keeps free above the bottom of the page, for a player, composer or status bar.
+void     bk_notice_set_clearance(uint64_t handle, float bottom_pt);
 // Speaks `text` through VoiceOver without showing anything. Does nothing when VoiceOver is off.
 void     bk_announce(uint64_t handle, const uint8_t *text, size_t text_len);
 uint32_t bk_alert_show_id(uint64_t handle,
@@ -997,6 +1039,7 @@ enum {
     BK_NTF_RETURN_SENDS = 1u << 11, // Return submits instead of inserting a newline
     BK_NTF_ALTERNATE_RETURN = 1u << 12, // Option+Return (Mac) / Shift+Return (iOS) alternate submit
     BK_NTF_ACCEPTS_FILES = 1u << 13, // paste/drop files and images as file-drop events
+    BK_NTF_SMALL = 1u << 14, // macOS: a small control, for an inspector's rows
     BK_NTF_ESCAPES = 1u << 20, // Escape goes on to the page: BK_EV_IME_COMMAND with BK_IME_CMD_ESCAPE and b = 1
     BK_NTF_REVEALED = 1u << 22, // with MULTILINE | SECURE: the app wants the text shown. The eye button has its own say after that
     BK_NTF_LISTS = 1u << 24, // Up, Down, Return, Tab and Escape go to the page: BK_EV_IME_COMMAND with b = 2 and the field in c
@@ -1593,6 +1636,7 @@ enum {
     BK_SHEET_CONFIRM_ENABLED = 1u << 0,
     BK_SHEET_HAS_CANCEL      = 1u << 1,
     BK_SHEET_QUEUE_ACTIONS   = 1u << 2, // queue BK_EV_SHEET_ACTION instead of returning flags at sync
+    BK_SHEET_DESTRUCTIVE     = 1u << 14, // the confirm button destroys something. The same bit in the flags of both platforms
 };
 uint32_t bk_mac_sheet_sync(uint64_t handle, uint32_t sheet_id, uint32_t open, float form_h,
                            const uint8_t *title, size_t title_len,
@@ -1608,6 +1652,9 @@ enum {
     BK_MTB_SHOW_TITLE  = 1u << 2, // NSWindowTitleVisible (shows window.title + window.subtitle)
     BK_MTB_LIGHT_MODE  = 1u << 3,
     BK_MTB_SHOW_LABELS = 1u << 4, // NSToolbarDisplayModeIconAndLabel (default: IconOnly)
+    BK_MTB_CUSTOMIZABLE   = 1u << 5, // allowsUserCustomization
+    BK_MTB_AUTOSAVE       = 1u << 6, // autosavesConfiguration
+    BK_MTB_STYLE_EXPANDED = 1u << 7, // NSWindowToolbarStyleExpanded
 };
 
 enum {
@@ -1643,6 +1690,7 @@ enum {
     BK_MTB_IFLAG_NO_INDICATOR  = 1u << 7, // NSMenuToolbarItem.showsIndicator = NO
     BK_MTB_IFLAG_UNBORDERED    = 1u << 8, // item.bordered = NO (default: YES -> NSToolbarPlatterView)
     BK_MTB_IFLAG_OVER_INSPECTOR = 1u << 9, // stands over the inspector and comes and goes with its edge
+    BK_MTB_IFLAG_DESTRUCTIVE   = 1u << 10, // the button destroys something
 };
 
 enum {
@@ -1710,6 +1758,16 @@ uint32_t bk_mac_toolbar_poll_item(uint64_t handle, uint32_t item_id, double *out
 uint32_t bk_mac_toolbar_poll_search(uint64_t handle, uint32_t item_id,
                                     uint32_t *out_flags, uint8_t *out_buf, size_t cap);
 void     bk_mac_toolbar_set_search_focus(uint64_t handle, uint32_t item_id, uint32_t focused);
+
+// The panes of a Settings window as a preference-style NSToolbar (no-op on iOS). A click queues BK_EV_SETTINGS_PANE.
+typedef struct BkSettingsPaneItem {
+    uint32_t id_off, id_len;
+    uint32_t title_off, title_len;
+    uint32_t symbol_off, symbol_len;
+} BkSettingsPaneItem;
+_Static_assert(sizeof(BkSettingsPaneItem) == 24, "BkSettingsPaneItem must be 24 bytes");
+void     bk_settings_toolbar_sync(uint64_t handle, const BkSettingsPaneItem *items, size_t count, uint32_t selected,
+                                  const uint8_t *strings, size_t strings_len);
 
 // Hosted Native macOS NSSplitViewController (3-pane Sidebar + Content + Inspector,
 // real AppKit sliding collapse/expand animations, native dividers & resize cursor,
@@ -2066,6 +2124,9 @@ void     bk_ios_split_sync(uint64_t handle,
                            const BkContextMenuItem *menu_items, size_t menu_item_count,
                            const uint8_t *strings, size_t strings_len);
 void     bk_ios_split_layout(uint64_t handle, BkIOSSplitLayout *out_layout);
+// Where the detail column's next push zooms out of, in points of the window (no-op on macOS). An empty source clears it.
+void     bk_ios_split_set_secondary_zoom(uint64_t handle, const uint8_t *source_id, size_t source_len,
+                                         float x, float y, float w, float h, float corner_radius);
 uint32_t bk_ios_split_page_info(uint64_t handle, uint32_t column, uint32_t nav_level, BkSurfaceInfo *out_info);
 
 // Hosted Native iOS Swipeable List Rows (clear insetGrouped UICollectionView inside BKIOSHostedScrollView)

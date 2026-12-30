@@ -36,6 +36,7 @@ enum { BK_MSBL_ITEM_CARDS = 100, BK_MSBL_ITEM_SLOT = 101 };
 static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
 
 #include "sidebar_views.inc"
+#include "sidebar_land.inc"
 
 @interface BKMacSourceListCellView : NSTableCellView
 @property (nonatomic, strong) BKMacSidebarBadge *badgeField;
@@ -83,12 +84,17 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
 - (NSDragOperation)dragUpdated:(id<NSDraggingInfo>)info;
 - (void)dragLeft;
 - (BOOL)dragDropped:(id<NSDraggingInfo>)info;
+- (void)landNow;
 - (BOOL)takeFiles:(id<NSDraggingInfo>)info for:(BKMacSidebarNode *)node;
 @end
 
 @implementation BKMacSourceListOutlineView
 - (void)keyDown:(NSEvent *)event {
     if (![self.bkManager keyDownInCards:event]) [super keyDown:event];
+}
+- (void)mouseDown:(NSEvent *)event {
+    [self.bkManager landNow]; // what is still on its way can be taken again
+    [super mouseDown:event];
 }
 
 // A dragged row, and files over a card, are the manager's. All else is as AppKit has it
@@ -219,6 +225,17 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
     BKMacSidebarNode *_into;       // the row it would be dropped on
     BKMacSidebarSlotView *_ring;
     BOOL _asCard;                  // the picture under the pointer is a card
+    double _shapeAt;               // since when
+    CGFloat _lead;                 // how far its symbol is from its edge while it is a row
+    BOOL _grown;
+    double _trail[12][3];          // when the pointer was where, for its speed
+    NSUInteger _trailCount;
+    BKMacSidebarNode *_gapParent;  // where the slot was when the row went into the list
+    NSUInteger _gapIndex;          // NSNotFound without one
+    BKSidebarStage *_stage;        // the window it lands in, while something is dragged
+    BKSidebarLanding *_landing;    // it was let go and is on its way to its place
+    BKSidebarLanding *_landed;     // the last one that got there
+    BOOL _told;                    // the app knows already where it goes
     NSPoint _grab;
     __weak NSDraggingSession *_session;
     NSMutableArray<NSArray<NSNumber *> *> *_moves; // item, kind, target and index of each, for the app to read
@@ -265,7 +282,13 @@ static NSPasteboardType const BKSidebarItemType = @"dev.bloodkit.sidebar-item";
 
 - (void)shutdown {
     _active = NO;
+    [_landing stop];
+    [_landed stop];
+    _landing = _landed = nil;
+    [_stage leave];
+    _stage = nil;
     _dragged = nil;
+    _told = NO;
     _shown = nil;
     _contextId = 0u;
     [_footer removeFromSuperview];
@@ -794,6 +817,8 @@ static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSN
     _lastStrBytes = bk_copy_bytes_data(strings, stringsLen);
 
     if (!enabled) {
+        [_landing stop];
+        _landing = nil;
         [self endMove];
         _active = NO;
         _footer.hidden = YES;
@@ -923,21 +948,35 @@ static void bk_sidebar_ids(NSArray<BKMacSidebarNode *> *list, NSMutableArray<NSN
         structureMatches = NO;
     }
 
-    _roots = newRoots;
-    _cards = newCards;
-    [_grid setNodes:_cards animated:YES];
-    [self placePinsNode];
-    _byId = newById;
-    _pictures = pictures;
-
+    // A row that was pinned from its menu becomes a card, and a card a row
+    NSMutableSet<BKMacSidebarNode *> *turned = [NSMutableSet set];
+    if (_cardsOn && shown) {
+        for (BKMacSidebarNode *n in newCards) if (_byId[@(n.itemId)] && ![_cards containsObject:n]) [turned addObject:n];
+        for (BKMacSidebarNode *n in _cards) if (![newCards containsObject:n]) [turned addObject:n];
+    }
+    void (^take)(BOOL) = ^(BOOL slides) {
+        self->_roots = newRoots;
+        self->_cards = newCards;
+        [self->_grid setNodes:newCards animated:slides];
+        [self placePinsNode];
+        self->_byId = newById;
+        self->_pictures = pictures;
+    };
     if (structureMatches && !_rowsStale && _outlineView.numberOfRows > 0) {
         // Structure unchanged: update visible cells in place without disturbing scroll, hover, or animations!
+        take(YES);
         [self refreshVisibleRows];
         _suppressExpand = _suppressSelection = YES;
         BOOL slid = [self slideFolders:_roots animated:YES];
         _suppressExpand = _suppressSelection = NO;
         if (slid) [self applySelectionId:_liveSelectedId];
+    } else if (turned.count > 0u) {
+        [self slideThrough:^{
+            take(NO);
+            [self showRowsFrom:shown anew:recast animated:NO];
+        } leaving:turned landed:nil];
     } else {
+        take(YES);
         [self showRowsFrom:shown anew:recast animated:YES];
     }
 

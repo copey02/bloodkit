@@ -21,6 +21,103 @@
     }];
 }
 
+/// How `v` looks now, to fade out where it was.
+static NSImageView *bk_sidebar_photo(NSView *v, NSRect r) {
+    CGFloat k = v.window.backingScaleFactor > 0.0 ? v.window.backingScaleFactor : 2.0;
+    size_t w = (size_t)ceil(r.size.width * k), h = (size_t)ceil(r.size.height * k);
+    if (w < 1u || h < 1u || !v.layer) return nil;
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c = CGBitmapContextCreate(NULL, w, h, 8u, 0u, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(rgb);
+    if (!c) return nil;
+    CGContextScaleCTM(c, k, k);
+    if (v.isFlipped) {
+        CGContextTranslateCTM(c, 0.0, r.size.height);
+        CGContextScaleCTM(c, 1.0, -1.0);
+    }
+    [v.layer renderInContext:c];
+    CGImageRef picture = CGBitmapContextCreateImage(c);
+    CGContextRelease(c);
+    if (!picture) return nil;
+    NSImageView *photo = [[NSImageView alloc] initWithFrame:r];
+    photo.imageScaling = NSImageScaleNone;
+    photo.image = [[NSImage alloc] initWithCGImage:picture size:r.size];
+    photo.accessibilityElement = NO;
+    photo.cell.accessibilityElement = NO;
+    CGImageRelease(picture);
+    return photo;
+}
+
+/// Rebuilds the list in `work`. What stays slides from where it was. `leaving` fade out there, and what is new fades in, also
+/// a card that was a row. `landed` was in the place of the slot.
+- (void)slideThrough:(void (^)(void))work leaving:(NSSet<BKMacSidebarNode *> *)leaving landed:(BKMacSidebarNode *)landed {
+    if (bk_reduce_motion_enabled() || !_outlineView.window) {
+        work();
+        return;
+    }
+    NSMapTable<BKMacSidebarNode *, NSValue *> *rows = [NSMapTable strongToStrongObjectsMapTable], *cards = [NSMapTable strongToStrongObjectsMapTable];
+    NSMutableArray<NSImageView *> *gone = [NSMutableArray array];
+    BKMacSidebarNode *pins = _pinsNode;
+    __block NSImageView *pinsGone = nil;
+    [self eachSeen:^(BKMacSidebarNode *n, NSView *v, BOOL isCard) {
+        NSRect r = [self->_outlineView convertRect:v.bounds fromView:v];
+        [isCard ? cards : rows setObject:[NSValue valueWithRect:r] forKey:n];
+        if (landed && n == self->_slotNode) [rows setObject:[NSValue valueWithRect:r] forKey:landed];
+        if (n != pins && ![leaving containsObject:n]) return;
+        NSImageView *photo = bk_sidebar_photo(v, r);
+        if (n == pins) pinsGone = photo;
+        else if (photo) [gone addObject:photo];
+    }];
+    work();
+    [_outlineView layoutSubtreeIfNeeded];
+    if (rows.count == 0u) return;
+    if (pins && !_pinsNode && pinsGone) [gone setArray:[[gone filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSImageView *p, NSDictionary *d) {
+        (void)d;
+        return !NSContainsRect(pinsGone.frame, p.frame); // the cards are on it already
+    }]] arrayByAddingObject:pinsGone]];
+    for (NSImageView *p in gone) [_outlineView addSubview:p positioned:NSWindowBelow relativeTo:nil];
+    CAMediaTimingFunction *curve = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.1; // before the rows come over it
+        for (NSImageView *p in gone) p.animator.alphaValue = 0.0;
+    } completionHandler:^{
+        for (NSImageView *p in gone) [p removeFromSuperview];
+    }];
+    [self eachSeen:^(BKMacSidebarNode *n, NSView *v, BOOL isCard) {
+        NSValue *old = [isCard ? cards : rows objectForKey:n];
+        NSRect now = [self->_outlineView convertRect:v.bounds fromView:v];
+        CGFloat x = NSMinX(old.rectValue) - NSMinX(now), y = NSMinY(old.rectValue) - NSMinY(now);
+        if (old && hypot(x, y) < 0.5) return;
+        CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:old ? @"transform" : @"opacity"];
+        a.fromValue = old ? [NSValue valueWithCATransform3D:CATransform3DMakeTranslation(x, y, 0.0)] : @0.0;
+        a.duration = 0.26;
+        a.timingFunction = old ? curve : [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        [bk_land_layer(v) addAnimation:a forKey:@"bk.slide"];
+    }];
+}
+
+/// Every row and card that has a view.
+- (void)eachSeen:(void (^)(BKMacSidebarNode *n, NSView *v, BOOL isCard))see {
+    [_outlineView enumerateAvailableRowViewsUsingBlock:^(NSTableRowView *rv, NSInteger row) {
+        BKMacSidebarNode *n = row >= 0 && row < self->_outlineView.numberOfRows ? [self->_outlineView itemAtRow:row] : nil;
+        if ([n isKindOfClass:BKMacSidebarNode.class]) see(n, rv, NO);
+    }];
+    if (_pinsNode && _grid.window) for (BKMacSidebarCardView *c in _grid.cards) if (!c.hidden) see(c.node, c, YES);
+}
+
+/// No card is left: their row goes, and the list slides up.
+- (void)closePins {
+    if (!_pinsNode) return;
+    NSUInteger at = [_roots indexOfObjectIdenticalTo:_pinsNode];
+    _pinsNode = nil;
+    if (at == NSNotFound) return;
+    [_roots removeObjectAtIndex:at];
+    if (!_homeParent && _homeCard < 0 && _homeIndex > at) _homeIndex--;
+    [self changeRows:YES by:^{
+        [self->_outlineView removeItemsAtIndexes:[NSIndexSet indexSetWithIndex:at] inParent:nil withAnimation:NSTableViewAnimationEffectFade];
+    }];
+}
+
 - (void)fitGrid {
     NSInteger row = _pinsNode ? [_outlineView rowForItem:_pinsNode] : -1;
     if (row < 0 || fabs([_outlineView rectOfRow:row].size.height - [_grid heightNow]) < 0.5) return;
@@ -111,8 +208,12 @@
 /// The dragged row or card leaves its place, and the slot stands there. `grab` says where in it the pointer is, from 0 to 1.
 - (void)beginMoveOf:(BKMacSidebarNode *)node grab:(NSPoint)grab {
     if (![self canDrag:node]) return;
+    [_landed stop];
+    _landed = nil;
     _dragged = node;
     _grab = grab;
+    _grown = NO;
+    _trailCount = 0u;
     _suppressSelection = _suppressExpand = YES;
     _homeCard = _cardsOn ? (NSInteger)[_cards indexOfObjectIdenticalTo:node] : -1;
     if (_homeCard == NSNotFound) _homeCard = -1;
@@ -183,7 +284,16 @@
 
 /// Follows the pointer, at `p` in the window. NO when there is nothing to drop on.
 - (BOOL)moveTo:(NSPoint)p {
-    if (!_dragged) return NO;
+    if (!_dragged || _landing) return NO;
+    double *seen = _trail[_trailCount++ % 12u];
+    seen[0] = CACurrentMediaTime();
+    seen[1] = p.x;
+    seen[2] = p.y;
+    if (!_grown && [self isSeen]) {
+        // It was picked up as it lay there, and grows into the hand
+        _grown = YES;
+        [self giveSessionPreview];
+    }
     _suppressSelection = _suppressExpand = YES;
     BKMacSidebarNode *into = _into, *parent = _slotNode.parent;
     BOOL grid = _inGrid;
@@ -282,7 +392,7 @@ static BOOL bk_sidebar_past(CGFloat v, CGFloat edge, int is) { return v >= edge 
 
 /// The drag goes on outside of the sidebar. The gap is again where the row came from.
 - (void)leaveMove {
-    if (!_dragged) return;
+    if (!_dragged || _landing) return;
     _suppressSelection = _suppressExpand = YES;
     [self putRingOn:nil];
     _inGrid = _homeCard >= 0;
@@ -297,30 +407,32 @@ static BOOL bk_sidebar_past(CGFloat v, CGFloat edge, int is) { return v >= edge 
     _suppressSelection = _suppressExpand = NO;
 }
 
-/// Where the slot is on the screen of `_outlineView`, for the picture under the pointer to settle in.
-- (NSRect)dropFrame {
-    if (_into) return NSInsetRect([_outlineView rectOfRow:[_outlineView rowForItem:_into]], BKSidebarInset, 1.0);
-    if (_inGrid) return [_outlineView convertRect:[_grid frameOfPlace:(NSUInteger)MAX(0, _grid.slotIndex)] fromView:_grid];
-    NSInteger row = _slotShown ? [_outlineView rowForItem:_slotNode] : -1;
-    return row >= 0 ? NSInsetRect([_outlineView rectOfRow:row], BKSidebarInset, 1.0) : NSZeroRect;
+/// What letting go here does. Nothing when it is back where it was.
+- (BkSidebarMove)moveNow {
+    if (_into) return (BkSidebarMove){BK_MSBL_MOVE_INTO, _into.itemId, 0u};
+    if (_inGrid) return _grid.slotIndex != _homeCard ? (BkSidebarMove){BK_MSBL_MOVE_PIN, 0u, (uint32_t)MAX(0, _grid.slotIndex)} : (BkSidebarMove){BK_MSBL_MOVE_NONE, 0u, 0u};
+    if (_slotShown) {
+        BKMacSidebarNode *parent = _slotNode.parent;
+        NSUInteger at = [[self listOf:parent] indexOfObjectIdenticalTo:_slotNode];
+        if (_homeCard >= 0 || parent != _homeParent || at != _homeIndex) return [self moveIn:parent at:at];
+    }
+    return (BkSidebarMove){BK_MSBL_MOVE_NONE, 0u, 0u};
 }
+
+/// For the app to read in its next frame.
+- (void)tell:(BkSidebarMove)m { [_moves addObject:@[@(_dragged.itemId), @(m.kind), @(m.target), @(m.index)]]; }
 
 /// The button was let go in the sidebar. NO when nothing can be dropped there.
 - (BOOL)dropMove {
     BKMacSidebarNode *node = _dragged;
     if (!node) return NO;
-    BkSidebarMove m = {BK_MSBL_MOVE_NONE, 0u, 0u};
     BKMacSidebarNode *parent = _homeParent;
     NSUInteger at = _homeIndex;
-    if (_into) {
-        m = (BkSidebarMove){BK_MSBL_MOVE_INTO, _into.itemId, 0u};
-    } else if (_inGrid) {
-        if (_grid.slotIndex != _homeCard) m = (BkSidebarMove){BK_MSBL_MOVE_PIN, 0u, (uint32_t)MAX(0, _grid.slotIndex)};
-    } else if (_slotShown) {
+    if (!_into && !_inGrid && _slotShown) {
         parent = _slotNode.parent;
         at = [[self listOf:parent] indexOfObjectIdenticalTo:_slotNode];
-        if (_homeCard >= 0 || parent != _homeParent || at != _homeIndex) m = [self moveIn:parent at:at];
     }
+    BkSidebarMove m = [self moveNow];
     if (m.kind == BK_MSBL_MOVE_NONE) {
         [self endMove];
         return YES; // back in its place
@@ -353,7 +465,7 @@ static BOOL bk_sidebar_past(CGFloat v, CGFloat edge, int is) { return v >= edge 
             node.parentId = parent.itemId;
         }
     }
-    [_moves addObject:@[@(node.itemId), @(m.kind), @(m.target), @(m.index)]];
+    if (!_told) [self tell:m];
     [self finishMove:home];
     return YES;
 }
@@ -363,6 +475,8 @@ static BOOL bk_sidebar_past(CGFloat v, CGFloat edge, int is) { return v >= edge 
     _shown = [self rowsShown];
     _suppressSelection = _suppressExpand = YES;
     [self putRingOn:nil];
+    _gapParent = _slotShown ? _slotNode.parent : nil;
+    _gapIndex = _slotShown ? [[self listOf:_gapParent] indexOfObjectIdenticalTo:_slotNode] : NSNotFound;
     if (_slotShown) {
         [[self listOf:_slotNode.parent] removeObjectIdenticalTo:_slotNode];
         _slotNode.parent = nil;
@@ -371,18 +485,71 @@ static BOOL bk_sidebar_past(CGFloat v, CGFloat edge, int is) { return v >= edge 
     [_cards removeObjectIdenticalTo:_dragged];
 }
 
-/// The row is in its place at once, as the picture under the pointer goes there. `slides` when it isn't where that goes.
+/// The rows as the model has them, those in closed folders left out.
+static void bk_sidebar_seen_rows(NSOutlineView *ov, NSArray<BKMacSidebarNode *> *list, NSMutableArray *out) {
+    for (BKMacSidebarNode *n in list) {
+        [out addObject:n];
+        if (n.children.count > 0u && [ov isItemExpanded:n]) bk_sidebar_seen_rows(ov, n.children, out);
+    }
+}
+
+/// Only the slot goes and only the dragged row comes, so what is beside them stands still, also while it still slides. NO
+/// when the list isn't as the model has it then.
+- (BOOL)swapSlotFor:(BKMacSidebarNode *)node {
+    BOOL listed = ![_cards containsObject:node];
+    BKMacSidebarNode *closed = listed && node.parent && ![_outlineView isItemExpanded:node.parent] ? node.parent : nil;
+    NSUInteger at = listed ? [[self listOf:node.parent] indexOfObjectIdenticalTo:node] : NSNotFound;
+    if ((listed && at == NSNotFound) || (_gapIndex == NSNotFound && !listed && !_grid.superview)) return NO;
+    [self changeRows:NO by:^{
+        if (self->_gapIndex != NSNotFound) {
+            [self->_outlineView removeItemsAtIndexes:[NSIndexSet indexSetWithIndex:self->_gapIndex] inParent:self->_gapParent withAnimation:NSTableViewAnimationEffectNone];
+        }
+        if (listed && !closed) [self->_outlineView insertItemsAtIndexes:[NSIndexSet indexSetWithIndex:at] inParent:node.parent withAnimation:NSTableViewAnimationEffectNone];
+        [self fitGrid];
+    }];
+    if (closed) [_outlineView reloadItem:closed reloadChildren:YES]; // it may be the first in there
+    else if (listed) [self openRows:@[node]];
+    NSMutableArray *rows = [NSMutableArray array];
+    bk_sidebar_seen_rows(_outlineView, _roots, rows);
+    if ((NSInteger)rows.count != _outlineView.numberOfRows) return NO;
+    for (NSUInteger i = 0u; i < rows.count; i++) if ([_outlineView itemAtRow:(NSInteger)i] != rows[i]) return NO;
+    return YES;
+}
+
+/// The row comes where the slot was, below its picture. `slides` when it isn't where that went: then it goes back to its old
+/// place, and the others make room for it.
 - (void)finishMove:(BOOL)slides {
+    [_stage leave];
+    _stage = nil;
+    BKMacSidebarNode *node = _dragged;
     _dragged = nil;
+    _told = NO;
     _homeParent = nil;
     _homeCard = -1;
     _inGrid = NO;
-    _grid.dragging = NO;
-    _grid.draggedId = 0u;
-    _grid.slotIndex = -1;
-    [_grid setNodes:_cards animated:NO];
-    if (_cardsOn) [self placePinsNode];
-    [self showRowsFrom:_shown anew:nil animated:slides];
+    void (^cards)(void) = ^{
+        self->_grid.dragging = NO;
+        self->_grid.draggedId = 0u;
+        self->_grid.slotIndex = -1;
+        [self->_grid setNodes:self->_cards animated:NO];
+    };
+    BOOL closes = _pinsNode && _cards.count == 0u, swapped = NO;
+    if (!closes) cards();
+    if (!closes && !slides && (_cards.count == 0u || _pinsNode)) {
+        _suppressSelection = _suppressExpand = YES;
+        swapped = [self swapSlotFor:node];
+        _suppressSelection = _suppressExpand = NO;
+        if (!swapped) _shown = nil; // some rows may have changed already, so the list is built anew
+    }
+    if (!swapped) {
+        void (^rows)(BOOL) = ^(BOOL animated) {
+            if (closes) cards();
+            if (self->_cardsOn) [self placePinsNode];
+            [self showRowsFrom:self->_shown anew:nil animated:animated];
+        };
+        if (slides) rows(YES);
+        else [self slideThrough:^{ rows(NO); } leaving:nil landed:node];
+    }
     _shown = nil;
     [self applySelectionId:_liveSelectedId];
     [self invalidateSyncCache];
@@ -392,7 +559,7 @@ static BOOL bk_sidebar_past(CGFloat v, CGFloat edge, int is) { return v >= edge 
 /// The drag is over. Whatever was not dropped goes back.
 - (void)endMove {
     _session = nil;
-    if (!_dragged) return;
+    if (!_dragged || _landing) return;
     BKMacSidebarNode *node = _dragged;
     [self putBackWithoutNode];
     if (_homeCard >= 0) {
@@ -422,6 +589,31 @@ static NSImage *bk_sidebar_drawn(NSSize size, CGFloat scale, NSAppearance *look,
     return img;
 }
 
+/// The name of a card in two lines. NSString breaks a short name into other lines than the text field on the card does.
+static void bk_sidebar_draw_card_name(NSString *name, NSFont *font, NSColor *color, NSRect r) {
+    NSTextStorage *text = [[NSTextStorage alloc] initWithString:name attributes:@{ NSFontAttributeName: font, NSForegroundColorAttributeName: color }];
+    NSLayoutManager *lines = [NSLayoutManager new];
+    NSTextContainer *room = [[NSTextContainer alloc] initWithSize:NSMakeSize(r.size.width, 1000.0)];
+    room.lineFragmentPadding = 0.0;
+    room.maximumNumberOfLines = 2u;
+    room.lineBreakMode = NSLineBreakByTruncatingTail;
+    [lines addTextContainer:room];
+    [text addLayoutManager:lines];
+    NSGraphicsContext *up = NSGraphicsContext.currentContext;
+    [NSGraphicsContext saveGraphicsState];
+    CGContextTranslateCTM(up.CGContext, NSMinX(r), NSMaxY(r));
+    CGContextScaleCTM(up.CGContext, 1.0, -1.0);
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:up.CGContext flipped:YES];
+    [lines drawGlyphsForGlyphRange:[lines glyphRangeForTextContainer:room] atPoint:NSZeroPoint];
+    NSGraphicsContext.currentContext = up;
+    [NSGraphicsContext restoreGraphicsState];
+}
+
+/// What a row or card in the hand lies on.
+static NSColor *bk_sidebar_held_fill(BOOL filled, BOOL dark) {
+    return filled ? NSColor.controlAccentColor : dark ? [NSColor colorWithWhite:0.25 alpha:1.0] : NSColor.whiteColor;
+}
+
 static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key, NSImage *img, NSRect frame) {
     NSDraggingImageComponent *c = [NSDraggingImageComponent draggingImageComponentWithKey:key];
     c.contents = img;
@@ -431,6 +623,7 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
 
 /// The dragged row as it lies under the pointer, wide as in the list or small as a card. Both have the same parts, so
 /// AppKit moves each part from its old place to the new one when the shape changes.
+/// In a row its symbol and name are where they will be in the place below it.
 - (NSArray<NSDraggingImageComponent *> *)previewParts:(BOOL)asCard size:(NSSize)size {
     BKMacSidebarNode *n = _dragged;
     NSAppearance *look = _outlineView.effectiveAppearance;
@@ -448,7 +641,7 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
         NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r, room, room) xRadius:rad yRadius:rad];
         [NSGraphicsContext saveGraphicsState];
         [shadow set];
-        [(filled ? NSColor.controlAccentColor : dark ? [NSColor colorWithWhite:0.25 alpha:1.0] : NSColor.whiteColor) setFill];
+        [bk_sidebar_held_fill(filled, dark) setFill];
         [shape fill];
         [NSGraphicsContext restoreGraphicsState];
     });
@@ -458,8 +651,16 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
         return NSMakeRect(rtl ? size.width - x - s.width : x, midY - s.height * 0.5, s.width, s.height);
     };
     CGFloat iconEnd = pad;
-    NSImage *symbol = bk_sidebar_symbol(n, 15.0);
-    if (symbol) {
+    BOOL bold = NO;
+    if (@available(macOS 27.0, *)) bold = filled; // as its row
+    BOOL works = bk_sidebar_works(n);
+    NSImage *symbol = works ? nil : bk_sidebar_symbol(n, 15.0);
+    if (works) {
+        NSSize s = NSMakeSize(16.0, 16.0);
+        NSImage *img = bk_sidebar_drawn(s, scale, look, ^(NSRect r) { [BKPulseGridView drawStillIn:r color:iconInk]; });
+        [parts addObject:bk_sidebar_part(NSDraggingImageComponentIconKey, img, at(asCard ? pad : _lead + 4.5, asCard ? upper : size.height * 0.5, s))];
+        iconEnd = asCard ? pad : _lead + 30.0;
+    } else if (symbol) {
         NSSize s = symbol.size;
         NSImage *img = bk_sidebar_drawn(s, scale, look, ^(NSRect r) {
             [symbol drawInRect:r];
@@ -469,18 +670,22 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
             }
         });
         // In a row symbols share a column, and are centred in it
-        CGFloat x = asCard ? pad : pad + fmax(0.0, (20.0 - s.width) * 0.5);
+        CGFloat x = asCard ? pad : _lead + (25.0 - s.width) * 0.5;
         [parts addObject:bk_sidebar_part(NSDraggingImageComponentIconKey, img, at(x, asCard ? upper : size.height * 0.5, s))];
-        iconEnd = asCard ? pad : pad + 25.0;
+        iconEnd = asCard ? pad : _lead + 30.0;
+    } else if (!asCard) {
+        iconEnd = _lead + 6.0;
     }
     NSImage *(^text)(NSString *, NSFont *, NSColor *, CGFloat, BOOL) = ^NSImage *(NSString *str, NSFont *font, NSColor *color, CGFloat most, BOOL wraps) {
         NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
         para.lineBreakMode = wraps ? NSLineBreakByWordWrapping : NSLineBreakByTruncatingTail;
         NSDictionary *attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: color, NSParagraphStyleAttributeName: para };
         NSSize s = [str sizeWithAttributes:attrs];
-        s = wraps ? bk_sidebar_card_name_size(str, font, most, NULL) : NSMakeSize(ceil(fmin(s.width, most)), ceil(s.height));
+        // As wide as on the card, or it would break into other lines
+        s = wraps ? NSMakeSize(most, bk_sidebar_card_name_size(str, font, most, NULL).height) : NSMakeSize(ceil(fmin(s.width, most)), ceil(s.height));
         return s.width < 1.0 ? nil : bk_sidebar_drawn(s, scale, look, ^(NSRect r) {
-            [str drawWithRect:r options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine attributes:attrs context:nil];
+            if (wraps) bk_sidebar_draw_card_name(str, font, color, r);
+            else [str drawWithRect:r options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine attributes:attrs context:nil];
         });
     };
     BOOL zero = asCard && (n.flags & BK_MSBL_IFLAG_COUNTS) != 0u;
@@ -495,7 +700,7 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
         countW = s.width + 6.0;
         if (img) [parts addObject:bk_sidebar_part(@"bk.count", img, at(size.width - (asCard ? 9.0 : pad) - s.width, asCard ? upper : size.height * 0.5, s))];
     }
-    NSImage *name = text(n.label ?: @"", asCard ? [NSFont systemFontOfSize:BKSidebarCardFont weight:NSFontWeightSemibold] : [NSFont systemFontOfSize:13.0], ink,
+    NSImage *name = text(n.label ?: @"", asCard ? [NSFont systemFontOfSize:BKSidebarCardFont weight:NSFontWeightSemibold] : [NSFont systemFontOfSize:13.0 weight:bold ? NSFontWeightSemibold : NSFontWeightRegular], ink,
                          asCard ? size.width - 20.0 : size.width - iconEnd - pad - countW, asCard);
     if (name) [parts addObject:bk_sidebar_part(NSDraggingImageComponentLabelKey, name, at(iconEnd, asCard ? BKSidebarCardNameEnd + name.size.height * 0.5 : size.height * 0.5, name.size))];
     return parts;
@@ -510,6 +715,7 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
 /// `mouse` and the result in coordinates that go up, as those of the screen do.
 - (NSRect)previewFrame:(BOOL)asCard mouse:(NSPoint)mouse {
     NSSize s = [self previewSize:asCard];
+    if (_grown) s = NSMakeSize(s.width * bk_drag_grow(), s.height * bk_drag_grow());
     return NSMakeRect(mouse.x - _grab.x * s.width, mouse.y - _grab.y * s.height, s.width, s.height);
 }
 
@@ -518,7 +724,9 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
     if (!session || !_dragged) return;
     BOOL asCard = _asCard;
     NSRect frame = [self previewFrame:asCard mouse:session.draggingLocation];
-    NSArray *parts = [self previewParts:asCard size:frame.size];
+    NSArray<NSDraggingImageComponent *> *parts = [self previewParts:asCard size:[self previewSize:asCard]];
+    CGFloat k = _grown ? bk_drag_grow() : 1.0;
+    for (NSDraggingImageComponent *c in parts) c.frame = NSMakeRect(c.frame.origin.x * k, c.frame.origin.y * k, c.frame.size.width * k, c.frame.size.height * k);
     [session enumerateDraggingItemsWithOptions:0 forView:nil classes:@[NSPasteboardItem.class] searchOptions:@{}
                                     usingBlock:^(NSDraggingItem *item, NSInteger idx, BOOL *stop) {
         (void)idx;
@@ -530,13 +738,30 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
 
 - (void)showPreviewAsCard:(BOOL)asCard {
     asCard = asCard && _cardsOn;
-    if (_asCard == asCard) return;
+    CGFloat lead = asCard || _into || !_slotShown ? _lead : [self leadOf:_slotNode];
+    if (_asCard == asCard && fabs(_lead - lead) < 0.5) return;
+    if (_asCard != asCard) _shapeAt = CACurrentMediaTime();
     _asCard = asCard;
+    _lead = lead;
     [self giveSessionPreview];
+}
+
+/// How far the symbol of a row is from the edge of its pill.
+- (CGFloat)leadOf:(BKMacSidebarNode *)node {
+    NSInteger row = node ? [_outlineView rowForItem:node] : -1;
+    if (row < 0) return 15.0;
+    NSRect cell = [_outlineView frameOfCellAtColumn:0 row:row];
+    BOOL rtl = _outlineView.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft;
+    return fmax(0.0, (rtl ? NSMaxX(_outlineView.bounds) - NSMaxX(cell) : NSMinX(cell)) - BKSidebarInset);
 }
 
 - (void)sessionBegan:(NSDraggingSession *)session {
     _session = session;
+    _lead = [self leadOf:_slotShown && !_asCard ? _slotNode : nil];
+    _shapeAt = 0.0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_dragged && !self->_landing && !self->_stage && [self isSeen]) self->_stage = [[BKSidebarStage alloc] initAbove:self->_outlineView.window];
+    });
     session.animatesToStartingPositionsOnCancelOrFail = YES;
     session.draggingFormation = NSDraggingFormationNone;
     [self giveSessionPreview];
@@ -580,6 +805,7 @@ static NSPoint bk_sidebar_grab(NSView *view, NSRect r, NSPoint p) {
 // NSOutlineView is the source for rows
 - (id<NSPasteboardWriting>)outlineView:(NSOutlineView *)outlineView pasteboardWriterForItem:(id)item {
     (void)outlineView;
+    [self landNow]; // the one before may still be on its way
     return [item isKindOfClass:BKMacSidebarNode.class] && [self canDrag:item] ? bk_sidebar_pasteboard_item(item) : nil;
 }
 - (void)outlineView:(NSOutlineView *)outlineView draggingSession:(NSDraggingSession *)session willBeginAtPoint:(NSPoint)p forItems:(NSArray *)items {
@@ -631,19 +857,162 @@ static NSPoint bk_sidebar_grab(NSView *view, NSRect r, NSPoint p) {
         for (BKMacSidebarCardView *c in _grid.cards) c.dropTarget = NO;
         return card && [self takeFiles:info for:card.node];
     }
-    NSRect to = [self dropFrame];
-    if (_session && !NSIsEmptyRect(to)) {
-        NSArray *parts = [self previewParts:_asCard size:to.size];
-        info.animatesToDestination = YES;
-        [info enumerateDraggingItemsWithOptions:0 forView:_outlineView classes:@[NSPasteboardItem.class] searchOptions:@{}
-                                     usingBlock:^(NSDraggingItem *item, NSInteger idx, BOOL *stop) {
-            (void)idx;
-            (void)stop;
-            item.draggingFrame = to;
-            item.imageComponentsProvider = ^{ return parts; };
-        }];
+    info.animatesToDestination = NO;
+    if (![self isSeen]) return [self dropMove];
+    [self landFrom:[_outlineView.window convertPointToScreen:info.draggingLocation]];
+    return YES;
+}
+
+// --- From the hand to its place, see sidebar_land.inc ---
+
+/// Nothing grows or flies in a window that is transparent: a drop is simply done.
+- (BOOL)isSeen { return _outlineView.window.alphaValue > 0.01; }
+
+- (NSRect)onScreen:(NSRect)r { return [_outlineView.window convertRectToScreen:[_outlineView convertRect:r toView:nil]]; }
+
+/// How fast the hand was at the end, in points a second. It stood still when nothing came for a while.
+- (NSPoint)handSpeed {
+    if (_trailCount < 2u) return NSZeroPoint;
+    double *last = _trail[(_trailCount - 1u) % 12u], *first = last;
+    if (CACurrentMediaTime() - last[0] > 0.06) return NSZeroPoint;
+    for (NSUInteger back = 2u; back <= MIN(_trailCount, 12u); back++) {
+        double *s = _trail[(_trailCount - back) % 12u];
+        if (last[0] - s[0] > 0.08) break;
+        first = s;
     }
-    return [self dropMove];
+    double dt = last[0] - first[0];
+    return dt < 0.008 ? NSZeroPoint : NSMakePoint((last[1] - first[1]) / dt, (last[2] - first[2]) / dt);
+}
+
+/// The button was let go with the pointer at `mouse` of the screen, over the sidebar. The rows are already where they will
+/// be. The move itself is made when the row has arrived.
+- (void)landFrom:(NSPoint)mouse {
+    BKMacSidebarNode *node = _dragged;
+    if (!node || _landing) return;
+    NSRect held = [self previewFrame:_asCard mouse:mouse];
+    NSSize s = [self previewSize:_asCard];
+    held = NSMakeRect(NSMidX(held) - s.width * 0.5, NSMidY(held) - s.height * 0.5, s.width, s.height);
+    CGFloat lead = _lead;
+    // Dropped on an open folder it goes to its end, on any other row into its symbol
+    BKMacSidebarNode *into = _into;
+    BOOL inside = into != nil;
+    _suppressSelection = _suppressExpand = YES;
+    if (bk_sidebar_is_folder(into) && into.children.count > 0u && [_outlineView isItemExpanded:into]) {
+        NSUInteger end = into.children.count - (_slotShown && _slotNode.parent == into ? 1u : 0u);
+        [self putSlot:YES in:into at:end caption:nil animated:YES];
+        NSInteger row = [_outlineView rowForItem:_slotNode];
+        [_outlineView rowViewAtRow:row makeIfNecessary:YES].alphaValue = 1.0;
+        inside = !NSContainsRect(_outlineView.visibleRect, [_outlineView rectOfRow:row]);
+    } else if (into) {
+        [self putSlot:NO in:nil at:0u caption:nil animated:YES];
+    }
+    // Without a card their row closes now, so that the row flies to where its place will be
+    if ((!_inGrid || into) && (!into || bk_sidebar_is_folder(into)) && (_cards.count == 0u || (_cards.count == 1u && _cards[0] == node))) [self closePins];
+    _suppressSelection = _suppressExpand = NO;
+    BOOL grid = _inGrid && !into;
+    NSInteger row = !grid && !inside && _slotShown ? [_outlineView rowForItem:_slotNode] : -1;
+    if (!grid && !inside && row < 0) {
+        [self dropMove];
+        return;
+    }
+    if (row >= 0) _lead = [self leadOf:_slotNode];
+    NSRect to = grid ? [_outlineView convertRect:[_grid frameOfPlace:(NSUInteger)MAX(0, _grid.slotIndex)] fromView:_grid]
+        : [_outlineView rectOfRow:inside ? [_outlineView rowForItem:into] : row];
+    if (!grid) to = NSInsetRect(to, BKSidebarInset, 1.0);
+
+    NSWindow *window = _outlineView.window;
+    NSAppearance *look = _outlineView.effectiveAppearance;
+    BOOL dark = bk_is_dark(look), rtl = _outlineView.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft;
+    __block NSColor *fill = nil;
+    [look performAsCurrentDrawingAppearance:^{ fill = [NSColor colorWithCGColor:bk_sidebar_held_fill(node.itemId == self->_liveSelectedId, dark).CGColor]; }];
+    NSMutableArray *rowParts = [[self previewParts:NO size:[self previewSize:NO]] mutableCopy], *cardParts = [[self previewParts:YES size:[self previewSize:YES]] mutableCopy];
+    [rowParts removeObjectAtIndex:0u]; // what they lie on is a layer
+    [cardParts removeObjectAtIndex:0u];
+    // AppKit takes a quarter of a second to make a row a card
+    double shape = fmin(1.0, (CACurrentMediaTime() - _shapeAt) / 0.25);
+    shape = bk_land_ramp(0.0, 1.0, _asCard ? shape : 1.0 - shape);
+    _landing = [[BKSidebarLanding alloc] initOn:_stage ?: [[BKSidebarStage alloc] initAbove:window] fill:fill dark:dark rtl:rtl scale:window.backingScaleFactor
+                                            row:rowParts size:[self previewSize:NO] card:cardParts size:[self previewSize:YES] held:held shape:shape
+                                          shift:(rtl ? -1.0 : 1.0) * (lead - _lead) velocity:[self handSpeed]];
+    _stage = nil; // it is the landing's now
+    if (bk_reduce_motion_enabled()) {
+        BKSidebarLanding *landing = _landed = _landing;
+        _landing = nil;
+        [self dropMove];
+        if (!inside) [landing fadeAt:[self onScreen:to] asCard:grid];
+        return;
+    }
+    double seconds;
+    if (inside) {
+        CGFloat x = [self leadOf:into] + 12.5;
+        seconds = [_landing pullInto:[self onScreen:NSMakeRect(rtl ? NSMaxX(to) - x : NSMinX(to) + x, NSMidY(to), 0.0, 0.0)].origin];
+    } else {
+        seconds = [_landing pullTo:[self onScreen:to] asCard:grid];
+    }
+    // The app hears of it at once. Its answer waits until the row is there: `syncSidebar` takes none while one is dragged
+    BkSidebarMove m = [self moveNow];
+    if (m.kind != BK_MSBL_MOVE_NONE) {
+        _told = YES;
+        [self tell:m];
+        [self pushEvent:BK_EV_WAKE a:0u b:0u c:0u];
+    }
+    BKSidebarLanding *landing = _landing;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (self->_landing == landing) [self landNow];
+    });
+}
+
+/// It is there: the real row takes the place of the slot, below its picture, and is pressed home.
+- (void)landNow {
+    BKSidebarLanding *landing = _landing;
+    if (!landing) return;
+    _landing = nil;
+    _landed = landing;
+    BKMacSidebarNode *node = _dragged, *into = _into;
+    BOOL moved = _told; // else it is back where it was
+    if (!node || !_outlineView.window) {
+        [landing stop];
+        [self endMove];
+        return;
+    }
+    [self dropMove];
+    [_outlineView layoutSubtreeIfNeeded];
+    BKMacSidebarCardView *card = _cardsOn ? [_grid cardOf:node.itemId] : nil;
+    NSInteger row = card ? -1 : [_outlineView rowForItem:node];
+    if (into && (row < 0 || !bk_sidebar_is_folder(into))) row = [_outlineView rowForItem:into];
+    NSView *there = card ?: row >= 0 ? [_outlineView rowViewAtRow:row makeIfNecessary:YES] : nil;
+    if (!there) {
+        [landing stop];
+        return;
+    }
+    NSRect r = [_outlineView convertRect:there.bounds fromView:there];
+    if (!card) r = NSInsetRect(r, BKSidebarInset, 1.0);
+    __block NSColor *accent = nil;
+    [_outlineView.effectiveAppearance performAsCurrentDrawingAppearance:^{ accent = [NSColor colorWithCGColor:NSColor.controlAccentColor.CGColor]; }];
+    [landing settleWithRing:moved ? [self onScreen:r] : NSZeroRect radius:card ? BKSidebarCardRadius : BKSidebarRowRadius accent:accent];
+    if (!moved) return;
+    bk_land_press(there);
+    [self giveWayTo:there at:r card:card != nil];
+}
+
+/// The rows and cards beside `there` give way for a moment, each a little less than the one before it.
+- (void)giveWayTo:(NSView *)there at:(NSRect)r card:(BOOL)isCard {
+    if (isCard) {
+        for (BKMacSidebarCardView *c in _grid.cards) {
+            if (c == there || c.hidden) continue;
+            CGFloat dx = NSMinX(c.frame) - NSMinX(there.frame), dy = NSMinY(c.frame) - NSMinY(there.frame);
+            if (fabs(dy) < 5.0) bk_land_give(c, dx > 0.0 ? BKLandGive : -BKLandGive, 0.0);
+            else if (fabs(dx) < 5.0) bk_land_give(c, 0.0, (dy > 0.0 ? 1.8 : -1.8) * BKLandGive * pow(0.55, fabs(dy) / (BKSidebarCardHeight + BKSidebarCardGap)));
+        }
+    }
+    CGFloat pitch = fmax(1.0, _outlineView.rowHeight + _outlineView.intercellSpacing.height);
+    [_outlineView enumerateAvailableRowViewsUsingBlock:^(NSTableRowView *rv, NSInteger row) {
+        (void)row;
+        if (rv == there || [there isDescendantOf:rv]) return;
+        BOOL below = NSMidY(rv.frame) > NSMidY(r);
+        double steps = fmax(1.0, 0.5 + (below ? NSMinY(rv.frame) - NSMidY(r) : NSMidY(r) - NSMaxY(rv.frame)) / pitch);
+        if (steps < 4.5) bk_land_give(rv, 0.0, (below ? 1.8 : -1.8) * BKLandGive * pow(0.55, steps));
+    }];
 }
 
 /// Near the upper and lower edge the list scrolls on.

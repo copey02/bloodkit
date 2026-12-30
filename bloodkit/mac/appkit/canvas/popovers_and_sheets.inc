@@ -239,10 +239,15 @@ static void bk_cancel_sheets_on(NSWindow *window) {
     s.confirm.enabled = (flags & BK_SHEET_CONFIRM_ENABLED) != 0u;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     NSColor *tint = bk_effective_tint(slot);
-    if (made || (s.confirm.bezelColor != tint && ![s.confirm.bezelColor isEqual:tint])) {
-        s.confirm.bezelColor = s.cancel.bezelColor = tint;
+    if (made || (s.cancel.bezelColor != tint && ![s.cancel.bezelColor isEqual:tint])) {
+        s.cancel.bezelColor = tint;
         if (@available(macOS 26.0, *)) s.cancel.tintProminence = tint ? NSTintProminenceSecondary : NSTintProminenceAutomatic;
     }
+    // Red says what the button does, whatever the app's own colour is. Only the button that confirms destroys something.
+    BOOL destroys = (flags & BK_SHEET_DESTRUCTIVE) != 0u;
+    NSColor *confirmTint = destroys ? NSColor.systemRedColor : tint;
+    if (made || (s.confirm.bezelColor != confirmTint && ![s.confirm.bezelColor isEqual:confirmTint])) s.confirm.bezelColor = confirmTint;
+    if (s.confirm.hasDestructiveAction != destroys) s.confirm.hasDestructiveAction = destroys;
     BOOL noCancel = (flags & BK_SHEET_HAS_CANCEL) == 0u;
     CGFloat width = NSWidth(s.window.contentView.bounds);
     if (made || s.buttonLayoutWidth != width || s.cancel.hidden != noCancel || ![s.confirm.title isEqualToString:confirm]) {

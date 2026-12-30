@@ -19,7 +19,8 @@ def register_metadata():
     # Extend the shared strict parser just for release-aware CLI processes.
     for section in (bk_app.MAC, bk_app.IOS, bk_app.SHARED):
         section.update(version=bk_app.TEXT, build=bk_app.TEXT, ship=bk_app.PLIST)
-    bk_app.MAC.update(category=bk_app.TEXT, icon=bk_app.TEXT, entitlements=bk_app.TEXT, info_plist=bk_app.PLIST)
+    bk_app.MAC.update(category=bk_app.TEXT, icon=bk_app.TEXT, entitlements=bk_app.TEXT, info_plist=bk_app.PLIST,
+                      copyright=bk_app.TEXT, credits=bk_app.TEXT)
 
 
 def metadata(args):
@@ -29,7 +30,7 @@ def metadata(args):
         settings = bk_app.read_bk_json(root, "mac", paths=False)
         if Path(root, settings["app"]).resolve() != Path(app).resolve():
             return
-        for field in ("version", "build", "category", "icon", "entitlements"):
+        for field in ("version", "build", "category", "icon", "entitlements", "copyright", "credits"):
             value = settings.get(field)
             if value:
                 if field in ("icon", "entitlements"):
@@ -47,8 +48,10 @@ def metadata(args):
         extra = settings.get("info_plist", {})
         if extra and Path(root, settings["app"]).resolve() == Path(app).resolve():
             reserved = {"CFBundleShortVersionString", "CFBundleVersion", "CFBundleIconFile", "LSMinimumSystemVersion"}
-            if settings.get("category"):
-                reserved.add("LSApplicationCategoryType")
+            for field, key in (("category", "LSApplicationCategoryType"), ("copyright", "NSHumanReadableCopyright"),
+                               ("credits", "BKCredits")):
+                if settings.get(field):
+                    reserved.add(key)
             if reserved.intersection(extra):
                 raise ValueError("mac.info_plist conflicts with bundle metadata")
             info = plistlib.loads(path.read_bytes())

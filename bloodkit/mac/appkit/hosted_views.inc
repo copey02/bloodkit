@@ -64,6 +64,8 @@ static CGFloat bk_pulse_contrast(NSColor *a, NSColor *b) {
 @property (nonatomic, readonly) BOOL bkRunning;
 @property (nonatomic, readonly) NSColor *bkDotColor;
 - (void)bkRefreshAnimationState;
+/// The dots as they are at rest, for a picture of the view.
++ (void)drawStillIn:(NSRect)r color:(NSColor *)color;
 @end
 
 @implementation BKPulseGridView {
@@ -201,13 +203,21 @@ static CGFloat bk_pulse_contrast(NSColor *a, NSColor *b) {
     }
     [self bkRefreshAnimationState];
 }
+static float bk_pulse_still(NSUInteger i) { return (i % 3u == 0u) ? 0.35f : ((i % 3u == 1u) ? 0.55f : 0.75f); }
 - (void)bkApplyStaticDots {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    for (NSUInteger i = 0; i < _dots.count; i++) {
-        _dots[i].opacity = (i % 3u == 0u) ? 0.35f : ((i % 3u == 1u) ? 0.55f : 0.75f);
-    }
+    for (NSUInteger i = 0; i < _dots.count; i++) _dots[i].opacity = bk_pulse_still(i);
     [CATransaction commit];
+}
++ (void)drawStillIn:(NSRect)r color:(NSColor *)color {
+    CGFloat side = fmin(r.size.width, r.size.height), pad = side * 0.14, step = (side - pad * 2.0) / 3.0, d = fmax(2.0, side * 0.18);
+    NSUInteger at = 0u;
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+        if ((y == 0 || y == 3) && (x == 0 || x == 3)) continue;
+        [[color colorWithAlphaComponent:color.alphaComponent * bk_pulse_still(at++)] setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMinX(r) + pad + x * step - d * 0.5, NSMaxY(r) - pad - y * step - d * 0.5, d, d)] fill];
+    }
 }
 - (void)bkApplyAnimatedDots {
     [CATransaction begin];
@@ -560,13 +570,22 @@ static void bk_paste_track_dir(NSString *dir) {
 @end
 
 @implementation BKMacHostedPopUpButton
+/// A small one, for the rows of an inspector.
+- (BOOL)bkDense { return self.controlSize == NSControlSizeSmall; }
+- (void)setControlSize:(NSControlSize)size {
+    BOOL was = self.bkDense;
+    [super setControlSize:size];
+    if (self.bkFormStyle && was != self.bkDense) self.needsDisplay = YES;
+}
 - (void)drawRect:(NSRect)dirtyRect {
     if (self.bkFormStyle) {
         // Exact SwiftUI macOS 27 grouped-form pop-up geometry:
         // 20pt circular grey pill centered 13pt from right edge, title ending 12pt before the circle.
+        // A small one has a 16pt circle that ends where the row does, like the switches above and below it.
         NSRect b = self.bounds;
-        CGFloat d = 20.0;
-        CGFloat cx = b.size.width - 13.0;
+        BOOL dense = self.bkDense;
+        CGFloat d = dense ? 16.0 : 20.0;
+        CGFloat cx = b.size.width - (dense ? 8.0 : 13.0);
         NSRect pill = NSMakeRect(round(cx - d * 0.5), round((b.size.height - d) * 0.5), d, d);
         BOOL pressed = self.isHighlighted;
         NSColor *fill = self.bkIsLight
@@ -582,7 +601,7 @@ static void bk_paste_track_dir(NSString *dir) {
         NSImage *chev = [NSImage imageWithSystemSymbolName:@"chevron.up.chevron.down" accessibilityDescription:nil];
         if (chev) {
             if (@available(macOS 12.0, *)) {
-                NSImageSymbolConfiguration *sc = [NSImageSymbolConfiguration configurationWithPointSize:10.5 weight:NSFontWeightSemibold];
+                NSImageSymbolConfiguration *sc = [NSImageSymbolConfiguration configurationWithPointSize:(dense ? 8.5 : 10.5) weight:NSFontWeightSemibold];
                 NSImage *c2 = [chev imageWithSymbolConfiguration:sc];
                 if (c2) chev = c2;
             }
@@ -604,11 +623,11 @@ static void bk_paste_track_dir(NSString *dir) {
             ps.alignment = NSTextAlignmentRight;
             ps.lineBreakMode = NSLineBreakByTruncatingTail;
             NSDictionary *attrs = @{
-                NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightRegular],
+                NSFontAttributeName: [NSFont systemFontOfSize:(dense ? 12.0 : 13.0) weight:NSFontWeightRegular],
                 NSForegroundColorAttributeName: ink,
                 NSParagraphStyleAttributeName: ps,
             };
-            CGFloat textRight = pill.origin.x - 12.0;
+            CGFloat textRight = pill.origin.x - (dense ? 6.0 : 12.0);
             if (textRight > 4.0) {
                 NSSize tsz = [title sizeWithAttributes:attrs];
                 NSRect tr = NSMakeRect(2.0, round((b.size.height - tsz.height) * 0.5), textRight - 2.0, ceil(tsz.height));

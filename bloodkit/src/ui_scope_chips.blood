@@ -1,0 +1,509 @@
+namespace bloodkit
+
+// --- Filters: a page's scope bar and chips in a form (`Page.scope_bar`, `Section.chips`) ---
+//
+// Both are capsules with a name, an optional symbol and an optional count. A scope bar is one line that stays above the page's
+// list and scrolls sideways when it is too long; chips in a form take as many lines as they need.
+
+/// Bits of a mask, and so the most options that can be on at once
+priv const UI_SCOPE_MASK_MAX: u64 = 64
+/// Between two capsules, and between two lines of them
+priv const UI_PILL_GAP: f32 = 8.0
+/// What a scope bar's own scroll view stands on. The page's is on 55, and what is above a scroll view takes its touches.
+priv const UI_SCOPE_SCROLL_Z: i32 = 57
+
+// --- Describing them ---
+
+priv fn ui_scope_items(key: str, options: [str], symbols: [str], counts: [u64], mask: u64, picked: Option<u64>) -> Vec<UiScopeItemPlan> {
+    let out: Vec<UiScopeItemPlan> = Vec.with_capacity(options.len())
+    for i in 0..options.len() {
+        out.push(UiScopeItemPlan {
+            id: "${key}::${i}",
+            label: options[i].clone(),
+            symbol: if i < symbols.len() { symbols[i].clone() } else { "" },
+            count: if i < counts.len() { .Some(counts[i]) } else { .None },
+            selected: if picked is .Some(at) { at == i } else { ui_mask_has(mask, i) },
+        })
+    }
+    out
+}
+
+priv fn ui_mask_has(mask: u64, i: u64) -> bool { i < UI_SCOPE_MASK_MAX && ((mask >> i) & 1u64) == 1u64 }
+
+/// Which of `n` options was clicked in this frame.
+priv fn ui_scope_clicked(inp: UiFrameInputs, key: str, n: u64) -> Option<u64> {
+    if inp.consumed || key.len() == 0u64 || !inp.clicked_id.starts_with("${key}::") { return .None }
+    for i in 0..n { if inp.clicked_id == "${key}::${i}" { return .Some(i) } }
+    .None
+}
+
+/// Filters above the page's list, of which one is chosen, such as All, Unread and Flagged. `selected` is its index. They stay
+/// where they are while the list scrolls, and scroll sideways when there are more than fit.
+///
+/// Tabs (`p.tabs`) change what the page is; a scope bar only says which part of its list to show.
+///
+/// ```blood
+/// d.scope_bar("filter", ["All", "Unread", "Flagged"], mut win.filter)
+/// ```
+pub fn Page.scope_bar<Msg>(mut p: Page<Msg>, id: str, options: [str], mut selected: u64) {
+    p.scope_bar_ex(id, options, [], [], mut selected)
+}
+
+/// `scope_bar` with an SF Symbol and a count for each option. A list that is shorter leaves the options after its end without
+/// one, so `[]` is none at all.
+pub fn Page.scope_bar_ex<Msg>(mut p: Page<Msg>, id: str, options: [str], symbols: [str], counts: [u64], mut selected: u64) {
+    let key = ui_key(p.inputs, UI_KEY_SCOPE, id)
+    if ui_scope_clicked(p.inputs, key, options.len()) is .Some(i) {
+        if i != selected {
+            selected = i
+            p.binding_changed = true
+        }
+    }
+    let items = ui_scope_items(key, options, symbols, counts, 0u64, .Some(selected))
+    p.plan.scope = if items.len() > 0u64 { .Some(UiScopePlan { id: key, items: move items }) } else { .None }
+}
+
+/// `scope_bar` that sends a message with the index of the chosen option in place of binding a variable.
+@inline
+pub fn Page.scope_bar_changed<Msg>(mut p: Page<Msg>, id: str, options: [str], selected: u64, build_msg: (u64) -> Msg from { build_msg }) {
+    let next = selected
+    p.scope_bar_ex(id, options, [], [], mut next)
+    if next != selected { p.emitted.push(build_msg(next)) }
+}
+
+/// `scope_bar_ex` that sends a message with the index of the chosen option in place of binding a variable.
+@inline
+pub fn Page.scope_bar_ex_changed<Msg>(
+    mut p: Page<Msg>, id: str, options: [str], symbols: [str], counts: [u64], selected: u64,
+    build_msg: (u64) -> Msg from { build_msg }
+) {
+    let next = selected
+    p.scope_bar_ex(id, options, symbols, counts, mut next)
+    if next != selected { p.emitted.push(build_msg(next)) }
+}
+
+/// Filters above the page's list, any number of which are on. Bit `i` of `mask` is option `i`, so at most 64 can be used.
+/// `counts` as in `scope_bar_ex`.
+pub fn Page.scope_bar_multi<Msg>(mut p: Page<Msg>, id: str, options: [str], counts: [u64], mut mask: u64) {
+    let key = ui_key(p.inputs, UI_KEY_SCOPE, id)
+    if ui_scope_clicked(p.inputs, key, fmin_u64(options.len(), UI_SCOPE_MASK_MAX)) is .Some(i) {
+        mask = mask ^ (1u64 << i)
+        p.binding_changed = true
+    }
+    let items = ui_scope_items(key, options, [], counts, mask, .None)
+    p.plan.scope = if items.len() > 0u64 { .Some(UiScopePlan { id: key, items: move items, multi: true }) } else { .None }
+}
+
+/// `scope_bar_multi` that sends a message with the new mask in place of binding a variable.
+@inline
+pub fn Page.scope_bar_multi_changed<Msg>(
+    mut p: Page<Msg>, id: str, options: [str], counts: [u64], mask: u64,
+    build_msg: (u64) -> Msg from { build_msg }
+) {
+    let next = mask
+    p.scope_bar_multi(id, options, counts, mut next)
+    if next != mask { p.emitted.push(build_msg(next)) }
+}
+
+/// `Page.scope_bar` for the destination's own page.
+pub fn Destination.scope_bar<Msg>(mut d: Destination<Msg>, id: str, options: [str], mut selected: u64) {
+    d.root.scope_bar(id, options, mut selected)
+}
+
+/// `Page.scope_bar_ex` for the destination's own page.
+pub fn Destination.scope_bar_ex<Msg>(mut d: Destination<Msg>, id: str, options: [str], symbols: [str], counts: [u64], mut selected: u64) {
+    d.root.scope_bar_ex(id, options, symbols, counts, mut selected)
+}
+
+/// `Page.scope_bar_changed` for the destination's own page.
+@inline
+pub fn Destination.scope_bar_changed<Msg>(mut d: Destination<Msg>, id: str, options: [str], selected: u64, build_msg: (u64) -> Msg from { build_msg }) {
+    let next = selected
+    d.root.scope_bar_ex(id, options, [], [], mut next)
+    if next != selected { d.root.emitted.push(build_msg(next)) }
+}
+
+/// `Page.scope_bar_ex_changed` for the destination's own page.
+@inline
+pub fn Destination.scope_bar_ex_changed<Msg>(
+    mut d: Destination<Msg>, id: str, options: [str], symbols: [str], counts: [u64], selected: u64,
+    build_msg: (u64) -> Msg from { build_msg }
+) {
+    let next = selected
+    d.root.scope_bar_ex(id, options, symbols, counts, mut next)
+    if next != selected { d.root.emitted.push(build_msg(next)) }
+}
+
+/// `Page.scope_bar_multi` for the destination's own page.
+pub fn Destination.scope_bar_multi<Msg>(mut d: Destination<Msg>, id: str, options: [str], counts: [u64], mut mask: u64) {
+    d.root.scope_bar_multi(id, options, counts, mut mask)
+}
+
+/// `Page.scope_bar_multi_changed` for the destination's own page.
+@inline
+pub fn Destination.scope_bar_multi_changed<Msg>(
+    mut d: Destination<Msg>, id: str, options: [str], counts: [u64], mask: u64,
+    build_msg: (u64) -> Msg from { build_msg }
+) {
+    let next = mask
+    d.root.scope_bar_multi(id, options, counts, mut next)
+    if next != mask { d.root.emitted.push(build_msg(next)) }
+}
+
+/// Tags that can each be on or off, in as many lines as they need. Bit `i` of `mask` is option `i`, so at most 64 can be used.
+/// `label` stands above them; `""` leaves it out, for a section whose title says it. For one choice out of a few there is
+/// `s.segmented`, and `s.picker` for one out of many.
+///
+/// ```blood
+/// s.chips("light", "Light", ["Sun", "Half shade", "Shade"], mut win.light)
+/// ```
+pub fn Section.chips<Msg>(mut s: Section<Msg>, id: str, label: str, options: [str], mut mask: u64) {
+    s.chips_ex(id, label, options, [], [], mut mask)
+}
+
+/// `chips` with an SF Symbol and a count for each option. A list that is shorter leaves the options after its end without one.
+pub fn Section.chips_ex<Msg>(mut s: Section<Msg>, id: str, label: str, options: [str], symbols: [str], counts: [u64], mut mask: u64) {
+    let key = ui_key(s.inputs, UI_CTRL_CHIPS, id)
+    if ui_scope_clicked(s.inputs, key, fmin_u64(options.len(), UI_SCOPE_MASK_MAX)) is .Some(i) {
+        mask = mask ^ (1u64 << i)
+        s.binding_changed = true
+    }
+    let items = ui_scope_items(key, options, symbols, counts, mask, .None)
+    if items.len() == 0u64 { return }
+    let c = ui_ctrl_base(UI_CTRL_CHIPS, key, label)
+    c.chips = .Some(UiScopePlan { id: key, items: move items, multi: true, ax_label: label.clone() })
+    s.plan.controls.push(move c)
+}
+
+/// `chips` that sends a message with the new mask in place of binding a variable.
+@inline
+pub fn Section.chips_changed<Msg>(mut s: Section<Msg>, id: str, label: str, options: [str], mask: u64, build_msg: (u64) -> Msg from { build_msg }) {
+    let next = mask
+    s.chips_ex(id, label, options, [], [], mut next)
+    if next != mask { s.emitted.push(build_msg(next)) }
+}
+
+priv fn fmin_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+// --- One capsule ---
+
+/// Sizes of a capsule: 28 points high on the Mac, and 36 on iOS at the default text size.
+@derive(Copy)
+priv struct UiPillLook {
+    h: f32
+    pad: f32
+    size: f32
+    count_size: f32
+    weight: u32
+    max_w: f32
+}
+
+/// How much larger the text of a strip that doesn't scroll away gets, at most. As in the system's own bars: beyond that the
+/// strips would cover the page they belong to.
+priv const UI_PINNED_TEXT_MAX: f32 = 1.35
+
+/// `pinned`: in a strip that doesn't scroll with the page.
+priv fn ui_pill_look(ctx: RenderContext, pinned: bool = false) -> UiPillLook {
+    if !ctx.is_ios_platform { return UiPillLook { h: 28.0, pad: 12.0, size: 13.0, count_size: 12.0, weight: 500u32, max_w: 260.0 } }
+    let dt = if pinned { fmin_f32(ui_header_scale(ctx), UI_PINNED_TEXT_MAX) } else { ui_header_scale(ctx) }
+    UiPillLook { h: (36.0 * fmax_f32(dt, 1.0)).round(), pad: 14.0, size: 15.0 * dt, count_size: 13.0 * dt, weight: 600u32, max_w: 280.0 * fmax_f32(dt, 1.0) }
+}
+
+priv fn ui_pill_symbol_w(look: UiPillLook, item: UiScopeItemPlan) -> f32 {
+    if item.symbol.len() == 0u64 { 0.0 } else if item.label.len() == 0u64 { look.size * 1.4 } else { look.size * 1.75 }
+}
+
+priv fn ui_pill_count(item: UiScopeItemPlan) -> str needs { BkHost } {
+    let .Some(n) = item.count else { return "" }
+    // Only longer ones have a separator to ask the system for
+    if n < 1000u64 { return "${n}" }
+    let s = host_format_number(n.to_f64(), 0u32, NUM_FMT_INTEGER)
+    if s.len() > 0u64 { s } else { "${n}" }
+}
+
+/// What it holds beside its name, and its edges.
+priv fn ui_pill_around(mut ctx: RenderContext, look: UiPillLook, item: UiScopeItemPlan, count: str) -> f32 needs { BkHost } {
+    let count_w = if count.len() > 0u64 { ctx_measure_text_style(mut ctx, count, look.count_size, look.weight, FONT_TABULAR).w + 6.0 } else { 0.0 }
+    look.pad * 2.0 + ui_pill_symbol_w(look, item) + count_w
+}
+
+priv fn ui_pill_w(mut ctx: RenderContext, look: UiPillLook, item: UiScopeItemPlan, avail: f32) -> f32 needs { BkHost } {
+    let count = ui_pill_count(item)
+    let w = ui_pill_around(mut ctx, look, item, count) + ctx_measure_text(mut ctx, item.label, look.size, look.weight, false).w
+    fmin_f32(fmax_f32(w.ceil(), look.h), fmin_f32(look.max_w, fmax_f32(avail, look.h)))
+}
+
+/// Draws it, and the place to click it, which is `slack` points higher and lower. `role` is a tab's where one of them is chosen.
+priv fn ui_draw_pill(mut ctx: RenderContext, layer: u32, r: Rect, look: UiPillLook, item: UiScopeItemPlan, role: u32, z: i32, slack: f32) needs { BkHost } {
+    let rad = capsule_radius(r.h)
+    let hc = ctx.prefs.increase_contrast != 0u32
+    let live = !item.disabled && item.id.len() > 0u64
+    let pressed = live && ctx.pressed_id == item.id
+    let hovered = live && !ctx.is_ios_platform && ctx.hovered_id == item.id
+    let dim: f32 = if item.disabled { 0.4 } else { 1.0 }
+    let line = if hc { ctx.palette.border_strong } else if item.selected { Color.clear() } else { ctx.palette.border }
+    let line_w = if hc { 1.0 } else { ui_hairline(ctx) }
+    if item.selected {
+        let (fill, ink) = (ctx.palette.accent_fill, ctx.palette.accent_fill_ink)
+        if pressed { fill = shift_oklab_lightness(fill, if ink.r > 0.5 { -0.05 } else { 0.04 }) }
+        ctx_add_rect(mut ctx, layer, r, color_with_alpha(fill, dim), rad, line_w, line)
+    } else {
+        ctx_add_rect(mut ctx, layer, r, ctx.palette.surface_subtle, rad, line_w, line)
+        if pressed || hovered { ctx_add_rect(mut ctx, layer, r, color_with_alpha(ctx.palette.text_primary, if pressed { 0.10 } else { 0.05 }), rad, 0.0, Color.clear()) }
+    }
+    let ink = if item.selected { ctx.palette.accent_fill_ink } else { ctx.palette.text_primary }
+    let count_ink = if item.selected { ctx.palette.accent_fill_ink } else { ctx.palette.text_secondary }
+    let count = ui_pill_count(item)
+    let around = ui_pill_around(mut ctx, look, item, count)
+    let name = ctx_measure_text(mut ctx, item.label, look.size, look.weight, false)
+    let name_w = fmin_f32(name.w, fmax_f32(r.w - around, 0.0))
+    let mid = rect_center_y(r)
+    let x = r.x + look.pad + fmax_f32(r.w - around - name_w, 0.0) * 0.5
+    ctx_push_decorative(mut ctx)
+    if item.symbol.len() > 0u64 {
+        ctx_add_symbol(mut ctx, layer, ui_platform_symbol(item.symbol, ctx.is_ios_platform), x + look.size * 0.7, mid, look.size, look.weight, color_with_alpha(ink, ink.a * dim), VIBRANCY_NONE)
+        x = x + ui_pill_symbol_w(look, item)
+    }
+    let _ = ctx_add_text_truncated(mut ctx, layer, item.label, x, mid - name.h * 0.5, name_w + 0.5, look.size, look.weight, false, color_with_alpha(ink, ink.a * dim), VIBRANCY_NONE)
+    if count.len() > 0u64 {
+        let m = ctx_measure_text_style(mut ctx, count, look.count_size, look.weight, FONT_TABULAR)
+        let _ = ctx_add_text_style(mut ctx, layer, count, x + name_w + 6.0, mid - m.h * 0.5, look.count_size, look.weight, FONT_TABULAR, color_with_alpha(count_ink, count_ink.a * dim), VIBRANCY_NONE)
+    }
+    ctx_pop_decorative(mut ctx)
+    if live && !ctx.is_ios_platform && ctx.focused_id == item.id && ctx.prefs.is_active != 0u32 { draw_focus(mut ctx, layer, Rect.new(r.x + 3.0, r.y + 3.0, r.w - 6.0, r.h - 6.0), rad - 3.0) }
+    let hr = HitRegion.new(item.id, Rect.new(r.x, r.y - slack, r.w, r.h + slack * 2.0), z, role, if item.label.len() > 0u64 { item.label } else { ui_key_id(item.id) })
+    hr.value_str = count
+    hr.selected = item.selected
+    hr.disabled = item.disabled
+    ctx_add_hit(mut ctx, hr)
+}
+
+// --- Chips in a form ---
+
+/// The widths of the capsules, and one past the last of each line.
+priv fn ui_chips_lines(mut ctx: RenderContext, look: UiPillLook, items: [UiScopeItemPlan], w: f32) -> (Vec<f32>, Vec<u64>) needs { BkHost } {
+    let ws: Vec<f32> = Vec.with_capacity(items.len())
+    let ends: Vec<u64> = Vec.new()
+    let line: f32 = 0.0
+    for i in 0..items.len() {
+        let pw = ui_pill_w(mut ctx, look, items[i], w)
+        let next = if line > 0.0 { line + UI_PILL_GAP + pw } else { pw }
+        if line > 0.0 && next > w + 0.5 {
+            ends.push(i)
+            next = pw
+        }
+        line = next
+        ws.push(pw)
+    }
+    ends.push(items.len())
+    (move ws, move ends)
+}
+
+/// Above the first line and below the last, inside the row
+priv fn ui_chips_pad(ctx: RenderContext) -> f32 { if ctx.is_ios_platform { 12.0 } else { 8.0 } }
+
+/// Text size and line height of the name above the chips.
+priv fn ui_chips_label_size(ctx: RenderContext) -> (f32, f32) {
+    if ctx.is_ios_platform { (17.0 * ui_header_scale(ctx), ios_body_line_height(ui_header_scale(ctx))) } else { (13.0, 16.0) }
+}
+
+/// How much the name takes, with the room below it.
+priv fn ui_chips_label_h(mut ctx: RenderContext, c: UiControlPlan, w: f32) -> f32 needs { BkHost } {
+    if c.label.len() == 0u64 { return 0.0 }
+    let (size, lh) = ui_chips_label_size(ctx)
+    ctx_wrap_lines(mut ctx, c.label, fmax_f32(w, 1.0), size, 400u32, false).to_f32() * lh + 8.0
+}
+
+/// Height of a `UI_CTRL_CHIPS` row. `w` is the width between its margins.
+priv fn ui_chips_row_h(mut ctx: RenderContext, c: UiControlPlan, w: f32) -> f32 needs { BkHost } {
+    let .Some(plan) = c.chips else { return 0.0 }
+    let look = ui_pill_look(ctx)
+    let (_, ends) = ui_chips_lines(mut ctx, look, plan.items.view_of(), w)
+    ui_chips_pad(ctx) * 2.0 + ui_chips_label_h(mut ctx, c, w) + ends.len().to_f32() * (look.h + UI_PILL_GAP) - UI_PILL_GAP
+}
+
+/// Draws it. `row_r` is all of the row, `r` what is between its margins. `true` while something in it moves.
+priv fn ui_chips_draw_row(mut _rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, _row_r: Rect, r: Rect, c: UiControlPlan) -> bool needs { BkHost } {
+    let .Some(plan) = c.chips else { return false }
+    let look = ui_pill_look(ctx)
+    let y = r.y + ui_chips_pad(ctx)
+    if c.label.len() > 0u64 {
+        let (size, lh) = ui_chips_label_size(ctx)
+        let _ = ctx_add_wrapped_text(mut ctx, layer, c.label, Rect.new(r.x, y, r.w, 0.0), size, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE, lh)
+        y = y + ui_chips_label_h(mut ctx, c, r.w)
+    }
+    let (ws, ends) = ui_chips_lines(mut ctx, look, plan.items.view_of(), r.w)
+    let first = 0u64
+    for end in ends {
+        let x = r.x
+        for i in first..end {
+            ui_draw_pill(mut ctx, layer, ui_on_pixels(ctx, Rect.new(x, y, ws[i], look.h)), look, plan.items[i], if plan.multi { AX_ROLE_BUTTON } else { AX_ROLE_TAB }, 24, if ctx.is_ios_platform { 4.0 } else { 0.0 })
+            x = x + ws[i] + UI_PILL_GAP
+        }
+        first = end
+        y = y + look.h + UI_PILL_GAP
+    }
+    false
+}
+
+// --- A page's scope bar ---
+
+/// How far a scope bar has been scrolled, and what it was last scrolled to.
+priv struct UiScopeScroll {
+    id: str
+    mac_x: ScrollAxisState = ScrollAxisState.new()
+    mac_y: ScrollAxisState = ScrollAxisState.new()
+    ios: TouchScrollState = TouchScrollState.new()
+    /// The option that was brought into sight, and in what width
+    shown: str = ""
+    shown_w: f32 = -1.0
+    /// Where the system still has to put it, below 0 when it stands where it should, and how often it was asked
+    goal: f64 = -1.0
+    asked: u32 = 0u32
+}
+
+/// Height of a page's scope bar in a strip `w` wide, 0 without one.
+priv fn ui_scope_bar_h(mut ctx: RenderContext, page: UiPagePlan, _w: f32) -> f32 needs { BkHost } {
+    if page.scope is .None { return 0.0 }
+    let h = ui_pill_look(ctx, true).h
+    if ctx.is_ios_platform { h + 12.0 } else { h + 16.0 }
+}
+
+/// Which option the bar has to show: the one with the keyboard, or else the chosen one. Of several that are on none.
+priv fn ui_scope_wanted(ctx: RenderContext, plan: UiScopePlan) -> Option<u64> {
+    let at: Option<u64> = .None
+    for i in 0..plan.items.len() {
+        if ctx.focused_id.len() > 0u64 && plan.items[i].id == ctx.focused_id { return .Some(i) }
+        if !plan.multi && plan.items[i].selected { at = .Some(i) }
+    }
+    at
+}
+
+/// The offset nearest to `off` at which `x` to `x + w` can be seen with some room beside it, in a bar that shows `view` points
+/// of `total`.
+priv fn ui_scope_reveal(off: f32, x: f32, w: f32, view: f32, total: f32, room: f32) -> f32 {
+    let to = off
+    if x + w + room > to + view { to = x + w + room - view }
+    if x - room < to { to = x - room }
+    fclamp_f32(to, 0.0, fmax_f32(total - view, 0.0))
+}
+
+/// Whether the system has to be told again to scroll to `goal`: it isn't there yet, nobody is scrolling the bar, and it wasn't
+/// told often enough to know that it can't.
+priv fn ui_scope_asks_again(goal: f64, asked: u32, hosted: bool, held: bool, host_x: f64) -> bool {
+    goal >= 0.0 && asked < 4u32 && !held && !(hosted && (host_x - goal).abs() < 1.0)
+}
+
+/// Draws it in `r`, with `margin` points free at both ends. `true` while something in it moves.
+priv fn ui_scope_bar_draw(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, r: Rect, page: UiPagePlan, margin: f32 = 12.0) -> bool needs { BkHost } {
+    let .Some(plan) = page.scope else { return false }
+    let look = ui_pill_look(ctx, true)
+    let ws: Vec<f32> = Vec.with_capacity(plan.items.len())
+    let total = margin * 2.0
+    for i in 0..plan.items.len() {
+        ws.push(ui_pill_w(mut ctx, look, plan.items[i], r.w - margin * 2.0))
+        total = total + ws[i] + (if i > 0u64 { UI_PILL_GAP } else { 0.0 })
+    }
+    let y = r.y + (if ctx.is_ios_platform { 4.0 } else { 8.0 })
+    let role = if plan.multi { AX_ROLE_BUTTON } else { AX_ROLE_TAB }
+    let slack: f32 = if ctx.is_ios_platform { 4.0 } else { 0.0 }
+    let scrolls = total > r.w + 0.5
+    let off: f32 = 0.0
+    let moving = false
+    if scrolls {
+        let at = ui_scope_scroll(mut rt, plan.id)
+        let rtl = ctx_is_rtl(ctx)
+        let most = total - r.w
+        // The system counts from the left edge of what it scrolls, which is the end of the bar right to left
+        let (hosted, held, host_x) = ui_scope_poll(ctx, plan.id)
+        let now = if hosted { host_x.to_f32() } else if ctx.is_ios_platform { rt.strips.scopes[at].ios.offset_x_f64.to_f32() } else { rt.strips.scopes[at].mac_x.offset_f64.to_f32() }
+        let is_new = rt.strips.scopes[at].shown_w < 0.0
+        if is_new && rtl { now = most }
+        off = if rtl { most - now } else { now }
+        let want = ui_scope_wanted(ctx, plan)
+        let name = if want is .Some(i) { plan.items[i].id.clone() } else { "" }
+        let to = off
+        if (name.len() > 0u64 && name != rt.strips.scopes[at].shown) || (rt.strips.scopes[at].shown_w - r.w).abs() > 0.5 {
+            if want is .Some(i) {
+                let x = margin
+                for k in 0..i { x = x + ws[k] + UI_PILL_GAP }
+                to = ui_scope_reveal(off, x, ws[i], r.w, total, margin + 20.0)
+            }
+            to = fclamp_f32(to, 0.0, most)
+        }
+        if name.len() > 0u64 { rt.strips.scopes[at].shown = name }
+        let moved = (to - off).abs() > 0.5
+        let slides = moved && !is_new && (rt.strips.scopes[at].shown_w - r.w).abs() <= 0.5 && !ctx_reduce_motion(ctx)
+        rt.strips.scopes[at].shown_w = r.w
+        let host_to = (if rtl { most - to } else { to }).to_f64()
+        // A frame can be drawn again before the system sees it, and what this one asks of the scroll view is lost with it.
+        // It is asked until it is there; to slide, it is told at once.
+        let place = is_new && rtl && !moved
+        if moved || place {
+            rt.strips.scopes[at].goal = if hosted && slides { -1.0 } else { host_to }
+            rt.strips.scopes[at].asked = 0u32
+        } else if !ui_scope_asks_again(rt.strips.scopes[at].goal, rt.strips.scopes[at].asked, hosted, held, host_x) {
+            rt.strips.scopes[at].goal = -1.0
+        }
+        let goal = rt.strips.scopes[at].goal
+        if goal >= 0.0 { rt.strips.scopes[at].asked = rt.strips.scopes[at].asked + 1u32 }
+        let cfg = HostedScrollConfig.horizontal()
+        cfg.show_horizontal_indicator = false
+        cfg.content_width = total.to_f64()
+        if ctx.is_ios_platform {
+            // An inset of its own keeps UIKit from adding the safe area to it
+            cfg.inset_top = 0.2
+            if goal >= 0.0 {
+                touch_scroll_set_offset_2d(mut rt.strips.scopes[at].ios, goal, 0.0, false)
+            } else if moved {
+                ios_scroll_set_offset_2d(ctx, plan.id, mut rt.strips.scopes[at].ios, host_to, 0.0, true)
+            }
+            let _ = ios_scroll_region(mut ctx, plan.id, r, (r.h - 0.2).to_f64(), cfg, mut rt.strips.scopes[at].ios)
+            now = rt.strips.scopes[at].ios.offset_x_f64.to_f32()
+            moving = rt.strips.scopes[at].ios.dragging || rt.strips.scopes[at].ios.decelerating
+        } else {
+            scroll_set_bounds_f64(mut rt.strips.scopes[at].mac_x, total.to_f64(), r.w.to_f64())
+            if goal >= 0.0 {
+                scroll_set_offset(mut rt.strips.scopes[at].mac_x, goal, false)
+            } else if moved {
+                mac_scroll_set_offset_2d(ctx, plan.id, mut rt.strips.scopes[at].mac_x, mut rt.strips.scopes[at].mac_y, host_to, 0.0, true)
+            }
+            let _ = mac_scroll_region_2d(mut ctx, plan.id, r, total.to_f64(), r.h.to_f64(), cfg, mut rt.strips.scopes[at].mac_x, mut rt.strips.scopes[at].mac_y)
+            now = rt.strips.scopes[at].mac_x.offset_f64.to_f32()
+            moving = rt.strips.scopes[at].mac_x.dragging
+        }
+        let n = ctx.native_scroll_pending.len()
+        if n > 0u64 { ctx.native_scroll_pending[n - 1u64].z_index = ctx.hit_layer_base + UI_SCOPE_SCROLL_Z }
+        if hosted && rt.strips.scopes[at].goal >= 0.0 { moving = true }
+        off = if rtl { most - now } else { now }
+        ctx_push_clip(mut ctx, r)
+    }
+    let x = r.x + margin - off
+    for i in 0..plan.items.len() {
+        ui_draw_pill(mut ctx, layer, ui_on_pixels(ctx, Rect.new(x, y, ws[i], look.h)), look, plan.items[i], role, UI_SCOPE_SCROLL_Z, slack)
+        // VoiceOver may go to one that is scrolled out of sight
+        if scrolls {
+            let h = ctx.hit_regions.len() - 1u64
+            ctx.hit_regions[h].ax_rect = ctx.hit_regions[h].rect
+        }
+        x = x + ws[i] + UI_PILL_GAP
+    }
+    if scrolls { ctx_pop_clip(mut ctx) }
+    moving
+}
+
+/// Whether the system has a scroll view for the bar, whether someone is scrolling it, and how far it is scrolled.
+priv fn ui_scope_poll(ctx: RenderContext, id: str) -> (bool, bool, f64) needs { BkHost } {
+    let x: [f64; 1] = [0.0]
+    let y: [f64; 1] = [0.0]
+    let top: [f64; 1] = [0.0]
+    let speed: [f32; 1] = [0.0]
+    let state = BkHost.native_scroll_poll(ctx.handle, fnv1a_u32(id), mut x, mut y, mut top, mut speed)
+    ((state & NSV_POLL_ACTIVE) != 0u32, (state & (NSV_POLL_DRAGGING | NSV_POLL_DECELERATING | NSV_POLL_TRACKING)) != 0u32, x[0])
+}
+
+priv fn ui_scope_scroll(mut rt: UiWindowRuntime, id: str) -> u64 {
+    for i in 0..rt.strips.scopes.len() { if rt.strips.scopes[i].id == id { return i } }
+    rt.strips.scopes.push(UiScopeScroll { id: id.clone() })
+    rt.strips.scopes.len() - 1u64
+}

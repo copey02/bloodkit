@@ -108,6 +108,7 @@ for paths, mode, flags in [
     (['scripts/bk_ship.py', 'scripts/grade_app.py', 'scripts/test-api-lint.py', 'scripts/test-gauntlet-p0-cli.py'], 'tools', ''),
     (['scripts/test-pidesk-s1-bugs.py', 'scripts/test-v070-polish.py'], 'tools', ''),
     (['scripts/test-v080-agent-dx.py', 'scripts/look_record.py', 'recipes/scene-fixtures/fixtures/many/stories.json'], 'tools', ''),
+    (['scripts/bk_preview.py', 'scripts/test-look-gallery.py', 'scripts/gallery/scenes.json', 'scripts/gallery/src/draw.blood'], 'tools', ''),
     (['scripts/test-r4-p1-toolchain.py'], 'code', 'ib'),
     (['scripts/test-mac-sidebar-interactive.sh', 'scripts/test-ios-sidebar-interactive.sh'], 'code', 'ib'),
     (['scripts/test-mac-picture-viewer.sh'], 'code', 'ib'),

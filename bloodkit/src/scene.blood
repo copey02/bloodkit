@@ -231,7 +231,7 @@ pub fn symbol_mirrors_rtl(name: str) -> bool {
 }
 
 priv fn ctx_font_bits(ctx: RenderContext, style: u32) -> u32 {
-    if ctx_is_rtl(ctx) { style | 8u32 } else { style }
+    if ctx_is_rtl(ctx) { style | FONT_RTL } else { style }
 }
 
 pub struct RenderContext {
@@ -349,6 +349,28 @@ pub struct RenderContext {
     /// Previews made from a ThumbHash, the 128 used last
     thumbs: Vec<CtxThumb> = Vec.new()
     thumb_uses: u64 = 0u64
+    /// The time of this frame in seconds. `time` is the same as an f32, which gets too coarse to step a spring with after a
+    /// few hours.
+    pub now_s: f64 = 0.0
+    prev_now_s: f64 = 0.0
+    /// The scroll pockets after `scroll_pocket`, from `ctx_add_scroll_pocket_edge`
+    edge_pockets: Vec<ScrollEdgePocketUniforms> = Vec.new()
+    /// How far each disclosure is open (`ctx_disclosure_open`)
+    disclosure_anims: Vec<DisclosureAnim> = Vec.new()
+    /// How the form being drawn is laid out
+    form_layout: UiFormLayout = .Grouped
+}
+
+/// The form layouts a renderer knows. `UiFormStyle` is what an app asks for, this is what a page got.
+@derive(Copy, Eq)
+priv enum UiFormLayout { Grouped, Inspector, Settings }
+
+@derive(Copy)
+priv struct DisclosureAnim {
+    id_hash: u32
+    open: bool
+    spring: Spring1D
+    last_frame: u64
 }
 
 priv struct CtxZoomSource {
@@ -408,6 +430,7 @@ pub struct SurfaceFrameSave {
     pub had_native_controls: bool
     pub had_native_swipe: bool
     pub had_context_menus: bool
+    edge_pockets: Vec<ScrollEdgePocketUniforms> = Vec.new()
 }
 
 pub struct PendingContextMenuRegion {
@@ -690,6 +713,9 @@ pub fn ctx_has_active_animations(ctx: RenderContext) -> bool {
             return true
         }
     }
+    for i in 0..ctx.disclosure_anims.len() {
+        if !spring_is_settled(ctx.disclosure_anims[i].spring) { return true }
+    }
     false
 }
 
@@ -702,6 +728,7 @@ pub fn ctx_drawn_motion_runs(mut ctx: RenderContext) -> bool {
             return true
         }
     }
+    if ctx_disclosure_moves(ctx) { return true }
     if ctx.tap_flash_id.len() == 0u64 { return false }
     if ctx.tap_flash_drawn != ctx.frame_seq {
         ctx.tap_flash_id = ""
@@ -872,6 +899,44 @@ pub fn ctx_ios_bar_button_width(mut ctx: RenderContext, id: str, base_w: f32, pr
     if w < base_w * 0.85 { base_w * 0.85 } else { w }
 }
 
+/// How far the disclosure `id` is open, from 0 to 1. It starts where it is, and moves when `target_open` changes. With Reduce
+/// Motion it jumps. Asking twice in a frame gives the same answer, so what is measured is what gets drawn.
+pub fn ctx_disclosure_open(mut ctx: RenderContext, id: str, target_open: bool) -> f32 {
+    let to: f64 = if target_open { 1.0 } else { 0.0 }
+    if id.len() == 0u64 { return to.to_f32() }
+    let h = fnv1a_u32(id)
+    for i in 0..ctx.disclosure_anims.len() {
+        if ctx.disclosure_anims[i].id_hash != h { continue }
+        ctx.disclosure_anims[i].last_frame = ctx.frame_seq
+        ctx.disclosure_anims[i].open = target_open
+        if ctx_reduce_motion(ctx) {
+            spring_snap(mut ctx.disclosure_anims[i].spring, to)
+        } else {
+            spring_set_target(mut ctx.disclosure_anims[i].spring, to)
+        }
+        return fclamp_f32(ctx.disclosure_anims[i].spring.value.to_f32(), 0.0, 1.0)
+    }
+    ctx.disclosure_anims.push(DisclosureAnim {
+        id_hash: h, open: target_open, spring: Spring1D.apple(to, 0.28, 1.0), last_frame: ctx.frame_seq,
+    })
+    to.to_f32()
+}
+
+/// Whether a disclosure that this frame drew is still opening or closing.
+priv fn ctx_disclosure_moves(ctx: RenderContext) -> bool {
+    for i in 0..ctx.disclosure_anims.len() {
+        let d = ctx.disclosure_anims[i]
+        if d.last_frame == ctx.frame_seq && !spring_is_settled(d.spring) { return true }
+    }
+    false
+}
+
+/// Moves the clock of the frame being drawn, without a new `ctx_begin_frame`.
+pub fn ctx_set_now_s(mut ctx: RenderContext, now_s: f64) {
+    ctx.now_s = now_s
+    ctx.time = now_s.to_f32()
+}
+
 pub fn ctx_begin_frame(
     mut ctx: RenderContext,
     handle: u64,
@@ -880,6 +945,20 @@ pub fn ctx_begin_frame(
     scale: f32,
     is_light: bool,
     time: f32,
+    prefs: SystemPrefs
+) needs { BkHost } {
+    ctx_begin_frame_at(mut ctx, handle, w_pt, h_pt, scale, is_light, time.to_f64(), prefs)
+}
+
+/// `ctx_begin_frame` with the time as an f64, so that springs keep their steps however long the Mac has been up.
+pub fn ctx_begin_frame_at(
+    mut ctx: RenderContext,
+    handle: u64,
+    w_pt: f32,
+    h_pt: f32,
+    scale: f32,
+    is_light: bool,
+    now_s: f64,
     prefs: SystemPrefs
 ) needs { BkHost } {
     let handle_changed = ctx.frame_seq == 0u64 || ctx.handle != handle
@@ -894,10 +973,11 @@ pub fn ctx_begin_frame(
         let cap_probe: [f64; 1] = [0.0]
         ctx.use_native_mac_controls = BkHost.native_control_poll(handle, 0u32, mut cap_probe) != 0u32
     }
-    let raw_dt = if ctx.prev_time > 0.0 && time > ctx.prev_time { (time - ctx.prev_time).to_f64() } else { 0.0 }
+    let raw_dt = if ctx.prev_now_s > 0.0 && now_s > ctx.prev_now_s { now_s - ctx.prev_now_s } else { 0.0 }
     let frame_dt = if raw_dt > 0.05 { 0.05 } else { raw_dt }
-    ctx.prev_time = time
-    ctx.time = time
+    ctx.prev_now_s = now_s
+    ctx_set_now_s(mut ctx, now_s)
+    ctx.prev_time = ctx.time
     ctx.frame_seq = ctx.frame_seq + 1u64
     ctx.system_colors_key = 0xFFFFFFFFu32
     let eff_prefs = prefs
@@ -937,6 +1017,21 @@ pub fn ctx_begin_frame(
                 ctx.control_anims.truncate(last_i)
             } else {
                 ci = ci + 1u64
+            }
+        }
+    }
+
+    if frame_dt > 0.0 && ctx.disclosure_anims.len() > 0u64 {
+        let rm = ctx.prefs.reduce_motion != 0u32
+        let di: u64 = 0u64
+        while di < ctx.disclosure_anims.len() {
+            let moves = spring_step_reduced(mut ctx.disclosure_anims[di].spring, frame_dt, rm)
+            if !moves && ctx.frame_seq > ctx.disclosure_anims[di].last_frame + 180u64 {
+                let last_i = ctx.disclosure_anims.len() - 1u64
+                if di < last_i { ctx.disclosure_anims[di] = ctx.disclosure_anims[last_i] }
+                ctx.disclosure_anims.truncate(last_i)
+            } else {
+                di = di + 1u64
             }
         }
     }
@@ -1018,6 +1113,8 @@ pub fn ctx_begin_frame(
     ctx.light_mode_stack.clear()
     ctx.a11y_decorative_depth = 0u32
     ctx.has_scroll_pocket = false
+    ctx.edge_pockets.clear()
+    ctx.form_layout = .Grouped
     ctx.needs_blur_pyramid = false
     ctx.max_blur_mip = 0u32
     ctx.sync_tx = false
@@ -1109,12 +1206,87 @@ pub fn ctx_set_scroll_pocket(mut ctx: RenderContext, min_x: f32, max_x: f32, cut
         backing_scale: ctx.scale,
         intensity: k,
         is_light_mode: if ctx.is_light_mode { 1.0 } else { 0.0 },
-        pad0: 0.0,
+        edge: 0.0,
         tint_color: color_to_vec4(tint),
+        area: Vec4 { x: left, y: 0.0, z: max_x - min_x, w: cutoff_pt },
+        radius_pt: 0.0,
+        pad0: 0.0,
+        pad1: 0.0,
+        pad2: 0.0,
     }
     ctx.has_scroll_pocket = true
     ctx.needs_blur_pyramid = true
     if ctx.max_blur_mip < 4u32 { ctx.max_blur_mip = 4u32 }
+}
+
+/// A scroll pocket at any edge (`POCKET_EDGE_*`): the content under `band`, in points, blurs out towards that edge.
+/// For `POCKET_EDGE_HALO`, `band` is floating glass with corners of `radius_pt`, and the blur is a soft ring around it. The
+/// top pocket is the one of `ctx_set_scroll_pocket`. A frame has room for `POCKET_MAX`, one for each edge but the halo.
+pub fn ctx_add_scroll_pocket_edge(
+    mut ctx: RenderContext,
+    edge: u32,
+    band: Rect,
+    intensity: f32,
+    tint: Color,
+    radius_pt: f32 = 0.0,
+    mask_sigma_pt: f32 = 20.0
+) {
+    if edge == POCKET_EDGE_TOP {
+        ctx_set_scroll_pocket(mut ctx, band.x, band.x + band.w, band.y + band.h, intensity, tint)
+        return
+    }
+    let k = fclamp_f32(intensity, 0.0, 1.0)
+    if k <= 0.002 || band.w <= 0.5 || band.h <= 0.5 || edge > POCKET_EDGE_HALO { return }
+    if ctx.prefs.reduce_transparency != 0u32 {
+        if edge != POCKET_EDGE_HALO {
+            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, band, color_with_alpha(ctx.palette.canvas_bg, 0.96 * k), 0.0, 0.0, Color.clear())
+        }
+        return
+    }
+    let left = ctx_dir_x(ctx, band.x, band.w)
+    // The band is mirrored right to left, and so is its side.
+    let side = if !ctx_is_rtl(ctx) { edge }
+        else if edge == POCKET_EDGE_LEFT { POCKET_EDGE_RIGHT }
+        else if edge == POCKET_EDGE_RIGHT { POCKET_EDGE_LEFT }
+        else { edge }
+    let pocket = ScrollEdgePocketUniforms {
+        resolution: Vec2 { x: ctx.viewport.w * ctx.scale, y: ctx.viewport.h * ctx.scale },
+        uv_scale: Vec2 { x: 1.0, y: 1.0 },
+        bounds_x: Vec2 { x: left * ctx.scale, y: (left + band.w) * ctx.scale },
+        // Where the blur ends: the edge of the band that faces the content
+        cutoff_pt: if side == POCKET_EDGE_BOTTOM { band.y } else if side == POCKET_EDGE_LEFT { left + band.w }
+            else if side == POCKET_EDGE_RIGHT { left } else { 0.0 },
+        mask_sigma_pt,
+        backing_scale: ctx.scale,
+        intensity: k,
+        is_light_mode: if ctx.is_light_mode { 1.0 } else { 0.0 },
+        edge: side.to_f32(),
+        tint_color: color_to_vec4(tint),
+        area: Vec4 { x: left, y: band.y, z: band.w, w: band.h },
+        radius_pt,
+        pad0: 0.0,
+        pad1: 0.0,
+        pad2: 0.0,
+    }
+    ctx.needs_blur_pyramid = true
+    if ctx.max_blur_mip < 4u32 { ctx.max_blur_mip = 4u32 }
+    if side != POCKET_EDGE_HALO {
+        for i in 0..ctx.edge_pockets.len() {
+            if ctx.edge_pockets[i].edge == pocket.edge { ctx.edge_pockets[i] = pocket; return }
+        }
+    }
+    if ctx.edge_pockets.len() + 1u64 < POCKET_MAX { ctx.edge_pockets.push(pocket) }
+}
+
+/// Writes the frame's scroll pockets into its header, and returns the flag for them.
+priv fn ctx_fill_pockets(ctx: RenderContext, mut hdr: FrameHeader) -> u32 {
+    let n: u64 = 0u64
+    if ctx.has_scroll_pocket { hdr.pockets[0] = ctx.scroll_pocket; n = 1u64 }
+    for i in 0..ctx.edge_pockets.len() {
+        if n < POCKET_MAX { hdr.pockets[n] = ctx.edge_pockets[i]; n = n + 1u64 }
+    }
+    hdr.pocket_count = n.to_u32()
+    if n > 0u64 { FRAME_SCROLL_POCKET } else { 0u32 }
 }
 
 pub fn ctx_push_clip(mut ctx: RenderContext, r: Rect) {
@@ -1211,6 +1383,29 @@ pub fn ctx_add_rect(mut ctx: RenderContext, layer: u32, r: Rect, fill: Color, ra
         xform: id_xform(),
     }
     ctx.ui_layers[clamp_l(layer)].push(inst)
+}
+
+/// The transform that turns a shape clockwise by `angle_rad` around the middle of `px`, a rectangle in pixels.
+priv fn ctx_turn(px: Vec4, angle_rad: f32) -> Vec4 {
+    Vec4 { x: px.x + px.z * 0.5, y: px.y + px.w * 0.5, z: angle_rad.sin(), w: angle_rad.cos() }
+}
+
+/// `ctx_add_rect` turned clockwise by `angle_rad` around its middle. Right to left it turns the other way, as its mirror image.
+pub fn ctx_add_rect_rotated(
+    mut ctx: RenderContext,
+    layer: u32,
+    r: Rect,
+    fill: Color,
+    radius: f32,
+    border_w: f32,
+    border_col: Color,
+    angle_rad: f32
+) {
+    if r.w <= 0.1 || r.h <= 0.1 { return }
+    let l = clamp_l(layer)
+    ctx_add_rect(mut ctx, layer, r, fill, radius, border_w, border_col)
+    let i = ctx.ui_layers[l].len() - 1u64
+    ctx.ui_layers[l][i].xform = ctx_turn(ctx.ui_layers[l][i].rect, if ctx_is_rtl(ctx) { -angle_rad } else { angle_rad })
 }
 
 pub fn ctx_add_gradient(mut ctx: RenderContext, layer: u32, r: Rect, top: Color, bot: Color, radius: f32, axis: f32, border_w: f32, border_col: Color) {
@@ -1433,10 +1628,14 @@ pub const NTF_LISTS: u32            = 1u32 << 24u32
 /// macOS: keep a field outside the scroll view it overlays, including when it takes focus.
 pub const NTF_DOCKED: u32           = 1u32 << 23u32
 
-pub const FONT_PROPORTIONAL: u32 = 0u32
+/// Font styles are bits, so that they can go together: `FONT_TABULAR | FONT_ITALIC`.
+pub const FONT_NORMAL: u32       = 0u32
+pub const FONT_PROPORTIONAL: u32 = FONT_NORMAL
 pub const FONT_MONO: u32         = 1u32
 pub const FONT_TABULAR: u32      = 2u32
-pub const FONT_STYLE_ITALIC: u32 = 3u32
+pub const FONT_ITALIC: u32       = 4u32
+/// Set for text drawn right to left (`BK_TEXT_RTL`). `ctx_font_bits` adds it.
+pub const FONT_RTL: u32          = 8u32
 /// The font for a value that lines up with others or changes in place, like a count, price, date or time: with digits in it
 /// they are all as wide as each other, so nothing jitters. Measure and draw with the same one.
 pub fn ctx_value_font(text: str) -> u32 {
@@ -1446,8 +1645,8 @@ pub fn ctx_value_font(text: str) -> u32 {
     }
     FONT_PROPORTIONAL
 }
-/// Back-compat alias for `FONT_STYLE_ITALIC`.
-pub const FONT_ITALIC: u32       = 3u32
+/// Back-compat alias for `FONT_ITALIC`.
+pub const FONT_STYLE_ITALIC: u32 = FONT_ITALIC
 /// Explicit native control kind for the shimmering pulse grid (never an overloaded spinner value).
 pub const NCTL_KIND_PULSE_GRID: u32 = 12u32
 
@@ -1708,6 +1907,28 @@ pub fn ctx_add_symbol(
     if ok != 0u32 {
         ctx.glyph_layers[clamp_l(layer)].push(out[0])
     }
+}
+
+/// `ctx_add_symbol` turned clockwise by `angle_rad` around the middle of its ink. A symbol that is mirrored right to left turns
+/// the other way, so a `chevron.right` at a quarter turn points down in both directions.
+pub fn ctx_add_symbol_rot(
+    mut ctx: RenderContext,
+    layer: u32,
+    name: str,
+    x_pt: f32,
+    y_pt: f32,
+    size_pt: f32,
+    weight: u32,
+    col: Color,
+    vibrancy: u32,
+    angle_rad: f32
+) needs { BkHost } {
+    let l = clamp_l(layer)
+    let before = ctx.glyph_layers[l].len()
+    ctx_add_symbol(mut ctx, layer, name, x_pt, y_pt, size_pt, weight, col, vibrancy)
+    if ctx.glyph_layers[l].len() == before { return }
+    let mirrored = ctx_is_rtl(ctx) && symbol_mirrors_rtl(name)
+    ctx.glyph_layers[l][before].xform = ctx_turn(ctx.glyph_layers[l][before].rect, if mirrored { -angle_rad } else { angle_rad })
 }
 
 /// Renders a real GPU `TextureHandle` image (PNG/JPEG/HEIC/WebP/RGBA) with rounded squircle corners.
@@ -3180,11 +3401,10 @@ pub fn ctx_present_bench(mut ctx: RenderContext) -> u32 needs { BkHost } {
         let mips: u32 = if ctx.max_blur_mip > 0u32 && ctx.max_blur_mip <= 6u32 { ctx.max_blur_mip } else { 6u32 }
         fl = fl | (mips << FRAME_BLUR_MIPS_SHIFT)
     }
-    if ctx.has_scroll_pocket { fl = fl | FRAME_SCROLL_POCKET }
+    fl = fl | ctx_fill_pockets(ctx, mut hdr)
     if ctx.draw_backdrop { fl = fl | FRAME_DRAW_BACKDROP }
     hdr.flags = fl
     hdr.backdrop = ctx.backdrop
-    hdr.scroll_pocket = ctx.scroll_pocket
 
     for l in 0..6u64 {
         let uo = ctx.flat_ui.len().to_u32()
@@ -3497,6 +3717,7 @@ pub fn ctx_push_surface(mut ctx: RenderContext, info: SurfaceInfo) needs { BkHos
         had_native_controls: ctx.had_native_controls,
         had_native_swipe: ctx.had_native_swipe,
         had_context_menus: ctx.had_context_menus,
+        edge_pockets: ctx.edge_pockets,
     }
     ctx.surface_stack.push(saved)
     // What the host shows on this surface is not known here, so even an empty list goes to it. The flags of the surface below
@@ -3538,6 +3759,7 @@ pub fn ctx_push_surface(mut ctx: RenderContext, info: SurfaceInfo) needs { BkHos
     ctx.needs_blur_pyramid = false
     ctx.max_blur_mip = 0u32
     ctx.has_scroll_pocket = false
+    ctx.edge_pockets = Vec.new()
     ctx.draw_backdrop = true
     ctx.last_ax_hash = 0u32
 
@@ -3615,6 +3837,7 @@ pub fn ctx_pop_surface_and_present(mut ctx: RenderContext) needs { BkHost } {
         ctx.needs_blur_pyramid = saved.needs_blur_pyramid
         ctx.max_blur_mip = saved.max_blur_mip
         ctx.has_scroll_pocket = saved.has_scroll_pocket
+        ctx.edge_pockets = saved.edge_pockets
         ctx.draw_backdrop = saved.draw_backdrop
         ctx.backdrop = saved.backdrop
         ctx.last_ax_hash = saved.last_ax_hash
@@ -3669,6 +3892,7 @@ pub fn ctx_pop_surface_skip_present(mut ctx: RenderContext) needs { BkHost } {
         ctx.needs_blur_pyramid = saved.needs_blur_pyramid
         ctx.max_blur_mip = saved.max_blur_mip
         ctx.has_scroll_pocket = saved.has_scroll_pocket
+        ctx.edge_pockets = saved.edge_pockets
         ctx.draw_backdrop = saved.draw_backdrop
         ctx.backdrop = saved.backdrop
         ctx.last_ax_hash = saved.last_ax_hash
@@ -3715,13 +3939,12 @@ priv fn ctx_present_active_surface(mut ctx: RenderContext, offscreen_png: Option
         let mips: u32 = if ctx.max_blur_mip > 0u32 && ctx.max_blur_mip <= 6u32 { ctx.max_blur_mip } else { 6u32 }
         fl = fl | (mips << FRAME_BLUR_MIPS_SHIFT)
     }
-    if ctx.has_scroll_pocket { fl = fl | FRAME_SCROLL_POCKET }
+    fl = fl | ctx_fill_pockets(ctx, mut hdr)
     if ctx.sync_tx { fl = fl | FRAME_SYNC_TX }
     if ctx.draw_backdrop { fl = fl | FRAME_DRAW_BACKDROP }
     if offscreen_png is .Some(_) { fl = fl | FRAME_OFFSCREEN }
     hdr.flags = fl
     hdr.backdrop = ctx.backdrop
-    hdr.scroll_pocket = ctx.scroll_pocket
 
     for l in 0..6u64 {
         let uo = ctx.flat_ui.len().to_u32()
@@ -3809,6 +4032,7 @@ pub fn ctx_begin_tile(mut tile_ctx: RenderContext, parent: RenderContext, req: S
     tile_ctx.is_light_mode = parent.is_light_mode
     tile_ctx.is_ios_platform = parent.is_ios_platform
     tile_ctx.time = parent.time
+    tile_ctx.now_s = parent.now_s
     tile_ctx.prefs = parent.prefs
     tile_ctx.palette = parent.palette
     tile_ctx.dynamic_type_scale = parent.dynamic_type_scale
@@ -3825,6 +4049,11 @@ pub fn ctx_begin_tile(mut tile_ctx: RenderContext, parent: RenderContext, req: S
     tile_ctx.over_clear = true
     tile_ctx.needs_blur_pyramid = false
     tile_ctx.has_scroll_pocket = false
+    tile_ctx.edge_pockets.clear()
+    // A tile shows a disclosure where the page has it now.
+    tile_ctx.disclosure_anims.clear()
+    for i in 0..parent.disclosure_anims.len() { tile_ctx.disclosure_anims.push(parent.disclosure_anims[i]) }
+    tile_ctx.form_layout = parent.form_layout
     tile_ctx.sync_tx = false
     tile_ctx.hit_layer_base = 0
     tile_ctx.a11y_decorative_depth = 1u32 // tiles are pure pixels; hit/AX regions are emitted once by the host page!

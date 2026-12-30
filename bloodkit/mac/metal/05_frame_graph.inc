@@ -69,6 +69,24 @@ static void bk_offscreen_end(BkMetalEngine *eng, BkLiveScene *live) {
     eng->lastGpuValid = live->lastGpuValid;
 }
 
+// The pixels a pocket can touch: past its step edge the mask is gone after three and a half sigmas.
+static MTLScissorRect bk_pocket_reach(const BkScrollEdgePocketUniforms *pu, uint32_t w, uint32_t h) {
+    float scale = fmaxf(pu->backing_scale, 1.0f);
+    float feather = 3.5f * fmaxf(pu->mask_sigma_pt, 10.0f);
+    float x0 = pu->area.x, y0 = pu->area.y, x1 = x0 + pu->area.z, y1 = y0 + pu->area.w;
+    switch ((uint32_t)pu->edge) {
+        case BK_POCKET_EDGE_TOP:    x0 = 0.0f; x1 = (float)w / scale; y0 = 0.0f; y1 = pu->cutoff_pt + feather; break;
+        case BK_POCKET_EDGE_BOTTOM: y0 = pu->cutoff_pt - feather; break;
+        case BK_POCKET_EDGE_LEFT:   x1 = pu->cutoff_pt + feather; break;
+        case BK_POCKET_EDGE_RIGHT:  x0 = pu->cutoff_pt - feather; break;
+        default:                    x0 -= feather; y0 -= feather; x1 += feather; y1 += feather; break;
+    }
+    float left = fminf(fmaxf(floorf(x0 * scale), 0.0f), (float)w), right = fminf(fmaxf(ceilf(x1 * scale), 0.0f), (float)w);
+    float top = fminf(fmaxf(floorf(y0 * scale), 0.0f), (float)h), bottom = fminf(fmaxf(ceilf(y1 * scale), 0.0f), (float)h);
+    if (!(right > left) || !(bottom > top)) return (MTLScissorRect){ 0, 0, 0, 0 };
+    return (MTLScissorRect){ (NSUInteger)left, (NSUInteger)top, (NSUInteger)(right - left), (NSUInteger)(bottom - top) };
+}
+
 static uint32_t bk_encode_frame_to_texture(
     BkMetalEngine *eng,
     id<MTLCommandBuffer> cmdBuf,
@@ -380,7 +398,7 @@ static uint32_t bk_encode_frame_to_texture(
         eng->cachedBlurMips = blurMips;
     }
 
-    // Pass 2: Composite into dstTex (Blit sceneTex -> Cutouts -> ScrollEdgePocket -> Layers 3..5)
+    // Pass 2: Composite into dstTex (Blit sceneTex -> ScrollEdgePockets -> Cutouts -> Layers 3..5)
     {
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = dstTex;
@@ -398,7 +416,33 @@ static uint32_t bk_encode_frame_to_texture(
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         drawCalls++;
 
-        // 2b. Behind-window SDF erase cutouts
+        // 2b. Scroll-edge pockets: soft blur veils at the edges and around floating glass, each scissored to what it reaches.
+        // Every draw takes all of them and writes the finished pixel, so the order says nothing where two overlap.
+        // They come before the cutouts, so their tint never fills a window that was cut into the page.
+        uint32_t pocketCount = hasPocket && bk_pso(BK_PSO_SCROLL_POCKET) ? MIN(hdr->pocket_count, (uint32_t)BK_POCKET_MAX) : 0u;
+        if (pocketCount > 0) {
+            BkScrollEdgePocketUniforms pockets[BK_POCKET_MAX];
+            for (uint32_t p = 0; p < pocketCount; p++) {
+                pockets[p] = hdr->pockets[p];
+                pockets[p].resolution = (BkVec2){ (float)pxW, (float)pxH };
+                pockets[p].uv_scale = uvScale;
+            }
+            [enc setRenderPipelineState:bk_pso(BK_PSO_SCROLL_POCKET)];
+            [enc setFragmentBytes:pockets length:sizeof(pockets[0]) * pocketCount atIndex:0];
+            [enc setFragmentBytes:&pocketCount length:sizeof(pocketCount) atIndex:1];
+            [enc setFragmentTexture:eng->glassMipTex atIndex:0];
+            [enc setFragmentTexture:eng->sceneTex atIndex:1];
+            for (uint32_t p = 0; p < pocketCount; p++) {
+                MTLScissorRect reach = bk_pocket_reach(&pockets[p], pxW, pxH);
+                if (!reach.width || !reach.height) continue;
+                [enc setScissorRect:reach];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                drawCalls++;
+            }
+            [enc setScissorRect:(MTLScissorRect){ 0, 0, pxW, pxH }];
+        }
+
+        // 2c. Behind-window SDF erase cutouts
         if (cutout_count > 0 && cutouts && bk_pso(BK_PSO_CUTOUT)) {
             [enc setRenderPipelineState:bk_pso(BK_PSO_CUTOUT)];
             for (size_t c = 0; c < cutout_count; c++) {
@@ -407,25 +451,6 @@ static uint32_t bk_encode_frame_to_texture(
                 [enc setFragmentBytes:&cu length:sizeof(cu) atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 drawCalls++;
-            }
-        }
-
-        // 2c. Optional macOS 26/27 NSScrollPocket soft top blur veil (scissored strictly to top band)
-        if (hasPocket && bk_pso(BK_PSO_SCROLL_POCKET)) {
-            BkScrollEdgePocketUniforms pu = hdr->scroll_pocket;
-            pu.resolution = (BkVec2){ (float)pxW, (float)pxH };
-            pu.uv_scale = uvScale;
-            uint32_t bandH = (uint32_t)ceilf((pu.cutoff_pt + 3.5f * fmaxf(pu.mask_sigma_pt, 10.0f)) * fmaxf(pu.backing_scale, 1.0f));
-            if (bandH > pxH) bandH = pxH;
-            if (bandH > 0) {
-                [enc setScissorRect:(MTLScissorRect){ 0, 0, pxW, bandH }];
-                [enc setRenderPipelineState:bk_pso(BK_PSO_SCROLL_POCKET)];
-                [enc setFragmentBytes:&pu length:sizeof(pu) atIndex:0];
-                [enc setFragmentTexture:eng->glassMipTex atIndex:0];
-                [enc setFragmentTexture:eng->sceneTex atIndex:1];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                drawCalls++;
-                [enc setScissorRect:(MTLScissorRect){ 0, 0, pxW, pxH }];
             }
         }
 

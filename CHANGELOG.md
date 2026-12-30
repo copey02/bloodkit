@@ -55,6 +55,32 @@ List only what is merged on main. Take the entry from the pull request's title.
 - 2026-12-29: Take a picture of an open sheet or popover alone with `bk look mac --surface sheet` or `popover`.
 - 2026-12-29: Add the `bloodkit-design` skill, which helps coding agents choose structure and controls for a screen and adapt it to
   iPhone Duo (#87).
+- 2026-12-30: Give the Mac's Settings window panes with `app.settings_panes`: an icon and a name for each in its toolbar, and a window
+  that takes the size of the open one.
+- 2026-12-30: Name the file a Mac window shows and mark what isn't saved with `app.document`, set the line below the title with
+  `app.window_subtitle`, let windows be tabs with `app.window_tabs`, and let people arrange the toolbar with
+  `app.toolbar_customizable`.
+- 2026-12-30: Swap a menu item for another while Option is held with `m.alternate_item`, and make a sheet's button red with
+  `sh.confirm_destructive`.
+- 2026-12-30: Show a tree, such as files in folders, with `p.outline` and `d.outline`. Each row that has children gets an arrow, and
+  Left and Right work as in Finder.
+- 2026-12-30: Fold away what few people need with `f.disclosure`, or some rows of a section with `s.disclosure`.
+- 2026-12-30: Choose how a page's forms look with `p.form_style`, and what the inspector says with nothing selected with
+  `d.detail_placeholder`.
+- 2026-12-30: Put filters above a list with `p.scope_bar`, say what is wrong with the whole page with `p.banner`, show where it is
+  with `p.path_bar`, and how much there is with `p.status_bar`. They stay in place while the page scrolls, on the Mac and iOS.
+- 2026-12-30: Add tags (`s.chips`), progress bars and rings (`s.progress`, `s.progress_ring`) and banners (`s.banner`) to forms.
+- 2026-12-30: Give a grid's tiles pictures from the web with `g.remote_image`, and a ThumbHash preview that they fade in over.
+- 2026-12-30: Stack up to three notices, replace one by its `key`, keep one until it is dealt with, or show a spinner in it with
+  `fx.notice_with` and `fx.dismiss_notice`. `fx.haptic_prepare` wakes the Taptic Engine ahead of time.
+- 2026-12-30: Turn your own motion round at any moment with `LiveSpring`, which keeps its place and speed, and find where a flick
+  lands with `project`.
+- 2026-12-30: Look at any component in under two seconds with `bk preview <scene>`, from a gallery of 14 scenes, on the Mac or as on
+  iPhone. `--baseline` finds what changed.
+- 2026-12-30: Compare the iPhone's pictures with an earlier run with `bk look ios --baseline`, or take them without a simulator with
+  `--catalyst`.
+- 2026-12-30: Add the `chat`, `cards` and `craft-reference` recipes.
+- 2026-12-30: Set the texts of the Mac's About panel with `mac.copyright` and `mac.credits` in `bk.json`.
 
 ### Changed
 
@@ -71,6 +97,20 @@ List only what is merged on main. Take the entry from the pull request's title.
 - 2026-12-29: Name the fields of an iOS form above what is typed in them, as the text would otherwise hide what a field is for.
   A tap on the name goes to its field.
 - 2026-12-29: Give all example apps and core recipes real content, and make new apps from the starter recipe's own manifest.
+- 2026-12-30: Land a dragged sidebar row or card on the Mac in one motion. It goes from the hand to its place with the speed it had,
+  the rows beside it make room, and on a closed folder it shrinks into the folder's symbol. Reduce Motion only fades it.
+- 2026-12-30: Make forms in the Mac's inspector compact: rows of 24 points from edge to edge, one column for labels and small
+  controls. `form_style(.Grouped)` brings the boxes back. An inspector with nothing in it says "No Selection".
+- 2026-12-30: Set the Mac's Settings in two columns, as Apple's own apps do.
+- 2026-12-30: Leave the app's name out of the Mac's toolbar, keep tabs in the middle and search at the end, and move plain buttons to
+  the overflow menu first.
+- 2026-12-30: Send `.Cancelled` in place of `.Ended` when the system takes a canvas drag away, and give drags `raw_x` and `raw_y`,
+  which go on outside the region. A `match` on `drag.phase` needs the new case.
+- 2026-12-30: Shrink controls a little under a press, let go of them when the finger moves away and take hold again when it comes
+  back. Haptics come with the frame they belong to.
+- 2026-12-30: Zoom a page out of its row beside a sidebar too, on iPad and an open iPhone Duo.
+- 2026-12-30: Let a chat glide to its end, and its find bar and jump button come and go in one motion that can turn round.
+- 2026-12-30: Blur what scrolls under a bar softly at every edge, also at the side of an iPhone Duo.
 
 ### Performance
 
@@ -84,6 +124,12 @@ List only what is merged on main. Take the entry from the pull request's title.
 - 2026-12-29: Show one title in a Mac sheet, and let a popover follow the view it points at.
 - 2026-12-29: Turn glass solid when Reduce Transparency or Increase Contrast goes on while it is on the screen.
 - 2026-12-29: Fit a sheet beside the fold of a half-open iPhone Duo, and keep a press on the Now Playing scrubber from seeking.
+- 2026-12-30: Set tabular, italic and monospaced type together in canvases and rich text. Only one of them used to win.
+- 2026-12-30: Put text of different sizes on one baseline, and set Markdown titles tighter than running text.
+- 2026-12-30: Show `s.error` in red on the Mac, as on iOS.
+- 2026-12-30: Fill a page's canvas to the edges of the screen when its background is plain.
+- 2026-12-30: Keep a small picture sharp while its large one loads, in place of stretching it.
+- 2026-12-30: Audit a recipe with `bk audit --app recipes/<id>`. It used to stop at the build.
 - 2026-12-29: Go on recording with `bk look mac --record` when macOS suspends the window's stream or the screen is locked.
 - 2026-12-29: Build Mac apps that take BloodKit from Git again, with Blood 0.0.25 and 0.0.26. Secret text areas linked Carbon
   with inline assembly, which Blood turns off for packages from Git. They now look it up when they first need it (#84).

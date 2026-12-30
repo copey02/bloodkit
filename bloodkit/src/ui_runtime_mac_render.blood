@@ -5,7 +5,7 @@ namespace bloodkit
 // ----------------------------------------------------------------------------
 
 priv fn ui_mac_menu_flags(it: UiMenuBarItemPlan) -> u32 {
-    (if !it.enabled { 1u32 } else { 0u32 }) | (if it.checked { 2u32 } else { 0u32 })
+    (if !it.enabled { 1u32 } else { 0u32 }) | (if it.checked { 2u32 } else { 0u32 }) | (if it.is_alternate { MENU_FLAG_ALTERNATE } else { 0u32 })
 }
 
 /// The View menu lists the destinations when there is more than one, `Cmd+1` to `Cmd+9` for the first nine of them that the
@@ -87,6 +87,7 @@ priv fn ui_mac_install_menus(mut rt: UiWindowRuntime, win_handle: u64, plan: UiP
         shown_dests = shown_dests + 1u32
         sig = (sig ^ fnv1a_u32(plan.destinations[i].label) ^ i.to_u32()) * 16777619u32
     }
+    sig = sig ^ ui_mac_view_items_sig(rt, plan)
     let same_items = rt.menu_installed && rt.menu_sig == sig
     let same_state = rt.chrome.menu_state_sig == state
     if same_items && same_state { return }
@@ -144,6 +145,7 @@ priv fn ui_mac_install_menus(mut rt: UiWindowRuntime, win_handle: u64, plan: UiP
         ui_mac_append_menu_items(view_m, plan.menus[view_i.to_u64()].items.view_of())
         menu_bar_add_separator(view_m)
     }
+    ui_mac_append_view_items(mut rt, view_m, plan)
     if shown_dests > 1u32 {
         ui_mac_append_destinations(view_m, plan)
         menu_bar_add_separator(view_m)
@@ -257,6 +259,7 @@ priv const MAC_CALENDAR_W: f32 = 139.0
 priv const MAC_CALENDAR_H: f32 = 148.0
 
 priv fn ui_mac_control_row_height(mut ctx: RenderContext, c: UiControlPlan, box_w: f32) -> f32 needs { BkHost } {
+    if ui_row_has_own_file(c.kind) { return ui_own_row_h(mut ctx, c, box_w - 20.0) }
     if c.kind == UI_CTRL_DATE && c.bool_val { return MAC_CALENDAR_H + 20.0 }
     if c.kind == UI_CTRL_HEADER { return ui_header_fit(mut ctx, c, box_w - 20.0).h + 20.0 }
     if c.fit_side > 0.0 { return ui_mac_form_row_height(c, 1u64) + ui_fit_side(c, box_w - 20.0) - c.height }
@@ -447,11 +450,15 @@ priv struct UiMacFormSize {
     foot_hs: Vec<f32>
     /// How wide each section's box is
     box_ws: Vec<f32>
+    /// How much of each row shows, with the line below it. Less than its height in a part of the form that is folded away
+    shown_hs: Vec<f32>
     h: f32
 }
 
 priv fn ui_mac_form_size(mut ctx: RenderContext, sections: [UiFormSectionPlan], area_w: f32, in_inspector: bool) -> UiMacFormSize needs { BkHost } {
-    let sz = UiMacFormSize { row_hs: Vec.new(), more_hs: Vec.new(), error_hs: Vec.new(), fits: Vec.new(), head_hs: Vec.new(), group_hs: Vec.new(), foot_hs: Vec.new(), box_ws: Vec.new(), h: 20.0 }
+    if ctx.form_layout is .Settings { return ui_mac_settings_form_size(mut ctx, sections, area_w) }
+    if ctx.form_layout is .Inspector { return ui_mac_inspector_form_size(mut ctx, sections, area_w, in_inspector) }
+    let sz = UiMacFormSize { row_hs: Vec.new(), more_hs: Vec.new(), error_hs: Vec.new(), fits: Vec.new(), head_hs: Vec.new(), group_hs: Vec.new(), foot_hs: Vec.new(), box_ws: Vec.new(), shown_hs: Vec.new(), h: 20.0 }
     for si in 0..sections.len() {
         // As in `ui_mac_draw_form_sections`
         let box_w = ui_mac_section_box_w(sections[si], area_w, in_inspector)
@@ -463,9 +470,12 @@ priv fn ui_mac_form_size(mut ctx: RenderContext, sections: [UiFormSectionPlan], 
         let head_h: f32 = if sections[si].title.len() == 0u64 { 0.0 }
             else if in_inspector { 24.0 + ui_mac_more_lines_h(mut ctx, sections[si].title, text_w, 12.0, 600u32) }
             else { 26.0 + ui_mac_more_lines_h(mut ctx, sections[si].title, text_w, 13.0, 600u32) }
+        if sections[si].is_disclosure { head_h = ui_fold_head_h(mut ctx, sections[si], text_w, head_h) }
         sz.head_hs.push(head_h)
         let group_h: f32 = 0.0
+        let first_row = sz.shown_hs.len()
         for ci in 0..sections[si].controls.len() {
+            let row_w = row_w - ui_fold_indent(sections[si].controls[ci], false)
             let base_h = ui_mac_control_row_height(mut ctx, sections[si].controls[ci], row_w)
             let fit = ui_mac_row_fit(mut ctx, sections[si].controls[ci], row_w)
             let more = ui_mac_control_more_h(mut ctx, sections[si].controls[ci], fit, base_h)
@@ -476,8 +486,10 @@ priv fn ui_mac_form_size(mut ctx: RenderContext, sections: [UiFormSectionPlan], 
             sz.row_hs.push(h)
             sz.more_hs.push(more)
             sz.fits.push(fit)
+            sz.shown_hs.push(h + if ci + 1u64 < sections[si].controls.len() { 1.0 } else { 0.0 })
             group_h = group_h + h + if ci > 0u64 { 1.0 } else { 0.0 }
         }
+        if ui_can_fold(sections[si]) { group_h = ui_fold_rows(mut ctx, sections[si], mut sz.shown_hs, first_row) }
         sz.group_hs.push(group_h)
         let lines = ctx_wrap_lines(mut ctx, sections[si].footer, foot_w, 11.0, 400u32, false)
         let foot_h = if lines == 0u64 { 0.0 } else { ui_mac_form_footer_height(lines) }
@@ -544,7 +556,8 @@ priv fn ui_mac_form_text(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer:
         | (if ctx.is_light_mode { NTF_LIGHT_MODE } else { 0u32 })
         | (if c.disabled { NTF_DISABLED } else { 0u32 })
         | (if opts.docked { NTF_DOCKED } else { 0u32 })
-    let font_pt: f32 = if area && opts.font_size > 4.0 { opts.font_size } else { 13.0 }
+        | (if ctx.form_layout is .Inspector { NTF_SMALL } else { 0u32 })
+    let font_pt: f32 = if area && opts.font_size > 4.0 { opts.font_size } else if ctx.form_layout is .Inspector { 11.0 } else { 13.0 }
     let ret_key: u32 = if area { opts.return_key } else { RET_DEFAULT }
     // NSTextField puts its text at the top and keeps 2 points free on both sides of it
     let fr = if area { r } else { Rect.new(r.x - 2.0, r.y + (r.h - 16.0) * 0.5, r.w + 4.0, 20.0) }
@@ -592,6 +605,8 @@ priv fn ui_mac_draw_form_sections(
     bottom: f32,
     at: Option<f64>
 ) -> bool needs { BkHost } {
+    if ctx.form_layout is .Settings { return ui_mac_settings_draw_form(mut rt, mut ctx, win_handle, area, scroll_id, sections, size, bottom, at) }
+    if ctx.form_layout is .Inspector { return ui_mac_inspector_draw_form(mut rt, mut ctx, win_handle, area, scroll_id, sections, size, in_inspector, bottom, at) }
     let sys = ios_system_colors(mut ctx)
     let pad_x: f32 = if in_inspector { 10.0 } else { 20.0 }
     let first_control = ctx.native_controls_pending.len()
@@ -627,7 +642,9 @@ priv fn ui_mac_draw_form_sections(
         let text_pad: f32 = if plain { 0.0 } else if in_inspector { 4.0 } else { 10.0 }
         let text_x = box_x + text_pad
         y = y + ui_mac_form_gap(sections, si, in_inspector)
-        if sec.title.len() > 0u64 {
+        if sec.is_disclosure && ui_fold_draw_head(mut ctx, layer, sec, Rect.new(box_x, y, box_w, size.head_hs[si])) {
+            y = y + size.head_hs[si]
+        } else if sec.title.len() > 0u64 {
             let hits = ctx.hit_regions.len()
             if in_inspector {
                 ui_mac_form_label(mut ctx, layer, sec.title, text_x, y + 4.0, box_w - text_pad * 2.0, 12.0, 600u32, ctx.palette.text_secondary)
@@ -642,8 +659,8 @@ priv fn ui_mac_draw_form_sections(
         let card_r = Rect.new(box_x, box_y, box_w, ui_mac_on_pixel(ctx, y + group_h) - box_y)
         // Rows keep 10 pt free on both sides. On the page itself, without a card, they start as much further out
         let box_r = if plain { Rect.new(card_r.x - 10.0, card_r.y, card_r.w + 20.0, card_r.h) } else { card_r }
-        if plain {
-            // on the page itself
+        if plain || group_h <= 0.0 && sec.is_disclosure {
+            // on the page itself, or folded away
         } else if in_inspector {
             mac_inspector_group_box(mut ctx, card_r)
         } else {
@@ -659,21 +676,28 @@ priv fn ui_mac_draw_form_sections(
             let rh = row_h - size.more_hs[row_i] // controls stay beside the first line
             let fit = size.fits[row_i]
             let label_w = fit.label_w
+            let shown_h = size.shown_hs[row_i]
+            let is_last = ci + 1u64 >= sec.controls.len()
+            let is_cut = shown_h < row_h + error_h + (if is_last { 0.0 } else { 1.0 })
+            let row_top = row_y
             row_i = row_i + 1u64
+            if is_cut && shown_h <= 0.0 { continue } // folded away
             // A drawn row out of sight is skipped. AppKit's own controls go on: they must stay where the page puts them
             let kind = sec.controls[ci].kind
-            let hosted = (kind >= UI_CTRL_SWITCH && kind <= UI_CTRL_DESTRUCT_BTN) || kind == UI_CTRL_PROMINENT_BTN || kind == UI_CTRL_BUTTON_ROW || kind == UI_CTRL_HEADER || kind == UI_CTRL_LOADING
+            let hosted = (kind >= UI_CTRL_SWITCH && kind <= UI_CTRL_DESTRUCT_BTN) || kind == UI_CTRL_PROMINENT_BTN || kind == UI_CTRL_BUTTON_ROW || kind == UI_CTRL_HEADER || kind == UI_CTRL_LOADING || ui_row_has_own_file(kind)
+            let indent = ui_fold_indent(sec.controls[ci], false)
+            let box_r = Rect.new(box_r.x + indent, box_r.y, box_r.w - indent, box_r.h)
             if !hosted && (row_y + row_h + error_h + 1.0 < area.y || row_y > area.y + area.h) {
                 if sec.controls[ci].rich.rev != 0u64 {
                     ui_rich_note(mut rt, ctx, sec.controls[ci], Rect.new(box_r.x + 10.0, ui_mac_on_pixel(ctx, row_y) + 10.0, box_r.w - 20.0, sec.controls[ci].height), scroll_id, area.y, area.y + area.h - bottom)
                 }
-                row_y = row_y + row_h + error_h + 1.0
+                row_y = if is_cut { row_top + shown_h } else { row_y + row_h + error_h + 1.0 }
                 continue
             }
             let c = sec.controls[ci].clone()
             let ry = ui_mac_on_pixel(ctx, row_y)
-            let is_last = ci + 1u64 >= sec.controls.len()
             let row_r = Rect.new(card_r.x, ry, card_r.w, row_h)
+            if is_cut { ctx_push_clip(mut ctx, Rect.new(card_r.x, ry, card_r.w, shown_h)) }
             let inner_x = box_r.x + 10.0
             let inner_r = box_r.x + box_r.w - 10.0
             let value_y = ry + (if fit.below { row_h - 10.0 - 16.0 * fit.value_lines.to_f32() } else { MAC_FORM_LABEL_Y })
@@ -684,7 +708,7 @@ priv fn ui_mac_draw_form_sections(
                 ui_mac_form_label(mut ctx, layer, c.label, inner_x, ry + MAC_FORM_LABEL_Y, label_w, 13.0, 400u32, ctx.palette.text_primary)
                 ui_mac_form_value(mut ctx, layer, c.text, fit, inner_r, value_y)
             } else if c.kind == UI_CTRL_PARAGRAPH {
-                let _ = ctx_add_wrapped_text(mut ctx, layer, c.text, Rect.new(inner_x, ry + MAC_FORM_LABEL_Y, box_r.w - 20.0, rh - 20.0), 13.0, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE, 16.0)
+                let _ = ctx_add_wrapped_text(mut ctx, layer, c.text, Rect.new(inner_x, ry + MAC_FORM_LABEL_Y, box_r.w - 20.0, rh - 20.0), 13.0, 400u32, false, if c.is_error { ctx.palette.destructive } else { ctx.palette.text_primary }, VIBRANCY_NONE, 16.0)
             } else if c.kind == UI_CTRL_LOADING {
                 let sp_r = Rect.new(inner_x, ry + (rh - 16.0) * 0.5, 16.0, 16.0)
                 if !ctx_add_native_spinner(mut ctx, "${scroll_id}_loading_${si}_${ci}", layer, sp_r, c.label) {
@@ -850,6 +874,8 @@ priv fn ui_mac_draw_form_sections(
                 } else {
                     ui_draw_canvas_control(mut rt, mut ctx, win_handle, layer, cr, c, sys)
                 }
+            } else if ui_row_has_own_file(c.kind) {
+                if ui_own_row_draw(mut rt, mut ctx, layer, row_r, Rect.new(inner_x, ry, box_r.w - 20.0, row_h), c) { moving = true }
             }
 
             if error_h > 0.0 {
@@ -870,6 +896,7 @@ priv fn ui_mac_draw_form_sections(
                 }
                 row_y = row_y + 1.0
             }
+            if is_cut { ctx_pop_clip(mut ctx); row_y = row_top + shown_h }
         }
 
         y = y + group_h
@@ -996,6 +1023,9 @@ priv fn ui_mac_draw_list_row_visuals(
     ui_mac_list_row_hover(mut ctx, row_r, row)
     let title_col = if is_sel { mac_row_ink(ctx) } else { ctx.palette.text_primary }
     let sub_col = if is_sel { title_col } else { ctx.palette.text_secondary }
+    if row.is_outline { ui_outline_draw(mut ctx, layer, row_r, row) }
+    let indent = ui_outline_indent(row, false)
+    let row_r = Rect.new(row_r.x + indent, row_r.y, row_r.w - indent, row_r.h)
     let tx = ui_mac_row_icon(mut ctx, layer, row_r, row, pic, sys)
     // Row text is exposed through the AXRow HitRegion (title/subtitle in label, value in AXValue),
     // so suppress redundant AXStaticText siblings.
@@ -1057,6 +1087,7 @@ priv fn ui_mac_register_list_row_region(
     hr.value_str = row.value.clone()
     hr.cursor = CURSOR_ARROW
     ctx_add_hit(mut ctx, hr)
+    if row.is_outline { ui_outline_regions(mut rt, mut ctx, row_r, row) }
     ui_mac_cache_row_context(mut rt, mut ctx, row)
 }
 
@@ -1637,7 +1668,7 @@ priv fn ui_mac_draw_rows(
     if tiled && host_tiled_scroll_is_enabled() {
         let sid = fnv1a_u32(scroll_id)
         ctx_flush_native_scroll_for_tiles(mut ctx)
-        let cgen = ui_tile_content_gen(rt.state_gen, ctx.is_light_mode, ctx.prefs.is_active, ctx.prefs.increase_contrast | (ctx.prefs.diff_without_color << 1u32), 1.0, area.w, total_rows, ctx.palette.accent, ctx.palette.selection_row_bg, (col.sections_sig >> 32u64).to_u32())
+        let cgen = ui_tile_content_gen(rt.state_gen, ctx.is_light_mode, ctx.prefs.is_active, ctx.prefs.increase_contrast | (ctx.prefs.diff_without_color << 1u32), 1.0, area.w, total_rows, ctx.palette.accent, ctx.palette.selection_row_bg, (col.sections_sig >> 32u64).to_u32() ^ ui_outline_tile_sig(ctx, col))
         cgen = if varies { rt_varied_gen(rt, block_id, cgen) } else { ui_tile_gen_for_rows(cgen, 0.0, row_h) }
         let tflags: u32 = if ctx.is_light_mode { TILE_BEGIN_LIGHT_MODE } else { 0u32 }
         let reqs: [ScrollTileRequestC; 16] = [
@@ -1781,7 +1812,26 @@ priv fn ui_mac_apply_focus_field(mut rt: UiWindowRuntime, handle: u64, plan: UiP
     if !rt.want_open_settings { rt.focus_field_req = "" }
 }
 
+/// Draws a page in `area`: the strips around it, and its content in the form layout it asks for.
 priv fn ui_mac_draw_page(
+    mut rt: UiWindowRuntime,
+    mut ctx: RenderContext,
+    win_handle: u64,
+    area: Rect,
+    page: UiPagePlan,
+    in_inspector: bool,
+    tiled: bool,
+    bottom: f32
+) -> bool needs { BkHost } {
+    let strips_move = false
+    let rest = if ui_page_has_strips(page) { ui_mac_page_strips(mut rt, mut ctx, win_handle, area, page, in_inspector, bottom, mut strips_move) } else { area }
+    ctx.form_layout = ui_mac_form_layout(page, in_inspector)
+    let moving = ui_mac_draw_page_content(mut rt, mut ctx, win_handle, rest, page, in_inspector, tiled, bottom)
+    ctx.form_layout = .Grouped
+    moving || strips_move
+}
+
+priv fn ui_mac_draw_page_content(
     mut rt: UiWindowRuntime,
     mut ctx: RenderContext,
     win_handle: u64,
@@ -1981,6 +2031,7 @@ priv fn ui_mac_sync_hosted_accessory(mut rt: UiWindowRuntime, win: Window, plan:
         btn2_sym_off: b2s.0, btn2_sym_len: b2s.1,
         btn2_lbl_off: b2l.0, btn2_lbl_len: b2l.1,
         artwork_tex: art_tex,
+        bottom_inset: ui_mac_accessory_lift(plan),
     }
     mac_accessory_sync(win.handle, cfg, strs.view_of())
 }
@@ -2127,12 +2178,13 @@ priv fn ui_mac_draw_grid(
         }
 
         if tex_id != 0u32 {
+            let shown = ui_grid_picture_in(mut rt, mut ctx, layer, art_r, 8.0, item)
             if item.image_fit {
-                ctx_add_image_fit(mut ctx, layer, art_r, tex_id, tex_w, tex_h, 8.0, 1.0)
+                ctx_add_image_fit(mut ctx, layer, art_r, tex_id, tex_w, tex_h, 8.0, shown)
             } else {
-                ctx_add_image_fill(mut ctx, layer, art_r, tex_id, tex_w, tex_h, 8.0, 1.0)
+                ctx_add_image_fill(mut ctx, layer, art_r, tex_id, tex_w, tex_h, 8.0, shown)
             }
-        } else {
+        } else if !ui_grid_draw_stand_in(mut rt, mut ctx, layer, art_r, 8.0, item) {
             ctx_add_rect(mut ctx, layer, art_r, ctx.palette.surface_subtle, 8.0, 0.0, Color.clear())
             let sym = if item.placeholder_symbol.len() > 0u64 { item.placeholder_symbol } else { "photo" }
             ctx_add_symbol(mut ctx, layer, sym, rect_center_x(art_r), rect_center_y(art_r), gm.tile_w * 0.24, 400u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
@@ -2186,7 +2238,7 @@ priv fn ui_mac_draw_sheet(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: 
         let previous = rt.sheet_surface
         rt.sheet_surface = 0u32
         let size = ui_mac_form_size(mut ctx, sheet.form_sections.view_of(), MAC_SHEET_W, false)
-        let flags = mac_sheet_flags(sheet.confirm_enabled, sheet.cancel_id.len() > 0u64) | MAC_SHEET_QUEUE_ACTIONS
+        let flags = mac_sheet_flags(sheet.confirm_enabled, sheet.cancel_id.len() > 0u64) | MAC_SHEET_QUEUE_ACTIONS | (if sheet.confirm_destructive { MAC_SHEET_DESTRUCTIVE } else { 0u32 })
         let (ready, _) = mac_begin_sheet_surface(
             mut ctx, sheet.id, sheet.title, size.h,
             if sheet.has_confirm { sheet.confirm_title } else { "" }, sheet.open, flags
@@ -2210,8 +2262,9 @@ priv fn ui_warn_id_clashes(plan: UiPlan) needs { BkHost } {
 
 priv fn ui_page_titles(page: UiPagePlan) -> (str, str) { (page.title.clone(), page.subtitle.clone()) }
 
-/// Whether a page scrolls under the window's glass toolbar, as in AppKit. Lists have headings that rest below it, and tiles.
-priv fn ui_mac_goes_under_bar(page: UiPagePlan) -> bool { page.blocks.len() == 1u64 && page.blocks[0].kind == UI_BLOCK_FORM }
+/// Whether a page scrolls under the window's glass toolbar, as in AppKit. Lists have headings that rest below it, and tiles. A
+/// page with strips has its first one there.
+priv fn ui_mac_goes_under_bar(page: UiPagePlan) -> bool { page.blocks.len() == 1u64 && page.blocks[0].kind == UI_BLOCK_FORM && !ui_page_has_strips(page) }
 
 /// How wide the search field is in the toolbar over a page of `pane_w`. AppKit gives it all it asks for and puts the buttons that
 /// don't fit then into a menu, so in a narrow window it asks for less, and keeps the page's buttons in sight. At 160 pt AppKit
@@ -2391,9 +2444,11 @@ priv fn ui_mac_panes(mut rt: UiWindowRuntime, win: Window, want_sidebar: bool, w
 
 /// Measures what a page that shows `area` has to know its size for: the canvases of its form, its chat, or its own canvas.
 priv fn ui_mac_page_asks(mut rt: UiWindowRuntime, page: UiPagePlan, area: Size, in_inspector: bool, passes: u32) -> bool {
+    let area = if ui_page_has_strips(page) { ui_mac_strips_rest(rt, page, area, in_inspector) } else { area }
     if ui_page_chat(page) is .Some(_) { return ui_chat_asks(mut rt, page, area.w, passes) }
     if ui_page_canvas(page) is .Some(i) { return ui_canvas_asks(mut rt, page.form_sections[i].controls[0], area, passes) }
-    ui_mac_form_asks(mut rt, page.form_sections.view_of(), area.w, in_inspector, passes)
+    if in_inspector { return ui_mac_inspector_asks(mut rt, page, area.w, passes) }
+    ui_mac_form_asks(mut rt, page.form_sections.view_of(), area.w, false, passes)
 }
 
 /// Measures the canvases and adaptive collections that `ui_render_mac` is about to show, wherever they are. True if `draw`
@@ -2442,8 +2497,9 @@ priv fn ui_mac_canvases_ask(mut rt: UiWindowRuntime, mut win: Window, plan: UiPl
                     let w = ui_mac_form_box_w(lay.content.w, false)
                     if if n > 0u64 { ui_adaptives_ask(mut rt, dest.pushed_pages[n - 1u64], w, false) } else { ui_adaptives_ask(mut rt, dest.root_page, w, false) } { again = true }
                 }
-                if dest.has_detail && lay.inspector_visible && ui_adaptives_ask(mut rt, dest.detail_page, ui_mac_form_box_w(mac_inspector_inner_w(lay), true), false) { again = true }
-                let inner = Size.new(mac_inspector_inner_w(lay), fmax_f32(mac_inspector_inner_h(lay) - ui_mac_bar_inset(plan), 1.0))
+                let pane = ui_mac_inspector_size(lay)
+                if dest.has_detail && lay.inspector_visible && ui_adaptives_ask(mut rt, dest.detail_page, ui_mac_form_box_w(pane.w, true), false) { again = true }
+                let inner = Size.new(pane.w, fmax_f32(pane.h - ui_mac_bar_inset(plan), 1.0))
                 if dest.has_detail && lay.inspector_visible && ui_mac_page_asks(mut rt, dest.detail_page, inner, true, passes) { again = true }
             }
         }
@@ -2502,7 +2558,8 @@ pub fn ui_render_mac(
 
     rt.prev_photo_frame = rt.photo_frame
     rt.photo_frame = rt.photo_uses
-    ctx_begin_frame(mut ctx, win.handle, win.width_pt, win.height_pt, win.scale, win.prefs.is_dark == 0u32, rt.last_now_s.to_f32(), win.prefs)
+    ctx_begin_frame_at(mut ctx, win.handle, win.width_pt, win.height_pt, win.scale, win.prefs.is_dark == 0u32, rt.last_now_s, win.prefs)
+    ui_motion_begin_frame(mut rt, mut ctx, plan)
 
     if is_settings_window {
         rt.shown_pane = plan.settings.page.pane.clone()
@@ -2513,7 +2570,8 @@ pub fn ui_render_mac(
         let blocks = plan.settings.page.blocks.view_of()
         let top = if blocks.len() == 1u64 && blocks[0].kind == UI_BLOCK_FORM { 0.0 } else { host_safe_area_insets(win.handle).top }
         let area = Rect.new(0.0, top, win.width_pt, win.height_pt - top)
-        let moving = ui_mac_draw_page(mut rt, mut ctx, win.handle, area, plan.settings.page, false, false, 0.0)
+        let moving = ui_mac_settings_draw(mut rt, mut ctx, win, plan, area)
+        if ui_motion_end_frame(mut rt, mut ctx, plan) { moving = true }
         ui_finish_pictures(mut rt, win.handle)
         ui_rich_finish(mut rt, mut ctx)
         ui_sync_mac_reorder(mut rt, ctx.handle)
@@ -2528,6 +2586,7 @@ pub fn ui_render_mac(
     }
 
     ui_mac_install_menus(mut rt, win.handle, plan)
+    ui_mac_sync_window(mut rt, win, plan)
 
     // Full-window modal cover (e.g. Now Playing): hides NSToolbar & NSSplitViewController completely,
     // mounts a real AppKit header + Close button + Escape monitor, and draws an opaque cover canvas (Blocker 3, #12).
@@ -2547,6 +2606,7 @@ pub fn ui_render_mac(
             ui_mac_draw_form_sections(mut rt, mut ctx, win.handle, cover_r, "__bk_mac_cover_form", secs.view_of(), size, false, 0.0, .None)
         }
         if ui_mac_draw_sheet(mut rt, mut ctx, win, plan) { moving = true }
+        if ui_motion_end_frame(mut rt, mut ctx, plan) { moving = true }
         ui_finish_pictures(mut rt, win.handle)
         ui_rich_finish(mut rt, mut ctx)
         ui_sync_mac_reorder(mut rt, ctx.handle)
@@ -2654,6 +2714,7 @@ pub fn ui_render_mac(
         }
         mac_toolbar_toggle_inspector(mut tb)
     }
+    ui_mac_finish_toolbar(mut rt, ctx, mut tb, plan)
     let tb_lay = mac_toolbar_end(mut ctx, tb)
     let top_inset = if tb_lay.content_top_y > 0.0 { tb_lay.content_top_y } else { lay.content_safe_top }
 
@@ -2690,9 +2751,7 @@ pub fn ui_render_mac(
 
         // Right Native Inspector Pane (on LAYER_GLASS_CHROME!; title lives inside form so it never collides with NSToolbar)
         if want_inspector && lay.inspector_visible {
-            let ir = mac_inspector_begin(rt.chrome, mut ctx, lay, "")
-            if ui_mac_draw_page(mut rt, mut ctx, win.handle, ir, plan.destinations[active_di.to_u64()].detail_page, true, false, ui_mac_bar_inset(plan)) { moving = true }
-            mac_inspector_end(mut ctx, lay)
+            if ui_mac_inspector_draw(mut rt, mut ctx, win.handle, lay, plan.destinations[active_di.to_u64()].detail_page, ui_mac_bar_inset(plan)) { moving = true }
         }
     }
     let band = ui_lasso_rect(rt)
@@ -2703,6 +2762,7 @@ pub fn ui_render_mac(
     ui_mac_sync_hosted_accessory(mut rt, win, plan)
 
     if ui_mac_draw_sheet(mut rt, mut ctx, win, plan) { moving = true }
+    if ui_motion_end_frame(mut rt, mut ctx, plan) { moving = true }
 
     if !(rt.tile_fill_only && rt.tiled_render_ok && !plan.sheet.open) {
         ui_finish_pictures(mut rt, win.handle)

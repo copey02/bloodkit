@@ -1,0 +1,705 @@
+/// The strips around a page (scope bar, banner, path bar, status bar), chips, progress, and the previews of a grid's pictures.
+namespace bloodkit
+
+@derive(Eq)
+priv enum PrimMsg { Go(u64), Mask(u64), Act, Close, Zoom(f32) }
+
+priv fn prim_inputs(platform: u32, clicked: str) -> UiFrameInputs {
+    let inp = UiFrameInputs.empty()
+    inp.platform = platform
+    inp.clicked_id = clicked.clone()
+    inp
+}
+
+/// A list of 40 rows with every strip there is.
+priv fn prim_page(platform: u32, options: [str], chosen: u64, clicked: str = "") -> UiPagePlan {
+    let app = App.new<PrimMsg>(prim_inputs(platform, clicked))
+    app.page("plants", "Plants") { p =>
+        p.path_bar { b =>
+            b.crumb("home", "Library", "books.vertical", .Go(0u64))
+            b.crumb("shelf", "Field guides", "folder", .Go(1u64))
+            b.current("Alpine flowers")
+        }
+        p.banner_ex("offline", .Offline, "You're offline", "Changes are sent when you're back.", "Retry", .Some(.Act), .Some(.Close))
+        let at = chosen
+        p.scope_bar_ex("filter", options, [], [40u64, 1200u64], mut at)
+        p.virtual_list("rows", 40u64) { r => r.id("r${r.index}"); r.title("Row ${r.index}") }
+        p.status_bar_ex("40 plants") { s =>
+            s.action("add", "Add plant", "plus", .Act)
+            let size: f32 = 120.0
+            s.zoom("size", "Row size", mut size, 80.0, 240.0)
+        }
+    }
+    app.plan.destinations[0].root_page.clone()
+}
+
+/// `native`: with AppKit's own controls, which a window without a screen doesn't have.
+priv struct PrimHost { host: IOSHostState, rt: UiWindowRuntime, w: f32, h: f32, now: f64 = 1000.0, native: bool = false }
+
+priv fn prim_host(platform: u32, w: f32, h: f32) -> PrimHost needs { BkHost } {
+    host_tiled_scroll_set_enabled(false)
+    let host = IOSHostState.from_window(window_create(WindowConfig.headless("Primitives", w, h)))
+    host.platform = platform
+    let rt = UiWindowRuntime.new("Primitives", "dev.bloodkit.test.primitives")
+    rt.platform = platform
+    PrimHost { host: move host, rt: move rt, w, h }
+}
+
+/// One frame of a page. `true` while it wants another.
+priv fn prim_draw(mut t: PrimHost, page: UiPagePlan, top: f32 = 0.0, bottom: f32 = 0.0, keyboard: f32 = 0.0) -> bool needs { BkHost } {
+    t.now = t.now + 1.0 / 60.0
+    t.rt.needs_settle = false
+    t.rt.last_now_s = t.now
+    ctx_begin_frame_at(mut t.host.ctx, t.host.win.handle, t.w, t.h, 2.0, true, t.now, t.host.win.prefs)
+    if t.native { t.host.ctx.use_native_mac_controls = true }
+    if t.rt.platform == PLATFORM_IOS {
+        t.host.ctx.is_ios_platform = true
+        t.host.ctx.surface_insets = EdgeInsets.new(top, 0.0, bottom, 0.0)
+        t.host.ctx.surface_keyboard_h = keyboard
+        return ui_ios_draw_page_surface(mut t.rt, mut t.host, page, false) || t.rt.needs_settle
+    }
+    ui_mac_draw_page(mut t.rt, mut t.host.ctx, t.host.win.handle, Rect.new(0.0, 0.0, t.w, t.h), page, false, false, 0.0) || t.rt.needs_settle
+}
+
+priv fn prim_hit(ctx: RenderContext, id: str) -> HitRegion {
+    for h in ctx.hit_regions { if h.id == id { return h.clone() } }
+    HitRegion.new("", Rect.zero(), 0, 0u32, "")
+}
+
+/// What a click in the middle of `r` finds.
+priv fn prim_at(ctx: RenderContext, r: Rect) -> str {
+    if ctx_hit_test(ctx, Point.new(rect_center_x(r), rect_center_y(r))) is .Some(h) { h.id.clone() } else { "" }
+}
+
+priv fn prim_scroll(ctx: RenderContext, id: str) -> Option<PendingNativeScroll> {
+    for s in ctx.native_scroll_pending { if s.scroll_id == fnv1a_u32(id) { return .Some(s.clone()) } }
+    .None
+}
+
+// --- What they say to the app ---
+
+@tag("vm")
+test "primitives: a scope bar chooses one filter, or any number of them" {
+    let options = ["All", "Unread", "Flagged"]
+    let sel = 0u64
+    let app = App.new<PrimMsg>(prim_inputs(PLATFORM_MACOS, "filter::1"))
+    app.page("p", "P") { p => p.scope_bar("filter", options, mut sel) }
+    assert(sel == 1u64 && app.binding_changed)
+    if app.plan.destinations[0].root_page.scope is .Some(s) {
+        assert(!s.multi && s.items.len() == 3u64 && s.items[1].selected && !s.items[0].selected && s.items[1].count is .None)
+    } else { assert(false) }
+
+    // The chosen one again changes nothing
+    let again = App.new<PrimMsg>(prim_inputs(PLATFORM_MACOS, "filter::1"))
+    again.page("p", "P") { p => p.scope_bar("filter", options, mut sel) }
+    assert(sel == 1u64 && !again.binding_changed)
+    // Nor does a click that a second pass of the same frame sees
+    let late = prim_inputs(PLATFORM_MACOS, "filter::2")
+    late.consumed = true
+    let second = App.new<PrimMsg>(move late)
+    second.page("p", "P") { p => p.scope_bar("filter", options, mut sel) }
+    assert(sel == 1u64)
+
+    let told = App.new<PrimMsg>(prim_inputs(PLATFORM_IOS, "filter::2"))
+    told.page("p", "P") { p => p.scope_bar_ex_changed("filter", options, ["tray"], [12u64, 3u64], 0u64) { i => .Go(i) } }
+    assert(told.emitted.len() == 1u64 && told.emitted[0] == .Go(2u64))
+    // Lists that are shorter leave the rest without
+    if told.plan.destinations[0].root_page.scope is .Some(s) {
+        assert(s.items[0].symbol == "tray" && s.items[1].symbol == "" && s.items[1].count == .Some(3u64) && s.items[2].count is .None)
+    } else { assert(false) }
+
+    let mask = 5u64
+    let multi = App.new<PrimMsg>(prim_inputs(PLATFORM_MACOS, "filter::2"))
+    multi.page("p", "P") { p => p.scope_bar_multi("filter", options, [], mut mask) }
+    assert(mask == 1u64)
+    let on = App.new<PrimMsg>(prim_inputs(PLATFORM_MACOS, "filter::1"))
+    on.page("p", "P") { p => p.scope_bar_multi_changed("filter", options, [], mask) { m => .Mask(m) } }
+    assert(on.emitted.len() == 1u64 && on.emitted[0] == .Mask(3u64) && mask == 1u64)
+
+    let none = App.new<PrimMsg>(prim_inputs(PLATFORM_MACOS, ""))
+    none.page("p", "P") { p => p.scope_bar("filter", [], mut sel) }
+    assert(none.plan.destinations[0].root_page.scope is .None)
+}
+
+@tag("vm")
+test "primitives: chips, banners, crumbs and the status bar's buttons send their messages" {
+    let mask = 0u64
+    let chips = App.new<PrimMsg>(prim_inputs(PLATFORM_IOS, "light::1"))
+    chips.page("p", "P") { p => p.form { f => f.section("") { s => s.chips("light", "Light", ["Sun", "Shade"], mut mask) } } }
+    assert(mask == 2u64 && chips.binding_changed)
+    let c = chips.plan.destinations[0].root_page.form_sections[0].controls[0].clone()
+    assert(c.kind == UI_CTRL_CHIPS && c.label == "Light")
+    if c.chips is .Some(s) { assert(s.multi && s.items[1].selected && s.ax_label == "Light") } else { assert(false) }
+    let told = App.new<PrimMsg>(prim_inputs(PLATFORM_IOS, "light::0"))
+    told.page("p", "P") { p => p.form { f => f.section("") { s => s.chips_changed("light", "", ["Sun", "Shade"], 2u64) { m => .Mask(m) } } } }
+    assert(told.emitted.len() == 1u64 && told.emitted[0] == .Mask(3u64))
+
+    for (click, want) in [("sync/action", 1u64), ("sync/dismiss", 2), ("sync", 0)] {
+        for place in 0..2 {
+            let app = App.new<PrimMsg>(prim_inputs(PLATFORM_MACOS, click))
+            app.page("p", "P") { p =>
+                if place == 0 { p.banner_ex("sync", .Error, "Not saved", "", "Retry", .Some(.Act), .Some(.Close)) }
+                else { p.form { f => f.section("") { s => s.banner_ex("sync", .Error, "Not saved", "", "Retry", .Some(.Act), .Some(.Close)) } } }
+            }
+            assert(app.emitted.len() == if want == 0u64 { 0u64 } else { 1u64 })
+            if want == 1u64 { assert(app.emitted[0] == .Act) }
+            if want == 2u64 { assert(app.emitted[0] == .Close) }
+        }
+    }
+    // A button without a label or a message isn't there
+    let plain = App.new<PrimMsg>(prim_inputs(PLATFORM_MACOS, ""))
+    plain.page("p", "P") { p =>
+        p.banner_ex("b", .Warning, "Low space", "", "", .Some(.Act), .None)
+        p.form { f => f.section("") { s => s.banner_progress("up", "Uploading", 1.5); s.banner_progress("wait", "Waiting", -1.0) } }
+    }
+    let page = plain.plan.destinations[0].root_page.clone()
+    if page.banner is .Some(b) { assert(b.button_id == "" && b.dismiss_id == "") } else { assert(false) }
+    if page.form_sections[0].controls[0].banner is .Some(b) { assert(b.progress == .Some(1.0f32) && b.kind is .Syncing) } else { assert(false) }
+    if page.form_sections[0].controls[1].banner is .Some(b) { assert(b.progress is .None) } else { assert(false) }
+
+    let bars = prim_inputs(PLATFORM_MACOS, "shelf")
+    bars.ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32("size"), kind: NCTL_KIND_SLIDER, int_val: 0i64, f32_val: 0.5, f64_val: 0.5, color_val: Color.clear() })
+    let app = App.new<PrimMsg>(move bars)
+    let size: f32 = 80.0
+    app.page("p", "P") { p =>
+        p.path_bar { b => b.crumb("home", "Library", "", .Go(0u64)); b.crumb("shelf", "Guides", "", .Go(1u64)); b.current("Alps") }
+        p.status_bar_ex("3 items") { s =>
+            s.action("shelf", "Off", "plus", .Act, true)
+            s.zoom("size", "Size", mut size, 80.0, 240.0)
+            s.progress(0.25)
+        }
+    }
+    assert(app.emitted.len() == 1u64 && app.emitted[0] == .Go(1u64) && size == 160.0 && app.binding_changed)
+    if app.plan.destinations[0].root_page.status_bar is .Some(s) {
+        assert(s.slider_val == 160.0 && s.buttons[0].disabled && s.buttons[0].icon_only && s.buttons[0].tooltip == "Off" && s.progress == .Some(0.25f32))
+    } else { assert(false) }
+    let zoom = prim_inputs(PLATFORM_MACOS, "")
+    zoom.ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32("size"), kind: NCTL_KIND_SLIDER, int_val: 0i64, f32_val: 1.0, f64_val: 1.0, color_val: Color.clear() })
+    let sent = App.new<PrimMsg>(move zoom)
+    sent.page("p", "P") { p => p.status_bar_ex("") { s => s.zoom_changed("size", "Size", 80.0, 80.0, 240.0) { v => .Zoom(v) } } }
+    assert(sent.emitted.len() == 1u64 && sent.emitted[0] == .Zoom(240.0))
+}
+
+@tag("vm")
+test "primitives: the player bar moves up by the status bar of the page that is shown" {
+    for (platform, lift) in [(PLATFORM_MACOS, 28.0f32)] {
+        let plan = UiPlan.new()
+        let dest = UiDestinationPlan.empty()
+        dest.id = "a"
+        dest.root_page = UiPagePlan.new("p", "P")
+        plan.destinations.push(move dest)
+        assert(ui_mac_accessory_lift(plan) == 0.0)
+        plan.destinations[0].root_page.status_bar = .Some(UiStatusBarPlan { text: "3 items" })
+        assert(ui_mac_accessory_lift(plan) == 24.0)
+        plan.destinations[0].root_page.status_bar = .Some(UiStatusBarPlan { text: "3 items", slider_id: "z" })
+        assert(platform == PLATFORM_MACOS && ui_mac_accessory_lift(plan) == lift)
+        // A pushed page without one covers it
+        plan.destinations[0].pushed_pages.push(UiPagePlan.new("q", "Q"))
+        assert(ui_mac_accessory_lift(plan) == 0.0)
+    }
+    assert(ui_mac_accessory_lift(UiPlan.new()) == 0.0)
+
+    // On iOS the keyboard and the player bar take the strip's place
+    let page = UiPagePlan.new("p", "P")
+    let lay = ios_safe_layout_for_size_classes(402.0, 874.0, EdgeInsets.new(100.0, 0.0, 83.0, 0.0), 0.0, PLATFORM_IOS, SIZE_CLASS_COMPACT, SIZE_CLASS_REGULAR)
+    assert(!ui_ios_status_shows(page, lay, 0.0))
+    page.status_bar = .Some(UiStatusBarPlan { text: "3 items" })
+    assert(ui_ios_status_shows(page, lay, 0.0) && !ui_ios_status_shows(page, lay, 48.0))
+    lay.keyboard_height = 336.0
+    assert(!ui_ios_status_shows(page, lay, 0.0))
+}
+
+@tag("vm")
+test "primitives: a scope bar moves no further than it takes to show a filter" {
+    // 300 of 900 points are seen
+    assert(ui_scope_reveal(0.0, 20.0, 80.0, 300.0, 900.0, 32.0) == 0.0)
+    assert(ui_scope_reveal(0.0, 400.0, 80.0, 300.0, 900.0, 32.0) == 212.0)
+    assert(ui_scope_reveal(500.0, 400.0, 80.0, 300.0, 900.0, 32.0) == 368.0)
+    assert(ui_scope_reveal(0.0, 880.0, 80.0, 300.0, 900.0, 32.0) == 600.0)
+    assert(ui_scope_reveal(500.0, 12.0, 80.0, 300.0, 900.0, 32.0) == 0.0)
+    assert(ui_scope_clicked(prim_inputs(PLATFORM_IOS, "filter::12"), "filter", 3u64) is .None)
+}
+
+// --- Mac ---
+
+@tag("metal")
+test "primitives: on the Mac the strips stand around the list, and what they show can be clicked" {
+    provide { BkHost, std.sys.Host } {
+        let t = prim_host(PLATFORM_MACOS, 700.0, 600.0)
+        defer { window_destroy(t.host.win) }
+        let page = prim_page(PLATFORM_MACOS, ["All", "Needs water", "Flowering"], 1u64)
+        for _ in 0..3u64 { let _ = prim_draw(mut t, page) }
+        // Path bar, banner, filters
+        let home = prim_hit(t.host.ctx, "home")
+        let banner = prim_hit(t.host.ctx, "offline")
+        let pill = prim_hit(t.host.ctx, "filter::1")
+        assert(home.role == AX_ROLE_BUTTON && home.rect.y >= 0.0 && home.rect.y + home.rect.h <= 28.0)
+        assert(banner.rect.x == 12.0 && banner.rect.w == 676.0 && banner.rect.y == 36.0 && banner.rect.h >= 40.0)
+        assert(pill.rect.h == 28.0 && pill.rect.y == banner.rect.y + banner.rect.h + 8.0)
+        assert(pill.role == AX_ROLE_TAB && pill.selected && pill.value_str.len() >= 4u64 && !prim_hit(t.host.ctx, "filter::0").selected)
+        assert(prim_hit(t.host.ctx, "filter::0").value_str == "40" && prim_hit(t.host.ctx, "filter::2").value_str == "")
+        assert(prim_hit(t.host.ctx, "filter::0").rect.x == 12.0)
+        for id in ["home", "shelf", "filter::0", "filter::2", "offline/action", "offline/dismiss"] {
+            let h = prim_hit(t.host.ctx, id)
+            assert(h.rect.w >= 20.0 && h.rect.h >= 20.0 && prim_at(t.host.ctx, h.rect) == id)
+        }
+        assert(prim_hit(t.host.ctx, "offline/dismiss").label == "Dismiss" && prim_hit(t.host.ctx, "offline/action").label == "Retry")
+        assert(banner.label == "You're offline, Changes are sent when you're back.")
+        // The place that is shown is text
+        assert(prim_hit(t.host.ctx, "__bk_path_here").label == "Alpine flowers")
+        // The list has what is left
+        if prim_scroll(t.host.ctx, ui_page_scroll_id(page)) is .Some(s) {
+            let above = pill.rect.y + 28.0 + 8.0
+            assert(s.rect.y == above && (s.rect.y + s.rect.h - 572.0).abs() < 0.01)
+            let rest = ui_mac_strips_rest(t.rt, page, Size.new(700.0, 600.0), false)
+            assert(rest.w == 700.0 && (rest.h - s.rect.h).abs() < 0.01)
+        } else { assert(false) }
+        // In the middle of the pane, whatever is at the end
+        let text = prim_hit(t.host.ctx, "__bk_status_text")
+        assert(text.label == "40 plants" && (rect_center_x(text.rect) - 350.0).abs() < 1.0 && text.rect.y == 572.0)
+        let add = prim_hit(t.host.ctx, "add")
+        assert(add.label == "Add plant" && add.rect.w == 24.0 && add.rect.x + add.rect.w <= 700.0 - 112.0 && prim_at(t.host.ctx, add.rect) == "add")
+
+        // An inspector has no path and no status bar
+        ctx_begin_frame_at(mut t.host.ctx, t.host.win.handle, 700.0, 600.0, 2.0, true, t.now, t.host.win.prefs)
+        let _ = ui_mac_draw_page(mut t.rt, mut t.host.ctx, t.host.win.handle, Rect.new(440.0, 0.0, 260.0, 600.0), page, true, false, 0.0)
+        assert(prim_hit(t.host.ctx, "home").id == "" && prim_hit(t.host.ctx, "add").id == "")
+        let side = prim_hit(t.host.ctx, "offline")
+        assert(side.rect.x == 450.0 && side.rect.y == 8.0 && side.rect.w == 240.0)
+        // A tile-only frame gets the same room without a drawing
+        t.rt.tile_fill_only = true
+        let before = t.host.ctx.hit_regions.len()
+        let moving = false
+        let room = ui_mac_page_strips(mut t.rt, mut t.host.ctx, 0u64, Rect.new(0.0, 0.0, 700.0, 600.0), page, false, 0.0, mut moving)
+        assert(t.host.ctx.hit_regions.len() == before && !moving && room.y == pill.rect.y + 36.0 && room.y + room.h == 572.0)
+    }
+}
+
+@tag("metal")
+test "primitives: AppKit's controls in the status bar end where the bar does" {
+    provide { BkHost, std.sys.Host } {
+        let t = prim_host(PLATFORM_MACOS, 700.0, 600.0)
+        defer { window_destroy(t.host.win) }
+        t.native = true
+        let page = prim_page(PLATFORM_MACOS, ["All", "Needs water"], 0u64)
+        for _ in 0..2u64 { let _ = prim_draw(mut t, page) }
+        ctx_resolve_native_control_layout(mut t.host.ctx)
+        let below = 600.0 - ui_mac_status_bar_h(page)
+        assert(below > 500.0 && below < 600.0)
+        let seen = 0u32
+        for c in t.host.ctx.native_controls {
+            if c.kind != NCTL_KIND_SLIDER && c.kind != NCTL_KIND_BUTTON { continue }
+            seen = seen + 1u32
+            // A control that reaches into the list would be moved into its scroll view, and cut off there
+            assert((c.flags & NCTL_OCCLUDED) == 0u32 && c.y >= below && c.clip_y >= below - 0.01 && c.clip_h >= c.h)
+        }
+        assert(seen == 2u32)
+    }
+}
+
+@tag("vm")
+test "primitives: a scope bar asks to be scrolled until it is, and then no more" {
+    // Asked in a frame that was drawn again, and so never seen
+    assert(ui_scope_asks_again(320.0, 1u32, true, false, 0.0))
+    assert(ui_scope_asks_again(320.0, 1u32, false, false, 0.0))
+    // There, within a pixel
+    assert(!ui_scope_asks_again(320.0, 1u32, true, false, 320.5))
+    // Someone has taken hold of it
+    assert(!ui_scope_asks_again(320.0, 1u32, true, true, 100.0))
+    // It can't, or nothing is wanted: no frames are drawn for that
+    assert(!ui_scope_asks_again(320.0, 4u32, true, false, 100.0) && !ui_scope_asks_again(-1.0, 0u32, true, false, 100.0))
+}
+
+@tag("metal")
+test "primitives: a long path leaves out its first places, and a long status bar text makes way for the buttons" {
+    provide { BkHost, std.sys.Host } {
+        let t = prim_host(PLATFORM_MACOS, 300.0, 400.0)
+        defer { window_destroy(t.host.win) }
+        let page = prim_page(PLATFORM_MACOS, ["All"], 0u64)
+        page.path_bar = .Some(UiPathBarPlan { items: [
+            UiPathItemPlan { id: "a", label: "The whole library" }, UiPathItemPlan { id: "b", label: "Field guides" },
+            UiPathItemPlan { id: "c", label: "Mountains" }, UiPathItemPlan { id: "", label: "Alpine flowers of the high passes between here and there" },
+        ] })
+        if page.status_bar is .Some(s) {
+            let s = s.clone()
+            s.text = "4,096 plants, 312 of them to water before the end of this week"
+            page.status_bar = .Some(move s)
+        }
+        let _ = prim_draw(mut t, page)
+        assert(prim_hit(t.host.ctx, "a").id == "" && prim_hit(t.host.ctx, "b").id == "")
+        let here = prim_hit(t.host.ctx, "__bk_path_here")
+        assert(here.rect.w > 100.0 && here.rect.x + here.rect.w <= 294.5)
+        let text = prim_hit(t.host.ctx, "__bk_status_text")
+        assert(text.rect.x >= 12.0 && text.rect.x + text.rect.w <= prim_hit(t.host.ctx, "add").rect.x)
+    }
+}
+
+@tag("metal")
+test "primitives: filters that don't fit scroll sideways to the chosen one, in both directions of writing" {
+    provide { BkHost, std.sys.Host } {
+        for platform in [PLATFORM_MACOS, PLATFORM_IOS] { for rtl in [0u32, 1u32] {
+            let t = prim_host(platform, 402.0, 700.0)
+            defer { window_destroy(t.host.win) }
+            t.host.win.prefs.layout_rtl = rtl
+            let names = ["All plants", "Needs water", "Flowering now", "In the shade", "On the balcony", "Resting", "To repot"]
+            let page = prim_page(platform, names, 6u64)
+            for _ in 0..3u64 { let _ = prim_draw(mut t, page, 100.0, 34.0) }
+            let s = prim_scroll(t.host.ctx, "filter")
+            if s is .Some(s) {
+                assert(s.content_w > 420.0 && s.rect.w == 402.0 && s.z_index == UI_SCOPE_SCROLL_Z && (s.flags & NSV_SHOW_IND_X) == 0u32)
+                // The one that is chosen is in sight, with its neighbour's edge or the end of the bar
+                let last = prim_hit(t.host.ctx, "filter::6")
+                assert(last.selected && last.rect.x >= 0.0 && last.rect.x + last.rect.w <= 402.0)
+                assert(prim_at(t.host.ctx, last.rect) == "filter::6")
+                if rtl == 1u32 { assert(last.rect.x < 60.0) } else { assert(last.rect.x + last.rect.w > 340.0) }
+                // VoiceOver can go to one that is out of sight
+                let first = prim_hit(t.host.ctx, "filter::0")
+                assert(first.ax_rect.w == first.rect.w && first.has_clip)
+            } else { assert(false) }
+            // It comes to rest, and stays where a finger moved it
+            assert(!prim_draw(mut t, page, 100.0, 34.0))
+            // The first one again brings the bar back
+            let front = prim_page(platform, names, 0u64)
+            for _ in 0..3u64 { let _ = prim_draw(mut t, front, 100.0, 34.0) }
+            let first = prim_hit(t.host.ctx, "filter::0")
+            assert(first.selected && first.rect.x >= 0.0 && first.rect.x + first.rect.w <= 402.0 && !prim_draw(mut t, front, 100.0, 34.0))
+        } }
+    }
+}
+
+// --- iOS ---
+
+@tag("metal")
+test "primitives: on iOS the strips stand over the list, which rests between them" {
+    provide { BkHost, std.sys.Host } {
+        let t = prim_host(PLATFORM_IOS, 402.0, 874.0)
+        defer { window_destroy(t.host.win) }
+        let page = prim_page(PLATFORM_IOS, ["All", "Needs water"], 0u64)
+        for _ in 0..3u64 { let _ = prim_draw(mut t, page, 100.0, 83.0) }
+        let lay = ios_surface_layout(t.host.ctx, t.host)
+        let banner = prim_hit(t.host.ctx, "offline")
+        let pill = prim_hit(t.host.ctx, "filter::0")
+        let margin = ios_card_x(lay)
+        assert(banner.rect.x == margin && (banner.rect.w - ios_card_w(lay)).abs() < 0.01 && banner.rect.y == 100.0 + 32.0 + 8.0)
+        // 44 points for a finger
+        assert(pill.rect.h == 44.0 && pill.rect.x == margin && pill.rect.y == banner.rect.y + banner.rect.h)
+        for id in ["home", "filter::0", "filter::1", "offline/action", "offline/dismiss"] {
+            let h = prim_hit(t.host.ctx, id)
+            assert(h.rect.h >= 43.9 && prim_at(t.host.ctx, h.rect) == id)
+        }
+        // Between them nothing of the list is touched
+        assert(prim_at(t.host.ctx, Rect.new(390.0, pill.rect.y, 8.0, 44.0)) == "__bk_strips_above")
+        let above = pill.rect.y + 44.0 + 4.0
+        let first = prim_hit(t.host.ctx, "rows::r0")
+        assert(first.rect.y >= above)
+        // The status bar is above the tab bar, and has only its text
+        let text = prim_hit(t.host.ctx, "__bk_status_text")
+        assert((text.rect.y + text.rect.h - (874.0 - 83.0)).abs() < 0.01 && text.rect.h == 26.0 && prim_hit(t.host.ctx, "add").id == "")
+        assert(prim_at(t.host.ctx, Rect.new(0.0, text.rect.y, 40.0, 26.0)) == "__bk_strips_below")
+        // The keyboard takes its place
+        let _ = prim_draw(mut t, page, 100.0, 83.0, 336.0)
+        assert(prim_hit(t.host.ctx, "__bk_status_text").id == "" && prim_hit(t.host.ctx, "filter::0").id == "filter::0")
+        // Nothing of the insets it lent is left
+        assert(t.host.ctx.surface_insets.top == 100.0 && t.host.ctx.surface_insets.bottom == 83.0)
+    }
+}
+
+@tag("metal")
+test "primitives: on iOS the strips end where the cards do, and leave the page its room at the largest text" {
+    provide { BkHost, std.sys.Host } {
+        let t = prim_host(PLATFORM_IOS, 402.0, 874.0)
+        defer { window_destroy(t.host.win) }
+        let page = prim_page(PLATFORM_IOS, ["All", "Needs water"], 0u64)
+        for _ in 0..2u64 { let _ = prim_draw(mut t, page, 100.0, 83.0) }
+        let banner = prim_hit(t.host.ctx, "offline")
+        // The iPhone Duo has no margin after the cards, next to its bar
+        t.host.ctx.hit_regions.clear()
+        let strip = Rect.new(0.0, 100.0, 402.0, ui_top_strips_h(mut t.host.ctx, page, 402.0, 16.0, 0.0, false))
+        let _ = ui_draw_top_strips(mut t.rt, mut t.host.ctx, LAYER_GLASS_CHROME, strip, page, 16.0, 0.0, false)
+        let wide = prim_hit(t.host.ctx, "offline")
+        assert(wide.rect.x == 16.0 && wide.rect.x + wide.rect.w == 402.0)
+
+        t.host.ctx.dynamic_type_override = 3.12
+        for _ in 0..2u64 { let _ = prim_draw(mut t, page, 100.0, 83.0) }
+        let pill = prim_hit(t.host.ctx, "filter::0")
+        assert(prim_hit(t.host.ctx, "offline").rect.h > banner.rect.h && pill.rect.h > 44.0)
+        // They don't scroll away, so they mustn't cover the page
+        assert(pill.rect.y + pill.rect.h < 874.0 * 0.45 && prim_hit(t.host.ctx, "rows::r0").rect.y < 874.0 * 0.5)
+    }
+}
+
+@tag("metal")
+test "primitives: a list on iOS ends above the status bar" {
+    provide { BkHost, std.sys.Host } {
+        let t = prim_host(PLATFORM_IOS, 402.0, 874.0)
+        defer { window_destroy(t.host.win) }
+        let page = prim_page(PLATFORM_IOS, ["All"], 0u64)
+        let bare = page.clone()
+        bare.status_bar = .None
+        let _ = prim_draw(mut t, page, 100.0, 34.0)
+        let with_bar = if prim_scroll(t.host.ctx, ui_page_scroll_id(page)) is .Some(s) { s.content_h } else { 0.0 }
+        let _ = prim_draw(mut t, bare, 100.0, 34.0)
+        let without = if prim_scroll(t.host.ctx, ui_page_scroll_id(page)) is .Some(s) { s.content_h } else { 0.0 }
+        assert(without > 874.0 && (with_bar - without - 26.0).abs() < 0.01)
+    }
+}
+
+@tag("metal")
+test "primitives: a page's one canvas is as large as the strips leave it, on both platforms" {
+    provide { BkHost, std.sys.Host } {
+        for platform in [PLATFORM_IOS, PLATFORM_MACOS] {
+            let t = prim_host(platform, 402.0, 874.0)
+            defer { window_destroy(t.host.win) }
+            let app = App.new<PrimMsg>(prim_inputs(platform, ""))
+            app.page("map", "Map") { p =>
+                let at = 0u64
+                p.scope_bar("filter", ["Day", "Night"], mut at)
+                p.canvas("map", 0.0, "Map") { c => c.circle(60.0, 60.0, 20.0, .Blue) }
+                p.status_bar("12 km")
+            }
+            let page = app.plan.destinations[0].root_page.clone()
+            assert(ui_page_canvas(page) is .Some(_))
+            for _ in 0..3u64 { let _ = prim_draw(mut t, page, 100.0, 34.0) }
+            let map = Rect.zero()
+            for h in t.host.ctx.hit_regions { if h.id.contains("map") { map = h.rect } }
+            let (top, bottom) = if platform == PLATFORM_IOS { (100.0f32 + 48.0, 874.0f32 - 34.0 - 26.0) } else { (44.0f32, 874.0f32 - 24.0) }
+            assert((map.y - top).abs() < 0.6 && (map.y + map.h - bottom).abs() < 0.6)
+            if platform == PLATFORM_IOS { assert(t.host.ctx.surface_insets.top == 100.0 && t.host.ctx.surface_insets.bottom == 34.0) }
+        }
+    }
+}
+
+// --- Rows ---
+
+@tag("metal")
+test "primitives: chips take as many lines as they need, on both platforms" {
+    provide { BkHost, std.sys.Host } {
+        for platform in [PLATFORM_IOS, PLATFORM_MACOS] { for w in [402.0f32, 700.0] {
+            let t = prim_host(platform, w, 874.0)
+            defer { window_destroy(t.host.win) }
+            let mask = 4u64
+            let on = true
+            let app = App.new<PrimMsg>(prim_inputs(platform, ""))
+            let tags = ["Sun", "Half shade", "Shade", "Moist soil", "Dry soil", "Hardy", "Evergreen", "Climbs", "Edible"]
+            app.page("p", "P") { p => p.form { f => f.section("") { s => s.chips("tags", "Tags", tags, mut mask); s.switch("on", "Switch", mut on) } } }
+            let page = app.plan.destinations[0].root_page.clone()
+            for _ in 0..2u64 { assert(!prim_draw(mut t, page, 0.0, 0.0) || platform == PLATFORM_MACOS) }
+            let lines = 1u64
+            let before = prim_hit(t.host.ctx, "tags::0").rect
+            let right = before.x + before.w
+            let gap: f32 = if platform == PLATFORM_IOS { 0.0 } else { 8.0 }
+            for i in 1..tags.len() {
+                let h = prim_hit(t.host.ctx, "tags::${i}")
+                assert(h.role == AX_ROLE_BUTTON && h.selected == (i == 2u64) && prim_at(t.host.ctx, h.rect) == h.id)
+                if h.rect.y > before.y {
+                    // A finger's 44 points touch the next line's without covering them
+                    assert(h.rect.x == prim_hit(t.host.ctx, "tags::0").rect.x && h.rect.y >= before.y + before.h + gap - 0.01)
+                    lines = lines + 1u64
+                } else { assert(h.rect.x >= before.x + before.w + 7.0) }
+                before = h.rect
+                right = fmax_f32(right, h.rect.x + h.rect.w)
+            }
+            assert(lines >= if w < 500.0 { 2u64 } else { 1u64 } && right <= w)
+            // The next row begins below the last line
+            assert(prim_hit(t.host.ctx, "on").rect.y >= before.y + before.h - 4.0)
+        } }
+    }
+}
+
+@tag("metal")
+test "primitives: progress and banners stand still, and only an unknown amount turns" {
+    provide { BkHost, std.sys.Host } {
+        for platform in [PLATFORM_IOS, PLATFORM_MACOS] {
+            let t = prim_host(platform, 402.0, 900.0)
+            defer { window_destroy(t.host.win) }
+            for known in [true, false] {
+                let app = App.new<PrimMsg>(prim_inputs(platform, ""))
+                app.page("p", "P") { p =>
+                    p.banner_progress("up", "Uploading 12 photos", if known { 0.4 } else { -1.0 })
+                    p.form { f => f.section("Import") { s =>
+                        s.progress("bar", "Copying", if known { 0.999 } else { -1.0 })
+                        s.progress_ring("ring", "Storage", if known { 0.62 } else { -1.0 }, 56.0, .Green)
+                        s.progress_ex("done", "", 1.0, .Orange, false)
+                    } }
+                    p.status_bar_ex("Syncing") { s => s.progress(0.5) }
+                }
+                let page = app.plan.destinations[0].root_page.clone()
+                let _ = prim_draw(mut t, page, 100.0, 34.0)
+                let turning = prim_draw(mut t, page, 100.0, 34.0)
+                // The system turns its own spinners. Where a host has none they are drawn, frame by frame
+                let hosted = 0u64
+                for c in t.host.ctx.native_controls_pending { if c.kind == NCTL_KIND_SPINNER { hosted = hosted + 1u64 } }
+                assert(hosted == if known || !ctx_add_native_spinner(mut t.host.ctx, "probe", LAYER_BASE_CHROME, Rect.new(0.0, 0.0, 16.0, 16.0), "") { 0u64 } else { 3u64 })
+                assert(turning == (!known && hosted == 0u64))
+                let bar = prim_hit(t.host.ctx, "bar")
+                assert(bar.role == AX_ROLE_PROGRESS && bar.label == "Copying")
+                assert(prim_hit(t.host.ctx, "up").label == "Uploading 12 photos")
+                assert(prim_hit(t.host.ctx, "done").value_str.starts_with("100"))
+                if known {
+                    // Never done before it is done
+                    assert(bar.value_str.starts_with("99") && prim_hit(t.host.ctx, "ring").value_str.starts_with("62") && prim_hit(t.host.ctx, "up").value_str.starts_with("40"))
+                    let turned = 0u64
+                    for l in t.host.ctx.ui_layers { for q in l { if q.xform.z != 0.0 { turned = turned + 1u64 } } }
+                    assert(turned >= 20u64 && turned <= 96u64)
+                } else { assert(bar.value_str == "") }
+            }
+        }
+    }
+}
+
+@tag("metal")
+test "primitives: a ring is an arc of overlapping pieces from the top clockwise, and one shape when it is full" {
+    provide { BkHost, std.sys.Host } {
+        let t = prim_host(PLATFORM_MACOS, 200.0, 200.0)
+        defer { window_destroy(t.host.win) }
+        let l = LAYER_BASE_CHROME.to_u64()
+        for v in [0.0f32, 0.01, 0.25, 0.5, 0.99, 1.0] {
+            ctx_begin_frame_at(mut t.host.ctx, t.host.win.handle, 200.0, 200.0, 1.0, true, 0.0, t.host.win.prefs)
+            let first = t.host.ctx.ui_layers[l].len()
+            ui_draw_progress_ring(mut t.host.ctx, LAYER_BASE_CHROME, Rect.new(50.0, 50.0, 100.0, 100.0), v, Color.black(1.0))
+            let n = t.host.ctx.ui_layers[l].len() - first
+            if v == 0.0 { assert(n == 1u64); continue }
+            if v == 1.0 { assert(n == 2u64); continue }
+            assert(n >= 4u64 && n <= 1u64 + 96u64 + 2u64)
+            // Every piece lies on the circle, up to the angle that is done
+            let far: f32 = 0.0
+            for i in first + 1u64..first + n - 2u64 {
+                let q = t.host.ctx.ui_layers[l][i]
+                let (x, y) = (q.xform.x - 100.0, q.xform.y - 100.0)
+                assert(((x * x + y * y).sqrt() - 47.0).abs() < 0.1)
+                let turn = x.atan2(-y)
+                if turn < 0.0 { turn = turn + 6.2831853 }
+                far = fmax_f32(far, turn)
+            }
+            assert(far <= 6.2831853 * v && far >= 6.2831853 * v - 0.2)
+        }
+    }
+}
+
+@tag("metal")
+test "primitives: every banner can be read, in light and dark and with more contrast" {
+    provide { BkHost, std.sys.Host } {
+        let t = prim_host(PLATFORM_MACOS, 400.0, 300.0)
+        defer { window_destroy(t.host.win) }
+        for light in [true, false] { for hc in [0u32, 1u32] {
+            t.host.win.prefs.increase_contrast = hc
+            ctx_begin_frame_at(mut t.host.ctx, t.host.win.handle, 400.0, 300.0, 2.0, light, 0.0, t.host.win.prefs)
+            let sys = ctx_system_colors(mut t.host.ctx)
+            for back in [t.host.ctx.palette.canvas_bg, ios_grouped_bg(light)] { for kind in [UiBannerKind.Info, .Warning, .Error, .Offline, .Syncing] {
+                let (fill, ink, act, soft) = ui_banner_colors(t.host.ctx, kind, sys, back)
+                assert(fill.a == 1.0)
+                assert(color_contrast_ratio(color_over(t.host.ctx.palette.text_primary, fill), fill) >= 7.0)
+                assert(color_contrast_ratio(soft, fill) >= 4.4)
+                assert(color_contrast_ratio(ink, fill) >= if hc == 1u32 { 4.4 } else { 2.9 })
+                assert(color_contrast_ratio(act, fill) >= if hc == 1u32 { 6.9 } else { 4.4 })
+            } }
+        } }
+    }
+}
+
+// --- Pictures ---
+
+priv fn prim_grid(platform: u32, url: str, hash: str) -> UiPagePlan {
+    let app = App.new<PrimMsg>(prim_inputs(platform, ""))
+    app.page("albums", "Albums") { p => p.grid("covers", 1u64, 140.0) { g =>
+        g.id("a")
+        g.title("Blue")
+        g.remote_image(url, hash)
+    } }
+    app.plan.destinations[0].root_page.clone()
+}
+
+/// Opacity of the pictures that are drawn, bottom one first.
+priv fn prim_pictures(ctx: RenderContext) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for l in ctx.card_layers { for c in l { out.push(c.params0.w) } }
+    out
+}
+
+@tag("metal")
+test "primitives: a tile shows its preview, and the picture comes in over it and then rests" {
+    provide { BkHost, std.sys.Host } {
+        for platform in [PLATFORM_IOS, PLATFORM_MACOS] { for calm in [0u32, 1u32] {
+            let t = prim_host(platform, 402.0, 700.0)
+            defer { window_destroy(t.host.win) }
+            t.host.win.prefs.reduce_motion = calm
+            let page = prim_grid(platform, "/nowhere/cover.png", THUMB_OFFICIAL)
+            let item = page.grids[0].items[0].clone()
+            assert(item.image_path == "/nowhere/cover.png" && item.remote_url == "/nowhere/cover.png" && item.thumbhash == THUMB_OFFICIAL)
+            let _ = prim_draw(mut t, page)
+            let _ = prim_draw(mut t, page)
+            assert(!prim_draw(mut t, page))
+            assert(t.rt.strips.fades.len() == 1u64 && t.host.ctx.thumbs.len() == 1u64 && t.host.ctx.thumbs[0].tex_id != 0u32)
+            let still = prim_pictures(t.host.ctx)
+            assert(still.len() == 1u64)
+            // It has loaded
+            let i = 0u64
+            while i < t.rt.photo_cache.len() && t.rt.photo_cache[i].path != "/nowhere/cover.png" { i = i + 1u64 }
+            t.rt.photo_cache[i].status = 1u32
+            t.rt.photo_cache[i].tex_id = 9u32
+            t.rt.photo_cache[i].tex_w = 400.0
+            t.rt.photo_cache[i].tex_h = 400.0
+            let frames = 0u64
+            let last: f32 = -1.0
+            while frames < 60u64 {
+                let more = prim_draw(mut t, page)
+                frames = frames + 1u64
+                let shown = prim_pictures(t.host.ctx)
+                if !more { assert(shown.len() == 1u64 && shown[0] == 1.0); break }
+                // The preview is under it all the while. At first there is nothing of the picture itself
+                assert(shown[0] == 1.0 && shown.len() <= 2u64)
+                if shown.len() == 2u64 { assert(shown[1] > last); last = shown[1] }
+            }
+            // 160 ms at 60 frames, or none of it with Reduce Motion
+            if calm == 1u32 { assert(frames == 1u64) } else { assert(frames >= 9u64 && frames <= 12u64) }
+            assert(t.rt.strips.fades.len() == 0u64)
+            for _ in 0..3u64 { assert(!prim_draw(mut t, page) && prim_pictures(t.host.ctx).len() == 1u64) }
+        } }
+    }
+}
+
+@tag("metal")
+test "primitives: a picture without a preview, or with one that can't be read, is there at once" {
+    provide { BkHost, std.sys.Host } {
+        for hash in ["", "junk"] {
+            let t = prim_host(PLATFORM_MACOS, 402.0, 700.0)
+            defer { window_destroy(t.host.win) }
+            let page = prim_grid(PLATFORM_MACOS, "/nowhere/cover.png", hash)
+            let _ = prim_draw(mut t, page)
+            assert(t.rt.strips.fades.len() == 0u64 && prim_pictures(t.host.ctx).len() == 0u64)
+            for i in 0..t.rt.photo_cache.len() {
+                t.rt.photo_cache[i].status = 1u32
+                t.rt.photo_cache[i].tex_id = 9u32
+                t.rt.photo_cache[i].tex_w = 400.0
+                t.rt.photo_cache[i].tex_h = 400.0
+            }
+            assert(!prim_draw(mut t, page))
+            let shown = prim_pictures(t.host.ctx)
+            assert(shown.len() == 1u64 && shown[0] == 1.0)
+        }
+    }
+}
+
+test "primitives: a small picture isn't stretched while a large one loads, unless it is all there is" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Pics", "dev.bloodkit.pics")
+        // A 64 pixel picture of a row, and a page that wants the same one at 1024
+        assert(ui_load_photo_info(mut rt, 0u64, "/nowhere/a.png", 64u32).0 == 0u32)
+        ui_picture_loaded(mut rt, 0u64, picture_reply(rt.photo_cache[0].req_id, 7u32))
+        rt.photo_cache[0].tex_w = 64.0
+        rt.photo_cache[0].tex_h = 64.0
+        assert(ui_load_photo_info(mut rt, 0u64, "/nowhere/a.png", 64u32).0 == 7u32)
+        assert(ui_load_photo_info(mut rt, 0u64, "/nowhere/a.png", 1024u32).0 == 0u32)
+        // One bucket more is close enough
+        assert(ui_load_photo_info(mut rt, 0u64, "/nowhere/a.png", 128u32).0 == 7u32)
+        // A file that has no more than 40 pixels
+        assert(ui_load_photo_info(mut rt, 0u64, "/nowhere/b.png", 64u32).0 == 0u32)
+        let b = rt.photo_cache.len() - 1u64
+        ui_picture_loaded(mut rt, 0u64, picture_reply(rt.photo_cache[b].req_id, 8u32))
+        rt.photo_cache[b].tex_w = 40.0
+        rt.photo_cache[b].tex_h = 30.0
+        assert(ui_load_photo_info(mut rt, 0u64, "/nowhere/b.png", 1024u32).0 == 8u32)
+        // Both sides count where both are asked for
+        assert(ui_photo_box((512u32 << 16u32) | 256u32) == (512.0f32, 256.0f32) && ui_photo_box(300u32) == (300.0f32, 0.0f32))
+    }
+}

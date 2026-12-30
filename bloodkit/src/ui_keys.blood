@@ -4,7 +4,8 @@
 /// `UiWindowRuntime.key_list` names the list that gets the keys while the page has them. A sheet is a window of its own, with
 /// a keyboard of its own. The rules are `NSTableView`'s:
 /// Up and Down go on from the row picked last, Shift adds rows or takes them back, Option goes to the first or last row,
-/// letters go to the next row that begins with them, and Page Up, Page Down, Home and End only scroll.
+/// letters go to the next row that begins with them, and Page Up, Page Down, Home and End only scroll. In an outline Left and
+/// Right close and open rows, as in an `NSOutlineView`.
 namespace bloodkit
 
 /// The row the arrow keys go on from in a list (`lead`), counted over all sections. The index is a guess that saves a search:
@@ -41,7 +42,26 @@ pub struct UiKeyRow {
     pub can_select: bool
     /// It begins with what was typed
     pub matches: bool
+    /// Its place in an outline
+    pub depth: u32 = 0u32
+    pub has_children: bool = false
+    pub expanded: bool = false
 }
+
+priv fn ui_key_row(index: i64, plan: UiRowPlan, matches: bool) -> UiKeyRow {
+    UiKeyRow { index, id: plan.id.clone(), can_select: plan.can_select, matches, depth: plan.depth, has_children: plan.has_children, expanded: plan.expanded }
+}
+
+/// Left and Right in an outline, step by step (`ui_key_fold`): looking for the row they are at, having it built again for its
+/// message, looking for the row to go to, going there, and done.
+priv const UI_FOLD_FIND: u32 = 0u32
+priv const UI_FOLD_TOGGLE: u32 = 1u32
+priv const UI_FOLD_SEEK: u32 = 2u32
+priv const UI_FOLD_GO: u32 = 3u32
+priv const UI_FOLD_DONE: u32 = 4u32
+
+priv const KEYCODE_LEFT: u32 = 123u32
+priv const KEYCODE_RIGHT: u32 = 124u32
 
 /// What an arrow key does in one list, worked out while the list's rows are declared.
 pub struct UiKeyWork {
@@ -75,6 +95,12 @@ pub struct UiKeyWork {
     pub for_top: bool
     /// Several selected rows, to find the first of them
     pub picked: Set<str>
+    /// In an outline: what Left or Right is at (`UI_FOLD_*`), the row it looks at, how deep the one it began at is, and
+    /// whether that one is to open or close
+    pub fold: u32 = 0u32
+    pub fold_at: i64 = -1i64
+    pub fold_depth: u32 = 0u32
+    pub folds: bool = false
 }
 
 pub fn UiKeyWork.none() -> UiKeyWork {
@@ -89,6 +115,11 @@ pub fn UiKeyWork.none() -> UiKeyWork {
 /// Whether this frame has an arrow key for this list.
 pub fn ui_collection_has_key<Msg>(c: Collection<Msg>) -> bool {
     c.inputs.key_move != 0i64 && !c.inputs.consumed && c.inputs.platform == PLATFORM_MACOS && c.inputs.key_list == c.plan.id
+}
+
+/// Whether this frame has Left or Right for this outline.
+priv fn ui_collection_has_fold<Msg>(c: Collection<Msg>) -> bool {
+    c.plan.is_outline && c.inputs.key_horiz != 0i32 && c.inputs.key_move == 0i64 && !c.inputs.consumed && c.inputs.platform == PLATFORM_MACOS && c.inputs.key_list == c.plan.id
 }
 
 /// Whether something was typed in this frame to find a row of this list.
@@ -135,7 +166,7 @@ priv fn ui_key_known<Msg>(c: Collection<Msg>, sec: UiSectionListPlan, base: i64,
     let r = i - sec.first_visible.to_i64()
     if r >= 0i64 && r < sec.rows.len().to_i64() {
         let u = r.to_u64()
-        return .Some(UiKeyRow { index: base + i, id: sec.rows[u].id.clone(), can_select: sec.rows[u].can_select, matches: ui_key_matches(c, sec.rows[u]) })
+        return .Some(ui_key_row(base + i, sec.rows[u], ui_key_matches(c, sec.rows[u])))
     }
     let .Some(b) = c.key.built.clone() else { return .None }
     if b.index == base + i { .Some(move b) } else { .None }
@@ -207,6 +238,7 @@ priv fn ui_key_lead<Msg>(c: Collection<Msg>, sec: UiSectionListPlan) -> str {
 priv fn ui_key_next<Msg>(mut c: Collection<Msg>, sec: UiSectionListPlan) -> i64 {
     if sec.total_count == 0u64 { return -1i64 }
     if ui_collection_has_find(c) { return ui_key_type(mut c, sec) }
+    if ui_collection_has_fold(c) { return ui_key_fold(mut c, sec) }
     if !ui_collection_has_key(c) { return -1i64 }
     let base = ui_collection_rows_before(c)
     let n = sec.total_count.to_i64()
@@ -269,6 +301,55 @@ priv fn ui_key_next<Msg>(mut c: Collection<Msg>, sec: UiSectionListPlan) -> i64 
     if from < 0i64 { return if c.key.to == base + want { -1i64 } else { ui_key_go(mut c, sec, base, want) } }
     if c.key.to >= 0i64 { return -1i64 }
     ui_key_go(mut c, sec, base, want)
+}
+
+/// Left and Right in an outline, as in an `NSOutlineView`. Right opens a closed row, and goes from an open one to the first
+/// row in it. Left closes an open row, and goes from any other to the one it is under. An outline has one section.
+priv fn ui_key_fold<Msg>(mut c: Collection<Msg>, sec: UiSectionListPlan) -> i64 {
+    let base = ui_collection_rows_before(c)
+    let right = c.inputs.key_horiz > 0i32
+    if c.key.fold == UI_FOLD_FIND {
+        let lead_id = ui_key_lead(c, sec)
+        let guess = if lead_id == c.inputs.key_place.lead_id { c.inputs.key_place.lead } else { -1i64 }
+        let at = -1i64
+        if lead_id.len() > 0u64 {
+            match ui_key_find(mut c, sec, base, lead_id, guess - base) {
+                .Build(i) => return i,
+                .At(i) => at = i,
+                .Missing => {}
+            }
+        }
+        c.key.fold = UI_FOLD_DONE
+        let .Some(r) = ui_key_known(c, sec, base, at) else { return -1i64 }
+        c.key.from = base + at
+        c.key.from_id = lead_id
+        c.key.fold_depth = r.depth
+        if r.has_children && r.expanded != right {
+            c.key.fold = UI_FOLD_TOGGLE
+            return at // for what its `on_toggle` says
+        }
+        if right && !r.has_children { return -1i64 }
+        c.key.fold = UI_FOLD_SEEK
+        c.key.fold_at = if right { at + 1i64 } else { at - 1i64 }
+    }
+    if c.key.fold == UI_FOLD_TOGGLE {
+        c.key.fold = UI_FOLD_DONE
+        c.key.folds = true
+        return -1i64
+    }
+    while c.key.fold == UI_FOLD_SEEK {
+        if c.key.fold_at < 0i64 || c.key.fold_at >= sec.total_count.to_i64() { c.key.fold = UI_FOLD_DONE; break }
+        let .Some(r) = ui_key_known(c, sec, base, c.key.fold_at) else { return c.key.fold_at }
+        if if right { r.depth > c.key.fold_depth } else { r.depth < c.key.fold_depth } { c.key.fold = UI_FOLD_GO }
+        else if right { c.key.fold = UI_FOLD_DONE } // open, with nothing in it
+        else { c.key.fold_at = c.key.fold_at - 1i64 }
+    }
+    if c.key.fold == UI_FOLD_GO {
+        let i = ui_key_go(mut c, sec, base, c.key.fold_at)
+        if i < 0i64 { c.key.fold = UI_FOLD_DONE }
+        return i
+    }
+    -1i64
 }
 
 /// Shift with Up, when the row it goes on from is in a section further down: notes the end of this one, from `lowest` on.
@@ -412,8 +493,9 @@ priv fn ui_key_round<Msg>(mut c: Collection<Msg>) {
 /// Starts a row that only the keys look at.
 priv fn ui_key_begin_row<Msg>(c: Collection<Msg>, sec_id: str, i: i64) -> Row<Msg> {
     let r = ui_collection_begin_row(c, sec_id, i.to_u64())
-    r.inputs.key_pick = !c.bound_sel_active
-    r.inputs.clicked_id = ""
+    let folds = c.key.fold == UI_FOLD_TOGGLE
+    r.inputs.key_pick = !c.bound_sel_active && !folds
+    r.inputs.clicked_id = if folds { UI_OUTLINE_KEY } else { "" }
     r.inputs.double_clicked_id = ""
     r.inputs.swipe_row_hash = 0u32
     r.inputs.swipe_action_hash = 0u32
@@ -422,7 +504,7 @@ priv fn ui_key_begin_row<Msg>(c: Collection<Msg>, sec_id: str, i: i64) -> Row<Ms
 }
 
 priv fn ui_key_end_row<Msg>(mut c: Collection<Msg>, i: i64, move r: Row<Msg>) {
-    c.key.built = .Some(UiKeyRow { index: ui_collection_rows_before(c) + i, id: r.plan.id.clone(), can_select: r.plan.can_select, matches: ui_key_matches(c, r.plan) })
+    c.key.built = .Some(ui_key_row(ui_collection_rows_before(c) + i, r.plan, ui_key_matches(c, r.plan)))
     if c.key.for_top {
         c.key_top_msgs = Vec.new()
         for m in move r.emitted { c.key_top_msgs.push(move m) }
@@ -512,6 +594,11 @@ pub fn ui_key_finish<Msg>(mut c: Collection<Msg>) -> bool {
         c.plan.key_scrolls = true
         return !bound
     }
+    if c.key.folds {
+        // It opens or closes, and the keys stay at it
+        c.plan.key_place = UiKeyPlace { list: c.plan.id.clone(), lead: c.key.from, lead_id: c.key.from_id.clone(), anchor_id }
+        return true
+    }
     if c.clicked_row >= 0i64 {
         let was = c.inputs.key_place.clone()
         if bound && (c.click_mods & MOD_CMD) != 0u32 && !ui_key_picked(c, c.clicked_row_id) {
@@ -564,6 +651,8 @@ pub struct UiKeyList {
     pub is_grid: bool
     /// The page it scrolls with
     pub scroll: str
+    /// Left and Right open and close its rows
+    pub is_outline: bool = false
 }
 
 /// Whether a list has the keyboard: its selected rows are then drawn in the accent colour, and otherwise in grey.
@@ -580,6 +669,11 @@ pub fn ui_keys_note_list(mut rt: UiWindowRuntime, id: str, body: Rect) {
 /// Whether the keys are for a grid, which has arrow keys of its own (`ui_grid_arrow`) and finds nothing by its letters.
 priv fn ui_keys_in_grid(rt: UiWindowRuntime) -> bool {
     for i in 0..rt.key_lists.len() { if rt.key_lists[i].id == rt.key_list { return rt.key_lists[i].is_grid } }
+    false
+}
+
+priv fn ui_keys_in_outline(rt: UiWindowRuntime) -> bool {
+    for i in 0..rt.key_lists.len() { if rt.key_lists[i].id == rt.key_list { return rt.key_lists[i].is_outline } }
     false
 }
 
@@ -680,6 +774,15 @@ pub fn ui_keys_event(mut rt: UiWindowRuntime, mut app: AppController, mut inp: U
             inp.key_move = inp.key_move + step
         }
         inp.key_extend = (ev.mods & MOD_SHIFT) != 0u32
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return true
+    }
+    if (ev.a == KEYCODE_LEFT || ev.a == KEYCODE_RIGHT) && (ev.mods & (MOD_CMD | MOD_CTRL)) == 0u32 && ui_keys_in_outline(rt) {
+        rt.typed = ""
+        inp.key_find = ""
+        // The arrow that points into the tree opens, whichever way the window reads
+        inp.key_horiz = if (ev.a == KEYCODE_RIGHT) != ctx_is_rtl(app.ctx) { 1i32 } else { -1i32 }
         app.needs_redraw = true
         app.idle_seconds = 0.0
         return true
@@ -918,7 +1021,7 @@ pub fn ui_keys_inputs(rt: UiWindowRuntime, mut inp: UiFrameInputs) {
     }
     if !rt.page_has_keys { inp.select_all_pressed = false }
     inp.key_list = rt.key_list.clone()
-    if inp.key_move == 0i64 && inp.key_find.len() == 0u64 && inp.clicked_id.len() == 0u64 && !inp.select_all_pressed { return }
+    if inp.key_move == 0i64 && inp.key_horiz == 0i32 && inp.key_find.len() == 0u64 && inp.clicked_id.len() == 0u64 && !inp.select_all_pressed { return }
     for i in 0..rt.key_places.len() {
         if rt.key_places[i].list == rt.key_list { inp.key_place = rt.key_places[i].clone() }
     }
@@ -931,7 +1034,7 @@ pub fn ui_keys_settle(mut rt: UiWindowRuntime, mut ctx: RenderContext, plan: UiP
         rt.chrome.lasso.picks = 0u32
         if !rt.chrome.lasso.on { rt.chrome.lasso = UiLasso.none() }
     }
-    if inp.key_place.picks == 0u32 && inp.key_move == 0i64 && inp.key_find.len() == 0u64 && inp.clicked_id.len() == 0u64 && !inp.select_all_pressed { return false }
+    if inp.key_place.picks == 0u32 && inp.key_move == 0i64 && inp.key_horiz == 0i32 && inp.key_find.len() == 0u64 && inp.clicked_id.len() == 0u64 && !inp.select_all_pressed { return false }
     let di = ui_find_active_dest(plan, true)
     if di < 0i64 { return false }
     let dest = plan.destinations[di.to_u64()]
@@ -970,7 +1073,7 @@ priv fn ui_keys_settle_page(mut rt: UiWindowRuntime, mut ctx: RenderContext, pag
 /// Notes the lists and grids of a page from the top down, which is the order Tab goes in.
 priv fn ui_keys_note_page(mut rt: UiWindowRuntime, page: UiPagePlan) {
     for b in page.blocks {
-        if b.kind == UI_BLOCK_COLLECTION { rt.key_lists.push(UiKeyList { id: page.collections[b.first].id.clone(), body: Rect.zero(), is_grid: false, scroll: ui_page_scroll_id(page) }) }
+        if b.kind == UI_BLOCK_COLLECTION { rt.key_lists.push(UiKeyList { id: page.collections[b.first].id.clone(), body: Rect.zero(), is_grid: false, scroll: ui_page_scroll_id(page), is_outline: page.collections[b.first].is_outline }) }
         if b.kind == UI_BLOCK_GRID { rt.key_lists.push(UiKeyList { id: page.grids[b.first].id.clone(), body: Rect.zero(), is_grid: true, scroll: ui_page_scroll_id(page) }) }
     }
 }

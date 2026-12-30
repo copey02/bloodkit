@@ -1,0 +1,902 @@
+namespace bloodkit
+
+// --- The Settings window, and what a Mac window says about itself ---
+//
+// `App.settings_window` with its panes, the form a Settings window has, the proxy icon and the dot of a document, window
+// tabs, a toolbar people can change, and the items that BloodKit adds to the View menu.
+
+/// `Show Sidebar`, `Show Inspector` and `Customize Toolbar…` in the View menu (`ui_mac_append_view_items`).
+priv const UI_MENU_TOGGLE_SIDEBAR: u32   = 0x41000006u32
+priv const UI_MENU_TOGGLE_INSPECTOR: u32 = 0x41000007u32
+priv const UI_MENU_CUSTOMIZE_TOOLBAR: u32 = 0x41000008u32
+
+/// How big a Settings pane is that doesn't say.
+priv const UI_SETTINGS_W: f32 = 500.0
+priv const UI_SETTINGS_H: f32 = 360.0
+
+/// What a window remembers for this file from one frame to the next.
+priv struct UiMacSettingsRt {
+    /// The Settings pane that was drawn last, -1 before the first one
+    pane: i64 = -1i64
+    /// The size the Settings window was asked to take last
+    pane_size: Size = Size { w: 0.0, h: 0.0 }
+    /// What AppKit was told about the window last
+    document: str = ""
+    edited: bool = false
+    tabs: bool = false
+    /// `ui_mac_view_items_sig` of the menu bar that is up
+    view_sig: u32 = 0u32
+}
+
+pub fn ui_app_begin_settings<Msg>(mut app: App<Msg>, title: str) -> Page<Msg> {
+    let p: Page<Msg> = ui_page_in_pane(app.inputs.clone(), "s", "__bk_settings", title)
+    std.mem.swap(mut p.rich, mut app.rich)
+    p
+}
+
+pub fn ui_app_end_settings<Msg>(mut app: App<Msg>, title: str, width: f32, height: f32, move p: Page<Msg>) {
+    std.mem.swap(mut app.rich, mut p.rich)
+    if p.binding_changed { app.binding_changed = true }
+    for m in move p.emitted { app.emitted.push(move m) }
+    ui_app_moves_first(mut app, move p.move_msgs)
+    app.plan.settings = UiSettingsPlan {
+        enabled: true,
+        title: title.clone(),
+        width,
+        height,
+        page: move p.plan,
+    }
+}
+
+@inline
+pub fn App.settings_window<Msg>(
+    mut app: App<Msg>,
+    title: str,
+    width: f32,
+    height: f32,
+    body: (mut Page<Msg>) -> () from { body }
+) {
+    let p = ui_app_begin_settings(mut app, title)
+    body(mut p)
+    ui_app_end_settings(mut app, title, width, height, move p)
+}
+
+/// The tabs of a Settings window (`app.settings_panes`).
+pub struct SettingsWindowScope<Msg> {
+    pub inputs: UiFrameInputs
+    pub panes: Vec<UiSettingsPanePlan>
+    /// The open one
+    pub selected: u64
+    pub page: Option<UiPagePlan>
+    pub emitted: Vec<Msg>
+    pub move_msgs: Vec<Msg>
+    pub binding_changed: bool
+    pub rich: UiRichCache = UiRichCache {}
+}
+
+pub fn ui_app_begin_panes<Msg>(mut app: App<Msg>, mut selected: u64) -> SettingsWindowScope<Msg> {
+    let clicked = app.inputs.settings_pane_clicked
+    if !app.inputs.consumed && clicked >= 0i64 && clicked.to_u64() != selected {
+        selected = clicked.to_u64()
+        app.binding_changed = true
+    }
+    let s = SettingsWindowScope<Msg> {
+        inputs: app.inputs.clone(), panes: Vec.new(), selected, page: .None,
+        emitted: Vec.new(), move_msgs: Vec.new(), binding_changed: false,
+    }
+    std.mem.swap(mut s.rich, mut app.rich)
+    s
+}
+
+pub fn ui_app_end_panes<Msg>(mut app: App<Msg>, title: str, mut selected: u64, move s: SettingsWindowScope<Msg>) {
+    std.mem.swap(mut app.rich, mut s.rich)
+    if s.binding_changed { app.binding_changed = true }
+    for m in move s.emitted { app.emitted.push(move m) }
+    ui_app_moves_first(mut app, move s.move_msgs)
+    let n = s.panes.len()
+    if n == 0u64 { return }
+    // An app that remembers the last of its panes can have fewer of them today
+    if selected >= n {
+        selected = n - 1u64
+        app.binding_changed = true
+    }
+    let open = s.panes[selected].clone()
+    let page = if s.page is .Some(p) { p.clone() } else { UiPagePlan.new("__bk_settings/${open.id}", open.title) }
+    app.plan.settings = UiSettingsPlan {
+        enabled: true,
+        title: if open.title.len() > 0u64 { open.title } else { title.clone() },
+        width: if open.width > 0.0 { open.width } else { UI_SETTINGS_W },
+        height: if open.height > 0.0 { open.height } else { UI_SETTINGS_H },
+        page: move page,
+    }
+    app.plan.has_settings_panes = true
+    app.plan.settings_panes = move s.panes
+    app.plan.settings_pane_idx = selected
+}
+
+/// A Settings window (`Cmd+,`) with more than one pane, as in Apple's own apps: a toolbar with an icon and a name for each. The
+/// window takes the size of the pane that is open, and its title. `selected` is the index of that pane.
+///
+/// ```blood
+/// app.settings_panes("Settings", mut win.settings_pane) { s =>
+///     s.pane("general", "General", "gearshape", 500.0, 0.0) { p => draw_general(mut p, mut data) }
+///     s.pane("account", "Account", "person.crop.circle", 500.0, 320.0) { p => draw_account(mut p, mut data) }
+/// }
+/// ```
+///
+/// The Settings window has a `Win` of its own, which goes when it is closed. To open it where it was, keep the index in `Data`:
+/// `let pane = data.pane` before this, `mut pane` in it, and `data.pane = pane` after it.
+@inline
+pub fn App.settings_panes<Msg>(
+    mut app: App<Msg>,
+    title: str,
+    mut selected: u64,
+    body: (mut SettingsWindowScope<Msg>) -> () from { body }
+) {
+    let s = ui_app_begin_panes(mut app, mut selected)
+    body(mut s)
+    ui_app_end_panes(mut app, title, mut selected, move s)
+}
+
+/// Notes a pane, and gives whether it is the open one.
+pub fn ui_settings_add_pane<Msg>(mut s: SettingsWindowScope<Msg>, id: str, title: str, symbol: str, width: f32, height: f32) -> bool {
+    s.panes.push(UiSettingsPanePlan { id: id.clone(), title: title.clone(), symbol: symbol.clone(), width, height })
+    s.panes.len() == s.selected + 1u64
+}
+
+pub fn ui_settings_begin_pane<Msg>(mut s: SettingsWindowScope<Msg>, id: str, title: str) -> Page<Msg> {
+    // Each has a key of its own, so two of them can use an id for a control twice
+    let p: Page<Msg> = ui_page_in_pane(s.inputs.clone(), "s/${id}", "__bk_settings/${id}", title)
+    std.mem.swap(mut p.rich, mut s.rich)
+    p
+}
+
+pub fn ui_settings_end_pane<Msg>(mut s: SettingsWindowScope<Msg>, move p: Page<Msg>) {
+    std.mem.swap(mut s.rich, mut p.rich)
+    if p.binding_changed { s.binding_changed = true }
+    s.emitted = move p.emitted
+    s.move_msgs = move p.move_msgs
+    s.page = .Some(move p.plan)
+}
+
+/// One pane of `app.settings_panes`. `body` runs only while it is the open one. With a `width` of 0 it is 500 points wide, and
+/// with a `height` of 0 as high as its form.
+@inline
+pub fn SettingsWindowScope.pane<Msg>(
+    mut s: SettingsWindowScope<Msg>,
+    id: str,
+    title: str,
+    symbol: str,
+    width: f32,
+    height: f32,
+    body: (mut Page<Msg>) -> () from { body }
+) {
+    if ui_settings_add_pane(mut s, id, title, symbol, width, height) {
+        let p = ui_settings_begin_pane(mut s, id, title)
+        body(mut p)
+        ui_settings_end_pane(mut s, move p)
+    }
+}
+
+// --- What the app says about its windows ---
+
+/// Mac: the file this window shows, for the icon beside its title, which can be dragged and lists the folders it is in with a
+/// Cmd-click. `edited` puts a dot in the window's close button while there are changes that aren't saved.
+pub fn App.document<Msg>(mut app: App<Msg>, path: str, edited: bool) {
+    app.plan.document_path = path.clone()
+    app.plan.document_edited = edited
+}
+
+/// Mac: lets the app's windows be tabs of one window, with New Tab in the File menu and AppKit's own items for tabs in the
+/// Window menu. What Cmd+N opens is up to the person's System Settings.
+pub fn App.window_tabs<Msg>(mut app: App<Msg>, enabled: bool) {
+    app.plan.window_tabs = enabled
+}
+
+/// Mac: lets people add, remove and move the buttons of the toolbar, with Customize Toolbar… in the View menu. Each page keeps
+/// what they made of it, so give its buttons ids that stay the same.
+pub fn App.toolbar_customizable<Msg>(mut app: App<Msg>, enabled: bool) {
+    app.plan.toolbar_customizable = enabled
+}
+
+/// Mac: the line below the window's title, on every page. It takes the place of `p.subtitle` and `app.subtitle`.
+pub fn App.window_subtitle<Msg>(mut app: App<Msg>, text: str) {
+    app.plan.window_subtitle = text.clone()
+}
+
+/// Takes the place of the item above it while Option is held, as Close All does with Close. Without a `key` of its own it has
+/// that item's, with Option.
+pub fn MenuBarScope.alternate_item<Msg>(mut m: MenuBarScope<Msg>, title: str, key: str, mods: u32, enabled: bool, move msg: Msg) {
+    m.item_ex(title, "", key, mods, enabled, false, move msg)
+    m.items[m.items.len() - 1u64].is_alternate = true
+}
+
+/// `Sheet.confirm` for what can't be undone, such as Delete: the button is red.
+pub fn Sheet.confirm_destructive<Msg>(mut sh: Sheet<Msg>, symbol: str, enabled: bool, move msg: Msg) {
+    sh.confirm(symbol, enabled, move msg)
+    sh.plan.confirm_destructive = true
+}
+
+// --- The Settings window ---
+
+/// The size of the open pane. One that doesn't say how high it is gets as high as its form.
+priv fn ui_mac_settings_wants(mut ctx: RenderContext, plan: UiPlan) -> Size needs { BkHost } {
+    let page = plan.settings.page
+    let w = plan.settings.width
+    if plan.settings_panes[plan.settings_pane_idx].height > 0.0 || !ui_mac_goes_under_bar(page) || ui_page_hero_height(PLATFORM_MACOS, page) > 0.0 {
+        return Size.new(w, plan.settings.height)
+    }
+    Size.new(w, ui_mac_settings_form_size(mut ctx, page.form_sections.view_of(), w).h.ceil())
+}
+
+priv fn ui_mac_settings_sync_toolbar(win: Window, plan: UiPlan) needs { BkHost } {
+    let strings = ""
+    let items: Vec<SettingsPaneItemC> = Vec.with_capacity(plan.settings_panes.len())
+    for p in plan.settings_panes {
+        let id_off = strings.len().to_u32()
+        strings.push(p.id)
+        let title_off = strings.len().to_u32()
+        strings.push(p.title)
+        let symbol_off = strings.len().to_u32()
+        strings.push(p.symbol)
+        items.push(SettingsPaneItemC {
+            id_off, id_len: p.id.len().to_u32(),
+            title_off, title_len: p.title.len().to_u32(),
+            symbol_off, symbol_len: p.symbol.len().to_u32(),
+        })
+    }
+    let sb = std.bytes.of_str(strings)
+    BkHost.settings_toolbar_sync(win.handle, items.view_of(), plan.settings_pane_idx.to_u32(), sb.view_of())
+}
+
+/// Draws the page of the Settings window in `area`, and shows its panes in the window's toolbar if it has any. `true` while
+/// something in it moves.
+priv fn ui_mac_settings_draw(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: Window, plan: UiPlan, area: Rect) -> bool needs { BkHost } {
+    let page = plan.settings.page
+    let area = area
+    if plan.has_settings_panes {
+        ui_mac_settings_sync_toolbar(win, plan)
+        let want = ui_mac_settings_wants(mut ctx, plan)
+        let idx = plan.settings_pane_idx.to_i64()
+        let had = rt.mac_settings.pane
+        // Only when it changes: asking again would start the window's motion over in every frame of it
+        if had != idx || want.w != rt.mac_settings.pane_size.w || want.h != rt.mac_settings.pane_size.h {
+            rt.mac_settings.pane = idx
+            rt.mac_settings.pane_size = want
+            let moves = had >= 0i64 && had != idx && ctx.prefs.reduce_motion == 0u32
+            window_settings_resize(win, want.w, want.h, moves)
+            if !moves {
+                // The window has its new size and its toolbar now, and the frame was begun with the old ones
+                let now = win
+                window_sync_size(mut now)
+                ctx.viewport = Size.new(now.width_pt, now.height_pt)
+                ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, now.width_pt, now.height_pt), ctx.palette.canvas_bg, 0.0, 0.0, Color.clear())
+                let top = if ui_mac_goes_under_bar(page) { 0.0 } else { host_safe_area_insets(win.handle).top }
+                area = Rect.new(0.0, top, now.width_pt, now.height_pt - top)
+            }
+        }
+    }
+    let strips_move = false
+    let rest = if ui_page_has_strips(page) { ui_mac_page_strips(mut rt, mut ctx, win.handle, area, page, false, 0.0, mut strips_move) } else { area }
+    ctx.form_layout = .Settings
+    let moving = ui_mac_draw_page_content(mut rt, mut ctx, win.handle, rest, page, false, false, 0.0)
+    ctx.form_layout = .Grouped
+    moving || strips_move
+}
+
+// --- The form of a Settings window ---
+//
+// Apple's own settings have two columns: names that end in a colon at the right edge of the left one, and 6 points further the
+// controls, which all start on one line. Both columns together stand in the middle of the window. What has no name and needs
+// the room (text, pictures, canvases) goes across, drawn as in any other form.
+
+priv const UI_MAC_GRID_MARGIN: f32 = 20.0
+/// Between a name's colon and its control.
+priv const UI_MAC_GRID_GUTTER: f32 = 6.0
+/// Between two rows.
+priv const UI_MAC_GRID_GAP: f32 = 6.0
+priv const UI_MAC_GRID_ROW_H: f32 = 24.0
+/// The most that both columns take in a wide window.
+priv const UI_MAC_GRID_MAX_W: f32 = 600.0
+/// Text fields and sliders have one width, so that their ends line up.
+priv const UI_MAC_GRID_FIELD_W: f32 = 240.0
+/// A stepper, and the space between it and its number.
+priv const UI_MAC_GRID_STEPPER_W: f32 = 24.0
+
+/// Where the columns of a form are, from its left edge. All its sections share them.
+@derive(Copy)
+priv struct UiMacGrid {
+    label_w: f32
+    /// Where the controls start, and what they have for themselves
+    x: f32
+    w: f32
+    /// Every pop-up button is as wide as the widest needs to be
+    popup_w: f32
+}
+
+priv fn ui_mac_in_grid(c: UiControlPlan) -> bool {
+    c.kind == UI_CTRL_VALUE || c.kind == UI_CTRL_LOADING || c.kind == UI_CTRL_PHOTO || (c.kind >= UI_CTRL_LINK && c.kind <= UI_CTRL_TEXT_FIELD)
+        || c.kind == UI_CTRL_BUTTON || c.kind == UI_CTRL_DESTRUCT_BTN || c.kind == UI_CTRL_PROMINENT_BTN
+}
+
+/// The name in the left column. A button says itself what it does, and so does a link that leads somewhere without a value.
+priv fn ui_mac_grid_label(c: UiControlPlan) -> str {
+    let own = c.kind == UI_CTRL_LOADING || c.kind >= UI_CTRL_BUTTON || (c.kind == UI_CTRL_LINK && c.text.len() == 0u64)
+    if own || c.label.len() == 0u64 { return "" }
+    if c.label.ends_with(":") || c.label.ends_with("?") || c.label.ends_with("…") { return c.label.clone() }
+    "${c.label}:"
+}
+
+/// What the right column shows of a row that is only text.
+priv fn ui_mac_grid_text(c: UiControlPlan) -> str {
+    if c.kind == UI_CTRL_VALUE || (c.kind == UI_CTRL_LINK && c.text.len() > 0u64) { c.text.clone() } else { c.label.clone() }
+}
+
+priv fn ui_mac_grid_text_w(mut ctx: RenderContext, text: str) -> f32 needs { BkHost } {
+    if ui_has_line_break(text) { return ui_mac_longest_line_w(mut ctx, text) }
+    ctx_measure_text_style(mut ctx, text, 13.0, 400u32, ctx_value_font(text)).w
+}
+
+/// How wide a control would be if it had all the room it wants.
+priv fn ui_mac_grid_control_w(mut ctx: RenderContext, c: UiControlPlan) -> f32 needs { BkHost } {
+    if c.kind == UI_CTRL_SWITCH { return 36.0 }
+    if c.kind == UI_CTRL_PICKER {
+        let w: f32 = 0.0
+        for o in c.options { w = fmax_f32(w, mac_popup_button_intrinsic_width(mut ctx, o)) }
+        return w
+    }
+    if c.kind == UI_CTRL_SEGMENTED { return mac_segmented_control_intrinsic_width(mut ctx, c.options.view_of()) }
+    if c.kind == UI_CTRL_DATE || c.kind == UI_CTRL_TIME { return if c.bool_val { MAC_CALENDAR_W } else { 110.0 } }
+    if c.kind == UI_CTRL_COLOR || c.kind == UI_CTRL_PHOTO { return 48.0 }
+    if c.kind == UI_CTRL_STEPPER { return UI_MAC_GRID_STEPPER_W + ctx_measure_text_style(mut ctx, ui_stepper_widest(c), 13.0, 400u32, FONT_TABULAR).w }
+    if c.kind == UI_CTRL_SLIDER || c.kind == UI_CTRL_TEXT_FIELD { return UI_MAC_GRID_FIELD_W }
+    if c.kind == UI_CTRL_BUTTON || c.kind == UI_CTRL_DESTRUCT_BTN { return mac_push_button_intrinsic_width(mut ctx, c.label, "") }
+    if c.kind == UI_CTRL_PROMINENT_BTN { return ui_mac_prominent_w(mut ctx, c, UI_MAC_GRID_MAX_W) }
+    let w = ui_mac_grid_text_w(mut ctx, ui_mac_grid_text(c))
+    if c.kind == UI_CTRL_LOADING { return w + 22.0 }
+    if c.kind == UI_CTRL_LINK { return w + UI_MAC_LINK_TRAIL }
+    // In steps, so that a value that counts up doesn't push the whole form to the side
+    (w / 40.0).ceil() * 40.0
+}
+
+/// How wide AppKit makes a date picker: its widest text and the arrows. In a wider place it would stand at the right end.
+priv fn ui_mac_grid_date_w(mut ctx: RenderContext, clock: UiClock, is_time: bool) -> f32 needs { BkHost } {
+    let noon: f64 = 978177600.0 // on December 30, 2000
+    let at = noon - clock.offset_at(noon).to_f64()
+    let text = if is_time { clock.format_date(at, DATE_FMT_NONE, DATE_FMT_SHORT) } else { clock.format_date(at, DATE_FMT_SHORT, DATE_FMT_NONE) }
+    if !is_time {
+        // Many regions write a short year, and the picker never does
+        let digits: u64 = 0u64
+        for i in 0..text.len() { if text.byte(i) >= 48u8 && text.byte(i) <= 57u8 { digits = digits + 1u64 } }
+        if digits == 6u64 { text = "${text}00" }
+    }
+    (ctx_measure_text_style(mut ctx, text, 13.0, 400u32, FONT_TABULAR).w + 25.0).ceil()
+}
+
+priv fn ui_mac_grid(mut ctx: RenderContext, sections: [UiFormSectionPlan], area_w: f32) -> UiMacGrid needs { BkHost } {
+    let g = UiMacGrid { label_w: 0.0, x: UI_MAC_GRID_MARGIN, w: 0.0, popup_w: 0.0 }
+    for sec in sections {
+        for c in sec.controls {
+            if !ui_mac_in_grid(c) { continue }
+            let w = ui_mac_grid_control_w(mut ctx, c)
+            if c.kind == UI_CTRL_PICKER { g.popup_w = fmax_f32(g.popup_w, w) }
+            g.w = fmax_f32(g.w, w)
+            g.label_w = fmax_f32(g.label_w, ui_mac_longest_line_w(mut ctx, ui_mac_grid_label(c)).ceil())
+        }
+    }
+    let room = fclamp_f32(area_w - UI_MAC_GRID_MARGIN * 2.0, 80.0, UI_MAC_GRID_MAX_W)
+    g.label_w = fmin_f32(g.label_w, fmin_f32(room * 0.42, 220.0))
+    let before = if g.label_w > 0.0 { g.label_w + UI_MAC_GRID_GUTTER } else { 0.0 }
+    g.w = fmin_f32(g.w, room - before).ceil()
+    g.x = ui_mac_on_pixel(ctx, fmax_f32((area_w - before - g.w) * 0.5, 0.0)) + before
+    g
+}
+
+/// How far down a row its first line of text starts: in the middle of the control.
+priv fn ui_mac_grid_text_y(c: UiControlPlan) -> f32 {
+    if c.kind == UI_CTRL_PHOTO { 16.0 } else if c.kind == UI_CTRL_PROMINENT_BTN { 6.0 } else { 4.0 }
+}
+
+/// The height of a row, without what is wrong with it, and how its text is laid out.
+priv fn ui_mac_grid_row(mut ctx: RenderContext, c: UiControlPlan, g: UiMacGrid) -> (f32, UiMacRowFit) needs { BkHost } {
+    let fit = UiMacRowFit { label_w: g.label_w, value_lines: 0u64, value_w: g.w, below: false }
+    let h: f32 = if c.kind == UI_CTRL_PHOTO { 48.0 } else if c.kind == UI_CTRL_PROMINENT_BTN { 28.0 } else if c.kind == UI_CTRL_DATE && c.bool_val { MAC_CALENDAR_H } else { UI_MAC_GRID_ROW_H }
+    let text_y = ui_mac_grid_text_y(c)
+    h = fmax_f32(h, text_y * 2.0 + 16.0 + ui_mac_more_lines_h(mut ctx, ui_mac_grid_label(c), g.label_w, 13.0, 400u32))
+    if c.kind == UI_CTRL_VALUE || c.kind == UI_CTRL_LINK || c.kind == UI_CTRL_LOADING {
+        fit.value_w = fmax_f32(g.w - (if c.kind == UI_CTRL_LINK { UI_MAC_LINK_TRAIL } else if c.kind == UI_CTRL_LOADING { 22.0 } else { 0.0 }), 40.0)
+        let text = ui_mac_grid_text(c)
+        let one_line = !ui_has_line_break(text) && ui_mac_grid_text_w(mut ctx, text) <= fit.value_w
+        fit.value_lines = if one_line { 1u64 } else { ctx_wrap_lines(mut ctx, text, fit.value_w, 13.0, 400u32, false) }
+        h = fmax_f32(h, text_y * 2.0 + 16.0 * fit.value_lines.to_f32())
+    }
+    (h, fit)
+}
+
+/// Where the title and the text below a section start, and how wide they may be: over its controls, or at the left where it has
+/// none in the columns or they leave too little room.
+priv fn ui_mac_settings_text_x(sec: UiFormSectionPlan, g: UiMacGrid, area_w: f32) -> (f32, f32) {
+    let w = area_w - UI_MAC_GRID_MARGIN - g.x
+    if w >= 200.0 { for c in sec.controls { if ui_mac_in_grid(c) { return (g.x, w) } } }
+    (UI_MAC_GRID_MARGIN, fmax_f32(area_w - UI_MAC_GRID_MARGIN * 2.0, 40.0))
+}
+
+/// The space above a section, and whether there is a line in the middle of it. A button that stands for itself has none.
+priv fn ui_mac_settings_gap(sections: [UiFormSectionPlan], si: u64) -> (f32, bool) {
+    if si == 0u64 { return (14.0, false) }
+    if ui_section_is_plain(sections[si], false) || ui_section_is_plain(sections[si - 1u64], false) { return (16.0, false) }
+    (25.0, true)
+}
+
+/// A text area has no box of its own, so between controls it needs the card.
+priv fn ui_mac_settings_in_card(sec: UiFormSectionPlan, c: UiControlPlan) -> bool { c.kind == UI_CTRL_TEXT_AREA && !ui_section_is_plain(sec, false) }
+
+/// A control that goes across, as a section of its own that has nothing else to show.
+priv fn ui_mac_settings_alone(sec: UiFormSectionPlan, c: UiControlPlan, row: u64) -> UiFormSectionPlan {
+    let in_card = ui_mac_settings_in_card(sec, c)
+    let c = c.clone()
+    c.disclosure_id = ""
+    // A picture without an id is named by its place in the form, and here each is the first
+    if c.id.len() == 0u64 && c.label.len() > 0u64 { c.id = "img_${row}" }
+    UiFormSectionPlan { title: "", footer: "", controls: [move c], style: if in_card { .Grouped } else { .Plain } }
+}
+
+/// How far from the form's left edge such a control's area starts, and how wide it is, both with the margins. Text stands under
+/// the title. A canvas was asked to draw itself for the width it has in a card (`ui_mac_canvases_ask`), so it keeps that.
+priv fn ui_mac_settings_across(sec: UiFormSectionPlan, c: UiControlPlan, g: UiMacGrid, area_w: f32) -> (f32, f32) {
+    if c.kind == UI_CTRL_TEXT || c.kind == UI_CTRL_PARAGRAPH {
+        let (x, w) = ui_mac_settings_text_x(sec, g, area_w)
+        return (x - UI_MAC_GRID_MARGIN, w + UI_MAC_GRID_MARGIN * 2.0)
+    }
+    if c.kind == UI_CTRL_CANVAS && !ui_section_is_plain(sec, false) { return (10.0, area_w - 20.0) }
+    (0.0, area_w)
+}
+
+/// Above what such a control shows, `ui_mac_draw_form_sections` leaves 20 points and, inside the row, 10. The controls with a
+/// file of their own put that 10 into their height themselves, and in a card it is the card's.
+priv fn ui_mac_settings_row_pad(sec: UiFormSectionPlan, c: UiControlPlan) -> f32 {
+    if ui_row_has_own_file(c.kind) || ui_mac_settings_in_card(sec, c) { 0.0 } else { 10.0 }
+}
+
+/// `ui_mac_form_size` while `ctx.form_layout` is `.Settings`. A row's height has the space above it in it.
+priv fn ui_mac_settings_form_size(mut ctx: RenderContext, sections: [UiFormSectionPlan], area_w: f32) -> UiMacFormSize needs { BkHost } {
+    let g = ui_mac_grid(mut ctx, sections, area_w)
+    let sz = UiMacFormSize { row_hs: Vec.new(), more_hs: Vec.new(), error_hs: Vec.new(), fits: Vec.new(), head_hs: Vec.new(), group_hs: Vec.new(), foot_hs: Vec.new(), box_ws: Vec.new(), shown_hs: Vec.new(), h: UI_MAC_GRID_MARGIN }
+    for si in 0..sections.len() {
+        let sec = sections[si].clone()
+        let (gap, _) = ui_mac_settings_gap(sections, si)
+        let (_, text_w) = ui_mac_settings_text_x(sec, g, area_w)
+        sz.box_ws.push(text_w)
+        let head_h: f32 = if sec.title.len() == 0u64 { 0.0 } else { 22.0 + ui_mac_more_lines_h(mut ctx, sec.title, text_w, 13.0, 600u32) }
+        if sec.is_disclosure { head_h = ui_fold_head_h(mut ctx, sec, text_w, head_h) }
+        sz.head_hs.push(head_h)
+        let group_h: f32 = 0.0
+        let first_row = sz.shown_hs.len()
+        for ci in 0..sec.controls.len() {
+            let c = sec.controls[ci].clone()
+            let h: f32 = 0.0
+            let error_h: f32 = 0.0
+            let fit = UiMacRowFit { label_w: 0.0, value_lines: 0u64, value_w: 0.0, below: false }
+            if ui_mac_in_grid(c) {
+                let (row_h, row_fit) = ui_mac_grid_row(mut ctx, c, g)
+                h = row_h
+                fit = row_fit
+                if c.error.len() > 0u64 { error_h = ctx_wrap_lines(mut ctx, c.error, fmax_f32(area_w - UI_MAC_GRID_MARGIN - g.x, 40.0), 11.0, 400u32, false).to_f32() * 14.0 + 2.0 }
+            } else {
+                let one = [ui_mac_settings_alone(sec, c, sz.row_hs.len())]
+                let (_, across_w) = ui_mac_settings_across(sec, c, g, area_w)
+                ctx.form_layout = .Grouped
+                let own = ui_mac_form_size(mut ctx, one, across_w, false)
+                ctx.form_layout = .Settings
+                error_h = own.error_hs[0]
+                h = fmax_f32(own.row_hs[0] - error_h - ui_mac_settings_row_pad(sec, c) * 2.0, 0.0)
+            }
+            // `ui_fold_rows` knows that a row has a point for a line below it, so that one is part of the space between two rows
+            let row_h = (if ci > 0u64 { UI_MAC_GRID_GAP - 1.0 } else { 0.0 }) + h + error_h
+            let line: f32 = if ci + 1u64 < sec.controls.len() { 1.0 } else { 0.0 }
+            sz.row_hs.push(row_h)
+            sz.more_hs.push(0.0)
+            sz.error_hs.push(error_h)
+            sz.fits.push(fit)
+            sz.shown_hs.push(row_h + line)
+            group_h = group_h + row_h + line
+        }
+        if ui_can_fold(sec) { group_h = ui_fold_rows(mut ctx, sec, mut sz.shown_hs, first_row) }
+        sz.group_hs.push(group_h)
+        let lines = ctx_wrap_lines(mut ctx, sec.footer, text_w, 11.0, 400u32, false)
+        let foot_h = if lines == 0u64 { 0.0 } else { UI_MAC_GRID_GAP + 14.0 * lines.to_f32() }
+        sz.foot_hs.push(foot_h)
+        sz.h = sz.h + gap + head_h + group_h + foot_h
+    }
+    sz
+}
+
+/// Draws a name with every line ending at `right`.
+priv fn ui_mac_grid_draw_label(mut ctx: RenderContext, layer: u32, text: str, right: f32, y: f32, w: f32) needs { BkHost } {
+    if text.len() == 0u64 { return }
+    let text_w = ui_mac_longest_line_w(mut ctx, text)
+    if !ui_has_line_break(text) && text_w <= w {
+        let _ = ctx_add_text(mut ctx, layer, text, right - text_w, y, 13.0, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+        return
+    }
+    let lines = ctx_wrap_lines(mut ctx, text, w, 13.0, 400u32, false)
+    ctx_push_decorative(mut ctx)
+    for i in 0..lines {
+        // The space a line was broken at would push it away from the edge
+        let start = ctx.wrap_starts[i].to_u64()
+        let end = ctx.wrap_ends[i].to_u64()
+        while end > start && is_space_b(text.byte(end - 1u64)) { end = end - 1u64 }
+        let line = text_slice(text, start, end)
+        let line_w = ctx_measure_text(mut ctx, line, 13.0, 400u32, false).w
+        let _ = ctx_add_text(mut ctx, layer, line, right - line_w, y + 16.0 * i.to_f32(), 13.0, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+    }
+    ctx_pop_decorative(mut ctx)
+    // VoiceOver reads the lines as one
+    if ctx.a11y_decorative_depth == 0u32 { ctx_add_a11y_text(mut ctx, "__bk_txt_${ctx.hit_regions.len()}", Rect.new(right - w, y, w, 16.0 * lines.to_f32()), text) }
+}
+
+priv fn ui_mac_grid_draw_text(mut ctx: RenderContext, layer: u32, text: str, fit: UiMacRowFit, x: f32, y: f32, col: Color) needs { BkHost } {
+    if fit.value_lines == 1u64 {
+        let _ = ctx_add_text_style(mut ctx, layer, text, x, y, 13.0, 400u32, ctx_value_font(text), col, VIBRANCY_NONE)
+    } else {
+        ui_mac_form_label(mut ctx, layer, text, x, y, fit.value_w, 13.0, 400u32, col)
+    }
+}
+
+/// Hands what the person did with a control to the app, as `ui_mac_draw_form_sections` does.
+priv fn ui_mac_grid_changed(mut rt: UiWindowRuntime, ctx: RenderContext, c: UiControlPlan, kind: u32, int_val: i64, f64_val: f64, color_val: Color) {
+    rt.next_ctrl_evs.push(UiCtrlInputEv { id_hash: fnv1a_u32(c.id), surface_id: ctx.surface_id, kind, int_val, f32_val: f64_val.to_f32(), f64_val, color_val })
+    rt.needs_settle = true
+}
+
+/// Draws a row of the columns with its top at `y`, `x` the form's left edge.
+priv fn ui_mac_grid_draw_row(
+    mut rt: UiWindowRuntime, mut ctx: RenderContext, win_handle: u64, layer: u32, c: UiControlPlan, g: UiMacGrid, fit: UiMacRowFit,
+    x: f32, y: f32, loading_id: str, sys: SystemColors, mut drawn_spinner: bool
+) needs { BkHost } {
+    let x0 = x + g.x
+    let text_y = y + ui_mac_grid_text_y(c)
+    let options = c.options.view_of()
+    let none = Color.clear()
+    ui_mac_grid_draw_label(mut ctx, layer, ui_mac_grid_label(c), x0 - UI_MAC_GRID_GUTTER, text_y, g.label_w)
+
+    if c.kind == UI_CTRL_VALUE {
+        ui_mac_grid_draw_text(mut ctx, layer, c.text, fit, x0, text_y, ctx.palette.text_primary)
+    } else if c.kind == UI_CTRL_LOADING {
+        let r = Rect.new(x0, y + 4.0, 16.0, 16.0)
+        if !ctx_add_native_spinner(mut ctx, loading_id, layer, r, c.label) {
+            mac_spinner(mut ctx, r)
+            drawn_spinner = true
+        }
+        ui_mac_grid_draw_text(mut ctx, layer, c.label, fit, x0 + 22.0, text_y, ctx.palette.text_secondary)
+    } else if c.kind == UI_CTRL_PHOTO {
+        let r = Rect.new(x0, y, 48.0, 48.0)
+        let pic = ui_load_photo_info(mut rt, win_handle, c.text, ui_photo_cover_px(48.0, 48.0, ctx.scale))
+        if pic.0 != 0u32 {
+            ctx_add_image_fill(mut ctx, layer, r, pic.0, pic.1, pic.2, 8.0, 1.0)
+        } else {
+            ctx_add_rect(mut ctx, layer, r, ctx.palette.surface_subtle, 8.0, 1.0, ctx.palette.divider)
+            ctx_add_symbol(mut ctx, layer, if c.symbol.len() > 0u64 { c.symbol } else { "photo" }, rect_center_x(r), rect_center_y(r), 18.0, 400u32, ctx.palette.text_secondary, VIBRANCY_NONE)
+        }
+        if c.id.len() > 0u64 {
+            let hr = HitRegion.new(c.id, r, 24, AX_ROLE_BUTTON, c.label)
+            hr.cursor = CURSOR_POINTER
+            ctx_add_hit(mut ctx, hr)
+        }
+    } else if c.kind == UI_CTRL_LINK {
+        let text = ui_mac_grid_text(c)
+        let text_w = fmin_f32(ui_mac_grid_text_w(mut ctx, text), fit.value_w)
+        let h = 8.0 + 16.0 * fit.value_lines.to_f32()
+        ui_mac_grid_draw_text(mut ctx, layer, text, fit, x0, text_y, ctx.palette.text_primary)
+        ctx_add_symbol(mut ctx, layer, "chevron.right", x0 + text_w + 10.0, y + h * 0.5, 11.0, 600u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
+        if c.id.len() > 0u64 {
+            let hr = HitRegion.new(c.id, Rect.new(x0, y, text_w + UI_MAC_LINK_TRAIL, h), 24, AX_ROLE_BUTTON, c.label)
+            hr.cursor = CURSOR_POINTER
+            ctx_add_hit(mut ctx, hr)
+            rt.chrome.ax_notes.push(UiAxNote { id: fnv1a_u32(c.id), kind: UI_AX_NOTE_LINK, text: "" })
+        }
+    } else if c.kind == UI_CTRL_SWITCH {
+        let on_v = c.bool_val
+        if mac_switch_hosted(mut ctx, c.id, c.label, Rect.new(x0, y + 1.0, 36.0, 22.0), mut on_v, c.disabled) {
+            ui_mac_grid_changed(mut rt, ctx, c, NCTL_KIND_SWITCH, if on_v { 1i64 } else { 0i64 }, 0.0, none)
+        }
+    } else if c.kind == UI_CTRL_PICKER {
+        let sel_i = c.u64_val
+        if mac_popup_button_hosted(mut ctx, c.id, c.label, Rect.new(x0, y, fmin_f32(g.popup_w, g.w), 24.0), options, mut sel_i, c.disabled) {
+            ui_mac_grid_changed(mut rt, ctx, c, NCTL_KIND_MENU_BUTTON, sel_i.to_i64(), 0.0, none)
+        }
+    } else if c.kind == UI_CTRL_SEGMENTED {
+        let sel_i = c.u64_val
+        let w = fmin_f32(mac_segmented_control_intrinsic_width(mut ctx, options), g.w)
+        if mac_segmented_hosted_labeled(mut ctx, c.id, c.label, Rect.new(x0, y, w, 24.0), options, mut sel_i, false, c.disabled) {
+            ui_mac_grid_changed(mut rt, ctx, c, NCTL_KIND_SEGMENTED, sel_i.to_i64(), 0.0, none)
+        }
+    } else if c.kind == UI_CTRL_DATE || c.kind == UI_CTRL_TIME {
+        let ep = c.f64_val
+        // AppKit's text is 2 points lower in it than in other controls
+        let r = if c.bool_val { Rect.new(x0, y, MAC_CALENDAR_W, MAC_CALENDAR_H) } else { Rect.new(x0, y - 2.0, ui_mac_grid_date_w(mut ctx, rt.clock, c.kind == UI_CTRL_TIME), 24.0) }
+        if mac_date_picker(mut ctx, c.id, c.label, r, mut ep, if c.kind == UI_CTRL_TIME { DATE_PICKER_TIME } else { DATE_PICKER_DATE }, 0.0, 0.0, c.bool_val, c.disabled) {
+            ui_mac_grid_changed(mut rt, ctx, c, NCTL_KIND_DATE_PICKER, 0i64, ep, none)
+        }
+    } else if c.kind == UI_CTRL_COLOR {
+        let col = c.color
+        if mac_color_picker(mut ctx, c.id, c.label, Rect.new(x0, y, 48.0, 24.0), mut col, true, c.disabled) {
+            ui_mac_grid_changed(mut rt, ctx, c, NCTL_KIND_COLOR_WELL, 0i64, 0.0, col)
+        }
+    } else if c.kind == UI_CTRL_STEPPER {
+        // The arrows stay under the pointer: they stand after the widest number, not after this one
+        let widest = ctx_measure_text_style(mut ctx, ui_stepper_widest(c), 13.0, 400u32, FONT_TABULAR).w
+        let _ = ctx_add_text_style(mut ctx, layer, ui_stepper_text(c, rt.clock), x0, text_y, 13.0, 400u32, FONT_TABULAR, ctx.palette.text_primary, VIBRANCY_NONE)
+        let sv = c.f64_val
+        if mac_stepper_hosted(mut ctx, c.id, c.label, Point.new(x0 + widest + UI_MAC_GRID_STEPPER_W - 19.0, y + 1.0), mut sv, c.min_val, c.max_val, c.step_val, false, c.disabled) {
+            ui_mac_grid_changed(mut rt, ctx, c, NCTL_KIND_STEPPER, 0i64, sv, none)
+        }
+    } else if c.kind == UI_CTRL_SLIDER {
+        let v01 = c.f32_val
+        if mac_slider_hosted(mut ctx, c.id, c.label, Rect.new(x0, y + 1.0, fmin_f32(UI_MAC_GRID_FIELD_W, g.w), 22.0), mut v01, 0u64, c.disabled) {
+            ui_mac_grid_changed(mut rt, ctx, c, NCTL_KIND_SLIDER, 0i64, v01.to_f64(), none)
+        }
+    } else if c.kind == UI_CTRL_TEXT_FIELD {
+        ui_mac_grid_text_field(mut rt, mut ctx, layer, c, Rect.new(x0, y, fmin_f32(UI_MAC_GRID_FIELD_W, g.w), 24.0))
+    } else if c.kind == UI_CTRL_BUTTON || c.kind == UI_CTRL_DESTRUCT_BTN {
+        let w = fmin_f32(mac_push_button_intrinsic_width(mut ctx, c.label, ""), g.w)
+        mac_push_button_on_layer(mut ctx, layer, c.id, Rect.new(x0, y, w, 24.0), c.label, "", if c.kind == UI_CTRL_DESTRUCT_BTN { .Destructive } else { .Bordered }, false)
+    } else if c.kind == UI_CTRL_PROMINENT_BTN {
+        ui_draw_prominent_button(mut ctx, layer, Rect.new(x0, y, ui_mac_prominent_w(mut ctx, c, g.w), 28.0), c, sys)
+    }
+}
+
+/// A text field of a form in a card has neither a box nor a place of its own, and its text ends at the card's edge. Between
+/// other controls it needs the box, and its text starts where they do.
+priv fn ui_mac_grid_text_field(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, c: UiControlPlan, r: Rect) needs { BkHost } {
+    let first = ctx.native_text_pending.len()
+    // It is laid out 2 points wider on both sides, for the space that AppKit leaves around its text
+    ui_mac_form_text(mut rt, mut ctx, layer, c, if ctx_use_mac_native_controls(ctx) { Rect.new(r.x + 2.0, r.y, r.w - 4.0, r.h) } else { r })
+    for i in first..ctx.native_text_pending.len() {
+        let flags = ctx.native_text_pending[i].flags
+        if (flags & NTF_PLAIN) != 0u32 { ctx.native_text_pending[i].flags = flags ^ NTF_PLAIN }
+        ctx.native_text_pending[i].text_align = TEXT_ALIGN_LEADING
+        let was = ctx.native_text_pending[i].rect
+        ctx.native_text_pending[i].rect = Rect.new(was.x, r.y, was.w, r.h)
+    }
+}
+
+/// `ui_mac_draw_form_sections` while `ctx.form_layout` is `.Settings`.
+priv fn ui_mac_settings_draw_form(
+    mut rt: UiWindowRuntime,
+    mut ctx: RenderContext,
+    win_handle: u64,
+    area: Rect,
+    scroll_id: str,
+    sections: [UiFormSectionPlan],
+    size: UiMacFormSize,
+    bottom: f32,
+    at: Option<f64>
+) -> bool needs { BkHost } {
+    let sys = ios_system_colors(mut ctx)
+    let g = ui_mac_grid(mut ctx, sections, area.w)
+    let first_control = ctx.native_controls_pending.len()
+    let moving = false
+    // As in `ui_mac_draw_form_sections`
+    let content_y = if at is .Some(y) { if y > 100000.0 { 100000.0 } else if y < -100000.0 { -100000.0 } else { y } } else {
+        let sc_idx = rt_ensure_scroll(mut rt, scroll_id)
+        rt.scrolls[sc_idx].last_viewport_h = area.h
+        let sc_cfg = ui_mac_scroll_config(UI_MAC_GRID_ROW_H + UI_MAC_GRID_GAP, bottom)
+        if area.y <= 0.0 && ctx.surface_id == 0u32 {
+            sc_cfg.inset_top = host_safe_area_insets(win_handle).top
+            sc_cfg.top_edge_style = SCROLL_EDGE_AUTO
+        }
+        let cy = mac_scroll_region(mut ctx, scroll_id, area, size.h.to_f64(), sc_cfg, mut rt.scrolls[sc_idx].mac_y)
+        moving = ui_mac_is_moving(rt.scrolls[sc_idx].mac_y)
+        cy
+    }
+
+    let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
+    let line_col = if ctx.prefs.increase_contrast != 0u32 { ctx.palette.border } else { ctx.palette.divider }
+    let full_w = area.w - UI_MAC_GRID_MARGIN * 2.0
+    ctx_push_clip(mut ctx, area)
+    let y = content_y.to_f32()
+    let row_i: u64 = 0u64
+    for si in 0..sections.len() {
+        let sec = sections[si].clone()
+        let (gap, has_line) = ui_mac_settings_gap(sections, si)
+        if has_line { ctx_add_rect(mut ctx, layer, Rect.new(area.x + UI_MAC_GRID_MARGIN, ui_mac_on_pixel(ctx, y + 12.0), full_w, 1.0), line_col, 0.0, 0.0, Color.clear()) }
+        y = y + gap
+        let (text_x, text_w) = ui_mac_settings_text_x(sec, g, area.w)
+        if sec.is_disclosure && ui_fold_draw_head(mut ctx, layer, sec, Rect.new(area.x + text_x, y, text_w, size.head_hs[si])) {
+            // it has drawn its title
+        } else if sec.title.len() > 0u64 {
+            let hits = ctx.hit_regions.len()
+            ui_mac_form_label(mut ctx, layer, sec.title, area.x + text_x, ui_mac_on_pixel(ctx, y), text_w, 13.0, 600u32, ctx.palette.text_primary)
+            ctx_mark_heading(mut ctx, hits)
+        }
+        y = y + size.head_hs[si]
+
+        let row_top = y
+        for ci in 0..sec.controls.len() {
+            let c = sec.controls[ci].clone()
+            let ri = row_i
+            row_i = row_i + 1u64
+            let shown_h = size.shown_hs[ri]
+            let is_cut = shown_h < size.row_hs[ri] + (if ci + 1u64 < sec.controls.len() { 1.0 } else { 0.0 })
+            if is_cut && shown_h <= 0.0 { continue } // folded away
+            if is_cut { ctx_push_clip(mut ctx, Rect.new(area.x, row_top, area.w, shown_h)) }
+            let error_h = size.error_hs[ri]
+            let ry = ui_mac_on_pixel(ctx, row_top + (if ci > 0u64 { UI_MAC_GRID_GAP - 1.0 } else { 0.0 }))
+            if ui_mac_in_grid(c) {
+                ui_mac_grid_draw_row(mut rt, mut ctx, win_handle, layer, c, g, size.fits[ri], area.x, ry, "${scroll_id}_loading_${si}_${ci}", sys, mut moving)
+                if error_h > 0.0 {
+                    let hits = ctx.hit_regions.len()
+                    let _ = ctx_add_wrapped_text(mut ctx, layer, c.error, Rect.new(area.x + g.x, ui_mac_on_pixel(ctx, row_top + size.row_hs[ri] - error_h + 2.0), fmax_f32(area.w - UI_MAC_GRID_MARGIN - g.x, 40.0), 0.0), 11.0, 400u32, false, sys.red, VIBRANCY_NONE, 14.0)
+                    for i in hits..ctx.hit_regions.len() {
+                        rt.chrome.ax_notes.push(UiAxNote { id: fnv1a_u32(ctx.hit_regions[i].id), kind: UI_AX_NOTE_ERROR, text: "" })
+                    }
+                }
+            } else {
+                let one = [ui_mac_settings_alone(sec, c, ri)]
+                let (across_x, across_w) = ui_mac_settings_across(sec, c, g, area.w)
+                let r = Rect.new(area.x + across_x, area.y, across_w, area.h)
+                ctx.form_layout = .Grouped
+                let own = ui_mac_form_size(mut ctx, one, r.w, false)
+                let first_text = ctx.native_text_pending.len()
+                if ui_mac_draw_form_sections(mut rt, mut ctx, win_handle, r, scroll_id, one, own, false, bottom, .Some((ry - 20.0 - ui_mac_settings_row_pad(sec, c)).to_f64())) { moving = true }
+                if ui_mac_settings_in_card(sec, c) {
+                    // The card is the box, so AppKit doesn't fill another one inside it
+                    for i in first_text..ctx.native_text_pending.len() { ctx.native_text_pending[i].flags = ctx.native_text_pending[i].flags | NTF_PLAIN }
+                }
+                ctx.form_layout = .Settings
+            }
+            if is_cut { ctx_pop_clip(mut ctx) }
+            row_top = row_top + shown_h
+        }
+        y = y + size.group_hs[si]
+        if sec.footer.len() > 0u64 {
+            let _ = ctx_add_wrapped_text(mut ctx, layer, sec.footer, Rect.new(area.x + text_x, ui_mac_on_pixel(ctx, y + UI_MAC_GRID_GAP), text_w, 0.0), 11.0, 400u32, false, ctx.palette.text_secondary, VIBRANCY_NONE, 14.0)
+            y = y + size.foot_hs[si]
+        }
+    }
+    ctx_pop_clip(mut ctx)
+    ui_note_form_controls(rt, mut ctx, first_control)
+    moving
+}
+
+// --- A main window ---
+
+/// Tells AppKit what the plan says about the window: its document and tabs. Every frame of a main window, so it remembers what
+/// it told last.
+priv fn ui_mac_sync_window(mut rt: UiWindowRuntime, win: Window, plan: UiPlan) needs { BkHost } {
+    if plan.document_path != rt.mac_settings.document {
+        rt.mac_settings.document = plan.document_path.clone()
+        window_set_represented_url(win, plan.document_path)
+    }
+    if plan.document_edited != rt.mac_settings.edited {
+        rt.mac_settings.edited = plan.document_edited
+        window_set_document_edited(win, plan.document_edited)
+    }
+    if plan.window_tabs != rt.mac_settings.tabs {
+        rt.mac_settings.tabs = plan.window_tabs
+        window_set_tabbing_mode(win, if plan.window_tabs { TABBING_AUTO } else { TABBING_DISALLOWED })
+        // The menu bar has items for tabs only while the app's windows can be tabs
+        rt.menu_installed = false
+        ui_mac_install_menus(mut rt, win.handle, plan)
+    }
+}
+
+/// The last word on the window's toolbar: its flags (`tb.flags`), and the order, places and priorities of its items.
+priv fn ui_mac_finish_toolbar(mut rt: UiWindowRuntime, ctx: RenderContext, mut tb: MacToolbarBuilder, plan: UiPlan) needs { BkHost } {
+    // Only now is it known which panes are open in this frame
+    if rt.menu_installed && rt.mac_settings.view_sig != ui_mac_view_items_sig(rt, plan) { ui_mac_install_menus(mut rt, ctx.handle, plan) }
+
+    let di = ui_find_active_dest(plan, true)
+    let native = ctx_use_mac_native_controls(ctx)
+    // A page without a title has the name of its place in the sidebar. The app's name is in the menu bar already
+    let title = ""
+    if di >= 0i64 {
+        let dest = plan.destinations[di.to_u64()]
+        let pushed = dest.pushed_pages.len()
+        title = if pushed > 0u64 { dest.pushed_pages[pushed - 1u64].title.clone() } else { dest.root_page.title.clone() }
+        if title.len() == 0u64 { title = dest.label.clone() }
+        for item in if pushed > 0u64 { dest.pushed_pages[pushed - 1u64].toolbar.view_of() } else { dest.root_page.toolbar.view_of() } { ui_mac_mark_destructive(mut tb, item, native, "") }
+        for item in dest.detail_page.toolbar { ui_mac_mark_destructive(mut tb, item, native, "detail/") }
+    }
+    let (off, len) = mtb_push_str(mut tb, title)
+    tb.title_off = off
+    tb.title_len = len
+    tb.title = title
+    if plan.window_subtitle.len() > 0u64 {
+        let (sub_off, sub_len) = mtb_push_str(mut tb, plan.window_subtitle)
+        tb.subtitle_off = sub_off
+        tb.subtitle_len = sub_len
+        tb.subtitle = plan.window_subtitle.clone()
+    }
+    if plan.toolbar_customizable { tb.flags = tb.flags | MTB_CUSTOMIZABLE | MTB_AUTOSAVE }
+
+    let search: i64 = -1i64
+    let pane = tb.items.len() // where the inspector's part starts
+    for i in 0..tb.items.len() {
+        let kind = tb.items[i].kind
+        if kind == MTB_ITEM_INSPECTOR_TRACK && pane == tb.items.len() { pane = i }
+        if kind == MTB_ITEM_SEARCH { search = i.to_i64() }
+        let tabs = kind == MTB_ITEM_SEGMENTED && (tb.items[i].flags & MTB_IFLAG_OVER_INSPECTOR) == 0u32
+        if tabs {
+            // A page's tabs stand in the middle of the window, as in SwiftUI's `.principal`, and its buttons at the end
+            tb.items[i].flags = tb.items[i].flags | MTB_IFLAG_CENTERED
+            tb.fb_items[i].centered = true
+            if i + 1u64 < tb.items.len() && tb.items[i + 1u64].kind == MTB_ITEM_SPACE {
+                tb.items[i + 1u64].kind = MTB_ITEM_FLEX_SPACE
+                tb.fb_items[i + 1u64].kind = MTB_ITEM_FLEX_SPACE
+            }
+        }
+        // In a narrow window the other buttons go into the overflow menu first
+        if tabs || kind == MTB_ITEM_SEARCH || (tb.items[i].flags & (MTB_IFLAG_PROMINENT | MTB_IFLAG_NAVIGATIONAL)) != 0u32 {
+            tb.items[i].flags = tb.items[i].flags | MTB_IFLAG_HIGH_PRIORITY
+        }
+    }
+    // The search field is the last thing over the page, as in Finder and Mail
+    if search >= 0i64 && search.to_u64() + 1u64 < pane {
+        let from = search.to_u64()
+        try {
+            tb.items.insert(pane - 1u64, tb.items.remove(from)?)?
+            tb.fb_items.insert(pane - 1u64, move tb.fb_items.remove(from)?)?
+        } catch { std.NotFound { .. } => () }
+    }
+}
+
+/// Red, for a button of the page with the role `.Destructive`.
+priv fn ui_mac_mark_destructive(mut tb: MacToolbarBuilder, item: UiToolbarItemPlan, native: bool, prefix: str) {
+    if item.is_menu || !(item.role is .Destructive) { return }
+    let id = fnv1a_u32(if native { "${prefix}${ui_key_id(item.id)}" } else { item.id.clone() })
+    for i in 0..tb.items.len() {
+        if tb.items[i].item_id == id && tb.items[i].kind == MTB_ITEM_BUTTON { tb.items[i].flags = tb.items[i].flags | MTB_IFLAG_DESTRUCTIVE }
+    }
+}
+
+/// Whether the View menu has an item for the sidebar and for the inspector.
+priv fn ui_mac_view_panes(rt: UiWindowRuntime, plan: UiPlan) -> (bool, bool) {
+    let shown = 0u32
+    for d in plan.destinations { if !d.ios_only { shown = shown + 1u32 } }
+    let di = ui_find_active_dest(plan, true)
+    (shown >= 2u32, di >= 0i64 && rt.detail_requests.wants_inspector(plan.destinations[di.to_u64()]))
+}
+
+/// What the items of `ui_mac_append_view_items` depend on. The menu bar is built again when it changes.
+priv fn ui_mac_view_items_sig(rt: UiWindowRuntime, plan: UiPlan) -> u32 {
+    let (sidebar, inspector) = ui_mac_view_panes(rt, plan)
+    let sig: u32 = if plan.toolbar_customizable { 1u32 } else { 0u32 }
+    if sidebar { sig = sig | (if rt.chrome.sidebar_open { 2u32 } else { 4u32 }) }
+    if inspector { sig = sig | (if rt.chrome.inspector_open { 8u32 } else { 16u32 }) }
+    sig
+}
+
+/// Items that BloodKit adds to the View menu, after the app's own and before the destinations.
+priv fn ui_mac_append_view_items(mut rt: UiWindowRuntime, menu_idx: u32, plan: UiPlan) needs { BkHost } {
+    let sig = ui_mac_view_items_sig(rt, plan)
+    rt.mac_settings.view_sig = sig
+    if sig == 0u32 { return }
+    let (sidebar, inspector) = ui_mac_view_panes(rt, plan)
+    if sidebar {
+        let mods = MOD_CMD | MOD_CTRL
+        let free = !ui_mac_key_claimed(plan, "s", "S", mods)
+        menu_bar_add_item(menu_idx, UI_MENU_TOGGLE_SIDEBAR, if rt.chrome.sidebar_open { "Hide Sidebar" } else { "Show Sidebar" }, if free { "s" } else { "" }, if free { mods } else { 0u32 })
+    }
+    if inspector {
+        let mods = MOD_CMD | MOD_ALT
+        let free = !ui_mac_key_claimed(plan, "i", "I", mods)
+        menu_bar_add_item(menu_idx, UI_MENU_TOGGLE_INSPECTOR, if rt.chrome.inspector_open { "Hide Inspector" } else { "Show Inspector" }, if free { "i" } else { "" }, if free { mods } else { 0u32 })
+    }
+    if plan.toolbar_customizable { menu_bar_add_item(menu_idx, UI_MENU_CUSTOMIZE_TOOLBAR, "Customize Toolbar…", "", 0u32) }
+    menu_bar_add_separator(menu_idx)
+}
+
+/// A click on one of them. `false` for any other item.
+priv fn ui_mac_view_item_clicked(mut rt: UiWindowRuntime, _win_handle: u64, menu_id: u32) -> bool needs { BkHost } {
+    if menu_id == UI_MENU_TOGGLE_SIDEBAR {
+        // The menu bar is there for the Settings window too, which has no sidebar
+        if rt.chrome_inited && rt.chrome.has_sidebar { chrome_set_sidebar_open(mut rt.chrome, !rt.chrome.sidebar_open, true) }
+    } else if menu_id == UI_MENU_TOGGLE_INSPECTOR {
+        // As `fx.toggle_detail` does it, which also makes a window wider that has no room for it
+        rt.detail_requests.toggle = rt.detail_requests.active.clone()
+    } else { return menu_id == UI_MENU_CUSTOMIZE_TOOLBAR }
+    rt.needs_settle = true
+    true
+}

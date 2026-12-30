@@ -20,13 +20,31 @@ pub fn ui_photo_cover_px(w_pt: f32, h_pt: f32, scale: f32) -> u32 {
     (ui_photo_bucket_px(w_pt, scale) << 16u32) | ui_photo_bucket_px(h_pt, scale)
 }
 
-priv fn ui_photo_best_loaded_fallback(mut rt: UiWindowRuntime, path: str) -> (u32, f32, f32) {
+/// Whether a loaded picture may stand in for one of `max_px` until that is there. A small one would be stretched to a blur, so
+/// it needs half of the wanted size, as one bucket below has. A picture that came smaller than it was asked for is all there is.
+priv fn ui_photo_can_stand_in(c: UiPhotoTexCache, max_px: u32) -> bool {
+    let half = ui_photo_box(max_px)
+    let asked = ui_photo_box(c.max_px)
+    // One side given: the longer one counts
+    let w = if half.1 > 0.0 { c.tex_w } else { fmax_f32(c.tex_w, c.tex_h) }
+    if w * 2.0 >= half.0 && c.tex_h * 2.0 >= half.1 { return true }
+    let own = if asked.1 > 0.0 { c.tex_w } else { fmax_f32(c.tex_w, c.tex_h) }
+    own + 1.5 < asked.0 || c.tex_h + 1.5 < asked.1
+}
+
+/// The two sizes that `ui_photo_cover_px` puts in one number. The second is 0 for the longest side alone.
+priv fn ui_photo_box(max_px: u32) -> (f32, f32) {
+    let w = max_px >> 16u32
+    if w == 0u32 { (max_px.to_f32(), 0.0) } else { (w.to_f32(), (max_px & 0xFFFFu32).to_f32()) }
+}
+
+priv fn ui_photo_best_loaded_fallback(mut rt: UiWindowRuntime, path: str, max_px: u32) -> (u32, f32, f32) {
     let best_i: i64 = -1i64
     let best_px: f32 = -1.0
     for i in 0..rt.photo_cache.len() {
         if rt.photo_cache[i].path == path && rt.photo_cache[i].status == 1u32 && rt.photo_cache[i].tex_id != 0u32 {
             let px = rt.photo_cache[i].tex_w * rt.photo_cache[i].tex_h
-            if px > best_px {
+            if px > best_px && ui_photo_can_stand_in(rt.photo_cache[i], max_px) {
                 best_px = px
                 best_i = i.to_i64()
             }
@@ -88,7 +106,7 @@ priv fn ui_load_photo_info(mut rt: UiWindowRuntime, win_handle: u64, path: str, 
                 rt.photo_cache[i].status = 0u32
                 rt.photo_cache[i].retries = rt.photo_cache[i].retries + 1u32
             }
-            return ui_photo_best_loaded_fallback(mut rt, path)
+            return ui_photo_best_loaded_fallback(mut rt, path, max_px)
         }
     }
     let rid = rt_alloc_req_id(mut rt)
@@ -105,7 +123,7 @@ priv fn ui_load_photo_info(mut rt: UiWindowRuntime, win_handle: u64, path: str, 
         retries: 0u32,
         retry_after_s: 0.0,
     })
-    ui_photo_best_loaded_fallback(mut rt, path)
+    ui_photo_best_loaded_fallback(mut rt, path, max_px)
 }
 
 /// The host uploads RGBA8 with a full mip chain. Match bk_metal_texture_byte_size even for a single row or odd sides.
@@ -269,4 +287,70 @@ priv fn ui_take_photo_retry(mut rt: UiWindowRuntime, win_handle: u64, ev: Event)
     // The loop took its time before it went to wait for this
     rt.last_now_s = host_time_seconds()
     true
+}
+
+// --- Grid tiles: the preview, and the picture that comes in over it ---
+
+/// How long a picture takes to come in over its preview.
+priv const UI_PICTURE_FADE_S: f64 = 0.16
+/// Previews that were shown and whose picture didn't come are forgotten above this many, the oldest first.
+priv const UI_PICTURE_FADES_MAX: u64 = 256
+
+/// A picture whose preview is on screen, or was when it came.
+priv struct UiPictureFade {
+    path: str
+    /// When it began to come in, below 0 before
+    since: f64 = -1.0
+}
+
+/// A picture from the web that fills the tile. Until it has loaded the tile shows `thumbhash`, the blurred preview your server
+/// sends with the address as base64 (24 to 36 letters), and then the picture fades in over it. Without a hash it is a symbol.
+///
+///     g.remote_image(album.cover_url, album.cover_hash)
+pub fn GridItem.remote_image<Msg>(mut g: GridItem<Msg>, url: str, thumbhash: str = "", placeholder_symbol: str = "photo") {
+    g.image(url, placeholder_symbol)
+    g.plan.remote_url = url.clone()
+    g.plan.thumbhash = thumbhash.clone()
+}
+
+/// The preview for a picture that the tile already has from `g.image` or `g.image_fit`.
+pub fn GridItem.thumbhash<Msg>(mut g: GridItem<Msg>, hash: str) { g.plan.thumbhash = hash.clone() }
+
+/// Where the preview goes: over the whole tile, or for `image_fit` in the shape that the picture will have.
+priv fn ui_grid_draw_thumb(mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, item: UiGridItemPlan) -> bool needs { BkHost } {
+    if item.thumbhash.len() == 0u64 { return false }
+    let i = ui_thumb(mut ctx, item.thumbhash)
+    let box = if item.image_fit { ui_fit_rect(r, ctx.thumbs[i].w, ctx.thumbs[i].h) } else { r }
+    ui_draw_thumb(mut ctx, layer, box, radius, item.thumbhash)
+}
+
+/// What stands in a grid's tile until its picture is there, such as `item.thumbhash`. `false` leaves the grey box and the symbol
+/// to the renderer.
+priv fn ui_grid_draw_stand_in(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, item: UiGridItemPlan) -> bool needs { BkHost } {
+    if !ui_grid_draw_thumb(mut ctx, layer, r, radius, item) { return false }
+    for i in 0..rt.strips.fades.len() {
+        if rt.strips.fades[i].path == item.image_path { rt.strips.fades[i].since = -1.0; return true }
+    }
+    if rt.strips.fades.len() >= UI_PICTURE_FADES_MAX { try { let _ = rt.strips.fades.remove(0u64)? } catch { std.NotFound { .. } => () } }
+    rt.strips.fades.push(UiPictureFade { path: item.image_path.clone() })
+    true
+}
+
+/// How much of a tile's loaded picture to show, 0 to 1. While it comes in over its preview this draws the preview under it and
+/// asks for the next frame. A picture whose preview was never on screen is just there, and so is every one with Reduce Motion.
+priv fn ui_grid_picture_in(mut rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, r: Rect, radius: f32, item: UiGridItemPlan) -> f32 needs { BkHost } {
+    if item.thumbhash.len() == 0u64 { return 1.0 }
+    for i in 0..rt.strips.fades.len() {
+        if rt.strips.fades[i].path != item.image_path { continue }
+        if rt.strips.fades[i].since < 0.0 { rt.strips.fades[i].since = ctx.now_s }
+        let t = ((ctx.now_s - rt.strips.fades[i].since) / UI_PICTURE_FADE_S).to_f32()
+        if t < 1.0 && !ctx_reduce_motion(ctx) && ui_grid_draw_thumb(mut ctx, layer, r, radius, item) {
+            rt.needs_settle = true
+            let at = fmax_f32(t, 0.0)
+            return at * at * (3.0 - 2.0 * at)
+        }
+        try { let _ = rt.strips.fades.remove(i)? } catch { std.NotFound { .. } => () }
+        return 1.0
+    }
+    1.0
 }
