@@ -14,8 +14,7 @@
 - (void)changeRows:(BOOL)animated by:(void (^)(void))work {
     BOOL slides = animated && !bk_reduce_motion_enabled() && _outlineView.window;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = slides ? 0.26 : 0.0;
-        ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f]; // fast, then settling
+        bk_sidebar_pace(ctx, slides);
         [self->_outlineView beginUpdates];
         work();
         [self->_outlineView endUpdates];
@@ -72,8 +71,7 @@
     _grid.slotIndex = index;
     BOOL slides = animated && !bk_reduce_motion_enabled();
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = slides ? 0.26 : 0.0;
-        ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
+        bk_sidebar_pace(ctx, slides);
         [self->_grid arrange:slides];
         [self fitGrid];
     }];
@@ -187,17 +185,34 @@
 - (BOOL)moveTo:(NSPoint)p {
     if (!_dragged) return NO;
     _suppressSelection = _suppressExpand = YES;
+    BKMacSidebarNode *into = _into, *parent = _slotNode.parent;
+    BOOL grid = _inGrid;
+    NSUInteger at = grid ? (NSUInteger)_grid.slotIndex : [self slotIndex];
     BOOL ok = [self followTo:[_outlineView convertPoint:p fromView:nil]];
     _suppressSelection = _suppressExpand = NO;
+    // A trackpad ticks as the row snaps to another place, in the frame that shows it there
+    BOOL same = into == _into && grid == _inGrid && (_into || (_inGrid ? at == (NSUInteger)_grid.slotIndex : parent == _slotNode.parent && at == [self slotIndex]));
+    if (ok && !same) {
+        [NSHapticFeedbackManager.defaultPerformer performFeedbackPattern:NSHapticFeedbackPatternAlignment
+                                                         performanceTime:NSHapticFeedbackPerformanceTimeDrawCompleted];
+    }
     return ok;
 }
 
+- (NSUInteger)slotIndex { return _slotShown ? [[self listOf:_slotNode.parent] indexOfObjectIdenticalTo:_slotNode] : NSNotFound; }
+
+/// Whether `v` has passed `edge`. A hand is never quite still, so from where the row is already it takes some points more to
+/// leave: `is` says on which side of the edge that is, 1 past it, -1 before it, and 0 for neither.
+static BOOL bk_sidebar_past(CGFloat v, CGFloat edge, int is) { return v >= edge - (CGFloat)is * BK_DRAG_HYSTERESIS; }
+
 - (BOOL)followTo:(NSPoint)p {
     NSInteger pins = _pinsNode ? [_outlineView rowForItem:_pinsNode] : -1;
-    if (pins >= 0 && p.y < NSMaxY([_outlineView rectOfRow:pins])) {
+    if (pins >= 0 && !bk_sidebar_past(p.y, NSMaxY([_outlineView rectOfRow:pins]), _inGrid ? -1 : 0)) {
         [self putRingOn:nil];
+        NSPoint q = [_grid convertPoint:p fromView:_outlineView];
+        NSRect here = _inGrid && _grid.slotIndex >= 0 ? NSInsetRect([_grid frameOfPlace:(NSUInteger)_grid.slotIndex], -BKSidebarCardGap * 0.5 - BK_DRAG_HYSTERESIS, -BKSidebarCardGap * 0.5 - BK_DRAG_HYSTERESIS) : NSZeroRect;
         _inGrid = YES;
-        [self putGridSlot:[_grid placeAtPoint:[_grid convertPoint:p fromView:_outlineView]] animated:YES];
+        if (!NSPointInRect(q, here)) [self putGridSlot:[_grid placeAtPoint:q] animated:YES];
         [self showHintIfListIsEmpty];
         [self showPreviewAsCard:YES];
         return YES;
@@ -223,8 +238,10 @@
         return YES;
     }
     NSRect r = [_outlineView rectOfRow:row];
-    CGFloat down = (p.y - NSMinY(r)) / fmax(1.0, r.size.height);
-    if (down >= 0.25 && down <= 0.75 && bk_sidebar_can_nest(_dragged, on)) {
+    CGFloat h = r.size.height, down = p.y - NSMinY(r);
+    // The ring holds on too, but leaves half of the quarter above and below it to the places beside the row
+    CGFloat ring = h * 0.25 - (_into == on ? fmin(BK_DRAG_HYSTERESIS, h * 0.125) : 0.0);
+    if (down >= ring && down <= h - ring && bk_sidebar_can_nest(_dragged, on)) {
         _inGrid = NO;
         if (_cardsOn) [self putGridSlot:-1 animated:YES];
         [self putRingOn:on];
@@ -233,7 +250,12 @@
     }
     BKMacSidebarNode *parent = on.parent;
     NSUInteger at = [self indexWithoutSlot:on];
-    if (down >= 0.5) {
+    int side = 0; // where the gap is already, above this row or below it
+    if (_slotShown && !_into && !_inGrid && _slotNode.parent == parent) {
+        NSUInteger gap = [self slotIndex];
+        side = gap == at ? -1 : gap == at + 1u ? 1 : 0;
+    }
+    if (bk_sidebar_past(down, h * 0.5, side)) {
         at++;
         if (bk_sidebar_is_folder(on) && on.children.count > 0u && [_outlineView isItemExpanded:on]) {
             parent = on; // just below an open folder is its first row
@@ -304,9 +326,11 @@
         return YES; // back in its place
     }
     BKMacSidebarNode *into = _into;
+    BOOL home = NO;
     [self putBackWithoutNode];
     if (m.kind == BK_MSBL_MOVE_INTO && into && !bk_sidebar_is_folder(into)) {
         // The app makes the folder. Until it has, the row stays where it was
+        home = YES;
         parent = _homeParent;
         at = _homeIndex;
         if (_homeCard >= 0) [_cards insertObject:node atIndex:(NSUInteger)_homeCard];
@@ -330,12 +354,13 @@
         }
     }
     [_moves addObject:@[@(node.itemId), @(m.kind), @(m.target), @(m.index)]];
-    [self finishMove];
+    [self finishMove:home];
     return YES;
 }
 
 /// Without slot, ring and the dragged row, ready for the row to go in somewhere.
 - (void)putBackWithoutNode {
+    _shown = [self rowsShown];
     _suppressSelection = _suppressExpand = YES;
     [self putRingOn:nil];
     if (_slotShown) {
@@ -346,7 +371,8 @@
     [_cards removeObjectIdenticalTo:_dragged];
 }
 
-- (void)finishMove {
+/// The row is in its place at once, as the picture under the pointer goes there. `slides` when it isn't where that goes.
+- (void)finishMove:(BOOL)slides {
     _dragged = nil;
     _homeParent = nil;
     _homeCard = -1;
@@ -354,9 +380,10 @@
     _grid.dragging = NO;
     _grid.draggedId = 0u;
     _grid.slotIndex = -1;
-    [_grid setNodes:_cards];
+    [_grid setNodes:_cards animated:NO];
     if (_cardsOn) [self placePinsNode];
-    [self showAllRows];
+    [self showRowsFrom:_shown anew:nil animated:slides];
+    _shown = nil;
     [self applySelectionId:_liveSelectedId];
     [self invalidateSyncCache];
     [self pushEvent:BK_EV_WAKE a:0u b:0u c:0u]; // what the app said in the meantime, and the move, are read now
@@ -374,7 +401,7 @@
         NSMutableArray *list = [self listOf:_homeParent];
         [list insertObject:node atIndex:MIN(_homeIndex, list.count)];
     }
-    [self finishMove];
+    [self finishMove:NO];
 }
 
 // --- The picture under the pointer ---
@@ -410,7 +437,7 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
     CGFloat scale = _outlineView.window.backingScaleFactor > 0.0 ? _outlineView.window.backingScaleFactor : 2.0;
     BOOL dark = bk_is_dark(look), filled = n.itemId == _liveSelectedId, rtl = _outlineView.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft;
     NSColor *ink = filled ? NSColor.whiteColor : NSColor.labelColor;
-    NSColor *iconInk = filled ? NSColor.whiteColor : n.hasTint ? n.tintColor : NSColor.controlAccentColor;
+    NSColor *iconInk = bk_sidebar_icon_ink(n, filled);
     const CGFloat room = 14.0; // for the shadow
     NSImage *back = bk_sidebar_drawn(NSMakeSize(size.width + 2.0 * room, size.height + 2.0 * room), scale, look, ^(NSRect r) {
         NSShadow *shadow = [NSShadow new];
@@ -460,10 +487,13 @@ static NSDraggingImageComponent *bk_sidebar_part(NSDraggingImageComponentKey key
     NSString *badge = n.badge.length > 0u ? n.badge : zero ? @"0" : @"";
     CGFloat countW = 0.0;
     if (badge.length > 0u) {
-        NSImage *img = text(badge, asCard ? [NSFont monospacedDigitSystemFontOfSize:17.0 weight:NSFontWeightBold] : [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium],
-                            asCard || filled ? ink : NSColor.secondaryLabelColor, size.width * 0.5, NO);
-        countW = img.size.width + 6.0;
-        if (img) [parts addObject:bk_sidebar_part(@"bk.count", img, at(size.width - pad - img.size.width, asCard ? upper : size.height * 0.5, img.size))];
+        NSFont *font = bk_sidebar_badge_font(asCard ? BKSidebarCardBadgeFont : BKSidebarBadgeFont);
+        NSSize s = bk_sidebar_badge_size(badge, font);
+        NSImage *img = bk_sidebar_drawn(s, scale, look, ^(NSRect r) {
+            bk_sidebar_draw_badge(badge, font, asCard || filled ? ink : NSColor.secondaryLabelColor, filled, r);
+        });
+        countW = s.width + 6.0;
+        if (img) [parts addObject:bk_sidebar_part(@"bk.count", img, at(size.width - (asCard ? 9.0 : pad) - s.width, asCard ? upper : size.height * 0.5, s))];
     }
     NSImage *name = text(n.label ?: @"", asCard ? [NSFont systemFontOfSize:BKSidebarCardFont weight:NSFontWeightSemibold] : [NSFont systemFontOfSize:13.0], ink,
                          asCard ? size.width - 20.0 : size.width - iconEnd - pad - countW, asCard);

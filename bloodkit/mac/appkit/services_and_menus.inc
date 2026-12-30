@@ -15,8 +15,10 @@ void bk_haptic(uint64_t handle, uint32_t pattern) {
     else if (pattern == BK_HAPTIC_LEVEL || pattern == BK_HAPTIC_SUCCESS || pattern == BK_HAPTIC_WARNING) {
         p = NSHapticFeedbackPatternLevelChange;
     }
+    // The app speaks before its frame is drawn. What snaps into place on the screen is felt in that frame, the rest at once
+    BOOL drawn = pattern == BK_HAPTIC_ALIGNMENT;
     [[NSHapticFeedbackManager defaultPerformer] performFeedbackPattern:p
-                                                       performanceTime:NSHapticFeedbackPerformanceTimeNow];
+                                                       performanceTime:drawn ? NSHapticFeedbackPerformanceTimeDrawCompleted : NSHapticFeedbackPerformanceTimeNow];
 }
 
 void bk_haptic_prepare(uint64_t handle, uint32_t pattern) {
@@ -1043,8 +1045,8 @@ void bk_context_menu_show_from(uint64_t handle, float x_pt, float y_pt, float w_
             CGFloat gap = 6.0;
             BOOL low = y_pt + h_pt * 0.5 > slot->canvas.bounds.size.height * 0.5;
             at.y = low ? y_pt - gap - menu.size.height : y_pt + h_pt + gap;
-            CGFloat over = x_pt + menu.size.width - slot->canvas.bounds.size.width;
-            if (over > 0.0 && x_pt + w_pt > menu.size.width) at.x = x_pt + w_pt - menu.size.width;
+            // On its middle, as far as the window has room
+            at.x = fmax(0.0, fmin(round(x_pt + (w_pt - menu.size.width) * 0.5), slot->canvas.bounds.size.width - menu.size.width));
         }
         // The app asks for the menu while it handles a click. Opened right here, the app would wait for the menu and could
         // draw nothing until it closes. A block of the main queue would hold up that queue, and with it the app's data.
