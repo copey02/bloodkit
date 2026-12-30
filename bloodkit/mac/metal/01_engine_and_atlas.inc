@@ -609,7 +609,7 @@ static CTFontRef bk_create_system_ctfont(float size_pt, uint32_t weight, uint32_
         uiFont = [UIFont monospacedSystemFontOfSize:size_pt weight:uw];
     } else if (mono == 2u) {
         uiFont = [UIFont monospacedDigitSystemFontOfSize:size_pt weight:uw];
-    } else if (mono == 3u) {
+    } else if (mono == 4u || mono == 3u) { // 3 is what italic was before the values became bits
         UIFont *base = [UIFont systemFontOfSize:size_pt weight:uw];
         uiFont = base;
         if (base) {
@@ -629,7 +629,7 @@ static CTFontRef bk_create_system_ctfont(float size_pt, uint32_t weight, uint32_
         nsFont = [NSFont monospacedSystemFontOfSize:size_pt weight:nw];
     } else if (mono == 2u) {
         nsFont = [NSFont monospacedDigitSystemFontOfSize:size_pt weight:nw];
-    } else if (mono == 3u) {
+    } else if (mono == 4u || mono == 3u) { // 3 is what italic was before the values became bits
         NSFont *base = [NSFont systemFontOfSize:size_pt weight:nw];
         nsFont = base;
         if (base) {

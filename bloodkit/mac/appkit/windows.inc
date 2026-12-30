@@ -704,6 +704,22 @@ void bk_window_set_title(uint64_t handle, const uint8_t *title, size_t title_len
     if (t) slot->window.title = t;
 }
 
+void bk_window_set_represented_url(uint64_t handle, const uint8_t *path, size_t len) {
+    (void)handle; (void)path; (void)len;
+}
+
+void bk_window_set_document_edited(uint64_t handle, uint32_t edited) {
+    (void)handle; (void)edited;
+}
+
+void bk_window_set_subtitle(uint64_t handle, const uint8_t *text, size_t len) {
+    (void)handle; (void)text; (void)len;
+}
+
+void bk_window_settings_resize(uint64_t handle, float width, float height, uint32_t animated) {
+    (void)handle; (void)width; (void)height; (void)animated;
+}
+
 void bk_window_set_size(uint64_t handle, float w_pt, float h_pt) {
     BkWindowSlot *slot = bk_slot_get(handle);
     if (!slot) return;

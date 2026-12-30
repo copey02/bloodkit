@@ -51,6 +51,7 @@
 #include "appkit/native_controls.inc"
 
 #include "appkit/toolbar.inc"
+#include "appkit/settings_toolbar.inc"
 #include "appkit/split_view.inc"
 #include "appkit/sidebar.inc"
 

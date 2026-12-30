@@ -411,8 +411,10 @@ static uint32_t bk_encode_frame_to_texture(
         }
 
         // 2c. Optional macOS 26/27 NSScrollPocket soft top blur veil (scissored strictly to top band)
-        if (hasPocket && bk_pso(BK_PSO_SCROLL_POCKET)) {
-            BkScrollEdgePocketUniforms pu = hdr->scroll_pocket;
+        uint32_t pocketCount = hasPocket && bk_pso(BK_PSO_SCROLL_POCKET) ? MIN(hdr->pocket_count, (uint32_t)BK_POCKET_MAX) : 0u;
+        for (uint32_t p = 0; p < pocketCount; p++) {
+            BkScrollEdgePocketUniforms pu = hdr->pockets[p];
+            if ((uint32_t)pu.edge != BK_POCKET_EDGE_TOP) continue;
             pu.resolution = (BkVec2){ (float)pxW, (float)pxH };
             pu.uv_scale = uvScale;
             uint32_t bandH = (uint32_t)ceilf((pu.cutoff_pt + 3.5f * fmaxf(pu.mask_sigma_pt, 10.0f)) * fmaxf(pu.backing_scale, 1.0f));

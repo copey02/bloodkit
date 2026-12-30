@@ -367,3 +367,18 @@ uint32_t bk_notice_show(uint64_t handle, uint32_t request_id, const uint8_t *mes
     });
     return 1;
 }
+
+uint32_t bk_notice_show_ex(uint64_t handle, uint32_t request_id, const uint8_t *message, size_t message_len,
+                           const uint8_t *action, size_t action_len, const uint8_t *key, size_t key_len,
+                           const uint8_t *symbol, size_t symbol_len, float duration_s, uint32_t flags) {
+    (void)key; (void)key_len; (void)symbol; (void)symbol_len; (void)duration_s; (void)flags;
+    return bk_notice_show(handle, request_id, message, message_len, action, action_len);
+}
+
+void bk_notice_dismiss(uint64_t handle, const uint8_t *key, size_t key_len) {
+    (void)handle; (void)key; (void)key_len;
+}
+
+void bk_notice_set_clearance(uint64_t handle, float bottom_pt) {
+    (void)handle; (void)bottom_pt;
+}

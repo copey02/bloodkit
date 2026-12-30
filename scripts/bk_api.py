@@ -71,6 +71,13 @@ ui_stack_fill ui_stack_ink ui_stack_layout ui_stack_pill_parts ui_text_x ui_trai
 # Public names docs/llms.txt does not list yet: {owner: {member, ...}}, or None for a whole type. `show` prints them and
 # the index leaves them out until llms.txt is regenerated.
 PENDING = {}
+# Files of work in progress. What they add to a type above is pending as well, so a new member needs no change here.
+PENDING_FILES = """
+ui_mac_settings ui_mac_inspector ui_disclosure ui_outline ui_scope_chips ui_banners_progress ui_page_bars ui_motion_live
+ui_runtime_photos
+""".split()
+# Members in those files that llms.txt does list.
+LISTED = {"App.settings_window"}
 # Things apps ask for that no declarative control draws.
 UNSUPPORTED = {
     "webview": "No built-in web view. fx.open_url opens a page in the browser.",
@@ -88,9 +95,21 @@ DETAILS = {}  # (root, kit) -> (signatures, details), for bkd: every_signature r
 
 def signatures(kit, root=".", env=None):
     """{owner: {member: signature}, "Functions": {name: signature}}, as the index lists them."""
-    return {owner: {name: sig for name, sig in members.items() if name not in (PENDING.get(owner) or ())}
+    new = pending_members(Path(root, kit or "bloodkit"))
+    return {owner: {name: sig for name, sig in members.items()
+                    if name not in (PENDING.get(owner) or ()) and f"{owner}.{name}" not in new}
             for owner, members in every_signature(kit, root, env).items()
             if PENDING.get(owner, ()) is not None}
+
+
+def pending_members(folder):
+    """The "Type.member" names that PENDING_FILES declare, but for LISTED."""
+    found = set()
+    for name in PENDING_FILES:
+        path = Path(folder, "src", name + ".blood")
+        if path.exists():
+            found.update(m[2] for m in map(DECL.match, path.read_text().splitlines()) if m and m[1] == "fn" and "." in m[2])
+    return found - LISTED
 
 
 def source_docs(folder):

@@ -1270,7 +1270,8 @@ CGImageRef bk_metal_snapshot_rect_cgimage(BkMetalEngine *eng,
     BkFrameHeader snapHdr = *hdr;
     snapHdr.width_pt = (float)cw / scale;
     snapHdr.height_pt = (float)ch / scale;
-    memset(&snapHdr.scroll_pocket, 0, sizeof(snapHdr.scroll_pocket));
+    memset(snapHdr.pockets, 0, sizeof(snapHdr.pockets));
+    snapHdr.pocket_count = 0;
 
     BkUIInstance *shUI = (ui_count > 0 && ui) ? (BkUIInstance *)malloc(ui_count * sizeof(BkUIInstance)) : NULL;
     if (shUI) {

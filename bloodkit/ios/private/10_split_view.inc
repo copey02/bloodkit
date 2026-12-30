@@ -711,3 +711,9 @@
 }
 
 @end
+
+void bk_ios_split_set_secondary_zoom(uint64_t handle, const uint8_t *source_id, size_t source_len,
+                                     float x, float y, float w, float h, float corner_radius) {
+    (void)handle; (void)source_id; (void)source_len;
+    (void)x; (void)y; (void)w; (void)h; (void)corner_radius;
+}

@@ -212,6 +212,8 @@ pub const EV_SHEET_ACTION: u32            = 72u32
 pub const EV_NOW_PLAYING: u32             = 73u32
 /// iOS: a long press on selectable text (`a`: 1 it began, 2 the finger moved, 3 it lifted)
 pub const EV_TEXT_SELECT: u32             = 74u32
+/// Mac: a pane of the Settings window's toolbar was clicked (`a`: its index, `d`: the window)
+pub const EV_SETTINGS_PANE: u32           = 75u32
 pub const EV_REPEAT_TICK: u32             = 69u32
 pub const EV_TIMER_FIRED: u32             = 70u32
 pub const EV_USER_MSG: u32                = 66u32
@@ -304,6 +306,7 @@ pub const NTF_FORCE_TEXT: u32 = 16u32
 pub const NTF_OCCLUDED: u32   = 32u32
 pub const NTF_SEARCH: u32     = 64u32
 pub const NTF_PLAIN: u32      = 128u32 // Mac: no bezel, for a field in a form row
+pub const NTF_SMALL: u32      = 16384u32 // Mac: a small control, for an inspector's rows
 
 pub const NTF_POLL_CHANGED: u32   = 1u32
 pub const NTF_POLL_SUBMITTED: u32 = 2u32
@@ -541,6 +544,16 @@ pub fn BackdropUniforms.default() -> BackdropUniforms {
     }
 }
 
+/// The edge a scroll pocket blurs (`BK_POCKET_EDGE_*`). Only a top pocket is drawn until the shader reads `edge` and `area`.
+pub const POCKET_EDGE_TOP: u32    = 0u32
+pub const POCKET_EDGE_BOTTOM: u32 = 1u32
+pub const POCKET_EDGE_LEFT: u32   = 2u32
+pub const POCKET_EDGE_RIGHT: u32  = 3u32
+/// A soft ring around `area`, for glass that floats over content
+pub const POCKET_EDGE_HALO: u32   = 4u32
+/// Pockets in one frame
+pub const POCKET_MAX: u64         = 4u64
+
 @repr(C, nopad) @derive(Copy)
 pub struct ScrollEdgePocketUniforms {
     pub resolution: Vec2
@@ -551,8 +564,15 @@ pub struct ScrollEdgePocketUniforms {
     pub backing_scale: f32
     pub intensity: f32
     pub is_light_mode: f32
-    pub pad0: f32
+    /// A `POCKET_EDGE_*`
+    pub edge: f32
     pub tint_color: Vec4
+    /// x, y, width and height in points: the band of a side or bottom pocket, or the glass a halo surrounds
+    pub area: Vec4
+    pub radius_pt: f32
+    pub pad0: f32
+    pub pad1: f32
+    pub pad2: f32
 }
 
 pub fn ScrollEdgePocketUniforms.default() -> ScrollEdgePocketUniforms {
@@ -565,8 +585,13 @@ pub fn ScrollEdgePocketUniforms.default() -> ScrollEdgePocketUniforms {
         backing_scale: 2.0,
         intensity: 0.0,
         is_light_mode: 0.0,
-        pad0: 0.0,
+        edge: 0.0,
         tint_color: Vec4.zero(),
+        area: Vec4.zero(),
+        radius_pt: 0.0,
+        pad0: 0.0,
+        pad1: 0.0,
+        pad2: 0.0,
     }
 }
 
@@ -683,7 +708,8 @@ pub struct FrameHeader {
     pub flags: u32
 
     pub backdrop: BackdropUniforms
-    pub scroll_pocket: ScrollEdgePocketUniforms
+    /// `pocket_count` of them, with `FRAME_SCROLL_POCKET` set
+    pub pockets: [ScrollEdgePocketUniforms; 4]
     pub liquid_field: LiquidFieldUniforms
     pub stage_3d: [Vec4; 3]
 
@@ -695,10 +721,12 @@ pub struct FrameHeader {
     pub glyph_layer_count: [u32; 6]
     pub cutout_count: u32
     pub glass_region_count: u32
+    pub pocket_count: u32
 }
 
 pub fn FrameHeader.empty() -> FrameHeader {
     let z = Vec4.zero()
+    let p = ScrollEdgePocketUniforms.default()
     FrameHeader {
         width_pt: 1280.0,
         height_pt: 800.0,
@@ -709,7 +737,7 @@ pub fn FrameHeader.empty() -> FrameHeader {
         era_timeline: 1.0,
         flags: 0u32,
         backdrop: BackdropUniforms.default(),
-        scroll_pocket: ScrollEdgePocketUniforms.default(),
+        pockets: [p, p, p, p],
         liquid_field: LiquidFieldUniforms.empty(),
         stage_3d: [z, z, z],
         ui_layer_offset: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
@@ -720,6 +748,7 @@ pub fn FrameHeader.empty() -> FrameHeader {
         glyph_layer_count: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
         cutout_count: 0u32,
         glass_region_count: 0u32,
+        pocket_count: 0u32,
     }
 }
 
@@ -1295,6 +1324,8 @@ pub const SURFACE_CLEAR: u32 = 1024u32          // iOS: a sheet on UIKit's glass
 pub const MAC_SHEET_CONFIRM_ENABLED: u32 = 1u32
 pub const MAC_SHEET_HAS_CANCEL: u32      = 2u32
 priv const MAC_SHEET_QUEUE_ACTIONS: u32   = 4u32
+/// The confirm button destroys something. The same bit as `SHEET_CFG_DESTRUCTIVE`.
+pub const MAC_SHEET_DESTRUCTIVE: u32     = 16384u32
 /// The width of a Mac sheet in points, `kSheetW` in mac/appkit/canvas/popovers_and_sheets.inc
 pub const MAC_SHEET_W: f32 = 470.0
 
@@ -1312,6 +1343,7 @@ pub const SHEET_CFG_ZOOM_DIM_BLUR: u32    = 1024u32
 pub const SHEET_CFG_ZOOM_ALIGN: u32       = 2048u32
 pub const SHEET_CFG_ZOOM_FROM_ACCESSORY: u32 = 4096u32
 pub const SHEET_CFG_NOW_PLAYING: u32 = 8192u32
+pub const SHEET_CFG_DESTRUCTIVE: u32 = 16384u32
 
 @repr(C, nopad) @derive(Copy, Eq)
 pub struct SheetDetentC {
@@ -1385,6 +1417,9 @@ pub const MTB_COMPACT: u32     = 2u32
 pub const MTB_SHOW_TITLE: u32  = 4u32
 pub const MTB_LIGHT_MODE: u32  = 8u32
 pub const MTB_SHOW_LABELS: u32 = 16u32
+pub const MTB_CUSTOMIZABLE: u32 = 32u32
+pub const MTB_AUTOSAVE: u32    = 64u32
+pub const MTB_STYLE_EXPANDED: u32 = 128u32
 
 pub const MTB_SEP_AUTO: u32   = 0u32
 pub const MTB_SEP_NONE: u32   = 1u32
@@ -1414,6 +1449,7 @@ pub const MTB_IFLAG_HIGH_PRIORITY: u32 = 64u32
 pub const MTB_IFLAG_NO_INDICATOR: u32  = 128u32
 pub const MTB_IFLAG_UNBORDERED: u32    = 256u32
 pub const MTB_IFLAG_OVER_INSPECTOR: u32 = 512u32
+pub const MTB_IFLAG_DESTRUCTIVE: u32   = 1024u32
 
 pub const MTB_POLL_ACTIVE: u32    = 1u32
 pub const MTB_POLL_CLICKED: u32   = 2u32
@@ -2030,7 +2066,24 @@ pub struct MacAccessoryConfigC {
     pub btn2_lbl_len: u32
     /// The artwork's texture; 0 while there is none, which shows the placeholder symbol.
     pub artwork_tex: u32
+    /// Points between the window's bottom edge and the bar's usual place, for a status or path bar.
+    pub bottom_inset: f32 = 0.0
 }
+
+/// One pane of the Settings window's toolbar, matching `BkSettingsPaneItem` in bloodkit_abi.h.
+@repr(C, nopad) @derive(Copy)
+pub struct SettingsPaneItemC {
+    pub id_off: u32
+    pub id_len: u32
+    pub title_off: u32
+    pub title_len: u32
+    pub symbol_off: u32
+    pub symbol_len: u32
+}
+
+pub const NOTICE_FLAG_STICKY: u32  = 1u32
+pub const NOTICE_FLAG_ERROR: u32   = 2u32
+pub const NOTICE_FLAG_SPINNER: u32 = 4u32
 
 @repr(C, nopad) @derive(Copy)
 pub struct MacCoverConfigC {

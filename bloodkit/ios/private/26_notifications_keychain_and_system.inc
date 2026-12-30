@@ -494,6 +494,16 @@ uint32_t bk_open_panel_multi(uint64_t handle, const uint8_t *title, size_t title
 
 void bk_window_set_tabbing_mode(uint64_t handle, uint32_t mode) { (void)handle; (void)mode; }
 void bk_window_merge_all_tabs(uint64_t handle) { (void)handle; }
+void bk_window_set_represented_url(uint64_t handle, const uint8_t *path, size_t len) { (void)handle; (void)path; (void)len; }
+void bk_window_set_document_edited(uint64_t handle, uint32_t edited) { (void)handle; (void)edited; }
+void bk_window_set_subtitle(uint64_t handle, const uint8_t *text, size_t len) { (void)handle; (void)text; (void)len; }
+void bk_window_settings_resize(uint64_t handle, float width, float height, uint32_t animated) {
+    (void)handle; (void)width; (void)height; (void)animated;
+}
+void bk_settings_toolbar_sync(uint64_t handle, const BkSettingsPaneItem *items, size_t count, uint32_t selected,
+                              const uint8_t *strings, size_t strings_len) {
+    (void)handle; (void)items; (void)count; (void)selected; (void)strings; (void)strings_len;
+}
 uint32_t bk_drag_out_file(uint64_t handle, const uint8_t *path, size_t path_len) { (void)handle; (void)path; (void)path_len; return 0; }
 void bk_dock_set_progress(float progress_01) { (void)progress_01; }
 

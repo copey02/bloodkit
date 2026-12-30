@@ -24,6 +24,8 @@ pub struct UiMenuBarItemPlan {
     pub checked: bool
     pub is_separator: bool
     pub menu_id: u32
+    /// Mac: takes the place of the item above it while Option is held
+    pub is_alternate: bool = false
 }
 
 @derive(Eq)
@@ -167,6 +169,13 @@ pub struct UiRowPlan {
     /// What a page that is pushed with `Page.zoom_from` grows out of, and its corners (below 0 for the picture's own)
     pub zoom_id: str = ""
     pub zoom_radius: f32 = -1.0
+    /// Of a row in an outline: how deep it is, 0 at the top, and whether it has rows under it that it shows (`expanded`) or hides
+    pub is_outline: bool = false
+    pub depth: u32 = 0u32
+    pub has_children: bool = false
+    pub expanded: bool = false
+    /// What its arrow is clicked by, "" without one
+    pub toggle_id: str = ""
 }
 
 pub fn UiRowPlan.new(index: u64, id: str, full_id: str) -> UiRowPlan {
@@ -242,6 +251,8 @@ pub struct UiCollectionPlan {
     pub key_place: UiKeyPlace
     /// And that row was moved to with a key: show it
     pub key_scrolls: bool
+    /// Its rows form a tree, see `UiRowPlan.depth`
+    pub is_outline: bool = false
 }
 
 // Form control item kinds
@@ -271,6 +282,15 @@ pub const UI_CTRL_IMAGE_BTN: u32     = 23u32
 pub const UI_CTRL_BUTTON_ROW: u32    = 24u32
 /// The header of a page (`p.header`). Only the runtime makes one, out of `UiPagePlan.header`
 pub const UI_CTRL_HEADER: u32        = 25u32
+/// Filters in a row (`UiControlPlan.chips`)
+pub const UI_CTRL_CHIPS: u32         = 26u32
+/// A row that shows and hides the controls after it with its `disclosure_id`. `bool_val`: it is open
+pub const UI_CTRL_DISCLOSURE: u32    = 27u32
+/// A notice in the page (`UiControlPlan.banner`)
+pub const UI_CTRL_BANNER: u32        = 28u32
+/// How far something is, `f64_val` of 0 to 1, or below 0 while nobody knows
+pub const UI_CTRL_PROGRESS: u32      = 29u32
+pub const UI_CTRL_PROGRESS_RING: u32 = 40u32
 
 // Canvas drawing commands for s.canvas(...)
 pub const UI_CV_RECT: u32   = 1u32
@@ -512,7 +532,86 @@ pub struct UiControlPlan {
     pub rich: UiRichPlan = UiRichPlan {}
     /// The picture that the page it is on zooms into
     zoom_hero: bool = false
+    /// What a `UI_CTRL_CHIPS` shows
+    pub chips: Option<UiScopePlan> = .None
+    /// What a `UI_CTRL_BANNER` says
+    pub banner: Option<UiBannerPlan> = .None
+    /// The `UI_CTRL_DISCLOSURE` of the same section that shows and hides this control, "" for none
+    pub disclosure_id: str = ""
+    /// How many disclosures it is in
+    pub indent: u32 = 0u32
 }
+
+/// One filter of a scope bar or of chips.
+@derive(Eq)
+pub struct UiScopeItemPlan {
+    pub id: str
+    pub label: str
+    pub symbol: str = ""
+    pub count: Option<u64> = .None
+    pub selected: bool = false
+    pub disabled: bool = false
+}
+
+/// The filters above a page's list, or in a form as chips.
+@derive(Eq)
+pub struct UiScopePlan {
+    pub id: str
+    pub items: Vec<UiScopeItemPlan>
+    /// Any number of them can be on, not just one
+    pub multi: bool = false
+    pub ax_label: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum UiBannerKind { Info, Warning, Error, Offline, Syncing }
+
+/// A quiet strip that says something about the page or section it is on.
+@derive(Eq)
+pub struct UiBannerPlan {
+    pub id: str
+    pub kind: UiBannerKind = .Info
+    pub title: str
+    pub message: str = ""
+    /// "" for the symbol of its kind
+    pub symbol: str = ""
+    pub button_id: str = ""
+    pub button_label: str = ""
+    /// What its close button is clicked by, "" without one
+    pub dismiss_id: str = ""
+    pub progress: Option<f32> = .None
+}
+
+/// The strip along the bottom of a Mac page: a line of text in the middle, small buttons and a slider at its end.
+@derive(Eq)
+pub struct UiStatusBarPlan {
+    pub text: str
+    pub buttons: Vec<UiRowButtonPlan> = Vec.new()
+    /// "" without a slider
+    pub slider_id: str = ""
+    pub slider_label: str = ""
+    pub slider_val: f64 = 0.0
+    pub slider_min: f64 = 0.0
+    pub slider_max: f64 = 1.0
+    pub progress: Option<f32> = .None
+}
+
+@derive(Eq)
+pub struct UiPathItemPlan {
+    pub id: str
+    pub label: str
+    pub symbol: str = ""
+}
+
+/// Where the page is, from the outermost place to the one it shows.
+@derive(Eq)
+pub struct UiPathBarPlan {
+    pub items: Vec<UiPathItemPlan>
+}
+
+/// How the forms of a page look. `Automatic`: compact in a Mac's inspector, and grouped anywhere else.
+@derive(Copy, Eq)
+pub enum UiFormStyle { Automatic, Grouped, Inspector, Plain }
 
 /// Whether a form section stands in a box. `Auto` leaves out the box of a section that has no text around it and holds
 /// nothing but buttons or pictures, which have shapes of their own.
@@ -529,12 +628,18 @@ pub struct UiFormSectionPlan {
     pub footer: str
     pub controls: Vec<UiControlPlan>
     pub style: UiSectionStyle = .Auto
+    /// Its title is a button that shows and hides its controls
+    pub is_disclosure: bool = false
+    /// What that button is clicked by, and what its motion is kept under
+    pub disclosure_id: str = ""
+    pub disclosure_open: bool = true
 }
 
 /// Whether a control is a button or a picture with a shape of its own, which a box around it would only repeat. A lone
 /// button of the Mac is a push button; on iOS it is a row of text, and so belongs in a card, as in Settings.
 priv fn ui_control_has_shape(kind: u32, is_ios: bool) -> bool {
     kind == UI_CTRL_BUTTON_ROW || kind == UI_CTRL_PROMINENT_BTN || kind == UI_CTRL_IMAGE || kind == UI_CTRL_IMAGE_BTN
+        || kind == UI_CTRL_CHIPS || kind == UI_CTRL_BANNER
         || (!is_ios && (kind == UI_CTRL_BUTTON || kind == UI_CTRL_DESTRUCT_BTN))
 }
 
@@ -570,6 +675,8 @@ pub enum UiEmptyKind {
     NoData,
     /// A search or filter found nothing (`no_results`)
     NoResults,
+    /// An inspector with nothing selected to be about
+    NoSelection,
 }
 
 pub struct UiGridMetrics {
@@ -602,6 +709,9 @@ pub struct UiGridItemPlan {
     pub note_tint: UiTint = .Gray
     pub foot: str = ""
     pub symbol_tint: UiTint = .Default
+    /// An http(s) picture, and the ThumbHash that stands for it until it is there
+    pub remote_url: str = ""
+    pub thumbhash: str = ""
 }
 
 @derive(Eq)
@@ -783,6 +893,17 @@ pub struct UiPagePlan {
     pub zoom_from: str = ""
     /// What `p.header` says and does. Its picture is in the `hero_` fields
     pub header: Option<UiHeaderPlan> = .None
+    pub form_style: UiFormStyle = .Automatic
+    /// The strips around the page's content: under the bar, and at its foot
+    pub path_bar: Option<UiPathBarPlan> = .None
+    pub scope: Option<UiScopePlan> = .None
+    pub banner: Option<UiBannerPlan> = .None
+    pub status_bar: Option<UiStatusBarPlan> = .None
+}
+
+/// Whether something stands above or below the page's content that stays while it scrolls.
+priv fn ui_page_has_strips(p: UiPagePlan) -> bool {
+    p.path_bar is .Some(_) || p.scope is .Some(_) || p.banner is .Some(_) || p.status_bar is .Some(_)
 }
 
 pub fn UiPagePlan.new(id: str, title: str) -> UiPagePlan {
@@ -1201,6 +1322,8 @@ pub struct UiDestinationPlan {
     pub folder_expanded: bool = false
     /// The folder it is in, "" for none
     pub parent_id: str = ""
+    /// What an inspector without a selection says, "" for the usual words
+    pub detail_placeholder: str = ""
 }
 
 /// How the sidebar shows the destinations with `d.pinned(true)`, see `App.sidebar_pinned`.
@@ -1408,6 +1531,8 @@ pub struct UiSheetPlan {
     pub undimmed: u32 = 0u32
     pub medium_detent: bool
     pub form_sections: Vec<UiFormSectionPlan>
+    /// The confirm button destroys something
+    pub confirm_destructive: bool = false
 }
 
 pub fn UiSheetPlan.closed() -> UiSheetPlan {
@@ -1437,6 +1562,17 @@ pub struct UiSettingsPlan {
     pub page: UiPagePlan
 }
 
+/// One tab of the Settings window. `width` and `height` of 0 are those of `UiSettingsPlan`. The page of the open one is
+/// `UiSettingsPlan.page`, and the others aren't built.
+@derive(Eq)
+pub struct UiSettingsPanePlan {
+    pub id: str
+    pub title: str
+    pub symbol: str
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
 @derive(Eq)
 pub struct UiPlan {
     pub app_title: str
@@ -1455,6 +1591,17 @@ pub struct UiPlan {
     pub accessory: UiAccessoryPlan
     pub cover: UiCoverPlan
     pub sidebar: UiSidebarPlan = UiSidebarPlan.new()
+    /// The tabs of the Settings window, and the one that is open, whose page is `settings.page`
+    pub has_settings_panes: bool = false
+    pub settings_panes: Vec<UiSettingsPanePlan> = Vec.new()
+    pub settings_pane_idx: u64 = 0u64
+    /// Mac: the file the window shows, and whether it has changes that aren't saved
+    pub document_path: str = ""
+    pub document_edited: bool = false
+    /// Mac: windows can be tabs of each other
+    pub window_tabs: bool = false
+    pub toolbar_customizable: bool = false
+    pub window_subtitle: str = ""
 }
 
 pub fn UiPlan.new() -> UiPlan {

@@ -169,6 +169,7 @@ priv fn ui_ios_control_fit(mut ctx: RenderContext, c: UiControlPlan, card_w: f32
     let lh = ios_body_line_height(dt)
     let min_h = ui_ios_one_line_h(k, lh)
     let fit = UiIosRowFit { h: min_h, lines: 0u64, label_w: 0.0, below: 0.0, side_w: 0.0, error_h: 0.0 }
+    if ui_row_has_own_file(k) { fit.h = ui_own_row_h(mut ctx, c, card_w - 40.0); return fit }
     if k == UI_CTRL_TEXT_AREA || k == UI_CTRL_CANVAS || k == UI_CTRL_BAR_CHART {
         // Large text needs more than a row's usual margins for the name above it. As the row must not grow at the first
         // letter, an empty input has that room too.
@@ -431,6 +432,14 @@ priv fn ui_ios_page_scroll(mut rt: UiWindowRuntime, mut ctx: RenderContext, lay:
 priv struct UiIosFormSize {
     h: f32
     fits: Vec<UiIosRowFit>
+    /// How much of each row shows. Less than its height in a part of the form that is folded away
+    shown_hs: Vec<f32>
+}
+
+/// Height of a section's title and the space below it.
+priv fn ui_ios_form_head_h(mut ctx: RenderContext, sec: UiFormSectionPlan, card_w: f32) -> f32 needs { BkHost } {
+    let h = ui_ios_header_height(mut ctx, card_w, sec.title)
+    if sec.is_disclosure { ui_fold_head_h(mut ctx, sec, card_w - 40.0, h) } else { h }
 }
 
 /// Whether a section ends without the edge of a card. Then the room below it looks larger than it is.
@@ -464,6 +473,7 @@ priv fn ui_ios_form_size(mut ctx: RenderContext, card_w: f32, sections: [UiFormS
     let flush = (ctx.surface_flags & SURFACE_TOP_FLUSH) != 0u32
     let total_h: f32 = 0.0
     let fits: Vec<UiIosRowFit> = Vec.with_capacity(16u64)
+    let shown_hs: Vec<f32> = Vec.with_capacity(16u64)
     for si in 0..sections.len() {
         let sec = sections[si].clone()
         // As in `ui_ios_draw_form_sections`
@@ -472,15 +482,19 @@ priv fn ui_ios_form_size(mut ctx: RenderContext, card_w: f32, sections: [UiFormS
         let alone = plain && sec.controls.len() == 1u64
         // The room above the first section of a block belongs to the page
         if si > 0u64 || standalone { total_h = total_h + ui_ios_form_gap(sections, si, flush) }
-        total_h = total_h + ui_ios_header_height(mut ctx, card_w, sec.title)
+        total_h = total_h + ui_ios_form_head_h(mut ctx, sec, card_w)
+        let above = total_h
+        let first_row = shown_hs.len()
         for ci in 0..sec.controls.len() {
-            let fit = ui_ios_row_fit(mut ctx, sec.controls[ci], if ui_ios_fills_row(sec.controls[ci], alone) { card_w } else { row_w }, alone)
+            let fit = ui_ios_row_fit(mut ctx, sec.controls[ci], (if ui_ios_fills_row(sec.controls[ci], alone) { card_w } else { row_w }) - ui_fold_indent(sec.controls[ci], true), alone)
             total_h = total_h + fit.h
             fits.push(fit)
+            shown_hs.push(fit.h)
         }
+        if ui_can_fold(sec) { total_h = above + ui_fold_rows(mut ctx, sec, mut shown_hs, first_row) }
         if sec.footer.len() > 0u64 { total_h = total_h + ios_section_footer_height(mut ctx, card_w, sec.footer) }
     }
-    UiIosFormSize { h: total_h, fits: move fits }
+    UiIosFormSize { h: total_h, fits: move fits, shown_hs: move shown_hs }
 }
 
 /// Draws a form that scrolls below `top_y`, or, with `at`, one block of a page whose top is at that height on screen.
@@ -606,19 +620,22 @@ priv fn ui_ios_draw_form_sections(
     for si in 0..sections.len() {
         let sec = sections[si].clone()
         if si > 0u64 || at is .None { y = y + ui_ios_form_gap(sections, si, flush) }
-        if sec.title.len() > 0u64 {
+        let head_h = if sec.is_disclosure { ui_ios_form_head_h(mut ctx, sec, card_w) } else { 0.0 }
+        if sec.is_disclosure && ui_fold_draw_head(mut ctx, layer, sec, Rect.new(card_x, y, card_w, head_h)) {
+            y = y + head_h
+        } else if sec.title.len() > 0u64 {
             y = ios_section_header_in(mut ctx, card_x, y + 10.0, card_w, sec.title)
         }
         let card_h: f32 = 0.0
         for ci in 0..sec.controls.len() {
-            card_h = card_h + size.fits[row0 + ci].h
+            card_h = card_h + size.shown_hs[row0 + ci]
         }
         let card_r = Rect.new(card_x, y, card_w, card_h)
         // Without a card what is in the section is as wide as the cards above and below. A filled button alone in it takes the
         // place of a card.
         let plain = ui_section_is_plain(sec, true)
         let alone = plain && sec.controls.len() == 1u64
-        if !plain { ios_grouped_card(mut ctx, card_r) }
+        if !plain && (card_h > 0.0 || !sec.is_disclosure) { ios_grouped_card(mut ctx, card_r) }
 
         let ry = y
         for ci in 0..sec.controls.len() {
@@ -627,9 +644,15 @@ priv fn ui_ios_draw_form_sections(
             let rh = fit.h - fit.error_h
             let is_last = ci + 1u64 >= sec.controls.len()
             let wide = plain && !ui_ios_fills_row(c, alone)
-            let row_x = if wide { card_x - 20.0 } else { card_x }
-            let row_w = if wide { card_w + 40.0 } else { card_w }
+            let indent = ui_fold_indent(c, true)
+            let row_x = (if wide { card_x - 20.0 } else { card_x }) + indent
+            let row_w = (if wide { card_w + 40.0 } else { card_w }) - indent
             let row_r = Rect.new(row_x, ry, row_w, rh)
+            let row_top = ry
+            let shown_h = size.shown_hs[row0 + ci]
+            let is_cut = shown_h < fit.h
+            if is_cut && shown_h <= 0.0 { continue } // folded away
+            if is_cut { ctx_push_clip(mut ctx, Rect.new(card_x, ry, card_w, shown_h)) }
             let lx = row_x + 20.0
             let rx = row_x + row_w - 20.0
             let hits = ctx.hit_regions.len()
@@ -834,6 +857,8 @@ priv fn ui_ios_draw_form_sections(
                 } else {
                     ui_draw_canvas_control(mut rt, mut ctx, win_handle, layer, cr, c, sys)
                 }
+            } else if ui_row_has_own_file(c.kind) {
+                if ui_own_row_draw(mut rt, mut ctx, layer, row_r, Rect.new(lx, ry, row_w - 40.0, rh), c) { moving = true }
             }
 
             // VoiceOver finds these at their whole row, as in SwiftUI, and goes on to the ones that are out of sight. The
@@ -865,6 +890,7 @@ priv fn ui_ios_draw_form_sections(
                 ctx_add_rect(mut ctx, layer, Rect.new(card_x + 20.0, ry + fit.h - 1.0, card_w - 40.0, 1.0), ctx.palette.divider, 0.0, 0.0, Color.clear())
             }
             ry = ry + fit.h
+            if is_cut { ctx_pop_clip(mut ctx); ry = row_top + shown_h }
         }
         row0 = row0 + sec.controls.len()
         y = y + card_h
@@ -899,7 +925,9 @@ priv fn ui_ios_draw_list_row_visuals(
         ios_list_row_selection(mut ctx, card_r, draw_r)
     }
     let chevron = row.show_chevron && !show_split_selection
-    ui_ios_row(mut ctx, Rect.new(draw_r.x, draw_r.y, row_w, draw_r.h), row, pic, chevron, show_sep, sys)
+    if row.is_outline { ui_outline_draw(mut ctx, ctx_current_layer(ctx, LAYER_BASE_CHROME), Rect.new(draw_r.x, draw_r.y, row_w, draw_r.h), row) }
+    let indent = ui_outline_indent(row, true)
+    ui_ios_row(mut ctx, Rect.new(draw_r.x + indent, draw_r.y, row_w - indent, draw_r.h), row, pic, chevron, show_sep, sys)
     if row.inline_btn_label.len() > 0u64 && row.inline_btn_id.len() > 0u64 {
         let layer = ctx_current_layer(ctx, LAYER_BASE_CHROME)
         let bm = ctx_measure_text(mut ctx, row.inline_btn_label, 14.0, 600u32, false)
@@ -1015,6 +1043,7 @@ priv fn ui_ios_register_list_row_regions(
         hr.has_menu = row.context_actions.len() > 0u64
         ctx_add_hit(mut ctx, hr)
     }
+    if row.is_outline { ui_outline_regions(mut rt, mut ctx, Rect.new(draw_r.x, draw_r.y, row_w, draw_r.h), row) }
     // Hosted UIKit UIContextMenuInteraction press-and-hold lifted row preview (ONLY `context_actions` — never auto-including swipes on iOS!)
     ui_ios_context_menu(mut ctx, row.full_id, draw_r, 12.0, row.context_actions, sys.secondary_grouped_bg, false)
     if row.inline_btn_label.len() > 0u64 && row.inline_btn_id.len() > 0u64 {
@@ -1109,7 +1138,7 @@ priv fn ui_ios_draw_collection(
         let heads = rt.scrolls[li].header_hs.clone()
         let feet = rt.scrolls[li].footer_hs.clone()
         let view_h = (lay.win_h - top_y - lay.insets.bottom).to_f64()
-        rt_vary_rows(mut rt, mut ctx, UiVaryAt { page_id: page_id.clone(), block_id: block_id.clone(), sc: sc_idx, top: list_top, view_h, width: row_w, is_tiled: host_tiled_scroll_is_enabled() }, col, heads.view_of(), feet.view_of())
+        rt_vary_rows(mut rt, mut ctx, UiVaryAt { page_id: page_id.clone(), block_id: block_id.clone(), sc: sc_idx, top: list_top, view_h, width: row_w, is_tiled: ui_ios_page_tiles(page) }, col, heads.view_of(), feet.view_of())
     }
     let moving = ui_ios_draw_placed_collection(mut rt, mut ctx, lay, top_y, page, col, places.view_of(), sc_idx, li, row_h, row_w, show_split_selection, at)
     if !varies { rt.scrolls[li].places = move places }
@@ -1181,18 +1210,19 @@ priv fn ui_ios_draw_placed_collection(
         rt_note_rows(mut rt, ui_shown_list(col, rt.scrolls[li].varies, block_id, sc_idx, places, row_h, list_top, 0.0, (lay.win_h - top_y - lay.insets.bottom).to_f64(), 0.0))
         rt_take_goals(mut rt, ctx, sc_idx, page_id, body_h)
         ui_ios_scroll_page(mut rt, mut ctx, lay, sc_idx, page, top_y, body_h)
+        if ui_page_has_strips(page) { ctx_untile_last_scroll(mut ctx) }
     }
     let sy: f64 = if at is .None { rt.scrolls[sc_idx].ios_y.offset_y_f64 } else { 0.0 }
     let moving = at is .None && (rt.scrolls[sc_idx].ios_y.dragging || rt.scrolls[sc_idx].ios_y.velocity_y.abs() > 0.5)
 
-    if at is .None && host_tiled_scroll_is_enabled() {
+    if at is .None && ui_ios_page_tiles(page) {
         if !rt.tile_fill_only {
             ctx_flush_native_scroll_for_tiles(mut ctx)
         }
         let inset_t = rt.scrolls[sc_idx].ios_y.content_inset_top
         let inset_adj = if top_y > inset_t { inset_t } else { top_y }
         let base_c_y: f64 = (top_y - inset_adj).to_f64() + list_top
-        let extra_h: u32 = (if show_split_selection { 1u32 } else { 0u32 }) ^ (col.sections_sig >> 32u64).to_u32()
+        let extra_h: u32 = (if show_split_selection { 1u32 } else { 0u32 }) ^ (col.sections_sig >> 32u64).to_u32() ^ ui_outline_tile_sig(ctx, col)
         let gen = ui_tile_content_gen(rt.state_gen ^ (ctx.prefs.layout_rtl.to_u64() << 63u32) ^ (ctx.prefs.diff_without_color.to_u64() << 62u32), ctx.is_light_mode, 1u32, ctx.prefs.increase_contrast, ctx.dynamic_type_scale, lay.win_w, total_rows_ios, ctx.palette.accent, ctx.palette.selection_row_bg, extra_h)
         let cgen = ui_tile_gen_for_rows(ui_tile_gen_for_rows(gen, base_c_y, row_h), card_x.to_f64(), card_w)
         if rt.scrolls[li].varies { cgen = rt_varied_gen(rt, block_id, cgen) }
@@ -1425,7 +1455,7 @@ priv fn ui_ios_draw_grid(
             } else {
                 ctx_add_image_fill(mut ctx, layer, art_r, tex_id, tex_w, tex_h, 10.0, 1.0)
             }
-        } else {
+        } else if !ui_grid_draw_stand_in(mut ctx, layer, art_r, 10.0, item) {
             ctx_add_rect(mut ctx, layer, art_r, ctx.palette.surface_subtle, 10.0, 0.0, Color.clear())
             let sym = if item.placeholder_symbol.len() > 0u64 { item.placeholder_symbol } else { "photo" }
             ctx_add_symbol(mut ctx, layer, sym, rect_center_x(art_r), rect_center_y(art_r), gm.tile_w * 0.24, 400u32, ctx.palette.text_tertiary, VIBRANCY_NONE)
@@ -1468,6 +1498,10 @@ priv fn ui_ios_grid_height(lay: SafeAreaLayout, grid: UiGridPlan) -> f64 {
     ui_grid_height(ui_grid_layout(ios_card_w(lay), grid.min_tile_w, true, grid.card_h), grid.total_count)
 }
 
+/// Whether a list alone on this page is drawn in tiles. The strips around a page stand over its content, and tiles are above
+/// all that the page draws.
+priv fn ui_ios_page_tiles(page: UiPagePlan) -> bool needs { BkHost } { host_tiled_scroll_is_enabled() && !ui_page_has_strips(page) }
+
 priv fn ui_ios_draw_page_surface(
     mut rt: UiWindowRuntime,
     mut host: IOSHostState,
@@ -1486,6 +1520,7 @@ priv fn ui_ios_draw_page_surface(
         ui_ios_draw_blocks(mut rt, mut host, page, 0.0, show_split_selection)
     }
     if !rt.tile_fill_only { ui_sync_ios_reorder_rows(mut rt, mut host.ctx) }
+    if !rt.tile_fill_only && ui_page_has_strips(page) && ui_ios_draw_page_strips(mut rt, mut host.ctx, host.win.handle, ios_surface_layout(host.ctx, host), page) { moving = true }
     rt.hides_chevrons = false
     moving
 }
@@ -1526,8 +1561,9 @@ priv fn ui_ios_draw_blocks(
     show_split_selection: bool
 ) -> bool needs { BkHost } {
     let lay = ios_surface_layout(host.ctx, host)
+    if ui_page_has_strips(page) { lay = ui_ios_strips_layout(mut rt, mut host.ctx, lay, page) }
     if rt.tile_fill_only {
-        if page.blocks.len() == 1u64 && page.blocks[0].kind == UI_BLOCK_COLLECTION {
+        if page.blocks.len() == 1u64 && page.blocks[0].kind == UI_BLOCK_COLLECTION && ui_ios_page_tiles(page) {
             return ui_ios_draw_collection(mut rt, mut host.ctx, lay, lay.insets.top, page, page.collections[page.blocks[0].first], show_split_selection, .None)
         }
         return false
@@ -1538,7 +1574,7 @@ priv fn ui_ios_draw_blocks(
     let top_y = lay.insets.top
     let n = page.blocks.len()
     // The tiles of a list alone on its page have the background in them, and the host shows it around them
-    let is_tiled = n == 1u64 && page.blocks[0].kind == UI_BLOCK_COLLECTION && host_tiled_scroll_is_enabled()
+    let is_tiled = n == 1u64 && page.blocks[0].kind == UI_BLOCK_COLLECTION && ui_ios_page_tiles(page)
     if !is_tiled { ctx_add_rect(mut host.ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, lay.win_w, lay.win_h), bg, 0.0, 0.0, Color.clear()) }
     if n == 0u64 || (n == 1u64 && page.blocks[0].kind == UI_BLOCK_EMPTY) {
         // The words stay in the middle of the screen while the page behind them is pulled, as SwiftUI's do over a list.
@@ -1875,7 +1911,7 @@ pub fn ui_render_ios(
     // skips UITabBar/UINavigationBar sync, HitRegion/AX/swipe rebuilds, and full-screen CAMetalLayer presents!
     if rt.tile_fill_only && rt.present_count > 0u64 && !plan.sheet.open && !rt.sheet_was_open && !plan.cover.open && !rt.cover_was_open {
         rt.tiled_render_ok = false
-        host.ctx.time = rt.last_now_s.to_f32()
+        ctx_set_now_s(mut host.ctx, rt.last_now_s)
         if use_split {
             let dest = plan.destinations[active_di.to_u64()]
             if ios_split_page_begin(mut host.ctx, 0u32, 0u32) {
@@ -1966,7 +2002,8 @@ pub fn ui_render_ios(
     }
     rt.prev_photo_frame = rt.photo_frame
     rt.photo_frame = rt.photo_uses
-    ctx_begin_frame(mut host.ctx, host.win.handle, host.win.width_pt, host.win.height_pt, host.win.scale, host.win.prefs.is_dark == 0u32, rt.last_now_s.to_f32(), host.win.prefs)
+    ctx_begin_frame_at(mut host.ctx, host.win.handle, host.win.width_pt, host.win.height_pt, host.win.scale, host.win.prefs.is_dark == 0u32, rt.last_now_s, host.win.prefs)
+    ui_motion_begin_frame(mut rt, mut host.ctx, plan)
 
     // Collect iOS-visible destinations (skip sidebar_only)
     let ios_dests: Vec<u64> = Vec.new()
@@ -2083,6 +2120,7 @@ pub fn ui_render_ios(
             let pp = dest.pushed_pages[pi]
             let _ = ios_split_push_secondary(mut sb, ui_bar_title(rt, pp), ui_bar_subtitle(rt, pp), pp.back_title, HNAV_LARGE_NEVER)
             ui_ios_add_toolbar_to_split(mut sb, 1u32, pp)
+            ui_ios_split_zoom(host.win.handle, host.ctx, pp)
         }
         let _ = ios_split_sync(mut host.ctx, sb)
         if ui_ios_canvases_ask(mut rt, mut host, dest, true) { return ui_ios_stop_for_canvases(mut rt, mut host.ctx) }
@@ -2129,6 +2167,7 @@ pub fn ui_render_ios(
         return ui_ios_stop_for_canvases(mut rt, mut host.ctx)
     }
     if !rt.tile_fill_only && ctx_drawn_motion_runs(mut host.ctx) { moving = true }
+    if !rt.tile_fill_only && ui_motion_end_frame(mut rt, mut host.ctx, plan) { moving = true }
 
     // When hosted navigation or split pages cover the window, the root BKIOSCanvasView behind
     // UINavigationController / UITabBarController / UISplitViewController is completely occluded;
