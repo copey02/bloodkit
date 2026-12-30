@@ -15,7 +15,8 @@ For `RenderContext`, custom Metal passes, audio/video, and raw events, see [LOW_
 A toolbar holds at most 5 items; from 4, put the less-used ones in `p.toolbar_menu`. Exactly one `.Primary`, declared
 last, for the page's confirmation or single main action; never for Add or Delete (`.Plain`). Outline symbols only; word
 labels only for Edit, Done, Cancel, Save and Select. On a detail page: a hero picture only for one media entity; form
-sections hold fields and values; the item's action is a toolbar `.Primary`, never `s.prominent_button` in a section.
+sections hold fields and values; the item's action is a toolbar `.Primary`, a button in `p.header`, or one filled button
+in an untitled section of its own, which has no box. Never among fields, nor under a section title.
 Call `d.keep_detail()` on every list+detail destination, so the Mac inspector stays as the person left it. Empty data:
 `empty_state` (a noun title of 2–5 words, one sentence of 4–14 words, a button of at most 3 words that says what it
 does). Filtered to nothing: `no_results`, no button. Sidebar: at most 8 places, 3 headings and 20 letters a name, never
@@ -27,7 +28,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 
 | Call | Purpose |
 |---|---|
-| `app.title(t)` / `app.subtitle(s)` / `app.tint(col)` | Window / app title, subtitle, and tint color, as SwiftUI's `.tint`: controls, buttons, sliders, icons of link rows, drawn accents, and on iOS icons, bars and shapes with the tint `.Default`. Mac sidebar icons, selection & search text keep the accent color (`build-mac.sh --accent`). A dark `app.tint` makes buttons unreadable in dark mode — pick a lighter shade when `!app.is_light_mode()` |
+| `app.title(t)` / `app.subtitle(s)` / `app.tint(col)` | Window / app title, subtitle, and tint color, as SwiftUI's `.tint`: controls, buttons, sliders, icons of link rows, drawn accents, and on iOS icons, bars and shapes with the tint `.Default`. Mac sidebar icons, selection & search text keep the accent color (`build-mac.sh --accent`). One color is enough: what BloodKit draws in the tint gets as light or dark as it has to be to read in light and dark mode and with Increase Contrast, in the same hue, and a filled button gets white or black ink to match. Pass another one for `!app.is_light_mode()` to choose the shade yourself |
 | `app.active_destination(mut win.tab)` | Bind active tab (iOS) / sidebar selection (Mac) |
 | `app.nav_path(mut win.path)` | Bind multi-level `NavPath` (synced with UIKit swipe-back) |
 | `win.path.depth()` / `win.path.top_id()` / `win.path.top_title()` | Number of pushed pages (`u64`) and the last page's ID and title (`str`). At the root, depth is zero and both strings are empty |
@@ -150,6 +151,7 @@ item where it was dropped at once; if the next frame has it elsewhere, it goes t
 | `p.virtual_list(id, count) { r => ... }` | Virtualised single-section list (100k+ rows, on iPhone each as tall as its text) |
 | `p.collection(id, count) { c => ... }` | Full collection (sections, Mac table columns, sort, selection); `count` is the rows of all sections |
 | `c.column(name, width, min_width)` | Declare macOS table column. The first one takes the width that is left over, like Name in the Finder, so put the text that needs it there. In a narrower pane each shrinks towards its `min_width`. A table by itself then scrolls sideways, and one on a page with other blocks shrinks further |
+| `c.column_right(name, width, min_width)` | The same for numbers to compare: heading and cells end at the column's right edge, and digits have one width |
 | `c.sort(mut col_name, mut asc)` | Bind sortable Mac table header column & direction |
 | `natural_order(names, ascending)` / `natural_cmp(a, b)` | The order to show names in, as Finder sorts: `Track 2` before `Track 10`, `Élan` beside `elan` (Latin letters) |
 | `c.with_selection(mut win.selected) { c => ... }` | Multi-select on Mac (`⌘A`, Shift, Cmd, and the arrow keys and typing as in `NSTableView`); split grey highlight on Duo/iPad (off on iPhone). Declare the rows inside it: `⌘A` and Shift-click then reach every row. They build all rows once; `c.id_at { i => id }` before `c.rows` (`c.section_id_at(count) { i => id }` per section) builds only their ids. With several lists or grids on a page, `⌘A`, the arrow keys and typing are for the one clicked last, at first for the first one that binds a selection |
@@ -210,7 +212,9 @@ On iOS a form's text follows the user's text size, except in a segmented control
 
 | Call | Purpose |
 |---|---|
-| `f.section(title) { s => ... }` / `f.section_ex(title, footer) { s => ... }` | Inset-grouped card (iOS) / grouped form box (Mac) |
+| `f.section(title) { s => ... }` / `f.section_ex(title, footer) { s => ... }` | Inset-grouped card (iOS) / grouped form box (Mac). A section without a title or footer that holds nothing but buttons or pictures has no box: they stand on the page itself. So leave the title out over a row of buttons |
+| `f.plain(title) { s => ... }` / `f.plain_ex(title, footer) { s => ... }` | A section without a box, whatever it holds |
+| `s.style(style)` | The same choice inside a section, a `UiSectionStyle`: `.Auto` as above, `.Grouped` with a box, `.Plain` without |
 | `s.text(t)` / `s.value(label, val)` / `s.paragraph(t)` / `s.loading(label)` | Wrapping static text, key/value row, wrapping paragraph (same behavior as `s.text`), spinner row |
 | `s.photo_row(id, label, path, placeholder_sym, msg)` | Async-loaded thumbnail row, its picture cut to a square + tap action |
 | `s.image(id, path_or_url, height, placeholder_sym)` / `s.image_ex(id, path_or_url, height, radius, fit, placeholder_sym, ax_label)` / `s.image_button(id, label, path_or_url, height, radius, placeholder_sym, msg)` | Full-width async image (crop-to-fill or `fit = true` letterbox, explicit VoiceOver label, or clickable image button) |
@@ -229,7 +233,7 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `s.text_field_submit(id, label, mut text, placeholder, move on_submit)` | Bind a single-line field (all four text arguments are `str`). Return updates the binding before sending `on_submit` (`Msg`). Read the submitted text from state in `on` |
 | `s.text_area(id, label, mut text, height)` | Hosted `UITextView` / `NSTextView` |
 | `s.button(id, label, msg)` / `s.destructive_button(id, label, msg)` | Standard / destructive action row: red on iOS; on the Mac a plain push button, as SwiftUI's |
-| `s.prominent_button(id, label, sym, msg)` / `s.prominent_button_tinted(id, label, sym, tint, msg)` | Filled button as wide as the form (`UIButton` / `NSButton`). Alone in its section on iOS it takes the place of the card. For an item's action take a `.Primary` toolbar button instead |
+| `s.prominent_button(id, label, sym, msg)` / `s.prominent_button_tinted(id, label, sym, tint, msg)` | Filled button as wide as the form (`UIButton` / `NSButton`). In an untitled section of its own it stands on the page without a box. Its ink reads on any tint. For an item's main action a `.Primary` toolbar button or `h.primary` in `p.header` is the first choice |
 | `s.button_row { b => ... }` | Two to five buttons side by side, as an `HStack` of buttons in SwiftUI: `b.button(id, label, sym, role, msg)`, `b.icon(id, label, sym, role, msg)` for a symbol alone (`label` is its tooltip and VoiceOver name), `b.button_ex(id, label, sym, icon_only, role, tooltip, disabled, msg)`. `.Primary` is the filled one. On iPhone, buttons that don't fit side by side come closer first and then go on to a second line, whole; on Mac their texts are cut. Works in a page, an inspector, a sheet, a cover and Settings |
 | `s.canvas(id, h, ax_label) { cv => cv.rect/cv.line/cv.circle/cv.text/mono_text/text_right/text_center/text_fit(...) }` | Custom Metal canvas slot inside a form, `cv.width` by `cv.height` points. Pictures, symbols, buttons and drags are in [Pages you draw yourself](#pages-you-draw-yourself). `cv.width` is the real width from the first frame on. To choose the height by it, keep it in `Win`: `draw` runs again before the frame is shown. `cv.text(text, x, y, size, weight, tint)` starts at `x`, `cv.text_right(text, right_x, y, ...)` ends at `right_x` and `cv.text_center(text, center_x, y, ...)` has its middle at `center_x`, both by the text's real width. `cv.text_fit(text, x, y, max_w, size, weight, tint)` cuts text wider than `max_w` with `...`, and draws nothing if even that has no room. `cv.mono_text` takes what `cv.text` takes and draws in SF Mono. In all of them `.Default` is the label color, `.Gray` the secondary label's and `.Accent` the app's tint. For all five, `y` is the top of a line box `size * 1.3` high, not the baseline or the middle. Right to left, BloodKit mirrors the whole canvas and its texts, so always draw it left to right |
 

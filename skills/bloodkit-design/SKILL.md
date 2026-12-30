@@ -26,9 +26,12 @@ direction and the app's existing design before any default here.
 |---|---|---|
 | Move between the main areas | `app.destination` | Tabs on iPhone, sidebar on the Mac. Use `app.page` for an app with one area |
 | Pick an item and read or edit it | `d.pages(path)` with `app.nav_path` | Beside the list where there is room, pushed where there isn't. Recipe `master-detail` |
-| Inspect an item without leaving the list | `d.detail`, and `d.pushed_page` in compact width | The Mac's inspector. Same item ID in both. Recipe `inspector` |
-| Scan rows of text | `d.virtual_list` or `d.collection` | On the Mac, `c.column` makes it a table. Use one when people compare values |
+| Inspect an item without leaving the list | `d.detail`, and `d.pushed_page` in compact width | The Mac's inspector. Same item ID in both. Add `d.keep_detail()`, so it stays open or closed as the person left it. Recipe `inspector` |
+| See one album, person or book and act on it | `p.header` or `d.header` | Artwork, title and buttons on the page itself, and what belongs to it below. Not for a plain record: a form does |
+| Scan rows of text | `d.virtual_list` or `d.collection` | On the Mac, `c.column` makes it a table. Use one when people compare values, with `c.column_right` for numbers |
 | Browse by picture | `d.grid`, or `d.adaptive_collection` when a detail opens beside it | The second turns into rows when narrow. Recipe `adaptive-grid` |
+| Browse by text, such as notes or snippets | `p.cards` or `d.cards` | A title and as much text as fits on each |
+| Read along with a conversation, a log or an agent | `p.chat` or `d.chat` | Follows its end while text streams in, and brings the composer |
 | Change values or settings | `p.form` with sections | On the Mac, app settings go in `app.settings_window` |
 | Do one short task and return | `app.sheet` | Always `sh.cancel`; add `sh.dirty` when work can be lost. Recipe `sheet-form` |
 | Confirm something destructive | `fx.confirm_destructive` | Where it can be undone, act at once and offer `fx.notice` with Undo |
@@ -54,6 +57,9 @@ Check the Capability Matrix in `docs/API.md` before you promise a map, web, came
   and the overflow menu say.
 - Keep a page to three or so buttons and move the rest to `p.toolbar_menu`. `bk audit` faults more than five.
 - Use `.Primary` for a confirmation such as Done, once per page at most. Add and New are `.Plain`.
+- A button on the page (`s.prominent_button`, `s.button_row`) gets a section of its own, without a title. Such a section has no
+  box, so the button stands on the page. Never put a section title over a row of buttons, nor a filled button among fields.
+- For another section without a box, such as a line of explanation, use `f.plain`. For artwork with actions, use `p.header`, not a form.
 - Name the action, not the agreement: "Add Plant", not "OK".
 - A command only in a context menu or swipe stays hidden. Offer it somewhere visible too.
 - On the Mac, give frequent commands `app.shortcut`, which also puts them in the menu bar.
@@ -65,8 +71,10 @@ Check the Capability Matrix in `docs/API.md` before you promise a map, web, came
 - **Text size.** Lists and forms grow and wrap with the user's text size. Canvas text doesn't: scale it by
   `app.inputs.dynamic_type_scale` and let the layout grow with it. Read `app.inputs` into a local before `app.destination { d => ... }`, where `app` can't be
   named.
-- **Color.** Prefer the semantic tints (`.Default`, `.Gray`, `.Accent`), which follow light and dark. Check an `app.tint` in both. Never
-  tell a state by color alone; add a symbol or a word.
+- **Color.** Prefer the semantic tints (`.Default`, `.Gray`, `.Accent`), which follow light and dark. One `app.tint` is
+  enough: it gets lighter or darker, in its own hue, until it reads in light, dark and Increase Contrast, and filled buttons get
+  the ink that reads on them. A canvas color of your own gets none of that, so check it in all three. Never tell a state by color alone; add a
+  symbol or a word.
 - **Symbols.** Names are plain strings, so nothing stops a wrong one from building. Every symbol must exist on iOS 17.4 and, for
   the Mac, on macOS 15. Check with the `sf-symbols-catalog` skill if it is installed, or in Apple's SF Symbols app.
 - **Canvas.** Lay out by `cv.width` and `cv.height`. Give it a real `ax_label`, make each control a `cv.tap_region` or `cv.drag_region` with a label of
@@ -80,8 +88,12 @@ Check the Capability Matrix in `docs/API.md` before you promise a map, web, came
 ```sh
 ./bin/bk dev mac              # or dev ios
 ./bin/bk look mac             # narrow and wide, light and dark
+./bin/bk look mac --surface sheet    # an open sheet alone, or popover. --scene NAME opens it
+./bin/bk look mac --record --act 'click "Toggle Inspector"'   # every frame of what that moves, in one picture
 ./bin/bk look ios             # iPhone and iPhone Duo: light, dark and the largest text
+./bin/bk audit --craft --beauty      # what Apple's apps keep to: bars, buttons, sections, empty pages, contrast. Fix every fault
 ./bin/bk audit --stress       # cut-off, overlapping, unnamed, tiny or pale parts, also right to left and with long words
+./bin/bk scorecard            # grades the whole app out of 100, 20 of them for how it looks
 ```
 
 Open the pictures and judge them; a clean audit is not a good design. Use realistic content, long names included, and look at the empty

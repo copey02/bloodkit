@@ -21,9 +21,7 @@ RECIPES = ROOT / "recipes"
 BK_RECIPE = SCRIPTS / "bk_recipe.py"
 BK_LINT = SCRIPTS / "bk_lint.py"
 
-ALIASES = dict(bk_api.ALIASES)
-ALIASES.update(dict(a="Accessory", b="ButtonRow", cv="CanvasScope", g="GridItem",
-                    i="AdaptiveItem", n="NowPlaying", w="Worker"))
+ALIASES = bk_api.ALIASES
 PRIMITIVES = {"to_i8", "to_i16", "to_i32", "to_i64", "to_u8", "to_u16", "to_u32", "to_u64",
               "to_f32", "to_f64", "to_usize", "to_isize", "len", "is_empty", "clone"}
 FIELDS = {("CanvasScope", "width"), ("CanvasScope", "height"), ("Destination", "root"),
@@ -57,13 +55,6 @@ QUERIES = [
 # Recipes newer than recipes/uncovered.txt: members only they use may still be listed there until the release
 # regenerates it.
 NEWER = ()
-# Types the API index has listed only since recipes/uncovered.txt was last written. Their members may be missing there
-# until `test-recipes.py --update-uncovered` adds them; from then on they are checked like any other.
-UNTRIAGED = set("""
-AdaptiveItem Chat ChatComposer ChatPrompt ChatStep ChatStepOptions ChatMessageOptions ChatPictures ChatChoices
-ChatCompletion ChatQueued RichFind UiRichSelection MarkdownOptions CodeOptions DiffOptions TableColumn SwipeAction
-NotifyAction CanvasDragOptions DataLoadResult UiClock
-""".split())
 
 
 def code_lines(folder, files=("src/state.blood", "src/draw.blood")):
@@ -226,6 +217,8 @@ def audit_coverage(entries):
     universe = {f"{owner}.{name}" for owner, methods in index.items() for name in methods}
     uncovered_path = RECIPES / "uncovered.txt"
     if UPDATE_UNCOVERED:
+        # A reason that somebody wrote stays
+        known = dict(line.split(" — ", 1) for line in uncovered_path.read_text().splitlines() if " — " in line)
         missing = sorted(universe - used)
         lines = []
         for name in missing:
@@ -239,7 +232,7 @@ def audit_coverage(entries):
                 reason = "selective media/effect surface; covered by examples/player"
             else:
                 reason = "specialised member outside the recipe idioms"
-            lines.append(f"{name} — {reason}\n")
+            lines.append(f"{name} — {known.get(name, reason)}\n")
         uncovered_path.write_text("".join(lines))
     entries_txt = uncovered_path.read_text().splitlines()
     listed = {}
@@ -254,8 +247,7 @@ def audit_coverage(entries):
     missing = universe - used
     stale = set(listed) - missing - (used - used_members(RECIPES, index, skip=NEWER))
     assert not stale, "uncovered.txt mentions covered or unknown members: " + ", ".join(sorted(stale)[:8])
-    waiting = UNTRIAGED - {name.split(".")[0] for name in listed}
-    absent = {name for name in missing - set(listed) if name.split(".")[0] not in waiting}
+    absent = missing - set(listed)
     assert not absent, "uncovered BloodKit members not triaged: " + ", ".join(sorted(absent)[:8])
     for name in used:
         assert name in universe, f"used member {name} is not in the public API index"

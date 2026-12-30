@@ -50,7 +50,8 @@ run in a single scene. Change state in `on` or through a control's `mut` binding
 A toolbar holds at most 5 items; from 4, put the less-used ones in `p.toolbar_menu`. Exactly one `.Primary`, declared
 last, for the page's confirmation or single main action; never for Add or Delete (`.Plain`). Outline symbols only; word
 labels only for Edit, Done, Cancel, Save and Select. On a detail page: a hero picture only for one media entity; form
-sections hold fields and values; the item's action is a toolbar `.Primary`, never `s.prominent_button` in a section.
+sections hold fields and values; the item's action is a toolbar `.Primary`, a button in `p.header`, or one filled button
+in an untitled section of its own, which has no box. Never among fields, nor under a section title.
 Call `d.keep_detail()` on every list+detail destination, so the Mac inspector stays as the person left it. Empty data:
 `empty_state` (a noun title of 2–5 words, one sentence of 4–14 words, a button of at most 3 words that says what it
 does). Filtered to nothing: `no_results`, no button. Sidebar: at most 8 places, 3 headings and 20 letters a name, never
