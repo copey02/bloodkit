@@ -626,8 +626,21 @@ static UIDatePickerMode bk_date_picker_mode(double v) {
                 NSArray<NSString *> *parts = [itemsText componentsSeparatedByString:@"\t"];
                 if (parts.count > 2) {
                     BKIOSHostedButton *rb = (BKIOSHostedButton *)ctrl;
-                    rb.configuration = bk_row_button_configuration(parts[0], parts[1], (c->flags & BK_NCTL_STYLE_PROMINENT) != 0u, parts.count > 3,
+                    UIButtonConfiguration *rcfg = bk_row_button_configuration(parts[0], parts[1], (c->flags & BK_NCTL_STYLE_PROMINENT) != 0u, parts.count > 3,
                         (c->flags & BK_NCTL_STYLE_DESTRUCTIVE) != 0u ? UIColor.systemRedColor : [UIColor colorWithRed:c->tint_r green:c->tint_g blue:c->tint_b alpha:c->tint_a]);
+                    if (parts.count > 3 && [parts[3] isEqualToString:@"large"]) {
+                        // In a page's header: as high as its row makes it, and a circle without a title
+                        rcfg.buttonSize = UIButtonConfigurationSizeLarge;
+                        UIFont *semibold = [UIFontMetrics.defaultMetrics scaledFontForFont:[UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold]];
+                        rcfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithFont:semibold scale:UIImageSymbolScaleMedium];
+                        rcfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *in) {
+                            NSMutableDictionary<NSAttributedStringKey, id> *out = [in mutableCopy];
+                            out[NSFontAttributeName] = semibold;
+                            return out;
+                        };
+                        if (!rcfg.title) rcfg.contentInsets = NSDirectionalEdgeInsetsZero;
+                    }
+                    rb.configuration = rcfg;
                     rb.toolTip = parts[2].length > 0 ? parts[2] : nil;
                 } else {
                 UIButtonConfiguration *bcfg = (c->flags & BK_NCTL_STYLE_PROMINENT) != 0u

@@ -219,25 +219,25 @@ priv fn ui_button_pair(ctx: RenderContext, t: UiTint, sys: SystemColors) -> (Col
 }
 
 /// A prominent button drawn by BloodKit, where the host has none of its own.
-priv fn ui_draw_filled_button(mut ctx: RenderContext, layer: u32, r: Rect, id: str, label: str, symbol: str, a11y_label: str, pair: (Color, Color), radius: f32, disabled: bool) needs { BkHost } {
+priv fn ui_draw_filled_button(mut ctx: RenderContext, layer: u32, r: Rect, id: str, label: str, symbol: str, a11y_label: str, pair: (Color, Color), radius: f32, disabled: bool, size_pt: f32 = 0.0, weight: u32 = 500u32) needs { BkHost } {
     let pressed = !disabled && ctx.pressed_id == id
     let dim: f32 = if disabled { 0.45 } else { 1.0 }
     let fill = if pressed { shift_oklab_lightness(pair.0, if pair.1.r > 0.5 { -0.05 } else { 0.04 }) } else { pair.0 }
     let hc = ctx.prefs.increase_contrast != 0u32
     ctx_add_rect(mut ctx, layer, r, color_with_alpha(fill, dim), radius, if hc { 1.0 } else { 0.0 }, if hc { ctx.palette.border_strong } else { Color.clear() })
     let ink = color_with_alpha(pair.1, if disabled { 0.6 } else { 1.0 })
-    let sz = if ctx.is_ios_platform { ctx_ios_font(ctx, 13.0) } else { 13.0 }
+    let sz = if size_pt > 0.0 { size_pt } else if ctx.is_ios_platform { ctx_ios_font(ctx, 13.0) } else { 13.0 }
     let has_symbol = symbol.len() > 0u64
     let gap: f32 = if has_symbol && label.len() > 0u64 { 6.0 } else { 0.0 }
     let sym_w: f32 = if has_symbol { sz + 2.0 } else { 0.0 }
     let room = r.w - 16.0 - sym_w - gap
-    let tm = if label.len() > 0u64 { ctx_measure_text(mut ctx, label, sz, 500u32, false) } else { Size.new(0.0, 0.0) }
+    let tm = if label.len() > 0u64 { ctx_measure_text(mut ctx, label, sz, weight, false) } else { Size.new(0.0, 0.0) }
     let tw = fmin_f32(tm.w, room)
     let x = rect_center_x(r) - (sym_w + gap + tw) * 0.5
-    if has_symbol { ctx_add_symbol(mut ctx, layer, symbol, x + sym_w * 0.5, rect_center_y(r), sz, 500u32, ink, VIBRANCY_NONE) }
+    if has_symbol { ctx_add_symbol(mut ctx, layer, symbol, x + sym_w * 0.5, rect_center_y(r), sz, weight, ink, VIBRANCY_NONE) }
     if label.len() > 0u64 {
         ctx_push_decorative(mut ctx)
-        let _ = ctx_add_text_truncated(mut ctx, layer, label, x + sym_w + gap, r.y + (r.h - tm.h) * 0.5, room + 0.5, sz, 500u32, false, ink, VIBRANCY_NONE)
+        let _ = ctx_add_text_truncated(mut ctx, layer, label, x + sym_w + gap, r.y + (r.h - tm.h) * 0.5, room + 0.5, sz, weight, false, ink, VIBRANCY_NONE)
         ctx_pop_decorative(mut ctx)
     }
     let hit = HitRegion.new(id, r, 24, AX_ROLE_BUTTON, a11y_label)
@@ -448,6 +448,7 @@ priv fn ui_page_with_hero(page: UiPagePlan) -> UiPagePlan {
             hc.f32_val = page.hero_radius
             hc.shadow = page.hero_shadow
         }
+        if page.header is .Some(h) { hc = ui_header_control(page, h) }
         let ctrls: Vec<UiControlPlan> = Vec.with_capacity(1u64)
         ctrls.push(move hc)
         out.form_sections = Vec.with_capacity(page.form_sections.len() + 1u64)
@@ -469,9 +470,14 @@ priv fn ui_page_with_hero(page: UiPagePlan) -> UiPagePlan {
 
 /// The same where the hero has `avail` points to fit in, which it remembers: when they changed, what is below stands
 /// somewhere else than `draw` thought.
-priv fn ui_page_with_hero_in(mut rt: UiWindowRuntime, page: UiPagePlan, avail: f32) -> UiPagePlan {
+priv fn ui_page_with_hero_in(mut rt: UiWindowRuntime, mut ctx: RenderContext, page: UiPagePlan, avail: f32) -> UiPagePlan needs { BkHost } {
     let out = ui_page_with_hero(page)
     out.form_sections[0].controls[0].zoom_hero = page.zoom_from.len() > 0u64
+    if page.header is .Some(_) {
+        out.form_sections[0].controls[0].fit_side = ui_header_side(page.hero_fit_side, ctx.viewport.h)
+        out.hero_image_height = ui_measure_header(mut rt, mut ctx, page, out.form_sections[0].controls[0], avail)
+        return out
+    }
     if page.hero_fit_side <= 0.0 { return out }
     let side = ui_fit_side(out.form_sections[0].controls[0], avail)
     out.hero_image_height = side
@@ -481,9 +487,9 @@ priv fn ui_page_with_hero_in(mut rt: UiWindowRuntime, page: UiPagePlan, avail: f
     out
 }
 
-/// Whether a section is a page's fitted hero, which stands on the page itself and not in a box.
+/// Whether a section is a page's fitted hero or its header, which stand on the page itself and not in a box.
 priv fn ui_is_fitted_hero(sec: UiFormSectionPlan) -> bool {
-    sec.controls.len() == 1u64 && sec.controls[0].fit_side > 0.0 && sec.controls[0].bool_val
+    sec.controls.len() == 1u64 && (sec.controls[0].kind == UI_CTRL_HEADER || (sec.controls[0].fit_side > 0.0 && sec.controls[0].bool_val))
 }
 
 /// The radius of a fitted picture for one point of the radius the app gave it. The shader rounds a picture as SwiftUI does,

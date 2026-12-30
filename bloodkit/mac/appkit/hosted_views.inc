@@ -717,6 +717,7 @@ void bk_row_button_size(const uint8_t *label, size_t label_len, const uint8_t *s
 @property (nonatomic, assign) double prevStepperVal;
 @property (nonatomic, copy) NSString *lastItems;
 @property (nonatomic, assign) CGFloat buttonSymbolSize;
+@property (nonatomic, assign) BOOL largeButton;
 @property (nonatomic, copy) NSString *lastLabel;
 @property (nonatomic, copy) NSArray *switchTint; // what the switch's filter was made for
 @property (nonatomic, assign) BOOL dirtyChanged;

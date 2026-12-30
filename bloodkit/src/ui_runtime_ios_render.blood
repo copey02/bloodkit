@@ -131,6 +131,7 @@ priv fn ui_ios_control_fit(mut ctx: RenderContext, c: UiControlPlan, card_w: f32
     let min_h = ui_ios_one_line_h(k, lh)
     let fit = UiIosRowFit { h: min_h, lines: 0u64, label_w: 0.0, below: 0.0, side_w: 0.0, error_h: 0.0 }
     if k == UI_CTRL_TEXT_AREA || k == UI_CTRL_CANVAS || k == UI_CTRL_BAR_CHART { fit.h = c.height + 30.0; return fit }
+    if k == UI_CTRL_HEADER { fit.h = ui_header_fit(mut ctx, c, card_w).h; return fit }
     if c.fit_side > 0.0 { fit.h = if c.bool_val { ui_fit_side(c, card_w) } else { ui_fit_side(c, card_w - 40.0) + 30.0 }; return fit }
     if k == UI_CTRL_IMAGE || k == UI_CTRL_IMAGE_BTN { fit.h = if c.bool_val { c.height } else { c.height + 30.0 }; return fit }
     if k == UI_CTRL_BUTTON_ROW {
@@ -393,7 +394,7 @@ priv fn ui_ios_form_size(mut ctx: RenderContext, card_w: f32, sections: [UiFormS
     for si in 0..sections.len() {
         let sec = sections[si].clone()
         // The room above the first section of a block belongs to the page
-        if si > 0u64 || standalone { total_h = total_h + ui_ios_section_gap(si == 0u64, sec.title.len() > 0u64, si > 0u64 && sections[si - 1u64].footer.len() > 0u64, flush) }
+        if si > 0u64 || standalone { total_h = total_h + (if si == 0u64 && ui_is_header(sec) { ui_ios_header_gap(flush) } else { ui_ios_section_gap(si == 0u64, sec.title.len() > 0u64, si > 0u64 && sections[si - 1u64].footer.len() > 0u64, flush) }) }
         total_h = total_h + ui_ios_header_height(mut ctx, card_w, sec.title)
         for ci in 0..sec.controls.len() {
             let fit = ui_ios_row_fit(mut ctx, sec.controls[ci], card_w, sec.controls.len() == 1u64)
@@ -528,7 +529,7 @@ priv fn ui_ios_draw_form_sections(
     let after_footer = false
     for si in 0..sections.len() {
         let sec = sections[si].clone()
-        if si > 0u64 || at is .None { y = y + ui_ios_section_gap(si == 0u64, sec.title.len() > 0u64, after_footer, flush) }
+        if si > 0u64 || at is .None { y = y + (if si == 0u64 && ui_is_header(sec) { ui_ios_header_gap(flush) } else { ui_ios_section_gap(si == 0u64, sec.title.len() > 0u64, after_footer, flush) }) }
         after_footer = sec.footer.len() > 0u64
         if sec.title.len() > 0u64 {
             y = ios_section_header_in(mut ctx, card_x, y + 10.0, card_w, sec.title)
@@ -690,6 +691,8 @@ priv fn ui_ios_draw_form_sections(
                 }
             } else if c.kind == UI_CTRL_BUTTON_ROW {
                 ui_draw_button_row(mut ctx, layer, Rect.new(lx, ry + 15.0, card_w - 40.0, rh - 30.0), c)
+            } else if c.kind == UI_CTRL_HEADER {
+                ui_draw_header(mut rt, mut ctx, win_handle, layer, row_r, c)
             } else if c.kind == UI_CTRL_PROMINENT_BTN {
                 ui_draw_prominent_button(mut ctx, layer, if !bare { Rect.new(lx, ry + 15.0, card_w - 40.0, rh - 30.0) } else if big { row_r } else { rect_inset(row_r, 0.0, 0.85) }, c, sys)
             } else if c.kind == UI_CTRL_IMAGE || c.kind == UI_CTRL_IMAGE_BTN {
@@ -1384,8 +1387,10 @@ priv fn ui_ios_draw_page_surface(
     if !rt.tile_fill_only { ui_forget_zoom_sources(mut host.ctx) }
     let hero_h = ui_page_hero_height(PLATFORM_IOS, page)
     let moving = if hero_h > 0.0 {
-        let with_hero = ui_page_with_hero_in(mut rt, page, ios_card_w(ios_surface_layout(host.ctx, host)))
-        ui_ios_draw_blocks(mut rt, mut host, with_hero, ui_page_hero_height(PLATFORM_IOS, with_hero), show_split_selection)
+        let with_hero = ui_page_with_hero_in(mut rt, mut host.ctx, page, ios_card_w(ios_surface_layout(host.ctx, host)))
+        let on = ui_ios_draw_blocks(mut rt, mut host, with_hero, ui_page_hero_height(PLATFORM_IOS, with_hero), show_split_selection)
+        ui_note_header_title(mut rt, page)
+        on
     } else {
         ui_ios_draw_blocks(mut rt, mut host, page, 0.0, show_split_selection)
     }
@@ -1398,6 +1403,7 @@ priv fn ui_ios_draw_page_surface(
 priv fn ui_ios_page_top(ctx: RenderContext, page: UiPagePlan) -> f64 {
     let b = page.blocks[0]
     if b.kind == UI_BLOCK_COLLECTION { return ui_ios_list_top(ctx, page.collections[b.first]) }
+    if b.kind == UI_BLOCK_FORM && ui_is_header(page.form_sections[b.first]) { return ui_ios_header_gap((ctx.surface_flags & SURFACE_TOP_FLUSH) != 0u32).to_f64() }
     if b.kind == UI_BLOCK_FORM { return ui_ios_section_gap(true, ui_block_has_header(page, b), false, (ctx.surface_flags & SURFACE_TOP_FLUSH) != 0u32).to_f64() }
     12.0
 }
@@ -1937,7 +1943,7 @@ pub fn ui_render_ios(
         let dest = plan.destinations[active_di.to_u64()]
         hosted_bars_enable_nav_pages(mut hb, true, false)
         // Level 0 (root page) — empty back_title gives iOS 27 chevron-only back button!
-        hosted_bars_push_level(mut hb, dest.root_page.title, dest.root_page.subtitle, dest.root_page.back_title, HNAV_LARGE_ALWAYS)
+        hosted_bars_push_level(mut hb, ui_bar_title(rt, dest.root_page), ui_bar_subtitle(rt, dest.root_page), dest.root_page.back_title, ui_ios_large_title(dest.root_page))
         ui_ios_add_toolbar_to_bars(mut hb, dest.root_page)
         if dest.root_page.has_search {
             let srev = if dest.root_page.search_rev != 0u32 { dest.root_page.search_rev } else { rt.search_rev }
@@ -1946,7 +1952,7 @@ pub fn ui_render_ios(
         // Pushed pages (multi-level NavPath or compact detail push)
         for pi in 0..dest.pushed_pages.len() {
             let pp = dest.pushed_pages[pi]
-            hosted_bars_push_level(mut hb, pp.title, pp.subtitle, pp.back_title, HNAV_LARGE_NEVER)
+            hosted_bars_push_level(mut hb, ui_bar_title(rt, pp), ui_bar_subtitle(rt, pp), pp.back_title, HNAV_LARGE_NEVER)
             ui_ios_zoom_level(mut hb, host.ctx, pp)
             ui_ios_add_toolbar_to_bars(mut hb, pp)
         }
@@ -1975,18 +1981,18 @@ pub fn ui_render_ios(
         ios_split_set_show_secondary(mut sb, true)
         if rt.detail_requests.now == dest.id { ios_split_reveal_secondary(mut sb) } else if rt.detail_requests.toggle == dest.id { ios_split_toggle_primary(mut sb) }
         rt.detail_requests.done()
-        let _ = ios_split_push_primary(mut sb, dest.root_page.title, dest.root_page.subtitle, dest.root_page.back_title, HNAV_LARGE_ALWAYS)
+        let _ = ios_split_push_primary(mut sb, ui_bar_title(rt, dest.root_page), ui_bar_subtitle(rt, dest.root_page), dest.root_page.back_title, ui_ios_large_title(dest.root_page))
         ui_ios_add_toolbar_to_split(mut sb, 0u32, dest.root_page)
         if dest.root_page.has_search {
             let srev = if dest.root_page.search_rev != 0u32 { dest.root_page.search_rev } else { rt.search_rev }
             ios_split_set_primary_search_rev(mut sb, dest.root_page.search_placeholder, dest.root_page.search_query, !dest.root_page.search_stays, false, srev)
         }
         ios_split_set_secondary_page(mut sb, "${dest.detail_page.pane}/${dest.detail_page.id}")
-        let _ = ios_split_push_secondary(mut sb, dest.detail_page.title, dest.detail_page.subtitle, dest.detail_page.back_title, HNAV_LARGE_NEVER)
+        let _ = ios_split_push_secondary(mut sb, ui_bar_title(rt, dest.detail_page), ui_bar_subtitle(rt, dest.detail_page), dest.detail_page.back_title, HNAV_LARGE_NEVER)
         ui_ios_add_toolbar_to_split(mut sb, 1u32, dest.detail_page)
         for pi in 0..dest.pushed_pages.len() {
             let pp = dest.pushed_pages[pi]
-            let _ = ios_split_push_secondary(mut sb, pp.title, pp.subtitle, pp.back_title, HNAV_LARGE_NEVER)
+            let _ = ios_split_push_secondary(mut sb, ui_bar_title(rt, pp), ui_bar_subtitle(rt, pp), pp.back_title, HNAV_LARGE_NEVER)
             ui_ios_add_toolbar_to_split(mut sb, 1u32, pp)
         }
         let _ = ios_split_sync(mut host.ctx, sb)

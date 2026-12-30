@@ -271,6 +271,7 @@ priv const MAC_CALENDAR_H: f32 = 148.0
 
 priv fn ui_mac_control_row_height(mut ctx: RenderContext, c: UiControlPlan, box_w: f32) -> f32 needs { BkHost } {
     if c.kind == UI_CTRL_DATE && c.bool_val { return MAC_CALENDAR_H + 20.0 }
+    if c.kind == UI_CTRL_HEADER { return ui_header_fit(mut ctx, c, box_w - 20.0).h + 20.0 }
     if c.fit_side > 0.0 { return ui_mac_form_row_height(c, 1u64) + ui_fit_side(c, box_w - 20.0) - c.height }
     if c.kind == UI_CTRL_TEXT { return ui_mac_form_row_height(c, 1u64) + ui_mac_more_lines_h(mut ctx, c.text, box_w - 20.0, 13.0, 400u32) }
     ui_mac_form_row_height(c, if c.kind == UI_CTRL_PARAGRAPH { ctx_wrap_lines(mut ctx, c.text, box_w - 20.0, 13.0, 400u32, false) } else { 1u64 })
@@ -632,7 +633,7 @@ priv fn ui_mac_draw_form_sections(
             row_i = row_i + 1u64
             // A drawn row out of sight is skipped. AppKit's own controls go on: they must stay where the page puts them
             let kind = sec.controls[ci].kind
-            let hosted = (kind >= UI_CTRL_SWITCH && kind <= UI_CTRL_DESTRUCT_BTN) || kind == UI_CTRL_PROMINENT_BTN || kind == UI_CTRL_BUTTON_ROW || kind == UI_CTRL_LOADING
+            let hosted = (kind >= UI_CTRL_SWITCH && kind <= UI_CTRL_DESTRUCT_BTN) || kind == UI_CTRL_PROMINENT_BTN || kind == UI_CTRL_BUTTON_ROW || kind == UI_CTRL_HEADER || kind == UI_CTRL_LOADING
             if !hosted && (row_y + row_h + error_h + 1.0 < area.y || row_y > area.y + area.h) {
                 if sec.controls[ci].rich.rev != 0u64 {
                     ui_rich_note(mut rt, ctx, sec.controls[ci], Rect.new(box_r.x + 10.0, ui_mac_on_pixel(ctx, row_y) + 10.0, box_r.w - 20.0, sec.controls[ci].height), scroll_id, area.y, area.y + area.h - bottom)
@@ -764,6 +765,8 @@ priv fn ui_mac_draw_form_sections(
                 mac_push_button_on_layer(mut ctx, layer, c.id, br, c.label, "", if c.kind == UI_CTRL_DESTRUCT_BTN { .Destructive } else { .Bordered }, false)
             } else if c.kind == UI_CTRL_BUTTON_ROW {
                 ui_draw_button_row(mut ctx, layer, Rect.new(inner_x, ry + 10.0, box_r.w - 20.0, 24.0), c)
+            } else if c.kind == UI_CTRL_HEADER {
+                ui_draw_header(mut rt, mut ctx, win_handle, layer, Rect.new(inner_x, ry + 10.0, box_r.w - 20.0, row_h - 20.0), c)
             } else if c.kind == UI_CTRL_PROMINENT_BTN {
                 ui_draw_prominent_button(mut ctx, layer, Rect.new(inner_x, ry + 10.0, box_r.w - 20.0, 28.0), c, sys)
             } else if c.kind == UI_CTRL_IMAGE || c.kind == UI_CTRL_IMAGE_BTN {
@@ -1752,8 +1755,10 @@ priv fn ui_mac_draw_page(
     if ui_page_canvas(page) is .Some(i) { return ui_mac_draw_canvas(mut rt, mut ctx, win_handle, area, page, page.form_sections[i].controls[0], bottom) }
     let hero_h = ui_page_hero_height(PLATFORM_MACOS, page)
     if hero_h > 0.0 {
-        let with_hero = ui_page_with_hero_in(mut rt, page, ui_mac_form_box_w(ui_mac_form_area_w(page, area.w, in_inspector), in_inspector) - 20.0)
-        return ui_mac_draw_blocks(mut rt, mut ctx, win_handle, area, with_hero, ui_page_hero_height(PLATFORM_MACOS, with_hero), in_inspector, tiled, bottom)
+        let with_hero = ui_page_with_hero_in(mut rt, mut ctx, page, ui_mac_form_box_w(ui_mac_form_area_w(page, area.w, in_inspector), in_inspector) - 20.0)
+        let moving = ui_mac_draw_blocks(mut rt, mut ctx, win_handle, area, with_hero, ui_page_hero_height(PLATFORM_MACOS, with_hero), in_inspector, tiled, bottom)
+        ui_note_header_title(mut rt, page)
+        return moving
     }
     ui_mac_draw_blocks(mut rt, mut ctx, win_handle, area, page, 0.0, in_inspector, tiled, bottom)
 }
@@ -2544,6 +2549,9 @@ pub fn ui_render_mac(
     let tb_title = if title.0.len() > 0u64 { title.0 } else { plan.app_title.clone() }
     let tb_sub = if title.1.len() > 0u64 { title.1 } else { plan.app_subtitle.clone() }
     let tb = mac_toolbar_begin(ctx, tb_title, tb_sub)
+    // The window keeps its title for Mission Control and VoiceOver, but doesn't show what the page's header says already
+    let on_top = if active_di < 0i64 { true } else if pushed > 0u64 { ui_bar_has_title(rt, plan.destinations[active_di.to_u64()].pushed_pages[pushed - 1u64]) } else { ui_bar_has_title(rt, plan.destinations[active_di.to_u64()].root_page) }
+    mac_toolbar_set_show_title(mut tb, on_top)
     if want_sidebar {
         mac_toolbar_toggle_sidebar(mut tb)
         mac_toolbar_sidebar_separator(mut tb)

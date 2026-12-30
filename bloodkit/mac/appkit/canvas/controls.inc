@@ -28,6 +28,19 @@ static NSImage *bk_inked_symbol(NSImage *symbol, NSColor *ink) {
     return inked;
 }
 
+/// The symbol with `gap` more points between it and the title, which AppKit sets close to it.
+static NSImage *bk_spaced_symbol(NSImage *symbol, CGFloat gap, BOOL rtl) {
+    if (!symbol) return symbol;
+    NSSize size = symbol.size;
+    NSImage *spaced = [NSImage imageWithSize:NSMakeSize(size.width + gap, size.height) flipped:NO drawingHandler:^BOOL(NSRect r) {
+        [symbol drawInRect:NSMakeRect(NSMinX(r) + (rtl ? gap : 0.0), NSMinY(r), size.width, size.height)];
+        return YES;
+    }];
+    spaced.template = symbol.isTemplate;
+    spaced.accessibilityDescription = symbol.accessibilityDescription;
+    return spaced;
+}
+
 - (void)pushSyntheticClickAt:(CGPoint)pt {
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);
     if (!slot) return;
@@ -658,6 +671,8 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
             NSArray<NSString *> *parts = [itemsStr componentsSeparatedByString:@"\t"];
             // A third part marks a button in a row. Only a prominent one there has the app's colour; the others are plain.
             BOOL isPlain = parts.count > 2 && !isProm && !explicitTint;
+            // Play and Shuffle in the header of an album: a page's main buttons, 36 points high
+            BOOL isLarge = parts.count > 3 && [parts[3] isEqualToString:@"large"];
             NSColor *fill = isPlain ? nil : tint;
             // In a window at the back AppKit draws a prominent button grey, with its own ink
             BOOL isKey = self.window.isKeyWindow;
@@ -684,14 +699,18 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
                     }
                 } else {
                     btn.bezelStyle = NSBezelStylePush;
-                    btn.controlSize = (small || rect.size.height <= 20.0) ? NSControlSizeSmall : (isProm && isCap && rect.size.height >= 28.0) ? NSControlSizeLarge : NSControlSizeRegular;
+                    btn.controlSize = (small || rect.size.height <= 20.0) ? NSControlSizeSmall : (isLarge || (isProm && isCap && rect.size.height >= 28.0)) ? NSControlSizeLarge : NSControlSizeRegular;
+                    if (@available(macOS 26.0, *)) {
+                        if (isLarge) btn.controlSize = NSControlSizeExtraLarge;
+                    }
                 }
             }
             if (@available(macOS 26.0, *)) {
                 // AppKit can keep the same button as the page changes its style. Restore both defaults too.
                 btn.borderShape = isSubt ? NSControlBorderShapeAutomatic :
-                    isGlass && isCirc ? NSControlBorderShapeCircle :
-                    isGlass || isCap ? NSControlBorderShapeCapsule : NSControlBorderShapeAutomatic;
+                    isCirc && (isGlass || isLarge) ? NSControlBorderShapeCircle :
+                    // At this size the automatic shape is a capsule, and unlike the explicit one it stays 36 points high with a larger font
+                    isGlass || (isCap && !isLarge) ? NSControlBorderShapeCapsule : NSControlBorderShapeAutomatic;
                 btn.tintProminence = isProm ? NSTintProminencePrimary :
                     !isGlass && !isSubt && fill ? NSTintProminenceSecondary : NSTintProminenceAutomatic;
             }
@@ -706,7 +725,12 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
                 btn.bezelColor = nil;
             }
 
-            CGFloat pt = (isGlass || (isSubt && rect.size.height >= 30.0)) ? 15.0 : 13.0;
+            CGFloat pt = (isGlass || isLarge || (isSubt && rect.size.height >= 30.0)) ? 15.0 : 13.0;
+            BOOL newFont = isLarge != entry.largeButton;
+            if (newFont) {
+                entry.largeButton = isLarge;
+                btn.font = isLarge ? [NSFont systemFontOfSize:15.0 weight:NSFontWeightSemibold] : [NSFont systemFontOfSize:NSFont.systemFontSize];
+            }
             NSString *title = parts.firstObject ?: @"";
             BOOL newItems = entry.buttonSymbolSize != pt || ![entry.lastItems isEqualToString:itemsStr];
             BOOL newInk = btn.contentTintColor != ink && ![btn.contentTintColor isEqual:ink];
@@ -714,16 +738,16 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
                 entry.buttonSymbolSize = pt;
                 NSString *sym   = (parts.count > 1) ? parts[1] : @"";
                 btn.toolTip = parts.count > 2 && parts[2].length > 0 ? parts[2] : nil;
-                if (parts.count > 2) {
+                if (parts.count > 2 && !isLarge) {
                     bk_set_row_button_image(btn, sym, title.length > 0);
                 } else if (sym.length > 0) {
                     NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:(lblStr.length > 0 ? lblStr : title)];
                     if (@available(macOS 12.0, *)) {
-                        NSImageSymbolConfiguration *scfg = [NSImageSymbolConfiguration configurationWithPointSize:pt weight:NSFontWeightMedium];
+                        NSImageSymbolConfiguration *scfg = [NSImageSymbolConfiguration configurationWithPointSize:pt weight:isLarge ? NSFontWeightSemibold : NSFontWeightMedium];
                         NSImage *cfgImg = [img imageWithSymbolConfiguration:scfg];
                         if (cfgImg) img = cfgImg;
                     }
-                    btn.image = img;
+                    btn.image = isLarge && title.length > 0 ? bk_spaced_symbol(img, 3.0, btn.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) : img;
                     btn.imagePosition = (title.length > 0) ? NSImageLeading : NSImageOnly;
                     btn.imageHugsTitle = YES;
                 } else {
@@ -733,7 +757,7 @@ static NSColor *bk_unpack_nscolor(uint32_t argb) {
                 btn.image = bk_inked_symbol(btn.image, ink);
                 entry.lastItems = itemsStr;
             }
-            if (newItems || newInk || btn.controlSize != oldSize) {
+            if (newItems || newInk || newFont || btn.controlSize != oldSize) {
                 btn.contentTintColor = ink;
                 btn.title = title;  // in AppKit's own font and ink
                 if (ink && title.length > 0) {
