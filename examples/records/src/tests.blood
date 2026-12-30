@@ -1,7 +1,7 @@
 namespace records
 
 test "the last song goes round to the first" {
-    let data = init_data()
+    let data = library("")
     let win = init_win()
     let fx = bloodkit.Effects.new<Msg>()
     on(mut data, mut win, .Play(2u64, 3u64), mut fx)
@@ -11,7 +11,7 @@ test "the last song goes round to the first" {
 }
 
 test "a tick at the end of a song starts the next one" {
-    let data = init_data()
+    let data = library("")
     let win = init_win()
     let fx = bloodkit.Effects.new<Msg>()
     on(mut data, mut win, .Play(1u64, 0u64), mut fx)
@@ -21,12 +21,22 @@ test "a tick at the end of a song starts the next one" {
 }
 
 test "every song has a length" {
-    let data = init_data()
+    let data = library("")
     for i in 0..data.albums.len() { assert(data.albums[i].songs.len() == data.albums[i].lengths.len()) }
 }
 
+test "Download keeps an album, and once more lets go of it" {
+    let data = library("")
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .Download(2u64), mut fx)
+    assert(data.downloads.contains(2u64) && !data.downloads.contains(1u64))
+    on(mut data, mut win, .Download(2u64), mut fx)
+    assert(!data.downloads.contains(2u64))
+}
+
 test "a repeated song starts over" {
-    let data = init_data()
+    let data = library("")
     let win = init_win()
     let fx = bloodkit.Effects.new<Msg>()
     on(mut data, mut win, .Play(1u64, 0u64), mut fx)
@@ -34,4 +44,48 @@ test "a repeated song starts over" {
     on(mut data, mut win, .Seek(177.0), mut fx)
     on(mut data, mut win, .Tick, mut fx)
     assert(data.song == 0u64 && data.position == 0.0)
+}
+
+test "Shuffle plays every song of the album once before it comes round" {
+    for now in [0.0f64, 1.0f64, 1700000000.25f64] {
+        let data = library("")
+        let win = init_win()
+        let fx = bloodkit.Effects.with_clock<Msg>(bloodkit.UiClock.fixed(now, 0i64))
+        on(mut data, mut win, .Shuffle(1u64), mut fx)
+        assert(data.playing && data.album == 1u64 && data.position == 0.0)
+        let first = data.song
+        let heard: std.Set<u64> = std.Set.new()
+        for _ in 0..5u64 {
+            assert(heard.insert(data.song))
+            on(mut data, mut win, .Next, mut fx)
+        }
+        assert(data.song == first)
+    }
+}
+
+test "Shuffle doesn't always play the same order, and Previous goes back in it" {
+    let orders: std.Set<str> = std.Set.new()
+    for seed in 0..20u64 {
+        let text = ""
+        for k in shuffled(5u64, seed * 1000u64) { text.push("${k}") }
+        let _ = orders.insert(text)
+    }
+    assert(orders.len() > 5u64)
+    let data = library("")
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .Shuffle(2u64), mut fx)
+    let first = data.song
+    on(mut data, mut win, .Next, mut fx)
+    assert(data.song != first)
+    on(mut data, mut win, .Back, mut fx)
+    assert(data.song == first)
+    on(mut data, mut win, .Play(2u64, 1u64), mut fx)
+    on(mut data, mut win, .Next, mut fx)
+    assert(data.song == 2u64)
+}
+
+test "the covers are found from where the app was built" {
+    assert(covers_folder("/src/kit/build/look/mac/Records.app/Contents/MacOS/Records") == "/src/kit/examples/records/covers")
+    assert(covers_folder("/Applications/Records.app/Contents/MacOS/Records") == "examples/records/covers")
 }
