@@ -1201,9 +1201,23 @@ priv struct AuditPure {
     runs: Vec<AuditRun>
     /// By size, weight, font and text
     widths: Map<str, f32>
+    /// The pages of this profile that were looked at, with their widths. Most presses leave most pages as they were
+    profile: str
+    pages: Vec<(UiPagePlan, f32)>
 }
 
-priv fn audit_pure_new() -> AuditPure { AuditPure { runs: Vec.new(), widths: Map.new() } }
+priv fn audit_pure_new() -> AuditPure { AuditPure { runs: Vec.new(), widths: Map.new(), profile: "", pages: Vec.new() } }
+
+/// Whether a page has to be looked at, for the first time in this profile.
+priv fn audit_pure_fresh(p: UiAuditProfile, page: UiPagePlan, w: f32, mut pure: AuditPure) -> bool {
+    if pure.profile != p.name {
+        pure.profile = p.name.clone()
+        pure.pages.clear()
+    }
+    for i in 0..pure.pages.len() { if pure.pages[i].1 == w && pure.pages[i].0 == page { return false } }
+    pure.pages.push((page.clone(), w))
+    true
+}
 
 priv fn audit_pure_width(mut pure: AuditPure, text: str, size: f32, weight: u32, mono: bool = false) -> f32 needs { UiHost } {
     let key = "${(size * 100.0).to_u64()} ${weight}${if mono { "m" } else { "" }} ${text}"
@@ -1872,6 +1886,7 @@ priv fn audit_pure_plan(p: UiAuditProfile, plan: UiPlan, mut pure: AuditPure, mu
     let pages = audit_pure_pages(p, plan.clone())
     for i in 0..pages.len() {
         let (page, w) = pages[i].clone()
+        if !audit_pure_fresh(p, page, w, mut pure) { continue }
         let ctx = audit_pure_page(p, page, w, touch, mut pure, mut out)
         audit_rules(ctx, pure.runs, touch, Rect.new(0.0, 0.0, w, ctx.viewport.h), mut out)
     }
@@ -2112,6 +2127,26 @@ pub fn ui_audit_app_vm<Data: std.Storable, Win: std.Storable, Msg: std.Storable>
     ui_audit_app_vm_ex<Data, Win, Msg>(data, win, draw, on, UiAuditOptions {})
 }
 
+/// One of `shares` equal parts of `ui_audit_app_vm_ex`, by its profiles. The VM stops a test that goes on for too long, so
+/// `bk audit` looks at an app in several and puts their findings together.
+pub fn ui_audit_app_vm_share<Data: std.Storable, Win: std.Storable, Msg: std.Storable>(
+    data: () -> Data,
+    win: () -> Win,
+    draw: (mut Data, mut Win, mut App<Msg>) -> (),
+    on: (mut Data, mut Win, move Msg, mut Effects<Msg>) -> (),
+    options: UiAuditOptions,
+    share: u64,
+    shares: u64
+) -> UiAuditReport {
+    let all = ui_audit_profiles_with(options)
+    let mine: Vec<UiAuditProfile> = Vec.new()
+    let end = all.len() * (share + 1u64) / shares
+    for i in (all.len() * share / shares)..end { mine.push(all[i].clone()) }
+    let out = UiAuditReport.new()
+    audit_vm_profiles<Data, Win, Msg>(mine, data, win, draw, on, mut out)
+    out
+}
+
 // --- Craft rules, on the plan alone ---
 
 pub const CRAFT_TOOLBAR_MAX: u64 = 5
@@ -2239,22 +2274,32 @@ priv fn craft_toolbar(page: UiPagePlan, root: bool, mut out: UiAuditReport) {
 }
 
 /// The player bar, which has as little room as a toolbar (B5).
-priv fn craft_accessory(a: UiAccessoryPlan, mut out: UiAuditReport) {
+priv fn craft_accessory(p: UiAuditProfile, a: UiAccessoryPlan, mut out: UiAuditReport) {
     if !a.visible { return }
     out.page = "accessory"
-    let n = a.items.len()
+    for item in a.items { craft_dots(item.label, item.id, mut out) }
+    // An iPhone's bar has the first two only. On a Mac the forward button takes the place of the second
+    if p.platform != PLATFORM_MACOS { return }
+    let shown: Vec<str> = Vec.new()
+    if a.has_primary { shown.push(a.primary_label.clone()) }
+    if a.back_symbol.len() > 0u64 { shown.push(a.back_label.clone()) }
+    if a.forward_symbol.len() > 0u64 { shown.push(a.forward_label.clone()) } else if a.has_secondary { shown.push(a.secondary_label.clone()) }
     let menus = 0u64
-    for item in a.items { if item.kind == .Menu { menus = menus + 1u64 } }
-    for there in [a.has_primary, a.has_secondary, a.back_symbol.len() > 0u64, a.forward_symbol.len() > 0u64] { if there { n = n + 1u64 } }
+    for item in a.items {
+        shown.push(item.label.clone())
+        if item.kind == .Menu { menus = menus + 1u64 }
+    }
+    let n = shown.len()
     if n > CRAFT_ACCESSORY_MAX {
         craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "error", "controls", "${n} controls in the player bar, more than ${CRAFT_ACCESSORY_MAX}: keep playing and skipping, and put the others in a menu")
     } else if n == CRAFT_ACCESSORY_MAX && menus == 0u64 {
         craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "note", "controls", "${n} controls in the player bar and no menu for the ones used less")
     }
-    for item in a.items { craft_dots(item.label, item.id, mut out) }
-    let second = a.secondary_label.trim()
-    if a.has_secondary && a.forward_symbol.len() > 0u64 && second.len() > 0u64 && craft_low(second) == craft_low(a.forward_label) {
-        craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "error", "twice", "“${second}” is in the player bar twice: declare a.secondary_button or a.forward_button, not both")
+    for i in 0..n {
+        let label = craft_low(shown[i])
+        for k in 0..i {
+            if label != "" && craft_low(shown[k]) == label { craft_add(mut out, AUDIT_CRAFT_TOOLBAR_BUDGET, "error", "twice", "“${shown[i].trim()}” is in the player bar twice"); break }
+        }
     }
 }
 
@@ -2538,7 +2583,7 @@ pub fn ui_audit_craft_plan(p: UiAuditProfile, plan: UiPlan, mut out: UiAuditRepo
         }
     }
     if mac && plan.settings.enabled { craft_page(p, plan, plan.settings.page, false, fmin_f32(p.width, plan.settings.width), false, false, mut out) }
-    craft_accessory(plan.accessory, mut out)
+    craft_accessory(p, plan.accessory, mut out)
     if plan.sheet.open {
         out.page = "sheet ${plan.sheet.id}"
         craft_dots(plan.sheet.title, "title", mut out)
@@ -2581,6 +2626,7 @@ priv fn audit_craft_into<Data: std.Storable, Win: std.Storable, Msg: std.Storabl
 ) {
     let profiles = ui_audit_contrast_profiles()
     for p in ui_audit_profiles() { if p.name == "iphone/light" || p.name == "ipad/light" || p.name == "mac-wide/light" { profiles.push(p.clone()) } }
+    let pure = audit_pure_new()
     for p in profiles {
         let presses: Vec<(str, str)> = Vec.new()
         presses.push(("", ""))
@@ -2602,7 +2648,7 @@ priv fn audit_craft_into<Data: std.Storable, Win: std.Storable, Msg: std.Storabl
                 plan = audit_turn<Data, Win, Msg>(mut d, mut w, move inp, mut reads, { d, w, a => draw(mut d, mut w, mut a) }, { d, w, move m, fx => on(mut d, mut w, move m, mut fx) })
             }
             if at == 0u64 { for more in audit_presses(plan.clone()) { presses.push(more.clone()) } }
-            if p.contrast { ui_audit_plan_pure(p, plan.clone(), mut out) }
+            if p.contrast { audit_pure_into(p, plan.clone(), mut pure, mut out) }
             ui_audit_craft_plan(p, plan, mut out)
             if !p.contrast { audit_pure_surfaces(p, plan, mut out) }
             at = at + 1u64
