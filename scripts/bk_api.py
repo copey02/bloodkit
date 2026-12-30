@@ -13,18 +13,18 @@ ALIASES = dict(app="App", p="Page", d="Destination", c="Collection", r="Row",
                f="Form", s="Section", sh="Sheet", fx="Effects", m="Menu", st="UiStackScope",
                cv="CanvasScope", g="GridItem", i="AdaptiveItem", a="Accessory", n="NowPlaying", b="ButtonRow", h="PageHeader", w="Worker")
 OWNERS = list(ALIASES.values()) + """
-Cover NowMenu MenuBarScope
+Cover NowMenu MenuBarScope SettingsWindowScope PathBar StatusBar
 NavPath SelectionSet
 Chat ChatComposer ChatPrompt ChatStep ChatStepOptions ChatMessageOptions ChatPictures ChatChoices ChatCompletion ChatQueued
 RichFind UiRichSelection MarkdownOptions CodeOptions DiffOptions
-TableColumn SwipeAction NotifyAction CanvasDragOptions DataLoadResult UiClock
+TableColumn SwipeAction NotifyAction NoticeOptions CanvasDragOptions DataLoadResult UiClock
 UiTestHarness UiSim UiMockEnv UiAuditReport UiAuditFinding UiAuditProfile UiSimTimer
 UiScene NetRule UiNetDeadline UiFrameOutcome UiAdvanceOutcome UiChaosWindow UiChaosSession
 Db DbArg DbDurability DbExecResult DbQueryResult DbState DbStmt DbTxResult DbValue
 DiffDoc DiffHunk DiffLine
 MdBlock MdBlockLayout MdCell MdDoc MdLink MdRow MdSpan
 MotionResolve PlanChange PlanDiff PlanMove PlanNode PlanPropChange PlanSnapshot
-ScrollAxisState Spring1D
+ScrollAxisState Spring1D LiveSpring
 TextAreaOptions UiFindHit UiInspectorLimits UiLayoutCache UiLayoutCacheEntry UiLayoutKey
 UiMdStreamState UiMenuAnchor UiStyleRun UiTextBlock UiTextBox UiTextBuilder UiTextCopy
 UiTextLayout UiTextLine UiTextLink UiTextPos UiTextSizing UiTextSpan UiUndoEntry
@@ -46,7 +46,7 @@ ctx_add_wrapped_text_style ctx_add_wrapped_text_style_clamped ctx_wrap_lines_sty
 diff_layout diff_parse diff_plain_text host_show_pictures
 ios_project_velocity ios_project_velocity_normal ios_region_fit ios_rubber_band_inverse
 ios_safe_center_x md_block_key md_layout md_layout_with_prev md_links md_parse md_plain_text
-md_stream_update motion_resolve plan_diff plan_diff_json plan_snapshot plan_snapshot_json
+md_stream_update motion_resolve project plan_diff plan_diff_json plan_snapshot plan_snapshot_json
 spring_at ui_build_menu_builder ui_builder_add_box ui_builder_add_link ui_builder_add_run
 ui_builder_begin_block ui_builder_end_block ui_builder_finish ui_builder_finish_line
 ui_builder_new ui_builder_newline ui_detail_reveal_should_open ui_fnv1a64 ui_fnv1a64_add
@@ -65,19 +65,16 @@ mac_row_selection_bar mac_table_header_arranged table_apply_layout table_edge_at
 table_layout_text table_shown_columns ui_command_match ui_command_rank ui_fuzzy_match
 ui_lasso_rect ui_menu_destination ui_table_event ui_table_menu_action ui_table_sync
 ui_accent ui_accent_backdrop ui_accent_ink ui_audit_app_vm_ex ui_audit_profiles_with ui_ax_reflow
-ui_icon_for_dir ui_lead_x ui_legible ui_mirror_x ui_pseudo_double ui_pseudo_rtl_text
+ui_icon_for_dir ui_lead_x ui_legible ui_mirror_x ui_outline_visible ui_pseudo_double ui_pseudo_rtl_text
 ui_stack_fill ui_stack_ink ui_stack_layout ui_stack_pill_parts ui_text_x ui_trail_x
 """.split())
 # Public names docs/llms.txt does not list yet: {owner: {member, ...}}, or None for a whole type. `show` prints them and
 # the index leaves them out until llms.txt is regenerated.
 PENDING = {}
 # Files of work in progress. What they add to a type above is pending as well, so a new member needs no change here.
-PENDING_FILES = """
-ui_mac_settings ui_mac_inspector ui_disclosure ui_outline ui_scope_chips ui_banners_progress ui_page_bars ui_motion_live
-ui_runtime_photos
-""".split()
+PENDING_FILES = ()
 # Members in those files that llms.txt does list.
-LISTED = {"App.settings_window"}
+LISTED = set()
 # Things apps ask for that no declarative control draws.
 UNSUPPORTED = {
     "webview": "No built-in web view. fx.open_url opens a page in the browser.",

@@ -26,15 +26,16 @@ direction and the app's existing design before any default here.
 |---|---|---|
 | Move between the main areas | `app.destination` | Tabs on iPhone, sidebar on the Mac. Use `app.page` for an app with one area |
 | Pick an item and read or edit it | `d.pages(path)` with `app.nav_path` | Beside the list where there is room, pushed where there isn't. Recipe `master-detail` |
-| Inspect an item without leaving the list | `d.detail`, and `d.pushed_page` in compact width | The Mac's inspector. Same item ID in both. Add `d.keep_detail()`, so it stays open or closed as the person left it. Recipe `inspector` |
+| Inspect an item without leaving the list | `d.detail`, and `d.pushed_page` in compact width | The Mac's inspector. Same item ID in both. Add `d.keep_detail()`, so it stays open or closed as the person left it, and `d.detail_placeholder` for what it says with nothing selected. Its forms are compact by themselves. Recipe `inspector` |
 | See one album, person or book and act on it | `p.header` or `d.header` | Artwork, title and buttons on the page itself, and what belongs to it below. Not for a plain record: a form does |
 | Scan rows of text | `d.virtual_list` or `d.collection` | On the Mac, `c.column` makes it a table. Use one when people compare values, with `c.column_right` for numbers |
+| Open and close levels, such as folders | `p.outline` or `d.outline` | A tree in one list, with an arrow on each row that has children |
 | Browse by picture | `d.grid`, or `d.adaptive_collection` when a detail opens beside it | The second turns into rows when narrow. Recipe `adaptive-grid` |
 | Browse by text, such as notes or snippets | `p.cards` or `d.cards` | A title and as much text as fits on each |
 | Read along with a conversation, a log or an agent | `p.chat` or `d.chat` | Follows its end while text streams in, and brings the composer |
-| Change values or settings | `p.form` with sections | On the Mac, app settings go in `app.settings_window` |
+| Change values or settings | `p.form` with sections | What few people need folds away in `f.disclosure`. On the Mac, app settings go in `app.settings_window`, or `app.settings_panes` once they are about more than one subject |
 | Do one short task and return | `app.sheet` | Always `sh.cancel`; add `sh.dirty` when work can be lost. Recipe `sheet-form` |
-| Confirm something destructive | `fx.confirm_destructive` | Where it can be undone, act at once and offer `fx.notice` with Undo |
+| Confirm something destructive | `fx.confirm_destructive` | Where it can be undone, act at once and offer `fx.notice` with Undo. A sheet that ends in it has `sh.confirm_destructive` |
 | Give full attention to one thing | `app.cover` | A player uses `app.accessory` and `c.now_playing` |
 | Work on something no built-in view shows | `p.canvas`, `d.canvas`, `s.canvas` | Navigation and commands stay native |
 
@@ -50,6 +51,19 @@ Check the Capability Matrix in `docs/API.md` before you promise a map, web, came
 | A small exact number | `s.stepper` |
 | A rough amount that people feel their way to | `s.slider`. It is continuous: round the number you show, or use a stepper for exact steps |
 | A date or time | `s.date_picker`, `s.time_picker` |
+| Any number of a few tags | `s.chips` |
+| How much is done | `s.progress`, or `s.progress_ring` where it is the point of the section. Never a slider |
+
+## Around the content
+
+These stay in place while the page scrolls. Most pages need none, and one rarely needs more than two.
+
+| To say | Use | Not for |
+|---|---|---|
+| Which part of the list shows | `p.scope_bar` with two to five options, All first | Other content: that is `p.tabs` or a destination |
+| Something about the whole page that lasts | `p.banner`: offline, out of date, an upload with `p.banner_progress` | What just happened, which is `fx.notice`, or a wrong value, which is `s.field_error` |
+| Where the page is in a hierarchy | `p.path_bar` | One level, where Back is enough |
+| How many there are, or how much room is left | `p.status_bar` | Commands on iOS: those belong in the toolbar |
 
 ## Actions
 
@@ -91,6 +105,7 @@ Check the Capability Matrix in `docs/API.md` before you promise a map, web, came
 ./bin/bk look mac --surface sheet    # an open sheet alone, or popover. --scene NAME opens it
 ./bin/bk look mac --record --act 'click "Toggle Inspector"'   # every frame of what that moves, in one picture
 ./bin/bk look ios             # iPhone and iPhone Duo: light, dark and the largest text
+./bin/bk preview <scene>      # in a clone of BloodKit: how one component looks, in under two seconds. --list names them
 ./bin/bk audit --craft --beauty      # what Apple's apps keep to: bars, buttons, sections, empty pages, contrast. Fix every fault
 ./bin/bk audit --stress       # cut-off, overlapping, unnamed, tiny or pale parts, also right to left and with long words
 ./bin/bk scorecard            # grades the whole app out of 100, 20 of them for how it looks
