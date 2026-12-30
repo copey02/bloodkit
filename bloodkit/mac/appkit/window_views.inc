@@ -201,6 +201,7 @@ static BKMenuTarget *g_status_target = nil;
 @property (nonatomic, strong) NSView *view;
 @property (nonatomic, assign) uint32_t regionId;
 @property (nonatomic, assign) uint32_t style;
+@property (nonatomic, assign) uint32_t prefs; // bk_glass_prefs() when the view was made
 @property (nonatomic, assign) CGRect lastFrame;
 @property (nonatomic, assign) float lastRadius;
 @property (nonatomic, assign) float lastAlpha;
@@ -215,6 +216,26 @@ static BKMenuTarget *g_status_target = nil;
 - (BOOL)isAccessibilityElement { return NO; }
 @end
 
+/// The accessibility settings that decide what kind of view stands in for glass: bit 0 Reduce Transparency, bit 1 Increase
+/// Contrast. Someone can turn them on while the glass is on screen.
+static uint32_t bk_glass_prefs(void) {
+    NSWorkspace *ws = NSWorkspace.sharedWorkspace;
+    return (ws.accessibilityDisplayShouldReduceTransparency ? 1u : 0u) | (ws.accessibilityDisplayShouldIncreaseContrast ? 2u : 0u);
+}
+
+/// What stands in for glass with those settings: opaque, with a hairline so that its edges don't get lost.
+@interface BKMacSolidGlassView : NSView
+@end
+@implementation BKMacSolidGlassView
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {
+    self.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+    self.layer.borderColor = NSColor.separatorColor.CGColor;
+    self.layer.borderWidth = 0.5;
+}
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; self.needsDisplay = YES; }
+@end
+
 /// Pre-macOS 26 NSVisualEffectView material mapping for the four glass styles
 /// (0=Regular, 1=Clear, 2=Sidebar, 3=HUD). Regular/Clear never map to dark HUD.
 NSVisualEffectMaterial bk_r2_mac_glass_fallback_material(uint32_t style) {
@@ -223,15 +244,11 @@ NSVisualEffectMaterial bk_r2_mac_glass_fallback_material(uint32_t style) {
     return NSVisualEffectMaterialUnderWindowBackground;
 }
 
-static NSView *bk_make_glass_subview_with_rt(uint32_t style, BOOL reduceTransparency) {
-    // Reduce Transparency (and Increase Contrast mirroring it on macOS 26/27): use an opaque
-    // solid fallback with a hairline boundary so window edges never collapse.
-    if (reduceTransparency) {
-        NSView *solid = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
+static NSView *bk_make_glass_subview_with_prefs(uint32_t style, uint32_t prefs) {
+    if (prefs != 0u) {
+        NSView *solid = [[BKMacSolidGlassView alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
         solid.wantsLayer = YES;
-        solid.layer.backgroundColor = [NSColor windowBackgroundColor].CGColor;
-        solid.layer.borderColor = [NSColor separatorColor].CGColor;
-        solid.layer.borderWidth = 0.5;
+        [solid updateLayer];
         solid.alphaValue = 0.0;
         solid.hidden = YES;
         return solid;
@@ -264,11 +281,11 @@ static NSView *bk_make_glass_subview_with_rt(uint32_t style, BOOL reduceTranspar
 }
 
 NSView *bk_make_glass_subview(uint32_t style) {
-    return bk_make_glass_subview_with_rt(style, [NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceTransparency ? YES : NO);
+    return bk_make_glass_subview_with_prefs(style, bk_glass_prefs());
 }
 
 NSView *bk_r2_make_glass_subview_for_test(uint32_t style, uint32_t reduceTransparency) {
-    return bk_make_glass_subview_with_rt(style, reduceTransparency != 0u);
+    return bk_make_glass_subview_with_prefs(style, reduceTransparency != 0u ? 1u : 0u);
 }
 
 static void bk_apply_glass_radius(NSView *v, float radius_pt) {

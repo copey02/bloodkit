@@ -2,12 +2,19 @@
 // Hosted Native macOS NSPopover (Liquid Glass + Arrow + Metal Sub-Surface)
 // ----------------------------------------------------------------------------
 
+/// What a popover points at, kept on its entry: nil until it was shown, NSNull once it was torn off.
+static const char kPopoverAnchor = 0;
+
 - (void)popoverDidClose:(NSNotification *)notification {
-    // Torn off, it goes on as a window of its own with the same content, and closes once more when that does
-    if ([notification.userInfo[NSPopoverCloseReasonKey] isEqual:NSPopoverCloseReasonDetachToWindow]) return;
     NSPopover *pop = (NSPopover *)notification.object;
+    // Torn off, it goes on as a window of its own with the same content, and closes once more when that does
+    BOOL tornOff = [notification.userInfo[NSPopoverCloseReasonKey] isEqual:NSPopoverCloseReasonDetachToWindow];
     for (BKMacPopoverEntry *pe in _popovers.allValues) {
         if (pe.popover == pop) {
+            if (tornOff) {
+                objc_setAssociatedObject(pe, &kPopoverAnchor, NSNull.null, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                break;
+            }
             pe.dismissed = YES;
             BkWindowSlot *slot = bk_slot_get(self.bkHandle);
             if (slot) {
@@ -21,6 +28,18 @@
             break;
         }
     }
+}
+
+/// Points the popover at `rect`, wherever that moved since the last frame. One that was made before the canvas had a window
+/// is shown as soon as it has one. It is shown once only: while it closes it isn't shown either, and must not come back.
+- (void)aimPopover:(BKMacPopoverEntry *)pe at:(NSRect)rect edge:(NSRectEdge)edge {
+    id was = objc_getAssociatedObject(pe, &kPopoverAnchor);
+    if (!self.window || was == NSNull.null || (was && !pe.popover.isShown)) return;
+    NSArray *now = @[[NSValue valueWithRect:rect], @(edge)];
+    if ([was isEqual:now]) return;
+    objc_setAssociatedObject(pe, &kPopoverAnchor, now, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (was && [was[1] isEqual:now[1]]) pe.popover.positioningRect = rect;
+    else [pe.popover showRelativeToRect:rect ofView:self preferredEdge:edge];
 }
 
 - (void)bindSurface:(uint32_t)surfaceId {
@@ -47,7 +66,8 @@
     if (!open) {
         if (pe) {
             pe.popover.delegate = nil;
-            if (pe.popover.isShown) [pe.popover close];
+            BOOL tornOff = objc_getAssociatedObject(pe, &kPopoverAnchor) == NSNull.null;
+            if (pe.popover.isShown || tornOff) [pe.popover close];
             [pe.subCanvas shutdown];
             [_popovers removeObjectForKey:key];
         }
@@ -87,17 +107,8 @@
         pe.popover = pop;
         _popovers[key] = pe;
 
-        NSRectEdge edge = NSRectEdgeMaxY;
-        if (preferredEdge == 0u) edge = NSRectEdgeMinX;
-        else if (preferredEdge == 1u) edge = NSRectEdgeMinY;
-        else if (preferredEdge == 2u) edge = NSRectEdgeMaxX;
-        else edge = NSRectEdgeMaxY;
-
         BOOL isLight = (flags & 1u) != 0u;
         pop.appearance = [NSAppearance appearanceNamed:(isLight ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua)];
-        if (self.window) {
-            [pop showRelativeToRect:anchorRect ofView:self preferredEdge:edge];
-        }
     } else {
         if (fabs(pe.lastSize.width - cw) > 0.5 || fabs(pe.lastSize.height - ch) > 0.5) {
             pe.popover.contentSize = NSMakeSize(cw, ch);
@@ -108,6 +119,8 @@
         NSAppearance *app = [NSAppearance appearanceNamed:(isLight ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua)];
         if (pe.popover.appearance != app) pe.popover.appearance = app;
     }
+    NSRectEdge edge = preferredEdge == 0u ? NSRectEdgeMinX : preferredEdge == 1u ? NSRectEdgeMinY : preferredEdge == 2u ? NSRectEdgeMaxX : NSRectEdgeMaxY;
+    [self aimPopover:pe at:anchorRect edge:edge];
 
     [self fitSubSurface:pe.subCanvas size:CGSizeMake(cw, ch) outInfo:outInfo];
     return 1u;
@@ -154,9 +167,14 @@ static void bk_cancel_sheets_on(NSWindow *window) {
 - (BKMacHostedSheet *)makeSheet:(uint32_t)sheetId height:(CGFloat)h {
     BKMacHostedSheet *s = [[BKMacHostedSheet alloc] init];
     s.sheetId = sheetId;
-    BKMacSheetWindow *win = [[BKMacSheetWindow alloc] initWithContentRect:NSMakeRect(0, 0, kSheetW, h) styleMask:NSWindowStyleMaskTitled
+    BKMacSheetWindow *win = [[BKMacSheetWindow alloc] initWithContentRect:NSMakeRect(0, 0, kSheetW, h)
+                                                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
                                                   backing:NSBackingStoreBuffered defer:NO];
     win.releasedWhenClosed = NO;
+    // The sheet draws its title itself, and the window keeps one for VoiceOver. AppKit takes the title bar off as it attaches a
+    // sheet; without one to begin with, no state can show the title twice or make the window higher than its form.
+    win.titleVisibility = NSWindowTitleHidden;
+    win.titlebarAppearsTransparent = YES;
     win.appearance = self.window.appearance;
     s.window = win;
     __weak BKMacHostedSheet *weakSheet = s;
