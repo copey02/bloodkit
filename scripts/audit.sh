@@ -6,7 +6,11 @@
 # (or BK_AUDIT_ENGINE=native) to force the CoreText/AppKit host build, which is also
 # used automatically when the VM run fails/refuses so findings and exit code match it.
 #
-#   ./scripts/audit.sh --app examples/log [--json] [--notes] [--native]
+# --craft looks at taste instead of layout, and --beauty scores it too. The last finished report for each set of options is
+# kept in <out-dir>/audit/kept and printed again while nothing it depends on has changed; --no-cache or BK_AUDIT_CACHE=0
+# draws the pages anyway.
+#
+#   ./scripts/audit.sh --app examples/log [--json] [--notes] [--native] [--craft|--beauty] [--no-cache]
 set -euo pipefail
 
 ROOT="${BK_AUDIT_ROOT:-$(cd "$(dirname "$0")/.." && pwd -P)}"
@@ -14,7 +18,8 @@ misuse() { echo "bk audit: $1" >&2; echo "Run 'bk audit --help' to see how to us
 
 APP="" JSON=0 NOTES=0 OUT_ROOT="$ROOT/build"
 ENGINE="${BK_AUDIT_ENGINE:-auto}"
-PSEUDO=false RTL=false HC=false DWC=false AX5=false CRAFT=false
+PSEUDO=false RTL=false HC=false DWC=false AX5=false CRAFT=false BEAUTY=false
+CACHE="${BK_AUDIT_CACHE:-1}" HERE="$(cd "$(dirname "$0")" && pwd -P)"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --json) JSON=1; shift ;;
@@ -27,6 +32,8 @@ while [[ $# -gt 0 ]]; do
         --ax5) AX5=true; shift ;;
         --stress) PSEUDO=true RTL=true HC=true DWC=true AX5=true; shift ;;
         --craft) CRAFT=true; shift ;;
+        --beauty) CRAFT=true BEAUTY=true; shift ;;
+        --no-cache) CACHE=0; shift ;;
         --vm) ENGINE=vm; shift ;;
         --engine)
             if [[ -z "${2:-}" || ( "$2" != auto && "$2" != vm && "$2" != native ) ]]; then misuse "--engine takes auto, vm or native."; fi
@@ -61,6 +68,7 @@ trap cleanup EXIT
 VM_FN=ui_audit_app_vm NATIVE_FN=ui_audit_app OPTIONS=""
 if [[ "$CRAFT" == true ]]; then
     VM_FN=ui_audit_craft_app NATIVE_FN=ui_audit_craft_app
+    if [[ "$BEAUTY" == true ]]; then NATIVE_FN=ui_audit_beauty_app; fi
 elif [[ "$PSEUDO$RTL$HC$DWC$AX5" == *true* ]]; then
     if ! grep -qs 'fn ui_audit_app_vm_ex' "$ROOT/vendor/bloodkit/src/ui_audit.blood" && ! grep -qs 'fn ui_audit_app_vm_ex' "$ROOT/bloodkit/src/ui_audit.blood"; then
         misuse "this BloodKit version lacks ui_audit_app_vm_ex. Upgrade BloodKit to enable stress flags."
@@ -136,20 +144,81 @@ rm -f "$GEN"
 "$BIN" > "$BIN.json" || { echo "bk audit: $PKG stopped while its pages were drawn." >&2; exit 2; }
 
 }
+# What a report depends on: the app, the packages of the workspace it uses, these scripts, the compiler, the system and
+# its fonts, the options, and the day (an app may show today's date). Prints one line, or nothing when it can't tell.
+source_digest() {
+    /usr/bin/python3 -B - "$ROOT" "$APP" "$HERE" "$(command -v blood || true)" "$OPTIONS_KEY" 2>/dev/null <<'PYEOF' || true
+import hashlib, os, platform, re, sys, time
+from pathlib import Path
+root, app, scripts = (Path(a) for a in sys.argv[1:4])
+blood, options = os.path.realpath(sys.argv[4]), sys.argv[5]
+made = {"bk_entry_gen.blood", "bk_audit_vm_generated_tests.blood"}
+members = {}
+for folder in re.findall(r'"([^"]+)"', (root / "workspace.blood").read_text().partition("members")[2]):
+    package = root / folder / "package.blood"
+    if package.is_file():
+        members[re.search(r'\bname:\s*"([^"]+)"', package.read_text()).group(1)] = root / folder
+seen, queue = [], [app]
+while queue:
+    folder = queue.pop()
+    if folder not in seen:
+        seen.append(folder)
+        names = re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', (folder / "package.blood").read_text())
+        queue += [members[n] for n in names if n in members]
+total = hashlib.sha256()
+def add(name, data):
+    total.update(("%s %d\n" % (name, len(data))).encode() + data)
+tool = os.stat(blood)
+add("how", repr((options, platform.mac_ver()[0], blood, tool.st_size, tool.st_mtime_ns, time.strftime("%Y-%m-%d %Z"),
+                 os.environ.get("LANG"), os.environ.get("LC_ALL"))).encode())
+for file in (root / "workspace.blood", root / "blood.lock", scripts / "audit.sh", scripts / "gen-entry.sh", scripts / "app-metadata.sh"):
+    if file.is_file():
+        add(file.name, file.read_bytes())
+for folder in seen:
+    for at, folders, files in os.walk(folder):
+        folders[:] = sorted(d for d in folders if not d.startswith(".") and d != "build")
+        for file in sorted(files):
+            if file not in made and not file.startswith("."):
+                path = os.path.join(at, file)
+                with open(path, "rb") as f:
+                    add(path, f.read())
+print(total.hexdigest())
+PYEOF
+}
+
 # Skip the VM for SQLite apps. Indirect host requirements still fall back on a failed VM run.
 if [[ "$ENGINE" == auto ]] && grep -Erq --include='*.blood' --exclude=bk_entry_gen.blood \
         '(^|[^[:alnum:]_])(BkDbHost|bloodkit\.(Db|BkDbHost))([^[:alnum:]_]|$)' "$APP/src"; then
     ENGINE=native
 fi
-if [[ "$ENGINE" != native ]] && audit_vm; then
+OPTIONS_KEY="$ENGINE $VM_FN $NATIVE_FN$OPTIONS" KEPT="" DIGEST="" SAME=""
+if [[ "$CACHE" != 0 ]]; then DIGEST="$(source_digest)"; fi
+if [[ -n "$DIGEST" ]]; then
+    KEPT="$OUT_ROOT/audit/kept/$PKG-$(printf '%s' "$OPTIONS_KEY" | shasum | cut -c1-12).json"
+    # The first line is the digest and the engine, the rest the report
+    if [[ -f "$KEPT" ]] && read -r was SAME < "$KEPT" && [[ "$was" == "$DIGEST" ]]; then
+        tail -n +2 "$KEPT" > "$BIN.json"
+    else
+        SAME=""
+    fi
+fi
+if [[ -n "$SAME" ]]; then
+    ENGINE="$SAME"
+elif [[ "$ENGINE" != native ]] && audit_vm; then
     ENGINE=vm
 else
     ENGINE=native
     audit_native
 fi
-/usr/bin/python3 -B - "$BIN.json" "$PKG" "$JSON" "$NOTES" "$ENGINE" <<'PY'
+# Not when a file was saved in the meantime
+if [[ -n "$KEPT" && -z "$SAME" && "$(source_digest)" == "$DIGEST" ]]; then
+    mkdir -p "$OUT_ROOT/audit/kept"
+    { echo "$DIGEST $ENGINE"; cat "$BIN.json"; } > "$KEPT.$$" && mv -f "$KEPT.$$" "$KEPT"
+fi
+/usr/bin/python3 -B - "$BIN.json" "$PKG" "$JSON" "$NOTES" "$ENGINE" "$SAME" "$BEAUTY" "$HERE" <<'PY'
 import json, sys
 path, name, as_json, notes = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4] == "1"
+same, scripts = bool(sys.argv[6]), sys.argv[8]
 with open(path) as f:
     report = json.load(f)
 if not report["frames"] or not (report["controls"] or report["texts"]):
@@ -157,14 +226,27 @@ if not report["frames"] or not (report["controls"] or report["texts"]):
     sys.exit(2)
 found = report["findings"]
 errors = [f for f in found if f["severity"] == "error"]
+beauty = None
+if sys.argv[7] == "true":
+    sys.path.insert(0, scripts)
+    from grade_app import beauty as score
+    beauty = score(found)
 if as_json:
-    print(json.dumps({"app": name, "engine": sys.argv[5], "frames": report["frames"], "controls": report["controls"], "texts": report["texts"], "millis": round(report["millis"], 1), "findings": found}, indent=1))
+    out = {"app": name, "engine": sys.argv[5], "frames": report["frames"], "controls": report["controls"], "texts": report["texts"], "millis": round(report["millis"], 1), "findings": found}
+    if same:
+        out["cached"] = True
+    if beauty:
+        out["beauty"] = beauty
+    print(json.dumps(out, indent=1))
 else:
     for f in found if notes else errors:
         where = f["page"] + ("  " + f["id"] if f["id"] else "")
         more = f" and {f['profiles'] - 1} more" if f["profiles"] > 1 else ""
-        print(f"{f['severity']}: {f['rule']}  {where}: {f['detail']}  "
-              f"[{f['x']:.0f},{f['y']:.0f} {f['w']:.0f}x{f['h']:.0f}, {f['profile']}{more}]")
-    print(f"bk audit: {name}, {report['frames']} frames with {report['controls']} controls and {report['texts']} texts in {report['millis']:.0f} ms, {len(errors)} faults, {len(found) - len(errors)} notes.")
+        box = f"{f['x']:.0f},{f['y']:.0f} {f['w']:.0f}x{f['h']:.0f}, " if f["w"] or f["h"] else ""
+        print(f"{f['severity']}: {f['rule']}  {where}: {f['detail']}  [{box}{f['profile']}{more}]")
+    print(f"bk audit: {name}, {report['frames']} frames with {report['controls']} controls and {report['texts']} texts in {report['millis']:.0f} ms, {len(errors)} faults, {len(found) - len(errors)} notes{', as in the last audit: no source has changed' if same else ''}.")
+    if beauty:
+        lost = ", ".join(f"-{d['points']} {d['rule']}" + (f" ({d['times']})" if d["times"] > 1 else "") for d in beauty["deductions"])
+        print(f"Beauty: {beauty['score']} of {beauty['of']}" + (f" ({lost})" if lost else ""))
 sys.exit(1 if errors else 0)
 PY
