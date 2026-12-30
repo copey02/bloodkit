@@ -2,6 +2,8 @@
 
 # BloodKit
 
+[![BloodPkg](https://bloodpkg.org/badge/copey02/bloodkit.svg)](https://bloodpkg.org/pkg/copey02/bloodkit/)
+
 BloodKit is a UI framework for building native Mac, iPhone, and iPad apps in
 [Blood](https://github.com/anomalyco/blood). You write one `draw` function to describe what is on screen and one `on`
 function to handle user events. On macOS, your app gets a native sidebar, toolbar, menus, and inspector. On iOS and
