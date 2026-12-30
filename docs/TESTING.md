@@ -238,8 +238,8 @@ requests from files while `BK_LOOK_SCENE` is set, and asks its server otherwise.
 
 `bk audit` draws each page in 28 combinations of size, appearance and text size, and checks what was drawn. It handles the
 app's messages but carries out no effect. It doesn't see text that ends in `...`, bars and sheets that the system draws, covers,
-text that lies wholly outside its box, or contrast on glass and pictures. `--stress`, or `--rtl`, `--pseudo-double`, `--hc`,
-`--dwc` and `--ax5` one at a time, adds the stress audit above.
+text that lies wholly outside its box, or contrast on pictures. On glass it knows the contrast only roughly. `--stress`, or
+`--rtl`, `--pseudo-double`, `--hc`, `--dwc` and `--ax5` one at a time, adds the stress audit above.
 `bloodkit/src/ui_audit_tests.blood` plants faults and expects each to be found.
 
 `scripts/gen-entry.sh` provides `std.sys.SystemEnv` while `bk_ios_app_open` runs, in every iOS build, releases too. So
