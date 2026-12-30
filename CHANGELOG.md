@@ -80,6 +80,8 @@ List only what is merged on main. Take the entry from the pull request's title.
   `--catalyst`.
 - 2026-12-30: Add the `chat`, `cards` and `small-app` recipes.
 - 2026-12-30: Set the texts of the Mac's About panel with `mac.copyright` and `mac.credits` in `bk.json`.
+- 2026-12-30: Lay frosted glass over text with `ctx_add_frosted_glass`: a plain blur in points under a tint, with stronger colours
+  if you like, and none of Liquid Glass's lens, rim and inner shadow. It suits a wide bar or panel you draw yourself.
 
 ### Changed
 

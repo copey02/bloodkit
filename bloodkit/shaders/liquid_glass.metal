@@ -1551,6 +1551,31 @@ inline float evalLiquidFieldSDF(float2 pPt, constant LiquidFieldUniforms& lf, th
     return d;
 }
 
+// What lies behind, blurred by a Gaussian of `sigmaPx` pixels and then made more colourful, as CSS has it in
+// `backdrop-filter: blur() saturate()`. The levels of the pyramid are blurred already, so the coarsest one that is still
+// sharper than wanted is taken, and 49 taps add the rest. Where the scene is clear, as on a Mac page that lets the window
+// show through, `page` stands in for what the shader can't see.
+inline float3 frostedBackdrop(texture2d<float> mips, float2 uv, float2 lo, float2 hi, float2 pxToUV, float sigmaPx, float saturation, float3 page) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear, mip_filter::nearest);
+    const float has[5] = { 1.7, 7.8, 17.1, 35.0, 70.0 };
+    int l = 0;
+    for (int i = 1; i < 5; i++) if (has[i] <= sigmaPx * 0.8) l = i;
+    float rest = sqrt(max(sigmaPx * sigmaPx - has[l] * has[l], 0.01));
+    float2 hop = pxToUV * rest * 0.75;
+    float4 sum = float4(0.0);
+    float all = 0.0;
+    for (int y = -3; y <= 3; y++) {
+        for (int x = -3; x <= 3; x++) {
+            float w = exp(-0.28125 * float(x * x + y * y)); // (0.75 k)^2 / 2
+            sum += mips.sample(s, clamp(uv + float2(float(x), float(y)) * hop, lo, hi), level(float(l))) * w;
+            all += w;
+        }
+    }
+    sum /= all; // premultiplied
+    float3 rgb = sum.rgb + page * saturate(1.0 - sum.a);
+    return saturate(mix(float3(dot(rgb, float3(0.213, 0.715, 0.072))), rgb, saturation));
+}
+
 fragment float4 uiSurfaceFragment(
     UIVertexOut in [[stage_in]],
     constant LiquidFieldUniforms& liquidField [[buffer(0)]],
@@ -2555,6 +2580,15 @@ fragment float4 uiSurfaceFragment(
         float2 nrm = sdf.yz;
         float aaPt = max(fwidth(dPt), 1e-4);
         float coverage = saturate(0.5 - dPt / aaPt);
+
+        // Frosted: a blur of params2.y points and nothing else, neither lens nor rim nor the shadow inside
+        if (in.params2.y > 0.05) {
+            if (coverage <= 0.001) discard_fragment();
+            float3 col = frostedBackdrop(glassMipTex, in.sampleUV, float2(0.0005), max(in.uvScale - float2(0.0005), float2(0.002)),
+                                         in.invRes, in.params2.y * backing, max(in.params2.z, 0.0), in.borderColor.rgb);
+            col = mix(col, in.fillColor.rgb, saturate(in.fillColor.a));
+            return float4(saturate(col + (interleavedGradientNoise(in.position.xy) - 0.5) / 255.0), coverage * opacity);
+        }
 
         bool prominent = in.params3.x > 0.5;
 
