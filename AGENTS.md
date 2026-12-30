@@ -9,16 +9,20 @@ The built-in views (lists, tables, forms, chat) are optional: any view can draw 
 Use the compiler pinned in workspace.blood. Add ~/.blood/bin and /opt/homebrew/bin to PATH. One build at a time per workspace.
 
 - `./bin/bk doctor` checks the toolchain and simulators (`--fix` repairs what it can); `./bin/bk warmup` builds the host caches and boots a simulator so the first build is quick.
-- `./bin/bk api` is the member index (`docs/llms.txt`); `./bin/bk api show p.virtual_list Db.tx UiTextLayout` prints signatures, their `///` docs and type fields.
+- `./bin/bk api` is the member index (`docs/llms.txt`); `./bin/bk api show p.virtual_list Db.tx UiTextLayout` prints signatures, their `///` docs and type fields. Short names are the ones the docs use, such as `cv.image` (canvas), `g` and `i` (grids), `a` (player bar), `n` (Now Playing), `b` (button row) and `w` (worker).
 - `./bin/bk new <Name> <bundle-id> <dir>`, in the BloodKit repository, makes an app. `--accent RRGGBB[,DARK_RRGGBB]` and `--background-audio` set those in its `bk.json`.
 - `./bin/bk recipe list [words]` lists or searches verified idioms; `./bin/bk recipe show <id>` prints one (code only, no tests). In this repo pass `--app examples/rows100k` to dev/look; `examples/notes` is a whole app.
 - `./bin/bk dev mac|ios` reloads on saves. While it runs, `./bin/bk a11y` outlines the screen, `./bin/bk inspect [ID|REF]` gives JSON with bounds, `./bin/bk act tap|type|scroll` drives it by ref, ID or unique label without focus; on Mac also `click` and `drag` (real mouse events, sidebar and toolbar included) and `--record OUT.png` (each changed frame).
-- `./bin/bk look mac|ios` makes contact sheets; `./bin/bk audit` finds clipped, overlapping, unnamed, tiny or pale controls without a window (`--stress` adds long, right-to-left, high-contrast and largest text; `--store` checks what App Review would refuse).
+- `./bin/bk look mac|ios` makes contact sheets (`look mac --surface sheet|popover` takes that one alone); `./bin/bk audit` finds clipped, overlapping, unnamed, tiny or pale controls without a window (`--craft` finds what Apple's own apps wouldn't do, `--beauty` both with a score; `--stress` adds long, right-to-left, high-contrast and largest text; `--store` checks what App Review would refuse).
 - `bk look --scene NAME` opens a screen directly: declare `init_win() -> Win needs { std.sys.Env }` and read `std.sys.Env.var("BK_LOOK_SCENE")` there. `bk recipe show scene-fixtures` answers its requests from files; `bk look mac --record` shows motion.
 - `./bin/bk plan check` checks a `ui_spec.json` before you write code; `./bin/bk verify --plan` shows what verify would run; `./bin/bk mcp` serves these tools without a shell.
 - `./bin/bk scorecard` grades an app in an isolated copy; `./bin/bk upgrade [--dry-run]` merges a newer BloodKit into an app and rolls back if `bk check` fails; conflicts stay as markers for `--continue` or `--abort`; `./bin/bk ship mac|ios [--dry-run]` audits, signs and packages a release.
 
 Hidden flags: `bk run mac --background` (also `BK_BACKGROUND=1` / app arg `--bk-background`) launches focusless; `bk dev mac --background|--foreground` selects it in dev; `bk dev --once` builds, waits for the first frame and stops; `BK_DEV_WARN=0` mutes dev ID warnings; `--bk-tiled-scroll` (`BK_TILED_SCROLL=1`) opts into tiled Mac scrolling; `--bk-scroll-log` (`BK_SCROLL_LOG=1`) logs scroll geometry; add Mac frameworks app-locally with `macos: Link { frameworks: [...] }` in package.blood's Ffi, never in vendor/bloodkit.
+
+## Taste (what Apple's apps keep to)
+
+A toolbar holds at most 5 items; from 4, put the less-used ones in `p.toolbar_menu`. Exactly one `.Primary`, declared last, for the page's confirmation or single main action; never for Add or Delete (`.Plain`). Outline symbols only; word labels only for Edit, Done, Cancel, Save and Select. On a detail page: a hero picture only for one media entity; form sections hold fields and values; the item's action is a toolbar `.Primary`, never `s.prominent_button` in a section. Call `d.keep_detail()` on every list+detail destination, so the Mac inspector stays as the person left it. Empty data: `empty_state` (a noun title of 2–5 words, one sentence of 4–14 words, a button of at most 3 words that says what it does). Filtered to nothing: `no_results`, no button. Sidebar: at most 8 places, 3 headings and 20 letters a name, never the app's name. Run `./bin/bk audit --beauty` before calling a screen done.
 
 ## Write the app
 

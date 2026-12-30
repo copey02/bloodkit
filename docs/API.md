@@ -10,6 +10,17 @@ For `RenderContext`, custom Metal passes, audio/video, and raw events, see [LOW_
 > allocate ids. Do those in `on`; ask for them with `app.emit`, `app.emit_once` or `app.on_startup`.
 > `bk lint` reports `draw-state-write` and `non-idempotent-emit`.
 
+## Taste (what Apple's apps keep to)
+
+A toolbar holds at most 5 items; from 4, put the less-used ones in `p.toolbar_menu`. Exactly one `.Primary`, declared
+last, for the page's confirmation or single main action; never for Add or Delete (`.Plain`). Outline symbols only; word
+labels only for Edit, Done, Cancel, Save and Select. On a detail page: a hero picture only for one media entity; form
+sections hold fields and values; the item's action is a toolbar `.Primary`, never `s.prominent_button` in a section.
+Call `d.keep_detail()` on every list+detail destination, so the Mac inspector stays as the person left it. Empty data:
+`empty_state` (a noun title of 2–5 words, one sentence of 4–14 words, a button of at most 3 words that says what it
+does). Filtered to nothing: `no_results`, no button. Sidebar: at most 8 places, 3 headings and 20 letters a name, never
+the app's name. Run `./bin/bk audit --beauty` before calling a screen done.
+
 ## App & Navigation (`App<Msg>`, `Destination<Msg>`, `Page<Msg>`)
 
 On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut for New Item, so New Window uses `Option+Cmd+N`. If the app claims both, use the menu.
@@ -69,7 +80,7 @@ On Mac, New Window gets `Cmd+N` when available. The starter uses that shortcut f
 | `p.search(mut query, placeholder)` | Use `d.search` or the root page on iOS. The native search controller scrolls away by default. On Mac the toolbar search field follows the root or pushed page |
 | `p.search_stays()` / `d.search_stays()` | Keep the iOS root search field in sight while scrolling |
 | `app.tab_bar_shrinks()` | On iOS 26 and later with at least two iOS-visible destinations, ask UIKit to minimize the tab bar on scroll down |
-| `p.toolbar_button(id, label, sym, role, msg)` / `p.toolbar_button_disabled(...)` (also on `d`) | Native toolbar or navigation bar button (`.Plain`, `.Primary`, `.Destructive`). Use `.Plain` for Add. Reserve `.Primary` for a confirmation such as Done, at most once per page. On macOS 26 and later it gets a prominent background in `app.tint` or the system accent. |
+| `p.toolbar_button(id, label, sym, role, msg)` / `p.toolbar_button_disabled(...)` (also on `d`) | Native toolbar or navigation bar button (`.Plain`, `.Primary`, `.Destructive`). Use `.Plain` for Add. Keep `.Primary` for the page's confirmation, such as Done, or its single main action, at most once per page and declared last. On macOS 26 and later it gets a prominent background in `app.tint` or the system accent. |
 | `p.toolbar_menu(id, label, sym) { m => m.option(lbl, checked, msg) }` | Native pull-down `UIMenu` / `NSMenu` (`m.option_ex`, `m.submenu_option_ex`, `m.separator`) |
 | `p.tabs(id, symbols, labels, mut selected)` / `p.tabs_changed(id, symbols, labels, selected) { to => .Tab(to) }` (also on `d`) | Tabs for a page that shows one of several things, such as an inspector: an SF Symbol for each, its name in `labels` for VoiceOver and the pointer, and the chosen index (`u64`), bound or sent as a message. On the Mac a detail page's tabs stand in the toolbar over the inspector and, like its toolbar buttons, are cut off and fade with the pane's edge while it slides. On iPhone and iPad they are a segmented control in place of the navigation bar's title |
 | `p.back_title(title)` | Optional back-button label (empty = iOS 27 chevron-only default). The Mac button is always a chevron; there it is the button's name and tooltip |
@@ -217,7 +228,7 @@ On iOS a form's text follows the user's text size, except in a segmented control
 | `s.text_field_submit(id, label, mut text, placeholder, move on_submit)` | Bind a single-line field (all four text arguments are `str`). Return updates the binding before sending `on_submit` (`Msg`). Read the submitted text from state in `on` |
 | `s.text_area(id, label, mut text, height)` | Hosted `UITextView` / `NSTextView` |
 | `s.button(id, label, msg)` / `s.destructive_button(id, label, msg)` | Standard / destructive action row: red on iOS; on the Mac a plain push button, as SwiftUI's |
-| `s.prominent_button(id, label, sym, msg)` / `s.prominent_button_tinted(id, label, sym, tint, msg)` | Filled button as wide as the form (`UIButton` / `NSButton`). Alone in its section on iOS it takes the place of the card |
+| `s.prominent_button(id, label, sym, msg)` / `s.prominent_button_tinted(id, label, sym, tint, msg)` | Filled button as wide as the form (`UIButton` / `NSButton`). Alone in its section on iOS it takes the place of the card. For an item's action take a `.Primary` toolbar button instead |
 | `s.button_row { b => ... }` | Two to five buttons side by side, as an `HStack` of buttons in SwiftUI: `b.button(id, label, sym, role, msg)`, `b.icon(id, label, sym, role, msg)` for a symbol alone (`label` is its tooltip and VoiceOver name), `b.button_ex(id, label, sym, icon_only, role, tooltip, disabled, msg)`. `.Primary` is the filled one. On iPhone, buttons that don't fit side by side come closer first and then go on to a second line, whole; on Mac their texts are cut. Works in a page, an inspector, a sheet, a cover and Settings |
 | `s.canvas(id, h, ax_label) { cv => cv.rect/cv.line/cv.circle/cv.text/mono_text/text_right/text_center/text_fit(...) }` | Custom Metal canvas slot inside a form, `cv.width` by `cv.height` points. Pictures, symbols, buttons and drags are in [Pages you draw yourself](#pages-you-draw-yourself). `cv.width` is the real width from the first frame on. To choose the height by it, keep it in `Win`: `draw` runs again before the frame is shown. `cv.text(text, x, y, size, weight, tint)` starts at `x`, `cv.text_right(text, right_x, y, ...)` ends at `right_x` and `cv.text_center(text, center_x, y, ...)` has its middle at `center_x`, both by the text's real width. `cv.text_fit(text, x, y, max_w, size, weight, tint)` cuts text wider than `max_w` with `...`, and draws nothing if even that has no room. `cv.mono_text` takes what `cv.text` takes and draws in SF Mono. In all of them `.Default` is the label color, `.Gray` the secondary label's and `.Accent` the app's tint. For all five, `y` is the top of a line box `size * 1.3` high, not the baseline or the middle. Right to left, BloodKit mirrors the whole canvas and its texts, so always draw it left to right |
 
@@ -869,6 +880,7 @@ let clock = app.clock()
 let names = Vec.from_fn(data.plants.len(), { i => data.plants[i].name.clone() })
 let order = bloodkit.natural_order(names.view_of(), win.asc)
 app.destination("plants", "Plants", "leaf.fill") { d =>
+    d.keep_detail()
     d.virtual_list("plants", order.len()) { r =>
         let q = data.plants[order[r.index]]
         r.id(q.id)
@@ -909,8 +921,8 @@ fn show_plant(mut p: bloodkit.Page<Msg>, plant: Plant) {
         f.section("Level") { s =>
             s.canvas("level", 24.0, "Water level") { cv => cv.rect(0.0, 0.0, cv.width * 0.4, cv.height, 6.0, .Blue) }
         }
-        f.section("") { s => s.prominent_button("water", "Water Now", "drop.fill", .Water) }
     }
+    p.toolbar_button("water", "Water Now", "drop", .Primary, .Water)
 }
 ```
 
