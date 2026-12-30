@@ -2159,6 +2159,13 @@ priv fn ui_ios_close_modal(handle: u64, id: str) -> bool needs { BkHost } {
 priv fn ui_ios_sheet_key(id: str) -> str { "__bk_sheet_${id}" }
 priv fn ui_ios_cover_key(id: str) -> str { "__bk_cover_${id}" }
 
+/// How much of a sheet's own page shows, from 0 to 1. One that stands lower than `full` is on UIKit's glass, which turns into
+/// plain white on the way up, and white cards need the grey page there.
+priv fn ui_ios_sheet_page(h: f32, full: f32) -> f32 {
+    if full <= 0.0 { return 1.0 }
+    fmin_f32(fmax_f32((h / full - 0.7) / 0.2, 0.0), 1.0)
+}
+
 priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan: UiPlan, present: bool) -> bool needs { BkHost } {
     // A tile refill can redraw this plan before the next poll delivers a completed
     // pull. Do not reopen the controller or overwrite the ID of the pending action.
@@ -2297,7 +2304,9 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
         } else if sheet_surface != 0u32 {
             let slay = ios_surface_layout(host.ctx, host)
             let sbg = ios_grouped_bg_in(mut host.ctx)
-            ctx_add_rect(mut host.ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, slay.win_w, slay.win_h), sbg, 0.0, 0.0, Color.clear())
+            let page = if (host.ctx.surface_flags & SURFACE_CLEAR) != 0u32 { ui_ios_sheet_page(slay.win_h, host.win.height_pt - host.safe_insets.top) } else { 1.0f32 }
+            if page > 0.0 { ctx_add_rect(mut host.ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, slay.win_w, slay.win_h), color_with_alpha(sbg, sbg.a * page), 0.0, 0.0, Color.clear()) }
+            host.ctx.over_clear = page < 1.0
             let hdr_r = Rect.new(0.0, slay.insets.top, slay.win_w, 56.0)
             let hdr_h = ios_sheet_header_form(
                 mut host.ctx,
@@ -2313,6 +2322,7 @@ priv fn ui_ios_sync_modals(mut rt: UiWindowRuntime, mut host: IOSHostState, plan
             if ui_ios_draw_form(mut rt, mut host.ctx, host.win.handle, slay, slay.insets.top + hdr_h, UI_IOS_SHEET_FORM, plan.sheet.form_sections.view_of(), .None, mut form_h) {
                 moving = true
             }
+            host.ctx.over_clear = false
             ui_ios_show_surface(mut rt, mut host.ctx)
         }
     }

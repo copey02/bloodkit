@@ -354,6 +354,7 @@
         svc.bkIsFullScreen = isFullScreen;
         svc.bkIsPlayer = isPlayer;
         svc.bkSurfaceCanvas = [self createSubSurfaceForOwnerVC:svc];
+        [svc takeCanvasBacking]; // its first frame comes before its view
 
         // Wrap in a BKIOSNavigationController (bar hidden by default) so calling ios_hosted_bars_sync
         // inside ios_sheet_begin..ios_sheet_end enables a real iOS 27 glass sheet navigation bar

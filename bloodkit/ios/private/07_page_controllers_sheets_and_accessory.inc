@@ -75,6 +75,7 @@
 - (uint32_t)selectedDetentForSheet:(uint32_t)sheetId;
 - (BOOL)isDismissingSheet:(uint32_t)sheetId;
 - (void)fillSurfaceInfo:(BkSurfaceInfo *)outInfo visible:(BOOL)visible dismissed:(BOOL)dismissed detent:(uint32_t)detent;
+- (void)setBehindWindowMode:(uint32_t)mode;
 - (void)updateDrawableMetrics;
 - (void)updateSubSurfaceDrawableMetrics;
 - (void)syncRenderForTransition;
@@ -472,6 +473,7 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 @property (nonatomic, assign) CGFloat bkFoldFit;
 - (void)restoreModalHiddenView;
 - (void)updateModalAccessibilityForDetent;
+- (BOOL)takeCanvasBacking;
 @end
 
 static CGRect bk_sheet_free_region(CGRect bounds, CGRect band) {
@@ -658,10 +660,22 @@ static CGRect bk_sheet_free_region(CGRect bounds, CGRect band) {
 /// From iOS 26 on UIKit puts glass under a sheet, which shows wherever the app draws nothing. A cover has nothing under it, nor
 /// has a sheet of an older iOS, and with Reduce Transparency nothing may shine through.
 - (void)takeBacking {
-    BOOL solid = !_bkIsPlayer;
-    if (@available(iOS 26.0, *)) solid = solid && (_bkIsFullScreen || UIAccessibilityIsReduceTransparencyEnabled());
+    BOOL glass = [self takeCanvasBacking];
+    BOOL solid = !_bkIsPlayer && !glass;
     self.view.backgroundColor = solid ? UIColor.systemBackgroundColor : UIColor.clearColor;
     self.view.opaque = solid;
+}
+/// Whether there is glass under the sheet, as there is below its full height in a narrow window. Its canvas is clear then, and
+/// the page it draws fades (`BK_SURFACE_CLEAR`). In a wide window a sheet stands in the middle, on plain white.
+- (BOOL)takeCanvasBacking {
+    BOOL glass = NO;
+    if (@available(iOS 26.0, *)) glass = !_bkIsPlayer && !_bkIsFullScreen && !UIAccessibilityIsReduceTransparencyEnabled() &&
+        _bkMasterCanvas.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassCompact;
+    if (_bkSurfaceCanvas && _bkSurfaceCanvas.opaque == glass) {
+        [_bkSurfaceCanvas setBehindWindowMode:glass ? BK_BACKDROP_TRANSPARENT_OVERLAY : BK_BACKDROP_OPAQUE];
+        [_bkMasterCanvas requestDisplayLinkWake:YES];
+    }
+    return glass;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -677,6 +691,7 @@ static CGRect bk_sheet_free_region(CGRect bounds, CGRect band) {
     // A cover can leave the master offscreen for the whole rotation. Update
     // the window before the presentation's synchronous draw, even under a sheet.
     if (self.view.window && !_bkMasterCanvas.window) [_bkMasterCanvas updateDrawableMetrics];
+    [self takeBacking]; // an iPhone Duo may have been opened
     if (_bkSurfaceCanvas) {
         if (!CGRectEqualToRect(_bkSurfaceCanvas.frame, self.view.bounds)) {
             _bkSurfaceCanvas.frame = self.view.bounds;

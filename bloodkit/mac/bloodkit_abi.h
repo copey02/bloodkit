@@ -1470,6 +1470,7 @@ enum {
     BK_SURFACE_TOP_FLUSH  = 1u << 7, // iOS: a list starts at the bar's edge, not 35 pt below it: its title is large, or its controls are at the side
     BK_SURFACE_ROW_PRESS  = 1u << 8, // iOS: the host shows the grey of the pressed row, so the page draws none
     BK_SURFACE_SPINNER    = 1u << 9, // iOS: the spinner of a pulled page turns, and the insets may count its room
+    BK_SURFACE_CLEAR      = 1u << 10, // iOS: a sheet on UIKit's glass, which shows wherever nothing is drawn
 };
 
 enum {
