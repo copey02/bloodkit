@@ -19,7 +19,10 @@ from bk_app import Stop, Workspace, app_settings, ignore_in_git, kit_folder, pri
 
 # Resolved last, so that an app whose scripts/ is a link keeps its own root.
 ROOT = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-LOOK_EVERY = 0.15   # seconds between two looks at the sources
+LOOK_EVERY = 0.08   # seconds between two looks at the sources, each of which takes about 5 ms
+LOOK_IDLE = 0.15    # the same when nothing was saved for LOOK_LONG seconds
+LOOK_LONG = 120.0
+QUIET = 0.04        # a save is over when two looks this far apart find the same
 
 
 def say(text):
@@ -89,6 +92,8 @@ class Folder:
 
 
 def running(pid):
+    if pid <= 0:
+        return False  # kill(0) asks for this process's own group, and always finds it
     try:
         os.kill(pid, 0)
         return True
@@ -265,7 +270,9 @@ class SimulatorApp:
         out = self.simctl("launch", "--terminate-running-process", "--stdout=" + log_path, "--stderr=" + log_path,
                           self.udid, self.bundle_id, env=dict(os.environ, **env))
         m = re.search(r": (\d+)", out)
-        self.pid = int(m.group(1)) if m else 0
+        if not m or int(m.group(1)) <= 0:
+            raise Stop("simctl started %s but named no process: %s" % (self.bundle_id, out.strip() or "it said nothing"))
+        self.pid = int(m.group(1))
 
     def ended(self):
         return None if running(self.pid) else "ended"
@@ -349,11 +356,11 @@ class Loop:
         self.files.remove("build.pid")
 
     def run(self):
-        built = None
+        built, saved = None, time.monotonic()
         while True:
             seen = self.look()
             if stamps(seen) != built:
-                seen = self.wait_for_quiet(seen)
+                seen, saved = self.wait_for_quiet(seen), time.monotonic()
                 built = stamps(seen)
                 done = self.make(seen)
                 if done is None:
@@ -361,12 +368,12 @@ class Loop:
                 elif self.opts.once:
                     return 0 if done else 1
             self.watch_app()
-            time.sleep(LOOK_EVERY)
+            time.sleep(LOOK_EVERY if time.monotonic() - saved < LOOK_LONG else LOOK_IDLE)
 
     def wait_for_quiet(self, seen):
         """An editor's save takes several steps, and so does a git checkout. Wait until a look finds nothing new."""
         while True:
-            time.sleep(0.08)
+            time.sleep(QUIET)
             again = self.look()
             if stamps(again) == stamps(seen):
                 return again
@@ -461,7 +468,7 @@ class Loop:
             self.files.write("build.pid", "%d\n" % self.build.pid)
             while self.build.poll() is None:
                 self.watch_app()
-                time.sleep(0.05)
+                time.sleep(0.02)
             ok = self.build.returncode == 0
             self.build = None
             self.files.remove("build.pid")
@@ -496,7 +503,7 @@ class Loop:
                 if self.state_files.has("state.json"):
                     say("If it is the kept state that upsets it: start again with --reset-state.")
                 return False
-            time.sleep(0.02)
+            time.sleep(0.01)
         say("the app started but has drawn nothing for 20 s")
         return False
 
