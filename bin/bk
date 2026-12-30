@@ -714,6 +714,7 @@ clang_check() {  # clang_check <sdk> <oldest system> <host file>
     return "$bad"
 }
 
+# Waits for what went on beside blood, and prints what it said
 clang_result() { local rc=0; wait "$1" || rc=1; cat "$TMP/$2.log"; return "$rc"; }
 
 check_shaders() {
@@ -725,7 +726,7 @@ check_shaders() {
 }
 
 check_headless() {
-    local mac="" sim="" ios="" example only
+    local mac="" sim="" ios="" wrapping="" dirfd="" example engine only
     ask_bk_app platforms "$ROOT" || exit 1
     only=" ${ANSWER[*]} "
     # clang goes on beside blood. Two bloods in one workspace can't.
@@ -735,6 +736,10 @@ check_headless() {
     if [[ "$only" == *" ios "* ]]; then  # another app needs no iOS SDK, or may have an older one
         clang_check iphonesimulator -mios-simulator-version-min=17.4 ios/bloodkit_uikit.m > "$TMP/sim.log" 2>&1 & sim=$!
         clang_check iphoneos -miphoneos-version-min=17.4 ios/bloodkit_uikit.m > "$TMP/ios.log" 2>&1 & ios=$!
+    fi
+    if [[ "$IS_REPO" -eq 1 ]]; then  # these two compile C of their own and need no blood either
+        "$ROOT/scripts/test-text-wrapping.sh" > "$TMP/wrapping.log" 2>&1 & wrapping=$!
+        "$ROOT/scripts/test-dev-host-dirfd.sh" > "$TMP/dirfd.log" 2>&1 & dirfd=$!
     fi
     step "blood check --all-errors" blood_check
     if [[ "$IS_REPO" -eq 1 ]]; then
@@ -749,8 +754,10 @@ check_headless() {
         run_script test-privacy-apis.py
         # Blood needs the directory path to run the log tests.
         for example in examples/log examples/player examples/plants examples/records; do
+            engine=""  # the player's tests call the audio host. The others are pure, and the VM has nothing to compile and link
+            if [[ "$example" != examples/player ]]; then engine=vm; fi
             step "blood check --all-errors $example" blood_check "$example"
-            step "blood test $example" blood_test "$example"
+            step "blood test $example" blood_test "$example" ${engine:+--engine "$engine"}
         done
     fi
     only="\"platforms\" in bk.json: ${only:1:${#only}-2}"
@@ -759,8 +766,8 @@ check_headless() {
     if [[ -n "$ios" ]]; then step "native code, iphoneos" clang_result "$ios" ios; else skip "native code, iphoneos" "$only"; fi
     step "compiled shaders" check_shaders
     if [[ "$IS_REPO" -eq 1 ]]; then
-        run_script test-text-wrapping.sh
-        run_script test-dev-host-dirfd.sh
+        step test-text-wrapping.sh clang_result "$wrapping" wrapping
+        step test-dev-host-dirfd.sh clang_result "$dirfd" dirfd
     fi
 }
 
@@ -780,7 +787,7 @@ cmd_check() {
     need_workspace; need_script compile-metallib.sh; use_blood
     if [[ "$IS_REPO$mac$ios" == 0*1* ]]; then die "the --mac and --ios tests are only in the BloodKit repository. In an app, use 'bk check'."; fi
     TMP="$(mktemp -d /tmp/bk_check.XXXXXX)"
-    trap 'rm -rf "$TMP"' EXIT
+    trap 'kill $(jobs -p) 2>/dev/null || :; rm -rf "$TMP"' EXIT
 
     if [[ "$headless" -eq 1 ]]; then check_headless; fi
     # One after the other: they open windows, and some measure time
