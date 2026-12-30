@@ -635,7 +635,8 @@ static UIDatePickerMode bk_date_picker_mode(double v) {
                         rcfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithFont:semibold scale:UIImageSymbolScaleMedium];
                         rcfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *in) {
                             NSMutableDictionary<NSAttributedStringKey, id> *out = [in mutableCopy];
-                            out[NSFontAttributeName] = semibold;
+                            // Made anew each time, as the text size can change while the button is there
+                            out[NSFontAttributeName] = [UIFontMetrics.defaultMetrics scaledFontForFont:[UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold]];
                             return out;
                         };
                         if (!rcfg.title) rcfg.contentInsets = NSDirectionalEdgeInsetsZero;
@@ -676,7 +677,7 @@ static UIDatePickerMode bk_date_picker_mode(double v) {
             }
         }
 
-        if (c->kind == BK_NCTL_KIND_MENU_BUTTON) {
+        if (c->kind == BK_NCTL_KIND_MENU_BUTTON || c->kind == BK_NCTL_KIND_BUTTON) {
             // Its row was measured for the text size of this moment
             CGFloat pt = [UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize;
             if (entry.menuFontPt != pt) {
