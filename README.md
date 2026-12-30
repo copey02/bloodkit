@@ -66,15 +66,14 @@ pub fn init_data() -> Data { Data { count: 100000u64 } }
 pub fn init_win() -> Win { Win { selected: bloodkit.SelectionSet.new() } }
 
 pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
-    app.title("100,000 Rows")
+    app.title("Rows")
+    let clock = app.clock()
     app.page("rows", "100,000 Rows") { p =>
         p.virtual_list("rows", data.count) { r =>
             let n = r.index + 1u64
             let id = "row_${n}"
             r.id(id)
-            r.title("Row #${n}")
-            r.subtitle("Native Apple scroll, Metal pixels")
-            r.value("${n}")
+            r.title("Row ${clock.format_number(n.to_f64(), 0u32)}")
             r.selected(win.selected.contains(id))
             r.on_tap(.Pick(id))
         }
