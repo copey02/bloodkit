@@ -130,7 +130,7 @@ priv fn dev_write(mut rt: UiWindowRuntime, plan: UiPlan, moving: bool) needs { B
 pub fn ui_dev_rendered(mut rt: UiWindowRuntime, ctx: RenderContext, plan: UiPlan, moving: bool, detail: bool, pushed: bool) needs { BkHost } {
     ui_kept_rendered(mut rt, plan, moving) // only in tests: nothing else here names a `store`
     if !rt.dev.on { return }
-    if rt.dev.keeps && rt.dev.waiting.len() > 0u64 { dev_scroll_on(mut rt) }
+    if rt.dev.keeps && rt.dev.waiting.len() > 0u64 { dev_scroll_on(mut rt) } // asks for another frame as long as one helps
     dev_write(mut rt, plan, moving)
     dev_publish(mut rt, ctx, plan, moving)
     rt.dev.published = true
@@ -358,7 +358,7 @@ priv fn dev_hit_route(rt: UiWindowRuntime, hr: HitRegion, choices: Vec<DevChoice
         let on = hr.value_str == "1" || hr.value_str == "On"
         return dev_route(id, "tap", EV_NATIVE_CONTROL_CHANGED, hash, NCTL_KIND_SWITCH, if on { 0u32 } else { 1u32 }, hr.surface_id)
     }
-    let taps = hr.role == AX_ROLE_BUTTON || hr.role == AX_ROLE_ROW || hr.role == AX_ROLE_CHECKBOX || hr.role == AX_ROLE_RADIO || hr.role == AX_ROLE_TAB
+    let taps = hr.role == AX_ROLE_BUTTON || hr.role == AX_ROLE_ROW || hr.role == AX_ROLE_CHECKBOX || hr.role == AX_ROLE_RADIO || hr.role == AX_ROLE_TAB || hr.role == AX_ROLE_LINK
     dev_route(id, if taps { "tap" } else { "" }, EV_AX_PRESS, hash, 0u32, 0u32, hr.surface_id)
 }
 
@@ -406,10 +406,15 @@ priv fn dev_add_bars(mut snap: DevSnapshot, rt: UiWindowRuntime, plan: UiPlan, d
         dev_add_bar(mut snap, "toolbar", "button", "Back", "", true, dev_route("back", "tap", EV_HOSTED_NAV_ACTION, (depth - 1u64).to_u32(), HNAV_ACTION_BACK_POP, 0u32, 0u32))
     }
     for t in page.toolbar {
-        // A menu's choices open in a view of the system, which `bk act` doesn't reach
+        // A menu opens in a view of the system. On the Mac a click opens it; on the iPhone each of its choices takes a tap here
         let verb = if t.is_menu { "" } else { "tap" }
         dev_add_bar(mut snap, "toolbar", if t.is_menu { "combobox" } else { "button" }, t.label, "", !t.disabled,
                     dev_route(ui_key_id(t.id), verb, EV_HOSTED_NAV_ACTION, t.action_id, 0u32, 0u32, 0u32))
+        for m in t.menu_options {
+            if mac || !t.is_menu || m.is_separator || m.item_id == 0u32 { continue }
+            dev_add_bar(mut snap, "toolbar", "menuitem", m.label, if m.checked { "current" } else { "" }, !t.disabled && !m.disabled,
+                        dev_route("${ui_key_id(t.id)}/${m.label}", "tap", EV_HOSTED_NAV_ACTION, m.item_id, HNAV_ACTION_MENU, 0u32, 0u32))
+        }
     }
     if page.has_search {
         dev_add_bar(mut snap, "toolbar", "searchbox", page.search_placeholder, page.search_query, true,

@@ -436,12 +436,15 @@ static NSString *dev_find(NSArray<BKDevNode *> *nodes, NSString *target, NSStrin
     // Every control that can be used and is called so counts, also one that takes other input: a guess would be worse than a question
     for (int loose = 0; loose < 2 && !hits.count && target.length; loose++) {
         by = @"label";
+        NSMutableArray<BKDevNode *> *choices = [NSMutableArray array]; // of a menu that is closed: what is in sight goes first
         for (BKDevNode *n in nodes) {
             NSString *label = dev_text(n.json, @"label");
             if (!n.key.length || !label.length) continue;
             if (loose ? [label caseInsensitiveCompare:target] != NSOrderedSame : ![label isEqual:target]) continue;
-            if ([n.json[@"enabled"] boolValue]) [hits addObject:n]; else other = other ?: n;
+            if (![n.json[@"enabled"] boolValue]) other = other ?: n;
+            else [[n.json[@"role"] isEqual:@"menuitem"] ? choices : hits addObject:n];
         }
+        if (!hits.count) [hits addObjectsFromArray:choices];
     }
     if (!hits.count && other) [hits addObject:other];
     if (hits.count > 1) {
@@ -453,7 +456,10 @@ static NSString *dev_find(NSArray<BKDevNode *> *nodes, NSString *target, NSStrin
     }
     BKDevNode *hit = hits.firstObject;
     if (!hit) return [NSString stringWithFormat:@"nothing on screen that takes input has the ref, id or label \"%@\". See bk a11y", target];
-    if (!dev_takes(hit, verb)) return [NSString stringWithFormat:@"\"%@\" doesn't take %@", target, verb];
+    if (!dev_takes(hit, verb)) {
+        BOOL menu = [verb isEqual:@"tap"] && [hit.group isEqual:@"toolbar"] && [hit.json[@"role"] isEqual:@"combobox"];
+        return [NSString stringWithFormat:@"\"%@\" doesn't take %@%@", target, verb, menu ? @": it opens a menu. Tap one of its choices, which bk a11y lists after it" : @""];
+    }
     if (![hit.json[@"enabled"] boolValue]) return [NSString stringWithFormat:@"\"%@\" is disabled", target];
     *found = hit;
     return nil;
