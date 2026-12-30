@@ -3,6 +3,15 @@
     return _activeZoomSourceId;
 }
 
+- (CGFloat)formHeightWithBar:(CGFloat)bar {
+    UIScrollView *sv = _primaryEdgeScroll;
+    BKIOSHostedScrollEntry *e = sv ? [self hostedScrollEntryForScrollView:sv] : nil;
+    if (!e || fabs(sv.bounds.size.width - self.bounds.size.width) > 1.0) return 0.0;
+    CGFloat top = bk_hosted_scroll_top(e), h = (CGFloat)e.latestRequestedContentH;
+    // Without a bar above it the form counts the room for the home indicator as its own (`ui_ios_content_height`)
+    return top > 0.1 ? top + h : bar + h - self.safeAreaInsets.bottom;
+}
+
 - (void)registerOutgoingZoom:(BKIOSZoomHandle *)zh {
     if (!zh) return;
     if (!_outgoingZooms) _outgoingZooms = [NSMutableArray array];
@@ -319,7 +328,7 @@
     if (isPlayer) { flags &= ~(BK_SHEET_LIGHT_MODE | BK_SHEET_ZOOM); isLight = NO; }
     BOOL zoomFromAcc = (flags & BK_SHEET_ZOOM_FROM_ACCESSORY) != 0u;
     BOOL supportsZoom = isFullScreen;
-    if (@available(iOS 26.0, *)) supportsZoom = YES;
+    if (@available(iOS 18.0, *)) supportsZoom = YES; // the first iOS that zooms: a page sheet too grows out of its row
     BOOL wantZoom = supportsZoom && !isPlayer && (flags & BK_SHEET_ZOOM) != 0u && cfg &&
                     (zoomFromAcc || (cfg->zoom_w > 0.5f && cfg->zoom_h > 0.5f));
 
