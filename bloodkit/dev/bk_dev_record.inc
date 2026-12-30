@@ -190,6 +190,11 @@ static NSString *dev_broker(NSString *said) {
 @implementation BKDevFrame
 @end
 
+static BOOL dev_locked(void) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    return [session[@"CGSSessionScreenIsLocked"] boolValue];
+}
+
 @interface BKDevRecorder : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, copy) NSString *title, *note;
@@ -314,8 +319,7 @@ static BOOL g_launching; // to be recorded as soon as there is a window
     __block BOOL any = NO;
     dispatch_sync(_queue, ^{ any = self->_streams; });
     if (any) return;
-    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-    [self withoutStream:[session[@"CGSSessionScreenIsLocked"] boolValue] ? [why stringByAppendingString:@" while the screen is locked"] : why];
+    [self withoutStream:dev_locked() ? [why stringByAppendingString:@" while the screen is locked"] : why];
 }
 
 - (void)checkSuspended {
@@ -461,6 +465,8 @@ static BOOL g_launching; // to be recorded as soon as there is a window
             _last = px;
         }
     }
+    // With the screen locked that one is often the last, and macOS doesn't always say so
+    if (!_streams && dev_locked()) dispatch_async(dispatch_get_main_queue(), ^{ [self lostStream:@"macOS suspends the stream while the screen is locked"]; });
     _streams = YES;
     [self take:px at:at];
 }
