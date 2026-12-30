@@ -284,6 +284,8 @@ priv struct AuditRun {
     glyphs: u64
     /// Emoji, which bring their own colours
     colored: bool
+    /// How it is blended with what is below, as `VIBRANCY_PLUS_DARKER`
+    vibrancy: u32
 }
 
 priv fn audit_pt(v: Vec4, scale: f32) -> Rect { Rect.new(v.x / scale, v.y / scale, v.z / scale, v.w / scale) }
@@ -316,7 +318,7 @@ priv fn audit_runs(ctx: RenderContext) -> Vec<AuditRun> {
                 let k = runs.len() - 1u64
                 let before = ctx.glyph_layers[li][i - 1u64]
                 let last = runs[k].r
-                if runs[k].layer == li && audit_same_vec(before.color, g.color) && audit_same_vec(before.clip_rect, g.clip_rect) && audit_joins(last, r) {
+                if runs[k].layer == li && audit_same_vec(before.color, g.color) && before.flags.z == g.flags.z && audit_same_vec(before.clip_rect, g.clip_rect) && audit_joins(last, r) {
                     runs[k].r = audit_union(last, r)
                     runs[k].glyphs = runs[k].glyphs + 1u64
                     continue
@@ -330,6 +332,7 @@ priv fn audit_runs(ctx: RenderContext) -> Vec<AuditRun> {
                 layer: li,
                 glyphs: 1u64,
                 colored: g.flags.x > 0.5,
+                vibrancy: g.flags.z.to_u32(),
             })
         }
     }
@@ -438,6 +441,14 @@ pub fn ui_contrast_ratio(a: Color, b: Color) -> f32 {
 priv fn audit_over(top: Color, below: Color) -> Color {
     let a = fclamp_f32(top.a, 0.0, 1.0)
     Color.rgb(top.r * a + below.r * (1.0 - a), top.g * a + below.g * (1.0 - a), top.b * a + below.b * (1.0 - a))
+}
+
+/// The colour of ink over `below`. Vibrant ink is added to it or taken from it, as the glyph pipelines do: what darkens glass
+/// is stored as white.
+priv fn audit_ink_over(ink: Color, vibrancy: u32, below: Color) -> Color {
+    if vibrancy != VIBRANCY_PLUS_DARKER && vibrancy != VIBRANCY_PLUS_LIGHTER { return audit_over(ink, below) }
+    let k = fclamp_f32(ink.a, 0.0, 1.0) * (if vibrancy == VIBRANCY_PLUS_DARKER { -1.0f32 } else { 1.0f32 })
+    Color.rgb(fclamp_f32(below.r + ink.r * k, 0.0, 1.0), fclamp_f32(below.g + ink.g * k, 0.0, 1.0), fclamp_f32(below.b + ink.b * k, 0.0, 1.0))
 }
 
 priv fn audit_has(r: Vec4, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x <= r.x + r.z && y <= r.y + r.w }
@@ -674,7 +685,7 @@ priv fn audit_rules(ctx: RenderContext, runs: Vec<AuditRun>, touch: bool, area: 
         // Disabled controls are exempt in WCAG
         if dim || t.colored { continue }
         let .Some((bg, close)) = audit_behind(ctx, t.layer, cx, cy) else { continue }
-        let ratio = ui_contrast_ratio(audit_over(t.color, bg), bg)
+        let ratio = ui_contrast_ratio(audit_ink_over(t.color, t.vibrancy, bg), bg)
         // A capital is about 0.72 of the font size: from 24 points on, and for symbols, 3:1 is enough
         let least: f32 = if t.glyphs == 1u64 || t.r.h > 24.0 { 3.0 } else { 4.5 }
         if ratio < least {
@@ -1262,7 +1273,7 @@ priv fn audit_pure_put(
             return
         }
     }
-    pure.runs.push(AuditRun { r, clip: Rect.zero(), has_clip: false, color, layer: LAYER_BASE_CHROME.to_u64(), glyphs: letters, colored: false })
+    pure.runs.push(AuditRun { r, clip: Rect.zero(), has_clip: false, color, layer: LAYER_BASE_CHROME.to_u64(), glyphs: letters, colored: false, vibrancy: VIBRANCY_NONE })
 }
 
 /// Reports a one-line text that fits as the app wrote it and no longer does when doubled.
