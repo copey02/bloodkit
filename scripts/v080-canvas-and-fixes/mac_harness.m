@@ -300,8 +300,11 @@ static void testPlayer(void) {
         follows = follows && says([NSString stringWithFormat:@" at=%d ", 50 + 5 * i]);
     }
     check(follows && says(@"drags=[bcccccccc]"), [@"each move is a step, also far below the track: " stringByAppendingString:title()]);
-    // One for each step. macOS shows fewer when it finds the window covered.
-    check(g_frames - frames >= 4, [NSString stringWithFormat:@"with frames on the way: %d for 9 steps", g_frames - frames]);
+    // One for each step on a visible window. macOS throttles covered or asleep windows to ~1–2 Hz.
+    __block BOOL visible = NO;
+    on(^{ visible = (window().occlusionState & NSWindowOcclusionStateVisible) != 0; });
+    int need = visible ? 4 : 1;
+    check(g_frames - frames >= need, [NSString stringWithFormat:@"with frames on the way: %d for 9 steps%s", g_frames - frames, visible ? "" : " (occluded)"]);
     mouse(NSEventTypeLeftMouseDragged, NSMakePoint(NSMaxX(scrub) + 15.0, y));
     check(says(@" at=100 "), @"past the end it stays at the end");
     mouse(NSEventTypeLeftMouseUp, NSMakePoint(NSMinX(scrub) + scrub.size.width * 0.3, y));
