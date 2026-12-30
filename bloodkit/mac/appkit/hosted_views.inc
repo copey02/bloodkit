@@ -64,6 +64,8 @@ static CGFloat bk_pulse_contrast(NSColor *a, NSColor *b) {
 @property (nonatomic, readonly) BOOL bkRunning;
 @property (nonatomic, readonly) NSColor *bkDotColor;
 - (void)bkRefreshAnimationState;
+/// The dots as they are at rest, for a picture of the view.
++ (void)drawStillIn:(NSRect)r color:(NSColor *)color;
 @end
 
 @implementation BKPulseGridView {
@@ -201,13 +203,21 @@ static CGFloat bk_pulse_contrast(NSColor *a, NSColor *b) {
     }
     [self bkRefreshAnimationState];
 }
+static float bk_pulse_still(NSUInteger i) { return (i % 3u == 0u) ? 0.35f : ((i % 3u == 1u) ? 0.55f : 0.75f); }
 - (void)bkApplyStaticDots {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    for (NSUInteger i = 0; i < _dots.count; i++) {
-        _dots[i].opacity = (i % 3u == 0u) ? 0.35f : ((i % 3u == 1u) ? 0.55f : 0.75f);
-    }
+    for (NSUInteger i = 0; i < _dots.count; i++) _dots[i].opacity = bk_pulse_still(i);
     [CATransaction commit];
+}
++ (void)drawStillIn:(NSRect)r color:(NSColor *)color {
+    CGFloat side = fmin(r.size.width, r.size.height), pad = side * 0.14, step = (side - pad * 2.0) / 3.0, d = fmax(2.0, side * 0.18);
+    NSUInteger at = 0u;
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+        if ((y == 0 || y == 3) && (x == 0 || x == 3)) continue;
+        [[color colorWithAlphaComponent:color.alphaComponent * bk_pulse_still(at++)] setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMinX(r) + pad + x * step - d * 0.5, NSMaxY(r) - pad - y * step - d * 0.5, d, d)] fill];
+    }
 }
 - (void)bkApplyAnimatedDots {
     [CATransaction begin];
