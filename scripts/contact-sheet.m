@@ -4,10 +4,11 @@
 //   contact-sheet --blank SHOT.png     exit 0 if nothing is drawn inside the app area, 1 if something is
 //   contact-sheet --unlit SHOT.png     exit 0 if the whole picture has one color, as a display that is off
 //   contact-sheet --same A.png B.png   exit 0 if they look the same, apart from a clock or a caret
-//   contact-sheet --diff BEFORE.png AFTER.png OUT.png [--tolerance N]
+//   contact-sheet --diff BEFORE.png AFTER.png OUT.png [--tolerance N] [--ignore-rect X,Y,W,H ...]
 //       Counts every pixel that changed by more than N of 255 (0 without it), and prints how many, the box around them and
 //       the largest change. OUT.png is BEFORE.png, faded, with those pixels in magenta. Exit 0 if none changed, 1 if any did.
-//       Finds the small faults that --same leaves out on purpose.
+//       Finds the small faults that --same leaves out on purpose. What lies in an --ignore-rect, in pixels from the top left
+//       corner, isn't compared: a clock in a status bar. OUT.png has it in plain blue. There can be 16 of them.
 // Exit code 2 is for a mistake or a picture that can't be read.
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
@@ -106,6 +107,35 @@ typedef struct {
     int most;
 } Diff;
 
+typedef struct { size_t x, y, w, h; } Box;
+static Box ignored[16];
+static int ignored_count = 0;
+
+static void ignore(const char *text) {
+    size_t n[4];
+    const char *at = text;
+    for (int i = 0; i < 4; i++) {
+        char *end;
+        errno = 0;
+        unsigned long v = strtoul(at, &end, 10);
+        // strtoul also takes a sign and spaces
+        if (errno || *at < '0' || *at > '9' || v > max_pixels || *end != (i < 3 ? ',' : 0)) fail(@"--ignore-rect takes X,Y,W,H in pixels");
+        n[i] = v;
+        at = end + 1;
+    }
+    if (!n[2] || !n[3]) fail(@"--ignore-rect takes a width and a height above 0");
+    if (ignored_count == 16) fail(@"there can be 16 of --ignore-rect");
+    ignored[ignored_count++] = (Box){n[0], n[1], n[2], n[3]};
+}
+
+static BOOL is_ignored(size_t x, size_t y) {
+    for (int i = 0; i < ignored_count; i++) {
+        Box r = ignored[i];
+        if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return YES;
+    }
+    return NO;
+}
+
 // Only reads. Most rows of two screenshots are the same, and memcmp passes over those.
 static Diff compare(const uint8_t *a, const uint8_t *b, size_t w, size_t h, int tolerance) {
     Diff d = {0, w, h, 0, 0, 0};
@@ -116,7 +146,7 @@ static Diff compare(const uint8_t *a, const uint8_t *b, size_t w, size_t h, int 
             uint32_t pa, pb;
             memcpy(&pa, ra + x * 4, 4);
             memcpy(&pb, rb + x * 4, 4);
-            if (pa == pb) continue;
+            if (pa == pb || is_ignored(x, y)) continue;
             int most = 0;
             for (int c = 0; c < 4; c++) most = MAX(most, abs(ra[x * 4 + c] - rb[x * 4 + c]));
             d.most = MAX(d.most, most);
@@ -136,6 +166,7 @@ static int diff(const char *before, const char *after, const char *out, int tole
         printf("size changed from %zux%zu to %zux%zu\n", w, h, CGImageGetWidth(b), CGImageGetHeight(b));
         return 1;
     }
+    for (int i = 0; i < ignored_count; i++) if (ignored[i].x >= w || ignored[i].y >= h) fail(@"an --ignore-rect lies outside of the picture");
     CGContextRef ca = pixels(a), cb = pixels(b);
     uint8_t *pa = CGBitmapContextGetData(ca);
     const uint8_t *pb = CGBitmapContextGetData(cb);
@@ -148,6 +179,10 @@ static int diff(const char *before, const char *after, const char *out, int tole
     } else printf("changed=0 of %zu", w * h);
     printf(" max-delta=%d compared-in=%.2fms\n", d.most, ms);
     for (size_t i = 0; i < w * h * 4; i += 4) {
+        if (ignored_count && is_ignored(i / 4 % w, i / 4 / w)) {
+            pa[i] = 190; pa[i + 1] = 210; pa[i + 2] = 245; pa[i + 3] = 255;
+            continue;
+        }
         BOOL hit = NO;
         for (size_t c = 0; c < 4; c++) if (abs(pa[i + c] - pb[i + c]) > tolerance) hit = YES;
         for (size_t c = 0; c < 3; c++) pa[i + c] = hit ? (c == 1 ? 0 : 255) : (uint8_t)(170 + pa[i + c] / 3);
@@ -182,13 +217,17 @@ int main(int argc, const char *argv[]) {
         if (argc == 3 && !strcmp(argv[1], "--unlit")) return flat(load(argv[2]), 0.0, 1.0, 1.0) ? 0 : 1;
         if (argc == 4 && !strcmp(argv[1], "--same")) return same(load(argv[2]), load(argv[3])) ? 0 : 1;
         if (argc > 1 && !strcmp(argv[1], "--diff")) {
-            int tolerance = 0;
-            if (argc == 7 && !strcmp(argv[5], "--tolerance")) {
-                char *end;
-                long n = strtol(argv[6], &end, 10);
-                if (end == argv[6] || *end || n < 0 || n > 254) fail(@"--tolerance takes a number from 0 to 254");
-                tolerance = (int)n;
-            } else if (argc != 5) fail(@"usage: contact-sheet --diff BEFORE.png AFTER.png OUT.png [--tolerance N]");
+            int tolerance = 0, i = 5;
+            for (; i + 1 < argc; i += 2) {
+                if (!strcmp(argv[i], "--ignore-rect")) ignore(argv[i + 1]);
+                else if (!strcmp(argv[i], "--tolerance")) {
+                    char *end;
+                    long n = strtol(argv[i + 1], &end, 10);
+                    if (end == argv[i + 1] || *end || n < 0 || n > 254) fail(@"--tolerance takes a number from 0 to 254");
+                    tolerance = (int)n;
+                } else break;
+            }
+            if (argc < 5 || i != argc) fail(@"usage: contact-sheet --diff BEFORE.png AFTER.png OUT.png [--tolerance N] [--ignore-rect X,Y,W,H ...]");
             return diff(argv[2], argv[3], argv[4], tolerance);
         }
         int columns = argc > 3 ? column_count(argv[3]) : 0, count = (argc - 4) / 2;
