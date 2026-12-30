@@ -21,6 +21,8 @@ Use it for apps with lists, tables, forms, a sidebar or tabs. For your own Metal
 `docs/LOW_LEVEL_API.md` too. Widgets, App Intents and Live Activities need a Swift extension. There is no built-in web,
 PDF, map, camera or video view: check the Capability Matrix in `docs/API.md` before promising one.
 
+To design a new screen or change a layout, read [`bloodkit-design`](../bloodkit-design/SKILL.md) first.
+
 ## Start
 
 ```sh
