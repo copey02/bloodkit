@@ -292,7 +292,8 @@ def verify_packages(entries, shadow, check_notes=True):
         n = run(["blood", "check", "--all-errors", "examples/notes"], cwd=shadow, env=env)
         assert n.returncode == 0 and "ok: check" in n.stdout, f"examples/notes check failed:\n{n.stdout}\n{n.stderr}"
         t = run(["blood", "test", "examples/notes"], cwd=shadow, env=env)
-        assert t.returncode == 0 and "failed=0" in t.stdout and "passed=62" in t.stdout and "refused=0" in t.stdout, \
+        m = re.search(r"\bpassed=(\d+)\b", t.stdout)
+        assert t.returncode == 0 and "failed=0" in t.stdout and m and int(m.group(1)) >= 63 and "refused=0" in t.stdout, \
             f"examples/notes test failed:\n{t.stdout}\n{t.stderr}"
         notes = "notes " + next((line for line in t.stdout.splitlines() if "failed=" in line), "ok")
     return passed_check, passed_test, passed_lint, recipes_elapsed, notes
