@@ -1,0 +1,72 @@
+namespace recipe_chat
+
+fn send(mut h: bloodkit.UiTestHarness<Data, Win, Msg>, move msg: Msg) { let _ = h.pump(bloodkit.UiFrameInputs.empty(), .Some(move msg)) }
+
+fn opened() -> bloodkit.UiTestHarness<Data, Win, Msg> {
+    let h = bloodkit.UiTestHarness.new(draw, on, init_data(), init_win())
+    h.start()
+    h
+}
+
+fn ask(mut h: bloodkit.UiTestHarness<Data, Win, Msg>, city: str) {
+    h.win.draft = city.clone()
+    send(mut h, .Send)
+}
+
+@tag("vm")
+test "an answer comes in pieces, and the draft is empty again" {
+    let h = opened()
+    ask(mut h, " Porto ")
+    assert(h.win.draft == "" && h.data.lines.len() == 2u64 && h.data.lines[0].text == "Porto" && h.data.lines[1].text == "")
+    h.advance(100u64)
+    assert(h.data.lines[1].text.starts_with("Here is") && h.data.rest.len() > 0u64)
+    // A second question waits until the first is answered
+    ask(mut h, "Lisbon")
+    assert(h.data.lines.len() == 2u64)
+    h.advance(2000u64)
+    assert(h.data.rest == "" && h.data.lines[1].text.ends_with("at dusk"))
+}
+
+@tag("vm")
+test "Stop keeps what came, and a blank draft sends nothing" {
+    let h = opened()
+    ask(mut h, "Porto")
+    h.advance(100u64)
+    let so_far = h.data.lines[1].text.clone()
+    send(mut h, .Stop)
+    h.advance(1000u64)
+    assert(h.data.lines[1].text == so_far && h.data.rest == "")
+    ask(mut h, "  ")
+    assert(h.data.lines.len() == 2u64)
+}
+
+@tag("vm")
+test "a failure takes the place of the answer until it is tried again" {
+    let h = opened()
+    ask(mut h, "Porto")
+    send(mut h, .Fail("The server can't be reached."))
+    assert(h.data.lines.len() == 1u64 && h.data.error != "")
+    send(mut h, .Retry)
+    h.advance(3000u64)
+    assert(h.data.error == "" && h.data.lines.len() == 2u64 && h.data.lines[1].text.contains("**Porto**"))
+}
+
+@tag("vm")
+test "a choice is sent as the user's words" {
+    let h = opened()
+    ask(mut h, "Porto")
+    h.advance(3000u64)
+    assert(h.click("Somewhere warmer") == "Somewhere warmer")
+    assert(h.data.lines[2].mine && h.data.lines[2].text == "Somewhere warmer")
+}
+
+@tag("vm")
+test "it fits every screen before, during and after an answer" {
+    let h = opened()
+    h.assert_audit_clean(bloodkit.UiAuditOptions {})
+    ask(mut h, "Porto")
+    h.advance(200u64)
+    h.assert_audit_clean(bloodkit.UiAuditOptions {})
+    h.advance(3000u64)
+    h.assert_audit_clean(bloodkit.UiAuditOptions {})
+}
