@@ -172,6 +172,30 @@ void bk_test_defaults_remove(const uint8_t *key, size_t key_len) {
     }
 }
 
+/// One pixel of a PNG that `bk_render_offscreen_png` wrote, as 0xRRGGBBAA with premultiplied colours. 0 if it can't be read.
+uint32_t bk_test_png_pixel(const uint8_t *path, size_t path_len, uint32_t x, uint32_t y) {
+    @autoreleasepool {
+        NSString *file = [[NSString alloc] initWithBytes:path length:path_len encoding:NSUTF8StringEncoding];
+        if (!file) return 0;
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:file], NULL);
+        CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, NULL) : NULL;
+        if (src) CFRelease(src);
+        if (!img) return 0;
+        uint8_t px[4] = {0};
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef cg = CGBitmapContextCreate(px, 1, 1, 8, 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGFloat h = (CGFloat)CGImageGetHeight(img);
+        if (cg) {
+            CGContextSetBlendMode(cg, kCGBlendModeCopy);
+            CGContextDrawImage(cg, CGRectMake(-(CGFloat)x, (CGFloat)y + 1.0 - h, (CGFloat)CGImageGetWidth(img), h), img);
+            CGContextRelease(cg);
+        }
+        CGColorSpaceRelease(cs);
+        CGImageRelease(img);
+        return (uint32_t)px[0] << 24 | (uint32_t)px[1] << 16 | (uint32_t)px[2] << 8 | px[3];
+    }
+}
+
 uint32_t bk_window_in_background_tick(uint64_t handle) {
     BkWindowSlot *slot = bk_slot_get(handle);
     return slot && slot->is_headless && slot->test_background_tick ? 1u : 0u;

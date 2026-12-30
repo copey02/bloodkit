@@ -822,8 +822,10 @@ and `edit` copies: `dirty()`, `commit()`, `revert()`.
 `plan_diff_json`, `ui_chaos_inject`, `ui_chaos_no_regression`, `UiSim.deliver`, `fnv1a_u32`, `ui_host_measure_style`,
 `ctx_add_text_centered_style`, `ctx_add_wrapped_text_style_clamped`, `ios_project_velocity_normal`. For a table or swipe
 row you draw through `RenderContext`: `TableColumn` (`new`, `right`, `center`, and `fixed`, `flex` with their `fixed_*` and
-`flex_*` alignments) and `SwipeAction` (`new`, `destructive`). `UiClock.fixed(now_s, tz_offset_s)` is a clock that stands
-still, for tests; `UiClock.of(now_s, zone, text)` builds one from the zone changes and words the host reads.
+`flex_*` alignments) and `SwipeAction` (`new`, `destructive`). `ctx_add_frosted_glass(mut ctx, layer, rect, radius, tint, blur,
+saturation)` is a plain blur in points under a tint, for a wide bar or panel of your own over text, where Liquid Glass looks
+smudged. `UiClock.fixed(now_s, tz_offset_s)` is a clock that stands still, for tests; `UiClock.of(now_s, zone, text)` builds
+one from the zone changes and words the host reads.
 
 **Mouse in tests.** `h.hover(id)`, `h.right_click(id)` and `h.click(id)` point at the center of a control or row, such as
 `"plants::plant_1"`, and return the id that was hit, or `""` on a miss. `h.right_click` asks the app for the menu of what it
