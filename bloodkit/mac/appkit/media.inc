@@ -2,6 +2,10 @@
 // Real AppKit Hosted Liquid Glass Player Bar (#7, #8) & Modal Cover Header (Blocker 3, #12)
 // ----------------------------------------------------------------------------
 
+#include "../bloodkit_ui_tokens.h"
+
+static BOOL bk_is_dark(NSAppearance *a);
+
 /// How far the bar's song has played: a line. With `onSeek` it can be dragged like a slider, and has a knob while the pointer
 /// is on it. What the app says is not shown while somebody drags.
 @interface BKMacBarProgressView : NSView
@@ -23,6 +27,8 @@
     CALayer *_knob;
     NSTrackingArea *_hover;
     BOOL _under;
+    BOOL _told;    // the app has heard of this drag
+    CGFloat _grab; // from the pointer to the middle of the knob it took hold of
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -65,7 +71,7 @@
 - (void)placeLine:(BOOL)animated {
     CGFloat w = self.bounds.size.width, h = _dragging ? 5.0 : 4.0;
     [CATransaction begin];
-    if (animated && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) [CATransaction setAnimationDuration:0.15];
+    if (animated && !bk_reduce_motion_enabled()) [CATransaction setAnimationDuration:0.15];
     else [CATransaction setDisableActions:YES];
     _track.frame = CGRectMake(0.0, (self.bounds.size.height - h) * 0.5, w, h);
     _track.cornerRadius = h * 0.5;
@@ -135,6 +141,7 @@
 
 - (void)setOnSeek:(void (^)(CGFloat, BOOL))onSeek {
     BOOL had = _onSeek != nil;
+    if (!onSeek) [self letGo];
     _onSeek = [onSeek copy];
     if (had == (onSeek != nil)) return;
     self.accessibilityRole = onSeek ? NSAccessibilitySliderRole : NSAccessibilityProgressIndicatorRole;
@@ -157,18 +164,29 @@
     fraction = fmin(fmax(fraction, 0.0), 1.0);
     if (!done && fraction == _fraction) return;
     self.fraction = fraction;
+    _told = !done;
     if (_onSeek) _onSeek(fraction, done);
 }
 - (CGFloat)fractionOfEvent:(NSEvent *)event {
-    return [self convertPoint:event.locationInWindow fromView:nil].x / fmax(self.bounds.size.width, 1.0);
+    return ([self convertPoint:event.locationInWindow fromView:nil].x + _grab) / fmax(self.bounds.size.width, 1.0);
+}
+/// The drag ends without a mouse-up, as its line goes away. An app that heard of it hears of its end too.
+- (void)letGo {
+    if (!_dragging) return;
+    _dragging = NO;
+    if (_told) [self seekTo:_fraction done:YES];
 }
 
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (void)mouseDown:(NSEvent *)event {
     if (!_onSeek) return;
+    // On the knob the pointer takes hold of it where it is. Anywhere else the knob comes to the pointer.
+    CGFloat off = self.bounds.size.width * _fraction - [self convertPoint:event.locationInWindow fromView:nil].x;
+    _grab = fabs(off) <= 6.0 ? off : 0.0;
+    _told = NO;
     _dragging = YES;
     [self placeLine:YES];
-    [self seekTo:[self fractionOfEvent:event] done:NO];
+    if (_grab == 0.0) [self seekTo:[self fractionOfEvent:event] done:NO];
 }
 - (void)mouseDragged:(NSEvent *)event {
     if (_dragging) [self seekTo:[self fractionOfEvent:event] done:NO];
@@ -176,13 +194,16 @@
 - (void)mouseUp:(NSEvent *)event {
     if (!_dragging) return;
     CGFloat at = [self fractionOfEvent:event];
+    BOOL moved = _told || _grab == 0.0 || fabs(at - _fraction) * self.bounds.size.width > 0.5;
     _dragging = NO;
-    [self seekTo:at done:YES];
+    if (moved) [self seekTo:at done:YES]; // a click on the knob alone asks for nothing
     [self placeLine:YES];
 }
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
-    if (!self.window) _dragging = _under = NO;
+    if (self.window) return;
+    [self letGo];
+    _under = NO;
 }
 
 - (id)accessibilityValue { return @(_fraction); }
@@ -199,11 +220,25 @@
     if (selector == @selector(setAccessibilityValue:) || selector == @selector(accessibilityPerformIncrement) || selector == @selector(accessibilityPerformDecrement)) return _onSeek != nil;
     return [super isAccessibilitySelectorAllowed:selector];
 }
-- (NSView *)hitTest:(NSPoint)point { return _onSeek ? [super hitTest:point] : nil; }
+/// The line can be hit from further off than its view: down to the bar's rim, and up to where the title's letters begin.
+- (NSView *)hitTest:(NSPoint)point {
+    if (!_onSeek || self.hidden) return nil;
+    NSRect r = NSInsetRect(self.frame, -4.0, 0.0);
+    CGFloat over = 4.0, under = 11.0;
+    if (!self.superview.flipped) r.origin.y -= under;
+    else r.origin.y -= over;
+    r.size.height += over + under;
+    return NSPointInRect(point, r) ? self : nil;
+}
 
 @end
 
-/// A button of the bar: a symbol, a few letters, or both, with a round of grey under the pointer. It can have a menu.
+/// Puts a triangle that points to the right a little to the right of the middle, where it looks centred.
+@interface BKMacBarButtonCell : NSButtonCell
+@end
+
+/// A button of the bar: a symbol, a few letters, or both, with a round of grey under the pointer that is darker, and a little
+/// smaller, while it is pressed. It can have a menu.
 @interface BKMacBarButton : NSButton
 @property (nonatomic, assign) uint32_t press;
 @property (nonatomic, copy) NSString *symbolName;
@@ -216,10 +251,23 @@
 - (void)redress;
 @end
 
+@implementation BKMacBarButtonCell
+- (NSRect)imageRectForBounds:(NSRect)rect {
+    NSRect r = [super imageRectForBounds:rect];
+    BKMacBarButton *b = (BKMacBarButton *)self.controlView;
+    if (![b isKindOfClass:BKMacBarButton.class] || b.caption.length) return r;
+    BOOL points = [b.symbolName isEqualToString:@"play.fill"] || [b.symbolName isEqualToString:@"play"];
+    return points ? NSOffsetRect(r, b.symbolSize / 11.0, 0.0) : r; // 2 pt for the bar's large one
+}
+@end
+
 @implementation BKMacBarButton {
     NSTrackingArea *_hover;
     BOOL _under;
+    BOOL _down;
 }
+
++ (Class)cellClass { return BKMacBarButtonCell.class; }
 
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -230,7 +278,7 @@
         self.buttonType = NSButtonTypeMomentaryPushIn;
         self.refusesFirstResponder = YES;
         self.imageHugsTitle = YES;
-        self.layer.cornerRadius = 8.0;
+        self.layer.cornerRadius = BK_RADIUS_CTRL;
         self.layer.cornerCurve = kCACornerCurveContinuous;
         _symbolSize = 14.0;
     }
@@ -238,7 +286,30 @@
 }
 
 - (BOOL)wantsUpdateLayer { return YES; }
-- (void)updateLayer { self.layer.backgroundColor = _under ? [NSColor.labelColor colorWithAlphaComponent:0.08].CGColor : nil; }
+- (void)updateLayer {
+    BOOL down = self.highlighted; // the button's own tracking takes it back while the pointer is off it
+    self.layer.backgroundColor = down || _under ? [NSColor.labelColor colorWithAlphaComponent:down ? 0.16 : 0.08].CGColor : nil;
+    if (down == _down) return;
+    _down = down;
+    [self sink:down];
+}
+
+/// Only what is shown: AppKit keeps a view's own transform, and sets it back with every new frame.
+- (void)sink:(BOOL)down {
+    CATransform3D is = self.layer.presentationLayer ? self.layer.presentationLayer.transform : CATransform3DIdentity;
+    [self.layer removeAnimationForKey:@"bk.press"];
+    if (bk_reduce_motion_enabled() || !self.window) return;
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height, k = 0.97;
+    CATransform3D small = CATransform3DScale(CATransform3DMakeTranslation(w * (1.0 - k) * 0.5, h * (1.0 - k) * 0.5, 0.0), k, k, 1.0);
+    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"transform"];
+    a.fromValue = [NSValue valueWithCATransform3D:is];
+    a.toValue = [NSValue valueWithCATransform3D:down ? small : CATransform3DIdentity];
+    a.duration = down ? 0.10 : 0.16;
+    a.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    a.fillMode = kCAFillModeForwards;
+    a.removedOnCompletion = !down; // stays small for as long as it is held
+    [self.layer addAnimation:a forKey:@"bk.press"];
+}
 
 - (void)redress {
     NSColor *ink = !_quiet ? NSColor.labelColor : _on ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
@@ -258,14 +329,19 @@
 }
 - (void)mouseEntered:(NSEvent *)event { [super mouseEntered:event]; _under = YES; self.needsDisplay = YES; }
 - (void)mouseExited:(NSEvent *)event { [super mouseExited:event]; _under = NO; self.needsDisplay = YES; }
-- (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; if (!self.window) _under = NO; }
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (self.window) return;
+    _under = _down = NO;
+    [self.layer removeAnimationForKey:@"bk.press"];
+}
 
 /// As wide as what it says. A number that ticks doesn't move the others: only its count of digits does.
 - (CGFloat)room {
-    if (!_caption.length) return 32.0;
+    if (!_caption.length) return 40.0;
     NSString *widest = [_caption stringByReplacingOccurrencesOfString:@"[0-9]" withString:@"0" options:NSRegularExpressionSearch range:NSMakeRange(0, _caption.length)];
     CGFloat w = [widest sizeWithAttributes:@{NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightRegular]}].width;
-    return ceil(w) + (_symbolName.length ? 38.0 : 24.0);
+    return fmax(40.0, ceil(w) + (_symbolName.length ? 38.0 : 24.0));
 }
 
 @end
@@ -282,8 +358,8 @@
     NSImageView *_artView;
     NSTextField *_titleField;
     NSTextField *_subtitleField;
-    NSButton *_btn1;
-    NSButton *_btn2;
+    BKMacBarButton *_btn1;
+    BKMacBarButton *_btn2;
     BKMacBarProgressView *_progress;
 
     float _lastContentX;
@@ -353,9 +429,10 @@
         _artView = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 8, 38, 38)];
         _artView.wantsLayer = YES;
         _artView.imageScaling = NSImageScaleProportionallyUpOrDown;
-        _artView.layer.cornerRadius = 7.0;
+        _artView.layer.cornerRadius = BK_RADIUS_CTRL;
         _artView.layer.cornerCurve = kCACornerCurveContinuous;
         _artView.layer.masksToBounds = YES;
+        _artView.layer.borderWidth = BK_ARTWORK_RIM_W;
         _artView.cell.accessibilityElement = NO;
         [_innerView addSubview:_artView];
 
@@ -375,26 +452,20 @@
         _subtitleField.cell.accessibilityElement = NO;
         [_innerView addSubview:_subtitleField];
 
-        _btn1 = [[NSButton alloc] initWithFrame:NSMakeRect(0, 12, 30, 30)];
-        _btn1.bordered = NO;
-        _btn1.title = @"";
-        _btn1.bezelStyle = NSBezelStyleInline;
+        _btn1 = [[BKMacBarButton alloc] initWithFrame:NSMakeRect(0, 13, 40, 40)];
+        _btn1.symbolSize = 22.0;
         _btn1.imagePosition = NSImageOnly;
         _btn1.contentTintColor = [NSColor labelColor];
         _btn1.target = self;
         _btn1.action = @selector(onPrimaryTap:);
-        _btn1.refusesFirstResponder = YES;
         [_innerView addSubview:_btn1];
 
-        _btn2 = [[NSButton alloc] initWithFrame:NSMakeRect(0, 12, 30, 30)];
-        _btn2.bordered = NO;
-        _btn2.title = @"";
-        _btn2.bezelStyle = NSBezelStyleInline;
+        _btn2 = [[BKMacBarButton alloc] initWithFrame:NSMakeRect(0, 13, 40, 40)];
+        _btn2.symbolSize = 17.0;
         _btn2.imagePosition = NSImageOnly;
         _btn2.contentTintColor = [NSColor labelColor];
         _btn2.target = self;
         _btn2.action = @selector(onSecondaryTap:);
-        _btn2.refusesFirstResponder = YES;
         [_innerView addSubview:_btn2];
 
         _items = [NSMutableArray new];
@@ -417,6 +488,8 @@
 
 - (void)updateLayer {
     _artView.layer.backgroundColor = NSColor.quaternaryLabelColor.CGColor;
+    BOOL dark = bk_is_dark(self.effectiveAppearance);
+    _artView.layer.borderColor = [NSColor colorWithWhite:dark ? 1.0 : 0.0 alpha:dark ? BK_ARTWORK_RIM_ALPHA_DARK : BK_ARTWORK_RIM_ALPHA_LIGHT].CGColor;
 }
 
 - (void)emitAccessoryTap:(uint32_t)which { [self emitAccessory:which at:0.0 done:NO]; }
@@ -437,7 +510,7 @@
 }
 
 - (BKMacBarButton *)addBarButton:(CGFloat)size {
-    BKMacBarButton *b = [[BKMacBarButton alloc] initWithFrame:NSMakeRect(0, 0, 32, 32)];
+    BKMacBarButton *b = [[BKMacBarButton alloc] initWithFrame:NSMakeRect(0, 0, 40, 40)];
     b.symbolSize = size;
     b.target = self;
     b.action = @selector(onBarButton:);
@@ -586,23 +659,23 @@
     _forward.hidden = !_forward.symbolName.length;
     _btn1.hidden = !has1;
     _btn2.hidden = !has2;
-    if (!_back.hidden) { _back.frame = NSMakeRect(x, mid - 18.0, 36.0, 36.0); x += 38.0; }
-    if (has1) { _btn1.frame = NSMakeRect(x, mid - 20.0, 40.0, 40.0); x += 42.0; }
-    if (!_forward.hidden) { _forward.frame = NSMakeRect(x, mid - 18.0, 36.0, 36.0); x += 38.0; }
-    if (has2) { _btn2.frame = NSMakeRect(x, mid - 18.0, 36.0, 36.0); x += 38.0; }
+    for (BKMacBarButton *b in @[_back, _btn1, _forward, _btn2]) {
+        if (b.hidden) continue;
+        b.frame = NSMakeRect(x, mid - 20.0, 40.0, 40.0);
+        x += 40.0;
+    }
     x += x > 14.0 ? 10.0 : 4.0;
     CGFloat right = w - 14.0, need = 0.0;
-    for (BKMacBarButton *b in _items) need += [b room] + 2.0;
+    for (BKMacBarButton *b in _items) need += [b room];
     for (BKMacBarButton *b in _items) {
         b.hidden = right - need - (x + 57.0) < 170.0;
-        if (b.hidden) need -= [b room] + 2.0;
+        if (b.hidden) need -= [b room];
     }
     for (BKMacBarButton *b in _items.reverseObjectEnumerator) {
         if (b.hidden) continue;
         CGFloat bw = [b room];
         right -= bw;
-        b.frame = NSMakeRect(right, mid - 16.0, bw, 32.0);
-        right -= 2.0;
+        b.frame = NSMakeRect(right, mid - 20.0, bw, 40.0);
     }
     _artView.frame = NSMakeRect(x, mid - 23.0, 46.0, 46.0);
     CGFloat textX = x + 57.0, room = fmax(40.0, right - 10.0 - textX);
@@ -721,7 +794,7 @@
     NSString *b1Sym = bk_utf8_slice(strings, stringsLen, cfg->btn1_sym_off, cfg->btn1_sym_len);
     NSString *b1Lbl = bk_utf8_slice(strings, stringsLen, cfg->btn1_lbl_off, cfg->btn1_lbl_len);
     if (!_lastBtn1Sym || ![_lastBtn1Sym isEqualToString:b1Sym]) {
-        _lastBtn1Sym = b1Sym;
+        _lastBtn1Sym = _btn1.symbolName = b1Sym;
         NSImage *img = (b1Sym.length > 0) ? [NSImage imageWithSystemSymbolName:b1Sym accessibilityDescription:b1Lbl] : nil;
         if (img) {
             img = [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:22.0 weight:NSFontWeightMedium]];
@@ -737,7 +810,7 @@
     NSString *b2Sym = bk_utf8_slice(strings, stringsLen, cfg->btn2_sym_off, cfg->btn2_sym_len);
     NSString *b2Lbl = bk_utf8_slice(strings, stringsLen, cfg->btn2_lbl_off, cfg->btn2_lbl_len);
     if (!_lastBtn2Sym || ![_lastBtn2Sym isEqualToString:b2Sym]) {
-        _lastBtn2Sym = b2Sym;
+        _lastBtn2Sym = _btn2.symbolName = b2Sym;
         NSImage *img = (b2Sym.length > 0) ? [NSImage imageWithSystemSymbolName:b2Sym accessibilityDescription:b2Lbl] : nil;
         if (img) {
             img = [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:17.0 weight:NSFontWeightMedium]];
