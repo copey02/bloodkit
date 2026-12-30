@@ -6,7 +6,7 @@
 # (or BK_AUDIT_ENGINE=native) to force the CoreText/AppKit host build, which is also
 # used automatically when the VM run fails/refuses so findings and exit code match it.
 #
-# --craft looks at taste instead of layout, and --beauty scores it too. The last finished report for each set of options is
+# --craft looks at taste instead of layout, and --beauty at both, with a score for taste. The last finished report for each set of options is
 # kept in <out-dir>/audit/kept and printed again while nothing it depends on has changed; --no-cache or BK_AUDIT_CACHE=0
 # draws the pages anyway.
 #
@@ -65,53 +65,74 @@ cleanup() {
 }
 trap cleanup EXIT
 
-VM_FN=ui_audit_app_vm NATIVE_FN=ui_audit_app OPTIONS=""
+# The VM draws the layout in a few tests, each with a share of the sizes, as it stops one that goes on for too long
+LAYOUT=4 NATIVE_FN=ui_audit_app STRESS=""
+OPTIONS="bloodkit.UiAuditOptions { pseudo_double: $PSEUDO, rtl: $RTL, hc: $HC, dwc: $DWC, ax5: $AX5 }"
 if [[ "$CRAFT" == true ]]; then
-    VM_FN=ui_audit_craft_app NATIVE_FN=ui_audit_craft_app
-    if [[ "$BEAUTY" == true ]]; then NATIVE_FN=ui_audit_beauty_app; fi
+    if [[ "$BEAUTY" == true ]]; then NATIVE_FN=ui_audit_beauty_app; else LAYOUT=0 NATIVE_FN=ui_audit_craft_app; fi
+    OPTIONS="bloodkit.UiAuditOptions {}"
 elif [[ "$PSEUDO$RTL$HC$DWC$AX5" == *true* ]]; then
     if ! grep -qs 'fn ui_audit_app_vm_ex' "$ROOT/vendor/bloodkit/src/ui_audit.blood" && ! grep -qs 'fn ui_audit_app_vm_ex' "$ROOT/bloodkit/src/ui_audit.blood"; then
         misuse "this BloodKit version lacks ui_audit_app_vm_ex. Upgrade BloodKit to enable stress flags."
     fi
-    VM_FN=ui_audit_app_vm_ex NATIVE_FN=ui_audit_app_vm_ex
-    OPTIONS=", bloodkit.UiAuditOptions { pseudo_double: $PSEUDO, rtl: $RTL, hc: $HC, dwc: $DWC, ax5: $AX5 }"
+    LAYOUT=8 NATIVE_FN=ui_audit_app_vm_ex STRESS=", $OPTIONS"
 fi
-audit_vm() {
-    rm -f "$VM_TESTS"
-    cat > "$VM_TESTS" <<EOF
-namespace ${PKG//-/_}
+
+vm_test() {  # vm_test <number> <function> [arguments after `on`]: a test that hands its report over by failing
+    cat >> "$VM_TESTS" <<EOF
 
 @tag("vm")
-test "bk_audit_vm_report" {
-    let report = bloodkit.$VM_FN<Data, Win, Msg>(
+test "bk_audit_vm_report $1" {
+    let report = bloodkit.$2<Data, Win, Msg>(
         init_data,
         init_win,
         { d, w, a => draw(mut d, mut w, mut a) },
-        { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }$OPTIONS
+        { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }${3:-}
     )
+    report.seen_in.clear()
     let payload = std.json.encode(report)
     std.test.fail_msg("@@BK_AUDIT_JSON@@\${payload}")
 }
 EOF
+}
+
+audit_vm() {
+    local i count=0
+    echo "namespace ${PKG//-/_}" > "$VM_TESTS"
+    if [[ "$CRAFT" == true ]]; then vm_test 0 ui_audit_craft_app; count=1; fi
+    for ((i = 0; i < LAYOUT; i++)); do
+        vm_test "$count" ui_audit_app_vm_share ", $OPTIONS, ${i}u64, ${LAYOUT}u64"
+        count=$((count + 1))
+    done
     local target="$APP"
     case "$target" in "$ROOT"/*) target="${target#"$ROOT"/}" ;; esac
-    local rc=0
-    (cd "$ROOT" && blood test "$target" -k "bk_audit_vm_report" --engine vm --tag vm --json) > "$VM_LOG" 2>&1 || rc=$?
+    (cd "$ROOT" && blood test "$target" -k "bk_audit_vm_report" --engine vm --tag vm --json) > "$VM_LOG" 2>&1 || true
     rm -f "$VM_TESTS"
-    # The one intentional failure transports JSON without host effects.
-    /usr/bin/python3 -B - "$VM_LOG" "$BIN.json" <<'PY'
+    # Puts the reports together, as one audit would have written them
+    /usr/bin/python3 -B - "$VM_LOG" "$BIN.json" "$count" <<'PY'
 import json, sys
 try:
     obj = json.load(open(sys.argv[1]))
-    if obj["executed"] != 1 or obj.get("refused", 0) or len(obj["choices"]) != 1:
+    count = int(sys.argv[3])
+    if obj["executed"] != count or obj.get("refused", 0) or len(obj["choices"]) != count:
         sys.exit(1)
-    detail = obj["choices"][0]["observation"]["detail"]
-    payload = detail.split("@@BK_AUDIT_JSON@@", 1)[1]
-    if len(payload.encode()) > 14000:
-        sys.exit(1)
-    report = json.loads(payload)
+    reports = {}
+    for choice in obj["choices"]:
+        payload = choice["observation"]["detail"].split("@@BK_AUDIT_JSON@@", 1)[1]
+        if len(payload.encode()) > 14000:
+            sys.exit(1)
+        reports[int(choice["name"].rsplit(" ", 1)[1])] = json.loads(payload)
+    whole, seen = reports[0], {}
+    for i in range(count):
+        for key in ("frames", "controls", "texts") if i else ():
+            whole[key] += reports[i][key]
+        for f in reports[i]["findings"]:
+            first = seen.setdefault(tuple(f[k] for k in ("rule", "severity", "page", "id", "axis", "source")), f)
+            if first is not f:
+                first["profiles"] += f["profiles"]
+    whole["findings"] = list(seen.values())
     with open(sys.argv[2], "w") as f:
-        json.dump(report, f)
+        json.dump(whole, f)
 except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
     sys.exit(1)
 PY
@@ -129,7 +150,7 @@ pub fn main() needs { std.sys.Stdio } {
             init_data,
             init_win,
             { d, w, a => draw(mut d, mut w, mut a) },
-            { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }$OPTIONS
+            { d, w, move m, fx => on(mut d, mut w, move m, mut fx) }$STRESS
         )
         try { std.sys.Stdio.write_out(std.json.encode(report))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write the report") }
     }
@@ -191,7 +212,7 @@ if [[ "$ENGINE" == auto ]] && grep -Erq --include='*.blood' --exclude=bk_entry_g
         '(^|[^[:alnum:]_])(BkDbHost|bloodkit\.(Db|BkDbHost))([^[:alnum:]_]|$)' "$APP/src"; then
     ENGINE=native
 fi
-OPTIONS_KEY="$ENGINE $VM_FN $NATIVE_FN$OPTIONS" KEPT="" DIGEST="" SAME=""
+OPTIONS_KEY="$ENGINE $NATIVE_FN $OPTIONS" KEPT="" DIGEST="" SAME=""
 if [[ "$CACHE" != 0 ]]; then DIGEST="$(source_digest)"; fi
 if [[ -n "$DIGEST" ]]; then
     KEPT="$OUT_ROOT/audit/kept/$PKG-$(printf '%s' "$OPTIONS_KEY" | shasum | cut -c1-12).json"
