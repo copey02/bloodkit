@@ -602,6 +602,21 @@ cmd_audit_store() {  # reads files only: no compiler and no Xcode
     exec /usr/bin/python3 -X utf8 -B "$tool" --root "$ROOT" ${args[@]+"${args[@]}"}
 }
 
+# A recipe is no package of BloodKit's own workspace. A copy of it is audited in a workspace of its own, beside BloodKit's.
+audit_beside() {  # audit_beside APP [arguments]: ends this bk, or returns when the usual way has to do
+    local at rel copy
+    at="$(cd "$1" 2>/dev/null && pwd -P)" || return 0
+    rel="${at#"$ROOT"/}"
+    if [[ "$rel" == "$at" || ! -f "$at/package.blood" ]] || grep -qF "\"$rel\"" "$ROOT/workspace.blood"; then return 0; fi
+    shift
+    copy="$ROOT/build/.audit/${rel//\//-}"
+    mkdir -p "$copy/$rel"
+    rsync -a --delete --exclude build --exclude .blood --exclude __pycache__ "$KIT" "$SCRIPTS" "$copy/"
+    rsync -a --delete --exclude build --exclude .blood "$at/" "$copy/$rel/"
+    sed "s|members:.*|members: [\"bloodkit\", \"$rel\"]|" "$ROOT/workspace.blood" > "$copy/workspace.blood"
+    BK_AUDIT_ROOT="$copy" exec "$SCRIPTS/audit.sh" --app "$copy/$rel" --out-dir "$ROOT/build" "$@"
+}
+
 cmd_audit() {
     local arg flag="" own_app="" local_kit="" args=()
     case " $* " in *" --store "*) cmd_audit_store "$@" ;; esac
@@ -641,6 +656,7 @@ cmd_audit() {
             own_app="${ANSWER[1]}"
         fi
     fi
+    if [[ "$IS_REPO" -eq 1 ]]; then audit_beside "$own_app" ${args[@]+"${args[@]}"}; fi
     exec "$SCRIPTS/audit.sh" --app "$own_app" ${args[@]+"${args[@]}"}
 }
 
