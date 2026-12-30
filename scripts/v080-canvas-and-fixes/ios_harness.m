@@ -241,7 +241,7 @@ static void testPlayer(const char *art) {
     check(says(@" at=30 drags=[bcccccccce]"), [@"it ends where the finger went up: " stringByAppendingString:title()]);
     finger(0, part(s, 0.6, 0.5));
     finger(3, part(s, 0.6, 0.5));
-    check(says(@"drags=[be]"), [@"a touch that the system takes away ends the drag too: " stringByAppendingString:title()]);
+    check(says(@"drags=[bx]"), [@"a touch that the system takes away cancels the drag: " stringByAppendingString:title()]);
     __block NSString *value;
     UIAccessibilityElement *now = has(@"Position");
     on(^{ value = now.accessibilityValue; [now accessibilityDecrement]; });

@@ -13,11 +13,10 @@ priv struct UiCanvasSpot {
     surface: u32
 }
 
-/// The drag under way, and where it was last.
+/// The drag under way, and where it was last, without the limits of its region.
 priv struct UiCanvasHold {
     spot: UiCanvasSpot
-    x: f32
-    y: f32
+    raw: (f32, f32)
 }
 
 /// Of a drag region, how far one step of VoiceOver or an arrow key goes.
@@ -82,13 +81,82 @@ priv fn ui_draw_canvas_picture(mut ctx: RenderContext, layer: u32, r: Rect, c: U
     if side >= 20.0 { ctx_add_symbol(mut ctx, layer, "photo", rect_center_x(r), rect_center_y(r), fmin_f32(fmax_f32(side * 0.28, 11.0), 40.0), 400u32, ctx.palette.text_tertiary, VIBRANCY_NONE) }
 }
 
-/// A canvas in `cr`: what is drawn, its label, its menus and its regions. All forms and pages draw theirs with it.
-priv fn ui_draw_canvas_control(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, layer: u32, cr: Rect, c: UiControlPlan, sys: SystemColors) needs { BkHost } {
+// --- Past the edges ---
+//
+// A canvas that fills its page is laid out between the bars, where nothing covers what is drawn. A background would end there
+// too, with a strip of the page's own colour above and below it. So it goes on to the edges of the screen, as a background
+// does in SwiftUI.
+
+/// How far the command `c` goes on past the edges of its canvas, of the `room` that there is. A box that takes all of the
+/// canvas's width or height does so at every edge that it touches, and a picture if it covers all of the canvas.
+priv fn ui_canvas_bleed(ctx: RenderContext, c: UiCanvasDraw, size: Size, room: EdgeInsets, sys: SystemColors) -> EdgeInsets {
+    let picture = c.kind == UI_CV_IMAGE
+    if (c.kind != UI_CV_RECT && !picture) || c.radius > 0.5 { return EdgeInsets.zero() }
+    let left = c.x <= 0.5
+    let top = c.y <= 0.5
+    let right = c.x + c.w >= size.w - 0.5
+    let bottom = c.y + c.h >= size.h - 0.5
+    let wide = left && right
+    let tall = top && bottom
+    if if picture { !wide || !tall } else { !wide && !tall } { return EdgeInsets.zero() }
+    // The bar above has the page's title, in the label's colour. It stays readable: a picture ends below it, and a dark box
+    // in light mode too
+    let titled = !picture && top && room.top > 0.0 && color_contrast_ratio(ctx.palette.text_primary, color_over(ui_shape_tint(ctx, c.tint, sys), sys.bg)) >= 4.5
+    EdgeInsets.new(if titled { room.top } else { 0.0 }, if left { room.left } else { 0.0 }, if bottom { room.bottom } else { 0.0 }, if right { room.right } else { 0.0 })
+}
+
+/// The commands of a canvas with their backgrounds made as large as they go on, and which ones those are.
+priv fn ui_canvas_bled(ctx: RenderContext, c: UiControlPlan, size: Size, room: EdgeInsets, sys: SystemColors) -> (Vec<UiCanvasDraw>, Vec<u64>) {
+    let cmds = c.canvas_cmds.clone()
+    let bled: Vec<u64> = Vec.new()
+    for i in 0..cmds.len() {
+        let by = ui_canvas_bleed(ctx, cmds[i], size, room, sys)
+        if by.top + by.left + by.bottom + by.right <= 0.0 { continue }
+        cmds[i].x -= by.left
+        cmds[i].y -= by.top
+        cmds[i].w += by.left + by.right
+        cmds[i].h += by.top + by.bottom
+        bled.push(i)
+    }
+    (move cmds, move bled)
+}
+
+/// What the backgrounds in `bled` have beside `cr`, in the four strips of `room` around it.
+priv fn ui_draw_canvas_bleed(mut ctx: RenderContext, layer: u32, cr: Rect, room: EdgeInsets, cmds: [UiCanvasDraw], bled: [u64], pictures: [(u32, f32, f32)], sys: SystemColors) needs { BkHost } {
+    let w = cr.w + room.left + room.right
+    let strips: [Rect; 4] = [
+        Rect.new(cr.x - room.left, cr.y - room.top, w, room.top), Rect.new(cr.x - room.left, rect_bottom(cr), w, room.bottom),
+        Rect.new(cr.x - room.left, cr.y, room.left, cr.h), Rect.new(rect_right(cr), cr.y, room.right, cr.h),
+    ]
+    for strip in strips {
+        if strip.w <= 0.0 || strip.h <= 0.0 { continue }
+        ctx_push_clip(mut ctx, strip)
+        for i in bled {
+            let c = cmds[i].clone()
+            let r = Rect.new(cr.x + c.x, cr.y + c.y, c.w, c.h)
+            let before: u64 = 0u64
+            for n in 0..i { if ui_canvas_is_picture(cmds[n]) { before = before + 1u64 } }
+            if ui_canvas_is_picture(c) { ui_draw_canvas_picture(mut ctx, layer, r, c, pictures[before]) } else { ui_canvas_box(mut ctx, layer, r, ui_shape_tint(ctx, c.tint, sys), 0.0, before > 0u64) }
+        }
+        ctx_pop_clip(mut ctx)
+    }
+}
+
+/// A canvas in `cr`: what is drawn, its label, its menus and its regions. All forms and pages draw theirs with it. `room` is
+/// what lies around `cr` for the background of one that fills its page.
+priv fn ui_draw_canvas_control(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, layer: u32, cr: Rect, c: UiControlPlan, sys: SystemColors, room: Option<EdgeInsets> = .None) needs { BkHost } {
     // VoiceOver reads the label. On the Mac it also finds each text, except in a stack, whose label is the whole text
     let quiet = c.label.len() > 0u64 && (ctx.is_ios_platform || c.symbol == "stack")
-    let pictures = ui_canvas_pictures(mut rt, ctx, win, cr, c.canvas_cmds.view_of())
     if quiet { ctx_push_decorative(mut ctx) }
-    ui_draw_canvas_cmds(mut ctx, layer, cr, c.canvas_cmds.view_of(), sys, UI_CV_PASS_ALL, pictures.view_of())
+    if room is .Some(around) {
+        let (cmds, bled) = ui_canvas_bled(ctx, c, Size.new(cr.w, cr.h), around, sys)
+        let pictures = ui_canvas_pictures(mut rt, ctx, win, cr, cmds.view_of())
+        ui_draw_canvas_cmds(mut ctx, layer, cr, cmds.view_of(), sys, UI_CV_PASS_ALL, pictures.view_of())
+        if bled.len() > 0u64 { ui_draw_canvas_bleed(mut ctx, layer, cr, around, cmds.view_of(), bled.view_of(), pictures.view_of(), sys) }
+    } else {
+        let pictures = ui_canvas_pictures(mut rt, ctx, win, cr, c.canvas_cmds.view_of())
+        ui_draw_canvas_cmds(mut ctx, layer, cr, c.canvas_cmds.view_of(), sys, UI_CV_PASS_ALL, pictures.view_of())
+    }
     if quiet { ctx_pop_decorative(mut ctx) }
     if c.label.len() > 0u64 { ctx_add_hit(mut ctx, HitRegion.new(if c.id.len() > 0u64 { c.id } else { "canvas" }, cr, 10, AX_ROLE_GROUP, c.label)) }
     ui_canvas_menus(mut rt, mut ctx, win, cr, c)
@@ -141,7 +209,10 @@ priv fn ui_mac_draw_canvas(mut rt: UiWindowRuntime, mut ctx: RenderContext, win:
     let sys = ios_system_colors(mut ctx)
     ui_note_canvas_size(mut rt, c, size)
     if c.fills {
-        ui_draw_canvas_control(mut rt, mut ctx, win, layer, Rect.new(area.x, area.y, size.w, size.h), c, sys)
+        // The page of the window itself starts below AppKit's toolbar, which is glass
+        let below_bar = ctx_use_mac_native_controls(ctx) && area.x == rt.last_content_r.x && area.y == rt.last_content_r.y && !ui_page_has_strips(page)
+        let room = EdgeInsets.new(if below_bar { area.y } else { 0.0 }, 0.0, area.h - size.h, 0.0)
+        ui_draw_canvas_control(mut rt, mut ctx, win, layer, Rect.new(area.x, area.y, size.w, size.h), c, sys, .Some(room))
         return false
     }
     let page_id = ui_page_scroll_id(page)
@@ -170,7 +241,9 @@ priv fn ui_ios_draw_canvas(mut rt: UiWindowRuntime, mut host: IOSHostState, page
     ctx_add_rect(mut host.ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, lay.win_w, lay.win_h), sys.bg, 0.0, 0.0, Color.clear())
     ui_note_canvas_size(mut rt, c, size)
     if c.fills {
-        ui_draw_canvas_control(mut rt, mut host.ctx, host.win.handle, LAYER_BASE_CHROME, Rect.new(lay.insets.left, top, size.w, size.h), c, sys)
+        // Above it is UIKit's bar, or a header that this frame has drawn
+        let room = EdgeInsets.new(if header_h > 0.0 || ui_page_has_strips(page) { 0.0 } else { top }, lay.insets.left, fmax_f32(lay.win_h - top - size.h, 0.0), lay.insets.right)
+        ui_draw_canvas_control(mut rt, mut host.ctx, host.win.handle, LAYER_BASE_CHROME, Rect.new(lay.insets.left, top, size.w, size.h), c, sys, .Some(room))
         return false
     }
     let page_id = ui_page_scroll_id(page)
@@ -191,17 +264,24 @@ priv fn ui_cover_canvas_page(cover: UiCoverPlan) -> UiPagePlan { UiPagePlan.new(
 
 // --- Drags ---
 
-/// Where a pointer at `x`, `y` is on a region, from 0 to 1 in the canvas's own direction.
-priv fn ui_canvas_drag_part(spot: UiCanvasSpot, x: f32, y: f32) -> (f32, f32) {
+/// Where a pointer at `x`, `y` is on a region in the canvas's own direction: 0 to 1 on it, and less or more beside it.
+priv fn ui_canvas_drag_raw(spot: UiCanvasSpot, x: f32, y: f32) -> (f32, f32) {
     let r = spot.rect
-    let px = fmin_f32(fmax_f32((x - r.x) / fmax_f32(r.w, 1.0), 0.0), 1.0)
-    let py = fmin_f32(fmax_f32((y - r.y) / fmax_f32(r.h, 1.0), 0.0), 1.0)
-    (if spot.mirrored { 1.0 - px } else { px }, py)
+    let px = (x - r.x) / fmax_f32(r.w, 1.0)
+    (if spot.mirrored { 1.0 - px } else { px }, (y - r.y) / fmax_f32(r.h, 1.0))
 }
 
-/// Adds a step to the ones that came right before it, which one `draw` hears together.
+/// The same, but never beside the region.
+priv fn ui_canvas_drag_part(spot: UiCanvasSpot, x: f32, y: f32) -> (f32, f32) {
+    let (rx, ry) = ui_canvas_drag_raw(spot, x, y)
+    (ui_unit(rx), ui_unit(ry))
+}
+
+priv fn ui_unit(v: f32) -> f32 { fmin_f32(fmax_f32(v, 0.0), 1.0) }
+
+/// Adds a step to the ones that came right before it, which one `draw` hears together. `x` and `y` may lie beside the region.
 priv fn ui_queue_drag(mut presses: Vec<UiPress>, move at: UiPress, id: str, x: f32, y: f32, phase: CanvasDragPhase) {
-    let step = UiCanvasDragEv { id: id.clone(), x, y, phase }
+    let step = UiCanvasDragEv { id: id.clone(), x: ui_unit(x), y: ui_unit(y), phase, raw_x: x, raw_y: y }
     let n = presses.len()
     if n > 0u64 && presses[n - 1u64].drags.len() > 0u64 && presses[n - 1u64].page_tab == at.page_tab && presses[n - 1u64].shown_depth == at.shown_depth
         && presses[n - 1u64].sheet_surface == at.sheet_surface && presses[n - 1u64].cover_surface == at.cover_surface {
@@ -231,7 +311,7 @@ priv fn ui_canvas_press_on(rt: UiWindowRuntime, move at: UiPress, surface: u32) 
     at
 }
 
-/// Begins, moves or ends the drag on a canvas. `at` is a press on the page that is shown. Returns whether the event was only
+/// Begins, moves, ends or cancels the drag on a canvas. `at` is a press on the page that is shown. Returns whether the event was only
 /// for the drag: a press is also a press on the page, which may give up a selection or the keyboard.
 priv fn ui_canvas_drag_event(mut rt: UiWindowRuntime, ctx: RenderContext, mut presses: Vec<UiPress>, at: UiPress, ev: Event) -> bool {
     if ev.kind == EV_AX_INCREMENT || ev.kind == EV_AX_DECREMENT {
@@ -251,9 +331,9 @@ priv fn ui_canvas_drag_event(mut rt: UiWindowRuntime, ctx: RenderContext, mut pr
         let .Some(hr) = move hit else { return false }
         rt.canvas_down.push(hr.id.clone())
         let .Some(spot) = ui_canvas_spot(rt, hr.id) else { return false }
-        let (x, y) = ui_canvas_drag_part(spot, ev.x, ev.y)
-        ui_queue_drag(mut presses, ui_canvas_press_on(rt, at.clone(), spot.surface), spot.id, x, y, .Began)
-        rt.canvas_hold = .Some(UiCanvasHold { spot: move spot, x, y })
+        let raw = ui_canvas_drag_raw(spot, ev.x, ev.y)
+        ui_queue_drag(mut presses, ui_canvas_press_on(rt, at.clone(), spot.surface), spot.id, raw.0, raw.1, .Began)
+        rt.canvas_hold = .Some(UiCanvasHold { spot: move spot, raw })
         return false
     }
     // Another finger beside the first one
@@ -265,10 +345,10 @@ priv fn ui_canvas_drag_event(mut rt: UiWindowRuntime, ctx: RenderContext, mut pr
         let .Some(hold) = rt.canvas_hold.take() else { return false }
         // The app may have moved it meanwhile, or taken it away
         if ui_canvas_spot(rt, hold.spot.id) is .Some(now) { hold.spot = move now }
-        let (x, y) = ui_canvas_drag_part(hold.spot, ev.x, ev.y)
+        hold.raw = ui_canvas_drag_raw(hold.spot, ev.x, ev.y)
         let up = ev.kind == EV_MOUSE_UP
-        ui_queue_drag(mut presses, ui_canvas_press_on(rt, at.clone(), hold.spot.surface), hold.spot.id, x, y, if up { .Ended } else { .Changed })
-        if !up { hold.x = x; hold.y = y; rt.canvas_hold = .Some(move hold) }
+        ui_queue_drag(mut presses, ui_canvas_press_on(rt, at.clone(), hold.spot.surface), hold.spot.id, hold.raw.0, hold.raw.1, if up { .Ended } else { .Changed })
+        if !up { rt.canvas_hold = .Some(move hold) }
         return true
     }
     // UIKit took the touch for a gesture of its own, or the window lost the mouse
@@ -276,10 +356,10 @@ priv fn ui_canvas_drag_event(mut rt: UiWindowRuntime, ctx: RenderContext, mut pr
     false
 }
 
-/// Ends a drag that got no end of its own, where it was last.
+/// Cancels a drag that got no end of its own, where it was last.
 priv fn ui_canvas_drag_end(mut rt: UiWindowRuntime, mut presses: Vec<UiPress>, at: UiPress) {
     let .Some(hold) = rt.canvas_hold.take() else { return }
-    ui_queue_drag(mut presses, ui_canvas_press_on(rt, at.clone(), hold.spot.surface), hold.spot.id, hold.x, hold.y, .Ended)
+    ui_queue_drag(mut presses, ui_canvas_press_on(rt, at.clone(), hold.spot.surface), hold.spot.id, hold.raw.0, hold.raw.1, .Cancelled)
 }
 
 /// The arrow keys on a region that the Mac's Tab key went to.
