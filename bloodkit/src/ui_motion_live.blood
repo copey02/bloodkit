@@ -1,21 +1,342 @@
 namespace bloodkit
 
-// --- Motion that a window keeps from frame to frame ---
-//
-// Springs that follow a value, notices, and haptics that wait for the frame they belong to. Nothing here may ask for a frame
-// once it is settled.
+// What moves between two frames of a window, or waits for the next one: the feel of what is pressed and pointed at, how much room
+// a notice leaves at the bottom, the taps of a phone that belong to a frame, and where a page of a split view grows out of.
+// Everything here is worked out from the clock and then stands still: nothing may ask for a frame once it has arrived.
 
-/// What a window remembers for this file from one frame to the next.
+/// What a window keeps for that from frame to frame.
 priv struct UiMotionRt {
-    /// How much of the bottom a notice was told to keep free
+    /// How much of the bottom notices were told to keep free, and how much the frame being drawn wants
     notice_clearance: f32 = 0.0
+    notice_wants: f32 = 0.0
+    /// Something this frame drew is on its way still
+    moves: bool = false
+    /// `fx.haptic`: felt with the frame that shows what it is about
+    haptics: Vec<u32> = Vec.new()
+    /// iOS: what the finger went down on, whether it has left that since, and what a pointer is over
+    press_id: str = ""
+    press_rect: Rect = Rect.zero()
+    press_drags: bool = false
+    press_out: bool = false
+    hover_id: str = ""
+    /// The press that ended last
+    up_id: str = ""
+    up_out: bool = false
 }
 
-/// Right after `ctx_begin_frame_at`, before anything is drawn. `ctx.now_s` is the time of the frame.
-priv fn ui_motion_begin_frame(mut _rt: UiWindowRuntime, mut _ctx: RenderContext, _plan: UiPlan) needs { BkHost } {}
+/// How a control feels right now, both from 0 to 1.
+@derive(Copy)
+priv struct UiFeel {
+    /// The pointer is over it. This only changes its color
+    hover: f32
+    /// It is held down
+    press: f32
+}
 
-/// After everything is drawn and before it is presented. `true` asks for another frame.
-priv fn ui_motion_end_frame(mut _rt: UiWindowRuntime, mut ctx: RenderContext, _plan: UiPlan) -> bool needs { BkHost } { ctx_disclosure_moves(ctx) }
+/// `ControlMotionSlot.kind`. A pressed card is told apart: the runtime moves it, and not whoever drew it.
+priv const UI_FEEL_HOVER: u32 = 4u32
+priv const UI_FEEL_PRESS: u32 = 5u32
+priv const UI_FEEL_CARD: u32 = 6u32
 
-/// iOS: the zoom of a page pushed in the secondary column of a split view (`UiPagePlan.zoom_from`).
-priv fn ui_ios_split_zoom(_handle: u64, _ctx: RenderContext, _page: UiPagePlan) needs { BkHost } {}
+/// How much smaller something is while it is held.
+priv const UI_PRESS_SHRINK: f32 = 0.03
+
+/// How much room there is around a control in which a finger still holds it.
+priv const UI_PRESS_SLOP: f32 = 10.0
+
+priv fn ui_motion_begin_frame(mut rt: UiWindowRuntime, mut _ctx: RenderContext, _plan: UiPlan) needs { BkHost } {
+    rt.motion.notice_wants = 0.0
+    rt.motion.moves = false
+}
+
+/// Before the frame is shown. Whether it needs another one after it.
+priv fn ui_motion_end_frame(mut rt: UiWindowRuntime, mut ctx: RenderContext, plan: UiPlan) -> bool needs { BkHost } {
+    ui_feel_cards(mut ctx, plan)
+    if (rt.motion.notice_wants - rt.motion.notice_clearance).abs() >= 0.5 {
+        rt.motion.notice_clearance = rt.motion.notice_wants
+        BkHost.notice_set_clearance(ctx.handle, rt.motion.notice_wants)
+    }
+    ctx_drawn_motion_runs(mut ctx) || rt.motion.moves
+}
+
+/// Plays what `on` asked for, now that the frame with its result is on its way to the screen.
+priv fn ui_motion_play_haptics(mut rt: UiWindowRuntime, win: Window) needs { BkHost } {
+    if rt.motion.haptics.len() == 0u64 { return }
+    let kinds = std.mem.take(mut rt.motion.haptics)
+    if !rt.in_background { for k in kinds.view_of() { window_haptic(win, k) } }
+}
+
+// --- What is pressed and pointed at ---
+
+/// From 0 to 1 as `on` comes, and back as it goes.
+priv fn ui_feel_step(mut ctx: RenderContext, id: str, kind: u32, on: bool, response: f64) -> f32 {
+    let goal: f64 = if on { 1.0 } else { 0.0 }
+    if id.len() == 0u64 { return 0.0 }
+    if ctx_reduce_motion(ctx) { return goal.to_f32() }
+    let h = fnv1a_u32(id)
+    let found = ctx_find_control_slot(ctx, h, kind)
+    let at = if found >= 0i64 { found.to_u64() } else {
+        if !on { return 0.0 }
+        let rest = Spring1D.apple(0.0, response, 1.0)
+        ctx.control_anims.push(ControlMotionSlot { id_hash: h, kind, bool_val: false, was_pressed: false, a: rest, b: rest, c: rest, timer_s: 0.0, last_frame: 0u64 })
+        ctx.control_anims.len() - 1u64
+    }
+    let drawn = ctx.control_anims[at].last_frame
+    ctx.control_anims[at].last_frame = ctx.frame_seq
+    if ctx.control_anims[at].a.target != goal {
+        spring_set_target(mut ctx.control_anims[at].a, goal)
+        // This very frame answers already, unless it is drawn a second time
+        if drawn != ctx.frame_seq { let _ = spring_step(mut ctx.control_anims[at].a, 0.012) }
+    }
+    fclamp_f32(ctx.control_anims[at].a.value.to_f32(), 0.0, 1.0)
+}
+
+/// For a control that shows itself how it feels. Ask once for each frame that draws it.
+priv fn ui_feel(mut ctx: RenderContext, id: str, disabled: bool) -> UiFeel {
+    UiFeel {
+        hover: ui_feel_step(mut ctx, id, UI_FEEL_HOVER, !disabled && ctx.hovered_id == id, 0.12),
+        press: ui_feel_step(mut ctx, id, UI_FEEL_PRESS, !disabled && ctx.pressed_id == id, 0.095),
+    }
+}
+
+/// How strongly a control is lit: with the pointer over it, or held.
+priv fn ui_feel_light(f: UiFeel) -> f32 { fmax_f32(f.hover, f.press) }
+
+/// Where the drawing of `layer` has come to.
+@derive(Copy)
+priv struct UiInkMark {
+    ui: u64
+    cards: u64
+    glyphs: u64
+}
+
+priv fn ui_ink_mark(ctx: RenderContext, layer: u32) -> UiInkMark {
+    let l = clamp_l(layer)
+    UiInkMark { ui: ctx.ui_layers[l].len(), cards: ctx.card_layers[l].len(), glyphs: ctx.glyph_layers[l].len() }
+}
+
+/// The instance as it was, but `scale` times as large around a point. One that is turned stays as it is.
+priv fn ui_ink_xform(was: Vec4, x: f32, y: f32, scale: f32) -> Vec4 {
+    if was.z.abs() > 0.00001 { return was }
+    Vec4 { x, y, z: 0.0, w: scale }
+}
+
+/// Draws what was added to `layer` since `from` at `scale` around the middle of `r`. Where it can be pressed stays as it is, so a
+/// control doesn't shrink away from under the pointer at its edge.
+priv fn ui_ink_scale(mut ctx: RenderContext, layer: u32, from: UiInkMark, r: Rect, scale: f32) {
+    if (scale - 1.0).abs() < 0.0005 { return }
+    let l = clamp_l(layer)
+    let px = ctx_to_px(ctx, r)
+    let x = px.x + px.z * 0.5
+    let y = px.y + px.w * 0.5
+    for i in from.ui..ctx.ui_layers[l].len() { ctx.ui_layers[l][i].xform = ui_ink_xform(ctx.ui_layers[l][i].xform, x, y, scale) }
+    for i in from.cards..ctx.card_layers[l].len() { ctx.card_layers[l][i].xform = ui_ink_xform(ctx.card_layers[l][i].xform, x, y, scale) }
+    for i in from.glyphs..ctx.glyph_layers[l].len() { ctx.glyph_layers[l][i].xform = ui_ink_xform(ctx.glyph_layers[l][i].xform, x, y, scale) }
+}
+
+/// Lets everything drawn since `from` fade: 1 is as it was.
+priv fn ui_ink_fade(mut ctx: RenderContext, layer: u32, from: UiInkMark, alpha: f32) {
+    if alpha >= 0.9995 { return }
+    let l = clamp_l(layer)
+    for i in from.ui..ctx.ui_layers[l].len() {
+        ctx.ui_layers[l][i].fill_color.w = ctx.ui_layers[l][i].fill_color.w * alpha
+        ctx.ui_layers[l][i].fill_color_bottom.w = ctx.ui_layers[l][i].fill_color_bottom.w * alpha
+        ctx.ui_layers[l][i].border_color.w = ctx.ui_layers[l][i].border_color.w * alpha
+    }
+    for i in from.glyphs..ctx.glyph_layers[l].len() { ctx.glyph_layers[l][i].color.w = ctx.glyph_layers[l][i].color.w * alpha }
+}
+
+/// How large a control is that is held as far as `f` says.
+priv fn ui_feel_scale(f: UiFeel) -> f32 { 1.0 - UI_PRESS_SHRINK * f.press }
+
+/// A card or tile of a grid gives way under the pointer. It is found by its place, so whoever draws it needs to know nothing of it.
+/// Rows never do that: they are pressed far too often.
+priv fn ui_feel_cards(mut ctx: RenderContext, plan: UiPlan) {
+    let held = ctx.pressed_id.len() > 0u64
+    let any = held
+    for s in ctx.control_anims.view_of() { if s.kind == UI_FEEL_CARD { any = true; break } }
+    if !any || ctx_reduce_motion(ctx) { return }
+    for i in 0..ctx.hit_regions.len() {
+        let hr = ctx.hit_regions[i]
+        if hr.role != AX_ROLE_BUTTON || hr.disabled { continue }
+        let on = held && hr.id == ctx.pressed_id
+        if ctx_find_control_slot(ctx, fnv1a_u32(hr.id), UI_FEEL_CARD) < 0i64 && !(on && ui_is_card(plan, hr.id)) { continue }
+        let r = hr.rect
+        let id = hr.id.clone()
+        let t = ui_feel_step(mut ctx, id, UI_FEEL_CARD, on, 0.095)
+        if t > 0.0 { ui_ink_scale_in(mut ctx, r, 1.0 - UI_PRESS_SHRINK * t) }
+    }
+}
+
+/// Whether `id` is an item of a grid.
+priv fn ui_is_card(plan: UiPlan, id: str) -> bool {
+    for d in plan.destinations.view_of() {
+        if ui_page_has_card(d.root_page, id) || ui_page_has_card(d.detail_page, id) { return true }
+        for p in d.pushed_pages.view_of() { if ui_page_has_card(p, id) { return true } }
+    }
+    false
+}
+
+priv fn ui_page_has_card(page: UiPagePlan, id: str) -> bool {
+    for g in page.grids.view_of() { for item in g.items.view_of() { if item.full_id == id { return true } } }
+    false
+}
+
+/// `ui_ink_scale` for all that lies within `r`, which is where a hit region is, on any layer.
+priv fn ui_ink_scale_in(mut ctx: RenderContext, r: Rect, scale: f32) {
+    let left = r.x * ctx.scale - 1.0
+    let top = r.y * ctx.scale - 1.0
+    let right = left + r.w * ctx.scale + 2.0
+    let bottom = top + r.h * ctx.scale + 2.0
+    let x = (left + right) * 0.5
+    let y = (top + bottom) * 0.5
+    for l in 0..ctx.ui_layers.len() {
+        for i in 0..ctx.ui_layers[l].len() {
+            let b = ctx.ui_layers[l][i].rect
+            if b.x >= left && b.y >= top && b.x + b.z <= right && b.y + b.w <= bottom { ctx.ui_layers[l][i].xform = ui_ink_xform(ctx.ui_layers[l][i].xform, x, y, scale) }
+        }
+    }
+    for l in 0..ctx.card_layers.len() {
+        for i in 0..ctx.card_layers[l].len() {
+            let b = ctx.card_layers[l][i].rect
+            if b.x >= left && b.y >= top && b.x + b.z <= right && b.y + b.w <= bottom { ctx.card_layers[l][i].xform = ui_ink_xform(ctx.card_layers[l][i].xform, x, y, scale) }
+        }
+    }
+    for l in 0..ctx.glyph_layers.len() {
+        for i in 0..ctx.glyph_layers[l].len() {
+            let b = ctx.glyph_layers[l][i].rect
+            if b.x >= left && b.y >= top && b.x + b.z <= right && b.y + b.w <= bottom { ctx.glyph_layers[l][i].xform = ui_ink_xform(ctx.glyph_layers[l][i].xform, x, y, scale) }
+        }
+    }
+}
+
+// --- The finger and the pointer on iOS ---
+
+/// Follows the first finger and the pointer of an iPad, before anything else takes the event. The finger holds what it went down
+/// on, lets go of it 10 points outside, and holds it again as it comes back. Only a pointer hovers: a finger never leaves a
+/// control lit behind it.
+priv fn ui_ios_follow_pointer(mut rt: UiWindowRuntime, ctx: RenderContext, ev: Event) {
+    if ev.kind == EV_MOUSE_DOWN {
+        rt.motion.hover_id = ""
+        rt.motion.press_id = ""
+        rt.motion.press_out = false
+        if ctx_hit_test_event(ctx, ev) is .Some(hr) {
+            rt.motion.press_id = hr.id.clone()
+            rt.motion.press_rect = hr.rect
+            rt.motion.press_drags = hr.no_scroll_cancel || hr.role == AX_ROLE_SLIDER || hr.role == AX_ROLE_GROUP
+        }
+    } else if ev.kind == EV_MOUSE_DRAGGED {
+        if rt.motion.press_id.len() == 0u64 || rt.motion.press_drags { return }
+        rt.motion.press_out = !rect_contains(rect_inset(rt.motion.press_rect, -UI_PRESS_SLOP, -UI_PRESS_SLOP), Point.new(ev.x, ev.y))
+    } else if ev.kind == EV_MOUSE_UP {
+        rt.motion.up_id = std.mem.take(mut rt.motion.press_id)
+        rt.motion.up_out = rt.motion.press_out
+        rt.motion.press_out = false
+    } else if ev.kind == EV_TOUCH_CANCELLED || ev.kind == EV_MOUSE_EXITED {
+        rt.motion.press_id = ""
+        rt.motion.press_out = false
+        if ev.kind == EV_MOUSE_EXITED { rt.motion.hover_id = "" }
+    } else if ev.kind == EV_MOUSE_MOVE {
+        rt.motion.hover_id = if ctx_hit_test_event(ctx, ev) is .Some(hr) { hr.id.clone() } else { "" }
+    }
+}
+
+/// Whether the finger that came up over `id` pressed it: it went down there too, and didn't leave it. A finger that nobody saw go
+/// down counts.
+priv fn ui_ios_press_counts(rt: UiWindowRuntime, id: str) -> bool {
+    rt.motion.up_id.len() == 0u64 || (!rt.motion.up_out && rt.motion.up_id == id)
+}
+
+/// Before the frame is drawn: what it shows as held and pointed at.
+priv fn ui_ios_show_pointer(rt: UiWindowRuntime, mut ctx: RenderContext) {
+    ctx.pressed_id = if rt.motion.press_out { "" } else { rt.motion.press_id.clone() }
+    ctx.hovered_id = rt.motion.hover_id.clone()
+}
+
+// --- Pages that grow out of their row ---
+
+/// Where the page with this surface starts in the window, if it is the one that the detail column shows now.
+priv fn ui_ios_split_shown_x(handle: u64, ctx: RenderContext, surface: u32) -> Option<f32> needs { BkHost } {
+    for level in 0u32..64u32 {
+        let page: [SurfaceInfo; 1] = [SurfaceInfo.zero()]
+        let shown = BkHost.ios_split_page_info(handle, ISPLIT_COL_SECONDARY, level, mut page)
+        if page[0].surface_id == 0u32 { return .None }
+        if page[0].surface_id != surface { continue }
+        if shown == 0u32 || (page[0].flags & SURFACE_VISIBLE) == 0u32 { return .None }
+        return .Some(if ctx_is_rtl(ctx) { 0.0 } else { ctx.viewport.w - ios_split_layout(ctx).secondary_w })
+    }
+    .None
+}
+
+/// Tells UIKit what the page on top of the detail column grows out of, on an iPad and an open iPhone Duo. Every pushed page asks in
+/// turn, so the last one to ask is the one on top. It has to be a row of the page that it is pushed over. Out of the list beside
+/// that, or without a source, a page slides in as before.
+priv fn ui_ios_split_zoom(handle: u64, ctx: RenderContext, page: UiPagePlan) needs { BkHost } {
+    if page.zoom_from.len() > 0u64 {
+        let from = fnv1a_u32(page.zoom_from)
+        for z in ctx.zoom_sources.view_of() {
+            if z.id != from { continue }
+            let .Some(x) = ui_ios_split_shown_x(handle, ctx, z.surface_id) else { continue }
+            let id = std.bytes.of_str(page.zoom_from)
+            BkHost.ios_split_set_secondary_zoom(handle, id.view_of(), x + z.rect.x, z.rect.y, z.rect.w, z.rect.h, z.radius)
+            return
+        }
+    }
+    let none: Vec<u8> = Vec.new()
+    BkHost.ios_split_set_secondary_zoom(handle, none.view_of(), 0.0, 0.0, 0.0, 0.0, 0.0)
+}
+
+// --- What an app asks for ---
+
+/// How a notice looks and how long it stays, for `fx.notice_with`. Name only what differs from `fx.notice`.
+pub struct NoticeOptions {
+    /// Another notice with this key takes the place of the one on screen, and `fx.dismiss_notice(key)` takes it away. Up to
+    /// three with different keys are shown together. Those without a key replace each other.
+    pub key: str = ""
+    /// An SF Symbol before the text
+    pub symbol: str = ""
+    /// 0 keeps the usual time: 5 seconds, and 15 with VoiceOver.
+    pub duration_s: f32 = 0.0
+    /// It stays until its button is pressed, it is swiped away or `fx.dismiss_notice`.
+    pub sticky: bool = false
+    /// Something went wrong: a red symbol, and VoiceOver reads it at once.
+    pub error: bool = false
+    /// Something is going on: a spinner in the place of the symbol. Send the result with the same `key`.
+    pub spinner: bool = false
+}
+
+/// `fx.notice` with a symbol, a time of its own, or a `key` by which it can change and go away:
+///
+/// ```blood
+/// fx.notice_with("Uploading 3 photos", NoticeOptions { key: "upload", spinner: true, sticky: true })
+/// fx.notice_with("Upload failed", NoticeOptions { key: "upload", error: true }, "Try Again", .Some(.Upload))
+/// ```
+///
+/// Up to three notices with keys of their own are on screen at a time, the newest at the bottom.
+pub fn Effects.notice_with<Msg>(mut fx: Effects<Msg>, message: str, options: NoticeOptions, action_label: str = "", move on_action: Option<Msg> = .None) {
+    let cmd = fx_cmd(UI_FX_NOTICE, message, action_label, "")
+    cmd.msg_idx_a = -1i64
+    cmd.msg_idx_b = -1i64
+    if on_action is .Some(m) {
+        cmd.msg_idx_a = fx.msgs.len().to_i64()
+        fx.msgs.push(move m)
+    }
+    cmd.notice_key = options.key.clone()
+    cmd.notice_symbol = options.symbol.clone()
+    cmd.notice_duration_s = options.duration_s
+    cmd.notice_flags = (if options.sticky { NOTICE_FLAG_STICKY } else { 0u32 }) | (if options.error { NOTICE_FLAG_ERROR } else { 0u32 }) | (if options.spinner { NOTICE_FLAG_SPINNER } else { 0u32 })
+    fx.cmds.push(move cmd)
+}
+
+/// Takes away the notice with this `key`, or every notice with `""`. Its button sends nothing any more.
+pub fn Effects.dismiss_notice<Msg>(mut fx: Effects<Msg>, key: str = "") {
+    let cmd = fx_cmd(UI_FX_NOTICE_DISMISS, "", "", "")
+    cmd.notice_key = key.clone()
+    fx.cmds.push(move cmd)
+}
+
+/// Wakes the Taptic Engine for an `fx.haptic(kind)` that is about to come, such as at the start of a drag, so it is felt without
+/// a delay. It falls asleep again after a second or two. Nothing on the Mac.
+pub fn Effects.haptic_prepare<Msg>(mut fx: Effects<Msg>, kind: u32) {
+    fx_push_cmd(mut fx, UI_FX_HAPTIC_PREPARE, "", "", "", kind, Color.clear(), -1i64, -1i64)
+}

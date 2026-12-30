@@ -126,7 +126,9 @@
         [above.contentView addSubview:cover];
         above.lineCover = cover;
     }
-    [UIView animateWithDuration:0.4 animations:^{ cover.alpha = 0.0; }];
+    if (bk_reduce_motion_enabled()) { cover.alpha = 0.0; return; }
+    [UIView animateWithDuration:0.25 delay:0.0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ cover.alpha = 0.0; } completion:nil];
 }
 
 /// The tiles show the list without the row before the row starts to close, so the rows that move up are pictures taken

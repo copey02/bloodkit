@@ -85,7 +85,8 @@ static void bk_ios_release_scopes(uint64_t handle);
     else if (gr.state == UIGestureRecognizerStateChanged) ev.a = 2u;
     else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) ev.a = 3u;
     else return;
-    if (ev.a == 1u) [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+    // A generator that lives on: one made just now is gone before the Taptic Engine wakes
+    if (ev.a == 1u) bk_haptic(self.bkHandle, BK_HAPTIC_LEVEL);
     // As when text of UIKit's is selected, a field that is typed in gives the keyboard up, or no menu would open. Not while the
     // finger is down: the page moves along with the keyboard.
     if (ev.a == 3u && [self hasEditingResponder]) [self.window endEditing:YES];

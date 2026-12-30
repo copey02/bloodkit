@@ -49,7 +49,8 @@ static void bk_haptic_reset(void) {
     bk_haptics_started = NO;
     for (int i = 0; i < 8; ++i) for (int j = 0; j < 8; ++j) bk_players[i][j] = nil;
 }
-static BOOL bk_play_tick(float intensity, float sharpness) {
+// Once, on whichever thread needs it first. Another one that asks meanwhile waits for it.
+static void bk_haptic_load(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         bk_haptics_probed = YES;
@@ -73,6 +74,26 @@ static BOOL bk_play_tick(float intensity, float sharpness) {
             dispatch_async(dispatch_get_main_queue(), ^{ bk_haptics_started = NO; });
         };
     });
+}
+// Has the engine running before the first tick, which would wait for it otherwise. It shuts down by itself when nothing plays.
+static void bk_haptic_warm(void) {
+    static BOOL warming; // of the main thread, like the rest
+    if (warming || bk_haptics_started || CACurrentMediaTime() < bk_haptic_retry) return;
+    warming = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        bk_haptic_load();
+        if (!bk_engine) return; // no such engine here, and none to ask for again
+        [bk_engine startWithCompletionHandler:^(NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                warming = NO;
+                bk_haptics_started = !error;
+                if (error) bk_haptic_retry = CACurrentMediaTime() + 2;
+            });
+        }];
+    });
+}
+static BOOL bk_play_tick(float intensity, float sharpness) {
+    bk_haptic_load();
     if (!bk_engine || CACurrentMediaTime() < bk_haptic_retry) return NO;
     if (!bk_haptics_started) {
         bk_haptics_started = [bk_engine startAndReturnError:nil];
@@ -108,6 +129,7 @@ void bk_haptic_prepare(uint64_t handle, uint32_t pattern) {
     @autoreleasepool {
         UIFeedbackGenerator *gen = bk_ios_feedback_generator(pattern);
         [gen prepare];
+        bk_haptic_warm();
     }
 }
 

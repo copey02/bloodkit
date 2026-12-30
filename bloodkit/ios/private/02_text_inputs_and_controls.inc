@@ -408,6 +408,21 @@ extern void bk_ios_track_paste_temp_dir(NSString *dir);
 - (BOOL)pointIsOccludedInWrapper:(CGPoint)pt;
 @end
 
+// How UIKit's text fades below a bar: along the curve of the blur in the page behind it (`scrollEdgePocketFragment`), an erfc
+// with a sigma of 20 points around an edge 14 points below the top of the fade. It is gone at the top, where it is cut off.
+#define BK_FADE_STOPS 17
+static void bk_pocket_fade(const BkTextOccluder *fade, CGFloat height, CGFloat *ys, CGFloat *alphas) {
+    const CGFloat sigma = 20.0, edge = 14.0, reach = edge + 2.3 * sigma;
+    CGFloat intensity = fmax(0.0, fmin(1.0, -(CGFloat)fade->radius_pt));
+    CGFloat top = fmin(fmax(0.0, (CGFloat)fade->y), height), end = fmin(fmax(top, (CGFloat)fade->y + reach), height);
+    CGFloat most = erfc(-edge / (M_SQRT2 * sigma));
+    for (int i = 0; i < BK_FADE_STOPS; i++) {
+        ys[i] = top + (end - top) * i / (BK_FADE_STOPS - 1);
+        CGFloat covered = erfc((ys[i] - (CGFloat)fade->y - edge) / (M_SQRT2 * sigma)) / most;
+        alphas[i] = 1.0 - intensity * fmin(1.0, covered);
+    }
+}
+
 @implementation BKIOSHostedTextWrapper
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -499,30 +514,21 @@ extern void bk_ios_track_paste_temp_dir(NSString *dir);
 
     // Fast GPU path: single soft top scroll-edge gradient mask (matches ScrollEdgePocket blur feathering!)
     if (fadeIdx >= 0 && shapeCount == 0) {
-        BkTextOccluder fo = _occs[fadeIdx];
-        CGFloat intensity = fmax(0.0, fmin(1.0, -(CGFloat)fo.radius_pt));
-        CGFloat topAlpha = 1.0 - intensity;
-        CGFloat y0 = (CGFloat)fo.y;
-        CGFloat y1 = (CGFloat)fo.y + fmax(1.0, (CGFloat)fo.h);
-        CGFloat bhPt = fmax(1.0, b.size.height);
-        CGFloat loc0 = fmax(0.0, fmin(1.0, y0 / bhPt));
-        CGFloat loc1 = fmax(loc0, fmin(1.0, y1 / bhPt));
-        // Compute effective alpha at wrapper top (0.0) and bottom (1.0)
-        CGFloat aAt0 = (y0 >= 0.0) ? topAlpha : (y1 <= 0.0 ? 1.0 : topAlpha + (1.0 - topAlpha) * ((0.0 - y0) / (y1 - y0)));
-        CGFloat aAt1 = (y1 <= bhPt) ? 1.0 : (y0 >= bhPt ? topAlpha : topAlpha + (1.0 - topAlpha) * ((bhPt - y0) / (y1 - y0)));
+        CGFloat ys[BK_FADE_STOPS], alphas[BK_FADE_STOPS];
+        bk_pocket_fade(&_occs[fadeIdx], b.size.height, ys, alphas);
         if (!_gradientMaskLayer) {
             _gradientMaskLayer = [CAGradientLayer layer];
             _gradientMaskLayer.startPoint = CGPointMake(0.5, 0.0);
             _gradientMaskLayer.endPoint = CGPointMake(0.5, 1.0);
         }
         _gradientMaskLayer.frame = b;
-        _gradientMaskLayer.colors = @[
-            (id)[UIColor colorWithWhite:1.0 alpha:aAt0].CGColor,
-            (id)[UIColor colorWithWhite:1.0 alpha:topAlpha].CGColor,
-            (id)[UIColor colorWithWhite:1.0 alpha:1.0].CGColor,
-            (id)[UIColor colorWithWhite:1.0 alpha:aAt1].CGColor,
-        ];
-        _gradientMaskLayer.locations = @[@(0.0), @(loc0), @(loc1), @(1.0)];
+        NSMutableArray *colors = [NSMutableArray arrayWithCapacity:BK_FADE_STOPS], *locations = [NSMutableArray arrayWithCapacity:BK_FADE_STOPS];
+        for (int i = 0; i < BK_FADE_STOPS; i++) {
+            [colors addObject:(id)[UIColor colorWithWhite:1.0 alpha:alphas[i]].CGColor];
+            [locations addObject:@(ys[i] / fmax(1.0, b.size.height))];
+        }
+        _gradientMaskLayer.colors = colors;
+        _gradientMaskLayer.locations = locations;
         self.layer.mask = _gradientMaskLayer;
         return;
     }
@@ -557,14 +563,17 @@ extern void bk_ios_track_paste_temp_dir(NSString *dir);
     CGContextTranslateCTM(cg, 0.0, (CGFloat)ph);
     CGContextScaleCTM(cg, (CGFloat)pw / b.size.width, -(CGFloat)ph / b.size.height);
     if (fadeIdx >= 0) {
-        BkTextOccluder fo = _occs[fadeIdx];
-        CGFloat intensity = fmax(0.0, fmin(1.0, -(CGFloat)fo.radius_pt));
-        CGFloat topAlpha = 1.0 - intensity;
+        CGFloat ys[BK_FADE_STOPS], alphas[BK_FADE_STOPS], comps[BK_FADE_STOPS * 4], locs[BK_FADE_STOPS];
+        bk_pocket_fade(&_occs[fadeIdx], b.size.height, ys, alphas);
+        CGFloat first = ys[0], span = fmax(0.001, ys[BK_FADE_STOPS - 1] - first);
+        for (int i = 0; i < BK_FADE_STOPS; i++) {
+            comps[i * 4] = comps[i * 4 + 1] = comps[i * 4 + 2] = 1.0;
+            comps[i * 4 + 3] = alphas[i];
+            locs[i] = (ys[i] - first) / span;
+        }
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGFloat comps[8] = { 1, 1, 1, topAlpha, 1, 1, 1, 1.0 };
-        CGFloat locs[2] = { 0.0, 1.0 };
-        CGGradientRef grad = CGGradientCreateWithColorComponents(cs, comps, locs, 2);
-        CGContextDrawLinearGradient(cg, grad, CGPointMake(0, fo.y), CGPointMake(0, fo.y + fo.h),
+        CGGradientRef grad = CGGradientCreateWithColorComponents(cs, comps, locs, BK_FADE_STOPS);
+        CGContextDrawLinearGradient(cg, grad, CGPointMake(0, first), CGPointMake(0, first + span),
                                     kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
         CGGradientRelease(grad);
         CGColorSpaceRelease(cs);
