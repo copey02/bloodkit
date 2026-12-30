@@ -1,16 +1,504 @@
 namespace bloodkit
 
 // --- Banners, progress bars and progress rings (`Page.banner`, `Section.banner`, `Section.progress`) ---
+//
+// A banner is a quiet strip in a tint of the page's own colour: it says something about what is below it, and stays until the
+// app takes it away. Progress whose amount is known is drawn and stands still between two amounts, so it costs no frame.
+// Where the amount isn't known the system's own spinner turns, which costs the app none either.
+
+// --- Describing them ---
+
+/// What was clicked of a banner: its message, if it has one.
+priv fn ui_banner_click<Msg>(inp: UiFrameInputs, key: str, move action: Option<Msg>, move dismiss: Option<Msg>) -> Option<Msg> {
+    if inp.consumed || key.len() == 0u64 { return .None }
+    if inp.clicked_id == "${key}/action" { return action }
+    if inp.clicked_id == "${key}/dismiss" { return dismiss }
+    .None
+}
+
+priv fn ui_banner_plan(key: str, kind: UiBannerKind, title: str, message: str, action_label: str, has_action: bool, has_dismiss: bool, symbol: str) -> UiBannerPlan {
+    let acts = has_action && action_label.len() > 0u64
+    UiBannerPlan {
+        id: key.clone(),
+        kind,
+        title: title.clone(),
+        message: message.clone(),
+        symbol: symbol.clone(),
+        button_id: if acts { "${key}/action" } else { "" },
+        button_label: if acts { action_label.clone() } else { "" },
+        dismiss_id: if has_dismiss { "${key}/dismiss" } else { "" },
+    }
+}
+
+/// How much is done, from 0 to 1, or `None` for an amount that isn't known: below 0 or no number.
+priv fn ui_fraction(v: f32) -> Option<f32> { if v >= 0.0 { .Some(fmin_f32(v, 1.0)) } else { .None } }
+
+/// A quiet strip above the page's content that stays while it scrolls, such as "You're offline". `message` is a second, softer
+/// line. A page has one; it is there for as long as `draw` calls this.
+///
+/// ```blood
+/// if !data.online { d.banner("offline", .Offline, "You're offline", "Changes are sent when you're back.") }
+/// ```
+pub fn Page.banner<Msg>(mut p: Page<Msg>, id: str, kind: UiBannerKind, title: str, message: str = "") {
+    p.plan.banner = .Some(ui_banner_plan(ui_key(p.inputs, UI_CTRL_BANNER, id), kind, title, message, "", false, false, ""))
+}
+
+/// `banner` with a button and a close button. `None` leaves either out. Closing only sends `dismiss`: the app then no longer
+/// calls this. `symbol` is an SF Symbol in place of the one of its kind.
+pub fn Page.banner_ex<Msg>(
+    mut p: Page<Msg>, id: str, kind: UiBannerKind, title: str, message: str, action_label: str,
+    move action: Option<Msg>, move dismiss: Option<Msg>, symbol: str = ""
+) {
+    let key = ui_key(p.inputs, UI_CTRL_BANNER, id)
+    p.plan.banner = .Some(ui_banner_plan(key, kind, title, message, action_label, action.is_some(), dismiss.is_some(), symbol))
+    if ui_banner_click(p.inputs, key, move action, move dismiss) is .Some(m) { p.emitted.push(move m) }
+}
+
+/// A banner with a thin bar that shows how much of something is done, for work that doesn't stop the person: an upload, an
+/// import. `fraction` goes from 0 to 1; below 0 the amount isn't known, and the system's spinner turns instead.
+pub fn Page.banner_progress<Msg>(
+    mut p: Page<Msg>, id: str, title: str, fraction: f32, action_label: str = "",
+    move action: Option<Msg> = .None, move dismiss: Option<Msg> = .None
+) {
+    let key = ui_key(p.inputs, UI_CTRL_BANNER, id)
+    let b = ui_banner_plan(key, .Syncing, title, "", action_label, action.is_some(), dismiss.is_some(), "")
+    b.progress = ui_fraction(fraction)
+    p.plan.banner = .Some(move b)
+    if ui_banner_click(p.inputs, key, move action, move dismiss) is .Some(m) { p.emitted.push(move m) }
+}
+
+/// `Page.banner` for the destination's own page.
+pub fn Destination.banner<Msg>(mut d: Destination<Msg>, id: str, kind: UiBannerKind, title: str, message: str = "") {
+    d.root.banner(id, kind, title, message)
+}
+
+/// `Page.banner_ex` for the destination's own page.
+pub fn Destination.banner_ex<Msg>(
+    mut d: Destination<Msg>, id: str, kind: UiBannerKind, title: str, message: str, action_label: str,
+    move action: Option<Msg>, move dismiss: Option<Msg>, symbol: str = ""
+) {
+    d.root.banner_ex(id, kind, title, message, action_label, move action, move dismiss, symbol)
+}
+
+/// `Page.banner_progress` for the destination's own page.
+pub fn Destination.banner_progress<Msg>(
+    mut d: Destination<Msg>, id: str, title: str, fraction: f32, action_label: str = "",
+    move action: Option<Msg> = .None, move dismiss: Option<Msg> = .None
+) {
+    d.root.banner_progress(id, title, fraction, action_label, move action, move dismiss)
+}
+
+/// A banner in a form, about what is around it. In a section of its own it has no box around it.
+pub fn Section.banner<Msg>(mut s: Section<Msg>, id: str, kind: UiBannerKind, title: str, message: str = "") {
+    ui_section_add_banner(mut s, ui_banner_plan(ui_key(s.inputs, UI_CTRL_BANNER, id), kind, title, message, "", false, false, ""))
+}
+
+/// `banner` with a button and a close button, as in `Page.banner_ex`.
+pub fn Section.banner_ex<Msg>(
+    mut s: Section<Msg>, id: str, kind: UiBannerKind, title: str, message: str, action_label: str,
+    move action: Option<Msg>, move dismiss: Option<Msg>, symbol: str = ""
+) {
+    let key = ui_key(s.inputs, UI_CTRL_BANNER, id)
+    ui_section_add_banner(mut s, ui_banner_plan(key, kind, title, message, action_label, action.is_some(), dismiss.is_some(), symbol))
+    if ui_banner_click(s.inputs, key, move action, move dismiss) is .Some(m) { s.emitted.push(move m) }
+}
+
+/// A banner with a thin bar that shows how much of something is done, as in `Page.banner_progress`.
+pub fn Section.banner_progress<Msg>(
+    mut s: Section<Msg>, id: str, title: str, fraction: f32, action_label: str = "",
+    move action: Option<Msg> = .None, move dismiss: Option<Msg> = .None
+) {
+    let key = ui_key(s.inputs, UI_CTRL_BANNER, id)
+    let b = ui_banner_plan(key, .Syncing, title, "", action_label, action.is_some(), dismiss.is_some(), "")
+    b.progress = ui_fraction(fraction)
+    ui_section_add_banner(mut s, move b)
+    if ui_banner_click(s.inputs, key, move action, move dismiss) is .Some(m) { s.emitted.push(move m) }
+}
+
+priv fn ui_section_add_banner<Msg>(mut s: Section<Msg>, move b: UiBannerPlan) {
+    let c = ui_ctrl_base(UI_CTRL_BANNER, b.id, b.title)
+    c.banner = .Some(move b)
+    s.plan.controls.push(move c)
+}
+
+/// A bar that shows how much of something is done, with the percentage at its end. `fraction` goes from 0 to 1. Below 0 the
+/// amount isn't known, and the system's spinner turns in place of the bar.
+///
+/// ```blood
+/// s.progress("import", "Importing photos", data.done / data.total)
+/// ```
+pub fn Section.progress<Msg>(mut s: Section<Msg>, id: str, label: str, fraction: f32) {
+    s.progress_ex(id, label, fraction, .Accent)
+}
+
+/// `progress` in a colour of its own, and without the percentage if the label says how much is done.
+pub fn Section.progress_ex<Msg>(mut s: Section<Msg>, id: str, label: str, fraction: f32, tint: UiTint, show_percent: bool = true) {
+    let c = ui_ctrl_base(UI_CTRL_PROGRESS, ui_key(s.inputs, UI_CTRL_PROGRESS, id), label)
+    c.f64_val = if ui_fraction(fraction) is .Some(v) { v.to_f64() } else { -1.0 }
+    c.tint = tint
+    c.bool_val = show_percent
+    s.plan.controls.push(move c)
+}
+
+/// `progress` as a ring `size` points wide, from 32 to 88, with the percentage inside it and the label beside it.
+pub fn Section.progress_ring<Msg>(mut s: Section<Msg>, id: str, label: str, fraction: f32, size: f32 = 44.0, tint: UiTint = .Accent) {
+    let c = ui_ctrl_base(UI_CTRL_PROGRESS_RING, ui_key(s.inputs, UI_CTRL_PROGRESS_RING, id), label)
+    c.f64_val = if ui_fraction(fraction) is .Some(v) { v.to_f64() } else { -1.0 }
+    c.tint = tint
+    c.bool_val = true
+    c.height = if size >= 32.0 { fmin_f32(size, 88.0) } else { 32.0 }
+    s.plan.controls.push(move c)
+}
+
+// --- Progress ---
+
+/// How thick the bar is
+priv const UI_PROGRESS_H: f32 = 4.0
+
+/// Never says 100% before all of it is done.
+priv fn ui_percent_text(v: f64) -> str needs { BkHost } {
+    let part = if v >= 1.0 { 1.0f64 } else { (v * 100.0 + 0.0001).floor() / 100.0 }
+    let s = host_format_number(part, 0u32, NUM_FMT_PERCENT)
+    if s.len() > 0u64 { s } else { "${(part * 100.0 + 0.5).to_u64()}%" }
+}
+
+/// What is left to do: a bar or ring without colour.
+priv fn ui_progress_track(ctx: RenderContext) -> Color {
+    if ctx.prefs.increase_contrast != 0u32 { return ctx.palette.border_strong }
+    if ctx.is_light_mode { Color.black(0.12) } else { Color.white(0.16) }
+}
+
+/// The colour of what is done, which has to stand out from the track.
+priv fn ui_progress_ink(ctx: RenderContext, tint: UiTint, sys: SystemColors) -> Color {
+    if tint is .Accent || tint is .Default { ui_shape_accent(ctx) } else { ui_shape_tint(ctx, tint, sys) }
+}
+
+/// A bar of which `v`, from 0 to 1, is done.
+priv fn ui_draw_progress_line(mut ctx: RenderContext, layer: u32, r: Rect, v: f32, ink: Color) {
+    let rad = capsule_radius(r.h)
+    ctx_add_rect(mut ctx, layer, r, ui_progress_track(ctx), rad, 0.0, Color.clear())
+    if v > 0.0 { ctx_add_rect(mut ctx, layer, Rect.new(r.x, r.y, fmin_f32(fmax_f32(r.w * v, r.h), r.w), r.h), ink, rad, 0.0, Color.clear()) }
+}
+
+/// A ring in the square `r` of which `v`, from 0 to 1, is done, clockwise from the top. The arc is made of short straight
+/// pieces that overlap, so it is one shape at any size.
+priv fn ui_draw_progress_ring(mut ctx: RenderContext, layer: u32, r: Rect, v: f32, ink: Color) {
+    let stroke = fclamp_f32(r.w * 0.10, 3.0, 6.0)
+    ctx_add_rect(mut ctx, layer, r, Color.clear(), r.w * 0.5, stroke, ui_progress_track(ctx))
+    if v <= 0.0 { return }
+    if v >= 1.0 {
+        ctx_add_rect(mut ctx, layer, r, Color.clear(), r.w * 0.5, stroke, ink)
+        return
+    }
+    let full: f32 = 6.2831853
+    let mid = (r.w - stroke) * 0.5
+    let (cx, cy) = (rect_center_x(r), rect_center_y(r))
+    let n = fmax_f32((fclamp_f32((full * mid / 2.4).round(), 24.0, 96.0) * v).ceil(), 1.0)
+    let step = full * v / n
+    let len = step * mid + 0.75
+    for i in 0..n.to_u64() {
+        let at = (i.to_f32() + 0.5) * step
+        let (x, y) = (cx + mid * at.sin(), cy - mid * at.cos())
+        ctx_add_rect_rotated(mut ctx, layer, Rect.new(x - len * 0.5, y - stroke * 0.5, len, stroke), ink, 0.0, 0.0, Color.clear(), at)
+    }
+    // Round ends
+    for at in [0.0f32, full * v] {
+        ctx_add_rect(mut ctx, layer, Rect.new(cx + mid * at.sin() - stroke * 0.5, cy - mid * at.cos() - stroke * 0.5, stroke, stroke), ink, stroke * 0.5, 0.0, Color.clear())
+    }
+}
+
+/// The system's spinner in the middle of `r`. `true` while one has to be drawn, frame by frame, where there is none.
+priv fn ui_draw_spinner(mut ctx: RenderContext, layer: u32, r: Rect, id: str) -> bool needs { BkHost } {
+    let side: f32 = if ctx.is_ios_platform { 20.0 } else { 16.0 }
+    let at = Rect.new(rect_center_x(r) - side * 0.5, rect_center_y(r) - side * 0.5, side, side)
+    if ctx_add_native_spinner(mut ctx, id, layer, at, "") {
+        // What it is about says the text beside it
+        ctx.hit_regions[ctx.hit_regions.len() - 1u64].ax_hidden = true
+        return false
+    }
+    ctx_add_mac_spinner(mut ctx, layer, at, ctx.palette.text_secondary)
+    at.y < ctx.viewport.h && at.y + side > 0.0 && ctx.prefs.is_active != 0u32
+}
+
+/// Letters of a row's name, the height of a line of them, and the room above and below in the row.
+priv fn ui_progress_look(ctx: RenderContext) -> (f32, f32, f32) {
+    if !ctx.is_ios_platform { return (13.0, 16.0, 10.0) }
+    let dt = ui_header_scale(ctx)
+    (17.0 * dt, ios_body_line_height(dt), 10.0)
+}
+
+/// How wide the name of a bar may be beside the percentage or the spinner.
+priv fn ui_progress_label_w(ctx: RenderContext, c: UiControlPlan, w: f32) -> f32 {
+    let end = if c.f64_val < 0.0 { 32.0 } else if c.bool_val { 56.0 * (if ctx.is_ios_platform { fmax_f32(ui_header_scale(ctx), 1.0) } else { 1.0 }) } else { 0.0 }
+    fmax_f32(w - end, 40.0)
+}
 
 /// Height of a `UI_CTRL_BANNER`, `UI_CTRL_PROGRESS` or `UI_CTRL_PROGRESS_RING` row. `w` is the width between its margins.
-priv fn ui_progress_row_h(mut _ctx: RenderContext, _c: UiControlPlan, _w: f32) -> f32 needs { BkHost } { 0.0 }
+priv fn ui_progress_row_h(mut ctx: RenderContext, c: UiControlPlan, w: f32) -> f32 needs { BkHost } {
+    if c.banner is .Some(b) { return ui_banner_fit(mut ctx, b, w).h + ui_banner_row_pad(ctx) * 2.0 }
+    let (size, lh, pad) = ui_progress_look(ctx)
+    if c.kind == UI_CTRL_PROGRESS_RING {
+        let lines = if c.label.len() > 0u64 { ctx_wrap_lines(mut ctx, c.label, fmax_f32(w - c.height - 12.0, 40.0), size, 400u32, false) } else { 0u64 }
+        return fmax_f32(fmax_f32(c.height, lines.to_f32() * lh) + 24.0, 52.0)
+    }
+    let lines = if c.label.len() > 0u64 { ctx_wrap_lines(mut ctx, c.label, ui_progress_label_w(ctx, c, w), size, 400u32, false) } else { 0u64 }
+    let has_line = lines > 0u64 || c.bool_val || c.f64_val < 0.0
+    let text_h = if has_line { fmax_f32(lines.to_f32(), 1.0) * lh } else { 0.0 }
+    let bar_h = if c.f64_val < 0.0 { 0.0 } else if has_line { 6.0 + UI_PROGRESS_H } else { UI_PROGRESS_H }
+    pad * 2.0 + text_h + bar_h - (if ctx.is_ios_platform || bar_h == 0.0 { 0.0 } else { 2.0 })
+}
 
 /// Draws it. `row_r` is all of the row, `r` what is between its margins. `true` while something in it moves, which a system
 /// spinner does by itself.
-priv fn ui_progress_draw_row(mut _rt: UiWindowRuntime, mut _ctx: RenderContext, _layer: u32, _row_r: Rect, _r: Rect, _c: UiControlPlan) -> bool needs { BkHost } { false }
+priv fn ui_progress_draw_row(mut _rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, _row_r: Rect, r: Rect, c: UiControlPlan) -> bool needs { BkHost } {
+    if c.banner is .Some(b) {
+        let pad = ui_banner_row_pad(ctx)
+        return ui_draw_banner(mut ctx, layer, Rect.new(r.x, r.y + pad, r.w, r.h - pad * 2.0), b, 24)
+    }
+    let sys = ctx_system_colors(mut ctx)
+    let (size, lh, pad) = ui_progress_look(ctx)
+    let known = c.f64_val >= 0.0
+    let v = c.f64_val.to_f32()
+    let ink = ui_progress_ink(ctx, c.tint, sys)
+    let pct = if known { ui_percent_text(c.f64_val) } else { "" }
+    let moving = false
+    ctx_push_decorative(mut ctx)
+    if c.kind == UI_CTRL_PROGRESS_RING {
+        let has_label = c.label.len() > 0u64
+        let ring = ui_on_pixels(ctx, Rect.new(if has_label { r.x } else { r.x + (r.w - c.height) * 0.5 }, r.y + (r.h - c.height) * 0.5, c.height, c.height))
+        if known {
+            ui_draw_progress_ring(mut ctx, layer, ring, v, ink)
+            let ps = c.height * 0.26
+            let m = ctx_measure_text_style(mut ctx, pct, ps, 600u32, FONT_TABULAR)
+            let room = ring.w - fclamp_f32(ring.w * 0.10, 3.0, 6.0) * 2.0 - 4.0
+            // Smaller letters rather than letters on the ring
+            if m.w > room {
+                ps = ps * room / m.w
+                m = ctx_measure_text_style(mut ctx, pct, ps, 600u32, FONT_TABULAR)
+            }
+            let _ = ctx_add_text_style(mut ctx, layer, pct, rect_center_x(ring) - m.w * 0.5, rect_center_y(ring) - m.h * 0.5, ps, 600u32, FONT_TABULAR, ctx.palette.text_primary, VIBRANCY_NONE)
+        } else {
+            moving = ui_draw_spinner(mut ctx, layer, ring, "${c.id}/spinner")
+        }
+        if has_label {
+            let tw = fmax_f32(r.w - c.height - 12.0, 40.0)
+            let th = ctx_wrap_lines(mut ctx, c.label, tw, size, 400u32, false).to_f32() * lh
+            let _ = ctx_add_wrapped_text(mut ctx, layer, c.label, Rect.new(r.x + c.height + 12.0, r.y + (r.h - th) * 0.5, tw, 0.0), size, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE, lh)
+        }
+    } else {
+        let y = r.y + pad
+        if c.label.len() > 0u64 {
+            let _ = ctx_add_wrapped_text(mut ctx, layer, c.label, Rect.new(r.x, y, ui_progress_label_w(ctx, c, r.w), 0.0), size, 400u32, false, ctx.palette.text_primary, VIBRANCY_NONE, lh)
+        }
+        if !known {
+            moving = ui_draw_spinner(mut ctx, layer, Rect.new(r.x + r.w - 20.0, y, 20.0, lh), "${c.id}/spinner")
+        } else {
+            if c.bool_val {
+                let m = ctx_measure_text_style(mut ctx, pct, size, 400u32, FONT_TABULAR)
+                let _ = ctx_add_text_style(mut ctx, layer, pct, r.x + r.w - m.w, y + (lh - m.h) * 0.5, size, 400u32, FONT_TABULAR, ctx.palette.text_secondary, VIBRANCY_NONE)
+            }
+            ui_draw_progress_line(mut ctx, layer, Rect.new(r.x, r.y + r.h - (if ctx.is_ios_platform { pad } else { pad - 2.0 }) - UI_PROGRESS_H, r.w, UI_PROGRESS_H), v, ink)
+        }
+    }
+    ctx_pop_decorative(mut ctx)
+    let hr = HitRegion.new(c.id, r, -200, AX_ROLE_PROGRESS, c.label)
+    hr.value_str = pct
+    ctx_add_hit(mut ctx, hr)
+    moving
+}
 
-/// Height of a page's banner in a strip `w` wide, 0 without one.
-priv fn ui_page_banner_h(mut _ctx: RenderContext, _page: UiPagePlan, _w: f32) -> f32 needs { BkHost } { 0.0 }
+// --- Banners ---
+
+/// Above and below a banner in a form's row
+priv fn ui_banner_row_pad(ctx: RenderContext) -> f32 { if ctx.is_ios_platform { 4.0 } else { 5.0 } }
+
+/// How a banner is laid out, counted from its top left corner.
+@derive(Copy)
+priv struct UiBannerFit {
+    size: f32 = 0.0
+    lh: f32 = 0.0
+    /// Its symbol stands in a square this wide
+    icon: f32 = 0.0
+    pad: f32 = 0.0
+    text_x: f32 = 0.0
+    text_y: f32 = 0.0
+    text_w: f32 = 0.0
+    title_h: f32 = 0.0
+    message_h: f32 = 0.0
+    action_w: f32 = 0.0
+    action_h: f32 = 0.0
+    /// The button stands under the text, for want of room beside it
+    below: bool = false
+    dismiss_w: f32 = 0.0
+    bar_y: f32 = 0.0
+    h: f32 = 0.0
+}
+
+/// Letters of the first line: heavier over a second one.
+priv fn ui_banner_weight(b: UiBannerPlan) -> u32 { if b.message.len() > 0u64 { 600u32 } else { 500u32 } }
+
+/// `pinned`: in a strip that doesn't scroll with the page, where large text stops growing.
+priv fn ui_banner_fit(mut ctx: RenderContext, b: UiBannerPlan, w: f32, pinned: bool = false) -> UiBannerFit needs { BkHost } {
+    let phone = ctx.is_ios_platform
+    let dt = fclamp_f32(ui_header_scale(ctx), 0.8, if pinned { UI_PINNED_TEXT_MAX } else { 10.0 })
+    let f = UiBannerFit {}
+    f.size = if phone { 15.0 * dt } else { 13.0 }
+    f.lh = if phone { 20.0 * dt } else { 16.0 }
+    f.icon = if phone { 20.0 * dt } else { 16.0 }
+    f.pad = if phone { 14.0 } else { 12.0 }
+    f.text_x = f.pad + f.icon + (if phone { 10.0 } else { 8.0 })
+    f.dismiss_w = if b.dismiss_id.len() == 0u64 { 0.0 } else if phone { 32.0 } else { 24.0 }
+    let trail = if f.dismiss_w > 0.0 { f.dismiss_w + (if phone { 6.0 } else { 8.0 }) } else { f.pad }
+    f.action_h = if phone { 32.0 * fmax_f32(dt, 1.0) } else { 24.0 }
+    let weight = ui_banner_weight(b)
+    let room = fmax_f32(w - f.text_x - trail, 40.0)
+    f.text_w = room
+    if b.button_id.len() > 0u64 {
+        f.action_w = fmin_f32(ctx_measure_text(mut ctx, b.button_label, f.size, 600u32, false).w.ceil() + 16.0, room + 8.0)
+        // Without a close button its own margin is the banner's
+        let beside = room - f.action_w - (if f.dismiss_w > 0.0 { 4.0 } else { 0.0 })
+        let wants = fmax_f32(ctx_measure_text(mut ctx, b.title, f.size, weight, false).w, ctx_measure_text(mut ctx, b.message, f.size, 400u32, false).w)
+        f.below = wants > beside && (dt >= 1.5 || beside < 200.0)
+        if !f.below { f.text_w = fmax_f32(beside, 40.0) }
+    }
+    f.title_h = ctx_wrap_lines(mut ctx, b.title, f.text_w, f.size, weight, false).to_f32() * f.lh
+    if b.message.len() > 0u64 { f.message_h = ctx_wrap_lines(mut ctx, b.message, f.text_w, f.size, 400u32, false).to_f32() * f.lh }
+    let body = f.title_h + f.message_h
+    let v_pad: f32 = if phone { 12.0 } else { 10.0 }
+    f.text_y = fmax_f32(v_pad, ((if phone { 44.0 } else { 40.0 }) - body) * 0.5)
+    let end = f.text_y + body
+    if b.progress is .Some(_) {
+        f.bar_y = end + 5.0
+        end = f.bar_y + UI_PROGRESS_H
+    }
+    f.h = if f.below { end + 4.0 + f.action_h + 6.0 } else { end + f.text_y }
+    f
+}
+
+/// A mix of two opaque colours that keeps the lightness between theirs.
+priv fn ui_oklab_mix(a: Color, b: Color, t: f32) -> Color {
+    let (x, y) = (rgb_to_oklab(a), rgb_to_oklab(b))
+    oklab_to_rgb(Oklab { l: x.l + (y.l - x.l) * t, a: x.a + (y.a - x.a) * t, b: x.b + (y.b - x.b) * t }, 1.0)
+}
+
+priv fn ui_banner_symbol(b: UiBannerPlan) -> str {
+    if b.symbol.len() > 0u64 { return b.symbol.clone() }
+    match b.kind {
+        .Info => "info.circle",
+        .Warning => "exclamationmark.triangle.fill",
+        .Error => "exclamationmark.circle.fill",
+        .Offline => "wifi.slash",
+        .Syncing => "arrow.triangle.2.circlepath",
+    }
+}
+
+priv fn ui_banner_tint(kind: UiBannerKind) -> UiTint {
+    match kind {
+        .Info => .Blue,
+        .Warning => .Orange,
+        .Error => .Red,
+        .Offline => .Gray,
+        .Syncing => .Accent,
+    }
+}
+
+/// Fill, symbol, button and second line of a banner on `back`. Whatever its kind, all of them can be read.
+priv fn ui_banner_colors(ctx: RenderContext, kind: UiBannerKind, sys: SystemColors, back: Color) -> (Color, Color, Color, Color) {
+    let base = Color.rgb(back.r, back.g, back.b)
+    let hc = ctx.prefs.increase_contrast != 0u32
+    let tint = ui_resolve_tint(ui_banner_tint(kind), sys, ui_shape_accent(ctx))
+    let fill = if hc { base } else { ui_oklab_mix(base, Color.rgb(tint.r, tint.g, tint.b), if ctx.is_light_mode { 0.08 } else { 0.16 }) }
+    // A grey button would look as if it were off
+    let act = if kind is .Offline { ui_shape_accent(ctx) } else { tint }
+    // The system's grey is made for a page without colour
+    let soft = color_ensure_contrast(color_over(ctx.palette.text_secondary, fill), fill, if hc { 7.0 } else { 4.5 })
+    (fill, color_ensure_contrast(tint, fill, if hc { 4.5 } else { 3.0 }), color_ensure_contrast(act, fill, if hc { 7.0 } else { 4.5 }), soft)
+}
+
+/// Draws a banner in `r`, whose height is `ui_banner_fit`'s. `z` is where its buttons are. `true` while a spinner is drawn.
+priv fn ui_draw_banner(mut ctx: RenderContext, layer: u32, r: Rect, b: UiBannerPlan, z: i32, pinned: bool = false) -> bool needs { BkHost } {
+    let f = ui_banner_fit(mut ctx, b, r.w, pinned)
+    let sys = ctx_system_colors(mut ctx)
+    let back = if ctx.is_ios_platform { ios_grouped_bg_in(mut ctx) } else { ctx.palette.canvas_bg }
+    let (fill, ink, act, soft) = ui_banner_colors(ctx, b.kind, sys, back)
+    let hc = ctx.prefs.increase_contrast != 0u32
+    ctx_add_rect(mut ctx, layer, r, fill, 12.0, if hc { 1.0 } else { ui_hairline(ctx) }, if hc { ctx.palette.border_strong } else { color_with_alpha(ink, if ctx.is_light_mode { 0.22 } else { 0.30 }) })
+    let (tx, ty) = (r.x + f.text_x, r.y + f.text_y)
+    let moving = false
+    ctx_push_decorative(mut ctx)
+    let icon_r = Rect.new(r.x + f.pad, ty + (f.lh - f.icon) * 0.5, f.icon, f.icon)
+    if b.kind is .Syncing && b.symbol.len() == 0u64 && b.progress is .None {
+        moving = ui_draw_spinner(mut ctx, layer, icon_r, "${b.id}/spinner")
+    } else {
+        ctx_add_symbol(mut ctx, layer, ui_banner_symbol(b), rect_center_x(icon_r), rect_center_y(icon_r), if ctx.is_ios_platform { f.size * 1.1 } else { 14.0 }, 500u32, ink, VIBRANCY_NONE)
+    }
+    let _ = ctx_add_wrapped_text(mut ctx, layer, b.title, Rect.new(tx, ty, f.text_w, 0.0), f.size, ui_banner_weight(b), false, ctx.palette.text_primary, VIBRANCY_NONE, f.lh)
+    if b.message.len() > 0u64 {
+        let _ = ctx_add_wrapped_text(mut ctx, layer, b.message, Rect.new(tx, ty + f.title_h, f.text_w, 0.0), f.size, 400u32, false, soft, VIBRANCY_NONE, f.lh)
+    }
+    if b.progress is .Some(v) { ui_draw_progress_line(mut ctx, layer, Rect.new(tx, r.y + f.bar_y, r.w - f.text_x - f.pad, UI_PROGRESS_H), v, ink) }
+    ctx_pop_decorative(mut ctx)
+
+    let hr = HitRegion.new(b.id, r, -200, if b.progress is .Some(_) { AX_ROLE_PROGRESS } else { AX_ROLE_STATIC_TEXT }, if b.message.len() > 0u64 { "${b.title}, ${b.message}" } else { b.title })
+    if b.progress is .Some(v) { hr.value_str = ui_percent_text(v.to_f64()) }
+    hr.ax_error = b.kind is .Error
+    ctx_add_hit(mut ctx, hr)
+
+    let mid = ty + (f.title_h + f.message_h) * 0.5
+    if b.button_id.len() > 0u64 {
+        let ax = if f.below { tx - 8.0 } else { r.x + r.w - f.action_w - (if f.dismiss_w > 0.0 { f.dismiss_w + (if ctx.is_ios_platform { 6.0 } else { 8.0 }) } else { f.pad - 8.0 }) }
+        let ay = if f.below { r.y + f.h - 6.0 - f.action_h } else { mid - f.action_h * 0.5 }
+        let ar = ui_on_pixels(ctx, Rect.new(ax, ay, f.action_w, f.action_h))
+        ui_draw_quiet_button(mut ctx, layer, ar, b.button_id, b.button_label, "", f.size, 600u32, act, z)
+    }
+    if b.dismiss_id.len() > 0u64 {
+        let side: f32 = if ctx.is_ios_platform { 32.0 } else { 24.0 }
+        let dy = if f.below { ty + f.lh * 0.5 } else { mid }
+        let dr = ui_on_pixels(ctx, Rect.new(r.x + r.w - side - 6.0, dy - side * 0.5, side, side))
+        ui_draw_quiet_button(mut ctx, layer, dr, b.dismiss_id, "", "xmark", if ctx.is_ios_platform { 13.0 } else { 11.0 }, 600u32, ctx.palette.text_secondary, z, "Dismiss")
+    }
+    moving
+}
+
+/// A button that is only its text or its symbol, with a soft shape behind it under the pointer or a finger. On iOS a finger
+/// finds it in 44 points.
+priv fn ui_draw_quiet_button(
+    mut ctx: RenderContext, layer: u32, r: Rect, id: str, label: str, symbol: str, size: f32, weight: u32, ink: Color, z: i32,
+    ax_label: str = "", disabled: bool = false
+) needs { BkHost } {
+    let live = !disabled && id.len() > 0u64
+    let pressed = live && ctx.pressed_id == id
+    let rad = fmin_f32(r.h * 0.5, if ctx.is_ios_platform { 16.0 } else { 6.0 })
+    if pressed || (live && !ctx.is_ios_platform && ctx.hovered_id == id) {
+        ctx_add_rect(mut ctx, layer, r, color_with_alpha(ctx.palette.text_primary, if pressed { 0.12 } else { 0.06 }), rad, 0.0, Color.clear())
+    }
+    let col = color_with_alpha(ink, if disabled { ink.a * 0.4 } else { ink.a })
+    ctx_push_decorative(mut ctx)
+    if symbol.len() > 0u64 {
+        ctx_add_symbol(mut ctx, layer, symbol, rect_center_x(r), rect_center_y(r), size, weight, col, VIBRANCY_NONE)
+    } else {
+        let m = ctx_measure_text(mut ctx, label, size, weight, false)
+        let w = fmin_f32(m.w, fmax_f32(r.w - 8.0, 1.0))
+        let _ = ctx_add_text_truncated(mut ctx, layer, label, rect_center_x(r) - w * 0.5, rect_center_y(r) - m.h * 0.5, w + 0.5, size, weight, false, col, VIBRANCY_NONE)
+    }
+    ctx_pop_decorative(mut ctx)
+    if live && !ctx.is_ios_platform && ctx.focused_id == id && ctx.prefs.is_active != 0u32 { draw_focus(mut ctx, layer, Rect.new(r.x + 3.0, r.y + 3.0, r.w - 6.0, r.h - 6.0), fmax_f32(rad - 3.0, 0.0)) }
+    let (gx, gy) = if ctx.is_ios_platform { (fmax_f32(44.0 - r.w, 0.0) * 0.5, fmax_f32(44.0 - r.h, 0.0) * 0.5) } else { (0.0f32, 0.0f32) }
+    let hr = HitRegion.new(id, Rect.new(r.x - gx, r.y - gy, r.w + gx * 2.0, r.h + gy * 2.0), z, AX_ROLE_BUTTON, if ax_label.len() > 0u64 { ax_label } else { label })
+    hr.disabled = disabled
+    ctx_add_hit(mut ctx, hr)
+}
+
+/// Height of a page's banner in a strip `w` wide with `margin` points free before it and `end` after it, 0 without one.
+priv fn ui_page_banner_h(mut ctx: RenderContext, page: UiPagePlan, w: f32, margin: f32 = 12.0, end: f32 = 12.0) -> f32 needs { BkHost } {
+    let .Some(b) = page.banner else { return 0.0 }
+    // The filters below it have the room above them themselves
+    ui_banner_fit(mut ctx, b, fmax_f32(w - margin - end, 1.0), true).h + 8.0 + (if page.scope is .Some(_) { 0.0 } else { 8.0 })
+}
 
 /// Draws it in `r`. `true` while something in it moves.
-priv fn ui_page_banner_draw(mut _rt: UiWindowRuntime, mut _ctx: RenderContext, _layer: u32, _r: Rect, _page: UiPagePlan) -> bool needs { BkHost } { false }
+priv fn ui_page_banner_draw(mut _rt: UiWindowRuntime, mut ctx: RenderContext, layer: u32, r: Rect, page: UiPagePlan, margin: f32 = 12.0, end: f32 = 12.0) -> bool needs { BkHost } {
+    let .Some(b) = page.banner else { return false }
+    let br = Rect.new(r.x + margin, r.y + 8.0, fmax_f32(r.w - margin - end, 1.0), r.h - 8.0 - (if page.scope is .Some(_) { 0.0 } else { 8.0 }))
+    ui_draw_banner(mut ctx, layer, br, b, UI_SCOPE_SCROLL_Z, true)
+}
