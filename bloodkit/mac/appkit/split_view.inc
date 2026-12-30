@@ -1,3 +1,5 @@
+#include "../bloodkit_ui_tokens.h"
+
 // ----------------------------------------------------------------------------
 // Hosted Native macOS NSSplitViewController (3-pane Sidebar + Content + Inspector)
 // Sibling of BKCanvasView inside root contentViewController so AppKit owns the
@@ -31,20 +33,49 @@
 - (void)updateLayer { self.layer.backgroundColor = NSColor.controlBackgroundColor.CGColor; }
 @end
 
+@interface BKMacHostedSplitManager ()
+- (NSInteger)dividerAtCanvasPoint:(NSPoint)p;
+- (void)resetPaneAtDivider:(NSInteger)divider;
+@end
+
 /// Tells the manager about every slide, also one that AppKit's own toolbar buttons and menu items start.
-@interface BKMacSplitVC : NSSplitViewController
+@interface BKMacSplitVC : NSSplitViewController <NSGestureRecognizerDelegate>
 @property (nonatomic, weak) BKMacHostedSplitManager *splitMgr;
+@property (nonatomic, weak) NSView *bkCanvas;
+- (void)turnSidebar;
 - (void)turnInspector;
 @end
 
 @implementation BKMacSplitVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    NSClickGestureRecognizer *twice = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(onDividerClickedTwice:)];
+    twice.numberOfClicksRequired = 2;
+    twice.delegate = self;
+    [self.splitView addGestureRecognizer:twice];
+}
+- (NSInteger)dividerAtWindowPoint:(NSPoint)p {
+    NSView *canvas = self.bkCanvas;
+    return canvas ? [self.splitMgr dividerAtCanvasPoint:[canvas convertPoint:p fromView:nil]] : NSNotFound;
+}
+/// The panes lie in the split view too, and a click there must reach them at once.
+- (BOOL)gestureRecognizer:(NSGestureRecognizer *)g shouldAttemptToRecognizeWithEvent:(NSEvent *)event {
+    (void)g;
+    return [self dividerAtWindowPoint:event.locationInWindow] != NSNotFound;
+}
+- (void)onDividerClickedTwice:(NSClickGestureRecognizer *)g {
+    NSInteger divider = [self dividerAtWindowPoint:[g locationInView:nil]];
+    if (divider != NSNotFound) [self.splitMgr resetPaneAtDivider:divider];
+}
 - (IBAction)toggleSidebar:(id)sender {
-    [self.splitMgr slide:^{ [super toggleSidebar:sender]; }];
+    (void)sender;
+    [self.splitMgr toggleSidebar];
 }
 - (IBAction)toggleInspector:(id)sender {
     (void)sender;
     [self.splitMgr toggleInspector];
 }
+- (void)turnSidebar { [super toggleSidebar:nil]; }
 - (void)turnInspector { [super toggleInspector:nil]; }
 @end
 
@@ -65,11 +96,11 @@
     double _lastMotionTime;
     int _slides;             // running, each ends in its completion handler
     double _slideDeadline;   // in case one never does
-    BOOL _restWaits;         // all have ended, and `inspectorCameToRest` is next
+    BOOL _restWaits;         // all have ended, and `panesCameToRest` is next
     BOOL _paneChangeWaits;   // a pane is to come or go once the slide has ended
     BOOL _inspectorWanted;   // open or hidden, for an inspector that is not there yet
-    int _inspectorGoal;      // what was asked for last, while a slide runs: 1 open, -1 hidden, 0 for nothing
-    int _inspectorTries;     // how often it may still be turned again to get there
+    int _sidebarGoal, _inspectorGoal;    // what was asked for last, while a slide runs: 1 open, -1 hidden, 0 for nothing
+    int _sidebarTries, _inspectorTries;  // how often it may still be turned again to get there
     float _sidebarW, _inspectorW;          // as the person left them, 0 when not known
     CGFloat _inspectorLeast;               // the inspector's own least width, while it is held at `_inspectorW`
     float _sidebarInitW, _inspectorInitW;  // the app's widths at that time
@@ -93,7 +124,7 @@
 - (NSInteger)sidebarDividerIndex { return 0; }
 - (NSInteger)inspectorDividerIndex { return _hasSidebar ? 1 : 0; }
 - (NSView *)sidebarContainerView { return (_active && _sidebarItem) ? _sidebarItem.viewController.view : nil; }
-- (BOOL)sidebarCollapsed { return (_sidebarItem && _sidebarItem.isCollapsed); }
+- (BOOL)sidebarCollapsed { return _sidebarItem && !self.sidebarOpen; }
 
 - (void)shutdown {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -104,7 +135,7 @@
     _splitVC = nil;
     _rootVC = nil;
     _slides = 0;
-    _inspectorGoal = 0;
+    _sidebarGoal = _inspectorGoal = 0;
     _inspectorLeast = 0.0;
     _paneChangeWaits = NO;
 }
@@ -125,20 +156,51 @@
         if (!me || me->_slides == 0) return;
         if (--me->_slides > 0) return;
         me->_restWaits = YES;
-        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf inspectorCameToRest]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf panesCameToRest]; });
     }];
 }
 
-/// Whether the inspector is open, or will be when it has come to rest.
+/// Whether the sidebar or the inspector is open, or will be when it has come to rest.
+- (BOOL)sidebarOpen {
+    if (_sidebarGoal != 0 && [self isSliding]) return _sidebarGoal > 0;
+    return !_sidebarItem.isCollapsed;
+}
 - (BOOL)inspectorOpen {
     if (_inspectorGoal != 0 && [self isSliding]) return _inspectorGoal > 0;
     return !_inspectorItem.isCollapsed;
+}
+
+/// Opens or hides a pane without a slide, for Reduce Motion or an app that asks for none. A slide that still runs would undo
+/// that as it ends, so then the pane is turned once more.
+- (void)setPane:(NSSplitViewItem *)item open:(BOOL)open {
+    _lastMotionTime = CACurrentMediaTime();
+    [_canvas requestDisplayLinkWake:YES];
+    item.collapsed = !open;
+    int goal = [self isSliding] ? (open ? 1 : -1) : 0;
+    if (item == _sidebarItem) { _sidebarGoal = goal; _sidebarTries = 1; }
+    else { _inspectorGoal = goal; _inspectorTries = 1; }
+}
+
+/// As `bringInspector`, for the sidebar.
+- (void)bringSidebar:(BOOL)open {
+    if (bk_reduce_motion_enabled()) { [self setPane:_sidebarItem open:open]; return; }
+    _sidebarGoal = open ? 1 : -1;
+    _sidebarTries = 3;
+    [self turnSidebar];
+    if (![self isSliding]) _sidebarGoal = 0;
+}
+
+- (void)turnSidebar {
+    if (!_sidebarItem || _sidebarItem.isCollapsed == (_sidebarGoal < 0)) return;
+    if (bk_reduce_motion_enabled()) _sidebarItem.collapsed = _sidebarGoal < 0;
+    else [self slide:^{ [self->_splitVC turnSidebar]; }];
 }
 
 /// Opens or hides the inspector, also in the middle of a slide. `isCollapsed` says what AppKit's last slide set out to do, and
 /// that isn't always what comes of it: a turn in the last frame of a slide is undone as that slide reports its end, and the next
 /// press would then go the wrong way. So what was asked for is kept until all slides have ended.
 - (void)bringInspector:(BOOL)open {
+    if (bk_reduce_motion_enabled()) { [self setPane:_inspectorItem open:open]; return; }
     _inspectorGoal = open ? 1 : -1;
     _inspectorTries = 3;
     [self turnInspector];
@@ -147,6 +209,7 @@
 
 - (void)turnInspector {
     if (!_inspectorItem || _inspectorItem.isCollapsed == (_inspectorGoal < 0)) return;
+    if (bk_reduce_motion_enabled()) { _inspectorItem.collapsed = _inspectorGoal < 0; return; }
     [self holdInspectorWidth];
     if (@available(macOS 14.0, *)) {
         [self slide:^{ [self->_splitVC turnInspector]; }];
@@ -157,15 +220,19 @@
 
 /// The last slide has ended, and AppKit is done with it: what it does at the end of one would undo a turn made there. The width
 /// is only let go of now, as that moves the divider.
-- (void)inspectorCameToRest {
+- (void)panesCameToRest {
     _restWaits = NO;
     if (_slides > 0) return; // turned again since, and that slide comes here too
+    if (_sidebarGoal != 0 && _sidebarTries > 0 && _sidebarItem && _sidebarItem.isCollapsed == (_sidebarGoal > 0)) {
+        _sidebarTries--;
+        [self turnSidebar];
+    }
     if (_inspectorGoal != 0 && _inspectorTries > 0 && _inspectorItem && _inspectorItem.isCollapsed == (_inspectorGoal > 0)) {
         _inspectorTries--;
         [self turnInspector];
-        if (_slides > 0) return;
     }
-    _inspectorGoal = 0;
+    if (_slides > 0) return;
+    _sidebarGoal = _inspectorGoal = 0;
     [self letGoOfInspectorWidth];
     if (_paneChangeWaits) [_canvas requestDisplayLinkWake:YES];
 }
@@ -220,6 +287,21 @@
     }
 }
 
+/// The runtime works the inspector's limits out from the room beside the sidebar as the app last read it. Where the sidebar has
+/// to give way, such limits move the panes, the next frame sends others that move them back, and so on until AppKit throws. It
+/// keeps the page's least width by itself and takes from the sidebar first, so they need not make the inspector narrower.
+- (void)steadyInspectorMin:(float *)inMin max:(float *)inMax sidebarMin:(float)sbMin contentMin:(float)ctMin {
+    CGFloat page = _canvas.bounds.size.width - ctMin;
+    if (fabs(page - (_lastRead.sidebar_visible ? _lastRead.sidebar_w : 0.0f) - *inMax) > 1.0) return; // the app's own limit
+    if (*inMax - *inMin < 0.5f) {
+        CGFloat least = _inspectorLeast > 0.0 ? _inspectorLeast : _inspectorItem.minimumThickness;
+        CGFloat room = page - (_sidebarItem && !_sidebarItem.isCollapsed ? sbMin : 0.0f);
+        *inMin = fmaxf(*inMin, (float)fmin(least, room));
+    }
+    CGFloat shown = _inspectorItem.isCollapsed ? 0.0 : _inspectorItem.viewController.view.bounds.size.width;
+    *inMax = fmaxf(fmaxf(*inMin, *inMax), (float)shown);
+}
+
 - (void)syncSplit:(const BkMacSplitConfig *)cfg strings:(const uint8_t *)strings stringsLen:(size_t)stringsLen {
     BkWindowSlot *slot = bk_slot_get(_handle);
     if (!slot || !slot->window || !slot->canvas || slot->is_headless || !cfg) return;
@@ -258,15 +340,15 @@
     BOOL wantSidebar = (cfg->flags & BK_MSPLIT_HAS_SIDEBAR) != 0u;
     BOOL wantInspector = (cfg->flags & BK_MSPLIT_HAS_INSPECTOR) != 0u;
     BOOL wantInspFullH = (cfg->flags & BK_MSPLIT_INSPECTOR_FULL_HEIGHT) != 0u;
-    float sbInit = (cfg->sidebar_init_w > 40.0f) ? cfg->sidebar_init_w : 220.0f;
-    float sbMin  = (cfg->sidebar_min_w > 40.0f) ? cfg->sidebar_min_w : 180.0f;
-    float sbMax  = (cfg->sidebar_max_w >= sbMin) ? cfg->sidebar_max_w : 320.0f;
+    float sbMin  = (cfg->sidebar_min_w > 40.0f) ? cfg->sidebar_min_w : (float)BK_SIDEBAR_MIN;
+    float sbMax  = (cfg->sidebar_max_w >= sbMin) ? cfg->sidebar_max_w : fmaxf(sbMin, (float)BK_SIDEBAR_MAX);
+    // A width below the least one is nobody's choice: the pane would open squeezed.
+    float sbInit = (cfg->sidebar_init_w >= sbMin) ? cfg->sidebar_init_w : fminf(fmaxf(sbMin, (float)BK_SIDEBAR_DEFAULT), sbMax);
     float ctMin  = (cfg->content_min_w > 40.0f) ? cfg->content_min_w : 280.0f;
-    float inInit = (cfg->inspector_init_w > 40.0f) ? cfg->inspector_init_w : 290.0f;
-    float inMin  = (cfg->inspector_min_w > 40.0f) ? cfg->inspector_min_w : 240.0f;
-    // Never invert the bounds (the old fallback returned 400 > min when max < min; now clamp max >= min).
-    float inMax  = (cfg->inspector_max_w >= inMin) ? cfg->inspector_max_w : inMin;
-    if (inMax < inMin) inMax = inMin;
+    float inInit = (cfg->inspector_init_w > 40.0f) ? cfg->inspector_init_w : (float)BK_INSPECTOR_DEFAULT;
+    float inMin  = (cfg->inspector_min_w > 40.0f) ? cfg->inspector_min_w : (float)BK_INSPECTOR_MIN;
+    // Never invert the bounds. An app that names no limit gets one with room to drag.
+    float inMax  = fmaxf(inMin, (cfg->inspector_max_w > 40.0f) ? cfg->inspector_max_w : (float)BK_INSPECTOR_FALLBACK_MAX);
     NSString *autosave = bk_utf8_slice(strings, stringsLen, cfg->autosave_off, cfg->autosave_len);
     _inspectorWanted = (cfg->flags & BK_MSPLIT_INSPECTOR_OPEN) != 0u;
 
@@ -336,6 +418,7 @@
 
         BKMacSplitVC *svc = [[BKMacSplitVC alloc] init];
         svc.splitMgr = self;
+        svc.bkCanvas = _canvas;
         NSSplitViewItem *sbItem = nil;
         NSSplitViewItem *ctItem = nil;
         NSSplitViewItem *inItem = nil;
@@ -418,10 +501,11 @@
                 CGFloat pos = fmax(sbInit + ctMin, curW - inInit);
                 [svc.splitView setPosition:pos ofDividerAtIndex:divIdx];
             }
-            if (sbItem) sbItem.collapsed = ((cfg->flags & BK_MSPLIT_SIDEBAR_OPEN) == 0u);
-            if (inItem) inItem.collapsed = ((cfg->flags & BK_MSPLIT_INSPECTOR_OPEN) == 0u);
-            [svc.view layoutSubtreeIfNeeded];
         }
+        // Saved or not, what is open is up to the app: AppKit only keeps how wide the panes were
+        if (sbItem) sbItem.collapsed = ((cfg->flags & BK_MSPLIT_SIDEBAR_OPEN) == 0u);
+        if (inItem) inItem.collapsed = ((cfg->flags & BK_MSPLIT_INSPECTOR_OPEN) == 0u);
+        [svc.view layoutSubtreeIfNeeded];
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserver:self selector:@selector(onSplitGeometryChanged:) name:NSSplitViewDidResizeSubviewsNotification object:svc.splitView];
@@ -450,6 +534,7 @@
             _contentItem.minimumThickness = ctMin;
         }
         if (_inspectorItem) {
+            [self steadyInspectorMin:&inMin max:&inMax sidebarMin:sbMin contentMin:ctMin];
             if (_inspectorLeast > 0.0) _inspectorLeast = inMin;
             else if (fabs(_inspectorItem.minimumThickness - inMin) > 0.5) _inspectorItem.minimumThickness = inMin;
             if (fabs(_inspectorItem.maximumThickness - inMax) > 0.5) _inspectorItem.maximumThickness = inMax;
@@ -530,7 +615,7 @@
     outLayout->active = 1u;
     outLayout->sidebar_visible = sbVis ? 1u : 0u;
     outLayout->inspector_visible = inVis ? 1u : 0u;
-    outLayout->sidebar_collapsed = (_sidebarItem && _sidebarItem.isCollapsed) ? 1u : 0u;
+    outLayout->sidebar_collapsed = self.sidebarCollapsed ? 1u : 0u;
     outLayout->inspector_collapsed = (_inspectorItem ? !self.inspectorOpen : !_inspectorWanted) ? 1u : 0u;
     outLayout->animating = [self isAnimating] ? 1u : 0u;
 
@@ -556,7 +641,7 @@
 
 - (void)toggleSidebar {
     if (!_active || !_splitVC || !_sidebarItem) return;
-    [_splitVC toggleSidebar:nil];
+    [self bringSidebar:!self.sidebarOpen];
 }
 
 - (void)toggleInspector {
@@ -567,49 +652,51 @@
 - (void)setOpenSidebar:(int32_t)sidebarOpen inspector:(int32_t)inspectorOpen animated:(BOOL)animated {
     if (!_active || !_splitVC) return;
     if (_sidebarItem && sidebarOpen >= 0) {
-        BOOL wantCol = (sidebarOpen == 0);
-        if (_sidebarItem.isCollapsed != wantCol) {
-            _lastMotionTime = CACurrentMediaTime();
-            if (_canvas) [_canvas requestDisplayLinkWake:YES];
-            if (animated) {
-                [_splitVC toggleSidebar:nil];
-            } else {
-                _sidebarItem.collapsed = wantCol;
-            }
+        BOOL open = (sidebarOpen != 0);
+        if (self.sidebarOpen != open) {
+            if (animated) [self bringSidebar:open];
+            else [self setPane:_sidebarItem open:open];
         }
     }
     if (_inspectorItem && inspectorOpen >= 0) {
         BOOL open = (inspectorOpen != 0);
         if (self.inspectorOpen != open) {
-            _lastMotionTime = CACurrentMediaTime();
-            if (_canvas) [_canvas requestDisplayLinkWake:YES];
-            if (animated) {
-                [self bringInspector:open];
-            } else {
-                _inspectorItem.collapsed = !open;
-                if ([self isSliding]) { _inspectorGoal = open ? 1 : -1; _inspectorTries = 1; }
-            }
+            if (animated) [self bringInspector:open];
+            else [self setPane:_inspectorItem open:open];
         }
     }
 }
 
-- (BOOL)isPointOnDivider:(NSPoint)localPt {
-    if (!_active || !_splitVC || !_canvas || _covered) return NO;
+- (BOOL)isPointOnDivider:(NSPoint)localPt { return [self dividerAtCanvasPoint:localPt] != NSNotFound; }
+
+- (NSInteger)dividerAtCanvasPoint:(NSPoint)localPt {
+    if (!_active || !_splitVC || !_canvas || _covered) return NSNotFound;
     if (_sidebarItem && !_sidebarItem.isCollapsed) {
         NSRect sbR = [self paneRectForItem:_sidebarItem safeTop:NULL];
         if (!NSIsEmptyRect(sbR) && fabs(localPt.x - NSMaxX(sbR)) < 5.0 &&
             localPt.y >= sbR.origin.y && localPt.y <= NSMaxY(sbR)) {
-            return YES;
+            return self.sidebarDividerIndex;
         }
     }
     if (_inspectorItem && !_inspectorItem.isCollapsed) {
         NSRect inR = [self paneRectForItem:_inspectorItem safeTop:NULL];
         if (!NSIsEmptyRect(inR) && fabs(localPt.x - NSMinX(inR)) < 5.0 &&
             localPt.y >= inR.origin.y && localPt.y <= NSMaxY(inR)) {
-            return YES;
+            return self.inspectorDividerIndex;
         }
     }
-    return NO;
+    return NSNotFound;
+}
+
+/// Gives the pane at that divider the width the app opens it with.
+- (void)resetPaneAtDivider:(NSInteger)divider {
+    if (!_active || [self isSliding]) return;
+    BOOL sidebar = _hasSidebar && divider == self.sidebarDividerIndex;
+    NSSplitViewItem *item = sidebar ? _sidebarItem : _inspectorItem;
+    if (!item || item.isCollapsed) return;
+    CGFloat w = fmin(fmax(sidebar ? _sidebarInitW : _inspectorInitW, item.minimumThickness), item.maximumThickness);
+    NSSplitView *sv = _splitVC.splitView;
+    [sv setPosition:sidebar ? w : sv.bounds.size.width - w ofDividerAtIndex:divider];
 }
 
 /// YES while the app has to go on asking for the panes: AppKit slides one, or one waits to come or go.
