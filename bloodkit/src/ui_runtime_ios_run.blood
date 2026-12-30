@@ -378,6 +378,8 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
     for i in 0..evs.len() {
         let ev = evs[i]
         ui_dev_event(mut rt, ev.kind, ev.a)
+        // First of all: a canvas or a selection may keep the rest of the event for itself
+        ui_ios_follow_pointer(mut rt, host.ctx, ev)
         if ev.kind == EV_OPEN_URL {
             ui_read_open_url(mut inp, ev)
             continue
@@ -569,6 +571,7 @@ priv fn ui_ios_collect_inputs<Msg: std.Clone>(
         // number of the touch.
         if ev.kind == EV_MOUSE_UP || (ev.kind == EV_TOUCH_ENDED && ev.c == 0u32) {
             if ctx_hit_test_event(host.ctx, ev) is .Some(hr) {
+                if ev.kind == EV_MOUSE_UP && !ui_ios_press_counts(rt, hr.id) { continue }
                 if hr.id == "__bk_ios_cover_close" {
                     inp.cover_dismissed = true
                     continue
@@ -704,6 +707,7 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
     bx.timers.take_ticks(evs, mut bx.q)
     let _ = bx.timers.take_db_undos(evs, win_handle, mut bx.rt, mut bx.q)
     let (inp, presses) = ui_ios_collect_inputs(mut bx.rt, mut bx.q, bx.host, evs)
+    ui_ios_show_pointer(bx.rt, mut bx.host.ctx)
     if evs.len() < WINDOW_POLL_EVENTS { ui_now_caught_up(mut bx.q) }
     let once_keys = ui_once_keys(bx.q)
     if environment_changed && (presses.len() > 0u64 || bx.rt.waiting_presses.len() > 0u64) {
@@ -877,6 +881,8 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
             let _ = ui_ios_sync_modals(mut bx.rt, mut bx.host, final_plan, false)
             // No frame comes that would keep what changed, and iOS may end the app before the next one.
             ui_kept_commit(mut bx.rt, final_plan, true)
+            // Nobody holds the phone, and later on nobody would know what a tap was for
+            bx.rt.motion.haptics.clear()
             return 0u32
         }
         let sheet = final_plan.sheet.open || bx.rt.sheet_open_flag || bx.rt.sheet_was_open || final_plan.cover.open || bx.rt.cover_was_open
@@ -916,6 +922,7 @@ priv fn ui_ios_frame<Data: std.Storable, Win: std.Storable, Msg: std.Storable + 
         cur_inp = ui_inputs_again(inp, mut bx.rt)
         cur_inp.scroll_metrics = rt_build_scroll_metrics(bx.rt, bx.host.win.handle, bx.host.win.height_pt)
     }
+    ui_motion_play_haptics(mut bx.rt, bx.host.win)
     ui_dev_step(mut bx.rt, bx.host.ctx, final_plan, animating, before_hash, sent, exhausted)
     // A message in the same poll can replace the sheet or save its changes.
     if discard_surface != 0u32 && discard_surface == bx.rt.sheet_surface &&

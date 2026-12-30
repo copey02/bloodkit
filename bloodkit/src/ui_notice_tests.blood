@@ -52,3 +52,75 @@ test "notice actions keep their message index and resolve at most once" {
         assert(q.alerts.len() == 0u64 && q.ready.len() == 1u64)
     }
 }
+
+@tag("vm")
+test "notice_with says how a notice looks, how long it stays and what its button sends" {
+    let fx = Effects.new<str>()
+    fx.notice_with("Uploading", NoticeOptions { key: "upload", spinner: true, sticky: true })
+    fx.notice_with("Upload failed", NoticeOptions { key: "upload", symbol: "wifi.slash", duration_s: 8.0, error: true }, "Try Again", .Some("again"))
+    fx.dismiss_notice("upload")
+    fx.dismiss_notice()
+    assert(fx.cmds.len() == 4u64 && fx.msgs.len() == 1u64 && fx.msgs[0] == "again")
+    let first = fx.cmds[0].clone()
+    assert(first.kind == UI_FX_NOTICE && first.a == "Uploading" && first.b == "" && first.msg_idx_a == -1i64)
+    assert(first.notice_key == "upload" && first.notice_flags == (NOTICE_FLAG_SPINNER | NOTICE_FLAG_STICKY) && first.notice_duration_s == 0.0)
+    let second = fx.cmds[1].clone()
+    assert(second.b == "Try Again" && second.msg_idx_a == 0i64 && second.notice_symbol == "wifi.slash")
+    assert(second.notice_flags == NOTICE_FLAG_ERROR && second.notice_duration_s == 8.0)
+    assert(fx.cmds[2].kind == UI_FX_NOTICE_DISMISS && fx.cmds[2].notice_key == "upload")
+    assert(fx.cmds[3].kind == UI_FX_NOTICE_DISMISS && fx.cmds[3].notice_key == "")
+}
+
+test "haptics wait for the frame that shows what they are about, once for each kind" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Haptics", 420.0, 680.0))
+        defer { window_destroy(win) }
+        let rt = UiWindowRuntime.new("Haptics", "dev.bloodkit.test.haptics")
+        let timers = UiAppTimers.new<str>()
+        let q = UiMsgQueue.new<str>()
+        let fx = Effects.new<str>()
+        fx.haptic_prepare(HAPTIC_LEVEL)
+        fx.haptic(HAPTIC_LEVEL)
+        fx.haptic(HAPTIC_LEVEL)
+        fx.haptic(HAPTIC_SUCCESS)
+        assert(fx.cmds[0].kind == UI_FX_HAPTIC_PREPARE && fx.cmds[0].u == HAPTIC_LEVEL)
+        ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+        assert(rt.motion.haptics.len() == 2u64 && rt.motion.haptics[0] == HAPTIC_LEVEL && rt.motion.haptics[1] == HAPTIC_SUCCESS)
+        ui_motion_play_haptics(mut rt, win)
+        assert(rt.motion.haptics.len() == 0u64)
+    }
+}
+
+test "notices with and without a window leave no message behind" {
+    provide { BkHost } {
+        let win = window_create(WindowConfig.headless("Notices", 420.0, 680.0))
+        defer { window_destroy(win) }
+        let rt = UiWindowRuntime.new("Notices", "dev.bloodkit.test.notices")
+        let timers = UiAppTimers.new<str>()
+        let q = UiMsgQueue.new<str>()
+        let fx = Effects.new<str>()
+        fx.notice_with("Saved", NoticeOptions { key: "save" }, "Show", .Some("show"))
+        fx.dismiss_notice("save")
+        fx.dismiss_notice()
+        ui_exec_effects(mut rt, mut q, mut timers, win, move fx)
+        // A window without a screen shows none, so nothing waits for its button
+        assert(q.alerts.len() == 0u64 && q.ready.len() == 0u64)
+    }
+}
+
+test "a notice keeps clear of the bottom only as long as something is there" {
+    provide { BkHost } {
+        let rt = UiWindowRuntime.new("Clear", "dev.bloodkit.test.clear")
+        let ctx = RenderContext.new(77u64)
+        let plan = UiPlan.new()
+        ui_motion_begin_frame(mut rt, mut ctx, plan)
+        rt.motion.notice_wants = 64.0
+        assert(!ui_motion_end_frame(mut rt, mut ctx, plan) && rt.motion.notice_clearance == 64.0)
+        ui_motion_begin_frame(mut rt, mut ctx, plan)
+        assert(!ui_motion_end_frame(mut rt, mut ctx, plan) && rt.motion.notice_clearance == 0.0)
+        rt.motion.moves = true
+        assert(ui_motion_end_frame(mut rt, mut ctx, plan))
+        ui_motion_begin_frame(mut rt, mut ctx, plan)
+        assert(!ui_motion_end_frame(mut rt, mut ctx, plan))
+    }
+}

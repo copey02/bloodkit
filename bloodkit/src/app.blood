@@ -31,6 +31,26 @@ pub struct AppController {
     pub start_time: f64
     /// How the user arranged the columns of this window's tables: widths, order and which ones show
     pub table_state: UiTableRuntime
+    /// What the button went down on, its place then, and whether the pointer has left it since
+    press_owner: str = ""
+    press_rect: Rect = Rect.zero()
+    press_out: bool = false
+}
+
+/// How far the pointer may leave a control that it holds down. Farther away it lets go of it, and holds it again as it comes back.
+priv const APP_PRESS_SLOP: f32 = 10.0
+
+/// Whether a press ends as the pointer leaves the control. What is dragged, such as a slider, stays held.
+priv fn app_press_lets_go(hr: HitRegion) -> bool {
+    !hr.no_scroll_cancel && (hr.role == AX_ROLE_BUTTON || hr.role == AX_ROLE_ROW || hr.role == AX_ROLE_CHECKBOX || hr.role == AX_ROLE_SWITCH
+        || hr.role == AX_ROLE_RADIO || hr.role == AX_ROLE_TAB || hr.role == AX_ROLE_POPUP)
+}
+
+/// Forgets the press under way.
+priv fn app_end_press(mut app: AppController) {
+    app.ctx.pressed_id = ""
+    app.press_owner = ""
+    app.press_out = false
 }
 
 pub fn AppController.create(cfg: WindowConfig) -> AppController needs { BkHost } {
@@ -56,6 +76,7 @@ priv fn app_hit_test(app: AppController, ev: Event) -> Option<HitRegion> {
 /// Processes a single raw `Event` through standard macOS interaction rules:
 /// - Empty titlebar drag (`performWindowDragWithEvent:`) & double-click zoom/minimize
 /// - Hover hit-testing & cursor updates
+/// - A press that lets go 10 pt outside of its control, and holds it again as the pointer comes back
 /// - `Tab` / `Shift+Tab` keyboard focus traversal & `Space`/`Return` activation
 /// - VoiceOver `EV_AX_PRESS` -> `ACTION_CLICK`, `EV_AX_SHOW_MENU` -> `ACTION_RIGHT_CLICK`
 /// - Live Dark/Light appearance, accent color, and Retina DPI transitions
@@ -114,7 +135,7 @@ pub fn app_route_event(mut app: AppController, ev: Event) -> UiAction needs { Bk
         return empty
     }
     if ev.kind == EV_TOUCH_CANCELLED {
-        app.ctx.pressed_id = ""
+        app_end_press(mut app)
         app.needs_redraw = true
         app.idle_seconds = 0.0
         return empty
@@ -124,7 +145,21 @@ pub fn app_route_event(mut app: AppController, ev: Event) -> UiAction needs { Bk
         app.idle_seconds = 0.0
         return empty
     }
+    if ev.kind == EV_MOUSE_DRAGGED {
+        // Held elsewhere or let go by somebody else in the meantime
+        if app.press_owner.len() == 0u64 || (!app.press_out && app.ctx.pressed_id != app.press_owner) { return empty }
+        let out = !rect_contains(rect_inset(app.press_rect, -APP_PRESS_SLOP, -APP_PRESS_SLOP), Point.new(ev.x, ev.y))
+        if out == app.press_out { return empty }
+        app.press_out = out
+        app.ctx.pressed_id = if out { "" } else { app.press_owner.clone() }
+        app.needs_redraw = true
+        app.idle_seconds = 0.0
+        return empty
+    }
     if ev.kind == EV_MOUSE_MOVE {
+        // No button is down, so nothing is held
+        app.press_owner = ""
+        app.press_out = false
         let pt = Point.new(ev.x, ev.y)
         app.ctx.pointer_pt = pt
         app.ctx.pointer_valid = true
@@ -164,6 +199,8 @@ pub fn app_route_event(mut app: AppController, ev: Event) -> UiAction needs { Bk
         app.ctx.pointer_valid = true
         app.needs_redraw = true
         app.idle_seconds = 0.0
+        app.press_owner = ""
+        app.press_out = false
         if app_hit_test(app, ev) is .Some(hr) {
             if hr.id == "__bk_titlebar_drag" {
                 if ev.a >= 2u32 {
@@ -175,6 +212,10 @@ pub fn app_route_event(mut app: AppController, ev: Event) -> UiAction needs { Bk
             }
             app.ctx.pressed_id = hr.id.clone()
             app.ctx.focused_id = hr.id.clone()
+            if app_press_lets_go(hr) {
+                app.press_owner = hr.id.clone()
+                app.press_rect = hr.rect
+            }
         } else {
             app.ctx.pressed_id = ""
         }
@@ -183,8 +224,8 @@ pub fn app_route_event(mut app: AppController, ev: Event) -> UiAction needs { Bk
     if ev.kind == EV_MOUSE_UP {
         let pt = Point.new(ev.x, ev.y)
         app.needs_redraw = true
-        let was_pressed = app.ctx.pressed_id.clone()
-        app.ctx.pressed_id = ""
+        let was_pressed = app.ctx.pressed_id.clone() // nothing, once the pointer has left it
+        app_end_press(mut app)
         if was_pressed.len() > 0u64 {
             if app_hit_test(app, ev) is .Some(hr) {
                 if hr.id == was_pressed {

@@ -5,6 +5,12 @@
 
 static uint32_t bk_pack_uicolor(UIColor *c, UITraitCollection *tc);
 static UIColor *bk_ink_on(UIColor *fill);
+static UIFeedbackGenerator *bk_ios_feedback_generator(uint32_t pattern);
+
+// The controls that click from one value to the next. A switch, a slider and a date picker have haptics of UIKit's own.
+static BOOL bk_control_clicks(uint32_t kind) {
+    return kind == BK_NCTL_KIND_SEGMENTED || kind == BK_NCTL_KIND_STEPPER;
+}
 
 // Two increments below a thousandth can still be different on a reused stepper.
 static uint64_t bk_control_range_bits(double value) {
@@ -61,6 +67,7 @@ static CGPoint bk_synth_control_point(BKIOSHostedControlEntry *entry) {
     if (!entry) return;
     entry.pendingSliderRepeat = NO;
     entry.isTracking = YES;
+    if (bk_control_clicks(entry.kind)) [bk_ios_feedback_generator(BK_HAPTIC_LEVEL) prepare];
     if (entry.synthClick && entry.kind == BK_NCTL_KIND_SLIDER) {
         BkWindowSlot *slot = bk_slot_get(self.bkHandle);
         if (slot) {
@@ -99,6 +106,8 @@ static CGPoint bk_synth_control_point(BKIOSHostedControlEntry *entry) {
         entry.pendingSliderRepeat = NO;
         if (!ended && val == entry.liveValue) return;
     }
+    // UIKit only calls this for a person's own change, with the new value on screen already
+    if (bk_control_clicks(entry.kind) && val != entry.liveValue) bk_haptic(self.bkHandle, BK_HAPTIC_LEVEL);
     entry.liveValue = val;
     entry.dirtyChanged = YES;
     BkWindowSlot *slot = bk_slot_get(self.bkHandle);

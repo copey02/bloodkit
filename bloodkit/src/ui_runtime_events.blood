@@ -612,7 +612,7 @@ pub fn ui_ingest_events<Msg: std.Clone>(
 
         // Drags on a canvas. What isn't only for the drag goes on to the page
         if !is_ios && ui_canvas_drag_event(mut rt, app.ctx, mut presses, UiPress.none(), ev) {
-            if ev.kind == EV_MOUSE_UP { app.ctx.pressed_id = "" }
+            if ev.kind == EV_MOUSE_UP { app_end_press(mut app) }
             app.needs_redraw = true
             app.idle_seconds = 0.0
             continue
@@ -1213,7 +1213,13 @@ pub fn ui_exec_effects<Msg: std.Clone + std.Storable + std.Portable>(
         if ui_exec_storage_effect(mut rt, cmd) { continue }
         if ui_exec_media_effect(mut rt, mut q, win, cmd) { continue }
         if cmd.kind == UI_FX_HAPTIC {
-            window_haptic(win, cmd.u)
+            // Felt as the change is seen. The same tap twice in a frame is one
+            if !rt.motion.haptics.contains(cmd.u) { rt.motion.haptics.push(cmd.u) }
+        } else if cmd.kind == UI_FX_HAPTIC_PREPARE {
+            window_haptic_prepare(win, cmd.u)
+        } else if cmd.kind == UI_FX_NOTICE_DISMISS {
+            let key = std.bytes.of_str(cmd.notice_key)
+            BkHost.notice_dismiss(win.handle, key.view_of())
         } else if cmd.kind == UI_FX_ALERT {
             let rid = rt_alloc_req_id(mut rt)
             let _ = host_alert_show_async(win.handle, rid, cmd.a, cmd.b, "OK", "", 0u32)
@@ -1226,7 +1232,10 @@ pub fn ui_exec_effects<Msg: std.Clone + std.Storable + std.Portable>(
                     let _ = BkHost.notice_show(win.handle, rid | UI_NOTICE_UNDO, text.view_of(), action.view_of())
                     continue
                 }
-                if BkHost.notice_show(win.handle, rid, text.view_of(), action.view_of()) == 0u32 { continue }
+                let key = std.bytes.of_str(cmd.notice_key)
+                let symbol = std.bytes.of_str(cmd.notice_symbol)
+                let shown = BkHost.notice_show_ex(win.handle, rid, text.view_of(), action.view_of(), key.view_of(), symbol.view_of(), cmd.notice_duration_s, cmd.notice_flags)
+                if shown == 0u32 { continue }
             } else {
                 let style = if cmd.kind == UI_FX_CONFIRM_DESTRUCT { 2u32 } else { 0u32 }
                 let ok_lbl = if cmd.c.len() > 0u64 { cmd.c } else { "OK" }
