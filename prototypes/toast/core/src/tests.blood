@@ -5,6 +5,48 @@ fn note(id: u32) -> Notice { Notice { id, title: "Saved to Library", action: "Un
 fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.025 }
 fn press(id: u32, phase: Phase, x: f32, y: f32, ms: f64) -> Pointer { Pointer { id, x, y, ms, phase } }
 
+test "material presets supply defaults and respect explicit zero and bounded overrides" {
+    let base = Style {}
+    assert(base.resolved().blur == 1.5 && base.resolved().tint == 0.05)
+    for i in 0..3u32 {
+        let m = Material.at(i)
+        let s = Style { material: m, accent: 0x9050F0u32 }
+        assert(m.index() == i && s.resolved() == s.with_material(m))
+        s.blur = 0.0
+        s.tint = 0.0
+        assert(s.resolved() == s)
+        s.blur = 120.0
+        s.tint = -0.25
+        assert(s.resolved().blur == 28.0 && s.resolved().tint == 0.0)
+        let next = s.with_material(.Regular)
+        assert(next.blur == 9.0 && next.tint == 0.2 && next.accent == s.accent)
+    }
+    assert(Material.at(99u32) is .Clear)
+}
+
+test "photo brightness selects one foreground and overrides the appearance at both extremes" {
+    let s = Style {}
+    for dark in [false, true] {
+        let light = s.glass(Backdrop { dark, luma: 0.86 })
+        let deep = s.glass(Backdrop { dark, luma: 0.16 })
+        assert(light.dark_ink && !deep.dark_ink && light.red == 1.0 && deep.red < 0.1)
+        assert(light.amount == 0.05 && deep.amount == 0.05)
+        assert(s.glass(Backdrop { dark }).dark_ink == !dark)
+        let flat = s.glass(Backdrop { dark, luma: if dark { 1.0 } else { 0.0 }, opaque: true })
+        assert(flat.dark_ink == !dark && flat.amount == 1.0 && flat.blur == 0.0 && flat.refraction == 0.0)
+    }
+    assert(s.glass(Backdrop { luma: 0.48 }).dark_ink)
+    assert(!s.glass(Backdrop { luma: 0.48, dark: true }).dark_ink)
+}
+
+test "tinted polarity follows the accent and the opaque fallback removes it" {
+    let s = Style { material: .Tinted, accent: 0x0000FFu32, tint: 1.0 }
+    let g = s.glass(Backdrop { luma: 0.95 })
+    assert(g.blue == 1.0 && g.red == 0.0 && !g.dark_ink && g.blur == 4.0)
+    let flat = s.glass(Backdrop { opaque: true })
+    assert(flat.red == 1.0 && flat.green == 1.0 && flat.blue == 1.0 && flat.dark_ink)
+}
+
 test "each origin emerges from its edge and mirrors leading in RTL" {
     for k in 0..6u32 {
         let s = Center {}
@@ -146,7 +188,7 @@ test "bad numeric inputs are clamped, nonpositive layouts suspend and reduced mo
     let s = Center {}
     s.configure(Style { liquid: std.f32.NAN, inset: 999.0, refraction: -2.0, blur: std.f32.INFINITY, shape: .Rounded, duration_ms: 0.0 })
     assert(s.show(note(4u32)))
-    assert(s.style.liquid == 0.86 && s.style.inset == 80.0 && s.style.refraction == 0.0 && s.style.blur == 12.0)
+    assert(s.style.liquid == 0.86 && s.style.inset == 80.0 && s.style.refraction == 0.0 && s.style.blur == Material.Clear.blur())
     s.advance(View { width: 0.0, height: std.f32.NAN }, 100.0)
     assert(s.cards[0].pose.opacity == 0.0)
     let v = View { width: 280.0, height: 310.0, reduced: true, scale: 1.55 }

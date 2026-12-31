@@ -19,7 +19,7 @@ function mountCenter(root, center, host) {
   const contrast = matchMedia("(prefers-contrast: more)");
   const nodes = new Map(), live = root.querySelector("#live"), bridge = root.querySelector("#bridge");
   const controller = new AbortController(), signal = controller.signal;
-  const canvas = canvasGlass();
+  const canvas = canvasGlass(), meter=photoMeter();
   let frame, style, pointer, speed=1, raf=0, timer=0, last=0, hovered=false, focused=false, editing=false;
   let lastNotice="", lastKey, focusBack;
   const update = () => { if (!raf && !document.hidden) raf = requestAnimationFrame(draw) };
@@ -137,6 +137,9 @@ function mountCenter(root, center, host) {
   function setText(el, str) { if (el.textContent!==str) el.textContent=str }
   function paint(n, p, view) {
     const {el, ink, label, dismiss, action} = n;
+    const opaque=flat.matches || contrast.matches;
+    const glass=center.glass(opaque?-1:meter(view,p),host.dark(),opaque);
+    el.toggleAttribute("data-light-ink",!glass[3]);
     const interactive=p.interactive || p.held;
     if (!interactive && !p.held && p.closing) returnFocus(el);
     el.inert=!interactive;
@@ -146,6 +149,7 @@ function mountCenter(root, center, host) {
     el.style.width=p.w+"px"; el.style.height=p.h+"px"; el.style.borderRadius=p.radius+"px";
     el.style.fontSize=15*view.scale+"px";
     el.style.setProperty("--action-size",Math.min(p.h-16,44)+"px");
+    el.style.setProperty("--action-radius",Math.max(5,p.radius-(p.h-Math.min(p.h-16,44))/2)+"px");
 
     ink.style.opacity=p.ink;
     glyph(n.glyph,p.kind,p.spin,p.mix);
@@ -177,7 +181,11 @@ function mountCenter(root, center, host) {
       const next=n.surface.cloneNode(false);
       n.surface.replaceWith(next); n.surface=next;
     }
-    try { engine.draw(n.surface,p,view,style,devicePixelRatio,host.dark(),flat.matches||contrast.matches) }
+    // Keep animation affordable on software-only high-DPI displays. The
+    // settled frame redraws at full resolution. Text always stays native.
+    const moving=frame.moving || frame.held;
+    const ratio=engine===canvas && moving ? Math.min(devicePixelRatio,frame.cards.length>1?1:1.25) : devicePixelRatio;
+    try { engine.draw(n.surface,p,view,glass,ratio,opaque) }
     catch (error) { if (engine===canvas) throw error; host.fallback() }
   }
   function draw(now) {

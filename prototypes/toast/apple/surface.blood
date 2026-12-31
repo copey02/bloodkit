@@ -81,24 +81,46 @@ pub fn CanvasScope.glass_notices<Msg>(mut cv: CanvasScope<Msg>, center: toast.Ce
     }
 }
 
-priv fn ui_notice_surface(mut ctx: RenderContext, r: Rect, part: GlassNotice, light: bool) {
+/// Use this canvas's own image mapping, including its safe-area bleed,
+/// crop and RTL transform. The meter is absent until the photo is decoded.
+priv fn ui_notice_luma(ctx: RenderContext, win: u64, layer: u32, first: u64, r: Rect) -> f32 needs { BkHost } {
+    if win == 0u64 { return -1.0 }
+    let b = ctx_to_px(ctx, r)
+    let l = clamp_l(layer)
+    for i in first..ctx.card_layers[l].len() {
+        let card = ctx.card_layers[l][i]
+        let rect = card.rect
+        let tex = card.params2.z.to_u32()
+        if tex == 0u32 || rect.z <= 0.0 || rect.w <= 0.0 { continue }
+        let uv = card.uv_rect
+        let dx = (uv.z - uv.x) / rect.z
+        let dy = (uv.w - uv.y) / rect.w
+        let u = uv.x + (b.x + b.z * 0.5 - rect.x) * dx
+        let v = uv.y + (b.y + b.w * 0.5 - rect.y) * dy
+        return BkHost.toast_luma(win, tex, u, v, b.z * dx, b.w * dy)
+    }
+    -1.0
+}
+
+priv fn ui_notice_surface(mut ctx: RenderContext, r: Rect, part: GlassNotice, g: toast.Glass, flat: bool) {
     let p = part.card.pose
-    let s = part.style
-    let flat = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
     if !flat {
         ctx.needs_blur_pyramid = true
-        ctx.max_blur_mip = std.num.max(ctx.max_blur_mip, 5u32)
+        let sigma = g.blur * ctx.scale
+        let levels = if sigma <= 1.7 { 1u32 } else if sigma <= 7.8 { 2u32 }
+            else if sigma <= 17.1 { 3u32 } else if sigma <= 35.0 { 4u32 } else { 5u32 }
+        ctx.max_blur_mip = std.num.max(ctx.max_blur_mip, levels)
     }
     let rect = Rect.new(r.x - 42.0, r.y + r.h * 0.5 - 88.0, r.w + 84.0, 176.0)
     let inst = UIInstance {
         rect: ctx_to_px(ctx, rect), clip_rect: ctx_clip_px(ctx),
-        fill_color: color_to_vec4(Color.white(s.tint)), fill_color_bottom: no_grad(),
+        fill_color: Vec4 { x: g.red, y: g.green, z: g.blue, w: g.amount }, fill_color_bottom: no_grad(),
         border_color: color_to_vec4(ctx.palette.canvas_bg),
         params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_LIQUID_GLASS, w: p.opacity },
-        params1: Vec4 { x: 0.0, y: if ctx_is_rtl(ctx) { -1.0 } else { 1.0 }, z: if flat { 1.0 } else { 0.0 }, w: ctx.scale },
+        params1: Vec4 { x: g.saturation, y: if ctx_is_rtl(ctx) { -1.0 } else { 1.0 }, z: if flat { 1.0 } else { 0.0 }, w: ctx.scale },
         params2: Vec4 { x: p.w * 0.5, y: p.h * 0.5, z: p.radius, w: p.tension },
         params3: Vec4 { x: p.bead_x - p.x, y: p.bead_y - p.y, z: p.bead_r, w: 0.0 },
-        params4: Vec4 { x: 1.0, y: s.refraction, z: s.blur, w: if light { 0.0 } else { 1.0 } },
+        params4: Vec4 { x: 1.0, y: g.refraction, z: g.blur, w: if g.dark_ink { 1.0 } else { 0.0 } },
         xform: id_xform(),
     }
     ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
@@ -123,9 +145,9 @@ priv fn ui_notice_title(mut ctx: RenderContext, part: GlassNotice, r: Rect, ligh
             .Info => ctx_add_symbol(mut ctx, layer, "info.circle", x, y, icon, 510u32, fg, VIBRANCY_NONE),
             .Loading => ctx_add_symbol_rot(mut ctx, layer, "circle.dotted", x, y, icon, 620u32, fg, VIBRANCY_NONE, p.spin * 6.2831853),
             _ => {
-                let hue = if kind is .Success { part.style.accent } else if light { 0xD2342Fu32 } else { 0xFC6B63u32 }
+                let hue = if kind is .Success { part.style.accent } else if light { 0xD2342Fu32 } else { 0xD63632u32 }
                 let dot = Rect.new(x - icon * 0.5, y - icon * 0.5, icon, icon)
-                ctx_add_rect(mut ctx, layer, dot, Color.hex(hue, alpha), icon * 0.5, 0.0, Color.clear())
+                ctx_add_rect(mut ctx, layer, dot, Color.hex(hue, alpha), icon * 0.5, 0.65, color_with_alpha(ink, alpha * 0.32))
                 let mark = if kind is .Success { "checkmark" } else { "exclamationmark" }
                 let dark_mark = color_relative_luminance(Color.hex(hue, 1.0)) > 0.30
                 let mark_ink = if dark_mark { Color.black(alpha) } else { Color.white(alpha) }
@@ -148,17 +170,22 @@ priv fn ui_notice_title(mut ctx: RenderContext, part: GlassNotice, r: Rect, ligh
     }
 }
 
-priv fn ui_draw_notice(mut rt: UiWindowRuntime, mut ctx: RenderContext, cr: Rect, part: GlassNotice) needs { BkHost } {
+priv fn ui_draw_notice(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, source: u32, first: u64,
+    cr: Rect, part: GlassNotice) needs { BkHost } {
     if part.active { rt.motion.moves = true }
     let p = part.card.pose
     if p.opacity < 0.001 { return }
     let y = cr.y + p.y
     let r = Rect.new(cr.x + p.x - p.w * 0.5, y - p.h * 0.5, p.w, p.h)
     let layer = LAYER_GLASS_CHROME
-    let light = if part.appearance == 0u64 { ctx.is_light_mode } else { part.appearance == 1u64 }
-    let ink = if light { Color.hex(0x15161Bu32, 1.0) } else { Color.hex(0xFAFAFFu32, 1.0) }
+    let dark = if part.appearance == 0u64 { !ctx.is_light_mode } else { part.appearance == 2u64 }
+    let flat = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let luma = if flat { -1.0f32 } else { ui_notice_luma(ctx, win, source, first, r) }
+    let g = part.style.glass(toast.Backdrop { luma, dark, opaque: flat })
+    let light = g.dark_ink
+    let ink = if light { Color.hex(0x101217u32, 1.0) } else { Color.white(1.0) }
     ctx_push_decorative(mut ctx)
-    ui_notice_surface(mut ctx, r, part, light)
+    ui_notice_surface(mut ctx, r, part, g, flat)
     if p.ink > 0.005 {
         ctx_push_clip(mut ctx, r)
         ui_notice_title(mut ctx, part, r, light, ink, true)
@@ -173,8 +200,9 @@ priv fn ui_draw_notice(mut rt: UiWindowRuntime, mut ctx: RenderContext, cr: Rect
             let h = fmin_f32(44.0, r.h - 16.0) * if pressed { 0.96f32 } else { 1.0f32 }
             let x = rect_right(r) - 8.0 - p.action * 0.5
             let b = Rect.new(x - width * 0.5, y - h * 0.5, width, h)
-            let text = if light { Color.white(alpha) } else { Color.hex(0x15161Bu32, alpha) }
-            ctx_add_rect(mut ctx, layer, b, color_with_alpha(ink, alpha), h * 0.5, 0.0, Color.clear())
+            let text = if light { Color.white(alpha) } else { Color.hex(0x101217u32, alpha) }
+            let radius = fclamp_f32(p.radius - (r.h - h) * 0.5, 5.0, h * 0.5)
+            ctx_add_rect(mut ctx, layer, b, color_with_alpha(ink, alpha), radius, 0.0, Color.clear())
             let w = fmin_f32(m.w + 1.0, width - 10.0)
             if p.mix == 1.0 || m.w <= w {
                 let _ = ctx_add_text_truncated(mut ctx, layer, label, x - w * 0.5, y - m.h * 0.5, w, size, 600u32, false, text, VIBRANCY_NONE)

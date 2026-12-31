@@ -23,10 +23,12 @@ const idle=page=>page.waitForFunction(()=>!control.frame.held&&!control.frame.mo
 const wait=async(page,title)=>page.waitForFunction(s=>control.frame.cards.some(c=>c.interactive && c.mix===1 && c.title===s),title);
 const near=(n,v)=>assert.ok(Math.abs(n-v)<.1,n+" != "+v);
 async function desktop(browser,gpu){
-  const {page:p,close}=await open(browser,gpu,{colorScheme:gpu?"light":"dark",deviceScaleFactor:gpu?2:1});
+  const {page:p,close}=await open(browser,gpu,{colorScheme:gpu?"light":"dark",deviceScaleFactor:2});
   const press=k=>p.keyboard.press(k), mouse=p.mouse, action=p.locator(".action:visible").last();
   const $=id=>p.locator("#"+id);
   const saved=(await frame(p)).cards.at(-1);
+  const density=()=>p.locator(".toast[data-ready] canvas").last().evaluate(c=>c.width/c.clientWidth);
+  near(await density(),2);
   assert.ok(saved.w>220 && saved.action==="Undo" && saved.radius===saved.h/2);
   assert.equal(await $("live").textContent(),"Saved to Library");
   await action.click();
@@ -69,12 +71,23 @@ async function desktop(browser,gpu){
   await mouse.move(saved.x+32,saved.y+4);
   await p.waitForFunction(()=>control.frame.held && control.frame.cards.at(-1).br>0);
   near((await frame(p)).cards.at(-1).x,saved.x+32);
+  near(await density(),gpu?2:1.25);
   await p.waitForTimeout(130);
   await mouse.up(); await idle(p);
+  near(await density(),2);
   near((await frame(p)).cards.at(-1).x,saved.x);
   await mouse.down(); await mouse.move(saved.x+133,saved.y); await mouse.up();
   await p.waitForFunction(()=>control.frame.cards.length===0);
   await $("tune").click(); await wait(p,"Saved to Library");
+  for (const [name,blur,tint] of [["Regular","9","0.2"],["Tinted","4","0.28"],["Clear","1.5","0.05"]]) {
+    await p.getByRole("radio",{name,exact:true}).check();
+    assert.equal(await $("blur").inputValue(),blur);
+    assert.equal(await $("tint").inputValue(),tint);
+    assert.ok((await $("code").inputValue()).includes("material: ."+name));
+  }
+  await $("tint").fill("0");
+  await $("blur").fill("0");
+  assert.match(await $("code").inputValue(),/tint: 0\.0, blur: 0\.0/);
   await $("shape").selectOption({index:1});
   for (let i=0;i<6;i++) {
     await $("origin"+i).check();
@@ -112,6 +125,87 @@ async function desktop(browser,gpu){
   console.log((gpu?"WebGPU":"Canvas")+" desktop, gestures, stack, retry, style copy and photo replacement passed");
 }
 
+// Read the composited glass with the label hidden. Reading the WebGPU
+// canvas itself after presentation can return an empty swap-chain image.
+async function optics(browser,gpu) {
+  const {page:p,close}=await open(browser,gpu,{colorScheme:"light",reducedMotion:"reduce"});
+  const toast=p.locator(".toast[data-ready]");
+  const settle=()=>p.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+  await p.addStyleTag({content:".toast .ink{visibility:hidden}"});
+  await p.evaluate(()=>play(0,true));
+  const label=async()=>{
+    await settle();
+    const box=await toast.boundingBox();
+    const clip={x:Math.round(box.x),y:Math.round(box.y),width:Math.round(box.width),height:Math.round(box.height)};
+    const png=await p.screenshot({clip});
+    return toast.evaluate(async(el,data)=>{
+      const image=new Image();
+      image.src="data:image/png;base64,"+data;
+      await image.decode();
+      const canvas=document.createElement("canvas"),w=canvas.width=image.width,h=canvas.height=image.height;
+      const g=canvas.getContext("2d");
+      g.drawImage(image,0,0);
+      const bytes=g.getImageData(0,0,w,h).data;
+      const rgb=s=>getComputedStyle(el.querySelector(s)).color.match(/\d+/g).map(Number);
+      const luminance=([r,g,b])=>{
+        const linear=x=>x<=.04045?x/12.92:((x+.055)/1.055)**2.4;
+        return .2126*linear(r/255)+.7152*linear(g/255)+.0722*linear(b/255);
+      };
+      const ratio=(a,b)=>(Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+      const ink=luminance(rgb(".label")),action=luminance(rgb(".action"));
+      let minimum=ratio(ink,action);
+      const band=[],rim=[];
+      for(let x=50;x<w-88;x++) {
+        for(let y=(h>>1)-7;y<=(h>>1)+7;y++) {
+          const index=(y*w+x)*4, colors=bytes.subarray(index,index+3);
+          minimum=Math.min(minimum,ratio(ink,luminance(colors)));
+          band.push(...colors);
+        }
+        for(let y=1;y<7;y++) rim.push(bytes[(y*w+x)*4]);
+      }
+      return {minimum,white:ink>.9,band,rim};
+    },png.toString("base64"));
+  };
+  const captures={};
+  for (const [name,origin,white] of [["sea",4,true],["sky",2,false],["stripes",4],["bright",4,false],["dark",4,true]]) {
+    await p.evaluate(async([name,origin])=>{
+      style.origin=origin; sync("origin");
+      if (["sea","sky"].includes(name)) return;
+      const c=document.createElement("canvas"),g=c.getContext("2d");
+      c.width=art.clientWidth; c.height=art.clientHeight;
+      if(name==="stripes") {
+        for(let y=0;y<c.height;y+=7) {
+          g.fillStyle=y%14?"#fff":"#000";
+          g.fillRect(0,y,c.width,7);
+        }
+      } else {
+        g.fillStyle=name==="bright"?"#ffffff":"#050508";
+        g.fillRect(0,0,c.width,c.height);
+      }
+      await showPhoto(await new Promise(resolve=>c.toBlob(resolve)));
+    },[name,origin]);
+    if (gpu) await p.waitForSelector("[data-gpu] canvas");
+    const sample=captures[name]=await label();
+    assert.equal(await toast.locator("canvas").evaluate(c=>!!c.getContext("2d")),!gpu);
+    assert.ok(sample.minimum>=4.5,name+" contrast "+sample.minimum);
+    if(white!==undefined) assert.equal(sample.white,white,name+" polarity");
+    if(name==="stripes"){
+      await p.evaluate(()=>{style.refraction=0; sync("refraction")});
+      const noLens=await label();
+      assert.ok(sample.band.every((v,i)=>v===noLens.band[i]),"refraction moved the flat face");
+      assert.ok(sample.rim.some((c,i)=>Math.abs(c-noLens.rim[i])>32));
+      await p.evaluate(()=>{style.refraction=.9; sync("refraction")});
+    }
+  }
+  await p.emulateMedia({contrast:"more"});
+  const flat=await label();
+  assert.ok(flat.band.every(c=>c===255) && !flat.white && flat.minimum>17);
+  await close();
+  console.log(gpu?"WebGPU":"Canvas","minimum label contrast",
+    Object.entries(captures).map(([name,c])=>name+" "+c.minimum.toFixed(2)).join(", "));
+  return captures;
+}
+
 async function phone(browser){
   const {page:p,close}=await open(browser,false,{viewport:{width:320,height:532},reducedMotion:"reduce",isMobile:true,hasTouch:true},"?v=4");
   await p.waitForFunction(()=>control.frame.count===3);
@@ -135,6 +229,15 @@ async function phone(browser){
 }
 (async()=>{
   const browser=await chromium.launch({headless:true,channel:"chrome"});
-  try { await Promise.all([desktop(browser,false),desktop(browser,true),phone(browser)]) }
+  try {
+    await Promise.all([desktop(browser,false),desktop(browser,true),phone(browser)]);
+    const cpu=await optics(browser,false), gpu=await optics(browser,true);
+    for(const name of Object.keys(cpu)){
+      const a=cpu[name],b=gpu[name];
+      assert.equal(a.white,b.white);
+      const delta=a.band.reduce((sum,v,i)=>sum+Math.abs(v-b.band[i]),0)/a.band.length;
+      assert.ok(delta<3,name+" mean channel error "+delta);
+    }
+  }
   finally { await browser.close() }
 })().catch(e=>{ console.error(e); process.exitCode=1 });

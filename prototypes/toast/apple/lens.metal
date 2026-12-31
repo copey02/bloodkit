@@ -1,56 +1,54 @@
-// Coordinates in points relative to the body centre. Blend the SDF gradients
-// along with the distances to carry the specular highlight across the neck.
-static float3 toastSurface(float2 p, float4 body, float4 bead) {
-    float2 q = abs(p) - body.xy + body.z;
-    float2 edge = max(q, float2(0.0));
-    float len = length(edge);
-    float sd = len + min(0.0, max(q.x, q.y)) - body.z;
-    float2 normal = sign(p) * (len > 0.001 ? edge / len :
-        (q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0)));
-    if (bead.z < 0.05) return float3(sd, normal);
-    float2 tail = p - bead.xy;
-    float l = length(tail);
-    float k = min(bead.z * 1.8, 8.0 + body.w * 13.0);
-    float weight = saturate(0.5 + 0.5 * (sd - l + bead.z) / k);
-    float2 dir = mix(normal, tail / max(l, 0.001), weight);
-    return float3(mix(sd, l - bead.z, weight) - k * weight * (1.0 - weight), dir / max(length(dir), 0.01));
+// The scene and its prefiltered pyramid are already bound by BloodKit.
+// Level zero of the pyramid has a ~1.7 px footprint, so fade back to the
+// original scene at the bevel and whenever the requested blur is smaller.
+static float3 lensBackdrop(UIVertexOut in, texture2d<float> scene, texture2d<float> pyramid,
+                           float2 n, float4 ray) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float2 stepUV = n * in.params1.w * in.invRes;
+    float2 lo = in.invRes * 0.5, hi = max(lo, in.uvScale - lo);
+    float2 uv = clamp(in.sampleUV - stepUV * ray.x, lo, hi);
+    float sigma = in.params4.z * in.params1.w * (1.0 - ray.w);
+    float4 value;
+    if (sigma < 1.7) {
+        value = scene.sample(s, uv, level(0.0));
+        if (sigma > 0.001) value = mix(value, pyramid.sample(s, uv, level(0.0)), sigma / 1.7);
+    } else {
+        float lod = sigma < 7.8 ? (sigma - 1.7) / 6.1 :
+            sigma < 17.1 ? 1.0 + (sigma - 7.8) / 9.3 :
+            sigma < 35.0 ? 2.0 + (sigma - 17.1) / 17.9 : 3.0 + saturate((sigma - 35.0) / 35.0);
+        value = pyramid.sample(s, uv, level(lod));
+    }
+    float3 rgb = value.rgb + in.borderColor.rgb * saturate(1.0 - value.a);
+    if (ray.y > 0.005) {
+        float2 split = stepUV * ray.y;
+        float4 red = scene.sample(s, clamp(uv + split, lo, hi), level(0.0));
+        float4 blue = scene.sample(s, clamp(uv - split, lo, hi), level(0.0));
+        float sharp = saturate(1.0 - sigma / 4.0);
+        rgb.r = mix(rgb.r, red.r + in.borderColor.r * (1.0 - red.a), sharp);
+        rgb.b = mix(rgb.b, blue.b + in.borderColor.b * (1.0 - blue.a), sharp);
+    }
+    return rgb;
 }
 
-static float4 toastPixel(UIVertexOut in, texture2d<float> pyramid) {
-    float scale = in.params1.w, dark = in.params4.w, pull = in.params2.w;
+static float4 toastPixel(UIVertexOut in, texture2d<float> scene, texture2d<float> pyramid) {
     float2 flip = float2(in.params1.y, 1.0);
-    float2 p = in.localPos * flip / scale;
-    float3 q = toastSurface(p, in.params2, in.params3);
-    float2 n = q.yz;
-    float d = max(0.0, -q.x);
-    float alpha = saturate(0.5 - q.x * scale);
-    float shadowDist = max(0.0, q.x - n.y * (4.0 + 2.0 * pull));
-    float a = (0.16 * exp(-shadowDist * 0.12) + 0.12 * exp(-abs(q.x) * 0.56)) * (1.0 - smoothstep(23.0, 32.0, q.x));
-    float4 shadow = float4(0.018, 0.036, 0.085, 1.0) * a;
-    float4 result = shadow;
+    float pixel = 1.0 / in.params1.w;
+    float2 p = in.localPos * flip * pixel;
+    float3 q = lensSurface(p, in.params2, in.params3);
+    float alpha = saturate(0.5 - q.x / pixel);
+    float4 result = lensShadow(q, in.params2.w);
     if (alpha > 0.0) {
-        float3 face = mix(float3(1.0), float3(0.052, 0.062, 0.082), dark);
-        float3 color;
+        float3 rgb = in.fillColor.rgb;
         if (in.params1.z > 0.5) {
-            color = mix(face, 1.0 - face, saturate(0.5 + (q.x + 1.5) * scale));
+            rgb = mix(rgb, 1.0 - rgb, saturate(0.5 + (q.x + 1.5) / pixel));
         } else {
-            float rim = 1.0 - smoothstep(0.0, min(13.0, in.params2.y * 0.55), d);
-            float2 bend = (n * rim * (9.5 + 7.0 * pull) + p * (0.075 + 0.06 * pull)) * in.params4.y;
-            float2 uv = in.sampleUV - bend * flip * scale * in.invRes;
-            float sigma = max(0.45, in.params4.z * (1.0 - 0.86 * rim));
-            float3 frost = frostedBackdrop(pyramid, uv, float2(0.0005), max(in.uvScale - 0.0005, float2(0.002)),
-                in.invRes, sigma * scale, 1.48, in.borderColor.rgb);
-            float tint = clamp(0.44 + 0.51 * in.fillColor.a - rim * 0.40 - pull * 0.075, 0.05, 0.98);
-            color = mix(frost, face, tint);
-            float light = powr(abs(dot(n, normalize(float2(0.44, 0.898)))), 3.0);
-            float edge = saturate(0.5 + (q.x + max(0.75, 1.0 / scale)) * scale);
-            float glint = edge * (0.24 + 0.73 * light) + rim * rim * (0.08 + 0.20 * pull) * light;
-            float caustic = exp(-abs(d - 3.2 - pull * 2.0) * 0.73) * (0.09 + 0.18 * pull) * light;
-            color *= 1.0 - 0.12 * exp(-abs(d - 1.65) * 1.18);
-            color = mix(color, float3(1.0), saturate(glint + caustic));
+            float4 optics = float4(in.params4.y, in.params1.x, in.params4.zw);
+            float4 ray = lensRay(max(0.0, -q.x), in.params2, optics.x);
+            float3 raw = lensBackdrop(in, scene, pyramid, q.yz * flip, ray);
+            rgb = lensFinish(raw, p, q, ray, in.params2, optics, in.fillColor, pixel);
         }
-        result = mix(shadow, float4(saturate(color), 1.0), alpha);
+        result = mix(result, float4(rgb, 1.0), alpha);
     }
-    // The BloodKit pass expects straight alpha. WebGPU uses premultiplied.
+    // This pass consumes straight alpha. WebGPU consumes premultiplied.
     return float4(result.rgb / max(0.0001, result.a), result.a * in.params0.w);
 }

@@ -13,6 +13,8 @@ The first example stays in place for inspection. Replay starts the normal lifeti
 
 **Customize toast** changes the origin, shape, stack, color and optics. The six anchors use leading and trailing so they mirror in right-to-left layouts. Try quarter speed to see the trailing bead separate from the pill. Copy style emits a Blood expression accepted by the shared center. Appearance and playback belong to the host.
 
+Try **Clear** at bottom center over the water, then move it to the top right over the sky. The label and Undo button change colors together. **Regular** softens detail and **Tinted** uses the accent. Switching materials resets the tint and blur sliders. Set both to zero to inspect the refraction alone.
+
 ## Run
 
 From the repository root, use Python 3 and Blood 0.0.25. Apple builds require Xcode and its Metal toolchain.
@@ -39,7 +41,7 @@ Add [core](core) as a workspace member and depend on `toast`. Keep a center in e
 
 ```blood
 let center = toast.Center {}
-center.configure(toast.Style { origin: .TopTrailing, shape: .Pill, stack: .Compact })
+center.configure(toast.Style { material: .Clear, origin: .TopTrailing, shape: .Pill, stack: .Compact })
 let _ = center.show(toast.Notice { id: 7u32, title: "Sending photo…", kind: .Loading })
 // On completion
 let _ = center.show(toast.Notice { id: 7u32, title: "Photo sent", kind: .Success, action: "Undo" })
@@ -65,7 +67,9 @@ The [photo example](example/src/demo.blood) owns retry, undo and the simulated d
 
 ## Rendering
 
-[Metal](apple/lens.metal) and [WebGPU](web/glass.wgsl) blend the signed distances and normals of a rounded body and trailing bead. The surface bends a blurred sample of the photo, with a moving highlight at the join. [Canvas](web/canvas.js) computes the same surface on the CPU using two cached blur levels. The native host uses AppKit and UIKit for its window, toolbar, settings and input, with native text shaping and accessible canvas regions. Web controls and labels stay in the DOM.
+[Metal](apple/lens.metal) and [WebGPU](web/glass.wgsl) compile the [same optics](glass/optics.wgsl). Refraction and color separation stay near the bevel. [Canvas](web/canvas.js) implements the equations in software. All three renderers use [Blood](core/src/material.blood) to choose the foreground from the photograph behind each toast. See the [material notes](GLASS.md) for the presets, math, contrast checks and sources.
+
+The native host uses AppKit and UIKit for its window, toolbar, settings and input, with native text shaping and accessible canvas regions. Web controls and labels stay in the DOM. The web renderer samples the current photo. A host with scrolling or video content would need to supply an updated backdrop.
 
 The Apple build stages a generated app under `build/toast/native`. It applies the canvas and shader hooks only to that copy of BloodKit. The stock library and installed templates stay unchanged.
 
@@ -100,4 +104,6 @@ blood test relay
 ./bin/bk build ios --device --resource "$PWD/Headlands.jpg"
 ```
 
-The test target runs the portable tests, compiles both offline previews, exercises the Wasm interface, compares the stock and glass callbacks in headless scenes and compiles a style copied from Wasm. The native capture scenes include `top`, `dark`, `rounded`, `stack`, `fan`, `loading`, `sent`, `error` and `settings`.
+The test target runs the portable tests, compiles both offline previews, exercises the Wasm interface, compares the stock and glass callbacks in headless scenes and compiles a style copied from Wasm. The Chrome suite also reads pixels from the sky, sea, bright, dark and striped backgrounds in both renderers. It checks foreground contrast and verifies that refraction affects the rim while leaving the label band still.
+
+Native capture scenes include `top`, `dark`, `regular`, `tinted`, `rounded`, `stack`, `fan`, `loading`, `sent`, `error` and `settings`.

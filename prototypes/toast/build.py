@@ -3,6 +3,7 @@
 import argparse
 from base64 import b64encode
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -13,6 +14,20 @@ ROOT = HERE.parents[1]
 OUT = ROOT / "build/toast"
 COMPOSER = HERE.parent / "composer"
 NATIVE = OUT / "native"
+OPTICS = HERE / "glass/optics.wgsl"
+
+
+def metal_optics():
+    """Share the shader math. Only unqualified float functions and locals differ in syntax."""
+    def signature(match):
+        name, args, result = match.groups()
+        params = ", ".join(" ".join(reversed(arg.strip().split(":"))) for arg in args.split(","))
+        return f"static {result} {name}({params}) {{"
+
+    source = re.sub(r"^fn (\w+)\(([^)]*)\) -> (\w+) \{", signature, OPTICS.read_text(), flags=re.M)
+    source = re.sub(r"\bvec([234])f\b", r"float\1", source)
+    source = re.sub(r"\bf32\b", "float", source)
+    return re.sub(r"\b(let|var)\b", "auto", source)
 
 
 def run(*args, cwd=HERE):
@@ -29,7 +44,7 @@ def web():
     css = "\n".join(path.read_text() for path in
                     (COMPOSER / "web/picker.css", harness / "style.css", src / "toast.css", src / "style.css"))
     scripts = ["bridge.js", "glass.js", "canvas.js", "toast.js", "demo.js"]
-    html = html.replace("/*STYLE*/", css).replace("/*SHADER*/", (src / "glass.wgsl").read_text())
+    html = html.replace("/*STYLE*/", css).replace("/*SHADER*/", OPTICS.read_text() + (src / "glass.wgsl").read_text())
     html = html.replace("/*SCRIPT*/", (harness / "icons.js").read_text() + "\n" + "\n".join((src / file).read_text() for file in scripts))
     for key, path in [("WASMBASE64", wasm), ("ARTWORK", COMPOSER / "Headlands.jpg")]:
         html = html.replace(key, b64encode(path.read_bytes()).decode("ascii"))
@@ -58,11 +73,36 @@ def compat():
     (folder / "glass/src/copied.blood").write_text(
         'namespace glass\ntest "paste Blood style from the interactive preview" {\n'
         + '    let style = ' + literal + '\n'
+        + '    assert(style.material is .Regular && style.tint == 0.2)\n'
         + '    assert(style.origin is .TopTrailing && style.liquid == 0.425 && style.blur == 7.5)\n}\n')
     run("blood", "pkg", "lock", cwd=folder)
     run("blood", "check", "--all-errors", cwd=folder)
     run("blood", "lint", cwd=folder)
     run("blood", "test", "glass", cwd=folder)
+
+
+def photo_meter(kit, src):
+    """Reuse the native decoder and its cache, with a 16 KiB meter per photo."""
+    textures = kit / "mac/metal/09_textures.inc"
+    marker = "static uint64_t bk_metal_texture_byte_size("
+    replace(textures, marker, (src / "meter.inc").read_text() + "\n" + marker)
+    marker = "id<MTLTexture> tex = bk_metal_upload_rgba_texture(dev, rgba, w, h);"
+    replace(textures, marker, marker + "\n    bk_toast_meter(tex, rgba, w, h);")
+    args = "uint32_t tex_id, float u, float v, float du, float dv)"
+    signature = "float bk_toast_luma(uint64_t handle, " + args
+    marker = "uint32_t bk_metal_texture_load_file("
+    replace(kit / "mac/bloodkit_internal.h", marker,
+            "float bk_metal_toast_luma(BkMetalEngine *eng, " + args + ";\n" + marker)
+    marker = "uint32_t bk_texture_load_file("
+    replace(kit / "mac/bloodkit_abi.h", marker, signature + ";\n" + marker)
+    for host in ("mac/appkit/rendering.inc", "ios/private/23_window_events_and_rendering.inc"):
+        replace(kit / host, marker, signature + " {\n"
+                "    BkWindowSlot *slot = bk_slot_get(handle);\n"
+                "    return slot ? bk_metal_toast_luma(slot->metal, tex_id, u, v, du, dv) : -1.0f;\n"
+                "}\n\n" + marker)
+    marker = "pub extern service BkHost {"
+    replace(kit / "src/ffi.blood", marker, marker +
+            '\n    fn toast_luma(handle: u64, tex_id: u32, u: f32, v: f32, du: f32, dv: f32) -> f32 = "bk_toast_luma"')
 
 
 def apple():
@@ -99,14 +139,17 @@ def apple():
             'cp "$BIN_PATH" "$MACOS_DIR/$EXECUTABLE"\ncp ' + shlex.quote(str(NATIVE / 'Headlands.jpg')) + ' "$RES_DIR/"')
 
     # Keep optics, text and accessible hit regions in the same canvas plan.
+    photo_meter(kit, src)
     for name in ("ui_plan", "ui_builders"):
         replace(kit / f"src/{name}.blood", "    pub regions: Vec<UiCanvasRegion> = Vec.new()",
                 "    pub regions: Vec<UiCanvasRegion> = Vec.new()\n    pub notices: Vec<GlassNotice> = Vec.new()")
     replace(kit / "src/ui_canvas.blood", "    c.regions = std.mem.take(mut cv.regions)",
             "    c.regions = std.mem.take(mut cv.regions)\n    c.notices = std.mem.take(mut cv.notices)")
     canvas = kit / "src/ui_runtime_canvas.blood"
+    marker = "    if quiet { ctx_push_decorative(mut ctx) }"
+    replace(canvas, marker, "    let first_image = ctx.card_layers[clamp_l(layer)].len()\n" + marker)
     replace(canvas, "    if quiet { ctx_pop_decorative(mut ctx) }",
-            "    for part in c.notices.view_of() { ui_draw_notice(mut rt, mut ctx, cr, part) }\n"
+            "    for part in c.notices.view_of() { ui_draw_notice(mut rt, mut ctx, win, layer, first_image, cr, part) }\n"
             "    if quiet { ctx_pop_decorative(mut ctx) }")
 
     replace(canvas, "ui_canvas_region(mut rt, mut ctx, layer, cr, part)",
@@ -138,9 +181,9 @@ def apple():
 
     shader = kit / "shaders/liquid_glass.metal"
     replace(shader, "fragment float4 uiSurfaceFragment(",
-            (src / "lens.metal").read_text() + "\nfragment float4 uiSurfaceFragment(")
+            metal_optics() + (src / "lens.metal").read_text() + "\nfragment float4 uiSurfaceFragment(")
     replace(shader, "        // Frosted: a blur",
-            "        if (in.params4.x == 1.0) return toastPixel(in, glassMipTex);\n\n        // Frosted: a blur")
+            "        if (in.params4.x == 1.0) return toastPixel(in, sceneTex, glassMipTex);\n\n        // Frosted: a blur")
     run("./bin/bk", "shaders", cwd=NATIVE)
     print(NATIVE, flush=True)
 

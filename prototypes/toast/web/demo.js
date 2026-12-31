@@ -3,7 +3,8 @@ const demo=$("demo"), panel=$("panel"), art=$("art"), root=$("notices"), initial
 const picker=document.querySelector(".proto-picker"), highlight=picker.querySelector(".proto-picker-highlight");
 const tabs=[...picker.querySelectorAll(".proto-picker-item:not(.proto-picker-replay)")];
 const origins=["Top leading","Top center","Top trailing","Bottom leading","Bottom center","Bottom trailing"];
-const defaults={origin:4,shape:0,stack:0,liquid:.86,refraction:.9,tint:.64,blur:12,inset:24,gap:9,duration_ms:4800,accent:0x138755};
+const center=toastEngine(bytes)();
+const defaults={origin:4,shape:0,stack:0,liquid:.86,refraction:.9,...center.preset(0),inset:24,gap:9,duration_ms:4800,accent:0x138755};
 const ranges=[
   ["liquid","Liquid",0,1,.01,"%"],["refraction","Refraction",0,1,.01,"%"],
   ["tint","Tint",0,1,.01,"%"],["blur","Blur",0,28,.5," pt"],
@@ -11,7 +12,6 @@ const ranges=[
 ];
 let style={...defaults}, mode=0, dark=matchMedia("(prefers-color-scheme: dark)").matches;
 let renderer, ready=false, photoURL="", revision=0, noticeTimer;
-const center=toastEngine(bytes)();
 const control=mountCenter(root,center,{
   renderer:()=>ready?renderer:null, dark:()=>dark, image:art, fallback,
   scale:()=>Math.min(1.65,Math.max(.85,parseFloat(getComputedStyle(document.documentElement).fontSize)/16))
@@ -100,6 +100,7 @@ function sync(key){
     $(name+"Value").value=value; slider.setAttribute("aria-valuetext",value);
   }
   $("location").textContent=origins[style.origin];
+  $("finish").querySelectorAll("input")[style.material].checked=true;
   $("origin"+style.origin).checked=true;
   $("shape").selectedIndex=style.shape; $("stack").selectedIndex=style.stack;
   $("accent").value="#"+style.accent.toString(16).padStart(6,"0");
@@ -112,6 +113,10 @@ function sync(key){
   if (key && (!control.frame?.count || (mode===3 && ["reset","stack"].includes(key)))) play(mode);
 }
 function controls(){
+  $("finish").onchange=e=>{
+    Object.assign(style,center.preset(Number(e.target.value)));
+    sync("material");
+  };
   origins.forEach((name,i)=>{
     const label=document.createElement("label"), radio=document.createElement("input");
     Object.assign(radio,{type:"radio",name:"origin",id:"origin"+i,value:i});

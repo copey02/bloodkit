@@ -30,10 +30,21 @@ function toastEngine(bytes) {
     }
     function op(code, value = 0) { check(); return !!api.ts_op(h, code, value) }
     return {
-      configure({origin=4, shape=0, stack=0, liquid=.86, refraction=.9, tint=.64,
-                 blur=12, inset=24, gap=9, duration_ms=4800, accent=0x138755}={}) {
+      preset(material) {
         check();
-        if (!api.ts_style(h, origin, shape, stack, liquid, refraction, tint, blur, inset, gap, duration_ms, accent))
+        api.ts_preset(material,ptr,2);
+        const [tint,blur]=new Float32Array(api.memory.buffer,ptr,2);
+        return {material,tint:Math.round(tint*1000)/1000,blur};
+      },
+      glass(luma,dark,opaque) {
+        check();
+        if (!api.ts_glass(h,luma,+dark | (+opaque << 1),ptr,8)) throw new Error("Cannot resolve glass");
+        return new Float32Array(api.memory.buffer,ptr,8).slice();
+      },
+      configure({origin=4, shape=0, stack=0, liquid=.86, refraction=.9, tint=-1,
+                 blur=-1, inset=24, gap=9, duration_ms=4800, accent=0x138755, material=0}={}) {
+        check();
+        if (!api.ts_style(h, origin, shape, stack, liquid, refraction, tint, blur, inset, gap, duration_ms, accent, material))
           throw new Error("Cannot configure toast");
       },
       show({id:key, kind=0, title, action="", duration_ms=-1, title_width=0, action_width=0}) {
