@@ -1,0 +1,53 @@
+namespace glass
+
+/// Same arguments and scoped keys as ui.kit.toast, including an optional
+/// non-Clone dismissal message. The caller still owns placement and lifetime.
+pub fn toast<Msg>(mut v: ui.View<Msg>, key: str, tone: ui.kit.FeedbackTone, message: str,
+    dismiss_label: str, theme: ui.tokens.Theme, move on_dismiss: Option<Msg>) {
+    styled_toast(mut v, key, tone, message, dismiss_label, theme, toast.Style {}, move on_dismiss)
+}
+
+/// Stock ui.View exposes a glass surface and a spring. The full interactive
+/// queue and the droplet shader live in the Metal and web hosts.
+pub fn styled_toast<Msg>(mut v: ui.View<Msg>, key: str, tone: ui.kit.FeedbackTone, message: str,
+    dismiss_label: str, theme: ui.tokens.Theme, style: toast.Style, move on_dismiss: Option<Msg>) {
+    let s = style.resolved()
+    let palette = if theme is .Dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let mark = match tone { .Info => "ⓘ", .Ok => "✓", .Warn => "△", .Danger => "!" }
+    let color = match tone {
+        .Info => palette.accent,
+        .Ok => ui.Color.srgb((s.accent >> 16).to_u8(), ((s.accent >> 8) & 255u32).to_u8(), (s.accent & 255u32).to_u8(), 1.0),
+        .Warn => ui.Color.srgb(221u8, 134u8, 20u8, 1.0),
+        .Danger => ui.Color.srgb(224u8, 68u8, 61u8, 1.0),
+    }
+    let pill = s.shape is .Pill
+    let spring = motion.Spring { duration: 0.28, bounce: 0.08 * s.liquid }
+    let body = v.style(ui.Style {
+        overlay: true, blocks_input: false, pad: ui.Insets.xy(12.0, 7.0),
+        corners: if pill { .Capsule } else { .Rounded }, radius: 15.0,
+        glass: if pill { .Pill } else { .Surface }, frost: s.blur / 28.0,
+        bg: .Some(palette.bg.with_alpha(0.44 + 0.51 * s.tint)),
+        glass_rim: .Some(ui.GlassRim { prism: 0.4 * s.refraction }),
+        shadow_blur: 10.0, shadow_dy: 4.0, shadow_alpha: 0.18,
+        enter_dy: if s.origin.index() < 3u32 { -16.0 } else { 16.0 },
+        fade_enter: true, fade_exit: true, transition: .Curve(spring),
+    })
+    let pending = move on_dismiss
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0, style: body }) { mut v =>
+        let glyph = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
+        v.text("symbol", mark, glyph)
+        v.decorative()
+        let label = v.style(ui.Style { color: .Some(palette.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+        v.text("message", message, label)
+        let action = move pending
+        pending = .None
+        if action is .Some(msg) {
+            let title = if dismiss_label == "" { "Dismiss" } else { dismiss_label }
+            let button = v.style(ui.Style {
+                bg: .Some(palette.text), color: .Some(palette.bg), pad: ui.Insets.xy(13.0, 8.0),
+                corners: .Capsule, focus_for: v.scope_id().child("dismiss"),
+            })
+            v.button_styled("dismiss", title, button, move msg)
+        }
+    }
+}

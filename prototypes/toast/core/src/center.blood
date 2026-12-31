@@ -1,0 +1,189 @@
+namespace toast
+
+/// Reuse an id to update an existing notice. A loading notice never times out.
+/// A negative duration inherits the style. Zero opts out of automatic dismissal.
+@derive(Eq)
+pub struct Notice {
+    pub id: u32
+    pub title: str
+    pub kind: Kind = .Info
+    pub action: str = ""
+    pub duration_ms: f32 = -1.0
+    /// Optional label advances measured at the standard 15 pt size.
+    pub title_width: f32 = 0.0
+    pub action_width: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct View {
+    pub width: f32
+    pub height: f32
+    pub scale: f32 = 1.0
+    pub rtl: bool = false
+    pub reduced: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Reason { Action, Timeout, Swipe, Dismiss, Replaced }
+
+@derive(Copy, Eq)
+pub struct Closed { pub id: u32, pub reason: Reason }
+
+@derive(Eq)
+pub struct Card {
+    pub notice: Notice
+    pub previous: str = ""
+    pub old_kind: Kind = .Info
+    pub pose: Pose = Pose {}
+    pub closing: bool = false
+    pub elapsed: f32 = 0.0
+    pub duration: f32 = 0.0
+    motion: Motion = Motion {}
+}
+
+/// One independent center per window. Cards paint oldest first, newest on top.
+@derive(Eq)
+pub struct Center {
+    pub style: Style = Style {}
+    pub cards: Vec<Card> = Vec.new()
+    pub paused: bool = false
+    pub expanded: bool = false
+    pub moving: bool = false
+    pub remaining_ms: f32 = 0.0
+    pub held: u32 = 0u32
+    pub view: View = View { width: 0.0, height: 0.0 }
+    gesture: Gesture = Gesture {}
+    events: Vec<Closed> = Vec.new()
+}
+
+pub fn Center.count(s: Center) -> u32 {
+    let n = 0u32
+    for card in s.cards.view_of() { if !card.closing { n += 1u32 } }
+    n
+}
+
+pub fn Center.index(s: Center, id: u32) -> u64 {
+    for i in 0..s.cards.len() { if s.cards[i].notice.id == id { return i } }
+    s.cards.len()
+}
+
+pub fn Center.front(s: Center) -> u32 {
+    let i = s.cards.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !s.cards[i].closing { return s.cards[i].notice.id }
+    }
+    0u32
+}
+
+pub fn Center.take_closed(mut s: Center) -> Vec<Closed> {
+    std.mem.take(mut s.events)
+}
+
+priv fn lifetime(n: Notice, st: Style) -> f32 {
+    if n.kind is .Loading { return 0.0 }
+    let ms = clean(n.duration_ms, -1.0)
+    if ms < 0.0 { st.duration_ms } else { std.num.min(ms, 3600000.0f32) }
+}
+
+fn Center.finish(mut s: Center, i: u64, reason: Reason) {
+    let id = s.cards[i].notice.id
+    if s.cards[i].closing { return }
+    if s.held == id { s.held = 0u32; s.gesture = Gesture {} }
+    s.cards[i].closing = true
+    s.cards[i].pose.interactive = false
+    s.moving = true
+    // Consumers may ignore events indefinitely. Never retain unbounded history.
+    if s.events.len() == 32u64 {
+        let _ = s.events.remove(0u64) ?? return
+    }
+    s.events.push(Closed { id, reason })
+    if s.count() < 2u32 { s.expanded = false }
+}
+
+pub fn Center.dismiss(mut s: Center, id: u32) -> bool {
+    let i = s.index(id)
+    if i >= s.cards.len() || s.cards[i].closing { return false }
+    s.finish(i, .Dismiss)
+    true
+}
+
+pub fn Center.action(mut s: Center, id: u32) -> bool {
+    let i = s.index(id)
+    if i >= s.cards.len() || s.cards[i].closing || s.cards[i].notice.action == "" { return false }
+    s.finish(i, .Action)
+    true
+}
+
+pub fn Center.clear(mut s: Center) {
+    for i in 0..s.cards.len() { s.finish(i, .Dismiss) }
+}
+
+fn Center.forget(mut s: Center, i: u64) {
+    let _ = s.cards.remove(i) ?? return
+}
+
+priv fn Center.limit(mut s: Center, max: u32) {
+    while s.count() > max {
+        for i in 0..s.cards.len() {
+            if !s.cards[i].closing && (s.cards[i].notice.id != s.held || max == 1u32) {
+                s.finish(i, .Replaced)
+                break
+            }
+        }
+    }
+    // Keep departing surfaces long enough for their closing spring.
+    while s.cards.len() > 6u64 {
+        for i in 0..s.cards.len() {
+            if s.cards[i].closing { s.forget(i); break }
+        }
+    }
+}
+
+pub fn Center.configure(mut s: Center, style: Style) {
+    let next = style.resolved()
+    let old = s.style
+    s.style = next
+    if next.stack != old.stack { s.expanded = false }
+    if next.stack is .Replace { s.limit(1u32) }
+    if next.origin != old.origin {
+        s.cancel()
+        for i in 0..s.cards.len() {
+            if !s.cards[i].closing { s.cards[i].motion = Motion {} }
+        }
+    }
+    for i in 0..s.cards.len() {
+        s.cards[i].duration = lifetime(s.cards[i].notice, next)
+    }
+    s.moving = true
+}
+
+/// Returns false for reserved id zero or an empty title. Updates preserve the
+/// current position and velocity, even if a swipe was interrupted.
+pub fn Center.show(mut s: Center, move n: Notice) -> bool {
+    if n.id == 0u32 || n.title == "" { return false }
+    let duration = lifetime(n, s.style.resolved())
+    let i = s.index(n.id)
+    if i < s.cards.len() {
+        if s.held == n.id { s.cancel() }
+        let c = s.cards[i].clone()
+        if c.notice.kind != n.kind || c.notice.title != n.title {
+            c.previous = c.notice.title.clone()
+            c.old_kind = c.notice.kind
+            c.motion.mix = 0.0
+        }
+        let revived = c.closing
+        c.closing = false
+        c.motion.fling = false
+        c.elapsed = 0.0
+        c.duration = duration
+        c.notice = move n
+        if revived { s.forget(i); s.cards.push(move c) }
+        else { s.cards[i] = move c }
+    } else {
+        s.cards.push(Card { notice: move n, duration })
+    }
+    s.limit(if s.style.stack is .Replace { 1u32 } else { 3u32 })
+    s.moving = true
+    true
+}

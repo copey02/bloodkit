@@ -1,0 +1,186 @@
+namespace bloodkit
+
+/// A staged canvas extension. The host provides hit regions, text shaping,
+/// accessibility and the photo. Only the translucent surface needs new Metal.
+@derive(Eq)
+pub struct GlassNotice {
+    pub card: toast.Card
+    pub style: toast.Style
+    pub scale: f32
+    pub appearance: u64
+    pub active: bool
+    pub key: str
+}
+
+@derive(Copy)
+pub enum NoticeEvent {
+    Dismiss(u32), Action(u32), Drag(u32, CanvasDrag, Rect),
+}
+
+@derive(Copy)
+pub struct NoticeEnvironment { pub scale: f32, pub over: bool, pub reduced: bool }
+
+/// Host preferences are sampled once per window, before measuring its canvas.
+pub fn App.notice_environment<Msg>(app: App<Msg>) -> NoticeEnvironment {
+    let scale = if app.is_ios() { fclamp_f32(ios_clamped_dt_scale(app.inputs.dynamic_type_scale), 0.85, 1.65) } else { 1.0 }
+    NoticeEnvironment { scale, over: app.inputs.toast_over, reduced: app.inputs.reduce_motion }
+}
+
+/// Keep a compact stack fanned while the mouse crosses the gap between
+/// notices. The gap itself has no hit target, accessibility node or action.
+fn ui_notice_over(ctx: RenderContext) -> bool {
+    if ctx.focused_id.contains("relay-toast-") { return true }
+    if !ctx.pointer_valid { return false }
+    if ctx.hovered_id.contains("relay-toast-") { return true }
+    let left = ctx.viewport.w
+    let right = 0.0f32
+    let top = ctx.viewport.h
+    let bottom = 0.0f32
+    for hit in ctx.hit_regions.view_of() {
+        if !hit.id.contains("relay-toast-") { continue }
+        left = fmin_f32(left, hit.rect.x)
+        right = fmax_f32(right, rect_right(hit.rect))
+        top = fmin_f32(top, hit.rect.y)
+        bottom = fmax_f32(bottom, rect_bottom(hit.rect))
+    }
+    right > left && bottom > top && rect_contains(Rect.new(left, top, right - left, bottom - top), ctx.pointer_pt)
+}
+
+/// The hit areas follow their lens. A drag outside a region keeps its original
+/// capture rect, so the translation is independent of the animated geometry.
+pub fn CanvasScope.glass_notices<Msg>(mut cv: CanvasScope<Msg>, center: toast.Center, appearance: u64, capture: Rect,
+    emit: (NoticeEvent) -> Msg from { emit }) {
+    for card in center.cards.view_of() {
+        let id = card.notice.id
+        let key = "relay-toast-${id}"
+        let p = card.pose
+        cv.notices.push(GlassNotice {
+            card: card.clone(), style: center.style, scale: center.view.scale,
+            appearance, active: center.moving, key: ui_pane_key(cv.pane, UI_CTRL_CANVAS, key),
+        })
+        if !p.interactive && center.held != id { continue }
+        let left = p.x - p.w * 0.5
+        let top = p.y - p.h * 0.5
+        let button = if p.action > 0.0 { p.action + 8.0 } else { 0.0f32 }
+        let width = fmax_f32(1.0, p.w - button - 48.0)
+        let label = card.notice.title
+        if center.held == 0u32 {
+            cv.tap_region("${key}-close", left, top, 48.0, p.h, "Dismiss ${label}", emit(.Dismiss(id)))
+        }
+        if center.held == 0u32 && p.action >= 44.0 && p.mix >= 0.6 {
+            cv.tap_region("${key}-action", left + p.w - button, top, button, p.h,
+                "${card.notice.action}, ${label}", emit(.Action(id)))
+        }
+        // BloodKit refreshes the region on every drag event. Keep this one
+        // stationary until release or the moving surface subtracts its own delta.
+        let area = if center.held == id { capture } else { Rect.new(left + 48.0, top, width, p.h) }
+        let drag = ui_canvas_drag_region(mut cv, key, area.x, area.y, area.w, area.h, label, CanvasDragOptions.new())
+        for i in 0..cv.drags.len() {
+            if ui_canvas_drag_is(cv, i, drag) { cv.emitted.push(emit(.Drag(id, ui_canvas_drag_at(cv, i), area))) }
+        }
+    }
+}
+
+priv fn ui_notice_surface(mut ctx: RenderContext, r: Rect, part: GlassNotice, light: bool) {
+    let p = part.card.pose
+    let s = part.style
+    let flat = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    if !flat {
+        ctx.needs_blur_pyramid = true
+        ctx.max_blur_mip = std.num.max(ctx.max_blur_mip, 5u32)
+    }
+    let rect = Rect.new(r.x - 42.0, r.y + r.h * 0.5 - 88.0, r.w + 84.0, 176.0)
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, rect), clip_rect: ctx_clip_px(ctx),
+        fill_color: color_to_vec4(Color.white(s.tint)), fill_color_bottom: no_grad(),
+        border_color: color_to_vec4(ctx.palette.canvas_bg),
+        params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_LIQUID_GLASS, w: p.opacity },
+        params1: Vec4 { x: 0.0, y: if ctx_is_rtl(ctx) { -1.0 } else { 1.0 }, z: if flat { 1.0 } else { 0.0 }, w: ctx.scale },
+        params2: Vec4 { x: p.w * 0.5, y: p.h * 0.5, z: p.radius, w: p.tension },
+        params3: Vec4 { x: p.bead_x - p.x, y: p.bead_y - p.y, z: p.bead_r, w: 0.0 },
+        params4: Vec4 { x: 1.0, y: s.refraction, z: s.blur, w: if light { 0.0 } else { 1.0 } },
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
+}
+
+priv fn ui_notice_title(mut ctx: RenderContext, part: GlassNotice, r: Rect, light: bool, ink: Color, old: bool) needs { BkHost } {
+    let p = part.card.pose
+    let mix = if old { 1.0 - p.mix } else { p.mix }
+    let alpha = mix * p.ink
+    if alpha < 0.005 { return }
+    let layer = LAYER_GLASS_CHROME
+    let x = r.x + 27.0
+    let y = r.y + r.h * 0.5
+    let kind = if old { part.card.old_kind } else { part.card.notice.kind }
+    let text = if old { part.card.previous } else { part.card.notice.title }
+    let icon = 21.0 * (0.72 + mix * 0.28)
+    let fg = color_with_alpha(ink, alpha)
+    let close = !ctx.is_ios_platform && ctx.hovered_id == "${part.key}-close"
+    if close { ctx_add_symbol(mut ctx, layer, "xmark.circle.fill", x, y, icon, 480u32, fg, VIBRANCY_NONE) }
+    else {
+        match kind {
+            .Info => ctx_add_symbol(mut ctx, layer, "info.circle", x, y, icon, 510u32, fg, VIBRANCY_NONE),
+            .Loading => ctx_add_symbol_rot(mut ctx, layer, "circle.dotted", x, y, icon, 620u32, fg, VIBRANCY_NONE, p.spin * 6.2831853),
+            _ => {
+                let hue = if kind is .Success { part.style.accent } else if light { 0xD2342Fu32 } else { 0xFC6B63u32 }
+                let dot = Rect.new(x - icon * 0.5, y - icon * 0.5, icon, icon)
+                ctx_add_rect(mut ctx, layer, dot, Color.hex(hue, alpha), icon * 0.5, 0.0, Color.clear())
+                let mark = if kind is .Success { "checkmark" } else { "exclamationmark" }
+                let dark_mark = color_relative_luminance(Color.hex(hue, 1.0)) > 0.30
+                let mark_ink = if dark_mark { Color.black(alpha) } else { Color.white(alpha) }
+                ctx_add_symbol(mut ctx, layer, mark, x, y, icon * 0.55, 720u32, mark_ink, VIBRANCY_NONE)
+            },
+        }
+    }
+    let size = part.scale * 15.0
+    let m = ctx_measure_text(mut ctx, text, size, 570u32, false)
+    let space = r.w - 49.0 - if p.action > 0.0 { 16.0 + p.action } else { 13.0 }
+    let offset = if old { -6.0 * p.mix } else { 6.0 * (1.0 - p.mix) }
+    if space > 1.0 && (p.ink < 1.0 || p.mix < 1.0) {
+        // Clip to the opening lens. Only a settled string can need ellipsis.
+        ctx_push_clip(mut ctx, Rect.new(r.x + 49.0, r.y, space, r.h))
+        let _ = ctx_add_text(mut ctx, layer, text, r.x + 49.0, y - m.h * 0.5 + offset, size, 570u32, false, fg, VIBRANCY_NONE)
+        ctx_pop_clip(mut ctx)
+    } else if space > 1.0 {
+        let _ = ctx_add_text_truncated(mut ctx, layer, text, r.x + 49.0, y - m.h * 0.5 + offset,
+            space, size, 570u32, false, fg, VIBRANCY_NONE)
+    }
+}
+
+priv fn ui_draw_notice(mut rt: UiWindowRuntime, mut ctx: RenderContext, cr: Rect, part: GlassNotice) needs { BkHost } {
+    if part.active { rt.motion.moves = true }
+    let p = part.card.pose
+    if p.opacity < 0.001 { return }
+    let y = cr.y + p.y
+    let r = Rect.new(cr.x + p.x - p.w * 0.5, y - p.h * 0.5, p.w, p.h)
+    let layer = LAYER_GLASS_CHROME
+    let light = if part.appearance == 0u64 { ctx.is_light_mode } else { part.appearance == 1u64 }
+    let ink = if light { Color.hex(0x15161Bu32, 1.0) } else { Color.hex(0xFAFAFFu32, 1.0) }
+    ctx_push_decorative(mut ctx)
+    ui_notice_surface(mut ctx, r, part, light)
+    if p.ink > 0.005 {
+        ctx_push_clip(mut ctx, r)
+        ui_notice_title(mut ctx, part, r, light, ink, true)
+        ui_notice_title(mut ctx, part, r, light, ink, false)
+        if p.action > 14.0 && p.mix > 0.005 {
+            let label = part.card.notice.action
+            let size = part.scale * 13.5
+            let m = ctx_measure_text(mut ctx, label, size, 600u32, false)
+            let pressed = ctx.pressed_id == "${part.key}-action"
+            let alpha = p.ink * p.mix
+            let width = p.action * if pressed { 0.96f32 } else { 1.0f32 }
+            let h = fmin_f32(44.0, r.h - 16.0) * if pressed { 0.96f32 } else { 1.0f32 }
+            let x = rect_right(r) - 8.0 - p.action * 0.5
+            let b = Rect.new(x - width * 0.5, y - h * 0.5, width, h)
+            let text = if light { Color.white(alpha) } else { Color.hex(0x15161Bu32, alpha) }
+            ctx_add_rect(mut ctx, layer, b, color_with_alpha(ink, alpha), h * 0.5, 0.0, Color.clear())
+            let w = fmin_f32(m.w + 1.0, width - 10.0)
+            if p.mix == 1.0 || m.w <= w {
+                let _ = ctx_add_text_truncated(mut ctx, layer, label, x - w * 0.5, y - m.h * 0.5, w, size, 600u32, false, text, VIBRANCY_NONE)
+            }
+        }
+        ctx_pop_clip(mut ctx)
+    }
+    ctx_pop_decorative(mut ctx)
+}

@@ -1,0 +1,111 @@
+namespace relay
+
+/// BloodKit can measure more than once in a frame. Advance the clock once
+/// and re-use that timestamp when the canvas is measured again.
+priv fn Win.present(mut w: Win, v: toast.View, now: f64, hidden: bool, over: bool) {
+    let s = w.material()
+    let idle = !w.demo.center.moving
+    if !hidden && (w.hovering != over || (idle && s != w.demo.center.style)) { w.before_input(now) }
+    if s != w.demo.center.style { w.demo.center.configure(s) }
+    let dt = if w.time < 0.0 || w.hidden || hidden { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    w.time = now
+    w.hidden = hidden
+    if hidden { w.demo.center.cancel() }
+    if w.hovering != over && s.stack is .Compact && w.demo.center.count() > 1u32 {
+        w.demo.center.expanded = over
+    }
+    w.hovering = over
+    w.demo.center.paused = w.settings || hidden || over
+    if w.freeze { w.demo.center.advance(v, dt) }
+    else { w.demo.step(v, dt * w.speed()) }
+}
+
+priv fn schedule(mut w: Win, mut app: bloodkit.App<Msg>) {
+    let title = w.demo.announcement
+    if title != "" && title != w.spoken && w.demo.center.count() > 0u32 {
+        app.emit_once("relay-announce", .Speak(title.clone()))
+    }
+    // A settled, timed notice needs one native wake, not a display link.
+    let left = if w.demo.center.moving || w.hidden || w.freeze { 0.0f32 } else { w.demo.next_ms() / w.speed() }
+    let when = if left > 0.0 { w.time + left.to_f64() / 1000.0 } else { 0.0 }
+    if (when - w.alarm).abs() > 0.001 {
+        app.emit_once("relay-arm", .Arm(when, left.ceil().to_u32()))
+    }
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let touch = app.is_ios()
+    let env = app.notice_environment()
+    let now = app.now()
+    let hidden = app.inputs.in_background
+    let reduced = env.reduced || win.freeze
+    app.title("Relay")
+    app.on_file_drop { path => .Pick(path.clone()) }
+    if app.files_opened("image") is .Some(paths) && paths.len() > 0u64 { app.emit(.Pick(paths[0].clone())) }
+    if app.photo_picked("photo") is .Some(path) { app.emit(.Pick(path.clone())) }
+    if !win.settings {
+        app.shortcut("o", bloodkit.MOD_CMD, "Choose a photo…", .Choose)
+        app.shortcut_when_not_typing("1", 0u32, "Save", .Play(0u32))
+        app.shortcut_when_not_typing("2", 0u32, "Send", .Play(1u32))
+        app.shortcut_when_not_typing("3", 0u32, "Error", .Play(2u32))
+        app.shortcut_when_not_typing("4", 0u32, "Stack", .Play(3u32))
+        app.shortcut_when_not_typing("r", 0u32, "Replay", .Replay)
+        app.shortcut_when_not_typing("escape", 0u32, "Dismiss", .Dismiss)
+    }
+    app.page("photo", if touch { "" } else { "Relay" }) { p =>
+        p.toolbar_menu("images", "Photograph", "photo.badge.plus") { m =>
+            if touch { m.option_ex("Photo Library…", "photo.on.rectangle", false, false, false, .Photo) }
+            m.option_ex("Choose a file…", "folder", false, false, false, .Choose)
+            if win.photo != "" { m.option_ex("Restore Headlands", "arrow.uturn.backward", false, false, false, .Restore) }
+        }
+        p.toolbar_button("replay", "Replay", "arrow.counterclockwise", .Plain, .Replay)
+        p.toolbar_menu("example", "Toast examples", "rectangle.stack") { m =>
+            m.option("Save", win.demo.sample == 0u32, .Play(0u32))
+            m.option("Send", win.demo.sample == 1u32, .Play(1u32))
+            m.option("Error", win.demo.sample == 2u32, .Play(2u32))
+            m.option("Stack", win.demo.sample == 3u32, .Play(3u32))
+            if win.demo.center.count() > 1u32 && win.stack == 0u64 {
+                m.separator()
+                m.option("Expand stack", win.demo.center.expanded, .Expand)
+            }
+        }
+        p.toolbar_button("settings", "Customize toast", "slider.horizontal.3", .Plain, .Settings)
+        p.canvas("print", 0.0, "Photograph") { cv =>
+            cv.image(if win.photo == "" { data.print } else { win.photo }, 0.0, 0.0, cv.width, cv.height, 0.0)
+            // The native canvas mirrors the full coordinate space in RTL.
+            win.present(toast.View { width: cv.width, height: cv.height, scale: env.scale, reduced }, now, hidden, env.over)
+            cv.glass_notices(win.demo.center, win.appearance, win.capture) { e => .Input(e) }
+        }
+    }
+    schedule(mut win, mut app)
+    if win.settings {
+        app.sheet("glass", "Customize toast") { sh =>
+            if touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Close)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.picker("origin", "Origin", mut win.origin, ["Top leading", "Top center", "Top trailing", "Bottom leading", "Bottom center", "Bottom trailing"])
+                    s.picker("shape", "Shape", mut win.shape, ["Pill", "Rounded"])
+                    s.picker("stack", "Stack", mut win.stack, ["Compact", "Expanded", "Replace"])
+                    s.picker("appearance", "Appearance", mut win.appearance, ["System", "Light", "Dark"])
+                    s.color_picker("accent", "Accent", mut win.accent)
+                }
+                f.section("") { s =>
+                    s.slider("liquid", "Liquid", mut win.style.liquid, 0.0, 1.0)
+                    s.slider("refraction", "Refraction", mut win.style.refraction, 0.0, 1.0)
+                    s.slider("tint", "Tint", mut win.style.tint, 0.0, 1.0)
+                    s.slider("blur", "Blur", mut win.style.blur, 0.0, 28.0)
+                    s.slider("inset", "Inset", mut win.style.inset, 8.0, 80.0)
+                    s.slider("gap", "Gap", mut win.style.gap, 4.0, 24.0)
+                    s.slider("duration", "Lifetime (ms)", mut win.style.duration_ms, 0.0, 10000.0)
+                    s.picker("playback", "Playback", mut win.playback, ["1×", "½×", "¼×"])
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood style", .Copy)
+                    s.button("reset", "Reset style", .Reset)
+                }
+            }
+        }
+    }
+}
