@@ -1,0 +1,171 @@
+namespace bloodkit
+
+@derive(Eq)
+pub struct TabItem {
+    pub label: str
+    pub symbol: str
+    pub selected_symbol: str = ""
+    /// SF Symbol bounds vary with the artwork and weight.
+    pub symbol_scale: f32 = 1.0
+}
+
+@derive(Eq)
+pub struct GlassTabBar {
+    pub items: Vec<TabItem>
+    pub keys: Vec<str>
+    pub track: tabbar.Track
+    pub style: tabbar.Style
+    pub lens: tabbar.Lens
+    pub highlight: u32
+    pub moving: bool
+    pub appearance: u64
+}
+
+@derive(Copy)
+pub enum TabEvent { Pick(u32), Drag(tabbar.Phase, f32, f32) }
+
+@derive(Copy)
+pub struct TabEnvironment { pub scale: f32, pub rtl: bool, pub reduced: bool }
+
+/// The host reads system preferences before the page measures its canvas.
+pub fn App.tab_environment<Msg>(app: App<Msg>) -> TabEnvironment {
+    let scale = if app.is_ios() { fclamp_f32(ios_clamped_dt_scale(app.inputs.dynamic_type_scale), 0.85, 1.65) } else { 1.0 }
+    TabEnvironment { scale, rtl: app.inputs.is_rtl, reduced: app.inputs.reduce_motion }
+}
+
+/// The canvas already mirrors both drawing and pointer coordinates in RTL.
+/// Hit boxes stay stationary throughout the gesture, including the gap in Split.
+pub fn CanvasScope.glass_tabs<Msg>(mut cv: CanvasScope<Msg>, id: str, items: [TabItem],
+    bar: tabbar.Bar, appearance: u64, moving: bool, emit: (TabEvent) -> Msg from { emit }) {
+    let t = bar.track
+    if t.count == 0u32 || t.count.to_u64() != items.len() { return }
+    let labels = Vec.new<TabItem>()
+    let keys = Vec.new<str>()
+    for i in 0..t.count {
+        let item = items[i.to_u64()]
+        let r = t.hit(i)
+        let left = r.x - r.w * 0.5
+        let top = r.y - r.h * 0.5
+        let key = ui_canvas_drag_region(mut cv, "${id}-${i}", left, top, r.w, r.h, item.label, CanvasDragOptions.new())
+        let j = cv.regions.len() - 1u64
+        cv.regions[j].is_tab = true
+        cv.regions[j].chosen = i == bar.selection.active
+        if !cv.consumed && cv.clicked_id == key { cv.emitted.push(emit(.Pick(i))) }
+        for n in 0..cv.drags.len() {
+            if !ui_canvas_drag_is(cv, n, key) { continue }
+            let d = ui_canvas_drag_at(cv, n)
+            let phase: tabbar.Phase = match d.phase {
+                .Began => .Down, .Changed => .Move, .Ended => .Up, .Cancelled => .Cancel,
+            }
+            cv.emitted.push(emit(.Drag(phase, left + d.raw_x * r.w, top + d.raw_y * r.h)))
+        }
+        labels.push(item.clone())
+        keys.push(move key)
+    }
+    cv.bars.push(GlassTabBar {
+        items: move labels, keys: move keys, track: t, style: bar.style, lens: bar.lens,
+        highlight: bar.highlight(), moving, appearance,
+    })
+}
+
+/// Change only texture coordinates. This keeps the safe-area strips aligned
+/// with the main picture and avoids decoding a new photo size on every tick.
+priv fn ui_tour_crop(mut ctx: RenderContext, layer: u32, first: u64, camera: headlands.Camera) {
+    if (camera == headlands.Camera {}) { return }
+    let l = clamp_l(layer)
+    for i in first..ctx.card_layers[l].len() {
+        let uv = ctx.card_layers[l][i].uv_rect
+        let c = camera.crop(uv.z - uv.x, uv.w - uv.y)
+        ctx.card_layers[l][i].uv_rect = Vec4 {
+            x: c.x - c.w * 0.5, y: c.y - c.h * 0.5, z: c.x + c.w * 0.5, w: c.y + c.h * 0.5,
+        }
+    }
+}
+
+/// Use this canvas's own image mapping, including its safe-area bleed,
+/// crop and RTL transform. The meter is absent until the photo is decoded.
+priv fn ui_tab_luma(ctx: RenderContext, win: u64, layer: u32, first: u64, r: Rect) -> f32 needs { BkHost } {
+    if win == 0u64 { return -1.0 }
+    let b = ctx_to_px(ctx, r)
+    let l = clamp_l(layer)
+    for i in first..ctx.card_layers[l].len() {
+        let card = ctx.card_layers[l][i]
+        let rect = card.rect
+        let tex = card.params2.z.to_u32()
+        if tex == 0u32 || rect.z <= 0.0 || rect.w <= 0.0 { continue }
+        let uv = card.uv_rect
+        let dx = (uv.z - uv.x) / rect.z
+        let dy = (uv.w - uv.y) / rect.w
+        let u = uv.x + (b.x + b.z * 0.5 - rect.x) * dx
+        let v = uv.y + (b.y + b.w * 0.5 - rect.y) * dy
+        return BkHost.toast_luma(win, tex, u, v, b.z * dx, b.w * dy)
+    }
+    -1.0
+}
+
+priv fn ui_tab_surface(mut ctx: RenderContext, r: Rect, g: tabbar.Glass, lift: f32) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    if !g.opaque {
+        ctx.needs_blur_pyramid = true
+        let sigma = g.blur * ctx.scale
+        let levels = if sigma <= 1.7 { 1u32 } else if sigma <= 7.8 { 2u32 }
+            else if sigma <= 17.1 { 3u32 } else if sigma <= 35.0 { 4u32 } else { 5u32 }
+        ctx.max_blur_mip = std.num.max(ctx.max_blur_mip, levels)
+    }
+    let rect = Rect.new(r.x - 42.0, r.y + r.h * 0.5 - 88.0, r.w + 84.0, 176.0)
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, rect), clip_rect: ctx_clip_px(ctx),
+        fill_color: Vec4 { x: g.red, y: g.green, z: g.blue, w: g.amount }, fill_color_bottom: no_grad(),
+        border_color: color_to_vec4(ctx.palette.canvas_bg),
+        params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_LIQUID_GLASS, w: 1.0 },
+        params1: Vec4 { x: g.saturation, y: if ctx_is_rtl(ctx) { -1.0 } else { 1.0 }, z: if g.opaque { 1.0 } else { 0.0 }, w: ctx.scale },
+        params2: Vec4 { x: r.w * 0.5, y: r.h * 0.5, z: fmin_f32(r.w, r.h) * 0.5, w: lift },
+        params3: Vec4.zero(),
+        params4: Vec4 { x: 1.0, y: g.refraction, z: g.blur, w: if g.dark_ink { 1.0 } else { 0.0 } },
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
+}
+
+priv fn ui_tab_rect(cr: Rect, b: tabbar.Box) -> Rect {
+    Rect.new(cr.x + b.x - b.w * 0.5, cr.y + b.y - b.h * 0.5, b.w, b.h)
+}
+
+priv fn ui_draw_tabs(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, layer: u32, first: u64,
+    cr: Rect, part: GlassTabBar) needs { BkHost } {
+    if part.moving { rt.motion.moves = true }
+    let t = part.track
+    let r = ui_tab_rect(cr, t.plate)
+    let dark = if part.appearance == 0u64 { !ctx.is_light_mode } else { part.appearance == 2u64 }
+    let opaque = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let luma = if opaque { -1.0f32 } else { ui_tab_luma(ctx, win, layer, first, r) }
+    let g = part.style.glass(tabbar.Backdrop { luma, dark, opaque })
+    let ink = if g.dark_ink { Color.hex(0x0C1017u32, 1.0) } else { Color.white(1.0) }
+    let lens = part.style.lens(g, part.lens.lift)
+    ctx_push_decorative(mut ctx)
+    ui_tab_surface(mut ctx, r, g, 0.0)
+    ui_tab_surface(mut ctx, ui_tab_rect(cr, t.detached), g, 0.0)
+    ui_tab_surface(mut ctx, ui_tab_rect(cr, part.lens.rect), lens, part.lens.lift)
+    for i in 0..t.count {
+        let cell = t.cell(i)
+        let item = part.items[i.to_u64()]
+        let highlighted = part.highlight == i
+        let label = !t.separate(i) && t.font > 0.0
+        let x = cr.x + cell.x
+        let y = cr.y + cell.y
+        let hover = !ctx.is_ios_platform && ctx.hovered_id == part.keys[i.to_u64()] && !ctx_reduce_motion(ctx)
+        let weight = if highlighted { 660u32 } else { 560u32 }
+        let glyph = if highlighted && item.selected_symbol != "" { item.selected_symbol } else { item.symbol }
+        let size = (t.icon + if t.separate(i) { 3.0 } else { 0.0 }) * fclamp_f32(item.symbol_scale, 0.5, 1.25) *
+            if highlighted { 1.0 + part.lens.lift * 0.06 } else if hover { 1.045 } else { 1.0 }
+        let cy = if label { y - (t.font + 4.0) * 0.5 } else { y }
+        ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, glyph, x, cy, size, weight, ink, VIBRANCY_NONE)
+        if label {
+            let m = ctx_measure_text(mut ctx, item.label, t.font, weight, false)
+            let w = fmin_f32(cell.w - 8.0, m.w + 1.0)
+            let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, item.label,
+                x - w * 0.5, y + (t.icon + 3.0 - m.h) * 0.5, w, t.font, weight, false, ink, VIBRANCY_NONE)
+        }
+    }
+    ctx_pop_decorative(mut ctx)
+}

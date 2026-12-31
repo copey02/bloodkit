@@ -1,0 +1,110 @@
+namespace tabbar
+
+@derive(Copy, Eq)
+pub struct View {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub rtl: bool = false
+    pub reduced: bool = false
+}
+
+/// All three renderers use centers in points. Visible glass and hit regions
+/// are separate so that touching the outer five points still selects a tab.
+@derive(Copy, Eq)
+pub struct Box {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn Box.contains(r: Box, x: f32, y: f32) -> bool {
+    r.w > 0.0 && r.h > 0.0 && (x - r.x).abs() <= r.w * 0.5 && (y - r.y).abs() <= r.h * 0.5
+}
+
+@derive(Copy, Eq)
+pub struct Track {
+    pub plate: Box = Box {}
+    pub detached: Box = Box {}
+    pub count: u32 = 0u32
+    pub slot: f32 = 0.0
+    pub pad: f32 = 0.0
+    pub font: f32 = 0.0
+    pub icon: f32 = 0.0
+    pub rtl: bool = false
+}
+
+pub fn measure(v: View, count: u32, style: Style) -> Track {
+    let width = std.num.max(0.0f32, clean(v.width, 0.0))
+    let height = std.num.max(0.0f32, clean(v.height, 0.0))
+    if count == 0u32 || width < count.to_f32() * 44.0 || height < 44.0 { return Track {} }
+    let s = style.resolved()
+    let scale = std.num.clamp(clean(v.scale, 1.0), 0.85, 1.65)
+    let n = count.to_f32()
+    let pad = std.num.min(5.0f32, (width - n * 44.0) * 0.5)
+    let minimum = n * 44.0 + pad * 2.0
+    let available = std.num.max(minimum, width - 28.0)
+    let icons = s.layout is .Icons
+    let preferred = if icons { std.num.min(s.width, n * 68.0 + pad * 2.0) } else { s.width }
+    let total = std.num.clamp(preferred, minimum, available)
+    let tall = std.num.min(height, 64.0 + std.num.max(0.0f32, scale - 1.0) * 18.0)
+    let split = s.layout is .Split && count > 1u32 && total >= minimum - 44.0 + s.gap + tall
+    let slots = if split { n - 1.0 } else { n }
+    let slot = (total - pad * 2.0 - if split { s.gap + tall } else { 0.0 }) / slots
+    let labels = !icons && slot >= 58.0 * scale && height >= tall && tall >= 60.0
+    let h = if labels || split { tall } else { std.num.min(height, 54.0) }
+    let w = slot * slots + pad * 2.0
+    let offset = std.num.min(height - h, s.inset) + h * 0.5
+    let y = if s.edge is .Bottom { height - offset } else { offset }
+    let dir = if v.rtl { -1.0f32 } else { 1.0f32 }
+    let x = width * 0.5 - dir * (total - w) * 0.5
+    let last = width * 0.5 + dir * (total - h) * 0.5
+    Track {
+        plate: Box { x, y, w, h }, slot, pad, count, rtl: v.rtl,
+        detached: if split { Box { x: last, y, w: h, h } } else { Box {} },
+        font: if labels { 11.5 * scale } else { 0.0 },
+        icon: std.num.min(29.0f32, (if labels { 23.0 } else { 24.0 }) * std.num.max(1.0f32, scale)),
+    }
+}
+
+pub fn Track.separate(t: Track, index: u32) -> bool {
+    t.detached.w > 0.0 && index == t.count - 1u32
+}
+
+pub fn Track.cell(t: Track, index: u32) -> Box {
+    if index >= t.count { return Box {} }
+    if t.separate(index) { return t.detached }
+    let w = t.plate.w - t.pad * 2.0
+    let dx = (index.to_f32() + 0.5) * t.slot - w * 0.5
+    let x = t.plate.x + if t.rtl { -dx } else { dx }
+    Box { x, y: t.plate.y, w: t.slot, h: t.plate.h }
+}
+
+pub fn Track.hit(t: Track, index: u32) -> Box {
+    let r = t.cell(index)
+    if r.w == 0.0 || t.separate(index) { return r }
+    let lead = if index == 0u32 { t.pad } else { 0.0f32 }
+    let end = if index + 1u32 == t.count || t.separate(index + 1u32) { t.pad } else { 0.0f32 }
+    r.x += (end - lead) * if t.rtl { -0.5 } else { 0.5 }
+    r.w += lead + end
+    r
+}
+
+/// The count itself is outside the set of legal indices, including in the gap.
+pub fn Track.index_at(t: Track, x: f32, y: f32) -> u32 {
+    for i in 0..t.count {
+        if t.hit(i).contains(x, y) { return i }
+    }
+    t.count
+}
+
+pub fn Track.nearest(t: Track, x: f32) -> u32 {
+    let best = 0u32
+    let distance = (x - t.cell(0u32).x).abs()
+    for i in 1..t.count {
+        let d = (x - t.cell(i).x).abs()
+        if d < distance { distance = d; best = i }
+    }
+    best
+}

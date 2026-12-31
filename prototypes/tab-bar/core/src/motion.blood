@@ -1,0 +1,123 @@
+namespace tabbar
+
+/// The exact critically damped solution preserves velocity on interruption.
+@derive(Copy, Eq)
+struct Spring { value: f32 = 0.0, speed: f32 = 0.0 }
+
+priv fn Spring.follow(mut a: Spring, target: f32, rate: f32, dt: f32) -> bool {
+    let delta = a.value - target
+    let velocity = a.speed + rate * delta
+    let decay = (-rate * dt).exp()
+    a.value = target + (delta + velocity * dt) * decay
+    a.speed = (a.speed - velocity * rate * dt) * decay
+    if (a.value - target).abs() < 0.01 && a.speed.abs() < 0.2 {
+        a = Spring { value: target }
+        return false
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub struct Lens {
+    pub rect: Box = Box {}
+    pub lift: f32 = 0.0
+}
+
+@derive(Eq)
+pub struct Bar {
+    pub selection: Selection
+    pub style: Style = Style {}
+    pub track: Track = Track {}
+    pub lens: Lens = Lens {}
+    pub moving: bool = false
+    cx: Spring = Spring {}
+    cy: Spring = Spring {}
+    width: Spring = Spring {}
+    press: Spring = Spring {}
+    stretch: Spring = Spring {}
+}
+
+pub fn Bar.new(count: u32, selected: u32) -> Bar {
+    Bar { selection: Selection.new(count, selected), style: Style {}.resolved() }
+}
+
+pub fn Bar.configure(mut b: Bar, style: Style) {
+    b.style = style.resolved()
+}
+
+pub fn Bar.select(mut b: Bar, index: u32) -> bool { b.selection.select(index) }
+
+pub fn Bar.input(mut b: Bar, p: Pointer) -> bool {
+    let changed = b.selection.input(b.track, p)
+    // Capture the most recent sample even if the next event is a release
+    // and the display link has not fired yet.
+    if b.selection.scrubbing && !b.selection.outside {
+        b.cx = Spring { value: b.selection.x, speed: b.selection.speed }
+        b.cy = Spring { value: b.selection.y }
+    }
+    changed
+}
+
+pub fn Bar.highlight(b: Bar) -> u32 {
+    if b.selection.outside { b.selection.active } else { b.selection.preview }
+}
+
+/// A renderer can stop scheduling frames as soon as moving is false.
+/// Re-measurements at the same timestamp pass zero elapsed milliseconds.
+pub fn Bar.advance(mut b: Bar, view: View, ms: f32) {
+    let t = measure(view, b.selection.count, b.style)
+    let resize = t != b.track
+    b.track = t
+    if resize { b.selection.cancel() }
+    if t.count == 0u32 {
+        b.moving = false
+        b.lens = Lens {}
+        return
+    }
+    let i = b.highlight()
+    let r = t.cell(i)
+    let w = if t.separate(i) { r.w - 2.0 * t.pad } else { r.w }
+    let direct = b.selection.scrubbing && !b.selection.outside
+    let x = if direct { b.selection.x } else { r.x }
+    let y = if direct { b.selection.y } else { r.y }
+    let h = r.h - 2.0 * t.pad
+    if resize || view.reduced {
+        let px = std.num.clamp(x, w * 0.5, view.width - w * 0.5)
+        let py = std.num.clamp(y, h * 0.5, view.height - h * 0.5)
+        b.cx = Spring { value: px }
+        b.cy = Spring { value: py }
+        b.press = Spring {}
+        b.stretch = Spring {}
+        b.width = Spring { value: w }
+        b.lens = Lens { rect: Box { x: px, y: py, w, h } }
+        b.moving = false
+        return
+    }
+    let dt = std.num.clamp(clean(ms, 0.0), 0.0, 1000.0) * 0.001
+    let rate = 36.0 - 10.0 * b.style.liquid
+    let moving = false
+    if !direct {
+        moving = b.cx.follow(x, rate, dt)
+        moving = b.cy.follow(y, rate, dt) || moving
+    }
+    let held = b.selection.held && !b.selection.outside
+    moving = b.width.follow(w, 30.0, dt) || moving
+    moving = b.press.follow(if held { 1.0 } else { 0.0 }, 36.0, dt) || moving
+    // Stretch follows speed. At a standstill the rubber band relaxes even
+    // while a finger stays down. Keep the center exactly under that finger.
+    if direct { b.cx.speed *= (-24.0 * dt).exp() }
+    let speed = b.cx.speed.abs()
+    let tension = speed / (speed + 740.0)
+    moving = b.stretch.follow(tension, 49.0, dt) || moving
+    let amount = b.style.liquid
+    let pull = b.stretch.value * amount
+    let press = b.press.value * amount
+    let width = b.width.value * (1.0 + 0.38 * pull) + press * 6.0
+    let height = h + press * 8.0 - pull * 6.0
+    let half = std.num.min(view.width, width) * 0.5
+    let center = std.num.clamp(b.cx.value, half, view.width - half)
+    let hh = std.num.min(view.height, height) * 0.5
+    let mid = std.num.clamp(b.cy.value, hh, view.height - hh)
+    b.lens = Lens { rect: Box { x: center, y: mid, w: half * 2.0, h: hh * 2.0 }, lift: unit(press + pull) }
+    b.moving = moving || (direct && speed > 1.0)
+}

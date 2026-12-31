@@ -1,0 +1,109 @@
+namespace cove
+
+pub struct Data { pub print: str = "" }
+
+pub struct Win {
+    pub tour: headlands.Tour = headlands.Tour {}
+    pub style: tabbar.Style = tabbar.Style {}
+    pub layout: u64 = 0u64
+    pub edge: u64 = 0u64
+    pub finish: u64 = 0u64
+    pub appearance: u64 = 0u64
+    pub playback: u64 = 0u64
+    pub accent: bloodkit.Color = bloodkit.Color.hex(0x329DFFu32, 1.0)
+    pub settings: bool = false
+    pub photo: str = ""
+    pub time: f64 = -1.0
+    pub hidden: bool = false
+}
+
+pub enum Msg {
+    Input(bloodkit.TabEvent), Mode(u64), Arrow(bool), Next, Cancel,
+    Settings, Close, Reset, Copy, Choose, Photo, Pick(str), Restore,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let win = Win {}
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    if scene == "settings" { win.settings = true }
+    if scene == "top" { win.edge = 1u64 }
+    if scene == "regular" { win.finish = 1u64 }
+    if scene == "tinted" { win.finish = 2u64 }
+    if scene == "dark" { win.appearance = 2u64 }
+    if scene == "icons" { win.layout = 1u64 }
+    if scene == "split" || scene == "sunset" { win.layout = 2u64 }
+    if scene == "peaks" { let _ = win.tour.bar.select(1u32) }
+    if scene == "harbor" { let _ = win.tour.bar.select(2u32) }
+    if scene == "sunset" { let _ = win.tour.bar.select(3u32) }
+    win.tour.advance(tabbar.View { reduced: true }, 0.0)
+    win
+}
+
+fn byte(c: f32) -> u32 { (std.num.clamp(c, 0.0, 1.0) * 255.0).round().to_u32() }
+
+fn Win.material(w: Win) -> tabbar.Style {
+    let m = tabbar.Material.at(w.finish.to_u32())
+    let s = if m != w.style.material { w.style.with_material(m) } else { w.style }
+    s.accent = (byte(w.accent.r) << 16) | (byte(w.accent.g) << 8) | byte(w.accent.b)
+    s.layout = tabbar.Layout.at(w.layout.to_u32())
+    s.edge = if w.edge == 1u64 { .Top } else { .Bottom }
+    s.resolved()
+}
+
+fn Win.speed(w: Win) -> f32 {
+    if w.playback == 0u64 { 1.0 } else if w.playback == 1u64 { 0.5 } else { 0.25 }
+}
+
+fn Win.input(mut w: Win, e: bloodkit.TabEvent, now: f64) -> bool {
+    if !w.tour.moving { w.time = now }
+    match e {
+        .Pick(index) => w.tour.bar.select(index),
+        .Drag(phase, x, y) => w.tour.bar.input(tabbar.Pointer { phase, x, y, ms: now * 1000.0 }),
+    }
+}
+
+fn supported(path: str) -> bool {
+    let lower = path.lower()
+    for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    if !win.tour.moving { win.time = fx.now() }
+    match msg {
+        .Input(e) => {
+            if win.input(e, fx.now()) { fx.haptic(bloodkit.HAPTIC_LEVEL) }
+        },
+        .Mode(mode) => win.layout = mode,
+        .Arrow(right) => { let _ = win.tour.bar.arrow(right) },
+        .Next => { let _ = win.tour.bar.arrow(true) },
+        .Cancel => win.tour.bar.selection.cancel(),
+        .Settings => { win.tour.bar.selection.cancel(); win.settings = true },
+        .Close => win.settings = false,
+        .Reset => {
+            win.style = tabbar.Style {}.resolved()
+            win.layout = 0u64
+            win.edge = 0u64
+            win.finish = 0u64
+            win.appearance = 0u64
+            win.playback = 0u64
+            win.accent = bloodkit.Color.hex(win.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.material().literal()); fx.announce("Blood style copied") },
+        .Choose => fx.open_files("image", "Choose a photo"),
+        .Photo => fx.pick_photo("photo"),
+        .Pick(path) => {
+            if supported(path) { win.photo = move path }
+            else { fx.alert("Choose a photograph", "Open an image file to try the glass.") }
+        },
+        .Restore => win.photo = "",
+    }
+}

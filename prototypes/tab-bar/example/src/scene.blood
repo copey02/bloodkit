@@ -1,0 +1,65 @@
+namespace headlands
+
+/// The photo tour is demo content. An app can use the same bar to switch
+/// pages without taking a dependency on the photo, zoom or tab titles.
+@derive(Copy, Eq)
+pub struct Camera {
+    pub x: f32 = 0.5
+    pub y: f32 = 0.5
+    pub zoom: f32 = 1.0
+}
+
+pub fn destination(index: u32) -> Camera {
+    match index {
+        1u32 => Camera { x: 0.295, y: 0.365, zoom: 1.72 },
+        2u32 => Camera { x: 0.655, y: 0.61, zoom: 1.86 },
+        3u32 => Camera { x: 0.595, y: 0.325, zoom: 1.82 },
+        _ => Camera {},
+    }
+}
+
+/// Return the visible source rectangle in normalized UVs. The native
+/// renderer supplies the already aspect-filled extent, including safe areas.
+pub fn Camera.crop(c: Camera, width: f32, height: f32) -> tabbar.Box {
+    let w = width / c.zoom
+    let h = height / c.zoom
+    let x = std.num.clamp(c.x, w * 0.5, 1.0 - w * 0.5)
+    let y = std.num.clamp(c.y, h * 0.5, 1.0 - h * 0.5)
+    tabbar.Box { x, y, w, h }
+}
+
+@derive(Eq)
+pub struct Tour {
+    pub bar: tabbar.Bar = tabbar.Bar.new(4u32, 0u32)
+    pub follows_selection: bool = true
+    pub camera: Camera = Camera {}
+    pub moving: bool = false
+    start: Camera = Camera {}
+    last: u32 = 0u32
+    age: f32 = 1.0
+}
+
+pub fn Tour.advance(mut s: Tour, view: tabbar.View, ms: f32) {
+    s.bar.advance(view, ms)
+    if !s.follows_selection {
+        s.moving = s.bar.moving
+        s.camera = Camera {}
+        return
+    }
+    if s.last != s.bar.selection.active {
+        s.start = s.camera
+        s.last = s.bar.selection.active
+        s.age = 0.0
+    }
+    let dt = if std.f32.is_finite(ms) { std.num.max(ms, 0.0) } else { 0.0f32 }
+    s.age = if view.reduced { 1.0 } else { std.num.min(1.0f32, s.age + dt / 360.0) }
+    let to = destination(s.last)
+    let a = 1.0 - s.age
+    let u = 1.0 - a * a * a
+    s.camera = if s.age == 1.0 { to } else { Camera {
+        x: s.start.x + (to.x - s.start.x) * u,
+        y: s.start.y + (to.y - s.start.y) * u,
+        zoom: s.start.zoom + (to.zoom - s.start.zoom) * u,
+    } }
+    s.moving = s.bar.moving || s.age < 1.0
+}

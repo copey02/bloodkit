@@ -1,0 +1,55 @@
+namespace glass
+
+priv fn component(value: f32) -> u8 { (value * 255.0).round().to_u8() }
+
+priv fn color(g: tabbar.Glass) -> ui.Color {
+    ui.Color.srgb(component(g.red), component(g.green), component(g.blue), g.amount)
+}
+
+/// Same call signature and indexed keys as ui.kit.tabs. The stock UI renderer
+/// supplies its own glass. Underline keeps the toolkit's original presentation.
+pub fn tabs<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], active: u64, variant: ui.kit.TabVariant,
+    theme: ui.tokens.Theme, pick: |u64| -> Msg) {
+    if variant is .Underline {
+        ui.kit.tabs(mut v, key, labels, active, variant, theme) { i => pick(i) }
+    } else {
+        styled_tabs(mut v, key, labels, active, theme, tabbar.Style {}) { i => pick(i) }
+    }
+}
+
+/// A label-only host can opt into the copied optical parameters. Placement
+/// stays with the parent, just as it does for a stock ui.View row.
+pub fn styled_tabs<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], active: u64, theme: ui.tokens.Theme,
+    style: tabbar.Style, pick: |u64| -> Msg) {
+    if labels.len() == 0u64 { return }
+    let s = style.resolved()
+    let dark = theme is .Dark
+    let plate = s.glass(tabbar.Backdrop { dark })
+    let lens = s.lens(plate, 0.0)
+    let text = if dark { ui.Theme.dark().text } else { ui.Theme.light().text }
+    let background = color(plate)
+    let accent = color(lens)
+    let rim = ui.GlassRim { prism: s.refraction * 0.4 }
+    let shell = v.style(ui.Style {
+        radius: 26.0, pad: ui.Insets.xy(4.0, 4.0), glass: .Pill, glass_rim: .Some(rim),
+        bg: .Some(background), frost: s.blur / 28.0,
+    })
+    v.col(key, ui.Box { style: shell, w: .Hug, h: .Hug }) { mut v =>
+        v.row("items", ui.Box { gap: 0.0, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+            for i in 0..labels.len() {
+                let chosen = i == active
+                v.col_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    let face = if chosen { accent } else { ui.Color.clear() }
+                    let tab = v.style(ui.Style {
+                        radius: 22.0, pad: ui.Insets.xy(15.0, 12.0),
+                        glass: if chosen { .Pill } else { .Flat },
+                        bg: .Some(face), color: .Some(text), focus_for: v.scope_id().child("tab"),
+                        hover_bg: .Some(accent.with_alpha(0.18)), pressed_bg: .Some(accent.with_alpha(0.4)),
+                    })
+                    v.button_styled("tab", labels[i], tab, pick(i))
+                    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,54 @@
+namespace glass
+
+@derive(Copy)
+struct Example {
+    mode: u32
+    active: u64 = 0u64
+    calls: u64 = 0u64
+}
+
+@derive(Copy)
+enum Msg { Pick(u64) }
+
+fn present(s: Example, mut v: ui.View<Msg>) {
+    let labels = ["Coast", "Bay", "Bay"]
+    let offset = 1u64
+    let variant: ui.kit.TabVariant = if s.mode >= 2u32 { .Underline } else { .Pill }
+    v.col("page", ui.Box.fill()) { mut v =>
+        if s.mode == 0u32 || s.mode == 2u32 {
+            ui.kit.tabs(mut v, "trip", labels, s.active, variant, .Dark) { i => .Pick(i + offset) }
+        } else {
+            glass.tabs(mut v, "trip", labels, s.active, variant, .Dark) { i => .Pick(i + offset) }
+        }
+        glass.tabs(mut v, "empty", [], 0u64, .Pill, .Light) { i => .Pick(i) }
+    }
+}
+
+fn apply(mut s: Example, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Pick(choice) { s.active = choice - 1u64; s.calls += 1u64 }
+    cmds
+}
+
+test "stock and glass keep the same indexed keys and capturing callback" {
+    for mode in 0..4u32 {
+        let scene = ui.Scene.open<Msg>(96, 520.0, 160.0)
+        let host = ui.Window.headless(.Dark)
+        let model = Example { mode }
+        let _ = scene.step_with(model, mut host, ui.OutlineText {}, present)
+        let root = ui.key("page")
+        let group = root.child("trip").child("items")
+        assert(scene.slab.shown.find(root.child("empty")) is .None)
+        for i in [2u64, 1u64, 0u64] {
+            let id = group.index(i).child("tab")
+            assert(scene.slab.shown.find(id) is .Some(_))
+            let before = model.calls
+            scene.input_with(mut model, .Activate { id }, present, apply)
+            assert(model.calls == before + 1u64 && model.active == i)
+            let _ = scene.step_with(model, mut host, ui.OutlineText {}, present)
+            for j in 0..3u64 {
+                let .Some(node) = scene.a11y.node(group.index(j).child("tab")) else { assert(false); return }
+                assert(((node.flags & ui.SELECTED) != 0u8) == (j == i))
+            }
+        }
+    }
+}
