@@ -157,7 +157,11 @@ static void look(void) {
         if (!win) rest(0.025);
     }
     if (!win) stop(3, @"the app showed no window in 10 seconds.");
-    onMain(^{ [UIView setAnimationsEnabled:NO]; });
+    onMain(^{
+        [UIView setAnimationsEnabled:NO];
+        // The Mac pointer can highlight a choice in the iPhone gallery.
+        if (getenv("GALLERY_PICTURES")) win.userInteractionEnabled = NO;
+    });
 
     for (NSString *pose in [@(poses) componentsSeparatedByString:@" "]) {
         NSArray<NSString *> *part = [pose componentsSeparatedByString:@":"], *size = part.count == 4 ? [part[2] componentsSeparatedByString:@"x"] : nil;
