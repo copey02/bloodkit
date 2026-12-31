@@ -1,0 +1,114 @@
+namespace slider
+
+/// Step an analytic critically damped spring. Retargeting keeps the current velocity.
+/// The thumb follows the pointer directly. Only its lift and elasticity settle.
+@derive(Copy, Eq)
+struct Spring {
+    value: f32 = 0.0
+    speed: f32 = 0.0
+}
+
+priv fn Spring.set(mut v: Spring, x: f32) {
+    v.value = x
+    v.speed = 0.0
+}
+
+priv fn Spring.advance(mut v: Spring, goal: f32, omega: f32, seconds: f32) -> bool {
+    let delta = v.value - goal
+    let k = v.speed + delta * omega
+    let decay = (-omega * seconds).exp()
+    v.value = goal + (delta + k * seconds) * decay
+    v.speed = (v.speed - k * omega * seconds) * decay
+    if (v.value - goal).abs() < 0.0004 && v.speed.abs() < 0.012 {
+        v.set(goal)
+        return false
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub struct Motion {
+    low: Spring = Spring {}
+    high: Spring = Spring {}
+    end: Spring = Spring {}
+    stretch: Spring = Spring {}
+    previous: f32 = 0.0
+    tracking: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Lens {
+    pub x: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub lift: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct Frame {
+    pub low: Lens = Lens {}
+    pub high: Lens = Lens {}
+    pub start: f32 = 0.0
+    pub end: f32 = 0.0
+    pub thickness: f32 = 0.0
+    pub moving: bool = false
+}
+
+priv fn thumb(style: Style, x: f32, lift: f32, velocity: f32, limit: f32) -> Lens {
+    let pressure = lift * style.elasticity
+    let width = style.thumb * (1.52 + pressure * (0.35 + 0.44 * velocity))
+    let height = style.thumb * (1.0 + pressure * (0.36 - 0.13 * velocity))
+    Lens { x, w: std.num.min(limit, width), h: height, lift }
+}
+
+/// The extra travel uses the iOS rubber band curve. Keep it inside the
+/// surrounding glass, even if the user drags far outside the window.
+priv fn tension(over: f32, travel: f32) -> f32 {
+    over * 0.55 / (1.0 + 0.55 * over.abs() / travel)
+}
+
+/// Call with elapsed milliseconds and stop requesting frames at rest.
+pub fn frame(mut m: Motion, state: State, r: Rail, style: Style, elapsed_ms: f32, reduced: bool) -> Frame {
+    if r.travel <= 0.0 { return Frame {} }
+    let s = style.resolved()
+    let dt = std.num.clamp(finite(elapsed_ms, 0.0), 0.0, 1000.0) * 0.001
+    let held = state.held && !reduced
+    let a = if held && !(state.active is .High) { 1.0f32 } else { 0.0f32 }
+    let b = if held && !(state.active is .Low) { 1.0f32 } else { 0.0f32 }
+    let low = r.x(state.spec, state.preview.low)
+    let high = r.x(state.spec, state.preview.high)
+    let pos = if state.active is .High { high } else { low }
+    let over = if held { std.num.clamp(tension(state.excess, r.travel), -16.0, 16.0) * s.elasticity } else { 0.0f32 }
+    let moving = false
+    if reduced || state.immediate || s.response == 0.0 {
+        m.low.set(a)
+        m.high.set(b)
+        m.stretch.set(0.0)
+        m.end.set(over)
+    } else {
+        let omega = 7100.0f32 / std.num.max(45.0, s.response)
+        let speed = if held && m.tracking { (pos - m.previous).abs() / std.num.max(0.005, dt) } else { 0.0f32 }
+        let left = m.low.advance(a, omega * 1.25, dt)
+        let right = m.high.advance(b, omega * 1.25, dt)
+        let stretch = m.stretch.advance(std.num.min(1.0f32, speed / 930.0), omega * 1.7, dt)
+        moving = left || right || stretch
+        if held { m.end.set(over) }
+        else if m.end.advance(0.0, omega * 0.56, dt) { moving = true }
+    }
+    m.previous = pos
+    m.tracking = held
+    let pull = m.end.value
+    let left = std.num.min(0.0f32, pull)
+    let right = std.num.max(0.0f32, pull)
+    let range = state.spec.range
+    let x = low + left + if range { 0.0 } else { right }
+    let y = high + right
+    // Squeeze the two glass shapes before the handles would obscure each other.
+    let limit = if range { std.num.min(r.width, std.num.max(13.0f32, y - x - 2.0)) } else { r.width }
+    Frame {
+        low: thumb(s, x, m.low.value, m.stretch.value, limit),
+        high: if range { thumb(s, y, m.high.value, m.stretch.value, limit) } else { Lens {} },
+        start: r.inset + left, end: r.width - r.inset + right,
+        thickness: s.track * (1.0 - 0.3 * std.num.min(1.0f32, pull.abs() / 40.0)), moving,
+    }
+}

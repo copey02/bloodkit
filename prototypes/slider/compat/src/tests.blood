@@ -1,0 +1,106 @@
+namespace glass
+
+@derive(Copy)
+struct Model {
+    value: f32 = 25.0
+    changes: u64 = 0u64
+    stock: bool = false
+    styled: bool = false
+    rtl: bool = false
+    disabled: bool = false
+}
+@derive(Copy)
+enum Msg { Adjust(f32) }
+
+fn draw(s: Model, mut v: ui.View<Msg>) {
+    let spec = ui.kit.SliderSpec { max: 100.0, width: 216.0, step: 5.0, disabled: s.disabled }
+    let dir: ui.Direction = if s.rtl { .RightToLeft } else { .LeftToRight }
+    let limit = spec.max
+    v.col("root", ui.Box { style: v.style(ui.Style { direction: dir }) }) { mut v =>
+        if s.stock {
+            ui.kit.slider(mut v, "light", "Brightness", s.value, spec, .Dark) { n => .Adjust(std.num.min(n, limit)) }
+        } else if s.styled {
+            let style = slider.Style { thumb: 31.0, track: 9.0, accent: 0xFF621Eu32, response: 0.0 }
+            glass.styled_slider(mut v, "light", "Brightness", s.value, spec, .Dark, style) { n => .Adjust(std.num.min(n, limit)) }
+        } else {
+            glass.slider(mut v, "light", "Brightness", s.value, spec, .Dark) { n => .Adjust(std.num.min(n, limit)) }
+        }
+    }
+}
+
+fn change(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Adjust(n) { s.value = n; s.changes += 1u64 }
+    cmds
+}
+
+test "the same stock call, key and 24-point footprint support tab focus, activation, steps and pages" {
+    for stock in [true, false] {
+        let scene = ui.Scene.open<Msg>(64, 216.0, 64.0)
+        let window = ui.Window.headless(.Dark)
+        let model = Model { stock }
+        let _ = scene.step_with(model, mut window, ui.OutlineText {}, draw)
+        let root = ui.key("root").child("light")
+        let .Some(index) = scene.slab.shown.find(root) else { assert(false); return }
+        assert(scene.slab.shown.presented[index].h == 24.0 && scene.slab.shown.presented[index].w == 216.0)
+        let id = root.child("action")
+        scene.input_with(mut model, .Activate { id }, draw, change)
+        assert(model.value == 30.0 && model.changes == 1u64)
+        let _ = scene.step_with(model, mut window, ui.OutlineText {}, draw)
+        scene.input_with(mut model, .Focus { id }, draw, change)
+        scene.input_with(mut model, .Key { key: .Right }, draw, change)
+        assert(model.value == 35.0)
+        let _ = scene.step_with(model, mut window, ui.OutlineText {}, draw)
+        scene.input_with(mut model, .Key { key: .PageUp }, draw, change)
+        assert(model.value == 85.0)
+        let _ = scene.step_with(model, mut window, ui.OutlineText {}, draw)
+        scene.input_with(mut model, .Key { key: .Home }, draw, change)
+        assert(model.value == 0.0)
+        let _ = scene.step_with(model, mut window, ui.OutlineText {}, draw)
+        scene.input_with(mut model, .Key { key: .End }, draw, change)
+        assert(model.value == 100.0)
+    }
+}
+
+test "hit testing and clipping agree during a drag in both writing directions" {
+    for stock in [true, false] {
+        for rtl in [true, false] {
+            let scene = ui.Scene.open<Msg>(64, 216.0, 64.0)
+            let window = ui.Window.headless(.Light)
+            let s = Model { stock, rtl }
+            let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+            scene.input_with(mut s, .Down { x: 108.0, y: 12.0 }, draw, change)
+            scene.input_with(mut s, .Move { x: 148.0, y: 12.0 }, draw, change)
+            assert(s.value == if rtl { 30.0 } else { 70.0 })
+            scene.input_with(mut s, .Move { x: 250.0, y: 12.0 }, draw, change)
+            let count = s.changes
+            scene.input_with(mut s, .Up { x: 250.0, y: 12.0 }, draw, change)
+            assert(s.changes == count && s.value == if rtl { 0.0 } else { 100.0 })
+        }
+    }
+}
+
+test "a disabled control has no routes but remains discoverable" {
+    for stock in [true, false] {
+        let scene = ui.Scene.open<Msg>(64, 216.0, 64.0)
+        let window = ui.Window.headless(.Light)
+        let s = Model { stock, disabled: true }
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        let id = ui.key("root").child("light").child("action")
+        let .Some(node) = scene.a11y.node(id) else { assert(false); return }
+        assert((node.flags & ui.DISABLED) != 0u8 && scene.slab.out.hits.len() == 0u64)
+        scene.input_with(mut s, .Activate { id }, draw, change)
+        assert(s.value == 25.0 && s.changes == 0u64)
+    }
+}
+
+test "the pasted style controls thumb dimensions, glass, track height and accent" {
+    let scene = ui.Scene.open<Msg>(64, 216.0, 64.0)
+    let window = ui.Window.headless(.Dark)
+    let s = Model { styled: true }
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let root = ui.key("root").child("light").child("visual")
+    let .Some(t) = scene.slab.shown.find(root.child("thumb_row").child("thumb")) else { assert(false); return }
+    let .Some(f) = scene.slab.shown.find(root.child("track_row").child("track").child("fill")) else { assert(false); return }
+    assert(scene.slab.shown.presented[t].h == 31.0 && scene.slab.shown.style[t].glass is .Pill)
+    assert(scene.slab.shown.presented[f].h == 9.0 && scene.slab.shown.style[f].bg == .Some(ui.Color.srgb(255u8, 98u8, 30u8, 1.0)))
+}

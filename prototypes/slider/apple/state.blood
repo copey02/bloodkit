@@ -1,0 +1,122 @@
+namespace lumen
+
+pub struct Data { pub print: str = "" }
+
+@derive(Copy, Eq)
+pub enum Mode { Continuous, Stepped, Range }
+
+@derive(Copy, Eq)
+pub enum Control { Exposure, Saturation, Kelvin, Levels }
+
+pub struct Win {
+    pub exposure: slider.State = slider.State.new(slider.Spec { min: -2.0, max: 2.0 }, slider.Values { low: 0.0 })
+    pub saturation: slider.State = slider.State.new(slider.Spec { max: 250.0 }, slider.Values { low: 100.0 })
+    pub kelvin: slider.State = slider.State.new(slider.Spec { min: 3000.0, max: 8000.0, steps: 20u32 }, slider.Values { low: 5500.0 })
+    pub levels: slider.State = slider.State.new(slider.Spec { max: 255.0, steps: 255u32, range: true, min_gap: 48.0 }, slider.Values { low: 14.0, high: 241.0 })
+    pub mode: Mode = .Continuous
+    pub style: slider.Style = slider.Style.standard()
+    pub accent: bloodkit.Color = bloodkit.Color.hex(0x007AFFu32, 1.0)
+    pub appearance: u64 = 0u64
+    pub settings: bool = false
+    pub photo: str = ""
+}
+
+pub enum Msg {
+    Input(Control, slider.Event, slider.Rail, bool), Cancel, Mode(Mode),
+    Clear, Settings, Close, Reset, Copy, Choose, Photo, Pick(str), Restore,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let win = Win {}
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    if scene == "stepped" { win.mode = .Stepped }
+    if scene == "range" { win.mode = .Range }
+    if scene == "settings" { win.settings = true }
+    win
+}
+
+fn byte(c: f32) -> u32 { (std.num.clamp(c, 0.0, 1.0) * 255.0).round().to_u32() }
+
+fn Win.material(w: Win) -> slider.Style {
+    let style = w.style
+    style.accent = (byte(w.accent.r) << 16) | (byte(w.accent.g) << 8) | byte(w.accent.b)
+    style.resolved()
+}
+
+fn Win.grade(w: Win) -> bloodkit.PhotoGrade {
+    let span = w.levels.preview.high - w.levels.preview.low
+    bloodkit.PhotoGrade {
+        enabled: true, gain: (w.exposure.preview.low * 0.34657359).exp() * 255.0 / span,
+        saturation: w.saturation.preview.low / 100.0, warmth: (w.kelvin.preview.low - 5500.0) / 2500.0,
+        offset: -w.levels.preview.low / span,
+    }
+}
+
+fn Win.cancel(mut w: Win) {
+    let r = slider.Rail {}
+    let _ = w.exposure.handle(r, .Cancel)
+    let _ = w.saturation.handle(r, .Cancel)
+    let _ = w.kelvin.handle(r, .Cancel)
+    let _ = w.levels.handle(r, .Cancel)
+}
+
+fn supported(path: str) -> bool {
+    let lower = path.lower()
+    for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+fn adjust(mut s: slider.State, event: slider.Event, rail: slider.Rail, touch: bool, mut fx: bloodkit.Effects<Msg>) {
+    let was = s.preview
+    let _ = s.handle(rail, event)
+    if !touch || s.spec.steps == 0u32 || s.spec.range { return }
+    if event is .Down(_) { fx.haptic_prepare(bloodkit.HAPTIC_LEVEL) }
+    if was != s.preview && !(event is .Cancel) && !s.immediate {
+        fx.haptic(bloodkit.HAPTIC_LEVEL)
+    }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Input(control, event, rail, touch) => {
+            match control {
+                .Exposure => adjust(mut win.exposure, event, rail, touch, mut fx),
+                .Saturation => adjust(mut win.saturation, event, rail, touch, mut fx),
+                .Kelvin => adjust(mut win.kelvin, event, rail, touch, mut fx),
+                .Levels => adjust(mut win.levels, event, rail, touch, mut fx),
+            }
+        },
+        .Cancel => win.cancel(),
+        .Mode(mode) => { win.cancel(); win.mode = mode },
+        .Clear => {
+            let r = slider.Rail {}
+            let _ = win.exposure.handle(r, .Reset(slider.Values { low: 0.0 }))
+            let _ = win.saturation.handle(r, .Reset(slider.Values { low: 100.0 }))
+            let _ = win.kelvin.handle(r, .Reset(slider.Values { low: 5500.0 }))
+            let _ = win.levels.handle(r, .Reset(slider.Values { low: 0.0, high: 255.0 }))
+        },
+        .Settings => { win.cancel(); win.settings = true },
+        .Close => win.settings = false,
+        .Reset => {
+            win.style = slider.Style.standard()
+            win.accent = bloodkit.Color.hex(win.style.accent, 1.0)
+            win.appearance = 0u64
+        },
+        .Copy => { fx.copy_text(win.material().literal()); fx.announce("Blood style copied") },
+        .Choose => fx.open_files("image", "Choose a photo"),
+        .Photo => fx.pick_photo("photo"),
+        .Pick(path) => {
+            if supported(path) { win.cancel(); win.photo = move path }
+            else { fx.alert("Choose a photograph", "Open an image file to try the sliders.") }
+        },
+        .Restore => { win.cancel(); win.photo = "" },
+    }
+}
