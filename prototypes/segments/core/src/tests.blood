@@ -1,0 +1,185 @@
+namespace segments
+
+fn sample_rail() -> Rail { measure(Measure { count: 3u32, available: 500.0, widest: 57.0 }, Style {}) }
+fn at(x: f32) -> Point { Point { x, y: 26.0 } }
+
+test "one geometry drives drawing, padding, hit testing and icon-only targets" {
+    let r = sample_rail()
+    assert(r.width == 322.0 && r.height == 52.0 && r.slot == 104.0)
+    assert(r.center(0u32) == 57.0 && r.center(2u32) == 265.0)
+    assert(r.hit(-1.0, 3u32) == 0u32 && r.hit(500.0, 3u32) == 2u32)
+    assert(r.hit(108.9, 3u32) == 0u32 && r.hit(109.0, 3u32) == 1u32)
+    let icons = measure(Measure { count: 3u32, available: 390.0, format: .Icons }, Style {})
+    assert(icons.icon == 22.0 && !icons.label && icons.slot >= 44.0 && icons.height >= 44.0)
+}
+
+test "both stacks on narrow screens and returns to one row with room" {
+    let m = Measure { count: 3u32, available: 310.0, format: .Both, font: 24.0, widest: 91.0 }
+    let a = measure(m, Style {})
+    m.available = 680.0
+    let b = measure(m, Style {})
+    assert(a.width == 310.0 && a.stacked && a.height == b.height + 20.0)
+    assert(!b.stacked && b.icon == 18.0 && b.label && b.radius == b.height * 0.5)
+    m.width = 300.0
+    assert(measure(m, Style {}).width == 300.0)
+}
+
+test "the empty and single-item cases are inert and a missing choice falls back to zero" {
+    let zero = State.new(0u32, 1u32)
+    assert(zero.handle(Rail {}, .Previous) is .None && !zero.held)
+    assert(measure(Measure { count: 0u32, available: 280.0 }, Style {}).width == 0.0)
+    for w in [0.0f32, 3.0, 4.0, std.f32.NAN, std.f32.INFINITY] {
+        assert(measure(Measure { count: 2u32, available: w }, Style {}).slot == 0.0)
+    }
+    let r = measure(Measure { count: 1u32, available: 220.0 }, Style {})
+    let s = State.new(1u32, 5u32)
+    assert(s.choice == 0u32 && s.handle(r, .Next) is .None)
+    let _ = s.handle(r, .Down(at(1.0)))
+    assert(s.handle(r, .Up(at(r.width))) is .None && s.choice == 0u32)
+}
+
+test "press previews immediately, release emits once, tapping again is a no-op" {
+    let r = sample_rail()
+    let s = State.new(3u32, 0u32)
+    assert(s.handle(r, .Down(at(161.0))) is .None)
+    assert(s.held && !s.dragging && s.preview == 1u32 && s.choice == 0u32)
+    assert(s.handle(r, .Up(at(161.0))) is .Some(n) && n == 1u32)
+    assert(s == State.new(3u32, 1u32))
+    assert(s.handle(r, .Up(at(265.0))) is .None)
+    let _ = s.handle(r, .Down(at(161.0)))
+    assert(s.handle(r, .Up(at(161.0))) is .None)
+}
+
+test "touch slop, grab offset and a small dead band protect the midpoint" {
+    let s = State.new(3u32, 0u32)
+    let r = sample_rail()
+    let _ = s.handle(r, .Down(Point { x: 57.0, y: 26.0, touch: true }))
+    let _ = s.handle(r, .Move(at(63.0)))
+    assert(!s.dragging)
+    for x in [109.0f32, 111.0, 107.0] {
+        let _ = s.handle(r, .Move(at(x)))
+        assert(s.dragging && s.preview == 0u32)
+    }
+    let _ = s.handle(r, .Move(at(114.0)))
+    let _ = s.handle(r, .Move(at(108.0)))
+    assert(s.preview == 1u32 && s.choice == 0u32)
+    let _ = s.handle(r, .Cancel)
+    let _ = s.handle(r, .Down(at(108.0)))
+    assert(s.handle(r, .Up(at(161.0))) is .Some(n) && n == 1u32)
+}
+
+test "pulling away restores the value, reentry resumes and interruption forgets the pointer" {
+    let r = sample_rail()
+    let s = State.new(3u32, 1u32)
+    let _ = s.handle(r, .Down(at(57.0)))
+    let _ = s.handle(r, .Move(Point { x: 265.0, y: -25.0 }))
+    assert(s.outside && s.preview == 1u32 && s.choice == 1u32)
+    let _ = s.handle(r, .Move(at(265.0)))
+    assert(!s.outside && s.preview == 2u32)
+    assert(s.handle(r, .Cancel) is .None && !s.held)
+    assert(s.handle(r, .Up(at(265.0))) is .None)
+    assert(s == State.new(3u32, 1u32))
+    let _ = s.handle(r, .Down(at(265.0)))
+    assert(s.handle(r, .Up(Point { x: 265.0, y: 120.0 })) is .None)
+    let _ = s.handle(r, .Down(at(265.0)))
+    assert(s.handle(r, .Up(at(std.f32.NAN))) is .None && !s.held)
+}
+
+test "overscroll is bounded, never changes selection and stops at the end" {
+    let r = sample_rail()
+    let s = State.new(3u32, 0u32)
+    let _ = s.handle(r, .Down(at(57.0)))
+    let _ = s.handle(r, .Move(at(-12.0)))
+    assert(s.position < 0.0 && s.position > -0.1 && s.preview == 0u32)
+    assert(s.handle(r, .Up(at(-12.0))) is .None && s.position == 0.0)
+}
+
+test "keyboard wraps, supersedes a live drag and ignores a stale release" {
+    let s = State.new(3u32, 0u32)
+    let r = sample_rail()
+    let _ = s.handle(r, .Down(at(161.0)))
+    assert(s.handle(r, .Previous) is .Some(n) && n == 2u32 && s.immediate)
+    assert(s.handle(r, .Up(at(161.0))) is .None && s.choice == 2u32)
+    assert(s.handle(r, .Next) is .Some(start) && start == 0u32)
+    assert(s.handle(r, .Last) is .Some(end) && end == 2u32)
+    assert(s.handle(r, .Select(9u32)) is .None && s.choice == 2u32)
+    assert(s.handle(r, .First) is .Some(first) && first == 0u32)
+}
+
+test "the lens follows a scrub directly and settles over exactly one choice, then stops" {
+    let m = Motion {}
+    let r = sample_rail()
+    let s = State.new(3u32, 0u32)
+    let style = Style {}
+    let resting = frame(mut m, s, r, style, 0.0, false)
+    assert(!resting.moving && resting.cx == 57.0 && resting.width == r.slot)
+    let _ = s.handle(r, .Down(at(57.0)))
+    let lift = frame(mut m, s, r, style, 110.0, false)
+    assert(lift.lift > 0.75 && lift.height > r.height && lift.width > r.slot)
+    let _ = s.handle(r, .Move(at(143.0)))
+    let follow = frame(mut m, s, r, style, 16.0, false)
+    assert((follow.cx - 143.0).abs() < 0.01)
+    let _ = s.handle(r, .Up(at(143.0)))
+    let start = frame(mut m, s, r, style, 8.0, false)
+    assert(start.cx > follow.cx && start.moving && start.lift < follow.lift)
+    for _ in 0..60u64 { let _ = frame(mut m, s, r, style, 16.0, false) }
+    let end = frame(mut m, s, r, style, 0.0, false)
+    assert(!end.moving && end.cx == 161.0 && end.height == resting.height && end.width == resting.width)
+}
+
+test "pressing during a return retargets the existing spring without a jump" {
+    let m = Motion {}
+    let s = State.new(3u32, 0u32)
+    let r = sample_rail()
+    let _ = frame(mut m, s, r, Style {}, 0.0, false)
+    let _ = s.handle(r, .Down(at(265.0)))
+    let _ = frame(mut m, s, r, Style {}, 85.0, false)
+    let _ = s.handle(r, .Cancel)
+    let mid = frame(mut m, s, r, Style {}, 30.0, false)
+    let _ = s.handle(r, .Down(at(161.0)))
+    let caught = frame(mut m, s, r, Style {}, 0.0, false)
+    assert((caught.cx - mid.cx).abs() < 0.001 && caught.cx != 57.0 && caught.moving)
+    let _ = s.handle(r, .Up(at(161.0)))
+    let end = frame(mut m, s, r, Style {}, 1000.0, false)
+    assert(end.cx == 161.0 && !end.moving && s.choice == 1u32)
+}
+
+test "travel is invariant to display refresh rate" {
+    let a = Motion {}
+    let b = Motion {}
+    let s = State.new(3u32, 0u32)
+    let r = sample_rail()
+    let _ = frame(mut a, s, r, Style {}, 0.0, false)
+    let _ = frame(mut b, s, r, Style {}, 0.0, false)
+    let _ = s.handle(r, .Down(at(265.0)))
+    let _ = s.handle(r, .Up(at(265.0)))
+    for _ in 0..8u64 {
+        let slow = frame(mut a, s, r, Style {}, 1000.0 / 60.0, false)
+        let _ = frame(mut b, s, r, Style {}, 1000.0 / 120.0, false)
+        let fast = frame(mut b, s, r, Style {}, 1000.0 / 120.0, false)
+        assert((slow.cx - fast.cx).abs() < 0.01)
+    }
+}
+
+test "reduced motion and keyboard selection show the chosen item immediately" {
+    let r = sample_rail()
+    let s = State.new(3u32, 1u32)
+    let m = Motion {}
+    let initial = frame(mut m, s, r, Style {}, 0.0, false)
+    let _ = s.handle(r, .Down(at(265.0)))
+    let held = frame(mut m, s, r, Style {}, 16.0, true)
+    assert(held.cx == 265.0 && held.width == initial.width && held.height == initial.height && !held.moving)
+    let _ = s.handle(r, .First)
+    let first = frame(mut m, s, r, Style {}, 0.0, false)
+    assert(first.cx == 57.0 && first.lift == 0.0 && !first.moving)
+    let _ = s.handle(r, .Down(at(161.0)))
+    assert(!frame(mut m, s, r, Style { response: 0.0 }, 0.0, false).moving)
+}
+
+test "style limits protect the drawing and copied Blood stays locale independent" {
+    let s = Style { padding: -9.0, tint: 2.0, radius: 1000.0, response: -1.0, blur: 0.0, elasticity: 1.01, refraction: -2.0 }.resolved()
+    assert(s.padding == 2.0 && s.tint == 1.0 && s.radius == 60.0 && s.blur == 0.5 && s.response == 0.0)
+    assert(s.elasticity == 1.0 && s.refraction == 0.0)
+    assert(Style.standard().literal() == "segments.Style {\n    refraction: 0.82,\n    tint: 0.58,\n    blur: 10.0,\n    elasticity: 0.64,\n    padding: 5.0,\n    radius: 40.0,\n    response: 255.0,\n}")
+    assert(decimal(0.007) == "0.007" && decimal(0.9999) == "1.0")
+}

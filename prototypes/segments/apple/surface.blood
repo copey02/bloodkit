@@ -1,0 +1,171 @@
+namespace bloodkit
+
+@derive(Eq)
+pub struct SegmentItem {
+    pub label: str
+    pub symbol: str = ""
+}
+
+@derive(Eq)
+pub struct GlassSegments {
+    pub id: str
+    pub items: Vec<SegmentItem>
+    pub state: segments.State
+    pub rail: segments.Rail
+    pub style: segments.Style
+    pub x: f32
+    pub y: f32
+    pub font: f32
+    pub appearance: u64
+}
+
+priv struct SegmentTrack {
+    id: str
+    motion: segments.Motion = segments.Motion {}
+    time: f64 = 0.0
+}
+
+/// Read the two platform preferences needed for keyboard direction and layout.
+pub fn App.segment_metrics<Msg>(app: App<Msg>) -> (bool, f32) {
+    let scale = if app.is_ios() { ios_clamped_dt_scale(app.inputs.dynamic_type_scale) } else { 1.0 }
+    (app.inputs.is_rtl, fmin_f32(28.0, scale * 16.0))
+}
+
+/// A normal image command with a colour treatment, sampled again by the lens.
+pub fn CanvasScope.treated_photo<Msg>(mut cv: CanvasScope<Msg>, path: str, treatment: u32) {
+    cv.image(path, 0.0, 0.0, cv.width, cv.height, 0.0)
+    cv.cmds[cv.cmds.len() - 1u64].treatment = treatment
+}
+
+priv fn ui_segment_event(d: CanvasDrag, rail: segments.Rail, touch: bool) -> segments.Event {
+    let p = segments.Point { x: d.raw_x * rail.width, y: d.raw_y * rail.height, touch }
+    match d.phase {
+        .Began => .Down(p), .Changed => .Move(p), .Ended => .Up(p), .Cancelled => .Cancel,
+    }
+}
+
+/// One adjustable accessibility element, with each increment taking a whole step.
+/// BloodKit mirrors the canvas and the drag coordinates together in RTL windows.
+pub fn CanvasScope.glass_segments<Msg>(
+    mut cv: CanvasScope<Msg>, id: str, label: str, items: [SegmentItem], state: segments.State,
+    rail: segments.Rail, style: segments.Style, x: f32, y: f32, font: f32, appearance: u64, touch: bool,
+    emit: (segments.Event) -> Msg from { emit }
+) {
+    if rail.slot <= 0.0 || state.count.to_u64() != items.len() || state.choice.to_u64() >= items.len() { return }
+    let value = items[state.choice.to_u64()].label
+    let options = CanvasDragOptions.new().with_value(rail.center(state.choice) / rail.width, value)
+    let key = ui_canvas_drag_region(mut cv, id, x, y, rail.width, rail.height, label, move options)
+    cv.regions[cv.regions.len() - 1u64].step = rail.slot / rail.width
+    for i in 0..cv.drags.len() {
+        if ui_canvas_drag_is(cv, i, key) {
+            cv.emitted.push(emit(ui_segment_event(ui_canvas_drag_at(cv, i), rail, touch)))
+        }
+    }
+    let copy = Vec.new<SegmentItem>()
+    for item in items { copy.push(item.clone()) }
+    cv.lenses.push(GlassSegments { id: move key, items: move copy, state, rail, style: style.resolved(), x, y, font, appearance })
+}
+
+priv fn ui_segment_frame(mut rt: UiWindowRuntime, part: GlassSegments, reduced: bool) -> segments.Frame {
+    let index = rt.segment_tracks.len()
+    for i in 0..rt.segment_tracks.len() {
+        if rt.segment_tracks[i].id == part.id { index = i; break }
+    }
+    if index == rt.segment_tracks.len() { rt.segment_tracks.push(SegmentTrack { id: part.id.clone() }) }
+    let elapsed = fmin_f32(32.0, ((rt.last_now_s - rt.segment_tracks[index].time) * 1000.0).to_f32())
+    rt.segment_tracks[index].time = rt.last_now_s
+    let f = segments.frame(mut rt.segment_tracks[index].motion, part.state, part.rail, part.style, elapsed, reduced)
+    if f.moving { rt.motion.moves = true }
+    f
+}
+
+priv fn ui_segment_glass(mut ctx: RenderContext, r: Rect, part: GlassSegments, f: segments.Frame, light: bool) {
+    let layer = LAYER_GLASS_CHROME
+    let s = part.style
+    let flat = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let radius = part.rail.radius
+    let a = 0.29 + s.tint * 0.47
+    let tint = if light { Color.hex(0xFCFEFFu32, a) } else { Color.hex(0x101317u32, a + 0.09) }
+    let stroke = fmax_f32(0.55, 1.0 / fmax_f32(1.0, ctx.scale))
+    ctx_add_shadow(mut ctx, layer, r, radius, 10.0, 6.0, Color.black(0.14), true)
+    ctx_add_shadow(mut ctx, layer, r, radius, 2.5, 1.5, Color.black(0.11), true)
+    if flat {
+        ctx_add_rect(mut ctx, layer, r, if light { Color.hex(0xD9DBE0u32, 1.0) } else { Color.hex(0x16171Au32, 1.0) },
+            radius, 1.0, ctx.palette.border_strong)
+    } else {
+        ctx_add_frosted_glass(mut ctx, layer, r, radius, tint, s.blur, 1.0)
+        ctx_add_rect(mut ctx, layer, r, Color.clear(), radius, stroke, Color.white(if light { 0.55 } else { 0.26 }))
+    }
+    let lens = Rect.new(r.x + f.cx - f.width * 0.5, r.y + f.cy - f.height * 0.5, f.width, f.height)
+    ctx_add_shadow(mut ctx, layer, lens, f.radius, 3.0, 1.5 + f.lift, Color.black(0.24 + f.lift * 0.12), true)
+    let face = if light { Color.white(s.tint) } else { Color.hex(0x363B42u32, s.tint) }
+    if flat {
+        ctx_add_rect(mut ctx, layer, lens, if light { Color.white(1.0) } else { Color.hex(0x464C55u32, 1.0) },
+            f.radius, 1.25, if light { Color.black(0.85) } else { Color.white(0.9) })
+    } else {
+        let i = clamp_l(layer)
+        let n = ctx.ui_layers[i].len()
+        ctx_add_frosted_glass(mut ctx, layer, lens, f.radius, face, s.blur, 1.0)
+        if ctx.ui_layers[i].len() > n {
+            ctx.ui_layers[i][n].params4 = Vec4 { x: 1.0, y: s.refraction, z: f.lift, w: 0.0 }
+        }
+    }
+}
+
+// SF's optical size changes its metrics as text scales. Fit all labels together
+// and remeasure, leaving room for the very small enlargement on press.
+priv fn ui_segment_font(mut ctx: RenderContext, part: GlassSegments) -> f32 needs { BkHost } {
+    let rail = part.rail
+    if !rail.label { return part.font }
+    let prefix = if rail.icon > 0.0 && !rail.stacked { rail.icon * 1.064 + 7.0 } else { 0.0 }
+    let width = fmax_f32(1.0, (rail.slot - 15.0 - prefix) / 1.064)
+    let size = part.font
+    for _ in 0..3u64 {
+        let widest = 0.0f32
+        for item in part.items.view_of() {
+            widest = fmax_f32(widest, ctx_measure_text(mut ctx, item.label, size, 520u32, false).w)
+        }
+        if widest <= width || size <= 12.0 { break }
+        size = fmax_f32(12.0, size * width / widest - 0.25)
+    }
+    size
+}
+
+priv fn ui_draw_segments(mut rt: UiWindowRuntime, mut ctx: RenderContext, cr: Rect, part: GlassSegments) needs { BkHost } {
+    let reduced = ctx_reduce_motion(ctx)
+    let f = ui_segment_frame(mut rt, part, reduced)
+    let rail = part.rail
+    let r = Rect.new(cr.x + part.x, cr.y + part.y, rail.width, rail.height)
+    let light = if part.appearance == 0u64 { ctx.is_light_mode } else { part.appearance == 1u64 }
+    let ink = if light { Color.hex(0x15161Bu32, 1.0) } else { Color.white(1.0) }
+    let layer = LAYER_GLASS_CHROME
+    ui_segment_glass(mut ctx, r, part, f, light)
+    let label_size = ui_segment_font(mut ctx, part)
+    ctx_push_decorative(mut ctx)
+    for i in 0..part.items.len() {
+        let item = part.items[i]
+        let mid = rail.center(i.to_u32())
+        let x = r.x + mid
+        let y = rect_center_y(r)
+        let weight = fmax_f32(0.0, 1.0 - (mid - f.cx).abs() / rail.slot)
+        let scale = if reduced { 1.0f32 } else { 1.0 + weight * f.lift * 0.064 }
+        let icon = rail.icon * scale
+        let both = icon > 0.0 && rail.label
+        let prefix = if both && !rail.stacked { icon + 7.0 } else { 0.0 }
+        let size = label_size * scale
+        let room = fmax_f32(1.0, rail.slot - prefix - 14.0)
+        let text = if rail.label { ctx_measure_text(mut ctx, item.label, size, 520u32, false) } else { Size.new(0.0, 0.0) }
+        let width = fmin_f32(room, text.w)
+        if icon > 0.0 {
+            let sx = if prefix > 0.0 { x - (width + 7.0) * 0.5 } else { x }
+            let sy = if rail.stacked { y - (text.h + 4.0) * 0.5 } else { y }
+            ctx_add_symbol(mut ctx, layer, item.symbol, sx, sy, icon, 490u32, ink, VIBRANCY_NONE)
+        }
+        if rail.label {
+            let ty = y + if rail.stacked { (icon + 4.0) * 0.5 } else { 0.0 }
+            let _ = ctx_add_text_truncated(mut ctx, layer, item.label, x + (prefix - width) * 0.5,
+                ty - text.h * 0.5, room, size, 520u32, false, ink, VIBRANCY_NONE)
+        }
+    }
+    ctx_pop_decorative(mut ctx)
+}

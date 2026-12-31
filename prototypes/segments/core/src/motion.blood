@@ -1,0 +1,97 @@
+namespace segments
+
+/// Step an analytic critically damped spring. Retargeting keeps the current velocity.
+/// One unit of travel is one item, so changing the width doesn't restart an animation.
+@derive(Copy, Eq)
+struct Spring {
+    value: f32 = 0.0
+    speed: f32 = 0.0
+}
+
+priv fn Spring.set(mut v: Spring, x: f32) {
+    v.value = x
+    v.speed = 0.0
+}
+
+priv fn Spring.advance(mut v: Spring, goal: f32, omega: f32, seconds: f32) -> bool {
+    let delta = v.value - goal
+    let k = v.speed + delta * omega
+    let decay = (-omega * seconds).exp()
+    v.value = goal + (delta + k * seconds) * decay
+    v.speed = (v.speed - k * omega * seconds) * decay
+    if (v.value - goal).abs() < 0.0004 && v.speed.abs() < 0.012 {
+        v.set(goal)
+        return false
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub struct Motion {
+    ready: bool = false
+    direct: bool = false
+    travel: Spring = Spring {}
+    lift: Spring = Spring {}
+    stretch: Spring = Spring {}
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Frame {
+    /// Centre in the rail's local coordinate system. Labels stay fixed at Rail.center(i).
+    pub cx: f32 = 0.0
+    pub cy: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub lift: f32 = 0.0
+    pub moving: bool = false
+}
+
+/// Advance only when drawing. A host should stop its display link when moving is false.
+/// The finger owns position during tracking. Springs take over on release or interruption.
+pub fn frame(mut motion: Motion, state: State, rail: Rail, style: Style, elapsed_ms: f32, reduced: bool) -> Frame {
+    if rail.slot <= 0.0 || state.count == 0u32 { return Frame {} }
+    let s = style.resolved()
+    let dt = std.num.clamp(elapsed_ms, 0.0, 1000.0) * 0.001
+    let instant = reduced || state.immediate || s.response == 0.0
+    let tracking = state.dragging && !state.outside
+    let goal = state.position
+    let held = state.held && !state.outside
+    let pressure: f32 = if held { 1.0 } else { 0.0 }
+    let moving = false
+    if !motion.ready || instant {
+        motion.travel.set(goal)
+        motion.lift.set(pressure)
+        motion.stretch.set(0.0)
+        motion.ready = true
+    } else {
+        let w = 6900.0f32 / std.num.max(45.0, s.response)
+        if tracking {
+            let v = (goal - motion.travel.value) / std.num.max(0.004, dt)
+            motion.travel.speed = std.num.clamp(v, -9.0, 9.0)
+            motion.travel.value = goal
+        } else {
+            if motion.direct {
+                // Limit throw to a fraction of a slot, even at the slowest response.
+                let bound = w * 0.35 * s.elasticity
+                motion.travel.speed = if state.outside { 0.0 } else { std.num.clamp(motion.travel.speed, -bound, bound) }
+            }
+            moving = motion.travel.advance(goal, w, dt)
+        }
+        let lifting = motion.lift.advance(pressure, w * 1.38, dt)
+        let reach = std.num.min(1.0, motion.travel.speed.abs() * 0.075)
+        let stretching = motion.stretch.advance(reach, w * 1.85, dt)
+        moving = moving || lifting || stretching
+    }
+    motion.direct = tracking
+    let lift = motion.lift.value
+    let amount = if reduced { 0.0f32 } else { s.elasticity }
+    let w = rail.slot + amount * (lift * 14.0 + motion.stretch.value * 18.0)
+    let h = rail.height - 2.0 * rail.pad + amount * (lift * 20.0 - motion.stretch.value * 3.0)
+    let radius = if rail.radius >= rail.height * 0.5 { h * 0.5 }
+        else { std.num.max(2.0, rail.radius - rail.pad + amount * lift * 6.0) }
+    Frame {
+        cx: rail.pad + (motion.travel.value + 0.5) * rail.slot, cy: rail.height * 0.5,
+        width: w, height: h, lift, moving, radius: std.num.min(radius, std.num.min(w, h) * 0.5),
+    }
+}

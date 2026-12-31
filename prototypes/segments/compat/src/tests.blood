@@ -1,0 +1,90 @@
+namespace glass
+
+@derive(Copy)
+struct Model { choice: u64 = 0u64, calls: u64 = 0u64, stock: bool = false }
+@derive(Copy)
+enum Msg { Pick(u64) }
+
+fn sample(s: Model, mut v: ui.View<Msg>) {
+    let labels = ["Original", "Vivid", "Mono"]
+    let selection = s.choice
+    v.col("root", ui.Box.fill()) { mut v =>
+        if s.stock {
+            ui.kit.segments(mut v, "print", labels, s.choice, 322.0, .Dark) { i => .Pick(if i < 3u64 { i } else { selection }) }
+        } else {
+            glass.segments(mut v, "print", labels, s.choice, 322.0, .Dark) { i => .Pick(if i < 3u64 { i } else { selection }) }
+        }
+    }
+}
+
+fn apply(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Pick(n) { s.choice = n; s.calls += 1u64 }
+    cmds
+}
+
+test "a kit call can switch to glass with the same callback, key path and selectable role" {
+    for stock in [true, false] {
+        let w = ui.Scene.open<Msg>(64, 322.0, 70.0)
+        let sh = ui.Window.headless(.Dark)
+        let s = Model { stock }
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, sample)
+        let .Some(row) = w.slab.shown.find(ui.key("root").child("print")) else { assert(false); return }
+        assert(w.slab.shown.presented[row].h == 30.0 && w.slab.shown.presented[row].w == 322.0)
+        let id = ui.key("root").child("print").child("items").child("Vivid")
+        w.input_with(mut s, .Activate { id }, sample, apply)
+        let _ = w.step_with(s, mut sh, text, sample)
+        assert(s.calls == 1u64 && s.choice == 1u64)
+        let .Some(node) = w.a11y.node(id) else { assert(false); return }
+        assert((node.flags & ui.SELECTED) != 0u8)
+    }
+}
+
+test "a captured stock ui.View drag emits exactly once on release" {
+    let w = ui.Scene.open<Msg>(64, 322.0, 70.0)
+    let sh = ui.Window.headless(.Light)
+    let s = Model {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sample)
+    w.input_with(mut s, .Down { x: 57.0, y: 15.0 }, sample, apply)
+    w.input_with(mut s, .Move { x: 162.0, y: 15.0 }, sample, apply)
+    assert(s.calls == 0u64 && s.choice == 0u64)
+    w.input_with(mut s, .Up { x: 265.0, y: 15.0 }, sample, apply)
+    assert(s.calls == 1u64 && s.choice == 2u64)
+}
+
+fn styled(s: Model, mut v: ui.View<Msg>) {
+    let style = segments.Style { radius: 12.0, padding: 7.0, response: 0.0 }
+    v.col("root", ui.Box.fill()) { mut v =>
+        glass.styled_segments(mut v, "print", ["Original", "Vivid", "Mono"], s.choice, 320.0, .Light, style) { n => .Pick(n) }
+        glass.segments(mut v, "empty", [], 0u64, 100.0, .Light) { n => .Pick(n) }
+        glass.segments(mut v, "tiny", ["A", "B"], 0u64, 4.0, .Light) { n => .Pick(n) }
+        glass.segments(mut v, "invalid", ["A", "B"], 0u64, std.f32.NAN, .Light) { n => .Pick(n) }
+    }
+}
+
+test "the optional style passes through shared Blood sizing and empty rows make no nodes" {
+    let w = ui.Scene.open<Msg>(96, 320.0, 120.0)
+    let sh = ui.Window.headless(.Light)
+    let s = Model { choice: 2u64 }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, styled)
+    let key = ui.key("root").child("print")
+    let .Some(track) = w.slab.shown.find(key) else { assert(false); return }
+    assert(w.slab.shown.presented[track].h == 56.0 && w.slab.shown.style[track].radius == 12.0)
+    let .Some(plate) = w.slab.shown.find(key.child("rail").child("choice")) else { assert(false); return }
+    assert(w.slab.shown.presented[plate].x == 211.0 && w.slab.shown.presented[plate].w == 102.0)
+    for id in ["empty", "tiny", "invalid"] { assert(w.slab.shown.find(ui.key("root").child(id)) is .None) }
+}
+
+test "a cancelled or abandoned stock-host gesture does not select a neighbouring button" {
+    let w = ui.Scene.open<Msg>(64, 322.0, 70.0)
+    let sh = ui.Window.headless(.Light)
+    let s = Model { choice: 1u64 }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sample)
+    w.input_with(mut s, .Down { x: 160.0, y: 15.0 }, sample, apply)
+    w.input_with(mut s, .Move { x: 255.0, y: 15.0 }, sample, apply)
+    w.input_with(mut s, .Cancel, sample, apply)
+    assert(s.calls == 0u64 && s.choice == 1u64)
+    w.input_with(mut s, .Down { x: 160.0, y: 15.0 }, sample, apply)
+    w.input_with(mut s, .Up { x: 255.0, y: -90.0 }, sample, apply)
+    assert(s.calls == 0u64 && s.choice == 1u64)
+}
