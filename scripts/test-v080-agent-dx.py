@@ -222,7 +222,8 @@ def number(control):
 def compile_host(tmp):
     (tmp / "host.m").write_text(HOST)
     done = subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-mmacosx-version-min=14.0",
-                           "-I" + str(ROOT / "bloodkit/dev"), "-I" + str(ROOT / "bloodkit/mac"), str(tmp / "host.m"), "-framework", "AppKit",
+                           "-I" + str(ROOT / "bloodkit/dev"), "-I" + str(ROOT / "bloodkit/mac"), str(tmp / "host.m"),
+                           str(SCRIPTS / "gallery/mac_capture.m"), "-framework", "AppKit",
                            "-framework", "QuartzCore", "-o", str(tmp / "host")], capture_output=True, text=True)
     if done.returncode:
         sys.exit("the host doesn't compile:\n" + done.stderr)

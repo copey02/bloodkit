@@ -356,7 +356,11 @@ Run './bin/bk shaders'" "$compile" --check
     mkdir no-ios
     printf '#!/bin/bash\ncase "$*" in *--show-sdk-path*) exit 1 ;; esac\nexec /usr/bin/xcrun "$@"\n' > no-ios/xcrun
     chmod +x no-ios/xcrun
-    expect "app: shaders without the iOS SDKs" 0 "compiled.sha256 not updated" env PATH="$TMP/broken/no-ios:$PATH" ./bin/bk shaders
+    local no_ios_path="$PWD/no-ios:$PATH"
+    expect "app: CI requires the iOS SDKs" 1 "Error: iphoneos SDK not found" \
+        env CI=true PATH="$no_ios_path" ./bin/bk shaders
+    expect "app: shaders without the iOS SDKs" 0 "compiled.sha256 not updated" \
+        env -u CI PATH="$no_ios_path" ./bin/bk shaders
     expect "app: old iOS libraries" 1 "  shaders/liquid_glass.metal" "$compile" --check
     ./bin/bk shaders > /dev/null
     echo 'fragment float4 bk_cli_test() { return float4(1); }' >> "$kit/shaders/liquid_glass.metal"

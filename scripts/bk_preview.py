@@ -100,7 +100,8 @@ def build(platform, home, compiler):
         return
     shutil.copyfile(GALLERY / "mac_entry.blood.in", ws / "gallery" / "src" / "entry.blood")
     harness = subprocess.Popen(["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror", "-dynamiclib",
-                                str(ROOT / "scripts" / "look" / "mac_harness.m"), "-o", str(home / "harness.dylib"),
+                                str(ROOT / "scripts" / "look" / "mac_harness.m"), str(GALLERY / "mac_capture.m"),
+                                "-o", str(home / "harness.dylib"),
                                 "-framework", "Cocoa", "-framework", "QuartzCore"])
     try:
         run("the build", [ws / "scripts" / "build-mac.sh", "--entry", "gallery.main", "--name", "Gallery", "--bundle-id",
@@ -256,11 +257,20 @@ def main():
     text = "largest" if args.large_text else "default"
 
     with tempfile.TemporaryDirectory(prefix=".shots.", dir=home) as tmp:
-        if args.all:  # a few at a time: each is an app of its own
+        def capture(scene):
+            return shoot(platform, bundle, home, scene, looks, size, tmp, text)
+
+        if args.all:
+            # AppKit draws the glass in a covered child window differently. Finish
+            # the main windows first, then shoot each sheet or popover on its own.
             with ThreadPoolExecutor(max_workers=4) as pool:
-                taken = [p for shots in pool.map(lambda s: shoot(platform, bundle, home, s, looks, size, tmp, text), chosen) for p in shots]
+                jobs = {s["id"]: pool.submit(capture, s) for s in chosen if platform != "mac" or s["surface"] == "main"}
+            taken = []
+            for scene in chosen:  # preserve the contact sheet order
+                job = jobs.get(scene["id"])
+                taken.extend(job.result() if job else capture(scene))
         else:
-            taken = shoot(platform, bundle, home, chosen[0], looks, size, tmp, text)
+            taken = capture(chosen[0])
         shots = home / "shots"
         shots.mkdir(exist_ok=True)
         kept = []
