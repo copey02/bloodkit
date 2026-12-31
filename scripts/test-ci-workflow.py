@@ -92,6 +92,13 @@ def expect(name, got, mode, flags=''):
 
 
 for paths, mode, flags in [
+    (['prototypes/slider/core/src/input.blood', 'prototypes/slider/web/slider.js'], 'prototype', ''),
+    (['prototypes/composer/Headlands.jpg', 'prototypes/slider/apple/lens.metal'], 'prototype', ''),
+    (['prototypes/slider/README.md', 'README.md'], 'code', ''),
+    (['prototypes/slider/build.py', 'bloodkit/src/ui.blood'], 'code', 'b'),
+    (['prototypes/slider/build.py', 'workspace.blood'], 'code', 'ibe'),
+    (['prototypes/slider/build.py', '.github/workflows/ci.yml'], 'code', 'sibe'),
+    (['prototypes-old/slider/build.py'], 'code', ''),
     (['README.md', 'docs/API.md', 'skills/bloodkit/SKILL.md', 'AGENTS.md', 'CONTRIBUTING.md', 'CHANGELOG.md'], 'docs', ''),
     (['.github/ISSUE_TEMPLATE/bug.yml'], 'docs', ''),
     (['Benchmarks/mac/metrics.py', 'README.md'], 'bench', ''),
@@ -152,6 +159,11 @@ for paths, mode, flags in [
     expect(' '.join(paths).replace('\n', '\\n'), outputs('pull_request', paths), mode, flags)
 expect('rename bloodkit/src/ui.blood to docs/ui.md',
        outputs('pull_request', rename=('bloodkit/src/ui.blood', 'docs/ui.md')), 'code', 'b')
+expect('move library code into a prototype',
+       outputs('pull_request', rename=('bloodkit/src/ui.blood', 'prototypes/slider/ui.blood')), 'code', 'b')
+expect('move a prototype into the library',
+       outputs('pull_request', rename=('prototypes/slider/ui.blood', 'bloodkit/src/ui.blood')), 'code', 'b')
+expect('empty diff', outputs('pull_request'), 'docs')
 for event in ['push', 'schedule', 'workflow_dispatch']:
     expect(f'{event}, only README.md', outputs(event, ['README.md']), 'code', 'sibe')
 
@@ -216,20 +228,20 @@ def should_pass(event, changes, mode, job, flags):
         return False
     if event != 'pull_request':
         return mode == 'code' and job == 'success' and set(flags) == {'true'}
-    if mode in ('docs', 'bench', 'meta'):
+    if mode in ('prototype', 'docs', 'bench', 'meta'):
         return job == 'skipped' and set(flags) == {'false'}
     return job == 'success' and (mode == 'code' or mode == 'tools' and flags[2:] == ('false', 'false'))
 
 
 cases = [(event, 'success', mode, job, flags)
          for event in ['pull_request', 'push']
-         for mode in ['docs', 'bench', 'meta', 'tools', 'code', '', 'other']
+         for mode in ['prototype', 'docs', 'bench', 'meta', 'tools', 'code', '', 'other']
          for job in ['success', 'skipped', 'failure', 'cancelled', '']
          for flags in itertools.chain(itertools.product(['true', 'false'], repeat=4) if job in ('success', 'skipped') else [],
                                       [('false',) * 4, ('true',) * 4, ('', 'false', 'false', 'false'), ('false', 'false', 'false', 'x')])]
 cases += [(event, changes, mode, job, flags) for event in ['pull_request', 'push', 'schedule', 'workflow_dispatch']
           for changes in ['success', 'failure', 'cancelled', 'skipped', '']
-          for mode, job in [('docs', 'skipped'), ('code', 'success'), ('', 'skipped')]
+          for mode, job in [('prototype', 'skipped'), ('docs', 'skipped'), ('code', 'success'), ('', 'skipped')]
           for flags in [('false',) * 4, ('true',) * 4]]
 # One shell for all of them. A process for each would take a quarter of a minute.
 runner = 'verdict() {\n' + verdict + '\n}\nwhile IFS=, read -r GITHUB_EVENT_NAME CHANGES MODE CHECK RUN_SHADERS RUN_IOS_PACKAGING ' \

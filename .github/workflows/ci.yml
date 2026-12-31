@@ -4,6 +4,8 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['prototypes/**']
+  # Keep the workflow on PRs so the required ci-ok check can report.
   pull_request:
   workflow_dispatch:
   schedule:
@@ -56,7 +58,9 @@ jobs:
             git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/files"
             mode=docs
             archive=false
+            prototypes_only=true
             while IFS= read -r -d '' path; do
+              if [[ "$path" != prototypes/* ]]; then prototypes_only=false; fi
               # From light to heavy: docs, bench, meta, tools, code. The heaviest path decides, and an unknown one is code.
               case "$path" in
                 README.md|CHANGELOG.md|AGENTS.md|CLAUDE.md|CONTRIBUTING.md|SECURITY.md) ;;
@@ -109,6 +113,8 @@ jobs:
               esac
             done < "$RUNNER_TEMP/files"
 
+            # Only a nonempty, isolated prototype diff is verified entirely locally.
+            if [[ "$prototypes_only" == true && -s "$RUNNER_TEMP/files" ]]; then mode=prototype; fi
             case "$mode" in
               code) ;;
               tools)
@@ -132,10 +138,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: VERSION, changelog and README agree
+        if: steps.diff.outputs.mode != 'prototype'
         run: python3 scripts/test-release-files.py
 
       - name: Check the scripts and workflows, and what needs no Mac
-        if: steps.diff.outputs.mode != 'docs'
+        if: steps.diff.outputs.mode != 'prototype' && steps.diff.outputs.mode != 'docs'
         run: |
           git ls-files -z -- bin/bk '*.sh' | xargs -0 -n1 bash -n
           git ls-files -z -- '*.py' | xargs -0 python3 -c 'import sys; [compile(open(f, "rb").read(), f, "exec") for f in sys.argv[1:]]'
@@ -146,7 +153,7 @@ jobs:
           ./scripts/test-local-lock.sh
 
       - name: Test benchmark metrics and reports
-        if: steps.diff.outputs.mode != 'docs'
+        if: steps.diff.outputs.mode != 'prototype' && steps.diff.outputs.mode != 'docs'
         run: |
           python3 -B Benchmarks/mac/test_metrics.py
           python3 -B Benchmarks/albums/test_report.py
@@ -560,7 +567,7 @@ jobs:
             esac
           done
           case "$GITHUB_EVENT_NAME:$MODE:$CHECK" in
-            pull_request:docs:skipped|pull_request:bench:skipped|pull_request:meta:skipped)
+            pull_request:prototype:skipped|pull_request:docs:skipped|pull_request:bench:skipped|pull_request:meta:skipped)
               # No Mac ran, so nothing may have asked for one.
               [[ "$RUN_SHADERS$RUN_IOS_PACKAGING$RUN_STARTER_BUILDS$RUN_EXAMPLES_BUILD" == falsefalsefalsefalse ]] || exit 1 ;;
             pull_request:tools:success)
