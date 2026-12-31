@@ -1,0 +1,84 @@
+namespace segments
+
+/// Optical distances and sizes are in points. Response is the settling time in milliseconds.
+/// Elasticity changes the lift and stretch of the lens, never the selected item.
+@derive(Copy, Eq, std.Json)
+pub struct Style {
+    pub refraction: f32 = 0.82
+    pub tint: f32 = 0.58
+    pub blur: f32 = 10.0
+    pub elasticity: f32 = 0.64
+    pub padding: f32 = 5.0
+    pub radius: f32 = 40.0
+    pub response: f32 = 255.0
+}
+
+pub fn Style.standard() -> Style { Style {} }
+
+pub fn Style.resolved(s: Style) -> Style {
+    Style {
+        refraction: std.num.clamp(s.refraction, 0.0, 1.0),
+        tint: std.num.clamp(s.tint, 0.0, 1.0),
+        blur: std.num.clamp(s.blur, 0.5, 24.0),
+        elasticity: std.num.clamp(s.elasticity, 0.0, 1.0),
+        padding: std.num.clamp(s.padding, 2.0, 10.0),
+        radius: std.num.clamp(s.radius, 4.0, 60.0),
+        response: std.num.clamp(s.response, 0.0, 650.0),
+    }
+}
+
+/// The three visual arrangements use the same labels and accessibility names.
+@derive(Copy, Eq)
+pub enum Format { Labels, Icons, Both }
+
+@derive(Copy, Eq)
+pub struct Measure {
+    pub count: u32
+    pub available: f32
+    pub format: Format = .Labels
+    /// Width of the widest label at the host font size, measured by the text engine.
+    pub widest: f32 = 0.0
+    pub font: f32 = 16.0
+    /// A positive width requests an exact track width, up to the available space.
+    pub width: f32 = 0.0
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Rail {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub pad: f32 = 0.0
+    pub slot: f32 = 0.0
+    pub icon: f32 = 0.0
+    pub label: bool = false
+    pub stacked: bool = false
+}
+
+pub fn measure(m: Measure, style: Style) -> Rail {
+    if m.count == 0u32 || !std.f32.is_finite(m.available) || m.available <= 4.0
+        || !std.f32.is_finite(m.width) || !std.f32.is_finite(m.widest) || !std.f32.is_finite(m.font) { return Rail {} }
+    let s = style.resolved()
+    let n = m.count.to_f32()
+    let text = !(m.format is .Icons)
+    let icon: f32 = if m.format is .Labels { 0.0 } else if text { 18.0 } else { 22.0 }
+    let gap: f32 = if m.format is .Both { 7.0 } else { 0.0 }
+    let content = if text { m.widest + icon + gap } else { icon }
+    let ideal = std.num.max(if text { 104.0f32 } else { 66.0f32 }, content + 36.0)
+    let width = std.num.min(m.available, if m.width > 0.0 { m.width } else { n * ideal + s.padding * 2.0 })
+    if width <= 4.0 { return Rail {} }
+    let pad = std.num.min(s.padding, width * 0.125)
+    let slot = (width - 2.0 * pad) / n
+    let stacked = m.format is .Both && slot < content + 20.0
+    let base = if text { std.num.max(42.0f32, m.font * 1.3 + 16.0) } else { 42.0f32 }
+    let height = std.num.max(44.0f32, base + 2.0 * pad + if stacked { 20.0 } else { 0.0 })
+    Rail { width, height, radius: std.num.min(s.radius, std.num.min(height, width) * 0.5), pad, slot, icon, label: text, stacked }
+}
+
+pub fn Rail.center(r: Rail, index: u32) -> f32 { r.pad + (index.to_f32() + 0.5) * r.slot }
+
+/// The first and last hit areas include the track padding.
+pub fn Rail.hit(r: Rail, x: f32, count: u32) -> u32 {
+    if r.slot <= 0.0 || count == 0u32 { return 0u32 }
+    std.num.clamp(((x - r.pad) / r.slot).floor(), 0.0, (count - 1u32).to_f32()).to_u32()
+}

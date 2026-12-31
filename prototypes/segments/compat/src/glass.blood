@@ -1,0 +1,82 @@
+namespace glass
+
+/// Stock Blood UI owns the scene and exposes only a committed choice through
+/// ui.kit.segments. Reconstruct the scrub from the captured item's start and end.
+priv fn release(e: ui.DragEvent, i: u64, choice: u64, count: u64, rail: segments.Rail, rtl: bool) -> Option<u64> {
+    if !(e.kind is .End) { return .None }
+    let index = if rtl { count - 1u64 - i } else { i }
+    let left = e.rect.x - index.to_f32() * rail.slot - rail.pad
+    let start = if rtl { rail.width - (e.start_x - left) } else { e.start_x - left }
+    let end = if rtl { rail.width - (e.x - left) } else { e.x - left }
+    let top = e.rect.y - rail.pad
+    let state = segments.State.new(count.to_u32(), choice.to_u32())
+    let _ = state.handle(rail, .Down(segments.Point { x: start, y: e.start_y - top }))
+    let up = segments.Point { x: end, y: e.y - top }
+    let _ = state.handle(rail, .Move(up))
+    if !state.held || state.outside { return .None }
+    let _ = state.handle(rail, .Up(up))
+    .Some(state.choice.to_u64())
+}
+
+/// Same call shape and key paths as ui.kit.segments, including capturing closures.
+/// The stock ui.View backend paints its own glass. No BloodKit app dependency.
+pub fn segments<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width: f32, theme: ui.tokens.Theme, pick: |u64| -> Msg) {
+    control(mut v, key, labels, choice, width, theme, segments.Style { padding: 2.0 }, true) { i => pick(i) }
+}
+
+/// Accepts the style copied from Prism. The stock renderer supplies its own
+/// rim and overlay blur, and interpolates the selected plate after a commit.
+pub fn styled_segments<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width: f32,
+    theme: ui.tokens.Theme, style: segments.Style, pick: |u64| -> Msg) {
+    control(mut v, key, labels, choice, width, theme, style.resolved(), false) { i => pick(i) }
+}
+
+priv fn control<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width: f32,
+    theme: ui.tokens.Theme, s: segments.Style, compact: bool, pick: |u64| -> Msg) {
+    let count = labels.len()
+    let rail = segments.measure(segments.Measure { count: count.to_u32(), available: width, width }, s)
+    if rail.slot <= 0.0 { return }
+    // Preserve ui.kit's 30-point desktop footprint and two-point content inset.
+    if compact { rail.height = 30.0; rail.radius = 15.0 }
+    let rtl = v.rtl()
+    let dark = theme is .Dark
+    let palette = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let alpha = 0.29 + s.tint * 0.47
+    let milk = 0.52 + s.tint * 0.42
+    let base = if dark { ui.Color.srgb(16u8, 19u8, 23u8, alpha + 0.09) } else { ui.Color.srgb(252u8, 254u8, 255u8, alpha) }
+    let face = if dark { ui.Color.srgb(64u8, 69u8, 78u8, milk) } else { ui.Color.srgb(255u8, 255u8, 255u8, milk) }
+    let shape: ui.Glass = if rail.radius < rail.height * 0.5 { .Surface } else { .Pill }
+    let spring = motion.Spring { duration: s.response * 0.001, bounce: s.elasticity * 0.08 }
+    let track = v.style(ui.Style {
+        radius: rail.radius, pad: ui.Insets.xy(rail.pad, rail.pad), bg: .Some(base), glass: shape, frost: s.blur / 24.0,
+    })
+    let radius = std.num.max(2.0f32, rail.radius - rail.pad)
+    v.stack(key, ui.Box { style: track, w: .Fixed { pt: width }, h: .Fixed { pt: rail.height } }) { mut v =>
+        v.row("rail", ui.Box.fill()) { mut v =>
+            v.decorative()
+            if choice < count {
+                v.spacer("left", .Fixed { pt: choice.to_f32() * rail.slot }, .Fill)
+                let lens = v.style(ui.Style {
+                    radius, transition: if s.response == 0.0 { .Snap } else { .Curve(spring) },
+                    bg: .Some(face), glass: shape, glass_rim: .Some(ui.GlassRim { prism: s.refraction * 0.4 }),
+                })
+                v.rect("choice", ui.Box { style: lens, w: .Fixed { pt: rail.slot }, h: .Fill })
+            }
+        }
+        v.row("items", ui.Box.fill()) { mut v =>
+            for i in 0..count {
+                let active = i == choice
+                let label = labels[i]
+                let style = v.style(ui.Style {
+                    font: ui.Font.aligned(if compact { 12.0 } else { 16.0 }, 0u8, .Center), radius, bg: .Some(ui.Color.clear()),
+                    color: .Some(palette.text), focus_for: v.scope_id().child(label),
+                })
+                v.button_box(label, label, .Fixed { pt: rail.slot }, .Fill, style, pick(i))
+                v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                v.on_drag { ev =>
+                    if release(ev, i, choice, count, rail, rtl) is .Some(at) { .Some(pick(at)) } else { .None }
+                }
+            }
+        }
+    }
+}

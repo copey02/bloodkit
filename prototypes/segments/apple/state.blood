@@ -1,0 +1,68 @@
+namespace prism
+
+pub struct Data { pub print: str = "" }
+
+pub struct Win {
+    pub state: segments.State = segments.State.new(3u32, 0u32)
+    pub mode: segments.Format = .Labels
+    pub style: segments.Style = segments.Style.standard()
+    pub appearance: u64 = 0u64
+    pub settings: bool = false
+    pub photo: str = ""
+}
+
+pub enum Msg {
+    Input(segments.Event, segments.Rail, bool), Key(segments.Event),
+    Mode(segments.Format), Settings, Close, Reset, Copy,
+    Choose, Photo, Pick(str), Restore,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let win = Win {}
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    if scene == "icons" || scene == "vivid" { win.mode = .Icons }
+    if scene == "both" || scene == "mono" { win.mode = .Both }
+    if scene == "vivid" { win.state = segments.State.new(3u32, 1u32) }
+    if scene == "mono" { win.state = segments.State.new(3u32, 2u32) }
+    if scene == "settings" { win.settings = true }
+    win
+}
+
+fn supported(path: str) -> bool {
+    let lower = path.lower()
+    for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Input(event, rail, touch) => {
+            let old = win.state.preview
+            let _ = win.state.handle(rail, event)
+            if touch && old != win.state.preview && !win.state.outside && !(event is .Cancel) {
+                fx.haptic(bloodkit.HAPTIC_ALIGNMENT)
+            }
+        },
+        .Key(event) => { let _ = win.state.handle(segments.Rail {}, event) },
+        .Mode(mode) => { let _ = win.state.handle(segments.Rail {}, .Cancel); win.mode = mode },
+        .Settings => { let _ = win.state.handle(segments.Rail {}, .Cancel); win.settings = true },
+        .Close => win.settings = false,
+        .Reset => { win.style = segments.Style.standard(); win.appearance = 0u64 },
+        .Copy => { fx.copy_text(win.style.literal()); fx.announce("Blood style copied") },
+        .Choose => fx.open_files("image", "Choose a photo"),
+        .Photo => fx.pick_photo("photo"),
+        .Pick(path) => {
+            if supported(path) { win.photo = move path }
+            else { fx.alert("Choose a photograph", "Open an image file to try these treatments.") }
+        },
+        .Restore => win.photo = "",
+    }
+}

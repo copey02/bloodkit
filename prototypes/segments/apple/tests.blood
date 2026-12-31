@@ -1,0 +1,104 @@
+namespace prism
+
+fn drag(phase: bloodkit.CanvasDragPhase, x: f32, y: f32) -> bloodkit.UiCanvasDragEv {
+    bloodkit.UiCanvasDragEv {
+        id: "treatments", phase, raw_x: x, raw_y: y,
+        x: std.num.clamp(x, 0.0, 1.0), y: std.num.clamp(y, 0.0, 1.0),
+    }
+}
+
+fn send_drag(mut win: Win, platform: u32, move d: bloodkit.UiCanvasDragEv) {
+    let data = Data { print: "/tmp/Headlands.jpg" }
+    let inputs = bloodkit.UiFrameInputs.empty()
+    inputs.platform = platform
+    inputs.canvas_drags.push(move d)
+    let app = bloodkit.App.new<Msg>(inputs.clone())
+    draw(mut data, mut win, mut app)
+    assert(app.emitted.len() == 1u64)
+    let fx = bloodkit.Effects.new<Msg>()
+    for msg in move app.emitted { on(mut data, mut win, move msg, mut fx) }
+    inputs.consumed = true
+    let replay = bloodkit.App.new<Msg>(move inputs)
+    draw(mut data, mut win, mut replay)
+    assert(replay.emitted.len() == 0u64)
+    let canvas = replay.plan.destinations[0].root_page.form_sections[0].controls[0]
+    assert(canvas.canvas_cmds[0].treatment == win.state.preview)
+    assert(canvas.lenses.len() == 1u64 && canvas.lenses[0].state == win.state)
+    let spot = canvas.regions[0]
+    assert(spot.drags && spot.label == "Photo treatment" && spot.h >= 44.0)
+    let rail = canvas.lenses[0].rail
+    assert(spot.value == canvas.lenses[0].items[win.state.choice.to_u64()].label)
+    assert((spot.step * rail.width - rail.slot).abs() < 0.01)
+}
+
+test "a complete Mac and UIKit drag previews reversibly while accessibility follows committed state" {
+    for platform in [bloodkit.PLATFORM_MACOS, bloodkit.PLATFORM_IOS] {
+        let w = Win {}
+        send_drag(mut w, platform, drag(.Began, 0.17, 0.5))
+        send_drag(mut w, platform, drag(.Changed, 0.5, 0.5))
+        assert(w.state.choice == 0u32 && w.state.preview == 1u32)
+        send_drag(mut w, platform, drag(.Changed, 0.84, 0.5))
+        assert(w.state.choice == 0u32 && w.state.preview == 2u32)
+        send_drag(mut w, platform, drag(.Ended, 0.84, 0.5))
+        assert(w.state.choice == 2u32 && !w.state.held)
+        send_drag(mut w, platform, drag(.Began, 0.5, 0.5))
+        send_drag(mut w, platform, drag(.Ended, 0.5, -1.5))
+        assert(w.state.choice == 2u32 && !w.state.held)
+        send_drag(mut w, platform, drag(.Began, 0.17, 0.5))
+        send_drag(mut w, platform, drag(.Cancelled, 0.17, 0.5))
+        assert(w.state.choice == 2u32 && w.state.preview == 2u32 && !w.state.held)
+    }
+}
+
+test "tap events in a single frame keep their order and the mode switch cancels a pending gesture" {
+    let w = Win {}
+    let data = Data {}
+    let inputs = bloodkit.UiFrameInputs.empty()
+    inputs.canvas_drags.push(drag(.Began, 0.5, 0.5))
+    inputs.canvas_drags.push(drag(.Ended, 0.5, 0.5))
+    let app = bloodkit.App.new<Msg>(move inputs)
+    draw(mut data, mut w, mut app)
+    let fx = bloodkit.Effects.new<Msg>()
+    assert(app.emitted.len() == 2u64)
+    for msg in move app.emitted { on(mut data, mut w, move msg, mut fx) }
+    assert(w.state.choice == 1u32)
+    send_drag(mut w, bloodkit.PLATFORM_IOS, drag(.Began, 0.82, 0.5))
+    on(mut data, mut w, .Mode(.Icons), mut fx)
+    assert(w.state.preview == 1u32 && !w.state.held)
+    send_drag(mut w, bloodkit.PLATFORM_IOS, drag(.Ended, 0.82, 0.5))
+    assert(w.state.choice == 1u32)
+}
+
+test "a photograph dropped onto either host stays local to that window" {
+    for platform in [bloodkit.PLATFORM_MACOS, bloodkit.PLATFORM_IOS] {
+        let data = Data { print: "Headlands.jpg" }
+        let win = Win {}
+        let input = bloodkit.UiFrameInputs.empty()
+        input.platform = platform
+        input.dropped_files.push("/tmp/Vallée.PNG")
+        let app = bloodkit.App.new<Msg>(move input)
+        draw(mut data, mut win, mut app)
+        let fx = bloodkit.Effects.new<Msg>()
+        assert(app.emitted.len() == 1u64)
+        for msg in move app.emitted { on(mut data, mut win, move msg, mut fx) }
+        assert(win.photo == "/tmp/Vallée.PNG" && data.print == "Headlands.jpg")
+        on(mut data, mut win, .Pick("not an image.txt"), mut fx)
+        assert(win.photo == "/tmp/Vallée.PNG")
+        on(mut data, mut win, .Restore, mut fx)
+        assert(win.photo == "")
+    }
+}
+
+test "the largest type size stacks icon and label on a narrow iPhone" {
+    let win = Win { mode: .Both }
+    let data = Data {}
+    let input = bloodkit.UiFrameInputs.empty()
+    input.platform = bloodkit.PLATFORM_IOS
+    input.dynamic_type_scale = 3.15
+    input.viewport_w = 344.0
+    let app = bloodkit.App.new<Msg>(move input)
+    draw(mut data, mut win, mut app)
+    let part = app.plan.destinations[0].root_page.form_sections[0].controls[0].lenses[0]
+    assert(part.rail.stacked && part.rail.width <= 304.0 && part.rail.slot >= 44.0)
+    assert(part.font > 16.0 && part.x >= 19.0)
+}

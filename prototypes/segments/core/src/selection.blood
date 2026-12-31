@@ -1,0 +1,109 @@
+namespace segments
+
+/// Coordinates are in points relative to the start of the track. Mirror x in an RTL host.
+/// The same values work for a mouse, a pencil and a finger.
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+    pub touch: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Event {
+    Down(Point), Move(Point), Up(Point), Cancel,
+    Select(u32), Previous, Next, First, Last,
+}
+
+/// The caller can use preview for reversible changes. Only a different, committed choice
+/// produces a value from handle. Neither hovering nor catching a moving lens commits a choice.
+@derive(Copy, Eq)
+pub struct State {
+    pub count: u32
+    pub choice: u32
+    pub preview: u32
+    pub held: bool = false
+    pub dragging: bool = false
+    pub outside: bool = false
+    pub position: f32 = 0.0
+    pub immediate: bool = false
+    start: f32 = 0.0
+    origin: u32 = 0u32
+    threshold: f32 = 0.0
+}
+
+pub fn State.new(count: u32, choice: u32) -> State {
+    let index = if choice < count { choice } else { 0u32 }
+    State { count, choice: index, preview: index, position: index.to_f32() }
+}
+
+priv fn State.finish(mut s: State, index: u32, immediate: bool) -> Option<u32> {
+    let changed = index != s.choice
+    s.held = false
+    s.dragging = false
+    s.outside = false
+    s.start = 0.0
+    s.origin = 0u32
+    s.threshold = 0.0
+    s.immediate = immediate
+    s.preview = index
+    s.position = index.to_f32()
+    s.choice = index
+    if changed { .Some(index) } else { .None }
+}
+
+priv fn State.track(mut s: State, p: Point, rail: Rail) {
+    let reach = if p.touch { 42.0f32 } else { 24.0f32 }
+    s.outside = !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y)
+        || p.y < -reach || p.y > rail.height + reach || p.x < -reach || p.x > rail.width + reach
+    let delta = p.x - s.start
+    if delta.abs() >= s.threshold { s.dragging = true }
+    if s.outside {
+        s.preview = s.choice
+        s.position = s.choice.to_f32()
+    } else if s.dragging {
+        // Preserve where the user caught the lens. Past either end only the glass stretches.
+        let last = (s.count - 1u32).to_f32()
+        // Keep a slight grab offset, while ensuring the centre of every item always selects it.
+        let offset = std.num.clamp((s.start - rail.center(s.origin)) / rail.slot, -0.43, 0.43)
+        let raw = (p.x - rail.pad) / rail.slot - 0.5 - offset
+        let at = std.num.clamp(raw, 0.0, last)
+        let extra = raw - at
+        s.position = at + extra * 0.22 / (1.0 + extra.abs() * 2.3)
+        // A small dead band stops haptics and previews chattering at a boundary.
+        if (at - s.preview.to_f32()).abs() >= 0.535 { s.preview = at.round().to_u32() }
+    } else {
+        s.preview = s.origin
+        s.position = s.origin.to_f32()
+    }
+}
+
+pub fn State.handle(mut s: State, rail: Rail, event: Event) -> Option<u32> {
+    if s.count == 0u32 { return .None }
+    match event {
+        .Down(p) => {
+            if s.held || rail.slot <= 0.0 || !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y)
+                || p.x < 0.0 || p.x > rail.width || p.y < 0.0 || p.y > rail.height { return .None }
+            s.held = true
+            s.immediate = false
+            s.start = p.x
+            s.origin = rail.hit(p.x, s.count)
+            s.threshold = if p.touch { 8.0 } else { 2.0 }
+            s.track(p, rail)
+        },
+        .Move(p) => { if s.held && rail.slot > 0.0 { s.track(p, rail) } },
+        .Up(p) => {
+            if !s.held { return .None }
+            if rail.slot <= 0.0 { return s.finish(s.choice, false) }
+            s.track(p, rail)
+            return s.finish(s.preview, false)
+        },
+        .Cancel => { if s.held { return s.finish(s.choice, false) } },
+        .Select(i) => { if i < s.count { return s.finish(i, true) } },
+        .Previous => return s.finish(if s.choice == 0u32 { s.count - 1u32 } else { s.choice - 1u32 }, true),
+        .Next => return s.finish((s.choice + 1u32) % s.count, true),
+        .First => return s.finish(0u32, true),
+        .Last => return s.finish(s.count - 1u32, true),
+    }
+    .None
+}

@@ -1,0 +1,80 @@
+namespace segments_web
+
+/// One independent selection and spring per mounted control.
+struct Host {
+    state: segments.State
+    motion: segments.Motion = segments.Motion {}
+    style: segments.Style = segments.Style {}
+    rail: segments.Rail = segments.Rail {}
+}
+
+@export("seg_open")
+pub fn open(count: u32, choice: u32) -> u64 {
+    std.hot.box_new<Host>(Host { state: segments.State.new(count, choice) })
+}
+
+@export("seg_close")
+pub fn close(handle: u64) { let _ = std.hot.try_box_drop<Host>(handle) }
+
+/// Configuration changes do not allocate per animation frame. Empty input resets the style.
+@export("seg_layout")
+pub fn layout(handle: u64, available: f32, width: f32, widest: f32, font: f32, mode: u32, style: [u8]) -> bool {
+    let s = if style.len() == 0u64 { segments.Style.standard() }
+        else { try { std.json.decode<segments.Style>(std.text.from_utf8_lossy(style))? } catch { std.json.Bad { .. } => return false } }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    h.style = s.resolved()
+    let next = segments.measure(segments.Measure {
+        count: h.state.count, available, width, widest, font,
+        format: if mode == 1u32 { .Icons } else if mode == 2u32 { .Both } else { .Labels },
+    }, h.style)
+    if h.rail != next && h.state.held { let _ = h.state.handle(h.rail, .Cancel) }
+    h.rail = next
+    let _ = std.hot.try_box_put(handle, move h)
+    true
+}
+
+/// Copy the exact same pasteable style as the native settings sheet.
+@export("seg_style")
+pub fn style(handle: u64, mut dst: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return 0u32 }
+    let value = h.style.literal()
+    let _ = std.hot.try_box_put(handle, move h)
+    if value.len() <= dst.len() { let _ = std.slice.copy_from(mut dst, value) }
+    value.len().to_u32()
+}
+
+/// A result of -1 means the committed value is unchanged. An action is never repeated on read.
+@export("seg_input")
+pub fn input(handle: u64, code: u32, x: f32, y: f32, touch: bool, index: u32) -> i32 {
+    let p = segments.Point { x, y, touch }
+    let event: segments.Event = match code {
+        0u32 => .Down(p), 1u32 => .Move(p), 2u32 => .Up(p), 3u32 => .Cancel,
+        4u32 => .Select(index), 5u32 => .Previous, 6u32 => .Next, 7u32 => .First, 8u32 => .Last,
+        _ => return -1i32,
+    }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return -1i32 }
+    let picked = h.state.handle(h.rail, event)
+    let _ = std.hot.try_box_put(handle, move h)
+    if picked is .Some(i) { i.to_i32() } else { -1i32 }
+}
+
+/// Write one fixed-size packet into the host's reusable Float32Array (see web/bridge.js).
+@export("seg_draw")
+pub fn draw(handle: u64, elapsed: f32, reduced: bool, mut out: [f32]) -> bool {
+    if out.len() < 27u64 { return false }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    let r = h.rail
+    let s = h.style
+    let f = segments.frame(mut h.motion, h.state, r, s, elapsed, reduced)
+    let values = [
+        r.width, r.height, r.radius, r.pad, r.slot, r.icon, bit(r.label), bit(r.stacked),
+        f.cx, f.cy, f.width, f.height, f.radius, f.lift, bit(f.moving),
+        h.state.choice.to_f32(), h.state.preview.to_f32(), bit(h.state.held), bit(h.state.dragging), bit(h.state.outside),
+        s.refraction, s.tint, s.blur, s.elasticity, s.padding, s.radius, s.response,
+    ]
+    for i in 0..values.len() { out[i] = values[i] }
+    let _ = std.hot.try_box_put(handle, move h)
+    true
+}
+
+fn bit(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
