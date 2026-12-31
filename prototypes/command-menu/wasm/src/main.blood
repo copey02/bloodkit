@@ -1,0 +1,113 @@
+namespace command_web
+
+/// One handle per mounted menu. Buffer growth on the browser side never replays an action.
+struct Host {
+    menu: commands.State = commands.State {}
+    result: str = ""
+    demo: bool = false
+}
+
+@derive(std.Json)
+struct Start {
+    root: str
+    highlight: bool
+    options: menudemo.Options
+    pages: Vec<commands.Page>
+}
+
+@derive(std.Json)
+struct Input {
+    kind: str
+    value: str
+    time: f64
+}
+
+@derive(std.Json)
+struct Result {
+    view: commands.View
+    picked: Option<commands.Item> = .None
+    prompt: str = ""
+    model: bool = false
+}
+
+@derive(std.Json)
+struct Layout {
+    bounds: commands.Bounds
+    style: commands.Style
+}
+
+@export("cm_open")
+pub fn open() -> u64 {
+    std.hot.box_new<Host>(Host { result: std.json.encode(commands.Style.standard()) })
+}
+
+@export("cm_close")
+pub fn close(handle: u64) { let _ = std.hot.try_box_drop<Host>(handle) }
+
+@export("cm_read")
+pub fn read(handle: u64, mut dst: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return 0u32 }
+    let n = h.result.len()
+    if n <= dst.len() { let _ = std.slice.copy_from(mut dst, h.result) }
+    let _ = std.hot.try_box_put(handle, move h)
+    n.to_u32()
+}
+
+@export("cm_present")
+pub fn present(handle: u64, bytes: [u8]) -> bool {
+    let start = try { std.json.decode<Start>(std.text.from_utf8_lossy(bytes))? } catch { std.json.Bad { .. } => return false }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    h.demo = start.pages.len() == 0u64
+    let pages = if h.demo { menudemo.pages(start.options) } else { move start.pages }
+    h.menu.open(move pages, start.root, start.highlight)
+    h.result = std.json.encode(Result { view: h.menu.view.clone() })
+    let _ = std.hot.try_box_put(handle, move h)
+    true
+}
+
+priv fn event(move i: Input) -> Option<commands.Event> {
+    match i.kind {
+        "query" => .Some(.Query(move i.value)),
+        "hover" => .Some(.Hover(move i.value)),
+        "pick" => .Some(.Pick(move i.value)),
+        "type" => .Some(.Type(move i.value, i.time)),
+        "up" => .Some(.Up),
+        "down" => .Some(.Down),
+        "home" => .Some(.First),
+        "end" => .Some(.Last),
+        "forward" => .Some(.Forward),
+        "back" => .Some(.Back),
+        "accept" => .Some(.Accept),
+        "escape" => .Some(.Escape),
+        "dismiss" => .Some(.Dismiss),
+        _ => .None,
+    }
+}
+
+@export("cm_event")
+pub fn dispatch(handle: u64, bytes: [u8]) -> bool {
+    let input = try { std.json.decode<Input>(std.text.from_utf8_lossy(bytes))? } catch { std.json.Bad { .. } => return false }
+    let .Some(e) = event(move input) else { return false }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    let effect = h.menu.handle(move e)
+    let res = Result { view: h.menu.view.clone() }
+    if effect is .Run(item) {
+        if h.demo {
+            res.prompt = menudemo.prompt(item.id)
+            res.model = menudemo.is_model(item.id)
+        }
+        res.picked = .Some(item.clone())
+    }
+    h.result = std.json.encode(res)
+    let _ = std.hot.try_box_put(handle, move h)
+    true
+}
+
+@export("cm_layout")
+pub fn layout(handle: u64, bytes: [u8]) -> bool {
+    let input = try { std.json.decode<Layout>(std.text.from_utf8_lossy(bytes))? } catch { std.json.Bad { .. } => return false }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    h.result = std.json.encode(commands.frame(h.menu.view, input.bounds, input.style))
+    let _ = std.hot.try_box_put(handle, move h)
+    true
+}

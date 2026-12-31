@@ -1,0 +1,77 @@
+namespace commands
+
+fn rows() -> Vec<Page> {
+    let p = Page { id: "page", title: "Prints" }
+    p.items.push(Item { id: "x", label: "Not available", disabled: true })
+    p.items.push(Item { id: "b", label: "Bays" })
+    p.items.push(Item { id: "c", label: "Coves", disabled: true })
+    p.items.push(Item { id: "d", label: "Beaches" })
+    p.items.push(Item { id: "e", label: "Été" })
+    let pages: Vec<Page> = Vec.new()
+    pages.push(move p)
+    pages
+}
+
+test "a pointer does not preselect an action and no disabled row can fire" {
+    let s = State {}
+    s.open(rows(), "page", false)
+    assert(s.view.active == "" && s.handle(.Accept) is .Stay)
+    let _ = s.handle(.Down)
+    assert(s.view.active == "b")
+    let _ = s.handle(.Hover("c"))
+    assert(s.view.active == "b" && s.handle(.Pick("c")) is .Stay && s.visible())
+    assert(s.handle(.Pick("unknown")) is .Stay)
+    let _ = s.handle(.Down)
+    assert(s.view.active == "d")
+    let _ = s.handle(.Last)
+    assert(s.view.active == "e")
+    let _ = s.handle(.Down)
+    assert(s.view.active == "b")
+    let _ = s.handle(.Up)
+    assert(s.view.active == "e")
+}
+
+test "repeated initials cycle and another mount keeps its highlight" {
+    let s = State {}
+    let b = State {}
+    s.open(rows(), "page")
+    b.open(rows(), "page")
+    let _ = s.handle(.Type("B", 1.0))
+    assert(s.view.active == "d" && b.view.active == "b")
+    let _ = s.handle(.Type("b", 20.0))
+    assert(s.view.active == "b")
+    let _ = s.handle(.Type("e", 400.0))
+    assert(s.view.active == "d")
+    let _ = s.handle(.Type("é", 2000.0))
+    assert(s.view.active == "e")
+}
+
+test "search is stable, prefers labels, and a filtered item cannot be clicked" {
+    let pages = rows()
+    pages[0].placeholder = "Find"
+    pages[0].items[0].aliases = "beaches"
+    let s = State {}
+    s.open(move pages, "page")
+    let _ = s.handle(.Query("bcH"))
+    assert(s.view.rows.len() == 1u64 && s.view.active == "d")
+    let _ = s.handle(.Query("beaches"))
+    assert(s.view.rows[0].id == "d")
+    assert(s.handle(.Pick("b")) is .Stay)
+    let _ = s.handle(.Query("été"))
+    assert(s.view.active == "e")
+    let _ = s.handle(.Query("   "))
+    assert(s.view.rows.len() == 5u64)
+}
+
+test "a missing page or cycle never grows an unbounded path" {
+    let pages = rows()
+    pages[0].items[1].child = "page"
+    pages[0].items[3].child = "missing"
+    let s = State {}
+    s.open(move pages, "page")
+    assert(s.handle(.Pick("b")) is .Stay && !s.view.back)
+    assert(s.handle(.Pick("d")) is .Stay && !s.view.back)
+    assert(s.handle(.Escape) is .Closed && !s.visible())
+    s.open(rows(), "unknown")
+    assert(!s.visible())
+}

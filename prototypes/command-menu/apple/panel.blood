@@ -1,0 +1,269 @@
+namespace bloodkit
+
+@derive(Eq)
+pub struct CommandPanel {
+    pub view: commands.View
+    pub root: str
+    pub style: commands.Style
+    pub anchor: commands.Box
+    pub field: u64
+}
+
+/// Only descriptors cross from draw into the renderer. Hosts receive typed events, never index
+/// paths into a filtered list. The search control is the same AppKit editor used for chat find.
+pub fn Chat.command_menu<Msg>(mut c: Chat<Msg>, v: commands.View, root: str, style: commands.Style,
+    anchor: commands.Box, emit: (commands.Event) -> Msg from { emit }) {
+    let field = ui_key(c.inputs, UI_CTRL_TEXT_AREA, "cmd-search")
+    if !c.inputs.consumed {
+        let id = c.inputs.clicked_id.clone()
+        if id == "cmd-outside" { c.emitted.push(emit(.Dismiss)) }
+        else if id == "cmd-back" { c.emitted.push(emit(.Back)) }
+        else if id == "cmd-escape" { c.emitted.push(emit(.Escape)) }
+        else if id == "cmd-clear" { c.emitted.push(emit(.Query(""))) }
+        else {
+            for row in v.rows {
+                let key = "cmd-row-${row.id}"
+                if id == key { c.emitted.push(emit(.Pick(row.id.clone()))); break }
+                if id == "" && c.inputs.command_hover == key && v.active != row.id {
+                    c.emitted.push(emit(.Hover(row.id.clone())))
+                    break
+                }
+            }
+        }
+        if v.placeholder != "" {
+            if ui_find_text_ev(c.inputs, field) is .Some(ev) {
+                let text = ev.text.replace("\n", "")
+                if text != v.query { c.emitted.push(emit(.Query(text))) }
+            }
+            let key = ui_list_key(c.inputs, "cmd-search")
+            if key == "down" { c.emitted.push(emit(.Down)) }
+            if key == "up" { c.emitted.push(emit(.Up)) }
+            if key == "return" || key == "tab" { c.emitted.push(emit(.Accept)) }
+            if key == "escape" { c.emitted.push(emit(.Escape)) }
+        }
+    }
+    let n = c.dock.plan.controls.len()
+    if v.placeholder != "" {
+        c.dock.plan.controls.push(ui_chat_field(c.inputs, field, v.placeholder, v.placeholder, v.query,
+            TextAreaOptions.new().with_lists(true).with_return_key(RET_SEARCH)))
+    }
+    c.plan.commands_panel = .Some(CommandPanel { view: v.clone(), root: root.clone(), style, anchor, field: n })
+}
+
+pub fn command_label(r: commands.Item) -> str {
+    let label = r.label.clone()
+    if r.detail != "" { label.push(", ${r.detail}") }
+    if r.checked { label.push(", selected") }
+    if r.child != "" { label.push(", submenu") }
+    label
+}
+
+priv fn command_action(mut ctx: RenderContext, id: str, r: Rect, label: str) {
+    let hr = HitRegion.new(id, r, UI_CHAT_LIST_Z + 1i32, AX_ROLE_BUTTON, label)
+    hr.cursor = CURSOR_POINTER
+    ctx_add_hit(mut ctx, hr)
+}
+
+priv fn command_text(mut ctx: RenderContext, text: str, x: f32, mid: f32, w: f32, size: f32, weight: u32, ink: Color) needs { BkHost } {
+    if w <= 0.0 { return }
+    let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, text, x, ui_chat_text_y(mid, size), w, size, weight, false, ink, VIBRANCY_NONE)
+}
+
+priv fn command_rule(mut ctx: RenderContext, x: f32, y: f32, w: f32) {
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(x, y, w, 1.0 / fmax_f32(1.0, ctx.scale)),
+        if ctx.is_light_mode { Color.black(0.18) } else { Color.white(0.18) }, 0.0, 0.0, Color.clear())
+}
+
+priv fn command_header(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, k: UiChatLook,
+    p: CommandPanel, fields: [UiControlPlan], f: commands.Frame, artwork: str) needs { BkHost } {
+    let r = f.panel
+    let layer = LAYER_GLASS_CHROME
+    let mid = r.y + f.header * 0.5
+    let right = r.x + r.w
+    let ink = ctx.palette.text_primary
+    let x = r.x + 16.0
+    let v = p.view
+    if f.header >= k.line {
+        command_rule(mut ctx, r.x, r.y + f.header, r.w)
+        if v.back {
+            ctx_add_symbol(mut ctx, layer, "chevron.backward", r.x + 22.0, mid, 14.0, 600u32, ink, VIBRANCY_NONE)
+            command_action(mut ctx, "cmd-back", Rect.new(r.x, r.y, 40.0, f.header), "Back")
+            x = r.x + 40.0
+        }
+        if v.placeholder != "" {
+            if !v.back {
+                ctx_add_symbol(mut ctx, layer, "magnifyingglass", x + 8.0, mid, 15.0, 500u32, k.quiet, VIBRANCY_NONE)
+                x = x + 20.0
+            }
+            let box = Rect.new(x, mid - k.line * 0.5, fmax_f32(10.0, right - x - 52.0), k.line + 4.0)
+            ui_chat_draw_field(mut rt, mut ctx, win, k, fields[p.field], box, k.hint)
+            if v.query == "" {
+                ctx_add_rect(mut ctx, layer, Rect.new(right - 44.0, mid - 9.5, 30.0, 19.0), k.soft, 5.0, 0.5, k.edge)
+                command_text(mut ctx, "esc", right - 38.0, mid, 22.0, 11.5, 500u32, k.quiet)
+                command_action(mut ctx, "cmd-escape", Rect.new(right - 50.0, r.y, 48.0, f.header),
+                    if v.back { "Go back (Escape)" } else { "Close" })
+            } else {
+                ctx_add_symbol(mut ctx, layer, "xmark.circle.fill", right - 24.0, mid, 15.0, 500u32, k.quiet, VIBRANCY_NONE)
+                command_action(mut ctx, "cmd-clear", Rect.new(right - 48.0, r.y, 46.0, f.header), "Clear search")
+            }
+        } else if !v.back && p.root == "context" {
+            if artwork != "" {
+                let photo = ui_load_photo_info(mut rt, win, artwork, 128u32)
+                ctx_add_image_fill(mut ctx, layer, Rect.new(x, mid - 17.0, 34.0, 34.0), photo.0, photo.1, photo.2, 7.0, 1.0)
+                x = x + 44.0
+            }
+            command_text(mut ctx, v.title, x, mid - 8.0, right - x - 14.0, 13.5, 600u32, ink)
+            command_text(mut ctx, "JPEG image", x, mid + 9.0, right - x - 14.0, 12.0, 400u32, k.quiet)
+        } else { command_text(mut ctx, v.title, x, mid, right - x - 14.0, 14.0, 600u32, ink) }
+    }
+    if f.footer > 0.0 {
+        let y = r.y + r.h - f.footer
+        command_rule(mut ctx, r.x, y, r.w)
+        command_text(mut ctx, "↑ ↓   Navigate", r.x + 17.0, y + f.footer * 0.5, r.w * 0.45, 12.0, 500u32, k.quiet)
+        if r.w >= 240.0 {
+            command_text(mut ctx, "↵   Select", right - 80.0, y + f.footer * 0.5, 74.0, 12.0, 500u32, k.quiet)
+        }
+    }
+}
+
+priv fn command_row(mut ctx: RenderContext, k: UiChatLook, r: commands.Item, box: Rect, radius: f32, active: bool) needs { BkHost } {
+    let layer = LAYER_GLASS_CHROME
+    let key = "cmd-row-${r.id}"
+    let mid = rect_center_y(box)
+    let right = box.x + box.w - 12.0
+    let ink = if r.disabled { k.hint } else { ctx.palette.text_primary }
+    if active {
+        let alpha: f32 = if ctx.pressed_id == key { 0.17 } else { 0.095 }
+        ctx_add_rect(mut ctx, layer, box, if k.light { Color.black(alpha) } else { Color.white(alpha + 0.055) },
+            fmin_f32(box.h * 0.5, fmax_f32(5.0, radius)), 0.0, Color.clear())
+    }
+    ctx_push_decorative(mut ctx)
+    let icon = if r.symbol == "rays" { Color.hex(if k.light { 0xCF471Bu32 } else { 0xFF996Eu32 }, 1.0) }
+        else if r.symbol == "sparkle" { Color.hex(0x3187F7u32, 1.0) } else { ink }
+    let x = box.x + 11.0
+    if r.symbol != "" {
+        ctx_add_symbol(mut ctx, layer, r.symbol, x + 8.0, mid, 16.0, 500u32, icon, VIBRANCY_NONE)
+        x = x + 29.0
+    }
+    if r.checked || r.child != "" {
+        ctx_add_symbol(mut ctx, layer, if r.checked { "checkmark" } else { "chevron.forward" }, right - 5.0, mid,
+            if r.checked { 14.0 } else { 11.0 }, 600u32, if r.checked { ink } else { k.quiet }, VIBRANCY_NONE)
+        right = right - 22.0
+    }
+    let detail = if r.keys != "" { r.keys.clone() } else { r.detail.clone() }
+    if detail != "" && right - x > 160.0 {
+        let w = fmin_f32((right - x) * 0.42, ctx_measure_text(mut ctx, detail, 12.5, 400u32, false).w.ceil() + 2.0)
+        command_text(mut ctx, detail, right - w, mid, w, 12.5, 400u32, k.quiet)
+        right = right - w - 10.0
+    }
+    command_text(mut ctx, r.label, x, mid, right - x, 14.0, 400u32, ink)
+    ctx_pop_decorative(mut ctx)
+    let hr = HitRegion.new(key, box, UI_CHAT_LIST_Z + 1i32, AX_ROLE_BUTTON, command_label(r))
+    hr.selected = r.checked
+    hr.disabled = r.disabled
+    if !r.disabled { hr.cursor = CURSOR_POINTER }
+    ctx_add_hit(mut ctx, hr)
+}
+
+priv fn command_rows(mut rt: UiWindowRuntime, mut ctx: RenderContext, k: UiChatLook, si: u64, id: str,
+    v: commands.View, f: commands.Frame) needs { BkHost } {
+    let list = Rect.new(f.panel.x, f.panel.y + f.list.y, f.list.w, f.list.h)
+    let sc = rt_ensure_scroll(mut rt, id)
+    let key = "${v.id}/${v.query}/${v.active}"
+    if key != rt.chats[si].command_active {
+        let from = ui_scroll_offset(rt, sc)
+        let to: f64 = 0.0
+        for i in 0..v.rows.len() {
+            if v.rows[i].id != v.active { continue }
+            let lead = if i == 0u64 { f.positions[i] } else { f.inset }
+            to = ui_reveal_offset(from, list.h.to_f64(), (f.positions[i] - lead).to_f64(), (f.row + lead + f.inset).to_f64())
+            break
+        }
+        if (to - from).abs() > 0.5 { rt_move_page(mut rt, ctx, sc, id, to, false) }
+        rt.chats[si].command_active = key
+    }
+    let offset = ui_chat_region(mut rt, mut ctx, id, list, f.content.to_f64(), UI_CHAT_LIST_Z)
+    ctx_push_clip(mut ctx, list)
+    if v.rows.len() == 0u64 {
+        let w = ctx_measure_text(mut ctx, "No matches", 14.0, 500u32, false).w
+        command_text(mut ctx, "No matches", list.x + (list.w - w) * 0.5, list.y + 48.0, w + 2.0, 14.0, 500u32, k.quiet)
+    }
+    for i in 0..v.rows.len() {
+        let r = v.rows[i]
+        let y = list.y + f.positions[i] - offset
+        if y + f.row <= list.y || y - f.heading > list.y + list.h { continue }
+        if r.group != "" && (i == 0u64 || v.rows[i - 1u64].group != r.group) {
+            if r.group == "-" { command_rule(mut ctx, list.x + 15.0, y - 5.5, list.w - 30.0) }
+            else { command_text(mut ctx, r.group, list.x + 18.0, y - f.heading * 0.5, list.w - 36.0, 12.0, 600u32, k.quiet) }
+        }
+        let on = r.id == v.active
+        command_row(mut ctx, k, r, Rect.new(list.x + f.inset, y, list.w - 2.0 * f.inset, f.row), f.radius - f.inset, on)
+    }
+    ctx_pop_clip(mut ctx)
+}
+
+priv fn command_overlay(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, k: UiChatLook,
+    chat: UiChatPlan, fields: [UiControlPlan], si: u64, card: Rect, dock: compose.Frame, top: f32, artwork: str) needs { BkHost } {
+    let .Some(p) = chat.commands_panel else {
+        rt.chats[si].command_page = ""
+        rt.chats[si].command_active = ""
+        if artwork != "" {
+            let art = HitRegion.new("cmd-art", Rect.new(0.0, top, ctx.viewport.w, fmax_f32(0.0, card.y - top)),
+                1i32, AX_ROLE_STATIC_TEXT, "Headlands.jpg")
+            art.has_menu = true
+            ctx_add_hit(mut ctx, art)
+        }
+        return
+    }
+    let area = commands.Box { x: 10.0, y: top + 8.0, w: ctx.viewport.w - 20.0, h: fmax_f32(card.y - top - 16.0, 50.0) }
+    let slot = if p.root == "effort" { dock.effort } else { dock.agent }
+    let anchor = commands.Box { x: card.x + slot.x, y: card.y, w: slot.w, h: card.h }
+    if p.root == "context" {
+        anchor = if p.anchor.x > 0.0 || p.anchor.y > 0.0 { p.anchor }
+            else { commands.Box { x: area.x + area.w * 0.5 - 134.0, y: area.y + fmax_f32(0.0, (area.h - 280.0) * 0.38) } }
+    }
+    let f = commands.frame(p.view, commands.Bounds {
+        area, anchor, context: p.root == "context", palette: p.root == "palette", line: k.line,
+        width: if p.root == "effort" { 220.0 } else { 0.0 },
+    }, p.style)
+    let layer = LAYER_GLASS_CHROME
+    let panel = Rect.new(f.panel.x, f.panel.y, f.panel.w, f.panel.h)
+    let cover = HitRegion.new("cmd-outside", Rect.new(0.0, top, ctx.viewport.w, ctx.viewport.h - top),
+        UI_CHAT_LIST_Z - 2i32, AX_ROLE_BUTTON, "Close commands")
+    cover.ax_hidden = true
+    ctx_add_hit(mut ctx, cover)
+    ctx_add_hit(mut ctx, HitRegion.new("cmd-surface", panel, UI_CHAT_LIST_Z - 1i32, AX_ROLE_GROUP, p.view.title))
+    let s = p.style.resolved()
+    let begin = ui_ink_mark(ctx, layer)
+    let tint = if k.hc { 1.0 } else { s.tint }
+    ctx_add_shadow(mut ctx, layer, panel, f.radius, 18.0, 8.0, Color.black(if k.light { 0.15 } else { 0.4 }), false)
+    composer_paint(mut ctx, panel, f.radius, compose.Style { blur: s.blur, tint, saturation: s.saturation })
+    command_header(mut rt, mut ctx, win, k, p, fields, f, artwork)
+    command_rows(mut rt, mut ctx, k, si, chat_part_id(chat.id, "commands"), p.view, f)
+    if rt.chats[si].command_page != p.view.id {
+        rt.chats[si].command_page = p.view.id.clone()
+        rt.chats[si].command_start = rt.last_now_s
+    }
+    if win != 0u64 && !ctx_reduce_motion(ctx) && s.duration > 0.0 {
+        let t = std.num.clamp(((rt.last_now_s - rt.chats[si].command_start) * 1000.0).to_f32() / s.duration, 0.0, 1.0)
+        if t < 1.0 {
+            let u = (1.0 - t) * (1.0 - t) * (1.0 - t)
+            let pivot = Rect.new(panel.x + f.origin_x, panel.y + f.origin_y, 0.0, 0.0)
+            ui_ink_scale(mut ctx, layer, begin, pivot, 1.0 - u * 0.026)
+            ui_ink_fade(mut ctx, layer, begin, 1.0 - u * 0.7)
+            rt.chats[si].composer_moving = true
+            rt.motion.moves = true
+        }
+    }
+}
+
+/// Return submits the same revision as the final edit, so the filter must run before acceptance.
+pub fn Section.command_search<Msg>(mut s: Section<Msg>, value: str, hint: str, move accept: Msg, edit: (str) -> Msg from { edit }) {
+    let field = ui_key(s.inputs, UI_CTRL_TEXT_FIELD, "cmd-search")
+    let next = value.clone()
+    s.text_field("cmd-search", "", mut next, hint)
+    if next != value { s.emitted.push(edit(next)) }
+    if !s.inputs.consumed && ui_find_text_ev(s.inputs, field) is .Some(ev) && ev.submitted && next.trim() != "" {
+        s.emitted.push(move accept)
+    }
+}

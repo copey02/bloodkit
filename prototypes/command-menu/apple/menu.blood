@@ -1,0 +1,144 @@
+namespace composer
+
+/// The demo owns the catalog, selection and effects. All three presentations use the same menu.
+pub struct Picker {
+    pub state: commands.State = commands.State {}
+    pub style: commands.Style = commands.Style.standard()
+    pub root: str = ""
+    pub touch: bool = false
+    pub anchor: commands.Box = commands.Box {}
+}
+
+fn sf_symbol(name: str) -> str {
+    match name {
+        "burst" => "rays", "iris" => "circle.hexagongrid", "gem" => "sparkle", "wand" => "wand.and.stars",
+        "layers" => "square.3.layers.3d", "levels" => "slider.vertical.3", "clip" => "paperclip",
+        "queue" => "clock", "pencil" => "pencil", "spark" => "sparkles", "image" => "photo",
+        "eye" => "eye", "chat" => "bubble.left", "tune" => "slider.horizontal.3", "minus" => "minus.circle",
+        "copy" => "doc.on.doc", "lines" => "text.alignleft", "crop" => "crop", "palette" => "paintpalette",
+        "level1" => "gauge.with.dots.needle.0percent", "level2" => "gauge.with.dots.needle.33percent",
+        "level3" => "gauge.with.dots.needle.67percent", "level4" => "gauge.with.dots.needle.100percent",
+        _ => name.clone(),
+    }
+}
+
+fn has_print(data: Data, win: Win) -> bool {
+    for f in win.state.draft.files { if f.key == data.print { return true } }
+    false
+}
+
+fn present_menu(data: Data, mut win: Win, id: str, touch: bool) {
+    let pages = menudemo.pages(menudemo.Options {
+        model: win.state.draft.agent.clone(), effort: win.state.draft.effort.clone(), chat: win.chat,
+        draft: win.state.ready(), waiting: win.state.waiting.len() > 0u64, image: has_print(data, win),
+    })
+    for i in 0..pages.len() {
+        for j in 0..pages[i].items.len() { pages[i].items[j].symbol = sf_symbol(pages[i].items[j].symbol) }
+    }
+    win.picker.touch = touch
+    win.picker.root = id.clone()
+    win.picker.state.open(move pages, id, id != "context")
+}
+
+fn menu_scene(mut win: Win, scene: str) {
+    if scene == "models" || scene == "palette" || scene == "context" || scene == "effort" {
+        present_menu(Data {}, mut win, scene, false)
+    }
+}
+
+fn open_menu(data: Data, mut win: Win, id: str, touch: bool, mut fx: bloodkit.Effects<Msg>) {
+    if win.picker.state.visible() && win.picker.root == id {
+        let _ = win.picker.state.handle(.Dismiss)
+        if !touch { fx.focus_field("draft") }
+        return
+    }
+    present_menu(data, mut win, id, touch)
+    if !touch && win.picker.state.view.placeholder != "" { fx.focus_field("cmd-search") }
+    else { fx.unfocus() }
+}
+
+fn navigate(mut data: Data, mut win: Win, move event: commands.Event, mut fx: bloodkit.Effects<Msg>) {
+    let old = win.picker.state.view.id.clone()
+    let touch = win.picker.touch
+    let out = win.picker.state.handle(move event)
+    if out is .Stay {
+        if old != win.picker.state.view.id {
+            if !touch && win.picker.state.view.placeholder != "" { fx.focus_field("cmd-search") }
+            else { fx.unfocus() }
+        }
+        return
+    }
+    if !touch { fx.focus_field("draft") }
+    let .Run(item) = out else { return }
+    let id = item.id.clone()
+    if menudemo.is_model(id) {
+        on(mut data, mut win, .Agent(item.label.clone()), mut fx)
+        fx.announce("Model set to ${item.label}")
+    } else if id.starts_with("level") {
+        on(mut data, mut win, .Effort(item.label.clone()), mut fx)
+        fx.announce("Reasoning effort set to ${item.label}")
+    } else if menudemo.prompt(id) != "" {
+        if !has_print(data, win) { win.state.attach(attachment(data.print)) }
+        if win.state.draft.text.trim() != "" { win.state.draft.text.push("\n") }
+        win.state.draft.text.push(menudemo.prompt(id))
+        fx.focus_field("draft")
+    } else if id == "attach" {
+        if has_print(data, win) { win.state.detach(data.print) }
+        else { win.state.attach(attachment(data.print)) }
+    } else if id == "copy" {
+        fx.copy_text("Headlands.jpg")
+        fx.announce("File name copied")
+    } else if id == "scene" { win.chat = !win.chat }
+    else if id == "queue" {
+        if win.state.ready() { on(mut data, mut win, .Action(.Enqueue), mut fx) }
+        else { on(mut data, mut win, .Example, mut fx) }
+    } else if id == "edit" { on(mut data, mut win, .Action(.Edit), mut fx) }
+    else {
+        // Present the next native panel once UIKit has dismissed the first.
+        let msg: Msg = match id {
+            "preview" => .Preview(data.print.clone()), "files" => .Choose, "tune" => .Settings, _ => return,
+        }
+        if touch { fx.after("cmd-presentation", 400u32, move msg) }
+        else { on(mut data, mut win, move msg, mut fx) }
+    }
+}
+
+fn menu_controls(mut win: Win, mut app: bloodkit.App<Msg>) {
+    let touch = app.is_ios()
+    if !app.inputs.consumed {
+        if app.inputs.command_point is .Some(pt) {
+            win.picker.anchor = commands.Box { x: pt.x, y: pt.y }
+            if !win.picker.state.visible() { app.emit(.Open("context", touch)) }
+        } else if !win.picker.state.visible() { win.picker.anchor = commands.Box {} }
+    }
+    app.shortcut("k", bloodkit.MOD_CMD, "Search commands", .Open("palette", touch))
+    app.shortcut("u", bloodkit.MOD_CMD, "Attach files…", .Choose)
+    if !win.picker.state.visible() { return }
+    if touch {
+        win.picker.touch = true
+        menu_sheet(win.picker.state.view, win.picker.style, mut app)
+        return
+    }
+    app.shortcut_when_not_typing("escape", 0u32, "Back or close", .Navigate(.Escape))
+    app.shortcut_when_not_typing("up", 0u32, "Previous command", .Navigate(.Up))
+    app.shortcut_when_not_typing("down", 0u32, "Next command", .Navigate(.Down))
+    app.shortcut_when_not_typing("return", 0u32, "Select command", .Navigate(.Accept))
+    app.shortcut_when_not_typing("left", 0u32, "Back", .Navigate(.Back))
+    app.shortcut_when_not_typing("right", 0u32, "Show options", .Navigate(.Forward))
+    if win.picker.state.view.id == "context" {
+        app.shortcut_when_not_typing("space", 0u32, "Preview image", .Navigate(.Pick("preview")))
+    }
+}
+
+fn menu_settings(mut style: commands.Style, touch: bool, mut form: bloodkit.Form<Msg>) {
+    form.section("Command menu") { s =>
+        s.slider("cmd-row", "Row height", mut style.row, if touch { 46.0 } else { 30.0 }, 56.0)
+        if !touch {
+            s.slider("cmd-blur", "Blur", mut style.blur, 0.5, 32.0)
+            s.slider("cmd-tint", "Tint", mut style.tint, 0.0, 1.0)
+            s.slider("cmd-saturation", "Saturation", mut style.saturation, 0.0, 3.0)
+            s.slider("cmd-radius", "Corner radius", mut style.radius, 8.0, 30.0)
+            s.slider("cmd-duration", "Motion", mut style.duration, 0.0, 450.0)
+        }
+    }
+}

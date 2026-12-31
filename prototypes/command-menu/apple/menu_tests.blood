@@ -1,0 +1,115 @@
+namespace composer
+
+fn menu_frame(mut data: Data, mut win: Win, move inp: bloodkit.UiFrameInputs) -> u64 {
+    let app = bloodkit.App.new<Msg>(move inp)
+    draw(mut data, mut win, mut app)
+    let n = app.emitted.len()
+    let fx = bloodkit.Effects.new<Msg>()
+    for msg in move app.emitted { on(mut data, mut win, move msg, mut fx) }
+    n
+}
+
+fn menu_click(mut data: Data, mut win: Win, platform: u32, key: str) {
+    let input = bloodkit.UiFrameInputs.empty()
+    input.platform = platform
+    input.clicked_id = key.clone()
+    assert(menu_frame(mut data, mut win, move input) == 1u64)
+}
+
+test "the same Mac and iPhone commands preserve edits and attach the print just once" {
+    for platform in [bloodkit.PLATFORM_MACOS, bloodkit.PLATFORM_IOS] {
+        let touch = platform == bloodkit.PLATFORM_IOS
+        let data = Data { print: "/tmp/Headlands.jpg" }
+        let win = new_window()
+        win.state.draft.text = "One more thought."
+        menu_click(mut data, mut win, platform, "agent")
+        assert(win.picker.state.view.active == "opus")
+        menu_click(mut data, mut win, platform, if touch { "cmd-gpt" } else { "cmd-row-gpt" })
+        assert(win.state.draft.agent == "GPT-6.3" && !win.picker.state.visible())
+        assert(win.state.draft.text == "One more thought.")
+        for name in ["colors", "crop"] {
+            let inp = bloodkit.UiFrameInputs.empty()
+            inp.platform = platform
+            inp.command_point = .Some(bloodkit.Point { x: 100.0, y: 50.0 })
+            assert(menu_frame(mut data, mut win, move inp) == 1u64)
+            assert(win.picker.state.view.id == "context" && win.picker.anchor.x == 100.0)
+            menu_click(mut data, mut win, platform, if touch { "cmd-insert" } else { "cmd-row-insert" })
+            assert(win.picker.state.view.id == "prompts")
+            menu_click(mut data, mut win, platform, if touch { "cmd-${name}" } else { "cmd-row-${name}" })
+            assert(!win.picker.state.visible())
+            assert(win.state.draft.files.len() == 1u64)
+        }
+        assert(win.state.draft.text.starts_with("One more thought.\nPick five"))
+        assert(win.state.draft.text.ends_with("album cover?"))
+    }
+}
+
+test "AppKit command K, search edits and keyboard selection issue one command" {
+    let data = Data {}
+    let win = new_window()
+    let shortcut = bloodkit.UiFrameInputs.empty()
+    shortcut.shortcut_key = "k"
+    shortcut.shortcut_mods = bloodkit.MOD_CMD
+    assert(menu_frame(mut data, mut win, move shortcut) == 1u64)
+    assert(win.picker.root == "palette")
+    menu_click(mut data, mut win, bloodkit.PLATFORM_MACOS, "cmd-row-pick")
+    assert(win.picker.state.view.id == "models")
+    menu_click(mut data, mut win, bloodkit.PLATFORM_MACOS, "cmd-escape")
+    assert(win.picker.state.view.id == "palette" && win.picker.state.view.active == "pick")
+    let search = bloodkit.UiFrameInputs.empty()
+    let hash = bloodkit.fnv1a_u32("cmd-search")
+    search.text_evs.push(bloodkit.UiTextInputEv { id_hash: hash, text: "gpt", submitted: false, edit_rev: 1u32 })
+    assert(menu_frame(mut data, mut win, move search) == 1u64)
+    assert(win.picker.state.view.active == "gpt")
+    for key in ["down", "return"] {
+        let inp = bloodkit.UiFrameInputs.empty()
+        inp.list_key = .Some(bloodkit.UiListKey { id_hash: hash, key: key.clone() })
+        assert(menu_frame(mut data, mut win, move inp) == 1u64)
+    }
+    assert(win.state.draft.agent == "GPT-6.3 mini" && !win.picker.state.visible())
+}
+
+test "pressing outside or dismissing during search leaves the selection and queue untouched" {
+    let data = Data {}
+    let win = new_window()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .Example, mut fx)
+    on(mut data, mut win, .Open("palette", false), mut fx)
+    on(mut data, mut win, .Navigate(.Query("edit")), mut fx)
+    menu_click(mut data, mut win, bloodkit.PLATFORM_MACOS, "cmd-outside")
+    assert(win.state.waiting.len() == 1u64 && !win.state.ready() && !win.picker.state.visible())
+    on(mut data, mut win, .Open("palette", true), mut fx)
+    on(mut data, mut win, .Navigate(.Dismiss), mut fx)
+    assert(!win.picker.state.visible() && win.state.waiting.len() == 1u64)
+}
+
+test "a keyboard command follows the hovered Mac row when the mouse is still" {
+    let data = Data {}
+    let win = new_window()
+    menu_click(mut data, mut win, bloodkit.PLATFORM_MACOS, "agent")
+    let hover = bloodkit.UiFrameInputs.empty()
+    hover.command_hover = "cmd-row-sonnet"
+    assert(menu_frame(mut data, mut win, move hover) == 1u64)
+    assert(win.picker.state.view.active == "sonnet" && win.state.draft.agent == "Opus 5.6")
+    let key = bloodkit.UiFrameInputs.empty()
+    key.list_key = .Some(bloodkit.UiListKey { id_hash: bloodkit.fnv1a_u32("cmd-search"), key: "return" })
+    assert(menu_frame(mut data, mut win, move key) == 1u64 && win.state.draft.agent == "Sonnet 5.6")
+}
+
+test "an iPhone search submit includes the last edit and a swipe produces only one dismissal" {
+    let data = Data {}
+    let win = new_window()
+    menu_click(mut data, mut win, bloodkit.PLATFORM_IOS, "agent")
+    let search = bloodkit.UiFrameInputs.empty()
+    search.platform = bloodkit.PLATFORM_IOS
+    search.text_evs.push(bloodkit.UiTextInputEv {
+        id_hash: bloodkit.fnv1a_u32("cmd-search"), text: "auto", submitted: true, edit_rev: 2u32,
+    })
+    assert(menu_frame(mut data, mut win, move search) == 2u64)
+    assert(win.state.draft.agent == "Auto" && !win.picker.state.visible())
+    menu_click(mut data, mut win, bloodkit.PLATFORM_IOS, "agent")
+    let swipe = bloodkit.UiFrameInputs.empty()
+    swipe.platform = bloodkit.PLATFORM_IOS
+    swipe.sheet_dismissed = true
+    assert(menu_frame(mut data, mut win, move swipe) == 1u64 && !win.picker.state.visible())
+}

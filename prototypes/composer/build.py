@@ -45,14 +45,14 @@ def replace(path, old, new, expected=1):
     path.write_text(text.replace(old, new))
 
 
-def apple():
+def apple(bundle_id="dev.bloodkit.composerprototype"):
     # bk new supplies the stock app shell. Only the disposable copy has the experimental paint hook.
     marker = NATIVE / ".composer-prototype"
     if NATIVE.exists() and not marker.exists():
         raise RuntimeError(f"Refusing to overwrite a different project in {NATIVE}")
     with tempfile.TemporaryDirectory(dir=OUT) as temp:
         fresh = Path(temp) / "native"
-        run(ROOT / "bin/bk", "new", "Composer", "dev.bloodkit.composerprototype", fresh, cwd=ROOT, quiet=True)
+        run(ROOT / "bin/bk", "new", "Composer", bundle_id, fresh, cwd=ROOT, quiet=True)
         shutil.copytree(fresh, NATIVE, dirs_exist_ok=True)
         marker.touch()
     kit = NATIVE / "vendor/bloodkit"

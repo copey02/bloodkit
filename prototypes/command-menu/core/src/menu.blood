@@ -1,0 +1,198 @@
+namespace commands
+
+/// IDs belong to the caller. A row either invokes its ID or opens another named page.
+@derive(std.Json, Eq)
+pub struct Item {
+    pub id: str
+    pub label: str
+    pub group: str = ""
+    pub detail: str = ""
+    pub symbol: str = ""
+    pub keys: str = ""
+    pub aliases: str = ""
+    pub child: str = ""
+    pub checked: bool = false
+    pub disabled: bool = false
+}
+
+@derive(std.Json)
+pub struct Page {
+    pub id: str
+    pub title: str
+    /// An empty placeholder makes a short action list with typeahead instead of a search field.
+    pub placeholder: str = ""
+    pub items: Vec<Item> = Vec.new()
+    /// Include the leaves of submenus when the user searches this page.
+    pub deep: bool = false
+}
+
+@derive(std.Json, std.Default, Eq)
+pub struct View {
+    pub id: str = ""
+    pub title: str = ""
+    pub placeholder: str = ""
+    pub query: str = ""
+    pub active: str = ""
+    pub back: bool = false
+    pub rows: Vec<Item> = Vec.new()
+    /// Keep the search field still as filtering changes the contents below it.
+    pub unfiltered: u32 = 0u32
+    pub groups: u32 = 0u32
+    pub dividers: u32 = 0u32
+}
+
+pub enum Event {
+    Query(str), Hover(str), Pick(str), Type(str, f64),
+    Up, Down, First, Last, Forward, Back, Accept, Escape, Dismiss,
+}
+
+pub enum Output { Stay, Closed, Run(Item) }
+
+/// Each mount owns its navigation stack. Going back restores the exact query and highlighted row.
+/// The caller owns the selected value. Moving the highlight never changes a checkmark.
+pub struct State {
+    pub view: View = View {}
+    pages: Vec<Page> = Vec.new()
+    stack: Vec<View> = Vec.new()
+    prefix: str = ""
+    until: f64 = 0.0
+}
+
+pub fn State.open(mut s: State, move pages: Vec<Page>, root: str, highlight: bool = true) {
+    s.pages = move pages
+    s.stack.clear()
+    s.view = View {}
+    s.prefix = ""
+    s.load(root, "", highlight)
+}
+
+pub fn State.visible(s: State) -> bool { s.view.id != "" }
+
+priv fn State.load(mut s: State, id: str, query: str, highlight: bool) {
+    for page in s.pages {
+        if page.id != id { continue }
+        let rows = results(s.pages.view_of(), page, query)
+        let active = ""
+        for row in rows.view_of() {
+            if row.disabled { continue }
+            if row.checked && query.trim() == "" { active = row.id.clone(); break }
+            if highlight && active == "" { active = row.id.clone() }
+        }
+        let groups = 0u32
+        let dividers = 0u32
+        let previous = ""
+        for r in page.items {
+            if r.group != previous && r.group != "" {
+                if r.group == "-" { dividers = dividers + 1u32 }
+                else { groups = groups + 1u32 }
+            }
+            previous = r.group.clone()
+        }
+        s.view = View {
+            id: page.id.clone(), title: page.title.clone(), placeholder: page.placeholder.clone(),
+            unfiltered: page.items.len().to_u32(), groups, dividers,
+            back: s.stack.len() > 0u64, active, query: query.clone(), rows,
+        }
+        return
+    }
+}
+
+priv fn State.dismiss(mut s: State) {
+    s.view = View {}
+    s.stack.clear()
+    s.pages.clear()
+    s.prefix = ""
+}
+
+priv fn State.visit(mut s: State, id: str, only_child: bool) -> Output {
+    for row in s.view.rows {
+        if id == "" || row.id != id || row.disabled { continue }
+        if row.child == "" {
+            if only_child { return .Stay }
+            let chosen = row.clone()
+            s.dismiss()
+            return .Run(chosen)
+        }
+        // A broken link or a cycle is inert, including for programmatic events.
+        let child = row.child.clone()
+        if child == s.view.id { return .Stay }
+        for parent in s.stack { if parent.id == child { return .Stay } }
+        for page in s.pages {
+            if page.id != child { continue }
+            s.view.active = id.clone()
+            s.stack.push(std.mem.take(mut s.view))
+            s.load(child, "", true)
+            return .Stay
+        }
+        return .Stay
+    }
+    .Stay
+}
+
+/// Step through enabled rows, wrapping at either end. On typeahead, cycle repeated initials.
+priv fn State.seek(mut s: State, next: bool, edge: bool, prefix: str) {
+    let n = s.view.rows.len()
+    if n == 0u64 { return }
+    let pos = if next { n - 1u64 } else { 0u64 }
+    if !edge {
+        for i in 0..n {
+            if s.view.rows[i].id == s.view.active {
+                pos = i
+                if prefix != "" && std.text.char_count(prefix) > 1u64 { pos = (pos + n - 1u64) % n }
+                break
+            }
+        }
+    }
+    for _ in 0..n {
+        pos = if next { (pos + 1u64) % n } else { (pos + n - 1u64) % n }
+        let row = s.view.rows[pos]
+        if row.disabled || (prefix != "" && !row.label.lower().starts_with(prefix)) { continue }
+        s.view.active = row.id.clone()
+        return
+    }
+}
+
+pub fn State.handle(mut s: State, move event: Event) -> Output {
+    if !s.visible() { return .Stay }
+    if event is .Type(text, now_ms) {
+        if text == "" || s.view.placeholder != "" { return .Stay }
+        let key = text.lower()
+        if now_ms >= s.until || s.prefix == key { s.prefix = "" }
+        s.prefix.push(key)
+        s.until = now_ms + 1000.0
+        let prefix = s.prefix.clone()
+        s.seek(true, false, prefix)
+        return .Stay
+    }
+    s.prefix = ""
+    match event {
+        .Query(text) => {
+            if s.view.placeholder != "" && text != s.view.query {
+                let id = s.view.id.clone()
+                s.load(id, text, true)
+            }
+        },
+        .Hover(id) => {
+            if id == "" { s.view.active = "" }
+            for row in s.view.rows {
+                if row.id == id && !row.disabled { s.view.active = id.clone(); break }
+            }
+        },
+        .Up => s.seek(false, false, ""),
+        .Down => s.seek(true, false, ""),
+        .First => s.seek(true, true, ""),
+        .Last => s.seek(false, true, ""),
+        .Pick(id) => return s.visit(id, false),
+        .Accept | .Forward => {
+            let id = s.view.active.clone()
+            return s.visit(id, event is .Forward)
+        },
+        .Back | .Escape => {
+            if s.stack.len() > 0u64 { s.view = s.stack.pop() ?? View {} }
+            else if event is .Escape { s.dismiss(); return .Closed }
+        },
+        .Dismiss => { s.dismiss(); return .Closed },
+        .Type(_, _) => (),
+    }
+    .Stay
+}

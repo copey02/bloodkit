@@ -1,0 +1,134 @@
+namespace commands
+
+/// All distances are in points. Controls are allowed to grow for larger text and touch.
+@derive(Copy, Eq, std.Json)
+pub struct Style {
+    pub blur: f32 = 18.0
+    pub tint: f32 = 0.68
+    pub saturation: f32 = 1.6
+    pub radius: f32 = 20.0
+    pub row: f32 = 37.0
+    pub duration: f32 = 165.0
+}
+
+pub fn Style.resolved(s: Style) -> Style {
+    Style {
+        blur: std.num.clamp(s.blur, 0.5, 32.0), tint: std.num.clamp(s.tint, 0.0, 1.0),
+        saturation: std.num.clamp(s.saturation, 0.0, 3.0), radius: std.num.clamp(s.radius, 8.0, 30.0),
+        row: std.num.clamp(s.row, 30.0, 56.0), duration: std.num.clamp(s.duration, 0.0, 450.0),
+    }
+}
+
+pub fn Style.standard() -> Style { Style {} }
+
+@derive(Copy, Eq, std.Json)
+pub struct Box {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// The safe bounds already exclude the keyboard and any host chrome. An anchor can be a point.
+@derive(Copy, Eq, std.Json)
+pub struct Bounds {
+    pub area: Box
+    pub anchor: Box = Box {}
+    pub palette: bool = false
+    pub context: bool = false
+    pub sheet: bool = false
+    pub touch: bool = false
+    pub line: f32 = 18.0
+    pub width: f32 = 0.0
+}
+
+@derive(std.Json)
+pub struct Frame {
+    pub panel: Box
+    pub list: Box
+    pub header: f32
+    pub footer: f32
+    pub inset: f32
+    pub radius: f32
+    pub row: f32
+    pub heading: f32
+    pub positions: Vec<f32>
+    pub content: f32
+    /// Native fit-to-content sheets can reserve this height while a query is active.
+    pub reserved: f32
+    pub above: bool
+    pub origin_x: f32
+    pub origin_y: f32
+}
+
+/// Each row starts at positions[i] in the scrolling region. The host supplies its own native
+/// list scrolling, search control, symbols and accessibility tree.
+pub fn frame(v: View, b: Bounds, style: Style) -> Frame {
+    let s = style.resolved()
+    let a = b.area
+    let p = b.anchor
+    let line = std.num.clamp(b.line, 14.0, 50.0)
+    let safe_h = std.num.max(1.0, a.h)
+    let safe_w = std.num.max(1.0, a.w)
+    let preferred: f32 = if b.width > 0.0 { b.width } else if b.palette { 504.0 } else if b.context && !v.back { 264.0 } else { 312.0 }
+    let w = if b.sheet { safe_w } else { std.num.min(safe_w, preferred) }
+    let row = std.num.max(if b.touch { std.num.max(s.row, 46.0) } else { s.row }, line + 12.0)
+    let heading = std.num.max(26.0, line + 8.0)
+    let inset: f32 = if b.sheet { 10.0 } else { 7.0 }
+    let header: f32 = if v.placeholder != "" {
+        std.num.max(if b.palette || b.sheet { 56.0 } else { 46.0 }, line + 20.0)
+    } else if b.context && !v.back { std.num.max(58.0, line + 24.0) }
+    else if b.sheet { std.num.max(54.0, line + 18.0) }
+    else if v.back { std.num.max(44.0, line + 18.0) } else { 0.0 }
+    let positions: Vec<f32> = Vec.new()
+    let h = inset
+    let group = ""
+    for r in v.rows {
+        if r.group != group && r.group != "" {
+            h = h + (if r.group == "-" { 11.0 } else { heading })
+        }
+        group = r.group.clone()
+        positions.push(h)
+        h = h + row
+    }
+    h = h + inset
+    if v.rows.len() == 0u64 { h = std.num.max(104.0, row * 2.0) }
+    let footer: f32 = if b.palette && !b.touch && safe_h >= header + 3.0 * row + 42.0 { 42.0 } else { 0.0 }
+    let base = 2.0 * inset + v.unfiltered.to_f32() * row + v.groups.to_f32() * heading + v.dividers.to_f32() * 11.0
+    let ideal = header + std.num.max(h, base) + footer
+    let full = std.num.min(ideal, safe_h)
+    let panel = Box { x: a.x, y: a.y, w, h: full }
+    let above = false
+    let ox = w * 0.5
+    let oy = full * 0.5
+    if b.sheet {
+        panel.y = a.y + safe_h - full
+        oy = full
+    } else if b.palette {
+        panel.x = a.x + (safe_w - w) * 0.5
+        // Shrinking results keep the search field at the same top edge.
+        panel.y = a.y + std.num.min((safe_h - full) * 0.5, std.num.max(0.0, (safe_h - 446.0) * 0.38))
+        oy = 0.0
+    } else {
+        let gap: f32 = if b.context { 3.0 } else { 8.0 }
+        let top = p.y - a.y - gap
+        let bottom = a.y + safe_h - p.y - p.h - gap
+        above = if b.context { bottom < ideal && top > bottom } else { top >= ideal || top > bottom }
+        let space = if above { top } else { bottom }
+        // On a very short display, covering the anchor is preferable to losing the list.
+        if space > header + row + heading + 2.0 * inset { panel.h = std.num.min(full, space) }
+        let x = if b.context && p.x + w + gap > a.x + safe_w { p.x - w - gap }
+            else if b.context { p.x + gap } else { p.x }
+        let y = if above { p.y - panel.h - gap } else { p.y + p.h + gap }
+        panel.x = std.num.clamp(x, a.x, a.x + safe_w - w)
+        panel.y = std.num.clamp(y, a.y, a.y + safe_h - panel.h)
+        ox = std.num.clamp(p.x + p.w * 0.5 - panel.x, 0.0, w)
+        oy = if above { panel.h } else { 0.0 }
+    }
+    let head = std.num.min(header, std.num.max(0.0, panel.h - footer - 1.0))
+    let list = Box { x: 0.0, y: head, w, h: std.num.max(1.0, panel.h - head - footer) }
+    Frame {
+        panel, list, header: head, footer, inset, radius: std.num.min(s.radius, std.num.min(w, panel.h) * 0.5),
+        row, heading, positions, content: h, reserved: std.num.max(h, base), above, origin_x: ox, origin_y: oy,
+    }
+}
