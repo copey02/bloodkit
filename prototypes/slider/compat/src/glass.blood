@@ -1,0 +1,92 @@
+namespace glass
+
+/// Drop-in call shape, hit area, snap rules and action identifier for ui.kit.slider.
+/// This host uses the glass material available to a stock ui.View.
+pub fn slider<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, value: f32,
+    spec: ui.kit.SliderSpec, theme: ui.tokens.Theme, on_change: |f32| -> Msg) {
+    let compact = slider.Style { thumb: 16.0, track: 4.0 }
+    control(mut v, key, label, value, spec, theme, compact, true) { x => on_change(x) }
+}
+
+/// The style copied from Lumen opts into the larger touch target and pill thumb.
+pub fn styled_slider<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, value: f32,
+    spec: ui.kit.SliderSpec, theme: ui.tokens.Theme, style: slider.Style, on_change: |f32| -> Msg) {
+    control(mut v, key, label, value, spec, theme, style.resolved(), false) { x => on_change(x) }
+}
+
+priv fn control<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, value: f32,
+    spec: ui.kit.SliderSpec, theme: ui.tokens.Theme, style: slider.Style, compact: bool, change: |f32| -> Msg) {
+    let width = if std.f32.is_finite(spec.width) && spec.width > 0.0 {
+        std.num.max(16.0f32, ui.nonneg_f32(spec.width))
+    } else { 180.0f32 }
+    let h = if compact { 24.0f32 } else { 48.0f32 }
+    let thumb = if compact { 16.0f32 } else { std.num.min(style.thumb * 1.52, width) }
+    let ratio = ui.kit.slider_ratio(value, spec)
+    let pct = (ratio * 100.0).round().to_u64()
+    let rtl = v.rtl()
+    let root = v.style(ui.Style { opacity: if spec.disabled { 0.45 } else { 1.0 } })
+    v.stack(key, ui.Box { style: root, w: .Fixed { pt: width }, h: .Fixed { pt: h } }) { mut v =>
+        let owner = v.scope_id().child("action")
+        if spec.disabled {
+            v.col("action", ui.Box.fill()) { mut v => v.describe_u64(ui.DISABLED, pct) }
+        } else {
+            let action = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+            let next = change(ui.kit.slider_step_by(value, 1, spec))
+            let prev = change(ui.kit.slider_step_by(value, -1, spec))
+            v.button_box("action", label, .Fill, .Fill, action, next.clone())
+            v.describe_u64(0u8, pct)
+            v.on_drag { e =>
+                if e.kind is .Cancel { return .None }
+                let travel = e.rect.w - thumb
+                let t = if travel > 0.0 { (e.x - e.rect.x - thumb * 0.5) / travel } else { 0.0 }
+                let x = ui.kit.slider_from_ratio(if rtl { 1.0 - t } else { t }, spec)
+                if x == value { .None } else { .Some(change(x)) }
+            }
+            v.on_key(if rtl { .Left } else { .Right }, ui.Mods {}, next.clone())
+            v.on_key(if rtl { .Right } else { .Left }, ui.Mods {}, prev.clone())
+            v.on_key(.Up, ui.Mods {}, move next)
+            v.on_key(.Down, ui.Mods {}, move prev)
+            v.on_key(.PageDown, ui.Mods {}, change(ui.kit.slider_step_by(value, -10, spec)))
+            v.on_key(.PageUp, ui.Mods {}, change(ui.kit.slider_step_by(value, 10, spec)))
+            v.on_key(.Home, ui.Mods {}, change(ui.kit.slider_from_ratio(0.0, spec)))
+            v.on_key(.End, ui.Mods {}, change(ui.kit.slider_from_ratio(1.0, spec)))
+        }
+        let focus = if spec.disabled { ui.NO_KEY } else { owner }
+        paint(mut v, width, thumb, ratio, theme, style, focus)
+    }
+}
+
+priv fn paint<Msg>(mut v: ui.View<Msg>, width: f32, thumb: f32, ratio: f32,
+    theme: ui.tokens.Theme, s: slider.Style, focus: ui.Id) {
+    let dark = theme is .Dark
+    let palette = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let color = ui.Color.srgb((s.accent >> 16).to_u8(), ((s.accent >> 8) & 255u32).to_u8(), (s.accent & 255u32).to_u8(), 1.0)
+    let x = (width - thumb) * ratio
+    let thickness = s.track
+    let hover = v.is_hovered(focus)
+    let spring = motion.Spring { duration: s.response * 0.001, bounce: s.elasticity * 0.08 }
+    let alpha = 0.42 + s.tint * 0.50 - if hover { 0.12 * s.elasticity } else { 0.0 }
+    let glass = if dark { ui.Color.srgb(155u8, 174u8, 191u8, alpha) } else { ui.Color.srgb(255u8, 255u8, 255u8, alpha) }
+    let centered = ui.Box { w: .Fill, h: .Fill, align: .Center }
+    v.stack("visual", ui.Box.fill()) { mut v =>
+        v.decorative()
+        v.row("track_row", centered) { mut v =>
+            let base = v.style(ui.Style { corners: .Capsule, bg: .Some(palette.subtle.with_alpha(0.36)), clip_children: true })
+            v.row("track", ui.Box { style: base, w: .Fill, h: .Fixed { pt: thickness } }) { mut v =>
+                let fill = v.style(ui.Style { bg: .Some(color), corners: .Capsule })
+                let length = if ratio > 0.0 { x + thumb * 0.5 } else { 0.0 }
+                v.rect("fill", ui.Box { style: fill, w: .Fixed { pt: length }, h: .Fill })
+            }
+        }
+        v.row("thumb_row", centered) { mut v =>
+            v.spacer("leading", .Fixed { pt: x }, .Fill)
+            let lens = v.style(ui.Style {
+                corners: .Capsule, glass: .Pill, frost: s.blur / 20.0, bg: .Some(glass),
+                glass_rim: .Some(ui.GlassRim { prism: s.refraction * 0.4 }),
+                focus_for: focus, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.22,
+                transition: if s.response == 0.0 { .Snap } else { .Curve(spring) },
+            })
+            v.rect("thumb", ui.Box { style: lens, w: .Fixed { pt: thumb }, h: .Fixed { pt: s.thumb } })
+        }
+    }
+}
