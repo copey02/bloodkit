@@ -1,0 +1,94 @@
+namespace cove
+
+priv fn frame(mut w: Win, platform: u32, time: f64) -> bloodkit.App<Msg> {
+    let data = Data {}
+    let inputs = bloodkit.UiFrameInputs.empty()
+    inputs.platform = platform
+    inputs.clock = bloodkit.UiClock.fixed(time, 0i64)
+    inputs.viewport_w = 390.0
+    inputs.viewport_h = 715.0
+    let app = bloodkit.App.new<Msg>(move inputs)
+    draw(mut data, mut w, mut app)
+    app
+}
+
+test "each destination has one drag region with tab semantics on both hosts" {
+    for platform in [bloodkit.PLATFORM_MACOS, bloodkit.PLATFORM_IOS] {
+        for layout in 0..3u64 {
+            let w = Win { layout }
+            let _ = frame(mut w, platform, 1.0)
+            assert(w.input(.Pick(2u32), 1.5))
+            let f = frame(mut w, platform, 2.5)
+            let c = f.plan.destinations[0].root_page.form_sections[0].controls[0]
+            assert(c.bars.len() == 1u64 && c.regions.len() == 4u64)
+            assert(c.regions[0].label == "Coast" && c.regions[3].label == "Sunset")
+            for i in 0..4u64 {
+                let r = c.regions[i]
+                assert(r.drags && r.is_tab && r.chosen == (i == 2u64))
+                assert(r.w >= 44.0 && r.h >= 44.0 && r.x >= 0.0 && r.y >= 0.0)
+                assert(r.x + r.w <= 390.01 && r.y + r.h <= 715.01)
+                assert(c.bars[0].keys[i] == r.id)
+            }
+            assert(!w.tour.moving && c.camera == headlands.destination(2u32))
+        }
+    }
+}
+
+test "a gesture previews, cancels and commits across the detached button" {
+    let w = Win { layout: 2u64 }
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 1.0)
+    let a = w.tour.bar.track.cell(0u32)
+    let b = w.tour.bar.track.cell(3u32)
+    assert(b.x > a.x && w.tour.bar.track.separate(3u32))
+    for cancel in [true, false] {
+        assert(!w.input(.Drag(.Down, a.x, a.y), 1.0))
+        assert(!w.input(.Drag(.Move, b.x, b.y), 1.1))
+        let _ = frame(mut w, bloodkit.PLATFORM_IOS, 1.12)
+        assert(w.tour.bar.highlight() == 3u32 && w.tour.bar.selection.active == 0u32)
+        assert(w.input(.Drag(if cancel { .Cancel } else { .Up }, b.x, b.y), 1.2) != cancel)
+    }
+    assert(w.tour.bar.selection.active == 3u32 && !w.tour.bar.selection.held)
+}
+
+test "an idle clock cannot consume a new transition and double measurement cannot advance it" {
+    let w = Win {}
+    let _ = frame(mut w, bloodkit.PLATFORM_MACOS, 0.0)
+    assert(w.input(.Pick(2u32), 42.0))
+    let _ = frame(mut w, bloodkit.PLATFORM_MACOS, 42.068)
+    let lens = w.tour.bar.lens
+    let camera = w.tour.camera
+    let _ = frame(mut w, bloodkit.PLATFORM_MACOS, 42.068)
+    assert(w.tour.moving && w.tour.bar.lens == lens && w.tour.camera == camera)
+    assert(lens.rect.x < w.tour.bar.track.cell(2u32).x)
+    let _ = frame(mut w, bloodkit.PLATFORM_MACOS, 43.0)
+    assert(!w.tour.moving && w.tour.camera == headlands.destination(2u32))
+}
+
+test "settings respect a zero override, material switches and a copied style" {
+    let w = Win { settings: true, finish: 1u64, edge: 1u64, layout: 2u64 }
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 1.0)
+    assert(w.style.tint == 0.2 && w.style.blur == 9.0 && w.style.layout is .Split)
+    w.style.blur = 0.0
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 1.09)
+    assert(w.material().literal().contains("layout: .Split, edge: .Top"))
+    assert(w.style.blur == 0.0)
+    w.finish = 2u64
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 1.21)
+    assert(w.style.tint == 0.28 && w.style.blur == 4.0)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Reset, mut fx)
+    assert(w.material() == tabbar.Style {}.resolved() && w.settings)
+}
+
+test "photo selection and restore keep the destination" {
+    let w = Win {}
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Input(.Pick(2u32)), mut fx)
+    on(mut data, mut w, .Pick("test.JPEG"), mut fx)
+    on(mut data, mut w, .Pick("invalid.txt"), mut fx)
+    assert(w.photo == "test.JPEG" && w.tour.bar.selection.active == 2u32)
+    on(mut data, mut w, .Restore, mut fx)
+    assert(w.photo == "" && w.tour.bar.selection.active == 2u32)
+}

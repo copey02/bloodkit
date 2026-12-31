@@ -1,0 +1,109 @@
+namespace tabbar
+
+@derive(Copy, Eq)
+pub enum Phase { Down, Move, Up, Cancel }
+
+@derive(Copy, Eq)
+pub struct Pointer {
+    pub phase: Phase
+    pub x: f32
+    pub y: f32
+    pub ms: f64
+}
+
+/// A separate preview means a scrub never opens a screen until the user lets go.
+@derive(Copy, Eq)
+pub struct Selection {
+    pub count: u32
+    pub active: u32
+    pub preview: u32
+    pub held: bool = false
+    pub scrubbing: bool = false
+    pub outside: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub speed: f32 = 0.0
+    start: f32 = 0.0
+    last: f32 = 0.0
+    time: f64 = 0.0
+}
+
+pub fn Selection.new(count: u32, selected: u32) -> Selection {
+    let active = if selected < count { selected } else { 0u32 }
+    Selection { count, active, preview: active }
+}
+
+pub fn Selection.cancel(mut s: Selection) {
+    s = Selection.new(s.count, s.active)
+}
+
+/// True only on a new committed destination. Reselects still end capture.
+pub fn Selection.select(mut s: Selection, index: u32) -> bool {
+    if index >= s.count { return false }
+    let changed = s.active != index
+    s = Selection.new(s.count, index)
+    changed
+}
+
+/// Left and right follow physical direction even when logical order is RTL.
+pub fn Bar.arrow(mut b: Bar, right: bool) -> bool {
+    let s = b.selection
+    if s.count < 2u32 { return false }
+    let next = if right != b.track.rtl {
+        if s.active + 1u32 == s.count { 0u32 } else { s.active + 1u32 }
+    } else if s.active == 0u32 { s.count - 1u32 } else { s.active - 1u32 }
+    b.select(next)
+}
+
+priv fn rubber(x: f32, limit: f32) -> f32 {
+    if limit <= 0.0 { return 0.0 }
+    x * 0.5 / (1.0 + x.abs() * 0.5 / limit)
+}
+
+pub fn Selection.input(mut s: Selection, t: Track, p: Pointer) -> bool {
+    if p.phase is .Cancel || t.count == 0u32 || t.count != s.count ||
+        !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f64.is_finite(p.ms) {
+        s.cancel()
+        return false
+    }
+    if p.phase is .Down {
+        if s.held { return false }
+        let i = t.index_at(p.x, p.y)
+        if i >= t.count { return false }
+        s.held = true
+        s.start = p.x
+        s.last = p.x
+        s.time = p.ms
+        s.preview = i
+        s.x = t.cell(i).x
+        s.y = t.plate.y
+        return false
+    }
+    if !s.held { return false }
+    let first = t.cell(0u32).x
+    let last = t.cell(s.count - 1u32).x
+    let low = std.num.min(first, last)
+    let high = std.num.max(first, last)
+    let dy = p.y - t.plate.y
+    let margin = t.plate.h * 0.5 + 32.0
+    s.outside = dy.abs() > margin || p.x < low - t.slot * 0.5 - 44.0 || p.x > high + t.slot * 0.5 + 44.0
+    if (p.x - s.start).abs() > 3.0 { s.scrubbing = true }
+    if s.scrubbing {
+        let dt = (p.ms - s.time).to_f32()
+        if dt > 0.0 {
+            let speed = std.num.clamp((p.x - s.last) * 1000.0 / dt, -2000.0, 2000.0)
+            s.speed = if dt > 100.0 { 0.0 } else { s.speed * 0.3 + speed * 0.7 }
+            s.last = p.x
+            s.time = p.ms
+        }
+        let bound = std.num.clamp(p.x, low, high)
+        s.x = bound + rubber(p.x - bound, 11.0)
+        s.y = t.plate.y + rubber(dy, 8.0)
+        s.preview = t.nearest(p.x)
+    }
+    if p.phase is .Up {
+        if s.outside { s.cancel(); return false }
+        return s.select(s.preview)
+    }
+    false
+}

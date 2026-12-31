@@ -1,0 +1,150 @@
+namespace tabbar
+
+fn phone() -> View { View { width: 390.0, height: 740.0 } }
+fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.02 }
+fn press(phase: Phase, x: f32, y: f32, ms: f64) -> Pointer { Pointer { phase, x, y, ms } }
+
+test "clear glass and distinct material presets preserve explicit zeros" {
+    let base = Style {}.resolved()
+    assert(base.material is .Clear && base.tint == 0.05 && base.blur == 1.5)
+    let regular = base.with_material(.Regular)
+    assert(regular.tint == 0.2 && regular.blur == 9.0)
+    let tint = regular.with_material(.Tinted)
+    assert(tint.tint == 0.28 && tint.blur == 4.0)
+    tint.tint = 0.0
+    tint.blur = 0.0
+    assert(tint.resolved() == tint)
+    assert(tint.literal().contains("material: .Tinted, tint: 0.0, blur: 0.0"))
+}
+
+test "bright and dark backdrops use opposite ink even with an appearance override" {
+    let s = Style {}
+    for dark in [true, false] {
+        let sky = s.glass(Backdrop { dark, luma: 0.93 })
+        let sea = s.glass(Backdrop { dark, luma: 0.04 })
+        assert(sky.dark_ink && !sea.dark_ink && sky.amount == 0.05)
+        assert(s.lens(sky, 0.8).dark_ink && !s.lens(sea, 1.0).dark_ink)
+        let face = s.glass(Backdrop { dark, opaque: true })
+        assert(face.amount == 1.0 && face.dark_ink != dark && face.blur == 0.0 && face.refraction == 0.0)
+        assert(s.lens(face, 0.8).opaque && s.lens(face, 0.8).red != face.red)
+    }
+}
+
+test "layout yields the separate button before giving up the minimum target" {
+    let s = Style { layout: .Split }
+    let t = measure(phone(), 4u32, s)
+    assert(t.detached.w == t.plate.h && t.separate(3u32) && t.font > 0.0)
+    let right = t.plate.x + t.plate.w * 0.5
+    assert(t.index_at(right + 6.0, t.plate.y) == 4u32)
+    assert(near(t.detached.x - t.detached.w * 0.5 - right, 12.0))
+    let small = measure(View { width: 176.0, height: 64.0 }, 4u32, s)
+    assert(small.detached.w == 0.0 && small.font == 0.0 && small.slot == 44.0)
+    assert(measure(View { width: 175.0, height: 64.0 }, 4u32, s).count == 0u32)
+    assert(measure(phone(), 0u32, s).count == 0u32)
+    assert(measure(phone(), 1u32, s).detached.w == 0.0)
+}
+
+test "logical order mirrors around the viewport center with equal active targets" {
+    for layout in [Layout.Labels, Layout.Icons, Layout.Split] {
+        let s = Style { layout }
+        let a = measure(phone(), 4u32, s)
+        let v = phone()
+        v.rtl = true
+        let b = measure(v, 4u32, s)
+        for i in 0..4u32 {
+            assert(near(a.cell(i).x + b.cell(i).x, v.width))
+            assert(near(a.hit(i).x + b.hit(i).x, v.width))
+            assert(b.hit(i).w >= 44.0 && b.hit(i).h >= 44.0)
+            assert(b.index_at(b.cell(i).x, b.cell(i).y) == i)
+        }
+    }
+}
+
+test "a tap previews on contact and commits exactly once" {
+    let b = Bar.new(4u32, 0u32)
+    b.advance(phone(), 0.0)
+    let t = b.track.cell(1u32)
+    assert(!b.input(press(.Down, t.x, t.y, 1.0)))
+    assert(b.highlight() == 1u32 && b.selection.active == 0u32)
+    assert(b.input(press(.Up, t.x, t.y, 80.0)))
+    assert(b.selection.active == 1u32 && !b.selection.held)
+    assert(!b.input(press(.Up, t.x, t.y, 88.0)) && !b.select(1u32) && !b.select(9u32))
+}
+
+test "scrub tracks directly and completes without guessing a fling destination" {
+    let b = Bar.new(4u32, 0u32)
+    b.advance(phone(), 0.0)
+    let r = b.track.cell(0u32)
+    let x = b.track.cell(2u32).x - 17.0
+    let _ = b.input(press(.Down, r.x, r.y, 0.0))
+    let _ = b.input(press(.Move, x, r.y, 54.0))
+    b.advance(phone(), 16.0)
+    assert(b.highlight() == 2u32 && b.selection.active == 0u32)
+    assert(near(b.lens.rect.x, x) && b.lens.rect.w > r.w && b.lens.lift > 0.0)
+    assert(b.input(press(.Up, x, r.y, 60.0)))
+    b.advance(phone(), 800.0)
+    assert(!b.moving && b.selection.active == 2u32 && b.lens.rect.x == b.track.cell(2u32).x)
+}
+
+test "overscroll resists, vertical escape restores, re-entry resumes" {
+    let b = Bar.new(4u32, 1u32)
+    b.advance(phone(), 0.0)
+    let r = b.track.cell(0u32)
+    let _ = b.input(press(.Down, r.x, r.y, 0.0))
+    let _ = b.input(press(.Move, r.x - 34.0, r.y, 80.0))
+    assert(b.selection.x < r.x && b.selection.x > r.x - 11.0)
+    let _ = b.input(press(.Move, r.x, r.y - 105.0, 168.0))
+    assert(b.selection.outside && b.highlight() == 1u32)
+    let _ = b.input(press(.Move, r.x, r.y, 194.0))
+    assert(!b.selection.outside && b.highlight() == 0u32)
+    assert(!b.input(press(.Up, r.x, r.y + 130.0, 225.0)))
+    assert(b.selection.active == 1u32 && !b.selection.held)
+}
+
+test "interrupted taps retain position and converge without residual frames" {
+    let b = Bar.new(4u32, 0u32)
+    b.advance(phone(), 0.0)
+    let _ = b.select(3u32)
+    b.advance(phone(), 70.0)
+    let x = b.lens.rect.x
+    assert(x > b.track.cell(1u32).x && x < b.track.cell(3u32).x)
+    let _ = b.select(0u32)
+    b.advance(phone(), 0.0)
+    assert(near(x, b.lens.rect.x) && b.moving)
+    b.advance(phone(), 3.0)
+    assert(b.lens.rect.x > x)
+    for _ in 0..60u32 { b.advance(phone(), 16.67) }
+    assert(!b.moving && b.lens.lift == 0.0 && b.lens.rect.x == b.track.cell(0u32).x)
+}
+
+test "folds and cancels cannot release a gesture on a new track" {
+    let b = Bar.new(4u32, 1u32)
+    b.advance(phone(), 0.0)
+    let r = b.track.cell(2u32)
+    let _ = b.input(press(.Down, r.x, r.y, 1.0))
+    let _ = b.input(press(.Cancel, r.x, r.y, 2.0))
+    assert(!b.selection.held && b.highlight() == 1u32)
+    let _ = b.input(press(.Down, r.x, r.y, 3.0))
+    b.advance(View { width: 880.0, height: 610.0 }, 1.0)
+    assert(!b.selection.held && !b.input(press(.Up, r.x, r.y, 6.0)))
+    assert(b.selection.active == 1u32 && b.lens.rect.x == b.track.cell(1u32).x)
+}
+
+test "reduced motion preserves tracking and mirrored arrow keys" {
+    let b = Bar.new(4u32, 0u32)
+    let v = phone()
+    v.reduced = true
+    v.rtl = true
+    b.advance(v, 0.0)
+    assert(b.arrow(true) && b.selection.active == 3u32)
+    assert(b.arrow(false) && b.selection.active == 0u32)
+    let from = b.track.cell(0u32)
+    let to = b.track.cell(3u32)
+    let _ = b.input(press(.Down, from.x, from.y, 0.0))
+    let _ = b.input(press(.Move, to.x + 12.0, to.y, 65.0))
+    b.advance(v, 16.0)
+    assert(!b.moving && b.lens.rect.x == to.x + 12.0 && b.lens.lift == 0.0)
+    let _ = b.input(press(.Up, to.x + 12.0, to.y, 80.0))
+    b.advance(v, 0.0)
+    assert(!b.moving && b.lens.rect.x == to.x && b.selection.active == 3u32)
+}
