@@ -1,0 +1,154 @@
+namespace relay
+
+pub struct Data { pub print: str = "" }
+
+pub struct Win {
+    pub demo: postcard.Demo = postcard.Demo {}
+    pub style: toast.Style = toast.Style {}
+    pub origin: u64 = 4u64
+    pub shape: u64 = 0u64
+    pub finish: u64 = 0u64
+    pub stack: u64 = 0u64
+    pub appearance: u64 = 0u64
+    pub playback: u64 = 0u64
+    pub accent: bloodkit.Color = bloodkit.Color.hex(0x138755u32, 1.0)
+    pub settings: bool = false
+    pub photo: str = ""
+    pub time: f64 = -1.0
+    pub alarm: f64 = 0.0
+    pub spoken: str = ""
+    pub capture: bloodkit.Rect = bloodkit.Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub hovering: bool = false
+    pub hidden: bool = false
+    pub freeze: bool = false
+}
+
+pub enum Msg {
+    Input(bloodkit.NoticeEvent), Play(u32), Replay, Dismiss, Expand, Arm(f64, u32), Wake, Speak(str),
+    Settings, Close, Reset, Copy, Choose, Photo, Pick(str), Restore,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let win = Win {}
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    if scene == "settings" { win.settings = true }
+    if scene == "top" { win.origin = 2u64 }
+    if scene == "regular" { win.finish = 1u64 }
+    if scene == "tinted" { win.finish = 2u64 }
+    if scene == "fan" { win.stack = 1u64; win.origin = 0u64 }
+    if scene == "dark" { win.appearance = 2u64 }
+    if scene == "rounded" { win.shape = 1u64 }
+    win.demo.center.configure(win.material())
+    if scene == "stack" || scene == "fan" { win.demo.play(3u32, true) }
+    else if scene == "error" || scene == "sent" {
+        win.demo.play(if scene == "error" { 2u32 } else { 1u32 }, true)
+        win.demo.step(toast.View { width: 0.0, height: 0.0 }, 1500.0)
+    } else if scene == "loading" { win.demo.play(1u32, true); win.freeze = true }
+    else { win.demo.play(0u32, true) }
+    win
+}
+
+fn byte(c: f32) -> u32 { (std.num.clamp(c, 0.0, 1.0) * 255.0).round().to_u32() }
+
+fn Win.material(w: Win) -> toast.Style {
+    let m = toast.Material.at(w.finish.to_u32())
+    let s = if m != w.style.material { w.style.with_material(m) } else { w.style }
+    s.accent = (byte(w.accent.r) << 16) | (byte(w.accent.g) << 8) | byte(w.accent.b)
+    s.origin = toast.Origin.at(w.origin.to_u32())
+    s.shape = if w.shape == 0u64 { .Pill } else { .Rounded }
+    s.stack = toast.Stack.at(w.stack.to_u32())
+    s.resolved()
+}
+
+fn Win.speed(w: Win) -> f32 {
+    if w.playback == 0u64 { 1.0 } else if w.playback == 1u64 { 0.5 } else { 0.25 }
+}
+
+/// Charge the old state for time at rest. An input can wake a window long
+/// after its last frame, before the host has measured the next canvas.
+fn Win.before_input(mut w: Win, now: f64) {
+    if w.time < 0.0 || now <= w.time || w.hidden || w.freeze { return }
+    let view = w.demo.center.view
+    w.demo.step(view, ((now - w.time) * 1000.0).to_f32() * w.speed())
+    w.time = now
+}
+
+fn Win.play(mut w: Win, sample: u32) {
+    w.freeze = false
+    w.time = -1.0
+    w.spoken = ""
+    w.demo.play(sample, false)
+}
+
+fn Win.input(mut w: Win, move e: bloodkit.NoticeEvent, mut fx: bloodkit.Effects<Msg>) {
+    match e {
+        .Dismiss(id) => { let _ = w.demo.center.dismiss(id) },
+        .Action(id) => {
+            if w.demo.action(id) { fx.haptic(bloodkit.HAPTIC_LEVEL) }
+        },
+        .Drag(id, d, area) => {
+            if d.phase is .Began { w.capture = area }
+            let phase: toast.Phase = match d.phase {
+                .Began => .Down, .Changed => .Move, .Ended => .Up, .Cancelled => .Cancel,
+            }
+            let p = toast.Pointer { id, phase, x: d.raw_x * w.capture.w, y: d.raw_y * w.capture.h, ms: w.time * 1000.0 }
+            if w.demo.center.input(p) { fx.haptic(bloodkit.HAPTIC_LEVEL) }
+        },
+    }
+}
+
+fn supported(path: str) -> bool {
+    let lower = path.lower()
+    for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Input(e) => { win.before_input(fx.now()); win.input(move e, mut fx) },
+        .Play(sample) => win.play(sample),
+        .Replay => win.play(win.demo.sample),
+        .Expand => {
+            win.before_input(fx.now())
+            if win.demo.center.count() > 1u32 && win.stack == 0u64 {
+                win.demo.center.expanded = !win.demo.center.expanded
+            }
+        },
+        .Dismiss => { win.before_input(fx.now()); let _ = win.demo.center.dismiss(win.demo.center.front()) },
+        .Arm(when, delay) => {
+            win.alarm = when
+            if delay == 0u32 { fx.cancel_timer("relay-wake") }
+            else { fx.after("relay-wake", delay, .Wake) }
+        },
+        .Wake => win.alarm = 0.0,
+        .Speak(text) => { win.spoken = text.clone(); fx.announce(text) },
+        .Settings => { win.before_input(fx.now()); win.demo.center.cancel(); win.settings = true },
+        .Close => { win.settings = false; win.play(win.demo.sample) },
+        .Reset => {
+            win.style = toast.Style {}
+            win.origin = 4u64
+            win.stack = 0u64
+            win.shape = 0u64
+            win.finish = 0u64
+            win.appearance = 0u64
+            win.playback = 0u64
+            win.accent = bloodkit.Color.hex(win.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.material().literal()); fx.announce("Blood style copied") },
+        .Choose => fx.open_files("image", "Choose a photo"),
+        .Photo => fx.pick_photo("photo"),
+        .Pick(path) => {
+            if supported(path) { win.photo = move path; win.play(win.demo.sample) }
+            else { fx.alert("Choose a photograph", "Open an image file to try the glass.") }
+        },
+        .Restore => { win.photo = ""; win.play(win.demo.sample) },
+    }
+}

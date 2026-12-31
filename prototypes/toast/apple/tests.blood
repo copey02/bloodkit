@@ -1,0 +1,132 @@
+namespace relay
+
+priv fn frame(mut w: Win, platform: u32, time: f64) -> bloodkit.App<Msg> {
+    frame_over(mut w, platform, time, false)
+}
+
+priv fn frame_over(mut w: Win, platform: u32, time: f64, over: bool) -> bloodkit.App<Msg> {
+    let data = Data {}
+    let inputs = bloodkit.UiFrameInputs.empty()
+    inputs.platform = platform
+    inputs.clock = bloodkit.UiClock.fixed(time, 0i64)
+    inputs.viewport_w = 390.0
+    inputs.viewport_h = 715.0
+    inputs.toast_over = over
+    let app = bloodkit.App.new<Msg>(move inputs)
+    draw(mut data, mut w, mut app)
+    app
+}
+
+test "both native hosts lay out separate accessible buttons around the drag region" {
+    for platform in [bloodkit.PLATFORM_MACOS, bloodkit.PLATFORM_IOS] {
+        let w = Win {}
+        w.demo.play(0u32, true)
+        let _ = frame(mut w, platform, 10.0)
+        let f = frame(mut w, platform, 10.7)
+        let control = f.plan.destinations[0].root_page.form_sections[0].controls[0]
+        assert(control.notices.len() == 1u64 && control.regions.len() == 3u64)
+        assert(control.regions[0].label == "Dismiss Saved to Library")
+        assert(control.regions[1].label == "Undo, Saved to Library")
+        assert(control.regions[2].drags && control.regions[2].label == "Saved to Library")
+        for r in control.regions.view_of() {
+            assert(r.w >= 44.0 && r.h >= 44.0 && r.x >= 0.0 && r.x + r.w <= 390.0)
+        }
+        let b = w.demo.center.cards[0].pose
+        let _ = frame(mut w, platform, 10.7)
+        assert(b == w.demo.center.cards[0].pose && !w.demo.center.moving)
+        assert(w.demo.next_ms() == 0.0)
+    }
+}
+
+test "one timestamp advances a staged fan once even across remeasurement" {
+    let w = Win {}
+    w.demo.play(3u32, false)
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 1.0)
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 1.14)
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 1.14)
+    assert(w.demo.center.count() == 2u32)
+    w.stack = 1u64
+    let f = frame(mut w, bloodkit.PLATFORM_IOS, 2.5)
+    let control = f.plan.destinations[0].root_page.form_sections[0].controls[0]
+    assert(control.notices.len() == 3u64)
+    assert(control.regions.len() == 7u64)
+    assert(w.demo.next_ms() > 0.0 && !w.demo.center.moving)
+}
+
+test "a changing lens width never rescales captured motion and cancellation clears it" {
+    let data = Data {}
+    let w = Win {}
+    w.demo.play(0u32, false)
+    let _ = frame(mut w, bloodkit.PLATFORM_MACOS, 10.0)
+    let _ = frame(mut w, bloodkit.PLATFORM_MACOS, 10.7)
+    let fx = bloodkit.Effects.new<Msg>()
+    for phase in [bloodkit.CanvasDragPhase.Began, bloodkit.CanvasDragPhase.Changed, bloodkit.CanvasDragPhase.Cancelled] {
+        let x = if phase is .Began { 0.5f32 } else { 0.8f32 }
+        let width = if phase is .Began { 120.0f32 } else { 170.0f32 }
+        let drag = bloodkit.CanvasDrag { x, y: 0.5, phase, raw_x: x, raw_y: 0.5 }
+        on(mut data, mut w, .Input(.Drag(1u32, drag, bloodkit.Rect.new(112.0, 440.0, width, 52.0))), mut fx)
+        let f = frame(mut w, bloodkit.PLATFORM_MACOS, 10.74)
+        if phase is .Changed {
+            assert((w.demo.center.cards[0].pose.x - 231.0).abs() < 0.01)
+            let c = f.plan.destinations[0].root_page.form_sections[0].controls[0]
+            assert(c.regions.len() == 1u64 && c.regions[0].drags)
+            assert(c.regions[0].x == 112.0 && c.regions[0].w == 120.0)
+        }
+    }
+    assert(w.demo.center.held == 0u32 && w.demo.center.count() == 1u32)
+}
+
+test "native retry, undo, appearance and copied style agree with the component" {
+    let data = Data {}
+    let w = Win { origin: 5u64, shape: 1u64, stack: 2u64 }
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Play(2u32), mut fx)
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 0.0)
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 2.0)
+    assert(w.demo.announcement == "Send failed")
+    on(mut data, mut w, .Input(.Action(1u32)), mut fx)
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 4.0)
+    assert(w.demo.announcement == "Photo sent")
+    on(mut data, mut w, .Play(0u32), mut fx)
+    on(mut data, mut w, .Input(.Action(2u32)), mut fx)
+    assert(!w.demo.saved && w.demo.announcement == "Save undone")
+    assert(w.material().literal().contains("origin: .BottomTrailing, shape: .Rounded, stack: .Replace"))
+    on(mut data, mut w, .Reset, mut fx)
+    let defaults = toast.Style {}
+    assert(w.material() == defaults.resolved())
+}
+
+test "a material switch updates both sliders once, and edits survive the next drawing pass" {
+    let w = Win { finish: 1u64 }
+    let _ = frame(mut w, bloodkit.PLATFORM_MACOS, 0.0)
+    assert(w.style.material is .Regular && w.style.blur == 9.0 && w.style.tint == 0.20)
+    w.style.blur = 0.0
+    w.style.tint = 0.0
+    let _ = frame(mut w, bloodkit.PLATFORM_MACOS, 0.1)
+    assert(w.style.blur == 0.0 && w.style.tint == 0.0)
+    w.finish = 2u64
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 0.2)
+    assert(w.style.material is .Tinted && w.style.blur == 4.0 && w.style.tint == 0.28)
+    assert(w.material().literal().contains("material: .Tinted"))
+}
+
+test "actions and hover after an idle interval animate from the visible pose" {
+    let data = Data {}
+    let w = Win {}
+    w.play(0u32)
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 1.0)
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 1.8)
+    let fx = bloodkit.Effects.for_test_at<Msg>(3.0, 0i64)
+    on(mut data, mut w, .Input(.Action(1u32)), mut fx)
+    let _ = frame(mut w, bloodkit.PLATFORM_IOS, 3.05)
+    let p = w.demo.center.cards[0].pose
+    assert(p.mix > 0.0 && p.mix < 1.0 && p.progress < 0.02)
+    w.play(3u32)
+    let _ = frame(mut w, bloodkit.PLATFORM_MACOS, 4.0)
+    let _ = frame(mut w, bloodkit.PLATFORM_MACOS, 5.0)
+    let folded = w.demo.center.cards[0].pose
+    let _ = frame_over(mut w, bloodkit.PLATFORM_MACOS, 6.5, true)
+    assert(w.demo.center.paused && w.demo.center.expanded && w.demo.center.moving)
+    assert(w.demo.center.cards[0].pose.y == folded.y)
+    assert(w.demo.center.cards[0].pose.progress > folded.progress + 0.29)
+}

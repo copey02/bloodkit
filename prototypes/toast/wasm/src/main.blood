@@ -1,0 +1,153 @@
+namespace toast_web
+
+// Each handle owns an independent window. The optional postcard examples use
+// the same Center as custom messages and never interpret an app's action labels.
+struct Host {
+    demo: postcard.Demo = postcard.Demo {}
+    example: bool = false
+}
+
+@export("ts_open")
+pub fn open() -> u64 { std.hot.box_new<Host>(Host {}) }
+
+@export("ts_close")
+pub fn close(h: u64) { let _ = std.hot.try_box_drop<Host>(h) }
+
+@export("ts_style")
+pub fn style(h: u64, origin: u32, shape: u32, stack: u32, liquid: f32, refraction: f32, tint: f32,
+    blur: f32, inset: f32, gap: f32, duration: f32, accent: u32, material: u32) -> bool {
+    let .Some(app) = std.hot.try_box_take<Host>(h) else { return false }
+    app.demo.center.configure(toast.Style {
+        origin: toast.Origin.at(origin), shape: if shape == 1u32 { .Rounded } else { .Pill }, material: toast.Material.at(material),
+        stack: toast.Stack.at(stack), liquid, refraction, tint, blur, inset, gap, duration_ms: duration, accent,
+    })
+    let _ = std.hot.try_box_put(h, move app)
+    true
+}
+
+@export("ts_preset")
+pub fn preset(index: u32, mut out: [f32]) {
+    if out.len() < 2u64 { return }
+    let m = toast.Material.at(index)
+    out[0] = m.tint()
+    out[1] = m.blur()
+}
+
+@export("ts_glass")
+pub fn glass(h: u64, luma: f32, flags: u32, mut out: [f32]) -> bool {
+    if out.len() < 8u64 { return false }
+    let .Some(app) = std.hot.try_box_take<Host>(h) else { return false }
+    let g = app.demo.center.style.glass(toast.Backdrop { luma, dark: (flags & 1u32) != 0u32, opaque: (flags & 2u32) != 0u32 })
+    let _ = std.hot.try_box_put(h, move app)
+    let values = [g.refraction, g.saturation, g.blur, bit(g.dark_ink), g.red, g.green, g.blue, g.amount]
+    for i in 0..values.len() { out[i] = values[i] }
+    true
+}
+
+@export("ts_show")
+pub fn show(h: u64, id: u32, kind: u32, title: [u8], action: [u8], ms: f32, tw: f32, aw: f32) -> bool {
+    if id == 0u32 || title.len() == 0u64 { return false }
+    let .Some(app) = std.hot.try_box_take<Host>(h) else { return false }
+    if app.example { app.demo.clear(); app.example = false }
+    let text = std.text.from_utf8_lossy(title)
+    app.demo.announcement = text.clone()
+    let ok = app.demo.center.show(toast.Notice {
+        id, title: move text, kind: toast.Kind.at(kind), action: std.text.from_utf8_lossy(action),
+        duration_ms: ms, title_width: tw, action_width: aw,
+    })
+    let _ = std.hot.try_box_put(h, move app)
+    ok
+}
+
+@export("ts_play")
+pub fn play(h: u64, sample: u32, pinned: bool) {
+    let .Some(app) = std.hot.try_box_take<Host>(h) else { return }
+    app.example = true
+    app.demo.play(sample, pinned)
+    let _ = std.hot.try_box_put(h, move app)
+}
+
+@export("ts_op")
+pub fn op(h: u64, code: u32, value: u32) -> bool {
+    let .Some(app) = std.hot.try_box_take<Host>(h) else { return false }
+    let ok = true
+    match code {
+        0u32 => { app.demo.center.paused = value != 0u32 },
+        1u32 => { app.demo.center.expanded = value != 0u32 && app.demo.center.count() > 1u32 },
+        2u32 => { ok = app.demo.center.dismiss(value) },
+        3u32 => { ok = if app.example { app.demo.action(value) } else { app.demo.center.action(value) } },
+        4u32 => { app.demo.clear() },
+        _ => { ok = false },
+    }
+    let _ = std.hot.try_box_put(h, move app)
+    ok
+}
+
+@export("ts_input")
+pub fn input(h: u64, id: u32, code: u32, x: f32, y: f32, ms: f64) -> bool {
+    let phase: toast.Phase = match code {
+        0u32 => .Down, 1u32 => .Move, 2u32 => .Up, 3u32 => .Cancel, _ => return false,
+    }
+    let .Some(app) = std.hot.try_box_take<Host>(h) else { return false }
+    let changed = app.demo.center.input(toast.Pointer { id, phase, x, y, ms })
+    let _ = std.hot.try_box_put(h, move app)
+    changed
+}
+
+@export("ts_text")
+pub fn text(h: u64, slot: u32, field: u32, mut out: [u8]) -> u32 {
+    let .Some(app) = std.hot.try_box_take<Host>(h) else { return 0u32 }
+    let i = slot.to_u64()
+    let value = if field == 3u32 { app.demo.center.style.literal() }
+        else if field == 4u32 { app.demo.announcement.clone() }
+        else if i >= app.demo.center.cards.len() { "" }
+        else if field == 0u32 { app.demo.center.cards[i].notice.title.clone() }
+        else if field == 1u32 { app.demo.center.cards[i].previous.clone() }
+        else { app.demo.center.cards[i].notice.action.clone() }
+    let _ = std.hot.try_box_put(h, move app)
+    if value.len() <= out.len() { let _ = std.slice.copy_from(mut out, value) }
+    value.len().to_u32()
+}
+
+@export("ts_closed")
+pub fn closed(h: u64, mut out: [u32]) -> u32 {
+    if out.len() < 64u64 { return 0u32 }
+    let .Some(app) = std.hot.try_box_take<Host>(h) else { return 0u32 }
+    let events = app.demo.center.take_closed()
+    let _ = std.hot.try_box_put(h, move app)
+    for i in 0..events.len() {
+        out[i * 2u64] = events[i].id
+        out[i * 2u64 + 1u64] = match events[i].reason {
+            .Action => 0u32, .Timeout => 1u32, .Swipe => 2u32, .Dismiss => 3u32, .Replaced => 4u32,
+        }
+    }
+    events.len().to_u32()
+}
+
+fn bit(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+
+/// Eight header values and six 24-float cards. Split ids into two exact halves.
+@export("ts_frame")
+pub fn frame(h: u64, width: f32, height: f32, scale: f32, flags: u32, ms: f32, mut out: [f32]) -> bool {
+    if out.len() < 152u64 { return false }
+    let .Some(app) = std.hot.try_box_take<Host>(h) else { return false }
+    app.demo.step(toast.View { width, height, scale, rtl: (flags & 1u32) != 0u32, reduced: (flags & 2u32) != 0u32 }, ms)
+    let s = app.demo.center
+    let header = [s.cards.len().to_f32(), bit(s.moving), app.demo.next_ms(), bit(s.expanded),
+        s.count().to_f32(), bit(app.demo.saved), bit(s.held != 0u32), bit(s.paused)]
+    for i in 0..header.len() { out[i] = header[i] }
+    for i in 0..s.cards.len() {
+        let c = s.cards[i]
+        let p = c.pose
+        let values = [
+            (c.notice.id & 65535u32).to_f32(), (c.notice.id >> 16u32).to_f32(),
+            c.notice.kind.index().to_f32(), c.old_kind.index().to_f32(),
+            p.x, p.y, p.w, p.h, p.radius, p.bead_x, p.bead_y, p.bead_r, p.tension,
+            p.opacity, p.ink, p.mix, p.spin, p.action, p.progress, p.depth, p.slot.to_f32(),
+            bit(p.interactive), bit(c.closing), bit(s.held == c.notice.id),
+        ]
+        for j in 0..values.len() { out[8u64 + i * 24u64 + j] = values[j] }
+    }
+    let _ = std.hot.try_box_put(h, move app)
+    true
+}
