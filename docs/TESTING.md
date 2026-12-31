@@ -44,11 +44,16 @@ CI retries jobs that never got a hosted runner. To turn that off, run `gh workfl
 
 ### What CI runs
 
-A push to `main`, the weekly run and a manual run check everything. A pull request gets the heaviest mode that one of its
-files needs, and a file the list doesn't know counts as code:
+Verify isolated component prototypes locally using the instructions in each prototype's README. Include the test,
+build and interaction results in the PR. Leave `[skip ci]` off the PR branch so GitHub can report the required
+`ci-ok` check. A push to `main` that changes only `prototypes/` skips the workflow.
+
+Other pushes to `main`, weekly runs and manual runs check everything. A PR that mixes prototypes with other
+paths counts as code, as does an unknown file. For other changes the heaviest mode wins.
 
 | Mode | Files | Runs |
 |---|---|---|
+| `prototype` | Only files under `prototypes/` | Classify the diff and report `ci-ok`. All builds and tests run locally. |
 | `docs` | Guides, `docs/`, `skills/`, issue templates | Ubuntu: `VERSION`, changelog and README agree |
 | `bench`, `meta` | `Benchmarks/`, `VERSION`, the retry workflow, and local tests that CI doesn't run | Also on Ubuntu: syntax, the workflow's own test, event dispatch, privacy APIs, the lock, benchmark reports |
 | `tools` | `bin/bk`, the build and dev scripts | Also a Mac: `test-bk-cli.sh`, and the archive or shaders if their scripts changed |
