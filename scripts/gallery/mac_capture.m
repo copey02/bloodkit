@@ -11,6 +11,8 @@ __attribute__((constructor)) static void prepareCapture(void) {
     }];
     [nc addObserverForName:NSWindowDidUpdateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         NSWindow *window = n.object;
+        // A preview behind the user's work must never take a click.
+        if (!window.ignoresMouseEvents) window.ignoresMouseEvents = YES;
         CALayer *layer = window.contentView.layer;
         if (!layer || [layer animationForKey:@"bkCapture"]) return;
         // macOS 27 can flatten an idle window between captures. Even with no
