@@ -1,0 +1,231 @@
+// Included after Folio's shared scene meter, lens and text primitives.
+
+priv fn centered(mut ctx: RenderContext, text: str, x: f32, cy: f32, w: f32, size: f32, weight: u32, ink: Color) needs { BkHost } {
+    let width = ctx_measure_text(mut ctx, text, size, weight, false).w
+    let offset = std.num.max(0.0f32, (w - width) * 0.5)
+    menu_text(mut ctx, text, x + offset, cy, w - offset + 1.0, size, weight, ink)
+}
+
+priv fn palette_badge(mut ctx: RenderContext, text: str, x: f32, cy: f32, width: f32, z: f32, dark: bool,
+    ink: Color) needs { BkHost } {
+    let box = Rect.new(x, cy - 10.5 * z, width, 21.0 * z)
+    let fill = if dark { Color.white(0.26 * ink.a) } else { Color.black(0.21 * ink.a) }
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, box, fill, 6.0 * z, 0.5, color_with_alpha(ink, 0.13 * ink.a))
+    centered(mut ctx, text, x, cy, width, 12.0 * z, 550u32, ink)
+}
+
+priv fn palette_rule(mut ctx: RenderContext, r: Rect, y: f32, ink: Color) {
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(r.x + 1.0, y, r.w - 2.0, 1.0 / ctx.scale),
+        color_with_alpha(ink, ink.a * 0.16), 0.0, 0.0, Color.clear())
+}
+
+priv fn palette_editor(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, panel: PalettePanel,
+    r: Rect, ink: Color, dark: bool, z: f32) needs { BkHost } {
+    let f = panel.frame
+    let mid = r.y + f.header * z * 0.5
+    let hint = if f.body.w < 342.0 || f.scale > 1.15 { "Search…" } else { "Search commands and files…" }
+    let size = (if f.body.w < 402.0 { 16.0f32 } else { 18.0f32 }) * z * f.scale
+    let field_h = if ctx.is_ios_platform { 44.0f32 } else { size * 1.32 + 3.0 }
+    let field_y = if ctx.is_ios_platform { mid - field_h * 0.5 } else { mid - size * 0.62 }
+    let field = Rect.new(r.x + 48.0 * z, field_y, std.num.max(1.0f32, r.w - 102.0 * z), field_h)
+    if !f.opened || panel.blocked {
+        let value = if f.query == "" { hint.clone() } else { f.query.clone() }
+        menu_text(mut ctx, value, field.x + 5.0, mid, field.w, size, 440u32, ink)
+        return
+    }
+    let c = ui_ctrl_base(UI_CTRL_TEXT_AREA, panel.field.id, "Search commands and files")
+    c.text = f.query.clone()
+    c.placeholder = hint
+    c.edit_rev = panel.field.rev
+    c.text_options = TextAreaOptions.new().with_lists(true).with_plain(true).with_return_key(RET_SEARCH).with_font_size(size)
+    c.text_options.bare = true
+    c.text_options.docked = true
+    let k = ui_chat_look(ctx, field.w)
+    k.body = size
+    let theme = ctx.palette
+    let light = ctx.is_light_mode
+    ctx.is_light_mode = dark
+    ctx.palette.text_primary = ink
+    ctx.palette.text_tertiary = color_with_alpha(ink, ink.a * 0.9)
+    ctx.palette.accent = ink
+    let ph = ctx.palette.text_tertiary
+    ctx_push_layer(mut ctx, LAYER_GLASS_CHROME)
+    ui_chat_draw_field(mut rt, mut ctx, win, k, c, field, ph)
+    ctx_pop_layer(mut ctx)
+    ctx.palette = theme
+    ctx.is_light_mode = light
+}
+
+priv fn palette_label(mut ctx: RenderContext, row: palette.Row, x: f32, cy: f32, w: f32, size: f32,
+    ink: Color, dark: bool) needs { BkHost } {
+    let natural = ctx_measure_text(mut ctx, row.item.label, size, 510u32, false).w
+    let font = size * std.num.clamp(w / (natural + 4.0), 0.79, 1.0)
+    let at = x
+    let limit = x + w
+    for run in row.runs.view_of() {
+        if at >= limit { break }
+        let weight = if run.matched { 740u32 } else { 510u32 }
+        let width = ctx_measure_text(mut ctx, run.text, font, weight, false).w
+        if run.matched {
+            let line = std.num.min(limit - at, width)
+            let band = Rect.new(at, cy - font * 0.61, line, font * 1.24)
+            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, band, if dark { Color.white(0.26 * ink.a) } else { Color.black(0.18 * ink.a) },
+                3.0, 0.0, Color.clear())
+            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(at, cy + font * 0.54, line, 1.5), ink, 0.6, 0.0, Color.clear())
+        }
+        menu_text(mut ctx, run.text, at, cy, limit - at, font, weight, ink)
+        at = at + width
+    }
+    if row.item.detail != "" && at + size * 4.0 < limit {
+        menu_text(mut ctx, row.item.detail, at + 10.0, cy, limit - at - 10.0, size * 0.85, 500u32, ink)
+    }
+}
+
+priv fn palette_rows(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, panel: PalettePanel,
+    r: Rect, g: contextmenu.Glass, z: f32, alpha: f32) needs { BkHost } {
+    let layer = LAYER_GLASS_CHROME
+    let f = panel.frame
+    let fg = menu_foreground(g, alpha)
+    let text_size = (if ctx.is_ios_platform { 16.0f32 } else { 15.0f32 }) * z * f.scale
+    if f.pill >= 0.0 {
+        let inset = if f.pressed { 11.0f32 } else { 8.0f32 }
+        let strip = Rect.new(r.x + inset * z, r.y + f.pill * z, r.w - 2.0 * inset * z, f.row * z)
+        let radius = std.num.clamp((f.radius - 8.0) * z, 0.0, strip.h * 0.5)
+        ctx_add_rect(mut ctx, layer, strip, Color.hex(panel.style.accent, alpha), radius, 0.0, Color.clear())
+    }
+    if f.count == 0u64 && f.body.h > f.header + f.footer + 36.0 {
+        centered(mut ctx, "No matches", r.x, r.y + (f.header + f.body.h - f.footer) * z * 0.5, r.w, text_size, 510u32, fg)
+    }
+    for row in f.rows.view_of() {
+        let item = row.item
+        let cy = r.y + (row.y + f.row * 0.5) * z
+        let x = r.x + 21.0 * z
+        if row.heading > 0.0 {
+            menu_text(mut ctx, item.group, x, r.y + (row.y - row.heading * 0.5) * z, r.w - 42.0 * z,
+                12.0 * z * f.scale, 650u32, menu_foreground(g, alpha * 0.92))
+        }
+        let lit = f.pill >= 0.0 && (row.y - f.pill).abs() < f.row * 0.5
+        let dark = if lit { g.dark_accent_ink } else { g.dark_ink }
+        let ink = if !lit { menu_foreground(g, alpha * if item.disabled { 0.48 } else { 1.0 }) }
+            else if dark { Color.black(alpha) } else { Color.white(alpha) }
+        let tail = r.x + r.w - 21.0 * z
+        if panel.style.icons && item.symbol != "" {
+            let pic = (0u32, 0.0f32, 0.0f32)
+            for (id, path) in panel.thumbnails.view_of() {
+                if id == item.id { pic = ui_load_photo_info(mut rt, win, path, 128u32); break }
+            }
+            let cx = x + 9.5 * z
+            if pic.0 != 0u32 {
+                let side = 22.0 * z
+                ctx_add_image_fill(mut ctx, layer, Rect.new(cx - side * 0.5, cy - side * 0.5, side, side),
+                    pic.0, pic.1, pic.2, 5.0 * z, alpha)
+            } else {
+                ctx_add_symbol(mut ctx, layer, item.symbol, cx, cy, 16.0 * z, 480u32, ink, VIBRANCY_NONE)
+            }
+            x = x + 31.0 * z
+        }
+        if item.checked {
+            ctx_add_symbol(mut ctx, layer, "checkmark", tail - 8.0 * z, cy, 14.0 * z, 620u32, ink, VIBRANCY_NONE)
+            tail = tail - 26.0 * z
+        } else if item.keys != "" && f.body.w >= 292.0 && f.scale < 1.22 {
+            let n = std.text.char_count(item.keys)
+            if n <= 4u64 {
+                let key = tail - (24.0 * n.to_f32() - 3.0) * z
+                tail = key - 10.0 * z
+                let off = 0u64
+                while off < item.keys.len() {
+                    let end = std.text.cluster_at(item.keys, off).end
+                    palette_badge(mut ctx, item.keys[off..end].clone(), key, cy, 21.0 * z, z, dark, ink)
+                    key = key + 24.0 * z
+                    off = end
+                }
+            }
+        }
+        palette_label(mut ctx, row, x, cy, tail - x, text_size, ink, dark)
+    }
+}
+
+priv fn palette_footer(mut ctx: RenderContext, f: palette.Frame, r: Rect, ink: Color, z: f32, dark: bool) needs { BkHost } {
+    if f.footer <= 0.0 { return }
+    let layer = LAYER_GLASS_CHROME
+    let cy = r.y + r.h - f.footer * z * 0.5
+    palette_rule(mut ctx, r, r.y + r.h - f.footer * z, ink)
+    ctx_add_symbol(mut ctx, layer, "arrow.up", r.x + 26.0 * z, cy, 14.0 * z, 540u32, ink, VIBRANCY_NONE)
+    ctx_add_symbol(mut ctx, layer, "arrow.down", r.x + 70.0 * z, cy, 14.0 * z, 540u32, ink, VIBRANCY_NONE)
+    let start = r.x + 102.0 * z
+    let label = "Group"
+    if f.has_more() && f.rows.len() > 0u64 {
+        let a = f.rows[0].index + 1u64
+        let b = a + f.rows.len() - 1u64
+        label = "${a}–${b} of ${f.count}"
+    }
+    if !f.has_more() || f.body.w >= 402.0 {
+        palette_badge(mut ctx, "tab", start, cy, 29.0 * z, z, dark, ink)
+        start = start + 36.0 * z
+    }
+    let end = r.x + r.w
+    menu_text(mut ctx, label, start, cy, end - start - 90.0 * z, 13.0 * z, 510u32, ink)
+    let run = if f.active < 0i32 { color_with_alpha(ink, ink.a * 0.45) } else { ink }
+    menu_text(mut ctx, "Run", end - 80.0 * z, cy, 30.0 * z, 13.0 * z, 510u32, run)
+    palette_badge(mut ctx, "", end - 49.0 * z, cy, 29.0 * z, z, dark, run)
+    ctx_add_symbol(mut ctx, layer, "return", end - 34.5 * z, cy, 12.0 * z, 570u32, run, VIBRANCY_NONE)
+}
+
+priv fn ui_draw_glass_panel(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, layer: u32, first: u64,
+    cr: Rect, panel: PalettePanel) needs { BkHost } {
+    rt.menu_area = if panel.blocked { Rect.zero() } else { ctx_dir_rect(ctx, cr) }
+    if panel.blocked { rt.menu_capture = false }
+    if ctx.is_ios_platform && win != 0u64 {
+        // The safe area shows the full-bleed photo behind the system clock.
+        let y = ui_panel_luma(ctx, win, layer, first, Rect.new(cr.x, 0.0, cr.w, 42.0))
+        let status = if y < 0.0 { 0u32 } else if y < 0.52 { 1u32 } else { 2u32 }
+        if status != rt.photo_status { host_ios_set_status_bar_style(win, status); rt.photo_status = status }
+    }
+    let f = panel.frame
+    if f.moving { rt.motion.moves = true }
+    let dark = if panel.appearance == 0u64 { !ctx.is_light_mode } else { panel.appearance == 2u64 }
+    let opaque = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let top = LAYER_GLASS_CHROME
+    let b = f.body
+    let t = std.num.max(0.0f32, f.progress)
+    let z = 1.0 - (1.0 - t) * (0.05 + 0.065 * panel.style.liquid)
+    let alpha = std.num.min(1.0f32, t * 1.65)
+    // The hosted editor must be mounted on the first, transparent frame
+    // so AppKit can fulfill a focus request delivered at startup.
+    if b.w > 0.0 && (alpha > 0.0 || f.opened) {
+        let settled = Rect.new(cr.x + b.x, cr.y + b.y, b.w, f.meter_h)
+        let r = Rect.new(settled.x + b.w * (1.0 - z) * 0.5, settled.y + b.h * (1.0 - z) * 0.18, b.w * z, b.h * z)
+        let luma = if opaque { -1.0f32 } else { ui_panel_luma(ctx, win, layer, first, settled) }
+        let g = panel.style.glass(contextmenu.Backdrop { luma, dark, opaque })
+        let ink = menu_foreground(g, alpha)
+        ui_panel_surface(mut ctx, r, g, f.radius * z, alpha)
+        ctx_push_clip(mut ctx, r)
+        ctx_push_decorative(mut ctx)
+        let cy = r.y + f.header * z * 0.5
+        ctx_add_symbol(mut ctx, top, "magnifyingglass", r.x + 30.0 * z, cy, 18.0 * z, 520u32, ink, VIBRANCY_NONE)
+        if f.query == "" && !ctx.is_ios_platform {
+            palette_badge(mut ctx, "esc", r.x + r.w - 48.0 * z, cy, 32.0 * z, z, g.dark_ink, ink)
+        } else {
+            ctx_add_symbol(mut ctx, top, "xmark.circle.fill", r.x + r.w - 30.0 * z, cy, 18.0 * z, 450u32, ink, VIBRANCY_NONE)
+        }
+        palette_rule(mut ctx, r, r.y + f.header * z, ink)
+        palette_rows(mut rt, mut ctx, win, panel, r, g, z, alpha)
+        palette_footer(mut ctx, f, r, ink, z, g.dark_ink)
+        ctx_pop_decorative(mut ctx)
+        palette_editor(mut rt, mut ctx, win, panel, r, ink, g.dark_ink, z)
+        ctx_pop_clip(mut ctx)
+    }
+    if !f.opened && t < 0.74 && f.trigger.w > 1.0 {
+        let a = 1.0 - 1.35 * t
+        let box = f.trigger
+        let r = Rect.new(cr.x + box.x, cr.y + box.y, box.w, box.h)
+        let g = panel.style.glass(contextmenu.Backdrop { luma: ui_panel_luma(ctx, win, layer, first, r), dark, opaque })
+        ui_panel_surface(mut ctx, r, g, box.h * 0.5, a)
+        let ink = menu_foreground(g, a)
+        ctx_push_decorative(mut ctx)
+        ctx_add_symbol(mut ctx, top, "magnifyingglass", r.x + 24.0, r.y + 24.0, 15.0, 510u32, ink, VIBRANCY_NONE)
+        menu_text(mut ctx, panel.title, r.x + 42.0, r.y + 24.0, r.w - 93.0, 14.0, 540u32, ink)
+        palette_badge(mut ctx, "⌘K", r.x + r.w - 46.0, r.y + 24.0, 32.0, 1.0, g.dark_ink, ink)
+        ctx_pop_decorative(mut ctx)
+    }
+}

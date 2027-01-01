@@ -1,0 +1,188 @@
+namespace bloodkit
+
+@derive(Eq)
+pub enum PaletteInput {
+    Pointer(contextmenu.Phase, contextmenu.Point), Pick(str), Key(str), Query(str), Scroll(bool), Show, Blur,
+}
+
+@derive(Eq)
+pub struct PaletteField { pub id: str, pub rev: u32 = 0u32 }
+
+@derive(Eq)
+pub struct PalettePanel {
+    pub frame: palette.Frame
+    pub style: palette.Style
+    pub field: PaletteField
+    pub title: str
+    pub thumbnails: Vec<(str, str)> = Vec.new()
+    pub appearance: u64 = 0u64
+    pub blocked: bool = false
+}
+
+/// Attach to the already measured canvas. The underlying page cannot
+/// activate a row as well when a press dismisses or selects from the menu.
+fn ui_menu_event(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, ctx: RenderContext, ev: Event) -> bool {
+    if ev.kind == 0x464F4C44u32 {
+        rt.unfolded = ev.a != 0u32
+        inp.unfolded = rt.unfolded
+        rt.menu_capture = false
+        return true
+    }
+    if ev.kind == EV_FOCUS_CHANGED && ev.a == 0u32 {
+        rt.menu_capture = false
+        inp.menu_events.push(.Blur)
+        return false
+    }
+    let b = rt.menu_area
+    if ev.kind == EV_KEY_DOWN && b.w > 0.0 && !ctx_is_text_focused(ctx) &&
+        (ev.mods & (MOD_CMD | MOD_CTRL | MOD_ALT)) == 0u32 {
+        let key = match ev.a {
+            36u32 | 76u32 => "enter", 53u32 => "escape",
+            48u32 => if (ev.mods & MOD_SHIFT) != 0u32 { "backtab" } else { "tab" },
+            115u32 => "home", 119u32 => "end", 125u32 => "down", 126u32 => "up", _ => "",
+        }
+        if key != "" {
+            if ev.b == 0u32 || key == "up" || key == "down" { inp.menu_events.push(.Key(key)) }
+            return true
+        }
+    }
+    if b.w < 1.0 || b.h < 1.0 || (ev.d != 0u32 && ev.d.to_u64() != ctx.handle) { return false }
+    let pt = contextmenu.Point { x: if ctx_is_rtl(ctx) { b.x + b.w - ev.x } else { ev.x - b.x }, y: ev.y - b.y }
+    let inside = pt.x >= 0.0 && pt.x < b.w && pt.y >= 0.0 && pt.y < b.h
+    if ev.kind == EV_SCROLL && inside {
+        if ev.dy * rt.menu_wheel < 0.0 { rt.menu_wheel = 0.0 }
+        rt.menu_wheel = rt.menu_wheel + ev.dy
+        if rt.menu_wheel.abs() >= 24.0 {
+            inp.menu_events.push(.Scroll(rt.menu_wheel < 0.0))
+            rt.menu_wheel = 0.0
+        }
+        return true
+    }
+    let cancel = ev.kind == EV_MOUSE_EXITED || ev.kind == EV_TOUCH_CANCELLED ||
+        (ev.kind == EV_TOUCH_BEGAN && ev.c == 0u32)
+    if cancel {
+        if rt.menu_capture { inp.menu_events.push(.Pointer(.Cancel, pt)) }
+        else { inp.menu_events.push(.Pointer(.Hover, contextmenu.Point { x: -1.0, y: -1.0 })) }
+        rt.menu_capture = false
+        return false
+    }
+    if ev.kind == EV_MOUSE_MOVE {
+        inp.menu_events.push(.Pointer(.Hover, pt))
+        return inside
+    }
+    if ev.kind == EV_MOUSE_DOWN {
+        if !inside { return false }
+        rt.menu_capture = true
+        let phase: contextmenu.Phase = if ctx.is_ios_platform { .Hold } else { .Down }
+        inp.menu_events.push(.Pointer(phase, pt))
+        return true
+    }
+    if !rt.menu_capture { return false }
+    if ev.kind == EV_MOUSE_DRAGGED { inp.menu_events.push(.Pointer(.Move, pt)); return true }
+    if ev.kind == EV_MOUSE_UP {
+        rt.menu_capture = false
+        inp.menu_events.push(.Pointer(.Up, pt))
+        return true
+    }
+    false
+}
+
+/// Snapshot the shell values before entering the measured canvas callback.
+@derive(Copy)
+pub struct PaletteEnvironment {
+    pub touch: bool
+    pub reduced: bool
+    pub rtl: bool
+    pub hidden: bool
+    pub scale: f32
+    pub unfolded: bool
+    pub keyboard: f32
+    pub screen: Point
+    pub origin: Point
+}
+
+pub fn App.palette_environment<Msg>(app: App<Msg>) -> PaletteEnvironment {
+    PaletteEnvironment { touch: app.is_ios(), reduced: app.inputs.reduce_motion,
+        rtl: app.inputs.is_rtl, hidden: app.inputs.in_background, unfolded: app.inputs.unfolded,
+        scale: if app.is_ios() { ios_clamped_dt_scale(app.inputs.dynamic_type_scale) } else { 1.0 },
+        keyboard: app.inputs.keyboard_h, screen: Point.new(app.inputs.viewport_w, app.inputs.viewport_h), origin: app.inputs.menu_origin }
+}
+
+/// A Duo opens into two adjoining display halves. Reserve the crease
+/// in screen points before subtracting the shell's safe-area offsets.
+pub fn PaletteEnvironment.view(env: PaletteEnvironment, width: f32, height: f32) -> contextmenu.View {
+    let v = contextmenu.View { width, height, touch: env.touch, scale: env.scale }
+    if env.touch && env.keyboard > 0.0 {
+        v.height = std.num.clamp(env.screen.y - env.origin.y - env.keyboard, 0.0, height)
+    }
+    if !env.unfolded { return v }
+    if env.screen.x >= env.screen.y {
+        let center = env.screen.x * 0.5 - env.origin.x
+        v.hinge = contextmenu.Box { x: (if env.rtl { width - center } else { center }) - 6.0, w: 12.0, h: height }
+    } else {
+        v.hinge = contextmenu.Box { y: env.screen.y * 0.5 - env.origin.y - 6.0, w: width, h: 12.0 }
+    }
+    v
+}
+
+/// Drain gestures once even if the shell measures the page again.
+pub fn App.take_menu_events<Msg>(mut app: App<Msg>) -> Vec<PaletteInput> {
+    std.mem.take(mut app.inputs.menu_events)
+}
+
+/// Keep the native revision on the field even across an extra measure pass.
+/// Queue the submitted text before the command that consumes it.
+pub fn Page.palette_field<Msg>(mut p: Page<Msg>, id: str, query: str, active: bool,
+    emit: (PaletteInput) -> Msg from { emit }) -> PaletteField {
+    let field = PaletteField { id: ui_key(p.inputs, UI_CTRL_TEXT_AREA, id) }
+    if !active || p.inputs.consumed { return field }
+    if ui_find_text_ev(p.inputs, field.id) is .Some(ev) {
+        field.rev = ev.edit_rev
+        let text = ev.text.replace("\n", " ").replace("\r", "")
+        if query != text { p.emitted.push(emit(.Query(text))) }
+        if ev.submitted { p.emitted.push(emit(.Key("enter"))); return field }
+    }
+    let key = ui_list_key(p.inputs, id)
+    if key != "" { p.emitted.push(emit(.Key(if key == "return" { "enter" } else { key }))) }
+    field
+}
+
+/// The Metal content and VoiceOver targets use the very same settled frames.
+pub fn CanvasScope.command_palette<Msg>(mut cv: CanvasScope<Msg>, id: str, move panel: PalettePanel,
+    emit: (PaletteInput) -> Msg from { emit }) {
+    if !panel.blocked {
+        let f = panel.frame
+        let b = f.body
+        if !f.opened {
+            let t = f.trigger
+            cv.tap_region("${id}-trigger", t.x, t.y, t.w, t.h, "Open command palette", emit(.Show))
+        } else if b.w > 0.0 {
+            cv.tap_region("${id}-dismiss", 0.0, 0.0, cv.width, cv.height, "", emit(.Key("escape")))
+            cv.regions[cv.regions.len() - 1u64].panel_backdrop = true
+            let clear = f.query != ""
+            cv.tap_region("${id}-clear", b.right() - 52.0, b.y, 52.0, f.header,
+                if clear { "Clear search" } else { "Close palette" }, emit(.Key(if clear { "clear" } else { "escape" })))
+            for row in f.rows.view_of() {
+                let item = row.item
+                if item.disabled { continue }
+                let label = item.label.clone()
+                if item.group != "" { label.push(", ${item.group}") }
+                if item.checked { label.push(", current") }
+                if item.detail != "" { label.push(", ${item.detail}") }
+                if row.index.to_i32() == f.active { label.push(", selected") }
+                cv.tap_region("${id}-item-${item.id}", b.x + 8.0, b.y + row.y, b.w - 16.0, f.row, label,
+                    emit(.Pick(item.id.clone())))
+            }
+            if f.footer > 0.0 && f.active >= 0i32 {
+                let top = b.bottom() - f.footer
+                cv.tap_region("${id}-prev", b.x + 4.0, top, 44.0, f.footer, "Previous result", emit(.Key("up")))
+                cv.tap_region("${id}-next", b.x + 48.0, top, 44.0, f.footer, "Next result", emit(.Key("down")))
+                if b.w >= 224.0 {
+                    cv.tap_region("${id}-group", b.x + 92.0, top, b.w - 180.0, f.footer, "Next group", emit(.Key("tab")))
+                }
+                cv.tap_region("${id}-run", b.right() - 88.0, top, 84.0, f.footer, "Run selection", emit(.Key("enter")))
+            }
+        }
+    }
+    cv.panels.push(move panel)
+}

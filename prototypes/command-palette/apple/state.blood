@@ -1,0 +1,161 @@
+namespace beacon
+
+pub struct Data { pub directory: str = "" }
+
+pub struct Win {
+    pub palette: palette.Palette = palette.Palette {}
+    pub album: lightbox.Album = lightbox.Album {}
+    pub path: str = ""
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub style: palette.Style = palette.Style {}
+    pub finish: u64 = 0u64
+    pub appearance: u64 = 0u64
+    pub playback: u64 = 0u64
+    pub accent: bloodkit.Color = bloodkit.Color.hex(0x006AE3u32, 1.0)
+    pub time: f64 = -1.0
+    pub scene: str = ""
+    pub notice: str = ""
+    pub settings: bool = false
+    pub initialized: bool = false
+    pub moving: bool = false
+    pub touch: bool = false
+}
+
+pub enum Msg {
+    Input(bloodkit.PaletteInput), Shortcut(str), Toggle, Focus, ClearNotice,
+    Settings, Close, Reset, Copy, Choose, Photo, Image(str), Restore,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    Data { directory: if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin } }
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } { Win { scene: std.sys.Env.var("BK_LOOK_SCENE") ?? "" } }
+
+fn Win.photo(w: Win, data: Data, id: str) -> str {
+    if id == "custom" { return w.path.clone() }
+    let name = match id { "tide" => "low-tide.png", "night" => "night-drive.png", _ => "Headlands.jpg" }
+    std.path.join(data.directory, name)
+}
+
+fn Win.show(mut w: Win, text: str = "") {
+    let _ = w.palette.set(w.album.items())
+    w.palette.show(text)
+}
+
+fn Win.prepare(mut w: Win, touch: bool) {
+    w.touch = touch
+    if w.initialized { return }
+    w.initialized = true
+    if w.scene == "settings" { w.settings = true }
+    if w.scene == "regular" { w.finish = 1u64 }
+    if w.scene == "tinted" { w.finish = 2u64 }
+    if w.scene == "night" { w.album.file = "night" }
+    if w.scene == "closed" { return }
+    let query = match w.scene { "search" => "nt", "empty" => "mist", _ => "" }
+    w.show(query)
+    if w.scene == "files" { let _ = w.palette.key("tab") }
+    if w.scene == "actions" { let _ = w.palette.key("end") }
+}
+
+fn byte(c: f32) -> u32 { (std.num.clamp(c, 0.0, 1.0) * 255.0).round().to_u32() }
+
+fn Win.material(w: Win) -> palette.Style {
+    let s = w.style
+    let m = contextmenu.Material.at(w.finish.to_u32())
+    if s.material != m { s.material = m; s.tint = -1.0; s.blur = -1.0 }
+    s.accent = (byte(w.accent.r) << 16) | (byte(w.accent.g) << 8) | byte(w.accent.b)
+    s.resolved()
+}
+
+fn Win.present(mut w: Win, data: Data, field: bloodkit.PaletteField, env: bloodkit.PaletteEnvironment,
+    width: f32, height: f32, now: f64) -> bloodkit.PalettePanel {
+    let view = env.view(width, height)
+    if w.view != view || w.settings { w.palette.reset_input() }
+    w.view = view
+    w.style = w.material()
+    w.palette.style = w.style
+    let dt = if w.time < 0.0 { 0.0f32 } else { ((now - w.time) * 1000.0).to_f32() }
+    let rate = if w.playback == 0u64 { 1.0f32 } else if w.playback == 1u64 { 0.5f32 } else { 0.25f32 }
+    w.time = now
+    let frame = w.palette.frame(view, dt, env.reduced, rate)
+    w.moving = frame.moving
+    let thumbnails: Vec<(str, str)> = Vec.new()
+    if w.style.icons {
+        for row in frame.rows.view_of() {
+            if row.item.group == "Files" { thumbnails.push((row.item.id.clone(), w.photo(data, row.item.id))) }
+        }
+    }
+    bloodkit.PalettePanel { frame: move frame, style: w.style, field: field.clone(),
+        title: if w.notice == "" { "Command palette" } else { w.notice.clone() }, thumbnails,
+        appearance: w.appearance, blocked: w.settings }
+}
+
+fn Win.event(mut w: Win, e: bloodkit.PaletteInput) -> str {
+    match e {
+        .Show => w.show(),
+        .Blur => w.palette.reset_input(),
+        .Query(text) => w.palette.filter(text),
+        .Key(key) => return w.palette.key(key),
+        .Pick(id) => return w.palette.pick(id),
+        .Scroll(down) => w.palette.scroll(w.view, down),
+        .Pointer(phase, pt) => {
+            let open = w.palette.opened
+            let result = w.palette.point(w.view, phase, pt)
+            if !open && w.palette.opened { w.show() }
+            return result
+        },
+    }
+    ""
+}
+
+fn supported(path: str) -> bool {
+    let lower = path.lower()
+    for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    if !win.moving { win.time = fx.now() }
+    let before = win.palette.opened
+    let ran = ""
+    match msg {
+        .Input(event) => { if !win.settings { ran = win.event(event) } },
+        .Toggle => { if before { win.palette.dismiss() } else { win.show() } },
+        .Focus => { if !win.touch && before && !win.settings { fx.focus_field("search") } },
+        .Shortcut(id) => { if !win.settings { ran = move id; win.palette.dismiss() } },
+        .ClearNotice => win.notice = "",
+        .Settings => { win.palette.reset_input(); win.settings = true },
+        .Close => { win.settings = false; if !win.touch && before { fx.focus_field("search") } },
+        .Reset => {
+            win.style = palette.Style {}.resolved()
+            win.finish = 0u64
+            win.appearance = 0u64
+            win.playback = 0u64
+            win.accent = bloodkit.Color.hex(win.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.material().literal()); fx.announce("Blood style copied") },
+        .Choose => fx.open_files("image", "Choose a photo"),
+        .Photo => fx.pick_photo("photo"),
+        .Image(path) => {
+            if supported(path) {
+                win.album.imported(std.path.file_name(path) ?? "Photograph")
+                win.path = move path
+                win.show()
+            } else { fx.alert("Choose a photograph", "Open an image file to try the glass.") }
+        },
+        .Restore => { win.album.file = "headlands"; win.show() },
+    }
+    if !before && win.palette.opened && !win.touch { fx.focus_field("search") }
+    if ran == "" { return }
+    if ran == "style" { win.settings = true; return }
+    if ran == "open" { fx.open_files("image", "Choose a photo"); return }
+    if ran == "copy" { fx.copy_text(win.album.name()); win.notice = "File name copied" }
+    else { win.notice = win.album.perform(ran) }
+    fx.haptic(bloodkit.HAPTIC_LEVEL)
+    fx.announce(win.notice)
+    fx.after("receipt", 2100u32, .ClearNotice)
+}

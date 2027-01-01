@@ -1,0 +1,81 @@
+namespace palette
+
+@derive(Eq, std.Json)
+pub struct Run { pub text: str, pub matched: bool }
+
+/// Match the composer's preference for a contiguous substring, then an alias,
+/// then ordered initials. Map scalars back to whole original grapheme clusters.
+pub fn highlights(label: str, aliases: str, query: str) -> Vec<Run> {
+    let runs: Vec<Run> = Vec.new()
+    let q = query.trim().lower()
+    if q == "" { runs.push(Run { text: label.clone(), matched: false }); return runs }
+    let chars: Vec<std.text.Char> = Vec.new()
+    let offsets: Vec<u64> = Vec.new()
+    let hits: Set<u64> = Set.new()
+    let pos = 0u64
+    while pos < label.len() {
+        let end = std.text.cluster_at(label, pos).end
+        let folded = label[pos..end].clone().lower()
+        for ch in folded.chars() { chars.push(ch); offsets.push(pos) }
+        pos = end
+    }
+    let lower = label.lower()
+    for term in q.split(" ") {
+        if term == "" { continue }
+        let contiguous = lower.contains(term)
+        if !contiguous && aliases.lower().contains(term) { continue }
+        let needle: Vec<std.text.Char> = Vec.new()
+        for ch in term.chars() { needle.push(ch) }
+        let cursor = 0u64
+        if contiguous {
+            while cursor + needle.len() <= chars.len() {
+                let j = 0u64
+                while j < needle.len() && needle[j] == chars[cursor+j] { j = j + 1u64 }
+                if j == needle.len() { break }
+                cursor = cursor + 1u64
+            }
+        }
+        let found: Vec<u64> = Vec.new()
+        for ch in needle.view_of() {
+            while cursor < chars.len() && chars[cursor] != ch { cursor = cursor + 1u64 }
+            if cursor >= chars.len() { break }
+            found.push(offsets[cursor])
+            cursor = cursor + 1u64
+        }
+        if found.len() == needle.len() { for off in found.view_of() { let _ = hits.insert(off) } }
+    }
+    pos = 0u64
+    while pos < label.len() {
+        let matched = hits.contains(pos)
+        let end = std.text.cluster_at(label, pos).end
+        while end < label.len() && hits.contains(end) == matched { end = std.text.cluster_at(label, end).end }
+        runs.push(Run { text: label[pos..end].clone(), matched })
+        pos = end
+    }
+    runs
+}
+
+/// Stable buckets preserve the command engine's rank within a group and
+/// bring the group with the strongest match to the top.
+fn Palette.regroup(mut s: Palette) {
+    let buckets: Vec<Vec<commands.Item>> = Vec.new()
+    let index: Map<str, u64> = Map.new()
+    let rows = std.mem.take(mut s.nav.view.rows)
+    for item in move rows {
+        let group = s.groups.get(item.id) ?? ""
+        let n = index.get(group) ?? buckets.len()
+        if n == buckets.len() {
+            let _ = index.insert(group.clone(), n)
+            buckets.push(Vec.new())
+        }
+        item.group = group.clone()
+        buckets[n].push(move item)
+    }
+    for bucket in move buckets {
+        for item in move bucket { s.nav.view.rows.push(move item) }
+    }
+    let _ = s.nav.handle(.First)
+    s.locate()
+    s.first = 0u64
+    s.snap = true
+}

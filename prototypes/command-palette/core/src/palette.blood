@@ -1,0 +1,141 @@
+namespace palette
+
+/// One launcher per invocation site. A nonempty return value is the only
+/// instruction to run a command. Hover, navigation and dismissal never run one.
+pub struct Palette {
+    pub style: Style = Style {}
+    pub opened: bool = false
+    nav: commands.State = commands.State {}
+    groups: Map<str, str> = Map.new()
+    index: i32 = -1i32
+    first: u64 = 0u64
+    snap: bool = true
+    face: Spring = Spring {}
+    selection: Spring = Spring {}
+    pointer: Pointer = Pointer {}
+}
+
+/// Install one flat catalog atomically. Submenus belong to the command menu.
+/// Empty catalogs are allowed, including while a host loads its data.
+pub fn Palette.set(mut s: Palette, move items: Vec<commands.Item>) -> bool {
+    let groups: Map<str, str> = Map.new()
+    for row in items.view_of() {
+        if row.id.trim() == "" || row.label.trim() == "" || row.child != "" { return false }
+        if groups.contains(row.id) { return false }
+        groups.insert(row.id.clone(), row.group.clone())
+    }
+    let pages: Vec<commands.Page> = Vec.new()
+    pages.push(commands.Page { id: "all", title: "Commands", placeholder: "Search", items: move items })
+    s.nav.open(move pages, "all")
+    s.groups = move groups
+    s.reset_input()
+    s.regroup()
+    true
+}
+
+pub fn Palette.show(mut s: Palette, text: str = "") {
+    s.opened = true
+    s.reset_input()
+    if text != s.nav.view.query {
+        let _ = s.nav.handle(.Query(text.clone()))
+        s.regroup()
+    } else {
+        let _ = s.nav.handle(.First)
+        s.locate()
+        s.first = 0u64
+        s.snap = true
+    }
+}
+
+pub fn Palette.dismiss(mut s: Palette) {
+    s.reset_input()
+    s.opened = false
+}
+
+pub fn Palette.query(s: Palette) -> str { s.nav.view.query.clone() }
+pub fn Palette.active(s: Palette) -> str { s.nav.view.active.clone() }
+pub fn Palette.count(s: Palette) -> u64 { s.nav.view.rows.len() }
+pub fn Palette.active_index(s: Palette) -> i32 { s.index }
+
+pub fn Palette.filter(mut s: Palette, text: str) {
+    if !s.opened || text == s.nav.view.query { return }
+    s.reset_input()
+    let _ = s.nav.handle(.Query(text.clone()))
+    s.regroup()
+}
+
+fn Palette.locate(mut s: Palette) {
+    s.index = -1i32
+    for i in 0..s.count() {
+        if s.nav.view.rows[i].id == s.nav.view.active { s.index = i.to_i32(); break }
+    }
+}
+
+fn Palette.focus(mut s: Palette, i: u64) {
+    if i >= s.count() || s.nav.view.rows[i].disabled { return }
+    s.index = i.to_i32()
+    s.nav.view.active = s.nav.view.rows[i].id.clone()
+}
+
+pub fn Palette.pick(mut s: Palette, id: str) -> str {
+    if !s.opened || id == "" { return "" }
+    for r in s.nav.view.rows {
+        if r.id == id && !r.disabled {
+            let out = r.id.clone()
+            s.dismiss()
+            return out
+        }
+    }
+    ""
+}
+
+priv fn Palette.group_step(mut s: Palette, reverse: bool) {
+    if s.index < 0i32 {
+        let _ = s.nav.handle(if reverse { .Last } else { .First })
+        s.locate()
+        return
+    }
+    let n = s.count()
+    let origin = s.index.to_u64()
+    let i = origin
+    for _ in 0..n {
+        i = if reverse { (i + n - 1u64) % n } else { (i + 1u64) % n }
+        let item = s.nav.view.rows[i]
+        if item.disabled || item.group == s.nav.view.rows[origin].group { continue }
+        if reverse {
+            let first = i
+            while i > 0u64 && s.nav.view.rows[i-1u64].group == item.group {
+                i = i - 1u64
+                if !s.nav.view.rows[i].disabled { first = i }
+            }
+            i = first
+        }
+        s.focus(i)
+        return
+    }
+    let _ = s.nav.handle(if reverse { .Up } else { .Down })
+    s.locate()
+}
+
+pub fn Palette.key(mut s: Palette, key: str) -> str {
+    if !s.opened { return "" }
+    s.reset_input()
+    match key {
+        "escape" => s.dismiss(),
+        "clear" => s.filter(""),
+        "enter" => {
+            let id = s.active()
+            return s.pick(id)
+        },
+        "tab" | "backtab" => s.group_step(key == "backtab"),
+        "up" | "down" | "home" | "end" => {
+            let event: commands.Event = match key {
+                "up" => .Up, "down" => .Down, "home" => .First, _ => .Last,
+            }
+            let _ = s.nav.handle(move event)
+            s.locate()
+        },
+        _ => (),
+    }
+    ""
+}

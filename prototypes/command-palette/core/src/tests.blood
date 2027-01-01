@@ -1,0 +1,200 @@
+namespace palette
+
+fn sample() -> Palette {
+    let s = Palette {}
+    let items: Vec<commands.Item> = Vec.new()
+    items.push(commands.Item { id: "open", label: "Open photo", aliases: "browse", group: "Commands" })
+    items.push(commands.Item { id: "blocked", label: "Night sky", disabled: true, group: "Files" })
+    items.push(commands.Item { id: "glass", label: "Glass", group: "Commands" })
+    items.push(commands.Item { id: "night", label: "Night Drive.png", group: "Files", checked: true })
+    items.push(commands.Item { id: "photo", label: "Photo", group: "Files" })
+    items.push(commands.Item { id: "star", label: "Star photo", group: "Actions" })
+    assert(s.set(move items))
+    s.show()
+    s
+}
+
+fn display() -> contextmenu.View { contextmenu.View { width: 700.0, height: 600.0 } }
+
+test "ranking selects the best group and preserves order within each group" {
+    let s = sample()
+    let f = s.frame(display(), 0.0, true)
+    assert(f.rows[0].item.id == "open" && f.rows[1].item.id == "glass")
+    assert(f.rows[2].heading > 0.0 && f.rows[1].heading == 0.0)
+    s.filter("photo")
+    let filtered = s.frame(display())
+    assert(filtered.rows[0].item.group == "Files" && s.active() == "photo")
+    assert(filtered.rows[1].item.group == "Commands" && filtered.rows[2].item.group == "Actions")
+    assert(s.count() == 3u64 && s.pick("glass") == "" && s.opened)
+    assert(s.key("enter") == "photo" && !s.opened && s.key("enter") == "")
+}
+
+test "navigation skips disabled rows and tab jumps both ways by group" {
+    let s = sample()
+    assert(s.key("tab") == "" && s.active() == "night")
+    assert(s.key("tab") == "" && s.active() == "star")
+    assert(s.key("backtab") == "" && s.active() == "night")
+    assert(s.key("up") == "" && s.active() == "glass")
+    assert(s.key("down") == "" && s.active() == "night")
+    assert(s.pick("blocked") == "" && s.opened)
+    assert(s.key("end") == "" && s.active() == "star")
+    assert(s.key("down") == "" && s.active() == "open")
+    assert(s.key("up") == "" && s.active() == "star")
+    assert(s.key("home") == "" && s.active() == "open")
+    assert(s.key("backtab") == "" && s.active() == "star")
+}
+
+test "ordered matches, alias-only matches and no results keep query state local" {
+    let a = sample()
+    let b = sample()
+    a.filter("ngd png")
+    assert(a.count() == 1u64 && a.active() == "night" && b.count() == 6u64)
+    a.filter("browse")
+    assert(a.active() == "open" && !a.frame(display()).rows[0].runs[0].matched)
+    a.filter("no files")
+    assert(a.count() == 0u64 && a.active() == "" && a.key("enter") == "" && a.opened)
+    assert(a.key("escape") == "" && !a.opened)
+    a.show()
+    assert(a.query() == "" && a.active() == "open")
+}
+
+test "emphasis does not split accents, emoji, repeated letters or adjacent tokens" {
+    let runs = highlights("Night Drive", "", "nt")
+    assert(runs.len() == 4u64 && runs[0].text == "N" && runs[2].text == "t")
+    let word = highlights("banana", "", "ana")
+    assert(word[1].matched && word[1].text == "ana")
+    let emoji = highlights("A👩‍💻e\u{301}té", "", "👩 e")
+    assert(emoji.len() == 3u64 && emoji[1].matched && emoji[1].text == "👩‍💻e\u{301}")
+    let accented = highlights("Été", "", "été")
+    assert(accented.len() == 1u64 && accented[0].matched)
+}
+
+test "invalid replacements leave the visible catalog untouched" {
+    let s = sample()
+    for id in ["", "same"] {
+        let bad: Vec<commands.Item> = Vec.new()
+        bad.push(commands.Item { id: "same", label: "A" })
+        bad.push(commands.Item { id: id.clone(), label: "B" })
+        assert(!s.set(move bad) && s.count() == 6u64)
+    }
+    let bad: Vec<commands.Item> = Vec.new()
+    bad.push(commands.Item { id: "branch", label: "More", child: "nested" })
+    assert(!s.set(move bad) && s.active() == "open")
+    assert(s.set(Vec.new()) && s.count() == 0u64 && s.key("enter") == "")
+}
+
+test "a small viewport reveals whole rows without dropping the selected command" {
+    let s = sample()
+    let v = contextmenu.View { width: 320.0, height: 178.0, touch: true, scale: 1.4 }
+    for _ in 0..14u64 {
+        let f = s.frame(v, 0.0, true)
+        assert(f.has_more() && f.body.bottom() <= v.height && f.pill >= f.header)
+        assert(f.pill + f.row <= f.body.h - f.footer + 0.001 && f.row >= 44.0)
+        let _ = s.key("down")
+    }
+}
+
+test "fold gaps, style clamps and a fixed search origin survive filtering" {
+    let s = sample()
+    s.style.width = 2000.0
+    s.style.row = 21.0
+    let v = contextmenu.View { width: 760.0, height: 730.0, hinge: contextmenu.Box { x: 374.0, w: 12.0, h: 730.0 } }
+    let f = s.frame(v)
+    assert(f.body.right() < 374.0 && f.trigger.right() < 374.0 && f.row == 44.0)
+    s.filter("browse")
+    assert(s.frame(v).body.y == f.body.y)
+    v.hinge = contextmenu.Box { y: 351.0, w: 760.0, h: 12.0 }
+    assert(s.frame(v).body.bottom() < 351.0)
+}
+
+test "a drag, cancellation or new query invalidates the pending press" {
+    let s = sample()
+    let v = display()
+    let f = s.frame(v, 0.0, true)
+    let p = contextmenu.Point { x: f.body.x + 30.0, y: f.body.y + f.rows[0].y + 22.0 }
+    let _ = s.point(v, .Down, p)
+    let _ = s.point(v, .Move, contextmenu.Point { x: p.x + 15.0, y: p.y })
+    assert(s.point(v, .Up, p) == "")
+    let _ = s.point(v, .Down, p)
+    let _ = s.point(v, .Cancel, p)
+    assert(s.point(v, .Up, p) == "")
+    let _ = s.point(v, .Down, p)
+    s.filter("browse")
+    assert(s.point(v, .Up, p) == "")
+    let _ = s.point(v, .Down, p)
+    assert(s.point(v, .Up, p) == "open" && s.point(v, .Up, p) == "")
+}
+
+test "reversing in flight preserves position and reduced motion settles immediately" {
+    let s = sample()
+    let v = display()
+    let f = s.frame(v, 40.0)
+    assert(f.progress > 0.0 && f.progress < 1.0 && f.moving)
+    s.dismiss()
+    assert(s.frame(v).progress == f.progress)
+    s.show()
+    let resting = s.frame(v, 0.0, true)
+    assert(!resting.moving && resting.progress == 1.0)
+    let _ = s.key("down")
+    let gliding = s.frame(v, 12.0)
+    assert(gliding.moving && gliding.pill > resting.pill && gliding.pill < resting.pill + resting.row)
+    for _ in 0..60u64 { let _ = s.frame(v, 16.0) }
+    assert(!s.frame(v).moving && s.frame(v).pill == resting.pill + resting.row)
+    s.dismiss()
+    assert(!s.frame(v, 0.0, true).moving && s.frame(v).body.w == 0.0)
+}
+
+test "unfolding and dismissing the keyboard refill the page around its selection" {
+    let s = sample()
+    let short = contextmenu.View { width: 390.0, height: 248.0, touch: true }
+    let _ = s.key("end")
+    assert(s.frame(short, 0.0, true).has_more())
+    let _ = s.key("up")
+    assert(s.frame(short, 0.0, true).rows[0].index > 0u64)
+    let full = s.frame(display(), 0.0, true)
+    assert(!full.has_more() && full.rows[0].index == 0u64 && s.active() == "photo")
+    s.filter("photo")
+    let f = s.frame(short, 0.0, true)
+    assert(f.rows.len() == 2u64 && f.rows[1].heading > 0.0 && f.row == 44.0)
+    let top = f.body.y
+    s.filter("nothing")
+    let empty = s.frame(short, 0.0, true)
+    assert(empty.count == 0u64 && empty.body.y == top && empty.meter_h == f.meter_h)
+}
+
+test "wheel input cancels a press and scrolls through a disabled page without wrapping" {
+    let s = Palette {}
+    let rows: Vec<commands.Item> = Vec.new()
+    for i in 0..4u64 {
+        rows.push(commands.Item { id: "r${i}", label: "Row ${i}", disabled: i > 0u64 })
+    }
+    assert(s.set(move rows))
+    s.show()
+    let v = contextmenu.View { width: 320.0, height: 132.0 }
+    let f = s.frame(v, 0.0, true)
+    assert(f.rows.len() == 1u64 && s.active() == "r0")
+    let pt = contextmenu.Point { x: f.body.x + 20.0, y: f.body.y + f.rows[0].y + 20.0 }
+    let _ = s.point(v, .Down, pt)
+    s.scroll(v, true)
+    assert(s.active() == "" && s.frame(v).rows[0].index == 1u64)
+    assert(s.point(v, .Up, pt) == "" && s.key("enter") == "" && s.opened)
+    for _ in 0..5u64 { s.scroll(v, true) }
+    assert(s.frame(v).rows[0].index == 3u64)
+    for _ in 0..5u64 { s.scroll(v, false) }
+    assert(s.frame(v).rows[0].index == 0u64 && s.active() == "r0")
+}
+
+test "a custom catalog gives the editor a stable origin even with many headings" {
+    let s = Palette {}
+    let items: Vec<commands.Item> = Vec.new()
+    for i in 0..7u64 {
+        items.push(commands.Item { id: "item${i}", label: "Choice ${i}", group: "Section ${i}" })
+    }
+    assert(s.set(move items))
+    s.show()
+    let first = s.frame(display(), 0.0, true)
+    s.filter("4")
+    let last = s.frame(display(), 0.0, true)
+    assert(last.count == 1u64 && last.body.h < first.body.h)
+    assert(last.body.y == first.body.y && last.meter_h == first.meter_h)
+}
