@@ -1,0 +1,288 @@
+namespace sidebar
+
+priv fn desktop() -> contextmenu.View { contextmenu.View { width: 964.0, height: 605.0 } }
+priv fn phone() -> contextmenu.View { contextmenu.View { width: 390.0, height: 795.0, touch: true } }
+
+priv fn make() -> Control {
+    let nav = Navigation {}
+    let group = Section { id: "library", title: "Library" }
+    group.items.push(Item { id: "one", title: "First" })
+    group.items.push(Item { id: "two", title: "Second", disabled: true })
+    group.items.push(Item { id: "three", title: "Third", unread: 102u32 })
+    nav.sections.push(move group)
+    let more = Section { id: "albums", title: "Albums" }
+    more.items.push(Item { id: "coast", title: "Coast" })
+    nav.sections.push(move more)
+    Control.new(Model { navigation: move nav, selected: "missing", details: .Some(Inspector { title: "One" }) })
+}
+
+priv fn point(x: f32, y: f32) -> contextmenu.Point { contextmenu.Point { x, y } }
+priv fn mouse(mut c: Control, phase: Phase, x: f32, y: f32, now: f64) -> str {
+    c.handle(.Pointer(phase, point(x, y), now))
+}
+priv fn target(f: Frame, id: str) -> contextmenu.Box {
+    for t in f.targets.view_of() { if t.id == id { return t.box } }
+    contextmenu.Box {}
+}
+
+test "invalid initial selection falls back and disabled rows never receive actions" {
+    let c = make()
+    let f = c.frame(desktop())
+    assert(c.selected() == "one" && target(f, "item-two").w == 0.0)
+    assert(!c.select("two") && !c.select("missing"))
+    assert(c.handle(.Activate("item-two")) == "" && c.selected() == "one")
+    assert(c.handle(.Activate("item-three")) == "select" && c.selected() == "three")
+}
+
+test "collapsing preserves the selected destination and a controlled selection reveals it" {
+    let c = make()
+    let _ = c.frame(desktop())
+    let _ = c.handle(.Activate("section-library"))
+    let f = c.frame(desktop())
+    assert(target(f, "item-one").h == 0.0 && c.selected() == "one")
+    assert(c.select("three") && target(c.frame(desktop()), "item-three").h >= 44.0)
+}
+
+test "arrows move focus across disabled rows without committing until return" {
+    let c = make()
+    let _ = c.frame(desktop())
+    let _ = c.handle(.Key("down"))
+    assert(c.focus == "item-three" && c.selected() == "one")
+    assert(c.handle(.Key("enter")) == "select" && c.selected() == "three")
+    let _ = c.handle(.Key("left"))
+    assert(c.focus == "section-library")
+    let _ = c.handle(.Key("left"))
+    assert(c.model.navigation.sections[0].collapsed)
+    let _ = c.handle(.Key("right"))
+    assert(!c.model.navigation.sections[0].collapsed)
+    let _ = c.handle(.Key("end"))
+    assert(c.focus == "item-coast")
+    let _ = c.handle(.Key("down"))
+    assert(c.focus == "section-library")
+}
+
+test "sidebar width follows the initial grab offset and cancels on Escape" {
+    let c = make()
+    let f = c.frame(desktop())
+    let grip = target(f, "width")
+    let x = mid_x(grip)
+    let y = mid_y(grip)
+    let _ = mouse(mut c, .Down, x, y, 0.0)
+    let _ = mouse(mut c, .Move, x + 77.0, y, 0.08)
+    assert(c.frame(desktop()).layout.sidebar.w == 303.0)
+    let _ = mouse(mut c, .Move, x + 900.0, y, 0.2)
+    assert(c.style.width == 356.0)
+    let _ = c.handle(.Key("escape"))
+    assert(c.style.width == 226.0 && !c.tracking())
+}
+
+test "a short edge flick settles open then a reversed swipe comes back" {
+    let c = make()
+    assert(!c.frame(phone()).sidebar_open)
+    let _ = mouse(mut c, .Down, 4.0, 240.0, 1.0)
+    let _ = mouse(mut c, .Move, 50.0, 240.0, 1.05)
+    let held = c.frame(phone(), 16.0)
+    assert((held.layout.sidebar.right() - 46.0).abs() < 0.01)
+    let _ = mouse(mut c, .Up, 52.0, 240.0, 1.052)
+    assert(c.side)
+    let f = c.frame(phone(), 400.0)
+    assert(f.modal == "sidebar" && target(f, "info").w == 0.0)
+    let _ = mouse(mut c, .Down, 180.0, 180.0, 2.0)
+    let _ = mouse(mut c, .Move, 21.0, 180.0, 2.2)
+    let _ = mouse(mut c, .Up, 170.0, 180.0, 2.28)
+    assert(c.side && c.selected() == "one")
+}
+
+test "outside presses dismiss a drawer without activating underlying content" {
+    let c = make()
+    let _ = c.frame(phone())
+    let _ = c.handle(.Key("sidebar"))
+    let _ = c.frame(phone())
+    let _ = mouse(mut c, .Down, 367.0, 39.0, 0.0)
+    assert(mouse(mut c, .Up, 367.0, 39.0, 0.04) == "")
+    assert(!c.side && !c.info)
+}
+
+test "opening the inspector replaces a phone drawer and escape returns to its trigger" {
+    let c = make()
+    let _ = c.frame(phone())
+    let _ = c.handle(.Key("sidebar"))
+    let _ = c.frame(phone())
+    let _ = c.handle(.Key("inspector"))
+    let f = c.frame(phone())
+    assert(!c.side && c.info && f.modal == "info" && f.description == "Details. One")
+    assert(target(f, "item-one").w == 0.0 && target(f, "close-info").w == 44.0)
+    let _ = c.handle(.Key("escape"))
+    assert(!c.frame(phone()).inspector_open && c.focus == "info")
+}
+
+test "losing pointer capture rolls back width and ignores the stray release" {
+    let c = make()
+    let grip = target(c.frame(desktop()), "width")
+    let _ = mouse(mut c, .Down, mid_x(grip), mid_y(grip), 0.0)
+    let _ = mouse(mut c, .Move, mid_x(grip) + 30.0, mid_y(grip), 0.1)
+    assert(c.style.width == 256.0)
+    let _ = c.handle(.Cancel)
+    assert(c.style.width == 226.0 && !c.tracking())
+    assert(mouse(mut c, .Up, mid_x(grip), mid_y(grip), 0.2) == "")
+}
+
+test "a fold discards an active touch without changing desktop preferences" {
+    let c = make()
+    let _ = c.frame(desktop())
+    let _ = c.handle(.Activate("toggle"))
+    let _ = c.frame(phone())
+    let _ = mouse(mut c, .Down, 4.0, 280.0, 0.0)
+    let _ = mouse(mut c, .Move, 191.0, 280.0, 0.12)
+    let unfolded = contextmenu.View { width: 800.0, height: 620.0, touch: true, hinge: rect(394.0, 0.0, 12.0, 620.0) }
+    let f = c.frame(unfolded)
+    assert(f.layout.split && f.sidebar_open && !f.dragging)
+    assert(f.layout.sidebar.right() < 394.0 && f.layout.viewer.x > 406.0)
+    assert(mouse(mut c, .Up, 222.0, 280.0, 0.14) == "")
+    assert(c.selected() == "one")
+    assert(!c.frame(desktop()).sidebar_open)
+}
+
+test "horizontal hinge keeps a live section in the other pane while inspecting" {
+    let c = make()
+    let v = contextmenu.View { width: 606.0, height: 840.0, hinge: rect(0.0, 414.0, 606.0, 12.0) }
+    let _ = c.frame(v)
+    let _ = c.handle(.Key("inspector"))
+    let f = c.frame(v)
+    assert(f.inspector_open && f.layout.inspector.y > 426.0 && f.modal == "")
+    assert(target(f, "item-three").bottom() < 414.0 && target(f, "item-three").h >= 44.0)
+    assert(c.handle(.Activate("item-three")) == "select" && c.info)
+    assert(c.frame(v).selected == "three")
+}
+
+test "a phone drawer cancels vertical intent and a second pointer without firing a row" {
+    let c = make()
+    let _ = c.frame(phone())
+    let _ = c.handle(.Key("sidebar"))
+    let b = target(c.frame(phone()), "item-three")
+    let _ = mouse(mut c, .Down, mid_x(b), mid_y(b), 0.0)
+    let _ = mouse(mut c, .Move, mid_x(b), mid_y(b) + 12.0, 0.04)
+    assert(mouse(mut c, .Up, mid_x(b), mid_y(b), 0.08) == "")
+    assert(c.side && c.selected() == "one")
+    let _ = mouse(mut c, .Down, mid_x(b), mid_y(b), 1.0)
+    let _ = mouse(mut c, .Down, mid_x(b) + 5.0, mid_y(b), 1.05)
+    assert(mouse(mut c, .Up, mid_x(b), mid_y(b), 1.08) == "" && !c.tracking())
+    assert(c.side && c.selected() == "one")
+}
+
+test "short pages keep all destinations reachable at large text sizes" {
+    let c = make()
+    let v = contextmenu.View { width: 320.0, height: 234.0, scale: 1.8, touch: true }
+    let _ = c.frame(v)
+    let _ = c.handle(.Key("sidebar"))
+    let first = c.frame(v)
+    assert(first.layout.pages > 1u64 && first.layout.scale <= 1.42 && target(first, "later").h == 44.0)
+    let _ = c.handle(.Key("end"))
+    let last = c.frame(v)
+    assert(last.page == last.layout.pages - 1u64 && target(last, "item-coast").w >= 44.0)
+    assert(c.handle(.Key("enter")) == "select" && c.selected() == "coast" && !c.side)
+}
+
+test "press targets stay modal during a drag and reduced motion settles immediately" {
+    let c = make()
+    let _ = c.frame(phone())
+    let _ = mouse(mut c, .Down, 387.0, 225.0, 0.1)
+    let _ = mouse(mut c, .Move, 228.0, 225.0, 0.3)
+    let held = c.frame(phone(), 16.0)
+    assert(held.modal == "info" && target(held, "toggle").w == 0.0 && held.dragging)
+    let _ = mouse(mut c, .Up, 226.0, 225.0, 0.31)
+    let f = c.frame(phone(), 16.0, true)
+    assert(f.inspector_open && !f.moving && target(f, "close-info").h == 44.0)
+    let _ = c.handle(.Suspend)
+    let idle = c.frame(phone(), 16.0, true)
+    assert(!idle.inspector_open && idle.modal == "" && !idle.dragging)
+}
+
+test "a controlled replacement closes the inspector and invalidates stale hits" {
+    let c = make()
+    let _ = c.frame(desktop())
+    let _ = c.handle(.Key("inspector"))
+    let _ = c.frame(desktop())
+    c.replace(Model {})
+    assert(!c.info && c.selected() == "")
+    assert(c.handle(.Activate("item-three")) == "" && c.selected() == "")
+    let f = c.frame(desktop(), 0.0, true)
+    assert(target(f, "info").w == 0.0 && target(f, "close-info").w == 0.0)
+}
+
+test "style resolution keeps optical controls finite and preserves opaque contrast" {
+    let s = Style { width: 1000.0, blur: -2.0, radius: 8.0, refraction: 4.0, tint: 8.0, accent: 0xFFFFFFFFu32 }
+    let f = s.finish(true)
+    assert(f.style.width == 356.0 && f.style.radius == 14.0 && f.style.blur == 0.0)
+    assert(f.style.refraction == 1.0 && f.style.tint == 0.8 && f.style.accent == 0xFFFFFFu32)
+    assert(f.panel.opaque && f.lens.opaque && f.panel.amount == 1.0)
+    assert(f.style.literal().contains("356.000"))
+}
+
+test "retargeting after a collapse keeps the selection lens in the shorter panel" {
+    let c = make()
+    assert(c.select("coast"))
+    let _ = c.frame(desktop())
+    let _ = c.handle(.Activate("section-library"))
+    let f = c.frame(desktop(), 16.0)
+    let b = f.layout.sidebar
+    for lens in f.lenses.view_of() {
+        if lens.id == "selection" {
+            assert(lens.box.bottom() < b.bottom() && lens.box.y > b.y + 44.0)
+        }
+    }
+    assert(c.selected() == "coast" && target(f, "item-coast").w > 0.0)
+}
+
+test "the reveal button waits for a closing desktop sidebar to clear its target" {
+    let c = make()
+    let start = c.frame(desktop())
+    let _ = c.handle(.Activate("toggle"))
+    let mid = c.frame(desktop(), 40.0)
+    assert(mid.moving && target(mid, "toggle").w == 0.0 && mid.layout.viewer.x < start.layout.viewer.x)
+    let end = c.frame(desktop(), 400.0, true)
+    assert(target(end, "toggle").w > 0.0 && end.layout.viewer.x == end.layout.leading.x)
+}
+
+test "dragging from a constrained width tracks the pointer on the first point" {
+    let c = make()
+    c.style.width = 356.0
+    let v = contextmenu.View { width: 636.0, height: 545.0 }
+    let f = c.frame(v)
+    let g = target(f, "width")
+    assert(f.layout.sidebar.w < c.style.width)
+    let _ = mouse(mut c, .Down, mid_x(g), mid_y(g), 0.0)
+    let _ = mouse(mut c, .Move, mid_x(g) - 1.0, mid_y(g), 0.1)
+    assert(c.frame(v).layout.sidebar.w == f.layout.sidebar.w - 1.0)
+    let _ = c.handle(.Cancel)
+    assert(c.style.width == 356.0)
+}
+
+test "a short inspector keeps its command between the page arrows at large type" {
+    let c = make()
+    let details = Inspector { title: "One", action: "Archive" }
+    for _ in 0..5u64 { details.fields.push(Field { label: "File", value: "Image" }) }
+    c.model.details = .Some(move details)
+    let v = contextmenu.View { width: 781.0, height: 210.0, scale: 1.42, touch: true }
+    let _ = c.frame(v)
+    let _ = c.handle(.Key("inspector"))
+    let a = c.frame(v)
+    assert(a.layout.field_pages == 5u64 && target(a, "action").h == 44.0)
+    let _ = c.handle(.Activate("info-later"))
+    let b = c.frame(v)
+    assert(target(b, "info-earlier").right() <= target(b, "action").x)
+    assert(target(b, "action").right() <= target(b, "info-later").x)
+    assert(c.handle(.Activate("action")) == "action" && b.info_page == 1u64)
+}
+
+test "a compact command-only inspector does not reserve a field row" {
+    let c = make()
+    c.model.details = .Some(Inspector { action: "Reply" })
+    let v = contextmenu.View { width: 390.0, height: 210.0, touch: true }
+    let _ = c.frame(v)
+    let _ = c.handle(.Key("inspector"))
+    let f = c.frame(v)
+    assert(target(f, "close-info").bottom() < target(f, "action").y)
+    assert(target(f, "action").bottom() < f.layout.inspector.bottom())
+    assert(c.handle(.Activate("action")) == "action")
+}

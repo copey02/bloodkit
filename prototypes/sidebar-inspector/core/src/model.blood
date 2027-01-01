@@ -1,0 +1,209 @@
+namespace sidebar
+
+/// IDs stay stable when sections collapse or the host changes its data.
+@derive(Eq, std.Json)
+pub struct Item {
+    pub id: str
+    pub title: str
+    pub symbol: str = "folder"
+    pub unread: u32 = 0u32
+    pub disabled: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Section {
+    pub id: str
+    pub title: str
+    pub items: Vec<Item> = Vec.new()
+    pub collapsed: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Navigation {
+    pub title: str = "Library"
+    pub sections: Vec<Section> = Vec.new()
+}
+
+@derive(Eq, std.Json)
+pub struct Field { pub label: str, pub value: str }
+
+/// The host can omit the inspector, its palette or its trailing action.
+@derive(Eq, std.Json)
+pub struct Inspector {
+    pub heading: str = "Details"
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub fields: Vec<Field> = Vec.new()
+    pub colors: Vec<u32> = Vec.new()
+    pub action: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Tool {
+    pub id: str
+    pub label: str
+    pub symbol: str
+    pub selected: bool = false
+}
+
+/// Optional content controls. A blank title leaves the content pane free.
+@derive(Eq, std.Json)
+pub struct Content {
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub paging: bool = false
+    pub tools: Vec<Tool> = Vec.new()
+}
+
+@derive(Eq, std.Json)
+pub struct Model {
+    pub navigation: Navigation = Navigation {}
+    pub selected: str = ""
+    pub details: Option<Inspector> = .None
+    pub content: Content = Content {}
+}
+
+fn clamp(v: f32, lo: f32, hi: f32, fallback: f32 = 0.0) -> f32 {
+    if !std.f32.is_finite(v) { fallback } else { std.num.clamp(v, lo, hi) }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Style {
+    pub width: f32 = 226.0
+    pub radius: f32 = 30.0
+    pub tint: f32 = 0.105
+    pub blur: f32 = 3.0
+    pub refraction: f32 = 0.96
+    pub accent: u32 = 0xFFAC6Bu32
+}
+
+pub fn Style.resolved(s: Style) -> Style {
+    Style { width: clamp(s.width, 204.0, 356.0, 226.0), radius: clamp(s.radius, 14.0, 38.0, 30.0),
+        tint: clamp(s.tint, 0.0, 0.8, 0.105), blur: clamp(s.blur, 0.0, 24.0, 3.0),
+        refraction: clamp(s.refraction, 0.0, 1.0, 0.96), accent: s.accent & 0xFFFFFFu32 }
+}
+
+priv fn decimal(n: f32) -> str {
+    let v = (n * 1000.0).round().to_u32()
+    "${v / 1000u32}.${v / 100u32 % 10u32}${v / 10u32 % 10u32}${v % 10u32}"
+}
+
+pub fn Style.literal(s: Style) -> str {
+    let v = s.resolved()
+    "sidebar.Style {\n    width: ${decimal(v.width)}, radius: ${decimal(v.radius)},\n    tint: ${decimal(v.tint)}, blur: ${decimal(v.blur)},\n    refraction: ${decimal(v.refraction)}, accent: ${v.accent}u32,\n}"
+}
+
+@derive(Eq, std.Json)
+pub struct Finish {
+    pub panel: contextmenu.Glass
+    pub lens: contextmenu.Glass
+    pub style: Style
+}
+
+pub fn Style.finish(s: Style, solid: bool) -> Finish {
+    let v = s.resolved()
+    let plate = contextmenu.Style { tint: v.tint, blur: v.blur, refraction: v.refraction }
+        .glass(contextmenu.Backdrop { dark: true, opaque: solid })
+    if !solid { plate.saturation = 1.21 }
+    let lens = plate
+    lens.red = if solid { 0.24 } else { 0.89 }
+    lens.green = if solid { 0.29 } else { 0.95 }
+    lens.blue = if solid { 0.34 } else { 1.0 }
+    if !solid {
+        lens.refraction = v.refraction * 1.22
+        lens.blur = v.blur * 0.48
+        lens.saturation = 1.28
+        lens.amount = 0.183 + v.tint * 0.45
+    }
+    Finish { panel: plate, lens, style: v }
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Down, Move, Up, Cancel, Hover }
+
+@derive(Eq)
+pub enum Event {
+    Activate(str), Select(str), Key(str), Focus(str), SetWidth(f32),
+    Pointer(Phase, contextmenu.Point, f64), Cancel, Suspend,
+}
+
+@derive(Copy, Eq)
+enum Kind { Tap, Width, Sidebar, Inspector }
+
+@derive(Eq)
+struct Capture {
+    kind: Kind
+    hit: str
+    start: contextmenu.Point
+    last: f32
+    stamp: f64
+    origin: f32
+    speed: f32 = 0.0
+    moved: bool = false
+}
+
+pub struct Control {
+    pub model: Model
+    pub style: Style = Style {}
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub side: bool = true
+    pub info: bool = false
+    pub focus: str = ""
+    pub hover: str = ""
+    page: u64 = 0u64
+    inspect_page: u64 = 0u64
+    wide_open: bool = true
+    capture: Option<Capture> = .None
+    motion: Motion = Motion {}
+    layout: Layout = Layout {}
+    targets: Vec<Target> = Vec.new()
+}
+
+pub fn Control.new(move model: Model) -> Control {
+    let c = Control { model: move model }
+    c.normalize()
+    c
+}
+
+pub fn Control.selected(c: Control) -> str { c.model.selected.clone() }
+
+/// A controlled selection reveals its parent group. A missing or disabled
+/// key cannot dislodge the current selection.
+pub fn Control.select(mut c: Control, id: str) -> bool {
+    for i in 0..c.model.navigation.sections.len() {
+        for row in c.model.navigation.sections[i].items.view_of() {
+            if row.id == id && id != "" && !row.disabled {
+                c.model.selected = id.clone()
+                c.model.navigation.sections[i].collapsed = false
+                c.reveal("item-${id}")
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn Control.normalize(mut c: Control) {
+    let first = ""
+    for section in c.model.navigation.sections.view_of() {
+        for row in section.items.view_of() {
+            if row.disabled || row.id == "" { continue }
+            if row.id == c.model.selected { return }
+            if first == "" { first = row.id.clone() }
+        }
+    }
+    c.model.selected = move first
+}
+
+pub fn Control.replace(mut c: Control, move model: Model) {
+    c.cancel()
+    c.targets.clear()
+    c.model = move model
+    c.normalize()
+    if c.model.details is .None { c.info = false }
+    c.inspect_page = 0u64
+    c.focus = ""
+    c.hover = ""
+    c.page = 0u64
+    c.reveal("item-${c.model.selected}")
+}

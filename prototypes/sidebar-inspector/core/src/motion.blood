@@ -1,0 +1,121 @@
+namespace sidebar
+
+@derive(Copy, Eq)
+struct Spring { x: f32 = 0.0, speed: f32 = 0.0 }
+
+/// Closed-form critical damping. Retarget the current position and
+/// velocity, including the velocity from a released drawer.
+fn Spring.step(mut s: Spring, to: f32, dt: f32, rate: f32, snap: bool) -> bool {
+    if !snap {
+        let d = s.x - to
+        let v = s.speed + rate * d
+        let decay = (-rate * dt).exp()
+        s.x = to + (d + v * dt) * decay
+        s.speed = (s.speed - rate * v * dt) * decay
+        if (s.x - to).abs() > 0.0007 || s.speed.abs() > 0.025 { return true }
+    }
+    s = Spring { x: to }
+    false
+}
+
+@derive(Copy, Eq)
+struct Motion {
+    ready: bool = false
+    immediate: bool = false
+    nav: Spring = Spring {}
+    info: Spring = Spring {}
+    marked: bool = false
+    x: Spring = Spring {}
+    y: Spring = Spring {}
+}
+
+fn unit(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+
+fn Control.holding(c: Control, kind: Kind) -> bool {
+    c.capture is .Some(g) && g.kind == kind && g.moved
+}
+
+pub fn Control.tracking(c: Control) -> bool { c.capture is .Some(_) }
+
+fn Control.cancel(mut c: Control) {
+    if c.capture is .Some(g) {
+        if g.kind is .Width { c.style.width = g.origin }
+        if g.kind is .Sidebar { c.motion.nav.speed = 0.0 }
+        if g.kind is .Inspector { c.motion.info.speed = 0.0 }
+    }
+    c.capture = .None
+}
+
+priv fn Control.hit(c: Control, p: contextmenu.Point) -> str {
+    for t in c.targets.view_of() {
+        if t.box.contains(p) { return t.id.clone() }
+    }
+    ""
+}
+
+priv fn Control.begin(mut c: Control, p: contextmenu.Point, time: f64) {
+    if c.tracking() { c.cancel(); return }
+    c.focus = ""
+    c.hover = ""
+    let key = c.hit(p)
+    let kind: Kind = .Tap
+    let origin = 0.0f32
+    let l = c.layout.clone()
+    if key == "width" { kind = .Width; origin = c.style.resolved().width }
+    else if l.overlay && (c.info || c.motion.info.x > 0.0) && (!l.split || l.viewer.contains(p)) {
+        kind = .Inspector
+        origin = c.motion.info.x
+    } else if l.compact && (c.side || c.motion.nav.x > 0.0 || p.x < 32.0) {
+        kind = .Sidebar
+        origin = c.motion.nav.x
+    } else if l.compact && p.x >= c.view.width - 32.0 && c.model.details is .Some(_) {
+        kind = .Inspector
+        origin = c.motion.info.x
+    }
+    c.capture = .Some(Capture { kind, hit: move key, start: p, last: p.x, stamp: time, origin })
+}
+
+fn Control.pointer(mut c: Control, phase: Phase, p: contextmenu.Point, time: f64) -> str {
+    if !p.valid() || phase is .Cancel { c.cancel(); c.hover = ""; return "" }
+    if phase is .Hover {
+        if !c.tracking() { c.hover = c.hit(p) }
+        return ""
+    }
+    if phase is .Down { c.begin(p, time); return "" }
+    let .Some(g) = c.capture.take() else { return "" }
+    let dx = p.x - g.start.x
+    let dy = p.y - g.start.y
+    let up = phase is .Up
+    if !g.moved && (dx.abs() >= 5.0 || dy.abs() >= 7.0 || (g.kind is .Width && dx != 0.0)) {
+        if dy.abs() > dx.abs() && g.kind != .Width { g.kind = .Tap }
+        g.moved = true
+    }
+    if g.moved {
+        let elapsed = (time - g.stamp).to_f32()
+        if elapsed > 0.001 && (!up || p.x != g.last || elapsed > 0.08) {
+            g.speed = if elapsed > 0.12 { 0.0f32 } else { (p.x - g.last) / elapsed }
+        }
+        g.last = p.x
+        g.stamp = time
+        if g.kind is .Width { c.style.width = clamp(smaller(g.origin, c.layout.max_width) + dx, 204.0, c.layout.max_width, g.origin) }
+        if g.kind is .Sidebar || g.kind is .Inspector {
+            let nav = g.kind is .Sidebar
+            let way = if nav { 1.0f32 } else { -1.0f32 }
+            let distance = larger(1.0, if nav { c.layout.sidebar.right() } else { c.view.width - c.layout.inspector.x })
+            let pos = clamp(g.origin + way * dx / distance, 0.0, 1.0)
+            let v = clamp(g.speed * way, -2000.0, 2000.0)
+            let held = Spring { x: pos, speed: if up { v / distance } else { 0.0f32 } }
+            if nav { c.motion.nav = held } else { c.motion.info = held }
+            if up {
+                let opened = if v.abs() >= 500.0 { v > 0.0 } else if g.origin >= 0.5 { pos > 0.70 } else { pos >= 0.30 }
+                if nav { c.open_nav(opened) } else { c.open_info(opened) }
+            }
+        }
+    }
+    if !up { c.capture = .Some(move g); return "" }
+    if g.moved { return "" }
+    if g.hit != "" && g.hit == c.hit(p) { return c.activate(g.hit) }
+    if c.info && c.layout.overlay && !c.layout.inspector.contains(p) { c.open_info(false) }
+    else if c.side && c.layout.compact && !c.layout.sidebar.contains(p) { c.open_nav(false) }
+    ""
+}

@@ -1,0 +1,145 @@
+namespace sidebar
+
+@derive(Eq, std.Json)
+pub struct Target {
+    pub id: str
+    pub box: contextmenu.Box
+    pub label: str
+    pub role: str = "button"
+    pub value: str = ""
+    pub selected: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Lens {
+    pub id: str
+    pub box: contextmenu.Box
+    pub radius: f32
+    pub raised: bool = false
+    pub tension: f32 = 0.0
+}
+
+/// Coordinates, truncation limits and the symbol vocabulary are shared.
+/// Hosts supply their own glyphs, system fonts and accessibility nodes.
+@derive(Eq, std.Json)
+pub struct Ink {
+    pub kind: str
+    pub box: contextmenu.Box
+    pub text: str = ""
+    pub size: f32 = 0.0
+    pub weight: u32 = 500u32
+    pub align: str = "left"
+    pub color: u32 = 0xFFFFFFu32
+    pub alpha: f32 = 1.0
+}
+
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub layout: Layout
+    pub lenses: Vec<Lens> = Vec.new()
+    pub ink: Vec<Ink> = Vec.new()
+    pub targets: Vec<Target> = Vec.new()
+    pub selected: str
+    pub focus: str
+    pub hover: str
+    pub sidebar_open: bool
+    pub inspector_open: bool
+    pub modal: str = ""
+    pub shade: f32 = 0.0
+    pub moving: bool = false
+    pub dragging: bool = false
+    pub page: u64 = 0u64
+    pub info_page: u64 = 0u64
+    pub description: str = ""
+}
+
+fn Frame.text(mut f: Frame, value: str, x: f32, cy: f32, width: f32, font: f32,
+    weight: u32, alpha: f32 = 1.0, align: str = "left") {
+    if width <= 0.0 || value == "" { return }
+    f.ink.push(Ink { kind: "text", text: value.clone(), box: rect(x, cy - font, width, 2.0 * font),
+        size: font, weight, align: align.clone(), alpha })
+}
+
+fn Frame.icon(mut f: Frame, name: str, cx: f32, cy: f32, size: f32 = 18.0, alpha: f32 = 1.0,
+    color: u32 = 0xFFFFFFu32) {
+    if name == "" { return }
+    f.ink.push(Ink { kind: "icon", text: name.clone(), box: rect(cx - size * 0.5, cy - size * 0.5, size, size),
+        color, size, alpha })
+}
+
+fn Frame.fill(mut f: Frame, b: contextmenu.Box, radius: f32, alpha: f32, color: u32 = 0xFFFFFFu32) {
+    f.ink.push(Ink { kind: "fill", box: b, size: radius, alpha, color })
+}
+
+fn Frame.plate(mut f: Frame, id: str, b: contextmenu.Box, radius: f32, raised: bool = false, tension: f32 = 0.0) {
+    if b.w <= 0.0 || b.h <= 0.0 { return }
+    f.lenses.push(Lens { id: id.clone(), box: b, radius: smaller(radius, smaller(b.w, b.h) * 0.5), raised, tension })
+}
+
+fn Frame.hit(mut f: Frame, id: str, b: contextmenu.Box, label: str, role: str = "button",
+    selected: bool = false, value: str = "") {
+    f.targets.push(Target { id: id.clone(), box: b, label: label.clone(), role: role.clone(), selected, value: value.clone() })
+}
+
+pub fn Control.frame(mut c: Control, v: contextmenu.View, elapsed_ms: f32 = 0.0, reduced: bool = false) -> Frame {
+    c.viewport(v)
+    let entries = c.model.navigation.entries()
+    c.layout = c.measure(entries.len())
+    let l = c.layout.clone()
+    let snap = !c.motion.ready || c.motion.immediate || reduced
+    let dt = clamp(elapsed_ms, 0.0, 400.0) * 0.001
+    c.motion.ready = true
+    c.motion.immediate = false
+    c.page = std.num.min(c.page, l.pages - 1u64)
+    c.inspect_page = std.num.min(c.inspect_page, l.field_pages - 1u64)
+    let running = false
+    if !c.holding(.Sidebar) && c.motion.nav.step(unit(c.side), dt, 31.0, snap || l.split) { running = true }
+    if !c.holding(.Inspector) && c.motion.info.step(unit(c.info), dt, 32.0, snap) { running = true }
+    let nav = clamp(c.motion.nav.x, 0.0, 1.0)
+    let info = clamp(c.motion.info.x, 0.0, 1.0)
+    if !l.split {
+        l.sidebar.x = l.sidebar.x - (1.0 - nav) * l.sidebar.right()
+        l.grip.x = l.sidebar.right() - 10.0
+        if !l.compact {
+            // Let the caption travel with the space the panel frees.
+            let far = l.viewer.right()
+            l.viewer.x = l.leading.x + (l.sidebar.w + 38.0) * nav
+            l.viewer.w = far - l.viewer.x
+        }
+    }
+    l.inspector.x = l.inspector.x + (1.0 - info) * (v.width - l.inspector.x)
+    let f = Frame { layout: l.clone(), selected: c.selected(), focus: c.focus.clone(), hover: c.hover.clone(),
+        sidebar_open: c.side, inspector_open: c.info, moving: running,
+        dragging: c.tracking(), page: c.page, info_page: c.inspect_page }
+    if l.sidebar.w <= 0.0 {
+        c.targets.clear()
+        return move f
+    }
+    if l.compact && (nav > 0.0 || c.side) {
+        f.modal = "sidebar"
+        f.shade = 0.20 * nav
+    } else if l.overlay && !l.split && (info > 0.0 || c.info) {
+        f.modal = "info"
+        f.shade = 0.20 * info
+    }
+    let style = c.style.resolved()
+    if f.modal != "info" { c.navigation(mut f, entries.view_of(), dt, snap) }
+    if f.modal == "" { f.viewer(c.model, style, l.split && (info > 0.0 || c.info)) }
+    if info > 0.0 && c.model.details is .Some(detail) {
+        f.details(detail, style, c.info && info >= 0.995)
+    }
+    if f.focus != "" {
+        let present = false
+        for t in f.targets.view_of() {
+            if t.id == f.focus {
+                present = true
+                let b = t.box
+                if t.id == "width" { b = l.grip; b.x = l.sidebar.right() - 9.0; b.w = 9.0 }
+                f.ink.push(Ink { kind: "focus", box: b, size: smaller(b.h * 0.5 - 1.0, 18.0) })
+            }
+        }
+        if !present && !running { f.focus = ""; c.focus = "" }
+    }
+    c.targets = f.targets.clone()
+    move f
+}
