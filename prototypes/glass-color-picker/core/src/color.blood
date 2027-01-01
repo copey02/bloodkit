@@ -1,0 +1,101 @@
+namespace opalkit
+
+/// Parse a decimal component without accepting signs, exponents or NaNs.
+/// Opacity accepts a decimal fraction or percentage and rounds to a byte once.
+priv fn component(input: str, opacity: bool) -> Option<u32> {
+    let s = input.trim()
+    let percent = opacity && s.ends_with("%")
+    let n = s.len() - if percent { 1u64 } else { 0u64 }
+    if n == 0u64 || n > 9u64 { return .None }
+    let whole = 0u64
+    let scale = 1u64
+    let dot = false
+    for i in 0..n {
+        let digit = s.byte(i).to_u64()
+        if digit == 46u64 && opacity && !dot && i + 1u64 < n {
+            dot = true
+            continue
+        }
+        if digit < 48u64 || digit > 57u64 { return .None }
+        whole = whole * 10u64 + digit - 48u64
+        if dot { scale *= 10u64 }
+    }
+    let max = scale * if !opacity { 255u64 } else if percent { 100u64 } else { 1u64 }
+    if whole > max { return .None }
+    .Some(((whole * 255u64 + max / 2u64) / max).to_u32())
+}
+
+/// Accept the compact readout, CSS rgb(r g b / a) and comma-separated RGB(A).
+/// Keep the grammar narrow so partial pastes never become a different color.
+pub fn parse_rgb(input: str) -> Option<u32> {
+    if input.len() > 96u64 { return .None }
+    let s = input.trim().lower()
+    let legacy = s.starts_with("rgba(")
+    if legacy || s.starts_with("rgb(") {
+        if !s.ends_with(")") { return .None }
+        let first = if legacy { 5u64 } else { 4u64 }
+        s = s[first..s.len()-1u64].clone()
+    }
+    let comma = s.contains(",")
+    let value = 0u32
+    let count = 0u32
+    let slash = false
+    if !comma {
+        s = s.replace("/", " / ").replace("\t", " ").replace("\n", " ")
+    }
+    for part in s.split(if comma { "," } else { " " }) {
+        if !comma && part == "" { continue }
+        if !comma && part == "/" {
+            if slash || count != 3u32 { return .None }
+            slash = true
+            continue
+        }
+        if count >= 4u32 || (count == 3u32 && !slash && !comma) { return .None }
+        let .Some(v) = component(part, count == 3u32) else { return .None }
+        value = (value << 8) | v
+        count += 1u32
+    }
+    if count == 4u32 { return .Some(value) }
+    if count == 3u32 && !slash && !legacy { return .Some((value << 8) | 255u32) }
+    .None
+}
+
+pub fn parse_color(input: str, rgb: bool) -> Option<u32> {
+    if input.len() > 96u64 { return .None }
+    let s = input.trim()
+    if s.starts_with("#") { return colorpicker.parse_hex(s) }
+    if rgb || s.lower().starts_with("rgb") || s.contains(",") || s.contains(" ") { return parse_rgb(s) }
+    colorpicker.parse_hex(s)
+}
+
+pub fn readout(rgba: u32, rgb: bool) -> str {
+    if rgb { colorpicker.readout(rgba, .Rgb).value.clone() } else { colorpicker.hex(rgba) }
+}
+
+pub fn channel(id: str, c: colorpicker.Sample) -> f32 {
+    match id {
+        "hue" => c.hue, "saturation" => c.saturation * 100.0, "brightness" => c.value * 100.0,
+        "red" => (c.rgba() >> 24).to_f32(), "green" => ((c.rgba() >> 16) & 255u32).to_f32(),
+        "blue" => ((c.rgba() >> 8) & 255u32).to_f32(), _ => c.alpha * 100.0,
+    }
+}
+
+pub fn change(sample: colorpicker.Sample, id: str, value: f32) -> colorpicker.Sample {
+    let c = sample
+    if !std.f32.is_finite(value) { return c }
+    match id {
+        "saturation" => c.saturation = value * 0.01,
+        "brightness" => c.value = value * 0.01,
+        "hue" => c.hue = value,
+        "alpha" => c.alpha = value * 0.01,
+        "red" | "green" | "blue" => {
+            let shift = if id == "red" { 24u32 } else if id == "green" { 16u32 } else { 8u32 }
+            let byte = std.num.clamp(value, 0.0, 255.0).round().to_u32()
+            let current = c.rgba()
+            let packed = current ^ ((((current >> shift) & 255u32) ^ byte) << shift)
+            if packed != current { c = colorpicker.Sample.from_rgba(packed, c.hue) }
+        },
+        _ => {},
+    }
+    c.resolved()
+}

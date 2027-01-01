@@ -1,0 +1,129 @@
+namespace opalkit
+
+pub fn box(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box { contextmenu.Box { x, y, w, h } }
+
+fn inset(b: contextmenu.Box, x: f32, y: f32) -> contextmenu.Box {
+    box(b.x + x, b.y + y, b.w - x * 2.0, b.h - y * 2.0)
+}
+
+fn center(b: contextmenu.Box, w: f32, h: f32) -> contextmenu.Box {
+    box(b.x + (b.w - w) * 0.5, b.y + (b.h - h) * 0.5, w, h)
+}
+
+fn part(b: contextmenu.Box, i: u32, n: u32, gap: f32 = 0.0) -> contextmenu.Box {
+    let step = (b.w + gap) / n.to_f32()
+    box(b.x + step * i.to_f32(), b.y, step - gap, b.h)
+}
+
+fn cell(b: contextmenu.Box, i: u32, cols: u32, rows: u32) -> contextmenu.Box {
+    let col = part(b, i % cols, cols)
+    let height = b.h / rows.to_f32()
+    box(col.x, b.y + (i / cols).to_f32() * height, col.w, height)
+}
+
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub body: contextmenu.Box = contextmenu.Box {}
+    pub other: contextmenu.Box = contextmenu.Box {}
+    pub heading: contextmenu.Box = contextmenu.Box {}
+    pub work: contextmenu.Box = contextmenu.Box {}
+    pub preview: contextmenu.Box = contextmenu.Box {}
+    pub edit: contextmenu.Box = contextmenu.Box {}
+    pub contrast: contextmenu.Box = contextmenu.Box {}
+    pub tray: contextmenu.Box = contextmenu.Box {}
+    pub cols: u32 = 0u32
+    pub rows: u32 = 0u32
+    pub compact: bool = false
+    pub scale: f32 = 1.0
+}
+
+pub fn Layout.slots(l: Layout) -> u64 { (l.cols * l.rows).to_u64() }
+
+fn Layout.tools(mut l: Layout, r: contextmenu.Box) {
+    let gap = cap((r.h - 132.0) * 0.33, 0.0, 12.0)
+    let bar = cap(r.h - gap * 2.0 - 88.0, 44.0, 52.0)
+    l.tray = box(r.x, r.bottom() - 44.0, r.w, 44.0)
+    l.contrast = box(r.x, l.tray.y - gap - 44.0, r.w, 44.0)
+    l.edit = box(r.x, l.contrast.y - gap - bar, r.w, bar)
+    let top = l.edit.y - r.y - gap
+    if top >= 44.0 { l.preview = box(r.x, r.y, r.w, top) }
+}
+
+fn Layout.modes(mut l: Layout, r: contextmenu.Box) {
+    let gap = cap((r.h - 220.0) * 0.22, 0.0, 12.0)
+    l.heading = box(r.x, r.y, r.w, 44.0)
+    l.work = box(r.x, r.y + 44.0 + gap, r.w, r.h - 44.0 - gap)
+    l.cols = std.num.min(6u32, (r.w / 49.0).floor().to_u32())
+    l.rows = std.num.min(4u32, (l.work.h / 44.0).floor().to_u32())
+}
+
+fn Layout.stack(mut l: Layout, a: contextmenu.Box, w: f32) {
+    if a.w < 256.0 || a.h < 374.0 {
+        // A software keyboard can leave only a sliver above its top edge.
+        // Keep the real editor and its Done action in that space.
+        l.compact = true
+        if a.w < 208.0 || a.h < 44.0 { return }
+        let h = std.num.min(246.0f32, a.h)
+        l.body = center(a, std.num.min(w, a.w), h)
+        let room = inset(l.body, 6.0, cap((h - 44.0) * 0.13, 0.0, 12.0))
+        if room.h >= 132.0 { l.tools(room) }
+        else {
+            l.edit = center(room, room.w, 44.0)
+            if room.h >= 90.0 {
+                l.edit.y = room.y
+                l.contrast = box(room.x, room.bottom() - 44.0, room.w, 44.0)
+            }
+        }
+        return
+    }
+    let width = cap(a.w - 22.0, 256.0, w)
+    let height = cap(a.h - 28.0, 374.0, 516.0)
+    l.body = center(a, width, height)
+    let px = cap((width - 240.0) * 0.18, 7.0, 18.0)
+    let py = cap((height - 352.0) * 0.15, 7.0, 17.0)
+    let gap = cap((height - 366.0) * 0.10, 0.0, 10.0)
+    let r = inset(l.body, px, py)
+    let bottom = cap((r.h - 220.0 - gap) * 0.55 + 60.0, 132.0, 164.0)
+    l.modes(box(r.x, r.y, r.w, r.h - bottom - gap))
+    l.tools(box(r.x, r.bottom() - bottom, r.w, bottom))
+}
+
+/// Give the spectrum and the color readout one uninterrupted surface each.
+/// A spanning display gets a physical gutter for the hinge in either direction.
+fn Layout.pair(mut l: Layout, first: contextmenu.Box, second: contextmenu.Box, side: bool, w: f32) -> bool {
+    if first.w < 256.0 || second.w < 256.0 || first.h < 236.0 || second.h < 236.0 { return false }
+    let h = cap(std.num.min(first.h, second.h) - 22.0, 236.0, 354.0)
+    let a = center(first, cap(first.w - 14.0, 256.0, w), h)
+    let b = center(second, cap(second.w - 14.0, 256.0, w), if side { h } else { std.num.min(282.0f32, h) })
+    let gap = if side { std.num.min(10.0f32, (first.w - a.w) * 0.5) } else { std.num.min(10.0f32, (first.h - a.h) * 0.5) }
+    if side { a.x = first.right() - gap - a.w; b.x = second.x + std.num.min(gap, second.w - b.w) }
+    else { a.y = first.bottom() - gap - a.h; b.y = second.y + std.num.min(gap, second.h - b.h) }
+    l.body = a
+    l.other = b
+    let py = cap((h - 220.0) * 0.18, 7.0, 17.0)
+    l.modes(inset(a, cap((a.w - 240.0) * 0.18, 7.0, 18.0), py))
+    l.tools(inset(b, cap((b.w - 240.0) * 0.18, 7.0, 18.0), py))
+    true
+}
+
+pub fn arrange(view: contextmenu.View, width: f32 = 392.0) -> Layout {
+    let l = Layout { scale: cap(view.scale, 1.0, 1.55, 1.0) }
+    let w = cap(width, 284.0, 480.0, 392.0)
+    let a = box(0.0, 0.0, cap(view.width, 0.0, 50000.0), cap(view.height, 0.0, 50000.0))
+    let b = view.hinge
+    if b.w > 0.0 && b.h > 0.0 {
+        let side = b.h >= b.w
+        let one = if side { box(0.0, 0.0, b.x, a.h) } else { box(0.0, 0.0, a.w, b.y) }
+        let two = if side { box(b.right(), 0.0, a.w - b.right(), a.h) } else { box(0.0, b.bottom(), a.w, a.h - b.bottom()) }
+        if one.w >= 0.0 && two.w >= 0.0 && one.h >= 0.0 && two.h >= 0.0 {
+            if l.pair(one, two, side, w) { return l }
+            a = if one.w * one.h >= two.w * two.h { one } else { two }
+        }
+    }
+    if a.w >= 522.0 && a.h < 445.0 {
+        let half = a.w * 0.5 - 3.0
+        if l.pair(box(a.x, a.y, half, a.h), box(a.x + half + 6.0, a.y, half, a.h), true, w) { return l }
+    }
+    l.stack(a, w)
+    l
+}

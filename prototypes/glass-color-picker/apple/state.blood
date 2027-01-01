@@ -1,0 +1,126 @@
+namespace opal
+
+pub struct Data { pub media: str = "" }
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { media: std.path.join(root, "media") }
+}
+
+pub struct Win {
+    pub picker: opalkit.Picker = opalkit.Picker.new(opalkit.PEONY)
+    pub style: opalkit.Style = opalkit.Style {}
+    pub saved: opalkit.Style = opalkit.Style {}
+    pub settings: bool = false
+    pub initialized: bool = false
+    pub time: f64 = -1.0
+    pub moving: bool = false
+    pub scene: str = ""
+}
+
+priv const STORE: str = "dev.bloodkit.opal.swatches.v1"
+
+pub enum Msg {
+    Input(glasscontrols.Event), Events(Vec<glasscontrols.Event>, bool), Text(quillkit.Event),
+    Load, Loaded(str), Close, Discard, Reset, Copy,
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    Win { settings: scene == "settings", scene: move scene }
+}
+
+fn Win.prepare(mut w: Win) {
+    if w.initialized { return }
+    w.initialized = true
+    w.picker.system_undo = true
+    let model = opalkit.Model.demo()
+    if w.scene == "sliders" || w.scene == "swatches" { model.mode = w.scene.clone() }
+    if w.scene == "sliders" { model.rgb = true }
+    if w.scene == "alpha" { model.rgba = 0x2883EE80u32 }
+    let _ = w.picker.replace(model)
+}
+
+// Never overwrite an edit with a late response from defaults.
+fn Win.restore(mut w: Win, json: str) {
+    if w.picker.revision == 1u64 && !w.picker.editing {
+        let _ = w.picker.restore_palette(json)
+    }
+}
+
+fn Win.present(mut w: Win, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
+    let dt = if w.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    // A sleeping window starts a fresh animation from the visible state.
+    if !w.moving { dt = std.num.min(dt, 16.7) }
+    w.time = now
+    w.picker.configure(w.style)
+    let f = w.picker.frame(v, dt, reduced)
+    w.moving = f.moving
+    f
+}
+
+priv fn Win.receive(mut win: Win, event: glasscontrols.Event, mut fx: bloodkit.Effects<Msg>) {
+    if win.settings { return }
+    // Native blur can arrive after Tab has already moved the focus ring.
+    if event is .Focus(id) && id == "" && !win.picker.editing { return }
+    let revision = win.picker.revision
+    let before = win.picker.palette_revision
+    let editing = win.picker.editing
+    let action = win.picker.handle(event)
+    let message = win.picker.take_announcement()
+    if !(event is .Focus(_)) {
+        if editing && !win.picker.editing { fx.unfocus() }
+        if action == "focus" && !editing { fx.focus_field("value") }
+    }
+    let palette = win.picker.palette_revision != before
+    if palette { fx.defaults_set(STORE, win.picker.palette()) }
+    // AppKit and UIKit route the menu, hardware keys and the in-panel
+    // button through one undo manager. Typing has its own native history.
+    let replay = event is .Key(key) && (key == "undo" || key == "redo")
+    if win.picker.revision != revision && !replay {
+        let label = if palette { "Change swatches" } else { "Change color" }
+        fx.undo(label, .Input(.Key("undo")), .Input(.Key("redo")))
+    }
+    if action == "undo" { fx.undo_last(); return }
+    if action == "style" {
+        win.saved = win.style
+        win.settings = true
+        return
+    }
+    if action == "copy" {
+        fx.copy_text(win.picker.css())
+        fx.notice_with("Color copied", bloodkit.NoticeOptions { key: "opal", duration_s: 1.4 })
+        return
+    }
+    if action == "full" {
+        fx.notice_with(message, bloodkit.NoticeOptions { key: "opal" })
+        return
+    }
+    if message != "" { fx.announce(message) }
+    if action == "color" || action == "palette" || action == "mode" { fx.haptic(bloodkit.HAPTIC_ALIGNMENT) }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = data
+    match msg {
+        .Load => fx.defaults_get("palette", STORE),
+        .Loaded(json) => win.restore(json),
+        .Input(event) => win.receive(event, mut fx),
+        .Text(ev) => {
+            if win.settings { return }
+            if ev.kind == "edit" { let _ = win.picker.edit(ev.text) }
+            if ev.kind == "key" && win.picker.editing { win.receive(.Key(ev.text.clone()), mut fx) }
+        },
+        .Events(events, resized) => {
+            for event in events.view_of() {
+                if resized && event is .Pointer(_, _, _) { continue }
+                win.receive(event, mut fx)
+            }
+        },
+        .Close => win.settings = false,
+        .Discard => { win.style = win.saved; win.settings = false },
+        .Reset => win.style = opalkit.Style {},
+        .Copy => { fx.copy_text(win.style.literal()); fx.announce("Blood style copied") },
+    }
+}

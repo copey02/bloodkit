@@ -1,0 +1,62 @@
+namespace opal
+
+test "saved colors round trip across launches, including an empty set" {
+    let w = Win {}
+    w.prepare()
+    w.restore("[]")
+    assert(w.picker.count() == 0u64)
+    let _ = w.present(contextmenu.View { width: 768.0, height: 670.0 }, 1.0, true)
+    assert(w.picker.handle(.Activate("save")) == "palette")
+    let next = Win {}
+    next.prepare()
+    next.restore(w.picker.palette())
+    assert(next.picker.saved() && next.picker.count() == 1u64)
+    next.prepare()
+    assert(next.picker.count() == 1u64)
+}
+
+test "corrupt preferences and delayed loads cannot erase a new swatch" {
+    let w = Win {}
+    w.prepare()
+    w.restore("[1,1]")
+    assert(w.picker.count() == 24u64)
+    let _ = w.present(contextmenu.View { width: 390.0, height: 761.0 }, 1.0, true)
+    let _ = w.picker.handle(.Activate("save"))
+    w.restore("[]")
+    assert(w.picker.saved() && w.picker.count() == 25u64)
+}
+
+test "a native field commit and VoiceOver opacity change survive a fold" {
+    let w = Win {}
+    w.prepare()
+    let _ = w.present(contextmenu.View { width: 466.0, height: 601.0, touch: true }, 1.0, true)
+    let _ = w.picker.handle(.Focus("value"))
+    assert(w.picker.edit("#8ad") == "input")
+    assert(w.picker.handle(.Key("enter")) == "color")
+    assert(w.picker.handle(.Adjust("alpha", -1i32)) == "color")
+    assert(w.picker.take_announcement().contains("99 percent"))
+    let color = w.picker.rgba()
+    let crease = contextmenu.Box { x: 469.0, w: 12.0, h: 669.0 }
+    let f = w.present(contextmenu.View { width: 950.0, height: 669.0, hinge: crease, touch: true }, 2.0, true)
+    assert(w.picker.rgba() == color && !f.moving)
+    for t in f.targets.view_of() { assert(t.box.right() <= crease.x || t.box.x >= crease.right()) }
+}
+
+test "system undo and the glass button share one step and never register the replay" {
+    let w = Win {}
+    let d = Data {}
+    w.prepare()
+    let _ = w.present(contextmenu.View { width: 390.0, height: 761.0 }, 1.0, true)
+    let save = bloodkit.Effects.new<Msg>()
+    on(mut d, mut w, .Input(.Activate("save")), mut save)
+    assert(w.picker.saved() && save.msgs.len() == 2u64)
+    let button = bloodkit.Effects.new<Msg>()
+    on(mut d, mut w, .Input(.Activate("undo")), mut button)
+    assert(w.picker.saved() && button.cmds.len() == 1u64)
+    assert(button.cmds[0u64].kind == bloodkit.UI_FX_UNDO_PERFORM)
+    let replay = bloodkit.Effects.new<Msg>()
+    on(mut d, mut w, save.msgs[0u64].clone(), mut replay)
+    assert(!w.picker.saved() && w.picker.can_redo())
+    on(mut d, mut w, save.msgs[1u64].clone(), mut replay)
+    assert(w.picker.saved() && replay.msgs.len() == 0u64)
+}

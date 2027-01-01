@@ -1,0 +1,80 @@
+namespace opalkit
+
+// A keyboard user can be on a different page after rotating a phone or
+// resizing the host. Follow the same swatch through a change of column count.
+fn Picker.reflow(mut p: Picker) {
+    if p.mode != "swatches" { return }
+    if p.target(p.focus) is .Some(t) && t.field == "swatch" {
+        let n = arrange(p.view, p.style.width).slots()
+        if n > 0u64 { p.page = t.index / n }
+    }
+}
+
+pub fn Picker.configure(mut p: Picker, style: Style) {
+    let next = style.resolved()
+    if p.style == next { return }
+    p.cancel()
+    p.style = next
+    p.motion = Motion {}
+    p.reflow()
+}
+
+pub fn Picker.viewport(mut p: Picker, view: contextmenu.View) {
+    if p.view == view { return }
+    p.cancel()
+    p.hover = ""
+    p.view = view
+    p.motion = Motion {}
+    p.reflow()
+}
+
+fn Picker.pages(p: Picker, slots: u64) -> u64 {
+    if slots == 0u64 || p.count() == 0u64 { 1u64 } else { (p.count() - 1u64) / slots + 1u64 }
+}
+
+pub fn Picker.frame(mut picker: Picker, view: contextmenu.View, ms: f32 = 0.0, reduced: bool = false) -> glasscontrols.Frame {
+    picker.viewport(view)
+    let st = picker.style.resolved()
+    let l = arrange(view, st.width)
+    let slot = if picker.mode == "swatches" { 2.0f32 } else if picker.mode == "sliders" { 1.0f32 } else { 0.0f32 }
+    let hand = if axis(picker.held) { picker.held.clone() } else { "" }
+    let live = picker.motion.advance(hand, slot, ms, st.response, reduced)
+    let z = 1.0 + (l.scale - 1.0) * 0.74
+    let p = Paint { l: l.clone(), z, hover: picker.hover.clone() }
+    picker.page = std.num.min(picker.page, picker.pages(l.slots()) - 1u64)
+    p.f.revision = picker.revision
+    p.f.pressed = picker.held.clone()
+    p.f.moving = live
+    p.f.dragging = hand != ""
+    if l.body.w > 0.0 {
+        p.lens("body", l.body, st.radius, true)
+        p.lens("other", l.other, st.radius, true)
+        if !l.compact {
+            p.modes(picker)
+            if picker.mode == "swatches" { p.palette(picker) }
+            else if picker.mode == "sliders" { p.sliders(picker) }
+            else { p.spectrum(picker) }
+        }
+        if l.preview.w > 0.0 { p.chip("sample", l.preview, picker.rgba()) }
+        p.readout(picker)
+        if l.contrast.w > 0.0 {
+            let b = l.contrast
+            if picker.invalid {
+                let guide = if picker.rgb { "Use 0–255, e.g. 32 80 255" } else { "Use #RGB, #RRGGBB or #RRGGBBAA" }
+                p.label(guide, b, std.num.min(14.0f32 * z, b.w / 18.5), 600u32)
+            } else {
+                p.badge(picker.rgba(), part(b, 0u32, 2u32, 8.0), false)
+                p.badge(picker.rgba(), part(b, 1u32, 2u32, 8.0), true)
+            }
+        }
+        if l.tray.w > 0.0 { p.tray(picker) }
+    }
+    picker.targets = p.f.targets.clone()
+    if picker.focus != "" && picker.target(picker.focus) is .None {
+        picker.focus = if picker.target("save") is .Some(_) { "save" } else { "" }
+    }
+    p.f.focus = picker.focus.clone()
+    p.focus()
+    picker.ramps = std.mem.take(mut p.ramps)
+    move p.f
+}

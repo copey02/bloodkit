@@ -1,0 +1,218 @@
+namespace opalkit
+
+pub const PEONY: u32 = 0xD85A8DFFu32
+pub const CAPACITY: u64 = 60u64
+pub const HISTORY_LIMIT: u64 = 32u64
+
+@derive(Eq, std.Json)
+pub struct Model {
+    pub rgba: u32 = PEONY
+    pub swatches: Vec<u32> = Vec.new()
+    pub mode: str = "spectrum"
+    pub rgb: bool = false
+}
+
+fn valid_mode(id: str) -> bool { id == "spectrum" || id == "sliders" || id == "swatches" }
+
+/// The palette contains distinct packed colors, including their alpha channel.
+pub fn Model.valid(model: Model) -> bool {
+    if !valid_mode(model.mode) || model.swatches.len() > CAPACITY { return false }
+    for i in 0..model.swatches.len() {
+        for j in 0..i { if model.swatches[i] == model.swatches[j] { return false } }
+    }
+    true
+}
+
+pub fn Model.demo() -> Model {
+    let m = Model {}
+    for c in [0xFFAB80FFu32, 0xFFC4DAFFu32, 0xBC97FCFFu32, 0x78B4FFFFu32, 0x44D7C4FFu32,
+              0xD3E883FFu32, 0xF96B38FFu32, 0xF14275FFu32, 0x9552F6FFu32, 0x2883EEFFu32,
+              0x00A697FFu32, 0x99BC43FFu32, 0xA23B20FFu32, 0xA12555FFu32, 0x5E319CFFu32,
+              0x174F9AFFu32, 0x08695FFFu32, 0x427022FFu32, 0x0B0E17FFu32, 0x3E4456FFu32,
+              0x87899BFFu32, 0xC0C2CEFFu32, 0xFFFFFF80u32, 0xFFFFFFFFu32] { m.swatches.push(c) }
+    m
+}
+
+@derive(Eq)
+struct Selection {
+    sample: colorpicker.Sample
+    palette: Vec<u32> = Vec.new()
+}
+
+pub struct Picker {
+    pub style: Style = Style {}
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub focus: str = ""
+    pub mode: str = "spectrum"
+    pub rgb: bool = false
+    pub editing: bool = false
+    pub invalid: bool = false
+    pub ramps: Vec<Ramp> = Vec.new()
+    pub targets: Vec<glasscontrols.Target> = Vec.new()
+    pub revision: u64 = 0u64
+    pub palette_revision: u64 = 0u64
+    // When a host owns undo, the visible button requests its latest step.
+    pub system_undo: bool = false
+    current: Selection
+    past: Vec<Selection> = Vec.new()
+    future: Vec<Selection> = Vec.new()
+    page: u64 = 0u64
+    before: colorpicker.Sample = colorpicker.Sample {}
+    held: str = ""
+    hover: str = ""
+    text: str = ""
+    message: str = ""
+    motion: Motion = Motion {}
+}
+
+pub fn Picker.new(rgba: u32 = PEONY) -> Picker {
+    Picker { current: Selection { sample: colorpicker.Sample.from_rgba(rgba) } }
+}
+
+pub fn Picker.replace(mut p: Picker, m: Model) -> bool {
+    if !m.valid() { return false }
+    let next = Picker.new(m.rgba)
+    next.style = p.style
+    next.system_undo = p.system_undo
+    next.view = p.view
+    next.current.palette = m.swatches.clone()
+    next.mode = m.mode.clone()
+    next.rgb = m.rgb
+    next.revision = p.revision + 1u64
+    next.palette_revision = p.palette_revision + 1u64
+    p = move next
+    true
+}
+
+pub fn Picker.sample(p: Picker) -> colorpicker.Sample { p.current.sample }
+pub fn Picker.rgba(p: Picker) -> u32 { p.current.sample.rgba() }
+pub fn Picker.model(p: Picker) -> Model {
+    Model { rgba: p.rgba(), mode: p.mode.clone(), rgb: p.rgb, swatches: p.current.palette.clone() }
+}
+pub fn Picker.value(p: Picker) -> str {
+    if p.editing { p.text.clone() } else { readout(p.rgba(), p.rgb) }
+}
+pub fn Picker.css(p: Picker) -> str {
+    colorpicker.readout(p.rgba(), if p.rgb { .Rgb } else { .Hex }).css.clone()
+}
+pub fn Picker.can_undo(p: Picker) -> bool { p.past.len() > 0u64 }
+pub fn Picker.can_redo(p: Picker) -> bool { p.future.len() > 0u64 }
+pub fn Picker.count(p: Picker) -> u64 { p.current.palette.len() }
+pub fn Picker.saved(p: Picker) -> bool { p.index() < p.count() }
+fn Picker.index(p: Picker) -> u64 {
+    let color = p.rgba()
+    for i in 0..p.count() { if p.current.palette[i] == color { return i } }
+    p.count()
+}
+pub fn Picker.take_announcement(mut p: Picker) -> str { std.mem.take(mut p.message) }
+
+/// Keep the host storage format small and portable. An empty palette is
+/// intentional. Only replace the current palette after validating every entry.
+pub fn Picker.palette(p: Picker) -> str { std.json.encode(p.current.palette) }
+
+pub fn Picker.restore_palette(mut p: Picker, json: str) -> bool {
+    if json.len() > 2048u64 { return false }
+    let colors = try { std.json.decode<Vec<u32>>(json)? } catch { std.json.Bad { .. } => return false }
+    let m = p.model()
+    m.swatches = move colors
+    p.replace(m)
+}
+
+fn Picker.commit(mut p: Picker, move old: Selection) -> bool {
+    if p.current == old { return false }
+    if old.palette != p.current.palette { p.palette_revision += 1u64 }
+    if p.past.len() == HISTORY_LIMIT { let _ = p.past.remove(0u64) ?? return false }
+    p.past.push(move old)
+    p.future.clear()
+    p.revision += 1u64
+    true
+}
+
+fn Picker.commit_color(mut p: Picker, sample: colorpicker.Sample) -> bool {
+    if p.current.sample == sample { return false }
+    p.commit(Selection { sample, palette: p.current.palette.clone() })
+}
+
+fn Picker.history(mut p: Picker, redo: bool) -> str {
+    let old = p.current.clone()
+    if redo {
+        p.current = p.future.pop() ?? return ""
+        p.past.push(old.clone())
+    } else {
+        p.current = p.past.pop() ?? return ""
+        p.future.push(old.clone())
+    }
+    let palette = old.palette != p.current.palette
+    let verb = if redo { "Redone" } else { "Undone" }
+    if palette { p.page = 0u64; p.palette_revision += 1u64 }
+    p.revision += 1u64
+    p.message = if palette { "${verb}. ${p.palette_count()}" } else { "${verb}. ${colorpicker.hex(p.rgba())}" }
+    if palette { "palette" } else { "color" }
+}
+
+fn Picker.palette_count(p: Picker) -> str {
+    if p.count() == 1u64 { "1 saved color" } else { "${p.count()} saved colors" }
+}
+
+fn Picker.toggle_saved(mut p: Picker) -> str {
+    let i = p.index()
+    let color = p.rgba()
+    let old = p.current.clone()
+    if i < p.count() {
+        let _ = p.current.palette.remove(i) ?? return ""
+        p.message = "Removed ${colorpicker.hex(color)}. ${p.palette_count()}"
+    } else {
+        if p.count() == CAPACITY { p.message = "Palette full. Remove a swatch first"; return "full" }
+        let colors: Vec<u32> = Vec.new()
+        colors.push(color)
+        for item in p.current.palette.view_of() { colors.push(item) }
+        p.current.palette = move colors
+        p.page = 0u64
+        p.message = "Saved ${colorpicker.hex(color)}. ${p.palette_count()}"
+    }
+    let _ = p.commit(move old)
+    "palette"
+}
+
+fn Picker.choose(mut p: Picker, rgba: u32) {
+    if p.rgba() != rgba { p.current.sample = colorpicker.Sample.from_rgba(rgba, p.current.sample.hue) }
+}
+
+fn Picker.begin_edit(mut p: Picker) {
+    if p.editing { return }
+    p.before = p.sample()
+    p.text = readout(p.rgba(), p.rgb)
+    p.editing = true
+    p.invalid = false
+    p.focus = "value"
+}
+
+pub fn Picker.edit(mut p: Picker, text: str) -> str {
+    p.cancel()
+    p.begin_edit()
+    p.text = text.clone()
+    if parse_color(text, p.rgb) is .Some(rgba) {
+        p.invalid = false
+        p.current.sample = colorpicker.Sample.from_rgba(rgba, p.before.hue)
+        return "input"
+    }
+    p.invalid = true
+    "invalid"
+}
+
+pub fn Picker.finish(mut p: Picker, discard: bool = false) -> str {
+    if !p.editing { return "" }
+    let revert = discard || p.invalid
+    p.editing = false
+    p.invalid = false
+    p.text = ""
+    if p.focus == "value" { p.focus = "" }
+    if revert {
+        p.current.sample = p.before
+        p.message = if discard { "Edit canceled" } else { "Invalid color. Original value restored" }
+        return "cancel"
+    }
+    if !p.commit_color(p.before) { return "" }
+    p.message = colorpicker.hex(p.rgba())
+    "color"
+}
