@@ -1,0 +1,124 @@
+namespace meridian
+
+priv fn frame(mut w: Win, touch: bool, width: f32, height: f32, now: f64) -> bloodkit.App<Msg> {
+    let inputs = bloodkit.UiFrameInputs.empty()
+    inputs.platform = if touch { bloodkit.PLATFORM_IOS } else { bloodkit.PLATFORM_MACOS }
+    inputs.is_compact = touch && width < 600.0
+    inputs.viewport_w = width
+    inputs.viewport_h = height
+    inputs.clock = bloodkit.UiClock.fixed(now, 0i64)
+    let app = bloodkit.App.new<Msg>(move inputs)
+    let data = Data {}
+    draw(mut data, mut w, mut app)
+    app
+}
+
+test "the native canvas has one plate and independent accessible buttons" {
+    for touch in [true, false] {
+        let win = Win {}
+        let app = frame(mut win, touch, 402.0, 724.0, 0.0)
+        let c = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+        assert(c.panels.len() == 1u64 && c.panels[0].buttons.len() == 6u64)
+        let count = 0u32
+        for r in c.regions.view_of() {
+            if r.panel_backdrop { continue }
+            assert(r.label != "" && r.w >= 44.0 && r.h >= 44.0)
+            assert(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 402.01 && r.y + r.h <= 724.01)
+            if r.drags { count += 1u32; assert(r.date_target) }
+        }
+        assert(count == 42u32)
+        assert(c.panels[0].page.names[4] == "1" && c.panels[0].page.weekdays[0] == "Sun")
+    }
+}
+
+test "changing year never exposes the outgoing calendar to hit testing" {
+    let win = Win {}
+    let _ = frame(mut win, false, 800.0, 600.0, 0.0)
+    assert(win.event(.Action(.ToggleMonths)))
+    assert(win.event(.Action(.PageBy(1i32))))
+    let app = frame(mut win, false, 800.0, 600.0, 0.02)
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+    assert(c.panels[0].outgoing is .Some(_))
+    let count = 0u32
+    for r in c.regions.view_of() { if r.drags { count += 1u32 } }
+    assert(count == 12u32 && c.panels[0].page.names[1] == "Feb")
+    assert(win.event(.Dismiss) && !win.picker.opened)
+    let closed = frame(mut win, false, 800.0, 600.0, 2.0)
+    let pill = closed.plan.destinations[0].root_page.form_sections[0].controls[0]
+    assert(pill.regions.len() == 1u64 && pill.regions[0].label.contains("Jan 1, 1970"))
+}
+
+test "an unfinished range survives a fold while pointer capture is cancelled" {
+    let win = Win { scene: "range" }
+    let _ = frame(mut win, true, 382.0, 620.0, 0.0)
+    let l = win.picker.measure(win.view)
+    let start = l.cell(false, 7u32)
+    let end = l.cell(false, 17u32)
+    assert(!win.event(.Drag(.Down, start.cx(), start.cy())))
+    assert(win.event(.Drag(.Up, start.cx(), start.cy())) && win.picker.pending())
+    let saved = win.picker.value
+    assert(!win.event(.Drag(.Down, start.cx(), start.cy())))
+    assert(!win.event(.Drag(.Move, end.cx(), end.cy())) && win.picker.press.dragging)
+    let _ = frame(mut win, true, 669.0, 835.0, 0.07)
+    assert(win.picker.pending() && win.picker.press.start == datepick.NONE)
+    assert(!win.event(.Drag(.Up, end.cx(), end.cy())))
+    assert(win.picker.value == saved)
+    assert(win.event(.Action(.Choose(win.picker.draft.start + 4i32))))
+    assert(win.event(.Action(.Apply)) && win.picker.value.length() == 5i32)
+    win.select_mode(.Single)
+    assert(win.picker.value.length() == 1i32)
+    win.select_mode(.Range)
+    assert(win.picker.value.length() == 5i32)
+}
+
+test "landscape touch sweep and keyboard actions operate on the same grid" {
+    assert(bloodkit.keycode_to_str(18u32) == "1" && bloodkit.keycode_to_str(19u32) == "2")
+    assert(bloodkit.keycode_to_str(116u32) == "pageup" && bloodkit.keycode_to_str(121u32) == "pagedown")
+    let win = Win {}
+    let _ = frame(mut win, true, 750.0, 304.0, 0.0)
+    let l = win.picker.measure(win.view)
+    assert(l.wide)
+    let a = l.cell(false, 19u32)
+    let b = l.cell(false, 16u32)
+    let _ = win.event(.Drag(.Down, a.cx(), a.cy()))
+    assert(win.event(.Drag(.Up, b.cx(), b.cy())))
+    assert(win.picker.focus == 31i32 && win.picker.draft.start == 0i32)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .Key(.Move(1i32)), mut fx)
+    on(mut data, mut win, .Key(.Activate), mut fx)
+    assert(win.keyboard && win.picker.motion.progress == 1.0 && win.picker.draft.start == 32i32)
+    assert(win.picker.value.start == 0i32)
+}
+
+test "the date value stays on the local civil day on either side of midnight" {
+    let east = bloodkit.UiClock.fixed(0.0, 50400i64)
+    let west = bloodkit.UiClock.fixed(0.0, -39600i64)
+    assert(east.day_label(0i32) == "Thursday, January 1, 1970")
+    assert(west.day_label(0i32) == east.day_label(0i32))
+    let p = datepick.Picker.new(0i32, .Range)
+    assert(p.set_value(datepick.Span.between(27i32, 32i32)))
+    assert(west.picker_value(p) == "Jan 28–Feb 2, 1970")
+    assert(p.set_value(datepick.Span.between(-1i32, 1i32)))
+    assert(east.picker_value(p) == "Dec 31, 1969 – Jan 2, 1970")
+}
+
+test "reduced motion, repeated layouts and material reset preserve the value" {
+    let w = Win { finish: 1u64, scene: "range" }
+    let _ = frame(mut w, false, 900.0, 550.0, 0.0)
+    let saved = w.picker.value
+    assert(w.style.blur == 9.0 && w.style.tint == 0.2)
+    w.style.blur = 0.0
+    let _ = w.event(.Action(.PageBy(1i32)))
+    let v = w.view
+    w.present(v, FrameTime { now: 0.03 })
+    let p = w.picker
+    w.present(v, FrameTime { now: 0.03 })
+    assert(w.picker == p && w.style.blur == 0.0)
+    w.present(v, FrameTime { now: 0.04, reduced: true })
+    assert(w.picker.motion.progress == 1.0)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Reset, mut fx)
+    assert(w.material() == datepick.Style {}.resolved() && w.picker.value == saved)
+}

@@ -1,0 +1,82 @@
+namespace datepick
+
+@derive(Copy, Eq)
+pub struct Motion {
+    pub previous: Page = Page { month: 0i32 }
+    pub progress: f32 = 1.0
+    pub direction: f32 = 0.0
+    pub opening: bool = false
+}
+
+fn Motion.start(mut m: Motion, from_page: Page, to_page: Page, toggle: bool) {
+    if !toggle && from_page.months == to_page.months && (from_page.month == to_page.month ||
+        (from_page.months && civil(from_page.month).year == civil(to_page.month).year)) { return }
+    m.previous = from_page
+    m.opening = toggle
+    m.direction = if toggle || from_page.months != to_page.months { 0.0 }
+        else if from_page.month < to_page.month { 1.0 } else { -1.0 }
+    m.progress = 0.0
+}
+
+pub fn Motion.amount(m: Motion) -> f32 {
+    let t = 1.0 - m.progress
+    1.0 - t * t * t
+}
+
+pub fn Picker.advance(mut p: Picker, elapsed_ms: f32, reduced: bool) -> bool {
+    if reduced { p.motion.progress = 1.0 }
+    if p.motion.progress >= 1.0 { return false }
+    let dt = if std.f32.is_finite(elapsed_ms) { std.num.max(0.0f32, elapsed_ms) } else { 0.0f32 }
+    let duration = (if p.motion.opening { 185.0f32 } else { 142.0f32 }) + 62.0 * p.style.resolved().liquid
+    p.motion.progress = std.num.min(1.0f32, p.motion.progress + dt / duration)
+    p.motion.progress < 1.0
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Down, Move, Up, Cancel, Hover }
+
+@derive(Copy, Eq)
+pub struct Press {
+    pub start: i32 = NONE
+    pub over: i32 = NONE
+    pub dragging: bool = false
+    x: f32 = 0.0
+    y: f32 = 0.0
+}
+
+/// The host captures the primary pointer. Pass NONE outside the grid.
+/// A tap selects on release. A drag creates a new range in either direction.
+pub fn Picker.pointer(mut p: Picker, phase: Phase, d: i32, x: f32, y: f32, touch: bool) -> bool {
+    if !p.opened || phase is .Cancel || !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        p.reset_pointer()
+        return false
+    }
+    let over = if p.available(p.page(), d) { d } else { NONE }
+    if phase is .Hover {
+        if p.press.start == NONE && !touch { p.preview = if p.pending() && !p.months { over } else { NONE } }
+        return false
+    }
+    if phase is .Down {
+        if p.press.start != NONE || over == NONE { return false }
+        p.press = Press { start: over, over, x, y }
+        p.preview = NONE
+        return false
+    }
+    let start = p.press.start
+    if start == NONE { return false }
+    let dx = x - p.press.x
+    let dy = y - p.press.y
+    let slop = if touch { 10.0f32 } else { 4.0f32 }
+    if dx * dx + dy * dy >= slop * slop { p.press.dragging = true }
+    p.press.over = if !p.press.dragging && over != NONE { start } else { over }
+    if !(phase is .Up) { return false }
+    let hit = p.press.over
+    let dragged = p.press.dragging
+    p.reset_pointer()
+    if !p.months && touch && p.mode is .Single && dx.abs() >= 46.0 && dx.abs() > dy.abs() * 1.7 {
+        return p.act(.PageBy(if dx < 0.0 { 1i32 } else { -1i32 }))
+    }
+    if hit == NONE { return false }
+    if hit == start { return p.act(.Choose(start)) }
+    dragged && p.act(.ChooseRange(start, hit))
+}

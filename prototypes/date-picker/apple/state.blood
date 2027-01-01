@@ -1,0 +1,150 @@
+namespace meridian
+
+pub struct Data { pub print: str = "" }
+
+pub struct Win {
+    pub picker: datepick.Picker = datepick.Picker.new(0i32, .Single)
+    pub other: datepick.Picker = datepick.Picker.new(0i32, .Range)
+    pub style: datepick.Style = datepick.Style {}
+    pub view: datepick.View = datepick.View { width: 0.0, height: 0.0 }
+    pub finish: u64 = 0u64
+    pub appearance: u64 = 0u64
+    pub playback: u64 = 0u64
+    pub accent: bloodkit.Color = bloodkit.Color.hex(0x006AE3u32, 1.0)
+    pub settings: bool = false
+    pub photo: str = ""
+    pub time: f64 = -1.0
+    pub scene: str = ""
+    pub initialized: bool = false
+    pub touch: bool = false
+    pub hidden: bool = false
+    pub keyboard: bool = false
+}
+
+pub enum Msg {
+    Calendar(bloodkit.DateEvent), Key(datepick.Action), Mode(datepick.Mode),
+    Settings, Close, Reset, Copy, Choose, Photo, Image(str), Restore,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    Win { scene: std.sys.Env.var("BK_LOOK_SCENE") ?? "" }
+}
+
+fn Win.select_mode(mut w: Win, mode: datepick.Mode) {
+    w.picker.reset_pointer()
+    w.keyboard = false
+    if w.picker.mode != mode {
+        let old = w.picker
+        w.picker = w.other
+        w.other = old
+    }
+    let _ = w.picker.act(.Open)
+}
+
+fn Win.prepare(mut w: Win, today: i32, touch: bool) {
+    w.touch = touch
+    w.picker.today = today
+    w.other.today = today
+    if w.initialized { return }
+    w.initialized = true
+    let _ = w.picker.set_value(datepick.Span.between(today, today))
+    let _ = w.other.set_value(datepick.Span.between(today - 3i32, today + 2i32))
+    let _ = w.picker.act(.Open, true)
+    let _ = w.other.act(.Open, true)
+    if w.scene == "settings" { w.settings = true }
+    if w.scene == "range" || w.scene == "range-dark" { w.select_mode(.Range) }
+    if w.scene == "range-dark" { w.appearance = 2u64 }
+    if w.scene == "months" { let _ = w.picker.act(.ToggleMonths, true) }
+    if w.scene == "closed" { let _ = w.picker.act(.Cancel, true) }
+    if w.scene == "regular" { w.finish = 1u64 }
+    if w.scene == "tinted" { w.finish = 2u64 }
+}
+
+fn byte(c: f32) -> u32 { (std.num.clamp(c, 0.0, 1.0) * 255.0).round().to_u32() }
+
+fn Win.material(w: Win) -> datepick.Style {
+    let m = datepick.Material.at(w.finish.to_u32())
+    let s = if m != w.style.material { w.style.with_material(m) } else { w.style }
+    s.accent = (byte(w.accent.r) << 16) | (byte(w.accent.g) << 8) | byte(w.accent.b)
+    s.resolved()
+}
+
+@derive(Copy)
+struct FrameTime { now: f64, hidden: bool = false, reduced: bool = false }
+
+fn Win.present(mut w: Win, view: datepick.View, time: FrameTime) {
+    let now = time.now
+    let hidden = time.hidden
+    if hidden || w.view != view || w.settings { w.picker.reset_pointer() }
+    let dt = if w.time < 0.0 || w.hidden || hidden { 0.0f32 } else { ((now - w.time) * 1000.0).to_f32() }
+    w.time = now
+    w.hidden = hidden
+    w.view = view
+    w.style = w.material()
+    w.picker.style = w.style
+    let speed = if w.playback == 0u64 { 1.0f32 } else if w.playback == 1u64 { 0.5f32 } else { 0.25f32 }
+    let _ = w.picker.advance(dt * speed, time.reduced)
+}
+
+fn Win.event(mut w: Win, e: bloodkit.DateEvent) -> bool {
+    w.keyboard = false
+    match e {
+        .Action(action) => w.picker.act(action),
+        .Dismiss => {
+            w.picker.reset_pointer()
+            if w.picker.months { let _ = w.picker.act(.Cancel, true) }
+            w.picker.act(.Cancel)
+        },
+        .Drag(phase, x, y) => {
+            let l = w.picker.measure(w.view)
+            w.picker.point(l, phase, x, y, w.touch)
+        },
+        .Ignore => false,
+    }
+}
+
+fn supported(path: str) -> bool {
+    let lower = path.lower()
+    for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    if win.picker.motion.progress >= 1.0 { win.time = fx.now() }
+    let old = win.picker.value
+    let pending = win.picker.pending()
+    match msg {
+        .Calendar(event) => { if win.event(event) { fx.haptic(bloodkit.HAPTIC_LEVEL) } },
+        .Key(action) => { win.keyboard = true; let _ = win.picker.act(action, true) },
+        .Mode(mode) => win.select_mode(mode),
+        .Settings => { win.picker.reset_pointer(); win.settings = true },
+        .Close => win.settings = false,
+        .Reset => {
+            win.style = datepick.Style {}.resolved()
+            win.finish = 0u64
+            win.appearance = 0u64
+            win.playback = 0u64
+            win.accent = bloodkit.Color.hex(win.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.material().literal()); fx.announce("Blood style copied") },
+        .Choose => fx.open_files("image", "Choose a photo"),
+        .Photo => fx.pick_photo("photo"),
+        .Image(path) => {
+            if supported(path) { win.photo = move path }
+            else { fx.alert("Choose a photograph", "Open an image file to try the glass.") }
+        },
+        .Restore => win.photo = "",
+    }
+    if !win.picker.opened && old != win.picker.value {
+        if win.picker.value.start == datepick.NONE { fx.announce("Selection cleared") }
+        else { fx.announce(fx.clock.picker_value(win.picker)) }
+    } else if !pending && win.picker.pending() { fx.announce("Choose an end date") }
+}

@@ -1,0 +1,89 @@
+namespace meridian
+
+fn shortcuts(mut app: bloodkit.App<Msg>, p: datepick.Picker, rtl: bool) {
+    app.shortcut("o", bloodkit.MOD_CMD, "Choose a photo…", .Choose)
+    app.shortcut_when_not_typing("1", 0u32, "Single date", .Mode(.Single))
+    app.shortcut_when_not_typing("2", 0u32, "Date range", .Mode(.Range))
+    if !p.opened {
+        app.shortcut_when_not_typing("return", 0u32, "Open calendar", .Key(.Open))
+        return
+    }
+    let row = if p.months { 3i32 } else { 7i32 }
+    let step = if rtl { -1i32 } else { 1i32 }
+    app.shortcut_when_not_typing("up", 0u32, "Move up", .Key(.Move(-row)))
+    app.shortcut_when_not_typing("down", 0u32, "Move down", .Key(.Move(row)))
+    app.shortcut_when_not_typing("left", 0u32, "Move left", .Key(.Move(-step)))
+    app.shortcut_when_not_typing("right", 0u32, "Move right", .Key(.Move(step)))
+    app.shortcut_when_not_typing("pageup", 0u32, "Previous page", .Key(.PageBy(-1i32)))
+    app.shortcut_when_not_typing("pagedown", 0u32, "Next page", .Key(.PageBy(1i32)))
+    app.shortcut_when_not_typing("home", 0u32, "First in row", .Key(.WeekEdge(false)))
+    app.shortcut_when_not_typing("end", 0u32, "Last in row", .Key(.WeekEdge(true)))
+    app.shortcut_when_not_typing("t", 0u32, "Today", .Key(.Today))
+    app.shortcut_when_not_typing("m", 0u32, "Show months or days", .Key(.ToggleMonths))
+    app.shortcut_when_not_typing("return", 0u32, "Select", .Key(.Activate))
+    app.shortcut_when_not_typing("return", bloodkit.MOD_CMD, "Apply", .Key(.Apply))
+    app.shortcut_when_not_typing("escape", 0u32, "Cancel", .Key(.Cancel))
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let touch = app.is_ios()
+    let now = app.now()
+    let clock = app.clock()
+    let hidden = app.inputs.in_background
+    let env = app.date_environment()
+    win.prepare(clock.local_day(now).to_i32(), touch)
+    app.title("Meridian")
+    app.on_file_drop { path => .Image(path.clone()) }
+    if app.files_opened("image") is .Some(paths) && paths.len() > 0u64 { app.emit(.Image(paths[0].clone())) }
+    if app.photo_picked("photo") is .Some(path) { app.emit(.Image(path.clone())) }
+    if !win.settings { shortcuts(mut app, win.picker, env.rtl) }
+    let range = win.picker.mode is .Range
+    let label = if range { "Choose date range" } else { "Choose date" }
+    app.page("dates", if touch { "" } else { "Meridian" }) { p =>
+        p.toolbar_menu("images", "Photograph", "photo.badge.plus") { m =>
+            if touch { m.option_ex("Photo Library…", "photo.on.rectangle", false, false, false, .Photo) }
+            m.option_ex("Choose a file…", "folder", false, false, false, .Choose)
+            if win.photo != "" { m.option_ex("Restore Headlands", "arrow.uturn.backward", false, false, false, .Restore) }
+        }
+        p.toolbar_menu("mode", "Selection", if range { "calendar.badge.clock" } else { "calendar" }) { m =>
+            m.option("Single date", !range, .Mode(.Single))
+            m.option("Date range", range, .Mode(.Range))
+        }
+        p.toolbar_button("settings", "Customize glass", "slider.horizontal.3", .Plain, .Settings)
+        p.canvas("calendar", 0.0, label) { cv =>
+            let v = datepick.View { width: cv.width, height: cv.height, scale: env.scale }
+            win.present(v, FrameTime { now, hidden, reduced: env.reduced })
+            cv.image(if win.photo == "" { data.print } else { win.photo }, 0.0, 0.0, cv.width, cv.height, 0.0)
+            cv.date_picker("meridian", win.picker, clock, v, win.appearance, win.keyboard) { event => .Calendar(event) }
+        }
+    }
+    if win.settings {
+        app.sheet("style", "Customize glass") { sh =>
+            if touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Close)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.switch("monday", "Start on Monday", mut win.style.monday)
+                    s.picker("material", "Material", mut win.finish, ["Clear", "Regular", "Tinted"])
+                    s.picker("appearance", "Appearance", mut win.appearance, ["System", "Light", "Dark"])
+                    s.color_picker("accent", "Accent", mut win.accent)
+                }
+                f.section("") { s =>
+                    s.slider("tint", "Tint", mut win.style.tint, 0.0, 1.0)
+                    s.slider("blur", "Blur", mut win.style.blur, 0.0, 28.0)
+                    s.slider("refraction", "Refraction", mut win.style.refraction, 0.0, 1.0)
+                    s.slider("liquid", "Liquid", mut win.style.liquid, 0.0, 1.0)
+                    s.slider("width", "Width", mut win.style.width, 320.0, 460.0)
+                    s.slider("radius", "Corners", mut win.style.radius, 0.0, 48.0)
+                    s.slider("roundness", "Day shape", mut win.style.roundness, 0.0, 1.0)
+                    s.picker("playback", "Playback", mut win.playback, ["1×", "½×", "¼×"])
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood style", .Copy)
+                    s.button("reset", "Reset style", .Reset)
+                }
+            }
+        }
+    }
+}

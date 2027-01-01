@@ -1,0 +1,235 @@
+namespace datepick
+
+@derive(Copy, Eq)
+pub enum Mode { Single, Range }
+
+/// Empty, an unfinished range (only start), or an ordered inclusive span.
+/// A single day has equal endpoints, including a one-day range.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: i32 = NONE
+    pub end: i32 = NONE
+}
+
+pub fn Span.between(a: i32, b: i32) -> Span {
+    Span { start: std.num.min(a, b), end: std.num.max(a, b) }
+}
+
+pub fn Span.length(s: Span) -> i32 {
+    if s.start < MIN_DAY || s.end < s.start || s.end > MAX_DAY { 0i32 } else { s.end - s.start + 1i32 }
+}
+
+pub fn Span.contains(s: Span, d: i32) -> bool {
+    s.start != NONE && (s.start == d || (s.start < d && d <= s.end))
+}
+
+@derive(Copy, Eq)
+pub struct Page {
+    pub month: i32
+    pub months: bool = false
+}
+
+pub fn Page.origin(v: Page, monday: bool) -> i32 {
+    if v.months { shift(v.month, 1i32 - civil(v.month).month.to_i32(), 1i32) }
+    else { v.month - week_column(v.month, monday) }
+}
+
+pub fn Page.count(v: Page) -> u32 { if v.months { 12u32 } else { 42u32 } }
+pub fn Page.columns(v: Page) -> u32 { if v.months { 3u32 } else { 7u32 } }
+
+pub fn Page.at(v: Page, index: u32, monday: bool) -> i32 {
+    if index >= v.count() { return NONE }
+    let base = v.origin(monday)
+    if v.months { shift(base, index.to_i32(), 1i32) } else { base + index.to_i32() }
+}
+
+@derive(Copy, Eq)
+pub enum Action {
+    Open, Cancel, Apply, Clear, Today, ToggleMonths,
+    PageBy(i32), Move(i32), WeekEdge(bool), Activate, Choose(i32), ChooseRange(i32, i32),
+}
+
+@derive(Eq)
+pub struct Picker {
+    pub mode: Mode = .Single
+    pub today: i32
+    pub focus: i32
+    pub low: i32 = MIN_DAY
+    pub high: i32 = MAX_DAY
+    pub value: Span = Span {}
+    pub draft: Span = Span {}
+    pub opened: bool = false
+    pub months: bool = false
+    pub style: Style = Style {}
+    pub preview: i32 = NONE
+    pub motion: Motion = Motion {}
+    preferred: i32 = 1i32
+    return_day: i32 = NONE
+    pub press: Press = Press {}
+}
+
+pub fn Picker.new(today: i32, mode: Mode = .Single) -> Picker {
+    let d = std.num.clamp(today, MIN_DAY, MAX_DAY)
+    Picker { today: d, focus: d, mode, preferred: civil(d).day.to_i32() }
+}
+
+pub fn Picker.enabled(p: Picker, d: i32) -> bool { d >= p.low && d <= p.high }
+
+pub fn Picker.pending(p: Picker) -> bool { p.draft.start != NONE && p.draft.end == NONE }
+
+pub fn Picker.page(p: Picker) -> Page { Page { month: first(p.focus), months: p.months } }
+
+pub fn Picker.shown(p: Picker) -> Span {
+    if p.press.dragging && p.mode is .Range && p.enabled(p.press.over) {
+        return Span.between(p.press.start, p.press.over)
+    }
+    if p.pending() && p.enabled(p.preview) { return Span.between(p.draft.start, p.preview) }
+    p.draft
+}
+
+pub fn Picker.can_turn(p: Picker, forward: bool) -> bool {
+    let edge = if forward { p.high } else { p.low }
+    if p.months { civil(p.focus).year != civil(edge).year } else { first(p.focus) != first(edge) }
+}
+
+pub fn Picker.available(p: Picker, v: Page, d: i32) -> bool {
+    if d == NONE { return false }
+    if v.months { d >= first(p.low) && d <= first(p.high) } else { p.enabled(d) }
+}
+
+pub fn Picker.reset_pointer(mut p: Picker) {
+    p.press = Press {}
+    p.preview = NONE
+}
+
+fn Picker.jump(mut p: Picker, n: i32, keep_day: bool) {
+    p.focus = std.num.clamp(n, p.low, p.high)
+    if !keep_day { p.preferred = civil(p.focus).day.to_i32() }
+}
+
+fn Picker.restore(mut p: Picker) {
+    p.draft = p.value
+    p.months = false
+    p.reset_pointer()
+    p.jump(if p.value.start == NONE { p.today } else { p.value.start }, false)
+}
+
+/// Assign an application value without emitting an interaction. Reject a
+/// half range, disabled date or reversed span without changing the picker.
+pub fn Picker.set_value(mut p: Picker, value: Span) -> bool {
+    if value != (Span {}) && (!p.enabled(value.start) || !p.enabled(value.end) ||
+        value.start > value.end || (p.mode is .Single && value.start != value.end)) { return false }
+    p.value = value
+    p.restore()
+    p.motion = Motion {}
+    true
+}
+
+/// Bounds are inclusive. Tightening them cannot silently lose a saved date.
+pub fn Picker.limit(mut p: Picker, low: i32, high: i32) -> bool {
+    if low < MIN_DAY || high > MAX_DAY || low > high { return false }
+    if p.value.start != NONE && (p.value.start < low || p.value.end > high) { return false }
+    p.low = low
+    p.high = high
+    p.restore()
+    p.motion = Motion {}
+    true
+}
+
+fn Picker.pick(mut p: Picker, d: i32) {
+    if p.months {
+        let diff = civil(d).month.to_i32() - civil(p.focus).month.to_i32()
+        p.jump(shift(p.focus, diff, p.preferred), true)
+        p.months = false
+        return
+    }
+    p.jump(d, false)
+    if p.mode is .Single { p.draft = Span.between(d, d) }
+    else if p.pending() { p.draft = Span.between(p.draft.start, d) }
+    else { p.draft = Span { start: d } }
+}
+
+fn Picker.change(mut p: Picker, action: Action) -> bool {
+    if action is .Open {
+        if p.opened { return false }
+        p.restore()
+        p.opened = true
+        return true
+    }
+    if !p.opened { return false }
+    match action {
+        .Open => return false,
+        .Cancel => {
+            if p.months {
+                p.months = false
+                p.jump(p.return_day, false)
+            } else {
+                p.opened = false
+                p.restore()
+            }
+        },
+        .Apply => {
+            if p.pending() || p.months { return false }
+            p.value = p.draft
+            p.opened = false
+        },
+        .Clear => { p.draft = Span {}; p.months = false },
+        .Today => {
+            if !p.enabled(p.today) { return false }
+            p.months = false
+            p.pick(p.today)
+        },
+        .ToggleMonths => {
+            if !p.months { p.return_day = p.focus }
+            p.months = !p.months
+        },
+        .PageBy(delta) => {
+            if delta == 0i32 || !p.can_turn(delta > 0i32) { return false }
+            let shift_by = std.num.clamp(delta, -120000i32, 120000i32) * if p.months { 12i32 } else { 1i32 }
+            p.jump(shift(p.focus, shift_by, p.preferred), true)
+        },
+        .Move(delta) => {
+            let amount = std.num.clamp(delta, -120000i32, 120000i32)
+            if p.months { p.jump(shift(p.focus, amount, p.preferred), true) }
+            else { p.jump(p.focus + amount, false) }
+        },
+        .WeekEdge(last) => {
+            if p.months {
+                let col = (civil(p.focus).month.to_i32() - 1i32) % 3i32
+                p.jump(shift(p.focus, (if last { 2i32 } else { 0i32 }) - col, p.preferred), true)
+            } else {
+                let col = week_column(p.focus, p.style.monday)
+                p.jump(p.focus - col + if last { 6i32 } else { 0i32 }, false)
+            }
+        },
+        .Activate => p.pick(p.focus),
+        .Choose(d) => {
+            if !p.available(p.page(), d) { return false }
+            if p.months && civil(p.focus).year != civil(d).year { return false }
+            p.pick(d)
+        },
+        .ChooseRange(start, end) => {
+            if !(p.mode is .Range) || p.months || !p.enabled(start) || !p.enabled(end) { return false }
+            p.draft = Span.between(start, end)
+            p.jump(end, false)
+        },
+    }
+    true
+}
+
+/// Editing stays local until Apply. A keyboard move previews the second
+/// endpoint and never waits for an animation to finish.
+pub fn Picker.act(mut p: Picker, action: Action, keyboard: bool = false) -> bool {
+    if action is .Cancel && p.press.start != NONE {
+        p.reset_pointer()
+        return true
+    }
+    let old = p.page()
+    let was_open = p.opened
+    p.reset_pointer()
+    if !p.change(action) { return false }
+    if keyboard && p.pending() && !p.months { p.preview = p.focus }
+    if keyboard { p.motion.progress = 1.0 }
+    else { p.motion.start(old, p.page(), was_open != p.opened) }
+    true
+}

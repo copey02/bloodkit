@@ -1,0 +1,129 @@
+namespace datepick
+
+@derive(Copy, Eq)
+pub struct Box {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn Box.cx(r: Box) -> f32 { r.x + r.w * 0.5 }
+pub fn Box.cy(r: Box) -> f32 { r.y + r.h * 0.5 }
+
+pub fn Box.contains(r: Box, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+@derive(Copy, Eq)
+pub struct View {
+    pub width: f32
+    pub height: f32
+    pub scale: f32 = 1.0
+}
+
+/// Body coordinates are viewport-relative. All other boxes are local to
+/// the body, so a host can position the whole picker beside a trigger.
+@derive(Eq)
+pub struct Layout {
+    pub body: Box = Box {}
+    pub heading: Box = Box {}
+    pub prev: Box = Box {}
+    pub next: Box = Box {}
+    pub today: Box = Box {}
+    pub clear: Box = Box {}
+    pub apply: Box = Box {}
+    pub weekdays: Box = Box {}
+    pub grid: Box = Box {}
+    pub scale: f32 = 1.0
+    pub radius: f32 = 0.0
+    pub wide: bool = false
+}
+
+pub fn Layout.area(l: Layout, months: bool) -> Box {
+    let r = l.grid
+    if months { r.y -= l.weekdays.h; r.h += l.weekdays.h }
+    r
+}
+
+pub fn Layout.cell(l: Layout, months: bool, i: u32) -> Box {
+    let cols = if months { 3u32 } else { 7u32 }
+    let rows = if months { 4u32 } else { 6u32 }
+    if i >= cols * rows { return Box {} }
+    let r = l.area(months)
+    let w = r.w / cols.to_f32()
+    let h = r.h / rows.to_f32()
+    Box { x: r.x + (i % cols).to_f32() * w, y: r.y + (i / cols).to_f32() * h, w, h }
+}
+
+pub fn Layout.hit(l: Layout, page: Page, monday: bool, x: f32, y: f32) -> i32 {
+    let r = l.area(page.months)
+    if !r.contains(x, y) { return NONE }
+    let cols = page.columns()
+    let rows = page.count() / cols
+    let col = std.num.min(cols - 1u32, ((x - r.x) * cols.to_f32() / r.w).to_u32())
+    let row = std.num.min(rows - 1u32, ((y - r.y) * rows.to_f32() / r.h).to_u32())
+    page.at(row * cols + col, monday)
+}
+
+pub fn Picker.measure(p: Picker, view: View) -> Layout {
+    let s = p.style.resolved()
+    let vw = cap(view.width, 0.0, 0.0, 32000.0)
+    let vh = cap(view.height, 0.0, 0.0, 32000.0)
+    let l = Layout {}
+    if vw < 224.0 || vh < (if p.opened { 180.0f32 } else { 52.0f32 }) { return l }
+    let scale = cap(view.scale, 1.0, 0.95, 1.30)
+    let wide = vw >= 506.0 && vh < 428.0
+    let extra = std.num.max(0.0f32, scale - 1.0)
+    let xgap = std.num.clamp((vw - 324.0) * 0.5, 0.0, 12.0)
+    let ygap = std.num.clamp((vh - if wide { 296.0 } else { 428.0 }) * 0.5, 0.0, 12.0)
+    let width = std.num.min(vw - 2.0 * xgap, s.width + 86.0 * extra + if wide { 188.0 } else { 0.0 })
+    let height = std.num.min(vh - 2.0 * ygap, (if wide { 316.0f32 } else { 428.0f32 }) + 116.0 * extra)
+    let w = if p.opened { width } else { std.num.min(vw - 2.0 * xgap, if p.mode is .Range { 302.0f32 } else { 240.0f32 }) }
+    let h = if p.opened { height } else { std.num.min(vh, 54.0 + 24.0 * extra) }
+    l.body = Box { x: (vw - w) * 0.5, y: (vh - h) * 0.5, w, h }
+    l.radius = if p.opened { std.num.min(s.radius, h * 0.5) } else { h * 0.5 }
+    l.scale = scale
+    if !p.opened { return l }
+    let pad = std.num.clamp((w - 308.0) * 0.5, 6.0, 18.0)
+    l.wide = wide
+    if wide {
+        // In landscape only the controls move. The seven weekday columns
+        // retain their normal touch targets even on a short phone.
+        let side = std.num.min(196.0f32, w - 326.0)
+        let edge = std.num.clamp((h - 292.0) * 0.5, 2.0, 12.0)
+        let day_h = std.num.min(26.0f32, h * 0.085)
+        let inner = side - 12.0
+        let bh = std.num.min(46.0f32, (h - edge * 2.0) * 0.22)
+        l.heading = Box { x: 10.0, y: edge, w: inner, h: bh }
+        l.prev = Box { x: 10.0, y: edge + bh, w: inner * 0.5, h: bh }
+        l.next = Box { x: l.prev.x + l.prev.w, y: l.prev.y, w: l.prev.w, h: bh }
+        l.apply = Box { x: 16.0, y: h - edge - bh - 6.0, w: inner - 12.0, h: bh }
+        l.today = Box { x: 10.0, y: l.apply.y - bh - 4.0, w: inner * 0.5, h: bh }
+        l.clear = Box { x: l.today.x + l.today.w, y: l.today.y, w: l.today.w, h: bh }
+        l.weekdays = Box { x: side + 6.0, y: edge, w: w - side - 18.0, h: day_h }
+        l.grid = Box { x: l.weekdays.x, y: edge + day_h, w: l.weekdays.w, h: h - 2.0 * edge - day_h }
+    } else {
+        let snug = std.num.clamp((428.0 - h) / 32.0, 0.0, 1.0)
+        let edge = 12.0 - 8.0 * snug
+        let head = std.num.min(48.0 - 4.0 * snug, h * 0.135)
+        let week = std.num.min(30.0 - 6.0 * snug, h * 0.08)
+        let foot = std.num.min(46.0 - 2.0 * snug, h * 0.135)
+        let nav = std.num.min(48.0f32, w * 0.15)
+        let foot_y = h - edge - foot
+        let top = edge + head + week
+        let col = (w - 2.0 * pad) * 0.254
+        l.heading = Box { x: pad, y: edge, w: w - 2.0 * (pad + nav), h: head }
+        l.prev = Box { x: w - pad - 2.0 * nav, y: edge, w: nav, h: head }
+        l.next = Box { x: l.prev.x + nav, y: edge, w: nav, h: head }
+        l.weekdays = Box { x: pad, y: edge + head, w: w - 2.0 * pad, h: week }
+        let gap = std.num.min(14.0 - 4.0 * snug, h * 0.034)
+        l.grid = Box { x: pad, y: top, w: l.weekdays.w, h: foot_y - top - gap }
+        l.today = Box { x: pad, y: foot_y, w: col, h: foot }
+        l.clear = Box { x: pad + col, y: foot_y, w: col, h: foot }
+        let apply = std.num.min(122.0f32, l.weekdays.w - col * 2.0 - 4.0)
+        l.apply = Box { x: w - pad - apply, y: foot_y, w: apply, h: foot }
+    }
+    l.scale = std.num.clamp(std.num.min(scale, std.num.min(l.grid.w / 238.0, l.grid.h / 170.0)), 0.74, 1.3)
+    l
+}

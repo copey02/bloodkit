@@ -1,0 +1,140 @@
+namespace datepick
+
+priv fn picker(mode: Mode = .Range) -> Picker {
+    let p = Picker.new(parse("2024-02-29"), mode)
+    assert(p.act(.Open))
+    p
+}
+
+test "single commits only on apply and escape discards the draft" {
+    let p = picker(.Single)
+    assert(p.act(.Activate) && p.value == (Span {}))
+    assert(p.act(.Apply) && !p.opened && p.value.start == p.today && p.value.end == p.today)
+    assert(p.act(.Open) && p.act(.Choose(p.today + 7i32)))
+    assert(p.act(.Cancel) && p.draft == p.value && p.value.start == p.today)
+    assert(p.act(.Open) && p.act(.Clear) && p.act(.Apply))
+    assert(p.value.length() == 0i32)
+}
+
+test "reverse range across a year and a one day selection" {
+    let p = picker()
+    let later = parse("2027-01-04")
+    let earlier = parse("2026-12-29")
+    assert(p.act(.Choose(later)) && p.pending() && !p.act(.Apply))
+    assert(p.act(.PageBy(-1i32)) && p.pending())
+    assert(p.act(.Choose(earlier)) && p.draft.length() == 7i32 && !p.pending())
+    assert(p.act(.Apply) && p.value.start == earlier && p.value.end == later)
+    assert(p.act(.Open) && p.act(.Today) && p.act(.Today))
+    assert(!p.pending() && p.draft.length() == 1i32 && p.value.length() == 7i32)
+}
+
+test "bounds reject disabled cells and preserve a controlled value" {
+    let p = picker()
+    let start = parse("2024-02-27")
+    let end = parse("2024-03-01")
+    assert(p.limit(start, end) && !p.limit(end, start))
+    assert(!p.act(.Choose(end + 1i32)) && !p.act(.PageBy(-1i32)))
+    assert(p.set_value(Span.between(start, end)))
+    assert(!p.limit(start, p.today) && p.high == end)
+    assert(!p.set_value(Span { start: end, end: start }) && !p.set_value(Span { start }))
+    assert(p.act(.Move(99i32)) && p.focus == end && !p.act(.PageBy(1i32)))
+    assert(p.act(.ToggleMonths))
+    for i in 0..12u32 { assert(p.cell(p.page(), i).has(ENABLED) == (i == 1u32 || i == 2u32)) }
+}
+
+test "chooser preserves day and cancels independently of the date picker" {
+    let p = Picker.new(parse("2023-01-31"))
+    assert(p.act(.Open))
+    assert(p.act(.PageBy(1i32)) && iso(p.focus) == "2023-02-28")
+    assert(p.act(.PageBy(1i32)) && iso(p.focus) == "2023-03-31")
+    assert(p.act(.ToggleMonths) && p.act(.PageBy(1i32)) && p.months)
+    assert(p.act(.Cancel) && p.opened && !p.months && iso(p.focus) == "2023-03-31")
+    assert(p.act(.ToggleMonths) && p.act(.PageBy(1i32)))
+    let feb = p.page().at(1u32, false)
+    assert(p.act(.Choose(feb)) && !p.months && iso(p.focus) == "2024-02-29")
+    assert(p.value == (Span {}))
+}
+
+test "keyboard focus skips motion and previews a range to the week edge" {
+    let p = picker()
+    p.style.monday = true
+    assert(p.act(.Activate, true) && p.act(.WeekEdge(true), true))
+    assert(iso(p.focus) == "2024-03-03" && p.shown().length() == 4i32 && p.pending())
+    assert(p.motion.progress == 1.0 && !p.advance(16.0, false))
+    assert(p.act(.WeekEdge(false), true) && iso(p.focus) == "2024-02-26")
+    assert(p.act(.Activate, true) && p.draft.length() == 4i32)
+}
+
+test "hover, drag, reversal, lost capture and outside release" {
+    let p = picker()
+    let d = p.today
+    assert(p.act(.Choose(d)))
+    let _ = p.pointer(.Hover, d + 4i32, 70.0, 40.0, false)
+    assert(p.shown().length() == 5i32 && p.pending())
+    let _ = p.pointer(.Down, d + 1i32, 20.0, 12.0, true)
+    let _ = p.pointer(.Move, d - 1i32, 13.0, 12.0, true)
+    assert(!p.press.dragging)
+    let _ = p.pointer(.Move, d - 2i32, 4.0, 12.0, true)
+    assert(p.shown() == Span.between(d - 2i32, d + 1i32))
+    let _ = p.pointer(.Cancel, NONE, 0.0, 0.0, true)
+    assert(p.pending() && p.shown().start == d && p.press.start == NONE)
+    let _ = p.pointer(.Down, d, 2.0, 2.0, false)
+    assert(!p.pointer(.Up, NONE, 100.0, 105.0, false) && p.pending())
+    let _ = p.pointer(.Down, d, 100.0, 20.0, false)
+    assert(p.pointer(.Up, d - 5i32, 1.0, 20.0, false))
+    assert(p.draft.start == d - 5i32 && p.draft.end == d)
+}
+
+test "touch swipe turns a single calendar without selecting a date" {
+    let p = picker(.Single)
+    let _ = p.pointer(.Down, p.today, 120.0, 240.0, true)
+    assert(p.pointer(.Up, p.today - 2i32, 50.0, 247.0, true))
+    assert(iso(p.focus) == "2024-03-29" && p.draft.length() == 0i32)
+    assert(p.advance(16.0, false))
+    let t = p.motion
+    assert(p.advance(0.0, false) && t == p.motion)
+    assert(!p.advance(16.0, true) && p.motion.amount() == 1.0)
+}
+
+test "range strips join within weeks and stop at both edges" {
+    let p = picker()
+    let page = p.page()
+    let low = page.at(4u32, false)
+    assert(p.set_value(Span.between(low, low + 6i32)))
+    for i in 0..42u32 {
+        let c = p.cell(page, i)
+        assert(c.has(SELECTED) == (i >= 4u32 && i <= 10u32))
+        assert(c.has(ENDPOINT) == (i == 4u32 || i == 10u32))
+        assert(c.has(JOIN_LEFT) == (i >= 5u32 && i <= 10u32 && i != 7u32))
+        assert(c.has(JOIN_RIGHT) == (i >= 4u32 && i <= 9u32 && i != 6u32))
+    }
+}
+
+test "every cell maps back to itself in the phone and Duo layouts" {
+    let p = picker()
+    for view in [
+        View { width: 402.0, height: 724.0 }, View { width: 750.0, height: 304.0 },
+        View { width: 382.0, height: 620.0 }, View { width: 594.0, height: 408.0 },
+        View { width: 669.0, height: 835.0 }, View { width: 867.0, height: 611.0 },
+    ] {
+        let l = p.measure(view)
+        for months in [false, true] {
+            let page = Page { month: first(p.focus), months }
+            for i in 0..page.count() {
+                let r = l.cell(months, i)
+                assert(r.w >= 44.0 && r.h >= 44.0)
+                assert(l.hit(page, false, r.cx(), r.cy()) == page.at(i, false))
+            }
+        }
+    }
+}
+
+test "zero blur and tint, adaptive ink and accessibility overrides" {
+    let s = Style { tint: 0.0, blur: 0.0, accent: 0xFFFF00u32 }
+    assert(s.resolved().tint == 0.0 && s.resolved().blur == 0.0 && s.literal().contains("tint: 0.0"))
+    let sky = s.glass(Backdrop { luma: 0.84 })
+    assert(sky.dark_ink && sky.dark_accent_ink)
+    assert(!s.glass(Backdrop { luma: 0.25 }).dark_ink)
+    let flat = s.glass(Backdrop { luma: 1.0, dark: true, opaque: true })
+    assert(!flat.dark_ink && flat.amount == 1.0 && flat.blur == 0.0 && flat.refraction == 0.0)
+}

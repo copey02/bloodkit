@@ -1,0 +1,171 @@
+namespace bloodkit
+
+@derive(Copy)
+pub struct DateEnvironment { pub scale: f32, pub rtl: bool, pub reduced: bool }
+
+pub fn App.date_environment<Msg>(app: App<Msg>) -> DateEnvironment {
+    DateEnvironment {
+        scale: if app.is_ios() { ios_clamped_dt_scale(app.inputs.dynamic_type_scale) } else { 1.0 },
+        rtl: app.inputs.is_rtl, reduced: app.inputs.reduce_motion,
+    }
+}
+
+/// The canvas emits semantic actions for keys and VoiceOver. Pointer
+/// coordinates remain local to the calendar through capture and release.
+@derive(Copy, Eq)
+pub enum DateEvent { Action(datepick.Action), Drag(datepick.Phase, f32, f32), Dismiss, Ignore }
+
+@derive(Eq)
+pub struct DatePage {
+    pub page: datepick.Page
+    pub names: Vec<str> = Vec.new()
+    pub weekdays: Vec<str> = Vec.new()
+    pub keys: Vec<str> = Vec.new()
+}
+
+@derive(Copy, Eq)
+pub enum DateButton { Trigger, Heading, Previous, Next, Today, Clear, Apply }
+
+@derive(Eq)
+pub struct DateItem {
+    pub kind: DateButton
+    pub bounds: datepick.Box
+    pub text: str
+    pub enabled: bool = true
+    pub key: str = ""
+}
+
+@derive(Eq)
+pub struct GlassPanel {
+    pub picker: datepick.Picker
+    pub layout: datepick.Layout
+    pub page: DatePage
+    pub outgoing: Option<DatePage> = .None
+    pub buttons: Vec<DateItem> = Vec.new()
+    pub appearance: u64 = 0u64
+    pub keyboard: bool = false
+}
+
+/// Use the host's calendar symbols, digits and locale date patterns.
+priv fn UiClock.month_name(c: UiClock, n: i32, short: bool) -> str {
+    let i = datepick.civil(n).month.to_u64() - 1u64
+    c.field(i + if short { CLK_MONTH_SHORT } else { CLK_MONTH })
+}
+
+priv fn UiClock.cal_year(c: UiClock, n: i32) -> str {
+    let year = datepick.civil(n).year.to_i64()
+    c.date_part(121u8, 1u64, year, 1i64, 1i64, 0i64, 0i64)
+}
+
+pub fn UiClock.day_label(c: UiClock, n: i32, style: u32 = DATE_FMT_FULL) -> str {
+    let noon = n.to_f64() * 86400.0 + 43200.0
+    c.format_date(noon - c.offset_at(noon).to_f64(), style, DATE_FMT_NONE)
+}
+
+pub fn UiClock.picker_value(c: UiClock, p: datepick.Picker) -> str {
+    let a = p.value.start
+    let b = p.value.end
+    if a == datepick.NONE { return if p.mode is .Range { "Choose dates" } else { "Choose a date" } }
+    if a == b { return c.day_label(a, DATE_FMT_MEDIUM) }
+    let left = datepick.civil(a)
+    let right = datepick.civil(b)
+    if left.year != right.year { return "${c.day_label(a, DATE_FMT_MEDIUM)} – ${c.day_label(b, DATE_FMT_MEDIUM)}" }
+    let suffix = if left.month == right.month { "" } else { "${c.month_name(b, true)} " }
+    let start = c.digits("${left.day.to_u32()}")
+    let end = c.digits("${right.day.to_u32()}")
+    "${c.month_name(a, true)} ${start}–${suffix}${end}, ${c.cal_year(a)}"
+}
+
+priv fn date_page(clock: UiClock, page: datepick.Page, monday: bool) -> DatePage {
+    let face = DatePage { page }
+    if !page.months {
+        for i in 0..7u64 {
+            let index = if monday { (i + 1u64) % 7u64 } else { i }
+            let word = clock.field(CLK_WEEKDAY + index)
+            let end = 0u64
+            for _ in 0..3u32 { if end < word.len() { end = ui_grapheme_ceil(word, end + 1u64) } }
+            face.weekdays.push(word[0u64..end].clone())
+        }
+    }
+    for i in 0..page.count() {
+        let n = page.at(i, monday)
+        let d = datepick.civil(n)
+        face.names.push(if page.months { clock.month_name(n, true) } else { clock.digits("${d.day.to_u32()}") })
+    }
+    face
+}
+
+priv fn CanvasScope.date_background<Msg>(mut cv: CanvasScope<Msg>, id: str, b: datepick.Box, move msg: Msg) {
+    cv.tap_region(id, b.x, b.y, b.w, b.h, "", move msg)
+    cv.regions[cv.regions.len() - 1u64].panel_backdrop = true
+}
+
+priv fn CanvasScope.date_button<Msg>(mut cv: CanvasScope<Msg>, mut panel: GlassPanel, id: str, kind: DateButton,
+    bounds: datepick.Box, text: str, label: str, enabled: bool, move msg: Msg) {
+    let item = DateItem { kind, bounds, text: text.clone(), enabled }
+    if enabled {
+        let body = panel.layout.body
+        cv.tap_region(id, body.x + bounds.x, body.y + bounds.y, bounds.w, bounds.h, label, move msg)
+        item.key = cv.regions[cv.regions.len() - 1u64].id.clone()
+    }
+    panel.buttons.push(move item)
+}
+
+/// A date picker is a single optical surface with a separate, labelled
+/// system hit region per enabled cell. Outgoing pages are decorative.
+pub fn CanvasScope.date_picker<Msg>(mut cv: CanvasScope<Msg>, id: str, p: datepick.Picker, clock: UiClock,
+    view: datepick.View, appearance: u64, keyboard: bool, emit: (DateEvent) -> Msg from { emit }) {
+    let l = p.measure(view)
+    if l.body.w <= 0.0 || l.body.h <= 0.0 { return }
+    let page = p.page()
+    let panel = GlassPanel { picker: p.clone(), layout: l.clone(), page: DatePage { page }, appearance, keyboard }
+    if !p.opened {
+        let b = datepick.Box { w: l.body.w, h: l.body.h }
+        let text = clock.picker_value(p)
+        let prompt = if p.mode is .Range { "Choose date range" } else { "Choose date" }
+        cv.date_button(mut panel, "${id}-open", .Trigger, b, text, "${prompt}, ${text}", true, emit(.Action(.Open)))
+        cv.panels.push(move panel)
+        return
+    }
+    panel.page = date_page(clock, page, p.style.monday)
+    if p.motion.progress < 1.0 && !p.motion.opening {
+        panel.outgoing = .Some(date_page(clock, p.motion.previous, p.style.monday))
+    }
+    cv.date_background("${id}-outside", datepick.Box { w: cv.width, h: cv.height }, emit(.Dismiss))
+    cv.date_background("${id}-surface", l.body, emit(.Ignore))
+    let year = clock.cal_year(p.focus)
+    let name = if p.months { year.clone() } else { "${clock.month_name(p.focus, false)} ${year}" }
+    let unit = if p.months { "year" } else { "month" }
+    let label = if p.months { "${name}, show days" } else { "${name}, choose month and year" }
+    cv.date_button(mut panel, "${id}-heading", .Heading, l.heading, name, label, true, emit(.Action(.ToggleMonths)))
+    cv.date_button(mut panel, "${id}-prev", .Previous, l.prev, "", "Previous ${unit}", p.can_turn(false), emit(.Action(.PageBy(-1i32))))
+    cv.date_button(mut panel, "${id}-next", .Next, l.next, "", "Next ${unit}", p.can_turn(true), emit(.Action(.PageBy(1i32))))
+    for i in 0..page.count() {
+        let cell = p.cell(page, i)
+        if !cell.has(datepick.ENABLED) { panel.page.keys.push(""); continue }
+        let d = cell.date
+        let b = l.cell(p.months, i)
+        let caption = if p.months { "${clock.month_name(d, false)} ${year}" } else { clock.day_label(d) }
+        if cell.has(datepick.TODAY) { caption.push(if p.months { ", this month" } else { ", today" }) }
+        if cell.has(datepick.SELECTED) && !cell.has(datepick.PREVIEW) { caption.push(", selected") }
+        let key = ui_canvas_drag_region(mut cv, "${id}-cell-${i}", l.body.x + b.x, l.body.y + b.y,
+            b.w, b.h, caption, CanvasDragOptions.new())
+        cv.regions[cv.regions.len() - 1u64].date_target = true
+        if !cv.consumed && cv.clicked_id == key { cv.emitted.push(emit(.Action(.Choose(d)))) }
+        for j in 0..cv.drags.len() {
+            if !ui_canvas_drag_is(cv, j, key) { continue }
+            let event = ui_canvas_drag_at(cv, j)
+            let phase: datepick.Phase = match event.phase {
+                .Began => .Down, .Changed => .Move, .Ended => .Up, .Cancelled => .Cancel,
+            }
+            cv.emitted.push(emit(.Drag(phase, b.x + event.raw_x * b.w, b.y + event.raw_y * b.h)))
+        }
+        panel.page.keys.push(move key)
+    }
+    cv.date_button(mut panel, "${id}-today", .Today, l.today, "Today", "Today", p.enabled(p.today), emit(.Action(.Today)))
+    cv.date_button(mut panel, "${id}-clear", .Clear, l.clear, "Clear", "Clear selection",
+        p.draft.start != datepick.NONE, emit(.Action(.Clear)))
+    cv.date_button(mut panel, "${id}-apply", .Apply, l.apply, if p.pending() { "Pick end" } else { "Apply" },
+        "Apply selection", !p.pending() && !p.months, emit(.Action(.Apply)))
+    cv.panels.push(move panel)
+}

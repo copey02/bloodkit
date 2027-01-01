@@ -1,0 +1,84 @@
+namespace glass
+
+@derive(Copy)
+enum Msg { Date(datepick.Action) }
+
+fn present(p: datepick.Picker, mut v: ui.View<Msg>) {
+    v.col("host", ui.Box.fill()) { mut v =>
+        glass.date_picker(mut v, "trip", p, .Light) { action => .Date(action) }
+    }
+}
+
+fn apply(mut p: datepick.Picker, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg { .Date(a) => { let _ = p.act(a, true) } }
+    cmds
+}
+
+test "an inline ui.View picker has a saved value and selectable scoped day nodes" {
+    let scene = ui.Scene.open<Msg>(128, 500.0, 560.0)
+    let host = ui.Window.headless(.Light)
+    let p = datepick.Picker.new(0i32, .Range)
+    let root = ui.key("host").child("trip")
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, present)
+    scene.input_with(mut p, .Activate { id: root }, present, apply)
+    assert(p.opened)
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, present)
+    let first = root.child("row-0").child("cell-4")
+    let last = root.child("row-1").child("cell-2")
+    assert(scene.a11y.node(first) is .Some(_))
+    let .Some(index) = scene.slab.shown.find(first) else { assert(false); return }
+    let rect = scene.slab.shown.presented[index]
+    assert(rect.h >= 44.0 && rect.w >= 44.0)
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    scene.input_with(mut p, .Down { x, y }, present, apply)
+    scene.input_with(mut p, .Up { x, y }, present, apply)
+    assert(p.pending() && p.draft.start == 0i32)
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, present)
+    let .Some(node) = scene.a11y.node(first) else { assert(false); return }
+    assert((node.flags & ui.SELECTED) != 0u8)
+    let save = root.child("actions").child("apply")
+    scene.input_with(mut p, .Activate { id: save }, present, apply)
+    assert(p.opened && p.value == (datepick.Span {}))
+    scene.input_with(mut p, .Activate { id: last }, present, apply)
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, present)
+    scene.input_with(mut p, .Activate { id: save }, present, apply)
+    assert(!p.opened && p.value == datepick.Span.between(0i32, 5i32))
+}
+
+test "the stock adapter respects date bounds and the month chooser" {
+    let scene = ui.Scene.open<Msg>(128, 540.0, 580.0)
+    let host = ui.Window.headless(.Light)
+    let p = datepick.Picker.new(0i32)
+    assert(p.limit(0i32, 32i32) && p.act(.Open))
+    let root = ui.key("host").child("trip")
+    let nav = root.child("navigation")
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, present)
+    scene.input_with(mut p, .Activate { id: root.child("row-0").child("cell-2") }, present, apply)
+    assert(p.draft.start == datepick.NONE)
+    scene.input_with(mut p, .Activate { id: nav.child("month") }, present, apply)
+    assert(p.months)
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, present)
+    scene.input_with(mut p, .Activate { id: root.child("row-0").child("cell-1") }, present, apply)
+    assert(!p.months && p.focus == 31i32 && p.value.start == datepick.NONE)
+}
+
+test "dragging across stock rows emits one inclusive draft on release" {
+    let scene = ui.Scene.open<Msg>(128, 500.0, 560.0)
+    let host = ui.Window.headless(.Light)
+    let p = datepick.Picker.new(0i32, .Range)
+    assert(p.act(.Open))
+    let _ = scene.step_with(p, mut host, ui.OutlineText {}, present)
+    let root = ui.key("host").child("trip")
+    let first = root.child("row-0").child("cell-4")
+    let last = root.child("row-1").child("cell-2")
+    let .Some(i) = scene.slab.shown.find(first) else { assert(false); return }
+    let .Some(j) = scene.slab.shown.find(last) else { assert(false); return }
+    let a = scene.slab.shown.presented[i]
+    let b = scene.slab.shown.presented[j]
+    scene.input_with(mut p, .Down { x: b.x + 17.0, y: b.y + 16.0 }, present, apply)
+    scene.input_with(mut p, .Move { x: b.x + 60.0, y: b.y + 5.0 }, present, apply)
+    assert(p.draft.start == datepick.NONE)
+    scene.input_with(mut p, .Up { x: a.x + 18.0, y: a.y + 12.0 }, present, apply)
+    assert(p.draft == datepick.Span.between(0i32, 5i32) && p.value.start == datepick.NONE)
+}
