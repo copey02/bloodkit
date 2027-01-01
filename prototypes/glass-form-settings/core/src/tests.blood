@@ -1,0 +1,195 @@
+namespace ledgerkit
+
+priv fn sample() -> Model {
+    let model = Model {}
+    let picture = Section { id: "image", title: "Image" }
+    picture.rows.push(Row { id: "hdr", label: "Show HDR", kind: "switch", keywords: "dynamic range" })
+    picture.rows.push(Row { id: "gain", label: "Exposure", kind: "slider", min: 0.0, max: 100.0, value: 70.0 })
+    picture.rows.push(Row { id: "hidden", label: "Night light", kind: "switch", disabled: true })
+    let size = Row { id: "size", label: "Canvas", kind: "segments", group: "output" }
+    size.choices.push("Small")
+    size.choices.push("Large")
+    picture.rows.push(move size)
+    model.sections.push(move picture)
+    let info = Section { id: "details", title: "Details" }
+    info.rows.push(Row { id: "name", label: "File name", kind: "text", text: "Pine", required: true, limit: 6u64 })
+    info.rows.push(Row { id: "from", label: "First page", kind: "stepper", value: 2.0, min: 1.0, max: 8.0 })
+    info.rows.push(Row { id: "to", label: "Last page", kind: "stepper", value: 5.0, min: 1.0, max: 8.0 })
+    model.sections.push(move info)
+    model.rules.push(Order { lower: "from", upper: "to", hint: "Start before the last page" })
+    model
+}
+
+test "replacement rejects duplicate or ambiguous IDs and preserves drafts" {
+    let f = Form.new(sample())
+    assert(f.handle(.Set("hdr", 1.0)) == "edit")
+    let bad = sample()
+    bad.sections[1u64].rows[0u64].id = "hdr"
+    assert(!f.replace(move bad))
+    let reserved = sample()
+    reserved.sections[0u64].rows[0u64].id = ":search"
+    assert(!reserved.valid())
+    assert(f.dirty() == 1u64 && f.preview("hdr") == 1.0)
+}
+
+test "reject unknown rules, invalid ranges and missing choices" {
+    let a = sample()
+    a.rules[0u64].upper = "absent"
+    assert(!a.valid())
+    let b = sample()
+    b.sections[0u64].rows[1u64].max = 0.0
+    assert(!b.valid())
+    let c = sample()
+    c.sections[0u64].rows[3u64].choices.clear()
+    assert(!c.valid())
+}
+
+test "one apply for multiple sections and only committed changes reach a host" {
+    let f = Form.new(sample())
+    let saved = f.committed()
+    assert(f.handle(.Key("apply")) == "")
+    let _ = f.handle(.Set("hdr", 1.0))
+    let _ = f.handle(.Set("to", 7.0))
+    assert(f.dirty() == 2u64 && f.committed() == saved && f.revision == 0u64)
+    assert(f.handle(.Key("apply")) == "apply" && f.revision == 1u64)
+    assert(f.committed() == f.draft() && f.dirty() == 0u64)
+    assert(f.handle(.Key("undo")) == "undo" && f.revision == 2u64)
+    assert(f.committed() == saved && f.draft() == saved)
+}
+
+test "Reset takes edits back to the last Apply and Undo restores a draft" {
+    let f = Form.new(sample())
+    let _ = f.handle(.Set("gain", 82.0))
+    let _ = f.handle(.Key("apply"))
+    let _ = f.handle(.Set("gain", 35.0))
+    let _ = f.handle(.Edit("name", "Dune"))
+    let before = f.draft()
+    assert(f.handle(.Key("reset")) == "reset")
+    assert(f.preview("gain") == 82.0 && f.dirty() == 0u64)
+    assert(f.handle(.Key("undo")) == "undo")
+    assert(f.draft() == before && f.dirty() == 2u64 && f.revision == 1u64)
+}
+
+test "invalid Apply leaves every saved row unchanged and reveals the first filtered error" {
+    let f = Form.new(sample())
+    let before = f.committed()
+    let _ = f.handle(.Set("hdr", 1.0))
+    let _ = f.handle(.Set("from", 8.0))
+    let _ = f.handle(.Edit(":search", "exposure"))
+    assert(f.issue("from") == "")
+    assert(f.handle(.Key("apply")) == "invalid")
+    assert(f.committed() == before && f.revision == 0u64)
+    assert(f.query() == "" && f.section() == "details" && f.issue("from") == "Start before the last page")
+    assert(f.take_announcement().contains("First page") && f.take_announcement() == "")
+    let _ = f.handle(.Set("from", 3.0))
+    assert(f.issue("from") == "" && f.handle(.Key("apply")) == "apply")
+}
+
+test "single line edits are one undo group, validate late and repair immediately" {
+    let f = Form.new(sample())
+    let _ = f.handle(.Edit("name", "P"))
+    let _ = f.handle(.Edit("name", ""))
+    assert(f.issue("name") == "")
+    assert(f.handle(.Key("apply")) == "invalid" && f.focus == "name")
+    assert(f.issue("name") == "Required")
+    let _ = f.handle(.Edit("name", "1234567"))
+    assert(f.issue("name").contains("6"))
+    let _ = f.handle(.Edit("name", "écho"))
+    assert(f.issue("name") == "")
+    assert(f.handle(.Key("undo")) == "undo")
+    assert(f.dirty() == 0u64)
+}
+
+test "bounds, disabled controls and no-ops do not manufacture edits" {
+    let f = Form.new(sample())
+    assert(f.handle(.Set("hidden", 1.0)) == "" && f.dirty() == 0u64)
+    assert(f.handle(.Set("unknown", 0.0)) == "")
+    assert(f.handle(.Set("hdr", 0.0)) == "" && !f.can_undo())
+    let _ = f.handle(.Set("to", 30.0))
+    assert(f.preview("to") == 8.0 && f.handle(.Set("to", 9.0)) == "")
+    let _ = f.handle(.Key("undo"))
+    assert(f.dirty() == 0u64 && !f.can_undo())
+}
+
+priv fn desk() -> contextmenu.View { contextmenu.View { width: 905.0, height: 643.0 } }
+
+test "a filtered read-only constraint focuses its editable partner" {
+    let m = sample()
+    m.sections[1u64].rows[1u64].disabled = true
+    m.sections[1u64].rows[0u64].disabled = true
+    m.sections[1u64].rows[0u64].text = ""
+    let f = Form.new(move m)
+    let _ = f.handle(.Set("to", 1.0))
+    let _ = f.handle(.Edit(":search", "hdr"))
+    assert(f.handle(.Key("apply")) == "invalid" && f.focus == "to:plus")
+    let _ = f.frame(desk())
+    assert(f.issue("from") == "" && f.issue("to") != "")
+    assert(f.handle(.Key("right")) == "edit" && f.issue("to") != "")
+    assert(f.handle(.Key("right")) == "edit" && f.issue("to") == "")
+    assert(f.handle(.Key("apply")) == "apply")
+}
+
+test "stepper keyboard focus stays on an enabled button at both stops" {
+    let f = Form.new(sample())
+    let _ = f.handle(.Activate(":section:details"))
+    let _ = f.frame(desk())
+    let _ = f.handle(.Focus("from:plus"))
+    assert(f.handle(.Key("end")) == "edit" && f.focus == "from:minus")
+    let _ = f.frame(desk())
+    assert(f.handle(.Key("home")) == "edit" && f.focus == "from:plus")
+    let _ = f.frame(desk())
+    assert(f.handle(.Key("space")) == "edit" && f.preview("from") == 2.0)
+}
+
+test "search matches words, choice labels and section names in any order" {
+    let f = Form.new(sample())
+    let _ = f.handle(.Edit(":search", " RANGE  image dynamic  "))
+    assert(f.frame(desk()).results == 1u64)
+    let _ = f.handle(.Edit(":search", "LaRge canvas"))
+    assert(f.frame(desk()).results == 1u64)
+    let _ = f.handle(.Edit(":search", "other"))
+    assert(f.frame(desk()).results == 0u64)
+    let _ = f.handle(.Activate(":show-all"))
+    assert(f.query() == "" && f.dirty() == 0u64 && !f.can_undo())
+}
+
+test "a radio group occupies one tab stop and reports its selected item" {
+    let f = Form.new(sample())
+    let _ = f.frame(desk())
+    let _ = f.handle(.Focus("gain"))
+    assert(f.handle(.Key("tab")) == "focus" && f.focus == "size:0")
+    assert(f.handle(.Key("right")) == "edit" && f.focus == "size:1")
+    assert(f.take_announcement() == "Large, selected")
+    let _ = f.frame(desk())
+    let _ = f.handle(.Key("backtab"))
+    assert(f.focus == "gain")
+    let _ = f.handle(.Activate("hdr"))
+    assert(f.take_announcement() == "Show HDR, on")
+}
+
+test "typing and blurring native fields gives each edit session its own undo step" {
+    let f = Form.new(sample())
+    let _ = f.handle(.Activate(":section:details"))
+    let _ = f.frame(desk())
+    let _ = f.handle(.Focus("name"))
+    let _ = f.handle(.Edit("name", "A"))
+    let _ = f.handle(.Edit("name", "Ada"))
+    let _ = f.handle(.Blur("name"))
+    let _ = f.handle(.Focus("name"))
+    let _ = f.handle(.Edit("name", "Ada J"))
+    let _ = f.handle(.Key("undo"))
+    assert(f.draft()[4u64].text == "Ada")
+    let _ = f.handle(.Key("undo"))
+    assert(f.draft()[4u64].text == "Pine" && !f.can_undo())
+}
+
+test "history is bounded, and replace clears it without faking a commit" {
+    let f = Form.new(sample())
+    for i in 0u64..36u64 { let _ = f.handle(.Set("gain", i.to_f32())) }
+    for _ in 0u64..32u64 { assert(f.handle(.Key("undo")) == "undo") }
+    assert(!f.can_undo() && f.preview("gain") == 3.0)
+    let _ = f.handle(.Key("apply"))
+    f.style.accent = 0x113355u32
+    assert(f.replace(sample()) && !f.can_undo() && f.revision == 1u64)
+    assert(f.style.accent == 0x113355u32 && f.preview("gain") == 70.0)
+}

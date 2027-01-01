@@ -1,0 +1,97 @@
+namespace ledger
+
+pub struct Data { pub media: str = "" }
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { media: std.path.join(root, "media/Summit.jpg") }
+}
+
+priv fn accent() -> bloodkit.Color { bloodkit.Color.hex(ledgerkit.defaults().accent, 1.0) }
+
+pub struct Win {
+    pub demo: summit.Demo = summit.Demo {}
+    pub settings: bool = false
+    pub saved: glasscontrols.Style = ledgerkit.defaults()
+    pub color: bloodkit.Color = accent()
+    pub time: f64 = -1.0
+    pub moving: bool = false
+    pub scene: str = ""
+}
+
+pub enum Msg { Input(ledgerkit.Event), Events(Vec<ledgerkit.Event>, bool), Close, Discard, Reset, Copy }
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    Win { settings: scene == "settings", scene: move scene }
+}
+
+fn Win.present(mut w: Win, v: contextmenu.View, now: f64, reduced: bool) -> ledgerkit.Frame {
+    if w.scene != "" && v.width > 1.0 && v.height > 1.0 {
+        if w.scene == "edit" { let _ = w.demo.form.handle(.Set("brightness", 48.0)) }
+        if w.scene == "invalid" {
+            let _ = w.demo.form.handle(.Set("dimAt", 6.0))
+            let _ = w.demo.form.handle(.Activate(":apply"))
+        }
+        if w.scene == "profile" { let _ = w.demo.form.handle(.Activate(":section:profile")) }
+        if w.scene == "search" { let _ = w.demo.form.handle(.Edit(":search", "font")) }
+        w.scene = ""
+    }
+    let dt = if w.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    if !w.moving { dt = std.num.min(dt, 16.7) }
+    w.time = now
+    let f = w.demo.frame(v, dt, reduced)
+    w.moving = f.panel.moving
+    f
+}
+
+// Translate committed Quill edits without owning marked text or selection.
+fn text_event(e: quillkit.Event) -> Msg {
+    if e.kind == "key" { return .Input(.Key(e.text.clone())) }
+    .Input(.Edit(e.id.clone(), e.text.clone()))
+}
+
+priv fn Win.receive(mut win: Win, event: ledgerkit.Event, mut fx: bloodkit.Effects<Msg>) {
+    if win.settings { return }
+    let before = win.demo.form.focus.clone()
+    let action = win.demo.form.handle(event)
+    let id = win.demo.form.focus
+    if !(event is .Focus(_)) && !(event is .Blur(_)) && (id != before || action == "invalid" || action == "focus") {
+        if win.demo.form.text_field(id) { fx.focus_field(id) }
+        else if win.demo.form.text_field(before) { fx.unfocus() }
+    }
+    if action == "style" {
+        win.saved = win.demo.form.style
+        win.settings = true
+    }
+    let message = win.demo.form.take_announcement()
+    if message != "" { fx.announce(message) }
+    if action == "apply" || action == "reset" || action == "undo" || (action == "edit" && !(event is .Edit(_, _))) {
+        fx.haptic(bloodkit.HAPTIC_ALIGNMENT)
+    }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = data
+    match msg {
+        .Input(event) => win.receive(event, mut fx),
+        .Events(events, resized) => {
+            for event in events.view_of() {
+                if resized && event is .Pointer(_, _, _) { continue }
+                win.receive(event, mut fx)
+            }
+        },
+        .Close => win.settings = false,
+        .Discard => {
+            win.demo.form.style = win.saved
+            win.color = bloodkit.Color.hex(win.saved.accent, 1.0)
+            win.settings = false
+        },
+        .Reset => {
+            win.demo.form.style = ledgerkit.defaults()
+            win.color = bloodkit.Color.hex(win.demo.form.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.demo.form.style.literal()); fx.announce("Blood style copied") },
+    }
+}

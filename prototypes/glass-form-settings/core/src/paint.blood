@@ -1,0 +1,109 @@
+namespace ledgerkit
+
+/// Drawing and accessibility share one geometry. The panel is Glint's
+/// display list. Native or DOM text editors sit in the field rectangles.
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub layout: Layout
+    pub panel: glasscontrols.Frame = glasscontrols.Frame {}
+    pub fields: Vec<quillkit.Field> = Vec.new()
+    pub section: str = ""
+    pub notice: str = ""
+    pub dirty: u64 = 0u64
+    pub results: u64 = 0u64
+    pub page: u64 = 0u64
+    pub pages: u64 = 1u64
+    pub nav_page: u64 = 0u64
+    pub nav_pages: u64 = 1u64
+    pub list: bool = false
+    pub searching: bool = false
+    pub accent: u32
+    pub hover: str = ""
+}
+
+fn Frame.text(mut p: Frame, text: str, b: contextmenu.Box, size: f32, weight: u32 = 520u32,
+    alpha: f32 = 1.0, align: str = "left", color: u32 = 0xFFFFFFu32) {
+    if text == "" || b.w < 1.0 { return }
+    p.panel.ink.push(glasscontrols.Ink { kind: "text", box: b, text: text.clone(), size,
+        weight, align: align.clone(), color, alpha })
+}
+
+fn Frame.symbol(mut p: Frame, icon: str, x: f32, y: f32, size: f32,
+    color: u32 = 0xFFFFFFu32, alpha: f32 = 1.0) {
+    if icon == "" { return }
+    p.panel.ink.push(glasscontrols.Ink { kind: "icon", text: icon.clone(),
+        box: box(x - size * 0.5, y - size * 0.5, size, size), size, weight: 580u32, color, alpha })
+}
+
+fn Frame.fill(mut p: Frame, r: contextmenu.Box, radius: f32, color: u32, alpha: f32 = 1.0) {
+    p.panel.ink.push(glasscontrols.Ink { kind: "fill", box: r, size: radius, color, alpha })
+}
+
+fn Frame.lens(mut p: Frame, id: str, b: contextmenu.Box, radius: f32, kind: str = "cell", opacity: f32 = 1.0) {
+    p.panel.lenses.push(glasscontrols.Lens { id: id.clone(), box: b, kind: kind.clone(),
+        radius: std.num.min(radius, 0.5 * std.num.min(b.w, b.h)),
+        lift: if id == p.panel.pressed { 0.55 } else { 0.0 }, opacity })
+}
+
+@derive(Copy)
+struct State { disabled: bool = false, selected: bool = false }
+
+fn Frame.button(mut p: Frame, id: str, label: str, b: contextmenu.Box, field: str = "",
+    state: State = State {}) {
+    let disabled = state.disabled
+    let selected = state.selected
+    p.panel.targets.push(glasscontrols.Target { id: id.clone(), label: label.clone(), role: "button",
+        field: field.clone(), box: b, disabled, selected })
+    if !disabled && !selected && (p.panel.pressed == id || p.hover == id) {
+        p.fill(inset(b, 3.0), std.num.min(19.0f32, b.h * 0.5 - 3.0), 0xFFFFFFu32,
+            if p.panel.pressed == id { 0.17 } else { 0.072 })
+    }
+}
+
+fn Frame.tool(mut p: Frame, id: str, label: str, icon: str, x: f32, y: f32, disabled: bool = false) {
+    p.button(id, label, box(x - 22.0, y - 22.0, 44.0, 44.0), "", State { disabled })
+    p.symbol(icon, x, y, 17.0, 0xFFFFFFu32, if disabled { 0.37 } else { 0.96 })
+}
+
+fn Frame.divider(mut p: Frame, b: contextmenu.Box, y: f32) {
+    p.fill(box(b.x + 19.0, y - 0.35, b.w - 38.0, 0.7), 0.35, 0xFFFFFFu32, 0.215)
+}
+
+fn Frame.editor(mut p: Frame, id: str, editor: quillkit.Editor, b: contextmenu.Box, hit: contextmenu.Box,
+    disabled: bool = false) {
+    let m = editor.model
+    p.fields.push(quillkit.Field { id: id.clone(), label: m.label.clone(), kind: m.kind.clone(),
+        text: m.value.clone(), hint: m.placeholder.clone(), required: m.required, issue: editor.issue.clone(),
+        box: b, hit, size: std.num.min(21.0f32, 16.0 * p.layout.scale) })
+    p.panel.targets.push(glasscontrols.Target { id: id.clone(), label: m.label.clone(), field: id.clone(),
+        role: m.kind.clone(), box: hit, value: editor.issue.clone(), disabled })
+}
+
+fn Frame.search_box(mut p: Frame, e: quillkit.Editor, b: contextmenu.Box) {
+    let filled = e.model.value != ""
+    let a = if filled { 44.0f32 } else { 7.0f32 }
+    let hit = box(b.x, b.y, b.w - a, 44.0)
+    p.fill(inset(b, 2.0), 20.0, 0x06172Du32, 0.29)
+    p.symbol("magnifyingglass", b.x + 20.0, cy(b), 16.0, 0xFFFFFFu32, 0.88)
+    p.editor(":search", e, box(b.x + 35.0, b.y, hit.w - 35.0, 44.0), hit)
+    if filled { p.tool(":clear", "Clear search", "xmark.circle.fill", b.right() - 22.0, cy(b)) }
+}
+
+fn Frame.compact(mut p: Frame, e: quillkit.Editor) {
+    let b = p.layout.search
+    p.lens(":bar", b, 26.0, "plate")
+    p.tool(":nav", if p.list { "Back to settings" } else { "Show sections" },
+        if p.list { "chevron.backward" } else { "sidebar.left" }, b.x + 26.0, cy(b))
+    p.search_box(e, box(b.x + 48.0, b.y + 4.0, b.w - 96.0, 44.0))
+    p.tool(":style", "Customize glass", "slider.horizontal.3", b.right() - 26.0, cy(b))
+}
+
+fn Frame.pager(mut p: Frame, b: contextmenu.Box, nav: bool, page: u64, pages: u64) {
+    let word = if nav { "sections" } else { "settings" }
+    let value = "${page + 1u64} of ${pages}"
+    p.tool(if nav { ":earlier" } else { ":prev" }, "Previous ${word}, page ${value}", "chevron.backward",
+        b.x + 22.0, cy(b), page == 0u64)
+    p.tool(if nav { ":later" } else { ":next" }, "More ${word}, page ${value}", "chevron.forward",
+        b.right() - 22.0, cy(b), page + 1u64 >= pages)
+    if b.w >= 115.0 { p.text("${page + 1u64}/${pages}", box(b.x + 42.0, b.y, b.w - 84.0, b.h), 13.0, 570u32, 0.84, "center") }
+}

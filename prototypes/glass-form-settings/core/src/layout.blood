@@ -1,0 +1,144 @@
+namespace ledgerkit
+
+fn box(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box {
+    glasscontrols.rect(x, y, std.num.max(0.0f32, w), std.num.max(0.0f32, h))
+}
+
+fn cx(b: contextmenu.Box) -> f32 { b.x + b.w * 0.5 }
+fn cy(b: contextmenu.Box) -> f32 { b.y + b.h * 0.5 }
+fn inset(b: contextmenu.Box, n: f32) -> contextmenu.Box { box(b.x + n, b.y + n, b.w - 2.0*n, b.h - 2.0*n) }
+
+/// Working rectangles are in logical order. A host mirrors them once at
+/// the display boundary. A horizontal hinge can sit above the keyboard.
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub nav: contextmenu.Box = contextmenu.Box {}
+    pub detail: contextmenu.Box = contextmenu.Box {}
+    pub search: contextmenu.Box = contextmenu.Box {}
+    pub dock: contextmenu.Box = contextmenu.Box {}
+    pub split: bool = false
+    pub stacked: bool = false
+    pub scale: f32 = 1.0
+}
+
+fn centered(lane: contextmenu.Box, w: f32, h: f32) -> contextmenu.Box {
+    box(cx(lane) - w * 0.5, cy(lane) - h * 0.5, w, h)
+}
+
+pub fn layout(view: contextmenu.View, style: glasscontrols.Style) -> Layout {
+    let base = loomkit.layout(view, loomkit.Style {}, loomkit.Panes { inspector: false })
+    let a = base.leading
+    let b = base.trailing
+    let scale = base.scale
+    let l = Layout { scale }
+    let dial = std.num.clamp(style.resolved().width + (scale - 1.0) * 98.0, 288.0f32, 610.0f32)
+    let rail = 222.0 + (scale - 1.0) * 85.0
+    let gap = 16.0f32
+    let max_h = 440.0 + 105.0 * (scale - 1.0)
+    let area = contextmenu.Box {}
+    if base.folded_out && a.w >= 184.0 && b.w >= 238.0 && a.h >= 190.0 && b.h >= 232.0 {
+        l.split = true
+        l.stacked = base.stacked
+        let width = std.num.min(a.w, if base.stacked { dial } else { rail + 46.0 })
+        let detail_w = std.num.min(b.w, dial)
+        let height = std.num.min(max_h, a.h)
+        l.nav = centered(a, width, height)
+        area = centered(b, detail_w, std.num.min(b.h, max_h + 72.0))
+        if !base.stacked {
+            l.nav.x = a.right() - width - std.num.min(24.0f32, (a.w - width) * 0.5)
+            area.x = b.x + std.num.min(24.0f32, (b.w - detail_w) * 0.5)
+            l.nav.y = area.y
+            l.nav.h = std.num.min(l.nav.h, a.bottom() - l.nav.y)
+        }
+    } else {
+        let lane = if b.w * b.h > a.w * a.h { b } else { a }
+        if lane.w < 204.0 || lane.h < 104.0 { return l }
+        let side = std.num.min(rail, lane.w * 0.335)
+        l.split = lane.w >= 542.0 && lane.h >= 233.0
+        let extra = if l.split { side + gap } else { 0.0f32 }
+        let width = std.num.min(dial + extra, lane.w - if lane.w > 310.0 { 12.0 } else { 0.0 })
+        let h = std.num.min(lane.h, max_h + if l.split { 72.0 } else { 148.0 })
+        area = centered(lane, width, h)
+        if l.split {
+            l.nav = box(area.x, area.y, side, area.h)
+            area.x += extra
+            area.w -= extra
+        } else if area.h >= 288.0 {
+            l.search = box(area.x, area.y, area.w, 52.0)
+            area.y += 64.0
+            area.h -= 64.0
+        }
+    }
+    let reserve = if area.h >= 228.0 { 68.0f32 } else if area.h >= 188.0 { 58.0f32 } else { 0.0f32 }
+    l.detail = box(area.x, area.y, area.w, area.h - reserve)
+    if l.split && !l.stacked { l.nav.h = std.num.min(l.nav.h, std.num.max(202.0f32, l.detail.h)) }
+    if !l.split { l.nav = l.detail }
+    if reserve > 0.0 {
+        let w = std.num.min(354.0f32, area.w)
+        l.dock = box(cx(area) - w * 0.5, area.bottom() - 56.0, w, 56.0)
+    }
+    l
+}
+
+@derive(Copy)
+struct Placement {
+    i: u64
+    page: u64
+    y: f32
+    height: f32
+    first: bool
+}
+
+fn Entry.height(e: Entry, width: f32, scale: f32) -> f32 {
+    let h = match e.row.kind {
+        "segments" => if side_label(width, scale) { 59.0f32 } else { 82.0f32 },
+        "slider" => 79.0f32,
+        "text" => 81.0f32,
+        _ => 55.0f32,
+    }
+    h + (scale - 1.0) * 21.0 + if e.issue != "" { 25.0 * scale } else { 0.0 }
+}
+
+fn side_label(w: f32, scale: f32) -> bool { w >= 398.0 * scale }
+
+fn Form.matches(f: Form, i: u64, query: str) -> bool {
+    if query == "" { return f.entries[i].section == f.selected }
+    for word in query.split(" ") {
+        if word != "" && !f.entries[i].search.contains(word) { return false }
+    }
+    true
+}
+
+/// Group and paginate after filtering. Never put half a switch or a
+/// clipped input on another page. Each page has its own title and footer.
+fn Form.arrange(mut f: Form, area: contextmenu.Box, top: f32, scale: f32) -> Vec<Placement> {
+    let items: Vec<Placement> = Vec.new()
+    let query = f.query()
+    let page = 0u64
+    let y = top
+    let group = ""
+    let owner = 0u64
+    for i in 0..f.entries.len() {
+        if !f.matches(i, query) { continue }
+        let e = f.entries[i]
+        let h = e.height(area.w, scale)
+        if area.h < 434.0 && (e.row.kind == "switch" || e.row.kind == "stepper") { h -= 3.0 }
+        h = std.num.min(h, area.h - top - 4.0)
+        let boundary = items.len() == 0u64 || e.section != owner || e.row.group != group
+        let pad = if boundary && items.len() != 0u64 { if area.h < 434.0 { 28.0f32 } else { 33.0f32 } } else { 0.0f32 }
+        if y + pad + h + 8.0 > area.h && y != top {
+            page += 1u64
+            y = top
+            boundary = true
+        } else { y += pad }
+        if f.reveal == e.row.id { f.page = page }
+        items.push(Placement { i, page, y, height: h, first: boundary })
+        group = e.row.group.clone()
+        owner = e.section
+        y += h
+    }
+    f.pages = page + 1u64
+    f.page = std.num.min(f.page, page)
+    f.reveal = ""
+    items
+}

@@ -1,0 +1,83 @@
+namespace ledger
+
+test "the first edit after an idle display link animates the footer" {
+    let w = Win {}
+    let v = contextmenu.View { width: 390.0, height: 720.0, touch: true }
+    let _ = w.present(v, 0.0, false)
+    assert(w.demo.form.handle(.Activate("tone")) == "edit")
+    assert(w.present(v, 480.0, false).panel.moving)
+    assert(!w.present(v, 481.0, true).panel.moving)
+}
+
+priv fn phone() -> contextmenu.View { contextmenu.View { width: 402.0, height: 778.0, touch: true } }
+
+test "Return leaves search for the first result, even with a late blur" {
+    let w = Win {}
+    let d = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    let _ = w.present(phone(), 0.0, true)
+    on(mut d, mut w, .Input(.Key("search")), mut fx)
+    assert(fx.cmds[0u64].a == ":search")
+    on(mut d, mut w, text_event(quillkit.Event { kind: "edit", id: ":search", text: "font" }), mut fx)
+    assert(w.present(phone(), 0.1, true).results == 2u64)
+    on(mut d, mut w, text_event(quillkit.Event { kind: "key", id: ":search", text: "enter" }), mut fx)
+    on(mut d, mut w, .Input(.Blur(":search")), mut fx)
+    assert(w.demo.form.focus == "size:minus")
+    on(mut d, mut w, .Input(.Key("right")), mut fx)
+    assert(w.demo.form.preview("size") == 17.0)
+}
+
+test "VoiceOver hears a committed switch change and the name of the invalid field" {
+    let w = Win {}
+    let d = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    let _ = w.present(phone(), 0.0, true)
+    on(mut d, mut w, .Input(.Activate("tone")), mut fx)
+    assert(fx.cmds[0u64].kind == bloodkit.UI_FX_ANNOUNCE && fx.cmds[0u64].a == "True Tone, off")
+    on(mut d, mut w, text_event(quillkit.Event { kind: "edit", id: "device", text: "" }), mut fx)
+    let bad = bloodkit.Effects.new<Msg>()
+    on(mut d, mut w, .Input(.Activate(":apply")), mut bad)
+    assert(bad.cmds[0u64].a == "device" && bad.cmds[1u64].a == "Device name. Required")
+    assert(w.demo.form.section() == "profile" && w.demo.form.revision == 0u64)
+}
+
+test "canceling the style sheet preserves the draft and restores the exact style" {
+    let w = Win {}
+    let d = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    let _ = w.present(phone(), 0.0, true)
+    on(mut d, mut w, .Input(.Activate("bold")), mut fx)
+    let before = w.demo.form.draft()
+    on(mut d, mut w, .Input(.Activate(":style")), mut fx)
+    w.demo.form.style.blur = 22.0
+    on(mut d, mut w, .Input(.Activate(":apply")), mut fx)
+    assert(w.settings && w.demo.form.revision == 0u64)
+    on(mut d, mut w, .Discard, mut fx)
+    assert(!w.settings && w.demo.form.style == ledgerkit.defaults() && w.demo.form.draft() == before)
+}
+
+test "both Duo postures keep the search field on screen through a keyboard change" {
+    let env = bloodkit.PanelEnvironment { touch: true, rtl: false, scale: 1.0, reduced: false, unfolded: true,
+        screen: bloodkit.Point.new(940.0, 669.0), origin: bloodkit.Point.new(10.0, 26.0), keyboard: 245.0 }
+    let w = Win {}
+    let p = w.present(env.view(920.0, 610.0), 0.0, true)
+    assert(p.layout.split && p.layout.nav.right() < 454.0 && p.layout.detail.x > 466.0)
+    let _ = w.demo.form.handle(.Key("search"))
+    let _ = w.demo.form.handle(.Edit(":search", "font"))
+    env.screen = bloodkit.Point.new(669.0, 940.0)
+    let q = w.present(env.view(649.0, 886.0), 0.1, true)
+    assert(q.results == 2u64 && q.fields[0u64].text == "font")
+    assert(q.fields[0u64].box.bottom() <= 665.0 && q.panel.focus == ":search")
+}
+
+test "a keyboard-shortened search stays editable when the top bar no longer fits" {
+    let w = Win {}
+    let _ = w.present(phone(), 0.0, true)
+    let _ = w.demo.form.handle(.Key("search"))
+    let _ = w.demo.form.handle(.Edit(":search", "dim"))
+    let short = contextmenu.View { width: 725.0, height: 155.0, touch: true }
+    let f = w.present(short, 0.1, true)
+    assert(f.fields[0u64].id == ":search" && f.panel.focus == ":search" && f.results == 2u64)
+    let _ = w.demo.form.handle(.Key("escape"))
+    assert(w.demo.form.query() == "")
+}

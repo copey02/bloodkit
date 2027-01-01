@@ -1,0 +1,239 @@
+namespace ledgerkit
+
+@derive(Eq)
+pub enum Event {
+    Pointer(glasscontrols.Phase, contextmenu.Point, f64), Activate(str), Focus(str), Blur(str), Key(str),
+    Edit(str, str), Adjust(str, i32), Set(str, f32), Cancel, Suspend,
+}
+
+fn Form.target(f: Form, id: str) -> Option<glasscontrols.Target> {
+    for t in f.targets.view_of() { if t.id == id && !t.disabled { return .Some(t.clone()) } }
+    .None
+}
+
+fn Form.hit(f: Form, p: contextmenu.Point) -> str {
+    for t in f.targets.view_of() { if !t.disabled && t.box.contains(p) { return t.id.clone() } }
+    ""
+}
+
+pub fn Form.text_field(f: Form, id: str) -> bool {
+    if id == ":search" { return true }
+    let i = f.index(id)
+    i < f.entries.len() && f.entries[i].row.kind == "text"
+}
+
+fn Form.move_focus(mut f: Form, id: str) {
+    if f.focus == id { return }
+    let prev = f.index(f.focus)
+    if prev < f.entries.len() && f.entries[prev].row.kind == "text" {
+        f.entries[prev].editor.focus(false)
+        f.entries[prev].issue = f.entries[prev].editor.issue.clone()
+        let msg = f.entries[prev].editor.take_announcement()
+        if msg != "" { f.message = msg.clone() }
+    }
+    f.editing = ""
+    f.focus = id.clone()
+    f.search.focus(id == ":search")
+    let i = f.index(id)
+    if i < f.entries.len() && f.entries[i].row.kind == "text" { f.entries[i].editor.focus(true) }
+}
+
+fn Form.tab(mut f: Form, back: bool) {
+    let n = f.targets.len()
+    if n == 0u64 { return }
+    let j = if back { 0u64 } else { n - 1u64 }
+    for i in 0..n { if f.focus == f.targets[i].id { j = i; break } }
+    for _ in 0..n {
+        j = if back { if j == 0u64 { n - 1u64 } else { j - 1u64 } } else { (j + 1u64) % n }
+        let t = f.targets[j]
+        if t.disabled || (t.role == "radio" && !t.selected) { continue }
+        let id = t.id.clone()
+        f.move_focus(id)
+        return
+    }
+}
+
+fn Form.cancel(mut f: Form) {
+    if f.target(f.held) is .Some(t) {
+        let i = f.index(t.field)
+        if i < f.entries.len() { let _ = f.entries[i].kit.handle(.Cancel) }
+    }
+    f.held = ""
+}
+
+priv fn Form.flip(mut f: Form, nav: bool, next: bool) -> str {
+    let pos = if nav { f.nav_page } else { f.page }
+    let pages = if nav { f.nav_pages } else { f.pages }
+    if (next && pos + 1u64 >= pages) || (!next && pos == 0u64) { return "" }
+    let n = if next { pos + 1u64 } else { pos - 1u64 }
+    if nav { f.nav_page = n; f.reveal_section = false } else { f.page = n }
+    f.move_focus("")
+    f.message = "Page ${n + 1u64} of ${pages}"
+    "page"
+}
+
+fn Form.activate(mut f: Form, id: str) -> str {
+    if id == ":search" { f.move_focus(":search"); return "focus" }
+    if id == ":show-all" { f.clear_search(); f.move_focus(""); return "search" }
+    if id == ":clear" { f.clear_search(); f.move_focus(":search"); return "focus" }
+    if id == ":nav" {
+        f.move_focus("")
+        f.list = !f.list
+        f.search.dismiss()
+        f.page = 0u64
+        return "sections"
+    }
+    if id == ":next" || id == ":prev" { return f.flip(false, id == ":next") }
+    if id == ":later" || id == ":earlier" { return f.flip(true, id == ":later") }
+    if id == ":apply" { f.move_focus(""); return f.commit() }
+    if id == ":reset" { return f.reset() }
+    if id == ":undo" { return f.undo() }
+    if id == ":dismiss" { f.notice = ""; return "dismiss" }
+    if id == ":style" { f.move_focus(""); return "style" }
+    if id.starts_with(":section:") {
+        for i in 0..f.sections.len() {
+            if id == ":section:${f.sections[i].id}" {
+                f.move_focus("")
+                f.selected = i
+                f.reveal_section = true
+                f.clear_search()
+                f.message = f.sections[i].title.clone()
+                return "section"
+            }
+        }
+        return ""
+    }
+    let .Some(t) = f.target(id) else { return "" }
+    let i = f.index(t.field)
+    if i == f.entries.len() { return "" }
+    let a = f.entries[i].row
+    if a.kind == "text" { f.move_focus(id); return "focus" }
+    if a.kind == "stepper" {
+        return f.step(i, a.value + if id.ends_with(":plus") { 1.0 } else { -1.0 })
+    }
+    f.update(i, .Activate(id.clone()))
+}
+
+fn Form.adjust(mut f: Form, id: str, delta: i32) -> str {
+    let .Some(t) = f.target(id) else { return "" }
+    let i = f.index(t.field)
+    if i == f.entries.len() { return "" }
+    let r = f.entries[i].row
+    if r.kind == "stepper" { return f.step(i, r.value + delta.to_f32()) }
+    let change = f.update(i, .Adjust(id.clone(), delta))
+    if t.role == "radio" && f.focus == id {
+        f.focus = "${t.field}:${f.entries[i].number().to_u32()}"
+    }
+    change
+}
+
+fn Form.key(mut f: Form, key: str) -> str {
+    match key {
+        "apply" | "reset" | "undo" | "search" | "style" => return f.activate(":${key}"),
+        "escape" => {
+            if f.search.model.value != "" { f.clear_search(); f.move_focus(""); return "search" }
+            if f.list { f.list = false }
+            else if f.notice != "" { f.notice = "" }
+            f.move_focus("")
+            return ""
+        },
+        "tab" | "backtab" => { f.tab(key == "backtab"); return "focus" },
+        "pageup" | "pagedown" => return f.flip(f.list, key == "pagedown"),
+        _ => (),
+    }
+    if f.text_field(f.focus) {
+        if key == "enter" {
+            if f.focus == ":search" {
+                for item in f.targets.view_of() {
+                    if item.field != "" && item.id != ":search" && !item.disabled && (item.role != "radio" || item.selected) {
+                        let id = item.id.clone()
+                        f.move_focus(id)
+                        return "focus"
+                    }
+                }
+                f.move_focus("")
+                return ""
+            }
+            return f.activate(":apply")
+        }
+        return ""
+    }
+    let .Some(t) = f.target(f.focus) else { f.tab(false); return "focus" }
+    if key == "enter" || key == "space" { return f.activate(t.id) }
+    let i = f.index(t.field)
+    if key == "home" || key == "end" {
+        if i == f.entries.len() { return "" }
+        let r = f.entries[i].row
+        if r.kind == "stepper" { return f.step(i, if key == "home" { r.min } else { r.max }) }
+        if r.kind == "slider" { return f.update(i, .Set(t.id.clone(), if key == "home" { r.min } else { r.max })) }
+        if r.kind == "segments" {
+            let id = "${r.id}:${if key == "home" { 0u64 } else { r.choices.len() - 1u64 }}"
+            f.focus = id.clone()
+            return f.activate(id)
+        }
+        return ""
+    }
+    if key != "left" && key != "right" && key != "up" && key != "down" { return "" }
+    if i < f.entries.len() {
+        let forward = key == "right" || key == (if t.role == "radio" { "down" } else { "up" })
+        return f.adjust(t.id, if forward { 1i32 } else { -1i32 })
+    }
+    f.tab(key == "up" || key == "left")
+    "focus"
+}
+
+fn Form.pointer(mut f: Form, phase: glasscontrols.Phase, p: contextmenu.Point, time: f64) -> str {
+    if !p.valid() || !std.f64.is_finite(time) { f.cancel(); return "" }
+    if phase is .Hover { f.hover = f.hit(p); return "" }
+    if phase is .Down {
+        f.cancel()
+        f.held = f.hit(p)
+        if !f.text_field(f.held) { f.move_focus("") }
+    }
+    let .Some(t) = f.target(f.held) else { return "" }
+    if phase is .Up { f.held = "" }
+    let i = f.index(t.field)
+    if i < f.entries.len() && f.entries[i].row.is_kit() {
+        let shift = f.entries[i].shift
+        let local = contextmenu.Point { x: p.x - shift.x, y: p.y - shift.y }
+        return f.update(i, .Pointer(phase, local, time))
+    }
+    if phase is .Up && t.box.contains(p) { return f.activate(t.id) }
+    ""
+}
+
+/// Return a semantic action. Hosts keep IME composition outside the model
+/// and send the complete committed string on Edit.
+pub fn Form.handle(mut f: Form, e: Event) -> str {
+    if f.sections.len() == 0u64 { return "" }
+    if e is .Pointer(phase, p, time) { return f.pointer(phase, p, time) }
+    if e is .Focus(id) {
+        if id == "" || f.target(id) is .Some(_) { f.move_focus(id) }
+        return ""
+    }
+    if e is .Blur(id) { if f.focus == id { f.move_focus("") }; return "" }
+    f.cancel()
+    match e {
+        .Activate(id) => f.activate(id),
+        .Adjust(id, delta) => f.adjust(id, delta),
+        .Set(id, n) => {
+            let i = f.index(id)
+            if i == f.entries.len() || f.entries[i].row.disabled || !std.f32.is_finite(n) { return "" }
+            if f.entries[i].row.kind == "stepper" { return f.step(i, n) }
+            if f.entries[i].row.is_kit() {
+                let prior = f.entries[i].number()
+                let before = f.draft()
+                f.entries[i].kit.set(id, n)
+                if prior == f.entries[i].number() { return "" }
+                f.remember(move before)
+                f.check_order(false)
+                return "edit"
+            }
+            ""
+        },
+        .Key(key) => f.key(key),
+        .Edit(id, text) => f.edit(id, text),
+        .Suspend => { f.hover = ""; f.move_focus(""); "" },
+        _ => "",
+    }
+}
