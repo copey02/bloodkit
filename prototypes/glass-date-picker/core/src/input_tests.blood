@@ -1,0 +1,226 @@
+namespace solsticekit
+
+priv fn demo() -> Picker {
+    let p = sample("2027-01-01")
+    let _ = p.frame(contextmenu.View { width: 935.0, height: 783.0 })
+    p
+}
+
+priv fn press(mut p: Picker, name: str) { assert(p.handle(.Activate(name.clone())) != "") }
+
+priv fn at(p: Picker, name: str) -> contextmenu.Point {
+    let .Some(t) = p.target(name) else { assert(false); return contextmenu.Point {} }
+    contextmenu.Point { x: t.box.x + t.box.w * 0.5, y: t.box.y + t.box.h * 0.5 }
+}
+
+test "apply publishes the draft and escape restores both dates and times" {
+    let p = demo()
+    press(mut p, "today")
+    press(mut p, "end")
+    let _ = p.handle(.Adjust("minute", 2i32))
+    press(mut p, "apply")
+    assert(p.saved.end == "2027-01-01" && p.saved.end_time == 1127i32 && !p.calendar.opened)
+    press(mut p, "open")
+    press(mut p, "tomorrow")
+    press(mut p, "am")
+    assert(p.handle(.Key("escape")) == "cancel")
+    assert(!p.calendar.opened && p.draft() == p.saved && p.saved.start_time == 1050i32)
+}
+
+test "ink follows each moving endpoint and reduced motion lands immediately" {
+    let p = demo()
+    let v = p.view
+    let _ = p.frame(v, 0.0, true)
+    assert(p.trail.under_cap(8u32, 52.0, 46.0))
+    press(mut p, "day:2027-01-21")
+    let f = p.frame(v, 0.0)
+    assert(f.moving && p.trail.under_cap(8u32, 52.0, 46.0))
+    assert(!p.trail.under_cap(24u32, 52.0, 46.0))
+    let g = p.frame(v, 0.0, true)
+    assert(!g.moving && p.trail.under_cap(24u32, 52.0, 46.0))
+}
+
+test "a pending range cannot apply even through a shortcut" {
+    let p = demo()
+    press(mut p, "day:2027-01-12")
+    assert(p.calendar.pending() && !p.can_apply() && p.target("apply") is .None)
+    assert(p.handle(.Key("apply")) == "")
+    press(mut p, "next")
+    press(mut p, "day:2027-02-18")
+    assert(p.can_apply() && p.draft().end == "2027-02-18")
+    press(mut p, "apply")
+    assert(p.saved.start == "2027-01-12" && p.saved.end == "2027-02-18")
+}
+
+test "clear is reversible until applied and can save an empty span" {
+    let p = demo()
+    press(mut p, "clear")
+    assert(p.target("clear") is .None && p.calendar.draft.length() == 0i32)
+    let _ = p.handle(.Key("escape"))
+    press(mut p, "open")
+    assert(p.calendar.draft.length() == 5i32)
+    press(mut p, "clear")
+    press(mut p, "apply")
+    assert(p.saved.start == "" && p.saved.end == "" && p.target("open") is .Some(_))
+}
+
+test "a reverse drag previews both weeks and activates once" {
+    let p = demo()
+    let start = at(p, "day:2027-01-13")
+    let end = at(p, "day:2027-01-07")
+    let _ = p.handle(.Pointer(.Down, start, 0.0))
+    let _ = p.handle(.Pointer(.Move, end, 0.17))
+    assert(p.calendar.shown().length() == 7i32 && p.calendar.draft.length() == 5i32)
+    assert(p.handle(.Pointer(.Up, end, 0.23)) == "date")
+    assert(p.draft().start == "2027-01-07" && p.draft().end == "2027-01-13")
+    assert(p.handle(.Pointer(.Up, end, 0.24)) == "")
+}
+
+test "a resize cancels an in-flight wheel drag without saving it" {
+    let p = demo()
+    let draft = p.draft()
+    let start = at(p, "minute")
+    let end = contextmenu.Point { x: start.x, y: start.y - 100.0 }
+    let _ = p.handle(.Pointer(.Down, start, 0.0))
+    let _ = p.handle(.Pointer(.Move, end, 0.3))
+    assert(p.start_time == draft.start_time + 2i32)
+    let _ = p.frame(contextmenu.View { width: 375.0, height: 740.0, touch: true })
+    assert(p.handle(.Pointer(.Up, end, 0.32)) == "" && p.draft() == draft)
+}
+
+test "swiping a single date moves the month without changing the selection" {
+    let p = demo()
+    let _ = p.frame(contextmenu.View { width: 375.0, height: 740.0, touch: true })
+    press(mut p, "single")
+    let a = at(p, "day:2027-01-09")
+    let b = at(p, "day:2027-01-06")
+    let _ = p.handle(.Pointer(.Down, a, 0.0))
+    assert(p.handle(.Pointer(.Up, b, 0.3)) == "page")
+    assert(p.take_announcement() == "February 2027")
+    assert(p.page_title() == "February 2027" && p.draft().start == "2027-01-05" && p.draft().end == "")
+}
+
+test "the preset switches a single picker to a range without saving" {
+    let p = demo()
+    press(mut p, "single")
+    press(mut p, "tomorrow")
+    assert(p.draft().start == "2027-01-02" && !p.range())
+    press(mut p, "week")
+    assert(p.draft().start == "2027-01-04" && p.draft().end == "2027-01-10" && p.range())
+    assert(p.saved.start == "2027-01-05")
+}
+
+test "entering digits hours and AM or PM edits the active endpoint only" {
+    let p = demo()
+    press(mut p, "end")
+    let _ = p.handle(.Focus("hour"))
+    for key in ["1", "2", "right", "0", "7"] { let _ = p.handle(.Key(key.clone())) }
+    assert(p.end_time == 727i32)
+    press(mut p, "am")
+    assert(p.end_time == 7i32 && p.start_time == 1050i32)
+    press(mut p, "minute")
+    press(mut p, "minute:35")
+    assert(p.end_time == 35i32 && p.editor == "")
+}
+
+test "time grid offers twelve positions and keeps the nearest minute shortcut" {
+    let p = demo()
+    let _ = p.handle(.Set("minute", 59.0))
+    let _ = p.handle(.Focus("minute"))
+    let _ = p.handle(.Key("enter"))
+    assert(p.focus == "minute:55")
+    let _ = p.handle(.Key("up"))
+    assert(p.focus == "minute:40" && p.roving() == p.focus)
+    let _ = p.handle(.Key("space"))
+    assert(p.focus == "minute" && p.start_time == 1060i32)
+}
+
+test "announcement names the date and the committed endpoints" {
+    let p = demo()
+    press(mut p, "day:2027-01-17")
+    assert(p.take_announcement().contains("Choose an end date") && p.take_announcement() == "")
+    press(mut p, "day:2027-01-12")
+    press(mut p, "apply")
+    let message = p.take_announcement()
+    assert(message == "Applied. Jan 12, 2027, 5:30 PM to Jan 17, 2027, 6:45 PM")
+    assert(p.summary().contains("Tuesday, January 12") && p.summary().contains("Sunday, January 17"))
+}
+
+test "a spoken preset keeps both dates and times across New Year" {
+    let p = sample("2028-12-30")
+    let _ = p.frame(contextmenu.View { width: 700.0, height: 540.0 })
+    p.start_time = 719i32
+    p.end_time = 1439i32
+    press(mut p, "week")
+    assert(p.take_announcement() == "Next Week. Jan 1, 2029, 11:59 AM to Jan 7, 2029, 11:59 PM")
+    p.calendar.today = datepick.parse("2022-12-30")
+    press(mut p, "weekend")
+    let words = p.take_announcement()
+    assert(words == "This Weekend. Dec 31, 2022, 11:59 AM to Jan 1, 2023, 11:59 PM")
+    assert(words.len() <= 64u64)
+}
+
+test "a year change can be discarded without leaving the picker" {
+    let p = demo()
+    press(mut p, "months")
+    press(mut p, "next")
+    assert(p.page_title() == "2028")
+    let _ = p.handle(.Key("escape"))
+    assert(p.calendar.opened && p.page_title() == "January 2027")
+    press(mut p, "months")
+    press(mut p, "next")
+    press(mut p, "month:2028-02-01")
+    press(mut p, "day:2028-02-29")
+    assert(p.draft().start == "2028-02-29")
+}
+
+test "external focus starts arrow navigation at the requested day or month" {
+    let p = demo()
+    let _ = p.handle(.Focus("day:2027-01-04"))
+    let _ = p.handle(.Key("right"))
+    assert(p.focus == "day:2027-01-05")
+    press(mut p, "months")
+    let _ = p.handle(.Focus("month:2027-09-01"))
+    let _ = p.handle(.Key("down"))
+    assert(p.focus == "month:2027-12-01")
+}
+
+test "arrows and page changes can precede presentation" {
+    let p = demo()
+    let _ = p.handle(.Key("pageup"))
+    assert(p.focus == "day:2026-12-05")
+    for key in ["home", "enter", "right", "right", "space"] { let _ = p.handle(.Key(key.clone())) }
+    assert(p.draft().start == "2026-11-30" && p.draft().end == "2026-12-02")
+}
+
+test "rotating from a compact wheel retains the endpoint and time" {
+    let p = demo()
+    let _ = p.frame(contextmenu.View { width: 320.0, height: 556.0 })
+    assert(p.target("minute") is .None)
+    press(mut p, "end")
+    let _ = p.handle(.Adjust("minute", -1i32))
+    let _ = p.frame(contextmenu.View { width: 720.0, height: 344.0 })
+    assert(p.target("minute") is .Some(_) && !p.clock_page && p.time() == 1124i32)
+}
+
+test "the small pane navigates by week and preserves calendar IDs" {
+    let p = demo()
+    let _ = p.frame(contextmenu.View { width: 199.0, height: 678.0 })
+    press(mut p, "next")
+    press(mut p, "day:2027-01-11")
+    press(mut p, "prev")
+    press(mut p, "day:2027-01-06")
+    assert(p.draft().start == "2027-01-06" && p.draft().end == "2027-01-11")
+}
+
+test "keyboard reaches the calendar in one stop and activation follows focus" {
+    let p = demo()
+    let _ = p.handle(.Focus("next"))
+    let _ = p.handle(.Key("tab"))
+    assert(p.focus == "day:2027-01-05")
+    let _ = p.handle(.Key("right"))
+    let _ = p.handle(.Key("enter"))
+    assert(p.draft().start == "2027-01-06" && p.calendar.pending())
+    let _ = p.handle(.Key("tab"))
+    assert(p.focus == "start")
+}

@@ -1,0 +1,93 @@
+namespace solstice
+
+pub struct Data { pub media: str = "" }
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { media: std.path.join(root, "media") }
+}
+
+pub struct Win {
+    pub picker: solsticekit.Picker = solsticekit.Picker.new(0i32)
+    pub style: solsticekit.Style = solsticekit.Style {}
+    pub saved: solsticekit.Style = solsticekit.Style {}
+    pub settings: bool = false
+    pub color: bloodkit.Color = bloodkit.Color.hex(0xFFCF92u32, 1.0)
+    pub initialized: bool = false
+    pub time: f64 = -1.0
+    pub moving: bool = false
+    pub scene: str = ""
+}
+
+pub enum Msg { Input(glasscontrols.Event), Events(Vec<glasscontrols.Event>, bool), Close, Discard, Reset, Copy }
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    Win { settings: scene == "settings", scene: move scene }
+}
+
+fn Win.prepare(mut w: Win, today: i32) {
+    if w.initialized {
+        w.picker.calendar.today = today
+        return
+    }
+    w.initialized = true
+    let model = solsticekit.Model.demo(today)
+    if w.scene == "closed" { model.opened = false }
+    if w.scene == "single" { model.value.range = false; model.value.end = "" }
+    let _ = w.picker.replace(model)
+    if w.scene == "months" { let _ = w.picker.calendar.act(.ToggleMonths, true) }
+    if w.scene == "minutes" { w.picker.editor = "minute" }
+    if w.scene == "pending" { let _ = w.picker.calendar.act(.Choose(today)) }
+}
+
+fn Win.present(mut w: Win, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
+    let dt = if w.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    // A sleeping window starts a fresh animation from the visible state.
+    if !w.moving { dt = std.num.min(dt, 16.7) }
+    w.time = now
+    w.picker.configure(w.style)
+    let f = w.picker.frame(v, dt, reduced)
+    w.moving = f.moving
+    f
+}
+
+priv fn Win.receive(mut win: Win, event: glasscontrols.Event, mut fx: bloodkit.Effects<Msg>) {
+    if win.settings { return }
+    let action = win.picker.handle(event)
+    let message = win.picker.take_announcement()
+    if action == "style" {
+        win.saved = win.style
+        win.settings = true
+        return
+    }
+    if message != "" { fx.announce(message) }
+    if action == "date" || action == "preset" || action == "time" || action == "apply" {
+        fx.haptic(bloodkit.HAPTIC_ALIGNMENT)
+    }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = data
+    match msg {
+        .Input(event) => win.receive(event, mut fx),
+        .Events(events, resized) => {
+            for event in events.view_of() {
+                if resized && event is .Pointer(_, _, _) { continue }
+                win.receive(event, mut fx)
+            }
+        },
+        .Close => win.settings = false,
+        .Discard => {
+            win.style = win.saved
+            win.color = bloodkit.Color.hex(win.saved.accent, 1.0)
+            win.settings = false
+        },
+        .Reset => {
+            win.style = solsticekit.Style {}
+            win.color = bloodkit.Color.hex(win.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.style.literal()); fx.announce("Blood style copied") },
+    }
+}

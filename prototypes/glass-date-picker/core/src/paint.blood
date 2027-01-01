@@ -1,0 +1,136 @@
+namespace solsticekit
+
+/// Paint and accessibility come from the same geometry. The plate, cells
+/// and range bands are sampled lenses in Glint's Metal and WebGPU passes.
+struct Paint {
+    f: glasscontrols.Frame = glasscontrols.Frame {}
+    l: Layout
+    hover: str
+    accent: u32
+    dark: u32
+    z: f32
+}
+
+fn Paint.lens(mut p: Paint, id: str, b: contextmenu.Box, radius: f32, plate: bool = false, lift: f32 = 0.0) {
+    if b.w <= 0.0 || b.h <= 0.0 { return }
+    p.f.lenses.push(glasscontrols.Lens { id: id.clone(), kind: if plate { "plate" } else { "cell" },
+        box: b, radius: std.num.min(radius, std.num.min(b.w, b.h) * 0.5), lift })
+}
+
+fn Paint.fill(mut p: Paint, b: contextmenu.Box, r: f32, color: u32, alpha: f32) {
+    if alpha <= 0.0 || b.w <= 0.0 || b.h <= 0.0 { return }
+    p.f.ink.push(glasscontrols.Ink { kind: "fill", box: b, size: std.num.min(r, std.num.min(b.w, b.h) * 0.5), color, alpha })
+}
+
+fn Paint.label(mut p: Paint, text: str, b: contextmenu.Box, size: f32, weight: u32 = 550u32,
+    alpha: f32 = 1.0, color: u32 = 0xFFFFFFu32, align: str = "center") {
+    if text == "" || b.w <= 0.0 || alpha <= 0.0 { return }
+    p.f.ink.push(glasscontrols.Ink { kind: "text", box: b, text: text.clone(), size, weight, alpha, color, align: align.clone() })
+}
+
+fn Paint.icon(mut p: Paint, name: str, b: contextmenu.Box, size: f32, alpha: f32 = 1.0, color: u32 = 0xFFFFFFu32) {
+    p.f.ink.push(glasscontrols.Ink { kind: "icon", box: center(b, size, size), text: name.clone(),
+        size, weight: 570u32, color, alpha })
+}
+
+fn Paint.target(mut p: Paint, move t: glasscontrols.Target) {
+    if !t.disabled && (p.f.pressed == t.id || p.hover == t.id) {
+        let a = if p.f.pressed == t.id { 0.17f32 } else { 0.095f32 }
+        p.fill(inset(t.box, 2.5, 2.5), 20.0, 0xFFFFFFu32, a)
+    }
+    p.f.targets.push(move t)
+}
+
+@derive(Copy)
+struct Mark { selected: bool = false, disabled: bool = false }
+
+fn Paint.button_target(mut p: Paint, id: str, b: contextmenu.Box, label: str, mark: Mark = Mark {},
+    field: str = "", index: u32 = 0u32) {
+    p.target(glasscontrols.Target { id: id.clone(), field: field.clone(),
+        role: if field != "" { "toggle" } else { "button" }, box: b, label: label.clone(),
+        selected: mark.selected, disabled: mark.disabled, index: index.to_u64(), option: if field == "day" { p.l.week } else { 0u32 } })
+}
+
+fn Paint.ring(mut p: Paint) {
+    if p.f.focus == "" { return }
+    for t in p.f.targets.view_of() {
+        if t.id == p.f.focus && !t.disabled {
+            p.f.ink.push(glasscontrols.Ink { kind: "focus", box: inset(t.box, 1.6, 1.6), size: 18.0 })
+            return
+        }
+    }
+}
+
+fn preset_id(i: u32) -> str {
+    match i { 0u32 => "today", 1u32 => "tomorrow", 2u32 => "weekend", _ => "week" }
+}
+
+fn Paint.shortcuts(mut p: Paint, state: Picker, sheet: bool) {
+    let b = if sheet { center(p.l.grid, p.l.grid.w - 18.0, 136.0) } else { p.l.presets }
+    if b.w == 0.0 { return }
+    let tight = b.w < 360.0
+    let gap = if tight { 4.0f32 } else { 7.0f32 }
+    let x = b.x
+    for i in 0..4u32 {
+        let id = preset_id(i)
+        let name = quick_label(id)
+        let s = quick(state.calendar.today, id, state.style.monday)
+        let disabled = !state.calendar.enabled(s.start) || !state.calendar.enabled(s.end)
+        let selected = state.calendar.draft == s
+        let fraction = match i { 0u32 => 0.18f32, 1u32 => 0.254f32, 2u32 => 0.31f32, _ => 0.256f32 }
+        let w = (b.w - 3.0 * gap) * fraction
+        let r = if sheet && p.l.grid.w < 298.0 { cell(p.l.grid, i, 1u32, 4u32) }
+            else if sheet { inset(cell(b, i, 2u32, 2u32), 4.0, 6.0) } else { box(x, b.y, w, b.h) }
+        x += w + gap
+        p.button_target(id, r, name, Mark { selected, disabled }, "preset")
+        let label = if tight && !sheet && i == 2u32 { "Weekend" } else if tight && !sheet && i == 3u32 { "Next wk" } else { name.clone() }
+        let lens = inset(r, 0.0, if sheet { 3.0f32 } else { 2.0f32 })
+        p.lens(id, lens, 28.0, true, if p.f.pressed == id { 1.0 } else { 0.0 })
+        if selected { p.fill(lens, 28.0, p.accent, 0.94) }
+        let size = if sheet { std.num.min(15.0f32 * p.z, r.w / 7.8) } else { std.num.min(14.0f32 * p.z, b.w / 25.8) }
+        p.label(label, r, size, 590u32, if disabled { 0.46 } else { 1.0 }, if selected { p.dark } else { 0xFFFFFFu32 })
+    }
+}
+
+fn Paint.mode(mut p: Paint, range: bool) {
+    let b = p.l.tools
+    let gear = box(b.right() - 44.0, b.y, 44.0, b.h)
+    let modes = box(b.x, b.y, b.w - 49.0, b.h)
+    p.fill(inset(modes, 0.0, 2.0), 22.0, 0x021326u32, 0.30)
+    for i in 0..2u32 {
+        let yes = i == 1u32
+        let on = yes == range
+        let r = part(modes, i, 2u32)
+        let id = if yes { "range" } else { "single" }
+        p.button_target(id, r, if yes { "Date range" } else { "Single date" }, Mark { selected: on }, "mode")
+        if on { p.lens("mode", inset(r, 2.0, 4.0), 20.0); p.fill(inset(r, 2.0, 4.0), 20.0, 0xFFFFFFu32, 0.16) }
+        p.label(if yes { "Range" } else { "Date" }, r, std.num.min(15.0f32 * p.z, r.w / 4.1), 610u32)
+    }
+    p.button_target("style", gear, "Customize glass")
+    p.icon("slider.horizontal.3", gear, 20.0)
+}
+
+fn Paint.actions(mut p: Paint, state: Picker) {
+    let b = p.l.footer
+    let more = p.l.more
+    let end = state.editor != "" || state.calendar.months || (state.clock_page && p.l.compact)
+    let offset = if more { 44.0f32 } else { 0.0f32 }
+    if more {
+        let b0 = box(b.x, b.y, 44.0, b.h)
+        p.button_target("quick", b0, "Quick dates", Mark { selected: state.editor == "quick" }, "shortcuts")
+        p.icon("bolt", b0, 18.0)
+    }
+    let left = box(b.x + offset, b.y, (b.w - offset) * 0.425, b.h)
+    let right = box(left.right(), b.y, b.right() - left.right(), b.h)
+    let enabled = state.can_apply() || end
+    let clear = state.calendar.draft.start != datepick.NONE
+    p.button_target("clear", left, "Clear selection", Mark { disabled: !clear })
+    p.label("Clear", left, std.num.min(15.0f32 * p.z, left.w / 3.2), 540u32, if clear { 1.0 } else { 0.47 })
+    let id = if end { "back" } else { "apply" }
+    let label = if end { "Done" } else { "Apply" }
+    p.button_target(id, right, label, Mark { disabled: !enabled })
+    let rect = inset(right, if p.f.pressed == id { 3.0f32 } else { 0.0f32 }, if p.f.pressed == id { 3.0f32 } else { 1.0f32 })
+    p.fill(rect, 23.0, if enabled { p.accent } else { 0xFFFFFFu32 }, if enabled { 1.0 } else { 0.16 })
+    p.label(label, right, std.num.min(16.0f32 * p.z, right.w / 3.9), 650u32,
+        if enabled { 1.0 } else { 0.69 }, if enabled { p.dark } else { 0xFFFFFFu32 })
+}

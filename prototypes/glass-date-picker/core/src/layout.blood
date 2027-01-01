@@ -1,0 +1,175 @@
+namespace solsticekit
+
+pub fn box(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box { contextmenu.Box { x, y, w, h } }
+
+fn inset(b: contextmenu.Box, x: f32, y: f32) -> contextmenu.Box {
+    box(b.x + x, b.y + y, b.w - x * 2.0, b.h - y * 2.0)
+}
+
+fn center(b: contextmenu.Box, w: f32, h: f32) -> contextmenu.Box {
+    box(b.x + (b.w - w) * 0.5, b.y + (b.h - h) * 0.5, w, h)
+}
+
+fn part(b: contextmenu.Box, i: u32, n: u32, gap: f32 = 0.0) -> contextmenu.Box {
+    let step = (b.w + gap) / n.to_f32()
+    box(b.x + step * i.to_f32(), b.y, step - gap, b.h)
+}
+
+fn cell(b: contextmenu.Box, i: u32, cols: u32, rows: u32) -> contextmenu.Box {
+    let col = part(b, i % cols, cols)
+    let height = b.h / rows.to_f32()
+    box(col.x, b.y + (i / cols).to_f32() * height, col.w, height)
+}
+
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub body: contextmenu.Box = contextmenu.Box {}
+    pub other: contextmenu.Box = contextmenu.Box {}
+    pub head: contextmenu.Box = contextmenu.Box {}
+    pub weekdays: contextmenu.Box = contextmenu.Box {}
+    pub grid: contextmenu.Box = contextmenu.Box {}
+    pub tools: contextmenu.Box = contextmenu.Box {}
+    pub stamp: contextmenu.Box = contextmenu.Box {}
+    pub wheel: contextmenu.Box = contextmenu.Box {}
+    pub footer: contextmenu.Box = contextmenu.Box {}
+    pub presets: contextmenu.Box = contextmenu.Box {}
+    pub seam: contextmenu.Box = contextmenu.Box {}
+    pub scale: f32 = 1.0
+    pub wide: bool = false
+    pub split: bool = false
+    pub compact: bool = false
+    pub more: bool = false
+    pub week: u32 = 0u32
+}
+
+fn Layout.days(mut l: Layout, area: contextmenu.Box) {
+    let full = area.h >= 328.0
+    let extra = std.num.max(0.0f32, area.h - if full { 330.0f32 } else { 286.0f32 })
+    let pad = cap((area.w - 308.0) * 0.40, 0.0, 16.0)
+    let inner = inset(area, pad, 0.0)
+    let y = inner.y + std.num.min(13.0f32, extra * 0.19)
+    if full { l.head = box(inner.x, y, inner.w, 44.0) }
+    let rest = if full { 44.0f32 } else { 0.0f32 }
+    let h = cap(area.h - rest - 264.0, 18.0, 22.0) + std.num.min(9.0f32, extra * 0.14)
+    l.weekdays = box(inner.x, y + rest, inner.w, h)
+    l.grid = box(inner.x, l.weekdays.bottom(), inner.w,
+        std.num.max(264.0f32, area.bottom() - l.weekdays.bottom() - std.num.min(16.0f32, extra * 0.22)))
+}
+
+fn Layout.time_panel(mut l: Layout, area: contextmenu.Box) {
+    let pad = cap((area.w - 184.0) * 0.24, 5.0, 17.0)
+    let inner = inset(area, pad, cap((area.h - 264.0) * 0.12, 2.0, 16.0))
+    let row = box(inner.x, inner.y, inner.w, 44.0)
+    l.tools = row
+    let top = row.bottom()
+    if l.head.w == 0.0 {
+        l.head = box(inner.x, top, inner.w, 44.0)
+        top += 44.0
+    }
+    l.footer = box(inner.x, inner.bottom() - 44.0, inner.w, 44.0)
+    let room = l.footer.y - top
+    let gap = cap((room - 155.0) * 0.16, 1.0, 18.0)
+    let stamp = cap(room * 0.28, 44.0, 72.0)
+    l.stamp = box(inner.x, top + gap, inner.w, stamp)
+    let rest = l.footer.y - l.stamp.bottom() - gap * 2.0
+    let wheel_h = cap(rest, 88.0, 150.0)
+    l.wheel = box(inner.x, l.stamp.bottom() + (l.footer.y - l.stamp.bottom() - wheel_h) * 0.5, inner.w, wheel_h)
+}
+
+fn Layout.stack(mut l: Layout, area: contextmenu.Box) {
+    let pad = cap((area.w - 294.0) * 0.22, 7.0, 16.0)
+    let extra = area.h - 462.0
+    let inner = inset(area, pad, 0.0)
+    let margin = cap(extra * 0.23, 4.0, 13.0)
+    let gap = cap(extra * 0.095, 0.0, 10.0)
+    l.tools = box(inner.x, area.y + margin, inner.w, 44.0)
+    l.footer = box(inner.x, area.bottom() - margin - 44.0, inner.w, 44.0)
+    let remaining = l.footer.y - l.tools.bottom() - gap * 2.0
+    let stamp = cap(remaining - 335.0, 44.0, 58.0)
+    l.compact = remaining - stamp < 428.0
+    let wheel = if l.compact { 0.0f32 } else { cap(remaining - stamp - 348.0, 92.0, 135.0) }
+    let stamp_y = l.footer.y - gap - wheel - stamp
+    l.stamp = box(inner.x, stamp_y, inner.w, stamp)
+    if !l.compact { l.wheel = box(inner.x, l.stamp.bottom(), inner.w, wheel) }
+    let grid_top = l.tools.bottom() + gap
+    l.days(box(area.x, grid_top, area.w, stamp_y - grid_top))
+}
+
+fn Layout.separate(mut l: Layout, first: contextmenu.Box, second: contextmenu.Box, vertical: bool) -> bool {
+    if first.w < 310.0 || first.h < 332.0 || second.w < 206.0 || second.h < 270.0 { return false }
+    l.wide = true
+    l.split = true
+    let width = cap(first.w - 28.0, 310.0, 432.0)
+    let other_w = cap(second.w - 28.0, 206.0, 384.0)
+    let total = cap(second.h - 24.0, 268.0, 456.0)
+    l.more = total < 336.0 || other_w < 308.0
+    let extra = if l.more { 0.0f32 } else { 56.0f32 }
+    l.body = center(first, width, cap(first.h - 28.0, 330.0, 414.0))
+    let other = center(second, other_w, total)
+    l.other = box(other.x, other.y, other.w, total - extra)
+    if vertical {
+        l.body.x = first.right() - width - std.num.min(14.0f32, first.w - width)
+        l.other.x = second.x + std.num.min(14.0f32, second.w - other_w)
+    }
+    l.days(l.body)
+    l.time_panel(l.other)
+    if !l.more { l.presets = box(l.other.x, l.other.bottom() + 12.0, l.other.w, 44.0) }
+    true
+}
+
+/// Prefer a complete calendar opposite the time controls on a spanning
+/// display. If a narrow pane cannot fit a seven-column grid, use its peer.
+pub fn arrange(v: contextmenu.View) -> Layout {
+    let l = Layout { scale: cap(v.scale, 1.0, 1.55, 1.0) }
+    let w = cap(v.width, 0.0, 50000.0)
+    let h = cap(v.height, 0.0, 50000.0)
+    let a = box(0.0, 0.0, w, h)
+    let b = v.hinge
+    if b.w > 0.0 && b.h > 0.0 {
+        let vertical = b.h >= b.w
+        let left = if vertical { box(0.0, 0.0, b.x, h) } else { box(0.0, 0.0, w, b.y) }
+        let right = if vertical { box(b.right(), 0.0, w - b.right(), h) } else { box(0.0, b.bottom(), w, h - b.bottom()) }
+        if left.w > 0.0 && right.w > 0.0 && left.h > 0.0 && right.h > 0.0 {
+            if l.separate(left, right, vertical) { return l }
+            a = if left.w * left.h >= right.w * right.h { left } else { right }
+        }
+    }
+    l.wide = a.w >= 534.0 && (a.w >= a.h || a.h < 600.0)
+    let min_h = if l.wide { 286.0f32 } else { 482.0f32 }
+    if a.w < 308.0 || a.h < min_h {
+        // A narrow pane gets one week at a time. Keep dates at least
+        // 44 points even when there is no room for seven columns.
+        if a.w < 188.0 || a.h < 364.0 { return l }
+        l.wide = false
+        l.compact = true
+        l.more = true
+        let height = cap(a.h - 22.0, 364.0, 594.0)
+        l.body = center(a, cap(a.w - 10.0, 186.0, 352.0), height)
+        let frame = inset(l.body, 5.0, cap((height - 352.0) * 0.15, 3.0, 12.0))
+        let gap = cap((height - 358.0) * 0.055, 0.0, 5.0)
+        let stamp = cap(height - 360.0, 44.0, 60.0)
+        l.tools = box(frame.x, frame.y, frame.w, 44.0)
+        l.head = box(frame.x, l.tools.bottom() + gap, frame.w, 44.0)
+        l.footer = box(frame.x, frame.bottom() - 44.0, frame.w, 44.0)
+        l.stamp = box(frame.x, l.footer.y - gap - stamp, frame.w, stamp)
+        l.grid = box(frame.x, l.head.bottom(), frame.w, l.stamp.y - l.head.bottom())
+        l.week = if l.grid.h >= 308.0 { 1u32 } else { 2u32 }
+        return l
+    }
+    let width = if l.wide { cap(a.w - 36.0, 524.0, 686.0) } else { cap(a.w - 26.0, 308.0, 416.0) }
+    let max_h = if l.wide { 410.0f32 } else { 672.0f32 }
+    let available = std.num.min(a.h - 8.0, max_h + 66.0)
+    l.more = available < (if l.wide { 392.0f32 } else { 536.0f32 })
+    let ribbon = if l.more { 0.0f32 } else { cap((available - min_h) * 0.55, 52.0, 60.0) }
+    let main = cap(available - ribbon, min_h, max_h)
+    let full = center(a, width, main + ribbon)
+    l.body = box(full.x, full.y, width, main)
+    if !l.more { l.presets = center(box(full.x, full.bottom() - 44.0, width, 44.0), std.num.min(454.0f32, width), 44.0) }
+    if l.wide {
+        let cal = cap(width * 0.59, 318.0, 402.0)
+        l.days(box(full.x, full.y, cal, main))
+        l.seam = box(full.x + cal, full.y + 21.0, 1.0, main - 42.0)
+        l.time_panel(box(full.x + cal, full.y, width - cal, main))
+    } else { l.stack(l.body) }
+    l
+}
