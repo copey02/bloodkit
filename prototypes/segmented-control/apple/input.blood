@@ -1,0 +1,48 @@
+@derive(Eq)
+pub struct PrismRail {
+    pub items: Vec<clearsegs.Item>
+    pub frame: clearsegs.Frame
+    pub style: clearsegs.Style
+    pub appearance: u64
+}
+
+/// Each item has its own permanent accessibility target. Drag events retain
+/// the original target, including raw coordinates outside that rectangle.
+pub fn CanvasScope.clear_segments<Msg>(mut cv: CanvasScope<Msg>, id: str, control: clearsegs.Control,
+    move frame: clearsegs.Frame, touch: bool, appearance: u64, blocked: bool, emit: (segments.Event) -> Msg from { emit }) {
+    let body = frame.layout.body
+    let items = Vec.new<clearsegs.Item>()
+    let keys = Vec.new<str>()
+    let slots = Vec.new<contextmenu.Box>()
+    for item in control.items() {
+        let index = items.len().to_u32()
+        items.push(item.clone())
+        if blocked || body.w <= 0.0 { continue }
+        let hit = frame.layout.hit(index)
+        let key = ui_canvas_drag_region(mut cv, "${id}-${index}", body.x + hit.x, body.y + hit.y,
+            hit.w, hit.h, item.accessible(), CanvasDragOptions.new())
+        let j = cv.regions.len() - 1u64
+        cv.regions[j].segment = true
+        cv.regions[j].chosen = frame.active && frame.choice == index
+        cv.regions[j].locked = item.disabled
+        if !cv.consumed && cv.clicked_id == key && !item.disabled { cv.emitted.push(emit(.Select(index))) }
+        keys.push(move key)
+        slots.push(hit)
+    }
+    // Keep delivery order even when a poll contains the end of one gesture
+    // and the start of another on a different item.
+    for i in 0..cv.drags.len() {
+        for j in 0..keys.len() {
+            if !ui_canvas_drag_is(cv, i, keys[j]) { continue }
+            let d = ui_canvas_drag_at(cv, i)
+            let hit = slots[j]
+            let p = segments.Point { x: hit.x + d.raw_x * hit.w, y: hit.y + d.raw_y * hit.h, touch }
+            let event: segments.Event = match d.phase {
+                .Began => .Down(p), .Changed => .Move(p), .Ended => .Up(p), .Cancelled => .Cancel,
+            }
+            cv.emitted.push(emit(event))
+            break
+        }
+    }
+    cv.prisms.push(PrismRail { items: move items, frame: move frame, style: control.style, appearance })
+}

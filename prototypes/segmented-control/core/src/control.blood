@@ -1,0 +1,149 @@
+namespace clearsegs
+
+/// Selection and springs belong to the control. An item is identified by
+/// its index, so duplicate titles and icon-only choices work identically.
+pub struct Control {
+    pub style: Style = Style {}
+    pub mode: segments.Format = .Both
+    pub revision: u64 = 0u64
+    items: Vec<Item>
+    state: segments.State
+    motion: segments.Motion = segments.Motion {}
+    layout: Layout = Layout {}
+    active: bool = false
+}
+
+pub fn Control.new(move items: Vec<Item>, choice: u32 = 0u32) -> Control {
+    let s = Control { items: move items, state: segments.State.new(0u32, 0u32) }
+    s.reset(choice)
+    s
+}
+
+pub fn Control.items(s: Control) -> [Item] { s.items.view_of() }
+pub fn Control.enabled(s: Control, i: u32) -> bool {
+    i.to_u64() < s.items.len() && !s.items[i.to_u64()].disabled
+}
+
+fn Control.reset(mut s: Control, choice: u32) {
+    let index = choice
+    s.active = s.enabled(index)
+    if !s.active {
+        for i in 0..s.items.len() {
+            if !s.items[i].disabled { index = i.to_u32(); s.active = true; break }
+        }
+    }
+    s.state = segments.State.new(s.items.len().to_u32(), index)
+    s.motion = segments.Motion {}
+    s.layout = Layout {}
+}
+
+/// A host update chooses the first available item if the old one vanished.
+/// No user change callback is generated for a programmatic replacement.
+pub fn Control.replace(mut s: Control, move items: Vec<Item>) {
+    s.items = move items
+    s.reset(s.state.choice)
+}
+
+pub fn Control.choice(s: Control) -> Option<u32> {
+    if s.active { .Some(s.state.choice) } else { .None }
+}
+
+pub fn Control.preview(s: Control) -> Option<u32> {
+    if s.active && s.enabled(s.state.preview) { .Some(s.state.preview) } else { s.choice() }
+}
+
+pub fn Control.cancel(mut s: Control) { let _ = s.state.handle(s.layout.rail, .Cancel) }
+
+/// A resize, a mode change or a fold must invalidate the old drag space.
+pub fn Control.prepare(mut s: Control, view: contextmenu.View, widest: f32 = 0.0) -> Layout {
+    let layout = measure(view, s.items.view_of(), s.mode, s.style, widest)
+    if layout != s.layout { s.cancel(); s.layout = layout.clone() }
+    layout
+}
+
+/// Ask for the final positions after measuring at the fitted font size.
+pub fn Control.cell(s: Control, index: u32, measured: f32) -> Cell {
+    let item = s.items[index.to_u64()]
+    Cell { hit: s.layout.hit(index), ink: s.layout.ink(index, item.count, measured),
+        badge: item.badge(), accessible: item.accessible() }
+}
+
+@derive(std.Json)
+pub struct Cell {
+    pub hit: contextmenu.Box
+    pub ink: Ink
+    pub badge: str
+    pub accessible: str
+}
+
+priv fn Control.skip(s: Control, start: u32, forward: bool) -> u32 {
+    let n = s.state.count
+    let i = start
+    for _ in 0..n {
+        if s.enabled(i) { return i }
+        i = if forward { (i + 1u32) % n } else if i == 0u32 { n - 1u32 } else { i - 1u32 }
+    }
+    s.state.choice
+}
+
+/// Pointer positions are relative to the rail. The host mirrors x in RTL.
+/// Keep Prism's continuous position while crossing an unavailable item.
+/// Releasing on it cancels instead of silently committing a neighbor.
+pub fn Control.handle(mut s: Control, event: segments.Event) -> Option<u32> {
+    if !s.active { return .None }
+    let r = s.layout.rail
+    let n = s.state.count
+    let e = event
+    match event {
+        .Down(p) => {
+            if s.state.held { s.cancel(); return .None }
+            if r.slot <= 0.0 || !std.f32.is_finite(p.x) || !s.enabled(r.hit(p.x, n)) { return .None }
+        },
+        .Move(_) => (),
+        .Up(p) => {
+            if !s.state.held { return .None }
+            let _ = s.state.handle(r, .Move(p))
+            if s.state.outside || !s.enabled(s.state.preview) || !s.enabled(r.hit(p.x, n)) { e = .Cancel }
+        },
+        .Cancel => (),
+        .Select(i) => { if !s.enabled(i) { return .None } },
+        .First => e = .Select(s.skip(0u32, true)),
+        .Last => e = .Select(s.skip(n - 1u32, false)),
+        .Previous => e = .Select(s.skip(if s.state.choice == 0u32 { n - 1u32 } else { s.state.choice - 1u32 }, false)),
+        .Next => e = .Select(s.skip((s.state.choice + 1u32) % n, true)),
+    }
+    let changed = s.state.handle(r, e)
+    if changed is .Some(_) { s.revision = s.revision + 1u64 }
+    changed
+}
+
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub layout: Layout
+    pub lens: segments.Frame
+    pub active: bool
+    pub choice: u32
+    pub preview: u32
+    pub revision: u64
+    pub held: bool
+    pub gain: f32
+}
+
+/// Only the stretch is constrained at safe edges. Keep the sample attached
+/// to the pointer during a scrub, then hand velocity back to Prism on release.
+pub fn Control.frame(mut s: Control, elapsed_ms: f32 = 0.0, reduced: bool = false) -> Frame {
+    let l = s.layout.clone()
+    let st = s.style.resolved()
+    let dt = limit(elapsed_ms, 0.0, 400.0, 0.0)
+    let lens = if s.active { segments.frame(mut s.motion, s.state, l.rail, st.prism(), dt, reduced) } else { segments.Frame {} }
+    if lens.width > 0.0 {
+        let left = l.body.x - l.lane.x
+        let room = left + std.num.min(lens.cx, l.body.w - lens.cx)
+        lens.width = std.num.min(lens.width, 2.0 * (room + 6.0))
+        lens.height = std.num.min(lens.height, l.lane.h + 8.0)
+        lens.radius = 0.5 * std.num.min(lens.width, lens.height)
+    }
+    Frame { layout: move l, lens, active: s.active, choice: s.state.choice, preview: s.preview() ?? 0u32,
+        held: s.state.held, revision: s.revision,
+        gain: if reduced { 0.0 } else { st.refraction * (0.65 + lens.lift * 0.35) } }
+}
