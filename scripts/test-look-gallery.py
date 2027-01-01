@@ -151,7 +151,7 @@ def main():
             check(code == 1 and json.loads(out.splitlines()[-1])["changed"] and (ROOT / "build/preview/mac/diff/header-dark.png").is_file(),
                   "a changed scene ends with exit code 1", said)
 
-            for args in (["header", "--dark"], ["chat", "--ios"], ["sheet"]):
+            for args in (["header", "--dark"], ["chat", "--ios"], ["sheet"], ["popover"]):
                 took = []
                 while len(took) < 5 and min(took, default=9) >= SECONDS:  # more tries only on a Mac that is busy
                     start = time.monotonic()
