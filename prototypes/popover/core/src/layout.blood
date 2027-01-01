@@ -1,0 +1,131 @@
+namespace floatpanel
+
+/// Local points with a top-left origin. The host has already excluded its
+/// safe areas and toolbar. A compact phone stays compact when rotated.
+@derive(Copy, Eq)
+pub struct View {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub compact: bool = false
+    pub reduced: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Box {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn Box.cx(b: Box) -> f32 { b.x + b.w * 0.5 }
+pub fn Box.cy(b: Box) -> f32 { b.y + b.h * 0.5 }
+
+pub fn Box.overlaps(a: Box, b: Box) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// The content supplies its preferred height for each resting position.
+@derive(Copy, Eq)
+pub struct Heights {
+    pub peek: f32 = 104.0
+    pub medium: f32 = 168.0
+    pub full: f32 = 336.0
+}
+
+@derive(Copy, Eq)
+pub enum Detent { Closed, Peek, Medium, Full }
+
+pub fn Detent.at(i: u32) -> Detent {
+    match i { 1u32 => .Peek, 2u32 => .Medium, 3u32 => .Full, _ => .Closed }
+}
+
+pub fn Detent.index(d: Detent) -> u32 {
+    match d { .Peek => 1u32, .Medium => 2u32, .Full => 3u32, .Closed => 0u32 }
+}
+
+pub fn Heights.at(h: Heights, d: Detent) -> f32 {
+    match d { .Closed => 0.0, .Peek => h.peek, .Medium => h.medium, .Full => h.full }
+}
+
+fn Heights.fit(h: Heights, room: f32) -> Heights {
+    let low = std.num.min(44.0f32, room)
+    let peek = std.num.clamp(clean(h.peek, 104.0), low, room)
+    let medium = std.num.clamp(clean(h.medium, 168.0), peek, room)
+    Heights { peek, medium, full: std.num.clamp(clean(h.full, 336.0), medium, room) }
+}
+
+@derive(Copy, Eq)
+pub struct Layout {
+    pub body: Box = Box {}
+    pub anchor: Box = Box {}
+    pub stops: Heights = Heights {}
+    pub side: Side = .Auto
+    pub drawer: bool = false
+    pub floor_y: f32 = 0.0
+    pub arrow: f32 = 0.0
+    pub radius: f32 = 0.0
+}
+
+priv fn Side.opposite(d: Side) -> Side {
+    match d { .Top => .Bottom, .Bottom => .Top, .Left => .Right, .Right => .Left, .Auto => .Auto }
+}
+
+pub fn Side.vertical(d: Side) -> bool { d is .Top || d is .Bottom }
+
+priv fn place(d: Side, a: Box, bounds: Box, w: f32, h: f32, gap: f32) -> Box {
+    let x = std.num.clamp(a.cx() - w * 0.5, bounds.x, bounds.x + bounds.w - w)
+    let y = std.num.clamp(a.cy() - h * 0.5, bounds.y, bounds.y + bounds.h - h)
+    match d {
+        .Top => y = a.y - gap - h,
+        .Bottom => y = a.y + a.h + gap,
+        .Left => x = a.x - gap - w,
+        .Right => x = a.x + a.w + gap,
+        .Auto => {},
+    }
+    Box { x, y, w, h }
+}
+
+/// Prefer the requested edge, then its opposite, then either perpendicular
+/// edge. If none fit, use the bottom presentation without losing the detent.
+pub fn measure(v: View, source: Box, sizes: Heights, d: Detent, style: Style) -> Layout {
+    let width = std.num.max(0.0f32, clean(v.width, 0.0))
+    let height = std.num.max(0.0f32, clean(v.height, 0.0))
+    if width < 44.0 || height < 44.0 { return Layout {} }
+    let s = style.resolved()
+    let margin = std.num.min(s.inset, std.num.max(0.0f32, std.num.min((width - 224.0) * 0.5, (height - 160.0) * 0.5)))
+    let area = Box { x: margin, y: margin, w: width - 2.0 * margin, h: height - 2.0 * margin }
+    let stops = sizes.fit(area.h)
+    let ah = std.num.clamp(clean(source.h, 0.0), 0.0, height)
+    let aw = std.num.clamp(clean(source.w, 0.0), 0.0, width)
+    let a = Box {
+        x: std.num.clamp(clean(source.x, width * 0.5), 0.0, width - aw),
+        y: std.num.clamp(clean(source.y, height * 0.5), 0.0, height - ah), w: aw, h: ah,
+    }
+    let floor_y = height - margin
+    let open = if d is .Closed { Detent.Medium } else { d }
+    let use_drawer = s.presentation is .Drawer || (s.presentation is .Auto && v.compact)
+    if !use_drawer {
+        let w = std.num.min(s.width, area.w)
+        let h = if open is .Full { stops.full } else { stops.medium }
+        let radius = std.num.min(s.radius, std.num.min(w, h) * 0.5)
+        let first = if s.side is .Auto { Side.Bottom } else { s.side }
+        let other = if first.vertical() { Side.Right } else { Side.Bottom }
+        for side in [first, first.opposite(), other, other.opposite()] {
+            let across = if side.vertical() { w } else { h }
+            let arrow = std.num.clamp((across * 0.5 - radius) * 0.6, 0.0, s.arrow)
+            let body = place(side, a, area, w, h, arrow + 5.0)
+            if body.x >= area.x && body.y >= area.y && body.x + w <= width - margin + 0.001 &&
+                body.y + h <= floor_y + 0.001 {
+                return Layout { body, anchor: a, stops, side, floor_y, arrow, radius }
+            }
+        }
+    }
+    let w = std.num.min(area.w, s.drawer_width)
+    let h = stops.at(open)
+    Layout {
+        body: Box { x: (width - w) * 0.5, y: floor_y - h, w, h },
+        anchor: a, stops, drawer: true, floor_y,
+        radius: std.num.min(s.radius + 4.0, std.num.min(w, h) * 0.5),
+    }
+}

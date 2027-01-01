@@ -1,0 +1,121 @@
+namespace glass
+
+priv fn channel(v: f32) -> u8 { (v * 255.0).round().to_u8() }
+
+priv fn surface(theme: ui.tokens.Theme, style: floatpanel.Style, padding: f32) -> ui.Style {
+    let s = style.resolved()
+    let g = s.glass(floatpanel.Backdrop { dark: theme is .Dark })
+    let face = ui.Color.srgb(channel(g.red), channel(g.green), channel(g.blue), g.amount)
+    ui.Style {
+        overlay: true, blocks_input: true, pad: ui.Insets.all(padding),
+        glass: .Surface, glass_rim: .Some(ui.GlassRim { prism: s.refraction * 0.4 }),
+        bg: .Some(face), radius: s.radius, frost: s.blur / 28.0,
+        shadow_blur: 18.0, shadow_dy: 4.0, shadow_alpha: 0.18,
+    }
+}
+
+priv fn backdrop<Msg: std.Clone>(mut v: ui.View<Msg>, dismiss: bool, on_close: Msg) {
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+    if dismiss { v.on_click(on_close.clone()) }
+    v.decorative()
+}
+
+/// Keeps the ui.kit.popover placement, scope, Escape and outside-click contract.
+/// The stock backend renders the glass. The custom hosts can also point at
+/// an arbitrary source rectangle and follow a live drag.
+pub fn popover<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, open: bool, theme: ui.tokens.Theme,
+    config: ui.kit.PopoverConfig, move on_close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let style = floatpanel.Style { radius: ui.nonneg_f32(config.radius) }
+    styled_popover(mut v, key, open, theme, config, style, move on_close) { mut inner => body(mut inner) }
+}
+
+pub fn styled_popover<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, open: bool, theme: ui.tokens.Theme,
+    config: ui.kit.PopoverConfig, style: floatpanel.Style, move on_close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    if !open { return }
+    let outside = config.dismiss_on_outside
+    let shade: Option<ui.Color> = if outside { Option.Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.08)) } else { .None }
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: outside, bg: shade })
+    let lead = !(config.align is .Start)
+    let trail = !(config.align is .End)
+    let vertical = config.side is .Top || config.side is .Bottom
+    let width = ui.nonneg_f32(config.width)
+    let limit = ui.nonneg_f32(config.max_height)
+    let size: ui.Sizing = if width > 0.0 { .Fixed { pt: width } } else { .Hug }
+    v.stack(key, ui.Box { style: overlay, w: .Fill, h: .Fill }) { mut v =>
+        if config.dismiss_on_escape { v.key(.Escape, ui.Mods {}, on_close.clone()) }
+        if outside { backdrop(mut v, true, on_close) }
+        let frame = v.style(ui.Style { pad: ui.Insets.all(8.0) })
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, style: frame }) { mut v =>
+            if config.side is .Bottom || (!vertical && lead) { v.spacer("top", .Fixed { pt: 0.0 }, .Fill) }
+            v.row("middle", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                if config.side is .Right || (vertical && lead) { v.spacer("left", .Fill, .Fixed { pt: 0.0 }) }
+                let face = surface(theme, style, ui.nonneg_f32(config.pad))
+                face.clip_children = limit > 0.0
+                let plate = v.style(face)
+                v.col("panel", ui.Box { w: size, h: .Hug, style: plate, max_h: limit, gap: 8.0 }) { mut v =>
+                    v.describe(ui.EXPANDED, "popover")
+                    body(mut v)
+                }
+                if config.side is .Left || (vertical && trail) { v.spacer("right", .Fill, .Fixed { pt: 0.0 }) }
+            }
+            if config.side is .Top || (!vertical && trail) { v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill) }
+        }
+    }
+}
+
+priv fn sheet<Msg: std.Clone>(mut v: ui.View<Msg>, title: str, theme: ui.tokens.Theme,
+    spec: ui.kit.DrawerSpec, style: floatpanel.Style, on_close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let size = if std.f32.is_finite(spec.size) && spec.size > 0.0 { spec.size } else { 360.0f32 }
+    let side = spec.edge is .Left || spec.edge is .Right
+    let face = surface(theme, style, 20.0)
+    let r = face.radius
+    face.radii = .Some(match spec.edge {
+        .Left => ui.CornerRadii.new(0.0, r, r, 0.0),
+        .Right => ui.CornerRadii.new(r, 0.0, 0.0, r),
+        .Top => ui.CornerRadii.new(0.0, 0.0, r, r),
+        .Bottom => ui.CornerRadii.new(r, r, 0.0, 0.0),
+    })
+    let plate = v.style(face)
+    let w: ui.Sizing = if side { .Fixed { pt: size } } else { .Fill }
+    let h: ui.Sizing = if side { .Fill } else { .Fixed { pt: size } }
+    v.col("panel", ui.Box { style: plate, w, h, gap: 14.0 }) { mut v =>
+        v.describe_dialog()
+        if spec.dismiss_on_escape { v.key(.Escape, ui.Mods {}, on_close.clone()) }
+        if title != "" {
+            let t = if theme is .Dark { ui.Theme.dark() } else { ui.Theme.light() }
+            let heading = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+            v.text("title", title, heading)
+        }
+        body(mut v)
+    }
+}
+
+/// Same signature as ui.kit.drawer. The custom host adds detents and gestures.
+pub fn drawer<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, open: bool, title: str, theme: ui.tokens.Theme,
+    spec: ui.kit.DrawerSpec, move on_close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    styled_drawer(mut v, key, open, title, theme, spec, floatpanel.Style {}, move on_close) { mut inner => body(mut inner) }
+}
+
+pub fn styled_drawer<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, open: bool, title: str, theme: ui.tokens.Theme,
+    spec: ui.kit.DrawerSpec, style: floatpanel.Style, move on_close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    if !open { return }
+    let shade = ui.Color.srgb(0u8, 0u8, 0u8, if theme is .Dark { 0.56 } else { 0.36 })
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(shade) })
+    v.stack(key, ui.Box { style: overlay, w: .Fill, h: .Fill }) { mut v =>
+        backdrop(mut v, spec.dismiss_on_scrim, on_close)
+        if spec.edge is .Left || spec.edge is .Right {
+            v.row("anchor", ui.Box.fill()) { mut v =>
+                if spec.edge is .Right { v.spacer("spacer", .Fill, .Fixed { pt: 0.0 }) }
+                sheet(mut v, title, theme, spec, style, on_close) { mut inner => body(mut inner) }
+                if spec.edge is .Left { v.spacer("spacer", .Fill, .Fixed { pt: 0.0 }) }
+            }
+        } else {
+            v.col("anchor", ui.Box.fill()) { mut v =>
+                if spec.edge is .Bottom { v.spacer("spacer", .Fixed { pt: 0.0 }, .Fill) }
+                sheet(mut v, title, theme, spec, style, on_close) { mut inner => body(mut inner) }
+                if spec.edge is .Top { v.spacer("spacer", .Fixed { pt: 0.0 }, .Fill) }
+            }
+        }
+    }
+}

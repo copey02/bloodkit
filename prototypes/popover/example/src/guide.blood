@@ -1,0 +1,162 @@
+namespace trail
+
+/// The trail is demo content. The panel itself has no dependency on the
+/// picture, titles, number of controls or their actions.
+pub fn title(i: u32) -> str {
+    match i { 0u32 => "Pine Ridge", 1u32 => "North Light", _ => "Sailboat Cove" }
+}
+
+pub fn distance(i: u32) -> str {
+    match i { 0u32 => "0.6 mi", 1u32 => "1.8 mi", _ => "3.2 mi" }
+}
+
+pub fn caption(i: u32) -> str {
+    let n = i + 1u32
+    "Stop ${n} of 3  ·  ${distance(i)}"
+}
+
+@derive(Eq)
+pub struct Guide {
+    pub panel: floatpanel.Panel = floatpanel.Panel { detent: .Medium }
+    pub active: u32 = 1u32
+    pub saved: u32 = 0u32
+    pub scale: f32 = 1.0
+}
+
+pub fn Guide.bookmarked(g: Guide, i: u32) -> bool {
+    i < 3u32 && (g.saved & (1u32 << i)) != 0u32
+}
+
+pub fn Guide.pick(mut g: Guide, i: u32) -> bool {
+    if i >= 3u32 { return false }
+    let changed = g.active != i
+    g.active = i
+    g.panel.show(.Medium) || changed
+}
+
+pub fn Guide.next(mut g: Guide) { let _ = g.pick((g.active + 1u32) % 3u32) }
+
+pub fn Guide.save(mut g: Guide) {
+    g.saved = g.saved ^ (1u32 << g.active)
+}
+
+pub fn Guide.details(mut g: Guide) {
+    let _ = g.panel.show(if g.panel.detent is .Full { .Medium } else { .Full })
+}
+
+/// Project an artwork landmark into the visible, cover-cropped photograph.
+/// Keep the other stops available even on a tall, tightly cropped phone.
+@derive(Copy, Eq)
+pub struct Photo {
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+pub fn Photo.pin(photo: Photo, v: floatpanel.View, i: u32) -> floatpanel.Box {
+    if v.width < 144.0 || v.height < 44.0 { return floatpanel.Box {} }
+    let u = match i { 0u32 => 0.194f32, 1u32 => 0.409f32, _ => 0.695f32 }
+    let t = match i { 0u32 => 0.456f32, 1u32 => 0.475f32, _ => 0.608f32 }
+    let w = if photo.width > 0.0 { photo.width } else { v.width }
+    let h = if photo.height > 0.0 { photo.height } else { v.height }
+    let lower = 24.0 + i.to_f32() * 46.0
+    let upper = v.width - 24.0 - (2u32 - i).to_f32() * 46.0
+    let x = std.num.clamp(photo.left + w * u, lower, upper)
+    let y = std.num.clamp(photo.top + h * t, 22.0, v.height - 22.0)
+    floatpanel.Box { x: x - 22.0, y: y - 22.0, w: 44.0, h: 44.0 }
+}
+
+pub fn Guide.advance(mut g: Guide, v: floatpanel.View, photo: Photo, scale: f32, ms: f32) {
+    let type_scale = if std.f32.is_finite(scale) { std.num.clamp(scale, 0.9, 1.55) } else { 1.0f32 }
+    let style = g.panel.style.resolved()
+    let drawer = style.presentation is .Drawer || (style.presentation is .Auto && v.compact)
+    let baseline = std.num.min(v.width - 2.0 * style.inset, if drawer { style.drawer_width } else { style.width })
+    g.scale = std.num.min(type_scale, std.num.max(1.0f32, (baseline - 134.0) / 134.0))
+    let extra = std.num.max(0.0f32, g.scale - 1.0)
+    let sizes = floatpanel.Heights {
+        peek: 100.0 + 44.0 * extra, medium: 154.0 + 60.0 * extra, full: 310.0 + 92.0 * extra,
+    }
+    let pin = photo.pin(v, g.active)
+    let anchor = floatpanel.Box { x: pin.cx() - 10.0, y: pin.cy() - 10.0, w: 20.0, h: 20.0 }
+    g.panel.advance(v, anchor, sizes, ms)
+}
+
+/// Local layout shared by the native and browser hosts. Hide a whole
+/// control while it would be clipped or smaller than a touch target.
+@derive(Eq)
+pub struct Content {
+    pub handle: floatpanel.Box = floatpanel.Box {}
+    pub heading: floatpanel.Box = floatpanel.Box {}
+    pub save: floatpanel.Box = floatpanel.Box {}
+    pub close: floatpanel.Box = floatpanel.Box {}
+    pub details: floatpanel.Box = floatpanel.Box {}
+    pub next: floatpanel.Box = floatpanel.Box {}
+    pub rows: floatpanel.Box = floatpanel.Box {}
+    pub horizontal: bool = false
+    row_space: f32 = 0.0
+    pub buttons: f32 = 0.0
+}
+
+pub fn Content.row(c: Content, i: u32) -> floatpanel.Box {
+    let b = c.rows
+    if c.horizontal { return floatpanel.Box { x: b.x + i.to_f32() * b.w, y: b.y, w: b.w, h: b.h } }
+    floatpanel.Box { x: b.x, y: b.y + i.to_f32() * b.h, w: b.w, h: b.h }
+}
+
+/// A row fades in over the next 12 points of travel once the whole
+/// target fits. Reversing a drag runs the same calculation backwards.
+pub fn Content.row_alpha(c: Content, i: u32) -> f32 {
+    if i >= 3u32 || c.rows.h == 0.0 { return 0.0 }
+    if c.horizontal { return 1.0 }
+    std.num.clamp((c.row_space - (i + 1u32).to_f32() * c.rows.h) / 12.0, 0.0, 1.0)
+}
+
+pub fn Guide.content(g: Guide) -> Content {
+    let f = g.panel.frame
+    let w = f.body.w
+    let h = f.body.h
+    if w < 164.0 || h < 44.0 || f.opacity <= 0.0 { return Content {} }
+    let c = Content {}
+    let full = g.panel.detent is .Full
+    let extra = std.num.max(0.0f32, g.scale - 1.0)
+    let pad = std.num.min(18.0f32, (w - 130.0) * 0.25)
+    let head = 48.0 + 42.0 * extra
+    let top = std.num.clamp(24.0 + f.drawer * 7.0, 0.0, std.num.max(0.0f32, h - head))
+    let cy = top + head * 0.5
+    let close = w - pad - 17.0
+    let bookmark = w >= 253.0
+    let last = if bookmark { close - 44.0 } else { close }
+    c.heading = floatpanel.Box { x: pad + 4.0, y: top, w: last - pad - 31.0, h: head }
+    c.close = floatpanel.Box { x: close - 22.0, y: cy - 22.0, w: 44.0, h: 44.0 }
+    if bookmark { c.save = floatpanel.Box { x: last - 22.0, y: cy - 22.0, w: 44.0, h: 44.0 } }
+    if g.panel.layout.drawer {
+        c.handle = floatpanel.Box { x: 0.0, y: 0.0, w: last - 22.0, h: std.num.max(44.0f32, top + head) }
+    }
+    let y = top + head + 13.0
+    let bh = 45.0 + 14.0 * extra
+    let short = full && g.panel.layout.body.h < y + bh + 11.0 + 3.0 * 44.0 + 12.0
+    let compact = short && g.panel.layout.body.h < top + head + 148.0
+    let left = (w - pad * 2.0 - 9.0) * 0.43
+    if compact {
+        let row_y = std.num.min(top + head + 10.0, h - 56.0)
+        if row_y >= top + head && w - pad * 2.0 >= 132.0 {
+            c.horizontal = true
+            c.rows = floatpanel.Box { x: pad, y: row_y, w: (w - pad * 2.0) / 3.0, h: 44.0 }
+        }
+        return c
+    }
+    c.buttons = if short { 0.0 } else { std.num.clamp((h - y - bh + 6.0) / 14.0, 0.0, 1.0) }
+    if c.buttons > 0.0 {
+        c.details = floatpanel.Box { x: pad, y, w: left, h: bh }
+        c.next = floatpanel.Box { x: pad + left + 9.0, y, w: w - pad * 2.0 - left - 9.0, h: bh }
+    }
+    let start = if short { top + head + 4.0 } else { y + bh + 11.0 }
+    let available = g.panel.layout.stops.full - start - 12.0
+    let row = std.num.clamp(available / 3.0, 44.0, 50.0 + 12.0 * extra)
+    if h > start + row {
+        c.row_space = h - start
+        c.rows = floatpanel.Box { x: pad, y: start, w: w - 2.0 * pad, h: row }
+    }
+    c
+}

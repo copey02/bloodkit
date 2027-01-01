@@ -1,0 +1,126 @@
+namespace drift
+
+pub struct Data { pub print: str = "" }
+
+pub struct Win {
+    pub guide: trail.Guide = trail.Guide {}
+    pub style: floatpanel.Style = floatpanel.Style {}
+    pub mode: u64 = 0u64
+    pub side: u64 = 0u64
+    pub finish: u64 = 0u64
+    pub appearance: u64 = 0u64
+    pub playback: u64 = 0u64
+    pub accent: bloodkit.Color = bloodkit.Color.hex(0x286DBFu32, 1.0)
+    pub settings: bool = false
+    pub photo: str = ""
+    pub time: f64 = -1.0
+    pub hidden: bool = false
+}
+
+pub enum Msg {
+    Pick(u32), Step(bool), Resize(bloodkit.PanelEvent), Save, Next, Previous, Details,
+    Mode(u64), Dismiss, Ignore, Settings, Close, Reset, Copy, Choose, Photo, Image(str), Restore,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let win = Win {}
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    if scene == "settings" { win.settings = true }
+    if scene == "top" { win.side = 2u64 }
+    if scene == "left" { win.side = 4u64 }
+    if scene == "right" { win.side = 3u64 }
+    if scene == "regular" { win.finish = 1u64 }
+    if scene == "tinted" { win.finish = 2u64 }
+    if scene == "drawer" || scene == "peek" { win.mode = 2u64 }
+    if scene == "peek" { let _ = win.guide.panel.show(.Peek) }
+    if scene == "full" { win.guide.details() }
+    if scene == "closed" { let _ = win.guide.panel.show(.Closed) }
+    if scene == "cove" { let _ = win.guide.pick(2u32); win.guide.save() }
+    win
+}
+
+fn byte(c: f32) -> u32 { (std.num.clamp(c, 0.0, 1.0) * 255.0).round().to_u32() }
+
+fn Win.material(w: Win) -> floatpanel.Style {
+    let m = floatpanel.Material.at(w.finish.to_u32())
+    let s = if m != w.style.material { w.style.with_material(m) } else { w.style }
+    s.accent = (byte(w.accent.r) << 16) | (byte(w.accent.g) << 8) | byte(w.accent.b)
+    s.presentation = floatpanel.Presentation.at(w.mode.to_u32())
+    s.side = floatpanel.Side.at(w.side.to_u32())
+    s.resolved()
+}
+
+fn Win.speed(w: Win) -> f32 {
+    if w.playback == 0u64 { 1.0 } else if w.playback == 1u64 { 0.5 } else { 0.25 }
+}
+
+fn Win.drag(mut w: Win, e: bloodkit.PanelEvent, now: f64) -> bool {
+    match e {
+        .Activate => w.guide.panel.show(if w.guide.panel.detent is .Medium { .Full } else { .Medium }),
+        .Drag(phase, y) => w.guide.panel.input(phase, y, now * 1000.0),
+    }
+}
+
+fn supported(path: str) -> bool {
+    let lower = path.lower()
+    for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    if !win.guide.panel.moving { win.time = fx.now() }
+    match msg {
+        .Pick(i) => { let _ = win.guide.pick(i) },
+        .Step(up) => { let _ = win.guide.panel.step(up) },
+        .Resize(e) => {
+            if win.drag(e, fx.now()) { fx.haptic(bloodkit.HAPTIC_LEVEL) }
+        },
+        .Save => {
+            win.guide.save()
+            let saved = win.guide.bookmarked(win.guide.active)
+            fx.announce(if saved { "Stop saved" } else { "Bookmark removed" })
+            fx.haptic(bloodkit.HAPTIC_LEVEL)
+        },
+        .Next => win.guide.next(),
+        .Previous => { let _ = win.guide.pick((win.guide.active + 2u32) % 3u32) },
+        .Details => win.guide.details(),
+        .Mode(mode) => {
+            win.mode = mode
+            if win.guide.panel.detent is .Closed || (mode == 1u64 && win.guide.panel.detent is .Peek) {
+                let _ = win.guide.panel.show(.Medium)
+            }
+        },
+        .Dismiss => {
+            if win.guide.panel.held { win.guide.panel.cancel() }
+            else { let _ = win.guide.panel.show(.Closed) }
+        },
+        .Ignore => {},
+        .Settings => { win.guide.panel.cancel(); win.settings = true },
+        .Close => win.settings = false,
+        .Reset => {
+            win.style = floatpanel.Style {}.resolved()
+            win.mode = 0u64
+            win.side = 0u64
+            win.finish = 0u64
+            win.appearance = 0u64
+            win.playback = 0u64
+            win.accent = bloodkit.Color.hex(win.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.material().literal()); fx.announce("Blood style copied") },
+        .Choose => fx.open_files("image", "Choose a photo"),
+        .Photo => fx.pick_photo("photo"),
+        .Image(path) => {
+            if supported(path) { win.photo = move path }
+            else { fx.alert("Choose a photograph", "Open an image file to try the glass.") }
+        },
+        .Restore => win.photo = "",
+    }
+}

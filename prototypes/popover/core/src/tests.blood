@@ -1,0 +1,155 @@
+namespace floatpanel
+
+priv fn viewport() -> View { View { width: 1000.0, height: 830.0 } }
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+priv fn source() -> Box { Box { x: 490.0, y: 405.0, w: 20.0, h: 20.0 } }
+
+priv fn phone() -> View { View { width: 390.0, height: 700.0, compact: true } }
+
+priv fn sheet(d: Detent) -> Panel {
+    let p = Panel {}
+    let _ = p.show(d)
+    p.advance(phone(), source(), Heights {}, 0.0)
+    p
+}
+
+test "preferred direction, opposite edge and perpendicular fallback" {
+    for side in [Side.Top, Side.Bottom, Side.Left, Side.Right] {
+        let s = Style { side }
+        let l = measure(viewport(), source(), Heights {}, .Medium, s)
+        assert(!l.drawer && l.side == side && l.arrow == s.arrow)
+        assert(!l.body.overlaps(source()))
+        let a = Box { x: if side is .Left { 0.0 } else { 980.0 }, y: if side is .Top { 0.0 } else { 810.0 }, w: 20.0, h: 20.0 }
+        let other = measure(viewport(), a, Heights {}, .Medium, s)
+        assert(!other.drawer && other.side != side && other.side.vertical() == side.vertical())
+    }
+    let short = View { width: 1000.0, height: 300.0 }
+    let cross = measure(short, Box { x: 500.0, y: 150.0 }, Heights {}, .Medium, Style {})
+    assert(cross.side is .Right)
+}
+
+test "popover and drawer widths follow independent limits when the device folds" {
+    let s = Style { width: 322.0, drawer_width: 288.0 }
+    assert(measure(viewport(), source(), Heights {}, .Medium, s).body.w == 322.0)
+    assert(measure(phone(), source(), Heights {}, .Medium, s).body.w == 288.0)
+    s.drawer_width = 550.0
+    assert(measure(phone(), source(), Heights {}, .Medium, s).body.w == 366.0)
+    assert(s.literal().contains("width: 322.0, drawer_width: 550.0"))
+}
+
+test "a fixed presentation can override size class but never clip its anchor" {
+    let s = Style { presentation: .Popover }
+    let l = measure(phone(), Box { x: 160.0, y: 200.0 }, Heights {}, .Medium, s)
+    assert(!l.drawer)
+    let small = View { width: 280.0, height: 300.0 }
+    assert(measure(small, Box { x: 140.0, y: 150.0 }, Heights {}, .Medium, s).drawer)
+    assert(measure(View { width: 0.0 }, source(), Heights {}, .Full, s).body.w == 0.0)
+}
+
+test "the pointer aims toward its source and avoids the corner arc" {
+    let p = Panel { detent: .Medium }
+    for x in [0.0f32, 72.0f32, 500.0f32, 997.0f32] {
+        p.advance(viewport(), Box { x, y: 200.0 }, Heights {}, 1000.0)
+        let f = p.frame
+        assert(f.side is .Bottom && f.arrow > 0.0)
+        assert(f.offset.abs() + f.radius + f.arrow * 1.5 <= f.body.w * 0.5 + 0.001)
+        if x == 500.0 { assert(near(f.body.cx() + f.offset, x)) }
+    }
+}
+
+test "a slow drag follows the grab offset, releases to peek and sleeps" {
+    let p = sheet(.Medium)
+    let y = p.frame.body.y
+    let _ = p.input(.Down, y + 17.0, 0.0)
+    let _ = p.input(.Move, y + 68.0, 120.0)
+    p.advance(phone(), source(), Heights {}, 16.0)
+    assert(p.dragging && near(p.frame.body.y, y + 51.0))
+    assert(p.input(.Up, y + 68.0, 280.0))
+    p.advance(phone(), source(), Heights {}, 1000.0)
+    assert(p.detent is .Peek && !p.moving && near(p.frame.body.h, p.layout.stops.peek))
+}
+
+test "a flick projects forward and a pause removes stale velocity" {
+    for pause in [true, false] {
+        let p = sheet(.Medium)
+        let _ = p.input(.Down, 500.0, 0.0)
+        let _ = p.input(.Move, 474.0, 20.0)
+        let _ = p.input(.Up, 469.0, if pause { 340.0 } else { 25.0 })
+        assert((p.detent is .Full) != pause)
+        assert((p.detent is .Medium) == pause)
+    }
+}
+
+test "resistance beyond full and interruption without a position jump" {
+    let p = sheet(.Full)
+    let _ = p.input(.Down, 300.0, 0.0)
+    let _ = p.input(.Move, 100.0, 120.0)
+    p.advance(phone(), source(), Heights {}, 16.0)
+    assert(p.frame.body.h > p.layout.stops.full && p.frame.body.h < p.layout.stops.full + 52.0)
+    let _ = p.input(.Cancel, 100.0, 130.0)
+    assert(!p.held && p.detent is .Full)
+    let _ = p.show(.Peek)
+    p.advance(phone(), source(), Heights {}, 65.0)
+    let mid = p.frame.body
+    assert(p.moving)
+    let _ = p.input(.Down, mid.y + 10.0, 210.0)
+    p.advance(phone(), source(), Heights {}, 60.0)
+    assert(p.frame.body == mid && p.held)
+    let _ = p.input(.Move, mid.y - 8.0, 230.0)
+    p.advance(phone(), source(), Heights {}, 10.0)
+    assert(near(p.frame.body.y, mid.y - 18.0))
+}
+
+test "fast releases from full do not dismiss until the finger crosses peek" {
+    let p = sheet(.Full)
+    let _ = p.input(.Down, 200.0, 0.0)
+    let _ = p.input(.Up, 270.0, 18.0)
+    assert(p.detent is .Peek)
+    p.advance(phone(), source(), Heights {}, 1000.0)
+    let _ = p.input(.Down, 580.0, 1000.0)
+    let _ = p.input(.Up, 676.0, 1250.0)
+    assert(p.detent is .Closed)
+    p.advance(phone(), source(), Heights {}, 1000.0)
+    assert(p.frame.opacity == 0.0 && !p.moving && !p.held)
+}
+
+test "repeated draws are idempotent and folding cancels capture without losing the detent" {
+    let p = sheet(.Medium)
+    let _ = p.input(.Down, 500.0, 0.0)
+    p.advance(viewport(), source(), Heights {}, 56.0)
+    let f = p.frame
+    assert(!p.held && p.moving && f.drawer > 0.0 && f.drawer < 1.0)
+    p.advance(viewport(), source(), Heights {}, 0.0)
+    assert(p.frame == f)
+    p.advance(viewport(), source(), Heights {}, 1000.0)
+    assert(!p.moving && p.detent is .Medium && !p.layout.drawer)
+    let v = phone()
+    v.reduced = true
+    p.advance(v, source(), Heights {}, 0.0)
+    assert(!p.moving && p.frame.drawer == 1.0 && p.frame.body == p.layout.body)
+}
+
+test "step, tap, cancel and programmatic dismissal" {
+    let p = sheet(.Peek)
+    assert(p.step(true) && p.detent is .Medium)
+    let _ = p.input(.Down, 500.0, 0.0)
+    assert(p.input(.Up, 502.0, 30.0) && p.detent is .Full)
+    assert(!p.step(true) && p.step(false) && p.detent is .Medium)
+    p.cancel()
+    assert(p.step(false) && p.detent is .Peek)
+    assert(p.step(false) && p.detent is .Closed)
+    assert(!p.step(false))
+    assert(p.step(true) && p.detent is .Medium)
+}
+
+test "optics, zero overrides and accessible opaque surfaces" {
+    let s = Style { radius: -4.0, blur: 0.0, tint: 0.0, refraction: 8.0 }.resolved()
+    assert(s.radius == 0.0 && s.tint == 0.0 && s.blur == 0.0 && s.refraction == 1.0)
+    assert(s.glass(Backdrop { luma: 0.8, dark: true }).dark_ink)
+    assert(!s.glass(Backdrop { luma: 0.12 }).dark_ink)
+    let g = s.with_material(.Tinted).glass(Backdrop { luma: 0.82, dark: true, opaque: true })
+    assert(!g.dark_ink && g.amount == 1.0 && g.blur == 0.0 && g.refraction == 0.0)
+    assert(s.literal().contains("presentation: .Auto, side: .Auto"))
+}

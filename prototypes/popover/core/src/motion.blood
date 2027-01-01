@@ -1,0 +1,150 @@
+namespace floatpanel
+
+/// Closed form of a critically damped spring. Re-targeting keeps velocity
+/// and repeated layout passes at the same timestamp consume no extra time.
+@derive(Copy, Eq)
+struct Spring { value: f32 = 0.0, speed: f32 = 0.0 }
+
+priv fn Spring.follow(mut a: Spring, target: f32, rate: f32, dt: f32, snap: bool) -> bool {
+    if !snap {
+        let delta = a.value - target
+        let v = a.speed + rate * delta
+        let decay = (-rate * dt).exp()
+        a.value = target + (delta + v * dt) * decay
+        a.speed = (a.speed - v * rate * dt) * decay
+        if (a.value - target).abs() >= 0.001 || a.speed.abs() >= 0.03 { return true }
+    }
+    a = Spring { value: target }
+    false
+}
+
+@derive(Copy, Eq)
+pub struct Frame {
+    pub body: Box = Box {}
+    pub side: Side = .Auto
+    pub arrow: f32 = 0.0
+    pub offset: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub opacity: f32 = 0.0
+    pub drawer: f32 = 0.0
+    pub tension: f32 = 0.0
+}
+
+@derive(Eq)
+pub struct Panel {
+    pub style: Style = Style {}
+    pub detent: Detent = .Closed
+    pub layout: Layout = Layout {}
+    pub frame: Frame = Frame {}
+    pub moving: bool = false
+    pub held: bool = false
+    pub dragging: bool = false
+    view: View = View {}
+    last_open: Detent = .Medium
+    track: Drag = Drag {}
+    x: Spring = Spring {}
+    y: Spring = Spring {}
+    width: Spring = Spring {}
+    height: Spring = Spring {}
+    radius: Spring = Spring {}
+    opacity: Spring = Spring {}
+    drawer: Spring = Spring {}
+    arrow: Spring = Spring {}
+}
+
+pub fn Panel.cancel(mut p: Panel) {
+    p.held = false
+    p.dragging = false
+    p.track = Drag {}
+}
+
+pub fn Panel.show(mut p: Panel, d: Detent) -> bool {
+    p.cancel()
+    let changed = d != p.detent
+    p.detent = d
+    if d is .Closed { return changed }
+    p.last_open = d
+    changed
+}
+
+/// Home and End use show. Increment and decrement skip coincident stops
+/// when room is limited. A popover has no separate peek presentation.
+pub fn Panel.step(mut p: Panel, up: bool) -> bool {
+    let d = p.detent
+    if d is .Closed { return up && p.show(.Medium) }
+    let h = p.layout.stops
+    if up {
+        if d is .Full { return false }
+        return p.show(if d is .Peek && h.medium > h.peek { .Medium } else { .Full })
+    }
+    if d is .Full && h.full > h.medium { return p.show(.Medium) }
+    if p.layout.drawer && !(d is .Peek) && h.medium > h.peek { return p.show(.Peek) }
+    p.show(.Closed)
+}
+
+fn Panel.present(mut p: Panel, l: Layout) {
+    let w = std.num.clamp(p.width.value, 0.0, p.view.width)
+    let h = std.num.clamp(p.height.value, 0.0, p.view.height)
+    let left = std.num.clamp(p.x.value, 0.0, p.view.width - w)
+    let top = std.num.max(0.0f32, p.y.value)
+    let b = Box { x: left, y: top, w, h }
+    let radius = std.num.clamp(p.radius.value, 0.0, std.num.min(w, h) * 0.5)
+    let vertical = l.side.vertical()
+    let cross = if vertical { w } else { h }
+    let line = std.num.max(0.0f32, cross * 0.5 - radius)
+    let arrow = if l.drawer { 0.0f32 } else { std.num.clamp(p.arrow.value, 0.0, line * 0.6) }
+    let limit = std.num.max(0.0f32, line - arrow * 1.5)
+    let aim = if vertical { l.anchor.cx() - b.cx() } else { l.anchor.cy() - b.cy() }
+    let speed = if p.dragging { p.track.speed.abs() } else { p.y.speed.abs() }
+    p.frame = Frame {
+        body: b, side: l.side, arrow, radius, offset: std.num.clamp(aim, -limit, limit),
+        opacity: unit(p.opacity.value), drawer: unit(p.drawer.value),
+        tension: if p.view.reduced { 0.0 } else { p.style.liquid * speed / (speed + 840.0) },
+    }
+}
+
+/// Animate changes between presentations in place. The logical detent
+/// belongs to the panel and survives rotation, folding and a moving anchor.
+pub fn Panel.advance(mut p: Panel, v: View, anchor: Box, sizes: Heights, ms: f32) {
+    let first = p.layout.body.w == 0.0
+    let closed = p.detent is .Closed
+    p.style = p.style.resolved()
+    if !closed { p.last_open = p.detent }
+    let l = measure(v, anchor, sizes, p.last_open, p.style)
+    if p.held && (v != p.view || l != p.layout) { p.cancel() }
+    let flip = l.side != p.layout.side
+    p.view = v
+    p.layout = l
+    if l.body.w == 0.0 {
+        p.frame = Frame {}
+        p.moving = false
+        return
+    }
+    if p.held {
+        if p.dragging { p.follow_finger() }
+        p.present(l)
+        p.moving = false
+        return
+    }
+    let b = l.body
+    let shrink = closed && !l.drawer
+    let w = if shrink { b.w * 0.86 } else { b.w }
+    let h = if shrink { b.h * 0.86 } else { b.h }
+    let x = if shrink { b.x + (l.anchor.cx() - b.x) * 0.14 } else { b.x }
+    let y = if shrink { b.y + (l.anchor.cy() - b.y) * 0.14 }
+        else if closed { v.height + 36.0 } else { b.y }
+    let dt = std.num.clamp(clean(ms, 0.0), 0.0, 1000.0) * 0.001
+    let snap = first || v.reduced || (closed && p.frame.opacity == 0.0 && !p.moving)
+    let rate = 38.0 - 12.0 * p.style.liquid
+    let moving = p.x.follow(x, rate, dt, snap)
+    moving = p.y.follow(y, rate, dt, snap) || moving
+    moving = p.width.follow(w, rate, dt, snap) || moving
+    moving = p.height.follow(h, rate, dt, snap) || moving
+    moving = p.radius.follow(l.radius, rate, dt, snap) || moving
+    moving = p.drawer.follow(if l.drawer { 1.0 } else { 0.0 }, rate, dt, snap) || moving
+    moving = p.opacity.follow(if closed { 0.0 } else { 1.0 }, 38.0, dt, snap) || moving
+    if flip { p.arrow = Spring {} }
+    moving = p.arrow.follow(if closed { 0.0 } else { l.arrow }, rate, dt, snap) || moving
+    p.moving = moving
+    p.present(l)
+}
