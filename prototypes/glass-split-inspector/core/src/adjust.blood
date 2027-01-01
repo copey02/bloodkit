@@ -1,0 +1,84 @@
+namespace loomkit
+
+fn Split.target(s: Split, id: str) -> Option<glasscontrols.Target> {
+    for t in s.targets.view_of() { if !t.disabled && t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+fn Split.hit(s: Split, point: contextmenu.Point) -> str {
+    for t in s.targets.view_of() {
+        if !t.disabled && t.box.contains(point) { return t.id.clone() }
+    }
+    ""
+}
+
+fn divider(id: str) -> bool { id == "leading" || id == "trailing" }
+
+fn Dial.text(d: Dial) -> str {
+    let plus = if d.value > 0i32 && d.min < 0i32 { "+" } else { "" }
+    "${plus}${d.value}${d.unit}"
+}
+
+fn Split.set_dial(mut s: Split, id: str, value: f32) -> str {
+    for i in 0..s.dials.len() {
+        let d = s.dials[i].clone()
+        if "dial-${d.id}" != id { continue }
+        let n = std.num.clamp(value, d.min.to_f32(), d.max.to_f32()).round().to_i32()
+        if n == d.value { return "" }
+        s.dials[i].value = n
+        let text = s.dials[i].text()
+        s.message = "${d.label}, ${text}"
+        return id.clone()
+    }
+    ""
+}
+
+fn Split.change(mut s: Split, id: str, value: f32) -> str {
+    if !std.f32.is_finite(value) { return "" }
+    if !divider(id) { return s.set_dial(id, value) }
+    let l = s.layout
+    let n = 0.0f32
+    if id == "leading" && l.first.w > 0.0 {
+        n = std.num.clamp(value, NAV_MIN, l.side_max)
+        if n == l.sidebar.w { return "" }
+        s.style.sidebar = n
+        if l.second.w > 0.0 { s.style.inspector = l.inspector.w }
+    } else if id == "trailing" && l.second.w > 0.0 {
+        n = std.num.clamp(value, INFO_MIN, l.info_max)
+        if n == l.inspector.w { return "" }
+        s.style.inspector = n
+        if l.first.w > 0.0 { s.style.sidebar = l.sidebar.w }
+    } else { return "" }
+    s.measure()
+    let name = if id == "leading" { "Sidebar" } else { "Inspector" }
+    s.message = "${name}, ${n.round().to_i32()} points"
+    "resize"
+}
+
+fn Split.adjust(mut s: Split, id: str, direction: i32) -> str {
+    if direction == 0i32 { return "" }
+    if s.target(id) is .Some(t) && t.role == "slider" {
+        let n = if id == "leading" { s.layout.sidebar.w } else if id == "trailing" {
+            s.layout.inspector.w
+        } else { s.dials[t.index].value.to_f32() }
+        let step = if divider(id) { 8.0f32 } else { 1.0f32 }
+        return s.change(id, n + step * direction.to_f32())
+    }
+    ""
+}
+
+/// A cancelled grab restores the pre-gesture preferences. A completed
+/// resize commits the displayed widths, including any compression.
+fn Split.cancel(mut s: Split) {
+    if s.press is .Some(p) {
+        if divider(p.id) {
+            s.style.sidebar = p.original.sidebar
+            s.style.inspector = p.original.inspector
+            s.measure()
+        } else if p.id.starts_with("dial-") { let _ = s.set_dial(p.id, p.start) }
+    }
+    s.panel.cancel()
+    s.press = .None
+    s.hover = ""
+    s.message = ""
+}

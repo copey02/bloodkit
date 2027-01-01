@@ -1,0 +1,163 @@
+namespace loomkit
+
+// The same critically damped response as Vantage.
+
+@derive(Copy, Eq)
+struct Spring { x: f32 = 0.0, speed: f32 = 0.0 }
+
+/// Closed-form critical damping. Retarget the current position and
+/// velocity, including the velocity from a released drawer.
+fn Spring.step(mut s: Spring, to: f32, dt: f32, rate: f32, snap: bool) -> bool {
+    if !snap {
+        let d = s.x - to
+        let v = s.speed + rate * d
+        let decay = (-rate * dt).exp()
+        s.x = to + (d + v * dt) * decay
+        s.speed = (s.speed - rate * v * dt) * decay
+        if (s.x - to).abs() > 0.0007 || s.speed.abs() > 0.025 { return true }
+    }
+    s = Spring { x: to }
+    false
+}
+
+@derive(Copy)
+struct Motion {
+    nav: Spring = Spring {}
+    info: Spring = Spring {}
+    left: Spring = Spring {}
+    right: Spring = Spring {}
+    ready: bool = false
+    moving: bool = false
+}
+
+fn Split.measure(mut s: Split) {
+    s.layout = layout(s.view, s.style, Panes { phone: s.phone, sidebar: s.sidebar_open, inspector: s.inspector_open && s.has_inspector() })
+}
+
+pub fn Split.viewport(mut s: Split, next: contextmenu.View) {
+    if s.view != next {
+        s.cancel()
+        s.hover = ""
+        s.targets.clear()
+        s.reveal = true
+        s.motion.ready = false
+        s.view = next
+    }
+    let was = s.layout.compact
+    s.measure()
+    if s.layout.compact != was {
+        s.cancel()
+        s.targets.clear()
+        s.motion.ready = false
+        if s.modal == "sidebar" { s.sidebar_open = true }
+        if s.modal == "inspector" { s.inspector_open = true }
+        s.focus = ""
+        s.modal = ""
+        s.closing = ""
+        s.panel = floatpanel.Panel {}
+        s.measure()
+    }
+}
+
+fn Split.dismiss(mut s: Split) {
+    if s.modal == "" { return }
+    s.closing = s.modal.clone()
+    s.focus = s.modal.clone()
+    s.modal = ""
+    s.hover = ""
+    s.targets.clear()
+    let _ = s.panel.show(.Closed)
+}
+
+fn Split.toggle(mut s: Split, name: str) {
+    let nav = name == "sidebar"
+    if !nav && !s.has_inspector() { return }
+    s.hover = ""
+    s.focus = name.clone()
+    if s.layout.compact {
+        if s.modal == name { s.dismiss(); return }
+        if s.closing != name { s.panel = floatpanel.Panel {} }
+        s.closing = ""
+        s.modal = name.clone()
+        s.focus = "close"
+        let _ = s.panel.show(.Medium)
+    } else {
+        if nav { s.sidebar_open = !s.sidebar_open } else { s.inspector_open = !s.inspector_open }
+    }
+    if nav { s.reveal = true }
+    s.measure()
+    s.targets.clear()
+}
+
+fn Split.overlay(s: Split) -> str {
+    if s.modal != "" { s.modal.clone() } else { s.closing.clone() }
+}
+
+/// Reuse the detents, rubber band and projected release from Drift and
+/// Aloft. For a leading drawer, the same local axis runs right to left.
+fn Split.advance(mut s: Split, ms: f32, reduce: bool) {
+    let snap = reduce || !s.motion.ready
+    let rate = 42.0 - s.style.spring * 14.0
+    let dt = limit(ms, 0.0, 1000.0, 0.0) * 0.001
+    let nav = s.motion.nav.step(if s.sidebar_open { 1.0 } else { 0.0 }, dt, rate, snap)
+    let info = s.motion.info.step(if s.inspector_open && s.has_inspector() { 1.0 } else { 0.0 }, dt, rate, snap)
+    s.motion.ready = true
+    s.motion.moving = (nav || info) && !s.layout.compact
+    if !s.layout.compact {
+        let l = s.layout
+        // The tools and the artwork travel with the space freed by a
+        // collapse. Resizing with the pointer always tracks it directly.
+        let direct = snap || !s.motion.moving || s.tracking()
+        let lane = l.document_lane()
+        let _ = s.motion.left.step(l.canvas.x - lane.x, dt, rate, direct)
+        let _ = s.motion.right.step(lane.right() - l.canvas.right(), dt, rate, direct)
+        return
+    }
+    if s.overlay() == "" { return }
+    let side = s.overlay() == "sidebar"
+    let b = if side { s.layout.leading } else { s.layout.trailing }
+    let width = if side { b.h } else { b.w }
+    let height = if side { b.w } else { b.h }
+    let mid = if side { std.num.min(b.w, std.num.max(254.0f32, s.style.sidebar + 55.0)) }
+        else { std.num.min(b.h, 425.0 + (s.layout.scale - 1.0) * 95.0) }
+    let full = if side { mid } else { std.num.min(b.h, mid + 178.0) }
+    s.panel.style = floatpanel.Style { presentation: .Drawer, inset: 0.0, radius: s.style.radius,
+        drawer_width: if side { width } else { std.num.min(width, 458.0f32) }, liquid: s.style.spring }
+    let view = floatpanel.View { width, height, compact: true, reduced: snap }
+    let stops = floatpanel.Heights { peek: mid, medium: mid, full }
+    if s.panel.layout.body.w == 0.0 && !snap {
+        // Seed the closed position along the selected axis before the
+        // first reveal. A sidebar and a sheet use different axes.
+        let target = s.panel.detent
+        let _ = s.panel.show(.Closed)
+        s.panel.advance(view, floatpanel.Box {}, stops, 0.0)
+        let _ = s.panel.show(target)
+    }
+    s.panel.advance(view, floatpanel.Box {}, stops, dt * 1000.0)
+    let v = s.panel.frame.body
+    if side {
+        s.layout.sidebar = dock(box(b.x + b.w - v.y - v.h, b.y, v.h, b.h), s.layout.scale)
+    } else if s.overlay() != "" {
+        s.layout.inspector = box(b.x + v.x, b.y + v.y, v.w, v.h)
+    }
+    s.motion.moving = s.panel.moving
+    if !s.panel.moving && !s.panel.held && s.modal == "" { s.closing = "" }
+}
+
+fn Split.document_area(s: Split) -> contextmenu.Box {
+    let b = s.layout.document_lane()
+    if s.layout.compact || !s.motion.moving { return s.layout.canvas }
+    box(b.x + s.motion.left.x, b.y, b.w - s.motion.left.x - s.motion.right.x, b.h)
+}
+
+/// Keep the document subject in the visible canvas while extending the
+/// underlying image to every edge for refraction. Coordinates are logical.
+pub fn Split.backdrop(s: Split) -> contextmenu.Box {
+    let w = s.view.width
+    let h = s.view.height
+    let b = s.layout.trailing
+    let x = cx(s.document_area())
+    let dx = std.num.clamp(x - w * 0.5, -0.27 * w, 0.27 * w)
+    let dy = if s.layout.stacked { cy(b) - h * 0.5 } else { 0.0f32 }
+    box(dx - dx.abs(), dy - dy.abs(), w + dx.abs() * 2.0, h + dy.abs() * 2.0)
+}

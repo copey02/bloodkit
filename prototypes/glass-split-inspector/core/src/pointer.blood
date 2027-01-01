@@ -1,0 +1,88 @@
+namespace loomkit
+
+fn Split.point_on_panel(s: Split, pt: contextmenu.Point) -> f32 {
+    if s.overlay() == "sidebar" { s.layout.leading.right() - pt.x } else { pt.y - s.layout.trailing.y }
+}
+
+fn Split.slide(mut s: Split, p: Press, pt: contextmenu.Point) -> str {
+    if divider(p.id) {
+        let delta = if p.id == "leading" { pt.x - p.at.x } else { p.at.x - pt.x }
+        return s.change(p.id, p.start + delta)
+    }
+    if p.rail.w > 0.0 && s.target(p.id) is .Some(t) {
+        let progress = (pt.x - p.rail.x - 13.0) / (p.rail.w - 26.0)
+        return s.change(p.id, t.min + progress * (t.max - t.min))
+    }
+    ""
+}
+
+fn Split.begin(mut s: Split, at: contextmenu.Point, now: f64) -> str {
+    if s.tracking() { s.cancel(); return "" }
+    if s.closing == "sidebar" && s.layout.sidebar.contains(at) { return "" }
+    if s.closing == "inspector" && s.layout.inspector.contains(at) { return "" }
+    let id = s.hit(at)
+    let hold = Press { id: id.clone(), at, original: s.style }
+    s.focus = ""
+    s.hover = ""
+    if s.target(id) is .Some(t) && t.role == "slider" {
+        hold.start = t.number
+        if !divider(id) { hold.rail = t.box }
+    } else if s.modal != "" {
+        let b = if s.modal == "sidebar" { s.layout.sidebar } else { s.layout.inspector }
+        hold.outside = !b.contains(at)
+        if !hold.outside && id != "close" {
+            let _ = s.panel.input(.Down, s.point_on_panel(at), now * 1000.0)
+            hold.drag = s.panel.held
+        }
+    }
+    s.press = .Some(hold.clone())
+    if hold.rail.w > 0.0 { return s.slide(hold, at) }
+    ""
+}
+
+fn Split.pointer(mut s: Split, phase: sidebar.Phase, at: contextmenu.Point, time: f64) -> str {
+    if phase is .Cancel || !at.valid() || !std.f64.is_finite(time) { s.cancel(); return "" }
+    if phase is .Hover {
+        if !s.tracking() && !s.view.touch { s.hover = s.hit(at) }
+        return ""
+    }
+    if phase is .Down { return s.begin(at, time) }
+    if !s.tracking() { return "" }
+    let p = std.mem.take(mut s.press) ?? Press { id: "", at }
+    let dx = (at.x - p.at.x).abs()
+    let dy = (at.y - p.at.y).abs()
+    let side = s.modal == "sidebar"
+    let along = if side { dx } else { dy }
+    let across = if side { dy } else { dx }
+    if dx > 6.0 || dy > 6.0 { p.moved = true }
+    if p.drag && !s.panel.dragging && across > 6.0 && across > along {
+        s.panel.cancel()
+        p.drag = false
+    }
+    if phase is .Move {
+        if p.drag { let _ = s.panel.input(.Move, s.point_on_panel(at), time * 1000.0) }
+        let out = s.slide(p, at)
+        s.press = .Some(move p)
+        return out
+    }
+    if p.drag {
+        if along >= 4.0 || s.panel.dragging {
+            let _ = s.panel.input(.Up, s.point_on_panel(at), time * 1000.0)
+            if s.panel.detent is .Closed { s.dismiss() }
+            else if s.panel.detent is .Peek { let _ = s.panel.show(.Medium) }
+            return ""
+        }
+        s.panel.cancel()
+    }
+    if divider(p.id) || p.rail.w > 0.0 { return s.slide(p, at) }
+    if p.moved { return "" }
+    if p.outside {
+        s.dismiss()
+        s.focus = ""
+    } else if p.id != "" && p.id == s.hit(at) {
+        let result = s.activate(p.id)
+        s.focus = ""
+        return result
+    }
+    ""
+}

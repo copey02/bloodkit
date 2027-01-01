@@ -1,0 +1,352 @@
+namespace loomkit
+
+priv fn wide() -> contextmenu.View { contextmenu.View { width: 970.0, height: 630.0 } }
+priv fn phone() -> contextmenu.View { contextmenu.View { width: 390.0, height: 800.0, touch: true } }
+priv fn book() -> contextmenu.View {
+    contextmenu.View { width: 950.0, height: 669.0, touch: true, hinge: box(470.0, 0.0, 10.0, 669.0) }
+}
+priv fn stack() -> contextmenu.View {
+    contextmenu.View { width: 669.0, height: 950.0, touch: true, hinge: box(0.0, 470.0, 669.0, 10.0) }
+}
+
+test "reserve a usable document before assigning the two preferred widths" {
+    for w in [594.0f32, 620.0, 688.0, 768.0, 1024.0, 1900.0] {
+        let l = layout(contextmenu.View { width: w, height: 526.0 }, Style { sidebar: 352.0, inspector: 384.0 })
+        assert(!l.compact && l.canvas.w >= 191.99)
+        assert(l.sidebar.w >= NAV_MIN && l.inspector.w >= INFO_MIN)
+        assert(l.first.right() < l.second.x && l.sidebar.right() < l.canvas.x && l.inspector.x > l.canvas.right())
+        assert(l.side_max + 0.01 >= l.sidebar.w && l.info_max + 0.01 >= l.inspector.w)
+    }
+}
+
+test "narrow windows and rotated phones collapse while Duo respects both hinge axes" {
+    assert(layout(phone(), Style {}).compact)
+    assert(layout(contextmenu.View { width: 800.0, height: 332.0, touch: true }, Style {}).compact)
+    let a = layout(book(), Style {})
+    assert(!a.compact && a.folded_out && !a.stacked && a.first.right() < 470.0 && a.canvas.x > 480.0 && a.second.x > 480.0)
+    let b = layout(stack(), Style { sidebar: 352.0, inspector: 384.0 })
+    assert(b.stacked && b.canvas.y > 480.0 && b.sidebar.bottom() < 470.0 && b.inspector.bottom() < 470.0)
+    assert(b.first.right() <= b.second.x)
+}
+
+test "a missing pane returns all its space to the canvas" {
+    let both = layout(wide(), Style {})
+    assert(both.canvas.w + GAP + both.inspector.w == layout(wide(), Style {}, Panes { inspector: false }).canvas.w)
+    assert(both.canvas.w + GAP + both.sidebar.w == layout(wide(), Style {}, Panes { sidebar: false }).canvas.w)
+    assert(layout(wide(), Style {}, Panes { sidebar: false, inspector: false }).canvas == both.leading)
+}
+
+test "oversized and out of range style preferences are bounded" {
+    let style = Style { sidebar: -22.0, inspector: 800.0, radius: -1.0, blur: 92.0, tint: -1.0, spring: 2.0 }.resolved()
+    assert(style.sidebar == NAV_MIN && style.inspector == INFO_MAX)
+    assert(style.tint == 0.0 && style.spring == 1.0 && style.radius == 12.0 && style.blur == 24.0)
+    assert(style.resolved() == style)
+}
+
+priv fn catalog() -> Model {
+    let group = sidebar.Section { id: "water", title: "Waterside" }
+    group.items.push(sidebar.Item { id: "one", title: "Beach" })
+    group.items.push(sidebar.Item { id: "two", title: "Pier", disabled: true })
+    group.items.push(sidebar.Item { id: "three", title: "Lighthouse", unread: 5u32 })
+    let m = Model { customize: true }
+    m.library.navigation.sections.push(move group)
+    m.library.content = sidebar.Content { title: "Proof", paging: true }
+    m.library.details = .Some(sidebar.Inspector { heading: "Preview", action: "Reset" })
+    m.dials.push(Dial { id: "grain", label: "Grain", min: -10i32, max: 10i32, value: 1i32 })
+    m
+}
+
+priv fn mounted(v: contextmenu.View) -> Split {
+    let c = Split.new(catalog())
+    let _ = c.frame(v, 0.0, true)
+    c
+}
+
+priv fn center(c: Split, id: str) -> contextmenu.Point {
+    let .Some(t) = c.target(id) else { assert(false); return contextmenu.Point {} }
+    contextmenu.Point { x: cx(t.box), y: cy(t.box) }
+}
+
+priv fn nudge(p: contextmenu.Point, x: f32, y: f32 = 0.0) -> contextmenu.Point {
+    contextmenu.Point { x: p.x + x, y: p.y + y }
+}
+
+test "delegating selection to Vantage skips disabled rows and reveals the chosen group" {
+    let c = mounted(wide())
+    assert(c.selected() == "one" && !c.select("two") && !c.select("absent"))
+    assert(c.handle(.Activate("item-two")) == "")
+    let _ = c.handle(.Activate("group-water"))
+    let _ = c.frame(wide())
+    assert(c.target("item-one") is .None)
+    assert(c.select("three"))
+    let _ = c.frame(wide())
+    let .Some(row) = c.target("item-three") else { assert(false); return }
+    assert(row.selected && row.label == "Lighthouse, 5 unread")
+}
+
+test "duplicate IDs and invalid ranges leave the active selection and grab alone" {
+    let c = mounted(wide())
+    let p = center(c, "leading")
+    let _ = c.handle(.Pointer(.Down, p, 0.0))
+    let m = catalog()
+    m.library.navigation.sections[0].items[1].id = "one"
+    assert(!c.replace(move m))
+    let m = catalog()
+    m.dials[0].min = 10i32
+    assert(!c.replace(move m))
+    let m = catalog()
+    m.dials.push(Dial { id: "grain", label: "Mix" })
+    assert(!c.replace(move m))
+    assert(c.tracking() && c.selected() == "one" && c.value("grain") == 1i32)
+    assert(c.handle(.Pointer(.Up, nudge(p, 10.0), 0.5)) == "resize")
+}
+
+test "each divider follows its pointer and preserves the opposite pane" {
+    let c = mounted(wide())
+    for id in ["leading", "trailing"] {
+        let p = center(c, id)
+        let dx = if id == "leading" { 45.0f32 } else { -37.0f32 }
+        let _ = c.handle(.Pointer(.Down, p, 0.0))
+        assert(c.handle(.Pointer(.Move, nudge(p, dx), 0.2)) == "resize")
+        let _ = c.frame(wide(), 8.0)
+        assert(center(c, id).x == p.x + dx)
+        let _ = c.handle(.Pointer(.Up, nudge(p, dx), 0.4))
+        assert(!c.tracking() && c.layout.sidebar.w == 261.0)
+        assert(c.layout.inspector.w == (if id == "leading" { 228.0 } else { 265.0 }))
+    }
+    assert(cx(c.backdrop()) == cx(c.layout.canvas))
+}
+
+test "cancel and escape restore both preferences on a compressed desktop" {
+    let v = contextmenu.View { width: 680.0, height: 430.0 }
+    let c = mounted(v)
+    let start = c.style
+    for escape in [true, false] {
+        let p = center(c, "trailing")
+        let _ = c.handle(.Pointer(.Down, p, 0.0))
+        let _ = c.handle(.Pointer(.Move, nudge(p, 900.0), 0.2))
+        assert(c.layout.inspector.w == INFO_MIN)
+        let _ = c.handle(if escape { .Key("escape") } else { .Cancel })
+        assert(c.style == start && c.inspector_open && !c.tracking())
+        assert(c.handle(.Pointer(.Up, p, 0.3)) == "")
+    }
+}
+
+test "the last drag position and keyboard changes clamp to real layout constraints" {
+    let c = mounted(wide())
+    assert(c.handle(.Set("leading", -200.0)) == "resize")
+    let _ = c.frame(wide())
+    assert(c.layout.sidebar.w == NAV_MIN && c.handle(.Adjust("leading", -1i32)) == "")
+    let _ = c.handle(.Focus("trailing"))
+    let _ = c.handle(.Key("left"))
+    assert(c.layout.inspector.w == 236.0 && c.take_announcement() == "Inspector, 236 points")
+    let _ = c.handle(.Key("end"))
+    assert(c.layout.inspector.w == INFO_MAX)
+    let _ = c.handle(.Key("home"))
+    assert(c.layout.inspector.w == INFO_MIN)
+    let _ = c.handle(.Key("right"))
+    assert(c.layout.inspector.w == INFO_MIN)
+    assert(c.take_announcement() == "")
+}
+
+test "changing posture cancels a resize without dropping the preferred sizes" {
+    let c = mounted(wide())
+    let p = center(c, "leading")
+    let _ = c.handle(.Pointer(.Down, p, 1.0))
+    let _ = c.handle(.Pointer(.Move, nudge(p, 82.0), 1.1))
+    let _ = c.frame(phone())
+    assert(!c.tracking() && c.layout.compact)
+    let _ = c.handle(.Pointer(.Up, p, 2.0))
+    let _ = c.frame(book())
+    assert(c.layout.sidebar.w == 216.0 && c.target("leading") is .Some(_))
+    let _ = c.frame(stack())
+    assert(c.layout.stacked && c.layout.inspector.w == 228.0 && c.target("trailing") is .Some(_))
+}
+
+test "a focus session restores the two visibility choices independently" {
+    let c = mounted(wide())
+    let _ = c.handle(.Key("inspector"))
+    let _ = c.frame(wide(), 0.0, true)
+    assert(c.target("trailing") is .None && c.target("leading") is .Some(_))
+    let _ = c.handle(.Key("focus"))
+    let _ = c.frame(wide(), 0.0, true)
+    assert(!c.sidebar_open && !c.inspector_open)
+    let _ = c.handle(.Key("focus"))
+    let _ = c.frame(wide(), 0.0, true)
+    assert(c.sidebar_open && !c.inspector_open)
+}
+
+test "a collapse reverses in place, stops and honors reduced motion" {
+    let c = mounted(wide())
+    let a = c.document_area()
+    let _ = c.handle(.Key("sidebar"))
+    let f = c.frame(wide(), 40.0)
+    let mid = c.document_area()
+    assert(f.moving && mid.x < a.x && mid.x > c.layout.canvas.x)
+    let _ = c.handle(.Key("sidebar"))
+    let _ = c.frame(wide(), 0.0)
+    assert(c.document_area() == mid)
+    let _ = c.frame(wide(), 1000.0)
+    assert(!c.frame(wide(), 0.0).moving && c.document_area() == a)
+    let _ = c.handle(.Key("inspector"))
+    assert(!c.frame(wide(), 1.0, true).moving && c.target("trailing") is .None)
+}
+
+test "tab and pane navigation skip unavailable controls" {
+    let c = mounted(wide())
+    let _ = c.handle(.Key("tab"))
+    assert(c.focus == "sidebar")
+    let _ = c.handle(.Key("pane"))
+    assert(c.focus == "group-water")
+    let _ = c.handle(.Key("tab"))
+    let _ = c.handle(.Key("down"))
+    assert(c.focus == "item-three")
+    assert(c.handle(.Key("enter")) == "select" && c.selected() == "three")
+    let _ = c.handle(.Key("backtab"))
+    assert(c.focus == "item-one")
+    let _ = c.handle(.Key("pane"))
+    assert(c.focus == "dial-grain")
+}
+
+test "narrow sheets isolate input, capture focus and hand it back on escape" {
+    let c = mounted(phone())
+    let _ = c.handle(.Key("inspector"))
+    let _ = c.frame(phone(), 0.0, true)
+    assert(c.caption() == "Preview" && c.focus == "close")
+    assert(c.target("sidebar") is .None && c.target("leading") is .None)
+    assert(c.handle(.Activate("next")) == "" && c.handle(.Key("style")) == "")
+    let _ = c.handle(.Key("backtab"))
+    assert(c.focus == "action")
+    let _ = c.handle(.Key("tab"))
+    assert(c.focus == "close")
+    let _ = c.handle(.Key("escape"))
+    let _ = c.frame(phone(), 0.0, true)
+    assert(c.modal == "" && c.focus == "inspector")
+}
+
+test "launching the other drawer resets the motion axis and a reversal stays continuous" {
+    let c = mounted(phone())
+    let _ = c.handle(.Key("sidebar"))
+    let _ = c.frame(phone(), 24.0)
+    assert(c.layout.sidebar.x < c.layout.leading.x && c.layout.sidebar.h < c.layout.leading.h)
+    let _ = c.handle(.Key("escape"))
+    let _ = c.frame(phone(), 30.0)
+    let x = c.layout.sidebar.x
+    let _ = c.handle(.Key("sidebar"))
+    let _ = c.frame(phone())
+    assert(c.layout.sidebar.x == x)
+    let _ = c.handle(.Key("escape"))
+    let _ = c.handle(.Key("inspector"))
+    let _ = c.frame(phone(), 45.0)
+    assert(c.layout.inspector.y > 400.0 && c.layout.inspector.x == c.layout.trailing.x)
+    let _ = c.frame(phone(), 0.0, true)
+    assert(c.layout.inspector.bottom() == c.layout.trailing.bottom())
+}
+
+test "a tap outside the sheet dismisses without activating the covered arrow" {
+    let c = mounted(phone())
+    let pt = center(c, "next")
+    let _ = c.handle(.Key("sidebar"))
+    let _ = c.frame(phone(), 0.0, true)
+    let _ = c.handle(.Pointer(.Down, pt, 0.0))
+    assert(c.handle(.Pointer(.Up, pt, 0.1)) == "")
+    assert(c.modal == "" && c.revision == 0u64)
+}
+
+test "sheet detents, drag cancellation and a projected swipe to dismiss" {
+    let c = mounted(phone())
+    let _ = c.handle(.Key("inspector"))
+    let _ = c.frame(phone(), 0.0, true)
+    let medium = c.layout.inspector
+    let _ = c.handle(.Activate("expand"))
+    let _ = c.frame(phone(), 0.0, true)
+    assert(c.layout.inspector.h > medium.h)
+    let _ = c.handle(.Activate("expand"))
+    let _ = c.frame(phone(), 0.0, true)
+    let p = center(c, "expand")
+    for cancel in [true, false] {
+        let _ = c.handle(.Pointer(.Down, p, 2.0))
+        let _ = c.handle(.Pointer(.Move, nudge(p, 1.0, 85.0), 2.05))
+        assert(c.panel.dragging)
+        if cancel { let _ = c.handle(.Cancel) }
+        else { let _ = c.handle(.Pointer(.Up, nudge(p, 1.0, 222.0), 2.10)) }
+        let _ = c.frame(phone(), 0.0, true)
+        if cancel { assert(c.modal == "inspector" && c.layout.inspector == medium) }
+    }
+    assert(c.modal == "")
+}
+
+test "horizontal navigation drags dismiss but a perpendicular swipe never selects" {
+    let c = mounted(phone())
+    let _ = c.handle(.Key("sidebar"))
+    let _ = c.frame(phone(), 0.0, true)
+    let p = center(c, "item-three")
+    let _ = c.handle(.Pointer(.Down, p, 0.0))
+    let _ = c.handle(.Pointer(.Move, nudge(p, 0.0, 47.0), 0.05))
+    let _ = c.handle(.Pointer(.Up, p, 0.1))
+    assert(c.modal == "sidebar" && c.selected() == "one")
+    let _ = c.handle(.Pointer(.Down, p, 1.0))
+    let _ = c.handle(.Pointer(.Move, nudge(p, -74.0), 1.05))
+    let _ = c.handle(.Pointer(.Up, nudge(p, -130.0), 1.08))
+    assert(c.modal == "" && c.selected() == "one")
+}
+
+test "dial cancellation rolls back and the next press commits without moving the sheet" {
+    let c = mounted(phone())
+    let _ = c.handle(.Key("inspector"))
+    let _ = c.frame(phone(), 0.0, true)
+    let p = center(c, "dial-grain")
+    let _ = c.handle(.Pointer(.Down, p, 0.0))
+    let _ = c.handle(.Pointer(.Move, nudge(p, 600.0, 300.0), 0.1))
+    assert(c.value("grain") == 10i32 && !c.panel.held)
+    let _ = c.handle(.Cancel)
+    assert(c.value("grain") == 1i32)
+    let _ = c.handle(.Pointer(.Down, p, 1.0))
+    let _ = c.handle(.Pointer(.Up, nudge(p, -999.0), 1.1))
+    assert(c.value("grain") == -10i32 && c.modal == "inspector")
+}
+
+test "a suspended or replaced document ignores the old release" {
+    let c = mounted(wide())
+    for swap in [false, true] {
+        let p = center(c, "next")
+        let _ = c.handle(.Pointer(.Down, p, 0.0))
+        if swap { assert(c.replace(Model {})) }
+        else { let _ = c.handle(.Suspend) }
+        let _ = c.frame(wide(), 0.0, true)
+        assert(c.handle(.Pointer(.Up, p, 0.3)) == "" && !c.tracking())
+    }
+    assert(!c.has_inspector() && c.target("inspector") is .None)
+}
+
+test "an iPhone rotation stays compact through UIKit intermediate sizes but a hinge wins" {
+    let c = mounted(phone())
+    c.phone = true
+    let _ = c.handle(.Key("inspector"))
+    for w in [402.0f32, 538.0, 605.0, 609.0, 690.0, 748.0] {
+        let _ = c.frame(contextmenu.View { width: w, height: 1153.0 - w, touch: true }, 12.0)
+        assert(c.modal == "inspector" && c.layout.compact && c.target("close") is .Some(_))
+    }
+    let _ = c.frame(book())
+    assert(!c.layout.compact && c.modal == "" && c.target("trailing") is .Some(_))
+}
+
+test "the landscape Duo status strip can sit on either outside edge" {
+    // The 951 point screen exposes 867 safe points. Its hinge stays at
+    // screen center even though that is no longer the safe area's center.
+    for leading in [true, false] {
+        let mid = if leading { 475.5f32 } else { 391.5f32 }
+        let v = contextmenu.View { width: 867.0, height: 635.0, touch: true, hinge: box(mid - 6.0, 0.0, 12.0, 635.0) }
+        let s = mounted(v)
+        assert(!s.layout.compact && s.layout.canvas_leading == leading)
+        assert(s.target("leading") is .Some(_) && s.target("trailing") is .Some(_))
+        assert(s.handle(.Set("leading", 300.0)) == "resize")
+        assert(s.handle(.Set("trailing", 300.0)) == "resize")
+        let _ = s.frame(v)
+        assert(s.layout.canvas.w >= 192.0 && s.layout.sidebar.right() < mid && s.layout.inspector.x > mid)
+        for t in s.targets.view_of() {
+            if t.field == "canvas" && leading { assert(t.box.right() < mid - 6.0) }
+            else if t.field == "canvas" { assert(t.box.x > mid + 6.0) }
+        }
+    }
+}

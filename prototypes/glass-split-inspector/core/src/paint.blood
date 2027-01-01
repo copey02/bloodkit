@@ -1,0 +1,106 @@
+namespace loomkit
+
+/// Both hosts consume the same ordered glass, ink and accessibility
+/// lists. Hit testing never depends on host glyph measurements.
+struct Paint {
+    frame: glasscontrols.Frame = glasscontrols.Frame {}
+    lane: contextmenu.Box
+    active: bool = true
+    alpha: f32 = 1.0
+    hover: str = ""
+    accent: u32 = 0xFFFFFFu32
+    scale: f32 = 1.0
+}
+
+fn inset(b: contextmenu.Box, n: f32) -> contextmenu.Box {
+    box(b.x + n, b.y + n, b.w - n * 2.0, b.h - n * 2.0)
+}
+
+fn Paint.text(mut p: Paint, text: str, b: contextmenu.Box, size: f32, weight: u32,
+    alpha: f32 = 1.0, align: str = "left", color: u32 = 0xFFFFFFu32) {
+    if text == "" || b.w < 1.0 || b.h < 1.0 { return }
+    p.frame.ink.push(glasscontrols.Ink { kind: "text", box: b, text: text.clone(),
+        size, weight, alpha: p.alpha * alpha, align: align.clone(), color })
+}
+
+fn Paint.icon(mut p: Paint, name: str, x: f32, y: f32, size: f32, alpha: f32 = 1.0, color: u32 = 0xFFFFFFu32) {
+    if name == "" { return }
+    p.frame.ink.push(glasscontrols.Ink { kind: "icon", text: name.clone(),
+        box: box(x - size * 0.5, y - size * 0.5, size, size), size, weight: 550u32, alpha: p.alpha * alpha, color })
+}
+
+fn Paint.fill(mut p: Paint, b: contextmenu.Box, radius: f32, alpha: f32, color: u32 = 0xFFFFFFu32) {
+    p.frame.ink.push(glasscontrols.Ink { kind: "fill", box: b, size: radius, alpha: p.alpha * alpha, color })
+}
+
+fn Paint.lens(mut p: Paint, id: str, b: contextmenu.Box, radius: f32, kind: str = "plate") {
+    if b.w < 1.0 || b.h < 1.0 { return }
+    p.frame.lenses.push(glasscontrols.Lens { id: id.clone(), kind: kind.clone(), box: b,
+        radius: std.num.min(radius, std.num.min(b.w, b.h) * 0.5), opacity: p.alpha })
+}
+
+fn Paint.hit(mut p: Paint, move t: glasscontrols.Target) {
+    let b = t.box
+    if !p.active || b.x + 0.02 < p.lane.x || b.y + 0.02 < p.lane.y ||
+        b.right() > p.lane.right() + 0.02 || b.bottom() > p.lane.bottom() + 0.02 ||
+        b.w < 43.99 || b.h < 43.99 { return }
+    p.frame.targets.push(move t)
+}
+
+struct ButtonState {
+    selected: bool = false
+    disabled: bool = false
+    value: str = ""
+}
+
+fn Paint.control(mut p: Paint, id: str, parent: str, label: str, b: contextmenu.Box, symbol: str,
+    state: ButtonState = ButtonState {}) {
+    let selected = state.selected
+    let disabled = state.disabled
+    let down = p.frame.pressed == id
+    if !disabled && (down || id == p.hover) { p.fill(inset(b, 3.0), 19.0, if down { 0.24 } else { 0.114 }) }
+    if symbol != "" {
+        p.icon(symbol, cx(b), cy(b), if down { 16.0 } else { 18.0 }, if disabled { 0.36 } else { 1.0 },
+            if selected { p.accent } else { 0xFFFFFFu32 })
+    }
+    p.hit(glasscontrols.Target { id: id.clone(), role: "button", value: state.value.clone(), box: b,
+        field: parent.clone(), label: label.clone(), selected, disabled })
+}
+
+fn Paint.handle(mut p: Paint, id: str, b: contextmenu.Box, width: f32, max: f32) {
+    let nav = id == "leading"
+    let low = if nav { NAV_MIN } else { INFO_MIN }
+    if b.h < 44.0 || max - low < 0.1 { return }
+    let lit = p.frame.pressed == id || p.frame.focus == id || p.hover == id
+    let line = box(cx(b) - 2.0, cy(b) - 19.0, 4.0, 38.0)
+    p.fill(inset(line, -1.25), 3.25, 0.35, 0x051122u32)
+    p.fill(line, 2.0, if lit { 1.0 } else { 0.78 }, if lit { p.accent } else { 0xFFFFFFu32 })
+    p.hit(glasscontrols.Target { id: id.clone(), role: "slider", field: if nav { "nav" } else { "info" },
+        label: if nav { "Sidebar width" } else { "Inspector width" },
+        value: "${width.round().to_i32()} points", number: width, min: low, max, box: b })
+}
+
+fn Paint.header(mut p: Paint, b: contextmenu.Box, label: str, group: str, modal: bool) {
+    let y = b.y + 29.0
+    let size = std.num.min(23.0f32, 19.0 * p.scale)
+    let width = b.w - (if modal { 72.0f32 } else { 37.0f32 })
+    p.text(label, box(b.x + 19.0, y - 18.0, width, 36.0), size, 680u32)
+    if modal {
+        let close = box(b.right() - 50.0, b.y + 7.0, 44.0, 44.0)
+        p.fill(inset(close, 6.0), 16.0, 0.13)
+        p.control("close", group, "Close ${label}", close, "xmark")
+    }
+    p.fill(box(b.x + 17.0, b.y + 54.0, b.w - 34.0, 0.75), 0.0, 0.16)
+}
+
+fn Paint.pages(mut p: Paint, group: str, b: contextmenu.Box, index: u64, count: u64) {
+    if count <= 1u64 { return }
+    let y = b.bottom() - 52.0
+    let title = if group == "nav" { "navigation" } else { "inspector" }
+    p.control("${group}-prev", group, "Previous ${title} page", box(b.x + 15.0, y, 44.0, 44.0),
+        "chevron.up", ButtonState { disabled: index == 0u64 })
+    p.text("${index + 1u64} / ${count}", box(b.x + 60.0, y, b.w - 120.0, 44.0),
+        12.0 * p.scale, 550u32, 0.8, "center")
+    p.control("${group}-next", group, "Next ${title} page", box(b.right() - 59.0, y, 44.0, 44.0),
+        "chevron.down", ButtonState { disabled: index + 1u64 >= count })
+}

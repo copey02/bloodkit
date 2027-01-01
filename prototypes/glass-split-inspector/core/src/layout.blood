@@ -1,0 +1,124 @@
+namespace loomkit
+
+fn box(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box {
+    contextmenu.Box { x, y, w: std.num.max(0.0f32, w), h: std.num.max(0.0f32, h) }
+}
+
+fn cx(b: contextmenu.Box) -> f32 { b.x + b.w * 0.5 }
+fn cy(b: contextmenu.Box) -> f32 { b.y + b.h * 0.5 }
+
+/// In a book, put the document controls on a display with room for its
+/// accessory pane. In a stack, both accessory panes share the upper display.
+/// A hinge never passes through a control, even during a resize.
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub leading: contextmenu.Box = contextmenu.Box {}
+    pub trailing: contextmenu.Box = contextmenu.Box {}
+    pub sidebar: contextmenu.Box = contextmenu.Box {}
+    pub canvas: contextmenu.Box = contextmenu.Box {}
+    pub inspector: contextmenu.Box = contextmenu.Box {}
+    pub first: contextmenu.Box = contextmenu.Box {}
+    pub second: contextmenu.Box = contextmenu.Box {}
+    pub side_max: f32 = NAV_MAX
+    pub info_max: f32 = INFO_MAX
+    pub compact: bool = false
+    pub folded_out: bool = false
+    pub stacked: bool = false
+    pub canvas_leading: bool = false
+    pub scale: f32 = 1.0
+}
+
+fn Layout.document_lane(l: Layout) -> contextmenu.Box {
+    if l.canvas_leading { l.leading } else { l.trailing }
+}
+
+fn dock(lane: contextmenu.Box, scale: f32) -> contextmenu.Box {
+    let h = std.num.min(lane.h, 426.0 + (scale - 1.0) * 103.0)
+    box(lane.x, cy(lane) - h * 0.5, lane.w, h)
+}
+
+fn grip(b: contextmenu.Box, trailing: bool) -> contextmenu.Box {
+    // The 44-point grab area extends into the document. Leave the
+    // floating tools and the paging controls clear in shallow windows.
+    let h = std.num.min(144.0f32, b.h - 140.0)
+    let x = if trailing { b.x - GAP * 0.5 } else { b.right() + GAP * 0.5 }
+    box(x - 22.0, cy(b) - h * 0.5, 44.0, h)
+}
+
+@derive(Copy, Eq)
+pub struct Panes {
+    pub sidebar: bool = true
+    pub inspector: bool = true
+    pub phone: bool = false
+}
+
+/// Compute all three columns together. Reduce both preferred widths in
+/// proportion to their available slack before sacrificing the canvas.
+pub fn layout(view: contextmenu.View, style: Style, panes: Panes = Panes {}) -> Layout {
+    let side = panes.sidebar
+    let info = panes.inspector
+    let s = style.resolved()
+    let a = view.lane(contextmenu.Point {})
+    let b = view.lane(contextmenu.Point { x: view.width, y: view.height })
+    let split = a != b
+    let stack = split && b.y > a.y
+    let scale = limit(view.scale, 1.0, 1.55, 1.0)
+    // On a Duo the system status area can take a strip off just one
+    // display. Choose the other lane before dropping into drawer mode.
+    let prefer_left = split && !stack && b.w < INFO_MIN + GAP + s.canvas_min
+    let compact = if split {
+        if stack { a.w < NAV_MIN + INFO_MIN + 60.0 }
+        else if prefer_left { a.w < NAV_MIN + GAP + s.canvas_min || b.w < INFO_MIN + 30.0 }
+        else { a.w < NAV_MIN + 30.0 }
+    } else {
+        panes.phone || a.w < NAV_MIN + INFO_MIN + GAP * 2.0 + s.canvas_min ||
+            (view.touch && std.num.min(view.width, view.height) < 540.0)
+    }
+    let canvas_leading = prefer_left && !compact
+    let l = Layout { leading: a, trailing: b, canvas: if canvas_leading { a } else { b },
+        compact, folded_out: split, stacked: stack, scale, canvas_leading }
+    if compact { return l }
+    let left = if side { s.sidebar } else { 0.0f32 }
+    let right = if info { s.inspector } else { 0.0f32 }
+    if split && !stack {
+        let reserve = GAP + s.canvas_min
+        l.side_max = std.num.min(NAV_MAX, a.w - (if canvas_leading { reserve } else { 30.0f32 }))
+        l.info_max = std.num.min(INFO_MAX, b.w - (if canvas_leading { 30.0f32 } else { reserve }))
+        left = std.num.min(left, l.side_max)
+        right = std.num.min(right, l.info_max)
+    } else {
+        let room = a.w - (if stack { 0.0f32 } else { s.canvas_min })
+        let margin = if stack { 30.0f32 } else { GAP }
+        let nav_gap = if side { margin } else { 0.0f32 }
+        let info_gap = if info { margin } else { 0.0f32 }
+        let available = room - nav_gap - info_gap
+        if left + right > available {
+            let base = if side { NAV_MIN } else { 0.0f32 }
+            let end = if info { INFO_MIN } else { 0.0f32 }
+            let extra = available - base - end
+            let amount = extra / (left + right - base - end)
+            left = base + (left - base) * amount
+            right = end + (right - end) * amount
+        }
+        l.side_max = std.num.min(NAV_MAX, room - right - info_gap - margin)
+        l.info_max = std.num.min(INFO_MAX, room - left - nav_gap - margin)
+    }
+    // Round-off at a fully compressed width cannot invert a range.
+    l.side_max = std.num.max(NAV_MIN, l.side_max)
+    l.info_max = std.num.max(INFO_MIN, l.info_max)
+    let end = if stack { a } else { b }
+    if side {
+        l.sidebar = dock(box(a.x, a.y, left, a.h), scale)
+        l.first = grip(l.sidebar, false)
+        if !split || canvas_leading {
+            l.canvas.x = l.sidebar.right() + GAP
+            l.canvas.w = a.right() - l.canvas.x
+        }
+    }
+    if info {
+        l.inspector = dock(box(end.right() - right, end.y, right, end.h), scale)
+        l.second = grip(l.inspector, true)
+        if !stack && !canvas_leading { l.canvas.w = l.inspector.x - GAP - l.canvas.x }
+    }
+    l
+}

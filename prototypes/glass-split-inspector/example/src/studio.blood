@@ -1,0 +1,125 @@
+namespace atelier
+
+@derive(Copy, Eq)
+struct Print {
+    exposure: i32 = 0i32
+    saturation: i32 = 100i32
+    warmth: i32 = 0i32
+    favorite: bool = false
+}
+
+/// The artwork and its adjustments are owned by the demo. Applications
+/// can use loomkit.Split without a library of images or this state.
+pub struct Studio {
+    pub split: loomkit.Split = loomkit.Split {}
+    pub demo: bool = false
+    pub current: u64 = 0u64
+    edits: Vec<Print> = Vec.new()
+    announcement: str = ""
+}
+
+priv fn name(i: u64) -> str {
+    match i { 0u64 => "North Light", 1u64 => "The Coast", 2u64 => "Water Lilies", 3u64 => "Last Lift", _ => "Daybreak" }
+}
+
+priv fn symbol(i: u64) -> str {
+    match i { 0u64 => "sun.horizon", 1u64 => "water.waves", 2u64 => "leaf", 3u64 => "mountain.2", _ => "sun.max" }
+}
+
+pub fn Studio.file(s: Studio) -> str {
+    if !s.demo { return "" }
+    match s.current { 0u64 => "Beacon", 1u64 => "Coast", 2u64 => "Pond", 3u64 => "Lift", _ => "Dawn" }
+}
+
+priv fn palette(i: u64) -> Vec<u32> {
+    let colors: Vec<u32> = Vec.new()
+    let values = match i {
+        0u64 => [0x102E53u32, 0x237880u32, 0xECE1C4u32, 0xFFAE43u32, 0xF15F43u32],
+        1u64 => [0x143769u32, 0x388DACu32, 0x60BCB4u32, 0xFFE1AEu32, 0xEC794Au32],
+        2u64 => [0x132F44u32, 0x2F6E69u32, 0x94AE54u32, 0xE9DE8Bu32, 0xFF999Du32],
+        3u64 => [0x0C2948u32, 0x245181u32, 0xF3C498u32, 0xF37D55u32, 0xD53212u32],
+        _ => [0x32204Du32, 0x824479u32, 0xDF757Au32, 0xFAB678u32, 0xF8ECBDu32],
+    }
+    for color in values { colors.push(color) }
+    colors
+}
+
+pub fn Studio.new() -> Studio {
+    let s = Studio { demo: true }
+    let nav = sidebar.Navigation { title: "Library" }
+    for first in [true, false] {
+        let section = sidebar.Section { id: if first { "water" } else { "sky" }, title: if first { "Waterside" } else { "Highlands" } }
+        for i in 0..5u64 {
+            if first != (i < 3u64) { continue }
+            s.edits.push(Print {})
+            section.items.push(sidebar.Item { id: "print${i}", title: name(i), symbol: symbol(i) })
+        }
+        nav.sections.push(move section)
+    }
+    s.split = loomkit.Split.new(loomkit.Model { library: sidebar.Model { navigation: move nav }, customize: true })
+    s.display()
+    s
+}
+
+pub fn Studio.favorite(s: Studio) -> bool { s.demo && s.edits[s.current].favorite }
+
+fn Studio.display(mut s: Studio) {
+    let i = s.current
+    let e = s.edits[i]
+    let info = sidebar.Inspector { heading: "Inspector", action: "Reset edits", colors: palette(i) }
+    let content = sidebar.Content { title: name(i), subtitle: "Print ${i + 1u64} of 5", paging: true }
+    content.tools.push(sidebar.Tool { id: "favorite", selected: e.favorite,
+        label: if e.favorite { "Remove from favorites" } else { "Add to favorites" },
+        symbol: if e.favorite { "heart.fill" } else { "heart" } })
+    let dials: Vec<loomkit.Dial> = Vec.new()
+    dials.push(loomkit.Dial { id: "light", label: "Exposure", min: -50i32, max: 50i32, value: e.exposure })
+    dials.push(loomkit.Dial { id: "color", label: "Color", max: 160i32, value: e.saturation, unit: "%" })
+    dials.push(loomkit.Dial { id: "warmth", label: "Warmth", min: -50i32, max: 50i32, value: e.warmth })
+    let _ = s.split.document(move content, move info, move dials)
+}
+
+fn Studio.save(mut s: Studio) {
+    s.edits[s.current].exposure = s.split.value("light")
+    s.edits[s.current].saturation = s.split.value("color")
+    s.edits[s.current].warmth = s.split.value("warmth")
+}
+
+pub fn Studio.grade(s: Studio) -> glasscontrols.Grade {
+    if !s.demo { return glasscontrols.Grade {} }
+    glasscontrols.Grade { gain: 1.0 + s.split.value("light").to_f32() * 0.009,
+        warmth: s.split.value("warmth").to_f32() * 0.009, saturation: s.split.value("color").to_f32() * 0.01 }
+}
+
+pub fn Studio.handle(mut s: Studio, move event: loomkit.Event) -> str {
+    s.announcement = ""
+    let action = s.split.handle(move event)
+    if !s.demo || action == "" { return action }
+    if action == "previous" || action == "next" || action == "select" {
+        s.save()
+        if action == "select" {
+            for i in 0..5u64 { if s.split.selected() == "print${i}" { s.current = i } }
+        } else {
+            s.current = (s.current + (if action == "previous" { 4u64 } else { 1u64 })) % 5u64
+            let _ = s.split.select("print${s.current}")
+        }
+        s.display()
+        s.announcement = name(s.current)
+    } else if action == "tool-favorite" {
+        s.save()
+        let chosen = !s.favorite()
+        s.edits[s.current].favorite = chosen
+        s.display()
+        s.announcement = if chosen { "Added to favorites" } else { "Removed from favorites" }
+    } else if action == "action" {
+        let chosen = s.favorite()
+        s.edits[s.current] = Print { favorite: chosen }
+        s.display()
+        s.announcement = "Adjustments reset"
+    }
+    action
+}
+
+pub fn Studio.announce(mut s: Studio) -> str {
+    let text = s.split.take_announcement()
+    if s.announcement != "" { std.mem.take(mut s.announcement) } else { text.clone() }
+}
