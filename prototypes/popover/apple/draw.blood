@@ -1,0 +1,162 @@
+namespace drift
+
+/// The supplied print has a 45:32 aspect ratio. Pin positions are relative
+/// to the usable canvas for an arbitrary replacement photograph.
+fn artwork(v: floatpanel.View, screen_w: f32, screen_h: f32, touch: bool) -> trail.Photo {
+    let w = std.num.max(screen_w, v.width)
+    let h = std.num.max(screen_h, v.height)
+    let factor = std.num.max(w / 45.0, h / 32.0)
+    let bottom = if touch { std.num.min(34.0f32, h - v.height) } else { 0.0f32 }
+    let top = h - v.height - bottom
+    trail.Photo { left: (v.width - 45.0 * factor) * 0.5, top: (h - 32.0 * factor) * 0.5 - top,
+        width: factor * 45.0, height: factor * 32.0 }
+}
+
+fn Win.present(mut w: Win, view: floatpanel.View, photo: trail.Photo, scale: f32, now: f64, hidden: bool) {
+    let dt = if w.time < 0.0 || w.hidden || hidden { 0.0f32 } else { ((now - w.time) * 1000.0).to_f32() }
+    w.time = now
+    w.hidden = hidden
+    if hidden { w.guide.panel.cancel() }
+    w.style = w.material()
+    w.guide.panel.style = w.style
+    w.guide.advance(view, photo, scale, dt * w.speed())
+}
+
+fn stop_icon(i: u32) -> str {
+    match i { 0u32 => "mountain.2", 1u32 => "light.beacon.max", _ => "sailboat" }
+}
+
+fn content(mut cv: bloodkit.CanvasScope<Msg>, guide: trail.Guide, mut part: bloodkit.GlassPanel) {
+    let c = guide.content()
+    let i = guide.active
+    let saved = guide.bookmarked(i)
+    let full = guide.panel.detent is .Full
+    cv.panel_grip(mut part, "trail", c.handle, if full { "Collapse drawer" } else { "Expand drawer" }) { e => .Resize(e) }
+    part.items.push(bloodkit.PanelItem { kind: .Heading, bounds: c.heading, text: trail.title(i), detail: trail.caption(i) })
+    cv.panel_button(mut part, "save", bloodkit.PanelItem {
+        kind: .Round, bounds: c.save, symbol: if saved { "bookmark.fill" } else { "bookmark" },
+    }, if saved { "Remove bookmark" } else { "Save stop" }, .Save)
+    cv.panel_button(mut part, "close", bloodkit.PanelItem { kind: .Round, bounds: c.close, symbol: "xmark" }, "Close", .Dismiss)
+    cv.panel_button(mut part, "details", bloodkit.PanelItem {
+        kind: .Action, bounds: c.details, text: if full { "Less" } else { "Stops" }, symbol: "list.bullet", opacity: c.buttons,
+    }, if full { "Hide stops" } else { "Show all stops" }, .Details)
+    cv.panel_button(mut part, "next", bloodkit.PanelItem {
+        kind: .Primary, bounds: c.next, text: "Next stop", symbol: "arrow.forward", opacity: c.buttons,
+    }, "Next stop", .Next)
+    if c.row_alpha(0u32) <= 0.0 { return }
+    if !c.horizontal { part.items.push(bloodkit.PanelItem { kind: .Divider, bounds: c.rows, opacity: c.row_alpha(0u32) }) }
+    for j in 0..3u32 {
+        let alpha = c.row_alpha(j)
+        if alpha == 0.0 { break }
+        let name = trail.title(j)
+        let distance = trail.distance(j)
+        let selected = if i == j { ", selected" } else { "" }
+        cv.panel_button(mut part, "stop-${j}", bloodkit.PanelItem {
+            kind: if c.horizontal { .Round } else { .Row }, bounds: c.row(j), symbol: stop_icon(j), text: name.clone(),
+            detail: distance.clone(), selected: i == j, opacity: alpha,
+        }, "${name}, ${distance}${selected}", .Pick(j))
+    }
+}
+
+fn show_trail(mut cv: bloodkit.CanvasScope<Msg>, w: Win, view: floatpanel.View, photo: trail.Photo) {
+    let f = w.guide.panel.frame
+    let open = !(w.guide.panel.detent is .Closed)
+    let part = bloodkit.GlassPanel {
+        frame: f, style: w.style, appearance: w.appearance, moving: w.guide.panel.moving, scale: w.guide.scale,
+        interactive: open,
+    }
+    if open {
+        cv.panel_background("outside", floatpanel.Box { w: cv.width, h: cv.height }, .Dismiss)
+        cv.panel_background("surface", f.body, .Ignore)
+    }
+    for i in 0..3u32 {
+        let pin = photo.pin(view, i)
+        if f.opacity > 0.5 && pin.overlaps(f.body) { continue }
+        let active = open && w.guide.active == i
+        cv.panel_button(mut part, "pin-${i}", bloodkit.PanelItem { kind: .Anchor, bounds: pin, selected: active },
+            trail.title(i), if active { .Dismiss } else { .Pick(i) })
+    }
+    if f.opacity > 0.0 { content(mut cv, w.guide, mut part) }
+    cv.panels.push(move part)
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let touch = app.is_ios()
+    let now = app.now()
+    let hidden = app.inputs.in_background
+    let env = app.panel_environment()
+    let compact = touch && (app.is_compact() || std.num.min(env.width, env.height) < 560.0)
+    let rtl = env.rtl
+    app.title("Drift")
+    app.on_file_drop { path => .Image(path.clone()) }
+    if app.files_opened("image") is .Some(paths) && paths.len() > 0u64 { app.emit(.Image(paths[0].clone())) }
+    if app.photo_picked("photo") is .Some(path) { app.emit(.Image(path.clone())) }
+    if !win.settings {
+        app.shortcut("o", bloodkit.MOD_CMD, "Choose a photo…", .Choose)
+        app.shortcut_when_not_typing("1", 0u32, "Automatic", .Mode(0u64))
+        app.shortcut_when_not_typing("2", 0u32, "Popover", .Mode(1u64))
+        app.shortcut_when_not_typing("3", 0u32, "Drawer", .Mode(2u64))
+        app.shortcut_when_not_typing("up", 0u32, "Expand", .Step(true))
+        app.shortcut_when_not_typing("down", 0u32, "Collapse", .Step(false))
+        app.shortcut_when_not_typing("left", 0u32, "Move left", if rtl { .Next } else { .Previous })
+        app.shortcut_when_not_typing("right", 0u32, "Move right", if rtl { .Previous } else { .Next })
+        app.shortcut_when_not_typing("escape", 0u32, "Dismiss", .Dismiss)
+    }
+    let label = if win.guide.panel.detent is .Closed { "Headlands trail" } else {
+        let i = win.guide.active
+        "${trail.title(i)}, ${trail.caption(i)}"
+    }
+    app.page("trail", if touch { "" } else { "Drift" }) { p =>
+        p.toolbar_menu("images", "Photograph", "photo.badge.plus") { m =>
+            if touch { m.option_ex("Photo Library…", "photo.on.rectangle", false, false, false, .Photo) }
+            m.option_ex("Choose a file…", "folder", false, false, false, .Choose)
+            if win.photo != "" { m.option_ex("Restore Headlands", "arrow.uturn.backward", false, false, false, .Restore) }
+        }
+        p.toolbar_menu("mode", "Presentation", "rectangle.bottomthird.inset.filled") { m =>
+            m.option("Automatic", win.mode == 0u64, .Mode(0u64))
+            m.option("Popover", win.mode == 1u64, .Mode(1u64))
+            m.option("Drawer", win.mode == 2u64, .Mode(2u64))
+        }
+        p.toolbar_button("forward", "Visit next stop", "chevron.forward", .Plain, .Next)
+        p.toolbar_button("settings", "Customize glass", "slider.horizontal.3", .Plain, .Settings)
+        p.canvas("map", 0.0, label) { cv =>
+            let v = floatpanel.View { width: cv.width, height: cv.height, compact, reduced: env.reduced }
+            let photo = if win.photo == "" { artwork(v, env.width, env.height, touch) } else { trail.Photo {} }
+            win.present(v, photo, env.scale, now, hidden)
+            cv.image(if win.photo == "" { data.print } else { win.photo }, 0.0, 0.0, cv.width, cv.height, 0.0)
+            show_trail(mut cv, win, v, photo)
+        }
+    }
+    if win.settings {
+        app.sheet("style", "Customize glass") { sh =>
+            if touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Close)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.picker("mode", "Presentation", mut win.mode, ["Auto", "Popover", "Drawer"])
+                    s.picker("side", "Placement", mut win.side, ["Automatic", "Below", "Above", "Right", "Left"])
+                    s.picker("material", "Material", mut win.finish, ["Clear", "Regular", "Tinted"])
+                    s.picker("appearance", "Appearance", mut win.appearance, ["System", "Light", "Dark"])
+                    if win.finish == 2u64 { s.color_picker("accent", "Glass color", mut win.accent) }
+                }
+                f.section("") { s =>
+                    s.slider("tint", "Tint", mut win.style.tint, 0.0, 1.0)
+                    s.slider("blur", "Blur", mut win.style.blur, 0.0, 28.0)
+                    s.slider("refraction", "Refraction", mut win.style.refraction, 0.0, 1.0)
+                    s.slider("liquid", "Liquid", mut win.style.liquid, 0.0, 1.0)
+                    s.slider("width", "Popover width", mut win.style.width, 240.0, 500.0)
+                    s.slider("drawer-width", "Drawer width", mut win.style.drawer_width, 240.0, 600.0)
+                    s.slider("radius", "Corners", mut win.style.radius, 0.0, 48.0)
+                    s.slider("arrow", "Pointer", mut win.style.arrow, 0.0, 22.0)
+                    s.slider("inset", "Inset", mut win.style.inset, 0.0, 36.0)
+                    s.picker("playback", "Playback", mut win.playback, ["1×", "½×", "¼×"])
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood style", .Copy)
+                    s.button("reset", "Reset style", .Reset)
+                }
+            }
+        }
+    }
+}

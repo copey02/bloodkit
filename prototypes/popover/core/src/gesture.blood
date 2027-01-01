@@ -1,0 +1,79 @@
+namespace floatpanel
+
+@derive(Copy, Eq)
+pub enum Phase { Down, Move, Up, Cancel }
+
+@derive(Copy, Eq)
+struct Drag {
+    origin: f32 = 0.0
+    start: f32 = 0.0
+    last: f32 = 0.0
+    time: f64 = 0.0
+    speed: f32 = 0.0
+}
+
+priv fn rubber(distance: f32, limit: f32) -> f32 {
+    let x = distance * 0.55
+    x / (1.0 + x / limit)
+}
+
+fn Panel.follow_finger(mut p: Panel) {
+    let l = p.layout
+    let floor_y = l.floor_y
+    let extent = p.track.origin + p.track.start - p.track.last
+    let h = if extent > l.stops.full {
+        l.stops.full + rubber(extent - l.stops.full, 52.0)
+    } else if extent < 0.0 { -rubber(-extent, 36.0) } else { extent }
+    p.y = Spring { value: floor_y - h }
+    p.height = Spring { value: std.num.max(l.stops.peek, h) }
+    p.opacity = Spring { value: unit(0.45 + h / l.stops.peek * 0.55) }
+}
+
+priv fn Heights.nearest(s: Heights, extent: f32, speed: f32) -> Detent {
+    // Project a short flick. Dismissing requires crossing the peek stop
+    // deliberately, even on a fast release from an expanded sheet.
+    let projected = extent - std.num.clamp(speed * 0.145, -s.full, s.full)
+    if projected < s.peek * 0.50 && extent < s.peek * 1.15 { return .Closed }
+    if projected < (s.peek + s.medium) * 0.5 { return .Peek }
+    if projected < (s.medium + s.full) * 0.5 || s.medium == s.full { return .Medium }
+    .Full
+}
+
+/// Pass viewport-relative y in points, including moves outside the handle.
+/// A new press grabs the live spring. A cancellation returns to its target.
+pub fn Panel.input(mut p: Panel, phase: Phase, y: f32, ms: f64) -> bool {
+    if phase is .Cancel || !std.f32.is_finite(y) || !std.f64.is_finite(ms) {
+        p.cancel()
+        return false
+    }
+    if phase is .Down {
+        if p.held || !p.layout.drawer || p.frame.opacity == 0.0 { return false }
+        p.held = true
+        p.track = Drag { origin: p.layout.floor_y - p.frame.body.y, start: y, last: y, time: ms }
+        return false
+    }
+    if !p.held { return false }
+    let elapsed = (ms - p.track.time).to_f32()
+    if elapsed > 0.0 {
+        let dy = y - p.track.last
+        if elapsed > 100.0 { p.track.speed = 0.0 }
+        else if dy != 0.0 || elapsed >= 24.0 {
+            let velocity = std.num.clamp(dy * 1000.0 / elapsed, -3200.0, 3200.0)
+            p.track.speed += (velocity - p.track.speed) * (1.0 - (-elapsed / 23.0).exp())
+        }
+        p.track.time = ms
+    }
+    p.track.last = y
+    if (y - p.track.start).abs() >= 4.0 { p.dragging = true }
+    if p.dragging { p.follow_finger() }
+    if !(phase is .Up) { return false }
+    if !p.dragging {
+        return p.show(if p.detent is .Full { .Medium } else if p.detent is .Medium { .Full } else { .Medium })
+    }
+    let speed = p.track.speed
+    let extent = p.layout.floor_y - p.y.value
+    let next = p.layout.stops.nearest(extent, speed)
+    p.y.speed = speed
+    if extent > p.layout.stops.peek && !(next is .Closed) { p.height.speed = -speed }
+    p.show(next)
+}

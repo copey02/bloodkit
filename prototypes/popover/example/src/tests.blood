@@ -1,0 +1,87 @@
+namespace trail
+
+test "the same selection and bookmarks survive rotation, folding and dismissal" {
+    let g = Guide {}
+    assert(g.active == 1u32 && !g.bookmarked(1u32))
+    g.save()
+    g.next()
+    assert(g.active == 2u32 && g.bookmarked(1u32))
+    assert(!g.pick(3u32))
+    g.details()
+    for compact in [true, false, true] {
+        let v = floatpanel.View { width: if compact { 390.0 } else { 960.0 }, height: 790.0, compact }
+        g.advance(v, Photo {}, 1.0, 1000.0)
+        assert(g.panel.layout.drawer == compact && g.active == 2u32)
+        assert(g.panel.detent is .Full && g.bookmarked(1u32) && !g.bookmarked(2u32))
+    }
+    let _ = g.panel.show(.Closed)
+    assert(g.pick(1u32) && g.bookmarked(1u32) && g.panel.detent is .Medium)
+    g.save()
+    assert(!g.bookmarked(1u32))
+}
+
+test "three stop targets stay separate on a cover-cropped phone" {
+    let v = floatpanel.View { width: 326.0, height: 670.0 }
+    let photo = Photo { left: -350.0, top: -82.0, width: 1026.0, height: 800.0 }
+    for i in 0..3u32 {
+        let r = photo.pin(v, i)
+        assert(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= v.width && r.y + r.h <= v.height)
+        assert(r.w == 44.0 && r.h == 44.0)
+        if i > 0u32 { assert(!r.overlaps(photo.pin(v, i - 1u32))) }
+    }
+}
+
+test "all detents fit the phone, folded and unfolded canvases in both orientations" {
+    for v in [
+        floatpanel.View { width: 402.0, height: 724.0, compact: true },
+        floatpanel.View { width: 750.0, height: 304.0, compact: true },
+        floatpanel.View { width: 382.0, height: 620.0, compact: true },
+        floatpanel.View { width: 594.0, height: 408.0, compact: true },
+        floatpanel.View { width: 669.0, height: 835.0 },
+        floatpanel.View { width: 867.0, height: 611.0 },
+    ] {
+        for scale in [1.0f32, 1.55f32] {
+            let g = Guide {}
+            for d in [floatpanel.Detent.Peek, floatpanel.Detent.Medium, floatpanel.Detent.Full] {
+                let _ = g.panel.show(d)
+                g.advance(v, Photo {}, scale, 1000.0)
+                let c = g.content()
+                let b = g.panel.frame.body
+                assert(c.close.w == 44.0 && c.save.w == 44.0 && !c.save.overlaps(c.close))
+                if v.compact { assert(c.handle.w >= 44.0 && !c.handle.overlaps(c.save)) }
+                if d is .Full { assert(c.row_alpha(2u32) > 0.99 && c.row(2u32).y + c.rows.h <= b.h) }
+                if d is .Medium { assert(c.buttons == 1.0 && c.details.h >= 44.0 && c.next.w >= 44.0) }
+                if d is .Peek && v.compact { assert(c.buttons == 0.0 && c.row_alpha(0u32) == 0.0) }
+            }
+        }
+    }
+}
+
+test "a short drawer offers every stop without clipping a vertical list" {
+    let g = Guide {}
+    g.details()
+    g.advance(floatpanel.View { width: 320.0, height: 200.0, compact: true }, Photo {}, 1.0, 0.0)
+    let c = g.content()
+    assert(c.horizontal && c.row_alpha(2u32) == 1.0 && c.buttons == 0.0)
+    assert(c.row(0u32).w >= 44.0 && c.row(2u32).x + c.row(2u32).w <= g.panel.frame.body.w)
+}
+
+test "a slow drag reveals one complete stop at a time and reverses in place" {
+    let g = Guide {}
+    let v = floatpanel.View { width: 390.0, height: 720.0, compact: true }
+    g.advance(v, Photo {}, 1.0, 0.0)
+    let _ = g.panel.input(.Down, 570.0, 0.0)
+    let ms = 0.0f64
+    for delta in [70.0f32, 110.0f32, 155.0f32, 110.0f32, 70.0f32] {
+        ms += 80.0
+        let _ = g.panel.input(.Move, 570.0 - delta, ms)
+        g.advance(v, Photo {}, 1.0, 16.0)
+        let c = g.content()
+        assert(c.row_alpha(0u32) > 0.99)
+        assert((c.row_alpha(1u32) > 0.99) == (delta >= 110.0))
+        assert((c.row_alpha(2u32) > 0.0) == (delta > 110.0))
+        for i in 0..3u32 {
+            if c.row_alpha(i) > 0.0 { assert(c.row(i).y + c.rows.h <= g.panel.frame.body.h) }
+        }
+    }
+}

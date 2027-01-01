@@ -1,0 +1,99 @@
+namespace drift
+
+priv fn frame(mut w: Win, touch: bool, width: f32, height: f32, now: f64) -> bloodkit.App<Msg> {
+    let inputs = bloodkit.UiFrameInputs.empty()
+    inputs.platform = if touch { bloodkit.PLATFORM_IOS } else { bloodkit.PLATFORM_MACOS }
+    inputs.is_compact = touch && width < 600.0
+    inputs.viewport_w = width
+    inputs.viewport_h = height
+    inputs.clock = bloodkit.UiClock.fixed(now, 0i64)
+    let app = bloodkit.App.new<Msg>(move inputs)
+    let data = Data {}
+    draw(mut data, mut w, mut app)
+    app
+}
+
+test "canvas plans keep one optical surface with separate touch targets" {
+    for touch in [false, true] {
+        let w = Win {}
+        let app = frame(mut w, touch, 390.0, 720.0, 0.0)
+        let c = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+        assert(c.panels.len() == 1u64 && w.guide.panel.layout.drawer == touch)
+        let grip = false
+        let close = false
+        for r in c.regions.view_of() {
+            if r.panel_backdrop { continue }
+            assert(r.label != "" && r.w >= 44.0 && r.h >= 44.0)
+            assert(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 390.01 && r.y + r.h <= 720.01)
+            if r.drags { grip = true; assert(r.panel_grip && r.label == "Expand drawer") }
+            if r.label == "Close" { close = true }
+        }
+        assert(grip == touch && close)
+    }
+}
+
+test "a tap and a vertical drag use the same stops as VoiceOver activation" {
+    let w = Win {}
+    let _ = frame(mut w, true, 390.0, 720.0, 0.0)
+    assert(!w.drag(.Drag(.Down, 570.0), 1.0))
+    assert(!w.drag(.Drag(.Move, 451.0), 1.12))
+    let _ = frame(mut w, true, 390.0, 720.0, 1.12)
+    assert(w.guide.panel.dragging && w.guide.panel.frame.body.h > 270.0)
+    assert(w.drag(.Drag(.Up, 430.0), 1.2))
+    let _ = frame(mut w, true, 390.0, 720.0, 2.2)
+    assert(w.guide.panel.detent is .Full && w.guide.content().row_alpha(2u32) > 0.99)
+    assert(w.drag(.Activate, 2.4) && w.guide.panel.detent is .Medium)
+    let _ = frame(mut w, true, 390.0, 720.0, 3.5)
+    let _ = w.drag(.Drag(.Down, 570.0), 3.5)
+    assert(w.drag(.Drag(.Up, 570.0), 3.6) && w.guide.panel.detent is .Full)
+}
+
+test "an interrupted fold retains the active place and bookmarks" {
+    let w = Win {}
+    let _ = frame(mut w, true, 382.0, 620.0, 1.0)
+    let _ = w.guide.pick(0u32)
+    w.guide.save()
+    let _ = w.drag(.Drag(.Down, 475.0), 1.05)
+    let _ = frame(mut w, true, 669.0, 835.0, 1.07)
+    let mid = w.guide.panel.frame
+    assert(!w.guide.panel.held && mid.drawer > 0.0 && mid.drawer < 1.0)
+    let _ = frame(mut w, true, 669.0, 835.0, 1.07)
+    assert(mid == w.guide.panel.frame)
+    let _ = frame(mut w, true, 669.0, 835.0, 2.5)
+    assert(!w.guide.panel.layout.drawer && !w.guide.panel.moving)
+    assert(w.guide.active == 0u32 && w.guide.bookmarked(0u32))
+    let _ = frame(mut w, true, 750.0, 304.0, 3.7)
+    assert(w.guide.panel.layout.drawer && w.guide.bookmarked(0u32))
+}
+
+test "dismissal drops hidden targets and choosing a new pin restores the panel" {
+    let w = Win {}
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    let _ = frame(mut w, true, 402.0, 724.0, 0.0)
+    on(mut data, mut w, .Dismiss, mut fx)
+    let closing = frame(mut w, true, 402.0, 724.0, 1.0)
+    let targets = closing.plan.destinations[0].root_page.form_sections[0].controls[0].regions
+    for r in targets.view_of() {
+        assert(r.label == "Pine Ridge" || r.label == "North Light" || r.label == "Sailboat Cove")
+    }
+    let app = frame(mut w, true, 402.0, 724.0, 2.0)
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+    assert(c.regions.len() == 3u64 && w.guide.panel.frame.opacity == 0.0)
+    on(mut data, mut w, .Pick(2u32), mut fx)
+    assert(w.guide.active == 2u32 && w.guide.panel.detent is .Medium)
+}
+
+test "the style editor preserves zero and reset leaves the selection alone" {
+    let w = Win { settings: true, mode: 2u64, side: 2u64, finish: 1u64 }
+    let _ = w.guide.pick(2u32)
+    let _ = frame(mut w, false, 760.0, 580.0, 0.0)
+    assert(w.style.blur == 9.0 && w.style.tint == 0.2)
+    w.style.blur = 0.0
+    let _ = frame(mut w, false, 760.0, 580.0, 1.0)
+    assert(w.style.blur == 0.0 && w.material().literal().contains("presentation: .Drawer, side: .Top"))
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Reset, mut fx)
+    assert(w.material() == floatpanel.Style {}.resolved() && w.settings && w.guide.active == 2u32)
+}

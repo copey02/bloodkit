@@ -1,0 +1,94 @@
+namespace glass
+
+@derive(Copy)
+struct Model {
+    glass: bool
+    drawer: bool
+    opened: bool = true
+    escape: bool = true
+    scrim: bool = true
+    side: u32 = 0u32
+    calls: u64 = 0u64
+}
+
+@derive(Copy)
+enum Msg { Close, Use(u64) }
+
+fn present(m: Model, mut v: ui.View<Msg>) {
+    let item = 9u64
+    let pop = ui.kit.PopoverConfig {
+        side: match m.side { 1u32 => .Top, 2u32 => .Left, 3u32 => .Right, _ => .Bottom },
+        align: .Center, dismiss_on_outside: m.scrim, dismiss_on_escape: m.escape,
+    }
+    let drawer = ui.kit.DrawerSpec {
+        edge: match m.side { 1u32 => .Top, 2u32 => .Left, 3u32 => .Right, _ => .Bottom },
+        size: 260.0, dismiss_on_escape: m.escape, dismiss_on_scrim: m.scrim,
+    }
+    v.col("page", ui.Box.fill()) { mut v =>
+        if m.drawer {
+            if m.glass {
+                glass.drawer(mut v, "places", m.opened, "Stops", .Light, drawer, .Close) { mut w =>
+                    w.button("save", "Save", .Use(item))
+                }
+            } else {
+                ui.kit.drawer(mut v, "places", m.opened, "Stops", .Light, drawer, .Close) { mut w =>
+                    w.button("save", "Save", .Use(item))
+                }
+            }
+        } else if m.glass {
+            glass.popover(mut v, "places", m.opened, .Dark, pop, .Close) { mut w =>
+                w.button("save", "Save", .Use(item))
+            }
+        } else {
+            ui.kit.popover(mut v, "places", m.opened, .Dark, pop, .Close) { mut w =>
+                w.button("save", "Save", .Use(item))
+            }
+        }
+    }
+}
+
+fn apply(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg { .Close => m.opened = false, .Use(i) => m.calls += i }
+    cmds
+}
+
+test "stock and glass popovers and drawers preserve scoped body buttons on every edge" {
+    for drawer in [true, false] {
+        for glass in [true, false] {
+            for side in 0..4u32 {
+                let scene = ui.Scene.open<Msg>(96, 620.0, 520.0)
+                let host = ui.Window.headless(.Light)
+                let model = Model { drawer, glass, side }
+                let root = ui.key("page").child("places")
+                let group = if drawer { root.child("anchor") } else { root.child("frame").child("middle") }
+                let id = group.child("panel").child("save")
+                let _ = scene.step_with(model, mut host, ui.OutlineText {}, present)
+                assert(scene.a11y.node(id) is .Some(_))
+                scene.input_with(mut model, .Activate { id }, present, apply)
+                assert(model.opened && model.calls == 9u64)
+                scene.input_with(mut model, .Key { key: .Escape }, present, apply)
+                assert(!model.opened)
+                let _ = scene.step_with(model, mut host, ui.OutlineText {}, present)
+                assert(scene.slab.shown.find(root) is .None)
+            }
+        }
+    }
+}
+
+test "both hosts honor independent scrim and Escape policies" {
+    for drawer in [true, false] {
+        for glass in [true, false] {
+            for scrim in [true, false] {
+                let scene = ui.Scene.open<Msg>(96, 620.0, 520.0)
+                let host = ui.Window.headless(.Light)
+                let model = Model { drawer, glass, scrim, escape: false }
+                let _ = scene.step_with(model, mut host, ui.OutlineText {}, present)
+                scene.input_with(mut model, .Key { key: .Escape }, present, apply)
+                assert(model.opened)
+                scene.input_with(mut model, .Down { x: 4.0, y: 4.0 }, present, apply)
+                scene.input_with(mut model, .Up { x: 4.0, y: 4.0 }, present, apply)
+                assert(model.opened != scrim)
+            }
+        }
+    }
+}
