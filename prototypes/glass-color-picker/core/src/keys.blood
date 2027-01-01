@@ -1,0 +1,105 @@
+namespace opalkit
+
+fn Picker.focus_to(mut p: Picker, id: str) -> str {
+    if id != "" && p.target(id) is .None { return "" }
+    if id == "value" { p.begin_edit(); return "focus" }
+    let action = p.finish()
+    p.focus = id.clone()
+    action
+}
+
+fn Picker.tab(mut p: Picker, back: bool) -> str {
+    let n = p.targets.len()
+    if n == 0u64 { return "" }
+    let pos = if back { 0u64 } else { n - 1u64 }
+    for i in 0..n { if p.targets[i].id == p.focus { pos = i; break } }
+    for _ in 0..n {
+        pos = (pos + if back { n - 1u64 } else { 1u64 }) % n
+        if !p.targets[pos].disabled {
+            let item = p.targets[pos].id.clone()
+            if item == "done" && p.editing { continue }
+            return p.focus_to(item)
+        }
+    }
+    ""
+}
+
+fn Picker.key(mut p: Picker, key: str) -> str {
+    if key == "tab" || key == "backtab" { return p.tab(key == "backtab") }
+    if p.editing {
+        if key == "escape" || key == "enter" { return p.finish(key == "escape") }
+        return ""
+    }
+    if key == "escape" { p.focus = ""; return "" }
+    if key == "undo" || key == "redo" { return p.history(key == "redo") }
+    if key == "copy" || key == "save" { return p.activate(key) }
+    let id = p.focus.clone()
+    if id == "" { return p.tab(false) }
+    if key == "space" || key == "enter" { return p.activate(id) }
+    let delta = match key { "left" | "down" => -1.0f32, "right" | "up" => 1.0f32, _ => 0.0f32 }
+    if axis(id) {
+        if key == "pageup" || key == "pagedown" { return p.set(id, if key == "pageup" { 10.0 } else { -10.0 }, true) }
+        if key == "home" || key == "end" { return p.set(id, if key == "home" { 0.0 } else { 360.0 }, false) }
+        if delta != 0.0 {
+            let axis = if id == "saturation" || id == "brightness" {
+                if key == "left" || key == "right" { "saturation" } else { "brightness" }
+            } else { id.clone() }
+            return p.set(axis, delta, true)
+        }
+    }
+    if valid_mode(id) && delta != 0.0 {
+        let n = if id == "spectrum" { 0u32 } else if id == "sliders" { 1u32 } else { 2u32 }
+        let i = (n + if delta > 0.0 { 1u32 } else { 2u32 }) % 3u32
+        let next = if i == 0u32 { "spectrum" } else if i == 1u32 { "sliders" } else { "swatches" }
+        p.focus = next.clone()
+        return p.activate(next)
+    }
+    if p.target(id) is .Some(t) && t.field == "swatch" {
+        let l = arrange(p.view, p.style.width)
+        let cols = l.cols.to_i32()
+        let grid = p.mode == "swatches" && l.slots() > 0u64
+        if key == "delete" && p.current.palette[t.index] == p.rgba() { return p.toggle_saved() }
+        let i = t.index.to_i32()
+        let next = match key {
+            "left" => i - 1i32, "right" => i + 1i32, "up" => i - cols, "down" => i + cols,
+            "home" => 0i32, "end" => p.count().to_i32() - 1i32, _ => return "",
+        }
+        if next >= 0i32 && next < p.count().to_i32() {
+            let name = "swatch-${next}"
+            if grid { p.page = next.to_u64() / l.slots() }
+            if grid || p.target(name) is .Some(_) { p.focus = move name }
+        }
+        return ""
+    }
+    if delta != 0.0 { return p.tab(delta < 0.0) }
+    ""
+}
+
+/// Input is routed through a single picker for pointer, keyboard, VoiceOver
+/// and browser activation. A canceled drag restores the original HSV sample.
+pub fn Picker.handle(mut p: Picker, e: glasscontrols.Event) -> str {
+    let action = ""
+    match e {
+        .Cancel | .Suspend => {
+            if axis(p.held) { action = "cancel" }
+            p.cancel()
+            if e is .Suspend { p.hover = "" }
+        },
+        .Pointer(phase, point, _) => action = p.pointer(phase, point),
+        .Focus(id) => action = p.focus_to(id),
+        .Key(key) => {
+            let held = p.held != ""
+            p.cancel()
+            if key == "escape" && held { action = "cancel" } else { action = p.key(key) }
+        },
+        .Activate(id) => { p.cancel(); action = p.activate(id) },
+        .Set(id, n) => action = p.set(id, n, false),
+        .Adjust(id, n) => action = p.set(id, n.to_f32(), true),
+    }
+    // Rebuild the hit map for a second event before the next display frame.
+    if (action != "" && action != "input") || e is .Key(_) {
+        let v = p.view
+        let _ = p.frame(v, 0.0)
+    }
+    action
+}

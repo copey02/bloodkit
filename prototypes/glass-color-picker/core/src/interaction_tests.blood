@@ -1,0 +1,148 @@
+namespace opalkit
+
+fn fixture(width: f32 = 400.0, height: f32 = 580.0) -> Picker {
+    let p = Picker.new()
+    assert(p.replace(Model.demo()))
+    let _ = p.frame(contextmenu.View { width, height })
+    p
+}
+
+fn locate(p: Picker, id: str) -> contextmenu.Box {
+    for r in p.ramps.view_of() { if r.id == id { return r.box } }
+    let .Some(t) = p.target(id) else { assert(false); return contextmenu.Box {} }
+    t.box
+}
+
+fn point(mut p: Picker, phase: glasscontrols.Phase, b: contextmenu.Box, x: f32, y: f32) -> str {
+    p.handle(.Pointer(phase, contextmenu.Point { x: b.x + b.w * x, y: b.y + b.h * y }, 0.0))
+}
+
+test "a drag emits continuous input and a single undoable final value" {
+    let p = fixture()
+    let b = locate(p, "plane")
+    assert(point(mut p, .Down, b, 0.4, 0.4) == "input")
+    let old = p.rgba()
+    for i in 0..34u32 { let _ = point(mut p, .Move, b, i.to_f32() / 34.0, 0.7) }
+    assert(p.rgba() != old && !p.can_undo())
+    assert(point(mut p, .Up, b, 1.8, 1.3) == "color" && p.rgba() == 0x000000FFu32)
+    assert(p.handle(.Key("undo")) == "color" && p.rgba() == PEONY && !p.can_undo())
+    assert(p.handle(.Key("redo")) == "color" && p.rgba() == 0x000000FFu32)
+}
+
+test "a drag canceled by escape, contact loss or a fold never commits" {
+    let p = fixture()
+    let b = locate(p, "alpha")
+    for action in ["escape", "cancel", "resize"] {
+        let _ = point(mut p, .Down, b, 0.5, 0.5)
+        assert((p.rgba() & 255u32) == 128u32)
+        if action == "escape" { let _ = p.handle(.Key("escape")) }
+        else if action == "cancel" { let _ = p.handle(.Cancel) }
+        else { let _ = p.frame(contextmenu.View { width: 650.0, height: 340.0 }) }
+        let _ = point(mut p, .Up, b, 0.0, 0.5)
+        assert(p.rgba() == PEONY && !p.can_undo())
+    }
+}
+
+test "changing modes retains color and switches to editable RGB" {
+    let p = fixture()
+    let _ = p.handle(.Focus("spectrum"))
+    assert(p.handle(.Key("right")) == "mode" && p.mode == "sliders")
+    assert(p.rgba() == PEONY && p.value() == "216 90 141")
+    assert(p.handle(.Adjust("red", -1i32)) == "color" && p.value() == "215 90 141")
+    assert(p.handle(.Set("green", 240.0)) == "color")
+    let _ = p.handle(.Activate("spectrum"))
+    assert(p.value() == "#D7F08D")
+    let _ = p.handle(.Activate("format"))
+    assert(p.value() == "215 240 141")
+}
+
+test "two accessibility axes adjust the same point used by the loupe" {
+    let p = fixture()
+    let _ = p.handle(.Set("saturation", 0.0))
+    let _ = p.handle(.Set("brightness", 0.0))
+    assert(p.rgba() == 0x000000FFu32)
+    let _ = p.handle(.Focus("saturation"))
+    let _ = p.handle(.Key("right"))
+    let _ = p.handle(.Key("up"))
+    assert(p.sample().value > 0.009 && p.sample().saturation > 0.009)
+    assert(p.take_announcement().contains("Brightness"))
+    let _ = p.handle(.Key("end"))
+    assert(p.sample().saturation == 1.0)
+    let _ = p.handle(.Adjust("brightness", 99i32))
+    assert(p.sample().value == 1.0)
+}
+
+test "editable value supports keyboard cancel, submit and tab traversal" {
+    let p = fixture()
+    let _ = p.handle(.Focus("value"))
+    assert(p.editing && p.focus == "value")
+    let _ = p.edit("#0ae")
+    assert(p.handle(.Key("escape")) == "cancel" && p.rgba() == PEONY)
+    let _ = p.edit("#018294")
+    assert(p.handle(.Key("enter")) == "color" && p.rgba() == 0x018294FFu32)
+    let _ = p.handle(.Focus("format"))
+    let _ = p.handle(.Key("tab"))
+    assert(p.editing && p.focus == "value")
+    let _ = p.handle(.Key("tab"))
+    assert(!p.editing && p.focus == "white")
+}
+
+test "AA and AAA repair use real opacity and preserve undo" {
+    let p = fixture()
+    let _ = p.edit("#fff0")
+    let _ = p.finish()
+    assert(p.handle(.Activate("white")) == "color")
+    assert(colorpicker.contrast(p.rgba(), false).ratio >= 4.5)
+    let _ = p.handle(.Activate("white"))
+    assert(colorpicker.contrast(p.rgba(), false).ratio >= 7.0)
+    let _ = p.handle(.Key("undo"))
+    let _ = p.handle(.Key("undo"))
+    assert(p.rgba() == 0xFFFFFF00u32)
+}
+
+test "saved color actions persist safely through removal and undo" {
+    let p = fixture()
+    let n = p.count()
+    assert(p.handle(.Activate("save")) == "palette" && p.count() == n + 1u64)
+    assert(p.handle(.Activate("swatches")) == "mode")
+    assert(p.handle(.Activate("swatch-1")) == "color")
+    let next = p.rgba()
+    assert(p.handle(.Activate("save")) == "palette" && !p.saved() && p.count() == n)
+    assert(p.handle(.Activate("undo")) == "palette" && p.rgba() == next && p.saved())
+    assert(p.palette_revision == 4u64)
+}
+
+test "mode and page changes route a second action against the new hit map" {
+    let p = fixture(260.0, 380.0)
+    let m = Model {}
+    for i in 0..CAPACITY { m.swatches.push(i.to_u32()) }
+    assert(p.replace(m))
+    let view = p.view
+    let _ = p.frame(view)
+    let _ = p.handle(.Activate("swatches"))
+    let _ = p.handle(.Key("tab"))
+    assert(p.target("next") is .Some(_))
+    let _ = p.handle(.Focus("swatch-0"))
+    let _ = p.handle(.Key("end"))
+    assert(p.focus == "swatch-59" && p.target(p.focus) is .Some(_))
+    let larger = contextmenu.View { width: 780.0, height: 600.0 }
+    let f = p.frame(larger)
+    assert(f.focus == "swatch-59" && p.target(f.focus) is .Some(_))
+    assert(p.handle(.Key("enter")) == "color" && p.rgba() == 59u32)
+    let _ = p.handle(.Activate("next"))
+    assert(p.target("swatch-0") is .Some(_))
+}
+
+test "magnification follows a held point and fully settles after release" {
+    let p = fixture()
+    let b = locate(p, "plane")
+    let view = p.view
+    let _ = point(mut p, .Down, b, 0.3, 0.5)
+    let _ = p.frame(view, 70.0)
+    for r in p.ramps.view_of() {
+        if r.kind == 0u32 { assert(r.radius > 19.0 && (r.x - b.w * 0.3).abs() < 0.01) }
+    }
+    let _ = point(mut p, .Up, b, 0.8, 0.6)
+    for _ in 0..42u32 { let _ = p.frame(view, 16.67) }
+    assert(!p.frame(view, 0.0).moving)
+}

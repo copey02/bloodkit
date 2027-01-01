@@ -1,0 +1,86 @@
+namespace opalkit
+
+test "every opacity byte round trips through the exact editable formats" {
+    for byte in 0..256u32 {
+        let value = 0xA54FEC00u32 | byte
+        assert(parse_color(readout(value, false), false) == .Some(value))
+        assert(parse_color(readout(value, true), true) == .Some(value))
+        assert(parse_color(colorpicker.readout(value, .Rgb).css, false) == .Some(value))
+    }
+}
+
+test "parse shorthand, typed triples and explicit alpha" {
+    assert(parse_color(" #AbC8 ", true) == .Some(0xAABBCC88u32))
+    assert(parse_color("ffee02", false) == .Some(0xFFEE02FFu32))
+    assert(parse_color("255  238  2", true) == .Some(0xFFEE02FFu32))
+    assert(parse_color("rgb(255 238 2/50%)", true) == .Some(0xFFEE0280u32))
+    assert(parse_color("RGBA(255, 238, 2, .5)", false) == .Some(0xFFEE0280u32))
+    assert(parse_color(" 255, 238, 2, 0 ", true) == .Some(0xFFEE0200u32))
+}
+
+test "incomplete, malformed and oversized edits are never coerced" {
+    for token in ["rgb(", "rgba(1,2,3)", "3.5 4 5", "0,2", "1 2 3 /", "1 2 3 / 1.01", "256,0,0",
+                  "1,2,,3", "2 3 4 5", "-1,0,0", "1 2 3/100.1%", "1 2 3/.", "1 2 3/0.1.2", "1,2,3,",
+                  "12 22 33/0.55/0", "1 2 3/NaN", "rgb(2 3 4", "#fffg", "aé", ""] {
+        assert(parse_color(token, true) is .None)
+    }
+}
+
+test "editing is live, reversible and commits once" {
+    let p = Picker.new()
+    assert(p.edit("#fe3") == "input" && p.rgba() == 0xFFEE33FFu32)
+    assert(p.edit("#fe343") == "invalid" && p.invalid && p.rgba() == 0xFFEE33FFu32)
+    assert(p.finish() == "cancel" && p.rgba() == PEONY && !p.can_undo())
+    assert(p.edit("#123") == "input")
+    assert(p.edit("#1234") == "input")
+    assert(p.edit("#123456") == "input")
+    assert(p.finish() == "color" && p.revision == 1u64)
+    assert(p.history(false) == "color" && !p.can_undo() && p.rgba() == PEONY)
+    assert(p.history(true) == "color" && !p.can_redo() && p.rgba() == 0x123456FFu32)
+    assert(p.edit("#afd") == "input" && p.finish(true) == "cancel" && p.rgba() == 0x123456FFu32)
+}
+
+test "swatches restore exactly in order and editing after undo drops redo" {
+    let p = Picker.new()
+    assert(p.toggle_saved() == "palette" && p.saved() && p.count() == 1u64)
+    assert(p.edit("#D85A8D50") == "input" && p.finish() == "color" && !p.saved())
+    assert(p.toggle_saved() == "palette" && p.count() == 2u64)
+    let palette = p.palette()
+    assert(p.toggle_saved() == "palette" && !p.saved())
+    assert(p.history(false) == "palette" && p.palette() == palette && p.can_redo())
+    assert(p.edit("#ade") == "input" && p.finish() == "color" && !p.can_redo())
+    let copy = Picker.new()
+    assert(copy.restore_palette(palette) && copy.palette() == palette && copy.saved())
+    assert(!copy.restore_palette("[1,1]") && !copy.restore_palette("broken") && copy.palette() == palette)
+    assert(copy.restore_palette("[]") && copy.count() == 0u64)
+}
+
+test "full palettes and invalid model replacement never evict a swatch" {
+    let p = Picker.new()
+    let m = Model {}
+    for i in 0..CAPACITY { m.swatches.push(i.to_u32()) }
+    assert(p.replace(m) && p.toggle_saved() == "full" && !p.can_undo())
+    m.swatches.push(77u32)
+    assert(!p.replace(m) && p.count() == CAPACITY)
+    assert(!p.replace(Model { mode: "wheel" }) && p.rgba() == PEONY)
+}
+
+test "chromatic axes remember the last hue through neutral and black" {
+    let c = colorpicker.Sample { hue: 271.0, saturation: 1.0 }
+    assert(change(c, "brightness", 0.0).hue == 271.0)
+    assert(change(c, "saturation", 0.0).hue == 271.0)
+    let n = colorpicker.Sample.from_rgba(0x22114488u32)
+    assert(change(n, "red", 255.0).rgba() == 0xFF114488u32)
+    assert(change(n, "green", 0.0).rgba() == 0x22004488u32)
+    assert(change(n, "blue", 12.0).rgba() == 0x22110C88u32)
+}
+
+test "motion reverses in flight, settles and honors reduced motion" {
+    let m = Motion {}
+    assert(!m.advance("", 0.0, 16.0, 210.0, false))
+    assert(m.advance("plane", 1.0, 45.0, 210.0, false))
+    assert(m.lift > 0.0 && m.lift < 1.0 && m.slot > 0.0 && m.slot < 1.0)
+    for _ in 0..60u32 { let _ = m.advance("", 0.0, 16.0, 210.0, false) }
+    assert(!m.advance("", 0.0, 16.0, 210.0, false) && m.lift == 0.0)
+    assert(!m.advance("hue", 2.0, 0.0, 210.0, true) && m.lift == 1.0)
+}

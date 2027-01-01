@@ -1,0 +1,149 @@
+namespace opalkit
+
+fn axis(id: str) -> bool {
+    id == "hue" || id == "alpha" || id == "red" || id == "green" || id == "blue" ||
+        id == "saturation" || id == "brightness" || id == "plane"
+}
+
+fn Picker.cancel(mut p: Picker) {
+    if axis(p.held) { p.current.sample = p.before }
+    p.held = ""
+}
+
+pub fn Picker.target(p: Picker, id: str) -> Option<glasscontrols.Target> {
+    if id == "" { return .None }
+    for t in p.targets.view_of() { if t.id == id && !t.disabled { return .Some(t.clone()) } }
+    .None
+}
+
+fn Picker.hit(p: Picker, pt: contextmenu.Point) -> str {
+    for t in p.targets.view_of() {
+        if !t.disabled && t.box.contains(pt) {
+            if t.id == "saturation" || t.id == "brightness" { return "plane" }
+            return t.id.clone()
+        }
+    }
+    ""
+}
+
+fn Picker.fit(mut p: Picker, black: bool) -> str {
+    let old = p.sample()
+    let c = colorpicker.contrast(old.rgba(), black)
+    let name = if black { "black" } else { "white" }
+    if c.ratio >= 7.0 {
+        p.message = "Already AAA on ${name}, ${c.text}"
+        return "contrast"
+    }
+    p.current.sample = old.fit(black, if c.ratio < 4.5 { 4.5 } else { 7.0 })
+    let _ = p.commit_color(old)
+    let result = colorpicker.contrast(p.rgba(), black)
+    p.message = "Adjusted to ${result.grade} on ${name}, ${result.text}"
+    "color"
+}
+
+fn Picker.activate(mut p: Picker, id: str) -> str {
+    let .Some(t) = p.target(id) else { return "" }
+    if id == "value" { p.begin_edit(); return "focus" }
+    let result = p.finish()
+    if id == "done" { return if result == "" { "done" } else { result } }
+    if id == "style" || id == "copy" { return id.clone() }
+    if id == "save" { return p.toggle_saved() }
+    if id == "undo" { return if p.system_undo { "undo" } else { p.history(false) } }
+    if id == "white" || id == "black" { return p.fit(id == "black") }
+    if id == "format" {
+        p.rgb = !p.rgb
+        p.message = if p.rgb { "RGB values" } else { "Hex value" }
+        return "format"
+    }
+    if t.field == "mode" {
+        if p.mode != id {
+            p.mode = id.clone()
+            if id != "swatches" { p.rgb = id == "sliders" }
+            p.page = 0u64
+            if p.saved() && id == "swatches" {
+                let slots = arrange(p.view, p.style.width).slots()
+                if slots > 0u64 { p.page = p.index() / slots }
+            }
+        }
+        p.message = if id == "swatches" { p.palette_count() } else { t.label.clone() }
+        return "mode"
+    }
+    if id == "next" || id == "prev" {
+        let pages = p.pages(arrange(p.view, p.style.width).slots())
+        p.page = (p.page + if id == "next" { 1u64 } else { pages - 1u64 }) % pages
+        p.message = "Swatches, page ${p.page + 1u64} of ${pages}"
+        return "page"
+    }
+    if t.field == "swatch" && t.index < p.count() {
+        let old = p.sample()
+        let swatch = p.current.palette[t.index]
+        p.choose(swatch)
+        p.message = colorpicker.hex(swatch)
+        if p.commit_color(old) { return "color" }
+    }
+    ""
+}
+
+fn Picker.set(mut p: Picker, id: str, number: f32, relative: bool) -> str {
+    let .Some(t) = p.target(id) else { return "" }
+    if t.role != "slider" || !std.f32.is_finite(number) { return "" }
+    p.cancel()
+    let _ = p.finish()
+    let old = p.sample()
+    let n = if relative { channel(id, old) + number } else { number }
+    p.current.sample = change(old, id, n)
+    if !p.commit_color(old) { return "" }
+    let now = channel(id, p.sample()).round().to_u32()
+    let unit = if t.max == 255.0 { "" } else if id == "hue" { " degrees" } else { " percent" }
+    p.message = "${t.label}, ${now}${unit}"
+    "color"
+}
+
+fn Picker.drag(mut p: Picker, point: contextmenu.Point) {
+    for r in p.ramps.view_of() {
+        if r.id != p.held || r.box.w <= 0.0 || r.box.h <= 0.0 { continue }
+        let x = cap((point.x - r.box.x) / r.box.w, 0.0, 1.0)
+        if r.kind == 0u32 {
+            p.current.sample.saturation = x
+            p.current.sample.value = 1.0 - cap((point.y - r.box.y) / r.box.h, 0.0, 1.0)
+        } else {
+            let limit = if r.kind == 1u32 { 360.0f32 } else if r.kind == 2u32 { 100.0f32 } else { 255.0f32 }
+            p.current.sample = change(p.before, p.held, x * limit)
+        }
+        return
+    }
+}
+
+fn Picker.pointer(mut p: Picker, phase: glasscontrols.Phase, point: contextmenu.Point) -> str {
+    if !point.valid() { p.cancel(); return "cancel" }
+    let id = p.hit(point)
+    if phase is .Hover { p.hover = id.clone(); return "" }
+    if phase is .Down {
+        p.cancel()
+        if id == "value" { return p.activate(id) }
+        let result = if id != "done" { p.finish() } else { "" }
+        p.focus = ""
+        p.held = id.clone()
+        if axis(id) {
+            p.before = p.sample()
+            p.drag(point)
+            return "input"
+        }
+        return result
+    }
+    if p.held == "" { return "" }
+    if axis(p.held) {
+        p.drag(point)
+        if phase is .Move { return "input" }
+        p.held = ""
+        if !p.commit_color(p.before) { return "input" }
+        p.message = colorpicker.hex(p.rgba())
+        return "color"
+    }
+    if phase is .Up {
+        let hit = p.held == id
+        p.held = ""
+        if hit { return p.activate(id) }
+    }
+    ""
+}

@@ -1,0 +1,80 @@
+namespace opalkit
+
+/// One local sampler feeds the Metal, WebGPU and Canvas renderers. The
+/// magnifier always samples its center from the unrounded HSV selection.
+@derive(Eq, std.Json)
+pub struct Ramp {
+    pub id: str
+    pub box: contextmenu.Box
+    pub kind: u32
+    pub corner: f32
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub zoom: f32 = 2.75
+    pub rgba: u32 = 0u32
+}
+
+fn Paint.chip(mut p: Paint, id: str, r: contextmenu.Box, color: u32) {
+    p.ramps.push(Ramp { id: id.clone(), box: r, kind: 6u32,
+        corner: std.num.min(24.0f32, std.num.min(r.w, r.h) * 0.5), rgba: color })
+}
+
+fn Paint.axis(mut p: Paint, picker: Picker, id: str, label: str, b: contextmenu.Box, limit: f32) -> str {
+    let n = channel(id, picker.sample())
+    let digits = n.round().to_u32()
+    let value = if limit == 100.0 { "${digits}%" } else if limit == 360.0 { "${digits}°" } else { "${digits}" }
+    p.target(glasscontrols.Target { id: id.clone(), role: "slider", field: "color", box: b, label: label.clone(),
+        number: n, value: value.clone(), max: limit, steps: limit.to_u32() })
+    value
+}
+
+fn Picker.lift(p: Picker, id: str) -> f32 {
+    if p.motion.hand == id { cap(p.motion.lift, 0.0, 1.04) } else { 0.0 }
+}
+
+fn Paint.rail(mut p: Paint, picker: Picker, id: str, label: str, row: contextmenu.Box, kind: u32) {
+    let limit = if kind == 1u32 { 360.0f32 } else if kind == 2u32 { 100.0f32 } else { 255.0f32 }
+    let value = p.axis(picker, id, label, row, limit)
+    let rgb = picker.mode == "sliders"
+    let roomy = rgb && row.w >= 300.0
+    let pad = if !rgb { 13.0f32 } else if roomy { 78.0f32 } else { 38.0f32 }
+    let right = cap(65.0 * p.z, 67.0, 78.0)
+    let h = if rgb && row.h > 54.0 { 20.0f32 } else { 16.0f32 }
+    let r = box(row.x + pad, row.y + (row.h - h) * 0.5, row.w - pad - right, h)
+    let x = r.w * (channel(id, picker.sample()) / limit)
+    let size = std.num.min(14.0f32 * p.z, 17.0f32)
+    if rgb {
+        let text = if roomy { label.clone() } else if id == "alpha" { "A" } else { label[0u64..1u64].clone() }
+        p.label(text, box(row.x + 3.0, row.y, pad - 6.0, row.h), std.num.min(15.0f32, size), 590u32, 1.0, 0xFFFFFFu32, "left")
+    }
+    p.label(value, box(r.right() + 24.0, row.y, right - 26.0, row.h), std.num.min(size, (right - 26.0) / 2.75),
+        600u32, 1.0, 0xFFFFFFu32, "right")
+    p.lens("rail-${id}", inset(r, -3.0, -3.0), h)
+    p.ramps.push(Ramp { id: id.clone(), box: r, kind, corner: h * 0.5,
+        x, y: h * 0.5, radius: 13.5 + picker.lift(id) * 5.5 })
+}
+
+fn Paint.spectrum(mut p: Paint, picker: Picker) {
+    let b = p.l.work
+    let r = p.field()
+    // Two independent accessibility sliders occupy disjoint halves.
+    // A physical pointer can change both axes anywhere in the plane.
+    let _ = p.axis(picker, "saturation", "Saturation", cell(r, 0u32, 1u32, 2u32), 100.0)
+    let _ = p.axis(picker, "brightness", "Brightness", cell(r, 1u32, 1u32, 2u32), 100.0)
+    p.rail(picker, "hue", "Hue", box(b.x, b.bottom() - 88.0, b.w, 44.0), 1u32)
+    p.rail(picker, "alpha", "Opacity", box(b.x, b.bottom() - 44.0, b.w, 44.0), 2u32)
+    let c = picker.sample()
+    let lifted = picker.lift("plane")
+    let radius = 14.5 + (picker.style.loupe * 0.5 - 14.5) * lifted
+    p.ramps.push(Ramp { id: "plane", box: r, kind: 0u32, corner: 18.0,
+        x: c.saturation * r.w, y: (1.0 - c.value) * r.h, radius, zoom: picker.style.zoom })
+}
+
+fn Paint.sliders(mut p: Paint, picker: Picker) {
+    let b = p.l.work
+    p.rail(picker, "red", "Red", cell(b, 0u32, 1u32, 4u32), 3u32)
+    p.rail(picker, "green", "Green", cell(b, 1u32, 1u32, 4u32), 4u32)
+    p.rail(picker, "blue", "Blue", cell(b, 2u32, 1u32, 4u32), 5u32)
+    p.rail(picker, "alpha", "Opacity", cell(b, 3u32, 1u32, 4u32), 2u32)
+}

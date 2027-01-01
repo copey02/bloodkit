@@ -1,0 +1,133 @@
+namespace opalkit
+
+fn Paint.readout(mut p: Paint, picker: Picker) {
+    let b = p.l.edit
+    let edit = picker.editing
+    let chip = b.w >= 236.0
+    let preview = if chip { 48.0f32 } else { 0.0f32 }
+    let format = if b.w >= 300.0 { 68.0f32 } else { 52.0f32 }
+    let action = box(b.right() - 44.0, b.y, 44.0, b.h)
+    let kind = box(b.x + preview, b.y, format, b.h)
+    let entry = box(kind.right(), b.y, action.x - kind.right(), b.h)
+    p.fill(box(kind.x, b.y, b.w - preview, b.h), 23.0, 0x020A16u32, if edit { 0.68 } else { 0.43 })
+    if chip {
+        let r = box(b.x + 2.0, b.y + b.h * 0.5 - 18.0, 36.0, 36.0)
+        p.lens("well", inset(r, -2.0, -2.0), 20.0)
+        p.chip("current", r, picker.rgba())
+    }
+    let label = if picker.rgb { "RGB" } else { "Hex" }
+    p.button_target("format", kind, if picker.rgb { "RGB. Switch to Hex" } else { "Hex. Switch to RGB" })
+    p.label(label, box(kind.x, b.y, kind.w - 13.0, b.h), std.num.min(14.0 * p.z, kind.w * 0.25), 610u32)
+    p.icon("chevron.up.chevron.down", box(kind.right() - 17.0, b.y, 13.0, b.h), 12.0, 0.8)
+    let size = std.num.min(17.0f32 * p.z, if picker.rgb { cap((entry.w - 8.0) / 9.7, 12.0, 20.0) }
+        else { cap((entry.w - 8.0) / 6.1, 13.0, 21.0) })
+    let name = if picker.invalid { "Invalid ${label} color" } else { "${label} color" }
+    p.target(glasscontrols.Target { id: "value", role: "textbox", field: "value",
+        label: name, value: picker.value(), number: size, box: entry })
+    if edit {
+        let color = if picker.invalid { 0xFFB7A5u32 } else { 0xFFFFFFu32 }
+        p.fill(box(entry.x + 3.0, entry.bottom() - 6.0, entry.w - 6.0, 2.0), 1.0, color, 0.9)
+    }
+    if edit {
+        p.button_target("done", action, if picker.invalid { "Cancel invalid color" } else { "Finish editing" })
+        p.icon(if picker.invalid { "xmark" } else { "checkmark" }, action, 17.0)
+    } else {
+        p.button_target("copy", action, "Copy ${picker.css()}")
+        p.icon("doc.on.doc", action, 17.0)
+    }
+}
+
+fn Paint.badge(mut p: Paint, rgba: u32, paper: contextmenu.Box, black: bool) {
+    let c = colorpicker.contrast(rgba, black)
+    let id = if black { "black" } else { "white" }
+    let surface = if black { 0x000000u32 } else { 0xFFFFFFu32 }
+    let label = if black { 0xFFFFFFu32 } else { 0x121215u32 }
+    let grade = if c.ratio < 4.5 { "Fail" } else { c.grade.clone() }
+    let fit = if c.ratio < 4.5 { "Adjust to AA" } else if c.ratio < 7.0 { "Adjust to AAA" } else { "Meets AAA" }
+    let accessible = "On ${id}, ${c.text}, ${grade}. ${fit}"
+    p.button_target(id, paper, accessible, "contrast")
+    let r = inset(paper, 0.0, 2.0)
+    p.fill(r, 20.0, surface, 1.0)
+    let w = r.w
+    let size = std.num.min(14.0 * p.z, w / 9.65)
+    let badge = box(r.right() - w * 0.31, r.y, w * 0.27, r.h)
+    let demo = box(r.x + w * 0.045, r.y, w * 0.21, r.h)
+    let ratio = box(demo.right(), r.y, badge.x - demo.right(), r.h)
+    // Show the actual composited color even when it disappears on this
+    // paper. Keep both the grade and ratio in readable foreground ink.
+    let diameter = std.num.min(21.0f32, demo.w - 5.0)
+    let dot = center(demo, diameter, diameter)
+    p.fill(inset(dot, -1.0, -1.0), diameter, label, 0.24)
+    p.fill(dot, diameter, c.ink >> 8, 1.0)
+    p.label(c.text, ratio, size, 600u32, 1.0, label)
+    p.fill(center(badge, badge.w, size * 1.64), 12.0, label, 0.12)
+    p.label(grade, badge, size * 0.87, 660u32, 1.0, label)
+}
+
+fn Paint.swatch(mut p: Paint, picker: Picker, i: u64, area: contextmenu.Box, small: bool) {
+    let c = picker.current.palette[i]
+    let id = "swatch-${i}"
+    let selected = c == picker.rgba()
+    let active = p.f.pressed == id
+    let h = if small { 30.0f32 } else { std.num.min(35.0f32, area.h - 12.0) }
+    let w = if small { h } else { area.w - 8.0 }
+    let r = center(area, w, h)
+    p.button_target(id, area, "Saved color ${colorpicker.hex(c)}", "swatch", Flag { selected }, i)
+    p.chip(id, if active { inset(r, 1.75, 1.75) } else { r }, c)
+    if selected {
+        let ink = if colorpicker.contrast(c, true).ratio > 4.5 || (c & 255u32) < 140u32 { 0x000000u32 } else { 0xFFFFFFu32 }
+        p.icon("checkmark", r, 15.0, 1.0, ink)
+    }
+}
+
+fn Paint.palette(mut p: Paint, picker: Picker) {
+    let l = p.l
+    let start = picker.page * l.slots()
+    if picker.count() == 0u64 {
+        let b = center(l.work, l.work.w, 78.0)
+        p.icon("plus.circle", box(b.x, b.y, b.w, 34.0), 26.0)
+        p.label("Save a color with +", box(b.x, b.y + 38.0, b.w, 40.0), 16.0 * p.z)
+    }
+    for i in 0..l.slots() {
+        if i + start >= picker.count() { break }
+        let b = cell(l.work, i.to_u32(), l.cols, l.rows)
+        p.swatch(picker, i + start, b, false)
+    }
+}
+
+fn Paint.tray(mut p: Paint, picker: Picker) {
+    let b = p.l.tray
+    let save = box(b.right() - 44.0, b.y, 44.0, 44.0)
+    let undo = box(b.x, b.y, 44.0, 44.0)
+    let area = inset(b, 44.0, 0.0)
+    let can = picker.can_undo()
+    p.button_target("undo", undo, "Undo", "", Flag { disabled: !can })
+    p.icon("arrow.uturn.backward", undo, 18.0, if can { 1.0 } else { 0.48 })
+    if picker.mode == "swatches" && p.l.slots() > 0u64 {
+        let pages = picker.pages(p.l.slots())
+        let many = pages > 1u64
+        let prev = box(area.x, b.y, 44.0, 44.0)
+        let next = box(area.right() - 44.0, b.y, 44.0, 44.0)
+        let count = "${picker.count()} saved"
+        if many {
+            p.button_target("prev", prev, "Previous swatches")
+            p.button_target("next", next, "Next swatches")
+            p.icon("chevron.backward", prev, 14.0)
+            p.icon("chevron.forward", next, 14.0)
+            count = "${picker.page + 1u64} / ${pages}"
+        }
+        p.label(count, area, 14.0 * p.z, 550u32)
+    } else {
+        let n = std.num.min(6u32, (area.w / 44.0).floor().to_u32())
+        for i in 0..n {
+            if i.to_u64() >= picker.count() { break }
+            p.swatch(picker, i.to_u64(), part(area, i, n), true)
+        }
+        if picker.count() == 0u64 { p.label("Saved colors", area, 14.0, 550u32) }
+    }
+    let exists = picker.saved()
+    p.button_target("save", save, if exists { "Remove saved color" } else { "Save color" })
+    p.lens("save", inset(save, 3.0, 3.0), 19.0)
+    p.fill(inset(save, 3.0, 3.0), 19.0, 0xFFFFFFu32, 0.14)
+    p.icon(if exists { "minus" } else { "plus" }, save, 18.0)
+}
