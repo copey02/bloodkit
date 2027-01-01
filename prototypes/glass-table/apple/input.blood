@@ -1,0 +1,99 @@
+@derive(Eq)
+pub struct CairnPanel {
+    pub frame: cairnkit.Frame
+    pub style: cairnkit.Style
+    pub photograph: str
+    pub atlas: str
+    pub blocked: bool = false
+    pub serial: u64 = 0u64
+    pub goal: f32 = 0.0
+}
+
+pub fn App.table_offset<Msg>(app: App<Msg>, page: str) -> f32 {
+    let suffix = "${page}::page0"
+    for metric in app.inputs.scroll_metrics.view_of() {
+        if metric.id.ends_with(suffix) { return metric.offset_y.to_f32() }
+    }
+    0.0
+}
+
+pub fn App.table_modifiers<Msg>(app: App<Msg>) -> u32 { app.inputs.click_mods }
+
+fn panel_seek(mut rt: UiWindowRuntime, ctx: RenderContext, sc: u64, id: str, p: CairnPanel) needs { BkHost } {
+    if p.serial == rt.panel_jump { return }
+    rt.panel_jump = p.serial
+    rt_move_page(mut rt, ctx, sc, id, p.goal.to_f64(), false)
+}
+
+fn ui_panel_event(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, ctx: RenderContext, ev: Event) -> bool {
+    if rt.panel_blocked || rt.panel_area.w < 1.0 { return false }
+    if ev.kind == EV_MOUSE_MOVE || ev.kind == EV_MOUSE_EXITED {
+        let b = rt.panel_area
+        let p = contextmenu.Point { x: if ctx_is_rtl(ctx) { b.x + b.w - ev.x } else { ev.x - b.x }, y: ev.y - b.y }
+        let id = ""
+        if ev.kind != EV_MOUSE_EXITED {
+            for t in rt.panel_targets.view_of() {
+                if t.box.contains(p) { id = t.id.clone(); break }
+                if t.role == "row" && t.bounds.contains(p) && p.y >= t.box.y && p.y < t.box.bottom() {
+                    // The card's lower metrics extend below both side buttons.
+                    // A button found later in this loop takes precedence.
+                    id = t.id.clone()
+                }
+            }
+        }
+        if rt.panel_hover != id {
+            rt.panel_hover = id.clone()
+            inp.panel_events.push(cairnkit.Event { kind: "hover", id: move id })
+        }
+        return false
+    }
+    if ctx_is_text_focused(ctx) { return false }
+    if ev.kind == EV_IME_COMMAND {
+        let key = match ev.a {
+            IME_CMD_COPY => "c", IME_CMD_SELECT_ALL => "a",
+            IME_CMD_DOC_START => "home", IME_CMD_DOC_END => "end", _ => "",
+        }
+        if key == "" { return false }
+        inp.panel_events.push(cairnkit.Event { kind: "key", key: move key, command: true })
+        return true
+    }
+    if ev.kind != EV_KEY_DOWN || (ev.mods & (MOD_CTRL | MOD_ALT)) != 0u32 { return false }
+    let shift = (ev.mods & MOD_SHIFT) != 0u32
+    let command = (ev.mods & MOD_CMD) != 0u32
+    let key = panel_key(ev.a, shift, ctx_is_rtl(ctx))
+    if command && ev.a == 0u32 { key = "a" }
+    if command && ev.a == 8u32 { key = "c" }
+    if key == "backtab" { key = "tab" }
+    if key == "" || (command && key != "a" && key != "c" && key != "up" && key != "down") { return false }
+    if ev.b == 0u32 || key == "up" || key == "down" || key == "left" || key == "right" || key.starts_with("page") {
+        inp.panel_events.push(cairnkit.Event { kind: "key", key: move key, shift, command })
+    }
+    true
+}
+
+pub fn App.take_panel_events<Msg>(mut app: App<Msg>) -> Vec<cairnkit.Event> {
+    std.mem.take(mut app.inputs.panel_events)
+}
+
+/// Leave pointer capture and scroll cancellation to AppKit / UIKit. The
+/// modifier flags come from the delivered click, never global key state.
+pub fn CanvasScope.cairn<Msg>(mut cv: CanvasScope<Msg>, id: str, move part: CairnPanel, mods: u32,
+    emit: (cairnkit.Event) -> Msg from { emit }) {
+    if !part.blocked {
+        for t in part.frame.targets.view_of() {
+            let b = t.box
+            let event = cairnkit.Event { kind: "press", id: t.id.clone(), command: (mods & MOD_CMD) != 0u32, shift: (mods & MOD_SHIFT) != 0u32 }
+            cv.tap_region("${id}-${t.id}", b.x, b.y, b.w, b.h, t.label, emit(event))
+            let j = cv.regions.len() - 1u64
+            cv.regions[j].table_content = t.bounds
+            cv.regions[j].table_viewport = part.frame.viewport
+            cv.regions[j].table_row = t.role == "row"
+            cv.regions[j].checked = t.role == "check"
+            cv.regions[j].table_action = if t.id == "copy" { 1u32 << 12u32 } else if t.id == "all" { 1u32 << 13u32 } else { 0u32 }
+            cv.regions[j].mixed = t.mixed
+            cv.regions[j].chosen = t.selected
+            cv.regions[j].key_focus = part.frame.focus == t.id
+        }
+    }
+    cv.panels.push(move part)
+}

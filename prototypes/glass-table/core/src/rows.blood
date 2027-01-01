@@ -1,0 +1,195 @@
+namespace cairnkit
+
+priv fn row_label(m: Model, row: Row) -> str {
+    let name = row.cells[0].text.clone()
+    if row.detail != "" { name.push(", ${row.detail}") }
+    for i in 1..row.cells.len() { name.push(", ${m.columns[i].label} ${row.cells[i].text}") }
+    name
+}
+
+priv fn Frame.primary(mut f: Frame, row: Row, b: contextmenu.Box, z: f32) {
+    let x = b.x
+    if row.photo > 0u32 && b.w > 90.0 + z * 48.0 + (z - 1.0) * 108.0 {
+        let tile = std.num.min(b.h - 11.0, 47.0 + (z - 1.0) * 18.0)
+        let photo = rect(x, b.y + (b.h - tile) * 0.5, tile, tile)
+        f.ink.push(Ink { kind: "photo", box: photo, size: tile * 0.245, weight: row.photo })
+        x += tile + 12.0
+    }
+    let w = b.right() - x - 5.0
+    let mid = b.y + b.h * 0.5
+    let title = 16.0 * z
+    let sub = 12.8 * z
+    if row.detail == "" { f.label(row.cells[0].text, rect(x, b.y, w, b.h), title, 640u32); return }
+    f.label(row.cells[0].text, rect(x, mid - title * 1.27, w, title * 1.28), title, 630u32)
+    f.label(row.detail, rect(x, mid + 3.0, w, sub * 1.37), sub, 450u32, "left", 0.76)
+}
+
+priv fn Frame.metric(mut f: Frame, c: Column, value: Cell, b: contextmenu.Box, z: f32, card: bool) {
+    let dot = value.color != 0u32
+    let glyph = !dot && c.symbol != "" && card
+    let prefix = if dot { 14.0f32 } else if glyph { 24.0f32 } else { 0.0f32 }
+    let size = if card {
+        cap((b.w - prefix - 3.0) / (0.54 * value.text.len().to_f32()), 11.5, 13.2 * z, 13.2)
+    } else { 14.7 * z }
+    let align = if !card && c.trailing { "right" } else { "left" }
+    let extra = std.num.max(0.0f32, b.w - prefix - value.text.len().to_f32() * size * 0.522)
+    let x = b.x + if card { extra * 0.5 } else { 0.0f32 }
+    let mid = b.y + b.h * 0.5
+    if dot { f.fill(rect(x, mid - 3.6, 7.2, 7.2), 3.6, value.color, 1.0) }
+    if glyph { f.icon(c.symbol, x + 8.0, mid, 14.0, 0.8) }
+    let right = if card { b.right() - 1.0 } else if c.trailing { b.right() - 24.0 } else { b.right() - 6.0 }
+    f.label(value.text, rect(x + prefix, b.y, right - x - prefix, b.h), size, 500u32, align, 0.96)
+}
+
+priv fn Frame.card(mut f: Frame, t: Table, row: Row, l: Layout, b: contextmenu.Box, main: contextmenu.Box) {
+    f.primary(row, main, l.scale)
+    let line = 31.0 + (l.scale - 1.0) * 16.0
+    let x = b.x + 8.0
+    if row.cells.len() > 1u64 { f.fill(rect(x + 8.0, main.bottom() - 4.0, b.w - 32.0, 0.75), 0.36, 0xFFFFFFu32, 0.17) }
+    for i in 1..row.cells.len() {
+        let band = (i - 1u64) / l.across
+        let col = (i - 1u64) % l.across
+        let n = std.num.min(l.across, row.cells.len() - 1u64 - band * l.across)
+        let w = (b.w - 16.0) / n.to_f32()
+        let slot = rect(x + w * col.to_f32(), main.bottom() - 3.0 + line * band.to_f32(), w, line)
+        f.metric(t.model.columns[i], row.cells[i], slot, l.scale, true)
+    }
+}
+
+priv fn Frame.row(mut f: Frame, t: Table, l: Layout, s: Style, j: u64, y: f32) {
+    let index = t.order[j]
+    let row = t.model.rows[index]
+    let id = row.id
+    let selected = t.chosen[index]
+    let b = rect(l.header.x, y, l.header.w, l.step - l.gap)
+    let head = if l.cards { (if s.compact { 61.0f32 } else { 71.0f32 }) + (l.scale - 1.0) * 28.0 } else { b.h }
+    let mid = y + head * 0.5
+    let cx = b.x + l.slot * 0.5
+    let mx = b.right() - l.slot * 0.5
+    let r = if l.cards { s.radius } else { std.num.min(s.radius, 15.0f32) }
+    let body = if l.cards { b } else { inset(b, 3.0) }
+    let hot = f.hover == "row:${id}" || f.hover == "check:${id}" || f.hover == "mark:${id}"
+    if l.cards { f.glass("card:${id}", b, s.radius, true) }
+    if selected {
+        f.fill(body, r, s.accent, 0.14 + s.glow * 0.05)
+        f.stroke(inset(body, 0.65), r, s.accent, 0.46)
+    } else if hot { f.fill(body, r, 0xFFFFFFu32, 0.085) }
+    if f.focus == "row:${id}" {
+        f.ink.push(Ink { kind: "focus", box: inset(body, 1.8), size: r - 1.8 })
+    }
+    if !l.cards && j + 1u64 < t.order.len() {
+        f.fill(rect(b.x + l.slot, b.bottom() - 0.45, b.w - l.slot - 19.0, 0.75), 0.35, 0xFFFFFFu32, 0.16)
+    }
+    let main = rect(b.x + l.slot, y, b.w - l.slot * 2.0, head)
+    if l.cards { f.card(t, row, l, b, main) } else {
+        let c = l.columns[0]
+        f.primary(row, rect(c.x, y, c.w - 6.0, head), l.scale)
+        for i in 1..row.cells.len() {
+            let col = l.columns[i]
+            f.metric(t.model.columns[i], row.cells[i], rect(col.x, y, col.w, head), l.scale, false)
+        }
+    }
+    // Side buttons only occupy the band around their icons. The row faces
+    // own the middle of each card, including its lower statistics.
+    let top = f.viewport.y
+    let end = f.viewport.bottom()
+    let left = rect(b.x, b.y, l.slot, head)
+    let right = rect(b.right() - l.slot, y, l.slot, head)
+    let check = Target { id: "check:${id}", box: interval(left, top, end), bounds: left,
+        label: "Select ${row.cells[0].text}", role: "check", selected, index: j + 1u64 }
+    f.check(cx, mid, check, s.accent, l.scale)
+    f.icon(if row.saved { "bookmark.fill" } else { "bookmark" }, mx, mid,
+        18.5 * l.scale, if row.saved { 1.0 } else { 0.73 }, if row.saved { s.accent } else { 0xFFFFFFu32 })
+    if mid >= top && mid < end { f.target(move check) }
+    let hit = interval(rect(main.x, y, main.w, b.h), top, end)
+    if hit.h >= 43.99 {
+        f.target(Target { id: "row:${id}", box: hit, bounds: b, label: row_label(t.model, row), role: "row", selected, index: j + 1u64 })
+    }
+    if mid >= top && mid < end {
+        let verb = if row.saved { "Unsave" } else { "Save" }
+        f.target(Target { id: "mark:${id}", box: interval(right, top, end), bounds: right,
+            label: "${verb} ${row.cells[0].text}", role: "toggle", selected: row.saved, index: j + 1u64 })
+    }
+}
+
+priv fn Frame.empty(mut f: Frame, t: Table, l: Layout, s: Style) {
+    let space = l.bottom - l.start
+    let w = std.num.min(l.header.w, 194.0f32 * l.scale)
+    let x = l.header.x + (l.header.w - w) * 0.5
+    let filtered = t.filter > 0u64 || t.saved_only
+    let y = l.start + std.num.min(146.0f32, space * 0.5)
+    if !filtered || space > 101.0 {
+        let title = if t.saved_only { "No saved rows" } else if filtered { "No matches" } else { "No rows" }
+        f.label(title, rect(x, y - if filtered { 46.0f32 } else { 18.0f32 }, w, 36.0), 18.0 * l.scale, 650u32, "center")
+    }
+    if filtered {
+        let reset = rect(x, y - if space <= 101.0 { 22.0f32 } else { 2.0f32 }, w, 44.0)
+        f.glass("reset", reset, s.radius)
+        f.label("Clear filters", reset, 15.0 * l.scale, 600u32, "center")
+        f.target(Target { id: "reset", label: "Clear filters", box: reset })
+    }
+}
+
+/// Offset comes from the host's scroll view. Overscan reaches all the way
+/// behind the glass. Hit targets stop at the fixed column and action bars.
+pub fn Table.frame(mut t: Table, v: contextmenu.View, offset: f32, ms: f32, style: Style, reduced: bool) -> Frame {
+    let s = style.resolved()
+    let l = t.layout(v, s)
+    let f = Frame { title: t.model.title.clone(), total: t.order.len(), count: t.count, hidden: t.count - t.shown,
+        revision: t.revision, focus: t.focus.clone(), hover: t.hover.clone(), cursor: t.cursor.clone(),
+        area: l.area, header: l.header, compact: l.cards, step: l.step, extent: cap(v.height, 0.0, 100000.0) }
+    if l.step == 0.0 { return f }
+    f.moving = t.tick(ms, s, reduced)
+    let space = l.bottom - l.start
+    t.page = std.num.max(1u64, (space / l.step).to_u64())
+    let last = std.num.max(0.0f32, f.total.to_f32() * l.step - l.gap - space)
+    f.extent += last
+    f.offset = cap(offset, 0.0, last)
+    // A fold or a change in type size replaces the scroll geometry. Keep
+    // the same row and fraction under the headers, even if the new host
+    // starts at zero. An explicit sort or keyboard move takes precedence.
+    let resize = t.last_step > 0.0 && l.step != t.last_step
+    let reflow = resize || space != t.last_space
+    let reveal = t.reveal || (reflow && t.focus_visible && row_target(t.focus))
+    f.jump = t.top || reveal || resize
+    if t.top { f.offset = 0.0 }
+    else if resize { f.offset = cap(t.last_offset / t.last_step * l.step, 0.0, last) }
+    if reveal && t.cursor != "" {
+        let y = t.position(t.cursor).to_f32() * l.step
+        let h = std.num.min(l.step - l.gap, space)
+        f.offset = cap(f.offset, std.num.max(0.0f32, y + h - space), std.num.min(y, last))
+    }
+    t.last_step = l.step
+    t.last_space = space
+    t.last_offset = f.offset
+    t.focus_visible = false
+    t.top = false
+    t.reveal = false
+    let w = l.header.w
+    if f.total > 0u64 {
+        if !l.cards {
+            let h = std.num.min(l.area.bottom() - l.foot - l.start, f.total.to_f32() * l.step + 1.0)
+            f.glass("body", rect(l.header.x, l.start, w, h), s.radius, true)
+        }
+        let top = if l.cards { l.header.bottom() } else { l.start }
+        let end = if l.batch.h > 0.0 { l.batch.y } else { l.area.bottom() - l.foot }
+        f.viewport = rect(l.area.x, top, l.area.w, end - top)
+        let first = (std.num.max(0.0f32, f.offset - l.start + l.area.y - 16.0) / l.step).to_u64()
+        let dy = 11.0 * remaining(t.motion.rows) * t.motion.direction
+        for j in first..f.total {
+            let y = l.start + l.step * j.to_f32() - f.offset + dy
+            if y >= l.area.bottom() + (if v.touch && l.cards { 54.0f32 } else { 1.0f32 }) { break }
+            f.row(t, l, s, j, y)
+        }
+    }
+    f.rows = std.mem.take(mut f.ink)
+    let rows = std.mem.take(mut f.targets)
+    f.chrome(t, l, s)
+    if f.total == 0u64 { f.empty(t, l, s) }
+    for target in rows.view_of() {
+        if target.id == t.focus { t.focus_visible = true }
+        f.targets.push(target.clone())
+    }
+    f.actions(t, l, s)
+    f
+}

@@ -1,0 +1,72 @@
+priv fn panel_backdrop(mut ctx: RenderContext, layer: u32, b: Rect, photo: (u32, f32, f32)) {
+    if photo.0 == 0u32 {
+        ctx_add_rect_over_images(mut ctx, layer, b, Color.hex(0x102936u32, 1.0), 0.0)
+        return
+    }
+    let at = ctx.card_layers[clamp_l(layer)].len()
+    ctx_add_image_fill(mut ctx, layer, b, photo.0, photo.1, photo.2, 0.0, 1.0)
+    if ctx.card_layers[clamp_l(layer)].len() > at {
+        let uv = ctx.card_layers[clamp_l(layer)][at].uv_rect
+        ctx.card_layers[clamp_l(layer)][at].uv_rect = Vec4 { x: uv.x, y: 0.0, z: uv.z, w: uv.w - uv.y }
+    }
+    ctx_add_rect_over_images(mut ctx, layer, b, Color.hex(0x030F18u32, 0.13), 0.0)
+}
+
+priv fn panel_tile(mut ctx: RenderContext, r: Rect, mark: cairnkit.Ink, atlas: (u32, f32, f32)) {
+    if atlas.0 == 0u32 || mark.weight == 0u32 || mark.weight > 16u32 { return }
+    let tile = mark.weight - 1u32
+    let u = (tile % 4u32).to_f32() * 0.25
+    let v = (tile / 4u32).to_f32() * 0.25
+    let pad = 0.0024f32
+    let layer = clamp_l(LAYER_CARD_OVERLAYS)
+    let i = ctx.card_layers[layer].len()
+    ctx_add_image_fill(mut ctx, LAYER_CARD_OVERLAYS, r, atlas.0, atlas.1, atlas.2, mark.size, mark.alpha)
+    if ctx.card_layers[layer].len() > i {
+        ctx.card_layers[layer][i].uv_rect = Vec4 { x: u + pad, y: v + pad, z: u + 0.25 - pad, w: v + 0.25 - pad }
+    }
+}
+
+priv fn ui_draw_panel(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, cr: Rect, part: CairnPanel) needs { BkHost } {
+    rt.panel_area = ctx_dir_rect(ctx, cr)
+    rt.panel_blocked = part.blocked
+    let f = part.frame
+    rt.panel_targets = f.targets.clone()
+    if f.moving { rt.motion.moves = true }
+    let solid = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let glass = part.style.finish(solid)
+    let full = Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h)
+    let photo = ui_load_photo_info(mut rt, win, part.photograph, ui_photo_cover_px(full.w, full.h, ctx.scale))
+    let atlas = ui_load_photo_info(mut rt, win, part.atlas, 1254u32)
+    ctx_push_decorative(mut ctx)
+    panel_backdrop(mut ctx, LAYER_BASE_CHROME, full, photo)
+    let lane = panel_bounds(cr, f.area)
+    let edge = cr.y + f.header.bottom()
+    let lower = lane.y + lane.h
+    if f.compact && ctx.is_ios_platform && f.area.bottom() >= cr.h - 0.5 { lower = full.h }
+    if !f.compact && f.cards.len() > 0u64 {
+        edge = cr.y + f.cards[0].box.y
+        lower = cr.y + f.cards[0].box.bottom()
+    }
+    ctx_push_clip(mut ctx, Rect.new(lane.x, lane.y, lane.w, fmax_f32(lower - lane.y, 0.0)))
+    for lens in f.cards.view_of() {
+        ui_panel_surface(mut ctx, panel_bounds(cr, lens.box), glass.cell, lens.radius, 0.0, LAYER_CARDS)
+    }
+    for mark in f.rows.view_of() {
+        let r = panel_bounds(cr, mark.box)
+        if mark.kind == "photo" { panel_tile(mut ctx, r, mark, atlas) }
+        else { panel_ink(mut ctx, r, mark, LAYER_CARD_OVERLAYS) }
+    }
+    ctx_pop_clip(mut ctx)
+    // Cover the gaps between controls with the undistorted background.
+    // The scene texture still has all the rows underneath the sticky glass.
+    if f.offset > 0.0 || f.moving {
+        ctx_push_clip(mut ctx, Rect.new(lane.x, lane.y, lane.w, fmax_f32(0.0, edge - lane.y)))
+        panel_backdrop(mut ctx, LAYER_GLASS_CHROME, full, photo)
+        ctx_pop_clip(mut ctx)
+    }
+    for lens in f.lenses.view_of() {
+        ui_panel_surface(mut ctx, panel_bounds(cr, lens.box), glass.plate, lens.radius, 0.0, LAYER_PROMOTED_CARD)
+    }
+    for mark in f.ink.view_of() { panel_ink(mut ctx, panel_bounds(cr, mark.box), mark, LAYER_OVERLAY) }
+    ctx_pop_decorative(mut ctx)
+}

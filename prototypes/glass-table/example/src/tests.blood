@@ -1,0 +1,152 @@
+namespace trailguide
+
+priv fn press(mut t: cairnkit.Table, id: str) {
+    assert(t.handle(cairnkit.Event { kind: "press", id: id.clone() }).handled)
+}
+
+priv fn has(f: cairnkit.Frame, id: str) -> bool {
+    for a in f.targets.view_of() { if a.id == id { return true } }
+    false
+}
+
+priv fn view(w: f32, h: f32) -> contextmenu.View { contextmenu.View { width: w, height: h } }
+
+test "ranked difficulties, distances, words and gain sort through the same header" {
+    let t = cairnkit.Table.new(sample())
+    assert(t.model.valid())
+    press(mut t, "sort:1")
+    assert(t.model.rows[t.order[0]].id == "moss")
+    press(mut t, "sort:2")
+    assert(t.model.rows[t.order[0]].id == "fern")
+    press(mut t, "sort:0")
+    assert(t.model.rows[t.order[0]].id == "aspen")
+    press(mut t, "sort:3")
+    press(mut t, "sort:3")
+    assert(t.model.rows[t.order[0]].id == "sawtooth")
+}
+
+test "table and phone cards keep the same sort, selection and row identity" {
+    let t = cairnkit.Table.new(sample())
+    press(mut t, "check:blue")
+    press(mut t, "check:wire")
+    let style = cairnkit.Style {}
+    let mac = t.frame(view(880.0, 720.0), 0.0, 16.0, style, true)
+    let phone = t.frame(view(390.0, 800.0), 0.0, 16.0, style, true)
+    assert(mac.cards.len() == 1u64 && !mac.compact && phone.compact && phone.cards.len() > 2u64)
+    assert(has(mac, "check:blue") && has(phone, "check:blue") && has(phone, "save") && has(mac, "sort:3"))
+    assert(phone.count == 2u64 && phone.total == mac.total && phone.cursor == "wire")
+}
+
+test "header and batch stay pinned as the rows behind them change" {
+    let t = cairnkit.Table.new(sample())
+    press(mut t, "row:blue")
+    let v = view(916.0, 535.0)
+    let a = t.frame(v, 0.0, 0.0, cairnkit.Style {}, true)
+    let b = t.frame(v, 270.5, 0.0, cairnkit.Style {}, true)
+    assert(a.lenses == b.lenses && a.batch == b.batch && a.header == b.header && a.rows != b.rows)
+    assert(has(a, "row:blue") && !has(b, "row:blue"))
+    for item in b.targets.view_of() {
+        if cairnkit.row_target(item.id) {
+            assert(item.box.y >= b.header.bottom() && item.box.bottom() <= b.batch.y + 0.01)
+        }
+    }
+}
+
+test "large type and both hinge directions leave all controls on one usable pane" {
+    let t = cairnkit.Table.new(sample())
+    press(mut t, "all")
+    let v = view(951.0, 669.0)
+    v.scale = 1.54
+    v.hinge = cairnkit.rect(470.0, 0.0, 11.0, 669.0)
+    let f = t.frame(v, 147.5, 0.0, cairnkit.Style {}, true)
+    assert(f.compact && has(f, "copy") && has(f, "filter:3"))
+    for a in f.targets.view_of() { assert(a.box.x >= 481.0 && a.box.h >= 43.99) }
+    v = view(669.0, 951.0)
+    v.hinge = cairnkit.rect(0.0, 470.0, 669.0, 11.0)
+    let p = t.frame(v, 0.0, 0.0, cairnkit.Style {}, true)
+    for a in p.targets.view_of() { assert(a.box.y >= 481.0 && a.box.w >= 43.99) }
+}
+
+test "end scrolls just enough to reveal the final check, home returns to the first" {
+    let t = cairnkit.Table.new(sample())
+    press(mut t, "all")
+    let v = view(375.0, 680.0)
+    assert(t.handle(cairnkit.Event { kind: "key", key: "end" }).handled)
+    let end = t.frame(v, 0.0, 16.0, cairnkit.Style {}, true)
+    assert(end.jump && end.offset > 0.0 && has(end, "check:rainbow") && !has(end, "check:blue"))
+    assert(t.handle(cairnkit.Event { kind: "key", key: "home" }).handled)
+    let first = t.frame(v, end.offset, 16.0, cairnkit.Style {}, true)
+    assert(first.jump && first.offset == 0.0 && has(first, "mark:blue"))
+}
+
+test "the floating bar and a fold never bury keyboard focus at the end" {
+    let t = cairnkit.Table.new(sample())
+    let wide = view(880.0, 560.0)
+    let s = cairnkit.Style {}
+    assert(t.handle(cairnkit.Event { kind: "key", key: "end" }).handled)
+    let end = t.frame(wide, 0.0, 0.0, s, true)
+    assert(t.handle(cairnkit.Event { kind: "key", key: "space" }).handled)
+    let batch = t.frame(wide, end.offset, 0.0, s, true)
+    assert(batch.jump && batch.offset > end.offset && has(batch, "row:rainbow"))
+    let small = view(375.0, 590.0)
+    small.scale = 1.5
+    let phone = t.frame(small, batch.offset, 16.0, s, true)
+    assert(phone.jump && phone.focus == "row:rainbow" && has(phone, phone.focus))
+    let manual = t.frame(small, 0.0, 16.0, s, true)
+    assert(!manual.jump && manual.offset == 0.0 && !has(manual, phone.focus))
+}
+
+test "fold and density changes preserve a touch reading position without reviving stale focus" {
+    let t = cairnkit.Table.new(sample())
+    let s = cairnkit.Style {}
+    let narrow = view(402.0, 786.0)
+    let wide = view(880.0, 620.0)
+    assert(t.handle(cairnkit.Event { kind: "key", key: "home" }).handled)
+    let first = t.frame(narrow, 0.0, 0.0, s, true)
+    let away = t.frame(narrow, first.step * 6.25, 0.0, s, true)
+    assert(!has(away, "row:blue") && has(away, "row:paradise"))
+    let opened = t.frame(wide, 0.0, 0.0, s, true)
+    assert(opened.jump && opened.offset == opened.step * 6.25 && has(opened, "row:paradise"))
+    let folded = t.frame(narrow, opened.offset, 0.0, s, true)
+    assert(folded.jump && folded.offset == away.offset)
+    let compact = t.frame(narrow, folded.offset, 0.0, cairnkit.Style { compact: true }, true)
+    assert(compact.offset == compact.step * 6.25)
+    press(mut t, "sort:1")
+    assert(t.frame(wide, compact.offset, 0.0, s, true).offset == 0.0)
+}
+
+test "a projection returns to the top once, then respects native scroll" {
+    let t = cairnkit.Table.new(sample())
+    press(mut t, "sort:2")
+    let v = view(920.0, 620.0)
+    let s = cairnkit.Style {}
+    let a = t.frame(v, 340.0, 14.0, s, false)
+    assert(a.jump && a.moving && a.offset == 0.0)
+    let b = t.frame(v, 160.0, 300.0, s, false)
+    assert(!b.jump && !b.moving && b.offset == 160.0)
+    press(mut t, "sort:2")
+    let c = t.frame(v, b.offset, 0.0, s, true)
+    assert(!c.moving && c.jump && c.offset == 0.0)
+}
+
+test "empty saved results always have a reset even with a hidden selection" {
+    let m = sample()
+    for i in 0..m.rows.len() { m.rows[i].saved = false }
+    let t = cairnkit.Table.new(move m)
+    press(mut t, "row:blue")
+    press(mut t, "saved")
+    let f = t.frame(view(320.0, 458.0), 0.0, 600.0, cairnkit.Style {}, false)
+    assert(has(f, "reset") && has(f, "save") && f.hidden == 1u64 && f.total == 0u64)
+    press(mut t, "save")
+    assert(t.order.len() == 1u64)
+    press(mut t, "undo")
+    assert(t.order.len() == 0u64)
+}
+
+test "opaque accessibility materials remove bending and blur on both glass layers" {
+    let s = cairnkit.Style { refraction: 8.0, tint: -3.0, blur: 80.0, radius: 1.0, accent: 0xFF020304u32 }
+    let f = s.finish(true)
+    assert(f.style.radius == 6.0 && f.style.tint == 0.0 && f.style.accent == 0x020304u32)
+    assert(f.plate.opaque && f.cell.opaque && f.plate.blur == 0.0 && f.cell.refraction == 0.0)
+    assert(!s.finish(false).plate.opaque && s.literal().starts_with("cairnkit.Style"))
+}

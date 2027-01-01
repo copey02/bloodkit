@@ -1,0 +1,115 @@
+namespace cairn
+
+priv fn phone() -> contextmenu.View { contextmenu.View { width: 402.0, height: 778.0, touch: true } }
+
+priv fn press(mut w: Win, id: str, mut fx: bloodkit.Effects<Msg>) {
+    let d = Data {}
+    on(mut d, mut w, .Input(cairnkit.Event { kind: "press", id: id.clone() }), mut fx)
+}
+
+test "a press announces selection once and a style sheet owns subsequent keys" {
+    let w = Win {}
+    let fx = bloodkit.Effects.new<Msg>()
+    press(mut w, "row:blue", mut fx)
+    assert(fx.cmds.len() == 1u64 && fx.cmds[0].kind == bloodkit.UI_FX_ANNOUNCE)
+    assert(fx.cmds[0].a == "1 selected" && w.table.take_announcement() == "")
+    press(mut w, "style", mut fx)
+    press(mut w, "filter:1", mut fx)
+    assert(w.settings && w.table.filter == 0u64 && w.table.count == 1u64)
+    assert(!w.present(phone(), 0.0, 0.0, false).moving)
+}
+
+test "copy is a real pasteboard effect and includes rows outside the filter" {
+    let w = Win {}
+    let fx = bloodkit.Effects.new<Msg>()
+    press(mut w, "check:blue", mut fx)
+    press(mut w, "check:moss", mut fx)
+    press(mut w, "filter:3", mut fx)
+    assert(fx.cmds[2].a == "Hard, 5 rows, 2 selected, 2 hidden")
+    press(mut w, "copy", mut fx)
+    assert(fx.cmds[3].kind == bloodkit.UI_FX_COPY_TEXT)
+    assert(fx.cmds[3].a == "Trail\tDifficulty\tDistance\tGain\nBlue Lake\tModerate\t7.1 km\t315 m\nMoss Falls\tEasy\t3.2 km\t95 m")
+    assert(fx.cmds[4].a == "Copied 2 rows")
+}
+
+test "repeated draw keeps one seek token and does not fight manual scrolling" {
+    let w = Win {}
+    let d = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    let _ = w.present(phone(), 0.0, 0.0, true)
+    on(mut d, mut w, .Input(cairnkit.Event { kind: "key", key: "end" }), mut fx)
+    let end = w.present(phone(), 0.0, 0.1, true)
+    let serial = w.serial
+    assert(end.jump && w.goal == end.offset && w.goal > 500.0)
+    let again = w.present(phone(), w.goal, 0.1, true)
+    assert(!again.jump && w.serial == serial && again.offset == end.offset)
+    let manual = w.present(phone(), 47.5, 0.3, true)
+    assert(manual.offset == 47.5 && w.serial == serial)
+    press(mut w, "sort:1", mut fx)
+    let first = w.present(phone(), 47.5, 0.4, true)
+    assert(first.offset == 0.0 && w.serial > serial && w.goal == 0.0)
+}
+
+test "keyboard commands are consumed in queue order and extend across pages" {
+    let w = Win {}
+    let d = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    let _ = w.present(phone(), 0.0, 0.0, true)
+    let events: Vec<cairnkit.Event> = Vec.new()
+    events.push(cairnkit.Event { kind: "key", key: "home" })
+    events.push(cairnkit.Event { kind: "key", key: "space" })
+    events.push(cairnkit.Event { kind: "key", key: "pagedown", shift: true })
+    on(mut d, mut w, .Events(move events), mut fx)
+    assert(w.table.count == w.table.page + 1u64 && w.table.anchor == "blue")
+    let card = w.present(phone(), 0.0, 0.1, true)
+    assert(card.jump && card.offset > 0.0 && card.count == w.table.count)
+}
+
+test "undo restores only changed bookmarks and keeping selection scoped to a window" {
+    let w = Win {}
+    let other = Win {}
+    let fx = bloodkit.Effects.new<Msg>()
+    press(mut w, "check:blue", mut fx)
+    press(mut w, "check:sawtooth", mut fx)
+    press(mut w, "save", mut fx)
+    assert(w.table.feedback == "Saved 1" && w.table.model.rows[1].saved)
+    assert(!other.table.model.rows[1].saved && other.table.count == 0u64)
+    press(mut w, "undo", mut fx)
+    assert(w.table.model.rows[0].saved && !w.table.model.rows[1].saved)
+}
+
+test "the native style sheet can discard changes, reset and copy the Blood literal" {
+    let w = Win {}
+    let d = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    w.style.radius = 27.0
+    press(mut w, "style", mut fx)
+    w.style.radius = 7.0
+    w.style.compact = true
+    on(mut d, mut w, .Discard, mut fx)
+    assert(w.style.radius == 27.0 && !w.style.compact && !w.settings)
+    on(mut d, mut w, .Reset, mut fx)
+    on(mut d, mut w, .Copy, mut fx)
+    assert(w.style == cairnkit.Style {} && fx.cmds[0].a == w.style.literal())
+}
+
+test "sorting settles after an idle gap, reduced motion snaps immediately" {
+    let w = Win {}
+    let fx = bloodkit.Effects.new<Msg>()
+    let _ = w.present(phone(), 0.0, 0.0, false)
+    press(mut w, "sort:3", mut fx)
+    assert(w.present(phone(), 0.0, 100.0, false).moving)
+    assert(!w.present(phone(), 0.0, 101.0, false).moving)
+    press(mut w, "sort:3", mut fx)
+    assert(!w.present(phone(), 0.0, 101.05, true).moving)
+}
+
+test "scene fixtures cover selected rows, sorted order and an empty saved filter" {
+    let a = Win { scene: "batch" }
+    assert(a.present(phone(), 0.0, 0.0, true).count == 2u64)
+    let b = Win { scene: "sorted" }
+    let _ = b.present(phone(), 0.0, 0.0, true)
+    assert(b.table.model.rows[b.table.order[0]].id == "fern")
+    let c = Win { scene: "empty" }
+    assert(c.present(phone(), 0.0, 0.0, true).total == 0u64)
+}

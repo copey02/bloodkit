@@ -1,0 +1,209 @@
+namespace cairnkit
+
+/// The first column is also the title of the compact card. Short labels
+/// keep the same sort controls available as the viewport narrows.
+@derive(Eq, std.Json)
+pub struct Column {
+    pub label: str
+    pub symbol: str = ""
+    pub short: str = ""
+    pub numeric: bool = false
+    pub trailing: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Cell {
+    pub text: str
+    pub number: f64 = 0.0
+    pub color: u32 = 0u32
+}
+
+@derive(Eq, std.Json)
+pub struct Row {
+    pub id: str
+    pub cells: Vec<Cell>
+    pub detail: str = ""
+    pub photo: u32 = 0u32
+    pub saved: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Model {
+    pub title: str
+    pub columns: Vec<Column>
+    pub rows: Vec<Row>
+    pub filters: Vec<str> = Vec.new()
+    pub filter_column: u64 = 1u64
+}
+
+pub fn Model.valid(m: Model) -> bool {
+    let n = m.columns.len()
+    if n == 0u64 || n > 5u64 || m.title.trim() == "" { return false }
+    if m.filters.len() > 3u64 || (m.filters.len() > 0u64 && m.filter_column >= n) { return false }
+    let labels: Set<str> = Set.new()
+    for c in m.columns.view_of() {
+        if c.label.trim() == "" || !labels.insert(c.label.clone()) { return false }
+    }
+    let filters: Set<str> = Set.new()
+    for label in m.filters.view_of() {
+        if label.trim() == "" || label == "All" || !filters.insert(label.clone()) { return false }
+    }
+    let ids: Set<str> = Set.new()
+    for r in m.rows.view_of() {
+        if r.id.trim() == "" || !ids.insert(r.id.clone()) || r.cells.len() != n ||
+            r.cells[0].text.trim() == "" || r.photo > 16u32 { return false }
+        for cell in r.cells.view_of() { if !std.f64.is_finite(cell.number) { return false } }
+    }
+    true
+}
+
+@derive(Eq, std.Json)
+pub struct Event {
+    pub kind: str
+    pub id: str = ""
+    pub key: str = ""
+    pub shift: bool = false
+    pub command: bool = false
+    pub keyboard: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Change {
+    pub action: str = ""
+    pub handled: bool = false
+    pub text: str = ""
+}
+
+pub fn change(action: str) -> Change { Change { action: action.clone(), handled: true } }
+
+/// Rows stay in source order. The display order stores source indices only.
+/// A new dataset remaps the user's choices by stable ID before replacing it.
+pub struct Table {
+    pub model: Model
+    pub order: Vec<u64> = Vec.new()
+    pub chosen: Vec<bool> = Vec.new()
+    pub count: u64 = 0u64
+    pub shown: u64 = 0u64
+    pub marked: u64 = 0u64
+    pub anchor: str = ""
+    pub cursor: str = ""
+    pub focus: str = ""
+    pub hover: str = ""
+    pub sort: i32 = -1i32
+    pub descending: bool = false
+    pub filter: u64 = 0u64
+    pub saved_only: bool = false
+    pub message: str = ""
+    pub feedback: str = ""
+    pub undo: Vec<u64> = Vec.new()
+    pub reveal: bool = false
+    pub top: bool = false
+    pub page: u64 = 1u64
+    pub last_step: f32 = 0.0
+    pub last_space: f32 = 0.0
+    pub last_offset: f32 = 0.0
+    pub focus_visible: bool = false
+    pub revision: u64 = 0u64
+    pub motion: Motion = Motion {}
+}
+
+pub fn Table.new(move model: Model) -> Table {
+    let t = Table { model: move model }
+    if !t.model.valid() {
+        let cols: Vec<Column> = Vec.new()
+        cols.push(Column { label: "Item" })
+        t.model = Model { title: "Table", columns: move cols, rows: Vec.new() }
+    }
+    for _ in 0..t.model.rows.len() { t.chosen.push(false) }
+    t.rebuild()
+    t
+}
+
+pub fn Table.replace(mut t: Table, move model: Model) -> bool {
+    if !model.valid() { return false }
+    let ids: Set<str> = Set.new()
+    for i in 0..t.chosen.len() {
+        if t.chosen[i] { let _ = ids.insert(t.model.rows[i].id.clone()) }
+    }
+    let next = Table.new(move model)
+    if next.model.columns == t.model.columns {
+        next.sort = t.sort
+        next.descending = t.descending
+    }
+    next.saved_only = t.saved_only
+    if next.model.filters == t.model.filters && next.model.filter_column == t.model.filter_column { next.filter = t.filter }
+    for i in 0..next.chosen.len() { next.chosen[i] = ids.contains(next.model.rows[i].id) }
+    next.cursor = t.cursor.clone()
+    next.anchor = t.anchor.clone()
+    next.revision = t.revision
+    next.rebuild()
+    t = move next
+    true
+}
+
+pub fn Table.selection(t: Table) -> Vec<str> {
+    let ids: Vec<str> = Vec.new()
+    for i in 0..t.chosen.len() { if t.chosen[i] { ids.push(t.model.rows[i].id.clone()) } }
+    ids
+}
+
+pub fn Table.take_announcement(mut t: Table) -> str { std.mem.take(mut t.message) }
+
+fn Table.recount(mut t: Table) {
+    t.count = 0u64
+    t.marked = 0u64
+    t.shown = 0u64
+    for i in 0..t.chosen.len() {
+        if t.chosen[i] {
+            t.count += 1u64
+            if t.model.rows[i].saved { t.marked += 1u64 }
+        }
+    }
+    for i in t.order.view_of() { if t.chosen[i] { t.shown += 1u64 } }
+}
+
+priv fn compare_numbers(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn Table.rebuild(mut t: Table) {
+    let m = t.model
+    let order: Vec<u64> = Vec.with_capacity(m.rows.len())
+    let anchor = false
+    let cursor = false
+    for i in 0..m.rows.len() {
+        if t.saved_only && !m.rows[i].saved { continue }
+        if t.filter > 0u64 && m.rows[i].cells[m.filter_column].text != m.filters[t.filter - 1u64] { continue }
+        order.push(i)
+        if t.cursor == m.rows[i].id { cursor = true }
+        if t.anchor == m.rows[i].id { anchor = true }
+    }
+    if t.sort >= 0i32 {
+        let col = t.sort.to_u64()
+        let numeric = m.columns[col].numeric
+        let desc = t.descending
+        let keys: Vec<str> = Vec.new()
+        if !numeric { for r in m.rows.view_of() { keys.push(r.cells[col].text.lower()) } }
+        order.sort_by() { a, b =>
+            let cmp = if numeric { compare_numbers(m.rows[a].cells[col].number, m.rows[b].cells[col].number) }
+                else { std.text.cmp(keys[a], keys[b]) }
+            if cmp == .Equal { a.cmp(b) } else if !desc { cmp } else if cmp == .Less { .Greater } else { .Less }
+        }
+    }
+    if !anchor { t.anchor = "" }
+    if !cursor {
+        t.cursor = if order.len() > 0u64 { m.rows[order[0]].id.clone() } else { "" }
+        if t.focus.starts_with("row:") || t.focus.starts_with("mark:") || t.focus.starts_with("check:") {
+            t.focus = if t.cursor == "" { "saved" } else { "row:${t.cursor}" }
+        }
+    }
+    t.order = move order
+    t.hover = ""
+    t.recount()
+    t.revision += 1u64
+}
+
+pub fn Table.position(t: Table, id: str) -> u64 {
+    for j in 0..t.order.len() { if t.model.rows[t.order[j]].id == id { return j } }
+    t.order.len()
+}
