@@ -1,0 +1,103 @@
+namespace colorpicker
+
+/// Continuous control coordinates. Keep the selected hue through gray
+/// and black, even though both lose it in the exported sRGB value.
+@derive(Copy, Eq, std.Json)
+pub struct Sample {
+    pub hue: f32 = 0.0
+    pub saturation: f32 = 0.0
+    pub value: f32 = 1.0
+    pub alpha: f32 = 1.0
+}
+
+fn clamp(x: f32, lo: f32, hi: f32, fallback: f32 = 0.0) -> f32 {
+    if std.f32.is_finite(x) { std.num.clamp(x, lo, hi) } else { fallback }
+}
+
+pub fn Sample.resolved(c: Sample) -> Sample {
+    Sample { hue: clamp(c.hue, 0.0, 360.0), saturation: clamp(c.saturation, 0.0, 1.0),
+        value: clamp(c.value, 0.0, 1.0), alpha: clamp(c.alpha, 0.0, 1.0, 1.0) }
+}
+
+/// Packed colors use 0xRRGGBBAA with straight alpha at every host boundary.
+pub fn Sample.from_rgba(rgba: u32, previous_hue: f32 = 0.0) -> Sample {
+    let r = (rgba >> 24).to_f32()
+    let g = ((rgba >> 16) & 255u32).to_f32()
+    let b = ((rgba >> 8) & 255u32).to_f32()
+    let hi = std.num.max(r, std.num.max(g, b))
+    let range = hi - std.num.min(r, std.num.min(g, b))
+    let hue = clamp(previous_hue, 0.0, 360.0)
+    if range > 0.0 {
+        let sector = if hi == r { (g - b) / range } else if hi == g { (b - r) / range + 2.0 } else { (r - g) / range + 4.0 }
+        hue = (if sector < 0.0 { sector + 6.0 } else { sector }) * 60.0
+    }
+    Sample { hue, saturation: if hi > 0.0 { range / hi } else { 0.0 },
+        value: hi / 255.0, alpha: (rgba & 255u32).to_f32() / 255.0 }
+}
+
+priv fn channel(v: f32) -> u32 { (v * 255.0).round().to_u32() }
+
+pub fn Sample.rgba(input: Sample) -> u32 {
+    let c = input.resolved()
+    let h = c.hue / 60.0
+    let chroma = c.value * c.saturation
+    let base = c.value - chroma
+    let r = base + chroma * std.num.clamp((h - 3.0).abs() - 1.0, 0.0, 1.0)
+    let g = base + chroma * std.num.clamp(2.0 - (h - 2.0).abs(), 0.0, 1.0)
+    let b = base + chroma * std.num.clamp(2.0 - (h - 4.0).abs(), 0.0, 1.0)
+    (channel(r) << 24) | (channel(g) << 16) | (channel(b) << 8) | channel(c.alpha)
+}
+
+pub fn hex(rgba: u32) -> str {
+    let alphabet = "0123456789ABCDEF"
+    let out = "#"
+    let digits = if (rgba & 255u32) == 255u32 { 6u64 } else { 8u64 }
+    for i in 0..digits {
+        let pos = ((rgba >> (28u32 - i.to_u32() * 4u32)) & 15u32).to_u64()
+        out.push(alphabet[pos..pos+1u64])
+    }
+    out
+}
+
+/// Accept CSS short and long hex, with or without a leading #.
+pub fn parse_hex(text: str) -> Option<u32> {
+    let s = text.trim()
+    let start = if s.starts_with("#") { 1u64 } else { 0u64 }
+    let n = s.len() - start
+    if n != 3u64 && n != 4u64 && n != 6u64 && n != 8u64 { return .None }
+    let color = 0u32
+    for i in start..s.len() {
+        let digit = s.byte(i).to_u32()
+        if digit >= 48u32 && digit <= 57u32 { digit = digit - 48u32 }
+        else if digit >= 65u32 && digit <= 70u32 { digit = digit - 55u32 }
+        else if digit >= 97u32 && digit <= 102u32 { digit = digit - 87u32 }
+        else { return .None }
+        color = if n <= 4u64 { (color << 8) | (digit * 17u32) } else { (color << 4) | digit }
+    }
+    .Some(if n == 3u64 || n == 6u64 { (color << 8) | 255u32 } else { color })
+}
+
+fn linear(byte: u32) -> f64 {
+    let x = (byte & 255u32).to_f64() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Oklch { pub l: f64, pub c: f64, pub h: f64 }
+
+/// Same D65 transform as BloodKit's Color, calculated from the exported
+/// channels. For achromatic samples CSS has no meaningful hue.
+pub fn oklch(rgba: u32) -> Oklch {
+    let r = linear(rgba >> 24)
+    let g = linear(rgba >> 16)
+    let b = linear(rgba >> 8)
+    let l = std.f64.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = std.f64.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = std.f64.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    let light = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+    if r == g && g == b { return Oklch { l: light, c: 0.0, h: 0.0 } }
+    let x = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+    let y = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    let angle = std.f64.atan2(y, x) * 57.29577951308232
+    Oklch { l: light, c: std.f64.sqrt(x*x + y*y), h: if angle < 0.0 { angle + 360.0 } else { angle } }
+}

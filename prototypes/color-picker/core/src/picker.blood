@@ -1,0 +1,157 @@
+namespace colorpicker
+
+pub const IRIS: u32 = 0x7752e8ffu32
+
+/// Live changes update sample immediately. The host can observe revision
+/// separately to make expensive changes only once per completed gesture.
+pub struct Picker {
+    pub style: Style = Style {}
+    pub format: Format = .Hex
+    pub revision: u64 = 0u64
+    sample: Sample
+    initial: Sample
+    previous: Sample
+    mode: u32 = 0u32
+    curated: Vec<u32> = Vec.new()
+    recent: Vec<u32> = Vec.new()
+    history: bool = false
+    offset: u64 = 0u64
+    held: str = ""
+    origin: Sample = Sample {}
+    lens: Spring = Spring {}
+    hue_knob: Spring = Spring {}
+    alpha_knob: Spring = Spring {}
+}
+
+pub fn Picker.new(rgba: u32 = IRIS) -> Picker {
+    let color = Sample.from_rgba(rgba)
+    let s = Picker { sample: color, initial: color, previous: color }
+    s.curated.push(0xff5252ffu32)
+    s.curated.push(0xffa321ffu32)
+    s.curated.push(0x2ed28affu32)
+    s.curated.push(0x289affffu32)
+    s.curated.push(IRIS)
+    s.curated.push(0xfc59a0ffu32)
+    s.recent.push(rgba)
+    s
+}
+
+pub fn Picker.color(s: Picker) -> Sample { s.sample }
+pub fn Picker.rgba(s: Picker) -> u32 { s.sample.rgba() }
+pub fn Picker.css(s: Picker) -> str { readout(s.rgba(), s.format).css.clone() }
+pub fn Picker.editing(s: Picker) -> bool { s.held != "" }
+pub fn Picker.comparing(s: Picker) -> bool { s.mode != 0u32 }
+
+/// A smaller or larger collection pages through the same physical slots.
+pub fn Picker.swatches(mut s: Picker, move colors: Vec<u32>) {
+    s.cancel()
+    s.curated = move colors
+    s.offset = 0u64
+    s.history = s.curated.len() == 0u64
+}
+
+pub fn Picker.cancel(mut s: Picker) {
+    if s.editing() { s.sample = s.origin; s.held = "" }
+}
+
+fn Picker.commit(mut s: Picker, before: Sample) {
+    s.held = ""
+    if s.sample == before { return }
+    s.previous = before
+    let color = s.rgba()
+    if color == before.rgba() { return }
+    let updated: Vec<u32> = Vec.new()
+    updated.push(color)
+    for item in s.recent.view_of() {
+        if item != color && updated.len() < 6u64 { updated.push(item) }
+    }
+    s.recent = move updated
+    s.revision = s.revision + 1u64
+    if s.history { s.offset = 0u64 }
+}
+
+/// External assignments and accepted pastes participate in undo and recents.
+pub fn Picker.choose(mut s: Picker, color: u32) {
+    s.cancel()
+    if color == s.rgba() { return }
+    let before = s.sample
+    s.sample = Sample.from_rgba(color, before.hue)
+    s.commit(before)
+}
+
+pub fn Picker.paste(mut s: Picker, text: str) -> bool {
+    let .Some(color) = parse_hex(text) else { return false }
+    s.choose(color)
+    true
+}
+
+/// Slider values use degrees for hue and percentages for the other axes.
+pub fn Picker.set_axis(mut s: Picker, axis: str, value: f32, relative: bool = false) {
+    if !std.f32.is_finite(value) { return }
+    s.cancel()
+    let old = s.sample
+    let by = if relative { 1.0f32 } else { 0.0f32 }
+    match axis {
+        "saturation" => s.sample.saturation = by * old.saturation + value * 0.01,
+        "value" => s.sample.value = by * old.value + value * 0.01,
+        "hue" => s.sample.hue = by * old.hue + value,
+        "opacity" => s.sample.alpha = by * old.alpha + value * 0.01,
+        _ => return,
+    }
+    s.sample = s.sample.resolved()
+    s.commit(old)
+}
+
+fn Picker.count(s: Picker) -> u64 { if s.history { s.recent.len() } else { s.curated.len() } }
+fn Picker.start(s: Picker, slots: u64) -> u64 {
+    if slots == 0u64 || s.offset >= s.count() { 0u64 } else { s.offset / slots * slots }
+}
+fn Picker.item(s: Picker, i: u64) -> u32 { if s.history { s.recent[i] } else { s.curated[i] } }
+
+fn Picker.goal(s: Picker) -> f64 {
+    let ratio = contrast(s.rgba(), s.mode == 2u32).ratio
+    if ratio < 4.5 { 4.5 } else if ratio < 7.0 { 7.0 } else { 0.0 }
+}
+
+/// Only "copy" returns a clipboard payload. Hosts own the actual pasteboard.
+pub fn Picker.activate(mut s: Picker, id: str, slots: u64 = 6u64) -> str {
+    if id == "copy" { return s.css() }
+    s.cancel()
+    let old = s.sample
+    match id {
+        "format" => s.format = s.format.next(),
+        "hex" => s.format = .Hex,
+        "rgb" => s.format = .Rgb,
+        "oklch" => s.format = .Oklch,
+        "undo" => s.sample = s.previous,
+        "reset" => s.sample = s.initial,
+        "spectrum" => s.mode = 0u32,
+        "contrast" => { if s.mode == 0u32 { s.mode = 1u32 } },
+        "white" => s.mode = if s.mode == 1u32 { 0u32 } else { 1u32 },
+        "black" => s.mode = if s.mode == 2u32 { 0u32 } else { 2u32 },
+        "fit" => {
+            if s.mode != 0u32 {
+                let target = s.goal()
+                if target == 0.0 { s.mode = 0u32 }
+                else { s.sample = old.fit(s.mode == 2u32, target) }
+            }
+        },
+        "tray" => {
+            let next = s.start(slots) + std.num.min(6u64, slots)
+            if next < s.count() { s.offset = next }
+            else { s.offset = 0u64; s.history = !s.history || s.curated.len() == 0u64 }
+        },
+        _ => {
+            let start = s.start(slots)
+            for i in 0..std.num.min(6u64, slots) {
+                if id == "swatch-${i}" && start + i < s.count() {
+                    let color = s.item(start + i)
+                    s.choose(color)
+                    return ""
+                }
+            }
+        },
+    }
+    s.commit(old)
+    ""
+}

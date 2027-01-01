@@ -1,0 +1,109 @@
+namespace colorpicker
+
+fn pretty(n: u64, base: u64) -> str {
+    let whole = n / base
+    let rest = n % base
+    if rest == 0u64 { return "${whole}" }
+    let digits = base + rest
+    while digits % 10u64 == 0u64 { digits = digits / 10u64 }
+    let text = "${digits}"
+    let tail = text[1u64..text.len()].clone()
+    "${whole}.${tail}"
+}
+
+@derive(Copy, Eq)
+pub enum Format { Hex, Rgb, Oklch }
+
+pub fn Format.next(value: Format) -> Format {
+    match value { .Hex => .Rgb, .Rgb => .Oklch, .Oklch => .Hex }
+}
+
+@derive(Eq, std.Json)
+pub struct Readout {
+    pub name: str
+    pub value: str
+    pub css: str
+}
+
+pub fn readout(rgba: u32, format: Format) -> Readout {
+    if format is .Hex {
+        let value = hex(rgba)
+        return Readout { name: "HEX", css: value.clone(), value }
+    }
+    let opacity = rgba & 255u32
+    let alpha = if opacity == 255u32 { "" } else {
+        let num = pretty((opacity.to_u64() * 1000u64 + 127u64) / 255u64, 1000u64)
+        " / ${num}"
+    }
+    if format is .Rgb {
+        let r = rgba >> 24
+        let g = (rgba >> 16) & 255u32
+        let b = (rgba >> 8) & 255u32
+        let value = "${r} ${g} ${b}${alpha}"
+        return Readout { name: "RGB", css: "rgb(${value})", value }
+    }
+    let lab = oklch(rgba)
+    let l = pretty((lab.l * 10000.0).round().to_u64(), 100u64)
+    let c = pretty((lab.c * 10000.0).round().to_u64(), 10000u64)
+    let h = if lab.c == 0.0 { "none" } else { pretty((lab.h * 100.0).round().to_u64() % 36000u64, 100u64) }
+    Readout { name: "OKLCH", value: "${l}% ${c} ${h}", css: "oklch(${l}% ${c} ${h}${alpha})" }
+}
+
+@derive(Eq, std.Json)
+pub struct Contrast {
+    pub ink: u32
+    pub ratio: f64
+    pub text: str
+    pub grade: str
+}
+
+/// Composite onto the actual opaque sRGB sample paper. Quantize once to
+/// the displayed byte, then compute relative luminance from linear light.
+priv fn over(byte: u32, a: u32, paper: u32) -> u32 {
+    (((byte & 255u32) * a + (255u32 - a) * paper + 127u32) / 255u32)
+}
+
+pub fn contrast(rgba: u32, black: bool) -> Contrast {
+    let paper = if black { 0u32 } else { 255u32 }
+    let a = rgba & 255u32
+    let r = over(rgba >> 24, a, paper)
+    let g = over(rgba >> 16, a, paper)
+    let b = over(rgba >> 8, a, paper)
+    let y = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    let ratio = if black { (y + 0.05) / 0.05 } else { 1.05 / (y + 0.05) }
+    let grade = if ratio >= 7.0 { "AAA" } else if ratio >= 4.5 { "AA" } else if ratio >= 3.0 { "Large" } else { "Low" }
+    // Avoid displaying a passing boundary for a failing ratio.
+    let hundredths = (ratio * 100.0).floor().to_u64()
+    let whole = hundredths / 100u64
+    let t = (hundredths / 10u64) % 10u64
+    let u = hundredths % 10u64
+    Contrast { ink: (r << 24) | (g << 16) | (b << 8) | 255u32,
+        ratio, grade, text: "${whole}.${t}${u}:1" }
+}
+
+priv fn toward(c: Sample, black: bool, amount: f32, alpha: bool) -> Sample {
+    let candidate = c
+    if alpha { candidate.alpha = c.alpha + (1.0 - c.alpha) * amount }
+    else if black {
+        candidate.value = c.value + (1.0 - c.value) * amount
+        candidate.saturation = c.saturation * (1.0 - amount)
+    } else { candidate.value = c.value * (1.0 - amount) }
+    candidate
+}
+
+/// Use the smallest opacity increase that works by itself. Otherwise
+/// keep the hue, and keep the original opacity whenever the target allows.
+pub fn Sample.fit(c: Sample, black: bool, target: f64 = 4.5) -> Sample {
+    let base = c.resolved()
+    if contrast(base.rgba(), black).ratio >= target { return base }
+    let opacity = contrast(toward(base, black, 1.0, true).rgba(), black).ratio >= target
+    if !opacity && contrast(toward(base, black, 1.0, false).rgba(), black).ratio < target { base.alpha = 1.0 }
+    let lo = 0.0f32
+    let hi = 1.0f32
+    for _ in 0..16u64 {
+        let mid = (lo + hi) * 0.5
+        if contrast(toward(base, black, mid, opacity).rgba(), black).ratio >= target { hi = mid }
+        else { lo = mid }
+    }
+    toward(base, black, hi, opacity)
+}

@@ -1,0 +1,99 @@
+namespace bloodkit
+
+@derive(Eq)
+pub enum IrisInput {
+    Pointer(contextmenu.Phase, contextmenu.Point), Adjust(str, i32), Activate(str),
+}
+
+@derive(Eq)
+pub struct IrisPanel {
+    pub frame: colorpicker.Frame
+    pub style: colorpicker.Style
+    pub appearance: u64 = 0u64
+    pub copied: bool = false
+    pub blocked: bool = false
+}
+
+@derive(Copy)
+pub struct IrisEnvironment {
+    pub touch: bool
+    pub reduced: bool
+    pub rtl: bool
+    pub scale: f32
+    pub unfolded: bool
+    pub screen: Point
+    pub origin: Point
+}
+
+pub fn App.iris_environment<Msg>(app: App<Msg>) -> IrisEnvironment {
+    IrisEnvironment { touch: app.is_ios(), reduced: app.inputs.reduce_motion, rtl: app.inputs.is_rtl,
+        unfolded: app.inputs.unfolded,
+        scale: if app.is_ios() { ios_clamped_dt_scale(app.inputs.dynamic_type_scale) } else { 1.0 },
+        screen: Point.new(app.inputs.viewport_w, app.inputs.viewport_h), origin: app.inputs.iris_origin }
+}
+
+pub fn IrisEnvironment.view(env: IrisEnvironment, width: f32, height: f32) -> contextmenu.View {
+    let v = contextmenu.View { width, height, touch: env.touch, scale: env.scale }
+    if !env.unfolded { return v }
+    if env.screen.x >= env.screen.y {
+        let mid = env.screen.x * 0.5 - env.origin.x
+        v.hinge = contextmenu.Box { x: (if env.rtl { width - mid } else { mid }) - 6.0, w: 12.0, h: height }
+    } else {
+        v.hinge = contextmenu.Box { y: env.screen.y * 0.5 - env.origin.y - 6.0, w: width, h: 12.0 }
+    }
+    v
+}
+
+/// Divide only the accessibility frame. Translate a captured drag back into
+/// the same continuous plane so it can cross the split in either direction.
+priv fn CanvasScope.iris_axis<Msg>(mut cv: CanvasScope<Msg>, id: str, axis: str, label: str,
+    b: contextmenu.Box, value: f32, emit: (IrisInput) -> Msg from { emit }) {
+    let amount = (value * (if axis == "hue" { 360.0f32 } else { 100.0f32 })).round().to_u32()
+    let text = if axis == "hue" { "${amount} degrees" } else { "${amount}%" }
+    let opt = CanvasDragOptions.new().with_value(value, text)
+    let key = ui_canvas_drag_region(mut cv, "${id}-${axis}", b.x, b.y, b.w, b.h, label, move opt)
+    cv.regions[cv.regions.len() - 1u64].iris_axis = true
+    for i in 0..cv.drags.len() {
+        if !ui_canvas_drag_is(cv, i, key) { continue }
+        let d = cv.drags[i]
+        if d.nudge != 0i32 {
+            cv.emitted.push(emit(.Adjust(axis.clone(), d.nudge)))
+        } else {
+            let phase: contextmenu.Phase = match d.phase {
+                .Began => .Down, .Changed => .Move, .Ended => .Up, .Cancelled => .Cancel,
+            }
+            cv.emitted.push(emit(.Pointer(phase, contextmenu.Point { x: b.x + d.raw_x * b.w, y: b.y + d.raw_y * b.h })))
+        }
+    }
+}
+
+pub fn CanvasScope.color_picker<Msg>(mut cv: CanvasScope<Msg>, id: str, move panel: IrisPanel,
+    emit: (IrisInput) -> Msg from { emit }) {
+    let sample = panel.frame.sample
+    if !panel.blocked {
+        for item in panel.frame.targets.view_of() {
+            let b = item.box
+            b.x = b.x + panel.frame.layout.body.x
+            b.y = b.y + panel.frame.layout.body.y
+            if item.id == "field" {
+                b.w = b.w * 0.5
+                cv.iris_axis(id, "saturation", "Saturation", b, sample.saturation) { event => emit(event) }
+                b.x = b.x + b.w
+                cv.iris_axis(id, "value", "Brightness", b, sample.value) { event => emit(event) }
+            } else if item.id == "hue" || item.id == "opacity" {
+                let at = if item.id == "hue" { sample.hue / 360.0 } else { sample.alpha }
+                cv.iris_axis(id, item.id, item.label, b, at) { event => emit(event) }
+            } else {
+                let label = item.label.clone()
+                if item.id == "fit" {
+                    let white = panel.frame.mode == 1u32
+                    let paper = if white { "white" } else { "black" }
+                    let c = if white { panel.frame.white.text } else { panel.frame.black.text }
+                    label = "On ${paper}, ${c}. ${label}"
+                } else if item.selected { label.push(", selected") }
+                cv.tap_region("${id}-${item.id}", b.x, b.y, b.w, b.h, label, emit(.Activate(item.id.clone())))
+            }
+        }
+    }
+    cv.panels.push(move panel)
+}

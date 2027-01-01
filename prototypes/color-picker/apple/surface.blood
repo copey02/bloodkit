@@ -1,0 +1,205 @@
+/// Staged after the shared optical panel helpers. The shape and the
+/// magnifier both sample the same analytic color function in Metal.
+priv fn iris_quad(mut ctx: RenderContext, r: Rect, color: Vec4, box: Vec4, lens: Vec4, mode: f32) {
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, r), clip_rect: ctx_clip_px(ctx),
+        fill_color: color, fill_color_bottom: no_grad(), border_color: Vec4.zero(),
+        params0: Vec4 { x: 0.0, y: 0.0, z: mode, w: 1.0 },
+        params1: Vec4 { x: 0.0, y: if ctx_is_rtl(ctx) { -1.0 } else { 1.0 }, z: 0.0, w: ctx.scale },
+        params2: box, params3: lens, params4: Vec4.zero(),
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
+}
+
+priv fn iris_ramp(mut ctx: RenderContext, paper: Rect, r: contextmenu.Box, corner: f32, kind: f32,
+    c: colorpicker.Sample, lens: Vec4) {
+    let margin = std.num.min(std.num.min(lens.x, r.w - lens.x), std.num.min(lens.y, r.h - lens.y))
+    let pad = std.num.max(1.0f32, lens.z + 14.0 - margin)
+    let rect = Rect.new(paper.x + r.x - pad, paper.y + r.y - pad, r.w + 2.0 * pad, r.h + 2.0 * pad)
+    let hsv = Vec4 { x: c.hue / 360.0, y: c.saturation, z: c.value, w: c.alpha }
+    iris_quad(mut ctx, rect, hsv, Vec4 { x: r.w, y: r.h, z: corner, w: kind }, lens, 11.0)
+}
+
+priv fn iris_chip(mut ctx: RenderContext, x: f32, y: f32, d: f32, rgba: u32) {
+    let chip = Color.hex(rgba >> 8, (rgba & 255u32).to_f32() / 255.0)
+    let r = d * 0.5
+    let rect = Rect.new(x - r - 6.0, y - r - 6.0, d + 12.0, d + 12.0)
+    iris_quad(mut ctx, rect, color_to_vec4(chip), Vec4 { x: r, y: 0.0, z: 0.0, w: 0.0 }, Vec4.zero(), 12.0)
+}
+
+priv fn iris_center(mut ctx: RenderContext, text: str, cx: f32, cy: f32, width: f32, size: f32,
+    weight: u32, ink: Color) needs { BkHost } {
+    let measure = ctx_measure_text(mut ctx, text, size, weight, false)
+    menu_text(mut ctx, text, cx - std.num.min(width, measure.w) * 0.5, cy, width, size, weight, ink)
+}
+
+priv fn iris_header(mut ctx: RenderContext, panel: IrisPanel, r: Rect, g: contextmenu.Glass) needs { BkHost } {
+    let f = panel.frame
+    let h = f.layout.header
+    let x = r.x + h.x
+    let end = x + f.targets[0].box.w
+    let cy = r.y + h.y + h.h * 0.5
+    let fg = menu_foreground(g, 1.0)
+    let compact = h.w < 300.0
+    let tight = h.w < 235.0
+    if !tight { iris_chip(mut ctx, x + 21.0, cy, if compact { 26.0 } else { 30.0 }, f.rgba) }
+    let start = x + if tight { 3.0f32 } else if compact { 40.0f32 } else { 47.0f32 }
+    let room = end - start - (if tight { 3.0f32 } else { 32.0f32 })
+    let font = if f.readout.value.len() > 10u64 { 14.0f32 } else { 18.0f32 * f.layout.scale }
+    let w = ctx_measure_text(mut ctx, f.readout.value, font, 590u32, true).w
+    let size = std.num.max(11.5f32, font * std.num.min(1.0f32, room / std.num.max(1.0f32, w)))
+    let m = ctx_measure_text(mut ctx, f.readout.value, size, 590u32, true)
+    let icon_x = start + m.w + 18.0
+    if m.w > room + 0.1 {
+        let split = 0u64
+        let seen = false
+        let value = f.readout.value
+        for i in 0..value.len() {
+            if value.byte(i) == 32u8 {
+                if seen { split = i; break }
+                seen = true
+            }
+        }
+        if split > 0u64 {
+            let a = value[0u64..split].clone()
+            let b = value[split+1u64..value.len()].clone()
+            menu_text(mut ctx, a, start, cy - 7.0, room, 12.0, 565u32, fg)
+            menu_text(mut ctx, b, start, cy + 7.0, room, 12.0, 565u32, fg)
+        } else { menu_text(mut ctx, value, start, cy, room, 12.0, 565u32, fg) }
+        icon_x = end - 16.0
+    } else {
+        let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, f.readout.value, start,
+            cy - m.h * 0.5, room + 1.0, size, 590u32, true, fg, VIBRANCY_NONE)
+    }
+    if !tight {
+        ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, if panel.copied { "checkmark" } else { "doc.on.doc" },
+            icon_x, cy, 14.0, 540u32, color_with_alpha(fg, 0.9), VIBRANCY_NONE)
+    }
+    let width = f.targets[1].box.w
+    let cx = end + width * 0.5
+    let pill = Rect.new(end + 4.0, cy - 15.0, width - 8.0, 30.0)
+    let fill = if g.dark_ink { Color.white(0.48) } else { Color.black(0.24) }
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, pill, fill, 15.0, 0.5, color_with_alpha(fg, 0.16))
+    iris_center(mut ctx, f.readout.name, cx - 7.0, cy, width - 23.0, if compact { 11.0 } else { 12.0 }, 610u32, fg)
+    ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, "chevron.up.chevron.down", cx + width * 0.5 - 19.0, cy,
+        10.0, 620u32, fg, VIBRANCY_NONE)
+}
+
+priv fn iris_compare(mut ctx: RenderContext, box: Rect, contrast: colorpicker.Contrast, paper: Color,
+    selected: bool, g: contextmenu.Glass, scale: f32) needs { BkHost } {
+    let layer = LAYER_GLASS_CHROME
+    let fg = menu_foreground(g, 1.0)
+    let cx = box.x + box.w * 0.5
+    let cy = box.y + box.h * 0.5
+    let shape = Rect.new(box.x + 3.0, box.y + 5.0, box.w - 6.0, box.h - 10.0)
+    let fill = if g.dark_ink { Color.white(0.36) } else { Color.black(0.18) }
+    ctx_add_rect(mut ctx, layer, shape, fill, 15.0, if selected { 1.5 } else { 0.5 },
+        color_with_alpha(fg, if selected { 0.92 } else { 0.13 }))
+    let size = std.num.min(16.0f32, 14.0 * scale)
+    let ratio = ctx_measure_text(mut ctx, contrast.text, size, 580u32, false).w
+    let grade = ctx_measure_text(mut ctx, contrast.grade, 12.0, 580u32, false).w
+    let compact = box.w < 150.0 || ratio + grade + 67.0 > box.w
+    let chip = if box.w < 119.0 { 20.0f32 } else { 30.0f32 }
+    let gap = if box.w < 119.0 { 4.0f32 } else { 10.0f32 }
+    let width = std.num.min(box.w - 14.0, chip + gap + ratio + if compact { 0.0f32 } else { grade + 8.0 })
+    let left = cx - width * 0.5
+    let text = left + chip + gap
+    let room = box.x + box.w - 5.0 - text
+    ctx_add_rect(mut ctx, layer, Rect.new(left, cy - 14.0, chip, 28.0), paper, 9.0, 0.5, Color.hex(0x808080u32, 0.25))
+    // The two paper controls must remain identifiable even at zero opacity.
+    // Only the expanded sample uses potentially unreadable, user-chosen ink.
+    iris_center(mut ctx, "Aa", left + chip * 0.5, cy, chip, if chip < 30.0 { 11.0 } else { 15.0 },
+        650u32, if paper.r > 0.5 { Color.black(1.0) } else { Color.white(1.0) })
+    menu_text(mut ctx, contrast.text, text, if compact { cy - 6.0 } else { cy }, room,
+        if chip < 30.0 { 12.0 } else { size }, 580u32, fg)
+    menu_text(mut ctx, contrast.grade, if compact { text } else { text + ratio + 8.0 }, if compact { cy + 8.0 } else { cy },
+        if compact { room } else { grade + 2.0 }, if compact { 11.0 } else { 12.0 }, 580u32, color_with_alpha(fg, 0.90))
+}
+
+priv fn iris_preview(mut ctx: RenderContext, r: Rect, f: colorpicker.Frame, c: colorpicker.Contrast) needs { BkHost } {
+    let black = f.mode == 2u32
+    let fg = if black { Color.white(1.0) } else { Color.black(1.0) }
+    let bg = if black { Color.black(1.0) } else { Color.white(1.0) }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    let short = r.h < 142.0
+    let tiny = r.h < 96.0
+    let grade = if c.grade == "Low" { "Below AA" } else if c.grade == "Large" { "AA large" } else { c.grade.clone() }
+    let shift = if tiny { -15.0f32 } else if short { 3.0f32 } else { 22.0f32 }
+    let row = cy + shift + if short { 27.0f32 } else { 35.0f32 }
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, r, bg, f.layout.corner, 0.0, Color.clear())
+    if !tiny {
+        iris_center(mut ctx, "Aa", cx, cy - (if short { 27.0f32 } else { 34.0f32 }), r.w,
+            if short { 32.0 } else { 66.0 }, 660u32, Color.hex(c.ink >> 8, 1.0))
+    }
+    iris_center(mut ctx, "${c.text} · ${grade}", cx, cy + shift, r.w, if short { 13.0 } else { 15.0 }, 580u32, fg)
+    let h = if short { 24.0f32 } else { 30.0f32 }
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(cx - 59.0, row - h * 0.5, 118.0, h),
+        color_with_alpha(fg, 0.10), h * 0.5, 0.0, Color.clear())
+    iris_center(mut ctx, f.fit, cx, row, 116.0, 13.0, 590u32, fg)
+}
+
+priv fn iris_content(mut ctx: RenderContext, f: colorpicker.Frame, r: Rect, g: contextmenu.Glass) needs { BkHost } {
+    let layer = LAYER_GLASS_CHROME
+    let fg = menu_foreground(g, 1.0)
+    let sample = f.sample
+    let l = f.layout
+    for t in f.targets.view_of() {
+        let b = t.box
+        let box = Rect.new(r.x + b.x, r.y + b.y, b.w, b.h)
+        let x = box.x + b.w * 0.5
+        let y = box.y + b.h * 0.5
+        if t.id.starts_with("swatch-") {
+            if t.selected {
+                ctx_add_rect(mut ctx, layer, Rect.new(x - 19.0, y - 19.0, 38.0, 38.0), Color.clear(), 19.0, 2.0, fg)
+            }
+            iris_chip(mut ctx, x, y, 28.0, t.color)
+        } else if t.id == "tray" {
+            let icon = if f.more { "ellipsis" } else if f.history { "square.grid.2x2" } else { "clock.arrow.circlepath" }
+            ctx_add_symbol(mut ctx, layer, icon, x, y, 18.0, 540u32, fg, VIBRANCY_NONE)
+        } else if t.id == "white" {
+            iris_compare(mut ctx, box, f.white, Color.white(1.0), t.selected, g, l.scale)
+        } else if t.id == "black" {
+            iris_compare(mut ctx, box, f.black, Color.black(1.0), t.selected, g, l.scale)
+        } else if t.id == "fit" {
+            if f.mode == 1u32 { iris_preview(mut ctx, box, f, f.white) }
+            else { iris_preview(mut ctx, box, f, f.black) }
+        } else if t.id == "hue" || t.id == "opacity" {
+            let hue = t.id == "hue"
+            let rail = if hue { f.hue } else { f.opacity }
+            let radius = if hue { f.hue_radius } else { f.alpha_radius }
+            let unit = if hue { sample.hue / 360.0 } else { sample.alpha }
+            let knob = Vec4 { x: unit * rail.w, y: rail.h * 0.5, z: radius, w: 2.75 }
+            iris_ramp(mut ctx, r, rail, rail.h * 0.5, if hue { 1.0 } else { 2.0 }, sample, knob)
+            if b.w >= 224.0 {
+                let label = if hue { f.hue_label } else { f.alpha_label }
+                let size = std.num.min(16.0f32, 14.0 * l.scale)
+                let w = ctx_measure_text(mut ctx, label, size, 580u32, false).w
+                menu_text(mut ctx, label, box.x + box.w - w - 6.0, y, w + 2.0, size, 580u32, fg)
+            }
+        }
+    }
+    if f.mode == 0u32 {
+        let lens = Vec4 { x: f.center.x - l.field.x, y: f.center.y - l.field.y, z: f.radius, w: f.magnification }
+        iris_ramp(mut ctx, r, l.field, l.corner, 0.0, sample, lens)
+    }
+}
+
+priv fn ui_draw_iris(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, layer: u32, first: u64,
+    cr: Rect, panel: IrisPanel) needs { BkHost } {
+    rt.iris_area = ctx_dir_rect(ctx, cr)
+    if panel.frame.moving { rt.motion.moves = true }
+    let b = panel.frame.layout.body
+    if b.w < 1.0 || b.h < 1.0 { return }
+    let dark = if panel.appearance == 0u64 { !ctx.is_light_mode } else { panel.appearance == 2u64 }
+    let opaque = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let r = Rect.new(cr.x + b.x, cr.y + b.y, b.w, b.h)
+    let luma = if opaque { -1.0f32 } else { ui_panel_luma(ctx, win, layer, first, r) }
+    let g = panel.style.glass(panel.frame.rgba, contextmenu.Backdrop { luma, dark, opaque })
+    ctx_push_decorative(mut ctx)
+    ui_panel_surface(mut ctx, r, g, panel.frame.layout.radius, 1.0)
+    iris_header(mut ctx, panel, r, g)
+    iris_content(mut ctx, panel.frame, r, g)
+    ctx_pop_decorative(mut ctx)
+}
