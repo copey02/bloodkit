@@ -1,0 +1,79 @@
+namespace itinerary
+
+/// In-memory travel planner. Editing, deleting and restoring only affect
+/// this instance. The component has no knowledge of flights or storage.
+pub struct Flight {
+    pub control: glassmodal.Control
+    saved: Option<glassmodal.Sheet> = .None
+    demo: bool = false
+}
+
+priv fn plan() -> glassmodal.Sheet {
+    let s = glassmodal.Sheet { title: "Sunrise flight", subtitle: "Göreme  ·  Sat, Jun 12",
+        primary: "Save plan", more: "Flight details", customize: true }
+    let times = glassmodal.Row { id: "time", title: "Departure", symbol: "sunrise", number: 1i32 }
+    times.options.push("5:30 AM")
+    times.options.push("6:00 AM")
+    times.options.push("6:30 AM")
+    s.rows.push(move times)
+    s.rows.push(glassmodal.Row { id: "guests", title: "Guests", symbol: "person.2", number: 2i32, minimum: 1i32, maximum: 8i32 })
+    s.details.push(glassmodal.Row { id: "field", title: "Launch site", value: "Rose Valley", symbol: "mappin" })
+    s.details.push(glassmodal.Row { id: "arrival", title: "Check-in", value: "5:30 AM", symbol: "clock" })
+    s.details.push(glassmodal.Row { id: "length", title: "Duration", value: "60 min", symbol: "timer" })
+    move s
+}
+
+pub fn Flight.host(move model: glassmodal.Model) -> Flight {
+    Flight { control: glassmodal.Control.new(move model) }
+}
+
+pub fn Flight.demo() -> Flight {
+    let ask = glassmodal.Alert { title: "Remove this plan?", message: "Archive it to keep a copy,\nor delete it from this trip.",
+        symbol: "archivebox", trigger: "Remove flight plan", primary: "Archive", destructive: "Delete" }
+    let s = plan()
+    let a = Flight.host(glassmodal.Model { sheet: s.clone(), alert: .Some(move ask), launch: "Edit flight" })
+    a.saved = .Some(move s)
+    a.demo = true
+    let _ = a.control.handle(.Open)
+    move a
+}
+
+pub fn Flight.handle(mut a: Flight, event: glassmodal.Event) -> str {
+    let command = a.control.handle(event)
+    if !a.demo || command == "" { return move command }
+    if command == "change-time" {
+        let n = a.control.model.sheet.rows[0].number
+        a.control.model.sheet.details[1].value = if n == 0i32 { "5:00 AM" } else if n == 1i32 { "5:30 AM" } else { "6:00 AM" }
+    }
+    if command == "submit" {
+        let row = a.control.model.sheet.rows[0]
+        let time = row.options[row.number.to_u64()]
+        let n = a.control.model.sheet.rows[1].number
+        let unit = if n == 1i32 { "guest" } else { "guests" }
+        let message = "${time}  ·  ${n} ${unit}"
+        a.saved = .Some(a.control.model.sheet.clone())
+        a.control.model.launch = "Edit flight"
+        a.control.model.status = move message
+    } else if command == "dismiss" {
+        if a.saved is .Some(saved) { a.control.model.sheet = saved.clone() }
+        else { a.control.model.sheet = plan() }
+    } else if command == "primary" {
+        a.saved = .Some(a.control.model.sheet.clone())
+        a.control.model.launch = "Restore plan"
+        a.control.model.status = "Flight archived"
+    } else if command == "destructive" {
+        a.saved = .None
+        a.control.model.launch = "New flight plan"
+        a.control.model.status = "Flight deleted"
+    } else if command == "open" {
+        if a.saved is .Some(saved) { a.control.model.sheet = saved.clone() }
+        else { a.control.model.sheet = plan() }
+        a.control.model.launch = "Edit flight"
+        a.control.model.status = ""
+    }
+    move command
+}
+
+pub fn Flight.artwork(v: contextmenu.View) -> str {
+    if v.height > v.width * 1.13 { "Ascent" } else { "Dawn" }
+}

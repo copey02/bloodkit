@@ -1,0 +1,126 @@
+namespace glassmodal
+
+priv fn Frame.heading(mut f: Frame, s: Sheet) {
+    let b = f.layout.body
+    let tight = f.layout.tight
+    let y = b.y + (if tight { 29.0f32 } else if f.layout.drawer { f.layout.header - 36.0 } else { 42.0f32 })
+    let right = b.right() - 57.0
+    let settings = s.customize
+    let end = if settings { right - 46.0 } else { right }
+    if f.layout.drawer {
+        let grip = f.layout.grip
+        if tight { grip = rect(b.x + 7.0, b.y, end - b.x - 8.0, 48.0) }
+        f.layout.grip = grip
+        f.fill(rect(cx(b) - 19.0, b.y + (if tight { 6.0f32 } else { 12.0f32 }), 38.0, 5.0), 2.5, 0.55)
+        if s.details.len() == 0u64 { f.hit("grip", grip, "Dismiss sheet") }
+        else { f.hit("grip", grip, if f.expanded { "Collapse sheet" } else { "Expand sheet" }, "toggle", f.expanded) }
+    }
+    let x = b.x + 24.0
+    let w = end - x - 2.0
+    let size = low(f.layout.scale, 1.17)
+    if tight || s.subtitle == "" {
+        f.text(s.title, x, y + 1.0, w, 19.0 * size, 680u32)
+    } else {
+        let font = if w < 200.0 { 20.0f32 } else { 24.0f32 }
+        f.text(s.title, x, y - 10.0, w, font * size, 690u32)
+        f.text(s.subtitle, x, y + 15.0, w, 14.0 * size, 510u32, 0.88)
+    }
+    if settings { f.pill("style", rect(end, y - 22.0, 44.0, 44.0), "Customize glass", "", "slider.horizontal.3") }
+    f.pill("close", rect(right, y - 22.0, 44.0, 44.0), "Close sheet", "lens", "xmark")
+}
+
+priv fn Frame.pages(mut f: Frame, area: contextmenu.Box) {
+    let l = f.layout
+    if l.page > 0u64 {
+        f.pill("back", rect(area.x, cy(area) - 22.0, 44.0, 44.0), "Previous page", "", "chevron.backward")
+    }
+    if l.page + 1u64 < l.pages {
+        f.pill("next", rect(area.right() - 44.0, cy(area) - 22.0, 44.0, 44.0), "Next page", "", "chevron.forward")
+    }
+    if l.pages > 1u64 { f.describe("Page ${l.page + 1u64} of ${l.pages}") }
+}
+
+// Reveal each read-only row under the finger. Its text fades in only
+// once there is room above the footer, including during a reversal.
+priv fn Frame.detail(mut f: Frame, row: Row, area: contextmenu.Box, bar: f32, rule: bool) {
+    let fraction = clamp((bar - area.y) / area.h, 0.0, 1.0)
+    if fraction < 0.65 { return }
+    let start = f.ink.len()
+    if rule { f.fill(rect(area.x, area.y, area.w, 0.75), 0.3, 0.2) }
+    f.row(row, rect(area.x, area.y, area.w, area.h * fraction))
+    if fraction < 1.0 {
+        let alpha = (fraction - 0.65) / 0.35
+        for i in start..f.ink.len() { f.ink[i].alpha = f.ink[i].alpha * alpha }
+    }
+}
+
+fn Frame.draw_sheet(mut f: Frame, model: Model, style: Style, ink: u32, page: u64, reveal_details: bool) {
+    let b = f.layout.body
+    let s = model.sheet
+    f.title = s.title.clone()
+    f.description = s.subtitle.clone()
+    f.plate("sheet", b, style.radius, "panel", f.tension)
+    f.heading(s)
+    let narrow = b.w < 300.0
+    let edge = if narrow { 14.0f32 } else { 23.0f32 }
+    let x = b.x + edge
+    let w = b.w - 2.0 * edge
+    let footer = b.bottom() - f.layout.footer
+    let bar = footer - f.layout.nav
+    let y = b.y + f.layout.header
+    let reveal = s.details.len() > 0u64
+    let rows = s.rows.clone()
+    if f.expanded || f.layout.nav == 0.0 {
+        for r in s.details.view_of() { rows.push(r.clone()) }
+    }
+    f.layout.pack(rows, page, if reveal_details { s.rows.len() } else { rows.len() })
+    let end = f.layout.end
+    if !f.expanded && f.layout.nav > 0.0 && b.h > f.layout.medium && f.layout.pages == 1u64 {
+        for r in s.details.view_of() { rows.push(r.clone()) }
+        end = rows.len()
+    }
+    for i in f.layout.start..end {
+        let h = low(rows[i].height(f.layout.scale), if i < f.layout.end { f.layout.room } else { b.h })
+        if y >= bar { break }
+        if i >= s.rows.len() {
+            f.detail(rows[i], rect(x, y, w, h), bar, i > f.layout.start)
+        } else {
+            if y + h > bar + 0.1 { break }
+            if i > f.layout.start { f.fill(rect(x, y, w, 0.75), 0.3, 0.2) }
+            f.row(rows[i], rect(x, y, w, h))
+        }
+        y = y + h
+    }
+    let paged = f.layout.pages > 1u64
+    if f.layout.nav > 0.0 {
+        let r = rect(b.x + 12.0, bar, b.w - 24.0, f.layout.nav)
+        f.fill(rect(x, bar, w, 0.75), 0.3, 0.2)
+        if paged { f.pages(r) }
+        if reveal {
+            let pad = if paged { 44.0f32 } else { 0.0f32 }
+            let t = rect(r.x + pad, r.y + 3.0, r.w - 2.0 * pad, 44.0)
+            if f.hover == "more" || f.pressed == "more" { f.fill(t, 20.0, 0.10) }
+            if !paged && !narrow { f.icon("map", x + 10.0, cy(t), 17.0, 0.96) }
+            let left = if paged { t.x + 7.0 } else if narrow { x } else { x + 29.0 }
+            f.text(s.more, left, cy(t), t.right() - left - 34.0, 15.0 * low(f.layout.scale, 1.2), 570u32)
+            f.icon(if f.expanded { "chevron.up" } else { "chevron.down" }, t.right() - 20.0, cy(t), 14.0, 0.9)
+            f.hit("more", t, s.more, "toggle", f.expanded)
+        } else {
+            f.text("${f.layout.page + 1u64} of ${f.layout.pages}", r.x + 44.0, cy(r), r.w - 88.0, 14.0, 540u32, 0.9, "center")
+        }
+    }
+    let h = if f.layout.tight { 46.0f32 } else { 50.0f32 }
+    let pad = if f.layout.tight { 10.0f32 } else if f.layout.footer < 80.0 { 12.0f32 } else { 16.0f32 }
+    let line = rect(b.x + pad, b.bottom() - pad - h, b.w - pad * 2.0, h)
+    if model.alert is .Some(a) {
+        f.pill("remove", rect(line.x, line.y, h, h), a.trigger, "lens", "trash")
+        line.x = line.x + h + 10.0
+        line.w = line.w - h - 10.0
+    }
+    if paged && f.layout.nav == 0.0 {
+        f.pages(line)
+        line.x = line.x + 44.0
+        line.w = line.w - 88.0
+    }
+    f.pill("submit", line, s.primary, "primary", "", ink)
+}
