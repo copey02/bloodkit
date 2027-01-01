@@ -1,0 +1,174 @@
+namespace halokit
+
+/// Outside the RGB range so that a real black remains selectable.
+pub const ACCENT: u32 = 0x1000000u32
+
+@derive(Eq, std.Json)
+pub struct Band {
+    pub label: str
+    pub value: f32
+    pub color: u32 = ACCENT
+}
+
+/// Fractions are in [0, 1]. Activity reads the arithmetic mean of its
+/// bands. The task owner decides when work is complete or has failed.
+@derive(Eq, std.Json)
+pub struct Model {
+    pub label: str
+    pub kind: str = "bar"
+    pub state: str = "active"
+    pub value: f32 = 0.0
+    pub bands: Vec<Band> = Vec.new()
+    pub caption: bool = true
+}
+
+pub fn valid_state(state: str) -> bool {
+    state == "active" || state == "paused" || state == "busy" || state == "complete" || state == "error"
+}
+
+pub fn Model.valid(m: Model) -> bool {
+    if !valid_state(m.state) || m.label == "" || !std.f32.is_finite(m.value) { return false }
+    if m.kind != "activity" {
+        return m.bands.len() == 0u64 && (m.kind == "ring" || m.kind == "spinner" || m.kind == "gauge" || m.kind == "bar")
+    }
+    if m.bands.len() == 0u64 || m.bands.len() > 4u64 { return false }
+    for b in m.bands.view_of() {
+        if b.label == "" || !std.f32.is_finite(b.value) || b.color > ACCENT { return false }
+    }
+    true
+}
+
+pub fn percent(value: f32) -> str {
+    let n = (limit(value, 0.0, 1.0) * 100.0).round().to_u32()
+    "${n}%"
+}
+
+pub fn Model.fraction(m: Model) -> f32 {
+    if m.state == "complete" { return 1.0 }
+    if m.bands.len() == 0u64 { return limit(m.value, 0.0, 1.0) }
+    let total = 0.0f32
+    for b in m.bands.view_of() { total += limit(b.value, 0.0, 1.0) }
+    total / m.bands.len().to_f32()
+}
+
+pub fn Model.busy(m: Model) -> bool {
+    m.state == "busy" || (m.kind == "spinner" && m.state == "active")
+}
+
+pub fn Model.description(m: Model) -> str {
+    if m.busy() { return "In progress" }
+    if m.state == "complete" { return "Complete" }
+    let status = if m.state == "error" { "Error" } else if m.state == "paused" { "Paused" } else { "" }
+    if m.kind == "spinner" { return status }
+    let n = percent(m.fraction())
+    let value = if status == "" { n.clone() } else { "${status}, ${n}" }
+    for b in m.bands.view_of() { value = "${value}, ${b.label} ${percent(b.value)}" }
+    value
+}
+
+// Glint's damped response carried across retargets. One clock drives
+// both the visible meniscus and its residual velocity after a reversal.
+@derive(Copy)
+struct Spring {
+    value: f32 = 0.0
+    speed: f32 = 0.0
+}
+
+fn Spring.follow(mut x: Spring, goal: f32, dt: f32, response: f32) -> bool {
+    if response > 0.0 && (goal != x.value || x.speed != 0.0) {
+        let w = 7200.0 / std.num.max(32.0f32, response)
+        let delta = x.value - goal
+        let k = x.speed + delta * w
+        let decay = (-w * dt).exp()
+        x.value = limit(goal + (delta + k * dt) * decay, 0.0, 1.0, goal)
+        x.speed = (x.speed - k * w * dt) * decay
+        if (x.value - goal).abs() >= 0.0003 || x.speed.abs() >= 0.01 { return true }
+    }
+    x.value = goal
+    x.speed = 0.0
+    false
+}
+
+pub struct Indicator {
+    model: Model
+    springs: Vec<Spring> = Vec.new()
+    phase: f32 = 0.0
+    age: f32 = 1.0
+    message: str = ""
+    milestone: u32 = 0u32
+}
+
+fn Model.at(m: Model, index: u64) -> f32 {
+    if m.state == "complete" { return 1.0 }
+    if m.bands.len() == 0u64 { return limit(m.value, 0.0, 1.0) }
+    limit(m.bands[index].value, 0.0, 1.0)
+}
+
+pub fn Indicator.new(move model: Model) -> Indicator {
+    if !model.valid() { model = Model { label: "Progress" } }
+    let springs: Vec<Spring> = Vec.new()
+    for i in 0..std.num.max(1u64, model.bands.len()) { springs.push(Spring { value: model.at(i) }) }
+    let milestone = (model.fraction() * 4.0).to_u32()
+    Indicator { model: move model, springs: move springs, milestone }
+}
+
+pub fn Indicator.fraction(i: Indicator) -> f32 { i.model.fraction() }
+
+pub fn Indicator.displayed(i: Indicator) -> f32 {
+    let total = 0.0f32
+    for v in i.springs.view_of() { total += v.value }
+    total / i.springs.len().to_f32()
+}
+
+/// Announce transitions and forward quarter marks once. The accessible
+/// value always reflects the requested fraction, even during a spring.
+pub fn Indicator.update(mut i: Indicator, move model: Model) -> bool {
+    if !model.valid() { return false }
+    if model.kind != i.model.kind || model.bands.len() != i.model.bands.len() || model.label != i.model.label {
+        i = Indicator.new(move model)
+        return true
+    }
+    let changed = model.state != i.model.state
+    let mark = (model.fraction() * 4.0).to_u32()
+    if changed || (model.state == "active" && !model.busy() && mark > i.milestone) {
+        i.message = "${model.label}, ${model.description()}"
+    }
+    if changed { i.age = 0.0 }
+    i.milestone = mark
+    i.model = move model
+    true
+}
+
+pub fn Indicator.set(mut i: Indicator, value: f32, state: str = "active") -> bool {
+    if i.model.bands.len() != 0u64 || !std.f32.is_finite(value) || !valid_state(state) { return false }
+    let next = i.model.clone()
+    next.value = limit(value, 0.0, 1.0)
+    next.state = state.clone()
+    i.update(move next)
+}
+
+pub fn Indicator.take_announcement(mut i: Indicator) -> str { std.mem.take(mut i.message) }
+
+/// Advance once per display frame. An idle indicator returns false.
+pub fn Indicator.tick(mut i: Indicator, elapsed_ms: f32, style: Style, reduced: bool) -> bool {
+    let dt = limit(elapsed_ms, 0.0, 60000.0) * 0.001
+    let s = style.resolved()
+    let response = if reduced { 0.0f32 } else { s.response }
+    let moving = false
+    for n in 0..i.springs.len() {
+        let target = i.model.at(n)
+        if i.springs[n].follow(target, dt, response) { moving = true }
+    }
+    if reduced {
+        i.phase = 0.0
+        i.age = 1.0
+        return false
+    }
+    i.age = std.num.min(1.0f32, i.age + dt / 0.36)
+    if i.model.busy() {
+        i.phase += dt / s.period
+        i.phase -= i.phase.floor()
+        moving = true
+    }
+    moving || (i.age < 1.0 && (i.model.state == "error" || i.model.state == "complete"))
+}

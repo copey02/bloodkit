@@ -1,0 +1,188 @@
+namespace halokit
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box {
+    contextmenu.Box { x, y, w, h }
+}
+
+pub fn inset(b: contextmenu.Box, p: f32) -> contextmenu.Box {
+    rect(b.x + p, b.y + p, b.w - 2.0 * p, b.h - 2.0 * p)
+}
+
+@derive(Eq, std.Json)
+pub struct Lens {
+    pub id: str
+    pub kind: str
+    pub box: contextmenu.Box
+    pub radius: f32 = 0.0
+    pub width: f32 = 0.0
+    pub amount: f32 = 0.0
+    pub start: f32 = 0.0
+    pub wave: f32 = 0.0
+    pub pulse: f32 = 0.0
+    pub color: u32 = 0u32
+    pub opacity: f32 = 1.0
+}
+
+@derive(Eq, std.Json)
+pub struct Ink {
+    pub kind: str
+    pub box: contextmenu.Box
+    pub text: str = ""
+    pub size: f32 = 0.0
+    pub weight: u32 = 500u32
+    pub align: str = "left"
+    pub color: u32 = 0xFFFFFFu32
+    pub alpha: f32 = 1.0
+}
+
+@derive(Eq, std.Json)
+pub struct Target {
+    pub id: str
+    pub role: str
+    pub label: str
+    pub box: contextmenu.Box
+    pub value: str = ""
+    pub number: f32 = 0.0
+    pub busy: bool = false
+    pub disabled: bool = false
+    pub selected: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub lenses: Vec<Lens> = Vec.new()
+    pub ink: Vec<Ink> = Vec.new()
+    pub targets: Vec<Target> = Vec.new()
+    pub moving: bool = false
+    pub focus: str = ""
+    pub message: str = ""
+}
+
+pub fn Frame.label(mut f: Frame, text: str, b: contextmenu.Box, size: f32, weight: u32,
+    align: str = "left", alpha: f32 = 1.0, color: u32 = 0xFFFFFFu32) {
+    if text == "" || b.w <= 0.0 { return }
+    f.ink.push(Ink { kind: "text", box: b, text: text.clone(), size, weight, alpha, color, align: align.clone() })
+}
+
+pub fn Frame.icon(mut f: Frame, symbol: str, x: f32, y: f32, size: f32, alpha: f32 = 1.0,
+    color: u32 = 0xFFFFFFu32) {
+    if symbol == "" || alpha <= 0.0 { return }
+    f.ink.push(Ink { kind: "icon", box: rect(x - size * 0.5, y - size * 0.5, size, size),
+        text: symbol.clone(), size, weight: 560u32, color, alpha })
+}
+
+pub fn Frame.fill(mut f: Frame, b: contextmenu.Box, r: f32, color: u32, alpha: f32) {
+    if alpha > 0.0 { f.ink.push(Ink { kind: "fill", box: b, size: r, color, alpha }) }
+}
+
+pub fn Frame.plate(mut f: Frame, id: str, b: contextmenu.Box, radius: f32, cell: bool = false) {
+    if b.w > 0.0 && b.h > 0.0 {
+        f.lenses.push(Lens { id: id.clone(), kind: if cell { "cell" } else { "plate" }, box: b,
+            radius: std.num.min(radius, 0.5 * std.num.min(b.w, b.h)) })
+    }
+}
+
+/// Invert the area of a circular segment. A quarter-full bulb should
+/// contain a quarter of the disk, including at very low water levels.
+pub fn liquid_height(fraction: f32) -> f32 {
+    let goal = limit(fraction, 0.0, 1.0)
+    if goal == 0.0 || goal == 1.0 || goal == 0.5 { return goal }
+    let lo = 0.0f32
+    let hi = 3.14159265f32
+    for _ in 0u32..14u32 {
+        let angle = (lo + hi) * 0.5
+        let area = angle - (angle * 2.0).sin() * 0.5
+        if area < 3.14159265 * goal { lo = angle } else { hi = angle }
+    }
+    (1.0 - ((lo + hi) * 0.5).cos()) * 0.5
+}
+
+pub fn square(b: contextmenu.Box) -> contextmenu.Box {
+    let d = std.num.min(b.w, b.h)
+    rect(b.x + (b.w - d) * 0.5, b.y + (b.h - d) * 0.5, d, d)
+}
+
+priv fn Indicator.arc(i: Indicator, n: u64, id: str, box: contextmenu.Box, width: f32,
+    style: Style, pulse: f32) -> Lens {
+    let m = i.model
+    let v = i.springs[n]
+    let kind = if m.kind == "bar" { "bar" } else if m.kind == "gauge" && !m.busy() { "gauge" } else { "ring" }
+    let amount = if kind == "gauge" { liquid_height(v.value) } else { v.value }
+    let start = 0.0f32
+    let wave = limit(v.speed * 0.26, -1.0, 1.0)
+    if m.busy() || (m.kind == "spinner" && m.state == "paused") {
+        let beat = (i.phase * 6.2831853).sin()
+        amount = 0.28 + 0.115 * beat
+        if kind == "bar" {
+            start = (1.0 - amount) * (0.5 - 0.5 * (i.phase * 6.2831853).cos())
+        } else { start = i.phase + 0.055 * beat }
+        wave = 0.0
+    }
+    let color = style.accent
+    if m.bands.len() > 0u64 && m.bands[n].color != ACCENT { color = m.bands[n].color }
+    if m.state == "error" {
+        color = 0xFF655Du32
+        if m.kind == "spinner" { amount = 1.0 }
+    }
+    if m.state == "complete" { color = 0x58F7BAu32 }
+    Lens { id: "${id}:${n}", box, kind, width, amount, start, wave, pulse, color }
+}
+
+/// Compose an indicator into a frame. The label can have a larger
+/// accessibility region than its visible track, as in a settings row.
+pub fn Indicator.paint(i: Indicator, mut f: Frame, id: str, area: contextmenu.Box, style: Style,
+    reading: contextmenu.Box = contextmenu.Box {}, accessible: bool = true) {
+    if area.w <= 0.0 || area.h <= 0.0 { return }
+    let s = style.resolved()
+    let m = i.model
+    let b = if m.kind == "bar" { area } else { square(area) }
+    let d = std.num.min(b.w, b.h)
+    let mid_x = b.x + b.w * 0.5
+    let mid_y = b.y + b.h * 0.5
+    let pulse = if m.state == "complete" || m.state == "error" { (3.14159265 * i.age).sin().abs() } else { 0.0f32 }
+    let count = i.springs.len().to_f32()
+    if m.kind == "bar" {
+        let height = std.num.min(s.track, d)
+        let shift = if m.state == "error" { (i.age * 15.707963).sin() * pulse } else { 0.0f32 }
+        let pad = std.num.min(2.0f32 * pulse, (b.w - height) * 0.25)
+        let tube = rect(b.x + pad * (1.0 + shift), mid_y - height * 0.5, b.w - 2.0 * pad, height)
+        f.lenses.push(i.arc(0u64, id, tube, height, s, pulse))
+    } else {
+        let budget = if count == 1.0 { d * 0.17 } else { d * 0.278 }
+        let factor = std.num.min(1.0f32, budget / (s.width * count + s.gap * (count - 1.0)))
+        let width = s.width * factor
+        for n in 0..i.springs.len() {
+            let pad = n.to_f32() * (s.width + s.gap) * factor
+            f.lenses.push(i.arc(n, id, inset(b, pad), width, s, pulse))
+        }
+        if m.caption && d >= 42.0 {
+            let terminal = m.state == "complete" || m.state == "error"
+            let cap = if count > 1.0 { 0.405f32 } else { 0.58f32 }
+            if m.kind != "gauge" && (terminal || (m.kind != "spinner" && !m.busy())) {
+                // Hollow centers may sit over arbitrary page content.
+                let side = d * (cap + 0.026)
+                f.fill(rect(mid_x - side * 0.5, mid_y - side * 0.5, side, side), side * 0.5, 0x061220u32, 0.68)
+            }
+            if terminal {
+                let symbol = if m.state == "complete" { "checkmark" } else { "exclamationmark" }
+                f.icon(symbol, mid_x, mid_y, d * 0.24 * (1.0 + pulse * 0.14))
+            } else if m.kind != "spinner" && !m.busy() {
+                f.label(percent(i.displayed()), rect(mid_x - d * cap * 0.5, mid_y - d * 0.13, d * cap, d * 0.26),
+                    d * cap * 0.35, 660u32, "center")
+            }
+        }
+    }
+    if accessible {
+        f.targets.push(Target { id: id.clone(), role: "progress", label: m.label.clone(), value: m.description(),
+            number: m.fraction(), busy: m.busy(), box: if reading.w > 0.0 { reading } else { area } })
+    }
+}
+
+pub fn Indicator.frame(mut i: Indicator, view: contextmenu.View, elapsed_ms: f32, style: Style, reduced: bool) -> Frame {
+    let f = Frame { moving: i.tick(elapsed_ms, style, reduced), message: i.take_announcement() }
+    let b = if view.hinge.w > 0.0 && view.hinge.h > 0.0 {
+        view.lane(contextmenu.Point { x: view.width, y: view.height })
+    } else { rect(0.0, 0.0, view.width, view.height) }
+    i.paint(mut f, "progress", b, style)
+    f
+}

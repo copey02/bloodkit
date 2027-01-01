@@ -1,0 +1,69 @@
+namespace halo
+
+priv fn phone() -> contextmenu.View { contextmenu.View { width: 402.0, height: 778.0, touch: true } }
+
+test "sleep and glass customization freeze the transfer clock" {
+    let w = Win {}
+    let _ = w.present(phone(), 0.0, false)
+    assert(w.transfer.handle(.Activate("main")) == "main")
+    assert(w.present(phone(), 900.0, false).moving && w.transfer.state == "busy")
+    w.settings = true
+    assert(!w.present(phone(), 960.0, false).moving && w.transfer.amount == 0.68)
+    w.settings = false
+    assert(w.present(phone(), 980.0, false).moving)
+    assert(w.transfer.state == "busy")
+    let _ = w.present(phone(), 982.0, false)
+    assert(w.transfer.state == "active" && w.transfer.amount > 0.68)
+}
+
+test "progress targets carry exact readable values through a fold" {
+    let w = Win {}
+    let v = contextmenu.View { width: 951.0, height: 669.0, touch: true,
+        hinge: contextmenu.Box { x: 470.0, w: 12.0, h: 669.0 } }
+    let before = w.present(phone(), 0.0, false)
+    let after = w.present(v, 0.1, false)
+    assert(before.targets[0].value == "Paused, 68%")
+    for n in 0u64..4u64 {
+        assert(after.targets[n].role == "progress" && after.targets[n].value == before.targets[n].value)
+        assert(after.targets[n].box.x >= 482.0)
+        assert(w.transfer.handle(.Activate(after.targets[n].id.clone())) == "")
+    }
+    assert(w.transfer.layout.dial.right() <= 470.0)
+}
+
+test "VoiceOver announces a committed action and automatic completion once each" {
+    let w = Win {}
+    let _ = w.present(phone(), 0.0, true)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Input(.Activate("main")), mut fx)
+    assert(fx.cmds.len() == 2u64 && fx.cmds[0].kind == bloodkit.UI_FX_ANNOUNCE)
+    assert(fx.cmds[0].a == "Downlink, Connecting, 68%")
+    let _ = w.present(phone(), 0.1, true)
+    let _ = w.present(phone(), 30.0, true)
+    on(mut data, mut w, .Speak, mut fx)
+    on(mut data, mut w, .Speak, mut fx)
+    assert(fx.cmds.len() == 3u64 && fx.cmds[2].a == "Downlink, Complete, 100%")
+}
+
+test "keyboard shortcuts respect the sheet and stale pointer releases are discarded" {
+    let w = Win {}
+    let _ = w.present(phone(), 0.0, true)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Input(.Key("tab")), mut fx)
+    on(mut data, mut w, .Input(.Key("right")), mut fx)
+    assert(w.transfer.mode == 1u32 && w.transfer.focus == "view:1")
+    on(mut data, mut w, .Input(.Activate("style")), mut fx)
+    w.transfer.style.accent = 0u32
+    on(mut data, mut w, .Input(.Activate("main")), mut fx)
+    assert(w.transfer.state == "paused")
+    on(mut data, mut w, .Discard, mut fx)
+    assert(w.transfer.style.accent == 0x4DD7FFu32)
+    let events: Vec<halokit.Event> = Vec.new()
+    let p = contextmenu.Point { x: w.transfer.layout.panel.x + 55.0, y: w.transfer.layout.panel.bottom() - 37.0 }
+    events.push(.Pointer(.Down, p, 0.0))
+    events.push(.Pointer(.Up, p, 0.1))
+    on(mut data, mut w, .Events(move events, true), mut fx)
+    assert(!w.settings && w.transfer.state == "paused")
+}

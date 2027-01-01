@@ -1,0 +1,158 @@
+namespace downlink
+
+fn channel(n: u32) -> str {
+    match n { 0u32 => "Terrain", 1u32 => "Weather", _ => "Infrared" }
+}
+
+fn pigment(n: u32, s: halokit.Style) -> u32 {
+    match n { 0u32 => s.accent, 1u32 => 0x61F4ABu32, _ => 0xFF9666u32 }
+}
+
+fn mode(n: u32) -> str {
+    match n { 0u32 => "Rings", 1u32 => "Liquid", _ => "Orbit" }
+}
+
+fn mode_id(n: u32) -> str { "view:${n}" }
+
+pub struct Transfer {
+    pub style: halokit.Style = halokit.Style {}
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub layout: Layout = Layout {}
+    pub mode: u32 = 0u32
+    pub state: str = "paused"
+    pub amount: f32 = 0.68
+    pub focus: str = ""
+    pub message: str = ""
+    pub revision: u64 = 0u64
+    targets: Vec<halokit.Target> = Vec.new()
+    hero: halokit.Indicator
+    bars: Vec<halokit.Indicator> = Vec.new()
+    signal: halokit.Indicator
+    waiting: f32 = 0.0
+    detail: bool = false
+    held: str = ""
+    hover: str = ""
+    inside: bool = false
+    cursor: f32 = 0.0
+    last_mark: u32 = 2u32
+}
+
+pub fn Transfer.new() -> Transfer {
+    let t = Transfer {
+        hero: halokit.Indicator.new(halokit.Model { label: "Total" }),
+        signal: halokit.Indicator.new(halokit.Model { label: "Receiving", kind: "spinner", caption: false }),
+    }
+    for n in 0u32..3u32 {
+        t.bars.push(halokit.Indicator.new(halokit.Model { label: channel(n), value: t.part(n), state: "paused" }))
+    }
+    t.refresh()
+    t
+}
+
+pub fn Transfer.artwork(v: contextmenu.View) -> str {
+    if v.height > v.width * 1.1 { "Twilight" } else { "Daybreak" }
+}
+
+/// Three equally sized one-gigabyte streams. Offset their timing without
+/// changing the total or overshooting either endpoint.
+pub fn Transfer.part(t: Transfer, index: u32) -> f32 {
+    let d = std.num.min(0.23f32, std.num.min(t.amount, 1.0 - t.amount) * 0.74)
+    if index == 0u32 { t.amount + d } else if index == 2u32 { t.amount - d } else { t.amount }
+}
+
+pub fn Transfer.status(t: Transfer) -> str {
+    match t.state {
+        "error" => "Signal lost", "complete" => "Complete", "busy" => "Connecting",
+        "active" => "Receiving", _ => if t.amount <= 0.0 { "Ready" } else { "Paused" },
+    }
+}
+
+fn Transfer.primary(t: Transfer) -> str {
+    match t.state {
+        "error" => "Retry", "complete" => "Replay", "active" | "busy" => "Pause",
+        _ => if t.amount <= 0.0 { "Start" } else { "Resume" },
+    }
+}
+
+fn Transfer.refresh(mut t: Transfer) {
+    let state = if t.mode == 2u32 && t.state == "paused" { "active" } else { t.state.clone() }
+    let m = halokit.Model { label: "Total", kind: match t.mode { 0u32 => "activity", 1u32 => "gauge", _ => "spinner" },
+        value: t.amount, state: move state, caption: false }
+    for n in 0u32..3u32 {
+        let value = t.part(n)
+        let _ = t.bars[n.to_u64()].set(value, t.state)
+        if t.mode == 0u32 {
+            m.bands.push(halokit.Band { label: channel(n), value, color: if n == 0u32 { halokit.ACCENT } else { pigment(n, t.style) } })
+        }
+    }
+    let _ = t.hero.update(move m)
+}
+
+fn Transfer.report(mut t: Transfer) {
+    t.message = "Downlink, ${t.status()}, ${halokit.percent(t.amount)}"
+    t.last_mark = (t.amount * 4.0).to_u32()
+}
+
+pub fn Transfer.take_announcement(mut t: Transfer) -> str { std.mem.take(mut t.message) }
+
+pub fn Transfer.seek(mut t: Transfer, value: f32) {
+    if !std.f32.is_finite(value) { return }
+    t.amount = halokit.limit(value, 0.0, 1.0)
+    t.state = if t.amount == 1.0 { "complete" } else { "paused" }
+    t.waiting = 0.0
+    t.refresh()
+    t.report()
+    t.rebuild()
+}
+
+fn Transfer.run(mut t: Transfer, ms: f32) {
+    if t.state != "busy" && t.state != "active" { return }
+    let dt = halokit.limit(ms, 0.0, 60000.0)
+    let connecting = t.state == "busy"
+    if connecting {
+        if t.waiting > dt { t.waiting -= dt; return }
+        dt -= t.waiting
+        t.waiting = 0.0
+        t.state = "active"
+    }
+    t.amount = std.num.min(1.0f32, t.amount + dt / 36000.0)
+    if t.amount >= 1.0 { t.state = "complete" }
+    if connecting || t.state == "complete" || (t.amount * 4.0).to_u32() > t.last_mark { t.report() }
+    t.refresh()
+    t.rebuild()
+}
+
+fn Transfer.action(mut t: Transfer, id: str) -> str {
+    if id == "style" { return "style" }
+    if id == "main" {
+        if t.state == "active" || t.state == "busy" { t.state = "paused" }
+        else {
+            if t.state == "complete" { t.amount = 0.0 }
+            t.waiting = 1400.0
+            t.state = "busy"
+        }
+    } else if id == "reset" { t.seek(0.0); return id.clone() }
+    else if id == "finish" { t.seek(1.0); return id.clone() }
+    else if id == "loss" { t.state = "error" }
+    else if id == "details" {
+        t.detail = !t.detail
+        t.rebuild()
+        t.focus = if t.detail { mode_id(t.mode) } else { "details" }
+        return id.clone()
+    } else {
+        for n in 0u32..3u32 {
+            if id == mode_id(n) && t.mode != n {
+                t.mode = n
+                t.message = "${mode(n)}, selected"
+                t.refresh()
+                t.rebuild()
+                return id.clone()
+            }
+        }
+        return ""
+    }
+    t.refresh()
+    t.report()
+    t.rebuild()
+    id.clone()
+}

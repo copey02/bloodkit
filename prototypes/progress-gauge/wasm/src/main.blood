@@ -1,0 +1,128 @@
+namespace halo_web
+
+struct Host {
+    demo: Option<downlink.Transfer> = .None
+    meter: halokit.Indicator
+    view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    style: halokit.Style = halokit.Style {}
+    opaque: bool = false
+    result: str = ""
+}
+
+@export("halo_open")
+pub fn open(data: [u8]) -> u64 {
+    if data.len() == 0u64 {
+        return std.hot.box_new<Host>(Host { demo: .Some(downlink.Transfer.new()),
+            meter: halokit.Indicator.new(halokit.Model { label: "Downlink" }) })
+    }
+    let m = try { std.json.decode<halokit.Model>(std.text.from_utf8_lossy(data))? }
+        catch { std.json.Bad { .. } => return 0u64 }
+    if !m.valid() { return 0u64 }
+    std.hot.box_new<Host>(Host { meter: halokit.Indicator.new(move m) })
+}
+
+@export("halo_close")
+pub fn close(h: u64) { let _ = std.hot.try_box_drop<Host>(h) }
+
+/// Buffer growth must not repeat a command or advance an animation twice.
+@export("halo_read")
+pub fn read(h: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return 0u32 }
+    let n = s.result.len()
+    if n <= out.len() { let _ = std.slice.copy_from(mut out, s.result) }
+    let _ = std.hot.try_box_put(h, move s)
+    n.to_u32()
+}
+
+@export("halo_update")
+pub fn update(h: u64, data: [u8]) -> bool {
+    let m = try { std.json.decode<halokit.Model>(std.text.from_utf8_lossy(data))? }
+        catch { std.json.Bad { .. } => return false }
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let ok = s.demo is .None && s.meter.update(move m)
+    let _ = std.hot.try_box_put(h, move s)
+    ok
+}
+
+@export("halo_set")
+pub fn set(h: u64, state: [u8], value: f32) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let ok = s.demo is .None && s.meter.set(value, std.text.from_utf8_lossy(state))
+    let _ = std.hot.try_box_put(h, move s)
+    ok
+}
+
+@export("halo_view")
+pub fn view(h: u64, width: f32, height: f32, flags: u32, scale: f32,
+    x: f32, y: f32, w: f32, fold: f32) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    s.opaque = (flags & 2u32) != 0u32
+    s.view = contextmenu.View { width, height, touch: (flags & 1u32) != 0u32, scale, hinge: contextmenu.Box { x, y, w, h: fold } }
+    if std.mem.take(mut s.demo) is .Some(t) {
+        t.viewport(s.view)
+        s.demo = .Some(move t)
+    }
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@export("halo_style")
+pub fn configure(h: u64, data: [u8]) -> bool {
+    let style = try { std.json.decode<halokit.Style>(std.text.from_utf8_lossy(data))? }
+        catch { std.json.Bad { .. } => return false }
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    s.style = style.resolved()
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@derive(std.Json)
+struct Command { action: str, number: f32, revision: u64 }
+
+@export("halo_send")
+pub fn send(h: u64, code: u32, key: [u8], x: f32, y: f32, now: f64) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let cmd = Command { action: "", number: s.meter.fraction(), revision: 0u64 }
+    if std.mem.take(mut s.demo) is .Some(t) {
+        let id = std.text.from_utf8_lossy(key)
+        let p = contextmenu.Point { x, y }
+        if code == 9u32 && id == "progress" {
+            t.seek(x)
+            cmd.action = "progress"
+        } else {
+            let e: halokit.Event = match code {
+                0u32 => .Activate(id), 1u32 => .Key(id), 2u32 => .Focus(id),
+                3u32 => .Pointer(.Down, p, now), 4u32 => .Pointer(.Move, p, now), 5u32 => .Pointer(.Up, p, now),
+                6u32 => .Pointer(.Hover, p, now), 7u32 => .Cancel, 8u32 => .Suspend, _ => .Cancel,
+            }
+            cmd.action = t.handle(e)
+        }
+        cmd.number = t.amount
+        cmd.revision = t.revision
+        s.demo = .Some(move t)
+    }
+    s.result = std.json.encode(cmd)
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@derive(std.Json)
+struct State { frame: halokit.Frame, file: str, finish: halokit.Finish, literal: str }
+
+@export("halo_frame")
+pub fn frame(h: u64, ms: f32, reduced: bool) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let f = halokit.Frame {}
+    let file = ""
+    if std.mem.take(mut s.demo) is .Some(t) {
+        t.style = s.style
+        f = t.frame(s.view, ms, reduced)
+        f.message = t.take_announcement()
+        s.demo = .Some(move t)
+        file = downlink.Transfer.artwork(s.view)
+    } else { f = s.meter.frame(s.view, ms, s.style, reduced) }
+    let look = s.style.finish(s.opaque)
+    s.result = std.json.encode(State { frame: move f, file: move file, finish: move look, literal: s.style.literal() })
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
