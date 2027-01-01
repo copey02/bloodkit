@@ -1,0 +1,73 @@
+// The staged shader recognizes a negative half-width outside the legal
+// rotation sine range. Height in sixteenths of a pixel and gain share w.
+// No ABI, glyph atlas, page flags or uploaded texture changes are required.
+priv fn prism_tag(ctx: RenderContext, lens: Rect, gain: f32) -> Vec4 {
+    if lens.w <= 0.0 { return id_xform() }
+    let p = ctx_to_px(ctx, lens)
+    Vec4 { x: p.x + p.z * 0.5, y: p.y + p.w * 0.5, z: -p.z * 0.5,
+        w: (p.w * 8.0).round() + gain * 0.5 }
+}
+
+priv fn prism_badge(mut ctx: RenderContext, r: Rect, tag: Vec4, label: str, ink: Color, number: Color) needs { BkHost } {
+    let p = ctx_to_px(ctx, r)
+    let pad = 20.0 * ctx.scale
+    let inst = UIInstance {
+        rect: Vec4 { x: p.x - pad, y: p.y - pad, z: p.z + 2.0 * pad, w: p.w + 2.0 * pad },
+        clip_rect: ctx_clip_px(ctx), fill_color: color_to_vec4(ink), fill_color_bottom: no_grad(),
+        border_color: Vec4.zero(), params0: Vec4 { x: 0.0, y: 0.0, z: 11.0, w: 1.0 },
+        params1: p, params2: tag, params3: Vec4.zero(), params4: Vec4.zero(), xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
+    let size = if label.len() > 2u64 { 10.5f32 } else { 11.5f32 }
+    let m = ctx_measure_text(mut ctx, label, size, 700u32, false)
+    let _ = ctx_add_text(mut ctx, LAYER_GLASS_CHROME, label, rect_center_x(r) - m.w * 0.5,
+        rect_center_y(r) - m.h * 0.5, size, 700u32, false, number, VIBRANCY_NONE)
+}
+
+priv fn prism_ink(mut ctx: RenderContext, r: Rect, part: PrismRail, dark: bool, tag: Vec4) needs { BkHost } {
+    let l = part.frame.layout
+    let layer = LAYER_GLASS_CHROME
+    let slot = clamp_l(layer)
+    let before = ctx.glyph_layers[slot].len()
+    for i in 0..part.items.len() {
+        let item = part.items[i]
+        let a = if item.disabled { 0.46f32 } else { 1.0f32 }
+        let ink = Color.hex(if dark { 0x080B10u32 } else { 0xF7F4EFu32 }, a)
+        let text = if l.rail.label { ctx_measure_text(mut ctx, item.label, l.font, 590u32, false) } else { Size.new(0.0, 0.0) }
+        let k = l.ink(i.to_u32(), item.count, text.w)
+        if l.rail.icon > 0.0 {
+            ctx_add_symbol(mut ctx, layer, item.symbol, r.x + k.icon_x, r.y + k.icon_y, l.rail.icon, 510u32, ink, VIBRANCY_NONE)
+        }
+        if l.rail.label {
+            let _ = ctx_add_text_truncated(mut ctx, layer, item.label, r.x + k.text_x, r.y + k.text_y - text.h * 0.5,
+                k.text_width + 0.25, l.font, 590u32, false, ink, VIBRANCY_NONE)
+        }
+        if k.badge.w > 0.0 {
+            let b = k.badge
+            let reverse = Color.hex(if dark { 0xF7F4EFu32 } else { 0x080B10u32 }, 1.0)
+            prism_badge(mut ctx, Rect.new(r.x + b.x, r.y + b.y, b.w, b.h), tag, item.badge(), ink, reverse)
+        }
+    }
+    for i in before..ctx.glyph_layers[slot].len() { ctx.glyph_layers[slot][i].xform = tag }
+}
+
+priv fn ui_draw_prism(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, layer: u32, first: u64,
+    cr: Rect, part: PrismRail) needs { BkHost } {
+    rt.prism_area = ctx_dir_rect(ctx, cr)
+    let b = part.frame.layout.body
+    if b.w <= 0.0 { return }
+    let l = part.frame.lens
+    if l.moving { rt.motion.moves = true }
+    let r = Rect.new(cr.x + b.x, cr.y + b.y, b.w, b.h)
+    let lens = Rect.new(r.x + l.cx - l.width * 0.5, r.y + l.cy - l.height * 0.5, l.width, l.height)
+    let dark = if part.appearance == 0u64 { !ctx.is_light_mode } else { part.appearance == 2u64 }
+    let opaque = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let luma = if opaque { -1.0f32 } else { ui_prism_luma(ctx, win, layer, first, r) }
+    let g = part.style.finish(contextmenu.Backdrop { luma, dark, opaque }, l.lift)
+    let tag = prism_tag(ctx, lens, if opaque { 0.0 } else { part.frame.gain })
+    ctx_push_decorative(mut ctx)
+    ui_prism_surface(mut ctx, r, g.track, 0.0)
+    if part.frame.active { ui_prism_surface(mut ctx, lens, g.thumb, l.lift) }
+    prism_ink(mut ctx, r, part, g.track.dark_ink, tag)
+    ctx_pop_decorative(mut ctx)
+}

@@ -1,0 +1,95 @@
+namespace clearsegs
+
+/// Body and safe lane are host-relative. The rest is local to the rail.
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub body: contextmenu.Box = contextmenu.Box {}
+    pub lane: contextmenu.Box = contextmenu.Box {}
+    pub rail: segments.Rail = segments.Rail {}
+    pub font: f32 = 0.0
+    pub badges: bool = false
+}
+
+pub fn Layout.hit(l: Layout, i: u32) -> contextmenu.Box {
+    let r = l.rail
+    if r.slot <= 0.0 || r.center(i) >= r.width { return contextmenu.Box {} }
+    let x = if i == 0u32 { 0.0f32 } else { r.pad + r.slot * i.to_f32() }
+    let end = r.pad + r.slot * (i + 1u32).to_f32()
+    let right = if end + r.slot * 0.5 > r.width { r.width } else { end }
+    contextmenu.Box { x, w: right - x, h: r.height }
+}
+
+/// Measure the widest run at this size before calling prepare. Scaling the
+/// estimate beyond this point would make the fitted font shrink at AX sizes.
+pub fn label_size(scale: f32) -> f32 { 16.0 * limit(scale, 0.9, 1.55, 1.0) }
+
+pub fn measure(view: contextmenu.View, items: [Item], mode: segments.Format, style: Style, widest: f32 = 0.0) -> Layout {
+    let n = items.len().to_f32()
+    let lane = view.lane(contextmenu.Point {})
+    if n == 0.0 || lane.w < n * 44.0 + 4.0 { return Layout {} }
+    let st = style.resolved()
+    let font = label_size(view.scale)
+    let badge = 0.0f32
+    let missing = false
+    for item in items {
+        if item.count > 0u32 { badge = std.num.max(badge, if item.count > 99u32 { 34.0f32 } else { 26.0f32 }) }
+        if item.symbol == "" { missing = true }
+    }
+    let kind = if missing { segments.Format.Labels } else { mode }
+    let labels = !(kind is .Icons)
+    let icons = !(kind is .Labels)
+    let text = if labels { limit(widest, 0.0, 480.0, 0.0) } else { 0.0f32 }
+    let width = if labels { std.num.max(text, 3.7 * font) } else { 0.0f32 }
+    let prefix = if icons && labels { 27.0f32 } else if icons { 22.0f32 } else { 0.0f32 }
+    let pad = std.num.min(st.padding, (lane.w - 44.0 * n) * 0.5)
+    let minimum = 44.0 * n + 2.0 * pad
+    let ideal = std.num.min(212.0f32, width + prefix + badge + 32.0) * n + 2.0 * pad
+    let w = std.num.clamp(if st.width > 0.0 { st.width } else { ideal }, minimum, lane.w)
+    let optics = st.prism()
+    optics.padding = pad
+    let r = segments.measure(segments.Measure { count: items.len().to_u32(), available: lane.w,
+        width: w, widest: width + badge + 1.0, format: kind, font }, optics)
+    let badges = badge > 0.0 && r.slot >= (if labels && !icons { 76.0f32 } else { 62.0f32 })
+    let stack = r.stacked
+    r.height = 2.0 * r.pad + if stack { 46.0 + 1.15 * font } else { std.num.max(46.0f32, 1.28 * font + 20.0) }
+    if r.height > lane.h { return Layout {} }
+    r.radius = std.num.min(r.width, r.height) * 0.5
+    let body = contextmenu.Box { x: lane.x + (lane.w - w) * 0.5, y: lane.y + (lane.h - r.height) * 0.53,
+        w, h: r.height }
+    let room = r.slot - (if stack { 10.0f32 } else { 12.0 + prefix + if badges { badge } else { 0.0f32 } })
+    let size = std.num.max(11.0f32, font * std.num.min(1.0f32, room / std.num.max(1.0f32, width)))
+    Layout { lane, body, rail: r, font: size, badges }
+}
+
+/// Hosts measure the real glyph run at Layout.font. Use the same geometry
+/// for SF Symbols, the browser mask and the optional count capsule.
+@derive(Copy, Eq, std.Json)
+pub struct Ink {
+    pub icon_x: f32
+    pub icon_y: f32
+    pub text_x: f32
+    pub text_y: f32
+    pub text_width: f32
+    pub badge: contextmenu.Box
+}
+
+pub fn Layout.ink(l: Layout, i: u32, count: u32, measured: f32) -> Ink {
+    let r = l.rail
+    let cx = r.center(i)
+    let cy = r.height * 0.5
+    let chip = if !l.badges || count == 0u32 { 0.0f32 }
+        else if count > 99u32 { 28.0f32 } else if count > 9u32 { 23.0f32 } else { 19.0f32 }
+    let tail = if chip > 0.0 { chip + 6.0 } else { 0.0f32 }
+    let prefix = if r.icon > 0.0 && r.label && !r.stacked { r.icon + 7.0 } else { 0.0f32 }
+    let room = std.num.max(1.0f32, r.slot - 10.0 - if r.stacked { 0.0f32 } else { prefix + tail })
+    let text = if r.label { limit(measured, 0.0, room, 0.0) } else { 0.0f32 }
+    let row = if r.stacked || !r.label { r.icon + tail } else { prefix + text + tail }
+    let start = cx - row * 0.5
+    let top = if r.stacked { cy - (l.font * 1.15 + 5.0) * 0.5 } else { cy }
+    Ink {
+        icon_x: start + r.icon * 0.5, icon_y: top,
+        text_x: if r.stacked { cx - text * 0.5 } else { start + prefix },
+        text_y: if r.stacked { cy + (r.icon + 5.0) * 0.5 } else { cy }, text_width: text,
+        badge: contextmenu.Box { x: start + row - chip, y: top - 9.5, w: chip, h: 19.0 },
+    }
+}

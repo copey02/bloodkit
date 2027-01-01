@@ -1,0 +1,223 @@
+namespace clearsegs
+
+priv fn viewport(w: f32 = 800.0) -> contextmenu.View {
+    contextmenu.View { width: w, height: 540.0 }
+}
+
+priv fn sample(lock: bool = false) -> Control {
+    let s = Control.new(Demo { disabled: lock }.treatments())
+    let _ = s.prepare(viewport())
+    s
+}
+
+priv fn at_item(s: Control, i: u32) -> segments.Point {
+    let r = s.layout.rail
+    segments.Point { x: r.center(i), y: r.height * 0.5, touch: true }
+}
+
+test "a tap previews on down and emits just once on release" {
+    let s = sample()
+    let tap = at_item(s, 1u32)
+    assert(s.handle(.Down(tap)) is .None)
+    assert(s.preview() == .Some(1u32) && s.choice() == .Some(0u32))
+    assert(s.handle(.Up(tap)) == .Some(1u32))
+    assert(s.handle(.Up(tap)) is .None && s.revision == 1u64)
+    let _ = s.handle(.Down(tap))
+    assert(s.handle(.Up(tap)) is .None && s.revision == 1u64)
+}
+
+test "disabled taps and accessibility actions cannot change selection" {
+    let s = sample(true)
+    let p = at_item(s, 1u32)
+    let _ = s.handle(.Down(p))
+    assert(!s.frame().held && s.handle(.Up(p)) is .None)
+    assert(s.handle(.Select(1u32)) is .None && s.handle(.Select(11u32)) is .None)
+    assert(s.revision == 0u64)
+}
+
+test "the lens crosses a disabled item continuously but never previews it" {
+    let s = sample(true)
+    let a = at_item(s, 0u32)
+    let b = at_item(s, 1u32)
+    let c = at_item(s, 2u32)
+    let _ = s.frame()
+    let _ = s.handle(.Down(a))
+    let _ = s.handle(.Move(b))
+    let f = s.frame(16.0)
+    assert(f.held && f.lens.cx == b.x && f.preview == 0u32)
+    let _ = s.handle(.Move(c))
+    assert(s.preview() == .Some(2u32) && s.choice() == .Some(0u32))
+    assert(s.handle(.Up(c)) == .Some(2u32))
+}
+
+test "a disabled release or an excursion beyond the touch slop rolls back" {
+    let s = sample(true)
+    let a = at_item(s, 0u32)
+    let b = at_item(s, 1u32)
+    let c = at_item(s, 2u32)
+    for p in [b, segments.Point { x: c.x, y: -43.0, touch: true }] {
+        let _ = s.handle(.Down(a))
+        let _ = s.handle(.Move(c))
+        assert(s.handle(.Up(p)) is .None && s.preview() == .Some(0u32))
+    }
+    assert(s.revision == 0u64)
+}
+
+test "a second pointer or cancel restores the previous treatment" {
+    let s = sample()
+    let a = at_item(s, 0u32)
+    let c = at_item(s, 2u32)
+    for e in [segments.Event.Down(a), .Cancel] {
+        let _ = s.handle(.Down(c))
+        let _ = s.handle(e)
+        assert(!s.frame().held && s.handle(.Up(c)) is .None && s.preview() == .Some(0u32))
+    }
+}
+
+test "remeasure preserves a live drag until the coordinate space changes" {
+    let s = sample()
+    let c = at_item(s, 2u32)
+    let _ = s.handle(.Down(c))
+    let _ = s.prepare(viewport())
+    assert(s.frame().held)
+    let _ = s.prepare(viewport(312.0))
+    assert(!s.frame().held && s.handle(.Up(c)) is .None && s.revision == 0u64)
+}
+
+test "arrows wrap, Home and End skip unavailable endpoints, keyboard motion is immediate" {
+    let s = sample(true)
+    let _ = s.frame()
+    assert(s.handle(.Next) == .Some(2u32))
+    assert(!s.frame(16.0).lens.moving)
+    assert(s.handle(.Next) == .Some(0u32) && s.handle(.Previous) == .Some(2u32))
+    let list = Demo {}.treatments()
+    list[0u64].disabled = true
+    list[2u64].disabled = true
+    s.replace(move list)
+    assert(s.choice() == .Some(1u32))
+    assert(s.handle(.First) is .None && s.handle(.Last) is .None && s.handle(.Next) is .None)
+    assert(s.revision == 3u64)
+}
+
+test "empty or wholly unavailable controls have no active lens or selection" {
+    let s = Control.new(Vec.new())
+    assert(s.prepare(viewport()).body.w == 0.0 && s.handle(.Previous) is .None)
+    let list = Demo {}.treatments()
+    for i in 0..list.len() { list[i].disabled = true }
+    s.replace(move list)
+    let _ = s.prepare(viewport())
+    let f = s.frame()
+    assert(!f.active && f.lens.width == 0.0 && s.choice() is .None)
+    assert(s.handle(.Last) is .None && s.handle(.Down(at_item(s, 0u32))) is .None)
+    s.replace(Demo {}.treatments())
+    assert(s.choice() == .Some(0u32) && s.revision == 0u64)
+}
+
+test "duplicate titles retain independent counts and full spoken names" {
+    let items: Vec<Item> = Vec.new()
+    for n in [0u32, 9u32, 99u32, 1234u32] { items.push(Item { label: "Mail", count: n }) }
+    let s = Control.new(move items, 45u32)
+    s.mode = .Icons
+    let l = s.prepare(viewport())
+    assert(l.rail.label && l.rail.icon == 0.0 && s.choice() == .Some(0u32))
+    assert(s.cell(0u32, 30.0).accessible == "Mail" && s.cell(0u32, 30.0).ink.badge.w == 0.0)
+    assert(s.cell(2u32, 30.0).badge == "99" && s.cell(3u32, 30.0).badge == "99+")
+    assert(s.cell(3u32, 30.0).accessible == "Mail, 1234")
+    assert(s.handle(.Last) == .Some(3u32))
+}
+
+test "a single available item has one target with no spurious change" {
+    let items: Vec<Item> = Vec.new()
+    items.push(Item { label: "Only" })
+    let s = Control.new(move items)
+    let l = s.prepare(viewport())
+    assert(l.hit(0u32).w == l.body.w && l.hit(1u32).w == 0.0)
+    assert(s.handle(.Next) is .None && s.handle(.Previous) is .None)
+}
+
+test "large text stacks and the fitted row returns when there is room" {
+    let s = sample()
+    let small = viewport(320.0)
+    small.scale = 1.55
+    let l = s.prepare(small, 98.0)
+    assert(l.rail.stacked && l.badges)
+    let c = s.cell(1u32, 400.0)
+    assert(c.ink.badge.bottom() < c.ink.text_y && c.ink.text_width <= l.rail.slot - 9.0)
+    assert(!s.prepare(viewport(), 62.0).rail.stacked)
+    s.mode = .Icons
+    let icons = s.prepare(small)
+    assert(!icons.rail.label && icons.rail.icon > 0.0 && s.cell(1u32, 58.0).ink.text_width == 0.0)
+}
+
+test "folded and open lanes leave room at either hinge orientation, including at full stretch" {
+    let s = sample()
+    s.style = Style { width: 900.0, elasticity: 1.0, padding: 2.0 }
+    for fold in [contextmenu.Box { x: 318.0, w: 12.0, h: 540.0 }, contextmenu.Box { y: 210.0, w: 800.0, h: 12.0 }] {
+        let v = viewport()
+        v.hinge = fold
+        let l = s.prepare(v)
+        let c = at_item(s, 2u32)
+        let _ = s.handle(.Down(c))
+        let _ = s.handle(.Move(segments.Point { x: l.body.w + 19.0, y: c.y }))
+        let f = s.frame(280.0)
+        if fold.h > fold.w { assert(l.body.x + f.lens.cx + f.lens.width * 0.5 < fold.x) }
+        else { assert(l.body.bottom() < fold.y) }
+        for i in 0..3 {
+            let rect = l.hit(i.to_u32())
+            assert(rect.w >= 44.0 && rect.h >= 44.0)
+        }
+    }
+}
+
+test "an impossibly small or invalid viewport never invents tiny targets" {
+    let s = sample()
+    for w in [110.0f32, 0.0, std.f32.NAN, std.f32.INFINITY] {
+        assert(s.prepare(viewport(w)).body.w == 0.0)
+        assert(s.handle(.Down(segments.Point { x: 0.0, y: 0.0 })) is .None && !s.frame().held)
+    }
+}
+
+test "retarget the moving spring without a jump and let it sleep" {
+    let s = sample()
+    let start = s.frame()
+    let a = at_item(s, 0u32)
+    let c = at_item(s, 2u32)
+    let _ = s.handle(.Down(c))
+    let f = s.frame(36.0)
+    assert(f.lens.moving && f.lens.width > start.lens.width && f.lens.cx > a.x && f.lens.cx < c.x)
+    let _ = s.handle(.Up(c))
+    let _ = s.handle(.Down(a))
+    assert(s.frame().lens.cx == f.lens.cx)
+    let _ = s.handle(.Up(a))
+    for _ in 0..80 { let _ = s.frame(16.0) }
+    let end = s.frame()
+    assert(!end.lens.moving && end.lens.cx == a.x && end.gain == start.gain)
+}
+
+test "reduced motion strips the stretch, magnification and release throw" {
+    let s = sample()
+    let l = s.frame()
+    let c = at_item(s, 2u32)
+    let _ = s.handle(.Down(c))
+    let f = s.frame(4.0, true)
+    assert(!f.lens.moving && f.lens.cx == c.x && f.gain == 0.0 && f.lens.width == l.lens.width)
+}
+
+test "the two surfaces use opposite ink across photos and solid fallbacks" {
+    let style = Style {}
+    for luma in [0.0f32, 0.48, 1.0] {
+        for dark in [true, false] {
+            let glass = style.finish(contextmenu.Backdrop { luma, dark }, 0.5)
+            assert(glass.track.dark_ink != glass.thumb.dark_ink && glass.thumb.refraction > glass.track.refraction)
+            let solid = style.finish(contextmenu.Backdrop { luma, dark, opaque: true }, 1.0)
+            assert(solid.thumb.amount == 1.0 && solid.track.amount == 1.0 && solid.thumb.dark_ink == dark)
+            assert(solid.track.blur == 0.0 && solid.thumb.refraction == 0.0)
+        }
+    }
+}
+
+test "the exported literal matches the resolved Prism inputs" {
+    let s = Style { padding: 44.0, tint: std.f32.NAN, blur: 0.0, elasticity: 0.001, response: 2000.0 }.resolved()
+    assert(s.prism().padding == 10.0 && s.prism().response == 650.0)
+    assert(s.literal() == "clearsegs.Style {\n    width: 0.0, padding: 10.0,\n    blur: 0.0, tint: 0.08, refraction: 0.94,\n    elasticity: 0.001, response: 650.0,\n}")
+}

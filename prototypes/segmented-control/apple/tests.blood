@@ -1,0 +1,173 @@
+namespace prism_clear
+
+priv fn drag(phase: bloodkit.CanvasDragPhase, x: f32, y: f32 = 0.5) -> bloodkit.UiCanvasDragEv {
+    bloodkit.UiCanvasDragEv { id: "treatment-0", phase, raw_x: x, raw_y: y,
+        x: std.num.clamp(x, 0.0, 1.0), y: std.num.clamp(y, 0.0, 1.0) }
+}
+
+priv fn event(mut w: Win, move inputs: bloodkit.UiFrameInputs) {
+    let d = Data { print: "/tmp/Headlands.jpg" }
+    let app = bloodkit.App.new<Msg>(inputs.clone())
+    draw(mut d, mut w, mut app)
+    let fx = bloodkit.Effects.new<Msg>()
+    for msg in move app.emitted { on(mut d, mut w, move msg, mut fx) }
+    inputs.consumed = true
+    let replay = bloodkit.App.new<Msg>(move inputs)
+    draw(mut d, mut w, mut replay)
+    assert(replay.emitted.len() == 0u64)
+    let canvas = replay.plan.destinations[0].root_page.form_sections[0].controls[0]
+    let frame = canvas.prisms[0].frame
+    assert(canvas.prisms.len() == 1u64 && frame.choice == (w.control.choice() ?? 0u32))
+    assert(canvas.canvas_cmds[0].treatment == frame.preview)
+    if w.settings { assert(canvas.regions.len() == 0u64); return }
+    assert(canvas.regions.len() == 3u64)
+    for i in 0..3u64 {
+        let target = canvas.regions[i]
+        assert(target.segment && target.drags && target.w >= 44.0 && target.h >= 44.0)
+        assert(target.label == w.control.items()[i].accessible())
+        assert(target.chosen == (i.to_u32() == frame.choice))
+        assert(target.locked == !w.control.enabled(i.to_u32()))
+    }
+}
+
+priv fn send_drag(mut w: Win, platform: u32, move d: bloodkit.UiCanvasDragEv) {
+    let input = bloodkit.UiFrameInputs.empty()
+    input.platform = platform
+    input.canvas_drags.push(move d)
+    event(mut w, move input)
+}
+
+test "AppKit and UIKit retain the original gesture beyond the initial accessibility target" {
+    for platform in [bloodkit.PLATFORM_MACOS, bloodkit.PLATFORM_IOS] {
+        let w = Win {}
+        send_drag(mut w, platform, drag(.Began, 0.5))
+        assert(w.control.preview() == .Some(0u32) && w.control.choice() == .Some(1u32))
+        send_drag(mut w, platform, drag(.Changed, 2.45))
+        assert(w.control.preview() == .Some(2u32) && w.control.choice() == .Some(1u32))
+        send_drag(mut w, platform, drag(.Ended, 2.45))
+        assert(w.control.choice() == .Some(2u32) && w.control.revision == 1u64)
+        send_drag(mut w, platform, drag(.Began, 0.45))
+        send_drag(mut w, platform, drag(.Cancelled, 0.4))
+        assert(w.control.preview() == .Some(2u32) && w.control.revision == 1u64)
+    }
+}
+
+test "one poll keeps drag order when switching which region owns the touch" {
+    let w = Win {}
+    let input = bloodkit.UiFrameInputs.empty()
+    let start = drag(.Began, 0.5)
+    start.id = "treatment-2"
+    let end = drag(.Ended, 0.5)
+    end.id = "treatment-2"
+    input.canvas_drags.push(move start)
+    input.canvas_drags.push(move end)
+    input.canvas_drags.push(drag(.Began, 0.5))
+    input.canvas_drags.push(drag(.Ended, 0.5))
+    event(mut w, move input)
+    assert(w.control.choice() == .Some(0u32) && w.control.revision == 2u64)
+}
+
+test "VoiceOver activation selects enabled items and leaves unavailable ones alone" {
+    let w = Win {}
+    w.demo.disabled = true
+    w.control.mode = .Icons
+    for i in [1u32, 2u32] {
+        let input = bloodkit.UiFrameInputs.empty()
+        input.platform = bloodkit.PLATFORM_IOS
+        input.clicked_id = "treatment-${i}"
+        event(mut w, move input)
+        assert(w.control.choice() == .Some(if i == 1u32 { 0u32 } else { 2u32 }))
+    }
+    assert(w.control.revision == 1u64)
+}
+
+test "hardware keys select once and respect RTL and disabled items" {
+    let w = Win {}
+    w.demo.disabled = true
+    for code in [119u32, 115u32, 123u32, 126u32, 125u32, 124u32] {
+        let input = bloodkit.UiFrameInputs.empty()
+        input.is_rtl = true
+        input.shortcut_key = bloodkit.keycode_to_str(code)
+        event(mut w, move input)
+        assert(w.control.choice() == .Some(if code == 119u32 || code == 123u32 || code == 125u32 { 2u32 } else { 0u32 }))
+    }
+    assert(w.control.revision == 6u64)
+}
+
+test "a sheet cancels tracking, hides the underlying targets and will not accept shortcuts" {
+    let w = Win {}
+    send_drag(mut w, bloodkit.PLATFORM_MACOS, drag(.Began, 0.5))
+    let fx = bloodkit.Effects.new<Msg>()
+    let data = Data {}
+    on(mut data, mut w, .Settings, mut fx)
+    let input = bloodkit.UiFrameInputs.empty()
+    input.shortcut_key = "end"
+    event(mut w, move input)
+    assert(w.control.choice() == w.control.preview() && w.control.choice() == .Some(1u32))
+    on(mut data, mut w, .Close, mut fx)
+    w.demo.badge = false
+    event(mut w, bloodkit.UiFrameInputs.empty())
+    assert(w.control.items()[1].count == 0u32)
+}
+
+test "open Duo avoids a horizontal or vertical crease in canvas coordinates at large type" {
+    for wide in [true, false] {
+        let w = Win {}
+        let input = bloodkit.UiFrameInputs.empty()
+        input.platform = bloodkit.PLATFORM_IOS
+        input.unfolded = true
+        input.dynamic_type_scale = 3.1
+        input.reduce_motion = true
+        let app = bloodkit.App.new<Msg>(move input)
+        let env = app.prism_environment()
+        env.screen = if wide { bloodkit.Point.new(912.0, 688.0) } else { bloodkit.Point.new(688.0, 912.0) }
+        env.origin = bloodkit.Point.new(24.0, 68.0)
+        let frame = w.present(env, env.screen.x - 48.0, env.screen.y - 92.0, 1.0)
+        let b = frame.layout.body
+        assert(frame.gain == 0.0 && b.w > 132.0)
+        if wide { assert(b.right() + env.origin.x < 450.0) }
+        else { assert(b.bottom() + env.origin.y < 450.0) }
+    }
+}
+
+test "maximum Dynamic Type never shrinks a fitted label on the folded display" {
+    let w = Win {}
+    let env = bloodkit.App.new<Msg>(bloodkit.UiFrameInputs.empty()).prism_environment()
+    env.touch = true
+    let normal = w.present(env, 382.0, 620.0, 1.0)
+    env.scale = 3.15
+    let large = w.present(env, 382.0, 620.0, 2.0)
+    assert(large.layout.font > normal.layout.font && large.layout.rail.stacked)
+    assert(large.layout.font >= 23.0 && large.layout.hit(1u32).w >= 44.0)
+    let _ = w.present(env, 600.0, 382.0, 3.0)
+    assert(w.widest.misses == 2u64 && w.widest.hits == 1u64)
+}
+
+test "all three toolbar modes keep keyboard selection and the visual treatment in sync" {
+    let w = Win {}
+    for i in [18u32, 19u32, 20u32] {
+        let input = bloodkit.UiFrameInputs.empty()
+        input.shortcut_key = bloodkit.keycode_to_str(i)
+        event(mut w, move input)
+        assert(w.control.mode == clearsegs.format(i - 18u32) && w.control.choice() == .Some(1u32))
+    }
+}
+
+test "Cancel restores both the live style and the selection displaced by disabling Edits" {
+    let w = Win {}
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    for confirm in [false, true] {
+        on(mut data, mut w, .Settings, mut fx)
+        w.demo.disabled = true
+        w.control.style.blur = 9.0
+        w.appearance = 2u64
+        event(mut w, bloodkit.UiFrameInputs.empty())
+        assert(w.control.choice() == .Some(0u32))
+        on(mut data, mut w, if confirm { .Close } else { .Discard }, mut fx)
+        event(mut w, bloodkit.UiFrameInputs.empty())
+        assert(w.demo.disabled == confirm && !w.settings)
+        if confirm { assert(w.control.style.blur == 9.0 && w.control.choice() == .Some(0u32)) }
+        else { assert(w.control.style == clearsegs.Style {} && w.control.choice() == .Some(1u32) && w.appearance == 0u64) }
+    }
+}
