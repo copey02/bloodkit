@@ -1,0 +1,154 @@
+namespace bloodkit
+
+@derive(Copy, Eq)
+pub enum MenuInput {
+    Pointer(contextmenu.Phase, contextmenu.Point), Pick(bool, i32), Key(u32, u32), Trigger, Blur,
+}
+
+@derive(Eq)
+pub struct GlassPanel {
+    pub frame: contextmenu.Frame
+    pub style: contextmenu.Style
+    pub trigger: contextmenu.Box
+    pub title: str
+    pub appearance: u64 = 0u64
+    pub undo: bool = false
+    pub blocked: bool = false
+}
+
+/// Attach to the already measured canvas. The underlying page cannot
+/// activate a row as well when a press dismisses or selects from the menu.
+fn ui_menu_event(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, ctx: RenderContext, ev: Event) -> bool {
+    if ev.kind == 0x464F4C44u32 {
+        rt.unfolded = ev.a != 0u32
+        inp.unfolded = rt.unfolded
+        rt.menu_capture = false
+        return true
+    }
+    if ev.kind == EV_FOCUS_CHANGED && ev.a == 0u32 {
+        rt.menu_capture = false
+        inp.menu_events.push(.Blur)
+        return false
+    }
+    let b = rt.menu_area
+    if ev.kind == EV_KEY_DOWN && b.w > 0.0 && !ctx_is_text_focused(ctx) {
+        if (ev.mods & (MOD_CMD | MOD_CTRL | MOD_ALT)) == 0u32 {
+            // Holding a selection key must never reopen the menu, repeat an
+            // action, or dismiss a second level. Arrows can freely repeat.
+            if ev.b != 0u32 && (ev.a == 3u32 || ev.a == 36u32 || ev.a == 49u32 ||
+                ev.a == 53u32 || ev.a == 76u32) { return true }
+            inp.menu_events.push(.Key(ev.a, ev.mods))
+            return ev.a != 48u32
+        }
+    }
+    if b.w < 1.0 || b.h < 1.0 || (ev.d != 0u32 && ev.d.to_u64() != ctx.handle) { return false }
+    let pt = contextmenu.Point { x: if ctx_is_rtl(ctx) { b.x + b.w - ev.x } else { ev.x - b.x }, y: ev.y - b.y }
+    let inside = pt.x >= 0.0 && pt.x < b.w && pt.y >= 0.0 && pt.y < b.h
+    let cancel = ev.kind == EV_MOUSE_EXITED || ev.kind == EV_TOUCH_CANCELLED ||
+        (ev.kind == EV_TOUCH_BEGAN && ev.c == 0u32)
+    if cancel {
+        if rt.menu_capture { inp.menu_events.push(.Pointer(.Cancel, pt)) }
+        else { inp.menu_events.push(.Pointer(.Hover, contextmenu.Point { x: -1.0, y: -1.0 })) }
+        rt.menu_capture = false
+        return false
+    }
+    if ev.kind == EV_MOUSE_MOVE {
+        inp.menu_events.push(.Pointer(.Hover, pt))
+        return inside
+    }
+    if ev.kind == EV_MOUSE_DOWN || ev.kind == EV_RIGHT_MOUSE_DOWN {
+        if !inside { return false }
+        rt.menu_capture = true
+        let phase: contextmenu.Phase = if ev.kind == EV_RIGHT_MOUSE_DOWN { .Context }
+            else if ctx.is_ios_platform { .Hold } else { .Down }
+        inp.menu_events.push(.Pointer(phase, pt))
+        return true
+    }
+    if !rt.menu_capture { return false }
+    if ev.kind == EV_MOUSE_DRAGGED { inp.menu_events.push(.Pointer(.Move, pt)); return true }
+    if ev.kind == EV_MOUSE_UP || ev.kind == EV_RIGHT_MOUSE_UP {
+        rt.menu_capture = false
+        inp.menu_events.push(.Pointer(.Up, pt))
+        return true
+    }
+    false
+}
+
+/// Snapshot the shell values before entering the measured canvas callback.
+@derive(Copy)
+pub struct MenuEnvironment {
+    pub touch: bool
+    pub reduced: bool
+    pub rtl: bool
+    pub hidden: bool
+    pub scale: f32
+    pub unfolded: bool
+    pub screen: Point
+    pub origin: Point
+}
+
+pub fn App.menu_environment<Msg>(app: App<Msg>) -> MenuEnvironment {
+    MenuEnvironment { touch: app.is_ios(), reduced: app.inputs.reduce_motion,
+        rtl: app.inputs.is_rtl, hidden: app.inputs.in_background, unfolded: app.inputs.unfolded,
+        scale: if app.is_ios() { ios_clamped_dt_scale(app.inputs.dynamic_type_scale) } else { 1.0 },
+        screen: Point.new(app.inputs.viewport_w, app.inputs.viewport_h), origin: app.inputs.menu_origin }
+}
+
+/// A Duo opens into two adjoining display halves. Reserve the crease
+/// in screen points before subtracting the shell's safe-area offsets.
+pub fn MenuEnvironment.view(env: MenuEnvironment, width: f32, height: f32) -> contextmenu.View {
+    let v = contextmenu.View { width, height, touch: env.touch, scale: env.scale }
+    if !env.unfolded { return v }
+    if env.screen.x >= env.screen.y {
+        let center = env.screen.x * 0.5 - env.origin.x
+        v.hinge = contextmenu.Box { x: (if env.rtl { width - center } else { center }) - 6.0, w: 12.0, h: height }
+    } else {
+        v.hinge = contextmenu.Box { y: env.screen.y * 0.5 - env.origin.y - 6.0, w: width, h: 12.0 }
+    }
+    v
+}
+
+/// Drain gestures once even if the shell measures the page again.
+pub fn App.take_menu_events<Msg>(mut app: App<Msg>) -> Vec<MenuInput> {
+    std.mem.take(mut app.inputs.menu_events)
+}
+
+pub fn menu_button(v: contextmenu.View) -> contextmenu.Box {
+    let b = v.lane(contextmenu.Point { x: v.width, y: v.height })
+    let w = std.num.min(214.0f32, b.w)
+    contextmenu.Box { x: b.x + (b.w - w) * 0.5, y: b.bottom() - 48.0, w, h: 44.0 }
+}
+
+fn CanvasScope.menu_targets<Msg>(mut cv: CanvasScope<Msg>, id: str, p: contextmenu.Panel, child: bool,
+    emit: (MenuInput) -> Msg from { emit }) {
+    let b = p.body
+    if b.w < 1.0 { return }
+    for r in p.rows.view_of() {
+        let item = r.item
+        if item.disabled { continue }
+        let label = item.label.clone()
+        if r.index == contextmenu.BACK { label = "Back from ${item.label}" }
+        if item.checked { label.push(", selected") }
+        if item.child != "" { label.push(", submenu") }
+        if item.destructive { label.push(", destructive") }
+        cv.tap_region("${id}-${p.page}-${r.index}", b.x + 4.0, b.y + r.y, b.w - 8.0, r.h, label, emit(.Pick(child, r.index)))
+    }
+}
+
+/// Hits stay at their settled positions throughout the optical animation.
+pub fn CanvasScope.context_menu<Msg>(mut cv: CanvasScope<Msg>, id: str, move panel: GlassPanel,
+    emit: (MenuInput) -> Msg from { emit }) {
+    if !panel.blocked {
+        if panel.frame.opened {
+            cv.tap_region("${id}-dismiss", 0.0, 0.0, cv.width, cv.height, "", emit(.Blur))
+            cv.regions[cv.regions.len() - 1u64].panel_backdrop = true
+            cv.menu_targets(id, panel.frame.layout.main, false) { e => emit(e) }
+            cv.menu_targets(id, panel.frame.layout.sub, true) { e => emit(e) }
+        } else {
+            let b = panel.trigger
+            cv.tap_region("${id}-show", b.x, b.y, b.w, b.h,
+                if panel.undo { "Undo move to Trash" } else { "Show photo actions" }, emit(.Trigger))
+        }
+    }
+    cv.panels.push(move panel)
+}

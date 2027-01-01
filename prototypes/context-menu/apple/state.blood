@@ -1,0 +1,216 @@
+namespace folio
+
+pub struct Data { pub print: str = "" }
+
+pub struct Win {
+    pub menu: contextmenu.Menu = contextmenu.Menu {}
+    pub photo: photomenu.Photo = photomenu.Photo {}
+    pub path: str = ""
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub style: contextmenu.Style = contextmenu.Style {}
+    pub finish: u64 = 0u64
+    pub appearance: u64 = 0u64
+    pub playback: u64 = 0u64
+    pub accent: bloodkit.Color = bloodkit.Color.hex(0x006AE3u32, 1.0)
+    pub time: f64 = -1.0
+    pub scene: str = ""
+    pub notice: str = ""
+    pub settings: bool = false
+    pub initialized: bool = false
+    pub rtl: bool = false
+    pub moving: bool = false
+    pub trigger_down: bool = false
+    pub refresh: bool = true
+}
+
+pub enum Msg {
+    Menu(bloodkit.MenuInput), Key(str), Show(bool), CopyName, ClearNotice, Opened,
+    Settings, Close, Reset, Copy, Choose, Photo, Image(str), Restore,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } { Win { scene: std.sys.Env.var("BK_LOOK_SCENE") ?? "" } }
+
+fn Win.load(mut w: Win) {
+    if !w.refresh { return }
+    let _ = w.menu.set(w.photo.pages())
+    w.refresh = false
+}
+
+priv fn Win.show(mut w: Win, child: bool, keyboard: bool = false) {
+    w.load()
+    let _ = w.menu.center(keyboard)
+    if child && !w.photo.trashed {
+        let p = w.menu.measure(w.view).main
+        let _ = w.menu.pick(p, 1i32, keyboard)
+    }
+}
+
+fn Win.prepare(mut w: Win) {
+    if w.initialized { return }
+    w.initialized = true
+    if w.scene == "settings" { w.settings = true }
+    if w.scene == "regular" { w.finish = 1u64 }
+    if w.scene == "tinted" { w.finish = 2u64 }
+    if w.scene == "dark" { w.appearance = 2u64 }
+    if w.scene == "checked" { w.photo.album = "Postcards" }
+    w.load()
+    if w.scene == "closed" { return }
+    w.show(w.scene == "submenu" || w.scene == "checked")
+    if w.scene == "labels" { w.menu.typeahead("l"); let _ = w.menu.key("forward") }
+    if w.scene == "focused" { let _ = w.menu.key("home") }
+}
+
+fn byte(c: f32) -> u32 { (std.num.clamp(c, 0.0, 1.0) * 255.0).round().to_u32() }
+
+fn Win.material(w: Win) -> contextmenu.Style {
+    let m = contextmenu.Material.at(w.finish.to_u32())
+    let s = if m != w.style.material { w.style.with_material(m) } else { w.style }
+    s.accent = (byte(w.accent.r) << 16) | (byte(w.accent.g) << 8) | byte(w.accent.b)
+    s.resolved()
+}
+
+fn Win.present(mut w: Win, env: bloodkit.MenuEnvironment, width: f32, height: f32, now: f64) -> bloodkit.GlassPanel {
+    let view = env.view(width, height)
+    w.rtl = env.rtl
+    if w.view != view || w.settings {
+        w.menu.reset_input()
+        w.trigger_down = false
+    }
+    w.view = view
+    w.prepare()
+    w.style = w.material()
+    w.menu.style = w.style
+    let dt = if w.time < 0.0 { 0.0f32 } else { ((now - w.time) * 1000.0).to_f32() }
+    let rate = if w.playback == 0u64 { 1.0f32 } else if w.playback == 1u64 { 0.5f32 } else { 0.25f32 }
+    w.time = now
+    let frame = w.menu.frame(view, dt, env.reduced, rate)
+    w.moving = frame.moving
+    let title = if w.photo.trashed { "Undo move to Trash" } else if w.notice != "" { w.notice.clone() } else { w.photo.name.clone() }
+    bloodkit.GlassPanel { frame: move frame, style: w.style, trigger: bloodkit.menu_button(view), title,
+        appearance: w.appearance, undo: w.photo.trashed, blocked: w.settings }
+}
+
+fn Win.trigger(mut w: Win) -> str {
+    if w.photo.trashed { return "restore" }
+    w.show(false)
+    ""
+}
+
+fn Win.key(mut w: Win, key: str) -> str {
+    if key == "1" || key == "2" { w.show(key == "2", true); return "" }
+    if key == "f" && !w.photo.trashed && (!w.menu.opened || (w.menu.depth() == 1u64 && !w.menu.typing())) {
+        w.menu.dismiss()
+        return "favorite"
+    }
+    if !w.menu.opened {
+        if key == "enter" || key == "space" || key == "down" || key == "up" || key == "context" {
+            w.show(false, true)
+            if key == "up" { let _ = w.menu.key("end") }
+        }
+        return ""
+    }
+    if key == "space" && !w.menu.typing() { return w.menu.key("enter") }
+    if key == "left" || key == "right" {
+        return w.menu.key(if (key == "right") != w.rtl { "forward" } else { "back" })
+    }
+    if key.len() == 1u64 || key == "space" {
+        w.menu.typeahead(if key == "space" { " " } else { key })
+        return ""
+    }
+    w.menu.key(key)
+}
+
+fn Win.event(mut w: Win, e: bloodkit.MenuInput) -> str {
+    match e {
+        .Blur => { w.trigger_down = false; w.menu.dismiss(); "" },
+        .Trigger => w.trigger(),
+        .Key(code, mods) => {
+            let key = match code {
+                18u32 => "1", 19u32 => "2", 36u32 | 76u32 => "enter",
+                48u32 => "dismiss", 115u32 => "home", 119u32 => "end", 123u32 => "left",
+                124u32 => "right", 125u32 => "down", 126u32 => "up",
+                109u32 => if (mods & bloodkit.MOD_SHIFT) != 0u32 { "context" } else { "" },
+                _ => bloodkit.keycode_to_str(code),
+            }
+            w.key(key)
+        },
+        .Pick(child, i) => {
+            let l = w.menu.measure(w.view)
+            if child { w.menu.pick(l.sub, i, true) } else { w.menu.pick(l.main, i, true) }
+        },
+        .Pointer(phase, pt) => {
+            let trigger = bloodkit.menu_button(w.view)
+            if phase is .Down || phase is .Hold || phase is .Context {
+                w.trigger_down = !w.menu.opened && trigger.contains(pt) && !(phase is .Context)
+                if w.trigger_down { return "" }
+                w.load()
+            }
+            if w.trigger_down {
+                if phase is .Up {
+                    w.trigger_down = false
+                    if trigger.contains(pt) { return w.trigger() }
+                } else if phase is .Cancel { w.trigger_down = false }
+                return ""
+            }
+            w.menu.point(w.view, phase, pt)
+        },
+    }
+}
+
+fn supported(path: str) -> bool {
+    let lower = path.lower()
+    for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    if !win.moving { win.time = fx.now() }
+    let ran = ""
+    match msg {
+        .Menu(event) => { if !win.settings { ran = win.event(event) } },
+        .Key(key) => ran = win.key(key),
+        .Show(child) => win.show(child),
+        .Opened => fx.haptic(bloodkit.HAPTIC_LEVEL),
+        .ClearNotice => win.notice = "",
+        .Settings => { win.menu.reset_input(); win.settings = true },
+        .Close => win.settings = false,
+        .Reset => {
+            win.style = contextmenu.Style {}.resolved()
+            win.finish = 0u64
+            win.appearance = 0u64
+            win.playback = 0u64
+            win.accent = bloodkit.Color.hex(win.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.material().literal()); fx.announce("Blood style copied") },
+        .CopyName => {
+            if !win.photo.trashed { ran = "copy"; win.menu.dismiss() }
+        },
+        .Choose => fx.open_files("image", "Choose a photo"),
+        .Photo => fx.pick_photo("photo"),
+        .Image(path) => {
+            if supported(path) {
+                win.photo = photomenu.Photo { name: std.path.file_name(path) ?? "Photograph" }
+                win.path = move path
+                win.refresh = true
+                win.show(false)
+            } else { fx.alert("Choose a photograph", "Open an image file to try the glass.") }
+        },
+        .Restore => { win.photo = photomenu.Photo {}; win.path = ""; win.refresh = true; win.show(false) },
+    }
+    if ran != "" {
+        if ran == "copy" { fx.copy_text(win.photo.name) }
+        win.notice = win.photo.perform(ran)
+        win.refresh = true
+        fx.haptic(bloodkit.HAPTIC_LEVEL)
+        fx.announce(win.notice)
+        fx.after("receipt", 1800u32, .ClearNotice)
+    }
+}

@@ -1,0 +1,209 @@
+namespace contextmenu
+
+@derive(Copy, Eq, std.Json)
+pub struct Point { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+pub fn Point.valid(p: Point) -> bool { std.f32.is_finite(p.x) && std.f32.is_finite(p.y) }
+
+@derive(Copy, Eq, std.Json)
+pub struct Box {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn Box.right(b: Box) -> f32 { b.x + b.w }
+pub fn Box.bottom(b: Box) -> f32 { b.y + b.h }
+pub fn Box.contains(b: Box, p: Point) -> bool {
+    p.x >= b.x && p.x < b.right() && p.y >= b.y && p.y < b.bottom()
+}
+
+/// All points are logical, measured from the leading and top safe edges.
+/// The host supplies a nonempty exclusion strip only for a spanning window.
+@derive(Copy, Eq)
+pub struct View {
+    pub width: f32
+    pub height: f32
+    pub scale: f32 = 1.0
+    pub touch: bool = false
+    pub hinge: Box = Box {}
+}
+
+pub fn View.lane(v: View, anchor: Point) -> Box {
+    let w = cap(v.width, 0.0, 0.0, 100000.0)
+    let h = cap(v.height, 0.0, 0.0, 100000.0)
+    let b = Box { w, h }
+    let fold = v.hinge
+    if fold.w > 0.0 && fold.h > 0.0 {
+        if fold.h >= fold.w && fold.x > 0.0 && fold.right() < w {
+            if anchor.x < fold.x + fold.w * 0.5 { b.w = fold.x }
+            else { b.x = fold.right(); b.w = w - b.x }
+        } else if fold.y > 0.0 && fold.bottom() < h {
+            if anchor.y < fold.y + fold.h * 0.5 { b.h = fold.y }
+            else { b.y = fold.bottom(); b.h = h - b.y }
+        }
+    }
+    let pad = std.num.min(9.0f32, std.num.min(b.w, b.h) * 0.06)
+    Box { x: b.x + pad, y: b.y + pad, w: b.w - 2.0 * pad, h: b.h - 2.0 * pad }
+}
+
+pub const BACK: i32 = -2i32
+pub const EARLIER: i32 = -3i32
+pub const MORE: i32 = -4i32
+
+@derive(Eq, std.Json)
+pub struct Row {
+    pub index: i32
+    pub item: Item
+    pub y: f32
+    pub h: f32
+}
+
+@derive(Eq, std.Json)
+pub struct Panel {
+    pub body: Box = Box {}
+    pub rows: Vec<Row> = Vec.new()
+    pub title: str = ""
+    pub page: str = ""
+    pub active: i32 = -1i32
+    pub depth: u32 = 0u32
+    pub start: u32 = 0u32
+    pub count: u32 = 0u32
+    pub radius: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub pill: f32 = -1.0
+    pub highlight: f32 = 0.0
+    pub origin: Point = Point {}
+    pub progress: f32 = 1.0
+    pub flipped: bool = false
+    pub cascade: bool = false
+}
+
+pub fn Panel.hit(p: Panel, pt: Point) -> i32 {
+    if !p.body.contains(pt) { return -1i32 }
+    let y = pt.y - p.body.y
+    for row in p.rows.view_of() {
+        if y >= row.y && y < row.y + row.h && !row.item.disabled { return row.index }
+    }
+    -1i32
+}
+
+pub fn Panel.active_y(p: Panel) -> f32 {
+    for row in p.rows.view_of() { if row.index == p.active { return row.y } }
+    -1.0
+}
+
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub main: Panel = Panel {}
+    pub sub: Panel = Panel {}
+    pub lane: Box = Box {}
+}
+
+priv fn Panel.add(mut p: Panel, i: i32, move item: Item, step: f32, gap: f32) {
+    if item.separate && p.rows.len() > 0u64 { p.body.h = p.body.h + gap }
+    p.rows.push(Row { index: i, item: move item, y: p.body.h, h: step })
+    p.body.h = p.body.h + step
+}
+
+/// Fit short windows without making a long action list unreachable. Reserve
+/// whole rows for paging when it cannot fit, including the compact Back row.
+priv fn Menu.panel(m: Menu, level: u64, v: View, lane: Box, w: f32, back: bool) -> Panel {
+    let path = m.path[level]
+    let page = m.pages[path.page]
+    let style = m.style.resolved()
+    let scale = cap(v.scale, 1.0, 1.0, 1.4)
+    let minimum = if v.touch { 44.0f32 } else { 30.0f32 }
+    let step = std.num.max(minimum, style.row * scale)
+    let edge = std.num.min(6.0f32, lane.h * 0.035)
+    let gap = 9.0f32
+    let n = page.items.len()
+    let total = n + if back { 1u64 } else { 0u64 }
+    let gaps = if back { 1.0f32 } else { 0.0f32 }
+    for i in 1..n { if page.items[i].separate { gaps = gaps + 1.0 } }
+    let room = lane.h - 2.0 * edge
+    let paged = room < minimum * total.to_f32()
+    let start = 0u64
+    let count = n
+    if paged {
+        let reserve = if back { 3u64 } else { 2u64 }
+        let slots = std.num.max(reserve + 1u64, (room / minimum).to_u64())
+        let batch = slots - reserve
+        let target = if path.active >= 0i32 { path.active.to_u64() } else { path.first }
+        start = std.num.min(n - 1u64, target) / batch * batch
+        count = std.num.min(batch, n - start)
+        gaps = 0.0
+        for i in start..(start + count) { if page.items[i].separate && i != start { gaps = gaps + 1.0 } }
+        total = count + if back { 1u64 } else { 0u64 }
+        if start > 0u64 { total = total + 1u64 }
+        if start + count < n { total = total + 1u64 }
+    }
+    let free = std.num.max(0.0f32, room - minimum * total.to_f32())
+    gap = std.num.min(gap, free / std.num.max(1.0f32, gaps))
+    step = std.num.min(step, (room - gap * gaps) / total.to_f32())
+    let p = Panel { depth: level.to_u32(), active: path.active, title: page.title.clone(), page: page.id.clone(),
+        start: start.to_u32(), count: count.to_u32(), scale: std.num.min(scale, step / 34.0),
+        body: Box { w, h: edge } }
+    if back {
+        let label = if page.title == "" { "Back" } else { page.title.clone() }
+        p.add(BACK, Item { id: "", label, symbol: "chevron.backward" }, step, gap)
+    }
+    if start > 0u64 { p.add(EARLIER, Item { id: "", label: "Earlier", symbol: "chevron.up" }, step, gap) }
+    for i in start..(start + count) {
+        let r = page.items[i].clone()
+        if i == start { r.separate = back && !paged }
+        p.add(i.to_i32(), move r, step, gap)
+    }
+    if start + count < n { p.add(MORE, Item { id: "", label: "More", symbol: "chevron.down" }, step, gap) }
+    p.body.h = std.num.min(lane.h, p.body.h + edge)
+    p.radius = std.num.min(style.radius, std.num.min(p.body.w, p.body.h) * 0.5)
+    p
+}
+
+priv fn place(value: f32, lo: f32, hi: f32) -> f32 { std.num.clamp(value, lo, std.num.max(lo, hi)) }
+
+priv fn Panel.position(mut p: Panel, lane: Box, at: Point, centered: bool) {
+    let w = p.body.w
+    let h = p.body.h
+    let x = if centered { lane.x + (lane.w - w) * 0.5 }
+        else if at.x + w + 4.0 <= lane.right() { at.x + 4.0 } else { at.x - w - 4.0 }
+    let y = if centered { lane.y + (lane.h - h) * 0.5 }
+        else if at.y + h + 4.0 <= lane.bottom() { at.y + 4.0 } else { at.y - h - 4.0 }
+    p.body.x = place(x, lane.x, lane.right() - w)
+    p.body.y = place(y, lane.y, lane.bottom() - h)
+    p.origin = if centered { Point { x: w * 0.5, y: h * 0.5 } }
+        else { Point { x: place(at.x - p.body.x, 0.0, w), y: place(at.y - p.body.y, 0.0, h) } }
+}
+
+pub fn Menu.measure(m: Menu, v: View) -> Layout {
+    let lane = v.lane(m.anchor)
+    if m.depth() == 0u64 || lane.w < 1.0 || lane.h < 1.0 { return Layout { lane } }
+    let size = m.style.resolved().width + (cap(v.scale, 1.0, 1.0, 1.4) - 1.0) * 110.0
+    let w = std.num.min(lane.w, size)
+    let top = m.depth() - 1u64
+    let parent = if top == 0u64 { 0u64 } else { top - 1u64 }
+    let p = m.panel(parent, v, lane, w, parent > 0u64)
+    p.position(lane, m.anchor, m.centered)
+    let gap = 7.0f32
+    let after = lane.right() - p.body.right() - gap
+    let before = p.body.x - lane.x - gap
+    let min_w = std.num.min(192.0f32, size)
+    p.cascade = std.num.max(before, after) >= min_w && !v.touch
+    p.flipped = after < min_w && p.cascade
+    if top == 0u64 { return Layout { main: move p, lane } }
+    if !p.cascade {
+        let child = m.panel(top, v, lane, w, true)
+        child.position(lane, m.anchor, m.centered)
+        return Layout { main: move child, lane }
+    }
+    let flip = after < min_w
+    let width = std.num.min(size - 12.0, if flip { before } else { after })
+    let s = m.panel(top, v, lane, width, false)
+    p.flipped = flip
+    s.body.x = if flip { p.body.x - width - gap } else { p.body.right() + gap }
+    let y = p.body.y + std.num.max(0.0f32, p.active_y())
+    s.body.y = place(y - 6.0, lane.y, lane.bottom() - s.body.h)
+    s.origin = Point { x: if flip { width } else { 0.0 }, y: place(y + 20.0 - s.body.y, 0.0, s.body.h) }
+    Layout { main: move p, sub: move s, lane }
+}
