@@ -1,0 +1,127 @@
+priv fn deck_line(mut ctx: RenderContext, text: str, x: f32, y: f32, width: f32,
+    size: f32, weight: u32, ink: Color, centered: bool = true) needs { BkHost } {
+    if width <= 0.0 || text == "" { return }
+    let m = ctx_measure_text(mut ctx, text, size, weight, false)
+    let left = if centered { x - std.num.min(m.w, width) * 0.5 } else { x }
+    let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, text, left, y - m.h * 0.5,
+        width, size, weight, false, ink, VIBRANCY_NONE)
+}
+
+priv fn deck_bounds(cr: Rect, b: contextmenu.Box) -> Rect { Rect.new(cr.x + b.x, cr.y + b.y, b.w, b.h) }
+
+priv fn deck_play(mut ctx: RenderContext, r: Rect, morph: f32, ink: Color) {
+    let quad = Rect.new(rect_center_x(r) - 14.0, rect_center_y(r) - 14.0, 28.0, 28.0)
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, quad), clip_rect: ctx_clip_px(ctx),
+        fill_color: color_to_vec4(ink), fill_color_bottom: no_grad(), border_color: Vec4.zero(),
+        params0: Vec4 { x: 0.0, y: 0.0, z: 11.0, w: 1.0 },
+        params1: Vec4 { x: morph, y: 0.0, z: 0.0, w: ctx.scale },
+        params2: Vec4.zero(), params3: Vec4.zero(), params4: Vec4.zero(), xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
+}
+
+priv fn deck_pill(mut ctx: RenderContext, x: f32, cy: f32, w: f32, h: f32, color: Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(x, cy - h * 0.5, w, h),
+        color, std.num.min(w, h) * 0.5, 0.0, Color.clear())
+}
+
+priv fn deck_timeline(mut ctx: RenderContext, cr: Rect, f: transport.Frame, accent: Color) needs { BkHost } {
+    let l = f.layout
+    let wave = deck_bounds(cr, l.wave)
+    let cy = rect_center_y(wave)
+    let label = l.time_width
+    let font = std.num.min(13.0 * l.scale, label / (f.duration.len().to_f32() * 0.62 + 0.42))
+    deck_line(mut ctx, f.elapsed, wave.x - label * 0.55, cy, label - 2.0, font, 575u32, Color.white(1.0))
+    deck_line(mut ctx, f.duration, wave.x + wave.w + label * 0.55, cy, label - 2.0, font, 575u32, Color.white(0.74))
+    let count = f.heights.len()
+    for i in 0..count {
+        let ratio = (i.to_f32() + 0.5) / count.to_f32()
+        let x = wave.x + ratio * wave.w
+        let w = std.num.min(2.5f32, wave.w * 0.61 / count.to_f32())
+        deck_pill(mut ctx, x - w * 0.5, cy, w, f.heights[i], Color.white(if ratio < f.fraction { 1.0 } else { 0.40 }))
+    }
+    let x = wave.x + wave.w * f.fraction
+    let h = 34.0 + 8.0 * f.lift
+    let r = Rect.new(x - 1.75, cy - h * 0.5, 3.5, h)
+    ctx_add_shadow(mut ctx, LAYER_GLASS_CHROME, r, 1.75, 4.0, 0.0, color_with_alpha(accent, 0.85), false)
+    deck_pill(mut ctx, r.x, cy, r.w, h, accent)
+}
+
+priv fn deck_header(mut ctx: RenderContext, cr: Rect, f: transport.Frame, glass: transport.Finish) needs { BkHost } {
+    let l = f.layout
+    let white = Color.white(1.0)
+    if f.scrubbing {
+        let b = deck_bounds(cr, f.tip)
+        ui_deck_surface(mut ctx, b, glass.plate, 23.0, 0.4)
+        deck_line(mut ctx, f.elapsed, rect_center_x(b), rect_center_y(b) - 9.0, b.w - 22.0, 18.0, 680u32, white)
+        deck_line(mut ctx, if f.chapter == "" { f.title } else { f.chapter }, rect_center_x(b),
+            rect_center_y(b) + 11.0, b.w - 22.0, 12.0, 550u32, Color.white(0.82))
+        return
+    }
+    let s = deck_bounds(cr, l.sources)
+    let info = deck_bounds(cr, l.info)
+    let byline = if s.w > 0.0 { "${f.artist}  ·  ${f.source}" } else { f.artist.clone() }
+    deck_line(mut ctx, f.title, info.x, rect_center_y(info) - 10.0 * l.scale, info.w,
+        std.num.min(26.0 * l.scale, info.h * 0.55), 660u32, white, false)
+    deck_line(mut ctx, byline, info.x, rect_center_y(info) + 14.0 * l.scale, info.w,
+        std.num.min(15.0 * l.scale, info.h * 0.34), 490u32, Color.white(0.80), false)
+    if s.w > 0.0 {
+        ui_deck_surface(mut ctx, Rect.new(s.x, s.y + 3.0, s.w, 38.0), glass.plate, 19.0, 0.0)
+        let w = s.w * 0.5 - 3.0
+        ui_deck_surface(mut ctx, Rect.new(s.x + 3.0 + w * f.slide, s.y + 6.0, w, 32.0), glass.button, 16.0, 0.23)
+        let active = if glass.button.dark_ink { Color.black(1.0) } else { white }
+        let dim = Color.white(0.74)
+        deck_line(mut ctx, "A", s.x + s.w * 0.25, rect_center_y(s), 40.0, 14.0, 660u32, if f.alternate { dim } else { active })
+        deck_line(mut ctx, "B", s.x + s.w * 0.75, rect_center_y(s), 40.0, 14.0, 660u32, if f.alternate { active } else { dim })
+    }
+}
+
+priv fn deck_sound(mut ctx: RenderContext, cr: Rect, f: transport.Frame, g: contextmenu.Glass) needs { BkHost } {
+    let a = deck_bounds(cr, f.layout.gain)
+    let b = deck_bounds(cr, f.layout.volume)
+    if a.w > 1.0 {
+        ui_deck_surface(mut ctx, Rect.new(a.x - 4.0, a.y + 2.0, a.w + 46.0, 40.0), g, 20.0, 0.0)
+        if a.w > 12.0 {
+            let w = a.w - 12.0
+            let cy = rect_center_y(a)
+            deck_pill(mut ctx, a.x + 6.0, cy, w, 4.0, Color.white(0.32))
+            deck_pill(mut ctx, a.x + 6.0, cy, w * f.volume, 4.0, Color.white(1.0))
+            deck_pill(mut ctx, a.x + w * f.volume, cy, 12.0, 12.0, Color.white(1.0))
+        }
+    }
+    let speaker = if f.volume == 0.0 { "speaker.slash.fill" } else if f.volume > 0.62 { "speaker.wave.3.fill" }
+        else if f.volume > 0.23 { "speaker.wave.2.fill" } else { "speaker.wave.1.fill" }
+    ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, speaker, rect_center_x(b), rect_center_y(b),
+        17.0, 520u32, Color.white(1.0), VIBRANCY_NONE)
+}
+
+priv fn ui_draw_transport(mut rt: UiWindowRuntime, mut ctx: RenderContext, cr: Rect, part: TransportBar) needs { BkHost } {
+    rt.deck_area = ctx_dir_rect(ctx, cr)
+    let f = part.frame
+    let l = f.layout
+    if l.bar.w <= 0.0 { return }
+    if f.moving { rt.motion.moves = true }
+    let opaque = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let glass = part.style.finish(opaque)
+    ctx_push_decorative(mut ctx)
+    let bar = deck_bounds(cr, l.bar)
+    ui_deck_surface(mut ctx, bar, glass.plate, if l.compact { 37.0 } else { bar.h * 0.5 }, 0.0)
+    let b = deck_bounds(cr, l.play)
+    let press = 4.0 * f.morph * (1.0 - f.morph)
+    let inset = 2.0 + 1.7 * press
+    let d = b.w - inset * 2.0
+    ui_deck_surface(mut ctx, Rect.new(b.x + inset, b.y + inset, d, d), glass.button, d * 0.5, 0.27 + 0.45 * press)
+    deck_play(mut ctx, b, f.morph, if glass.button.dark_ink { Color.black(1.0) } else { Color.white(1.0) })
+    let back = deck_bounds(cr, l.back)
+    let next = deck_bounds(cr, l.forward)
+    ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, "gobackward.10", rect_center_x(back), rect_center_y(back),
+        21.0, 540u32, Color.white(1.0), VIBRANCY_NONE)
+    ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, "goforward.10", rect_center_x(next), rect_center_y(next),
+        21.0, 540u32, Color.white(1.0), VIBRANCY_NONE)
+    deck_timeline(mut ctx, cr, f, Color.hex(part.style.accent, 1.0))
+    deck_sound(mut ctx, cr, f, glass.plate)
+    deck_header(mut ctx, cr, f, glass)
+    ctx_pop_decorative(mut ctx)
+}

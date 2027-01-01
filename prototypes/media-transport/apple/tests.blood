@@ -1,0 +1,224 @@
+namespace cadence
+
+test "the same recording used by the web player is bundled with Cadence" {
+    let w = Win {}
+    assert(w.control.track.duration == 96.0 && w.control.track.peaks.len() == 576u64)
+    assert(w.control.track.alternate.len() == 576u64 && w.control.track.chapters.len() == 5u64)
+}
+
+priv fn send(mut w: Win, move msg: Msg) needs { bloodkit.BkHost } {
+    let d = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut d, mut w, move msg, mut fx)
+}
+
+priv fn poll(mut w: Win, move inp: bloodkit.UiFrameInputs) needs { bloodkit.BkHost } {
+    let d = Data { landscape: "Pacific.jpg", portrait: "Overlook.jpg" }
+    inp.reduce_motion = true
+    let app = bloodkit.App.new<Msg>(inp.clone())
+    draw(mut d, mut w, mut app)
+    for msg in move app.emitted { send(mut w, move msg) }
+    for item in move app.emitted_once { send(mut w, move item.msg) }
+    inp.consumed = true
+    let again = bloodkit.App.new<Msg>(move inp)
+    draw(mut d, mut w, mut again)
+    assert(again.emitted.len() == 0u64 && again.emitted_once.len() == 0u64)
+    let cv = again.plan.destinations[0].root_page.form_sections[0].controls[0]
+    assert(cv.transports.len() == 1u64)
+    assert(cv.canvas_cmds[0].tint == .Custom(bloodkit.Color.hex(0x0B1018u32, 1.0)))
+    if w.settings { assert(cv.regions.len() == 0u64); return }
+    let f = cv.transports[0].frame
+    assert(f.alternate == w.control.playback().source_b && cv.regions.len() == f.targets.len())
+    for i in 0..cv.regions.len() {
+        let r = cv.regions[i]
+        let t = f.targets[i]
+        assert(r.label == t.label && r.w >= 44.0 && r.h >= 44.0)
+        assert(r.drags == (t.id == "time" || t.id == "gain"))
+        assert(r.mix == (t.id == "a" || t.id == "b") && r.chosen == t.selected)
+    }
+}
+
+priv fn tap(mut w: Win, id: str, platform: u32 = bloodkit.PLATFORM_MACOS) needs { bloodkit.BkHost } {
+    let inp = bloodkit.UiFrameInputs.empty()
+    inp.platform = platform
+    inp.clicked_id = "deck-${id}"
+    poll(mut w, move inp)
+}
+
+priv fn key(mut w: Win, code: u32) needs { bloodkit.BkHost } {
+    let inp = bloodkit.UiFrameInputs.empty()
+    inp.shortcut_key = bloodkit.keycode_to_str(code)
+    poll(mut w, move inp)
+}
+
+priv fn drag(id: str, phase: bloodkit.CanvasDragPhase, x: f32) -> bloodkit.UiCanvasDragEv {
+    bloodkit.UiCanvasDragEv { id: "deck-${id}", phase, raw_x: x, raw_y: 0.5,
+        x: std.num.clamp(x, 0.0, 1.0), y: 0.5 }
+}
+
+priv fn motion(mut w: Win, id: str, phase: bloodkit.CanvasDragPhase, x: f32) needs { bloodkit.BkHost } {
+    let inp = bloodkit.UiFrameInputs.empty()
+    inp.canvas_drags.push(drag(id, phase, x))
+    poll(mut w, move inp)
+}
+
+test "AppKit and UIKit expose one selection and consume each button press once" {
+    provide { bloodkit.BkHost } {
+        for platform in [bloodkit.PLATFORM_MACOS, bloodkit.PLATFORM_IOS] {
+            let w = Win {}
+            tap(mut w, "play", platform)
+            tap(mut w, "b", platform)
+            assert(w.sent.playing && w.sent.source_b && w.sent.time == 32.0 && w.sent.seek == 1u64)
+            tap(mut w, "forward", platform)
+            assert(w.sent.time == 42.0)
+            tap(mut w, "back", platform)
+            tap(mut w, "play", platform)
+            assert(w.sent.time == 32.0 && !w.sent.playing)
+        }
+    }
+}
+
+test "keyboard controls operate through the platform shortcut table" {
+    provide { bloodkit.BkHost } {
+        let w = Win {}
+        key(mut w, 49u32)
+        assert(w.sent.playing)
+        key(mut w, 124u32)
+        assert(w.sent.time == 37.0)
+        key(mut w, 123u32)
+        key(mut w, 11u32)
+        assert(w.sent.time == 32.0 && w.sent.source_b)
+        key(mut w, 0u32)
+        assert(!w.sent.source_b)
+        key(mut w, 46u32)
+        assert(w.sent.volume == 0.0)
+        key(mut w, 126u32)
+        assert(w.sent.volume == 0.05)
+        key(mut w, 125u32)
+        assert(w.sent.volume == 0.0)
+        key(mut w, 119u32)
+        assert(!w.sent.playing && w.sent.time == 96.0)
+        key(mut w, 115u32)
+        assert(w.sent.time == 0.0)
+    }
+}
+
+test "preview suspends output and release sends just one seek across a batch of drags" {
+    provide { bloodkit.BkHost } {
+        let w = Win {}
+        tap(mut w, "play")
+        motion(mut w, "time", .Began, 0.5)
+        assert(w.control.scrubbing() && !w.sent.playing && w.sent.time == 32.0)
+        let input = bloodkit.UiFrameInputs.empty()
+        input.canvas_drags.push(drag("time", .Changed, 1.2))
+        input.canvas_drags.push(drag("time", .Changed, -0.3))
+        input.canvas_drags.push(drag("time", .Ended, 0.75))
+        poll(mut w, move input)
+        assert(w.sent.time == 72.0 && w.sent.seek == 1u64 && w.sent.playing)
+    }
+}
+
+test "a cancelled volume preview rolls back without repositioning the audio" {
+    provide { bloodkit.BkHost } {
+        let w = Win {}
+        key(mut w, 9u32)
+        motion(mut w, "gain", .Began, 0.2)
+        assert(w.control.adjusting() && w.sent.volume == 0.2)
+        motion(mut w, "gain", .Cancelled, 0.2)
+        assert(w.sent.volume == 0.65 && w.sent.seek == 0u64)
+        motion(mut w, "gain", .Began, 0.4)
+        motion(mut w, "gain", .Ended, -1.0)
+        assert(w.sent.volume == 0.0 && !w.control.adjusting())
+        key(mut w, 53u32)
+        assert(!w.control.expanded)
+    }
+}
+
+test "resizing a window during a scrub cancels the original coordinate system" {
+    provide { bloodkit.BkHost } {
+        let w = Win {}
+        tap(mut w, "play")
+        motion(mut w, "time", .Began, 0.8)
+        let inp = bloodkit.UiFrameInputs.empty()
+        inp.viewport_w = 402.0
+        inp.canvas_drags.push(drag("time", .Ended, 0.8))
+        poll(mut w, move inp)
+        assert(!w.control.scrubbing() && w.sent.playing && w.sent.time == 32.0)
+        motion(mut w, "time", .Ended, 0.8)
+        assert(w.sent.seek == 0u64)
+    }
+}
+
+test "style sheet blocks the controls and cancel restores the saved values" {
+    provide { bloodkit.BkHost } {
+        let w = Win {}
+        motion(mut w, "time", .Began, 0.3)
+        send(mut w, .Settings)
+        assert(!w.control.scrubbing() && w.settings)
+        w.control.style.width = 400.0
+        key(mut w, 119u32)
+        tap(mut w, "play")
+        assert(!w.sent.playing && w.sent.time == 32.0)
+        send(mut w, .Discard)
+        assert(w.control.style == transport.Style {} && !w.settings)
+    }
+}
+
+test "suspension never resumes a cancelled scrub in the background" {
+    provide { bloodkit.BkHost } {
+        let w = Win {}
+        tap(mut w, "play")
+        motion(mut w, "time", .Began, 0.9)
+        send(mut w, .Suspend)
+        motion(mut w, "time", .Ended, 0.9)
+        assert(w.audio == 0u32 && !w.sent.playing && !w.control.scrubbing() && w.sent.time == 32.0)
+    }
+}
+
+test "a muted retry keeps the source and position and remembers the audible gain" {
+    provide { bloodkit.BkHost } {
+        let w = Win {}
+        tap(mut w, "b")
+        tap(mut w, "forward")
+        send(mut w, .PlayMuted)
+        assert(w.sent.playing && w.sent.volume == 0.0 && w.sent.source_b && w.sent.time == 42.0)
+        key(mut w, 46u32)
+        assert(w.sent.volume == 0.65 && w.sent.playing && w.sent.time == 42.0)
+    }
+}
+
+test "open Duo moves the transport off both hinge axes in local canvas coordinates" {
+    for wide in [false, true] {
+        let w = Win {}
+        let inp = bloodkit.UiFrameInputs.empty()
+        inp.platform = bloodkit.PLATFORM_IOS
+        inp.unfolded = true
+        inp.dynamic_type_scale = 3.1
+        inp.reduce_motion = true
+        let env = bloodkit.App.new<Msg>(move inp).deck_environment()
+        env.screen = if wide { bloodkit.Point.new(951.0, 669.0) } else { bloodkit.Point.new(669.0, 951.0) }
+        env.origin = bloodkit.Point.new(8.0, 68.0)
+        let f = w.present(env, env.screen.x - 92.0, env.screen.y - 83.0, 1.0)
+        assert(f.layout.scale > 1.0 && f.targets.len() == 7u64)
+        for item in f.targets.view_of() {
+            let box = item.box
+            if wide { assert(box.right() + env.origin.x <= 469.5) }
+            else { assert(box.y + env.origin.y >= 481.5) }
+        }
+    }
+}
+
+test "the settings preview fits above the medium sheet on the phone and both Duo displays" {
+    for screen in [bloodkit.Point.new(402.0, 874.0), bloodkit.Point.new(466.0, 678.0),
+            bloodkit.Point.new(669.0, 951.0), bloodkit.Point.new(951.0, 669.0)] {
+        let w = Win { settings: true }
+        let env = bloodkit.App.new<Msg>(bloodkit.UiFrameInputs.empty()).deck_environment()
+        env.touch = true
+        env.screen = screen
+        env.unfolded = screen.x > 500.0
+        env.origin = bloodkit.Point.new(0.0, if screen.x == 402.0 { 110.0 } else { 50.0 })
+        let frame = w.present(env, screen.x, screen.y - env.origin.y - 32.0, 2.0)
+        let b = frame.layout.bar
+        assert(b.w > 0.0 && b.bottom() + env.origin.y < screen.y * 0.48)
+    }
+}

@@ -1,0 +1,179 @@
+namespace transport
+
+@derive(Eq, std.Json)
+pub struct Chapter { pub at: f32, pub title: str }
+
+/// A host supplies the two recordings, their common clock in seconds and
+/// optionally a downsampled envelope for each mix (unsigned bytes).
+@derive(Eq, std.Json)
+pub struct Track {
+    pub title: str
+    pub artist: str
+    pub duration: f32
+    pub first: str = "Original"
+    pub second: str = ""
+    pub chapters: Vec<Chapter> = Vec.new()
+    pub peaks: Vec<u32> = Vec.new()
+    pub alternate: Vec<u32> = Vec.new()
+}
+
+fn bound(n: f32, lo: f32, hi: f32, fallback: f32 = 0.0) -> f32 {
+    if std.f32.is_finite(n) { std.num.clamp(n, lo, hi) } else { fallback }
+}
+
+pub fn Track.chapter(t: Track, at: f32) -> str {
+    let result = ""
+    let best = -1.0f32
+    for item in t.chapters.view_of() {
+        if item.at >= 0.0 && item.at <= at && item.at > best {
+            best = item.at
+            result = item.title.clone()
+        }
+    }
+    result
+}
+
+priv fn pair(n: u32) -> str { if n < 10u32 { "0${n}" } else { "${n}" } }
+
+pub fn timecode(seconds: f32) -> str {
+    let s = bound(seconds, 0.0, 359999.0).to_u32()
+    let minutes = s / 60u32
+    let last = pair(s % 60u32)
+    if minutes < 60u32 { "${minutes}:${last}" }
+    else { "${minutes / 60u32}:${pair(minutes % 60u32)}:${last}" }
+}
+
+@derive(Copy, Eq)
+pub enum Axis { Time, Gain }
+@derive(Copy, Eq)
+pub enum Phase { Down, Move, Up, Cancel }
+
+@derive(Eq)
+pub enum Event {
+    Activate(str), Key(str), Drag(Axis, Phase, f32), Set(Axis, f32), Cancel, Suspend,
+}
+
+/// Apply changed fields to the host. A new seek number means a single
+/// reposition, including a source change or a restart from the end.
+@derive(Copy, Eq, std.Json)
+pub struct Playback {
+    pub playing: bool = false
+    pub time: f32 = 0.0
+    pub volume: f32 = 0.65
+    pub source_b: bool = false
+    pub seek: u64 = 0u64
+}
+
+pub struct Control {
+    pub style: Style = Style {}
+    pub track: Track
+    pub expanded: bool = false
+    state: Playback = Playback {}
+    axis: Option<Axis> = .None
+    candidate: f32 = 0.0
+    last_gain: f32 = 0.65
+    motion: Motion = Motion {}
+}
+
+pub fn Control.new(move track: Track, start: f32 = 0.0) -> Control {
+    track.duration = bound(track.duration, 0.0, 359999.0)
+    let time = bound(start, 0.0, track.duration)
+    Control { track: move track, state: Playback { time } }
+}
+
+pub fn Control.scrubbing(c: Control) -> bool { c.axis is .Some(.Time) }
+pub fn Control.adjusting(c: Control) -> bool { c.axis is .Some(.Gain) }
+pub fn Control.playback(c: Control) -> Playback {
+    let out = c.state
+    if c.scrubbing() { out.playing = false }
+    if c.adjusting() { out.volume = c.candidate }
+    out
+}
+
+/// The decoder owns time. A late status sample must never move a live
+/// preview, restart paused audio or rewind the next source.
+pub fn Control.report(mut c: Control, seek: u64, seconds: f32, finished: bool = false) {
+    if c.state.seek != seek || !c.state.playing || c.scrubbing() { return }
+    if finished {
+        c.state.time = c.track.duration
+        c.state.playing = false
+    } else if std.f32.is_finite(seconds) {
+        c.state.time = std.num.clamp(seconds, 0.0, c.track.duration)
+    }
+}
+
+priv fn Control.jump(mut c: Control, time: f32) {
+    c.state.time = bound(time, 0.0, c.track.duration, c.state.time)
+    if c.state.time == c.track.duration { c.state.playing = false }
+    c.state.seek = c.state.seek + 1u64
+}
+
+priv fn Control.gain(mut c: Control, value: f32) {
+    c.state.volume = bound(value, 0.0, 1.0, c.state.volume)
+    if c.state.volume < 0.001 { c.state.volume = 0.0 }
+    if c.state.volume > 0.0 { c.last_gain = c.state.volume }
+}
+
+priv fn Control.select(mut c: Control, key: str) {
+    match key {
+        "play" => {
+            if c.track.duration <= 0.0 { return }
+            if c.state.time >= c.track.duration { c.jump(0.0) }
+            c.state.playing = !c.state.playing
+        },
+        "back" => c.jump(c.state.time - 10.0),
+        "forward" => c.jump(c.state.time + 10.0),
+        "left" => c.jump(c.state.time - 5.0),
+        "right" => c.jump(c.state.time + 5.0),
+        "home" => c.jump(0.0),
+        "end" => c.jump(c.track.duration),
+        "up" => c.gain(c.state.volume + 0.05),
+        "down" => c.gain(c.state.volume - 0.05),
+        "mute" => c.gain(if c.state.volume == 0.0 { c.last_gain } else { 0.0 }),
+        "volume" => c.expanded = !c.expanded,
+        "a" | "b" => {
+            let b = key == "b" && c.track.second != ""
+            if b != c.state.source_b {
+                c.state.source_b = b
+                c.jump(c.state.time)
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn Control.handle(mut c: Control, event: Event) -> Playback {
+    match event {
+        .Cancel => c.axis = .None,
+        .Suspend => { c.axis = .None; c.state.playing = false; c.expanded = false },
+        .Key(key) | .Activate(key) => {
+            if event is .Key(_) { c.motion.instant = true }
+            if key == "escape" {
+                if c.axis is .None { c.expanded = false }
+            } else { c.select(key) }
+            c.axis = .None
+        },
+        .Set(axis, n) => {
+            c.axis = .None
+            if std.f32.is_finite(n) {
+                if axis is .Time { c.jump(n) } else { c.gain(n) }
+            }
+        },
+        .Drag(axis, phase, fraction) => {
+            if phase is .Down && c.axis is .None && (axis is .Gain || c.track.duration > 0.0) {
+                c.axis = .Some(axis)
+            }
+            if c.axis != .Some(axis) { return c.playback() }
+            if phase is .Cancel || !std.f32.is_finite(fraction) {
+                c.axis = .None
+                return c.playback()
+            }
+            c.candidate = bound(fraction, 0.0, 1.0)
+            if phase is .Up {
+                if axis is .Time { c.jump(c.candidate * c.track.duration) } else { c.gain(c.candidate) }
+                c.axis = .None
+            }
+        },
+    }
+    c.playback()
+}

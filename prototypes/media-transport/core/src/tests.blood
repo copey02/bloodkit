@@ -1,0 +1,202 @@
+namespace transport
+
+priv fn record() -> Track {
+    let chapters = Vec.new<Chapter>()
+    chapters.push(Chapter { title: "Dawn", at: 60.0 })
+    chapters.push(Chapter { title: "Dusk", at: 0.0 })
+    chapters.push(Chapter { title: "Midnight", at: 36.0 })
+    let peaks = Vec.new<u32>()
+    peaks.push(16u32); peaks.push(255u32)
+    let alternate = Vec.new<u32>()
+    alternate.push(800u32)
+    Track { title: "Pacific", artist: "Test", duration: 96.0, chapters: move chapters,
+        peaks: move peaks, alternate: move alternate, second: "Air" }
+}
+
+priv fn desktop() -> contextmenu.View { contextmenu.View { width: 760.0, height: 512.0 } }
+
+test "time formatting keeps fixed pairs and supports long-form media" {
+    assert(timecode(0.0) == "0:00" && timecode(59.99) == "0:59" && timecode(60.0) == "1:00")
+    assert(timecode(6503.9) == "1:48:23" && timecode(-4.0) == "0:00")
+}
+
+test "chapter boundaries use absolute time independent of input order" {
+    let t = record()
+    assert(t.chapter(35.99) == "Dusk" && t.chapter(36.0) == "Midnight")
+    assert(t.chapter(60.0) == "Dawn" && t.chapter(-1.0) == "")
+}
+
+test "only an active matching decoder can move the clock" {
+    let c = Control.new(record(), 23.0)
+    c.report(0u64, 39.0)
+    assert(c.playback().time == 23.0)
+    let _ = c.handle(.Activate("play"))
+    c.report(0u64, 32.0)
+    let b = c.handle(.Activate("b"))
+    assert(b.source_b && b.playing && b.time == 32.0 && b.seek == 1u64)
+    c.report(0u64, 95.0, true)
+    assert(c.playback() == b)
+    c.report(b.seek, 33.0)
+    assert(c.playback().time == 33.0)
+    assert(c.handle(.Key("b")).seek == 1u64)
+}
+
+test "a live scrub pauses playback, highlights chapters and commits once" {
+    let c = Control.new(record(), 14.0)
+    let _ = c.handle(.Key("play"))
+    let p = c.handle(.Drag(.Time, .Down, 0.5))
+    assert(!p.playing && p.time == 14.0)
+    c.report(p.seek, 15.0)
+    let f = c.frame(desktop())
+    assert(f.playing && f.scrubbing && f.elapsed == "0:48" && f.chapter == "Midnight")
+    assert(c.handle(.Drag(.Time, .Move, 0.75)) == p)
+    assert(c.frame(desktop()).chapter == "Dawn")
+    let done = c.handle(.Drag(.Time, .Up, 0.75))
+    assert(done.seek == 1u64 && done.playing && done.time == 72.0)
+    assert(c.handle(.Drag(.Time, .Up, 0.0)) == done)
+}
+
+test "escape restores the time and play intent from before the scrub" {
+    let c = Control.new(record(), 15.0)
+    let start = c.handle(.Key("play"))
+    let _ = c.handle(.Drag(.Time, .Down, 0.2))
+    let _ = c.handle(.Drag(.Time, .Move, 0.93))
+    assert(c.handle(.Key("escape")) == start)
+    assert(!c.scrubbing() && c.frame(desktop()).tip.w == 0.0)
+}
+
+test "a second axis cannot steal the captured pointer" {
+    let c = Control.new(record(), 12.0)
+    let _ = c.handle(.Drag(.Time, .Down, 0.25))
+    let _ = c.handle(.Drag(.Gain, .Down, 0.1))
+    let _ = c.handle(.Drag(.Gain, .Up, 0.2))
+    assert(c.scrubbing() && c.playback().volume == 0.65 && c.frame(desktop()).elapsed == "0:24")
+}
+
+test "seeking past either edge clamps and a new play restarts an ended track" {
+    let c = Control.new(record(), 93.0)
+    let _ = c.handle(.Key("play"))
+    let end = c.handle(.Activate("forward"))
+    assert(end.time == 96.0 && !end.playing)
+    let again = c.handle(.Key("play"))
+    assert(again.time == 0.0 && again.playing)
+    assert(c.handle(.Key("left")).time == 0.0)
+    c.report(c.playback().seek, 95.999, true)
+    assert(!c.playback().playing && c.playback().time == 96.0)
+}
+
+test "skip buttons move ten seconds and arrow keys five" {
+    let c = Control.new(record(), 12.0)
+    assert(c.handle(.Key("right")).time == 17.0)
+    assert(c.handle(.Activate("forward")).time == 27.0)
+    assert(c.handle(.Activate("back")).time == 17.0)
+    assert(c.handle(.Key("left")).time == 12.0)
+    assert(c.handle(.Key("end")).time == 96.0 && c.handle(.Key("home")).time == 0.0)
+}
+
+test "gain changes live, rolls back on cancellation and remembers the last audible level" {
+    let c = Control.new(record())
+    let _ = c.handle(.Set(.Gain, 0.37))
+    assert(c.handle(.Drag(.Gain, .Down, 0.6)).volume == 0.6)
+    assert(c.handle(.Drag(.Gain, .Move, -2.0)).volume == 0.0)
+    assert(c.handle(.Drag(.Gain, .Cancel, 0.0)).volume == 0.37)
+    assert(c.handle(.Key("mute")).volume == 0.0)
+    assert(c.handle(.Key("mute")).volume == 0.37)
+    let _ = c.handle(.Drag(.Gain, .Down, 0.6))
+    assert(c.handle(.Drag(.Gain, .Up, 2.0)).volume == 1.0)
+}
+
+test "suspension cancels capture and closes volume without resuming media" {
+    let c = Control.new(record(), 32.0)
+    let _ = c.handle(.Key("play"))
+    let _ = c.handle(.Activate("volume"))
+    let _ = c.handle(.Drag(.Time, .Down, 0.75))
+    let p = c.handle(.Suspend)
+    assert(!p.playing && !c.expanded && !c.scrubbing() && p.time == 32.0)
+}
+
+test "single-source tracks omit A and B and cannot select an absent recording" {
+    let t = record()
+    t.second = ""
+    let c = Control.new(move t)
+    let f = c.frame(desktop())
+    assert(f.targets.len() == 5u64 && f.layout.sources.w == 0.0)
+    assert(!c.handle(.Activate("b")).source_b)
+}
+
+test "missing duration never starts the decoder or divides by zero" {
+    let c = Control.new(Track { title: "", artist: "", duration: -1.0 })
+    assert(!c.handle(.Key("play")).playing)
+    let _ = c.handle(.Drag(.Time, .Down, 0.9))
+    let f = c.frame(desktop())
+    assert(f.fraction == 0.0 && !f.scrubbing && f.elapsed == "0:00")
+}
+
+test "a different envelope follows a source change at the same time" {
+    let c = Control.new(record(), 24.0)
+    let before = c.frame(desktop())
+    let _ = c.handle(.Key("b"))
+    let after = c.frame(desktop())
+    assert(after.heights[0u64] == 27.0 && before.heights[0u64] < 5.0)
+    assert(after.fraction == before.fraction && after.targets[1u64].selected)
+}
+
+test "motion retargets mid flight and converges to an idle frame" {
+    let c = Control.new(record())
+    let _ = c.frame(desktop())
+    let _ = c.handle(.Activate("play"))
+    let mid = c.frame(desktop(), 42.0)
+    assert(mid.morph > 0.0 && mid.morph < 1.0 && mid.moving)
+    let _ = c.handle(.Activate("play"))
+    let frame = c.frame(desktop(), 0.0)
+    assert(frame.morph == mid.morph)
+    for _ in 0..48 { frame = c.frame(desktop(), 16.0) }
+    assert(!frame.moving && frame.morph == 0.0)
+}
+
+test "keyboard commands and reduced motion settle immediately" {
+    let c = Control.new(record())
+    let _ = c.frame(desktop())
+    let _ = c.handle(.Key("b"))
+    assert(c.frame(desktop()).slide == 1.0)
+    let _ = c.handle(.Activate("play"))
+    let f = c.frame(desktop(), 5.0, true)
+    assert(f.morph == 1.0 && !f.moving)
+}
+
+test "narrow phones keep adjustable controls even with volume expanded" {
+    let c = Control.new(record())
+    let _ = c.handle(.Key("volume"))
+    for w in [262.0f32, 280.0f32, 320.0f32, 390.0f32, 600.0f32, 813.0f32] {
+        let f = c.frame(contextmenu.View { width: w, height: 320.0, touch: true, scale: 2.0 })
+        assert(f.targets.len() == 8u64)
+        for t in f.targets.view_of() { assert(t.box.w >= 44.0 && t.box.h >= 44.0) }
+    }
+}
+
+test "both orientations of the hinge leave every target and callout on one pane" {
+    let c = Control.new(record())
+    for hinge in [box(478.0, 0.0, 12.0, 650.0), box(0.0, 319.0, 960.0, 12.0)] {
+        let _ = c.handle(.Drag(.Time, .Down, 0.998))
+        let f = c.frame(contextmenu.View { width: 960.0, height: 650.0, hinge, touch: true })
+        let lane = f.layout.lane
+        assert(f.tip.right() <= lane.right() && f.tip.y >= lane.y && f.tip.bottom() < f.layout.bar.y)
+        assert(lane.right() <= hinge.x || lane.y >= hinge.bottom() || lane.x >= hinge.right() || lane.bottom() <= hinge.y)
+        let _ = c.handle(.Cancel)
+    }
+}
+
+test "an undersized host can provide an alternate presentation" {
+    let c = Control.new(record())
+    assert(c.frame(contextmenu.View { width: 184.0, height: 440.0 }).targets.len() == 0u64)
+    assert(c.frame(contextmenu.View { width: 640.0, height: 95.0 }).layout.bar.w == 0.0)
+}
+
+test "opaque surfaces have no refractive offsets or blur" {
+    let s = Style { tint: -1.0, blur: 999.0, width: 44.0, refraction: 4.0 }
+    let f = s.finish(true)
+    assert(f.plate.opaque && f.button.opaque && f.plate.blur == 0.0 && f.button.refraction == 0.0)
+    assert(f.button.dark_ink && !f.plate.dark_ink)
+    let v = s.resolved()
+    assert(v.width == 254.0 && v.tint == 0.0 && v.refraction == 1.0 && v.blur == 28.0)
+}

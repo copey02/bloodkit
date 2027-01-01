@@ -1,0 +1,50 @@
+/// The transport uses white ink before the artwork has decoded, too.
+pub fn CanvasScope.record_cover<Msg>(mut cv: CanvasScope<Msg>, path: str) {
+    cv.image(path, 0.0, 0.0, cv.width, cv.height, 0.0)
+    cv.cmds[cv.cmds.len() - 1u64].tint = .Custom(Color.hex(0x0B1018u32, 1.0))
+}
+
+@derive(Eq)
+pub struct TransportBar {
+    pub frame: transport.Frame
+    pub style: transport.Style
+}
+
+/// Each label, value and rectangle comes from the same frame as the pixels.
+/// Play, skip and mix use native press actions. The two axes keep raw
+/// coordinates outside the initial hit box until release or cancellation.
+pub fn CanvasScope.media_transport<Msg>(mut cv: CanvasScope<Msg>, id: str, move bar: TransportBar,
+    blocked: bool, emit: (transport.Event) -> Msg from { emit }) {
+    let keys = Vec.new<str>()
+    let axes = Vec.new<transport.Axis>()
+    if !blocked {
+        for field in bar.frame.targets.view_of() {
+            let b = field.box
+            let name = "${id}-${field.id}"
+            if field.id == "time" || field.id == "gain" {
+                let opt = CanvasDragOptions.new().with_value(field.value, field.text)
+                keys.push(ui_canvas_drag_region(mut cv, name, b.x, b.y, b.w, b.h, field.label, move opt))
+                axes.push(if field.id == "time" { .Time } else { .Gain })
+            } else {
+                cv.tap_region(name, b.x, b.y, b.w, b.h, field.label, emit(.Activate(field.id.clone())))
+                if field.id == "a" || field.id == "b" {
+                    let j = cv.regions.len() - 1u64
+                    cv.regions[j].mix = true
+                    cv.regions[j].chosen = field.selected
+                }
+            }
+        }
+        for i in 0..cv.drags.len() {
+            for j in 0..keys.len() {
+                if !ui_canvas_drag_is(cv, i, keys[j]) { continue }
+                let d = ui_canvas_drag_at(cv, i)
+                let phase: transport.Phase = match d.phase {
+                    .Began => .Down, .Changed => .Move, .Ended => .Up, .Cancelled => .Cancel,
+                }
+                cv.emitted.push(emit(.Drag(axes[j], phase, d.raw_x)))
+                break
+            }
+        }
+    }
+    cv.transports.push(move bar)
+}
