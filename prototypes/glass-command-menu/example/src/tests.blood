@@ -1,0 +1,70 @@
+namespace printroom
+
+priv fn view() -> contextmenu.View { contextmenu.View { width: 860.0, height: 650.0 } }
+
+test "a command from one mode is checked in the other" {
+    let r = Room.new()
+    let _ = r.menu.frame(view())
+    assert(r.handle(.Key("enter")) == "favorite")
+    assert(r.collection.favorites == 1u32)
+    let _ = r.handle(.Key("context"))
+    let _ = r.menu.frame(view())
+    let .Some(t) = r.menu.target("favorite") else { assert(false); return }
+    assert(t.selected && t.role == "checkbox" && t.label == "Unfavorite")
+    assert(r.handle(.Activate("favorite")) == "favorite" && r.collection.favorites == 0u32)
+    assert(r.menu.history().len() == 1u64)
+}
+
+test "the Undo banner and keyboard redo restore the exact collection" {
+    let r = Room.new()
+    let _ = r.handle(.Key("⇧⌘P"))
+    let _ = r.menu.frame(view())
+    assert(r.collection.pins == 1u32 && r.menu.reversible)
+    assert(r.handle(.Activate(":undo")) == ":undo" && r.collection.pins == 0u32)
+    assert(r.handle(.Key("⇧⌘Z")) == ":redo" && r.collection.pins == 1u32)
+    assert(r.menu.history().len() == 1u64)
+}
+
+test "each print keeps its color grade across switches" {
+    let r = Room.new()
+    let _ = r.handle(.Filter("monochrome"))
+    assert(r.handle(.Key("enter")) == "look3" && r.collection.grade().saturation == 0.0)
+    let _ = r.handle(.Key("⌘2"))
+    assert(r.collection.file() == "Pond" && r.collection.grade().saturation == 1.0)
+    let _ = r.handle(.Key("⌘1"))
+    assert(r.collection.file() == "Lift" && r.collection.grade().saturation == 0.0)
+    assert(r.replay(false) && r.collection.file() == "Pond")
+    let _ = r.handle(.Key("⇧⌘F"))
+    assert(!r.can_redo())
+}
+
+test "Trash is reversible and cannot remove the last print" {
+    let r = Room.new()
+    for _ in 0..2u64 {
+        r.menu.show("trash")
+        assert(r.handle(.Key("enter")) == "trash")
+    }
+    assert(r.collection.removed == 3u32 && r.collection.file() == "Coast")
+    r.menu.show("delete")
+    assert(r.handle(.Key("enter")) == "" && r.handle(.Key("⌘2")) == "")
+    assert(r.replay(false) && r.collection.file() == "Pond")
+    assert(r.replay(false) && r.collection == (Collection {}))
+}
+
+test "system undo waits for the host callback and no-op commands do not consume it" {
+    let r = Room.new()
+    r.native_undo = true
+    let _ = r.handle(.Key("⌘1"))
+    assert(!r.can_undo())
+    let _ = r.handle(.Key("⌘2"))
+    let _ = r.menu.frame(view())
+    assert(r.handle(.Activate(":undo")) == ":undo" && r.collection.selected == 1u32)
+    assert(r.replay(false) && r.collection.selected == 0u32)
+}
+
+test "history is bounded and moves independently of recents" {
+    let r = Room.new()
+    for _ in 0..40u64 { let _ = r.handle(.Key("⇧⌘P")) }
+    for _ in 0..HISTORY { assert(r.replay(false)) }
+    assert(!r.replay(false) && r.menu.history().len() == 1u64)
+}

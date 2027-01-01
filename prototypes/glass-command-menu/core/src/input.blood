@@ -1,0 +1,135 @@
+namespace chordkit
+
+fn target_id(row: contextmenu.Row, depth: u32) -> str {
+    if row.index >= 0i32 { row.item.id.clone() } else { ":page-${depth}-${row.index}" }
+}
+
+priv fn Menu.traverse(mut m: Menu, back: bool) {
+    let n = m.targets.len()
+    let i = if back { 0u64 } else { n }
+    for j in 0..n { if m.targets[j].id == m.focus { i = j; break } }
+    for _ in 0..n {
+        i = if back { (i + n - 1u64) % n } else if i >= n { 0u64 } else { (i + 1u64) % n }
+        if !m.targets[i].disabled { m.focus = m.targets[i].id.clone(); return }
+    }
+}
+
+fn Menu.key(mut m: Menu, key: str) -> str {
+    m.snap = true
+    m.held = ""
+    if key == "⌘K" {
+        if m.search.opened { m.dismiss(); return "" }
+        m.show()
+        return ":focus"
+    }
+    if key == "context" {
+        if m.popup.opened { m.dismiss() } else { let at = m.anchor(); m.context(at, true) }
+        return ""
+    }
+    if key == "⌘Z" { return ":undo" }
+    if key == "⇧⌘Z" { return ":redo" }
+    let shortcut = m.index.shortcuts.get(key) ?? ""
+    if shortcut != "" { return m.choose(shortcut) }
+    if m.search.opened {
+        let out = m.search.key(key)
+        if out != "" { return m.choose(out) }
+        if !m.search.opened { m.dismiss(); return "" }
+        if m.entry(m.search.active()) is .Some(c) { m.message = c.label.clone() }
+    } else if m.popup.opened {
+        let event = match key {
+            "space" => "enter", "right" => "forward", "left" => "back",
+            "tab" | "backtab" => "dismiss", _ => key.clone(),
+        }
+        let out = m.popup.key(event)
+        if out != "" { return m.choose(out) }
+        if !m.popup.opened { m.dismiss(); return "" }
+        m.describe_popup()
+    } else if key == "tab" || key == "backtab" {
+        m.traverse(key == "backtab")
+    } else if key == "space" || key == "enter" {
+        let id = if m.focus == "" { ":palette" } else { m.focus.clone() }
+        return m.activate(id, true)
+    } else if key == "escape" {
+        m.feedback("")
+        m.focus = ""
+    }
+    ""
+}
+
+priv fn Menu.hit(m: Menu, pt: contextmenu.Point) -> str {
+    for t in m.targets.view_of() {
+        if !t.disabled && t.box.contains(pt) { return t.id.clone() }
+    }
+    if m.search.opened && m.header.contains(pt) { return ":search" }
+    ""
+}
+
+priv fn Menu.pointer(mut m: Menu, phase: contextmenu.Phase, pt: contextmenu.Point) -> str {
+    if phase is .Cancel || !pt.valid() { m.cancel(); return "" }
+    if phase is .Context {
+        m.dismiss()
+        m.snap = false
+        let _ = m.popup.point(m.view, phase, pt)
+        return ""
+    }
+    let hit = m.hit(pt)
+    if phase is .Down || phase is .Hold {
+        m.focus = ""
+        m.start = pt
+        m.held = ""
+        // Chord replaces Beacon's footer. Its gaps and disabled buttons
+        // must never route to a different action in Beacon's hit map.
+        if m.search.opened && hit == "" && m.footer.contains(pt) {
+            m.search.reset_input()
+            return ""
+        }
+        if hit == ":context" && phase is .Down && !m.view.touch {
+            let at = m.anchor()
+            m.dismiss()
+            m.snap = false
+            let _ = m.popup.point(m.view, .Context, pt)
+            m.popup.anchor = at
+            return ""
+        }
+        if !m.popup.opened && hit.starts_with(":") { m.held = hit.clone() }
+    }
+    m.hover = hit.clone()
+    if m.held != "" {
+        if phase is .Up {
+            let id = std.mem.take(mut m.held)
+            let x = pt.x - m.start.x
+            let y = pt.y - m.start.y
+            if id == hit && (!m.view.touch || x * x + y * y <= 100.0) { return m.activate(id, false) }
+        }
+        return ""
+    }
+    if m.search.opened {
+        // Beacon owns row hit testing and scroll cancellation. The surrounding
+        // controls above have independent press and release tracking.
+        let out = m.search.point(m.view, phase, pt)
+        if !m.search.opened && out == "" { m.dismiss() }
+        return m.choose(out)
+    }
+    if phase is .Hold { m.snap = false }
+    let open = m.popup.opened
+    let out = m.popup.point(m.view, phase, pt)
+    if open && !m.popup.opened && out == "" { m.dismiss() }
+    m.choose(out)
+}
+
+/// A nonempty result is a single host action. Empty navigation events never
+/// change history, even when a frame is drawn several times before presentation.
+pub fn Menu.handle(mut m: Menu, event: Event) -> str {
+    match event {
+        .Activate(id) => return m.activate(id, true),
+        .Key(key) => return m.key(key),
+        .Filter(text) => m.filter(text),
+        .Focus(id) => { if id == "" || m.target(id) is .Some(_) { m.focus = id.clone() } },
+        .Type(text) => { m.popup.typeahead(text); m.describe_popup() },
+        .Scroll(down) => m.search.scroll(m.view, down),
+        .Pointer(phase, pt) => return m.pointer(phase, pt),
+        .Cancel => m.cancel(),
+        .Suspend => m.dismiss(),
+    }
+    ""
+}

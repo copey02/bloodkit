@@ -1,0 +1,268 @@
+namespace chordkit
+
+fn desktop() -> contextmenu.View { contextmenu.View { width: 930.0, height: 660.0 } }
+fn anchor() -> contextmenu.Point { contextmenu.Point { x: 70.0, y: 100.0 } }
+fn point(m: Menu, id: str) -> contextmenu.Point {
+    let .Some(t) = m.target(id) else { assert(false); return contextmenu.Point {} }
+    contextmenu.Point { x: t.box.x + t.box.w * 0.5, y: t.box.y + t.box.h * 0.5 }
+}
+
+fn catalog() -> Catalog {
+    let c = Catalog { title: "Album" }
+    c.items.push(Command { id: "pin", label: "Pin", group: "Edit", keys: "⇧⌘P", aliases: "top" })
+    c.items.push(Command { id: "more", label: "Choose print", group: "File" })
+    c.items.push(Command { id: "block", label: "Blocked", group: "File", parent: "more", disabled: true })
+    c.items.push(Command { id: "coast", label: "Pacific Coast", group: "File", parent: "more", keys: "⌘1" })
+    c.items.push(Command { id: "night", label: "Night", group: "File", parent: "more", checkable: true, checked: true })
+    c.items.push(Command { id: "delete", label: "Delete", group: "File", destructive: true })
+    c
+}
+
+fn sample() -> Menu {
+    let m = Menu {}
+    assert(m.replace(catalog()))
+    m.show()
+    let _ = m.frame(desktop())
+    m
+}
+
+test "invalid commands cannot close or replace an open query" {
+    let m = sample()
+    m.filter("pc")
+    for id in ["pin", "", " ", ":search"] {
+        let c = catalog()
+        c.items.push(Command { id: id.clone(), label: "Wrong" })
+        assert(!m.replace(move c))
+    }
+    assert(m.query() == "pc" && m.handle(.Key("enter")) == "coast")
+}
+
+test "broken parents and cycles are rejected atomically" {
+    let m = sample()
+    for id in ["missing", "more", "night"] {
+        let c = catalog()
+        c.items[1].parent = id.clone()
+        assert(!m.replace(move c))
+    }
+    assert(m.count() == 5u64)
+}
+
+test "shortcuts cannot shadow a branch, another command, menu or history" {
+    let m = sample()
+    for key in ["⌘1", "⇧⌘P", "⌘K", "⌘Z", "⇧⌘Z"] {
+        let c = catalog()
+        c.items[5].keys = key.clone()
+        assert(!m.replace(move c))
+    }
+    let c = catalog()
+    c.items[1].keys = "⌘7"
+    assert(!m.replace(move c))
+    assert(m.handle(.Key("⇧⌘P")) == "pin")
+}
+
+test "a disabled branch blocks every child including search and shortcuts" {
+    let m = sample()
+    let c = catalog()
+    c.items[1].disabled = true
+    assert(m.replace(move c))
+    m.show("print")
+    let _ = m.frame(desktop())
+    assert(m.count() == 3u64 && m.active == "")
+    assert(m.handle(.Key("⌘1")) == "" && m.handle(.Key("enter")) == "")
+    assert(m.handle(.Activate("coast")) == "" && m.revision == 0u64)
+}
+
+test "recents are stable IDs and never duplicate search results" {
+    let m = sample()
+    for key in ["⌘1", "⇧⌘P", "⌘1"] { assert(m.handle(.Key(key.clone())) != "") }
+    m.show()
+    let _ = m.frame(desktop())
+    assert(m.active == "coast" && m.count() == 5u64 && m.history().len() == 2u64)
+    let .Some(t) = m.target("coast") else { assert(false); return }
+    assert(t.label == "Pacific Coast, Recent")
+    m.filter("Pacific")
+    let _ = m.frame(desktop())
+    let .Some(q) = m.target("coast") else { assert(false); return }
+    assert(q.label == "Pacific Coast, File" && m.count() == 1u64)
+    m.filter("")
+    assert(m.handle(.Key("enter")) == "coast" && m.handle(.Key("enter")) == "")
+}
+
+test "stale, duplicate and non-leaf history entries are ignored" {
+    let m = sample()
+    m.restore(["gone", "more", "pin", "pin", "night", "coast", "delete"])
+    let ids = m.history()
+    assert(ids.len() == 3u64 && ids[0] == "pin" && ids[1] == "night" && ids[2] == "coast")
+    assert(m.revision == 0u64)
+}
+
+test "query, aliases, keyboard groups and no matches stay local" {
+    let m = sample()
+    let other = sample()
+    m.filter("top")
+    assert(m.count() == 1u64)
+    m.filter("zzz")
+    let _ = m.frame(desktop())
+    assert(m.count() == 0u64 && m.handle(.Key("enter")) == "")
+    assert(m.handle(.Activate(":clear")) == ":focus" && m.query() == "")
+    let _ = m.handle(.Key("tab"))
+    assert(m.handle(.Key("enter")) == "coast")
+    assert(other.handle(.Key("enter")) == "pin")
+    assert(m.history() != other.history())
+}
+
+test "context click and stationary release open without executing" {
+    let m = sample()
+    let p = anchor()
+    let _ = m.handle(.Pointer(.Context, p))
+    let _ = m.frame(desktop(), 260.0, true)
+    assert(m.handle(.Pointer(.Up, p)) == "" && m.depth() == 1u64)
+    assert(m.handle(.Activate(":palette")) == ":focus" && m.mode() == "palette")
+    assert(m.history().len() == 0u64)
+}
+
+test "holding waits half a second and cancels with drag" {
+    let m = sample()
+    m.dismiss()
+    let _ = m.handle(.Pointer(.Hold, anchor()))
+    let _ = m.frame(desktop(), 499.0, true)
+    assert(m.mode() == "idle")
+    let _ = m.handle(.Pointer(.Move, contextmenu.Point { x: 81.0, y: 100.0 }))
+    let _ = m.frame(desktop(), 10.0, true)
+    assert(m.mode() == "idle")
+    let _ = m.handle(.Pointer(.Hold, anchor()))
+    let _ = m.frame(desktop(), 500.0, true)
+    assert(m.depth() == 1u64 && m.handle(.Pointer(.Up, anchor())) == "")
+}
+
+test "deliberate hover opens a flyout, keyboard returns one level" {
+    let m = sample()
+    m.context(anchor())
+    let _ = m.frame(desktop(), 0.0, true)
+    let p = point(m, "more")
+    let _ = m.handle(.Pointer(.Hover, p))
+    let _ = m.frame(desktop(), 99.0)
+    assert(m.depth() == 1u64)
+    let f = m.frame(desktop(), 1.0)
+    assert(m.depth() == 2u64 && f.lenses.len() == 2u64)
+    let _ = m.handle(.Key("escape"))
+    assert(m.depth() == 1u64)
+    let _ = m.handle(.Key("right"))
+    assert(m.handle(.Key("enter")) == "coast")
+}
+
+test "touch drills into the submenu and a resize preserves the same action" {
+    let m = sample()
+    m.context(anchor(), true)
+    let phone = contextmenu.View { width: 360.0, height: 520.0, touch: true }
+    let _ = m.frame(phone)
+    let _ = m.handle(.Activate("more"))
+    let f = m.frame(phone, 0.0, true)
+    assert(f.lenses.len() == 1u64 && m.active == "coast")
+    let g = m.frame(desktop())
+    assert(g.lenses.len() == 2u64 && m.active == "coast")
+    assert(m.handle(.Activate("coast")) == "coast" && m.mode() == "idle")
+}
+
+test "a scroll or resize cancels an in-flight row" {
+    let m = sample()
+    let p = point(m, "pin")
+    let _ = m.handle(.Pointer(.Down, p))
+    let _ = m.handle(.Scroll(true))
+    assert(m.handle(.Pointer(.Up, p)) == "")
+    let _ = m.handle(.Pointer(.Down, p))
+    let _ = m.frame(contextmenu.View { width: 360.0, height: 540.0 })
+    assert(m.handle(.Pointer(.Up, p)) == "" && m.revision == 0u64)
+}
+
+test "a notification survives idle time and only offers Undo on reversible actions" {
+    let m = sample()
+    m.dismiss()
+    m.feedback("Pinned", true)
+    let f = m.frame(desktop(), 30000.0)
+    assert(!f.moving && m.handle(.Activate(":undo")) == ":undo")
+    m.feedback("Saved")
+    let _ = m.frame(desktop())
+    assert(m.handle(.Activate(":undo")) == "")
+    let _ = m.handle(.Activate(":close"))
+    assert(m.notice == "" && m.history().len() == 0u64)
+}
+
+test "reduced motion and keyboard updates settle without a trailing spring" {
+    let m = sample()
+    let _ = m.handle(.Key("down"))
+    let f = m.frame(desktop())
+    assert(!f.moving && m.active == "coast")
+    let g = point(m, "night")
+    let _ = m.handle(.Pointer(.Hover, g))
+    assert(m.frame(desktop(), 10.0).moving)
+    assert(!m.frame(desktop(), 10.0, true).moving)
+}
+
+test "menu selection by typeahead never runs on hover" {
+    let m = sample()
+    m.context(anchor(), true)
+    let _ = m.handle(.Type("d"))
+    let _ = m.frame(desktop(), 5.0)
+    assert(m.active == "delete" && m.revision == 0u64)
+    assert(m.handle(.Key("enter")) == "delete" && m.revision == 1u64)
+}
+
+test "empty footer space cannot borrow Beacon's Run or group targets" {
+    let m = sample()
+    let f = m.frame(desktop())
+    let b = f.layout.body
+    for x in [b.x + 150.0, b.right() - 2.0] {
+        let p = contextmenu.Point { x, y: b.bottom() - 22.0 }
+        assert(m.handle(.Pointer(.Down, p)) == "")
+        assert(m.handle(.Pointer(.Up, p)) == "")
+        let _ = m.frame(desktop())
+        assert(m.active == "pin" && m.revision == 0u64)
+    }
+    let p = point(m, ":run")
+    let _ = m.handle(.Pointer(.Down, p))
+    assert(m.handle(.Pointer(.Up, p)) == "pin")
+}
+
+test "an event between frames sees the new selection and cannot reopen a dismissed menu" {
+    let m = sample()
+    let _ = m.handle(.Key("down"))
+    assert(m.selection() == "coast")
+    let _ = m.handle(.Key("escape"))
+    assert(m.handle(.Activate(":context")) == "" && m.mode() == "idle")
+    m.context(anchor(), true)
+    let _ = m.frame(desktop())
+    let _ = m.handle(.Type("p"))
+    assert(m.selection() == "pin")
+    let _ = m.handle(.Key("escape"))
+    assert(m.selection() == "" && m.handle(.Activate(":palette")) == "" && m.mode() == "idle")
+}
+
+test "spoken navigation reaches a submenu with its checked state" {
+    let m = sample()
+    let _ = m.handle(.Activate(":context"))
+    assert(m.take_announcement() == "Actions for Album")
+    let _ = m.frame(desktop())
+    let _ = m.handle(.Type("c"))
+    assert(m.take_announcement() == "Choose print")
+    let _ = m.handle(.Activate("more"))
+    assert(m.take_announcement() == "Pacific Coast")
+    let _ = m.handle(.Key("down"))
+    assert(m.take_announcement() == "Night, checked")
+    assert(m.take_announcement() == "")
+}
+
+test "the accessible container identifies the current menu or the last result" {
+    let m = sample()
+    assert(m.caption() == "Commands for Album")
+    m.context(anchor())
+    let _ = m.frame(desktop())
+    assert(m.caption() == "Actions for Album")
+    let _ = m.handle(.Activate("more"))
+    assert(m.caption() == "Choose print for Album")
+    m.dismiss()
+    m.feedback("Pinned", true)
+    assert(m.caption() == "Pinned. Undo available")
+    m.feedback("Change undone")
+    assert(m.caption() == "Change undone")
+}

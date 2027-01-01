@@ -1,0 +1,131 @@
+namespace chord
+
+pub struct Data { pub media: str = "" }
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { media: std.path.join(root, "media") }
+}
+
+pub struct Win {
+    pub room: printroom.Room = printroom.Room.new()
+    pub style: chordkit.Style = chordkit.Style {}
+    pub saved: chordkit.Style = chordkit.Style {}
+    pub settings: bool = false
+    pub initialized: bool = false
+    pub touch: bool = false
+    pub moving: bool = false
+    pub time: f64 = -1.0
+    pub scene: str = ""
+}
+
+priv const STORE: str = "dev.bloodkit.chord.recent.v1"
+
+pub enum Msg {
+    Input(chordkit.Event), Events(Vec<chordkit.Event>, bool), Text(quillkit.Event),
+    Load, Loaded(str), Replay(bool), Close, Discard, Reset, Copy,
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    Win { settings: scene == "settings", scene: move scene }
+}
+
+fn Win.prepare(mut w: Win, touch: bool) {
+    w.touch = touch
+    if w.initialized { return }
+    w.initialized = true
+    w.room.native_undo = true
+    if w.scene == "idle" { w.room.menu.dismiss() }
+    if w.scene == "context" || w.scene == "flyout" {
+        w.room.menu.context(contextmenu.Point { x: 92.0, y: 102.0 }, true)
+        if w.scene == "flyout" {
+            let _ = w.room.handle(.Type("c"))
+            let _ = w.room.handle(.Key("right"))
+        }
+    }
+    if w.scene == "filter" { w.room.menu.filter("sil") }
+    if w.scene == "notice" { let _ = w.room.handle(.Key("⇧⌘F")) }
+}
+
+fn Win.restore(mut w: Win, json: str) {
+    if w.room.menu.revision != 0u64 || w.scene != "" { return }
+    let ids = try { std.json.decode<Vec<str>>(json)? }
+        catch { std.json.Bad { .. } => return }
+    w.room.menu.restore(ids.view_of())
+}
+
+fn Win.present(mut w: Win, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
+    let dt = if w.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    if !w.moving { dt = std.num.min(dt, 16.7) }
+    w.time = now
+    w.room.menu.configure(w.style)
+    let f = w.room.menu.frame(v, dt, reduced)
+    w.moving = f.moving
+    f
+}
+
+priv fn Win.announce(mut w: Win, mut fx: bloodkit.Effects<Msg>) {
+    let text = w.room.menu.take_announcement()
+    if text != "" { fx.announce(text) }
+}
+
+priv fn Win.receive(mut w: Win, event: chordkit.Event, mut fx: bloodkit.Effects<Msg>) {
+    if w.settings { return }
+    let before = w.room.menu.mode()
+    let recent = w.room.menu.revision
+    let edits = w.room.revision
+    let action = w.room.handle(event)
+    let after = w.room.menu.mode()
+    if before == "palette" && after != "palette" { fx.unfocus() }
+    if action == ":focus" { fx.focus_field("search") }
+    if action == ":style" {
+        w.saved = w.style
+        w.settings = true
+        fx.unfocus()
+        return
+    }
+    if action == ":undo" { fx.undo_last(); return }
+    if recent != w.room.menu.revision {
+        fx.defaults_set(STORE, std.json.encode(w.room.menu.history()))
+    }
+    if edits != w.room.revision {
+        fx.undo("Print change", .Replay(false), .Replay(true))
+        fx.haptic(bloodkit.HAPTIC_ALIGNMENT)
+    }
+    w.announce(mut fx)
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = data
+    match msg {
+        .Load => {
+            fx.defaults_get("recent", STORE)
+            if !win.touch && !win.settings && win.room.menu.mode() == "palette" { fx.focus_field("search") }
+        },
+        .Loaded(json) => win.restore(json),
+        .Input(event) => win.receive(event, mut fx),
+        .Replay(redo) => {
+            if win.room.replay(redo) { fx.unfocus(); win.announce(mut fx) }
+        },
+        .Events(events, resized) => {
+            for event in events.view_of() {
+                if resized && event is .Pointer(_, _) { continue }
+                win.receive(event, mut fx)
+            }
+        },
+        .Text(ev) => {
+            if win.settings || win.room.menu.mode() != "palette" { return }
+            if ev.kind == "edit" { win.receive(.Filter(ev.text.clone()), mut fx) }
+            if ev.kind == "key" { win.receive(.Key(ev.text.clone()), mut fx) }
+        },
+        .Close | .Discard => {
+            if msg is .Discard { win.style = win.saved }
+            win.settings = false
+            if !win.touch && win.room.menu.mode() == "palette" { fx.focus_field("search") }
+        },
+        .Reset => win.style = chordkit.Style {},
+        .Copy => { fx.copy_text(win.style.literal()); fx.announce("Blood style copied") },
+    }
+}
