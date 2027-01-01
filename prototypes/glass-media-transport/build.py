@@ -86,14 +86,14 @@ def demo_code(web):
 def bundle():
     web = HERE / "web"
     base = CADENCE / "web"
-    shader = CLEAR["label_band"]((RELAY / "glass/optics.wgsl").read_text()) + (RELAY / "web/glass.wgsl").read_text()
+    shader = (RELAY / "glass/optics.wgsl").read_text() + (RELAY / "web/glass.wgsl").read_text()
     gpu = swap((RELAY / "web/glass.js").read_text(), "h = 176", "h = Math.ceil((p.h+66)/32)*32")
     gpu = swap(gpu, "photoCrop({width, height, image}) {", """photoCrop({width, height, image, crop}) {
   if(crop){
     const [u,v,dx,dy]=photoCrop({width:crop.width,height:crop.height,image});
     return [u+crop.left*dx,v+crop.top*dy,dx,dy];
   }""")
-    cpu = CLEAR["label_band"]((RELAY / "web/canvas.js").read_text(), True)
+    cpu = (RELAY / "web/canvas.js").read_text()
     wasm = b64(OUT / "mini.wasm")
     code = f'const bytes=Uint8Array.from(atob("{wasm}"),c=>c.charCodeAt(0));\nconst shader=\x60{shader}\x60;\n'
     code += gpu + cpu + adapter(web) + "\nconst createMini=transportEngine(bytes);\n"

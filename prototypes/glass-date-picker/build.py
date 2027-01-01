@@ -77,7 +77,7 @@ def main():
     parser.add_argument("target", choices=["test", "stage", "wasm", "web", "apple", "mac", "ios"])
     target = parser.parse_args().target
     if target in ("apple", "mac", "ios"):
-        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target, PANELS["panel_optics"])
+        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target)
         return
     packages(SOURCE)
     if target == "stage":

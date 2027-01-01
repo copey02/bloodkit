@@ -23,56 +23,58 @@ fn lensSurface(p:vec2f, body:vec4f, bead:vec4f) -> vec3f {
 // the photo. tan(i-t) is evaluated directly to avoid inverse trig. No zoom
 // or channel splitting on the flat face. z is Schlick reflectance.
 fn lensRay(d:f32, body:vec4f, strength:f32) -> vec4f {
-  let bevel = 1.0-smoothstep(0.0,max(0.01,min(11.0,body.y*0.44)),d);
+  let radius = min(body.x,body.y);
+  let edge = 11.0+5.0*smoothstep(22.0,64.0,radius);
+  let bevel = 1.0-smoothstep(0.0,max(0.01,min(edge,radius*0.44)),d);
   let si = 0.988*bevel;
   let ci = sqrt(1.0-si*si);
   let st = si/1.46;
   let ct = sqrt(1.0-st*st);
-  let depth = min(11.0,body.y*0.46)*(1.0+0.30*body.w);
+  let depth = min(edge,radius*0.46)*(1.0+0.30*body.w);
   let shift = strength*depth*(si*ct-ci*st)/(ci*ct+si*st);
   let grazing = 1.0-ci;
   let g2 = grazing*grazing;
   return vec4f(shift,min(0.55,shift*0.052),0.035+0.965*g2*g2*grazing,bevel);
 }
 
-fn lensShadow(q:vec3f, pull:f32) -> vec4f {
-  let reach = max(0.0,q.x-q.z*(3.5+1.8*pull));
-  let a = (0.15*exp(-reach*0.145)+0.13*exp(-abs(q.x)*0.68))*(1.0-smoothstep(23.0,32.0,q.x));
-  return vec4f(0.01,0.02,0.04,1.0)*a;
+// One code value peak to peak. Local pixels keep the grain attached to
+// moving glass. A transparent shadow tail must stay exactly transparent.
+fn lensNoise(px:vec2f) -> f32 {
+  return (fract(52.9829189*fract(dot(px,vec2f(0.06711056,0.00583715))))-0.5)/255.0;
 }
 
-// The two light lobes travel over the blended normal. A narrow dark
-// shoulder separates the outer catchlight from the refracted inner arc.
+fn lensShadow(q:vec3f, pull:f32, px:vec2f) -> vec4f {
+  let reach = max(0.0,q.x-q.z*(2.7+1.8*pull));
+  let a = (0.15*exp(-reach*0.17)+0.055*exp(-abs(q.x)*0.91))*(1.0-smoothstep(23.0,32.0,q.x));
+  return vec4f(0.01,0.02,0.04,1.0)*(a+lensNoise(px)*saturate(a*255.0));
+}
+
+// Use one continuous transfer over the whole material, including the bevel.
+// The distance to the ink's opposite pole is x/(1+k*x), whose derivative
+// is positive throughout the range. Scale RGB together to preserve hue.
 fn lensFinish(raw:vec3f, p:vec2f, q:vec3f, ray:vec4f, body:vec4f, optics:vec4f, face:vec4f, pixel:f32) -> vec3f {
-  let d = max(0.0,-q.x);
-  let n = q.yz;
-  let pull = body.w;
   let luma = vec3f(0.2126,0.7152,0.0722);
   let vivid = mix(vec3f(dot(raw,luma)),raw,optics.y);
-  var color = saturate(mix(vivid,face.rgb,face.a*(1.0-0.64*ray.w)));
-  let axis = normalize(vec2f(-0.54+0.36*pull,-0.84));
-  let light = dot(n,axis);
+  let base = mix(vivid,face.rgb,face.a);
+  let frost = smoothstep(1.5,9.0,optics.z);
+  let card = smoothstep(22.0,64.0,min(body.x,body.y));
+  let y = dot(base,luma);
+  let chroma = base-y;
+  var color = base;
+  if (optics.w>0.5) {
+    let lit = mix(base,vec3f(0.61+0.35*y)+0.48*chroma,frost);
+    color = vec3f(1.0)-(vec3f(1.0)-lit)/(1.0+mix(1.12,0.22,frost)*(1.0-dot(lit,luma)));
+  } else {
+    let dim = mix(vec3f(0.035)+0.965*base,vec3f(0.12+0.034*card+1.06*y)+0.72*chroma,frost);
+    color = dim/(1.0+(1.39+0.84*card*frost)*sqrt(dot(dim*dim,luma)));
+  }
+
+  // One directional reflection confined to the outer contour.
+  let d = max(0.0,-q.x);
+  let light = dot(q.yz,normalize(vec2f(-0.54+0.36*body.w,-0.84)));
   let key = pow(max(0.0,light),6.0);
   let fill = pow(max(0.0,-light),8.0);
-  let rim = saturate(0.5+(max(0.76,pixel)-d)/pixel);
-  let line = exp(-abs(d-1.32)*1.85);
-  let arc = exp(-abs(d-2.85-pull*1.6)*1.30);
-  let reflection = rim*(0.14+0.67*key+0.49*fill+0.40*ray.z);
-  let caustic = arc*(0.19+0.29*pull)*(0.18+0.65*key+fill);
-  let shine = saturate(reflection+caustic+ray.z*ray.w*(0.18+0.34*pull));
-  color = color*(1.0-line*(0.18+0.14*optics.w));
-  color = mix(color,vec3f(1.0),shine);
-
-  // Protect the label band only where the actual filtered pixel needs it.
-  // Dark ink uses a lower luma bound. White ink limits the RMS of RGB to
-  // avoid a bright saturated channel disappearing into a white glyph.
-  let band = smoothstep(4.0,12.0,d)*(1.0-smoothstep(0.44,0.84,abs(p.y)/max(body.y,0.1)));
-  if (optics.w>0.5) {
-    let y = dot(color,luma);
-    color = mix(color,vec3f(1.0),band*saturate((0.515-y)/max(0.001,1.0-y)));
-  } else {
-    let rms = sqrt(dot(color*color,luma));
-    color = color*(1.0-band*saturate(1.0-0.414/max(0.001,rms)));
-  }
-  return saturate(color);
+  let rim = saturate(0.5+(max(0.64,0.8*pixel)-d)/pixel);
+  let shine = rim*(0.07+0.36*key+0.22*fill+0.22*ray.z);
+  return saturate(mix(color,vec3f(1.0),shine)+lensNoise(p/pixel));
 }

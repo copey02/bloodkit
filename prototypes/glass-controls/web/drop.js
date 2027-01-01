@@ -19,7 +19,8 @@ function softwareDrop(surface,p,view,sample,scale,solid){
   const unit=x=>Math.max(0,Math.min(1,x));
   const ease=x=>{const t=unit(x);return t*t*(3-2*t)};
   const radius=thickness*.5,r=Math.min(hw,hh),lift=p.tension;
-  const bevel=Math.min(11,hh*.44),depth=Math.min(11,hh*.46)*(1+.30*lift)*p.strength;
+  const minor=Math.min(hw,hh),wall=11+5*ease((minor-22)/42);
+  const bevel=Math.min(wall,minor*.44),depth=Math.min(wall,minor*.46)*(1+.30*lift)*p.strength;
   const lx=-.56+.30*lift,norm=Math.hypot(lx,.87);
   const track=new Float64Array(4),back=new Float64Array(3);
   function rail(x,y,pixel){
@@ -56,7 +57,9 @@ function softwareDrop(surface,p,view,sample,scale,solid){
       const sd=len+Math.min(0,Math.max(qx,qy))-r;
       const nx=Math.sign(rx)*(len>.001?ex/len:+(qx>qy)),ny=Math.sign(y)*(len>.001?ey/len:+(qy>=qx));
       const coverage=unit(.5-sd*scale),d=Math.max(0,-sd);
-      const shadow=sd>=17?0:.36*Math.exp(-Math.max(0,sd-ny*(2.5+lift))*.39)*ease((17-sd)/7);
+      const noise=lensNoise(x*scale,y*scale);
+      const shade=sd>=17?0:.36*Math.exp(-Math.max(0,sd-ny*(2.5+lift))*.39)*ease((17-sd)/7);
+      const shadow=shade+noise*unit(shade*255);
       rail(x,y,px);
       const mix=track[3]*(1-shadow)*(1-coverage);
       for(let c=0;c<3;c++)back[c]=track[c]*mix;
@@ -76,17 +79,15 @@ function softwareDrop(surface,p,view,sample,scale,solid){
           const red=sample(0,u,v,0),green=sample(0,u,v,1),blue=sample(0,u,v,2);
           const light=(nx*lx-ny*.87)/norm;
           const key=Math.max(0,light)**4,bounce=Math.max(0,-light)**6;
-          const edge=unit(.5+(Math.max(.88,px)-d)*scale);
-          const lip=Math.exp(-Math.abs(d-1.9)*1.72),arc=Math.exp(-Math.abs(d-3.4-lift)*1.03);
-          const glow=.072+.08*toggle+.045*lift+.11*Math.max(0,-ny)*Math.exp(-d*.25);
-          const shine=unit(edge*(.45+.63*key+.47*bounce)+arc*(.07+.51*key+.52*bounce));
+          const edge=unit(.5+(Math.max(.70,.8*px)-d)*scale);
+          const glow=.072+.08*toggle+.045*lift;
+          const shine=edge*(.27+.61*key+.45*bounce);
           for(let c=0;c<3;c++){
             const k=c*5;
             let v=unit(palette[k]*red+palette[k+1]*green+palette[k+2]*blue+palette[k+4]);
             v+=(track[c]-v)*(toggle ? .12+.62*Math.exp(-d*.42) : .91)*track[3];
             v+=([.92,.98,1][c]-v)*glow;
-            v*=1-lip*.29;
-            back[c]+=(v+(1-v)*shine)*coverage;
+            back[c]+=unit(v+(1-v)*shine+noise)*coverage;
           }
         }
       }

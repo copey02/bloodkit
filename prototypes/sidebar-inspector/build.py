@@ -42,24 +42,13 @@ def b64(file):
     return b64encode(file.read_bytes()).decode("ascii")
 
 
-def panel_optics(source, software=False):
-    # A one-line glass control can protect just the center of its height.
-    # Here the first and last rows also need readable ink. Preserve the
-    # specular rim by fading the correction over a fixed inset in points.
-    code = CLEAR["label_band"](source, software)
-    if software:
-        return CLEAR["swap"](code, "1-ease((Math.abs(y)/Math.max(hh,.1)-.78)/.17)", "ease((hh-Math.abs(y)-2)/10)")
-    return CLEAR["swap"](code, "(1.0-smoothstep(0.78,0.95,abs(p.y)/max(body.y,0.1)))",
-                         "smoothstep(2.0,12.0,body.y-abs(p.y))")
-
-
 def bundle():
     web = HERE / "web"
     swap = CLEAR["swap"]
-    shader = panel_optics((RELAY / "glass/optics.wgsl").read_text()) + (RELAY / "web/glass.wgsl").read_text()
+    shader = (RELAY / "glass/optics.wgsl").read_text() + (RELAY / "web/glass.wgsl").read_text()
     gpu = (RELAY / "web/glass.js").read_text()
     gpu = swap(gpu, "h = 176", "h = Math.ceil((p.h+66)/32)*32")
-    cpu = panel_optics((RELAY / "web/canvas.js").read_text(), True)
+    cpu = (RELAY / "web/canvas.js").read_text()
     wasm = b64(OUT / "vantage.wasm")
     code = f'const bytes=Uint8Array.from(atob("{wasm}"),c=>c.charCodeAt(0));\nconst shader=\x60{shader}\x60;\n'
     code += gpu + cpu
@@ -86,7 +75,7 @@ def main():
     parser.add_argument("target", choices=["test", "stage", "wasm", "web", "apple", "mac", "ios"])
     target = parser.parse_args().target
     if target in ("apple", "mac", "ios"):
-        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target, panel_optics)
+        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target)
         return
     packages(SOURCE)
     if target == "stage":

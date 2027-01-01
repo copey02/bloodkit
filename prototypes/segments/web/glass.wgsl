@@ -72,16 +72,16 @@ fn cover(d:f32) -> f32 { return saturate(.5-d / u.track.w); }
     let n = lens.yz;
     // A weak magnifier in the centre, strong inward bending through the rolled edge.
     let bend = (n*rim*(10.+lift*5.)+l*(.08+.09*lift))*u.optics.z;
-    let glassRGB = samplePrint(p-bend, max(.4,u.finish.x*(.36-.23*rim)));
+    let glassRGB = samplePrint(p-bend, max(.4,u.finish.x*.24));
     let face = mix(white,vec3f(.21,.23,.26),dark);
-    let milk = mix(.52+tint*.42-rim*.39-lift*.14,1.,u.finish.w);
+    let milk = mix(.45+tint*.42-lift*.14,1.,u.finish.w);
     let spec = pow(abs(dot(n,normalize(vec2f(.55,.84)))),3.);
-    let glint = (1.-cover(lens.x+wall))*(.24+.67*spec) + rim*rim*(.07+.13*spec);
-    let bevel = exp(-abs(depth-1.55)*.9)*.105;
-    let fill = mix(glassRGB,face,milk) * (1.-bevel);
+    let glint = (1.-cover(lens.x+wall))*(.16+.48*spec);
+    let fill = mix(glassRGB,face,milk);
     let faceColor = mix(fill,white,glint*(1.-u.finish.w));
     color = mix(color,faceColor,b/max(.001,a+b-a*b));
   }
   let alpha = a+b-a*b;
-  return vec4f(saturate(color)*alpha,alpha);
+  let noise = (fract(52.9829189*fract(dot(pixel.xy,vec2f(0.06711056,0.00583715))))-0.5)/255.0;
+  return vec4f(saturate(color+noise*(1.0-u.finish.w))*alpha,alpha);
 }

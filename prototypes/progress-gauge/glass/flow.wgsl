@@ -61,11 +61,11 @@ fn haloBend(p:vec2f, q:vec4f, level:vec2f, body:vec4f, flow:vec4f, strength:f32)
   return strength*(wall+cap+zoom);
 }
 
-// A light accent or bright horizon can pass beneath the white readout.
-// Keep hue along the center of the bulb and release the limit at its rim.
+// A smooth shoulder protects the readout while preserving different bright tones.
 fn haloReadout(rgb:vec3f, radius:f32) -> vec3f {
-  let peak = max(0.45,max(rgb.x,max(rgb.y,rgb.z)));
-  return rgb*mix(0.45/peak,1.0,smoothstep(0.50,0.91,radius));
+  let p = max(rgb.x,max(rgb.y,rgb.z))/0.45;
+  let gain = 1.0/sqrt(sqrt(1.0+p*p*p*p));
+  return rgb*mix(gain,1.0,smoothstep(0.50,0.91,radius));
 }
 
 // A transparent channel, a saturated translucent core and a thin specular
@@ -84,9 +84,7 @@ fn haloShade(p:vec2f, q:vec4f, level:vec2f, raw:vec3f, body:vec4f, flow:vec4f, a
   }
   let u = saturate(abs(q.w));
   let light = pow(key,5.0)+0.79*pow(1.0-key,7.0);
-  let depth = max(0.0,-q.x);
-  let lip = exp(-abs(depth-min(2.25,flow.y*0.23))*1.35);
-  let edge = exp(-abs(depth-min(3.6,flow.y*0.32))*1.10);
+  let noise = lensNoise(p/px);
   let seam = exp(-abs(level.x)*1.20);
   let halo = exp(-abs(level.x)*0.24);
   let inner = 1.0-u*u;
@@ -99,16 +97,16 @@ fn haloShade(p:vec2f, q:vec4f, level:vec2f, raw:vec3f, body:vec4f, flow:vec4f, a
     let swell = exp(-abs(level.x+body.x*0.039)*0.54);
     color += accent*(0.16*swell+0.24*halo);
   }
-  color = color*(1.0-0.33*lip);
   color += accent*(glow*(0.35*halo+0.18*inner*liquid)+0.17*body.w);
-  let shine = rim*(0.28+0.80*light)+edge*light*0.63+seam*0.59+0.11*liquid*inner*key;
+  let shine = rim*(0.24+0.62*light)+seam*0.59+0.11*liquid*inner*key;
   color = mix(color,vec3f(0.97,0.995,1.0),saturate(shine));
   if (flow.x>2.5) {
     let crescent = exp(-abs(u-0.935)*45.0)*pow(key,14.0);
     color = haloReadout(saturate(color+vec3f(crescent*0.39)),u);
   }
   let glowA = glow*liquid*0.19*exp(-max(0.0,q.x)*0.33);
-  let shadow = 0.32*exp(-max(0.0,q.x-2.3*q.z)*0.42);
+  let shade = 0.32*exp(-max(0.0,q.x-2.3*q.z)*0.42);
+  let shadow = shade+noise*saturate(shade*255.0);
   let falloff = (1.0-smoothstep(10.0,16.0,q.x))*(1.0-a);
-  return vec4f(saturate(color)*a+accent*(glowA*falloff),a+(glowA+shadow)*falloff);
+  return vec4f(saturate(color+noise)*a+accent*(glowA*falloff),a+(glowA+shadow)*falloff);
 }

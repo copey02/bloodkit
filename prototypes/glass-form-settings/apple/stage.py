@@ -84,7 +84,7 @@ def field_surfaces(kit):
     }""")
 
 
-def stage(packages, target, panel_optics, art):
+def stage(packages, target, art):
     packages(NATIVE)
     with tempfile.TemporaryDirectory(dir=NATIVE.parent) as folder:
         fresh = Path(folder) / "native"
@@ -178,7 +178,7 @@ def stage(packages, target, panel_optics, art):
                 ![canvas hasEditingResponder]) [canvas becomeFirstResponder];
         });
     }""")
-    PANELS["metal"](kit, panel_optics)
+    PANELS["metal"](kit)
     LOOM["surfaces"](kit)
     field_surfaces(kit)
     subprocess.run(["./bin/bk", "shaders"], cwd=NATIVE, check=True)

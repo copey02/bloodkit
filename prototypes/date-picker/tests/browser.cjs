@@ -110,6 +110,9 @@ async function desktop(browser,gpu) {
   await p.evaluate(()=>{document.documentElement.dir="rtl";control.update()});
   await idle(p);
   assert((await center(cells(p).nth(0)))[0]>(await center(cells(p).nth(6)))[0]);
+  const glass=await center(p.locator("#stage canvas.optics:visible"));
+  const content=await center($("card"));
+  assert(content.every((v,i)=>Math.abs(v-glass[i])<1),"RTL dates slipped off the glass");
   await pick(p,month+10).click();assert.equal((await idle(p)).draft.start,month+10);
   await press("ArrowLeft");assert.equal((await idle(p)).focus,month+11);
   await p.evaluate(()=>{document.documentElement.dir="ltr";control.update()});

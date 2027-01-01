@@ -60,7 +60,7 @@ def surfaces(kit):
             '            r.w, mark.size, mark.weight, false, ink, VIBRANCY_NONE)\n        ctx_pop_clip(mut ctx)')
 
 
-def stage(packages, target, panel_optics, art):
+def stage(packages, target, art):
     packages(NATIVE)
     with tempfile.TemporaryDirectory(dir=NATIVE.parent) as folder:
         fresh = Path(folder) / "native"
@@ -92,7 +92,7 @@ def stage(packages, target, panel_optics, art):
     PANELS["controls"](kit)
     input_hooks(kit)
     keyboard(kit)
-    PANELS["metal"](kit, panel_optics)
+    PANELS["metal"](kit)
     surfaces(kit)
     subprocess.run(["./bin/bk", "shaders"], cwd=NATIVE, check=True)
     print(NATIVE, flush=True)

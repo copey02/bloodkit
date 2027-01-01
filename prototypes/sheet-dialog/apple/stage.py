@@ -156,10 +156,10 @@ def accessibility(kit):
         replace(path, marker, marker + "\n" + changed + "    }")
 
 
-def metal(kit, panel_optics):
+def metal(kit):
     (kit / "src/panel_surface.blood").write_text("namespace bloodkit\n\n" + (SRC / "surface.blood").read_text())
     shader = kit / "shaders/liquid_glass.metal"
-    glass = panel_optics(SHARED["metal_optics"]()) + (HERE.parent / "toast/apple/lens.metal").read_text()
+    glass = SHARED["metal_optics"]() + (HERE.parent / "toast/apple/lens.metal").read_text()
     # Relay's lensShadow reaches zero at 32 points. Extend only these
     # quads, so layout and accessibility consumers see the true glass face.
     pad = "    float padPx = isGlass * 1.5 * max(inst.params1.w, 1.0);"
@@ -178,7 +178,7 @@ def metal(kit, panel_optics):
     }""")
 
 
-def stage(packages, target, panel_optics):
+def stage(packages, target):
     packages(NATIVE)
     with tempfile.TemporaryDirectory(dir=NATIVE.parent) as folder:
         fresh = Path(folder) / "native"
@@ -208,7 +208,7 @@ def stage(packages, target, panel_optics):
     geometry(kit)
     controls(kit)
     accessibility(kit)
-    metal(kit, panel_optics)
+    metal(kit)
     subprocess.run(["./bin/bk", "shaders"], cwd=NATIVE, check=True)
     print(NATIVE, flush=True)
     if target != "apple":

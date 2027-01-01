@@ -84,7 +84,9 @@ fn paintLens(p:vec2f,lens:vec4f,below:vec4f) -> vec4f {
   let xy=p-vec2f(lens.x,u.marks.z);
   let q=surface(xy,lens.yz);
   let shadowDist=surface(xy-vec2f(0,1.5+lift*1.9),lens.yz).x;
-  let shadow=exp(-max(0.,shadowDist)*.36)*(.25+.11*lift);
+  let noise=(fract(52.9829189*fract(dot(xy/u.rail.w,vec2f(.06711056,.00583715))))-.5)/255.;
+  let shade=exp(-max(0.,shadowDist)*.36)*(.25+.11*lift);
+  let shadow=shade+noise*saturate(shade*255.);
   let base=below*(1.-shadow)+vec4f(.02,.05,.12,1.)*shadow;
   let a=cover(q.x);
   if(a<=0.){return base;}
@@ -98,15 +100,14 @@ fn paintLens(p:vec2f,lens:vec4f,below:vec4f) -> vec4f {
   let wall=max(.65,u.rail.w);
   let white=vec3f(1.);
   let face=mix(white,vec3f(.61,.68,.75),dark);
-  var glass=samplePhoto(src,max(.45,u.optics.z*(.49-.27*rim)));
+  var glass=samplePhoto(src,max(.45,u.optics.z*.37));
   let detail=track(src);
   glass=mix(glass,glass*(1.-detail.a)+detail.rgb,.72);
-  let milk=clamp(.50+.48*u.optics.y-.31*rim-.29*lift,.06,.99);
+  let milk=clamp(.43+.48*u.optics.y-.25*lift,.06,.99);
   let lights=pow(abs(dot(n,normalize(vec2f(.48,.88)))),3.);
-  let shine=(1.-cover(q.x+wall))*(.32+.66*lights)+rim*rim*.23*lights;
-  let bevel=exp(-abs(depth-1.45)*1.15)*.14;
-  var color=mix(glass,face,milk)*(1.-bevel)+.05*(1.-rim);
-  color=mix(color,white,saturate(shine));
+  let shine=(1.-cover(q.x+wall))*(.22+.55*lights);
+  var color=mix(glass,face,milk);
+  color=mix(color,white,saturate(shine))+noise;
   if(opaque>.5){color=mix(white,vec3f(.12),dark);color=mix(color,1.-color,1.-cover(q.x+1.5));}
   if(u.marks.x>0.){
     let needle=cover(max(abs(xy.x)-1.,abs(xy.y)-lens.z*.27));

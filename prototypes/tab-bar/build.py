@@ -17,62 +17,24 @@ COMPOSER = HERE.parent / "composer"
 GLASS = HERE.parent / "toast"
 
 
-def relay_sources():
-    """Use the shared renderer, including when testing the two PRs side by side."""
-    if (GLASS / "build.py").is_file():
-        return GLASS
-    revision = "72eabc7e4c0165120e4bd45d4b083a088dde0143"
-    folder = OUT / "relay" / revision
-    for name in ("build.py", "apple/meter.inc", "apple/lens.metal", "glass/optics.wgsl",
-                 "web/canvas.js", "web/glass.js", "web/glass.wgsl"):
-        data = subprocess.check_output(["git", "show", f"{revision}:prototypes/toast/{name}"], cwd=ROOT)
-        target = folder / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-    return folder
-
-
 def run(*args, cwd=HERE):
     subprocess.run(args, cwd=cwd, check=True)
 
 
-def label_band(source, software=False):
-    """Protect both the symbol and caption. Relay centers just one line.
-
-    Keep the optical rim intact. The luminance correction only engages on
-    pixels that would disappear into the foreground color.
-    """
-    profile = (
-        (("ease((d-4)/8)", "ease((d-1.25)/3.25)"),
-         ("(Math.abs(y)/Math.max(hh,.1)-.44)/.4", "(Math.abs(y)/Math.max(hh,.1)-.78)/.17"))
-        if software else
-        (("smoothstep(4.0,12.0,d)", "smoothstep(1.25,4.5,d)"),
-         ("smoothstep(0.44,0.84,abs(p.y)", "smoothstep(0.78,0.95,abs(p.y)"))
-    )
-    for old, new in profile:
-        if source.count(old) != 1:
-            raise ValueError(f"Update the two-line label profile for {old}")
-        source = source.replace(old, new)
-    return source
-
-
 def web():
-    glass = relay_sources()
     wasm = OUT / "tabbar.wasm"
     run("blood", "build", "tabbar_web.open", "--target", "wasm32-unknown-unknown",
         "--emit", "cdylib", "--opt", "z", "-o", wasm)
     src = HERE / "web"
     shared = HERE.parent / "segments/web"
-    optics = glass / "web"
+    optics = GLASS / "web"
     page = (src / "index.html").read_text()
     styles = [COMPOSER / "web/picker.css", shared / "style.css", src / "tabs.css", src / "style.css"]
     scripts = [shared / "icons.js", src / "bridge.js", optics / "glass.js", optics / "canvas.js",
                src / "tabs.js", src / "demo.js"]
     page = page.replace("/*STYLE*/", "\n".join(path.read_text() for path in styles))
-    page = page.replace("/*SHADER*/", label_band((glass / "glass/optics.wgsl").read_text()) + (optics / "glass.wgsl").read_text())
-    page = page.replace("/*SCRIPT*/", "\n".join(
-        label_band(path.read_text(), software=True) if path.name == "canvas.js" else path.read_text()
-        for path in scripts))
+    page = page.replace("/*SHADER*/", (GLASS / "glass/optics.wgsl").read_text() + (optics / "glass.wgsl").read_text())
+    page = page.replace("/*SCRIPT*/", "\n".join(path.read_text() for path in scripts))
     for name, path in [("WASMBASE64", wasm), ("ARTWORK", COMPOSER / "Headlands.jpg")]:
         page = page.replace(name, b64encode(path.read_bytes()).decode("ascii"))
     for name, flag in [("TabBar.html", "false"), ("Inline.html", "true")]:
@@ -103,8 +65,7 @@ def compat():
 
 def apple():
     """Stage hooks in a throwaway bk new workspace. The installed libraries stay untouched."""
-    glass = relay_sources()
-    shared = runpy.run_path(str(glass / "build.py"))
+    shared = runpy.run_path(str(GLASS / "build.py"))
     replace = shared["replace"]
     marker = NATIVE / ".tab-bar-prototype"
     if NATIVE.exists() and not marker.exists():
@@ -139,7 +100,7 @@ def apple():
 
     # Regions double as individually selectable VoiceOver tabs. Use the
     # normal canvas capture path for scrubs and its own keyboard focus ring.
-    shared["photo_meter"](kit, glass / "apple")
+    shared["photo_meter"](kit, GLASS / "apple")
     plan = kit / "src/ui_plan.blood"
     replace(plan, "pub struct UiCanvasRegion {",
             "pub struct UiCanvasRegion {\n    pub is_tab: bool = false\n    pub chosen: bool = false")
@@ -183,7 +144,7 @@ def apple():
 
     # A glass plate and the moving smaller lens both sample the same scene.
     shader = kit / "shaders/liquid_glass.metal"
-    lens = label_band(shared["metal_optics"]()) + (glass / "apple/lens.metal").read_text()
+    lens = shared["metal_optics"]() + (GLASS / "apple/lens.metal").read_text()
     replace(shader, "fragment float4 uiSurfaceFragment(", lens + "\nfragment float4 uiSurfaceFragment(")
     replace(shader, "        // Frosted: a blur",
             "        if (in.params4.x == 1.0) return toastPixel(in, sceneTex, glassMipTex);\n\n        // Frosted: a blur")

@@ -33,7 +33,7 @@ static float4 glintPixel(UIVertexOut in, texture2d<float> scene, texture2d<float
     } else {
         float3 q = lensSurface(p, body, float4(0.0));
         float alpha = saturate(0.5 - q.x / pixel);
-        result = lensShadow(q, body.w);
+        result = lensShadow(q, body.w, p / pixel);
         if (alpha > 0.0) {
             float3 rgb = in.fillColor.rgb;
             if (in.params1.z > 0.5) {

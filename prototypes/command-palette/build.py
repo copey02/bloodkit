@@ -59,17 +59,6 @@ def stage():
     shutil.copy2(HERE / "workspace.blood.in", SOURCE / "workspace.blood")
 
 
-def optics(metal=False):
-    # A soft shoulder keeps the sky and water distinct behind a tall panel.
-    return GLASS["swap"](GLASS["optics"](metal), "0.414/max(0.001,rms)",
-                         "0.445/sqrt(0.198025+rms*rms)")
-
-
-def renderer():
-    return GLASS["swap"](GLASS["renderer"](), ".414/Math.max(.001,rms)",
-                         ".445/Math.sqrt(.198025+rms*rms)")
-
-
 def web():
     wasm = OUT / "palette.wasm"
     run("blood", "build", "palette_web.open", "--target", "wasm32-unknown-unknown",
@@ -81,8 +70,8 @@ def web():
     scripts = [shared / "icons.js", FOLIO / "web/icons.js", src / "icons.js", src / "bridge.js",
                src / "surface.js", src / "palette.js", src / "demo.js"]
     page = page.replace("/*STYLE*/", "\n".join(path.read_text() for path in styles))
-    page = page.replace("/*SHADER*/", optics())
-    page = page.replace("/*SCRIPT*/", renderer() + "\n".join(path.read_text() for path in scripts))
+    page = page.replace("/*SHADER*/", GLASS["optics"]())
+    page = page.replace("/*SCRIPT*/", GLASS["renderer"]() + "\n".join(path.read_text() for path in scripts))
     for name, path in zip(["WASMBASE64", "ARTWORK", "NIGHT_DRIVE", "LOW_TIDE"], [wasm, *IMAGES]):
         page = page.replace(name, b64encode(path.read_bytes()).decode("ascii"))
     for name, flag in [("CommandPalette.html", "false"), ("Inline.html", "true")]:
@@ -274,7 +263,7 @@ def apple():
 
     # Metal samples the native scene using the same edge profile as WebGPU.
     shader = kit / "shaders/liquid_glass.metal"
-    lens = optics(metal=True)
+    lens = GLASS["optics"](metal=True)
     replace(shader, "fragment float4 uiSurfaceFragment(", lens + "\nfragment float4 uiSurfaceFragment(")
     replace(shader, "        // Frosted: a blur",
             "        if (in.params4.x == 1.0) return toastPixel(in, sceneTex, glassMipTex);\n\n        // Frosted: a blur")

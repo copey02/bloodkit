@@ -125,6 +125,60 @@ async function desktop(browser,gpu){
   console.log((gpu?"WebGPU":"Canvas")+" desktop, gestures, stack, retry, style copy and photo replacement passed");
 }
 
+// Force the same foreground on each end of a gray ramp. The old label mask
+// flattened the darker or brighter half and left a stripe on a uniform face.
+async function response(page,gpu) {
+  const cases=await page.evaluate(async useGPU=>{
+    const errors=[],engine=useGPU?await webGPU(e=>errors.push(String(e))):canvasGlass();
+    const source=document.createElement("canvas"),card=document.createElement("canvas");
+    const w=source.width=641,h=source.height=349;
+    const g=source.getContext("2d",{willReadFrequently:true});
+    const pose={x:160,y:87,w:288,h:118,radius:24,tension:0,bx:160,by:87,br:0,opacity:1};
+    const result=[];
+    for(const flat of [false,true]) {
+      const ramp=g.createLinearGradient(45,0,w-45,0);
+      ramp.addColorStop(0,"black");ramp.addColorStop(1,"white");
+      g.fillStyle=flat?"#767676":ramp;
+      g.fillRect(0,0,w,h);
+      const image=new Image();
+      image.src=source.toDataURL();
+      await image.decode();
+      if(useGPU)await engine.upload(image);
+      for(const light of [true,false])for(const blur of [1.5,9]) {
+        const glass=[.9,blur===9?1.32:1.14,blur,+light,...(light?[1,1,1]:[.025,.035,.055]),blur===9?.2:.05];
+        engine.draw(card,pose,{width:320,height:174,image},glass,2,false);
+        g.drawImage(card,320-card.width/2,174-card.height/2);
+        const {data}=g.getImageData(80,64,480,220);
+        const red=(x,y)=>data[(y*480+x)*4];
+        const samples=[];
+        if(flat) {
+          for(let y=0;y<220;y++) {
+            let total=0;
+            for(let x=40;x<440;x++)total+=red(x,y);
+            samples.push(total/400);
+          }
+        } else {
+          for(let x=0;x<480;x+=32) {
+            let total=0;
+            for(let y=90;y<130;y++)total+=red(x,y);
+            samples.push(total/40);
+          }
+        }
+        result.push({flat,light,blur,samples});
+      }
+    }
+    if(useGPU)engine.close();
+    if(errors.length)throw Error(errors.join(", "));
+    return result;
+  },gpu);
+  for(const {flat,light,blur,samples} of cases) {
+    const label=(gpu?"WebGPU":"Canvas")+" light="+light+" blur="+blur;
+    if(flat)assert.ok(Math.max(...samples)-Math.min(...samples)<.3,label+" changed across the panel");
+    else assert.ok(samples.every((v,i)=>!i||v>samples[i-1]+.3),label+" lost gray levels");
+  }
+  return cases.flatMap(c=>c.samples);
+}
+
 // Read the composited glass with the label hidden. Reading the WebGPU
 // canvas itself after presentation can return an empty swap-chain image.
 async function optics(browser,gpu) {
@@ -197,13 +251,14 @@ async function optics(browser,gpu) {
       await p.evaluate(()=>{style.refraction=.9; sync("refraction")});
     }
   }
+  const tones=await response(p,gpu);
   await p.emulateMedia({contrast:"more"});
   const flat=await label();
   assert.ok(flat.band.every(c=>c===255) && !flat.white && flat.minimum>17);
   await close();
   console.log(gpu?"WebGPU":"Canvas","minimum label contrast",
     Object.entries(captures).map(([name,c])=>name+" "+c.minimum.toFixed(2)).join(", "));
-  return captures;
+  return {captures,tones};
 }
 
 async function phone(browser){
@@ -231,7 +286,10 @@ async function phone(browser){
   const browser=await chromium.launch({headless:true,channel:"chrome"});
   try {
     await Promise.all([desktop(browser,false),desktop(browser,true),phone(browser)]);
-    const cpu=await optics(browser,false), gpu=await optics(browser,true);
+    const {captures:cpu,tones:a}=await optics(browser,false);
+    const {captures:gpu,tones:b}=await optics(browser,true);
+    assert.equal(a.length,b.length);
+    assert.ok(a.every((v,i)=>Math.abs(v-b[i])<3),"gray ramp differs between renderers");
     for(const name of Object.keys(cpu)){
       const a=cpu[name],b=gpu[name];
       assert.equal(a.white,b.white);

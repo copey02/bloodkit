@@ -49,10 +49,10 @@ def b64(file):
 def bundle():
     web = HERE / "web"
     swap = CLEAR["swap"]
-    shader = CLEAR["label_band"]((RELAY / "glass/optics.wgsl").read_text()) + (RELAY / "web/glass.wgsl").read_text()
+    shader = (RELAY / "glass/optics.wgsl").read_text() + (RELAY / "web/glass.wgsl").read_text()
     gpu = (RELAY / "web/glass.js").read_text()
     gpu = swap(gpu, "h = 176", "h = Math.ceil((p.h+66)/32)*32")
-    cpu = CLEAR["label_band"]((RELAY / "web/canvas.js").read_text(), True)
+    cpu = (RELAY / "web/canvas.js").read_text()
     wasm = b64(OUT / "cadence.wasm")
     code = f'const bytes=Uint8Array.from(atob("{wasm}"),c=>c.charCodeAt(0));\nconst shader=\x60{shader}\x60;\n'
     code += gpu + cpu

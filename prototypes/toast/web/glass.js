@@ -65,6 +65,28 @@ async function webGPU(fail) {
   const uniforms=new Float32Array(24);
   const buffer=device.createBuffer({size:uniforms.byteLength,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.UNIFORM});
   const sampler=device.createSampler({magFilter:"linear",minFilter:"linear",mipmapFilter:"linear"});
+  const down=device.createRenderPipeline({
+    layout:"auto",vertex:{module,entryPoint:"vertex"},
+    fragment:{module,entryPoint:"downsample",targets:[{format:"rgba8unorm"}]}
+  });
+  function pyramidSteps(texture,levels) {
+    const view=i=>texture.createView({baseMipLevel:i,mipLevelCount:1});
+    const steps=[];
+    for(let i=1;i<levels;i++)steps.push({
+      view:view(i),bind:device.createBindGroup({layout:down.getBindGroupLayout(0),entries:[
+        {binding:1,resource:view(i-1)},{binding:2,resource:sampler}
+      ]})
+    });
+    return steps;
+  }
+  function filterPyramid(steps) {
+    const encoder=device.createCommandEncoder();
+    for(const {view,bind} of steps){
+      const pass=encoder.beginRenderPass({colorAttachments:[{view,loadOp:"clear",storeOp:"store"}]});
+      pass.setPipeline(down);pass.setBindGroup(0,bind);pass.draw(3);pass.end();
+    }
+    device.queue.submit([encoder.finish()]);
+  }
   let texture, group, generation=0;
   return {
     async upload(image) {
@@ -75,14 +97,12 @@ async function webGPU(fail) {
       const next=device.createTexture({format:"rgba8unorm",size:[w,h],mipLevelCount:levels,
         usage:GPUTextureUsage.COPY_DST|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.RENDER_ATTACHMENT});
       try {
-        for(let mipLevel=0;mipLevel<levels;mipLevel++) {
-          const size=[Math.max(1,w>>mipLevel),Math.max(1,h>>mipLevel)];
-          const bitmap=await createImageBitmap(image,{resizeWidth:size[0],resizeHeight:size[1],resizeQuality:"high"});
-          try {
-            if(token!==generation){next.destroy();return false}
-            device.queue.copyExternalImageToTexture({source:bitmap},{texture:next,mipLevel},size);
-          } finally {bitmap.close()}
-        }
+        const bitmap=await createImageBitmap(image,{resizeWidth:w,resizeHeight:h,resizeQuality:"high"});
+        try {
+          if(token!==generation){next.destroy();return false}
+          device.queue.copyExternalImageToTexture({source:bitmap},{texture:next},[w,h]);
+        } finally {bitmap.close()}
+        filterPyramid(pyramidSteps(next,levels));
       } catch(error) {next.destroy();throw error}
       texture?.destroy();texture=next;
       group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[

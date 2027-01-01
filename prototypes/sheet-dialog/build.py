@@ -44,16 +44,15 @@ def b64(file):
 
 
 VANTAGE = HERE.parent / "sidebar-inspector"
-panel_optics = runpy.run_path(str(VANTAGE / "build.py"))["panel_optics"]
 
 
 def bundle():
     web = HERE / "web"
     swap = CLEAR["swap"]
-    shader = panel_optics((RELAY / "glass/optics.wgsl").read_text()) + (RELAY / "web/glass.wgsl").read_text()
+    shader = (RELAY / "glass/optics.wgsl").read_text() + (RELAY / "web/glass.wgsl").read_text()
     gpu = (RELAY / "web/glass.js").read_text()
     gpu = swap(gpu, "h = 176", "h = Math.ceil((p.h+66)/32)*32")
-    cpu = panel_optics((RELAY / "web/canvas.js").read_text(), True)
+    cpu = (RELAY / "web/canvas.js").read_text()
     wasm = b64(OUT / "aloft.wasm")
     code = f'const bytes=Uint8Array.from(atob("{wasm}"),c=>c.charCodeAt(0));\nconst shader=\x60{shader}\x60;\n'
     code += gpu + cpu
@@ -89,7 +88,7 @@ def main():
     parser.add_argument("target", choices=["test", "stage", "wasm", "web", "apple", "mac", "ios"])
     target = parser.parse_args().target
     if target in ("apple", "mac", "ios"):
-        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target, panel_optics)
+        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target)
         return
     packages(SOURCE)
     if target == "stage":
