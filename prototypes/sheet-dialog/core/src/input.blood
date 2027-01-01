@@ -1,0 +1,115 @@
+namespace glassmodal
+
+fn Control.activate(mut c: Control, id: str) -> str {
+    let live = for t in c.frame_state.targets.view_of() { if id == t.id { break true } } else { false }
+    if !live { return "" }
+    if id == "open" { c.present("sheet"); return "open" }
+    if id == "close" || id == "cancel" { return c.dismiss() }
+    if id == "submit" || id == "primary" || id == "destructive" {
+        c.present("closed")
+        return id.clone()
+    }
+    if id == "remove" && c.model.alert is .Some(_) { c.present("alert"); return "alert" }
+    if id == "style" { return "style" }
+    if id == "grip" || id == "more" {
+        if c.model.sheet.details.len() == 0u64 { return c.dismiss() }
+        c.expand(!c.expanded)
+        return "detent"
+    }
+    if id == "next" || id == "back" {
+        if id == "next" && c.page + 1u64 < c.frame_state.layout.pages { c.page += 1u64 }
+        if id == "back" && c.page > 0u64 { c.page -= 1u64 }
+        if c.focus == id {
+            if c.page + 1u64 == c.frame_state.layout.pages { c.focus = "back" }
+            if c.page == 0u64 { c.focus = "next" }
+        }
+        c.frame_state.targets.clear()
+        return "page"
+    }
+    for i in 0..c.model.sheet.rows.len() {
+        let row = c.model.sheet.rows[i]
+        let value = row.number
+        if id == "plus-${row.id}" && value < row.maximum { value += 1i32 }
+        if id == "minus-${row.id}" && value > row.minimum { value -= 1i32 }
+        if id == "cycle-${row.id}" && row.options.len() > 0u64 {
+            value = (value + 1i32) % row.options.len().to_i32()
+        }
+        for j in 0..row.options.len() {
+            if id == "choice-${j}-${row.id}" { value = j.to_i32(); break }
+        }
+        if value != row.number {
+            let changed = "change-${row.id}"
+            c.model.sheet.rows[i].number = value
+            return move changed
+        }
+    }
+    ""
+}
+
+priv fn Control.cycle(mut c: Control, forward: bool) {
+    let list = c.frame_state.targets
+    let n = list.len()
+    if n == 0u64 { return }
+    let at = if forward { n - 1u64 } else { 0u64 }
+    for i in 0..n { if list[i].id == c.focus { at = i; break } }
+    c.focus = list[(at + (if forward { 1u64 } else { n - 1u64 })) % n].id.clone()
+}
+
+priv fn Control.key(mut c: Control, key: str) -> str {
+    let busy = c.press is .Some(_)
+    c.cancel()
+    if key == "escape" && busy { return "" }
+    c.keyboard = true
+    c.snap = true
+    if key == "escape" { return c.dismiss() }
+    if key == "enter" || key == "space" {
+        if c.focus == "" { return "" }
+        return c.activate(c.focus.clone())
+    }
+    if c.mode == "closed" { return "" }
+    if c.mode == "sheet" && key == "remove" { return c.activate("remove") }
+    if c.mode == "sheet" && (key == "up" || key == "down") && c.model.sheet.details.len() > 0u64 {
+        c.expand(key == "up")
+        return "detent"
+    }
+    if key == "tab" || key == "right" || key == "down" { c.cycle(true) }
+    if key == "backtab" || key == "left" || key == "up" { c.cycle(false) }
+    ""
+}
+
+/// Returns host commands. Edits stay in the draft until the host receives
+/// submit. Only visible, enabled targets accept accessibility activation.
+pub fn Control.handle(mut c: Control, event: Event) -> str {
+    match event {
+        .Open => {
+            if c.mode == "closed" { c.present("sheet"); return "open" }
+        },
+        .Confirm => {
+            if c.mode != "alert" && c.model.alert is .Some(_) { c.present("alert"); return "alert" }
+        },
+        .Dismiss => return c.dismiss(),
+        .Pointer(phase, at, time) => return c.pointer(phase, at, time),
+        .Activate(id) => {
+            c.cancel()
+            c.keyboard = false
+            return c.activate(id)
+        },
+        .Key(key) => return c.key(key),
+        .Focus(id) => {
+            c.keyboard = id != ""
+            for t in c.frame_state.targets.view_of() {
+                if t.id == id { c.focus = id.clone(); break }
+            }
+        },
+        .Expand(full) => {
+            if c.mode == "sheet" {
+                c.cancel()
+                c.expand(full)
+                return "detent"
+            }
+        },
+        .Cancel => c.cancel(),
+        .Suspend => { c.cancel(); c.snap = true },
+    }
+    ""
+}

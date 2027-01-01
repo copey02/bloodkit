@@ -1,0 +1,155 @@
+namespace glassmodal
+
+@derive(Copy, Eq)
+struct Spring { x: f32 = 0.0, speed: f32 = 0.0 }
+
+/// Fade the backdrop without waiting for the sheet to come to rest.
+fn Spring.step(mut s: Spring, to: f32, dt: f32, rate: f32, snap: bool) -> bool {
+    if !snap {
+        let d = s.x - to
+        let v = s.speed + rate * d
+        let decay = (-rate * dt).exp()
+        s.x = to + (d + v * dt) * decay
+        s.speed = (s.speed - rate * v * dt) * decay
+        if (s.x - to).abs() > 0.0007 || s.speed.abs() > 0.025 { return true }
+    }
+    s = Spring { x: to }
+    false
+}
+
+fn Control.cancel(mut c: Control) {
+    c.press = .None
+    c.panel.cancel()
+    c.hover = ""
+}
+
+fn Control.expand(mut c: Control, full: bool) {
+    c.reveal_details = full && !c.expanded
+    c.expanded = full && c.model.sheet.details.len() > 0u64
+    c.page = 0u64
+    let _ = c.panel.show(if c.expanded { .Full } else { .Medium })
+}
+
+fn Control.present(mut c: Control, next: str) {
+    if next == c.mode { return }
+    c.cancel()
+    let old = c.mode.clone()
+    c.mode = next.clone()
+    c.frame_state.targets.clear()
+    c.exiting = ""
+    if next == "closed" {
+        c.exiting = old.clone()
+        let _ = c.panel.show(.Closed)
+        c.focus = "open"
+    } else if next == "sheet" {
+        if old == "alert" {
+            c.focus = "remove"
+            c.transition = Spring { x: 0.53 }
+        } else {
+            c.expand(false)
+            c.focus = "submit"
+        }
+    } else {
+        c.return_sheet = old == "sheet"
+        c.focus = "primary"
+        if c.return_sheet { c.transition = Spring { x: 0.52 } }
+    }
+}
+
+fn Control.dismiss(mut c: Control) -> str {
+    if c.mode == "alert" {
+        c.present(if c.return_sheet { "sheet" } else { "closed" })
+        return "cancel"
+    }
+    if c.mode == "sheet" { c.present("closed"); return "dismiss" }
+    ""
+}
+
+/// Drift's coincident peek and medium stops give this sheet two heights.
+/// The panel is measured in the safe pane so it never needs display pixels.
+fn Control.animate(mut c: Control, mut f: Frame, ms: f32, snap: bool) {
+    let lane = f.layout.pane
+    let l = f.layout.clone()
+    let scale = c.style.resolved()
+    let open = c.mode != "closed"
+    let duration = clamp(ms, 0.0, 700.0)
+    f.moving = c.transition.step(if open { 1.0 } else { 0.0 }, duration * 0.001, 32.0, snap)
+    let amount = clamp(c.transition.x, 0.0, 1.0)
+    let sheet = f.modal == "sheet"
+    c.panel.style = floatpanel.Style { presentation: .Drawer, inset: 0.0, drawer_width: scale.width,
+        radius: high(0.0, scale.radius - 4.0), liquid: 0.75 }
+    c.panel.advance(floatpanel.View { width: lane.w, height: lane.h, compact: true },
+        floatpanel.Box {}, floatpanel.Heights { peek: l.medium, medium: l.medium, full: l.large }, if snap { 1000.0 } else { duration })
+    let body = l.body
+    f.opacity = amount
+    if sheet && l.drawer {
+        let v = c.panel.frame
+        body.y = lane.y + v.body.y
+        body.h = v.body.h
+        f.dragging = c.panel.dragging
+        f.moving = f.moving || c.panel.moving
+        f.tension = v.tension
+        f.opacity = low(amount, v.opacity)
+        if c.panel.dragging { f.opacity = v.opacity }
+        let grip = low(106.0, high(44.0, body.w - 208.0))
+        f.layout.grip = rect(cx(body) - grip * 0.5, body.y, grip, 44.0)
+    } else if f.modal != "" {
+        let distance = if sheet { -17.0f32 } else { 8.0f32 }
+        body.y = clamp(body.y + (1.0 - amount) * distance, lane.y, high(lane.y, lane.bottom() - body.h))
+        f.tension = 0.35 * (1.0 - amount)
+    }
+    f.shade = f.opacity * (if sheet { 0.14f32 } else { 0.24f32 })
+    f.layout.body = body
+}
+
+priv fn Frame.hit_test(f: Frame, p: contextmenu.Point) -> str {
+    for t in f.targets.view_of() { if t.box.contains(p) { return t.id.clone() } }
+    ""
+}
+
+fn Control.pointer(mut c: Control, phase: Phase, at: contextmenu.Point, time: f64) -> str {
+    if phase is .Cancel || !at.valid() || !std.f64.is_finite(time) { c.cancel(); return "" }
+    let key = c.frame_state.hit_test(at)
+    if phase is .Hover {
+        if c.press is .None { c.hover = key.clone() }
+        return ""
+    }
+    let l = c.frame_state.layout
+    let y = at.y - l.pane.y
+    if phase is .Down {
+        c.cancel()
+        c.keyboard = false
+        let outside = !l.body.contains(at)
+        let drag = c.mode == "sheet" && l.drawer && !outside && (key == "" || key == "grip")
+        if drag { let _ = c.panel.input(.Down, y, time * 1000.0) }
+        c.press = .Some(Press { key: move key, start: at, outside, track: drag && c.panel.held })
+        return ""
+    }
+    let .Some(p) = c.press.take() else { return "" }
+    let dx = (p.start.x - at.x).abs()
+    let dy = (p.start.y - at.y).abs()
+    if dx > 7.0 || dy >= 4.0 { p.moved = true }
+    if p.track && dx > 8.0 && dx > dy && !c.panel.dragging {
+        c.panel.cancel()
+        p.track = false
+    }
+    if phase is .Move {
+        if p.track { let _ = c.panel.input(.Move, y, time * 1000.0) }
+        c.press = .Some(move p)
+        return ""
+    }
+    if p.track {
+        if !c.panel.dragging && dy < 4.0 { c.panel.cancel() }
+        else {
+            let _ = c.panel.input(.Up, y, time * 1000.0)
+            if c.panel.detent is .Closed { return c.dismiss() }
+            if c.panel.detent is .Peek { let _ = c.panel.show(.Medium) }
+            c.expand(c.panel.detent is .Full)
+            return "detent"
+        }
+    }
+    if p.moved { return "" }
+    if p.key != "" && p.key == key { return c.activate(key) }
+    if p.outside && !l.body.contains(at) && c.mode == "sheet" { return c.dismiss() }
+    ""
+}

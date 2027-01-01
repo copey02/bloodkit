@@ -1,0 +1,122 @@
+namespace glassmodal
+
+/// Options make a single-choice row. A range makes a stepper. Rows with
+/// neither are read-only facts. Put additional facts in Sheet.details.
+@derive(Eq, std.Json)
+pub struct Row {
+    pub id: str
+    pub title: str
+    pub symbol: str = ""
+    pub value: str = ""
+    pub options: Vec<str> = Vec.new()
+    pub number: i32 = 0i32
+    pub minimum: i32 = 0i32
+    pub maximum: i32 = 0i32
+}
+
+@derive(Eq, std.Json)
+pub struct Sheet {
+    pub title: str
+    pub subtitle: str = ""
+    pub primary: str = "Done"
+    pub rows: Vec<Row> = Vec.new()
+    pub details: Vec<Row> = Vec.new()
+    pub more: str = "Details"
+    pub customize: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Alert {
+    pub title: str
+    pub message: str = ""
+    pub symbol: str = "exclamationmark.triangle"
+    pub trigger: str = "Remove"
+    pub primary: str = "Confirm"
+    pub destructive: str = ""
+    pub cancel: str = "Cancel"
+}
+
+@derive(Eq, std.Json)
+pub struct Model {
+    pub sheet: Sheet
+    pub alert: Option<Alert> = .None
+    pub launch: str = "Open sheet"
+    pub status: str = ""
+    pub leading: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Down, Move, Up, Cancel, Hover }
+
+/// Local coordinates are logical points. Pointer time is monotonic seconds.
+@derive(Eq)
+pub enum Event {
+    Open, Confirm, Dismiss, Activate(str), Focus(str), Key(str), Expand(bool),
+    Pointer(Phase, contextmenu.Point, f64), Cancel, Suspend,
+}
+
+@derive(Eq)
+struct Press {
+    key: str
+    start: contextmenu.Point
+    track: bool = false
+    moved: bool = false
+    outside: bool = false
+}
+
+pub struct Control {
+    pub model: Model
+    pub style: Style = Style {}
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub focus: str = ""
+    pub mode: str = "closed"
+    pub expanded: bool = false
+    panel: floatpanel.Panel = floatpanel.Panel {}
+    press: Option<Press> = .None
+    frame_state: Frame = Frame {}
+    transition: Spring = Spring {}
+    ready: bool = false
+    snap: bool = false
+    return_sheet: bool = false
+    exiting: str = ""
+    page: u64 = 0u64
+    reveal_details: bool = false
+    hover: str = ""
+    keyboard: bool = false
+}
+
+fn Sheet.normalize(mut s: Sheet) {
+    // Details have no edit command. Present a malformed editable detail
+    // as a fact, without an unreachable stepper or choice target.
+    for i in 0..s.details.len() {
+        s.details[i].options.clear()
+        s.details[i].maximum = s.details[i].minimum
+    }
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        if r.options.len() > 0u64 {
+            s.rows[i].number = std.num.clamp(r.number, 0i32, r.options.len().to_i32() - 1i32)
+        } else if r.maximum > r.minimum {
+            s.rows[i].number = std.num.clamp(r.number, r.minimum, r.maximum)
+        }
+    }
+}
+
+pub fn Control.new(move model: Model) -> Control {
+    model.sheet.normalize()
+    Control { model: move model }
+}
+
+/// A replacement invalidates old hit targets, including an in-flight press.
+pub fn Control.replace(mut c: Control, move model: Model) {
+    c.cancel()
+    model.sheet.normalize()
+    c.model = move model
+    if c.mode == "alert" && c.model.alert is .None { let _ = c.dismiss() }
+    c.focus = ""
+    c.hover = ""
+    c.page = 0u64
+    c.reveal_details = false
+    c.frame_state.targets.clear()
+    c.snap = true
+}

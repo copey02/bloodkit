@@ -1,0 +1,115 @@
+namespace glassmodal
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box { contextmenu.Box { x, y, w, h } }
+fn cx(b: contextmenu.Box) -> f32 { b.x + b.w * 0.5 }
+fn cy(b: contextmenu.Box) -> f32 { b.y + b.h * 0.5 }
+fn low(a: f32, b: f32) -> f32 { std.num.min(a, b) }
+fn high(a: f32, b: f32) -> f32 { std.num.max(a, b) }
+
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub pane: contextmenu.Box = contextmenu.Box {}
+    pub body: contextmenu.Box = contextmenu.Box {}
+    pub grip: contextmenu.Box = contextmenu.Box {}
+    pub scale: f32 = 1.0
+    pub drawer: bool = false
+    pub split: bool = false
+    pub tight: bool = false
+    pub header: f32 = 0.0
+    pub footer: f32 = 0.0
+    pub nav: f32 = 0.0
+    pub medium: f32 = 0.0
+    pub large: f32 = 0.0
+    pub room: f32 = 0.0
+    pub page: u64 = 0u64
+    pub pages: u64 = 1u64
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+}
+
+fn Row.height(r: Row, s: f32) -> f32 {
+    if r.options.len() > 0u64 { 94.0 + (s - 1.0) * 24.0 }
+    else if r.maximum > r.minimum { 62.0 + (s - 1.0) * 22.0 }
+    else { 45.0 + (s - 1.0) * 24.0 }
+}
+
+priv fn total(rows: Vec<Row>, scale: f32) -> f32 {
+    let h = 0.0f32
+    for r in rows.view_of() { h = h + r.height(scale) }
+    h
+}
+
+/// Partition by complete rows, so a page break never bisects a control.
+/// When the sheet cannot grow, jump to the page containing the first
+/// new row. An index past the last row keeps the requested page.
+fn Layout.pack(mut l: Layout, rows: Vec<Row>, requested: u64, reveal: u64) {
+    let wanted = requested
+    let first = 0u64
+    let offset = 0.0f32
+    let page = 0u64
+    l.end = rows.len()
+    for i in 0..rows.len() {
+        let h = low(l.room, rows[i].height(l.scale))
+        if offset + h > l.room + 0.01 {
+            if page == wanted { l.end = i }
+            page += 1u64
+            first = i
+            if page <= wanted { l.start = i }
+            offset = 0.0
+        }
+        if i == reveal {
+            wanted = page
+            l.start = first
+            l.end = rows.len()
+        }
+        offset = offset + h
+    }
+    l.pages = page + 1u64
+    l.page = std.num.min(page, wanted)
+}
+
+fn Control.measure(c: Control) -> Layout {
+    let v = c.view
+    let leading = v.lane(contextmenu.Point {})
+    let trailing = v.lane(contextmenu.Point { x: v.width, y: v.height })
+    let split = leading != trailing
+    let lane = if split && c.model.leading { leading } else { trailing }
+    let s = clamp(v.scale, 1.0, 1.42, 1.0)
+    let drawer = !split && v.touch && (v.width < 616.0 || v.height < 520.0)
+    let width = low(lane.w, c.style.resolved().width)
+    // Fit both editing rows in a landscape phone before allocating a pager.
+    let growth = (s - 1.0) * 46.0
+    let compact = drawer && lane.h < 388.0 + growth
+    let tight = lane.h < 360.0 + growth || (compact && width < 254.0)
+    let header = if tight { 58.0f32 } else if compact { 86.0f32 } else if drawer { 102.0f32 } else { 83.0f32 }
+    let footer = if tight { 62.0f32 } else if compact { 68.0f32 } else { 80.0f32 }
+    let main = total(c.model.sheet.rows, s)
+    let extra = total(c.model.sheet.details, s)
+    let nav = if lane.h >= 275.0 && (extra > 0.0 || main + header + footer > lane.h) { 50.0f32 } else { 0.0f32 }
+    let medium = low(lane.h, header + main + nav + footer)
+    let large = low(lane.h, medium + extra)
+    let h = if c.expanded { large } else { medium }
+    let x = cx(lane) - width * 0.5
+    let y = if drawer { lane.bottom() - h } else { cy(lane) - h * 0.5 }
+    Layout { pane: lane, body: rect(x, y, width, h), scale: s, drawer, split, tight,
+        medium, large, header, footer, nav, room: high(0.0, h - header - nav - footer) }
+}
+
+fn Layout.alert(mut l: Layout, alert: Alert) {
+    let lane = l.pane
+    let width = low(lane.w, 332.0 + 116.0 * (l.scale - 1.0))
+    let actions = if alert.destructive == "" { 2.0f32 } else { 3.0f32 }
+    let height = low(lane.h, 158.0 + 56.0 * actions + 46.0 * (l.scale - 1.0))
+    l.body = rect(cx(lane) - width * 0.5, cy(lane) - height * 0.5, width, height)
+}
+
+pub fn Control.viewport(mut c: Control, view: contextmenu.View) {
+    if c.view == view { return }
+    c.cancel()
+    c.view = view
+    c.frame_state.targets.clear()
+    c.snap = true
+    c.hover = ""
+    c.page = 0u64
+    c.reveal_details = c.expanded
+}
