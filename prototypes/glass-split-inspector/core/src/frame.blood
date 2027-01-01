@@ -1,0 +1,128 @@
+namespace loomkit
+
+fn Split.viewer(mut s: Split, mut p: Paint, b: contextmenu.Box) {
+    let c = s.nav.model.content
+    let slots = std.num.min(7u64, (std.num.max(0.0f32, b.w - 8.0) / 44.0).to_u64())
+    if slots < 2u64 || b.h < 52.0 { return }
+    let base = if s.has_inspector() { 2u64 } else { 1u64 }
+    let style = s.customize && slots > base && (slots > base + 2u64 || c.tools.len() <= slots - base - 1u64)
+    let fixed = base + (if style { 1u64 } else { 0u64 })
+    let more = c.tools.len() > slots - fixed
+    let per = slots - fixed - (if more && slots > fixed { 1u64 } else { 0u64 })
+    let count = if per == 0u64 { 1u64 } else { divide_up(c.tools.len(), per) }
+    s.tool_page = s.tool_page % count
+    let start = s.tool_page * per
+    let n = std.num.min(c.tools.len() - start, per)
+    let buttons = fixed + n + (if count > 1u64 { 1u64 } else { 0u64 })
+    let step = std.num.min(49.0f32, (b.w - 8.0) / buttons.to_f32())
+    let w = step * buttons.to_f32() + 8.0
+    let offset = std.num.min(13.0f32, std.num.max(0.0f32, (b.h - 138.0) * 0.1))
+    let top = box(cx(b) - w * 0.5, b.y + offset, w, 52.0)
+    p.lens("tools", top, 26.0)
+    let slot = box(top.x + 4.0, top.y + 4.0, step, 44.0)
+    let nav = s.sidebar_open && !s.layout.compact
+    let info = s.inspector_open && !s.layout.compact
+    p.control("sidebar", "canvas", if nav { "Hide sidebar" } else { "Show sidebar" }, slot, "sidebar.left", ButtonState { selected: nav })
+    for i in 0..n {
+        let tool = c.tools[start + i]
+        slot.x += step
+        p.control("tool-${tool.id}", "canvas", tool.label, slot, tool.symbol, ButtonState { selected: tool.selected })
+    }
+    if count > 1u64 {
+        slot.x += step
+        p.control("more", "canvas", "More tools", slot, "ellipsis")
+    }
+    if style {
+        slot.x += step
+        p.control("style", "canvas", "Customize glass", slot, "slider.horizontal.3")
+    }
+    if s.has_inspector() {
+        slot.x += step
+        p.control("inspector", "canvas", if info { "Hide inspector" } else { "Show inspector" }, slot, "sidebar.right", ButtonState { selected: info })
+    }
+    if b.h < 129.0 || (!c.paging && c.title == "") { return }
+    let length = std.num.min(b.w, 264.0 + 48.0 * (p.scale - 1.0))
+    let foot = box(cx(b) - length * 0.5, b.bottom() - offset - 58.0, length, 58.0)
+    p.lens("document", foot, 29.0)
+    let inset_x = if c.paging { 49.0f32 } else { 10.0f32 }
+    if c.paging {
+        p.control("previous", "canvas", "Previous item", box(foot.x + 5.0, foot.y + 7.0, 44.0, 44.0), "chevron.backward")
+        p.control("next", "canvas", "Next item", box(foot.right() - 49.0, foot.y + 7.0, 44.0, 44.0), "chevron.forward")
+    }
+    let title = box(foot.x + inset_x, foot.y + 5.0, foot.w - 2.0 * inset_x, foot.h - 10.0)
+    let subtitle = c.subtitle != "" && p.scale <= 1.25
+    if !s.layout.compact && c.title != "" {
+        let verb = if s.sidebar_open || s.inspector_open { "Hide panels" } else { "Restore panels" }
+        p.control("focus", "canvas", "${verb}, ${c.title}", title, "")
+    }
+    let label = if subtitle { box(title.x, title.y + 1.0, title.w, 25.0) } else { title }
+    p.text(c.title, label, 15.0 * p.scale, 650u32, 1.0, "center")
+    if subtitle {
+        p.text(c.subtitle, box(title.x, title.y + 24.0, title.w, 20.0), 12.0 * p.scale, 520u32, 0.8, "center")
+    }
+}
+
+fn Split.draw_pane(mut s: Split, mut p: Paint, nav: bool) {
+    let l = s.layout
+    let name = if nav { "sidebar" } else { "inspector" }
+    let lane = if nav || l.stacked { l.leading } else { l.trailing }
+    let pos = if nav { s.motion.nav.x } else { s.motion.info.x }
+    let open = if nav { s.sidebar_open } else { s.inspector_open && s.has_inspector() }
+    if l.compact {
+        if s.overlay() != name { return }
+    } else if !open && pos <= 0.0 { return }
+    let b = if nav { l.sidebar } else { l.inspector }
+    if l.compact {
+        p.lane = if nav { l.leading } else { l.trailing }
+        p.alpha = s.panel.frame.opacity
+        p.active = s.modal == name
+    } else {
+        if !open {
+            let full = layout(s.view, s.style, Panes { sidebar: nav || s.sidebar_open,
+                inspector: !nav || (s.inspector_open && s.has_inspector()) })
+            b = if nav { full.sidebar } else { full.inspector }
+        }
+        b.x += (1.0 - pos) * (b.w + 18.0) * (if nav { -1.0f32 } else { 1.0f32 })
+        p.lane = lane
+        p.alpha = pos
+        p.active = open
+    }
+    if p.alpha <= 0.001 || b.w < 1.0 || b.h < 1.0 { return }
+    p.lens(name, b, s.style.radius)
+    if nav { s.navigation(mut p, b) }
+    else if s.nav.model.details is .Some(d) { s.inspector(mut p, b, d.clone()) }
+    if !l.compact && open && pos > 0.999 {
+        if nav { p.handle("leading", l.first, b.w, l.side_max) }
+        else { p.handle("trailing", l.second, b.w, l.info_max) }
+    }
+}
+
+/// Draw in host-local points. The canvas rectangle is also available to
+/// hosts that want to lay out their own document or custom Metal pass.
+pub fn Split.frame(mut s: Split, v: contextmenu.View, ms: f32 = 0.0, reduced: bool = false) -> glasscontrols.Frame {
+    s.style = s.style.resolved()
+    s.viewport(v)
+    s.advance(ms, reduced)
+    let l = s.layout
+    let p = Paint { lane: l.document_lane(), hover: s.hover.clone(), accent: s.style.accent, scale: l.scale }
+    p.frame.layout = glasscontrols.Layout { lane: l.document_lane(), body: l.canvas, compact: l.compact, scale: l.scale }
+    p.frame.focus = s.focus.clone()
+    p.frame.moving = s.motion.moving
+    p.frame.revision = s.revision
+    if s.press is .Some(hold) {
+        p.frame.pressed = hold.id.clone()
+        p.frame.dragging = hold.moved || hold.rail.w > 0.0 || s.panel.dragging
+    }
+    if s.modal == "" { s.viewer(mut p, s.document_area()) }
+    s.draw_pane(mut p, true)
+    s.draw_pane(mut p, false)
+    s.targets = p.frame.targets.clone()
+    if s.focus != "" && s.target(s.focus) is .None && !s.motion.moving && !s.tracking() {
+        s.focus = if s.modal != "" && s.target("close") is .Some(_) { "close" } else { "" }
+        p.frame.focus = s.focus.clone()
+    }
+    if s.focus != "" && s.target(s.focus) is .Some(t) {
+        p.frame.ink.push(glasscontrols.Ink { kind: "focus", box: inset(t.box, 2.0), size: 15.0 })
+    }
+    p.frame
+}

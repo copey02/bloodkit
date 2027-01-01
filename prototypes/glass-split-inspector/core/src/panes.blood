@@ -1,0 +1,171 @@
+namespace loomkit
+
+struct Row {
+    id: str
+    text: str
+    symbol: str = ""
+    count: u32 = 0u32
+    header: bool = false
+    selected: bool = false
+    disabled: bool = false
+}
+
+fn Split.rows(s: Split) -> Vec<Row> {
+    let rows: Vec<Row> = Vec.new()
+    for section in s.nav.model.navigation.sections.view_of() {
+        if section.title != "" {
+            rows.push(Row { id: "group-${section.id}", text: section.title.clone(),
+                symbol: if section.collapsed { "chevron.forward" } else { "chevron.down" }, header: true })
+            if section.collapsed { continue }
+        }
+        for item in section.items.view_of() {
+            rows.push(Row { id: "item-${item.id}", text: item.title.clone(), symbol: item.symbol.clone(),
+                count: item.unread, disabled: item.disabled, selected: item.id == s.nav.model.selected })
+        }
+    }
+    rows
+}
+
+fn capacity(h: f32, step: f32, n: u64) -> u64 {
+    let fit = std.num.max(0.0f32, h - 68.0)
+    let space = if n.to_f32() * step <= fit { fit } else { std.num.max(0.0f32, fit - 44.0) }
+    std.num.max(1u64, (space / step).to_u64())
+}
+
+// An empty library still has a single page.
+fn divide_up(n: u64, size: u64) -> u64 {
+    std.num.max(1u64, (n + size - 1u64) / size)
+}
+
+fn Split.navigation(mut s: Split, mut p: Paint, b: contextmenu.Box) {
+    let rows = s.rows()
+    let step = 44.0 + 15.0 * (p.scale - 1.0)
+    let count = divide_up(rows.len(), capacity(b.h, step, rows.len()))
+    // Balance short pages so the final section has room for its heading.
+    let per = divide_up(rows.len(), count)
+    if s.reveal {
+        for i in 0..rows.len() { if rows[i].selected { s.nav_page = i / per } }
+        s.reveal = false
+    }
+    s.nav_page = std.num.min(s.nav_page, count - 1u64)
+    let first = s.nav_page * per
+    let n = std.num.min(per, rows.len() - first)
+    p.header(b, s.nav.model.navigation.title, "nav", s.layout.compact)
+    let height = b.h - 68.0 - (if count > 1u64 { 44.0f32 } else { 0.0f32 })
+    let h = std.num.min(step + 7.0, height / std.num.max(1.0f32, n.to_f32()))
+    for i in 0..n {
+        let a = rows[first + i]
+        let r = box(b.x + 10.0, b.y + 59.0 + h * i.to_f32(), b.w - 25.0, h)
+        let mid = cy(r)
+        if a.header {
+            let title = if a.symbol == "chevron.forward" { "Expand" } else { "Collapse" }
+            p.control(a.id, "nav", "${title} ${a.text}", r, "",
+                ButtonState { value: if a.symbol == "chevron.down" { "expanded" } else { "collapsed" } })
+            p.text(a.text, box(r.x + 10.0, r.y, r.w - 38.0, r.h), 13.0 * p.scale, 625u32, 0.8)
+            p.icon(a.symbol, r.right() - 11.0, mid, 11.0, 0.76)
+        } else {
+            let label = if a.count > 0u32 { "${a.text}, ${a.count} unread" } else { a.text.clone() }
+            if a.selected { p.lens("selected", inset(r, 1.25), std.num.min(22.0f32, r.h * 0.5 - 1.5), "cell") }
+            p.control(a.id, "nav", label, r, "", ButtonState { selected: a.selected, disabled: a.disabled })
+            let alpha = if a.disabled { 0.47f32 } else { 1.0f32 }
+            let glyph = if a.symbol == "" { 10.0f32 } else { 37.0f32 }
+            let badge = if a.count > 0u32 { 36.0f32 } else { 7.0f32 }
+            p.icon(a.symbol, r.x + 18.0, mid, 17.0, alpha, if a.selected { p.accent } else { 0xFFFFFFu32 })
+            p.text(a.text, box(r.x + glyph, r.y, r.w - glyph - badge, r.h), 15.0 * p.scale,
+                if a.selected { 650u32 } else { 520u32 }, alpha)
+            if a.count > 0u32 {
+                p.text("${a.count}", box(r.right() - 34.0, r.y, 26.0, r.h), 12.5 * p.scale, 600u32, alpha, "right")
+            }
+        }
+    }
+    if n == 0u64 { p.text("No items", inset(b, 18.0), 15.0 * p.scale, 500u32, 0.78, "center") }
+    p.pages("nav", b, s.nav_page, count)
+}
+
+fn Paint.dial(mut p: Paint, r: contextmenu.Box, d: Dial, i: u64) {
+    let id = "dial-${d.id}"
+    let held = p.frame.pressed == id
+    let t = (d.value - d.min).to_f32() / (d.max - d.min).to_f32()
+    let thumb = if held { 27.0f32 } else { 22.0f32 }
+    let width = (r.w - 26.0) * 0.5
+    let h = r.h - 31.0
+    let v = d.text()
+    p.text(d.label, box(r.x, r.y + 1.0, r.w * 0.67, h), 14.25 * p.scale, 550u32)
+    p.text(v, box(r.x + r.w * 0.66, r.y + 1.0, r.w * 0.34, h), 13.0 * p.scale, 620u32, 0.91, "right")
+    p.frame.lenses.push(glasscontrols.Lens { id: id.clone(), kind: "rail",
+        box: box(r.x, r.bottom() - 39.0, r.w, 40.0), center: width * (2.0 * t - 1.0), run: width,
+        thickness: 5.5, thumb_w: thumb, thumb_h: thumb, opacity: p.alpha, lift: if held { 1.0 } else { 0.0 } })
+    p.hit(glasscontrols.Target { id: move id, label: d.label.clone(), role: "slider", field: "info", box: r,
+        number: d.value.to_f32(), min: d.min.to_f32(), max: d.max.to_f32(), value: move v, index: i })
+}
+
+fn Paint.palette(mut p: Paint, r: contextmenu.Box, colors: [u32]) {
+    let n = std.num.min(8u64, colors.len())
+    if n == 0u64 { return }
+    let step = r.w / n.to_f32()
+    let size = std.num.min(28.0f32, step - 3.0)
+    for j in 0..n {
+        let x = r.x + step * (j.to_f32() + 0.5)
+        let slot = box(x - size * 0.5, cy(r) - size * 0.5, size, size)
+        p.fill(inset(slot, -1.0), size * 0.5 + 1.0, 0.58)
+        p.fill(slot, size * 0.5, 1.0, colors[j])
+    }
+}
+
+fn Split.inspector(mut s: Split, mut p: Paint, b: contextmenu.Box, d: sidebar.Inspector) {
+    let title = d.title != "" || d.subtitle != ""
+    let colors = d.colors.len() > 0u64
+    let palette = if title { 1u64 } else { 0u64 }
+    let palette_rows = if colors { 1u64 } else { 0u64 }
+    let action_rows = if d.action == "" { 0u64 } else { 1u64 }
+    let first_dial = palette + palette_rows
+    let first_fact = first_dial + s.dials.len()
+    let action = first_fact + d.fields.len()
+    let n = action + action_rows
+    let step = if s.dials.len() > 0u64 { 61.0f32 + 12.0 * (p.scale - 1.0) } else { 51.0f32 }
+    // The swatches and action can use less space than a labeled slider.
+    // Compress only those rows before sending controls to another page.
+    let extra = n.to_f32() * step - (b.h - 68.0)
+    let flexible = (palette_rows + action_rows).to_f32()
+    let pack = extra > 0.0 && extra <= flexible * (step - 44.0)
+    let per = if pack { n } else { capacity(b.h, step, n) }
+    let count = divide_up(n, per)
+    s.info_page = std.num.min(s.info_page, count - 1u64)
+    p.header(b, d.heading, "info", s.layout.compact)
+    if s.layout.compact && s.panel.layout.stops.medium < s.panel.layout.stops.full {
+        p.fill(box(cx(b) - 17.0, b.y + 7.0, 34.0, 4.0), 2.0, 0.54)
+        let title = if s.panel.detent is .Full { "Reduce inspector" } else { "Expand inspector" }
+        p.control("expand", "info", title, box(b.x + 7.0, b.y + 5.0, b.w - 61.0, 44.0), "")
+    }
+    let first = s.info_page * per
+    let visible = std.num.min(n - first, per)
+    let height = b.h - 68.0 - (if count > 1u64 { 44.0f32 } else { 0.0f32 })
+    let limit = if s.layout.compact { 108.0f32 } else { 79.0f32 }
+    let h = if pack { step } else { std.num.min(limit, height / std.num.max(visible.to_f32(), 1.0f32)) }
+    let compact = if pack { step - extra / flexible } else { h }
+    let y = b.y + 59.0
+    for i in 0..visible {
+        let j = i + first
+        let short = (colors && j == palette) || j == action
+        let r = box(b.x + 19.0, y, b.w - 38.0, if short { compact } else { h })
+        y += r.h
+        if title && j == 0u64 {
+            p.text(d.title, box(r.x, r.y, r.w, r.h * 0.55), 16.0 * p.scale, 620u32)
+            p.text(d.subtitle, box(r.x, cy(r), r.w, r.h * 0.5), 12.5 * p.scale, 530u32, 0.82)
+        } else if colors && j == palette {
+            p.palette(r, d.colors.view_of())
+        } else if j < first_fact {
+            p.dial(r, s.dials[j - first_dial], j - first_dial)
+        } else if j < action {
+            let entry = d.fields[j - first_fact]
+            p.text(entry.label, box(r.x, r.y, r.w, r.h * 0.5), 12.0 * p.scale, 500u32, 0.78)
+            p.text(entry.value, box(r.x, cy(r), r.w, r.h * 0.5), 15.0 * p.scale, 600u32)
+        } else {
+            let target = box(r.x, cy(r) - 22.0, r.w, 44.0)
+            p.lens("action", inset(target, 1.5), 20.5, "cell")
+            p.control("action", "info", d.action, target, "")
+            p.text(d.action, inset(target, 6.0), 14.0 * p.scale, 620u32, 1.0, "center")
+        }
+    }
+    p.pages("info", b, s.info_page, count)
+}

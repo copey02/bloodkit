@@ -1,0 +1,144 @@
+namespace loom_web
+
+struct Host {
+    room: atelier.Studio
+    result: str = ""
+    opaque: bool = false
+}
+
+@export("loom_open")
+pub fn open(data: [u8], demo: bool) -> u64 {
+    if demo { return std.hot.box_new<Host>(Host { room: atelier.Studio.new() }) }
+    let model = try { std.json.decode<loomkit.Model>(std.text.from_utf8_lossy(data))? }
+        catch { std.json.Bad { .. } => return 0u64 }
+    let room = atelier.Studio {}
+    if !room.split.replace(move model) { return 0u64 }
+    std.hot.box_new<Host>(Host { room: move room })
+}
+
+@export("loom_close")
+pub fn close(h: u64) { let _ = std.hot.try_box_drop<Host>(h) }
+
+/// Return the buffered result, never replaying an action on buffer growth.
+@export("loom_read")
+pub fn read(h: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return 0u32 }
+    let n = s.result.len()
+    if n <= out.len() { let _ = std.slice.copy_from(mut out, s.result) }
+    let _ = std.hot.try_box_put(h, move s)
+    n.to_u32()
+}
+
+@export("loom_replace")
+pub fn replace(h: u64, data: [u8]) -> bool {
+    let model = try { std.json.decode<loomkit.Model>(std.text.from_utf8_lossy(data))? }
+        catch { std.json.Bad { .. } => return false }
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let ok = s.room.split.replace(move model)
+    if ok {
+        s.room.demo = false
+    }
+    let _ = std.hot.try_box_put(h, move s)
+    ok
+}
+
+@export("loom_view")
+pub fn view(h: u64, width: f32, height: f32, flags: u32, scale: f32,
+    x: f32, y: f32, w: f32, h_fold: f32) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    s.opaque = (flags & 2u32) != 0u32
+    s.room.split.phone = (flags & 4u32) != 0u32
+    s.room.split.viewport(contextmenu.View { width, height, touch: (flags & 1u32) != 0u32, scale,
+        hinge: contextmenu.Box { x, y, w, h: h_fold } })
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@export("loom_style")
+pub fn configure(h: u64, data: [u8]) -> bool {
+    let style = try { std.json.decode<loomkit.Style>(std.text.from_utf8_lossy(data))? }
+        catch { std.json.Bad { .. } => return false }
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let _ = s.room.handle(.Cancel)
+    s.room.split.style = style.resolved()
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@derive(std.Json)
+struct Result { action: str, message: str, revision: u64 }
+
+@export("loom_send")
+pub fn send(h: u64, code: u32, key: [u8], x: f32, y: f32, time: f64) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let id = std.text.from_utf8_lossy(key)
+    let p = contextmenu.Point { x, y }
+    let event: loomkit.Event = match code {
+        0u32 => .Activate(id.clone()), 1u32 => .Key(id.clone()), 2u32 => .Focus(id.clone()),
+        3u32 => .Pointer(.Down, p, time), 4u32 => .Pointer(.Move, p, time), 5u32 => .Pointer(.Up, p, time),
+        6u32 => .Pointer(.Hover, p, time), 7u32 => .Cancel, 8u32 => .Suspend,
+        9u32 => .Set(id.clone(), x), 10u32 => .Adjust(id.clone(), std.num.clamp(x, -1000.0f32, 1000.0f32).to_i32()),
+        _ => .Cancel,
+    }
+    let action = s.room.handle(move event)
+    let message = s.room.announce()
+    s.result = std.json.encode(Result { action: move action, message: move message, revision: s.room.split.revision })
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@derive(std.Json)
+struct Snapshot {
+    caption: str
+    selected: str
+    focus: str
+    modal: str
+    sidebar: bool
+    inspector: bool
+    revision: u64
+    favorite: bool
+    file: str
+    layout: loomkit.Layout
+    backdrop: contextmenu.Box
+    dials: Vec<loomkit.Dial>
+}
+
+fn snapshot(r: atelier.Studio) -> Snapshot {
+    let c = r.split
+    Snapshot { caption: c.caption(), selected: c.selected(), focus: c.focus.clone(), modal: c.modal.clone(),
+        sidebar: if c.layout.compact { c.modal == "sidebar" } else { c.sidebar_open },
+        inspector: if c.layout.compact { c.modal == "inspector" } else { c.inspector_open && c.has_inspector() },
+        revision: c.revision, favorite: r.favorite(), file: r.file(), layout: c.layout, backdrop: c.backdrop(), dials: c.values() }
+}
+
+@export("loom_snapshot")
+pub fn inspect(h: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    s.result = std.json.encode(snapshot(s.room))
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@derive(std.Json)
+struct State {
+    frame: glasscontrols.Frame
+    snapshot: Snapshot
+    style: loomkit.Style
+    finish: glasscontrols.Finish
+    grade: glasscontrols.Grade
+    literal: str
+}
+
+@export("loom_frame")
+pub fn frame(h: u64, ms: f32, reduced: bool) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let view = s.room.split.view
+    let f = s.room.split.frame(view, ms, reduced)
+    let style = s.room.split.style
+    let finish = style.material().finish(s.opaque)
+    let grade = s.room.grade()
+    s.result = std.json.encode(State { frame: move f, snapshot: snapshot(s.room), style, finish: move finish,
+        grade, literal: style.literal() })
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}

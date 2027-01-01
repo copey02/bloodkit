@@ -1,0 +1,167 @@
+namespace loomkit
+
+fn Split.solo(mut s: Split) {
+    if s.layout.compact { return }
+    if s.sidebar_open || (s.inspector_open && s.has_inspector()) {
+        s.saved_side = s.sidebar_open
+        s.saved_info = s.inspector_open
+        s.sidebar_open = false
+        s.inspector_open = false
+    } else {
+        s.sidebar_open = s.saved_side
+        s.inspector_open = s.saved_info
+    }
+    s.targets.clear()
+    s.focus = "focus"
+    s.measure()
+}
+
+fn Split.activate(mut s: Split, id: str) -> str {
+    if id == "" || s.target(id) is .None { return "" }
+    if id == "sidebar" || id == "inspector" { s.toggle(id) }
+    else if id == "focus" { s.solo() }
+    else if id == "close" { s.dismiss() }
+    else if id == "expand" {
+        let _ = s.panel.show(if s.panel.detent is .Full { .Medium } else { .Full })
+    } else if id == "more" { s.tool_page += 1u64 }
+    else if id == "nav-prev" || id == "nav-next" {
+        s.nav_page = if id == "nav-next" { s.nav_page + 1u64 } else { s.nav_page - 1u64 }
+        s.targets.clear()
+    } else if id == "info-prev" || id == "info-next" {
+        s.info_page = if id == "info-next" { s.info_page + 1u64 } else { s.info_page - 1u64 }
+        s.targets.clear()
+    } else if id.starts_with("group-") {
+        for i in 0..s.nav.model.navigation.sections.len() {
+            let group = s.nav.model.navigation.sections[i].clone()
+            if id == "group-${group.id}" {
+                s.nav.model.navigation.sections[i].collapsed = !group.collapsed
+                s.message = if group.collapsed { "${group.title} expanded" } else { "${group.title} collapsed" }
+                s.targets.clear()
+                break
+            }
+        }
+    } else if id.starts_with("item-") {
+        if s.select(id[5u64..id.len()].clone()) {
+            if s.modal == "sidebar" { s.dismiss() }
+            return "select"
+        }
+    } else if id == "previous" || id == "next" || id == "action" || id == "style" || id.starts_with("tool-") {
+        return id.clone()
+    }
+    ""
+}
+
+priv fn Split.next_focus(mut s: Split, key: str) {
+    let n = s.targets.len()
+    let reverse = key == "up" || key == "backtab" || key == "end"
+    let index = n
+    let field = ""
+    if key != "home" && key != "end" {
+        for i in 0..n {
+            if s.targets[i].id == s.focus {
+                index = i
+                field = s.targets[i].field.clone()
+                break
+            }
+        }
+    }
+    for _ in 0..n {
+        index = if reverse { (index + n - 1u64) % n } else if index == n { 0u64 } else { (index + 1u64) % n }
+        let t = s.targets[index]
+        if t.disabled { continue }
+        if key == "pane" && t.field == field { continue }
+        s.focus = t.id.clone()
+        return
+    }
+}
+
+fn Split.key(mut s: Split, key: str) -> str {
+    if key == "escape" {
+        if s.modal != "" { s.dismiss() }
+        else if s.focus != "" { s.focus = "" }
+        else if !s.layout.compact && !s.sidebar_open && !s.inspector_open { s.solo() }
+        else if s.inspector_open && s.has_inspector() && !s.layout.compact { s.toggle("inspector") }
+        return ""
+    }
+    if key == "sidebar" || key == "inspector" {
+        if s.modal == "" || s.modal == key { s.toggle(key) }
+        return ""
+    }
+    if key == "enter" || key == "space" { return s.activate(s.focus.clone()) }
+    if key == "pageup" || key == "pagedown" {
+        let pane = if s.modal == "inspector" || (s.target(s.focus) is .Some(t) && t.field == "info") { "info" } else { "nav" }
+        return s.activate(if key == "pageup" { "${pane}-prev" } else { "${pane}-next" })
+    }
+    if key == "tab" || key == "backtab" || key == "pane" {
+        s.next_focus(key)
+        return ""
+    }
+    if s.target(s.focus) is .Some(t) && t.role == "slider" {
+        if key == "home" || key == "end" { return s.change(t.id, if key == "home" { t.min } else { t.max }) }
+        if key == "up" || key == "right" || key == "down" || key == "left" {
+            let greater = key == "up" || (if t.id == "trailing" { key == "left" } else { key == "right" })
+            return s.adjust(t.id, if greater { 1i32 } else { -1i32 })
+        }
+    }
+    if key == "up" || key == "down" || key == "home" || key == "end" { s.next_focus(key); return "" }
+    if key == "left" || key == "right" {
+        for group in s.nav.model.navigation.sections.view_of() {
+            if s.focus == "group-${group.id}" {
+                if group.collapsed == (key == "right") { return s.activate(s.focus.clone()) }
+                return ""
+            }
+        }
+        if s.focus.starts_with("item-") && key == "right" { return s.activate(s.focus.clone()) }
+        if s.modal == "" { return s.activate(if key == "left" { "previous" } else { "next" }) }
+    }
+    if s.modal != "" { return "" }
+    if key == "favorite" { return s.activate("tool-favorite") }
+    if key == "style" || key == "focus" { return s.activate(key) }
+    if key == "narrower" || key == "wider" || key == "less" || key == "more" {
+        let id = if key == "less" || key == "more" { "trailing" } else { "leading" }
+        let up = key == "wider" || key == "more"
+        return s.adjust(id, if up { 1i32 } else { -1i32 })
+    }
+    ""
+}
+
+fn Split.dispatch(mut s: Split, move event: Event) -> str {
+    match event {
+        .Pointer(phase, pt, time) => return s.pointer(phase, pt, time),
+        .Key(key) => {
+            let dragging = s.tracking()
+            s.cancel()
+            if !dragging || key != "escape" { return s.key(key) }
+        },
+        .Focus(id) => {
+            if id == "" || s.target(id) is .Some(_) { s.focus = id.clone() }
+        },
+        .Activate(id) => {
+            s.cancel()
+            return s.activate(id)
+        },
+        .Adjust(id, step) => {
+            s.cancel()
+            return s.adjust(id, step)
+        },
+        .Set(id, n) => {
+            s.cancel()
+            if s.target(id) is .Some(t) && t.role == "slider" { return s.change(id, n) }
+        },
+        .Cancel => s.cancel(),
+        .Suspend => {
+            s.cancel()
+            s.dismiss()
+            s.focus = ""
+            s.motion.ready = false
+        },
+    }
+    ""
+}
+
+pub fn Split.handle(mut s: Split, move event: Event) -> str {
+    s.message = ""
+    let out = s.dispatch(move event)
+    if out != "" { s.revision += 1u64 }
+    out
+}

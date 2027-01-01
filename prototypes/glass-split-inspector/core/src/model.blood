@@ -1,0 +1,163 @@
+namespace loomkit
+
+/// The host gives an inspector any number of independently adjustable
+/// values. Each has a stable ID, a live value and a spoken unit.
+@derive(Eq, std.Json)
+pub struct Dial {
+    pub id: str
+    pub label: str
+    pub min: i32 = 0i32
+    pub max: i32 = 100i32
+    pub value: i32 = 50i32
+    pub unit: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Model {
+    pub library: sidebar.Model = sidebar.Model {}
+    pub dials: Vec<Dial> = Vec.new()
+    pub customize: bool = false
+}
+
+/// IDs for rows, tools and dials have separate namespaces. Repeated
+/// captions are fine. Keys in a namespace must be unique and nonempty.
+fn Model.valid(m: Model) -> bool {
+    let ids: Set<str> = Set.new()
+    for group in m.library.navigation.sections.view_of() {
+        if group.id.trim() == "" || !ids.insert("section-${group.id}") { return false }
+        for item in group.items.view_of() {
+            if item.id.trim() == "" || item.title.trim() == "" || !ids.insert("item-${item.id}") { return false }
+        }
+    }
+    for d in m.dials.view_of() {
+        if d.id.trim() == "" || d.label.trim() == "" || !ids.insert("dial-${d.id}") ||
+            d.max <= d.min || d.min < -1000000i32 || d.max > 1000000i32 { return false }
+    }
+    for t in m.library.content.tools.view_of() {
+        if t.id.trim() == "" || t.label.trim() == "" || !ids.insert("tool-${t.id}") { return false }
+    }
+    true
+}
+
+@derive(Eq)
+pub enum Event {
+    Pointer(sidebar.Phase, contextmenu.Point, f64), Activate(str), Key(str), Focus(str),
+    Adjust(str, i32), Set(str, f32), Cancel, Suspend,
+}
+
+@derive(Eq)
+struct Press {
+    id: str
+    at: contextmenu.Point
+    start: f32 = 0.0
+    original: Style = Style {}
+    moved: bool = false
+    drag: bool = false
+    outside: bool = false
+    rail: contextmenu.Box = contextmenu.Box {}
+}
+
+/// One instance per split. Keep host data outside the component. Vantage
+/// owns navigation selection, including normalization and disabled items.
+pub struct Split {
+    pub style: Style = Style {}
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub layout: Layout = Layout {}
+    /// A phone can briefly report a near-square view while rotating.
+    /// Keep the drawer mounted through those frames. A hinge wins.
+    pub phone: bool = false
+    pub sidebar_open: bool = true
+    pub inspector_open: bool = true
+    pub modal: str = ""
+    pub focus: str = ""
+    pub hover: str = ""
+    pub revision: u64 = 0u64
+    pub targets: Vec<glasscontrols.Target> = Vec.new()
+    nav: sidebar.Control = sidebar.Control.new(sidebar.Model {})
+    dials: Vec<Dial> = Vec.new()
+    customize: bool = false
+    saved_side: bool = true
+    saved_info: bool = true
+    nav_page: u64 = 0u64
+    info_page: u64 = 0u64
+    tool_page: u64 = 0u64
+    reveal: bool = true
+    press: Option<Press> = .None
+    panel: floatpanel.Panel = floatpanel.Panel {}
+    closing: str = ""
+    motion: Motion = Motion {}
+    message: str = ""
+}
+
+pub fn Split.new(move model: Model) -> Split {
+    let s = Split {}
+    let _ = s.replace(move model)
+    s
+}
+
+pub fn Split.selected(s: Split) -> str { s.nav.selected() }
+pub fn Split.tracking(s: Split) -> bool { s.press is .Some(_) }
+pub fn Split.has_inspector(s: Split) -> bool { s.nav.model.details is .Some(_) }
+pub fn Split.values(s: Split) -> Vec<Dial> { s.dials.clone() }
+pub fn Split.take_announcement(mut s: Split) -> str { std.mem.take(mut s.message) }
+
+pub fn Split.value(s: Split, id: str) -> i32 {
+    for row in s.dials.view_of() { if row.id == id { return row.value } }
+    0i32
+}
+
+pub fn Split.select(mut s: Split, id: str) -> bool {
+    if !s.nav.select(id) { return false }
+    s.reveal = true
+    s.info_page = 0u64
+    true
+}
+
+/// A host replacement is atomic. An invalid catalog leaves pointer
+/// capture, focus and the visible document untouched.
+pub fn Split.replace(mut s: Split, move model: Model) -> bool {
+    if !model.valid() { return false }
+    s.cancel()
+    s.nav.replace(model.library.clone())
+    s.dials = std.mem.take(mut model.dials)
+    for i in 0..s.dials.len() {
+        let row = s.dials[i]
+        s.dials[i].value = std.num.clamp(row.value, row.min, row.max)
+    }
+    s.customize = model.customize
+    s.focus = ""
+    s.hover = ""
+    s.nav_page = 0u64
+    s.info_page = 0u64
+    s.tool_page = 0u64
+    s.targets.clear()
+    s.reveal = true
+    if !s.has_inspector() && s.modal == "inspector" { s.dismiss() }
+    s.motion.ready = false
+    true
+}
+
+pub fn Split.caption(s: Split) -> str {
+    if s.modal == "sidebar" { return s.nav.model.navigation.title.clone() }
+    if s.modal == "inspector" && s.nav.model.details is .Some(d) { return d.heading.clone() }
+    let title = s.nav.model.content.title
+    if title == "" { s.nav.model.navigation.title.clone() } else { title.clone() }
+}
+
+/// Replace only the host's document. Keep the navigation model, keyboard
+/// location, sheet detent, widths and collapsed groups.
+pub fn Split.document(mut s: Split, move content: sidebar.Content, move info: sidebar.Inspector,
+    move dials: Vec<Dial>) -> bool {
+    let next = Model { library: sidebar.Model { content: move content, details: .Some(move info) }, dials: move dials }
+    if !next.valid() { return false }
+    s.cancel()
+    s.nav.model.content = next.library.content.clone()
+    s.nav.model.details = next.library.details.clone()
+    s.dials = std.mem.take(mut next.dials)
+    for i in 0..s.dials.len() {
+        let d = s.dials[i]
+        s.dials[i].value = std.num.clamp(d.value, d.min, d.max)
+    }
+    s.targets.clear()
+    true
+}

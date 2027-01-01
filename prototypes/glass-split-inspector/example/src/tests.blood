@@ -1,0 +1,131 @@
+namespace atelier
+
+priv fn ready(mut s: Studio) {
+    let _ = s.split.frame(contextmenu.View { width: 940.0, height: 620.0 }, 0.0, true)
+}
+
+test "the example opens the first print and wraps in either direction" {
+    let s = Studio.new()
+    ready(mut s)
+    assert(s.file() == "Beacon" && s.split.selected() == "print0")
+    assert(s.handle(.Key("left")) == "previous")
+    assert(s.file() == "Dawn" && s.announce() == "Daybreak")
+    ready(mut s)
+    assert(s.handle(.Key("right")) == "next")
+    assert(s.split.caption() == "North Light" && s.announce() == "North Light" && s.announce() == "")
+}
+
+test "favoriting changes the current print only and keeps adjustments" {
+    let s = Studio.new()
+    ready(mut s)
+    let _ = s.handle(.Set("dial-light", 30.0))
+    assert(s.handle(.Key("favorite")) == "tool-favorite")
+    let grade = s.grade()
+    assert(s.favorite() && grade.gain > 1.2 && s.announce() == "Added to favorites")
+    ready(mut s)
+    assert(s.handle(.Activate("item-print2")) == "select")
+    assert(s.file() == "Pond" && !s.favorite() && s.grade().gain == 1.0)
+    ready(mut s)
+    let _ = s.handle(.Activate("item-print0"))
+    assert(s.favorite() && s.grade() == grade)
+}
+
+test "adjustments are local even across a drawer and a desktop inspector" {
+    let s = Studio.new()
+    ready(mut s)
+    let _ = s.handle(.Set("dial-color", 40.0))
+    let _ = s.handle(.Set("dial-warmth", -50.0))
+    let grade = s.grade()
+    assert(grade.warmth < -0.4 && grade.saturation < 0.41)
+    let v = contextmenu.View { width: 366.0, height: 600.0, touch: true }
+    let _ = s.split.frame(v, 0.0, true)
+    let _ = s.handle(.Key("inspector"))
+    let _ = s.split.frame(v, 0.0, true)
+    assert(s.handle(.Adjust("dial-color", 1i32)) == "dial-color")
+    let _ = s.handle(.Key("escape"))
+    let _ = s.split.frame(v, 0.0, true)
+    let _ = s.handle(.Activate("next"))
+    ready(mut s)
+    let _ = s.handle(.Activate("previous"))
+    assert(s.split.value("color") == 41i32 && s.grade().warmth == grade.warmth)
+}
+
+test "reset keeps the favorite and has no effect on a different print" {
+    let s = Studio.new()
+    ready(mut s)
+    let _ = s.handle(.Set("dial-light", -40.0))
+    let _ = s.handle(.Activate("item-print3"))
+    ready(mut s)
+    let _ = s.handle(.Key("favorite"))
+    ready(mut s)
+    let _ = s.handle(.Set("dial-warmth", 10.0))
+    assert(s.handle(.Activate("action")) == "action")
+    assert(s.announce() == "Adjustments reset" && s.split.value("warmth") == 0i32 && s.favorite())
+    ready(mut s)
+    let _ = s.handle(.Activate("item-print0"))
+    assert(s.split.value("light") == -40i32)
+}
+
+test "replacing an inspector retains the navigation and preferred widths" {
+    let s = Studio.new()
+    ready(mut s)
+    let _ = s.handle(.Set("leading", 260.0))
+    let _ = s.handle(.Set("trailing", 278.0))
+    let _ = s.handle(.Activate("group-sky"))
+    ready(mut s)
+    let _ = s.handle(.Activate("next"))
+    ready(mut s)
+    assert(s.split.style.sidebar == 260.0 && s.split.style.inspector == 278.0)
+    assert(s.handle(.Activate("item-print4")) == "" && s.split.selected() == "print1")
+}
+
+test "an application model never reads from the sample library" {
+    let s = Studio {}
+    assert(s.split.replace(loomkit.Model { library: sidebar.Model {
+        content: sidebar.Content { title: "Report", paging: true } } }))
+    ready(mut s)
+    assert(s.handle(.Activate("next")) == "next" && s.file() == "" && !s.favorite())
+    assert(s.grade() == glasscontrols.Grade {} && s.split.caption() == "Report")
+}
+
+test "a landscape phone fits reset below all three sliders even with large text" {
+    for scale in [1.0f32, 1.55f32] {
+        let s = Studio.new()
+        let v = contextmenu.View { width: 750.0, height: 378.0, touch: true, scale }
+        let _ = s.split.frame(v, 0.0, true)
+        let _ = s.handle(.Key("inspector"))
+        let f = s.split.frame(v, 0.0, true)
+        let last = 0.0f32
+        let dials = 0u64
+        for t in f.targets.view_of() {
+            assert(t.id != "info-next" && t.box.h >= 44.0)
+            if t.id.starts_with("dial-") || t.id == "action" {
+                assert(t.box.y >= last)
+                last = t.box.bottom()
+                if t.id.starts_with("dial-") { dials += 1u64 }
+            }
+        }
+        assert(dials == 3u64 && last <= s.split.layout.inspector.bottom())
+        assert(s.handle(.Activate("action")) == "action")
+        v.height = 310.0
+        let short = s.split.frame(v, 0.0, true)
+        let paged = false
+        for t in short.targets.view_of() { if t.id == "info-next" { paged = true } }
+        assert(paged)
+    }
+}
+
+test "the landscape library keeps the two highland prints beside their heading" {
+    let s = Studio.new()
+    let v = contextmenu.View { width: 750.0, height: 382.0, touch: true }
+    let _ = s.split.frame(v, 0.0, true)
+    let _ = s.handle(.Key("sidebar"))
+    let _ = s.split.frame(v, 0.0, true)
+    let _ = s.handle(.Key("pagedown"))
+    let f = s.split.frame(v, 0.0, true)
+    let rows = 0u64
+    for t in f.targets.view_of() {
+        if t.id == "group-sky" || t.id == "item-print3" || t.id == "item-print4" { rows += 1u64 }
+    }
+    assert(rows == 3u64)
+}

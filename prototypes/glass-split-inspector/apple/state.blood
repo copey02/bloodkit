@@ -1,0 +1,81 @@
+namespace loom
+
+pub struct Data { pub media: str = "" }
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { media: std.path.join(root, "media") }
+}
+
+pub struct Win {
+    pub studio: atelier.Studio = atelier.Studio.new()
+    pub saved: loomkit.Style = loomkit.Style {}
+    pub settings: bool = false
+    pub moving: bool = false
+    pub time: f64 = -1.0
+    pub scene: str = ""
+}
+
+pub enum Msg {
+    Input(loomkit.Event), Events(Vec<loomkit.Event>, bool),
+    Close, Discard, Reset, Copy,
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    Win { settings: scene == "settings", scene: move scene }
+}
+
+fn Win.present(mut w: Win, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
+    if w.time < 0.0 && w.scene != "" {
+        let _ = w.studio.split.frame(v, 0.0, true)
+        if w.scene == "inspector" || w.scene == "sidebar" {
+            let _ = w.studio.handle(.Key(w.scene.clone()))
+        }
+        if w.scene == "resized" {
+            w.studio.split.style.sidebar = 285.0
+            w.studio.split.style.inspector = 262.0
+        }
+        if w.scene == "coast" { let _ = w.studio.handle(.Activate("next")) }
+        let _ = w.studio.announce()
+    }
+    let dt = if w.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    if !w.moving { dt = std.num.min(dt, 16.7) }
+    let snap = reduced || w.time < 0.0
+    w.time = now
+    let f = w.studio.split.frame(v, dt, snap)
+    w.moving = f.moving
+    f
+}
+
+priv fn Win.receive(mut w: Win, event: loomkit.Event, mut fx: bloodkit.Effects<Msg>) {
+    if w.settings { return }
+    let action = w.studio.handle(event.clone())
+    if action == "style" {
+        w.saved = w.studio.split.style
+        w.settings = true
+        return
+    }
+    let text = w.studio.announce()
+    if text != "" && !(event is .Pointer(.Move, _, _)) && !(event is .Adjust(_, _)) { fx.announce(text) }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = data
+    match msg {
+        .Input(event) => win.receive(event, mut fx),
+        .Events(events, resized) => {
+            for event in events.view_of() {
+                if resized && event is .Pointer(_, _, _) { continue }
+                win.receive(event, mut fx)
+            }
+        },
+        .Close | .Discard => {
+            if msg is .Discard { win.studio.split.style = win.saved }
+            win.settings = false
+        },
+        .Reset => win.studio.split.style = loomkit.Style {},
+        .Copy => { fx.copy_text(win.studio.split.style.literal()); fx.announce("Blood style copied") },
+    }
+}
