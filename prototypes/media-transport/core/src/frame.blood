@@ -1,0 +1,131 @@
+namespace transport
+
+@derive(Copy, Eq)
+struct Spring { value: f32 = 0.0, velocity: f32 = 0.0 }
+
+/// Critically damped and analytic, so a late frame doesn't overshoot.
+priv fn Spring.step(mut s: Spring, target: bool, rate: f32, dt: f32, immediate: bool) -> bool {
+    let goal = if target { 1.0f32 } else { 0.0f32 }
+    if !immediate {
+        let offset = s.value - goal
+        let speed = s.velocity + rate * offset
+        let decay = (-rate * dt).exp()
+        s.value = goal + (offset + speed * dt) * decay
+        s.velocity = (s.velocity - speed * rate * dt) * decay
+        if (s.value - goal).abs() > 0.001 || s.velocity.abs() > 0.02 { return true }
+    }
+    s = Spring { value: goal }
+    false
+}
+
+@derive(Copy, Eq)
+struct Motion {
+    ready: bool = false
+    instant: bool = false
+    play: Spring = Spring {}
+    source: Spring = Spring {}
+    volume: Spring = Spring {}
+    scrub: Spring = Spring {}
+}
+
+@derive(Eq, std.Json)
+pub struct Target {
+    pub id: str
+    pub label: str
+    pub box: contextmenu.Box
+    pub selected: bool = false
+    pub value: f32 = 0.0
+    pub text: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub layout: Layout
+    pub targets: Vec<Target> = Vec.new()
+    pub heights: Vec<f32> = Vec.new()
+    pub title: str
+    pub artist: str
+    pub chapter: str
+    pub source: str
+    pub elapsed: str
+    pub duration: str
+    pub fraction: f32
+    pub volume: f32
+    pub alternate: bool
+    pub expanded: bool
+    pub playing: bool
+    pub scrubbing: bool
+    pub morph: f32
+    pub slide: f32
+    pub lift: f32
+    pub moving: bool
+    pub tip: contextmenu.Box
+}
+
+priv fn Frame.controls(mut frame: Frame, track: Track) {
+    let l = frame.layout
+    let items = Vec.new<Target>()
+    if l.sources.w > 0.0 && !frame.scrubbing {
+        items.push(Target { id: "a", label: "Source A, ${track.first}", box: l.source(false), selected: !frame.alternate })
+        items.push(Target { id: "b", label: "Source B, ${track.second}", box: l.source(true), selected: frame.alternate })
+    }
+    items.push(Target { id: "back", label: "Back 10 seconds", box: l.back })
+    items.push(Target { id: "play", label: if frame.playing { "Pause" } else { "Play" }, box: l.play })
+    items.push(Target { id: "forward", label: "Forward 10 seconds", box: l.forward })
+    let read = "${frame.elapsed} of ${frame.duration}"
+    if frame.chapter != "" { read.push(", ${frame.chapter}") }
+    items.push(Target { id: "time", label: "Playback position", box: l.wave, value: frame.fraction, text: move read })
+    let n = (frame.volume * 100.0).round().to_u32()
+    let name = if frame.expanded { "Close volume" } else { "Show volume" }
+    items.push(Target { id: "volume", label: "${name}, ${n}%", box: l.volume })
+    if frame.expanded && l.gain.w >= 44.0 {
+        items.push(Target { id: "gain", label: "Volume", box: l.gain, value: frame.volume, text: "${n}%" })
+    }
+    frame.targets = move items
+}
+
+priv fn Frame.envelope(mut frame: Frame, data: [u32]) {
+    let w = frame.layout.wave.w
+    let count = (w / 3.75).to_u64()
+    for i in 0..count {
+        let at = (i.to_f32() + 0.5) / count.to_f32()
+        let distance = ((at - frame.fraction) * w).abs()
+        let magnify = 1.0 + frame.lift * 0.43 * std.num.max(0.0f32, 1.0 - distance / 24.0)
+        let v = if data.len() == 0u64 { 0.0f32 }
+            else { std.num.min(255u32, data[std.num.min(data.len() - 1u64, (at * data.len().to_f32()).to_u64())]).to_f32() }
+        frame.heights.push((3.0 + v * (24.0 / 255.0)) * magnify)
+    }
+}
+
+/// Hosts should request another animation frame only while moving or
+/// while the media clock is running. Layout is independent of that clock.
+pub fn Control.frame(mut c: Control, view: contextmenu.View, ms: f32 = 0.0, reduced: bool = false) -> Frame {
+    let dt = bound(ms, 0.0, 400.0) * 0.001
+    let snap = !c.motion.ready || reduced || c.motion.instant
+    c.motion.ready = true
+    c.motion.instant = false
+    let playing = c.state.playing
+    let alternate = c.state.source_b
+    let scrubbing = c.scrubbing()
+    let moving = c.motion.play.step(playing, 40.0, dt, snap)
+    if c.motion.source.step(alternate, 32.0, dt, snap) { moving = true }
+    if c.motion.volume.step(c.expanded, 36.0, dt, snap || c.adjusting() || scrubbing) { moving = true }
+    if c.motion.scrub.step(scrubbing, 51.0, dt, snap) { moving = true }
+    let duration = c.track.duration
+    let time = if scrubbing { c.candidate * duration } else { c.state.time }
+    let fraction = if duration > 0.0 { time / duration } else { 0.0f32 }
+    let layout = measure(view, c.style, c.motion.volume.value, c.track)
+    let tip = if layout.bar.w > 0.0 && scrubbing { layout.tooltip(fraction) } else { contextmenu.Box {} }
+    let frame = Frame { layout: move layout, playing, alternate, scrubbing, moving, fraction,
+        title: c.track.title.clone(), artist: c.track.artist.clone(), chapter: c.track.chapter(time),
+        source: if alternate { c.track.second.clone() } else { c.track.first.clone() },
+        elapsed: timecode(time), duration: timecode(duration), expanded: c.expanded, volume: c.playback().volume,
+        morph: c.motion.play.value, slide: c.motion.source.value, lift: if reduced { 0.0 } else { c.motion.scrub.value },
+        tip }
+    if frame.layout.bar.w > 0.0 {
+        frame.controls(c.track)
+        if alternate && c.track.alternate.len() > 0u64 { frame.envelope(c.track.alternate.view_of()) }
+        else { frame.envelope(c.track.peaks.view_of()) }
+    }
+    frame
+}

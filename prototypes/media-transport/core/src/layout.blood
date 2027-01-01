@@ -1,0 +1,87 @@
+namespace transport
+
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub lane: contextmenu.Box = contextmenu.Box {}
+    pub bar: contextmenu.Box = contextmenu.Box {}
+    pub info: contextmenu.Box = contextmenu.Box {}
+    pub sources: contextmenu.Box = contextmenu.Box {}
+    pub back: contextmenu.Box = contextmenu.Box {}
+    pub play: contextmenu.Box = contextmenu.Box {}
+    pub forward: contextmenu.Box = contextmenu.Box {}
+    pub wave: contextmenu.Box = contextmenu.Box {}
+    pub volume: contextmenu.Box = contextmenu.Box {}
+    pub gain: contextmenu.Box = contextmenu.Box {}
+    pub scale: f32 = 1.0
+    pub compact: bool = false
+    pub time_width: f32 = 0.0
+}
+
+fn box(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box { contextmenu.Box { x, y, w, h } }
+
+pub fn center_x(b: contextmenu.Box) -> f32 { b.x + b.w * 0.5 }
+pub fn center_y(b: contextmenu.Box) -> f32 { b.y + b.h * 0.5 }
+
+/// Put a horizontal fold above the player, and a vertical one beside it.
+/// Every control, including the tooltip, stays within the chosen pane.
+fn pane(v: contextmenu.View) -> contextmenu.Box {
+    let f = v.hinge
+    let anchor = contextmenu.Point { x: 0.0, y: v.height }
+    if f.w > 0.0 && f.h > 0.0 {
+        if f.h >= f.w && f.x < v.width - f.right() { anchor.x = v.width }
+        if f.h < f.w && f.y > v.height - f.bottom() + 48.0 { anchor.y = 0.0 }
+    }
+    v.lane(anchor)
+}
+
+pub fn measure(view: contextmenu.View, style: Style, open: f32, track: Track) -> Layout {
+    let lane = pane(view)
+    let scale = bound(view.scale, 1.0, 1.48, 1.0)
+    let margin = std.num.min(26.0f32, std.num.max(0.0f32, (lane.w - 244.0) * 0.072))
+    let width = std.num.min(style.resolved().width, lane.w - margin * 2.0)
+    let compact = width < 526.0 + (scale - 1.0) * 100.0
+    let height = if compact { 124.0f32 } else { 76.0f32 }
+    let meta = 48.0 + (scale - 1.0) * 38.0
+    if width < 244.0 || lane.h < height + 60.0 { return Layout { lane } }
+    let offset = std.num.min(std.num.max(0.0f32, lane.h - height - meta - 22.0),
+        std.num.clamp(lane.h * 0.072, 11.0, 64.0))
+    let b = box(center_x(lane) - width * 0.5, lane.bottom() - offset - height, width, height)
+    let edge = if width < 282.0 { 7.0f32 } else if compact { 12.0f32 } else { 16.0f32 }
+    let top = std.num.max(lane.y, b.y - meta - 17.0)
+    let info = box(b.x + edge, top, width - edge * 2.0, std.num.min(meta, b.y - 6.0 - top))
+    let sources = contextmenu.Box {}
+    if track.second != "" {
+        sources = box(info.right() - 92.0, center_y(info) - 22.0, 92.0, 44.0)
+        info.w = info.w - 104.0
+    }
+    let mid = if compact { b.bottom() - 38.0f32 } else { center_y(b) }
+    let volume = box(b.right() - edge - 44.0, mid - 22.0, 44.0, 44.0)
+    let amount = bound(open, 0.0, 1.0)
+    let diameter = if width < 282.0 { 48.0f32 } else { 56.0f32 }
+    let room = if compact { width - 2.0 * edge - 44.0 - 88.0 - diameter - 4.0 } else { width - 406.0 }
+    let span = std.num.clamp(room, 0.0, 104.0) * amount
+    let start = if compact { b.x + edge + std.num.max(0.0f32, (room - span) * 0.46) }
+        else { b.x + edge }
+    let back = box(start, mid - 22.0, 44.0, 44.0)
+    let play = box(back.right(), mid - diameter * 0.5, diameter, diameter)
+    let forward = box(play.right(), back.y, 44.0, 44.0)
+    let gain = box(volume.x - span, volume.y, span, 44.0)
+    let wave_y = if compact { b.y + 33.0f32 } else { mid }
+    let left = if compact { b.x + 14.0 } else { forward.right() + 8.0 }
+    let right = if compact { b.right() - 14.0 } else { gain.x - 6.0 }
+    let label = std.num.min((right - left - 56.0) * 0.5, (if track.duration >= 3600.0 { 65.0f32 } else { 47.0f32 }) * scale)
+    let wave = box(left + label, wave_y - 22.0, right - left - label * 2.0, 44.0)
+    Layout { lane, bar: b, info, sources, back, play, forward, wave, gain, volume, compact, scale, time_width: label }
+}
+
+pub fn Layout.source(l: Layout, second: bool) -> contextmenu.Box {
+    let s = l.sources
+    box(if second { s.x + s.w * 0.5 } else { s.x }, s.y, s.w * 0.5, s.h)
+}
+
+pub fn Layout.tooltip(l: Layout, fraction: f32) -> contextmenu.Box {
+    let w = std.num.min(l.lane.w, 148.0 + (l.scale - 1.0) * 78.0)
+    let x = l.wave.x + fraction * l.wave.w
+    box(std.num.clamp(x - w * 0.5, l.lane.x, l.lane.right() - w),
+        std.num.max(l.lane.y, l.bar.y - 68.0), w, 56.0)
+}
