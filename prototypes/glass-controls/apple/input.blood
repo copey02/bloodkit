@@ -1,0 +1,130 @@
+@derive(Eq)
+pub struct GlintPanel {
+    pub frame: glasscontrols.Frame
+    pub style: glasscontrols.Style
+    pub grade: glasscontrols.Grade = glasscontrols.Grade {}
+    pub blocked: bool = false
+}
+
+priv fn panel_key(code: u32, shift: bool, rtl: bool) -> str {
+    match code {
+        123u32 => if rtl { "right" } else { "left" },
+        124u32 => if rtl { "left" } else { "right" },
+        125u32 => "down", 126u32 => "up", 115u32 => "home", 119u32 => "end",
+        116u32 => "pageup", 121u32 => "pagedown",
+        48u32 => if shift { "backtab" } else { "tab" },
+        36u32 => "enter", 76u32 => "enter", 49u32 => "space", 53u32 => "escape",
+        _ => "",
+    }
+}
+
+/// Only intercept the photo canvas. A native sheet, hosted text editor,
+/// platform shortcut or VoiceOver action retains its normal responder.
+fn ui_panel_event(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, ctx: RenderContext, ev: Event) -> bool {
+    if ev.kind == EV_FOCUS_CHANGED && ev.a == 0u32 {
+        rt.panel_capture = false
+        inp.panel_events.push(.Cancel)
+        return false
+    }
+    let b = rt.panel_area
+    if rt.panel_blocked || b.w < 1.0 || b.h < 1.0 { return false }
+    if ev.kind == EV_KEY_DOWN && !ctx_is_text_focused(ctx) && (ev.mods & (MOD_CMD | MOD_CTRL | MOD_ALT)) == 0u32 {
+        let key = panel_key(ev.a, (ev.mods & MOD_SHIFT) != 0u32, ctx_is_rtl(ctx))
+        if key == "" { return false }
+        if ev.b == 0u32 || key == "left" || key == "right" || key == "up" || key == "down" {
+            rt.panel_capture = false
+            inp.panel_events.push(.Key(move key))
+        }
+        return true
+    }
+    if ev.d != 0u32 && ev.d.to_u64() != ctx.handle { return false }
+    let p = contextmenu.Point { x: if ctx_is_rtl(ctx) { b.x + b.w - ev.x } else { ev.x - b.x }, y: ev.y - b.y }
+    let inside = p.x >= 0.0 && p.x < b.w && p.y >= 0.0 && p.y < b.h
+    if ev.kind == EV_TOUCH_CANCELLED || (ev.kind == EV_TOUCH_BEGAN && ev.c == 0u32) {
+        inp.panel_events.push(.Cancel)
+        rt.panel_capture = false
+        return false
+    }
+    if ev.kind == EV_MOUSE_EXITED && !rt.panel_capture {
+        inp.panel_events.push(.Pointer(.Hover, contextmenu.Point { x: -1.0, y: -1.0 }, ev.timestamp_s))
+        return false
+    }
+    if ev.kind == EV_MOUSE_MOVE {
+        inp.panel_events.push(.Pointer(.Hover, p, ev.timestamp_s))
+        return false
+    }
+    if ev.kind == EV_MOUSE_DOWN && inside {
+        rt.panel_capture = true
+        inp.panel_events.push(.Pointer(.Down, p, ev.timestamp_s))
+        return true
+    }
+    if !rt.panel_capture { return false }
+    if ev.kind == EV_MOUSE_DRAGGED { inp.panel_events.push(.Pointer(.Move, p, ev.timestamp_s)); return true }
+    if ev.kind == EV_MOUSE_UP {
+        rt.panel_capture = false
+        inp.panel_events.push(.Pointer(.Up, p, ev.timestamp_s))
+        return true
+    }
+    false
+}
+
+pub fn App.take_panel_events<Msg>(mut app: App<Msg>) -> Vec<glasscontrols.Event> {
+    std.mem.take(mut app.inputs.panel_events)
+}
+
+pub fn CanvasScope.panel_photo<Msg>(mut cv: CanvasScope<Msg>, path: str, b: contextmenu.Box) {
+    cv.image(path, b.x, b.y, b.w, b.h, 0.0)
+    cv.cmds[cv.cmds.len() - 1u64].tint = .Custom(Color.hex(0x0D1A22u32, 1.0))
+}
+
+/// UIKit exposes these boxes as buttons. Give their state a spoken name
+/// once, without also saying "selected". AppKit uses numeric check states.
+fn ui_panel_traits(mut hit: HitRegion, area: UiCanvasRegion, ios: bool) {
+    let role = area.glint_role
+    if role == 0u32 { return }
+    hit.role = role
+    hit.focused = area.key_focus
+    hit.disabled = area.unavailable
+    hit.selected = area.chosen
+    if ios && role == AX_ROLE_CHECKBOX {
+        hit.selected = false
+        hit.value_str = if area.chosen { "Checked" } else { "Unchecked" }
+    } else if role == AX_ROLE_SWITCH || role == AX_ROLE_CHECKBOX || (!ios && role == AX_ROLE_RADIO) {
+        hit.value_str = if area.chosen { "1" } else { "0" }
+    }
+}
+
+/// VoiceOver increments follow the same value rules as keyboard nudges.
+pub fn CanvasScope.glass_controls<Msg>(mut cv: CanvasScope<Msg>, id: str, move part: GlintPanel,
+    emit: (glasscontrols.Event) -> Msg from { emit }) {
+    if !part.blocked {
+        for t in part.frame.targets.view_of() {
+            let b = t.box
+            let name = "${id}-${t.id}"
+            let role = match t.role {
+                "slider" => AX_ROLE_SLIDER, "radio" => AX_ROLE_RADIO,
+                "switch" => AX_ROLE_SWITCH, "checkbox" => AX_ROLE_CHECKBOX,
+                _ => AX_ROLE_BUTTON,
+            }
+            if role == AX_ROLE_SLIDER {
+                let amount = (t.number - t.min) / (t.max - t.min)
+                let opt = CanvasDragOptions.new().with_value(amount, t.value)
+                let key = ui_canvas_drag_region(mut cv, name, b.x, b.y, b.w, b.h, t.label, move opt)
+                for i in 0..cv.drags.len() {
+                    if ui_canvas_drag_is(cv, i, key) && cv.drags[i].nudge != 0i32 && !t.disabled {
+                        cv.emitted.push(emit(.Adjust(t.id.clone(), cv.drags[i].nudge)))
+                    }
+                }
+            } else {
+                cv.tap_region(name, b.x, b.y, b.w, b.h, t.label, emit(.Activate(t.id.clone())))
+            }
+            let j = cv.regions.len() - 1u64
+            cv.regions[j].glint_role = role
+            cv.regions[j].unavailable = t.disabled
+            cv.regions[j].chosen = t.selected
+            cv.regions[j].key_focus = part.frame.focus == t.id
+            if role == AX_ROLE_RADIO { cv.regions[j].value = t.value.clone() }
+        }
+    }
+    cv.panels.push(move part)
+}

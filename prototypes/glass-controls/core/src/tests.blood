@@ -1,0 +1,287 @@
+namespace glasscontrols
+
+priv fn window() -> contextmenu.View { contextmenu.View { width: 904.0, height: 635.0 } }
+
+priv fn demo_model() -> Model {
+    let m = Model { title: "Audio" }
+    m.tools.push(Field { id: "mute", label: "Mute", kind: "toggle", symbol: "speaker.slash" })
+    m.fields.push(Field { id: "loop", label: "Loop", kind: "switch" })
+    let r = Field { id: "mix", kind: "radio", label: "Mix" }
+    r.choices.push(clearsegs.Item { label: "Dry" })
+    r.choices.push(clearsegs.Item { label: "Dry", disabled: true })
+    r.choices.push(clearsegs.Item { label: "Wet" })
+    m.fields.push(move r)
+    m.fields.push(Field { id: "gain", label: "Gain", kind: "slider", min: -2.0, max: 2.0, steps: 8u32, digits: 1u32 })
+    m.fields.push(Field { id: "level", label: "Level", kind: "slider", value: 0.5, digits: 2u32 })
+    m.fields.push(Field { id: "one", label: "One", kind: "checkbox" })
+    m.fields.push(Field { id: "two", label: "Two", kind: "checkbox", value: 1.0 })
+    move m
+}
+
+priv fn setup() -> Kit {
+    let k = Kit.new(demo_model())
+    let _ = k.frame(window())
+    move k
+}
+
+priv fn lens(f: Frame, id: str) -> Lens {
+    for l in f.lenses.view_of() { if l.id == id { return l.clone() } }
+    Lens { id: "", kind: "", box: contextmenu.Box {} }
+}
+
+priv fn pt(mut k: Kit, phase: Phase, p: contextmenu.Point, dx: f32 = 0.0, dy: f32 = 0.0, time: f64 = 0.02) -> str {
+    k.handle(.Pointer(phase, contextmenu.Point { x: p.x + dx, y: p.y + dy }, time))
+}
+
+test "a host can mount just one control without the example" {
+    let m = Model {}
+    m.fields.push(Field { id: "star", label: "Star", kind: "toggle" })
+    let k = Kit.new(move m)
+    let f = k.frame(window())
+    assert(f.targets.len() == 1u64 && f.layout.heading.h == 0.0)
+    assert(k.handle(.Activate("star")) == "star" && k.get("star") == 1.0)
+}
+
+test "reject duplicate and reserved ids without losing edits" {
+    let k = setup()
+    let m = demo_model()
+    m.fields[0].id = "mute"
+    assert(!m.valid())
+    m.fields[0].id = "mix:1"
+    assert(!k.replace(move m))
+    assert(k.handle(.Activate("loop")) == "loop")
+}
+
+test "validate labels, symbols, domains and radio options" {
+    let m = demo_model()
+    m.tools[0].symbol = ""
+    assert(!m.valid())
+    m.tools.clear()
+    m.fields[2].min = 9.0
+    assert(!m.valid())
+    m.fields[2].min = 0.0
+    m.fields[1].choices.clear()
+    assert(!m.valid())
+    assert(!Model {}.valid())
+}
+
+test "a switch label tap flips once after release" {
+    let k = setup()
+    let .Some(t) = k.target("loop") else { assert(false); return }
+    let p = center(t.box)
+    assert(pt(mut k, .Down, p) == "" && k.get("loop") == 0.0)
+    assert(pt(mut k, .Up, p) == "loop" && k.get("loop") == 1.0)
+    assert(pt(mut k, .Up, p) == "" && k.revision == 1u64)
+}
+
+test "switch drag previews continuously and commits the nearest end" {
+    let k = setup()
+    let at = center(lens(k.frame(window()), "loop").box)
+    let _ = pt(mut k, .Down, at, -14.0)
+    let _ = pt(mut k, .Move, at, 3.0)
+    assert(k.preview("loop") > 0.5 && k.preview("loop") < 1.0 && k.get("loop") == 0.0)
+    assert(pt(mut k, .Up, at, 3.0) == "loop")
+    assert(k.get("loop") == 1.0)
+}
+
+test "switch velocity changes the droplet width while the center follows touch" {
+    let k = setup()
+    let at = center(lens(k.frame(window()), "loop").box)
+    let _ = pt(mut k, .Down, at, -14.0)
+    let settled = lens(k.frame(window(), 500.0), "loop")
+    let _ = pt(mut k, .Move, at, 9.0, 0.0, 0.036)
+    let fast = lens(k.frame(window(), 16.0), "loop")
+    assert(fast.thumb_w > settled.thumb_w && fast.thumb_h < settled.thumb_h)
+    assert((fast.center - 9.0).abs() < 0.01)
+    assert(pt(mut k, .Up, at, 5.0, 140.0) == "" && k.preview("loop") == 0.0)
+}
+
+test "interrupting an accent spring does not jump or keep running" {
+    let k = setup()
+    let _ = k.handle(.Activate("loop"))
+    let f = k.frame(window(), 34.0)
+    let a = lens(f, "loop").level
+    assert(f.moving && a > 0.0 && a < 1.0)
+    let _ = k.handle(.Activate("loop"))
+    assert(lens(k.frame(window()), "loop").level == a)
+    let b = k.frame(window(), 800.0)
+    assert(!b.moving && lens(b, "loop").level == 0.0)
+}
+
+test "reduce motion settles the same state in a single frame" {
+    let k = setup()
+    let _ = k.handle(.Activate("loop"))
+    let _ = k.handle(.Activate("mix:2"))
+    let f = k.frame(window(), 0.0, true)
+    assert(!f.moving && lens(f, "loop").level == 1.0)
+    assert(k.get("mix") == 2.0)
+}
+
+test "Prism skips unavailable options in both directions and wraps" {
+    let k = setup()
+    assert(k.handle(.Activate("mix:1")) == "")
+    let _ = k.handle(.Focus("mix:0"))
+    assert(k.handle(.Key("right")) == "mix")
+    assert(k.focus == "mix:2" && k.get("mix") == 2.0)
+    let _ = k.handle(.Key("right"))
+    assert(k.focus == "mix:0")
+    let _ = k.handle(.Key("left"))
+    assert(k.focus == "mix:2")
+}
+
+test "a scrub can cross a disabled pill without committing it" {
+    let k = setup()
+    let .Some(a) = k.target("mix:0") else { assert(false); return }
+    let .Some(b) = k.target("mix:2") else { assert(false); return }
+    let _ = pt(mut k, .Down, center(a.box))
+    let _ = pt(mut k, .Move, center(b.box))
+    assert(k.preview("mix") == 2.0 && k.get("mix") == 0.0)
+    assert(pt(mut k, .Up, center(b.box), -a.box.w) == "" && k.preview("mix") == 0.0)
+}
+
+test "checkbox hit area includes the space beside the mark" {
+    let k = setup()
+    let .Some(a) = k.target("one") else { assert(false); return }
+    let p = contextmenu.Point { x: a.box.x + 31.0, y: center(a.box).y }
+    let _ = pt(mut k, .Down, p)
+    assert(pt(mut k, .Up, p) == "one")
+    assert(k.get("one") == 1.0 && k.get("two") == 1.0)
+    let _ = pt(mut k, .Down, p)
+    assert(pt(mut k, .Up, p, a.box.w) == "" && k.get("two") == 1.0)
+}
+
+test "Lumen keeps a slider edit reversible until release" {
+    let k = setup()
+    let b = lens(k.frame(window()), "level").box
+    let p = center(b)
+    let _ = pt(mut k, .Down, p)
+    let _ = pt(mut k, .Move, p, 999.0)
+    assert(k.preview("level") == 1.0 && k.get("level") == 0.5)
+    let _ = k.handle(.Cancel)
+    assert(k.preview("level") == 0.5 && k.revision == 0u64)
+    let _ = pt(mut k, .Down, p, -100.0)
+    assert(pt(mut k, .Up, p, -999.0) == "level")
+    assert(k.get("level") == 0.0 && k.revision == 1u64)
+}
+
+test "drag speed stretches Lumen without shifting its logical stop" {
+    let k = setup()
+    let p = center(lens(k.frame(window()), "level").box)
+    let _ = pt(mut k, .Down, p)
+    let a = lens(k.frame(window(), 500.0), "level")
+    let _ = pt(mut k, .Move, p, 40.0)
+    let b = lens(k.frame(window(), 16.0), "level")
+    assert(b.thumb_w > a.thumb_w && (b.center - 40.0).abs() < 0.01)
+}
+
+test "keyboard and assistive adjustments share exact stops and text" {
+    let k = setup()
+    let _ = k.handle(.Focus("gain"))
+    assert(k.handle(.Key("right")) == "gain")
+    let .Some(t) = k.target("gain") else { assert(false); return }
+    assert(t.value == "+0.5" && t.number == 0.5)
+    assert(k.handle(.Adjust("gain", -1i32)) == "gain")
+    let _ = k.handle(.Key("home"))
+    assert(k.get("gain") == -2.0 && k.handle(.Key("left")) == "")
+    let _ = k.handle(.Key("end"))
+    assert(k.get("gain") == 2.0 && k.handle(.Set("gain", 8.0)) == "")
+}
+
+test "Tab includes one active radio option and skips disabled controls" {
+    let k = setup()
+    k.enable("loop", false)
+    let _ = k.handle(.Key("tab"))
+    assert(k.focus == "mute")
+    let _ = k.handle(.Key("tab"))
+    assert(k.focus == "mix:0")
+    let _ = k.handle(.Key("tab"))
+    assert(k.focus == "gain")
+    let _ = k.handle(.Key("backtab"))
+    assert(k.focus == "mix:0")
+    let _ = k.handle(.Key("escape"))
+    assert(k.focus == "")
+}
+
+test "disabling a drag clears preview and suppresses stale commands" {
+    let k = setup()
+    let p = center(lens(k.frame(window()), "gain").box)
+    let _ = pt(mut k, .Down, p, 100.0)
+    k.enable("gain", false)
+    assert(k.preview("gain") == 0.0 && pt(mut k, .Up, p, 100.0) == "")
+    assert(k.handle(.Set("gain", 1.5)) == "")
+    k.set("gain", 1.5)
+    assert(k.get("gain") == 1.5 && k.revision == 0u64)
+}
+
+test "geometry changes abort a gesture before a new hit test" {
+    let k = setup()
+    let p = center(lens(k.frame(window()), "gain").box)
+    let _ = pt(mut k, .Down, p, 80.0)
+    k.viewport(contextmenu.View { width: 390.0, height: 760.0 })
+    assert(pt(mut k, .Up, p, 90.0) == "")
+    assert(k.preview("gain") == 0.0 && k.get("gain") == 0.0)
+}
+
+test "a short pane pages only through complete controls" {
+    let k = setup()
+    let v = contextmenu.View { width: 300.0, height: 205.0, scale: 1.5 }
+    let f = k.frame(v)
+    assert(f.layout.pages > 1u32)
+    assert(k.handle(.Activate("two")) == "")
+    for i in 1u32..f.layout.pages {
+        assert(k.handle(.Activate(":next")) == ":next")
+        assert(k.frame(v).layout.page == i)
+    }
+    assert(k.handle(.Activate("two")) == "two")
+}
+
+test "both postures put controls completely outside the crease" {
+    let k = setup()
+    let a = k.frame(contextmenu.View { width: 874.0, height: 688.0, hinge: rect(431.0, 0.0, 12.0, 688.0) })
+    let b = k.frame(contextmenu.View { width: 688.0, height: 874.0, hinge: rect(0.0, 431.0, 688.0, 12.0) })
+    assert(a.layout.body.x > 443.0 && b.layout.body.y > 443.0)
+}
+
+test "style extremes and increased contrast keep a solid alternative" {
+    let s = Style { thumb: 99.0, accent: 0xFFFFFFFFu32, blur: 120.0, response: -1.0 }
+    let look = s.finish(true)
+    assert(look.drop.opaque && look.plate.opaque && look.cell.opaque)
+    assert(look.style.thumb == 30.0 && look.style.accent == 0xFFFFFFu32)
+    assert(s.literal().contains("response: 0.000") && look.style.blur == 24.0)
+}
+
+test "five pills wrap without changing selection, hit targets or scrub order" {
+    let m = Model { title: "Rating" }
+    let a = Field { id: "stars", kind: "radio", label: "Stars" }
+    for i in 1u32..6u32 { a.choices.push(clearsegs.Item { label: "${i}" }) }
+    m.fields.push(move a)
+    let k = Kit.new(move m)
+    let v = contextmenu.View { width: 240.0, height: 180.0, scale: 1.6, touch: true }
+    let f = k.frame(v)
+    assert(f.targets.len() == 5u64)
+    let first = f.targets[0].box
+    let last = f.targets[4].box
+    assert(first.w >= 44.0 && first.h >= 44.0 && last.y >= first.bottom())
+    let _ = pt(mut k, .Down, center(first))
+    let _ = pt(mut k, .Move, center(last))
+    assert(k.preview("stars") == 4.0 && k.get("stars") == 0.0)
+    assert(pt(mut k, .Up, center(last)) == "stars")
+    let wide = k.frame(window())
+    assert(wide.targets[0].box.y == wide.targets[4].box.y && wide.targets[4].selected)
+}
+
+test "the droplet stays inside the plate during a fast pull at either end" {
+    let k = setup()
+    k.style = Style { width: 240.0, elasticity: 1.0, thumb: 30.0 }
+    let f = k.frame(window())
+    let at = center(lens(f, "gain").box)
+    let _ = pt(mut k, .Down, at)
+    let _ = k.frame(window(), 400.0)
+    let _ = pt(mut k, .Move, at, 500.0)
+    let right = lens(k.frame(window(), 23.0), "gain")
+    assert(at.x + right.center + right.thumb_w * 0.5 < f.layout.body.right())
+    let _ = pt(mut k, .Move, at, -500.0)
+    let left = lens(k.frame(window(), 23.0), "gain")
+    assert(at.x + left.center - left.thumb_w * 0.5 > f.layout.body.x)
+    assert(k.preview("gain") == -2.0 && k.get("gain") == 0.0)
+}

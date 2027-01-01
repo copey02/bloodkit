@@ -1,0 +1,113 @@
+namespace glint_web
+
+struct Host {
+    app: seaglass.Editor
+    result: str = ""
+    opaque: bool = false
+    demo: bool = false
+}
+
+@export("glint_open")
+pub fn open(data: [u8]) -> u64 {
+    if data.len() == 0u64 { return std.hot.box_new<Host>(Host { app: seaglass.Editor.demo(), demo: true }) }
+    let model = try { std.json.decode<glasscontrols.Model>(std.text.from_utf8_lossy(data))? }
+        catch { std.json.Bad { .. } => return 0u64 }
+    if !model.valid() { return 0u64 }
+    std.hot.box_new<Host>(Host { app: seaglass.Editor.host(move model) })
+}
+
+@export("glint_close")
+pub fn close(h: u64) { let _ = std.hot.try_box_drop<Host>(h) }
+
+/// Buffer growth must not repeat a command or advance an animation twice.
+@export("glint_read")
+pub fn read(h: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return 0u32 }
+    let n = s.result.len()
+    if n <= out.len() { let _ = std.slice.copy_from(mut out, s.result) }
+    let _ = std.hot.try_box_put(h, move s)
+    n.to_u32()
+}
+
+@export("glint_replace")
+pub fn replace(h: u64, data: [u8]) -> bool {
+    let model = try { std.json.decode<glasscontrols.Model>(std.text.from_utf8_lossy(data))? }
+        catch { std.json.Bad { .. } => return false }
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let ok = !s.demo && s.app.kit.replace(move model)
+    let _ = std.hot.try_box_put(h, move s)
+    ok
+}
+
+/// Host state can arrive during a drag or while a page is hidden. Only
+/// user input travels through the command path or advances the revision.
+@export("glint_sync")
+pub fn sync(h: u64, key: [u8], enable: bool, value: f32) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let ok = !s.demo && std.f32.is_finite(value)
+    if ok {
+        let id = std.text.from_utf8_lossy(key)
+        if enable { s.app.kit.enable(id, value > 0.0) }
+        else { s.app.kit.set(id, value) }
+    }
+    let _ = std.hot.try_box_put(h, move s)
+    ok
+}
+
+@export("glint_view")
+pub fn view(h: u64, width: f32, height: f32, flags: u32, scale: f32,
+    x: f32, y: f32, w: f32, h_fold: f32) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    s.opaque = (flags & 2u32) != 0u32
+    s.app.kit.viewport(contextmenu.View { width, height, touch: (flags & 1u32) != 0u32, scale,
+        hinge: contextmenu.Box { x, y, w, h: h_fold } })
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@export("glint_style")
+pub fn configure(h: u64, data: [u8]) -> bool {
+    let style = try { std.json.decode<glasscontrols.Style>(std.text.from_utf8_lossy(data))? }
+        catch { std.json.Bad { .. } => return false }
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    s.app.kit.style = style.resolved()
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@derive(std.Json)
+struct Command { action: str, number: f32, revision: u64 }
+
+@export("glint_send")
+pub fn send(h: u64, code: u32, key: [u8], x: f32, y: f32, now: f64) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let id = std.text.from_utf8_lossy(key)
+    let p = contextmenu.Point { x, y }
+    let e: glasscontrols.Event = match code {
+        0u32 => .Activate(id), 1u32 => .Key(id), 2u32 => .Focus(id),
+        3u32 => .Pointer(.Down, p, now), 4u32 => .Pointer(.Move, p, now), 5u32 => .Pointer(.Up, p, now),
+        6u32 => .Pointer(.Hover, p, now), 7u32 => .Cancel, 8u32 => .Suspend,
+        9u32 => .Set(id, x), 10u32 => .Adjust(id, x.to_i32()), _ => .Cancel,
+    }
+    let action = s.app.handle(e)
+    let number = s.app.kit.get(action)
+    s.result = std.json.encode(Command { action: move action, number, revision: s.app.kit.revision })
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@derive(std.Json)
+struct State { frame: glasscontrols.Frame, file: str, finish: glasscontrols.Finish, grade: glasscontrols.Grade, literal: str }
+
+@export("glint_frame")
+pub fn frame(h: u64, ms: f32, reduced: bool) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let view = s.app.kit.view
+    let f = s.app.kit.frame(view, ms, reduced)
+    let look = s.app.kit.style.finish(s.opaque)
+    let literal = s.app.kit.style.literal()
+    let file = if s.demo { seaglass.Editor.artwork(view) } else { "" }
+    s.result = std.json.encode(State { frame: move f, file: move file, finish: move look, grade: s.app.grade(), literal })
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}

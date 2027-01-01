@@ -1,0 +1,146 @@
+namespace glasscontrols
+
+/// Stable field IDs serve as message keys. Colons belong to the generated
+/// radio option and page IDs. Values are numbers, with 0/1 for binary fields.
+@derive(Eq, std.Json)
+pub struct Field {
+    pub id: str
+    pub label: str
+    pub kind: str
+    pub symbol: str = ""
+    pub disabled: bool = false
+    pub value: f32 = 0.0
+    pub min: f32 = 0.0
+    pub max: f32 = 1.0
+    pub steps: u32 = 0u32
+    pub digits: u32 = 0u32
+    pub unit: str = ""
+    pub choices: Vec<clearsegs.Item> = Vec.new()
+}
+
+@derive(Eq, std.Json)
+pub struct Model {
+    pub title: str = ""
+    pub tools: Vec<Field> = Vec.new()
+    pub fields: Vec<Field> = Vec.new()
+}
+
+fn Field.valid(a: Field) -> bool {
+    if a.id == "" || a.id.contains(":") || a.label == "" || !std.f32.is_finite(a.value) { return false }
+    if a.kind == "radio" {
+        if a.choices.len() == 0u64 || a.choices.len() > 5u64 { return false }
+        for item in a.choices.view_of() { if item.label == "" { return false } }
+        return true
+    }
+    if a.kind == "slider" { return a.min < a.max && std.f32.is_finite(a.max - a.min) }
+    a.kind == "button" || a.kind == "toggle" || a.kind == "checkbox" || a.kind == "switch"
+}
+
+pub fn Model.valid(m: Model) -> bool {
+    if m.tools.len() > 3u64 || (m.fields.len() == 0u64 && m.tools.len() == 0u64) { return false }
+    let ids: Vec<str> = Vec.new()
+    for a in m.tools.view_of() {
+        if !a.valid() || (a.kind != "button" && a.kind != "toggle") || a.symbol == "" { return false }
+        for id in ids.view_of() { if id == a.id { return false } }
+        ids.push(a.id.clone())
+    }
+    for a in m.fields.view_of() {
+        if !a.valid() { return false }
+        for id in ids.view_of() { if id == a.id { return false } }
+        ids.push(a.id.clone())
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Down, Move, Up, Hover }
+
+@derive(Eq)
+pub enum Event {
+    Activate(str), Focus(str), Key(str), Set(str, f32), Adjust(str, i32),
+    Pointer(Phase, contextmenu.Point, f64), Cancel, Suspend,
+}
+
+struct Control {
+    field: Field
+    slider: slider.State
+    motion: slider.Motion = slider.Motion {}
+    radio: clearsegs.Control
+    slots: clearsegs.Layout = clearsegs.Layout {}
+    rail: slider.Rail = slider.Rail {}
+    box: contextmenu.Box = contextmenu.Box {}
+    page: u32 = 0u32
+    fill: Spring = Spring {}
+    press: Spring = Spring {}
+    stretch: Spring = Spring {}
+    drag: f32 = 0.0
+    speed: f32 = 0.0
+}
+
+fn Control.new(move field: Field) -> Control {
+    let spec = slider.Spec { min: field.min, max: field.max, steps: field.steps, disabled: field.disabled }
+    let track = slider.State.new(spec, slider.Values { low: field.value })
+    let choices = std.mem.take(mut field.choices)
+    let radio = clearsegs.Control.new(move choices, limit(field.value, 0.0, 5.0).round().to_u32())
+    radio.mode = .Labels
+    let value = if field.value >= 0.5 { 1.0f32 } else { 0.0f32 }
+    if field.kind == "radio" { value = (radio.choice() ?? 0u32).to_f32() }
+    if field.kind == "slider" { value = track.value.low }
+    if field.kind == "button" { value = 0.0 }
+    field.value = value
+    Control { field: move field, slider: move track, radio: move radio, fill: Spring { value }, drag: value }
+}
+
+pub struct Kit {
+    pub style: Style = Style {}
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub title: str
+    pub revision: u64 = 0u64
+    tools: u64
+    controls: Vec<Control> = Vec.new()
+    layout: Layout = Layout {}
+    applied: Style = Style {}
+    targets: Vec<Target> = Vec.new()
+    focus: str = ""
+    hover: str = ""
+    held: str = ""
+    start: contextmenu.Point = contextmenu.Point {}
+    last: f64 = 0.0
+    dragging: bool = false
+    inside: bool = false
+}
+
+pub fn Kit.new(move model: Model) -> Kit {
+    if !model.valid() { return Kit { tools: 0u64, title: "" } }
+    let kit = Kit { tools: model.tools.len(), title: model.title.clone() }
+    for a in model.tools.view_of() { kit.controls.push(Control.new(a.clone())) }
+    for a in model.fields.view_of() { kit.controls.push(Control.new(a.clone())) }
+    kit
+}
+
+pub fn Kit.get(k: Kit, id: str) -> f32 {
+    for c in k.controls.view_of() { if c.field.id == id { return c.field.value } }
+    0.0
+}
+
+fn Control.preview(c: Control) -> f32 {
+    if c.field.kind == "slider" { return c.slider.preview.low }
+    if c.field.kind == "radio" { return (c.radio.preview() ?? 0u32).to_f32() }
+    if c.field.kind == "switch" { return c.drag }
+    c.field.value
+}
+
+pub fn Kit.preview(k: Kit, id: str) -> f32 {
+    for c in k.controls.view_of() { if c.field.id == id { return c.preview() } }
+    0.0
+}
+
+pub fn Kit.replace(mut k: Kit, move model: Model) -> bool {
+    if !model.valid() { return false }
+    let next = Kit.new(move model)
+    next.view = k.view
+    next.style = k.style
+    next.revision = k.revision
+    k = move next
+    true
+}
